@@ -963,11 +963,12 @@ class AudioMetadataHelper:
     @classmethod
     def _tag_updates(cls, audio: Any, music: Union[MetaMusic, MusicInfo], overwrite: bool) -> dict[str, list[str]]:
         """
-        预检和实际写入共用字段差异，年份模型不能抹掉标签中同年的完整日期。
+        预检和实际写入共用字段差异，补齐原生日期字段并保留同年的完整日期。
         """
         tags = cls._readable_tags(audio.tags)
         credits = _credit_tag_values(cls._read_credits(tags))
-        aliases = {"albumartist": ("albumartist", "album artist"), "date": ("date", "year"),
+        aliases = {"albumartist": ("albumartist", "album artist"),
+                   "date": ("year", "date") if isinstance(audio.tags, APEv2) else ("date",),
                    "originaldate": ("originaldate", "originalyear"),
                    "tracknumber": ("tracknumber", "track"), "discnumber": ("discnumber", "disc"),
                    "musicbrainz_trackid": ("musicbrainz_trackid", "musicbrainz_track_id"),
@@ -981,6 +982,10 @@ class AudioMetadataHelper:
                 continue
             current = next((items for alias in aliases.get(key, (key,)) if (items := cls._values(tags, alias))), [])
             expected = value if isinstance(value, list) else [str(value)]
+            if key == "date" and not current and (legacy_date := cls._values(tags, "year")):
+                # YEAR 可补齐缺失的 DATE，但不能让同年的完整日期在迁移时退化成年份。
+                if not overwrite or legacy_date[0].split("-", 1)[0] == expected[0]:
+                    expected = legacy_date
             if key in credits:
                 current = credits[key]
                 if set(current) == set(expected):
@@ -1134,8 +1139,8 @@ class AudioMetadataHelper:
         original_year = getattr(music, "original_year", None)
         release_year = getattr(music, "release_year", None)
         year = getattr(music, "year", None)
-        # 来源只确认首发年份时写ORIGINALDATE，不能把展示year伪装成当前发行日期。
-        date = release_year or (year if not original_year or str(year) != str(original_year) else None)
+        # DATE 至少提供可用年份供媒体库展示，首发年份仍独立保存在 ORIGINALDATE。
+        date = release_year or year or original_year
         credits = music_credit_values(music)
         return {
             **_credit_tag_values(credits),

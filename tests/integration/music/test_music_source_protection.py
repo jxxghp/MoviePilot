@@ -273,17 +273,75 @@ def test_lyricsfile_overwrite_keeps_seed_sidecar(tmp_path, link_type):
 
 
 @pytest.mark.parametrize("model", [MusicInfo, MetaMusic])
-@pytest.mark.parametrize("display_year", [2003, "2003"])
-def test_original_year_does_not_become_current_release_date(tmp_path, model, display_year):
+@pytest.mark.parametrize("years,expected", [
+    ({"year": 2003, "original_year": 2003}, "2003"),
+    ({"year": "2003", "original_year": 2003}, "2003"),
+    ({"original_year": 2003}, "2003"),
+    ({"year": 2004}, "2004"),
+    ({"release_year": 2020, "original_year": 2003}, "2020"),
+    ({"year": 2004, "release_year": 2020, "original_year": 2003}, "2020"),
+])
+def test_available_year_fills_date_and_preserves_original_year(tmp_path, model, years, expected):
     """
-    只确定首发年份的专辑不能制造当前发行年份，标签仍能保留和展示首发年。
+    DATE 优先使用发行年，其次展示年和首发年；首发年仍独立写入 ORIGINALDATE。
     """
     path = _audio_file(tmp_path, "flac")
-    assert AudioMetadataHelper.write(path, model(title="Album", music_type="album", year=display_year, original_year=2003))
+    music = model(title="Album", music_type="album", **years)
+    original = music.to_dict()
+    assert AudioMetadataHelper.write(path, music)
     tags = FLAC(path)
-    assert tags["originaldate"] == ["2003"] and "date" not in tags
+    assert tags["date"] == [expected]
+    if years.get("original_year"):
+        assert tags["originaldate"] == [str(years["original_year"])]
+    else:
+        assert "originaldate" not in tags
     read_back = AudioMetadataHelper.read_tags(path)
-    assert (read_back.year, read_back.original_year, read_back.release_year) == (2003, 2003, None)
+    assert (read_back.year, read_back.release_year) == (int(expected), int(expected))
+    assert read_back.original_year == years.get("original_year")
+    assert music.to_dict() == original
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize("legacy_date", ["2019", "2019-11-18"])
+def test_year_alias_is_copied_to_missing_date_without_losing_precision(tmp_path, overwrite, legacy_date):
+    """
+    只有 YEAR 的真实 FLAC 必须补出 DATE，保留同年完整日期且再次写入不改文件。
+    """
+    path = _audio_file(tmp_path, "flac")
+    tags = FLAC(path)
+    tags.update(year=[legacy_date], originaldate=["2019"])
+    tags.save()
+    music = MusicInfo(year=2019, original_year=2019)
+
+    assert AudioMetadataHelper._tag_updates(FLAC(path), music, overwrite) == {"date": [legacy_date]}
+    assert AudioMetadataHelper.write(path, music, overwrite=overwrite)
+
+    tags = FLAC(path)
+    assert tags["date"] == tags["year"] == [legacy_date]
+    assert tags["originaldate"] == ["2019"]
+    before = path.read_bytes()
+    assert AudioMetadataHelper.write(path, music, overwrite=overwrite)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize("existing_date", [None, "2018-05-01"])
+def test_year_alias_respects_date_precedence_and_overwrite_policy(tmp_path, overwrite, existing_date):
+    """
+    DATE 优先于 YEAR；补缺保留已有年份，覆盖时允许改为新识别的发行年。
+    """
+    path = _audio_file(tmp_path, "flac")
+    tags = FLAC(path)
+    tags["year"] = ["2019-11-18"]
+    if existing_date:
+        tags["date"] = [existing_date]
+    tags.save()
+
+    assert AudioMetadataHelper.write(path, MusicInfo(release_year=2020), overwrite=overwrite)
+
+    tags = FLAC(path)
+    assert tags["date"] == ["2020" if overwrite else existing_date or "2019-11-18"]
+    assert tags["year"] == ["2019-11-18"]
 
 
 @pytest.mark.parametrize("mode", ["copy", "link", "softlink"])
