@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 80
+version: 81
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -469,6 +469,11 @@ token exchange downloads retain their existing credential rules.
 
 ## Cross-Skill Routing
 
+For library browsing and season lists, `unplayed_count` only counts episodes already
+in the library and unwatched by the queried user within that series or season.
+Missing or unsupported counts remain unknown; never substitute `child_count`,
+library membership, or playback progress, or infer that the user has watched everything.
+
 Use `downloader-operation` for downloader instances, task inspection, and native
 task control. Use `mediaserver-operation` for libraries, items, playback
 sessions, scans, refreshes, and other native media-server capabilities.
@@ -493,3 +498,9 @@ New records returned by `download.history.list` may include `note.subscription_d
 Filling missing episodes remains an initial download even when quality upgrades are enabled.
 A pack containing both missing and previously downloaded episodes counts as an upgrade and retains both lists.
 Do not infer provenance from current subscription settings when an older history record has no marker.
+
+Manual watched-state changes in the native App use REST `POST /api/v1/mediaserver/played`
+with `server`, `item_id`, and boolean `played`. This requires the current user's valid
+Emby/Jellyfin/Plex binding and never falls back to an administrator. A successful
+unmark returns `success=true,data=false`; refresh authoritative item and parent
+counts afterward. This REST route does not add a gateway or provider action.

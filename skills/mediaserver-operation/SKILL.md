@@ -1,6 +1,6 @@
 ---
 name: mediaserver-operation
-version: 3
+version: 4
 description: >-
   Use this skill when the user asks to inspect, diagnose, or directly operate a
   configured Emby, Jellyfin, Plex, ZSpace, UGREEN, TrimeMedia, or Navidrome
@@ -43,6 +43,14 @@ required Python version.
   matching rules.
 - Use this Skill for server-native exploration, diagnostics, playback state,
   library browsing, scans, and metadata refreshes.
+- The separate REST `library.latest` operation returns nullable `item_type`,
+  `played`, and `unplayed_count` for the querying account. Emby/Jellyfin/Plex
+  Series/Season counts mean existing unwatched episodes, never missing episodes.
+  Unsupported or absent fields stay unknown; never infer watched state from
+  library membership or replace unknown counts with zero. Refresh the same
+  account/server/item scope after playback; bound-credential failures do not
+  fall back to an administrator. These fields do not extend this skill's
+  provider-native action arguments.
 - A provider result is not automatically a MoviePilot transfer, subscription,
   or history fact. Use the appropriate MoviePilot API for those workflows.
 - Native App playback manifests select a stream source in the MoviePilot REST API:
@@ -296,3 +304,9 @@ retain their required dependencies, including music album completeness.
 Adapters translate supported options into remote request parameters. Servers may
 still return default attributes when their protocol cannot select those fields.
 See `docs/media-server-query.md` for the mappings and compatibility limits.
+
+Manual watched-state changes in the native App use REST `POST /api/v1/mediaserver/played`
+with `server`, `item_id`, and boolean `played`. This requires the current user's valid
+Emby/Jellyfin/Plex binding and never falls back to an administrator. A successful
+unmark returns `success=true,data=false`; refresh authoritative item and parent
+counts afterward. This REST route does not add a gateway or provider action.

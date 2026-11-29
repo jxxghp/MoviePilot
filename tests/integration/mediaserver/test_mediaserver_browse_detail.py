@@ -21,6 +21,7 @@ from app.modules._base.embybrowse import (
     emby_search_library,
     emby_season_episodes,
     emby_seasons,
+    emby_set_played,
     emby_stream_url,
     emby_subtitle_url,
 )
@@ -31,11 +32,13 @@ from app.modules._base.plexbrowse import (
     plex_report_progress,
     plex_season_episodes,
     plex_seasons,
+    plex_set_played,
     plex_subtitle_url,
 )
 from app.schemas.mediaserver import (
     MediaServerBrowseItem,
     MediaServerBrowsePage,
+    MediaServerChapter,
     MediaServerFilterOptions,
     MediaServerItem,
     MediaServerItemDetail,
@@ -67,6 +70,81 @@ def _emby_config(http_mock: Mock) -> EmbyBrowseConfig:
         request_factory=lambda: http_mock,
         play_url_builder=lambda item_id: f"http://emby.test/web/index.html#!/item?id={item_id}",
     )
+
+
+@pytest.mark.parametrize("server_type,api_prefix", [("emby", "emby/"), ("jellyfin", ""), ("zspace", "emby/"), ("ugreen", "")])
+@pytest.mark.parametrize(
+    "item_type,user_data,expected",
+    [
+        ("Series", {"Played": False, "UnplayedItemCount": 8}, (False, 8)),
+        ("Season", {"Played": True, "UnplayedItemCount": 3}, (True, 3)),
+        ("Season", {"Played": True, "UnplayedItemCount": 0}, (True, 0)),
+        ("Series", {}, (None, None)),
+        ("Series", None, (None, None)),
+        ("Series", {"Played": "false", "UnplayedItemCount": -1}, (None, None)),
+        ("Series", {"UnplayedItemCount": True}, (None, None)),
+        ("Series", {"UnplayedItemCount": "8"}, (None, None)),
+        ("Series", {"UnplayedItemCount": 1.5}, (None, None)),
+        ("Movie", {"Played": True, "UnplayedItemCount": 8}, (True, None)),
+        ("Episode", {"Played": False, "UnplayedItemCount": 8}, (False, None)),
+    ],
+)
+def test_emby_browse_watch_state(server_type, api_prefix, item_type, user_data, expected) -> None:
+    """
+    浏览响应保留当前条目的真实观看状态，非法值未知且不能用子条目总数补齐。
+
+    :param server_type: 共用浏览映射的媒体服务器类型
+    :param api_prefix: 对应服务的接口前缀
+    :param item_type: 海报对应的条目范围
+    :param user_data: 服务端原样提供的用户状态
+    :param expected: 预期的看完标记与未看集数
+    """
+    http = Mock()
+    cfg = EmbyBrowseConfig(
+        host="http://media.test/", api_key="test-key", user_id="viewer-1",
+        server_type=server_type, api_prefix=api_prefix, request_factory=lambda: http,
+    )
+    http.get_res.return_value = _mock_response({"Items": [{
+        "Id": "item-1", "Name": "测试条目", "Type": item_type, "ChildCount": 99, "UserData": user_data,
+    }]})
+
+    page = emby_browse_items(cfg, library_id="tv")
+
+    assert page is not None
+    item = page.items[0]
+    assert (item.played, item.unplayed_count) == expected
+    assert item.model_dump()["unplayed_count"] == expected[1]
+    assert http.get_res.call_count == 1
+    url, params = http.get_res.call_args.args
+    assert url == f"http://media.test/{api_prefix}Users/viewer-1/Items"
+    assert params["EnableUserData"] == "true"
+
+
+def test_emby_browse_refresh_keeps_user_and_season_scopes() -> None:
+    """
+    刷新重新读取同一用户的数字，季列表不借用整剧或其他用户的计数，查询失败不重放旧结果。
+    """
+    http = Mock()
+    cfg = _emby_config(http)
+    series = {"Id": "series-1", "Name": "测试剧集", "Type": "Series", "UserData": {"UnplayedItemCount": 8}}
+    http.get_res.return_value = _mock_response({"Items": [series]})
+    assert emby_browse_items(cfg).items[0].unplayed_count == 8
+    http.get_res.return_value = _mock_response({"Items": [{**series, "UserData": {"UnplayedItemCount": 7}}]})
+    assert emby_browse_items(cfg).items[0].unplayed_count == 7
+    http.get_res.return_value = _mock_response({"Items": [{
+        "Id": "season-1", "Name": "第 1 季", "Type": "Season", "UserData": {"UnplayedItemCount": 3},
+    }]})
+    assert emby_seasons(cfg, "series-1")[0].unplayed_count == 3
+    assert http.get_res.call_args.args[1]["UserId"] == "user-1"
+    assert http.get_res.call_args.args[1]["EnableUserData"] == "true"
+    other_cfg = EmbyBrowseConfig(
+        host=cfg.host, api_key=cfg.api_key, user_id="viewer-2", server_type="emby", request_factory=lambda: http,
+    )
+    http.get_res.return_value = _mock_response({"Items": [{**series, "UserData": {"UnplayedItemCount": 2}}]})
+    assert emby_browse_items(other_cfg).items[0].unplayed_count == 2
+    assert "/Users/viewer-2/Items" in http.get_res.call_args.args[0]
+    http.get_res.return_value = _mock_response({}, status_code=403)
+    assert emby_browse_items(cfg) is None
 
 
 def test_emby_browse_filters_detail_seasons_episodes_and_subtitles() -> None:
@@ -136,6 +214,7 @@ def test_emby_browse_filters_detail_seasons_episodes_and_subtitles() -> None:
             "IndexNumber": 1,
             "Overview": "分集简介",
             "Taglines": ["精彩开篇"],
+            "Chapters": [{"StartPositionTicks": 0, "Name": "Opening"}, {"StartPositionTicks": 900000000, "Name": "正片"}],
             "Genres": ["剧情"],
             "Studios": [{"Name": "HBO"}],
             "People": [{"Id": "actor-1", "Name": "张三", "Role": "主角", "Type": "Actor", "PrimaryImageTag": "a1"}],
@@ -160,15 +239,23 @@ def test_emby_browse_filters_detail_seasons_episodes_and_subtitles() -> None:
                     ],
                 }
             ],
+            "CommunityRating": 8.4,
+            "CriticRating": 92,
         }
     )
     detail = emby_item_detail(cfg, "ep-1")
     assert detail is not None
+    assert [(c.start_ms, c.title) for c in detail.chapters] == [(0, "Opening"), (90000, "正片")]
     assert detail.item_type == "Episode"
     assert detail.series_id == "series-1"
     assert detail.season_id == "season-1"
     assert detail.tmdb_id == "1399"
     assert detail.media_source == MediaSource.TMDB
+    assert detail.critic_rating == 92.0
+    assert [(r.source, r.value, r.scale) for r in detail.ratings] == [
+        ("imdb", 8.4, "ten"),
+        ("rottentomatoes", 92.0, "percent"),
+    ]
     assert detail.can_play is True
     assert len(detail.media_sources) == 1
     streams = detail.media_sources[0].streams
@@ -271,7 +358,13 @@ def test_plex_browse_detail_seasons_episodes_and_progress() -> None:
         roles=[SimpleNamespace(id=1, tag="基努·里维斯", role="Neo", thumb="/thumb/1")],
         directors=[SimpleNamespace(tag="沃卓斯基")],
         guids=[SimpleNamespace(id="tmdb://603"), SimpleNamespace(id="imdb://tt0133093")],
+        ratings=[
+            SimpleNamespace(image="imdb://image.rating", value=8.7),
+            SimpleNamespace(image="rottentomatoes://image.rating.ripe", value=8.3),
+            SimpleNamespace(image="themoviedb://image.rating", value=8.2),
+        ],
         media=[media],
+        chapters=[SimpleNamespace(start=0, title="片头"), SimpleNamespace(start=60000, title="正片")],
         reload=Mock(),
         updateTimeline=Mock(),
     )
@@ -303,8 +396,16 @@ def test_plex_browse_detail_seasons_episodes_and_progress() -> None:
     assert filters.genres == ["科幻"] and filters.years == [1999]
 
     detail = plex_item_detail(plex, "http://plex.test", "tok", "101")
+    assert [(c.start_ms, c.title, c.image_url) for c in detail.chapters] == [(0, "片头", None), (60000, "正片", None)]
+    movie.reload.assert_called_once_with(includeChapters=1)
     assert detail is not None
     assert detail.tmdb_id == "603"
+    assert detail.critic_rating == 83.0
+    assert [(r.source, r.value, r.scale) for r in detail.ratings] == [
+        ("imdb", 8.7, "ten"),
+        ("rottentomatoes", 83.0, "percent"),
+        ("tmdb", 8.2, "ten"),
+    ]
     assert detail.media_sources[0].streams[1].subtitle_id == "ms:plex:901.srt"
     assert plex_subtitle_url("http://plex.test", "tok", "ms:plex:901.srt") == "http://plex.test/library/streams/901?X-Plex-Token=tok"
 
@@ -344,7 +445,11 @@ def test_chain_signs_browse_and_detail_images(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_mediaserver_browse_detail_and_server_subtitle_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证新 REST 端点及 stream-info / stream-subtitle 对服务端外挂字幕的代理支持。"""
+    """
+    验证浏览计数的 REST 序列化及 stream-info / stream-subtitle 对服务端外挂字幕的代理支持。
+
+    :param monkeypatch: 隔离媒体业务链与远程流代理
+    """
     chain = Mock()
     detail = MediaServerItemDetail(
         item_id="ep-1",
@@ -371,7 +476,7 @@ def test_mediaserver_browse_detail_and_server_subtitle_endpoints(monkeypatch: py
         ],
     )
     chain.browse_items.return_value = MediaServerBrowsePage(
-        items=[MediaServerBrowseItem(item_id="series-1", server="Emby", item_type="Series", title="测试剧集")],
+        items=[MediaServerBrowseItem(item_id="series-1", server="Emby", item_type="Series", title="测试剧集", unplayed_count=8)],
         total_count=1,
     )
     chain.filter_options.return_value = MediaServerFilterOptions(genres=["科幻"], years=[2025], sort_options=["date_created"])
@@ -392,7 +497,9 @@ def test_mediaserver_browse_detail_and_server_subtitle_endpoints(monkeypatch: py
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=1, username="admin")
 
     with TestClient(app) as client:
-        assert client.get("/api/v1/mediaserver/browse", params={"server": "Emby"}).json()["data"]["total_count"] == 1
+        browse = client.get("/api/v1/mediaserver/browse", params={"server": "Emby"}).json()["data"]
+        assert browse["total_count"] == 1
+        assert browse["items"][0]["unplayed_count"] == 8
         assert client.get("/api/v1/mediaserver/filters", params={"server": "Emby"}).json()["data"]["genres"] == ["科幻"]
         assert client.get("/api/v1/mediaserver/detail", params={"server": "Emby", "itemid": "ep-1"}).json()["data"]["item_id"] == "ep-1"
         assert len(client.get("/api/v1/mediaserver/seasons", params={"server": "Emby", "itemid": "series-1"}).json()["data"]) == 1
@@ -777,3 +884,311 @@ def test_mediaserver_browse_endpoints_error_and_subtitle_branches(monkeypatch: p
     )
     detail_auto = client.get("/mediaserver/detail", params={"itemid": "m1"})
     assert detail_auto.status_code == 200 and detail_auto.json()["data"]["item_id"] == "m1"
+
+
+def test_chapters_normalize_untrusted_times_without_fabricating_sections() -> None:
+    """
+    章节时间按毫秒去重排序，拒绝布尔值、非有限数、负数与超出当前版本的时间。
+    """
+    entries = [(900000000, "正片"), (0, ""), (0, "Opening"), (True, "错误"),
+               (-10000, "错误"), (float("inf"), "错误"), (float("nan"), "错误"),
+               (36000000000, "片尾外"), ("50000", "错误")]
+    chapters = MediaServerChapter.from_entries(entries, units_per_ms=10000, duration_ms=3600000)
+    assert [(c.start_ms, c.title) for c in chapters] == [(0, "Opening"), (90000, "正片")]
+    assert MediaServerChapter.from_entries([]) == []
+
+
+@pytest.mark.parametrize("server_type,prefix", [("emby", "emby/"), ("jellyfin", "")])
+@pytest.mark.parametrize("played", [True, False])
+def test_explicit_played_uses_bound_identity_and_correct_http_verb(monkeypatch, server_type, prefix, played):
+    """
+    标记和取消必须使用同一绑定身份及对应 HTTP 动词，不能伪造会话进度。
+
+    :param monkeypatch: 受控替身管理器
+    :param server_type: 媒体服务器协议
+    :param prefix: 对应协议的 API 前缀
+    :param played: 目标已播放状态
+    """
+    from app.modules._base import embybrowse
+
+    http = Mock()
+    identity = _mock_response({"Id": "bound-user"})
+    receipt = _mock_response(None, 204)
+    http.get_res.return_value = identity
+    http.post_res.return_value = receipt
+    http.delete_res.return_value = receipt
+    factory = Mock(return_value=http)
+    monkeypatch.setattr(embybrowse, "RequestUtils", factory)
+
+    assert emby_set_played(
+        "http://media.test/", "episode-1", played=played,
+        user_token="bound-token", username="remote-user", server_type=server_type,
+    ) is True
+    assert "bound-token" in factory.call_args.kwargs["headers"]["Authorization"]
+    http.get_res.assert_called_once_with("http://media.test/Users/Me", params={"api_key": "bound-token"})
+    writer = http.post_res if played else http.delete_res
+    other = http.delete_res if played else http.post_res
+    writer.assert_called_once_with(
+        f"http://media.test/{prefix}Users/bound-user/PlayedItems/episode-1",
+        params={"api_key": "bound-token"}, allow_redirects=False,
+    )
+    other.assert_not_called()
+    identity.close.assert_called_once()
+    receipt.close.assert_called_once()
+
+
+@pytest.mark.parametrize("status", [401, 403, 500])
+def test_explicit_played_identity_failure_never_writes(monkeypatch, status):
+    """
+    无法确认绑定用户时停止写入，不能使用配置账号补全身份。
+
+    :param monkeypatch: 受控替身管理器
+    :param status: 身份接口失败码
+    """
+    from app.modules._base import embybrowse
+
+    http = Mock()
+    http.get_res.return_value = _mock_response({}, status)
+    monkeypatch.setattr(embybrowse, "RequestUtils", Mock(return_value=http))
+    assert emby_set_played("http://media.test/", "ep", played=True, user_token="bound") is False
+    http.post_res.assert_not_called()
+    http.delete_res.assert_not_called()
+
+
+@pytest.mark.parametrize("played", [True, False])
+@pytest.mark.parametrize("status", [200, 204, 401, 403, 500])
+def test_explicit_plex_played_receipt_and_personal_token(monkeypatch, played, status):
+    """
+    Plex 标记与取消使用个人令牌，并保留服务器拒绝写入的结果。
+
+    :param monkeypatch: 受控替身管理器
+    :param played: 目标已播放状态
+    :param status: Plex 写入回执状态码
+    """
+    from app.modules._base import plexbrowse
+
+    http = Mock()
+    receipt = _mock_response(None, status)
+    http.get_res.return_value = receipt
+    factory = Mock(return_value=http)
+    monkeypatch.setattr(plexbrowse, "RequestUtils", factory)
+    assert plex_set_played("http://plex.test/", "personal-token", "42", played=played) is (status in {200, 204})
+    factory.assert_called_once_with(headers={"X-Plex-Token": "personal-token"}, timeout=15)
+    action = "scrobble" if played else "unscrobble"
+    http.get_res.assert_called_once_with(
+        f"http://plex.test/:/{action}",
+        params={"identifier": "com.plexapp.plugins.library", "key": "42"}, allow_redirects=False,
+    )
+    receipt.close.assert_called_once()
+
+
+@pytest.mark.parametrize("played", [True, False])
+@pytest.mark.parametrize("bound,confirmed,expected_status", [(True, True, 200), (True, False, 502), (False, True, 403)])
+def test_played_endpoint_requires_current_binding_and_confirmed_write(monkeypatch, played, bound, confirmed, expected_status):
+    """
+    端点只接受当前用户绑定凭据，取消已播放的 False 数据仍是成功回执。
+
+    :param monkeypatch: 受控替身管理器
+    :param played: 目标已播放状态
+    :param bound: 当前用户是否有有效绑定
+    :param confirmed: 媒体服务器是否确认写入
+    :param expected_status: HTTP 预期状态码
+    """
+    app = FastAPI()
+    app.include_router(mediaserver.router, prefix="/mediaserver")
+    app.dependency_overrides[mediaserver.verify_token] = lambda: SimpleNamespace(username="local-user")
+    binding = SimpleNamespace(token="bound-token", remote_username="remote-user") if bound else None
+    lookup = Mock(return_value=binding)
+    setter = Mock(return_value=confirmed)
+    monkeypatch.setattr(mediaserver, "get_user_mediaserver_credential", lookup)
+    monkeypatch.setattr(MediaServerChain, "set_played", setter)
+
+    response = TestClient(app).post("/mediaserver/played", json={"server": "home", "item_id": "ep", "played": played})
+
+    assert response.status_code == expected_status
+    lookup.assert_called_once_with("local-user", "home")
+    if bound:
+        setter.assert_called_once_with("home", "ep", played=played, user_token="bound-token", username="remote-user")
+    else:
+        setter.assert_not_called()
+    if expected_status == 200:
+        assert response.json()["success"] is True
+        assert response.json()["data"] is played
+
+
+@pytest.mark.parametrize("patch", [{"played": "false"}, {"played": 1}, {"server": " "}, {"item_id": ""}, {"item_id": ".."}, {"item_id": "../../Users"}, {"user_token": "injected"}])
+def test_played_request_rejects_ambiguous_or_injected_identity(patch):
+    """
+    写请求拒绝含糊布尔值、空标识及客户端注入的凭据。
+
+    :param patch: 非法请求字段
+    """
+    from pydantic import ValidationError
+
+    from app.schemas.mediaserver import MediaServerPlayedRequest
+
+    with pytest.raises(ValidationError):
+        MediaServerPlayedRequest.model_validate({"server": "home", "item_id": "ep", "played": False, **patch})
+
+
+@pytest.mark.parametrize("client_type", ["emby", "jellyfin"])
+@pytest.mark.parametrize("identity_status", [200, 401])
+def test_bound_browse_configuration_never_uses_admin_identity(monkeypatch, client_type, identity_status):
+    """
+    浏览使用绑定令牌确认用户，认证失败不能改用配置账号或管理员。
+
+    :param monkeypatch: 受控替身管理器
+    :param client_type: Emby 或 Jellyfin 客户端
+    :param identity_status: 绑定身份查询结果
+    """
+    from importlib import import_module
+
+    module = import_module(f"app.modules.{client_type}.{client_type}")
+    client = getattr(module, "Emby" if client_type == "emby" else "Jellyfin").__new__(
+        getattr(module, "Emby" if client_type == "emby" else "Jellyfin")
+    )
+    client._host = "http://media.test/"
+    client._apikey = "admin-token"
+    client._playhost = None
+    client.user = "admin"
+    client.get_user = Mock(side_effect=AssertionError("不能借用管理员"))
+    http = Mock()
+    http.get_res.return_value = _mock_response({"Id": "bound-user"}, identity_status)
+    monkeypatch.setattr(module, "RequestUtils", Mock(return_value=http))
+
+    cfg = client._browse_config("remote-user", user_token="bound-token")
+
+    if identity_status == 200:
+        assert cfg.user_id == "bound-user"
+        assert cfg.api_key == "bound-token"
+        assert cfg.request_factory() is http
+    else:
+        assert cfg is None
+    client.get_user.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [True, False])
+def test_browse_options_preserve_bound_identity_or_refuse_invalid_binding(monkeypatch, invalid):
+    """
+    浏览身份沿用服务端绑定记录，失效绑定不得退回本地同名用户。
+
+    :param monkeypatch: 受控替身管理器
+    :param invalid: 绑定是否已失效
+    """
+    from fastapi import HTTPException
+
+    binding = SimpleNamespace(invalid=invalid, token="personal-token", remote_username="remote-user")
+    lookup = Mock(return_value=binding)
+    monkeypatch.setattr(mediaserver, "get_user_mediaserver_credential", lookup)
+    if invalid:
+        with pytest.raises(HTTPException) as caught:
+            mediaserver._browse_user_options("local-user", "home")
+        assert caught.value.status_code == 403
+    else:
+        assert mediaserver._browse_user_options("local-user", "home") == {
+            "username": "remote-user", "user_token": "personal-token",
+        }
+    lookup.assert_called_once_with("local-user", "home", include_invalid=True)
+
+
+def test_plex_bound_browse_failure_does_not_reuse_admin_client(monkeypatch):
+    """
+    Plex 绑定账号认证失败时不使用已有管理员 SDK 客户端。
+
+    :param monkeypatch: 受控替身管理器
+    """
+    from app.modules.plex import plex
+
+    client = plex.Plex.__new__(plex.Plex)
+    client._host = "http://plex.test/"
+    client._timeout = 10
+    client._plex = Mock()
+    factory = Mock(side_effect=RuntimeError("synthetic rejected"))
+    monkeypatch.setattr(plex, "PlexServer", factory)
+    assert client._browse_client("bound-token") is None
+    factory.assert_called_once_with("http://plex.test/", "bound-token", timeout=10)
+    assert client._browse_client(None) is client._plex
+
+
+@pytest.mark.parametrize("confirmed", [True, False, None])
+def test_chain_played_requires_explicit_module_confirmation(monkeypatch, confirmed):
+    """
+    写入链只把模块的明确 True 视作确认，保持目标状态与成功回执相互独立。
+
+    :param monkeypatch: 受控替身管理器
+    :param confirmed: 模块回执
+    """
+    chain = object.__new__(MediaServerChain)
+    dispatch = Mock(return_value=confirmed)
+    monkeypatch.setattr(chain, "run_module", dispatch)
+    assert chain.set_played("Home", "ep-1", played=False, user_token="bound", username="remote") is (confirmed is True)
+    dispatch.assert_called_once_with(
+        "mediaserver_set_played", server="Home", item_id="ep-1", played=False,
+        user_token="bound", username="remote",
+    )
+
+
+@pytest.mark.parametrize("user_token", [None, "bound-token"])
+@pytest.mark.parametrize("method,operation,item_args", [
+    ("browse_items", "mediaserver_browse_items", {}),
+    ("filter_options", "mediaserver_filter_options", {}),
+    ("item_detail", "mediaserver_item_detail", {"item_id": "ep-1"}),
+    ("seasons", "mediaserver_seasons", {"item_id": "series-1"}),
+    ("season_episodes", "mediaserver_season_episodes", {"item_id": "series-1"}),
+])
+def test_chain_queries_forward_bound_identity_without_changing_legacy_calls(monkeypatch, user_token, method, operation, item_args):
+    """
+    五类查询把绑定身份完整交给模块；未绑定时保留旧调用协议且不添加空令牌。
+
+    :param monkeypatch: 受控替身管理器
+    :param user_token: 可选个人绑定令牌
+    :param method: 查询链方法
+    :param operation: 对应模块操作
+    :param item_args: 查询条目标识
+    """
+    chain = object.__new__(MediaServerChain)
+    dispatch = Mock(return_value=None)
+    monkeypatch.setattr(chain, "run_module", dispatch)
+    assert getattr(chain, method)(server="Home", username="remote", user_token=user_token, **item_args) is None
+    assert dispatch.call_count == 1
+    assert dispatch.call_args.args == (operation,)
+    assert dispatch.call_args.kwargs["username"] == "remote"
+    assert dispatch.call_args.kwargs["server"] == "Home"
+    if user_token:
+        assert dispatch.call_args.kwargs["user_token"] == user_token
+    else:
+        assert "user_token" not in dispatch.call_args.kwargs
+
+
+@pytest.mark.parametrize("host,token,item_id", [("", "bound", "42"), ("http://plex.test", "", "42"), ("http://plex.test", "bound", "")])
+def test_plex_played_rejects_missing_identity_before_transport(monkeypatch, host, token, item_id):
+    """
+    Plex 写入缺少服务、个人令牌或条目标识时不发起网络请求。
+
+    :param monkeypatch: 受控替身管理器
+    :param host: 配置服务器地址
+    :param token: 个人令牌
+    :param item_id: 条目标识
+    """
+    from app.modules._base import plexbrowse
+
+    factory = Mock()
+    monkeypatch.setattr(plexbrowse, "RequestUtils", factory)
+    assert plex_set_played(host, token, item_id, played=True) is False
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_plex_played_transport_failure_has_no_success_receipt(monkeypatch, raises):
+    """
+    网络异常及空响应均保留失败，不能把无回执操作当作已播放成功。
+
+    :param monkeypatch: 受控替身管理器
+    :param raises: 传输是否抛出异常
+    """
+    from app.modules._base import plexbrowse
+
+    http = Mock()
+    http.get_res = Mock(side_effect=RuntimeError("synthetic failure")) if raises else Mock(return_value=None)
+    monkeypatch.setattr(plexbrowse, "RequestUtils", Mock(return_value=http))
+    assert plex_set_played("http://plex.test", "bound", "42", played=False) is False
