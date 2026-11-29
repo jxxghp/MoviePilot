@@ -163,6 +163,18 @@ class RefreshMediaItem(BaseModel):
     target_path: Optional[Path] = Field(default=None, description="目录")
 
 
+class MediaServerPlayedRequest(BaseModel):
+    """
+    显式修改当前绑定媒体账号的已播放状态；不接受客户端指定远端用户或令牌。
+    """
+
+    server: str = Field(..., min_length=1, description="目标媒体服务器配置名")
+    item_id: str = Field(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$", description="Emby/Jellyfin/Plex 媒体条目标识，只接受字母、数字、下划线和连字符")
+    played: bool = Field(..., strict=True, description="True 标记已播放，False 取消已播放")
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
 class MediaServerLibrary(BaseModel):
     """
     媒体服务器媒体库信息。

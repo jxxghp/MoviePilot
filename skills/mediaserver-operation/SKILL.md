@@ -304,3 +304,9 @@ retain their required dependencies, including music album completeness.
 Adapters translate supported options into remote request parameters. Servers may
 still return default attributes when their protocol cannot select those fields.
 See `docs/media-server-query.md` for the mappings and compatibility limits.
+
+Manual watched-state changes in the native App use REST `POST /api/v1/mediaserver/played`
+with `server`, `item_id`, and boolean `played`. This requires the current user's valid
+Emby/Jellyfin/Plex binding and never falls back to an administrator. A successful
+unmark returns `success=true,data=false`; refresh authoritative item and parent
+counts afterward. This REST route does not add a gateway or provider action.

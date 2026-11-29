@@ -498,3 +498,9 @@ New records returned by `download.history.list` may include `note.subscription_d
 Filling missing episodes remains an initial download even when quality upgrades are enabled.
 A pack containing both missing and previously downloaded episodes counts as an upgrade and retains both lists.
 Do not infer provenance from current subscription settings when an older history record has no marker.
+
+Manual watched-state changes in the native App use REST `POST /api/v1/mediaserver/played`
+with `server`, `item_id`, and boolean `played`. This requires the current user's valid
+Emby/Jellyfin/Plex binding and never falls back to an administrator. A successful
+unmark returns `success=true,data=false`; refresh authoritative item and parent
+counts afterward. This REST route does not add a gateway or provider action.

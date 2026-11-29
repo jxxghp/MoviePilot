@@ -386,6 +386,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         start_index: int = 0,
         limit: int = 30,
         username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerBrowsePage]:
         """
         分页浏览指定媒体服务器的媒体库内容并支持筛选、排序和搜索。
@@ -403,6 +404,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         :param start_index: 零基分页偏移
         :param limit: 单页数量上限
         :param username: 可选用户名
+        :param user_token: 可选绑定令牌，不允许由配置账号替代
         :return: 分页浏览模型；实例不存在或不支持时返回 None
         """
         server_obj = self.get_instance(server)
@@ -424,6 +426,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
                 start_index=start_index,
                 limit=limit,
                 username=username,
+                **({"user_token": user_token} if user_token else {}),
             ),
         )
         if page:
@@ -436,6 +439,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         server: str,
         library_id: Optional[str] = None,
         username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerFilterOptions]:
         """
         读取指定媒体库可用的风格、年份与排序筛选选项。
@@ -443,6 +447,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         :param server: 媒体服务器配置名称
         :param library_id: 可选媒体库标识
         :param username: 可选用户名
+        :param user_token: 可选绑定令牌，不允许由配置账号替代
         :return: 筛选项模型；实例不存在或不支持时返回 None
         """
         server_obj = self.get_instance(server)
@@ -451,7 +456,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
             return None
         return cast(
             Optional[_SchemaMediaServerFilterOptions],
-            getter(library_id=library_id, username=username),
+            getter(library_id=library_id, username=username, **({"user_token": user_token} if user_token else {})),
         )
 
     def mediaserver_item_detail(
@@ -459,6 +464,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         server: str,
         item_id: Union[str, int],
         username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerItemDetail]:
         """
         读取媒体服务器单个条目的完整详情（含多版本及音轨字幕轨道）。
@@ -466,6 +472,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         :param server: 媒体服务器配置名称
         :param item_id: 媒体服务器条目标识
         :param username: 可选用户名
+        :param user_token: 可选绑定令牌，不允许由配置账号替代
         :return: 详情模型；实例或条目不存在时返回 None
         """
         server_obj = self.get_instance(server)
@@ -474,7 +481,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
             return None
         detail = cast(
             Optional[_SchemaMediaServerItemDetail],
-            getter(str(item_id), username=username),
+            getter(str(item_id), username=username, **({"user_token": user_token} if user_token else {})),
         )
         if detail:
             detail.server = server
@@ -485,6 +492,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         server: str,
         item_id: Union[str, int],
         username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[list[_SchemaMediaServerBrowseItem]]:
         """
         读取电视剧的全部季卡片信息。
@@ -492,6 +500,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         :param server: 媒体服务器配置名称
         :param item_id: 电视剧条目标识
         :param username: 可选用户名
+        :param user_token: 可选绑定令牌，不允许由配置账号替代
         :return: 季卡片列表；实例不存在或不支持时返回 None
         """
         server_obj = self.get_instance(server)
@@ -500,7 +509,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
             return None
         seasons = cast(
             Optional[list[_SchemaMediaServerBrowseItem]],
-            getter(str(item_id), username=username),
+            getter(str(item_id), username=username, **({"user_token": user_token} if user_token else {})),
         )
         if seasons is not None:
             for season_item in seasons:
@@ -514,6 +523,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         season_id: Optional[str] = None,
         season: Optional[int] = None,
         username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[list[_SchemaMediaServerBrowseItem]]:
         """
         读取电视剧指定季的全部单集详情卡片。
@@ -523,6 +533,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         :param season_id: 可选季条目标识
         :param season: 可选季号
         :param username: 可选用户名
+        :param user_token: 可选绑定令牌，不允许由配置账号替代
         :return: 单集卡片列表；实例不存在或不支持时返回 None
         """
         server_obj = self.get_instance(server)
@@ -531,12 +542,31 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
             return None
         episodes = cast(
             Optional[list[_SchemaMediaServerBrowseItem]],
-            getter(str(item_id), season_id=season_id, season=season, username=username),
+            getter(str(item_id), season_id=season_id, season=season, username=username, **({"user_token": user_token} if user_token else {})),
         )
         if episodes is not None:
             for ep in episodes:
                 ep.server = server
         return episodes
+
+    def mediaserver_set_played(
+        self, server: str, item_id: str, played: bool, user_token: str,
+        username: Optional[str] = None,
+    ) -> Optional[bool]:
+        """
+        将显式已播放标记分发到目标客户端，不借用播放进度上报。
+
+        :param server: 媒体服务器配置名
+        :param item_id: 媒体条目标识
+        :param played: 目标已播放状态
+        :param user_token: 当前绑定账号令牌
+        :param username: 绑定时认证的远端用户名
+        :return: 写入结果；不支持时返回 None
+        """
+        setter = getattr(self.get_instance(server), "set_played", None)
+        if not callable(setter):
+            return None
+        return cast(bool, setter(item_id, played=played, user_token=user_token, username=username))
 
     def mediaserver_report_progress(
         self,
