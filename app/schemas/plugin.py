@@ -624,7 +624,10 @@ class PluginSidebarNavItem(BaseModel):
     section: str = Field(
         description="分组：start / discovery / subscribe / organize / system",
     )
-    permission: str = Field(default="admin", description="仅超级管理员可见")
+    permission: Optional[str] = Field(
+        default=None,
+        description="权限：subscribe / discovery / search / manage / admin",
+    )
     order: int = Field(default=0, description="同组内排序，越小越靠前")
 
 

@@ -326,9 +326,10 @@ class PluginProjection:
 
     def sidebar(self) -> List[Dict[str, Any]]:
         """
-        投影启用 Vue 插件的侧栏导航，并固定超级管理员权限及分区顺序。
+        投影启用 Vue 插件的侧栏导航，并规整权限、分区和顺序。
         """
         valid_sections = {"start", "discovery", "subscribe", "organize", "system"}
+        valid_permissions = {"subscribe", "discovery", "search", "manage", "admin"}
         items = []
         for plugin_id, plugin in self._items(None):
             if not plugin.get_state() or not supports_plugin_hook(
@@ -361,6 +362,11 @@ class PluginProjection:
                     section = str(raw.get("section") or "system").lower()
                     if section not in valid_sections:
                         section = "system"
+                    permission = raw.get("permission")
+                    if permission is not None and str(permission) not in valid_permissions:
+                        permission = None
+                    elif permission is not None:
+                        permission = str(permission)
                     try:
                         order = int(raw.get("order", 0))
                     except (TypeError, ValueError):
@@ -371,7 +377,7 @@ class PluginProjection:
                         "title": raw.get("title") or plugin.plugin_name,
                         "icon": raw.get("icon") or "mdi-puzzle",
                         "section": section,
-                        "permission": "admin",
+                        "permission": permission,
                         "order": order,
                     })
             except Exception as error:
