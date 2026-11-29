@@ -237,6 +237,61 @@ def test_activity_query_enforces_owner_history_and_stable_pagination(db):
     asyncio.run(query())
 
 
+def test_activity_query_applies_inclusive_exclusive_date_bounds_before_pagination(db):
+    """
+    日期上下界先于游标分页生效，同日多页保持顺序且越权订阅仍不可读。
+    """
+    db.watermark(Subscribe, SubscribeActivity)
+    subscribe = Subscribe(name="Example", username="owner", media_source="tmdb", media_id="9916967")
+    other = Subscribe(name="Other", username="other", media_source="tmdb", media_id="9916968")
+    db.add(subscribe, other)
+
+    @contextmanager
+    def sync_scope():
+        """
+        测试写入复用已隔离的数据库会话。
+        """
+        yield db.session
+
+    repository = TransactionalSubscriptionActivityRepository(sync_scope, async_session_scope)
+    snapshot = replace(_snapshot(username="owner"), id=subscribe.id, activity_key=subscribe.activity_key)
+    events = [
+        replace(SubscriptionActivityRun(snapshot, "refresh", "manual").snapshot(),
+                started_at="2026-10-11T23:59:59.999+00:00"),
+        replace(SubscriptionActivityRun(snapshot, "refresh", "manual").snapshot(),
+                started_at="2026-10-12T00:00:00.000+00:00"),
+        replace(SubscriptionActivityRun(snapshot, "refresh", "manual").snapshot(),
+                started_at="2026-10-12T06:00:00.000+00:00"),
+        replace(SubscriptionActivityRun(snapshot, "search", "manual").snapshot(),
+                started_at="2026-10-12T12:00:00.000+00:00"),
+        replace(SubscriptionActivityRun(snapshot, "refresh", "manual").snapshot(),
+                started_at="2026-10-13T00:00:00.000+00:00"),
+    ]
+    for event in events:
+        repository.save(event)
+
+    async def query():
+        """
+        验证含下界、不含上界和分页游标共同作用。
+        """
+        params = dict(
+            history=False, kind="refresh", since="2026-10-12T00:00:00.000+00:00",
+            until="2026-10-13T00:00:00.000+00:00", before=None, limit=1,
+        )
+        first, cursor = await repository.list_accessible(subscribe.id, "owner", False, **params)
+        assert len(first) == 1 and first[0].started_at == "2026-10-12T06:00:00.000+00:00"
+        second, next_cursor = await repository.list_accessible(subscribe.id, "owner", False, **{**params, "before": cursor})
+        assert len(second) == 1 and second[0].started_at == "2026-10-12T00:00:00.000+00:00"
+        assert next_cursor is None
+        empty = await repository.list_accessible(
+            subscribe.id, "owner", False, **{**params, "since": "2026-11-01T00:00:00.000+00:00", "until": "2026-11-02T00:00:00.000+00:00"}
+        )
+        assert empty == ([], None)
+        assert await repository.list_accessible(other.id, "owner", False, **params) is None
+
+    asyncio.run(query())
+
+
 def test_failed_submission_is_distinct_from_empty_and_recovery():
     """
     下载器拒绝是真实失败，恢复成功后清除失败计数而不重复关联资源。
