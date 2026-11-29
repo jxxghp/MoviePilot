@@ -2383,9 +2383,9 @@ class Telegram:
         if not self._telegram_token:
             return None
 
-        if not chat_id and not self._telegram_chat_id:
+        target_chat_id = chat_id or self._telegram_chat_id
+        if target_chat_id is None or target_chat_id == "":
             return None
-        target_chat_id: Union[str, int] = chat_id if chat_id else self._telegram_chat_id
         retries_left = TELEGRAM_RATE_LIMIT_MAX_RETRIES if wait_for_rate_limit else 0
         budget = TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS if wait_for_rate_limit else 0.0
         while True:

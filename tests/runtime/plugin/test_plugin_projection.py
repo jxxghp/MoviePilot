@@ -41,9 +41,9 @@ class _Plugin(SimpleNamespace):
         return self.plugin_name
 
 
-def test_projection_preserves_commands_and_api_adaptation():
+def test_projection_preserves_commands_and_api_adaptation() -> None:
     """
-    命令补 pid，API 补宿主路径与默认认证方式。
+    命令补 pid，API 只补宿主路径，未声明认证时保留旧路由参数结构。
     """
     command = {"cmd": "/demo"}
     api = {"path": "/items", "endpoint": object()}
@@ -57,12 +57,11 @@ def test_projection_preserves_commands_and_api_adaptation():
     assert projection.apis() == [{
         "path": "/Demo/items",
         "endpoint": api["endpoint"],
-        "auth": "apikey",
     }]
     assert api == {"path": "/items", "endpoint": api["endpoint"]}
 
 
-def test_projection_filters_disabled_stateful_hooks_but_keeps_api_contract():
+def test_projection_filters_disabled_stateful_hooks_but_keeps_api_contract() -> None:
     """
     禁用插件不暴露命令/服务/模块/动作，API 保持历史上的独立注册语义。
     """
@@ -80,7 +79,7 @@ def test_projection_filters_disabled_stateful_hooks_but_keeps_api_contract():
     assert projection.services() == []
     assert projection.modules() == {}
     assert projection.actions() == []
-    assert projection.apis() == [{"path": "/Demo/items", "auth": "apikey"}]
+    assert projection.apis() == [{"path": "/Demo/items"}]
 
 
 def test_projection_preserves_services_modules_actions_and_pid_filter():
@@ -197,7 +196,8 @@ def test_projection_serializes_public_media_source_sdk_model():
 @pytest.mark.parametrize("hook,method,healthy,expected", [
     ("get_service", "services", [{"id": "healthy"}], [{"id": "healthy"}]),
     ("get_module", "modules", {"message_parser": "handler"}, {("Healthy", "测试插件"): {"message_parser": "handler"}}),
-    ("get_api", "apis", [{"path": "/items"}], [{"path": "/Healthy/items", "auth": "apikey"}]),
+    ("get_api", "apis", [{"path": "/items"}], [{"path": "/Healthy/items"}]),
+    ("get_api", "apis", [{"path": "/items", "auth": "apikey"}], [{"path": "/Healthy/items", "auth": "apikey"}]),
 ])
 def test_projection_isolates_one_plugin_hook_failure(hook, method, healthy, expected):
     """
