@@ -796,7 +796,7 @@ def _finalize_music_group_context(
         preserve_selection: bool,
 ) -> tuple[Any, Optional[Union[MediaInfo, MusicInfo]]]:
     """
-    统一同一发行的专辑名称与分类，保留各曲艺人及用户明确选择。
+    统一同一发行的专辑名称、简体展示与分类，保留各曲艺人及用户明确选择。
     """
     if not isinstance(meta, MetaMusic) or not isinstance(info, MusicInfo):
         return meta, info
@@ -828,6 +828,10 @@ def _finalize_music_group_context(
             info.secondary_types = list(meta.secondary_types)
             info.field_sources["secondary_types"] = meta.field_sources.get("secondary_types", "album_tags")
     if local or grouped:
+        info = cast(MusicInfo, owner._transfer_media_chain()._simplify_recognized_music_info(info))
+        meta = deepcopy(meta)
+        for name in ("title", "artists", "album", "album_artist"):
+            setattr(meta, name, deepcopy(getattr(info, name)))
         finalized = owner._finalize_recognition_result(
             info, **({"allow_enrichment": False} if local else {"refresh": True}),
         )
