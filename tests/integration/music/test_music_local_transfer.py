@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from mutagen.flac import FLAC
 
+from app.application.audio import AudioMetadataHelper
 from app.application.classification.execution import ClassificationExecutionService
 from app.application.messaging.message import TemplateHelper
 from app.chain.media import MediaChain
@@ -32,7 +33,7 @@ def _tagged_files(directory: Path) -> list[Path]:
     """
     directory.mkdir()
     files = []
-    for disc, title in ((1, "晴天"), (2, "以父之名")):
+    for disc, title in ((1, "晴天"), (2, "愛在西元前")):
         path = directory / f"file-{disc}.flac"
         shutil.copyfile(Path(__file__).parents[2] / "fixtures/audio/silence.flac", path)
         audio = FLAC(path)
@@ -40,7 +41,7 @@ def _tagged_files(directory: Path) -> list[Path]:
             "title": [title], "artist": ["周杰倫"], "album": ["葉惠美"],
             "albumartist": ["周杰倫"], "date": ["2003"],
             "tracknumber": ["1"], "tracktotal": ["1"],
-            "discnumber": [str(disc)], "disctotal": ["2"],
+            "discnumber": [str(disc)], "disctotal": ["2"], "isrc": ["USQX91300105"],
         })
         audio.save()
         files.append(path)
@@ -94,10 +95,26 @@ def test_complete_tags_preview_offline_and_preserve_custom_category(tmp_path, mo
 
     def preview_plan(task, **_kwargs):
         """
-        执行真实模板渲染而不写库或复制文件，检查批次传入的最终音乐上下文。
+        验证最终上下文的命名与真实标签写入一致，仅改动独立测试副本。
         """
         assert task.mediainfo.library_category == "收藏"
         assert task.mediainfo.media_id is None
+        artist, album = ("周杰伦", "叶惠美") if simplified else ("周杰倫", "葉惠美")
+        assert task.mediainfo.artists == [artist]
+        assert task.mediainfo.album_artist == artist
+        assert task.mediainfo.album == album
+        assert task.mediainfo.isrc == "USQX91300105"
+        assert (task.meta.title, task.meta.artists, task.meta.album, task.meta.album_artist) == (
+            task.mediainfo.title, [artist], album, artist,
+        )
+        copy = tmp_path / f"scraped-{task.mediainfo.disc_number}.flac"
+        shutil.copyfile(task.fileitem.path, copy)
+        assert AudioMetadataHelper.write(copy, task.mediainfo)
+        tags = FLAC(copy)
+        assert tags["artist"] == tags["albumartist"] == [artist]
+        assert tags["album"] == [album]
+        expected_title = ("爱在西元前" if simplified else "愛在西元前") if task.mediainfo.disc_number == 2 else "晴天"
+        assert tags["title"] == [expected_title]
         context = TemplateHelper().builder.build(
             meta=task.meta, mediainfo=task.mediainfo, file_extension=".flac", include_raw_objects=False,
         )
@@ -127,9 +144,10 @@ def test_complete_tags_preview_offline_and_preserve_custom_category(tmp_path, mo
     assert [item.music.disc_number for item in projected.items] == [1, 2]
     assert [item.source_item.path for item in projected.items] == [str(path) for path in paths]
     artist, album = ("周杰伦", "叶惠美") if simplified else ("周杰倫", "葉惠美")
+    second_title = "爱在西元前" if simplified else "愛在西元前"
     assert destinations == [
         f"收藏/{artist}/{album} (2003)/Disc 1/01 - 晴天.flac",
-        f"收藏/{artist}/{album} (2003)/Disc 2/01 - 以父之名.flac",
+        f"收藏/{artist}/{album} (2003)/Disc 2/01 - {second_title}.flac",
     ]
     assert [hashlib.sha256(path.read_bytes()).digest() for path in paths] == hashes
     for operation in online:

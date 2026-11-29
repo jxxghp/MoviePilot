@@ -2038,3 +2038,54 @@ def test_batch_and_delete_authorization_http_validate_versions_and_web_administr
         assert client.request("DELETE", f"/authorization/{member.id}", json={"expected_updated_at": current["updated_at"], "confirm_approved": True}).status_code == 200
         user.account_type = "channel"
         assert client.post("/authorization/batch", json={"action": "delete", "members": [target]}).status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict_delivery", [False, True])
+async def test_scheduled_tool_delivery_preserves_strict_confirmation_and_revocation(
+    channel_authorization, monkeypatch, strict_delivery,
+):
+    """
+    工具任务先复核当前授权并固定私聊，再保留严格投递失败；撤权后不再调用发送。
+
+    :param channel_authorization: 当前隔离授权服务与真实用户仓储
+    :param monkeypatch: 隔离最终渠道 I/O
+    :param strict_delivery: 调用者是否要求收到实际平台确认
+    """
+    from app.agent.tools.base import ToolChain
+    from app.agent.tools.impl.send_message import SendMessageTool
+
+    service, configs, _ = channel_authorization
+    member = _approve(service, scopes=("search", "schedule"))
+    tool = SendMessageTool(session_id="merge-scheduled", user_id=member.sender_id)
+    tool.set_message_attr(channel=member.channel, source="机器人A", username="成员")
+    tool.set_agent_context({
+        "scheduled_authorization_id": member.id,
+        "execution_user_id": member.user_id,
+        "execution_user_identity": member.user_identity,
+        "original_chat_id": "old-group",
+    })
+    notify = AsyncMock()
+    monkeypatch.setattr(ToolChain, "async_post_message", notify)
+    configs[0].name = "当前连接"
+    message = Message(title="任务完成", original_chat_id="old-group", thread_id="old-thread")
+
+    await tool.send_message(message, strict_delivery=strict_delivery)
+
+    outgoing = notify.await_args.args[0]
+    assert outgoing.private_delivery and outgoing.delivery_kind == "task_result"
+    assert outgoing.delivery_connection == (configs[0].id, configs[0].id)
+    assert outgoing.source == "当前连接" and outgoing.userid == member.sender_id
+    assert outgoing.original_chat_id is None and outgoing.thread_id is None
+    assert notify.await_args.kwargs == ({"_strict_delivery": True} if strict_delivery else {})
+    notify.reset_mock()
+    if strict_delivery:
+        notify.side_effect = RuntimeError("平台未确认")
+        with pytest.raises(RuntimeError, match="平台未确认"):
+            await tool.send_message(message, strict_delivery=True)
+        notify.reset_mock()
+        notify.side_effect = None
+    service.update(member.id, status="approved", role="member", scopes=("search",), reviewer_id=1)
+    with pytest.raises(PermissionError):
+        await tool.send_message(message, strict_delivery=strict_delivery)
+    notify.assert_not_awaited()

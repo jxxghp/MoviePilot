@@ -557,13 +557,17 @@ moviepilot config describe API_TOKEN --show-secrets
 - `LRCLIB_BASE_URL` 默认使用官方实例，也可指向兼容 LRCLIB API 的自建实例；`LYRICS_BATCH_TIMEOUT` 限制单次专辑刮削的在线歌词总预算，`LYRICS_PROVIDER_RETRY_MAX_WAIT` 决定长 `Retry-After` 进入来源冷却而非阻塞批次
 - `AMLL_BASE_URL` 默认使用无需 API Key 的 AMLL TTML API，也可指向兼容原生接口的自建实例。来源优先按 ISRC 查询，再严格核对歌曲、艺术家及已有专辑信息；下载的 TTML 主唱时间轴转换为 Lyricsfile 和 LRC，限流时短暂冷却并让其他歌词来源继续处理
 - `THEAUDIODB_API_KEY` 用于音乐元数据及纯文本歌词兜底，默认 `123` 为官方公开 V1 Key；额外歌词来源可通过插件提供，接入方式见[歌词插件开发说明](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/faq/21-register-lyrics-provider.md)
-- `MUSIC_METADATA_TO_SIMPLIFIED` 默认开启；开启后会将识别结果中的曲名、艺术家、专辑和分类等标准音乐元数据转换为简体中文，不转换歌词与来源原始响应
+- `MUSIC_METADATA_TO_SIMPLIFIED` 默认开启；开启后会将在线识别及本地标签、CUE 整理中的曲名、艺术家、专辑和分类等标准音乐元数据转换为简体中文，命名与音频标签使用同一结果，不转换歌词、来源原始响应或音乐身份标识。关闭后保留原文；已有音频标签需要按刮削策略重新写入
 - `MUSIC_COVER_FILE_PATTERNS` 控制同目录音乐封面的文件名匹配与选择顺序，逗号分隔、大小写不敏感；附加文件整理和内嵌封面回退共用此配置
 - `RMT_LYRICSEXT` 控制目录监控、工作流扫描和整理链识别的歌词文件后缀，逗号分隔，默认 `.lrc`；音乐仍兼容历史 `.txt` 和 `.lyricsfile.yaml` 旁挂文件
 - `MUSIC_LYRICS_TO_SIMPLIFIED` 默认关闭，独立控制生成的 `.lrc` / `.txt` 歌词正文转简体；时间轴、LRC 标签及来源 Lyricsfile 保持原样。已有歌词仍遵循原刮削策略，需要转换时选择“总是刮削”重新刮削
 - `MUSIC_RELEASE_REGION_PRIORITY` 与 `MUSIC_RELEASE_SCRIPT_PRIORITY` 分别使用逗号分隔的 ISO 3166-1 地区代码和 ISO 15924 文字代码；仅在 MusicBrainz 候选结构同样可信时作为发行版本排序依据，最多使用前三项
 - `MUSIC_TRACK_MATCH` 控制自动整理音乐专辑（及配套专辑刮削）的曲目对齐方式，支持 `strict`（默认，严格校验时长与曲目唯一对位，失败挂起待手动）、`fallback_ignore_duration`（优先严格校验，仅在严格对位未命中时回落忽略时长重试，严格多版本歧义仍保持挂起）和 `ignore_duration`（直接跳过物理时长比较，按曲名、碟号与曲序做双向唯一对位）；不会启用按文件顺序盲套
 - `config describe` 显示单个配置项的类型、默认值和当前值
+
+音乐标签写入时，`DATE` 优先使用发行年份，其次使用展示年份或首发年份；首发年份仍单独保存在
+`ORIGINALDATE`。只有 `YEAR` 的 FLAC 等文本标签文件会补齐 `DATE`，其他容器使用各自的原生日期字段；
+同年的完整日期不会被截断成年份，标签仍遵循原有补缺或覆盖策略。
 
 ## 数据库备份命令
 

@@ -133,6 +133,20 @@ Server 使用独立 SQL 表长期保存关系，不属于识别缓存清理范�
 
 ### iOS 媒体流与电视剧选集
 
+`library.latest`（`GET /api/v1/mediaserver/latest`）为当前查询账号返回最新入库条目，新增可空
+`item_type`、`played`、`unplayed_count`。Emby/Jellyfin/Plex 的 Series/Season 未看集数只统计已有未看集，
+不统计缺集；电影没有集数角标。旧服务、字段缺失或不支持观看状态时保留 `null`，不可补零或据入库标记判定已看完。
+绑定凭据优先且失效不回退管理员，详情见 [媒体查询内容契约](media-server-query.md)。
+
+`GET /api/v1/mediaserver/browse` 与 `/seasons` 的条目也提供可空、非负的 `unplayed_count`。
+Emby 系使用实际查询用户在当前剧集或季上的 `UserData.UnplayedItemCount`，不按 `child_count` 推算。
+客户端应优先展示正数未看计数，只有明确 `played=true` 且没有相反计数时显示已看完；未知时隐藏观看角标。
+
+`POST /api/v1/mediaserver/played` 接收 `server`、`item_id` 和严格布尔值 `played`，
+为当前用户有效绑定的 Emby/Jellyfin/Plex 账号标记或取消已播放。未绑定或失效返回 403，
+远端未确认写入返回 502；成功时 `data` 为目标状态，取消时 `success=true,data=false`。
+不接收客户端传入的远端用户或令牌，不回退配置账号，也不伪造播放事件。写入后重新查询分集、详情和未看计数。
+
 `GET /api/v1/mediaserver/search?keyword=...&type=电视剧&type=音乐&limit=40` 按关键词调用
 已启用媒体服务器的搜索接口，返回支持的电视剧与音乐单曲；未指定 `type` 时默认搜索两类。
 每条结果包含服务器配置名 `server`、可播放条目标识 `item_id` 和签名海报地址 `image`，供 App
@@ -164,6 +178,8 @@ HTTP(S) 重定向逐跳校验；私有网络目标必须属于已配置的媒体
 若上游不支持 Range 且无法本地回退，接口以 `501` 拒绝无法可靠跳转的请求；当前接口不转码。
 媒体服务器鉴权参数只保留在后端代理请求中，不进入 App 清单或网页桥。外挂字幕与 LRC 歌词仍只在
 MoviePilot 可读取同目录文件时返回，缺少本地挂载不影响媒体服务器原始流播放。
+`stream-info` 同时返回 `chapters: [{start_ms, title, image_url}]`：时间以毫秒计，严格递增，点击可直接跳转；无章节时为 `[]`。Emby/Jellyfin 系与 Plex 沿用条目详情请求获取章节，不额外探测视频文件。章节按当前 `media_source_id` 选择；非默认剪辑版本缺少独立章节时不复用默认版本时间。当前 `image_url` 为 `null`，不返回含服务器凭据的上游图片地址。
+
 `stream-info`、媒体资源及季集查询支持可选 `server` 参数；客户端应沿用搜索或音乐匹配返回的服务器，
 避免不同服务器复用条目 ID 时播放错误内容。
 
@@ -219,8 +235,10 @@ Agent/MCP 网关要求更新对象非空，且拒绝把 `***` 等宿主脱敏占
   `submission_type`（`initial` / `upgrade`）、`best_version_full` 及两类集数。
   活动可从订阅历史继续查看，恢复重试按资源去重，不重复累计成功回执。
 - `GET /api/v1/subscribe/execution/batches` 及其 `/{batch_id}` 详情返回 `download_counts`、
-  `downloads` 和 `downloads_omitted`。分类数量按成功下载任务计数，与搜索任务完成数量独立；
-  明细最多 100 条，裁剪不影响总量，访问权限沿用整批订阅归属校验。
+  `downloads` 和 `downloads_omitted`，并在各搜索任务快照中提供 `rejected_count` 与
+  `rejection_reasons` 以区分“站点无相关资源”与“候选资源被分辨率/质量/规则过滤”。
+  分类数量按成功下载任务计数，与搜索任务完成数量独立；明细最多 100 条，裁剪不影响总量，
+  访问权限沿用整批订阅归属校验。
 - 下载历史的 `note.subscription_download` 保留同一来源，`note.source` 继续保留原入口信息。
   下载处理上下文在持久事件恢复后保留该来源，已冻结的通知保持模板渲染结果。
 

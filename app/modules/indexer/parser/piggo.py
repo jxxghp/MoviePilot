@@ -5,6 +5,7 @@
 import json
 import math
 import re
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Optional
 
 import app.modules.indexer.spider.piggo as piggo_rules
@@ -243,7 +244,10 @@ class PiggoSiteUserInfo(SiteParserBase):
         self.upload = self._profile["upload"]
         self.download = self._profile["download"]
         self.bonus = self._profile["bonus"]
-        self.ratio = self.upload / self.download if self.download else 0.0
+        # 使用十进制四舍五入，避免浮点尾数及恰好半分位时的偶数舍入。
+        self.ratio = float((Decimal(self.upload) / Decimal(self.download)).quantize(
+            Decimal("0.001"), rounding=ROUND_HALF_UP
+        )) if self.download else 0.0
         self.seeding, self.seeding_info = len(seeding), seeding_info
         self.seeding_size = sum(item[1] for item in seeding_info)
         self.leeching, self.leeching_size = len(leeching), sum(int(item["size"]) for item in leeching)

@@ -721,7 +721,10 @@
     "需要使用网页登录的管理员账号": "Sign in with a local administrator account in the web app",
     "目标账号已变化或停用，请刷新后重试": "The selected account changed or is disabled. Refresh and try again.",
     "记录已变化、已确认归属或目标账号已有相同订阅，请刷新后核对": "The record changed, already has an owner, or duplicates a subscription for this account. Refresh and review it again.",
-    "渠道账号缺少下载归属标识": "The channel account has no download ownership identity"
+    "渠道账号缺少下载归属标识": "The channel account has no download ownership identity",
+    "媒体服务器账号绑定已失效，请重新绑定": "The media server account binding has expired. Please bind the account again.",
+    "请先绑定有效的媒体服务器账号": "Please bind a valid media server account first.",
+    "媒体服务器未确认修改，请检查账号权限与服务支持": "The media server did not confirm the change. Please check account permissions and server support."
   },
   "message_patterns": [
     {
