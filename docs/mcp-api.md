@@ -2,6 +2,16 @@
 
 本文面向通过 MCP 调用 MoviePilot 的外部 Agent 和工具开发者。接入后，客户端通过工具目录发现能力，按 JSON Schema 构造参数，并根据业务结果判断操作是否完成。
 
+### 订阅活动日期筛选（REST）
+
+`GET /api/v1/subscribe/{id}/activity` 保留 `history`、`kind`、`days`、`before` 与 `limit`。
+需要精确查询本地日期时，使用带时区的起始时间（`since`）和截止时间（`until`），两者必须成对提供；
+起始时间包含边界，截止时间不包含边界，且不能与最近天数（`days`）同时提供。
+无时区、缺少一端、截止时间不晚于起始时间或组合冲突时返回 `422`。
+服务端将边界归一化为 UTC 毫秒精度后再查询，响应分页对象增加
+`supports_date_filter: true`。该字段用于客户端判断后端能力，不新增 MCP operation；未提供边界时
+`days` 的旧行为不变。
+
 ### 已有的跨来源 TMDB 对应关系
 
 登录用户可通过 `GET /api/v1/media/mapping` 查询非 TMDB 影视来源已有的对应关系，
