@@ -1108,3 +1108,87 @@ def test_plex_bound_browse_failure_does_not_reuse_admin_client(monkeypatch):
     assert client._browse_client("bound-token") is None
     factory.assert_called_once_with("http://plex.test/", "bound-token", timeout=10)
     assert client._browse_client(None) is client._plex
+
+
+@pytest.mark.parametrize("confirmed", [True, False, None])
+def test_chain_played_requires_explicit_module_confirmation(monkeypatch, confirmed):
+    """
+    写入链只把模块的明确 True 视作确认，保持目标状态与成功回执相互独立。
+
+    :param monkeypatch: 受控替身管理器
+    :param confirmed: 模块回执
+    """
+    chain = object.__new__(MediaServerChain)
+    dispatch = Mock(return_value=confirmed)
+    monkeypatch.setattr(chain, "run_module", dispatch)
+    assert chain.set_played("Home", "ep-1", played=False, user_token="bound", username="remote") is (confirmed is True)
+    dispatch.assert_called_once_with(
+        "mediaserver_set_played", server="Home", item_id="ep-1", played=False,
+        user_token="bound", username="remote",
+    )
+
+
+@pytest.mark.parametrize("user_token", [None, "bound-token"])
+@pytest.mark.parametrize("method,operation,item_args", [
+    ("browse_items", "mediaserver_browse_items", {}),
+    ("filter_options", "mediaserver_filter_options", {}),
+    ("item_detail", "mediaserver_item_detail", {"item_id": "ep-1"}),
+    ("seasons", "mediaserver_seasons", {"item_id": "series-1"}),
+    ("season_episodes", "mediaserver_season_episodes", {"item_id": "series-1"}),
+])
+def test_chain_queries_forward_bound_identity_without_changing_legacy_calls(monkeypatch, user_token, method, operation, item_args):
+    """
+    五类查询把绑定身份完整交给模块；未绑定时保留旧调用协议且不添加空令牌。
+
+    :param monkeypatch: 受控替身管理器
+    :param user_token: 可选个人绑定令牌
+    :param method: 查询链方法
+    :param operation: 对应模块操作
+    :param item_args: 查询条目标识
+    """
+    chain = object.__new__(MediaServerChain)
+    dispatch = Mock(return_value=None)
+    monkeypatch.setattr(chain, "run_module", dispatch)
+    assert getattr(chain, method)(server="Home", username="remote", user_token=user_token, **item_args) is None
+    assert dispatch.call_count == 1
+    assert dispatch.call_args.args == (operation,)
+    assert dispatch.call_args.kwargs["username"] == "remote"
+    assert dispatch.call_args.kwargs["server"] == "Home"
+    if user_token:
+        assert dispatch.call_args.kwargs["user_token"] == user_token
+    else:
+        assert "user_token" not in dispatch.call_args.kwargs
+
+
+@pytest.mark.parametrize("host,token,item_id", [("", "bound", "42"), ("http://plex.test", "", "42"), ("http://plex.test", "bound", "")])
+def test_plex_played_rejects_missing_identity_before_transport(monkeypatch, host, token, item_id):
+    """
+    Plex 写入缺少服务、个人令牌或条目标识时不发起网络请求。
+
+    :param monkeypatch: 受控替身管理器
+    :param host: 配置服务器地址
+    :param token: 个人令牌
+    :param item_id: 条目标识
+    """
+    from app.modules._base import plexbrowse
+
+    factory = Mock()
+    monkeypatch.setattr(plexbrowse, "RequestUtils", factory)
+    assert plex_set_played(host, token, item_id, played=True) is False
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_plex_played_transport_failure_has_no_success_receipt(monkeypatch, raises):
+    """
+    网络异常及空响应均保留失败，不能把无回执操作当作已播放成功。
+
+    :param monkeypatch: 受控替身管理器
+    :param raises: 传输是否抛出异常
+    """
+    from app.modules._base import plexbrowse
+
+    http = Mock()
+    http.get_res = Mock(side_effect=RuntimeError("synthetic failure")) if raises else Mock(return_value=None)
+    monkeypatch.setattr(plexbrowse, "RequestUtils", Mock(return_value=http))
+    assert plex_set_played("http://plex.test", "bound", "42", played=False) is False
