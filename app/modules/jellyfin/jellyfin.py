@@ -1632,7 +1632,7 @@ class Jellyfin:
         request = self._request(headers={"Authorization": f'MediaBrowser Token="{user_token}"'}) if user_token else self._request()
         user: Optional[Union[str, int]]
         if user_token:
-            user = emby_bound_user_id(request, self._host, user_token)
+            user = emby_bound_user_id(request, self._host, user_token, username=username)
         elif username:
             user = self.get_user(username)
         else:

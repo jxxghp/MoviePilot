@@ -627,6 +627,80 @@ def test_latest_emby_family_uses_bound_account_without_admin_fallback(emby_clien
     assert transport.get_res.call_count == 1
 
 
+@pytest.mark.parametrize("me_status", [404, 405, 500])
+def test_latest_bound_account_supports_servers_without_users_me(emby_client, me_status):
+    """
+    旧 Emby 不支持 Me 时精确匹配已绑定的远端用户名，仍以绑定令牌查询列表。
+
+    :param emby_client: 两种客户端及受控传输
+    :param me_status: 服务端不支持 Me 路径时返回的状态码
+    """
+    client, transport = emby_client
+    row = {**_movie(), "Type": "Series", "UserData": {"Played": False, "UnplayedItemCount": 8}}
+    responses = [
+        Mock(status_code=me_status),
+        _response([{"Id": "admin", "Name": "admin"}, {"Id": "bound-user", "Name": "remote-user"}]),
+        _response([row] if isinstance(client, Emby) else {"Items": [row]}),
+    ]
+    transport.get_res.side_effect = responses
+    client.get_user = Mock(side_effect=AssertionError("不能回退配置账号或管理员"))
+
+    items = client.get_latest(username="remote-user", user_token="bound-token")
+
+    assert items[0].unplayed_count == 8
+    calls = transport.get_res.call_args_list
+    assert calls[1].args[0].endswith("/Users")
+    assert calls[1].kwargs["params"] == {"api_key": "bound-token"}
+    assert "/Users/bound-user/Items" in calls[2].args[0]
+    assert calls[2].args[1]["api_key"] == "bound-token"
+    responses[0].close.assert_called_once()
+    responses[1].close.assert_called_once()
+
+
+@pytest.mark.parametrize("users", [None, {}, [], [{"Id": "admin", "Name": "admin"}],
+                                   [{"Id": True, "Name": "remote-user"}],
+                                   [{"Id": "one", "Name": "remote-user"},
+                                    {"Id": "two", "Name": "remote-user"}]])
+def test_latest_bound_name_lookup_never_substitutes_another_user(emby_client, users):
+    """
+    绑定用户无法唯一确认时停止查询，不能从其他用户或管理员补全观看状态。
+
+    :param emby_client: 两种客户端及受控传输
+    :param users: 用户列表的缺失、非法或身份不唯一响应
+    """
+    client, transport = emby_client
+    transport.get_res.side_effect = [Mock(status_code=500), _response(users)]
+    client.get_user = Mock(side_effect=AssertionError("不能回退配置账号或管理员"))
+
+    assert client.get_latest(username="remote-user", user_token="bound-token") is None
+    assert transport.get_res.call_count == 2
+
+
+@pytest.mark.parametrize("remote_username", ["remote-user", None])
+@pytest.mark.parametrize("page", [None, 1])
+def test_latest_endpoint_uses_bound_remote_identity(monkeypatch, remote_username, page):
+    """
+    端点把绑定的远端用户名传给查询，不把 MoviePilot 同名账号当成绑定身份。
+
+    :param monkeypatch: 当前案例的模块替身管理器
+    :param remote_username: 已绑定远端用户名或旧记录中的缺失值
+    :param page: 不分页或显式第一页查询
+    """
+    from app.api.endpoints import mediaserver
+
+    credential = SimpleNamespace(token="bound-token", remote_username=remote_username)
+    lookup = Mock(return_value=credential)
+    chain = Mock()
+    chain.latest.return_value = []
+    monkeypatch.setattr(mediaserver, "get_user_mediaserver_credential", lookup)
+    monkeypatch.setattr(mediaserver, "MediaServerChain", Mock(return_value=chain))
+
+    assert mediaserver.latest(server="home", page=page, userinfo=SimpleNamespace(username="local-user")) == []
+    lookup.assert_called_once_with("local-user", "home")
+    assert chain.latest.call_args.kwargs["username"] == remote_username
+    assert chain.latest.call_args.kwargs["user_token"] == "bound-token"
+
+
 @pytest.mark.parametrize(
     "item_type,attributes,expected",
     [

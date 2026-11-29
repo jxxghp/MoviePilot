@@ -1380,12 +1380,13 @@ def latest(
     """
     credential = get_user_mediaserver_credential(userinfo.username, server)
     user_options = {"user_token": credential.token} if credential else {}
+    query_username = credential.remote_username if credential else userinfo.username
     if page is None or page < 1:
         return _require_mediaserver_result(
             MediaServerChain().latest(
                 server=server,
                 count=count,
-                username=userinfo.username,
+                username=query_username,
                 query=_LATEST_QUERY,
                 **user_options,
             )
@@ -1400,7 +1401,7 @@ def latest(
         MediaServerChain().latest(
             server=server,
             count=fetch_count,
-            username=userinfo.username,
+            username=query_username,
             query=_LATEST_QUERY,
             **user_options,
         )
