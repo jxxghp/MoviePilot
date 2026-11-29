@@ -129,6 +129,10 @@ Server 使用独立 SQL 表长期保存关系，不属于识别缓存清理范�
 不统计缺集；电影没有集数角标。旧服务、字段缺失或不支持观看状态时保留 `null`，不可补零或据入库标记判定已看完。
 绑定凭据优先且失效不回退管理员，详情见 [媒体查询内容契约](media-server-query.md)。
 
+`GET /api/v1/mediaserver/browse` 与 `/seasons` 的条目也提供可空、非负的 `unplayed_count`。
+Emby 系使用实际查询用户在当前剧集或季上的 `UserData.UnplayedItemCount`，不按 `child_count` 推算。
+客户端应优先展示正数未看计数，只有明确 `played=true` 且没有相反计数时显示已看完；未知时隐藏观看角标。
+
 `GET /api/v1/mediaserver/search?keyword=...&type=电视剧&type=音乐&limit=40` 按关键词调用
 已启用媒体服务器的搜索接口，返回支持的电视剧与音乐单曲；未指定 `type` 时默认搜索两类。
 每条结果包含服务器配置名 `server`、可播放条目标识 `item_id` 和签名海报地址 `image`，供 App

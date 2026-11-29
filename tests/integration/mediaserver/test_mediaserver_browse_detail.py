@@ -70,6 +70,81 @@ def _emby_config(http_mock: Mock) -> EmbyBrowseConfig:
     )
 
 
+@pytest.mark.parametrize("server_type,api_prefix", [("emby", "emby/"), ("jellyfin", ""), ("zspace", "emby/"), ("ugreen", "")])
+@pytest.mark.parametrize(
+    "item_type,user_data,expected",
+    [
+        ("Series", {"Played": False, "UnplayedItemCount": 8}, (False, 8)),
+        ("Season", {"Played": True, "UnplayedItemCount": 3}, (True, 3)),
+        ("Season", {"Played": True, "UnplayedItemCount": 0}, (True, 0)),
+        ("Series", {}, (None, None)),
+        ("Series", None, (None, None)),
+        ("Series", {"Played": "false", "UnplayedItemCount": -1}, (None, None)),
+        ("Series", {"UnplayedItemCount": True}, (None, None)),
+        ("Series", {"UnplayedItemCount": "8"}, (None, None)),
+        ("Series", {"UnplayedItemCount": 1.5}, (None, None)),
+        ("Movie", {"Played": True, "UnplayedItemCount": 8}, (True, None)),
+        ("Episode", {"Played": False, "UnplayedItemCount": 8}, (False, None)),
+    ],
+)
+def test_emby_browse_watch_state(server_type, api_prefix, item_type, user_data, expected) -> None:
+    """
+    浏览响应保留当前条目的真实观看状态，非法值未知且不能用子条目总数补齐。
+
+    :param server_type: 共用浏览映射的媒体服务器类型
+    :param api_prefix: 对应服务的接口前缀
+    :param item_type: 海报对应的条目范围
+    :param user_data: 服务端原样提供的用户状态
+    :param expected: 预期的看完标记与未看集数
+    """
+    http = Mock()
+    cfg = EmbyBrowseConfig(
+        host="http://media.test/", api_key="test-key", user_id="viewer-1",
+        server_type=server_type, api_prefix=api_prefix, request_factory=lambda: http,
+    )
+    http.get_res.return_value = _mock_response({"Items": [{
+        "Id": "item-1", "Name": "测试条目", "Type": item_type, "ChildCount": 99, "UserData": user_data,
+    }]})
+
+    page = emby_browse_items(cfg, library_id="tv")
+
+    assert page is not None
+    item = page.items[0]
+    assert (item.played, item.unplayed_count) == expected
+    assert item.model_dump()["unplayed_count"] == expected[1]
+    assert http.get_res.call_count == 1
+    url, params = http.get_res.call_args.args
+    assert url == f"http://media.test/{api_prefix}Users/viewer-1/Items"
+    assert params["EnableUserData"] == "true"
+
+
+def test_emby_browse_refresh_keeps_user_and_season_scopes() -> None:
+    """
+    刷新重新读取同一用户的数字，季列表不借用整剧或其他用户的计数，查询失败不重放旧结果。
+    """
+    http = Mock()
+    cfg = _emby_config(http)
+    series = {"Id": "series-1", "Name": "测试剧集", "Type": "Series", "UserData": {"UnplayedItemCount": 8}}
+    http.get_res.return_value = _mock_response({"Items": [series]})
+    assert emby_browse_items(cfg).items[0].unplayed_count == 8
+    http.get_res.return_value = _mock_response({"Items": [{**series, "UserData": {"UnplayedItemCount": 7}}]})
+    assert emby_browse_items(cfg).items[0].unplayed_count == 7
+    http.get_res.return_value = _mock_response({"Items": [{
+        "Id": "season-1", "Name": "第 1 季", "Type": "Season", "UserData": {"UnplayedItemCount": 3},
+    }]})
+    assert emby_seasons(cfg, "series-1")[0].unplayed_count == 3
+    assert http.get_res.call_args.args[1]["UserId"] == "user-1"
+    assert http.get_res.call_args.args[1]["EnableUserData"] == "true"
+    other_cfg = EmbyBrowseConfig(
+        host=cfg.host, api_key=cfg.api_key, user_id="viewer-2", server_type="emby", request_factory=lambda: http,
+    )
+    http.get_res.return_value = _mock_response({"Items": [{**series, "UserData": {"UnplayedItemCount": 2}}]})
+    assert emby_browse_items(other_cfg).items[0].unplayed_count == 2
+    assert "/Users/viewer-2/Items" in http.get_res.call_args.args[0]
+    http.get_res.return_value = _mock_response({}, status_code=403)
+    assert emby_browse_items(cfg) is None
+
+
 def test_emby_browse_filters_detail_seasons_episodes_and_subtitles() -> None:
     """验证 Emby 系浏览、筛选、三层详情、音轨字幕提取、流地址和进度回传。"""
     http = Mock()
@@ -368,7 +443,11 @@ def test_chain_signs_browse_and_detail_images(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_mediaserver_browse_detail_and_server_subtitle_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
-    """验证新 REST 端点及 stream-info / stream-subtitle 对服务端外挂字幕的代理支持。"""
+    """
+    验证浏览计数的 REST 序列化及 stream-info / stream-subtitle 对服务端外挂字幕的代理支持。
+
+    :param monkeypatch: 隔离媒体业务链与远程流代理
+    """
     chain = Mock()
     detail = MediaServerItemDetail(
         item_id="ep-1",
@@ -395,7 +474,7 @@ def test_mediaserver_browse_detail_and_server_subtitle_endpoints(monkeypatch: py
         ],
     )
     chain.browse_items.return_value = MediaServerBrowsePage(
-        items=[MediaServerBrowseItem(item_id="series-1", server="Emby", item_type="Series", title="测试剧集")],
+        items=[MediaServerBrowseItem(item_id="series-1", server="Emby", item_type="Series", title="测试剧集", unplayed_count=8)],
         total_count=1,
     )
     chain.filter_options.return_value = MediaServerFilterOptions(genres=["科幻"], years=[2025], sort_options=["date_created"])
@@ -416,7 +495,9 @@ def test_mediaserver_browse_detail_and_server_subtitle_endpoints(monkeypatch: py
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=1, username="admin")
 
     with TestClient(app) as client:
-        assert client.get("/api/v1/mediaserver/browse", params={"server": "Emby"}).json()["data"]["total_count"] == 1
+        browse = client.get("/api/v1/mediaserver/browse", params={"server": "Emby"}).json()["data"]
+        assert browse["total_count"] == 1
+        assert browse["items"][0]["unplayed_count"] == 8
         assert client.get("/api/v1/mediaserver/filters", params={"server": "Emby"}).json()["data"]["genres"] == ["科幻"]
         assert client.get("/api/v1/mediaserver/detail", params={"server": "Emby", "itemid": "ep-1"}).json()["data"]["item_id"] == "ep-1"
         assert len(client.get("/api/v1/mediaserver/seasons", params={"server": "Emby", "itemid": "series-1"}).json()["data"]) == 1
