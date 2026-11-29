@@ -5,7 +5,7 @@
 import json
 import math
 import re
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Optional
 
 import app.modules.indexer.spider.piggo as piggo_rules
