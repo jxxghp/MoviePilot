@@ -289,3 +289,25 @@ def test_session_repository_counts_history_in_caller_async_session(db) -> None:
     with SessionFactory() as session:
         with pytest.raises(RuntimeError):
             asyncio.run(SessionDownloadHistoryRepository(session).async_count())
+
+
+def test_owned_task_references_cannot_select_another_account_history():
+    """
+    下载器引用相同也只能投影当前不可变账号自己的历史，空身份或空范围不放大查询。
+    """
+    from app.db.oper.downloadhistory import DownloadHistoryOper
+
+    with SessionFactory() as session:
+        session.add_all([
+            DownloadHistory(path="/own", title="Own", type="电影", owner_identity="owner-a", task_reference="task-own"),
+            DownloadHistory(path="/foreign", title="Foreign", type="电影", owner_identity="owner-b", task_reference="task-foreign"),
+        ])
+        session.commit()
+    repository = _repository()
+    result = repository.get_owned_tasks("owner-a", ["task-own", "task-foreign"])
+    assert set(result) == {"task-own"} and result["task-own"].title == "Own"
+    assert repository.get_owned_tasks("", ["task-foreign"]) == {}
+    assert repository.get_owned_tasks("owner-a", []) == {}
+    with SessionFactory() as session:
+        oper = DownloadHistoryOper(session)
+        assert set(oper.get_owned_tasks("owner-b", ["task-own", "task-foreign"])) == {"task-foreign"}
