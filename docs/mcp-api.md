@@ -133,6 +133,11 @@ Server 使用独立 SQL 表长期保存关系，不属于识别缓存清理范�
 Emby 系使用实际查询用户在当前剧集或季上的 `UserData.UnplayedItemCount`，不按 `child_count` 推算。
 客户端应优先展示正数未看计数，只有明确 `played=true` 且没有相反计数时显示已看完；未知时隐藏观看角标。
 
+`POST /api/v1/mediaserver/played` 接收 `server`、`item_id` 和严格布尔值 `played`，
+为当前用户有效绑定的 Emby/Jellyfin/Plex 账号标记或取消已播放。未绑定或失效返回 403，
+远端未确认写入返回 502；成功时 `data` 为目标状态，取消时 `success=true,data=false`。
+不接收客户端传入的远端用户或令牌，不回退配置账号，也不伪造播放事件。写入后重新查询分集、详情和未看计数。
+
 `GET /api/v1/mediaserver/search?keyword=...&type=电视剧&type=音乐&limit=40` 按关键词调用
 已启用媒体服务器的搜索接口，返回支持的电视剧与音乐单曲；未指定 `type` 时默认搜索两类。
 每条结果包含服务器配置名 `server`、可播放条目标识 `item_id` 和签名海报地址 `image`，供 App

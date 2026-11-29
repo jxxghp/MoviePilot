@@ -98,3 +98,9 @@ Emby/Jellyfin 的 `get_items` 在 `limit=None` 或 `-1` 时内部分页读完整
 显式指定 `limit` 仍只请求当前目录的一页，Folder 与 Jellyfin BoxSet 继续展开为成员。
 翻页使用服务端原始条目数量及可选的 `TotalRecordCount`，不能以过滤后剩余的电影、剧集或专辑数量判断结束。
 每页消费后释放原始列表，HTTP 响应在开始处理条目前关闭并释放；任意页失败仍中止同步，保留尚未枚举的旧缓存。
+
+## 手动已播放标记
+
+App 通过 `POST /api/v1/mediaserver/played` 修改当前绑定账号的条目状态，Emby/Jellyfin 使用绑定用户的 PlayedItems POST/DELETE，Plex 使用个人令牌的 scrobble/unscrobble。未绑定、鉴权失败或未确认写入时禁止更新本地展示；不能用进度上报模拟手动标记。成功后重新查询分集与父级未看计数，不把未知计数补零。
+
+已绑定用户的浏览、筛选、详情、季与分集查询同样传递绑定令牌；绑定失效时拒绝查询，不能显示配置账号的观看状态。Plex 在既有 SDK 出口内为绑定令牌建立独立客户端，查询失败不使用管理员 SDK 对象。

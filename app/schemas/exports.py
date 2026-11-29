@@ -298,6 +298,7 @@ SCHEMA_EXPORTS = {
     'MediaServerPlayItem': ('app.schemas.mediaserver', 'MediaServerPlayItem'),
     'MediaServerPlaybackRoute': ('app.schemas.mediaserver', 'MediaServerPlaybackRoute'),
     'MediaServerPlaybackRouteKind': ('app.schemas.mediaserver', 'MediaServerPlaybackRouteKind'),
+    'MediaServerPlayedRequest': ('app.schemas.mediaserver', 'MediaServerPlayedRequest'),
     'MediaServerProgressEventName': ('app.schemas.mediaserver', 'MediaServerProgressEventName'),
     'MediaServerProgressReportMode': ('app.schemas.mediaserver', 'MediaServerProgressReportMode'),
     'MediaServerProgressReportRequest': ('app.schemas.mediaserver', 'MediaServerProgressReportRequest'),
