@@ -278,6 +278,7 @@ SCHEMA_EXPORTS = {
     'MediaServerBindingStatus': ('app.schemas.mediaserver', 'MediaServerBindingStatus'),
     'MediaServerBrowseItem': ('app.schemas.mediaserver', 'MediaServerBrowseItem'),
     'MediaServerBrowsePage': ('app.schemas.mediaserver', 'MediaServerBrowsePage'),
+    'MediaServerChapter': ('app.schemas.mediaserver', 'MediaServerChapter'),
     'MediaServerConf': ('app.schemas.system', 'MediaServerConf'),
     'MediaServerExistingEpisodes': ('app.schemas.mediaserver', 'MediaServerExistingEpisodes'),
     'MediaServerExistsData': ('app.schemas.mediaserver', 'MediaServerExistsData'),

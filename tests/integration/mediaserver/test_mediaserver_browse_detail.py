@@ -36,6 +36,7 @@ from app.modules._base.plexbrowse import (
 from app.schemas.mediaserver import (
     MediaServerBrowseItem,
     MediaServerBrowsePage,
+    MediaServerChapter,
     MediaServerFilterOptions,
     MediaServerItem,
     MediaServerItemDetail,
@@ -136,6 +137,7 @@ def test_emby_browse_filters_detail_seasons_episodes_and_subtitles() -> None:
             "IndexNumber": 1,
             "Overview": "分集简介",
             "Taglines": ["精彩开篇"],
+            "Chapters": [{"StartPositionTicks": 0, "Name": "Opening"}, {"StartPositionTicks": 900000000, "Name": "正片"}],
             "Genres": ["剧情"],
             "Studios": [{"Name": "HBO"}],
             "People": [{"Id": "actor-1", "Name": "张三", "Role": "主角", "Type": "Actor", "PrimaryImageTag": "a1"}],
@@ -166,6 +168,7 @@ def test_emby_browse_filters_detail_seasons_episodes_and_subtitles() -> None:
     )
     detail = emby_item_detail(cfg, "ep-1")
     assert detail is not None
+    assert [(c.start_ms, c.title) for c in detail.chapters] == [(0, "Opening"), (90000, "正片")]
     assert detail.item_type == "Episode"
     assert detail.series_id == "series-1"
     assert detail.season_id == "season-1"
@@ -284,6 +287,7 @@ def test_plex_browse_detail_seasons_episodes_and_progress() -> None:
             SimpleNamespace(image="themoviedb://image.rating", value=8.2),
         ],
         media=[media],
+        chapters=[SimpleNamespace(start=0, title="片头"), SimpleNamespace(start=60000, title="正片")],
         reload=Mock(),
         updateTimeline=Mock(),
     )
@@ -315,6 +319,8 @@ def test_plex_browse_detail_seasons_episodes_and_progress() -> None:
     assert filters.genres == ["科幻"] and filters.years == [1999]
 
     detail = plex_item_detail(plex, "http://plex.test", "tok", "101")
+    assert [(c.start_ms, c.title, c.image_url) for c in detail.chapters] == [(0, "片头", None), (60000, "正片", None)]
+    movie.reload.assert_called_once_with(includeChapters=1)
     assert detail is not None
     assert detail.tmdb_id == "603"
     assert detail.critic_rating == 83.0
@@ -795,3 +801,15 @@ def test_mediaserver_browse_endpoints_error_and_subtitle_branches(monkeypatch: p
     )
     detail_auto = client.get("/mediaserver/detail", params={"itemid": "m1"})
     assert detail_auto.status_code == 200 and detail_auto.json()["data"]["item_id"] == "m1"
+
+
+def test_chapters_normalize_untrusted_times_without_fabricating_sections() -> None:
+    """
+    章节时间按毫秒去重排序，拒绝布尔值、非有限数、负数与超出当前版本的时间。
+    """
+    entries = [(900000000, "正片"), (0, ""), (0, "Opening"), (True, "错误"),
+               (-10000, "错误"), (float("inf"), "错误"), (float("nan"), "错误"),
+               (36000000000, "片尾外"), ("50000", "错误")]
+    chapters = MediaServerChapter.from_entries(entries, units_per_ms=10000, duration_ms=3600000)
+    assert [(c.start_ms, c.title) for c in chapters] == [(0, "Opening"), (90000, "正片")]
+    assert MediaServerChapter.from_entries([]) == []

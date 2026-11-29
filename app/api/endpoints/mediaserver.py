@@ -744,6 +744,13 @@ def stream_info(
     resolved_source_id = media_source_id or (
         detail.media_sources[0].id if detail and detail.media_sources else None
     )
+    chapters = []
+    if detail and not is_audio:
+        selected_source = next((source for source in detail.media_sources if source.id == resolved_source_id), None)
+        chapters = selected_source.chapters if selected_source else []
+        # 条目级章节只属于默认版本，避免切换剪辑版本后使用错误的时间点。
+        if not chapters and (not detail.media_sources or resolved_source_id == detail.media_sources[0].id):
+            chapters = detail.chapters
     play_session_id, server_type, sync_mode = _prepare_manifest_playback_session(
         server_name=server_name,
         item_id=item.item_id or itemid,
@@ -796,6 +803,7 @@ def stream_info(
             artist=_stream_item_note(item, "artist"),
             album=_stream_item_note(item, "album"),
             subtitles=subtitles,
+            chapters=chapters,
             lyrics_url=_lyrics_url(itemid, path, request, server_name) if path and is_audio else None,
             media_source_id=resolved_source_id,
             play_session_id=play_session_id,

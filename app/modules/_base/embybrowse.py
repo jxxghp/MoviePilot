@@ -18,6 +18,7 @@ from app.runtime.log import logger
 from app.schemas.mediaserver import (
     MediaServerBrowseItem,
     MediaServerBrowsePage,
+    MediaServerChapter,
     MediaServerFilterOptions,
     MediaServerItemDetail,
     MediaServerMediaSource,
@@ -564,6 +565,24 @@ def _extract_emby_source_direct_url(
     return None
 
 
+def _parse_chapters(raw: Any, duration_ms: Optional[int]) -> list[MediaServerChapter]:
+    """
+    将 Emby 系章节转换为安全时间轴，异常或缺失章节不影响影片起播。
+
+    :param raw: 上游章节字段，预期为章节对象数组
+    :param duration_ms: 当前媒体版本时长，单位为毫秒
+    :return: 已排序、去重并裁剪的章节列表
+    """
+    if not isinstance(raw, list):
+        return []
+    return MediaServerChapter.from_entries(
+        [(chapter.get("StartPositionTicks"), chapter.get("Name"))
+         for chapter in raw if isinstance(chapter, Mapping)],
+        units_per_ms=_TICKS_PER_MS,
+        duration_ms=duration_ms,
+    )
+
+
 def _parse_media_sources(
     raw: Mapping[str, Any],
     *,
@@ -618,6 +637,7 @@ def _parse_media_sources(
                 duration_ms=_ticks_to_ms(source.get("RunTimeTicks")),
                 direct_url=direct_url,
                 streams=streams,
+                chapters=_parse_chapters(source.get("Chapters"), _ticks_to_ms(source.get("RunTimeTicks"))),
             )
         )
     return sources
@@ -895,6 +915,7 @@ def emby_item_detail(cfg: EmbyBrowseConfig, item_id: str) -> Optional[MediaServe
         season_count=season_count,
         episode_count=episode_count,
         media_sources=media_sources,
+        chapters=_parse_chapters(raw.get("Chapters"), base.duration_ms),
         ratings=_build_emby_ratings(base.rating, base.critic_rating, provider_ids),
         play_url=play_url,
         can_play=item_type in {"Movie", "Episode", "Audio"} or bool(media_sources),

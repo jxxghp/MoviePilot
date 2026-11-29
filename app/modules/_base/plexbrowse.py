@@ -17,6 +17,7 @@ from app.runtime.log import logger
 from app.schemas.mediaserver import (
     MediaServerBrowseItem,
     MediaServerBrowsePage,
+    MediaServerChapter,
     MediaServerFilterOptions,
     MediaServerItemDetail,
     MediaServerMediaSource,
@@ -466,7 +467,7 @@ def plex_item_detail(
         lookup: Any = int(item_id) if str(item_id).isdigit() else item_id
         item = plex.fetchItem(lookup)
         if hasattr(item, "reload"):
-            item.reload()
+            item.reload(includeChapters=1)
     except Exception as err:
         logger.error(f"获取 Plex 详情 {item_id} 失败：{err}")
         return None
@@ -510,6 +511,11 @@ def plex_item_detail(
         season_count=getattr(item, "childCount", None) if base.item_type == "Series" else None,
         episode_count=getattr(item, "leafCount", None) if base.item_type in {"Series", "Season"} else None,
         media_sources=sources,
+        chapters=MediaServerChapter.from_entries(
+            [(getattr(chapter, "start", None), getattr(chapter, "title", None))
+             for chapter in (getattr(item, "chapters", None) or [])],
+            duration_ms=base.duration_ms,
+        ),
         ratings=_build_plex_ratings(item, guids),
         play_url=play_url_builder(str(getattr(item, "key", "") or item_id)) if play_url_builder else None,
         can_play=base.item_type in {"Movie", "Episode", "Audio"} or bool(sources),
