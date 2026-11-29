@@ -201,18 +201,51 @@ def emby_latest_watch_state(
     )
 
 
-def emby_bound_user_id(request: "RequestUtils", host: str, token: str) -> Optional[str]:
+def _emby_bound_named_user_id(
+    request: "RequestUtils", host: str, token: str, username: str,
+) -> Optional[str]:
+    """
+    用绑定令牌精确匹配其已认证用户名，兼容不支持 Me 的 Emby 服务端。
+
+    :param request: 已携带绑定账号鉴权的受控 HTTP 工具
+    :param host: 已配置的媒体服务器根地址
+    :param token: 绑定账号的访问令牌，不能替换成配置 API 密钥
+    :param username: 绑定时认证成功并持久化的远端用户名
+    :return: 唯一匹配的有效用户 ID；缺失、重名或非法响应保持 None
+    """
+    response = None
+    try:
+        response = request.get_res(f"{host}Users", params={"api_key": token})
+        if response is None or response.status_code != 200:
+            return None
+        users = response.json()
+        if not isinstance(users, list):
+            return None
+        matches = [user for user in users if isinstance(user, Mapping) and user.get("Name") == username]
+        value = matches[0].get("Id") if len(matches) == 1 else None
+        return str(value) if isinstance(value, (str, int)) and not isinstance(value, bool) and value else None
+    finally:
+        if response is not None:
+            response.close()
+
+
+def emby_bound_user_id(
+    request: "RequestUtils", host: str, token: str, *, username: Optional[str] = None,
+) -> Optional[str]:
     """
     由已绑定令牌读取实际媒体服务器用户，失败时禁止借用管理员观看状态。
 
     :param request: 当前客户端的受控 HTTP 工具
     :param host: 已配置的媒体服务器根地址
     :param token: 当前 MoviePilot 用户绑定的媒体服务器令牌
+    :param username: 绑定时认证的远端用户名，仅在旧服务端不支持 Me 时精确匹配
     :return: 令牌所属用户 ID；请求失败或数据无效时为 None
     """
     response = None
     try:
         response = request.get_res(f"{host}Users/Me", params={"api_key": token})
+        if response is not None and response.status_code in {404, 405, 500} and username:
+            return _emby_bound_named_user_id(request, host, token, username)
         if response is None or response.status_code != 200:
             return None
         data = response.json()

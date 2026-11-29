@@ -102,7 +102,7 @@ def test_latest_preserves_bound_user_counts_and_requests_user_state(page):
     ]
     with patch("app.api.endpoints.mediaserver.MediaServerChain") as chain_cls, patch(
         "app.api.endpoints.mediaserver.get_user_mediaserver_credential",
-        return_value=SimpleNamespace(token="bound-token"),
+        return_value=SimpleNamespace(token="bound-token", remote_username="remote-alice"),
     ) as credential:
         chain_cls.return_value.latest.return_value = rows
         result = latest(server="home", count=20, page=page, userinfo=SimpleNamespace(username="alice"))
@@ -111,7 +111,7 @@ def test_latest_preserves_bound_user_counts_and_requests_user_state(page):
     options = chain_cls.return_value.latest.call_args.kwargs
     assert options["user_token"] == "bound-token"
     assert options["query"].includes(MediaServerField.USER_STATE)
-    assert options["username"] == "alice"
+    assert options["username"] == "remote-alice"
     assert result[0].unplayed_count == 8
     assert result[1].unplayed_count is None
     assert result[1].played is None
