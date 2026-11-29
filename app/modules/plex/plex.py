@@ -1314,6 +1314,9 @@ class Plex:
         """
         查询单个条目并转换为统一媒体模型。
 
+        Plex 接受数字 `ratingKey` 和 `/library/metadata/...` 两种等价标识。成功查询后保留调用方提交的形式，
+        使后续按标识精确匹配时不会把同一条目误判为不存在。
+
         :param itemid: Plex 数字标识或条目路径
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
         :return: 条目详情；未连接、条目不存在或查询失败时返回 None
@@ -1322,7 +1325,12 @@ class Plex:
             return None
         try:
             item = self.__fetch_item(itemid, **MediaServerQueryOptions.as_kwargs(query))
-            return self.__build_media_server_item(item, **MediaServerQueryOptions.as_kwargs(query))
+            media_item = self.__build_media_server_item(
+                item, **MediaServerQueryOptions.as_kwargs(query)
+            )
+            if media_item:
+                media_item.item_id = str(itemid)
+            return media_item
         except Exception as err:
             logger.error(f"获取项目详情出错：{str(err)}")
         return None
