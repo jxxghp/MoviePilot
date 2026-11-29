@@ -89,6 +89,7 @@ from app.schemas.mediaserver import MediaServerLibrary as _SchemaMediaServerLibr
 from app.schemas.mediaserver import MediaServerMusicStreamRequest as _SchemaMediaServerMusicStreamRequest
 from app.schemas.mediaserver import MediaServerPlaybackRoute as _SchemaMediaServerPlaybackRoute
 from app.schemas.mediaserver import MediaServerPlayData as _SchemaMediaServerPlayData
+from app.schemas.mediaserver import MediaServerPlayedRequest as _SchemaMediaServerPlayedRequest
 from app.schemas.mediaserver import MediaServerPlayItem as _SchemaMediaServerPlayItem
 from app.schemas.mediaserver import MediaServerProgressReportMode as _SchemaMediaServerProgressReportMode
 from app.schemas.mediaserver import MediaServerProgressReportRequest as _SchemaMediaServerProgressReportRequest
@@ -744,6 +745,13 @@ def stream_info(
     resolved_source_id = media_source_id or (
         detail.media_sources[0].id if detail and detail.media_sources else None
     )
+    chapters = []
+    if detail and not is_audio:
+        selected_source = next((source for source in detail.media_sources if source.id == resolved_source_id), None)
+        chapters = selected_source.chapters if selected_source else []
+        # 条目级章节只属于默认版本，避免切换剪辑版本后使用错误的时间点。
+        if not chapters and (not detail.media_sources or resolved_source_id == detail.media_sources[0].id):
+            chapters = detail.chapters
     play_session_id, server_type, sync_mode = _prepare_manifest_playback_session(
         server_name=server_name,
         item_id=item.item_id or itemid,
@@ -796,6 +804,7 @@ def stream_info(
             artist=_stream_item_note(item, "artist"),
             album=_stream_item_note(item, "album"),
             subtitles=subtitles,
+            chapters=chapters,
             lyrics_url=_lyrics_url(itemid, path, request, server_name) if path and is_audio else None,
             media_source_id=resolved_source_id,
             play_session_id=play_session_id,
@@ -1186,9 +1195,10 @@ def season_episode_ids(
     return _SchemaResponse(success=True, data=episodes or {})
 
 
-# 首页卡片只消费展示内容，播放进度仅由继续观看卡片使用。
+# 最新入库和继续观看均读取用户状态；普通展示投影不额外查询播放信息。
 _CARD_QUERY = MediaServerQueryOptions(fields=frozenset({MediaServerField.YEAR, MediaServerField.IMAGES, MediaServerField.LINK}))
 _RESUME_QUERY = _CARD_QUERY.with_fields(MediaServerField.USER_STATE)
+_LATEST_QUERY = _CARD_QUERY.with_fields(MediaServerField.USER_STATE)
 _LIBRARY_QUERY = MediaServerQueryOptions(fields=frozenset({
     MediaServerField.PATH, MediaServerField.IMAGES, MediaServerField.COUNTS, MediaServerField.LINK,
 }))
@@ -1357,6 +1367,47 @@ def not_exists(
     return []
 
 
+def _browse_user_options(username: Optional[str], server: str) -> dict[str, Any]:
+    """
+    选择当前用户的浏览身份，已绑定但失效时禁止回退配置账号。
+
+    :param username: 当前已认证 MoviePilot 用户名
+    :param server: 目标媒体服务器配置名
+    :return: 可传递给媒体查询链的用户名和可选绑定令牌
+    :raises HTTPException: 已绑定凭据失效或无法解密时
+    """
+    credential = get_user_mediaserver_credential(username, server, include_invalid=True)
+    if credential is None:
+        return {"username": username}
+    if credential.invalid or not credential.token:
+        raise HTTPException(status_code=403, detail="媒体服务器账号绑定已失效，请重新绑定")
+    return {"username": credential.remote_username, "user_token": credential.token}
+
+
+@router.post("/played", summary="修改当前账号已播放状态", response_model=_SchemaResponse[bool])
+def set_played(
+    body: _SchemaMediaServerPlayedRequest,
+    userinfo: _SchemaTokenPayload = Depends(verify_token),
+) -> _SchemaResponse[bool]:
+    """
+    使用当前用户的有效绑定凭据标记或取消已播放，不伪造播放会话与时长。
+
+    :param body: 服务器、条目标识和目标状态
+    :param userinfo: 当前已认证 MoviePilot 用户
+    :return: 成功回执，data 为目标状态，取消时合法返回 False
+    :raises HTTPException: 未绑定账号或媒体服务器未确认写入时
+    """
+    credential = get_user_mediaserver_credential(userinfo.username, body.server)
+    if credential is None:
+        raise HTTPException(status_code=403, detail="请先绑定有效的媒体服务器账号")
+    if not MediaServerChain().set_played(
+        body.server, body.item_id, played=body.played,
+        user_token=credential.token, username=credential.remote_username,
+    ):
+        raise HTTPException(status_code=502, detail="媒体服务器未确认修改，请检查账号权限与服务支持")
+    return _SchemaResponse(success=True, data=body.played)
+
+
 @router.get("/latest", summary="最新入库条目", response_model=List[_SchemaMediaServerPlayItem])
 def latest(
     server: str,
@@ -1366,14 +1417,20 @@ def latest(
 ) -> Any:
     """
     获取媒体服务器最新入库条目；传入 `page` 时按 `count` 分页切片返回，支持客户端无限滚动加载。
+
+    观看状态优先使用当前用户绑定的媒体服务器账号，缺失的未看集数保持 None。
     """
+    credential = get_user_mediaserver_credential(userinfo.username, server)
+    user_options = {"user_token": credential.token} if credential else {}
+    query_username = credential.remote_username if credential else userinfo.username
     if page is None or page < 1:
         return _require_mediaserver_result(
             MediaServerChain().latest(
                 server=server,
                 count=count,
-                username=userinfo.username,
-                query=_CARD_QUERY,
+                username=query_username,
+                query=_LATEST_QUERY,
+                **user_options,
             )
         )
     page_size = max(1, min(count or 20, 50))
@@ -1386,8 +1443,9 @@ def latest(
         MediaServerChain().latest(
             server=server,
             count=fetch_count,
-            username=userinfo.username,
-            query=_CARD_QUERY,
+            username=query_username,
+            query=_LATEST_QUERY,
+            **user_options,
         )
     )
     return items[offset : offset + page_size]
@@ -1484,7 +1542,7 @@ def browse_library(
         keyword=keyword,
         start_index=start_index,
         limit=limit,
-        username=userinfo.username,
+        **_browse_user_options(userinfo.username, server),
     )
     if page is None:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="媒体服务器浏览请求失败")
@@ -1510,7 +1568,7 @@ def library_filters(
     :return: 可用筛选项模型
     """
     options = MediaServerChain().filter_options(
-        server=server, library_id=library_id, username=userinfo.username
+        server=server, library_id=library_id, **_browse_user_options(userinfo.username, server)
     )
     return _SchemaResponse(
         success=True,
@@ -1545,7 +1603,7 @@ def item_detail(
     for server_name in servers:
         if not server_name:
             continue
-        detail = chain.item_detail(server=server_name, item_id=itemid, username=userinfo.username)
+        detail = chain.item_detail(server=server_name, item_id=itemid, **_browse_user_options(userinfo.username, server_name))
         if detail:
             return _SchemaResponse(success=True, data=detail)
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到媒体服务器条目详情")
@@ -1575,7 +1633,7 @@ def item_seasons(
     """
     _ = page, count
     seasons = MediaServerChain().seasons(
-        server=server, item_id=itemid, username=userinfo.username
+        server=server, item_id=itemid, **_browse_user_options(userinfo.username, server)
     )
     if seasons is None:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="媒体服务器季列表查询失败")
@@ -1614,7 +1672,7 @@ def item_season_episodes(
         item_id=itemid,
         season_id=season_id,
         season=season,
-        username=userinfo.username,
+        **_browse_user_options(userinfo.username, server),
     )
     if episodes is None:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="媒体服务器分集列表查询失败")
