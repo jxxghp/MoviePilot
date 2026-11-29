@@ -469,8 +469,10 @@ token exchange downloads retain their existing credential rules.
 
 ## Cross-Skill Routing
 
-媒体库浏览和季列表的 `unplayed_count` 仅表示实际查询用户在该剧或季内已有且未看的集数；
-缺失或不支持时保持未知，不用 `child_count`、库存或进度代替，也不能据此推断已看完。
+For library browsing and season lists, `unplayed_count` only counts episodes already
+in the library and unwatched by the queried user within that series or season.
+Missing or unsupported counts remain unknown; never substitute `child_count`,
+library membership, or playback progress, or infer that the user has watched everything.
 
 Use `downloader-operation` for downloader instances, task inspection, and native
 task control. Use `mediaserver-operation` for libraries, items, playback
