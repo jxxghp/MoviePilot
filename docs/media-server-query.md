@@ -79,6 +79,10 @@ Emby/Jellyfin 使用当前查询用户的 `UserData.Played` 和 `UnplayedItemCou
 `user_token` 与 `query` 一样是最新入库模块的显式兼容参数，旧 provider 没有声明时由调度器省略。
 观看状态随最新入库请求重新读取，不进入入库库存缓存；客户端应按实例、服务器和条目隔离并在刷新后替换。
 
+媒体库浏览 `/mediaserver/browse`、条目详情及季列表 `/mediaserver/seasons` 共用的卡片模型同样包含可空的
+`unplayed_count`。Emby 系读取该次查询用户在该条目上的真实未看集数；单季不借用整剧数字，
+也不从 `child_count`、播放进度或已入库标记推算。未提供或不支持该计数时保持未知，刷新时重新读取。
+
 | 服务 | 远端或附加请求控制 |
 | --- | --- |
 | Emby/Jellyfin | 按所需组追加 Fields，独立控制 EnableImages/EnableUserData；精简详情改为列表按 Ids 查询；递归保留投影；全量目录枚举每页最多请求 200 条 |

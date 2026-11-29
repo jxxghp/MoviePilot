@@ -455,6 +455,9 @@ class MediaServerBrowseItem(BaseModel):
     episode_number: Optional[int] = Field(default=None, description="集号")
     child_count: Optional[int] = Field(default=None, description="子条目数量，例如季数或集数")
     played: Optional[bool] = Field(default=None, description="当前用户是否已观看完成")
+    unplayed_count: Optional[int] = Field(
+        default=None, ge=0, description="当前查询用户在该剧集或季内已有且未看的集数；未知时为 None，不表示缺集数"
+    )
     played_percentage: Optional[float] = Field(default=None, description="观看进度百分比（0 至 100）")
     resume_position_ms: Optional[int] = Field(default=None, description="续播位置（毫秒）")
     use_cookies: Optional[bool] = Field(default=None, description="图片代理访问是否需要携带服务端 Cookie")

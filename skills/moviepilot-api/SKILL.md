@@ -469,6 +469,11 @@ token exchange downloads retain their existing credential rules.
 
 ## Cross-Skill Routing
 
+For library browsing and season lists, `unplayed_count` only counts episodes already
+in the library and unwatched by the queried user within that series or season.
+Missing or unsupported counts remain unknown; never substitute `child_count`,
+library membership, or playback progress, or infer that the user has watched everything.
+
 Use `downloader-operation` for downloader instances, task inspection, and native
 task control. Use `mediaserver-operation` for libraries, items, playback
 sessions, scans, refreshes, and other native media-server capabilities.

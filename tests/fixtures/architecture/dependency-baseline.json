@@ -952,8 +952,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10696,
-  "edge_sha256": "03031aa6ebd0825acbb20b2fcc323a76aca62cf1c1dfaf662d36e265f6e10c25",
+  "edge_count": 10699,
+  "edge_sha256": "ca4b3efca6ee29249e8a75e1e1857b4078d21546af9f9eaa75b6ab409e562400",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -7695,6 +7695,9 @@
     "app.modules._base.embybrowse -> app.application",
     "app.modules._base.embybrowse -> app.application.mediaserver",
     "app.modules._base.embybrowse -> app.application.playback",
+    "app.modules._base.embybrowse -> app.modules",
+    "app.modules._base.embybrowse -> app.modules._base",
+    "app.modules._base.embybrowse -> app.modules._base.mediaserver",
     "app.modules._base.embybrowse -> app.runtime",
     "app.modules._base.embybrowse -> app.runtime.log",
     "app.modules._base.embybrowse -> app.schemas",

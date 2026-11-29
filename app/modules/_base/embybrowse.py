@@ -14,6 +14,7 @@ from uuid import uuid4
 from app.adapters.network.http import RequestUtils
 from app.application.mediaserver import MediaServerIdentityHelper
 from app.application.playback import sanitize_client_header_value
+from app.modules._base.mediaserver import emby_latest_watch_state
 from app.runtime.log import logger
 from app.schemas.mediaserver import (
     MediaServerBrowseItem,
@@ -403,6 +404,7 @@ def _build_browse_item(cfg: EmbyBrowseConfig, raw: Mapping[str, Any]) -> Optiona
     premiere_str = str(premiere)[:10] if isinstance(premiere, str) and premiere else None
     rating = raw.get("CommunityRating")
     critic = raw.get("CriticRating")
+    played, unplayed_count = emby_latest_watch_state(raw)
     return MediaServerBrowseItem(
         item_id=item_id,
         server_type=cfg.server_type,
@@ -426,7 +428,8 @@ def _build_browse_item(cfg: EmbyBrowseConfig, raw: Mapping[str, Any]) -> Optiona
         season_number=int(season_num) if isinstance(season_num, int) else None,
         episode_number=int(episode_num) if isinstance(episode_num, int) else None,
         child_count=raw.get("ChildCount") if isinstance(raw.get("ChildCount"), int) else None,
-        played=bool(user_data.get("Played")) if "Played" in user_data else None,
+        played=played,
+        unplayed_count=unplayed_count,
         played_percentage=float(percentage) if isinstance(percentage, (int, float)) else None,
         resume_position_ms=resume_ms,
     )
@@ -730,6 +733,7 @@ def emby_browse_items(
             "SortBy": emby_sort,
             "SortOrder": resolved_order,
             "Fields": _BROWSE_FIELDS,
+            "EnableUserData": "true",
             "StartIndex": safe_start,
             "Limit": safe_limit,
         },
@@ -933,7 +937,7 @@ def emby_seasons(cfg: EmbyBrowseConfig, series_id: str) -> Optional[list[MediaSe
     if not cfg.host or not cfg.user_id or not series_id:
         return None
     url = f"{cfg.host}{cfg.api_prefix}Shows/{quote(str(series_id), safe='')}/Seasons"
-    params = _api_params(cfg, {"UserId": cfg.user_id, "Fields": _BROWSE_FIELDS})
+    params = _api_params(cfg, {"UserId": cfg.user_id, "Fields": _BROWSE_FIELDS, "EnableUserData": "true"})
     try:
         res = cfg.request_factory().get_res(url, params)
         if not res or res.status_code != 200:
