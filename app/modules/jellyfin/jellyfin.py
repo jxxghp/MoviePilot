@@ -26,7 +26,9 @@ from app.modules._base.embybrowse import (
     emby_subtitle_url,
 )
 from app.modules._base.mediaserver import (
+    emby_bound_user_id,
     emby_episode_numbers,
+    emby_latest_watch_state,
     emby_query_params,
     iter_emby_items,
     read_emby_query_items,
@@ -1614,18 +1616,24 @@ class Jellyfin:
         username: Optional[str] = None,
         *,
         query: Optional[MediaServerQueryOptions] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerPlayItem]]:
         """
         查询用户最近入库的媒体条目。
 
         :param num: 最多保留的条目数量，默认 20；按入库时间查询电影与剧集顶层条目后再按库路径筛选
         :param username: 用于限定可见内容的用户名，省略时使用当前实例的查询用户
+        :param user_token: 当前用户绑定的媒体服务器令牌，优先使用其所属用户
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
         :return: 转换后的最新媒体列表；配置不完整、用户不可用或请求失败时返回 None
         """
         if not self._host or not self._apikey:
             return None
-        if username:
+        request = self._request(headers={"Authorization": f'MediaBrowser Token="{user_token}"'}) if user_token else self._request()
+        user: Optional[Union[str, int]]
+        if user_token:
+            user = emby_bound_user_id(request, self._host, user_token)
+        elif username:
             user = self.get_user(username)
         else:
             user = self.user
@@ -1640,12 +1648,12 @@ class Jellyfin:
             "SortOrder": "Descending",
             "Limit": max(200, (num or 20) * 10),
             "Fields": "ProductionYear,Path,BackdropImageTags",
-            "api_key": self._apikey,
+            "api_key": user_token or self._apikey,
         }
         options = query or MediaServerQueryOptions()
         try:
             params.update(emby_query_params(query.with_fields(MediaServerField.PATH) if query is not None else None))
-            res = self._request().get_res(url, params)
+            res = request.get_res(url, params)
             if res:
                 result = (res.json() or {}).get("Items") or []
                 ret_latest: list[_SchemaMediaServerPlayItem] = []
@@ -1670,12 +1678,16 @@ class Jellyfin:
                         if options.includes(MediaServerField.IMAGES)
                         else None
                     )
+                    played, unplayed_count = emby_latest_watch_state(item, query)
                     ret_latest.append(
                         _SchemaMediaServerPlayItem(
                             id=item.get("Id"),
                             title=item.get("Name"),
                             subtitle=str(item.get("ProductionYear")) if item.get("ProductionYear") else None,
                             type=item_type,
+                            item_type=item.get("Type"),
+                            played=played,
+                            unplayed_count=unplayed_count,
                             image=image,
                             link=link,
                             BackdropImageTags=item.get("BackdropImageTags")

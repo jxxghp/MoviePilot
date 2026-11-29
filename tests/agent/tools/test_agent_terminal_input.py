@@ -161,7 +161,8 @@ async def test_large_raw_pty_input_retries_short_writes_without_losing_tail(
         task = asyncio.create_task(manager.write(session_id=payload["session_id"], input_text=text, **_cursor(payload)))
         await asyncio.wait_for(blocked.wait(), 5)
         original_write(control_write, b"g")
-        result = await asyncio.wait_for(task, 5)
+        # macOS PTY 在短写后按轮询间隔恢复；256 KiB 真实回压可超过五秒，保留字节数与摘要校验。
+        result = await asyncio.wait_for(task, 30)
         assert any(count < requested for requested, count in writes)
         assert result["written_bytes"] == len(data)
         output, final = await _read_to(manager, result)

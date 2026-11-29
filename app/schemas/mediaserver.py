@@ -700,6 +700,11 @@ class MediaServerPlayItem(BaseModel):
     subtitle: Optional[str] = Field(default=None, description="副标题")
     year: Optional[Union[str, int]] = Field(default=None, description="发行年份")
     type: Optional[str] = Field(default=None, description="类型标识")
+    item_type: Optional[str] = Field(default=None, description="媒体服务器条目范围：Movie、Series、Season、Episode 等")
+    played: Optional[bool] = Field(default=None, description="当前查询用户是否已看完；未提供或无法确定时为 None")
+    unplayed_count: Optional[int] = Field(
+        default=None, ge=0, description="当前用户在该剧集或季内已有且未看的集数；未知时为 None，不表示缺集数"
+    )
     image: Optional[str] = Field(default=None, description="图片")
     link: Optional[str] = Field(default=None, description="链接")
     percent: Optional[float] = Field(default=None, description="播放进度百分比")

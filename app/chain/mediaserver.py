@@ -752,11 +752,13 @@ class MediaServerChain(ChainBase):
         username: Optional[str] = None,
         *,
         query: Optional[MediaServerQueryOptions] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[List[MediaServerPlayItem]]:
         """
         获取媒体服务器最新入库条目
 
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :param user_token: 当前用户绑定的媒体服务器访问令牌，供观看状态查询使用
         """
         return self._sign_play_item_images(
             self.run_module(
@@ -765,6 +767,7 @@ class MediaServerChain(ChainBase):
                 server=server,
                 username=username,
                 **({"query": query} if query is not None else {}),
+                **({"user_token": user_token} if user_token else {}),
             ),
             server=server,
         )

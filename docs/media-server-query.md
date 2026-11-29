@@ -47,7 +47,7 @@ items = media_chain.items(server="main", library_id="movies", query=query)
 | 同步分集、订阅分集跳转 | 条目 ID 与季集号等基础信息；身份校验另保留必要来源字段 |
 | 下载、订阅、工作流、Servarr 与音乐查重 | 来源身份与年份；音乐匹配补充专辑与曲目完整性字段 |
 | 播放入口 | 基础条目和服务器标识，用于生成播放地址 |
-| 最新入库卡片 | 年份、图片及跳转链接 |
+| 最新入库卡片 | 年份、图片、跳转链接及当前媒体服务器账号的观看状态 |
 | 继续观看卡片 | 年份、图片、跳转链接及用户进度 |
 | 媒体库卡片 | 路径、图片、数量及跳转链接 |
 | 壁纸 | 图片；不构造不用的播放链接和播放状态 |
@@ -66,6 +66,18 @@ items = media_chain.items(server="main", library_id="movies", query=query)
 | [Agent 原生动作](../skills/mediaserver-operation/scripts/mp-mediaserver.py)、[工具 Schema](../app/agent/tools/impl/service.py) | 校验与透传查询内容，并从同一模型推导工具输入合同 |
 
 ## 已确认的协议映射与限制
+
+`GET /api/v1/mediaserver/latest` 的条目新增可空 `item_type`、`played` 与 `unplayed_count`。
+`item_type` 保留服务器原生条目类型（如 Movie、Series、Season、Episode），独立于原有中文 `type`。
+Emby/Jellyfin 使用当前查询用户的 `UserData.Played` 和 `UnplayedItemCount`；Plex 使用原始响应中的
+`viewCount` 或剧/季的 `leafCount - viewedLeafCount`，不使用 SDK 对缺失字段补出的默认值。
+未看集数只表示 Series/Season 已入库但未观看的集数，不表示未入库或未播出的缺集。
+电影不返回集数；不支持该数据、缺失字段或无效计数均保留 `null`，不能解释为已看完。
+
+最新入库优先使用当前 MoviePilot 账号绑定的媒体服务器凭据，没有绑定时沿用现有同名用户及配置账号选择。
+绑定凭据无效时返回查询失败，不回退管理员账号。Plex 通过独立客户端读取绑定账号数据，不切换共享连接的身份。
+`user_token` 与 `query` 一样是最新入库模块的显式兼容参数，旧 provider 没有声明时由调度器省略。
+观看状态随最新入库请求重新读取，不进入入库库存缓存；客户端应按实例、服务器和条目隔离并在刷新后替换。
 
 | 服务 | 远端或附加请求控制 |
 | --- | --- |
