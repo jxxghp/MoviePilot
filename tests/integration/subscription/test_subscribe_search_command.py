@@ -286,3 +286,25 @@ async def test_search_dependency_persists_before_waking_background_worker():
         "api.subscribe.search.run",
         {},
     )
+
+
+@pytest.mark.asyncio
+async def test_search_keeps_immutable_owner_for_single_and_batch_queries():
+    """
+    同名账号不能读取其他稳定归属，管理员和批量查询分别保留其明确作用域。
+    """
+    from unittest.mock import AsyncMock
+
+    candidate = SubscribeDeletionCandidate(subscribe_id=7, username="alice", owner_identity="old-owner", event_payload={})
+    repository = SimpleNamespace(get_candidate=AsyncMock(return_value=candidate), list_search_ids=AsyncMock(return_value=[7]))
+    calls = []
+    command = SearchSubscriptionsCommand(repository, _submitter(calls))
+    actor = SubscribeSearchActor("alice", False, "new-owner")
+    assert await command.execute(actor, subscribe_id=7) is None
+    assert calls == []
+    repository.get_candidate.return_value = None
+    assert await command.execute(actor, subscribe_id=7) is None
+    repository.get_candidate.return_value = candidate
+    assert await command.execute(SubscribeSearchActor("admin", True), subscribe_id=7) is not None
+    assert await command.execute(actor, mtype="电视剧") is not None
+    repository.list_search_ids.assert_awaited_once_with("alice", "R", mtype="电视剧", owner_identity="new-owner")
