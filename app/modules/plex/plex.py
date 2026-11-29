@@ -30,6 +30,7 @@ from app.modules._base.plexbrowse import (
     plex_report_progress_detail,
     plex_season_episodes,
     plex_seasons,
+    plex_set_played,
     plex_subtitle_url,
 )
 from app.runtime.cache import cached
@@ -606,6 +607,21 @@ class Plex:
             logger.debug(f"查询Plex音乐出错：{e}")
         return results
 
+    def _browse_client(self, user_token: Optional[str]) -> Any:
+        """
+        为个人绑定令牌创建独立查询客户端，鉴权失败保持不可查询。
+
+        :param user_token: 可选绑定令牌；未绑定沿用旧查询行为
+        :return: 对应用户客户端，失败时为 None
+        """
+        if not user_token:
+            return self._plex
+        try:
+            return PlexServer(self._host, user_token, timeout=self._timeout)
+        except Exception as err:
+            logger.warning(f"读取 Plex 绑定用户失败：{type(err).__name__}")
+            return None
+
     def browse_items(
         self,
         *,
@@ -621,13 +637,21 @@ class Plex:
         start_index: int = 0,
         limit: int = 30,
         username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerBrowsePage]:
-        """分页浏览 Plex 媒体库并支持筛选、排序和搜索。"""
+        """
+        分页浏览 Plex 媒体库并支持筛选、排序和搜索。
+
+        :param user_token: 可选绑定令牌，读取该用户的观看状态
+        """
         _ = username
+        client = self._browse_client(user_token)
+        if client is None:
+            return None
         return plex_browse_items(
-            self._plex,
+            client,
             self._host or "",
-            self._token or "",
+            user_token or self._token or "",
             library_id=library_id,
             parent_id=parent_id,
             item_type=item_type,
@@ -642,25 +666,46 @@ class Plex:
         )
 
     def get_filter_options(
-        self, library_id: Optional[str] = None, username: Optional[str] = None
-    ) -> _SchemaMediaServerFilterOptions:
-        """获取 Plex 指定媒体库可用筛选选项。"""
+        self, library_id: Optional[str] = None, username: Optional[str] = None, user_token: Optional[str] = None
+    ) -> Optional[_SchemaMediaServerFilterOptions]:
+        """
+        获取 Plex 指定媒体库可用筛选选项。
+
+        :param user_token: 可选绑定令牌，读取该用户的观看状态
+        """
         _ = username
-        return plex_filter_options(self._plex, library_id=library_id)
+        client = self._browse_client(user_token)
+        if client is None:
+            return None
+        return plex_filter_options(client, library_id=library_id)
 
     def get_item_detail(
-        self, item_id: str, username: Optional[str] = None
+        self, item_id: str, username: Optional[str] = None, user_token: Optional[str] = None
     ) -> Optional[_SchemaMediaServerItemDetail]:
-        """获取 Plex 条目完整详情（含多版本及音轨字幕轨道）。"""
+        """
+        获取 Plex 条目完整详情（含多版本及音轨字幕轨道）。
+
+        :param user_token: 可选绑定令牌，读取该用户的观看状态
+        """
         _ = username
-        return plex_item_detail(self._plex, self._host or "", self._token or "", item_id, self.get_play_url)
+        client = self._browse_client(user_token)
+        if client is None:
+            return None
+        return plex_item_detail(client, self._host or "", user_token or self._token or "", item_id, self.get_play_url)
 
     def get_seasons(
-        self, series_id: str, username: Optional[str] = None
+        self, series_id: str, username: Optional[str] = None, user_token: Optional[str] = None
     ) -> Optional[List[_SchemaMediaServerBrowseItem]]:
-        """获取 Plex 电视剧的全部季卡片。"""
+        """
+        获取 Plex 电视剧的全部季卡片。
+
+        :param user_token: 可选绑定令牌，读取该用户的观看状态
+        """
         _ = username
-        return plex_seasons(self._plex, self._host or "", self._token or "", series_id)
+        client = self._browse_client(user_token)
+        if client is None:
+            return None
+        return plex_seasons(client, self._host or "", user_token or self._token or "", series_id)
 
     def get_season_episodes(
         self,
@@ -669,11 +714,19 @@ class Plex:
         season_id: Optional[str] = None,
         season: Optional[int] = None,
         username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerBrowseItem]]:
-        """获取 Plex 指定季的全部单集详情卡片。"""
+        """
+        获取 Plex 指定季的全部单集详情卡片。
+
+        :param user_token: 可选绑定令牌，读取该用户的观看状态
+        """
         _ = username
+        client = self._browse_client(user_token)
+        if client is None:
+            return None
         return plex_season_episodes(
-            self._plex, self._host or "", self._token or "", series_id, season_id=season_id, season=season
+            client, self._host or "", user_token or self._token or "", series_id, season_id=season_id, season=season
         )
 
     def get_subtitle_url(self, item_id: str, subtitle_id: str) -> Optional[str]:
@@ -718,6 +771,21 @@ class Plex:
             platform=platform,
             app_version=app_version,
         )
+
+    def set_played(
+        self, item_id: str, *, played: bool, user_token: str, username: Optional[str] = None,
+    ) -> bool:
+        """
+        使用绑定令牌修改 Plex 已播放状态，不回退实例令牌。
+
+        :param item_id: 媒体条目标识
+        :param played: 目标已播放状态
+        :param user_token: 当前用户绑定的个人令牌
+        :param username: 已绑定的远端用户名，Plex 按令牌决定用户
+        :return: 服务端确认写入时为 True
+        """
+        _ = username
+        return plex_set_played(self._host or "", user_token, item_id, played=played)
 
     def report_progress(
         self,
@@ -1729,7 +1797,8 @@ class Plex:
         return ret_resume[:num]
 
     def get_latest(
-        self, num: Optional[int] = 20, *, query: Optional[MediaServerQueryOptions] = None
+        self, num: Optional[int] = 20, *, query: Optional[MediaServerQueryOptions] = None,
+        username: Optional[str] = None, user_token: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerPlayItem]]:
         """
         在允许同步的媒体库中汇总最近新增条目。
@@ -1738,10 +1807,21 @@ class Plex:
 
         :param num: 最多返回条目数量，默认 20
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :param username: 用于解析已有托管用户令牌的 MoviePilot 用户名
+        :param user_token: 当前用户绑定的个人令牌，优先于实例默认令牌
         :return: 按获取到的推荐分组内容排序后的最新条目列表；未连接或无法读取库范围时返回 None
         """
         if not self._plex:
             return None
+        client = self._plex
+        if username or user_token:
+            token, _ = self._resolve_user_token(username=username, explicit_token=user_token)
+            if token != self._token:
+                try:
+                    client = PlexServer(self._host, token, timeout=self._timeout)
+                except Exception as error:
+                    logger.warning(f"连接绑定的 Plex 用户失败：{type(error).__name__}")
+                    return None
         # 请求参数（除黑名单）
         libraries = self.get_librarys(
             hidden=True,
@@ -1769,7 +1849,7 @@ class Plex:
             if len(ret_resume) >= num:
                 break
             # 获取所有资料库
-            hubs = self._plex.fetchItems(
+            hubs = client.fetchItems(
                 "/hubs/promoted", container_start=offset, container_size=num, maxresults=num, params=params
             )
             if len(hubs) == 0:
@@ -1826,15 +1906,47 @@ class Plex:
             title = "%s 共%s季" % (item.title, item.seasonCount)
             image = item.posterUrl if options.includes(MediaServerField.IMAGES) else None
         link = self.get_play_url(item.key) if options.includes(MediaServerField.LINK) else None
+        played, unplayed_count = self._latest_watch_state(item, query)
         return _SchemaMediaServerPlayItem(
             id=item.key,
             title=title,
             subtitle=str(item.year) if item.year else None,
             type=item_type,
+            item_type={"show": "Series", "season": "Season", "episode": "Episode", "movie": "Movie"}.get(item.TYPE),
+            played=played,
+            unplayed_count=unplayed_count,
             image=image,
             link=link,
             server_type="plex",
         )
+
+    @staticmethod
+    def _latest_watch_state(
+        item: Any, query: Optional[MediaServerQueryOptions],
+    ) -> tuple[Optional[bool], Optional[int]]:
+        """
+        从当前令牌返回的原始属性计算该剧集或季的未看集数，禁止用 SDK 默认值补齐未知。
+
+        :param item: 当前用户查询返回的 Plex 条目，不额外重载或查询分集
+        :param query: 内容投影；未请求用户状态时保持未知
+        :return: 是否看完与已有未看集数；电影和单集只返回明确的观看状态
+        """
+        if query is not None and not query.includes(MediaServerField.USER_STATE):
+            return None, None
+        attributes = getattr(getattr(item, "_data", None), "attrib", {})
+        try:
+            if item.TYPE in {"show", "season"}:
+                total = int(attributes["leafCount"])
+                viewed = int(attributes["viewedLeafCount"])
+                if 0 <= viewed <= total:
+                    return (viewed == total if total > 0 else None), total - viewed
+            elif item.TYPE in {"movie", "episode"}:
+                views = int(attributes["viewCount"])
+                if views >= 0:
+                    return views > 0, None
+        except (KeyError, TypeError, ValueError):
+            return None, None
+        return None, None
 
     def get_data(self, endpoint: str, **kwargs: object) -> Optional[Any]:
         """

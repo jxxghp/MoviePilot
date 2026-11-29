@@ -14,22 +14,26 @@ from uuid import uuid4
 from app.adapters.network.http import RequestUtils
 from app.application.mediaserver import MediaServerIdentityHelper
 from app.application.playback import sanitize_client_header_value
+from app.modules._base.mediaserver import emby_bound_user_id, emby_latest_watch_state
 from app.runtime.log import logger
 from app.schemas.mediaserver import (
     MediaServerBrowseItem,
     MediaServerBrowsePage,
+    MediaServerChapter,
     MediaServerFilterOptions,
     MediaServerItemDetail,
     MediaServerMediaSource,
     MediaServerMediaStream,
     MediaServerPerson,
     MediaServerPlayItem,
+    MediaServerRatingItem,
+    MediaServerRatingSource,
 )
 from app.schemas.types import MediaType
 
 _TICKS_PER_MS = 10_000
 _BROWSE_FIELDS = (
-    "Overview,ProductionYear,PremiereDate,CommunityRating,OfficialRating,"
+    "Overview,ProductionYear,PremiereDate,CommunityRating,CriticRating,OfficialRating,"
     "RunTimeTicks,ChildCount,RecursiveItemCount,UserData,ImageTags,"
     "BackdropImageTags,ParentBackdropImageTags,ParentBackdropItemId,"
     "SeriesName,SeriesId,SeasonId,SeasonName,ParentIndexNumber,IndexNumber,"
@@ -149,6 +153,45 @@ def emby_build_auth_headers(
     if server_type != "jellyfin":
         headers["X-Emby-Authorization"] = header_value
     return headers
+
+
+def emby_set_played(
+    host: str, item_id: str, *, played: bool, user_token: str,
+    username: Optional[str] = None, server_type: str = "emby",
+) -> bool:
+    """
+    用绑定令牌写入单条媒体的已播放状态，不使用配置用户或播放事件兜底。
+
+    :param host: 已配置的媒体服务器根地址
+    :param item_id: 媒体条目标识
+    :param played: True 使用 POST 标记，False 使用 DELETE 取消
+    :param user_token: 当前 MoviePilot 用户绑定的远端令牌
+    :param username: 绑定时认证的远端用户名，用于旧 Emby 身份查询兼容
+    :param server_type: emby 或 jellyfin，决定已播放接口路径
+    :return: 服务端明确确认写入时为 True，鉴权或协议失败时为 False
+    """
+    if not host or not item_id or not user_token:
+        return False
+    request = RequestUtils(
+        headers=emby_build_auth_headers(user_token, server_type=server_type), timeout=15,
+    )
+    user_id = emby_bound_user_id(request, host, user_token, username=username)
+    if not user_id:
+        return False
+    prefix = "" if server_type == "jellyfin" else "emby/"
+    path = f"{prefix}Users/{quote(user_id, safe='')}/PlayedItems/{quote(item_id, safe='')}"
+    params = {"api_key": user_token}
+    response = None
+    try:
+        writer = request.post_res if played else request.delete_res
+        response = writer(f"{host}{path}", params=params, allow_redirects=False)
+        return response is not None and response.status_code in {200, 204}
+    except Exception as err:
+        logger.warning(f"修改媒体已播放状态失败：{type(err).__name__}")
+        return False
+    finally:
+        if response is not None:
+            response.close()
 
 
 def emby_prepare_playback_session(
@@ -399,6 +442,8 @@ def _build_browse_item(cfg: EmbyBrowseConfig, raw: Mapping[str, Any]) -> Optiona
     premiere = raw.get("PremiereDate")
     premiere_str = str(premiere)[:10] if isinstance(premiere, str) and premiere else None
     rating = raw.get("CommunityRating")
+    critic = raw.get("CriticRating")
+    played, unplayed_count = emby_latest_watch_state(raw)
     return MediaServerBrowseItem(
         item_id=item_id,
         server_type=cfg.server_type,
@@ -411,6 +456,7 @@ def _build_browse_item(cfg: EmbyBrowseConfig, raw: Mapping[str, Any]) -> Optiona
         year=raw.get("ProductionYear"),
         premiere_date=premiere_str,
         rating=round(float(rating), 1) if isinstance(rating, (int, float)) else None,
+        critic_rating=round(float(critic), 1) if isinstance(critic, (int, float)) and critic > 0 else None,
         duration_ms=duration_ms,
         poster=poster,
         backdrop=backdrop,
@@ -421,7 +467,8 @@ def _build_browse_item(cfg: EmbyBrowseConfig, raw: Mapping[str, Any]) -> Optiona
         season_number=int(season_num) if isinstance(season_num, int) else None,
         episode_number=int(episode_num) if isinstance(episode_num, int) else None,
         child_count=raw.get("ChildCount") if isinstance(raw.get("ChildCount"), int) else None,
-        played=bool(user_data.get("Played")) if "Played" in user_data else None,
+        played=played,
+        unplayed_count=unplayed_count,
         played_percentage=float(percentage) if isinstance(percentage, (int, float)) else None,
         resume_position_ms=resume_ms,
     )
@@ -560,6 +607,24 @@ def _extract_emby_source_direct_url(
     return None
 
 
+def _parse_chapters(raw: Any, duration_ms: Optional[int]) -> list[MediaServerChapter]:
+    """
+    将 Emby 系章节转换为安全时间轴，异常或缺失章节不影响影片起播。
+
+    :param raw: 上游章节字段，预期为章节对象数组
+    :param duration_ms: 当前媒体版本时长，单位为毫秒
+    :return: 已排序、去重并裁剪的章节列表
+    """
+    if not isinstance(raw, list):
+        return []
+    return MediaServerChapter.from_entries(
+        [(chapter.get("StartPositionTicks"), chapter.get("Name"))
+         for chapter in raw if isinstance(chapter, Mapping)],
+        units_per_ms=_TICKS_PER_MS,
+        duration_ms=duration_ms,
+    )
+
+
 def _parse_media_sources(
     raw: Mapping[str, Any],
     *,
@@ -614,6 +679,7 @@ def _parse_media_sources(
                 duration_ms=_ticks_to_ms(source.get("RunTimeTicks")),
                 direct_url=direct_url,
                 streams=streams,
+                chapters=_parse_chapters(source.get("Chapters"), _ticks_to_ms(source.get("RunTimeTicks"))),
             )
         )
     return sources
@@ -706,6 +772,7 @@ def emby_browse_items(
             "SortBy": emby_sort,
             "SortOrder": resolved_order,
             "Fields": _BROWSE_FIELDS,
+            "EnableUserData": "true",
             "StartIndex": safe_start,
             "Limit": safe_limit,
         },
@@ -782,6 +849,55 @@ def _fallback_emby_genres(cfg: EmbyBrowseConfig, library_id: Optional[str]) -> l
     return []
 
 
+def _infer_emby_community_source(provider_ids: Mapping[str, Any]) -> MediaServerRatingSource:
+    """
+    根据 Emby/Jellyfin 外部 ProviderIds 推断 CommunityRating 对应的主要评分源。
+
+    :param provider_ids: 原始 ProviderIds 映射
+    :return: 推断出的评分源标识
+    """
+    if provider_ids.get("Imdb"):
+        return "imdb"
+    if provider_ids.get("Tmdb"):
+        return "tmdb"
+    if provider_ids.get("Douban"):
+        return "douban"
+    return "community"
+
+
+def _build_emby_ratings(
+    rating: Optional[float],
+    critic_rating: Optional[float],
+    provider_ids: Mapping[str, Any],
+) -> list[MediaServerRatingItem]:
+    """
+    组装 Emby/Jellyfin 条目的多来源评分（含社区评分与烂番茄 CriticRating 百分比）。
+
+    :param rating: 十分制社区评分
+    :param critic_rating: 百分制影评人评分
+    :param provider_ids: 外部 ProviderIds 字典
+    :return: 结构化评分列表
+    """
+    items: list[MediaServerRatingItem] = []
+    if isinstance(rating, (int, float)) and rating > 0:
+        items.append(
+            MediaServerRatingItem(
+                source=_infer_emby_community_source(provider_ids),
+                value=round(float(rating), 1),
+                scale="ten",
+            )
+        )
+    if isinstance(critic_rating, (int, float)) and critic_rating > 0:
+        items.append(
+            MediaServerRatingItem(
+                source="rottentomatoes",
+                value=round(float(critic_rating), 0),
+                scale="percent",
+            )
+        )
+    return items
+
+
 def emby_item_detail(cfg: EmbyBrowseConfig, item_id: str) -> Optional[MediaServerItemDetail]:
     """
     查询 Emby 系单个条目的完整详情，含演职员、外部 ID、多版本及音轨字幕轨道。
@@ -842,6 +958,8 @@ def emby_item_detail(cfg: EmbyBrowseConfig, item_id: str) -> Optional[MediaServe
         season_count=season_count,
         episode_count=episode_count,
         media_sources=media_sources,
+        chapters=_parse_chapters(raw.get("Chapters"), base.duration_ms),
+        ratings=_build_emby_ratings(base.rating, base.critic_rating, provider_ids),
         play_url=play_url,
         can_play=item_type in {"Movie", "Episode", "Audio"} or bool(media_sources),
     )
@@ -858,7 +976,7 @@ def emby_seasons(cfg: EmbyBrowseConfig, series_id: str) -> Optional[list[MediaSe
     if not cfg.host or not cfg.user_id or not series_id:
         return None
     url = f"{cfg.host}{cfg.api_prefix}Shows/{quote(str(series_id), safe='')}/Seasons"
-    params = _api_params(cfg, {"UserId": cfg.user_id, "Fields": _BROWSE_FIELDS})
+    params = _api_params(cfg, {"UserId": cfg.user_id, "Fields": _BROWSE_FIELDS, "EnableUserData": "true"})
     try:
         res = cfg.request_factory().get_res(url, params)
         if not res or res.status_code != 200:

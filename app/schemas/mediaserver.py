@@ -3,6 +3,7 @@
 """
 
 from enum import Enum
+from math import isfinite as _isfinite
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Union
 from typing import TypedDict as _TypedDict
@@ -162,6 +163,18 @@ class RefreshMediaItem(BaseModel):
     target_path: Optional[Path] = Field(default=None, description="目录")
 
 
+class MediaServerPlayedRequest(BaseModel):
+    """
+    显式修改当前绑定媒体账号的已播放状态；不接受客户端指定远端用户或令牌。
+    """
+
+    server: str = Field(..., min_length=1, description="目标媒体服务器配置名")
+    item_id: str = Field(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$", description="Emby/Jellyfin/Plex 媒体条目标识，只接受字母、数字、下划线和连字符")
+    played: bool = Field(..., strict=True, description="True 标记已播放，False 取消已播放")
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
 class MediaServerLibrary(BaseModel):
     """
     媒体服务器媒体库信息。
@@ -277,6 +290,42 @@ class MediaServerPlaybackRoute(BaseModel):
     )
 
 
+class MediaServerChapter(BaseModel):
+    """
+    播放时间轴上的章节起点，不携带媒体服务器凭据或本地路径。
+    """
+
+    start_ms: int = Field(ge=0, description="章节起点，单位为毫秒，从零开始")
+    title: str = Field(default="", description="原始章节标题；为空时由客户端显示章节序号")
+    image_url: Optional[str] = Field(default=None, description="可选的安全章节缩略图地址；当前未提供时为 None")
+
+    @classmethod
+    def from_entries(
+        cls, entries: list[tuple[Any, Any]], *, units_per_ms: int = 1, duration_ms: Optional[int] = None
+    ) -> list["MediaServerChapter"]:
+        """
+        规范化上游章节，丢弃无效时间和片尾之外的记录，排序并合并相同起点。
+
+        :param entries: 上游章节时间和原始标题对，不修改输入
+        :param units_per_ms: 每毫秒对应的上游时间单位数，Emby ticks 使用 10000
+        :param duration_ms: 当前版本时长；未知时不裁剪结束边界
+        :return: 起点严格递增的章节列表，不凭空生成片头章节
+        """
+        chapters: dict[int, MediaServerChapter] = {}
+        for raw_start, raw_title in entries:
+            if isinstance(raw_start, bool) or not isinstance(raw_start, (int, float)):
+                continue
+            if (isinstance(raw_start, float) and not _isfinite(raw_start)) or raw_start < 0:
+                continue
+            start_ms = int(raw_start // units_per_ms)
+            if duration_ms and start_ms >= duration_ms:
+                continue
+            title = raw_title if isinstance(raw_title, str) else ""
+            if start_ms not in chapters or (title and not chapters[start_ms].title):
+                chapters[start_ms] = cls(start_ms=start_ms, title=title)
+        return [chapters[start] for start in sorted(chapters)]
+
+
 class MediaServerStreamInfo(BaseModel):
     """
     声明原生播放器使用的当前实例媒体流地址和外挂字幕。
@@ -299,6 +348,7 @@ class MediaServerStreamInfo(BaseModel):
     artist: Optional[str] = Field(default=None, description="音乐表演者")
     album: Optional[str] = Field(default=None, description="音乐专辑")
     subtitles: List[MediaServerSubtitleTrack] = Field(default_factory=list, description="同目录或媒体服务器提供的外挂字幕")
+    chapters: List[MediaServerChapter] = Field(default_factory=list, description="当前播放版本的章节起点，按毫秒升序；无章节时为空列表")
     lyrics_url: Optional[str] = Field(default=None, description="当前实例的同名 LRC 歌词流地址")
     media_source_id: Optional[str] = Field(default=None, description="本次播放绑定的媒体源标识")
     play_session_id: Optional[str] = Field(default=None, description="本次播放会话唯一标识，用于关联流请求与心跳上报")
@@ -357,6 +407,7 @@ class MediaServerMediaSource(BaseModel):
         description="媒体源为远端 HTTP(S) STRM 时的无凭据直链地址；本地文件源为 None",
     )
     streams: List[MediaServerMediaStream] = Field(default_factory=list, description="包含的视频、音频与字幕轨道")
+    chapters: List[MediaServerChapter] = Field(default_factory=list, description="该播放版本单独提供的章节；未提供时为空列表")
 
 
 class MediaServerPerson(BaseModel):
@@ -369,6 +420,22 @@ class MediaServerPerson(BaseModel):
     role: Optional[str] = Field(default=None, description="饰演角色或职务说明")
     type: Optional[str] = Field(default=None, description="人员类型，例如 Actor、Director")
     image: Optional[str] = Field(default=None, description="已签名的头像图片地址")
+
+
+MediaServerRatingSource = Literal["imdb", "tmdb", "douban", "bangumi", "rottentomatoes", "community"]
+
+
+class MediaServerRatingItem(BaseModel):
+    """
+    媒体服务器返回的单个外部来源评分项。
+    """
+
+    source: MediaServerRatingSource = Field(description="评分来源标识")
+    value: float = Field(description="评分数值（十分制或百分制）")
+    scale: Literal["ten", "percent"] = Field(
+        default="ten",
+        description="评分量纲：ten 表示十分制（如 7.8），percent 表示百分制（如烂番茄 86%）",
+    )
 
 
 class MediaServerBrowseItem(BaseModel):
@@ -388,6 +455,7 @@ class MediaServerBrowseItem(BaseModel):
     year: Optional[Union[str, int]] = Field(default=None, description="发行或首播年份")
     premiere_date: Optional[str] = Field(default=None, description="首映或首播日期")
     rating: Optional[float] = Field(default=None, description="社区评分（0 至 10）")
+    critic_rating: Optional[float] = Field(default=None, description="影评人或烂番茄评分百分比（0 至 100）")
     duration_ms: Optional[int] = Field(default=None, description="时长（毫秒）")
     poster: Optional[str] = Field(default=None, description="已签名的海报主图地址")
     backdrop: Optional[str] = Field(default=None, description="已签名的背景横图地址")
@@ -399,6 +467,9 @@ class MediaServerBrowseItem(BaseModel):
     episode_number: Optional[int] = Field(default=None, description="集号")
     child_count: Optional[int] = Field(default=None, description="子条目数量，例如季数或集数")
     played: Optional[bool] = Field(default=None, description="当前用户是否已观看完成")
+    unplayed_count: Optional[int] = Field(
+        default=None, ge=0, description="当前查询用户在该剧集或季内已有且未看的集数；未知时为 None，不表示缺集数"
+    )
     played_percentage: Optional[float] = Field(default=None, description="观看进度百分比（0 至 100）")
     resume_position_ms: Optional[int] = Field(default=None, description="续播位置（毫秒）")
     use_cookies: Optional[bool] = Field(default=None, description="图片代理访问是否需要携带服务端 Cookie")
@@ -448,6 +519,8 @@ class MediaServerItemDetail(MediaServerBrowseItem):
     season_count: Optional[int] = Field(default=None, description="剧集总季数")
     episode_count: Optional[int] = Field(default=None, description="剧集或当前季总集数")
     media_sources: List[MediaServerMediaSource] = Field(default_factory=list, description="可播放的多版本及音轨字幕轨道列表")
+    chapters: List[MediaServerChapter] = Field(default_factory=list, description="条目默认播放版本的章节，按起点升序排列")
+    ratings: List[MediaServerRatingItem] = Field(default_factory=list, description="媒体服务器返回的多来源评分列表")
     play_url: Optional[str] = Field(default=None, description="媒体服务器网页跳转地址")
     can_play: bool = Field(default=False, description="当前条目是否支持直接发起播放")
 
@@ -682,6 +755,11 @@ class MediaServerPlayItem(BaseModel):
     subtitle: Optional[str] = Field(default=None, description="副标题")
     year: Optional[Union[str, int]] = Field(default=None, description="发行年份")
     type: Optional[str] = Field(default=None, description="类型标识")
+    item_type: Optional[str] = Field(default=None, description="媒体服务器条目范围：Movie、Series、Season、Episode 等")
+    played: Optional[bool] = Field(default=None, description="当前查询用户是否已看完；未提供或无法确定时为 None")
+    unplayed_count: Optional[int] = Field(
+        default=None, ge=0, description="当前用户在该剧集或季内已有且未看的集数；未知时为 None，不表示缺集数"
+    )
     image: Optional[str] = Field(default=None, description="图片")
     link: Optional[str] = Field(default=None, description="链接")
     percent: Optional[float] = Field(default=None, description="播放进度百分比")
