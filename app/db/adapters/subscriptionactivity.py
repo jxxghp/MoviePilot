@@ -60,7 +60,7 @@ class TransactionalSubscriptionActivityRepository:
 
     async def list_accessible(self, subscription_id: int, username: str, superuser: bool, *,
                               history: bool, kind: str | None, since: str | None,
-                              before: str | None, limit: int) -> tuple[list[SubscriptionActivity], str | None] | None:
+                              before: str | None, limit: int, until: str | None = None) -> tuple[list[SubscriptionActivity], str | None] | None:
         """
         仅 owner 或管理员可读取，历史与活动整数 ID 分开解释。
         """
@@ -72,7 +72,7 @@ class TransactionalSubscriptionActivityRepository:
             if not subscribe.activity_key:
                 return [], None
             rows = await SubscribeActivityOper(session).page(
-                subscribe.activity_key, kind=kind, since=since, before=before, limit=limit + 1,
+                subscribe.activity_key, kind=kind, since=since, until=until, before=before, limit=limit + 1,
             )
             return [project_activity(row) for row in rows[:limit]], rows[limit - 1].event_id if len(rows) > limit else None
 

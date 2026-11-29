@@ -1104,8 +1104,9 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         """
         收集插件声明的 HTTP 接口。
 
-        记录包含 path、endpoint、methods、summary、description 和 allow_anonymous，
-        供宿主统一装配路由和访问控制。
+        仅补充插件实例路径并包装端点，不自动添加认证字段。插件显式声明的 auth、
+        allow_anonymous 等扩展字段原样保留，由宿主统一装配路由和访问控制，
+        不可直接转发给 FastAPI；未声明 auth 时由宿主默认使用 API 密钥认证。
 
         :param pid: 限定的插件实例标识；为 None 时收集全部运行插件
         :return: 插件接口声明列表
