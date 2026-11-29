@@ -560,6 +560,7 @@ class MessageChain(ChainBase):
 
     def _dispatch_member_media_text(
         self, context: InteractionContext, text: str, principal: "UserSnapshot",
+        allow_implicit_search: bool = True,
     ) -> bool:
         """
         仅在传统媒体交互范围内处理已批准普通成员的文本输入，不进入旧管理会话。
@@ -567,6 +568,7 @@ class MessageChain(ChainBase):
         :param context: 本次渠道消息上下文
         :param text: 去除 /noai 等控制前缀后的交互文本
         :param principal: 实时复核后的普通成员权限与归属快照
+        :param allow_implicit_search: 是否允许把无操作前缀的片名识别为新搜索
         :return: 已被传统媒体交互消费时返回 True
         """
         if not text:
@@ -584,6 +586,7 @@ class MessageChain(ChainBase):
                 text=text,
                 allowed_scopes=principal.permissions,
                 owner_username=principal.name,
+                allow_implicit_search=allow_implicit_search,
             )
         finally:
             self._mark_message_processing_finished(
@@ -673,7 +676,10 @@ class MessageChain(ChainBase):
         media_attempted = False
         if media_interaction_manager.get_by_user(context.user_id) is not None:
             media_attempted = True
-            if self._dispatch_member_media_text(context, text, principal):
+            if self._dispatch_member_media_text(
+                context, text, principal,
+                allow_implicit_search=not (self.runtime_config.ai_agent_enable and self.runtime_config.ai_agent_global),
+            ):
                 return False
 
         if self.runtime_config.ai_agent_enable and (
@@ -1174,9 +1180,14 @@ class MessageChain(ChainBase):
     def _interaction_router(self) -> interaction_router.InteractionRouter:
         """
         构造交互路由器，文本会话按创建时间选择，回调路由注册顺序即优先级。
+
+        全局 Agent 开启时，旧媒体会话仅保留明确交互，不通过片名猜测发起新搜索。
+
+        :return: 本次消息使用的传统交互路由器
         """
         from app.application.messaging.update import update_interaction_manager
 
+        allow_implicit_media_search = not (self.runtime_config.ai_agent_enable and self.runtime_config.ai_agent_global)
         session_routes = [
             interaction_router.SessionRoute(
                 name="sites",
@@ -1203,7 +1214,9 @@ class MessageChain(ChainBase):
                 name="media",
                 get_pending=media_interaction_manager.get_by_user,
                 handle_text=interaction_router.adapt_session_text_handler(
-                    lambda **kw: _MediaInteractionChain().handle_text_interaction(**kw)
+                    lambda **kw: _MediaInteractionChain().handle_text_interaction(
+                        allow_implicit_search=allow_implicit_media_search, **kw
+                    )
                 ),
             ),
             interaction_router.SessionRoute(

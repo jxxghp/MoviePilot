@@ -354,11 +354,13 @@ class MediaInteractionChain(ChainBase):
             text: str,
             allowed_scopes: Optional[Mapping[str, Any]] = None,
             owner_username: Optional[str] = None,
+            allow_implicit_search: bool = True,
     ) -> bool:
         """
         处理文本式交互。
 
         有会话时优先处理数字选择和翻页；无会话时负责识别搜索/订阅类入口。
+        全局 Agent 可关闭片名猜测，保留明确的交互指令与带操作前缀的搜索。
 
         :param channel: 通知渠道
         :param source: 渠道实例标识
@@ -367,6 +369,7 @@ class MediaInteractionChain(ChainBase):
         :param text: 用户输入的文本内容
         :param allowed_scopes: 受控普通成员的实时权限映射，None 表示不限制
         :param owner_username: 统一渠道授权确定的业务归属用户名，None 时保留既有解析规则
+        :param allow_implicit_search: 是否允许把无操作前缀的片名识别为新搜索
         :return: 已消费该文本时返回 True
         """
         request = media_interaction_manager.get_by_user(userid)
@@ -496,7 +499,7 @@ class MediaInteractionChain(ChainBase):
             return True
 
         action, content = self._resolve_action(normalized)
-        if not action:
+        if not action or (action == "Search" and not allow_implicit_search):
             return False
 
         self._start_media_interaction(

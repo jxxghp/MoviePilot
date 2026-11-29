@@ -1180,6 +1180,53 @@ def test_approved_member_can_use_traditional_media_interaction_when_agent_disabl
         site_interaction_manager.remove(site_request.request_id)
 
 
+@pytest.mark.parametrize("role", ["admin", "member"])
+def test_global_ai_routes_new_text_after_media_session_for_approved_roles(
+    channel_authorization: tuple[ChannelAuthorizationService, list[NotificationConf], TransactionalUserRepository],
+    monkeypatch: pytest.MonkeyPatch, role: str,
+) -> None:
+    """
+    未绑定网页账号的渠道管理员和成员均不能被残留媒体会话抢占全局 AI 文本。
+
+    :param channel_authorization: 使用隔离数据库的真实渠道授权服务
+    :param monkeypatch: 当前用例的替换恢复工具
+    :param role: 已批准发送者的渠道角色
+    """
+    from dataclasses import replace
+
+    from app.application.messaging.media import media_interaction_manager
+
+    service, _, _ = channel_authorization
+    _approve(service, role=role)
+    chain = MessageChain()
+    monkeypatch.setattr(
+        chain, "runtime_config", replace(chain.runtime_config, ai_agent_enable=True, ai_agent_global=True)
+    )
+    agent = Mock(return_value=True)
+    search_media = Mock(return_value=(None, []))
+    monkeypatch.setattr(chain, "_handle_ai_message", agent)
+    monkeypatch.setattr(chain, "_record_user_message", Mock())
+    monkeypatch.setattr(chain, "post_message", Mock())
+    monkeypatch.setattr(chain, "_mark_message_processing_started", Mock(return_value=None))
+    monkeypatch.setattr(chain, "_mark_message_processing_finished", Mock())
+    monkeypatch.setattr("app.chain.media.MediaChain.search", search_media)
+    monkeypatch.setattr("app.chain.interaction.MediaInteractionChain.post_message", Mock())
+    pending = media_interaction_manager.create_or_replace(
+        user_id="42", channel=NotificationChannel.Telegram, source="机器人A", username="昵称",
+        action="Search", keyword="测试",
+    )
+    try:
+        chain.handle_message(NotificationChannel.Telegram, "机器人A", "42", "昵称", "全局测试")
+
+        agent.assert_called_once()
+        assert agent.call_args.kwargs["text"] == "全局测试"
+        assert agent.call_args.kwargs["is_channel_admin"] is (role == "admin")
+        search_media.assert_not_called()
+        assert media_interaction_manager.get_by_user("42") is pending
+    finally:
+        media_interaction_manager.remove(pending.request_id)
+
+
 def test_approved_member_media_callback_and_noai_routing_preserve_admin_boundary(
     channel_authorization, monkeypatch,
 ):

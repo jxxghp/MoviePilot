@@ -1909,9 +1909,12 @@ def test_target_plugin_filter_only_allows_target_plugin_handler():
     assert should_dispatch(module_handler, "tests.module_handler", "demo_plugin") is False
 
 
-def test_noai_prefix_starts_traditional_search_when_global_ai_enabled():
+@pytest.mark.parametrize("has_pending", [False, True])
+def test_noai_prefix_starts_traditional_search_when_global_ai_enabled(has_pending: bool) -> None:
     """
-    全局 AI 开启时，/noai 前缀应让本条消息进入传统搜索交互。
+    全局 AI 开启时，/noai 在有无旧会话时均可发起传统片名搜索。
+
+    :param has_pending: 是否保留上一轮媒体搜索会话
     """
     chain = MessageChain()
     chain.runtime_config = replace(
@@ -1924,6 +1927,11 @@ def test_noai_prefix_starts_traditional_search_when_global_ai_enabled():
         MediaInfo(title="星际穿越", year="2014"),
         MediaInfo(title="Interstellar", year="2014"),
     ]
+    if has_pending:
+        media_interaction_manager.create_or_replace(
+            user_id="10001", channel=NotificationChannel.Telegram, source="telegram-test",
+            username="tester", action="Search", keyword="测试",
+        )
 
     with (
         patch.object(chain, "_record_user_message"),
@@ -1951,6 +1959,104 @@ def test_noai_prefix_starts_traditional_search_when_global_ai_enabled():
     assert request.action == "Search"
     assert request.keyword == "星际穿越"
     assert len(request.items) == 2
+
+
+@pytest.mark.parametrize(
+    ("ai_enabled", "global_ai"),
+    [(True, True), (True, False), (False, True), (False, False)],
+)
+@pytest.mark.parametrize(
+    ("text", "implicit_search"),
+    [("全局测试", True), ("搜索 全局测试", False), ("下载 全局测试", False)],
+)
+def test_pending_media_title_routing_respects_global_ai(
+    monkeypatch: pytest.MonkeyPatch, ai_enabled: bool, global_ai: bool,
+    text: str, implicit_search: bool,
+) -> None:
+    """
+    只有已启用的全局 Agent 应接管旧媒体会话之后的新片名文本。
+
+    :param monkeypatch: 当前用例的配置恢复工具
+    :param ai_enabled: 是否启用智能助手
+    :param global_ai: 是否配置全局接管
+    :param text: 新片名文本或带明确操作前缀的媒体指令
+    :param implicit_search: 是否需要通过片名猜测发起搜索
+    """
+    chain = MessageChain()
+    monkeypatch.setattr(
+        chain, "runtime_config", replace(chain.runtime_config, ai_agent_enable=ai_enabled, ai_agent_global=global_ai)
+    )
+    pending = media_interaction_manager.create_or_replace(
+        user_id="10001", channel=NotificationChannel.Telegram, source="telegram-test",
+        username="tester", action="Search", keyword="测试",
+    )
+    with (
+        patch.object(chain, "_record_user_message"),
+        patch("app.chain.media.MediaChain.search", return_value=(_build_meta("全局测试"), [])) as search_media,
+        patch.object(chain, "post_message"),
+        patch.object(chain, "_handle_ai_message", return_value=True) as handle_ai,
+    ):
+        chain.handle_message(
+            channel=NotificationChannel.Telegram, source="telegram-test", userid="10001",
+            username="tester", text=text,
+        )
+
+    if ai_enabled and global_ai and implicit_search:
+        handle_ai.assert_called_once()
+        assert handle_ai.call_args.kwargs["text"] == "全局测试"
+        search_media.assert_not_called()
+        assert media_interaction_manager.get_by_user("10001") is pending
+    else:
+        search_media.assert_called_once_with("全局测试")
+        handle_ai.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("text", "page_delta", "finished"),
+    [("1", 0, False), ("下一页", 1, False), ("上一页", -1, False), ("退出", 0, True)],
+)
+def test_global_ai_preserves_pending_media_controls(
+    monkeypatch: pytest.MonkeyPatch, text: str, page_delta: int, finished: bool,
+) -> None:
+    """
+    全局 Agent 接管新文本时仍允许继续选择、翻页及退出媒体会话。
+
+    :param monkeypatch: 当前用例的配置恢复工具
+    :param text: 明确的媒体交互指令
+    :param page_delta: 执行指令后的预期页码变化
+    :param finished: 指令是否结束媒体会话
+    """
+    chain = MessageChain()
+    monkeypatch.setattr(
+        chain, "runtime_config", replace(chain.runtime_config, ai_agent_enable=True, ai_agent_global=True)
+    )
+    pending = media_interaction_manager.create_or_replace(
+        user_id="10001", channel=NotificationChannel.Telegram, source="telegram-test",
+        username="tester", action="Search", keyword="测试",
+        items=[MediaInfo(title=f"测试{index}") for index in range(24)],
+    )
+    pending.page = 1
+    with (
+        patch.object(chain, "_record_user_message"),
+        patch.object(chain, "post_message"),
+        patch("app.chain.interaction.MediaInteractionChain.post_message"),
+        patch("app.chain.interaction.MediaInteractionChain._handle_media_selection") as select_media,
+        patch("app.chain.interaction.MediaInteractionChain._render_interaction"),
+        patch.object(chain, "_handle_ai_message") as handle_ai,
+    ):
+        chain.handle_message(
+            channel=NotificationChannel.Telegram, source="telegram-test", userid="10001",
+            username="tester", text=text,
+        )
+
+    handle_ai.assert_not_called()
+    assert pending.page == 1 + page_delta
+    assert (media_interaction_manager.get_by_user("10001") is None) is finished
+    if text == "1":
+        select_media.assert_called_once()
+        assert select_media.call_args.kwargs["page_index"] == 1
+    else:
+        select_media.assert_not_called()
 
 
 def test_callback_routes_to_media_interaction_chain():
