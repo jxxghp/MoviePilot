@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 from app.api.endpoints.mediaserver import latest, library, playing
 from app.chain.mediaserver import MediaServerChain
+from app.schemas.mediaserver import MediaServerField, MediaServerPlayItem
 
 
 @pytest.mark.parametrize(
@@ -86,3 +87,31 @@ def test_media_server_chain_preserves_none_from_provider(method_name, run_method
     result = getattr(chain, method_name)(server="home")
 
     assert result is None
+
+
+@pytest.mark.parametrize("page", [None, 1])
+def test_latest_preserves_bound_user_counts_and_requests_user_state(page):
+    """
+    当前账号的绑定令牌和观看状态投影沿分页、非分页请求传递，缺失值不补零。
+
+    :param page: 无分页或第一页查询
+    """
+    rows = [
+        MediaServerPlayItem(id="series", item_type="Series", played=False, unplayed_count=8),
+        MediaServerPlayItem(id="unknown", item_type="Series"),
+    ]
+    with patch("app.api.endpoints.mediaserver.MediaServerChain") as chain_cls, patch(
+        "app.api.endpoints.mediaserver.get_user_mediaserver_credential",
+        return_value=SimpleNamespace(token="bound-token"),
+    ) as credential:
+        chain_cls.return_value.latest.return_value = rows
+        result = latest(server="home", count=20, page=page, userinfo=SimpleNamespace(username="alice"))
+
+    credential.assert_called_once_with("alice", "home")
+    options = chain_cls.return_value.latest.call_args.kwargs
+    assert options["user_token"] == "bound-token"
+    assert options["query"].includes(MediaServerField.USER_STATE)
+    assert options["username"] == "alice"
+    assert result[0].unplayed_count == 8
+    assert result[1].unplayed_count is None
+    assert result[1].played is None

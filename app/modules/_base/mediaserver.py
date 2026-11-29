@@ -178,6 +178,54 @@ def emby_query_params(query: Optional[MediaServerQueryOptions]) -> dict[str, str
     }
 
 
+def emby_latest_watch_state(
+    item: Mapping[str, Any], query: Optional[MediaServerQueryOptions] = None,
+) -> tuple[Optional[bool], Optional[int]]:
+    """
+    读取当前用户的真实观看状态，缺失、非法值或未请求的字段保持未知。
+
+    :param item: 用户范围查询返回的 Emby 兼容条目
+    :param query: 内容投影；仅在包含用户状态时读取
+    :return: 是否看完与剧集或季内已有未看集数；电影不附加集数
+    """
+    if query is not None and not query.includes(MediaServerField.USER_STATE):
+        return None, None
+    data = item.get("UserData")
+    if not isinstance(data, Mapping):
+        return None, None
+    played = data.get("Played")
+    count = data.get("UnplayedItemCount") if item.get("Type") in {"Series", "Season"} else None
+    return (
+        played if isinstance(played, bool) else None,
+        count if type(count) is int and count >= 0 else None,
+    )
+
+
+def emby_bound_user_id(request: "RequestUtils", host: str, token: str) -> Optional[str]:
+    """
+    由已绑定令牌读取实际媒体服务器用户，失败时禁止借用管理员观看状态。
+
+    :param request: 当前客户端的受控 HTTP 工具
+    :param host: 已配置的媒体服务器根地址
+    :param token: 当前 MoviePilot 用户绑定的媒体服务器令牌
+    :return: 令牌所属用户 ID；请求失败或数据无效时为 None
+    """
+    response = None
+    try:
+        response = request.get_res(f"{host}Users/Me", params={"api_key": token})
+        if response is None or response.status_code != 200:
+            return None
+        data = response.json()
+    except Exception as error:
+        logger.warning(f"读取绑定的媒体服务器用户失败：{type(error).__name__}")
+        return None
+    finally:
+        if response is not None:
+            response.close()
+    value = data.get("Id") if isinstance(data, Mapping) else None
+    return str(value) if isinstance(value, (str, int)) and not isinstance(value, bool) and value else None
+
+
 class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
     """
     媒体服务器模块业务样板基类。

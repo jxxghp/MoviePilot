@@ -642,7 +642,7 @@
           "from:plexapi.video.Season as Season",
           "from:plexapi.video.Show as Show"
         ],
-        "fingerprint": "27343fdd0761e0be7090b4dbf3b2f39cab07116f5c9435d2e2454e5f4af7a976",
+        "fingerprint": "8ee8ababe725a00f48c43877e8dbdb7db9bd7687b9dc7a47b17ee9da8fd8ddfb",
         "kind": "network_sdk",
         "source": "app.modules.plex.plex",
         "target": "plexapi",
@@ -660,6 +660,7 @@
           "Plex.get_items_count|call:library.sectionByID",
           "Plex.get_items|call:library.sectionByID",
           "Plex.get_latest|call:fetchItems",
+          "Plex.get_latest|call:server.PlexServer",
           "Plex.get_librarys|call:library.sections",
           "Plex.get_medias_count|call:library.sections",
           "Plex.get_movies|call:library.search",

@@ -1729,7 +1729,8 @@ class Plex:
         return ret_resume[:num]
 
     def get_latest(
-        self, num: Optional[int] = 20, *, query: Optional[MediaServerQueryOptions] = None
+        self, num: Optional[int] = 20, *, query: Optional[MediaServerQueryOptions] = None,
+        username: Optional[str] = None, user_token: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerPlayItem]]:
         """
         在允许同步的媒体库中汇总最近新增条目。
@@ -1738,10 +1739,21 @@ class Plex:
 
         :param num: 最多返回条目数量，默认 20
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :param username: 用于解析已有托管用户令牌的 MoviePilot 用户名
+        :param user_token: 当前用户绑定的个人令牌，优先于实例默认令牌
         :return: 按获取到的推荐分组内容排序后的最新条目列表；未连接或无法读取库范围时返回 None
         """
         if not self._plex:
             return None
+        client = self._plex
+        if username or user_token:
+            token, _ = self._resolve_user_token(username=username, explicit_token=user_token)
+            if token != self._token:
+                try:
+                    client = PlexServer(self._host, token, timeout=self._timeout)
+                except Exception as error:
+                    logger.warning(f"连接绑定的 Plex 用户失败：{type(error).__name__}")
+                    return None
         # 请求参数（除黑名单）
         libraries = self.get_librarys(
             hidden=True,
@@ -1769,7 +1781,7 @@ class Plex:
             if len(ret_resume) >= num:
                 break
             # 获取所有资料库
-            hubs = self._plex.fetchItems(
+            hubs = client.fetchItems(
                 "/hubs/promoted", container_start=offset, container_size=num, maxresults=num, params=params
             )
             if len(hubs) == 0:
@@ -1826,15 +1838,47 @@ class Plex:
             title = "%s 共%s季" % (item.title, item.seasonCount)
             image = item.posterUrl if options.includes(MediaServerField.IMAGES) else None
         link = self.get_play_url(item.key) if options.includes(MediaServerField.LINK) else None
+        played, unplayed_count = self._latest_watch_state(item, query)
         return _SchemaMediaServerPlayItem(
             id=item.key,
             title=title,
             subtitle=str(item.year) if item.year else None,
             type=item_type,
+            item_type={"show": "Series", "season": "Season", "episode": "Episode", "movie": "Movie"}.get(item.TYPE),
+            played=played,
+            unplayed_count=unplayed_count,
             image=image,
             link=link,
             server_type="plex",
         )
+
+    @staticmethod
+    def _latest_watch_state(
+        item: Any, query: Optional[MediaServerQueryOptions],
+    ) -> tuple[Optional[bool], Optional[int]]:
+        """
+        从当前令牌返回的原始属性计算该剧集或季的未看集数，禁止用 SDK 默认值补齐未知。
+
+        :param item: 当前用户查询返回的 Plex 条目，不额外重载或查询分集
+        :param query: 内容投影；未请求用户状态时保持未知
+        :return: 是否看完与已有未看集数；电影和单集只返回明确的观看状态
+        """
+        if query is not None and not query.includes(MediaServerField.USER_STATE):
+            return None, None
+        attributes = getattr(getattr(item, "_data", None), "attrib", {})
+        try:
+            if item.TYPE in {"show", "season"}:
+                total = int(attributes["leafCount"])
+                viewed = int(attributes["viewedLeafCount"])
+                if 0 <= viewed <= total:
+                    return (viewed == total if total > 0 else None), total - viewed
+            elif item.TYPE in {"movie", "episode"}:
+                views = int(attributes["viewCount"])
+                if views >= 0:
+                    return views > 0, None
+        except (KeyError, TypeError, ValueError):
+            return None, None
+        return None, None
 
     def get_data(self, endpoint: str, **kwargs: object) -> Optional[Any]:
         """

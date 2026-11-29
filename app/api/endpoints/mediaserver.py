@@ -1186,9 +1186,10 @@ def season_episode_ids(
     return _SchemaResponse(success=True, data=episodes or {})
 
 
-# 首页卡片只消费展示内容，播放进度仅由继续观看卡片使用。
+# 最新入库和继续观看均读取用户状态；普通展示投影不额外查询播放信息。
 _CARD_QUERY = MediaServerQueryOptions(fields=frozenset({MediaServerField.YEAR, MediaServerField.IMAGES, MediaServerField.LINK}))
 _RESUME_QUERY = _CARD_QUERY.with_fields(MediaServerField.USER_STATE)
+_LATEST_QUERY = _CARD_QUERY.with_fields(MediaServerField.USER_STATE)
 _LIBRARY_QUERY = MediaServerQueryOptions(fields=frozenset({
     MediaServerField.PATH, MediaServerField.IMAGES, MediaServerField.COUNTS, MediaServerField.LINK,
 }))
@@ -1366,14 +1367,19 @@ def latest(
 ) -> Any:
     """
     获取媒体服务器最新入库条目；传入 `page` 时按 `count` 分页切片返回，支持客户端无限滚动加载。
+
+    观看状态优先使用当前用户绑定的媒体服务器账号，缺失的未看集数保持 None。
     """
+    credential = get_user_mediaserver_credential(userinfo.username, server)
+    user_options = {"user_token": credential.token} if credential else {}
     if page is None or page < 1:
         return _require_mediaserver_result(
             MediaServerChain().latest(
                 server=server,
                 count=count,
                 username=userinfo.username,
-                query=_CARD_QUERY,
+                query=_LATEST_QUERY,
+                **user_options,
             )
         )
     page_size = max(1, min(count or 20, 50))
@@ -1387,7 +1393,8 @@ def latest(
             server=server,
             count=fetch_count,
             username=userinfo.username,
-            query=_CARD_QUERY,
+            query=_LATEST_QUERY,
+            **user_options,
         )
     )
     return items[offset : offset + page_size]

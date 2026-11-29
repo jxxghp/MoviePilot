@@ -392,7 +392,7 @@ _METHOD_CONTRACTS = {
         result_shape=ModuleResultShape.LIST,
         aggregation=ModuleResultAggregation.ORDERED_LIST_MERGE,
         required_parameters=("server", "count", "username"),
-        optional_parameters=("query",),
+        optional_parameters=("query", "user_token"),
     ),
     "mediaserver_latest_images": ModuleMethodContract(
         family="media-server",
