@@ -324,6 +324,7 @@ class MediaServerChain(ChainBase):
         start_index: int = 0,
         limit: int = 30,
         username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[MediaServerBrowsePage]:
         """
         分页浏览指定媒体服务器媒体库，并签名返回图片地址。
@@ -341,6 +342,7 @@ class MediaServerChain(ChainBase):
         :param start_index: 零基分页偏移
         :param limit: 单页数量上限
         :param username: 当前请求用户名
+        :param user_token: 可选绑定令牌，显式指定时禁止回退配置账号
         :return: 分页浏览结果；服务器不可用时返回 None
         """
         page = cast(
@@ -360,6 +362,7 @@ class MediaServerChain(ChainBase):
                 start_index=start_index,
                 limit=limit,
                 username=username,
+                **({"user_token": user_token} if user_token else {}),
             ),
         )
         if page:
@@ -375,6 +378,7 @@ class MediaServerChain(ChainBase):
         *,
         library_id: Optional[str] = None,
         username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[MediaServerFilterOptions]:
         """
         查询指定媒体服务器媒体库可用的风格、年份与排序选项。
@@ -382,6 +386,7 @@ class MediaServerChain(ChainBase):
         :param server: 媒体服务器配置名称
         :param library_id: 可选媒体库标识
         :param username: 当前请求用户名
+        :param user_token: 可选绑定令牌，显式指定时禁止回退配置账号
         :return: 筛选项模型；不支持时返回 None
         """
         return cast(
@@ -391,6 +396,7 @@ class MediaServerChain(ChainBase):
                 server=server,
                 library_id=library_id,
                 username=username,
+                **({"user_token": user_token} if user_token else {}),
             ),
         )
 
@@ -400,6 +406,7 @@ class MediaServerChain(ChainBase):
         item_id: Union[str, int],
         *,
         username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[MediaServerItemDetail]:
         """
         获取单个媒体服务器条目的完整详情并签名图片。
@@ -407,6 +414,7 @@ class MediaServerChain(ChainBase):
         :param server: 媒体服务器配置名称
         :param item_id: 媒体服务器条目标识
         :param username: 当前请求用户名
+        :param user_token: 可选绑定令牌，显式指定时禁止回退配置账号
         :return: 完整详情模型；未找到时返回 None
         """
         detail = cast(
@@ -416,6 +424,7 @@ class MediaServerChain(ChainBase):
                 server=server,
                 item_id=str(item_id),
                 username=username,
+                **({"user_token": user_token} if user_token else {}),
             ),
         )
         if detail:
@@ -430,6 +439,7 @@ class MediaServerChain(ChainBase):
         item_id: Union[str, int],
         *,
         username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[List[MediaServerBrowseItem]]:
         """
         查询电视剧的全部季卡片信息并签名图片。
@@ -437,6 +447,7 @@ class MediaServerChain(ChainBase):
         :param server: 媒体服务器配置名称
         :param item_id: 电视剧条目标识
         :param username: 当前请求用户名
+        :param user_token: 可选绑定令牌，显式指定时禁止回退配置账号
         :return: 季卡片列表；失败时返回 None
         """
         items = cast(
@@ -446,6 +457,7 @@ class MediaServerChain(ChainBase):
                 server=server,
                 item_id=str(item_id),
                 username=username,
+                **({"user_token": user_token} if user_token else {}),
             ),
         )
         if items is not None:
@@ -463,6 +475,7 @@ class MediaServerChain(ChainBase):
         season_id: Optional[str] = None,
         season: Optional[int] = None,
         username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[List[MediaServerBrowseItem]]:
         """
         查询指定季的全部单集详情卡片并签名图片。
@@ -472,6 +485,7 @@ class MediaServerChain(ChainBase):
         :param season_id: 可选季条目标识
         :param season: 可选季号
         :param username: 当前请求用户名
+        :param user_token: 可选绑定令牌，显式指定时禁止回退配置账号
         :return: 单集卡片列表；失败时返回 None
         """
         items = cast(
@@ -483,6 +497,7 @@ class MediaServerChain(ChainBase):
                 season_id=season_id,
                 season=season,
                 username=username,
+                **({"user_token": user_token} if user_token else {}),
             ),
         )
         if items is not None:
@@ -551,6 +566,25 @@ class MediaServerChain(ChainBase):
             app_version=app_version,
         )
         return dict(result) if isinstance(result, dict) else None
+
+    def set_played(
+        self, server: str, item_id: str, *, played: bool, user_token: str,
+        username: Optional[str] = None,
+    ) -> bool:
+        """
+        通过模块契约写入当前绑定账号的已播放状态。
+
+        :param server: 媒体服务器配置名
+        :param item_id: 媒体条目标识
+        :param played: 目标已播放状态
+        :param user_token: 当前绑定账号令牌
+        :param username: 绑定时认证的远端用户名
+        :return: 目标模块明确确认成功时为 True
+        """
+        return self.run_module(
+            "mediaserver_set_played", server=server, item_id=item_id,
+            played=played, user_token=user_token, username=username,
+        ) is True
 
     def report_progress_detail(
         self,
@@ -752,11 +786,13 @@ class MediaServerChain(ChainBase):
         username: Optional[str] = None,
         *,
         query: Optional[MediaServerQueryOptions] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[List[MediaServerPlayItem]]:
         """
         获取媒体服务器最新入库条目
 
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :param user_token: 当前用户绑定的媒体服务器访问令牌，供观看状态查询使用
         """
         return self._sign_play_item_images(
             self.run_module(
@@ -765,6 +801,7 @@ class MediaServerChain(ChainBase):
                 server=server,
                 username=username,
                 **({"query": query} if query is not None else {}),
+                **({"user_token": user_token} if user_token else {}),
             ),
             server=server,
         )
