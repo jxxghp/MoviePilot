@@ -426,6 +426,27 @@ def test_projection_normalizes_sidebar_and_dashboard_metadata():
     }]
 
 
+def test_projection_preserves_plugin_sidebar_permissions():
+    """
+    侧栏入口权限以插件声明为准，未声明时保持兼容的公开菜单行为。
+    """
+    plugin = _Plugin(
+        get_render_mode=lambda: ("vue", "dist"),
+        get_sidebar_nav=lambda: [
+            {"nav_key": "admin", "permission": "admin"},
+            {"nav_key": "manage", "permission": "manage"},
+            {"nav_key": "open"},
+        ],
+    )
+    projection = PluginProjection({"Demo": plugin})
+
+    assert [item["permission"] for item in projection.sidebar()] == [
+        "admin",
+        "manage",
+        None,
+    ]
+
+
 def test_projection_widget_metadata_merges_declared_and_dashboard_fallbacks():
     """
     widget_metadata 汇总显式小组件声明，对未覆盖键名的仪表板自动兜底，并隔离异常与非法键。
