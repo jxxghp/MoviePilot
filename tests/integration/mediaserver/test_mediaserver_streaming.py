@@ -925,7 +925,9 @@ def test_smb_open_file_stream_branches(monkeypatch: pytest.MonkeyPatch) -> None:
     fake_stream = io.BytesIO(b"hello-smb")
     fake_smbclient = types.SimpleNamespace(
         stat=lambda _p: SimpleNamespace(st_size=9),
-        open_file=lambda _p, mode="rb": fake_stream if mode == "rb" else None,
+        open_file=lambda _p, mode="rb", share_access=None: (
+            fake_stream if mode == "rb" and share_access == "rwd" else None
+        ),
     )
     monkeypatch.setitem(sys.modules, "smbclient", fake_smbclient)
 
@@ -940,7 +942,7 @@ def test_smb_open_file_stream_branches(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(
         sys.modules,
         "smbclient",
-        types.SimpleNamespace(stat=_boom, open_file=lambda _p, mode="rb": None),
+        types.SimpleNamespace(stat=_boom, open_file=lambda _p, mode="rb", **_kwargs: None),
     )
     assert storage.open_file_stream(FileItem(storage="smb", type="file", path="/movies/a.mp4", name="a.mp4")) is None
 
@@ -1008,3 +1010,41 @@ def test_open_upstream_stream_retries_self_signed_tls_only_for_configured_hosts(
     assert external_err.value.status_code == 502
     insecure_client.get_stream.assert_not_called()
     strict_client.close.assert_called_once()
+
+
+@pytest.mark.parametrize("media_source_id,expected", [(None, [0, 90000]), ("main", [0, 90000]), ("cut", [0, 45000]), ("other", [])])
+def test_stream_info_returns_chapters_for_selected_version(
+    monkeypatch: pytest.MonkeyPatch, media_source_id: Optional[str], expected: list[int]
+) -> None:
+    """
+    章节遵循当前播放版本，不把默认剪辑章节复制到其它版本，也不改变用户详情查询边界。
+    """
+    from app.schemas.mediaserver import MediaServerChapter, MediaServerItemDetail, MediaServerMediaSource
+
+    detail = MediaServerItemDetail(
+        item_id="episode", title="第一集", item_type="Episode", duration_ms=600000,
+        chapters=[MediaServerChapter(start_ms=0, title="Opening"), MediaServerChapter(start_ms=90000, title="正片")],
+        media_sources=[MediaServerMediaSource(id="main"), MediaServerMediaSource(id="cut", chapters=[
+            MediaServerChapter(start_ms=0), MediaServerChapter(start_ms=45000, title="剪辑版正片")]), MediaServerMediaSource(id="other")],
+    )
+    chain = Mock()
+    chain.item_detail.return_value = detail
+    monkeypatch.setattr(mediaserver, "MediaServerChain", lambda: chain)
+    monkeypatch.setattr(mediaserver, "_resolve_stream_item", lambda *_args, **_kwargs: (
+        "Emby", MediaServerItem(item_id="episode", title="第一集", item_type="Episode"), None))
+    monkeypatch.setattr(mediaserver, "_playback_source", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(mediaserver, "_prepare_manifest_playback_session", lambda **_kwargs: (None, "emby", None))
+    monkeypatch.setattr(mediaserver, "_build_manifest_playback_routes", lambda **_kwargs: [])
+    app = FastAPI()
+    app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
+    app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=1, username="reader")
+    with TestClient(app) as client:
+        params = {"itemid": "episode", "server": "Emby"}
+        if media_source_id:
+            params["media_source_id"] = media_source_id
+        response = client.get("/api/v1/mediaserver/stream-info", params=params)
+    assert response.status_code == 200
+    chapters = response.json()["data"]["chapters"]
+    assert [chapter["start_ms"] for chapter in chapters] == expected
+    assert all(chapter["image_url"] is None for chapter in chapters)
+    chain.item_detail.assert_called_once_with(server="Emby", item_id="episode", username="reader")

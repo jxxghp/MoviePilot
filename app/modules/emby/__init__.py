@@ -352,6 +352,7 @@ class EmbyModule(_MediaServerModuleBase[Emby]):
         username: Optional[str] = None,
         *,
         query: Optional[MediaServerQueryOptions] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerPlayItem]]:
         """
         查询用户最近入库的媒体列表。
@@ -359,13 +360,17 @@ class EmbyModule(_MediaServerModuleBase[Emby]):
         :param server: 服务器配置名称，空值使用默认实例
         :param count: 最多查询的条目数，默认 20
         :param username: 用于限定可见内容的用户名，省略时使用当前实例的查询用户
+        :param user_token: 当前用户绑定的媒体服务器访问令牌
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
         :return: 最新媒体列表；实例不可用或查询失败时返回 None
         """
         server_obj = self.get_instance(server)
         if not server_obj:
             return None
-        return server_obj.get_latest(num=count, username=username, **MediaServerQueryOptions.as_kwargs(query))
+        return server_obj.get_latest(
+            num=count, username=username, **MediaServerQueryOptions.as_kwargs(query),
+            **({"user_token": user_token} if user_token else {}),
+        )
 
     def mediaserver_latest_images(
         self,
