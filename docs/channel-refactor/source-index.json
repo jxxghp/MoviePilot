@@ -9,7 +9,7 @@
   "code_revision": "6544f02a40a8135710649fbfff7ce73a7af5f0a3",
   "code_tree": "d6d6a18f87f0ad434b21a7860a3c339ff9317a4d",
   "app_tree": "6f239ace264c5e555501ef2912987b2a813d0f3b",
-  "documentation_pr": "https://github.com/Aqr-K/MoviePilot/pull/125",
+  "documentation_pr": "https://github.com/jxxghp/MoviePilot/pull/7669",
   "documentation_branch": "docs/channel-series-review-index",
   "frontend": {
     "revision": "148c6e7d01c794b8728e3bdeee8267e1719ab49e",
@@ -31,9 +31,11 @@
       "url": "https://github.com/jxxghp/MoviePilot/pull/7639",
       "state": "open",
       "merged": false,
-      "head": "0a26bd81144228faf04b7116f599f614b8ab05d7",
+      "head": "b3a55fbc7ff89df0103cfa0d422ad4b9229a6585",
       "branch": "feat/channel-series-contracts",
-      "base": "da978d051c6eb5aec8863d96f5b2f77e8731532c"
+      "base": "da978d051c6eb5aec8863d96f5b2f77e8731532c",
+      "priority": "00/14",
+      "synced_upstream": "f7caf809ce42ad1decc721b5e9459e220811bc66"
     },
     {
       "number": 7640,
@@ -67,7 +69,7 @@
     {
       "unit": 1,
       "scope": "平台扩展契约与内置身份事实",
-      "pr": "https://github.com/Aqr-K/MoviePilot/pull/103",
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7656",
       "branch": "refactor/channel-series-platform-facts",
       "base_branch": "refactor/channel-series-base",
       "implementation_commit": "76339baadda56f660debcc9cc7e35b46ae651bb4",
@@ -88,12 +90,18 @@
         },
         "product_changes": false,
         "documentation_follows": false
-      }
+      },
+      "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/103",
+      "merge_priority": "01/14",
+      "depends_on_official_pr": 7639,
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/6689c8adddaf582938deaa1065d86f1843836f49...76339baadda56f660debcc9cc7e35b46ae651bb4",
+      "official_target": "v3",
+      "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准"
     },
     {
       "unit": 2,
       "scope": "连接资源、规则配置与固定离线升级",
-      "pr": "https://github.com/Aqr-K/MoviePilot/pull/105",
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7657",
       "branch": "feat/channel-series-offline-migration",
       "base_branch": "refactor/channel-series-platform-facts",
       "implementation_commit": "63ce0b7ef7fbec59c6a874f8c927c7efd733715a",
@@ -114,12 +122,18 @@
         },
         "product_changes": false,
         "documentation_follows": false
-      }
+      },
+      "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/105",
+      "merge_priority": "02/14",
+      "depends_on_official_pr": 7656,
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/76339baadda56f660debcc9cc7e35b46ae651bb4...63ce0b7ef7fbec59c6a874f8c927c7efd733715a",
+      "official_target": "v3",
+      "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准"
     },
     {
       "unit": 3,
       "scope": "规范授权服务与仓储",
-      "pr": "https://github.com/Aqr-K/MoviePilot/pull/106",
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7658",
       "branch": "refactor/channel-series-authorization",
       "base_branch": "feat/channel-series-offline-migration",
       "implementation_commit": "fc25e1d74cf36c05c99d93ae384c0c528dad6854",
@@ -139,12 +153,18 @@
         },
         "product_changes": false,
         "documentation_follows": false
-      }
+      },
+      "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/106",
+      "merge_priority": "03/14",
+      "depends_on_official_pr": 7657,
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/63ce0b7ef7fbec59c6a874f8c927c7efd733715a...fc25e1d74cf36c05c99d93ae384c0c528dad6854",
+      "official_target": "v3",
+      "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准"
     },
     {
       "unit": 4,
       "scope": "订阅及下载业务归属与提交前复核",
-      "pr": "https://github.com/Aqr-K/MoviePilot/pull/108",
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7659",
       "branch": "feat/channel-series-download-ownership",
       "base_branch": "refactor/channel-series-authorization",
       "implementation_commit": "eadd0a21ebefcf673d1685864ddd099fbe72d486",
@@ -165,12 +185,18 @@
         },
         "product_changes": false,
         "documentation_follows": false
-      }
+      },
+      "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/108",
+      "merge_priority": "04/14",
+      "depends_on_official_pr": 7658,
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/fc25e1d74cf36c05c99d93ae384c0c528dad6854...eadd0a21ebefcf673d1685864ddd099fbe72d486",
+      "official_target": "v3",
+      "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准"
     },
     {
       "unit": 5,
       "scope": "浏览器设备归属持久化",
-      "pr": "https://github.com/Aqr-K/MoviePilot/pull/109",
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7660",
       "branch": "feat/channel-series-webpush-persistence",
       "base_branch": "feat/channel-series-download-ownership",
       "implementation_commit": "5c82653192a542e81c44fbf7b9905e05b505bd51",
@@ -190,12 +216,18 @@
         },
         "product_changes": false,
         "documentation_follows": false
-      }
+      },
+      "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/109",
+      "merge_priority": "05/14",
+      "depends_on_official_pr": 7659,
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/eadd0a21ebefcf673d1685864ddd099fbe72d486...5c82653192a542e81c44fbf7b9905e05b505bd51",
+      "official_target": "v3",
+      "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准"
     },
     {
       "unit": 6,
       "scope": "冻结投递计划与分段恢复",
-      "pr": "https://github.com/Aqr-K/MoviePilot/pull/110",
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7661",
       "branch": "refactor/channel-series-delivery-progress",
       "base_branch": "feat/channel-series-webpush-persistence",
       "implementation_commit": "2279b82561a5b53e155f171e1a34ca9226a61cd8",
@@ -215,12 +247,18 @@
         },
         "product_changes": false,
         "documentation_follows": false
-      }
+      },
+      "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/110",
+      "merge_priority": "06/14",
+      "depends_on_official_pr": 7660,
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/5c82653192a542e81c44fbf7b9905e05b505bd51...2279b82561a5b53e155f171e1a34ca9226a61cd8",
+      "official_target": "v3",
+      "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准"
     },
     {
       "unit": 7,
       "scope": "可信 SDK 入站与交互作用域",
-      "pr": "https://github.com/Aqr-K/MoviePilot/pull/112",
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7662",
       "branch": "refactor/channel-series-host-ingress",
       "base_branch": "refactor/channel-series-delivery-progress",
       "implementation_commit": "42d40a328f3d9153c7eed83280b20da1abaaab90",
@@ -241,12 +279,18 @@
         },
         "product_changes": false,
         "documentation_follows": false
-      }
+      },
+      "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/112",
+      "merge_priority": "07/14",
+      "depends_on_official_pr": 7661,
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/2279b82561a5b53e155f171e1a34ca9226a61cd8...42d40a328f3d9153c7eed83280b20da1abaaab90",
+      "official_target": "v3",
+      "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准"
     },
     {
       "unit": 8,
       "scope": "浏览器投递及设备 API 装配",
-      "pr": "https://github.com/Aqr-K/MoviePilot/pull/113",
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7663",
       "branch": "feat/channel-series-webpush-delivery",
       "base_branch": "refactor/channel-series-host-ingress",
       "implementation_commit": "f9dddb80033b0fdf0c5b0ad4cafc1e1fb328bd5e",
@@ -266,12 +310,18 @@
         },
         "product_changes": false,
         "documentation_follows": false
-      }
+      },
+      "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/113",
+      "merge_priority": "08/14",
+      "depends_on_official_pr": 7662,
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/42d40a328f3d9153c7eed83280b20da1abaaab90...f9dddb80033b0fdf0c5b0ad4cafc1e1fb328bd5e",
+      "official_target": "v3",
+      "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准"
     },
     {
       "unit": 9,
       "scope": "运行装配、资源入口与业务 API",
-      "pr": "https://github.com/Aqr-K/MoviePilot/pull/115",
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7664",
       "branch": "feat/channel-series-owned-business-api",
       "base_branch": "feat/channel-series-webpush-delivery",
       "implementation_commit": "3c03d1909934069f9b571c8c783a64cf913f9b02",
@@ -292,12 +342,18 @@
         },
         "product_changes": false,
         "documentation_follows": false
-      }
+      },
+      "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/115",
+      "merge_priority": "09/14",
+      "depends_on_official_pr": 7663,
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/f9dddb80033b0fdf0c5b0ad4cafc1e1fb328bd5e...3c03d1909934069f9b571c8c783a64cf913f9b02",
+      "official_target": "v3",
+      "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准"
     },
     {
       "unit": 10,
       "scope": "Telegram 认证接入与分段恢复",
-      "pr": "https://github.com/Aqr-K/MoviePilot/pull/116",
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7665",
       "branch": "refactor/channel-series-telegram",
       "base_branch": "feat/channel-series-owned-business-api",
       "implementation_commit": "0e58e9e43e5ae4f44e2634d5572d0dbc89672655",
@@ -317,12 +373,18 @@
         },
         "product_changes": false,
         "documentation_follows": false
-      }
+      },
+      "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/116",
+      "merge_priority": "10/14",
+      "depends_on_official_pr": 7664,
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/3c03d1909934069f9b571c8c783a64cf913f9b02...0e58e9e43e5ae4f44e2634d5572d0dbc89672655",
+      "official_target": "v3",
+      "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准"
     },
     {
       "unit": 11,
       "scope": "企业微信应用、机器人及 ClawBot",
-      "pr": "https://github.com/Aqr-K/MoviePilot/pull/118",
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7666",
       "branch": "refactor/channel-series-clawbot",
       "base_branch": "refactor/channel-series-telegram",
       "implementation_commit": "5345e92b98b0c589a03c4de5dcd03e09998f77aa",
@@ -343,12 +405,18 @@
         },
         "product_changes": false,
         "documentation_follows": false
-      }
+      },
+      "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/118",
+      "merge_priority": "11/14",
+      "depends_on_official_pr": 7665,
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/0e58e9e43e5ae4f44e2634d5572d0dbc89672655...5345e92b98b0c589a03c4de5dcd03e09998f77aa",
+      "official_target": "v3",
+      "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准"
     },
     {
       "unit": 12,
       "scope": "其他内置平台的入站与投递实现",
-      "pr": "https://github.com/Aqr-K/MoviePilot/pull/122",
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7667",
       "branch": "refactor/channel-series-callback-delivery",
       "base_branch": "refactor/channel-series-clawbot",
       "implementation_commit": "4fe7d03187c1be3cc047e9d4d605785b0eec5b2e",
@@ -371,12 +439,18 @@
         },
         "product_changes": false,
         "documentation_follows": false
-      }
+      },
+      "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/122",
+      "merge_priority": "12/14",
+      "depends_on_official_pr": 7666,
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/5345e92b98b0c589a03c4de5dcd03e09998f77aa...4fe7d03187c1be3cc047e9d4d605785b0eec5b2e",
+      "official_target": "v3",
+      "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准"
     },
     {
       "unit": 13,
       "scope": "审批回执、持久投递与安全回归",
-      "pr": "https://github.com/Aqr-K/MoviePilot/pull/123",
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7668",
       "branch": "refactor/channel-series-authorization-outbox",
       "base_branch": "refactor/channel-series-callback-delivery",
       "implementation_commit": "8c87368a80f70b18765a5647e3fceef41405ad4a",
@@ -396,12 +470,18 @@
         },
         "product_changes": false,
         "documentation_follows": false
-      }
+      },
+      "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/123",
+      "merge_priority": "13/14",
+      "depends_on_official_pr": 7667,
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/4fe7d03187c1be3cc047e9d4d605785b0eec5b2e...8c87368a80f70b18765a5647e3fceef41405ad4a",
+      "official_target": "v3",
+      "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准"
     },
     {
       "unit": 14,
       "scope": "SDK 扩展验收、架构约束与最终文档",
-      "pr": "https://github.com/Aqr-K/MoviePilot/pull/125",
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7669",
       "branch": "docs/channel-series-review-index",
       "base_branch": "refactor/channel-series-authorization-outbox",
       "implementation_commit": "6544f02a40a8135710649fbfff7ce73a7af5f0a3",
@@ -424,7 +504,13 @@
         },
         "product_changes": false,
         "documentation_follows": true
-      }
+      },
+      "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/125",
+      "merge_priority": "14/14",
+      "depends_on_official_pr": 7668,
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/8c87368a80f70b18765a5647e3fceef41405ad4a...bf29a6ea86c114303edaa1ce4ccfeafe925043bf",
+      "official_target": "v3",
+      "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准"
     }
   ],
   "split_integrity": {
@@ -461,5 +547,21 @@
     "authorized": true,
     "scope": "仅本次任务的 fork 主题分支，使用精确旧 SHA 的 force-with-lease；不重写官方或默认分支"
   },
-  "merged_by_this_delivery": false
+  "merged_by_this_delivery": false,
+  "official_submission": {
+    "all_submitted": true,
+    "priority_zero": {
+      "pr": "https://github.com/jxxghp/MoviePilot/pull/7639",
+      "head": "b3a55fbc7ff89df0103cfa0d422ad4b9229a6585",
+      "upstream": "f7caf809ce42ad1decc721b5e9459e220811bc66",
+      "passed": 22970,
+      "skipped": 22,
+      "conflict_resolution": "只合并架构事实快照及统计文档；扫描与明确并集一致，未放宽政策"
+    },
+    "wait_for_predecessor_before_creating_pr": false,
+    "merge_order": "00/14 -> 01/14 -> ... -> 14/14",
+    "official_target": "v3",
+    "unit_diffs": "每个 PR 提供前后实现 SHA 的单元比较；官方前置未合入时为累计视图",
+    "remaining_integration": "后续单元仍基于既有实现树；官方 v3 新增 Agent/Telegram 等变更存在冲突，须在合入对应单元前处理，不将来源验收冒充当前合并树 CI"
+  }
 }
