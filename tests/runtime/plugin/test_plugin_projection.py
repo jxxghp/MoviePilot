@@ -416,7 +416,7 @@ def test_projection_normalizes_sidebar_and_dashboard_metadata():
         "title": "测试插件",
         "icon": "mdi-puzzle",
         "section": "system",
-        "permission": None,
+        "permission": "admin",
         "order": 3,
     }]
     assert projection.dashboard_metadata() == [{
@@ -424,6 +424,27 @@ def test_projection_normalizes_sidebar_and_dashboard_metadata():
         "name": "状态",
         "key": "status",
     }]
+
+
+def test_projection_restricts_plugin_sidebar_to_superusers():
+    """
+    插件声明的侧栏入口一律限制为超级管理员可见。
+    """
+    plugin = _Plugin(
+        get_render_mode=lambda: ("vue", "dist"),
+        get_sidebar_nav=lambda: [
+            {"nav_key": "default"},
+            {"nav_key": "discovery", "permission": "discovery"},
+            {"nav_key": "manage", "permission": "manage"},
+        ],
+    )
+    projection = PluginProjection({"Demo": plugin})
+
+    assert [item["permission"] for item in projection.sidebar()] == [
+        "admin",
+        "admin",
+        "admin",
+    ]
 
 
 def test_projection_widget_metadata_merges_declared_and_dashboard_fallbacks():
