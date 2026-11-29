@@ -2,6 +2,16 @@
 
 Subscription creation, search, refresh, sharing, following, history, files, and status management.
 
+### Subscription activity query (REST only)
+
+`GET /api/v1/subscribe/{subscribe_id}/activity` reads activity summaries visible to the current user and keeps the existing
+`history`, `kind`, `days`, `before`, and `limit` parameters. Exact date filtering uses a timezone-aware start time (`since`)
+and end time (`until`). Both are required; the start time is inclusive,
+the end time is exclusive, and neither may be combined with recent days (`days`). Missing timezones,
+invalid ordering, or incomplete pairs return `422`. The server compares normalized UTC millisecond timestamps. The paged
+response includes `items`, `next_cursor`, and `supports_date_filter`; `true` indicates support for the date bounds. This
+REST route does not add an MCP operation, and requests without explicit bounds retain the compatible `days` behavior.
+
 ## Operations
 
 ### `subscription.add`
