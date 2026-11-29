@@ -2,6 +2,7 @@
 业务活动 API 概要、按需详情和鉴权边界测试。
 """
 
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -53,8 +54,30 @@ def test_activity_api_requires_authentication_and_validates_queries():
     assert client.get("/subscribe/1/activity").status_code == 401
     assert client.get(f"/subscribe/1/activity/{event.event_id}").status_code == 401
     app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(name="owner", is_superuser=False)
-    for query in ("kind=debug", "days=0", "days=366", "limit=101", "before=bad%20cursor"):
+    for query in (
+        "kind=debug", "days=0", "days=366", "limit=101", "before=bad%20cursor",
+        "since=invalid&until=2026-10-13T00:00:00Z",
+    ):
         assert client.get(f"/subscribe/1/activity?{query}").status_code == 422
+    for queries, detail in (
+        ((
+            "since=2026-10-12T00:00:00Z", "until=2026-10-13T00:00:00Z",
+            "since=2026-10-12T00:00:00",
+            "days=7&since=2026-10-12T00:00:00Z&until=2026-10-13T00:00:00Z",
+        ), "起始时间和截止时间必须成对提供，且不能与最近天数同时使用"),
+        ((
+            "since=2026-10-12T00:00:00Z&until=2026-10-13T00:00:00",
+            "since=2026-10-12T00:00:00&until=2026-10-13T00:00:00",
+        ), "起始时间和截止时间必须包含时区"),
+        ((
+            "since=2026-10-12T00:00:00Z&until=2026-10-12T00:00:00Z",
+            "since=2026-10-13T00:00:00Z&until=2026-10-12T00:00:00Z",
+        ), "截止时间必须晚于起始时间"),
+    ):
+        for query in queries:
+            response = client.get(f"/subscribe/1/activity?{query}")
+            assert response.status_code == 422
+            assert response.json()["detail"] == detail
 
 
 def test_activity_summary_is_lightweight_and_details_are_owner_scoped():
@@ -75,6 +98,36 @@ def test_activity_summary_is_lightweight_and_details_are_owner_scoped():
     assert "private-internal-key" not in detail_response.text
     assert calls[0][:3] == calls[1][:3] == (1, "owner", False)
     assert calls[0][3]["history"] is True and calls[1][3]["history"] is True
+    assert calls[0][3]["until"] is None
     assert client.get("/subscribe/2/activity").status_code == 404
     assert client.get(f"/subscribe/2/activity/{event.event_id}").status_code == 404
     assert client.get("/subscribe/1/activity/unknown").status_code == 404
+
+
+def test_activity_api_normalizes_explicit_utc_boundaries_and_advertises_capability():
+    """
+    显式时间边界按 UTC 毫秒文本传递，含下界、不含上界且保留类型筛选。
+    """
+    client, app, _event, calls = _client()
+    app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(name="owner", is_superuser=False)
+    response = client.get(
+        "/subscribe/1/activity?since=2026-10-12T08:00:00%2B08:00&until=2026-10-13T08:00:00%2B08:00&kind=refresh"
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["supports_date_filter"] is True
+    query = calls[0][3]
+    assert query["since"] == "2026-10-12T00:00:00.000+00:00"
+    assert query["until"] == "2026-10-13T00:00:00.000+00:00"
+    assert query["kind"] == "refresh"
+
+    # 旧客户端仍只传 days；服务端保留滚动时间下界，且不添加上界。
+    earliest = datetime.now(timezone.utc) - timedelta(days=7)
+    earliest = earliest.replace(microsecond=earliest.microsecond // 1000 * 1000)
+    legacy_response = client.get("/subscribe/1/activity?days=7&kind=search&before=older&limit=10")
+    latest = datetime.now(timezone.utc) - timedelta(days=7)
+    assert legacy_response.status_code == 200
+    assert legacy_response.json()["data"]["items"]
+    legacy_query = calls[-1][3]
+    assert earliest <= datetime.fromisoformat(legacy_query["since"]) <= latest
+    assert legacy_query["until"] is None
+    assert legacy_query["kind"] == "search" and legacy_query["before"] == "older" and legacy_query["limit"] == 10
