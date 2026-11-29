@@ -60,7 +60,7 @@ class SubscribeActivityOper:
         return cast(SubscribeActivity | None, self.session.execute(select(SubscribeActivity).where(SubscribeActivity.event_id == event_id)).scalar_one_or_none())
 
     async def page(self, activity_key: str, *, kind: str | None, since: str | None,
-                   before: str | None, limit: int) -> list[SubscribeActivity]:
+                   until: str | None, before: str | None, limit: int) -> list[SubscribeActivity]:
         """
         异步按不可复用的递增行游标返回活动，避免并发新增导致翻页重复。
         """
@@ -71,6 +71,8 @@ class SubscribeActivityOper:
             statement = statement.where(SubscribeActivity.kind == kind)
         if since:
             statement = statement.where(SubscribeActivity.started_at >= since)
+        if until:
+            statement = statement.where(SubscribeActivity.started_at < until)
         if before is not None:
             cursor = select(SubscribeActivity.id).where(SubscribeActivity.activity_key == activity_key, SubscribeActivity.event_id == before).scalar_subquery()
             statement = statement.where(SubscribeActivity.id < cursor)

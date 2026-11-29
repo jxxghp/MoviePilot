@@ -45,6 +45,8 @@ async def list_subscription_activity(
     history: bool = False,
     kind: Optional[str] = Query(None, pattern="^(created|updated|status|completed|refresh|search)$"),
     days: Optional[int] = Query(None, ge=1, le=365),
+    since: Optional[datetime] = Query(None, description="活动开始时间的筛选起始时间，包含该时刻，必须与截止时间一起提供并包含时区"),
+    until: Optional[datetime] = Query(None, description="活动开始时间的筛选截止时间，不包含该时刻，必须与起始时间一起提供并包含时区"),
     before: Optional[str] = Query(None, pattern="^[a-zA-Z0-9_-]{1,64}$"),
     limit: int = Query(30, ge=1, le=100),
     current_user: ApiPrincipal = Depends(get_current_active_user_async),
@@ -56,10 +58,23 @@ async def list_subscription_activity(
     repository = runtime.subscription.activity_repository
     if repository is None:
         raise HTTPException(status_code=503, detail="订阅活动暂时不可用")
-    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="milliseconds") if days else None
+    if (since is None) != (until is None) or (days is not None and (since is not None or until is not None)):
+        raise HTTPException(status_code=422, detail="起始时间和截止时间必须成对提供，且不能与最近天数同时使用")
+    since_value: Optional[str]
+    until_value: Optional[str]
+    if since is not None and until is not None:
+        if since.tzinfo is None or until.tzinfo is None:
+            raise HTTPException(status_code=422, detail="起始时间和截止时间必须包含时区")
+        if until <= since:
+            raise HTTPException(status_code=422, detail="截止时间必须晚于起始时间")
+        since_value = since.astimezone(timezone.utc).isoformat(timespec="milliseconds")
+        until_value = until.astimezone(timezone.utc).isoformat(timespec="milliseconds")
+    else:
+        since_value = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="milliseconds") if days else None
+        until_value = None
     result = await repository.list_accessible(
         subscription_id, current_user.name, current_user.is_superuser,
-        history=history, kind=kind, since=since, before=before, limit=limit,
+        history=history, kind=kind, since=since_value, until=until_value, before=before, limit=limit,
     )
     if result is None:
         raise HTTPException(status_code=404, detail="订阅不存在或无权查看")
@@ -72,6 +87,7 @@ async def list_subscription_activity(
             for event in events
         ],
         "next_cursor": next_cursor,
+        "supports_date_filter": True,
     })
 
 

@@ -111,15 +111,22 @@ class _PluginBase(metaclass=ABCMeta):
     @abstractmethod
     def get_api(self) -> List[Dict[str, Any]]:
         """
-        注册插件API
+        声明由宿主统一注册的插件 API。
+
+        auth 可省略，宿主默认使用 apikey；bear 使用登录令牌。allow_anonymous=True
+        可显式声明匿名接口。这两个扩展字段仅由宿主消费，不是 FastAPI 路由参数。
+        插件安装、重载后宿主会刷新路由，插件无需自行创建 APIRouter 重复注册。
+
         [{
             "path": "/xx",
             "endpoint": self.xxx,
             "methods": ["GET", "POST"],
-            "auth: "apikey",  # 鉴权类型：apikey/bear
+            "auth": "apikey",
             "summary": "API名称",
             "description": "API说明"
         }]
+
+        :return: 插件接口声明列表；没有接口时返回空列表
         """
         pass
 

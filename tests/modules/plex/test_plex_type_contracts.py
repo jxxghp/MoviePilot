@@ -69,3 +69,32 @@ def test_guid_parsing_retains_null_and_identifier_types():
         "tmdb_id": None, "imdb_id": "tt1", "tvdb_id": None,
     }
     assert Plex._Plex__get_ids([{"id": "tmdb://123"}])["tmdb_id"] == 123
+
+
+@pytest.mark.parametrize("item_id", ["123", "/library/metadata/123"])
+def test_get_iteminfo_preserves_requested_plex_identifier(item_id: str) -> None:
+    """
+    数字 ratingKey 与 metadata 路径都应以调用方查询时使用的形式返回。
+    """
+    client = Plex.__new__(Plex)
+    client._plex = Mock()
+    plex_item = SimpleNamespace(
+        key="/library/metadata/123",
+        type="episode",
+        title="测试剧集",
+        librarySectionID=1,
+        guids=[],
+        viewOffset=0,
+        duration=1_000,
+        isPlayed=False,
+        viewCount=0,
+        lastViewedAt=None,
+    )
+    fetch_item = Mock(return_value=plex_item)
+    client._Plex__fetch_item = fetch_item
+
+    result = client.get_iteminfo(item_id)
+
+    assert result is not None
+    assert result.item_id == item_id
+    fetch_item.assert_called_once_with(item_id)
