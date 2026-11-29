@@ -1086,9 +1086,13 @@ class MoviePilotTool(BaseTool, metaclass=ABCMeta):
 
         return False
 
-    async def _send_scheduled_channel_message(self, message: Message, authorization_id: str) -> None:
+    async def _send_scheduled_channel_message(
+        self, message: Message, authorization_id: str, *, strict_delivery: bool = False,
+    ) -> None:
         """
         复核本轮任务的执行身份，把工具消息限定为原连接私聊。
+
+        :param strict_delivery: 是否要求实际投递确认，失败时透传异常
         """
         from app.application.security.authorization import get_channel_authorization
 
@@ -1105,19 +1109,32 @@ class MoviePilotTool(BaseTool, metaclass=ABCMeta):
         except PermissionError as error:
             self._record_identity_error(str(error))
             raise
-        await ToolChain().async_post_message(outgoing)
+        if strict_delivery:
+            await ToolChain().async_post_message(outgoing, _strict_delivery=True)
+        else:
+            await ToolChain().async_post_message(outgoing)
 
-    async def send_message(self, message: Message) -> None:
+    async def send_message(
+        self,
+        message: Message,
+        *,
+        strict_delivery: bool = False,
+    ) -> None:
         """
         发送工具消息。
 
         WebAgent 渠道没有后端模块实例，前端流式面板通过 Agent 上下文中的
         回调直接接收消息；无渠道的后台任务清空渠道侧定位信息后交由消息链广播，
         其它渠道继续走统一消息链。
+
+        :param message: 待发送的通知消息
+        :param strict_delivery: 交互渠道发送时是否透传模块投递未确认异常
         """
         scheduled_authorization = self._agent_context.get("scheduled_authorization_id")
         if isinstance(scheduled_authorization, str) and scheduled_authorization:
-            await self._send_scheduled_channel_message(message, scheduled_authorization)
+            await self._send_scheduled_channel_message(
+                message, scheduled_authorization, strict_delivery=strict_delivery,
+            )
             return
         callback = self._agent_context.get("message_callback")
         if (
@@ -1158,6 +1175,10 @@ class MoviePilotTool(BaseTool, metaclass=ABCMeta):
 
         if self._channel and self._source and message.delivery_kind is None:
             message = message.model_copy(update={"delivery_kind": "reply"})
+        if strict_delivery and self._channel and self._source:
+            await ToolChain().async_post_message(message, _strict_delivery=True)
+            return
+
         await ToolChain().async_post_message(message)
 
     async def send_tool_message(
