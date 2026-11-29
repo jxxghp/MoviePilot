@@ -22,6 +22,8 @@
 同一查询的递归、分页和补查必须保留选项，缓存必须区分不同投影，避免精简结果污染默认结果。
 
 Emby/Jellyfin 的 `Fields` 是追加字段；关闭图片和用户数据必须分别使用服务端开关。
+最新入库使用绑定令牌确认用户；旧 Emby 不支持 `Users/Me` 时，用同一令牌查询用户列表并精确匹配绑定时认证的远端用户名。
+远端用户名缺失、无法唯一匹配或鉴权失败时不能回退到配置账号、同名 MoviePilot 账号或管理员。
 Plex 应区分属性与子节点，保留业务需要的 Media/Guid，且不能混淆旧 API 与 API 1.0+ 的 includeFields 语义。
 其他服务只使用有证据的参数，减少不必要的图片、统计与详情请求；不把本地丢弃响应字段描述成服务端裁剪。
 服务端没有已确认字段选择协议时，其默认返回的基础负载仍可能包含额外属性，该限制应逐服务记录。
@@ -47,7 +49,7 @@ items = media_chain.items(server="main", library_id="movies", query=query)
 | 同步分集、订阅分集跳转 | 条目 ID 与季集号等基础信息；身份校验另保留必要来源字段 |
 | 下载、订阅、工作流、Servarr 与音乐查重 | 来源身份与年份；音乐匹配补充专辑与曲目完整性字段 |
 | 播放入口 | 基础条目和服务器标识，用于生成播放地址 |
-| 最新入库卡片 | 年份、图片及跳转链接 |
+| 最新入库卡片 | 年份、图片、跳转链接及当前媒体服务器账号的观看状态 |
 | 继续观看卡片 | 年份、图片、跳转链接及用户进度 |
 | 媒体库卡片 | 路径、图片、数量及跳转链接 |
 | 壁纸 | 图片；不构造不用的播放链接和播放状态 |
@@ -67,6 +69,22 @@ items = media_chain.items(server="main", library_id="movies", query=query)
 
 ## 已确认的协议映射与限制
 
+`GET /api/v1/mediaserver/latest` 的条目新增可空 `item_type`、`played` 与 `unplayed_count`。
+`item_type` 保留服务器原生条目类型（如 Movie、Series、Season、Episode），独立于原有中文 `type`。
+Emby/Jellyfin 使用当前查询用户的 `UserData.Played` 和 `UnplayedItemCount`；Plex 使用原始响应中的
+`viewCount` 或剧/季的 `leafCount - viewedLeafCount`，不使用 SDK 对缺失字段补出的默认值。
+未看集数只表示 Series/Season 已入库但未观看的集数，不表示未入库或未播出的缺集。
+电影不返回集数；不支持该数据、缺失字段或无效计数均保留 `null`，不能解释为已看完。
+
+最新入库优先使用当前 MoviePilot 账号绑定的媒体服务器凭据，没有绑定时沿用现有同名用户及配置账号选择。
+绑定凭据无效时返回查询失败，不回退管理员账号。Plex 通过独立客户端读取绑定账号数据，不切换共享连接的身份。
+`user_token` 与 `query` 一样是最新入库模块的显式兼容参数，旧 provider 没有声明时由调度器省略。
+观看状态随最新入库请求重新读取，不进入入库库存缓存；客户端应按实例、服务器和条目隔离并在刷新后替换。
+
+媒体库浏览 `/mediaserver/browse`、条目详情及季列表 `/mediaserver/seasons` 共用的卡片模型同样包含可空的
+`unplayed_count`。Emby 系读取该次查询用户在该条目上的真实未看集数；单季不借用整剧数字，
+也不从 `child_count`、播放进度或已入库标记推算。未提供或不支持该计数时保持未知，刷新时重新读取。
+
 | 服务 | 远端或附加请求控制 |
 | --- | --- |
 | Emby/Jellyfin | 按所需组追加 Fields，独立控制 EnableImages/EnableUserData；精简详情改为列表按 Ids 查询；递归保留投影；全量目录枚举每页最多请求 200 条 |
@@ -80,3 +98,9 @@ Emby/Jellyfin 的 `get_items` 在 `limit=None` 或 `-1` 时内部分页读完整
 显式指定 `limit` 仍只请求当前目录的一页，Folder 与 Jellyfin BoxSet 继续展开为成员。
 翻页使用服务端原始条目数量及可选的 `TotalRecordCount`，不能以过滤后剩余的电影、剧集或专辑数量判断结束。
 每页消费后释放原始列表，HTTP 响应在开始处理条目前关闭并释放；任意页失败仍中止同步，保留尚未枚举的旧缓存。
+
+## 手动已播放标记
+
+App 通过 `POST /api/v1/mediaserver/played` 修改当前绑定账号的条目状态，Emby/Jellyfin 使用绑定用户的 PlayedItems POST/DELETE，Plex 使用个人令牌的 scrobble/unscrobble。未绑定、鉴权失败或未确认写入时禁止更新本地展示；不能用进度上报模拟手动标记。成功后重新查询分集与父级未看计数，不把未知计数补零。
+
+已绑定用户的浏览、筛选、详情、季与分集查询同样传递绑定令牌；绑定失效时拒绝查询，不能显示配置账号的观看状态。Plex 在既有 SDK 出口内为绑定令牌建立独立客户端，查询失败不使用管理员 SDK 对象。

@@ -18,6 +18,7 @@ Identity scope: `bound_user`; required role: `user`.
 Purpose: 为当前用户列出指定媒体服务器实例最近入库的项目。
 Identity scope: `bound_user`; required role: `user`.
 - `response`: `data` remains a list and `collection.result_count` reports the returned items. `collection.total_count` is omitted because this endpoint or its upstream source does not expose a total.
+- Items expose nullable `item_type`, `played`, and `unplayed_count` for the querying account. Emby/Jellyfin/Plex Series/Season counts mean existing unwatched episodes, never missing episodes. Movies have no episode count. Unsupported or absent state stays unknown; do not infer watched state from library membership or default null counts to zero. Bound-credential failures do not fall back to an administrator. Refresh and isolate results by account, server, and item.
 - `path_params`: none
 - `query`: `count` (integer|null; default `20`): 当前页最多返回的记录数。; `page` (integer|null): 从 1 开始的结果页码。; `server*` (string): 媒体服务器实例列表返回的精确实例名称。
 - `body`: none

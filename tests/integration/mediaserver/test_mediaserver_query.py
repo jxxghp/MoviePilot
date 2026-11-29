@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from app.application.mediaserver import MEDIA_SERVER_EXISTENCE_QUERY, MediaServerSyncItem
 from app.chain.mediaserver import _SYNC_QUERY
-from app.modules._base.mediaserver import emby_query_params
+from app.modules._base.mediaserver import emby_latest_watch_state, emby_query_params
 from app.modules.emby import EmbyModule
 from app.modules.emby.emby import Emby
 from app.modules.jellyfin import JellyfinModule
@@ -552,3 +552,210 @@ def test_navidrome_latest_limits_remote_work_only_for_explicit_projection(query)
         client._albums.assert_called_once_with("newest")
         client._call.assert_not_called()
         assert items[0].image == "https://mediaserver.invalid/cover"
+
+
+@pytest.mark.parametrize(
+    "item_type,user_data,expected",
+    [
+        ("Series", {"Played": False, "UnplayedItemCount": 8}, (False, 8)),
+        ("Series", {"Played": True, "UnplayedItemCount": 0}, (True, 0)),
+        ("Series", {"Played": False, "PlayCount": 9}, (False, None)),
+        ("Series", {}, (None, None)),
+        ("Series", {"Played": "true", "UnplayedItemCount": -1}, (None, None)),
+        ("Series", {"UnplayedItemCount": True}, (None, None)),
+        ("Movie", {"Played": True, "UnplayedItemCount": 3}, (True, None)),
+    ],
+)
+def test_latest_emby_family_preserves_real_user_counts(emby_client, item_type, user_data, expected):
+    """
+    实际最新入库查询读取用户状态，不把入库、浏览次数或缺失计数当成看完。
+
+    :param emby_client: 两种 Emby 兼容客户端与受控传输
+    :param item_type: 电影或剧集范围
+    :param user_data: 上游实际提供的用户数据
+    :param expected: 预期的观看状态与未看集数
+    """
+    client, transport = emby_client
+    row = {**_movie(), "Type": item_type, "UserData": user_data}
+    transport.get_res.return_value = _response([row] if isinstance(client, Emby) else {"Items": [row]})
+    query = MediaServerQueryOptions(fields={MediaServerField.USER_STATE})
+
+    items = client.get_latest(20, query=query)
+
+    assert len(items) == 1
+    assert items[0].item_type == item_type
+    assert (items[0].played, items[0].unplayed_count) == expected
+    assert transport.get_res.call_args.args[1]["EnableUserData"] == "true"
+    assert transport.get_res.call_count == 1
+
+
+def test_latest_emby_season_scope_and_projection():
+    """
+    兼容解析仅使用该季自身的未看集数，未请求用户状态时不得泄露已有数据。
+    """
+    row = {"Type": "Season", "UserData": {"Played": False, "UnplayedItemCount": 3}}
+    assert emby_latest_watch_state(row) == (False, 3)
+    assert emby_latest_watch_state(row, MediaServerQueryOptions(fields=set())) == (None, None)
+    assert emby_latest_watch_state({"Type": "Series", "UserData": None}) == (None, None)
+
+
+def test_latest_emby_family_uses_bound_account_without_admin_fallback(emby_client):
+    """
+    绑定令牌的用户 ID 和鉴权同时应用到列表；绑定失效时不能读回管理员的观看状态。
+
+    :param emby_client: 两种客户端及受控传输
+    """
+    client, transport = emby_client
+    row = {**_movie(), "Type": "Series", "UserData": {"Played": False, "UnplayedItemCount": 8}}
+    transport.get_res.side_effect = [
+        _response({"Id": "bound-user"}),
+        _response([row] if isinstance(client, Emby) else {"Items": [row]}),
+    ]
+    client.get_user = Mock(side_effect=AssertionError("不能按本地同名账号替代绑定账号"))
+    query = MediaServerQueryOptions(fields={MediaServerField.USER_STATE})
+
+    items = client.get_latest(username="local-user", user_token="bound-token", query=query)
+
+    assert items[0].unplayed_count == 8
+    calls = transport.get_res.call_args_list
+    assert calls[0].args[0].endswith("Users/Me")
+    assert "/Users/bound-user/Items" in calls[1].args[0]
+    assert calls[1].args[1]["api_key"] == "bound-token"
+    transport.get_res.reset_mock(side_effect=True)
+    transport.get_res.return_value = Mock(status_code=401)
+    assert client.get_latest(username="local-user", user_token="invalid-token", query=query) is None
+    assert transport.get_res.call_count == 1
+
+
+@pytest.mark.parametrize("me_status", [404, 405, 500])
+def test_latest_bound_account_supports_servers_without_users_me(emby_client, me_status):
+    """
+    旧 Emby 不支持 Me 时精确匹配已绑定的远端用户名，仍以绑定令牌查询列表。
+
+    :param emby_client: 两种客户端及受控传输
+    :param me_status: 服务端不支持 Me 路径时返回的状态码
+    """
+    client, transport = emby_client
+    row = {**_movie(), "Type": "Series", "UserData": {"Played": False, "UnplayedItemCount": 8}}
+    responses = [
+        Mock(status_code=me_status),
+        _response([{"Id": "admin", "Name": "admin"}, {"Id": "bound-user", "Name": "remote-user"}]),
+        _response([row] if isinstance(client, Emby) else {"Items": [row]}),
+    ]
+    transport.get_res.side_effect = responses
+    client.get_user = Mock(side_effect=AssertionError("不能回退配置账号或管理员"))
+
+    items = client.get_latest(username="remote-user", user_token="bound-token")
+
+    assert items[0].unplayed_count == 8
+    calls = transport.get_res.call_args_list
+    assert calls[1].args[0].endswith("/Users")
+    assert calls[1].kwargs["params"] == {"api_key": "bound-token"}
+    assert "/Users/bound-user/Items" in calls[2].args[0]
+    assert calls[2].args[1]["api_key"] == "bound-token"
+    responses[0].close.assert_called_once()
+    responses[1].close.assert_called_once()
+
+
+@pytest.mark.parametrize("users", [None, {}, [], [{"Id": "admin", "Name": "admin"}],
+                                   [{"Id": True, "Name": "remote-user"}],
+                                   [{"Id": "one", "Name": "remote-user"},
+                                    {"Id": "two", "Name": "remote-user"}]])
+def test_latest_bound_name_lookup_never_substitutes_another_user(emby_client, users):
+    """
+    绑定用户无法唯一确认时停止查询，不能从其他用户或管理员补全观看状态。
+
+    :param emby_client: 两种客户端及受控传输
+    :param users: 用户列表的缺失、非法或身份不唯一响应
+    """
+    client, transport = emby_client
+    transport.get_res.side_effect = [Mock(status_code=500), _response(users)]
+    client.get_user = Mock(side_effect=AssertionError("不能回退配置账号或管理员"))
+
+    assert client.get_latest(username="remote-user", user_token="bound-token") is None
+    assert transport.get_res.call_count == 2
+
+
+@pytest.mark.parametrize("remote_username", ["remote-user", None])
+@pytest.mark.parametrize("page", [None, 1])
+def test_latest_endpoint_uses_bound_remote_identity(monkeypatch, remote_username, page):
+    """
+    端点把绑定的远端用户名传给查询，不把 MoviePilot 同名账号当成绑定身份。
+
+    :param monkeypatch: 当前案例的模块替身管理器
+    :param remote_username: 已绑定远端用户名或旧记录中的缺失值
+    :param page: 不分页或显式第一页查询
+    """
+    from app.api.endpoints import mediaserver
+
+    credential = SimpleNamespace(token="bound-token", remote_username=remote_username)
+    lookup = Mock(return_value=credential)
+    chain = Mock()
+    chain.latest.return_value = []
+    monkeypatch.setattr(mediaserver, "get_user_mediaserver_credential", lookup)
+    monkeypatch.setattr(mediaserver, "MediaServerChain", Mock(return_value=chain))
+
+    assert mediaserver.latest(server="home", page=page, userinfo=SimpleNamespace(username="local-user")) == []
+    lookup.assert_called_once_with("local-user", "home")
+    assert chain.latest.call_args.kwargs["username"] == remote_username
+    assert chain.latest.call_args.kwargs["user_token"] == "bound-token"
+
+
+@pytest.mark.parametrize(
+    "item_type,attributes,expected",
+    [
+        ("show", {"leafCount": "12", "viewedLeafCount": "4"}, (False, 8)),
+        ("season", {"leafCount": "6", "viewedLeafCount": "3"}, (False, 3)),
+        ("season", {"leafCount": "6", "viewedLeafCount": "6"}, (True, 0)),
+        ("show", {"leafCount": "0", "viewedLeafCount": "0"}, (None, 0)),
+        ("show", {"leafCount": "12"}, (None, None)),
+        ("show", {}, (None, None)),
+        ("show", {"leafCount": "5", "viewedLeafCount": "8"}, (None, None)),
+        ("show", {"leafCount": "bad", "viewedLeafCount": "0"}, (None, None)),
+        ("movie", {"viewCount": "1"}, (True, None)),
+        ("movie", {}, (None, None)),
+    ],
+)
+def test_plex_latest_counts_use_exact_item_scope(item_type, attributes, expected):
+    """
+    Plex 从同一用户响应的原始集数计算未看数，不能读取 SDK 自动补零后的默认值。
+
+    :param item_type: Plex 原始条目类型
+    :param attributes: 服务端实际返回的属性
+    :param expected: 预期观看状态与未看集数
+    """
+    item = SimpleNamespace(TYPE=item_type, _data=SimpleNamespace(attrib=attributes))
+    query = MediaServerQueryOptions(fields={MediaServerField.USER_STATE})
+    assert Plex._latest_watch_state(item, query) == expected
+    assert Plex._latest_watch_state(item, MediaServerQueryOptions(fields=set())) == (None, None)
+
+
+def test_plex_latest_queries_with_bound_token_without_changing_shared_client():
+    """
+    最新入库使用绑定用户的独立客户端，不能污染其他用户共用的实例令牌。
+    """
+    client = Plex.__new__(Plex)
+    client._plex = Mock()
+    original = client._plex
+    client._host, client._token, client._timeout = "https://plex.invalid/", "default-token", 10
+    client.get_librarys = Mock(return_value=[])
+    with patch("app.modules.plex.plex.PlexServer") as server_type:
+        server_type.return_value.fetchItems.return_value = []
+        assert client.get_latest(20, user_token="bound-token") == []
+    server_type.assert_called_once_with("https://plex.invalid/", "bound-token", timeout=10)
+    assert client._plex is original
+    original.fetchItems.assert_not_called()
+
+
+def test_latest_optional_user_token_keeps_legacy_provider_compatible():
+    """
+    旧模块不支持用户令牌时仅剔除新增可选参数，不能因升级 latest 调度而报错。
+    """
+    def legacy(server, count, username):
+        """
+        模拟保留原签名的第三方 provider。
+        """
+        return server, count, username
+
+    options = {"server": "home", "count": 20, "username": "alice", "user_token": "bound-token"}
+    assert legacy(**compatible_module_kwargs("mediaserver_latest", legacy, options)) == ("home", 20, "alice")
