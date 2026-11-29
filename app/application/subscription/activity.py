@@ -132,7 +132,8 @@ class SubscriptionActivityRepository(Protocol):
 
     async def list_accessible(
         self, subscription_id: int, username: str, superuser: bool, *,
-        history: bool, kind: str | None, since: str | None, before: str | None, limit: int,
+        history: bool, kind: str | None, since: str | None,
+        before: str | None, limit: int, until: str | None = None,
     ) -> tuple[list[SubscriptionActivity], str | None] | None:
         """
         先确认活动或历史订阅归属，再返回稳定游标分页。
@@ -145,6 +146,7 @@ class SubscriptionActivityRepository(Protocol):
         :param since: 活动开始时间下界；None 表示不限制
         :param before: 上一页返回的稳定游标；None 表示读取第一页
         :param limit: 最多返回的记录数量
+        :param until: 活动开始时间上界，不包含该时刻；None 表示不限制
         :return: 活动列表与下一页游标；无后续页时游标为 None，订阅不存在或无权访问时返回 None
         """
         ...
