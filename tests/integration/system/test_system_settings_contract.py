@@ -319,3 +319,15 @@ def test_missing_notification_user_policy_contract_and_legacy_default(monkeypatc
     assert notification.get_notification_switch(MessageType.Subscribe) == "user"
     assert notification.get_notification_missing_user_policy(None) == "admin"
     assert notification.get_notification_missing_user_policy(MessageType.Download) == "admin"
+
+
+def test_generic_setting_read_hides_channel_credentials_before_storage_access():
+    """
+    通用配置读取不触达渠道凭据存储，避免专用资源建立后仍有第二个泄露入口。
+    """
+    runtime, system = MagicMock(), MagicMock()
+    system.get.side_effect = AssertionError("不得读取渠道凭据")
+    service = settings_module.SystemSettingsService(runtime, system, AsyncMock())
+    spec = ALL_SETTING_SPECS[SystemConfigKey.ChannelSettings.value]
+    assert service._load(spec) is None
+    system.get.assert_not_called()

@@ -191,3 +191,75 @@ def test_host_catalog_preserves_owner_and_rejects_duplicate_or_reserved_identity
     mismatch = replace(spec, metadata={**spec.metadata, "channel_extension": "app.modules._base.channel:ChannelPlatformBase"})
     with pytest.raises(ValueError, match="身份不一致"):
         registry.ModuleChannelPlatform(mismatch).actor("person-alice")
+
+
+def test_public_sdk_preserves_type_identity_without_admission_authority():
+    """
+    第一版类型门面和离线旧编码兼容可单独导入，但不能公开可信证明或注册能力。
+    """
+    from app.domain.admission import AdmissionProof
+    from app.schemas.legacychannel import LEGACY_CHANNELS
+    from app.sdk import channel as sdk
+
+    assert sdk.ChannelPlatform is contracts.ChannelPlatform
+    assert sdk.ChannelConnection is ChannelConnection
+    assert sdk.CHANNEL_EXTENSION_API_VERSION == 1
+    assert LEGACY_CHANNELS["telegram"][0] == sdk.NotificationChannel.Telegram.value
+    for forbidden in ("AdmissionProof", "configure_platform_payload_receiver", "CapabilityRegistry"):
+        assert not hasattr(sdk, forbidden)
+    incoming = sdk.IncomingMessage.model_validate({
+        "channel": "platform:contract-fixture", "userid": "person-alice", "chat_id": "room-one",
+        "_admission_proof": {"connection_id": "foreign"},
+    })
+    assert incoming._admission_proof is None
+    assert "_admission_proof" not in incoming.model_dump_json()
+    assert incoming.to_dict()["channel"] == "platform:contract-fixture"
+    assert AdmissionProof is not getattr(sdk, "AdmissionProof", None)
+
+
+def test_message_runtime_bindings_cannot_survive_public_serialization():
+    """
+    已核对的连接范围、任务接收人和分段进度仅在进程内有效，公开载荷不能重建授权。
+    """
+    from app.schemas.delivery import DeliveryResult
+
+    message = Message(title="完成", channel="platform:contract-fixture")
+    message.bind_task_recipient("member", 8, "account")
+    message.bind_delivery_connection("connection", "namespace")
+    message.set_notification_owner_identity("account")
+    message.limit_delivery_connections(frozenset({("connection", "namespace")}))
+    message.set_attachment_part(2, final=False)
+    result = DeliveryResult(channel="platform:contract-fixture", connection_id="connection", status="confirmed")
+    message.record_delivery_result(result)
+    results = message.collect_delivery_results()
+    assert results == []
+    message.record_delivery_result(result)
+    assert results == [result] and message.collect_delivery_results() is results
+    assert message.task_recipient == ("member", 8, "account")
+    assert message.delivery_connection == ("connection", "namespace")
+    assert message.notification_owner_identity == "account"
+    assert message.accepts_delivery_connection("connection", "namespace")
+    assert not message.accepts_delivery_connection("connection", "foreign")
+    assert not message.accepts_delivery_connection(None, None)
+    assert message.attachment_part_offset == 8192 and not message.attachment_part_final
+    restored = Message.model_validate_json(message.model_dump_json())
+    assert restored.task_recipient is None and restored.delivery_connection is None
+    assert restored.notification_owner_identity is None
+    assert restored.accepts_delivery_connection("new", "namespace")
+    assert restored.attachment_part_offset == 0 and restored.attachment_part_final
+    assert restored.collect_delivery_results() == []
+    assert message.to_dict()["channel"] == "platform:contract-fixture"
+    assert not any(key.startswith("_") for key in message.to_dict())
+
+
+def test_platform_manifest_rejects_version_without_platform_owner():
+    """
+    清单版本声明不能在缺少平台实现时单独建立宿主身份或扩展传输能力。
+    """
+    from app.runtime.extensions.module import adapter
+
+    spec = SimpleNamespace(source="fixture", metadata={"channel_api_version": 1})
+    with pytest.raises(ValueError, match="渠道版本必须随同平台实现声明"):
+        adapter._validate_channel_extension(spec, "app.modules.fixture")
+    spec.metadata = {"channel_extension": "app.modules.fixture.channel:Platform", "type": "wrong"}
+    assert not adapter._extended_notification_subtype(spec)
