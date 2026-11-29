@@ -73,7 +73,7 @@
       "branch": "refactor/channel-series-platform-facts",
       "base_branch": "refactor/channel-series-base",
       "implementation_commit": "7f04048879ef90d4fd5026ab8f7831474fe69745",
-      "implementation_parent": "0e68d150244d14141c91ca3aad0bb7d8e93775df",
+      "implementation_parent": "b3a55fbc7ff89df0103cfa0d422ad4b9229a6585",
       "implementation_tree": "c84e8cd77121c9814f8533bc095a93782dc5a3b7",
       "app_tree": "0951c1a1848fe2aa58a61648e65fec033aa55988",
       "consolidated_prs": [
@@ -121,10 +121,11 @@
       "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/103",
       "merge_priority": "01/14",
       "depends_on_official_pr": 7639,
-      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/6689c8adddaf582938deaa1065d86f1843836f49...76339baadda56f660debcc9cc7e35b46ae651bb4",
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/b3a55fbc7ff89df0103cfa0d422ad4b9229a6585...7f04048879ef90d4fd5026ab8f7831474fe69745",
       "official_target": "v3",
       "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准",
-      "previous_implementation_revision": "469a09d3e60e101f1d86d4e08eb42f1bca70112a"
+      "previous_implementation_revision": "469a09d3e60e101f1d86d4e08eb42f1bca70112a",
+      "comparison_notes": "当前单元精确前后修订；首单元还包含已同步上游的差异，优先核对实施文件"
     },
     {
       "unit": 2,
@@ -181,10 +182,11 @@
       "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/105",
       "merge_priority": "02/14",
       "depends_on_official_pr": 7656,
-      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/76339baadda56f660debcc9cc7e35b46ae651bb4...63ce0b7ef7fbec59c6a874f8c927c7efd733715a",
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/7f04048879ef90d4fd5026ab8f7831474fe69745...a5f776ae0716eab6ac284236d50eb84c26d20747",
       "official_target": "v3",
       "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准",
-      "previous_implementation_revision": "dad147b4a7414d03fb0d33dd898798fb4f36b693"
+      "previous_implementation_revision": "dad147b4a7414d03fb0d33dd898798fb4f36b693",
+      "comparison_notes": "当前依赖前置至本单元最终实现提交"
     },
     {
       "unit": 3,
@@ -240,10 +242,11 @@
       "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/106",
       "merge_priority": "03/14",
       "depends_on_official_pr": 7657,
-      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/63ce0b7ef7fbec59c6a874f8c927c7efd733715a...fc25e1d74cf36c05c99d93ae384c0c528dad6854",
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/a5f776ae0716eab6ac284236d50eb84c26d20747...4ca0fa041b3f2528e02b8cce20b0550574807739",
       "official_target": "v3",
       "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准",
-      "previous_implementation_revision": "ec988f5c4ec729a9724fd9cb8c9a5864fac2bd44"
+      "previous_implementation_revision": "ec988f5c4ec729a9724fd9cb8c9a5864fac2bd44",
+      "comparison_notes": "当前依赖前置至本单元最终实现提交"
     },
     {
       "unit": 4,
@@ -300,10 +303,11 @@
       "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/108",
       "merge_priority": "04/14",
       "depends_on_official_pr": 7658,
-      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/fc25e1d74cf36c05c99d93ae384c0c528dad6854...eadd0a21ebefcf673d1685864ddd099fbe72d486",
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/4ca0fa041b3f2528e02b8cce20b0550574807739...28ac113f673de0f260f929a344ab09547ed16407",
       "official_target": "v3",
       "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准",
-      "previous_implementation_revision": "a32a25a1c98f953e776b0808b23ff090fe7e2b43"
+      "previous_implementation_revision": "a32a25a1c98f953e776b0808b23ff090fe7e2b43",
+      "comparison_notes": "当前依赖前置至本单元最终实现提交"
     },
     {
       "unit": 5,
@@ -359,10 +363,11 @@
       "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/109",
       "merge_priority": "05/14",
       "depends_on_official_pr": 7659,
-      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/eadd0a21ebefcf673d1685864ddd099fbe72d486...5c82653192a542e81c44fbf7b9905e05b505bd51",
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/28ac113f673de0f260f929a344ab09547ed16407...725c8c8aad516cf43689e81a790543fa27a4f32f",
       "official_target": "v3",
       "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准",
-      "previous_implementation_revision": "fd12717dc9a1da98af502d459dd6af79658b7649"
+      "previous_implementation_revision": "fd12717dc9a1da98af502d459dd6af79658b7649",
+      "comparison_notes": "当前依赖前置至本单元最终实现提交"
     },
     {
       "unit": 6,
@@ -418,10 +423,11 @@
       "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/110",
       "merge_priority": "06/14",
       "depends_on_official_pr": 7660,
-      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/5c82653192a542e81c44fbf7b9905e05b505bd51...2279b82561a5b53e155f171e1a34ca9226a61cd8",
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/725c8c8aad516cf43689e81a790543fa27a4f32f...af4d9cda13c168462ad604d6d738107421d06260",
       "official_target": "v3",
       "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准",
-      "previous_implementation_revision": "eb9cfab30527a8094a71a8dd4fe06df73eefedfe"
+      "previous_implementation_revision": "eb9cfab30527a8094a71a8dd4fe06df73eefedfe",
+      "comparison_notes": "当前依赖前置至本单元最终实现提交"
     },
     {
       "unit": 7,
@@ -478,10 +484,11 @@
       "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/112",
       "merge_priority": "07/14",
       "depends_on_official_pr": 7661,
-      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/2279b82561a5b53e155f171e1a34ca9226a61cd8...42d40a328f3d9153c7eed83280b20da1abaaab90",
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/af4d9cda13c168462ad604d6d738107421d06260...4818e95c7c2d03c8114f9d52a21447db7199594d",
       "official_target": "v3",
       "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准",
-      "previous_implementation_revision": "f85bad2fc0558482b761852c26def037702d3c3b"
+      "previous_implementation_revision": "f85bad2fc0558482b761852c26def037702d3c3b",
+      "comparison_notes": "当前依赖前置至本单元最终实现提交"
     },
     {
       "unit": 8,
@@ -537,10 +544,11 @@
       "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/113",
       "merge_priority": "08/14",
       "depends_on_official_pr": 7662,
-      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/42d40a328f3d9153c7eed83280b20da1abaaab90...f9dddb80033b0fdf0c5b0ad4cafc1e1fb328bd5e",
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/4818e95c7c2d03c8114f9d52a21447db7199594d...fbd14d84be88d27879b2de3610e2bb9767de42db",
       "official_target": "v3",
       "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准",
-      "previous_implementation_revision": "2e688da57982f58ecddceb3d5f3ef53188bb92a6"
+      "previous_implementation_revision": "2e688da57982f58ecddceb3d5f3ef53188bb92a6",
+      "comparison_notes": "当前依赖前置至本单元最终实现提交"
     },
     {
       "unit": 9,
@@ -597,10 +605,11 @@
       "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/115",
       "merge_priority": "09/14",
       "depends_on_official_pr": 7663,
-      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/f9dddb80033b0fdf0c5b0ad4cafc1e1fb328bd5e...3c03d1909934069f9b571c8c783a64cf913f9b02",
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/fbd14d84be88d27879b2de3610e2bb9767de42db...163298ff692e6c7f8385bd9e97e92e84f9f1c9c7",
       "official_target": "v3",
       "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准",
-      "previous_implementation_revision": "e88851b6c7f52c451576c76adcbe2c1b79041c85"
+      "previous_implementation_revision": "e88851b6c7f52c451576c76adcbe2c1b79041c85",
+      "comparison_notes": "当前依赖前置至本单元最终实现提交"
     },
     {
       "unit": 10,
@@ -656,10 +665,11 @@
       "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/116",
       "merge_priority": "10/14",
       "depends_on_official_pr": 7664,
-      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/3c03d1909934069f9b571c8c783a64cf913f9b02...0e58e9e43e5ae4f44e2634d5572d0dbc89672655",
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/163298ff692e6c7f8385bd9e97e92e84f9f1c9c7...807852d63c0af8eb3a6a9674b42e94cb9a949b65",
       "official_target": "v3",
       "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准",
-      "previous_implementation_revision": "01586171b05ea683b8e72aa1cce3039310552053"
+      "previous_implementation_revision": "01586171b05ea683b8e72aa1cce3039310552053",
+      "comparison_notes": "当前依赖前置至本单元最终实现提交"
     },
     {
       "unit": 11,
@@ -716,10 +726,11 @@
       "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/118",
       "merge_priority": "11/14",
       "depends_on_official_pr": 7665,
-      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/0e58e9e43e5ae4f44e2634d5572d0dbc89672655...5345e92b98b0c589a03c4de5dcd03e09998f77aa",
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/807852d63c0af8eb3a6a9674b42e94cb9a949b65...8f0373fd25a9098236151ae4240ac360fdb31236",
       "official_target": "v3",
       "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准",
-      "previous_implementation_revision": "3aae04a57aa123c7587e28988751c7d2398e54de"
+      "previous_implementation_revision": "3aae04a57aa123c7587e28988751c7d2398e54de",
+      "comparison_notes": "当前依赖前置至本单元最终实现提交"
     },
     {
       "unit": 12,
@@ -778,10 +789,11 @@
       "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/122",
       "merge_priority": "12/14",
       "depends_on_official_pr": 7666,
-      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/5345e92b98b0c589a03c4de5dcd03e09998f77aa...4fe7d03187c1be3cc047e9d4d605785b0eec5b2e",
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/8f0373fd25a9098236151ae4240ac360fdb31236...9f4d9d2312f784eb0367df0b8e42800ada12984a",
       "official_target": "v3",
       "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准",
-      "previous_implementation_revision": "7a6620ac1f80531b8834cc8acec4aac7a4d6684e"
+      "previous_implementation_revision": "7a6620ac1f80531b8834cc8acec4aac7a4d6684e",
+      "comparison_notes": "当前依赖前置至本单元最终实现提交"
     },
     {
       "unit": 13,
@@ -837,10 +849,11 @@
       "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/123",
       "merge_priority": "13/14",
       "depends_on_official_pr": 7667,
-      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/4fe7d03187c1be3cc047e9d4d605785b0eec5b2e...8c87368a80f70b18765a5647e3fceef41405ad4a",
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/9f4d9d2312f784eb0367df0b8e42800ada12984a...9ee0192b725d66c8df10d6f5f58a008e43be9251",
       "official_target": "v3",
       "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准",
-      "previous_implementation_revision": "5ba3e1b2fc4d5760651e916fa6f8014de5528e80"
+      "previous_implementation_revision": "5ba3e1b2fc4d5760651e916fa6f8014de5528e80",
+      "comparison_notes": "当前依赖前置至本单元最终实现提交"
     },
     {
       "unit": 14,
@@ -897,10 +910,11 @@
       "fork_pr": "https://github.com/Aqr-K/MoviePilot/pull/125",
       "merge_priority": "14/14",
       "depends_on_official_pr": 7668,
-      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/8c87368a80f70b18765a5647e3fceef41405ad4a...bf29a6ea86c114303edaa1ce4ccfeafe925043bf",
+      "unit_compare": "https://github.com/Aqr-K/MoviePilot/compare/9ee0192b725d66c8df10d6f5f58a008e43be9251...0b2551ab96c089c17ab88bcf27d836a7e1648f9b",
       "official_target": "v3",
       "official_comparison": "前置未合入时暂含累计差异；独立范围以单元比较为准",
-      "previous_implementation_revision": "adb37359c2dd06a0bef56d262879badd51a2a3eb"
+      "previous_implementation_revision": "adb37359c2dd06a0bef56d262879badd51a2a3eb",
+      "comparison_notes": "当前依赖前置至本单元最终实现提交"
     }
   ],
   "split_integrity": {
