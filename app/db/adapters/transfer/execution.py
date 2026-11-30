@@ -65,10 +65,11 @@ from app.db.oper.transferexecutionstep import TransferExecutionStepOper
 from app.db.oper.transferhistory import TransferHistoryOper
 from app.db.oper.transferpending import TransferPendingOper
 from app.db.uow import SqlAlchemyUnitOfWork
-from app.schemas.types import StorageSchema
 
 _LEGACY_REVIEW_STEP_KIND = "legacy_execution_review"
 _UNHANDLED_REVIEW_STEP_KIND = "unhandled_execution_review"
+# SMB 存储标识属于持久计划的协议值，避免数据库适配器依赖 API schema。
+_SMB_STORAGE = "smb"
 _REVIEW_STEP_KINDS = {_LEGACY_REVIEW_STEP_KIND, _UNHANDLED_REVIEW_STEP_KIND}
 # 与迁移保留的最大序号相邻，复核凭据不占用从零连续递增的真实执行序号。
 _UNHANDLED_REVIEW_STEP_ORDINAL = 2_147_483_646
@@ -557,7 +558,7 @@ class TransactionalTransferExecutionRepository:
                     checkpoint.schema_version == TRANSFER_PLAN_CHECKPOINT_VERSION
                     and checkpoint.resolved_transfer_type == "move"
                     and item.source_fileitem.get("storage") == item.target_storage
-                    and item.target_storage == StorageSchema.SMB.value
+                    and item.target_storage == _SMB_STORAGE
             ):
                 intent_variants.append(
                     cls._safe_overwrite_intents(checkpoint, item, rename_move=True)
