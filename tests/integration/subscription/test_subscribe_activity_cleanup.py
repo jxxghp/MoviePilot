@@ -11,8 +11,8 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import create_engine, event, select, update
-from sqlalchemy.exc import OperationalError
 from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
