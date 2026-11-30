@@ -439,6 +439,11 @@ class ConfigModel(BaseModel):
     )
     ACOUSTID_API_KEY: str = Field(default="b1auxfOzAg", description='AcoustID 应用 API Key，用于查询本地音频的 Chromaprint 指纹')
     MUSIC_METADATA_TO_SIMPLIFIED: bool = Field(default=True, description='是否将识别到的音乐标题、艺术家、专辑等标准元数据转换为简体中文')
+    MUSIC_ARTIST_CANONICAL_NAME: bool = Field(default=False, description='是否在音乐整理前按 MusicBrainz 规范艺名统一艺术家和专辑艺术家')
+    MUSIC_ARTIST_NAME_FALLBACK: Literal["none", "zh_then_latin", "latin_then_zh"] = Field(
+        default="zh_then_latin",
+        description='MusicBrainz 规范名为非汉字、非拉丁文字时的别名显示策略：zh_then_latin先中文、latin_then_zh先拉丁、none保留规范名',
+    )
     MUSIC_LYRICS_TO_SIMPLIFIED: bool = Field(
         default=False,
         description='是否将写入 LRC/TXT 的歌词正文转为简体中文；保留时间轴、LRC 标签和来源 Lyricsfile',

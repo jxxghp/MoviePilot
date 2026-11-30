@@ -15,6 +15,7 @@ from typing import Any, Optional, Tuple, Union, cast
 from app.application.audio import AudioMetadataHelper, capture_audio_metadata, music_cue_enabled
 from app.application.history import DownloadHistorySnapshot
 from app.application.history.retry import max_failed_retries
+from app.application.music.artistnames import MusicArtistNameNormalizer
 from app.application.music.observation import BLOCKING_MUSIC_RECOGNITION_STATES, RETRYABLE_MUSIC_RECOGNITION_STATES
 from app.application.transfer.workflow import TransferPlanningInput, TransferTask
 from app.chain.transfer.contract import _TransferOwnerBase
@@ -39,6 +40,7 @@ class MusicBatchContext:
     :param tags_by_file: 本批已读取的本地音频标签，键缺失表示未读取，值为 None 表示读取失败
     :param release_by_main_key: 主音轨键到所属物理发行分组的映射
     :param cue_by_main_key: 按主音轨键保存的整轨 CUE 结构元数据
+    :param artist_name_normalizer: 当前批次复用的艺人规范名解析器；尚未启用时为 None
     """
 
     related_main_keys: dict[Tuple[str, str], Tuple[str, str]] = field(default_factory=dict)
@@ -49,6 +51,7 @@ class MusicBatchContext:
     tags_by_file: dict[Tuple[str, str], Optional[MetaMusic]] = field(default_factory=dict)
     release_by_main_key: dict[Tuple[str, str], "MusicReleaseGroup"] = field(default_factory=dict)
     cue_by_main_key: dict[Tuple[str, str], MetaMusic] = field(default_factory=dict)
+    artist_name_normalizer: Optional[MusicArtistNameNormalizer] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -827,6 +830,7 @@ def _finalize_music_group_context(
         if meta.secondary_types:
             info.secondary_types = list(meta.secondary_types)
             info.field_sources["secondary_types"] = meta.field_sources.get("secondary_types", "album_tags")
+    normalize_artist_names = owner.runtime_config.music_artist_canonical_name
     if local or grouped:
         info = cast(MusicInfo, owner._transfer_media_chain()._simplify_recognized_music_info(info))
         meta = deepcopy(meta)
@@ -840,6 +844,16 @@ def _finalize_music_group_context(
         if not local and grouped and not info.classification and info.album_type == "Album":
             # 没有装配分类服务的旧调用方保留兼容目录；真实策略结果不能被硬编码覆盖。
             info.set_library_category("Album")
+    if normalize_artist_names:
+        media_chain = owner._transfer_media_chain()
+        if context.artist_name_normalizer is None:
+            context.artist_name_normalizer = media_chain._music_artist_name_normalizer()
+        if context.artist_name_normalizer is not None:
+            info = context.artist_name_normalizer.normalize(info)
+            info = cast(MusicInfo, media_chain._simplify_recognized_music_info(info))
+            meta = deepcopy(meta)
+            for name in ("title", "artists", "album", "album_artist"):
+                setattr(meta, name, deepcopy(getattr(info, name)))
     return meta, info
 
 

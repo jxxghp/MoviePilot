@@ -370,6 +370,47 @@ def test_search_persons_returns_musicbrainz_artist_infos_in_async_and_sync_modes
     assert skipped is None
 
 
+def test_music_artist_alias_search_queries_canonical_name_and_alias(monkeypatch):
+    """
+    整理用艺人搜索同时查询 MusicBrainz 主名和别名并保留候选身份。
+    """
+    module = MusicBrainzModule()
+    requested = []
+    payload = {
+        "artists": [{
+            "id": "artist-1",
+            "name": "IU",
+            "aliases": [{"name": "아이유"}],
+        }],
+    }
+
+    def fake_request(path, params=None):
+        """
+        记录请求条件并返回一个可精确核验的艺人别名结果。
+        """
+        requested.append((path, params))
+        return payload
+
+    monkeypatch.setattr(module, "_request_json", fake_request)
+
+    results = module.search_music_artist_aliases(
+        "아이유",
+        media_source=MediaSource.MusicBrainz,
+    )
+    skipped = module.search_music_artist_aliases(
+        "아이유",
+        media_source=MediaSource.TMDB,
+    )
+
+    assert requested[0][0] == "/artist"
+    assert "artist:" in requested[0][1]["query"]
+    assert "alias:" in requested[0][1]["query"]
+    assert results[0].media_id == "artist-1"
+    assert results[0].name == "IU"
+    assert results[0].aliases == ["아이유"]
+    assert skipped == []
+
+
 def test_search_music_interleaves_recordings_albums_and_artists(monkeypatch):
     """
     全局音乐搜索应交错返回三类实体，避免单曲结果挤掉整专和艺术家入口。

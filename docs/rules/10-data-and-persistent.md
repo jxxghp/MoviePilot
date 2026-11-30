@@ -13,6 +13,11 @@ Models are SQLAlchemy declarative classes. Each model maps to one database table
 | `TransferHistory` | File transfer history |
 | `DownloadHistory` / `DownloadFiles` | Download task history and file list |
 | `MediaServerItem` | Media server library item cache |
+| `MusicArtistAlias` | MusicBrainz artist canonical names and confirmed aliases/source credits |
+
+`MusicArtistAlias` also retains MusicBrainz alias locale/type/primary metadata for
+stable display-name selection. An operator can set `display_name` on an artist row
+to override the configured alias preference for that MusicBrainz artist.
 | `SystemConfig` | Runtime key-value configuration store |
 | `UserConfig` | Per-user configuration store |
 | `User` | User accounts |

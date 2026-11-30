@@ -55,6 +55,7 @@ from app.db.adapters.download import (
     TransactionalDownloadPendingRepository,
 )
 from app.db.adapters.mediaserver import TransactionalMediaServerRepository
+from app.db.adapters.musicartistalias import TransactionalMusicArtistAliasRepository
 from app.db.adapters.subscriptionactivity import TransactionalSubscriptionActivityRepository
 from app.db.adapters.transfer.admission import TransactionalTransferAdmissionRepository
 from app.db.oper.message import MessageOper
@@ -112,6 +113,7 @@ def build_chain_runtime_context(
         plugin_manager=PluginManager(),
         event_manager=_event_manager_factory(),
         message_oper=MessageOper(),
+        music_artist_alias_repository=TransactionalMusicArtistAliasRepository(),
         message_helper=dependencies.message_helper,
         file_cache=FileCache(),
         async_file_cache=AsyncFileCache(),

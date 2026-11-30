@@ -941,6 +941,16 @@
       "group": "services",
       "source_file": "app/runtime/config.py"
     },
+    "MUSIC_ARTIST_CANONICAL_NAME": {
+      "description": "是否在音乐整理前按 MusicBrainz 规范艺名统一艺术家和专辑艺术家",
+      "group": "music",
+      "source_file": "app/runtime/config.py"
+    },
+    "MUSIC_ARTIST_NAME_FALLBACK": {
+      "description": "MusicBrainz 规范名为非汉字、非拉丁文字时的别名显示策略：zh_then_latin先中文、latin_then_zh先拉丁、none保留规范名",
+      "group": "music",
+      "source_file": "app/runtime/config.py"
+    },
     "MUSIC_COVER_FILE_PATTERNS": {
       "description": "同目录音乐封面匹配规则，按顺序选择，逗号分隔、大小写不敏感；留空禁用本地封面",
       "group": "music",

@@ -6,6 +6,7 @@ from copy import deepcopy
 from typing import Any, Iterable, Optional, Union, cast
 
 from app.application.configuration import get_chain_runtime_config_snapshot
+from app.application.music.artistnames import MusicArtistNameNormalizer
 from app.application.music.catalog import MusicCatalogService
 from app.chain.douban import DoubanChain
 from app.chain.media.contract import _MediaOwnerBase, _MusicMetadataT
@@ -110,13 +111,30 @@ class MediaCatalogOwner(_MediaOwnerBase):
         """
         逐位转换艺术家名称，保留多艺术家结果的身份边界。
         """
+        use_canonical_names = get_chain_runtime_config_snapshot().music_artist_canonical_name
         return [
             cls._simplify_music_artist_name(
                 str(name),
-                cls._music_artist_aliases(info, index),
+                [] if use_canonical_names else cls._music_artist_aliases(info, index),
             )
             for index, name in enumerate(info.artists or [])
         ]
+
+    def _music_artist_name_normalizer(self) -> MusicArtistNameNormalizer | None:
+        """
+        通过 MusicBrainz 来源链和注入仓储构造整理期艺人规范名解析器。
+        """
+        repository = getattr(self, "music_artist_alias_repository", None)
+        if not repository:
+            return None
+        chain = MusicBrainzChain()
+        return MusicArtistNameNormalizer(
+            repository=repository,
+            lookup_artist=chain.lookup_music_artist,
+            search_artists=chain.search_music_artist_aliases,
+            debug=logger.debug,
+            name_fallback=get_chain_runtime_config_snapshot().music_artist_name_fallback,
+        )
 
     @staticmethod
     def _music_source_chain(
