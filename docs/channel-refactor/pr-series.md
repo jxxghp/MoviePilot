@@ -1,27 +1,27 @@
 # 后端 PR 提交顺序
 
-当前依赖序列为 **14 个已提交官方的 PR**，已将相邻零碎单元整合。代码锚点为 `0b2551ab96c089c17ab88bcf27d836a7e1648f9b`，产品目录树仍为 `9f0e88e9cf9f03e71835f5cad7e95729bdb8d6a8`。准确父子关系、源码树及验收复用来源见 [源码索引](source-index.json)。
+当前依赖序列为 **14 个已提交官方的 PR**，已将相邻零碎单元整合。代码锚点为 `fb885bda8a47c2f9a01323b00fc3328ca3805cfc`，产品目录树为 `c5f89c12d37e0930986405c97d29f7ba7b9bdf58`。准确父子关系、源码树及验收复用来源见 [源码索引](source-index.json)。
 
-官方前置 #7638、#7640、#7642、#7643 已合入。#7639 为 `00/14`，已同步官方 `f7caf809c` 至 `b3a55fbc7ff89df0103cfa0d422ad4b9229a6585`，仅解决架构事实及统计文档冲突；完整测试 22,970 passed、22 skipped，适用静态检查与 pylint 通过。当前状态以官方 PR 为准，本次不合并或发布。
+官方前置 #7638、#7640、#7642、#7643 已合入。#7639 为 `00/14`，本轮同步官方 `e63b3d45a` 后的修订为 `c11912b115f0ed0b229ad5a41c0c6b7fc52d8c9a`。
 
 全部单元已直接提交官方 `v3`，无需等待前置合入才发起审阅。#7639 为 `00/14`，其后按 `01/14–14/14` 合入。无官方依赖分支写权限，官方视图在前置未合入时会包含累计差异；每个 PR 均附独立单元比较，不能把累计差异当作本单元的实际范围。fork PR 保留为细粒度审查依据。
 
 | 顺序 | PR | 审查职责 | 实现锚点 |
 | --- | --- | --- | --- |
-| 1 | [#7656](https://github.com/jxxghp/MoviePilot/pull/7656) | 平台扩展契约与内置身份事实 | `7f0404887` |
-| 2 | [#7657](https://github.com/jxxghp/MoviePilot/pull/7657) | 连接资源、规则配置与固定离线升级 | `a5f776ae0` |
-| 3 | [#7658](https://github.com/jxxghp/MoviePilot/pull/7658) | 规范授权服务与仓储 | `4ca0fa041` |
-| 4 | [#7659](https://github.com/jxxghp/MoviePilot/pull/7659) | 订阅及下载业务归属与提交前复核 | `28ac113f6` |
-| 5 | [#7660](https://github.com/jxxghp/MoviePilot/pull/7660) | 浏览器设备归属持久化 | `725c8c8aa` |
-| 6 | [#7661](https://github.com/jxxghp/MoviePilot/pull/7661) | 冻结投递计划与分段恢复 | `af4d9cda1` |
-| 7 | [#7662](https://github.com/jxxghp/MoviePilot/pull/7662) | 可信 SDK 入站与交互作用域 | `4818e95c7` |
-| 8 | [#7663](https://github.com/jxxghp/MoviePilot/pull/7663) | 浏览器投递及设备 API 装配 | `fbd14d84b` |
-| 9 | [#7664](https://github.com/jxxghp/MoviePilot/pull/7664) | 运行装配、资源入口与业务 API | `163298ff6` |
-| 10 | [#7665](https://github.com/jxxghp/MoviePilot/pull/7665) | Telegram 认证接入与分段恢复 | `807852d63` |
-| 11 | [#7666](https://github.com/jxxghp/MoviePilot/pull/7666) | 企业微信应用、机器人及 ClawBot | `8f0373fd2` |
-| 12 | [#7667](https://github.com/jxxghp/MoviePilot/pull/7667) | 其他内置平台的入站与投递实现 | `9f4d9d231` |
-| 13 | [#7668](https://github.com/jxxghp/MoviePilot/pull/7668) | 审批回执、持久投递与安全回归 | `9ee0192b7` |
-| 14 | [#7669](https://github.com/jxxghp/MoviePilot/pull/7669) | SDK 扩展验收、架构约束与最终文档 | `0b2551ab9` |
+| 1 | [#7656](https://github.com/jxxghp/MoviePilot/pull/7656) | 平台扩展契约与内置身份事实 | `03f8fd77d` |
+| 2 | [#7657](https://github.com/jxxghp/MoviePilot/pull/7657) | 连接资源、规则配置与固定离线升级 | `36347d727` |
+| 3 | [#7658](https://github.com/jxxghp/MoviePilot/pull/7658) | 规范授权服务与仓储 | `6dd510f27` |
+| 4 | [#7659](https://github.com/jxxghp/MoviePilot/pull/7659) | 订阅及下载业务归属与提交前复核 | `d9e659d6f` |
+| 5 | [#7660](https://github.com/jxxghp/MoviePilot/pull/7660) | 浏览器设备归属持久化 | `5d69746ee` |
+| 6 | [#7661](https://github.com/jxxghp/MoviePilot/pull/7661) | 冻结投递计划与分段恢复 | `03fb8b8e1` |
+| 7 | [#7662](https://github.com/jxxghp/MoviePilot/pull/7662) | 可信 SDK 入站与交互作用域 | `070e0daaf` |
+| 8 | [#7663](https://github.com/jxxghp/MoviePilot/pull/7663) | 浏览器投递及设备 API 装配 | `6fc662735` |
+| 9 | [#7664](https://github.com/jxxghp/MoviePilot/pull/7664) | 运行装配、资源入口与业务 API | `3d4eae1d1` |
+| 10 | [#7665](https://github.com/jxxghp/MoviePilot/pull/7665) | Telegram 认证接入与分段恢复 | `4881c9221` |
+| 11 | [#7666](https://github.com/jxxghp/MoviePilot/pull/7666) | 企业微信应用、机器人及 ClawBot | `3e93f03b4` |
+| 12 | [#7667](https://github.com/jxxghp/MoviePilot/pull/7667) | 其他内置平台的入站与投递实现 | `e6f4a29d4` |
+| 13 | [#7668](https://github.com/jxxghp/MoviePilot/pull/7668) | 审批回执、持久投递与安全回归 | `f80c61e55` |
+| 14 | [#7669](https://github.com/jxxghp/MoviePilot/pull/7669) | SDK 扩展验收、架构约束与最终文档 | `fb885bda8` |
 
 表中为实现锚点，第 14 个 PR 在该锚点后追加本次文档与索引校正；完整文档修订使用本文件所属提交或 PR 当前 HEAD。外部交付清单记录推送后实际 SHA，避免文件自引用自身提交号。
 
@@ -35,4 +35,4 @@ fork 的功能分支基线不会触发官方 v3 的完整产品 CI。PR-Agent �
 
 配套前端继续使用官方 PR #976；旧后端大 PR #7567 已关闭。源码审阅、正式升级、手测实例切换与发布分别执行。
 
-十四个功能分支已按依赖顺序同步官方 `151a4547e10cc07051fdb7fd05b10479fecedb7d`，Agent、Telegram、订阅活动及事实快照冲突已逐处处理并重新验证。每个 PR 保留原 head 为祖先，使用普通快进推送；推送后可合并状态与 CI 按精确提交核对。之后官方新增变更仍需重新判断，不以本轮状态承诺未来基线。
+本轮所有单元同步到官方 `e63b3d45a3c50443fb71ad0c786c642b151a9b0b`。TrimeMedia 移除的两条依赖已反映到每个单元的架构快照和统计，并通过逐树扫描核对。
