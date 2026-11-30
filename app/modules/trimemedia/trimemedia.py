@@ -8,7 +8,6 @@ from typing import Dict, Generator, List, Optional, Tuple, Union
 
 import app.modules.trimemedia.api as fnapi
 from app.application.mediaserver import MediaServerIdentityHelper
-from app.application.security.url import SecurityUtils
 from app.foundation.url import UrlUtils
 from app.runtime.log import logger
 from app.schemas.dashboard import Statistic as _SchemaStatistic
@@ -1196,16 +1195,16 @@ class TrimeMedia:
 
     def get_image_cookies(self, image_url: str) -> Optional[dict[str, Optional[str]]]:
         """
-        为当前飞牛服务同源图片提供登录和访问码 Cookie。
+        为当前飞牛服务的内网及已配置外网同源图片提供登录和访问码 Cookie。
 
-        :param image_url: 需要获取授权信息的图片 URL，必须通过服务地址的严格安全检查
+        :param image_url: 图片 URL，协议、主机和有效端口必须与 host 或 play_host 一致
         :return: 包含 Trim-MC-token 和可选访问码凭据的字典；未认证、地址为空或不是允许地址时返回 None
         """
         if not self.is_authenticated():
             return None
         assert self._api is not None
-        if not image_url or not SecurityUtils.is_safe_url(
-            image_url, [self._api.host], strict=True
+        if not any(
+            UrlUtils.same_origin(host, image_url) for host in (self._api.host, self._playhost)
         ):
             return None
         cookies = {"Trim-MC-token": self._api.token}
