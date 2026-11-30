@@ -363,9 +363,9 @@ class PluginProjection:
                     if section not in valid_sections:
                         section = "system"
                     permission = raw.get("permission")
-                    if permission is not None and str(permission) not in valid_permissions:
-                        permission = None
-                    elif permission is not None:
+                    if permission is None or str(permission) not in valid_permissions:
+                        permission = "admin"
+                    else:
                         permission = str(permission)
                     try:
                         order = int(raw.get("order", 0))
