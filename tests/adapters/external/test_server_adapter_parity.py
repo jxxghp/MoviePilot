@@ -15,13 +15,15 @@ from app.adapters.external.server import MoviePilotServerHelper
 @pytest.fixture(autouse=True)
 def _reset_server_identity_cache():
     """
-    隔离中心服务用户名与权限短时缓存，避免同步入口短路异步入口或用例间串值。
+    隔离中心服务用户名、权限和共享识别短时缓存，避免同步入口短路异步入口或用例间串值。
     """
     previous_user = MoviePilotServerHelper._github_user
     MoviePilotServerHelper._github_user = None
+    MoviePilotServerHelper.clear_recognize_share_state()
     asyncio.run(MoviePilotServerHelper._async_fetch_user_permissions.cache_clear())
     yield
     asyncio.run(MoviePilotServerHelper._async_fetch_user_permissions.cache_clear())
+    MoviePilotServerHelper.clear_recognize_share_state()
     MoviePilotServerHelper._github_user = previous_user
 
 
@@ -500,6 +502,7 @@ async def test_recognize_report_sync_async_share_plan_and_result(monkeypatch) ->
     )
 
     sync_result = MoviePilotServerHelper.report_recognize_share(None, None)
+    MoviePilotServerHelper.clear_recognize_share_state()
     async_result = await MoviePilotServerHelper.async_report_recognize_share(None, None)
 
     assert sync_result == async_result is True
