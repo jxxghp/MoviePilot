@@ -338,6 +338,31 @@ def test_chain_composition_keeps_legacy_transfer_import_lazy(monkeypatch) -> Non
     execute.assert_called_once_with(source="downloads", target="library")
 
 
+def test_chain_composition_loads_artist_repository_on_first_use(monkeypatch) -> None:
+    """
+    音乐仓储在首次调用时才创建，之后复用同一实例并原样转发查询和写入。
+    """
+    from app.startup.composition import chain as chain_composition
+
+    records = [object()]
+    repository = Mock()
+    repository.find_by_artist_id.return_value = records
+    factory = Mock(return_value=repository)
+    adapter = ModuleType("app.db.adapters.musicartistalias")
+    adapter.TransactionalMusicArtistAliasRepository = factory
+    monkeypatch.setitem(sys.modules, "app.db.adapters.musicartistalias", adapter)
+
+    lazy_repository = chain_composition._LazyMusicArtistAliasRepository()
+
+    factory.assert_not_called()
+    assert lazy_repository.find_by_artist_id("artist-1") is records
+    lazy_repository.save_artist("artist-1", "IU", ["아이유"], aliases=())
+
+    factory.assert_called_once_with()
+    repository.find_by_artist_id.assert_called_once_with("artist-1")
+    repository.save_artist.assert_called_once_with("artist-1", "IU", ["아이유"], aliases=())
+
+
 def test_chain_composition_registers_lazy_wallpaper_providers(monkeypatch) -> None:
     """
     壁纸装配只登记 callable，不在启动阶段提前物化业务 Chain。
