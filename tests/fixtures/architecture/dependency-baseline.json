@@ -973,8 +973,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11098,
-  "edge_sha256": "e9923324e81fb34f782d07544ad460cb2c39bdb6e9600bd2f1fecc36c378839d",
+  "edge_count": 11096,
+  "edge_sha256": "e75bd5495b5038baed2b0d5ac61711438a105c9465fd20045d5e4b7000f744f3",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -9774,8 +9774,6 @@
     "app.modules.trimemedia.module -> app.schemas.types",
     "app.modules.trimemedia.trimemedia -> app.application",
     "app.modules.trimemedia.trimemedia -> app.application.mediaserver",
-    "app.modules.trimemedia.trimemedia -> app.application.security",
-    "app.modules.trimemedia.trimemedia -> app.application.security.url",
     "app.modules.trimemedia.trimemedia -> app.foundation",
     "app.modules.trimemedia.trimemedia -> app.foundation.url",
     "app.modules.trimemedia.trimemedia -> app.modules",
