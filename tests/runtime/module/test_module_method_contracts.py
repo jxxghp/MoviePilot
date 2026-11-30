@@ -50,6 +50,7 @@ def test_high_frequency_capability_families_are_explicit() -> None:
         "recognize_media": "media-recognition",
         "mediaserver_items": "media-server",
         "list_files": "storage",
+        "search_music_artist_aliases": "music",
         "finalize_message": "messaging",
         "scheduler_job": "scheduling",
     }

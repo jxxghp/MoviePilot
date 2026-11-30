@@ -2,6 +2,8 @@
 音乐整理批次的本地标签准入、目录共识和曲目上下文编排。
 """
 
+from __future__ import annotations
+
 import hashlib
 import json
 import re
@@ -10,7 +12,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Optional, Tuple, Union, cast
+from typing import TYPE_CHECKING, Any, Optional, Tuple, Union, cast
 
 from app.application.audio import AudioMetadataHelper, capture_audio_metadata, music_cue_enabled
 from app.application.history import DownloadHistorySnapshot
@@ -24,6 +26,9 @@ from app.domain.music import music_tags_are_usable, music_text_key
 from app.runtime.log import logger
 from app.schemas.file import FileItem
 from app.schemas.types import MediaType
+
+if TYPE_CHECKING:
+    from app.application.music.artistnames import MusicArtistNameNormalizer
 
 
 @dataclass(slots=True)
@@ -39,6 +44,7 @@ class MusicBatchContext:
     :param tags_by_file: 本批已读取的本地音频标签，键缺失表示未读取，值为 None 表示读取失败
     :param release_by_main_key: 主音轨键到所属物理发行分组的映射
     :param cue_by_main_key: 按主音轨键保存的整轨 CUE 结构元数据
+    :param artist_name_normalizer: 当前批次复用的艺人规范名解析器；尚未启用时为 None
     """
 
     related_main_keys: dict[Tuple[str, str], Tuple[str, str]] = field(default_factory=dict)
@@ -49,6 +55,7 @@ class MusicBatchContext:
     tags_by_file: dict[Tuple[str, str], Optional[MetaMusic]] = field(default_factory=dict)
     release_by_main_key: dict[Tuple[str, str], "MusicReleaseGroup"] = field(default_factory=dict)
     cue_by_main_key: dict[Tuple[str, str], MetaMusic] = field(default_factory=dict)
+    artist_name_normalizer: Optional[MusicArtistNameNormalizer] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -785,15 +792,98 @@ def _bind_music_cover_context(
         context.related_main_keys[owner._get_file_key(item)] = owner._get_file_key(main_items[0])
 
 
+def _apply_grouped_music_album_evidence(
+    context: MusicBatchContext,
+    key: tuple[str, str],
+    meta: MetaMusic,
+    info: MusicInfo,
+) -> tuple[MetaMusic, MusicInfo]:
+    """
+    把多音轨标签共识应用到专辑字段，保留字段来源和明确的版本类型。
+    """
+    meta, info = deepcopy(meta), deepcopy(info)
+    evidence = context.album_evidence_by_main_key.get(key)
+    for name in ("album", "album_artist", "total_discs"):
+        value = getattr(evidence, name, None)
+        if value:
+            setattr(meta, name, value)
+            setattr(info, name, value)
+            source = evidence.field_sources.get(name, "album_tags") if evidence else "album_tags"
+            meta.field_sources[name] = info.field_sources[name] = source
+    if meta.year:
+        info.year = meta.year
+    if meta.album_type:
+        info.album_type = meta.album_type
+        info.field_sources["album_type"] = meta.field_sources.get("album_type", "album_tags")
+    elif str(info.album_type or "").casefold() not in {"ep", "broadcast", "other"}:
+        # 未声明具体类型的多音轨标签共识沿用 Album 兜底，不能覆盖已声明的 EP/Single。
+        info.album_type = "Album"
+        info.field_sources["album_type"] = "album_tags"
+    if meta.secondary_types:
+        info.secondary_types = list(meta.secondary_types)
+        info.field_sources["secondary_types"] = meta.field_sources.get("secondary_types", "album_tags")
+    return meta, info
+
+
+def _simplify_music_group_context(
+    owner: _TransferOwnerBase,
+    meta: MetaMusic,
+    info: MusicInfo,
+    *,
+    local: bool,
+    grouped: bool,
+) -> tuple[MetaMusic, MusicInfo]:
+    """
+    整理本地标签或分组专辑元数据，并同步可能更新的目录上下文。
+    """
+    if not (local or grouped):
+        return meta, info
+    info = cast(MusicInfo, owner._transfer_media_chain()._simplify_recognized_music_info(info))
+    meta = deepcopy(meta)
+    for name in ("title", "artists", "album", "album_artist"):
+        setattr(meta, name, deepcopy(getattr(info, name)))
+    finalized = owner._finalize_recognition_result(
+        info, **({"allow_enrichment": False} if local else {"refresh": True}),
+    )
+    if isinstance(finalized, MusicInfo):
+        info = finalized
+    if not local and grouped and not info.classification and info.album_type == "Album":
+        # 没有装配分类服务的旧调用方保留兼容目录；真实策略结果不能被硬编码覆盖。
+        info.set_library_category("Album")
+    return meta, info
+
+
+def _normalize_music_group_artist_names(
+    owner: _TransferOwnerBase,
+    context: MusicBatchContext,
+    meta: MetaMusic,
+    info: MusicInfo,
+) -> tuple[MetaMusic, MusicInfo]:
+    """
+    使用批次共享的艺人解析器统一标签和命名上下文中的显示名。
+    """
+    media_chain = owner._transfer_media_chain()
+    if context.artist_name_normalizer is None:
+        context.artist_name_normalizer = media_chain._music_artist_name_normalizer()
+    if context.artist_name_normalizer is None:
+        return meta, info
+    info = context.artist_name_normalizer.normalize(info)
+    info = cast(MusicInfo, media_chain._simplify_recognized_music_info(info))
+    meta = deepcopy(meta)
+    for name in ("title", "artists", "album", "album_artist"):
+        setattr(meta, name, deepcopy(getattr(info, name)))
+    return meta, info
+
+
 def _finalize_music_group_context(
-        owner: _TransferOwnerBase,
-        context: MusicBatchContext,
-        item: FileItem,
-        meta: Any,
-        info: Optional[Union[MediaInfo, MusicInfo]],
-        *,
-        local: bool,
-        preserve_selection: bool,
+    owner: _TransferOwnerBase,
+    context: MusicBatchContext,
+    item: FileItem,
+    meta: Any,
+    info: Optional[Union[MediaInfo, MusicInfo]],
+    *,
+    local: bool,
+    preserve_selection: bool,
 ) -> tuple[Any, Optional[Union[MediaInfo, MusicInfo]]]:
     """
     统一同一发行的专辑名称、简体展示与分类，保留各曲艺人及用户明确选择。
@@ -806,40 +896,10 @@ def _finalize_music_group_context(
     key = owner._get_file_key(item)
     grouped = key in context.album_main_keys and not preserve_selection
     if grouped:
-        meta, info = deepcopy(meta), deepcopy(info)
-        evidence = context.album_evidence_by_main_key.get(key)
-        for name in ("album", "album_artist", "total_discs"):
-            value = getattr(evidence, name, None)
-            if value:
-                setattr(meta, name, value)
-                setattr(info, name, value)
-                source = evidence.field_sources.get(name, "album_tags") if evidence else "album_tags"
-                meta.field_sources[name] = info.field_sources[name] = source
-        if meta.year:
-            info.year = meta.year
-        if meta.album_type:
-            info.album_type = meta.album_type
-            info.field_sources["album_type"] = meta.field_sources.get("album_type", "album_tags")
-        elif str(info.album_type or "").casefold() not in {"ep", "broadcast", "other"}:
-            # 未声明具体类型的多音轨标签共识沿用 Album 兜底，不能覆盖已声明的 EP/Single。
-            info.album_type = "Album"
-            info.field_sources["album_type"] = "album_tags"
-        if meta.secondary_types:
-            info.secondary_types = list(meta.secondary_types)
-            info.field_sources["secondary_types"] = meta.field_sources.get("secondary_types", "album_tags")
-    if local or grouped:
-        info = cast(MusicInfo, owner._transfer_media_chain()._simplify_recognized_music_info(info))
-        meta = deepcopy(meta)
-        for name in ("title", "artists", "album", "album_artist"):
-            setattr(meta, name, deepcopy(getattr(info, name)))
-        finalized = owner._finalize_recognition_result(
-            info, **({"allow_enrichment": False} if local else {"refresh": True}),
-        )
-        if isinstance(finalized, MusicInfo):
-            info = finalized
-        if not local and grouped and not info.classification and info.album_type == "Album":
-            # 没有装配分类服务的旧调用方保留兼容目录；真实策略结果不能被硬编码覆盖。
-            info.set_library_category("Album")
+        meta, info = _apply_grouped_music_album_evidence(context, key, meta, info)
+    meta, info = _simplify_music_group_context(owner, meta, info, local=local, grouped=grouped)
+    if owner.runtime_config.music_artist_canonical_name:
+        meta, info = _normalize_music_group_artist_names(owner, context, meta, info)
     return meta, info
 
 

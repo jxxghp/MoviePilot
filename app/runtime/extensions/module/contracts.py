@@ -1362,6 +1362,14 @@ _METHOD_CONTRACTS = {
         aggregation=ModuleResultAggregation.ORDERED_LIST_MERGE,
         required_parameters=("meta", "limit", "media_source"),
     ),
+    "search_music_artist_aliases": ModuleMethodContract(
+        family="music",
+        input_contract="MusicArtistAliasSearchRequest",
+        result_contract="list[MusicArtistInfo]",
+        result_shape=ModuleResultShape.LIST,
+        aggregation=ModuleResultAggregation.ORDERED_LIST_MERGE,
+        required_parameters=("name", "media_source"),
+    ),
     "channel_manage": ModuleMethodContract(
         family="messaging",
         input_contract="ChannelManageRequest",

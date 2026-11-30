@@ -4,6 +4,7 @@
 
 import hashlib
 import shutil
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -14,7 +15,10 @@ from mutagen.flac import FLAC
 from app.application.audio import AudioMetadataHelper
 from app.application.classification.execution import ClassificationExecutionService
 from app.application.messaging.message import TemplateHelper
+from app.application.music.artistnames import MusicArtistNameNormalizer
 from app.chain.media import MediaChain
+from app.chain.transfer.music import MusicBatchContext, _finalize_music_group_context
+from app.domain.context import MusicArtistInfo, MusicInfo
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.music import music_tags_are_usable
 from app.modules.filemanager.transhandler import TransHandler
@@ -23,7 +27,7 @@ from app.schemas.category import CategoryConfig, ClassificationPolicy
 from app.schemas.file import FileItem
 from app.schemas.system import TransferDirectoryConf
 from app.schemas.transfer import ManualTransferResultData, TransferInfo
-from app.schemas.types import MediaType
+from app.schemas.types import MediaSource, MediaType
 from tests.support.transfer.files import bind_empty_history_repositories, make_fileitem, make_transfer_chain
 
 
@@ -61,6 +65,52 @@ def _classification_service():
     enrichment = Mock()
     enrichment.async_enrich = AsyncMock()
     return ClassificationExecutionService(runtime, enrichment=enrichment), enrichment
+
+
+def test_optional_artist_canonical_name_is_applied_before_local_transfer_naming(monkeypatch):
+    """
+    开启规范名后，本地标签艺人会在整理上下文回写前匹配 MusicBrainz 名称。
+    """
+    chain = make_transfer_chain()
+    chain.runtime_config = replace(chain.runtime_config, music_artist_canonical_name=True)
+    chain._finalize_recognition_result = lambda info, **_kwargs: info
+    monkeypatch.setattr(settings, "MUSIC_ARTIST_CANONICAL_NAME", True)
+    monkeypatch.setattr(settings, "MUSIC_METADATA_TO_SIMPLIFIED", True)
+    normalizer = MusicArtistNameNormalizer(
+        repository=SimpleNamespace(
+            find_by_artist_id=lambda _artist_id: [],
+            find_by_alias_key=lambda _alias_key: [],
+            save_artist=lambda *_args: None,
+        ),
+        lookup_artist=lambda _artist_id: None,
+        search_artists=lambda _name: [
+            MusicArtistInfo(
+                media_source=MediaSource.MusicBrainz,
+                media_id="artist-1",
+                name="IU",
+                aliases=["아이유"],
+            )
+        ],
+        debug=lambda _message: None,
+    )
+    monkeypatch.setattr(MediaChain, "_music_artist_name_normalizer", lambda _self: normalizer)
+
+    meta = MetaMusic(title="좋은 날", artists=["아이유"], album_artist="아이유")
+    info = MusicInfo(title="좋은 날", artists=["아이유"], album_artist="아이유")
+    final_meta, final_info = _finalize_music_group_context(
+        chain,
+        MusicBatchContext(),
+        make_fileitem("/music/track.flac"),
+        meta,
+        info,
+        local=True,
+        preserve_selection=False,
+    )
+
+    assert final_info.artists == ["IU"]
+    assert final_info.album_artist == "IU"
+    assert final_meta.artists == ["IU"]
+    assert final_meta.album_artist == "IU"
 
 
 @pytest.mark.parametrize("mtype", [None, MediaType.MUSIC])
