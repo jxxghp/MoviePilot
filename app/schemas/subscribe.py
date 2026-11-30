@@ -36,6 +36,7 @@ class SubscriptionActivityPage(BaseModel):
 
     items: List[SubscriptionActivityEvent] = Field(default_factory=list, description="当前页条目列表")
     next_cursor: Optional[str] = Field(default=None, description="下一页查询游标，为空时没有后续记录")
+    supports_date_filter: bool = Field(default=True, description="是否支持按起始时间和截止时间精确筛选日期")
 
 
 def compute_subscribe_completed_episode(subscribe: "Subscribe") -> Optional[int]:

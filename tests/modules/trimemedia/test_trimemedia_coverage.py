@@ -298,7 +298,7 @@ def test_get_items_rejects_none_start_index_like_previous_arithmetic():
         list(client.get_items("library", start_index=None))
 
 
-def test_get_resume_builds_play_item_and_get_image_cookies(monkeypatch):
+def test_get_resume_builds_play_item_and_get_image_cookies():
     """
     继续观看条目应生成播放卡片，图片请求应返回带访问码的 Cookie。
     """
@@ -316,11 +316,57 @@ def test_get_resume_builds_play_item_and_get_image_cookies(monkeypatch):
 
     resume = client.get_resume(num=1)
     assert resume and resume[0].id == "movie"
-    monkeypatch.setattr("app.modules.trimemedia.trimemedia.SecurityUtils.is_safe_url", lambda *_args, **_kwargs: True)
     assert client.get_image_cookies("https://trimemedia.example/poster.jpg") == {
         "Trim-MC-token": "token",
         "Trim-MC-access": "access",
     }
+
+
+@pytest.mark.parametrize(
+    ("image_url", "allowed"),
+    [
+        ("https://trimemedia.example/v/poster.webp?w=256", True),
+        ("https://trimemedia.example:443/v/poster.webp", True),
+        ("http://play.example:5666/v/poster.webp?w=256", True),
+        ("http://play.example/v/poster.webp", False),
+        ("https://play.example:5666/v/poster.webp", False),
+        ("http://play.example:5667/v/poster.webp", False),
+        ("http://play.example.evil.test:5666/v/poster.webp", False),
+        ("http://other.play.example:5666/v/poster.webp", False),
+        ("http://play.example:5666@evil.test/v/poster.webp", False),
+        ("http://user@play.example:5666/v/poster.webp", False),
+        ("http://trimemedia.example/v/poster.webp", False),
+        ("https://other.example/v/poster.webp", False),
+        ("file://play.example:5666/v/poster.webp", False),
+        ("https://[", False),
+        ("", False),
+    ],
+)
+def test_image_cookies_match_only_configured_origins(image_url: str, allowed: bool) -> None:
+    """
+    外网封面可取得当前实例的 Cookie，其他域名、端口和协议不能取得凭据。
+
+    :param image_url: 已配置来源或伪造的图片地址
+    :param allowed: 是否属于当前实例明确配置的来源
+    """
+    client = _authenticated_client()
+    client._playhost = "http://play.example:5666/v"
+
+    cookies = client.get_image_cookies(image_url)
+
+    assert cookies == ({"Trim-MC-token": "token", "Trim-MC-access": "access"} if allowed else None)
+
+
+def test_image_cookies_unavailable_without_authentication() -> None:
+    """
+    登录失效时，内外网图片地址均不能取得旧 Cookie。
+    """
+    client = _authenticated_client()
+    client._playhost = "http://play.example:5666/v"
+    client.is_authenticated.return_value = False
+
+    assert client.get_image_cookies("https://trimemedia.example/v/poster.webp") is None
+    assert client.get_image_cookies("http://play.example:5666/v/poster.webp") is None
 
 
 def test_module_image_cookies_returns_none_when_no_instance_owns_image(monkeypatch):

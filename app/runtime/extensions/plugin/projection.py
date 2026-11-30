@@ -86,7 +86,13 @@ class PluginProjection:
 
     def apis(self, pid: Optional[str] = None) -> List[Dict[str, Any]]:
         """
-        聚合插件 API 并补充宿主路径和默认认证方式，端点绑定发起实例的日志上下文。
+        聚合插件 API 并补充宿主路径，端点绑定发起实例的日志上下文。
+
+        认证字段仅保留插件显式声明的值，默认 API 密钥认证由宿主路由注册器应用，
+        避免给直接展开 FastAPI 路由参数的旧插件注入不支持的字段。
+
+        :param pid: 限定的插件实例标识；为 None 时聚合全部运行插件
+        :return: 保留原始可选字段、不修改插件源声明的接口列表
         """
         apis: list[dict[str, Any]] = []
         for plugin_id, plugin in self._items(pid):
@@ -96,8 +102,6 @@ class PluginProjection:
                 for source_api in plugin.get_api() or []:
                     api = dict(source_api)
                     api["path"] = f"/{plugin_id}{api['path']}"
-                    if not api.get("auth"):
-                        api["auth"] = "apikey"
                     endpoint = api.get("endpoint")
                     if callable(endpoint):
                         api["endpoint"] = wrap_for_plugin_instance(endpoint, plugin_id)
@@ -359,9 +363,9 @@ class PluginProjection:
                     if section not in valid_sections:
                         section = "system"
                     permission = raw.get("permission")
-                    if permission is not None and str(permission) not in valid_permissions:
-                        permission = None
-                    elif permission is not None:
+                    if permission is None or str(permission) not in valid_permissions:
+                        permission = "admin"
+                    else:
                         permission = str(permission)
                     try:
                         order = int(raw.get("order", 0))

@@ -41,9 +41,9 @@ class _Plugin(SimpleNamespace):
         return self.plugin_name
 
 
-def test_projection_preserves_commands_and_api_adaptation():
+def test_projection_preserves_commands_and_api_adaptation() -> None:
     """
-    命令补 pid，API 补宿主路径与默认认证方式。
+    命令补 pid，API 只补宿主路径，未声明认证时保留旧路由参数结构。
     """
     command = {"cmd": "/demo"}
     api = {"path": "/items", "endpoint": object()}
@@ -57,12 +57,11 @@ def test_projection_preserves_commands_and_api_adaptation():
     assert projection.apis() == [{
         "path": "/Demo/items",
         "endpoint": api["endpoint"],
-        "auth": "apikey",
     }]
     assert api == {"path": "/items", "endpoint": api["endpoint"]}
 
 
-def test_projection_filters_disabled_stateful_hooks_but_keeps_api_contract():
+def test_projection_filters_disabled_stateful_hooks_but_keeps_api_contract() -> None:
     """
     禁用插件不暴露命令/服务/模块/动作，API 保持历史上的独立注册语义。
     """
@@ -80,7 +79,7 @@ def test_projection_filters_disabled_stateful_hooks_but_keeps_api_contract():
     assert projection.services() == []
     assert projection.modules() == {}
     assert projection.actions() == []
-    assert projection.apis() == [{"path": "/Demo/items", "auth": "apikey"}]
+    assert projection.apis() == [{"path": "/Demo/items"}]
 
 
 def test_projection_preserves_services_modules_actions_and_pid_filter():
@@ -396,7 +395,7 @@ def test_projection_exposes_source_identity_for_virtual_frontend_instance():
 
 def test_projection_normalizes_sidebar_and_dashboard_metadata():
     """
-    侧栏和仪表板元数据在投影层完成校验、排序与兼容默认值。
+    侧栏和仪表板元数据在投影层完成校验、排序与管理员默认权限。
     """
     plugin = _Plugin(
         get_render_mode=lambda: ("vue", "dist"),
@@ -417,7 +416,7 @@ def test_projection_normalizes_sidebar_and_dashboard_metadata():
         "title": "测试插件",
         "icon": "mdi-puzzle",
         "section": "system",
-        "permission": None,
+        "permission": "admin",
         "order": 3,
     }]
     assert projection.dashboard_metadata() == [{
@@ -425,6 +424,27 @@ def test_projection_normalizes_sidebar_and_dashboard_metadata():
         "name": "状态",
         "key": "status",
     }]
+
+
+def test_projection_preserves_plugin_sidebar_permissions():
+    """
+    侧栏入口保留插件声明的权限，未声明权限时仅超级管理员可见。
+    """
+    plugin = _Plugin(
+        get_render_mode=lambda: ("vue", "dist"),
+        get_sidebar_nav=lambda: [
+            {"nav_key": "admin", "permission": "admin"},
+            {"nav_key": "manage", "permission": "manage"},
+            {"nav_key": "open"},
+        ],
+    )
+    projection = PluginProjection({"Demo": plugin})
+
+    assert [item["permission"] for item in projection.sidebar()] == [
+        "admin",
+        "manage",
+        "admin",
+    ]
 
 
 def test_projection_widget_metadata_merges_declared_and_dashboard_fallbacks():
