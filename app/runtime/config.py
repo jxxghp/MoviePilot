@@ -810,6 +810,22 @@ class ConfigModel(BaseModel):
     SECURITY_IMAGE_SUFFIXES: list[str] = Field(
             default=[".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".avif"], description='允许的图片文件后缀格式')
     PASSKEY_REQUIRE_UV: bool = Field(default=True, description='PassKey 是否强制用户验证（生物识别等）')
+    PASSKEY_NATIVE_IOS_ORIGIN: str = Field(
+        default='https://movie-pilot.org',
+        description='原生 Passkey iOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换',
+    )
+    PASSKEY_NATIVE_ANDROID_ORIGIN: str = Field(
+        default='',
+        description='原生 Passkey Android 客户端允许的 android:apk-key-hash Origin；逗号分隔用于签名身份轮换',
+    )
+    PASSKEY_NATIVE_HARMONY_ORIGIN: str = Field(
+        default='',
+        description='原生 Passkey HarmonyOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换',
+    )
+    PASSKEY_NATIVE_INSTANCE_URLS: str = Field(
+        default='',
+        description='原生 Passkey 允许的实例入口，逗号分隔；APP_DOMAIN 自动加入，额外填写内网地址或反代子路径',
+    )
     API_DOCS_ENABLE: bool = Field(
         default=False,
         description='是否开放 API 文档；开放 /docs、/redoc 与 /api/v1/openapi.json，文档首次生成后常驻约 20–30MB 内存，修改后立即生效',

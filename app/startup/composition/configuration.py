@@ -182,6 +182,10 @@ def build_api_runtime_config(settings: Settings) -> ApiRuntimeConfig:
         app_domain=settings.APP_DOMAIN,
         nginx_port=settings.NGINX_PORT,
         passkey_require_uv=settings.PASSKEY_REQUIRE_UV,
+        passkey_native_ios_origin=settings.PASSKEY_NATIVE_IOS_ORIGIN,
+        passkey_native_android_origin=settings.PASSKEY_NATIVE_ANDROID_ORIGIN,
+        passkey_native_harmony_origin=settings.PASSKEY_NATIVE_HARMONY_ORIGIN,
+        passkey_native_instance_urls=settings.PASSKEY_NATIVE_INSTANCE_URLS,
     )
 
 

@@ -245,6 +245,10 @@ class ApiRuntimeConfig:
     :param app_domain: 域名 格式；https://movie-pilot.org
     :param nginx_port: 前端监听端口
     :param passkey_require_uv: PassKey 是否强制用户验证（生物识别等）
+    :param passkey_native_ios_origin: iOS 原生 Passkey 的受信任 WebAuthn Origin 列表
+    :param passkey_native_android_origin: Android 原生 Passkey 的签名证书 Origin 列表
+    :param passkey_native_harmony_origin: HarmonyOS 原生 Passkey 的受信任 WebAuthn Origin 列表
+    :param passkey_native_instance_urls: 管理员额外声明的原生 Passkey 实例入口
     """
 
     access_token_expire_minutes: int
@@ -273,6 +277,10 @@ class ApiRuntimeConfig:
     app_domain: str | None = None
     nginx_port: int = 3000
     passkey_require_uv: bool = True
+    passkey_native_ios_origin: str = "https://movie-pilot.org"
+    passkey_native_android_origin: str = ""
+    passkey_native_harmony_origin: str = ""
+    passkey_native_instance_urls: str = ""
 
     def rename_format(self, media_type: MediaType) -> str:
         """

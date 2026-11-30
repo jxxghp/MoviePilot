@@ -3,6 +3,7 @@ PassKey WebAuthn 辅助工具类。
 """
 import base64
 import binascii
+import hashlib
 import json
 import secrets
 from dataclasses import dataclass
@@ -18,6 +19,9 @@ if TYPE_CHECKING:
 
 PASSKEY_CHALLENGE_TTL_SECONDS = 5 * 60
 PasskeyChallengePurpose = Literal["authentication", "registration"]
+PasskeyClient = Literal["web", "native"]
+NativePasskeyPlatform = Literal["ios", "android", "harmony"]
+NATIVE_PASSKEY_RP_ID = "movie-pilot.org"
 
 
 @dataclass(frozen=True)
@@ -28,11 +32,25 @@ class PasskeyChallenge:
     :param challenge: WebAuthn 服务端随机挑战值
     :param purpose: 用途：authentication 用于登录，registration 用于注册
     :param user_id: 挑战绑定的用户主键；无预绑定用户的登录挑战为 None
+    :param client: 发起认证的客户端类别
+    :param rp_id: 本次挑战绑定的依赖方标识
+    :param platform: 原生客户端平台；网页挑战不设置
+    :param expected_origins: 签发时绑定的精确来源集合
+    :param credential_ids: 登录挑战允许的当前实例凭据 ID
+    :param user_handle: 注册时使用的实例用户不透明标识
+    :param credential_name: 注册时用户确认的显示名称
     """
 
     challenge: str
     purpose: PasskeyChallengePurpose
     user_id: Optional[int]
+    client: PasskeyClient = "web"
+    rp_id: Optional[str] = None
+    platform: Optional[NativePasskeyPlatform] = None
+    expected_origins: Tuple[str, ...] = ()
+    credential_ids: Tuple[str, ...] = ()
+    user_handle: Optional[str] = None
+    credential_name: str = "通行密钥"
 
 
 class PasskeyChallengeCache(Protocol):
@@ -80,6 +98,13 @@ class PasskeyChallengeStore:
         challenge: str,
         purpose: PasskeyChallengePurpose,
         user_id: Optional[int],
+        client: PasskeyClient = "web",
+        rp_id: Optional[str] = None,
+        platform: Optional[NativePasskeyPlatform] = None,
+        expected_origins: Tuple[str, ...] = (),
+        credential_ids: Tuple[str, ...] = (),
+        user_handle: Optional[str] = None,
+        credential_name: str = "通行密钥",
     ) -> str:
         """
         保存挑战值 并返回不携带认证事实的随机事务令牌。
@@ -91,6 +116,13 @@ class PasskeyChallengeStore:
                 challenge=challenge,
                 purpose=purpose,
                 user_id=user_id,
+                client=client,
+                rp_id=rp_id,
+                platform=platform,
+                expected_origins=expected_origins,
+                credential_ids=credential_ids,
+                user_handle=user_handle,
+                credential_name=credential_name,
             ),
         )
         return transaction_token
@@ -181,6 +213,111 @@ class PassKeyHelper:
         return f'http://localhost:{config.nginx_port}'
 
     @staticmethod
+    def get_native_origins(platform: NativePasskeyPlatform) -> List[str]:
+        """
+        返回服务端明确信任的指定平台 Origin；客户端不能自行扩展此列表。
+
+        :param platform: 原生客户端平台
+        :return: 精确匹配的 Origin 列表；未配置或格式不合法时返回空列表
+        """
+        config = get_api_runtime_config_snapshot()
+        configured = {
+            "ios": config.passkey_native_ios_origin,
+            "android": config.passkey_native_android_origin,
+            "harmony": config.passkey_native_harmony_origin,
+        }[platform]
+        origins = list(dict.fromkeys(item.strip() for item in configured.split(",") if item.strip()))
+        if platform == "android":
+            prefix = "android:apk-key-hash:"
+            for origin in origins:
+                fingerprint = origin.removeprefix(prefix)
+                try:
+                    decoded = base64.b64decode(fingerprint + "=", altchars=b"-_", validate=True)
+                except (ValueError, binascii.Error):
+                    return []
+                if (not origin.startswith(prefix) or len(decoded) != 32 or len(fingerprint) != 43
+                        or base64.urlsafe_b64encode(decoded).decode("ascii").rstrip("=") != fingerprint):
+                    return []
+            return origins
+        return origins if all(item == f"https://{NATIVE_PASSKEY_RP_ID}" for item in origins) else []
+
+    @staticmethod
+    def native_instance_urls() -> List[str]:
+        """
+        返回管理员声明的实例入口，禁止从不可信 Host 或客户端声明推导信任边界。
+
+        :return: 规范化的实例入口列表；APP_DOMAIN 与额外入口均可使用
+        """
+        config = get_api_runtime_config_snapshot()
+        configured = [config.app_domain or "", *config.passkey_native_instance_urls.split(",")]
+        urls = []
+        for value in configured:
+            if not value.strip():
+                continue
+            try:
+                normalized = PassKeyHelper.normalize_native_instance_url(value.strip())
+            except ValueError:
+                continue
+            if normalized not in urls:
+                urls.append(normalized)
+        return urls
+
+    @staticmethod
+    def normalize_native_instance_url(value: str) -> str:
+        """
+        规范化用于挑战绑定的完整实例地址，包括反代子路径与非默认端口。
+
+        :param value: 不含密码、查询串和片段的 HTTP(S) 入口
+        :return: 去除尾斜线、统一主机大小写和默认端口的地址
+        :raises ValueError: 地址不合法时拒绝认证
+        """
+        parsed = urlparse(value)
+        if (parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username
+                or parsed.password or parsed.query or parsed.fragment or parsed.params
+                or any(character.isspace() for character in value)):
+            raise ValueError("无效实例地址")
+        host = parsed.hostname.encode("idna").decode("ascii").lower()
+        if ":" in host:
+            host = f"[{host}]"
+        port = parsed.port
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("无效实例端口")
+        authority = host if port in (None, 443 if parsed.scheme == "https" else 80) else f"{host}:{port}"
+        return f"{parsed.scheme}://{authority}{parsed.path.rstrip('/')}"
+
+    @staticmethod
+    def native_challenge(instance_url: str) -> bytes:
+        """
+        在随机挑战中绑定管理员允许的实例入口，供 App 在系统认证前验证，阻止跨实例中继。
+
+        :param instance_url: 用户当前选中的实例地址
+        :return: MPN1 协议标记、入口 SHA-256 与 32 字节随机数
+        :raises ValueError: 地址未由管理员声明
+        """
+        normalized = PassKeyHelper.normalize_native_instance_url(instance_url)
+        if normalized not in PassKeyHelper.native_instance_urls():
+            raise ValueError("实例地址尚未加入原生通行密钥允许列表")
+        return b"MPN1\0" + hashlib.sha256(normalized.encode("utf-8")).digest() + secrets.token_bytes(32)
+
+    @staticmethod
+    def native_user_handle(existing_passkeys: List[Any]) -> bytes:
+        """
+        生成按当前实例与用户共同隔离的固定 RP user handle，不直接暴露数据库 ID。
+
+        :param existing_passkeys: 当前实例当前用户已有的固定 RP 凭据
+        :return: 32 字节、不包含可读账户资料的稳定标识
+        """
+        for passkey in existing_passkeys:
+            handle = getattr(passkey, "user_handle", None)
+            if handle:
+                decoded = PassKeyHelper._base64_decode_urlsafe(handle)
+                if len(decoded) != 32:
+                    raise ValueError("无效的原生用户标识")
+                return decoded
+        # 不能从 APP_DOMAIN 推导：不同自部署实例可能同为 localhost，域名也会迁移。
+        return secrets.token_bytes(32)
+
+    @staticmethod
     def standardize_credential_id(credential_id: str) -> str:
         """
         标准化凭证ID（URL 安全的 Base64）。
@@ -253,18 +390,18 @@ class PassKeyHelper:
 
     @staticmethod
     def _get_verification_params(
-        expected_origin: Optional[str] = None,
+        expected_origin: Optional[str | List[str]] = None,
         expected_rp_id: Optional[str] = None
-    ) -> Tuple[str, str]:
+    ) -> Tuple[str | List[str], str]:
         """
         获取验证参数（origin 和 rp_id）。
 
-        :param expected_origin: 期望的源地址
+        :param expected_origin: 一个或多个服务端信任的源地址
         :param expected_rp_id: 期望的RP ID
         :return: 预期浏览器来源与依赖方标识组成的元组，缺失项从部署配置补齐
         """
-        origin = expected_origin or PassKeyHelper.get_origin()
-        rp_id = expected_rp_id or PassKeyHelper.get_rp_id()
+        origin = expected_origin if expected_origin is not None else PassKeyHelper.get_origin()
+        rp_id = expected_rp_id if expected_rp_id is not None else PassKeyHelper.get_rp_id()
         return origin, rp_id
 
     @staticmethod
@@ -272,7 +409,11 @@ class PassKeyHelper:
         user_id: int,
         username: str,
         display_name: Optional[str] = None,
-        existing_credentials: Optional[List[Dict[str, Any]]] = None
+        existing_credentials: Optional[List[Dict[str, Any]]] = None,
+        rp_id: Optional[str] = None,
+        user_handle: Optional[bytes] = None,
+        challenge: Optional[bytes] = None,
+        user_verification: Optional[str] = None,
     ) -> Tuple[str, str]:
         """
         生成注册选项。
@@ -281,21 +422,26 @@ class PassKeyHelper:
         :param username: 用户名
         :param display_name: 显示名称
         :param existing_credentials: 已存在的凭证列表
+        :param rp_id: 覆盖默认依赖方标识
+        :param user_handle: 覆盖默认用户标识，用于固定 RP 下的实例隔离
+        :param challenge: 原生实例绑定挑战；网页流程使用库生成的随机值
+        :param user_verification: 覆盖默认用户验证要求，原生流程固定 required
         :return: 发给浏览器的选项 JSON 与服务端保存的挑战值组成的元组
         """
         from webauthn import generate_registration_options, options_to_json
         from webauthn.helpers.cose import COSEAlgorithmIdentifier
         from webauthn.helpers.structs import AuthenticatorSelectionCriteria, ResidentKeyRequirement
         try:
-            user_id_bytes = str(user_id).encode('utf-8')
+            user_id_bytes = user_handle or str(user_id).encode('utf-8')
 
             exclude_credentials = PassKeyHelper._parse_credential_list(existing_credentials) \
                 if existing_credentials else None
 
-            uv_requirement = PassKeyHelper._get_user_verification_requirement()
+            uv_requirement = PassKeyHelper._get_user_verification_requirement(user_verification)
 
             options = generate_registration_options(
-                rp_id=PassKeyHelper.get_rp_id(),
+                rp_id=rp_id or PassKeyHelper.get_rp_id(),
+                challenge=challenge,
                 rp_name=PassKeyHelper.get_rp_name(),
                 user_id=user_id_bytes,
                 user_name=username,
@@ -314,9 +460,9 @@ class PassKeyHelper:
 
             options_json = options_to_json(options)
 
-            challenge = PassKeyHelper._base64_encode_urlsafe(options.challenge)
+            encoded_challenge = PassKeyHelper._base64_encode_urlsafe(options.challenge)
 
-            return options_json, challenge
+            return options_json, encoded_challenge
 
         except Exception as e:
             logger.error(f"生成注册选项失败: {e}")
@@ -326,7 +472,7 @@ class PassKeyHelper:
     def verify_registration_response(
         credential: Dict[str, Any],
         expected_challenge: str,
-        expected_origin: Optional[str] = None,
+        expected_origin: Optional[str | List[str]] = None,
         expected_rp_id: Optional[str] = None
     ) -> Tuple[str, str, int, Optional[str]]:
         """
@@ -352,7 +498,8 @@ class PassKeyHelper:
                 expected_challenge=challenge_bytes,
                 expected_rp_id=rp_id,
                 expected_origin=origin,
-                require_user_verification=get_api_runtime_config_snapshot().passkey_require_uv
+                require_user_verification=(get_api_runtime_config_snapshot().passkey_require_uv
+                                           or expected_rp_id == NATIVE_PASSKEY_RP_ID)
             )
 
             credential_id = PassKeyHelper._base64_encode_urlsafe(verification.credential_id)
@@ -370,24 +517,28 @@ class PassKeyHelper:
             return credential_id, public_key, sign_count, aaguid
 
         except InvalidRegistrationResponse as e:
-            logger.error(f"验证注册响应失败: {e}")
+            logger.error(f"验证注册响应失败: {type(e).__name__}")
             if str(e).startswith("Unexpected client data origin "):
                 raise PassKeyRegistrationOriginMismatchError() from e
             raise PassKeyRegistrationVerificationError() from e
         except Exception as e:
-            logger.error(f"验证注册响应失败: {e}")
+            logger.error(f"验证注册响应失败: {type(e).__name__}")
             raise
 
     @staticmethod
     def generate_authentication_options(
         existing_credentials: Optional[List[Dict[str, Any]]] = None,
-        user_verification: Optional[str] = None
+        user_verification: Optional[str] = None,
+        rp_id: Optional[str] = None,
+        challenge: Optional[bytes] = None,
     ) -> Tuple[str, str]:
         """
         生成认证选项。
 
         :param existing_credentials: 已存在的凭证列表（用于限制可用凭证）
         :param user_verification: 用户验证要求，如果不指定则从配置中读取
+        :param rp_id: 覆盖默认依赖方标识
+        :param challenge: 原生实例绑定挑战；网页流程使用库生成的随机值
         :return: 发给浏览器的选项 JSON 与服务端保存的挑战值组成的元组
         """
         from webauthn import generate_authentication_options, options_to_json
@@ -398,16 +549,17 @@ class PassKeyHelper:
             uv_requirement = PassKeyHelper._get_user_verification_requirement(user_verification)
 
             options = generate_authentication_options(
-                rp_id=PassKeyHelper.get_rp_id(),
+                rp_id=rp_id or PassKeyHelper.get_rp_id(),
+                challenge=challenge,
                 allow_credentials=allow_credentials,
                 user_verification=uv_requirement
             )
 
             options_json = options_to_json(options)
 
-            challenge = PassKeyHelper._base64_encode_urlsafe(options.challenge)
+            encoded_challenge = PassKeyHelper._base64_encode_urlsafe(options.challenge)
 
-            return options_json, challenge
+            return options_json, encoded_challenge
 
         except Exception as e:
             logger.error(f"生成认证选项失败: {e}")
@@ -419,7 +571,7 @@ class PassKeyHelper:
         expected_challenge: str,
         credential_public_key: str,
         credential_current_sign_count: int,
-        expected_origin: Optional[str] = None,
+        expected_origin: Optional[str | List[str]] = None,
         expected_rp_id: Optional[str] = None
     ) -> Tuple[bool, int]:
         """
@@ -449,13 +601,14 @@ class PassKeyHelper:
                 expected_origin=origin,
                 credential_public_key=public_key_bytes,
                 credential_current_sign_count=credential_current_sign_count,
-                require_user_verification=get_api_runtime_config_snapshot().passkey_require_uv
+                require_user_verification=(get_api_runtime_config_snapshot().passkey_require_uv
+                                           or expected_rp_id == NATIVE_PASSKEY_RP_ID)
             )
 
             return True, verification.new_sign_count
 
         except Exception as e:
-            logger.error(f"验证认证响应失败: {e}")
+            logger.error(f"验证认证响应失败: {type(e).__name__}")
             return False, credential_current_sign_count
 
 

@@ -33,6 +33,15 @@ class PasskeyStartData(BaseModel):
     transaction_token: str = Field(description="一次性事务令牌")
 
 
+class NativePasskeyStatusData(BaseModel):
+    """
+    指定原生平台的固定 RP 配置及本地凭据可用状态。
+    """
+
+    available: bool = Field(description="服务端是否配置了该平台的精确受信任 Origin")
+    enabled: bool = Field(description="当前实例是否已有该平台可使用的原生通行密钥")
+
+
 class PasskeyInfo(BaseModel):
     """
     当前用户绑定的 PassKey 摘要。
@@ -44,3 +53,5 @@ class PasskeyInfo(BaseModel):
     last_used_at: Optional[str] = Field(default=None, description="通行密钥最近使用时间")
     aaguid: Optional[str] = Field(default=None, description="验证器型号的全局唯一标识")
     transports: Optional[str] = Field(default=None, description="通行密钥支持的传输方式")
+    client: str = Field(default="web", description="凭据注册方式：web 或 native")
+    platform: Optional[str] = Field(default=None, description="原生凭据最初注册的平台")

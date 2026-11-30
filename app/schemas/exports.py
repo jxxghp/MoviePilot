@@ -348,6 +348,7 @@ SCHEMA_EXPORTS = {
     'NameData': ('app.schemas.common', 'NameData'),
     'NameRecognizeEventData': ('app.schemas.event', 'NameRecognizeEventData'),
     'NameValueOption': ('app.schemas.workflow', 'NameValueOption'),
+    'NativePasskeyStatusData': ('app.schemas.mfa', 'NativePasskeyStatusData'),
     'NetTestTarget': ('app.schemas.system', 'NetTestTarget'),
     'NotExistMediaInfo': ('app.schemas.mediaserver', 'NotExistMediaInfo'),
     'NoticeMessageEventData': ('app.schemas.event', 'NoticeMessageEventData'),
