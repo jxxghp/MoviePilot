@@ -4,10 +4,15 @@
 
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import textwrap
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from typing import Optional
 
 import pytest
 
@@ -19,6 +24,9 @@ BASE_CONTROL_FILES = ("entrypoint.sh", "update.sh", "browser.sh", "cert.sh")
 
 
 def _write_bundle(path: Path, label: str, *, extra_files: tuple[str, ...] = ()) -> None:
+    """
+    创建只用于启动器路由测试的最小控制脚本包，以入口输出区分代际。
+    """
     path.mkdir(parents=True)
     for name in BASE_CONTROL_FILES:
         body = "#!/bin/bash\n:\n"
@@ -232,6 +240,9 @@ def _run_launcher(
     trust_source: bool = True,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """
+    在独立配置目录运行启动器，按需信任临时脚本包以测试代际选择。
+    """
     case_env = {
         **os.environ,
         "MOVIEPILOT_SOURCE_CONTROL_DIR": str(source),
@@ -1023,6 +1034,184 @@ def test_entrypoint_delegates_restart_to_external_supervisor() -> None:
     assert "user=root" in supervisor
     assert "-name '*.sh' ! -name 'launcher.sh'" in dockerfile
     assert supervisor.count("autorestart=true") == 2
+
+
+def _wait_for_supervisor_file(process: subprocess.Popen[str], path: Path) -> None:
+    """
+    等待子进程发布时序屏障，并及时报告入口提前退出。
+
+    :param process: 必须保持存活直到收尾完成的入口进程
+    :param path: 由 supervisor 子进程创建的屏障文件
+    """
+    deadline = time.monotonic() + 10
+    while not path.exists():
+        assert process.poll() is None, f"入口提前退出：{process.returncode}，尚未生成 {path.name}"
+        assert time.monotonic() < deadline, f"等待 supervisor 屏障超时：{path.name}"
+        time.sleep(0.01)
+
+
+@contextmanager
+def _running_supervisor_entrypoint(
+    tmp_path: Path, exit_code: int
+) -> Iterator[subprocess.Popen[str]]:
+    """
+    在独立进程组执行真实入口控制循环，用文件屏障控制 supervisor 的退出。
+
+    只替换 supervisor 可执行文件、日志和更新副作用，不运行容器初始化。
+    失败时回收整组测试进程，避免被入口遗弃的子进程污染后续用例。
+
+    :param tmp_path: 本次用例独占的脚本、更新标记和屏障目录
+    :param exit_code: supervisor 在屏障放行后返回的真实退出码
+    :yields: 已启动且能接收停止信号的容器入口进程
+    """
+    supervisor = tmp_path / "supervisor.py"
+    supervisor.write_text(
+        textwrap.dedent(
+            """\
+            import itertools
+            import os
+            import signal
+            import sys
+            import time
+            from pathlib import Path
+
+            root = Path(sys.argv[1])
+            signals = itertools.count(1)
+            # 每次停止信号均发布独立屏障，退出仍由用例显式放行。
+            signal.signal(
+                signal.SIGTERM,
+                lambda *_: (root / f"signal-{next(signals)}").touch(),
+            )
+            (root / "supervisor.pid").write_text(str(os.getpid()), encoding="utf-8")
+            while not (root / "release").exists():
+                time.sleep(0.01)
+            (root / "shutdown-completed").touch()
+            sys.exit(int(sys.argv[2]))
+            """
+        ),
+        encoding="utf-8",
+    )
+    entrypoint = (ROOT / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+    marker = 'SUPERVISOR_SIGNAL_RECEIVED="false"'
+    assert entrypoint.count(marker) == 1
+    supervisor_loop = marker + entrypoint.split(marker, 1)[1]
+    supervisor_loop = supervisor_loop.replace(
+        "/usr/bin/supervisord",
+        f"{shlex.quote(sys.executable)} {shlex.quote(str(supervisor))} "
+        f"{shlex.quote(str(tmp_path))} {exit_code}",
+        1,
+    )
+    script = textwrap.dedent(
+        """\
+        # 日志替身不调用任何容器服务。
+        INFO() { :; }
+        WARN() { :; }
+        ERROR() { echo "$*" >&2; }
+        # 入口重入只留下标记，不启动另一轮容器初始化。
+        reexec_entrypoint() { touch "${SUPERVISOR_CASE_DIR}/reexec"; exit 0; }
+        # 成功安装替身只消费本次用例的 Dev 更新标记。
+        run_pending_dev_update_after_supervisor_shutdown() { rm -f "${ONE_SHOT_DEV_UPDATE_FLAG}"; }
+        """
+    ) + supervisor_loop
+    process = subprocess.Popen(
+        ["bash", "-c", script],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "SUPERVISOR_CASE_DIR": str(tmp_path),
+            "SUPERVISOR_RESTART_REQUEST_FILE": str(tmp_path / "release-update"),
+            "ONE_SHOT_DEV_UPDATE_FLAG": str(tmp_path / "dev-update"),
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        _wait_for_supervisor_file(process, tmp_path / "supervisor.pid")
+        yield process
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.communicate(timeout=10)
+
+
+@pytest.mark.parametrize("exit_code", (0, 23))
+@pytest.mark.parametrize("update", (None, "release-update", "dev-update"))
+@pytest.mark.parametrize(
+    "signals",
+    ((signal.SIGTERM,), (signal.SIGINT,), (signal.SIGTERM, signal.SIGINT, signal.SIGTERM)),
+    ids=("term", "int", "repeated"),
+)
+def test_entrypoint_waits_for_supervisor_shutdown(
+    tmp_path: Path, signals: tuple[int, ...], update: Optional[str], exit_code: int
+) -> None:
+    """
+    停止信号不能跳过 supervisor 收尾、篡改退出码或消费待更新标记。
+    """
+    if update:
+        (tmp_path / update).touch()
+    with _running_supervisor_entrypoint(tmp_path, exit_code) as process:
+        for index, stop_signal in enumerate(signals, start=1):
+            process.send_signal(stop_signal)
+            _wait_for_supervisor_file(process, tmp_path / f"signal-{index}")
+            with pytest.raises(subprocess.TimeoutExpired):
+                process.wait(timeout=0.1)
+            assert not (tmp_path / "shutdown-completed").exists()
+
+        (tmp_path / "release").touch()
+        _, stderr = process.communicate(timeout=10)
+
+        assert process.returncode == exit_code, stderr
+        assert (tmp_path / "shutdown-completed").exists()
+        assert not (tmp_path / "reexec").exists()
+        if update:
+            assert (tmp_path / update).exists()
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "update", "reexec"),
+    (
+        (0, None, False),
+        (23, None, False),
+        (143, None, False),
+        (0, "release-update", True),
+        (0, "dev-update", True),
+        (23, "release-update", False),
+        (23, "dev-update", False),
+    ),
+)
+def test_entrypoint_preserves_supervisor_exit_and_update_restart(
+    tmp_path: Path, exit_code: int, update: Optional[str], reexec: bool
+) -> None:
+    """
+    supervisor 自行退出后保留真实状态，且只有成功更新才消费标记并重入。
+    """
+    if update:
+        (tmp_path / update).touch()
+    with _running_supervisor_entrypoint(tmp_path, exit_code) as process:
+        (tmp_path / "release").touch()
+        _, stderr = process.communicate(timeout=10)
+
+        assert process.returncode == exit_code, stderr
+        assert (tmp_path / "shutdown-completed").exists()
+        assert (tmp_path / "reexec").exists() == reexec
+        if update:
+            assert (tmp_path / update).exists() != reexec
+
+
+def test_entrypoint_exits_when_supervisor_is_killed(tmp_path: Path) -> None:
+    """
+    supervisor 被强制终止后，入口仍须退出而不能无限重试 wait。
+    """
+    with _running_supervisor_entrypoint(tmp_path, 0) as process:
+        supervisor_pid = int((tmp_path / "supervisor.pid").read_text(encoding="utf-8"))
+        os.kill(supervisor_pid, signal.SIGKILL)
+        _, stderr = process.communicate(timeout=10)
+
+        assert process.returncode == 128 + signal.SIGKILL, stderr
+        assert not (tmp_path / "shutdown-completed").exists()
+        assert not (tmp_path / "reexec").exists()
 
 
 def test_release_update_worker_applies_before_supervisor_shutdown() -> None:
