@@ -1021,6 +1021,26 @@
       "group": "cache",
       "source_file": "app/runtime/config.py"
     },
+    "PASSKEY_NATIVE_ANDROID_ORIGIN": {
+      "description": "原生 Passkey Android 客户端允许的 android:apk-key-hash Origin；逗号分隔用于签名身份轮换",
+      "group": "security",
+      "source_file": "app/runtime/config.py"
+    },
+    "PASSKEY_NATIVE_HARMONY_ORIGIN": {
+      "description": "原生 Passkey HarmonyOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换",
+      "group": "security",
+      "source_file": "app/runtime/config.py"
+    },
+    "PASSKEY_NATIVE_INSTANCE_URLS": {
+      "description": "原生 Passkey 允许的实例入口，逗号分隔；APP_DOMAIN 自动加入，额外填写内网地址或反代子路径",
+      "group": "security",
+      "source_file": "app/runtime/config.py"
+    },
+    "PASSKEY_NATIVE_IOS_ORIGIN": {
+      "description": "原生 Passkey iOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换",
+      "group": "security",
+      "source_file": "app/runtime/config.py"
+    },
     "PASSKEY_REQUIRE_UV": {
       "description": "PassKey 是否强制用户验证（生物识别等）",
       "group": "security",

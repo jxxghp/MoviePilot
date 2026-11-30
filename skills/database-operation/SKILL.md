@@ -250,7 +250,7 @@ and pass the flag only for an explicitly authorized repair.
 - Purpose: Stores WebAuthn/PassKey credentials, public keys, signature counters, and activation state.
 - Useful queries: Authorized authentication diagnostics such as ownership, activation, and last use.
 - Write boundary: Security-sensitive; manage it only through the PassKey API and never disclose credential material.
-- Columns: `id`, `user_id`, `credential_id`, `public_key`, `sign_count`, `name`, `aaguid`, `created_at`, `last_used_at`, `is_active`, `transports`
+- Columns: `id`, `user_id`, `credential_id`, `public_key`, `sign_count`, `name`, `aaguid`, `created_at`, `last_used_at`, `is_active`, `transports`, `rp_id`, `platform`, `user_handle`
 
 ### `plugindata`
 - Purpose: Stores plugin-owned JSON values isolated by plugin_id and key.
