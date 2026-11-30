@@ -343,98 +343,27 @@ class MusicArtistNameNormalizer:
         if is_collective_music_artist(name):
             self._resolved[key] = None
             return None
+        records, record, ambiguous = self._cached_artist_records(name, artist_id)
+        if ambiguous:
+            self._debug(f"艺名存在多个 MusicBrainz 身份，保留原名：{name}")
+            self._resolved[key] = None
+            return None
+        if record and not artist_id:
+            records = self._artist_records_for_cached_match(record, records)
 
-        records: list[MusicArtistAliasRecord] = []
-        record: MusicArtistAliasRecord | None = None
-        if artist_id:
-            try:
-                records = self._repository.find_by_artist_id(artist_id) if self._repository else []
-            except Exception as error:
-                self._debug(f"读取艺人规范名缓存失败，继续查询 MusicBrainz：{error}")
-                records = []
-            if records:
-                record = next((item for item in records if item.display_name), records[0])
-        else:
-            try:
-                records = self._repository.find_by_alias_key(music_artist_alias_key(name)) if self._repository else []
-            except Exception as error:
-                self._debug(f"读取艺人规范名缓存失败，继续查询 MusicBrainz：{error}")
-                records = []
-            artist_ids = {item.musicbrainz_artist_id for item in records}
-            if len(artist_ids) == 1:
-                record = next((item for item in records if item.display_name), records[0])
-            elif len(artist_ids) > 1:
-                self._debug(f"艺名存在多个 MusicBrainz 身份，保留原名：{name}")
-                self._resolved[key] = None
-                return None
-
-        if record and not artist_id and self._repository:
-            try:
-                records = self._repository.find_by_artist_id(record.musicbrainz_artist_id) or records
-            except Exception as error:
-                self._debug(f"读取艺人别名详情失败，继续使用已命中映射：{error}")
-
-        artist: MusicArtistInfo | None = None
-        resolved_artist_id = record.musicbrainz_artist_id if record else None
+        resolved_artist_id: str | None
         if record:
             canonical = record.canonical_name
-            alias_details = [
-                MusicArtistAliasInfo(
-                    name=item.alias_name,
-                    locale=item.alias_locale,
-                    alias_type=item.alias_type,
-                    primary=item.alias_primary,
-                )
-                for item in records
-            ]
+            resolved_artist_id = record.musicbrainz_artist_id
+            alias_details = self._alias_details_from_records(records)
         else:
-            remaining = self._lookup_deadline - monotonic()
-            if self._lookup_count >= self._max_lookups or remaining <= 0:
-                self._debug(f"MusicBrainz 艺人查询预算已用完，保留原名：{name}")
-                self._resolved[key] = None
+            artist = self._lookup_musicbrainz_artist(name, artist_id, report_unresolved, key)
+            if not artist:
                 return None
-            self._lookup_count += 1
-            try:
-                with capture_music_recognition(seconds=remaining, request_limit=5):
-                    if artist_id:
-                        artist = self._lookup_artist(artist_id)
-                        if artist and artist.media_id != artist_id:
-                            artist = None
-                    else:
-                        exact = [
-                            candidate
-                            for candidate in self._search_artists(name)
-                            if music_artist_alias_key(name)
-                            in {music_artist_alias_key(item) for item in [candidate.name or "", *candidate.aliases]}
-                            and candidate.media_id
-                        ]
-                        unique_ids = {candidate.media_id for candidate in exact}
-                        artist = exact[0] if len(unique_ids) == 1 else None
-                        if artist and not _has_musicbrainz_alias_metadata(artist):
-                            try:
-                                detail = self._lookup_artist(artist.media_id or "")
-                            except Exception as error:
-                                self._debug(f"读取艺人别名失败，沿用已确认的 MusicBrainz 规范名：{error}")
-                                detail = None
-                            if detail and detail.media_id == artist.media_id:
-                                artist = detail
-            except Exception as error:
-                self._debug(f"MusicBrainz 艺人查询失败，保留原名：{name}，{error}")
-                self._resolved[key] = None
-                return None
-            canonical = artist.name if artist and artist.name else ""
-            resolved_artist_id = artist.media_id if artist else None
-            alias_details = _musicbrainz_aliases(artist) if artist else []
-            if artist and canonical and artist.media_id and self._repository:
-                try:
-                    self._repository.save_artist(
-                        artist.media_id,
-                        canonical,
-                        unique_music_texts([*artist.aliases, name]),
-                        aliases=alias_details,
-                    )
-                except Exception as error:
-                    self._debug(f"持久化艺人规范名失败，仍使用本次查询结果：{error}")
+            canonical = artist.name or ""
+            resolved_artist_id = artist.media_id
+            alias_details = _musicbrainz_aliases(artist)
+            self._persist_artist(artist, canonical, name, alias_details)
 
         if not canonical:
             if report_unresolved:
@@ -442,15 +371,7 @@ class MusicArtistNameNormalizer:
             self._resolved[key] = None
             self._resolved_ids[key] = None
             return None
-        manual_names = {item.display_name for item in records if item.display_name}
-        if len(manual_names) > 1:
-            self._debug(f"艺人存在多个人工显示名，保留 MusicBrainz 规范名：{canonical}")
-        manual_name = next(iter(manual_names)) if len(manual_names) == 1 else None
-        display_name = manual_name or _music_artist_display_name(
-            canonical,
-            alias_details,
-            self._name_fallback,
-        )
+        display_name = self._select_display_name(canonical, alias_details, records)
         self._resolved[key] = display_name
         self._resolved_ids[key] = resolved_artist_id or artist_id
         if artist_id:
@@ -458,6 +379,158 @@ class MusicArtistNameNormalizer:
             self._resolved[name_key] = display_name
             self._resolved_ids[name_key] = resolved_artist_id or artist_id
         return display_name
+
+    def _cached_artist_records(
+        self,
+        name: str,
+        artist_id: str | None,
+    ) -> tuple[list[MusicArtistAliasRecord], MusicArtistAliasRecord | None, bool]:
+        """
+        读取缓存中的艺人记录，并识别来源署名的同名身份歧义。
+        """
+        if not self._repository:
+            return [], None, False
+        try:
+            records = (
+                self._repository.find_by_artist_id(artist_id)
+                if artist_id
+                else self._repository.find_by_alias_key(music_artist_alias_key(name))
+            )
+        except Exception as error:
+            self._debug(f"读取艺人规范名缓存失败，继续查询 MusicBrainz：{error}")
+            return [], None, False
+        if artist_id:
+            record = next((item for item in records if item.display_name), records[0]) if records else None
+            return records, record, False
+        artist_ids = {item.musicbrainz_artist_id for item in records}
+        if len(artist_ids) > 1:
+            return records, None, True
+        record = next((item for item in records if item.display_name), records[0]) if records else None
+        return records, record, False
+
+    def _artist_records_for_cached_match(
+        self,
+        record: MusicArtistAliasRecord,
+        records: list[MusicArtistAliasRecord],
+    ) -> list[MusicArtistAliasRecord]:
+        """
+        为别名命中补读该艺人的别名属性，仓储读取失败时沿用原命中。
+        """
+        if not self._repository:
+            return records
+        try:
+            return self._repository.find_by_artist_id(record.musicbrainz_artist_id) or records
+        except Exception as error:
+            self._debug(f"读取艺人别名详情失败，继续使用已命中映射：{error}")
+            return records
+
+    @staticmethod
+    def _alias_details_from_records(records: Sequence[MusicArtistAliasRecord]) -> list[MusicArtistAliasInfo]:
+        """
+        把仓储记录转换为显示名排序使用的 MusicBrainz 别名属性。
+        """
+        return [
+            MusicArtistAliasInfo(
+                name=item.alias_name,
+                locale=item.alias_locale,
+                alias_type=item.alias_type,
+                primary=item.alias_primary,
+            )
+            for item in records
+        ]
+
+    def _lookup_musicbrainz_artist(
+        self,
+        name: str,
+        artist_id: str | None,
+        report_unresolved: bool,
+        cache_key: str,
+    ) -> MusicArtistInfo | None:
+        """
+        按批次预算查询精确艺人，并在需要时补取别名元数据。
+        """
+        remaining = self._lookup_deadline - monotonic()
+        if self._lookup_count >= self._max_lookups or remaining <= 0:
+            self._debug(f"MusicBrainz 艺人查询预算已用完，保留原名：{name}")
+            self._resolved[cache_key] = None
+            return None
+        self._lookup_count += 1
+        try:
+            with capture_music_recognition(seconds=remaining, request_limit=5):
+                artist = self._find_musicbrainz_artist(name, artist_id)
+        except Exception as error:
+            self._debug(f"MusicBrainz 艺人查询失败，保留原名：{name}，{error}")
+            self._resolved[cache_key] = None
+            return None
+        if not artist and report_unresolved:
+            self._debug(f"未找到唯一 MusicBrainz 艺人，保留原名：{name}")
+        if not artist:
+            self._resolved[cache_key] = None
+        return artist
+
+    def _find_musicbrainz_artist(self, name: str, artist_id: str | None) -> MusicArtistInfo | None:
+        """
+        执行 ID 查询或唯一精确别名查询，并补取别名属性。
+        """
+        if artist_id:
+            artist = self._lookup_artist(artist_id)
+            return artist if artist and artist.media_id == artist_id else None
+        exact = [
+            candidate
+            for candidate in self._search_artists(name)
+            if music_artist_alias_key(name)
+            in {music_artist_alias_key(item) for item in [candidate.name or "", *candidate.aliases]}
+            and candidate.media_id
+        ]
+        if len({candidate.media_id for candidate in exact}) != 1:
+            return None
+        artist = exact[0]
+        if not _has_musicbrainz_alias_metadata(artist):
+            try:
+                detail = self._lookup_artist(artist.media_id or "")
+            except Exception as error:
+                self._debug(f"读取艺人别名失败，沿用已确认的 MusicBrainz 规范名：{error}")
+                detail = None
+            if detail and detail.media_id == artist.media_id:
+                artist = detail
+        return artist
+
+    def _persist_artist(
+        self,
+        artist: MusicArtistInfo,
+        canonical: str,
+        source_name: str,
+        aliases: Sequence[MusicArtistAliasInfo],
+    ) -> None:
+        """
+        将本次确认的 MusicBrainz 身份和可排序别名写入仓储。
+        """
+        if not self._repository or not canonical or not artist.media_id:
+            return
+        try:
+            self._repository.save_artist(
+                artist.media_id,
+                canonical,
+                unique_music_texts([*artist.aliases, source_name]),
+                aliases=aliases,
+            )
+        except Exception as error:
+            self._debug(f"持久化艺人规范名失败，仍使用本次查询结果：{error}")
+
+    def _select_display_name(
+        self,
+        canonical: str,
+        aliases: Sequence[MusicArtistAliasInfo],
+        records: Sequence[MusicArtistAliasRecord],
+    ) -> str:
+        """
+        优先采用一致的人工显示名，否则按配置选择规范名或可读别名。
+        """
+        manual_names = {item.display_name for item in records if item.display_name}
+        if len(manual_names) > 1:
+            self._debug(f"艺人存在多个人工显示名，保留 MusicBrainz 规范名：{canonical}")
+        manual_name = next(iter(manual_names)) if len(manual_names) == 1 else None
+        return manual_name or _music_artist_display_name(canonical, aliases, self._name_fallback)
 
     def _resolve_compound_alias(self, name: str) -> str | None:
         """

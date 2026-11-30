@@ -2,11 +2,12 @@
 音乐来源、目录搜索与详情路由 owner。
 """
 
+from __future__ import annotations
+
 from copy import deepcopy
-from typing import Any, Iterable, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Iterable, Optional, Union, cast
 
 from app.application.configuration import get_chain_runtime_config_snapshot
-from app.application.music.artistnames import MusicArtistNameNormalizer
 from app.application.music.catalog import MusicCatalogService
 from app.chain.douban import DoubanChain
 from app.chain.media.contract import _MediaOwnerBase, _MusicMetadataT
@@ -28,6 +29,9 @@ from app.schemas.types import (
     MediaType,
     MusicEntityType,
 )
+
+if TYPE_CHECKING:
+    from app.application.music.artistnames import MusicArtistNameNormalizer
 
 
 class MediaCatalogOwner(_MediaOwnerBase):
@@ -127,6 +131,8 @@ class MediaCatalogOwner(_MediaOwnerBase):
         repository = getattr(self, "music_artist_alias_repository", None)
         if not repository:
             return None
+        from app.application.music.artistnames import MusicArtistNameNormalizer
+
         chain = MusicBrainzChain()
         return MusicArtistNameNormalizer(
             repository=repository,
