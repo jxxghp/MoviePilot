@@ -16,7 +16,7 @@ from fastapi import HTTPException, Request, Response
 
 from app.api.endpoints import mfa as endpoint
 from app.application.security import passkey as policy
-from app.application.security.passkey import NATIVE_PASSKEY_RP_ID, PassKeyHelper, PasskeyChallengeStore
+from app.application.security.passkey import NATIVE_PASSKEY_RP_ID, PasskeyChallengeStore, PassKeyHelper
 from app.runtime.cache import TTLCache
 
 INSTANCE = "https://instance.example/moviepilot"
