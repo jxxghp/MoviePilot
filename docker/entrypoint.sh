@@ -568,6 +568,7 @@ fi
 export MOVIEPILOT_SUPERVISOR_PASSWORD
 SUPERVISOR_SIGNAL_RECEIVED="false"
 SUPERVISOR_PID=""
+# 将容器停止请求转发给 supervisor，由它按既有停机预算收尾子进程。
 function forward_supervisor_signal() {
     SUPERVISOR_SIGNAL_RECEIVED="true"
     if [ -n "${SUPERVISOR_PID}" ]; then
@@ -579,6 +580,11 @@ while true; do
     INFO "→ 启动容器进程 supervisor..."
     /usr/bin/supervisord -n -c /etc/supervisor/supervisord.conf &
     SUPERVISOR_PID=$!
+    # trap 会中断 wait，但 supervisor 仍可能正在停止后端和执行插件备份。
+    while kill -0 "${SUPERVISOR_PID}" 2>/dev/null; do
+        wait "${SUPERVISOR_PID}"
+    done
+    # 再次 wait 读取已退出子进程的真实状态，避免把信号中断码当成退出码。
     wait "${SUPERVISOR_PID}"
     supervisor_exit_code=$?
     SUPERVISOR_PID=""
