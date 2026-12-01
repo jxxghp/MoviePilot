@@ -6,11 +6,22 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import create_engine, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.application.messaging.delivery import merge_notification_progress
-from app.application.outbox import DOWNLOAD_NOTIFICATION_TOPIC, OutboxIntent, OutboxLeaseLostError
-from app.db.adapters.outbox import SqlAlchemyOutboxDispatchStore, SqlAlchemyOutboxStager
+from app.application.outbox import (
+    DOWNLOAD_NOTIFICATION_TOPIC,
+    OutboxDispatcher,
+    OutboxIntent,
+    OutboxLeaseLostError,
+    OutboxRetryDelay,
+)
+from app.db.adapters.outbox import (
+    SqlAlchemyAsyncOutboxDispatchStore,
+    SqlAlchemyOutboxDispatchStore,
+    SqlAlchemyOutboxStager,
+)
 from app.db.models.outbox import OutboxMessage
 from app.schemas.delivery import DeliveryResult
 from app.schemas.types import NotificationChannel
@@ -58,6 +69,51 @@ def test_notification_progress_is_fenced_by_claim_and_preserves_confirmed_part(t
         }
     engine.dispose()
 
+
+
+@pytest.mark.asyncio
+async def test_async_notification_claim_returns_none_for_missing_intent(tmp_path) -> None:
+    """
+    旧业务事务未暂存意图时，异步通知入口没有可认领的工作。
+    """
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'async-notification.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(OutboxMessage.__table__.create)
+        store = SqlAlchemyAsyncOutboxDispatchStore(async_sessionmaker(engine))
+        now = datetime(2026, 8, 24, tzinfo=timezone.utc)
+        assert await store.claim_by_event_key("missing", now, now + timedelta(seconds=10)) is None
+    finally:
+        await engine.dispose()
+
+
+def test_notification_retry_respects_provider_delay(tmp_path) -> None:
+    """
+    提供方请求延期时，持久化重试时间不得提前到常规退避窗口。
+    """
+    engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'retry-notification.db'}")
+    try:
+        OutboxMessage.__table__.create(engine)
+        factory = sessionmaker(engine)
+        now = datetime(2026, 8, 24, tzinfo=timezone.utc)
+        with factory.begin() as session:
+            SqlAlchemyOutboxStager(session).stage(
+                OutboxIntent(event_key="retry", topic=DOWNLOAD_NOTIFICATION_TOPIC, payload={}), now,
+            )
+        store = SqlAlchemyOutboxDispatchStore(factory)
+
+        def deliver(_message) -> None:
+            """
+            模拟提供方要求推迟重试。
+            """
+            raise OutboxRetryDelay("retry later", 90)
+
+        dispatcher = OutboxDispatcher(store, {DOWNLOAD_NOTIFICATION_TOPIC: deliver}, clock=lambda: now)
+        assert dispatcher.dispatch_one()
+        assert store.claim_by_event_key("retry", now + timedelta(seconds=89), now + timedelta(seconds=100)) is None
+        assert store.claim_by_event_key("retry", now + timedelta(seconds=90), now + timedelta(seconds=100)) is not None
+    finally:
+        engine.dispose()
 
 
 def test_notification_progress_migration_preserves_legacy_intent_and_guards_downgrade(tmp_path) -> None:
