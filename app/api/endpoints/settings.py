@@ -14,6 +14,7 @@ from app.application.configuration import (
     get_configured_system_config,
     get_runtime_settings,
 )
+from app.application.messaging.channel.settings import ChannelSettingsConflict, ChannelSettingsService
 from app.application.settings.service import (
     SystemSettingConflictError,
     SystemSettingsService,
@@ -21,7 +22,9 @@ from app.application.settings.service import (
 from app.schemas.common import JsonObject as _SchemaJsonObject
 from app.schemas.common import ValueData as _SchemaValueData
 from app.schemas.response import Response as _SchemaResponse
+from app.schemas.system import NotificationConf
 from app.schemas.system import SystemSettingsUpdateRequest as _SchemaSystemSettingsUpdateRequest
+from app.schemas.types import SystemConfigKey
 from app.startup.composition.context import HostRuntime
 
 router = ResponseAPIRouter()
@@ -51,6 +54,11 @@ async def get_setting(
     """
     查询系统设置（仅管理员）。
     """
+    if key == SystemConfigKey.ChannelSettings.value:
+        raise HTTPException(status_code=404, detail="配置项不存在")
+    if key == SystemConfigKey.Notifications.value:
+        config = get_configured_system_config()
+        return _SchemaResponse(success=True, data={"value": ChannelSettingsService(config).read_legacy(editable=True)})
     runtime_settings = get_runtime_settings()
     if runtime_settings.contains(key):
         value = runtime_settings.get(key)
@@ -73,8 +81,26 @@ async def set_setting(
     """
     更新系统设置（仅管理员）。
     """
+    if key == SystemConfigKey.Notifications.value:
+        return await _save_app_notifications(value)
     result = await runtime.system.update_setting(key, value)
     return _SchemaResponse(success=result.success, message=result.message or "")
+
+async def _save_app_notifications(value: object) -> _SchemaResponse[None]:
+    """
+    保存旧 App 提交的通知渠道表单，同步同一份渠道资源。
+    """
+    if not isinstance(value, list):
+        return _SchemaResponse(success=False, message="通知配置必须为列表")
+    try:
+        configs = [NotificationConf.model_validate(item) for item in value]
+        await ChannelSettingsService(get_configured_system_config()).replace_legacy(configs, app_editor=True)
+    except ChannelSettingsConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except ValueError:
+        return _SchemaResponse(success=False, message="通知配置保存失败，请核对名称、类型和稳定 ID")
+    return _SchemaResponse(success=True)
+
 
 
 @router.get(

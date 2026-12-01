@@ -97,9 +97,36 @@ def test_message_parser_routes_reply_to_origin(
         message = module.message_parser("vocechat-test", body, {}, {})
 
     assert message is not None
-    assert message.userid == expected_userid
+    assert message.userid == "UID#7"
+    assert message.chat_id == expected_userid
     assert message.text == content
-    assert vocechat.send_msg(title="搜索结果", userid=message.userid) is True
+    assert vocechat.send_msg(title="搜索结果", userid=message.chat_id) is True
     assert client.post_res.call_args.args[0] == (
         f"https://voce.example.com/api/bot/{endpoint}"
     )
+
+
+def test_group_rule_proof_requires_configured_callback_token():
+    """
+    VoceChat 群事件只有提供正确口令后才进入规则处理，并保留个人身份和群 ID。
+    """
+    from app.schemas.channel import InteractionPolicy
+    from app.schemas.system import NotificationConf
+
+    module = VoceChatModule()
+    policy = InteractionPolicy(connection_id="voce", identity_namespace="voce", enabled=True, revision=3)
+    config = NotificationConf(
+        id="voce", name="voce", type="vocechat", interaction_policy=policy,
+        config={"VOCECHAT_INBOUND_TOKEN": "fixture-token"},
+    )
+    body = json.dumps({
+        "mid": 23, "from_uid": 7, "target": {"gid": 2},
+        "detail": {"type": "normal", "content_type": "text/plain", "content": "搜索"},
+    })
+    with patch.object(module, "get_config", return_value=config), patch.object(module, "get_instance"):
+        assert module.message_parser("voce", body, {}, {"channel_token": "incorrect"}) is None
+        incoming = module.message_parser("voce", body, {}, {"channel_token": "fixture-token"})
+        assert module.message_parser("voce", "invalid-json", {}, {"channel_token": "fixture-token"}) is None
+    assert incoming is not None and incoming.message_id == 23
+    proof = incoming._admission_proof
+    assert (proof.connection_id, proof.revision, proof.sender, proof.conversation) == ("voce", 3, "UID#7", "2")
