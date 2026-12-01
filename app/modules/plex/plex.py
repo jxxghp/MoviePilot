@@ -4,6 +4,7 @@ Plex 客户端，负责媒体库同步、媒体身份查询、播放链接及 We
 
 import hashlib
 import json
+import threading
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -334,17 +335,68 @@ class Plex:
     _image_cache: Callable[
         [Callable[..., Optional[List[str]]]], Callable[..., Optional[List[str]]]
     ] = cached(maxsize=32, ttl=86400)
+    _image_client_ctx = threading.local()
 
-    def __get_library_images(self, library_key: str, mtype: int) -> Optional[List[str]]:
+    def _resolve_query_client(
+        self,
+        *,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+    ) -> Tuple[Optional[Any], str]:
+        """
+        选择用户范围读取使用的 Plex SDK 客户端与令牌。
+
+        显式传入绑定令牌时严格建立独立客户端，鉴权或连接失败不得回退共享实例客户端；
+        未绑定时尝试按用户名匹配 Plex Home 托管用户，匹配不到回退实例默认客户端。
+
+        :param username: 可选当前 MoviePilot 用户名
+        :param user_token: 可选当前用户绑定的个人 `X-Plex-Token`
+        :return: ``(SDK 客户端, 生效令牌)``；无法连接时为 ``(None, "")``
+        """
+        if user_token:
+            clean_token = user_token.strip()
+            if not clean_token or not self._host:
+                return None, ""
+            client = self._browse_client(clean_token)
+            return (client, clean_token) if client is not None else (None, "")
+        if not self._plex:
+            return None, ""
+        if username:
+            token, _ = self._resolve_user_token(username=username)
+            if token and token != self._token:
+                client = self._browse_client(token)
+                return (client, token) if client is not None else (None, "")
+        return self._plex, self._token or ""
+
+    def __get_library_images(
+        self,
+        library_key: str,
+        mtype: int,
+        *,
+        client: Optional[Any] = None,
+        token: Optional[str] = None,
+    ) -> Optional[List[str]]:
         """
         按服务地址与令牌摘要隔离媒体库封面缓存。
 
         :param library_key: Plex 媒体库标识
         :param mtype: Plex 搜索类型值
+        :param client: 可选目标用户对应的 Plex 客户端，省略时使用默认实例客户端
+        :param token: 与客户端对应的访问令牌，省略时使用默认实例令牌
         :return: 当前服务器凭据对应的媒体库封面
         """
-        identity = hashlib.sha256(f"{self._host}\0{self._token}".encode()).hexdigest()
-        return self.__get_cached_library_images(library_key, mtype, identity)
+        effective_client = client if client is not None else self._plex
+        effective_token = token if token is not None else (self._token or "")
+        identity = hashlib.sha256(f"{self._host}\0{effective_token}".encode()).hexdigest()
+        prev_client = getattr(self._image_client_ctx, "client", None)
+        prev_token = getattr(self._image_client_ctx, "token", None)
+        self._image_client_ctx.client = effective_client
+        self._image_client_ctx.token = effective_token
+        try:
+            return self.__get_cached_library_images(library_key, mtype, identity)
+        finally:
+            self._image_client_ctx.client = prev_client
+            self._image_client_ctx.token = prev_token
 
     @_image_cache
     def __get_cached_library_images(
@@ -358,9 +410,17 @@ class Plex:
         :param library_key: Plex 媒体库标识
         :param mtype: Plex 搜索类型值：1 为电影，2 为剧集，8 为音乐
         :param server_identity: 服务地址与令牌摘要，只用于隔离缓存，不保存原始凭据
-        :return: 带服务令牌的本地图片 URL 列表；SDK 未连接时返回 None
+        :return: 带生效令牌的本地图片 URL 列表；SDK 未连接时返回 None
         """
-        if not self._plex:
+        _ = server_identity
+        client: Any = self._plex
+        ctx_client = getattr(self._image_client_ctx, "client", None)
+        if ctx_client is not None:
+            client = ctx_client
+        token = getattr(self._image_client_ctx, "token", None)
+        if token is None:
+            token = self._token or ""
+        if not client or not self._host:
             return None
         # 返回结果
         poster_urls: dict[str, None] = {}
@@ -370,10 +430,10 @@ class Plex:
         total_size = 4
         # 如果总数不足,接续获取下一页
         while len(poster_urls) < total_size:
-            items = self._plex.fetchItems(f"/hubs/home/recentlyAdded?type={mtype}&sectionID={library_key}",
-                                          container_start=container_start,
-                                          container_size=8,
-                                          maxresults=8)
+            items = client.fetchItems(f"/hubs/home/recentlyAdded?type={mtype}&sectionID={library_key}",
+                                      container_start=container_start,
+                                      container_size=8,
+                                      maxresults=8)
             for item in items:
                 if item.type == "episode":
                     # 如果是剧集的单集,则去找上级的图片
@@ -388,29 +448,50 @@ class Plex:
             if len(items) < total_size:
                 break
             container_start += total_size
-        return [f"{self._host.rstrip('/') + url}?X-Plex-Token={self._token}" for url in
+        return [f"{self._host.rstrip('/') + url}?X-Plex-Token={token}" for url in
                 list(poster_urls.keys())[:total_size]]
 
     def get_librarys(
-        self, hidden: Optional[bool] = False, *, query: Optional[MediaServerQueryOptions] = None
+        self,
+        hidden: Optional[bool] = False,
+        *,
+        query: Optional[MediaServerQueryOptions] = None,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        _client: Optional[Any] = None,
+        _token: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerLibrary]]:
         """
         刷新媒体库目录，并转换支持的电影、剧集和音乐库。
 
         :param hidden: 是否隐藏未选入同步范围的库；默认返回全部支持的媒体库
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :param username: 可选当前 MoviePilot 用户名，用于解析托管用户令牌
+        :param user_token: 可选当前用户绑定的个人令牌，显式指定时禁止回退默认实例客户端
+        :param _client: 可选复用的已连接 Plex 客户端
+        :param _token: 与复用客户端配套的访问令牌
         :return: 统一媒体库列表；SDK 未连接或读取库目录失败时返回 None
         """
-        if not self._plex:
+        client: Any = self._plex
+        effective_token = self._token or ""
+        if _client is not None:
+            client, effective_token = _client, _token or ""
+        elif user_token or username:
+            client, effective_token = self._resolve_query_client(username=username, user_token=user_token)
+        if not client:
             return None
+        is_default_client = client is self._plex
         try:
-            self._libraries = self._plex.library.sections()
+            sections = client.library.sections()
         except Exception as err:
             logger.error(f"获取媒体服务器所有媒体库列表出错：{str(err)}")
             return None
+        if is_default_client:
+            self._libraries = sections
         options = query or MediaServerQueryOptions()
+        machine_id = getattr(client, "machineIdentifier", None) or getattr(self._plex, "machineIdentifier", None)
         libraries = []
-        for library in self._libraries:
+        for library in sections:
             if (
                 hidden
                 and self._sync_libraries
@@ -420,32 +501,43 @@ class Plex:
                 continue
             if library.type == "movie":
                 library_type = MediaType.MOVIE.value
-                image_list = (
-                    self.__get_library_images(library.key, 1) if options.includes(MediaServerField.IMAGES) else None
-                )
+                mtype = 1
             elif library.type == "show":
                 library_type = MediaType.TV.value
-                image_list = (
-                    self.__get_library_images(library.key, 2) if options.includes(MediaServerField.IMAGES) else None
-                )
+                mtype = 2
             elif library.type in ("artist", "music"):
                 library_type = MediaType.MUSIC.value
-                image_list = (
-                    self.__get_library_images(library.key, 8) if options.includes(MediaServerField.IMAGES) else None
-                )
+                mtype = 8
             else:
                 continue
+            image_list = (
+                self.__get_library_images(
+                    library.key,
+                    mtype,
+                    **({} if is_default_client else {"client": client, "token": effective_token}),
+                )
+                if options.includes(MediaServerField.IMAGES)
+                else None
+            )
+            item_count = (
+                self.get_items_count(
+                    library.key,
+                    **({} if is_default_client else {"client": client}),
+                )
+                if options.includes(MediaServerField.COUNTS)
+                else None
+            )
             libraries.append(
                 _SchemaMediaServerLibrary(
                     id=library.key,
                     name=library.title,
                     path=library.locations if options.includes(MediaServerField.PATH) else None,
                     type=library_type,
-                    item_count=self.get_items_count(library.key) if options.includes(MediaServerField.COUNTS) else None,
+                    item_count=item_count,
                     image_list=image_list,
                     link=(
-                        f"{self._playhost or self._host}web/index.html#!/media/{self._plex.machineIdentifier}"
-                        f"/com.plexapp.plugins.library?source={library.key}&X-Plex-Token={self._token}"
+                        f"{self._playhost or self._host}web/index.html#!/media/{machine_id}"
+                        f"/com.plexapp.plugins.library?source={library.key}&X-Plex-Token={effective_token}"
                     )
                     if options.includes(MediaServerField.LINK)
                     else None,
@@ -1467,17 +1559,21 @@ class Plex:
 
         return user_state
 
-    def get_items_count(self, parent: Union[str, int]) -> Optional[int]:
+    def get_items_count(
+        self, parent: Union[str, int], *, client: Optional[Any] = None
+    ) -> Optional[int]:
         """
         获取指定媒体库可同步的媒体条目总数。
 
         :param parent: 媒体库ID
+        :param client: 可选目标用户对应的 Plex 客户端，省略时使用实例默认客户端
         :return: 媒体条目总数，查询失败时返回None
         """
-        if not parent or not self._plex:
+        target = client if client is not None else self._plex
+        if not parent or not target:
             return None
         try:
-            section = self._plex.library.sectionByID(int(parent))
+            section = target.library.sectionByID(int(parent))
             return int(section.totalSize) if section else None
         except Exception as err:
             logger.error(f"查询媒体库 {parent} 的媒体总数出错：{str(err)}")
@@ -1746,7 +1842,12 @@ class Plex:
             return None
 
     def get_resume(
-        self, num: Optional[int] = 12, *, query: Optional[MediaServerQueryOptions] = None
+        self,
+        num: Optional[int] = 12,
+        *,
+        query: Optional[MediaServerQueryOptions] = None,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerPlayItem]]:
         """
         获取同步范围内可以继续观看的媒体。
@@ -1755,27 +1856,39 @@ class Plex:
 
         :param num: 最多返回条目数量，默认 12
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :param username: 可选当前 MoviePilot 用户名，用于解析托管用户令牌
+        :param user_token: 可选当前用户绑定的个人令牌，显式指定时禁止回退默认实例客户端
         :return: 包含观看进度百分比的媒体列表；未连接或无法读取媒体库范围时返回 None，SDK 请求异常向上传播
         """
-        if not self._plex:
+        client: Any = self._plex
+        effective_token = self._token or ""
+        if user_token or username:
+            client, effective_token = self._resolve_query_client(username=username, user_token=user_token)
+        if not client:
             return None
+        is_default_client = client is self._plex
         # 媒体库白名单
         options = query or MediaServerQueryOptions()
-        libraries = self.get_librarys(
-            hidden=True,
-            **(
-                {"query": MediaServerQueryOptions(fields=frozenset())}
-                if query is not None and query.fields is not None
-                else {}
-            ),
-        )
+        if is_default_client:
+            if query is not None and query.fields is not None:
+                libraries = self.get_librarys(hidden=True, query=MediaServerQueryOptions(fields=frozenset()))
+            else:
+                libraries = self.get_librarys(hidden=True)
+        else:
+            libraries = self.get_librarys(
+                hidden=True,
+                query=MediaServerQueryOptions(fields=frozenset()),
+                _client=client,
+                _token=effective_token,
+            )
         if libraries is None:
             return None
         allow_library = ",".join(map(str, (lib.id for lib in libraries)))
         params = {"contentDirectoryID": allow_library, **self._query_params(query)}
-        items = self._plex.fetchItems(
+        items = client.fetchItems(
             "/hubs/continueWatching/items", container_start=0, container_size=num, maxresults=num, params=params
         )
+        machine_id = getattr(client, "machineIdentifier", None) or getattr(self._plex, "machineIdentifier", None)
         ret_resume: List[_SchemaMediaServerPlayItem] = []
         for item in items:
             if isinstance(item, PlexPartialObject):
@@ -1788,7 +1901,17 @@ class Plex:
             else:
                 title = item.grandparentTitle
                 subtitle = f"S{item.parentIndex}:E{item.index} - {item.title}"
-            link = self.get_play_url(item.key) if options.includes(MediaServerField.LINK) else None
+            if options.includes(MediaServerField.LINK):
+                link = (
+                    self.get_play_url(item.key)
+                    if is_default_client
+                    else (
+                        f"{self._playhost or self._host}web/index.html#!/server/{machine_id}"
+                        f"/details?key={item.key}&X-Plex-Token={effective_token}"
+                    )
+                )
+            else:
+                link = None
             image = item.artUrl if options.includes(MediaServerField.IMAGES) else None
             ret_resume.append(
                 _SchemaMediaServerPlayItem(
@@ -1831,14 +1954,10 @@ class Plex:
                     logger.warning(f"连接绑定的 Plex 用户失败：{type(error).__name__}")
                     return None
         # 请求参数（除黑名单）
-        libraries = self.get_librarys(
-            hidden=True,
-            **(
-                {"query": MediaServerQueryOptions(fields=frozenset())}
-                if query is not None and query.fields is not None
-                else {}
-            ),
-        )
+        if query is not None and query.fields is not None:
+            libraries = self.get_librarys(hidden=True, query=MediaServerQueryOptions(fields=frozenset()))
+        else:
+            libraries = self.get_librarys(hidden=True)
         if libraries is None:
             return None
         allow_library = ",".join(map(str, (lib.id for lib in libraries)))

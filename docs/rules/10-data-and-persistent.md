@@ -13,6 +13,11 @@ Models are SQLAlchemy declarative classes. Each model maps to one database table
 | `TransferHistory` | File transfer history |
 | `DownloadHistory` / `DownloadFiles` | Download task history and file list |
 | `MediaServerItem` | Media server library item cache |
+| `MusicArtistAlias` | MusicBrainz artist canonical names and confirmed aliases/source credits |
+
+`MusicArtistAlias` also retains MusicBrainz alias locale/type/primary metadata for
+stable display-name selection. An operator can set `display_name` on an artist row
+to override the configured alias preference for that MusicBrainz artist.
 | `SystemConfig` | Runtime key-value configuration store |
 | `UserConfig` | Per-user configuration store |
 | `User` | User accounts |
@@ -219,6 +224,15 @@ shared `DATA_CLEANUP_ENABLE` policy when it has a safe time boundary:
 - `message`, `downloadhistory` and orphaned `downloadfiles`, `siteuserdata`,
   `transferhistory`, `downloadfailure`, and `subscribehistory` use their own
   user-configurable retention periods.
+- `subscribeactivity` follows subscription/history ownership rather than an age limit.
+  订阅与完成历史都不再持有同一 `activity_key` 时才可回收；显式删除及历史保留期清理在
+  同一 Session/UoW 中回收，正常完成先 flush 历史以保留活动。独立无归属活动维护项遵循总开关，
+  不依赖历史保留期大于零；实际 DELETE 必须重新检查两表 NOT EXISTS。完成与订阅删除通过数据库锁定方式
+  串行化：PostgreSQL 使用订阅行锁，SQLite 完成路径先用无值变化的 UPDATE 取得写锁，防止过期快照在回收后
+  重建归属；写前归属查询只减少迟到写入，遗留无归属活动仍由后续维护收敛。两张归属表的 `activity_key`
+  保持无索引；
+
+  不限制扫描工作量，规模增长可能增加维护耗时；索引是可选性能优化，不是正确性前提。详见[订阅生命周期](../subscribe-lifecycle.md#活动归属与清理)。
 - `agentchat` removes only expired sessions not referenced by an `agenttask`;
   Agent 原始会话存于独立 `config/agent/runtime/history/users/<user-key>/state.db`，
   不新增主库模型或 Alembic 表。独立库沿用 `DATA_CLEANUP_ENABLE` 和 Agent 会话保留期，

@@ -6,8 +6,12 @@
 """
 import asyncio
 from dataclasses import replace
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
+
+from app.adapters.external import server as server_module
 from app.adapters.external.server import MoviePilotServerHelper
 from app.chain.base import ChainBase
 from app.chain.media import MediaChain
@@ -16,6 +20,16 @@ from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.metainfo import MetaInfo
 from app.schemas.types import MediaSource, MediaType
+
+
+@pytest.fixture(autouse=True)
+def _reset_recognize_share_state():
+    """
+    隔离各用例之间的共享识别进程内去重缓存与限流退避状态。
+    """
+    MoviePilotServerHelper.clear_recognize_share_state()
+    yield
+    MoviePilotServerHelper.clear_recognize_share_state()
 
 
 def _build_meta(name: str, media_type: MediaType = MediaType.UNKNOWN) -> MetaBase:
@@ -879,3 +893,254 @@ def test_chain_recognize_media_skips_music_report_for_fallback_result():
     assert result is fallback
     query_mock.assert_called_once()
     report_mock.assert_not_called()
+
+
+def test_skip_report_for_explicit_identity_recognition_sync_and_async():
+    """
+    订阅刷新与逐集刮削等携带显式媒体身份的调用，即使 cache=False 也不得上报共享识别。
+    """
+    chain = ChainBase()
+    _enable_media_recognize_share(chain)
+    meta = _build_meta("连载剧集", MediaType.TV)
+    mediainfo = _tmdb_media("连载剧集", 1434, MediaType.TV, year="2024")
+
+    with patch.object(chain, "run_module", return_value=mediainfo), patch(
+        "app.startup.composition.chain.MoviePilotServerHelper.report_recognize_share",
+        return_value=True,
+    ) as sync_report:
+        sync_result = chain.recognize_media(
+            meta=meta,
+            mtype=MediaType.TV,
+            media_source=MediaSource.TMDB,
+            media_id="1434",
+            cache=False,
+        )
+
+    assert sync_result is mediainfo
+    sync_report.assert_not_called()
+
+    async def run_async():
+        with patch.object(
+            chain,
+            "async_run_module",
+            AsyncMock(return_value=mediainfo),
+        ), patch(
+            "app.startup.composition.chain.MoviePilotServerHelper.async_report_recognize_share",
+            AsyncMock(return_value=True),
+        ) as async_report:
+            result = await chain.async_recognize_media(
+                meta=meta,
+                mtype=MediaType.TV,
+                media_source=MediaSource.TMDB,
+                media_id="1434",
+                cache=False,
+            )
+        return result, async_report
+
+    async_result, async_report = asyncio.run(run_async())
+    assert async_result is mediainfo
+    async_report.assert_not_awaited()
+
+
+def test_source_only_name_recognition_still_reports_shared_result():
+    """
+    仅限定数据源但未提供媒体标识的名称识别（如音乐整理或手动指定来源）仍应上报共享结果。
+    """
+    chain = ChainBase()
+    _enable_media_recognize_share(chain)
+    meta = _build_meta("指定来源测试电影", MediaType.MOVIE)
+    mediainfo = _tmdb_media("指定来源测试电影", 2434, MediaType.MOVIE, year="2025")
+
+    with patch.object(chain, "run_module", return_value=mediainfo), patch(
+        "app.startup.composition.chain.MoviePilotServerHelper.report_recognize_share",
+        return_value=True,
+    ) as report_mock:
+        result = chain.recognize_media(
+            meta=meta,
+            mtype=MediaType.MOVIE,
+            media_source=MediaSource.TMDB,
+            cache=False,
+        )
+
+    assert result is mediainfo
+    report_mock.assert_called_once_with(
+        meta=meta,
+        mediainfo=mediainfo,
+        keyword_meta=meta,
+    )
+
+
+def test_query_params_skip_unknown_media_type_without_season_clue():
+    """
+    媒体类型未知且无季集线索时应跳过构建共享识别查询，避免发送必败的无 type 请求。
+    """
+    unknown_meta = _build_meta("未知资源名", MediaType.UNKNOWN)
+    assert MoviePilotServerHelper._build_recognize_query_params(meta=unknown_meta) is None
+
+    episode_meta = _build_meta("未知剧集名", MediaType.UNKNOWN)
+    episode_meta.begin_season = 1
+    params = MoviePilotServerHelper._build_recognize_query_params(meta=episode_meta)
+    assert params == {"keyword": "未知剧集名", "type": "tv", "season": 1}
+
+
+def test_report_deduplicates_identical_identity_and_allows_corrections(monkeypatch):
+    """
+    同实例 24 小时内相同媒体身份只上报一次，忽略大小写空白与标题差异；身份修正时重新上报。
+    """
+    monkeypatch.setattr(
+        server_module,
+        "get_runtime_setting",
+        lambda key: True if key == "MEDIA_RECOGNIZE_SHARE" else None,
+    )
+    ok_response = SimpleNamespace(
+        status_code=200,
+        headers={},
+        json=Mock(return_value={"code": 0, "message": "success"}),
+    )
+    report_mock = Mock(return_value=ok_response)
+    monkeypatch.setattr(MoviePilotServerHelper, "recognize_report", report_mock)
+
+    meta1 = _build_meta("Family Guy", MediaType.TV)
+    meta1.begin_season = 1
+    media1 = _tmdb_media("恶搞之家", 1434, MediaType.TV, season=1)
+    assert MoviePilotServerHelper.report_recognize_share(meta1, media1) is True
+    assert report_mock.call_count == 1
+
+    # 大小写/连续空白与标题变化，但核心身份不变：命中本地去重，不发网络请求。
+    meta2 = _build_meta("family  guy", MediaType.TV)
+    meta2.begin_season = 1
+    media2 = _tmdb_media("Family Guy", 1434, MediaType.TV, season=1)
+    assert MoviePilotServerHelper.report_recognize_share(meta2, media2) is True
+    assert report_mock.call_count == 1
+
+    # 媒体 ID 变更（合法纠错）：穿透本地去重并发送新上报。
+    media3 = _tmdb_media("Family Guy", 9999, MediaType.TV, season=1)
+    assert MoviePilotServerHelper.report_recognize_share(meta2, media3) is True
+    assert report_mock.call_count == 2
+
+
+def test_query_hit_prevents_subsequent_redundant_report(monkeypatch):
+    """
+    共享识别查询命中后应记住该指纹，后续不再向中心端重复回传同一映射。
+    """
+    monkeypatch.setattr(
+        server_module,
+        "get_runtime_setting",
+        lambda key: True if key == "MEDIA_RECOGNIZE_SHARE" else None,
+    )
+    query_response = SimpleNamespace(
+        status_code=200,
+        headers={},
+        json=Mock(return_value={
+            "code": 0,
+            "data": {
+                "item": {
+                    "keyword": "Demo Show",
+                    "type": "tv",
+                    "season": 1,
+                    "media_source": "themoviedb",
+                    "media_id": "2026",
+                }
+            },
+        }),
+    )
+    monkeypatch.setattr(
+        MoviePilotServerHelper,
+        "recognize_query",
+        Mock(return_value=query_response),
+    )
+    report_mock = Mock()
+    monkeypatch.setattr(MoviePilotServerHelper, "recognize_report", report_mock)
+
+    meta = _build_meta("Demo Show", MediaType.TV)
+    meta.begin_season = 1
+    hit = MoviePilotServerHelper.query_recognize_share(meta=meta)
+    assert hit is not None
+
+    media = _tmdb_media("示例剧集", 2026, MediaType.TV, season=1)
+    assert MoviePilotServerHelper.report_recognize_share(meta=meta, mediainfo=media) is True
+    report_mock.assert_not_called()
+
+
+def test_report_backs_off_after_429_and_resumes_after_window(monkeypatch):
+    """
+    中心端返回 429/503 时应按 Retry-After 进入退避冷却窗口，窗口期满后恢复上报。
+    """
+    monkeypatch.setattr(
+        server_module,
+        "get_runtime_setting",
+        lambda key: True if key == "MEDIA_RECOGNIZE_SHARE" else None,
+    )
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(server_module.time, "monotonic", lambda: clock["now"])
+
+    limited_response = SimpleNamespace(
+        status_code=429,
+        headers={"Retry-After": "120"},
+        json=Mock(return_value={"message": "too many requests"}),
+    )
+    ok_response = SimpleNamespace(
+        status_code=200,
+        headers={},
+        json=Mock(return_value={"code": 0}),
+    )
+    report_mock = Mock(side_effect=[limited_response, ok_response])
+    monkeypatch.setattr(MoviePilotServerHelper, "recognize_report", report_mock)
+
+    meta = _build_meta("退避测试电影", MediaType.MOVIE)
+    media = _tmdb_media("退避测试电影", 701, MediaType.MOVIE)
+
+    assert MoviePilotServerHelper.report_recognize_share(meta, media) is False
+    assert report_mock.call_count == 1
+
+    # 冷却期内直接跳过网络请求。
+    clock["now"] = 1050.0
+    assert MoviePilotServerHelper.report_recognize_share(meta, media) is False
+    assert report_mock.call_count == 1
+
+    # 超过 120 秒后恢复正常上报。
+    clock["now"] = 1121.0
+    assert MoviePilotServerHelper.report_recognize_share(meta, media) is True
+    assert report_mock.call_count == 2
+
+
+def test_report_ignores_non_finite_retry_after_and_uses_default_backoff(monkeypatch):
+    """
+    Retry-After 为 nan/inf 等非有限数值时不得抛出异常，应回退默认 300 秒退避。
+    """
+    monkeypatch.setattr(
+        server_module,
+        "get_runtime_setting",
+        lambda key: True if key == "MEDIA_RECOGNIZE_SHARE" else None,
+    )
+    clock = {"now": 2000.0}
+    monkeypatch.setattr(server_module.time, "monotonic", lambda: clock["now"])
+
+    bad_retry_response = SimpleNamespace(
+        status_code=503,
+        headers={"Retry-After": "nan"},
+        json=Mock(return_value={"detail": "Service temporarily unavailable"}),
+    )
+    ok_response = SimpleNamespace(
+        status_code=200,
+        headers={},
+        json=Mock(return_value={"code": 0}),
+    )
+    report_mock = Mock(side_effect=[bad_retry_response, ok_response])
+    monkeypatch.setattr(MoviePilotServerHelper, "recognize_report", report_mock)
+
+    meta = _build_meta("异常重试头测试", MediaType.MOVIE)
+    media = _tmdb_media("异常重试头测试", 702, MediaType.MOVIE)
+
+    assert MoviePilotServerHelper.report_recognize_share(meta, media) is False
+    assert report_mock.call_count == 1
+
+    # 默认 300 秒内跳过网络请求。
+    clock["now"] = 2299.0
+    assert MoviePilotServerHelper.report_recognize_share(meta, media) is False
+    assert report_mock.call_count == 1
+
+    # 超过 300 秒后恢复上报。
+    clock["now"] = 2301.0
+    assert MoviePilotServerHelper.report_recognize_share(meta, media) is True
+    assert report_mock.call_count == 2

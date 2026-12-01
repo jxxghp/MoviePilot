@@ -2,13 +2,17 @@
 复用调用方会话的订阅业务活动读写原语。
 """
 
-from typing import Any, cast
+from typing import Any, Optional, cast
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, delete, exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.dml import Delete
 
+from app.db.base import execute_dml
+from app.db.models.subscribe import Subscribe
 from app.db.models.subscribeactivity import SubscribeActivity
+from app.db.models.subscribehistory import SubscribeHistory
 
 
 class SubscribeActivityOper:
@@ -24,22 +28,127 @@ class SubscribeActivityOper:
 
     def stage(self, payload: dict[str, Any]) -> None:
         """
-        暂存生命周期事实，提交或回滚由订阅用例统一负责。
+        暂存仍有订阅或完成历史归属的生命周期事实。
+
+        写入前先刷新同事务中的主记录，保证 autoflush 关闭时也能看到新归属。
+
+        :param payload: 已通过应用层定义的活动字段
         """
-        self.session.add(SubscribeActivity(**payload))
+        if not isinstance(self.session, Session):
+            raise RuntimeError("同步活动暂存需要调用方提供 Session")
+        self.session.flush()
+        if self._has_owner(self.session, payload["activity_key"]):
+            self.session.add(SubscribeActivity(**payload))
+
+    async def async_stage(self, payload: dict[str, Any]) -> None:
+        """
+        在异步调用方事务中暂存仍有主记录归属的生命周期事实。
+
+        :param payload: 已通过应用层定义的活动字段
+        """
+        if not isinstance(self.session, AsyncSession):
+            raise RuntimeError("异步活动暂存需要调用方提供 AsyncSession")
+        await self.session.run_sync(lambda session: SubscribeActivityOper(session).stage(payload))
 
     def save(self, payload: dict[str, Any]) -> None:
         """
-        同步暂存轮次快照，固定事件 ID 的重试保持一条活动。
+        同步保存轮次快照；无主记录时跳过迟到写入。
+
+        :param payload: 已通过应用层定义的活动快照字段
         """
         if not isinstance(self.session, Session):
             raise RuntimeError("轮次快照需要同步会话")
+        self.session.flush()
+        if not self._has_owner(self.session, payload["activity_key"]):
+            return
         row = self.session.execute(select(SubscribeActivity).where(SubscribeActivity.event_id == payload["event_id"])).scalar_one_or_none()
         if row is None:
-            self.stage(payload)
+            self.session.add(SubscribeActivity(**payload))
         elif row.activity_key == payload["activity_key"]:
             for key, value in payload.items():
                 setattr(row, key, value)
+
+    @staticmethod
+    def _has_owner(session: Session, activity_key: Optional[str]) -> bool:
+        """
+        判断同步会话内是否存在订阅或完成历史归属。
+
+        :param session: 当前调用方持有的同步会话
+        :param activity_key: 活动归属键；空值不拥有活动
+        :return: 任一主记录仍引用该键时返回 True
+        """
+        return bool(activity_key) and bool(session.scalar(select(
+            exists(select(Subscribe.id).where(Subscribe.activity_key == activity_key))
+            | exists(select(SubscribeHistory.id).where(SubscribeHistory.activity_key == activity_key))
+        )))
+
+    @staticmethod
+    def reclaim_key(session: Session, activity_key: Optional[str]) -> int:
+        """
+        仅在两张归属表都不再引用时回收指定键的活动。
+
+        :param session: 当前调用方持有的同步会话
+        :param activity_key: 待检查的活动归属键
+        :return: 实际删除的活动行数
+        """
+        if not activity_key:
+            return 0
+        return SubscribeActivityOper.reclaim_keys(session, [activity_key])
+
+    @staticmethod
+    async def async_reclaim_key(session: AsyncSession, activity_key: Optional[str]) -> int:
+        """
+        异步回收已没有任何订阅或历史归属的活动。
+
+        :param session: 当前调用方持有的异步会话
+        :param activity_key: 待检查的活动归属键
+        :return: 实际删除的活动行数
+        """
+        if not activity_key:
+            return 0
+        return cast(int, await session.run_sync(
+            lambda sync_session: SubscribeActivityOper.reclaim_key(sync_session, activity_key)
+        ))
+
+    @staticmethod
+    def reclaim_keys(session: Session, activity_keys: list[Optional[str]]) -> int:
+        """
+        按一批已删除主记录的键回收无归属活动。
+
+        :param session: 当前调用方持有的同步会话
+        :param activity_keys: 本事务删除的主记录原有归属键
+        :return: 实际删除的活动行数
+        """
+        keys = {key for key in activity_keys if key}
+        if not keys:
+            return 0
+        session.flush()
+        return execute_dml(session, _unowned_activity_delete(keys))
+
+    @staticmethod
+    def reclaim_orphans(session: Session, limit: int) -> int:
+        """
+        有界扫描无归属活动，并在 DELETE 中重新校验两张归属表。
+
+        :param session: 当前调用方持有的同步会话
+        :param limit: 本批最多选取并删除的活动行数；不限制查询扫描工作量
+        :return: 实际删除的活动行数
+        """
+        if limit <= 0:
+            return 0
+        session.flush()
+        ids = session.scalars(
+            select(SubscribeActivity.id)
+            .where(*_activity_orphan_conditions())
+            .order_by(SubscribeActivity.id)
+            .limit(limit)
+        ).all()
+        if not ids:
+            return 0
+        return execute_dml(
+            session,
+            delete(SubscribeActivity).where(SubscribeActivity.id.in_(ids), *_activity_orphan_conditions()),
+        )
 
     def get(self, activity_key: str, event_id: str) -> SubscribeActivity | None:
         """
@@ -88,3 +197,27 @@ class SubscribeActivityOper:
         return cast(SubscribeActivity | None, (await self.session.execute(select(SubscribeActivity).where(
             SubscribeActivity.activity_key == activity_key, SubscribeActivity.event_id == event_id,
         ))).scalar_one_or_none())
+
+
+def _activity_orphan_conditions() -> tuple[ColumnElement[bool], ColumnElement[bool]]:
+    """
+    构造与当前活动行相关的双表无归属谓词。
+
+    :return: 订阅与完成历史均不引用当前活动键时成立的两个 NOT EXISTS
+    """
+    return (
+        ~exists(select(Subscribe.id).where(Subscribe.activity_key == SubscribeActivity.activity_key)),
+        ~exists(select(SubscribeHistory.id).where(SubscribeHistory.activity_key == SubscribeActivity.activity_key)),
+    )
+
+
+def _unowned_activity_delete(activity_keys: set[str]) -> Delete:
+    """
+    构造带双表 NOT EXISTS 重新校验的活动删除语句。
+
+    :param activity_keys: 本批待回收的有限活动键集合
+    :return: 仅删除无订阅且无历史归属活动的 SQL DELETE
+    """
+    return delete(SubscribeActivity).where(
+        SubscribeActivity.activity_key.in_(activity_keys), *_activity_orphan_conditions(),
+    )
