@@ -361,6 +361,7 @@ def test_wechatclawbot_message_parser_deduplicates_message_id():
 
     assert first is not None
     assert first.message_id == "msg-1001"
+    assert first.conversation_type == "private"
     assert second is None
 
 
