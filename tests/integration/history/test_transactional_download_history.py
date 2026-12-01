@@ -3,8 +3,12 @@
 """
 
 import asyncio
+from importlib import import_module
 
 import pytest
+import sqlalchemy as sa
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 
 from app.application.history import (
     DownloadFileSnapshot,
@@ -38,6 +42,30 @@ def _repository() -> TransactionalDownloadHistoryRepository:
         sync_session=SessionFactory,
         async_session=async_session_scope,
     )
+
+
+def test_download_owner_migration_keeps_old_rows_unclaimed(monkeypatch):
+    """
+    重复升级保留旧记录，只有实际写入归属后才要求通过备份回退。
+    """
+    migration = import_module("database.versions.62c91ad8b057_channel_resources")
+    with sa.create_engine("sqlite://").begin() as connection:
+        history = sa.Table(
+            "downloadhistory", sa.MetaData(), sa.Column("id", sa.Integer, primary_key=True),
+            sa.Column("username", sa.String), sa.Column("date", sa.String),
+        )
+        history.create(connection)
+        connection.execute(history.insert().values(id=1, username="old-name"))
+        monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(connection)))
+        migration._add_download_ownership()
+        migration._add_download_ownership()
+        current = sa.Table("downloadhistory", sa.MetaData(), autoload_with=connection)
+        assert connection.execute(sa.select(current.c.username, current.c.owner_identity)).one() == ("old-name", None)
+        assert any(index["name"] == "ix_downloadhistory_owner_date_id"
+                   for index in sa.inspect(connection).get_indexes("downloadhistory"))
+        connection.execute(current.update().values(owner_identity="a" * 32))
+        with pytest.raises(RuntimeError, match="备份"):
+            migration.downgrade()
 
 
 def _history_write(
@@ -261,3 +289,25 @@ def test_session_repository_counts_history_in_caller_async_session(db) -> None:
     with SessionFactory() as session:
         with pytest.raises(RuntimeError):
             asyncio.run(SessionDownloadHistoryRepository(session).async_count())
+
+
+def test_owned_task_references_cannot_select_another_account_history():
+    """
+    下载器引用相同也只能投影当前不可变账号自己的历史，空身份或空范围不放大查询。
+    """
+    from app.db.oper.downloadhistory import DownloadHistoryOper
+
+    with SessionFactory() as session:
+        session.add_all([
+            DownloadHistory(path="/own", title="Own", type="电影", owner_identity="owner-a", task_reference="task-own"),
+            DownloadHistory(path="/foreign", title="Foreign", type="电影", owner_identity="owner-b", task_reference="task-foreign"),
+        ])
+        session.commit()
+    repository = _repository()
+    result = repository.get_owned_tasks("owner-a", ["task-own", "task-foreign"])
+    assert set(result) == {"task-own"} and result["task-own"].title == "Own"
+    assert repository.get_owned_tasks("", ["task-foreign"]) == {}
+    assert repository.get_owned_tasks("owner-a", []) == {}
+    with SessionFactory() as session:
+        oper = DownloadHistoryOper(session)
+        assert set(oper.get_owned_tasks("owner-b", ["task-own", "task-foreign"])) == {"task-foreign"}

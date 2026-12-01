@@ -191,6 +191,44 @@ def test_notification_routing_sync_async_parity(
     assert async_chain.messageoper.async_add.await_count == 1
 
 
+@pytest.mark.parametrize(
+    ("owner", "targets", "expected"),
+    [
+        ("", None, []),
+        ("deleted-identity", None, []),
+        ("original-identity", {"telegram": "confirmed-destination"}, [{"telegram": "confirmed-destination"}]),
+    ],
+)
+def test_subscription_notification_routes_by_confirmed_owner(monkeypatch, owner, targets, expected):
+    """
+    缺失、停用或同名重建的账号不能按旧用户名接收个人通知。
+    """
+    monkeypatch.setattr("app.chain._messaging.get_notification_switch", lambda _mtype: "user")
+    repository = _NotificationSettingsRepository({"reused-name": {"telegram": "other-destination"}})
+    sync_lookup = Mock(return_value=targets)
+    async_lookup = AsyncMock(return_value=targets)
+    monkeypatch.setattr(repository, "get_owner_notification_settings", sync_lookup, raising=False)
+    monkeypatch.setattr(repository, "async_get_owner_notification_settings", async_lookup, raising=False)
+    chain = _NotificationHarness(repository)
+    message = Message(
+        mtype=MessageType.Subscribe, title="订阅完成", username="reused-name", subscription_owner_identity=owner,
+    )
+
+    chain.post_message(message.model_copy(deep=True))
+    asyncio.run(chain.async_post_message(message.model_copy(deep=True)))
+
+    assert not repository.sync_calls
+    assert not repository.async_calls
+    assert [delivery[0]["targets"] for delivery in _delivery_snapshot(chain.messagequeue.send_message)] == expected
+    assert [delivery[0]["targets"] for delivery in _delivery_snapshot(chain.messagequeue.async_send_message)] == expected
+    if owner:
+        sync_lookup.assert_called_once_with(owner)
+        async_lookup.assert_awaited_once_with(owner)
+    else:
+        sync_lookup.assert_not_called()
+        async_lookup.assert_not_awaited()
+
+
 @pytest.mark.parametrize("mode", ["sync", "async", "strict"])
 @pytest.mark.parametrize("mtype", [MessageType.Download, MessageType.Organize, MessageType.Subscribe])
 @pytest.mark.parametrize(
@@ -263,7 +301,8 @@ def test_all_user_apppush_targets_preserve_other_channel_defaults(monkeypatch, m
     chain = _NotificationHarness(_NotificationSettingsRepository({"admin": {"apppush": "a" * 32}}))
     chain.post_message(Message(mtype=MessageType.Download, title="下载完成"))
     message = chain.messagequeue.send_message.call_args.kwargs["message"]
-    conf = NotificationConf(name="channel", type="channel", enabled=True, switchs=["资源下载"])
+    from app.application.messaging.channel import platform_for_channel
+    conf = NotificationConf(name="channel", type=platform_for_channel(channel.value).provider, enabled=True, switchs=["资源下载"])
     module = module_type.__new__(module_type)
     module._channel = channel
     module._configs = {conf.name: conf}
@@ -501,3 +540,39 @@ def test_wechat_rejects_untyped_broadcast_without_explicit_targets(monkeypatch) 
     )
     client.send_msg.assert_called_once()
     assert client.send_msg.call_args.kwargs["userid"] == "admin-1"
+
+
+@pytest.mark.parametrize("username", [None, "missing-user"])
+@pytest.mark.parametrize("action,policy,expected", [
+    ("user", "skip", []), ("user", "admin", [{"telegram_userid": "admin-1"}]),
+    ("user,admin", "skip", [{"telegram_userid": "admin-1"}]),
+    ("admin,user", "skip", [{"telegram_userid": "admin-1"}]),
+])
+def test_missing_operation_user_policy_sync_async_parity(monkeypatch, username, action, policy, expected):
+    """
+    显式跳过只影响缺失操作用户的个人分支，同步和异步都保留明确选择的管理员通知。
+    """
+    monkeypatch.setattr("app.chain._messaging.get_notification_switch", lambda _mtype: action)
+    monkeypatch.setattr("app.chain._messaging.get_notification_missing_user_policy", lambda _mtype: policy)
+    repositories = [_NotificationSettingsRepository({"admin": {"telegram_userid": "admin-1"}}) for _ in range(2)]
+    sync, asynchronous = [_NotificationHarness(repository) for repository in repositories]
+    message = Message(mtype=MessageType.Download, title="完成", username=username)
+    sync.post_message(message.model_copy(deep=True))
+    asyncio.run(asynchronous.async_post_message(message.model_copy(deep=True)))
+    sync_results = _delivery_snapshot(sync.messagequeue.send_message)
+    async_results = _delivery_snapshot(asynchronous.messagequeue.async_send_message)
+    assert [item[0]["targets"] for item in sync_results] == expected
+    assert sync_results == async_results
+    assert repositories[0].sync_calls == repositories[1].async_calls
+
+
+@pytest.mark.parametrize("policy", ["skip", "admin"])
+def test_missing_user_policy_does_not_replace_existing_user_without_binding(monkeypatch, policy):
+    """
+    已有用户但未绑定地址仍跳过个人投递，不误当缺少用户而回退管理员。
+    """
+    monkeypatch.setattr("app.chain._messaging.get_notification_switch", lambda _mtype: "user")
+    monkeypatch.setattr("app.chain._messaging.get_notification_missing_user_policy", lambda _mtype: policy)
+    chain = _NotificationHarness(_NotificationSettingsRepository({"alice": {}}))
+    chain.post_message(Message(mtype=MessageType.Download, username="alice"))
+    assert not _delivery_snapshot(chain.messagequeue.send_message)

@@ -279,8 +279,10 @@ class WechatModule(_MessageChannelModuleBase[WeChat | WeChatBot]):
         sender = ((payload_body.get("from") or {}).get("userid") or "").strip()
         if not sender:
             return None
-        if payload_body.get("chattype") == "group":
+        chat_type = payload_body.get("chattype")
+        if chat_type == "group":
             return None
+        private = chat_type == "single" or (chat_type is None and not payload_body.get("chatid"))
 
         text = WeChatBot._extract_text_from_body(payload_body)
         images = WeChatBot._extract_images_from_body(payload_body)
@@ -321,6 +323,7 @@ class WechatModule(_MessageChannelModuleBase[WeChat | WeChatBot]):
             channel=NotificationChannel.Wechat,
             source=client_config.name,
             userid=sender,
+            conversation_type="private" if private else "unknown",
             username=sender,
             is_channel_admin=matches_channel_admin(
                 NotificationChannel.Wechat,
