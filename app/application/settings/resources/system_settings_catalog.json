@@ -941,6 +941,16 @@
       "group": "services",
       "source_file": "app/runtime/config.py"
     },
+    "MUSIC_ARTIST_CANONICAL_NAME": {
+      "description": "是否在音乐整理前按 MusicBrainz 规范艺名统一艺术家和专辑艺术家",
+      "group": "music",
+      "source_file": "app/runtime/config.py"
+    },
+    "MUSIC_ARTIST_NAME_FALLBACK": {
+      "description": "MusicBrainz 规范名为非汉字、非拉丁文字时的别名显示策略：zh_then_latin先中文、latin_then_zh先拉丁、none保留规范名",
+      "group": "music",
+      "source_file": "app/runtime/config.py"
+    },
     "MUSIC_COVER_FILE_PATTERNS": {
       "description": "同目录音乐封面匹配规则，按顺序选择，逗号分隔、大小写不敏感；留空禁用本地封面",
       "group": "music",
@@ -1019,6 +1029,26 @@
     "PACKAGE_CACHE_ROOT": {
       "description": "pip/uv 包下载缓存根目录，留空时使用配置目录下的 .cache",
       "group": "cache",
+      "source_file": "app/runtime/config.py"
+    },
+    "PASSKEY_NATIVE_ANDROID_ORIGIN": {
+      "description": "原生 Passkey Android 客户端允许的 android:apk-key-hash Origin；逗号分隔用于签名身份轮换",
+      "group": "security",
+      "source_file": "app/runtime/config.py"
+    },
+    "PASSKEY_NATIVE_HARMONY_ORIGIN": {
+      "description": "原生 Passkey HarmonyOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换",
+      "group": "security",
+      "source_file": "app/runtime/config.py"
+    },
+    "PASSKEY_NATIVE_INSTANCE_URLS": {
+      "description": "原生 Passkey 允许的实例入口，逗号分隔；APP_DOMAIN 自动加入，额外填写内网地址或反代子路径",
+      "group": "security",
+      "source_file": "app/runtime/config.py"
+    },
+    "PASSKEY_NATIVE_IOS_ORIGIN": {
+      "description": "原生 Passkey iOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换",
+      "group": "security",
       "source_file": "app/runtime/config.py"
     },
     "PASSKEY_REQUIRE_UV": {
@@ -1521,6 +1551,11 @@
     "MountedLocalDiskDeleteEmptyDirs": {
       "description": "挂载型本地盘是否删除空目录",
       "enum_name": "MountedLocalDiskDeleteEmptyDirs",
+      "source_file": "app/schemas/types.py"
+    },
+    "NativePasskeyInstanceUrls": {
+      "description": "管理员在官方 App 中明确确认的原生通行密钥实例入口",
+      "enum_name": "NativePasskeyInstanceUrls",
       "source_file": "app/schemas/types.py"
     },
     "NotificationClearBefore": {

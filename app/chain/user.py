@@ -249,6 +249,7 @@ class UserChain(ChainBase):
                 server=service,
                 token=token,
                 remote_username=credentials.username or username,
+                remote_user_id=credentials.remote_user_id,
                 source="auxiliary_auth",
             )
         except Exception as err:

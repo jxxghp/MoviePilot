@@ -278,6 +278,9 @@ _LIST_SCALAR_OPERATIONS: tuple[SettingOperation, ...] = (
 _OBJECT_OPERATIONS: tuple[SettingOperation, ...] = ("replace", "merge_dict")
 
 SYSTEMCONFIG_CONTRACTS: dict[SystemConfigKey, _SystemConfigContract] = {
+    SystemConfigKey.NativePasskeyInstanceUrls: _internal_contract(
+        "authentication", Optional[list[str]]
+    ),
     SystemConfigKey.Downloaders: _contract(
         "downloaders",
         Optional[list[DownloaderConf]],
