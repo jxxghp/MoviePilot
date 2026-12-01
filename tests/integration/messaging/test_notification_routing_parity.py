@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.application.messaging.message import MessageQueueClient, MessageQueueManager
 from app.chain._messaging import MessageProcessingMixin, NotificationMixin
 from app.modules.apppush import AppPushModule
 from app.modules.discord import DiscordModule
