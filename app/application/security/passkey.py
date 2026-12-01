@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Protocol, 
 from urllib.parse import urlparse
 
 from app.application.configuration import get_api_runtime_config_snapshot, get_configured_system_config
-from app.application.security.address import normalize_native_instance_url
 from app.runtime.log import logger
 from app.schemas.types import SystemConfigKey
 
@@ -312,6 +311,9 @@ class PassKeyHelper:
         :return: 去除尾斜线、统一主机大小写和默认端口的地址
         :raises ValueError: 地址不合法时拒绝认证
         """
+        # 仅在原生认证请求时加载入口策略，不增加密码登录与主进程的启动导入。
+        from app.application.security.address import normalize_native_instance_url
+
         return normalize_native_instance_url(value)
 
     @staticmethod
@@ -323,7 +325,7 @@ class PassKeyHelper:
         :return: 实际保存的规范入口
         :raises ValueError: 配置损坏、地址无效或已达到入口数量上限
         """
-        normalized = normalize_native_instance_url(value)
+        normalized = PassKeyHelper.normalize_native_instance_url(value)
 
         def append(current: Any) -> tuple[str, list[str]]:
             """
