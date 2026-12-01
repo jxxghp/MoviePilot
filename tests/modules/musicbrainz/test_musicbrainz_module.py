@@ -70,6 +70,23 @@ def test_artist_alias_lookup_verifies_identity_in_both_io_modes(monkeypatch):
     assert module._artist_alias_values(payload, "other-artist") == []
 
 
+def test_artist_detail_preserves_membership_relations_for_parenthetical_credit(monkeypatch):
+    """
+    艺人详情同时请求并保留成员关系，供规范名解析区分括号团体与冲突艺人。
+    """
+    module = MusicBrainzModule()
+    relations = [{"type": "member of band", "direction": "forward", "target-type": "artist",
+                  "artist": {"id": "artist-idle"}}]
+    request = Mock(return_value={"id": "artist-yuqi", "name": "YUQI", "relations": relations})
+    monkeypatch.setattr(module, "_request_json", request)
+
+    artist = module.music_artist(MediaSource.MusicBrainz, "artist-yuqi")
+
+    assert artist.media_id == "artist-yuqi"
+    assert artist.raw_data["relations"] == relations
+    assert "artist-rels" in request.call_args.kwargs["params"]["inc"].split("+")
+
+
 def test_metadata_ranking_prefers_complete_name_over_partial_character_hit():
     """
     宽召回之后也应按完整标题与署名排序，避免单字相关候选压过准确目标。

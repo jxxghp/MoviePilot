@@ -2,10 +2,12 @@
 验证 MusicBrainz 艺人别名仓储的精确查询、冲突保留及重复写入。
 """
 
-from app.application.music.artistnames import MusicArtistAliasInfo, music_artist_alias_key
+from app.application.music.artistnames import MusicArtistAliasInfo, MusicArtistNameNormalizer, music_artist_alias_key
 from app.db.adapters.musicartistalias import TransactionalMusicArtistAliasRepository
 from app.db.models.musicartistalias import MusicArtistAlias
 from app.db.oper.musicartistalias import MusicArtistAliasOper
+from app.domain.context import MusicArtistInfo, MusicInfo
+from app.schemas.types import MediaSource
 
 
 def test_music_artist_alias_repository_keeps_ambiguous_names_separate(db):
@@ -60,3 +62,34 @@ def test_music_artist_alias_repository_retains_alias_metadata_and_manual_display
     latin_alias = next(item for item in records if item.alias_name == "Ga In")
     assert (latin_alias.alias_locale, latin_alias.alias_type, latin_alias.alias_primary) == ("en", "Artist name", True)
     assert {item.display_name for item in records} == {"手工艺人名"}
+
+
+def test_parenthesized_artist_alias_is_reused_by_a_new_batch_without_network(db):
+    """
+    括号来源整串确认后真实落库，新批次在零查询预算下仍能复用同一艺人身份。
+    """
+    repository = TransactionalMusicArtistAliasRepository(MusicArtistAliasOper(db=db.session))
+    artist = MusicArtistInfo(
+        media_source=MediaSource.MusicBrainz, media_id="artist-yuqi", name="YUQI", aliases=["우기"],
+    )
+    credit = "우기 (YUQI)"
+    queries = []
+    normalizer = MusicArtistNameNormalizer(
+        repository, lambda _identity: artist, lambda name: queries.append(name) or [artist], lambda _message: None,
+    )
+
+    assert normalizer.normalize(MusicInfo(artists=[credit])).artists == ["YUQI"]
+    records = repository.find_by_alias_key(music_artist_alias_key(credit))
+    assert [(item.musicbrainz_artist_id, item.canonical_name, item.alias_name) for item in records] == [
+        ("artist-yuqi", "YUQI", credit),
+    ]
+    assert queries == [credit, "우기", "YUQI"]
+    queries.clear()
+    offline = MusicArtistNameNormalizer(
+        repository, lambda _identity: None, lambda name: queries.append(name) or [], lambda _message: None,
+        max_lookups=0,
+    )
+    result = offline.normalize(MusicInfo(artists=[credit], album_artist=credit))
+    assert result.artists == ["YUQI"]
+    assert result.album_artist == "YUQI"
+    assert queries == []

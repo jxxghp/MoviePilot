@@ -4,11 +4,19 @@
 
 from collections.abc import Sequence
 
+import pytest
+
 from app.application.music.artistnames import (
     MusicArtistAliasInfo,
     MusicArtistAliasRecord,
     MusicArtistNameNormalizer,
+    music_artist_alias_key,
     split_music_artist_credit,
+)
+from app.application.music.observation import (
+    capture_music_recognition,
+    music_request_timeout,
+    report_music_recognition,
 )
 from app.domain.context import MusicArtistInfo, MusicInfo
 from app.schemas.types import MediaSource
@@ -434,3 +442,341 @@ def test_music_artist_name_normalizer_uses_confirmed_canonical_when_alias_detail
 
     assert result.artists == ["가인"]
     assert any("沿用已确认的 MusicBrainz 规范名" in item for item in messages)
+
+
+@pytest.fixture
+def bracket_artists() -> list[MusicArtistInfo]:
+    """
+    提供同艺人别名、团体成员关系及无关艺人的离线 MusicBrainz 候选。
+    """
+    return [
+        MusicArtistInfo(
+            media_source=MediaSource.MusicBrainz,
+            media_id="artist-yuqi",
+            name="YUQI",
+            aliases=["우기", "宋雨琦"],
+            raw_data={"relations": [
+                {"type": "member of band", "direction": "forward", "target-type": "artist",
+                 "artist": {"id": "artist-idle"}},
+            ]},
+        ),
+        MusicArtistInfo(
+            media_source=MediaSource.MusicBrainz,
+            media_id="artist-idle",
+            name="(G)I-DLE",
+            aliases=["(여자)아이들"],
+        ),
+        MusicArtistInfo(media_source=MediaSource.MusicBrainz, media_id="artist-adele", name="Adele"),
+        MusicArtistInfo(media_source=MediaSource.MusicBrainz, media_id="artist-jj", name="林俊傑", aliases=["JJ Lin"]),
+        MusicArtistInfo(media_source=MediaSource.MusicBrainz, media_id="artist-iu", name="IU", aliases=["아이유"]),
+        MusicArtistInfo(media_source=MediaSource.MusicBrainz, media_id="artist-acdc", name="AC/DC"),
+    ]
+
+
+def _normalizer_with_candidates(
+    candidates: list[MusicArtistInfo], *, max_lookups: int = 5,
+) -> tuple[MusicArtistNameNormalizer, _ArtistAliasRepository, list[str]]:
+    """
+    记录整名及括号候选查询；搜索可返回无关候选，由真实解析器判断精确匹配。
+
+    :param candidates: 搜索和 ID 详情回调使用的离线艺人列表
+    :param max_lookups: 当前解析器允许的批次查询次数
+    :return: 解析器、记录写入的仓储和搜索署名列表
+    """
+    repository = _ArtistAliasRepository()
+    queries: list[str] = []
+    normalizer = MusicArtistNameNormalizer(
+        repository,
+        lambda artist_id: next((artist for artist in candidates if artist.media_id == artist_id), None),
+        lambda name: queries.append(name) or candidates,
+        lambda _message: None,
+        max_lookups=max_lookups,
+    )
+    return normalizer, repository, queries
+
+
+@pytest.mark.parametrize(("credit", "expected"), [
+    ("우기 ((여자)아이들)", "YUQI"),
+    ("우기 (YUQI)", "YUQI"),
+    ("우기（YUQI）", "YUQI"),
+    ("우기 (YUQI) (宋雨琦)", "YUQI"),
+    ("우기 (YUQI) (YUQI)", "YUQI"),
+    ("林俊傑 (JJ Lin)", "林俊傑"),
+    ("Adele (영국)", "Adele"),
+    ("IU (아이유) 아이유", "IU"),
+])
+def test_parenthesized_credit_resolves_one_artist_and_persists_source(
+    bracket_artists: list[MusicArtistInfo], credit: str, expected: str,
+) -> None:
+    """
+    括号别名、说明和已确认的所属团体归一到主艺人，原始署名仍保存以供复用。
+    """
+    normalizer, repository, queries = _normalizer_with_candidates(bracket_artists)
+    original = MusicInfo(artists=[credit], album_artist=credit)
+
+    result = normalizer.normalize(original)
+    repeated = normalizer.normalize(original)
+
+    assert result.artists == repeated.artists == [expected]
+    assert result.album_artist == repeated.album_artist == expected
+    assert original.artists == [credit]
+    assert original.album_artist == credit
+    assert queries[0] == credit
+    assert queries.count(credit) == 1
+    assert len(queries) == len({music_artist_alias_key(query) for query in queries})
+    assert any(credit in names for _, _, names in repository.saved)
+    assert all(canonical == expected for _, canonical, _ in repository.saved)
+
+
+@pytest.mark.parametrize("credit", ["(G)I-DLE", "AC/DC", "!!!"])
+def test_artist_name_punctuation_is_preserved_before_parenthetical_fallback(
+    bracket_artists: list[MusicArtistInfo], credit: str,
+) -> None:
+    """
+    合法艺名中的括号及分隔符优先按整名匹配，纯标点名不被清洗为空。
+    """
+    normalizer, _, queries = _normalizer_with_candidates(bracket_artists)
+
+    result = normalizer.normalize(MusicInfo(artists=[credit], album_artist=credit))
+
+    assert result.artists == [credit]
+    assert result.album_artist == credit
+    assert queries == [credit]
+
+
+@pytest.mark.parametrize("credit", [
+    "우기 (YUQI", "우기 YUQI)", "우기 ((YUQI)", "우기 )YUQI(", "I (YUQI)", "(Unknown)",
+])
+def test_invalid_or_insufficient_parenthetical_primary_preserves_original(
+    bracket_artists: list[MusicArtistInfo], credit: str,
+) -> None:
+    """
+    括号不成对、无主名或主名过短时不尝试弱清洗，也不由空格别名回退绕过。
+    """
+    normalizer, repository, queries = _normalizer_with_candidates(bracket_artists)
+
+    result = normalizer.normalize(MusicInfo(artists=[credit], album_artist=credit))
+
+    assert result.artists == [credit]
+    assert result.album_artist == credit
+    assert queries == [credit]
+    assert not repository.saved
+
+
+@pytest.mark.parametrize("conflict", ["primary", "annotation", "different_id", "unrelated_group", "reverse_relation"])
+def test_parenthesized_credit_does_not_merge_conflicting_identities(
+    bracket_artists: list[MusicArtistInfo], conflict: str,
+) -> None:
+    """
+    主名或括号有歧义、两侧身份冲突及无成员关系的团体都不能生成整串别名映射。
+    """
+    credit = "우기 (YUQI)"
+    if conflict == "primary":
+        bracket_artists.append(MusicArtistInfo(media_source=MediaSource.MusicBrainz, media_id="other", name="우기"))
+    elif conflict == "annotation":
+        bracket_artists.append(MusicArtistInfo(media_source=MediaSource.MusicBrainz, media_id="other", name="YUQI"))
+    elif conflict == "different_id":
+        credit = "우기 (IU)"
+    else:
+        credit = "우기 ((여자)아이들)"
+        bracket_artists[0].raw_data["relations"] = [] if conflict == "unrelated_group" else [
+            {"type": "member of band", "direction": "backward", "target-type": "artist",
+             "artist": {"id": "artist-idle"}},
+        ]
+    normalizer, repository, _ = _normalizer_with_candidates(bracket_artists)
+
+    result = normalizer.normalize(MusicInfo(artists=[credit], album_artist=credit))
+
+    assert result.artists == [credit]
+    assert result.album_artist == credit
+    assert not repository.saved
+
+
+def test_parenthesized_original_exact_match_and_ambiguity_take_precedence(
+    bracket_artists: list[MusicArtistInfo],
+) -> None:
+    """
+    整串本就是唯一艺名时不做括号回退；整串有多个身份时也不能按主名强行合并。
+    """
+    credit = "우기 (YUQI)"
+    bracket_artists.append(MusicArtistInfo(media_source=MediaSource.MusicBrainz, media_id="whole-credit", name=credit))
+    normalizer, _, queries = _normalizer_with_candidates(bracket_artists)
+    assert normalizer.normalize(MusicInfo(artists=[credit])).artists == [credit]
+    assert queries == [credit]
+
+    bracket_artists.append(MusicArtistInfo(media_source=MediaSource.MusicBrainz, media_id="other-credit", name=credit))
+    normalizer, repository, queries = _normalizer_with_candidates(bracket_artists)
+    assert normalizer.normalize(MusicInfo(artists=[credit])).artists == [credit]
+    assert queries == [credit]
+    assert not repository.saved
+
+
+def test_parenthesized_credit_preserves_manual_display_name(bracket_artists: list[MusicArtistInfo]) -> None:
+    """
+    新的括号来源写入的是 MusicBrainz 规范名，已有人工显示名仍用于标签和目录。
+    """
+    normalizer, repository, _ = _normalizer_with_candidates(bracket_artists)
+    repository.by_id["artist-yuqi"] = [MusicArtistAliasRecord(
+        "artist-yuqi", "YUQI", "우기", music_artist_alias_key("우기"), display_name="雨琦",
+    )]
+
+    result = normalizer.normalize(MusicInfo(artists=["우기 (YUQI)"], album_artist="우기 (YUQI)"))
+
+    assert result.artists == ["雨琦"]
+    assert result.album_artist == "雨琦"
+    assert repository.saved == [("artist-yuqi", "YUQI", ["우기", "宋雨琦", "우기 (YUQI)"])]
+
+
+@pytest.mark.parametrize("request_limit", [0, 1, 2])
+def test_parenthetical_queries_share_request_budget_and_do_not_accept_partial_evidence(
+    bracket_artists: list[MusicArtistInfo], request_limit: int,
+) -> None:
+    """
+    整名、主名和括号核验共用请求额度；主名命中但括号核验额度耗尽时仍保留原名。
+    """
+    queries: list[str] = []
+
+    def search(name: str) -> list[MusicArtistInfo]:
+        """
+        模拟来源模块在实际请求前领取外层识别预算。
+        """
+        if music_request_timeout() is None:
+            return []
+        queries.append(name)
+        return bracket_artists
+
+    repository = _ArtistAliasRepository()
+    normalizer = MusicArtistNameNormalizer(repository, lambda _identity: None, search, lambda _message: None)
+    credit = "우기 (YUQI)"
+    with capture_music_recognition(request_limit=request_limit):
+        result = normalizer.normalize(MusicInfo(artists=[credit], album_artist=credit))
+
+    assert result.artists == [credit]
+    assert result.album_artist == credit
+    assert queries == [credit, "우기", "YUQI"][:request_limit]
+    assert not repository.saved
+
+
+@pytest.mark.parametrize("fail_at", ["우기 (YUQI)", "우기", "YUQI"])
+@pytest.mark.parametrize("raises", [False, True])
+def test_parenthetical_queries_do_not_treat_service_failure_as_an_unmatched_annotation(
+    bracket_artists: list[MusicArtistInfo], fail_at: str, raises: bool,
+) -> None:
+    """
+    搜索失败与空候选含义不同，任一核验请求失败都不得绕过括号或保存整串映射。
+    """
+    queries: list[str] = []
+
+    def search(name: str) -> list[MusicArtistInfo]:
+        """
+        在指定候选处抛出异常或报告来源故障，覆盖两类现有模块失败合同。
+        """
+        queries.append(name)
+        if name == fail_at:
+            if raises:
+                raise RuntimeError("MusicBrainz busy")
+            report_music_recognition("service_error", "MusicBrainz 暂时不可用")
+            return []
+        return bracket_artists
+
+    repository = _ArtistAliasRepository()
+    normalizer = MusicArtistNameNormalizer(repository, lambda _identity: None, search, lambda _message: None)
+    credit = "우기 (YUQI)"
+
+    result = normalizer.normalize(MusicInfo(artists=[credit], album_artist=credit))
+
+    assert result.artists == [credit]
+    assert result.album_artist == credit
+    assert queries[-1] == fail_at
+    assert not repository.saved
+
+
+def test_parenthetical_group_uses_verified_artist_detail(bracket_artists: list[MusicArtistInfo]) -> None:
+    """
+    搜索未包含关系时从同一主艺人的详情核验团体，不将团体 ID 写成主艺人身份。
+    """
+    detail = bracket_artists[0]
+    detail.raw_data["aliases"] = [{"name": "우기"}]
+    bracket_artists[0] = MusicArtistInfo(
+        media_source=MediaSource.MusicBrainz, media_id=detail.media_id, name=detail.name, aliases=detail.aliases,
+    )
+    normalizer, repository, _ = _normalizer_with_candidates(bracket_artists)
+    lookups: list[str] = []
+    normalizer._lookup_artist = lambda identity: lookups.append(identity) or detail
+
+    result = normalizer.normalize(MusicInfo(artists=["우기 ((여자)아이들)"]))
+
+    assert result.artists == ["YUQI"]
+    assert lookups == ["artist-yuqi"]
+    assert repository.saved[0][0] == "artist-yuqi"
+
+
+def test_parenthetical_musicbrainz_id_takes_precedence_over_name_candidates(
+    bracket_artists: list[MusicArtistInfo],
+) -> None:
+    """
+    来源已提供 MusicBrainz ID 时按身份直接读取，不让括号候选覆盖已确认的身份。
+    """
+    normalizer, _, queries = _normalizer_with_candidates(bracket_artists)
+
+    result = normalizer.normalize(MusicInfo(
+        media_source=MediaSource.MusicBrainz, media_id="recording-1", artists=["우기 (IU)"],
+        artist_ids=["artist-yuqi"],
+    ))
+
+    assert result.artists == ["YUQI"]
+    assert queries == []
+
+
+@pytest.mark.parametrize("credit", ["Unlisted (YUQI)", "Unknown 아이유 (IU)", "IU 우기 (아이유)"])
+def test_parenthetical_credit_requires_all_primary_names_to_identify_the_same_artist(
+    bracket_artists: list[MusicArtistInfo], credit: str,
+) -> None:
+    """
+    括号不能替代未知主名，括号外的混合别名串也不能包含未知或不同身份。
+    """
+    normalizer, repository, _ = _normalizer_with_candidates(bracket_artists)
+
+    result = normalizer.normalize(MusicInfo(artists=[credit], album_artist=credit))
+
+    assert result.artists == [credit]
+    assert result.album_artist == credit
+    assert not repository.saved
+
+
+@pytest.mark.parametrize("wrong_id", [False, True])
+def test_parenthetical_group_does_not_accept_missing_or_mismatched_primary_detail(
+    bracket_artists: list[MusicArtistInfo], wrong_id: bool,
+) -> None:
+    """
+    搜索无成员关系时，缺失详情或其它艺人的详情都不能证明括号团体归属。
+    """
+    detail = bracket_artists[1] if wrong_id else None
+    bracket_artists[0].raw_data = {}
+    normalizer, repository, _ = _normalizer_with_candidates(bracket_artists)
+    normalizer._lookup_artist = lambda _identity: detail
+    credit = "우기 ((여자)아이들)"
+
+    result = normalizer.normalize(MusicInfo(artists=[credit], album_artist=credit))
+
+    assert result.artists == [credit]
+    assert result.album_artist == credit
+    assert not repository.saved
+
+
+@pytest.mark.parametrize("primary", ["Various Artists", "VA", "群星"])
+def test_parenthetical_collective_credit_keeps_the_existing_no_normalization_contract(primary: str) -> None:
+    """
+    合辑通用署名添加括号说明后仍不能解析成普通艺人，也不保存来源映射。
+    """
+    normalizer, repository, queries = _normalizer_with_candidates([
+        MusicArtistInfo(media_source=MediaSource.MusicBrainz, media_id="collective", name=primary),
+    ])
+    credit = f"{primary} (Compilation)"
+
+    result = normalizer.normalize(MusicInfo(artists=[credit], album_artist=credit))
+
+    assert result.artists == [credit]
+    assert result.album_artist == credit
+    assert queries == [credit]
+    assert not repository.saved
