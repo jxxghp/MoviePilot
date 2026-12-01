@@ -5,6 +5,7 @@
 import base64
 import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -40,6 +41,19 @@ def isolated_protocol(monkeypatch):
         app_domain=INSTANCE, passkey_native_instance_urls="", passkey_native_ios_origin=ORIGIN,
         passkey_native_android_origin="", passkey_native_harmony_origin="", passkey_require_uv=True,
     )
+    confirmed = []
+
+    def update(_key, mutation):
+        """
+        在隔离内存中执行持久化端口的原子合并，禁止测试访问真实配置。
+        """
+        result, values = mutation(list(confirmed))
+        confirmed[:] = values
+        return result
+
+    configuration = SimpleNamespace(get=lambda _key: list(confirmed), update_atomically=update)
+    monkeypatch.setattr(policy, "get_configured_system_config", lambda: configuration)
+    config.confirmed_native_urls = confirmed
     monkeypatch.setattr(policy, "get_api_runtime_config_snapshot", lambda: config)
     return config
 
@@ -335,3 +349,78 @@ def test_valid_android_origin_and_explicit_instance_alias(isolated_protocol):
     assert PassKeyHelper.get_native_origins("android") == [origin]
     assert PassKeyHelper.native_instance_urls() == [INSTANCE, "http://[::1]:3000/mp", "https://nas.example/mp"]
     assert len(PassKeyHelper.native_challenge("https://nas.example/mp/")) == 69
+
+
+@pytest.mark.parametrize("vector", json.loads(
+    (Path(__file__).resolve().parents[2] / "fixtures/security/native-passkey-addresses.json").read_text(encoding="utf-8"),
+))
+def test_native_address_contract_matches_clients(vector):
+    """
+    与原生 Swift/Rust 共用同一组规范化向量，保留编码斜杠并匹配 MPN1 字节。
+    """
+    assert PassKeyHelper.normalize_native_instance_url(vector["input"]) == vector["expected"]
+
+
+@pytest.mark.parametrize("value", [
+    "https://user@nas.example/mp", "https://nas.example/mp?", "https://nas.example/mp#",
+    "https://nas.example/a%2", "https://nas.example:0/mp", "https://nas.example/a\\b",
+])
+def test_native_address_refuses_ambiguous_boundaries(value):
+    """
+    用户信息、查询/片段、非法转义和端口不能进入入口白名单。
+    """
+    with pytest.raises(ValueError):
+        PassKeyHelper.normalize_native_instance_url(value)
+
+
+def test_confirmed_instance_enables_first_key_and_preserves_other_entries(account, isolated_protocol):
+    """
+    全新实例经管理员确认即可注册第一把密钥，重复确认幂等且不覆盖其它入口。
+    """
+    isolated_protocol.app_domain = ""
+    assert PassKeyHelper.native_status_reason("ios", INSTANCE) == "instance_url_not_configured"
+    PassKeyHelper.confirm_native_instance_url(INSTANCE + "/")
+    PassKeyHelper.confirm_native_instance_url(INSTANCE)
+    alias = "http://192.168.1.2:3001"
+    PassKeyHelper.confirm_native_instance_url(alias)
+    assert isolated_protocol.confirmed_native_urls == [INSTANCE, alias]
+    status = endpoint.native_passkey_status("ios", account[1], instance_url=INSTANCE).data
+    assert status == {"available": True, "enabled": False, "reason": None}
+    result, _ = register(account)
+    assert result.success
+    assert PassKeyHelper.native_status_reason("ios", "https://unconfirmed.example") == "instance_url_mismatch"
+
+
+def test_instance_confirmation_requires_authenticated_administrator(account, isolated_protocol):
+    """
+    通过真实管理员依赖检查普通用户不能增信任入口，管理员只添加自己明确提交的地址。
+    """
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+    app.include_router(endpoint.router)
+    user = account[0]
+    app.dependency_overrides[endpoint.get_current_active_user] = lambda: user
+    app.dependency_overrides[endpoint.get_passkey_service] = lambda: account[1]
+    with TestClient(app) as client:
+        body = {"platform": "ios", "instance_url": INSTANCE}
+        assert client.post("/passkey/native/instance", json=body).status_code == 403
+        assert isolated_protocol.confirmed_native_urls == []
+        user.is_superuser = True
+        assert client.post("/passkey/native/instance", json=body).status_code == 200
+        assert isolated_protocol.confirmed_native_urls == [INSTANCE]
+        assert client.post("/passkey/native/instance", json={**body, "instance_url": "https://user@nas.example"}).status_code == 400
+        assert client.post("/passkey/native/instance", json={**body, "platform": "android"}).status_code == 400
+        assert isolated_protocol.confirmed_native_urls == [INSTANCE]
+
+
+def test_instance_confirmation_limit_does_not_drop_previous_addresses(isolated_protocol):
+    """
+    达到配置上限后拒绝新地址，原有允许入口保持完整且原子更新不覆盖。
+    """
+    existing = [f"https://instance{i}.example" for i in range(32)]
+    isolated_protocol.confirmed_native_urls[:] = existing
+    with pytest.raises(ValueError, match="上限"):
+        PassKeyHelper.confirm_native_instance_url("https://one-more.example")
+    assert isolated_protocol.confirmed_native_urls == existing

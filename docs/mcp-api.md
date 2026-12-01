@@ -4,7 +4,7 @@
 
 ### App 原生通行密钥（REST）
 
-新增 `/api/v1/mfa/passkey/native/status` 及 `register/start`、`register/finish`、
+新增 `/api/v1/mfa/passkey/native/status`、管理员确认当前入口的 `native/instance` 及 `register/start`、`register/finish`、
 `authenticate/start`、`authenticate/finish`。原生 RP 固定为 `movie-pilot.org`，账号和令牌仍属于当前实例；
 不增加 MCP operation。start 请求必须带 `platform` 与管理员已声明的 `instance_url`，
 注册另需当前登录身份。finish 请求带标准 WebAuthn `credential` 和一次性 `transaction_token`。

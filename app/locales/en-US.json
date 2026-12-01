@@ -708,7 +708,14 @@
     "该平台的原生通行密钥尚未配置": "Native passkeys are not configured for this platform",
     "请将当前实例地址加入 APP_DOMAIN 或 PASSKEY_NATIVE_INSTANCE_URLS": "Add the current instance URL to APP_DOMAIN or PASSKEY_NATIVE_INSTANCE_URLS",
     "生成注册选项失败，请稍后重试": "Failed to generate registration options. Try again later",
-    "原生认证器来源不受信任，无法完成注册": "The native authenticator origin is not trusted. Registration cannot continue"
+    "原生认证器来源不受信任，无法完成注册": "The native authenticator origin is not trusted. Registration cannot continue",
+    "当前平台尚未启用原生通行密钥": "Native passkeys are not enabled for this platform",
+    "原生通行密钥入口配置无效": "Invalid native passkey instance address configuration",
+    "允许入口已达上限，请先由管理员清理旧地址": "The instance address limit has been reached; ask an administrator to remove old addresses first",
+    "无效实例地址": "Invalid instance address",
+    "无效实例主机": "Invalid instance host",
+    "无效实例路径": "Invalid instance path",
+    "无效实例端口": "Invalid instance port"
   },
   "message_patterns": [
     {

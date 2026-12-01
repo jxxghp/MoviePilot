@@ -2,7 +2,7 @@
 多因素认证 API 输出模型。
 """
 
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, RootModel
 
@@ -59,3 +59,12 @@ class PasskeyInfo(BaseModel):
     transports: Optional[str] = Field(default=None, description="通行密钥支持的传输方式")
     client: str = Field(default="web", description="凭据注册方式：web 或 native")
     platform: Optional[str] = Field(default=None, description="原生凭据最初注册的平台")
+
+
+class NativePasskeyInstanceSetup(BaseModel):
+    """
+    已认证管理员明确确认当前 App 的原生通行密钥入口。
+    """
+
+    platform: Literal["ios", "android", "harmony"] = Field(description="当前官方 App 的原生平台")
+    instance_url: str = Field(min_length=1, max_length=2048, description="管理员在确认框中核对的完整实例入口")

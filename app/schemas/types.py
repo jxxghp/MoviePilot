@@ -436,6 +436,8 @@ class SystemConfigKey(Enum):
     Notifications = "Notifications"
     # App 中心推送自动接入的内部凭据状态；按服务地址隔离，不通过通知渠道配置下发
     AppPushCredentials = "AppPushCredentials"
+    # 管理员在官方 App 中明确确认的原生通行密钥实例入口
+    NativePasskeyInstanceUrls = "NativePasskeyInstanceUrls"
     # 通知场景开关设置
     NotificationSwitchs = "NotificationSwitchs"
     # 目录配置

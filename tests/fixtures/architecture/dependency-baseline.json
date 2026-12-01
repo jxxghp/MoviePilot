@@ -953,8 +953,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10721,
-  "edge_sha256": "d7f5601b129d44cbface58410beb7d03645f856d6f38bef3d4f16c1fdc2a3252",
+  "edge_count": 10725,
+  "edge_sha256": "9742d9fab612c89b75609d0602f18fd7da9c284598a21164fd176fd24120ef28",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4432,8 +4432,12 @@
     "app.application.security.image -> app.application.site.query",
     "app.application.security.passkey -> app.application",
     "app.application.security.passkey -> app.application.configuration",
+    "app.application.security.passkey -> app.application.security",
+    "app.application.security.passkey -> app.application.security.address",
     "app.application.security.passkey -> app.runtime",
     "app.application.security.passkey -> app.runtime.log",
+    "app.application.security.passkey -> app.schemas",
+    "app.application.security.passkey -> app.schemas.types",
     "app.application.security.token -> app.application",
     "app.application.security.token -> app.application.configuration",
     "app.application.security.token -> app.runtime",
@@ -11678,7 +11682,7 @@
     "app.workflow.actions.transfer_file -> app.workflow",
     "app.workflow.actions.transfer_file -> app.workflow.actions"
   ],
-  "module_count": 1208,
+  "module_count": 1209,
   "modules": [
     "app",
     "app.adapters",
@@ -12079,6 +12083,7 @@
     "app.application.search.session",
     "app.application.search.state",
     "app.application.security",
+    "app.application.security.address",
     "app.application.security.auth",
     "app.application.security.authorization",
     "app.application.security.cookie",

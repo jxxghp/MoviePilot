@@ -1553,6 +1553,11 @@
       "enum_name": "MountedLocalDiskDeleteEmptyDirs",
       "source_file": "app/schemas/types.py"
     },
+    "NativePasskeyInstanceUrls": {
+      "description": "管理员在官方 App 中明确确认的原生通行密钥实例入口",
+      "enum_name": "NativePasskeyInstanceUrls",
+      "source_file": "app/schemas/types.py"
+    },
     "NotificationClearBefore": {
       "description": "通知中心清理时间",
       "enum_name": "NotificationClearBefore",

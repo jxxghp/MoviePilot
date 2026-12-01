@@ -4,8 +4,10 @@
 
 ## 实例配置
 
+新安装无需手工填写域名环境变量：管理员先用密码/OTP 登录 App，打开“设置 → 通行密钥 → 启用当前地址”，核对弹窗中的完整入口后确认，再添加第一把 App 密钥。确认记录保存在当前实例系统配置中，三端共用。普通用户不能声明入口；匿名请求、Host 头和登录探测都不会自动添加信任地址。已有原生凭据后才显示登录页通行密钥按钮。
+
 - `APP_DOMAIN`：完整实例入口，例如 `https://nas.example/moviepilot`（未写协议时按 `https://` 规范化）。自动加入原生认证允许列表。
-- `PASSKEY_NATIVE_INSTANCE_URLS`：逗号分隔的额外入口，例如内网地址、备用域名或反代子路径。只有管理员可以声明；不能使用通配符。未声明的入口无法注册或登录。
+- `PASSKEY_NATIVE_INSTANCE_URLS`：逗号分隔的额外入口，例如内网地址、备用域名或反代子路径。只有管理员可以声明；不能使用通配符。也可通过 App 的“启用当前地址”添加允许入口，最多 32 个；未声明的入口无法注册或登录。
 - `PASSKEY_NATIVE_IOS_ORIGIN`：默认 `https://movie-pilot.org`，仍必须在最终安装包和官方域名完成 Associated Domains 关联。
 - `PASSKEY_NATIVE_ANDROID_ORIGIN`：默认内置官方正式 APK 签名证书来源 `android:apk-key-hash:EMhXiAVptikj1He-2TWXkQOJ0ODMwVzfYSDteTSTSgw`（对应 `https://movie-pilot.org/.well-known/assetlinks.json` 中的证书 SHA-256 无填充 Base64URL）。不能填写调试证书或仅凭包名信任安装包。轮换期间可逗号分隔受信任证书来源。
 - `PASSKEY_NATIVE_HARMONY_ORIGIN`：默认 `https://movie-pilot.org`（对应 `https://movie-pilot.org/.well-known/applinking.json`）。仍需在华为控制台完成 App Linking 域名验证并在 HarmonyOS 6.0+ 正式签名包真机核验实际 `clientDataJSON` 来源；若平台返回不同的原生来源，须先更新校验契约与对应测试，不能临时跳过来源验证。
@@ -19,6 +21,7 @@
 | 接口 | 认证 | 请求与响应 |
 |---|---|---|
 | `GET /native/status?platform=...&instance_url=...` | 匿名 | 标准包装 `data={available,enabled,reason}`；`instance_url` 可选，传入时会核验该地址是否已声明；`available` 表示配置具备签发条件，`enabled` 还要求本实例已有原生凭据，`reason` 在不可用时返回 `platform_not_configured`、`instance_url_not_configured` 或 `instance_url_mismatch` |
+| `POST /native/instance` | 活跃管理员 | `{platform,instance_url}`；明确确认后幂等、原子追加允许入口，返回与 status 相同的数据；普通用户 403，非法入口/禁用平台 400 |
 | `POST /native/register/start` | 当前活跃用户 | `{platform,instance_url,name?}`；标准包装 `data={options,transaction_token}` |
 | `POST /native/register/finish` | 同一用户 | `{credential,transaction_token}`；标准成功/失败包装 |
 | `POST /native/authenticate/start` | 匿名 | `{platform,instance_url,username?}`；标准包装 `data={options,transaction_token}` |
@@ -32,7 +35,7 @@
 
 原生 challenge 解码后固定为 69 字节：`MPN1\0`（5 字节）+ `SHA-256(规范化完整实例入口)`（32 字节）+ 安全随机数（32 字节）。三端必须在调起系统认证器前验证标记和当前实例摘要，防止恶意实例转发另一实例的挑战；仅校验固定 RP 不足以提供这项隔离。
 
-服务端保存一次性事务令牌、挑战、注册/登录用途、native 类别、固定 RP、平台、签发时精确来源列表、预绑定用户及当前实例允许的凭据列表。完成接口先原子消费事务，再校验全部边界；来源与当前配置取交集以支持撤销。任何完成尝试都会使事务失效。原生流程始终要求用户验证，不随网页 `PASSKEY_REQUIRE_UV` 降级。
+服务端保存一次性事务令牌、挑战、注册/登录用途、native 类别、固定 RP、平台、签发时精确来源列表、预绑定用户及当前实例允许的凭据列表。完成接口先原子消费事务，再校验全部边界；来源与当前配置取交集以支持撤销。实例入口按非过渡 UTS46、压缩 IPv6、UTF-8 路径及大写百分号转义规范化，保留编码斜杠；后台与 App 的同源黄金向量共同约束 MPN1 摘要。任何完成尝试都会使事务失效。原生流程始终要求用户验证，不随网页 `PASSKEY_REQUIRE_UV` 降级。
 
 注册 user handle 为当前实例当前用户的 32 字节随机标识，从本实例该用户已有原生记录复用；不能由用户名、数据库 ID 或 APP_DOMAIN 确定性派生。相同用户名或 localhost 配置的不同实例仍互相隔离。系统凭据 ID 必须属于签发时允许列表和当前数据库用户，客户端不能自报用户范围。
 

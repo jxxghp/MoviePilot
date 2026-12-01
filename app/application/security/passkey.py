@@ -10,8 +10,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Protocol, Tuple
 from urllib.parse import urlparse
 
-from app.application.configuration import get_api_runtime_config_snapshot
+from app.application.configuration import get_api_runtime_config_snapshot, get_configured_system_config
+from app.application.security.address import normalize_native_instance_url
 from app.runtime.log import logger
+from app.schemas.types import SystemConfigKey
 
 # webauthn 约 14MB，只在 Passkey 注册与登录时才用到，改为方法内导入，避免随 API 路由加载常驻
 if TYPE_CHECKING:
@@ -257,7 +259,12 @@ class PassKeyHelper:
         app_domain = (config.app_domain or "").strip()
         if app_domain and "://" not in app_domain:
             app_domain = f"https://{app_domain}"
-        configured = [app_domain, *config.passkey_native_instance_urls.split(",")]
+        confirmed = get_configured_system_config().get(SystemConfigKey.NativePasskeyInstanceUrls)
+        if confirmed is None:
+            confirmed = []
+        if not isinstance(confirmed, list) or any(not isinstance(value, str) for value in confirmed):
+            raise ValueError("原生通行密钥入口配置无效")
+        configured = [app_domain, *config.passkey_native_instance_urls.split(","), *confirmed]
         urls = []
         for value in configured:
             if not value.strip():
@@ -305,19 +312,37 @@ class PassKeyHelper:
         :return: 去除尾斜线、统一主机大小写和默认端口的地址
         :raises ValueError: 地址不合法时拒绝认证
         """
-        parsed = urlparse(value)
-        if (parsed.scheme not in ("https", "http") or not parsed.hostname or parsed.username
-                or parsed.password or parsed.query or parsed.fragment or parsed.params
-                or any(character.isspace() for character in value)):
-            raise ValueError("无效实例地址")
-        host = parsed.hostname.encode("idna").decode("ascii").lower()
-        if ":" in host:
-            host = f"[{host}]"
-        port = parsed.port
-        if port is not None and not 1 <= port <= 65535:
-            raise ValueError("无效实例端口")
-        authority = host if port in (None, 443 if parsed.scheme == "https" else 80) else f"{host}:{port}"
-        return f"{parsed.scheme}://{authority}{parsed.path.rstrip('/')}"
+        return normalize_native_instance_url(value)
+
+    @staticmethod
+    def confirm_native_instance_url(value: str) -> str:
+        """
+        在管理员明确确认后原子追加当前入口，保留并发确认的其他地址。
+
+        :param value: 已认证管理员在 App 中确认的当前连接地址
+        :return: 实际保存的规范入口
+        :raises ValueError: 配置损坏、地址无效或已达到入口数量上限
+        """
+        normalized = normalize_native_instance_url(value)
+
+        def append(current: Any) -> tuple[str, list[str]]:
+            """
+            在配置写锁内幂等追加，禁止覆盖其他管理员刚确认的别名。
+
+            :param current: 当前持久化允许列表，未设置时为 None
+            :return: 确认入口与合并后的完整列表
+            :raises ValueError: 现有配置无效或包含过多入口
+            """
+            values = [] if current is None else current
+            if not isinstance(values, list) or any(not isinstance(item, str) for item in values):
+                raise ValueError("原生通行密钥入口配置无效")
+            if normalized in values:
+                return normalized, values
+            if len(values) >= 32:
+                raise ValueError("允许入口已达上限，请先由管理员清理旧地址")
+            return normalized, [*values, normalized]
+
+        return get_configured_system_config().update_atomically(SystemConfigKey.NativePasskeyInstanceUrls, append)
 
     @staticmethod
     def native_challenge(instance_url: str) -> bytes:
