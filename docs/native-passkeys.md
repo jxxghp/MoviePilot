@@ -4,11 +4,11 @@
 
 ## 实例配置
 
-- `APP_DOMAIN`：完整实例入口，例如 `https://nas.example/moviepilot`。自动加入原生认证允许列表。
+- `APP_DOMAIN`：完整实例入口，例如 `https://nas.example/moviepilot`（未写协议时按 `https://` 规范化）。自动加入原生认证允许列表。
 - `PASSKEY_NATIVE_INSTANCE_URLS`：逗号分隔的额外入口，例如内网地址、备用域名或反代子路径。只有管理员可以声明；不能使用通配符。未声明的入口无法注册或登录。
 - `PASSKEY_NATIVE_IOS_ORIGIN`：默认 `https://movie-pilot.org`，仍必须在最终安装包和官方域名完成 Associated Domains 关联。
-- `PASSKEY_NATIVE_ANDROID_ORIGIN`：默认空。正式 APK 签名证书 SHA-256 的无填充 Base64URL 值，前缀为 `android:apk-key-hash:`。不能填写调试证书或仅凭包名信任安装包。轮换期间可逗号分隔受信任证书来源。
-- `PASSKEY_NATIVE_HARMONY_ORIGIN`：默认空。只有经目标系统与正式签名核验的来源才可启用；当前协议仅接受固定 RP 的精确 HTTPS 来源。若平台返回不同的原生来源，须先更新校验契约与对应测试，不能临时跳过来源验证。
+- `PASSKEY_NATIVE_ANDROID_ORIGIN`：默认内置官方正式 APK 签名证书来源 `android:apk-key-hash:EMhXiAVptikj1He-2TWXkQOJ0ODMwVzfYSDteTSTSgw`（对应 `https://movie-pilot.org/.well-known/assetlinks.json` 中的证书 SHA-256 无填充 Base64URL）。不能填写调试证书或仅凭包名信任安装包。轮换期间可逗号分隔受信任证书来源。
+- `PASSKEY_NATIVE_HARMONY_ORIGIN`：默认 `https://movie-pilot.org`（对应 `https://movie-pilot.org/.well-known/applinking.json`）。仍需在华为控制台完成 App Linking 域名验证并在 HarmonyOS 6.0+ 正式签名包真机核验实际 `clientDataJSON` 来源；若平台返回不同的原生来源，须先更新校验契约与对应测试，不能临时跳过来源验证。
 
 推荐使用有效 TLS 的 HTTPS 实例。内网 HTTP 的链路不提供保密性，固定 RP 不能保护被窃取的会话令牌；自签名 TLS 也须由用户独立确认信任。配置入口会规范化协议、主机、默认端口和尾斜线，保留非默认端口及反代路径。别名之间的账号归属仍由同一个实例数据库决定。
 
@@ -18,7 +18,7 @@
 
 | 接口 | 认证 | 请求与响应 |
 |---|---|---|
-| `GET /native/status?platform=...` | 匿名 | 标准包装 `data={available,enabled}`；available 表示配置具备签发条件，enabled 还要求本实例已有原生凭据，不表示设备能力或域名关联已验收 |
+| `GET /native/status?platform=...&instance_url=...` | 匿名 | 标准包装 `data={available,enabled,reason}`；`instance_url` 可选，传入时会核验该地址是否已声明；`available` 表示配置具备签发条件，`enabled` 还要求本实例已有原生凭据，`reason` 在不可用时返回 `platform_not_configured`、`instance_url_not_configured` 或 `instance_url_mismatch` |
 | `POST /native/register/start` | 当前活跃用户 | `{platform,instance_url,name?}`；标准包装 `data={options,transaction_token}` |
 | `POST /native/register/finish` | 同一用户 | `{credential,transaction_token}`；标准成功/失败包装 |
 | `POST /native/authenticate/start` | 匿名 | `{platform,instance_url,username?}`；标准包装 `data={options,transaction_token}` |

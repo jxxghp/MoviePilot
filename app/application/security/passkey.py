@@ -21,6 +21,11 @@ PASSKEY_CHALLENGE_TTL_SECONDS = 5 * 60
 PasskeyChallengePurpose = Literal["authentication", "registration"]
 PasskeyClient = Literal["web", "native"]
 NativePasskeyPlatform = Literal["ios", "android", "harmony"]
+NativePasskeyUnavailableReason = Literal[
+    "platform_not_configured",
+    "instance_url_not_configured",
+    "instance_url_mismatch",
+]
 NATIVE_PASSKEY_RP_ID = "movie-pilot.org"
 
 
@@ -249,7 +254,10 @@ class PassKeyHelper:
         :return: 规范化的实例入口列表；APP_DOMAIN 与额外入口均可使用
         """
         config = get_api_runtime_config_snapshot()
-        configured = [config.app_domain or "", *config.passkey_native_instance_urls.split(",")]
+        app_domain = (config.app_domain or "").strip()
+        if app_domain and "://" not in app_domain:
+            app_domain = f"https://{app_domain}"
+        configured = [app_domain, *config.passkey_native_instance_urls.split(",")]
         urls = []
         for value in configured:
             if not value.strip():
@@ -261,6 +269,32 @@ class PassKeyHelper:
             if normalized not in urls:
                 urls.append(normalized)
         return urls
+
+    @staticmethod
+    def native_status_reason(
+        platform: NativePasskeyPlatform,
+        instance_url: Optional[str] = None,
+    ) -> Optional[NativePasskeyUnavailableReason]:
+        """
+        检查指定平台与可选实例地址是否满足原生通行密钥签发条件，不可用时返回原因标识。
+
+        :param platform: 原生客户端平台
+        :param instance_url: 可选的客户端当前连接地址；传入时会核验其是否已声明
+        :return: 满足条件返回 None，否则返回对应的不可用原因标识
+        """
+        if not PassKeyHelper.get_native_origins(platform):
+            return "platform_not_configured"
+        allowed_urls = PassKeyHelper.native_instance_urls()
+        if not allowed_urls:
+            return "instance_url_not_configured"
+        if instance_url is not None and instance_url.strip():
+            try:
+                normalized = PassKeyHelper.normalize_native_instance_url(instance_url.strip())
+            except ValueError:
+                return "instance_url_mismatch"
+            if normalized not in allowed_urls:
+                return "instance_url_mismatch"
+        return None
 
     @staticmethod
     def normalize_native_instance_url(value: str) -> str:

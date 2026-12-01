@@ -38,8 +38,12 @@ class NativePasskeyStatusData(BaseModel):
     指定原生平台的固定 RP 配置及本地凭据可用状态。
     """
 
-    available: bool = Field(description="服务端是否配置了该平台的精确受信任 Origin")
+    available: bool = Field(description="服务端是否配置了该平台的精确受信任 Origin 及允许的实例入口")
     enabled: bool = Field(description="当前实例是否已有该平台可使用的原生通行密钥")
+    reason: Optional[str] = Field(
+        default=None,
+        description="不可用时的原因标识：platform_not_configured、instance_url_not_configured 或 instance_url_mismatch",
+    )
 
 
 class PasskeyInfo(BaseModel):

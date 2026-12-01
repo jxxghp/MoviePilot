@@ -820,11 +820,11 @@ class ConfigModel(BaseModel):
         description='原生 Passkey iOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换',
     )
     PASSKEY_NATIVE_ANDROID_ORIGIN: str = Field(
-        default='',
+        default='android:apk-key-hash:EMhXiAVptikj1He-2TWXkQOJ0ODMwVzfYSDteTSTSgw',
         description='原生 Passkey Android 客户端允许的 android:apk-key-hash Origin；逗号分隔用于签名身份轮换',
     )
     PASSKEY_NATIVE_HARMONY_ORIGIN: str = Field(
-        default='',
+        default='https://movie-pilot.org',
         description='原生 Passkey HarmonyOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换',
     )
     PASSKEY_NATIVE_INSTANCE_URLS: str = Field(

@@ -546,15 +546,17 @@ def passkey_authenticate_finish(
 def native_passkey_status(
     platform: NativePasskeyPlatform,
     service: PasskeyService = Depends(get_passkey_service),
+    instance_url: Optional[str] = None,
 ) -> Any:
     """
-    返回平台 Origin 配置与本实例原生凭据可用状态，不返回任何凭据资料。
+    返回平台 Origin 配置、实例入口核验结果与本实例原生凭据可用状态，不返回任何凭据资料。
     """
-    available = bool(PassKeyHelper.get_native_origins(platform)) and bool(PassKeyHelper.native_instance_urls())
+    reason = PassKeyHelper.native_status_reason(platform, instance_url=instance_url)
+    available = reason is None
     enabled = available and bool(_native_credentials(service.list()))
     return _SchemaResponse(
         success=True,
-        data={"available": available, "enabled": enabled},
+        data={"available": available, "enabled": enabled, "reason": reason},
     )
 
 

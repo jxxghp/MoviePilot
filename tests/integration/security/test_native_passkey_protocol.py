@@ -240,10 +240,48 @@ def test_native_finish_rejects_web_challenge_before_verification():
 
 def test_platform_not_configured_is_unavailable(account):
     """
-    未验证生产签名的 Android 与 HarmonyOS 默认不启用原生入口。
+    未配置平台 Origin 时不可用，并返回 platform_not_configured 原因。
     """
     for platform in ("android", "harmony"):
-        assert not endpoint.native_passkey_status(platform, account[1]).data["available"]
+        status = endpoint.native_passkey_status(platform, account[1]).data
+        assert status["available"] is False
+        assert status["enabled"] is False
+        assert status["reason"] == "platform_not_configured"
+
+
+def test_default_android_and_harmony_origins_are_valid(isolated_protocol):
+    """
+    默认配置内置官方三端受信任 Origin，免除普通用户手工填写环境变量。
+    """
+    from app.runtime.config import Settings
+
+    default_android = Settings.model_fields["PASSKEY_NATIVE_ANDROID_ORIGIN"].default
+    default_harmony = Settings.model_fields["PASSKEY_NATIVE_HARMONY_ORIGIN"].default
+    assert default_android == "android:apk-key-hash:EMhXiAVptikj1He-2TWXkQOJ0ODMwVzfYSDteTSTSgw"
+    assert default_harmony == "https://movie-pilot.org"
+    isolated_protocol.passkey_native_android_origin = default_android
+    isolated_protocol.passkey_native_harmony_origin = default_harmony
+    assert PassKeyHelper.get_native_origins("android") == [default_android]
+    assert PassKeyHelper.get_native_origins("harmony") == [default_harmony]
+
+
+def test_status_reports_missing_or_mismatched_instance_url_and_normalizes_bare_app_domain(account, isolated_protocol):
+    """
+    未配置域名或当前地址不在允许列表时返回明确 reason；未带协议头的 APP_DOMAIN 按 https 规范化。
+    """
+    isolated_protocol.app_domain = ""
+    isolated_protocol.passkey_native_instance_urls = ""
+    missing = endpoint.native_passkey_status("ios", account[1], instance_url="https://nas.example").data
+    assert missing == {"available": False, "enabled": False, "reason": "instance_url_not_configured"}
+
+    isolated_protocol.app_domain = "nas.example/moviepilot/"
+    assert PassKeyHelper.native_instance_urls() == ["https://nas.example/moviepilot"]
+
+    matched = endpoint.native_passkey_status("ios", account[1], instance_url="https://nas.example/moviepilot/").data
+    assert matched == {"available": True, "enabled": False, "reason": None}
+
+    mismatch = endpoint.native_passkey_status("ios", account[1], instance_url="http://192.168.1.10:3000").data
+    assert mismatch == {"available": False, "enabled": False, "reason": "instance_url_mismatch"}
 
 
 def test_native_always_requires_uv_when_web_policy_is_disabled(account, isolated_protocol):
