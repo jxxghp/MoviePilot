@@ -2,6 +2,8 @@
 导入正式版本通知配置，生成连接及通知、交互资源和运行态服务投影。
 """
 
+from typing import cast
+
 import app.application.messaging.channel as channel_platform
 from app.application.messaging.channel.rules import migrate_notification_rules
 from app.schemas.channel import (
@@ -182,9 +184,32 @@ def project_runtime_channels(settings: ChannelSettings) -> list[NotificationConf
     return result
 
 
-def project_legacy_channels(settings: ChannelSettings) -> list[dict[str, JsonData]]:
+def legacy_target_values(connection: ChannelConnection, route: NotificationRoute) -> dict[str, JsonData]:
     """
-    为 Notifications 对外兼容接口提供脱敏服务列表，私有参数由宿主保留。
+    读取内置实现声明的旧客户端地址，旧版第三方平台扩展可省略这项能力。
     """
-    return [conf.model_dump(mode="json", exclude={"notification_enabled", "interaction_enabled", "interaction_policy", "notification_rules", "identity_namespace", "config"})
-            | {"config": {}} for conf in project_runtime_channels(settings)]
+    platform = channel_platform.platform_catalog().get(connection.provider)
+    project = getattr(platform, "legacy_target_values", None)
+    return cast(dict[str, JsonData], project(route)) if callable(project) else {}
+
+
+def project_legacy_channels(
+    settings: ChannelSettings, *, editable: bool = False,
+) -> list[dict[str, JsonData]]:
+    """
+    为旧客户端返回可回填的非敏感参数及旧版默认通知地址。
+    """
+    result = []
+    for conf in project_runtime_channels(settings):
+        values: dict[str, JsonData] = {}
+        if editable:
+            connection = settings.connections[conf.id]
+            route = settings.notifications.get(conf.id)
+            values = provider_form_values(connection)
+            if route:
+                values.update(legacy_target_values(connection, route))
+        result.append(conf.model_dump(mode="json", exclude={
+            "notification_enabled", "interaction_enabled", "interaction_policy",
+            "notification_rules", "identity_namespace", "config",
+        }) | {"config": values})
+    return result

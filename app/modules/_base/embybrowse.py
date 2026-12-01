@@ -157,7 +157,7 @@ def emby_build_auth_headers(
 
 def emby_set_played(
     host: str, item_id: str, *, played: bool, user_token: str,
-    username: Optional[str] = None, server_type: str = "emby",
+    username: Optional[str] = None, remote_user_id: Optional[str] = None, server_type: str = "emby",
 ) -> bool:
     """
     用绑定令牌写入单条媒体的已播放状态，不使用配置用户或播放事件兜底。
@@ -167,6 +167,7 @@ def emby_set_played(
     :param played: True 使用 POST 标记，False 使用 DELETE 取消
     :param user_token: 当前 MoviePilot 用户绑定的远端令牌
     :param username: 绑定时认证的远端用户名，用于旧 Emby 身份查询兼容
+    :param remote_user_id: 可选已持久化的远端用户标识，优先免除 Users/Me 探测
     :param server_type: emby 或 jellyfin，决定已播放接口路径
     :return: 服务端明确确认写入时为 True，鉴权或协议失败时为 False
     """
@@ -175,7 +176,9 @@ def emby_set_played(
     request = RequestUtils(
         headers=emby_build_auth_headers(user_token, server_type=server_type), timeout=15,
     )
-    user_id = emby_bound_user_id(request, host, user_token, username=username)
+    user_id = emby_bound_user_id(
+        request, host, user_token, username=username, user_id=remote_user_id,
+    )
     if not user_id:
         return False
     prefix = "" if server_type == "jellyfin" else "emby/"
@@ -325,6 +328,32 @@ def _image_url(
     if cfg.image_api_key and cfg.api_key:
         query["api_key"] = cfg.api_key
     base = f"{cfg.host}Items/{quote(str(item_id), safe='')}/Images/{image_type}"
+    return f"{base}?{urlencode(query)}" if query else base
+
+
+def emby_chapter_image_url(
+    cfg: EmbyBrowseConfig,
+    item_id: Optional[str],
+    index: int,
+    max_width: Optional[int] = 320,
+) -> Optional[str]:
+    """
+    构造 Emby 系章节缩略图的上游地址。
+
+    :param cfg: Emby 系协议配置
+    :param item_id: 媒体服务器条目标识
+    :param index: 章节在媒体服务器中的图片索引
+    :param max_width: 可选最大宽度像素，控制移动端流量
+    :return: 完整图片地址，缺少标识时返回 None
+    """
+    if not cfg.host or not item_id:
+        return None
+    query: dict[str, Any] = {}
+    if max_width:
+        query["maxWidth"] = max_width
+    if cfg.image_api_key and cfg.api_key:
+        query["api_key"] = cfg.api_key
+    base = f"{cfg.host}Items/{quote(str(item_id), safe='')}/Images/Chapter/{int(index)}"
     return f"{base}?{urlencode(query)}" if query else base
 
 
@@ -618,8 +647,15 @@ def _parse_chapters(raw: Any, duration_ms: Optional[int]) -> list[MediaServerCha
     if not isinstance(raw, list):
         return []
     return MediaServerChapter.from_entries(
-        [(chapter.get("StartPositionTicks"), chapter.get("Name"))
-         for chapter in raw if isinstance(chapter, Mapping)],
+        [
+            (
+                chapter.get("StartPositionTicks"),
+                chapter.get("Name"),
+                index if chapter.get("ImageTag") else None,
+            )
+            for index, chapter in enumerate(raw)
+            if isinstance(chapter, Mapping)
+        ],
         units_per_ms=_TICKS_PER_MS,
         duration_ms=duration_ms,
     )
