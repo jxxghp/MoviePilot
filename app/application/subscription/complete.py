@@ -101,7 +101,10 @@ class CompleteSubscriptionCommand:
         report_info = _completion_report_payload(info, report_key)
         report_payload: dict[str, JsonData] = {"subscribe_info": report_info}
         try:
-            self._repository.stage_history(SubscriptionHistoryPatch.from_subscription(info))
+            self._repository.stage_history(
+                subscribe_id,
+                SubscriptionHistoryPatch.from_subscription(info),
+            )
             self._repository.stage_delete_sync(subscribe_id)
             if self._outbox:
                 now = datetime.now(timezone.utc)
