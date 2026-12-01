@@ -1312,7 +1312,7 @@
   "stubs": [
     {
       "path": "app/application/site/sites.pyi",
-      "sha256": "b3f0ded8022739b361b730c7dcc47b949c28f0be466d846c15b396937f8b86f0",
+      "sha256": "fd6d059db390c4948caf6590700eede4aa9a8e2477331e80966baab51c8de45e",
       "reason": "binary-site-contract"
     }
   ]

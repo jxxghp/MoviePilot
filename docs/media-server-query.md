@@ -103,4 +103,4 @@ Emby/Jellyfin 的 `get_items` 在 `limit=None` 或 `-1` 时内部分页读完整
 
 App 通过 `POST /api/v1/mediaserver/played` 修改当前绑定账号的条目状态，Emby/Jellyfin 使用绑定用户的 PlayedItems POST/DELETE，Plex 使用个人令牌的 scrobble/unscrobble。未绑定、鉴权失败或未确认写入时禁止更新本地展示；不能用进度上报模拟手动标记。成功后重新查询分集与父级未看计数，不把未知计数补零。
 
-已绑定用户的浏览、筛选、详情、季与分集查询同样传递绑定令牌；绑定失效时拒绝查询，不能显示配置账号的观看状态。Plex 在既有 SDK 出口内为绑定令牌建立独立客户端，查询失败不使用管理员 SDK 对象。
+已绑定用户的浏览、筛选、详情、季与分集查询，以及继续观看 `/mediaserver/playing` 和媒体库列表 `/mediaserver/library` 同样严格传递绑定令牌与绑定时从 `AuthenticateByName` 捕获的 `remote_user_id`（优先直接复用 `remote_user_id`，不再对不支持 `Users/Me` 的 Emby 发起额外探测；仅历史缺少 `remote_user_id` 的记录兼容回退 `Users/Me` 及 `Users` / `Users/Public` 精确用户名匹配）；绑定失效时拒绝查询，不能显示配置账号或管理员的数据；未绑定时回退为按 MoviePilot 用户名匹配，匹配不到再回退配置账号/管理员。Emby/Jellyfin 账号绑定允许无密码用户提交空密码；Plex 账号密码模式仍要求密码或使用个人 `X-Plex-Token`，并在既有 SDK 出口内为绑定令牌建立独立客户端，查询失败不使用管理员 SDK 对象且不覆盖共享媒体库缓存。

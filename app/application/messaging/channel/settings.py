@@ -11,6 +11,7 @@ import app.application.messaging.channel as channel_platform
 from app.application.configuration import SystemConfigService
 from app.application.messaging.channel.catalog import (
     import_legacy_channels,
+    legacy_target_values,
     patch_provider_config,
     platform_capabilities,
     project_legacy_channels,
@@ -72,6 +73,12 @@ def configure_connection_reconciler(reconciler: ConnectionReconciler | None) -> 
     """
     global _connection_reconciler
     _connection_reconciler = reconciler
+
+
+class UnsupportedChannelAdmission(ValueError):
+    """
+    所选准入方式或规则条件缺少平台身份验证能力。
+    """
 
 
 class ChannelSettingsConflict(ValueError):
@@ -225,14 +232,15 @@ class ChannelSettingsService:
         raw = self._config.get(SystemConfigKey.ChannelSettings)
         return read_channel_resources(raw, self._config.get(SystemConfigKey.Notifications) if raw is None else None)
 
-    def read_legacy(self) -> Any:
+    def read_legacy(self, *, editable: bool = False) -> Any:
         """
         旧客户端读取现有可见配置，切换后使用兼容投影。
         """
         raw = self._config.get(SystemConfigKey.ChannelSettings)
-        if raw is None:
-            return self._config.get(SystemConfigKey.Notifications)
-        return project_legacy_channels(read_channel_resources(raw, None))
+        legacy = self._config.get(SystemConfigKey.Notifications) if raw is None else None
+        if raw is None and not editable:
+            return legacy
+        return project_legacy_channels(read_channel_resources(raw, legacy), editable=editable)
 
     async def create_connection(self, request: ChannelConnectionCreate) -> ChannelConnectionInfo:
         """
@@ -330,11 +338,7 @@ class ChannelSettingsService:
             self._expect_revision(route.revision if route else None, request.notification_revision)
             self._expect_revision(policy.revision if policy else None, request.interaction_revision)
             removed = record.model_copy(update={"enabled": False, "revision": record.revision + 1})
-            del snapshot.connections[connection_id]
-            snapshot.notifications.pop(connection_id, None)
-            snapshot.interactions.pop(connection_id, None)
-            for feature, order in snapshot.orders.items():
-                snapshot.orders[feature] = tuple(key for key in order if key != connection_id)
+            self._remove_connection(snapshot, connection_id)
             return self._summary(removed)
 
         return await self._edit(apply)
@@ -469,12 +473,14 @@ class ChannelSettingsService:
         用与界面相同的能力约束审批和下载条件。
         """
         if policy.admission not in supported_admission_modes(connection):
-            raise ChannelSettingsConflict("该连接无法验证所选接入方式")
+            raise UnsupportedChannelAdmission("该连接无法验证所选接入方式")
         kinds = supported_rule_kinds(connection)
         if any(rule.enabled and rule.kind not in kinds for rule in (*policy.admission_rules, *policy.auto_download_rules)):
-            raise ChannelSettingsConflict("该连接无法验证所选规则条件")
+            raise UnsupportedChannelAdmission("该连接无法验证所选规则条件")
 
-    async def replace_legacy(self, configs: list[NotificationConf]) -> list[dict[str, JsonData]]:
+    async def replace_legacy(
+        self, configs: list[NotificationConf], *, app_editor: bool = False,
+    ) -> list[dict[str, JsonData]]:
         """
         接受旧客户端能够表达的更新，保护拆分后的配置和原连接身份。
         """
@@ -484,17 +490,22 @@ class ChannelSettingsService:
             """
             拒绝隐式删连接，按稳定 ID 合并可兼容的修改。
             """
-            live = {key for key, record in snapshot.connections.items()}
-            if live - incoming.connections.keys():
+            removed = snapshot.connections.keys() - incoming.connections.keys()
+            if removed and not app_editor:
                 raise ChannelSettingsConflict("共享连接仍有关联设置，请在新版连接设置中管理")
+            for connection_id in removed:
+                self._remove_connection(snapshot, connection_id)
             for connection_id, replacement in incoming.connections.items():
                 old = snapshot.connections.get(connection_id)
                 if old is None:
                     self._add_legacy_record(snapshot, incoming, replacement)
                 else:
                     self._editable_connection(snapshot, connection_id)
-                    self._update_legacy_record(snapshot, incoming, old, replacement)
-            return project_legacy_channels(snapshot)
+                    if app_editor:
+                        self._update_app_record(snapshot, incoming, old, replacement)
+                    else:
+                        self._update_legacy_record(snapshot, incoming, old, replacement)
+            return project_legacy_channels(snapshot, editable=app_editor)
 
         return await self._edit(apply, initial=lambda rows: self._legacy_repair_base(rows, incoming))
 
@@ -535,6 +546,51 @@ class ChannelSettingsService:
             snapshot.interactions[identity] = incoming.interactions[record.id].model_copy(update={
                 "connection_id": identity, "identity_namespace": identity,
             })
+
+    @staticmethod
+    def _update_app_record(
+        snapshot: ChannelSettings, incoming: ChannelSettings, old: ChannelConnection, record: ChannelConnection,
+    ) -> None:
+        """
+        将旧 App 的连接、总开关和默认目标更新应用到独立资源。
+        """
+        if record.provider != old.provider:
+            raise ChannelSettingsConflict("更换渠道平台请新建连接")
+        platform = channel_platform.platform_catalog().get(old.provider)
+        route = snapshot.notifications[old.id]
+        policy = snapshot.interactions.get(old.id)
+        old_targets = legacy_target_values(old, route)
+        fields = provider_editable_fields(old)
+        requested = record.provider_config
+        patch = {key: value for key, value in requested.items() if key in fields}
+        live_values = provider_form_values(old)
+        if any(value not in (None, "", old.provider_config.get(key), live_values.get(key))
+               for key, value in requested.items() if key not in fields and key not in old_targets
+               and not (platform and key in platform.target_fields())):
+            raise ChannelSettingsConflict("更换平台账号或凭据请使用新版连接设置")
+        config = patch_provider_config(old, patch)
+        targets = old_targets | {key: value for key, value in requested.items()
+                                 if platform and key in platform.target_fields()}
+        message_types = incoming.notifications[old.id].message_types
+        if targets != old_targets:
+            if route.revision > 1:
+                raise ChannelSettingsConflict("请在新版设置中编辑已独立配置的通知目标")
+            preview = old.model_copy(update={"provider_config": config | targets})
+            revised_route = route.model_copy(update={"message_types": message_types})
+            rules = platform.legacy_rules(preview, revised_route) if platform else None
+            route = revised_route.model_copy(update={"rules": rules, "revision": route.revision + 1})
+        elif message_types != route.message_types:
+            route = ChannelSettingsService._update_compat_notification_types(route, message_types)
+        enabled = old.enabled and old.credential_status == "ready" and (route.enabled or bool(policy and policy.enabled))
+        if record.enabled != enabled and record.enabled and not (route.enabled or (policy and policy.enabled)):
+            route = route.model_copy(update={"enabled": True, "revision": route.revision + 1})
+            if policy:
+                snapshot.interactions[old.id] = policy.model_copy(update={"enabled": True, "revision": policy.revision + 1})
+        updates = {"name": record.name, "provider_config": config,
+                   "enabled": record.enabled if record.enabled != enabled else old.enabled}
+        if any(getattr(old, key) != value for key, value in updates.items()):
+            snapshot.connections[old.id] = old.model_copy(update=updates | {"revision": old.revision + 1})
+        snapshot.notifications[old.id] = route
 
     @staticmethod
     def _update_legacy_record(
@@ -627,6 +683,17 @@ class ChannelSettingsService:
             if not removed:
                 await self._config.async_publish_committed_change(SystemConfigKey.ChannelSettings)
         return result
+
+    @staticmethod
+    def _remove_connection(snapshot: ChannelSettings, connection_id: str) -> None:
+        """
+        删除连接及其功能资源和排序引用。
+        """
+        del snapshot.connections[connection_id]
+        snapshot.notifications.pop(connection_id, None)
+        snapshot.interactions.pop(connection_id, None)
+        for feature, order in snapshot.orders.items():
+            snapshot.orders[feature] = tuple(key for key in order if key != connection_id)
 
     @staticmethod
     def _connection_names(records: _ConnectionView) -> dict[str, tuple[str, str]]:

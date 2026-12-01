@@ -19,6 +19,9 @@ from app.db.maintenance import DatabaseCleanupRepository
 from app.db.models.agentchat import AgentChat
 from app.db.models.agentinvocation import AgentInvocation
 from app.db.models.agenttask import AgentTask
+from app.db.models.subscribe import Subscribe
+from app.db.models.subscribeactivity import SubscribeActivity
+from app.db.models.subscribehistory import SubscribeHistory
 from app.db.oper.agentchat import AgentChatOper
 
 DIGEST = sha256(b'{"operation_id":"downloads.add"}').hexdigest()
@@ -28,11 +31,13 @@ IDENTITY = InvocationIdentity("user-1", "chat-1", "call-1")
 @pytest.fixture
 def invocation_store(tmp_path):
     """
-    用真实独立 SQLite 文件覆盖跨线程和重建适配器的持久行为。
+    用真实独立 SQLite 文件覆盖跨线程、重建适配器及共享维护的持久行为。
+
+    共享维护始终检查订阅无归属活动，因此同时建立活动和两张归属表。
     """
     path = tmp_path / "invocations.db"
     engine = create_engine(f"sqlite:///{path}", connect_args={"timeout": 20})
-    for model in (AgentInvocation, AgentChat, AgentTask):
+    for model in (AgentInvocation, AgentChat, AgentTask, Subscribe, SubscribeHistory, SubscribeActivity):
         model.__table__.create(engine)
     factory = sessionmaker(bind=engine)
     yield TransactionalInvocationRepository(factory), factory, path

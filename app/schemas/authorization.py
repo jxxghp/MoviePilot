@@ -116,7 +116,7 @@ class ChannelMemberBatch(BaseModel):
     scopes: list[Literal["search", "subscribe", "download", "schedule"]] = Field(
         default_factory=lambda: cast(
             list[Literal["search", "subscribe", "download", "schedule"]], ["search", "subscribe", "download"]
-        ), description="批量审批明确授予的普通成员权限",
+        ), min_length=1, description="批量审批明确授予的普通成员权限",
     )
     confirm_approved: bool = Field(default=False, description="是否再次确认删除所选已授权成员")
 
