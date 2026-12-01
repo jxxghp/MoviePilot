@@ -176,6 +176,11 @@ async def test_settings_update_rejects_managed_and_internal_generic_writes(monke
         )
     with pytest.raises(ValueError, match="系统设置项 .*不存在"):
         await service.update(setting_key="UnregisteredChannelSetting", value=True)
+    with pytest.raises(ValueError, match="内部状态"):
+        await service.update(
+            setting_key=SystemConfigKey.NativePasskeyInstanceUrls.value,
+            value=["https://unconfirmed.example"],
+        )
     runtime.update.assert_not_called()
     system.async_set_with_normalized_value.assert_not_called()
 

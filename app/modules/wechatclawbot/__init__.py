@@ -458,6 +458,7 @@ class WechatClawBotModule(_MessageChannelModuleBase[WechatClawBot]):
             is_channel_admin=is_channel_admin,
             text=text,
             message_id=message_id,
+            conversation_type="private",
             chat_id=str(message.get("chat_id") or "") or None,
             images=images,
             audio_refs=audio_refs,

@@ -87,6 +87,34 @@ from app.startup.composition.subscription import (
 _event_manager_factory: Callable[[], EventManager] = EventManager
 
 
+class _LazyMusicArtistAliasRepository:
+    """
+    首次处理音乐归一请求时才加载艺人表适配器，避免增加普通启动导入。
+    """
+
+    def __init__(self) -> None:
+        """
+        延后创建数据库适配器实例。
+        """
+        self._repository: Any | None = None
+
+    def _get_repository(self) -> Any:
+        """
+        在首次仓储操作时导入并缓存具体适配器。
+        """
+        if self._repository is None:
+            from app.db.adapters.musicartistalias import TransactionalMusicArtistAliasRepository
+
+            self._repository = TransactionalMusicArtistAliasRepository()
+        return self._repository
+
+    def __getattr__(self, name: str) -> Any:
+        """
+        将仓储方法交给延迟初始化的事务适配器处理。
+        """
+        return getattr(self._get_repository(), name)
+
+
 def execute_legacy_transfer_command(**kwargs: Any) -> Any:
     """
     将旧 Chain 整理接口延迟转发到 TransferChain 的唯一持久化命令。
@@ -112,6 +140,7 @@ def build_chain_runtime_context(
         plugin_manager=PluginManager(),
         event_manager=_event_manager_factory(),
         message_oper=MessageOper(),
+        music_artist_alias_repository=cast(Any, _LazyMusicArtistAliasRepository()),
         message_helper=dependencies.message_helper,
         file_cache=FileCache(),
         async_file_cache=AsyncFileCache(),

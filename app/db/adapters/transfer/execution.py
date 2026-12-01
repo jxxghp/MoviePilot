@@ -47,6 +47,7 @@ from app.application.transfer.workflow import (
     TRANSFER_ADMISSION_ACCEPTED,
     TRANSFER_ADMISSION_PLANNED,
     TRANSFER_ADMISSION_PROVIDER_PENDING,
+    TRANSFER_PLAN_CHECKPOINT_CLASSIFICATION_VERSION,
     TRANSFER_PLAN_CHECKPOINT_LEGACY_VERSION,
     TRANSFER_PLAN_CHECKPOINT_VERSION,
     TransferPlanCheckpoint,
@@ -67,6 +68,8 @@ from app.db.uow import SqlAlchemyUnitOfWork
 
 _LEGACY_REVIEW_STEP_KIND = "legacy_execution_review"
 _UNHANDLED_REVIEW_STEP_KIND = "unhandled_execution_review"
+# SMB 存储标识属于持久计划的协议值，避免数据库适配器依赖 API schema。
+_SMB_STORAGE = "smb"
 _REVIEW_STEP_KINDS = {_LEGACY_REVIEW_STEP_KIND, _UNHANDLED_REVIEW_STEP_KIND}
 # 与迁移保留的最大序号相邻，复核凭据不占用从零连续递增的真实执行序号。
 _UNHANDLED_REVIEW_STEP_ORDINAL = 2_147_483_646
@@ -420,6 +423,7 @@ class TransactionalTransferExecutionRepository:
                 return None
             for schema_version in (
                 TRANSFER_PLAN_CHECKPOINT_VERSION,
+                TRANSFER_PLAN_CHECKPOINT_CLASSIFICATION_VERSION,
                 TRANSFER_PLAN_CHECKPOINT_LEGACY_VERSION,
             ):
                 predecessor = TransferPlanCheckpoint(
@@ -450,14 +454,39 @@ class TransactionalTransferExecutionRepository:
     def _safe_overwrite_intents(
             checkpoint: TransferPlanCheckpoint,
             item: TransferPlanItem,
+            *,
+            rename_move: bool = False,
     ) -> tuple[tuple[str, str, dict[str, Any]], ...]:
         """
         仅从冻结叶计划推导安全覆盖的完整步骤及确定路径。
+
+        :param checkpoint: 冻结的整理计划及其执行策略版本
+        :param item: 当前叶文件及目标路径
+        :param rename_move: 是否使用新版同存储原生改名暂存
+        :return: 按依赖顺序排列的持久步骤意图
         """
         stage, backup = build_transfer_overwrite_paths(
             source=item.source_fileitem, target_storage=item.target_storage,
             target_path=item.target_path, transfer_type=checkpoint.resolved_transfer_type,
         )
+        if rename_move:
+            return (
+                ("transfer", "backup_overwrite_target", {
+                    "storage": item.target_storage,
+                    "source_path": item.target_path,
+                    "target_path": backup,
+                }),
+                ("transfer", "promote_overwrite_target", {
+                    "source": item.source_fileitem,
+                    "target_storage": item.target_storage,
+                    "target_path": item.target_path,
+                    "transfer_type": "move",
+                }),
+                ("cleanup", "delete_overwrite_backup", {
+                    "storage": item.target_storage,
+                    "path": backup,
+                }),
+            )
         intents: list[tuple[str, str, dict[str, Any]]] = [
             ("transfer", "stage_overwrite_target", {
                 "source": item.source_fileitem, "target_storage": item.target_storage,
@@ -475,7 +504,7 @@ class TransactionalTransferExecutionRepository:
                 "target_path": item.target_path,
             }),
         ]
-        if checkpoint.resolved_transfer_type == "move":
+        if checkpoint.resolved_transfer_type == "move" and not rename_move:
             intents.append(("cleanup", "delete_overwrite_source", {
                 "storage": item.source_fileitem["storage"], "path": item.source_fileitem["path"],
             }))
@@ -524,19 +553,30 @@ class TransactionalTransferExecutionRepository:
             )
         requested = (phase, kind, payload)
         for item in checkpoint.items:
-            intents = cls._safe_overwrite_intents(checkpoint, item)
-            if requested not in intents:
-                continue
-            index = intents.index(requested)
-            if index == 0:
-                return cls._overwrite_decision_succeeded(item, previous_steps)
-            previous_phase, previous_kind, previous_payload = intents[index - 1]
-            return any(
-                step.phase == previous_phase and step.kind == previous_kind
-                and step.intent_payload == previous_payload
-                and step.state == TransferStepState.SUCCEEDED.value
-                for step in previous_steps
-            )
+            intent_variants = [cls._safe_overwrite_intents(checkpoint, item)]
+            if (
+                    checkpoint.schema_version == TRANSFER_PLAN_CHECKPOINT_VERSION
+                    and checkpoint.resolved_transfer_type == "move"
+                    and item.source_fileitem.get("storage") == item.target_storage
+                    and item.target_storage == _SMB_STORAGE
+            ):
+                intent_variants.append(
+                    cls._safe_overwrite_intents(checkpoint, item, rename_move=True)
+                )
+            for intents in intent_variants:
+                if requested not in intents:
+                    continue
+                index = intents.index(requested)
+                if index == 0:
+                    return cls._overwrite_decision_succeeded(item, previous_steps)
+                previous_phase, previous_kind, previous_payload = intents[index - 1]
+                if any(
+                        step.phase == previous_phase and step.kind == previous_kind
+                        and step.intent_payload == previous_payload
+                        and step.state == TransferStepState.SUCCEEDED.value
+                        for step in previous_steps
+                ):
+                    return True
         return False
 
     @staticmethod

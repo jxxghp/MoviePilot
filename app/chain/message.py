@@ -914,15 +914,6 @@ class MessageChain(ChainBase):
             member = service.find(channel.value, source, str(userid))
             config = service.notification(channel.value, source)
             policy = config.interaction_policy
-            if policy and policy.admission in {"rules", "open"} and not (member and member.status == "approved"):
-                return self._handle_rule_admission(
-                    service, channel, source, userid, username, text, value, callback_data, original_chat_id,
-                    pending=member is None or member.status == "pending", admission=policy.admission,
-                )
-            if (
-                member is None or member.status == "pending"
-            ) and allow_plugin_input:
-                return False
             if self._handle_account_binding(
                 service, channel, source, userid, username, value, conversation_type, original_chat_id,
             ):
@@ -938,6 +929,15 @@ class MessageChain(ChainBase):
                     self.post_message(Message(mtype=MessageType.Agent,
                                               title="有新的渠道授权申请", text=f"{username} · {source}\n请打开用户管理右下角的渠道授权处理。", save_history=False))
                 return True
+            if policy and policy.admission in {"rules", "open"} and not (member and member.status == "approved"):
+                return self._handle_rule_admission(
+                    service, channel, source, userid, username, text, value, callback_data, original_chat_id,
+                    pending=member is None or member.status == "pending", admission=policy.admission,
+                )
+            if (
+                member is None or member.status == "pending"
+            ) and allow_plugin_input:
+                return False
             if member is None or member.status != "approved":
                 if (member is None or member.status == "pending") and self._handle_contextual_media(
                     service, channel, source, userid, username, text, value, bool(callback_data), original_chat_id,

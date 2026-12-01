@@ -407,6 +407,14 @@ MP 已有 API Key 搜索及临时下载地址的实现案例，但不会自动�
 
 建议对方先确认以下五项：**能否签发适合无人值守使用的用户凭据，能否分页搜索，能否按 ID 下载种子，能否获取最新资源，能否读取本人统计。** 前三项形成最小闭环，后两项完善自动订阅和站点数据展示。
 
+### 12.1 站点索引配置中的地址与域名
+
+`SitesHelper().get_indexers()` 和 `async_get_indexers()` 返回的是运行时站点索引资源。每个索引配置的 `domain` 字段承载站点入口地址，通常是类似 `https://sub.example.cn/` 的 URL，不是站点目录、持久化记录或流控使用的规范域名键。
+
+需要域名键时，应通过 `StringUtils.get_url_domain(indexer.get("domain"))`（或等价的站点域名解析入口）归一化后，再传给 `SitesHelper().get_indexer(domain)`、`async_get_indexer(domain)` 或 `check(domain)`。不要把索引配置中的地址形态 `domain` 直接作为这些方法的参数或持久化键。
+
+索引配置中的 `url` 是具体站点适配器声明的请求端点，可能指向 API；它不改变 `domain` 的地址语义，也不能据此推断规范域名。
+
 ## 附录 MP 当前实现参考
 
 以下链接用于理解 MP 已有数据模型和适配方式，站点无须照搬内部字段或下载请求编码。

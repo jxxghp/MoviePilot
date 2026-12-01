@@ -50,6 +50,7 @@ def test_high_frequency_capability_families_are_explicit() -> None:
         "recognize_media": "media-recognition",
         "mediaserver_items": "media-server",
         "list_files": "storage",
+        "search_music_artist_aliases": "music",
         "finalize_message": "messaging",
         "scheduler_job": "scheduling",
     }
@@ -81,7 +82,7 @@ def test_contract_v2_freezes_every_observed_host_method() -> None:
                              "test_site", "parse_torrent_download_response", "get_site_domain", "torrent_resource_identity",
                              "is_expiring_download_url", "is_torrent_download_confirmation", "parse_torrent_download_confirmation",
                              "mediaserver_stream_url", "mediaserver_playback_session", "mediaserver_subtitle_url", "mediaserver_report_progress",
-                             "mediaserver_set_played",
+                             "mediaserver_set_played", "mediaserver_chapter_image_url",
                              "get_site_rss_recipe", "is_site_rss_expired", "has_site_subtitle_api", "encrypt_site_payload"}
     for method_name, contract in contracts.items():
         assert contract.version == 1
