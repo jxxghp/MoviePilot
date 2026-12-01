@@ -4,12 +4,19 @@
 保留最终 revision，使已经使用该结构的手测库无需改写版本号。
 """
 
+import hashlib
+import json
 import logging
+import os
 
 import sqlalchemy as sa
 from alembic import op
+from dotenv import dotenv_values
+
+from app.foundation.environment import get_env_path
 
 from database.legacy.channel_resources_v1 import read_channel_resources
+from database.legacy.channel_resources_v1_schema import AdmissionRule, ChannelSettings, InteractionMatch
 
 revision = "62c91ad8b057"
 down_revision = "c4e8f1a29b03"
@@ -25,15 +32,63 @@ def upgrade() -> None:
     """
     在一次迁移中建立最终表结构、隔离含糊群授权并导入正式版本通知配置。
     """
-    _quarantine_group_authorizations()
+    _normalize_vocechat_authorizations()
+    _migrate_channel_configuration(_quarantine_group_authorizations())
     _create_browser_devices()
     _add_notification_progress()
     _add_download_ownership()
     _add_subscription_ownership()
+    _restore_legacy_owners()
     _create_inbound_receipts()
     _create_rule_task_grants()
-    _migrate_channel_configuration()
 
+
+
+def _normalize_vocechat_authorizations() -> None:
+    """
+    合并同一连接的两种私聊 UID，保留已生效的审批或拒绝。
+    """
+    bind = op.get_bind()
+    metadata = sa.MetaData()
+    members = sa.Table("channelauthorization", metadata, autoload_with=bind)
+    accounts = sa.Table("user", metadata, autoload_with=bind)
+    rows = list(bind.execute(sa.select(members).where(members.c.channel == "VoceChat")).mappings())
+    canonical = {(row["notification_id"], row["sender_id"]): row for row in rows
+                 if row["sender_id"].startswith("UID#")}
+    for bare in rows:
+        sender = bare["sender_id"]
+        if not sender.isascii() or not sender.isdecimal():
+            continue
+        uid = "UID#" + sender
+        existing = canonical.get((bare["notification_id"], uid))
+        if existing and _has_conflicting_vocechat_links(bare, existing, accounts):
+            logging.getLogger("alembic.runtime.migration").warning(
+                "VoceChat 渠道授权关联了不同账号，需人工复核：连接 %s，记录 %s / %s",
+                bare["notification_id"], bare["id"], existing["id"],
+            )
+            continue
+        # 裸数字的映射从未收到过旧入站事件，不能因此激活管理员权限。
+        keep = existing if existing and (existing["status"] != "pending" or bare["status"] == "pending") else bare
+        aliases = set(bare["aliases"] or []) | {sender}
+        if existing:
+            aliases.update(existing["aliases"] or [])
+            discard = bare if keep is existing else existing
+            bind.execute(members.delete().where(members.c.id == discard["id"]))
+        values = {"sender_id": uid, "aliases": sorted(aliases - {uid})}
+        if keep is bare and bare["role"] == "admin":
+            values["role"] = "member"
+        bind.execute(members.update().where(members.c.id == keep["id"]).values(**values))
+
+
+def _has_conflicting_vocechat_links(bare, canonical, users) -> bool:
+    """
+    有真实本地账号的不同记录须人工核对，避免合并到错误的账号。
+    """
+    ids = {bare["user_id"], canonical["user_id"], bare["linked_user_id"], canonical["linked_user_id"]} - {None}
+    local = set(op.get_bind().execute(sa.select(users.c.id).where(
+        users.c.account_type == "local", users.c.id.in_(ids),
+    )).scalars())
+    return len(local) > 1 or (bool(local) and bare["user_id"] != canonical["user_id"])
 
 
 def _group_address(channel: str, value: str) -> bool:
@@ -49,7 +104,7 @@ def _group_address(channel: str, value: str) -> bool:
     )
 
 
-def _quarantine_group_authorizations() -> None:
+def _quarantine_group_authorizations() -> dict[str, list[AdmissionRule]]:
     """
     原子隔离群授权、清理群别名和暂停任务，只输出计数诊断。
 
@@ -59,6 +114,7 @@ def _quarantine_group_authorizations() -> None:
     metadata = sa.MetaData()
     members = sa.Table("channelauthorization", metadata, autoload_with=bind)
     quarantined = set()
+    group_rules: dict[str, list[AdmissionRule]] = {}
     alias_count = 0
     for row in bind.execute(sa.select(members)).mappings():
         aliases = [alias for alias in (row["aliases"] or []) if not _group_address(row["channel"], alias)]
@@ -68,6 +124,13 @@ def _quarantine_group_authorizations() -> None:
             alias_count += 1
         if _group_address(row["channel"], row["sender_id"]):
             quarantined.add(row["id"])
+            target = row["sender_id"].strip().split(":" if row["channel"] == "QQ" else "#", maxsplit=1)[1]
+            scopes = tuple(scope for scope in ("search", "subscribe", "download", "schedule")
+                           if scope in (row["scopes"] or []))
+            if target and scopes and row["status"] == "approved":
+                group_rules.setdefault(row["notification_id"], []).append(
+                    AdmissionRule(kind="group", target=target, scopes=scopes),
+                )
             values.update(role="member", scopes=[], origin="quarantine")
             if row["status"] not in {"disabled", "rejected"}:
                 values["status"] = "pending"
@@ -87,6 +150,7 @@ def _quarantine_group_authorizations() -> None:
         "渠道身份隔离：待处理群记录=%d，清理群别名记录=%d，暂停任务=%d；请按真实发送者重新配置",
         len(quarantined), alias_count, paused,
     )
+    return group_rules
 
 
 def _create_browser_devices() -> None:
@@ -123,7 +187,7 @@ def _add_notification_progress() -> None:
 
 def _add_download_ownership() -> None:
     """
-    新增账号字段与分页索引。旧用户名无法证明归属，历史记录保持空值。
+    新增账号字段与分页索引。
     """
     inspector = sa.inspect(op.get_bind())
     columns = {column["name"] for column in inspector.get_columns("downloadhistory")}
@@ -140,7 +204,7 @@ def _add_download_ownership() -> None:
 
 def _add_subscription_ownership() -> None:
     """
-    只增加字段和索引，旧用户名留作管理员核对依据。
+    新增账号归属字段与索引。
     """
     for table in _OWNERSHIP_TABLES:
         inspector = sa.inspect(op.get_bind())
@@ -149,6 +213,55 @@ def _add_subscription_ownership() -> None:
         index = f"ix_{table}_owner_identity"
         if index not in {item["name"] for item in inspector.get_indexes(table)}:
             op.create_index(index, table, ["owner_identity"])
+
+
+def _restore_legacy_owners() -> None:
+    """
+    将可唯一对应到本地账户的旧业务记录归到该账号，保留待人工处理的其余记录。
+    """
+    bind = op.get_bind()
+    metadata = sa.MetaData()
+    users = sa.Table("user", metadata, autoload_with=bind)
+    owners = (
+        sa.select(
+            users.c.name.label("username"),
+            sa.func.min(users.c.notification_identity).label("identity"),
+        )
+        .where(users.c.account_type == "local", users.c.name != "")
+        .group_by(users.c.name)
+        .having(sa.func.count() == 1)
+        .subquery()
+    )
+    for name in (*_OWNERSHIP_TABLES, "downloadhistory"):
+        records = sa.Table(name, metadata, autoload_with=bind)
+        matches = sa.select(records, owners.c.identity.label("restored_owner")).join(
+            owners, owners.c.username == records.c.username,
+        ).where(records.c.owner_identity.is_(None), owners.c.identity != "").order_by(records.c.id)
+        assigned = set(bind.execute(sa.select(records.c.identity_key).where(
+            records.c.identity_key.is_not(None),
+        )).scalars()) if "identity_key" in records.c else set()
+        for row in bind.execute(matches).mappings():
+            values = {"owner_identity": row["restored_owner"]}
+            if "identity_key" in records.c:
+                key = _subscription_owner_key(row, row["restored_owner"])
+                values["identity_key"] = key if key not in assigned else None
+                if key:
+                    assigned.add(key)
+            bind.execute(records.update().where(records.c.id == row["id"]).values(**values))
+
+
+def _subscription_owner_key(row, owner: str) -> str | None:
+    """
+    使用冻结的稳定归属算法重建活动订阅的唯一键。
+    """
+    if not row["media_source"] or not row["media_id"] or not row["type"]:
+        return None
+    identity = [{"account": owner}, *(row[field] for field in (
+        "type", "media_source", "media_id", "season", "episode_group", "music_type",
+    ))]
+    if identity[1] == "音乐" and not identity[-1]:
+        identity[-1] = "recording"
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
 def _create_inbound_receipts() -> None:
@@ -180,7 +293,7 @@ def _create_rule_task_grants() -> None:
         op.create_index("ix_channelruletaskgrant_member_id", "channelruletaskgrant", ["member_id"])
 
 
-def _migrate_channel_configuration() -> None:
+def _migrate_channel_configuration(group_rules: dict[str, list[AdmissionRule]]) -> None:
     """
     直接导入正式版本通知配置，持久化最终资源而不写入过渡占位或中间策略。
     """
@@ -189,12 +302,52 @@ def _migrate_channel_configuration() -> None:
     existing = bind.execute(sa.select(table.c.value).where(table.c.key == "ChannelSettings")).first()
     legacy = bind.execute(sa.select(table.c.value).where(table.c.key == "Notifications")).scalar_one_or_none()
     stored = existing[0] if existing is not None else None
-    updated = read_channel_resources(stored, legacy).model_dump(mode="json")
+    settings = read_channel_resources(stored, legacy)
+    _restore_group_rules(settings, group_rules)
+    _restore_auto_download(settings)
+    updated = settings.model_dump(mode="json")
     if existing is None:
         bind.execute(table.insert().values(key="ChannelSettings", value=updated))
     elif stored != updated:
         bind.execute(table.update().where(table.c.key == "ChannelSettings").values(value=updated))
 
+
+
+def _restore_group_rules(settings: ChannelSettings, rules: dict[str, list[AdmissionRule]]) -> None:
+    """
+    旧群权限仅作为连接内的群规则继续使用，不授予个人管理员身份。
+    """
+    for connection_id, group_rules in rules.items():
+        policy = settings.interactions.get(connection_id)
+        if policy is None or policy.admission != "manual":
+            continue
+        settings.interactions[connection_id] = policy.model_copy(update={
+            "admission": "manual_rules", "admission_rules": tuple(group_rules),
+        })
+
+
+def _restore_auto_download(settings: ChannelSettings) -> None:
+    """
+    将进程环境或原配置文件中的旧搜索偏好一次写入各交互连接。
+    """
+    setting = os.environ.get("AUTO_DOWNLOAD_USER")
+    if setting is None:
+        setting = dotenv_values(get_env_path()).get("AUTO_DOWNLOAD_USER")
+    if not setting:
+        return
+    targets = tuple(dict.fromkeys(target.strip() for target in setting.split(",") if target.strip()))
+    if len(targets) > 100:
+        raise ValueError("旧自动下载名单超过每个连接的 100 条规则限制，请在升级前拆分名单")
+    for key, policy in settings.interactions.items():
+        if policy.auto_download != "off" or policy.revision != 1:
+            continue
+        if targets == ("all",):
+            settings.interactions[key] = policy.model_copy(update={"auto_download": "all"})
+        elif targets:
+            rules = tuple(InteractionMatch(kind="user", target=target) for target in targets)
+            settings.interactions[key] = policy.model_copy(update={
+                "auto_download": "specified", "auto_download_rules": rules,
+            })
 
 
 def downgrade() -> None:

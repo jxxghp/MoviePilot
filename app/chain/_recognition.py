@@ -559,6 +559,19 @@ class RecognitionMixin:
         )
 
     @staticmethod
+    def _can_report_media_recognize_share(plan: _RecognitionPlan) -> bool:
+        """
+        仅在未携带媒体标识的名称识别场景下允许上报共享结果。
+
+        订阅刷新、订阅匹配和逐集刮削会显式传入已知媒体标识，文件名自带身份时同样属于
+        按 ID 查详情，均不再向中心端重复上报；仅限定数据源而未提供标识的名称识别仍允许上报。
+
+        :param plan: 当前识别请求冻结后的规范识别计划
+        :return: 允许向中心端上报共享识别结果时为 True，否则为 False
+        """
+        return bool(plan.share_meta and not plan.media_id)
+
+    @staticmethod
     def _snapshot_recognize_cache_meta(meta: Optional[MetaBase]) -> Optional[MetaBase]:
         """
         保存共享识别前的本地缓存关键元数据，用于共享成功后回填正缓存覆盖负缓存。
@@ -671,7 +684,7 @@ class RecognitionMixin:
         if music_recognition_needs_confirmation(outcome.result):
             return outcome.result
         if outcome.has_identity:
-            if outcome.should_report:
+            if cls._can_report_media_recognize_share(plan) and outcome.should_report:
                 yield _RecognitionStep(
                     action=_RecognitionAction.REPORT,
                     kwargs={

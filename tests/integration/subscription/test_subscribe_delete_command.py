@@ -701,7 +701,9 @@ async def test_repository_stage_delete_does_not_commit():
     真实仓储只登记删除，提交必须由请求级 UnitOfWork 执行。
     """
     session = MagicMock(spec=AsyncSession)
-    session.execute = AsyncMock()
+    result = MagicMock()
+    result.scalar_one_or_none.return_value = None
+    session.execute = AsyncMock(return_value=result)
     session.commit = AsyncMock()
 
     await SubscribeOper(session).stage_delete(7)

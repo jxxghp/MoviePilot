@@ -1,0 +1,50 @@
+[
+  {
+    "input": "https://nas.example/mp",
+    "expected": "https://nas.example/mp"
+  },
+  {
+    "input": "https://nas.example/电影",
+    "expected": "https://nas.example/%E7%94%B5%E5%BD%B1"
+  },
+  {
+    "input": "https://nas.example/%7euser",
+    "expected": "https://nas.example/%7Euser"
+  },
+  {
+    "input": "https://faß.de/mp",
+    "expected": "https://xn--fa-hia.de/mp"
+  },
+  {
+    "input": "http://[0:0:0:0:0:0:0:1]:3001/mp",
+    "expected": "http://[::1]:3001/mp"
+  },
+  {
+    "input": "https://nas.example/a%2fb",
+    "expected": "https://nas.example/a%2Fb"
+  },
+  {
+    "input": "HTTPS://NAS.Example:443/mp/",
+    "expected": "https://nas.example/mp"
+  },
+  {
+    "input": "https://nas.example/a/%2e%2e/mp",
+    "expected": "https://nas.example/mp"
+  },
+  {
+    "input": "https://nas.example/a/../MP///",
+    "expected": "https://nas.example/MP"
+  },
+  {
+    "input": "http://192.168.1.2:3001",
+    "expected": "http://192.168.1.2:3001"
+  },
+  {
+    "input": "https://nas.example/mp;v=1",
+    "expected": "https://nas.example/mp;v=1"
+  },
+  {
+    "input": "https://nas.example",
+    "expected": "https://nas.example"
+  }
+]
