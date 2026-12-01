@@ -250,3 +250,21 @@ def test_disabled_sdk_binding_cannot_submit(ready_ingress):
     assert not ingress.submit_bound_payload({}, None, "bot", submit=submit)
     submit.assert_not_called()
     ready_ingress.assert_not_called()
+
+
+def test_explicit_legacy_sdk_http_facade_does_not_use_the_trusted_receiver(ready_ingress, monkeypatch):
+    """
+    旧 SDK 门面保留显式 HTTP 调用与认证头，不借当前可信接收器传递证明。
+    """
+    from importlib import import_module
+
+    legacy = import_module("app.sdk._legacy.ingress")
+    port = SimpleNamespace(post=Mock(return_value=200))
+    monkeypatch.setattr(ingress, "_message_ingress_port", port)
+    monkeypatch.setattr(ingress, "get_runtime_setting", lambda key: {"PORT": 3000, "API_TOKEN": "fixture-token"}[key])
+    assert set(legacy.__all__) == {"forward_message_to_host", "async_forward_message_to_host", "submit_message_to_host"}
+    assert not hasattr(legacy, "bind_platform_payload")
+    assert legacy.forward_message_to_host({"text": "申请使用"}, "legacy") is True
+    port.post.assert_called_once()
+    assert port.post.call_args.kwargs["headers"] == {"X-API-KEY": "fixture-token"}
+    ready_ingress.assert_not_called()
