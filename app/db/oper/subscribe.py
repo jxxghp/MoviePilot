@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, List, Optional, Tuple, cast
 
 from sqlalchemy import delete as sqlalchemy_delete
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -31,6 +31,7 @@ from app.db.oper.query import (
     media_identity_conditions,
     music_type_condition,
 )
+from app.db.oper.subscribeactivity import SubscribeActivityOper
 from app.schemas.common import JsonData
 from app.schemas.query import QueryPageRequest, QuerySortField, SubscriptionFilter
 from app.schemas.types import MediaSource
@@ -793,33 +794,114 @@ class SubscribeOper(DbOper):
             ),
         )
 
+    def lock_for_completion(self, sid: int, activity_key: Optional[str]) -> bool:
+        """
+        使用数据库锁串行化完成与删除；PostgreSQL 通过行锁，SQLite 通过无值变化的 UPDATE 先取得写锁。
+
+        :param sid: 被完成的订阅主键
+        :param activity_key: 完成快照携带的活动归属键
+        :return: 当前订阅仍存在且归属键与快照一致时返回 True
+        """
+        if not isinstance(self._db, Session):
+            raise RuntimeError("订阅完成校验需要调用方提供 Session")
+        if self._db.get_bind().dialect.name == "sqlite":
+            self._db.flush()
+            result = self._db.execute(
+                update(Subscribe)
+                .where(Subscribe.id == sid, Subscribe.activity_key == activity_key)
+                .values(activity_key=Subscribe.activity_key)
+                .returning(Subscribe.id)
+                .execution_options(synchronize_session=False)
+            )
+            return result.scalar_one_or_none() is not None
+        record = self._lock_subscription(self._db, sid)
+        return record is not None and record.activity_key == activity_key
+
+    @staticmethod
+    def _lock_subscription(session: Session, sid: int) -> Optional[Subscribe]:
+        """
+        在当前事务中刷新并锁定指定订阅，串行化完成与删除。
+
+        :param session: 当前操作持有的同步事务会话
+        :param sid: 要锁定的订阅主键
+        :return: 已锁定且刷新到数据库当前状态的订阅行，不存在时为 None
+        """
+        session.flush()
+        return cast(Optional[Subscribe], session.execute(
+            select(Subscribe)
+            .where(Subscribe.id == sid)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none())
+
     def delete(self, sid: int) -> None:
         """
-        删除订阅
+        删除订阅并在同一事务中回收不再归属的活动。
         """
-        self._stage_delete(Subscribe, sid)
+        self._execute_sync_write(lambda session: self._stage_delete_with_activity(session, sid))
 
     async def async_delete(self, sid: int) -> None:
         """
-        异步删除订阅。
+        异步删除订阅并在同一事务中回收不再归属的活动。
         """
-        await self._stage_async_delete(Subscribe, sid)
+        await self._execute_async_write(lambda session: self._stage_async_delete_with_activity(session, sid))
 
     async def stage_delete(self, sid: int) -> None:
         """
-        登记订阅删除但不提交，由 Application UnitOfWork 控制事务边界。
+        在调用方异步事务中删除订阅并暂存无归属活动回收。
+
+        :param sid: 要删除的订阅主键
         """
         if not isinstance(self._db, AsyncSession):
             raise RuntimeError("异步订阅删除需要调用方提供 AsyncSession")
-        await self._db.execute(sqlalchemy_delete(Subscribe).where(Subscribe.id == sid))
+        await self._stage_async_delete_with_activity(self._db, sid)
 
     def stage_delete_sync(self, sid: int) -> None:
         """
-        同步登记订阅删除但不提交，由 Application UnitOfWork 控制事务边界。
+        在调用方同步事务中删除订阅并暂存无归属活动回收。
+
+        :param sid: 要删除的订阅主键
         """
         if not isinstance(self._db, Session):
             raise RuntimeError("同步订阅删除需要调用方提供 Session")
-        self._db.execute(sqlalchemy_delete(Subscribe).where(Subscribe.id == sid))
+        self._stage_delete_with_activity(self._db, sid)
+
+    @staticmethod
+    def _stage_delete_with_activity(session: Session, sid: int) -> None:
+        """
+        捕获原活动键、删除订阅，再以双表归属谓词回收活动。
+
+        :param session: 当前操作持有的同步事务会话
+        :param sid: 要删除的订阅主键
+        """
+        record = SubscribeOper._lock_subscription(session, sid)
+        if record is None:
+            return
+        activity_key = record.activity_key
+        session.execute(sqlalchemy_delete(Subscribe).where(Subscribe.id == sid))
+        SubscribeActivityOper.reclaim_key(session, activity_key)
+
+    @staticmethod
+    async def _stage_async_delete_with_activity(session: AsyncSession, sid: int) -> None:
+        """
+        在异步事务中捕获原活动键并共同暂存订阅及活动删除。
+
+        :param session: 当前操作持有的异步事务会话
+        :param sid: 要删除的订阅主键
+        """
+        await session.flush()
+        result = await session.execute(
+            select(Subscribe)
+            .where(Subscribe.id == sid)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        record = result.scalar_one_or_none()
+        if record is None:
+            return
+        activity_key = record.activity_key
+        await session.execute(sqlalchemy_delete(Subscribe).where(Subscribe.id == sid))
+        await SubscribeActivityOper.async_reclaim_key(session, activity_key)
 
     async def async_update(self, sid: int, payload: Mapping[str, JsonData]) -> Optional[Subscribe]:
         """
