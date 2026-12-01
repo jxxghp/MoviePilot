@@ -2567,6 +2567,8 @@ class MusicBrainzModule(_ModuleBase):
         """
         按原生艺术家标识读取详情。
 
+        保留艺人关联，供整理时核验括号内署名是否为主艺人所属团体。
+
         :param media_source: 请求来源，必须为 MusicBrainz 才执行本模块查询
         :param media_id: MusicBrainz 艺术家标识
         :return: 艺术家模型；来源不符、标识缺失或请求失败时返回 None
@@ -2575,7 +2577,7 @@ class MusicBrainzModule(_ModuleBase):
             return None
         payload = self._request_json(
             f"/artist/{media_id}",
-            params={"inc": "url-rels+genres+tags+aliases", "fmt": "json"},
+            params={"inc": "url-rels+genres+tags+aliases+artist-rels", "fmt": "json"},
         )
         return self._artist_to_info(payload, include_raw=True) if payload else None
 

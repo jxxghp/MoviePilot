@@ -67,7 +67,8 @@ def _classification_service():
     return ClassificationExecutionService(runtime, enrichment=enrichment), enrichment
 
 
-def test_optional_artist_canonical_name_is_applied_before_local_transfer_naming(monkeypatch):
+@pytest.mark.parametrize("source_artist", ["아이유", "아이유 (IU)", "아이유（IU）"])
+def test_optional_artist_canonical_name_is_applied_before_local_transfer_naming(monkeypatch, tmp_path, source_artist):
     """
     开启规范名后，本地标签艺人会在整理上下文回写前匹配 MusicBrainz 名称。
     """
@@ -80,7 +81,7 @@ def test_optional_artist_canonical_name_is_applied_before_local_transfer_naming(
         repository=SimpleNamespace(
             find_by_artist_id=lambda _artist_id: [],
             find_by_alias_key=lambda _alias_key: [],
-            save_artist=lambda *_args: None,
+            save_artist=lambda *_args, **_kwargs: None,
         ),
         lookup_artist=lambda _artist_id: None,
         search_artists=lambda _name: [
@@ -95,8 +96,8 @@ def test_optional_artist_canonical_name_is_applied_before_local_transfer_naming(
     )
     monkeypatch.setattr(MediaChain, "_music_artist_name_normalizer", lambda _self: normalizer)
 
-    meta = MetaMusic(title="좋은 날", artists=["아이유"], album_artist="아이유")
-    info = MusicInfo(title="좋은 날", artists=["아이유"], album_artist="아이유")
+    meta = MetaMusic(title="좋은 날", album="Palette", artists=[source_artist], album_artist=source_artist)
+    info = MusicInfo(title="좋은 날", album="Palette", artists=[source_artist], album_artist=source_artist)
     final_meta, final_info = _finalize_music_group_context(
         chain,
         MusicBatchContext(),
@@ -111,6 +112,17 @@ def test_optional_artist_canonical_name_is_applied_before_local_transfer_naming(
     assert final_info.album_artist == "IU"
     assert final_meta.artists == ["IU"]
     assert final_meta.album_artist == "IU"
+
+    audio_path = tmp_path / "track.flac"
+    shutil.copyfile(Path(__file__).parents[2] / "fixtures/audio/silence.flac", audio_path)
+    assert AudioMetadataHelper.write(audio_path, final_info)
+    tags = FLAC(audio_path)
+    assert tags["artist"] == tags["albumartist"] == ["IU"]
+    context = TemplateHelper().builder.build(
+        meta=final_meta, mediainfo=final_info, file_extension=".flac", include_raw_objects=False,
+    )
+    target = TransHandler.get_rename_path(ConfigModel().MUSIC_RENAME_FORMAT, context, path=tmp_path / "library")
+    assert target.relative_to(tmp_path / "library").parts[:2] == ("IU", "Palette")
 
 
 @pytest.mark.parametrize("mtype", [None, MediaType.MUSIC])

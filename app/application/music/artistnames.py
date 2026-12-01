@@ -7,9 +7,9 @@ import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from time import monotonic
-from typing import Protocol
+from typing import Optional, Protocol
 
-from app.application.music.observation import capture_music_recognition
+from app.application.music.observation import capture_music_recognition, music_recognition_failed
 from app.domain.context import MusicArtistInfo, MusicInfo
 from app.domain.music import music_text_key, unique_music_texts
 from app.schemas.types import MediaSource
@@ -199,6 +199,58 @@ def split_music_artist_credit(value: str) -> list[str]:
     return [segment.strip() for segment in segments if segment.strip()]
 
 
+def _music_artist_parenthetical_parts(value: str) -> list[str]:
+    """
+    提取成对圆括号外的主名和各最外层括号内容，保留嵌套括号中的完整艺名。
+
+    :param value: 可能含半角或全角圆括号的完整署名
+    :return: 主名及括号内容；括号不成对、主名不足两个字母数字或以括号起名时返回空列表
+    """
+    text = unicodedata.normalize("NFKC", value).strip()
+    if text.startswith("("):
+        return []
+    main: list[str] = []
+    annotations: list[str] = []
+    depth = 0
+    start = 0
+    for index, char in enumerate(text):
+        if char == "(":
+            if depth == 0:
+                main.append(text[start:index])
+                start = index + 1
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                return []
+            depth -= 1
+            if depth == 0:
+                annotations.append(text[start:index].strip())
+                start = index + 1
+    if depth or not annotations or not all(annotations):
+        return []
+    main.append(text[start:])
+    primary = " ".join(" ".join(main).split())
+    if len(music_artist_alias_key(primary)) < 2:
+        return []
+    return [primary, *unique_music_texts(annotations)]
+
+
+def _music_artist_compound_tokens(name: str) -> list[str]:
+    """
+    仅提取不含括号且混合 ASCII 与其他文字的空格别名串，避免绕过括号身份核验。
+    """
+    if re.search(r"[()（）]", name):
+        return []
+    tokens = unique_music_texts(name.split())
+    if (
+        len(tokens) < 2
+        or not any(token.isascii() for token in tokens)
+        or not any(not token.isascii() for token in tokens)
+    ):
+        return []
+    return tokens
+
+
 def is_collective_music_artist(value: str) -> bool:
     """
     判断是否为不应解析的通用合辑署名。
@@ -222,7 +274,7 @@ class MusicArtistNameNormalizer:
     :param debug: 未能确认艺人身份时使用的调试日志回调
     :param max_lookups: 当前整理批次允许的 MusicBrainz 查询次数
     :param max_duration: 当前整理批次允许消耗的 MusicBrainz 总时间，单位为秒
-        :param name_fallback: 非汉字、非拉丁规范名使用的显示别名策略
+    :param name_fallback: 非汉字、非拉丁规范名使用的显示别名策略
     """
 
     def __init__(
@@ -250,6 +302,7 @@ class MusicArtistNameNormalizer:
         self._lookup_deadline = monotonic() + max(0, max_duration)
         self._resolved: dict[str, str | None] = {}
         self._resolved_ids: dict[str, str | None] = {}
+        self._candidate_matches: dict[str, list[MusicArtistInfo]] = {}
 
     def normalize(self, info: MusicInfo) -> MusicInfo:
         """
@@ -364,6 +417,8 @@ class MusicArtistNameNormalizer:
             resolved_artist_id = artist.media_id
             alias_details = _musicbrainz_aliases(artist)
             self._persist_artist(artist, canonical, name, alias_details)
+            if artist.media_id:
+                records, _, _ = self._cached_artist_records(name, artist.media_id)
 
         if not canonical:
             if report_unresolved:
@@ -470,21 +525,18 @@ class MusicArtistNameNormalizer:
 
     def _find_musicbrainz_artist(self, name: str, artist_id: str | None) -> MusicArtistInfo | None:
         """
-        执行 ID 查询或唯一精确别名查询，并补取别名属性。
+        优先使用 ID 和整名；整名未命中时核验括号候选，再补取别名属性。
         """
         if artist_id:
             artist = self._lookup_artist(artist_id)
             return artist if artist and artist.media_id == artist_id else None
-        exact = [
-            candidate
-            for candidate in self._search_artists(name)
-            if music_artist_alias_key(name)
-            in {music_artist_alias_key(item) for item in [candidate.name or "", *candidate.aliases]}
-            and candidate.media_id
-        ]
-        if len({candidate.media_id for candidate in exact}) != 1:
+        exact = self._find_exact_musicbrainz_artists(name)
+        if exact:
+            artist = exact[0] if len({candidate.media_id for candidate in exact}) == 1 else None
+        else:
+            artist = self._find_parenthesized_artist(name) if not music_recognition_failed() else None
+        if not artist:
             return None
-        artist = exact[0]
         if not _has_musicbrainz_alias_metadata(artist):
             try:
                 detail = self._lookup_artist(artist.media_id or "")
@@ -494,6 +546,86 @@ class MusicArtistNameNormalizer:
             if detail and detail.media_id == artist.media_id:
                 artist = detail
         return artist
+
+    def _find_exact_musicbrainz_artists(self, name: str) -> list[MusicArtistInfo]:
+        """
+        按批次复用已查候选，只保留与完整规范名或别名精确相等的 MusicBrainz 身份。
+        """
+        key = music_artist_alias_key(name)
+        if key not in self._candidate_matches:
+            self._candidate_matches[key] = [
+                candidate
+                for candidate in self._search_artists(name)
+                if key in {music_artist_alias_key(item) for item in [candidate.name or "", *candidate.aliases]}
+                and candidate.media_id
+            ]
+        return self._candidate_matches[key]
+
+    def _find_parenthetical_primary(self, name: str) -> Optional[MusicArtistInfo]:
+        """
+        核验括号外的完整主名；混合文字别名串仅在每个名称都属于同一身份时接受。
+        """
+        if is_collective_music_artist(name):
+            return None
+        exact = self._find_exact_musicbrainz_artists(name)
+        if music_recognition_failed():
+            return None
+        if exact:
+            return exact[0] if len({item.media_id for item in exact}) == 1 else None
+        tokens = _music_artist_compound_tokens(name)
+        if not tokens:
+            return None
+        artists: list[MusicArtistInfo] = []
+        for token in tokens:
+            matches = self._find_exact_musicbrainz_artists(token)
+            if music_recognition_failed() or len({item.media_id for item in matches}) != 1:
+                return None
+            artists.append(matches[0])
+        return artists[0] if len({item.media_id for item in artists}) == 1 else None
+
+    def _find_parenthesized_artist(self, name: str) -> Optional[MusicArtistInfo]:
+        """
+        主名必须唯一；括号只允许同一身份、无匹配的说明或有明确成员关系的团体。
+
+        查询仍共享外层请求与时间预算；核验未完成、身份歧义或冲突时不保存整串映射。
+        """
+        parts = _music_artist_parenthetical_parts(name)
+        if not parts:
+            return None
+        artist = self._find_parenthetical_primary(parts[0])
+        if not artist:
+            return None
+        for annotation in parts[1:]:
+            matches = self._find_exact_musicbrainz_artists(annotation)
+            identities = {item.media_id for item in matches}
+            if music_recognition_failed() or len(identities) > 1:
+                return None
+            if identities and artist.media_id not in identities:
+                artist = self._confirm_artist_group(artist, matches[0].media_id or "")
+                if not artist:
+                    return None
+        return artist
+
+    def _confirm_artist_group(self, artist: MusicArtistInfo, group_id: str) -> Optional[MusicArtistInfo]:
+        """
+        只有 MusicBrainz 明确记录主艺人是括号团体的成员时，才把该括号视为团体说明。
+
+        :param artist: 已唯一确认的主艺人
+        :param group_id: 括号内唯一匹配的团体身份
+        :return: 含正向成员关系的主艺人详情；关系缺失、相反或查询失败时返回 None
+        """
+        detail = artist if "relations" in artist.raw_data else self._lookup_artist(artist.media_id or "")
+        if not detail or detail.media_id != artist.media_id or music_recognition_failed():
+            return None
+        for relation in detail.raw_data.get("relations") or []:
+            if (
+                relation.get("type") == "member of band"
+                and relation.get("direction") == "forward"
+                and relation.get("target-type") == "artist"
+                and (relation.get("artist") or {}).get("id") == group_id
+            ):
+                return detail
+        return None
 
     def _persist_artist(
         self,
@@ -539,12 +671,8 @@ class MusicArtistNameNormalizer:
         :param name: 来源写入单字段的多个艺名别名
         :return: 同一艺人的规范名；无法证明同一身份时返回 None
         """
-        tokens = unique_music_texts(name.split())
-        if (
-            len(tokens) < 2
-            or not any(token.isascii() for token in tokens)
-            or not any(not token.isascii() for token in tokens)
-        ):
+        tokens = _music_artist_compound_tokens(name)
+        if not tokens:
             return None
         resolved_names: list[str] = []
         artist_ids: set[str] = set()
