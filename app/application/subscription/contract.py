@@ -984,10 +984,11 @@ class SubscriptionStagingPort(Protocol):
         """
         ...
 
-    def stage_history(self, payload: SubscriptionHistoryPatch) -> None:
+    def stage_history(self, subscribe_id: int, payload: SubscriptionHistoryPatch) -> None:
         """
-        同步暂存订阅历史。
+        锁定仍有效的订阅后同步暂存完成历史。
 
+        :param subscribe_id: 被完成的活动订阅主键
         :param payload: 经历史字段白名单约束的订阅完成快照
         """
         ...

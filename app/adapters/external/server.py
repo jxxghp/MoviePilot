@@ -4,7 +4,12 @@
 
 import asyncio
 import json
+import math
 import platform
+import re
+import threading
+import time
+from collections import OrderedDict
 from collections.abc import Coroutine
 from typing import (
     TYPE_CHECKING,
@@ -192,6 +197,19 @@ class MoviePilotServerHelper:
     _USER_PERMISSIONS_PATH = "/user/permissions"
     _USER_FEATURES_PATH = "/user/features"
     _LOCAL_REPO_PREFIX = "local://"
+    # 共享识别上报进程内 LRU 去重缓存上限与 24 小时有效期（秒）。
+    _RECOGNIZE_REPORT_CACHE_MAXSIZE = 4096
+    _RECOGNIZE_REPORT_CACHE_TTL = 86400.0
+    # 中心端返回 429/503 时的退避冷却默认值与上下限（秒）。
+    _RECOGNIZE_REPORT_DEFAULT_BACKOFF = 300.0
+    _RECOGNIZE_REPORT_MIN_BACKOFF = 60.0
+    _RECOGNIZE_REPORT_MAX_BACKOFF = 600.0
+    _RECOGNIZE_BACKOFF_STATUSES = frozenset({429, 503})
+    # 整个进程共享的去重缓存（键为不含标题的媒体身份指纹，值为 monotonic 过期时间戳）与退避截止时刻；
+    # 同步/异步入口均受同一互斥锁保护，测试需调用 clear_recognize_share_state() 隔离。
+    _recognize_report_lock = threading.Lock()
+    _recognize_report_cache: OrderedDict[tuple[Any, ...], float] = OrderedDict()
+    _recognize_report_backoff_until: float = 0.0
     _user_uid: Optional[str] = None
     _github_user: Optional[str] = None
 
@@ -1685,7 +1703,7 @@ class MoviePilotServerHelper:
         return cls._handle_response(await cls.async_workflow_fork(share_id))
 
     @classmethod
-    @_cached_server_result(region="workflow_share", maxsize=1, skip_empty=True)
+    @_cached_server_result(region="workflow_share", maxsize=32, ttl=60, skip_empty=True)
     def get_workflow_shares(
             cls,
             name: Optional[str] = None,
@@ -1701,7 +1719,7 @@ class MoviePilotServerHelper:
         return cls._handle_list_response(cls.workflow_shares(params))
 
     @classmethod
-    @_cached_server_result(region="workflow_share", maxsize=1, skip_empty=True)
+    @_cached_server_result(region="workflow_share", maxsize=32, ttl=60, skip_empty=True)
     async def async_get_workflow_shares(
             cls,
             name: Optional[str] = None,
@@ -1813,6 +1831,178 @@ class MoviePilotServerHelper:
         return await cls._async_get(api_url, params=request_data, timeout=5)
 
     @classmethod
+    def clear_recognize_share_state(cls) -> None:
+        """
+        清空共享识别上报的进程内去重缓存与限流退避状态。
+        """
+        with cls._recognize_report_lock:
+            cls._recognize_report_cache.clear()
+            cls._recognize_report_backoff_until = 0.0
+
+    @staticmethod
+    def _normalize_recognize_keyword(keyword: object) -> str:
+        """
+        规范化共享识别关键字，折叠连续空白并忽略大小写。
+
+        :param keyword: 原始关键字
+        :return: 规范化后的小写关键字
+        """
+        if not keyword:
+            return ""
+        return re.sub(r"\s+", " ", str(keyword)).strip().lower()
+
+    @classmethod
+    def _recognize_report_fingerprint(
+            cls,
+            payload: Dict[str, Any],
+    ) -> Optional[tuple[Any, ...]]:
+        """
+        为共享识别上报载荷生成稳定的去重指纹，不纳入易随语言变化的标题字段。
+
+        :param payload: 共享识别上报载荷
+        :return: 可哈希的指纹元组；缺少关键字或媒体身份时返回 None
+        """
+        keyword = cls._normalize_recognize_keyword(payload.get("keyword"))
+        media_source = str(payload.get("media_source") or "").strip().lower()
+        media_id = str(payload.get("media_id") or "").strip()
+        if not keyword or not media_source or not media_id:
+            return None
+        return (
+            keyword,
+            str(payload.get("type") or "").strip().lower(),
+            str(payload.get("year") or "").strip(),
+            payload.get("season"),
+            str(payload.get("music_type") or "").strip().lower(),
+            media_source,
+            media_id,
+        )
+
+    @classmethod
+    def _should_skip_recognize_report(
+            cls,
+            fingerprint: Optional[tuple[Any, ...]],
+    ) -> Optional[bool]:
+        """
+        按进程内去重缓存与退避窗口判断是否跳过本次上报请求。
+
+        :param fingerprint: 本次上报指纹
+        :return: 命中去重返回 True，处于退避冷却返回 False，需实际发送返回 None
+        """
+        now = time.monotonic()
+        with cls._recognize_report_lock:
+            if fingerprint is not None:
+                expires_at = cls._recognize_report_cache.get(fingerprint)
+                if expires_at is not None:
+                    if expires_at > now:
+                        cls._recognize_report_cache.move_to_end(fingerprint)
+                        return True
+                    cls._recognize_report_cache.pop(fingerprint, None)
+            if now < cls._recognize_report_backoff_until:
+                return False
+        return None
+
+    @classmethod
+    def _remember_recognize_report_fingerprint(
+            cls,
+            fingerprint: Optional[tuple[Any, ...]],
+    ) -> None:
+        """
+        将已确认存在于中心端的共享识别指纹写入有界 LRU 缓存。
+
+        :param fingerprint: 共享识别指纹元组
+        """
+        if fingerprint is None:
+            return
+        expires_at = time.monotonic() + cls._RECOGNIZE_REPORT_CACHE_TTL
+        with cls._recognize_report_lock:
+            cls._recognize_report_cache[fingerprint] = expires_at
+            cls._recognize_report_cache.move_to_end(fingerprint)
+            while len(cls._recognize_report_cache) > cls._RECOGNIZE_REPORT_CACHE_MAXSIZE:
+                cls._recognize_report_cache.popitem(last=False)
+
+    @classmethod
+    def _record_recognize_query_hit(
+            cls,
+            params: Dict[str, Any],
+            item: Optional[dict[str, Any]],
+    ) -> None:
+        """
+        记录共享识别查询命中的指纹，避免后续本地缓存失效后把中心端已有记录反向重报。
+
+        :param params: 本次查询参数
+        :param item: 服务端返回的命中条目
+        """
+        if not item:
+            return
+        media_source, media_id = resolve_media_identity(media=item)
+        if not media_source or not media_id:
+            return
+        fingerprint = cls._recognize_report_fingerprint({
+            "keyword": params.get("keyword") or item.get("keyword"),
+            "type": params.get("type") or item.get("type"),
+            "year": params.get("year") or item.get("year"),
+            "season": params.get("season") if params.get("season") is not None else item.get("season"),
+            "music_type": params.get("music_type") or item.get("music_type"),
+            "media_source": str(media_source),
+            "media_id": media_id,
+        })
+        cls._remember_recognize_report_fingerprint(fingerprint)
+
+    @classmethod
+    def _apply_recognize_report_backoff(
+            cls,
+            response: Response | AsyncResponse,
+    ) -> float:
+        """
+        在中心端返回限流或过载状态时开启进程内退避冷却窗口。
+
+        :param response: 429 或 503 HTTP 响应
+        :return: 实际生效的退避秒数
+        """
+        delay = cls._RECOGNIZE_REPORT_DEFAULT_BACKOFF
+        retry_after = response.headers.get("Retry-After")
+        if retry_after is not None:
+            try:
+                parsed = float(str(retry_after).strip())
+                if math.isfinite(parsed):
+                    delay = min(
+                        max(parsed, cls._RECOGNIZE_REPORT_MIN_BACKOFF),
+                        cls._RECOGNIZE_REPORT_MAX_BACKOFF,
+                    )
+            except ValueError:
+                pass
+        until = time.monotonic() + delay
+        with cls._recognize_report_lock:
+            if until > cls._recognize_report_backoff_until:
+                cls._recognize_report_backoff_until = until
+        return delay
+
+    @classmethod
+    def _finish_recognize_report(
+            cls,
+            response: Response | AsyncResponse | None,
+            fingerprint: Optional[tuple[Any, ...]],
+    ) -> bool:
+        """
+        统一处理共享识别上报响应：成功写入去重缓存，遇到 429/503 进入退避窗口。
+
+        :param response: 服务端 HTTP 响应
+        :param fingerprint: 本次上报指纹
+        :return: 上报成功返回 True，否则返回 False
+        """
+        if response is not None and response.status_code in cls._RECOGNIZE_BACKOFF_STATUSES:
+            delay = cls._apply_recognize_report_backoff(response)
+            logger.warn(
+                f"中心共享识别上报触发限流或过载（status={response.status_code}），"
+                f"暂停上报 {int(delay)} 秒"
+            )
+            return False
+        succeeded = cls._parse_recognize_report_response(response)
+        if succeeded:
+            cls._remember_recognize_report_fingerprint(fingerprint)
+        return succeeded
+
+    @classmethod
     def recognize_report(cls, payload: Dict[str, Any]) -> Optional[Response]:
         """
         上报共享识别结果。
@@ -1821,7 +2011,7 @@ class MoviePilotServerHelper:
         if not plan:
             return None
         api_url, request_data = plan
-        return cls._post_json(api_url, request_data, timeout=5)
+        return cls._post_json(api_url, request_data, timeout=2)
 
     @classmethod
     async def async_recognize_report(cls, payload: Dict[str, Any]) -> Optional[AsyncResponse]:
@@ -1832,7 +2022,7 @@ class MoviePilotServerHelper:
         if not plan:
             return None
         api_url, request_data = plan
-        return await cls._async_post_json(api_url, request_data, timeout=5)
+        return await cls._async_post_json(api_url, request_data, timeout=2)
 
     @classmethod
     def query_recognize_share(
@@ -1855,7 +2045,9 @@ class MoviePilotServerHelper:
             return None
         params, keyword = plan
         response = cls.recognize_query(params)
-        return cls._parse_recognize_response(response, keyword)
+        item = cls._parse_recognize_response(response, keyword)
+        cls._record_recognize_query_hit(params, item)
+        return item
 
     @classmethod
     async def async_query_recognize_share(
@@ -1878,7 +2070,9 @@ class MoviePilotServerHelper:
             return None
         params, keyword = plan
         response = await cls.async_recognize_query(params)
-        return cls._parse_recognize_response(response, keyword)
+        item = cls._parse_recognize_response(response, keyword)
+        cls._record_recognize_query_hit(params, item)
+        return item
 
     @classmethod
     def report_recognize_share(
@@ -1897,8 +2091,12 @@ class MoviePilotServerHelper:
         )
         if payload is None:
             return False
+        fingerprint = cls._recognize_report_fingerprint(payload)
+        skipped = cls._should_skip_recognize_report(fingerprint)
+        if skipped is not None:
+            return skipped
         response = cls.recognize_report(payload)
-        return cls._parse_recognize_report_response(response)
+        return cls._finish_recognize_report(response, fingerprint)
 
     @classmethod
     async def async_report_recognize_share(
@@ -1917,8 +2115,12 @@ class MoviePilotServerHelper:
         )
         if payload is None:
             return False
+        fingerprint = cls._recognize_report_fingerprint(payload)
+        skipped = cls._should_skip_recognize_report(fingerprint)
+        if skipped is not None:
+            return skipped
         response = await cls.async_recognize_report(payload)
-        return cls._parse_recognize_report_response(response)
+        return cls._finish_recognize_report(response, fingerprint)
 
     @classmethod
     def to_recognize_params(cls, item: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -2063,9 +2265,12 @@ class MoviePilotServerHelper:
             return None
 
         media_type = cls._extract_media_type(meta=meta, mtype=mtype)
-        params: dict[str, str | int] = {"keyword": keyword}
-        if media_type:
-            params["type"] = media_type
+        if not media_type:
+            return None
+        params: dict[str, str | int] = {
+            "keyword": keyword,
+            "type": media_type,
+        }
         if media_type == "music":
             params["music_type"] = (
                 normalize_music_type(music_type)

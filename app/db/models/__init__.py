@@ -19,6 +19,7 @@ _MODEL_EXPORTS = {
     "DownloadPending": ("app.db.models.downloadpending", "DownloadPending"),
     "MediaServerItem": ("app.db.models.mediaserver", "MediaServerItem"),
     "Message": ("app.db.models.message", "Message"),
+    "MusicArtistAlias": ("app.db.models.musicartistalias", "MusicArtistAlias"),
     "OutboxMessage": ("app.db.models.outbox", "OutboxMessage"),
     "PassKey": ("app.db.models.passkey", "PassKey"),
     "PluginData": ("app.db.models.plugindata", "PluginData"),

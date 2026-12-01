@@ -93,6 +93,11 @@ DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
         "Paging notification history, distinguishing direction, or tracing duplicates by source.",
         "Written by messaging and notification services; clean it through the message API or retention job.",
     ),
+    "musicartistalias": (
+        "Stores MusicBrainz artist IDs, canonical names, confirmed source-name or alias mappings, alias locale/type/primary metadata, and an optional manual display-name override.",
+        "Checking whether a previously seen music artist name already resolves to one MusicBrainz identity.",
+        "Written by optional artist-name normalization during music transfer; preserve ambiguous names and never merge identities by alias text alone. A manual display_name override applies to one MusicBrainz artist.",
+    ),
     "outboxmessage": (
         "Stores externally visible side-effect intents committed atomically with business transactions.",
         "Diagnosing pending/processing/failed state, leases, attempts, and the last error.",

@@ -24,6 +24,8 @@ from app.application.transfer.execution import (
     build_transfer_overwrite_paths,
 )
 from app.application.transfer.workflow import (
+    TRANSFER_PLAN_CHECKPOINT_CLASSIFICATION_VERSION,
+    TRANSFER_PLAN_CHECKPOINT_VERSION,
     TransferPlanCheckpoint,
     TransferPlanItem,
     TransferPlanningInput,
@@ -468,6 +470,177 @@ def test_safe_overwrite_preserves_transfer_modes(tmp_path, monkeypatch, transfer
     if transfer_type == "link":
         assert source.samefile(target)
     assert target.is_symlink() is (transfer_type == "softlink")
+
+
+@pytest.mark.parametrize(
+    "schema_version,can_rename_move,durable,fail_first_move,expected_operations",
+    [
+        (TRANSFER_PLAN_CHECKPOINT_VERSION, True, True, False, ["rename", "move", "delete"]),
+        (TRANSFER_PLAN_CHECKPOINT_VERSION, True, False, False, ["rename", "move", "delete"]),
+        (
+            TRANSFER_PLAN_CHECKPOINT_VERSION,
+            True,
+            False,
+            True,
+            ["rename", "move_failed"],
+        ),
+        (
+            TRANSFER_PLAN_CHECKPOINT_VERSION,
+            False,
+            True,
+            False,
+            ["copy", "rename", "rename", "delete", "delete"],
+        ),
+        (
+            TRANSFER_PLAN_CHECKPOINT_CLASSIFICATION_VERSION,
+            True,
+            True,
+            False,
+            ["copy", "rename", "rename", "delete", "delete"],
+        ),
+    ],
+)
+def test_smb_overwrite_uses_same_share_rename_and_preserves_legacy_steps(
+        tmp_path, monkeypatch, repository_factory, schema_version,
+        can_rename_move, durable, fail_first_move, expected_operations,
+):
+    """
+    新版同共享 move 先备份再原生改名，失败保留源与备份，旧检查点仍沿用原步骤身份。
+    """
+    source = tmp_path / "downloads" / "source.mkv"
+    target = tmp_path / "library" / "Movie.2026.mkv"
+    source.parent.mkdir()
+    target.parent.mkdir()
+    source.write_bytes(b"new-version")
+    target.write_bytes(b"old-version")
+    file_ids = {source.as_posix(): "source-id", target.as_posix(): "old-target-id"}
+    operations: list[str] = []
+    move_failures = int(fail_first_move)
+
+    def query(path):
+        """
+        返回带稳定文件标识的 SMB 模拟文件项。
+        """
+        path = Path(path)
+        fileid = file_ids.get(path.as_posix())
+        if fileid is None:
+            return None
+        return FileItem(
+            storage="smb", path=path.as_posix(), name=path.name, basename=path.stem,
+            type="file", size=path.stat().st_size, extension=path.suffix.lstrip("."),
+            modify_time=100, fileid=fileid,
+        )
+
+    def move(fileitem, directory, name):
+        """
+        模拟同共享服务端改名，并保留原文件标识。
+        """
+        nonlocal move_failures
+        if move_failures:
+            move_failures -= 1
+            operations.append("move_failed")
+            return False
+        origin = Path(fileitem.path)
+        destination = directory / name
+        origin.rename(destination)
+        file_ids[destination.as_posix()] = file_ids.pop(origin.as_posix())
+        operations.append("move")
+        return True
+
+    def copy(fileitem, directory, name):
+        """
+        模拟存储内复制，保留源并为新副本分配独立标识。
+        """
+        origin = Path(fileitem.path)
+        destination = directory / name
+        destination.write_bytes(origin.read_bytes())
+        file_ids[destination.as_posix()] = "staged-copy-id"
+        operations.append("copy")
+        return True
+
+    def rename(fileitem, name):
+        """
+        模拟存储内重命名并跟随路径更新文件标识。
+        """
+        origin = Path(fileitem.path)
+        destination = origin.with_name(name)
+        origin.rename(destination)
+        file_ids[destination.as_posix()] = file_ids.pop(origin.as_posix())
+        operations.append("rename")
+        return True
+
+    def delete(fileitem):
+        """
+        删除已严格核对的 SMB 模拟文件。
+        """
+        path = Path(fileitem.path)
+        path.unlink()
+        del file_ids[path.as_posix()]
+        operations.append("delete")
+        return True
+
+    storage = SimpleNamespace(
+        get_item_strict=query,
+        get_item=query,
+        get_folder=lambda path: FileItem(storage="smb", type="dir", path=Path(path).as_posix()),
+        is_support_transtype=lambda _transfer_type: True,
+        move=move,
+        copy=copy,
+        rename=rename,
+        delete=delete,
+        supports_rename_move=lambda _source, _target: can_rename_move,
+    )
+    source_item = query(source).model_dump(mode="json")
+    checkpoint = replace(
+        _checkpoint(source, target, transfer_type="move"),
+        planning_input=TransferPlanningInput(source_fileitem=source_item),
+        target_storage="smb",
+        items=(TransferPlanItem(
+            sequence=0, source_fileitem=source_item,
+            target_storage="smb", target_path=target.as_posix(),
+        ),),
+        schema_version=schema_version,
+    )
+    repository = repository_factory(checkpoint) if durable else None
+    handler = TransHandler()
+    monkeypatch.setattr(handler, "_TransHandler__intercept_transfer", lambda **_kwargs: (True, ""))
+
+    if fail_first_move:
+        result = handler.execute_transfer_plan(
+            checkpoint,
+            meta=MetaBase("Movie.2026.mkv"),
+            mediainfo=MediaInfo(type=MediaType.MOVIE, title="Movie", year="2026"),
+            source_oper=storage,
+            target_oper=storage,
+        )
+        assert not result.success
+        assert source.read_bytes() == b"new-version"
+        assert not target.exists()
+        assert next(target.parent.glob("mp-backup-*")).read_bytes() == b"old-version"
+        attempts = 0
+    else:
+        attempts = 2 if durable else 1
+    for _ in range(attempts):
+        result = handler.execute_transfer_plan(
+            checkpoint,
+            meta=MetaBase("Movie.2026.mkv"),
+            mediainfo=MediaInfo(type=MediaType.MOVIE, title="Movie", year="2026"),
+            source_oper=storage,
+            target_oper=storage,
+            step_runner=_durable_runner(repository, checkpoint) if durable else None,
+        )
+        assert result.success
+
+    if fail_first_move:
+        assert not result.success
+        assert source.read_bytes() == b"new-version"
+        assert not target.exists()
+        assert next(target.parent.glob("mp-backup-*")).read_bytes() == b"old-version"
+    else:
+        assert target.read_bytes() == b"new-version"
+        assert not source.exists()
+        assert not list(target.parent.glob("mp-*"))
+    assert operations == expected_operations
 
 
 @pytest.mark.parametrize("mode", ["never", "size", "always", "latest"])
