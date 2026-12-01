@@ -78,7 +78,14 @@ def test_channel_settings_http_contract(monkeypatch):
         })
         assert collision.status_code == 200
         assert collision.json()["data"]["name"] == "机器人"
-        assert collision.json()["data"]["id"] != "fixture"
+        connection_id = collision.json()["data"]["id"]
+        assert connection_id != "fixture"
+        interaction = f"/channels/{connection_id}/interaction"
+        unsupported = {"enabled": True, "expected_revision": 1, "admission": "rules"}
+        invalid = client.put(interaction, json=unsupported)
+        assert invalid.status_code == 422
+        assert "无法验证" in invalid.json()["detail"]
+        assert client.put(interaction, json={**unsupported, "expected_revision": 2}).status_code == 409
 
 
 def test_old_app_can_read_edit_add_and_remove_notifications(monkeypatch):
