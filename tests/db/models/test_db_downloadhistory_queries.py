@@ -435,3 +435,33 @@ def test_files_delete_orphans_only_removes_records_without_parent(db):
     assert DownloadFiles.delete_orphans(db.session, limit=100) == 0
 
     assert DownloadFiles.get_by_fullpath(db.session, "/downloads/child.mkv") is not None
+
+
+def test_media_history_identity_filter_retains_music_kind_and_rejects_blank_identity(db):
+    """
+    规范音乐身份查询不能因同一外部 ID 混入不同音乐类型，也不接受空身份回退。
+    """
+    db.add(_history("Album", music_type="album"), _history("Artist", music_type="artist"))
+    assert [row.title for row in DownloadHistory.get_by_media_identity(db.session, MediaSource.TMDB, "7001", "album")] == ["Album"]
+    assert DownloadHistory.get_by_media_identity(db.session, MediaSource.TMDB, " ") == []
+
+
+@pytest.mark.asyncio
+async def test_history_pagination_and_count_keep_same_named_accounts_separate(db):
+    """
+    分页与总数都限定不可变账号，重建同名账号不能读取旧下载历史。
+    """
+    from app.db.session import async_session_scope
+
+    old = _history("Old account", username="alice")
+    old.owner_identity = "old-account"
+    current = _history("Current account", username="alice")
+    current.owner_identity = "current-account"
+    db.add(old, current)
+    db.session.commit()
+    async with async_session_scope() as session:
+        records = await DownloadHistory.async_list_by_page(session, owner_identity="current-account")
+        assert [record.title for record in records] == ["Current account"]
+        assert await DownloadHistory.async_count(session, owner_identity="current-account") == 1
+        assert await DownloadHistory.async_list_by_page(session, owner_identity="") == []
+        assert await DownloadHistory.async_count(session, owner_identity="") == 0
