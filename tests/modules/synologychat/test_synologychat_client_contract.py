@@ -205,3 +205,23 @@ def test_truthy_non_text_still_drops_message(incoming_parser):
     缺少字符串操作的非空文本值仍被拒绝。
     """
     assert incoming_parser(text=["bad"]) is None
+
+
+def test_authenticated_private_message_carries_current_admission_proof(configured_client, monkeypatch):
+    """
+    验证回调口令后，群晖私聊的规则证明绑定正确的连接、发件人和策略版本。
+    """
+    from app.schemas.channel import InteractionPolicy
+    from app.schemas.system import NotificationConf
+
+    client, _ = configured_client
+    module = SynologyChatModule()
+    policy = InteractionPolicy(connection_id="chat-id", identity_namespace="chat-id", enabled=True, revision=2)
+    config = NotificationConf(id="chat-id", name="chat", type="synologychat", interaction_policy=policy)
+    monkeypatch.setattr(module, "get_config", lambda _name: config)
+    monkeypatch.setattr(module, "get_instance", lambda _name: client)
+    incoming = module.message_parser("chat", None, {"token": "secret", "user_id": "17", "text": "hello", "post_id": "p1"}, None)
+    assert incoming is not None and incoming.conversation_type == "private"
+    assert incoming.message_id == "p1"
+    proof = incoming._admission_proof
+    assert (proof.connection_id, proof.revision, proof.sender) == ("chat-id", 2, "17")
