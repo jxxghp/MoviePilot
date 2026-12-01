@@ -22,6 +22,7 @@ def _seed(connection):
     members = sa.Table(
         "channelauthorization", metadata, sa.Column("id", sa.String, primary_key=True),
         sa.Column("channel", sa.String), sa.Column("sender_id", sa.String),
+        sa.Column("notification_id", sa.String),
         sa.Column("status", sa.String), sa.Column("role", sa.String), sa.Column("scopes", sa.JSON),
         sa.Column("aliases", sa.JSON), sa.Column("origin", sa.String),
     )
@@ -40,7 +41,7 @@ def _seed(connection):
         ("voce-user", "VoceChat", "7", "approved"),
     ]:
         connection.execute(members.insert().values(
-            id=identity, channel=channel, sender_id=sender, status=status, role="admin",
+            id=identity, channel=channel, sender_id=sender, status=status, role="admin", notification_id=channel,
             scopes=["search", "schedule"], aliases=["group:alias"] if identity == "alice" else [], origin="legacy",
         ))
     for index, auth, channel, user in [
@@ -64,7 +65,8 @@ def test_quarantine_is_idempotent_and_preserves_denials(monkeypatch, caplog):
         members, tasks = _seed(connection)
         monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(connection)))
         with caplog.at_level("INFO", logger="alembic.runtime.migration"):
-            migration._quarantine_group_authorizations()
+            rules = migration._quarantine_group_authorizations()
+        assert {key: values[0].target for key, values in rules.items()} == {"QQ": "room", "VoceChat": "2"}
         first = list(connection.execute(sa.select(members).order_by(members.c.id)).mappings())
         migration._quarantine_group_authorizations()
         assert list(connection.execute(sa.select(members).order_by(members.c.id)).mappings()) == first

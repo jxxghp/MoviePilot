@@ -23,11 +23,11 @@ class _Repository:
         """
         self.calls = calls
 
-    def stage_history(self, payload: SubscriptionHistoryPatch) -> None:
+    def stage_history(self, subscribe_id: int, payload: SubscriptionHistoryPatch) -> None:
         """
-        记录历史快照。
+        记录带有订阅主键的历史快照。
         """
-        self.calls.append(("history", payload.to_payload()))
+        self.calls.append(("history", payload.to_payload(), subscribe_id))
 
     def stage_delete_sync(self, subscribe_id: int) -> None:
         """
@@ -192,6 +192,7 @@ def test_completion_stages_business_and_independent_intents_before_commit(failur
         "stage",
         "commit",
     ]
+    assert calls[0][2] == 7
     assert calls[2][1].topic == "subscribe.complete"
     assert calls[3][1].topic == "subscribe.complete.report"
     if failure == "notify":

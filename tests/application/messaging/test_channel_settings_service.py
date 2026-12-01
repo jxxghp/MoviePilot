@@ -12,6 +12,7 @@ from app.application.messaging.channel.settings import (
     ChannelSettingsConflict,
     ChannelSettingsService,
     CommittedChannelSettingsError,
+    UnsupportedChannelAdmission,
 )
 from app.schemas.channel import (
     ChannelCardOrder,
@@ -224,7 +225,7 @@ async def test_channel_admission_capabilities_match_write_constraints():
         auto_download="specified", auto_download_rules=[{"kind": "user", "target": "alice"}],
     )
     for unsupported in ("proxy", "app"):
-        with pytest.raises(ChannelSettingsConflict, match="无法验证"):
+        with pytest.raises(UnsupportedChannelAdmission, match="无法验证"):
             await service.edit_interaction(unsupported, edit)
     saved = await service.edit_interaction("official", edit)
     assert saved.admission == "manual_rules" and saved.auto_download == "specified"

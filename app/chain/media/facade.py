@@ -114,6 +114,7 @@ class MediaChain(ChainBase, metaclass=Singleton):
         # 从类方法描述符取回原函数，静态类型检查无法推导该属性。
         MediaCatalogOwner._simplify_music_artist_names.__func__  # type: ignore[attr-defined]
     )
+    _music_artist_name_normalizer = MediaCatalogOwner._music_artist_name_normalizer
     # 重新绑定原类方法，保留组合后的方法解析与调用签名。
     _simplify_recognized_music_mapping = classmethod(  # type: ignore[var-annotated]
         # 从类方法描述符取回原函数，静态类型检查无法推导该属性。
