@@ -22,10 +22,10 @@ from app.application.transfer.workflow import TransferPlanningInput, TransferTas
 from app.chain.transfer.contract import _TransferOwnerBase
 from app.domain.context import MediaInfo, MusicInfo
 from app.domain.meta.metamusic import MetaMusic, music_credit_values
-from app.domain.music import music_tags_are_usable, music_text_key
+from app.domain.music import music_tags_are_usable, music_text_key, music_track_title_is_weak
 from app.runtime.log import logger
 from app.schemas.file import FileItem
-from app.schemas.types import MediaType
+from app.schemas.types import MUSIC_ENTITY_ALBUM, MediaType
 
 if TYPE_CHECKING:
     from app.application.music.artistnames import MusicArtistNameNormalizer
@@ -875,6 +875,42 @@ def _normalize_music_group_artist_names(
     return meta, info
 
 
+def _music_album_track_context(
+    owner: _TransferOwnerBase,
+    item: FileItem,
+    meta: MetaMusic,
+    info: MusicInfo,
+) -> tuple[MetaMusic, MusicInfo]:
+    """
+    未逐曲对齐的专辑身份只提供专辑信息，分轨曲名和位置沿用文件证据。
+
+    先保存专辑标题再回填曲目字段，避免名称规范化把包级标题写回每首歌曲。
+    已确认的单曲及整轨 CUE 不进入此回落；没有有效曲名时在文件副作用前拒绝整理。
+    返回独立副本，不修改批次共享的下载或手选媒体对象。
+    """
+    if (
+        info.music_type != MUSIC_ENTITY_ALBUM or meta.music_layout == "image_cue"
+        or not owner._is_audio_file(item)
+    ):
+        return meta, info
+    meta, info = deepcopy(meta), deepcopy(info)
+    info.album = info.album or info.title
+    for name in ("title", "track_number", "disc_number"):
+        setattr(info, name, deepcopy(getattr(meta, name)))
+        info.field_sources.pop(name, None)
+        if name in meta.field_sources:
+            info.field_sources[name] = meta.field_sources[name]
+    if music_track_title_is_weak(meta):
+        meta.organization_error = meta.organization_error or (
+            "专辑曲目未可靠匹配，音频标签和文件名均无法确定曲名，请补充标签或手动选择曲目"
+        )
+        info.organization_error = meta.organization_error
+        logger.warning(f"{item.name} {meta.organization_error}")
+    else:
+        logger.warning(f"{item.name} 未获得可靠的逐曲匹配，保留文件曲名、碟号和曲序：{meta.title}")
+    return meta, info
+
+
 def _finalize_music_group_context(
     owner: _TransferOwnerBase,
     context: MusicBatchContext,
@@ -892,6 +928,9 @@ def _finalize_music_group_context(
         return meta, info
     recognition = info.raw_data.get("recognition")
     if isinstance(recognition, dict) and recognition.get("status") in BLOCKING_MUSIC_RECOGNITION_STATES:
+        return meta, info
+    meta, info = _music_album_track_context(owner, item, meta, info)
+    if meta.organization_error:
         return meta, info
     key = owner._get_file_key(item)
     grouped = key in context.album_main_keys and not preserve_selection
