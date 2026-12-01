@@ -259,6 +259,16 @@ _METHOD_CONTRACTS = {
         required_parameters=("server", "item_id", "subtitle_id"),
         public_to_plugins=False,
     ),
+    "mediaserver_chapter_image_url": ModuleMethodContract(
+        family="media-server",
+        input_contract="MediaServerChapterImageUrlRequest",
+        result_contract="str | None",
+        result_shape=ModuleResultShape.STRING,
+        aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
+        required_parameters=("server", "item_id", "index"),
+        optional_parameters=("max_width",),
+        public_to_plugins=False,
+    ),
     "mediaserver_browse_items": ModuleMethodContract(
         family="media-server",
         input_contract="MediaServerBrowseRequest",
