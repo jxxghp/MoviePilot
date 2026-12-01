@@ -468,3 +468,21 @@ def test_learning_commands_bypass_traditional_interactions():
     handle.assert_called_once()
     assert handle.call_args.kwargs['text'] == '/memory pending'
     assert all(call.args[0] != EventType.CommandExcute for call in event.call_args_list)
+
+
+def test_scheduled_reply_requires_live_authorization_service():
+    """
+    授权服务未就绪时，定时消息不能回落到原来的渠道地址。
+    """
+    from types import SimpleNamespace
+
+    from app.schemas.message import Message as OutgoingMessage
+
+    with patch("app.application.security.authorization.get_channel_authorization", return_value=None):
+        agent = SimpleNamespace(authorization_id="member")
+        try:
+            asyncio.run(MoviePilotAgent._prepare_scheduled_reply(agent, OutgoingMessage(title="result")))
+        except PermissionError as error:
+            assert "渠道授权服务不可用" in str(error)
+        else:
+            raise AssertionError("expected unavailable channel authorization to reject delivery")
