@@ -157,8 +157,8 @@ def test_migration_moves_discord_command_scope_in_the_config_transaction():
         meta.create_all(bind)
         bind.execute(config.insert().values(key="ChannelSettings", value=stored))
         with Operations.context(MigrationContext.configure(bind)):
-            migration._migrate_channel_configuration()
-            migration._migrate_channel_configuration()
+            migration._migrate_channel_configuration({})
+            migration._migrate_channel_configuration({})
         saved = bind.execute(sa.select(config.c.value)).scalar_one()
     snapshot = read_channel_resources(saved, None)
     assert snapshot.interactions["discord"].platform_options["command_guild_id"] == "23"
