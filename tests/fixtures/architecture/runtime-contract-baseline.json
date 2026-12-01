@@ -6776,6 +6776,7 @@
         "limit",
         "parent_id",
         "played_filter",
+        "remote_user_id",
         "sort_by",
         "sort_order",
         "start_index",
@@ -6803,6 +6804,7 @@
       "input_contract": "MediaServerFilterOptionsRequest",
       "optional_parameters": [
         "library_id",
+        "remote_user_id",
         "user_token",
         "username"
       ],
@@ -6845,6 +6847,7 @@
       "family": "media-server",
       "input_contract": "MediaServerItemDetailRequest",
       "optional_parameters": [
+        "remote_user_id",
         "user_token",
         "username"
       ],
@@ -6935,6 +6938,7 @@
       "input_contract": "MediaServerRecentRequest",
       "optional_parameters": [
         "query",
+        "remote_user_id",
         "user_token"
       ],
       "plugin_short_circuit": true,
@@ -6983,6 +6987,7 @@
       "input_contract": "MediaServerLibrariesRequest",
       "optional_parameters": [
         "query",
+        "remote_user_id",
         "user_token"
       ],
       "plugin_short_circuit": true,
@@ -7055,6 +7060,7 @@
       "input_contract": "MediaServerRecentRequest",
       "optional_parameters": [
         "query",
+        "remote_user_id",
         "user_token"
       ],
       "plugin_short_circuit": true,
@@ -7166,6 +7172,7 @@
       "family": "media-server",
       "input_contract": "MediaServerSeasonEpisodeListRequest",
       "optional_parameters": [
+        "remote_user_id",
         "season",
         "season_id",
         "user_token",
@@ -7191,6 +7198,7 @@
       "family": "media-server",
       "input_contract": "MediaServerSeasonsRequest",
       "optional_parameters": [
+        "remote_user_id",
         "user_token",
         "username"
       ],
@@ -7214,6 +7222,7 @@
       "family": "media-server",
       "input_contract": "MediaServerPlayedRequest",
       "optional_parameters": [
+        "remote_user_id",
         "username"
       ],
       "plugin_short_circuit": true,

@@ -280,6 +280,7 @@ _METHOD_CONTRACTS = {
             "limit",
             "username",
             "user_token",
+            "remote_user_id",
         ),
     ),
     "mediaserver_filter_options": ModuleMethodContract(
@@ -289,7 +290,7 @@ _METHOD_CONTRACTS = {
         result_shape=ModuleResultShape.MODEL,
         aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
         required_parameters=("server",),
-        optional_parameters=("library_id", "username", "user_token"),
+        optional_parameters=("library_id", "username", "user_token", "remote_user_id"),
     ),
     "mediaserver_item_detail": ModuleMethodContract(
         family="media-server",
@@ -298,7 +299,7 @@ _METHOD_CONTRACTS = {
         result_shape=ModuleResultShape.MODEL,
         aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
         required_parameters=("server", "item_id"),
-        optional_parameters=("username", "user_token"),
+        optional_parameters=("username", "user_token", "remote_user_id"),
     ),
     "mediaserver_seasons": ModuleMethodContract(
         family="media-server",
@@ -307,7 +308,7 @@ _METHOD_CONTRACTS = {
         result_shape=ModuleResultShape.LIST,
         aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
         required_parameters=("server", "item_id"),
-        optional_parameters=("username", "user_token"),
+        optional_parameters=("username", "user_token", "remote_user_id"),
     ),
     "mediaserver_season_episodes": ModuleMethodContract(
         family="media-server",
@@ -316,7 +317,7 @@ _METHOD_CONTRACTS = {
         result_shape=ModuleResultShape.LIST,
         aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
         required_parameters=("server", "item_id"),
-        optional_parameters=("season_id", "season", "username", "user_token"),
+        optional_parameters=("season_id", "season", "username", "user_token", "remote_user_id"),
     ),
     "mediaserver_set_played": ModuleMethodContract(
         family="media-server",
@@ -325,7 +326,7 @@ _METHOD_CONTRACTS = {
         result_shape=ModuleResultShape.BOOLEAN,
         aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
         required_parameters=("server", "item_id", "played", "user_token"),
-        optional_parameters=("username",),
+        optional_parameters=("username", "remote_user_id"),
         public_to_plugins=False,
     ),
     "mediaserver_report_progress": ModuleMethodContract(
@@ -403,7 +404,7 @@ _METHOD_CONTRACTS = {
         result_shape=ModuleResultShape.LIST,
         aggregation=ModuleResultAggregation.ORDERED_LIST_MERGE,
         required_parameters=("server", "count", "username"),
-        optional_parameters=("query", "user_token"),
+        optional_parameters=("query", "user_token", "remote_user_id"),
     ),
     "mediaserver_latest_images": ModuleMethodContract(
         family="media-server",
@@ -421,7 +422,7 @@ _METHOD_CONTRACTS = {
         result_shape=ModuleResultShape.LIST,
         aggregation=ModuleResultAggregation.ORDERED_LIST_MERGE,
         required_parameters=("server", "username", "hidden"),
-        optional_parameters=("query", "user_token"),
+        optional_parameters=("query", "user_token", "remote_user_id"),
     ),
     "mediaserver_search": ModuleMethodContract(
         family="media-server",
@@ -439,7 +440,7 @@ _METHOD_CONTRACTS = {
         result_shape=ModuleResultShape.LIST,
         aggregation=ModuleResultAggregation.ORDERED_LIST_MERGE,
         required_parameters=("server", "count", "username"),
-        optional_parameters=("query", "user_token"),
+        optional_parameters=("query", "user_token", "remote_user_id"),
     ),
     "mediaserver_season_episode_ids": ModuleMethodContract(
         family="media-server",

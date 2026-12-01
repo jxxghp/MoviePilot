@@ -1373,7 +1373,7 @@ def _browse_user_options(username: Optional[str], server: str) -> dict[str, Any]
 
     :param username: 当前已认证 MoviePilot 用户名
     :param server: 目标媒体服务器配置名
-    :return: 可传递给媒体查询链的用户名和可选绑定令牌
+    :return: 可传递给媒体查询链的用户名、可选绑定令牌及已持久化的远端用户标识
     :raises HTTPException: 已绑定凭据失效或无法解密时
     """
     credential = get_user_mediaserver_credential(username, server, include_invalid=True)
@@ -1381,7 +1381,11 @@ def _browse_user_options(username: Optional[str], server: str) -> dict[str, Any]
         return {"username": username}
     if credential.invalid or not credential.token:
         raise HTTPException(status_code=403, detail="媒体服务器账号绑定已失效，请重新绑定")
-    return {"username": credential.remote_username, "user_token": credential.token}
+    options: dict[str, Any] = {"username": credential.remote_username, "user_token": credential.token}
+    remote_user_id = getattr(credential, "remote_user_id", None)
+    if remote_user_id:
+        options["remote_user_id"] = remote_user_id
+    return options
 
 
 @router.post("/played", summary="修改当前账号已播放状态", response_model=_SchemaResponse[bool])
@@ -1400,9 +1404,11 @@ def set_played(
     credential = get_user_mediaserver_credential(userinfo.username, body.server)
     if credential is None:
         raise HTTPException(status_code=403, detail="请先绑定有效的媒体服务器账号")
+    remote_user_id = getattr(credential, "remote_user_id", None)
     if not MediaServerChain().set_played(
         body.server, body.item_id, played=body.played,
         user_token=credential.token, username=credential.remote_username,
+        **({"remote_user_id": remote_user_id} if remote_user_id else {}),
     ):
         raise HTTPException(status_code=502, detail="媒体服务器未确认修改，请检查账号权限与服务支持")
     return _SchemaResponse(success=True, data=body.played)
@@ -1421,7 +1427,12 @@ def latest(
     观看状态优先使用当前用户绑定的媒体服务器账号，缺失的未看集数保持 None。
     """
     credential = get_user_mediaserver_credential(userinfo.username, server)
-    user_options = {"user_token": credential.token} if credential else {}
+    user_options: dict[str, Any] = {}
+    if credential:
+        user_options["user_token"] = credential.token
+        remote_user_id = getattr(credential, "remote_user_id", None)
+        if remote_user_id:
+            user_options["remote_user_id"] = remote_user_id
     query_username = credential.remote_username if credential else userinfo.username
     if page is None or page < 1:
         return _require_mediaserver_result(
@@ -1911,7 +1922,9 @@ def bind_account(
             token=clean_token,
         )
     else:
-        if not clean_username or not clean_password:
+        if not clean_username:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="请填写媒体服务器用户名")
+        if server_type == "plex" and not clean_password:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="请填写媒体服务器用户名和密码")
         auth_result = MediaServerChain().authenticate_user(
             server=payload.server,
@@ -1927,6 +1940,7 @@ def bind_account(
         server=payload.server,
         token=auth_result.token,
         remote_username=auth_result.username or clean_username or userinfo.username,
+        remote_user_id=auth_result.remote_user_id,
         source="manual",
     )
     bindings = list_user_mediaserver_bindings(userinfo.username, configs)

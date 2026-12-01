@@ -319,6 +319,7 @@
     "未找到对应的已启用媒体服务器": "No matching enabled media server was found",
     "当前媒体服务器无需单独绑定账号": "This media server does not require separate account binding",
     "仅 Plex 支持直接提交访问令牌绑定": "Direct access token binding is only supported for Plex",
+    "请填写媒体服务器用户名": "Enter the media server username",
     "请填写媒体服务器用户名和密码": "Enter the media server username and password",
     "媒体服务器账号验证失败，请核对凭据后重试": "Media server account verification failed. Check your credentials and try again",
     "保存媒体服务器账号绑定失败": "Failed to save media server account binding",

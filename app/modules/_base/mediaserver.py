@@ -5,6 +5,7 @@
 定时重连与连接测试。服务器差异（认证 API、存在性检查端点、连接探测方式）
 通过类属性与钩子方法保留在各模块。
 """
+import inspect
 from typing import TYPE_CHECKING, Any, Generator, Iterable, Mapping, Optional, Tuple, Union, cast
 
 from app.application.mediaserver import MediaServerQueryError, MusicMediaServerHelper
@@ -207,44 +208,66 @@ def _emby_bound_named_user_id(
     """
     用绑定令牌精确匹配其已认证用户名，兼容不支持 Me 的 Emby 服务端。
 
+    优先查询 ``Users``；仅当 Emby 对普通非管理员令牌返回 403 时回退 ``Users/Public``，
+    始终仅使用绑定令牌且要求用户名唯一精确匹配。
+
     :param request: 已携带绑定账号鉴权的受控 HTTP 工具
     :param host: 已配置的媒体服务器根地址
     :param token: 绑定账号的访问令牌，不能替换成配置 API 密钥
     :param username: 绑定时认证成功并持久化的远端用户名
     :return: 唯一匹配的有效用户 ID；缺失、重名或非法响应保持 None
     """
-    response = None
-    try:
-        response = request.get_res(f"{host}Users", params={"api_key": token})
-        if response is None or response.status_code != 200:
-            return None
-        users = response.json()
-        if not isinstance(users, list):
-            return None
-        matches = [user for user in users if isinstance(user, Mapping) and user.get("Name") == username]
-        value = matches[0].get("Id") if len(matches) == 1 else None
-        return str(value) if isinstance(value, (str, int)) and not isinstance(value, bool) and value else None
-    finally:
-        if response is not None:
-            response.close()
+    for idx, path in enumerate(("Users", "Users/Public")):
+        response = None
+        try:
+            response = request.get_res(f"{host}{path}", params={"api_key": token})
+            if response is None:
+                return None
+            if response.status_code == 403 and idx == 0:
+                continue
+            if response.status_code != 200:
+                return None
+            users = response.json()
+            if not isinstance(users, list):
+                return None
+            matches = [user for user in users if isinstance(user, Mapping) and user.get("Name") == username]
+            value = matches[0].get("Id") if len(matches) == 1 else None
+            return str(value) if isinstance(value, (str, int)) and not isinstance(value, bool) and value else None
+        finally:
+            if response is not None:
+                response.close()
+    return None
 
 
 def emby_bound_user_id(
-    request: "RequestUtils", host: str, token: str, *, username: Optional[str] = None,
+    request: "RequestUtils",
+    host: str,
+    token: str,
+    *,
+    username: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> Optional[str]:
     """
-    由已绑定令牌读取实际媒体服务器用户，失败时禁止借用管理员观看状态。
+    解析已绑定令牌对应的实际媒体服务器用户标识，失败时禁止借用管理员身份。
+
+    优先直接复用绑定时随 ``AuthenticateByName`` 持久化的 ``user_id``，避免对不支持
+    ``Users/Me`` 的 Emby 实例发起多余探测；仅对缺少 ``user_id`` 的历史绑定回退到
+    ``Users/Me`` 及受控用户名精确匹配。
 
     :param request: 当前客户端的受控 HTTP 工具
     :param host: 已配置的媒体服务器根地址
     :param token: 当前 MoviePilot 用户绑定的媒体服务器令牌
-    :param username: 绑定时认证的远端用户名，仅在旧服务端不支持 Me 时精确匹配
+    :param username: 绑定时认证的远端用户名，仅在服务端不支持 Me 时精确匹配
+    :param user_id: 绑定时持久化保存的远端用户标识
     :return: 令牌所属用户 ID；请求失败或数据无效时为 None
     """
+    clean_user_id = str(user_id).strip() if isinstance(user_id, (str, int)) and not isinstance(user_id, bool) else ""
+    if clean_user_id:
+        return clean_user_id
     response = None
     try:
         response = request.get_res(f"{host}Users/Me", params={"api_key": token})
-        if response is not None and response.status_code in {404, 405, 500} and username:
+        if response is not None and response.status_code in {400, 404, 405, 500} and username:
             return _emby_bound_named_user_id(request, host, token, username)
         if response is None or response.status_code != 200:
             return None
@@ -257,6 +280,25 @@ def emby_bound_user_id(
             response.close()
     value = data.get("Id") if isinstance(data, Mapping) else None
     return str(value) if isinstance(value, (str, int)) and not isinstance(value, bool) and value else None
+
+
+def _optional_remote_user_id_kwargs(target: Any, remote_user_id: Optional[str]) -> dict[str, str]:
+    """
+    仅在目标客户端方法声明支持 ``remote_user_id`` 或 ``**kwargs`` 时附带远端用户标识。
+
+    :param target: 目标媒体服务器客户端方法
+    :param remote_user_id: 可选已持久化的远端用户标识
+    :return: 可安全解包的关键字参数字典
+    """
+    if not remote_user_id:
+        return {}
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return {}
+    if "remote_user_id" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return {"remote_user_id": remote_user_id}
+    return {}
 
 
 class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
@@ -387,6 +429,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         limit: int = 30,
         username: Optional[str] = None,
         user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerBrowsePage]:
         """
         分页浏览指定媒体服务器的媒体库内容并支持筛选、排序和搜索。
@@ -405,6 +448,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         :param limit: 单页数量上限
         :param username: 可选用户名
         :param user_token: 可选绑定令牌，不允许由配置账号替代
+        :param remote_user_id: 可选已持久化的远端用户标识
         :return: 分页浏览模型；实例不存在或不支持时返回 None
         """
         server_obj = self.get_instance(server)
@@ -427,6 +471,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
                 limit=limit,
                 username=username,
                 **({"user_token": user_token} if user_token else {}),
+                **_optional_remote_user_id_kwargs(browser, remote_user_id),
             ),
         )
         if page:
@@ -440,6 +485,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         library_id: Optional[str] = None,
         username: Optional[str] = None,
         user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerFilterOptions]:
         """
         读取指定媒体库可用的风格、年份与排序筛选选项。
@@ -448,6 +494,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         :param library_id: 可选媒体库标识
         :param username: 可选用户名
         :param user_token: 可选绑定令牌，不允许由配置账号替代
+        :param remote_user_id: 可选已持久化的远端用户标识
         :return: 筛选项模型；实例不存在或不支持时返回 None
         """
         server_obj = self.get_instance(server)
@@ -456,7 +503,12 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
             return None
         return cast(
             Optional[_SchemaMediaServerFilterOptions],
-            getter(library_id=library_id, username=username, **({"user_token": user_token} if user_token else {})),
+            getter(
+                library_id=library_id,
+                username=username,
+                **({"user_token": user_token} if user_token else {}),
+                **_optional_remote_user_id_kwargs(getter, remote_user_id),
+            ),
         )
 
     def mediaserver_item_detail(
@@ -465,6 +517,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         item_id: Union[str, int],
         username: Optional[str] = None,
         user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerItemDetail]:
         """
         读取媒体服务器单个条目的完整详情（含多版本及音轨字幕轨道）。
@@ -473,6 +526,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         :param item_id: 媒体服务器条目标识
         :param username: 可选用户名
         :param user_token: 可选绑定令牌，不允许由配置账号替代
+        :param remote_user_id: 可选已持久化的远端用户标识
         :return: 详情模型；实例或条目不存在时返回 None
         """
         server_obj = self.get_instance(server)
@@ -481,7 +535,12 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
             return None
         detail = cast(
             Optional[_SchemaMediaServerItemDetail],
-            getter(str(item_id), username=username, **({"user_token": user_token} if user_token else {})),
+            getter(
+                str(item_id),
+                username=username,
+                **({"user_token": user_token} if user_token else {}),
+                **_optional_remote_user_id_kwargs(getter, remote_user_id),
+            ),
         )
         if detail:
             detail.server = server
@@ -493,6 +552,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         item_id: Union[str, int],
         username: Optional[str] = None,
         user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[list[_SchemaMediaServerBrowseItem]]:
         """
         读取电视剧的全部季卡片信息。
@@ -501,6 +561,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         :param item_id: 电视剧条目标识
         :param username: 可选用户名
         :param user_token: 可选绑定令牌，不允许由配置账号替代
+        :param remote_user_id: 可选已持久化的远端用户标识
         :return: 季卡片列表；实例不存在或不支持时返回 None
         """
         server_obj = self.get_instance(server)
@@ -509,7 +570,12 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
             return None
         seasons = cast(
             Optional[list[_SchemaMediaServerBrowseItem]],
-            getter(str(item_id), username=username, **({"user_token": user_token} if user_token else {})),
+            getter(
+                str(item_id),
+                username=username,
+                **({"user_token": user_token} if user_token else {}),
+                **_optional_remote_user_id_kwargs(getter, remote_user_id),
+            ),
         )
         if seasons is not None:
             for season_item in seasons:
@@ -524,6 +590,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         season: Optional[int] = None,
         username: Optional[str] = None,
         user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[list[_SchemaMediaServerBrowseItem]]:
         """
         读取电视剧指定季的全部单集详情卡片。
@@ -534,6 +601,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         :param season: 可选季号
         :param username: 可选用户名
         :param user_token: 可选绑定令牌，不允许由配置账号替代
+        :param remote_user_id: 可选已持久化的远端用户标识
         :return: 单集卡片列表；实例不存在或不支持时返回 None
         """
         server_obj = self.get_instance(server)
@@ -542,7 +610,14 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
             return None
         episodes = cast(
             Optional[list[_SchemaMediaServerBrowseItem]],
-            getter(str(item_id), season_id=season_id, season=season, username=username, **({"user_token": user_token} if user_token else {})),
+            getter(
+                str(item_id),
+                season_id=season_id,
+                season=season,
+                username=username,
+                **({"user_token": user_token} if user_token else {}),
+                **_optional_remote_user_id_kwargs(getter, remote_user_id),
+            ),
         )
         if episodes is not None:
             for ep in episodes:
@@ -552,6 +627,7 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
     def mediaserver_set_played(
         self, server: str, item_id: str, played: bool, user_token: str,
         username: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[bool]:
         """
         将显式已播放标记分发到目标客户端，不借用播放进度上报。
@@ -561,12 +637,22 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
         :param played: 目标已播放状态
         :param user_token: 当前绑定账号令牌
         :param username: 绑定时认证的远端用户名
+        :param remote_user_id: 可选已持久化的远端用户标识
         :return: 写入结果；不支持时返回 None
         """
         setter = getattr(self.get_instance(server), "set_played", None)
         if not callable(setter):
             return None
-        return cast(bool, setter(item_id, played=played, user_token=user_token, username=username))
+        return cast(
+            bool,
+            setter(
+                item_id,
+                played=played,
+                user_token=user_token,
+                username=username,
+                **_optional_remote_user_id_kwargs(setter, remote_user_id),
+            ),
+        )
 
     def mediaserver_report_progress(
         self,
@@ -711,11 +797,22 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
                 )
                 if intercept_data.cancel:
                     continue
-            token = cast(Any, server).authenticate(credentials.username, credentials.password)
+            auth_with_id = getattr(server, "authenticate_with_identity", None)
+            remote_user_id: Optional[str] = None
+            if callable(auth_with_id):
+                auth_result = auth_with_id(credentials.username, credentials.password or "")
+                if isinstance(auth_result, tuple):
+                    token, remote_user_id = auth_result
+                else:
+                    token = auth_result
+            else:
+                token = cast(Any, server).authenticate(credentials.username, credentials.password)
             if token:
                 credentials.channel = channel_name
                 credentials.service = name
                 credentials.token = token
+                if remote_user_id:
+                    credentials.remote_user_id = str(remote_user_id)
                 return credentials
         return None
 

@@ -8,17 +8,21 @@ from unittest.mock import Mock, patch
 import pytest
 from fastapi import HTTPException
 
-from app.api.endpoints.mediaserver import latest, library, playing
+from app.api.endpoints.mediaserver import bind_account, latest, library, playing
 from app.chain.mediaserver import MediaServerChain
+from app.modules._base.mediaserver import emby_bound_user_id
 from app.modules.emby.emby import Emby
 from app.modules.jellyfin.jellyfin import Jellyfin
 from app.modules.plex.plex import Plex
 from app.runtime.extensions.module.contracts import compatible_module_kwargs
+from app.schemas.event import AuthCredentials
 from app.schemas.mediaserver import (
+    MediaServerAccountBindRequest,
     MediaServerField,
     MediaServerPlayItem,
     MediaServerQueryOptions,
 )
+from app.schemas.system import MediaServerConf
 
 
 @pytest.mark.parametrize(
@@ -477,3 +481,171 @@ def test_plex_bound_failure_never_falls_back_to_admin_and_unbound_falls_back():
     assert unbound_libs[0].name == "公共电影"
     assert unbound_resume == []
     client._fetch_managed_user_token.assert_called()
+
+
+@pytest.mark.parametrize("server_type", ["emby", "jellyfin"])
+def test_bind_account_allows_empty_password_and_persists_remote_user_id(server_type):
+    """
+    Emby 与 Jellyfin 允许无密码账号绑定，并将认证返回的 remote_user_id 持久化保存。
+    """
+    conf = MediaServerConf(name="Home", type=server_type, enabled=True, config={})
+    auth_result = AuthCredentials(
+        grant_type="password",
+        username="guest",
+        password="",
+        token="personal-token",
+        remote_user_id="uid-guest-1",
+    )
+    updated = SimpleNamespace(server="Home", bound=True, remote_username="guest")
+    with patch("app.api.endpoints.mediaserver.get_mediaserver_configs", return_value=[conf]), patch(
+        "app.api.endpoints.mediaserver.MediaServerChain"
+    ) as chain_cls, patch(
+        "app.api.endpoints.mediaserver.save_user_mediaserver_credential"
+    ) as saver, patch(
+        "app.api.endpoints.mediaserver.list_user_mediaserver_bindings",
+        return_value=[updated],
+    ):
+        chain_cls.return_value.authenticate_user.return_value = auth_result
+        response = bind_account(
+            MediaServerAccountBindRequest(server="Home", username="guest", password=None),
+            userinfo=SimpleNamespace(username="local-guest"),
+        )
+
+    assert response.success is True
+    chain_cls.return_value.authenticate_user.assert_called_once_with(
+        server="Home", username="guest", password="",
+    )
+    saver.assert_called_once_with(
+        username="local-guest",
+        server="Home",
+        token="personal-token",
+        remote_username="guest",
+        remote_user_id="uid-guest-1",
+        source="manual",
+    )
+
+
+def test_bind_account_still_requires_username_and_plex_password():
+    """
+    未提供用户名一律返回 422；Plex 账号密码模式仍要求填写密码。
+    """
+    emby_conf = MediaServerConf(name="Emby", type="emby", enabled=True, config={})
+    plex_conf = MediaServerConf(name="Plex", type="plex", enabled=True, config={})
+    with patch("app.api.endpoints.mediaserver.get_mediaserver_configs", return_value=[emby_conf, plex_conf]):
+        with pytest.raises(HTTPException) as missing_user:
+            bind_account(
+                MediaServerAccountBindRequest(server="Emby", username="  ", password=""),
+                userinfo=SimpleNamespace(username="alice"),
+            )
+        with pytest.raises(HTTPException) as missing_plex_pwd:
+            bind_account(
+                MediaServerAccountBindRequest(server="Plex", username="alice", password=""),
+                userinfo=SimpleNamespace(username="alice"),
+            )
+
+    assert missing_user.value.status_code == 422
+    assert missing_user.value.detail == "请填写媒体服务器用户名"
+    assert missing_plex_pwd.value.status_code == 422
+    assert missing_plex_pwd.value.detail == "请填写媒体服务器用户名和密码"
+
+
+@pytest.mark.parametrize("client_type", ["emby", "jellyfin"])
+def test_emby_family_authenticate_with_identity_supports_empty_password(monkeypatch, client_type):
+    """
+    Emby 与 Jellyfin 支持空密码登录认证，并直接从响应 User.Id 提取远端用户标识。
+    """
+    module_path = f"app.modules.{client_type}.{client_type}"
+    client_cls = Emby if client_type == "emby" else Jellyfin
+    client = client_cls.__new__(client_cls)
+    client._host = "http://media.test/"
+    client._apikey = "admin-key"
+
+    http = Mock()
+    http.post_res.return_value = _fake_http_response(
+        {"AccessToken": "tok-nopwd", "User": {"Id": "uid-nopwd", "Name": "kid"}}
+    )
+    monkeypatch.setattr(f"{module_path}.RequestUtils", Mock(return_value=http))
+
+    assert client.authenticate_with_identity("kid", "") == ("tok-nopwd", "uid-nopwd")
+    assert client.authenticate("kid", "") == "tok-nopwd"
+    sent_body = http.post_res.call_args.kwargs["data"]
+    assert '"Username": "kid"' in sent_body
+    assert '"Pw": ""' in sent_body
+
+
+@pytest.mark.parametrize("client_type", ["emby", "jellyfin"])
+def test_emby_family_reuses_persisted_remote_user_id_without_users_me_call(monkeypatch, client_type):
+    """
+    绑定记录已保存 remote_user_id 时，媒体库和继续观看直接复用该 ID，不再调用 Users/Me。
+    """
+    module_path = f"app.modules.{client_type}.{client_type}"
+    client_cls = Emby if client_type == "emby" else Jellyfin
+    client = client_cls.__new__(client_cls)
+    client._host = "http://media.test/"
+    client._apikey = "admin-key"
+    client._playhost = None
+    client._sync_libraries = []
+    client.user = "admin-id"
+    client.serverid = "srv-1"
+    client.get_user = Mock(side_effect=AssertionError("不能回退 get_user"))
+    client.get_user_library_folders = Mock(return_value=[])
+
+    urls: list[str] = []
+
+    def fake_get_res(url: str, params=None):
+        _ = params
+        urls.append(url)
+        if url.endswith("Users/Me"):
+            raise AssertionError("已有 remote_user_id 时不应请求 Users/Me")
+        if url.endswith("/Views"):
+            return _fake_http_response({"Items": [{"Id": "lib-1", "Name": "家庭影库", "CollectionType": "movies"}]})
+        if url.endswith("/Items/Resume"):
+            return _fake_http_response({"Items": []})
+        return _fake_http_response({})
+
+    http = Mock()
+    http.get_res.side_effect = fake_get_res
+    monkeypatch.setattr(f"{module_path}.RequestUtils", Mock(return_value=http))
+
+    libraries = client.get_librarys(
+        username="alice",
+        query=MediaServerQueryOptions(fields=frozenset()),
+        user_token="bound-token",
+        remote_user_id="persisted-uid",
+    )
+    resumes = client.get_resume(
+        num=5,
+        username="alice",
+        query=MediaServerQueryOptions(fields=frozenset()),
+        user_token="bound-token",
+        remote_user_id="persisted-uid",
+    )
+
+    assert libraries is not None and len(libraries) == 1
+    assert resumes == []
+    assert any("Users/persisted-uid/Views" in url for url in urls)
+    assert any("Users/persisted-uid/Items/Resume" in url for url in urls)
+
+
+def test_emby_bound_user_id_handles_400_me_and_403_users_via_public_list():
+    """
+    历史绑定缺少 remote_user_id 时，Users/Me 返回 400 且 Users 返回 403 时回退 Users/Public 精确匹配。
+    """
+    http = Mock()
+    http.get_res.side_effect = [
+        _fake_http_response({}, status_code=400),  # Users/Me -> Emby invalid GUID 400
+        _fake_http_response({}, status_code=403),  # Users -> 非管理员 403
+        _fake_http_response([{"Id": "uid-alice", "Name": "alice"}, {"Id": "uid-bob", "Name": "bob"}]),
+    ]
+
+    resolved = emby_bound_user_id(http, "http://emby.test/", "bound-token", username="alice")
+    assert resolved == "uid-alice"
+    assert http.get_res.call_args_list[0].args == ("http://emby.test/Users/Me",)
+    assert http.get_res.call_args_list[1].args == ("http://emby.test/Users",)
+    assert http.get_res.call_args_list[2].args == ("http://emby.test/Users/Public",)
+    assert all(call.kwargs == {"params": {"api_key": "bound-token"}} for call in http.get_res.call_args_list)
+
+    # 已有 persisted user_id 时直接返回，不发起任何 HTTP 请求
+    direct_http = Mock()
+    assert emby_bound_user_id(direct_http, "http://emby.test/", "bound-token", user_id="saved-uid") == "saved-uid"
+    direct_http.get_res.assert_not_called()
