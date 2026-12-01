@@ -4,9 +4,11 @@
 
 import hashlib
 import shutil
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -14,8 +16,11 @@ from mutagen.flac import FLAC
 
 from app.application.audio import AudioMetadataHelper
 from app.application.classification.execution import ClassificationExecutionService
+from app.application.history import DownloadHistorySnapshot
 from app.application.messaging.message import TemplateHelper
 from app.application.music.artistnames import MusicArtistNameNormalizer
+from app.application.transfer.history import success_fields
+from app.application.transfer.workflow import TransferTask
 from app.chain.media import MediaChain
 from app.chain.transfer.music import MusicBatchContext, _finalize_music_group_context
 from app.domain.context import MusicArtistInfo, MusicInfo
@@ -28,6 +33,7 @@ from app.schemas.file import FileItem
 from app.schemas.system import TransferDirectoryConf
 from app.schemas.transfer import ManualTransferResultData, TransferInfo
 from app.schemas.types import MediaSource, MediaType
+from tests.support.music.selection import _directory_item, _prepare_chain
 from tests.support.transfer.files import bind_empty_history_repositories, make_fileitem, make_transfer_chain
 
 
@@ -216,6 +222,143 @@ def test_complete_tags_preview_offline_and_preserve_custom_category(tmp_path, mo
         operation.assert_not_called()
     enrichment.enrich.assert_not_called()
     enrichment.async_enrich.assert_not_called()
+
+
+@pytest.mark.parametrize("with_package_meta", [False, True])
+@pytest.mark.parametrize("title_source", ["tag", "filename"])
+@pytest.mark.parametrize("canonical", [False, True])
+@pytest.mark.parametrize("media_source", [MediaSource.MusicBrainz, MediaSource.DoubanMusic])
+@pytest.mark.parametrize("album", [None, "叶惠美"])
+def test_album_download_identity_keeps_individual_file_titles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_package_meta: bool,
+    title_source: str,
+    canonical: bool,
+    media_source: MediaSource,
+    album: Optional[str],
+) -> None:
+    """
+    无逐曲匹配的自动整专保留文件曲名、碟号、命名及历史标题，不污染共享下载身份。
+    """
+    monkeypatch.setattr(settings, "MUSIC_METADATA_TO_SIMPLIFIED", False)
+    source = tmp_path / "download"
+    paths = _tagged_files(source)
+    titles = ["晴天", "愛在西元前"]
+    if title_source == "filename":
+        renamed = []
+        for path, title in zip(paths, titles):
+            audio = FLAC(path)
+            del audio["title"]
+            audio.save()
+            renamed.append(path.rename(path.with_name(f"01 - {title}.flac")))
+        paths = renamed
+    hashes = [hashlib.sha256(path.read_bytes()).digest() for path in paths]
+    items = [make_fileitem(str(path)) for path in paths]
+    package = MusicInfo(
+        media_source=media_source, media_id="album-1", music_type="album",
+        title="叶惠美", album=album, artists=["周杰倫"], album_artist="周杰倫", year=2003,
+        track_number=99, disc_number=9, total_discs=2,
+    )
+    package_meta = MetaMusic.from_music_info(package)
+    package_meta.field_sources.update(title="remote", track_number="remote", disc_number="remote")
+    history = DownloadHistorySnapshot(
+        id=1, path=str(source), type=MediaType.MUSIC.value, title=package.title, music_type="album",
+        note={"music": {"version": 1, "meta": package_meta.to_dict(), "media": package.to_dict()}},
+    )
+    original_package, original_meta = package.to_dict(), package_meta.to_dict()
+    chain = _prepare_chain(monkeypatch, items)
+    chain.eventmanager = SimpleNamespace(send_event=lambda *_args, **_kwargs: None)
+    chain.runtime_config = replace(chain.runtime_config, music_artist_canonical_name=canonical)
+    monkeypatch.setattr(chain, "_resolve_download_history", lambda **_kwargs: history)
+    normalizer = Mock(spec=MusicArtistNameNormalizer)
+    normalizer.normalize.side_effect = deepcopy
+    monkeypatch.setattr(MediaChain, "_music_artist_name_normalizer", lambda _self: normalizer)
+    destinations, history_titles, tasks = [], [], []
+
+    def preview_plan(task: TransferTask, **_kwargs) -> TransferInfo:
+        """
+        经真实模板和成功历史投影检查逐文件结果，仅预览而不执行传输。
+        """
+        tasks.append(task)
+        context = TemplateHelper().builder.build(
+            meta=task.meta, mediainfo=task.mediainfo, file_extension=".flac", include_raw_objects=False,
+        )
+        target = TransHandler.get_rename_path(ConfigModel().MUSIC_RENAME_FORMAT, context, path=tmp_path / "library")
+        destinations.append(target.relative_to(tmp_path / "library").as_posix())
+        result = TransferInfo(success=True, fileitem=task.fileitem, target_item=make_fileitem(str(target)))
+        history_titles.append(success_fields(task.fileitem, "copy", task.meta, task.mediainfo, result)["title"])
+        return result
+
+    monkeypatch.setattr(chain, "_plan_checkpoint_and_execute", preview_plan)
+    state, preview = chain.do_transfer(
+        fileitem=_directory_item(source),
+        meta=package_meta if with_package_meta else None,
+        mediainfo=package,
+        mtype=MediaType.MUSIC,
+        target_directory=TransferDirectoryConf(library_path=str(tmp_path / "library"), library_storage="local"),
+        preview=True,
+    )
+
+    assert state is True
+    assert preview["summary"] == {"total": 2, "success": 2, "failed": 0}
+    assert [task.meta.title for task in tasks] == titles
+    assert [task.mediainfo.title for task in tasks] == titles
+    assert history_titles == titles
+    assert [task.meta.disc_number for task in tasks] == [1, 2]
+    assert [task.mediainfo.disc_number for task in tasks] == [1, 2]
+    assert [task.meta.track_number for task in tasks] == [1, 1]
+    assert [task.mediainfo.track_number for task in tasks] == [1, 1]
+    assert [task.meta.field_sources["title"] for task in tasks] == [title_source, title_source]
+    assert all(task.mediainfo.media_id == "album-1" and task.mediainfo.music_type == "album" for task in tasks)
+    assert destinations == [
+        "周杰倫/叶惠美 (2003)/Disc 1/01 - 晴天.flac",
+        "周杰倫/叶惠美 (2003)/Disc 2/01 - 愛在西元前.flac",
+    ]
+    assert package.to_dict() == original_package
+    assert package_meta.to_dict() == original_meta
+    assert [hashlib.sha256(path.read_bytes()).digest() for path in paths] == hashes
+    assert not (tmp_path / "library").exists()
+
+
+@pytest.mark.parametrize("filename", ["01.flac", "Track 01.flac"])
+@pytest.mark.parametrize("with_package_meta", [False, True])
+def test_album_download_without_usable_track_title_stops_before_transfer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+    with_package_meta: bool,
+) -> None:
+    """
+    专辑身份不能替代缺失曲名，无标签的纯编号文件须在规划文件副作用前失败。
+    """
+    source = tmp_path / "download"
+    source.mkdir()
+    path = source / filename
+    shutil.copyfile(Path(__file__).parents[2] / "fixtures/audio/silence.flac", path)
+    original = path.read_bytes()
+    chain = _prepare_chain(monkeypatch, [make_fileitem(str(path))])
+    chain.eventmanager = SimpleNamespace(send_event=lambda *_args, **_kwargs: None)
+    package = MusicInfo(
+        media_source=MediaSource.MusicBrainz, media_id="album-1", music_type="album",
+        title="叶惠美", album="叶惠美", artists=["周杰伦"],
+    )
+    plan = Mock(side_effect=AssertionError("缺少有效曲名时不能规划传输"))
+    monkeypatch.setattr(chain, "_plan_checkpoint_and_execute", plan)
+    monkeypatch.setattr(MediaChain, "_music_artist_name_normalizer", lambda _self: None)
+
+    state, preview = chain.do_transfer(
+        fileitem=_directory_item(source), meta=MetaMusic.from_music_info(package) if with_package_meta else None,
+        mediainfo=package, mtype=MediaType.MUSIC, preview=True,
+        target_directory=TransferDirectoryConf(library_path=str(tmp_path / "library"), library_storage="local"),
+    )
+
+    assert state is False
+    assert preview["summary"] == {"total": 1, "success": 0, "failed": 1}
+    assert "无法确定曲名" in str(preview)
+    plan.assert_not_called()
+    assert path.read_bytes() == original
+    assert not (tmp_path / "library").exists()
 
 
 @pytest.mark.parametrize("field,value", [
