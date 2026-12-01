@@ -22,8 +22,8 @@ from app.application.settings.service import (
 from app.schemas.common import JsonObject as _SchemaJsonObject
 from app.schemas.common import ValueData as _SchemaValueData
 from app.schemas.response import Response as _SchemaResponse
-from app.schemas.system import SystemSettingsUpdateRequest as _SchemaSystemSettingsUpdateRequest
 from app.schemas.system import NotificationConf
+from app.schemas.system import SystemSettingsUpdateRequest as _SchemaSystemSettingsUpdateRequest
 from app.schemas.types import SystemConfigKey
 from app.startup.composition.context import HostRuntime
 

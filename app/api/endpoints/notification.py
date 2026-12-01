@@ -19,9 +19,9 @@ from app.api.response import CompatibleCountParam, CompatiblePageParam, Response
 from app.application.configuration import get_configured_system_config
 from app.application.messaging.channel.settings import (
     ChannelSettingsConflict,
-    UnsupportedChannelAdmission,
     ChannelSettingsService,
     CommittedChannelSettingsError,
+    UnsupportedChannelAdmission,
 )
 from app.application.security.authorization import get_channel_authorization
 from app.application.security.user import UserService
