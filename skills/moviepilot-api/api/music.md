@@ -7,6 +7,13 @@ conflicting, and temporary failure states separately from file success. For the 
 `music` evidence, bounded candidates and actual release grouping contract, see
 [Music preview evidence](transfer.md#music-preview-evidence). Tag IDs alone never imply
 online confirmation; album corrections must preserve the returned source-file scope.
+Music transfer can optionally enable `MUSIC_ARTIST_CANONICAL_NAME` to map credits to
+MusicBrainz canonical artist names before writing tags and paths. It defaults to off;
+ambiguous/unresolved names keep their source text, and multi-artist `ALBUMARTIST`
+uses the primary credit while `ARTIST` keeps the full artist list.
+For non-Han, non-Latin canonical names, `MUSIC_ARTIST_NAME_FALLBACK` selects a stable
+alias preference (`zh_then_latin`, `latin_then_zh`, or `none`); the persistent
+`musicartistalias.display_name` field supports a manual per-artist override.
 
 ## Music Navigation
 

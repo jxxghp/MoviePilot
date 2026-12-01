@@ -16,6 +16,7 @@ from app.modules._base.embybrowse import (
     EmbyBrowseConfig,
     emby_browse_items,
     emby_build_auth_headers,
+    emby_chapter_image_url,
     emby_filter_options,
     emby_item_detail,
     emby_prepare_playback_session,
@@ -215,25 +216,65 @@ class Jellyfin:
             logger.error("连接Library/VirtualFolders 出错：" + str(e))
             return []
 
-    def __get_jellyfin_librarys(self, username: Optional[str] = None) -> Optional[List[dict[str, Any]]]:
+    def _resolve_user_request(
+        self,
+        username: Optional[str] = None,
+        *,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
+    ) -> tuple[Optional[Union[str, int]], Optional[RequestUtils], Optional[str]]:
+        """
+        解析用户范围查询所需的用户标识、请求工具和访问令牌。
+
+        显式传入绑定令牌时严格通过该令牌识别用户，失败禁止回退配置账号或管理员；
+        未绑定时沿用用户名匹配并回退实例默认用户。
+
+        :param username: 可选用户名；绑定模式下用于旧服务端兼容匹配
+        :param user_token: 可选当前用户绑定的访问令牌
+        :param remote_user_id: 可选已持久化的远端用户标识，优先免除 Users/Me 探测
+        :return: ``(用户标识, 请求工具, 生效令牌)``；无法确认有效身份时为全 None
+        """
+        user: Optional[Union[str, int]]
+        if user_token:
+            if not self._host:
+                return None, None, None
+            headers = emby_build_auth_headers(user_token, server_type="jellyfin")
+            request = RequestUtils(headers=headers, timeout=15)
+            user = emby_bound_user_id(
+                request, self._host, user_token, username=username, user_id=remote_user_id,
+            )
+            if not user:
+                return None, None, None
+            return user, request, user_token
+        if not self._host or not self._apikey:
+            return None, None, None
+        user = self.get_user(username) if username else self.user
+        if not user:
+            return None, None, None
+        return user, self._request(), self._apikey
+
+    def __get_jellyfin_librarys(
+        self,
+        username: Optional[str] = None,
+        *,
+        user: Optional[Union[str, int]] = None,
+        request: Optional[RequestUtils] = None,
+        api_key: Optional[str] = None,
+    ) -> Optional[List[dict[str, Any]]]:
         """
         获取Jellyfin媒体库的信息。
         """
-        if not self._host or not self._apikey:
-            return None
-        if username:
-            user = self.get_user(username)
-        else:
-            user = self.user
-        if not user:
+        if user is None or request is None or not api_key:
+            user, request, api_key = self._resolve_user_request(username)
+        if not self._host or not user or not request or not api_key:
             return None
         # 使用标准库路径拼接结合统一 URL 规整，避免 host 尾部斜杠缺失导致的寻址偏移。
         url = UrlUtils.combine_url(self._host, posixpath.join("Users", str(user), "Views"))
         if not url:
             return None
-        params = {"api_key": self._apikey}
+        params = {"api_key": api_key}
         try:
-            res = self._request().get_res(url, params)
+            res = request.get_res(url, params)
             if res:
                 items = res.json().get("Items")
                 return items if isinstance(items, list) else None
@@ -250,6 +291,8 @@ class Jellyfin:
         hidden: Optional[bool] = False,
         *,
         query: Optional[MediaServerQueryOptions] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerLibrary]]:
         """
         读取用户可见媒体库，并转换为统一媒体库模型。
@@ -257,11 +300,16 @@ class Jellyfin:
         :param username: 用于限定可见内容的用户名，省略时使用当前实例的查询用户
         :param hidden: 是否隐藏未选入同步范围的媒体库；默认返回全部可见库
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :param user_token: 可选当前用户绑定的访问令牌，显式指定时禁止回退配置账号
+        :param remote_user_id: 可选已持久化的远端用户标识
         :return: 媒体库列表；配置不完整、用户不可用或查询失败时返回 None
         """
-        if not self._host or not self._apikey:
+        user, request, api_key = self._resolve_user_request(
+            username, user_token=user_token, remote_user_id=remote_user_id,
+        )
+        if not user or not request or not api_key:
             return None
-        source_libraries = self.__get_jellyfin_librarys(username)
+        source_libraries = self.__get_jellyfin_librarys(user=user, request=request, api_key=api_key)
         if source_libraries is None:
             return None
         options = query or MediaServerQueryOptions()
@@ -326,6 +374,8 @@ class Jellyfin:
                             if library_type == MediaType.MUSIC.value
                             else ("BoxSet" if library_type == "合集" else "Movie,Series")
                         ),
+                        user_id=user if user_token else None,
+                        user_token=user_token,
                     )
                     if options.includes(MediaServerField.COUNTS)
                     else None,
@@ -420,13 +470,15 @@ class Jellyfin:
             logger.error("连接Users出错：" + str(e))
         return None
 
-    def authenticate(self, username: str, password: str) -> Optional[str]:
+    def authenticate_with_identity(
+        self, username: str, password: str
+    ) -> Optional[tuple[str, Optional[str]]]:
         """
-        向媒体服务器验证指定用户的密码。
+        向媒体服务器验证指定用户凭据（允许无密码账号），并返回访问令牌与远端用户标识。
 
         :param username: 待认证的用户名
-        :param password: 待认证的密码
-        :return: 成功时返回访问令牌；配置不完整或认证失败时返回 None
+        :param password: 待认证的密码，无密码用户可为空字符串
+        :return: 成功时返回 ``(访问令牌, 远端用户ID)``；配置不完整或认证失败时返回 None
         """
         if not self._host or not self._apikey:
             return None
@@ -448,19 +500,38 @@ class Jellyfin:
                 url=url,
                 data=json.dumps({
                     "Username": username,
-                    "Pw": password
+                    "Pw": password or ""
                 })
             )
             if res:
-                auth_token = res.json().get("AccessToken")
+                payload = res.json()
+                auth_token = _optional_text(payload.get("AccessToken")) if isinstance(payload, dict) else None
                 if auth_token:
+                    user_info = payload.get("User") if isinstance(payload, dict) else None
+                    raw_uid = user_info.get("Id") if isinstance(user_info, dict) else None
+                    remote_uid = (
+                        str(raw_uid).strip()
+                        if isinstance(raw_uid, (str, int)) and not isinstance(raw_uid, bool) and str(raw_uid).strip()
+                        else None
+                    )
                     logger.info(f"用户 {username} Jellyfin认证成功")
-                    return _optional_text(auth_token)
+                    return auth_token, remote_uid
             else:
                 logger.error("Users/AuthenticateByName 未获取到返回数据")
         except Exception as e:
             logger.error("连接Users/AuthenticateByName出错：" + str(e))
         return None
+
+    def authenticate(self, username: str, password: str) -> Optional[str]:
+        """
+        向媒体服务器验证指定用户的密码。
+
+        :param username: 待认证的用户名
+        :param password: 待认证的密码，无密码用户可为空字符串
+        :return: 成功时返回访问令牌；配置不完整或认证失败时返回 None
+        """
+        result = self.authenticate_with_identity(username, password)
+        return result[0] if result else None
 
     def get_server_id(self) -> Optional[str]:
         """
@@ -696,13 +767,19 @@ class Jellyfin:
             return []
 
     def _browse_config(
-        self, username: Optional[str] = None, *, require_user: bool = True, user_token: Optional[str] = None
+        self,
+        username: Optional[str] = None,
+        *,
+        require_user: bool = True,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[EmbyBrowseConfig]:
         """
         构造当前 Jellyfin 实例的统一浏览协议配置。
 
         :param username: 可选用户名
         :param user_token: 可选绑定令牌，优先使用并严格限定用户
+        :param remote_user_id: 可选已持久化的远端用户标识
         :param require_user: 是否要求存在有效用户标识
         :return: 协议配置；未完成初始化或缺少所需用户时返回 None
         """
@@ -711,7 +788,11 @@ class Jellyfin:
                 return None
             headers = emby_build_auth_headers(user_token, server_type="jellyfin")
             bound_user_id = emby_bound_user_id(
-                RequestUtils(headers=headers, timeout=15), self._host, user_token, username=username,
+                RequestUtils(headers=headers, timeout=15),
+                self._host,
+                user_token,
+                username=username,
+                user_id=remote_user_id,
             )
             if not bound_user_id:
                 return None
@@ -756,13 +837,15 @@ class Jellyfin:
         limit: int = 30,
         username: Optional[str] = None,
         user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerBrowsePage]:
         """
         分页浏览 Jellyfin 媒体库并支持筛选、排序和搜索。
 
         :param user_token: 可选绑定令牌，读取该用户的观看状态
+        :param remote_user_id: 可选已持久化的远端用户标识
         """
-        cfg = self._browse_config(username, user_token=user_token)
+        cfg = self._browse_config(username, user_token=user_token, remote_user_id=remote_user_id)
         if not cfg:
             return None
         return emby_browse_items(
@@ -781,36 +864,51 @@ class Jellyfin:
         )
 
     def get_filter_options(
-        self, library_id: Optional[str] = None, username: Optional[str] = None, user_token: Optional[str] = None
+        self,
+        library_id: Optional[str] = None,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerFilterOptions]:
         """
         获取 Jellyfin 指定媒体库的风格、年份与排序筛选选项。
 
         :param user_token: 可选绑定令牌，读取该用户的观看状态
+        :param remote_user_id: 可选已持久化的远端用户标识
         """
-        cfg = self._browse_config(username, user_token=user_token)
+        cfg = self._browse_config(username, user_token=user_token, remote_user_id=remote_user_id)
         return emby_filter_options(cfg, library_id=library_id) if cfg else None
 
     def get_item_detail(
-        self, item_id: str, username: Optional[str] = None, user_token: Optional[str] = None
+        self,
+        item_id: str,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerItemDetail]:
         """
         获取 Jellyfin 单个条目的完整详情（含多版本及音轨字幕轨道）。
 
         :param user_token: 可选绑定令牌，读取该用户的观看状态
+        :param remote_user_id: 可选已持久化的远端用户标识
         """
-        cfg = self._browse_config(username, user_token=user_token)
+        cfg = self._browse_config(username, user_token=user_token, remote_user_id=remote_user_id)
         return emby_item_detail(cfg, item_id) if cfg else None
 
     def get_seasons(
-        self, series_id: str, username: Optional[str] = None, user_token: Optional[str] = None
+        self,
+        series_id: str,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerBrowseItem]]:
         """
         获取 Jellyfin 电视剧的全部季卡片信息。
 
         :param user_token: 可选绑定令牌，读取该用户的观看状态
+        :param remote_user_id: 可选已持久化的远端用户标识
         """
-        cfg = self._browse_config(username, user_token=user_token)
+        cfg = self._browse_config(username, user_token=user_token, remote_user_id=remote_user_id)
         return emby_seasons(cfg, series_id) if cfg else None
 
     def get_season_episodes(
@@ -821,13 +919,15 @@ class Jellyfin:
         season: Optional[int] = None,
         username: Optional[str] = None,
         user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerBrowseItem]]:
         """
         获取 Jellyfin 电视剧指定季的全部单集详情卡片。
 
         :param user_token: 可选绑定令牌，读取该用户的观看状态
+        :param remote_user_id: 可选已持久化的远端用户标识
         """
-        cfg = self._browse_config(username, user_token=user_token)
+        cfg = self._browse_config(username, user_token=user_token, remote_user_id=remote_user_id)
         return emby_season_episodes(cfg, series_id, season_id=season_id, season=season) if cfg else None
 
     def get_subtitle_url(self, item_id: str, subtitle_id: str) -> Optional[str]:
@@ -836,6 +936,15 @@ class Jellyfin:
         """
         cfg = self._browse_config(require_user=False)
         return emby_subtitle_url(cfg, item_id, subtitle_id) if cfg else None
+
+    def get_chapter_image_url(
+        self, item_id: str, index: int, max_width: Optional[int] = 320
+    ) -> Optional[str]:
+        """
+        解析 Jellyfin 服务端章节缩略图的上游地址。
+        """
+        cfg = self._browse_config(require_user=False)
+        return emby_chapter_image_url(cfg, item_id, index, max_width=max_width) if cfg else None
 
     def prepare_playback_session(
         self,
@@ -867,7 +976,13 @@ class Jellyfin:
         )
 
     def set_played(
-        self, item_id: str, *, played: bool, user_token: str, username: Optional[str] = None,
+        self,
+        item_id: str,
+        *,
+        played: bool,
+        user_token: str,
+        username: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> bool:
         """
         修改绑定账号的已播放状态，禁止使用配置账号或管理员令牌兜底。
@@ -876,11 +991,12 @@ class Jellyfin:
         :param played: 目标已播放状态
         :param user_token: 当前用户绑定的访问令牌
         :param username: 绑定时认证的远端用户名
+        :param remote_user_id: 可选已持久化的远端用户标识
         :return: 服务端确认写入时为 True
         """
         return emby_set_played(
             self._host or "", item_id, played=played, user_token=user_token,
-            username=username, server_type="jellyfin",
+            username=username, remote_user_id=remote_user_id, server_type="jellyfin",
         )
 
     def report_progress(
@@ -1393,28 +1509,43 @@ class Jellyfin:
             logger.error(f"连接Users/{self.user}/Items/{itemid}：" + str(e))
         return None
 
-    def get_items_count(self, parent: Optional[Union[str, int]],
-                        include_item_types: str = "Movie,Series") -> Optional[int]:
+    def get_items_count(
+        self,
+        parent: Optional[Union[str, int]],
+        include_item_types: str = "Movie,Series",
+        *,
+        user_id: Optional[Union[str, int]] = None,
+        user_token: Optional[str] = None,
+    ) -> Optional[int]:
         """
         递归统计指定媒体库内的可同步条目。
 
         :param parent: 媒体库标识
         :param include_item_types: 逗号分隔的服务端条目类型，默认 Movie,Series
+        :param user_id: 可选目标用户标识，绑定模式下与 user_token 成对使用
+        :param user_token: 可选当前用户绑定的访问令牌
         :return: 条目总数；输入或配置不完整、响应缺少计数或查询失败时返回 None
         """
-        if not parent or not self._host or not self._apikey or not self.user:
+        effective_user = user_id if user_token else self.user
+        effective_key = user_token or self._apikey
+        if not parent or not self._host or not effective_key or not effective_user:
             return None
-        url = f"{self._host}Users/{self.user}/Items"
+        url = f"{self._host}Users/{effective_user}/Items"
         params = {
             "ParentId": parent,
             "Recursive": "true",
             "CollapseBoxSetItems": "false",
             "IncludeItemTypes": include_item_types,
             "Limit": 0,
-            "api_key": self._apikey,
+            "api_key": effective_key,
         }
+        request = (
+            RequestUtils(headers=emby_build_auth_headers(user_token, server_type="jellyfin"), timeout=15)
+            if user_token
+            else self._request()
+        )
         try:
-            res = self._request().get_res(url, params)
+            res = request.get_res(url, params)
             if not res or res.status_code != 200:
                 return None
             total_count = res.json().get("TotalRecordCount")
@@ -1558,6 +1689,8 @@ class Jellyfin:
         username: Optional[str] = None,
         *,
         query: Optional[MediaServerQueryOptions] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerPlayItem]]:
         """
         查询用户的继续观看列表并按可同步媒体库路径筛选。
@@ -1565,15 +1698,14 @@ class Jellyfin:
         :param num: 最多保留的条目数量，默认 12
         :param username: 用于限定可见内容的用户名，省略时使用当前实例的查询用户
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :param user_token: 可选当前用户绑定的访问令牌，显式指定时禁止回退配置账号
+        :param remote_user_id: 可选已持久化的远端用户标识
         :return: 电影或电视剧播放条目列表；配置不完整、用户不可用或请求失败时返回 None
         """
-        if not self._host or not self._apikey:
-            return None
-        if username:
-            user = self.get_user(username)
-        else:
-            user = self.user
-        if not user:
+        user, request, api_key = self._resolve_user_request(
+            username, user_token=user_token, remote_user_id=remote_user_id,
+        )
+        if not user or not request or not api_key:
             return None
 
         url = f"{self._host}Users/{user}/Items/Resume"
@@ -1581,12 +1713,12 @@ class Jellyfin:
             "Limit": 100,
             "MediaTypes": "Video",
             "Fields": "ProductionYear,Path",
-            "api_key": self._apikey,
+            "api_key": api_key,
         }
         options = query or MediaServerQueryOptions()
         try:
             params.update(emby_query_params(query.with_fields(MediaServerField.PATH) if query is not None else None))
-            res = self._request().get_res(url, params)
+            res = request.get_res(url, params)
             if res:
                 result = res.json().get("Items") or []
                 ret_resume: list[_SchemaMediaServerPlayItem] = []
@@ -1606,7 +1738,7 @@ class Jellyfin:
                         continue
                     item_type = MediaType.MOVIE.value if item.get("Type") == "Movie" else MediaType.TV.value
                     link = self.get_play_url(item.get("Id")) if options.includes(MediaServerField.LINK) else None
-                    image = self._get_resume_image(item, query)
+                    image = self._get_resume_image(item, query, request=request if user_token else None)
                     if item_type == MediaType.MOVIE.value:
                         title = item.get("Name")
                         subtitle = str(item.get("ProductionYear")) if item.get("ProductionYear") else None
@@ -1636,12 +1768,15 @@ class Jellyfin:
         self,
         item: dict[str, Any],
         query: Optional[MediaServerQueryOptions],
+        *,
+        request: Optional[RequestUtils] = None,
     ) -> Optional[str]:
         """
         仅在请求图片时运行原有继续观看封面选择与探测逻辑。
 
         :param item: 继续观看接口返回的原始条目
         :param query: 可选内容投影；未指定时保留原有图片行为
+        :param request: 可选探测图片时复用的请求工具，绑定模式下保持用户令牌
         :return: 可用图片链接；调用方不需要图片时返回 None 且不探测图片
         """
         if query is not None and not query.includes(MediaServerField.IMAGES):
@@ -1652,7 +1787,7 @@ class Jellyfin:
         else:
             image = self.__get_local_image_by_id(item.get("Id"))
         # 小部分剧集无[xxx-S01E01-thumb.jpg]图片
-        image_res = self._request().get_res(image)
+        image_res = (request or self._request()).get_res(image)
         if not image_res or image_res.status_code == 404:
             image = self.generate_image_link(item["Id"], "Backdrop", False)
         return image
@@ -1664,6 +1799,7 @@ class Jellyfin:
         *,
         query: Optional[MediaServerQueryOptions] = None,
         user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerPlayItem]]:
         """
         查询用户最近入库的媒体条目。
@@ -1671,6 +1807,7 @@ class Jellyfin:
         :param num: 最多保留的条目数量，默认 20；按入库时间查询电影与剧集顶层条目后再按库路径筛选
         :param username: 用于限定可见内容的用户名，省略时使用当前实例的查询用户
         :param user_token: 当前用户绑定的媒体服务器令牌，优先使用其所属用户
+        :param remote_user_id: 可选已持久化的远端用户标识
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
         :return: 转换后的最新媒体列表；配置不完整、用户不可用或请求失败时返回 None
         """
@@ -1679,7 +1816,9 @@ class Jellyfin:
         request = self._request(headers={"Authorization": f'MediaBrowser Token="{user_token}"'}) if user_token else self._request()
         user: Optional[Union[str, int]]
         if user_token:
-            user = emby_bound_user_id(request, self._host, user_token, username=username)
+            user = emby_bound_user_id(
+                request, self._host, user_token, username=username, user_id=remote_user_id,
+            )
         elif username:
             user = self.get_user(username)
         else:

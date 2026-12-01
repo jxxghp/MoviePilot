@@ -291,6 +291,9 @@ MP 曾确认选中（下载历史 note 中的 `confirmed_selection`）、现在�
 验证双语作品名及艺人署名只有在括号两侧均属于同一实体的可信名称时才匹配；
 未知别名、副标题、不同录音版本及歌曲所属专辑继续保留各自的身份边界。
 
+`tests/application/music/test_artist_names.py` 和 `tests/db/adapters/test_music_artist_alias_repository.py`
+覆盖可选规范名解析、同名冲突、MusicBrainz ID 精确查询、别名持久化、每批查询预算及繁简处理顺序；未确认或服务不可用时保留原署名。
+
 `tests/chain/subscription/test_subscribe_media_id_conflict.py` 与 `tests/integration/subscription/test_subscribe_type_conflict.py` 验证
 订阅候选已识别出的媒体来源、ID 或类型冲突时直接拒绝，不以标题、别名或年份覆盖身份。
 《剑来》同名真人与动漫的离线回归覆盖资源年份一致、共同首播年份及缺失年份，断言动漫

@@ -439,6 +439,11 @@ class ConfigModel(BaseModel):
     )
     ACOUSTID_API_KEY: str = Field(default="b1auxfOzAg", description='AcoustID 应用 API Key，用于查询本地音频的 Chromaprint 指纹')
     MUSIC_METADATA_TO_SIMPLIFIED: bool = Field(default=True, description='是否将识别到的音乐标题、艺术家、专辑等标准元数据转换为简体中文')
+    MUSIC_ARTIST_CANONICAL_NAME: bool = Field(default=False, description='是否在音乐整理前按 MusicBrainz 规范艺名统一艺术家和专辑艺术家')
+    MUSIC_ARTIST_NAME_FALLBACK: Literal["none", "zh_then_latin", "latin_then_zh"] = Field(
+        default="zh_then_latin",
+        description='MusicBrainz 规范名为非汉字、非拉丁文字时的别名显示策略：zh_then_latin先中文、latin_then_zh先拉丁、none保留规范名',
+    )
     MUSIC_LYRICS_TO_SIMPLIFIED: bool = Field(
         default=False,
         description='是否将写入 LRC/TXT 的歌词正文转为简体中文；保留时间轴、LRC 标签和来源 Lyricsfile',
@@ -810,6 +815,22 @@ class ConfigModel(BaseModel):
     SECURITY_IMAGE_SUFFIXES: list[str] = Field(
             default=[".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".avif"], description='允许的图片文件后缀格式')
     PASSKEY_REQUIRE_UV: bool = Field(default=True, description='PassKey 是否强制用户验证（生物识别等）')
+    PASSKEY_NATIVE_IOS_ORIGIN: str = Field(
+        default='https://movie-pilot.org',
+        description='原生 Passkey iOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换',
+    )
+    PASSKEY_NATIVE_ANDROID_ORIGIN: str = Field(
+        default='android:apk-key-hash:EMhXiAVptikj1He-2TWXkQOJ0ODMwVzfYSDteTSTSgw',
+        description='原生 Passkey Android 客户端允许的 android:apk-key-hash Origin；逗号分隔用于签名身份轮换',
+    )
+    PASSKEY_NATIVE_HARMONY_ORIGIN: str = Field(
+        default='https://movie-pilot.org',
+        description='原生 Passkey HarmonyOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换',
+    )
+    PASSKEY_NATIVE_INSTANCE_URLS: str = Field(
+        default='',
+        description='原生 Passkey 允许的实例入口，逗号分隔；APP_DOMAIN 自动加入，额外填写内网地址或反代子路径',
+    )
     API_DOCS_ENABLE: bool = Field(
         default=False,
         description='是否开放 API 文档；开放 /docs、/redoc 与 /api/v1/openapi.json，文档首次生成后常驻约 20–30MB 内存，修改后立即生效',

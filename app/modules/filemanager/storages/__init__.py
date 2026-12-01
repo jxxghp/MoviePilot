@@ -301,6 +301,19 @@ class StorageBase(metaclass=ABCMeta):
         """
         pass
 
+    def supports_rename_move(self, source_path: Path, target_path: Path) -> bool:
+        """
+        判断两个存储内路径能否通过原生改名移动而不复制文件数据。
+
+        适配器只有确认两条路径位于同一原生改名范围时才返回 True；默认不启用该优化。
+
+        :param source_path: 存储内的源文件路径
+        :param target_path: 存储内的目标文件路径
+        :return: 能确认由原生改名完成移动时为 True
+        """
+        del source_path, target_path
+        return False
+
     @abstractmethod
     def rename(self, fileitem: _SchemaFileItem, name: str) -> bool:
         """

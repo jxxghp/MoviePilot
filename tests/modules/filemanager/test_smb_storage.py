@@ -577,6 +577,15 @@ def test_single_legacy_share_keeps_paths_and_multi_mode_survives_one_share(smb_s
     assert storage._relative_path(r"\\host\video\Movies\a.mkv") == "/video/Movies/a.mkv"
 
 
+def test_smb_rename_move_capability_is_limited_to_one_share(multi_share):
+    """
+    只有映射到同一 SMB 共享的路径才可声明使用原生改名移动。
+    """
+    storage = multi_share.storage
+    assert storage.supports_rename_move(Path("/downloads/a.mkv"), Path("/downloads/b.mkv"))
+    assert not storage.supports_rename_move(Path("/downloads/a.mkv"), Path("/video/a.mkv"))
+
+
 @pytest.mark.parametrize("path", ["/unknown/a.mkv", "/downloads/../video/a.mkv", r"\downloads\..\video\a.mkv", "smb:/video/a"])
 def test_multi_share_rejects_unknown_or_escaping_paths(multi_share, path):
     """
