@@ -132,6 +132,8 @@ class JellyfinModule(_MediaServerModuleBase[Jellyfin]):
         hidden: Optional[bool] = False,
         *,
         query: Optional[MediaServerQueryOptions] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerLibrary]]:
         """
         读取用户可见媒体库。
@@ -140,12 +142,18 @@ class JellyfinModule(_MediaServerModuleBase[Jellyfin]):
         :param username: 用于限定可见内容的用户名，省略时使用当前实例的查询用户
         :param hidden: 是否隐藏未选入同步配置的库
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :param user_token: 可选当前用户绑定的媒体服务器访问令牌
+        :param remote_user_id: 可选已持久化的远端用户标识
         :return: 统一媒体库列表；实例不可用或查询失败时返回 None
         """
         server_obj = self.get_instance(server)
         if server_obj:
             return server_obj.get_librarys(
-                username=username, hidden=hidden, **MediaServerQueryOptions.as_kwargs(query)
+                username=username,
+                hidden=hidden,
+                **MediaServerQueryOptions.as_kwargs(query),
+                **({"user_token": user_token} if user_token else {}),
+                **({"remote_user_id": remote_user_id} if remote_user_id else {}),
             )
         return None
 
@@ -265,6 +273,8 @@ class JellyfinModule(_MediaServerModuleBase[Jellyfin]):
         username: Optional[str] = None,
         *,
         query: Optional[MediaServerQueryOptions] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerPlayItem]]:
         """
         查询用户可继续观看的媒体列表。
@@ -273,12 +283,20 @@ class JellyfinModule(_MediaServerModuleBase[Jellyfin]):
         :param count: 最多保留的条目数，默认 20
         :param username: 用于限定可见内容的用户名，省略时使用当前实例的查询用户
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :param user_token: 可选当前用户绑定的媒体服务器访问令牌
+        :param remote_user_id: 可选已持久化的远端用户标识
         :return: 继续观看条目列表；实例不可用或查询失败时返回 None
         """
         server_obj = self.get_instance(server)
         if not server_obj:
             return None
-        return server_obj.get_resume(num=count, username=username, **MediaServerQueryOptions.as_kwargs(query))
+        return server_obj.get_resume(
+            num=count,
+            username=username,
+            **MediaServerQueryOptions.as_kwargs(query),
+            **({"user_token": user_token} if user_token else {}),
+            **({"remote_user_id": remote_user_id} if remote_user_id else {}),
+        )
 
     def mediaserver_play_url(self, server: str, item_id: Union[str, int]) -> Optional[str]:
         """
@@ -353,6 +371,7 @@ class JellyfinModule(_MediaServerModuleBase[Jellyfin]):
         *,
         query: Optional[MediaServerQueryOptions] = None,
         user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerPlayItem]]:
         """
         查询用户最近入库的媒体列表。
@@ -361,6 +380,7 @@ class JellyfinModule(_MediaServerModuleBase[Jellyfin]):
         :param count: 最多查询的条目数，默认 20
         :param username: 用于限定可见内容的用户名，省略时使用当前实例的查询用户
         :param user_token: 当前用户绑定的媒体服务器访问令牌
+        :param remote_user_id: 可选已持久化的远端用户标识
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
         :return: 最新媒体列表；实例不可用或查询失败时返回 None
         """
@@ -370,6 +390,7 @@ class JellyfinModule(_MediaServerModuleBase[Jellyfin]):
         return server_obj.get_latest(
             num=count, username=username, **MediaServerQueryOptions.as_kwargs(query),
             **({"user_token": user_token} if user_token else {}),
+            **({"remote_user_id": remote_user_id} if remote_user_id else {}),
         )
 
     def mediaserver_latest_images(
