@@ -6840,6 +6840,7 @@
         "limit",
         "parent_id",
         "played_filter",
+        "remote_user_id",
         "sort_by",
         "sort_order",
         "start_index",
@@ -6859,6 +6860,29 @@
       "timeout_policy": "caller_budget",
       "version": 1
     },
+    "mediaserver_chapter_image_url": {
+      "aggregation": "first_non_empty",
+      "error_policy": "isolate_provider",
+      "execution": "sync_or_async",
+      "family": "media-server",
+      "input_contract": "MediaServerChapterImageUrlRequest",
+      "optional_parameters": [
+        "max_width"
+      ],
+      "plugin_short_circuit": true,
+      "public_to_plugins": false,
+      "required_parameters": [
+        "index",
+        "item_id",
+        "server"
+      ],
+      "result_contract": "str | None",
+      "result_shape": "string",
+      "supports_async": true,
+      "supports_sync": true,
+      "timeout_policy": "caller_budget",
+      "version": 1
+    },
     "mediaserver_filter_options": {
       "aggregation": "first_non_empty",
       "error_policy": "isolate_provider",
@@ -6867,6 +6891,7 @@
       "input_contract": "MediaServerFilterOptionsRequest",
       "optional_parameters": [
         "library_id",
+        "remote_user_id",
         "user_token",
         "username"
       ],
@@ -6909,6 +6934,7 @@
       "family": "media-server",
       "input_contract": "MediaServerItemDetailRequest",
       "optional_parameters": [
+        "remote_user_id",
         "user_token",
         "username"
       ],
@@ -6999,6 +7025,7 @@
       "input_contract": "MediaServerRecentRequest",
       "optional_parameters": [
         "query",
+        "remote_user_id",
         "user_token"
       ],
       "plugin_short_circuit": true,
@@ -7046,7 +7073,9 @@
       "family": "media-server",
       "input_contract": "MediaServerLibrariesRequest",
       "optional_parameters": [
-        "query"
+        "query",
+        "remote_user_id",
+        "user_token"
       ],
       "plugin_short_circuit": true,
       "public_to_plugins": true,
@@ -7117,7 +7146,9 @@
       "family": "media-server",
       "input_contract": "MediaServerRecentRequest",
       "optional_parameters": [
-        "query"
+        "query",
+        "remote_user_id",
+        "user_token"
       ],
       "plugin_short_circuit": true,
       "public_to_plugins": true,
@@ -7228,6 +7259,7 @@
       "family": "media-server",
       "input_contract": "MediaServerSeasonEpisodeListRequest",
       "optional_parameters": [
+        "remote_user_id",
         "season",
         "season_id",
         "user_token",
@@ -7253,6 +7285,7 @@
       "family": "media-server",
       "input_contract": "MediaServerSeasonsRequest",
       "optional_parameters": [
+        "remote_user_id",
         "user_token",
         "username"
       ],
@@ -7276,6 +7309,7 @@
       "family": "media-server",
       "input_contract": "MediaServerPlayedRequest",
       "optional_parameters": [
+        "remote_user_id",
         "username"
       ],
       "plugin_short_circuit": true,
@@ -8130,6 +8164,26 @@
         "meta"
       ],
       "result_contract": "list[MusicInfo]",
+      "result_shape": "list",
+      "supports_async": true,
+      "supports_sync": true,
+      "timeout_policy": "caller_budget",
+      "version": 1
+    },
+    "search_music_artist_aliases": {
+      "aggregation": "ordered_list_merge",
+      "error_policy": "isolate_provider",
+      "execution": "sync_or_async",
+      "family": "music",
+      "input_contract": "MusicArtistAliasSearchRequest",
+      "optional_parameters": [],
+      "plugin_short_circuit": true,
+      "public_to_plugins": true,
+      "required_parameters": [
+        "media_source",
+        "name"
+      ],
+      "result_contract": "list[MusicArtistInfo]",
       "result_shape": "list",
       "supports_async": true,
       "supports_sync": true,
@@ -9092,7 +9146,7 @@
     }
   },
   "run_module": {
-    "call_count": 267,
+    "call_count": 270,
     "dynamic_call_count": 1,
     "dynamic_calls": [
       {
@@ -9101,7 +9155,7 @@
         "mode": "sync"
       }
     ],
-    "method_count": 225,
+    "method_count": 227,
     "methods": {
       "anilist_credits": [
         {
@@ -10073,6 +10127,13 @@
           "mode": "sync"
         }
       ],
+      "mediaserver_chapter_image_url": [
+        {
+          "caller": "app.chain.mediaserver",
+          "count": 1,
+          "mode": "sync"
+        }
+      ],
       "mediaserver_filter_options": [
         {
           "caller": "app.chain.mediaserver",
@@ -10311,6 +10372,11 @@
           "caller": "app.chain.musicbrainz",
           "count": 1,
           "mode": "async"
+        },
+        {
+          "caller": "app.chain.musicbrainz",
+          "count": 1,
+          "mode": "sync"
         }
       ],
       "music_artist_albums": [
@@ -10539,6 +10605,13 @@
           "count": 1,
           "mode": "async"
         },
+        {
+          "caller": "app.chain.musicbrainz",
+          "count": 1,
+          "mode": "sync"
+        }
+      ],
+      "search_music_artist_aliases": [
         {
           "caller": "app.chain.musicbrainz",
           "count": 1,

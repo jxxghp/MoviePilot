@@ -2028,6 +2028,8 @@ def test_batch_and_delete_authorization_http_validate_versions_and_web_administr
         client.headers["Authorization"] = "Bearer admin-fixture"
         assert client.post("/authorization/batch", json={"action": "approve", "members": [target, target]}).status_code == 422
         assert client.post("/authorization/batch", json={"action": "approve", "members": [target], "role": "admin"}).status_code == 422
+        empty_approval = {"action": "approve", "members": [target], "scopes": []}
+        assert client.post("/authorization/batch", json=empty_approval).status_code == 422
         response = client.post("/authorization/batch", json={"action": "approve", "members": [target], "scopes": ["search"]})
         assert response.status_code == 200
         current = response.json()["data"]["members"][0]

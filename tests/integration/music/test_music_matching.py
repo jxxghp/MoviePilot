@@ -541,6 +541,24 @@ def test_music_simplification_prefers_chinese_artist_alias(monkeypatch):
     assert original.artists == ["Jolin Tsai"]
 
 
+def test_music_simplification_keeps_canonical_name_when_artist_normalization_enabled(monkeypatch):
+    """
+    规范名开关开启时只将 MusicBrainz 主名称做繁简转换，不改用别名。
+    """
+    original = MusicInfo(
+        title="舞孃",
+        artists=["Jolin Tsai"],
+        artist_aliases=["Jolin Tsai", "蔡依林"],
+    )
+    monkeypatch.setattr("app.runtime.config.settings.MUSIC_METADATA_TO_SIMPLIFIED", True)
+    monkeypatch.setattr("app.runtime.config.settings.MUSIC_ARTIST_CANONICAL_NAME", True)
+
+    simplified = MediaChain._simplify_recognized_music_info(original)
+
+    assert simplified.artists == ["Jolin Tsai"]
+    assert "蔡依林" in simplified.artist_aliases
+
+
 def test_music_simplification_keeps_artist_name_when_disabled(monkeypatch):
     """
     关闭音乐简体转换时，不得因中文别名改变整理使用的艺术家名称。

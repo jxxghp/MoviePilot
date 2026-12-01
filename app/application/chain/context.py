@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     )
     from app.application.mediaserver import MediaServerRepository
     from app.application.messaging.message import MessageHelper, MessageQueueManager
+    from app.application.music.artistnames import MusicArtistAliasRepository
     from app.application.rules import SyncRuleGroupMutationService
     from app.application.security.user import ChainUserRepository
     from app.application.site.contract import SiteRepository
@@ -57,6 +58,7 @@ class ChainRuntimeContext:
     :param plugin_manager: 宿主插件管理器，用于兼容门面查询
     :param event_manager: 进程内事件发布和处理管理器
     :param message_oper: 消息历史持久化操作入口
+    :param music_artist_alias_repository: MusicBrainz 艺人规范名和别名映射仓储；None 表示未装配
     :param message_helper: 消息渲染和发送应用服务
     :param file_cache: 链层同步文件缓存入口
     :param async_file_cache: 链层异步文件缓存入口
@@ -119,6 +121,7 @@ class ChainRuntimeContext:
     media_server_repository: MediaServerRepository
     download_failure_repository: DownloadFailureRepository
     user_repository: ChainUserRepository
+    music_artist_alias_repository: Optional[MusicArtistAliasRepository] = None
     subscription_activity: Optional[SubscriptionActivityService] = None
     classification_service: Optional[ClassificationExecutionPort] = None
     subscription_search_repository: Optional[SubscriptionSearchRepository] = None

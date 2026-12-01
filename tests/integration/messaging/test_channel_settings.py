@@ -81,6 +81,43 @@ def test_channel_settings_http_contract(monkeypatch):
         assert collision.json()["data"]["id"] != "fixture"
 
 
+def test_old_app_can_read_edit_add_and_remove_notifications(monkeypatch):
+    """
+    原生客户端通过原系统入口管理整组渠道，旧表单不需要回传原凭据。
+    """
+    config = _Configuration([{
+        "id": "fixture", "name": "机器人", "type": "telegram", "enabled": True,
+        "switchs": ["下载"], "config": {"TELEGRAM_TOKEN": "fixture-secret", "TELEGRAM_CHAT_ID": "-100123"},
+    }])
+    monkeypatch.setattr(settings_endpoint, "get_configured_system_config", lambda: config)
+    app = FastAPI()
+    app.include_router(settings_endpoint.router)
+    app.dependency_overrides[settings_endpoint.get_current_active_superuser_async] = lambda: None
+    app.dependency_overrides[settings_endpoint.get_host_runtime] = lambda: None
+    url = "/setting/Notifications"
+    with TestClient(app) as client:
+        first, = client.get(url).json()["data"]["value"]
+        assert first["config"] == {"TELEGRAM_CHAT_ID": "-100123"}
+        first["config"] = {"TELEGRAM_CHAT_ID": "-100456", "TELEGRAM_TOKEN": ""}
+        first["name"] = "新名称"
+        assert client.post(url, json=[first]).json()["success"]
+        current, = client.get(url).json()["data"]["value"]
+        assert (current["id"], current["name"], current["config"]) == (
+            "fixture", "新名称", {"TELEGRAM_CHAT_ID": "-100456"},
+        )
+        state = config.get(SystemConfigKey.ChannelSettings)
+        assert state["connections"]["fixture"]["provider_config"]["TELEGRAM_TOKEN"] == "fixture-secret"
+
+        second = {"type": "telegram", "name": "第二个机器人", "enabled": True,
+                  "config": {"TELEGRAM_TOKEN": "second-fixture-secret"}}
+        assert client.post(url, json=[current, second]).json()["success"]
+        _, created = client.get(url).json()["data"]["value"]
+        assert created["name"] == "第二个机器人"
+        assert client.post(url, json=[created]).json()["success"]
+        state = config.get(SystemConfigKey.ChannelSettings)
+        assert set(state["connections"]) == set(state["notifications"]) == set(state["interactions"]) == {created["id"]}
+
+
 @pytest.mark.asyncio
 async def test_slack_rotation_uses_confirmed_workspace_and_bot_after_old_token_expires(monkeypatch):
     """
@@ -343,8 +380,8 @@ def test_channel_settings_migration_writes_final_resources(tmp_path, monkeypatch
         with engine.begin() as connection:
             connection.execute(sa.insert(table).values(key=SystemConfigKey.Notifications.value, value=legacy))
             monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(connection)))
-            migration._migrate_channel_configuration()
-            migration._migrate_channel_configuration()
+            migration._migrate_channel_configuration({})
+            migration._migrate_channel_configuration({})
             values = dict(connection.execute(sa.select(table.c.key, table.c.value)).tuples().all())
             assert values[SystemConfigKey.Notifications.value] == legacy
             current = values[SystemConfigKey.ChannelSettings.value]

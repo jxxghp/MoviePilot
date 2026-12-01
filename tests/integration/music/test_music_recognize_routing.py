@@ -750,6 +750,7 @@ def test_music_metadata_simplified_conversion_defaults_to_enabled():
     音乐识别结果转简体开关应默认开启。
     """
     assert ConfigModel.model_fields["MUSIC_METADATA_TO_SIMPLIFIED"].default is True
+    assert ConfigModel.model_fields["MUSIC_ARTIST_CANONICAL_NAME"].default is False
 
 
 def test_music_release_preference_defaults_favor_mainland_simplified():

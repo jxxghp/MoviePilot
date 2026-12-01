@@ -19,6 +19,7 @@ from app.api.response import CompatibleCountParam, CompatiblePageParam, Response
 from app.application.configuration import get_configured_system_config
 from app.application.messaging.channel.settings import (
     ChannelSettingsConflict,
+    UnsupportedChannelAdmission,
     ChannelSettingsService,
     CommittedChannelSettingsError,
 )
@@ -72,6 +73,8 @@ async def _save_channel_resource(operation: Awaitable[_Resource]) -> _SchemaResp
         raise HTTPException(status_code=409, detail=str(error)) from error
     except KeyError as error:
         raise HTTPException(status_code=404, detail="渠道资源不存在或当前平台不支持此功能") from error
+    except UnsupportedChannelAdmission as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     except ValueError as error:
         detail = "渠道配置无效，请检查名称、类型和配置"
         if isinstance(error, ValidationError):

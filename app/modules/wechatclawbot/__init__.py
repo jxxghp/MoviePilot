@@ -459,6 +459,7 @@ class WechatClawBotModule(_MessageChannelModuleBase[WechatClawBot]):
             text=text,
             message_id=message_id,
             chat_id=str(message.get("chat_id") or "") or None,
+            conversation_type="private",
             images=images,
             audio_refs=audio_refs,
             files=files,

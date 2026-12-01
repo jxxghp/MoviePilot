@@ -695,6 +695,7 @@ class AuthCredentials(ChainEventData):
     token: Optional[str] = Field(default=None, description="认证令牌")
     channel: Optional[str] = Field(default=None, description="认证渠道")
     service: Optional[str] = Field(default=None, description="服务名称")
+    remote_user_id: Optional[str] = Field(default=None, description="外部服务侧对应的用户标识")
 
     @model_validator(mode="before")
     @classmethod
@@ -704,7 +705,7 @@ class AuthCredentials(ChainEventData):
 
         :param values: 待验证的凭据映射，缺少认证类型时原地补为 password
         :return: 补齐认证类型的凭据映射
-        :raises ValueError: 密码认证缺少用户名或密码，或授权码认证缺少授权码
+        :raises ValueError: 密码认证缺少用户名或密码字段，或授权码认证缺少授权码
         """
         grant_type = values.get("grant_type")
         if not grant_type:
@@ -712,7 +713,7 @@ class AuthCredentials(ChainEventData):
             grant_type = "password"
 
         if grant_type == "password":
-            if not values.get("username") or not values.get("password"):
+            if not values.get("username") or values.get("password") is None:
                 raise ValueError(
                     "username and password are required for grant_type 'password'"
                 )

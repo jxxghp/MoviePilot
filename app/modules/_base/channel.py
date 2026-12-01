@@ -215,6 +215,19 @@ class ChannelPlatformBase:
             if type(config.get(key)) in (str, int) and config[key]
         )
 
+    def legacy_target_values(self, route: NotificationRoute) -> dict[str, JsonData]:
+        """
+        从默认候补规则恢复旧通知地址和话题字段。
+        """
+        values: dict[str, JsonData] = {}
+        defaults = {kind: field for field, kind in self.default_targets}
+        for rule in route.rules or ():
+            if rule.fallback_only and rule.target is not None and rule.kind in defaults:
+                values.setdefault(defaults[rule.kind], rule.target)
+                if rule.thread_id and self.topic_key:
+                    values.setdefault(self.topic_key, rule.thread_id)
+        return values
+
     def legacy_rules(
         self, connection: ChannelConnection, route: NotificationRoute
     ) -> tuple[NotificationRule, ...] | None:
