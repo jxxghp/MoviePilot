@@ -421,7 +421,7 @@ _METHOD_CONTRACTS = {
         result_shape=ModuleResultShape.LIST,
         aggregation=ModuleResultAggregation.ORDERED_LIST_MERGE,
         required_parameters=("server", "username", "hidden"),
-        optional_parameters=("query",),
+        optional_parameters=("query", "user_token"),
     ),
     "mediaserver_search": ModuleMethodContract(
         family="media-server",
@@ -439,7 +439,7 @@ _METHOD_CONTRACTS = {
         result_shape=ModuleResultShape.LIST,
         aggregation=ModuleResultAggregation.ORDERED_LIST_MERGE,
         required_parameters=("server", "count", "username"),
-        optional_parameters=("query",),
+        optional_parameters=("query", "user_token"),
     ),
     "mediaserver_season_episode_ids": ModuleMethodContract(
         family="media-server",

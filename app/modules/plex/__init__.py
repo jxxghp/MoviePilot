@@ -297,6 +297,8 @@ class PlexModule(_MediaServerModuleBase[Plex]):
         server: Optional[str] = None,
         hidden: Optional[bool] = False,
         query: Optional[MediaServerQueryOptions] = None,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
         **kwargs: object,
     ) -> Optional[List[_SchemaMediaServerLibrary]]:
         """
@@ -306,11 +308,18 @@ class PlexModule(_MediaServerModuleBase[Plex]):
         :param hidden: 是否隐藏同步范围外的媒体库
         :param kwargs: 兼容其他媒体服务器的额外参数，当前不使用
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :param username: 当前 MoviePilot 用户名，用于解析托管用户令牌
+        :param user_token: 当前用户绑定的 Plex 个人访问令牌
         :return: 统一媒体库列表；实例不可用或库目录查询失败时返回 None
         """
         server_obj = self.get_instance(server)
         if server_obj:
-            return server_obj.get_librarys(hidden, **MediaServerQueryOptions.as_kwargs(query))
+            return server_obj.get_librarys(
+                hidden,
+                **MediaServerQueryOptions.as_kwargs(query),
+                **({"username": username} if username else {}),
+                **({"user_token": user_token} if user_token else {}),
+            )
         return None
 
     def mediaserver_search(
@@ -420,7 +429,13 @@ class PlexModule(_MediaServerModuleBase[Plex]):
         ]
 
     def mediaserver_playing(
-        self, server: str, count: Optional[int] = 20, query: Optional[MediaServerQueryOptions] = None, **kwargs: object
+        self,
+        server: str,
+        count: Optional[int] = 20,
+        query: Optional[MediaServerQueryOptions] = None,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        **kwargs: object,
     ) -> Optional[List[_SchemaMediaServerPlayItem]]:
         """
         查询同步范围内的继续观看列表。
@@ -429,12 +444,19 @@ class PlexModule(_MediaServerModuleBase[Plex]):
         :param count: 最多返回的条目数量，默认 20
         :param kwargs: 兼容其他媒体服务器的额外参数，当前不使用
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :param username: 当前 MoviePilot 用户名，用于解析托管用户令牌
+        :param user_token: 当前用户绑定的 Plex 个人访问令牌
         :return: 继续观看条目列表；实例不可用或无法读取媒体库范围时返回 None
         """
         server_obj = self.get_instance(server)
         if not server_obj:
             return None
-        return server_obj.get_resume(num=count, **MediaServerQueryOptions.as_kwargs(query))
+        return server_obj.get_resume(
+            num=count,
+            **MediaServerQueryOptions.as_kwargs(query),
+            **({"username": username} if username else {}),
+            **({"user_token": user_token} if user_token else {}),
+        )
 
     def mediaserver_latest(
         self,

@@ -1458,14 +1458,14 @@ def playing(
     userinfo: _SchemaTokenPayload = Depends(verify_token),
 ) -> Any:
     """
-    获取媒体服务器正在播放条目
+    获取媒体服务器正在播放条目；已绑定个人账号时严格使用绑定令牌，未绑定时按用户名回退。
     """
     return _require_mediaserver_result(
         MediaServerChain().playing(
             server=server,
             count=count,
-            username=userinfo.username,
             query=_RESUME_QUERY,
+            **_browse_user_options(userinfo.username, server),
         )
     )
 
@@ -1479,14 +1479,14 @@ def library(
     count: CompatibleCountParam = None,
 ) -> Any:
     """
-    获取媒体服务器媒体库列表
+    获取媒体服务器媒体库列表；已绑定个人账号时严格使用绑定令牌，未绑定时按用户名回退。
     """
     return _require_mediaserver_result(
         MediaServerChain().librarys(
             server=server,
-            username=userinfo.username,
             hidden=hidden if hidden is not None else False,
             query=_LIBRARY_QUERY,
+            **_browse_user_options(userinfo.username, server),
         )
     )
 

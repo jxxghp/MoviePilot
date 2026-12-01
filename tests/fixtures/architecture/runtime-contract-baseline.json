@@ -6982,7 +6982,8 @@
       "family": "media-server",
       "input_contract": "MediaServerLibrariesRequest",
       "optional_parameters": [
-        "query"
+        "query",
+        "user_token"
       ],
       "plugin_short_circuit": true,
       "public_to_plugins": true,
@@ -7053,7 +7054,8 @@
       "family": "media-server",
       "input_contract": "MediaServerRecentRequest",
       "optional_parameters": [
-        "query"
+        "query",
+        "user_token"
       ],
       "plugin_short_circuit": true,
       "public_to_plugins": true,
