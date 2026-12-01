@@ -31,6 +31,7 @@ class _Repository:
         self.subscribe_ids = subscribe_ids or []
         self.list_calls = []
         self.type_calls = []
+        self.owner_calls = []
 
     async def get_candidate(self, _subscribe_id):
         """
@@ -38,12 +39,13 @@ class _Repository:
         """
         return self.candidate
 
-    async def list_search_ids(self, username, state, mtype=None):
+    async def list_search_ids(self, username, state, mtype=None, *, owner_identity=None):
         """
         记录访问范围并返回预设编号。
         """
         self.list_calls.append((username, state))
         self.type_calls.append(mtype)
+        self.owner_calls.append(owner_identity)
         return self.subscribe_ids
 
 
@@ -204,6 +206,50 @@ async def test_targeted_search_schedules_accessible_subscription():
     assert submitted == [((7,), True)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner,media_type,allowed", [
+    ("current", "电影", True),
+    ("deleted-user", "电影", False),
+    ("current", "电视剧", False),
+])
+async def test_subscription_search_requires_stable_owner_and_matching_media_type(owner, media_type, allowed):
+    """
+    同名账号无法按订阅 ID 搜索旧账号的记录，媒体入口也不能跨类型提交。
+    """
+    submitted = []
+    row = SubscribeDeletionCandidate(
+        subscribe_id=7, username="alice", owner_identity=owner, event_payload={"type": "电影"},
+    )
+    command = SearchSubscriptionsCommand(
+        repository=_Repository(candidate=row), submit_search=_submitter(submitted),
+    )
+    result = await command.execute(
+        SubscribeSearchActor(username="alice", is_superuser=False, owner_identity="current"),
+        subscribe_id=7, mtype=media_type,
+    )
+    assert (result is not None) is allowed
+    assert submitted == ([((7,), True)] if allowed else [])
+
+
+@pytest.mark.asyncio
+async def test_batch_search_keeps_stable_owner_when_display_name_changes():
+    """
+    批量搜索把稳定账号归属和媒体类型传给底层仓储。
+    """
+    submitted = []
+    repository = _Repository(subscribe_ids=[7])
+    command = SearchSubscriptionsCommand(repository=repository, submit_search=_submitter(submitted))
+
+    result = await command.execute(
+        SubscribeSearchActor(username="renamed", is_superuser=False, owner_identity="stable-owner"),
+        mtype="电影",
+    )
+    assert result is not None and result.target_count == 1
+    assert repository.list_calls == [("renamed", "R")]
+    assert repository.owner_calls == ["stable-owner"] and repository.type_calls == ["电影"]
+    assert submitted == [((7,), False)]
+
+
 def test_submitted_search_wakes_short_cycle_queue(monkeypatch):
     """
     手工搜索入队后立即唤醒短周期恢复任务。
@@ -286,3 +332,25 @@ async def test_search_dependency_persists_before_waking_background_worker():
         "api.subscribe.search.run",
         {},
     )
+
+
+@pytest.mark.asyncio
+async def test_search_keeps_immutable_owner_for_single_and_batch_queries():
+    """
+    同名账号不能读取其他稳定归属，管理员和批量查询分别保留其明确作用域。
+    """
+    from unittest.mock import AsyncMock
+
+    candidate = SubscribeDeletionCandidate(subscribe_id=7, username="alice", owner_identity="old-owner", event_payload={})
+    repository = SimpleNamespace(get_candidate=AsyncMock(return_value=candidate), list_search_ids=AsyncMock(return_value=[7]))
+    calls = []
+    command = SearchSubscriptionsCommand(repository, _submitter(calls))
+    actor = SubscribeSearchActor("alice", False, "new-owner")
+    assert await command.execute(actor, subscribe_id=7) is None
+    assert calls == []
+    repository.get_candidate.return_value = None
+    assert await command.execute(actor, subscribe_id=7) is None
+    repository.get_candidate.return_value = candidate
+    assert await command.execute(SubscribeSearchActor("admin", True), subscribe_id=7) is not None
+    assert await command.execute(actor, mtype="电视剧") is not None
+    repository.list_search_ids.assert_awaited_once_with("alice", "R", mtype="电视剧", owner_identity="new-owner")

@@ -141,3 +141,44 @@ def test_tool_context_includes_original_chat_id():
         context = asyncio.run(agent._build_tool_context(should_dispatch_reply=True))
 
     assert context["original_chat_id"] == "oc_group_123"
+
+
+def test_scheduled_tool_rechecks_member_permission_before_delivery(monkeypatch):
+    """
+    定时消息工具复核授权和收件人，失效身份会留下明确的任务错误。
+    """
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    tool = SendMessageTool(session_id="scheduled", user_id="alice")
+    context = {
+        "authorization_id": "member",
+        "execution_user_id": 7,
+        "execution_user_identity": "owner",
+    }
+    tool.set_agent_context(agent_context=context)
+    message = Message(channel=NotificationChannel.Telegram, userid="alice", title="result")
+    deliver = AsyncMock()
+    run_check = AsyncMock(side_effect=[SimpleNamespace(is_superuser=True), PermissionError("revoked")])
+    prepare = AsyncMock(side_effect=[message, PermissionError("recipient revoked")])
+    service = Mock()
+    monkeypatch.setattr("app.application.security.authorization.get_channel_authorization", lambda: service)
+    monkeypatch.setattr(type(tool), "run_blocking", run_check)
+    monkeypatch.setattr(type(tool), "is_admin_user", AsyncMock(return_value=False))
+    monkeypatch.setattr("app.agent.tools.base.run_agent_blocking", prepare)
+    monkeypatch.setattr("app.agent.tools.base.ToolChain.async_post_message", deliver)
+
+    async def exercise():
+        """
+        检查同一个任务在有效和撤权时的投递结果。
+        """
+        assert "管理员权限" in await tool._check_permission()
+        assert await tool._check_permission() == "revoked"
+        await tool._send_scheduled_channel_message(message, "member", strict_delivery=True)
+    asyncio.run(exercise())
+    deliver.assert_awaited_once_with(message, _strict_delivery=True)
+    import pytest
+
+    with pytest.raises(PermissionError, match="recipient revoked"):
+        asyncio.run(tool._send_scheduled_channel_message(message, "member"))
+    assert context["execution_identity_error"]["message"] == "recipient revoked"
