@@ -83,7 +83,7 @@ def test_updates_freeze_rules_and_history_keeps_original_identity(db):
     repository.stage_update(subscribe.id, SubscriptionPatch({"last_update": "2026-10-12"}))
     assert not db.session.execute(select(SubscribeActivity).where(SubscribeActivity.activity_key == subscribe.activity_key)).scalars().all()
     snapshot = repository.stage_update(subscribe.id, SubscriptionPatch({"resolution": "2160p"}))
-    repository.stage_history(SubscriptionHistoryPatch.from_subscription(snapshot.to_dict()))
+    repository.stage_history(subscribe.id, SubscriptionHistoryPatch.from_subscription(snapshot.to_dict()))
     repository.stage_delete_sync(subscribe.id)
     db.session.commit()
     history = db.session.execute(select(SubscribeHistory).where(SubscribeHistory.activity_key == snapshot.activity_key)).scalar_one()

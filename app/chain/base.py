@@ -60,6 +60,7 @@ class ChainBase(RecognitionMixin, MessageProcessingMixin, NotificationMixin, met
         self.modulemanager = context.module_manager
         self.eventmanager = context.event_manager
         self.messageoper = context.message_oper
+        self.music_artist_alias_repository = context.music_artist_alias_repository
         self.messagehelper = context.message_helper
         self.pluginmanager = context.plugin_manager
         self.filecache = context.file_cache

@@ -2,6 +2,18 @@
 
 本文面向通过 MCP 调用 MoviePilot 的外部 Agent 和工具开发者。接入后，客户端通过工具目录发现能力，按 JSON Schema 构造参数，并根据业务结果判断操作是否完成。
 
+### App 原生通行密钥（REST）
+
+新增 `/api/v1/mfa/passkey/native/status`、管理员确认当前入口的 `native/instance` 及 `register/start`、`register/finish`、
+`authenticate/start`、`authenticate/finish`。原生 RP 固定为 `movie-pilot.org`，账号和令牌仍属于当前实例；
+不增加 MCP operation。start 请求必须带 `platform` 与管理员已声明的 `instance_url`，
+注册另需当前登录身份。finish 请求带标准 WebAuthn `credential` 和一次性 `transaction_token`。
+状态返回标准包装 `{available,enabled}`；认证完成沿用既有原始 Token 合同。
+`/mfa/passkey/list` 新增 `client` 与可空 `platform` 字段；旧网页记录和密码确认删除合同保持兼容。
+
+客户端必须在调起系统认证器前校验 challenge 的 MPN1 实例绑定，不能只检查 RP。
+协议、配置、迁移及签名部署条件见 [App 原生通行密钥](native-passkeys.md)。
+
 ### 订阅活动日期筛选（REST）
 
 `GET /api/v1/subscribe/{id}/activity` 保留 `history`、`kind`、`days`、`before` 与 `limit`。

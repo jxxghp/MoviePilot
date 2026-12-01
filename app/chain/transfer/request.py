@@ -18,6 +18,7 @@ from app.chain.storage import StorageChain
 from app.chain.transfer.music import append_cue_companions
 from app.domain.context import MediaInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
+from app.domain.meta.metamusic import MetaMusic
 from app.domain.metainfo import MetaInfoPath
 from app.schemas.exception import OperationInterrupted
 from app.schemas.file import FileItem
@@ -148,6 +149,9 @@ class _TransferCandidatePlanner:
     ) -> Optional[MetaBase]:
         """
         构建整理任务使用的文件元数据，并应用手动季集/自定义格式覆盖。
+
+        音乐整包可共享专辑与来源身份，曲名、曲序和碟号始终取当前文件的标签或路径，
+        缺失的曲目级字段不能继承整包值。
         """
         if not fileitem.path:
             return None
@@ -161,6 +165,18 @@ class _TransferCandidatePlanner:
             # _build_path_meta 已经应用过手动季集/自定义格式覆盖；
             # 这里避免再次偏移集数，导致手动整理的集数偏移翻倍。
             return built_meta
+        if (
+                isinstance(built_meta, MetaMusic)
+                and self._chain._is_audio_file(fileitem)
+                and not self._has_reliable_video_source()
+        ):
+            file_meta = MediaChain.read_path_meta(source_path, storage=fileitem.storage)
+            built_meta.org_string = source_path.name
+            for name in ("title", "track_number", "disc_number"):
+                setattr(built_meta, name, deepcopy(getattr(file_meta, name)))
+                built_meta.field_sources.pop(name, None)
+                if name in file_meta.field_sources:
+                    built_meta.field_sources[name] = file_meta.field_sources[name]
         return self._apply_meta_overrides(built_meta, source_path)
 
     def _build_file_context(

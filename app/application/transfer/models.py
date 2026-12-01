@@ -57,8 +57,10 @@ TRANSFER_ADMISSION_PROVIDER_PENDING = "provider_pending"
 TRANSFER_ADMISSION_PLANNED = "planned"
 # 整理规划输入的当前持久格式版本
 TRANSFER_PLANNING_INPUT_VERSION = 1
-# 包含最终分类快照的当前整理计划格式版本
-TRANSFER_PLAN_CHECKPOINT_VERSION = 2
+# 包含同存储原生改名覆盖策略的当前整理计划版本
+TRANSFER_PLAN_CHECKPOINT_VERSION = 3
+# 包含最终分类快照、仍沿用旧覆盖搬运策略的上一整理计划版本
+TRANSFER_PLAN_CHECKPOINT_CLASSIFICATION_VERSION = 2
 # 仍可读取的历史整理计划格式版本，不包含最终分类快照
 TRANSFER_PLAN_CHECKPOINT_LEGACY_VERSION = 1
 # 旧插件调用参数快照的当前格式版本
@@ -472,7 +474,7 @@ class TransferPlanCheckpoint:
     :param preview: 是否仅生成预览而不执行真实整理
     :param skip_reason: 未产生外部操作的明确原因；有步骤时可为 None
     :param rejection_error: 计划被业务规则拒绝的原因；未拒绝时为 None
-    :param schema_version: 持久快照结构版本；只接受当前支持版本
+    :param schema_version: 持久快照结构及执行策略版本；只接受当前支持版本
     """
 
     planning_input: TransferPlanningInput
@@ -507,6 +509,7 @@ class TransferPlanCheckpoint:
         """
         if self.schema_version not in {
             TRANSFER_PLAN_CHECKPOINT_LEGACY_VERSION,
+            TRANSFER_PLAN_CHECKPOINT_CLASSIFICATION_VERSION,
             TRANSFER_PLAN_CHECKPOINT_VERSION,
         }:
             raise ValueError(f"不支持的整理计划检查点版本: {self.schema_version}")
@@ -634,7 +637,10 @@ class TransferPlanCheckpoint:
         ):
             raise ValueError("整理计划检查点 provider_invocation 必须是 JSON 对象")
         schema_version = payload.get("schema_version", 0)
-        if schema_version == TRANSFER_PLAN_CHECKPOINT_VERSION:
+        if schema_version in {
+            TRANSFER_PLAN_CHECKPOINT_CLASSIFICATION_VERSION,
+            TRANSFER_PLAN_CHECKPOINT_VERSION,
+        }:
             classification_payload = payload.get("classification_snapshot")
             classification_snapshot = checkpoint_codec.read_classification_snapshot(
                 classification_payload,
@@ -729,7 +735,10 @@ class TransferPlanCheckpoint:
             "skip_reason": self.skip_reason,
             "rejection_error": self.rejection_error,
         }
-        if self.schema_version == TRANSFER_PLAN_CHECKPOINT_VERSION:
+        if self.schema_version in {
+            TRANSFER_PLAN_CHECKPOINT_CLASSIFICATION_VERSION,
+            TRANSFER_PLAN_CHECKPOINT_VERSION,
+        }:
             payload["classification_snapshot"] = checkpoint_codec.classification_snapshot_payload(
                 self.classification_snapshot
             )
