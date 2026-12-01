@@ -253,23 +253,31 @@ def test_intermediate_admission_modes_are_not_part_of_the_final_contract(mode):
                           revision=1, admission=mode)
 
 
-def test_rule_admission_does_not_offer_or_create_an_application(monkeypatch, policy):
+@pytest.mark.parametrize("mode", ["rules", "open"])
+def test_explicit_application_and_binding_take_precedence_over_admission(monkeypatch, policy, mode):
     """
-    规则审批时群外请求先止于准入，管理员已有批准仍可用。
+    手动申请和私聊绑定在规则或开放模式仍可用。
     """
     config = NotificationConf(id=policy.connection_id, name="corp", type="wechat", enabled=True,
-                              interaction_policy=policy.model_copy(update={"admission": "rules"}))
+                              interaction_policy=policy.model_copy(update={"admission": mode}))
     service = Mock()
     service.notification.return_value = config
     service.find.return_value = None
     service.context_scopes.return_value = frozenset()
+    service.request.return_value = Mock(status="pending")
+    service.bind.return_value = Mock(status="pending")
     chain = MessageChain()
     post = Mock()
     monkeypatch.setattr(chain, "post_message", post)
     monkeypatch.setattr("app.chain.message.get_channel_authorization", lambda: service)
     assert chain._handle_channel_authorization(NotificationChannel.Wechat, "corp", "alice", "Alice", "/apply", None)
-    service.request.assert_not_called()
-    assert "审批规则" in post.call_args.args[0].title
+    service.request.assert_called_once_with("微信", "corp", "alice", "Alice")
+    assert "新的渠道授权申请" in post.call_args.args[0].title
+    assert chain._handle_channel_authorization(
+        NotificationChannel.Wechat, "corp", "alice", "Alice", "绑定账号 fixture-code", None,
+        conversation_type="private",
+    )
+    service.bind.assert_called_once_with("微信", "corp", "alice", "Alice", "fixture-code")
     service.find.return_value = Mock(status="approved")
     assert not chain._handle_channel_authorization(
         NotificationChannel.Wechat, "corp", "alice", "Alice", "搜索 电影", None,
