@@ -1703,7 +1703,7 @@ class MoviePilotServerHelper:
         return cls._handle_response(await cls.async_workflow_fork(share_id))
 
     @classmethod
-    @_cached_server_result(region="workflow_share", maxsize=1, skip_empty=True)
+    @_cached_server_result(region="workflow_share", maxsize=32, ttl=60, skip_empty=True)
     def get_workflow_shares(
             cls,
             name: Optional[str] = None,
@@ -1719,7 +1719,7 @@ class MoviePilotServerHelper:
         return cls._handle_list_response(cls.workflow_shares(params))
 
     @classmethod
-    @_cached_server_result(region="workflow_share", maxsize=1, skip_empty=True)
+    @_cached_server_result(region="workflow_share", maxsize=32, ttl=60, skip_empty=True)
     async def async_get_workflow_shares(
             cls,
             name: Optional[str] = None,
