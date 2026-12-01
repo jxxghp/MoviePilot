@@ -12,7 +12,7 @@ from app.db.base import Base, get_id_column
 
 class SubscribeActivity(Base):
     """
-    以独立订阅标识保存活动，完成或删除活动订阅不级联丢失历史。
+    以独立订阅标识保存活动，由当前订阅或完成历史共同维持归属。
     """
 
     id = get_id_column()

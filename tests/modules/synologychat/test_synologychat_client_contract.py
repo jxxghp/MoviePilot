@@ -171,6 +171,7 @@ def test_user_id_conversion_protocols_remain_supported(incoming_parser, value, e
     assert result is not None
     assert result.userid == expected
     assert result.text == "hello"
+    assert result.conversation_type == "private"
 
 
 @pytest.mark.parametrize("value", [None, object(), "not-a-number", float("inf")])

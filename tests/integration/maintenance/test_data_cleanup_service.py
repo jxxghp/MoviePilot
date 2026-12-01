@@ -107,6 +107,12 @@ class FakeCleanupRepository:
         """
         return self._delete("subscribehistory")
 
+    def delete_subscribe_activity_orphans(self, db, limit: int) -> int:
+        """
+        模拟无归属订阅活动删除。
+        """
+        return self._delete("subscribeactivity_orphans")
+
     def delete_agent_chats(self, db, cutoff: str, limit: int) -> int:
         """
         模拟 Agent 会话删除。
@@ -189,6 +195,7 @@ def test_cleanup_service_owns_batching_report_and_progress() -> None:
         "transferhistory",
         "downloadfailure",
         "subscribehistory",
+        "subscribeactivity_orphans",
         "agentchat",
         "agentinvocation",
         "agenttaskrun",

@@ -1094,6 +1094,37 @@ class MusicBrainzModule(_ModuleBase):
             if (artist := self._artist_to_info(item, include_raw=True))
         ]
 
+    def search_music_artist_aliases(
+        self,
+        name: str,
+        media_source: Optional[MediaSource] = None,
+    ) -> list[MusicArtistInfo]:
+        """
+        按艺人规范名或别名查询 MusicBrainz 候选，供整理身份归一使用。
+
+        :param name: 原始艺人署名；为空时不查询
+        :param media_source: 请求来源；未指定或匹配本模块时执行查询
+        :return: 保留 MusicBrainz ID、规范名及候选别名的艺人列表
+        """
+        if not is_media_source_enabled(media_source, self._source):
+            return []
+        phrase = self._query_phrase(name)
+        if not phrase:
+            return []
+        payload = self._request_json(
+            "/artist",
+            params={
+                "query": f"artist:{phrase} OR alias:{phrase}",
+                "limit": 10,
+                "fmt": "json",
+            },
+        )
+        return [
+            artist
+            for item in (payload or {}).get("artists") or []
+            if (artist := self._artist_to_info(item, include_raw=True))
+        ]
+
     def _search_artists(self, meta: MetaMusic, limit: int) -> list[MusicInfo]:
         """
         按用户输入中的艺术家部分搜索音乐卡片候选。
@@ -2536,6 +2567,8 @@ class MusicBrainzModule(_ModuleBase):
         """
         按原生艺术家标识读取详情。
 
+        保留艺人关联，供整理时核验括号内署名是否为主艺人所属团体。
+
         :param media_source: 请求来源，必须为 MusicBrainz 才执行本模块查询
         :param media_id: MusicBrainz 艺术家标识
         :return: 艺术家模型；来源不符、标识缺失或请求失败时返回 None
@@ -2544,9 +2577,9 @@ class MusicBrainzModule(_ModuleBase):
             return None
         payload = self._request_json(
             f"/artist/{media_id}",
-            params={"inc": "url-rels+genres+tags+aliases", "fmt": "json"},
+            params={"inc": "url-rels+genres+tags+aliases+artist-rels", "fmt": "json"},
         )
-        return self._artist_to_info(payload) if payload else None
+        return self._artist_to_info(payload, include_raw=True) if payload else None
 
     def music_artist_albums(
             self,

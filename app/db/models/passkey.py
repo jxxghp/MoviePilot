@@ -70,6 +70,12 @@ class PassKey(Base):
     is_active: Mapped[Optional[bool]] = mapped_column(Boolean, default=True)
     # 传输方式 (usb, nfc, ble, internal)
     transports: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    # WebAuthn RP ID；历史网页凭据为 NULL，固定 RP 原生凭据保存其 RP ID。
+    rp_id: Mapped[Optional[str]] = mapped_column(String, nullable=True, index=True)
+    # 原生凭据的系统注册平台，仅用于管理展示，不限制可同步的跨平台凭据。
+    platform: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    # 当前实例用户的不透明随机 WebAuthn user handle，和官方 RP 的其它实例隔离。
+    user_handle: Mapped[Optional[str]] = mapped_column(String, nullable=True)
 
     @classmethod
     def get_by_user_id(
