@@ -2690,3 +2690,39 @@ def test_auto_download_keeps_origin_identity_when_tmdb_seasons_incompatible():
     assert kwargs["contexts"][0] is candidate
     assert kwargs["contexts"][0].media_info is douban_tv
     assert kwargs["contexts"][0].origin_media is None
+
+
+def test_music_subscription_keeps_owner_and_rechecks_before_writing(monkeypatch):
+    """
+    音乐订阅保留当前渠道归属，写入前撤权应回复原始会话。
+    """
+    from types import SimpleNamespace
+
+    from app.chain.music_interaction import subscribe
+
+    owner = SimpleNamespace(name="account", notification_identity="stable-owner")
+    service = MagicMock()
+    service.resolve_operation.side_effect = [owner, PermissionError("revoked")]
+    monkeypatch.setattr(subscribe, "get_channel_authorization", lambda: service)
+    host = MagicMock()
+    request = SimpleNamespace(action="MusicReSubscribe", original_chat_id="room", meta=None)
+    album = MusicInfo(title="album", media_source=MediaSource.MusicBrainz, media_id="album", music_type=MUSIC_ENTITY_ALBUM)
+
+    def stage(_self, **kwargs):
+        """
+        仿照订阅链在写入边界发起复核。
+        """
+        assert kwargs["owner_identity"] == "stable-owner"
+        try:
+            kwargs["_authorize"]()
+        except PermissionError as error:
+            raise subscribe.SubscriptionAuthorizationError(str(error)) from error
+
+    monkeypatch.setattr(subscribe.SubscribeChain, "add", stage)
+    subscribe.subscribe_media(host, request, album, NotificationChannel.Telegram, "bot", "42", "display")
+    assert host.post_message.call_args.args[0].title == "revoked"
+    assert host.post_message.call_args.args[0].original_chat_id == "room"
+    host.post_message.reset_mock()
+    service.resolve_operation.side_effect = PermissionError("missing subscribe permission")
+    subscribe.subscribe_media(host, request, album, NotificationChannel.Telegram, "bot", "42", "display")
+    assert host.post_message.call_args.args[0].title == "missing subscribe permission"
