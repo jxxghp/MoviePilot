@@ -356,6 +356,38 @@ class MusicBrainzChain(MusicMetadataSourceChain):
 
     source = MediaSource.MusicBrainz
 
+    def lookup_music_artist(self, media_id: str) -> Optional[MusicArtistInfo]:
+        """
+        按 MusicBrainz 艺人 UUID 获取规范主名称和别名。
+
+        :param media_id: MusicBrainz Artist UUID
+        :return: ID 精确匹配的艺人详情；请求失败或身份不符时返回 None
+        """
+        if not media_id:
+            return None
+        result = self.run_module(
+            "music_artist",
+            media_source=self.source,
+            media_id=media_id,
+        )
+        return self._music_artist(result, media_id=media_id)
+
+    def search_music_artist_aliases(self, name: str) -> list[MusicArtistInfo]:
+        """
+        按 MusicBrainz 规范名或别名查找整理使用的艺人候选。
+
+        :param name: 原始艺人署名
+        :return: 当前来源的艺人候选
+        """
+        if not name:
+            return []
+        result = self.run_module(
+            "search_music_artist_aliases",
+            name=name,
+            media_source=self.source,
+        )
+        return self._music_artists(result)
+
     def match_music_album(
             self,
             meta: MetaMusic,

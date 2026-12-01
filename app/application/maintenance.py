@@ -56,12 +56,14 @@ class CleanupPlan:
     :param retention_days: 当前清理项的保留天数
     :param cutoff: 按存储层格式生成的截止日期或时间字符串
     :param delete_batch: 接收当前数据库会话并删除一批记录，返回实际删除条数
+    :param retention_required: 是否因保留期非正数而跳过；无归属活动回收不依赖历史保留期
     """
 
     name: str
     retention_days: int
     cutoff: str
     delete_batch: Callable[[Any], int]
+    retention_required: bool = True
 
 
 class CleanupRepository(Protocol):
@@ -159,6 +161,16 @@ class CleanupRepository(Protocol):
         :param cutoff: 订阅完成时间截止点，使用存储层时间字符串格式
         :param limit: 本批最多删除的记录数
         :return: 本批暂存删除的记录数，0 表示没有满足条件的记录
+        """
+        ...
+
+    def delete_subscribe_activity_orphans(self, db: Any, limit: int) -> int:
+        """
+        有界回收已无订阅和完成历史归属的活动。
+
+        :param db: 调用方当前维护会话，本方法不提交事务
+        :param limit: 本批最多回收的活动行数
+        :return: 本批暂存删除的活动行数，0 表示没有无归属活动
         """
         ...
 
@@ -343,7 +355,7 @@ class DataCleanupService:
         """
         执行单表计划并把成功、跳过或失败状态写入总报告。
         """
-        if plan.retention_days <= 0:
+        if plan.retention_required and plan.retention_days <= 0:
             report["tables"][plan.name] = {
                 "deleted": 0,
                 "batches": 0,
@@ -503,6 +515,15 @@ class DataCleanupService:
                 lambda db: self._repository.delete_subscribe_history(
                     db, subscribe_history_cutoff, batch_size
                 ),
+            ),
+            CleanupPlan(
+                "subscribeactivity_orphans",
+                0,
+                "unowned",
+                lambda db: self._repository.delete_subscribe_activity_orphans(
+                    db, batch_size
+                ),
+                retention_required=False,
             ),
             CleanupPlan(
                 "agentchat",

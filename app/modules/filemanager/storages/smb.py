@@ -946,7 +946,7 @@ class SMB(StorageBase, metaclass=WeakSingleton):
                 raise ValueError("源文件路径不能为空")
             src_path = self._normalize_path(fileitem.path, writable=True)
             dst_path = self._normalize_path(path / new_name, writable=True)
-            if ntpath.splitdrive(src_path)[0].casefold() != ntpath.splitdrive(dst_path)[0].casefold():
+            if not self.supports_rename_move(Path(fileitem.path), path / new_name):
                 self._move_between_shares(fileitem, path, new_name, src_path, dst_path)
             else:
                 self._call_smb(smbclient.rename, src_path, dst_path)
@@ -955,6 +955,20 @@ class SMB(StorageBase, metaclass=WeakSingleton):
         except Exception as e:
             logger.error(f"【SMB】服务端移动失败，不进行本地中转: {e}")
             return False
+
+    def supports_rename_move(self, source_path: Path, target_path: Path) -> bool:
+        """
+        只有源和目标映射到同一 SMB 共享时才允许用服务端改名代替复制。
+
+        :param source_path: SMB 虚拟根中的源文件路径
+        :param target_path: SMB 虚拟根中的目标文件路径
+        :return: 两条路径映射到同一共享且共享名非空时为 True
+        """
+        source = self._normalize_path(source_path, writable=True)
+        target = self._normalize_path(target_path, writable=True)
+        source_share = ntpath.splitdrive(source)[0]
+        target_share = ntpath.splitdrive(target)[0]
+        return bool(source_share) and source_share.casefold() == target_share.casefold()
 
     def _move_between_shares(
             self, fileitem: _SchemaFileItem, path: Path, new_name: str, src_path: str, dst_path: str,
