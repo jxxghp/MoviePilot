@@ -308,6 +308,7 @@
     "未找到远端媒体文件": "Remote media file was not found",
     "媒体服务器剧集查询失败": "The media server failed to look up the episode",
     "未找到媒体服务器字幕": "Media server subtitle was not found",
+    "未找到章节缩略图": "Chapter thumbnail was not found",
     "媒体服务器浏览请求失败": "Media server browse request failed",
     "未找到媒体服务器条目详情": "Media server item details were not found",
     "媒体服务器季列表查询失败": "Failed to query media server seasons",

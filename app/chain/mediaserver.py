@@ -547,6 +547,29 @@ class MediaServerChain(ChainBase):
             ),
         )
 
+    def get_chapter_image_url(
+        self, server: str, item_id: Union[str, int], index: int, max_width: int = 320
+    ) -> Optional[str]:
+        """
+        获取媒体服务器章节缩略图的上游地址。
+
+        :param server: 媒体服务器配置名称
+        :param item_id: 媒体条目标识
+        :param index: 章节在媒体服务器中的图片索引
+        :param max_width: 请求的最大宽度像素
+        :return: 上游章节缩略图地址；不支持或未匹配时返回 None
+        """
+        return cast(
+            Optional[str],
+            self.run_module(
+                "mediaserver_chapter_image_url",
+                server=server,
+                item_id=str(item_id),
+                index=int(index),
+                max_width=max_width,
+            ),
+        )
+
     def prepare_playback_session(
         self,
         server: str,

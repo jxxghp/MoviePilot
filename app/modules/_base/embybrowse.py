@@ -331,6 +331,32 @@ def _image_url(
     return f"{base}?{urlencode(query)}" if query else base
 
 
+def emby_chapter_image_url(
+    cfg: EmbyBrowseConfig,
+    item_id: Optional[str],
+    index: int,
+    max_width: Optional[int] = 320,
+) -> Optional[str]:
+    """
+    构造 Emby 系章节缩略图的上游地址。
+
+    :param cfg: Emby 系协议配置
+    :param item_id: 媒体服务器条目标识
+    :param index: 章节在媒体服务器中的图片索引
+    :param max_width: 可选最大宽度像素，控制移动端流量
+    :return: 完整图片地址，缺少标识时返回 None
+    """
+    if not cfg.host or not item_id:
+        return None
+    query: dict[str, Any] = {}
+    if max_width:
+        query["maxWidth"] = max_width
+    if cfg.image_api_key and cfg.api_key:
+        query["api_key"] = cfg.api_key
+    base = f"{cfg.host}Items/{quote(str(item_id), safe='')}/Images/Chapter/{int(index)}"
+    return f"{base}?{urlencode(query)}" if query else base
+
+
 def _resolve_images(cfg: EmbyBrowseConfig, raw: Mapping[str, Any]) -> tuple[Optional[str], Optional[str], Optional[str]]:
     """
     为任意维度条目（电影/剧集/季/集/音乐）解析最合适的 poster、backdrop 与 thumb。
@@ -621,8 +647,15 @@ def _parse_chapters(raw: Any, duration_ms: Optional[int]) -> list[MediaServerCha
     if not isinstance(raw, list):
         return []
     return MediaServerChapter.from_entries(
-        [(chapter.get("StartPositionTicks"), chapter.get("Name"))
-         for chapter in raw if isinstance(chapter, Mapping)],
+        [
+            (
+                chapter.get("StartPositionTicks"),
+                chapter.get("Name"),
+                index if chapter.get("ImageTag") else None,
+            )
+            for index, chapter in enumerate(raw)
+            if isinstance(chapter, Mapping)
+        ],
         units_per_ms=_TICKS_PER_MS,
         duration_ms=duration_ms,
     )

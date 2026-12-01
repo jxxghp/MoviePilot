@@ -1192,3 +1192,39 @@ def test_plex_played_transport_failure_has_no_success_receipt(monkeypatch, raise
     http.get_res = Mock(side_effect=RuntimeError("synthetic failure")) if raises else Mock(return_value=None)
     monkeypatch.setattr(plexbrowse, "RequestUtils", Mock(return_value=http))
     assert plex_set_played("http://plex.test", "bound", "42", played=False) is False
+
+
+def test_chapters_keep_image_index_internal_only():
+    """
+    上游带章节图的章节保留图片索引，但索引不进入对外序列化结果。
+    """
+    from app.modules._base.embybrowse import _parse_chapters
+
+    chapters = _parse_chapters(
+        [
+            {"StartPositionTicks": 0, "Name": "片头", "ImageTag": "synthetic-tag"},
+            {"StartPositionTicks": 60_000_000, "Name": "正片"},
+        ],
+        duration_ms=3_600_000,
+    )
+
+    assert [chapter.image_index for chapter in chapters] == [0, None]
+    assert chapters[0].model_dump() == {"start_ms": 0, "title": "片头", "image_url": None}
+
+
+def test_chapter_image_url_requires_host_and_item(monkeypatch):
+    """
+    章节缩略图地址按条目与索引拼装，缺少配置或标识时返回 None。
+    """
+    from app.modules._base.embybrowse import EmbyBrowseConfig, emby_chapter_image_url
+
+    def cfg(host: str, api_key: str = "k") -> EmbyBrowseConfig:
+        return EmbyBrowseConfig(host=host, api_key=api_key, user_id="synthetic-user", server_type="emby")
+
+    assert emby_chapter_image_url(cfg(""), "42", 1) is None
+    assert emby_chapter_image_url(cfg("http://emby.test/"), "", 1) is None
+    url = emby_chapter_image_url(cfg("http://emby.test/"), "42", 1)
+    assert url is not None
+    assert "/Items/42/Images/Chapter/1" in url
+    assert "maxWidth=320" in url
+    assert "api_key=k" in url

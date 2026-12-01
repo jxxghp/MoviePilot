@@ -18,6 +18,7 @@ from app.modules._base.embybrowse import (
     EmbyBrowseConfig,
     emby_browse_items,
     emby_build_auth_headers,
+    emby_chapter_image_url,
     emby_filter_options,
     emby_item_detail,
     emby_prepare_playback_session,
@@ -845,6 +846,15 @@ class Emby:
         """
         cfg = self._browse_config(require_user=False)
         return emby_subtitle_url(cfg, item_id, subtitle_id) if cfg else None
+
+    def get_chapter_image_url(
+        self, item_id: str, index: int, max_width: Optional[int] = 320
+    ) -> Optional[str]:
+        """
+        解析 Emby 服务端章节缩略图的上游地址。
+        """
+        cfg = self._browse_config(require_user=False)
+        return emby_chapter_image_url(cfg, item_id, index, max_width=max_width) if cfg else None
 
     def prepare_playback_session(
         self,

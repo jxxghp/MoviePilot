@@ -752,6 +752,16 @@ def stream_info(
         # 条目级章节只属于默认版本，避免切换剪辑版本后使用错误的时间点。
         if not chapters and (not detail.media_sources or resolved_source_id == detail.media_sources[0].id):
             chapters = detail.chapters
+    for chapter in chapters:
+        if chapter.image_index is None or not server_name:
+            continue
+        chapter.image_url = str(
+            request.url_for("mediaserver_chapter_image").include_query_params(
+                itemid=item.item_id or itemid,
+                index=chapter.image_index,
+                server=server_name,
+            )
+        )
     play_session_id, server_type, sync_mode = _prepare_manifest_playback_session(
         server_name=server_name,
         item_id=item.item_id or itemid,
@@ -998,6 +1008,51 @@ def stream_item_content(
     if source_type == "file":
         return _file_stream_response(Path(source), range_header, head_only=head_only)
     return _remote_stream_response(str(source), range_header, configured_hosts, head_only=head_only)
+
+
+@router.get(
+    "/chapter-image",
+    summary="代理读取章节缩略图",
+    name="mediaserver_chapter_image",
+    response_class=StreamingResponse,
+    response_model=None,
+    responses={
+        404: {"model": _SchemaResponse[None], "description": "章节缩略图不存在"},
+    },
+)
+def stream_chapter_image(
+    itemid: str,
+    index: int,
+    request: Request,
+    userinfo: _SchemaTokenPayload = Depends(verify_resource_token),
+    server: Optional[str] = None,
+) -> StreamingResponse:
+    """
+    代理媒体服务器的章节缩略图，避免把上游凭据传给客户端。
+
+    图片由客户端图片加载器直接请求，因此复用资源 Cookie 鉴权，与 `/system/img` 保持一致。
+
+    :param itemid: 媒体服务器条目标识
+    :param index: 章节在媒体服务器中的图片索引
+    :param request: 当前请求
+    :param server: 可选媒体服务器配置名，精确绑定搜索结果来源
+    :param userinfo: 已验证的资源令牌
+    :return: 章节缩略图流式响应
+    :raises HTTPException: 章节缩略图不存在时返回 404
+    """
+    server_name, item, video_path = _resolve_stream_item(itemid, userinfo.sub, server=server)
+    upstream = (
+        MediaServerChain().get_chapter_image_url(
+            server=server_name, item_id=item.item_id or itemid, index=index
+        )
+        if server_name
+        else None
+    )
+    if not upstream:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到章节缩略图")
+    hosts = _configured_stream_hosts(video_path, include_media_servers=True)
+    validated = _validate_stream_url(upstream, configured_hosts=hosts)
+    return _remote_stream_response(validated, None, hosts)
 
 
 @router.get(
