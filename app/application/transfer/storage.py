@@ -5,7 +5,7 @@
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, Mapping, Optional
 
-from app.application.storage import StorageHelper, StorageModuleCallPolicy, StorageSnapshot
+from app.application.storage import StorageModuleCallPolicy, StorageSnapshot
 from app.runtime.invocation import ModuleProviderInvocation
 from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem, FileItemQueryResult
@@ -26,7 +26,7 @@ class TransferStorageCallPolicy:
         :param target: 冻结目标存储引用
         :param snapshot: 新任务持久身份表；旧任务省略时沿用兼容类型解析
         """
-        self._snapshot = snapshot or StorageSnapshot(StorageHelper.get_storagies())
+        self._snapshot = snapshot or StorageSnapshot.capture()
         self._source = StorageModuleCallPolicy(source, snapshot=self._snapshot)
         with self._source.reference_scope():
             self._target = StorageModuleCallPolicy(target, snapshot=self._snapshot)

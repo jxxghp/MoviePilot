@@ -19,7 +19,7 @@ from app.application.history.retry import (
     evaluate_history_gate,
     is_skip_action,
 )
-from app.application.storage import StorageHelper, StorageSnapshot
+from app.application.storage import StorageSnapshot
 from app.application.transfer.history import history_file_fingerprint
 from app.application.transfer.workflow import (
     TransferAdmission,
@@ -73,7 +73,7 @@ def _bind_transfer_request_storage(
     """
     if recovery:
         return None, fileitem, target_directory, target_storage, cleanup_dest_fileitem, selected_fileitems
-    snapshot = StorageSnapshot(StorageHelper.get_storagies())
+    snapshot = StorageSnapshot.capture()
     return (
         snapshot, snapshot.bind_fileitem(fileitem),
         snapshot.bind_directory(target_directory) if target_directory is not None else None,

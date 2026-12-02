@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.application.storage import StorageHelper
+from app.application.storage import StorageHelper, StorageModuleCallPolicy
 from app.chain.media import MediaChain
 from app.domain.context import Context, MediaInfo
 from app.schemas.file import FileItem
@@ -69,7 +69,8 @@ def _file(storage, path="/downloads/movie.mkv"):
                     extension=Path(path).suffix.lstrip("."), fileid="same-id")
 
 
-def test_scan_freezes_legacy_type_and_outputs_id_for_next_action(accounts, monkeypatch):
+@pytest.mark.parametrize("outer_plugin", [False, True])
+def test_scan_freezes_legacy_type_and_outputs_id_for_next_action(accounts, monkeypatch, outer_plugin):
     """
     查目录中改序后继续扫描原账号，后续动作的文件不再保留有歧义的类型。
     """
@@ -97,10 +98,13 @@ def test_scan_freezes_legacy_type_and_outputs_id_for_next_action(accounts, monke
     monkeypatch.setattr(scan_file, "get_chain_runtime_config_snapshot", lambda: SimpleNamespace(
         media_extensions=(".mkv",), subtitle_extensions=(), audio_extensions=()))
     params = {"storage": "smb", "directory": "/downloads"}
-    context = ScanFileAction("scan").execute(17, params, ActionContext())
+    with StorageModuleCallPolicy("smb").reference_scope():
+        if outer_plugin:
+            accounts.reverse()
+        context = ScanFileAction("scan").execute(17, params, ActionContext())
     assert context.fileitems[0].storage == "nas-primary"
     assert params == {"storage": "smb", "directory": "/downloads"}
-    assert StorageHelper().get_storage("smb").id == "nas-backup"
+    assert StorageHelper().get_storage("smb").id == ("nas-primary" if outer_plugin else "nas-backup")
 
 
 @pytest.mark.parametrize("action_type", ["transfer", "scrape"])

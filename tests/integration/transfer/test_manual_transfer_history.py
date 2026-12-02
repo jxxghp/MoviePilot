@@ -903,7 +903,7 @@ def test_instance_history_compatibility_reads_old_type_only_for_first_account(mo
     target = source.model_copy(update={"path": "/storage-instance-history/library/target.mkv"})
     storages = [StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")]
     snapshot = StorageSnapshot(storages)
-    monkeypatch.setattr("app.chain.transfer.records.StorageHelper.get_storagies", lambda: list(storages))
+    monkeypatch.setattr("app.application.storage.StorageHelper.get_storagies", lambda: list(storages))
     histories = [repository.replace(TransferHistoryWrite(
         src=source.path, src_storage="smb", dest=target.path, dest_storage="smb", mode="move", status=True,
     )), repository.replace(TransferHistoryWrite(src=source.path, src_storage="nas-home", status=False))]
@@ -953,7 +953,7 @@ def test_reorganize_binds_old_target_to_entry_account_without_rewriting_history(
     monkeypatch.setattr("app.chain.transfer.records.StorageChain", lambda: SimpleNamespace(
         get_file_item_strict=query, delete_media_file=lambda item: deleted.append(item) or True,
     ))
-    monkeypatch.setattr("app.chain.transfer.records.StorageHelper.get_storagies", lambda: [
+    monkeypatch.setattr("app.application.storage.StorageHelper.get_storagies", lambda: [
         StorageConf(id="nas-backup", type="smb"), StorageConf(id="nas-home", type="smb"),
     ])
     state, message = chain._delete_manual_transfer_history(

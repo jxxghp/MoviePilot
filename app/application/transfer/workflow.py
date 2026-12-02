@@ -21,7 +21,7 @@ from typing import (
     Tuple,
 )
 
-from app.application.storage import StorageHelper, StorageSnapshot
+from app.application.storage import StorageSnapshot
 from app.application.transfer.feedback import TransferFailureNotification
 from app.application.transfer.jobs import (
     DirectorySize,
@@ -103,7 +103,7 @@ def bind_transfer_storage_identity(task: TransferTask, snapshot: Optional[Storag
     :param snapshot: 工作流入口已固定的身份表；直接入队时读取一次
     """
     if task.needs_storage_identity:
-        task.bind_storage_identity(snapshot if snapshot is not None else StorageSnapshot(StorageHelper.get_storagies()))
+        task.bind_storage_identity(snapshot if snapshot is not None else StorageSnapshot.capture())
 
 
 class TransferQueueService:

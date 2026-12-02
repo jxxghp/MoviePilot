@@ -30,8 +30,9 @@ _INSTANCE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}\Z")
 _GENERATED_ID_PREFIX = "storage-"
 _T = TypeVar("_T")
 _P = ParamSpec("_P")
-# 只保留当前请求入口的类型到首实例映射；凭据始终从最新配置精确读取。
+# 请求上下文只持有身份及类型；凭据始终从最新配置精确读取。
 _storage_reference_overrides: ContextVar[Mapping[str, str]] = ContextVar("storage_reference_overrides", default={})
+_storage_snapshot_overrides: ContextVar[Optional["StorageSnapshot"]] = ContextVar("storage_snapshot_overrides", default=None)
 
 
 def _storage_record(value: Any) -> dict[str, Any]:
@@ -251,6 +252,36 @@ class StorageSnapshot:
                 self._ids.setdefault(item.type, item.id or item.type)
                 self._types.setdefault(item.type, item.type)
 
+    @classmethod
+    def capture(
+        cls, storages: Optional[Sequence[StorageConf]] = None, *, snapshot: Optional["StorageSnapshot"] = None,
+    ) -> "StorageSnapshot":
+        """
+        捕获当前请求身份，派生任务继承外层关系，显式持久快照具有最高优先级。
+
+        纯构造器仍只解释传入列表，供配置生命周期按最新顺序重建；本方法才读取请求上下文。
+        只合并独立字符串表，删除账号的身份和原类型保留，后续能力校验会拒绝已失效账号。
+
+        :param storages: 已读取的当前配置，避免同一入口重复取样；省略时只读取一次
+        :param snapshot: 已冻结任务的身份表；不修改该对象或重新推导其首项
+        :return: 无连接配置、名称或凭据的独立请求快照
+        """
+        captured = cls(storages if storages is not None else StorageHelper.get_storagies())
+        for inherited in (_storage_snapshot_overrides.get(), snapshot):
+            if inherited is not None:
+                captured._ids.update(inherited._ids)
+                captured._types.update(inherited._types)
+        for reference, instance_id in tuple(captured._ids.items()):
+            if reference != instance_id and captured._types[reference] != captured._types.get(instance_id):
+                del captured._ids[reference]
+                del captured._types[reference]
+        for reference, instance_id in tuple(captured._ids.items()):
+            if reference == instance_id:
+                kind = captured._types[reference]
+                captured._ids.setdefault(kind, reference)
+                captured._types.setdefault(kind, kind)
+        return captured
+
     @property
     def references(self) -> dict[str, str]:
         """
@@ -461,7 +492,7 @@ class StorageHelper:
 
         :return: 所有已配置 ID 及类型别名到稳定 ID 的映射；未知引用由调用方原样保留
         """
-        return {**StorageSnapshot(StorageHelper.get_storagies()).references, **_storage_reference_overrides.get()}
+        return StorageSnapshot.capture().references
 
     def is_same_storage(self, left: Optional[str], right: Optional[str]) -> bool:
         """
@@ -578,18 +609,16 @@ class StorageModuleCallPolicy:
         """
         storages = StorageHelper.get_storagies()
         inherited = _storage_reference_overrides.get()
-        self._references = StorageSnapshot(storages).references
-        self._references.update(inherited)
-        if snapshot is not None:
-            self._references.update(snapshot.references)
+        self._snapshot = StorageSnapshot.capture(storages, snapshot=snapshot)
+        self._references = self._snapshot.references
         reference = self._references.get(storage, storage)
         conf = next((item for item in storages if item.id == reference), None)
         self.storage = storage
         self.storage_id = (conf.id or reference) if conf else reference
         self.storage_type = (conf.type or storage) if conf else storage
-        if snapshot is not None and storage in snapshot.references:
-            self.storage_type = snapshot.get_type(storage)
-        self._configured = conf is not None or (snapshot is not None and storage in snapshot.references)
+        if storage in self._references:
+            self.storage_type = self._snapshot.get_type(storage)
+        self._configured = conf is not None or storage in self._references
         self.is_primary = conf is None or self._references.get(self.storage_type) == self.storage_id
         self._valid = conf is not None or (
             storage not in inherited and storage not in inherited.values() and not storage.startswith(_GENERATED_ID_PREFIX)
@@ -614,9 +643,11 @@ class StorageModuleCallPolicy:
         :yields: 只固定身份、仍读取最新凭据的请求局部作用域
         """
         token = _storage_reference_overrides.set(self._references)
+        snapshot_token = _storage_snapshot_overrides.set(self._snapshot)
         try:
             yield
         finally:
+            _storage_snapshot_overrides.reset(snapshot_token)
             _storage_reference_overrides.reset(token)
 
     def _supports_instances(self, provider: Any, *, allow_bound_instance: bool = True) -> bool:

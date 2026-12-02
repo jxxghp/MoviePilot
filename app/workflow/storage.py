@@ -6,7 +6,7 @@ from contextvars import ContextVar
 from functools import wraps
 from typing import Callable, TypeVar
 
-from app.application.storage import StorageHelper, StorageModuleCallPolicy, StorageSnapshot
+from app.application.storage import StorageModuleCallPolicy, StorageSnapshot
 from app.schemas.file import FileItem
 from app.schemas.workflow import ActionContext
 
@@ -20,7 +20,7 @@ def get_action_storage_snapshot() -> StorageSnapshot:
 
     :return: 不含凭据、不会随动作内配置改序改变的账号身份
     """
-    return _action_storage_snapshot.get() or StorageSnapshot(StorageHelper.get_storagies())
+    return _action_storage_snapshot.get() or StorageSnapshot.capture()
 
 
 def storage_action_invocation(

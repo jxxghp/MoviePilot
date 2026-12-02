@@ -651,7 +651,7 @@ class FileManagerModule(_ModuleBase):
         """
         if planning_input is not None:
             return fileitem, target_directory, target_storage, None
-        snapshot = StorageSnapshot(StorageHelper.get_storagies())
+        snapshot = StorageSnapshot.capture()
         return (snapshot.bind_fileitem(fileitem),
                 snapshot.bind_directory(target_directory) if target_directory is not None else None,
                 snapshot.get_id(target_storage) if target_storage else None, snapshot)

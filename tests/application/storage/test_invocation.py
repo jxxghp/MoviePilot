@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.application.storage import StorageHelper, StorageModuleCallPolicy, storage_module_invocation
+from app.application.storage import StorageHelper, StorageModuleCallPolicy, StorageSnapshot, storage_module_invocation
 from app.chain.transfer.facade import TransferChain
 from app.runtime.extensions.module.dispatcher import ModuleInvocationDispatcher
 from app.runtime.invocation import module_provider_call_policy, prepare_module_provider_call
@@ -358,7 +358,82 @@ async def test_async_reference_scopes_and_thread_handoff_keep_separate_primaries
         """
         with policy.reference_scope():
             await asyncio.sleep(0)
-            return await asyncio.to_thread(lambda: StorageHelper().get_storage("smb").id)
+            return await asyncio.to_thread(lambda: (
+                StorageHelper().get_storage("smb").id, StorageSnapshot.capture().get_id("smb"),
+                StorageSnapshot.capture().get_type("storage-b"),
+            ))
 
-    assert await asyncio.gather(read(first), read(second)) == ["storage-a", "storage-b"]
+    assert await asyncio.gather(read(first), read(second)) == [("storage-a", "storage-a", "smb"),
+                                                             ("storage-b", "storage-b", "smb")]
     assert StorageHelper().get_storage("smb").id == "storage-b"
+
+
+def test_capture_inherits_frozen_identity_but_pure_constructor_uses_given_order(storage_snapshot):
+    """
+    派生请求继承外层首项和类型，配置生命周期仍能按显式新列表构造独立快照。
+    """
+    storage_snapshot[0].config = {"password": "fixture-not-a-real-secret"}
+    outer = StorageModuleCallPolicy("smb")
+    with outer.reference_scope():
+        storage_snapshot.reverse()
+        storage_snapshot.append(StorageConf(id="cloud-new", type="alipan", config={"token": "fixture-token"}))
+        captured = StorageSnapshot.capture()
+        assert captured.get_id("smb") == "storage-a"
+        assert captured.get_aliases("storage-a") == ("storage-a", "smb")
+        assert captured.get_aliases("storage-b") == ("storage-b",)
+        assert captured.get_type("storage-b") == "smb"
+        assert captured.get_id("alipan") == "cloud-new"
+        assert StorageSnapshot(storage_snapshot).get_id("smb") == "storage-b"
+        assert StorageSnapshot.from_payload(captured.to_payload()).to_payload() == captured.to_payload()
+        assert "fixture" not in repr(captured.to_payload())
+        payload = captured.to_payload()
+        payload["references"]["smb"] = "storage-b"
+        payload["types"]["storage-a"] = "changed"
+        assert StorageSnapshot.capture().get_id("smb") == "storage-a"
+        assert StorageSnapshot.capture().get_type("storage-a") == "smb"
+    assert StorageSnapshot.capture().get_id("smb") == "storage-b"
+
+
+@pytest.mark.parametrize("storage", ["storage-a", "storage-b"])
+@pytest.mark.parametrize("replacement_type", [None, "alipan"])
+def test_capture_keeps_deleted_or_retyped_account_kind_and_never_retargets(storage_snapshot, storage, replacement_type):
+    """
+    原首项及第二账号删除或被非法换型后，派生快照仍保留原类型并在副作用前封口。
+    """
+    outer = StorageModuleCallPolicy("smb")
+    with outer.reference_scope():
+        index = next(index for index, conf in enumerate(storage_snapshot) if conf.id == storage)
+        if replacement_type is None:
+            storage_snapshot.pop(index)
+        else:
+            storage_snapshot[index] = StorageConf(id=storage, type=replacement_type)
+        storage_snapshot.append(StorageConf(id="cloud-new", type="alipan"))
+        captured = StorageSnapshot.capture()
+        assert captured.get_id(storage) == storage
+        assert captured.get_id("smb") == "storage-a"
+        assert captured.get_type(storage) == "smb"
+        assert captured.get_id("alipan") == "cloud-new"
+        assert StorageSnapshot.from_payload(captured.to_payload()).to_payload() == captured.to_payload()
+        nested = StorageModuleCallPolicy(storage)
+        assert nested.storage_id == storage and nested.storage_type == "smb"
+        assert not nested.is_valid
+        provider = Mock()
+        provider.supports_storage_instances = True
+        assert nested.prepare_call("delete_file", provider, (), {"fileitem": FileItem(storage=storage, path="/same.mkv")}) is None
+        provider.assert_not_called()
+
+
+def test_explicit_durable_identity_overrides_inherited_scope_and_restores_after_exit(storage_snapshot):
+    """
+    持久任务自身的冻结身份优先于外层请求，退出嵌套调用后恢复原关系。
+    """
+    durable = StorageSnapshot(list(reversed(storage_snapshot)))
+    with StorageModuleCallPolicy("smb").reference_scope():
+        assert StorageSnapshot.capture().get_id("smb") == "storage-a"
+        nested = StorageModuleCallPolicy("smb", snapshot=durable)
+        with nested.reference_scope():
+            assert nested.storage_id == "storage-b"
+            assert StorageSnapshot.capture().get_id("smb") == "storage-b"
+            assert StorageSnapshot.capture().get_aliases("storage-a") == ("storage-a",)
+        assert StorageSnapshot.capture().get_id("smb") == "storage-a"
+    assert durable.get_id("smb") == "storage-b"

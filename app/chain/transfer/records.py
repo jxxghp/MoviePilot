@@ -17,7 +17,7 @@ from app.application.history import (
     TransferHistorySnapshot,
 )
 from app.application.history.retry import clear_transfer_failures, resolve_history
-from app.application.storage import StorageHelper, StorageSnapshot
+from app.application.storage import StorageSnapshot
 from app.application.transfer.execution import (
     TransferExecutionRepository,
 )
@@ -551,7 +551,7 @@ class ManualHistoryMixin(_TransferOwnerBase):
         :return: 去重后的成功整理记录
         """
         histories: Dict[int, TransferHistorySnapshot] = {}
-        storage_snapshot = StorageSnapshot(StorageHelper.get_storagies())
+        storage_snapshot = StorageSnapshot.capture()
         for fileitem in fileitems or []:
             if not fileitem or not fileitem.path:
                 continue

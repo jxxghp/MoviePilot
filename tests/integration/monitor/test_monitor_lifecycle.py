@@ -5,13 +5,14 @@
 import asyncio
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-from app.application.storage import StorageHelper, normalize_storage_configurations
+from app.application.storage import StorageHelper, StorageModuleCallPolicy, normalize_storage_configurations
 from app.foundation.singleton import SingletonClass
 from app.monitor.monitor import Monitor
 from app.monitor.recovery import RecoveryExecutor, RecoveryState
@@ -72,8 +73,9 @@ def test_remote_monitor_missing_file_count_uses_initial_interval(monkeypatch):
 
 
 @pytest.mark.parametrize("same_account_nested", [False, True])
+@pytest.mark.parametrize("outer_plugin", [False, True])
 def test_monitor_startup_freezes_accounts_deduplicates_aliases_and_checks_nested_paths_per_account(
-    monkeypatch, same_account_nested,
+    monkeypatch, same_account_nested, outer_plugin,
 ):
     """
     启动中改序不改变已分配账号；仅同账号禁止媒体库嵌套，别名与 ID 合并同一监控。
@@ -106,7 +108,11 @@ def test_monitor_startup_freezes_accounts_deduplicates_aliases_and_checks_nested
     scheduler = MagicMock()
     scheduler.get_jobs.side_effect = lambda: scheduler.add_job.call_args_list
     monkeypatch.setattr("app.monitor.monitor.BackgroundScheduler", lambda **_kwargs: scheduler)
-    assert monitor._Monitor__initialize_monitors()
+    accounts.reverse()
+    old_request = StorageModuleCallPolicy("smb")
+    accounts.reverse()
+    with old_request.reference_scope() if outer_plugin else nullcontext():
+        assert monitor._Monitor__initialize_monitors()
     polling = [call for call in scheduler.add_job.call_args_list if call.args[0] == monitor.polling_observer]
     assert [call.kwargs["kwargs"]["storage"] for call in polling] == ([] if same_account_nested else [original.id, "nas-backup"])
     assert [call.kwargs["id"] for call in polling] == ([] if same_account_nested else [f"monitor_{original.id}", "monitor_nas-backup"])

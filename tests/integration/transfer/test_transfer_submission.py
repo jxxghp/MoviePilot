@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.endpoints import transfer
+from app.application.storage import StorageHelper, StorageModuleCallPolicy
 from app.application.transfer.execution import TransferExecutionState
 from app.application.transfer.workflow import TransferTask
 from app.chain.transfer.execution import _TransferManualReviewRequired
@@ -156,14 +157,15 @@ def test_background_submission_reports_queue_acceptance_without_execution(submis
     assert result["items"][0]["source"] == fileitem.path
 
 
-def test_workflow_keeps_entry_account_when_configuration_reorders_during_discovery(submission_chain, monkeypatch):
+@pytest.mark.parametrize("outer_plugin", [False, True])
+def test_workflow_keeps_entry_account_when_configuration_reorders_during_discovery(submission_chain, monkeypatch, outer_plugin):
     """
     扫描中改序时，新文件、目标目录及持久输入仍使用进入请求时的同一账号。
     """
     chain, original = submission_chain
     source = original.model_copy(update={"storage": "smb"})
     storages = [StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")]
-    monkeypatch.setattr("app.chain.transfer.workflow.StorageHelper.get_storagies", lambda: list(storages))
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: list(storages)))
     seen = []
     queued = []
 
@@ -178,10 +180,14 @@ def test_workflow_keeps_entry_account_when_configuration_reorders_during_discove
 
     monkeypatch.setattr(chain, "_TransferChain__get_trans_fileitems", discover)
     monkeypatch.setattr(chain, "put_to_queue", lambda task: queued.append(task) or True)
-    state, _ = chain.do_transfer(
-        fileitem=source, manual=True, background=True, target_storage="smb",
-        target_directory=TransferDirectoryConf(storage="smb", library_storage="smb"),
-    )
+    policy = StorageModuleCallPolicy("smb")
+    with policy.reference_scope():
+        if outer_plugin:
+            storages.reverse()
+        state, _ = chain.do_transfer(
+            fileitem=source, manual=True, background=True, target_storage="smb",
+            target_directory=TransferDirectoryConf(storage="smb", library_storage="smb"),
+        )
     assert state is True
     assert seen == ["nas-home"]
     assert len(queued) == 1

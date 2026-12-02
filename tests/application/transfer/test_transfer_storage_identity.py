@@ -7,7 +7,7 @@ from copy import deepcopy
 
 import pytest
 
-from app.application.storage import StorageSnapshot
+from app.application.storage import StorageHelper, StorageModuleCallPolicy, StorageSnapshot
 from app.application.transfer.models import TransferPlanCheckpoint, TransferPlanningInput, TransferTask
 from app.application.transfer.workflow import bind_transfer_storage_identity
 from app.schemas.file import FileItem
@@ -22,16 +22,16 @@ def _snapshot(*, reversed_order=False):
     return StorageSnapshot(list(reversed(storages)) if reversed_order else storages)
 
 
-def _task():
+def _task(storage="smb"):
     """
     构造尚未准入、带插件扩展及缺省字段的旧 ABI 工作项。
     """
     task = TransferTask(
-        fileitem=FileItem(storage="smb", path="/same.mkv"), target_storage="smb",
+        fileitem=FileItem(storage=storage, path="/same.mkv"), target_storage="smb",
         target_directory=TransferDirectoryConf(storage="smb", library_storage="smb"),
     )
     task.bind_planning_input(TransferPlanningInput(
-        source_fileitem={"storage": "smb", "path": "/same.mkv", "extra": {"keep": None}},
+        source_fileitem={"storage": storage, "path": "/same.mkv", "extra": {"keep": None}},
         target_storage="smb", target_directory={"library_storage": "smb", "plugin": [None]},
         options={"cleanup_dest_fileitem": {"storage": "smb", "path": "/old.mkv", "extra": False}},
     ))
@@ -81,7 +81,7 @@ def test_recovery_binding_does_not_touch_old_input_or_read_current_configuration
     before = task.planning_input.to_payload()
     fingerprint = task.planning_input.fingerprint
     config = []
-    monkeypatch.setattr("app.application.transfer.workflow.StorageHelper.get_storagies", lambda: config.append(True))
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: config.append(True)))
     bind_transfer_storage_identity(task)
     task.bind_storage_identity(_snapshot())
     assert task.planning_input.to_payload() == before
@@ -98,6 +98,27 @@ def test_second_account_does_not_receive_legacy_alias_after_direct_queue_binding
     bind_transfer_storage_identity(task, _snapshot())
     assert task.fileitem.storage == "nas-backup"
     assert task.storage_aliases == ("nas-backup",)
+
+
+@pytest.mark.parametrize("storage", ["smb", "nas-backup"])
+def test_derived_task_keeps_outer_plugin_identity_after_configuration_reorder(monkeypatch, storage):
+    """
+    旧插件派生新任务时，源、目标、目录、清理及持久类型表都沿用外层请求身份。
+    """
+    configurations = [StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")]
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: configurations))
+    task = _task(storage)
+    with StorageModuleCallPolicy("smb").reference_scope():
+        configurations.reverse()
+        bind_transfer_storage_identity(task)
+        assert task.fileitem.storage == ("nas-home" if storage == "smb" else storage)
+        assert task.target_storage == task.target_directory.library_storage == "nas-home"
+        assert task.planning_input.options["cleanup_dest_fileitem"]["storage"] == "nas-home"
+        assert task.storage_aliases == (("nas-home", "smb") if storage == "smb" else ("nas-backup",))
+        assert task.storage_snapshot.get_id("smb") == "nas-home"
+        assert task.planning_input.get_storage_type("nas-backup") == "smb"
+        assert task.planning_input.options["_storage_identity"] == task.storage_snapshot.to_payload()
+    assert StorageSnapshot.capture().get_id("smb") == "nas-backup"
 
 
 def test_new_durable_input_restores_identity_without_rebinding_or_changing_fingerprint():
