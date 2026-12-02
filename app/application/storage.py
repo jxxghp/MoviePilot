@@ -7,9 +7,11 @@
 import inspect
 import re
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from functools import partial, wraps
-from typing import Any, Callable, Mapping, Optional, ParamSpec, Sequence, TypeVar, cast
+from typing import Any, Callable, Iterator, Mapping, Optional, ParamSpec, Sequence, TypeVar, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from app.application.configuration import (
@@ -28,6 +30,8 @@ _INSTANCE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}\Z")
 _GENERATED_ID_PREFIX = "storage-"
 _T = TypeVar("_T")
 _P = ParamSpec("_P")
+# 只保留当前请求入口的类型到首实例映射；凭据始终从最新配置精确读取。
+_storage_reference_overrides: ContextVar[Mapping[str, str]] = ContextVar("storage_reference_overrides", default={})
 
 
 def _storage_record(value: Any) -> dict[str, Any]:
@@ -135,11 +139,13 @@ def _find_storage_record(
     records: list[dict[str, Any]], storage: str,
 ) -> Optional[dict[str, Any]]:
     """
-    优先精确匹配实例 ID；旧插件传入类型时始终返回列表中首个同类型配置。
+    优先匹配请求已固定的实例；无请求绑定时，旧类型仍返回当前列表首项。
     """
+    overrides = _storage_reference_overrides.get()
+    reference = overrides.get(storage, storage)
     return next(
-        (item for item in records if item["id"] == storage),
-        next((item for item in records if item.get("type") == storage), None),
+        (item for item in records if item["id"] == reference),
+        next((item for item in records if item.get("type") == storage), None) if storage not in overrides else None,
     )
 
 
@@ -360,12 +366,14 @@ class StorageHelper:
 
     def get_storage(self, storage: str) -> Optional[StorageConf]:
         """
-        精确读取实例；调用方仍传类型时返回该类型在配置顺序中的首项。
+        精确读取实例；类型在本次请求内固定首项，其他调用按当前配置顺序取首项。
         """
         storages = self.get_storagies()
+        overrides = _storage_reference_overrides.get()
+        reference = overrides.get(storage, storage)
         return next(
-            (item for item in storages if item.id == storage),
-            next((item for item in storages if item.type == storage), None),
+            (item for item in storages if item.id == reference),
+            next((item for item in storages if item.type == storage), None) if storage not in overrides else None,
         )
 
     def get_storage_id(self, storage: str) -> str:
@@ -373,7 +381,7 @@ class StorageHelper:
         返回已配置实例的稳定 ID；未登记的旧插件类型原样保留，交由提供方决定是否支持。
         """
         conf = self.get_storage(storage)
-        return (conf.id or storage) if conf is not None else storage
+        return (conf.id or storage) if conf is not None else _storage_reference_overrides.get().get(storage, storage)
 
     def get_storage_type(self, storage: str) -> str:
         """
@@ -389,7 +397,7 @@ class StorageHelper:
 
         :return: 所有已配置 ID 及类型别名到稳定 ID 的映射；未知引用由调用方原样保留
         """
-        return StorageSnapshot(StorageHelper.get_storagies()).references
+        return {**StorageSnapshot(StorageHelper.get_storagies()).references, **_storage_reference_overrides.get()}
 
     def is_same_storage(self, left: Optional[str], right: Optional[str]) -> bool:
         """
@@ -415,7 +423,7 @@ class StorageHelper:
             records = normalize_storage_configurations(current) or []
             record = _find_storage_record(records, storage)
             if record is None:
-                if storage.startswith(_GENERATED_ID_PREFIX):
+                if storage in _storage_reference_overrides.get() or storage.startswith(_GENERATED_ID_PREFIX):
                     raise ValueError("存储实例不存在")
                 record = {"type": storage, "config": conf}
                 records.append(record)
@@ -452,6 +460,8 @@ class StorageHelper:
             record = _find_storage_record(records, storage)
             if record is not None:
                 record["config"] = {}
+            elif storage in _storage_reference_overrides.get():
+                raise ValueError("存储实例不存在")
             return None, records
 
         get_configured_system_config().update_atomically(SystemConfigKey.Storages, mutate)
@@ -486,6 +496,9 @@ class StorageModuleCallPolicy:
     给旧插件提供首实例的类型视图，后续实例只交给明确支持实例的插件或绑定适配器。
 
     不增加插件方法参数，不修改宿主模块收到的稳定 ID，也不把第二账号静默回落到首项。
+
+    :ivar _references: 本次调用及外层请求继承的精确 ID 和首项别名；不持有配置或凭据
+    :ivar _configured: 入口是否存在宿主配置；已删除或换型的账号必须在插件副作用前拒绝
     """
 
     def __init__(self, storage: str, *, methods: Optional[Sequence[str]] = None) -> None:
@@ -496,16 +509,43 @@ class StorageModuleCallPolicy:
         :param methods: 本次模块方法集合；设置后不影响内部触发的其他模块能力
         """
         storages = StorageHelper.get_storagies()
-        conf = next((item for item in storages if item.id == storage), next(
-            (item for item in storages if item.type == storage), None,
-        ))
+        inherited = _storage_reference_overrides.get()
+        self._references = StorageSnapshot(storages).references
+        self._references.update(inherited)
+        reference = self._references.get(storage, storage)
+        conf = next((item for item in storages if item.id == reference), None)
         self.storage = storage
-        self.storage_id = (conf.id or storage) if conf else storage
+        self.storage_id = (conf.id or reference) if conf else reference
         self.storage_type = (conf.type or storage) if conf else storage
-        first = next((item for item in storages if item.type == self.storage_type), None)
-        self.is_primary = conf is None or first is conf
-        self._valid = conf is not None or not storage.startswith(_GENERATED_ID_PREFIX)
+        self._configured = conf is not None
+        self.is_primary = conf is None or self._references.get(self.storage_type) == self.storage_id
+        self._valid = conf is not None or (
+            storage not in inherited and storage not in inherited.values() and not storage.startswith(_GENERATED_ID_PREFIX)
+        )
         self._methods = frozenset(methods) if methods is not None else None
+
+    @property
+    def is_valid(self) -> bool:
+        """
+        返回请求身份是否仍可选择提供方，已删除的绑定账号不得触发旧插件选择事件。
+        """
+        return self._valid and (not self._configured or any(
+            item.id == self.storage_id and (item.type or item.id) == self.storage_type
+            for item in StorageHelper.get_storagies()
+        ))
+
+    @contextmanager
+    def reference_scope(self) -> Iterator[None]:
+        """
+        让旧插件的类型读写沿用请求入口账号，嵌套、异常及并发退出时恢复原上下文。
+
+        :yields: 只固定身份、仍读取最新凭据的请求局部作用域
+        """
+        token = _storage_reference_overrides.set(self._references)
+        try:
+            yield
+        finally:
+            _storage_reference_overrides.reset(token)
 
     def _supports_instances(self, provider: Any) -> bool:
         """
@@ -534,7 +574,7 @@ class StorageModuleCallPolicy:
         if self._methods is not None and method not in self._methods:
             return ModuleProviderInvocation(args, kwargs)
         aware = self._supports_instances(provider)
-        if not self._valid or (not self.is_primary and not aware):
+        if not self.is_valid or (not self.is_primary and not aware):
             return None
         reference = self.storage_id if aware else self.storage_type
         aliases = {self.storage, self.storage_id}
@@ -559,7 +599,7 @@ class StorageModuleCallPolicy:
         """
         包装插件事件选中的文件适配器；旧适配器不能接管第二实例。
         """
-        if operator is None or not self._valid or (not self.is_primary and not self._supports_instances(operator)):
+        if operator is None or not self.is_valid or (not self.is_primary and not self._supports_instances(operator)):
             return None
         return _StorageReferenceOperator(operator, self)
 
@@ -588,10 +628,11 @@ class _StorageReferenceOperator:
             """
             在副作用前校验提供方能力，并验证返回项属于同一存储实例。
             """
-            invocation = self._policy.prepare_call(name, value, args, kwargs)
-            if invocation is None:
-                raise StorageQueryError("存储插件不支持指定实例")
-            return invocation.map_result(value(*invocation.args, **invocation.kwargs))
+            with self._policy.reference_scope():
+                invocation = self._policy.prepare_call(name, value, args, kwargs)
+                if invocation is None:
+                    raise StorageQueryError("存储插件不支持指定实例")
+                return invocation.map_result(value(*invocation.args, **invocation.kwargs))
 
         return invoke
 
@@ -620,7 +661,7 @@ def storage_module_invocation(*methods: str) -> Callable[[Callable[_P, _T]], Cal
             if not isinstance(storage, str) or not storage:
                 return function(*args, **kwargs)
             policy = StorageModuleCallPolicy(storage, methods=methods)
-            with module_provider_call_policy(policy):
+            with policy.reference_scope(), module_provider_call_policy(policy):
                 if policy.storage_id == storage:
                     return function(*args, **kwargs)
                 # 宿主整个调用使用入口快照的 ID；旧插件仍由 policy 得到类型兼容视图。

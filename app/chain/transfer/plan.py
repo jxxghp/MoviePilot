@@ -207,15 +207,18 @@ class TransferPlanningOwner(_TransferOwnerBase):
         if not storage:
             return None
         policy = StorageModuleCallPolicy(storage)
+        if not policy.is_valid:
+            return None
         event_data = StorageOperSelectionEventData(
             storage=policy.storage_type if policy.is_primary else policy.storage_id,
             storage_id=policy.storage_id,
             storage_type=policy.storage_type,
         )
-        event = self.eventmanager.send_event(
-            ChainEventType.StorageOperSelection,
-            event_data,
-        )
+        with policy.reference_scope():
+            event = self.eventmanager.send_event(
+                ChainEventType.StorageOperSelection,
+                event_data,
+            )
         if event and event.event_data:
             resolved = event.event_data
             return policy.bind_operator(resolved.storage_oper)

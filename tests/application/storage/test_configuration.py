@@ -9,7 +9,12 @@ from threading import RLock
 import pytest
 
 from app.application import storage as storage_module
-from app.application.storage import StorageHelper, StorageSnapshot, normalize_storage_configurations
+from app.application.storage import (
+    StorageHelper,
+    StorageModuleCallPolicy,
+    StorageSnapshot,
+    normalize_storage_configurations,
+)
 from app.schemas.file import FileItem
 from app.schemas.system import StorageConf, TransferDirectoryConf
 from app.schemas.types import SystemConfigKey
@@ -184,6 +189,92 @@ def test_type_write_and_reset_only_change_first_instance(configuration):
     assert configuration.value[0]["config"] == {}
     assert configuration.value[0]["plugin"] == {"keep": None}
     assert configuration.value[1] == second
+
+
+def test_request_type_lookup_and_writes_stay_bound_after_reorder(configuration):
+    """
+    插件拿到旧类型后即使配置改序，读取、刷新及重置仍只命中请求入口账号。
+    """
+    configuration.value = normalize_storage_configurations(configuration.value)
+    helper = StorageHelper()
+    first, second, _ = helper.get_storagies()
+    policy = StorageModuleCallPolicy("smb")
+    configuration.value.reverse()
+    with policy.reference_scope():
+        assert helper.get_storage("smb").id == first.id
+        assert helper.get_storage_id("smb") == first.id
+        assert helper.get_storage_references()["smb"] == first.id
+        assert not helper.is_same_storage("smb", second.id)
+        helper.set_storage("smb", {"host": "refreshed-a"})
+        assert helper.get_storage(first.id).config == {"host": "refreshed-a"}
+        assert helper.get_storage(second.id).config == second.config
+        helper.reset_storage("smb")
+        assert helper.get_storage(first.id).config == {}
+        assert helper.get_storage(second.id).config == second.config
+        nested = StorageModuleCallPolicy("smb")
+        assert nested.storage_id == first.id
+        assert nested.is_primary is True
+    assert helper.get_storage("smb").id == second.id
+    assert helper.get_storage_references()["smb"] == second.id
+
+
+@pytest.mark.parametrize("reference", ["smb", "nas-home"])
+def test_deleted_bound_account_does_not_fall_back_or_create_pseudo_type(configuration, reference):
+    """
+    原首实例被删除后，类型及自定义 ID 均不能写到新首项或创建伪存储配置。
+    """
+    configuration.value = [dict(item, id=identifier) for item, identifier in zip(
+        configuration.value, ("nas-home", "nas-backup", "local"),
+    )]
+    helper = StorageHelper()
+    policy = StorageModuleCallPolicy("smb")
+    configuration.value = configuration.value[1:]
+    original = deepcopy(configuration.value)
+    writes = configuration.writes
+    with policy.reference_scope():
+        assert helper.get_storage(reference) is None
+        assert helper.get_storage_id(reference) == "nas-home"
+        assert StorageModuleCallPolicy(reference).is_valid is False
+        with pytest.raises(ValueError, match="存储实例不存在"):
+            helper.set_storage(reference, {"host": "must-not-write"})
+        with pytest.raises(ValueError, match="存储实例不存在"):
+            helper.reset_storage(reference)
+    assert configuration.value == original
+    assert configuration.writes == writes
+    assert helper.get_storage("smb").id == "nas-backup"
+
+
+def test_request_scopes_restore_nested_exceptions_and_parallel_writes(configuration):
+    """
+    两个请求分别固定其入口首项，嵌套异常及并行凭据更新不会交换账号。
+    """
+    configuration.value = normalize_storage_configurations(configuration.value)
+    helper = StorageHelper()
+    first, second, _ = helper.get_storagies()
+    first_policy = StorageModuleCallPolicy("smb")
+    configuration.value.reverse()
+    second_policy = StorageModuleCallPolicy("smb")
+    with first_policy.reference_scope():
+        assert helper.get_storage("smb").id == first.id
+        with pytest.raises(RuntimeError, match="scope-failure"):
+            with second_policy.reference_scope():
+                assert helper.get_storage("smb").id == second.id
+                raise RuntimeError("scope-failure")
+        assert helper.get_storage("smb").id == first.id
+    assert helper.get_storage("smb").id == second.id
+
+    def update(policy):
+        """
+        在各线程独立请求域中按旧类型写入本账号，并读回确认。
+        """
+        with policy.reference_scope():
+            helper.set_storage("smb", {"host": policy.storage_id})
+            return helper.get_storage("smb").id
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert list(executor.map(update, (first_policy, second_policy))) == [first.id, second.id]
+    assert helper.get_storage(first.id).config == {"host": first.id}
+    assert helper.get_storage(second.id).config == {"host": second.id}
 
 
 def test_instance_write_preserves_sibling_credentials(configuration):

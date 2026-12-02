@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.application.storage import StorageHelper, StorageModuleCallPolicy, storage_module_invocation
+from app.chain.transfer.facade import TransferChain
 from app.runtime.extensions.module.dispatcher import ModuleInvocationDispatcher
 from app.runtime.invocation import module_provider_call_policy, prepare_module_provider_call
 from app.schemas.exception import StorageQueryError
@@ -247,3 +248,117 @@ def test_type_alias_keyword_storage_is_bound_before_host_side_effect(storage_sna
 
     assert manage(storage="smb", action="reset") == {"success": True}
     assert observed == [("storage-a", "reset")]
+
+
+def test_legacy_plugin_helper_and_nested_dispatch_keep_entry_primary(storage_snapshot):
+    """
+    实际调度中的旧插件即使等待期间改序，辅助读配置和嵌套类型调用仍绑定原账号。
+    """
+    seen = []
+
+    def legacy(*, fileitem, recursion):
+        """
+        模拟旧插件以类型读取凭据，并在同一请求内再选择存储提供方。
+        """
+        del recursion
+        assert fileitem.storage == "smb"
+        storage_snapshot.reverse()
+        seen.append(StorageHelper().get_storage("smb").id)
+        seen.append(StorageModuleCallPolicy("smb").storage_id)
+        return [FileItem(storage="smb", path="/films/a.mkv")]
+
+    dispatcher, errors = _dispatcher("list_files", legacy, Mock())
+
+    @storage_module_invocation("list_files")
+    def call(fileitem):
+        """
+        通过链同款装饰器执行真实模块调度。
+        """
+        return dispatcher.dispatch("list_files", fileitem=fileitem, recursion=False)
+
+    result = call(FileItem(storage="storage-a", path="/films"))
+    assert seen == ["storage-a", "storage-a"]
+    assert result[0].storage == "storage-a"
+    assert StorageHelper().get_storage("smb").id == "storage-b"
+    errors.assert_not_called()
+
+
+def test_event_selection_and_returned_operator_keep_same_account_after_reorder(storage_snapshot):
+    """
+    事件监听器及其返回的旧适配器共享入口身份表，延迟执行也不读取新首项。
+    """
+    selected = []
+
+    def folder(*, path):
+        """
+        模拟旧适配器延迟以类型读取账号并返回缓存风格文件项。
+        """
+        selected.append(StorageHelper().get_storage("smb").id)
+        return FileItem(storage="smb", path=str(path))
+
+    def event(_kind, data):
+        """
+        在插件选择过程中改序，随后以旧类型读取配置。
+        """
+        assert data.storage == "smb"
+        storage_snapshot.reverse()
+        selected.append(StorageHelper().get_storage("smb").id)
+        data.storage_oper = SimpleNamespace(get_folder=folder)
+        return SimpleNamespace(event_data=data)
+
+    chain = SimpleNamespace(eventmanager=SimpleNamespace(send_event=event))
+    operator = TransferChain._TransferChain__select_storage_oper(chain, "storage-a")
+    assert operator.get_folder(path=Path("/films")).storage == "storage-a"
+    assert selected == ["storage-a", "storage-a"]
+    assert StorageHelper().get_storage("smb").id == "storage-b"
+
+
+def test_deleted_bound_account_does_not_broadcast_legacy_selection(storage_snapshot):
+    """
+    绑定账号被删除后，在监听器可能产生副作用之前拒绝重新选择旧类型适配器。
+    """
+    policy = StorageModuleCallPolicy("smb")
+    storage_snapshot.pop(0)
+    event = Mock(side_effect=AssertionError("deleted account must not reach plugin selection"))
+    with policy.reference_scope():
+        chain = SimpleNamespace(eventmanager=SimpleNamespace(send_event=event))
+        assert TransferChain._TransferChain__select_storage_oper(chain, "smb") is None
+    event.assert_not_called()
+
+
+@pytest.mark.parametrize("replacement_type", [None, "alipan"])
+def test_previously_returned_operator_rejects_deleted_or_retyped_account_before_call(storage_snapshot, replacement_type):
+    """
+    旧插件已返回的适配器也不能在账号删除或 ID 换型后继续产生副作用。
+    """
+    action = Mock(return_value=True)
+    policy = StorageModuleCallPolicy("storage-a")
+    operator = policy.bind_operator(SimpleNamespace(delete=action))
+    if replacement_type is None:
+        storage_snapshot.pop(0)
+    else:
+        storage_snapshot[0] = StorageConf(id="storage-a", type=replacement_type)
+    with pytest.raises(StorageQueryError, match="不支持指定实例"):
+        operator.delete(FileItem(storage="storage-a", path="/same.mkv"))
+    action.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_async_reference_scopes_and_thread_handoff_keep_separate_primaries(storage_snapshot):
+    """
+    两个协程及其线程化同步调用各自继承请求身份，返回后无上下文泄漏。
+    """
+    first = StorageModuleCallPolicy("smb")
+    storage_snapshot.reverse()
+    second = StorageModuleCallPolicy("smb")
+
+    async def read(policy):
+        """
+        主动交错并进入标准线程桥，核实上下文未被另一个请求覆盖。
+        """
+        with policy.reference_scope():
+            await asyncio.sleep(0)
+            return await asyncio.to_thread(lambda: StorageHelper().get_storage("smb").id)
+
+    assert await asyncio.gather(read(first), read(second)) == ["storage-a", "storage-b"]
+    assert StorageHelper().get_storage("smb").id == "storage-b"
