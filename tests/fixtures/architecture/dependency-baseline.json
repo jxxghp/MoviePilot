@@ -953,8 +953,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10733,
-  "edge_sha256": "01a7603ee5ccd0729cdec095887c2cafe45679be2e5422f7ab68530910cb0f07",
+  "edge_count": 10735,
+  "edge_sha256": "6fefadb895fdd65a8bc19703664beb4869694f56747b88cc1aff07615f5cdf05",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -10551,6 +10551,8 @@
     "app.sdk.plugin.base -> app.db.plugin",
     "app.sdk.plugin.base -> app.db.plugin.container",
     "app.sdk.plugin.base -> app.db.plugin.registry",
+    "app.sdk.plugin.base -> app.domain",
+    "app.sdk.plugin.base -> app.domain.plugin",
     "app.sdk.plugin.base -> app.runtime",
     "app.sdk.plugin.base -> app.runtime.events",
     "app.sdk.plugin.base -> app.schemas",
