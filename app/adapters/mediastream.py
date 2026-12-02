@@ -25,6 +25,9 @@ _STREAM_CHUNK_SIZE = 256 * 1024
 _AUDIO_STREAM_CHUNK_SIZE = 64 * 1024
 _STRM_MAX_BYTES = 16 * 1024
 _STREAM_MAX_REDIRECTS = 5
+# 跨源 302 重定向时允许保留的非敏感请求头，保证 302 网关签链 UA 与 CDN 取流 UA 一致
+_CROSS_ORIGIN_SAFE_HEADERS = frozenset({"user-agent"})
+_MAX_STREAM_USER_AGENT_LENGTH = 512
 _FILE_TICKET_PREFIX = "file."
 _FILE_TICKET_TTL_SECONDS = 6 * 60 * 60
 _VIDEO_EXTENSIONS = frozenset(
@@ -771,6 +774,66 @@ def _validate_range_syntax(range_header: Optional[str]) -> None:
         )
 
 
+def _sanitize_stream_user_agent(raw_value: Optional[str]) -> Optional[str]:
+    """
+    清理客户端传入的 User-Agent 请求头，移除控制字符并限制长度以防止请求头注入。
+
+    :param raw_value: 客户端原始 User-Agent 请求头值
+    :return: 可安全透传给上游媒体服务器和重定向目标的 User-Agent；为空时返回 None
+    """
+    if not raw_value:
+        return None
+    cleaned = "".join(ch for ch in str(raw_value) if 0x20 <= ord(ch) != 0x7F).strip()
+    if not cleaned:
+        return None
+    return cleaned[:_MAX_STREAM_USER_AGENT_LENGTH]
+
+
+def _merge_stream_user_agent(
+    extra_headers: Optional[dict[str, str]],
+    client_user_agent: Optional[str],
+) -> Optional[dict[str, str]]:
+    """
+    将清洗后的客户端 User-Agent 合并进上游流请求头。
+
+    若调用方或云存储适配器已显式提供 User-Agent，则优先保留既有值，避免覆盖特定存储的签链头。
+
+    :param extra_headers: 既有的上游请求头字典
+    :param client_user_agent: 当前播放器请求的 User-Agent 头
+    :return: 合并后的请求头字典；无任何可用头时返回 None
+    """
+    merged = {str(k): str(v) for k, v in (extra_headers or {}).items() if k and v}
+    if not any(key.casefold() == "user-agent" for key in merged):
+        sanitized_ua = _sanitize_stream_user_agent(client_user_agent)
+        if sanitized_ua:
+            merged["User-Agent"] = sanitized_ua
+    return merged or None
+
+
+def _build_upstream_hop_headers(
+    extra_headers: Optional[dict[str, str]],
+    *,
+    same_origin: bool,
+    range_header: Optional[str],
+) -> dict[str, str]:
+    """
+    构造单跳上游流请求的 HTTP 头，跨源重定向时仅保留非敏感白名单头。
+
+    :param extra_headers: 调用方提供的上游请求头
+    :param same_origin: 当前跳是否与初始上游地址同源
+    :param range_header: 可选客户端 Range 请求头
+    :return: 本跳发往上游的 HTTP 请求头字典
+    """
+    headers = {"Accept-Encoding": "identity"}
+    if extra_headers:
+        for header_name, header_value in extra_headers.items():
+            if header_name and header_value and (same_origin or header_name.casefold() in _CROSS_ORIGIN_SAFE_HEADERS):
+                headers[header_name] = header_value
+    if range_header:
+        headers["Range"] = range_header
+    return headers
+
+
 def _stream_origin(url: str) -> tuple[str, str, int]:
     """
     提取 HTTP(S) URL 的规范化源站三元组，用于控制跨源重定向时剥离上游会话头。
@@ -849,12 +912,13 @@ def _open_upstream_stream(
     """
     打开媒体服务器或 STRM 上游流，并逐跳验证重定向地址。
 
-    仅在与初始上游完全同源的请求上附带 `extra_headers`，跨源重定向到网盘 CDN 等外部目标时自动剥离。
+    仅在与初始上游完全同源的请求上附带完整 `extra_headers`；跨源重定向到网盘 CDN 等外部目标时自动剥离凭据与会话头，
+    仅保留白名单内的非敏感 `User-Agent`，确保 302 网关签链 UA 与最终 CDN 取流 UA 保持一致。
 
     :param url: 媒体服务器原始流或已解析的 STRM 地址
     :param range_header: 客户端 Range 请求头
     :param configured_hosts: 管理员明确配置的媒体服务器与存储主机名
-    :param extra_headers: 可选仅发往同源媒体服务器的会话关联请求头
+    :param extra_headers: 可选上游请求头（同源保留全部，跨源仅保留白名单非敏感头）
     :return: 上游响应、负责关闭响应的上下文和 HTTP 客户端
     :raises HTTPException: 上游不可用、目标不安全或重定向次数超限时
     """
@@ -865,11 +929,11 @@ def _open_upstream_stream(
     try:
         for _ in range(_STREAM_MAX_REDIRECTS + 1):
             _validate_stream_url(current_url, configured_hosts=configured_hosts)
-            headers = {"Accept-Encoding": "identity"}
-            if extra_headers and _stream_origin(current_url) == initial_origin:
-                headers.update(extra_headers)
-            if range_header:
-                headers["Range"] = range_header
+            headers = _build_upstream_hop_headers(
+                extra_headers,
+                same_origin=_stream_origin(current_url) == initial_origin,
+                range_header=range_header,
+            )
             response, context, active_client, insecure_client = _enter_upstream_hop(
                 current_url,
                 headers,
