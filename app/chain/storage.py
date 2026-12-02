@@ -207,6 +207,7 @@ class StorageChain(ChainBase):
                                last_snapshot_time=last_snapshot_time, max_depth=max_depth,
                                previous_snapshot=previous_snapshot))
 
+    @storage_module_invocation()
     def is_bluray_folder(self, fileitem: Optional[_SchemaFileItem]) -> bool:
         """
         检查是否蓝光目录
@@ -230,6 +231,7 @@ class StorageChain(ChainBase):
             for item in fileitems or []
         )
 
+    @storage_module_invocation()
     def delete_media_file(self, fileitem: _SchemaFileItem, delete_self: bool = True) -> bool:
         """
         删除媒体文件，以及不含媒体文件的目录

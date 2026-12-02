@@ -9,7 +9,7 @@ import re
 import socket
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -189,7 +189,7 @@ def _file_stream_ticket_media_type(item_id: str) -> str:
 
 
 def _create_storage_file_stream_ticket(
-    fileitem: _SchemaFileItem, user_id: int, media_type: str = "video"
+    fileitem: _SchemaFileItem, user_id: int, media_type: str = "video", *, storage_type: Optional[str] = None,
 ) -> str:
     """
     为远端存储（SMB / OpenList / 阿里云盘 / 115 等）媒体文件创建带用途和有效期的加密播放票据。
@@ -197,6 +197,7 @@ def _create_storage_file_stream_ticket(
     :param fileitem: 已通过管理权限与存储存在性校验的远端文件项
     :param user_id: 签发票据的当前用户主键
     :param media_type: 原生播放器使用的媒体类型（video / audio）
+    :param storage_type: 已配置实例的冻结提供方类型；旧的无配置插件票据可省略
     :return: URL 安全的 `file.` 票据标识
     :raises HTTPException: 路径无效或序列化超限时
     """
@@ -223,6 +224,7 @@ def _create_storage_file_stream_ticket(
             "media_type": media_type,
             "user_id": user_id,
             "fileitem": compact_item,
+            **({"storage_type": storage_type} if storage_type is not None else {}),
         },
         separators=(",", ":"),
     ).encode("utf-8")
@@ -231,11 +233,17 @@ def _create_storage_file_stream_ticket(
 
 
 def _resolve_storage_file_stream_ticket(
-    item_id: str, user_id: Optional[int]
+    item_id: str, user_id: Optional[int], *, validate_storage: Optional[Callable[[str, str], bool]] = None,
 ) -> Optional[tuple[_SchemaFileItem, str]]:
     """
     若票据属于远端存储文件票据（`purpose="storage-file"`），校验并还原 `(FileItem, media_type)`；
     若属于本地文件票据则返回 None，交由 `_resolve_file_stream_ticket` 处理。
+
+    :param item_id: 加密票据标识
+    :param user_id: 当前认证用户
+    :param validate_storage: 宿主账号与冻结类型的实时验证端口；纯解码调用可省略
+    :return: 已认证的文件与媒体类型，非远端票据返回 None
+    :raises HTTPException: 票据无效、过期或账号不再匹配时返回不存在
     """
     token = item_id.removeprefix(_FILE_TICKET_PREFIX)
     if not re.fullmatch(r"[A-Za-z0-9_-]{64,4096}", token):
@@ -250,7 +258,14 @@ def _resolve_storage_file_stream_ticket(
     if payload.get("purpose") != "storage-file":
         return None
     raw_item = payload.get("fileitem")
-    if not isinstance(raw_item, dict) or not raw_item.get("storage") or not raw_item.get("path"):
+    if (not isinstance(raw_item, dict) or not isinstance(raw_item.get("storage"), str)
+            or not raw_item["storage"] or not isinstance(raw_item.get("path"), str) or not raw_item["path"]):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到已入库媒体")
+    storage_type = payload.get("storage_type")
+    if storage_type is not None and (
+        not isinstance(storage_type, str) or not storage_type
+        or (validate_storage is not None and not validate_storage(raw_item["storage"], storage_type))
+    ):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到已入库媒体")
     media_type = "audio" if payload.get("media_type") == "audio" else "video"
     return _SchemaFileItem(**raw_item), media_type

@@ -413,6 +413,20 @@ class StorageSnapshot:
         }
         return directory.model_copy(update=updates) if updates else directory
 
+    @staticmethod
+    def _copy_payload(value: Any) -> Any:
+        """
+        复制普通或只读 JSON 容器，不调用历史冻结容器拒绝的写入和重建方法。
+
+        :param value: 原始快照值；非 JSON 扩展值沿用深复制行为
+        :return: 独立的可投影副本，不修改历史快照
+        """
+        if isinstance(value, dict):
+            return {key: StorageSnapshot._copy_payload(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [StorageSnapshot._copy_payload(item) for item in value]
+        return deepcopy(value)
+
     def bind_fileitem_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
         """
         固定尚未准入的原始文件快照，不补默认字段或丢失插件扩展。
@@ -420,7 +434,7 @@ class StorageSnapshot:
         :param payload: 新任务已有的文件 JSON 快照
         :return: 只替换存储引用、保留其余字段的深副本
         """
-        bound = deepcopy(payload)
+        bound: dict[str, Any] = self._copy_payload(payload)
         if isinstance(storage := bound.get("storage"), str):
             bound["storage"] = self.get_id(storage)
         if isinstance(children := bound.get("children"), list):
@@ -437,7 +451,7 @@ class StorageSnapshot:
         """
         if payload is None:
             return None
-        bound = deepcopy(payload)
+        bound: dict[str, Any] = self._copy_payload(payload)
         for key in ("storage", "library_storage"):
             if isinstance(storage := bound.get(key), str):
                 bound[key] = self.get_id(storage)
@@ -757,7 +771,7 @@ def storage_module_invocation(*methods: str) -> Callable[[Callable[_P, _T]], Cal
     """
     保留链方法签名与显式模块调用，在局部上下文内安装存储插件兼容策略。
 
-    :param methods: 被包装方法实际调度的模块能力；为空时只固定请求身份，不过滤模块提供方
+    :param methods: 被包装方法实际调度的模块能力；为空时也为无单个存储参数的组合请求固定身份
     :return: 保持原参数与返回类型的装饰器
     """
     def decorate(function: Callable[_P, _T]) -> Callable[_P, _T]:
@@ -775,7 +789,9 @@ def storage_module_invocation(*methods: str) -> Callable[[Callable[_P, _T]], Cal
             parameters = bound.arguments
             storage = parameters.get("storage") or getattr(parameters.get("fileitem"), "storage", None)
             if not isinstance(storage, str) or not storage:
-                return function(*args, **kwargs)
+                if methods:
+                    return function(*args, **kwargs)
+                storage = "local"
             policy = StorageModuleCallPolicy(storage, methods=methods)
             with policy.reference_scope(), module_provider_call_policy(policy):
                 if policy.storage_id == storage:
