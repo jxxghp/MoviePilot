@@ -145,7 +145,7 @@ def test_build_download_path_strips_remote_directory_segments(
     """
     本地下载路径应剥离远端文件名中的目录片段。
     """
-    storage = Rclone.__new__(Rclone)
+    storage = Rclone()
     fileitem = schemas.FileItem(path=f"/remote/{expected}", name=name)
 
     local_path = storage._build_download_path(fileitem, tmp_path)
@@ -161,7 +161,7 @@ def test_build_download_path_rejects_unsafe_filename(
     """
     本地下载路径应拒绝无法安全落盘的文件名。
     """
-    storage = Rclone.__new__(Rclone)
+    storage = Rclone()
     fileitem = schemas.FileItem(path="/remote/proof.txt", name=name)
 
     assert storage._build_download_path(fileitem, tmp_path) is None
@@ -257,7 +257,7 @@ def test_rclone_download_uses_sanitized_target_path(tmp_path: Path) -> None:
     """
     rclone 下载应把清洗后的本地路径传给 copyto。
     """
-    storage = Rclone.__new__(Rclone)
+    storage = Rclone()
     fileitem = schemas.FileItem(
         storage="rclone",
         type="file",

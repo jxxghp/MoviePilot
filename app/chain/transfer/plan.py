@@ -12,6 +12,7 @@ from app.application.classification.reference import (
     apply_persisted_classification_snapshot,
     effective_classification_snapshot,
 )
+from app.application.storage import StorageModuleCallPolicy
 from app.application.transfer.execution import (
     TransferExecutionConflictError,
     TransferExecutionOutcome,
@@ -201,16 +202,23 @@ class TransferPlanningOwner(_TransferOwnerBase):
 
     def _TransferChain__select_storage_oper(self, storage: Optional[str]) -> Any:
         """
-        按冻结存储标识请求插件存储适配器，未接管时返回空值。
+        按冻结引用请求插件适配器；旧插件只接管首实例，后续实例必须声明支持或明确绑定。
         """
-        event_data = StorageOperSelectionEventData(storage=storage)
+        if not storage:
+            return None
+        policy = StorageModuleCallPolicy(storage)
+        event_data = StorageOperSelectionEventData(
+            storage=policy.storage_type if policy.is_primary else policy.storage_id,
+            storage_id=policy.storage_id,
+            storage_type=policy.storage_type,
+        )
         event = self.eventmanager.send_event(
             ChainEventType.StorageOperSelection,
             event_data,
         )
         if event and event.event_data:
             resolved = event.event_data
-            return resolved.storage_oper
+            return policy.bind_operator(resolved.storage_oper)
         return None
 
     def _TransferChain__record_uncheckpointed_failure(

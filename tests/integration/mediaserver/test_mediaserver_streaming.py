@@ -912,6 +912,7 @@ def test_smb_open_file_stream_branches(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     import io
     import sys
+    import threading
     import types
 
     from app.modules.filemanager.storages.smb import SMB
@@ -919,13 +920,15 @@ def test_smb_open_file_stream_branches(monkeypatch: pytest.MonkeyPatch) -> None:
 
     storage = SMB.__new__(SMB)
     storage._connected = False  # noqa: SLF001
+    storage._connection_lock = threading.RLock()  # noqa: SLF001
     monkeypatch.setattr(storage, "_check_connection", lambda: None)
+    monkeypatch.setattr(storage, "_connection_options", lambda: {"connection_cache": {}})
     monkeypatch.setattr(storage, "_normalize_path", lambda p: f"\\\\nas\\share\\{p.lstrip('/')}")
 
     fake_stream = io.BytesIO(b"hello-smb")
     fake_smbclient = types.SimpleNamespace(
-        stat=lambda _p: SimpleNamespace(st_size=9),
-        open_file=lambda _p, mode="rb", share_access=None: (
+        stat=lambda _p, **_connection: SimpleNamespace(st_size=9),
+        open_file=lambda _p, mode="rb", share_access=None, **_connection: (
             fake_stream if mode == "rb" and share_access == "rwd" else None
         ),
     )
@@ -936,7 +939,10 @@ def test_smb_open_file_stream_branches(monkeypatch: pytest.MonkeyPatch) -> None:
     result = storage.open_file_stream(FileItem(storage="smb", type="file", path="/movies/a.mp4", name="a.mp4"))
     assert result == (fake_stream, 9)
 
-    def _boom(_p: str):
+    def _boom(_p: str, **_connection):
+        """
+        模拟携带实例连接参数的 SDK 查询失败。
+        """
         raise OSError("smb broken")
 
     monkeypatch.setitem(

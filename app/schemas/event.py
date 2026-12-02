@@ -1037,11 +1037,13 @@ class MediaRecognizeConvertEventData(RequiredMediaIdentityMixin, ChainEventData)
 
 class StorageOperSelectionEventData(ChainEventData):
     """
-    StorageOperSelect 事件的数据模型。
+    存储适配器选择事件，保留旧首实例类型视图并提供精确实例身份。
     """
 
     # 输入参数
-    storage: Optional[str] = Field(default=None, description="存储类型")
+    storage: Optional[str] = Field(default=None, description="兼容引用：首实例为旧类型，后续实例为精确 ID")
+    storage_id: Optional[str] = Field(default=None, description="请求实例的稳定 ID；旧事件可能省略")
+    storage_type: Optional[str] = Field(default=None, description="存储提供方类型；旧事件可能省略")
 
     # 输出参数
     storage_oper: Optional[Callable[..., Any]] = Field(default=None, description="存储操作对象")

@@ -4,10 +4,11 @@
 实例 ID 精确匹配，旧类型索引按配置顺序匹配首项；读取旧配置只补充视图，不写入数据库。
 """
 
+import inspect
 import re
 from collections import defaultdict
-from functools import partial
-from typing import Any, Callable, Optional, TypeVar
+from functools import partial, wraps
+from typing import Any, Callable, Mapping, Optional, ParamSpec, Sequence, TypeVar
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from app.application.configuration import (
@@ -15,6 +16,9 @@ from app.application.configuration import (
     SystemConfigWriteResult,
     get_configured_system_config,
 )
+from app.runtime.invocation import ModuleProviderInvocation, module_provider_call_policy
+from app.schemas.exception import StorageQueryError
+from app.schemas.file import FileItem, FileItemQueryResult
 from app.schemas.system import StorageConf
 from app.schemas.types import StorageSchema, SystemConfigKey
 
@@ -22,6 +26,7 @@ from app.schemas.types import StorageSchema, SystemConfigKey
 _INSTANCE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}\Z")
 _GENERATED_ID_PREFIX = "storage-"
 _T = TypeVar("_T")
+_P = ParamSpec("_P")
 
 
 def _storage_record(value: Any) -> dict[str, Any]:
@@ -318,3 +323,172 @@ class StorageHelper:
             return None, records
 
         get_configured_system_config().update_atomically(SystemConfigKey.Storages, mutate)
+
+
+def _storage_reference_view(value: Any, aliases: set[str], reference: str, *, strict: bool = False) -> Any:
+    """
+    只复制文件项和严格查询回执中的存储引用，不修改插件缓存、路径或普通业务字典。
+    """
+    if isinstance(value, FileItem):
+        if value.storage not in aliases:
+            if strict:
+                raise StorageQueryError("存储插件返回了不属于请求实例的文件项")
+            return value
+        return value.model_copy(update={
+            "storage": reference,
+            "children": _storage_reference_view(value.children, aliases, reference, strict=strict),
+        }, deep=True)
+    if isinstance(value, FileItemQueryResult):
+        return value.model_copy(update={
+            "item": _storage_reference_view(value.item, aliases, reference, strict=strict),
+        })
+    if isinstance(value, list):
+        return [_storage_reference_view(item, aliases, reference, strict=strict) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_storage_reference_view(item, aliases, reference, strict=strict) for item in value)
+    return value
+
+
+class StorageModuleCallPolicy:
+    """
+    给旧插件提供首实例的类型视图，后续实例只交给明确支持实例的插件或绑定适配器。
+
+    不增加插件方法参数，不修改宿主模块收到的稳定 ID，也不把第二账号静默回落到首项。
+    """
+
+    def __init__(self, storage: str, *, methods: Optional[Sequence[str]] = None) -> None:
+        """
+        从一次配置快照冻结本次插件调用的账号与首项判断。
+
+        :param storage: 调用方原始引用，允许稳定 ID 或旧类型别名
+        :param methods: 本次模块方法集合；设置后不影响内部触发的其他模块能力
+        """
+        storages = StorageHelper.get_storagies()
+        conf = next((item for item in storages if item.id == storage), next(
+            (item for item in storages if item.type == storage), None,
+        ))
+        self.storage = storage
+        self.storage_id = (conf.id or storage) if conf else storage
+        self.storage_type = (conf.type or storage) if conf else storage
+        first = next((item for item in storages if item.type == self.storage_type), None)
+        self.is_primary = conf is None or first is conf
+        self._valid = conf is not None or not storage.startswith(_GENERATED_ID_PREFIX)
+        self._methods = frozenset(methods) if methods is not None else None
+
+    def _supports_instances(self, provider: Any) -> bool:
+        """
+        只接受显式能力声明或已经绑定相同 ID 的适配器，不能把任意真值当成支持。
+        """
+        owner = getattr(provider, "__self__", None) or provider
+        return (
+            getattr(provider, "supports_storage_instances", False) is True
+            or getattr(owner, "supports_storage_instances", False) is True
+            or (self.storage_id != self.storage_type and getattr(owner, "storage", None) == self.storage_id)
+        )
+
+    def prepare_call(
+        self, method: str, provider: Callable[..., Any],
+        args: tuple[Any, ...], kwargs: Mapping[str, Any],
+    ) -> Optional[ModuleProviderInvocation]:
+        """
+        对旧插件仅开放首实例，参数与返回文件项都使用独立副本映射引用。
+
+        :param method: 即将调用的模块方法
+        :param provider: 实际插件方法；其所属对象可声明 supports_storage_instances=True
+        :param args: 原始位置参数
+        :param kwargs: 原始关键字参数
+        :return: 安全调用视图；未知实例或不支持后续账号的旧插件返回 None
+        """
+        if self._methods is not None and method not in self._methods:
+            return ModuleProviderInvocation(args, kwargs)
+        aware = self._supports_instances(provider)
+        if not self._valid or (not self.is_primary and not aware):
+            return None
+        reference = self.storage_id if aware else self.storage_type
+        aliases = {self.storage, self.storage_id}
+        call_kwargs = {
+            key: reference if key == "storage" else _storage_reference_view(value, aliases, reference)
+            for key, value in kwargs.items()
+        }
+
+        def project_result(value: Any) -> Any:
+            """
+            回传调用方原引用，并拒绝插件返回其他账号的文件项。
+            """
+            return _storage_reference_view(value, {reference, self.storage_id}, self.storage, strict=True)
+
+        return ModuleProviderInvocation(
+            tuple(_storage_reference_view(value, aliases, reference) for value in args),
+            call_kwargs,
+            project_result,
+        )
+
+    def bind_operator(self, operator: Any) -> Any:
+        """
+        包装插件事件选中的文件适配器；旧适配器不能接管第二实例。
+        """
+        if operator is None or not self._valid or (not self.is_primary and not self._supports_instances(operator)):
+            return None
+        return _StorageReferenceOperator(operator, self)
+
+
+class _StorageReferenceOperator:
+    """
+    保留插件适配器的属性与调用能力，在文件项边界提供请求实例的兼容视图。
+    """
+
+    def __init__(self, operator: Any, policy: StorageModuleCallPolicy) -> None:
+        """
+        保留插件拥有的适配器，不接管其生命周期或修改其缓存。
+        """
+        self._operator = operator
+        self._policy = policy
+
+    def __getattr__(self, name: str) -> Any:
+        """
+        代理实际能力，普通属性保持原样，方法只对本次文件项副本转换存储引用。
+        """
+        value = getattr(self._operator, name)
+        if not callable(value):
+            return value
+
+        def invoke(*args: Any, **kwargs: Any) -> Any:
+            """
+            在副作用前校验提供方能力，并验证返回项属于同一存储实例。
+            """
+            invocation = self._policy.prepare_call(name, value, args, kwargs)
+            if invocation is None:
+                raise StorageQueryError("存储插件不支持指定实例")
+            return invocation.map_result(value(*invocation.args, **invocation.kwargs))
+
+        return invoke
+
+
+def storage_module_invocation(*methods: str) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
+    """
+    保留链方法签名与显式模块调用，在局部上下文内安装存储插件兼容策略。
+
+    :param methods: 被包装方法实际调度的模块能力，不影响其内部其他模块请求
+    :return: 保持原参数与返回类型的装饰器
+    """
+    def decorate(function: Callable[_P, _T]) -> Callable[_P, _T]:
+        """
+        仅在声明时解析方法签名，避免每个文件操作重复反射。
+        """
+        signature = inspect.signature(function)
+
+        @wraps(function)
+        def invoke(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+            """
+            从公开参数提取引用，未知或空引用继续由原方法处理。
+            """
+            parameters = signature.bind(*args, **kwargs).arguments
+            storage = parameters.get("storage") or getattr(parameters.get("fileitem"), "storage", None)
+            if not isinstance(storage, str) or not storage:
+                return function(*args, **kwargs)
+            with module_provider_call_policy(StorageModuleCallPolicy(storage, methods=methods)):
+                return function(*args, **kwargs)
+
+        return invoke
+
+    return decorate

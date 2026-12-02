@@ -1,0 +1,192 @@
+"""
+验证插件调用的首实例兼容视图、账号边界及同步异步上下文隔离。
+"""
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from app.application.storage import StorageHelper, StorageModuleCallPolicy, storage_module_invocation
+from app.runtime.extensions.module.dispatcher import ModuleInvocationDispatcher
+from app.runtime.invocation import module_provider_call_policy, prepare_module_provider_call
+from app.schemas.exception import StorageQueryError
+from app.schemas.file import FileItem, FileItemQueryResult
+from app.schemas.system import StorageConf
+
+
+@pytest.fixture(autouse=True)
+def storage_snapshot(monkeypatch):
+    """
+    仅注入内存身份快照，测试不访问账号、配置数据库或插件网络。
+    """
+    configurations = [
+        StorageConf(id="storage-a", type="smb", name="家庭"),
+        StorageConf(id="storage-b", type="smb", name="备份"),
+        StorageConf(id="local", type="local", name="本地"),
+    ]
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: configurations))
+    return configurations
+
+
+def _dispatcher(method, plugin, host):
+    """
+    使用真实调度器连接独立插件和宿主替身，验证策略实际作用于调用顺序。
+    """
+    errors = Mock()
+    module = SimpleNamespace(get_priority=lambda: 10, get_name=lambda: "宿主", **{method: host})
+
+    async def run(function, *args, **kwargs):
+        """
+        在当前事件循环内执行同步替身，保留调度器的异步分支。
+        """
+        return function(*args, **kwargs)
+
+    dispatcher = ModuleInvocationDispatcher(
+        plugin_catalog=SimpleNamespace(get_plugin_modules=lambda: {("legacy", "旧插件"): {method: plugin}}),
+        module_catalog=SimpleNamespace(get_running_modules=lambda _method: [module]),
+        plugin_error_handler=errors, system_error_handler=errors, rate_limit_handler=errors,
+        async_function_runner=run,
+    )
+    return dispatcher, errors
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_first_instance_legacy_plugin_gets_type_and_caller_keeps_exact_identity(asynchronous):
+    """
+    首实例允许未修改的插件按类型处理，输入和缓存输出均不被原地改写。
+    """
+    source = FileItem(storage="storage-a", path="/films/", type="dir")
+    cached = FileItem(storage="smb", path="/films/", type="dir", children=[
+        FileItem(storage="smb", path="/films/a.mkv", type="file"),
+    ])
+    plugin = Mock(return_value=[cached])
+    host = Mock()
+    dispatcher, errors = _dispatcher("list_files", plugin, host)
+    with module_provider_call_policy(StorageModuleCallPolicy(source.storage, methods=["list_files"])):
+        result = (
+            await dispatcher.async_dispatch("list_files", fileitem=source, recursion=False)
+            if asynchronous else dispatcher.dispatch("list_files", fileitem=source, recursion=False)
+        )
+    assert plugin.call_args.kwargs["fileitem"].storage == "smb"
+    assert source.storage == "storage-a"
+    assert cached.storage == "smb"
+    assert result[0].storage == "storage-a"
+    assert result[0].children[0].storage == "storage-a"
+    assert cached.children[0].storage == "smb"
+    assert result[0] is not cached
+    errors.assert_not_called()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_secondary_instance_skips_legacy_plugin_before_destructive_call(asynchronous):
+    """
+    第二实例删除请求必须绕过不支持实例的插件，只有宿主收到精确 ID。
+    """
+    source = FileItem(storage="storage-b", path="/films/a.mkv", type="file")
+    plugin, host = Mock(return_value=True), Mock(return_value=True)
+    dispatcher, errors = _dispatcher("delete_file", plugin, host)
+    with module_provider_call_policy(StorageModuleCallPolicy(source.storage)):
+        result = (
+            await dispatcher.async_dispatch("delete_file", fileitem=source)
+            if asynchronous else dispatcher.dispatch("delete_file", fileitem=source)
+        )
+    assert result is True
+    plugin.assert_not_called()
+    assert host.call_args.kwargs["fileitem"].storage == "storage-b"
+    errors.assert_not_called()
+
+
+def test_aware_plugin_gets_exact_id_without_additional_parameters():
+    """
+    明确声明支持的插件接收稳定 ID，方法签名无须增加任何新参数。
+    """
+    plugin = Mock(return_value=FileItem(storage="storage-b", path="/films/", type="dir"))
+    plugin.supports_storage_instances = True
+    policy = StorageModuleCallPolicy("storage-b")
+    invocation = policy.prepare_call("get_folder", plugin, (), {"storage": "storage-b", "path": Path("/films")})
+    assert invocation is not None
+    assert invocation.kwargs == {"storage": "storage-b", "path": Path("/films")}
+    assert invocation.map_result(plugin(**invocation.kwargs)).storage == "storage-b"
+
+
+def test_secondary_instance_rejects_aware_plugin_returning_first_account():
+    """
+    能力声明不免除结果校验，后续账号收到类型别名或其他账号文件项时拒绝回传。
+    """
+    plugin = Mock()
+    plugin.supports_storage_instances = True
+    invocation = StorageModuleCallPolicy("storage-b").prepare_call("list_files", plugin, (), {})
+    assert invocation is not None
+    for wrong_reference in ("smb", "storage-a", "another-provider"):
+        with pytest.raises(StorageQueryError, match="不属于请求实例"):
+            invocation.map_result(FileItemQueryResult(item=FileItem(storage=wrong_reference, path="/a")))
+        with pytest.raises(StorageQueryError, match="不属于请求实例"):
+            invocation.map_result(FileItem(storage="storage-b", path="/", type="dir", children=[
+                FileItem(storage=wrong_reference, path="/a"),
+            ]))
+
+
+def test_event_operator_preserves_first_legacy_view_and_rejects_secondary():
+    """
+    事件选出的旧适配器仅代理首账号，保持属性和插件拥有的结果对象不变。
+    """
+    cached = FileItem(storage="smb", path="/films/", type="dir")
+    operator = SimpleNamespace(get_folder=Mock(return_value=cached), transtype={"copy": "复制"})
+    first = StorageModuleCallPolicy("storage-a").bind_operator(operator)
+    assert first.transtype == {"copy": "复制"}
+    assert first.get_folder(path=Path("/films")).storage == "storage-a"
+    assert cached.storage == "smb"
+    assert StorageModuleCallPolicy("storage-b").bind_operator(operator) is None
+    operator.storage = "storage-b"
+    assert StorageModuleCallPolicy("storage-b").bind_operator(operator) is not None
+
+
+def test_decorator_scopes_only_declared_methods_and_restores_context_after_exception():
+    """
+    保留链公开签名，只适配声明方法；嵌套调用和异常结束后恢复外层上下文。
+    """
+    plugin = Mock()
+
+    @storage_module_invocation("get_folder")
+    def call(storage: str, path: Path):
+        """
+        复现链在同一方法中触发存储和其他模块能力的场景。
+        """
+        selected = prepare_module_provider_call("get_folder", plugin, (), {"storage": storage, "path": path})
+        assert selected is None
+        unrelated = prepare_module_provider_call("download", plugin, (), {"storage": storage})
+        assert unrelated.kwargs["storage"] == storage
+        raise RuntimeError("fixture failure")
+
+    with module_provider_call_policy(StorageModuleCallPolicy("storage-a")):
+        with pytest.raises(RuntimeError, match="fixture failure"):
+            call("storage-b", Path("/films"))
+        outer = prepare_module_provider_call("get_folder", plugin, (), {"storage": "storage-a"})
+        assert outer.kwargs["storage"] == "smb"
+    assert prepare_module_provider_call("get_folder", plugin, (), {"storage": "storage-a"}).kwargs["storage"] == "storage-a"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_contexts_do_not_exchange_account_identity():
+    """
+    并发协程分别保留自己的实例策略，退出后不污染调用方上下文。
+    """
+    plugin = Mock()
+
+    async def prepare(reference):
+        """
+        主动让出事件循环后再次读取当前协程的策略。
+        """
+        with module_provider_call_policy(StorageModuleCallPolicy(reference)):
+            await asyncio.sleep(0)
+            return prepare_module_provider_call("delete_file", plugin, (), {"storage": reference})
+
+    first, second = await asyncio.gather(prepare("storage-a"), prepare("storage-b"))
+    assert first.kwargs["storage"] == "smb"
+    assert second is None
+    assert prepare_module_provider_call("delete_file", plugin, (), {"storage": "storage-b"}) is not None

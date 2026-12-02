@@ -561,20 +561,17 @@
           "from:smbclient.ClientConfig as ClientConfig",
           "from:smbclient.delete_session as delete_session",
           "from:smbclient.register_session as register_session",
-          "from:smbclient.reset_connection_cache as reset_connection_cache",
           "import:smbclient as smbclient"
         ],
-        "fingerprint": "9b4df1be8c63c2c8ece658f5c5ebe65f3f7e28fc1c1e926abd790cb81ea95d42",
+        "fingerprint": "f23c19df77c5107e5cff06837e7fb0f5995eb6d6f80ceb6fd37f64b18efbbf53",
         "kind": "network_sdk",
         "source": "app.modules.filemanager.storages.smb",
         "target": "smbclient",
         "uses": [
-          "SMB.__del__|call:reset_connection_cache",
           "SMB._check_connection|call:delete_session",
           "SMB._init_connection|call:ClientConfig",
           "SMB._init_connection|call:register_session",
-          "SMB._test_connection|call:listdir",
-          "SMB.init_storage|call:reset_connection_cache"
+          "SMB._test_connection|call:listdir"
         ]
       },
       {
@@ -953,8 +950,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10738,
-  "edge_sha256": "b099976e184854d1dde143dc96e73e999c6333fa23a763dade995a522b53c8ba",
+  "edge_count": 10746,
+  "edge_sha256": "be205de2453a595d00c64d52d2cfa9b35c6c4e6bc8b00aaed78a6ef29bd4bda7",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4557,7 +4554,11 @@
     "app.application.site.throttle -> app.schemas.exception",
     "app.application.storage -> app.application",
     "app.application.storage -> app.application.configuration",
+    "app.application.storage -> app.runtime",
+    "app.application.storage -> app.runtime.invocation",
     "app.application.storage -> app.schemas",
+    "app.application.storage -> app.schemas.exception",
+    "app.application.storage -> app.schemas.file",
     "app.application.storage -> app.schemas.system",
     "app.application.storage -> app.schemas.types",
     "app.application.subscription.activity -> app.application",
@@ -5896,6 +5897,7 @@
     "app.chain.site -> app.schemas.types",
     "app.chain.storage -> app.application",
     "app.chain.storage -> app.application.directory",
+    "app.chain.storage -> app.application.storage",
     "app.chain.storage -> app.chain",
     "app.chain.storage -> app.chain.base",
     "app.chain.storage -> app.runtime",
@@ -6508,6 +6510,7 @@
     "app.chain.transfer.plan -> app.application.audio",
     "app.chain.transfer.plan -> app.application.classification",
     "app.chain.transfer.plan -> app.application.classification.reference",
+    "app.chain.transfer.plan -> app.application.storage",
     "app.chain.transfer.plan -> app.application.transfer",
     "app.chain.transfer.plan -> app.application.transfer.execution",
     "app.chain.transfer.plan -> app.application.transfer.workflow",
@@ -8090,6 +8093,7 @@
     "app.modules.filemanager.module -> app.application.directory",
     "app.modules.filemanager.module -> app.application.messaging",
     "app.modules.filemanager.module -> app.application.messaging.message",
+    "app.modules.filemanager.module -> app.application.storage",
     "app.modules.filemanager.module -> app.application.transfer",
     "app.modules.filemanager.module -> app.application.transfer.execution",
     "app.modules.filemanager.module -> app.application.transfer.workflow",
@@ -9931,6 +9935,7 @@
     "app.runtime.extensions.module.dispatcher -> app.runtime.extensions",
     "app.runtime.extensions.module.dispatcher -> app.runtime.extensions.module",
     "app.runtime.extensions.module.dispatcher -> app.runtime.extensions.module.contracts",
+    "app.runtime.extensions.module.dispatcher -> app.runtime.invocation",
     "app.runtime.extensions.module.dispatcher -> app.runtime.log",
     "app.runtime.extensions.module.dispatcher -> app.runtime.observability",
     "app.runtime.extensions.module.dispatcher -> app.schemas",
@@ -11695,7 +11700,7 @@
     "app.workflow.actions.transfer_file -> app.workflow",
     "app.workflow.actions.transfer_file -> app.workflow.actions"
   ],
-  "module_count": 1209,
+  "module_count": 1210,
   "modules": [
     "app",
     "app.adapters",
@@ -12728,6 +12733,7 @@
     "app.runtime.extensions.service",
     "app.runtime.gc",
     "app.runtime.health",
+    "app.runtime.invocation",
     "app.runtime.localization",
     "app.runtime.locks",
     "app.runtime.log",

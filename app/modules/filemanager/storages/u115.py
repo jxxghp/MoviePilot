@@ -14,7 +14,7 @@ from cryptography.hazmat.primitives import hashes
 
 from app.adapters.network.http import HttpRequestError, RequestUtils
 from app.foundation import size as size_tools
-from app.foundation.singleton import WeakSingleton
+from app.foundation.singleton import Singleton
 from app.modules.filemanager.storages import StorageBase, transfer_process
 from app.runtime.log import logger
 from app.runtime.rate import QpsRateLimiter, RateStats
@@ -24,9 +24,6 @@ from app.schemas.exception import StorageOperationUncertainError, StorageQueryEr
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.file import StorageUsage as _SchemaStorageUsage
 from app.schemas.types import StorageSchema
-
-lock = Lock()
-
 
 # 上传分片目标的最低字节数为 1 MiB；实际大小还需向上匹配预设档位。
 MIN_U115_UPLOAD_PART_SIZE = 1 * 1024 * 1024
@@ -56,7 +53,7 @@ class NoCheckInException(Exception):
     pass
 
 
-class U115Pan(StorageBase, metaclass=WeakSingleton):
+class U115Pan(StorageBase, metaclass=Singleton):
     """
     管理 115 开放接口授权、文件操作和 OSS 分片上传。
 
@@ -76,13 +73,16 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
     # 风控触发后休眠时间（秒）
     limit_sleep_seconds = 3600
 
-    def __init__(self) -> None:
+    def __init__(self, storage_id: Optional[str] = None) -> None:
         """
-        初始化复用会话、内存授权状态和共享限流统计。
+        初始化当前实例的会话、授权状态和限流统计。
 
         下载地址接口限速为每秒 1 次，其他文件接口为每秒 3 次；授权接口直接使用会话。
+
+        :param storage_id: 独立存储实例 ID；省略时兼容首个 115 配置
         """
-        super().__init__()
+        super().__init__(storage_id)
+        self._token_lock = Lock()
         self._auth_state: dict[str, Union[str, int, None]] = {}
         self._request_utils = RequestUtils(
             use_session=True,
@@ -143,7 +143,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
 
         :return: 访问令牌；缺少刷新令牌、刷新失败或没有访问令牌时返回 None
         """
-        with lock:
+        with self._token_lock:
             tokens = self.get_conf()
             refresh_token = tokens.get("refresh_token")
             if not refresh_token:
@@ -559,9 +559,11 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
 
     def init_storage(self) -> None:
         """
-        保留存储初始化入口；本后端无需额外初始化。
+        清除本实例的临时授权状态与容量缓存，不影响其他账号。
         """
-        pass
+        self._auth_state.clear()
+        self._usage_cache = None
+        self._usage_cache_until = 0.0
 
     def list(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
         """
@@ -622,7 +624,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
                 full_path = parent_path / item_name
                 items.append(
                     _SchemaFileItem(
-                        storage=self.schema.value,
+                        storage=self.storage,
                         fileid=str(item["fid"]),
                         parent_fileid=cid,
                         name=item["fn"],
@@ -671,7 +673,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             logger.warn(f"【115】创建目录失败: {resp.get('error')}")
             return None
         return _SchemaFileItem(
-            storage=self.schema.value,
+            storage=self.storage,
             fileid=str(resp["data"]["file_id"]),
             path=new_path.as_posix() + "/",
             name=name,
@@ -791,7 +793,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
                 )
                 if isinstance(info_resp, dict) and info_resp:
                     return _SchemaFileItem(
-                        storage=self.schema.value,
+                        storage=self.storage,
                         fileid=str(info_resp["file_id"]),
                         path=target_path.as_posix()
                         + ("/" if info_resp["file_category"] == "0" else ""),
@@ -1039,7 +1041,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             if data.get("sha1") and str(data["sha1"]).casefold() != file_sha1.casefold():
                 raise ValueError("目标文件 SHA1 不一致")
             return _SchemaFileItem(
-                storage=self.schema.value, fileid=str(data["file_id"]),
+                storage=self.storage, fileid=str(data["file_id"]),
                 path=target_path.as_posix(), type="file", name=target_path.name,
                 basename=target_path.stem, extension=target_path.suffix[1:] or None,
                 size=file_size, pickcode=data.get("pick_code"), modify_time=data.get("utime"),
@@ -1062,7 +1064,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         :return: 不带远端文件标识的目标文件项
         """
         return _SchemaFileItem(
-            storage=self.schema.value,
+            storage=self.storage,
             path=target_path.as_posix(),
             type="file",
             name=target_path.name,
@@ -1239,7 +1241,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             # 115 对记录不存在和路径不存在返回不同业务码，两者都可确认目标不存在
             return None
         return _SchemaFileItem(
-            storage=self.schema.value,
+            storage=self.storage,
             fileid=str(data["file_id"]),
             path=path.as_posix() + ("/" if data["file_category"] == "0" else ""),
             type="file" if data["file_category"] == "1" else "dir",
@@ -1311,7 +1313,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         folder = self.get_item(path)
         if folder:
             return folder
-        fileitem = _SchemaFileItem(storage=self.schema.value, path="/")
+        fileitem = _SchemaFileItem(storage=self.storage, path="/")
         for part in path.parts[1:]:
             dir_file = __find_dir(fileitem, part)
             if dir_file:

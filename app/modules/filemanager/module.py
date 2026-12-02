@@ -9,6 +9,7 @@ from app.adapters.system.fsproxy import fsproxy
 from app.adapters.system.host import SystemUtils
 from app.application.directory import DirectoryHelper
 from app.application.messaging.message import MessageHelper
+from app.application.storage import StorageHelper
 from app.application.transfer.execution import TransferPlanningRejectedError, TransferStepRunner
 from app.application.transfer.workflow import TransferPlanCheckpoint, TransferPlanningInput
 from app.domain.context import MediaInfo, MusicInfo
@@ -97,7 +98,7 @@ class FileManagerModule(_ModuleBase):
 
     def stop(self) -> bool:
         """
-        关闭已创建的存储实例并释放其弱单例。
+        关闭所有已创建的存储实例并释放对应单例键。
 
         未使用的实现不会因关停而创建；关闭返回 False 或抛出异常时保留实例供后续清理。
 
@@ -106,25 +107,27 @@ class FileManagerModule(_ModuleBase):
         converged = True
         for storage_schema in self._storage_schemas:
             get_existing = getattr(storage_schema, "get_existing_instance", None)
+            get_all = getattr(storage_schema, "get_existing_instances", None)
             release_existing = getattr(storage_schema, "release_existing_instance", None)
             if not get_existing or not release_existing:
                 continue
-            instance = get_existing()
-            if instance is None:
-                continue
-            try:
-                stopped = instance.close()
-            except Exception as err:
-                converged = False
-                logger.error(
-                    f"关闭存储 {storage_schema.schema.value} 失败：{str(err)}"
-                )
-                continue
-            if stopped is False:
-                converged = False
-                continue
-            if not release_existing(instance):
-                converged = False
+            instances = get_all() if get_all else (get_existing(),)
+            for instance in instances:
+                if instance is None:
+                    continue
+                try:
+                    stopped = instance.close()
+                except Exception as err:
+                    converged = False
+                    logger.error(
+                        f"关闭存储 {storage_schema.schema.value} 失败：{str(err)}"
+                    )
+                    continue
+                if stopped is False:
+                    converged = False
+                    continue
+                if not release_existing(instance):
+                    converged = False
         return converged
 
     def test(self) -> Tuple[bool, str]:
@@ -166,6 +169,15 @@ class FileManagerModule(_ModuleBase):
 
         return True, ""
 
+    def _supports_storage(self, storage: Optional[str]) -> bool:
+        """
+        按提供方类型判断能力，稳定实例 ID 不能被旧的类型白名单提前过滤。
+
+        :param storage: 稳定实例 ID 或旧类型别名
+        :return: 当前模块包含对应存储实现时为 True
+        """
+        return bool(storage and StorageHelper().get_storage_type(storage) in self._support_storages)
+
     def __get_storage_oper(self, _storage: Optional[str], _func: Optional[str] = None) -> Optional[StorageBase]:
         """
         按存储标识和可选方法要求取得适配器实例。
@@ -174,11 +186,14 @@ class FileManagerModule(_ModuleBase):
         :param _func: 要求实现的方法名；为空时不限制方法
         :return: 匹配的存储实例；无匹配时返回 None
         """
+        if not _storage:
+            return None
+        storage_type = StorageHelper().get_storage_type(_storage)
         for storage_schema in self._storage_schemas:
             if storage_schema.schema \
-                    and storage_schema.schema.value == _storage \
+                    and storage_schema.schema.value == storage_type \
                     and (not _func or hasattr(storage_schema, _func)):
-                return storage_schema()
+                return storage_schema() if _storage == storage_type else storage_schema(_storage)
         return None
 
     def init_setting(self) -> Optional[Tuple[str, Union[str, bool]]]:
@@ -206,7 +221,7 @@ class FileManagerModule(_ModuleBase):
             action = StorageAction(action)
         except ValueError:
             return {"success": False, "message": f"不支持的存储管理动作：{action}"}
-        if storage not in self._support_storages:
+        if not self._supports_storage(storage):
             return {"success": False, "message": f"不支持的存储类型：{storage}"}
 
         if action == StorageAction.SAVE_CONFIG:
@@ -285,7 +300,7 @@ class FileManagerModule(_ModuleBase):
         :param recursion: 为真时递归进入子目录且只返回文件，默认仅列举直接子项
         :return: 查询结果列表；不支持该存储时返回 None
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -325,7 +340,7 @@ class FileManagerModule(_ModuleBase):
         :param extensions: 带点的小写扩展名列表；为空时只要直接子项非空就返回 True
         :return: 匹配时为 True，无匹配时为 False，不支持该存储时为 None
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -363,7 +378,7 @@ class FileManagerModule(_ModuleBase):
         :param name: 新的直接子目录名称
         :return: 存储返回的目录项；不支持或创建失败时返回 None
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -379,7 +394,7 @@ class FileManagerModule(_ModuleBase):
         :param path: 存储内的目录路径
         :return: 目录项；不支持或无法取得时返回 None
         """
-        if storage not in self._support_storages:
+        if not self._supports_storage(storage):
             return None
         storage_oper = self.__get_storage_oper(storage)
         if not storage_oper:
@@ -394,7 +409,7 @@ class FileManagerModule(_ModuleBase):
         :param fileitem: 携带存储和文件定位信息的目标项
         :return: 存储返回的删除结果；未注册存储返回 None，找不到适配器返回 False
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -410,7 +425,7 @@ class FileManagerModule(_ModuleBase):
         :param name: 新的名称，不包含父目录
         :return: 存储返回的结果；未注册存储返回 None，找不到适配器返回 False
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -426,7 +441,7 @@ class FileManagerModule(_ModuleBase):
         :param path: 本地目标目录；为空时由存储选择默认目录
         :return: 本地文件路径；不支持或下载失败时返回 None
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -440,7 +455,7 @@ class FileManagerModule(_ModuleBase):
         """
         if storage == "local":
             return True
-        if storage not in self._support_storages:
+        if not self._supports_storage(storage):
             return False
         storage_oper = self.__get_storage_oper(storage)
         if not storage_oper:
@@ -455,7 +470,7 @@ class FileManagerModule(_ModuleBase):
         """
         委托远端存储解析可 Range 代理的 HTTP(S) 直链与上游请求头。
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -466,7 +481,7 @@ class FileManagerModule(_ModuleBase):
         """
         委托远端存储以可 seek 二进制流打开文件用于 HTTP Range 渐进传输。
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -484,7 +499,7 @@ class FileManagerModule(_ModuleBase):
         :param new_name: 远端文件名；为空时由存储沿用源名称
         :return: 目标文件项；不支持或上传失败时返回 None
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -500,7 +515,7 @@ class FileManagerModule(_ModuleBase):
         :param target_file: 目标存储中的完整文件路径
         :return: 存储实现完成链接时返回 True，否则返回 False
         """
-        if not fileitem.storage or fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return False
         storage_oper = self.__get_storage_oper(fileitem.storage, "link")
         if not storage_oper:
@@ -517,7 +532,7 @@ class FileManagerModule(_ModuleBase):
         :param path: 存储内的目标路径
         :return: 查询到的文件项；不存在或不支持存储时返回 None
         """
-        if storage not in self._support_storages:
+        if not self._supports_storage(storage):
             return None
         storage_oper = self.__get_storage_oper(storage)
         if not storage_oper:
@@ -534,7 +549,7 @@ class FileManagerModule(_ModuleBase):
         :return: 已完成查询的回执；不支持该存储时返回 None
         :raises StorageQueryError: 已注册存储的适配器无法取得时抛出
         """
-        if storage not in self._support_storages:
+        if not self._supports_storage(storage):
             return None
         storage_oper = self.__get_storage_oper(storage)
         if storage_oper is None:
@@ -548,7 +563,7 @@ class FileManagerModule(_ModuleBase):
         :param fileitem: 带存储标识的当前文件或目录项
         :return: 父目录项；不支持或查询失败时返回 None
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -571,7 +586,7 @@ class FileManagerModule(_ModuleBase):
         :param previous_snapshot: 用于增量对账的上次完整快照；为空时沿用存储的兼容增量模式
         :return: 以路径为键的元数据快照；不支持存储时返回 None
         """
-        if storage not in self._support_storages:
+        if not self._supports_storage(storage):
             return None
         storage_oper = self.__get_storage_oper(storage)
         if not storage_oper:

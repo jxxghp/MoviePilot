@@ -47,14 +47,19 @@ class _RcloneRangeStream:
     ``HEAD`` 探测或定位变更时按需启停子进程，并在请求结束时立即回收句柄。
     """
 
-    def __init__(self, remote_path: str, size: int, startupinfo: Optional[Any] = None) -> None:
+    def __init__(
+        self, remote_path: str, size: int, startupinfo: Optional[Any] = None,
+        *, command_prefix: Optional[list[str]] = None,
+    ) -> None:
         """
         初始化远端流读取上下文，不在构造阶段启动子进程。
 
         :param remote_path: MP 远端内的文件路径
         :param size: 已确认的文件总字节数
         :param startupinfo: Windows 平台可选隐藏控制台启动配置
+        :param command_prefix: 含当前实例 --config 参数的命令前缀；旧调用保持默认行为
         """
+        self._command_prefix = tuple(command_prefix or ["rclone"])
         self._remote_path = remote_path
         self._size = max(0, int(size))
         self._startupinfo = startupinfo
@@ -98,7 +103,7 @@ class _RcloneRangeStream:
         if self._process is None:
             self._process = subprocess.Popen(
                 [
-                    "rclone",
+                    *self._command_prefix,
                     "cat",
                     "--offset",
                     str(self._position),
@@ -123,6 +128,9 @@ class _RcloneRangeStream:
         return data
 
     def _close_process(self) -> None:
+        """
+        关闭当前流句柄并有界终止所属子进程，不影响其他实例的读取。
+        """
         proc = self._process
         self._process = None
         if proc is None:
@@ -190,8 +198,10 @@ class Rclone(StorageBase):
 
         :param conf: 配置字典，filepath 指定文件路径，content 指定完整文本；父目录不存在时创建
         """
-        super().set_config(conf)
         filepath = conf.get("filepath")
+        if filepath:
+            self._validate_config_path(str(filepath))
+        super().set_config(conf)
         if not filepath:
             logger.warn("【rclone】保存配置失败：未设置配置文件路径")
             return
@@ -200,6 +210,32 @@ class Rclone(StorageBase):
         if not path.parent.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(str(conf.get('content') or ''), encoding='utf-8')
+
+    def _validate_config_path(self, filepath: str) -> None:
+        """
+        拒绝写入另一 Rclone 实例已登记的配置文件，避免一个卡片授权覆盖另一个远端。
+        """
+        path = Path(filepath).expanduser().resolve()
+        identity = self.storagehelper.get_storage_id(self.storage)
+        for storage in self.storagehelper.get_storagies():
+            other_path = (storage.config or {}).get("filepath")
+            if storage.type != self.schema.value or storage.id == identity or not other_path:
+                continue
+            if Path(str(other_path)).expanduser().resolve() == path:
+                raise ValueError("【rclone】不同存储实例不能共用配置文件，请设置独立路径")
+
+    def _command_prefix(self) -> list[str]:
+        """
+        显式选择本实例的配置文件；新实例缺少配置时禁止访问进程默认远端。
+
+        旧的无参数插件调用仍保留未配置文件时使用 rclone 默认配置的历史行为。
+        """
+        filepath = self.get_conf().get("filepath")
+        if filepath:
+            return ["rclone", "--config", str(filepath)]
+        if self._storage_id:
+            raise ValueError("【rclone】存储实例未配置独立的配置文件")
+        return ["rclone"]
 
     @staticmethod
     def __get_hidden_shell() -> Optional[Any]:
@@ -254,7 +290,7 @@ class Rclone(StorageBase):
             raise ValueError("rclone 文件项缺少名称")
         if item.get("IsDir"):
             return _SchemaFileItem(
-                storage=self.schema.value,
+                storage=self.storage,
                 type="dir",
                 path=f"{parent}{item.get('Name')}" + "/",
                 name=item.get("Name"),
@@ -263,7 +299,7 @@ class Rclone(StorageBase):
             )
         else:
             return _SchemaFileItem(
-                storage=self.schema.value,
+                storage=self.storage,
                 type="file",
                 path=f"{parent}{item.get('Name')}",
                 name=item.get("Name"),
@@ -286,11 +322,13 @@ class Rclone(StorageBase):
         return path_str or "/"
 
     @staticmethod
-    def __get_path_lock(path: Union[Path, str]) -> threading.Lock:
+    def __get_path_lock(path: Union[Path, str], storage_id: str = "") -> threading.Lock:
         """
-        获取指定远端路径的模块级锁。
+        获取实例内指定路径的锁；省略身份时保留旧的静态调用约定。
         """
         normalized = Rclone.__normalize_remote_path(path)
+        if storage_id:
+            normalized = f"{storage_id}:{normalized}"
         with _folder_locks_guard:
             lock = _folder_locks.get(normalized)
             if lock:
@@ -323,7 +361,7 @@ class Rclone(StorageBase):
         """
         try:
             retcode = subprocess.run(
-                ['rclone', 'lsf', 'MP:'],
+                [*self._command_prefix(), 'lsf', 'MP:'],
                 startupinfo=self.__get_hidden_shell()
             ).returncode
             if retcode == 0:
@@ -346,7 +384,7 @@ class Rclone(StorageBase):
         try:
             ret = subprocess.run(
                 [
-                    'rclone', 'lsjson',
+                    *self._command_prefix(), 'lsjson',
                     f'MP:{fileitem.path}'
                 ],
                 capture_output=True,
@@ -373,7 +411,7 @@ class Rclone(StorageBase):
         try:
             retcode = subprocess.run(
                 [
-                    'rclone', 'mkdir',
+                    *self._command_prefix(), 'mkdir',
                     f'MP:{path}'
                 ],
                 startupinfo=self.__get_hidden_shell()
@@ -408,12 +446,12 @@ class Rclone(StorageBase):
         folder = self.get_item(normalized)
         if folder:
             return folder
-        fileitem = _SchemaFileItem(storage=self.schema.value, type="dir", path="/")
+        fileitem = _SchemaFileItem(storage=self.storage, type="dir", path="/")
         for part in normalized.parts[1:]:
             if not fileitem.path:
                 return None
             current_path = Path(self.__normalize_remote_path(Path(fileitem.path) / part))
-            with self.__get_path_lock(current_path):
+            with self.__get_path_lock(current_path, self.storagehelper.get_storage_id(self.storage)):
                 dir_file = self.get_item(current_path)
                 if not dir_file:
                     dir_file = self.create_folder(fileitem, part)
@@ -433,7 +471,7 @@ class Rclone(StorageBase):
         try:
             ret = subprocess.run(
                 [
-                    'rclone', 'lsjson',
+                    *self._command_prefix(), 'lsjson',
                     f'MP:{path.parent}'
                 ],
                 capture_output=True,
@@ -460,7 +498,7 @@ class Rclone(StorageBase):
         try:
             ret = subprocess.run(
                 [
-                    'rclone', 'lsjson',
+                    *self._command_prefix(), 'lsjson',
                     f'MP:{path.parent}'
                 ],
                 capture_output=True,
@@ -495,7 +533,7 @@ class Rclone(StorageBase):
         try:
             retcode = subprocess.run(
                 [
-                    'rclone', 'deletefile',
+                    *self._command_prefix(), 'deletefile',
                     f'MP:{fileitem.path}'
                 ],
                 startupinfo=self.__get_hidden_shell()
@@ -519,7 +557,7 @@ class Rclone(StorageBase):
         try:
             retcode = subprocess.run(
                 [
-                    'rclone', 'moveto',
+                    *self._command_prefix(), 'moveto',
                     f'MP:{fileitem.path}',
                     f'MP:{Path(fileitem.path).parent / name}'
                 ],
@@ -546,7 +584,13 @@ class Rclone(StorageBase):
             size = detailed.size if detailed else None
         if size is None or size < 0:
             return None
-        return _RcloneRangeStream(fileitem.path, int(size), self.__get_hidden_shell()), int(size)
+        try:
+            prefix = self._command_prefix()
+        except ValueError:
+            return None
+        return _RcloneRangeStream(
+            fileitem.path, int(size), self.__get_hidden_shell(), command_prefix=prefix,
+        ), int(size)
 
     def download(self, fileitem: _SchemaFileItem, path: Optional[Path] = None) -> Optional[Path]:
         """
@@ -570,7 +614,7 @@ class Rclone(StorageBase):
         try:
             process = subprocess.Popen(
                 [
-                    'rclone', 'copyto',
+                    *self._command_prefix(), 'copyto',
                     '--progress',
                     '--stats', '1s',
                     f'MP:{fileitem.path}',
@@ -630,7 +674,7 @@ class Rclone(StorageBase):
         try:
             process = subprocess.Popen(
                 [
-                    'rclone', 'copyto',
+                    *self._command_prefix(), 'copyto',
                     '--progress',
                     '--stats', '1s',
                     path.as_posix(),
@@ -680,7 +724,7 @@ class Rclone(StorageBase):
         try:
             ret = subprocess.run(
                 [
-                    'rclone', 'lsjson',
+                    *self._command_prefix(), 'lsjson',
                     f'MP:{fileitem.path}'
                 ],
                 capture_output=True,
@@ -712,7 +756,7 @@ class Rclone(StorageBase):
         try:
             process = subprocess.Popen(
                 [
-                    'rclone', 'moveto',
+                    *self._command_prefix(), 'moveto',
                     '--progress',
                     '--stats', '1s',
                     f'MP:{fileitem.path}',
@@ -767,7 +811,7 @@ class Rclone(StorageBase):
         try:
             process = subprocess.Popen(
                 [
-                    'rclone', 'copyto',
+                    *self._command_prefix(), 'copyto',
                     '--progress',
                     '--stats', '1s',
                     f'MP:{fileitem.path}',
@@ -845,7 +889,7 @@ class Rclone(StorageBase):
         try:
             ret = subprocess.run(
                 [
-                    'rclone', 'about',
+                    *self._command_prefix(), 'about',
                     'MP:/', '--json'
                 ],
                 capture_output=True,

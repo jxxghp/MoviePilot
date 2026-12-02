@@ -58,6 +58,14 @@ class StorageBase(metaclass=ABCMeta):
     """
     schema: ClassVar[StorageSchema]
     transtype: dict[str, str] = {}
+    _storage_id: Optional[str] = None
+
+    @property
+    def storage(self) -> str:
+        """
+        返回本客户端绑定的实例引用；旧插件无参数构造时保留类型别名。
+        """
+        return self._storage_id or self.schema.value
 
     @property
     def snapshot_check_folder_modtime(self) -> bool:
@@ -77,10 +85,13 @@ class StorageBase(metaclass=ABCMeta):
         """
         return False
 
-    def __init__(self) -> None:
+    def __init__(self, storage_id: Optional[str] = None) -> None:
         """
-        取得用于读取和保存存储配置的应用服务。
+        绑定独立实例并取得配置服务，保留旧插件的无参数构造方式。
+
+        :param storage_id: 精确实例 ID；省略时按类型访问配置顺序中的首项
         """
+        self._storage_id = storage_id
         self.storagehelper = StorageHelper()
 
     def close(self) -> bool | None:
@@ -130,11 +141,11 @@ class StorageBase(metaclass=ABCMeta):
 
     def get_config(self) -> Optional[_SchemaStorageConf]:
         """
-        按当前存储类型读取完整配置。
+        按绑定实例读取完整配置，旧无参数客户端按类型读取首项。
 
         :return: 存储配置对象；未配置时返回 None
         """
-        return self.storagehelper.get_storage(self.schema.value)
+        return self.storagehelper.get_storage(self.storage)
 
     def get_conf(self) -> dict[str, Any]:
         """
@@ -151,7 +162,7 @@ class StorageBase(metaclass=ABCMeta):
 
         :param conf: 当前存储的新配置字典
         """
-        self.storagehelper.set_storage(self.schema.value, conf)
+        self.storagehelper.set_storage(self.storage, conf)
         self.init_storage()
 
     def support_transtype(self) -> dict[str, str]:
@@ -175,7 +186,7 @@ class StorageBase(metaclass=ABCMeta):
         """
         清除当前存储配置并重新初始化实例。
         """
-        self.storagehelper.reset_storage(self.schema.value)
+        self.storagehelper.reset_storage(self.storage)
         self.init_storage()
 
     @staticmethod

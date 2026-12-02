@@ -20,6 +20,7 @@ from app.runtime.extensions.module.contracts import (
     get_module_method_contract,
     is_explicit_module_method,
 )
+from app.runtime.invocation import prepare_module_provider_call
 from app.runtime.log import logger
 from app.runtime.observability import observe_duration, record_metric
 from app.schemas.exception import RateLimitExceededException
@@ -420,6 +421,9 @@ class ModuleInvocationDispatcher:
         aggregation = get_module_method_contract(method).aggregation
         for provider in providers:
             try:
+                invocation = prepare_module_provider_call(method, provider.func, args, kwargs)
+                if invocation is None:
+                    continue
                 self._record_legacy_hit(
                     method,
                     caller_type="plugin",
@@ -439,7 +443,9 @@ class ModuleInvocationDispatcher:
                 )
                 if call_mode is _ProviderCallMode.STOP:
                     break
-                provider_result = provider.func(*args, **compatible_module_kwargs(method, provider.func, kwargs))
+                provider_result = invocation.map_result(provider.func(
+                    *invocation.args, **compatible_module_kwargs(method, provider.func, dict(invocation.kwargs)),
+                ))
                 self._diagnose_result(method, provider_result, "plugin")
                 result = self._aggregate_provider_result(
                     result,
@@ -492,6 +498,9 @@ class ModuleInvocationDispatcher:
                 func = module_dict.get(method)
                 if not func:
                     continue
+                invocation = prepare_module_provider_call(method, func, args, kwargs)
+                if invocation is None:
+                    continue
                 self._record_legacy_hit(
                     method,
                     caller_type="plugin",
@@ -507,7 +516,9 @@ class ModuleInvocationDispatcher:
                 )
                 if call_mode is _ProviderCallMode.STOP:
                     break
-                provider_result = await self._async_call(func, *args, **compatible_module_kwargs(method, func, kwargs))
+                provider_result = invocation.map_result(await self._async_call(
+                    func, *invocation.args, **compatible_module_kwargs(method, func, dict(invocation.kwargs)),
+                ))
                 self._diagnose_result(method, provider_result, "plugin")
                 result = self._aggregate_provider_result(
                     result,
