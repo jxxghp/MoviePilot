@@ -700,6 +700,8 @@
     "请登录 MoviePilot 网页账号生成关联码": "Sign in to a MoviePilot web account to generate a linking code",
     "请登录 MoviePilot 网页账号管理个人 MCP API 密钥": "Sign in to a MoviePilot web account to manage personal MCP API keys",
     "请使用 MoviePilot 系统管理员账号管理用户 MCP API 密钥": "Use a MoviePilot system administrator account to manage user MCP API keys",
+    "MCP 请求来源不受信任": "Untrusted MCP request origin",
+    "个人 MCP API 密钥请求过于频繁，请稍后重试": "Personal MCP API key rate limit exceeded, please retry later",
     "渠道授权服务尚未就绪": "The channel authorization service is not ready",
     "请使用 MoviePilot 系统管理员账号管理渠道授权": "Use a MoviePilot system administrator account to manage channel authorization",
     "目标渠道不存在或尚未启用": "The target channel does not exist or is disabled",

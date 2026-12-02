@@ -120,6 +120,8 @@ def create_my_mcp_key(
             current_user.notification_identity,
             name=payload.name,
             expires_in_days=payload.expires_in_days,
+            read_only=payload.read_only,
+            scopes=payload.scopes,
         )
     except McpKeyAccessError as error:
         mcp_key_http_error(error)

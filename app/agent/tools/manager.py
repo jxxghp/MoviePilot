@@ -534,6 +534,8 @@ class MoviePilotToolsManager:
         permissions: Mapping[str, Any],
         key_id: str,
         arguments: Dict[str, Any],
+        read_only: bool = False,
+        scopes: tuple[str, ...] | None = None,
     ) -> str:
         """
         使用个人 MCP API 密钥对应的真实用户身份与实时权限执行 ``moviepilot_api``。
@@ -541,10 +543,12 @@ class MoviePilotToolsManager:
         :param user_id: 通过个人密钥认证解析的本地用户主键
         :param username: 对应用户的账号名称
         :param owner: 对应用户的不可变身份标识
-        :param is_admin: 当前用户的实时超级管理员状态
-        :param permissions: 当前用户的实时网页权限映射
+        :param is_admin: 当前密钥结合实时账号后的有效超级管理员状态
+        :param permissions: 当前密钥结合实时账号后的有效网页权限映射
         :param key_id: 本次认证使用的个人密钥 UUID
         :param arguments: 待规范化和执行的 ``moviepilot_api`` 参数
+        :param read_only: 该密钥是否限制为只读模式
+        :param scopes: 该密钥声明的可选权限分类子集
         :return: 格式化后的工具执行结果文本
         """
         from app.agent.policy.contracts import (
@@ -563,6 +567,8 @@ class MoviePilotToolsManager:
             "web_user_permissions": dict(permissions),
             "execution_user_id": user_id,
             "execution_user_identity": owner,
+            "mcp_key_read_only": read_only,
+            "mcp_key_scopes": scopes,
         }
         tool_instance = MoviePilotApiTool(
             session_id=session_id,

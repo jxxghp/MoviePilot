@@ -2,8 +2,9 @@
 提供 MCP 工具发现、调用以及流式会话的 HTTP 接入。
 
 支持实例级全局 ``API_TOKEN``（管理员级集成）以及用户个人 ``mpm_`` MCP API 密钥：
-个人密钥每次请求实时校验用户启用状态与最新网页权限，普通用户仅可发现和调用
-权限范围内的 ``moviepilot_api`` 操作。
+个人密钥每次请求实时校验用户启用状态、最新网页权限与密钥级只读/分类子集约束，
+受限密钥仅可发现和调用权限范围内的 ``moviepilot_api`` 操作；所有暴露工具均输出
+MCP 行为注解（``annotations``），并对个人密钥调用记录脱敏审计日志。
 """
 
 from typing import Annotated, Any, Dict, List, Optional, Union
@@ -11,6 +12,8 @@ from typing import Annotated, Any, Dict, List, Optional, Union
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
+from app.agent.policy.api import resolve_api_operation
+from app.agent.policy.contracts import ActionEffect
 from app.agent.tools.manager import ToolDefinition, moviepilot_tool_manager
 from app.agent.tools.projection import filter_api_schema_for_user, project_tool_schema
 from app.api.dependencies.mcpkey import McpAccessPrincipal, verify_mcp_access
@@ -49,8 +52,12 @@ MCP_HIDDEN_TOOLS = {
     "read_skill",
     "view_image",
 }
-# 非管理员个人 MCP 密钥仅开放受网页实时权限严格约束的业务 API 网关，避免暴露宿主或未声明权限的插件工具。
+# 非管理员或已降权（只读/分类子集）个人 MCP 密钥仅开放受网页实时权限严格约束的业务 API 网关。
 MCP_NON_ADMIN_ALLOWED_TOOLS = frozenset({"moviepilot_api"})
+# 确认为纯只读且不修改外部状态的宿主诊断工具。
+_READ_ONLY_MCP_TOOLS = frozenset({"read_log", "query_doctor_report"})
+# 可能执行破坏性写入或外部副作用的原生服务工具。
+_DESTRUCTIVE_MCP_TOOLS = frozenset({"database_operation", "downloader_operation", "mediaserver_operation"})
 
 # 客户端 schema 模式：默认 full 保持完整 oneOf 合同；compact 为显式 opt-in，
 # 把序列化后超出客户端压缩阈值的工具 schema 投影为顶层对象合同（见 projection 模块）。
@@ -66,20 +73,77 @@ MCP_JSONRPC_ERROR_RESPONSES: dict[int | str, dict[str, object]] = {
     404: {"model": _SchemaMcpJsonRpcError, "description": "JSON-RPC 方法不存在"},
     409: {"model": _SchemaMcpJsonRpcError, "description": "JSON-RPC 请求冲突"},
     422: {"model": _SchemaMcpJsonRpcError, "description": "JSON-RPC 参数校验失败"},
+    429: {"model": _SchemaMcpJsonRpcError, "description": "JSON-RPC 请求过于频繁"},
     500: {"model": _SchemaMcpJsonRpcError, "description": "JSON-RPC 内部错误"},
 }
 
 
-def _is_non_admin_user_principal(principal: Optional[McpAccessPrincipal]) -> bool:
+def _is_restricted_user_principal(principal: Optional[McpAccessPrincipal]) -> bool:
     """
-    判断本次 MCP 调用是否属于非超级管理员的个人密钥主体。
+    判断本次 MCP 调用是否属于非管理员或经过密钥降权（只读/分类子集）的个人密钥主体。
     """
     return principal is not None and principal.mode == "user_key" and not principal.is_admin
 
 
+def _build_tool_annotations(tool_name: str, principal: Optional[McpAccessPrincipal] = None) -> Dict[str, bool]:
+    """
+    为对外暴露的 MCP 工具生成符合规范的行为提示注解。
+
+    :param tool_name: 对外暴露的工具名称
+    :param principal: 当前 MCP 认证主体；只读个人密钥下 ``moviepilot_api`` 声明为只读
+    :return: 包含 ``readOnlyHint``、``destructiveHint``、``idempotentHint`` 与 ``openWorldHint`` 的字典
+    """
+    if tool_name == "moviepilot_api":
+        if principal is not None and principal.mode == "user_key" and principal.read_only:
+            return {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "idempotentHint": True,
+                "openWorldHint": True,
+            }
+        return {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        }
+    if tool_name in _READ_ONLY_MCP_TOOLS:
+        return {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }
+    if tool_name in _DESTRUCTIVE_MCP_TOOLS:
+        return {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": False,
+            "openWorldHint": True,
+        }
+    return {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }
+
+
+def _is_operation_visible_for_principal(operation_id: str, principal: McpAccessPrincipal) -> bool:
+    """
+    判断单个 ``moviepilot_api`` 操作对受限个人 MCP 密钥是否可见。
+    """
+    if principal.read_only:
+        spec = resolve_api_operation(operation_id)
+        if spec is None or spec.effect is not ActionEffect.SAFE_READ:
+            return False
+    allowed, _reason = authorize_web_operation(False, principal.effective_permissions, operation_id)
+    return allowed
+
+
 def list_exposed_tools(principal: Optional[McpAccessPrincipal] = None) -> List[ToolDefinition]:
     """
-    获取当前 MCP 主体可见的工具列表；非管理员个人密钥按实时网页权限裁剪。
+    获取当前 MCP 主体可见的工具列表；受限个人密钥按实时网页权限与密钥只读/分类子集裁剪。
 
     :param principal: 当前 MCP 认证主体；为空时默认按管理员集成视图返回
     :return: 当前主体允许发现的工具定义列表
@@ -89,10 +153,17 @@ def list_exposed_tools(principal: Optional[McpAccessPrincipal] = None) -> List[T
         for tool in moviepilot_tool_manager.list_tools()
         if tool.name not in MCP_HIDDEN_TOOLS
     ]
-    if not _is_non_admin_user_principal(principal) or principal is None or principal.user is None:
+    if not _is_restricted_user_principal(principal) or principal is None or principal.user is None:
         return tools
 
-    user_permissions = principal.user.permissions
+    active_principal = principal
+
+    def _is_allowed(op_id: str) -> bool:
+        """
+        判定单个业务 API 操作对当前受限主体是否可见。
+        """
+        return _is_operation_visible_for_principal(op_id, active_principal)
+
     scoped_tools: List[ToolDefinition] = []
     for tool in tools:
         if tool.name not in MCP_NON_ADMIN_ALLOWED_TOOLS:
@@ -100,7 +171,7 @@ def list_exposed_tools(principal: Optional[McpAccessPrincipal] = None) -> List[T
         input_schema = (
             filter_api_schema_for_user(
                 tool.input_schema,
-                is_allowed=lambda op_id: authorize_web_operation(False, user_permissions, op_id)[0],
+                is_allowed=_is_allowed,
             )
             if tool.name == "moviepilot_api"
             else tool.input_schema
@@ -155,6 +226,27 @@ def list_client_tools(
     return client_tools
 
 
+def _log_personal_key_audit(
+    principal: Optional[McpAccessPrincipal],
+    *,
+    tool_name: str,
+    arguments: Dict[str, Any],
+    outcome: str,
+) -> None:
+    """
+    为个人 MCP 密钥工具调用输出脱敏结构化审计日志，绝不记录密钥明文或业务参数内容。
+    """
+    if principal is None or principal.mode != "user_key" or principal.user is None:
+        return
+    operation_id = arguments.get("operation_id") if tool_name == "moviepilot_api" else None
+    scopes_label = ",".join(principal.scopes) if principal.scopes else "inherit"
+    logger.info(
+        f"MCP 个人密钥审计：key_id={principal.key_id}, user_id={principal.user.id}, "
+        f"username={principal.user.name}, tool={tool_name}, operation_id={operation_id or '-'}, "
+        f"read_only={principal.read_only}, scopes={scopes_label}, outcome={outcome}"
+    )
+
+
 async def _execute_mcp_tool(
     tool_name: str,
     arguments: Dict[str, Any],
@@ -170,9 +262,11 @@ async def _execute_mcp_tool(
     :raises ValueError: 工具对当前主体不可见
     """
     if tool_name in MCP_HIDDEN_TOOLS:
+        _log_personal_key_audit(principal, tool_name=tool_name, arguments=arguments, outcome="denied_hidden")
         raise ValueError(f"工具 '{tool_name}' 未找到")
 
-    if _is_non_admin_user_principal(principal) and tool_name not in MCP_NON_ADMIN_ALLOWED_TOOLS:
+    if _is_restricted_user_principal(principal) and tool_name not in MCP_NON_ADMIN_ALLOWED_TOOLS:
+        _log_personal_key_audit(principal, tool_name=tool_name, arguments=arguments, outcome="denied_scope")
         raise ValueError(f"工具 '{tool_name}' 未找到")
 
     if (
@@ -182,17 +276,24 @@ async def _execute_mcp_tool(
         and principal.key_id is not None
         and tool_name == "moviepilot_api"
     ):
-        return await moviepilot_tool_manager.call_user_api_tool(
+        result_text = await moviepilot_tool_manager.call_user_api_tool(
             user_id=principal.user.id,
             username=principal.user.name,
             owner=principal.user.notification_identity,
-            is_admin=principal.user.is_superuser,
-            permissions=principal.user.permissions,
+            is_admin=principal.is_admin,
+            permissions=principal.effective_permissions,
             key_id=principal.key_id,
             arguments=arguments,
+            read_only=principal.read_only,
+            scopes=principal.scopes,
         )
+        outcome = "denied_permission" if '"permission_denied"' in result_text else "executed"
+        _log_personal_key_audit(principal, tool_name=tool_name, arguments=arguments, outcome=outcome)
+        return result_text
 
-    return await moviepilot_tool_manager.call_tool(tool_name, arguments)
+    result_text = await moviepilot_tool_manager.call_tool(tool_name, arguments)
+    _log_personal_key_audit(principal, tool_name=tool_name, arguments=arguments, outcome="executed")
+    return result_text
 
 
 def create_jsonrpc_response(request_id: Union[str, int, None], result: Any) -> Dict[str, Any]:
@@ -367,13 +468,14 @@ async def handle_tools_list(
     """
     tools = list_client_tools(schema_mode, principal=principal)
 
-    # 转换为 MCP 工具格式
+    # 转换为 MCP 工具格式并附带行为提示注解
     mcp_tools = []
     for tool in tools:
         mcp_tool = {
             "name": tool.name,
             "description": tool.description,
             "inputSchema": tool.input_schema,
+            "annotations": _build_tool_annotations(tool.name, principal),
         }
         mcp_tools.append(mcp_tool)
 
@@ -438,7 +540,7 @@ async def list_tools(
     """
     获取当前主体可用的工具列表
 
-    返回每个工具的名称、描述和参数定义
+    返回每个工具的名称、描述、行为注解和参数定义
     """
     try:
         # 获取当前主体可见的工具定义
@@ -451,6 +553,7 @@ async def list_tools(
                 "name": tool.name,
                 "description": tool.description,
                 "inputSchema": tool.input_schema,
+                "annotations": _build_tool_annotations(tool.name, principal),
             }
             tools_list.append(tool_dict)
 
@@ -502,7 +605,7 @@ async def get_tool_info(
 
     :param tool_name: 工具登记名称
     :param principal: 已验证的 MCP 调用主体
-    :return: 工具名称、中文描述和输入 Schema
+    :return: 工具名称、中文描述、行为注解和输入 Schema
     :raises HTTPException: 工具不存在或无权查看时为 404，读取失败时为 500
     """
     try:
@@ -516,6 +619,7 @@ async def get_tool_info(
                     "name": tool.name,
                     "description": tool.description,
                     "inputSchema": tool.input_schema,
+                    "annotations": _build_tool_annotations(tool.name, principal),
                 }
 
         raise HTTPException(status_code=404, detail=f"工具 '{tool_name}' 未找到")

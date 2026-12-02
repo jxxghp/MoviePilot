@@ -8,7 +8,11 @@ from contextlib import contextmanager
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-from app.application.security.mcpkey import McpApiKeyRecord, McpKeyUnitOfWork
+from app.application.security.mcpkey import (
+    McpApiKeyRecord,
+    McpKeyUnitOfWork,
+    normalize_mcp_key_scopes,
+)
 from app.application.security.user import UserSnapshot
 from app.db.adapters.user import SqlAlchemyUserRepository
 from app.db.models.mcpkey import McpApiKey
@@ -27,6 +31,8 @@ def _to_record(row: McpApiKey) -> McpApiKeyRecord:
         name=row.name,
         key_prefix=row.key_prefix,
         secret_digest=row.secret_digest,
+        read_only=bool(row.read_only),
+        scopes=normalize_mcp_key_scopes(row.scopes),
         created_at=row.created_at,
         expires_at=row.expires_at,
         last_used_at=row.last_used_at,

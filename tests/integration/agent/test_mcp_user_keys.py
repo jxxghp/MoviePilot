@@ -27,10 +27,13 @@ from app.api.dependencies.auth import get_current_user
 from app.api.dependencies.mcpkey import get_mcp_key_service
 from app.api.endpoints import mcp, mcpkey
 from app.application.security.mcpkey import (
+    DEFAULT_MCP_KEY_RATE_LIMITER,
     MCP_API_KEY_LAST_USED_TOUCH_INTERVAL,
     MCP_API_KEY_LIMIT,
     McpKeyAccessError,
     McpKeyAuthService,
+    McpKeyRateLimiter,
+    effective_mcp_permissions,
 )
 from app.db.adapters.mcpkey import mcp_key_scope
 from app.db.adapters.user import SqlAlchemyUserRepository
@@ -728,3 +731,177 @@ def test_filter_api_schema_for_user_preserves_original_schema() -> None:
     cleaned = filter_api_schema_for_user(malformed, is_allowed=lambda _op: True)
     assert cleaned["oneOf"] == []
     assert cleaned["properties"]["operation_id"]["enum"] == []
+
+
+def test_per_key_read_only_scopes_annotations_origin_and_rate_limit(mcpkey_case, monkeypatch) -> None:
+    """
+    验证单把密钥只读/分类子集收敛（含超管降权）、工具 annotations、Origin 防护与按密钥 429 限流。
+    """
+    case = mcpkey_case
+    DEFAULT_MCP_KEY_RATE_LIMITER.reset()
+
+    # 1. 超管签发只读密钥与分类受限密钥，均只收敛不提权；普通用户声明未拥有的 manage 也会被交集剔除。
+    admin_ro = case.service.create_key(1, case.owners["admin"], name="Admin RO", read_only=True)
+    admin_search = case.service.create_key(
+        1,
+        case.owners["admin"],
+        name="Admin Search Only",
+        scopes=["discovery", "search"],
+    )
+    alice_narrow = case.service.create_key(
+        101,
+        case.owners["alice"],
+        name="Alice Narrow",
+        scopes=["subscribe", "manage"],
+    )
+    assert admin_ro.read_only is True
+    assert admin_search.scopes == ["discovery", "search"]
+    assert alice_narrow.scopes == ["subscribe", "manage"]
+
+    eff_super, eff_perms = effective_mcp_permissions(
+        False,
+        {"discovery": True, "search": True, "subscribe": True, "manage": False},
+        read_only=False,
+        scopes=alice_narrow.scopes,
+    )
+    assert eff_super is False
+    assert eff_perms["subscribe"] is True
+    assert eff_perms["manage"] is False
+    assert eff_perms["search"] is False
+
+    class _FakeReadLogTool(MoviePilotTool):
+        """
+        测试用只读诊断工具，用于核验 readOnlyHint 注解。
+        """
+
+        name: str = "read_log"
+        description: str = "只读日志工具"
+        require_admin: bool = True
+
+        async def run(self, **kwargs) -> str:
+            """
+            返回模拟日志内容。
+            """
+            return "log-ok"
+
+    api_tool = MoviePilotApiTool(session_id="test", user_id="api_user")
+    manager = MoviePilotToolsManager(
+        session_id="mcp-best-practices",
+        user_id="api_user",
+        data=SimpleNamespace(users=_AsyncUserLookupAdapter(case.factory)),
+    )
+    manager.tools = [
+        api_tool,
+        _FakeAdminOnlyTool(session_id="test", user_id="api_user"),
+        _FakeReadLogTool(session_id="test", user_id="api_user"),
+    ]
+    monkeypatch.setattr(mcp, "moviepilot_tool_manager", manager)
+
+    captured: list[dict[str, object]] = []
+
+    async def fake_execute(self, operation_id, *, path_params=None, query=None, body=None):
+        """
+        记录放行后的真实执行身份。
+        """
+        captured.append({"operation_id": operation_id, "user_id": self._context.user_id, "is_admin": self._context.is_admin})
+        return json.dumps({"success": True, "operation_id": operation_id})
+
+    app = FastAPI()
+    app.include_router(mcp.router, prefix="/api/v1/mcp")
+    runtime = HostRuntime.__new__(HostRuntime)
+    object.__setattr__(runtime, "authentication", SimpleNamespace(mcp_key_scope=case.scope))
+    app.state.host_runtime = runtime
+
+    monkeypatch.setattr(
+        "app.api.dependencies.mcpkey.get_runtime_setting",
+        lambda key: "https://mp.example.com" if key == "APP_DOMAIN" else None,
+    )
+
+    with patch("app.agent.tools.impl.api.MoviePilotApiExecutor.execute", new=fake_execute), TestClient(app) as client:
+        # 2. 超管只读密钥：只见 moviepilot_api 且注解 readOnlyHint=True；写操作不可见且硬调被拒。
+        ro_list = client.post(
+            "/api/v1/mcp",
+            headers={"X-API-KEY": admin_ro.secret},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        )
+        assert ro_list.status_code == 200
+        ro_tools = ro_list.json()["result"]["tools"]
+        assert [t["name"] for t in ro_tools] == ["moviepilot_api"]
+        assert ro_tools[0]["annotations"]["readOnlyHint"] is True
+        assert ro_tools[0]["annotations"]["destructiveHint"] is False
+        ro_ops = set(ro_tools[0]["inputSchema"]["properties"]["operation_id"]["enum"])
+        assert "media.search" in ro_ops and "subscription.list" in ro_ops
+        assert "subscription.add" not in ro_ops and "download.add" not in ro_ops
+
+        ro_write = client.post(
+            "/api/v1/mcp",
+            headers={"X-API-KEY": admin_ro.secret},
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "moviepilot_api", "arguments": {"operation_id": "subscription.add", "body": {"name": "X", "type": "电影"}}},
+            },
+        )
+        assert json.loads(ro_write.json()["result"]["content"][0]["text"])["error"] == "permission_denied"
+        assert captured == []
+
+        ro_read = client.post(
+            "/api/v1/mcp",
+            headers={"X-API-KEY": admin_ro.secret},
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "moviepilot_api", "arguments": {"operation_id": "subscription.list"}},
+            },
+        )
+        assert json.loads(ro_read.json()["result"]["content"][0]["text"])["success"] is True
+        assert captured[-1] == {"operation_id": "subscription.list", "user_id": "1", "is_admin": False}
+
+        # 3. 超管分类子集密钥（仅 discovery/search）：禁止订阅写与系统管理。
+        scoped_sub = client.post(
+            "/api/v1/mcp",
+            headers={"X-API-KEY": admin_search.secret},
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "moviepilot_api", "arguments": {"operation_id": "subscription.list"}},
+            },
+        )
+        assert json.loads(scoped_sub.json()["result"]["content"][0]["text"])["error"] == "permission_denied"
+
+        # 4. 未降权超管个人密钥可见完整工具与准确的 read_log / database_operation annotations。
+        admin_full = case.service.create_key(1, case.owners["admin"], name="Admin Full")
+        full_list = client.post(
+            "/api/v1/mcp",
+            headers={"X-API-KEY": admin_full.secret},
+            json={"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}},
+        )
+        by_name = {t["name"]: t for t in full_list.json()["result"]["tools"]}
+        assert by_name["read_log"]["annotations"]["readOnlyHint"] is True
+        assert by_name["database_operation"]["annotations"]["destructiveHint"] is True
+        assert by_name["moviepilot_api"]["annotations"]["readOnlyHint"] is False
+
+        # 5. Streamable HTTP Origin 校验：非法/跨站 Origin 返回 403，同源与 APP_DOMAIN 放行。
+        ping = {"jsonrpc": "2.0", "id": 6, "method": "ping", "params": {}}
+        assert client.post("/api/v1/mcp", headers={"X-API-KEY": admin_ro.secret, "Origin": "https://evil.example"}, json=ping).status_code == 403
+        assert client.post("/api/v1/mcp", headers={"X-API-KEY": admin_ro.secret, "Origin": "javascript:alert(1)"}, json=ping).status_code == 403
+        assert client.post("/api/v1/mcp", headers={"X-API-KEY": admin_ro.secret, "Origin": "http://testserver"}, json=ping).status_code == 200
+        assert client.post("/api/v1/mcp", headers={"X-API-KEY": admin_ro.secret, "Origin": "https://mp.example.com"}, json=ping).status_code == 200
+
+        # 6. 按密钥滑动窗口限流返回 429 与 Retry-After 头。
+        tiny_clock = [100.0]
+        limiter = McpKeyRateLimiter(max_requests=2, window_seconds=30.0, max_keys=16, clock=lambda: tiny_clock[0])
+        monkeypatch.setattr("app.api.dependencies.mcpkey.DEFAULT_MCP_KEY_RATE_LIMITER", limiter)
+        assert client.post("/api/v1/mcp", headers={"X-API-KEY": admin_ro.secret}, json=ping).status_code == 200
+        assert client.post("/api/v1/mcp", headers={"X-API-KEY": admin_ro.secret}, json=ping).status_code == 200
+        limited = client.post("/api/v1/mcp", headers={"X-API-KEY": admin_ro.secret}, json=ping)
+        assert limited.status_code == 429
+        assert int(limited.headers["retry-after"]) >= 1
+        # 其它密钥互不影响。
+        assert client.post("/api/v1/mcp", headers={"X-API-KEY": admin_search.secret}, json=ping).status_code == 200
+        # 窗口滑过后恢复。
+        tiny_clock[0] += 31.0
+        assert client.post("/api/v1/mcp", headers={"X-API-KEY": admin_ro.secret}, json=ping).status_code == 200

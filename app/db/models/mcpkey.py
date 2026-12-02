@@ -1,8 +1,8 @@
 """
-用户个人 MCP API 密钥记录；完整密钥明文绝不落库，仅保存单向摘要与展示前缀。
+用户个人 MCP API 密钥记录；完整密钥明文绝不落库，仅保存单向摘要、作用域约束与展示前缀。
 """
 
-from sqlalchemy import Float, ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy import Boolean, Float, ForeignKey, Index, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, get_id_column
@@ -30,6 +30,10 @@ class McpApiKey(Base):
     key_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
     # 完整个人 MCP API 密钥的 SHA-256 十六进制摘要。
     secret_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    # 是否将本密钥限制为只读模式；开启后禁止任何写入与原生管理员工具。
+    read_only: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # 可选权限分类子集（规范逗号分隔，如 discovery,search,subscribe）；为空表示继承账号实时权限。
+    scopes: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # 创建时间的 UTC Unix 秒。
     created_at: Mapped[float] = mapped_column(Float, nullable=False)
     # 可选过期时间的 UTC Unix 秒；为空表示未设到期时间。

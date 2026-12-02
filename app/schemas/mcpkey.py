@@ -2,9 +2,12 @@
 用户个人 MCP API 密钥管理接口的请求与响应模型。
 """
 
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+McpKeyScope = Literal["discovery", "search", "subscribe", "manage"]
 
 
 class McpApiKeyCreateRequest(BaseModel):
@@ -26,6 +29,14 @@ class McpApiKeyCreateRequest(BaseModel):
         le=3650,
         description="可选有效天数，范围 1 至 3650 天；省略或为空表示永不过期",
     )
+    read_only: bool = Field(
+        default=False,
+        description="是否开启只读模式；开启后仅允许安全只读操作，即使归属超级管理员也禁止写入与原生管理员工具",
+    )
+    scopes: list[McpKeyScope] | None = Field(
+        default=None,
+        description="可选权限分类子集（discovery/search/subscribe/manage）；为空时继承账号实时权限，非空时取交集",
+    )
 
     @field_validator("name")
     @classmethod
@@ -42,6 +53,21 @@ class McpApiKeyCreateRequest(BaseModel):
             raise ValueError("密钥名称不能为空")
         return normalized
 
+    @field_validator("scopes")
+    @classmethod
+    def _normalize_scopes(cls, value: list[McpKeyScope] | None) -> list[McpKeyScope] | None:
+        """
+        去重并按固定顺序规范化可选权限分类列表；空列表视为未限定（继承账号实时权限）。
+
+        :param value: 请求提交的可选权限分类列表
+        :return: 规范化后的非空分类列表或 None
+        """
+        if not value:
+            return None
+        order: tuple[McpKeyScope, ...] = ("discovery", "search", "subscribe", "manage")
+        selected = set(value)
+        return [category for category in order if category in selected]
+
 
 class McpApiKeyInfo(BaseModel):
     """
@@ -51,6 +77,11 @@ class McpApiKeyInfo(BaseModel):
     key_id: UUID = Field(description="服务端生成的随机密钥唯一标识")
     name: str = Field(description="密钥备注名称")
     key_prefix: str = Field(description="脱敏展示前缀，仅用于客户端核对，无法用于认证")
+    read_only: bool = Field(default=False, description="是否限制为只读模式")
+    scopes: list[McpKeyScope] | None = Field(
+        default=None,
+        description="该密钥声明的权限分类子集；为空表示按归属账号实时权限生效",
+    )
     created_at: float = Field(gt=0, allow_inf_nan=False, description="创建时间的 UTC Unix 秒")
     expires_at: float | None = Field(
         default=None,

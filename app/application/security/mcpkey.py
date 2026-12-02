@@ -1,23 +1,28 @@
 """
-用户个人 MCP API 密钥的签发、列举、吊销与实时身份认证用例。
+用户个人 MCP API 密钥的签发、列举、吊销、最小权限交集计算、限流与实时身份认证用例。
 
 个人密钥仅用于 MCP 入口，采用 ``mpm_<uuid>.<256bit>`` 格式并在数据库仅保存
-SHA-256 摘要；每次认证均实时核验密钥有效性、不可变账号身份、账号启用状态及最新权限。
+SHA-256 摘要；每次认证均实时核验密钥有效性、不可变账号身份、账号启用状态及最新权限，
+并与单把密钥声明的只读开关及权限分类子集取交集（只收敛、不提权）。
 """
 
 import hashlib
 import hmac
+import math
 import re
 import secrets
+import threading
 import time
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from typing import Protocol, TypeAlias
+from typing import Any, Protocol, TypeAlias, cast
 from uuid import UUID, uuid4
 
 from app.application.security.user import UserSnapshot
-from app.schemas.mcpkey import McpApiKeyCreated, McpApiKeyInfo
+from app.domain.authorization import WEB_PERMISSION_CATEGORIES, normalize_web_permissions
+from app.schemas.mcpkey import McpApiKeyCreated, McpApiKeyInfo, McpKeyScope
 
 # 个人 MCP API 密钥固定前缀，与主 JWT、全局 API_TOKEN 及小组件凭据严格区分。
 MCP_API_KEY_PREFIX = "mpm_"
@@ -27,6 +32,12 @@ MCP_API_KEY_LIMIT = 20
 MCP_API_KEY_MAX_LIFETIME_DAYS = 3650
 # 更新最近使用时间的最小节流间隔（秒），避免高频只读 MCP 调用产生写锁竞争。
 MCP_API_KEY_LAST_USED_TOUCH_INTERVAL = 60.0
+# 单把个人 MCP 密钥每分钟允许的默认最大请求数，防止异常循环或泄漏密钥刷爆后端。
+MCP_API_KEY_RATE_LIMIT_REQUESTS = 120
+# 个人 MCP 密钥限流滑动窗口长度（秒）。
+MCP_API_KEY_RATE_LIMIT_WINDOW_SECONDS = 60.0
+# 内存限流器跟踪的最大不同密钥数，防止内存无限增长。
+MCP_API_KEY_RATE_LIMIT_MAX_KEYS = 4096
 
 _OWNER = re.compile(r"[0-9a-f]{32}\Z")
 _TOKEN = re.compile(r"mpm_([0-9a-f-]{36})\.([A-Za-z0-9_-]{43})\Z")
@@ -42,6 +53,130 @@ def is_personal_mcp_key(credential: str | None) -> bool:
     return bool(credential and credential.startswith(MCP_API_KEY_PREFIX))
 
 
+def normalize_mcp_key_scopes(raw_scopes: Sequence[str] | str | None) -> tuple[McpKeyScope, ...] | None:
+    """
+    规范化个人 MCP 密钥的权限分类子集，忽略未知项并按固定顺序去重。
+
+    :param raw_scopes: 字符串（逗号分隔）或分类名称序列；为空时返回 None
+    :return: 规范化后的分类元组；未限定时返回 None
+    """
+    if raw_scopes is None:
+        return None
+    items = [part.strip() for part in raw_scopes.split(",")] if isinstance(raw_scopes, str) else list(raw_scopes)
+    selected = {item for item in items if item in WEB_PERMISSION_CATEGORIES}
+    if not selected:
+        return None
+    return tuple(cast(McpKeyScope, category) for category in WEB_PERMISSION_CATEGORIES if category in selected)
+
+
+def serialize_mcp_key_scopes(scopes: Sequence[str] | None) -> str | None:
+    """
+    将规范化的权限分类子集序列化为数据库存储文本。
+
+    :param scopes: 规范化后的权限分类序列
+    :return: 逗号分隔字符串；未限定时返回 None
+    """
+    normalized = normalize_mcp_key_scopes(scopes)
+    return ",".join(normalized) if normalized else None
+
+
+def effective_mcp_permissions(
+    user_is_superuser: bool,
+    user_permissions: Mapping[str, Any] | None,
+    *,
+    read_only: bool = False,
+    scopes: Sequence[str] | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """
+    计算个人 MCP 密钥在当前时刻的有效超级管理员身份与有效网页权限（取交集，只收敛不提权）。
+
+    当密钥开启 ``read_only`` 或显式限定 ``scopes`` 时，即使归属超级管理员也会收敛为
+    受限网页权限视图，从而禁止原生管理员工具与超管专属操作；未设任何收敛约束时保留账号实时身份。
+
+    :param user_is_superuser: 数据库实时超级管理员标记
+    :param user_permissions: 数据库实时网页权限字典
+    :param read_only: 该密钥是否开启只读模式
+    :param scopes: 该密钥声明的权限分类子集；为空表示不按分类裁剪
+    :return: ``(有效超级管理员标记, 有效归一化网页权限字典)`` 二元组
+    """
+    normalized_user = normalize_web_permissions(user_permissions)
+    normalized_scopes = normalize_mcp_key_scopes(scopes)
+    if not read_only and normalized_scopes is None:
+        return bool(user_is_superuser), normalized_user
+
+    scoped_permissions: dict[str, Any] = {}
+    for category in WEB_PERMISSION_CATEGORIES:
+        user_has_category = True if user_is_superuser else bool(normalized_user.get(category))
+        key_allows_category = True if normalized_scopes is None else (category in normalized_scopes)
+        scoped_permissions[category] = user_has_category and key_allows_category
+    scoped_permissions["features"] = {} if user_is_superuser else dict(normalized_user["features"])
+    return False, scoped_permissions
+
+
+class McpKeyRateLimiter:
+    """
+    按个人 MCP 密钥标识隔离的有界滑动窗口限流器（仅存进程内存）。
+    """
+
+    def __init__(
+        self,
+        *,
+        max_requests: int = MCP_API_KEY_RATE_LIMIT_REQUESTS,
+        window_seconds: float = MCP_API_KEY_RATE_LIMIT_WINDOW_SECONDS,
+        max_keys: int = MCP_API_KEY_RATE_LIMIT_MAX_KEYS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """
+        初始化个人 MCP 密钥限流参数。
+
+        :param max_requests: 单个窗口内允许的最大请求次数
+        :param window_seconds: 滑动窗口时长（秒）
+        :param max_keys: 内存中最多追踪的不同密钥数，超出时淘汰最旧空窗或最早访问的密钥
+        :param clock: 单调时钟来源，便于离线单测精确推进时间
+        """
+        self._max_requests = max(1, int(max_requests))
+        self._window_seconds = max(1.0, float(window_seconds))
+        self._max_keys = max(16, int(max_keys))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = {}
+
+    def check(self, key_id: str) -> int | None:
+        """
+        校验指定个人密钥本次请求是否超限；未超限时记录本次时间戳。
+
+        :param key_id: 个人 MCP 密钥 UUID
+        :return: 放行返回 None；超限时返回建议重试等待秒数（至少 1 秒）
+        """
+        now = self._clock()
+        cutoff = now - self._window_seconds
+        with self._lock:
+            bucket = self._buckets.get(key_id)
+            if bucket is None:
+                if len(self._buckets) >= self._max_keys:
+                    oldest_key = next(iter(self._buckets))
+                    del self._buckets[oldest_key]
+                bucket = deque()
+                self._buckets[key_id] = bucket
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self._max_requests:
+                retry_after = math.ceil(self._window_seconds - (now - bucket[0]))
+                return max(1, retry_after)
+            bucket.append(now)
+            return None
+
+    def reset(self) -> None:
+        """
+        清空全部内存限流计数，仅供隔离测试清理状态使用。
+        """
+        with self._lock:
+            self._buckets.clear()
+
+
+DEFAULT_MCP_KEY_RATE_LIMITER = McpKeyRateLimiter()
+
+
 @dataclass(frozen=True, slots=True)
 class McpApiKeyRecord:
     """
@@ -54,6 +189,8 @@ class McpApiKeyRecord:
     :param key_prefix: 仅用于界面展示的脱敏前缀
     :param secret_digest: 完整个人密钥的 SHA-256 十六进制摘要，不进入 repr
     :param created_at: 创建时间的 UTC Unix 秒
+    :param read_only: 是否开启只读模式
+    :param scopes: 可选权限分类子集元组；为空表示继承账号实时权限
     :param expires_at: 可选到期时间的 UTC Unix 秒；为空表示不过期
     :param last_used_at: 最近使用时间的 UTC Unix 秒；尚未使用时为空
     """
@@ -65,6 +202,8 @@ class McpApiKeyRecord:
     key_prefix: str
     secret_digest: str = field(repr=False)
     created_at: float
+    read_only: bool = False
+    scopes: tuple[McpKeyScope, ...] | None = None
     expires_at: float | None = None
     last_used_at: float | None = None
 
@@ -206,6 +345,8 @@ class McpKeyAuthService:
             key_id=UUID(record.key_id),
             name=record.name,
             key_prefix=record.key_prefix,
+            read_only=record.read_only,
+            scopes=list(record.scopes) if record.scopes else None,
             created_at=record.created_at,
             expires_at=record.expires_at,
             last_used_at=record.last_used_at,
@@ -249,6 +390,8 @@ class McpKeyAuthService:
         *,
         name: str,
         expires_in_days: int | None = None,
+        read_only: bool = False,
+        scopes: Sequence[str] | None = None,
     ) -> McpApiKeyCreated:
         """
         为当前激活用户签发一把新的个人 MCP API 密钥，仅在事务提交后返回一次明文。
@@ -257,6 +400,8 @@ class McpKeyAuthService:
         :param owner: 当前登录用户的不可变身份
         :param name: 规范化后的密钥备注名称
         :param expires_in_days: 可选有效天数；为空表示不设到期时间
+        :param read_only: 是否限制为只读模式
+        :param scopes: 可选权限分类子集；为空表示按账号实时权限生效
         :return: 包含一次性完整密钥及元数据的创建结果
         :raises McpKeyAccessError: 名称非法、账号失效或达到数量上限时抛出对应状态码
         """
@@ -266,6 +411,7 @@ class McpKeyAuthService:
         if expires_in_days is not None and not 1 <= expires_in_days <= MCP_API_KEY_MAX_LIFETIME_DAYS:
             raise McpKeyAccessError(400, f"有效天数须在 1 至 {MCP_API_KEY_MAX_LIFETIME_DAYS} 天之间")
 
+        normalized_scopes = normalize_mcp_key_scopes(scopes)
         now = self._clock()
         expires_at = now + expires_in_days * 86400 if expires_in_days is not None else None
         key_id = uuid4()
@@ -279,6 +425,8 @@ class McpKeyAuthService:
             key_prefix=key_prefix,
             secret_digest=hashlib.sha256(secret.encode()).hexdigest(),
             created_at=now,
+            read_only=bool(read_only),
+            scopes=normalized_scopes,
             expires_at=expires_at,
             last_used_at=None,
         )
@@ -295,6 +443,8 @@ class McpKeyAuthService:
             key_id=key_id,
             name=record.name,
             key_prefix=record.key_prefix,
+            read_only=record.read_only,
+            scopes=list(record.scopes) if record.scopes else None,
             created_at=record.created_at,
             expires_at=record.expires_at,
             last_used_at=None,
@@ -372,6 +522,8 @@ class McpKeyAuthService:
                     key_prefix=record.key_prefix,
                     secret_digest=record.secret_digest,
                     created_at=record.created_at,
+                    read_only=record.read_only,
+                    scopes=record.scopes,
                     expires_at=record.expires_at,
                     last_used_at=now,
                 )
