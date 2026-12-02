@@ -190,3 +190,60 @@ async def test_concurrent_contexts_do_not_exchange_account_identity():
     assert first.kwargs["storage"] == "smb"
     assert second is None
     assert prepare_module_provider_call("delete_file", plugin, (), {"storage": "storage-b"}) is not None
+
+
+def test_type_alias_call_freezes_host_account_but_preserves_legacy_result(storage_snapshot):
+    """
+    宿主调用中途改序不改变账号，旧插件和旧调用方仍使用类型视图，结果对象保持独立。
+    """
+    cached = FileItem(storage="storage-a", path="/films/", children=[
+        FileItem(storage="storage-a", path="/films/a.mkv"),
+    ])
+    source = FileItem(storage="smb", path="/films/")
+    legacy = Mock(return_value=None)
+    seen = []
+
+    def host(*, fileitem, recursion):
+        """
+        模拟网络请求期间配置改序，并返回宿主持有的缓存对象。
+        """
+        seen.append((fileitem.storage, recursion))
+        storage_snapshot.reverse()
+        assert fileitem.storage == "storage-a"
+        return [cached]
+
+    dispatcher, errors = _dispatcher("list_files", legacy, host)
+
+    @storage_module_invocation("list_files")
+    def call(fileitem):
+        """
+        保持链签名并通过真实调度器执行插件与宿主。
+        """
+        return dispatcher.dispatch("list_files", fileitem=fileitem, recursion=False)
+
+    result = call(source)
+    assert seen == [("storage-a", False)]
+    assert legacy.call_args.kwargs["fileitem"].storage == "smb"
+    assert result[0].storage == result[0].children[0].storage == "smb"
+    assert source.storage == "smb"
+    assert cached.storage == cached.children[0].storage == "storage-a"
+    errors.assert_not_called()
+
+
+def test_type_alias_keyword_storage_is_bound_before_host_side_effect(storage_snapshot):
+    """
+    只有 storage 参数的管理动作同样在入口冻结 ID，之后改序也只操作原账号。
+    """
+    observed = []
+
+    @storage_module_invocation("storage_manage")
+    def manage(storage, action):
+        """
+        模拟执行有副作用的存储动作。
+        """
+        storage_snapshot.reverse()
+        observed.append((storage, action))
+        return {"success": True}
+
+    assert manage(storage="smb", action="reset") == {"success": True}
+    assert observed == [("storage-a", "reset")]

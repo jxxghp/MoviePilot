@@ -728,7 +728,9 @@
     "无效实例地址": "Invalid instance address",
     "无效实例主机": "Invalid instance host",
     "无效实例路径": "Invalid instance path",
-    "无效实例端口": "Invalid instance port"
+    "无效实例端口": "Invalid instance port",
+    "存储实例 ID 不能是单个英文字母，避免与 Windows 盘符冲突": "A storage instance ID cannot be a single letter because it conflicts with Windows drive letters",
+    "保存路径匹配多个存储，请选择明确的存储目录": "The path matches multiple storage instances. Select a specific storage directory"
   },
   "message_patterns": [
     {

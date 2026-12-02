@@ -173,6 +173,8 @@ def test_concurrent_instance_updates_and_additions_do_not_lose_records(configura
     [{"type": "smb", "id": "smb"}],
     [{"type": "u115", "id": "smb"}],
     [{"type": "smb", "id": "../../escape"}],
+    [{"type": "smb", "id": "C"}],
+    [{"type": "smb", "id": "z"}],
     [{"type": "smb", "id": "abc"}, {"type": "smb", "id": "abc"}],
 ])
 def test_invalid_identity_or_second_local_is_rejected_without_rewriting(records):

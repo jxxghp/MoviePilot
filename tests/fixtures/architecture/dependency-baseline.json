@@ -950,8 +950,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10751,
-  "edge_sha256": "ad86b77e08c058cd581a14b9bd72d7fa5933eb9e9c64c54ac3a1eb987748f985",
+  "edge_count": 10752,
+  "edge_sha256": "555d403995fced31236acf5a5f6e1fae4831ddf45aca8744a054a1ec0ccac780",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -7717,6 +7717,7 @@
     "app.modules -> app.runtime.log",
     "app.modules -> app.runtime.reload",
     "app.modules -> app.schemas",
+    "app.modules -> app.schemas.file",
     "app.modules -> app.schemas.message",
     "app.modules -> app.schemas.system",
     "app.modules -> app.schemas.types",

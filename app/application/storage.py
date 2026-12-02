@@ -8,7 +8,7 @@ import inspect
 import re
 from collections import defaultdict
 from functools import partial, wraps
-from typing import Any, Callable, Mapping, Optional, ParamSpec, Sequence, TypeVar
+from typing import Any, Callable, Mapping, Optional, ParamSpec, Sequence, TypeVar, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from app.application.configuration import (
@@ -74,6 +74,8 @@ def _validate_storage_id(record: dict[str, Any], storage_types: set[str]) -> Non
     instance_id = record["id"]
     if not isinstance(instance_id, str) or not _INSTANCE_ID_PATTERN.fullmatch(instance_id):
         raise ValueError("存储实例 ID 必须是 1 至 48 位字母、数字、点、下划线或连字符")
+    if len(instance_id) == 1 and instance_id.isascii() and instance_id.isalpha():
+        raise ValueError("存储实例 ID 不能是单个英文字母，避免与 Windows 盘符冲突")
     if record.get("type") == "local":
         if instance_id != "local":
             raise ValueError("本地存储实例 ID 必须是 local")
@@ -260,6 +262,20 @@ class StorageHelper:
         conf = self.get_storage(storage)
         return (conf.type or storage) if conf is not None else storage
 
+    @staticmethod
+    def get_storage_references() -> dict[str, str]:
+        """
+        从一份配置快照生成精确 ID 和类型首项的解析表，供同一次权限或目录匹配使用。
+
+        :return: 所有已配置 ID 及类型别名到稳定 ID 的映射；未知引用由调用方原样保留
+        """
+        storages = StorageHelper.get_storagies()
+        references = {item.id: item.id for item in storages if item.id}
+        for item in storages:
+            if item.type:
+                references.setdefault(item.type, item.id or item.type)
+        return references
+
     def is_same_storage(self, left: Optional[str], right: Optional[str]) -> bool:
         """
         比较实例身份，使旧类型别名和对应首实例 ID 可匹配，两个不同账号始终区分。
@@ -268,7 +284,8 @@ class StorageHelper:
             return True
         if not left or not right:
             return False
-        return self.get_storage_id(left) == self.get_storage_id(right)
+        references = self.get_storage_references()
+        return references.get(left, left) == references.get(right, right)
 
     def set_storage(self, storage: str, conf: dict[str, object]) -> None:
         """
@@ -482,12 +499,22 @@ def storage_module_invocation(*methods: str) -> Callable[[Callable[_P, _T]], Cal
             """
             从公开参数提取引用，未知或空引用继续由原方法处理。
             """
-            parameters = signature.bind(*args, **kwargs).arguments
+            bound = signature.bind(*args, **kwargs)
+            parameters = bound.arguments
             storage = parameters.get("storage") or getattr(parameters.get("fileitem"), "storage", None)
             if not isinstance(storage, str) or not storage:
                 return function(*args, **kwargs)
-            with module_provider_call_policy(StorageModuleCallPolicy(storage, methods=methods)):
-                return function(*args, **kwargs)
+            policy = StorageModuleCallPolicy(storage, methods=methods)
+            with module_provider_call_policy(policy):
+                if policy.storage_id == storage:
+                    return function(*args, **kwargs)
+                # 宿主整个调用使用入口快照的 ID；旧插件仍由 policy 得到类型兼容视图。
+                for key, value in tuple(parameters.items()):
+                    parameters[key] = policy.storage_id if key == "storage" else _storage_reference_view(
+                        value, {storage}, policy.storage_id,
+                    )
+                result = function(*bound.args, **bound.kwargs)
+                return cast(_T, _storage_reference_view(result, {storage, policy.storage_id}, storage, strict=True))
 
         return invoke
 

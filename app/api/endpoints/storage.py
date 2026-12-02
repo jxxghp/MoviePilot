@@ -36,6 +36,7 @@ from app.runtime.localization import LocaleHelper
 from app.runtime.progress import ProgressHelper
 from app.schemas.common import ManageRequest as _SchemaManageRequest
 from app.schemas.file import FileItem as _SchemaFileItem
+from app.schemas.file import FileURI as _SchemaFileURI
 from app.schemas.response import Response as _SchemaResponse
 from app.schemas.storage import StorageCatalogOption as _SchemaStorageCatalogOption
 from app.schemas.storage import StorageInstanceSettings as _SchemaStorageInstanceSettings
@@ -273,15 +274,25 @@ def _split_agent_storage_path(value: Optional[str], default_storage: str) -> tup
     Agent 端点不应把用户提交的路径直接交给存储提供方；这里先统一
     ``storage:/path`` 与 ``/path`` 两种表示，后续只和已配置目录根比较。
     """
-    raw = str(value or "/").strip() or "/"
-    storage = default_storage or StorageSchema.Local.value
-    for storage_schema in StorageSchema:
-        prefix = f"{storage_schema.value}:"
-        if raw.startswith(prefix):
-            storage = storage_schema.value
-            raw = raw[len(prefix):] or "/"
-            break
-    return storage, raw
+    raw = str(value or "/")
+    if not raw.strip():
+        raw = "/"
+    storage, path = _SchemaFileURI.split_uri(raw, default_storage or StorageSchema.Local.value)
+    return storage, path or "/"
+
+
+def _canonical_storage_item(fileitem: _SchemaFileItem) -> _SchemaFileItem:
+    """
+    在权限检查和提供方查询前统一 URI 表示，并冻结类型别名当前指向的账号。
+
+    :param fileitem: 客户端输入；不原地改写输入或其子条目
+    :return: 路径和存储身份一致的文件项，之后配置改序不会改变本次访问账号
+    """
+    storage, path = _split_agent_storage_path(fileitem.path, fileitem.storage or "local")
+    storage = StorageHelper().get_storage_id(storage)
+    if storage == fileitem.storage and path == fileitem.path:
+        return fileitem
+    return fileitem.model_copy(update={"storage": storage, "path": path})
 
 
 def _is_path_below(root: Path, target: Path) -> bool:
@@ -303,10 +314,12 @@ def _is_agent_storage_path_allowed(fileitem: _SchemaFileItem) -> bool:
     路径都按真实路径比较，以阻止通过符号链接逃逸本地配置根目录。
     """
     try:
+        references = StorageHelper.get_storage_references()
         requested_storage, requested_raw_path = _split_agent_storage_path(
             fileitem.path,
             fileitem.storage or StorageSchema.Local.value,
         )
+        requested_storage = references.get(requested_storage, requested_storage)
         configured_roots: list[tuple[str, str]] = []
         for directory in DirectoryHelper.get_dirs():
             for path_value, storage_value in (
@@ -319,7 +332,7 @@ def _is_agent_storage_path_allowed(fileitem: _SchemaFileItem) -> bool:
                     path_value,
                     storage_value or StorageSchema.Local.value,
                 )
-                configured_roots.append((root_storage, root_raw_path))
+                configured_roots.append((references.get(root_storage, root_storage), root_raw_path))
 
         if requested_storage == StorageSchema.Local.value:
             requested_path = Path(requested_raw_path).expanduser()
@@ -410,9 +423,7 @@ def _storage_identity_matches(
     ``drive_id``，所以凡是客户端提交了这些标识，都必须与服务端回执
     完全一致；缺少服务端回执时拒绝继续操作。
     """
-    if (requested.storage or StorageSchema.Local.value) != (
-        actual.storage or StorageSchema.Local.value
-    ):
+    if not StorageHelper().is_same_storage(requested.storage or "local", actual.storage or "local"):
         return False
     for field in ("fileid", "drive_id"):
         requested_value = getattr(requested, field, None)
@@ -431,6 +442,7 @@ def _resolve_verified_storage_item(
     候选对象，底层实际操作必须使用同一个已核验的 ``FileItem``，避免
     合法路径搭配另一组远端文件 ID 或云盘空间标识。
     """
+    fileitem = _canonical_storage_item(fileitem)
     if not _is_agent_storage_path_allowed(fileitem):
         return None
     try:
@@ -470,6 +482,7 @@ def _ensure_manage_storage_item(
     超级管理员沿用原有完整文件管理能力；其他管理用户必须使用按路径
     查询并完成身份绑定的对象，失败时拒绝访问。
     """
+    fileitem = _canonical_storage_item(fileitem)
     if not hasattr(current_user, "is_superuser") or current_user.is_superuser:
         return fileitem
     actual = _resolve_verified_storage_item(fileitem)

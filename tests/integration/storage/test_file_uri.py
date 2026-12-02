@@ -2,6 +2,8 @@
 验证文件 URI 拆分及 Windows、POSIX 路径规范化。
 """
 
+import pytest
+
 from app.schemas.file import FileURI
 
 
@@ -64,3 +66,30 @@ def test_from_uri_storage_prefix_with_relative_path() -> None:
 
     assert file_uri.storage == "rclone"
     assert file_uri.path == "/media/anime"
+
+
+@pytest.mark.parametrize("reference", ["storage-cloud-a", "storage.cloud_2", "custom-drive", "115", "1"])
+def test_instance_and_plugin_uri_round_trip(reference: str) -> None:
+    """
+    实例与插件前缀往返保留身份，不能退化成本地同名路径。
+    """
+    value = f"{reference}:/library/影片.mkv"
+    assert FileURI.from_uri(value) == FileURI(storage=reference, path="/library/影片.mkv")
+    assert FileURI.from_uri(value).uri == value
+
+
+@pytest.mark.parametrize("value", ["C:/Movies", "C:\\Movies", "C:Movies", "Z:"])
+def test_raw_split_keeps_windows_drive_semantics(value: str) -> None:
+    """
+    安全边界拿到原始 Windows 路径后自行校验绝对路径，不把盘符解析为存储。
+    """
+    assert FileURI.split_uri(value) == ("local", value)
+
+
+def test_raw_split_preserves_parent_segments_and_empty_remote_root() -> None:
+    """
+    拆分不消除上级目录片段或空路径，避免提前规范化掩盖越界输入。
+    """
+    assert FileURI.split_uri("storage-a:/allowed/../secret") == ("storage-a", "/allowed/../secret")
+    assert FileURI.split_uri("custom-drive:") == ("custom-drive", "")
+    assert FileURI.split_uri("/library", "storage-a") == ("storage-a", "/library")
