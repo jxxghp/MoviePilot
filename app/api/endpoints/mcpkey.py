@@ -16,7 +16,11 @@ from app.api.dependencies.mcpkey import (
     mcp_key_http_error,
 )
 from app.api.principal import ApiPrincipal
-from app.api.response import ResponseAPIRouter
+from app.api.response import (
+    CompatibleCountParam,
+    CompatiblePageParam,
+    ResponseAPIRouter,
+)
 from app.application.security.mcpkey import McpKeyAccessError, McpKeyAuthService
 from app.schemas.mcpkey import (
     McpApiKeyCreated as _SchemaMcpApiKeyCreated,
@@ -67,6 +71,8 @@ def list_my_mcp_keys(
     response: Response,
     current_user: ApiPrincipal = Depends(_require_local_web_user),
     service: McpKeyAuthService = Depends(get_mcp_key_service),
+    page: CompatiblePageParam = None,
+    count: CompatibleCountParam = None,
 ) -> _SchemaResponse[list[_SchemaMcpApiKeyInfo]]:
     """
     返回当前登录账号名下的全部个人 MCP API 密钥脱敏清单。
@@ -74,8 +80,11 @@ def list_my_mcp_keys(
     :param response: 附加禁止缓存响应头
     :param current_user: 当前已认证本地用户
     :param service: 个人 MCP 密钥管理服务
+    :param page: 可选兼容分页页码；与 ``count`` 同时省略时返回全量
+    :param count: 可选兼容分页每页条数
     :return: 不含明文与摘要的密钥列表
     """
+    del page, count
     response.headers.update(MCP_KEY_CACHE_HEADERS)
     try:
         items = service.list_user_keys(current_user.id, current_user.notification_identity)
@@ -155,6 +164,8 @@ def list_user_mcp_keys(
     response: Response,
     _admin: ApiPrincipal = Depends(_require_local_web_superuser),
     service: McpKeyAuthService = Depends(get_mcp_key_service),
+    page: CompatiblePageParam = None,
+    count: CompatibleCountParam = None,
 ) -> _SchemaResponse[list[_SchemaMcpApiKeyInfo]]:
     """
     供系统管理员审计指定用户持有的个人 MCP API 密钥元数据。
@@ -163,8 +174,11 @@ def list_user_mcp_keys(
     :param response: 附加禁止缓存响应头
     :param _admin: 当前已认证超级管理员
     :param service: 个人 MCP 密钥管理服务
+    :param page: 可选兼容分页页码；与 ``count`` 同时省略时返回全量
+    :param count: 可选兼容分页每页条数
     :return: 目标用户的脱敏密钥清单
     """
+    del page, count
     response.headers.update(MCP_KEY_CACHE_HEADERS)
     try:
         items = service.list_keys_for_admin(user_id)
