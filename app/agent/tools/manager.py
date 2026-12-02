@@ -8,6 +8,7 @@ import asyncio
 import json
 import threading
 import uuid
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from app.agent.terminal.ownership import (
@@ -510,6 +511,118 @@ class MoviePilotToolsManager:
                 observation,
                 result,
             )
+        return str_result
+
+    async def call_user_api_tool(
+        self,
+        *,
+        user_id: int,
+        username: str,
+        owner: str,
+        is_admin: bool,
+        permissions: Mapping[str, Any],
+        key_id: str,
+        arguments: Dict[str, Any],
+    ) -> str:
+        """
+        使用个人 MCP API 密钥对应的真实用户身份与实时权限执行 ``moviepilot_api``。
+
+        :param user_id: 通过个人密钥认证解析的本地用户主键
+        :param username: 对应用户的账号名称
+        :param owner: 对应用户的不可变身份标识
+        :param is_admin: 当前用户的实时超级管理员状态
+        :param permissions: 当前用户的实时网页权限映射
+        :param key_id: 本次认证使用的个人密钥 UUID
+        :param arguments: 待规范化和执行的 ``moviepilot_api`` 参数
+        :return: 格式化后的工具执行结果文本
+        """
+        from app.agent.policy.contracts import (
+            AuthSource,
+            PrincipalType,
+            ToolOrigin,
+            ToolPolicyContext,
+        )
+        from app.agent.policy.orchestrator import DEFAULT_TOOL_POLICY_ORCHESTRATOR, call_policy_hook
+        from app.agent.tools.base import (
+            ToolExecutionTimeoutError,
+            format_tool_result_for_agent,
+        )
+        from app.agent.tools.impl.api import MoviePilotApiTool
+
+        session_id = f"mcp-key:{key_id}"
+        agent_context: Dict[str, Any] = {
+            "is_admin": is_admin,
+            "web_user_active": True,
+            "web_user_permissions": dict(permissions),
+            "execution_user_id": user_id,
+            "execution_user_identity": owner,
+        }
+        tool_instance = MoviePilotApiTool(
+            session_id=session_id,
+            user_id=str(user_id),
+            data=self._data,
+        )
+        tool_instance.set_message_attr(channel=None, source="mcp_user", username=username)
+        tool_instance.set_agent_context(agent_context)
+        policy_orchestrator = self.policy_orchestrator or DEFAULT_TOOL_POLICY_ORCHESTRATOR
+        policy_context = ToolPolicyContext(
+            session_id=session_id,
+            user_id=str(user_id),
+            origin=ToolOrigin.OPERATOR_DIRECT,
+            principal_type=PrincipalType.HUMAN,
+            auth_source=AuthSource.AGENT_TOKEN,
+            channel=None,
+            source="mcp_user",
+            agent_context=agent_context,
+        )
+        observation = None
+        try:
+            normalized_arguments = self._normalize_arguments(tool_instance, arguments)
+            observation = call_policy_hook(
+                "start",
+                policy_orchestrator.start,
+                context=policy_context,
+                tool=tool_instance,
+                arguments=normalized_arguments,
+            )
+            result = await tool_instance.run_with_timeout(**normalized_arguments)
+            str_result = format_tool_result_for_agent(
+                result,
+                tool_name=tool_instance.name,
+                max_chars=getattr(tool_instance, "result_max_chars", None),
+            )
+        except asyncio.CancelledError as e:
+            if observation is not None:
+                call_policy_hook("cancel", policy_orchestrator.fail, observation, e)
+            raise
+        except ToolExecutionTimeoutError as e:
+            receipt = call_policy_hook("fail", policy_orchestrator.fail, observation, e) if observation else None
+            error_summary = self._summarize_error(e)
+            logger.warning(error_summary)
+            return format_tool_result_for_agent(
+                {
+                    "error": error_summary,
+                    "execution_outcome": receipt.outcome.value if receipt else "unknown",
+                    "recovery": "工具结果未知时先核验实际状态，不要直接重复可能产生副作用的调用。",
+                },
+                tool_name=tool_instance.name,
+                max_chars=getattr(tool_instance, "result_max_chars", None),
+            )
+        except Exception as e:
+            if observation is not None:
+                call_policy_hook("fail", policy_orchestrator.fail, observation, e)
+            error_summary = self._summarize_error(e)
+            logger.error(f"用户 MCP 调用工具 {tool_instance.name} 时发生错误: {error_summary}")
+            return json.dumps(
+                {
+                    "error": f"调用工具 '{tool_instance.name}' 时发生错误: {error_summary}",
+                    "execution_outcome": "failed",
+                    "recovery": "根据错误信息修正输入或改用正确工具后重试；不要重复提交未确认的写入。",
+                },
+                ensure_ascii=False,
+            )
+        if observation is not None:
+            call_policy_hook("finish", policy_orchestrator.finish, observation, result)
         return str_result
 
     async def close(self) -> bool:

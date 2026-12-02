@@ -173,6 +173,22 @@ class MoviePilotApiTool(MoviePilotTool):
             and self._source not in {"api", "openai", "openai.responses", "anthropic"}
         )
 
+    def _is_scoped_mcp_user_session(self) -> bool:
+        """
+        判断当前工具调用是否来自用户个人 MCP API 密钥认证的受限会话。
+
+        :return: 来源为 ``mcp_user`` 时返回 True
+        """
+        return self._source == "mcp_user"
+
+    def _uses_web_user_permissions(self) -> bool:
+        """
+        判断当前会话是否必须严格按网页用户实时权限执行操作门禁。
+
+        :return: 直接网页会话或个人 MCP 密钥会话返回 True
+        """
+        return self._is_direct_web_session() or self._is_scoped_mcp_user_session()
+
     def _get_resolved_web_permissions(self) -> dict[str, Any]:
         """
         读取当前直接网页会话的实时归一化权限。
@@ -347,7 +363,7 @@ class MoviePilotApiTool(MoviePilotTool):
         :param body: 请求体
         :return: 拒绝时的 JSON 错误响应；允许时返回 None
         """
-        if self._is_direct_web_session():
+        if self._uses_web_user_permissions():
             if self._agent_context.get("web_user_active") is False:
                 message = "当前 MoviePilot 用户已停用，请联系管理员启用该用户后重试。"
                 self._record_identity_error(message)
@@ -524,8 +540,8 @@ class MoviePilotApiTool(MoviePilotTool):
         self._resolved_web_permissions = None
         if self._executor is not None:
             return self._executor, await self.is_admin_user()
-        is_direct_web = self._is_direct_web_session()
-        effective_public_read_only = public_read_only and not is_direct_web
+        is_scoped_user = self._uses_web_user_permissions()
+        effective_public_read_only = public_read_only and not is_scoped_user
         if effective_public_read_only and not isinstance(self._agent_context.get("execution_user_id"), int):
             user_id, username, is_admin = await self._resolve_superuser_integration_identity()
         else:
