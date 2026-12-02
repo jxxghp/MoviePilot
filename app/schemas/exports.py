@@ -333,6 +333,7 @@ SCHEMA_EXPORTS = {
     'MusicAlbumInfo': ('app.schemas.music', 'MusicAlbumInfo'),
     'MusicArtistInfo': ('app.schemas.music', 'MusicArtistInfo'),
     'MusicEntityType': ('app.schemas.music', 'MusicEntityType'),
+    'MusicIdentityResolveEventData': ('app.schemas.event', 'MusicIdentityResolveEventData'),
     'MusicInfo': ('app.schemas.transfer', 'MusicInfo'),
     'MusicLibraryStatus': ('app.schemas.music', 'MusicLibraryStatus'),
     'MusicLibraryStatusRequest': ('app.schemas.music', 'MusicLibraryStatusRequest'),
