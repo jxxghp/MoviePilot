@@ -18,6 +18,7 @@ from app.adapters.mediastream import (
     _find_subtitle_path,
     _is_audio_path,
     _is_file_stream_ticket,
+    _merge_stream_user_agent,
     _remote_stream_response,
     _resolve_file_stream_ticket,
     _resolve_storage_file_stream_ticket,
@@ -966,15 +967,15 @@ def stream_item_content(
         user_token=user_cred.token if user_cred else None,
     )
     range_header = request.headers.get("range")
+    client_user_agent = request.headers.get("user-agent")
     head_only = request.method.upper() == "HEAD"
     upstream_headers = session_state.upstream_headers if session_state and session_state.upstream_headers else None
     if source_type == "server":
+        server_headers = _merge_stream_user_agent(upstream_headers, client_user_agent)
         try:
-            if upstream_headers:
-                return _remote_stream_response(
-                    str(source), range_header, configured_hosts, extra_headers=upstream_headers, head_only=head_only
-                )
-            return _remote_stream_response(str(source), range_header, configured_hosts, head_only=head_only)
+            return _remote_stream_response(
+                str(source), range_header, configured_hosts, extra_headers=server_headers, head_only=head_only
+            )
         except HTTPException as error:
             if not path or error.status_code not in {status.HTTP_404_NOT_FOUND, status.HTTP_501_NOT_IMPLEMENTED}:
                 raise
@@ -990,11 +991,12 @@ def stream_item_content(
         if stream_url_result:
             stream_url, storage_headers = stream_url_result
             hosts = _configured_stream_hosts(None, include_media_servers=True)
+            merged_storage_headers = _merge_stream_user_agent(storage_headers or None, client_user_agent)
             return _remote_stream_response(
                 stream_url,
                 range_header,
                 hosts,
-                extra_headers=storage_headers or None,
+                extra_headers=merged_storage_headers,
                 head_only=head_only,
             )
         seekable_result = chain.open_file_stream(storage_file)
@@ -1007,7 +1009,10 @@ def stream_item_content(
         raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="该存储暂不支持在线流式播放")
     if source_type == "file":
         return _file_stream_response(Path(source), range_header, head_only=head_only)
-    return _remote_stream_response(str(source), range_header, configured_hosts, head_only=head_only)
+    remote_headers = _merge_stream_user_agent(None, client_user_agent)
+    return _remote_stream_response(
+        str(source), range_header, configured_hosts, extra_headers=remote_headers, head_only=head_only
+    )
 
 
 @router.get(

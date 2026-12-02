@@ -13,6 +13,7 @@ from app.db.oper.plugininstance import PluginInstanceOper
 from app.db.oper.systemconfig import SystemConfigOper
 from app.db.plugin.container import PluginDatabaseHandle
 from app.db.plugin.registry import get_database as get_plugin_database
+from app.domain.plugin import plugin_notification_icon_reference
 from app.runtime.events import EventManager
 from app.schemas.message import Message
 from app.schemas.types import MessageType, NotificationChannel
@@ -465,10 +466,13 @@ class _PluginBase(metaclass=ABCMeta):
         :param native_image: 将 image 作为完整 JPG/PNG 原图发送；支持 HTTP(S)、Base64 或本地路径，无需判断渠道
         :param file_path: 本地附件路径；宿主负责渠道上传，发送后保留源文件
         :param file_name: 可选的附件展示名；为空时使用源文件名
-        :param kwargs: 可传 rich_content 通用结构化通知；宿主按渠道能力排版，不支持附件的渠道明确提示
+        :param kwargs: 可传 rich_content 通用结构化通知；宿主按渠道能力排版，不支持附件的渠道明确提示。
+            可传 icon 覆盖来源图标引用，缺省使用插件自身图标
         """
         if not link:
             link = settings.MP_DOMAIN(f"#/plugins?tab=installed&id={self.__class__.__name__}")
+        if not kwargs.get("icon"):
+            kwargs["icon"] = plugin_notification_icon_reference(getattr(self, "plugin_icon", None))
         self.chain.post_message(Message(
             channel=channel, mtype=mtype, title=title, text=text,
             image=str(image) if image is not None else None, native_image=native_image,

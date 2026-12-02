@@ -10605,6 +10605,8 @@
     "app.sdk.plugin.base -> app.db.plugin",
     "app.sdk.plugin.base -> app.db.plugin.container",
     "app.sdk.plugin.base -> app.db.plugin.registry",
+    "app.sdk.plugin.base -> app.domain",
+    "app.sdk.plugin.base -> app.domain.plugin",
     "app.sdk.plugin.base -> app.runtime",
     "app.sdk.plugin.base -> app.runtime.events",
     "app.sdk.plugin.base -> app.schemas",

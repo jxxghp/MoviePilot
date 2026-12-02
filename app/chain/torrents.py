@@ -826,8 +826,10 @@ class TorrentsChain(ChainBase):
         result = ensure_site_rss(domain, self.site_repository,
                                  expired_url=UrlUtils.normalize_http_url(site.get("rss")) if expired else None)
         if result.notify:
+            site_id = site.get("id")
             self.post_message(Message(
                 mtype=MessageType.SiteMessage, title=f"站点 {domain} RSS链接已过期，自动更新失败",
                 text=result.message, link=self.runtime_config.site_url,
+                icon=f"site:{site_id}" if isinstance(site_id, int) and site_id > 0 else None,
             ))
         return result
