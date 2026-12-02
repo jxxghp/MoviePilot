@@ -15,7 +15,7 @@ from unittest.mock import Mock
 import pytest
 import smbclient
 
-from app.application.storage import StorageHelper
+from app.application.storage import StorageHelper, StorageModuleCallPolicy
 from app.foundation.singleton import Singleton
 from app.modules.filemanager.module import FileManagerModule
 from app.modules.filemanager.storages import alist as alist_module
@@ -261,7 +261,7 @@ def test_module_routes_exact_identity_and_retries_all_unconverged_owners(configu
     assert second.storage_id == "storage-route-b"
     assert select("storage-not-configured") is None
     assert len(Provider.get_existing_instances()) == 2
-    assert select("smb").storage_id is None
+    assert select("smb") is first
     second.close.return_value = False
     assert module.stop() is False
     assert Provider.get_existing_instances() == (second,)
@@ -269,6 +269,29 @@ def test_module_routes_exact_identity_and_retries_all_unconverged_owners(configu
     second.close.return_value = True
     assert module.stop() is True
     assert Provider.get_existing_instances() == ()
+
+
+@pytest.mark.parametrize("mutation", ["delete", "retype"])
+def test_host_factory_rejects_invalid_frozen_identity(configurations, mutation):
+    """
+    宿主工厂也遵守冻结类型，删除或换型后不得构造原账号或兄弟账号客户端。
+    """
+    configurations.extend([StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")])
+    provider = Mock(schema=SimpleNamespace(value="smb"))
+    module = object.__new__(FileManagerModule)
+    module._storage_schemas = [provider]
+    module._support_storages = ["smb"]
+    with StorageModuleCallPolicy("smb").reference_scope():
+        if mutation == "delete":
+            configurations.pop(0)
+        else:
+            configurations[0] = StorageConf(id="nas-home", type="u115")
+        assert module._supports_storage("smb") is False
+        assert module._FileManagerModule__get_storage_oper("smb") is None
+        assert module._FileManagerModule__get_storage_oper("nas-home") is None
+        provider.assert_not_called()
+        assert module._FileManagerModule__get_storage_oper("nas-backup") is provider.return_value
+        provider.assert_called_once_with("nas-backup")
 
 
 @pytest.mark.parametrize("method,argument_kind", [

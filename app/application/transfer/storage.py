@@ -1,16 +1,51 @@
 """
-整理插件双端存储视图，隔离冻结输入和插件持有的结果对象。
+整理请求身份作用域与插件双端视图，隔离冻结输入和插件持有的结果对象。
 """
 
+import inspect
 from contextlib import contextmanager
-from typing import Any, Callable, Iterator, Mapping, Optional
+from functools import wraps
+from typing import Any, Callable, Iterator, Mapping, Optional, ParamSpec, TypeVar
 
 from app.application.storage import StorageModuleCallPolicy, StorageSnapshot
+from app.application.transfer.models import TransferPlanCheckpoint, TransferPlanningInput
 from app.runtime.invocation import ModuleProviderInvocation
 from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem, FileItemQueryResult
 from app.schemas.system import TransferDirectoryConf
 from app.schemas.transfer import TransferInfo
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def transfer_storage_invocation(function: Callable[_P, _T]) -> Callable[_P, _T]:
+    """
+    给宿主内部规划和执行入口建立身份作用域，不投影或改写冻结 DTO。
+
+    :param function: 接受 planning_input 或 checkpoint 的同步宿主方法
+    :return: 保留原签名、对象和返回值的入口包装
+    """
+    signature = inspect.signature(function)
+
+    @wraps(function)
+    def invoke(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        """
+        持久身份表优先于外层请求，旧任务只固定本次调用的当前首项。
+        """
+        arguments = signature.bind(*args, **kwargs).arguments
+        checkpoint = arguments.get("checkpoint")
+        planning_input = (checkpoint.planning_input if isinstance(checkpoint, TransferPlanCheckpoint)
+                          else arguments.get("planning_input"))
+        payload = (planning_input.options.get("_storage_identity")
+                   if isinstance(planning_input, TransferPlanningInput) else None)
+        snapshot = StorageSnapshot.capture(
+            snapshot=StorageSnapshot.from_payload(payload) if payload is not None else None,
+        )
+        with StorageModuleCallPolicy("local", methods=(), snapshot=snapshot).reference_scope():
+            return function(*args, **kwargs)
+
+    return invoke
 
 
 class TransferStorageCallPolicy:

@@ -950,8 +950,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10788,
-  "edge_sha256": "71ef1387dbb7adce568088a1c6140c011fb10f34a2e57ba429bc4c2e746965df",
+  "edge_count": 10791,
+  "edge_sha256": "7bea1d9de5e105aa4f00974708ea77031e5f7865f7902e85f7a5dbdbdba16643",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4851,6 +4851,8 @@
     "app.application.transfer.recovery -> app.schemas.types",
     "app.application.transfer.storage -> app.application",
     "app.application.transfer.storage -> app.application.storage",
+    "app.application.transfer.storage -> app.application.transfer",
+    "app.application.transfer.storage -> app.application.transfer.models",
     "app.application.transfer.storage -> app.runtime",
     "app.application.transfer.storage -> app.runtime.invocation",
     "app.application.transfer.storage -> app.schemas",
@@ -8116,6 +8118,7 @@
     "app.modules.filemanager.module -> app.application.storage",
     "app.modules.filemanager.module -> app.application.transfer",
     "app.modules.filemanager.module -> app.application.transfer.execution",
+    "app.modules.filemanager.module -> app.application.transfer.storage",
     "app.modules.filemanager.module -> app.application.transfer.workflow",
     "app.modules.filemanager.module -> app.domain",
     "app.modules.filemanager.module -> app.domain.context",

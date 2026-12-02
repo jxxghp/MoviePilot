@@ -10,8 +10,9 @@ from app.adapters.system.fsproxy import fsproxy
 from app.adapters.system.host import SystemUtils
 from app.application.directory import DirectoryHelper
 from app.application.messaging.message import MessageHelper
-from app.application.storage import StorageHelper, StorageSnapshot
+from app.application.storage import StorageHelper, StorageModuleCallPolicy, StorageSnapshot
 from app.application.transfer.execution import TransferPlanningRejectedError, TransferStepRunner
+from app.application.transfer.storage import transfer_storage_invocation
 from app.application.transfer.workflow import TransferPlanCheckpoint, TransferPlanningInput
 from app.domain.context import MediaInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
@@ -207,16 +208,19 @@ class FileManagerModule(_ModuleBase):
 
     def _supports_storage(self, storage: Optional[str]) -> bool:
         """
-        按提供方类型判断能力，稳定实例 ID 不能被旧的类型白名单提前过滤。
+        按冻结提供方类型判断能力，已删除或换型的身份不能选择宿主实现。
 
         :param storage: 稳定实例 ID 或旧类型别名
         :return: 当前模块包含对应存储实现时为 True
         """
-        return bool(storage and StorageHelper().get_storage_type(storage) in self._support_storages)
+        if not storage:
+            return False
+        policy = StorageModuleCallPolicy(storage)
+        return policy.is_valid and policy.storage_type in self._support_storages
 
     def __get_storage_oper(self, _storage: Optional[str], _func: Optional[str] = None) -> Optional[StorageBase]:
         """
-        按存储标识和可选方法要求取得适配器实例。
+        按冻结类型及精确实例取得适配器，防止类型别名在构造时重新选择首项。
 
         :param _storage: 已注册的存储标识；为空时无匹配结果
         :param _func: 要求实现的方法名；为空时不限制方法
@@ -224,12 +228,15 @@ class FileManagerModule(_ModuleBase):
         """
         if not _storage:
             return None
-        storage_type = StorageHelper().get_storage_type(_storage)
+        policy = StorageModuleCallPolicy(_storage)
+        if not policy.is_valid:
+            return None
         for storage_schema in self._storage_schemas:
             if storage_schema.schema \
-                    and storage_schema.schema.value == storage_type \
+                    and storage_schema.schema.value == policy.storage_type \
                     and (not _func or hasattr(storage_schema, _func)):
-                return storage_schema() if _storage == storage_type else storage_schema(_storage)
+                return (storage_schema() if policy.storage_id == policy.storage_type
+                        else storage_schema(policy.storage_id))
         return None
 
     def init_setting(self) -> Optional[Tuple[str, Union[str, bool]]]:
@@ -656,6 +663,7 @@ class FileManagerModule(_ModuleBase):
                 snapshot.bind_directory(target_directory) if target_directory is not None else None,
                 snapshot.get_id(target_storage) if target_storage else None, snapshot)
 
+    @transfer_storage_invocation
     def plan_transfer(
             self,
             fileitem: FileItem,
@@ -843,6 +851,7 @@ class FileManagerModule(_ModuleBase):
         return any(cleanup_path == path or cleanup_path in path.parents or path in cleanup_path.parents
                    for path in new_paths)
 
+    @transfer_storage_invocation
     def execute_transfer_plan(
             self,
             checkpoint: TransferPlanCheckpoint,
