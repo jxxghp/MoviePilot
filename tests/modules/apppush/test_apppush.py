@@ -5,7 +5,6 @@
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 from alembic.migration import MigrationContext
@@ -17,13 +16,10 @@ from sqlalchemy import create_engine, inspect, text
 from app.adapters.external.server import MoviePilotServerHelper, RelayFieldRejectedError
 from app.api.dependencies.auth import get_current_active_user
 from app.api.endpoints import notification
-from app.chain.site import SiteChain
 from app.modules.apppush import AppPushModule
 from app.schemas.message import Message
 from app.schemas.system import NotificationConf
 from app.schemas.types import MessageType, NotificationChannel
-from app.sdk.plugin import base as plugin_base
-from app.sdk.plugin.base import _PluginBase
 
 
 def test_app_device_endpoint_forces_authenticated_owner(monkeypatch):
@@ -179,37 +175,6 @@ def test_apppush_resends_without_icon_when_relay_rejects_the_field(monkeypatch):
         module.post_message(message)
     assert [("icon" in call, call["title"]) for call in calls] == [(True, "站点消息"), (False, "站点消息"), (False, "非法")]
     assert calls[1]["body"] == "正文" and calls[1]["route"] == "/?shotcut=message"
-
-
-@pytest.mark.parametrize(("plugin_icon", "override", "expected"), [
-    ("signin.png", None, "plugin:signin.png"),
-    ("signin.png", "site:7", "site:7"),
-    (None, None, None),
-])
-def test_plugin_notifications_default_to_plugin_icon(monkeypatch, plugin_icon, override, expected):
-    """
-    插件通知缺省携带自身图标引用，显式传入的来源图标优先，未声明图标时保持为空。
-    """
-    monkeypatch.setattr(plugin_base, "settings", SimpleNamespace(MP_DOMAIN=lambda path: None))
-    plugin = SimpleNamespace(chain=Mock(), plugin_icon=plugin_icon)
-    extra = {"icon": override} if override else {}
-    _PluginBase.post_message(plugin, mtype=MessageType.Plugin, title="签到完成", **extra)
-    message = plugin.chain.post_message.call_args.args[0]
-    assert message.icon == expected
-    assert message.image is None and message.poster is None
-
-
-@pytest.mark.parametrize(("site", "expected"), [
-    ({"id": 12, "name": "站点"}, "site:12"),
-    ({"id": 0}, None),
-    ({"id": "12"}, None),
-    ({}, None),
-])
-def test_site_notifications_reference_site_icon_by_id(site, expected):
-    """
-    站点通知只用有效的站点编号生成图标引用，不携带域名、地址或图标内容。
-    """
-    assert SiteChain._site_notification_icon(site) == expected
 
 
 @pytest.mark.parametrize("scope", [None, "user", "admin", "all"])

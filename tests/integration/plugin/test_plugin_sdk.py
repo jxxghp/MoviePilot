@@ -6,8 +6,12 @@ import importlib
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock
 
+import pytest
+
+from app.schemas.types import MessageType
 from app.sdk.cache import Cache, cached
 from app.sdk.config import settings
 from app.sdk.events import Event, eventmanager
@@ -23,6 +27,7 @@ from app.sdk.media import (
 from app.sdk.network import RequestUtils, RssHelper, SitesHelper
 # 惰性导出，静态分析不可见。
 from app.sdk.plugin import ModuleManager, PluginChain, PluginManager, _PluginBase  # pylint: disable=no-name-in-module
+from app.sdk.plugin import base as plugin_base
 from app.sdk.services import NotificationHelper
 from app.sdk.utilities import StringUtils as UtilityStringUtils
 from app.sdk.utilities import convert, decrypt, encrypt
@@ -312,3 +317,21 @@ def test_browser_sdk_delegates_sync_and_async_context(monkeypatch):
             "timezone": "Asia/Shanghai",
         }
     ]
+
+
+@pytest.mark.parametrize(("plugin_icon", "override", "expected"), [
+    ("signin.png", None, "plugin:signin.png"),
+    ("signin.png", "site:7", "site:7"),
+    (None, None, None),
+])
+def test_plugin_notifications_default_to_declared_icon(monkeypatch, plugin_icon, override, expected):
+    """
+    插件通知缺省携带自身图标引用，显式传入的来源图标优先，未声明图标时保持为空。
+    """
+    monkeypatch.setattr(plugin_base, "settings", SimpleNamespace(MP_DOMAIN=lambda path: None))
+    plugin = SimpleNamespace(chain=Mock(), plugin_icon=plugin_icon)
+    extra = {"icon": override} if override else {}
+    _PluginBase.post_message(plugin, mtype=MessageType.Plugin, title="签到完成", **extra)
+    message = plugin.chain.post_message.call_args.args[0]
+    assert message.icon == expected
+    assert message.image is None and message.poster is None
