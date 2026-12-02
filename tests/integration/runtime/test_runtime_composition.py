@@ -56,6 +56,7 @@ def _inputs() -> runtime_composition.RuntimeInputs:
         system_config=Mock(name="standalone_system_config"),
         passkey=Mock(name="standalone_passkey"),
         widget_scope=Mock(name="widget_scope"),
+        mcp_key_scope=Mock(name="mcp_key_scope"),
     )
     return runtime_composition.RuntimeInputs(
         configuration=configuration,

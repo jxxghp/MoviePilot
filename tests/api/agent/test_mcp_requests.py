@@ -30,7 +30,7 @@ def test_invalid_request_returns_jsonrpc_error(body: object, request_id: object)
     """
     app = FastAPI()
     app.include_router(mcp.router, prefix="/mcp")
-    app.dependency_overrides[mcp.verify_apikey] = lambda: "test-api-key"
+    app.dependency_overrides[mcp.verify_mcp_access] = lambda: mcp.McpAccessPrincipal(mode="admin_integration")
 
     with TestClient(app) as client:
         response = client.post(
