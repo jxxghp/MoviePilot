@@ -8,11 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol
 
+from app.application.storage import StorageSnapshot, storage_module_invocation
 from app.application.transfer.execution import (
     TransferExecutionRepository,
 )
 from app.application.transfer.recovery import TransferRecoveryCommand
 from app.schemas.common import JsonData
+from app.schemas.file import FileURI
 from app.schemas.history import TransferHistoryDeleteResult, TransferHistoryDeleteStep
 
 
@@ -270,6 +272,7 @@ class TransferHistoryMutationCommand:
         self._publish_download_file_deleted = publish_download_file_deleted
         self._clear_failures = clear_failures
 
+    @storage_module_invocation()
     def delete(
         self,
         history_id: int,
@@ -329,12 +332,7 @@ class TransferHistoryMutationCommand:
         )
 
         if source_completed:
-            source_payload = self._file_item_payload(history.src_fileitem)
-            if source_payload is not None:
-                source = self._file_item_factory(source_payload)
-                self._download_repository.stage_delete_file_by_fullpath(
-                    Path(source.path).as_posix()
-                )
+            self._stage_source_deleted(history.src_fileitem)
 
         if all_requested_completed:
             self._repository.stage_delete(history_id)
@@ -401,7 +399,7 @@ class TransferHistoryMutationCommand:
                 message=f"{label}历史数据无效",
             )
         try:
-            fileitem = self._file_item_factory(payload)
+            fileitem = self._file_item_factory(StorageSnapshot.capture().bind_fileitem_payload(payload))
             if self._file_exists(fileitem) is False:
                 return TransferHistoryDeleteStep(status="already_missing")
             if not self._delete_media_file(fileitem):
@@ -412,6 +410,25 @@ class TransferHistoryMutationCommand:
         except Exception:
             return TransferHistoryDeleteStep(status="failed", message=f"{label}删除失败")
         return TransferHistoryDeleteStep(status="deleted")
+
+    def _stage_source_deleted(self, value: Optional[JsonData]) -> None:
+        """
+        只标记同一账号的下载文件 URI，首实例可兼容旧类型键，远端不触碰本地裸路径。
+
+        :param value: 原历史源快照；仅生成运行期副本，不修改历史 JSON
+        """
+        payload = self._file_item_payload(value)
+        if payload is None:
+            return
+        snapshot = StorageSnapshot.capture()
+        bound = snapshot.bind_fileitem_payload(payload)
+        storage = bound.get("storage", "local")
+        if not isinstance(storage, str) or not storage:
+            return
+        source = self._file_item_factory(bound)
+        path = Path(source.path).as_posix()
+        for reference in snapshot.get_aliases(storage):
+            self._download_repository.stage_delete_file_by_fullpath(FileURI(storage=reference, path=path).uri)
 
     @staticmethod
     def _file_item_payload(value: JsonData) -> Optional[dict[str, JsonData]]:

@@ -40,6 +40,7 @@ from app.application.transfer.workflow import (
     TransferQueue,
     TransferQueueService,
     TransferTask,
+    bind_transfer_storage_identity,
 )
 from app.chain.media import MediaChain
 from app.chain.transfer.contract import _TransferOwnerBase
@@ -1339,6 +1340,8 @@ class TransferQueueOwner(_TransferOwnerBase):
 
         :return: True表示任务已添加，False表示任务无效或已存在（重复）
         """
+        if task:
+            bind_transfer_storage_identity(task)
         if task and task.manual:
             self.jobview.remove_task(task.fileitem, finished_only=True)
         return bool(self.jobview.add_task(task))

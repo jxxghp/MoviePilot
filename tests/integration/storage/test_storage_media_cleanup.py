@@ -11,10 +11,11 @@ import pytest
 from app.application.classification.reference import ClassificationCategoryResolver
 from app.application.configuration import ChainRuntimeConfig
 from app.application.directory import DirectoryHelper
+from app.application.storage import StorageHelper
 from app.chain.storage import StorageChain
 from app.schemas.category import ClassificationCategory, ClassificationPolicy
 from app.schemas.file import FileItem
-from app.schemas.system import TransferDirectoryConf
+from app.schemas.system import StorageConf, TransferDirectoryConf
 
 
 @pytest.fixture
@@ -215,3 +216,66 @@ def test_bluray_cleanup_preserves_category(tmp_path, cleanup, monkeypatch):
     assert not bluray.exists()
     assert (tmp_path / "华语电影").is_dir()
     assert tmp_path / "华语电影" not in deleted
+
+
+def test_bluray_queries_share_entry_account_during_reorder(monkeypatch):
+    """
+    两次蓝光目录查询之间改序时，第二次查询仍指向入口账号。
+    """
+    accounts = [StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")]
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: list(accounts)))
+    chain = object.__new__(StorageChain)
+    seen = []
+
+    def query(storage, path):
+        """
+        首次未发现 BDMV 后改序，后续 CERTIFICATE 查询仍使用原 ID。
+        """
+        seen.append((storage, path.name))
+        if len(seen) == 1:
+            accounts.reverse()
+            return None
+        assert StorageHelper().get_storage("smb").id == "nas-home"
+        return FileItem(storage=storage, path=str(path), type="dir")
+
+    monkeypatch.setattr(chain, "get_file_item", query)
+    original = FileItem(storage="smb", path="/media/disc", type="dir")
+    assert chain.is_bluray_folder(original)
+    assert seen == [("nas-home", "BDMV"), ("nas-home", "CERTIFICATE")]
+    assert original.storage == "smb"
+    assert StorageHelper().get_storage("smb").id == "nas-backup"
+
+
+def test_composite_cleanup_keeps_parent_queries_and_root_in_entry_account(cleanup, monkeypatch):
+    """
+    文件删除后改序，不改变上级查询和清理根的账号，原文件项仍保持旧类型视图。
+    """
+    chain, helper, _directories, _deleted = cleanup
+    accounts = [StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")]
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: list(accounts)))
+    seen = []
+
+    def delete(item):
+        """
+        文件删除之后重排配置，后续清理不跟随新首项。
+        """
+        seen.append(("delete", item.storage))
+        accounts.reverse()
+        return True
+
+    def parent(item):
+        """
+        返回同账号父目录并验证旧插件仍读取原首项。
+        """
+        seen.append(("parent", item.storage))
+        assert StorageHelper().get_storage("smb").id == "nas-home"
+        return FileItem(storage=item.storage, path="/media/title", type="dir")
+
+    monkeypatch.setattr(chain, "delete_file", delete)
+    monkeypatch.setattr(chain, "get_parent_item", parent)
+    monkeypatch.setattr(helper, "get_media_cleanup_root", lambda item: seen.append(("root", item.storage)) or Path("/media"))
+    monkeypatch.setattr(chain, "any_files", lambda item, **_kwargs: True)
+    original = FileItem(storage="smb", path="/media/title/movie.mkv", type="file")
+    assert chain.delete_media_file(original)
+    assert seen == [("delete", "nas-home"), ("parent", "nas-home"), ("root", "nas-home")]
+    assert original.storage == "smb"

@@ -124,7 +124,7 @@ def test_event_policy_accepts_exact_static_and_dynamic_facts() -> None:
 
 def test_current_event_consumer_policy_matches_exact_reviewed_set() -> None:
     """
-    当前 19 条宿主 consumer 必须逐条匹配人工政策且没有非法成员。
+    当前 20 条宿主 consumer 必须逐条匹配人工政策且没有非法成员。
     """
     facts = current_event_facts()["consumers"]
     policy = json.loads(DEFAULT_EVENT_POLICY_PATH.read_text(encoding="utf-8"))
@@ -133,17 +133,17 @@ def test_current_event_consumer_policy_matches_exact_reviewed_set() -> None:
     result = check_event_consumer_policy(facts)
 
     assert result.ok
-    assert result.actual_count == result.reviewed_count == 19
-    assert result.static_count == 18
+    assert result.actual_count == result.reviewed_count == 20
+    assert result.static_count == 19
     assert result.dynamic_count == 1
     assert result.invalid_count == 0
-    assert len({fact["fingerprint"] for fact in facts}) == 19
+    assert len({fact["fingerprint"] for fact in facts}) == 20
     assert {entry["fingerprint"] for entry in entries} == {
         fact["fingerprint"] for fact in facts
     }
     assert sum(
         entry["classification"] == STATIC_CLASSIFICATION for entry in entries
-    ) == 18
+    ) == 19
     dynamic_entries = [
         entry
         for entry in entries
@@ -234,18 +234,33 @@ def test_event_policy_rejects_invalid_schema_wildcards_and_reasons() -> None:
     人工 policy 必须保持精确 scope、字段和可审查理由。
     """
     def schema_drift(policy: dict[str, Any]) -> None:
+        """
+        构造不受支持的人工策略版本。
+        """
         policy["schema_version"] = 2
 
     def scope_drift(policy: dict[str, Any]) -> None:
+        """
+        构造缩小宿主扫描范围的策略。
+        """
         policy["scope"]["root"] = "app.chain"
 
     def wildcard_handler(policy: dict[str, Any]) -> None:
+        """
+        验证通配处理器不能替代精确指纹登记。
+        """
         policy["event_consumers"]["entries"][0]["handler"] = "Sample.*"
 
     def empty_reason(policy: dict[str, Any]) -> None:
+        """
+        验证只有空白的审查理由被拒绝。
+        """
         policy["event_consumers"]["entries"][0]["reason"] = " "
 
     def placeholder_reason(policy: dict[str, Any]) -> None:
+        """
+        验证占位文字不能充当已完成人工审查的理由。
+        """
         policy["event_consumers"]["entries"][0]["reason"] = "TODO"
 
     mutations: tuple[tuple[Callable[[dict[str, Any]], None], str], ...] = (

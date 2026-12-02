@@ -7,13 +7,13 @@ import json
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, List, Optional, cast
+from typing import Any, Callable, List, Optional
 
 from app.adapters.network.http import RequestUtils
-from app.foundation.singleton import WeakSingleton
+from app.foundation.singleton import Singleton
 from app.foundation.url import UrlUtils
 from app.modules.filemanager.storages import StorageBase, transfer_process
-from app.runtime.cache import CacheControls, cached
+from app.runtime.cache import cached
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.runtime.stop import runtime_stop_state
@@ -26,7 +26,7 @@ from app.schemas.types import StorageSchema
 OPENLIST_MAX_LIST_PAGE_SIZE = 500
 
 
-class Alist(StorageBase, metaclass=WeakSingleton):
+class Alist(StorageBase, metaclass=Singleton):
     """
     通过 OpenList 兼容接口查询文件、传输内容和管理路径。
 
@@ -43,11 +43,13 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         "move": "移动",
     }
 
-    def __init__(self) -> None:
+    def __init__(self, storage_id: Optional[str] = None) -> None:
         """
-        初始化存储配置访问服务，登录令牌按首次请求惰性获取。
+        绑定独立存储配置，登录令牌按首次请求惰性获取。
+
+        :param storage_id: 独立实例 ID；省略时按当前提供方类型读取首项
         """
-        super().__init__()
+        super().__init__(storage_id)
 
     @property
     def snapshot_check_folder_modtime(self) -> bool:
@@ -60,12 +62,10 @@ class Alist(StorageBase, metaclass=WeakSingleton):
 
     def init_storage(self) -> None:
         """
-        清除当前地址和账号对应的临时登录令牌缓存。
+        失效本实例全部旧登录缓存，不依赖清空配置后已丢失的旧地址或凭据。
         """
-        conf = self.get_conf()
-        cast(CacheControls, self.__login_token).cache_delete(
-            self, self.__get_base_url, conf.get("username"), conf.get("password")
-        )
+        with self._configuration_scope() as session:
+            session.invalidate_authorization()
 
     def _delay_get_item(
         self, path: Path, /, refresh: bool = False
@@ -98,7 +98,7 @@ class Alist(StorageBase, metaclass=WeakSingleton):
             target_path_str = f"{target_path_str}/"
 
         return _SchemaFileItem(
-            storage=self.schema.value,
+            storage=self.storage,
             type=source_item.type,
             path=target_path_str,
             name=target_path.name,
@@ -141,21 +141,32 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         """
         如果设置永久令牌则返回永久令牌，否则使用账号密码生成一个临时 token。
         """
-        conf = self.get_conf()
-        token = conf.get("token")
-        if token:
-            return str(token)
-        return self.__login_token(
-            self.__get_base_url, conf.get("username"), conf.get("password")
-        )
+        with self._configuration_scope() as session:
+            conf = self.get_conf()
+            token = conf.get("token")
+            if token:
+                return str(token)
+            return self.__login_token(
+                self.__get_base_url, conf.get("username"), conf.get("password"),
+                session.storage_id, f"{session.cache_namespace}:{session.authorization_revision}",
+            )
 
     @cached(maxsize=8, ttl=60 * 60 * 24 * 2 - 60 * 5, skip_empty=True)
     def __login_token(
-        self, base_url: str, username: Optional[str], password: Optional[str]
+        self, base_url: str, username: Optional[str], password: Optional[str], _storage_id: str,
+        _authorization_revision: str = "",
     ) -> str:
         """
-        使用账号密码生成一个临时 token。
-        缓存2天，提前5分钟更新
+        使用账号密码生成临时令牌，缓存键显式包含实例身份。
+
+        通用缓存装饰器不把 self 放入键；即使两个实例凭据相同，也不能互相清除令牌。
+
+        :param base_url: 当前实例的 API 根地址
+        :param username: 登录账号
+        :param password: 登录凭据
+        :param _storage_id: 只用于隔离缓存的稳定实例 ID
+        :param _authorization_revision: 协调器生命周期与账号重置代次，避免回收后重新命中旧缓存
+        :return: 缓存两天并提前五分钟更新的令牌，登录失败时为空字符串
         """
         url = UrlUtils.adapt_request_url(base_url, "/api/auth/login")
         if not url:
@@ -271,7 +282,7 @@ class Alist(StorageBase, metaclass=WeakSingleton):
             items.extend(
                 [
                     _SchemaFileItem(
-                        storage=self.schema.value,
+                        storage=self.storage,
                         type="dir" if item["is_dir"] else "file",
                         path=(Path(fileitem.path) / item["name"]).as_posix()
                         + ("/" if item["is_dir"] else ""),
@@ -336,7 +347,7 @@ class Alist(StorageBase, metaclass=WeakSingleton):
             path, refresh=True
         ) or self.__build_transfer_item(
             _SchemaFileItem(
-                storage=self.schema.value,
+                storage=self.storage,
                 type="dir",
                 path=fileitem.path,
                 name=name,
@@ -358,7 +369,7 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         if not folder:
             folder = self.create_folder(
                 _SchemaFileItem(
-                    storage=self.schema.value,
+                    storage=self.storage,
                     type="dir",
                     path=path.parent.as_posix(),
                     name=path.name,
@@ -423,7 +434,7 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         :return: 文件项
         """
         return _SchemaFileItem(
-            storage=self.schema.value,
+            storage=self.storage,
             type="dir" if data["is_dir"] else "file",
             path=path.as_posix() + ("/" if data["is_dir"] else ""),
             name=data["name"],

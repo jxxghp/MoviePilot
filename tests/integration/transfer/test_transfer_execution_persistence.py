@@ -10,6 +10,7 @@ from sqlalchemy import create_engine, create_mock_engine, select, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.application.storage import StorageSnapshot
 from app.application.transfer.execution import (
     TransferExecutionCheckpoint,
     TransferExecutionCommand,
@@ -43,6 +44,7 @@ from app.db.models.transferhistory import TransferHistory
 from app.db.models.transferpending import TransferPending
 from app.db.oper.transferexecutionstep import TransferExecutionStepOper
 from app.db.oper.transferpending import TransferPendingOper
+from app.schemas.system import StorageConf
 
 
 @pytest.fixture
@@ -687,14 +689,20 @@ def test_success_path_persists_steps_and_execution_checkpoint(execution_store):
         assert step is not None and step.state == "succeeded"
 
 
+@pytest.mark.parametrize("cleanup_state", [None, False, True])
+@pytest.mark.parametrize("with_identity", [False, True])
 def test_provider_predecessor_remains_owned_after_host_plan_promotion(
-        execution_store, monkeypatch,
+        execution_store, monkeypatch, cleanup_state, with_identity,
 ):
     """
     真实准入冻结 provider 后可执行，回退升级宿主计划仍保留序号零证据。
     """
     admission_repository = TransactionalTransferAdmissionRepository(execution_store)
     planning_input = _planning_input("task-1")
+    if with_identity:
+        planning_input = replace(planning_input, options={"_storage_identity": StorageSnapshot([
+            StorageConf(id="local", type="local"), StorageConf(id="nas-home", type="smb"),
+        ]).to_payload()})
     admitted = admission_repository.admit(
         storage="local",
         src_path="/task-1.mkv",
@@ -779,11 +787,14 @@ def test_provider_predecessor_remains_owned_after_host_plan_promotion(
         task_id=task_id,
         lease_token=lease_token,
         step=started,
-        result=TransferStepResult(payload={"handled": False}),
+        result=TransferStepResult(payload={"handled": False, **(
+            {"cleanup_completed": cleanup_state} if cleanup_state is not None else {}
+        )}),
     )
     promoted_checkpoint = replace(
         _plan_checkpoint("task-1"),
-        pre_execution_cleanup_completed=True,
+        planning_input=planning_input,
+        pre_execution_cleanup_completed=cleanup_state is not False,
     )
     monkeypatch.setattr(admission_repository, "_now", lambda: "2026-08-27 09:01:00")
     admission_repository.checkpoint_plan(

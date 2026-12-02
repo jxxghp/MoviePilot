@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from typing import Any, Optional
 
 from app.runtime.correlation import correlation_scope
-from app.runtime.event.binding import EventBindingResolver
+from app.runtime.event.binding import EventBindingResolver, EventHandlerBinding
 from app.runtime.event.registry import EventRegistry
 from app.runtime.execution import run_in_threadpool
 from app.runtime.log import bind_plugin_instance, logger
@@ -34,6 +34,11 @@ def _instance_binding_scope(class_name: str) -> AbstractContextManager[None]:
     命中这里，但缓存里没有它们的等级覆盖记录，过滤时自然回落全局等级。
     """
     return bind_plugin_instance(class_name) if class_name else nullcontext()
+
+
+def _handler_event_scope(binding: EventHandlerBinding, event: Any) -> AbstractContextManager[Any | None]:
+    """应用显式 owner 注入的事件视图，不在通用总线内解析业务身份。"""
+    return binding.event_scope(event) if binding.event_scope is not None else nullcontext(event)
 
 
 @contextmanager
@@ -343,8 +348,9 @@ class EventDispatcher:
                     "event.handler.duration",
                     event_type=event.event_type.value,
                     handler_type="bound" if class_name else "function",
-                ), _instance_binding_scope(class_name), system_error_handling_scope(event.event_type):
-                    method(event)
+                ), _instance_binding_scope(class_name), system_error_handling_scope(event.event_type), _handler_event_scope(binding, event) as invocation:
+                    if invocation is not None:
+                        method(invocation)
             except Exception as err:
                 self._error_handler(
                     event=event,
@@ -376,8 +382,9 @@ class EventDispatcher:
                     "event.handler.duration",
                     event_type=event.event_type.value,
                     handler_type="bound" if class_name else "function",
-                ), _instance_binding_scope(class_name), system_error_handling_scope(event.event_type):
-                    method(event)
+                ), _instance_binding_scope(class_name), system_error_handling_scope(event.event_type), _handler_event_scope(binding, event) as invocation:
+                    if invocation is not None:
+                        method(invocation)
             except Exception as err:
                 self._error_handler(
                     event=event,
@@ -402,13 +409,15 @@ class EventDispatcher:
                     "event.handler.duration",
                     event_type=event.event_type.value,
                     handler_type="bound" if class_name else "function",
-                ), _instance_binding_scope(class_name), system_error_handling_scope(event.event_type):
+                ), _instance_binding_scope(class_name), system_error_handling_scope(event.event_type), _handler_event_scope(binding, event) as invocation:
+                    if invocation is None:
+                        return
                     if inspect.iscoroutinefunction(method):
-                        await method(event)
+                        await method(invocation)
                     elif binding.run_sync_in_threadpool or not class_name:
-                        await run_in_threadpool(method, event)
+                        await run_in_threadpool(method, invocation)
                     else:
-                        method(event)
+                        method(invocation)
             except Exception as err:
                 self._error_handler(
                     event=event,
@@ -441,13 +450,15 @@ class EventDispatcher:
                     "event.handler.duration",
                     event_type=event.event_type.value,
                     handler_type="bound" if class_name else "function",
-                ), _instance_binding_scope(class_name), system_error_handling_scope(event.event_type):
+                ), _instance_binding_scope(class_name), system_error_handling_scope(event.event_type), _handler_event_scope(binding, event) as invocation:
+                    if invocation is None:
+                        return
                     if inspect.iscoroutinefunction(method):
-                        await method(event)
+                        await method(invocation)
                     elif run_sync_in_threadpool or binding.run_sync_in_threadpool or not class_name:
-                        await run_in_threadpool(method, event)
+                        await run_in_threadpool(method, invocation)
                     else:
-                        method(event)
+                        method(invocation)
             except Exception as err:
                 self._error_handler(
                     event=event,

@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.application.storage import StorageHelper, StorageModuleCallPolicy
 from app.application.transfer.workflow import (
     TransferPlanCheckpoint,
     TransferPlanItem,
@@ -20,7 +21,7 @@ from app.modules.filemanager import transhandler as transhandler_module
 from app.modules.filemanager.module import FileManagerModule
 from app.modules.filemanager.transhandler import TransHandler
 from app.runtime.events import eventmanager
-from app.schemas.system import TransferDirectoryConf
+from app.schemas.system import StorageConf, TransferDirectoryConf
 from app.schemas.types import ChainEventType, MediaType
 from app.schemas.workflow import FileItem
 from tests.support.storage.planning import (
@@ -78,6 +79,32 @@ def _build_input(fileitem: FileItem, **overrides) -> TransferPlanningInput:
     }
     values.update(overrides)
     return TransferPlanningInput(**values)
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_direct_module_request_inherits_outer_identity_but_preserves_frozen_input(monkeypatch, frozen):
+    """
+    旧插件派生直接规划继承原账号，既有持久输入的对象及指纹仍完全保留。
+    """
+    accounts = [StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")]
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: list(accounts)))
+    source = _build_fileitem().model_copy(update={"storage": "smb"})
+    directory = TransferDirectoryConf(storage="smb", library_storage="smb")
+    planning_input = _build_input(source) if frozen else None
+    fingerprint = planning_input.fingerprint if frozen else None
+    with StorageModuleCallPolicy("smb").reference_scope():
+        accounts.reverse()
+        item, bound_directory, storage, snapshot = FileManagerModule._bind_new_transfer_storage(
+            source, directory, "smb", planning_input,
+        )
+        if frozen:
+            assert item is source and bound_directory is directory and storage == "smb" and snapshot is None
+            assert planning_input.fingerprint == fingerprint
+        else:
+            assert item.storage == bound_directory.storage == bound_directory.library_storage == storage == "nas-home"
+            assert snapshot.get_id("smb") == "nas-home"
+            assert snapshot.get_type("nas-backup") == "smb"
+    assert source.storage == directory.storage == directory.library_storage == "smb"
 
 
 def _plan_file(

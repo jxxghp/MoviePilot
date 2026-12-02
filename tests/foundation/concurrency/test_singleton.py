@@ -67,6 +67,39 @@ def test_parameterized_singleton_releases_only_matching_owner(monkeypatch):
     assert Example.get_existing_instance() is None
 
 
+def test_parameterized_singleton_snapshot_only_contains_materialized_exact_class(monkeypatch):
+    """
+    生命周期快照不构造默认实例，不包含其他类或已释放账号。
+    """
+
+    class Example(metaclass=Singleton):
+        """
+        模拟按存储 ID 创建的连接 owner。
+        """
+
+        def __init__(self, name):
+            """
+            保存实例身份。
+            """
+            self.name = name
+
+    class Other(Example):
+        """
+        复用单例元类的另一存储实现，不应被当前 owner 收敛。
+        """
+
+    monkeypatch.setattr(Singleton, "_instances", {})
+    assert Example.get_existing_instances() == ()
+    first, second = Example("first"), Example("second")
+    other = Other("first")
+    snapshot = Example.get_existing_instances()
+    assert snapshot == (first, second)
+    assert Example.release_existing_instance(first) is True
+    assert snapshot == (first, second)
+    assert Example.get_existing_instances() == (second,)
+    assert Other.get_existing_instances() == (other,)
+
+
 def test_class_singleton_releases_only_matching_owner(monkeypatch):
     """
     按类单例仅允许当前 owner 释放自身身份。

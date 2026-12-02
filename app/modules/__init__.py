@@ -12,6 +12,7 @@ from app.application.messaging.attachment import notification_parts
 from app.runtime.extensions.service import ServiceConfigHelper
 from app.runtime.log import logger
 from app.runtime.reload import ConfigReloadMixin
+from app.schemas.file import FileURI
 from app.schemas.message import Message, MessageResponse
 from app.schemas.system import DownloaderConf, MediaServerConf, NotificationConf
 from app.schemas.types import (
@@ -590,11 +591,7 @@ class _DownloaderBase(ServiceBase[TService, DownloaderConf]):
         """
         去掉存储协议前缀，下载器无法识别本地存储协议。
         """
-        for s in StorageSchema:
-            prefix = f"{s.value}:"
-            if path.startswith(prefix):
-                return path[len(prefix):]
-        return path
+        return FileURI.split_uri(path)[1]
 
     def normalize_path(self, path: Path, downloader: Optional[str]) -> str:
         """

@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import hashlib
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Protocol, TypeAlias, Union
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from app.application.history import DownloadHistorySnapshot
+from app.application.storage import StorageSnapshot
 from app.application.transfer import checkpoint as checkpoint_codec
 from app.application.transfer.execution import TransferExecutionCheckpoint
 from app.application.transfer.projection import (
@@ -131,11 +132,23 @@ class TransferPlanningInput:
             tuple(deepcopy(item) for item in self.episodes_info),
         )
         object.__setattr__(self, "options", deepcopy(self.options))
+        if "_storage_identity" in self.options:
+            StorageSnapshot.from_payload(self.options["_storage_identity"])
         storage = self.source_fileitem.get("storage")
         path = self.source_fileitem.get("path")
         if not isinstance(storage, str) or not storage or not isinstance(path, str) or not path:
             raise ValueError("整理规划输入缺少源文件存储或路径")
         checkpoint_codec.canonical_json(self.to_payload())
+
+    def get_storage_type(self, storage: str) -> str:
+        """
+        只从冻结输入读取提供方语义，旧输入保留字面类型而不查询当前配置。
+
+        :param storage: 已冻结实例 ID 或旧提供方类型
+        :return: 快照中的提供方类型；未知引用保持原样
+        """
+        payload = self.options.get("_storage_identity")
+        return StorageSnapshot.from_payload(payload).get_type(storage) if payload is not None else storage
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> "TransferPlanningInput":
@@ -601,6 +614,16 @@ class TransferPlanCheckpoint:
         """
         return self.provider_invocation is not None
 
+    def allows_native_move(self, storage: str) -> bool:
+        """
+        仅允许已支持原生覆盖的冻结版本在 SMB 实例内采用改名搬运策略。
+
+        :param storage: 计划项的精确目标身份
+        :return: 当前计划版本和冻结提供方语义是否允许原生搬运
+        """
+        return (self.schema_version == TRANSFER_PLAN_CHECKPOINT_VERSION
+                and self.planning_input.get_storage_type(storage) == "smb")
+
     @property
     def fingerprint(self) -> str:
         """
@@ -784,6 +807,7 @@ class TransferTask(OptionalMediaIdentityMixin, _ApplicationModel):
     :ivar _music_preview_context: 只供本次音乐预览展示的临时证据，不参与持久规划
     :ivar _lease_owner: 任务当前绑定的执行者标识；未认领时为 None
     :ivar _lease_token: 任务当前绑定的持久租约令牌；未认领时为 None
+    :ivar _storage_snapshot: 新请求入口的无凭据身份快照；旧恢复任务不重新绑定
     """
 
     # MetaBase 与 MediaInfo / MusicInfo 都是普通类而非 BaseModel，pydantic 需要显式放行
@@ -820,6 +844,63 @@ class TransferTask(OptionalMediaIdentityMixin, _ApplicationModel):
     _music_preview_context: dict[str, Any] = PrivateAttr(default_factory=dict)
     _lease_owner: Optional[str] = PrivateAttr(default=None)
     _lease_token: Optional[str] = PrivateAttr(default=None)
+    _storage_snapshot: Optional[StorageSnapshot] = PrivateAttr(default=None)
+
+    @property
+    def needs_storage_identity(self) -> bool:
+        """
+        只允许尚未持久接纳的新请求固定身份，恢复任务保持原快照和操作指纹。
+        """
+        return not (
+            self._storage_snapshot is not None or self._admission_task_id or self._lease_token
+            or self._plan_checkpoint or self._execution_checkpoint
+        )
+
+    @property
+    def storage_aliases(self) -> tuple[str, ...]:
+        """
+        返回本次新准入可兼容查询的身份，第二实例不会取得旧类型的历史任务。
+        """
+        storage = self.fileitem.storage or "local"
+        return self._storage_snapshot.get_aliases(storage) if self._storage_snapshot else (storage,)
+
+    @property
+    def storage_snapshot(self) -> Optional[StorageSnapshot]:
+        """
+        返回入口或持久输入恢复的身份表，供延迟目录选择使用同一账号边界。
+        """
+        return self._storage_snapshot
+
+    def bind_storage_identity(self, snapshot: StorageSnapshot) -> None:
+        """
+        固定新请求的文件、目标目录和未准入输入，重复调用不随配置改序重新解析。
+
+        :param snapshot: 从同一次配置读取提取的无凭据身份快照
+        """
+        if not self.needs_storage_identity:
+            return
+        self.fileitem = snapshot.bind_fileitem(self.fileitem)
+        if self.target_directory is not None:
+            self.target_directory = snapshot.bind_directory(self.target_directory)
+        if self.target_storage:
+            self.target_storage = snapshot.get_id(self.target_storage)
+        if self._planning_input is not None:
+            planning_input = self._planning_input
+            options = deepcopy(planning_input.options)
+            if snapshot.has_remote_instances:
+                options["_storage_identity"] = snapshot.to_payload()
+            if isinstance(cleanup := options.get("cleanup_dest_fileitem"), dict):
+                options["cleanup_dest_fileitem"] = snapshot.bind_fileitem_payload(cleanup)
+            bound_input = replace(
+                planning_input,
+                source_fileitem=snapshot.bind_fileitem_payload(planning_input.source_fileitem),
+                target_directory=snapshot.bind_directory_payload(planning_input.target_directory),
+                target_storage=(snapshot.get_id(planning_input.target_storage) if planning_input.target_storage else None),
+                options=options,
+            )
+            if bound_input != planning_input:
+                self._planning_input = bound_input
+        self._storage_snapshot = snapshot
 
     @property
     def music_preview_context(self) -> dict[str, Any]:
@@ -863,9 +944,11 @@ class TransferTask(OptionalMediaIdentityMixin, _ApplicationModel):
 
     def bind_planning_input(self, planning_input: TransferPlanningInput) -> None:
         """
-        绑定持久规划输入，不改变插件可见序列化字段。
+        绑定持久规划输入并恢复可选身份表，不修改输入内容、旧指纹或插件字段。
         """
         self._planning_input = planning_input
+        if "_storage_identity" in planning_input.options:
+            self._storage_snapshot = StorageSnapshot.from_payload(planning_input.options["_storage_identity"])
 
     def bind_plan_checkpoint(self, checkpoint: TransferPlanCheckpoint) -> None:
         """
@@ -1044,6 +1127,7 @@ class TransferAdmissionRepository(Protocol):
             src_path: str,
             planning_input: TransferPlanningInput,
             replace_inactive: bool = False,
+            legacy_storages: tuple[str, ...] = (),
     ) -> TransferAdmission:
         """
         幂等登记源文件；显式重做可原子替换无有效租约且无历史绑定的旧任务。
@@ -1052,6 +1136,7 @@ class TransferAdmissionRepository(Protocol):
         :param src_path: 源文件在存储中的规范路径
         :param planning_input: 跨重启恢复规划所需的版本化输入快照
         :param replace_inactive: 是否替换无有效租约且没有历史绑定的旧任务，默认 False
+        :param legacy_storages: 新首实例可兼容的旧类型身份，不用于重写已冻结任务
         :return: 新建或幂等复用的持久准入事实
         """
         ...
