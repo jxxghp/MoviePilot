@@ -2,8 +2,12 @@
 验证内置远端提供方在同类型、多账号和相同连接参数下的实例资源隔离。
 """
 
+import gc
 import importlib
 import io
+import weakref
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -17,8 +21,12 @@ from app.modules.filemanager.module import FileManagerModule
 from app.modules.filemanager.storages import alist as alist_module
 from app.modules.filemanager.storages import rclone as rclone_module
 from app.modules.filemanager.storages import smb as smb_module
+from app.modules.filemanager.storages.session import get_storage_session
+from app.runtime.events import Event
+from app.schemas.event import ConfigChangeEventData
 from app.schemas.file import FileItem
 from app.schemas.system import StorageConf
+from app.schemas.types import EventType
 
 
 @pytest.fixture
@@ -38,6 +46,17 @@ def configurations(monkeypatch):
 
     monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: values))
     monkeypatch.setattr(StorageHelper, "get_storage", get_storage)
+
+    def set_storage(helper, reference, conf):
+        """
+        只更新明确选择的账号配置，禁止测试意外创建未知账号。
+        """
+        target = get_storage(helper, reference)
+        assert target is not None
+        target.config = deepcopy(conf)
+
+    monkeypatch.setattr(StorageHelper, "set_storage", set_storage)
+    monkeypatch.setattr(StorageHelper, "reset_storage", lambda helper, reference: set_storage(helper, reference, {}))
     return values
 
 
@@ -90,7 +109,7 @@ def test_identical_openlist_credentials_have_distinct_login_cache(configurations
     monkeypatch.setattr(alist_module.Alist, "_instances", {})
     responses = [SimpleNamespace(status_code=200, json=lambda token=token: {
         "code": 200, "data": {"token": token},
-    }) for token in ("first-token", "second-token", "refreshed-first")]
+    }) for token in ("first-token", "second-token", "refreshed-first", "restored-first")]
     request = Mock(side_effect=responses)
     monkeypatch.setattr(alist_module.RequestUtils, "post_res", request)
     first, second = (alist_module.Alist(item.id) for item in configurations)
@@ -103,9 +122,43 @@ def test_identical_openlist_credentials_have_distinct_login_cache(configurations
         assert first._Alist__generate_token() == "refreshed-first"
         assert second._Alist__generate_token() == "second-token"
         assert request.call_count == 3
+        original = deepcopy(first.get_conf())
+        first.reset_config()
+        first.set_config(original)
+        assert first._Alist__generate_token() == "restored-first"
+        assert second._Alist__generate_token() == "second-token"
+        assert request.call_count == 4
     finally:
         first.init_storage()
         second.init_storage()
+
+
+def test_openlist_recreated_owner_cannot_reuse_retired_login_cache(configurations, monkeypatch):
+    """
+    协调器回收后再次创建相同账号，也不能让旧代次的全局登录缓存复活。
+    """
+    configurations.append(StorageConf(id="storage-lifetime-a", type="alist", config={
+        "url": "https://lifetime.invalid", "username": "fixture", "password": "fixture",
+    }))
+    responses = [SimpleNamespace(json=lambda token=token: {"code": 200, "data": {"token": token}}, status_code=200)
+                 for token in ("retired", "fresh")]
+    request = Mock(side_effect=responses)
+    monkeypatch.setattr(alist_module.RequestUtils, "post_res", request)
+    first = object.__new__(alist_module.Alist)
+    alist_module.Alist.__init__(first, "storage-lifetime-a")
+    assert first._Alist__generate_token() == "retired"
+    old_session = weakref.ref(first._configuration_session)
+    first.close()
+    del first
+    gc.collect()
+    assert old_session() is None
+    recreated = object.__new__(alist_module.Alist)
+    alist_module.Alist.__init__(recreated, "storage-lifetime-a")
+    try:
+        assert recreated._Alist__generate_token() == "fresh"
+        assert request.call_count == 2
+    finally:
+        recreated.close()
 
 
 def test_smb_same_server_accounts_use_private_sdk_pools_and_close_independently(configurations, monkeypatch):
@@ -249,3 +302,259 @@ def test_all_module_capability_guards_accept_instance_ids(configurations, monkey
     getattr(module, method)(*args)
     assert select.call_count == 1
     assert select.call_args.args[0] == "storage-guard-b"
+
+
+@pytest.mark.parametrize("module_name,class_name,storage_type", [
+    ("alipan", "AliPan", "alipan"), ("u115", "U115Pan", "u115"),
+])
+def test_alias_and_first_id_refresh_share_account_lock_and_freeze_writes(
+    configurations, monkeypatch, module_name, class_name, storage_type,
+):
+    """
+    旧类型与精确 ID 并发刷新同一账号只兑换一次，刷新期间改序也不会覆盖新首项。
+    """
+    implementation = importlib.import_module(f"app.modules.filemanager.storages.{module_name}")
+    storage_class = getattr(implementation, class_name)
+    monkeypatch.setattr(storage_class, "_instances", {})
+    configurations.extend([
+        StorageConf(id=f"storage-refresh-{suffix}", type=storage_type, config={
+            "access_token": f"old-{suffix}", "refresh_token": f"refresh-{suffix}",
+            "refresh_time": 1, "expires_in": 1, "extension": {"keep": None},
+        }) for suffix in ("a", "b")
+    ])
+    alias, exact = storage_class(), storage_class("storage-refresh-a")
+    with alias._configuration_scope() as first_scope, exact._configuration_scope() as second_scope:
+        assert first_scope is second_scope
+    refreshed = Mock(return_value={"access_token": "new-a", "refresh_token": "new-refresh", "expires_in": 86400})
+    monkeypatch.setattr(storage_class, f"_{class_name}__refresh_access_token", refreshed)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert list(pool.map(lambda client: client.access_token, [alias, exact])) == ["new-a", "new-a"]
+        refreshed.assert_called_once_with("refresh-a")
+        first, second = configurations
+        assert first.config["extension"] == {"keep": None}
+        assert first.config["refresh_time"] > 1
+        first.config.update(refresh_time=1, expires_in=1)
+
+        def reorder_and_refresh(_self, _token):
+            """
+            在令牌网络请求完成前让另一个账号成为首项。
+            """
+            configurations.reverse()
+            return {"access_token": "still-a", "refresh_token": "refresh-again", "expires_in": 86400}
+
+        monkeypatch.setattr(storage_class, f"_{class_name}__refresh_access_token", reorder_and_refresh)
+        assert alias.access_token == "still-a"
+        assert first.config["access_token"] == "still-a"
+        assert second.config["access_token"] == "old-b"
+        assert alias.storage == storage_type
+    finally:
+        alias.close()
+        exact.close()
+
+
+@pytest.fixture
+def authorization_clients(configurations, monkeypatch):
+    """
+    使用真实阿里客户端及内存账号，只替换设备授权的 HTTP 边界。
+    """
+    implementation = importlib.import_module("app.modules.filemanager.storages.alipan")
+    monkeypatch.setattr(implementation.AliPan, "_instances", {})
+    configurations.extend([
+        StorageConf(id=f"storage-auth-{suffix}", type="alipan", config={"access_token": f"keep-{suffix}"})
+        for suffix in ("a", "b")
+    ])
+    clients = [implementation.AliPan(), implementation.AliPan("storage-auth-a"), implementation.AliPan("storage-auth-b")]
+    for client in clients:
+        monkeypatch.setattr(client._request_utils, "post_res", Mock(return_value=SimpleNamespace(
+            json=lambda: {"sid": "fixture-sid", "qrCodeUrl": "fixture-qr"},
+        )))
+    yield clients
+    for client in clients:
+        client.close()
+
+
+@pytest.mark.parametrize("change", ["reorder", "delete", "reset"])
+def test_old_alias_authorization_is_invalidated_before_polling_another_account(
+    authorization_clients, configurations, monkeypatch, change,
+):
+    """
+    待扫码状态不能越过账号切换或重置，另一个实例的凭据始终保留。
+    """
+    alias, exact, _ = authorization_clients
+    assert alias.generate_qrcode()[0] == {"codeUrl": "fixture-qr"}
+    sibling = configurations[1].model_dump()
+    if change == "reorder":
+        configurations.reverse()
+    elif change == "delete":
+        configurations.pop(0)
+    else:
+        exact.reset_config()
+    query = Mock(side_effect=AssertionError("已失效授权不得发起网络轮询"))
+    monkeypatch.setattr(alias._request_utils, "get_res", query)
+    result, error = alias.check_login()
+    assert not result and "失效" in error
+    query.assert_not_called()
+    assert next(item for item in configurations if item.id == "storage-auth-b").model_dump() == sibling
+
+
+def test_authorization_persist_remains_bound_when_order_changes_during_http(
+    authorization_clients, configurations, monkeypatch,
+):
+    """
+    已发出的登录轮询即使遇到并发改序，也只把令牌及空间信息写回原账号。
+    """
+    alias, _, _ = authorization_clients
+    alias.generate_qrcode()
+    first, second = configurations
+    sibling = second.model_dump()
+
+    def reorder_response(*_args, **_kwargs):
+        """
+        复现网络响应晚于配置顺序变化的场景。
+        """
+        configurations.reverse()
+        return SimpleNamespace(json=lambda: {"status": "LoginSuccess", "authCode": "fixture-code"})
+
+    monkeypatch.setattr(alias._request_utils, "get_res", reorder_response)
+    monkeypatch.setattr(alias, "_AliPan__get_access_token", lambda: {"access_token": "authorized-a"})
+    monkeypatch.setattr(alias._request_utils, "post_res", lambda *_args, **_kwargs: SimpleNamespace(
+        json=lambda: {"default_drive_id": "drive-a"},
+    ))
+    assert alias.check_login()[0]["status"] == "LoginSuccess"
+    assert first.config["access_token"] == "authorized-a"
+    assert first.config["default_drive_id"] == "drive-a"
+    assert second.model_dump() == sibling
+
+
+@pytest.mark.parametrize("method", ["generate_auth_url", "generate_qrcode"])
+@pytest.mark.parametrize("change", ["reorder", "delete", "reset", "new_authorization"])
+def test_u115_authorization_modes_reject_stale_account_state(configurations, monkeypatch, method, change):
+    """
+    115 的二维码与 OAuth 两条入口都拒绝改序、删除、重置或新授权前的旧状态。
+    """
+    implementation = importlib.import_module("app.modules.filemanager.storages.u115")
+    monkeypatch.setattr(implementation.U115Pan, "_instances", {})
+    configurations.extend([
+        StorageConf(id=f"storage-u115-{suffix}", type="u115", config={"access_token": f"keep-{suffix}"})
+        for suffix in ("a", "b")
+    ])
+    alias, exact = implementation.U115Pan(), implementation.U115Pan("storage-u115-a")
+    response = SimpleNamespace(json=lambda: {
+        "success": True, "code": 0,
+        "data": {"auth_url": "fixture-auth", "state": "fixture-state", "uid": "fixture-uid",
+                 "time": 1, "sign": "fixture-sign", "qrcode": "fixture-qr"},
+    })
+    for client in (alias, exact):
+        monkeypatch.setattr(client._request_utils, "get_res", Mock(return_value=response))
+        monkeypatch.setattr(client._request_utils, "post_res", Mock(return_value=response))
+    try:
+        assert getattr(alias, method)()[0]
+        if change == "reorder":
+            configurations.reverse()
+        elif change == "delete":
+            configurations.pop(0)
+        elif change == "reset":
+            exact.reset_config()
+        else:
+            assert getattr(exact, method)()[0]
+        query = Mock(side_effect=AssertionError("失效的 115 授权不得访问网络"))
+        monkeypatch.setattr(alias._request_utils, "get_res", query)
+        result, error = alias.check_login()
+        assert not result and "失效" in error
+        query.assert_not_called()
+        assert next(item for item in configurations if item.id == "storage-u115-b").config == {"access_token": "keep-b"}
+    finally:
+        alias.close()
+        exact.close()
+
+
+def test_explicit_authorization_survives_reorder_and_other_account_login(
+    authorization_clients, configurations, monkeypatch,
+):
+    """
+    稳定 ID 的授权不受排序或另一账号开始授权影响。
+    """
+    _, first, second = authorization_clients
+    first.generate_qrcode()
+    configurations.reverse()
+    second.generate_qrcode()
+    query = Mock(return_value=SimpleNamespace(json=lambda: {"status": "WaitLogin"}))
+    monkeypatch.setattr(first._request_utils, "get_res", query)
+    result, error = first.check_login()
+    assert result["status"] == "WaitLogin"
+    assert not error
+    query.assert_called_once()
+
+
+def test_retiring_old_alias_does_not_cancel_new_primary_authorization(
+    authorization_clients, configurations, monkeypatch,
+):
+    """
+    旧别名因改序拒绝轮询后，关闭其原账号资源不能失效新首项的独立授权。
+    """
+    alias, _, second = authorization_clients
+    alias.generate_qrcode()
+    configurations.reverse()
+    second.generate_qrcode()
+    assert "失效" in alias.check_login()[1]
+    alias.close()
+    monkeypatch.setattr(second._request_utils, "get_res", Mock(return_value=SimpleNamespace(
+        json=lambda: {"status": "WaitLogin"},
+    )))
+    result, error = second.check_login()
+    assert result["status"] == "WaitLogin" and not error
+
+
+def test_configuration_event_only_retires_deleted_materialized_clients(configurations, monkeypatch):
+    """
+    删除账号只收敛其精确客户端和旧别名资源；关闭失败保留重试，兄弟账号不重启。
+    """
+    configurations.extend([StorageConf(id=f"storage-retire-{suffix}", type="smb") for suffix in ("a", "b")])
+
+    class Provider(metaclass=Singleton):
+        """
+        记录账号资源关闭行为，不创建外部连接。
+        """
+
+        schema = SimpleNamespace(value="smb")
+
+        def __init__(self, storage_id=None):
+            """
+            捕获资源实际绑定的账号身份。
+            """
+            self.bound_storage_id = storage_id or "storage-retire-a"
+            self.close = Mock(return_value=True)
+
+    monkeypatch.setattr(Provider, "_instances", {}, raising=False)
+    first, second, alias = Provider("storage-retire-a"), Provider("storage-retire-b"), Provider()
+    module = object.__new__(FileManagerModule)
+    module._storage_schemas = [Provider]
+    first.close.return_value = False
+    configurations.pop(0)
+    event = Event(EventType.ConfigChanged, ConfigChangeEventData(key="Storages", value=[]))
+    module._retire_deleted_storages(event)
+    assert Provider.get_existing_instances() == (first, second)
+    alias.close.assert_called_once_with()
+    second.close.assert_not_called()
+    first.close.return_value = True
+    module._retire_deleted_storages(event)
+    assert Provider.get_existing_instances() == (second,)
+    second.close.assert_not_called()
+    module._retire_deleted_storages(Event(EventType.ConfigChanged, ConfigChangeEventData(key="Downloaders", value=[])))
+    assert Provider.get_existing_instances() == (second,)
+
+
+def test_session_registry_does_not_retain_unused_account_state():
+    """
+    账号锁只在客户端或待授权仍引用它时存在，不随删除账号无限增长。
+    """
+    session = get_storage_session("storage-session-gc-fixture")
+    assert get_storage_session(session.storage_id) is session
+    session.invalidate_authorization()
+    assert session.authorization_revision == 1
+    reference = weakref.ref(session)
+    del session
+    gc.collect()
+    assert reference() is None
+    assert get_storage_session("storage-session-gc-fixture").authorization_revision == 0

@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 from app.adapters.network.http import HttpRequestError, RequestUtils
 from app.foundation import temporal as time_tools
 from app.foundation.singleton import Singleton
-from app.modules.filemanager.storages import StorageBase, transfer_process
+from app.modules.filemanager.storages import StorageBase, storage_authorization, transfer_process
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.runtime.stop import runtime_stop_state
@@ -125,7 +125,7 @@ class AliPan(StorageBase, metaclass=Singleton):
 
         :return: 可用访问令牌；未配置令牌时返回 None
         """
-        with self._token_lock:
+        with self._token_lock, self._configuration_scope():
             tokens = self.get_conf()
             refresh_token = tokens.get("refresh_token")
             expires_in = tokens.get("expires_in", 0)
@@ -145,6 +145,7 @@ class AliPan(StorageBase, metaclass=Singleton):
                 )
             return access_token
 
+    @storage_authorization(begin=True)
     def generate_qrcode(self) -> Tuple[dict[str, Any], str]:
         """
         创建使用 PKCE plain 校验方式的设备授权二维码。
@@ -179,7 +180,8 @@ class AliPan(StorageBase, metaclass=Singleton):
         self._auth_state = {"sid": result.get("sid"), "code_verifier": code_verifier}
         return {"codeUrl": result.get("qrCodeUrl")}, ""
 
-    def check_login(self) -> Optional[Tuple[dict[str, Any], str]]:
+    @storage_authorization()
+    def check_login(self) -> Tuple[dict[str, Any], str]:
         """
         轮询二维码状态，登录成功后持久化令牌和授权空间信息。
 
@@ -449,6 +451,8 @@ class AliPan(StorageBase, metaclass=Singleton):
         """
         关闭阿里云盘 HTTP 客户端。
         """
+        super().close()
+        self.init_storage()
         self._request_utils.close()
 
     def list(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:

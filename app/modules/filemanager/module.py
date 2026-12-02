@@ -2,6 +2,7 @@
 文件管理模块的存储路由、整理计划边界和标准媒体库查询。
 """
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -21,15 +22,25 @@ from app.foundation.reflection import ModuleHelper
 from app.modules import _ModuleBase
 from app.modules.filemanager.storages import StorageBase
 from app.modules.filemanager.transhandler import TransHandler
+from app.runtime.events import Event, eventmanager
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
+from app.schemas.event import ConfigChangeEventData
 from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem, FileItemQueryResult, StorageUsage
 from app.schemas.mediaserver import ExistMediaInfo
 from app.schemas.system import TransferDirectoryConf
 from app.schemas.tmdb import TmdbEpisode
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import MUSIC_ENTITY_ALBUM, MediaType, ModuleType, OtherModulesType, StorageAction
+from app.schemas.types import (
+    MUSIC_ENTITY_ALBUM,
+    EventType,
+    MediaType,
+    ModuleType,
+    OtherModulesType,
+    StorageAction,
+    SystemConfigKey,
+)
 
 
 class FileManagerModule(_ModuleBase):
@@ -105,6 +116,15 @@ class FileManagerModule(_ModuleBase):
         :return: 所有已创建实例均关闭并释放成功时为 True；任一失败时为 False
         """
         converged = True
+        for storage_schema, instance in self._existing_storage_instances():
+            if not self._close_storage_instance(storage_schema, instance):
+                converged = False
+        return converged
+
+    def _existing_storage_instances(self) -> Iterator[tuple[type[StorageBase], Any]]:
+        """
+        只枚举已物化的存储 owner，兼容旧的无参数单例实现。
+        """
         for storage_schema in self._storage_schemas:
             get_existing = getattr(storage_schema, "get_existing_instance", None)
             get_all = getattr(storage_schema, "get_existing_instances", None)
@@ -115,20 +135,36 @@ class FileManagerModule(_ModuleBase):
             for instance in instances:
                 if instance is None:
                     continue
-                try:
-                    stopped = instance.close()
-                except Exception as err:
-                    converged = False
-                    logger.error(
-                        f"关闭存储 {storage_schema.schema.value} 失败：{str(err)}"
-                    )
-                    continue
-                if stopped is False:
-                    converged = False
-                    continue
-                if not release_existing(instance):
-                    converged = False
-        return converged
+                yield storage_schema, instance
+
+    @staticmethod
+    def _close_storage_instance(storage_schema: type[StorageBase], instance: Any) -> bool:
+        """
+        先关闭资源再释放单例键；失败时保留原 owner，供下次配置事件或关停重试。
+        """
+        try:
+            if instance.close() is False:
+                return False
+        except Exception as err:
+            logger.error(f"关闭存储 {storage_schema.schema.value} 失败：{str(err)}")
+            return False
+        release = getattr(storage_schema, "release_existing_instance")
+        return bool(release(instance))
+
+    @eventmanager.register(EventType.ConfigChanged)
+    def _retire_deleted_storages(self, event: Event) -> None:
+        """
+        配置提交后只回收已删除账号，不重载兄弟存储或构造未使用的客户端。
+
+        :param event: 已提交的配置事件；只处理 Storages，重复保存亦可重试未收敛资源
+        """
+        payload = event.event_data
+        if not isinstance(payload, ConfigChangeEventData) or SystemConfigKey.Storages.value not in payload.key:
+            return
+        configured = {item.id or item.type for item in StorageHelper.get_storagies()}
+        for storage_schema, instance in self._existing_storage_instances():
+            if instance.bound_storage_id not in configured:
+                self._close_storage_instance(storage_schema, instance)
 
     def test(self) -> Tuple[bool, str]:
         """

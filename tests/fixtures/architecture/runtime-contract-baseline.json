@@ -1391,8 +1391,8 @@
     ]
   },
   "event_facts": {
-    "consumer_event_reference_count": 18,
-    "consumer_registration_count": 19,
+    "consumer_event_reference_count": 19,
+    "consumer_registration_count": 20,
     "consumers": [
       {
         "caller": "app.chain.download.facade",
@@ -1586,6 +1586,21 @@
         "method": "register",
         "priority": "<default>",
         "qualname": "Command",
+        "receiver_kind": "canonical_singleton",
+        "registration_kind": "decorator"
+      },
+      {
+        "caller": "app.modules.filemanager.module",
+        "dynamic": false,
+        "events": [
+          "EventType.ConfigChanged"
+        ],
+        "fingerprint": "d9bdeb099671adce3e7e0325809a7c4ed47e2388b7195e8af996118da1e1c2cb",
+        "handler": "FileManagerModule._retire_deleted_storages",
+        "invalid": false,
+        "method": "register",
+        "priority": "<default>",
+        "qualname": "FileManagerModule",
         "receiver_kind": "canonical_singleton",
         "registration_kind": "decorator"
       },
@@ -1862,7 +1877,8 @@
           "26cc40efaa5ed089e42e73509e2668b83e3634c343fea7a5e8f3a45d68fba275",
           "713e0ff077b9f76ea4b6695ca730dd2360f25059f677c1d6496cb2a4ffc8e1c4",
           "829bb1b5d09ee66c26f4f500a25e12a768f041a8bcc5dab8954453a186fe0909",
-          "c53927bd5752ec004ac403f6dc07fca7b253f0db152fc773643972d7c3bf5d34"
+          "c53927bd5752ec004ac403f6dc07fca7b253f0db152fc773643972d7c3bf5d34",
+          "d9bdeb099671adce3e7e0325809a7c4ed47e2388b7195e8af996118da1e1c2cb"
         ],
         "producer_fingerprints": [
           "10cb1814f97ef9511346d9b79e13255d603f1d7f63fdc3126138d07d74eb8881"
@@ -2055,7 +2071,7 @@
         ]
       }
     },
-    "fact_count": 96,
+    "fact_count": 97,
     "invalid_consumer_count": 0,
     "invalid_producer_count": 0,
     "producer_call_count": 77,
@@ -2984,7 +3000,7 @@
         "receiver_kind": "canonical_singleton"
       }
     ],
-    "static_consumer_count": 18,
+    "static_consumer_count": 19,
     "static_producer_call_count": 75
   },
   "event_specs": {

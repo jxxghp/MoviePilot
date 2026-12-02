@@ -950,8 +950,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10746,
-  "edge_sha256": "be205de2453a595d00c64d52d2cfa9b35c6c4e6bc8b00aaed78a6ef29bd4bda7",
+  "edge_count": 10751,
+  "edge_sha256": "ad86b77e08c058cd581a14b9bd72d7fa5933eb9e9c64c54ac3a1eb987748f985",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -8111,9 +8111,11 @@
     "app.modules.filemanager.module -> app.modules.filemanager.storages",
     "app.modules.filemanager.module -> app.modules.filemanager.transhandler",
     "app.modules.filemanager.module -> app.runtime",
+    "app.modules.filemanager.module -> app.runtime.events",
     "app.modules.filemanager.module -> app.runtime.log",
     "app.modules.filemanager.module -> app.runtime.settings",
     "app.modules.filemanager.module -> app.schemas",
+    "app.modules.filemanager.module -> app.schemas.event",
     "app.modules.filemanager.module -> app.schemas.exception",
     "app.modules.filemanager.module -> app.schemas.file",
     "app.modules.filemanager.module -> app.schemas.mediaserver",
@@ -8125,6 +8127,9 @@
     "app.modules.filemanager.storages -> app.application.storage",
     "app.modules.filemanager.storages -> app.foundation",
     "app.modules.filemanager.storages -> app.foundation.crypto",
+    "app.modules.filemanager.storages -> app.modules",
+    "app.modules.filemanager.storages -> app.modules.filemanager",
+    "app.modules.filemanager.storages -> app.modules.filemanager.storages.session",
     "app.modules.filemanager.storages -> app.runtime",
     "app.modules.filemanager.storages -> app.runtime.log",
     "app.modules.filemanager.storages -> app.runtime.progress",
@@ -11700,7 +11705,7 @@
     "app.workflow.actions.transfer_file -> app.workflow",
     "app.workflow.actions.transfer_file -> app.workflow.actions"
   ],
-  "module_count": 1210,
+  "module_count": 1211,
   "modules": [
     "app",
     "app.adapters",
@@ -12511,6 +12516,7 @@
     "app.modules.filemanager.storages.alistgo",
     "app.modules.filemanager.storages.local",
     "app.modules.filemanager.storages.rclone",
+    "app.modules.filemanager.storages.session",
     "app.modules.filemanager.storages.smb",
     "app.modules.filemanager.storages.u115",
     "app.modules.filemanager.transhandler",

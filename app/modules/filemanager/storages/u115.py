@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives import hashes
 from app.adapters.network.http import HttpRequestError, RequestUtils
 from app.foundation import size as size_tools
 from app.foundation.singleton import Singleton
-from app.modules.filemanager.storages import StorageBase, transfer_process
+from app.modules.filemanager.storages import StorageBase, storage_authorization, transfer_process
 from app.runtime.log import logger
 from app.runtime.rate import QpsRateLimiter, RateStats
 from app.runtime.settings import get_runtime_setting
@@ -123,6 +123,8 @@ class U115Pan(StorageBase, metaclass=Singleton):
         """
         关闭 115 HTTP 客户端。
         """
+        super().close()
+        self.init_storage()
         self._request_utils.close()
 
     def _check_session(self) -> None:
@@ -143,7 +145,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
 
         :return: 访问令牌；缺少刷新令牌、刷新失败或没有访问令牌时返回 None
         """
-        with self._token_lock:
+        with self._token_lock, self._configuration_scope():
             tokens = self.get_conf()
             refresh_token = tokens.get("refresh_token")
             if not refresh_token:
@@ -153,8 +155,8 @@ class U115Pan(StorageBase, metaclass=Singleton):
             if expires_in and refresh_time + expires_in < int(time.time()):
                 refreshed_tokens = self.__refresh_access_token(refresh_token)
                 if refreshed_tokens:
-                    tokens = refreshed_tokens
-                    self.set_config({"refresh_time": int(time.time()), **tokens})
+                    tokens = {**tokens, **refreshed_tokens}
+                    self.set_config({**tokens, "refresh_time": int(time.time())})
                 else:
                     return None
             access_token = tokens.get("access_token")
@@ -164,6 +166,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
                 )
             return access_token
 
+    @storage_authorization(begin=True)
     def generate_auth_url(self) -> Tuple[dict[str, Any], str]:
         """
         向配置的授权服务申请 OAuth2 登录地址。
@@ -197,6 +200,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
             logger.error(f"【115】获取授权 URL 失败: {str(e)}")
             return {}, f"获取授权 URL 失败: {str(e)}"
 
+    @storage_authorization(begin=True)
     def generate_qrcode(self) -> Tuple[dict[str, Any], str]:
         """
         使用 SHA256 校验值申请设备授权二维码。
@@ -231,7 +235,8 @@ class U115Pan(StorageBase, metaclass=Singleton):
 
         return {"codeContent": result["data"]["qrcode"]}, ""
 
-    def check_login(self) -> Optional[Tuple[dict[str, Any], str]]:
+    @storage_authorization()
+    def check_login(self) -> Tuple[dict[str, Any], str]:
         """
         按当前授权方式轮询登录状态，并在成功时保存令牌。
 
