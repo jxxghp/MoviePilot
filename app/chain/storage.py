@@ -27,7 +27,7 @@ class StorageChain(ChainBase):
         不包含任何存储特定逻辑：存储标识、动作语义与参数解释全部封闭在
         实现 storage_manage 契约的模块内部
 
-        :param storage: 存储类型标识，用于模块路由
+        :param storage: 精确存储实例 ID，兼容旧提供方类型首项别名
         :param action: 通用管理动作标识，具体语义由存储实现解释
         :param params: 表单与动作参数，原样透传给模块
         :return: 统一结构 {"success": bool, "message": ..., "data": ...}

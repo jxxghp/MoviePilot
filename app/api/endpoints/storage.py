@@ -378,7 +378,7 @@ def _is_safe_storage_child_name(name: Optional[str]) -> bool:
 
 def _storage_child_item(fileitem: _SchemaFileItem, name: str) -> _SchemaFileItem:
     """
-    按存储类型构造一个待校验的子路径文件项。
+    保留存储实例身份，按本地或远端路径语义构造待校验的子项。
     """
     if (fileitem.storage or StorageSchema.Local.value) == StorageSchema.Local.value:
         child_path = (Path(fileitem.path or "/") / name).as_posix()
@@ -392,7 +392,7 @@ def _storage_child_item(fileitem: _SchemaFileItem, name: str) -> _SchemaFileItem
 
 def _storage_sibling_item(fileitem: _SchemaFileItem, name: str) -> _SchemaFileItem:
     """
-    按存储类型构造一个待校验的同级目标路径。
+    保留存储实例身份，按本地或远端路径语义构造同级目标路径。
 
     重命名接口实际把目标放在源对象的父目录中，不能复用创建子目录
     使用的 ``当前路径/名称`` 计算方式。

@@ -141,8 +141,8 @@ class TransferHistory(OptionalMediaIdentityMixin, BaseModel):
     transfer_settlement_revision: Optional[int] = Field(
         default=None, exclude=True, description="宿主 AI 接管使用的结算版本，不属于公开历史响应",
     )
-    src_storage: Optional[str] = Field(default=None, description="源存储类型")
-    dest_storage: Optional[str] = Field(default=None, description="目标存储类型")
+    src_storage: Optional[str] = Field(default=None, description="源存储实例 ID 或兼容旧类型别名")
+    dest_storage: Optional[str] = Field(default=None, description="目标存储实例 ID 或兼容旧类型别名")
     src_fileitem: Optional[JsonData] = Field(default=None, description="源文件项（含文件大小等运行时字段，与 to_dict 直出保持一致）")
     dest_fileitem: Optional[JsonData] = Field(default=None, description="目标文件项")
     src: Optional[str] = Field(default=None, description="源目录")
