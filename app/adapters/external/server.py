@@ -168,13 +168,13 @@ def reset_server_application_services() -> None:
     _server_sharing_service = None
 
 
-@observe_compat_facade("MoviePilotServerHelper")
 class RelayFieldRejectedError(ValueError):
     """
     私有通知服务以 422 拒绝了请求字段；调用方可去掉可选字段后重试，其他失败不属于此类。
     """
 
 
+@observe_compat_facade("MoviePilotServerHelper")
 class MoviePilotServerHelper:
     """
     MoviePilot 服务端请求辅助工具。
