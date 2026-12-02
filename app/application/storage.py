@@ -258,6 +258,57 @@ class StorageSnapshot:
         """
         return dict(self._ids)
 
+    @property
+    def has_remote_instances(self) -> bool:
+        """
+        判断是否需要持久保存远端身份，本地单例不增加旧规划输入的字段。
+        """
+        return any(reference != "local" for reference in self._ids.values())
+
+    def to_payload(self) -> dict[str, Any]:
+        """
+        导出无凭据的版本化身份表，显式保存首项映射而不依赖 JSON 键顺序。
+
+        :return: 可独立修改的身份及提供方映射
+        """
+        return {"version": 1, "references": dict(self._ids), "types": dict(self._types)}
+
+    @classmethod
+    def from_payload(cls, payload: Any) -> "StorageSnapshot":
+        """
+        严格恢复已冻结的身份关系，不读取当前账号配置或重新推导首项。
+
+        :param payload: 新整理输入携带的版本化身份表
+        :return: 只持有独立字符串映射的请求快照
+        :raises ValueError: 版本、映射形状或首项与提供方关系无效
+        """
+        if not isinstance(payload, dict) or type(payload.get("version")) is not int or payload["version"] != 1:
+            raise ValueError("整理存储身份快照版本无效")
+        references, types = payload.get("references"), payload.get("types")
+        if not isinstance(references, dict) or not isinstance(types, dict):
+            raise ValueError("整理存储身份快照必须包含字符串映射")
+        if not all(all(
+            isinstance(key, str) and key and isinstance(value, str) and value
+            for key, value in mapping.items()
+        ) for mapping in (references, types)):
+            raise ValueError("整理存储身份快照必须包含字符串映射")
+        if set(references) != set(types):
+            raise ValueError("整理存储身份快照的身份与类型不完整")
+        for reference, instance_id in references.items():
+            kind = types[reference]
+            if (not _INSTANCE_ID_PATTERN.fullmatch(reference)
+                    or references.get(instance_id) != instance_id
+                    or types.get(instance_id) != kind
+                    or (reference != instance_id and reference != kind)
+                    or types.get(kind) != kind
+                    or types.get(references.get(kind)) != kind
+                    or ((instance_id == "local") != (kind == "local"))):
+                raise ValueError("整理存储身份快照的首项或提供方关系无效")
+        snapshot = cls(())
+        snapshot._ids = dict(references)
+        snapshot._types = dict(types)
+        return snapshot
+
     def get_id(self, storage: str) -> str:
         """
         解析已知别名，未登记的旧插件引用原样保留，不回落其他账号。
@@ -501,23 +552,31 @@ class StorageModuleCallPolicy:
     :ivar _configured: 入口是否存在宿主配置；已删除或换型的账号必须在插件副作用前拒绝
     """
 
-    def __init__(self, storage: str, *, methods: Optional[Sequence[str]] = None) -> None:
+    def __init__(
+        self, storage: str, *, methods: Optional[Sequence[str]] = None,
+        snapshot: Optional[StorageSnapshot] = None,
+    ) -> None:
         """
         从一次配置快照冻结本次插件调用的账号与首项判断。
 
         :param storage: 调用方原始引用，允许稳定 ID 或旧类型别名
         :param methods: 本次模块方法集合；设置后不影响内部触发的其他模块能力
+        :param snapshot: 持久任务已冻结的身份表；提供时覆盖当前首项关系
         """
         storages = StorageHelper.get_storagies()
         inherited = _storage_reference_overrides.get()
         self._references = StorageSnapshot(storages).references
         self._references.update(inherited)
+        if snapshot is not None:
+            self._references.update(snapshot.references)
         reference = self._references.get(storage, storage)
         conf = next((item for item in storages if item.id == reference), None)
         self.storage = storage
         self.storage_id = (conf.id or reference) if conf else reference
         self.storage_type = (conf.type or storage) if conf else storage
-        self._configured = conf is not None
+        if snapshot is not None and storage in snapshot.references:
+            self.storage_type = snapshot.get_type(storage)
+        self._configured = conf is not None or (snapshot is not None and storage in snapshot.references)
         self.is_primary = conf is None or self._references.get(self.storage_type) == self.storage_id
         self._valid = conf is not None or (
             storage not in inherited and storage not in inherited.values() and not storage.startswith(_GENERATED_ID_PREFIX)
@@ -547,7 +606,7 @@ class StorageModuleCallPolicy:
         finally:
             _storage_reference_overrides.reset(token)
 
-    def _supports_instances(self, provider: Any) -> bool:
+    def _supports_instances(self, provider: Any, *, allow_bound_instance: bool = True) -> bool:
         """
         只接受显式能力声明或已经绑定相同 ID 的适配器，不能把任意真值当成支持。
         """
@@ -555,8 +614,22 @@ class StorageModuleCallPolicy:
         return (
             getattr(provider, "supports_storage_instances", False) is True
             or getattr(owner, "supports_storage_instances", False) is True
-            or (self.storage_id != self.storage_type and getattr(owner, "storage", None) == self.storage_id)
+            or (allow_bound_instance and self.storage_id != self.storage_type
+                and getattr(owner, "storage", None) == self.storage_id)
         )
+
+    def get_provider_reference(self, provider: Any, *, allow_bound_instance: bool = True) -> Optional[str]:
+        """
+        在副作用前决定提供方可接收的引用，不支持后续实例时返回空值。
+
+        :param provider: 模块方法或已绑定的存储适配器
+        :param allow_bound_instance: 单端适配器可凭明确绑定 ID 声明能力，双端整理必须显式声明
+        :return: 实例感知提供方接收 ID，兼容提供方接收首项类型
+        """
+        aware = self._supports_instances(provider, allow_bound_instance=allow_bound_instance)
+        if not self.is_valid or (not self.is_primary and not aware):
+            return None
+        return self.storage_id if aware else self.storage_type
 
     def prepare_call(
         self, method: str, provider: Callable[..., Any],
@@ -573,10 +646,9 @@ class StorageModuleCallPolicy:
         """
         if self._methods is not None and method not in self._methods:
             return ModuleProviderInvocation(args, kwargs)
-        aware = self._supports_instances(provider)
-        if not self.is_valid or (not self.is_primary and not aware):
+        reference = self.get_provider_reference(provider)
+        if reference is None:
             return None
-        reference = self.storage_id if aware else self.storage_type
         aliases = {self.storage, self.storage_id}
         call_kwargs = {
             key: reference if key == "storage" else _storage_reference_view(value, aliases, reference)

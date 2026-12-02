@@ -29,7 +29,7 @@ from app.application.configuration import (
     get_configured_system_config,
 )
 from app.application.database import AsyncDatabaseExecutor
-from app.application.storage import StorageAwareSystemConfigService, StorageHelper
+from app.application.storage import StorageAwareSystemConfigService, StorageHelper, StorageSnapshot
 from app.domain.context import MediaInfo, MusicInfo
 from app.runtime.log import logger
 from app.schemas.category import ClassificationPolicy
@@ -424,6 +424,7 @@ class DirectoryHelper:
     def __init__(
         self,
         classification_resolver: Optional[ClassificationCategoryResolver] = None,
+        *, storage_snapshot: Optional[StorageSnapshot] = None,
     ) -> None:
         """
         保存显式解析器，未提供时读取启动组合根装配的当前实例。
@@ -431,6 +432,7 @@ class DirectoryHelper:
         self._classification_resolver = (
             classification_resolver or _directory_classification_resolver_snapshot()
         )
+        self._storage_snapshot = storage_snapshot
 
     @staticmethod
     def get_dirs() -> List[_SchemaTransferDirectoryConf]:
@@ -637,7 +639,11 @@ class DirectoryHelper:
         :param dest_path: 目标目录，有值时直接匹配
         """
         dirs = self.get_dirs()
-        references = StorageHelper.get_storage_references()
+        if self._storage_snapshot is not None:
+            dirs = [self._storage_snapshot.bind_directory(directory) for directory in dirs]
+            references = self._storage_snapshot.references
+        else:
+            references = StorageHelper.get_storage_references()
         source_id = references.get(storage, storage) if storage else None
         target_id = references.get(target_storage, target_storage) if target_storage else None
 

@@ -16,6 +16,7 @@ from app.runtime.extensions.module.dispatcher import (
     FrozenPluginProviderRef,
     ModuleInvocationDispatcher,
 )
+from app.runtime.invocation import ModuleProviderInvocation, module_provider_call_policy
 
 
 @pytest.mark.parametrize("provider_type", ["plugin", "system"])
@@ -478,6 +479,51 @@ def test_empty_frozen_plugin_provider_sequence_skips_pre_invoke_hook() -> None:
         is None
     )
     before_invoke.assert_not_called()
+
+
+@pytest.mark.parametrize("skip_all", [False, True])
+def test_frozen_hook_runs_once_only_after_an_eligible_provider(skip_all):
+    """
+    能力过滤和聚合停止先于钩子，清理只为真正调用的提供方执行一次。
+    """
+    calls = []
+    first = Mock(side_effect=lambda: calls.append("first"))
+    second = Mock(side_effect=lambda: calls.append("second"))
+
+    class Policy:
+        """
+        精确排除首提供方或全部提供方的运行时端口替身。
+        """
+
+        def prepare_call(self, method, provider, args, kwargs):
+            """
+            不解释存储业务，仅控制本次提供方是否具备调用能力。
+            """
+            del method
+            return None if skip_all or provider is first else ModuleProviderInvocation(args, kwargs)
+
+    dispatcher, _, _, _ = _dispatcher(plugins={
+        ("first", "首插件"): {"transfer": first}, ("second", "后插件"): {"transfer": second},
+    })
+    with module_provider_call_policy(Policy()):
+        dispatcher.execute_frozen_plugin_providers("transfer", dispatcher.freeze_plugin_providers("transfer"),
+            before_invoke=lambda: calls.append("cleanup"))
+    assert calls == ([] if skip_all else ["cleanup", "second"])
+
+
+def test_frozen_hook_failure_is_not_attributed_to_plugin():
+    """
+    宿主清理失败保持原异常，不能记录为尚未调用的插件故障。
+    """
+    plugin = Mock()
+    cleanup = Mock(side_effect=RuntimeError("cleanup failed"))
+    dispatcher, plugin_error, _, rate_error = _dispatcher(plugins={("first", "首插件"): {"transfer": plugin}})
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        dispatcher.execute_frozen_plugin_providers("transfer", dispatcher.freeze_plugin_providers("transfer"),
+            before_invoke=cleanup)
+    plugin.assert_not_called()
+    plugin_error.assert_not_called()
+    rate_error.assert_not_called()
 
 
 def test_ordinary_transfer_dispatch_remains_dynamic_and_compatible() -> None:

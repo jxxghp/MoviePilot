@@ -2,12 +2,13 @@
 整理新准入固定账号、旧恢复快照保持原样的应用层回归。
 """
 
+import json
 from copy import deepcopy
 
 import pytest
 
 from app.application.storage import StorageSnapshot
-from app.application.transfer.models import TransferPlanningInput, TransferTask
+from app.application.transfer.models import TransferPlanCheckpoint, TransferPlanningInput, TransferTask
 from app.application.transfer.workflow import bind_transfer_storage_identity
 from app.schemas.file import FileItem
 from app.schemas.system import StorageConf, TransferDirectoryConf
@@ -97,3 +98,59 @@ def test_second_account_does_not_receive_legacy_alias_after_direct_queue_binding
     bind_transfer_storage_identity(task, _snapshot())
     assert task.fileitem.storage == "nas-backup"
     assert task.storage_aliases == ("nas-backup",)
+
+
+def test_new_durable_input_restores_identity_without_rebinding_or_changing_fingerprint():
+    """
+    新持久输入跨重启恢复私有身份；规范 JSON 排序和随后配置变化不改变原首项。
+    """
+    task = _task()
+    task.bind_storage_identity(_snapshot())
+    original = task.planning_input
+    restored = TransferPlanningInput.from_payload(json.loads(json.dumps(original.to_payload(), sort_keys=True)))
+    recovered = TransferTask(fileitem=FileItem.model_validate(restored.source_fileitem))
+    recovered.bind_admission_task_id("accepted-before-restart")
+    recovered.bind_planning_input(restored)
+    recovered.bind_storage_identity(_snapshot(reversed_order=True))
+    assert recovered.storage_snapshot.get_id("smb") == "nas-home"
+    assert recovered.storage_aliases == ("nas-home", "smb")
+    assert restored.fingerprint == original.fingerprint
+    assert restored.to_payload() == original.to_payload()
+    assert restored.get_storage_type("nas-backup") == "smb"
+    assert restored.get_storage_type("unknown") == "unknown"
+
+
+@pytest.mark.parametrize("payload", [None, {}, {"version": True}, {"version": 2},
+    {"version": 1, "references": [], "types": {}},
+    {"version": 1, "references": {"smb": "nas-home"}, "types": {"smb": "smb"}},
+    {"version": 1, "references": {"nas-home": "nas-home", "smb": "nas-home"},
+     "types": {"nas-home": "u115", "smb": "smb"}},
+    {"version": 1, "references": {"local": "local"}, "types": {"local": "smb"}},
+])
+def test_invalid_frozen_identity_is_rejected_before_planning(payload):
+    """
+    不完整、换型或版本无效的身份表不能进入可恢复的冻结输入。
+    """
+    with pytest.raises(ValueError, match="存储身份快照"):
+        TransferPlanningInput(source_fileitem={"storage": "nas-home", "path": "/movie.mkv"},
+                              options={"_storage_identity": payload})
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+@pytest.mark.parametrize("with_identity", [False, True])
+def test_native_move_uses_frozen_kind_without_changing_legacy_serialization(version, with_identity):
+    """
+    原生搬运同时要求新版检查点和冻结 SMB 类型，旧类型字面值继续有效。
+    """
+    options = {"_storage_identity": _snapshot().to_payload()} if with_identity else {}
+    planning_input = TransferPlanningInput(source_fileitem={"storage": "nas-home", "path": "/movie.mkv"}, options=options)
+    checkpoint = TransferPlanCheckpoint(planning_input=planning_input, target_storage="nas-home",
+        root_target_path="/library", final_target_path="/library/movie.mkv", resolved_transfer_type="move",
+        items=(), skip_reason="fixture", schema_version=version)
+    before = checkpoint.to_payload()
+    assert checkpoint.allows_native_move("nas-home") is (version == 3 and with_identity)
+    assert checkpoint.allows_native_move("smb") is (version == 3)
+    assert checkpoint.allows_native_move("u115") is False
+    assert TransferPlanCheckpoint.from_payload(before).to_payload() == before
+    if not with_identity:
+        assert "_storage_identity" not in before["planning_input"]["options"]

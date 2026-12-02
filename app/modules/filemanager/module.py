@@ -10,7 +10,7 @@ from app.adapters.system.fsproxy import fsproxy
 from app.adapters.system.host import SystemUtils
 from app.application.directory import DirectoryHelper
 from app.application.messaging.message import MessageHelper
-from app.application.storage import StorageHelper
+from app.application.storage import StorageHelper, StorageSnapshot
 from app.application.transfer.execution import TransferPlanningRejectedError, TransferStepRunner
 from app.application.transfer.workflow import TransferPlanCheckpoint, TransferPlanningInput
 from app.domain.context import MediaInfo, MusicInfo
@@ -635,6 +635,27 @@ class FileManagerModule(_ModuleBase):
             previous_snapshot=previous_snapshot
         )
 
+    @staticmethod
+    def _bind_new_transfer_storage(
+        fileitem: FileItem, target_directory: Optional[TransferDirectoryConf], target_storage: Optional[str],
+        planning_input: Optional[TransferPlanningInput],
+    ) -> tuple[FileItem, Optional[TransferDirectoryConf], Optional[str], Optional[StorageSnapshot]]:
+        """
+        只为未冻结的直接模块请求固定身份，旧输入及其运行参数保持原样。
+
+        :param fileitem: 调用方源文件项
+        :param target_directory: 可选目标目录
+        :param target_storage: 可选目标存储引用
+        :param planning_input: 已有持久输入；存在时禁止重新绑定
+        :return: 独立参数视图和可选入口快照
+        """
+        if planning_input is not None:
+            return fileitem, target_directory, target_storage, None
+        snapshot = StorageSnapshot(StorageHelper.get_storagies())
+        return (snapshot.bind_fileitem(fileitem),
+                snapshot.bind_directory(target_directory) if target_directory is not None else None,
+                snapshot.get_id(target_storage) if target_storage else None, snapshot)
+
     def plan_transfer(
             self,
             fileitem: FileItem,
@@ -678,6 +699,9 @@ class FileManagerModule(_ModuleBase):
         :raises ValueError: 源路径、目标路径、整理方式或存储配置无效
         """
         handler = TransHandler()
+        fileitem, target_directory, target_storage, storage_snapshot = self._bind_new_transfer_storage(
+            fileitem, target_directory, target_storage, planning_input,
+        )
         music_target = (
             planning_input.options.get("music_target_path")
             if planning_input is not None and mediainfo.type == MediaType.MUSIC else None
@@ -772,6 +796,8 @@ class FileManagerModule(_ModuleBase):
                     episode.model_dump(mode="json") for episode in episodes_info or []
                 ),
                 preview=bool(preview),
+                options=({"_storage_identity": storage_snapshot.to_payload()}
+                         if storage_snapshot is not None and storage_snapshot.has_remote_instances else {}),
             )
 
         logger.info(f"获取整理目标路径：【{target_storage}】{target_path}")

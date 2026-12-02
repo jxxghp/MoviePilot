@@ -730,7 +730,11 @@
     "无效实例路径": "Invalid instance path",
     "无效实例端口": "Invalid instance port",
     "存储实例 ID 不能是单个英文字母，避免与 Windows 盘符冲突": "A storage instance ID cannot be a single letter because it conflicts with Windows drive letters",
-    "保存路径匹配多个存储，请选择明确的存储目录": "The path matches multiple storage instances. Select a specific storage directory"
+    "保存路径匹配多个存储，请选择明确的存储目录": "The path matches multiple storage instances. Select a specific storage directory",
+    "整理存储身份快照版本无效": "Invalid storage identity snapshot version",
+    "整理存储身份快照必须包含字符串映射": "The storage identity snapshot must contain string mappings",
+    "整理存储身份快照的身份与类型不完整": "The storage identity snapshot has incomplete identity and type mappings",
+    "整理存储身份快照的首项或提供方关系无效": "The storage identity snapshot has an invalid primary instance or provider mapping"
   },
   "message_patterns": [
     {
@@ -1824,6 +1828,34 @@
     {
       "source": "{seconds}秒",
       "target": "{seconds}s"
+    },
+    {
+      "source": "文件 {path} 的存储身份已变化，禁止清理",
+      "target": "The storage identity of {path} has changed; cleanup is blocked"
+    },
+    {
+      "source": "文件 {path} 的存储身份已变化，禁止复制",
+      "target": "The storage identity of {path} has changed; copying is blocked"
+    },
+    {
+      "source": "文件 {path} 缺少跨存储复制所需的文件大小",
+      "target": "File {path} is missing the size required for copying between storage instances"
+    },
+    {
+      "source": "文件 {path} 的下载结果不属于当前整理临时目录",
+      "target": "The downloaded file for {path} is outside this organization task temporary directory"
+    },
+    {
+      "source": "文件 {path} 下载后的大小不一致，禁止上传",
+      "target": "The downloaded size of {path} does not match; uploading is blocked"
+    },
+    {
+      "source": "目标文件 {path} 上传后的身份无法确认，保留源文件",
+      "target": "The uploaded target {path} could not be verified; the source file is retained"
+    },
+    {
+      "source": "不支持 {source_storage} 到 {target_storage} 的 {transfer_type} 文件整理",
+      "target": "File organization using {transfer_type} from {source_storage} to {target_storage} is not supported"
     }
   ]
 }

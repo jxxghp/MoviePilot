@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional, Protocol, TypeA
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from app.application.history import DownloadHistorySnapshot
+from app.application.storage import StorageSnapshot
 from app.application.transfer import checkpoint as checkpoint_codec
 from app.application.transfer.execution import TransferExecutionCheckpoint
 from app.application.transfer.projection import (
@@ -28,8 +29,6 @@ from app.schemas.transfer import TransferInfo
 from app.schemas.types import MediaSource, MediaType
 
 if TYPE_CHECKING:
-    from app.application.storage import StorageSnapshot
-
     class _ApplicationModel:
         """
         描述当前模块依赖的最小 Pydantic 模型类型形状。
@@ -133,11 +132,23 @@ class TransferPlanningInput:
             tuple(deepcopy(item) for item in self.episodes_info),
         )
         object.__setattr__(self, "options", deepcopy(self.options))
+        if "_storage_identity" in self.options:
+            StorageSnapshot.from_payload(self.options["_storage_identity"])
         storage = self.source_fileitem.get("storage")
         path = self.source_fileitem.get("path")
         if not isinstance(storage, str) or not storage or not isinstance(path, str) or not path:
             raise ValueError("整理规划输入缺少源文件存储或路径")
         checkpoint_codec.canonical_json(self.to_payload())
+
+    def get_storage_type(self, storage: str) -> str:
+        """
+        只从冻结输入读取提供方语义，旧输入保留字面类型而不查询当前配置。
+
+        :param storage: 已冻结实例 ID 或旧提供方类型
+        :return: 快照中的提供方类型；未知引用保持原样
+        """
+        payload = self.options.get("_storage_identity")
+        return StorageSnapshot.from_payload(payload).get_type(storage) if payload is not None else storage
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> "TransferPlanningInput":
@@ -603,6 +614,16 @@ class TransferPlanCheckpoint:
         """
         return self.provider_invocation is not None
 
+    def allows_native_move(self, storage: str) -> bool:
+        """
+        仅允许已支持原生覆盖的冻结版本在 SMB 实例内采用改名搬运策略。
+
+        :param storage: 计划项的精确目标身份
+        :return: 当前计划版本和冻结提供方语义是否允许原生搬运
+        """
+        return (self.schema_version == TRANSFER_PLAN_CHECKPOINT_VERSION
+                and self.planning_input.get_storage_type(storage) == "smb")
+
     @property
     def fingerprint(self) -> str:
         """
@@ -843,6 +864,13 @@ class TransferTask(OptionalMediaIdentityMixin, _ApplicationModel):
         storage = self.fileitem.storage or "local"
         return self._storage_snapshot.get_aliases(storage) if self._storage_snapshot else (storage,)
 
+    @property
+    def storage_snapshot(self) -> Optional[StorageSnapshot]:
+        """
+        返回入口或持久输入恢复的身份表，供延迟目录选择使用同一账号边界。
+        """
+        return self._storage_snapshot
+
     def bind_storage_identity(self, snapshot: StorageSnapshot) -> None:
         """
         固定新请求的文件、目标目录和未准入输入，重复调用不随配置改序重新解析。
@@ -859,6 +887,8 @@ class TransferTask(OptionalMediaIdentityMixin, _ApplicationModel):
         if self._planning_input is not None:
             planning_input = self._planning_input
             options = deepcopy(planning_input.options)
+            if snapshot.has_remote_instances:
+                options["_storage_identity"] = snapshot.to_payload()
             if isinstance(cleanup := options.get("cleanup_dest_fileitem"), dict):
                 options["cleanup_dest_fileitem"] = snapshot.bind_fileitem_payload(cleanup)
             bound_input = replace(
@@ -914,9 +944,11 @@ class TransferTask(OptionalMediaIdentityMixin, _ApplicationModel):
 
     def bind_planning_input(self, planning_input: TransferPlanningInput) -> None:
         """
-        绑定持久规划输入，不改变插件可见序列化字段。
+        绑定持久规划输入并恢复可选身份表，不修改输入内容、旧指纹或插件字段。
         """
         self._planning_input = planning_input
+        if "_storage_identity" in planning_input.options:
+            self._storage_snapshot = StorageSnapshot.from_payload(planning_input.options["_storage_identity"])
 
     def bind_plan_checkpoint(self, checkpoint: TransferPlanCheckpoint) -> None:
         """

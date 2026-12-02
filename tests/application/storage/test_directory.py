@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from app.application.directory import DirectoryHelper, validate_download_save_path
-from app.application.storage import StorageHelper
+from app.application.storage import StorageHelper, StorageSnapshot
 from app.schemas.file import FileItem
 from app.schemas.system import StorageConf, TransferDirectoryConf
 
@@ -84,6 +84,27 @@ def test_media_cleanup_root_does_not_cross_same_type_accounts(directory_accounts
     directories.append(TransferDirectoryConf(storage="smb", download_path="/downloads"))
     assert helper.get_media_cleanup_root(FileItem(storage="storage-a", path="/downloads/film.mkv")) == Path("/downloads")
     assert helper.get_media_cleanup_root(FileItem(storage="storage-b", path="/downloads/film.mkv")) is None
+
+
+def test_delayed_directory_selection_keeps_frozen_first_account_after_restart(directory_accounts):
+    """
+    规范 JSON 恢复身份表后再改序，延迟目录匹配和返回引用仍指向原首账号。
+    """
+    _, directories, accounts = directory_accounts
+    directories.extend([
+        TransferDirectoryConf(name="原首项", storage="smb", download_path="/incoming", monitor_type="manual",
+                              library_storage="smb", library_path="/library"),
+        TransferDirectoryConf(name="另一账号", storage="storage-b", download_path="/incoming", monitor_type="manual",
+                              library_storage="storage-b", library_path="/library"),
+    ])
+    snapshot = StorageSnapshot.from_payload(StorageSnapshot(accounts).to_payload())
+    accounts.reverse()
+    helper = DirectoryHelper(storage_snapshot=snapshot)
+    selected = helper.get_dir(None, storage="storage-a", src_path=Path("/incoming/movie.mkv"))
+    assert selected.name == "原首项"
+    assert selected.storage == selected.library_storage == "storage-a"
+    assert directories[0].storage == directories[0].library_storage == "smb"
+    assert DirectoryHelper().get_dir(None, storage="storage-a") is None
 
 
 def test_download_path_requires_identity_when_legacy_path_is_ambiguous(directory_accounts):

@@ -204,17 +204,16 @@ class ModuleInvocationDispatcher:
         **kwargs: Any,
     ) -> Any:
         """
-        解析全部冻结引用后运行前置钩子，并严格执行原顺序 provider。
+        解析全部冻结引用，仅在首个可调用提供方执行前运行一次前置钩子。
         """
         resolved = self._resolve_frozen_plugin_providers(method, providers)
-        if resolved and before_invoke is not None:
-            before_invoke()
         return self._execute_plugin_provider_sequence(
             method,
             initial_result,
             resolved,
             *args,
             strict_errors=True,
+            before_invoke=before_invoke,
             **kwargs,
         )
 
@@ -413,12 +412,14 @@ class ModuleInvocationDispatcher:
         providers: tuple[_PluginProvider, ...],
         *args: Any,
         strict_errors: bool = False,
+        before_invoke: Callable[[], None] | None = None,
         **kwargs: Any,
     ) -> Any:
         """
         按统一契约执行已解析插件序列，并按调用模式处理 provider 故障。
         """
         aggregation = get_module_method_contract(method).aggregation
+        running_before_invoke = False
         for provider in providers:
             try:
                 invocation = prepare_module_provider_call(method, provider.func, args, kwargs)
@@ -443,6 +444,11 @@ class ModuleInvocationDispatcher:
                 )
                 if call_mode is _ProviderCallMode.STOP:
                     break
+                if before_invoke is not None:
+                    running_before_invoke = True
+                    before_invoke()
+                    running_before_invoke = False
+                    before_invoke = None
                 provider_result = invocation.map_result(provider.func(
                     *invocation.args, **compatible_module_kwargs(method, provider.func, dict(invocation.kwargs)),
                 ))
@@ -454,6 +460,8 @@ class ModuleInvocationDispatcher:
                     aggregation,
                 )
             except RateLimitExceededException as err:
+                if running_before_invoke:
+                    raise
                 self._rate_limit_handler(
                     err,
                     "插件",
@@ -464,6 +472,8 @@ class ModuleInvocationDispatcher:
                 if strict_errors:
                     raise
             except Exception as err:
+                if running_before_invoke:
+                    raise
                 self._record_timeout(method, "plugin", err)
                 self._plugin_error_handler(
                     err,
