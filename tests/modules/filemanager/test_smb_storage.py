@@ -928,6 +928,9 @@ def test_open_file_stream_uses_shared_read_access_for_concurrent_range_requests(
     open_calls: list[dict[str, object]] = []
 
     def fake_open_file(path: str, **kwargs: object) -> SimpleNamespace:
+        """
+        记录两次流请求的 SMB 共享访问参数，并返回独立可关闭句柄。
+        """
         open_calls.append({"path": path, **kwargs})
         return SimpleNamespace(close=Mock())
 

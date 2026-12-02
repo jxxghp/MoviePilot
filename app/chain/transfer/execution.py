@@ -31,6 +31,7 @@ from app.application.transfer.workflow import (
     TransferAdmissionConflictError,
     TransferLeaseLostError,
     TransferTask,
+    bind_transfer_storage_identity,
 )
 from app.chain.media import MediaChain
 from app.chain.tmdb import TmdbChain
@@ -453,6 +454,8 @@ class TransferExecutionOwner(_TransferOwnerBase):
         """
         持久化源文件并在内存入队前取得执行租约。
         """
+        if task:
+            bind_transfer_storage_identity(task)
         fileitem = task.fileitem if task else None
         if not fileitem or not fileitem.storage or not fileitem.path:
             raise ValueError("整理任务缺少源文件身份")
@@ -465,6 +468,7 @@ class TransferExecutionOwner(_TransferOwnerBase):
                 src_path=fileitem.path,
                 planning_input=planning_input,
                 replace_inactive=bool(task.manual),
+                **({"legacy_storages": task.storage_aliases[1:]} if len(task.storage_aliases) > 1 else {}),
             ),
         )
         task.bind_admission_task_id(admission.task_id)

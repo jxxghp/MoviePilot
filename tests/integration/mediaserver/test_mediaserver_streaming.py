@@ -766,6 +766,9 @@ def test_audio_file_stream_exposes_standard_mime_and_progressive_chunks(
     assert head_resp.headers["content-length"] == str(len(payload))
 
     async def collect(resp) -> list[bytes]:
+        """
+        完整读取异步响应流，用于验证空 HEAD 响应及渐进分块。
+        """
         return [chunk async for chunk in resp.body_iterator]
 
     assert asyncio.run(collect(head_resp)) == []
@@ -827,15 +830,28 @@ def test_remote_storage_smb_and_http_progressive_stream_tickets(
     monkeypatch.setattr(mediaserver, "_ensure_manage_storage_item", lambda fileitem, _user: fileitem)
 
     class _FakeStorageChain:
+        """
+        隔离远端存储 I/O，提供 SMB 句柄与 OpenList 直链两类流能力。
+        """
+
         def supports_file_stream(self, storage: str) -> bool:
+            """
+            仅声明本用例覆盖的两个旧存储类型。
+            """
             return storage in {"smb", "alist"}
 
         def get_file_stream_url(self, fileitem):
+            """
+            返回 OpenList 的固定直链及请求头，其他类型没有直链。
+            """
             if fileitem.storage == "alist":
                 return ("https://cdn.example.com/movie.mp4", {"Referer": "https://alist.example.com/"})
             return None
 
         def open_file_stream(self, fileitem):
+            """
+            为 SMB 提供可定位的内存文件句柄及长度。
+            """
             if fileitem.storage == "smb":
                 return io.BytesIO(payload), len(payload)
             return None
@@ -991,6 +1007,9 @@ def test_open_upstream_stream_retries_self_signed_tls_only_for_configured_hosts(
     insecure_client = Mock(get_stream=Mock(return_value=ok_ctx))
 
     def fake_request_utils(**kwargs):
+        """
+        按 TLS 校验设置提供严格失败或内网兼容成功的请求边界。
+        """
         return strict_client if kwargs.get("verify", True) else insecure_client
 
     monkeypatch.setattr(mediastream, "RequestUtils", fake_request_utils)

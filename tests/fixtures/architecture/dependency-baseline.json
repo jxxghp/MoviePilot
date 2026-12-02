@@ -950,8 +950,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10752,
-  "edge_sha256": "555d403995fced31236acf5a5f6e1fae4831ddf45aca8744a054a1ec0ccac780",
+  "edge_count": 10755,
+  "edge_sha256": "7663e84f3e73b7d91742d03e48a40786bf29256ad6b4fca0a388cf03b263fbb8",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4846,6 +4846,7 @@
     "app.application.transfer.recovery -> app.schemas",
     "app.application.transfer.recovery -> app.schemas.types",
     "app.application.transfer.workflow -> app.application",
+    "app.application.transfer.workflow -> app.application.storage",
     "app.application.transfer.workflow -> app.application.transfer",
     "app.application.transfer.workflow -> app.application.transfer.feedback",
     "app.application.transfer.workflow -> app.application.transfer.jobs",
@@ -6566,6 +6567,7 @@
     "app.chain.transfer.records -> app.application.classification.reference",
     "app.chain.transfer.records -> app.application.history",
     "app.chain.transfer.records -> app.application.history.retry",
+    "app.chain.transfer.records -> app.application.storage",
     "app.chain.transfer.records -> app.application.transfer",
     "app.chain.transfer.records -> app.application.transfer.execution",
     "app.chain.transfer.records -> app.application.transfer.recovery",
@@ -6688,6 +6690,7 @@
     "app.chain.transfer.workflow -> app.application.formatting",
     "app.chain.transfer.workflow -> app.application.history",
     "app.chain.transfer.workflow -> app.application.history.retry",
+    "app.chain.transfer.workflow -> app.application.storage",
     "app.chain.transfer.workflow -> app.application.transfer",
     "app.chain.transfer.workflow -> app.application.transfer.history",
     "app.chain.transfer.workflow -> app.application.transfer.workflow",

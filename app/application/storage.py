@@ -7,6 +7,7 @@
 import inspect
 import re
 from collections import defaultdict
+from copy import deepcopy
 from functools import partial, wraps
 from typing import Any, Callable, Mapping, Optional, ParamSpec, Sequence, TypeVar, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -19,7 +20,7 @@ from app.application.configuration import (
 from app.runtime.invocation import ModuleProviderInvocation, module_provider_call_policy
 from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem, FileItemQueryResult
-from app.schemas.system import StorageConf
+from app.schemas.system import StorageConf, TransferDirectoryConf
 from app.schemas.types import StorageSchema, SystemConfigKey
 
 # ID 也用于 URI、监控和持久化任务，禁止路径或协议分隔符，并限制公开身份长度。
@@ -223,6 +224,125 @@ class StorageAwareSystemConfigService(SystemConfigService):
         return await super().async_set_with_normalized_value(key, value)
 
 
+class StorageSnapshot:
+    """
+    冻结一次业务请求的实例、提供方和首项别名，不持有连接配置或账号凭据。
+
+    :ivar _ids: 精确实例及首项类型别名到 ID 的独立映射
+    :ivar _types: 精确实例及类型别名到提供方类型的独立映射
+    """
+
+    def __init__(self, storages: Sequence[StorageConf]) -> None:
+        """
+        从同一有序配置视图提取身份，随后配置改序不会改变本次解析。
+
+        :param storages: 当前存储配置快照；只复制 ID 和类型
+        """
+        self._ids = {item.id: item.id for item in storages if item.id}
+        self._types = {item.id: item.type or item.id for item in storages if item.id}
+        for item in storages:
+            if item.type:
+                self._ids.setdefault(item.type, item.id or item.type)
+                self._types.setdefault(item.type, item.type)
+
+    @property
+    def references(self) -> dict[str, str]:
+        """
+        返回独立解析表，调用方修改副本不会污染本次快照。
+        """
+        return dict(self._ids)
+
+    def get_id(self, storage: str) -> str:
+        """
+        解析已知别名，未登记的旧插件引用原样保留，不回落其他账号。
+
+        :param storage: 精确实例 ID 或旧类型引用
+        :return: 本次请求绑定的存储身份
+        """
+        return self._ids.get(storage, storage)
+
+    def get_type(self, storage: str) -> str:
+        """
+        查询快照中的提供方类型，未知引用保持原样。
+
+        :param storage: 精确实例 ID 或旧类型引用
+        :return: 已登记的提供方类型或原引用
+        """
+        return self._types.get(storage, storage)
+
+    def get_aliases(self, storage: str) -> tuple[str, ...]:
+        """
+        提供旧数据兼容查找键，只有首实例可附带其提供方类型。
+
+        :param storage: 本次请求的存储引用
+        :return: 精确 ID 优先的查找键；第二实例绝不包含首项类型别名
+        """
+        storage_id = self.get_id(storage)
+        storage_type = self.get_type(storage)
+        if storage_type != storage_id and self.get_id(storage_type) == storage_id:
+            return storage_id, storage_type
+        return (storage_id,)
+
+    def bind_fileitem(self, fileitem: FileItem) -> FileItem:
+        """
+        固定新请求文件树的身份，保留原对象、字段和空子节点语义。
+
+        :param fileitem: 尚未持久准入的文件项；不能用来重写旧冻结计划
+        :return: 身份有变化时返回独立副本，否则返回原对象
+        """
+        updates: dict[str, Any] = {}
+        if fileitem.storage and self.get_id(fileitem.storage) != fileitem.storage:
+            updates["storage"] = self.get_id(fileitem.storage)
+        if fileitem.children:
+            children = [self.bind_fileitem(child) for child in fileitem.children]
+            if any(bound is not original for bound, original in zip(children, fileitem.children)):
+                updates["children"] = children
+        return fileitem.model_copy(update=updates) if updates else fileitem
+
+    def bind_directory(self, directory: TransferDirectoryConf) -> TransferDirectoryConf:
+        """
+        固定新请求的下载和媒体库账号，不改变目录或分类规则。
+
+        :param directory: 本次选中的目录配置
+        :return: 仅在存储引用改变时生成独立配置副本
+        """
+        updates = {
+            key: self.get_id(value) for key in ("storage", "library_storage")
+            if (value := getattr(directory, key)) and self.get_id(value) != value
+        }
+        return directory.model_copy(update=updates) if updates else directory
+
+    def bind_fileitem_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """
+        固定尚未准入的原始文件快照，不补默认字段或丢失插件扩展。
+
+        :param payload: 新任务已有的文件 JSON 快照
+        :return: 只替换存储引用、保留其余字段的深副本
+        """
+        bound = deepcopy(payload)
+        if isinstance(storage := bound.get("storage"), str):
+            bound["storage"] = self.get_id(storage)
+        if isinstance(children := bound.get("children"), list):
+            bound["children"] = [self.bind_fileitem_payload(child) if isinstance(child, dict) else child
+                                 for child in children]
+        return bound
+
+    def bind_directory_payload(self, payload: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        """
+        固定尚未准入的目录快照，保留省略、空值及未知字段。
+
+        :param payload: 新任务已有的目录 JSON 快照；未选择时为 None
+        :return: 仅替换已提供存储引用的深副本，None 保持原样
+        """
+        if payload is None:
+            return None
+        bound = deepcopy(payload)
+        for key in ("storage", "library_storage"):
+            if isinstance(storage := bound.get(key), str):
+                bound[key] = self.get_id(storage)
+        return bound
+
+
 class StorageHelper:
     """
     按实例 ID 或旧类型别名管理存储，所有写入只修改事务内的最新配置。
@@ -269,12 +389,7 @@ class StorageHelper:
 
         :return: 所有已配置 ID 及类型别名到稳定 ID 的映射；未知引用由调用方原样保留
         """
-        storages = StorageHelper.get_storagies()
-        references = {item.id: item.id for item in storages if item.id}
-        for item in storages:
-            if item.type:
-                references.setdefault(item.type, item.id or item.type)
-        return references
+        return StorageSnapshot(StorageHelper.get_storagies()).references
 
     def is_same_storage(self, left: Optional[str], right: Optional[str]) -> bool:
         """

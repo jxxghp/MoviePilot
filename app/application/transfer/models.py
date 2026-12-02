@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import hashlib
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Protocol, TypeAlias, Union
 
@@ -28,6 +28,8 @@ from app.schemas.transfer import TransferInfo
 from app.schemas.types import MediaSource, MediaType
 
 if TYPE_CHECKING:
+    from app.application.storage import StorageSnapshot
+
     class _ApplicationModel:
         """
         描述当前模块依赖的最小 Pydantic 模型类型形状。
@@ -784,6 +786,7 @@ class TransferTask(OptionalMediaIdentityMixin, _ApplicationModel):
     :ivar _music_preview_context: 只供本次音乐预览展示的临时证据，不参与持久规划
     :ivar _lease_owner: 任务当前绑定的执行者标识；未认领时为 None
     :ivar _lease_token: 任务当前绑定的持久租约令牌；未认领时为 None
+    :ivar _storage_snapshot: 新请求入口的无凭据身份快照；旧恢复任务不重新绑定
     """
 
     # MetaBase 与 MediaInfo / MusicInfo 都是普通类而非 BaseModel，pydantic 需要显式放行
@@ -820,6 +823,54 @@ class TransferTask(OptionalMediaIdentityMixin, _ApplicationModel):
     _music_preview_context: dict[str, Any] = PrivateAttr(default_factory=dict)
     _lease_owner: Optional[str] = PrivateAttr(default=None)
     _lease_token: Optional[str] = PrivateAttr(default=None)
+    _storage_snapshot: Optional[StorageSnapshot] = PrivateAttr(default=None)
+
+    @property
+    def needs_storage_identity(self) -> bool:
+        """
+        只允许尚未持久接纳的新请求固定身份，恢复任务保持原快照和操作指纹。
+        """
+        return not (
+            self._storage_snapshot is not None or self._admission_task_id or self._lease_token
+            or self._plan_checkpoint or self._execution_checkpoint
+        )
+
+    @property
+    def storage_aliases(self) -> tuple[str, ...]:
+        """
+        返回本次新准入可兼容查询的身份，第二实例不会取得旧类型的历史任务。
+        """
+        storage = self.fileitem.storage or "local"
+        return self._storage_snapshot.get_aliases(storage) if self._storage_snapshot else (storage,)
+
+    def bind_storage_identity(self, snapshot: StorageSnapshot) -> None:
+        """
+        固定新请求的文件、目标目录和未准入输入，重复调用不随配置改序重新解析。
+
+        :param snapshot: 从同一次配置读取提取的无凭据身份快照
+        """
+        if not self.needs_storage_identity:
+            return
+        self.fileitem = snapshot.bind_fileitem(self.fileitem)
+        if self.target_directory is not None:
+            self.target_directory = snapshot.bind_directory(self.target_directory)
+        if self.target_storage:
+            self.target_storage = snapshot.get_id(self.target_storage)
+        if self._planning_input is not None:
+            planning_input = self._planning_input
+            options = deepcopy(planning_input.options)
+            if isinstance(cleanup := options.get("cleanup_dest_fileitem"), dict):
+                options["cleanup_dest_fileitem"] = snapshot.bind_fileitem_payload(cleanup)
+            bound_input = replace(
+                planning_input,
+                source_fileitem=snapshot.bind_fileitem_payload(planning_input.source_fileitem),
+                target_directory=snapshot.bind_directory_payload(planning_input.target_directory),
+                target_storage=(snapshot.get_id(planning_input.target_storage) if planning_input.target_storage else None),
+                options=options,
+            )
+            if bound_input != planning_input:
+                self._planning_input = bound_input
+        self._storage_snapshot = snapshot
 
     @property
     def music_preview_context(self) -> dict[str, Any]:
@@ -1044,6 +1095,7 @@ class TransferAdmissionRepository(Protocol):
             src_path: str,
             planning_input: TransferPlanningInput,
             replace_inactive: bool = False,
+            legacy_storages: tuple[str, ...] = (),
     ) -> TransferAdmission:
         """
         幂等登记源文件；显式重做可原子替换无有效租约且无历史绑定的旧任务。
@@ -1052,6 +1104,7 @@ class TransferAdmissionRepository(Protocol):
         :param src_path: 源文件在存储中的规范路径
         :param planning_input: 跨重启恢复规划所需的版本化输入快照
         :param replace_inactive: 是否替换无有效租约且没有历史绑定的旧任务，默认 False
+        :param legacy_storages: 新首实例可兼容的旧类型身份，不用于重写已冻结任务
         :return: 新建或幂等复用的持久准入事实
         """
         ...

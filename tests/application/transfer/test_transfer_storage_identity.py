@@ -1,0 +1,99 @@
+"""
+整理新准入固定账号、旧恢复快照保持原样的应用层回归。
+"""
+
+from copy import deepcopy
+
+import pytest
+
+from app.application.storage import StorageSnapshot
+from app.application.transfer.models import TransferPlanningInput, TransferTask
+from app.application.transfer.workflow import bind_transfer_storage_identity
+from app.schemas.file import FileItem
+from app.schemas.system import StorageConf, TransferDirectoryConf
+
+
+def _snapshot(*, reversed_order=False):
+    """
+    创建无外部配置依赖的两份 SMB 账号身份表。
+    """
+    storages = [StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")]
+    return StorageSnapshot(list(reversed(storages)) if reversed_order else storages)
+
+
+def _task():
+    """
+    构造尚未准入、带插件扩展及缺省字段的旧 ABI 工作项。
+    """
+    task = TransferTask(
+        fileitem=FileItem(storage="smb", path="/same.mkv"), target_storage="smb",
+        target_directory=TransferDirectoryConf(storage="smb", library_storage="smb"),
+    )
+    task.bind_planning_input(TransferPlanningInput(
+        source_fileitem={"storage": "smb", "path": "/same.mkv", "extra": {"keep": None}},
+        target_storage="smb", target_directory={"library_storage": "smb", "plugin": [None]},
+        options={"cleanup_dest_fileitem": {"storage": "smb", "path": "/old.mkv", "extra": False}},
+    ))
+    return task
+
+
+def test_new_task_freezes_all_storage_references_once_without_expanding_payload():
+    """
+    文件、目标及清理快照统一绑定入口账号，之后配置改序不再覆盖。
+    """
+    task = _task()
+    original = task.planning_input.to_payload()
+    task.bind_storage_identity(_snapshot())
+    assert task.fileitem.storage == task.target_storage == "nas-home"
+    assert task.target_directory.storage == task.target_directory.library_storage == "nas-home"
+    assert task.storage_aliases == ("nas-home", "smb")
+    assert task.planning_input.source_fileitem == {
+        "storage": "nas-home", "path": "/same.mkv", "extra": {"keep": None},
+    }
+    assert task.planning_input.target_directory == {"library_storage": "nas-home", "plugin": [None]}
+    assert task.planning_input.options["cleanup_dest_fileitem"] == {
+        "storage": "nas-home", "path": "/old.mkv", "extra": False,
+    }
+    bound = deepcopy(task.planning_input.to_payload())
+    task.bind_storage_identity(_snapshot(reversed_order=True))
+    assert task.planning_input.to_payload() == bound
+    assert task.storage_aliases == ("nas-home", "smb")
+    assert original["source_fileitem"]["storage"] == "smb"
+    assert "_storage_snapshot" not in task.model_dump()
+    assert "_storage_snapshot" not in task.to_dict()
+
+
+@pytest.mark.parametrize("state", ["admitted", "leased", "planned", "executed"])
+def test_recovery_binding_does_not_touch_old_input_or_read_current_configuration(monkeypatch, state):
+    """
+    已接纳及恢复中任务保持原字节指纹，不用当前首项冒充历史账号。
+    """
+    task = _task()
+    if state == "admitted":
+        task.bind_admission_task_id("existing-task")
+    elif state == "leased":
+        task.bind_execution_lease(owner_id="existing-worker", lease_token="existing-token")
+    elif state == "planned":
+        task._plan_checkpoint = object()
+    else:
+        task._execution_checkpoint = object()
+    before = task.planning_input.to_payload()
+    fingerprint = task.planning_input.fingerprint
+    config = []
+    monkeypatch.setattr("app.application.transfer.workflow.StorageHelper.get_storagies", lambda: config.append(True))
+    bind_transfer_storage_identity(task)
+    task.bind_storage_identity(_snapshot())
+    assert task.planning_input.to_payload() == before
+    assert task.planning_input.fingerprint == fingerprint
+    assert task.fileitem.storage == task.target_storage == "smb"
+    assert config == []
+
+
+def test_second_account_does_not_receive_legacy_alias_after_direct_queue_binding():
+    """
+    新插件直接提交第二实例时仅以该 ID 去重，不接管首项旧任务。
+    """
+    task = TransferTask(fileitem=FileItem(storage="nas-backup", path="/same.mkv"))
+    bind_transfer_storage_identity(task, _snapshot())
+    assert task.fileitem.storage == "nas-backup"
+    assert task.storage_aliases == ("nas-backup",)

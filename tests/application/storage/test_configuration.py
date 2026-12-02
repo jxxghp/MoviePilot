@@ -9,8 +9,9 @@ from threading import RLock
 import pytest
 
 from app.application import storage as storage_module
-from app.application.storage import StorageHelper, normalize_storage_configurations
-from app.schemas.system import StorageConf
+from app.application.storage import StorageHelper, StorageSnapshot, normalize_storage_configurations
+from app.schemas.file import FileItem
+from app.schemas.system import StorageConf, TransferDirectoryConf
 from app.schemas.types import SystemConfigKey
 
 
@@ -116,6 +117,59 @@ def test_type_lookup_uses_first_instance_and_explicit_id_is_exact(configuration)
     assert helper.get_storage_type(second.id) == "smb"
     configuration.value = [second.model_dump(), first.model_dump()]
     assert helper.get_storage("smb").id == second.id
+
+
+def test_identity_snapshot_keeps_first_alias_and_provider_without_credentials(configuration):
+    """
+    请求内固定的首项不随配置改序改变，身份表不持有账号连接配置。
+    """
+    first, second, local = StorageHelper.get_storagies()
+    snapshot = StorageSnapshot([first, second, local])
+    first.config["password"] = "changed-after-snapshot"
+    configuration.value.reverse()
+    assert snapshot.get_aliases("smb") == (first.id, "smb")
+    assert snapshot.get_aliases(second.id) == (second.id,)
+    assert snapshot.get_aliases("local") == ("local",)
+    assert snapshot.get_aliases("missing") == ("missing",)
+    assert snapshot.get_type(second.id) == "smb"
+    assert snapshot.get_id("smb") == first.id
+    snapshot.references["smb"] = second.id
+    assert snapshot.get_id("smb") == first.id
+    assert "password" not in repr(vars(snapshot))
+    assert "fixture" not in repr(vars(snapshot))
+
+
+def test_identity_binding_copies_changed_file_tree_and_preserves_raw_payload(configuration):
+    """
+    新请求身份绑定保留未知 JSON 字段、缺省字段、空孩子及缓存原对象。
+    """
+    snapshot = StorageSnapshot(StorageHelper.get_storagies())
+    child = FileItem(storage="smb", path="/same.mkv", children=[])
+    original = FileItem(storage="smb", path="/", children=[child])
+    bound = snapshot.bind_fileitem(original)
+    assert bound is not original
+    assert original.storage == child.storage == "smb"
+    assert bound.storage == bound.children[0].storage == snapshot.get_id("smb")
+    assert bound.children[0].children == []
+    assert snapshot.bind_fileitem(bound) is bound
+    payload = {"storage": "smb", "path": "/", "extra": {"keep": None},
+               "children": [{"storage": "smb", "path": "/same.mkv", "children": []}, None]}
+    saved = deepcopy(payload)
+    result = snapshot.bind_fileitem_payload(payload)
+    assert payload == saved
+    assert set(result) == set(payload)
+    assert result["extra"] == {"keep": None}
+    assert result["children"][1] is None
+    assert set(result["children"][0]) == {"storage", "path", "children"}
+    assert result["children"][0]["storage"] == snapshot.get_id("smb")
+    directory = TransferDirectoryConf(storage="smb", library_storage="smb", download_path="/in", library_path="/out")
+    bound_directory = snapshot.bind_directory(directory)
+    assert directory.storage == directory.library_storage == "smb"
+    assert bound_directory.storage == bound_directory.library_storage == snapshot.get_id("smb")
+    assert snapshot.bind_directory_payload({"storage": "smb", "extra": None}) == {
+        "storage": snapshot.get_id("smb"), "extra": None,
+    }
+    assert snapshot.bind_directory_payload(None) is None
 
 
 def test_type_write_and_reset_only_change_first_instance(configuration):

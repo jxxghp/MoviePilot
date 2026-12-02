@@ -859,6 +859,7 @@ class FileFilterMixin(_TransferOwnerBase):
                 task.fileitem.path,
                 storage=task.fileitem.storage,
                 transfer_history_oper=transferhis,
+                **({"storage_aliases": task.storage_aliases} if len(task.storage_aliases) > 1 else {}),
             )
         except Exception as err:
             logger.error(f"查询整理历史失败: {task.fileitem.path} - {err}")
