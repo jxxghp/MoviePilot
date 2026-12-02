@@ -11,6 +11,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, List, Optional, Tuple, Union
 
+from app.application.storage import StorageSnapshot
 from app.foundation import temporal as time_tools
 from app.modules.filemanager.storages import StorageBase, transfer_process
 from app.runtime.log import logger
@@ -228,13 +229,15 @@ class Rclone(StorageBase):
         """
         显式选择本实例的配置文件；新实例缺少配置时禁止访问进程默认远端。
 
-        旧的无参数插件调用仍保留未配置文件时使用 rclone 默认配置的历史行为。
+        原无 ID 首账号仍拥有历史默认文件，排序不转移该归属；旧无参数插件调用保留原行为。
         """
         filepath = self.get_conf().get("filepath")
         if filepath:
             return ["rclone", "--config", str(filepath)]
         if self._storage_id:
-            raise ValueError("【rclone】存储实例未配置独立的配置文件")
+            legacy_aliases = StorageSnapshot(self.storagehelper.get_storagies()).legacy_snapshot_aliases
+            if legacy_aliases.get(self._storage_id) != self.schema.value:
+                raise ValueError("【rclone】存储实例未配置独立的配置文件")
         return ["rclone"]
 
     @staticmethod

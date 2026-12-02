@@ -663,6 +663,26 @@ class FileManagerModule(_ModuleBase):
                 snapshot.bind_directory(target_directory) if target_directory is not None else None,
                 snapshot.get_id(target_storage) if target_storage else None, snapshot)
 
+    @staticmethod
+    def _validate_local_target_path(
+        fileitem: FileItem, target_directory: Optional[TransferDirectoryConf],
+        target_storage: Optional[str], target_path: Optional[Path],
+    ) -> None:
+        """
+        只探测本地目标，远端同名路径不应读取宿主文件系统或被本机文件拒绝。
+
+        :param fileitem: 默认目标存储所依据的源文件项
+        :param target_directory: 可选媒体库目录，提供默认目标存储
+        :param target_storage: 显式目标存储，优先于目录和源存储
+        :param target_path: 调用方目标路径；空值沿用后续自动匹配
+        :raises ValueError: 本地目标路径实际为文件
+        """
+        storage = (target_storage or (target_directory.library_storage if target_directory else None)
+                   or fileitem.storage or "local")
+        if target_path and storage == "local" and target_path.is_file():
+            logger.error(f"整理目标路径 {target_path} 是一个文件")
+            raise ValueError(f"{target_path} 不是有效目录")
+
     @transfer_storage_invocation
     def plan_transfer(
             self,
@@ -723,9 +743,7 @@ class FileManagerModule(_ModuleBase):
                 and (not fileitem.path or not Path(fileitem.path).exists())
         ):
             raise ValueError(f"{fileitem.path} 不存在")
-        if target_path and target_path.is_file():
-            logger.error(f"整理目标路径 {target_path} 是一个文件")
-            raise ValueError(f"{target_path} 不是有效目录")
+        self._validate_local_target_path(fileitem, target_directory, target_storage, target_path)
         if target_directory:
             if not target_directory.library_path:
                 logger.error(f"目标媒体库目录未设置，无法整理文件，源路径：{fileitem.path}")

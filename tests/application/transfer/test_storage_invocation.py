@@ -242,6 +242,7 @@ def test_host_planning_scope_keeps_legacy_input_and_handler_arguments(accounts, 
     规划使用持久身份或入口首项，原始输入及传给规划器的旧类型字段保持不变。
     """
     options = {"_storage_identity": StorageSnapshot(accounts).to_payload()} if with_identity else {}
+    monkeypatch.setattr(Path, "is_file", Mock(side_effect=AssertionError("远端目标不得探测本机路径")))
     planning_input = TransferPlanningInput(source_fileitem={"storage": "smb", "path": "/same.mkv"}, options=options)
     before = planning_input.to_payload()
     accounts.reverse()
@@ -279,6 +280,23 @@ def test_host_planning_scope_keeps_legacy_input_and_handler_arguments(accounts, 
         transfer_type="copy", planning_input=planning_input)
     assert result == "planned"
     assert planning_input.to_payload() == before
+
+
+def test_host_planning_still_rejects_existing_local_target_file(accounts, monkeypatch, tmp_path):
+    """
+    远端探测隔离不削弱本地校验，本机文件不能被当作整理目标目录。
+    """
+    path = tmp_path / "local-target"
+    path.write_text("must remain unchanged")
+    handler = Mock()
+    monkeypatch.setattr(filemanager_module, "TransHandler", lambda: handler)
+    module = object.__new__(filemanager_module.FileManagerModule)
+    module._storage_schemas = []
+    with pytest.raises(ValueError, match="不是有效目录"):
+        module.plan_transfer(FileItem(storage="nas-home", path="/same.mkv"), MetaBase("Movie"), MediaInfo(),
+            target_storage="local", target_path=path, transfer_type="copy")
+    handler.get_dest_path.assert_not_called()
+    assert path.read_text() == "must remain unchanged"
 
 
 def test_plan_identity_context_is_thread_local_nested_and_restored_after_error(accounts):

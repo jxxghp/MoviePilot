@@ -15,7 +15,7 @@ from unittest.mock import Mock
 import pytest
 import smbclient
 
-from app.application.storage import StorageHelper, StorageModuleCallPolicy
+from app.application.storage import StorageHelper, StorageModuleCallPolicy, normalize_storage_configurations
 from app.foundation.singleton import Singleton
 from app.modules.filemanager.module import FileManagerModule
 from app.modules.filemanager.storages import alist as alist_module
@@ -228,6 +228,30 @@ def test_rclone_instances_pin_config_in_commands_and_range_process(configuration
     configurations[1].config = {}
     with pytest.raises(ValueError, match="未配置独立"):
         second._command_prefix()
+
+
+@pytest.mark.parametrize("original_config", [None, {}, {"retained": "plugin metadata"}])
+def test_rclone_original_default_file_belongs_to_old_identity_after_reorder(configurations, original_config):
+    """
+    无 filepath 的原账号通过新宿主路由后仍使用默认文件，改序不把默认文件交给新实例。
+    """
+    original = [{"type": "rclone", "name": "existing", "config": original_config, "extra": {"keep": True}}]
+    before = deepcopy(original)
+    legacy = StorageConf(**normalize_storage_configurations(original)[0])
+    configurations.extend([legacy, StorageConf(id="storage-rclone-new", type="rclone")])
+    module = object.__new__(FileManagerModule)
+    module._storage_schemas = [rclone_module.Rclone]
+    select = module._FileManagerModule__get_storage_oper
+    assert select("rclone").storage == legacy.id
+    assert select("rclone")._command_prefix() == ["rclone"]
+    configurations.reverse()
+    assert select(legacy.id)._command_prefix() == ["rclone"]
+    with pytest.raises(ValueError, match="未配置独立"):
+        select("rclone")._command_prefix()
+    configurations.remove(legacy)
+    with pytest.raises(ValueError, match="未配置独立"):
+        rclone_module.Rclone(legacy.id)._command_prefix()
+    assert original == before
 
 
 def test_module_routes_exact_identity_and_retries_all_unconverged_owners(configurations, monkeypatch):

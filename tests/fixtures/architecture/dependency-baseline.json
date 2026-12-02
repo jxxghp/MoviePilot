@@ -950,8 +950,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10791,
-  "edge_sha256": "7bea1d9de5e105aa4f00974708ea77031e5f7865f7902e85f7a5dbdbdba16643",
+  "edge_count": 10793,
+  "edge_sha256": "3e684a95e9b1cad85c5eaae51049971e059e43b0f1e01c1614f3bee7b8a31bdc",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -8219,6 +8219,8 @@
     "app.modules.filemanager.storages.local -> app.schemas.exception",
     "app.modules.filemanager.storages.local -> app.schemas.file",
     "app.modules.filemanager.storages.local -> app.schemas.types",
+    "app.modules.filemanager.storages.rclone -> app.application",
+    "app.modules.filemanager.storages.rclone -> app.application.storage",
     "app.modules.filemanager.storages.rclone -> app.foundation",
     "app.modules.filemanager.storages.rclone -> app.foundation.temporal",
     "app.modules.filemanager.storages.rclone -> app.modules",
