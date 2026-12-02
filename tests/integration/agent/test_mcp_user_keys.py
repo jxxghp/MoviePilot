@@ -716,3 +716,15 @@ def test_filter_api_schema_for_user_preserves_original_schema() -> None:
         is_allowed=lambda op_id: authorize_web_operation(True, {}, op_id)[0],
     )
     assert len(superuser_filtered["oneOf"]) == original_count
+
+    # 非 oneOf 或包含异常分支的 schema 安全跳过，不抛异常。
+    plain = {"type": "object", "properties": {"x": {"type": "string"}}}
+    assert filter_api_schema_for_user(plain, is_allowed=lambda _op: True) == plain
+    malformed = {
+        "type": "object",
+        "properties": {"operation_id": {"type": "string", "enum": ["a"]}},
+        "oneOf": ["not-a-dict", {"properties": {"operation_id": {"const": 123}}}],
+    }
+    cleaned = filter_api_schema_for_user(malformed, is_allowed=lambda _op: True)
+    assert cleaned["oneOf"] == []
+    assert cleaned["properties"]["operation_id"]["enum"] == []

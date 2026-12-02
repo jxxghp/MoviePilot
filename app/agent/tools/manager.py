@@ -414,24 +414,19 @@ class MoviePilotToolsManager:
             return "抱歉，您没有执行此工具的权限。只有系统管理员才能执行工具操作。"
         return None
 
-    async def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
+    async def _run_tool_under_policy(
+        self,
+        *,
+        tool_instance: Any,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        policy_orchestrator: AgentToolPolicyOrchestrator,
+        policy_context: ToolPolicyContext,
+        bind_scope: bool,
+    ) -> str:
         """
-        在权限、策略和终端所有权约束下异步执行指定工具。
-
-        :param tool_name: 当前工具目录中的精确名称
-        :param arguments: 待规范化和验证的调用参数
-        :return: 格式化的执行结果；工具不存在或执行失败时包含可供修正调用的错误信息
+        在宿主策略观测、超时保护与统一结果格式化约束下执行单个工具实例。
         """
-        tool_instance = self.get_strict_tool(tool_name)
-
-        if not tool_instance:
-            error_msg = json.dumps({
-                "error": f"工具 '{tool_name}' 未找到",
-                "execution_outcome": "failed",
-                "recovery": "先读取当前工具目录并选择已公开的工具名称，不要重复调用不存在的工具。",
-            }, ensure_ascii=False)
-            return error_msg
-
         from app.agent.policy.orchestrator import call_policy_hook
         from app.agent.tools.base import (
             ToolExecutionTimeoutError,
@@ -439,20 +434,8 @@ class MoviePilotToolsManager:
         )
 
         observation = None
-        policy_orchestrator = None
         try:
-            permission_error = self._check_tool_permission(tool_instance)
-            if permission_error:
-                return json.dumps({
-                    "error": permission_error,
-                    "execution_outcome": "failed",
-                    "recovery": "当前身份无权执行该工具；改用允许的只读工具或请求具备权限的用户确认。",
-                }, ensure_ascii=False)
-
-            # 规范化参数类型
             normalized_arguments = self._normalize_arguments(tool_instance, arguments)
-            policy_orchestrator, policy_context = self._ensure_policy_runtime()
-            policy_context.agent_context["is_admin"] = self.is_admin
             observation = call_policy_hook(
                 "start",
                 policy_orchestrator.start,
@@ -460,11 +443,11 @@ class MoviePilotToolsManager:
                 tool=tool_instance,
                 arguments=normalized_arguments,
             )
-
-            # 调用工具的run方法。HTTP/MCP 工具调用不会经过 BaseTool._arun，
-            # 因此这里也必须复用同一套返回值格式化和兜底截断逻辑。
-            # 嵌套宿主调用保留任务身份；独立内部入口使用该管理器的专属作用域。
-            with bind_terminal_scope(current_terminal_scope() or self._terminal_scope):
+            if bind_scope:
+                # 嵌套宿主调用保留任务身份；独立内部入口使用该管理器的专属作用域。
+                with bind_terminal_scope(current_terminal_scope() or self._terminal_scope):
+                    result = await tool_instance.run_with_timeout(**normalized_arguments)
+            else:
                 result = await tool_instance.run_with_timeout(**normalized_arguments)
             str_result = format_tool_result_for_agent(
                 result,
@@ -472,13 +455,11 @@ class MoviePilotToolsManager:
                 max_chars=getattr(tool_instance, "result_max_chars", None),
             )
         except asyncio.CancelledError as e:
-            if observation is not None and policy_orchestrator is not None:
+            if observation is not None:
                 call_policy_hook("cancel", policy_orchestrator.fail, observation, e)
             raise
         except ToolExecutionTimeoutError as e:
-            receipt = None
-            if observation is not None and policy_orchestrator is not None:
-                receipt = call_policy_hook("fail", policy_orchestrator.fail, observation, e)
+            receipt = call_policy_hook("fail", policy_orchestrator.fail, observation, e) if observation else None
             error_summary = self._summarize_error(e)
             logger.warning(error_summary)
             return format_tool_result_for_agent(
@@ -491,11 +472,11 @@ class MoviePilotToolsManager:
                 max_chars=getattr(tool_instance, "result_max_chars", None),
             )
         except Exception as e:
-            if observation is not None and policy_orchestrator is not None:
+            if observation is not None:
                 call_policy_hook("fail", policy_orchestrator.fail, observation, e)
             error_summary = self._summarize_error(e)
             logger.error(f"调用工具 {tool_name} 时发生错误: {error_summary}")
-            error_msg = json.dumps(
+            return json.dumps(
                 {
                     "error": f"调用工具 '{tool_name}' 时发生错误: {error_summary}",
                     "execution_outcome": "failed",
@@ -503,15 +484,45 @@ class MoviePilotToolsManager:
                 },
                 ensure_ascii=False,
             )
-            return error_msg
-        if observation is not None and policy_orchestrator is not None:
-            call_policy_hook(
-                "finish",
-                policy_orchestrator.finish,
-                observation,
-                result,
-            )
+        if observation is not None:
+            call_policy_hook("finish", policy_orchestrator.finish, observation, result)
         return str_result
+
+    async def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
+        """
+        在权限、策略和终端所有权约束下异步执行指定工具。
+
+        :param tool_name: 当前工具目录中的精确名称
+        :param arguments: 待规范化和验证的调用参数
+        :return: 格式化的执行结果；工具不存在或执行失败时包含可供修正调用的错误信息
+        """
+        tool_instance = self.get_strict_tool(tool_name)
+
+        if not tool_instance:
+            return json.dumps({
+                "error": f"工具 '{tool_name}' 未找到",
+                "execution_outcome": "failed",
+                "recovery": "先读取当前工具目录并选择已公开的工具名称，不要重复调用不存在的工具。",
+            }, ensure_ascii=False)
+
+        permission_error = self._check_tool_permission(tool_instance)
+        if permission_error:
+            return json.dumps({
+                "error": permission_error,
+                "execution_outcome": "failed",
+                "recovery": "当前身份无权执行该工具；改用允许的只读工具或请求具备权限的用户确认。",
+            }, ensure_ascii=False)
+
+        policy_orchestrator, policy_context = self._ensure_policy_runtime()
+        policy_context.agent_context["is_admin"] = self.is_admin
+        return await self._run_tool_under_policy(
+            tool_instance=tool_instance,
+            tool_name=tool_name,
+            arguments=arguments,
+            policy_orchestrator=policy_orchestrator,
+            policy_context=policy_context,
+            bind_scope=True,
+        )
 
     async def call_user_api_tool(
         self,
@@ -542,11 +553,7 @@ class MoviePilotToolsManager:
             ToolOrigin,
             ToolPolicyContext,
         )
-        from app.agent.policy.orchestrator import DEFAULT_TOOL_POLICY_ORCHESTRATOR, call_policy_hook
-        from app.agent.tools.base import (
-            ToolExecutionTimeoutError,
-            format_tool_result_for_agent,
-        )
+        from app.agent.policy.orchestrator import DEFAULT_TOOL_POLICY_ORCHESTRATOR
         from app.agent.tools.impl.api import MoviePilotApiTool
 
         session_id = f"mcp-key:{key_id}"
@@ -575,55 +582,14 @@ class MoviePilotToolsManager:
             source="mcp_user",
             agent_context=agent_context,
         )
-        observation = None
-        try:
-            normalized_arguments = self._normalize_arguments(tool_instance, arguments)
-            observation = call_policy_hook(
-                "start",
-                policy_orchestrator.start,
-                context=policy_context,
-                tool=tool_instance,
-                arguments=normalized_arguments,
-            )
-            result = await tool_instance.run_with_timeout(**normalized_arguments)
-            str_result = format_tool_result_for_agent(
-                result,
-                tool_name=tool_instance.name,
-                max_chars=getattr(tool_instance, "result_max_chars", None),
-            )
-        except asyncio.CancelledError as e:
-            if observation is not None:
-                call_policy_hook("cancel", policy_orchestrator.fail, observation, e)
-            raise
-        except ToolExecutionTimeoutError as e:
-            receipt = call_policy_hook("fail", policy_orchestrator.fail, observation, e) if observation else None
-            error_summary = self._summarize_error(e)
-            logger.warning(error_summary)
-            return format_tool_result_for_agent(
-                {
-                    "error": error_summary,
-                    "execution_outcome": receipt.outcome.value if receipt else "unknown",
-                    "recovery": "工具结果未知时先核验实际状态，不要直接重复可能产生副作用的调用。",
-                },
-                tool_name=tool_instance.name,
-                max_chars=getattr(tool_instance, "result_max_chars", None),
-            )
-        except Exception as e:
-            if observation is not None:
-                call_policy_hook("fail", policy_orchestrator.fail, observation, e)
-            error_summary = self._summarize_error(e)
-            logger.error(f"用户 MCP 调用工具 {tool_instance.name} 时发生错误: {error_summary}")
-            return json.dumps(
-                {
-                    "error": f"调用工具 '{tool_instance.name}' 时发生错误: {error_summary}",
-                    "execution_outcome": "failed",
-                    "recovery": "根据错误信息修正输入或改用正确工具后重试；不要重复提交未确认的写入。",
-                },
-                ensure_ascii=False,
-            )
-        if observation is not None:
-            call_policy_hook("finish", policy_orchestrator.finish, observation, result)
-        return str_result
+        return await self._run_tool_under_policy(
+            tool_instance=tool_instance,
+            tool_name=tool_instance.name,
+            arguments=arguments,
+            policy_orchestrator=policy_orchestrator,
+            policy_context=policy_context,
+            bind_scope=False,
+        )
 
     async def close(self) -> bool:
         """
