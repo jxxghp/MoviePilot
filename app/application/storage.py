@@ -6,16 +6,22 @@
 
 import re
 from collections import defaultdict
-from typing import Any, Optional
+from functools import partial
+from typing import Any, Callable, Optional, TypeVar
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from app.application.configuration import get_configured_system_config
+from app.application.configuration import (
+    SystemConfigService,
+    SystemConfigWriteResult,
+    get_configured_system_config,
+)
 from app.schemas.system import StorageConf
 from app.schemas.types import StorageSchema, SystemConfigKey
 
 # ID 也用于 URI、监控和持久化任务，禁止路径或协议分隔符，并限制公开身份长度。
 _INSTANCE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}\Z")
 _GENERATED_ID_PREFIX = "storage-"
+_T = TypeVar("_T")
 
 
 def _storage_record(value: Any) -> dict[str, Any]:
@@ -127,6 +133,87 @@ def _find_storage_record(
         (item for item in records if item["id"] == storage),
         next((item for item in records if item.get("type") == storage), None),
     )
+
+
+class StorageAwareSystemConfigService(SystemConfigService):
+    """
+    为通用配置端口补充存储身份读视图和事务内的旧客户端写入兼容。
+    """
+
+    def get(self, key: Any = None) -> Any:
+        """
+        只规范化返回的存储快照，不在读取单项或全部配置时迁移数据库。
+        """
+        value = super().get(key)
+        if key == SystemConfigKey.Storages or key == SystemConfigKey.Storages.value:
+            return normalize_storage_configurations(value)
+        if key is None and isinstance(value, dict) and SystemConfigKey.Storages.value in value:
+            return {**value, SystemConfigKey.Storages.value: normalize_storage_configurations(
+                value[SystemConfigKey.Storages.value],
+            )}
+        return value
+
+    def normalize_value(self, key: Any, value: Any) -> Any:
+        """
+        对原子配置操作同样校验存储列表，保留其他配置原有的规范化策略。
+        """
+        value = super().normalize_value(key, value)
+        if key == SystemConfigKey.Storages or key == SystemConfigKey.Storages.value:
+            return normalize_storage_configurations(value)
+        return value
+
+    def update_atomically(self, key: Any, mutation: Callable[[Any], tuple[_T, Any]]) -> _T:
+        """
+        存储条件更新使用与 get 一致的身份视图，保持 revision 校验与按 ID 修改有效。
+        """
+        if key != SystemConfigKey.Storages and key != SystemConfigKey.Storages.value:
+            return super().update_atomically(key, mutation)
+
+        def reconcile(current: Any) -> tuple[_T, Any]:
+            """
+            在锁内投影旧身份，并在提交前保留调用方省略的配置和扩展字段。
+            """
+            result, value = mutation(normalize_storage_configurations(current))
+            return result, normalize_storage_configurations(value, previous=current)
+
+        return super().update_atomically(key, reconcile)
+
+    def _storage_mutation(
+        self, key: Any, value: Any,
+    ) -> Callable[[Any, Any], tuple[SystemConfigWriteResult, Any]]:
+        """
+        创建在写锁内与最新值协调身份和省略字段的纯变更回调。
+        """
+        def mutate(_session: Any, current: Any) -> tuple[SystemConfigWriteResult, Any]:
+            """
+            返回实际保存的配置和变更状态，避免异步通知使用旧客户端的原始值。
+            """
+            normalized = self.normalize_value(key, normalize_storage_configurations(value, previous=current))
+            result = SystemConfigWriteResult(
+                changed=True if normalized != current else None,
+                normalized_value=normalized,
+            )
+            return result, normalized
+
+        return mutate
+
+    def set_with_normalized_value(self, key: Any, value: Any) -> SystemConfigWriteResult:
+        """
+        存储列表在原子事务内协调旧身份；元数据写入省略 config 时保留最新凭据。
+        """
+        if key == SystemConfigKey.Storages or key == SystemConfigKey.Storages.value:
+            return self._writer.update_atomically(key, self._storage_mutation(key, value))
+        return super().set_with_normalized_value(key, value)
+
+    async def async_set_with_normalized_value(self, key: Any, value: Any) -> SystemConfigWriteResult:
+        """
+        在线程化事务内保存存储，并把同一份规范化结果交给配置事件发布器。
+        """
+        if key == SystemConfigKey.Storages or key == SystemConfigKey.Storages.value:
+            if self._async_executor is None:
+                raise RuntimeError("系统配置异步数据库执行端口尚未配置")
+            return await self._async_executor.run(partial(self.set_with_normalized_value, key, value))
+        return await super().async_set_with_normalized_value(key, value)
 
 
 class StorageHelper:

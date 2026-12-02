@@ -23,13 +23,13 @@ from app.application.classification.reference import (
 from app.application.configuration import (
     ConfigurationRepository,
     SystemConfigReader,
-    SystemConfigService,
     SystemConfigValueNormalizer,
     SystemConfigWriter,
     SystemConfigWriteResult,
     get_configured_system_config,
 )
 from app.application.database import AsyncDatabaseExecutor
+from app.application.storage import StorageAwareSystemConfigService
 from app.domain.context import MediaInfo, MusicInfo
 from app.runtime.log import logger
 from app.schemas.category import ClassificationPolicy
@@ -210,9 +210,9 @@ class DirectoryConfigurationMutationService:
         return await self._async_executor.run(partial(self._repository.save, value))
 
 
-class DirectoryAwareSystemConfigService(SystemConfigService):
+class DirectoryAwareSystemConfigService(StorageAwareSystemConfigService):
     """
-    让所有在线 Directories 写入复用原子目录变更命令。
+    组合存储兼容边界，并让所有在线 Directories 写入复用原子目录变更命令。
     """
 
     def __init__(

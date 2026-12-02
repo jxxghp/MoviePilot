@@ -31,7 +31,7 @@ class _Configuration:
         """
         返回配置独立副本，禁止业务代码通过修改读结果隐式写入。
         """
-        assert key == SystemConfigKey.Storages
+        assert key in (SystemConfigKey.Storages, SystemConfigKey.Storages.value)
         with self.lock:
             return deepcopy(self.value)
 
@@ -39,7 +39,7 @@ class _Configuration:
         """
         在同一锁内读取最新配置和提交成功变更，异常时保持旧值不变。
         """
-        assert key == SystemConfigKey.Storages
+        assert key in (SystemConfigKey.Storages, SystemConfigKey.Storages.value)
         with self.lock:
             result, value = mutation(deepcopy(self.value))
             self.value = deepcopy(value)
@@ -212,3 +212,138 @@ def test_schema_preserves_plugin_extension_fields():
     """
     value = {"type": "plugin-drive", "name": "插件", "config": None, "options": [0, False, None]}
     assert StorageConf.model_validate(value).model_dump(exclude_unset=True) == value
+
+
+@pytest.fixture
+def storage_service(configuration):
+    """
+    把内存写锁适配成真实应用服务端口，异步执行器仅在当前测试线程执行事务。
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    repository = SimpleNamespace(
+        get=lambda key=None: (
+            {SystemConfigKey.Storages.value: configuration.get(SystemConfigKey.Storages), "Other": "kept"}
+            if key is None else configuration.get(key)
+        ),
+        update_atomically=lambda key, mutation: configuration.update_atomically(
+            key, lambda current: mutation(None, current),
+        ),
+    )
+    return storage_module.StorageAwareSystemConfigService(
+        repository=repository,
+        async_executor=SimpleNamespace(run=AsyncMock(side_effect=lambda callback: callback())),
+    )
+
+
+def test_configuration_service_reads_ids_without_persisting(storage_service, configuration):
+    """
+    单项和整表读取返回同一稳定身份，不改变旧数据库内容或无关键。
+    """
+    original = deepcopy(configuration.value)
+    one = storage_service.get(SystemConfigKey.Storages)
+    assert one == storage_service.get("Storages")
+    assert storage_service.get() == {"Storages": one, "Other": "kept"}
+    assert all(item["id"] for item in one)
+    assert configuration.value == original
+    assert configuration.writes == 0
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_metadata_save_preserves_latest_credentials_and_publishes_ids(
+    storage_service, configuration, asynchronous,
+):
+    """
+    卡片只传身份、名称和顺序时，事务内取最新凭据，并只发布一次实际保存的值。
+    """
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    before = storage_service.get(SystemConfigKey.Storages)
+    metadata = [{key: item[key] for key in ("id", "type", "name")} for item in reversed(before)]
+    metadata[2]["name"] = "新名称"
+    configuration.value[0]["config"]["token"] = "fresh-token"
+    publisher = AsyncMock()
+    storage_service.configure_change_publisher(publisher)
+    if asynchronous:
+        assert asyncio.run(storage_service.async_set(SystemConfigKey.Storages, metadata)) is True
+        publisher.assert_awaited_once_with(SystemConfigKey.Storages, configuration.value)
+    else:
+        assert storage_service.set(SystemConfigKey.Storages, metadata) is True
+        publisher.assert_not_awaited()
+    assert [item["id"] for item in configuration.value] == [item["id"] for item in reversed(before)]
+    assert configuration.value[2]["config"]["token"] == "fresh-token"
+    assert configuration.value[2]["plugin"] == {"keep": None}
+    assert configuration.value[2]["name"] == "新名称"
+    assert storage_service.set(SystemConfigKey.Storages, metadata) is None
+
+
+def test_service_old_client_save_keeps_existing_ids_and_extensions(storage_service, configuration):
+    """
+    泛配置接口仍接收旧版无 ID 的完整列表，保存时协调身份并保留未知扩展。
+    """
+    original = storage_service.get(SystemConfigKey.Storages)
+    incoming = [{key: item[key] for key in ("name", "type", "config")} for item in original]
+    incoming[1]["config"] = {"host": "new-host"}
+    result = storage_service.set_with_normalized_value(SystemConfigKey.Storages, incoming)
+    assert result.changed is True
+    assert result.normalized_value == configuration.value
+    assert [item["id"] for item in configuration.value] == [item["id"] for item in original]
+    assert configuration.value[0]["plugin"] == {"keep": None}
+    assert configuration.value[1]["enabled"] is False
+    assert configuration.value[1]["config"] == {"host": "new-host"}
+
+
+def test_service_rejects_invalid_save_atomically(storage_service, configuration):
+    """
+    校验失败时不写入部分配置，也不能借相同 ID 切换提供方。
+    """
+    before = deepcopy(configuration.value)
+    incoming = storage_service.get(SystemConfigKey.Storages)
+    incoming[0]["type"] = "u115"
+    with pytest.raises(ValueError, match="类型不能修改"):
+        storage_service.set(SystemConfigKey.Storages, incoming)
+    assert configuration.value == before
+    assert configuration.writes == 0
+
+
+def test_storage_settings_revision_matches_legacy_read_view(storage_service, configuration, monkeypatch):
+    """
+    旧配置补齐读视图后仍可凭 revision 保存，发布结果包含稳定身份和保留字段。
+    """
+    import asyncio
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock, Mock
+
+    import app.application.settings as settings_module
+
+    publish = AsyncMock()
+    settings = settings_module.SystemSettingsService(Mock(), storage_service, publish)
+    monkeypatch.setattr(settings_module, "plugin_system_config_mutation", lambda key: nullcontext())
+    before = storage_service.get(SystemConfigKey.Storages)
+    revision = settings_module.build_setting_revision(before)
+    incoming = [{key: item[key] for key in ("name", "type", "config")} for item in before]
+    incoming[0]["name"] = "经条件接口改名"
+    result = asyncio.run(settings.update(setting_key="Storages", value=incoming, expected_revision=revision))
+    assert result["changed"] is True
+    assert [item["id"] for item in configuration.value] == [item["id"] for item in before]
+    assert configuration.value[0]["plugin"] == {"keep": None}
+    publish.assert_awaited_once_with("Storages", configuration.value)
+    with pytest.raises(settings_module.SystemSettingConflictError):
+        asyncio.run(settings.update(setting_key="Storages", value=before, expected_revision=revision))
+    assert configuration.value[0]["name"] == "经条件接口改名"
+
+
+def test_storage_normalizer_and_event_share_exact_saved_value(storage_service, configuration):
+    """
+    注入的规范化回调只执行一次，返回值与事务保存值保持一致。
+    """
+    from unittest.mock import Mock
+
+    normalizer = Mock(side_effect=lambda key, value: [{**item, "normalized": True} for item in value])
+    storage_service._value_normalizer = normalizer
+    result = storage_service.set_with_normalized_value(SystemConfigKey.Storages, configuration.value)
+    normalizer.assert_called_once()
+    assert result.normalized_value == configuration.value
+    assert all(item["normalized"] for item in configuration.value)

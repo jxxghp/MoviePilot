@@ -25,7 +25,7 @@ from app.api.response import (
     CompatiblePageParam,
     ResponseAPIRouter,
 )
-from app.application.configuration import get_api_runtime_config_snapshot
+from app.application.configuration import get_api_runtime_config_snapshot, get_configured_system_config
 from app.application.directory import DirectoryHelper
 from app.application.storage import StorageHelper
 from app.chain.media import MediaChain
@@ -38,9 +38,10 @@ from app.schemas.common import ManageRequest as _SchemaManageRequest
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.response import Response as _SchemaResponse
 from app.schemas.storage import StorageCatalogOption as _SchemaStorageCatalogOption
+from app.schemas.storage import StorageInstanceSettings as _SchemaStorageInstanceSettings
 from app.schemas.storage import StorageOption as _SchemaStorageOption
 from app.schemas.system import TransferDirectoryConf as _SchemaTransferDirectoryConf
-from app.schemas.types import ProgressKey, StorageSchema
+from app.schemas.types import ProgressKey, StorageSchema, SystemConfigKey
 
 router = ResponseAPIRouter()
 
@@ -132,13 +133,37 @@ def storage_options(
     count: CompatibleCountParam = None,
 ) -> List[_SchemaStorageOption]:
     """
-    返回不包含连接配置和凭据的存储名称与类型。
+    返回不包含连接配置和凭据的实例身份、名称与类型。
     """
     return [
-        _SchemaStorageOption(name=storage.name or storage.type or "", type=storage.type or "")
+        _SchemaStorageOption(id=storage.id, name=storage.name or storage.type or "", type=storage.type or "")
         for storage in StorageHelper.get_storagies()
         if storage.type
     ]
+
+
+@router.post(
+    "/instances",
+    summary="保存存储实例名称与顺序",
+    response_model=_SchemaResponse[List[_SchemaStorageOption]],
+)
+async def save_storage_instances(
+    instances: List[_SchemaStorageInstanceSettings],
+    _: ApiPrincipal = Depends(get_current_active_superuser),
+) -> _SchemaResponse[Any]:
+    """
+    原子保存实例元数据，连接配置取自事务内最新记录，避免覆盖并发授权刷新结果。
+    """
+    try:
+        saved = await get_configured_system_config().async_set(
+            SystemConfigKey.Storages,
+            [item.model_dump() for item in instances],
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if saved is False:
+        return _SchemaResponse(success=False, message="存储配置保存失败")
+    return _SchemaResponse(success=True, data=storage_options(_=_))
 
 
 @router.get(
@@ -154,6 +179,10 @@ def storage_catalog(
     """
     返回所有可新增存储类型及其展示元数据，不包含连接配置和凭据。
     """
+    catalog = dict(_STORAGE_CATALOG_META)
+    for storage in StorageHelper.get_storagies():
+        if storage.type and storage.type not in catalog:
+            catalog[storage.type] = (storage.type, "mdi-cloud-outline", True)
     return [
         _SchemaStorageCatalogOption(
             type=storage_type,
@@ -165,7 +194,7 @@ def storage_catalog(
             icon=icon,
             remote=remote,
         )
-        for storage_type, (default_name, icon, remote) in _STORAGE_CATALOG_META.items()
+        for storage_type, (default_name, icon, remote) in catalog.items()
     ]
 
 

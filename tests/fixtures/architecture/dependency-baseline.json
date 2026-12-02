@@ -953,8 +953,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10735,
-  "edge_sha256": "6fefadb895fdd65a8bc19703664beb4869694f56747b88cc1aff07615f5cdf05",
+  "edge_count": 10738,
+  "edge_sha256": "b099976e184854d1dde143dc96e73e999c6333fa23a763dade995a522b53c8ba",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -3427,6 +3427,7 @@
     "app.api.endpoints.system -> app.application.security.url",
     "app.api.endpoints.system -> app.application.site",
     "app.api.endpoints.system -> app.application.site.query",
+    "app.api.endpoints.system -> app.application.storage",
     "app.api.endpoints.system -> app.application.system",
     "app.api.endpoints.system -> app.chain",
     "app.api.endpoints.system -> app.chain.media",
@@ -3867,6 +3868,7 @@
     "app.application.directory -> app.application.classification.reference",
     "app.application.directory -> app.application.configuration",
     "app.application.directory -> app.application.database",
+    "app.application.directory -> app.application.storage",
     "app.application.directory -> app.domain",
     "app.application.directory -> app.domain.context",
     "app.application.directory -> app.runtime",
@@ -4512,6 +4514,7 @@
     "app.application.settings.service -> app.application.security.secrets",
     "app.application.settings.service -> app.application.settings",
     "app.application.settings.service -> app.application.settings.contract",
+    "app.application.settings.service -> app.application.storage",
     "app.application.settings.service -> app.schemas",
     "app.application.settings.service -> app.schemas.types",
     "app.application.site.auth -> app.schemas",
