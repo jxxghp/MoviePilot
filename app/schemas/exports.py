@@ -248,6 +248,7 @@ SCHEMA_EXPORTS = {
     'McpJsonRpcToolsListRequest': ('app.schemas.mcp', 'McpJsonRpcToolsListRequest'),
     'McpJsonRpcToolsListResult': ('app.schemas.mcp', 'McpJsonRpcToolsListResult'),
     'McpJsonSchema': ('app.schemas.mcp', 'McpJsonSchema'),
+    'McpToolAnnotations': ('app.schemas.mcp', 'McpToolAnnotations'),
     'McpToolInfo': ('app.schemas.mcp', 'McpToolInfo'),
     'MediaCategoryMap': ('app.schemas.category', 'MediaCategoryMap'),
     'MediaComment': ('app.schemas.comment', 'MediaComment'),

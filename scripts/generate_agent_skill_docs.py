@@ -19,7 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 # 与对应 SKILL.md 同步维护，重新生成不能回退用户同步所需的版本。
 MOVIEPILOT_API_SKILL_VERSION = "81"
-DATABASE_OPERATION_SKILL_VERSION = "20"
+DATABASE_OPERATION_SKILL_VERSION = "21"
 
 
 DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
@@ -87,6 +87,13 @@ DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
         "Stores the local index and canonical media identity projected from media-server libraries.",
         "Checking library presence, server/library/path placement, and season information.",
         "This is a rebuildable projection; writes and cleanup belong to media-server synchronization.",
+    ),
+    "mcpapikey": (
+        "Stores per-user personal MCP API key metadata, expiry, last-used timestamp, and SHA-256 digests; "
+        "raw secrets are never stored and credentials are restricted to MCP endpoints.",
+        "Authorized diagnostics of a user's MCP key ownership, expiry, or revocation status without disclosing digests.",
+        "Security-sensitive; create or revoke only through the authenticated /api/v1/mcp/keys API. "
+        "Never insert keys, extend expiry, change ownership, or copy digests into login credentials.",
     ),
     "message": (
         "Stores inbound and outbound messages, channels, content, attachments, users, and timestamps.",
