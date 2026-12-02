@@ -950,8 +950,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10793,
-  "edge_sha256": "3e684a95e9b1cad85c5eaae51049971e059e43b0f1e01c1614f3bee7b8a31bdc",
+  "edge_count": 10801,
+  "edge_sha256": "a94dcd070eeb552679e565ca8b34c3c2c9a5f69b6a3d6414defeb6e2fc911970",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4360,6 +4360,13 @@
     "app.application.plugin.source -> app.application.plugin.identity",
     "app.application.plugin.source -> app.foundation",
     "app.application.plugin.source -> app.foundation.version",
+    "app.application.plugin.storage -> app.application",
+    "app.application.plugin.storage -> app.application.storage",
+    "app.application.plugin.storage -> app.schemas",
+    "app.application.plugin.storage -> app.schemas.event",
+    "app.application.plugin.storage -> app.schemas.file",
+    "app.application.plugin.storage -> app.schemas.transfer",
+    "app.application.plugin.storage -> app.schemas.types",
     "app.application.plugin.transaction -> app.application",
     "app.application.plugin.transaction -> app.application.database",
     "app.application.plugin.transaction -> app.application.plugin",
@@ -11380,6 +11387,7 @@
     "app.startup.initializers.plugins -> app.application.plugin.routes",
     "app.startup.initializers.plugins -> app.application.plugin.runtime",
     "app.startup.initializers.plugins -> app.application.plugin.source",
+    "app.startup.initializers.plugins -> app.application.plugin.storage",
     "app.startup.initializers.plugins -> app.application.plugin.transaction",
     "app.startup.initializers.plugins -> app.application.scheduling",
     "app.startup.initializers.plugins -> app.application.site",
@@ -11747,7 +11755,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1213,
+  "module_count": 1214,
   "modules": [
     "app",
     "app.adapters",
@@ -12138,6 +12146,7 @@
     "app.application.plugin.routes",
     "app.application.plugin.runtime",
     "app.application.plugin.source",
+    "app.application.plugin.storage",
     "app.application.plugin.transaction",
     "app.application.query",
     "app.application.recognition",
