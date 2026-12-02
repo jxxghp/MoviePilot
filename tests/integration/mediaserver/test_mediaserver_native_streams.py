@@ -194,6 +194,58 @@ def test_legacy_type_ticket_keeps_entry_account_between_url_and_handle_fallback(
     errors.assert_not_called()
 
 
+@pytest.mark.parametrize("storage", ["nas-home", "nas-backup"])
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+@pytest.mark.parametrize("storage_headers,expected_agent", [
+    ({}, "MoviePilot-Storage-Test/1.0"),
+    ({"user-agent": "Storage-Signed-UA/1.0"}, "Storage-Signed-UA/1.0"),
+])
+def test_storage_ticket_stream_preserves_account_and_user_agent(
+    monkeypatch, storage_streams, storage, method, storage_headers, expected_agent,
+):
+    """
+    两账号的真实票据流均透传播放器 UA，并优先保留提供方签链 UA。
+
+    :param monkeypatch: 自动恢复离线网络与直链替身
+    :param storage_streams: 真实路由、存储链和隔离账号
+    :param storage: 本次票据绑定的精确账号
+    :param method: 普通读取或只读探测
+    :param storage_headers: 提供方要求的直链请求头
+    :param expected_agent: 上游实际应收到的 UA
+    """
+    client, _accounts, calls, _rotate, errors = storage_streams
+    bound_accounts = []
+
+    def direct_url(fileitem):
+        """
+        记录流请求经过冻结身份绑定后的账号，仅替换外部直链获取。
+
+        :param fileitem: 真实票据和账号作用域解析后的文件
+        :return: 离线直链及签链头
+        """
+        bound_accounts.append(fileitem.storage)
+        return f"http://media.test/{fileitem.storage}/movie.mp4", storage_headers
+
+    monkeypatch.setattr(mediaserver.StorageChain(), "get_file_stream_url", direct_url)
+    request = upstream_response(monkeypatch, 206)
+    monkeypatch.setattr(mediastream, "_validate_stream_url", lambda url, **_kwargs: url)
+    ticket_response = client.post("/api/v1/mediaserver/stream-ticket", json={
+        "file": {"storage": storage, "path": "/share/movie.mp4", "type": "file"}, "media_type": "video",
+    })
+    assert ticket_response.status_code == 200
+    ticket = ticket_response.json()["data"]["item_id"]
+    response = client.request(method, "/api/v1/mediaserver/stream", params={"itemid": ticket}, headers={
+        "Range": "bytes=2-5", "User-Agent": "MoviePilot-Storage-Test/1.0",
+    })
+    assert response.status_code == 206
+    assert response.content == (b"mote" if method == "GET" else b"")
+    assert bound_accounts == [storage] and calls == []
+    headers = {key.lower(): value for key, value in request.get_stream.call_args.kwargs["headers"].items()}
+    assert headers["user-agent"] == expected_agent
+    assert headers["range"] == "bytes=2-5"
+    errors.assert_not_called()
+
+
 def upstream_response(monkeypatch: pytest.MonkeyPatch, status_code: int, content_type: str = "video/mp4") -> Mock:
     """
     提供带 Range 响应头的离线 HTTP 上游，并保留请求以检查转发范围。
