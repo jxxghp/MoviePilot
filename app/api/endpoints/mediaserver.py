@@ -569,9 +569,9 @@ def _storage_stream_response(
         if stream_url_result:
             stream_url, storage_headers = stream_url_result
             hosts = _configured_stream_hosts(None, include_media_servers=True)
-            storage_headers = _merge_stream_user_agent(storage_headers or None, client_user_agent)
+            merged_storage_headers = _merge_stream_user_agent(storage_headers or None, client_user_agent)
             return _remote_stream_response(
-                stream_url, range_header, hosts, extra_headers=storage_headers or None, head_only=head_only,
+                stream_url, range_header, hosts, extra_headers=merged_storage_headers, head_only=head_only,
             )
         seekable_result = chain.open_file_stream(fileitem)
         if seekable_result:
