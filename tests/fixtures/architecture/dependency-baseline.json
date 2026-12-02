@@ -950,8 +950,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10767,
-  "edge_sha256": "79465df38378c2c1b50126f1d7c58bc327e4302fda476cae80c11647268b89c7",
+  "edge_count": 10771,
+  "edge_sha256": "59e889a208afb6425f3212788458511d35d2a344ef8b78c695b6b944edea5cf3",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -9783,6 +9783,7 @@
     "app.monitor.dispatcher -> app.application.directory",
     "app.monitor.dispatcher -> app.application.history",
     "app.monitor.dispatcher -> app.application.history.retry",
+    "app.monitor.dispatcher -> app.application.storage",
     "app.monitor.dispatcher -> app.chain",
     "app.monitor.dispatcher -> app.chain.transfer",
     "app.monitor.dispatcher -> app.chain.transfer.facade",
@@ -9800,6 +9801,7 @@
     "app.monitor.monitor -> app.application.directory",
     "app.monitor.monitor -> app.application.messaging",
     "app.monitor.monitor -> app.application.messaging.message",
+    "app.monitor.monitor -> app.application.storage",
     "app.monitor.monitor -> app.foundation",
     "app.monitor.monitor -> app.foundation.singleton",
     "app.monitor.monitor -> app.monitor",
@@ -9815,6 +9817,8 @@
     "app.monitor.monitor -> app.runtime.settings",
     "app.monitor.monitor -> app.schemas",
     "app.monitor.monitor -> app.schemas.types",
+    "app.monitor.poller -> app.application",
+    "app.monitor.poller -> app.application.storage",
     "app.monitor.poller -> app.chain",
     "app.monitor.poller -> app.chain.storage",
     "app.monitor.poller -> app.monitor",

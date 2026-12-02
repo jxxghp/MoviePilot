@@ -265,6 +265,19 @@ class StorageSnapshot:
         """
         return any(reference != "local" for reference in self._ids.values())
 
+    @property
+    def legacy_snapshot_aliases(self) -> dict[str, str]:
+        """
+        为旧无 ID 单实例配置的原账号提供缓存兼容键，改序不转移历史基线。
+
+        首账号的确定性旧 ID 独立于当前排序；新建账号和后来成为首项的账号不能继承旧快照。
+
+        :return: 仅包含原单实例身份到旧提供方类型的独立映射
+        """
+        return {reference: self._types[reference] for reference, instance_id in self._ids.items()
+                if reference == instance_id and reference != "local"
+                and reference == _legacy_storage_id(self._types[reference], 0)}
+
     def to_payload(self) -> dict[str, Any]:
         """
         导出无凭据的版本化身份表，显式保存首项映射而不依赖 JSON 键顺序。
@@ -713,7 +726,7 @@ def storage_module_invocation(*methods: str) -> Callable[[Callable[_P, _T]], Cal
     """
     保留链方法签名与显式模块调用，在局部上下文内安装存储插件兼容策略。
 
-    :param methods: 被包装方法实际调度的模块能力，不影响其内部其他模块请求
+    :param methods: 被包装方法实际调度的模块能力；为空时只固定请求身份，不过滤模块提供方
     :return: 保持原参数与返回类型的装饰器
     """
     def decorate(function: Callable[_P, _T]) -> Callable[_P, _T]:
