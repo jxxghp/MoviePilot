@@ -21,6 +21,21 @@ from app.sdk.config import settings
 __all__ = ["PluginChain", "_PluginBase"]
 
 
+def _plugin_notification_icon(plugin: object) -> Optional[str]:
+    """
+    返回插件通知的来源图标引用，由支持来源图标的渠道交给客户端解析。
+
+    :param plugin: 声明了 ``plugin_icon`` 的插件实例
+    :return: 插件图标的 HTTP(S) 地址或 ``plugin:<图标文件名>``；未声明图标时返回 None
+    """
+    icon = str(getattr(plugin, "plugin_icon", None) or "").strip()
+    if not icon:
+        return None
+    if icon.lower().startswith(("http://", "https://")):
+        return icon
+    return f"plugin:{icon.rsplit('/', 1)[-1]}"
+
+
 class PluginChain(ChainBase):
     """
     插件处理链
@@ -465,10 +480,13 @@ class _PluginBase(metaclass=ABCMeta):
         :param native_image: 将 image 作为完整 JPG/PNG 原图发送；支持 HTTP(S)、Base64 或本地路径，无需判断渠道
         :param file_path: 本地附件路径；宿主负责渠道上传，发送后保留源文件
         :param file_name: 可选的附件展示名；为空时使用源文件名
-        :param kwargs: 可传 rich_content 通用结构化通知；宿主按渠道能力排版，不支持附件的渠道明确提示
+        :param kwargs: 可传 rich_content 通用结构化通知；宿主按渠道能力排版，不支持附件的渠道明确提示。
+            可传 icon 覆盖来源图标引用，缺省使用插件自身图标
         """
         if not link:
             link = settings.MP_DOMAIN(f"#/plugins?tab=installed&id={self.__class__.__name__}")
+        if not kwargs.get("icon"):
+            kwargs["icon"] = _plugin_notification_icon(self)
         self.chain.post_message(Message(
             channel=channel, mtype=mtype, title=title, text=text,
             image=str(image) if image is not None else None, native_image=native_image,
