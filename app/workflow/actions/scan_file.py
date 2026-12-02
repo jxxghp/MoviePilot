@@ -14,6 +14,7 @@ from app.runtime.stop import runtime_stop_state
 from app.schemas.file import FileItem
 from app.schemas.workflow import ActionContext, ActionParams
 from app.workflow.actions import BaseAction
+from app.workflow.storage import storage_action_invocation
 
 
 class ScanFileParams(ActionParams):
@@ -53,6 +54,7 @@ class ScanFileAction(BaseAction):
         """
         return not self._has_error
 
+    @storage_action_invocation
     def execute(self, workflow_id: int, params: dict[str, object], context: ActionContext) -> ActionContext:
         """
         扫描目录中的所有文件，记录到fileitems

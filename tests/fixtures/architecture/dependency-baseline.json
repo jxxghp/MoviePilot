@@ -950,8 +950,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10771,
-  "edge_sha256": "59e889a208afb6425f3212788458511d35d2a344ef8b78c695b6b944edea5cf3",
+  "edge_count": 10785,
+  "edge_sha256": "5fbc09cec458d898bce1f71ef3253ccdddeba608af9edc3937245c6ee1d06227",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -5595,6 +5595,7 @@
     "app.chain.scraping -> app.application",
     "app.chain.scraping -> app.application.audio",
     "app.chain.scraping -> app.application.configuration",
+    "app.chain.scraping -> app.application.storage",
     "app.chain.scraping -> app.chain",
     "app.chain.scraping -> app.chain.base",
     "app.chain.scraping -> app.chain.lyrics",
@@ -11686,10 +11687,13 @@
     "app.workflow.actions.scan_file -> app.schemas.workflow",
     "app.workflow.actions.scan_file -> app.workflow",
     "app.workflow.actions.scan_file -> app.workflow.actions",
+    "app.workflow.actions.scan_file -> app.workflow.storage",
     "app.workflow.actions.scrape_file -> app.chain",
     "app.workflow.actions.scrape_file -> app.chain.media",
     "app.workflow.actions.scrape_file -> app.chain.scraping",
     "app.workflow.actions.scrape_file -> app.chain.storage",
+    "app.workflow.actions.scrape_file -> app.domain",
+    "app.workflow.actions.scrape_file -> app.domain.context",
     "app.workflow.actions.scrape_file -> app.runtime",
     "app.workflow.actions.scrape_file -> app.runtime.log",
     "app.workflow.actions.scrape_file -> app.runtime.stop",
@@ -11698,6 +11702,7 @@
     "app.workflow.actions.scrape_file -> app.schemas.workflow",
     "app.workflow.actions.scrape_file -> app.workflow",
     "app.workflow.actions.scrape_file -> app.workflow.actions",
+    "app.workflow.actions.scrape_file -> app.workflow.storage",
     "app.workflow.actions.send_event -> app.runtime",
     "app.workflow.actions.send_event -> app.runtime.events",
     "app.workflow.actions.send_event -> app.schemas",
@@ -11712,6 +11717,9 @@
     "app.workflow.actions.send_message -> app.schemas.workflow",
     "app.workflow.actions.send_message -> app.workflow",
     "app.workflow.actions.send_message -> app.workflow.actions",
+    "app.workflow.actions.transfer_file -> app.application",
+    "app.workflow.actions.transfer_file -> app.application.history",
+    "app.workflow.actions.transfer_file -> app.application.history.retry",
     "app.workflow.actions.transfer_file -> app.chain",
     "app.workflow.actions.transfer_file -> app.chain.storage",
     "app.workflow.actions.transfer_file -> app.chain.transfer",
@@ -11723,9 +11731,15 @@
     "app.workflow.actions.transfer_file -> app.schemas.file",
     "app.workflow.actions.transfer_file -> app.schemas.workflow",
     "app.workflow.actions.transfer_file -> app.workflow",
-    "app.workflow.actions.transfer_file -> app.workflow.actions"
+    "app.workflow.actions.transfer_file -> app.workflow.actions",
+    "app.workflow.actions.transfer_file -> app.workflow.storage",
+    "app.workflow.storage -> app.application",
+    "app.workflow.storage -> app.application.storage",
+    "app.workflow.storage -> app.schemas",
+    "app.workflow.storage -> app.schemas.file",
+    "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1212,
+  "module_count": 1213,
   "modules": [
     "app",
     "app.adapters",
@@ -12938,7 +12952,8 @@
     "app.workflow.actions.scrape_file",
     "app.workflow.actions.send_event",
     "app.workflow.actions.send_message",
-    "app.workflow.actions.transfer_file"
+    "app.workflow.actions.transfer_file",
+    "app.workflow.storage"
   ],
   "schema_version": 3,
   "scope": "MoviePilot host app excluding app/plugins",
