@@ -916,6 +916,19 @@ def test_instance_history_compatibility_reads_old_type_only_for_first_account(mo
         found = chain._get_manual_transfer_history(source, repository, storage_aliases=snapshot.get_aliases(source.storage))
         assert found.id == histories[0].id
         assert found.src_storage == found.dest_storage == "smb"
+        found_dest = chain._get_manual_transfer_history(
+            target, repository, include_move_dest=True, storage_aliases=snapshot.get_aliases(target.storage),
+        )
+        assert found_dest.id == histories[0].id
+        assert found_dest.dest_storage == "smb"
+        second_target = target.model_copy(update={"storage": "nas-backup"})
+        assert chain._get_manual_transfer_history(
+            second_target, repository, include_move_dest=True, storage_aliases=snapshot.get_aliases(second_target.storage),
+        ) is None
+        empty_path_item = source.model_copy(update={"path": ""})
+        assert chain._get_manual_transfer_history(empty_path_item, repository, include_move_dest=True) is None
+        assert chain._get_successful_manual_transfer_histories(empty_path_item) == []
+        assert chain.get_manual_transfer_histories([empty_path_item]) == []
         skipped = []
         second = source.model_copy(update={"storage": "nas-backup"})
         assert chain._filter_manual_transfer_history(
