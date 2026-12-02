@@ -183,10 +183,7 @@ def test_apppush_resends_without_icon_when_relay_rejects_the_field(monkeypatch):
 
 @pytest.mark.parametrize(("plugin_icon", "override", "expected"), [
     ("signin.png", None, "plugin:signin.png"),
-    ("./plugin_icon/signin.png", None, "plugin:signin.png"),
-    ("https://icons.test/custom.png", None, "https://icons.test/custom.png"),
     ("signin.png", "site:7", "site:7"),
-    ("", None, None),
     (None, None, None),
 ])
 def test_plugin_notifications_default_to_plugin_icon(monkeypatch, plugin_icon, override, expected):

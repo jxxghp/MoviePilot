@@ -13,27 +13,13 @@ from app.db.oper.plugininstance import PluginInstanceOper
 from app.db.oper.systemconfig import SystemConfigOper
 from app.db.plugin.container import PluginDatabaseHandle
 from app.db.plugin.registry import get_database as get_plugin_database
+from app.domain.plugin import plugin_notification_icon_reference
 from app.runtime.events import EventManager
 from app.schemas.message import Message
 from app.schemas.types import MessageType, NotificationChannel
 from app.sdk.config import settings
 
 __all__ = ["PluginChain", "_PluginBase"]
-
-
-def _plugin_notification_icon(plugin: object) -> Optional[str]:
-    """
-    返回插件通知的来源图标引用，由支持来源图标的渠道交给客户端解析。
-
-    :param plugin: 声明了 ``plugin_icon`` 的插件实例
-    :return: 插件图标的 HTTP(S) 地址或 ``plugin:<图标文件名>``；未声明图标时返回 None
-    """
-    icon = str(getattr(plugin, "plugin_icon", None) or "").strip()
-    if not icon:
-        return None
-    if icon.lower().startswith(("http://", "https://")):
-        return icon
-    return f"plugin:{icon.rsplit('/', 1)[-1]}"
 
 
 class PluginChain(ChainBase):
@@ -486,7 +472,7 @@ class _PluginBase(metaclass=ABCMeta):
         if not link:
             link = settings.MP_DOMAIN(f"#/plugins?tab=installed&id={self.__class__.__name__}")
         if not kwargs.get("icon"):
-            kwargs["icon"] = _plugin_notification_icon(self)
+            kwargs["icon"] = plugin_notification_icon_reference(getattr(self, "plugin_icon", None))
         self.chain.post_message(Message(
             channel=channel, mtype=mtype, title=title, text=text,
             image=str(image) if image is not None else None, native_image=native_image,
