@@ -1458,6 +1458,11 @@
       "enum_name": "BestVersionFilterRuleGroups",
       "source_file": "app/schemas/types.py"
     },
+    "ContentVariantRules": {
+      "description": "内容变体识别词（加更、纯享、抢鲜、花絮等独立内容体）",
+      "enum_name": "ContentVariantRules",
+      "source_file": "app/schemas/types.py"
+    },
     "CustomFilterRules": {
       "description": "用户自定义规则",
       "enum_name": "CustomFilterRules",

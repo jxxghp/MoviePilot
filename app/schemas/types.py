@@ -456,6 +456,8 @@ class SystemConfigKey(Enum):
     CustomReleaseGroups = "CustomReleaseGroups"
     # 自定义占位符
     Customization = "Customization"
+    # 内容变体识别词（加更、纯享、抢鲜、花絮等独立内容体）
+    ContentVariantRules = "ContentVariantRules"
     # 自定义识别词
     CustomIdentifiers = "CustomIdentifiers"
     # 集数定位规则词表

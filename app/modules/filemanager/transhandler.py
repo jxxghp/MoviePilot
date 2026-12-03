@@ -39,6 +39,7 @@ from app.application.transfer.workflow import (
 from app.domain.context import MediaInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
+from app.domain.meta.variant import normalize_content_variant_key
 from app.domain.metainfo import MetaInfoPath
 from app.modules.filemanager.storages import StorageBase
 from app.runtime.events import eventmanager
@@ -774,6 +775,23 @@ class TransHandler:
                 overwrite_skipped=True,
             )
         if overwrite_mode in {"always", "latest"}:
+            source_variant = normalize_content_variant_key(getattr(meta, "content_variant", None))
+            target_variant = normalize_content_variant_key(MetaInfoPath(target_file).content_variant)
+            if source_variant != target_variant:
+                variant_label = getattr(meta, "content_variant", None) or "正片"
+                return False, False, TransferInfo(
+                    success=False,
+                    message=(
+                        f"媒体库存在同名不同内容变体文件（当前：{variant_label}），"
+                        "请在重命名格式中加入 {{variant}} 后再整理，已跳过以避免误覆盖"
+                    ),
+                    fileitem=fileitem,
+                    target_item=target_item,
+                    fail_list=[fileitem.path] if fileitem.path else [],
+                    transfer_type=transfer_type,
+                    need_notify=need_notify,
+                    overwrite_skipped=True,
+                )
             return True, False, None
         if overwrite_mode == "never":
             return False, False, TransferInfo(
@@ -2550,14 +2568,20 @@ class TransHandler:
                 need_notify=checkpoint.need_notify,
             )
         if delete_versions:
+            source_variant = getattr(meta, "content_variant", None)
             if step_runner is None:
-                self.__delete_version_files(target_oper, target_file)
+                self.__delete_version_files(
+                    target_oper,
+                    target_file,
+                    source_variant=source_variant,
+                )
             else:
                 self.__delete_version_files_with_steps(
                     step_runner=step_runner,
                     storage_oper=target_oper,
                     target_storage=target_storage,
                     path=target_file,
+                    source_variant=source_variant,
                 )
         self.__cleanup_with_step(
             step_runner=step_runner,
@@ -3224,15 +3248,45 @@ class TransHandler:
             return False
         return cls._can_skip_version_candidate_for_se(target_se, candidate_stem)
 
+    @staticmethod
+    def _is_same_version_candidate(
+        target_meta: MetaBase,
+        candidate_meta: MetaBase,
+        *,
+        source_variant: Optional[str] = None,
+    ) -> bool:
+        """
+        判断目标目录已有视频是否属于本次入库文件的同一内容旧版本。
+
+        按 ``(season, episode, part, content_variant)`` 隔离，确保多 Part（#5862）
+        以及不同内容变体（如正片 vs 加更/纯享/花絮）在 ``latest`` 模式下不互相删除。
+
+        :param target_meta: 本次保留目标文件的识别结果
+        :param candidate_meta: 目录内候选已有文件的识别结果
+        :param source_variant: 源文件识别出的内容变体，兜底模板未写 ``{{variant}}`` 的场景
+        :return: 是否属于可清理的同内容旧版本
+        """
+        if candidate_meta.season != target_meta.season or candidate_meta.episode != target_meta.episode:
+            return False
+        if target_meta.part and candidate_meta.part and candidate_meta.part != target_meta.part:
+            return False
+        expected_variant = normalize_content_variant_key(
+            source_variant or target_meta.content_variant
+        )
+        candidate_variant = normalize_content_variant_key(candidate_meta.content_variant)
+        return candidate_variant == expected_variant
+
     @classmethod
     def _iter_matching_version_files(
         cls,
         media_files: list[FileItem],
         path: Path,
         meta: MetaBase,
+        *,
+        source_variant: Optional[str] = None,
     ) -> list[FileItem]:
         """
-        过滤同目录中与目标季集一致且分片标识不冲突的其他视频文件。
+        过滤同目录中与目标季集、内容变体一致且分片标识不冲突的其他视频文件。
 
         热循环内避免为被跳过的无关集号构造 ``Path`` 或拼接扩展名字符串，仅对通过预检的
         少量候选构造 ``Path`` 并执行完整 ``MetaInfoPath`` 识别。
@@ -3242,9 +3296,6 @@ class TransHandler:
         )
         target_se = cls._single_episode_key(meta)
         target_str = str(path)
-        season = meta.season
-        episode = meta.episode
-        part = meta.part
         matched: list[FileItem] = []
         for media_file in media_files:
             if media_file.type != "file" or not media_file.path or not media_file.extension:
@@ -3263,10 +3314,12 @@ class TransHandler:
             if media_path == path:
                 continue
             filemeta = MetaInfoPath(media_path)
-            if filemeta.season != season or filemeta.episode != episode:
-                continue
-            # 相同 Part 的文件才删除，避免误删多 Part 文件 (issue #5862)
-            if part and filemeta.part and filemeta.part != part:
+            # 相同 Part 且相同内容变体的文件才删除，避免误删多 Part (#5862) 与综艺衍生内容
+            if not cls._is_same_version_candidate(
+                meta,
+                filemeta,
+                source_variant=source_variant,
+            ):
                 continue
             matched.append(media_file)
         return matched
@@ -3276,14 +3329,17 @@ class TransHandler:
             cls,
             storage_oper: StorageBase,
             path: Path,
+            *,
+            source_variant: Optional[str] = None,
     ) -> list[FileItem]:
         """
-        稳定列出目标同目录、同季集且分片标识不冲突的其他视频版本。
+        稳定列出目标同目录、同季集、同内容变体且分片标识不冲突的其他视频版本。
 
-        仅当双方都有 Part 标识且不同才排除；不会把新目标或非视频附件列入候选。
+        仅当双方都有 Part 标识且不同或内容变体不同时排除；不会把新目标或非视频附件列入候选。
 
         :param storage_oper: 用于严格查询父目录和列举文件的适配器
         :param path: 应保留的新版本文件路径
+        :param source_variant: 源文件识别出的内容变体标识
         :return: 按路径和文件标识排序的候选列表
         """
         meta = MetaInfoPath(path)
@@ -3291,7 +3347,12 @@ class TransHandler:
         if not parent_item:
             return []
         media_files = storage_oper.list(parent_item) or []
-        result = cls._iter_matching_version_files(media_files, path, meta)
+        result = cls._iter_matching_version_files(
+            media_files,
+            path,
+            meta,
+            source_variant=source_variant,
+        )
         return sorted(result, key=lambda item: (item.path or "", item.fileid or ""))
 
     @classmethod
@@ -3302,6 +3363,7 @@ class TransHandler:
             storage_oper: StorageBase,
             target_storage: str,
             path: Path,
+            source_variant: Optional[str] = None,
     ) -> None:
         """
         先冻结旧版本候选清单，再逐个记录删除步骤。
@@ -3312,12 +3374,17 @@ class TransHandler:
         :param storage_oper: 负责候选发现、查询和删除的适配器
         :param target_storage: 媒体库所在的存储标识
         :param path: 已落地且应保留的新版本路径
+        :param source_variant: 源文件识别出的内容变体标识
         """
         def discover() -> TransferStepResult:
             """
             读取并冻结当前版本删除候选，读失败不产生副作用。
             """
-            candidates = cls.__find_version_files(storage_oper, path)
+            candidates = cls.__find_version_files(
+                storage_oper,
+                path,
+                source_variant=source_variant,
+            )
             return TransferStepResult(payload={
                 "items": [item.model_dump(mode="json") for item in candidates],
             })
@@ -3384,14 +3451,21 @@ class TransHandler:
             )
 
     @classmethod
-    def __delete_version_files(cls, storage_oper: StorageBase, path: Path) -> bool:
+    def __delete_version_files(
+            cls,
+            storage_oper: StorageBase,
+            path: Path,
+            *,
+            source_variant: Optional[str] = None,
+    ) -> bool:
         """
-        同步删除同目录中季集相同且分片标识不冲突的其他视频版本。
+        同步删除同目录中季集、内容变体相同且分片标识不冲突的其他视频版本。
 
         仅处理配置的视频扩展名；未检查逐个删除的返回值，True 不保证所有旧版本均已删除。
 
         :param storage_oper: 负责列举和删除的目标存储适配器
         :param path: 应保留的新版本文件路径，并非目录路径
+        :param source_variant: 源文件识别出的内容变体标识
         :return: 完成候选遍历时为 True；存储、父目录或目录内容不可用时为 False
         """
         if not storage_oper:
@@ -3406,7 +3480,12 @@ class TransHandler:
         if not media_files:
             logger.info(f"目录 {path.parent} 中没有文件")
             return False
-        for media_file in cls._iter_matching_version_files(media_files, path, meta):
+        for media_file in cls._iter_matching_version_files(
+            media_files,
+            path,
+            meta,
+            source_variant=source_variant,
+        ):
             logger.info(f"正在删除文件：{media_file.name}")
             storage_oper.delete(media_file)
         return True
