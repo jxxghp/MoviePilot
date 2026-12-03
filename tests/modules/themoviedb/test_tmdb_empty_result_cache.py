@@ -148,3 +148,61 @@ def test_async_empty_result_is_cached_with_short_ttl():
     with patch.object(TMDb, "_async_request_once", return_value=fake) as req:
         asyncio.run(tmdb.async_request("GET", url, None, None))
     assert req.call_count == 1
+
+
+def test_recognize_media_caches_confirmed_empty_name_search_and_skips_network_error():
+    """
+    名称识别确认全部无结果（{}）时写入短 TTL 负缓存，后续直接命中缓存；
+    任一步骤网络错误（None）时不写入负缓存，保留重试机会。
+    """
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.domain.meta.metavideo import MetaVideo
+    from app.modules.themoviedb import TheMovieDbModule
+    from app.modules.themoviedb.cache import TmdbCache
+    from app.schemas.types import MediaType
+
+    module = TheMovieDbModule()
+    module.cache = TmdbCache()
+    module.cache.clear()
+    fake_tmdb = MagicMock()
+    fake_tmdb.match.return_value = {}
+    fake_tmdb.match_multi.return_value = {}
+    module._tmdb = fake_tmdb  # noqa: SLF001
+
+    meta_miss = MetaVideo("Total.Soccer.2026.1080p.HDTV-Group.mkv", isfile=True)
+    meta_miss.type = MediaType.MOVIE
+    assert module.recognize_media(meta=meta_miss) is None
+    first_calls = fake_tmdb.match.call_count + fake_tmdb.match_multi.call_count
+    assert first_calls >= 1
+
+    # 第二次识别应命中负缓存，不再回源 TMDB
+    assert module.recognize_media(meta=meta_miss) is None
+    assert fake_tmdb.match.call_count + fake_tmdb.match_multi.call_count == first_calls
+
+    # 网络错误（返回 None）不得写入负缓存
+    fake_tmdb_err = MagicMock()
+    fake_tmdb_err.match.return_value = None
+    fake_tmdb_err.match_multi.return_value = None
+    module._tmdb = fake_tmdb_err  # noqa: SLF001
+    meta_err = MetaVideo("Transient.Network.Error.2026.mkv", isfile=True)
+    meta_err.type = MediaType.MOVIE
+    assert module.recognize_media(meta=meta_err) is None
+    err_calls_1 = fake_tmdb_err.match.call_count + fake_tmdb_err.match_multi.call_count
+    assert err_calls_1 >= 1
+    assert module.recognize_media(meta=meta_err) is None
+    assert fake_tmdb_err.match.call_count + fake_tmdb_err.match_multi.call_count > err_calls_1
+
+    # 异步识别同样按确认空结果写入短 TTL 负缓存
+    fake_async_tmdb = MagicMock()
+    fake_async_tmdb.async_match = AsyncMock(return_value={})
+    fake_async_tmdb.async_match_multi = AsyncMock(return_value={})
+    module._tmdb = fake_async_tmdb  # noqa: SLF001
+    meta_async = MetaVideo("Async.Unknown.Noise.2026.mkv", isfile=True)
+    meta_async.type = MediaType.MOVIE
+    assert asyncio.run(module.async_recognize_media(meta=meta_async)) is None
+    async_calls = fake_async_tmdb.async_match.call_count + fake_async_tmdb.async_match_multi.call_count
+    assert async_calls >= 1
+    assert asyncio.run(module.async_recognize_media(meta=meta_async)) is None
+    assert fake_async_tmdb.async_match.call_count + fake_async_tmdb.async_match_multi.call_count == async_calls
+    module.cache.clear()
