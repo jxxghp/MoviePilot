@@ -103,3 +103,28 @@ def test_latest_version_prefilter_falls_back_on_multi_episode_and_explicit_tags(
 
     movie_meta = MetaInfoPath(Path("/media/Inception (2010)/Inception.2010.2160p.mkv"))
     assert skip(movie_meta, "Show S01E02 1080p-Group") is False
+
+
+def test_fast_path_stem_and_redundant_slash_self_exclusion() -> None:
+    """
+    纯字符串 stem 提取应与 Path.stem 一致，且非规范路径表示的目标自身仍会被准确排除。
+    """
+    fast_stem = TransHandler._fast_path_stem  # noqa: SLF001
+    assert fast_stem("/media/Show/Season 01/Show S01E42.1080p.mkv") == "Show S01E42.1080p"
+    assert fast_stem("/media/Show/Season 01/.hidden") == ".hidden"
+    assert fast_stem("/media/Show/Season 01/foo.") == "foo"
+    assert fast_stem("/media/Show/Season 01/..mkv") == "..mkv"
+    assert fast_stem(r"C:\media\Show\Show S01E01.mkv") == "Show S01E01"
+
+    season_dir = "/media/Show (2026)/Season 01"
+    target = Path(f"{season_dir}/Show S01E42 2160p-Group.mkv")
+    # 存储返回带双斜杠的目标自身路径时，仍须经 Path 归一化判等排除，不得误删自己
+    files = [
+        _item(f"{season_dir}//Show S01E42 2160p-Group.mkv"),
+        _item(f"{season_dir}/Show S01E42 1080p-Group.mkv"),
+    ]
+    oper = _SeasonStorageOper(files)
+    find_versions = getattr(TransHandler, "_TransHandler__find_version_files")
+    candidates = find_versions(oper, target)
+    assert [c.path for c in candidates] == [f"{season_dir}/Show S01E42 1080p-Group.mkv"]
+
