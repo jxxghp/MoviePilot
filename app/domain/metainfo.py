@@ -26,7 +26,11 @@ from app.domain.meta.runtime import (
     get_media_extensions,
     get_metainfo_accelerator,
 )
-from app.domain.meta.variant import ContentVariantMatcher, get_content_variant_rules
+from app.domain.meta.variant import (
+    ContentVariantMatcher,
+    clear_content_variant_cache,
+    get_content_variant_rules,
+)
 from app.domain.meta.words import (
     WordsMatcher,
     get_custom_words,
@@ -470,6 +474,7 @@ def clear_rust_parse_options_cache() -> None:
     """
     _rust_default_parse_options.cache_clear()
     _rust_custom_parse_options.cache_clear()
+    clear_content_variant_cache()
 
 
 def _meta_from_rust(

@@ -10,6 +10,7 @@
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Optional
 
 import regex as regex_lib
@@ -274,16 +275,87 @@ def _compile_custom_rule(raw_rule: str) -> Optional[_CompiledCustomVariantRule]:
     return _CompiledCustomVariantRule(pattern=compiled, label=label)
 
 
+@lru_cache(maxsize=64)
+def _compile_custom_rules_cached(
+    rules: tuple[str, ...],
+) -> tuple[_CompiledCustomVariantRule, ...]:
+    """
+    按规则元组做有界 LRU 缓存，避免热路径重复编译用户自定义正则。
+
+    :param rules: 规范化后的用户规则元组
+    :return: 可执行的已编译规则元组
+    """
+    return tuple(
+        rule
+        for raw in rules
+        if (rule := _compile_custom_rule(raw)) is not None
+    )
+
+
+@lru_cache(maxsize=4096)
+def _match_variant_cached(title: str, normalized_rules: tuple[str, ...]) -> str:
+    """
+    对 ``(title, normalized_rules)`` 做有界 LRU 缓存，加速目录扫描与 latest 版本清理重复识别。
+
+    规则元组进入缓存键，确保用户修改 ``ContentVariantRules`` 后立即可见且不返回陈旧结果。
+
+    :param title: 资源标题、文件名或目录名
+    :param normalized_rules: 规范化后的用户规则元组
+    :return: 规范化的内容变体标识；正片返回空字符串
+    """
+    cleaned = _AT_GROUP_RE.sub("", title) if "@" in title else title
+
+    if normalized_rules:
+        for rule in _compile_custom_rules_cached(normalized_rules):
+            matched = rule.pattern.search(cleaned)
+            if not matched:
+                continue
+            if rule.label:
+                return rule.label
+            token = matched.group(1) if matched.lastindex else matched.group(0)
+            if token and token.strip():
+                return token.strip()
+
+    # 快速预检：普通影视标题不含任何英文变体关键词时跳过全部英文边界与锚点扫描。
+    if _EN_VARIANT_HINT_RE.search(cleaned):
+        # 1. 季集标记之后的英文变体词（覆盖 ADWeb/OurTV/重命名结果，兼容 S01E04Preview 无点写法）。
+        se_match = _SE_ANCHOR_RE.search(cleaned)
+        if se_match:
+            tail_start = se_match.end()
+            for en_match in _POST_SE_EN_VARIANT_RE.finditer(cleaned, pos=tail_start):
+                canonical = _canonicalize_en_token(en_match.group("token"))
+                if not _is_false_plus_match(cleaned, en_match.start("token"), canonical):
+                    return canonical
+
+        # 2. 季集之前的明确多词英文变体短语（如 UBWEB 的 Extra.Version / Advanced.Bonus.Scene）。
+        phrase_match = _PHRASE_EN_VARIANT_RE.search(cleaned)
+        if phrase_match:
+            canonical = _canonicalize_en_token(phrase_match.group("token"))
+            if not _is_false_plus_match(cleaned, phrase_match.start("token"), canonical):
+                return canonical
+
+    # 3. 纯 ASCII 标题快速短路，跳过中文衍生词扫描。
+    if not cleaned.isascii():
+        for zh_match in _ZH_VARIANT_RE.finditer(cleaned):
+            canonical = _canonicalize_zh_token(zh_match.group("token"))
+            if not _is_false_pure_match(cleaned, zh_match.start("token"), canonical):
+                return canonical
+
+    return ""
+
+
+def clear_content_variant_cache() -> None:
+    """
+    清理内容变体规则编译与标题识别的 LRU 缓存。
+    """
+    _match_variant_cached.cache_clear()
+    _compile_custom_rules_cached.cache_clear()
+
+
 class ContentVariantMatcher(metaclass=Singleton):
     """
     识别影视/综艺标题中的独立内容变体标识（正片返回空字符串）。
     """
-
-    def __init__(self) -> None:
-        """
-        初始化自定义规则编译缓存。
-        """
-        self._custom_rules_cache: dict[tuple[str, ...], tuple[_CompiledCustomVariantRule, ...]] = {}
 
     @staticmethod
     def normalize_rules(rules: Iterable[object] | str | None) -> list[str]:
@@ -306,46 +378,6 @@ class ContentVariantMatcher(metaclass=Singleton):
                 result.append(text)
         return result
 
-    def _get_compiled_custom_rules(
-        self,
-        rules: tuple[str, ...],
-    ) -> tuple[_CompiledCustomVariantRule, ...]:
-        """
-        按规则元组缓存编译后的自定义正则，避免热路径重复编译。
-        """
-        cached = self._custom_rules_cache.get(rules)
-        if cached is not None:
-            return cached
-        compiled = tuple(
-            rule
-            for raw in rules
-            if (rule := _compile_custom_rule(raw)) is not None
-        )
-        # 限制缓存容量，防止动态配置测试无限增长。
-        if len(self._custom_rules_cache) >= 64:
-            self._custom_rules_cache.clear()
-        self._custom_rules_cache[rules] = compiled
-        return compiled
-
-    def _match_custom_rules(
-        self,
-        title: str,
-        rules: tuple[str, ...],
-    ) -> Optional[str]:
-        """
-        按配置顺序执行用户自定义内容变体规则，返回首个命中标签。
-        """
-        for rule in self._get_compiled_custom_rules(rules):
-            matched = rule.pattern.search(title)
-            if not matched:
-                continue
-            if rule.label:
-                return rule.label
-            token = matched.group(1) if matched.lastindex else matched.group(0)
-            if token and token.strip():
-                return token.strip()
-        return None
-
     def match(
         self,
         title: str | None = None,
@@ -366,39 +398,6 @@ class ContentVariantMatcher(metaclass=Singleton):
         """
         if not title:
             return ""
-        cleaned = _AT_GROUP_RE.sub("", title) if "@" in title else title
-
         raw_rules = rules if rules is not None else get_content_variant_rules()
-        if raw_rules:
-            normalized_rules = tuple(self.normalize_rules(raw_rules))
-            if normalized_rules:
-                custom_hit = self._match_custom_rules(cleaned, normalized_rules)
-                if custom_hit:
-                    return custom_hit
-
-        # 快速预检：普通影视标题不含任何英文变体关键词时跳过全部英文边界与锚点扫描。
-        if _EN_VARIANT_HINT_RE.search(cleaned):
-            # 1. 季集标记之后的英文变体词（覆盖 ADWeb/OurTV/重命名结果，兼容 S01E04Preview 无点写法）。
-            se_match = _SE_ANCHOR_RE.search(cleaned)
-            if se_match:
-                tail_start = se_match.end()
-                for en_match in _POST_SE_EN_VARIANT_RE.finditer(cleaned, pos=tail_start):
-                    canonical = _canonicalize_en_token(en_match.group("token"))
-                    if not _is_false_plus_match(cleaned, en_match.start("token"), canonical):
-                        return canonical
-
-            # 2. 季集之前的明确多词英文变体短语（如 UBWEB 的 Extra.Version / Advanced.Bonus.Scene）。
-            phrase_match = _PHRASE_EN_VARIANT_RE.search(cleaned)
-            if phrase_match:
-                canonical = _canonicalize_en_token(phrase_match.group("token"))
-                if not _is_false_plus_match(cleaned, phrase_match.start("token"), canonical):
-                    return canonical
-
-        # 3. 纯 ASCII 标题快速短路，跳过中文衍生词扫描。
-        if not cleaned.isascii():
-            for zh_match in _ZH_VARIANT_RE.finditer(cleaned):
-                canonical = _canonicalize_zh_token(zh_match.group("token"))
-                if not _is_false_pure_match(cleaned, zh_match.start("token"), canonical):
-                    return canonical
-
-        return ""
+        normalized_rules = tuple(self.normalize_rules(raw_rules)) if raw_rules else ()
+        return _match_variant_cached(title, normalized_rules)

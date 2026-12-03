@@ -88,6 +88,25 @@ def test_content_variant_custom_rules_and_invalid_regex_safety(monkeypatch: pyte
     assert matcher.match("五十公里桃花坞.坞里都知道.S05E01.mkv") == "Inside"
 
 
+def test_content_variant_lru_cache_hits_and_clears() -> None:
+    """
+    内容变体识别应通过有界 LRU 缓存复用重复标题结果，且清理缓存后恢复计数。
+    """
+    variant_module.clear_content_variant_cache()
+    matcher = ContentVariantMatcher()
+    sample = "奔跑吧.加更.Keep.Running.S10E01.Plus.2026.2160p.WEB-DL-ADWeb.mkv"
+
+    assert matcher.match(sample, rules=()) == "Plus"
+    assert matcher.match(sample, rules=()) == "Plus"
+    info = variant_module._match_variant_cached.cache_info()  # noqa: SLF001
+    assert info.maxsize == 4096
+    assert info.hits >= 1
+    assert info.misses == 1
+
+    clear_rust_parse_options_cache()
+    assert variant_module._match_variant_cached.cache_info().currsize == 0  # noqa: SLF001
+
+
 def test_metainfo_rust_native_and_fallback_parity() -> None:
     """
     Rust 原生返回 content_variant 与旧版回退补全两种路径均能稳定写入 MetaBase、Snapshot 与模板变量。
