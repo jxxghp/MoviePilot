@@ -340,7 +340,7 @@ class StorageSnapshot:
             raise ValueError("整理存储身份快照的身份与类型不完整")
         for reference, instance_id in references.items():
             kind = types[reference]
-            if (not _INSTANCE_ID_PATTERN.fullmatch(reference)
+            if ((reference == instance_id and not _INSTANCE_ID_PATTERN.fullmatch(reference))
                     or references.get(instance_id) != instance_id
                     or types.get(instance_id) != kind
                     or (reference != instance_id and reference != kind)

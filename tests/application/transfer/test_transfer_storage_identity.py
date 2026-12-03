@@ -141,6 +141,44 @@ def test_new_durable_input_restores_identity_without_rebinding_or_changing_finge
     assert restored.get_storage_type("unknown") == "unknown"
 
 
+@pytest.mark.parametrize("storage_type", ["115网盘Plus", "Alist V3", "_custom", "-custom", "x" * 49])
+def test_durable_input_restores_storage_types_that_are_not_instance_ids(storage_type):
+    """
+    冻结快照允许非实例 ID 格式的类型别名，并保留实例与类型映射。
+    """
+    storages = [StorageConf(id="local", type="local"),
+                StorageConf(id="storage-remote", type=storage_type)]
+    snapshot = StorageSnapshot(storages)
+    original = TransferPlanningInput(
+        source_fileitem={"storage": "local", "path": "/movie.mkv"},
+        options={"_storage_identity": snapshot.to_payload()},
+    )
+
+    restored = TransferPlanningInput.from_payload(json.loads(json.dumps(original.to_payload(), sort_keys=True)))
+
+    restored_snapshot = StorageSnapshot.from_payload(restored.options["_storage_identity"])
+    assert restored_snapshot.get_id(storage_type) == "storage-remote"
+    assert restored_snapshot.get_type("storage-remote") == storage_type
+    assert restored.to_payload() == original.to_payload()
+
+
+def test_frozen_identity_rejects_path_like_instance_id():
+    """
+    类型别名可使用自由名称，但真实实例 ID 仍须符合稳定标识格式。
+    """
+    payload = {
+        "version": 1,
+        "references": {"local": "local", "../remote": "../remote",
+                        "custom drive": "../remote"},
+        "types": {"local": "local", "../remote": "custom drive",
+                    "custom drive": "custom drive"},
+    }
+
+    with pytest.raises(ValueError, match="存储身份快照"):
+        TransferPlanningInput(source_fileitem={"storage": "local", "path": "/movie.mkv"},
+                              options={"_storage_identity": payload})
+
+
 @pytest.mark.parametrize("payload", [None, {}, {"version": True}, {"version": 2},
     {"version": 1, "references": [], "types": {}},
     {"version": 1, "references": {"smb": "nas-home"}, "types": {"smb": "smb"}},
