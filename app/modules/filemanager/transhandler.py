@@ -57,6 +57,11 @@ from app.schemas.transfer import TransferInfo
 from app.schemas.types import ChainEventType, MediaType
 
 _MEDIA_IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+# 仅匹配单一且无范围后缀的标准 SxxEyy 季集标记，供 latest 旧版本扫描快速跳过无关集号。
+_EXPLICIT_SINGLE_SE_RE = re.compile(
+    r"(?:^|[\s.\-_\[【(（])S(\d{1,3})E(\d{1,4})(?!\s*-?\s*E\d)(?=$|[\s.\-_\]】)）])",
+    re.IGNORECASE | re.ASCII,
+)
 
 
 class TransHandler:
@@ -3148,7 +3153,40 @@ class TransHandler:
         return naming_context
 
     @staticmethod
+    def _can_skip_version_candidate_by_name(
+        target_meta: MetaBase,
+        candidate_stem: str,
+    ) -> bool:
+        """
+        单集电视剧在目标同目录扫描旧版本时，用标准 SxxEyy 预检跳过明显不同季集的文件。
+
+        仅当目标与候选均为唯一、无多集范围、无显式 ``{[...]}`` 覆盖标签的单集季集，
+        且季号或集号不一致时返回 True；其他任何模糊形态一律回退完整 ``MetaInfoPath``。
+
+        :param target_meta: 本次入库目标文件的识别元数据
+        :param candidate_stem: 同目录候选文件不含后缀的文件名
+        :return: 是否可以安全跳过对该候选文件的完整路径识别
+        """
+        if (
+            target_meta.begin_season is None
+            or target_meta.begin_episode is None
+            or target_meta.end_season is not None
+            or target_meta.end_episode is not None
+            or "{[" in candidate_stem
+        ):
+            return False
+        matches = _EXPLICIT_SINGLE_SE_RE.findall(candidate_stem)
+        if len(matches) != 1:
+            return False
+        cand_season, cand_episode = int(matches[0][0]), int(matches[0][1])
+        return (cand_season, cand_episode) != (
+            target_meta.begin_season,
+            target_meta.begin_episode,
+        )
+
+    @classmethod
     def __find_version_files(
+            cls,
             storage_oper: StorageBase,
             path: Path,
     ) -> list[FileItem]:
@@ -3166,6 +3204,7 @@ class TransHandler:
         if not parent_item:
             return []
         media_files = storage_oper.list(parent_item) or []
+        media_exts = frozenset(get_runtime_setting('RMT_MEDIAEXT'))
         result: list[FileItem] = []
         for media_file in media_files:
             if not media_file.path or not media_file.extension:
@@ -3173,7 +3212,9 @@ class TransHandler:
             media_path = Path(media_file.path)
             if media_path == path or media_file.type != "file":
                 continue
-            if f".{media_file.extension.lower()}" not in get_runtime_setting('RMT_MEDIAEXT'):
+            if f".{media_file.extension.lower()}" not in media_exts:
+                continue
+            if cls._can_skip_version_candidate_by_name(meta, media_path.stem):
                 continue
             filemeta = MetaInfoPath(media_path)
             if filemeta.season != meta.season or filemeta.episode != meta.episode:
@@ -3272,8 +3313,8 @@ class TransHandler:
                 observe=observe_candidate,
             )
 
-    @staticmethod
-    def __delete_version_files(storage_oper: StorageBase, path: Path) -> bool:
+    @classmethod
+    def __delete_version_files(cls, storage_oper: StorageBase, path: Path) -> bool:
         """
         同步删除同目录中季集相同且分片标识不冲突的其他视频版本。
 
@@ -3298,6 +3339,7 @@ class TransHandler:
         if not media_files:
             logger.info(f"目录 {path.parent} 中没有文件")
             return False
+        media_exts = frozenset(get_runtime_setting('RMT_MEDIAEXT'))
         for media_file in media_files:
             if not media_file.path or not media_file.extension:
                 continue
@@ -3307,7 +3349,9 @@ class TransHandler:
             if media_file.type != "file":
                 continue
             # 当前只有视频文件需要保留最新版本，其余格式无需处理，以避免误删 (issue 5449)
-            if f".{media_file.extension.lower()}" not in get_runtime_setting('RMT_MEDIAEXT'):
+            if f".{media_file.extension.lower()}" not in media_exts:
+                continue
+            if cls._can_skip_version_candidate_by_name(meta, media_path.stem):
                 continue
             filemeta = MetaInfoPath(media_path)
             if filemeta.season != season or filemeta.episode != episode:
