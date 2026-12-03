@@ -136,6 +136,11 @@
       "group": "application",
       "source_file": "app/runtime/config.py"
     },
+    "APP_RESOURCE_SEARCH_ENABLE": {
+      "description": "APP 是否开启资源搜索及站点相关功能；关闭后客户端隐藏站点、资源搜索、搜索设置与更多页下载入口",
+      "group": "search",
+      "source_file": "app/runtime/config.py"
+    },
     "ASYNC_FILE_QUEUE_SIZE": {
       "description": "异步文件日志队列容量",
       "group": "logging",

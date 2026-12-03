@@ -614,6 +614,10 @@ class ConfigModel(BaseModel):
     SEARCH_MULTIPLE_NAME: bool = Field(default=False, description='搜索多个名称')
     MAX_SEARCH_NAME_LIMIT: int = Field(default=3, description='最大搜索名称数量')
     SEARCH_RESOURCE_PAGES: int = Field(default=1, description='搜索资源获取页数')
+    APP_RESOURCE_SEARCH_ENABLE: bool = Field(
+        default=True,
+        description='APP 是否开启资源搜索及站点相关功能；关闭后客户端隐藏站点、资源搜索、搜索设置与更多页下载入口',
+    )
 
     # 下载配置
     TORRENT_TAG: str = Field(default="MOVIEPILOT", description='种子标签')
