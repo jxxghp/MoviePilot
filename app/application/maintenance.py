@@ -207,6 +207,28 @@ class CleanupRepository(Protocol):
         """
         ...
 
+    def delete_subscription_search_tasks(self, db: Any, cutoff: str, limit: int) -> int:
+        """
+        删除早于截止时间且处于终态的订阅搜索子任务。
+
+        :param db: 调用方当前维护会话，本方法不提交事务
+        :param cutoff: 搜索任务更新时间截止点，使用 UTC ISO 时间字符串格式
+        :param limit: 本批最多删除的记录数
+        :return: 本批暂存删除的记录数，0 表示没有满足条件的记录
+        """
+        ...
+
+    def delete_subscription_search_batches(self, db: Any, cutoff: str, limit: int) -> int:
+        """
+        删除早于截止时间、处于终态且无子任务引用的订阅搜索批次。
+
+        :param db: 调用方当前维护会话，本方法不提交事务
+        :param cutoff: 搜索批次更新时间截止点，使用 UTC ISO 时间字符串格式
+        :param limit: 本批最多删除的记录数
+        :return: 本批暂存删除的记录数，0 表示没有满足条件的记录
+        """
+        ...
+
     def delete_outbox_completed(self, db: Any, cutoff: str, limit: int) -> int:
         """
         删除早于截止时间的 Outbox 已完成记录。
@@ -547,6 +569,22 @@ class DataCleanupService:
                 agent_task_run_cutoff,
                 lambda db: self._repository.delete_agent_task_runs(
                     db, agent_task_run_cutoff, batch_size
+                ),
+            ),
+            CleanupPlan(
+                "subscriptionsearchtask",
+                policy.outbox_completed_days,
+                outbox_completed_cutoff,
+                lambda db: self._repository.delete_subscription_search_tasks(
+                    db, outbox_completed_cutoff, batch_size
+                ),
+            ),
+            CleanupPlan(
+                "subscriptionsearchbatch",
+                policy.outbox_completed_days,
+                outbox_completed_cutoff,
+                lambda db: self._repository.delete_subscription_search_batches(
+                    db, outbox_completed_cutoff, batch_size
                 ),
             ),
             CleanupPlan(

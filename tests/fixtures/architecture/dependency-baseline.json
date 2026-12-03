@@ -950,8 +950,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10871,
-  "edge_sha256": "d95f2c7802fb33f5fcfa219637097161844d7ad681ab300ffe21f606c7cdaf10",
+  "edge_count": 10872,
+  "edge_sha256": "421ba830161e0e044d339a7acbe8e9e071483ed5fa9f8f36a128ffd713aeeedf",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -7225,6 +7225,7 @@
     "app.db.maintenance -> app.db.models.outbox",
     "app.db.maintenance -> app.db.models.siteuserdata",
     "app.db.maintenance -> app.db.models.subscribehistory",
+    "app.db.maintenance -> app.db.models.subscriptionsearch",
     "app.db.maintenance -> app.db.models.transferhistory",
     "app.db.maintenance -> app.db.oper",
     "app.db.maintenance -> app.db.oper.subscribeactivity",
