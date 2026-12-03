@@ -131,6 +131,18 @@ class FakeCleanupRepository:
         """
         return self._delete("agenttaskrun")
 
+    def delete_subscription_search_tasks(self, db, cutoff: str, limit: int) -> int:
+        """
+        模拟过期订阅搜索子任务删除。
+        """
+        return self._delete("subscriptionsearchtask")
+
+    def delete_subscription_search_batches(self, db, cutoff: str, limit: int) -> int:
+        """
+        模拟过期订阅搜索批次删除。
+        """
+        return self._delete("subscriptionsearchbatch")
+
     def delete_outbox_completed(self, db, cutoff: str, limit: int) -> int:
         """
         模拟 Outbox 已完成记录删除。
@@ -199,6 +211,8 @@ def test_cleanup_service_owns_batching_report_and_progress() -> None:
         "agentchat",
         "agentinvocation",
         "agenttaskrun",
+        "subscriptionsearchtask",
+        "subscriptionsearchbatch",
         "outbox_completed",
         "outbox_dead",
     ]
