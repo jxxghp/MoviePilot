@@ -79,15 +79,22 @@ _ZH_VARIANT_RE = re.compile(
     r"预热直播|"
     r"观演区|陪看|"
     r"福利篇|"
+    r"特辑|"
     r"花絮|番外|未播"
     r")",
     re.IGNORECASE,
 )
 
-# 避免把 HDR10 Plus、Dolby Digital Plus、Disney Plus 等流媒体或画质词误判为 Plus 变体。
+# 避免把 HDR10 Plus、Dolby Digital Plus、Disney Plus、WOW Presents Plus 等误判为 Plus 变体。
 _PLUS_FALSE_PREFIX_RE = re.compile(
-    r"(?:HDR10|Digital|Disney|Apple[\s._\-]?TV|Paramount|Discovery|AMC|MGM|ESPN|MAX)$",
+    r"(?:HDR10|Digital|Disney|Apple[\s._\-]?TV|Paramount|Discovery|AMC|MGM|ESPN|MAX|"
+    r"Presents|Peacock|Bet|Starz|Canal|Crunchyroll|YouTube|Google|Prime)$",
     re.IGNORECASE,
+)
+
+# 避免把 Pure@HDSWEB 等剧集说明中的「去头尾广告纯享版 / 去广告纯享版」误判为综艺纯享衍生。
+_PURE_FALSE_PREFIX_RE = re.compile(
+    r"(?:广告|头尾|片尾|片头|无广)$",
 )
 
 _EN_CANONICAL_MAP: dict[str, str] = {
@@ -122,6 +129,7 @@ _ZH_CANONICAL_MAP: tuple[tuple[str, str], ...] = (
     ("观演区", "ViewingRoom"),
     ("陪看", "ViewingRoom"),
     ("福利篇", "Benefit"),
+    ("特辑", "Special"),
     ("花絮", "Extra"),
     ("番外", "Extra"),
     ("未播", "Extra"),
@@ -218,6 +226,21 @@ def _is_false_plus_match(text: str, match_start: int, canonical: str) -> bool:
         return False
     prefix = text[:match_start].rstrip(" ._-[]()【】（）")
     return bool(prefix and _PLUS_FALSE_PREFIX_RE.search(prefix))
+
+
+def _is_false_pure_match(text: str, match_start: int, canonical: str) -> bool:
+    """
+    过滤剧集压制说明中的「去头尾广告纯享版 / 去广告纯享版」误匹配。
+
+    :param text: 待检查文本
+    :param match_start: 正则匹配起始下标
+    :param canonical: 归一化后的变体标签
+    :return: 是否属于去广告正片说明而非综艺纯享衍生
+    """
+    if canonical != "Pure":
+        return False
+    prefix = text[:match_start].rstrip(" ._-[]()【】（）")
+    return bool(prefix and _PURE_FALSE_PREFIX_RE.search(prefix))
 
 
 def _compile_custom_rule(raw_rule: str) -> Optional[_CompiledCustomVariantRule]:
@@ -373,8 +396,9 @@ class ContentVariantMatcher(metaclass=Singleton):
 
         # 3. 纯 ASCII 标题快速短路，跳过中文衍生词扫描。
         if not cleaned.isascii():
-            zh_match = _ZH_VARIANT_RE.search(cleaned)
-            if zh_match:
-                return _canonicalize_zh_token(zh_match.group("token"))
+            for zh_match in _ZH_VARIANT_RE.finditer(cleaned):
+                canonical = _canonicalize_zh_token(zh_match.group("token"))
+                if not _is_false_pure_match(cleaned, zh_match.start("token"), canonical):
+                    return canonical
 
         return ""

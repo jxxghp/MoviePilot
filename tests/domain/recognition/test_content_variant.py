@@ -34,6 +34,7 @@ from app.schemas.types import MediaType
         ("Who Is The Murderer S11E02 Vlog 2026 2160p WEB-DL H.264 AAC-ADWeb", "Vlog"),
         ("Back To Field S03 Plus 1080p WEB-DL H264-OurTV", "Plus"),
         ("再见爱人.沉浸版.See.You.Again.S04E01.Immersive.2024.2160p.WEB-DL.H265-ADWeb.mkv", "Immersive"),
+        ("[哈哈哈哈哈 第四季 村超特辑].Ha.Ha.Ha.Ha.Ha.Special.2024.S04E01.WEB-DL.4K.EDR.HEVC.AAC-CMCTV.mp4", "Special"),
         ("奔跑吧 S14E01 2160p.WEB-DL.x265.DDP 2.0.Plus-ADWeb.mkv", "Plus"),
         ("奔跑吧 S14E01 2160p.WEB-DL.x265.DDP 2.0.Extra-ADWeb.mkv", "Extra"),
         ("奔跑吧 S14E01 2160p.WEB-DL.x265.DDP 2.0-ADWeb.mkv", ""),
@@ -59,6 +60,9 @@ def test_content_variant_matcher_real_variety_samples(title: str, expected: str)
         "Andor.S02E01.2160p.Disney.Plus.WEB-DL.DDP5.1.H.265-FLUX.mkv",
         "Severance.S02E01.2160p.Apple.TV.Plus.WEB-DL.DDP5.1.H.265-FLUX.mkv",
         "Dolby.Digital.Plus.S01E01.2160p.WEB-DL.H265-GROUP.mkv",
+        "我与超人的冒险 S03E03 1080p.WOW Presents Plus.WEB-DL.H264.AAC 2.0.mkv",
+        "What a Wonderful World S01E07 2025 2160p WEB-DL DDP5.1 H265-Pure@HDSWEB [在人间 第07集 | 【去头尾广告纯享版】]",
+        "The.Lincoln.Lawyer.S03E02.Special.Circumstances.2160p.NF.WEB-DL.H.265-CHDWEB.mkv",
     ],
 )
 def test_content_variant_matcher_avoids_false_positives(title: str) -> None:
