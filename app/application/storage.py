@@ -245,12 +245,20 @@ class StorageSnapshot:
 
         :param storages: 当前存储配置快照；只复制 ID 和类型
         """
-        self._ids = {item.id: item.id for item in storages if item.id}
-        self._types = {item.id: item.type or item.id for item in storages if item.id}
+        ordinals: dict[Optional[str], int] = defaultdict(int)
+        resolved: list[tuple[str, Optional[str]]] = []
         for item in storages:
-            if item.type:
-                self._ids.setdefault(item.type, item.id or item.type)
-                self._types.setdefault(item.type, item.type)
+            ordinal = ordinals[item.type]
+            ordinals[item.type] += 1
+            instance_id = item.id or (_legacy_storage_id(item.type, ordinal) if item.type else None)
+            if instance_id:
+                resolved.append((instance_id, item.type))
+        self._ids = {instance_id: instance_id for instance_id, _ in resolved}
+        self._types = {instance_id: storage_type or instance_id for instance_id, storage_type in resolved}
+        for instance_id, storage_type in resolved:
+            if storage_type:
+                self._ids.setdefault(storage_type, instance_id)
+                self._types.setdefault(storage_type, storage_type)
 
     @classmethod
     def capture(

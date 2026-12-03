@@ -162,6 +162,28 @@ def test_durable_input_restores_storage_types_that_are_not_instance_ids(storage_
     assert restored.to_payload() == original.to_payload()
 
 
+@pytest.mark.parametrize("storage_type", ["115网盘Plus", "CloudDrive储存", "Alist V3"])
+def test_snapshot_without_explicit_id_assigns_valid_legacy_id_for_non_ascii_types(storage_type):
+    """
+    未显式携带 id 的插件存储即使类型包含非 ASCII 字符，也能生成并通过快照校验（#7721）。
+    """
+    storages = [StorageConf(id="local", type="local"), StorageConf(type=storage_type, name=storage_type)]
+    snapshot = StorageSnapshot(storages)
+    assert snapshot.has_remote_instances is True
+    resolved_id = snapshot.get_id(storage_type)
+    assert resolved_id != storage_type
+    assert resolved_id.startswith("storage-")
+
+    planning_input = TransferPlanningInput(
+        source_fileitem={"storage": "local", "path": "/movie.mkv"},
+        options={"_storage_identity": snapshot.to_payload()},
+    )
+    restored = TransferPlanningInput.from_payload(json.loads(json.dumps(planning_input.to_payload(), sort_keys=True)))
+    restored_snapshot = StorageSnapshot.from_payload(restored.options["_storage_identity"])
+    assert restored_snapshot.get_id(storage_type) == resolved_id
+    assert restored_snapshot.get_type(resolved_id) == storage_type
+
+
 def test_frozen_identity_rejects_path_like_instance_id():
     """
     类型别名可使用自由名称，但真实实例 ID 仍须符合稳定标识格式。
