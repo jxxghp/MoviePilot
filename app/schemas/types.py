@@ -378,6 +378,8 @@ class ChainEventType(Enum):
     MediaRecognize = "media.recognize"
     # 音乐媒体识别：原生识别未取得远端身份时，插件按已知要素匹配补充音乐媒体信息
     MusicMediaRecognize = "music.media.recognize"
+    # 音乐身份解析：无手选/下载身份时，插件可提供 MusicBrainz 发行身份，宿主据此做原生逐曲对位
+    MusicIdentityResolve = "music.identity.resolve"
     # 认证验证
     AuthVerification = "auth.verification"
     # 认证拦截

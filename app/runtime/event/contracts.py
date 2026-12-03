@@ -170,6 +170,7 @@ _PAYLOAD_MODELS: dict[EventType | ChainEventType, type[BaseModel]] = {
     ChainEventType.MusicNameRecognize: event_schemas.MusicNameRecognizeEventData,
     ChainEventType.MediaRecognize: event_schemas.MediaRecognizeEventData,
     ChainEventType.MusicMediaRecognize: event_schemas.MusicMediaRecognizeEventData,
+    ChainEventType.MusicIdentityResolve: event_schemas.MusicIdentityResolveEventData,
     ChainEventType.WorkflowExecution: ActionContext,
 }
 

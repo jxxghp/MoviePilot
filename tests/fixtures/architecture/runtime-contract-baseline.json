@@ -1695,7 +1695,7 @@
     ],
     "dynamic_consumer_count": 1,
     "dynamic_producer_count": 2,
-    "event_count": 54,
+    "event_count": 55,
     "event_index": {
       "ChainEventType.AgentLLMProvider": {
         "consumer_fingerprints": [],
@@ -1743,6 +1743,12 @@
         "producer_fingerprints": [
           "02f231d367d5180f571b06012999ed3a50a9bc901abfd4cee03811754f7df337",
           "48411964b2c0671000333195cbbe60897beceaba98a1c890fee6ed6434fd29f0"
+        ]
+      },
+      "ChainEventType.MusicIdentityResolve": {
+        "consumer_fingerprints": [],
+        "producer_fingerprints": [
+          "de5cd81b0a2f9a1aba3dd02af29a0f038b84886c3342be53c1bb12a55a3e3fb3"
         ]
       },
       "ChainEventType.MusicMediaRecognize": {
@@ -2071,11 +2077,11 @@
         ]
       }
     },
-    "fact_count": 97,
+    "fact_count": 98,
     "invalid_consumer_count": 0,
     "invalid_producer_count": 0,
-    "producer_call_count": 77,
-    "producer_event_reference_count": 77,
+    "producer_call_count": 78,
+    "producer_event_reference_count": 78,
     "producers": [
       {
         "caller": "app.agent.orchestrator",
@@ -2584,6 +2590,18 @@
         "receiver_kind": "canonical_singleton"
       },
       {
+        "caller": "app.chain.transfer.music",
+        "dynamic": false,
+        "events": [
+          "ChainEventType.MusicIdentityResolve"
+        ],
+        "fingerprint": "de5cd81b0a2f9a1aba3dd02af29a0f038b84886c3342be53c1bb12a55a3e3fb3",
+        "invalid": false,
+        "method": "send_event",
+        "qualname": "_resolve_plugin_music_identity",
+        "receiver_kind": "canonical_singleton"
+      },
+      {
         "caller": "app.chain.transfer.plan",
         "dynamic": false,
         "events": [
@@ -3001,7 +3019,7 @@
       }
     ],
     "static_consumer_count": 19,
-    "static_producer_call_count": 75
+    "static_producer_call_count": 76
   },
   "event_specs": {
     "ChainEventType.AgentLLMProvider": {
@@ -3111,6 +3129,21 @@
       "ordering": "priority_serial",
       "output_contract": null,
       "payload_contract": "MediaRecognizeConvertEventData",
+      "payload_mode": "runtime",
+      "schema_version": 1,
+      "sensitive_fields": [],
+      "validation_mode": "diagnostic",
+      "visibility": "plugin_public"
+    },
+    "ChainEventType.MusicIdentityResolve": {
+      "delivery": "ephemeral",
+      "error_behavior": "stop_chain",
+      "input_contract": "MusicIdentityResolveEventData",
+      "legacy_reason": null,
+      "mode": "chain",
+      "ordering": "priority_serial",
+      "output_contract": null,
+      "payload_contract": "MusicIdentityResolveEventData",
       "payload_mode": "runtime",
       "schema_version": 1,
       "sensitive_fields": [],
@@ -11259,6 +11292,11 @@
         "kind": "import",
         "name": "MetadataScrapeContractData",
         "target": "app.schemas.event.MetadataScrapeContractData"
+      },
+      {
+        "kind": "import",
+        "name": "MusicIdentityResolveEventData",
+        "target": "app.schemas.event.MusicIdentityResolveEventData"
       },
       {
         "kind": "import",

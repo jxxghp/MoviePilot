@@ -950,8 +950,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10868,
-  "edge_sha256": "6330a5c95fd60d1e656705772c1fcef28bb0f237da73f016dc87663b6fc95442",
+  "edge_count": 10871,
+  "edge_sha256": "d95f2c7802fb33f5fcfa219637097161844d7ad681ab300ffe21f606c7cdaf10",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -6557,6 +6557,7 @@
     "app.chain.transfer.music -> app.application.history",
     "app.chain.transfer.music -> app.application.history.retry",
     "app.chain.transfer.music -> app.application.music",
+    "app.chain.transfer.music -> app.application.music.artistnames",
     "app.chain.transfer.music -> app.application.music.observation",
     "app.chain.transfer.music -> app.application.transfer",
     "app.chain.transfer.music -> app.application.transfer.workflow",
@@ -6569,8 +6570,10 @@
     "app.chain.transfer.music -> app.domain.meta.metamusic",
     "app.chain.transfer.music -> app.domain.music",
     "app.chain.transfer.music -> app.runtime",
+    "app.chain.transfer.music -> app.runtime.events",
     "app.chain.transfer.music -> app.runtime.log",
     "app.chain.transfer.music -> app.schemas",
+    "app.chain.transfer.music -> app.schemas.event",
     "app.chain.transfer.music -> app.schemas.file",
     "app.chain.transfer.music -> app.schemas.types",
     "app.chain.transfer.plan -> app.application",
