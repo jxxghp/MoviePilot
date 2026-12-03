@@ -107,6 +107,20 @@ def test_content_variant_lru_cache_hits_and_clears() -> None:
     assert variant_module._match_variant_cached.cache_info().currsize == 0  # noqa: SLF001
 
 
+def test_content_variant_multi_rule_prefilter_bundle() -> None:
+    """
+    多条标准库自定义规则应合并生成预检正则，未命中时直接短路，命中时按顺序返回。
+    """
+    variant_module.clear_content_variant_cache()
+    rules = tuple(f"栏目{idx} => Var{idx}" for idx in range(10))
+    bundle = variant_module._compile_custom_rules_cached(rules)  # noqa: SLF001
+    assert bundle.prefilter is not None
+
+    matcher = ContentVariantMatcher()
+    assert matcher.match("Reacher.S04E05.2160p.WEB-DL-CHDWEB.mkv", rules=rules) == ""
+    assert matcher.match("综艺.栏目7.Show.S01E01.2026.mkv", rules=rules) == "Var7"
+
+
 def test_metainfo_rust_native_and_fallback_parity() -> None:
     """
     Rust 原生返回 content_variant 与旧版回退补全两种路径均能稳定写入 MetaBase、Snapshot 与模板变量。
