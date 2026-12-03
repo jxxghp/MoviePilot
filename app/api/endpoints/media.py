@@ -7,7 +7,7 @@ from typing import Annotated, Any, List, Optional, Union, cast
 from uuid import UUID
 
 from fastapi import Body, Depends, HTTPException, Query
-from pydantic import BeforeValidator
+from pydantic import BeforeValidator, ValidationError
 
 from app.adapters.web.security.access import verify_apitoken, verify_token
 from app.api.context import get_classification_runtime
@@ -26,7 +26,7 @@ from app.api.response import (
 )
 from app.application.classification.runtime import ClassificationRuntime
 from app.application.configuration import get_api_runtime_config_snapshot
-from app.application.mediaserver import MediaServerQueryService
+from app.application.mediaserver import MediaServerItemRef, MediaServerQueryService
 from app.application.module import get_module_manager
 from app.application.server.lookup import (
     MediaMappingLookupBusy,
@@ -138,6 +138,48 @@ async def media_status(
     return [await _query_media_status(item, library, subscriptions, current_user) for item in items]
 
 
+async def _find_mapped_library_item(
+    item: MediaStatusQuery,
+    library: MediaServerQueryService,
+    season: Optional[int],
+) -> Optional[MediaServerItemRef]:
+    """
+    原来源未入库时，用已有 TMDB 关系再次查询本地媒体库，不执行名称匹配或读取媒体详情。
+
+    目标类型与季号以映射为准；目标季未知时保留请求季约束，第零季也是有效季号。
+    来源标题和年份不属于 TMDB 身份，不能带入回退查询。
+
+    :param item: 未命中的卡片身份及影视类型
+    :param library: 只访问本地缓存的媒体库查询服务
+    :param season: 请求显式指定或从标题解析的来源季号
+    :return: 映射目标在本地缓存中的条目；无有效关系或目标未入库时为 None
+    """
+    if (item.media_source is None or item.media_source == MediaSource.TMDB or not item.media_id
+            or item.mtype not in (MediaType.MOVIE, MediaType.TV)):
+        return None
+    port = get_media_mapping_port()
+    if port is None:
+        return None
+    try:
+        query = MediaMappingQuery(
+            media_source=item.media_source, media_id=item.media_id,
+            type="movie" if item.mtype == MediaType.MOVIE else "tv",
+            season=season if item.mtype == MediaType.TV else None,
+        )
+    except ValidationError:
+        # 卡片身份协议更宽，不能因共享关系不支持其 ID 或季号而使整个批次失败。
+        return None
+    mapping = await port.async_query(query)
+    if mapping is None:
+        return None
+    target_type = MediaType.MOVIE if mapping.tmdb_type == "movie" else MediaType.TV
+    target_season = mapping.tmdb_season if mapping.tmdb_season is not None else season
+    return await library.find_item(
+        media_source=MediaSource.TMDB, media_id=str(mapping.tmdb_id), mtype=target_type.value,
+        season=target_season if target_type == MediaType.TV else None,
+    )
+
+
 async def _query_media_status(
     item: MediaStatusQuery,
     library: MediaServerQueryService,
@@ -145,7 +187,7 @@ async def _query_media_status(
     current_user: ApiPrincipal,
 ) -> MediaStatusResult:
     """
-    保持既有标题、年份、季号回退与 owner 限制，并投影单张卡片需要的轻量字段。
+    入库未命中时复用已有 TMDB 关系，保留标题、年份回退与订阅 owner 限制。
 
     :param item: 单个媒体的稳定身份与回退元数据
     :param library: 只访问本地数据库的媒体库查询服务
@@ -162,6 +204,8 @@ async def _query_media_status(
             title=title, year=item.year, mtype=item.mtype.value if item.mtype else None,
             media_source=item.media_source, media_id=item.media_id, season=season,
         )
+        if media_item is None:
+            media_item = await _find_mapped_library_item(item, library, season)
     candidates = []
     if item.media_source and item.media_id:
         candidates = await subscriptions.list_by_media_identity(item.media_source, item.media_id, item.music_type)
