@@ -206,3 +206,49 @@ def test_recognize_media_caches_confirmed_empty_name_search_and_skips_network_er
     assert asyncio.run(module.async_recognize_media(meta=meta_async)) is None
     assert fake_async_tmdb.async_match.call_count + fake_async_tmdb.async_match_multi.call_count == async_calls
     module.cache.clear()
+
+
+def test_negative_cache_entries_do_not_dirty_or_trigger_disk_save():
+    """
+    新增负识别缓存条目（id=0）只驻留内存/Redis，不应污染 _expires_at 或触发全量 pickle 落盘；
+    覆盖已有正缓存条目时仍应标脏并在落盘时剔除旧正缓存。
+    """
+    from app.domain.meta.metavideo import MetaVideo
+    from app.modules.themoviedb.cache import TmdbCache
+    from app.schemas.types import MediaType
+
+    cache = TmdbCache()
+    cache.clear()
+
+    positive_meta = MetaVideo("Valid.Show.2026.S01E01.1080p.mkv", isfile=True)
+    positive_meta.type = MediaType.TV
+    cache.update(
+        positive_meta,
+        {
+            "id": 999001,
+            "media_type": MediaType.TV,
+            "name": "Valid Show",
+            "first_air_date": "2026-01-01",
+            "poster_path": "/p.jpg",
+            "backdrop_path": "/b.jpg",
+        },
+    )
+    cache.save(force=True)
+    assert cache._dirty is False  # noqa: SLF001
+
+    # 新增负缓存条目：不应标脏、不应触发全量 pickle 落盘
+    negative_meta = MetaVideo("Pure.Noise.2026.1080p.mkv", isfile=True)
+    negative_meta.type = MediaType.MOVIE
+    cache.update(negative_meta, {})
+    assert cache.get(negative_meta) == {"id": 0}
+    assert cache._dirty is False  # noqa: SLF001
+    if cache._file_cache is not None:  # noqa: SLF001
+        with patch.object(cache._file_cache, "set", wraps=cache._file_cache.set) as spy_set:  # noqa: SLF001
+            cache.save()
+            assert spy_set.call_count == 0
+
+    # 用负缓存覆盖已有正缓存时，必须标脏以同步清理磁盘上的旧正缓存
+    cache.update(positive_meta, {})
+    assert cache._dirty is True  # noqa: SLF001
+    cache.clear()
+
