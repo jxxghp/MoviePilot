@@ -8,7 +8,7 @@ import re
 import shutil
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Union, cast
 
 from app.application.configuration import get_chain_runtime_config_snapshot
@@ -379,8 +379,12 @@ class DownloadSubtitleOwner(_DownloadOwnerBase):
 
         if not dir_info.download_path:
             return None, None, "下载目录路径为空"
+        # 远程下载器可以运行在 Windows，默认目录也不能按 NAS 的 POSIX 分隔符解释。
+        root_path = dir_info.download_path
+        if storage == 'local' and re.match(r"^[A-Za-z]:[\\/]", root_path):
+            root_path = PureWindowsPath(root_path).as_posix()
         download_dir = cls._append_download_classification(
-            root_path=Path(dir_info.download_path),
+            root_path=Path(root_path),
             dir_info=dir_info,
             media_info=media_info,
         )

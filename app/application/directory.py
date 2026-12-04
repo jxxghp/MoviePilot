@@ -932,13 +932,13 @@ def _normalize_safe_posix_path(raw_path: str) -> PurePosixPath:
 
 def _normalize_safe_windows_path(raw_path: str) -> PureWindowsPath:
     """
-    规范化已配置的 Windows 盘符路径；UNC 与反斜杠写法不参与下载目录 allowlist。
+    按 Windows 语义规范化盘符绝对路径，两种分隔符均参与已配置下载根的范围校验。
+
+    不依赖 MoviePilot 宿主操作系统；UNC、盘符相对路径和上级目录仍不允许。
     """
     if not raw_path:
         raise ValueError("保存路径不能为空")
-    if "\\" in raw_path:
-        raise ValueError("保存路径不能包含反斜杠")
-    if raw_path.startswith("//"):
+    if raw_path.startswith(("//", "\\\\")):
         raise ValueError("保存路径不能使用 UNC 路径")
     if not WINDOWS_DRIVE_PATTERN.match(raw_path):
         raise ValueError("保存路径必须是 Windows 绝对路径")

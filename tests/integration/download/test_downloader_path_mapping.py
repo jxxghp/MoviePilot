@@ -649,6 +649,27 @@ def test_downloader_keeps_windows_drive_prefix(value):
     assert _build_base([]).normalize_path(Path(value), "qb") == value
 
 
+@pytest.mark.parametrize("reference", ["local", "storage-account-a"])
+@pytest.mark.parametrize("download_root", ["F:/downloads/qb", "F:\\downloads\\qb\\"])
+def test_windows_downloader_mapping_round_trip(reference, download_root):
+    """
+    NAS 上向 Windows 下载器下发路径并反向还原时，兼容两种分隔符、大小写和完整路径段。
+    """
+    storage_root = "/incoming" if reference == "local" else f"{reference}:/incoming"
+    downloader = _build_base([(storage_root, download_root)])
+    assert downloader.normalize_path(Path(f"{storage_root}/Show/episode.mkv"), "qb") == (
+        "F:/downloads/qb/Show/episode.mkv"
+    )
+    for path in ("f:/Downloads/QB/Show/episode.mkv", r"F:\downloads\qb\Show\episode.mkv"):
+        assert downloader.normalize_return_path(Path(path), "qb") == f"{storage_root}/Show/episode.mkv"
+    assert downloader.normalize_return_path(Path("F:/downloads/qb2/movie.mkv"), "qb") == (
+        "F:/downloads/qb2/movie.mkv"
+    )
+    assert downloader.normalize_path(Path(f"{storage_root}/G:/movie.mkv"), "qb") == (
+        "F:/downloads/qb/G:/movie.mkv"
+    )
+
+
 def test_return_path_keeps_local_mapping_compatible():
     """
     旧 local 前缀映射仍返回普通本地路径。
