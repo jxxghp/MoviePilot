@@ -592,7 +592,8 @@ class _DownloaderBase(ServiceBase[TService, DownloaderConf]):
             suffix = path_value.relative_to(source_path)
         except ValueError:
             return None
-        return (target_path / suffix.as_posix()).as_posix()
+        # POSIX 后缀中的盘符样式片段不能让 Windows 拼接丢弃映射目标根目录。
+        return (PurePosixPath(target_path.as_posix()) / suffix.as_posix()).as_posix()
 
     @staticmethod
     def __strip_storage_prefix(path: str) -> str:

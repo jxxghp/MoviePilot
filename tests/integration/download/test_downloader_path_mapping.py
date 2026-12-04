@@ -665,6 +665,9 @@ def test_windows_downloader_mapping_round_trip(reference, download_root):
     assert downloader.normalize_return_path(Path("F:/downloads/qb2/movie.mkv"), "qb") == (
         "F:/downloads/qb2/movie.mkv"
     )
+    assert downloader.normalize_path(Path(f"{storage_root}/G:/movie.mkv"), "qb") == (
+        "F:/downloads/qb/G:/movie.mkv"
+    )
 
 
 def test_return_path_keeps_local_mapping_compatible():
