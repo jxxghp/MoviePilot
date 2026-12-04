@@ -536,6 +536,24 @@ class TransferHistory(Base):
             select(sub_query.c.date, func.count(sub_query.c.id)).group_by(sub_query.c.date)
         ).all())
 
+    @staticmethod
+    def _current_month_date_bounds(
+        now: Optional[time.struct_time] = None,
+    ) -> tuple[str, str]:
+        """
+        计算当月本地时间的半开日期区间 ``[month_start, next_month_start)``。
+
+        相比 ``date LIKE 'YYYY-MM-%'``，范围谓词可在 PostgreSQL 与 SQLite 上直接命中
+        ``date`` B-tree 索引，避免统计查询退化为整表顺序扫描。
+        """
+        current = now or time.localtime()
+        year, month = current.tm_year, current.tm_mon
+        if month == 12:
+            next_year, next_month = year + 1, 1
+        else:
+            next_year, next_month = year, month + 1
+        return f"{year:04d}-{month:02d}-01", f"{next_year:04d}-{next_month:02d}-01"
+
     @classmethod
     def monthly_media_statistics(cls, db: Session) -> tuple[int, int, int, int]:
         """
@@ -544,12 +562,27 @@ class TransferHistory(Base):
         电影和电视剧按媒体身份去重；剧集优先按历史记录中的集数字段计算，
         缺少集数时按单条成功整理记录计数；音乐按曲目身份去重，整专记录不能只按专辑 ID 合并。
         """
-        month_prefix = time.strftime("%Y-%m-", time.localtime())
-        histories = db.execute(select(cls).where(
-            cls.status.is_(True),
-            cls.date.like(f"{month_prefix}%"),
-            cls.type.in_([MediaType.MOVIE.value, MediaType.TV.value, MediaType.MUSIC.value]),
-        )).scalars().all()
+        month_start, next_month_start = cls._current_month_date_bounds()
+        histories = db.execute(
+            select(
+                cls.id,
+                cls.type,
+                cls.media_source,
+                cls.media_id,
+                cls.title,
+                cls.year,
+                cls.music_type,
+                cls.dest,
+                cls.src,
+                cls.episodes,
+                cls.files,
+            ).where(
+                cls.status.is_(True),
+                cls.date >= month_start,
+                cls.date < next_month_start,
+                cls.type.in_([MediaType.MOVIE.value, MediaType.TV.value, MediaType.MUSIC.value]),
+            )
+        ).all()
         movie_identities = set()
         tv_identities = set()
         episode_count = 0
@@ -576,7 +609,7 @@ class TransferHistory(Base):
         return len(movie_identities), len(tv_identities), episode_count, len(music_identities)
 
     @staticmethod
-    def _music_history_identity(history: "TransferHistory") -> tuple[str | int, ...]:
+    def _music_history_identity(history: Any) -> tuple[str | int, ...]:
         """
         构造曲目级历史身份，避免整专内全部曲目被同一专辑 ID 合并。
         """
@@ -591,7 +624,7 @@ class TransferHistory(Base):
         return source, music_type, path_identity or history.title or history.id
 
     @staticmethod
-    def _history_episode_count(history: "TransferHistory") -> int:
+    def _history_episode_count(history: Any) -> int:
         """
         从单条整理历史中估算成功入库的剧集数量。
         """
