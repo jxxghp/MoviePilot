@@ -950,8 +950,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10872,
-  "edge_sha256": "421ba830161e0e044d339a7acbe8e9e071483ed5fa9f8f36a128ffd713aeeedf",
+  "edge_count": 10873,
+  "edge_sha256": "85fe36bdab03d486b11cb799b1b526affa883991a75d1e67199c88171d66ab20",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -8350,6 +8350,7 @@
     "app.modules.filemanager.transhandler -> app.application.directory",
     "app.modules.filemanager.transhandler -> app.application.messaging",
     "app.modules.filemanager.transhandler -> app.application.messaging.message",
+    "app.modules.filemanager.transhandler -> app.application.storage",
     "app.modules.filemanager.transhandler -> app.application.transfer",
     "app.modules.filemanager.transhandler -> app.application.transfer.execution",
     "app.modules.filemanager.transhandler -> app.application.transfer.workflow",
