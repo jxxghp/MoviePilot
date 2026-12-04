@@ -109,7 +109,7 @@ class DatabaseCleanupRepository:
         records = db.execute(
             select(SubscribeHistory.id, SubscribeHistory.activity_key)
             .where(SubscribeHistory.date < cutoff)
-            .order_by(SubscribeHistory.id)
+            .order_by(SubscribeHistory.date.asc(), SubscribeHistory.id.asc())
             .limit(limit)
         ).all()
         if not records:
@@ -148,7 +148,7 @@ class DatabaseCleanupRepository:
         ids = list(db.execute(
             select(AgentChat.id).where(
                 AgentChat.updated_at < cutoff, ~task_reference, ~invocation_reference,
-            ).order_by(AgentChat.id).limit(limit)
+            ).order_by(AgentChat.updated_at.asc(), AgentChat.id.asc()).limit(limit)
         ).scalars())
         if not ids:
             return 0

@@ -7,7 +7,7 @@
 import time
 from typing import Any, List, Optional, Self
 
-from sqlalchemy import JSON, ColumnElement, Index, Integer, String, delete, func, select, update
+from sqlalchemy import JSON, ColumnElement, Index, Integer, String, delete, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute, Mapped, Session, mapped_column
 
@@ -103,6 +103,7 @@ class DownloadHistory(Base):
             select(DownloadHistory)
             .where(DownloadHistory.download_hash == download_hash)
             .order_by(DownloadHistory.date.desc(), DownloadHistory.id.desc())
+            .limit(1)
         ).scalars().first()
         return history
 
@@ -358,7 +359,7 @@ class DownloadHistory(Base):
         ids = db.execute(
             select(cls.id)
             .where(cls.date < before_time)
-            .order_by(cls.id.asc())
+            .order_by(cls.date.asc(), cls.id.asc())
             .limit(limit)
         ).scalars().all()
         if not ids:
@@ -410,9 +411,10 @@ class DownloadFiles(Base):
         """
         按完整路径返回最新记录，或在 all_files 为真时返回全部记录。
         """
-        result = db.execute(
-            select(cls).where(cls.fullpath == fullpath).order_by(cls.id.desc())
-        ).scalars()
+        statement = select(cls).where(cls.fullpath == fullpath).order_by(cls.id.desc())
+        if not all_files:
+            statement = statement.limit(1)
+        result = db.execute(statement).scalars()
         files: list[Self] | Self | None = list(result.all()) if all_files else result.first()
         return files
 
@@ -444,13 +446,14 @@ class DownloadFiles(Base):
         downloadfiles 没有时间字段，无法安全地按时间直接裁剪，
         因此只清理明确失去父记录的孤儿数据。
         """
+        parent_exists = exists(
+            select(DownloadHistory.id).where(
+                DownloadHistory.download_hash == cls.download_hash
+            )
+        )
         ids = db.execute(
             select(cls.id)
-            .outerjoin(
-                DownloadHistory,
-                DownloadHistory.download_hash == cls.download_hash,
-            )
-            .where(DownloadHistory.id.is_(None))
+            .where(~parent_exists)
             .order_by(cls.id.asc())
             .limit(limit)
         ).scalars().all()

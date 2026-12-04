@@ -265,7 +265,7 @@ class TransferHistory(Base):
         在调用方 Session 中按下载哈希查询最新记录。
         """
         history: Optional[Self] = db.execute(
-            select(cls).where(cls.download_hash == download_hash)
+            select(cls).where(cls.download_hash == download_hash).limit(1)
         ).scalars().first()
         return history
 
@@ -285,7 +285,9 @@ class TransferHistory(Base):
         statement = select(cls).where(cls.src == src)
         if storage:
             statement = statement.where(cls.src_storage == storage)
-        history: Optional[TransferHistory] = db.execute(statement.order_by(cls.id.desc())).scalars().first()
+        history: Optional[TransferHistory] = db.execute(
+            statement.order_by(cls.id.desc()).limit(1)
+        ).scalars().first()
         return history
 
     @classmethod
@@ -408,7 +410,9 @@ class TransferHistory(Base):
         statement = select(cls).where(cls.src == src, cls.status.is_(True))
         if storage:
             statement = statement.where(cls.src_storage == storage)
-        history: Optional[TransferHistory] = db.execute(statement.order_by(cls.id.desc())).scalars().first()
+        history: Optional[TransferHistory] = db.execute(
+            statement.order_by(cls.id.desc()).limit(1)
+        ).scalars().first()
         return history
 
     @classmethod
@@ -427,7 +431,9 @@ class TransferHistory(Base):
         statement = select(cls).where(cls.dest == dest)
         if storage:
             statement = statement.where(cls.dest_storage == storage)
-        history: Optional[TransferHistory] = db.execute(statement.order_by(cls.id.desc())).scalars().first()
+        history: Optional[TransferHistory] = db.execute(
+            statement.order_by(cls.id.desc()).limit(1)
+        ).scalars().first()
         return history
 
     @classmethod
@@ -785,11 +791,15 @@ class TransferHistory(Base):
         """
         按规范媒体身份和类型查询整理记录。
         """
-        history: Optional[Self] = db.execute(select(cls).where(
-            cls.media_source == str(media_source),
-            cls.media_id == str(media_id),
-            cls.type == mtype,
-        )).scalars().first()
+        history: Optional[Self] = db.execute(
+            select(cls)
+            .where(
+                cls.media_source == str(media_source),
+                cls.media_id == str(media_id),
+                cls.type == mtype,
+            )
+            .limit(1)
+        ).scalars().first()
         return history
 
     @classmethod
@@ -915,7 +925,7 @@ class TransferHistory(Base):
                 cls.date < before_time,
                 cls.transfer_task_id.is_(None),
             )
-            .order_by(cls.id.asc())
+            .order_by(cls.date.asc(), cls.id.asc())
             .limit(limit)
         ).scalars().all()
         if not ids:
