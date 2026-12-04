@@ -158,6 +158,26 @@ def test_memory_discard_command_accepts_multiple_ids_and_all(tmp_path):
     asyncio.run(scenario())
 
 
+def test_learning_prompt_explains_stale_and_batch_discard(tmp_path):
+    """
+    只有存在待处理提案时，学习提示才介绍过期标记和批量丢弃命令。
+    """
+    from app.agent.learning.memory import MemoryStore
+    from app.agent.learning.schema import MemoryInput
+
+    owner = session(tmp_path)
+    owner.tools.memory.manage(MemoryInput(action='add', content='原始事实'))
+    MemoryStore(owner.memory_root, background=True).manage(
+        MemoryInput(action='remove', old_text='原始事实'))
+    middleware = LearningMiddleware(owner)
+
+    asyncio.run(middleware.abefore_agent({}, None))
+
+    assert 'stale proposals' in middleware.prompt
+    assert '/memory discard all' in middleware.prompt
+    assert 'never approve for the user' in middleware.prompt
+
+
 def test_review_compaction_uses_its_own_command_state(tmp_path, monkeypatch):
     """
     复盘压缩返回的消息状态替换隔离循环，不修改捕获的父对话快照。
