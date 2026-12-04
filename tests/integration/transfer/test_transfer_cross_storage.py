@@ -8,14 +8,31 @@ from unittest.mock import Mock
 
 import pytest
 
-from app.application.transfer.execution import TransferExecutionState, TransferOperationObservationState
+from app.application.storage import StorageHelper
+from app.application.transfer.execution import (
+    TransferExecutionConflictError,
+    TransferExecutionState,
+    TransferOperationObservationState,
+)
 from app.application.transfer.workflow import TransferPlanCheckpoint, TransferPlanItem, TransferPlanningInput
 from app.modules.filemanager.storages.local import LocalStorage
 from app.modules.filemanager.transhandler import TransHandler
 from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem
+from app.schemas.system import StorageConf
 from tests.support.transfer.overwrite import _durable_runner
 from tests.support.transfer.overwrite import repository_factory as repository_factory
+
+
+@pytest.fixture
+def u115_instances(monkeypatch):
+    """
+    提供两个同类型账号，由真实身份解析器限定旧类型别名只能指向首实例。
+
+    :param monkeypatch: 隔离存储配置读取，不访问真实账号或数据库配置
+    """
+    storages = [StorageConf(id="cloud-primary", type="u115"), StorageConf(id="cloud-secondary", type="u115")]
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: storages))
 
 
 @pytest.fixture
@@ -103,15 +120,21 @@ def remote_pair(tmp_path, monkeypatch):
     return source, target_path, source_oper, target_oper, state, staging, protected
 
 
-def _checkpoint(source, target, transfer_type):
+def _checkpoint(source, target, transfer_type, *, target_storage="nas-backup"):
     """
-    生成可由真实 SQLite 步骤账本校验的跨账号叶操作检查点。
+    生成可由真实 SQLite 步骤账本校验的跨存储叶操作检查点。
+
+    :param source: 冻结源文件项，不重写其存储引用
+    :param target: 最终目标文件路径
+    :param transfer_type: 本次整理采用的复制或移动方式
+    :param target_storage: 目标账号的精确 ID 或旧类型引用
+    :return: 可供同步执行与持久恢复共用的叶操作计划
     """
     payload = source.model_dump(mode="json")
     return TransferPlanCheckpoint(planning_input=TransferPlanningInput(source_fileitem=payload),
-        target_storage="nas-backup", root_target_path=target.parent.as_posix(), final_target_path=target.as_posix(),
+        target_storage=target_storage, root_target_path=target.parent.as_posix(), final_target_path=target.as_posix(),
         resolved_transfer_type=transfer_type,
-        items=(TransferPlanItem(sequence=0, source_fileitem=payload, target_storage="nas-backup",
+        items=(TransferPlanItem(sequence=0, source_fileitem=payload, target_storage=target_storage,
                                 target_path=target.as_posix(), action="transfer"),))
 
 
@@ -203,21 +226,75 @@ def test_u115_instance_copy_observation_keeps_intermediate_result_unknown():
     assert observation.state == TransferOperationObservationState.UNKNOWN
 
 
-def test_local_move_to_u115_instance_restores_old_rounded_receipt_before_strict_delete(tmp_path):
+@pytest.mark.usefixtures("u115_instances")
+@pytest.mark.parametrize(("expected_storage", "current_storage", "current_path", "conflict"), [
+    ("u115", "cloud-primary", "/same.mkv", False),
+    ("cloud-primary", "u115", "/same.mkv", False),
+    ("cloud-secondary", "cloud-secondary", "/same.mkv", False),
+    ("plugin-drive", "plugin-drive", "/same.mkv", False),
+    ("u115", "cloud-primary", None, False),
+    ("cloud-primary", "cloud-secondary", "/same.mkv", True),
+    ("u115", "cloud-secondary", "/same.mkv", True),
+    ("cloud-secondary", "u115", "/same.mkv", True),
+    ("u115", "unknown-drive", "/same.mkv", True),
+    ("u115", "cloud-primary", "/other.mkv", True),
+    ("cloud-primary", "u115", "/other.mkv", True),
+])
+def test_cleanup_storage_identity_resolves_only_matching_account_aliases(
+    expected_storage, current_storage, current_path, conflict,
+):
+    """
+    别名与首实例双向等价，但相同路径及文件 ID 不能掩盖换账号或换路径。
+
+    空查询仍由原有存在性规则处理；未登记的旧插件同名引用继续兼容。
+
+    :param expected_storage: 冻结回执中的存储引用
+    :param current_storage: 严格查询返回的存储引用
+    :param current_path: 严格查询返回的路径；None 表示查询已确认文件不存在
+    :param conflict: 是否必须按身份冲突拒绝清理
+    """
+    expected = FileItem(storage=expected_storage, path="/same.mkv", type="file", size=1025, fileid="same-id")
+    current = expected.model_copy(update={"storage": current_storage, "path": current_path}) if current_path else None
+    if conflict:
+        with pytest.raises(TransferExecutionConflictError, match="存储身份已变化"):
+            TransHandler._TransHandler__assert_storage_identity(expected, current)
+    else:
+        TransHandler._TransHandler__assert_storage_identity(expected, current)
+
+
+@pytest.mark.usefixtures("u115_instances")
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize(("target_storage", "receipt_storage", "queried_storage"), [
+    ("cloud-secondary", "cloud-secondary", "cloud-secondary"),
+    ("cloud-primary", "u115", "cloud-primary"),
+    ("cloud-primary", "cloud-primary", "u115"),
+])
+def test_local_move_to_u115_instance_restores_old_rounded_receipt_before_strict_delete(
+    tmp_path, repository_factory, durable, target_storage, receipt_storage, queried_storage,
+):
     """
     新 115 实例继续恢复旧秒传回执的舍入大小，严格核验真实目标后才删除本地源。
+
+    兼容首实例别名与精确 ID；重建持久执行器后复用原回执，不重复上传或删源。
+
+    :param tmp_path: 保存独立源文件的临时目录
+    :param repository_factory: 为冻结计划创建独立 SQLite 步骤账本
+    :param durable: 是否使用持久步骤并在成功后重建执行器
+    :param target_storage: 冻结计划选择的目标实例
+    :param receipt_storage: 上传回执保留的原存储引用
+    :param queried_storage: 删除源文件前严格查询返回的存储引用
     """
     path = tmp_path / "source.mkv"
     path.write_bytes(b"x" * 1025)
     local = object.__new__(LocalStorage)
     source = local.get_item_strict(path)
     destination = Path("/library/renamed.mkv")
-    target = FileItem(storage="cloud-secondary", path=destination.as_posix(), type="file",
+    target = FileItem(storage=queried_storage, path=destination.as_posix(), type="file",
                       size=1025, fileid="uploaded-file")
-    receipt = target.model_copy(update={"size": 1024})
+    receipt = target.model_copy(update={"storage": receipt_storage, "size": 1024})
     state = []
     remote = SimpleNamespace(schema="u115",
-        get_folder=lambda folder: FileItem(storage="cloud-secondary", path=folder.as_posix(), type="dir"),
+        get_folder=lambda folder: FileItem(storage=target_storage, path=folder.as_posix(), type="dir"),
         upload=lambda *_args: state.append("uploaded") or receipt,
         get_item_strict=lambda _path: target if state else None)
 
@@ -231,9 +308,15 @@ def test_local_move_to_u115_instance_restores_old_rounded_receipt_before_strict_
         return True
 
     source_oper = SimpleNamespace(get_item_strict=local.get_item_strict, delete=delete)
-    item, error = TransHandler._TransHandler__execute_transfer_with_steps(step_runner=None,
-        source_fileitem=source.model_dump(mode="json"), target_storage="cloud-secondary", source_oper=source_oper,
-        target_oper=remote, target_file=destination, transfer_type="move")
-    assert item.storage == "cloud-secondary" and item.size == 1025 and error == ""
-    assert receipt.size == 1024
+    checkpoint = _checkpoint(source, destination, "move", target_storage=target_storage)
+    frozen_checkpoint = checkpoint.to_payload()
+    repository = repository_factory(checkpoint) if durable else None
+    for _ in range(2 if durable else 1):
+        item, error = TransHandler._TransHandler__execute_transfer_with_steps(
+            step_runner=_durable_runner(repository, checkpoint) if durable else None,
+            source_fileitem=source.model_dump(mode="json"), target_storage=target_storage, source_oper=source_oper,
+            target_oper=remote, target_file=destination, transfer_type="move")
+        assert item.storage == receipt_storage and item.size == 1025 and error == ""
+    assert receipt.storage == receipt_storage and receipt.size == 1024
+    assert checkpoint.to_payload() == frozen_checkpoint
     assert not path.exists() and state == ["uploaded", "deleted"]

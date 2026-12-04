@@ -21,6 +21,7 @@ from app.application.classification.reference import (
 )
 from app.application.directory import DirectoryHelper, build_media_library_path
 from app.application.messaging.message import TemplateHelper
+from app.application.storage import StorageHelper
 from app.application.transfer.execution import (
     TransferExecutionConflictError,
     TransferOperationObservation,
@@ -856,13 +857,18 @@ class TransHandler:
     @staticmethod
     def __assert_storage_identity(expected: FileItem, current: Optional[FileItem]) -> None:
         """
-        核对同一路径账号查询，空结果交由原有存在性规则处理。
+        核对查询结果的存储实例与路径，空结果交由原有存在性规则处理。
+
+        旧类型别名只匹配其绑定的首实例，不放宽跨账号或路径变化的清理保护。
 
         :param expected: 已冻结的同账号、同路径文件项
         :param current: 本次严格查询结果
         :raises TransferExecutionConflictError: 适配器回传了其它账号或路径
         """
-        if current is not None and (current.storage != expected.storage or current.path != expected.path):
+        if current is not None and (
+            current.path != expected.path
+            or not StorageHelper().is_same_storage(current.storage, expected.storage)
+        ):
             raise TransferExecutionConflictError(f"文件 {expected.path} 的存储身份已变化，禁止清理")
 
     @staticmethod
