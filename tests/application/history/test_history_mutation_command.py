@@ -54,7 +54,9 @@ def _history():
         src_storage="local",
         download_hash="abc",
         src_fileitem={"path": "/downloads/demo.mkv"},
+        dest="/media/demo.mkv",
         dest_fileitem={"path": "/media/demo.mkv"},
+        status=True,
         cleanup_status=None,
         transfer_task_id=None,
         transfer_settlement_revision=None,
@@ -341,6 +343,60 @@ def test_transfer_destination_delete_failure_keeps_history_and_reports_step():
     assert result.destination.status == "failed"
     assert result.history == "retained"
     assert result.source.status == "not_requested"
+    dependencies["repository"].stage_delete.assert_not_called()
+    dependencies["unit_of_work"].commit.assert_not_called()
+
+
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize("delete_source", [False, True])
+def test_failed_history_without_destination_can_be_deleted(durable, delete_source):
+    """
+    识别失败未生成目标时，勾选目标清理仍可删除历史，并保留源文件删除的显式选择。
+    """
+    history = _history()
+    history.status = False
+    history.dest = history.dest_fileitem = None
+    if durable:
+        history.transfer_task_id = "failed-task"
+        history.transfer_settlement_revision = 1
+    command, dependencies = _transfer_command(history=history)
+    dependencies["transfer_execution_repository"].discard_failed.return_value = TransferFailureDiscardResult(
+        discarded=True, state=TransferExecutionState.FAILED, message="已放弃这条失败的整理任务",
+    )
+
+    result = command.delete(7, delete_source=delete_source, delete_destination=True)
+
+    assert result.success is True
+    assert result.history == "deleted"
+    assert result.destination.status == "already_missing"
+    assert result.source.status == ("deleted" if delete_source else "not_requested")
+    assert dependencies["delete_media_file"].call_count == int(delete_source)
+    dependencies["repository"].stage_delete.assert_called_once_with(7)
+    dependencies["unit_of_work"].commit.assert_called_once_with()
+    dependencies["clear_failures"].assert_called_once_with(history.src, history.src_storage)
+    assert dependencies["transfer_execution_repository"].discard_failed.call_count == int(durable)
+    assert dependencies["publish_download_file_deleted"].call_count == int(delete_source)
+
+
+@pytest.mark.parametrize("status,dest,payload", [
+    (True, None, None),
+    (False, "/media/demo.mkv", None),
+    (False, None, "invalid"),
+])
+def test_destination_cleanup_keeps_history_when_target_evidence_is_incomplete(status, dest, payload):
+    """
+    成功记录或残缺目标证据不能被当成未生成目标，校验失败时继续保留历史。
+    """
+    history = _history()
+    history.status, history.dest, history.dest_fileitem = status, dest, payload
+    command, dependencies = _transfer_command(history=history)
+
+    result = command.delete(7, delete_destination=True)
+
+    assert result.success is False
+    assert result.destination.status == "failed"
+    assert result.history == "retained"
+    dependencies["delete_media_file"].assert_not_called()
     dependencies["repository"].stage_delete.assert_not_called()
     dependencies["unit_of_work"].commit.assert_not_called()
 

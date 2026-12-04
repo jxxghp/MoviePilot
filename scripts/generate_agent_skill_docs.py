@@ -18,7 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 # 与对应 SKILL.md 同步维护，重新生成不能回退用户同步所需的版本。
-MOVIEPILOT_API_SKILL_VERSION = "81"
+MOVIEPILOT_API_SKILL_VERSION = "82"
 DATABASE_OPERATION_SKILL_VERSION = "21"
 
 
@@ -333,6 +333,10 @@ _MEDIA_TYPE_FIELD_VALUES: dict[tuple[str, str, str], str] = {
 # OpenAPI 无法表达的操作级 Agent 指引，在生成时追加到操作参数组之后，
 # 保证运行中的 Skill 包含这些指引，无需手动修改生成的 api/*.md。
 _OPERATION_NOTES: dict[str, list[str]] = {
+    "transfer.history.delete": [
+        "- 失败历史的目标路径与目标快照均为空时，勾选目标删除会返回 `already_missing` 并继续删除记录；"
+        "源文件仅在 `deletesrc=true` 时处理。持久失败任务仍须通过终态和结算版本校验，独立结算回执保留。",
+    ],
     "transfer.history.replan": [
         "- `path_params.history_id` 使用本次失败历史 ID，`body.task_id` 和 `body.settlement_revision` "
         "原样保留接管上下文中的任务与结算版本。",
