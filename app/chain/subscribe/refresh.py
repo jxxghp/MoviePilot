@@ -13,6 +13,7 @@ from app.application.mediaserver import MediaServerQueryError
 from app.application.subscription import priority as _priority
 from app.application.subscription.activity import activity_time, subscription_activity_scope
 from app.application.subscription.contract import (
+    SubscriptionCompletionConflictError,
     SubscriptionSnapshot,
     build_subscribe_meta,
     resolve_subscribe_media_type,
@@ -200,6 +201,8 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
         """
         定时检查订阅，更新订阅信息
 
+        完成快照失效时只跳过当前订阅，其他执行异常继续向上传播。
+
         :param progress_callback: 定时服务进度更新回调
         :param reconcile_completion: 是否复用本次新鲜媒体事实执行独立完成对账
         :param mtype: 可选媒体类型，省略时检查所有类型
@@ -233,12 +236,18 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
                             "current": subscribe.id,
                         },
                     )
-                updated_subscribe = self._check_subscription(
-                    subscribe,
-                    fresh_fact_lease,
-                    reconcile_completion=reconcile_completion,
-                    media_chain_factory=MediaChain,
-                )
+                try:
+                    updated_subscribe = self._check_subscription(
+                        subscribe,
+                        fresh_fact_lease,
+                        reconcile_completion=reconcile_completion,
+                        media_chain_factory=MediaChain,
+                    )
+                except SubscriptionCompletionConflictError as err:
+                    logger.warning(
+                        f"跳过失效订阅的元数据更新：id={subscribe.id}，标题={subscribe.name}，原因：{err}"
+                    )
+                    continue
                 if updated_subscribe is None:
                     continue
                 logger.info(f"{updated_subscribe.name} 订阅元数据更新完成")

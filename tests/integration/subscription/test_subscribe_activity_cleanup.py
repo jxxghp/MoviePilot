@@ -20,12 +20,24 @@ import app.db.base as db_base
 from app.application.maintenance import CleanupPolicy, DataCleanupService
 from app.application.subscription.activity import SubscriptionActivity
 from app.application.subscription.complete import CompleteSubscriptionCommand
-from app.application.subscription.contract import SubscriptionIdentity, SubscriptionPatch
+from app.application.subscription.contract import (
+    SubscriptionCompletionConflictError,
+    SubscriptionIdentity,
+    SubscriptionPatch,
+    SubscriptionSnapshot,
+)
 from app.application.subscription.mutation import SubscriptionActor, SubscriptionMutationService
-from app.db.adapters.subscription import SessionSubscriptionHistoryRepository, SessionSubscriptionRepository
+from app.chain.subscribe.refresh import SubscribeRefreshOwner
+from app.db.adapters.outbox import SqlAlchemyOutboxStager
+from app.db.adapters.subscription import (
+    SessionSubscriptionHistoryRepository,
+    SessionSubscriptionRepository,
+    TransactionalSubscriptionRepository,
+)
 from app.db.adapters.subscriptionactivity import TransactionalSubscriptionActivityRepository
 from app.db.base import Base
 from app.db.maintenance import DatabaseCleanupRepository
+from app.db.models.outbox import OutboxMessage
 from app.db.models.subscribe import Subscribe
 from app.db.models.subscribeactivity import SubscribeActivity as ActivityRow
 from app.db.models.subscribehistory import SubscribeHistory
@@ -358,7 +370,7 @@ def test_completion_rejects_snapshot_after_subscription_deletion(store) -> None:
             dispatch_store=None,
             publish=lambda _payload: None,
         )
-        with pytest.raises(RuntimeError, match="订阅已不存在"):
+        with pytest.raises(SubscriptionCompletionConflictError, match=f"id={subscribe.id}"):
             command.execute(
                 subscribe.id,
                 snapshot.to_dict(),
@@ -368,6 +380,130 @@ def test_completion_rejects_snapshot_after_subscription_deletion(store) -> None:
             )
         assert session.scalar(select(SubscribeHistory.id)) is None
         assert session.scalar(select(ActivityRow.id)) is None
+
+
+@pytest.mark.parametrize("change", ["unchanged", "deleted", "recreated", "identity_changed"])
+def test_metadata_batch_continues_after_stale_completion(store, monkeypatch, change) -> None:
+    """
+    完成事务拒绝旧快照时，元数据批次仍处理后续订阅且不产生迟到副作用。
+
+    :param store: 独立 SQLite 会话工厂及异步作用域
+    :param monkeypatch: 替换批次的单条处理入口和日志收集边界
+    :param change: 快照读取后由独立事务施加的删除、重建或活动身份变更
+    """
+    factory, async_scope = store
+    with factory.begin() as session:
+        subscriptions = [_subscription(uuid4().hex) for _ in range(3)]
+        session.add_all(subscriptions)
+    ids = [subscribe.id for subscribe in subscriptions]
+    stale_id = ids[1]
+    replacement_key = uuid4().hex
+    processed = []
+    units_of_work = {}
+    publish = Mock()
+    notify = Mock()
+    report = Mock(return_value=True)
+    progress = Mock()
+    warning = Mock()
+
+    def check_subscription(subscribe, _fresh_fact_lease, **kwargs):
+        """
+        在列表快照之后变更第二条订阅，再执行真实完成命令和行锁校验。
+
+        :param subscribe: 刷新循环持有的订阅快照
+        :param _fresh_fact_lease: 本轮媒体事实缓存，当前用例不查询外部媒体
+        :param kwargs: 单条检查选项，必须启用完成对账
+        :return: 已尝试完成的订阅快照
+        """
+        processed.append(subscribe.id)
+        assert kwargs["reconcile_completion"] is True
+        if subscribe.id == stale_id and change != "unchanged":
+            with factory.begin() as mutation_session:
+                if change == "identity_changed":
+                    mutation_session.execute(
+                        update(Subscribe).where(Subscribe.id == stale_id).values(activity_key=replacement_key)
+                    )
+                else:
+                    SubscribeOper(mutation_session).delete(stale_id)
+                    if change == "recreated":
+                        mutation_session.add(_subscription(replacement_key))
+        with factory() as completion_session:
+            unit_of_work = Mock(wraps=SqlAlchemyUnitOfWork(completion_session))
+            units_of_work[subscribe.id] = unit_of_work
+            command = CompleteSubscriptionCommand(
+                repository=SessionSubscriptionRepository(completion_session),
+                unit_of_work=unit_of_work,
+                outbox=SqlAlchemyOutboxStager(completion_session),
+                dispatch_store=None,
+                publish=publish,
+            )
+            command.execute(
+                subscribe.id,
+                subscribe.to_dict(),
+                {"title": subscribe.name},
+                notify=notify,
+                report=report,
+                notification={"title": subscribe.name},
+            )
+        return subscribe
+
+    owner = object.__new__(SubscribeRefreshOwner)
+    owner.subscription_repository = TransactionalSubscriptionRepository(
+        sync_session=factory, async_session=async_scope,
+    )
+    monkeypatch.setattr(owner, "_check_subscription", check_subscription)
+    monkeypatch.setattr("app.chain.subscribe.refresh.logger.warning", warning)
+
+    owner.check_and_reconcile(progress_callback=progress)
+
+    assert processed == ids
+    assert progress.call_args.kwargs["value"] == 100
+    completed = subscriptions if change == "unchanged" else [subscriptions[0], subscriptions[2]]
+    expected_ids = {subscribe.id for subscribe in completed}
+    assert {call.args[0]["subscribe_id"] for call in publish.call_args_list} == expected_ids
+    assert notify.call_count == report.call_count == len(completed)
+    for subscribe_id, unit_of_work in units_of_work.items():
+        assert unit_of_work.commit.call_count == int(subscribe_id in expected_ids)
+        assert unit_of_work.rollback.call_count == int(subscribe_id not in expected_ids)
+    if change == "unchanged":
+        warning.assert_not_called()
+    else:
+        warning.assert_called_once()
+        assert f"id={stale_id}" in warning.call_args.args[0]
+    with factory() as session:
+        assert set(session.scalars(select(SubscribeHistory.activity_key))) == {
+            subscribe.activity_key for subscribe in completed
+        }
+        assert len(list(session.scalars(select(OutboxMessage.id)))) == 3 * len(completed)
+        expected_active_keys = {replacement_key} if change in {"recreated", "identity_changed"} else set()
+        assert set(session.scalars(select(Subscribe.activity_key))) == expected_active_keys
+
+
+@pytest.mark.parametrize("error", [RuntimeError("完成提交失败"), ValueError("完成数据无效")])
+def test_metadata_batch_preserves_unexpected_failure(error, monkeypatch) -> None:
+    """
+    普通运行或数据异常仍终止批次，不能被误判为可跳过的快照冲突。
+
+    :param error: 单条完成流程抛出的非冲突异常
+    :param monkeypatch: 隔离单条处理入口与日志收集
+    """
+    snapshots = [SubscriptionSnapshot(id=index, name=f"订阅 {index}") for index in range(1, 4)]
+    owner = object.__new__(SubscribeRefreshOwner)
+    owner.subscription_repository = Mock()
+    owner.subscription_repository.list.return_value = snapshots
+    check_subscription = Mock(side_effect=[snapshots[0], error, snapshots[2]])
+    warning = Mock()
+    progress = Mock()
+    monkeypatch.setattr(owner, "_check_subscription", check_subscription)
+    monkeypatch.setattr("app.chain.subscribe.refresh.logger.warning", warning)
+
+    with pytest.raises(type(error)) as caught:
+        owner.check_and_reconcile(progress_callback=progress)
+
+    assert caught.value is error
+    assert [call.args[0].id for call in check_subscription.call_args_list] == [1, 2]
+    assert all(call.kwargs["value"] < 100 for call in progress.call_args_list)
+    warning.assert_not_called()
 
 
 def test_staging_and_save_see_unflushed_owners_in_sync_and_async_views(store) -> None:
