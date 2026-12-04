@@ -1,5 +1,5 @@
 """
-验证 FUSE 延迟更新状态时间时的整理清理与文件身份保护。
+验证 FUSE 状态时间延迟更新和重挂载时的整理清理与文件身份保护。
 """
 
 from dataclasses import replace
@@ -47,6 +47,125 @@ def fuse_mount(tmp_path, monkeypatch):
     query = Mock(return_value=partitions)
     monkeypatch.setattr(psutil, "disk_partitions", query)
     return query
+
+
+def _remounted_item(item: FileItem) -> FileItem:
+    """
+    回放挂载设备号变化，保留本地文件的 inode 和其余冻结凭据。
+
+    :param item: 包含本地设备号与 inode 的文件项
+    :return: 仅设备号不同的当前文件项
+    """
+    assert item.fileid is not None
+    device, inode = item.fileid.split(":")
+    return item.model_copy(update={"fileid": f"{int(device) + 1}:{inode}"})
+
+
+def test_fuse_cleanup_allows_only_device_drift(tmp_path, fuse_mount, monkeypatch):
+    """
+    FUSE 重挂载后仅设备号变化，完整纳秒身份一致的同路径文件允许继续清理。
+    """
+    path = tmp_path / "source.mkv"
+    path.write_bytes(b"movie")
+    expected = object.__new__(LocalStorage).get_item_strict(path)
+    current = _remounted_item(expected)
+    warning = Mock()
+    monkeypatch.setattr("app.modules.filemanager.transhandler.logger.warning", warning)
+
+    TransHandler._TransHandler__assert_file_identity(expected, current)
+
+    fuse_mount.assert_called_once_with(all=True)
+    assert "FUSE 设备号已变化" in warning.call_args.args[0]
+
+
+@pytest.mark.parametrize(("frozen_change", "current_change"), [
+    ({"size": None}, {}),
+    ({}, {"size": None}),
+    ({}, {"size": 6}),
+    ({}, {"type": "dir"}),
+    ({"type": "dir"}, {"type": "dir"}),
+    ({}, {"path": "/other.mkv"}),
+    ({"path": None}, {"path": None}),
+    ({}, {"storage": "remote"}),
+    ({"storage": "remote"}, {"storage": "remote"}),
+    ({}, {"fileid": "74:0"}),
+    ({"fileid": "106:0"}, {"fileid": "74:0"}),
+    ({}, {"fileid": "other"}),
+    ({"fileid": "legacy"}, {}),
+    ({}, {"fileid": None}),
+    ({"modify_time_ns": None}, {}),
+    ({}, {"modify_time_ns": None}),
+    ({}, {"modify_time_ns": 1}),
+    ({"change_time_ns": None}, {}),
+    ({}, {"change_time_ns": None}),
+    ({}, {"change_time_ns": 1}),
+])
+def test_fuse_remount_rejects_changed_or_incomplete_identity(
+        tmp_path, fuse_mount, frozen_change, current_change,
+):
+    """
+    设备号容错不能同时放宽路径、存储、内容版本或缺失凭据的保护。
+    """
+    path = tmp_path / "source.mkv"
+    path.write_bytes(b"movie")
+    original = object.__new__(LocalStorage).get_item_strict(path)
+    expected = original.model_copy(update=frozen_change)
+    current = _remounted_item(original).model_copy(update=current_change)
+
+    with pytest.raises((TransferExecutionConflictError, StorageQueryError)):
+        TransHandler._TransHandler__assert_file_identity(expected, current)
+
+    fuse_mount.assert_not_called()
+
+
+def test_fuse_remount_rejects_replaced_inode(tmp_path, fuse_mount):
+    """
+    重挂载后 inode 也发生变化时，即使大小及全部时间相同也必须保留文件。
+    """
+    path = tmp_path / "source.mkv"
+    path.write_bytes(b"movie")
+    expected = object.__new__(LocalStorage).get_item_strict(path)
+    device, inode = _remounted_item(expected).fileid.split(":")
+    current = expected.model_copy(update={"fileid": f"{device}:{int(inode) + 1}"})
+
+    with pytest.raises(TransferExecutionConflictError, match="已被替换"):
+        TransHandler._TransHandler__assert_file_identity(expected, current)
+
+    fuse_mount.assert_not_called()
+
+
+@pytest.mark.parametrize("fstype", [None, "ext4"])
+def test_device_drift_requires_confirmed_fuse_mount(tmp_path, monkeypatch, fuse_mount, fstype):
+    """
+    挂载类型未知或普通磁盘设备号变化时，不推断为 FUSE 重连。
+    """
+    path = tmp_path / "source.mkv"
+    path.write_bytes(b"movie")
+    expected = object.__new__(LocalStorage).get_item_strict(path)
+    fuse_mount.return_value = [] if fstype is None else [
+        SimpleNamespace(mountpoint=str(tmp_path.resolve()), fstype=fstype),
+    ]
+    warning = Mock()
+    monkeypatch.setattr("app.modules.filemanager.transhandler.logger.warning", warning)
+
+    with pytest.raises(TransferExecutionConflictError, match="已被替换"):
+        TransHandler._TransHandler__assert_file_identity(expected, _remounted_item(expected))
+
+    fuse_mount.assert_called_once_with(all=True)
+    warning.assert_not_called()
+
+
+def test_device_drift_preserves_mount_query_failure(tmp_path, fuse_mount):
+    """
+    无法读取挂载类型时向上传递查询错误，不能把设备号变化当作安全重连。
+    """
+    path = tmp_path / "source.mkv"
+    path.write_bytes(b"movie")
+    expected = object.__new__(LocalStorage).get_item_strict(path)
+    fuse_mount.side_effect = OSError("mount query failed")
+
+    with pytest.raises(OSError, match="mount query failed"):
+        TransHandler._TransHandler__assert_file_identity(expected, _remounted_item(expected))
 
 
 def test_fuse_cleanup_allows_only_ctime_drift(tmp_path, fuse_mount, monkeypatch):
@@ -101,12 +220,13 @@ def test_fuse_legacy_snapshot_without_strong_identity_keeps_ctime_check(tmp_path
     fuse_mount.assert_not_called()
 
 
+@pytest.mark.parametrize("drift", ["ctime", "device"])
 @pytest.mark.parametrize("resume", ["fresh", "restart", "manual_review"])
 def test_move_cleans_fuse_source_after_upload_and_durable_resume(
-        tmp_path, monkeypatch, repository_factory, fuse_mount, resume,
+        tmp_path, monkeypatch, repository_factory, fuse_mount, resume, drift,
 ):
     """
-    上传后仅源 ctime 延迟变化时，首次执行、重启及人工确认后重试均完成删除且不重复上传。
+    源 ctime 延迟更新或重挂载时，首次执行、重启及人工复核后重试均完成删除且不重复上传。
     """
     source, target = tmp_path / "source.mkv", tmp_path / "library" / "Movie.mkv"
     source.write_bytes(b"movie")
@@ -117,10 +237,12 @@ def test_move_cleans_fuse_source_after_upload_and_durable_resume(
 
     def query_source(path):
         """
-        上传结束后回放底层单独更新源文件状态时间，大小和内容版本保持一致。
+        上传结束后回放状态时间更新或挂载设备号变化，保留源文件内容版本。
         """
         item = query(path)
         if item is not None and Path(path) == source and uploaded:
+            if drift == "device":
+                return _remounted_item(item)
             return item.model_copy(update={"change_time_ns": item.change_time_ns + 5_000_000_000})
         return item
 
@@ -190,7 +312,8 @@ def test_move_cleans_fuse_source_after_upload_and_durable_resume(
     if resume == "manual_review":
         partitions = fuse_mount.return_value
         fuse_mount.return_value = []
-        with pytest.raises(_TransferManualReviewRequired, match="状态时间已变化"):
+        conflict = "已被替换" if drift == "device" else "状态时间已变化"
+        with pytest.raises(_TransferManualReviewRequired, match=conflict):
             execute(runner)
         snapshot = repository.get_snapshot(task_id="safe-overwrite")
         assert snapshot.state is TransferExecutionState.MANUAL_REVIEW
