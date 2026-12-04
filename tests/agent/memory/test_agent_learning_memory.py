@@ -2,8 +2,8 @@
 稳定记忆的整条替换、冻结前缀、并发及后台提案语义。
 """
 
-from concurrent.futures import ThreadPoolExecutor
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -247,7 +247,6 @@ def test_stale_inspection_reraises_unrelated_validation_errors(tmp_path):
     """
     只把原条目变化识别为过期提案，其它提案校验错误仍原样报告。
     """
-    store = MemoryStore(tmp_path)
     proposal = MemoryStore(tmp_path, background=True).manage(
         MemoryInput(action='replace', old_text='不存在的旧条目', content='新条目'))
     assert not proposal['success']
@@ -287,8 +286,6 @@ def test_discard_many_validates_ids_and_reports_cleanup_errors(tmp_path, monkeyp
     """
     批量丢弃验证输入，并在部分文件清理失败时保留拒绝记录。
     """
-    import json
-
     store = MemoryStore(tmp_path)
     apply(store, action='add', content='待删除事实')
     proposal = MemoryStore(tmp_path, background=True).manage(
