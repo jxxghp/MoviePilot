@@ -17,9 +17,9 @@ def apply(store, **kwargs):
     return store.manage(MemoryInput(**kwargs))
 
 
-def test_whole_entry_replace_exact_priority_and_frozen_snapshot(tmp_path):
+def test_whole_entry_replace_exact_priority_and_refreshed_snapshot(tmp_path):
     """
-    整条精确匹配先于子串；mid-session 写入不改变 system 快照。
+    整条精确匹配先于子串；同一实例按磁盘变化刷新 system 快照。
     """
     store = MemoryStore(tmp_path)
     apply(store, action='add', content='短条目')
@@ -28,11 +28,28 @@ def test_whole_entry_replace_exact_priority_and_frozen_snapshot(tmp_path):
     result = apply(store, action='replace', old_text='短条目', content='新条目')
     assert result['success'] and result['previous_entries'] == ['短条目']
     assert (tmp_path / 'MEMORY.md').read_text() == f'新条目{ENTRY_DELIMITER}包含短条目的长条目'
-    assert store.snapshot() == frozen
-    assert MemoryStore(tmp_path).snapshot() != frozen
+    refreshed = store.snapshot()
+    assert refreshed != frozen
+    assert '新条目' in refreshed[str(tmp_path / 'MEMORY.md')]
+    assert MemoryStore(tmp_path).snapshot() == refreshed
     result = apply(store, action='replace', old_text='包含', content='整条已替换')
     assert result['success']
     assert '长条目' not in (tmp_path / 'MEMORY.md').read_text()
+
+
+def test_snapshot_refreshes_after_external_file_edit(tmp_path):
+    """
+    文件被其他入口修改后，同一存储实例不会继续返回旧正文。
+    """
+    store = MemoryStore(tmp_path)
+    apply(store, action='add', content='会话开始时的旧内容')
+    snapshot = store.snapshot()
+    (tmp_path / 'MEMORY.md').write_text('人工整理后的新内容')
+
+    refreshed = store.snapshot()
+
+    assert refreshed != snapshot
+    assert '人工整理后的新内容' in refreshed[str(tmp_path / 'MEMORY.md')]
 
 
 def test_batch_final_budget_atomicity_empty_guard_and_failure_cap(tmp_path):
@@ -96,11 +113,67 @@ def test_background_proposal_pins_entry_and_requires_host_resolution(tmp_path):
     identifier = result['pending_id']
     assert foreground.pending(identifier)['proposal']['previous'] == ['用户旧偏好', None]
     apply(foreground, action='replace', target='user', old_text='用户旧偏好', content='用户旧偏好已由人工修改')
-    with pytest.raises(ValueError, match='变化'):
-        foreground.resolve(identifier, approve=True)
-    assert foreground.pending()['proposals']
-    assert foreground.resolve(identifier, approve=False)['success']
+    stale = foreground.resolve(identifier, approve=True)
+    assert stale['stale'] and not stale['approved']
     assert foreground.pending()['proposals'] == []
+
+
+def test_identical_proposals_deduplicate_and_explicit_discard_is_remembered(tmp_path):
+    """
+    同指纹提案复用待办项；用户拒绝后跨存储实例保持抑制。
+    """
+    foreground = MemoryStore(tmp_path)
+    apply(foreground, action='add', content='稳定偏好')
+    request = MemoryInput(action='replace', old_text='稳定偏好', content='新的稳定偏好')
+    first = MemoryStore(tmp_path, background=True).manage(request)
+    duplicate = MemoryStore(tmp_path, background=True).manage(request)
+
+    assert duplicate['deduplicated']
+    assert duplicate['pending_id'] == first['pending_id']
+    assert len(foreground.pending()['proposals']) == 1
+
+    foreground.resolve(first['pending_id'], approve=False)
+    repeated = MemoryStore(tmp_path, background=True).manage(request)
+
+    assert repeated['success'] and repeated['rejected'] and repeated['suppressed']
+    assert foreground.pending()['proposals'] == []
+
+
+def test_stale_proposal_is_listed_and_removed_when_approval_is_attempted(tmp_path):
+    """
+    基线失效会在列表中标记，并在批准时清理而不覆盖人工新内容。
+    """
+    store = MemoryStore(tmp_path)
+    apply(store, action='add', content='初始事实')
+    proposal = MemoryStore(tmp_path, background=True).manage(
+        MemoryInput(action='replace', old_text='初始事实', content='提案事实'))
+    (tmp_path / 'MEMORY.md').write_text('人工更新事实')
+
+    assert store.pending()['proposals'][0]['stale']
+    result = store.resolve(proposal['pending_id'], approve=True)
+
+    assert result['stale'] and not result['approved']
+    assert '已自动清理' in result['reason']
+    assert (tmp_path / 'MEMORY.md').read_text() == '人工更新事实'
+    assert store.pending()['proposals'] == []
+
+
+def test_discard_many_records_rejections_and_removes_all(tmp_path):
+    """
+    批量丢弃会清理待办项，并为每个明确拒绝的操作保留指纹。
+    """
+    store = MemoryStore(tmp_path)
+    apply(store, action='add', content='第一条')
+    apply(store, action='add', content='第二条')
+    background = MemoryStore(tmp_path, background=True)
+    first = background.manage(MemoryInput(action='remove', old_text='第一条'))
+    second = background.manage(MemoryInput(action='remove', old_text='第二条'))
+
+    result = store.discard_many([first['pending_id'], second['pending_id']])
+
+    assert result['success'] and result['count'] == 2
+    assert store.pending()['proposals'] == []
+    assert (tmp_path / '.rejected.json').is_file()
 
 
 def test_proposal_approval_and_concurrent_additions(tmp_path):

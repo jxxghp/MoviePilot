@@ -120,6 +120,44 @@ def test_review_keeps_prefix_schema_and_denies_business_tools(tmp_path):
     asyncio.run(scenario())
 
 
+def test_memory_discard_command_accepts_multiple_ids_and_all(tmp_path):
+    """
+    用户可批量清理提案；批量入口始终只丢弃，不批准记忆变更。
+    """
+    async def scenario():
+        """
+        通过宿主命令处理多个指定提案及全部剩余提案。
+        """
+        from app.agent.learning.memory import MemoryStore
+        from app.agent.learning.schema import MemoryInput
+
+        owner = session(tmp_path)
+        owner.tools.memory.manage(MemoryInput(operations=[dict(action='add', content='第一条'),
+                                                          dict(action='add', content='第二条'),
+                                                          dict(action='add', content='第三条')]))
+        background = MemoryStore(owner.memory_root, background=True)
+        proposals = [background.manage(MemoryInput(action='replace', old_text=old, content=f'{old}新版'))
+                     for old in ('第一条', '第二条', '第三条')]
+        identifiers = [proposal['pending_id'] for proposal in proposals]
+
+        blocked = json.loads(await owner.command(f'/memory approve {identifiers[0]} {identifiers[1]}'))
+        assert not blocked['success']
+        assert len(owner.tools.memory.pending()['proposals']) == 3
+
+        discarded = json.loads(await owner.command(f'/memory discard {identifiers[0]} {identifiers[1]}'))
+        assert discarded['success'] and discarded['count'] == 2
+        assert [item['id'] for item in owner.tools.memory.pending()['proposals']] == [identifiers[2]]
+
+        all_discarded = json.loads(await owner.command('/memory discard all'))
+        assert all_discarded['success'] and all_discarded['count'] == 1
+        assert owner.tools.memory.pending()['proposals'] == []
+        assert '第一条' in (owner.memory_root / 'MEMORY.md').read_text()
+        assert '第二条' in (owner.memory_root / 'MEMORY.md').read_text()
+        assert '第三条' in (owner.memory_root / 'MEMORY.md').read_text()
+
+    asyncio.run(scenario())
+
+
 def test_review_compaction_uses_its_own_command_state(tmp_path, monkeypatch):
     """
     复盘压缩返回的消息状态替换隔离循环，不修改捕获的父对话快照。
