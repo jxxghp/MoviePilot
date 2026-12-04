@@ -32,6 +32,7 @@ from app.application.subscription.contract import (
 )
 from app.application.subscription.contract import (
     SubscribeDeletionCandidate,
+    SubscriptionCompletionConflictError,
     SubscriptionHistoryPatch,
     SubscriptionHistorySnapshot,
     SubscriptionIdentity,
@@ -1053,13 +1054,16 @@ class SessionSubscriptionRepository:
 
         :param subscribe_id: 被完成的活动订阅主键
         :param payload: 经历史字段白名单约束的订阅完成快照
-        :raises RuntimeError: 订阅已删除或活动身份已变化
+        :raises RuntimeError: 当前适配器未绑定同步 Session
+        :raises SubscriptionCompletionConflictError: 订阅已删除或活动身份已变化
         """
         if not isinstance(self._session, Session):
             raise RuntimeError("订阅历史暂存需要同步 Session")
         activity_key = cast(Optional[str], payload.values.get("activity_key"))
         if not self._sync_repository().lock_for_completion(subscribe_id, activity_key):
-            raise RuntimeError("订阅已不存在或活动身份已变化，不能完成")
+            raise SubscriptionCompletionConflictError(
+                f"订阅已不存在或活动身份已变化，不能完成（id={subscribe_id}）"
+            )
         SubscribeHistoryOper(self._session).stage_add(payload.to_payload())
         values = payload.to_payload()
         history_record = SubscribeHistory(**values)

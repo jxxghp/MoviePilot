@@ -24,6 +24,12 @@ class SubscriptionIdentityConflictError(ValueError):
     """
 
 
+class SubscriptionCompletionConflictError(RuntimeError):
+    """
+    完成快照对应的订阅已删除或活动身份已变化，当前完成事务必须回滚。
+    """
+
+
 _SUBSCRIPTION_FIELDS = frozenset(
     {
         "name",
@@ -990,6 +996,7 @@ class SubscriptionStagingPort(Protocol):
 
         :param subscribe_id: 被完成的活动订阅主键
         :param payload: 经历史字段白名单约束的订阅完成快照
+        :raises SubscriptionCompletionConflictError: 订阅已删除或活动身份已变化，调用方必须回滚事务
         """
         ...
 
