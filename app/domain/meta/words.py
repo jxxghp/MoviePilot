@@ -3,11 +3,14 @@
 """
 
 import ast
+import importlib
 import logging
 import operator
+import re as std_re
 from dataclasses import dataclass
+from dataclasses import replace as dataclass_replace
 from functools import lru_cache
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import cn2an
 import regex as re
@@ -15,6 +18,9 @@ import regex as re
 from app.foundation.singleton import Singleton
 
 _custom_words_provider: Callable[[], object] = lambda: ()
+# 标准库正则解析器仅用于推导预检字面量；为私有模块且无类型存根，按需动态加载
+std_re_parser: Any = importlib.import_module("re._parser")
+std_re_constants: Any = importlib.import_module("re._constants")
 logger = logging.getLogger(__name__)
 
 
@@ -175,6 +181,113 @@ class _CompiledWordRule:
     offset_re: Optional[re.Pattern[str]] = None
     error_stage: Optional[str] = None
     error_message: Optional[str] = None
+    # 替换正则命中所必需的字面量集合（任一出现即可能命中）；None 表示无法安全推导，始终执行正则
+    required_literals: Optional[tuple[str, ...]] = None
+    required_ignorecase: bool = False
+
+
+# regex 独有、但标准库解析器会静默当作字面量的语法：模糊匹配 {e<=1}、POSIX 字符类 [[:alpha:]]
+_UNSAFE_PREFILTER_SYNTAX_RE = std_re.compile(r"\{(?!\d*(?:,\d*)?\})|\[\[|\[:")
+# 可能被 regex 忽略大小写折叠到 ASCII 字母的非 ASCII 字符，预检前统一折叠，宁可多放行也不误跳过
+_PREFILTER_CASE_FOLD = str.maketrans({"\u017f": "s", "\u212a": "k", "\u0131": "i", "\u0130": "i"})
+_MIN_PREFILTER_LITERAL = 2
+_REPEAT_OPS = (std_re_constants.MAX_REPEAT, std_re_constants.MIN_REPEAT, std_re_constants.POSSESSIVE_REPEAT)
+
+
+def _fold_for_prefilter(text: str) -> str:
+    """
+    按预检口径折叠大小写：先折叠特殊字符再转小写，覆盖 regex 忽略大小写时可匹配到 ASCII 字母的全部情形。
+    """
+    return text.translate(_PREFILTER_CASE_FOLD).lower()
+
+
+def _prefilter_char_allowed(char: str, ignorecase: bool) -> bool:
+    """
+    忽略大小写时只接受 ASCII 或无大小写区分的字符（中日文、数字、标点），避免 Unicode 折叠差异导致误跳过。
+    """
+    return not ignorecase or char.isascii() or char.lower() == char.upper() == char
+
+
+def _best_required_literals(items: list[tuple[Any, Any]], ignorecase: bool) -> Optional[tuple[str, ...]]:
+    """
+    在一段已解析的正则序列中选出最有区分度的必需字面量集合：连续字面量取单值，分支取各分支的并集。
+    """
+    candidates: list[tuple[str, ...]] = []
+    run: list[str] = []
+
+    def flush() -> None:
+        if run:
+            candidates.append(("".join(run),))
+            run.clear()
+
+    def walk(seq: list[tuple[Any, Any]]) -> None:
+        for op, av in seq:
+            if op is std_re_constants.LITERAL and _prefilter_char_allowed(chr(av), ignorecase):
+                run.append(chr(av))
+            elif op is std_re_constants.AT:
+                continue  # 零宽锚点不消耗字符，两侧字面量在文本中仍相邻
+            elif op is std_re_constants.SUBPATTERN and not av[1] and not av[2]:
+                walk(av[3])  # 不改局部 flag 的分组内容同样必需且连续
+            elif op is std_re_constants.BRANCH:
+                flush()
+                merged: list[str] = []
+                for alternative in av[1]:
+                    required = _best_required_literals(alternative, ignorecase)
+                    if required is None:
+                        merged = []
+                        break
+                    merged.extend(required)
+                if merged:
+                    candidates.append(tuple(dict.fromkeys(merged)))
+            elif op in _REPEAT_OPS and av[0] >= 1:
+                flush()
+                required = _best_required_literals(av[2], ignorecase)
+                if required is not None:
+                    candidates.append(required)
+            else:
+                flush()
+
+    walk(items)
+    flush()
+    usable = [item for item in candidates if min(len(text) for text in item) >= _MIN_PREFILTER_LITERAL]
+    if not usable:
+        return None
+    return max(usable, key=lambda item: (min(len(text) for text in item), -len(item)))
+
+
+@lru_cache(maxsize=8192)
+def _required_literals_for_pattern(pattern: str) -> tuple[Optional[tuple[str, ...]], bool]:
+    """
+    推导替换正则命中所必需的字面量；仅在标准库与 regex 对该写法语义一致时返回，否则放弃预检。
+    """
+    if _UNSAFE_PREFILTER_SYNTAX_RE.search(pattern):
+        return None, False
+    try:
+        parsed = std_re_parser.parse(pattern)
+    except Exception:  # pylint: disable=broad-exception-caught
+        return None, False
+    flags = parsed.state.flags
+    if flags & (std_re_constants.SRE_FLAG_VERBOSE | std_re_constants.SRE_FLAG_LOCALE):
+        return None, False
+    ignorecase = bool(flags & std_re_constants.SRE_FLAG_IGNORECASE)
+    required = _best_required_literals(parsed.data, ignorecase)
+    if required is None:
+        return None, False
+    if ignorecase:
+        required = tuple(dict.fromkeys(_fold_for_prefilter(text) for text in required))
+    return required, ignorecase
+
+
+def _attach_prefilter(rule: _CompiledWordRule) -> _CompiledWordRule:
+    """
+    为可安全预检的替换类规则附加必需字面量；含替换/解析错误的规则保持逐次执行以保留告警。
+    """
+    if rule.replace_re is None or rule.error_stage in ("parse", "replace"):
+        return rule
+    required, ignorecase = _required_literals_for_pattern(rule.pattern_text)
+    if required is None:
+        return rule
+    return dataclass_replace(rule, required_literals=required, required_ignorecase=ignorecase)
 
 
 def _compile_offset_regexes(
@@ -239,7 +352,7 @@ def _compile_single_word_rule(word: str) -> Optional[_CompiledWordRule]:
                 error_message=str(err),
             )
         front_re, back_re, span_re, offset_re, offset_err = _compile_offset_regexes(pyq, pyh)
-        return _CompiledWordRule(
+        return _attach_prefilter(_CompiledWordRule(
             raw=word,
             kind=word_type,
             pattern_text=thc,
@@ -254,7 +367,7 @@ def _compile_single_word_rule(word: str) -> Optional[_CompiledWordRule]:
             offset_re=offset_re,
             error_stage="offset" if offset_err else None,
             error_message=offset_err,
-        )
+        ))
     if word_type in ("replace", "block"):
         pattern_text = params[0]
         replace_text = params[1] if word_type == "replace" else ""
@@ -269,13 +382,13 @@ def _compile_single_word_rule(word: str) -> Optional[_CompiledWordRule]:
                 error_stage="replace",
                 error_message=str(err),
             )
-        return _CompiledWordRule(
+        return _attach_prefilter(_CompiledWordRule(
             raw=word,
             kind=word_type,
             pattern_text=pattern_text,
             replace_text=replace_text,
             replace_re=replace_re,
-        )
+        ))
     pyq, pyh, offsets = params
     front_re, back_re, span_re, offset_re, offset_err = _compile_offset_regexes(pyq, pyh)
     return _CompiledWordRule(
@@ -362,10 +475,11 @@ def _compile_words_bundle(words: tuple[str, ...]) -> _CompiledWordsBundle:
 
 def clear_custom_words_cache() -> None:
     """
-    清空自定义识别词规则束与单条正则编译缓存。
+    清空自定义识别词规则束、单条正则编译与字面量预检缓存。
     """
     _compile_words_bundle.cache_clear()
     _compile_custom_word_regex.cache_clear()
+    _required_literals_for_pattern.cache_clear()
 
 
 def calculate_episode_offset(offset: str, episode: int) -> int:
@@ -473,8 +587,23 @@ class WordsMatcher(metaclass=Singleton):
         """
         applied_words: List[str] = []
         had_error = False
+        folded_title: Optional[str] = None
         for rule in rules:
+            required = rule.required_literals
+            if required is not None:
+                # 必需字面量都不在标题中时正则必然不命中，直接跳过，省去逐条正则扫描
+                if rule.required_ignorecase:
+                    if folded_title is None:
+                        folded_title = _fold_for_prefilter(title)
+                    haystack = folded_title
+                else:
+                    haystack = title
+                if not any(text in haystack for text in required):
+                    continue
+            previous_title = title
             title, subtitle, state, errored = cls._apply_compiled_rule(title, subtitle, rule)
+            if title != previous_title:
+                folded_title = None
             if errored:
                 had_error = True
             if state:
