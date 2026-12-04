@@ -897,6 +897,7 @@ class TransHandler:
         本地链接的查询沿用 stat 语义，硬链接和软链接均比较实际内容的身份。
         本地必须核对修改时间，优先纳秒证据；同路径还核对状态时间。
         FUSE 可在写入收尾后单独更新状态时间，完整身份一致时按挂载类型兼容。
+        FUSE 重挂载仅设备号变化时，必须同路径、inode 及纳秒修改和状态时间全部一致。
         rename 合法改变状态时间，因此跨路径只比较修改时间。旧本地快照回退到秒级修改时间，
         缺少时间凭据时转人工复核。云盘修改时间可能在上传后变化或缺失，不参与校验。
 
@@ -917,9 +918,38 @@ class TransHandler:
             if not current.fileid:
                 raise StorageQueryError(f"文件 {expected.path} 缺少 fileid 身份凭据，需人工复核")
             if expected.fileid != current.fileid:
-                raise TransferExecutionConflictError(f"文件 {expected.path} 已被替换，禁止清理")
+                if not TransHandler.__is_fuse_remount(expected, current):
+                    raise TransferExecutionConflictError(f"文件 {expected.path} 已被替换，禁止清理")
+                logger.warning(f"文件 {expected.path} 的 FUSE 设备号已变化，路径、inode、大小、类型及纳秒修改和状态时间一致，继续清理")
         if expected.storage == "local":
             TransHandler.__assert_local_file_version(expected, current)
+
+    @staticmethod
+    def __is_fuse_remount(expected: FileItem, current: FileItem) -> bool:
+        """
+        在大小和类型已核对后，仅接纳 FUSE 同路径文件单独变化的挂载设备号。
+
+        设备号属于挂载身份；重挂载兼容仍要求有效 inode 和完整纳秒时间全部一致。
+        不与状态时间漂移兼容叠加，避免凭据同时变化时放过被替换或改写的文件。
+
+        :param expected: 已核对大小和类型的冻结文件身份
+        :param current: 当前严格查询结果
+        :return: 仅设备号变化且当前挂载确认为 FUSE 时返回 True
+        :raises OSError: 路径解析或挂载类型查询失败，交由上层保留文件并复核
+        """
+        if (expected.storage != "local" or current.storage != "local" or expected.type != "file"
+                or not expected.path or expected.path != current.path):
+            return False
+        expected_id = re.fullmatch(r"([0-9]+):([1-9][0-9]*)", expected.fileid or "")
+        current_id = re.fullmatch(r"([0-9]+):([1-9][0-9]*)", current.fileid or "")
+        if (not expected_id or not current_id
+                or expected_id[1] == current_id[1] or expected_id[2] != current_id[2]):
+            return False
+        if expected.modify_time_ns is None or expected.change_time_ns is None:
+            return False
+        if (expected.modify_time_ns, expected.change_time_ns) != (current.modify_time_ns, current.change_time_ns):
+            return False
+        return fsproxy.is_fuse_path(Path(expected.path))
 
     @staticmethod
     def __assert_local_file_version(expected: FileItem, current: FileItem) -> None:
