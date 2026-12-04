@@ -150,6 +150,7 @@ _META_OPTIONAL_MERGE_FIELDS = (
     "resource_pix",
     "resource_team",
     "customization",
+    "content_variant",
     "resource_effect",
     "web_source",
     "video_encode",
@@ -187,6 +188,7 @@ class MetaInfoSnapshot:
     :param resource_pix: 资源分辨率标记
     :param resource_team: 发布组或字幕组名称
     :param customization: 自定义识别占位符内容
+    :param content_variant: 独立内容变体标识（如 Plus、Preview、Pure、Extra），正片为空
     :param web_source: 识别出的流媒体平台
     :param video_encode: 视频编码名称
     :param video_bit: 视频位深标记
@@ -220,6 +222,7 @@ class MetaInfoSnapshot:
     resource_pix: Optional[str]
     resource_team: Optional[str]
     customization: Optional[str]
+    content_variant: Optional[str]
     web_source: Optional[str]
     video_encode: Optional[str]
     video_bit: Optional[str]
@@ -260,6 +263,7 @@ class MetaInfoSnapshot:
             resource_pix=meta.resource_pix,
             resource_team=meta.resource_team,
             customization=meta.customization,
+            content_variant=meta.content_variant,
             web_source=meta.web_source,
             video_encode=meta.video_encode,
             video_bit=meta.video_bit,
@@ -304,6 +308,7 @@ class MetaBase(object):
     :ivar resource_pix: 识别的分辨率
     :ivar resource_team: 识别的制作组/字幕组
     :ivar customization: 识别的自定义占位符
+    :ivar content_variant: 识别的独立内容变体标识（正片为空）
     :ivar web_source: 识别的流媒体平台
     :ivar video_encode: 视频编码
     :ivar video_bit: 视频位深
@@ -337,6 +342,7 @@ class MetaBase(object):
     resource_pix: Optional[str] = None
     resource_team: Optional[str] = None
     customization: Optional[str] = None
+    content_variant: Optional[str] = None
     web_source: Optional[str] = None
     video_encode: Optional[str] = None
     video_bit: Optional[str] = None
