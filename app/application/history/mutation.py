@@ -53,6 +53,24 @@ class TransferHistoryMutationRecord(Protocol):
     """
 
     @property
+    def status(self) -> bool:
+        """
+        返回整理是否成功，用于区分未生成目标与目标快照缺失。
+
+        :return: 整理成功时为 True，失败时为 False
+        """
+        ...
+
+    @property
+    def dest(self) -> Optional[str]:
+        """
+        返回历史记录保存的目标路径。
+
+        :return: 已记录的目标文件或目录路径；未生成目标时为 None
+        """
+        ...
+
+    @property
     def transfer_task_id(self) -> Optional[str]:
         """
         返回持久整理任务标识。
@@ -315,11 +333,7 @@ class TransferHistoryMutationCommand:
                     message=discard.message,
                 )
 
-        destination_result = self._delete_file(
-            history.dest_fileitem if delete_destination else None,
-            requested=delete_destination,
-            label="目标文件",
-        )
+        destination_result = self._delete_destination(history, requested=delete_destination)
         source_result = self._delete_file(
             history.src_fileitem if delete_source else None,
             requested=delete_source,
@@ -379,6 +393,27 @@ class TransferHistoryMutationCommand:
         self._repository.stage_update_cleanup_status(history_id, "resolved", None)
         self._commit()
         return HistoryMutationResult(True, "已标记下载器任务为人工清理完成")
+
+    def _delete_destination(
+        self,
+        history: TransferHistoryMutationRecord,
+        *,
+        requested: bool,
+    ) -> TransferHistoryDeleteStep:
+        """
+        失败且没有任何目标证据时跳过文件清理，残缺的已有目标仍按原校验处理。
+
+        :param history: 仓储读取的历史快照，不使用请求体中的路径或整理状态
+        :param requested: 用户是否请求删除目标文件
+        :return: 未生成目标时返回 already_missing，其余情况返回实际文件清理结果
+        """
+        if requested and history.dest_fileitem is None and history.status is False and not history.dest:
+            return TransferHistoryDeleteStep(status="already_missing", message="整理失败，未生成目标文件")
+        return self._delete_file(
+            history.dest_fileitem if requested else None,
+            requested=requested,
+            label="目标文件",
+        )
 
     def _delete_file(
         self,

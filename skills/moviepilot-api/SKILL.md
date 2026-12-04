@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 81
+version: 82
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -329,6 +329,12 @@ is reserved for direct authenticated management clients and is not a callable
 Agent operation. It clears corrupt task state while retaining the history record.
 
 ## Calling Contract
+
+For failed histories with neither a destination path nor a destination snapshot,
+`transfer.history.delete` reports requested destination cleanup as `already_missing`
+and continues deleting the history. Source files are processed only with `deletesrc=true`.
+Durable failures still require terminal-state and settlement-revision checks; never
+delete task rows or settlement receipts directly.
 
 MCP operation and field descriptions are written in Chinese; operation IDs, field names,
 enum values, and request shapes retain their exact documented spelling. The compact schema
