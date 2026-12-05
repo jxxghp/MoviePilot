@@ -950,8 +950,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10881,
-  "edge_sha256": "837a2e6b0b448b23909f98f362917b06bffb0278c276945ff4e99560995cea80",
+  "edge_count": 10882,
+  "edge_sha256": "e811fc120ec0769bf94f5fa6af89f3ae64d9a4d4458a5d35daae61e685aa3a4a",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -6131,6 +6131,7 @@
     "app.chain.subscribe.match -> app.chain.subscribe.contract",
     "app.chain.subscribe.match -> app.chain.subscribe.identity",
     "app.chain.subscribe.match -> app.chain.subscribe.metadata",
+    "app.chain.subscribe.match -> app.chain.torrents",
     "app.chain.subscribe.match -> app.domain",
     "app.chain.subscribe.match -> app.domain.context",
     "app.chain.subscribe.match -> app.domain.meta",
