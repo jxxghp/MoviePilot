@@ -631,6 +631,58 @@ class TorrentsChain(ChainBase):
             with self._refresh_sites_lock:
                 self._refreshing_sites.remove(site_id)
 
+    def persist_recognition_state(self, contexts: List[Context], stype: Optional[str] = None) -> int:
+        """
+        把订阅匹配阶段的重识别结果写回最新影视快照，使识别失败次数跨轮次累计。
+
+        订阅匹配读取的是快照副本，重识别只修改内存对象；不回写时每轮刷新都会从缓存
+        重新读出旧的失败次数，「失败 3 次后跳过」永远不会生效，导致同一批无法识别
+        的资源每次刷新都重复请求识别源。提交时重读快照并只覆盖标题未变的同一资源，
+        不影响并行站点刷新写入的新条目。
+
+        :param contexts: 本轮识别状态发生变化的资源上下文
+        :param stype: 强制指定缓存类型，缺省使用当前订阅模式
+        :return: 实际写回的条目数量
+        """
+        updates: dict[tuple[object, ...], Context] = {}
+        for context in contexts:
+            torrent = context.torrent_info
+            if torrent is not None and torrent.category not in (MediaType.MUSIC, MediaType.MUSIC.value):
+                updates[self._torrent_cache_key(torrent)] = context
+        if not updates:
+            return 0
+        stype = self._cache_type(stype)
+        video_file, _music_file = self._cache_file_pair(stype)
+        with cache_mutation("torrent-snapshots"):
+            cache = self.load_cache(video_file) or {}
+            self._ensure_context_compatibility(cache, stype=stype)
+            changed = 0
+            for items in cache.values():
+                for current in items:
+                    torrent = current.torrent_info
+                    if torrent is None:
+                        continue
+                    source = updates.get(self._torrent_cache_key(torrent))
+                    if source is None or source.torrent_info is None or (
+                            source.torrent_info.title, source.torrent_info.description,
+                    ) != (torrent.title, torrent.description):
+                        continue
+                    if (
+                            current.media_recognize_fail_count == source.media_recognize_fail_count
+                            and current.candidate_recognized == source.candidate_recognized
+                            and current.media_info == source.media_info
+                    ):
+                        continue
+                    current.media_info = source.media_info
+                    current.match_source = source.match_source
+                    current.candidate_recognized = source.candidate_recognized
+                    current.media_info_is_target = source.media_info_is_target
+                    current.media_recognize_fail_count = source.media_recognize_fail_count
+                    changed += 1
+            if changed:
+                self.save_cache(cache, video_file, strict=True)
+        return changed
+
     @staticmethod
     def _torrent_cache_key(torrent: TorrentInfo) -> tuple[object, ...]:
         """
