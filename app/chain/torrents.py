@@ -19,6 +19,7 @@ from app.application.site.sites import SitesHelper  # pylint: disable=import-err
 from app.application.site.throttle import site_request_cooldown
 from app.application.subscription.candidates import CandidateIndex
 from app.application.subscription.contract import SubscriptionSnapshot
+from app.application.subscription.refresh import RefreshPolicy
 from app.application.torrent.download import TorrentHelper
 from app.chain.base import ChainBase
 from app.chain.media import MediaChain
@@ -31,6 +32,7 @@ from app.foundation.url import UrlUtils
 from app.runtime.cache import cache_mutation
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
+from app.runtime.thread import ThreadHelper
 from app.schemas.media import resolve_media_identity
 from app.schemas.message import Message
 from app.schemas.types import MediaType, MessageType, NotificationChannel, SystemConfigKey
@@ -793,18 +795,54 @@ class TorrentsChain(ChainBase):
         """
         stype = self._cache_type(stype)
         indexers = self.refresh_indexers(sites)
+        results: dict[int, tuple[str, List[Context]]] = {}
+        state = {"next": 0, "finished": 0}
+        state_lock = threading.Lock()
+
+        def _next_indexer() -> Optional[tuple[int, dict[str, Any]]]:
+            """
+            按原顺序领取下一个待刷新站点；系统停止后不再领取新站点。
+            """
+            with state_lock:
+                if runtime_stop_state.is_system_stopped or state["next"] >= len(indexers):
+                    return None
+                position = state["next"]
+                state["next"] += 1
+                if progress_callback:
+                    progress_callback(
+                        value=state["finished"] / len(indexers) * 100,
+                        text=f"正在刷新站点资源（{position + 1}/{len(indexers)}）{indexers[position].get('name')} ...",
+                        data={"total": len(indexers), "finished": state["finished"],
+                              "current": indexers[position].get("id")},
+                    )
+                return position, indexers[position]
+
+        def _worker() -> None:
+            """
+            循环领取站点并完整执行抓取、识别与缓存合并；同站由 refresh_site 自身保证串行。
+            """
+            while (claimed := _next_indexer()) is not None:
+                position, indexer = claimed
+                domain, contexts, fact = self.refresh_site(indexer, stype, include_music)
+                with state_lock:
+                    results[position] = (domain, contexts)
+                    state["finished"] += 1
+                    if site_observer:
+                        site_observer(fact)
+
+        # 不同站点的抓取与识别互不依赖：本线程始终参与处理，其余名额交给共享线程池，
+        # 即使线程池已满也能由当前线程完成全部站点，不会因等待自身所在的线程池而死锁。
+        workers = min(RefreshPolicy().concurrency, len(indexers))
+        futures = [ThreadHelper().submit(_worker) for _ in range(max(workers - 1, 0))]
+        try:
+            _worker()
+        finally:
+            for future in futures:
+                future.result()
         candidates: Dict[str, List[Context]] = {}
-        for index, indexer in enumerate(indexers, start=1):
-            if runtime_stop_state.is_system_stopped:
-                break
-            if progress_callback:
-                progress_callback(value=(index - 1) / len(indexers) * 100,
-                                  text=f"正在刷新站点资源（{index}/{len(indexers)}）{indexer.get('name')} ...",
-                                  data={"total": len(indexers), "finished": index - 1, "current": indexer.get("id")})
-            domain, contexts, fact = self.refresh_site(indexer, stype, include_music)
+        for position in sorted(results):
+            domain, contexts = results[position]
             candidates[domain] = contexts
-            if site_observer:
-                site_observer(fact)
         if progress_callback:
             progress_callback(value=100, text="站点资源刷新完成",
                               data={"total": len(indexers), "finished": len(candidates)})
