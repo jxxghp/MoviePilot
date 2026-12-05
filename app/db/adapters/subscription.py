@@ -937,6 +937,21 @@ class SessionSubscriptionRepository:
             await self._stage_activity_async(_project_subscription(record) if record is not None else None, "created")
         return SubscriptionWriteResult(result.subscribe_id, result.message, result.created)
 
+    def get_for_update(self, subscribe_id: int) -> Optional[SubscriptionSnapshot]:
+        """
+        同步锁定订阅行并读取最新快照；PostgreSQL 使用 SELECT ... FOR UPDATE，SQLite 由写事务串行化。
+        """
+        session = self._session
+        if not isinstance(session, Session):
+            raise RuntimeError("锁定读取订阅需要同步 Session")
+        record = session.execute(
+            select(Subscribe).where(Subscribe.id == subscribe_id).with_for_update()
+        ).scalar_one_or_none()
+        if record is not None:
+            # 丢弃会话缓存的旧属性，确保读到其他事务已提交的最新值
+            session.refresh(record)
+        return _project_subscription(record) if record is not None else None
+
     def stage_update(
         self,
         subscribe_id: int,

@@ -77,10 +77,13 @@ def _load_subscribe_chain_class():
             _actor,
             existing=None,
             scene="update",
+            rebase=None,
         ):
             """
-            记录测试写入并返回与生产命令一致的前后快照。
+            记录测试写入并返回与生产命令一致的前后快照；提供 rebase 时按「当前行」重算写入字段。
             """
+            if rebase is not None and existing is not None:
+                payload = rebase(existing)
             updated = self.subscription_repository.update(
                 subscribe_id,
                 SubscriptionPatch(payload),
@@ -666,10 +669,13 @@ def _load_subscribe_chain_class():
             _actor,
             existing=None,
             scene="update",
+            rebase=None,
         ):
             """
-            记录测试写入并返回与生产命令一致的前后快照。
+            记录测试写入并返回与生产命令一致的前后快照；提供 rebase 时按「当前行」重算写入字段。
             """
+            if rebase is not None and existing is not None:
+                payload = rebase(existing)
             updated = self.subscription_repository.update(
                 subscribe_id,
                 SubscriptionPatch(payload),
