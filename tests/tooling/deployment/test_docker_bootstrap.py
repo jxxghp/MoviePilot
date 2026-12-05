@@ -219,6 +219,223 @@ runtime-free-threaded = ["free-threaded"]
     )
 
 
+def test_update_sync_normalizes_venv_permissions_after_install(
+    tmp_path: Path,
+) -> None:
+    """
+    root 同步写进 venv 的 0700/0600 文件必须归一为后端可读权限。
+
+    复现 #7756：uv 保留 wheel 成员权限位，root 运行的同步留下
+    root:0700 的 ``brotli.py``，降权后端 import 即 PermissionError。
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "moviepilot"\nversion = "0"\n',
+        encoding="utf-8",
+    )
+    (project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    venv = tmp_path / "venv"
+    site_packages = venv / "lib" / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    (venv / "bin" / "python3").parent.mkdir(exist_ok=True)
+    (venv / "bin" / "python3").write_text("#!/bin/bash\n", encoding="utf-8")
+    # 同步前已存在的文件保持原权限，不被归一改动。
+    kept = site_packages / "kept.py"
+    kept.write_text("kept\n", encoding="utf-8")
+    kept.chmod(0o644)
+    # venv 根目录本身也要归一，否则降权后端连目录都进不去。
+    venv.chmod(0o700)
+    # 归一范围只覆盖 venv，不触碰 venv 之外的文件。
+    outside = tmp_path / "outside.py"
+    outside.write_text("outside\n", encoding="utf-8")
+    outside.chmod(0o600)
+    uv_bin = tmp_path / "uv"
+    uv_log = tmp_path / "uv-umask.log"
+    uv_bin.write_text(
+        "#!/bin/bash\n"
+        "umask > \"${UV_UMASK_LOG}\"\n"
+        "site=\"${UV_PROJECT_ENVIRONMENT}/lib/python3.14/site-packages\"\n"
+        "mkdir -p \"${site}/brotli-pkg\"\n"
+        "printf 'x = 1\\n' > \"${site}/brotli.py\"\n"
+        "chmod 0700 \"${site}/brotli.py\"\n"
+        "printf 'y = 2\\n' > \"${site}/brotli-pkg/__init__.py\"\n"
+        "chmod 0600 \"${site}/brotli-pkg/__init__.py\"\n"
+        "chmod 0700 \"${site}/brotli-pkg\"\n",
+        encoding="utf-8",
+    )
+    uv_bin.chmod(0o755)
+    script = textwrap.dedent(
+        f"""\
+        CONFIG_DIR="$1"
+        VENV_PATH="$2"
+        UV_BIN="$3"
+        UMASK=000
+        source {UPDATER!s}
+        PACKAGE_ENV=()
+        UV_OPTIONS=()
+        sync_project_dependencies_for "$4"
+        """
+    )
+
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            script,
+            "venv-permission-test",
+            str(tmp_path / "config"),
+            str(venv),
+            str(uv_bin),
+            str(project),
+        ],
+        check=True,
+        env={**os.environ, "UV_UMASK_LOG": str(uv_log)},
+    )
+
+    assert uv_log.read_text(encoding="utf-8").strip() == "0000"
+    assert venv.stat().st_mode & 0o777 == 0o755
+    assert (site_packages / "brotli.py").stat().st_mode & 0o777 == 0o755
+    assert (site_packages / "brotli-pkg").stat().st_mode & 0o777 == 0o755
+    assert (site_packages / "brotli-pkg" / "__init__.py").stat().st_mode & 0o777 == 0o644
+    assert kept.stat().st_mode & 0o777 == 0o644
+    assert outside.stat().st_mode & 0o777 == 0o600
+    for path in (
+        site_packages / "brotli.py",
+        site_packages / "brotli-pkg" / "__init__.py",
+    ):
+        assert path.stat().st_mode & 0o004
+
+
+def test_update_sync_rejects_dotdot_venv_path(tmp_path: Path) -> None:
+    """
+    venv 路径含 .. 时不归一权限，避免解析后改动预期外的目录。
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "moviepilot"\nversion = "0"\n',
+        encoding="utf-8",
+    )
+    (project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    venv = tmp_path / "venv"
+    site_packages = venv / "lib" / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    (venv / "bin").mkdir()
+    (venv / "bin" / "python3").write_text("#!/bin/bash\n", encoding="utf-8")
+    uv_bin = tmp_path / "uv"
+    uv_bin.write_text(
+        "#!/bin/bash\n"
+        "site=\"${UV_PROJECT_ENVIRONMENT}/lib/python3.14/site-packages\"\n"
+        "printf 'x = 1\\n' > \"${site}/brotli.py\"\n"
+        "chmod 0700 \"${site}/brotli.py\"\n",
+        encoding="utf-8",
+    )
+    uv_bin.chmod(0o755)
+    script = textwrap.dedent(
+        f"""\
+        CONFIG_DIR="$1"
+        VENV_PATH="$2"
+        UV_BIN="$3"
+        source {UPDATER!s}
+        PACKAGE_ENV=()
+        UV_OPTIONS=()
+        sync_project_dependencies_for "$4"
+        """
+    )
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            script,
+            "venv-permission-dotdot-test",
+            str(tmp_path / "config"),
+            str(tmp_path / "venv" / ".." / "venv"),
+            str(uv_bin),
+            str(project),
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0
+    assert (site_packages / "brotli.py").stat().st_mode & 0o777 == 0o700
+
+
+def test_update_sync_failure_skips_venv_permission_normalization(
+    tmp_path: Path,
+) -> None:
+    """
+    同步失败时不归一权限，残缺的 venv 保持原状等待回滚恢复。
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "moviepilot"\nversion = "0"\n',
+        encoding="utf-8",
+    )
+    (project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    venv = tmp_path / "venv"
+    site_packages = venv / "lib" / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    uv_bin = tmp_path / "uv"
+    uv_bin.write_text(
+        "#!/bin/bash\n"
+        "site=\"${UV_PROJECT_ENVIRONMENT}/lib/python3.14/site-packages\"\n"
+        "printf 'x = 1\\n' > \"${site}/brotli.py\"\n"
+        "chmod 0700 \"${site}/brotli.py\"\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    uv_bin.chmod(0o755)
+    script = textwrap.dedent(
+        f"""\
+        CONFIG_DIR="$1"
+        VENV_PATH="$2"
+        UV_BIN="$3"
+        source {UPDATER!s}
+        PACKAGE_ENV=()
+        UV_OPTIONS=()
+        sync_project_dependencies_for "$4"
+        """
+    )
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            script,
+            "venv-permission-failure-test",
+            str(tmp_path / "config"),
+            str(venv),
+            str(uv_bin),
+            str(project),
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert (site_packages / "brotli.py").stat().st_mode & 0o777 == 0o700
+
+
+def test_update_worker_sets_world_readable_umask() -> None:
+    """
+    更新 worker 与后端入口一致，写入文件默认对降权后端可读。
+    """
+    worker = (ROOT / "docker" / "update-worker.sh").read_text(encoding="utf-8")
+    backend = (ROOT / "docker" / "backend.sh").read_text(encoding="utf-8")
+
+    assert 'umask "${UMASK:-000}"' in worker
+    assert 'umask "${UMASK:-000}"' in backend
+    assert worker.index('umask "${UMASK:-000}"') < worker.index(
+        "apply-prepared-update"
+    )
+
+
 def test_build_profiles_use_full_runtime_capability_probe() -> None:
     """
     两套依赖 profile 必须经过统一的完整运行能力验证。

@@ -37,6 +37,29 @@ _RESOURCES: SystemUpdateType = "resources"
 _TARGETS: tuple[SystemUpdateType, ...] = (_APPLICATION, _RESOURCES)
 # 下载中或等待用户确认安装的状态：检查不得覆盖，也无须重复发起检查
 _PENDING_STATES = frozenset({"downloading", "ready", "installing"})
+
+
+def _normalize_venv_path_mode(path: Path) -> None:
+    """
+    按 ``chmod a+rX`` 语义放宽单个 venv 路径的权限：全部加读权限，
+    目录或已有可执行位的文件再加执行权限；只放宽、不收紧。
+    """
+    try:
+        mode = stat.S_IMODE(os.lstat(path).st_mode)
+    except OSError as error:
+        logger.warning(f"读取虚拟环境文件权限失败：{path}：{error}")
+        return
+    new_mode = mode | 0o444
+    if path.is_dir() or mode & 0o111:
+        new_mode |= 0o111
+    if new_mode == mode:
+        return
+    try:
+        os.chmod(path, new_mode)
+    except OSError as error:
+        logger.warning(f"虚拟环境权限归一失败：{path}：{error}")
+
+
 _ITEM_FIELDS = {
     "state",
     "current_version",
@@ -926,6 +949,59 @@ class SystemUpdateManager(metaclass=SingletonClass):
             value = None
         return str(value or os.getenv(key, default) or default).strip()
 
+    @staticmethod
+    def _is_normalizable_venv_path(venv_path: str) -> bool:
+        """
+        校验 venv 路径是否可安全归一权限。
+
+        拒绝系统根目录等危险路径，且只接受包含解释器的真实 venv，
+        避免递归改动系统目录或非 venv 目录；先解析符号链接和 ``..``，
+        再校验解析后的路径。
+        """
+        if not venv_path:
+            return False
+        resolved = Path(venv_path).resolve()
+        if str(resolved) in (
+            "/",
+            "/app",
+            "/public",
+            "/opt",
+            "/usr",
+            "/etc",
+            "/var",
+            "/home",
+            "/root",
+        ):
+            return False
+        return (resolved / "bin" / "python3").is_file()
+
+    @staticmethod
+    def _normalize_venv_permissions(venv_path: str) -> None:
+        """
+        把 venv 权限归一为后端可读状态。
+
+        root 运行 uv 同步时，缓存或 wheel 成员权限位可能原样落盘，留下
+        root:0700/0600 文件；降权后端随后无法读取。只放宽、不收紧，
+        且不跟随符号链接；归一失败只记录，不阻止本次更新完成。
+        """
+        venv = Path(venv_path).resolve()
+        if not SystemUpdateManager._is_normalizable_venv_path(venv_path):
+            return
+        # os.walk 只处理子项，venv 根目录本身也要归一。
+        _normalize_venv_path_mode(venv)
+        for current, dir_names, file_names in os.walk(venv, followlinks=False):
+            current_path = Path(current)
+            dir_names[:] = [
+                name
+                for name in dir_names
+                if not (current_path / name).is_symlink()
+            ]
+            for name in (*dir_names, *file_names):
+                path = current_path / name
+                if path.is_symlink():
+                    continue
+                _normalize_venv_path_mode(path)
+
     def _sync_docker_dependencies(self, project_dir: Path, *, force: bool = False) -> bool:
         """
         按新后端清单同步依赖，自定义包源时冻结锁文件避免重新求解。
@@ -979,6 +1055,7 @@ class SystemUpdateManager(metaclass=SingletonClass):
             raise RuntimeError(f"依赖同步执行失败：{error}") from error
         if result.returncode != 0:
             raise RuntimeError(f"依赖同步失败，退出码：{result.returncode}")
+        self._normalize_venv_permissions(venv_path)
         return True
 
     def _extract_backend_archive(self, archive_path: Path, destination: Path) -> Path:
