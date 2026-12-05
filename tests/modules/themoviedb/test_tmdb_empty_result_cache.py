@@ -44,11 +44,12 @@ def _make_tmdb() -> TMDb:
     return tmdb
 
 
-def test_empty_result_cache_ttl_is_thirty_minutes():
+def test_empty_result_cache_ttl_outlives_rss_refresh_interval():
     """
-    空结果缓存的独立过期时间应为 30 分钟。
+    空结果缓存的独立过期时间默认 2 小时，需长于 RSS 订阅刷新间隔，避免每轮刷新都重新确认同一批未命中。
     """
-    assert settings.EMPTY_RESULT_CACHE_TTL == 30 * 60
+    assert settings.EMPTY_RESULT_CACHE_TTL == 2 * 60 * 60
+    assert settings.EMPTY_RESULT_CACHE_TTL > settings.SUBSCRIBE_RSS_INTERVAL * 60
 
 
 def test_empty_result_snapshot_predicate():

@@ -607,7 +607,7 @@
       "source_file": "app/runtime/config.py"
     },
     "EMPTY_RESULT_CACHE_TTL": {
-      "description": "TMDB空结果缓存独立过期时间（秒），故障期间产生的空响应快速过期，故障自愈后可自然恢复",
+      "description": "TMDB空结果缓存独立过期时间（秒），需长于 RSS 订阅刷新间隔以免每轮刷新都重新确认同一批未命中，同时让故障期间产生的空响应在数小时内自然恢复",
       "group": "tmdb",
       "source_file": "app/runtime/config.py"
     },
