@@ -1020,6 +1020,15 @@ class SubscriptionMutationPort(Protocol):
     订阅修改服务在调用方 Session 内暂存更新的最小端口。
     """
 
+    def get_for_update(self, subscribe_id: int) -> Optional[SubscriptionSnapshot]:
+        """
+        在调用方事务内锁定并读取订阅当前行，供读改写在提交前基于最新状态合并。
+
+        :param subscribe_id: 活动订阅的数据库主键
+        :return: 事务内最新快照；订阅不存在时返回 None
+        """
+        ...
+
     def stage_update(
         self,
         subscribe_id: int,
