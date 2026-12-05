@@ -6,6 +6,8 @@ set -u
 VENV_PATH="${VENV_PATH:-/opt/venv}"
 CONFIG_DIR="${CONFIG_DIR:-/config}"
 export VENV_PATH CONFIG_DIR
+# 与 backend.sh 一致：root worker 写入的文件默认对降权后端可读。
+umask "${UMASK:-000}"
 SUPERVISOR_CONFIG="/etc/supervisor/supervisord.conf"
 RESTART_REQUEST_FILE="${CONFIG_DIR}/temp/moviepilot.pending_supervisor_restart"
 INSTALL_MANIFEST="${CONFIG_DIR}/temp/moviepilot-update/install.json"
