@@ -950,8 +950,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10882,
-  "edge_sha256": "e811fc120ec0769bf94f5fa6af89f3ae64d9a4d4458a5d35daae61e685aa3a4a",
+  "edge_count": 10884,
+  "edge_sha256": "ad2a79522f70b85e9b4d03f8513f17be772e7e32b40221f0d5e78e5d39d9a95c",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -6393,6 +6393,7 @@
     "app.chain.torrents -> app.application.subscription",
     "app.chain.torrents -> app.application.subscription.candidates",
     "app.chain.torrents -> app.application.subscription.contract",
+    "app.chain.torrents -> app.application.subscription.refresh",
     "app.chain.torrents -> app.application.torrent",
     "app.chain.torrents -> app.application.torrent.download",
     "app.chain.torrents -> app.chain",
@@ -6411,6 +6412,7 @@
     "app.chain.torrents -> app.runtime.cache",
     "app.chain.torrents -> app.runtime.log",
     "app.chain.torrents -> app.runtime.stop",
+    "app.chain.torrents -> app.runtime.thread",
     "app.chain.torrents -> app.schemas",
     "app.chain.torrents -> app.schemas.media",
     "app.chain.torrents -> app.schemas.message",
