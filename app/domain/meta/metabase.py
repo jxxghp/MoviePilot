@@ -849,7 +849,9 @@ class MetaBase(object):
 
     def set_episode(self, ep: Union[list[Union[int, str]], int, str]) -> None:
         """
-        从数字文本、集号或集列表更新集范围。
+        从数字文本、集号或集列表更新集范围，并同步总集数。
+
+        单集输入将总集数重置为 1；多元素列表按首尾构成的连续区间计算。
 
         :param ep: 待设置的集信息；空值或非数字内容不更新
         """
@@ -860,6 +862,7 @@ class MetaBase(object):
                 self._explicit_episodes = None
                 self.begin_episode = int(ep[0])
                 self.end_episode = None
+                self.total_episode = 1
             elif len(ep) > 1 and str(ep[0]).isdigit() and str(ep[-1]).isdigit():
                 # 列表两端视为连续区间；真实断档文件清单请走 set_episode_list。
                 self._explicit_episodes = None
@@ -870,6 +873,7 @@ class MetaBase(object):
             self._explicit_episodes = None
             self.begin_episode = int(ep)
             self.end_episode = None
+            self.total_episode = 1
 
     def set_episodes(self, begin: int, end: int) -> None:
         """
