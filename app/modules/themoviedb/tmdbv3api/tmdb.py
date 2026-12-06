@@ -9,11 +9,11 @@ from datetime import datetime
 import requests
 import requests.exceptions
 
-from app.runtime.cache import cached, fresh, async_fresh
+from app.adapters.network.http import AsyncRequestUtils, RequestUtils
+from app.runtime.cache import async_fresh, cached, fresh
 from app.runtime.settings import get_runtime_setting
 
-from app.adapters.network.http import RequestUtils, AsyncRequestUtils
-from .exceptions import TMDbException, TMDbConnectionError
+from .exceptions import TMDbConnectionError, TMDbException
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +22,11 @@ logger = logging.getLogger(__name__)
 # 识别链路是同步阻塞调用，1-3秒的等待可接受，超出3秒则会让识别耗时明显变长，
 # 故取区间内的经验值。
 RETRY_BACKOFF_SECONDS = 2
+
+
+def _is_search_url(url: str) -> bool:
+    """判断请求是否为 TMDB 搜索接口。"""
+    return "/search/" in str(url).lower()
 
 
 def _is_business_failure_snapshot(snapshot) -> bool:
@@ -192,7 +197,14 @@ class TMDb(object):
             # 抛出更具体的连接异常子类，供上层（如TMDB详情查询）区分"网络故障"
             # 与"TMDB业务层明确返回的错误"（如404条目不存在），两者不能混为一谈。
             raise TMDbConnectionError("无法连接TheMovieDb，请检查网络连接！")
-        return self._snapshot_response(req)
+        snapshot = self._snapshot_response(req)
+        if method == "GET" and _is_search_url(url) and _is_empty_result_snapshot(snapshot):
+            logger.debug(f"TMDB搜索返回空结果，等待{RETRY_BACKOFF_SECONDS}秒后重试一次")
+            time.sleep(RETRY_BACKOFF_SECONDS)
+            retry_req = self._request_once(method, url, data, json)
+            if retry_req is not None:
+                snapshot = self._snapshot_response(retry_req)
+        return snapshot
 
     def _request_once(self, method, url, data, json):
         """
@@ -215,7 +227,14 @@ class TMDb(object):
             req = await self._async_request_once(method, url, data, json)
         if req is None:
             raise TMDbConnectionError("无法连接TheMovieDb，请检查网络连接！")
-        return self._snapshot_response(req)
+        snapshot = self._snapshot_response(req)
+        if method == "GET" and _is_search_url(url) and _is_empty_result_snapshot(snapshot):
+            logger.debug(f"TMDB搜索返回空结果，等待{RETRY_BACKOFF_SECONDS}秒后重试一次")
+            await asyncio.sleep(RETRY_BACKOFF_SECONDS)
+            retry_req = await self._async_request_once(method, url, data, json)
+            if retry_req is not None:
+                snapshot = self._snapshot_response(retry_req)
+        return snapshot
 
     async def _async_request_once(self, method, url, data, json):
         """

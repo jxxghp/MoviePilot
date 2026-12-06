@@ -6,15 +6,15 @@ TMDB 代理故障期间「合法 JSON 但 results 为空」的响应若随默认
 内的重复回源），但改用独立的 30 分钟短 TTL，过期后自然恢复回源。
 """
 import asyncio
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
+from app.modules.themoviedb.tmdbv3api import tmdb as tmdb_module
 from app.modules.themoviedb.tmdbv3api.tmdb import (
     TMDb,
     _is_empty_result_snapshot,
 )
 from app.runtime.cache import MemoryBackend
 from app.runtime.config import settings
-
 from tests.test_tmdb_response_cache import _FakeResponse
 
 EMPTY_PAYLOAD = {"page": 1, "results": [], "total_results": 0, "total_pages": 0}
@@ -111,3 +111,40 @@ def test_async_empty_result_is_cached_with_short_ttl():
     with patch.object(TMDb, "_async_request_once", return_value=fake) as req:
         asyncio.run(tmdb.async_request("GET", url, None, None))
     assert req.call_count == 1
+
+
+def test_search_empty_result_retries_once_before_caching():
+    """搜索接口的瞬时空结果应先重试，避免机器人误报媒体不存在。"""
+    tmdb = _make_tmdb()
+    url = "https://api.tmdb.test/search/tv"
+    empty = _FakeResponse(EMPTY_PAYLOAD, HEADERS)
+    recovered = _FakeResponse(NOT_EMPTY_PAYLOAD, HEADERS)
+
+    with patch.object(TMDb, "_request_once", side_effect=[empty, recovered]) as req, \
+            patch.object(tmdb_module.time, "sleep") as sleep:
+        result = tmdb.request("GET", url, None, None)
+
+    assert result["json"] == NOT_EMPTY_PAYLOAD
+    assert req.call_count == 2
+    sleep.assert_called_once_with(2)
+
+
+def test_async_search_empty_result_retries_once_before_caching():
+    """异步搜索接口也应在缓存空结果前只重试一次。"""
+    tmdb = _make_tmdb()
+    url = "https://api.tmdb.test/search/multi"
+    empty = _FakeResponse(EMPTY_PAYLOAD, HEADERS)
+    recovered = _FakeResponse(NOT_EMPTY_PAYLOAD, HEADERS)
+    sleep = AsyncMock()
+
+    async def run():
+        with patch.object(TMDb, "_async_request_once", new_callable=AsyncMock) as req:
+            req.side_effect = [empty, recovered]
+            with patch.object(tmdb_module.asyncio, "sleep", new=sleep):
+                result = await tmdb.async_request("GET", url, None, None)
+        return result, req
+
+    result, req = asyncio.run(run())
+    assert result["json"] == NOT_EMPTY_PAYLOAD
+    assert req.await_count == 2
+    sleep.assert_awaited_once_with(2)
