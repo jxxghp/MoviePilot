@@ -6,10 +6,12 @@ import hashlib
 import json
 import time
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, List, Optional
 
 from app.adapters.network.http import RequestUtils
+from app.adapters.system.fileio import DropBehindReader, streaming_digests
 from app.foundation.singleton import Singleton
 from app.foundation.url import UrlUtils
 from app.modules.filemanager.storages import StorageBase, transfer_process
@@ -720,12 +722,12 @@ class Alist(StorageBase, metaclass=Singleton):
                     self, file_path: Path, callback: Optional[Callable[[int | float], None]]
                 ) -> None:
                     """
-                    打开源文件并记录上传进度回调。
+                    打开源文件并记录上传进度回调，读取过程中回收已发送部分的页缓存。
 
                     :param file_path: 需要读取的本地文件，调用方负责 close 释放句柄
                     :param callback: 接收百分比的回调，可为空
                     """
-                    self.file = open(file_path, "rb")
+                    self.file = DropBehindReader(open(file_path, "rb"))
                     self.callback = callback
                     self.uploaded_size = 0
                     self.file_size = file_path.stat().st_size
@@ -759,7 +761,7 @@ class Alist(StorageBase, metaclass=Singleton):
 
                 def close(self) -> None:
                     """
-                    关闭上传源文件句柄。
+                    回收源文件页缓存并关闭上传源文件句柄。
                     """
                     self.file.close()
 
@@ -803,21 +805,18 @@ class Alist(StorageBase, metaclass=Singleton):
         """
         计算 OpenList 秒传所需的文件哈希请求头。
         """
-        md5_hash = hashlib.md5()
-        sha1_hash = hashlib.sha1()
-        sha256_hash = hashlib.sha256()
-        with open(path, "rb") as file_handler:
-            while True:
-                chunk = file_handler.read(1024 * 1024)
-                if not chunk:
-                    break
-                md5_hash.update(chunk)
-                sha1_hash.update(chunk)
-                sha256_hash.update(chunk)
+        digests = streaming_digests(
+            path,
+            {
+                "md5": partial(hashlib.md5, usedforsecurity=False),
+                "sha1": partial(hashlib.sha1, usedforsecurity=False),
+                "sha256": hashlib.sha256,
+            },
+        )
         return {
-            "X-File-Md5": md5_hash.hexdigest(),
-            "X-File-Sha1": sha1_hash.hexdigest(),
-            "X-File-Sha256": sha256_hash.hexdigest(),
+            "X-File-Md5": digests["md5"],
+            "X-File-Sha1": digests["sha1"],
+            "X-File-Sha256": digests["sha256"],
         }
 
     def detail(self, fileitem: _SchemaFileItem) -> Optional[_SchemaFileItem]:

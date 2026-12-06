@@ -5,14 +5,14 @@
 import base64
 import secrets
 import time
-from hashlib import sha256
+from functools import partial
+from hashlib import sha1, sha256
 from pathlib import Path
 from threading import Lock
 from typing import Any, List, Optional, Tuple, Union, cast, overload
 
-from cryptography.hazmat.primitives import hashes
-
 from app.adapters.network.http import HttpRequestError, RequestUtils
+from app.adapters.system.fileio import DropBehindReader, streaming_digests
 from app.foundation import size as size_tools
 from app.foundation.singleton import Singleton
 from app.modules.filemanager.storages import StorageBase, storage_authorization, transfer_process
@@ -25,6 +25,10 @@ from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.file import StorageUsage as _SchemaStorageUsage
 from app.schemas.types import StorageSchema
 
+# 上传初始化的 preid 取文件前 128 MiB 的 SHA1。
+U115_UPLOAD_PREID_BYTES = 128 * 1024 * 1024
+# 上传校验摘要不用于安全场景，允许在 FIPS 等受限环境中使用 SHA1。
+_sha1 = partial(sha1, usedforsecurity=False)
 # 上传分片目标的最低字节数为 1 MiB；实际大小还需向上匹配预设档位。
 MIN_U115_UPLOAD_PART_SIZE = 1 * 1024 * 1024
 # 按约 96 片估算分片大小，以控制大文件的上传请求数量。
@@ -521,23 +525,21 @@ class U115Pan(StorageBase, metaclass=Singleton):
         return ret_data
 
     @staticmethod
-    def _calc_sha1(filepath: Path, size: Optional[int] = None) -> str:
+    def _calc_upload_sha1(filepath: Path) -> Tuple[str, str]:
         """
-        计算上传校验所需的完整文件或前缀 SHA1。
+        单遍读取文件，计算上传初始化所需的完整 SHA1 和前 128 MiB 前缀 SHA1。
+
+        读取过程中回收已消费的页缓存，避免大文件挤占受限容器的内存。
 
         :param filepath: 本地源文件
-        :param size: 前缀字节数；None 或 0 表示读取整个文件
-        :return: 十六进制摘要
+        :return: 小写十六进制的完整摘要和前缀摘要；文件不足 128 MiB 时两者相同
         """
-        sha1 = hashes.Hash(hashes.SHA1())
-        with open(filepath, "rb") as f:
-            if size:
-                chunk = f.read(size)
-                sha1.update(chunk)
-            else:
-                while chunk := f.read(8192):
-                    sha1.update(chunk)
-        return cast(str, sha1.finalize().hex())
+        digests = streaming_digests(
+            filepath,
+            {"full": _sha1, "prefix": _sha1},
+            {"prefix": U115_UPLOAD_PREID_BYTES},
+        )
+        return digests["full"], digests["prefix"]
 
     @staticmethod
     def __get_upload_part_size(file_size: int) -> int:
@@ -725,8 +727,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
         target_name = new_name or local_path.name
         target_path = Path(cast(str, target_dir.path)) / target_name
         file_size = local_path.stat().st_size
-        file_sha1 = self._calc_sha1(local_path)
-        file_preid = self._calc_sha1(local_path, 128 * 1024 * 1024)
+        file_sha1, file_preid = self._calc_upload_sha1(local_path)
 
         target_cid = target_dir.fileid
         target_param = f"U_1_{target_cid}"
@@ -761,9 +762,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
             with open(local_path, "rb") as f:
                 f.seek(start)
                 chunk = f.read(end - start + 1)
-                sha1 = hashes.Hash(hashes.SHA1())
-                sha1.update(chunk)
-                sign_val = sha1.finalize().hex().upper()
+                sign_val = _sha1(chunk).hexdigest().upper()
             init_data.update(
                 {"pick_code": pick_code, "sign_key": sign_key, "sign_val": sign_val}
             )
@@ -887,7 +886,8 @@ class U115Pan(StorageBase, metaclass=Singleton):
                 bucket_name,
             )
 
-        with open(local_path, "rb") as fileobj:
+        # 顺序读取并在游标之后回收页缓存；关闭时回收整个文件的干净缓存
+        with DropBehindReader(open(local_path, "rb")) as fileobj:
             part_number = 1
             offset = 0
             while offset < file_size:
@@ -921,6 +921,8 @@ class U115Pan(StorageBase, metaclass=Singleton):
                             continue
                         raise
                 parts.append(PartInfo(part_number, result.etag))
+                # 分片确认后不会再回读，立即回收该分片剩余的页缓存
+                fileobj.release_consumed()
                 logger.info(f"【115】{target_name} 分片 {part_number} 上传完成")
                 offset += num_to_upload
                 part_number += 1

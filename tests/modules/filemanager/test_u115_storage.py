@@ -2,6 +2,9 @@
 验证 115 存储客户端的文件操作映射与递归监控快照。
 """
 
+import hashlib
+import mmap
+import os
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
@@ -9,9 +12,11 @@ from typing import Any, Optional
 from unittest.mock import Mock, patch
 
 import pytest
+from cryptography.hazmat.primitives import hashes
 
 from app.application.transfer.execution import TransferExecutionConflictError
 from app.modules.filemanager.module import FileManagerModule
+from app.modules.filemanager.storages import u115 as u115_module
 from app.modules.filemanager.storages.local import LocalStorage
 from app.modules.filemanager.storages.u115 import U115Pan
 from app.modules.filemanager.transhandler import TransHandler
@@ -34,11 +39,11 @@ def _target_dir() -> FileItem:
     )
 
 
-def _fake_sha1(*_args, **_kwargs) -> str:
+def _fake_sha1(*_args, **_kwargs) -> tuple[str, str]:
     """
-    返回固定 SHA1，避免单测重复计算文件哈希。
+    返回固定的完整与前缀 SHA1，避免单测重复计算文件哈希。
     """
-    return "sha1"
+    return "sha1", "sha1"
 
 
 def _fake_request_api(_method, endpoint, *_args, **_kwargs):
@@ -107,7 +112,7 @@ def _build_storage() -> U115Pan:
     构造跳过初始化流程的 115 存储实例。
     """
     storage = object.__new__(U115Pan)
-    storage._calc_sha1 = _fake_sha1
+    storage._calc_upload_sha1 = _fake_sha1
     storage.get_item = lambda _path: None
     storage._request_api = _fake_request_api
     return storage
@@ -678,3 +683,104 @@ def test_poll_dispatches_old_mtime_file_from_empty_baseline_once(
     assert dispatcher.handle_file.call_args.kwargs["fileid"] == "101"
     assert poller.poll("u115", [state.root]) == 1
     dispatcher.handle_file.assert_called_once()
+
+
+def _legacy_sha1(filepath: Path, size: Optional[int] = None) -> str:
+    """
+    重现改造前基于 cryptography 的完整或前缀 SHA1 计算，作为兼容基准。
+    """
+    sha1 = hashes.Hash(hashes.SHA1())
+    with open(filepath, "rb") as f:
+        if size:
+            sha1.update(f.read(size))
+        else:
+            while chunk := f.read(8192):
+                sha1.update(chunk)
+    return sha1.finalize().hex()
+
+
+@pytest.mark.parametrize("preid_bytes", [100, 4096, 10_000_000])
+def test_upload_sha1_pair_matches_legacy_full_and_prefix(tmp_path, monkeypatch, preid_bytes):
+    """
+    单遍计算的完整与前缀 SHA1 与改造前逐次计算的小写十六进制结果一致。
+    """
+    local_file = tmp_path / "sample.mkv"
+    local_file.write_bytes(hashlib.sha256(b"u115").digest() * 40_000)
+    monkeypatch.setattr(u115_module, "U115_UPLOAD_PREID_BYTES", preid_bytes)
+
+    file_sha1, file_preid = U115Pan._calc_upload_sha1(local_file)
+
+    assert file_sha1 == _legacy_sha1(local_file)
+    assert file_preid == _legacy_sha1(local_file, preid_bytes)
+
+
+def test_default_preid_covers_first_128_mib():
+    """
+    preid 仍取文件前 128 MiB。
+    """
+    assert u115_module.U115_UPLOAD_PREID_BYTES == 128 * 1024 * 1024
+
+
+def test_upload_drops_page_cache_of_each_completed_part(tmp_path, monkeypatch):
+    """
+    每个分片确认上传后回收其已读页缓存，关闭文件时回收整个文件，分片内容保持不变。
+    """
+    page = mmap.PAGESIZE
+    part_size = 3 * page + 100
+    # 末片跨越页边界，使每个分片确认后都有新的整页可回收
+    content = (hashlib.sha256(b"parts").digest() * (3 * part_size))[: 3 * part_size + 2 * page]
+    local_file = tmp_path / "Test.Show.S01E04.mkv"
+    local_file.write_bytes(content)
+    events: list[tuple[Any, ...]] = []
+
+    def record(_fd: int, offset: int, length: int, advice: int) -> None:
+        """
+        记录页缓存建议调用。
+        """
+        events.append(("fadvise", offset, length, advice))
+
+    monkeypatch.setattr(os, "posix_fadvise", record, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_SEQUENTIAL", 2, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
+
+    class ReadingBucket(_FakeBucket):
+        """
+        像 OSS SDK 一样读完分片数据的伪造 Bucket。
+        """
+
+        def upload_part(self, _object_name, _upload_id, part_number, data):
+            """
+            读取分片数据并记录。
+            """
+            events.append(("part", part_number, data.read()))
+            return SimpleNamespace(etag=f"etag-{part_number}")
+
+    storage = _build_storage()
+    with patch("oss2.determine_part_size", return_value=part_size), patch(
+        "oss2.StsAuth", return_value=object()
+    ), patch("oss2.Bucket", ReadingBucket), patch(
+        "app.modules.filemanager.storages.u115.transfer_process",
+        return_value=lambda _progress: None,
+    ):
+        assert storage.upload(_target_dir(), local_file) is not None
+
+    parts = [event for event in events if event[0] == "part"]
+    assert b"".join(event[2] for event in parts) == content
+    assert [len(event[2]) for event in parts] == [part_size, part_size, part_size, len(content) - 3 * part_size]
+    assert events[0] == ("fadvise", 0, 0, 2)
+    assert events[-1] == ("fadvise", 0, 0, 4)
+    dropped_after_parts = []
+    consumed = 0
+    for index, event in enumerate(events):
+        if event[0] != "part":
+            continue
+        consumed += len(event[2])
+        follow = events[index + 1]
+        assert follow[0] == "fadvise" and follow[3] == 4
+        assert follow[1] % page == 0 and follow[2] % page == 0
+        dropped_after_parts.append((follow[1], follow[1] + follow[2]))
+        assert follow[1] + follow[2] == consumed // page * page
+    # 回收区间首尾相接，覆盖每个已完成分片
+    assert dropped_after_parts[0][0] == 0
+    for previous, current in zip(dropped_after_parts, dropped_after_parts[1:]):
+        assert previous[1] == current[0]

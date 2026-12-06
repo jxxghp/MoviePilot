@@ -970,8 +970,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11284,
-  "edge_sha256": "77ee4ff35bbae9a14f68e607df59abcd451e987ac7a22629d880ade222f1a1b4",
+  "edge_count": 11290,
+  "edge_sha256": "42ccd3ff9f1584acbd103ff55dea26069fec50ee84f733f9a8a4776cb59e2f35",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -8496,6 +8496,8 @@
     "app.modules.filemanager.storages.alipan -> app.adapters",
     "app.modules.filemanager.storages.alipan -> app.adapters.network",
     "app.modules.filemanager.storages.alipan -> app.adapters.network.http",
+    "app.modules.filemanager.storages.alipan -> app.adapters.system",
+    "app.modules.filemanager.storages.alipan -> app.adapters.system.fileio",
     "app.modules.filemanager.storages.alipan -> app.foundation",
     "app.modules.filemanager.storages.alipan -> app.foundation.singleton",
     "app.modules.filemanager.storages.alipan -> app.foundation.temporal",
@@ -8513,6 +8515,8 @@
     "app.modules.filemanager.storages.alist -> app.adapters",
     "app.modules.filemanager.storages.alist -> app.adapters.network",
     "app.modules.filemanager.storages.alist -> app.adapters.network.http",
+    "app.modules.filemanager.storages.alist -> app.adapters.system",
+    "app.modules.filemanager.storages.alist -> app.adapters.system.fileio",
     "app.modules.filemanager.storages.alist -> app.foundation",
     "app.modules.filemanager.storages.alist -> app.foundation.singleton",
     "app.modules.filemanager.storages.alist -> app.foundation.url",
@@ -8581,6 +8585,8 @@
     "app.modules.filemanager.storages.u115 -> app.adapters",
     "app.modules.filemanager.storages.u115 -> app.adapters.network",
     "app.modules.filemanager.storages.u115 -> app.adapters.network.http",
+    "app.modules.filemanager.storages.u115 -> app.adapters.system",
+    "app.modules.filemanager.storages.u115 -> app.adapters.system.fileio",
     "app.modules.filemanager.storages.u115 -> app.foundation",
     "app.modules.filemanager.storages.u115 -> app.foundation.singleton",
     "app.modules.filemanager.storages.u115 -> app.foundation.size",
@@ -12258,7 +12264,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1254,
+  "module_count": 1255,
   "modules": [
     "app",
     "app.adapters",
@@ -12304,6 +12310,7 @@
     "app.adapters.system.code.staging",
     "app.adapters.system.display",
     "app.adapters.system.display.resource",
+    "app.adapters.system.fileio",
     "app.adapters.system.fsproxy",
     "app.adapters.system.fsworker",
     "app.adapters.system.host",
