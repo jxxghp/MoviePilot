@@ -168,6 +168,12 @@ def reset_server_application_services() -> None:
     _server_sharing_service = None
 
 
+class RelayFieldRejectedError(ValueError):
+    """
+    私有通知服务以 422 拒绝了请求字段；调用方可去掉可选字段后重试，其他失败不属于此类。
+    """
+
+
 @observe_compat_facade("MoviePilotServerHelper")
 class MoviePilotServerHelper:
     """
@@ -262,6 +268,8 @@ class MoviePilotServerHelper:
                 raise ValueError("通知接入凭据无效或已停用，请联系中心运营者")
             if code == 429:
                 raise ValueError("消息中心请求过于频繁，请稍后重试")
+            if code == 422:
+                raise RelayFieldRejectedError(f"私有通知服务请求失败（{code}）")
             raise ValueError(f"私有通知服务请求失败（{code}）")
         try:
             return _response_mapping(response)

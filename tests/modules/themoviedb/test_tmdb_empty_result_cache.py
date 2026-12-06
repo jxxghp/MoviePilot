@@ -44,11 +44,12 @@ def _make_tmdb() -> TMDb:
     return tmdb
 
 
-def test_empty_result_cache_ttl_is_thirty_minutes():
+def test_empty_result_cache_ttl_outlives_rss_refresh_interval():
     """
-    空结果缓存的独立过期时间应为 30 分钟。
+    空结果缓存的独立过期时间默认 2 小时，需长于 RSS 订阅刷新间隔，避免每轮刷新都重新确认同一批未命中。
     """
-    assert settings.EMPTY_RESULT_CACHE_TTL == 30 * 60
+    assert settings.EMPTY_RESULT_CACHE_TTL == 2 * 60 * 60
+    assert settings.EMPTY_RESULT_CACHE_TTL > settings.SUBSCRIBE_RSS_INTERVAL * 60
 
 
 def test_empty_result_snapshot_predicate():
@@ -148,3 +149,107 @@ def test_async_empty_result_is_cached_with_short_ttl():
     with patch.object(TMDb, "_async_request_once", return_value=fake) as req:
         asyncio.run(tmdb.async_request("GET", url, None, None))
     assert req.call_count == 1
+
+
+def test_recognize_media_caches_confirmed_empty_name_search_and_skips_network_error():
+    """
+    名称识别确认全部无结果（{}）时写入短 TTL 负缓存，后续直接命中缓存；
+    任一步骤网络错误（None）时不写入负缓存，保留重试机会。
+    """
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.domain.meta.metavideo import MetaVideo
+    from app.modules.themoviedb import TheMovieDbModule
+    from app.modules.themoviedb.cache import TmdbCache
+    from app.schemas.types import MediaType
+
+    module = TheMovieDbModule()
+    module.cache = TmdbCache()
+    module.cache.clear()
+    fake_tmdb = MagicMock()
+    fake_tmdb.match.return_value = {}
+    fake_tmdb.match_multi.return_value = {}
+    module._tmdb = fake_tmdb  # noqa: SLF001
+
+    meta_miss = MetaVideo("Total.Soccer.2026.1080p.HDTV-Group.mkv", isfile=True)
+    meta_miss.type = MediaType.MOVIE
+    assert module.recognize_media(meta=meta_miss) is None
+    first_calls = fake_tmdb.match.call_count + fake_tmdb.match_multi.call_count
+    assert first_calls >= 1
+
+    # 第二次识别应命中负缓存，不再回源 TMDB
+    assert module.recognize_media(meta=meta_miss) is None
+    assert fake_tmdb.match.call_count + fake_tmdb.match_multi.call_count == first_calls
+
+    # 网络错误（返回 None）不得写入负缓存
+    fake_tmdb_err = MagicMock()
+    fake_tmdb_err.match.return_value = None
+    fake_tmdb_err.match_multi.return_value = None
+    module._tmdb = fake_tmdb_err  # noqa: SLF001
+    meta_err = MetaVideo("Transient.Network.Error.2026.mkv", isfile=True)
+    meta_err.type = MediaType.MOVIE
+    assert module.recognize_media(meta=meta_err) is None
+    err_calls_1 = fake_tmdb_err.match.call_count + fake_tmdb_err.match_multi.call_count
+    assert err_calls_1 >= 1
+    assert module.recognize_media(meta=meta_err) is None
+    assert fake_tmdb_err.match.call_count + fake_tmdb_err.match_multi.call_count > err_calls_1
+
+    # 异步识别同样按确认空结果写入短 TTL 负缓存
+    fake_async_tmdb = MagicMock()
+    fake_async_tmdb.async_match = AsyncMock(return_value={})
+    fake_async_tmdb.async_match_multi = AsyncMock(return_value={})
+    module._tmdb = fake_async_tmdb  # noqa: SLF001
+    meta_async = MetaVideo("Async.Unknown.Noise.2026.mkv", isfile=True)
+    meta_async.type = MediaType.MOVIE
+    assert asyncio.run(module.async_recognize_media(meta=meta_async)) is None
+    async_calls = fake_async_tmdb.async_match.call_count + fake_async_tmdb.async_match_multi.call_count
+    assert async_calls >= 1
+    assert asyncio.run(module.async_recognize_media(meta=meta_async)) is None
+    assert fake_async_tmdb.async_match.call_count + fake_async_tmdb.async_match_multi.call_count == async_calls
+    module.cache.clear()
+
+
+def test_negative_cache_entries_do_not_dirty_or_trigger_disk_save():
+    """
+    新增负识别缓存条目（id=0）只驻留内存/Redis，不应污染 _expires_at 或触发全量 pickle 落盘；
+    覆盖已有正缓存条目时仍应标脏并在落盘时剔除旧正缓存。
+    """
+    from app.domain.meta.metavideo import MetaVideo
+    from app.modules.themoviedb.cache import TmdbCache
+    from app.schemas.types import MediaType
+
+    cache = TmdbCache()
+    cache.clear()
+
+    positive_meta = MetaVideo("Valid.Show.2026.S01E01.1080p.mkv", isfile=True)
+    positive_meta.type = MediaType.TV
+    cache.update(
+        positive_meta,
+        {
+            "id": 999001,
+            "media_type": MediaType.TV,
+            "name": "Valid Show",
+            "first_air_date": "2026-01-01",
+            "poster_path": "/p.jpg",
+            "backdrop_path": "/b.jpg",
+        },
+    )
+    cache.save(force=True)
+    assert cache._dirty is False  # noqa: SLF001
+
+    # 新增负缓存条目：不应标脏、不应触发全量 pickle 落盘
+    negative_meta = MetaVideo("Pure.Noise.2026.1080p.mkv", isfile=True)
+    negative_meta.type = MediaType.MOVIE
+    cache.update(negative_meta, {})
+    assert cache.get(negative_meta) == {"id": 0}
+    assert cache._dirty is False  # noqa: SLF001
+    if cache._file_cache is not None:  # noqa: SLF001
+        with patch.object(cache._file_cache, "set", wraps=cache._file_cache.set) as spy_set:  # noqa: SLF001
+            cache.save()
+            assert spy_set.call_count == 0
+
+    # 用负缓存覆盖已有正缓存时，必须标脏以同步清理磁盘上的旧正缓存
+    cache.update(positive_meta, {})
+    assert cache._dirty is True  # noqa: SLF001
+    cache.clear()
+

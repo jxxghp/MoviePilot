@@ -10,6 +10,7 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import (
     Any,
@@ -295,10 +296,12 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         owner_name = plugin_id
         if plugin and callable(getattr(plugin, "get_name", None)):
             owner_name = plugin.get_name()
+        event_scope = getattr(getattr(self, "_plugin_runtime", None), "event_scope", None)
         return EventHandlerBinding(
             instance=plugin,
             owner_name=owner_name,
             run_sync_in_threadpool=True,
+            event_scope=partial(event_scope, plugin) if event_scope else None,
         )
 
     def init_config(self) -> None:

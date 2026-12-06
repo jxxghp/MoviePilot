@@ -29,6 +29,9 @@ class _FakeAliPanStream:
     """
 
     def __init__(self, payload: bytes) -> None:
+        """
+        保存用于验证阿里云盘下载路径及完整内容的固定字节。
+        """
         self._payload = payload
 
     def raise_for_status(self) -> None:
@@ -62,6 +65,9 @@ class _FakeU115Stream:
     """
 
     def __init__(self, payload: bytes) -> None:
+        """
+        保存用于验证 115 下载路径及完整内容的固定字节。
+        """
         self._payload = payload
 
     def raise_for_status(self) -> None:
@@ -101,6 +107,9 @@ class _FakeU115RequestUtils:
     """
 
     def __init__(self, payload: bytes) -> None:
+        """
+        保存流响应内容及待核对的请求记录，不发起真实 HTTP 请求。
+        """
         self._payload = payload
         self.requests: list[tuple[str, bool]] = []
 
@@ -145,7 +154,7 @@ def test_build_download_path_strips_remote_directory_segments(
     """
     本地下载路径应剥离远端文件名中的目录片段。
     """
-    storage = Rclone.__new__(Rclone)
+    storage = Rclone()
     fileitem = schemas.FileItem(path=f"/remote/{expected}", name=name)
 
     local_path = storage._build_download_path(fileitem, tmp_path)
@@ -161,7 +170,7 @@ def test_build_download_path_rejects_unsafe_filename(
     """
     本地下载路径应拒绝无法安全落盘的文件名。
     """
-    storage = Rclone.__new__(Rclone)
+    storage = Rclone()
     fileitem = schemas.FileItem(path="/remote/proof.txt", name=name)
 
     assert storage._build_download_path(fileitem, tmp_path) is None
@@ -257,7 +266,7 @@ def test_rclone_download_uses_sanitized_target_path(tmp_path: Path) -> None:
     """
     rclone 下载应把清洗后的本地路径传给 copyto。
     """
-    storage = Rclone.__new__(Rclone)
+    storage = Rclone()
     fileitem = schemas.FileItem(
         storage="rclone",
         type="file",
@@ -268,6 +277,9 @@ def test_rclone_download_uses_sanitized_target_path(tmp_path: Path) -> None:
     captured_cmd: dict[str, list[str]] = {}
 
     def fake_popen(cmd: list[str], *args: object, **kwargs: object) -> _FakeRcloneProcess:
+        """
+        记录规范化后的 Rclone 下载命令并返回内存进程替身。
+        """
         captured_cmd["cmd"] = cmd
         return _FakeRcloneProcess()
 

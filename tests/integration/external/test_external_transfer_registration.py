@@ -20,9 +20,11 @@ from pydantic import ValidationError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
+from app.application.storage import StorageHelper
 from app.db.models.transferhistory import TransferHistory
 from app.schemas import history as history_schema
 from app.schemas.file import FileItem
+from app.schemas.system import StorageConf
 
 
 def _request(**changes):
@@ -816,6 +818,103 @@ def test_external_declaration_is_frozen_before_file_io(
 
     result = _command(registration_modules, scope, query).execute(request, _actor(registration_modules))
     assert result.history.title == "A"
+
+
+@pytest.mark.parametrize("storage", ["smb", "nas-home", "nas-backup"])
+def test_remote_registration_binds_both_sides_before_io_and_keeps_accounts_independent(
+    monkeypatch, registration_modules, registration_store, storage,
+):
+    """
+    两次远端查询之间改序仍保存原账号，下一请求按新首项登记独立同路径记录。
+    """
+    sessions, scope = registration_store
+    accounts = [StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")]
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: list(accounts)))
+    expected = "nas-home" if storage == "smb" else storage
+    seen = []
+
+    def query(reference, path):
+        """
+        第一次查询后重排账号；文件事实仍携带当前请求的精确身份。
+        """
+        seen.append(reference)
+        if len(seen) == 1:
+            accounts.reverse()
+        return FileItem(storage=reference, path=str(path), type="file", size=4, fileid="same-id")
+
+    request = _request(src_storage=storage, dest_storage=storage)
+    command = _command(registration_modules, scope, query)
+    result = command.execute(request, _actor(registration_modules))
+    assert seen == [expected, expected]
+    assert result.history.src_storage == result.history.dest_storage == expected
+    assert result.history.src_fileitem["storage"] == result.history.dest_fileitem["storage"] == expected
+    assert request.src_storage == request.dest_storage == storage
+    other = "nas-backup" if expected == "nas-home" else "nas-home"
+    result2 = command.execute(_request(src_storage=other, dest_storage=other), _actor(registration_modules))
+    assert result2.created and result2.history.id != result.history.id
+    with sessions() as session:
+        assert {row.src_storage for row in session.scalars(select(TransferHistory))} == {"nas-home", "nas-backup"}
+
+
+@pytest.mark.parametrize("late_legacy_lookup", [False, True])
+def test_registration_legacy_receipt_belongs_to_first_only_and_is_not_rewritten(
+    monkeypatch, registration_modules, registration_store, late_legacy_lookup,
+):
+    """
+    旧外部登记只对首实例幂等，写事务重查也保留旧 JSON；第二实例仍可独立登记。
+    """
+    sessions, scope = registration_store
+    accounts = []
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: list(accounts)))
+
+    def query(storage, path):
+        """
+        提供可校验的相同文件事实，避免访问任何真实账号。
+        """
+        return FileItem(storage=storage, path=str(path), type="file", size=4)
+
+    command = _command(registration_modules, scope, query)
+    old = command.execute(_request(src_storage="smb", dest_storage="smb"), _actor(registration_modules))
+    original = dict(old.history.src_fileitem)
+    accounts.extend([StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")])
+    if late_legacy_lookup:
+        repository = registration_modules[1].SessionTransferRegistrationRepository
+        get_by_source = repository.get_by_source
+        missed = []
+
+        def delayed(self, src, storage):
+            """
+            模拟读阶段未看到旧行，要求写事务再次检查兼容键。
+            """
+            if storage == "smb" and not missed:
+                missed.append(True)
+                return None
+            return get_by_source(self, src, storage)
+
+        monkeypatch.setattr(repository, "get_by_source", delayed)
+    reused = command.execute(_request(src_storage="nas-home", dest_storage="nas-home"), _actor(registration_modules))
+    assert not reused.created and reused.history.id == old.history.id
+    assert reused.history.src_storage == reused.history.dest_storage == "smb"
+    separate = command.execute(_request(src_storage="nas-backup", dest_storage="nas-backup"), _actor(registration_modules))
+    assert separate.created and separate.history.id != old.history.id
+    with sessions() as session:
+        rows = list(session.scalars(select(TransferHistory)))
+        assert len(rows) == 2
+        assert session.get(TransferHistory, old.history.id).src_fileitem == original
+
+
+def test_registration_rejects_same_address_hidden_by_type_alias(monkeypatch, registration_modules, registration_store):
+    """
+    类型与精确 ID 指向同一账号时，不能借不同拼写登记同一文件。
+    """
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: [StorageConf(id="nas-home", type="smb")]))
+    query = Mock()
+    with pytest.raises(registration_modules[0].RegistrationValidationError, match="同一地址"):
+        _command(registration_modules, registration_store[1], query).execute(
+            _request(src="/same.mkv", dest="/same.mkv", src_storage="smb", dest_storage="nas-home"),
+            _actor(registration_modules),
+        )
+    query.assert_not_called()
 
 
 def test_registration_migration_preserves_old_rows_and_unique_source(tmp_path):

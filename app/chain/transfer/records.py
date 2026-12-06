@@ -17,6 +17,7 @@ from app.application.history import (
     TransferHistorySnapshot,
 )
 from app.application.history.retry import clear_transfer_failures, resolve_history
+from app.application.storage import StorageSnapshot
 from app.application.transfer.execution import (
     TransferExecutionRepository,
 )
@@ -448,9 +449,17 @@ class ManualHistoryMixin(_TransferOwnerBase):
             fileitem: FileItem,
             transfer_history_oper: TransferHistoryRepository,
             include_move_dest: bool = False,
+            *,
+            storage_aliases: tuple[str, ...] = (),
     ) -> Optional[TransferHistorySnapshot]:
         """
-        查询文件源路径历史，并兼容从成功移动后的目标现址重新整理。
+        查询同一账号的源历史及成功移动目标，首项可只读兼容旧类型身份。
+
+        :param fileitem: 当前文件及其已经固定的存储身份
+        :param transfer_history_oper: 历史查询仓储
+        :param include_move_dest: 是否从成功移动目标现址查找历史
+        :param storage_aliases: 请求入口确认的首项兼容身份
+        :return: 命中的原始历史快照，不改写其存储或文件字典
         """
         if not fileitem.path:
             return None
@@ -460,50 +469,72 @@ class ManualHistoryMixin(_TransferOwnerBase):
             fileitem.path,
             storage=fileitem.storage,
             transfer_history_oper=transfer_history_oper,
+            **({"storage_aliases": storage_aliases} if any(alias != fileitem.storage for alias in storage_aliases) else {}),
         )
         if history or not include_move_dest:
             return history
 
-        history = transfer_history_oper.get_by_dest(
-            fileitem.path,
-            storage=fileitem.storage,
-        )
-        return history if self._is_successful_move_history(history) else None
+        for reference in dict.fromkeys((fileitem.storage, *storage_aliases)):
+            history = transfer_history_oper.get_by_dest(fileitem.path, storage=reference)
+            if self._is_successful_move_history(history):
+                return history
+        return None
 
-    def _has_successful_manual_transfer_history(self, fileitem: FileItem) -> bool:
+    def _has_successful_manual_transfer_history(self, fileitem: FileItem, *, storage_aliases: tuple[str, ...] = ()) -> bool:
         """
         仅为跳过选项匹配同存储的成功历史，源失败记录不得遮蔽成功移动目标。
+
+        :param fileitem: 当前账号内的文件或目录
+        :param storage_aliases: 入口确认的首实例兼容身份
+        :return: 是否存在成功源记录或成功移动目标记录
         """
-        return bool(self._get_successful_manual_transfer_histories(fileitem))
+        return bool(self._get_successful_manual_transfer_histories(fileitem, storage_aliases=storage_aliases))
 
     def _get_successful_manual_transfer_histories(
             self, fileitem: FileItem, recursive: bool = False,
+            *, storage_aliases: tuple[str, ...] = (),
     ) -> List[TransferHistorySnapshot]:
         """
         统一界面检测与候选过滤；候选目录本身按路径匹配，只有界面目录检测递归。
+
+        :param fileitem: 当前账号内的文件或目录
+        :param recursive: 是否递归查询目录边界内的成功记录
+        :param storage_aliases: 入口确认的首实例兼容身份
+        :return: 按历史主键去重的原始快照
         """
         if not fileitem.path:
             return []
         repository = self.transfer_history_repository
         storage = fileitem.storage or "local"
-        histories = repository.list_success_by_src(fileitem.path, storage=storage, recursive=recursive)
-        histories.extend(repository.list_success_move_by_dest(fileitem.path, storage=storage, recursive=recursive))
-        return histories
+        histories: Dict[int, TransferHistorySnapshot] = {}
+        for reference in dict.fromkeys((storage, *storage_aliases)):
+            matched = repository.list_success_by_src(fileitem.path, storage=reference, recursive=recursive)
+            matched.extend(repository.list_success_move_by_dest(fileitem.path, storage=reference, recursive=recursive))
+            histories.update((history.id, history) for history in matched)
+        return list(histories.values())
 
     def _filter_manual_transfer_history(
             self,
             fileitems: List[Tuple[FileItem, bool]],
             skip_success: bool,
             record_skipped: Callable[[FileItem], None],
+            *, storage_snapshot: Optional[StorageSnapshot] = None,
     ) -> List[Tuple[FileItem, bool]]:
         """
         规划前过滤成功记录，预览和执行共用候选范围，保留失败项的既有重试规则。
+
+        :param fileitems: 候选文件及蓝光目录标记
+        :param skip_success: 是否跳过已有成功记录
+        :param record_skipped: 对命中记录的候选报告跳过
+        :param storage_snapshot: 本次请求的固定账号及首项别名表
+        :return: 未命中成功记录的候选
         """
         if not skip_success:
             return fileitems
         pending = []
         for fileitem, bluray_dir in fileitems:
-            if self._has_successful_manual_transfer_history(fileitem):
+            aliases = storage_snapshot.get_aliases(fileitem.storage or "local") if storage_snapshot else ()
+            if self._has_successful_manual_transfer_history(fileitem, **({"storage_aliases": aliases} if aliases else {})):
                 record_skipped(fileitem)
             else:
                 pending.append((fileitem, bluray_dir))
@@ -520,12 +551,14 @@ class ManualHistoryMixin(_TransferOwnerBase):
         :return: 去重后的成功整理记录
         """
         histories: Dict[int, TransferHistorySnapshot] = {}
+        storage_snapshot = StorageSnapshot.capture()
         for fileitem in fileitems or []:
             if not fileitem or not fileitem.path:
                 continue
             matched_histories = self._get_successful_manual_transfer_histories(
                 fileitem,
                 recursive=fileitem.type == "dir",
+                storage_aliases=storage_snapshot.get_aliases(fileitem.storage or "local"),
             )
 
             for history in matched_histories:
@@ -558,6 +591,7 @@ class ManualHistoryMixin(_TransferOwnerBase):
             self,
             history: TransferHistorySnapshot,
             transfer_history_oper: TransferHistoryRepository,
+            *, storage_snapshot: Optional[StorageSnapshot] = None,
     ) -> Tuple[bool, str]:
         """
         显式重新规划先原子放弃无有效租约的旧任务，再清理历史和旧目标。
@@ -568,6 +602,7 @@ class ManualHistoryMixin(_TransferOwnerBase):
 
         :param history: 用户明确要求重新整理的历史快照
         :param transfer_history_oper: 删除历史所用的仓储端口
+        :param storage_snapshot: 新请求入口身份表，清理旧类型目标时也固定同一次首项
         :return: 是否完成旧历史清理及可向用户展示的失败原因
         """
         task_id = getattr(history, "transfer_task_id", None)
@@ -587,6 +622,8 @@ class ManualHistoryMixin(_TransferOwnerBase):
             if not isinstance(history.dest_fileitem, dict):
                 return False, "目标文件历史数据无效，请删除该整理记录后从文件管理重新整理"
             dest_fileitem = FileItem.model_validate(history.dest_fileitem)
+            if storage_snapshot is not None:
+                dest_fileitem = storage_snapshot.bind_fileitem(dest_fileitem)
             if not dest_fileitem.storage or not dest_fileitem.path:
                 return False, "目标文件历史数据缺少存储或路径，请检查该整理记录"
             storage_chain = StorageChain()

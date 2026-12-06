@@ -516,12 +516,14 @@ def test_cache_update_writes_nothing_for_connection_error_sentinel():
     """
     cache = object.__new__(TmdbCache)
     cache._cache = Mock()
+    cache._negative = Mock()
     meta = MetaInfo(title="测试标题")
     meta.tmdbid = 98865
 
     cache.update(meta, None)
 
     cache._cache.set.assert_not_called()
+    cache._negative.set.assert_not_called()
 
 
 def test_cache_update_still_writes_negative_cache_for_confirmed_empty_result():
@@ -531,11 +533,14 @@ def test_cache_update_still_writes_negative_cache_for_confirmed_empty_result():
     """
     cache = object.__new__(TmdbCache)
     cache._cache = Mock()
+    cache._cache.get.return_value = None
+    cache._negative = Mock()
     meta = MetaInfo(title="测试标题")
     meta.tmdbid = 98865
 
     cache.update(meta, {})
 
-    cache._cache.set.assert_called_once()
-    args, _kwargs = cache._cache.set.call_args
+    cache._cache.set.assert_not_called()
+    cache._negative.set.assert_called_once()
+    args, _kwargs = cache._negative.set.call_args
     assert args[1] == {"id": 0}

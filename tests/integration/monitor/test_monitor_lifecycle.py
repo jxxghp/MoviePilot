@@ -5,16 +5,20 @@
 import asyncio
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
+from app.application.storage import StorageHelper, StorageModuleCallPolicy, normalize_storage_configurations
 from app.foundation.singleton import SingletonClass
 from app.monitor.monitor import Monitor
 from app.monitor.recovery import RecoveryExecutor, RecoveryState
 from app.monitor.snapshot import SnapshotStore
+from app.schemas.system import StorageConf, TransferDirectoryConf
+from app.schemas.types import SystemConfigKey
 from app.startup.initializers.monitor import init_monitor, stop_monitor
 
 
@@ -53,8 +57,8 @@ def test_remote_monitor_missing_file_count_uses_initial_interval(monkeypatch):
     monitor = _build_monitor()
     monitor._store = MagicMock()
     monitor._store.load.return_value = {"version": SnapshotStore.VERSION, "file_count": None}
-    directory = SimpleNamespace(download_path="/remote/inbox", library_path="/remote/library",
-                                monitor_type="monitor", storage="smb", monitor_mode=None)
+    directory = TransferDirectoryConf(download_path="/remote/inbox", library_path="/remote/library",
+                                      monitor_type="monitor", storage="smb", monitor_mode=None)
     helper = SimpleNamespace(get_download_dirs=MagicMock(return_value=[directory]))
     monkeypatch.setattr("app.monitor.monitor.DirectoryHelper", MagicMock(return_value=helper))
     monkeypatch.setattr("app.monitor.monitor.MessageHelper", MagicMock())
@@ -66,6 +70,55 @@ def test_remote_monitor_missing_file_count_uses_initial_interval(monkeypatch):
     assert polling.kwargs["minutes"] == SnapshotStore.adjust_interval(0)
     assert polling.kwargs["kwargs"]["storage"] == "smb"
     scheduler.start.assert_called_once()
+
+
+@pytest.mark.parametrize("same_account_nested", [False, True])
+@pytest.mark.parametrize("outer_plugin", [False, True])
+def test_monitor_startup_freezes_accounts_deduplicates_aliases_and_checks_nested_paths_per_account(
+    monkeypatch, same_account_nested, outer_plugin,
+):
+    """
+    启动中改序不改变已分配账号；仅同账号禁止媒体库嵌套，别名与 ID 合并同一监控。
+    """
+    original = StorageConf(**normalize_storage_configurations([{"type": "smb"}])[0])
+    accounts = [original, StorageConf(id="nas-backup", type="smb")]
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: list(accounts)))
+    directory = TransferDirectoryConf(storage="smb", download_path="/downloads", monitor_type="monitor",
+        library_storage=original.id if same_account_nested else "nas-backup", library_path="/downloads/library")
+    directories = [directory]
+    if not same_account_nested:
+        directories.extend([
+            directory.model_copy(update={"storage": original.id}),
+            TransferDirectoryConf(storage="nas-backup", download_path="/downloads", monitor_type="monitor",
+                                  library_storage="nas-backup", library_path="/library"),
+        ])
+
+    def download_dirs():
+        """
+        在生命周期读取完身份之后重排配置，验证监控候选使用入口冻结映射。
+        """
+        accounts.reverse()
+        return directories
+
+    monitor = _build_monitor()
+    monitor._store = MagicMock()
+    monitor._store.load.return_value = None
+    monkeypatch.setattr("app.monitor.monitor.DirectoryHelper", lambda: SimpleNamespace(get_download_dirs=download_dirs))
+    monkeypatch.setattr("app.monitor.monitor.MessageHelper", MagicMock())
+    scheduler = MagicMock()
+    scheduler.get_jobs.side_effect = lambda: scheduler.add_job.call_args_list
+    monkeypatch.setattr("app.monitor.monitor.BackgroundScheduler", lambda **_kwargs: scheduler)
+    accounts.reverse()
+    old_request = StorageModuleCallPolicy("smb")
+    accounts.reverse()
+    with old_request.reference_scope() if outer_plugin else nullcontext():
+        assert monitor._Monitor__initialize_monitors()
+    polling = [call for call in scheduler.add_job.call_args_list if call.args[0] == monitor.polling_observer]
+    assert [call.kwargs["kwargs"]["storage"] for call in polling] == ([] if same_account_nested else [original.id, "nas-backup"])
+    assert [call.kwargs["id"] for call in polling] == ([] if same_account_nested else [f"monitor_{original.id}", "monitor_nas-backup"])
+    monitor._store.configure_storage_aliases.assert_called_once_with({original.id: "smb"})
+    assert directory.storage == "smb" and accounts[0].id == "nas-backup"
+    assert SystemConfigKey.Storages.value in Monitor.CONFIG_WATCH
 
 
 def _blocking_watcher(mon_path: Path):

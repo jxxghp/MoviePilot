@@ -5,6 +5,7 @@
 import hashlib
 import json
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional, cast
@@ -43,6 +44,7 @@ from app.domain.episode import format_ranges
 from app.domain.search import UNMATCHED_PAGE_LIMIT, SearchCollection, SearchSourceCursor
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
+from app.runtime.thread import ThreadHelper
 from app.schemas.types import MediaType, SystemConfigKey
 
 SEARCH_SLICE_SECONDS = 60
@@ -58,6 +60,11 @@ RECOVERY_ATTEMPTS = 3
 LONG_WAIT_SECONDS = 600.0
 # 等待超过该秒数才写入常规日志；更短的停顿是正常搜索节奏，只写调试日志。
 VISIBLE_WAIT_SECONDS = 120.0
+# 一批最多几个来源同时在网络上取页：只并发不同站点，同一站点的来源始终串行。
+# 取 4 是因为一遍来源的站点等待大致降到四分之一，60 秒时间片通常够走完一遍；
+# 再放大一方面受同站串行和共享线程池容量限制，另一方面会让同站多关键词更容易
+# 撞上站点请求间隔，反而把整轮推迟到下一次搜索。
+SOURCE_FETCH_CONCURRENCY = 4
 # 站点出错暂停或要等太久时，来源在本轮记为这两类结果并跳过；下一轮重新搜索。
 SKIPPED_THIS_ROUND = frozenset({"unavailable", "deferred"})
 # 等待原因给用户看的说明，接在站点名后面。
@@ -111,6 +118,21 @@ class ScanPage:
     retry_at: Optional[str] = None
     wait_reason: Optional[str] = None
     unavailable: Optional[SubscriptionSiteBudgetUnavailable] = None
+
+
+@dataclass(frozen=True, slots=True)
+class _PrefetchedPage:
+    """
+    已经并发取回、等待按原顺序处理的来源页。
+
+    :param page: 结果对应的请求页号；与来源当前待请求页不一致时作废
+    :param result: 取回的原始页事实；取页抛出异常时为 None
+    :param error: 取页抛出的异常，留到该来源原本的处理顺序再抛出
+    """
+
+    page: int
+    result: Optional[ScanPage] = None
+    error: Optional[Exception] = None
 
 
 class SearchSources:
@@ -284,6 +306,9 @@ class SearchScan:
         # 暂缓目标的原因与最早重试时间随检查点保存，不能当成已提交或站点限流。
         self.cooldowns: dict[str, tuple[Optional[str], Optional[str]]] = {}
         self.sources = SearchSources(owner, plan)
+        # 并发取回但尚未处理的来源页，以及仍在途的取页请求；只存在于本进程，不进检查点。
+        self._prefetched: dict[str, _PrefetchedPage] = {}
+        self._inflight: dict[str, tuple[int, Future[ScanPage]]] = {}
         self._media_identity = encode_search_state({
             "source": self.media.media_source, "id": self.media.media_id, "type": self.media.type,
             "season": self.media.season, "episode_group": self.media.episode_group,
@@ -518,13 +543,81 @@ class SearchScan:
         return (self.plan.area == "imdbid" and bool(self.media.imdb_id) and not self.full
                 and not self.collection.fallback and not key.startswith("plugin:"))
 
+    def _page(self, key: str, page: int) -> ScanPage:
+        """
+        取来源的当前页：先用已并发取回的结果，没有就在调用线程自己请求。
+
+        :param key: 当前处理的搜索来源
+        :param page: 来源当前待请求的页号
+        """
+        prefetched = self._prefetched.pop(key, None)
+        if prefetched is None or prefetched.page != page:
+            return self.sources.fetch(key, page, budget=self._budget())
+        if prefetched.error is not None:
+            # 并发取页的异常保留到该来源原本的处理顺序，和串行取页抛出的时机一致。
+            raise prefetched.error
+        return cast(ScanPage, prefetched.result)
+
+    def _start_prefetch(self, pending_keys: list[str]) -> None:
+        """
+        为后续来源并发开始网络取页，一批全部取回后才开始下一批。
+
+        同一站点不并发：一批里每个站点最多一个来源，站点请求间隔仍由站点预算按站点结算。
+
+        :param pending_keys: 本轮尚未处理的来源，按原处理顺序排列
+        """
+        if self._inflight or self._prefetched or not pending_keys:
+            return
+        budget = self._budget()
+        now_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        claimed: set[str] = set()
+        for key in pending_keys:
+            if len(self._inflight) >= SOURCE_FETCH_CONCURRENCY:
+                return
+            site = self.queries[key]["site"]
+            retry_at = self.retry.get(key)
+            if site in claimed or (retry_at and retry_at > now_at):
+                continue
+            claimed.add(site)
+            page = self.collection.sources[key].page_to_request(time.time())
+            try:
+                future = ThreadHelper().submit(self.sources.fetch, key, page, budget=budget)
+            except RuntimeError:
+                # 共享线程池正在关停：本轮不再并发，剩下的来源由调用线程逐个请求。
+                return
+            self._inflight[key] = (page, future)
+
+    def _collect_prefetch(self) -> None:
+        """
+        在调用线程收口全部在途取页，之后的处理和重取原页都不会与并发请求抢同一个站点。
+        """
+        for key, (page, future) in list(self._inflight.items()):
+            del self._inflight[key]
+            self._prefetched[key] = self._resolve_prefetch(key, page, future)
+
+    def _resolve_prefetch(self, key: str, page: int, future: Future[ScanPage]) -> _PrefetchedPage:
+        """
+        取回一个在途结果；共享线程池没能开始的请求改在调用线程补做，不会相互等待。
+
+        :param key: 在途取页所属的搜索来源
+        :param page: 在途取页的页号
+        :param future: 共享线程池中的取页任务
+        """
+        try:
+            if future.cancel():
+                return _PrefetchedPage(page, self.sources.fetch(key, page, budget=self._budget()))
+            return _PrefetchedPage(page, future.result())
+        except Exception as error:  # noqa: BLE001
+            # 取页异常不在这里改变任何状态，留到该来源原本的处理顺序抛出。
+            return _PrefetchedPage(page, error=error)
+
     def step(self, key: str) -> bool:
         """
         执行来源的当前一页并先保存结果，再决定是否续页。
         """
         source = self.collection.sources[key]
         page = source.page_to_request(time.time())
-        result = self.sources.fetch(key, page, budget=self._budget())
+        result = self._page(key, page)
         observation = result.observation
         if result.retry_at:
             self._record_budget_wait(key, result)
@@ -933,33 +1026,59 @@ class SearchScan:
                          started: float) -> bool:
         """
         各来源执行当前一页，处理后才续页；时间片在安全边界交还队列。
+
+        只有网络取页在不同站点之间并发，识别、收集、择源和检查点仍按来源顺序串行。
         """
         advanced = False
-        for key in keys:
-            if self._stopping():
-                return advanced
-            retry_at = self.retry.get(key)
-            if retry_at and retry_at > datetime.now(timezone.utc).isoformat(timespec="seconds"):
-                continue
-            advanced = self.step(key) or advanced
-            ready = self.collection.ready(full=self.full)
-            if not self.complete_scan and self.collection.first_pages_ready():
-                if not self.first_pass_done:
-                    self.first_pass_done = True
-                    ready |= self._first_pass_targets()
-                elif (not self.full and self.collection.pending and self.collection.unreleased()
-                      and self.collection.pending <= self._covered_targets()):
-                    # 已就绪集都有候选、其余缺集均为站点未收录时，提交后即可结束本轮；
-                    # 否则来源无法累积关闭证据，只能翻到页数上限才释放这些集。
-                    ready |= self.collection.pending
-            if ready:
-                self.choose(ready, submit)
-            if self.execution and time.monotonic() - started >= SEARCH_SLICE_SECONDS:
-                self._defer()
-            # 提交后可能只剩站点尚未收录的缺集；本批来源列表仍是提交前按旧缺集选出的。
-            if ready and not self.collection.active_sources(full=self.full):
-                break
+        active = set(keys)
+        # 上一批没走到的预取页只对本批仍要搜索的来源有效，否则会一直占住下一批并发额度。
+        self._prefetched = {key: cached for key, cached in self._prefetched.items() if key in active}
+        try:
+            for position, key in enumerate(keys):
+                if self._stopping():
+                    return advanced
+                # 先收口上一批并发取页，之后的识别、择源和重取原页都不与在途请求抢同一个站点。
+                self._collect_prefetch()
+                retry_at = self.retry.get(key)
+                if retry_at and retry_at > datetime.now(timezone.utc).isoformat(timespec="seconds"):
+                    # 站点已进入等待，先前并发取回的页作废，下一轮重新请求。
+                    self._prefetched.pop(key, None)
+                    continue
+                advanced = self.step(key) or advanced
+                chosen = self._settle_ready(submit)
+                if self.execution and time.monotonic() - started >= SEARCH_SLICE_SECONDS:
+                    self._defer()
+                # 提交后可能只剩站点尚未收录的缺集；本批来源列表仍是提交前按旧缺集选出的。
+                if chosen and not self.collection.active_sources(full=self.full):
+                    break
+                # 当前来源处理完才开始下一批：本轮已可结束或要交还队列时不会多发请求。
+                self._start_prefetch(keys[position + 1:])
+        finally:
+            # 异常或提前返回时也要收口在途请求，站点租约不能悬空到租约过期。
+            self._collect_prefetch()
         return advanced
+
+    def _settle_ready(self, submit: Callable[[list[Context], set[str]], set[str]]) -> bool:
+        """
+        按当前就绪目标提交一次。
+
+        :param submit: 择源结果的下载提交入口
+        :return: 本次确实有就绪目标并已择源提交时为 True
+        """
+        ready = self.collection.ready(full=self.full)
+        if not self.complete_scan and self.collection.first_pages_ready():
+            if not self.first_pass_done:
+                self.first_pass_done = True
+                ready |= self._first_pass_targets()
+            elif (not self.full and self.collection.pending and self.collection.unreleased()
+                  and self.collection.pending <= self._covered_targets()):
+                # 已就绪集都有候选、其余缺集均为站点未收录时，提交后即可结束本轮；
+                # 否则来源无法累积关闭证据，只能翻到页数上限才释放这些集。
+                ready |= self.collection.pending
+        if not ready:
+            return False
+        self.choose(ready, submit)
+        return True
 
     def _wait_for_long_waits(self) -> bool:
         """

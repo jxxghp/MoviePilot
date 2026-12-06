@@ -15,6 +15,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
 from app.application.history import TransferHistorySnapshot
+from app.application.storage import StorageHelper, StorageSnapshot
 from app.application.transfer import workflow as transfer_application
 from app.application.transfer.execution import (
     TransferExecutionCheckpoint,
@@ -36,7 +37,7 @@ from app.runtime.extensions.module.dispatcher import (
 )
 from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem
-from app.schemas.system import TransferDirectoryConf
+from app.schemas.system import StorageConf, TransferDirectoryConf
 from app.schemas.transfer import TransferInfo
 from tests.support.transfer.planning import (
     _bind_checkpoint,
@@ -335,7 +336,8 @@ def test_legacy_provider_cleanup_runs_before_provider_without_duplicate_intercep
         target_oper=None,
     )
 
-    assert returned is provider_result
+    assert returned == provider_result
+    assert returned is not provider_result
     assert calls == ["lookup", "cleanup", "provider"]
     chain.eventmanager.send_event.assert_not_called()
 
@@ -612,6 +614,7 @@ def test_auto_directory_provider_empty_preserves_legacy_none_values_for_fallback
         """
         核对自动目录只冻结解析目录，不改写旧 ABI 的可空参数。
         """
+        kwargs["before_invoke"]()
         calls.append("provider")
         assert kwargs["target_directory"].name == "auto-library"
         assert kwargs["target_storage"] == "alist"
@@ -664,6 +667,35 @@ def test_auto_directory_provider_empty_preserves_legacy_none_values_for_fallback
     ]
     promoted = repository.checkpoint_plan.call_args_list[1].kwargs["checkpoint"]
     assert promoted.pre_execution_cleanup_completed is True
+
+
+def test_all_legacy_providers_skipped_for_second_target_keeps_host_cleanup_responsibility(monkeypatch):
+    """
+    真实双端策略和冻结调度器全部跳过旧插件后，宿主计划不能误记已清理。
+    """
+    accounts = [StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb"),
+                StorageConf(id="local", type="local")]
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: accounts))
+    task = _task(preview=True)
+    task.meta = MetaBase("Movie.2026.mkv")
+    task.mediainfo = MediaInfo(title="Movie")
+    task.target_storage = "nas-backup"
+    task.bind_storage_identity(StorageSnapshot(accounts))
+    chain = _chain()
+    planning_input = chain._TransferChain__build_planning_input(task)
+    task.bind_planning_input(planning_input)
+    host_checkpoint = replace(_checkpoint(preview=True), planning_input=planning_input)
+    chain.plan_transfer.return_value = host_checkpoint
+    plugin = Mock(return_value=None)
+    chain._module_dispatcher = _real_dispatcher({("legacy", "旧整理插件"): {"transfer": plugin}})
+    cleanup = Mock()
+    monkeypatch.setattr(chain, "_TransferChain__prepare_legacy_provider_execution", cleanup)
+    assert chain._plan_checkpoint_and_execute(task).success is True
+    plugin.assert_not_called()
+    cleanup.assert_not_called()
+    executed = chain.execute_transfer_plan.call_args.args[0]
+    assert executed.pre_execution_cleanup_completed is False
+    assert executed.planning_input.fingerprint == planning_input.fingerprint
 
 
 def test_provider_empty_fallback_cas_failure_blocks_host_execution():

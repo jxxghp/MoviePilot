@@ -15,8 +15,8 @@ if TYPE_CHECKING:
 
 from app.adapters.network.http import HttpRequestError, RequestUtils
 from app.foundation import temporal as time_tools
-from app.foundation.singleton import WeakSingleton
-from app.modules.filemanager.storages import StorageBase, transfer_process
+from app.foundation.singleton import Singleton
+from app.modules.filemanager.storages import StorageBase, storage_authorization, transfer_process
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.runtime.stop import runtime_stop_state
@@ -24,8 +24,6 @@ from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.file import StorageUsage as _SchemaStorageUsage
 from app.schemas.types import StorageSchema
-
-lock = threading.Lock()
 
 
 class NoCheckInException(Exception):
@@ -42,7 +40,7 @@ class SessionInvalidException(Exception):
     pass
 
 
-class AliPan(StorageBase, metaclass=WeakSingleton):
+class AliPan(StorageBase, metaclass=Singleton):
     """
     通过阿里云盘开放接口管理文件、设备授权和分片传输。
 
@@ -59,11 +57,14 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
     # 下载流每次读取 10 MiB，避免一次载入整个文件。
     chunk_size = 10 * 1024 * 1024
 
-    def __init__(self) -> None:
+    def __init__(self, storage_id: Optional[str] = None) -> None:
         """
-        创建复用的 HTTP 会话和内存中的设备授权状态。
+        为绑定实例创建 HTTP 会话和独立设备授权状态。
+
+        :param storage_id: 独立存储实例 ID；省略时兼容首个阿里云盘配置
         """
-        super().__init__()
+        super().__init__(storage_id)
+        self._token_lock = threading.Lock()
         self._auth_state: dict[str, Optional[str]] = {}
         self._request_utils = RequestUtils(
             use_session=True,
@@ -124,7 +125,7 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
 
         :return: 可用访问令牌；未配置令牌时返回 None
         """
-        with lock:
+        with self._token_lock, self._configuration_scope():
             tokens = self.get_conf()
             refresh_token = tokens.get("refresh_token")
             expires_in = tokens.get("expires_in", 0)
@@ -144,6 +145,7 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
                 )
             return access_token
 
+    @storage_authorization(begin=True)
     def generate_qrcode(self) -> Tuple[dict[str, Any], str]:
         """
         创建使用 PKCE plain 校验方式的设备授权二维码。
@@ -178,7 +180,8 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
         self._auth_state = {"sid": result.get("sid"), "code_verifier": code_verifier}
         return {"codeUrl": result.get("qrCodeUrl")}, ""
 
-    def check_login(self) -> Optional[Tuple[dict[str, Any], str]]:
+    @storage_authorization()
+    def check_login(self) -> Tuple[dict[str, Any], str]:
         """
         轮询二维码状态，登录成功后持久化令牌和授权空间信息。
 
@@ -392,7 +395,7 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
             parent += "/"
         if fileinfo.get("type") == "folder":
             return _SchemaFileItem(
-                storage=self.schema.value,
+                storage=self.storage,
                 fileid=fileinfo.get("file_id"),
                 parent_fileid=fileinfo.get("parent_file_id"),
                 type="dir",
@@ -405,7 +408,7 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
             )
         else:
             return _SchemaFileItem(
-                storage=self.schema.value,
+                storage=self.storage,
                 fileid=fileinfo.get("file_id"),
                 parent_fileid=fileinfo.get("parent_file_id"),
                 type="file",
@@ -440,14 +443,16 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
 
     def init_storage(self) -> None:
         """
-        保留存储初始化入口；本后端无需额外初始化。
+        清除本实例的临时设备授权状态，不影响其他账号。
         """
-        pass
+        self._auth_state.clear()
 
     def close(self) -> None:
         """
         关闭阿里云盘 HTTP 客户端。
         """
+        super().close()
+        self.init_storage()
         self._request_utils.close()
 
     def list(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
@@ -1130,7 +1135,7 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
         if folder:
             return folder
         fileitem = _SchemaFileItem(
-            storage=self.schema.value, path="/", drive_id=self._default_drive_id
+            storage=self.storage, path="/", drive_id=self._default_drive_id
         )
         for part in path.parts[1:]:
             dir_file = __find_dir(fileitem, part)

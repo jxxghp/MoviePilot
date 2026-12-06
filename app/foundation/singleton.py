@@ -28,6 +28,13 @@ class Singleton(abc.ABCMeta, type):
         with cls._lock:
             return cls._instances.get(key)
 
+    def get_existing_instances(cls) -> tuple[object, ...]:
+        """
+        返回本类所有已物化参数实例的独立快照，不构造新资源，供所属 owner 完整关停。
+        """
+        with cls._lock:
+            return tuple(value for key, value in cls._instances.items() if key[0] is cls)
+
     def release_existing_instance(cls, instance: object) -> bool:
         """
         仅在身份匹配时释放已收敛实例，供显式生命周期重新创建实例。

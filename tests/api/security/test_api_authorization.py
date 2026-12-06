@@ -296,9 +296,9 @@ def test_system_public_setting_allows_only_non_sensitive_keys(monkeypatch):
     assert exc_info.value.detail == "配置项不存在"
 
 
-def test_system_public_setting_storages_returns_name_and_type_only(monkeypatch):
+def test_system_public_setting_storages_returns_safe_instance_metadata(monkeypatch):
     """
-    公开设置读取存储时只返回名称和类型，与 /storage/options 一致，不含连接配置。
+    公开设置读取存储时只返回实例身份、名称和类型，与选项接口一致，不含连接配置。
     """
     storages = [
         {"type": "local", "name": "本地存储", "config": {}},
@@ -319,9 +319,9 @@ def test_system_public_setting_storages_returns_name_and_type_only(monkeypatch):
     assert response.success is True
     assert response.data == {
         "value": [
-            {"name": "本地存储", "type": "local"},
-            {"name": "NAS", "type": "smb"},
-            {"name": "u115", "type": "u115"},
+            {"id": "local", "name": "本地存储", "type": "local"},
+            {"id": storage_endpoint.StorageHelper().get_storage_id("smb"), "name": "NAS", "type": "smb"},
+            {"id": storage_endpoint.StorageHelper().get_storage_id("u115"), "name": "u115", "type": "u115"},
         ]
     }
     assert response.data["value"] == [option.model_dump() for option in storage_endpoint.storage_options()]

@@ -21,6 +21,10 @@ lock = RLock()
 PERSISTENCE_VERSION = 1
 PERSISTENCE_REGION = "recognize"
 PERSISTENCE_KEY = "tmdb"
+# 未识别负缓存使用独立区域与容量：负条目体积极小但数量多，与正缓存共用 LRU 时
+# 一轮 RSS 刷新的大量未命中就会把有效识别结果全部挤出，导致后续反复回源。
+NEGATIVE_REGION = "__tmdb_cache_empty__"
+NEGATIVE_CAPACITY_FACTOR = 4
 
 
 class TmdbCache(metaclass=WeakSingleton):
@@ -39,6 +43,11 @@ class TmdbCache(metaclass=WeakSingleton):
         self.ttl = get_runtime_setting('CONF').meta
         self.region = "__tmdb_cache__"
         self._cache = TTLCache(region=self.region, maxsize=self.maxsize, ttl=self.ttl)
+        self._negative = TTLCache(
+            region=NEGATIVE_REGION,
+            maxsize=self.maxsize * NEGATIVE_CAPACITY_FACTOR,
+            ttl=get_runtime_setting('EMPTY_RESULT_CACHE_TTL'),
+        )
         self._expires_at: dict[str, float] = {}
         self._dirty = False
         self._file_cache = None
@@ -106,12 +115,21 @@ class TmdbCache(metaclass=WeakSingleton):
     def _set(self, key: str, value: dict[str, Any], ttl: Optional[int] = None) -> None:
         """
         写入单条 TMDB 识别缓存并记录其独立过期时间，未指定 ttl 时用默认有效期。
+
+        非持久化负缓存条目（无有效 ``id``）仅在覆盖已有正缓存条目时标记 ``_dirty``，
+        避免高频未命中触发无意义的全量 pickle 落盘。
         """
         ttl = self.ttl if ttl is None else ttl
+        is_redis = self._cache.is_redis()
+        had_positive = False
+        if not is_redis and not value.get("id"):
+            previous = self._cache.get(key)
+            had_positive = isinstance(previous, dict) and bool(previous.get("id"))
         self._cache.set(key, value, ttl=ttl)
-        if not self._cache.is_redis():
+        if not is_redis:
             self._expires_at[key] = time() + ttl
-            self._dirty = True
+            if value.get("id") or had_positive:
+                self._dirty = True
 
     def clear(self) -> None:
         """
@@ -119,6 +137,7 @@ class TmdbCache(metaclass=WeakSingleton):
         """
         with lock:
             self._cache.clear()
+            self._negative.clear()
             self._expires_at.clear()
             self._dirty = True
             self.save(force=True)
@@ -131,7 +150,8 @@ class TmdbCache(metaclass=WeakSingleton):
         """
         with lock:
             cache_items = []
-            for key, value in self._cache.items():
+            entries = list(self._cache.items()) + list(self._negative.items())
+            for key, value in entries:
                 if not isinstance(value, dict):
                     continue
                 media_type = value.get("type")
@@ -197,10 +217,9 @@ class TmdbCache(metaclass=WeakSingleton):
             cache_data = self._cache.get(key)
             if not cache_data and self._expires_at.pop(key, None) is not None:
                 self._dirty = True
-            if not isinstance(cache_data, dict):
-                return {}
-            if not cache_data:
-                return {}
+            if not isinstance(cache_data, dict) or not cache_data:
+                negative = self._negative.get(key)
+                return negative if isinstance(negative, dict) and negative else {}
             if self.__is_type_conflicted(meta, cache_data.get("type"), cache_data.get("id")):
                 # 脏条目不丢弃就会被无限期沿用，正确的识别逻辑永远没有执行机会
                 logger.warn(f"识别缓存类型与元数据冲突，已丢弃并重新识别：{key} -> "
@@ -219,6 +238,9 @@ class TmdbCache(metaclass=WeakSingleton):
         :return: 被删除的条目；不存在时返回空字典
         """
         with lock:
+            negative = self._negative.get(key)
+            if isinstance(negative, dict) and negative:
+                self._negative.delete(key)
             redis_data = self._cache.get(key)
             if isinstance(redis_data, dict) and redis_data:
                 self._cache.delete(key)
@@ -226,7 +248,7 @@ class TmdbCache(metaclass=WeakSingleton):
                 self._dirty = True
                 self.save(force=True)
                 return redis_data
-            return {}
+            return negative if isinstance(negative, dict) and negative else {}
 
     def modify(self, key: str, title: str) -> dict[str, Any]:
         """
@@ -277,14 +299,23 @@ class TmdbCache(metaclass=WeakSingleton):
                     "backdrop_path": info.get("backdrop_path")
                 }
                 self._set(key, cache_data)
+                # 识别成功后清除同键的未命中记录，避免管理列表与读取出现矛盾
+                self._negative.delete(key)
 
         elif info is not None:
             # None时不缓存，此时代表网络错误，允许重复请求
             with lock:
                 # 负识别缓存使用独立的短 TTL：故障期间「合法 JSON 但结果为空」会被
                 # 记为未识别，若按完整有效期固化，故障自愈后同名仍会被判无法识别；
-                # 短过期让恢复后可重新识别，真不存在的条目过期后重新确认一次即可
-                self._set(key, {"id": 0}, ttl=get_runtime_setting('EMPTY_RESULT_CACHE_TTL'))
+                # 短过期让恢复后可重新识别，真不存在的条目过期后重新确认一次即可。
+                # 负条目写入独立区域，不占用正缓存容量；同键旧的正缓存仍按原语义失效。
+                previous = self._cache.get(key)
+                if isinstance(previous, dict) and previous:
+                    self._cache.delete(key)
+                    self._expires_at.pop(key, None)
+                    if previous.get("id"):
+                        self._dirty = True
+                self._negative.set(key, {"id": 0}, ttl=get_runtime_setting('EMPTY_RESULT_CACHE_TTL'))
 
     def save(self, force: bool = False) -> None:
         """
@@ -310,12 +341,14 @@ class TmdbCache(metaclass=WeakSingleton):
 
             persisted_items = {}
             for key, value in cache_items.items():
+                if not value.get("id"):
+                    continue
                 expires_at = self._expires_at.get(key)
                 if expires_at is None:
                     expires_at = now + self.ttl
                     self._expires_at[key] = expires_at
                     self._dirty = True
-                if expires_at <= now or not value.get("id"):
+                if expires_at <= now:
                     continue
                 persisted_items[key] = {
                     "value": value,

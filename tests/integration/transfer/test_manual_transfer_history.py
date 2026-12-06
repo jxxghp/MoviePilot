@@ -2,6 +2,7 @@
 验证手动整理的历史摘要、重做确认和失效任务恢复。
 """
 
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -23,6 +24,7 @@ from app.application.history.retry import (
     max_failed_retries,
     record_transfer_failure,
 )
+from app.application.storage import StorageSnapshot
 from app.application.transfer.workflow import TransferPlanningInput
 from app.chain.transfer.facade import TransferChain
 from app.db.adapters.history.transfer import TransactionalTransferHistoryRepository
@@ -30,6 +32,7 @@ from app.db.adapters.transfer.admission import TransactionalTransferAdmissionRep
 from app.db.models.transferpending import TransferPending
 from app.db.session import SessionFactory, async_session_scope
 from app.runtime.config import settings
+from app.schemas.system import StorageConf
 from app.schemas.transfer import ManualTransferItem, TransferInfo
 from app.schemas.types import MediaSource, MediaType
 from tests.support.transfer.files import (
@@ -891,6 +894,92 @@ def test_manual_skip_success_matches_storage_and_move_destination() -> None:
             repository.delete(history.id)
 
 
+def test_instance_history_compatibility_reads_old_type_only_for_first_account(monkeypatch):
+    """
+    源和移动目标的旧类型历史只属于首实例，失败新记录不能遮蔽旧成功历史。
+    """
+    repository = _history_repository()
+    source = make_fileitem("/storage-instance-history/source.mkv").model_copy(update={"storage": "nas-home"})
+    target = source.model_copy(update={"path": "/storage-instance-history/library/target.mkv"})
+    storages = [StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")]
+    snapshot = StorageSnapshot(storages)
+    monkeypatch.setattr("app.application.storage.StorageHelper.get_storagies", lambda: list(storages))
+    histories = [repository.replace(TransferHistoryWrite(
+        src=source.path, src_storage="smb", dest=target.path, dest_storage="smb", mode="move", status=True,
+    )), repository.replace(TransferHistoryWrite(src=source.path, src_storage="nas-home", status=False))]
+    chain = make_transfer_chain()
+    chain.transfer_history_repository = repository
+    try:
+        for fileitem in (source, target):
+            assert [item.id for item in chain.get_manual_transfer_histories([fileitem])] == [histories[0].id]
+            assert chain.get_manual_transfer_histories([fileitem.model_copy(update={"storage": "nas-backup"})]) == []
+        found = chain._get_manual_transfer_history(source, repository, storage_aliases=snapshot.get_aliases(source.storage))
+        assert found.id == histories[0].id
+        assert found.src_storage == found.dest_storage == "smb"
+        found_dest = chain._get_manual_transfer_history(
+            target, repository, include_move_dest=True, storage_aliases=snapshot.get_aliases(target.storage),
+        )
+        assert found_dest.id == histories[0].id
+        assert found_dest.dest_storage == "smb"
+        second_target = target.model_copy(update={"storage": "nas-backup"})
+        assert chain._get_manual_transfer_history(
+            second_target, repository, include_move_dest=True, storage_aliases=snapshot.get_aliases(second_target.storage),
+        ) is None
+        empty_path_item = source.model_copy(update={"path": ""})
+        assert chain._get_manual_transfer_history(empty_path_item, repository, include_move_dest=True) is None
+        assert chain._get_successful_manual_transfer_histories(empty_path_item) == []
+        assert chain.get_manual_transfer_histories([empty_path_item]) == []
+        skipped = []
+        second = source.model_copy(update={"storage": "nas-backup"})
+        assert chain._filter_manual_transfer_history(
+            [(source, False), (second, False)], True, skipped.append, storage_snapshot=snapshot,
+        ) == [(second, False)]
+        assert skipped == [source]
+        storages.reverse()
+        assert chain.get_manual_transfer_histories([source]) == []
+        assert [item.id for item in chain.get_manual_transfer_histories([second])] == [histories[0].id]
+        assert repository.get(histories[0].id).src_storage == "smb"
+    finally:
+        for history in histories:
+            repository.delete(history.id)
+
+
+def test_reorganize_binds_old_target_to_entry_account_without_rewriting_history(monkeypatch):
+    """
+    查询历史后即使配置改序，清理也只操作请求入口账号且保留原历史 JSON。
+    """
+    chain = make_transfer_chain()
+    target = make_fileitem("/storage-instance-history/old-target.mkv").model_copy(update={"storage": "smb"})
+    history = SimpleNamespace(id=42, status=True, mode="copy", dest_fileitem=target.model_dump(),
+                              src="/source.mkv", src_storage="smb", transfer_task_id=None)
+    original = deepcopy(history.dest_fileitem)
+    snapshot = StorageSnapshot([StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")])
+    lookups, deleted, histories = [], [], []
+
+    def query(*, storage, path):
+        """
+        记录严格目标查询所使用的固定身份。
+        """
+        lookups.append((storage, str(path)))
+        return target.model_copy(update={"storage": storage})
+
+    monkeypatch.setattr("app.chain.transfer.records.StorageChain", lambda: SimpleNamespace(
+        get_file_item_strict=query, delete_media_file=lambda item: deleted.append(item) or True,
+    ))
+    monkeypatch.setattr("app.application.storage.StorageHelper.get_storagies", lambda: [
+        StorageConf(id="nas-backup", type="smb"), StorageConf(id="nas-home", type="smb"),
+    ])
+    state, message = chain._delete_manual_transfer_history(
+        history, SimpleNamespace(delete=histories.append), storage_snapshot=snapshot,
+    )
+    assert state is True
+    assert message == ""
+    assert lookups == [("nas-home", target.path)]
+    assert [item.storage for item in deleted] == ["nas-home"]
+    assert histories == [history.id]
+    assert history.dest_fileitem == original
+
+
 def test_manual_reorganize_removes_success_history_and_old_target(monkeypatch):
     """
     用户确认重新整理后，应清理成功历史及非移动模式旧目标再执行。
@@ -998,7 +1087,7 @@ def test_explicit_durable_reorganize_discards_old_task_and_replans(monkeypatch):
     monkeypatch.setattr(
         chain,
         "_delete_manual_transfer_history",
-        lambda history, transfer_history_oper: deleted.append(
+        lambda history, transfer_history_oper, *, storage_snapshot=None: deleted.append(
             ("history", history.id)
         ) or (True, ""),
     )
@@ -1055,7 +1144,7 @@ def test_manual_explicit_identity_replans_failed_durable_history(monkeypatch):
     monkeypatch.setattr(
         chain,
         "_delete_manual_transfer_history",
-        lambda history, transfer_history_oper: deleted.append(
+        lambda history, transfer_history_oper, *, storage_snapshot=None: deleted.append(
             ("history", history.id)
         ) or (True, ""),
     )

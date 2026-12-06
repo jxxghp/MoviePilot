@@ -237,7 +237,6 @@ def test_should_reparse_torrent_meta_avoids_redundant_global_only_reparse(
     assert _should_reparse_torrent_meta(
         matcher, target_info, target_meta, ["Target Show <> 4k >> EP+12"]
     )
-
     legacy_stub = SimpleNamespace(
         prepare=lambda title, custom_words=None: (title, ["hit"] if "S03" in title else [])
     )
@@ -247,3 +246,46 @@ def test_should_reparse_torrent_meta_avoids_redundant_global_only_reparse(
     assert not _should_reparse_torrent_meta(
         legacy_stub, unrelated_info, unrelated_meta, ["S03 => S05"]
     )
+
+
+def test_words_matcher_large_ruleset_caches_compiled_bundle_without_thrashing(
+    recognition_words,
+    caplog,
+):
+    """
+    超过 1024 条自定义识别词时，规则束只编译一次，后续不同标题不再反复触发正则重编译；
+    返回列表互不影响，非法规则仍保留告警且不破坏同束其他规则。
+    """
+    words_module.clear_custom_words_cache()
+    large_rules = [f"ShowToken{i:04d} => Replaced{i:04d}" for i in range(1500)]
+    recognition_words[:] = large_rules
+    matcher = WordsMatcher()
+
+    title_1, applied_1 = matcher.prepare("Alpha ShowToken0001 S01E01")
+    assert title_1 == "Alpha Replaced0001 S01E01"
+    assert applied_1 == ["ShowToken0001 => Replaced0001"]
+    misses_after_first = words_module._compile_custom_word_regex.cache_info().misses  # noqa: SLF001
+    assert misses_after_first == 1500
+
+    # 后续不同标题复用已编译规则束，零新增正则编译 miss
+    title_2, applied_2 = matcher.prepare("Beta ShowToken1499 S02E03")
+    assert title_2 == "Beta Replaced1499 S02E03"
+    assert applied_2 == ["ShowToken1499 => Replaced1499"]
+    assert words_module._compile_custom_word_regex.cache_info().misses == misses_after_first  # noqa: SLF001
+
+    # 同标题命中结果缓存时返回独立可变列表，外部修改不得污染缓存
+    applied_2.append("mutated")
+    title_2_again, applied_2_again = matcher.prepare("Beta ShowToken1499 S02E03")
+    assert title_2_again == "Beta Replaced1499 S02E03"
+    assert applied_2_again == ["ShowToken1499 => Replaced1499"]
+
+    # 非法正则仍每次记录告警且不影响后续有效规则
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        bad_res, bad_applied = matcher.prepare(
+            "Foo ShowToken0001",
+            custom_words=["[unclosed => X", "ShowToken0001 => Fixed"],
+        )
+    assert bad_res == "Foo Fixed"
+    assert bad_applied == ["ShowToken0001 => Fixed"]
+    assert any("自定义识别词正则替换失败" in rec.message for rec in caplog.records)
