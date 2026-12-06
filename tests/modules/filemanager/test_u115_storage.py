@@ -115,6 +115,8 @@ def _build_storage() -> U115Pan:
     storage._calc_upload_sha1 = _fake_sha1
     storage.get_item = lambda _path: None
     storage._request_api = _fake_request_api
+    storage._limit_lock = Lock()
+    storage._limit_until = 0.0
     return storage
 
 
@@ -217,6 +219,165 @@ def test_instant_upload_move_uses_exact_bytes_before_deleting_source(
         assert item.size == file_size
         assert item.fileid == "200"
         assert not local_file.exists()
+
+
+def _rapid_info(file_id: str = "200", size_byte: Any = 5, **overrides: Any) -> dict[str, Any]:
+    """
+    构造秒传后按文件标识查询到的文件详情。
+    """
+    return {
+        "file_id": file_id,
+        "file_category": "1",
+        "file_name": "Test.Show.S01E01.mkv",
+        "pick_code": "pickcode",
+        "size": "5 B",
+        "size_byte": size_byte,
+        "utime": 1,
+        **overrides,
+    }
+
+
+def _rapid_upload(
+    tmp_path, monkeypatch, info_responses: list[Any], *,
+    path_item: Optional[FileItem] = None, file_id: Optional[str] = "200",
+) -> tuple[Optional[FileItem], list[float], list[str]]:
+    """
+    执行一次秒传上传，按顺序返回文件详情并记录等待秒数与接口调用。
+    """
+    local_file = tmp_path / "Test.Show.S01E01.mkv"
+    local_file.write_bytes(b"movie")
+    responses = iter(info_responses)
+    sleeps: list[float] = []
+    calls: list[str] = []
+
+    def request_api(method, endpoint, *_args, **_kwargs):
+        """
+        秒传初始化后按调用顺序返回预设详情。
+        """
+        calls.append(f"{method} {endpoint}")
+        if endpoint == "/open/upload/init":
+            return {"state": True, "data": {"status": 2, "file_id": file_id}}
+        assert (method, endpoint) == ("GET", "/open/folder/get_info")
+        return next(responses)
+
+    storage = _build_storage()
+    storage._request_api = request_api
+    storage.get_item = lambda _path: calls.append("get_item") or path_item
+    monkeypatch.setattr("app.modules.filemanager.storages.u115.time.sleep", sleeps.append)
+    return storage.upload(_target_dir(), local_file), sleeps, calls
+
+
+def test_rapid_upload_confirmed_on_first_attempt_does_not_sleep(tmp_path, monkeypatch):
+    """
+    秒传详情首次即可见时立即返回，不再固定等待。
+    """
+    item, sleeps, calls = _rapid_upload(tmp_path, monkeypatch, [_rapid_info()])
+
+    assert sleeps == []
+    assert calls == ["POST /open/upload/init", "GET /open/folder/get_info"]
+    assert item == FileItem(
+        storage="u115", fileid="200",
+        path="/library/Test Show (2026)/Season 1/Test.Show.S01E01.mkv",
+        type="file", name="Test.Show.S01E01.mkv", basename="Test.Show.S01E01",
+        extension="mkv", pickcode="pickcode", size=5, modify_time=1,
+    )
+
+
+@pytest.mark.parametrize(("misses", "expected_sleeps"), [(1, [0.25]), (2, [0.25, 0.5])])
+def test_rapid_upload_retries_with_short_backoff(tmp_path, monkeypatch, misses, expected_sleeps):
+    """
+    秒传详情暂不可见时只按短退避重试，确认后立即返回。
+    """
+    item, sleeps, _calls = _rapid_upload(
+        tmp_path, monkeypatch, [None] * misses + [_rapid_info()],
+    )
+
+    assert sleeps == expected_sleeps
+    assert item is not None and item.fileid == "200" and item.size == 5
+
+
+@pytest.mark.parametrize("unconfirmed", [
+    None, {}, _rapid_info(file_id="999"), _rapid_info(file_category="0"), _rapid_info(size_byte=6),
+])
+def test_rapid_upload_falls_back_to_built_item_after_all_attempts(tmp_path, monkeypatch, unconfirmed):
+    """
+    重试用尽仍无法确认时，按目标路径查询失败后构造与旧版相同的临时文件项。
+    """
+    item, sleeps, calls = _rapid_upload(tmp_path, monkeypatch, [unconfirmed] * 4)
+    local_file = tmp_path / "Test.Show.S01E01.mkv"
+
+    assert sleeps == [0.25, 0.5, 1.0]
+    assert sum(sleeps) <= 2
+    assert calls.count("GET /open/folder/get_info") == 4
+    assert calls[-1] == "get_item"
+    assert item == FileItem(
+        storage="u115", path="/library/Test Show (2026)/Season 1/Test.Show.S01E01.mkv",
+        type="file", name="Test.Show.S01E01.mkv", basename="Test.Show.S01E01",
+        extension="mkv", size=5, modify_time=local_file.stat().st_mtime,
+    )
+
+
+def test_rapid_upload_prefers_path_lookup_when_id_is_not_confirmed(tmp_path, monkeypatch):
+    """
+    按标识确认失败后仍沿用按目标路径查询的结果。
+    """
+    path_item = FileItem(storage="u115", path="/x/Test.Show.S01E01.mkv", type="file", fileid="300")
+
+    item, _sleeps, _calls = _rapid_upload(tmp_path, monkeypatch, [None] * 4, path_item=path_item)
+
+    assert item is path_item
+
+
+def test_rapid_upload_without_file_id_skips_confirmation(tmp_path, monkeypatch):
+    """
+    秒传未返回文件标识时不等待，直接按目标路径查询。
+    """
+    _item, sleeps, calls = _rapid_upload(tmp_path, monkeypatch, [], file_id=None)
+
+    assert sleeps == []
+    assert calls == ["POST /open/upload/init", "get_item"]
+
+
+def test_rapid_upload_pending_size_uses_local_exact_bytes(tmp_path, monkeypatch):
+    """
+    同一文件的大小始终未填充时，保留远端标识并以本地精确字节数补全。
+    """
+    item, sleeps, calls = _rapid_upload(tmp_path, monkeypatch, [_rapid_info(size_byte=0)] * 4)
+
+    assert sleeps == [0.25, 0.5, 1.0]
+    assert "get_item" not in calls
+    assert item is not None and item.fileid == "200" and item.pickcode == "pickcode" and item.size == 5
+
+
+def test_rapid_upload_stops_confirming_during_risk_cooldown(tmp_path, monkeypatch):
+    """
+    风控冷却期间不再追加确认查询或等待，直接返回临时文件项。
+    """
+    local_file = tmp_path / "Test.Show.S01E01.mkv"
+    local_file.write_bytes(b"movie")
+    sleeps: list[float] = []
+    calls: list[str] = []
+    storage = _build_storage()
+
+    def request_api(method, endpoint, *_args, **_kwargs):
+        """
+        首次确认查询触发风控冷却。
+        """
+        calls.append(f"{method} {endpoint}")
+        if endpoint == "/open/upload/init":
+            return {"state": True, "data": {"status": 2, "file_id": "200"}}
+        storage._limit_until = 2**40
+        return None
+
+    storage._request_api = request_api
+    storage.get_item = lambda _path: calls.append("get_item")
+    monkeypatch.setattr("app.modules.filemanager.storages.u115.time.sleep", sleeps.append)
+
+    item = storage.upload(_target_dir(), local_file)
+
+    assert sleeps == []
+    assert calls == ["POST /open/upload/init", "GET /open/folder/get_info"]
+    assert item is not None and item.fileid is None and item.size == 5
 
 
 def test_upload_requires_review_when_complete_callback_reports_failure(tmp_path):

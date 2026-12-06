@@ -48,6 +48,8 @@ U115_UPLOAD_PART_SIZE_STEPS = (
     512 * 1024 * 1024,
     1024 * 1024 * 1024,
 )
+# 秒传后按文件标识确认详情：首次立即查询，之后依次等待这些秒数再重试，总等待不超过旧版固定的 2 秒。
+U115_RAPID_UPLOAD_CONFIRM_DELAYS = (0.25, 0.5, 1.0)
 
 
 class NoCheckInException(Exception):
@@ -785,38 +787,8 @@ class U115Pan(StorageBase, metaclass=Singleton):
 
         if init_result.get("status") == 2:
             logger.info(f"【115】{target_name} 秒传成功")
-            file_id = init_result.get("file_id", None)
-            if file_id:
-                logger.debug(f"【115】{target_name} 使用秒传返回ID获取文件信息")
-                time.sleep(2)
-                info_resp = self._request_api(
-                    "GET",
-                    "/open/folder/get_info",
-                    "data",
-                    params={"file_id": int(file_id)},
-                )
-                if isinstance(info_resp, dict) and info_resp:
-                    return _SchemaFileItem(
-                        storage=self.storage,
-                        fileid=str(info_resp["file_id"]),
-                        path=target_path.as_posix()
-                        + ("/" if info_resp["file_category"] == "0" else ""),
-                        type="file" if info_resp["file_category"] == "1" else "dir",
-                        name=info_resp["file_name"],
-                        basename=Path(info_resp["file_name"]).stem,
-                        extension=Path(info_resp["file_name"]).suffix[1:]
-                        if info_resp["file_category"] == "1"
-                        else None,
-                        pickcode=info_resp["pick_code"],
-                        # 展示用 size 已舍入；清理源文件的身份校验必须使用精确字节数。
-                        size=info_resp["size_byte"]
-                        if info_resp["file_category"] == "1"
-                        else None,
-                        modify_time=info_resp["utime"],
-                    )
-            uploaded_item = self.get_item(target_path)
-            return uploaded_item or self.__build_uploaded_fileitem(
-                target_path, local_path, file_size
+            return self.__resolve_rapid_upload(
+                init_result.get("file_id"), target_path, local_path, file_size,
             )
 
         token_resp = self._request_api("GET", "/open/upload/get_token", "data")
@@ -1081,6 +1053,105 @@ class U115Pan(StorageBase, metaclass=Singleton):
             modify_time=local_path.stat().st_mtime if local_path.exists() else None,
         )
 
+    def _risk_cooldown_active(self) -> bool:
+        """
+        判断全体开放接口是否处于共享风控冷却期。
+
+        :return: 冷却截止时间尚未到达时返回 True
+        """
+        with self._limit_lock:
+            return self._limit_until > time.time()
+
+    def __resolve_rapid_upload(
+        self, file_id: Optional[Union[str, int]], target_path: Path,
+        local_path: Path, file_size: int,
+    ) -> _SchemaFileItem:
+        """
+        确认秒传结果，无法确认时沿用按路径查询和临时元数据兜底。
+
+        秒传已在远端生效，取消信号不在此处消费，避免把已存在的目标误报为失败。
+        风控冷却期间不再发起任何确认查询，直接返回临时元数据。
+
+        :param file_id: 秒传初始化返回的远端文件标识；缺失时跳过按标识确认
+        :param target_path: 上传请求指定的完整目标路径
+        :param local_path: 本地源文件，用于临时元数据的修改时间
+        :param file_size: 本地上传内容的精确字节数
+        :return: 已确认的远端文件项，或按目标路径构造的临时文件项
+        """
+        if file_id:
+            logger.debug(f"【115】{target_path.name} 使用秒传返回ID获取文件信息")
+            confirmed = self.__confirm_rapid_upload(file_id, target_path, file_size)
+            if confirmed:
+                return confirmed
+        if self._risk_cooldown_active():
+            logger.warn(f"【115】{target_path.name} 秒传后风控冷却中，使用目标路径构造整理结果")
+            return self.__build_uploaded_fileitem(target_path, local_path, file_size)
+        uploaded_item = self.get_item(target_path)
+        return uploaded_item or self.__build_uploaded_fileitem(
+            target_path, local_path, file_size
+        )
+
+    def __confirm_rapid_upload(
+        self, file_id: Union[str, int], target_path: Path, file_size: int,
+    ) -> Optional[_SchemaFileItem]:
+        """
+        按秒传返回的文件标识有限重试查询详情，替代固定等待。
+
+        首次立即查询，未确认时按 U115_RAPID_UPLOAD_CONFIRM_DELAYS 退避重试；每次查询仍经过接口限流，
+        进入风控冷却后立即停止。详情必须是同一标识的文件且精确大小一致；
+        标识与类型匹配但大小尚未填充时，重试用尽后以本地精确字节数补全大小返回。
+
+        :param file_id: 秒传初始化返回的远端文件标识
+        :param target_path: 上传请求指定的完整目标路径，作为返回文件项的路径
+        :param file_size: 本地上传内容的精确字节数
+        :return: 已确认或大小待填充的文件项；均未取得时返回 None
+        """
+        pending: Optional[dict[str, Any]] = None
+        for attempt, delay in enumerate((0.0, *U115_RAPID_UPLOAD_CONFIRM_DELAYS)):
+            if self._risk_cooldown_active():
+                logger.debug(f"【115】{target_path.name} 风控冷却中，停止秒传确认")
+                break
+            if delay:
+                time.sleep(delay)
+            info = self._request_api(
+                "GET", "/open/folder/get_info", "data",
+                params={"file_id": int(file_id)}, no_error_log=True,
+            )
+            state = self.__rapid_upload_info_state(info, file_id, file_size)
+            if state == "confirmed":
+                return self.__fileitem_from_info(target_path, cast(dict[str, Any], info))
+            if state == "pending":
+                pending = cast(dict[str, Any], info)
+            logger.debug(f"【115】{target_path.name} 第 {attempt + 1} 次秒传确认未通过：{state}")
+        if pending is None:
+            return None
+        logger.info(f"【115】{target_path.name} 秒传文件大小尚未同步，使用本地精确字节数")
+        return self.__fileitem_from_info(target_path, {**pending, "size_byte": file_size})
+
+    @staticmethod
+    def __rapid_upload_info_state(
+        info: Any, file_id: Union[str, int], file_size: int,
+    ) -> str:
+        """
+        判断秒传后的文件详情是否足以确认目标文件。
+
+        :param info: 文件详情接口的 data 对象，查询失败时为 None
+        :param file_id: 秒传初始化返回的远端文件标识
+        :param file_size: 本地上传内容的精确字节数
+        :return: confirmed 表示已确认；pending 表示同一文件但大小未填充；其他值说明未确认原因
+        """
+        if not isinstance(info, dict) or not info.get("file_id"):
+            return "not_visible"
+        if str(info["file_id"]) != str(file_id) or info.get("file_category") != "1":
+            return "mismatch"
+        try:
+            remote_size = int(info.get("size_byte") or 0)
+        except (TypeError, ValueError):
+            return "mismatch"
+        if remote_size == file_size:
+            return "confirmed"
+        return "pending" if remote_size == 0 else "mismatch"
+
     def get_stream_url(self, fileitem: _SchemaFileItem) -> Optional[Tuple[str, dict[str, str]]]:
         """
         返回 115 网盘文件的直链与请求头，用于 HTTP Range 渐进式流媒体代理。
@@ -1247,18 +1318,29 @@ class U115Pan(StorageBase, metaclass=Singleton):
         if not data or not data.get("file_id"):
             # 115 对记录不存在和路径不存在返回不同业务码，两者都可确认目标不存在
             return None
+        return self.__fileitem_from_info(path, data)
+
+    def __fileitem_from_info(self, path: Path, data: dict[str, Any]) -> _SchemaFileItem:
+        """
+        将文件详情接口的数据转换为指定路径的文件项。
+
+        展示用 size 已舍入，文件大小必须取 size_byte 精确字节数，供清理源文件前的身份校验使用。
+
+        :param path: 文件项使用的云盘绝对路径，目录会追加末尾斜杠
+        :param data: 文件详情接口返回的 data 对象，必须带文件标识、类型、名称、提取码和修改时间
+        :return: 文件或目录项
+        """
+        is_file = data["file_category"] == "1"
         return _SchemaFileItem(
             storage=self.storage,
             fileid=str(data["file_id"]),
             path=path.as_posix() + ("/" if data["file_category"] == "0" else ""),
-            type="file" if data["file_category"] == "1" else "dir",
+            type="file" if is_file else "dir",
             name=data["file_name"],
             basename=Path(data["file_name"]).stem,
-            extension=Path(data["file_name"]).suffix[1:]
-            if data["file_category"] == "1"
-            else None,
+            extension=Path(data["file_name"]).suffix[1:] if is_file else None,
             pickcode=data["pick_code"],
-            size=data["size_byte"] if data["file_category"] == "1" else None,
+            size=data["size_byte"] if is_file else None,
             modify_time=data["utime"],
         )
 
