@@ -3,19 +3,22 @@
 """
 
 import base64
+import json
 import secrets
 import time
+from dataclasses import asdict, dataclass, field
 from functools import partial
 from hashlib import sha1, sha256
 from pathlib import Path
 from threading import Lock
-from typing import Any, List, Optional, Tuple, Union, cast, overload
+from typing import Any, Callable, List, Optional, Tuple, TypeVar, Union, cast, overload
 
 from app.adapters.network.http import HttpRequestError, RequestUtils
 from app.adapters.system.fileio import DropBehindReader, streaming_digests
 from app.foundation import size as size_tools
 from app.foundation.singleton import Singleton
 from app.modules.filemanager.storages import StorageBase, storage_authorization, transfer_process
+from app.runtime.cache import CacheBackend, FileCache
 from app.runtime.log import logger
 from app.runtime.rate import QpsRateLimiter, RateStats
 from app.runtime.settings import get_runtime_setting
@@ -24,6 +27,8 @@ from app.schemas.exception import StorageOperationUncertainError, StorageQueryEr
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.file import StorageUsage as _SchemaStorageUsage
 from app.schemas.types import StorageSchema
+
+_T = TypeVar("_T")
 
 # 上传初始化的 preid 取文件前 128 MiB 的 SHA1。
 U115_UPLOAD_PREID_BYTES = 128 * 1024 * 1024
@@ -48,6 +53,420 @@ U115_UPLOAD_PART_SIZE_STEPS = (
     512 * 1024 * 1024,
     1024 * 1024 * 1024,
 )
+
+
+# 上传摘要与分片续传状态共用的缓存区域。
+U115_UPLOAD_STATE_REGION = "u115_upload"
+# 上传状态最长保留 7 天；文件缓存后端同时受临时目录的启动清理周期约束。
+U115_UPLOAD_STATE_TTL = 7 * 24 * 60 * 60
+# 上传状态最多保留的条目数，新建记录超出时按保存时间淘汰最旧记录。
+U115_UPLOAD_STATE_MAX_ENTRIES = 256
+# 上传状态结构版本，结构变化后旧记录自动失效。
+U115_UPLOAD_STATE_VERSION = 1
+
+
+@dataclass(frozen=True)
+class U115UploadFileIdentity:
+    """
+    本地源文件的强身份，任一字段变化都视为不同文件。
+
+    :ivar path: 源文件绝对路径
+    :ivar device: 所在设备号
+    :ivar inode: 文件 inode
+    :ivar size: 精确字节数
+    :ivar mtime_ns: 纳秒精度的修改时间
+    """
+
+    path: str
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+
+    @classmethod
+    def of(cls, local_path: Path) -> "U115UploadFileIdentity":
+        """
+        读取本地文件当前的身份。
+
+        :param local_path: 本地源文件
+        :return: 由绝对路径和 stat 结果组成的身份
+        :raises OSError: 文件不存在或无法读取元数据
+        """
+        stat = local_path.stat()
+        return cls(
+            path=str(local_path.absolute()),
+            device=stat.st_dev,
+            inode=stat.st_ino,
+            size=stat.st_size,
+            mtime_ns=stat.st_mtime_ns,
+        )
+
+    def cache_key(self, kind: str, *scope: str) -> str:
+        """
+        生成与身份及作用域绑定、可安全用作缓存文件名的键。
+
+        :param kind: 状态类别
+        :param scope: 额外作用域，如目标目录标识和目标文件名
+        :return: 类别前缀加 SHA256 摘要
+        """
+        payload = json.dumps([kind, asdict(self), *scope], ensure_ascii=False, sort_keys=True)
+        return f"{kind}-{sha256(payload.encode('utf-8')).hexdigest()}"
+
+
+@dataclass
+class U115MultipartResumeState:
+    """
+    一次 OSS 分片上传的续传记录。
+
+    :ivar file_sha1: 上传初始化使用的完整 SHA1
+    :ivar part_size: 分片字节数，续传时必须与本次计算一致
+    :ivar bucket: 115 分配的 OSS 存储桶
+    :ivar object_name: 115 分配的 OSS 对象名
+    :ivar upload_id: OSS 分片上传标识
+    :ivar pick_code: 115 上传会话的提取码，续传时用于取回该会话的回调参数
+    :ivar parts: 已确认分片号到 (ETag, 字节数) 的映射
+    """
+
+    file_sha1: str
+    part_size: int
+    bucket: str
+    object_name: str
+    upload_id: str
+    pick_code: str
+    parts: dict[int, Tuple[str, int]] = field(default_factory=dict)
+
+    def to_payload(self) -> dict[str, Any]:
+        """
+        转换为可 JSON 序列化的字典。
+
+        :return: 续传记录字段
+        """
+        return {
+            "file_sha1": self.file_sha1,
+            "part_size": self.part_size,
+            "bucket": self.bucket,
+            "object": self.object_name,
+            "upload_id": self.upload_id,
+            "pick_code": self.pick_code,
+            "parts": [[number, etag, size] for number, (etag, size) in sorted(self.parts.items())],
+        }
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> Optional["U115MultipartResumeState"]:
+        """
+        严格解析续传记录，任何字段缺失或类型不符都放弃。
+
+        :param payload: 缓存中读取的字典
+        :return: 续传记录；结构无效时返回 None
+        """
+        try:
+            parts: dict[int, Tuple[str, int]] = {}
+            for number, etag, size in payload["parts"]:
+                if (not isinstance(number, int) or not isinstance(size, int)
+                        or not isinstance(etag, str) or number in parts):
+                    return None
+                parts[number] = (etag, size)
+            state = cls(
+                file_sha1=payload["file_sha1"], part_size=payload["part_size"],
+                bucket=payload["bucket"], object_name=payload["object"],
+                upload_id=payload["upload_id"], pick_code=payload["pick_code"], parts=parts,
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+        text_fields = (state.file_sha1, state.bucket, state.object_name, state.upload_id, state.pick_code)
+        if not all(isinstance(value, str) for value in text_fields) or not isinstance(state.part_size, int):
+            return None
+        if not (state.file_sha1 and state.bucket and state.object_name and state.upload_id) or state.part_size <= 0:
+            return None
+        return state
+
+
+class U115UploadStateStore:
+    """
+    持久化上传摘要和分片续传记录，读取时核对文件身份并按有效期失效。
+
+    记录以 JSON 存入运行时文件缓存（启用 Redis 时随之写入 Redis），单条仅数百字节；
+    缓存读写失败一律视为未命中，不影响上传本身。
+    """
+
+    def __init__(
+        self,
+        backend: Optional[CacheBackend] = None,
+        *,
+        ttl: int = U115_UPLOAD_STATE_TTL,
+        max_entries: int = U115_UPLOAD_STATE_MAX_ENTRIES,
+    ) -> None:
+        """
+        :param backend: 缓存后端；省略时首次使用才创建运行时文件缓存
+        :param ttl: 记录有效期，单位秒
+        :param max_entries: 区域内最多保留的记录数
+        """
+        self._backend = backend
+        self._ttl = ttl
+        self._max_entries = max_entries
+
+    def _cache(self) -> CacheBackend:
+        """
+        返回缓存后端，首次调用时按运行时配置创建。
+        """
+        if self._backend is None:
+            self._backend = FileCache(ttl=self._ttl)
+        return self._backend
+
+    def _read(self, key: str, identity: U115UploadFileIdentity) -> Optional[dict[str, Any]]:
+        """
+        读取一条记录并核对版本、文件身份和有效期。
+
+        :param key: 缓存键
+        :param identity: 当前文件身份
+        :return: 记录正文；未命中、过期或身份不符时返回 None
+        """
+        try:
+            raw = self._cache().get(key, region=U115_UPLOAD_STATE_REGION)
+            if not raw:
+                return None
+            record = json.loads(raw)
+            saved_at = record.get("saved_at") if isinstance(record, dict) else None
+            if (not isinstance(record, dict)
+                    or record.get("version") != U115_UPLOAD_STATE_VERSION
+                    or record.get("identity") != asdict(identity)
+                    or not isinstance(saved_at, (int, float))
+                    or not 0 <= time.time() - saved_at <= self._ttl
+                    or not isinstance(record.get("data"), dict)):
+                self._cache().delete(key, region=U115_UPLOAD_STATE_REGION)
+                return None
+            return cast(dict[str, Any], record["data"])
+        except Exception as error:
+            logger.warn(f"【115】读取上传状态缓存失败，按未命中处理：{error}")
+            return None
+
+    def _write(
+        self, key: str, identity: U115UploadFileIdentity, data: dict[str, Any], prune: bool = False,
+    ) -> None:
+        """
+        写入一条记录，新建时顺带淘汰过期和超额记录。
+
+        :param key: 缓存键
+        :param identity: 记录绑定的文件身份
+        :param data: 记录正文
+        :param prune: 是否执行容量与有效期回收
+        """
+        record = {
+            "version": U115_UPLOAD_STATE_VERSION,
+            "identity": asdict(identity),
+            "saved_at": time.time(),
+            "data": data,
+        }
+        try:
+            if prune:
+                self._prune()
+            self._cache().set(
+                key, json.dumps(record).encode("utf-8"),
+                ttl=self._ttl, region=U115_UPLOAD_STATE_REGION,
+            )
+        except Exception as error:
+            logger.warn(f"【115】保存上传状态缓存失败：{error}")
+
+    def _prune(self) -> None:
+        """
+        删除已过期记录，并按保存时间淘汰超出容量的最旧记录，为新记录预留一个位置。
+        """
+        now = time.time()
+        entries: list[Tuple[float, str]] = []
+        for key, raw in list(self._cache().items(region=U115_UPLOAD_STATE_REGION)):
+            try:
+                saved_at = float(json.loads(raw)["saved_at"])
+            except Exception:
+                saved_at = 0.0
+            entries.append((saved_at, key))
+        entries.sort()
+        expired = [key for saved_at, key in entries if not 0 <= now - saved_at <= self._ttl]
+        alive = [key for saved_at, key in entries if 0 <= now - saved_at <= self._ttl]
+        overflow = max(0, len(alive) - self._max_entries + 1)
+        for key in expired + alive[:overflow]:
+            self._cache().delete(key, region=U115_UPLOAD_STATE_REGION)
+
+    def load_hashes(self, identity: U115UploadFileIdentity) -> Optional[Tuple[str, str]]:
+        """
+        读取与文件身份匹配的完整 SHA1 和前缀 SHA1。
+
+        :param identity: 当前文件身份
+        :return: (完整 SHA1, 前缀 SHA1)；未命中时返回 None
+        """
+        data = self._read(identity.cache_key("hash"), identity)
+        if not data:
+            return None
+        file_sha1, file_preid = data.get("sha1"), data.get("preid")
+        if not isinstance(file_sha1, str) or not isinstance(file_preid, str) or not file_sha1 or not file_preid:
+            return None
+        return file_sha1, file_preid
+
+    def save_hashes(self, identity: U115UploadFileIdentity, file_sha1: str, file_preid: str) -> None:
+        """
+        保存文件摘要。
+
+        :param identity: 计算摘要前后一致的文件身份
+        :param file_sha1: 完整 SHA1
+        :param file_preid: 前缀 SHA1
+        """
+        self._write(identity.cache_key("hash"), identity, {"sha1": file_sha1, "preid": file_preid}, prune=True)
+
+    def load_resume(
+        self, identity: U115UploadFileIdentity, scope: Tuple[str, str],
+    ) -> Optional[U115MultipartResumeState]:
+        """
+        读取同一文件上传到同一目标的续传记录。
+
+        :param identity: 当前文件身份
+        :param scope: (目标目录标识, 目标文件名)
+        :return: 续传记录；未命中或结构无效时返回 None
+        """
+        data = self._read(identity.cache_key("resume", *scope), identity)
+        return U115MultipartResumeState.from_payload(data) if data else None
+
+    def save_resume(
+        self, identity: U115UploadFileIdentity, scope: Tuple[str, str],
+        state: U115MultipartResumeState, prune: bool = False,
+    ) -> None:
+        """
+        保存续传记录。
+
+        :param identity: 当前文件身份
+        :param scope: (目标目录标识, 目标文件名)
+        :param state: 续传记录
+        :param prune: 是否执行容量与有效期回收，新建分片任务时开启
+        """
+        self._write(identity.cache_key("resume", *scope), identity, state.to_payload(), prune=prune)
+
+    def clear_resume(self, identity: U115UploadFileIdentity, scope: Tuple[str, str]) -> None:
+        """
+        删除续传记录，失败只记录日志。
+
+        :param identity: 当前文件身份
+        :param scope: (目标目录标识, 目标文件名)
+        """
+        try:
+            self._cache().delete(identity.cache_key("resume", *scope), region=U115_UPLOAD_STATE_REGION)
+        except Exception as error:
+            logger.warn(f"【115】清除上传续传记录失败：{error}")
+
+
+@dataclass
+class _U115MultipartSession:
+    """
+    单次上传中 OSS 分片任务的可变上下文。
+
+    :ivar bucket: 当前使用的 OSS 存储桶客户端，凭据刷新后替换
+    :ivar bucket_name: OSS 存储桶名
+    :ivar object_name: OSS 对象名
+    :ivar file_size: 源文件字节数
+    :ivar part_size: 分片字节数
+    :ivar target_name: 目标文件名，仅用于日志
+    :ivar identity: 源文件身份
+    :ivar scope: 续传记录作用域 (目标目录标识, 目标文件名)
+    :ivar file_sha1: 完整 SHA1
+    :ivar pick_code: 本次分片任务对应的 115 提取码
+    :ivar upload_id: OSS 分片上传标识
+    :ivar parts: 已确认分片号到 (ETag, 字节数) 的映射
+    """
+
+    bucket: Any
+    bucket_name: str
+    object_name: str
+    file_size: int
+    part_size: int
+    target_name: str
+    identity: U115UploadFileIdentity
+    scope: Tuple[str, str]
+    file_sha1: str
+    pick_code: str
+    upload_id: str = ""
+    parts: dict[int, Tuple[str, int]] = field(default_factory=dict)
+
+    @property
+    def total_parts(self) -> int:
+        """
+        按分片大小计算的分片总数；空文件为 0。
+        """
+        return -(-self.file_size // self.part_size)
+
+    def expected_part_size(self, part_number: int) -> int:
+        """
+        计算指定分片应有的字节数。
+
+        :param part_number: 从 1 开始的分片号
+        :return: 末片为剩余字节数，其余为分片大小
+        """
+        return min(self.part_size, self.file_size - (part_number - 1) * self.part_size)
+
+    def resume_state(self) -> U115MultipartResumeState:
+        """
+        生成当前进度的续传记录。
+        """
+        return U115MultipartResumeState(
+            file_sha1=self.file_sha1, part_size=self.part_size, bucket=self.bucket_name,
+            object_name=self.object_name, upload_id=self.upload_id,
+            pick_code=self.pick_code, parts=dict(self.parts),
+        )
+
+
+def _normalize_etag(etag: Any) -> str:
+    """
+    去除 ETag 两侧引号并统一大写，便于比较。
+
+    :param etag: OSS 返回的 ETag
+    :return: 规范化后的 ETag；为空时返回空字符串
+    """
+    return str(etag or "").strip().strip('"').upper()
+
+
+def _list_uploaded_parts(bucket: Any, object_name: str, upload_id: str) -> List[Any]:
+    """
+    分页列举 OSS 分片任务中已上传的全部分片。
+
+    :param bucket: OSS 存储桶客户端
+    :param object_name: OSS 对象名
+    :param upload_id: OSS 分片上传标识
+    :return: OSS SDK 的 PartInfo 列表
+    :raises ValueError: 分页标记没有前进
+    :raises oss2.exceptions.OssError: OSS 请求失败，包括分片任务不存在
+    """
+    parts: List[Any] = []
+    marker = 0
+    while True:
+        result = bucket.list_parts(object_name, upload_id, marker=str(marker) if marker else "")
+        parts.extend(result.parts)
+        if not result.is_truncated:
+            return parts
+        next_marker = int(result.next_marker or 0)
+        if next_marker <= marker:
+            raise ValueError("OSS 分片列表分页标记未前进")
+        marker = next_marker
+
+
+def _validate_uploaded_parts(
+    listed: List[Any], session: _U115MultipartSession, state: U115MultipartResumeState,
+) -> Optional[dict[int, Tuple[str, int]]]:
+    """
+    核对 OSS 列出的分片与本次上传的分片划分及本地记录是否一致。
+
+    :param listed: OSS 列出的分片
+    :param session: 本次上传上下文，提供文件大小和分片大小
+    :param state: 本地续传记录，已记录分片的 ETag 和大小必须一致
+    :return: 可复用的分片映射；任一分片不符时返回 None
+    """
+    parts: dict[int, Tuple[str, int]] = {}
+    for part in listed:
+        number, size, etag = int(part.part_number), int(part.size), _normalize_etag(part.etag)
+        if not 1 <= number <= session.total_parts or number in parts or not etag:
+            return None
+        if size != session.expected_part_size(number):
+            return None
+        recorded = state.parts.get(number)
+        if recorded is not None and (_normalize_etag(recorded[0]) != etag or recorded[1] != size):
+            return None
+        parts[number] = (str(part.etag).strip().strip('"'), size)
+    return parts
 
 
 class NoCheckInException(Exception):
@@ -101,6 +520,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
         self._rate_stats = RateStats(source="115")
         self._usage_cache: Optional[_SchemaStorageUsage] = None
         self._usage_cache_until: float = 0.0
+        self._upload_state_store: Optional[U115UploadStateStore] = None
 
     @property
     def snapshot_check_folder_modtime(self) -> bool:
@@ -689,6 +1109,38 @@ class U115Pan(StorageBase, metaclass=Singleton):
             modify_time=int(time.time()),
         )
 
+    def _upload_state(self) -> U115UploadStateStore:
+        """
+        返回上传状态缓存，首次使用时创建。
+        """
+        store = cast(Optional[U115UploadStateStore], getattr(self, "_upload_state_store", None))
+        if store is None:
+            store = U115UploadStateStore()
+            self._upload_state_store = store
+        return store
+
+    def __upload_hashes(self, local_path: Path, identity: U115UploadFileIdentity) -> Tuple[str, str]:
+        """
+        取得上传初始化所需的摘要，文件身份未变时复用缓存，避免重新读取整个文件。
+
+        计算前后文件身份不一致时不缓存结果，防止把读取期间被改写的摘要留给后续上传。
+
+        :param local_path: 本地源文件
+        :param identity: 计算前读取的文件身份
+        :return: (完整 SHA1, 前 128 MiB SHA1)
+        """
+        store = self._upload_state()
+        cached = store.load_hashes(identity)
+        if cached:
+            logger.info(f"【115】{local_path.name} 文件未变化，复用已缓存的上传摘要")
+            return cached
+        file_sha1, file_preid = self._calc_upload_sha1(local_path)
+        if U115UploadFileIdentity.of(local_path) == identity:
+            store.save_hashes(identity, file_sha1, file_preid)
+        else:
+            logger.warn(f"【115】{local_path.name} 在计算摘要期间发生变化，不缓存本次摘要")
+        return file_sha1, file_preid
+
     def upload(
         self,
         target_dir: _SchemaFileItem,
@@ -696,11 +1148,13 @@ class U115Pan(StorageBase, metaclass=Singleton):
         new_name: Optional[str] = None,
     ) -> Optional[_SchemaFileItem]:
         """
-        上传本地文件，支持秒传校验和 OSS 分片传输。
+        上传本地文件，支持秒传校验、OSS 分片传输和中断后续传。
 
         二次校验使用服务端指定的闭区间内容摘要；秒传后优先按远端标识查询。
-        普通上传会创建新的 OSS 分片任务，凭据过期时对当前分片或完成请求最多刷新重试 5 次。
-        取消不主动中止远端分片任务；分片阶段的其他异常向上传播。
+        文件身份（路径、设备、inode、大小、修改时间）未变时复用缓存的摘要；
+        同一文件上传到同一目标的未完成分片任务经 OSS 列举核对后只补传缺失分片，
+        核对失败则重新创建分片任务。凭据过期时对当前分片或完成请求最多刷新重试 5 次。
+        取消不主动中止远端分片任务并保留续传记录；分片阶段的其他异常向上传播。
         成功后若索引尚不可见，按目标路径合成文件项，不保证此时已有远端文件标识。
         完成回调失败时先核验目标身份，无法确认则交由调用方人工复核，禁止自动重传。
 
@@ -712,25 +1166,17 @@ class U115Pan(StorageBase, metaclass=Singleton):
         """
         # oss2 连同阿里云 SDK 约 19MB，存储发现会导入全部存储实现，上传时才按需导入
         import oss2
-        from oss2 import SizedFileAdapter, determine_part_size
-        from oss2.models import PartInfo
-
-        def encode_callback(cb: str) -> str:
-            """
-            将 OSS 回调参数编码为请求头需要的 Base64 文本。
-
-            :param cb: 回调参数原文
-            :return: OSS SDK 生成的 Base64 字符串
-            """
-            return cast(str, oss2.utils.b64encode_as_string(cb))
+        from oss2 import determine_part_size
 
         target_name = new_name or local_path.name
         target_path = Path(cast(str, target_dir.path)) / target_name
-        file_size = local_path.stat().st_size
-        file_sha1, file_preid = self._calc_upload_sha1(local_path)
+        identity = U115UploadFileIdentity.of(local_path)
+        file_size = identity.size
+        file_sha1, file_preid = self.__upload_hashes(local_path, identity)
 
         target_cid = target_dir.fileid
         target_param = f"U_1_{target_cid}"
+        resume_scope = (str(target_cid), target_name)
 
         init_data = {
             "file_name": target_name,
@@ -785,50 +1231,109 @@ class U115Pan(StorageBase, metaclass=Singleton):
 
         if init_result.get("status") == 2:
             logger.info(f"【115】{target_name} 秒传成功")
-            file_id = init_result.get("file_id", None)
-            if file_id:
-                logger.debug(f"【115】{target_name} 使用秒传返回ID获取文件信息")
-                time.sleep(2)
-                info_resp = self._request_api(
-                    "GET",
-                    "/open/folder/get_info",
-                    "data",
-                    params={"file_id": int(file_id)},
-                )
-                if isinstance(info_resp, dict) and info_resp:
-                    return _SchemaFileItem(
-                        storage=self.storage,
-                        fileid=str(info_resp["file_id"]),
-                        path=target_path.as_posix()
-                        + ("/" if info_resp["file_category"] == "0" else ""),
-                        type="file" if info_resp["file_category"] == "1" else "dir",
-                        name=info_resp["file_name"],
-                        basename=Path(info_resp["file_name"]).stem,
-                        extension=Path(info_resp["file_name"]).suffix[1:]
-                        if info_resp["file_category"] == "1"
-                        else None,
-                        pickcode=info_resp["pick_code"],
-                        # 展示用 size 已舍入；清理源文件的身份校验必须使用精确字节数。
-                        size=info_resp["size_byte"]
-                        if info_resp["file_category"] == "1"
-                        else None,
-                        modify_time=info_resp["utime"],
-                    )
-            uploaded_item = self.get_item(target_path)
-            return uploaded_item or self.__build_uploaded_fileitem(
-                target_path, local_path, file_size
-            )
+            self._upload_state().clear_resume(identity, resume_scope)
+            return self.__build_instant_upload_item(init_result, target_path, local_path, file_size)
 
         token_resp = self._request_api("GET", "/open/upload/get_token", "data")
         if not isinstance(token_resp, dict) or not token_resp:
             logger.warn("【115】获取上传凭证失败")
             return None
         logger.debug(f"【115】上传 Step 4 获取上传凭证结果: {token_resp}")
-        endpoint = token_resp.get("endpoint")
-        AccessKeyId = token_resp.get("AccessKeyId")
-        AccessKeySecret = token_resp.get("AccessKeySecret")
-        SecurityToken = token_resp.get("SecurityToken")
 
+        bucket_name, object_name, callback, resume_state = self.__negotiate_upload_session(
+            file_size, target_param, file_sha1, pick_code,
+            (bucket_name, object_name, callback),
+            self._upload_state().load_resume(identity, resume_scope),
+        )
+        bucket = oss2.Bucket(
+            oss2.StsAuth(
+                access_key_id=token_resp.get("AccessKeyId"),
+                access_key_secret=token_resp.get("AccessKeySecret"),
+                security_token=token_resp.get("SecurityToken"),
+            ),
+            token_resp.get("endpoint"),
+            bucket_name,
+        )
+        part_size = determine_part_size(
+            file_size, preferred_size=self.__get_upload_part_size(file_size)
+        )
+
+        logger.info(
+            f"【115】开始上传: {local_path} -> {target_path}，分片大小：{size_tools.format_compact_size(part_size)}"
+        )
+        progress_callback = transfer_process(local_path.as_posix())
+        session = _U115MultipartSession(
+            bucket=bucket, bucket_name=cast(str, bucket_name), object_name=cast(str, object_name),
+            file_size=file_size, part_size=part_size, target_name=target_name,
+            identity=identity, scope=resume_scope, file_sha1=file_sha1,
+            pick_code=str((resume_state.pick_code if resume_state else pick_code) or ""),
+        )
+        self.__prepare_multipart(session, resume_state)
+        if not self.__upload_missing_parts(session, local_path, progress_callback):
+            return None
+        progress_callback(100)
+        return self.__complete_multipart(
+            session, cast(dict[str, str], callback), target_path, local_path,
+        )
+
+    def __build_instant_upload_item(
+        self, init_result: dict[str, Any], target_path: Path, local_path: Path, file_size: int,
+    ) -> _SchemaFileItem:
+        """
+        秒传成功后优先按返回的文件标识查询远端文件项。
+
+        :param init_result: 上传初始化结果
+        :param target_path: 完整目标路径
+        :param local_path: 本地源文件
+        :param file_size: 源文件精确字节数
+        :return: 远端文件项；暂不可见时按目标路径构造
+        """
+        file_id = init_result.get("file_id", None)
+        if file_id:
+            logger.debug(f"【115】{target_path.name} 使用秒传返回ID获取文件信息")
+            time.sleep(2)
+            info_resp = self._request_api(
+                "GET",
+                "/open/folder/get_info",
+                "data",
+                params={"file_id": int(file_id)},
+            )
+            if isinstance(info_resp, dict) and info_resp:
+                return _SchemaFileItem(
+                    storage=self.storage,
+                    fileid=str(info_resp["file_id"]),
+                    path=target_path.as_posix()
+                    + ("/" if info_resp["file_category"] == "0" else ""),
+                    type="file" if info_resp["file_category"] == "1" else "dir",
+                    name=info_resp["file_name"],
+                    basename=Path(info_resp["file_name"]).stem,
+                    extension=Path(info_resp["file_name"]).suffix[1:]
+                    if info_resp["file_category"] == "1"
+                    else None,
+                    pickcode=info_resp["pick_code"],
+                    # 展示用 size 已舍入；清理源文件的身份校验必须使用精确字节数。
+                    size=info_resp["size_byte"]
+                    if info_resp["file_category"] == "1"
+                    else None,
+                    modify_time=info_resp["utime"],
+                )
+        uploaded_item = self.get_item(target_path)
+        return uploaded_item or self.__build_uploaded_fileitem(
+            target_path, local_path, file_size
+        )
+
+    def __request_upload_resume(
+        self, file_size: int, target_param: str, file_sha1: str, pick_code: Any,
+    ) -> Optional[dict[str, Any]]:
+        """
+        调用 115 断点续传接口取回上传会话的 OSS 目标和回调参数。
+
+        :param file_size: 源文件字节数
+        :param target_param: 115 上传目标参数
+        :param file_sha1: 完整 SHA1
+        :param pick_code: 上传会话提取码
+        :return: 接口数据；失败或为空时返回 None
+        """
         resume_resp = self._request_api(
             "POST",
             "/open/upload/resume",
@@ -842,142 +1347,296 @@ class U115Pan(StorageBase, metaclass=Singleton):
         )
         if isinstance(resume_resp, dict) and resume_resp:
             logger.debug(f"【115】上传 Step 5 断点续传结果: {resume_resp}")
-            if resume_resp.get("callback"):
-                callback = resume_resp["callback"]
+            return resume_resp
+        return None
 
-        auth = oss2.StsAuth(
-            access_key_id=AccessKeyId,
-            access_key_secret=AccessKeySecret,
-            security_token=SecurityToken,
-        )
-        bucket = oss2.Bucket(auth, endpoint, bucket_name)
-        part_size = determine_part_size(
-            file_size, preferred_size=self.__get_upload_part_size(file_size)
-        )
+    def __negotiate_upload_session(
+        self, file_size: int, target_param: str, file_sha1: str, pick_code: Any,
+        init_target: Tuple[Any, Any, Any],
+        resume_state: Optional[U115MultipartResumeState],
+    ) -> Tuple[Any, Any, Any, Optional[U115MultipartResumeState]]:
+        """
+        确定本次上传使用的 OSS 目标与回调，并判断续传记录是否仍对应同一 OSS 对象。
 
-        logger.info(
-            f"【115】开始上传: {local_path} -> {target_path}，分片大小：{size_tools.format_compact_size(part_size)}"
-        )
-        progress_callback = transfer_process(local_path.as_posix())
+        续传记录的提取码与本次初始化不同时，先按记录的提取码调用续传接口；只有接口返回的
+        存储桶、对象名与记录一致且带回调参数时才沿用旧会话，否则放弃记录并按原流程处理。
 
-        upload_id = bucket.init_multipart_upload(
-            object_name, params={"encoding-type": "url", "sequential": ""}
-        ).upload_id
-        parts = []
-
-        def refresh_upload_bucket() -> oss2.Bucket:
-            """
-            刷新临时上传凭据并重建同一存储桶的 OSS 客户端。
-
-            :raises Exception: 无法取得新的临时上传凭据
-            :return: 使用新凭据的存储桶客户端
-            """
-            token_resp = self._request_api("GET", "/open/upload/get_token", "data")
-            if not isinstance(token_resp, dict) or not token_resp:
-                raise Exception("【115】重新获取上传凭证失败")
-            logger.info("【115】已重新获取上传凭证，继续上传")
-            return oss2.Bucket(
-                oss2.StsAuth(
-                    access_key_id=token_resp.get("AccessKeyId"),
-                    access_key_secret=token_resp.get("AccessKeySecret"),
-                    security_token=token_resp.get("SecurityToken"),
-                ),
-                token_resp.get("endpoint"),
-                bucket_name,
+        :param file_size: 源文件字节数
+        :param target_param: 115 上传目标参数
+        :param file_sha1: 完整 SHA1
+        :param pick_code: 本次初始化返回的提取码
+        :param init_target: 本次初始化返回的 (存储桶, 对象名, 回调参数)
+        :param resume_state: 本地续传记录
+        :return: (存储桶, 对象名, 回调参数, 可尝试续传的记录或 None)
+        """
+        bucket_name, object_name, callback = init_target
+        if resume_state is not None and resume_state.pick_code and resume_state.pick_code != pick_code:
+            previous = self.__request_upload_resume(
+                file_size, target_param, file_sha1, resume_state.pick_code,
             )
+            if (previous is not None
+                    and previous.get("bucket") == resume_state.bucket
+                    and previous.get("object") == resume_state.object_name
+                    and isinstance(previous.get("callback"), dict)):
+                return resume_state.bucket, resume_state.object_name, previous["callback"], resume_state
+            logger.info("【115】上次的上传会话已失效，重新创建分片上传")
+            resume_state = None
+        current = self.__request_upload_resume(file_size, target_param, file_sha1, pick_code)
+        if current is not None and current.get("callback"):
+            callback = current["callback"]
+        if resume_state is not None and (resume_state.bucket, resume_state.object_name) != (bucket_name, object_name):
+            logger.info("【115】上传目标对象已变化，重新创建分片上传")
+            resume_state = None
+        return bucket_name, object_name, callback, resume_state
 
+    def __refresh_upload_bucket(self, bucket_name: str) -> Any:
+        """
+        刷新临时上传凭据并重建同一存储桶的 OSS 客户端。
+
+        :param bucket_name: OSS 存储桶名
+        :raises Exception: 无法取得新的临时上传凭据
+        :return: 使用新凭据的存储桶客户端
+        """
+        import oss2
+
+        token_resp = self._request_api("GET", "/open/upload/get_token", "data")
+        if not isinstance(token_resp, dict) or not token_resp:
+            raise Exception("【115】重新获取上传凭证失败")
+        logger.info("【115】已重新获取上传凭证，继续上传")
+        return oss2.Bucket(
+            oss2.StsAuth(
+                access_key_id=token_resp.get("AccessKeyId"),
+                access_key_secret=token_resp.get("AccessKeySecret"),
+                security_token=token_resp.get("SecurityToken"),
+            ),
+            token_resp.get("endpoint"),
+            bucket_name,
+        )
+
+    def __call_oss(
+        self, session: _U115MultipartSession, action: Callable[[Any], _T], description: str,
+    ) -> _T:
+        """
+        执行 OSS 请求，上传凭证过期时刷新凭证后重试（最多重试 5 次）。
+
+        :param session: 分片上传上下文，刷新后替换其存储桶客户端
+        :param action: 接收存储桶客户端并发起请求的回调
+        :param description: 重试日志中的操作描述
+        :return: 回调返回值
+        :raises oss2.exceptions.OssError: 非凭证过期错误或重试次数用尽
+        """
+        import oss2
+
+        retries = 0
+        while True:
+            try:
+                return action(session.bucket)
+            except oss2.exceptions.OssError as e:
+                if e.status == 403 and e.code == "SecurityTokenExpired" and retries < 5:
+                    retries += 1
+                    logger.warn(
+                        f"【115】上传凭证已过期，重新获取凭证后重试{description}（第 {retries} 次）"
+                    )
+                    session.bucket = self.__refresh_upload_bucket(session.bucket_name)
+                    continue
+                raise
+
+    def __save_resume_state(self, session: _U115MultipartSession, prune: bool = False) -> None:
+        """
+        保存当前分片进度，供中断后续传。
+
+        :param session: 分片上传上下文
+        :param prune: 是否回收过期和超额记录
+        """
+        self._upload_state().save_resume(session.identity, session.scope, session.resume_state(), prune=prune)
+
+    def __clear_resume_state(self, session: _U115MultipartSession) -> None:
+        """
+        删除本次上传的续传记录。
+
+        :param session: 分片上传上下文
+        """
+        self._upload_state().clear_resume(session.identity, session.scope)
+
+    def __restore_uploaded_parts(
+        self, session: _U115MultipartSession, state: U115MultipartResumeState,
+    ) -> Optional[dict[int, Tuple[str, int]]]:
+        """
+        向 OSS 列举续传记录中分片任务的已上传分片，并核对能否安全复用。
+
+        摘要、分片大小或 OSS 目标与本次不同、任务已不存在、列举失败或分片不符时都放弃续传；
+        分片不符时尽力中止旧任务，避免残留错误数据。
+
+        :param session: 本次上传上下文
+        :param state: 本地续传记录
+        :return: 可复用的分片映射；不能续传时返回 None
+        """
+        import oss2
+
+        if (state.file_sha1 != session.file_sha1 or state.part_size != session.part_size
+                or (state.bucket, state.object_name) != (session.bucket_name, session.object_name)):
+            logger.info(f"【115】{session.target_name} 续传记录与本次上传参数不一致，重新上传")
+            return None
+        try:
+            listed = self.__call_oss(
+                session,
+                lambda bucket: _list_uploaded_parts(bucket, session.object_name, state.upload_id),
+                "列举已上传分片",
+            )
+        except oss2.exceptions.NoSuchUpload:
+            logger.info(f"【115】{session.target_name} 上次的分片上传任务已失效，重新上传")
+            return None
+        except Exception as e:
+            logger.warn(f"【115】{session.target_name} 读取已上传分片失败，重新上传：{e}")
+            return None
+        parts = _validate_uploaded_parts(listed, session, state)
+        if parts is None:
+            logger.warn(f"【115】{session.target_name} 已上传分片与本地记录不一致，放弃续传并重新上传")
+            try:
+                session.bucket.abort_multipart_upload(session.object_name, state.upload_id)
+            except Exception as e:
+                logger.debug(f"【115】中止旧分片上传任务失败：{e}")
+        return parts
+
+    def __prepare_multipart(
+        self, session: _U115MultipartSession, resume_state: Optional[U115MultipartResumeState],
+    ) -> None:
+        """
+        复用可核对的旧分片任务，否则创建新任务，并立即保存续传记录。
+
+        :param session: 分片上传上下文，写入分片上传标识与已完成分片
+        :param resume_state: 本地续传记录
+        """
+        if resume_state is not None:
+            parts = self.__restore_uploaded_parts(session, resume_state)
+            if parts is not None:
+                session.upload_id = resume_state.upload_id
+                session.parts = parts
+                self.__save_resume_state(session)
+                return
+        session.upload_id = session.bucket.init_multipart_upload(
+            session.object_name, params={"encoding-type": "url", "sequential": ""}
+        ).upload_id
+        session.parts = {}
+        self.__save_resume_state(session, prune=True)
+
+    def __upload_missing_parts(
+        self, session: _U115MultipartSession, local_path: Path,
+        progress_callback: Callable[[float], Any],
+    ) -> bool:
+        """
+        顺序上传尚未完成的分片，每片确认后保存续传记录。
+
+        :param session: 分片上传上下文
+        :param local_path: 本地源文件
+        :param progress_callback: 接收 0~100 进度百分比的回调
+        :return: 全部分片已上传返回 True；被取消返回 False
+        """
+        from oss2 import SizedFileAdapter
+
+        file_size, target_name = session.file_size, session.target_name
+        uploaded = sum(size for _etag, size in session.parts.values())
+        if session.parts:
+            logger.info(
+                f"【115】{target_name} 续传：跳过已上传的 {len(session.parts)} 个分片"
+                f"（{size_tools.format_compact_size(uploaded)}）"
+            )
+            progress_callback(uploaded * 100 / file_size)
         # 顺序读取并在游标之后回收页缓存；关闭时回收整个文件的干净缓存
         with DropBehindReader(open(local_path, "rb")) as fileobj:
-            part_number = 1
-            offset = 0
-            while offset < file_size:
+            for part_number in range(1, session.total_parts + 1):
                 if runtime_stop_state.consume_transfer_stop(local_path.as_posix()):
                     logger.info(f"【115】{local_path} 上传已取消！")
-                    return None
-                num_to_upload = min(part_size, file_size - offset)
+                    return False
+                if part_number in session.parts:
+                    continue
+                offset = (part_number - 1) * session.part_size
+                num_to_upload = session.expected_part_size(part_number)
                 logger.info(
                     f"【115】开始上传 {target_name} 分片 {part_number}: {offset} -> {offset + num_to_upload}"
                 )
-                retries = 0
-                while True:
-                    try:
-                        # 失败重试时确保从分片起始位置重新读取
-                        fileobj.seek(offset)
-                        result = bucket.upload_part(
-                            object_name,
-                            upload_id,
-                            part_number,
-                            data=SizedFileAdapter(fileobj, num_to_upload),
-                        )
-                        break
-                    except oss2.exceptions.OssError as e:
-                        # 上传凭证过期时重新获取凭证并重试当前分片（最多重试 5 次）
-                        if e.status == 403 and e.code == "SecurityTokenExpired" and retries < 5:
-                            retries += 1
-                            logger.warn(
-                                f"【115】上传凭证已过期，重新获取凭证后重试 {target_name} 分片 {part_number}（第 {retries} 次）"
-                            )
-                            bucket = refresh_upload_bucket()
-                            continue
-                        raise
-                parts.append(PartInfo(part_number, result.etag))
+
+                def send_part(bucket: Any, number: int = part_number, start: int = offset,
+                              length: int = num_to_upload) -> Any:
+                    """
+                    从分片起始位置读取并上传一个分片，失败重试时重新定位。
+                    """
+                    fileobj.seek(start)
+                    return bucket.upload_part(
+                        session.object_name, session.upload_id, number,
+                        data=SizedFileAdapter(fileobj, length),
+                    )
+
+                result = self.__call_oss(session, send_part, f" {target_name} 分片 {part_number}")
+                session.parts[part_number] = (result.etag, num_to_upload)
+                self.__save_resume_state(session)
                 # 分片确认后不会再回读，立即回收该分片剩余的页缓存
                 fileobj.release_consumed()
                 logger.info(f"【115】{target_name} 分片 {part_number} 上传完成")
-                offset += num_to_upload
-                part_number += 1
-                progress = (offset * 100) / file_size
-                progress_callback(progress)
+                uploaded += num_to_upload
+                progress_callback(uploaded * 100 / file_size)
+        return True
 
-        progress_callback(100)
+    def __complete_multipart(
+        self, session: _U115MultipartSession, callback: dict[str, str],
+        target_path: Path, local_path: Path,
+    ) -> Optional[_SchemaFileItem]:
+        """
+        按分片号顺序提交全部分片并解析 115 回调；提交有结果后删除续传记录。
 
-        callback = cast(dict[str, str], callback)
+        :param session: 分片上传上下文
+        :param callback: 115 回调参数，含 callback 与 callback_var
+        :param target_path: 完整目标路径
+        :param local_path: 本地源文件
+        :return: 上传后的目标项；明确失败时返回 None
+        :raises StorageOperationUncertainError: 数据可能已上传，但无法确认 115 目标文件身份
+        """
+        import oss2
+        from oss2.models import PartInfo
+
+        target_name = target_path.name
+        if sorted(session.parts) != list(range(1, session.total_parts + 1)):
+            logger.error(f"【115】{target_name} 分片不完整，放弃完成上传")
+            self.__clear_resume_state(session)
+            return None
+        parts = [PartInfo(number, etag) for number, (etag, _size) in sorted(session.parts.items())]
         headers = {
-            "X-oss-callback": encode_callback(callback["callback"]),
-            "x-oss-callback-var": encode_callback(callback["callback_var"]),
+            "X-oss-callback": cast(str, oss2.utils.b64encode_as_string(callback["callback"])),
+            "x-oss-callback-var": cast(str, oss2.utils.b64encode_as_string(callback["callback_var"])),
             "x-oss-forbid-overwrite": "false",
         }
         try:
-            retries = 0
-            while True:
-                try:
-                    result = bucket.complete_multipart_upload(
-                        object_name, upload_id, parts, headers=headers
-                    )
-                    break
-                except oss2.exceptions.OssError as e:
-                    # 上传凭证过期时重新获取凭证后重试完成上传（最多重试 5 次）
-                    if e.status == 403 and e.code == "SecurityTokenExpired" and retries < 5:
-                        retries += 1
-                        logger.warn(
-                            f"【115】上传凭证已过期，重新获取凭证后重试完成上传（第 {retries} 次）"
-                        )
-                        bucket = refresh_upload_bucket()
-                        continue
-                    raise
-            if result.status not in (200, 203):
-                logger.warn(f"【115】{target_name} 上传失败，错误码: {result.status}")
-                return None
-            return self.__resolve_upload_completion(
-                result, target_path, local_path, file_size, file_sha1,
+            result = self.__call_oss(
+                session,
+                lambda bucket: bucket.complete_multipart_upload(
+                    session.object_name, session.upload_id, parts, headers=headers
+                ),
+                "完成上传",
             )
         except oss2.exceptions.OssError as e:
+            self.__clear_resume_state(session)
             if e.status == 203 or e.code == "CallbackFailed":
-                return self.__verify_completed_upload(target_path, file_size, file_sha1)
-            if e.code == "FileAlreadyExists":
-                logger.warn(f"【115】{target_name} 已存在")
-            else:
+                return self.__verify_completed_upload(target_path, session.file_size, session.file_sha1)
+            if e.code != "FileAlreadyExists":
                 logger.error(
                     f"【115】{target_name} 上传失败: {e.status}, 错误码: {e.code}, 详情: {e.message}"
                 )
                 return None
-        uploaded_item = self.get_item(target_path)
-        if uploaded_item:
-            return uploaded_item
-        logger.warn(
-            f"【115】{target_name} 上传已完成但元数据暂不可见，使用目标路径构造整理结果"
+            logger.warn(f"【115】{target_name} 已存在")
+            uploaded_item = self.get_item(target_path)
+            if uploaded_item:
+                return uploaded_item
+            logger.warn(
+                f"【115】{target_name} 上传已完成但元数据暂不可见，使用目标路径构造整理结果"
+            )
+            return self.__build_uploaded_fileitem(target_path, local_path, session.file_size)
+        self.__clear_resume_state(session)
+        if result.status not in (200, 203):
+            logger.warn(f"【115】{target_name} 上传失败，错误码: {result.status}")
+            return None
+        return self.__resolve_upload_completion(
+            result, target_path, local_path, session.file_size, session.file_sha1,
         )
-        return self.__build_uploaded_fileitem(target_path, local_path, file_size)
 
     def __resolve_upload_completion(
         self, result: Any, target_path: Path, local_path: Path,

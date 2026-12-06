@@ -600,22 +600,20 @@
           "from:oss2.models.PartInfo as PartInfo",
           "import:oss2 as oss2"
         ],
-        "fingerprint": "f7b89c8ae6dad2603f0a9e0caaa159769aef5b3581d7e728f62445b979366eae",
+        "fingerprint": "f70c70316df58bcd964e38eceea308a3274077f2de809f9b9ebf1e252bb11a73",
         "kind": "network_sdk",
         "source": "app.modules.filemanager.storages.u115",
         "target": "oss2",
         "uses": [
-          "U115Pan.upload.encode_callback|call:utils.b64encode_as_string",
-          "U115Pan.upload.refresh_upload_bucket|call:Bucket",
-          "U115Pan.upload.refresh_upload_bucket|call:StsAuth",
+          "U115Pan.__complete_multipart|call:models.PartInfo",
+          "U115Pan.__complete_multipart|call:utils.b64encode_as_string",
+          "U115Pan.__complete_multipart|call:utils.b64encode_as_string",
+          "U115Pan.__refresh_upload_bucket|call:Bucket",
+          "U115Pan.__refresh_upload_bucket|call:StsAuth",
+          "U115Pan.__upload_missing_parts.send_part|call:SizedFileAdapter",
           "U115Pan.upload|call:Bucket",
-          "U115Pan.upload|call:SizedFileAdapter",
           "U115Pan.upload|call:StsAuth",
-          "U115Pan.upload|call:complete_multipart_upload",
-          "U115Pan.upload|call:determine_part_size",
-          "U115Pan.upload|call:init_multipart_upload",
-          "U115Pan.upload|call:models.PartInfo",
-          "U115Pan.upload|call:upload_part"
+          "U115Pan.upload|call:determine_part_size"
         ]
       },
       {
@@ -970,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11290,
-  "edge_sha256": "42ccd3ff9f1584acbd103ff55dea26069fec50ee84f733f9a8a4776cb59e2f35",
+  "edge_count": 11291,
+  "edge_sha256": "c2f735ef009e7dab701bf9d7ce011b01f7332c94306693ae0710ba2e805d1862",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -8594,6 +8592,7 @@
     "app.modules.filemanager.storages.u115 -> app.modules.filemanager",
     "app.modules.filemanager.storages.u115 -> app.modules.filemanager.storages",
     "app.modules.filemanager.storages.u115 -> app.runtime",
+    "app.modules.filemanager.storages.u115 -> app.runtime.cache",
     "app.modules.filemanager.storages.u115 -> app.runtime.log",
     "app.modules.filemanager.storages.u115 -> app.runtime.rate",
     "app.modules.filemanager.storages.u115 -> app.runtime.settings",
