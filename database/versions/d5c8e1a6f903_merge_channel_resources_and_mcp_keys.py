@@ -16,5 +16,8 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     """
-    仅拆分版本标记，渠道数据的回退仍要求恢复升级前的完整备份。
+    在拆分版本标记前拒绝降级，避免先删除并行分支的个人 MCP 密钥。
+
+    :raises RuntimeError: 不可逆渠道迁移必须通过升级前的完整备份回退
     """
+    raise RuntimeError("消息渠道与账号归属不可自动降级，请使用升级前完整数据库备份回退")

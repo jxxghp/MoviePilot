@@ -137,8 +137,20 @@ def test_formal_database_upgrades_directly_to_final_resources(tmp_path, monkeypa
         assert "ix_downloadhistory_task_reference" in {
             index["name"] for index in sa.inspect(connection).get_indexes("downloadhistory")
         }
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO mcpapikey (key_id, user_id, owner, name, key_prefix, secret_digest, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("preserved-key", 1, "alice-identity", "升级后密钥", "fixture", "0" * 64, 100.0),
+        )
     with pytest.raises(RuntimeError, match="备份"):
         command.downgrade(config, "c4e8f1a29b03")
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "d5c8e1a6f903"
+        assert connection.exec_driver_sql("SELECT key_id, secret_digest FROM mcpapikey").one() == (
+            "preserved-key", "0" * 64,
+        )
+        assert connection.exec_driver_sql("SELECT event_key FROM outboxmessage").scalar_one() == "preserve-event"
     engine.dispose()
 
 
