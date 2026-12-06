@@ -219,3 +219,34 @@ def test_async_submission_failures_are_diagnosed_without_retry(ready_ingress, mo
     ))
     submit.assert_called_once()
     ready_ingress.assert_not_called()
+
+
+def test_shared_event_claim_rejects_expired_and_failed_claims(monkeypatch):
+    """
+    共享认领服务异常时拒收，过期事件不会请求共享服务。
+    """
+    from cachetools import TTLCache
+
+    from app.domain.admission import AdmissionProof
+
+    claim = Mock(side_effect=[True, RuntimeError("storage unavailable")])
+    monkeypatch.setattr(ingress, "time", SimpleNamespace(time=lambda: 100.0))
+    monkeypatch.setattr(ingress, "_verified_events", TTLCache(maxsize=2, ttl=120))
+    monkeypatch.setattr(ingress, "_verified_event_claim", None)
+    ingress.configure_verified_event_claim(claim)
+    assert not ingress.claim_verified_event(AdmissionProof("bot", 1, "alice", None, 99), "expired")
+    claim.assert_not_called()
+    proof = AdmissionProof("bot", 1, "alice", None, 130)
+    assert ingress.claim_verified_event(proof, "first")
+    assert not ingress.claim_verified_event(proof, "second")
+    assert claim.call_args.args[1:] == (100.0, 220.0)
+
+
+def test_disabled_sdk_binding_cannot_submit(ready_ingress):
+    """
+    缺失 SDK 绑定时不入队，宿主接收器保持未调用。
+    """
+    submit = Mock()
+    assert not ingress.submit_bound_payload({}, None, "bot", submit=submit)
+    submit.assert_not_called()
+    ready_ingress.assert_not_called()
