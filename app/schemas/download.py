@@ -198,7 +198,7 @@ class DownloadDirectory(BaseModel):
     """
 
     name: Optional[str] = Field(default=None, description="目录名称（别名），可直接作为 save_path 提交")
-    storage: Optional[str] = Field(default="local", description="存储类型")
+    storage: Optional[str] = Field(default="local", description="存储实例 ID 或兼容旧类型别名")
     download_path: Optional[str] = Field(default=None, description="配置的下载目录")
     save_path: Optional[str] = Field(default=None, description="可直接传给下载接口 save_path 的路径")
     priority: Optional[int] = Field(default=0, description="目录优先级")

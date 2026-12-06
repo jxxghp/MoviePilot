@@ -4,7 +4,6 @@
 
 import asyncio
 import logging
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import httpx
@@ -23,6 +22,7 @@ from app.runtime.correlation import (
     get_correlation_id,
     normalize_correlation_id,
 )
+from app.runtime.event.binding import EventHandlerBinding
 from app.runtime.event.dispatch import EventDispatcher
 from app.runtime.events import Event
 from app.runtime.execution import run_in_threadpool
@@ -122,7 +122,7 @@ def test_event_dispatch_restores_producer_correlation_id() -> None:
     resolver = MagicMock()
     resolver.resolve.return_value = (
         handler,
-        SimpleNamespace(owner_name="test", run_sync_in_threadpool=False),
+        EventHandlerBinding(instance=None, owner_name="test"),
         "Handler",
         "handle",
     )

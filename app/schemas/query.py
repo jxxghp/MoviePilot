@@ -299,10 +299,10 @@ class TransferHistorySnapshot(_QuerySnapshot):
 
     id: int = Field(description="记录标识")
     src: Optional[str] = Field(default=None, description="关联源路径")
-    src_storage: Optional[str] = Field(default=None, description="源存储类型")
+    src_storage: Optional[str] = Field(default=None, description="源存储实例 ID 或兼容旧类型别名")
     src_fileitem: Optional[JsonData] = Field(default=None, description="源文件项（含文件大小等运行时字段，与 to_dict 直出保持一致）")
     dest: Optional[str] = Field(default=None, description="目的目录")
-    dest_storage: Optional[str] = Field(default=None, description="目标存储类型")
+    dest_storage: Optional[str] = Field(default=None, description="目标存储实例 ID 或兼容旧类型别名")
     dest_fileitem: Optional[JsonData] = Field(default=None, description="目标文件项")
     mode: Optional[str] = Field(default=None, description="操作模式")
     type: Optional[str] = Field(default=None, description="类型标识")

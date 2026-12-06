@@ -21,6 +21,7 @@ from typing import (
     Tuple,
 )
 
+from app.application.storage import StorageSnapshot
 from app.application.transfer.feedback import TransferFailureNotification
 from app.application.transfer.jobs import (
     DirectorySize,
@@ -90,7 +91,19 @@ __all__ = [
     "TransferTask",
     "build_transfer_failure_group_key",
     "TransferQueueService",
+    "bind_transfer_storage_identity",
 ]
+
+
+def bind_transfer_storage_identity(task: TransferTask, snapshot: Optional[StorageSnapshot] = None) -> None:
+    """
+    在新任务登记前固定账号，恢复及已绑定任务不再读取当前配置。
+
+    :param task: 即将登记作业视图或持久准入的工作项
+    :param snapshot: 工作流入口已固定的身份表；直接入队时读取一次
+    """
+    if task.needs_storage_identity:
+        task.bind_storage_identity(snapshot if snapshot is not None else StorageSnapshot.capture())
 
 
 class TransferQueueService:

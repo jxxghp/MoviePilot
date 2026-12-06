@@ -171,7 +171,7 @@ class SiteUserData(Base):
         ids = db.execute(
             select(cls.id)
             .where(cls.updated_day < before_day)
-            .order_by(cls.id.asc())
+            .order_by(cls.updated_day.asc(), cls.id.asc())
             .limit(limit)
         ).scalars().all()
         if not ids:

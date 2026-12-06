@@ -418,7 +418,7 @@ class ConfigModel(BaseModel):
     TMDB_IMAGE_DOMAIN: str = Field(default="image.tmdb.org", description='TMDB图片地址')
     TMDB_API_DOMAIN: str = Field(default="api.themoviedb.org", description='TMDB API地址')
     TMDB_LOCALE: str = Field(default="zh", description='TMDB元数据语言')
-    EMPTY_RESULT_CACHE_TTL: int = Field(default=30 * 60, description='TMDB空结果缓存独立过期时间（秒），故障期间产生的空响应快速过期，故障自愈后可自然恢复')
+    EMPTY_RESULT_CACHE_TTL: int = Field(default=2 * 60 * 60, description='TMDB空结果缓存独立过期时间（秒），需长于 RSS 订阅刷新间隔以免每轮刷新都重新确认同一批未命中，同时让故障期间产生的空响应在数小时内自然恢复')
     TMDB_SCRAP_ORIGINAL_IMAGE: bool = Field(default=False, description='刮削使用TMDB原始语种图片')
     TMDB_API_KEY: str = Field(default="db55323b8d3e4154498498a75642b381", description='TMDB 接口访问密钥')
 
@@ -614,6 +614,10 @@ class ConfigModel(BaseModel):
     SEARCH_MULTIPLE_NAME: bool = Field(default=False, description='搜索多个名称')
     MAX_SEARCH_NAME_LIMIT: int = Field(default=3, description='最大搜索名称数量')
     SEARCH_RESOURCE_PAGES: int = Field(default=1, description='搜索资源获取页数')
+    APP_RESOURCE_SEARCH_ENABLE: bool = Field(
+        default=True,
+        description='APP 是否开启资源搜索及站点相关功能；关闭后客户端隐藏站点、资源搜索、搜索设置与更多页下载入口',
+    )
 
     # 下载配置
     TORRENT_TAG: str = Field(default="MOVIEPILOT", description='种子标签')

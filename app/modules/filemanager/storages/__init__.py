@@ -3,13 +3,19 @@
 """
 
 from abc import ABCMeta, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, ClassVar, Dict, List, Optional, Tuple, Union
+from threading import RLock
+from typing import Any, Callable, ClassVar, Concatenate, Dict, List, Optional, ParamSpec, Tuple, TypeVar, Union, cast
 
 from tqdm import tqdm
 
 from app.application.storage import StorageHelper
 from app.foundation.crypto import HashUtils
+from app.modules.filemanager.storages.session import StorageSession, get_storage_session
 from app.runtime.log import logger
 from app.runtime.progress import ProgressHelper
 from app.schemas.exception import StorageQueryError
@@ -58,6 +64,22 @@ class StorageBase(metaclass=ABCMeta):
     """
     schema: ClassVar[StorageSchema]
     transtype: dict[str, str] = {}
+    _storage_id: Optional[str] = None
+
+    @property
+    def storage(self) -> str:
+        """
+        返回本客户端绑定的实例引用；旧插件无参数构造时保留类型别名。
+        """
+        scope = getattr(self, "_storage_reference", None)
+        return (scope.get() if scope is not None else None) or self._storage_id or self.schema.value
+
+    @property
+    def bound_storage_id(self) -> str:
+        """
+        返回客户端最近实际读取配置的身份，供 owner 只回收被删除账号的资源。
+        """
+        return getattr(self, "_bound_storage_id", None) or self._storage_id or self.schema.value
 
     @property
     def snapshot_check_folder_modtime(self) -> bool:
@@ -77,11 +99,46 @@ class StorageBase(metaclass=ABCMeta):
         """
         return False
 
-    def __init__(self) -> None:
+    def __init__(self, storage_id: Optional[str] = None) -> None:
         """
-        取得用于读取和保存存储配置的应用服务。
+        绑定独立实例并取得配置服务，保留旧插件的无参数构造方式。
+
+        :param storage_id: 精确实例 ID；省略时按类型访问配置顺序中的首项
         """
+        self._storage_id = storage_id
         self.storagehelper = StorageHelper()
+        self._storage_reference: ContextVar[Optional[str]] = ContextVar("storage_reference", default=None)
+        self._configuration_lock = RLock()
+        self._bound_storage_id = self.storagehelper.get_storage_id(self.storage)
+        self._configuration_session: Optional[StorageSession] = None
+        self._authorization: Optional[tuple[StorageSession, int, bool]] = None
+
+    @contextmanager
+    def _configuration_scope(self) -> Iterator[StorageSession]:
+        """
+        冻结一次凭据操作的账号，并协调别名和精确 ID 的并发刷新或重置。
+
+        兼容未调用父构造、但自行实现配置读取的历史子类；绑定只作用于当前执行上下文。
+
+        :yields: 本次账号共享的可重入锁与授权代次
+        """
+        lock = getattr(self, "_configuration_lock", None)
+        if lock is None:
+            lock = self._configuration_lock = RLock()
+        with lock:
+            helper = getattr(self, "storagehelper", None) or StorageHelper()
+            reference = helper.get_storage_id(self.storage)
+            session = get_storage_session(reference)
+            self._configuration_session = session
+            scope = getattr(self, "_storage_reference", None)
+            if scope is None:
+                scope = self._storage_reference = ContextVar("storage_reference", default=None)
+            with session.lock:
+                token = scope.set(reference)
+                try:
+                    yield session
+                finally:
+                    scope.reset(token)
 
     def close(self) -> bool | None:
         """
@@ -89,6 +146,10 @@ class StorageBase(metaclass=ABCMeta):
 
         :return: 默认 None；实现返回 False 时表示资源尚未释放完成，调用方须保留实例
         """
+        session = getattr(self, "_configuration_session", None)
+        if session is not None and session.storage_id == self.bound_storage_id:
+            session.invalidate_authorization()
+        self._authorization = None
         return None
 
     @abstractmethod
@@ -130,11 +191,14 @@ class StorageBase(metaclass=ABCMeta):
 
     def get_config(self) -> Optional[_SchemaStorageConf]:
         """
-        按当前存储类型读取完整配置。
+        按绑定实例读取完整配置，旧无参数客户端按类型读取首项。
 
         :return: 存储配置对象；未配置时返回 None
         """
-        return self.storagehelper.get_storage(self.schema.value)
+        conf = self.storagehelper.get_storage(self.storage)
+        if conf is not None:
+            self._bound_storage_id = conf.id or self.storage
+        return conf
 
     def get_conf(self) -> dict[str, Any]:
         """
@@ -151,8 +215,9 @@ class StorageBase(metaclass=ABCMeta):
 
         :param conf: 当前存储的新配置字典
         """
-        self.storagehelper.set_storage(self.schema.value, conf)
-        self.init_storage()
+        with self._configuration_scope():
+            self.storagehelper.set_storage(self.storage, conf)
+            self.init_storage()
 
     def support_transtype(self) -> dict[str, str]:
         """
@@ -175,8 +240,10 @@ class StorageBase(metaclass=ABCMeta):
         """
         清除当前存储配置并重新初始化实例。
         """
-        self.storagehelper.reset_storage(self.schema.value)
-        self.init_storage()
+        with self._configuration_scope() as session:
+            session.invalidate_authorization()
+            self.storagehelper.reset_storage(self.storage)
+            self.init_storage()
 
     @staticmethod
     def _safe_download_name(name: Optional[str]) -> Optional[str]:
@@ -664,3 +731,55 @@ class StorageBase(metaclass=ABCMeta):
             return None
 
         return files_info
+
+
+_Storage = TypeVar("_Storage", bound=StorageBase)
+_AuthParams = ParamSpec("_AuthParams")
+_AuthResult = Tuple[dict[str, Any], str]
+
+
+def storage_authorization(
+    *, begin: bool = False,
+) -> Callable[[Callable[Concatenate[_Storage, _AuthParams], _AuthResult]],
+              Callable[Concatenate[_Storage, _AuthParams], _AuthResult]]:
+    """
+    把设备授权绑定到开始时的账号，拒绝改序、删除或重置后的迟到结果。
+
+    :param begin: 开始新授权时使同一账号的旧授权失效，轮询保持原账号和代次
+    :return: 保留原方法签名的授权包装器；失效时返回原契约的失败二元组
+    """
+    def decorate(
+        function: Callable[Concatenate[_Storage, _AuthParams], _AuthResult],
+    ) -> Callable[Concatenate[_Storage, _AuthParams], _AuthResult]:
+        """
+        只适配返回授权数据和错误文本的公开设备授权方法。
+        """
+        @wraps(function)
+        def invoke(self: _Storage, *args: _AuthParams.args, **kwargs: _AuthParams.kwargs) -> _AuthResult:
+            """
+            在账号锁内验证并执行授权，配置写入始终使用捕获的稳定身份。
+            """
+            with self._configuration_scope() as session:
+                if begin:
+                    session.invalidate_authorization()
+                    self.init_storage()
+                    self._authorization = (
+                        session, session.authorization_revision,
+                        self.get_config() is not None or self._storage_id is not None,
+                    )
+                else:
+                    captured = getattr(self, "_authorization", None)
+                    if captured is not None and (
+                        captured[0] is not session
+                        or captured[1] != session.authorization_revision
+                        or (captured[2] and self.get_config() is None)
+                    ):
+                        self._authorization = None
+                        self.init_storage()
+                        return {}, "授权状态已失效，请重新生成"
+                return function(self, *args, **kwargs)
+
+        # Concatenate 把首参视为仅位置；包装器仍接受历史 unbound 方法的 self 关键字调用。
+        return cast(Callable[Concatenate[_Storage, _AuthParams], _AuthResult], invoke)
+
+    return decorate

@@ -22,6 +22,7 @@ from app.application.security.auth import (
     validate_token_identity,
 )
 from app.application.security.authorization import ChannelAuthorizationService, configure_channel_authorization
+from app.application.security.mcpkey import McpKeyScopeFactory
 from app.application.security.passkey import (
     PASSKEY_CHALLENGE_TTL_SECONDS,
     PasskeyService,
@@ -33,6 +34,7 @@ from app.application.security.passkey import (
 from app.application.security.user import configure_user_lookups, reset_user_lookups
 from app.application.security.widget import WidgetScopeFactory
 from app.db.adapters.authorization import authorization_scope
+from app.db.adapters.mcpkey import mcp_key_scope
 from app.db.adapters.user import SqlAlchemyUserRepository
 from app.db.adapters.widget import widget_scope
 from app.db.oper.passkey import PassKeyOper
@@ -59,6 +61,7 @@ class SecurityComposition:
     :param system_config: 构造独立配置存储访问端口的工厂
     :param passkey: 构造独立通行密钥存储访问端口的工厂
     :param widget_scope: 创建小组件专用授权的独占短事务；为空时不开放
+    :param mcp_key_scope: 创建用户个人 MCP API 密钥授权的独占短事务；为空时不开放
     """
 
     user_repository: RepositoryFactory
@@ -67,6 +70,7 @@ class SecurityComposition:
     system_config: StandaloneRepositoryFactory
     passkey: StandaloneRepositoryFactory
     widget_scope: WidgetScopeFactory | None = None
+    mcp_key_scope: McpKeyScopeFactory | None = None
 
 
 def _backfill_superuser_setting(users: AuthUserRepository) -> None:
@@ -122,6 +126,7 @@ def configure_security_services() -> SecurityComposition:
         system_config=SystemConfigOper,
         passkey=PassKeyOper,
         widget_scope=partial(widget_scope, SessionFactory),
+        mcp_key_scope=partial(mcp_key_scope, SessionFactory),
     )
 
 

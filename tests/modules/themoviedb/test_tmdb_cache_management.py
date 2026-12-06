@@ -124,6 +124,7 @@ def _build_tmdb_cache(data: dict) -> TmdbCache:
     """
     cache = object.__new__(TmdbCache)
     cache._cache = _MemoryCacheStub(data)
+    cache._negative = _MemoryCacheStub({})
     cache._expires_at = {key: float("inf") for key in data}
     cache._dirty = False
     cache._file_cache = None

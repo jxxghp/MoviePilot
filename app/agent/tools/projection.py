@@ -23,6 +23,7 @@ operation 的枚举本身就约占 5 KB），而是保证根节点不再是组�
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from copy import deepcopy
 from typing import Any, Mapping, Optional
 from urllib.parse import unquote
@@ -205,6 +206,46 @@ def project_schema_for_budget(schema: Mapping[str, Any]) -> dict[str, Any]:
     return projected
 
 
+def filter_api_schema_for_user(
+    schema: Mapping[str, Any],
+    *,
+    is_allowed: Callable[[str], bool],
+) -> dict[str, Any]:
+    """
+    按调用方提供的操作放行判定裁剪 ``moviepilot_api`` 的 MCP JSON Schema。
+
+    仅保留通过 ``is_allowed`` 判定的 ``oneOf`` 分支与 ``operation_id`` 枚举，
+    不修改调用方传入的原始缓存对象。
+
+    :param schema: 原始 ``moviepilot_api`` MCP 输入 schema
+    :param is_allowed: 接收 ``operation_id`` 并返回是否允许暴露的判定函数
+    :return: 裁剪后的新 schema 字典副本
+    """
+    copied = deepcopy(dict(schema))
+    raw_branches = copied.get("oneOf")
+    if not isinstance(raw_branches, list):
+        return copied
+    allowed_branches: list[Any] = []
+    allowed_operations: list[str] = []
+    for branch in raw_branches:
+        if not isinstance(branch, Mapping):
+            continue
+        op_schema = (branch.get("properties") or {}).get("operation_id")
+        op_id = op_schema.get("const") if isinstance(op_schema, Mapping) else None
+        if not isinstance(op_id, str):
+            continue
+        if is_allowed(op_id):
+            allowed_branches.append(branch)
+            allowed_operations.append(op_id)
+    copied["oneOf"] = allowed_branches
+    properties = copied.get("properties")
+    if isinstance(properties, dict):
+        op_prop = properties.get("operation_id")
+        if isinstance(op_prop, dict) and "enum" in op_prop:
+            op_prop["enum"] = allowed_operations
+    return copied
+
+
 def project_tool_schema(schema: Any) -> tuple[Any, bool]:
     """
     按客户端压缩阈值返回 ``(schema, 是否投影)``；阈值内 schema 原样返回。
@@ -220,6 +261,7 @@ __all__ = [
     "DESCRIPTION_REWRITES",
     "MCP_CLIENT_SCHEMA_COMPACTION_BYTES",
     "PROJECTION_MARKER",
+    "filter_api_schema_for_user",
     "project_schema_for_budget",
     "project_tool_schema",
     "schema_within_client_budget",

@@ -205,7 +205,7 @@ class Message(Base):
         ids = db.execute(
             select(cls.id)
             .where(cls.reg_time < before_time)
-            .order_by(cls.id.asc())
+            .order_by(cls.reg_time.asc(), cls.id.asc())
             .limit(limit)
         ).scalars().all()
         if not ids:

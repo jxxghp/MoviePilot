@@ -280,6 +280,7 @@ class Message(BaseModel):
     image: Optional[str] = Field(default=None, description="图片")
     native_image: bool = Field(default=False, description="将 image 作为完整原图发送；由宿主适配渠道，不支持上传时明确降级，默认保留封面语义")
     poster: Optional[str] = Field(default=None, description="独立媒体海报，不使用背景图回退")
+    icon: Optional[str] = Field(default=None, description="通知来源图标引用：HTTP(S) 地址、site:<站点ID> 或 plugin:<图标文件名>；仅由支持来源图标的渠道使用，不替代 image 和 poster")
     voice_path: Optional[str] = Field(default=None, description="语音文件路径")
     file_path: Optional[str] = Field(default=None, description="本地附件路径；宿主按渠道上传，不支持时明确提示，发送后保留源文件")
     file_name: Optional[str] = Field(default=None, description="发送时展示的文件名")

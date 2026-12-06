@@ -10,11 +10,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.endpoints import transfer
+from app.application.storage import StorageHelper, StorageModuleCallPolicy
 from app.application.transfer.execution import TransferExecutionState
 from app.application.transfer.workflow import TransferTask
 from app.chain.transfer.execution import _TransferManualReviewRequired
 from app.chain.transfer.facade import TransferChain
 from app.chain.transfer.request import _TransferSubmissionCollector
+from app.schemas.system import StorageConf, TransferDirectoryConf
 from app.schemas.transfer import TransferInfo
 from tests.support.transfer.files import make_fileitem, make_transfer_chain
 from tests.support.transfer.manual import _patch_transfer_planning
@@ -153,6 +155,48 @@ def test_background_submission_reports_queue_acceptance_without_execution(submis
     assert len(queued) == 1
     assert result["items"][0]["state"] == "accepted"
     assert result["items"][0]["source"] == fileitem.path
+
+
+@pytest.mark.parametrize("outer_plugin", [False, True])
+def test_workflow_keeps_entry_account_when_configuration_reorders_during_discovery(submission_chain, monkeypatch, outer_plugin):
+    """
+    扫描中改序时，新文件、目标目录及持久输入仍使用进入请求时的同一账号。
+    """
+    chain, original = submission_chain
+    source = original.model_copy(update={"storage": "smb"})
+    storages = [StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")]
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: list(storages)))
+    seen = []
+    queued = []
+
+    def discover(fileitem, predicate):
+        """
+        模拟扫描等待期间重排配置，以及仍返回旧类型引用的兼容提供方。
+        """
+        del predicate
+        seen.append(fileitem.storage)
+        storages.reverse()
+        return [(source, False)]
+
+    monkeypatch.setattr(chain, "_TransferChain__get_trans_fileitems", discover)
+    monkeypatch.setattr(chain, "put_to_queue", lambda task: queued.append(task) or True)
+    policy = StorageModuleCallPolicy("smb")
+    with policy.reference_scope():
+        if outer_plugin:
+            storages.reverse()
+        state, _ = chain.do_transfer(
+            fileitem=source, manual=True, background=True, target_storage="smb",
+            target_directory=TransferDirectoryConf(storage="smb", library_storage="smb"),
+        )
+    assert state is True
+    assert seen == ["nas-home"]
+    assert len(queued) == 1
+    task = queued[0]
+    assert source.storage == "smb"
+    assert task.fileitem.storage == task.target_storage == "nas-home"
+    assert task.target_directory.library_storage == "nas-home"
+    assert task.planning_input.source_fileitem["storage"] == task.planning_input.target_storage == "nas-home"
+    assert task.storage_aliases == ("nas-home", "smb")
 
 
 @pytest.mark.parametrize("queued, expected", [(False, "failed"), (True, "accepted")])

@@ -24,6 +24,12 @@ class SubscriptionIdentityConflictError(ValueError):
     """
 
 
+class SubscriptionCompletionConflictError(RuntimeError):
+    """
+    完成快照对应的订阅已删除或活动身份已变化，当前完成事务必须回滚。
+    """
+
+
 _SUBSCRIPTION_FIELDS = frozenset(
     {
         "name",
@@ -1002,6 +1008,7 @@ class SubscriptionStagingPort(Protocol):
 
         :param subscribe_id: 被完成的活动订阅主键
         :param payload: 经历史字段白名单约束的订阅完成快照
+        :raises SubscriptionCompletionConflictError: 订阅已删除或活动身份已变化，调用方必须回滚事务
         """
         ...
 
@@ -1024,6 +1031,15 @@ class SubscriptionMutationPort(Protocol):
     """
     订阅修改服务在调用方 Session 内暂存更新的最小端口。
     """
+
+    def get_for_update(self, subscribe_id: int) -> Optional[SubscriptionSnapshot]:
+        """
+        在调用方事务内锁定并读取订阅当前行，供读改写在提交前基于最新状态合并。
+
+        :param subscribe_id: 活动订阅的数据库主键
+        :return: 事务内最新快照；订阅不存在时返回 None
+        """
+        ...
 
     def stage_update(
         self,
