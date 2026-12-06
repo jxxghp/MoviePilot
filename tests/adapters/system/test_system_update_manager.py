@@ -125,6 +125,155 @@ def test_sync_docker_dependencies_freezes_lock_for_custom_package_index(
     assert command[-2:] == ["--default-index", "https://mirror.example/simple"]
 
 
+@pytest.mark.parametrize(
+    "path",
+    (
+        "/",
+        "/app",
+        "/public",
+        "/opt",
+        "/usr",
+        "/etc",
+        "/var",
+        "/home",
+        "/root",
+        "/opt/",
+        "/opt/venv/../..",
+        "",
+    ),
+)
+def test_venv_permission_guard_rejects_dangerous_paths(path):
+    """
+    权限归一拒绝系统根目录等危险路径，避免递归改动系统文件。
+    """
+    manager_class = update_module.SystemUpdateManager
+    assert manager_class._is_normalizable_venv_path(path) is False
+
+
+def test_venv_permission_guard_resolves_symlinked_venv(tmp_path):
+    """
+    venv 根目录是符号链接时，按解析后的真实路径校验并接受。
+    """
+    manager_class = update_module.SystemUpdateManager
+    real_venv = tmp_path / "real-venv"
+    (real_venv / "bin").mkdir(parents=True)
+    (real_venv / "bin" / "python3").write_text("#!/bin/bash\n", encoding="utf-8")
+    link_venv = tmp_path / "link-venv"
+    link_venv.symlink_to(real_venv, target_is_directory=True)
+    assert manager_class._is_normalizable_venv_path(str(link_venv)) is True
+
+
+def test_venv_permission_guard_requires_venv_python(tmp_path):
+    """
+    权限归一只接受包含解释器的真实 venv 目录。
+    """
+    manager_class = update_module.SystemUpdateManager
+    venv = tmp_path / "venv"
+    venv.mkdir()
+    assert manager_class._is_normalizable_venv_path(str(venv)) is False
+    (venv / "bin").mkdir()
+    (venv / "bin" / "python3").write_text("#!/bin/bash\n", encoding="utf-8")
+    assert manager_class._is_normalizable_venv_path(str(venv)) is True
+
+
+def test_sync_docker_dependencies_normalizes_venv_permissions_after_install(
+    monkeypatch, tmp_path
+):
+    """
+    root 同步写进 venv 的 0700/0600 文件必须归一为后端可读权限。
+
+    复现 #7756 的 Release 热更新路径：update-worker 以 root 运行
+    ``apply-prepared-update``，经 ``_sync_docker_dependencies`` 做
+    ``uv sync``，wheel/缓存权限位原样落盘后降权后端无法 import。
+    """
+    import os
+    import stat
+
+    manager = _docker_manager(monkeypatch, tmp_path)
+    venv = tmp_path / "venv"
+    site_packages = venv / "lib" / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    (venv / "bin").mkdir()
+    (venv / "bin" / "python3").write_text("#!/bin/bash\n", encoding="utf-8")
+    kept = site_packages / "kept.py"
+    kept.write_text("kept\n", encoding="utf-8")
+    kept.chmod(0o644)
+    # venv 根目录本身也要归一，否则降权后端连目录都进不去。
+    os.chmod(venv, 0o700)
+    outside = tmp_path / "outside.py"
+    outside.write_text("outside\n", encoding="utf-8")
+    outside.chmod(0o600)
+    (site_packages / "link.py").symlink_to(outside)
+    project_dir = tmp_path / "staged"
+    project_dir.mkdir()
+
+    def run(command, **kwargs):
+        """
+        模拟 uv 把 wheel 成员权限位原样写入 venv。
+        """
+        site_packages.joinpath("brotli.py").write_text("x = 1\n", encoding="utf-8")
+        os.chmod(site_packages / "brotli.py", 0o700)
+        package_dir = site_packages / "brotli-pkg"
+        package_dir.mkdir()
+        package_dir.joinpath("__init__.py").write_text("y = 2\n", encoding="utf-8")
+        os.chmod(package_dir / "__init__.py", 0o600)
+        os.chmod(package_dir, 0o700)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(update_module.subprocess, "run", run)
+
+    assert manager._sync_docker_dependencies(project_dir, force=True) is True
+
+    assert stat.S_IMODE(venv.stat().st_mode) == 0o755
+    assert stat.S_IMODE((site_packages / "brotli.py").stat().st_mode) == 0o755
+    assert stat.S_IMODE((site_packages / "brotli-pkg").stat().st_mode) == 0o755
+    assert (
+        stat.S_IMODE((site_packages / "brotli-pkg" / "__init__.py").stat().st_mode)
+        == 0o644
+    )
+    assert stat.S_IMODE(kept.stat().st_mode) == 0o644
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o600
+    for path in (
+        site_packages / "brotli.py",
+        site_packages / "brotli-pkg" / "__init__.py",
+    ):
+        assert path.stat().st_mode & 0o004
+
+
+def test_sync_docker_dependencies_skips_normalization_when_sync_fails(
+    monkeypatch, tmp_path
+):
+    """
+    同步失败时不归一权限，残缺的 venv 保持原状等待回滚恢复。
+    """
+    import os
+    import stat
+
+    manager = _docker_manager(monkeypatch, tmp_path)
+    venv = tmp_path / "venv"
+    site_packages = venv / "lib" / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    (venv / "bin").mkdir()
+    (venv / "bin" / "python3").write_text("#!/bin/bash\n", encoding="utf-8")
+    project_dir = tmp_path / "staged"
+    project_dir.mkdir()
+
+    def run(command, **kwargs):
+        """
+        模拟 uv 同步失败前已写入 0700 文件。
+        """
+        site_packages.joinpath("brotli.py").write_text("x = 1\n", encoding="utf-8")
+        os.chmod(site_packages / "brotli.py", 0o700)
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(update_module.subprocess, "run", run)
+
+    with pytest.raises(RuntimeError, match="依赖同步失败"):
+        manager._sync_docker_dependencies(project_dir, force=True)
+
+    assert stat.S_IMODE((site_packages / "brotli.py").stat().st_mode) == 0o700
+
+
 @pytest.mark.parametrize("auto_update", [False, True])
 @pytest.mark.parametrize("auto_update_resource", [False, True])
 def test_scheduled_check_respects_independent_switches(
