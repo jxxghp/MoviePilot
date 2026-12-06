@@ -340,9 +340,14 @@ def _recognition_candidates(
 
 def _prepare_match_torrents(
     torrents: Dict[str, List[Context]],
+    changed: Optional[List[Context]] = None,
 ) -> Dict[str, List[Context]]:
     """
     预识别待匹配资源，并保留原上下文供后续订阅复用。
+
+    :param torrents: 按站点组织的候选资源
+    :param changed: 可选收集器，追加本轮重识别后状态发生变化的上下文，供调用方回写缓存
+    :return: 按站点组织、已完成预识别的候选资源
     """
     processed_torrents: Dict[str, List[Context]] = {}
     for domain, contexts in torrents.items():
@@ -381,12 +386,16 @@ def _prepare_match_torrents(
                     context.media_info_is_target = False
                     context.media_recognize_fail_count = 0
                     logger.debug(f"种子 {context.torrent_info.title} 重新识别成功")
+                    if changed is not None:
+                        changed.append(context)
                 else:
                     context.media_recognize_fail_count += 1
                     logger.debug(
                         f"种子 {context.torrent_info.title} 媒体识别失败，失败次数："
                         f"{context.media_recognize_fail_count}/3"
                     )
+                    if changed is not None:
+                        changed.append(context)
             elif context.media_recognize_fail_count >= 3:
                 logger.debug(f"种子 {context.torrent_info.title} 已达到最大识别失败次数(3次)，跳过识别")
             processed_torrents[domain].append(context)
@@ -403,9 +412,21 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
         torrents: Dict[str, List[Context]],
     ) -> Dict[str, List[Context]]:
         """
-        保留既有实例入口，并委托模块级实现执行资源预识别。
+        保留既有实例入口，委托模块级实现执行资源预识别，并把识别状态变化写回资源快照。
         """
-        return _prepare_match_torrents(torrents)
+        changed: List[Context] = []
+        processed = _prepare_match_torrents(torrents, changed)
+        if changed:
+            # 延迟导入：资源链依赖站点模块，模块级导入会改变订阅链的初始化顺序
+            from app.chain.torrents import TorrentsChain  # pylint: disable=import-outside-toplevel
+
+            try:
+                saved = TorrentsChain().persist_recognition_state(changed)
+                logger.debug(f"订阅匹配重识别状态已回写资源缓存：{saved}/{len(changed)} 条")
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                # 回写失败只影响下一轮的跳过判断，不能中断本轮订阅匹配
+                logger.warning(f"订阅匹配重识别状态回写资源缓存失败：{err}")
+        return processed
 
     def match(
         self,

@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Any, Callable, Dict, List, Optional
 
+from app.application.storage import storage_module_invocation
 from app.chain.storage import StorageChain
 from app.monitor.dispatcher import TransferDispatcher
 from app.monitor.snapshot import SnapshotStore
@@ -83,6 +84,7 @@ class RemotePoller:
             if PurePosixPath(file_path).is_relative_to(root_path)
         }
 
+    @storage_module_invocation()
     def poll(self, storage: str, mon_paths: List[Path]) -> Optional[int]:
         """
         执行一轮轮询监控。
@@ -226,6 +228,7 @@ class RemotePoller:
         else:
             logger.debug(f"{storage} 无文件变化")
 
+    @storage_module_invocation()
     def force_full_scan(self, storage: str, mon_path: Path) -> bool:
         """
         强制全量扫描并处理所有文件（包括已存在的文件）。

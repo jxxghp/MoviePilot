@@ -312,9 +312,21 @@ class SiteChain(InteractionChainMixin, ChainBase):
                 self.post_message(Message(
                     mtype=MessageType.SiteMessage,
                     title="【站点分享率低预警】",
-                    text=f"站点 {site.get('name')} 分享率 {userdata.ratio}，请注意！"
+                    text=f"站点 {site.get('name')} 分享率 {userdata.ratio}，请注意！",
+                    icon=self._site_notification_icon(site),
                 ))
         return userdata
+
+    @staticmethod
+    def _site_notification_icon(site: Mapping[str, Any]) -> Optional[str]:
+        """
+        生成站点通知的来源图标引用，由支持来源图标的渠道交给客户端解析。
+
+        :param site: 站点索引配置
+        :return: ``site:<站点ID>`` 引用；站点没有有效编号时返回 None
+        """
+        site_id = site.get("id")
+        return f"site:{site_id}" if isinstance(site_id, int) and site_id > 0 else None
 
     def _post_site_messages(self, site: dict[str, Any], userdata: SiteUserData) -> None:
         """
@@ -330,7 +342,8 @@ class SiteChain(InteractionChainMixin, ChainBase):
                 mtype=MessageType.SiteMessage,
                 title=f"站点 {site.get('name')} 收到 "
                 f"{userdata.message_unread} 条新消息，请登陆查看",
-                link=site.get("url")
+                link=site.get("url"),
+                icon=self._site_notification_icon(site),
             ))
             return
         for message in userdata.message_unread_contents:
@@ -345,7 +358,8 @@ class SiteChain(InteractionChainMixin, ChainBase):
                 mtype=MessageType.SiteMessage,
                 title=msg_title,
                 text=msg_text,
-                link=site.get("url")
+                link=site.get("url"),
+                icon=self._site_notification_icon(site),
             ))
 
     def refresh_userdatas(

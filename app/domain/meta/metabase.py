@@ -150,6 +150,7 @@ _META_OPTIONAL_MERGE_FIELDS = (
     "resource_pix",
     "resource_team",
     "customization",
+    "content_variant",
     "resource_effect",
     "web_source",
     "video_encode",
@@ -187,6 +188,7 @@ class MetaInfoSnapshot:
     :param resource_pix: 资源分辨率标记
     :param resource_team: 发布组或字幕组名称
     :param customization: 自定义识别占位符内容
+    :param content_variant: 独立内容变体标识（如 Plus、Preview、Pure、Extra），正片为空
     :param web_source: 识别出的流媒体平台
     :param video_encode: 视频编码名称
     :param video_bit: 视频位深标记
@@ -220,6 +222,7 @@ class MetaInfoSnapshot:
     resource_pix: Optional[str]
     resource_team: Optional[str]
     customization: Optional[str]
+    content_variant: Optional[str]
     web_source: Optional[str]
     video_encode: Optional[str]
     video_bit: Optional[str]
@@ -260,6 +263,7 @@ class MetaInfoSnapshot:
             resource_pix=meta.resource_pix,
             resource_team=meta.resource_team,
             customization=meta.customization,
+            content_variant=meta.content_variant,
             web_source=meta.web_source,
             video_encode=meta.video_encode,
             video_bit=meta.video_bit,
@@ -304,6 +308,7 @@ class MetaBase(object):
     :ivar resource_pix: 识别的分辨率
     :ivar resource_team: 识别的制作组/字幕组
     :ivar customization: 识别的自定义占位符
+    :ivar content_variant: 识别的独立内容变体标识（正片为空）
     :ivar web_source: 识别的流媒体平台
     :ivar video_encode: 视频编码
     :ivar video_bit: 视频位深
@@ -337,6 +342,7 @@ class MetaBase(object):
     resource_pix: Optional[str] = None
     resource_team: Optional[str] = None
     customization: Optional[str] = None
+    content_variant: Optional[str] = None
     web_source: Optional[str] = None
     video_encode: Optional[str] = None
     video_bit: Optional[str] = None
@@ -843,7 +849,9 @@ class MetaBase(object):
 
     def set_episode(self, ep: Union[list[Union[int, str]], int, str]) -> None:
         """
-        从数字文本、集号或集列表更新集范围。
+        从数字文本、集号或集列表更新集范围，并同步总集数。
+
+        单集输入将总集数重置为 1；多元素列表按首尾构成的连续区间计算。
 
         :param ep: 待设置的集信息；空值或非数字内容不更新
         """
@@ -854,6 +862,7 @@ class MetaBase(object):
                 self._explicit_episodes = None
                 self.begin_episode = int(ep[0])
                 self.end_episode = None
+                self.total_episode = 1
             elif len(ep) > 1 and str(ep[0]).isdigit() and str(ep[-1]).isdigit():
                 # 列表两端视为连续区间；真实断档文件清单请走 set_episode_list。
                 self._explicit_episodes = None
@@ -864,6 +873,7 @@ class MetaBase(object):
             self._explicit_episodes = None
             self.begin_episode = int(ep)
             self.end_episode = None
+            self.total_episode = 1
 
     def set_episodes(self, begin: int, end: int) -> None:
         """

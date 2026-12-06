@@ -68,8 +68,6 @@ from app.db.uow import SqlAlchemyUnitOfWork
 
 _LEGACY_REVIEW_STEP_KIND = "legacy_execution_review"
 _UNHANDLED_REVIEW_STEP_KIND = "unhandled_execution_review"
-# SMB 存储标识属于持久计划的协议值，避免数据库适配器依赖 API schema。
-_SMB_STORAGE = "smb"
 _REVIEW_STEP_KINDS = {_LEGACY_REVIEW_STEP_KIND, _UNHANDLED_REVIEW_STEP_KIND}
 # 与迁移保留的最大序号相邻，复核凭据不占用从零连续递增的真实执行序号。
 _UNHANDLED_REVIEW_STEP_ORDINAL = 2_147_483_646
@@ -395,8 +393,13 @@ class TransactionalTransferExecutionRepository:
         """
         重建 provider 回退前的冻结计划，证明序号零步骤的历史归属。
         """
+        result = step.result_payload or {}
+        cleanup_completed = result.get("cleanup_completed", True)
         if (
-                not checkpoint.pre_execution_cleanup_completed
+                cleanup_completed is not checkpoint.pre_execution_cleanup_completed
+                or (cleanup_completed is False and (
+                    step.state != TransferStepState.SUCCEEDED.value or result.get("handled") is not False
+                ))
                 or step.ordinal != 0
                 or step.phase != "provider"
                 or step.kind != "legacy_transfer_provider_sequence"
@@ -555,10 +558,9 @@ class TransactionalTransferExecutionRepository:
         for item in checkpoint.items:
             intent_variants = [cls._safe_overwrite_intents(checkpoint, item)]
             if (
-                    checkpoint.schema_version == TRANSFER_PLAN_CHECKPOINT_VERSION
+                    checkpoint.allows_native_move(item.target_storage)
                     and checkpoint.resolved_transfer_type == "move"
                     and item.source_fileitem.get("storage") == item.target_storage
-                    and item.target_storage == _SMB_STORAGE
             ):
                 intent_variants.append(
                     cls._safe_overwrite_intents(checkpoint, item, rename_move=True)

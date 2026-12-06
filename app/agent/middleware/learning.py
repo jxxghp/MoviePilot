@@ -40,7 +40,9 @@ class LearningMiddleware(AgentMiddleware):
                        + '\n</personal_skills>')
         if pending['proposals']:
             self.prompt += ('\nThere are pending memory consolidation proposals. Tell the user they can inspect '
-                            'them with /memory pending and approve/discard each exact ID; never approve for them.')
+                            'them with /memory pending; the list marks stale proposals, which can be removed with '
+                            '/memory discard ID, /memory discard ID ID, or /memory discard all. Approval remains '
+                            'a separate exact-ID action; never approve for the user.')
 
     async def awrap_model_call(self, request: Any, handler: Callable[[Any], Awaitable[Any]]) -> Any:
         """

@@ -313,6 +313,40 @@ def test_transfer_complete_syncs_replayed_durable_payload() -> None:
     assert applied[0][1]["note"] == [5]
 
 
+def test_transfer_complete_does_not_pollute_main_subscription_with_variant() -> None:
+    """
+    衍生变体（如 Gathering / Plus / Extra）入库不得占用正片订阅的集号与缺集统计。
+    """
+    subscribe = _build_subscribe(season=3, total_episode=12, lack_episode=12, note=[])
+    owner, applied = _build_owner(subscribe)
+
+    owner._sync_library_progress_after_transfer(
+        _build_event("音乐缘计划.歌手集结.Melody.Journey.S03E03.Gathering.2026.2160p-ADWeb.mkv")
+    )
+
+    assert applied == []
+
+
+def test_transfer_complete_syncs_variant_only_to_matching_variant_subscription() -> None:
+    """
+    显式通过 include 追踪 Plus 变体的订阅可同步 Plus 入库集号，但不接收 Extra 变体。
+    """
+    plus_sub = _build_subscribe(include=r"(?i:\.Plus\.)", total_episode=12, lack_episode=12, note=[])
+    owner, applied = _build_owner(plus_sub)
+
+    owner._sync_library_progress_after_transfer(
+        _build_event("后会友期.加更.I.Miss.You.S01E04.Plus.2026.1080p-ADWeb.mkv")
+    )
+    assert len(applied) == 1
+    assert applied[0][1]["note"] == [4]
+
+    applied.clear()
+    owner._sync_library_progress_after_transfer(
+        _build_event("后会友期.花絮.I.Miss.You.S01E05.Extra.2026.1080p-ADWeb.mkv")
+    )
+    assert applied == []
+
+
 @pytest.mark.asyncio
 async def test_calendar_reports_delivered_episode_as_in_library(monkeypatch) -> None:
     """

@@ -19,11 +19,12 @@ from app.agent.api.arguments import (
 from app.agent.api.executor import ApiExecutionContext, ApiExecutionError, MoviePilotApiExecutor
 from app.agent.identity import AgentIdentityError, require_execution_user, resolve_channel_user
 from app.agent.policy.api import API_UNBOUND_READ_OPERATIONS, resolve_api_operation
-from app.agent.policy.contracts import ExecutionOutcome, PrincipalRole
+from app.agent.policy.contracts import ActionEffect, ExecutionOutcome, PrincipalRole
 from app.agent.policy.sanitizer import contains_redacted_placeholder, summarize_input
 from app.agent.tools.base import MoviePilotTool
 from app.agent.tools.result import inspect_tool_result
 from app.agent.tools.tags import ToolTag
+from app.application.security.mcpkey import effective_mcp_permissions
 from app.domain.authorization import authorize_web_operation, normalize_web_permissions
 from app.schemas.common import JsonData
 from app.schemas.types import NotificationChannel
@@ -172,6 +173,22 @@ class MoviePilotApiTool(MoviePilotTool):
             self._channel in {NotificationChannel.Web.value, NotificationChannel.WebAgent.value}
             and self._source not in {"api", "openai", "openai.responses", "anthropic"}
         )
+
+    def _is_scoped_mcp_user_session(self) -> bool:
+        """
+        判断当前工具调用是否来自用户个人 MCP API 密钥认证的受限会话。
+
+        :return: 来源为 ``mcp_user`` 时返回 True
+        """
+        return self._source == "mcp_user"
+
+    def _uses_web_user_permissions(self) -> bool:
+        """
+        判断当前会话是否必须严格按网页用户实时权限执行操作门禁。
+
+        :return: 直接网页会话或个人 MCP 密钥会话返回 True
+        """
+        return self._is_direct_web_session() or self._is_scoped_mcp_user_session()
 
     def _get_resolved_web_permissions(self) -> dict[str, Any]:
         """
@@ -328,6 +345,31 @@ class MoviePilotApiTool(MoviePilotTool):
         self._agent_context["web_user_permissions"] = normalized_permissions
         self._agent_context["is_admin"] = bool(user.is_superuser)
 
+    def _apply_execution_user_permissions(self, execution_user: Any) -> bool:
+        """
+        将实时读取到的执行用户权限与个人 MCP 密钥约束（只读/分类子集）取交集并同步到工具上下文。
+
+        :param execution_user: 通过持久化主键核验后的实时用户快照
+        :return: 本次调用的有效超级管理员标记
+        """
+        raw_permissions = getattr(execution_user, "permissions", None)
+        if not self._is_scoped_mcp_user_session():
+            self._resolved_web_permissions = normalize_web_permissions(raw_permissions)
+            return bool(execution_user.is_superuser)
+        raw_scopes = self._agent_context.get("mcp_key_scopes")
+        scopes = raw_scopes if isinstance(raw_scopes, (list, tuple)) else None
+        effective_super, effective_permissions = effective_mcp_permissions(
+            bool(execution_user.is_superuser),
+            raw_permissions,
+            read_only=bool(self._agent_context.get("mcp_key_read_only")),
+            scopes=scopes,
+        )
+        self._resolved_web_permissions = effective_permissions
+        self._agent_context["web_user_active"] = True
+        self._agent_context["web_user_permissions"] = effective_permissions
+        self._agent_context["is_admin"] = effective_super
+        return effective_super
+
     def _check_operation_authorization(
         self,
         operation_id: str,
@@ -336,6 +378,7 @@ class MoviePilotApiTool(MoviePilotTool):
         is_admin: bool,
         query: Optional[Dict[str, Any]],
         body: Any,
+        is_safe_read: bool = False,
     ) -> Optional[str]:
         """
         按当前会话来源校验操作权限；拒绝时返回结构化 JSON 错误字符串。
@@ -345,11 +388,19 @@ class MoviePilotApiTool(MoviePilotTool):
         :param is_admin: 当前解析出的主体是否为超级管理员
         :param query: 查询参数
         :param body: 请求体
+        :param is_safe_read: 该操作是否归类为安全只读
         :return: 拒绝时的 JSON 错误响应；允许时返回 None
         """
-        if self._is_direct_web_session():
+        if self._uses_web_user_permissions():
             if self._agent_context.get("web_user_active") is False:
                 message = "当前 MoviePilot 用户已停用，请联系管理员启用该用户后重试。"
+                self._record_identity_error(message)
+                return json.dumps(
+                    {"success": False, "error": "permission_denied", "message": message},
+                    ensure_ascii=False,
+                )
+            if self._is_scoped_mcp_user_session() and bool(self._agent_context.get("mcp_key_read_only")) and not is_safe_read:
+                message = f"权限不足：当前个人 MCP API 密钥为只读模式，禁止执行操作 {operation_id}"
                 self._record_identity_error(message)
                 return json.dumps(
                     {"success": False, "error": "permission_denied", "message": message},
@@ -430,8 +481,8 @@ class MoviePilotApiTool(MoviePilotTool):
             except AgentIdentityError as error:
                 self._record_identity_error(str(error))
                 raise ApiExecutionError(str(error)) from error
-            self._resolved_web_permissions = normalize_web_permissions(getattr(execution_user, "permissions", None))
-            return str(execution_user.id), execution_user.name, bool(execution_user.is_superuser)
+            effective_super = self._apply_execution_user_permissions(execution_user)
+            return str(execution_user.id), execution_user.name, effective_super
         is_authenticated_integration = self._source == "api" or (
             self._channel == NotificationChannel.Web.value
             and self._source in {"openai", "openai.responses", "anthropic"}
@@ -524,8 +575,8 @@ class MoviePilotApiTool(MoviePilotTool):
         self._resolved_web_permissions = None
         if self._executor is not None:
             return self._executor, await self.is_admin_user()
-        is_direct_web = self._is_direct_web_session()
-        effective_public_read_only = public_read_only and not is_direct_web
+        is_scoped_user = self._uses_web_user_permissions()
+        effective_public_read_only = public_read_only and not is_scoped_user
         if effective_public_read_only and not isinstance(self._agent_context.get("execution_user_id"), int):
             user_id, username, is_admin = await self._resolve_superuser_integration_identity()
         else:
@@ -622,6 +673,7 @@ class MoviePilotApiTool(MoviePilotTool):
                 is_admin=is_admin,
                 query=query,
                 body=body,
+                is_safe_read=spec.effect is ActionEffect.SAFE_READ,
             )
             if denied_response is not None:
                 return denied_response

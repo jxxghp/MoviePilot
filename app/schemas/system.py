@@ -8,6 +8,7 @@ from typing import Any, Literal, Optional
 from uuid import uuid4 as _uuid4
 
 from pydantic import BaseModel, Field, field_validator
+from pydantic import ConfigDict as _ConfigDict
 
 from app.schemas.channel import InteractionPolicy as _InteractionPolicy
 from app.schemas.channel import NotificationRule as _NotificationRule
@@ -129,10 +130,15 @@ class PluginMarketSyncRequest(BaseModel):
 
 class StorageConf(BaseModel):
     """
-    存储配置。
+    保存独立存储实例的稳定身份、提供方类型和连接配置。
+
+    旧配置可缺少 id，由存储应用服务补充确定性身份；保留插件扩展字段，避免保存时丢失。
     """
 
-    type: Optional[str] = Field(default=None, description="类型 local/alipan/u115/rclone/alist")
+    model_config = _ConfigDict(extra="allow")
+
+    id: Optional[str] = Field(default=None, description="不可变存储实例 ID；旧配置允许缺省，本地固定为 local")
+    type: Optional[str] = Field(default=None, description="存储提供方类型，如 local/alipan/u115/rclone/alist/alistgo/smb 或插件类型")
     name: Optional[str] = Field(default=None, description="名称")
     config: Optional[dict[str, Any]] = Field(default_factory=dict, description="配置")
 

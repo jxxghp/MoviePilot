@@ -29,6 +29,7 @@ to override the configured alias preference for that MusicBrainz artist.
 | `PassKey` | Passkey authentication records |
 | `Workflow` | Workflow definitions |
 | `WidgetRegistration` | 每账号每安装的小组件只读凭据摘要与到期时间，不保存原文 |
+| `McpApiKey` | 每用户的个人 MCP API 密钥摘要、备注、脱敏前缀、到期时间与最近使用时间，不保存原文 |
 
 ---
 
@@ -67,6 +68,7 @@ directly in chain, module, or endpoint code.
 | `DownloadFailureOper` | `oper/downloadfailure.py` |
 | `DownloadHistoryOper` | `oper/downloadhistory.py` |
 | `MediaServerOper` | `oper/mediaserver.py` |
+| `McpApiKeyOper` | `oper/mcpkey.py` |
 | `MessageOper` | `oper/message.py` |
 | `PluginDataOper` | `oper/plugindata.py` |
 | `PluginIdentityOper` | `oper/pluginidentity.py` |

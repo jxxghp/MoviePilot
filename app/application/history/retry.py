@@ -292,14 +292,28 @@ def resolve_history(
     src_path: str,
     storage: Optional[str] = None,
     transfer_history_oper: Optional[TransferHistoryQueryPort] = None,
+    *,
+    storage_aliases: tuple[str, ...] = (),
 ) -> Optional[TransferHistorySnapshot]:
     """
-    查询源路径对应的整理记录，并优先返回成功记录。
+    按入口固定的身份查历史，兼容首实例旧类型记录并优先返回成功记录。
+
+    :param src_path: 源文件规范路径
+    :param storage: 本次操作的存储身份；None 保持旧的无存储过滤语义
+    :param transfer_history_oper: 查询仓储，未提供时使用配置端口
+    :param storage_aliases: 同一请求已核实的兼容身份，第二实例不得传入首项类型
+    :return: 按身份顺序命中的成功记录，否则返回最先命中的失败记录
     """
     repository = transfer_history_oper or get_transfer_history_repository()
-    history = repository.get_by_src(src_path, storage=storage)
-    if history is not None and not history.status:
-        history = repository.get_success_by_src(src_path, storage=storage) or history
+    history = None
+    for reference in dict.fromkeys((storage, *storage_aliases)):
+        matched = repository.get_by_src(src_path, storage=reference)
+        if matched is not None and not matched.status:
+            matched = repository.get_success_by_src(src_path, storage=reference) or matched
+        if matched is not None and matched.status:
+            return matched
+        if history is None:
+            history = matched
     return history
 
 

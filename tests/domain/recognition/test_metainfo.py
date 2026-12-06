@@ -5,7 +5,7 @@
 # -*- coding: utf-8 -*-
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
+from typing import Optional, Union
 from unittest.mock import patch
 
 import pytest
@@ -122,6 +122,25 @@ def test_metainfopath_with_empty_custom_words():
     path = Path("/movies/Test Movie (2024)/movie.mkv")
     meta = MetaInfoPath(path, custom_words=[])
     assert meta is not None
+
+
+@pytest.mark.parametrize("episode", [[1], ["1"], 1, "1"])
+def test_set_episode_updates_total_when_replacing_range_with_single(
+    episode: Union[list[Union[int, str]], int, str],
+) -> None:
+    """
+    多集范围改为单集时同步更新集数，避免保留旧范围的总集数。
+    """
+    meta = MetaBase("Show")
+    meta.set_episode([1, 49])
+    assert meta.total_episode == 49
+
+    meta.set_episode(episode)
+
+    assert meta.begin_episode == 1
+    assert meta.end_episode is None
+    assert meta.episode_list == [1]
+    assert meta.total_episode == 1
 
 
 def test_metainfo_snapshot_exposes_complete_immutable_contract():

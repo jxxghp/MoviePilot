@@ -182,9 +182,17 @@ class TransactionalTransferAdmissionRepository:
             src_path: str,
             planning_input: TransferPlanningInput,
             replace_inactive: bool = False,
+            legacy_storages: tuple[str, ...] = (),
     ) -> TransferAdmission:
         """
-        幂等持久化准入；显式重做可放弃无有效租约且无历史绑定的旧任务及步骤。
+        幂等持久化准入；旧类型任务只参与首实例查重，不改其输入或身份。
+
+        :param storage: 新任务已经固定的实例身份
+        :param src_path: 源文件规范路径
+        :param planning_input: 新任务冻结的规划输入
+        :param replace_inactive: 显式重做时可替换无租约、无历史绑定的任务
+        :param legacy_storages: 由入口同一快照提供的首实例旧类型别名
+        :return: 已提交的新准入或原身份幂等结果
         """
         if not storage or not src_path:
             raise ValueError("整理任务的存储与源路径不能为空")
@@ -199,6 +207,13 @@ class TransactionalTransferAdmissionRepository:
             with self._session_factory() as session:
                 transaction = SqlAlchemyUnitOfWork(session)
                 try:
+                    for alias in dict.fromkeys(legacy_storages):
+                        if alias == storage:
+                            continue
+                        if replace_inactive:
+                            self._stage_inactive_replacement(session=session, storage=alias, src_path=src_path)
+                        elif TransferPendingOper(db=session).get_task_id_by_identity(storage=alias, src_path=src_path):
+                            raise TransferAdmissionConflictError("源文件已有持久整理任务，由原任务继续处理")
                     if replace_inactive:
                         self._stage_inactive_replacement(
                             session=session, storage=storage, src_path=src_path,
