@@ -31,6 +31,7 @@ from app.application.transfer.workflow import (
     TransferAdmissionConflictError,
     TransferLeaseLostError,
     TransferTask,
+    bind_transfer_storage_identity,
 )
 from app.chain.media import MediaChain
 from app.chain.tmdb import TmdbChain
@@ -453,6 +454,8 @@ class TransferExecutionOwner(_TransferOwnerBase):
         """
         持久化源文件并在内存入队前取得执行租约。
         """
+        if task:
+            bind_transfer_storage_identity(task)
         fileitem = task.fileitem if task else None
         if not fileitem or not fileitem.storage or not fileitem.path:
             raise ValueError("整理任务缺少源文件身份")
@@ -465,6 +468,7 @@ class TransferExecutionOwner(_TransferOwnerBase):
                 src_path=fileitem.path,
                 planning_input=planning_input,
                 replace_inactive=bool(task.manual),
+                **({"legacy_storages": task.storage_aliases[1:]} if len(task.storage_aliases) > 1 else {}),
             ),
         )
         task.bind_admission_task_id(admission.task_id)
@@ -669,16 +673,18 @@ class TransferExecutionOwner(_TransferOwnerBase):
                 )
 
             if not task.target_directory:
+                directory_helper = (DirectoryHelper(storage_snapshot=task.storage_snapshot)
+                                    if task.storage_snapshot is not None else DirectoryHelper())
                 if task.target_path:
                     # 指定目标路径，`手动整理`场景下使用，忽略源目录匹配，使用指定目录匹配
-                    task.target_directory = DirectoryHelper().get_dir(
+                    task.target_directory = directory_helper.get_dir(
                         media=task.mediainfo,
                         dest_path=task.target_path,
                         target_storage=task.target_storage,
                     )
                 else:
                     # 启用源目录匹配时，根据源目录匹配下载目录，否则按源目录同盘优先原则，如无源目录，则根据媒体信息获取目标目录
-                    task.target_directory = DirectoryHelper().get_dir(
+                    task.target_directory = directory_helper.get_dir(
                         media=task.mediainfo,
                         storage=task.fileitem.storage,
                         src_path=Path(cast(str, task.fileitem.path)),
@@ -702,8 +708,9 @@ class TransferExecutionOwner(_TransferOwnerBase):
             self.jobview.running_task(task)
 
             # 广播事件，请示额外的源、目标存储支持。
-            source_oper = self._TransferChain__select_storage_oper(task.fileitem.storage)
-            target_oper = self._TransferChain__select_storage_oper(task.target_storage)
+            storage_options = {"snapshot": task.storage_snapshot} if task.storage_snapshot is not None else {}
+            source_oper = self._TransferChain__select_storage_oper(task.fileitem.storage, **storage_options)
+            target_oper = self._TransferChain__select_storage_oper(task.target_storage, **storage_options)
 
             # 纯规划先提交 持久执行检查点，任何文件副作用只能发生在提交之后。
             transferinfo = self._plan_checkpoint_and_execute(

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Protocol
@@ -113,6 +114,7 @@ class PluginRuntimeEnvironment:
     :param set_default_target: 设置插件默认调用实例的回调，返回是否发生变更
     :param clear_default_target: 清除插件默认调用实例的回调
     :param runtime_declaration: 读取插件运行时声明的回调
+    :param event_scope: 可选的插件事件身份视图工厂，不向 Runtime 引入业务层依赖
     """
 
     plugins_root: Path
@@ -130,6 +132,7 @@ class PluginRuntimeEnvironment:
     set_default_target: Callable[[str, str], bool]
     clear_default_target: Callable[[str], None]
     runtime_declaration: PluginRuntimeDeclarationReader
+    event_scope: Callable[[Any, Any], AbstractContextManager[Any | None]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +162,7 @@ class PluginRuntime:
     :param classification: 插件媒体分类来源注册表
     :param recent_local_sync: 各插件最近一次本地同步的时间记录
     :param system: 取得已注入系统服务的工厂
+    :param event_scope: 可选的插件事件身份视图工厂
     """
 
     registry: PluginRegistry
@@ -183,6 +187,7 @@ class PluginRuntime:
     classification: PluginClassificationRegistry
     recent_local_sync: dict[str, float]
     system: Callable[[], PluginSystemServices]
+    event_scope: Callable[[Any, Any], AbstractContextManager[Any | None]] | None = None
 
 
 def build_plugin_runtime(
@@ -534,4 +539,5 @@ def build_plugin_runtime(
         classification=classification,
         recent_local_sync=recent_local_sync,
         system=environment.system,
+        event_scope=environment.event_scope,
     )

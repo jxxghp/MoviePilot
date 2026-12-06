@@ -54,6 +54,7 @@ _RUST_METAINFO_OPTION_SETTING_KEYS = frozenset({
     SystemConfigKey.CustomIdentifiers.value,
     SystemConfigKey.CustomReleaseGroups.value,
     SystemConfigKey.Customization.value,
+    SystemConfigKey.ContentVariantRules.value,
     "RMT_MEDIAEXT",
     "RMT_SUBEXT",
     "RMT_LYRICSEXT",

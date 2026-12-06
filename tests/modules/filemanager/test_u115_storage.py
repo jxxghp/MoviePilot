@@ -3,6 +3,7 @@
 """
 
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import Mock, patch
@@ -474,6 +475,7 @@ def test_expired_access_token_uses_refreshed_credentials():
     令牌刷新成功后，请求头和返回值应使用新令牌。
     """
     storage = object.__new__(U115Pan)
+    storage._token_lock = Lock()
     storage.get_conf = lambda: {
         "refresh_token": "old-refresh",
         "access_token": "old-access",

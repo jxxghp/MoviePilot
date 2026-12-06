@@ -26,6 +26,11 @@ from app.domain.meta.runtime import (
     get_media_extensions,
     get_metainfo_accelerator,
 )
+from app.domain.meta.variant import (
+    ContentVariantMatcher,
+    clear_content_variant_cache,
+    get_content_variant_rules,
+)
 from app.domain.meta.words import (
     WordsMatcher,
     get_custom_words,
@@ -204,6 +209,7 @@ def _rust_parse_options_cache_key(options: dict[str, Any]) -> str:
     update(tuple(options.get("media_exts") or []))
     update(options.get("release_groups") or "")
     update(tuple(options.get("customization") or []))
+    update(tuple(options.get("content_variant_rules") or []))
     update(tuple(sorted(
         (str(key), str(value))
         for key, value in streaming_platforms.items()
@@ -416,12 +422,16 @@ def _rust_default_parse_options() -> dict[str, Any]:
     customization = CustomizationMatcher.normalize_customization(
         get_customization()
     )
+    content_variant_rules = ContentVariantMatcher.normalize_rules(
+        get_content_variant_rules()
+    )
     options = {
         "custom_words": normalize_global_custom_words(get_custom_words()),
         # PyO3 当前按 Python list 提取 Vec<String>，不能传 tuple。
         "media_exts": list(get_media_extensions()),
         "release_groups": release_groups,
         "customization": customization,
+        "content_variant_rules": content_variant_rules,
         "streaming_platforms": StreamingPlatforms().get_lookup_cache(),
     }
     options[_RUST_PARSE_OPTIONS_CACHE_KEY] = _rust_parse_options_cache_key(options)
@@ -464,11 +474,19 @@ def clear_rust_parse_options_cache() -> None:
     """
     _rust_default_parse_options.cache_clear()
     _rust_custom_parse_options.cache_clear()
+    clear_content_variant_cache()
 
 
-def _meta_from_rust(parsed: Optional[dict[str, Any]]) -> Optional[MetaBase]:
+def _meta_from_rust(
+    parsed: Optional[dict[str, Any]],
+    *,
+    path_fallback_candidates: Tuple[str, ...] = (),
+) -> Optional[MetaBase]:
     """
     将 Rust 解析结果灌回现有 MetaVideo/MetaAnime 对象，保留下游属性和方法兼容性。
+
+    当 Rust 扩展尚未原生返回 ``content_variant``（如旧版 ``moviepilot-rust``）时，
+    按当前内容变体规则在 Python 侧补全，保证跨版本行为一致。
     """
     if not parsed:
         return None
@@ -480,6 +498,21 @@ def _meta_from_rust(parsed: Optional[dict[str, Any]]) -> Optional[MetaBase]:
         MediaType.COLLECTION.value: MediaType.COLLECTION,
         MediaType.UNKNOWN.value: MediaType.UNKNOWN,
     }
+    if "content_variant" in parsed:
+        content_variant = parsed.get("content_variant")
+    else:
+        matcher = ContentVariantMatcher()
+        candidates = path_fallback_candidates or (
+            parsed.get("org_string") or parsed.get("title") or "",
+        )
+        content_variant = None
+        for candidate in candidates:
+            if not candidate:
+                continue
+            matched = matcher.match(title=candidate)
+            if matched:
+                content_variant = matched
+                break
     fields = {
         "isfile": parsed.get("isfile") or False,
         "title": parsed.get("title") or "",
@@ -502,6 +535,7 @@ def _meta_from_rust(parsed: Optional[dict[str, Any]]) -> Optional[MetaBase]:
         "resource_pix": parsed.get("resource_pix"),
         "resource_team": parsed.get("resource_team"),
         "customization": parsed.get("customization"),
+        "content_variant": content_variant,
         "web_source": parsed.get("web_source"),
         "video_encode": parsed.get("video_encode"),
         "video_bit": parsed.get("video_bit"),
@@ -640,7 +674,8 @@ def MetaInfoPath(path: Path, custom_words: Optional[List[str]] = None, force_vid
             accelerator.parse_metainfo_path(
                 str(path),
                 _rust_parse_options(custom_words),
-            )
+            ),
+            path_fallback_candidates=(path.stem, path.parent.name, path.parent.parent.name),
         )
     if rust_meta:
         return rust_meta

@@ -5,6 +5,7 @@
 from typing import Optional
 
 from pydantic import BaseModel, Field
+from pydantic import ConfigDict as _ConfigDict
 
 
 class StorageQrCodeData(BaseModel):
@@ -39,8 +40,21 @@ class StorageOption(BaseModel):
     前端选择控件可安全消费的存储摘要。
     """
 
+    id: Optional[str] = Field(default=None, description="存储实例 ID；旧服务端可能不返回")
     name: str = Field(description="存储显示名称")
     type: str = Field(description="存储类型标识")
+
+
+class StorageInstanceSettings(BaseModel):
+    """
+    存储卡片的身份、名称和排序输入，不接收或覆盖连接凭据。
+    """
+
+    model_config = _ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=48, description="不可变实例 ID；本地固定为 local")
+    type: str = Field(min_length=1, description="不可变的存储提供方类型")
+    name: str = Field(min_length=1, description="自定义显示名称")
 
 
 class StorageCatalogOption(BaseModel):

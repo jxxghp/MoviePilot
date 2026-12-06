@@ -245,6 +245,24 @@
         "reason": "模块重载事件由 Command 更新命令注册状态。"
       },
       {
+        "caller": "app.modules.filemanager.module",
+        "qualname": "FileManagerModule",
+        "method": "register",
+        "receiver_kind": "canonical_singleton",
+        "events": [
+          "EventType.ConfigChanged"
+        ],
+        "dynamic": false,
+        "invalid": false,
+        "handler": "FileManagerModule._retire_deleted_storages",
+        "registration_kind": "decorator",
+        "priority": "<default>",
+        "fingerprint": "d9bdeb099671adce3e7e0325809a7c4ed47e2388b7195e8af996118da1e1c2cb",
+        "classification": "approved_static_registration",
+        "owner": "app.modules.filemanager.module",
+        "reason": "存储配置提交后由现有文件管理模块回收已删除实例，不构造新客户端或重载兄弟存储。"
+      },
+      {
         "caller": "app.runtime.extensions.module.manager",
         "qualname": "ModuleManager.__init__",
         "method": "add_event_listener",

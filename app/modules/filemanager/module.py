@@ -2,6 +2,7 @@
 文件管理模块的存储路由、整理计划边界和标准媒体库查询。
 """
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -9,7 +10,9 @@ from app.adapters.system.fsproxy import fsproxy
 from app.adapters.system.host import SystemUtils
 from app.application.directory import DirectoryHelper
 from app.application.messaging.message import MessageHelper
+from app.application.storage import StorageHelper, StorageModuleCallPolicy, StorageSnapshot
 from app.application.transfer.execution import TransferPlanningRejectedError, TransferStepRunner
+from app.application.transfer.storage import transfer_storage_invocation
 from app.application.transfer.workflow import TransferPlanCheckpoint, TransferPlanningInput
 from app.domain.context import MediaInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
@@ -20,15 +23,25 @@ from app.foundation.reflection import ModuleHelper
 from app.modules import _ModuleBase
 from app.modules.filemanager.storages import StorageBase
 from app.modules.filemanager.transhandler import TransHandler
+from app.runtime.events import Event, eventmanager
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
+from app.schemas.event import ConfigChangeEventData
 from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem, FileItemQueryResult, StorageUsage
 from app.schemas.mediaserver import ExistMediaInfo
 from app.schemas.system import TransferDirectoryConf
 from app.schemas.tmdb import TmdbEpisode
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import MUSIC_ENTITY_ALBUM, MediaType, ModuleType, OtherModulesType, StorageAction
+from app.schemas.types import (
+    MUSIC_ENTITY_ALBUM,
+    EventType,
+    MediaType,
+    ModuleType,
+    OtherModulesType,
+    StorageAction,
+    SystemConfigKey,
+)
 
 
 class FileManagerModule(_ModuleBase):
@@ -97,35 +110,62 @@ class FileManagerModule(_ModuleBase):
 
     def stop(self) -> bool:
         """
-        关闭已创建的存储实例并释放其弱单例。
+        关闭所有已创建的存储实例并释放对应单例键。
 
         未使用的实现不会因关停而创建；关闭返回 False 或抛出异常时保留实例供后续清理。
 
         :return: 所有已创建实例均关闭并释放成功时为 True；任一失败时为 False
         """
         converged = True
+        for storage_schema, instance in self._existing_storage_instances():
+            if not self._close_storage_instance(storage_schema, instance):
+                converged = False
+        return converged
+
+    def _existing_storage_instances(self) -> Iterator[tuple[type[StorageBase], Any]]:
+        """
+        只枚举已物化的存储 owner，兼容旧的无参数单例实现。
+        """
         for storage_schema in self._storage_schemas:
             get_existing = getattr(storage_schema, "get_existing_instance", None)
+            get_all = getattr(storage_schema, "get_existing_instances", None)
             release_existing = getattr(storage_schema, "release_existing_instance", None)
             if not get_existing or not release_existing:
                 continue
-            instance = get_existing()
-            if instance is None:
-                continue
-            try:
-                stopped = instance.close()
-            except Exception as err:
-                converged = False
-                logger.error(
-                    f"关闭存储 {storage_schema.schema.value} 失败：{str(err)}"
-                )
-                continue
-            if stopped is False:
-                converged = False
-                continue
-            if not release_existing(instance):
-                converged = False
-        return converged
+            instances = get_all() if get_all else (get_existing(),)
+            for instance in instances:
+                if instance is None:
+                    continue
+                yield storage_schema, instance
+
+    @staticmethod
+    def _close_storage_instance(storage_schema: type[StorageBase], instance: Any) -> bool:
+        """
+        先关闭资源再释放单例键；失败时保留原 owner，供下次配置事件或关停重试。
+        """
+        try:
+            if instance.close() is False:
+                return False
+        except Exception as err:
+            logger.error(f"关闭存储 {storage_schema.schema.value} 失败：{str(err)}")
+            return False
+        release = getattr(storage_schema, "release_existing_instance")
+        return bool(release(instance))
+
+    @eventmanager.register(EventType.ConfigChanged)
+    def _retire_deleted_storages(self, event: Event) -> None:
+        """
+        配置提交后只回收已删除账号，不重载兄弟存储或构造未使用的客户端。
+
+        :param event: 已提交的配置事件；只处理 Storages，重复保存亦可重试未收敛资源
+        """
+        payload = event.event_data
+        if not isinstance(payload, ConfigChangeEventData) or SystemConfigKey.Storages.value not in payload.key:
+            return
+        configured = {item.id or item.type for item in StorageHelper.get_storagies()}
+        for storage_schema, instance in self._existing_storage_instances():
+            if instance.bound_storage_id not in configured:
+                self._close_storage_instance(storage_schema, instance)
 
     def test(self) -> Tuple[bool, str]:
         """
@@ -166,19 +206,37 @@ class FileManagerModule(_ModuleBase):
 
         return True, ""
 
+    def _supports_storage(self, storage: Optional[str]) -> bool:
+        """
+        按冻结提供方类型判断能力，已删除或换型的身份不能选择宿主实现。
+
+        :param storage: 稳定实例 ID 或旧类型别名
+        :return: 当前模块包含对应存储实现时为 True
+        """
+        if not storage:
+            return False
+        policy = StorageModuleCallPolicy(storage)
+        return policy.is_valid and policy.storage_type in self._support_storages
+
     def __get_storage_oper(self, _storage: Optional[str], _func: Optional[str] = None) -> Optional[StorageBase]:
         """
-        按存储标识和可选方法要求取得适配器实例。
+        按冻结类型及精确实例取得适配器，防止类型别名在构造时重新选择首项。
 
         :param _storage: 已注册的存储标识；为空时无匹配结果
         :param _func: 要求实现的方法名；为空时不限制方法
         :return: 匹配的存储实例；无匹配时返回 None
         """
+        if not _storage:
+            return None
+        policy = StorageModuleCallPolicy(_storage)
+        if not policy.is_valid:
+            return None
         for storage_schema in self._storage_schemas:
             if storage_schema.schema \
-                    and storage_schema.schema.value == _storage \
+                    and storage_schema.schema.value == policy.storage_type \
                     and (not _func or hasattr(storage_schema, _func)):
-                return storage_schema()
+                return (storage_schema() if policy.storage_id == policy.storage_type
+                        else storage_schema(policy.storage_id))
         return None
 
     def init_setting(self) -> Optional[Tuple[str, Union[str, bool]]]:
@@ -206,7 +264,7 @@ class FileManagerModule(_ModuleBase):
             action = StorageAction(action)
         except ValueError:
             return {"success": False, "message": f"不支持的存储管理动作：{action}"}
-        if storage not in self._support_storages:
+        if not self._supports_storage(storage):
             return {"success": False, "message": f"不支持的存储类型：{storage}"}
 
         if action == StorageAction.SAVE_CONFIG:
@@ -285,7 +343,7 @@ class FileManagerModule(_ModuleBase):
         :param recursion: 为真时递归进入子目录且只返回文件，默认仅列举直接子项
         :return: 查询结果列表；不支持该存储时返回 None
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -325,7 +383,7 @@ class FileManagerModule(_ModuleBase):
         :param extensions: 带点的小写扩展名列表；为空时只要直接子项非空就返回 True
         :return: 匹配时为 True，无匹配时为 False，不支持该存储时为 None
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -363,7 +421,7 @@ class FileManagerModule(_ModuleBase):
         :param name: 新的直接子目录名称
         :return: 存储返回的目录项；不支持或创建失败时返回 None
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -379,7 +437,7 @@ class FileManagerModule(_ModuleBase):
         :param path: 存储内的目录路径
         :return: 目录项；不支持或无法取得时返回 None
         """
-        if storage not in self._support_storages:
+        if not self._supports_storage(storage):
             return None
         storage_oper = self.__get_storage_oper(storage)
         if not storage_oper:
@@ -394,7 +452,7 @@ class FileManagerModule(_ModuleBase):
         :param fileitem: 携带存储和文件定位信息的目标项
         :return: 存储返回的删除结果；未注册存储返回 None，找不到适配器返回 False
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -410,7 +468,7 @@ class FileManagerModule(_ModuleBase):
         :param name: 新的名称，不包含父目录
         :return: 存储返回的结果；未注册存储返回 None，找不到适配器返回 False
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -426,7 +484,7 @@ class FileManagerModule(_ModuleBase):
         :param path: 本地目标目录；为空时由存储选择默认目录
         :return: 本地文件路径；不支持或下载失败时返回 None
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -440,7 +498,7 @@ class FileManagerModule(_ModuleBase):
         """
         if storage == "local":
             return True
-        if storage not in self._support_storages:
+        if not self._supports_storage(storage):
             return False
         storage_oper = self.__get_storage_oper(storage)
         if not storage_oper:
@@ -455,7 +513,7 @@ class FileManagerModule(_ModuleBase):
         """
         委托远端存储解析可 Range 代理的 HTTP(S) 直链与上游请求头。
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -466,7 +524,7 @@ class FileManagerModule(_ModuleBase):
         """
         委托远端存储以可 seek 二进制流打开文件用于 HTTP Range 渐进传输。
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -484,7 +542,7 @@ class FileManagerModule(_ModuleBase):
         :param new_name: 远端文件名；为空时由存储沿用源名称
         :return: 目标文件项；不支持或上传失败时返回 None
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -500,7 +558,7 @@ class FileManagerModule(_ModuleBase):
         :param target_file: 目标存储中的完整文件路径
         :return: 存储实现完成链接时返回 True，否则返回 False
         """
-        if not fileitem.storage or fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return False
         storage_oper = self.__get_storage_oper(fileitem.storage, "link")
         if not storage_oper:
@@ -517,7 +575,7 @@ class FileManagerModule(_ModuleBase):
         :param path: 存储内的目标路径
         :return: 查询到的文件项；不存在或不支持存储时返回 None
         """
-        if storage not in self._support_storages:
+        if not self._supports_storage(storage):
             return None
         storage_oper = self.__get_storage_oper(storage)
         if not storage_oper:
@@ -534,7 +592,7 @@ class FileManagerModule(_ModuleBase):
         :return: 已完成查询的回执；不支持该存储时返回 None
         :raises StorageQueryError: 已注册存储的适配器无法取得时抛出
         """
-        if storage not in self._support_storages:
+        if not self._supports_storage(storage):
             return None
         storage_oper = self.__get_storage_oper(storage)
         if storage_oper is None:
@@ -548,7 +606,7 @@ class FileManagerModule(_ModuleBase):
         :param fileitem: 带存储标识的当前文件或目录项
         :return: 父目录项；不支持或查询失败时返回 None
         """
-        if fileitem.storage not in self._support_storages:
+        if not self._supports_storage(fileitem.storage):
             return None
         storage_oper = self.__get_storage_oper(fileitem.storage)
         if not storage_oper:
@@ -571,7 +629,7 @@ class FileManagerModule(_ModuleBase):
         :param previous_snapshot: 用于增量对账的上次完整快照；为空时沿用存储的兼容增量模式
         :return: 以路径为键的元数据快照；不支持存储时返回 None
         """
-        if storage not in self._support_storages:
+        if not self._supports_storage(storage):
             return None
         storage_oper = self.__get_storage_oper(storage)
         if not storage_oper:
@@ -584,6 +642,48 @@ class FileManagerModule(_ModuleBase):
             previous_snapshot=previous_snapshot
         )
 
+    @staticmethod
+    def _bind_new_transfer_storage(
+        fileitem: FileItem, target_directory: Optional[TransferDirectoryConf], target_storage: Optional[str],
+        planning_input: Optional[TransferPlanningInput],
+    ) -> tuple[FileItem, Optional[TransferDirectoryConf], Optional[str], Optional[StorageSnapshot]]:
+        """
+        只为未冻结的直接模块请求固定身份，旧输入及其运行参数保持原样。
+
+        :param fileitem: 调用方源文件项
+        :param target_directory: 可选目标目录
+        :param target_storage: 可选目标存储引用
+        :param planning_input: 已有持久输入；存在时禁止重新绑定
+        :return: 独立参数视图和可选入口快照
+        """
+        if planning_input is not None:
+            return fileitem, target_directory, target_storage, None
+        snapshot = StorageSnapshot.capture()
+        return (snapshot.bind_fileitem(fileitem),
+                snapshot.bind_directory(target_directory) if target_directory is not None else None,
+                snapshot.get_id(target_storage) if target_storage else None, snapshot)
+
+    @staticmethod
+    def _validate_local_target_path(
+        fileitem: FileItem, target_directory: Optional[TransferDirectoryConf],
+        target_storage: Optional[str], target_path: Optional[Path],
+    ) -> None:
+        """
+        只探测本地目标，远端同名路径不应读取宿主文件系统或被本机文件拒绝。
+
+        :param fileitem: 默认目标存储所依据的源文件项
+        :param target_directory: 可选媒体库目录，提供默认目标存储
+        :param target_storage: 显式目标存储，优先于目录和源存储
+        :param target_path: 调用方目标路径；空值沿用后续自动匹配
+        :raises ValueError: 本地目标路径实际为文件
+        """
+        storage = (target_storage or (target_directory.library_storage if target_directory else None)
+                   or fileitem.storage or "local")
+        if target_path and storage == "local" and target_path.is_file():
+            logger.error(f"整理目标路径 {target_path} 是一个文件")
+            raise ValueError(f"{target_path} 不是有效目录")
+
+    @transfer_storage_invocation
     def plan_transfer(
             self,
             fileitem: FileItem,
@@ -627,6 +727,9 @@ class FileManagerModule(_ModuleBase):
         :raises ValueError: 源路径、目标路径、整理方式或存储配置无效
         """
         handler = TransHandler()
+        fileitem, target_directory, target_storage, storage_snapshot = self._bind_new_transfer_storage(
+            fileitem, target_directory, target_storage, planning_input,
+        )
         music_target = (
             planning_input.options.get("music_target_path")
             if planning_input is not None and mediainfo.type == MediaType.MUSIC else None
@@ -640,9 +743,7 @@ class FileManagerModule(_ModuleBase):
                 and (not fileitem.path or not Path(fileitem.path).exists())
         ):
             raise ValueError(f"{fileitem.path} 不存在")
-        if target_path and target_path.is_file():
-            logger.error(f"整理目标路径 {target_path} 是一个文件")
-            raise ValueError(f"{target_path} 不是有效目录")
+        self._validate_local_target_path(fileitem, target_directory, target_storage, target_path)
         if target_directory:
             if not target_directory.library_path:
                 logger.error(f"目标媒体库目录未设置，无法整理文件，源路径：{fileitem.path}")
@@ -721,6 +822,8 @@ class FileManagerModule(_ModuleBase):
                     episode.model_dump(mode="json") for episode in episodes_info or []
                 ),
                 preview=bool(preview),
+                options=({"_storage_identity": storage_snapshot.to_payload()}
+                         if storage_snapshot is not None and storage_snapshot.has_remote_instances else {}),
             )
 
         logger.info(f"获取整理目标路径：【{target_storage}】{target_path}")
@@ -766,6 +869,7 @@ class FileManagerModule(_ModuleBase):
         return any(cleanup_path == path or cleanup_path in path.parents or path in cleanup_path.parents
                    for path in new_paths)
 
+    @transfer_storage_invocation
     def execute_transfer_plan(
             self,
             checkpoint: TransferPlanCheckpoint,

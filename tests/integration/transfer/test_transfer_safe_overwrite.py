@@ -15,6 +15,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.application.storage import StorageSnapshot
 from app.application.transfer.execution import (
     TransferExecutionCommand,
     TransferExecutionLeaseLostError,
@@ -41,6 +42,7 @@ from app.modules.filemanager.storages.u115 import U115Pan
 from app.modules.filemanager.transhandler import TransHandler
 from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem
+from app.schemas.system import StorageConf
 from app.schemas.types import MediaType
 from tests.support.transfer.overwrite import _checkpoint, _durable_runner, _execute
 from tests.support.transfer.overwrite import repository_factory as repository_factory
@@ -500,9 +502,10 @@ def test_safe_overwrite_preserves_transfer_modes(tmp_path, monkeypatch, transfer
         ),
     ],
 )
+@pytest.mark.parametrize("storage_reference", ["smb", "nas-primary"])
 def test_smb_overwrite_uses_same_share_rename_and_preserves_legacy_steps(
         tmp_path, monkeypatch, repository_factory, schema_version,
-        can_rename_move, durable, fail_first_move, expected_operations,
+        can_rename_move, durable, fail_first_move, expected_operations, storage_reference,
 ):
     """
     新版同共享 move 先备份再原生改名，失败保留源与备份，旧检查点仍沿用原步骤身份。
@@ -526,7 +529,7 @@ def test_smb_overwrite_uses_same_share_rename_and_preserves_legacy_steps(
         if fileid is None:
             return None
         return FileItem(
-            storage="smb", path=path.as_posix(), name=path.name, basename=path.stem,
+            storage=storage_reference, path=path.as_posix(), name=path.name, basename=path.stem,
             type="file", size=path.stat().st_size, extension=path.suffix.lstrip("."),
             modify_time=100, fileid=fileid,
         )
@@ -582,7 +585,7 @@ def test_smb_overwrite_uses_same_share_rename_and_preserves_legacy_steps(
     storage = SimpleNamespace(
         get_item_strict=query,
         get_item=query,
-        get_folder=lambda path: FileItem(storage="smb", type="dir", path=Path(path).as_posix()),
+        get_folder=lambda path: FileItem(storage=storage_reference, type="dir", path=Path(path).as_posix()),
         is_support_transtype=lambda _transfer_type: True,
         move=move,
         copy=copy,
@@ -593,11 +596,14 @@ def test_smb_overwrite_uses_same_share_rename_and_preserves_legacy_steps(
     source_item = query(source).model_dump(mode="json")
     checkpoint = replace(
         _checkpoint(source, target, transfer_type="move"),
-        planning_input=TransferPlanningInput(source_fileitem=source_item),
-        target_storage="smb",
+        planning_input=TransferPlanningInput(source_fileitem=source_item, options=(
+            {"_storage_identity": StorageSnapshot([StorageConf(id=storage_reference, type="smb")]).to_payload()}
+            if storage_reference != "smb" else {}
+        )),
+        target_storage=storage_reference,
         items=(TransferPlanItem(
             sequence=0, source_fileitem=source_item,
-            target_storage="smb", target_path=target.as_posix(),
+            target_storage=storage_reference, target_path=target.as_posix(),
         ),),
         schema_version=schema_version,
     )

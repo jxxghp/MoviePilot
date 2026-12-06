@@ -53,6 +53,24 @@ def _claim(repository, task_id: str):
     return claimed
 
 
+def test_first_instance_cannot_create_parallel_admission_over_old_type_record(repository):
+    """
+    新首项 ID 与旧类型任务冲突时不改旧快照，第二账号可独立接纳同路径。
+    """
+    old_input = replace(_planning_input(), source_fileitem={"storage": "smb", "path": "/same.mkv", "extra": None})
+    old = repository.admit(storage="smb", src_path="/same.mkv", planning_input=old_input)
+    first_input = replace(old_input, source_fileitem={**old_input.source_fileitem, "storage": "nas-home"})
+    with pytest.raises(TransferAdmissionConflictError, match="原任务继续处理"):
+        repository.admit(storage="nas-home", src_path="/same.mkv", planning_input=first_input, legacy_storages=("smb",))
+    second_input = replace(old_input, source_fileitem={**old_input.source_fileitem, "storage": "nas-backup"})
+    second = repository.admit(storage="nas-backup", src_path="/same.mkv", planning_input=second_input)
+    assert old.task_id != second.task_id
+    with repository._session_factory() as session:
+        restored = session.execute(select(TransferPending).where(TransferPending.task_id == old.task_id)).scalar_one()
+        assert restored.planning_input == old_input.to_payload()
+        assert restored.input_fingerprint == old_input.fingerprint
+
+
 def _pending_snapshot(repository, task_id: str) -> dict[str, object]:
     """
     使用隔离 Session 冻结测试所需的持久状态字段。

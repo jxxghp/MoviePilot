@@ -23,13 +23,13 @@ from app.application.classification.reference import (
 from app.application.configuration import (
     ConfigurationRepository,
     SystemConfigReader,
-    SystemConfigService,
     SystemConfigValueNormalizer,
     SystemConfigWriter,
     SystemConfigWriteResult,
     get_configured_system_config,
 )
 from app.application.database import AsyncDatabaseExecutor
+from app.application.storage import StorageAwareSystemConfigService, StorageHelper, StorageSnapshot
 from app.domain.context import MediaInfo, MusicInfo
 from app.runtime.log import logger
 from app.schemas.category import ClassificationPolicy
@@ -210,9 +210,9 @@ class DirectoryConfigurationMutationService:
         return await self._async_executor.run(partial(self._repository.save, value))
 
 
-class DirectoryAwareSystemConfigService(SystemConfigService):
+class DirectoryAwareSystemConfigService(StorageAwareSystemConfigService):
     """
-    让所有在线 Directories 写入复用原子目录变更命令。
+    组合存储兼容边界，并让所有在线 Directories 写入复用原子目录变更命令。
     """
 
     def __init__(
@@ -424,6 +424,7 @@ class DirectoryHelper:
     def __init__(
         self,
         classification_resolver: Optional[ClassificationCategoryResolver] = None,
+        *, storage_snapshot: Optional[StorageSnapshot] = None,
     ) -> None:
         """
         保存显式解析器，未提供时读取启动组合根装配的当前实例。
@@ -431,6 +432,7 @@ class DirectoryHelper:
         self._classification_resolver = (
             classification_resolver or _directory_classification_resolver_snapshot()
         )
+        self._storage_snapshot = storage_snapshot
 
     @staticmethod
     def get_dirs() -> List[_SchemaTransferDirectoryConf]:
@@ -481,15 +483,17 @@ class DirectoryHelper:
         :return: 匹配的下载目录配置
         """
         value = str(save_path or "").strip()
+        references = StorageHelper.get_storage_references()
         try:
             storage, raw_path = _split_file_uri(value)
+            storage = references.get(storage, storage)
             target_style, target_path = _normalize_download_path(raw_path, storage)
         except ValueError:
             return None
 
         candidates: list[tuple[int, _SchemaTransferDirectoryConf]] = []
         for dir_info in self.get_download_dirs():
-            root = _normalize_download_root(dir_info)
+            root = _normalize_download_root(dir_info, references)
             if not root:
                 continue
             root_storage, root_style, root_path = root
@@ -515,15 +519,17 @@ class DirectoryHelper:
         按下载器返回的任务保存路径匹配最深层配置根目录。
         """
         value = str(task_path or "").strip()
+        references = StorageHelper.get_storage_references()
         try:
             storage, raw_path = _split_file_uri(value)
+            storage = references.get(storage, storage)
             target_style, target_path = _normalize_download_path(raw_path, storage)
         except ValueError:
             return None
 
         candidates: list[tuple[int, int, int, _SchemaTransferDirectoryConf]] = []
         for index, directory in enumerate(self.get_download_dirs()):
-            root = _normalize_download_root(directory)
+            root = _normalize_download_root(directory, references)
             if not root:
                 continue
             root_storage, root_style, root_path = root
@@ -560,13 +566,15 @@ class DirectoryHelper:
         返回同一存储中最深的配置或分类边界，媒体清理不得删除该目录及其祖先。
         """
         file_path = Path(fileitem.path or "")
+        references = StorageHelper.get_storage_references()
+        storage_id = references.get(fileitem.storage or "local", fileitem.storage or "local")
         roots: list[Path] = []
         for directory in self.get_dirs():
             for library, storage, path in (
                 (False, directory.storage, directory.download_path),
                 (True, directory.library_storage, directory.library_path),
             ):
-                if not path or (storage or "local") != fileitem.storage:
+                if not path or references.get(storage or "local", storage or "local") != storage_id:
                     continue
                 if file_path.is_relative_to(path):
                     roots.append(self._media_cleanup_root(file_path, Path(path), directory, library=library))
@@ -625,17 +633,25 @@ class DirectoryHelper:
         根据媒体信息获取下载目录、媒体库目录配置
         :param media: 媒体信息
         :param include_unsorted: 包含不整理目录
-        :param storage: 源存储类型
-        :param target_storage: 目标存储类型
+        :param storage: 源存储实例 ID 或旧类型别名
+        :param target_storage: 目标存储实例 ID 或旧类型别名
         :param src_path: 源目录，有值时直接匹配
         :param dest_path: 目标目录，有值时直接匹配
         """
         dirs = self.get_dirs()
+        if self._storage_snapshot is not None:
+            dirs = [self._storage_snapshot.bind_directory(directory) for directory in dirs]
+            references = self._storage_snapshot.references
+        else:
+            references = StorageHelper.get_storage_references()
+        source_id = references.get(storage, storage) if storage else None
+        target_id = references.get(target_storage, target_storage) if target_storage else None
 
         # 如果存在源目录，并源目录为任一下载目录的子目录时，则进行源目录匹配，否则，允许源目录按同盘优先的逻辑匹配
         matching_dirs = [
             d for d in dirs
             if src_path and d.download_path and src_path.is_relative_to(d.download_path)
+            and (not storage or references.get(d.storage or "local", d.storage or "local") == source_id)
         ]
         dirs_to_consider = matching_dirs if matching_dirs else dirs
 
@@ -643,9 +659,9 @@ class DirectoryHelper:
         for index, d in enumerate(dirs_to_consider):
             if not d.monitor_type and not include_unsorted:
                 continue
-            if storage and d.storage != storage:
+            if storage and references.get(d.storage or "local", d.storage or "local") != source_id:
                 continue
-            if target_storage and d.library_storage != target_storage:
+            if target_storage and references.get(d.library_storage or "local", d.library_storage or "local") != target_id:
                 continue
             if dest_path and d.library_path and dest_path != Path(d.library_path):
                 continue
@@ -824,7 +840,7 @@ class DirectoryHelper:
         tar_path, tar_storage = tar
         if "local" == tar_storage == src_storage:
             return _is_same_local_disk(src_path, tar_path)
-        return src_storage == tar_storage
+        return StorageHelper().is_same_storage(src_storage, tar_storage)
 
     @staticmethod
     def get_media_root_path(
@@ -887,11 +903,7 @@ def _split_file_uri(value: str) -> Tuple[str, str]:
     """
     拆分 FileURI 字符串，保留原始路径用于安全校验。
     """
-    for storage in StorageSchema:
-        protocol = f"{storage.value}:"
-        if value.startswith(protocol):
-            return storage.value, value[len(protocol):]
-    return "local", value
+    return _SchemaFileURI.split_uri(value)
 
 
 def _normalize_safe_posix_path(raw_path: str) -> PurePosixPath:
@@ -920,13 +932,13 @@ def _normalize_safe_posix_path(raw_path: str) -> PurePosixPath:
 
 def _normalize_safe_windows_path(raw_path: str) -> PureWindowsPath:
     """
-    规范化已配置的 Windows 盘符路径；UNC 与反斜杠写法不参与下载目录 allowlist。
+    按 Windows 语义规范化盘符绝对路径，两种分隔符均参与已配置下载根的范围校验。
+
+    不依赖 MoviePilot 宿主操作系统；UNC、盘符相对路径和上级目录仍不允许。
     """
     if not raw_path:
         raise ValueError("保存路径不能为空")
-    if "\\" in raw_path:
-        raise ValueError("保存路径不能包含反斜杠")
-    if raw_path.startswith("//"):
+    if raw_path.startswith(("//", "\\\\")):
         raise ValueError("保存路径不能使用 UNC 路径")
     if not WINDOWS_DRIVE_PATTERN.match(raw_path):
         raise ValueError("保存路径必须是 Windows 绝对路径")
@@ -957,15 +969,25 @@ def _download_path_uri(storage: str, path: PurePath) -> str:
     return _SchemaFileURI(storage=storage, path=path_value).uri
 
 
-def _normalize_download_root(dir_info: _SchemaTransferDirectoryConf) -> Optional[Tuple[str, str, PurePath]]:
+def _normalize_download_root(
+    dir_info: _SchemaTransferDirectoryConf,
+    references: Optional[dict[str, str]] = None,
+) -> Optional[Tuple[str, str, PurePath]]:
     """
-    读取下载目录配置中的根路径；无效配置不参与用户 save_path allowlist。
+    读取下载目录根并按同一快照解析账号；无效配置不参与 save_path allowlist。
+
+    :param dir_info: 下载目录配置
+    :param references: 本次解析的身份快照；省略时独立读取一次
+    :return: 稳定存储身份、路径风格和安全根路径；无效时返回 None
     """
     if not dir_info.download_path:
         return None
-    storage = dir_info.storage or "local"
+    if references is None:
+        references = StorageHelper.get_storage_references()
+    storage, raw_path = _SchemaFileURI.split_uri(dir_info.download_path, dir_info.storage or "local")
+    storage = references.get(storage, storage)
     try:
-        path_style, root_path = _normalize_download_path(dir_info.download_path, storage)
+        path_style, root_path = _normalize_download_path(raw_path, storage)
         return storage, path_style, root_path
     except ValueError as err:
         logger.warn(f"跳过无效下载目录配置：{str(err)}")
@@ -976,7 +998,7 @@ def _has_storage_prefix(value: str) -> bool:
     """
     判断输入是否带 <storage>: 前缀。
     """
-    return any(value.startswith(f"{item.value}:") for item in StorageSchema)
+    return _SchemaFileURI.split_uri(value)[1] != value
 
 
 def _looks_like_download_path(value: str) -> bool:
@@ -997,10 +1019,11 @@ def _resolve_download_dir_alias(
 
     调用方保证 value 已去空白且非空；重名目录沿用 get_download_dirs 的 priority 顺序取首个。
     """
+    references = StorageHelper.get_storage_references()
     for dir_info in download_dirs:
         if (dir_info.name or "").strip() != value:
             continue
-        root = _normalize_download_root(dir_info)
+        root = _normalize_download_root(dir_info, references)
         if root:
             storage, _, root_path = root
             return _download_path_uri(storage, root_path)
@@ -1016,11 +1039,13 @@ def _validate_download_save_path_value(
     """
     has_storage_prefix = _has_storage_prefix(value)
     storage, raw_path = _split_file_uri(value)
+    references = StorageHelper.get_storage_references()
+    storage = references.get(storage, storage)
     target_style, target_path = _normalize_download_path(raw_path, storage)
 
     download_roots = []
     for dir_info in download_dirs:
-        root = _normalize_download_root(dir_info)
+        root = _normalize_download_root(dir_info, references)
         if root:
             download_roots.append(root)
 
@@ -1036,11 +1061,16 @@ def _validate_download_save_path_value(
     if (not has_storage_prefix
             and storage == StorageSchema.Local.value
             and target_style == "posix"):
+        matching_storages: set[str] = set()
         for root_storage, root_style, root_path in download_roots:
             if root_storage == StorageSchema.Local.value or target_style != root_style:
                 continue
             if target_path == root_path or target_path.is_relative_to(root_path):
-                return _download_path_uri(root_storage, target_path)
+                matching_storages.add(root_storage)
+        if len(matching_storages) == 1:
+            return _download_path_uri(matching_storages.pop(), target_path)
+        if len(matching_storages) > 1:
+            raise ValueError("保存路径匹配多个存储，请选择明确的存储目录")
 
     raise ValueError("保存路径不在允许的下载目录范围内")
 

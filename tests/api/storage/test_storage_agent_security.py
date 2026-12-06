@@ -8,7 +8,9 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.endpoints import storage as storage_endpoint
+from app.application.storage import StorageHelper
 from app.schemas.file import FileItem
+from app.schemas.system import StorageConf
 
 
 def _directory(*, download_path="/media/downloads", storage="local", library_path=None, library_storage=None):
@@ -21,6 +23,96 @@ def _directory(*, download_path="/media/downloads", storage="local", library_pat
         library_path=library_path,
         library_storage=library_storage,
     )
+
+
+@pytest.fixture
+def storage_accounts(monkeypatch):
+    """
+    提供两个路径和文件 ID 都可能相同的账号，配置改序只改变类型别名的首项。
+    """
+    accounts = [StorageConf(id=f"storage-{suffix}", type="smb") for suffix in ("a", "b")]
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: accounts))
+    return accounts
+
+
+def test_agent_root_alias_authorizes_only_first_instance(monkeypatch, storage_accounts):
+    """
+    旧根配置按类型只允许首账号；不能把提供方类型相同当作第二账号的授权。
+    """
+    monkeypatch.setattr(storage_endpoint.DirectoryHelper, "get_dirs", staticmethod(lambda: [
+        _directory(download_path="/library", storage="smb"),
+    ]))
+    allowed = storage_endpoint._is_agent_storage_path_allowed
+    assert allowed(FileItem(storage="storage-a", path="/library/movie"))
+    assert allowed(FileItem(storage="smb", path="/library/movie"))
+    assert not allowed(FileItem(storage="storage-b", path="/library/movie"))
+    assert not allowed(FileItem(storage="storage-missing", path="/library/movie"))
+    storage_accounts.reverse()
+    assert not allowed(FileItem(storage="storage-a", path="/library/movie"))
+    assert allowed(FileItem(storage="storage-b", path="/library/movie"))
+
+
+def test_agent_uri_is_normalized_before_provider_query(monkeypatch, storage_accounts):
+    """
+    URI 中的身份和路径必须同时交给实际查询，不能用账号 B 的根授权后查询账号 A。
+    """
+    monkeypatch.setattr(storage_endpoint.DirectoryHelper, "get_dirs", staticmethod(lambda: [
+        _directory(download_path="storage-b:/library", storage="local"),
+    ]))
+    queried = []
+
+    def get_item(_chain, fileitem):
+        """
+        记录真实提供方收到的规范身份，而非重复权限解析结果。
+        """
+        queried.append((fileitem.storage, fileitem.path))
+        return fileitem.model_copy(update={"fileid": "same-id"})
+
+    monkeypatch.setattr(storage_endpoint.StorageChain, "get_item", get_item)
+    source = FileItem(storage="storage-a", path="storage-b:/library", fileid="same-id")
+    verified = storage_endpoint._resolve_verified_storage_item(source)
+    assert verified.storage == "storage-b"
+    assert queried == [("storage-b", "/library")]
+    assert source.storage == "storage-a"
+    assert source.path == "storage-b:/library"
+
+
+def test_agent_query_freezes_alias_before_configuration_reorder(monkeypatch, storage_accounts):
+    """
+    权限检查后的网络查询始终携带入口 ID，改序不能让相同 fileid 指向另一账号。
+    """
+    monkeypatch.setattr(storage_endpoint.DirectoryHelper, "get_dirs", staticmethod(lambda: [
+        _directory(download_path="/library", storage="storage-a"),
+    ]))
+    queried = []
+
+    def get_item(_chain, fileitem):
+        """
+        模拟远端查询期间另一账号成为首项。
+        """
+        storage_accounts.reverse()
+        queried.append(fileitem.storage)
+        return fileitem.model_copy()
+
+    monkeypatch.setattr(storage_endpoint.StorageChain, "get_item", get_item)
+    source = FileItem(storage="smb", path="/library", fileid="same-id")
+    assert storage_endpoint._resolve_verified_storage_item(source).storage == "storage-a"
+    assert queried == ["storage-a"]
+    assert source.storage == "smb"
+    assert not storage_endpoint._storage_identity_matches(
+        FileItem(storage="storage-a", fileid="same-id"), FileItem(storage="storage-b", fileid="same-id"),
+    )
+
+
+def test_manage_item_superuser_also_freezes_account(storage_accounts):
+    """
+    超级管理员保留全路径能力，同时固定本次操作账号，防止授权扫码或卡片改序串号。
+    """
+    source = FileItem(storage="smb", path="/library")
+    result = storage_endpoint._ensure_manage_storage_item(source, SimpleNamespace(is_superuser=True))
+    storage_accounts.reverse()
+    assert result.storage == "storage-a"
+    assert source.storage == "smb"
 
 
 def test_agent_storage_path_allowlist_rejects_root_and_parent_escape(monkeypatch, tmp_path):
@@ -70,7 +162,14 @@ def test_agent_storage_endpoint_fails_closed_before_provider_call(monkeypatch, t
     called = False
 
     class _StorageChain:
+        """
+        记录非法 Agent 请求是否越过权限边界。
+        """
+
         def list_files(self, _fileitem):
+            """
+            仅记录副作用，非法路径不应到达本方法。
+            """
             nonlocal called
             called = True
             return []
@@ -139,6 +238,9 @@ def test_remote_object_identity_must_match_path_before_delete(monkeypatch):
     deleted = False
 
     def _delete_file(_chain, _fileitem):
+        """
+        记录已伪造对象标识的删除请求是否被拒绝。
+        """
         nonlocal deleted
         deleted = True
         return True

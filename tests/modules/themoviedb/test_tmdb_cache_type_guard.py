@@ -2,7 +2,6 @@
 验证TMDB 缓存对象类型校验与异常回退。
 """
 
-from time import time
 from types import SimpleNamespace
 
 from app.modules.themoviedb.cache import TmdbCache
@@ -61,6 +60,7 @@ def _build_cache(data: dict = None) -> TmdbCache:
     """
     cache = object.__new__(TmdbCache)
     cache._cache = _MemoryCacheStub(data)
+    cache._negative = _MemoryCacheStub()
     cache.ttl = 43200
     cache._expires_at = {}
     cache._dirty = False
@@ -169,10 +169,12 @@ def test_update_negative_cache_uses_short_ttl():
     cache.update(meta, {})
 
     key = _key("电视剧")
-    assert cache._cache.data[key] == {"id": 0}
-    assert cache._cache.ttls[key] == settings.EMPTY_RESULT_CACHE_TTL
-    # 持久化用的过期时间也应随短 TTL 计算，不能沿用默认有效期
-    assert cache._expires_at[key] <= time() + settings.EMPTY_RESULT_CACHE_TTL + 5
+    # 负缓存写入独立区域，不占用正缓存容量，也不参与本地持久化
+    assert cache._negative.data[key] == {"id": 0}
+    assert cache._negative.ttls[key] == settings.EMPTY_RESULT_CACHE_TTL
+    assert key not in cache._cache.data
+    assert key not in cache._expires_at
+    assert cache.get(_build_meta(MediaType.TV)) == {"id": 0}
 
 
 def test_update_positive_cache_keeps_default_ttl():
