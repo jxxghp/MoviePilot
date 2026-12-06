@@ -5,6 +5,7 @@
 import hashlib
 import os
 from pathlib import Path
+from threading import Lock
 from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import patch
@@ -54,6 +55,9 @@ class FakeOss:
     """
 
     def __init__(self) -> None:
+        """
+        初始化分片内容、请求轨迹与可控故障状态。
+        """
         self.uploads: dict[str, dict[int, tuple[str, bytes]]] = {}
         self.calls: list[tuple[Any, ...]] = []
         self.fail_on_part: Optional[int] = None
@@ -73,9 +77,15 @@ class FakeOss:
             """
 
             def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                """
+                接受真实 Bucket 的构造参数，状态由外层伪造服务持有。
+                """
                 pass
 
             def init_multipart_upload(self, object_name: str, **_kwargs: Any) -> Any:
+                """
+                创建空分片任务并记录对象与任务标识。
+                """
                 server.counter += 1
                 upload_id = f"upload-{server.counter}"
                 server.uploads[upload_id] = {}
@@ -83,6 +93,9 @@ class FakeOss:
                 return SimpleNamespace(upload_id=upload_id)
 
             def upload_part(self, _object_name: str, upload_id: str, part_number: int, data: Any) -> Any:
+                """
+                保存分片字节和摘要，或在指定分片模拟一次网络中断。
+                """
                 if server.fail_on_part == part_number:
                     server.fail_on_part = None
                     raise ConnectionError("network down")
@@ -93,6 +106,9 @@ class FakeOss:
                 return SimpleNamespace(etag=etag)
 
             def list_parts(self, _object_name: str, upload_id: str, marker: str = "", **_kwargs: Any) -> Any:
+                """
+                列出远端已保存的分片，可注入大小不符或任务不存在的响应。
+                """
                 server.calls.append(("list", upload_id, marker))
                 if upload_id not in server.uploads:
                     raise _no_such_upload()
@@ -103,10 +119,16 @@ class FakeOss:
                 return SimpleNamespace(parts=parts, is_truncated=False, next_marker="")
 
             def abort_multipart_upload(self, _object_name: str, upload_id: str) -> None:
+                """
+                丢弃旧分片任务并记录中止调用。
+                """
                 server.calls.append(("abort", upload_id))
                 server.uploads.pop(upload_id, None)
 
             def complete_multipart_upload(self, _object_name: str, upload_id: str, parts: list, **_kwargs: Any) -> Any:
+                """
+                按提交顺序拼接分片，保留完整内容供断言并返回成功回调。
+                """
                 server.calls.append(("complete", upload_id))
                 server.completed = [(part.part_number, part.etag) for part in parts]
                 stored = server.uploads.pop(upload_id)
@@ -128,6 +150,9 @@ def _request_api_factory(pick_codes: list[str], resume_reply: Optional[dict] = N
     codes = list(pick_codes)
 
     def request_api(_method: str, endpoint: str, *_args: Any, **kwargs: Any) -> Any:
+        """
+        记录上传请求并按提取码返回初始化或旧会话响应。
+        """
         if log is not None:
             log.append((endpoint, kwargs.get("data")))
         if endpoint == "/open/upload/init":
@@ -153,6 +178,8 @@ def _storage(tmp_path: Path, request_api: Any = None) -> U115Pan:
     构造使用隔离文件缓存的 115 存储实例。
     """
     storage = object.__new__(U115Pan)
+    storage._limit_lock = Lock()
+    storage._limit_until = 0.0
     storage._upload_state_store = U115UploadStateStore(FileBackend(tmp_path / "cache"))
     storage.get_item = lambda _path: None
     storage._request_api = request_api or _request_api_factory(["pick"])
@@ -203,6 +230,9 @@ def test_hash_cache_skips_rereading_unchanged_file(tmp_path, local_file):
     real = U115Pan._calc_upload_sha1
 
     def spy(path: Path) -> tuple[str, str]:
+        """
+        记录真实摘要计算次数，确认后续上传复用缓存。
+        """
         calls.append(path)
         return real(path)
 
@@ -292,6 +322,9 @@ def test_hash_not_cached_when_file_changes_during_hashing(tmp_path, local_file):
     storage = _storage(tmp_path)
 
     def mutate(path: Path) -> tuple[str, str]:
+        """
+        在摘要计算期间修改文件身份，验证本次结果不会写入缓存。
+        """
         os.utime(path, ns=(0, path.stat().st_mtime_ns + 5_000))
         return "full", "prefix"
 
@@ -335,6 +368,42 @@ def test_interrupted_upload_resumes_only_missing_parts(tmp_path, local_file):
     assert oss.assembled == CONTENT
     assert progress[0] == pytest.approx(8 * 100 / len(CONTENT))
     assert progress[-1] == 100
+    assert _resume_state(storage, local_file) is None
+
+
+def test_retry_becoming_rapid_upload_clears_resume_without_waiting(tmp_path, local_file, monkeypatch):
+    """
+    中断后重试转为秒传时复用摘要，立即确认远端文件并删除旧续传记录。
+    """
+    storage = _storage(tmp_path)
+    oss = FakeOss()
+    _interrupt(storage, oss, local_file)
+    assert _resume_state(storage, local_file) is not None
+    sleeps: list[float] = []
+    calls: list[str] = []
+
+    def request_api(_method: str, endpoint: str, *_args: Any, **_kwargs: Any) -> Any:
+        """
+        重试初始化返回秒传，首次详情查询即返回同一文件的精确大小。
+        """
+        calls.append(endpoint)
+        if endpoint == "/open/upload/init":
+            return {"state": True, "data": {"status": 2, "file_id": "200"}}
+        assert endpoint == "/open/folder/get_info"
+        return {
+            "file_id": "200", "file_category": "1", "file_name": "Movie.mkv",
+            "pick_code": "pick", "size_byte": len(CONTENT), "utime": 1,
+        }
+
+    storage._request_api = request_api
+    monkeypatch.setattr(u115_module.time, "sleep", sleeps.append)
+    with patch.object(storage, "_calc_upload_sha1", side_effect=AssertionError("不应重读源文件")):
+        item = _upload(storage, oss, local_file)
+
+    assert item is not None and item.fileid == "200" and item.size == len(CONTENT)
+    assert item.path == "/library/Movie/Movie.mkv"
+    assert calls == ["/open/upload/init", "/open/folder/get_info"]
+    assert sleeps == []
     assert _resume_state(storage, local_file) is None
 
 
