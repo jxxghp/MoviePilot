@@ -13,6 +13,7 @@ from app.domain import title as title_rules
 from app.domain.meta.customization import CustomizationMatcher
 from app.domain.meta.metabase import MetaBase, refine_subtitle_period_episode
 from app.domain.meta.releasegroup import ReleaseGroupsMatcher
+from app.domain.meta.variant import ContentVariantMatcher
 from app.foundation import text as text_tools
 from app.foundation.text import convert as zhconv_convert
 from app.schemas.types import MediaType
@@ -200,6 +201,7 @@ class MetaAnime(MetaBase):
                     ReleaseGroupsMatcher().match(title=original_title) or \
                     anitopy_info_origin.get("release_group") or None
                 self.customization = CustomizationMatcher().match(title=original_title) or None
+                self.content_variant = ContentVariantMatcher().match(title=original_title) or None
                 self.video_encode = anitopy_info.get("video_term")
                 if isinstance(self.video_encode, list):
                     self.video_encode = self.video_encode[0]

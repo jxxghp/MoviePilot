@@ -2,8 +2,10 @@
 有界稳定记忆：整条修订、原子批次、后台删除提案和磁盘漂移保护。
 """
 
+import hashlib
 import json
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -83,6 +85,7 @@ class MemoryStore:
         self.root, self.background, self.cancelled = root, background, cancelled
         self.failures = 0
         self._snapshot: dict[str, str] | None = None
+        self._snapshot_fingerprints: dict[str, str] | None = None
 
     def reset_turn(self) -> None:
         """
@@ -108,18 +111,22 @@ class MemoryStore:
 
     def snapshot(self) -> dict[str, str]:
         """
-        冻结正文由调用方持有；污染条目只从注入快照屏蔽，磁盘保留供人工清理。
+        按磁盘内容指纹刷新快照；污染条目只从注入快照屏蔽，磁盘保留供人工清理。
         """
-        if self._snapshot is not None:
-            return dict(self._snapshot)
         with mutation_lock(self.root):
+            raw_by_target = {target: self._read(target)[0] for target in LIMITS}
+            fingerprints = {target: hashlib.sha256(raw.encode('utf-8')).hexdigest()
+                            for target, raw in raw_by_target.items()}
+            if fingerprints == self._snapshot_fingerprints and self._snapshot is not None:
+                return dict(self._snapshot)
             result = {}
             for target in LIMITS:
-                _, entries = self._read(target)
+                entries = list(dict.fromkeys(parse_entries(raw_by_target[target])))
                 safe = ['[BLOCKED: 记忆条目命中持久化注入模式，请人工核对]' if first_threat_message(entry) else entry
                         for entry in entries]
                 result[str(self._path(target))] = ENTRY_DELIMITER.join(safe)
             self._snapshot = result
+            self._snapshot_fingerprints = fingerprints
             return dict(result)
 
     @staticmethod
@@ -167,16 +174,69 @@ class MemoryStore:
             raise ValueError('无效的记忆提案 ID')
         return contained_path(self.root, f'.pending/{identifier}.json')
 
+    def _rejections_path(self) -> Path:
+        """
+        返回保存用户明确拒绝指纹的私有账本路径。
+        """
+        return contained_path(self.root, '.rejected.json')
+
+    @staticmethod
+    def _proposal_fingerprint(target: str, operations: list[dict[str, Any]]) -> str:
+        """
+        以目标和有序操作生成稳定指纹，不受基线文本及提案 ID 影响。
+
+        :param target: 记忆目标
+        :param operations: 已规范化的提案操作
+        :return: SHA-256 内容指纹
+        """
+        content = json.dumps(dict(target=target, operations=operations), ensure_ascii=False,
+                             sort_keys=True, separators=(',', ':'))
+        return hashlib.sha256(content.encode('utf-8')).hexdigest()
+
+    def _read_rejections(self) -> dict[str, str]:
+        """
+        读取明确拒绝的提案指纹，损坏账本时拒绝继续写入。
+        """
+        path = self._rejections_path()
+        if not path.exists():
+            return {}
+        rejected = json.loads(read_text(path))
+        if not isinstance(rejected, dict) or any(not isinstance(key, str) or not isinstance(value, str)
+                                                  for key, value in rejected.items()):
+            raise ValueError('已拒绝提案账本格式错误，保留文件供人工检查')
+        return rejected
+
+    def _write_rejections(self, rejected: dict[str, str]) -> None:
+        """
+        原子保存拒绝记录，避免重启或清空待处理目录后重复提出。
+
+        :param rejected: 指纹到拒绝时间的映射
+        """
+        write_text(self._rejections_path(), json.dumps(rejected, ensure_ascii=False, sort_keys=True))
+
     def _stage(self, request: MemoryInput, operations: list[MemoryOperation], previous: list[str | None]) -> dict[str, Any]:
         """
-        保存当前整条原文以防审批时子串误命中新内容；失败不会退化成直接删除。
+        按内容去重后保存整条原文，避免审批时子串误命中新内容。
         """
+        operation_data = [op.model_dump() for op in operations]
+        fingerprint = self._proposal_fingerprint(request.target, operation_data)
+        if fingerprint in self._read_rejections():
+            return dict(success=True, done=True, changed=False, suppressed=True, rejected=True,
+                        message='该提案内容已被拒绝，不会再次提交。')
+        directory = contained_path(self.root, '.pending')
+        for path in sorted(directory.glob('*.json')):
+            existing = json.loads(read_text(path))
+            existing_fingerprint = existing.get('fingerprint') or self._proposal_fingerprint(
+                existing['target'], existing['operations'])
+            if existing_fingerprint == fingerprint:
+                return dict(success=True, staged=True, proposal_staged=True, deduplicated=True,
+                            pending_id=path.stem, message='相同内容的提案已在待处理列表中。')
         directory = contained_path(self.root, '.pending')
         if directory.exists() and sum(1 for _ in directory.glob('*.json')) >= 100:
             raise ValueError('待处理记忆提案已达100项，请先处理旧提案')
         identifier = uuid4().hex
-        payload = dict(target=request.target, operations=[op.model_dump() for op in operations],
-                       previous=previous, batch=bool(request.operations))
+        payload = dict(target=request.target, operations=operation_data, previous=previous,
+                       batch=bool(request.operations), fingerprint=fingerprint)
         if self.cancelled():
             raise RuntimeError('后台学习已取消')
         serialized = json.dumps(payload, ensure_ascii=False)
@@ -184,21 +244,41 @@ class MemoryStore:
             raise ValueError('提案超过64KiB，请拆成更小的可审阅变更')
         write_text(self._pending_path(identifier), serialized)
         return dict(success=True, staged=True, proposal_staged=True, pending_id=identifier,
-                    message=f'后台不会自动删除已有记忆。用 /memory pending 查看，/memory approve {identifier} 应用，或 /memory discard {identifier} 丢弃。')
+                    message=f'后台不会自动删除已有记忆。用 /memory pending 查看，/memory approve {identifier} 应用，或 /memory discard {identifier} 丢弃；也可批量 discard。')
 
     def pending(self, identifier: str | None = None) -> dict[str, Any]:
         """
-        枚举至多100条简短索引，指定 ID 才读取完整提案，避免反复装入全部正文。
+        枚举至多100条简短索引并标记基线变化；指定 ID 才读取完整提案。
         """
-        if identifier:
-            return dict(success=True, proposal=json.loads(read_text(self._pending_path(identifier))))
-        directory = contained_path(self.root, '.pending')
-        proposals = []
-        for path in sorted(directory.glob('*.json'))[:100]:
-            payload = json.loads(read_text(self._pending_path(path.stem)))
-            proposals.append(dict(id=path.stem, target=payload['target'], operations=len(payload['operations']),
-                                  preview=str(payload['operations'][0].get('content') or payload['operations'][0].get('old_text') or '')[:120]))
-        return dict(success=True, proposals=proposals, detail_command='/memory pending ID')
+        with mutation_lock(self.root):
+            if identifier:
+                payload = json.loads(read_text(self._pending_path(identifier)))
+                return dict(success=True, proposal=payload, stale=self._proposal_is_stale(payload))
+            directory = contained_path(self.root, '.pending')
+            proposals = []
+            for path in sorted(directory.glob('*.json'))[:100]:
+                payload = json.loads(read_text(self._pending_path(path.stem)))
+                proposals.append(dict(id=path.stem, target=payload['target'], operations=len(payload['operations']),
+                                      stale=self._proposal_is_stale(payload),
+                                      preview=str(payload['operations'][0].get('content') or payload['operations'][0].get('old_text') or '')[:120]))
+            return dict(success=True, proposals=proposals, detail_command='/memory pending ID')
+
+    def _proposal_is_stale(self, payload: dict[str, Any]) -> bool:
+        """
+        按提案固定的原条目检查当前基线是否仍可执行。
+
+        :param payload: 已读取的提案数据
+        :return: 固定条目已变化或消失时返回 True
+        """
+        operations = [MemoryOperation(**operation) for operation in payload['operations']]
+        _, entries = self._read(payload['target'])
+        try:
+            apply_operations(entries, operations, payload['previous'])
+        except ValueError as error:
+            if str(error).startswith('待确认的原记忆已发生变化'):
+                return True
+            raise
+        return False
 
     def manage(self, request: MemoryInput) -> dict[str, Any]:
         """
@@ -245,10 +325,63 @@ class MemoryStore:
             if approve:
                 operations = [MemoryOperation(**op) for op in payload['operations']]
                 raw, entries = self._read(payload['target'])
-                working, _ = self._validate(payload['target'], raw, entries, operations, payload['batch'], payload['previous'])
+                try:
+                    working, _ = self._validate(payload['target'], raw, entries, operations,
+                                                payload['batch'], payload['previous'])
+                except ValueError as error:
+                    if not str(error).startswith('待确认的原记忆已发生变化'):
+                        raise
+                    try:
+                        path.unlink()
+                    except OSError:
+                        return dict(success=True, approved=False, stale=True, pending_id=identifier,
+                                    cleanup_pending=True, reason='提案基线已变化，待处理文件暂时无法清理。')
+                    return dict(success=True, approved=False, stale=True, pending_id=identifier,
+                                reason='提案基线已变化，已自动清理；请基于当前记忆重新复盘。')
                 write_text(self._path(payload['target']), ENTRY_DELIMITER.join(working))
+            else:
+                rejected = self._read_rejections()
+                fingerprint = payload.get('fingerprint') or self._proposal_fingerprint(
+                    payload['target'], payload['operations'])
+                rejected[fingerprint] = datetime.now(timezone.utc).isoformat()
+                self._write_rejections(rejected)
             try:
                 path.unlink()
             except OSError:
                 return dict(success=True, approved=approve, pending_id=identifier, cleanup_pending=True)
             return dict(success=True, approved=approve, pending_id=identifier)
+
+    def discard_many(self, identifiers: list[str] | None = None) -> dict[str, Any]:
+        """
+        一次丢弃指定提案或全部提案，并为其内容写入持久拒绝记录。
+
+        :param identifiers: 待丢弃 ID；None 表示当前全部待处理提案
+        :return: 已丢弃 ID 列表及清理失败项
+        :raises ValueError: ID 无效、重复或提案不存在
+        """
+        with mutation_lock(self.root):
+            directory = contained_path(self.root, '.pending')
+            if identifiers is None:
+                paths = sorted(directory.glob('*.json'))
+            else:
+                if not identifiers or len(set(identifiers)) != len(identifiers):
+                    raise ValueError('请提供至少一个不重复的记忆提案 ID')
+                paths = [self._pending_path(identifier) for identifier in identifiers]
+                if any(not path.is_file() for path in paths):
+                    raise ValueError('记忆提案不存在，请刷新待处理列表后再试')
+            payloads = [(path, json.loads(read_text(path))) for path in paths]
+            rejected = self._read_rejections()
+            for _, payload in payloads:
+                fingerprint = payload.get('fingerprint') or self._proposal_fingerprint(
+                    payload['target'], payload['operations'])
+                rejected[fingerprint] = datetime.now(timezone.utc).isoformat()
+            if payloads:
+                self._write_rejections(rejected)
+            discarded, failed = [], []
+            for path, _ in payloads:
+                try:
+                    path.unlink()
+                    discarded.append(path.stem)
+                except OSError:
+                    failed.append(path.stem)
+            return dict(success=not failed, discarded=discarded, cleanup_pending=failed, count=len(discarded))

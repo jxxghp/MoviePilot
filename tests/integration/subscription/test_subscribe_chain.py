@@ -77,10 +77,13 @@ def _load_subscribe_chain_class():
             _actor,
             existing=None,
             scene="update",
+            rebase=None,
         ):
             """
-            记录测试写入并返回与生产命令一致的前后快照。
+            记录测试写入并返回与生产命令一致的前后快照；提供 rebase 时按「当前行」重算写入字段。
             """
+            if rebase is not None and existing is not None:
+                payload = rebase(existing)
             updated = self.subscription_repository.update(
                 subscribe_id,
                 SubscriptionPatch(payload),
@@ -666,10 +669,13 @@ def _load_subscribe_chain_class():
             _actor,
             existing=None,
             scene="update",
+            rebase=None,
         ):
             """
-            记录测试写入并返回与生产命令一致的前后快照。
+            记录测试写入并返回与生产命令一致的前后快照；提供 rebase 时按「当前行」重算写入字段。
             """
+            if rebase is not None and existing is not None:
+                payload = rebase(existing)
             updated = self.subscription_repository.update(
                 subscribe_id,
                 SubscriptionPatch(payload),
@@ -3377,6 +3383,43 @@ class TestSubscribeProgressEntrypoint:
 
         assert subscribe.current_priority == 82
         assert "current_priority" not in updates[-1]
+
+    def test_refresh_subscribe_progress_skips_noop_write_when_unchanged(self):
+        """
+        缺集数与优先级均未变化且不刷新 last_update 时，跳过空写避免重复产生 subscribe.modified Outbox。
+        """
+        subscribe = self._build_subscribe(best_version=0, total_episode=10, lack_episode=4)
+        no_exists = {
+            "tmdb:10001": {
+                1: NotExistMediaInfo(
+                    season=1,
+                    episodes=[7, 8, 9, 10],
+                    total_episode=10,
+                    start_episode=1,
+                )
+            }
+        }
+        updates = []
+
+        class _SubscribeOper:
+            def update(self, subscribe_id, payload):
+                """
+                记录意外发生的订阅更新。
+                """
+                updates.append(payload.to_payload())
+                return replace(subscribe, **payload.to_payload())
+
+        with patch.object(self.SubscribeChain, "subscription_repository", _SubscribeOper(), create=True):
+            summary = self.SubscribeChain()._SubscribeChain__refresh_subscribe_progress_with_no_exists(
+                subscribe=subscribe,
+                no_exists=no_exists,
+                scene="existing_media",
+            )
+
+        assert summary["updated"] is False
+        assert summary["reason"] == "unchanged"
+        assert summary["fields"] == []
+        assert updates == []
 
     def test_refresh_subscribe_progress_normal_tv_uses_resolve_missing_successfully(self):
         """

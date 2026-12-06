@@ -9,12 +9,14 @@ import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
+from app.application.storage import StorageSnapshot
 from app.application.transfer.workflow import TransferPlanningInput
 from app.chain.transfer.facade import TransferChain
 from app.db.adapters.transfer.admission import TransactionalTransferAdmissionRepository
 from app.db.models.transferhistory import TransferHistory
 from app.db.models.transferpending import TransferPending
 from app.schemas.file import FileItem
+from app.schemas.system import StorageConf
 from tests.support.transfer.jobs import make_transfer_chain
 
 
@@ -79,6 +81,31 @@ def test_manual_preview_and_explicit_recovery_keep_their_candidates(pending_sour
     assert row.chain._filter_automatic_pending_transfers(candidates, False, record) is candidates
     record.assert_not_called()
     assert repository.mock_calls == []
+
+
+def test_first_instance_discovers_old_type_task_but_second_remains_independent(pending_source):
+    """
+    同路径两个 SMB 实例只让首项继承旧类型去重，旧行内容完整保留。
+    """
+    row = pending_source
+    old_source = row.source.model_copy(update={"storage": "smb"})
+    admission = row.repository.admit(
+        storage="smb", src_path=old_source.path,
+        planning_input=TransferPlanningInput(source_fileitem=old_source.model_dump(mode="json")),
+    )
+    with row.factory() as session:
+        before = session.execute(select(TransferPending).where(TransferPending.task_id == admission.task_id)).scalar_one().to_dict()
+    snapshot = StorageSnapshot([StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")])
+    first = old_source.model_copy(update={"storage": "nas-home"})
+    second = old_source.model_copy(update={"storage": "nas-backup"})
+    record = Mock()
+    assert row.chain._filter_automatic_pending_transfers(
+        [(first, False), (second, False)], True, record, storage_snapshot=snapshot,
+    ) == [(second, False)]
+    record.assert_called_once()
+    assert record.call_args.args[0] is first
+    with row.factory() as session:
+        assert session.execute(select(TransferPending).where(TransferPending.task_id == admission.task_id)).scalar_one().to_dict() == before
 
 
 def test_automatic_workflow_does_not_replan_or_readmit_existing_source(pending_source):

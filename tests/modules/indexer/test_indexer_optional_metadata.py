@@ -93,6 +93,7 @@ def test_tmdb_cache_invalid_entry_returns_miss(value, monkeypatch):
     """
     cache = object.__new__(TmdbCache)
     cache._cache = SimpleNamespace(get=Mock(return_value=value), is_redis=Mock(return_value=False))
+    cache._negative = SimpleNamespace(get=Mock(return_value=None))
     cache._file_cache = None
     cache._legacy_file_cache = None
     cache._expires_at = {}

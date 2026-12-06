@@ -21,6 +21,7 @@ from app.application.history.retry import (
     max_failed_retries,
     resolve_history,
 )
+from app.application.storage import StorageHelper, storage_module_invocation
 from app.chain.transfer.facade import TransferChain
 from app.runtime.cache import TTLCache
 from app.runtime.log import logger
@@ -143,8 +144,10 @@ class TransferDispatcher:
         :return: True 跳过整理，False 放行整理，None 查询失败
         """
         try:
+            references = StorageHelper.get_storage_references()
+            aliases = tuple(key for key, value in references.items() if value == storage and key != storage)
             history = resolve_history(src_path, storage=storage,
-                                      transfer_history_oper=get_transfer_history_repository())
+                                      transfer_history_oper=get_transfer_history_repository(), storage_aliases=aliases)
         except Exception as err:
             logger.error(f"查询整理历史失败: {src_path} - {err}")
             return None
@@ -198,11 +201,13 @@ class TransferDispatcher:
         :param event_path: 事件文件路径
         :return: 配置的媒体类型，未配置或无匹配目录时返回 None
         """
+        references = StorageHelper.get_storage_references()
+        storage_id = references.get(storage, storage)
         matching_dirs = [
             (dir_info, Path(download_path))
             for dir_info in DirectoryHelper().get_download_dirs()
             if dir_info.monitor_type == "monitor"
-            and dir_info.storage == storage
+            and references.get(dir_info.storage or "local", dir_info.storage or "local") == storage_id
             and (download_path := dir_info.download_path) is not None
             and event_path.is_relative_to(Path(download_path))
         ]
@@ -274,6 +279,7 @@ class TransferDispatcher:
         except Exception as err:
             logger.error(f"发送目录监控重试放弃告警失败: {storage}:{event_path} - {err}")
 
+    @storage_module_invocation()
     def register_unreadable(self, storage: str, event_path: Path) -> None:
         """
         登记读取失败的监控事件待重试。
@@ -358,6 +364,7 @@ class TransferDispatcher:
                 fileid=fileid,
             )
 
+    @storage_module_invocation()
     def handle_file(self, storage: str, event_path: Path, file_size: Optional[float] = None,
                     file_modify_time: Optional[float] = None, fileid: Optional[str] = None) -> bool:
         """

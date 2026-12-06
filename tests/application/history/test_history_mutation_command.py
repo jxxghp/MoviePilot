@@ -2,6 +2,7 @@
 验证历史记录修改命令的参数传递和持久化边界。
 """
 
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -11,10 +12,13 @@ from app.application.history import (
     DownloadHistoryMutationCommand,
     TransferHistoryMutationCommand,
 )
+from app.application.history.contracts import TransferHistorySnapshot
+from app.application.storage import StorageHelper
 from app.application.transfer.execution import (
     TransferExecutionState,
     TransferFailureDiscardResult,
 )
+from app.schemas.system import StorageConf
 
 
 def _transfer_command(*, history=None, delete_result=True, commit_error=None):
@@ -50,7 +54,9 @@ def _history():
         src_storage="local",
         download_hash="abc",
         src_fileitem={"path": "/downloads/demo.mkv"},
+        dest="/media/demo.mkv",
         dest_fileitem={"path": "/media/demo.mkv"},
+        status=True,
         cleanup_status=None,
         transfer_task_id=None,
         transfer_settlement_revision=None,
@@ -118,6 +124,57 @@ def test_transfer_delete_commits_before_event_and_retry_cleanup():
     dependencies["download_repository"].stage_delete_file_by_fullpath.assert_called_once_with("/downloads/demo.mkv")
     dependencies["repository"].stage_delete.assert_called_once_with(7)
     assert calls == ["commit", "event", "clear"]
+
+
+@pytest.mark.parametrize("storage", ["local", "smb", "nas-home", "nas-backup"])
+@pytest.mark.parametrize("already_missing", [False, True])
+@pytest.mark.parametrize("frozen_json", [False, True])
+def test_transfer_delete_freezes_both_accounts_and_partitions_download_file_keys(monkeypatch, storage, already_missing, frozen_json):
+    """
+    查历史期间改序不改变两端及下载 URI 归属，远端绝不标记同路径本地或兄弟账号。
+    """
+    accounts = [StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")]
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: list(accounts)))
+    history = _history()
+    history.src_storage = storage
+    history.src_fileitem["storage"] = storage
+    history.src_fileitem["plugin"] = {"keep": [None, False, {"value": 1}]}
+    history.dest_fileitem["storage"] = storage
+    before = deepcopy((history.src_fileitem, history.dest_fileitem))
+    if frozen_json:
+        history = TransferHistorySnapshot(**vars(history))
+    expected = "nas-home" if storage == "smb" else storage
+    command, ports = _transfer_command(history=history)
+
+    def read(_history_id):
+        """
+        在入口快照和文件副作用之间重排配置。
+        """
+        accounts.reverse()
+        return history
+
+    def exists(item):
+        """
+        检查查询和旧插件配置索引均指向入口账号。
+        """
+        assert item.storage == expected
+        assert StorageHelper().get_storage("smb").id == "nas-home"
+        return not already_missing
+
+    ports["repository"].get.side_effect = read
+    command._file_exists = exists
+    result = command.delete(7, delete_source=True, delete_destination=True)
+    assert result.success
+    assert result.source.status == result.destination.status == ("already_missing" if already_missing else "deleted")
+    assert [call.args[0].storage for call in ports["delete_media_file"].call_args_list] == ([] if already_missing else [expected, expected])
+    keys = [call.args[0] for call in ports["download_repository"].stage_delete_file_by_fullpath.call_args_list]
+    expected_keys = [history.src] if storage == "local" else [f"{expected}:{history.src}"]
+    if expected == "nas-home":
+        expected_keys.append(f"smb:{history.src}")
+    assert keys == expected_keys
+    assert (history.src_fileitem, history.dest_fileitem) == before
+    ports["publish_download_file_deleted"].assert_called_once_with({"src": history.src, "hash": history.download_hash})
+    assert StorageHelper().get_storage("smb").id == "nas-backup"
 
 
 def test_transfer_commit_failure_suppresses_event_and_retry_cleanup():
@@ -286,6 +343,60 @@ def test_transfer_destination_delete_failure_keeps_history_and_reports_step():
     assert result.destination.status == "failed"
     assert result.history == "retained"
     assert result.source.status == "not_requested"
+    dependencies["repository"].stage_delete.assert_not_called()
+    dependencies["unit_of_work"].commit.assert_not_called()
+
+
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize("delete_source", [False, True])
+def test_failed_history_without_destination_can_be_deleted(durable, delete_source):
+    """
+    识别失败未生成目标时，勾选目标清理仍可删除历史，并保留源文件删除的显式选择。
+    """
+    history = _history()
+    history.status = False
+    history.dest = history.dest_fileitem = None
+    if durable:
+        history.transfer_task_id = "failed-task"
+        history.transfer_settlement_revision = 1
+    command, dependencies = _transfer_command(history=history)
+    dependencies["transfer_execution_repository"].discard_failed.return_value = TransferFailureDiscardResult(
+        discarded=True, state=TransferExecutionState.FAILED, message="已放弃这条失败的整理任务",
+    )
+
+    result = command.delete(7, delete_source=delete_source, delete_destination=True)
+
+    assert result.success is True
+    assert result.history == "deleted"
+    assert result.destination.status == "already_missing"
+    assert result.source.status == ("deleted" if delete_source else "not_requested")
+    assert dependencies["delete_media_file"].call_count == int(delete_source)
+    dependencies["repository"].stage_delete.assert_called_once_with(7)
+    dependencies["unit_of_work"].commit.assert_called_once_with()
+    dependencies["clear_failures"].assert_called_once_with(history.src, history.src_storage)
+    assert dependencies["transfer_execution_repository"].discard_failed.call_count == int(durable)
+    assert dependencies["publish_download_file_deleted"].call_count == int(delete_source)
+
+
+@pytest.mark.parametrize("status,dest,payload", [
+    (True, None, None),
+    (False, "/media/demo.mkv", None),
+    (False, None, "invalid"),
+])
+def test_destination_cleanup_keeps_history_when_target_evidence_is_incomplete(status, dest, payload):
+    """
+    成功记录或残缺目标证据不能被当成未生成目标，校验失败时继续保留历史。
+    """
+    history = _history()
+    history.status, history.dest, history.dest_fileitem = status, dest, payload
+    command, dependencies = _transfer_command(history=history)
+
+    result = command.delete(7, delete_destination=True)
+
+    assert result.success is False
+    assert result.destination.status == "failed"
+    assert result.history == "retained"
+    dependencies["delete_media_file"].assert_not_called()
     dependencies["repository"].stage_delete.assert_not_called()
     dependencies["unit_of_work"].commit.assert_not_called()
 

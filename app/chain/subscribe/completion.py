@@ -473,12 +473,17 @@ class SubscribeCompletionOwner(_SubscribeOwnerBase):
         update_data: Mapping[str, JsonData],
         *,
         scene: str = "progress",
+        rebase: Optional[Callable[[SubscriptionSnapshot], dict[str, JsonData]]] = None,
     ) -> SubscriptionSnapshot:
         """
         写入订阅字段并同步当前内存对象，保证后续事件和判断读取最终快照。
+
+        :param rebase: 可选合并函数，事务内基于锁定重读的最新订阅重新计算写入字段
         """
         if not update_data:
             return subscribe
+        # 仅在需要事务内合并时传入 rebase，保持既有调用方与替身的参数合同不变
+        extra: dict[str, Any] = {"rebase": rebase} if rebase is not None else {}
         with self.sync_subscription_mutation_scope() as mutation:
             change = mutation.update(
                 subscribe.id,
@@ -486,8 +491,41 @@ class SubscribeCompletionOwner(_SubscribeOwnerBase):
                 SubscriptionActor(name="chain", is_superuser=True),
                 existing=subscribe,
                 scene=scene,
+                **extra,
             )
         return change.snapshot if change else subscribe
+
+    def _SubscribeChain__download_facts_rebase(
+        self,
+        covered_episodes: set[int],
+        written_priorities: Mapping[str, int],
+        update_data: Mapping[str, Any],
+    ) -> Callable[[SubscriptionSnapshot], dict[str, JsonData]]:
+        """
+        构造下载事实的事务内合并函数：已下载集合取并集、单集优先级与整体优先级只升不降。
+
+        下载事实只会增加覆盖集数、提升优先级，因此在最新快照上合并本轮增量即可保留
+        其他执行线程在读取旧快照之后提交的进度，不会把它们覆盖回旧值。
+        """
+
+        def rebase(current: SubscriptionSnapshot) -> dict[str, JsonData]:
+            payload: dict[str, JsonData] = {}
+            if covered_episodes:
+                note = {int(episode) for episode in current.note or [] if str(episode).isdigit()}
+                payload["note"] = cast(JsonData, sorted(note | covered_episodes))
+                if current.type == MediaType.TV.value:
+                    priority = dict(self._SubscribeChain__get_episode_priority(current))
+                    for episode_key, value in written_priorities.items():
+                        if priority.get(episode_key) is None or value > priority[episode_key]:
+                            priority[episode_key] = value
+                    payload["episode_priority"] = cast(JsonData, priority)
+                payload["last_update"] = update_data.get("last_update")
+            new_priority = update_data.get("current_priority")
+            if isinstance(new_priority, int) and new_priority > (current.current_priority or 0):
+                payload["current_priority"] = new_priority
+            return payload
+
+        return rebase
 
     def _SubscribeChain__record_subscribe_download_facts(
         self,
@@ -581,7 +619,13 @@ class SubscribeCompletionOwner(_SubscribeOwnerBase):
             update_data["last_update"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         if update_data:
-            subscribe = self._SubscribeChain__apply_subscribe_update(subscribe, update_data)
+            subscribe = self._SubscribeChain__apply_subscribe_update(
+                subscribe,
+                update_data,
+                rebase=self._SubscribeChain__download_facts_rebase(
+                    covered_episodes, written_priorities, update_data,
+                ),
+            )
             logger.info(
                 f"{mediainfo.title_year} 订阅 {subscribe.id} 第 {subscribe.season} 季记录下载事实："
                 f"mode=best_version:{subscribe.best_version},full:{subscribe.best_version_full}，"

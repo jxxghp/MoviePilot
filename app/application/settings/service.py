@@ -684,7 +684,12 @@ class SystemSettingsService:
         )
         normalized_value = self._normalize_systemconfig_value(next_value)
         validated_value = validate_setting_value(spec, normalized_value)
-        return TypeAdapter(spec.value_annotation).dump_python(validated_value, mode="json", exclude_unset=True)
+        candidate = TypeAdapter(spec.value_annotation).dump_python(validated_value, mode="json", exclude_unset=True)
+        if spec.systemconfig_key == SystemConfigKey.Storages:
+            from app.application.storage import normalize_storage_configurations
+
+            return normalize_storage_configurations(candidate, previous=current_value)
+        return candidate
 
     async def update(
         self,

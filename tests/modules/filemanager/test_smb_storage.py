@@ -75,13 +75,15 @@ def test_save_retries_unchanged_config_until_connection_recovers(smb_storage, fa
         assert smb_storage.state["conf"] == conf
         assert smb_storage.storage._connected is connected
         calls = [call[0] for call in smb_storage.client.mock_calls]
-        assert calls[:3] == ["reset_connection_cache", "ClientConfig", "register_session"]
+        assert calls[:2] == ["ClientConfig", "register_session"]
+        smb_storage.client.ClientConfig.assert_called_once_with(require_secure_negotiate=False)
+        smb_storage.client.reset_connection_cache.assert_not_called()
         smb_storage.client.register_session.assert_called_once_with(
-            "smb.example", username="user", password="secret", port=445, encrypt=False, connection_timeout=60,
+            "smb.example", **smb_storage.storage._connection_options(),
         )
         if connected:
             smb_storage.storage._check_connection()
-            smb_storage.client.listdir.assert_called_once_with(r"\\smb.example\video")
+            smb_storage.client.listdir.assert_called_once_with(r"\\smb.example\video", **smb_storage.storage._connection_options())
         else:
             with pytest.raises(smb_module.SMBConnectionError, match="连接未建立"):
                 smb_storage.storage._check_connection()
@@ -102,7 +104,7 @@ def test_save_incomplete_config_clears_previous_connection(smb_storage, conf):
 
     assert smb_storage.storage._connected is False
     assert smb_storage.storage._server_path is None
-    smb_storage.client.reset_connection_cache.assert_called_once_with()
+    smb_storage.client.reset_connection_cache.assert_not_called()
     smb_storage.client.register_session.assert_not_called()
     with pytest.raises(smb_module.SMBConnectionError, match="连接未建立"):
         smb_storage.storage._check_connection()
@@ -147,7 +149,9 @@ def test_strict_query_replaces_stale_session_and_retries_once(connected_smb, mon
     assert item.path == "/movie.mkv"
     assert item.size == 1024
     assert stat.call_count == 2
-    state.client.delete_session.assert_called_once_with("smb.example", port=1445, timeout=5)
+    state.client.delete_session.assert_called_once_with(
+        "smb.example", port=1445, timeout=5, connection_cache=state.storage._connection_cache,
+    )
     state.client.register_session.assert_called_once()
     state.client.reset_connection_cache.assert_not_called()
     assert state.storage._connected is True
@@ -284,7 +288,7 @@ def test_old_request_error_cannot_invalidate_replacement_session(connected_smb, 
     """
     state = connected_smb
 
-    def query(_path):
+    def query(_path, **_connection):
         """
         在旧请求返回前模拟另一个调用已经替换会话。
         """
@@ -314,8 +318,10 @@ def test_sdk_cache_replaces_broken_transport_even_when_close_fails(connected_smb
     old_connection.disconnect.side_effect = SMBException(
         "Request requires 1 credits but only 0 credits are available"
     )
-    cache = {"smb.example:1445": old_connection}
-    monkeypatch.setattr(smb_pool, "_SMB_CONNECTIONS", cache)
+    cache = state.storage._connection_cache
+    cache["smb.example:1445"] = old_connection
+    global_cache = {}
+    monkeypatch.setattr(smb_pool, "_SMB_CONNECTIONS", global_cache)
     monkeypatch.setattr(smb_pool, "Connection", Mock(return_value=new_connection))
     monkeypatch.setattr(smbclient, "register_session", smb_pool.register_session)
     monkeypatch.setattr(smbclient, "delete_session", smb_pool.delete_session)
@@ -324,9 +330,11 @@ def test_sdk_cache_replaces_broken_transport_even_when_close_fails(connected_smb
         SimpleNamespace(total_size=4096, caller_available_size=1024),
     ]))
 
-    assert smb_pool.register_session("smb.example", port=1445) is old_session
+    assert smb_pool.register_session("smb.example", port=1445, connection_cache=cache) is old_session
     assert state.storage.usage().available == 1024
     assert cache["smb.example:1445"] is new_connection
+    assert global_cache == {}
+    assert state.storage._retired_connections[id(old_connection)] is old_connection
     old_connection.disconnect.assert_called_once_with(close=True, timeout=5)
     new_connection.connect.assert_called_once_with(timeout=60)
     state.client.reset_connection_cache.assert_not_called()
@@ -376,6 +384,7 @@ def test_same_smb_storage_transfers_on_server(server_transfer, mode, command):
     getattr(state.client, command).assert_called_once_with(
         r"\\10.10.10.11\data\downloads\Movie\movie.mkv",
         r"\\10.10.10.11\data\media\Movie\renamed.mkv",
+        **state.storage._connection_options(),
     )
     state.storage.download.assert_not_called()
     state.storage.upload.assert_not_called()
@@ -397,7 +406,7 @@ def test_safe_overwrite_preserves_old_smb_file_until_new_version_is_complete(
     files = {normalize(source.path): b"new", normalize(target): b"old"}
     modified_times = {normalize(source.path): 200, normalize(target): 100}
 
-    def stat_file(path):
+    def stat_file(path, **_connection):
         """
         按 SMB SDK 契约提供真实长度和修改时间，缺失路径抛 ENOENT。
         """
@@ -405,7 +414,7 @@ def test_safe_overwrite_preserves_old_smb_file_until_new_version_is_complete(
             raise FileNotFoundError(errno.ENOENT, "missing")
         return SimpleNamespace(st_size=len(files[path]), st_mtime=modified_times[path])
 
-    def materialize(src, dst):
+    def materialize(src, dst, **_connection):
         """
         在写入新版本时旧版本必须仍完整存在，失败也只留下暂存片段。
         """
@@ -416,7 +425,7 @@ def test_safe_overwrite_preserves_old_smb_file_until_new_version_is_complete(
         if fails:
             raise OSError(errno.ENOSPC, "server full")
 
-    def rename(src, dst):
+    def rename(src, dst, **_connection):
         """
         模拟 SMB rename 拒绝任何已存在的目的路径。
         """
@@ -424,7 +433,7 @@ def test_safe_overwrite_preserves_old_smb_file_until_new_version_is_complete(
         files[dst] = files.pop(src)
         modified_times[dst] = modified_times.pop(src)
 
-    def remove(path):
+    def remove(path, **_connection):
         """
         只在最终新版本可见后允许清理旧备份或移动源文件。
         """
@@ -437,7 +446,7 @@ def test_safe_overwrite_preserves_old_smb_file_until_new_version_is_complete(
     monkeypatch.setattr(storage, "delete", smb_module.SMB.delete.__get__(storage))
     monkeypatch.setattr(smbclient, "stat", stat_file)
     monkeypatch.setattr(smbclient.path, "isdir", Mock(return_value=False))
-    monkeypatch.setattr(smbclient.path, "exists", Mock(side_effect=lambda path: path in files))
+    monkeypatch.setattr(smbclient.path, "exists", Mock(side_effect=lambda path, **_connection: path in files))
     monkeypatch.setattr(smbclient, "remove", remove)
     monkeypatch.setattr(smbclient, "copyfile", materialize)
     monkeypatch.setattr(smbclient, "link", materialize)
@@ -634,6 +643,7 @@ def test_cross_share_transfer_uses_copychunk_then_optional_delete(multi_share, m
     assert getattr(state.storage, mode)(state.source, Path("/video/Movie"), "renamed.mkv") is True
     state.client.copyfile.assert_called_once_with(
         r"\\10.10.10.11\downloads\Movie\movie.mkv", r"\\10.10.10.11\video\Movie\renamed.mkv",
+        **state.storage._connection_options(),
     )
     assert [call[0] for call in state.client.mock_calls] == (["copyfile", "remove"] if mode == "move" else ["copyfile"])
     state.storage.download.assert_not_called()
@@ -692,7 +702,7 @@ def test_storage_usage_reports_first_share_without_double_counting(multi_share, 
 
     assert result.total == 4096
     assert result.available == 1024
-    stat_volume.assert_called_once_with(f"\\\\10.10.10.11\\{share}")
+    stat_volume.assert_called_once_with(f"\\\\10.10.10.11\\{share}", **multi_share.storage._connection_options())
 
 
 def test_multi_share_usage_query_failure_remains_unavailable(multi_share, monkeypatch):
@@ -702,7 +712,7 @@ def test_multi_share_usage_query_failure_remains_unavailable(multi_share, monkey
     stat_volume = Mock(side_effect=PermissionError("denied"))
     monkeypatch.setattr(smbclient, "stat_volume", stat_volume)
     assert multi_share.storage.usage() is None
-    stat_volume.assert_called_once_with(r"\\10.10.10.11\video")
+    stat_volume.assert_called_once_with(r"\\10.10.10.11\video", **multi_share.storage._connection_options())
 
 
 @pytest.fixture
@@ -738,21 +748,21 @@ def snapshot_server(smb_storage, monkeypatch):
             raise FileNotFoundError(errno.ENOENT, "missing")
         return key, tree[key]
 
-    def list_directory(path):
+    def list_directory(path, **_connection):
         """
         列出测试树中的直接子项，不递归展开后代。
         """
         key, _node = read_node("list", path)
         return [Path(item).name for item in tree if Path(item).parent.as_posix() == key]
 
-    def stat_item(path):
+    def stat_item(path, **_connection):
         """
         将节点大小和修改时间投影为 SDK 元数据。
         """
         _key, node = read_node("stat", path)
         return SimpleNamespace(st_mtime=node["mtime"], st_size=node.get("size", 0))
 
-    def is_directory(path):
+    def is_directory(path, **_connection):
         """
         返回节点类型，保留独立类型查询的故障注入。
         """
@@ -762,7 +772,7 @@ def snapshot_server(smb_storage, monkeypatch):
     smb_storage.client.listdir.side_effect = list_directory
     monkeypatch.setattr(smbclient, "stat", Mock(side_effect=stat_item))
     monkeypatch.setattr(smbclient.path, "isdir", Mock(side_effect=is_directory))
-    monkeypatch.setattr(smbclient.path, "exists", Mock(side_effect=lambda path: relative(path) in tree))
+    monkeypatch.setattr(smbclient.path, "exists", Mock(side_effect=lambda path, **_connection: relative(path) in tree))
     return SimpleNamespace(
         storage=storage, module=smb_storage.module, client=smb_storage.client,
         tree=tree, fault=fault, root=Path("/downloads"),
@@ -918,6 +928,9 @@ def test_open_file_stream_uses_shared_read_access_for_concurrent_range_requests(
     open_calls: list[dict[str, object]] = []
 
     def fake_open_file(path: str, **kwargs: object) -> SimpleNamespace:
+        """
+        记录两次流请求的 SMB 共享访问参数，并返回独立可关闭句柄。
+        """
         open_calls.append({"path": path, **kwargs})
         return SimpleNamespace(close=Mock())
 

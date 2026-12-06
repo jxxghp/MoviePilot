@@ -9,7 +9,7 @@ from collections.abc import Callable
 from typing import Any, Optional, Union
 from urllib.parse import urlsplit
 
-from app.adapters.external.server import MoviePilotServerHelper
+from app.adapters.external.server import MoviePilotServerHelper, RelayFieldRejectedError
 from app.application.configuration import get_configured_system_config
 from app.modules import _MessageBase, _ModuleBase
 from app.runtime.log import logger
@@ -245,6 +245,29 @@ class AppPushModule(_ModuleBase, _MessageBase[object]):
                 continue
         return None
 
+    @staticmethod
+    def _notification_icon(message: Message) -> Optional[str]:
+        """
+        只交接客户端可自行解析的来源图标引用；格式不合法时忽略，不影响正文投递。
+
+        :param message: 由站点通知或插件通知声明来源图标的消息
+        :return: 无凭据的 HTTP(S) 地址、``site:<站点ID>`` 或 ``plugin:<图标文件名>``，无可用图标时返回 None
+        """
+        value = message.icon
+        if not value or len(value) > 2048:
+            return None
+        if re.fullmatch(r"site:[1-9][0-9]{0,9}|plugin:[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", value):
+            return value
+        if "\\" in value or any(ord(char) <= 32 or ord(char) == 127 for char in value):
+            return None
+        try:
+            parsed = urlsplit(value)
+            if parsed.scheme in {"http", "https"} and parsed.hostname and parsed.username is None and parsed.password is None:
+                return value
+        except ValueError:
+            return None
+        return None
+
     def post_message(self, message: Message, **kwargs: object) -> None:
         """
         仅向路由确定的不可变账号身份投递；缺少绑定绝不退回全设备广播。
@@ -254,13 +277,23 @@ class AppPushModule(_ModuleBase, _MessageBase[object]):
             # 外部下载或媒体链接留在消息列表中，系统通知点击始终交给本实例。
             route = link if link.startswith("/") and not link.startswith("//") and "\\" not in link else "/?shotcut=message"
             image = self._notification_image(message)
+            icon = self._notification_icon(message)
             for owner in self._notification_owners(message):
                 try:
-                    result = self._request(conf, "POST", "messages", {
+                    payload = {
                         "owner": owner, "title": (message.title or "MoviePilot")[:256],
                         "body": message.text or "", "route": route,
                         **({"image": image} if image else {}),
-                    })
+                        **({"icon": icon} if icon else {}),
+                    }
+                    try:
+                        result = self._request(conf, "POST", "messages", payload)
+                    except RelayFieldRejectedError:
+                        # 尚未升级的 Server 不接受来源图标字段；去掉可选图标重发，正文不因此丢失。
+                        if "icon" not in payload:
+                            raise
+                        payload.pop("icon")
+                        result = self._request(conf, "POST", "messages", payload)
                     if result.get("failed"):
                         logger.warning(f"AppPush 有 {len(result['failed'])} 个设备投递失败，请检查 Server 配置")
                 except ValueError as error:

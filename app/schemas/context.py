@@ -39,6 +39,7 @@ class MetaInfo(OptionalMediaIdentityMixin, BaseModel):
     season_episode: Optional[str] = Field(default=None, description="季集信息的展示文本")
     episode_list: Optional[List[int]] = Field(default_factory=list, description="集列表")
     part: Optional[str] = Field(default=None, description="分段媒体的分段标识")
+    content_variant: Optional[str] = Field(default=None, description="独立内容变体标识（如 Plus、Preview、Pure、Extra），正片为空")
     resource_type: Optional[str] = Field(default=None, description="识别的资源类型")
     resource_effect: Optional[str] = Field(default=None, description="识别的效果")
     resource_pix: Optional[str] = Field(default=None, description="识别的分辨率")

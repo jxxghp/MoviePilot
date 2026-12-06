@@ -23,6 +23,17 @@ class McpJsonSchema(RootModel[dict[str, JsonData]]):
     """
 
 
+class McpToolAnnotations(BaseModel):
+    """
+    MCP 工具行为提示注解，供客户端区分只读、破坏性、幂等与外部交互操作。
+    """
+
+    readOnlyHint: bool = Field(default=False, description="工具是否不会修改环境或业务状态")
+    destructiveHint: bool = Field(default=True, description="工具在非只读模式下是否可能产生破坏性变更")
+    idempotentHint: bool = Field(default=False, description="重复以相同参数调用是否不会带来额外副作用")
+    openWorldHint: bool = Field(default=True, description="工具是否可能与外部实体或网络服务交互")
+
+
 class McpToolInfo(BaseModel):
     """
     MCP REST 工具摘要。
@@ -31,6 +42,10 @@ class McpToolInfo(BaseModel):
     name: str = Field(description="工具名称")
     description: str = Field(default="", description="工具说明")
     inputSchema: McpJsonSchema = Field(description="工具参数 JSON Schema")
+    annotations: Optional[McpToolAnnotations] = Field(
+        default=None,
+        description="MCP 工具行为提示注解；未声明时为空",
+    )
 
 
 class ToolCallData(BaseModel):

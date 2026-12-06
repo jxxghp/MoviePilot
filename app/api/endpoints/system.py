@@ -121,13 +121,15 @@ _PUBLIC_SETTINGS_KEYS = {"PLUGIN_MARKET"}
 
 def _project_public_storages(value: Any) -> list[dict[str, Any]]:
     """
-    存储配置只公开名称和类型，与 /storage/options 一致，config 中的连接配置不返回。
+    存储配置只公开实例身份、名称和类型，与 /storage/options 一致，不返回连接配置。
     """
     if not isinstance(value, list):
         return []
+    from app.application.storage import normalize_storage_configurations
+
     return [
-        {"name": item.get("name") or item["type"], "type": item["type"]}
-        for item in value
+        {"id": item["id"], "name": item.get("name") or item["type"], "type": item["type"]}
+        for item in normalize_storage_configurations(value) or []
         if isinstance(item, dict) and item.get("type")
     ]
 
@@ -504,6 +506,7 @@ async def get_user_global_setting(
             "LLM_SUPPORT_AUDIO_OUTPUT",
             "RECOGNIZE_SOURCE",
             "SEARCH_SOURCE",
+            "APP_RESOURCE_SEARCH_ENABLE",
             "TMDB_LOCALE",
             "MUSIC_CUE_ENABLE",
             "AI_RECOMMEND_ENABLED",

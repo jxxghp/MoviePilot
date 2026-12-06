@@ -2,6 +2,7 @@
 订阅入库事实同步。
 """
 
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set
 
@@ -9,6 +10,7 @@ from app.application.subscription.contract import SubscriptionIdentity, Subscrip
 from app.chain.subscribe.contract import _SubscribeOwnerBase
 from app.domain.context import MediaInfo
 from app.domain.meta.metabase import MetaBase
+from app.domain.meta.variant import normalize_content_variant_key
 from app.runtime.events import Event
 from app.runtime.log import logger
 from app.schemas.media import resolve_media_identity
@@ -59,6 +61,8 @@ class SubscribeLibraryOwner(_SubscribeOwnerBase):
                 media_id=media_id,
                 season=meta.begin_season,
                 episodes=episodes,
+                content_variant=meta.content_variant,
+                source_title=meta.org_string or meta.title or "",
             )
         except Exception as error:
             logger.warning(f"整理入库后同步订阅入库状态失败：{mediainfo.title_year}，{error}")
@@ -94,6 +98,37 @@ class SubscribeLibraryOwner(_SubscribeOwnerBase):
         self._SubscribeChain__apply_subscribe_update(subscribe, update_data, scene="transfer")
         logger.info(f"电影订阅 {subscribe.name} 入库事实已同步：[1]")
 
+    @staticmethod
+    def _subscription_matches_content_variant(
+        subscribe: SubscriptionSnapshot,
+        *,
+        content_variant: Optional[str],
+        source_title: str = "",
+    ) -> bool:
+        """
+        判断带内容变体的交付是否归属当前订阅，避免衍生单期占用正片订阅的集号。
+
+        正片交付（``content_variant`` 为空）始终允许同步；衍生交付仅当订阅的 ``include``
+        规则显式命中该变体或原文件名时才计入订阅入库集号。
+
+        :param subscribe: 目标订阅快照
+        :param content_variant: 入库文件的内容变体标识
+        :param source_title: 入库源标题或文件名
+        :return: 本次交付是否应写入该订阅的入库集号
+        """
+        normalized_variant = normalize_content_variant_key(content_variant)
+        if not normalized_variant:
+            return True
+        include_rule = (subscribe.include or "").strip()
+        if not include_rule:
+            return False
+        probes = (f".{content_variant}.", str(content_variant), source_title)
+        try:
+            pattern = re.compile(include_rule, re.IGNORECASE)
+        except re.error:
+            return normalized_variant in include_rule.casefold()
+        return any(probe and pattern.search(probe) for probe in probes)
+
     def _apply_library_progress(
         self,
         *,
@@ -101,6 +136,8 @@ class SubscribeLibraryOwner(_SubscribeOwnerBase):
         media_id: str,
         season: Optional[int],
         episodes: List[int],
+        content_variant: Optional[str] = None,
+        source_title: str = "",
     ) -> None:
         """
         按媒体身份定位订阅，并把本次交付的集号补写为入库事实。
@@ -109,6 +146,8 @@ class SubscribeLibraryOwner(_SubscribeOwnerBase):
         :param media_id: 整理媒体的来源原生标识
         :param season: 本次交付的季号；为空表示不限定季
         :param episodes: 本次交付的集号
+        :param content_variant: 本次交付的内容变体标识；正片为空
+        :param source_title: 本次交付的源标题或文件名
         """
         target_season = season if season is not None else 1
         subscribe = self.subscription_repository.get_by(
@@ -132,6 +171,15 @@ class SubscribeLibraryOwner(_SubscribeOwnerBase):
             return
         if subscribe.season is not None and season is not None and subscribe.season != season:
             # 身份相同但季号不同的订阅不共享入库事实，避免把别季剧集写进本订阅。
+            return
+        if not self._subscription_matches_content_variant(
+            subscribe,
+            content_variant=content_variant,
+            source_title=source_title,
+        ):
+            logger.info(
+                f"跳过将内容变体（{content_variant}）交付集号 {episodes} 同步至正片订阅 {subscribe.name}"
+            )
             return
         update_data = self._build_library_progress_fields(subscribe=subscribe, episodes=episodes)
         if not update_data:
