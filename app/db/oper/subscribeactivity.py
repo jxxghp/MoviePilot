@@ -130,17 +130,32 @@ class SubscribeActivityOper:
         """
         有界扫描无归属活动，并在 DELETE 中重新校验两张归属表。
 
+        先通过 ``ix_subscribeactivity_key_event`` 仅索引扫描定位少量孤儿归属键，再按
+        ``ix_subscribeactivity_key_time`` 取有界主键批次，避免全表回表与嵌套循环反连接。
+
         :param session: 当前调用方持有的同步会话
-        :param limit: 本批最多选取并删除的活动行数；不限制查询扫描工作量
+        :param limit: 本批最多选取并删除的活动行数
         :return: 实际删除的活动行数
         """
         if limit <= 0:
             return 0
         session.flush()
+        orphan_keys = session.scalars(
+            select(SubscribeActivity.activity_key)
+            .distinct()
+            .where(*_activity_orphan_conditions())
+            .limit(limit)
+        ).all()
+        if not orphan_keys:
+            return 0
         ids = session.scalars(
             select(SubscribeActivity.id)
-            .where(*_activity_orphan_conditions())
-            .order_by(SubscribeActivity.id)
+            .where(SubscribeActivity.activity_key.in_(orphan_keys))
+            .order_by(
+                SubscribeActivity.activity_key.asc(),
+                SubscribeActivity.started_at.asc(),
+                SubscribeActivity.id.asc(),
+            )
             .limit(limit)
         ).all()
         if not ids:

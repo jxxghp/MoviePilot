@@ -205,9 +205,9 @@ class InteractionMatch(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     name: str = Field(default="", max_length=80, description="规则显示名称，旧规则可为空")
-    kind: RuleKind
-    target: ChannelText | None = None
-    enabled: bool = True
+    kind: RuleKind = Field(description="匹配已认证发言人、群组或私聊的条件类型")
+    target: ChannelText | None = Field(default=None, description="用户或群组的精确平台 ID；私聊条件必须为空")
+    enabled: bool = Field(default=True, description="是否参与当前连接的规则匹配")
 
     @model_validator(mode="after")
     def validate_target(self) -> "InteractionMatch":
@@ -224,7 +224,7 @@ class AdmissionRule(InteractionMatch):
     匹配后授予当前事件的业务权限。
     """
 
-    scopes: tuple[InteractionScope, ...] = Field(min_length=1, max_length=4)
+    scopes: tuple[InteractionScope, ...] = Field(min_length=1, max_length=4, description="命中此规则时授予当前事件的业务权限")
 
 
 class InteractionPolicy(BaseModel):
@@ -241,11 +241,11 @@ class InteractionPolicy(BaseModel):
     admission: AdmissionMode = Field(
         default="manual", description="机器人接入策略",
     )
-    admission_rules: tuple[AdmissionRule, ...] = Field(default=(), max_length=100)
+    admission_rules: tuple[AdmissionRule, ...] = Field(default=(), max_length=100, description="当前连接的首次使用准入规则")
     auto_download: AutoDownloadMode = Field(
         default="off", description="普通搜索命中后是否自动择优，仍须拥有下载权限",
     )
-    auto_download_rules: tuple[InteractionMatch, ...] = Field(default=(), max_length=100)
+    auto_download_rules: tuple[InteractionMatch, ...] = Field(default=(), max_length=100, description="自动下载为指定模式时使用的匹配规则")
     revision: ChannelRevision = Field(description="该策略的条件写入版本")
 
 
@@ -270,7 +270,7 @@ class ChannelSettings(BaseModel):
     notifications: dict[str, NotificationRoute] = Field(default_factory=dict, description="按连接 ID 存储的通知路由")
     interactions: dict[str, InteractionPolicy] = Field(default_factory=dict, description="按连接 ID 存储的交互策略")
 
-    orders: dict[Literal["notification", "interaction"], tuple[ChannelText, ...]] = Field(default_factory=dict)
+    orders: dict[Literal["notification", "interaction"], tuple[ChannelText, ...]] = Field(default_factory=dict, description="通知与交互页面各自保存的连接卡片顺序")
 
 
 
@@ -307,8 +307,8 @@ class ChannelCardOrder(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    expected_order: tuple[ChannelText, ...]
-    order: tuple[ChannelText, ...]
+    expected_order: tuple[ChannelText, ...] = Field(description="读取时的完整顺序，用于拒绝并发覆盖")
+    order: tuple[ChannelText, ...] = Field(description="本次保存的完整连接顺序")
 
 
 class ChannelConnectionForm(BaseModel):
@@ -318,9 +318,9 @@ class ChannelConnectionForm(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    revision: ChannelRevision
-    values: dict[str, JsonData]
-    editable_fields: tuple[str, ...]
+    revision: ChannelRevision = Field(description="读取表单时的连接版本")
+    values: dict[str, JsonData] = Field(description="可回显的表单字段，机密值保持脱敏")
+    editable_fields: tuple[str, ...] = Field(description="当前连接允许修改的平台配置字段")
 
 
 class ChannelConnectionEdit(BaseModel):
@@ -332,7 +332,7 @@ class ChannelConnectionEdit(BaseModel):
 
     name: ChannelText = Field(description="连接的显示名称")
     enabled: bool = Field(description="连接总开关")
-    provider_config: dict[str, JsonData] | None = Field(default=None, repr=False)
+    provider_config: dict[str, JsonData] | None = Field(default=None, description="平台专属配置；省略时保留已保存字段与凭据", repr=False)
     inbound_token: SecretStr | None = Field(
         default=None, min_length=32, max_length=256, description="连接的专用入站令牌；本编辑接口统一要求 32 至 256 字符，平台可施加更严格约束", repr=False,
     )
@@ -397,9 +397,9 @@ class InteractionPolicyEdit(BaseModel):
     enabled: bool = Field(description="机器人交互开关")
     platform_options: dict[str, JsonData] | None = Field(default=None, description="由所属模块校验的平台交互选项")
     admission: AdmissionMode | None = Field(default=None, description="省略时保留当前接入方式")
-    admission_rules: tuple[AdmissionRule, ...] | None = Field(default=None, max_length=100)
+    admission_rules: tuple[AdmissionRule, ...] | None = Field(default=None, max_length=100, description="完整准入规则；省略时保留当前规则")
     auto_download: AutoDownloadMode | None = Field(default=None, description="省略时保留当前值")
-    auto_download_rules: tuple[InteractionMatch, ...] | None = Field(default=None, max_length=100)
+    auto_download_rules: tuple[InteractionMatch, ...] | None = Field(default=None, max_length=100, description="完整自动下载匹配规则；省略时保留当前规则")
     expected_revision: ChannelRevision = Field(description="读取时得到的策略版本")
 
 

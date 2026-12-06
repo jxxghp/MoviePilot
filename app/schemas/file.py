@@ -9,19 +9,21 @@ from typing import Optional
 from pydantic import BaseModel, Field
 from pydantic import field_serializer as _field_serializer
 
-from app.schemas.types import StorageSchema
+# 保留历史模块导入 ABI；URI 解析不再受内置提供方枚举限制。
+from app.schemas.types import StorageSchema as StorageSchema
 
 # Windows 盘符绝对路径，如 Z:/Downloads 或 Z:\Downloads
 WINDOWS_DRIVE_PATTERN = re.compile(r"^[A-Za-z]:[\\/]")
+_STORAGE_PREFIX_PATTERN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*):(.*)$", re.DOTALL)
 
 
 class FileURI(BaseModel):
     """
-    带存储类型的文件 URI。
+    带稳定存储引用的文件 URI，兼容旧提供方类型前缀。
     """
 
     path: Optional[str] = Field(default="/", description="文件路径")
-    storage: Optional[str] = Field(default="local", description="存储类型，默认 local 表示本地存储")
+    storage: Optional[str] = Field(default="local", description="存储实例 ID 或旧类型别名，默认 local 表示本地存储")
 
     @property
     def uri(self) -> str:
@@ -31,20 +33,30 @@ class FileURI(BaseModel):
         return (self.path or "/") if self.storage == "local" else f"{self.storage}:{self.path}"
 
     @classmethod
+    def split_uri(cls, uri: str, default_storage: str = "local") -> tuple[str, str]:
+        """
+        拆分安全存储前缀并保留原始路径，供权限边界在规范化前检查路径。
+
+        单个英文字母保留给 Windows 盘符，包含 drive-relative 写法；不读取配置或推断账号。
+
+        :param uri: 路径或实例、插件类型前缀的 URI
+        :param default_storage: 没有前缀时使用的引用
+        :return: 存储引用和未规范化的原始路径
+        """
+        match = _STORAGE_PREFIX_PATTERN.match(uri)
+        if match and not (len(match[1]) == 1 and match[1].isascii() and match[1].isalpha()):
+            return match[1], match[2]
+        return default_storage, uri
+
+    @classmethod
     def from_uri(cls, uri: str) -> "FileURI":
         """
-        解析文件 URI 为存储类型和路径。
+        解析文件 URI 为存储引用和路径，不把实例 ID 或插件类型当成本地路径。
 
         :param uri: 文件 URI，如 /media/movie、u115:/media/movie 或 Windows 盘符路径 Z:/media
         :return: FileURI 对象
         """
-        storage, path = "local", uri
-        for s in StorageSchema:
-            protocol = f"{s.value}:"
-            if uri.startswith(protocol):
-                path = uri[len(protocol):]
-                storage = s.value
-                break
+        storage, path = cls.split_uri(uri)
         # Windows 盘符路径本身就是绝对路径，补上根斜杠会得到 /Z:/xxx 这样的非法路径
         if not path.startswith("/") and not WINDOWS_DRIVE_PATTERN.match(path):
             path = "/" + path

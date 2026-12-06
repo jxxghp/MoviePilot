@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.schemas.file import FileURI
+
 
 def _load_downloader_base():
     """
@@ -31,6 +33,8 @@ def _load_downloader_base():
     schemas_module = types.ModuleType("app.schemas")
     schemas_module.__path__ = []
     schema_message_module = types.ModuleType("app.schemas.message")
+    schema_file_module = types.ModuleType("app.schemas.file")
+    schema_file_module.FileURI = FileURI
     schema_system_module = types.ModuleType("app.schemas.system")
     schema_types_module = types.ModuleType("app.schemas.types")
     utils_module = types.ModuleType("app.utils")
@@ -130,6 +134,7 @@ def _load_downloader_base():
     runtime_module.reload = mixins_module
     runtime_extensions_module.service_config = service_module
     schemas_module.message = schema_message_module
+    schemas_module.file = schema_file_module
     schemas_module.system = schema_system_module
     schemas_module.types = schema_types_module
     utils_module.mixins = mixins_module
@@ -143,6 +148,7 @@ def _load_downloader_base():
         "app.runtime.log": log_module,
         "app.schemas": schemas_module,
         "app.schemas.message": schema_message_module,
+        "app.schemas.file": schema_file_module,
         "app.schemas.system": schema_system_module,
         "app.schemas.types": schema_types_module,
         "app.utils": utils_module,
@@ -611,18 +617,57 @@ def test_normalize_path_strips_storage_prefix_after_mapping():
     assert result == "/downloads/movie"
 
 
-def test_smb_mapping_round_trip_preserves_storage_identity():
+@pytest.mark.parametrize("reference", ["smb", "storage-account-a", "custom-drive"])
+def test_storage_mapping_round_trip_preserves_storage_identity(reference):
     """
-    SMB 共享路径下发为下载器原生路径，返回时必须恢复存储身份。
+    类型、实例和插件 URI 下发为下载器原生路径，返回时必须恢复原始存储身份。
     """
-    downloader = _build_base([("smb:/incoming", "/downloads")])
+    downloader = _build_base([(f"{reference}:/incoming", "/downloads")])
 
-    outbound = downloader.normalize_path(Path("smb:/incoming/Movie/movie.mkv"), "qb")
+    outbound = downloader.normalize_path(Path(f"{reference}:/incoming/Movie/movie.mkv"), "qb")
     inbound = downloader.normalize_return_path(Path(outbound), "qb")
 
     assert outbound == "/downloads/Movie/movie.mkv"
-    assert inbound == "smb:/incoming/Movie/movie.mkv"
+    assert inbound == f"{reference}:/incoming/Movie/movie.mkv"
     assert downloader.normalize_return_path(Path("/downloads2/movie.mkv"), "qb") == "/downloads2/movie.mkv"
+
+
+@pytest.mark.parametrize("reference", ["smb", "storage-account-a", "custom-drive"])
+def test_unmapped_storage_uri_strips_only_reference(reference):
+    """
+    无需路径映射时同样去掉实例前缀，不能把协议部分发送给下载器。
+    """
+    downloader = _build_base([])
+    assert downloader.normalize_path(Path(f"{reference}:/incoming/Movie.mkv"), "qb") == "/incoming/Movie.mkv"
+
+
+@pytest.mark.parametrize("value", ["C:/Downloads/Movie.mkv", "Z:/Movies"])
+def test_downloader_keeps_windows_drive_prefix(value):
+    """
+    下载器原生 Windows 盘符不能被通用存储 URI 拆分剥除。
+    """
+    assert _build_base([]).normalize_path(Path(value), "qb") == value
+
+
+@pytest.mark.parametrize("reference", ["local", "storage-account-a"])
+@pytest.mark.parametrize("download_root", ["F:/downloads/qb", "F:\\downloads\\qb\\"])
+def test_windows_downloader_mapping_round_trip(reference, download_root):
+    """
+    NAS 上向 Windows 下载器下发路径并反向还原时，兼容两种分隔符、大小写和完整路径段。
+    """
+    storage_root = "/incoming" if reference == "local" else f"{reference}:/incoming"
+    downloader = _build_base([(storage_root, download_root)])
+    assert downloader.normalize_path(Path(f"{storage_root}/Show/episode.mkv"), "qb") == (
+        "F:/downloads/qb/Show/episode.mkv"
+    )
+    for path in ("f:/Downloads/QB/Show/episode.mkv", r"F:\downloads\qb\Show\episode.mkv"):
+        assert downloader.normalize_return_path(Path(path), "qb") == f"{storage_root}/Show/episode.mkv"
+    assert downloader.normalize_return_path(Path("F:/downloads/qb2/movie.mkv"), "qb") == (
+        "F:/downloads/qb2/movie.mkv"
+    )
+    assert downloader.normalize_path(Path(f"{storage_root}/G:/movie.mkv"), "qb") == (
+        "F:/downloads/qb/G:/movie.mkv"
+    )
 
 
 def test_return_path_keeps_local_mapping_compatible():

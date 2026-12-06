@@ -559,6 +559,7 @@ def test_torrents_only_notifies_once_for_repeated_failure(recovery, monkeypatch)
     assert chain.rss("rss.example") == []
     assert chain.rss("rss.example") == []
     chain.post_message.assert_called_once()
+    assert chain.post_message.call_args.args[0].icon == "site:9001"
     storage.helper.get_rss_link.assert_called_once()
 
 

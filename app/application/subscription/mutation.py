@@ -188,9 +188,13 @@ class SyncSubscriptionMutationService:
         actor: SubscriptionActor,
         existing: SubscriptionSnapshot | None = None,
         scene: str = "update",
+        rebase: Callable[[SubscriptionSnapshot], dict[str, JsonData]] | None = None,
     ) -> SubscriptionMutation | None:
         """
         同步更新订阅，并在同一事务暂存可恢复的修改事件。
+
+        :param rebase: 可选合并函数；提供时在事务内锁定并重读订阅当前行，用最新快照重新计算
+            写入字段，避免基于旧快照的读改写覆盖其他执行线程已提交的进度
         """
         subscribe = existing or self.get_accessible(subscribe_id, actor)
         if subscribe and not SubscriptionMutationService.can_access(subscribe, actor):
@@ -199,6 +203,15 @@ class SyncSubscriptionMutationService:
             return None
         old = subscribe.to_dict()
         try:
+            if rebase is not None:
+                current = self._repository.get_for_update(subscribe_id)
+                if current is None:
+                    self._unit_of_work.rollback()
+                    return None
+                subscribe, old, payload = current, current.to_dict(), rebase(current)
+                if not payload:
+                    self._unit_of_work.rollback()
+                    return None
             updated = self._repository.stage_update(
                 subscribe_id,
                 _normalized_subscription_patch(subscribe, payload),

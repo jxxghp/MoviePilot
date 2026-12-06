@@ -14,6 +14,7 @@ from app.domain.meta.metabase import MetaBase, refine_subtitle_period_episode
 from app.domain.meta.releasegroup import ReleaseGroupsMatcher
 from app.domain.meta.runtime import get_media_extensions
 from app.domain.meta.streamingplatform import StreamingPlatforms
+from app.domain.meta.variant import ContentVariantMatcher
 from app.domain.tokens import Tokens
 from app.foundation import text as text_tools
 from app.schemas.types import MediaType
@@ -284,6 +285,7 @@ class MetaVideo(MetaBase):
                     self.cn_name = cn_name
         self.resource_team = ReleaseGroupsMatcher().match(title=original_title) or None
         self.customization = CustomizationMatcher().match(title=original_title) or None
+        self.content_variant = ContentVariantMatcher().match(title=original_title) or None
         if not self.video_bit:
             self.video_bit = self.extract_video_bit(self.video_encode)
 

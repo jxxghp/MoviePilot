@@ -5,12 +5,14 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
+from app.application.history import TransferHistoryMutationCommand
 from app.application.transfer.execution import (
     TransferExecutionConflictError,
     TransferExecutionState,
@@ -30,13 +32,18 @@ from app.chain.media import MediaChain
 from app.chain.media.cache import AlbumDirectoryCache
 from app.chain.transfer.execution import _DurableTransferStepRunner
 from app.chain.transfer.music import defer_music_recognition, refresh_music_retry_context
+from app.db.adapters.chain import TransactionalChainDurableEventWriter
+from app.db.adapters.history.transfer import SessionTransferHistoryRepository
 from app.db.adapters.transfer.admission import TransactionalTransferAdmissionRepository
 from app.db.adapters.transfer.execution import TransactionalTransferExecutionRepository
+from app.db.models.outbox import OutboxMessage
 from app.db.models.transferexecutionstep import TransferExecutionStep
 from app.db.models.transferhistory import TransferHistory
 from app.db.models.transferpending import TransferPending
 from app.db.models.transfersettlementreceipt import TransferSettlementReceipt
+from app.db.uow import SqlAlchemyUnitOfWork
 from app.domain.context import MusicInfo
+from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
 from app.modules.filemanager.storages.local import LocalStorage
 from app.modules.filemanager.transhandler import TransHandler
@@ -180,6 +187,98 @@ def test_missing_source_can_abandon_only_unplanned_backoff(store, tmp_path):
     assert admissions.abandon_unstarted(task_id=next_claim.task_id, lease_token=next_claim.lease_token) == 1
     with factory() as session:
         assert session.execute(select(TransferPending)).scalars().all() == []
+
+
+def test_unrecognized_audio_replay_settles_failure_once(store, tmp_path, monkeypatch):
+    """
+    用真实准入、拒绝步骤和结算事务验证未识别音频进入失败终态，多次回放不重复入队。
+    """
+    admissions, executions, factory, _clock = store
+    with factory() as session:
+        OutboxMessage.__table__.create(session.get_bind())
+    path = tmp_path / "unidentified.flac"
+    path.write_bytes(b"audio without metadata")
+    owner = make_transfer_chain()
+    bind_empty_history_repositories(owner)
+    owner._transfer_admissions = admissions
+    owner._transfer_executions = executions
+    owner.runtime_config = SimpleNamespace(transfer_threads=1)
+    owner.durable_event_writer = TransactionalChainDurableEventWriter(factory)
+    monkeypatch.delattr(owner, "_TransferChain__build_durable_step_runner")
+    monkeypatch.setattr(owner, "_recognize_task_meta", Mock(return_value=None))
+    monkeypatch.setattr(owner, "_publish_transfer_result", Mock())
+    monkeypatch.setattr(owner, "queue_failed_transfer_notification", Mock())
+    monkeypatch.setattr(owner, "_schedule_automatic_ai_takeover", Mock())
+    queue = Mock(return_value=True)
+    monkeypatch.setattr(owner, "put_to_queue", queue)
+    original = TransferTask(fileitem=LocalStorage().get_item(path), meta=MetaBase(title="unidentified"),
+                            mtype=MediaType.MUSIC, transfer_type="copy")
+    planning = owner._TransferChain__build_planning_input(original)
+    admitted = admissions.admit(storage="local", src_path=str(path), planning_input=planning)
+
+    owner._TransferChain__replay_pending()
+    task = queue.call_args.args[0]
+    assert task.admission_task_id == admitted.task_id
+    owner.jobview.add_task(task)
+    result = owner._TransferChain__handle_transfer(task, owner._TransferChain__default_callback)
+
+    assert result == (False, "未识别到媒体信息")
+    assert task.terminal_settled
+    assert _state(factory, admitted.task_id)[1] == "failed"
+    assert owner._TransferChain__finish_job_execution(task, terminal_settlement=True)
+    for _ in range(3):
+        owner._TransferChain__replay_pending()
+    queue.assert_called_once()
+    with factory() as session:
+        history = session.execute(select(TransferHistory)).scalar_one()
+        assert history.status is False and history.dest is None
+        history_id = history.id
+        assert history.transfer_task_id == admitted.task_id
+        assert session.execute(select(TransferSettlementReceipt)).scalar_one().history_id == history.id
+        step = session.execute(select(TransferExecutionStep)).scalar_one()
+        assert (step.phase, step.kind, step.state) == ("planning", "reject", "succeeded")
+    delete_file = Mock()
+    with factory() as session:
+        command = TransferHistoryMutationCommand(
+            repository=SessionTransferHistoryRepository(session),
+            download_repository=Mock(), transfer_execution_repository=executions,
+            unit_of_work=SqlAlchemyUnitOfWork(session), file_item_factory=Mock(),
+            delete_media_file=delete_file, publish_download_file_deleted=Mock(), clear_failures=Mock(),
+        )
+        deleted = command.delete(history_id, delete_destination=True)
+    assert deleted.success and deleted.destination.status == "already_missing"
+    delete_file.assert_not_called()
+    assert path.is_file()
+    with factory() as session:
+        assert session.get(TransferHistory, history_id) is None
+        assert session.execute(select(TransferPending)).scalars().all() == []
+        assert session.execute(select(TransferExecutionStep)).scalars().all() == []
+        assert session.execute(select(TransferSettlementReceipt)).scalar_one().history_id == history_id
+
+
+def test_replay_removes_missing_accepted_audio_before_queueing(store, tmp_path, monkeypatch):
+    """
+    已删除的音乐源文件在真实恢复扫描中被注销，再次扫描不入队，也不创建失败历史。
+    """
+    admissions, executions, factory, _clock = store
+    paths = _audio_files(tmp_path / "Artist - Album (2004)")
+    planning = _input(paths)
+    admissions.admit(storage="local", src_path=str(paths[0]), planning_input=planning)
+    paths[0].unlink()
+    owner = make_transfer_chain()
+    owner._transfer_admissions = admissions
+    owner._transfer_executions = executions
+    owner.runtime_config = SimpleNamespace(transfer_threads=1)
+    queue = Mock()
+    monkeypatch.setattr(owner, "put_to_queue", queue)
+
+    owner._TransferChain__replay_pending()
+    owner._TransferChain__replay_pending()
+
+    queue.assert_not_called()
+    with factory() as session:
+        assert session.execute(select(TransferPending)).scalars().all() == []
+        assert session.execute(select(TransferHistory)).scalars().all() == []
 
 
 def test_accepted_replay_reads_current_album_instead_of_saved_failure(tmp_path, monkeypatch):

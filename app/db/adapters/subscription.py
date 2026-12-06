@@ -33,6 +33,7 @@ from app.application.subscription.contract import (
 )
 from app.application.subscription.contract import (
     SubscribeDeletionCandidate,
+    SubscriptionCompletionConflictError,
     SubscriptionHistoryPatch,
     SubscriptionHistorySnapshot,
     SubscriptionIdentity,
@@ -954,6 +955,21 @@ class SessionSubscriptionRepository:
             await self._stage_activity_async(_project_subscription(record) if record is not None else None, "created")
         return SubscriptionWriteResult(result.subscribe_id, result.message, result.created)
 
+    def get_for_update(self, subscribe_id: int) -> Optional[SubscriptionSnapshot]:
+        """
+        同步锁定订阅行并读取最新快照；PostgreSQL 使用 SELECT ... FOR UPDATE，SQLite 由写事务串行化。
+        """
+        session = self._session
+        if not isinstance(session, Session):
+            raise RuntimeError("锁定读取订阅需要同步 Session")
+        record = session.execute(
+            select(Subscribe).where(Subscribe.id == subscribe_id).with_for_update()
+        ).scalar_one_or_none()
+        if record is not None:
+            # 丢弃会话缓存的旧属性，确保读到其他事务已提交的最新值
+            session.refresh(record)
+        return _project_subscription(record) if record is not None else None
+
     def stage_update(
         self,
         subscribe_id: int,
@@ -1088,13 +1104,16 @@ class SessionSubscriptionRepository:
 
         :param subscribe_id: 被完成的活动订阅主键
         :param payload: 经历史字段白名单约束的订阅完成快照
-        :raises RuntimeError: 订阅已删除或活动身份已变化
+        :raises RuntimeError: 当前适配器未绑定同步 Session
+        :raises SubscriptionCompletionConflictError: 订阅已删除或活动身份已变化
         """
         if not isinstance(self._session, Session):
             raise RuntimeError("订阅历史暂存需要同步 Session")
         activity_key = cast(Optional[str], payload.values.get("activity_key"))
         if not self._sync_repository().lock_for_completion(subscribe_id, activity_key):
-            raise RuntimeError("订阅已不存在或活动身份已变化，不能完成")
+            raise SubscriptionCompletionConflictError(
+                f"订阅已不存在或活动身份已变化，不能完成（id={subscribe_id}）"
+            )
         SubscribeHistoryOper(self._session).stage_add(payload.to_payload())
         values = payload.to_payload()
         history_record = SubscribeHistory(**values)

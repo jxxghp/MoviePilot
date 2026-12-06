@@ -125,3 +125,52 @@ def test_monthly_media_statistics_counts_successful_unique_media():
             db.query(TransferHistory).filter(TransferHistory.id.in_(history_ids)).delete(synchronize_session=False)
             db.commit()
         db.close()
+
+
+def test_monthly_media_statistics_uses_indexable_month_bounds_and_excludes_adjacent_months():
+    """
+    本月新增统计应使用半开月份区间（含 12 月跨年边界），避免 LIKE 导致索引失效并排除相邻月份。
+    """
+    import time as std_time
+
+    assert TransferHistory._current_month_date_bounds(  # noqa: SLF001
+        std_time.strptime("2026-04-15", "%Y-%m-%d")
+    ) == ("2026-04-01", "2026-05-01")
+    assert TransferHistory._current_month_date_bounds(  # noqa: SLF001
+        std_time.strptime("2026-12-31", "%Y-%m-%d")
+    ) == ("2026-12-01", "2027-01-01")
+
+    month_start, next_month_start = TransferHistory._current_month_date_bounds()  # noqa: SLF001
+    prev_year, prev_month = (
+        (int(month_start[:4]) - 1, 12)
+        if int(month_start[5:7]) == 1
+        else (int(month_start[:4]), int(month_start[5:7]) - 1)
+    )
+    prev_month_date = f"{prev_year:04d}-{prev_month:02d}-28 23:59:59"
+
+    histories = [
+        TransferHistory(
+            status=True, date=prev_month_date, type=MediaType.MOVIE.value,
+            media_source=MediaSource.TMDB.value, media_id="prev-1", title="上月电影",
+        ),
+        TransferHistory(
+            status=True, date=f"{month_start} 00:00:00", type=MediaType.MOVIE.value,
+            media_source=MediaSource.TMDB.value, media_id="curr-1", title="本月边界电影",
+        ),
+        TransferHistory(
+            status=True, date=f"{next_month_start} 00:00:00", type=MediaType.MOVIE.value,
+            media_source=MediaSource.TMDB.value, media_id="next-1", title="下月电影",
+        ),
+    ]
+    db = SessionFactory()
+    try:
+        db.add_all(histories)
+        db.commit()
+        assert TransferHistory.monthly_media_statistics(db) == (1, 0, 0, 0)
+    finally:
+        history_ids = [history.id for history in histories if history.id is not None]
+        if history_ids:
+            db.query(TransferHistory).filter(TransferHistory.id.in_(history_ids)).delete(synchronize_session=False)
+            db.commit()
+        db.close()
+
