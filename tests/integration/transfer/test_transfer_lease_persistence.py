@@ -903,6 +903,40 @@ def _replacement_snapshot(
         }
 
 
+@pytest.mark.parametrize("blocker", [None, "lease", "history", "canonical_lease"])
+def test_manual_instance_admission_replaces_only_inactive_legacy_task_atomically(repository_factory, blocker):
+    """
+    首实例手动重整沿用租约及历史保护，后续失败必须回滚已暂删的旧类型任务。
+    """
+    repository = repository_factory()
+    path = "/downloads/legacy-instance.mkv"
+    old_input = replace(_planning_input(path), source_fileitem={"storage": "smb", "path": path, "plugin": None})
+    old = repository.admit(storage="smb", src_path=path, planning_input=old_input)
+    fresh_input = replace(old_input, source_fileitem={**old_input.source_fileitem, "storage": "nas-home"})
+    if blocker == "lease":
+        assert repository.claim_task(task_id=old.task_id, owner_id="old-worker", lease_seconds=3600)
+    elif blocker == "history":
+        with repository._session_factory() as session:
+            session.add(TransferHistory(transfer_task_id=old.task_id, src=path, src_storage="smb", status=False))
+            session.commit()
+    elif blocker == "canonical_lease":
+        active = repository.admit(storage="nas-home", src_path=path, planning_input=fresh_input)
+        assert repository.claim_task(task_id=active.task_id, owner_id="new-worker", lease_seconds=3600)
+    before = _replacement_snapshot(repository)
+    if blocker:
+        with pytest.raises(TransferAdmissionConflictError, match="活动整理任务或关联整理历史"):
+            repository.admit(storage="nas-home", src_path=path, planning_input=fresh_input,
+                             replace_inactive=True, legacy_storages=("smb", "nas-home", "smb"))
+        assert _replacement_snapshot(repository) == before
+    else:
+        fresh = repository.admit(storage="nas-home", src_path=path, planning_input=fresh_input,
+                                 replace_inactive=True, legacy_storages=("smb", "nas-home", "smb"))
+        assert fresh.task_id != old.task_id
+        assert fresh.planning_input.to_payload() == fresh_input.to_payload()
+        assert repository.get_task_id_by_identity(storage="smb", src_path=path) is None
+        assert repository.get_task_id_by_identity(storage="nas-home", src_path=path) == fresh.task_id
+
+
 @pytest.mark.parametrize("planned", [False, True])
 def test_manual_admission_replaces_expired_unstarted_task_and_can_plan(
         repository_factory,

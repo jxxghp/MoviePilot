@@ -611,6 +611,8 @@ class TemplateContextBuilder:
             "part": meta.part,
             # 自定义占位符
             "customization": meta.customization,
+            # 内容变体标识（如 Plus、Preview、Pure、Extra）
+            "variant": getattr(meta, "content_variant", None),
             # 每秒帧数
             "fps": meta.fps,
         }

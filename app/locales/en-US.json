@@ -197,6 +197,17 @@
     "past 和 future 不能同时为 false": "past and future cannot both be false",
     "音乐推荐需使用 ListenBrainz 来源": "Music recommendations require a ListenBrainz source",
     "directory_type 无效": "Invalid directory_type",
+    "存储配置项必须是对象": "Each storage configuration must be an object",
+    "存储实例 ID 必须是 1 至 48 位字母、数字、点、下划线或连字符": "A storage instance ID must contain 1 to 48 letters, numbers, dots, underscores, or hyphens",
+    "本地存储实例 ID 必须是 local": "The local storage instance ID must be local",
+    "授权状态已失效，请重新生成": "Authorization is no longer valid. Please start again",
+    "远程存储实例 ID 不能与存储类型相同": "A remote storage instance ID cannot match a storage type",
+    "存储配置必须是数组或 null": "Storage configuration must be an array or null",
+    "存储实例的类型不能修改，请新增存储实例": "The storage provider type cannot be changed. Add a new storage instance",
+    "存储实例 ID 不能重复": "Storage instance IDs must be unique",
+    "本地存储只能添加一个实例": "Only one local storage instance is allowed",
+    "存储实例不存在": "The storage instance does not exist",
+    "存储配置保存失败": "Failed to save storage configuration",
     "storage_type 无效": "Invalid storage_type",
     "媒体服务器请求失败": "Media server request failed",
     "附件保存失败": "Failed to save attachment",
@@ -698,6 +709,10 @@
     "源文件与目标文件不能是同一地址": "The source and destination cannot have the same address.",
     "电影登记不能包含季集信息": "Movie registration cannot include season or episode information.",
     "请登录 MoviePilot 网页账号生成关联码": "Sign in to a MoviePilot web account to generate a linking code",
+    "请登录 MoviePilot 网页账号管理个人 MCP API 密钥": "Sign in to a MoviePilot web account to manage personal MCP API keys",
+    "请使用 MoviePilot 系统管理员账号管理用户 MCP API 密钥": "Use a MoviePilot system administrator account to manage user MCP API keys",
+    "MCP 请求来源不受信任": "Untrusted MCP request origin",
+    "个人 MCP API 密钥请求过于频繁，请稍后重试": "Personal MCP API key rate limit exceeded, please retry later",
     "渠道授权服务尚未就绪": "The channel authorization service is not ready",
     "请使用 MoviePilot 系统管理员账号管理渠道授权": "Use a MoviePilot system administrator account to manage channel authorization",
     "目标渠道不存在或尚未启用": "The target channel does not exist or is disabled",
@@ -744,7 +759,13 @@
     "无效实例地址": "Invalid instance address",
     "无效实例主机": "Invalid instance host",
     "无效实例路径": "Invalid instance path",
-    "无效实例端口": "Invalid instance port"
+    "无效实例端口": "Invalid instance port",
+    "存储实例 ID 不能是单个英文字母，避免与 Windows 盘符冲突": "A storage instance ID cannot be a single letter because it conflicts with Windows drive letters",
+    "保存路径匹配多个存储，请选择明确的存储目录": "The path matches multiple storage instances. Select a specific storage directory",
+    "整理存储身份快照版本无效": "Invalid storage identity snapshot version",
+    "整理存储身份快照必须包含字符串映射": "The storage identity snapshot must contain string mappings",
+    "整理存储身份快照的身份与类型不完整": "The storage identity snapshot has incomplete identity and type mappings",
+    "整理存储身份快照的首项或提供方关系无效": "The storage identity snapshot has an invalid primary instance or provider mapping"
   },
   "message_patterns": [
     {
@@ -1838,6 +1859,34 @@
     {
       "source": "{seconds}秒",
       "target": "{seconds}s"
+    },
+    {
+      "source": "文件 {path} 的存储身份已变化，禁止清理",
+      "target": "The storage identity of {path} has changed; cleanup is blocked"
+    },
+    {
+      "source": "文件 {path} 的存储身份已变化，禁止复制",
+      "target": "The storage identity of {path} has changed; copying is blocked"
+    },
+    {
+      "source": "文件 {path} 缺少跨存储复制所需的文件大小",
+      "target": "File {path} is missing the size required for copying between storage instances"
+    },
+    {
+      "source": "文件 {path} 的下载结果不属于当前整理临时目录",
+      "target": "The downloaded file for {path} is outside this organization task temporary directory"
+    },
+    {
+      "source": "文件 {path} 下载后的大小不一致，禁止上传",
+      "target": "The downloaded size of {path} does not match; uploading is blocked"
+    },
+    {
+      "source": "目标文件 {path} 上传后的身份无法确认，保留源文件",
+      "target": "The uploaded target {path} could not be verified; the source file is retained"
+    },
+    {
+      "source": "不支持 {source_storage} 到 {target_storage} 的 {transfer_type} 文件整理",
+      "target": "File organization using {transfer_type} from {source_storage} to {target_storage} is not supported"
     }
   ]
 }

@@ -5,7 +5,7 @@
 import threading
 from abc import ABCMeta, abstractmethod
 from collections.abc import Iterator
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Dict, Generic, Mapping, Optional, Protocol, Tuple, Type, TypeVar, Union
 
 import app.application.messaging.channel as channel_platform
@@ -23,6 +23,7 @@ from app.runtime.extensions.service import ServiceConfigHelper
 from app.runtime.log import logger
 from app.runtime.reload import ConfigReloadMixin
 from app.schemas.delivery import DeliveryResult, DeliveryStatus
+from app.schemas.file import FileURI
 from app.schemas.message import Message, MessageResponse
 from app.schemas.system import DownloaderConf, MediaServerConf, NotificationConf
 from app.schemas.types import (
@@ -745,33 +746,38 @@ class _DownloaderBase(ServiceBase[TService, DownloaderConf]):
     @staticmethod
     def __replace_path_prefix(path: Union[Path, str], source: str, target: str) -> Optional[str]:
         """
-        按完整路径段替换路径前缀，避免 /media 误匹配 /media2 这类相邻目录。
+        按路径自身的格式替换完整前缀，兼容远程 Windows 下载器并保留存储 URI。
+
+        Windows 盘符路径按其大小写及分隔符语义匹配，POSIX 路径仍区分大小写。
         """
         if not source or not source.strip() or not target or not target.strip():
             return None
 
-        path_text = Path(path).as_posix()
-        source_path = Path(source.strip()).as_posix()
-        target_path = Path(target.strip()).as_posix()
-        if path_text == source_path:
-            return target_path
+        def mapping_path(value: str) -> PurePath:
+            """
+            仅将盘符绝对路径作为 Windows 路径，其他路径保留 POSIX 与存储 URI 语义。
+            """
+            windows_path = PureWindowsPath(value)
+            if len(windows_path.drive) == 2 and windows_path.is_absolute():
+                return windows_path
+            return PurePosixPath(value)
 
-        source_prefix = f"{source_path.rstrip('/')}/"
-        if path_text.startswith(source_prefix):
-            suffix = path_text[len(source_prefix):]
-            return (Path(target_path) / suffix).as_posix()
-        return None
+        path_value = mapping_path(str(path))
+        source_path = mapping_path(source.strip())
+        target_path = mapping_path(target.strip())
+        try:
+            suffix = path_value.relative_to(source_path)
+        except ValueError:
+            return None
+        # POSIX 后缀中的盘符样式片段不能让 Windows 拼接丢弃映射目标根目录。
+        return (PurePosixPath(target_path.as_posix()) / suffix.as_posix()).as_posix()
 
     @staticmethod
     def __strip_storage_prefix(path: str) -> str:
         """
         去掉存储协议前缀，下载器无法识别本地存储协议。
         """
-        for s in StorageSchema:
-            prefix = f"{s.value}:"
-            if path.startswith(prefix):
-                return path[len(prefix):]
-        return path
+        return FileURI.split_uri(path)[1]
 
     def normalize_path(self, path: Path, downloader: Optional[str]) -> str:
         """

@@ -136,6 +136,11 @@
       "group": "application",
       "source_file": "app/runtime/config.py"
     },
+    "APP_RESOURCE_SEARCH_ENABLE": {
+      "description": "APP 是否开启资源搜索及站点相关功能；关闭后客户端隐藏站点、资源搜索、搜索设置与更多页下载入口",
+      "group": "search",
+      "source_file": "app/runtime/config.py"
+    },
     "ASYNC_FILE_QUEUE_SIZE": {
       "description": "异步文件日志队列容量",
       "group": "logging",
@@ -597,7 +602,7 @@
       "source_file": "app/runtime/config.py"
     },
     "EMPTY_RESULT_CACHE_TTL": {
-      "description": "TMDB空结果缓存独立过期时间（秒），故障期间产生的空响应快速过期，故障自愈后可自然恢复",
+      "description": "TMDB空结果缓存独立过期时间（秒），需长于 RSS 订阅刷新间隔以免每轮刷新都重新确认同一批未命中，同时让故障期间产生的空响应在数小时内自然恢复",
       "group": "tmdb",
       "source_file": "app/runtime/config.py"
     },
@@ -1451,6 +1456,11 @@
     "ChannelSettings": {
       "description": "共享渠道连接、通知路由和交互策略的原子配置快照。",
       "enum_name": "ChannelSettings",
+      "source_file": "app/schemas/types.py"
+    },
+    "ContentVariantRules": {
+      "description": "内容变体识别词（加更、纯享、抢鲜、花絮等独立内容体）",
+      "enum_name": "ContentVariantRules",
       "source_file": "app/schemas/types.py"
     },
     "CustomFilterRules": {

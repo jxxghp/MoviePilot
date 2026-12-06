@@ -395,6 +395,42 @@ class ChainEventData(BaseEventData):
     model_config = ConfigDict(from_attributes=True, arbitrary_types_allowed=True)
 
 
+class MusicIdentityResolveEventData(ChainEventData):
+    """
+    音乐身份解析的输入和插件回写字段。
+
+    触发时机：音乐整理在「没有手选/下载身份」时、本地标签直通之前广播本事件，
+    插件可根据目录内曲目数等要素预先筛选并返回 MusicBrainz 发行身份。
+
+    插件只回写 MusicBrainz ID，不回写媒体信息；返回为空表示插件未参与。
+    宿主拿到 ID 后仍交给原生专辑目录识别完成发行详情与逐曲对位，由原生识别
+    决定是否采用；对位失败时优先采用插件回写的专辑级 mediainfo 身份兜底，
+    仍不可用时整体回落到原有的本地标签/远端识别流程，不阻断整理。
+    """
+
+    fileitem: Optional[FileItem] = Field(default=None, description="当前待整理的音频文件项")
+    path: Optional[str] = Field(default=None, description="当前音频文件路径")
+    directory: Optional[str] = Field(default=None, description="当前音频文件所在目录")
+    title: Optional[str] = Field(default=None, description="待识别曲名")
+    album: Optional[str] = Field(default=None, description="专辑名称")
+    album_artist: Optional[str] = Field(default=None, description="专辑艺术家")
+    artists: List[str] = Field(default_factory=list, description="艺术家列表")
+    year: Optional[Any] = Field(default=None, description="年份")
+    isrc: Optional[str] = Field(default=None, description="国际标准录音制品编码")
+    track_number: Optional[Any] = Field(default=None, description="曲序号")
+    disc_number: Optional[Any] = Field(default=None, description="碟序号")
+    duration: Optional[Any] = Field(default=None, description="音轨时长，单位为秒；未提供时为 None")
+    album_type: Optional[str] = Field(default=None, description="专辑类型")
+    music_type: Optional[str] = Field(default=None, description="音乐实体类型")
+    track_count: Optional[int] = Field(default=None, description="本次目录内逻辑曲目数，供插件预筛")
+    media_source: Optional[Any] = Field(default=None, description="媒体数据源；触发时恒为空，保留判断")
+    media_id: Optional[Any] = Field(default=None, description="数据源原生 ID；触发时恒为空，保留判断")
+    release_group_id: Optional[str] = Field(default=None, description="插件回写的 MusicBrainz 发行组 ID，首选")
+    release_id: Optional[str] = Field(default=None, description="插件回写的 MusicBrainz 发行版 ID；与发行组同时给出时优先使用")
+    mediainfo: Optional[Dict[str, Any]] = Field(default=None, description="插件回写的专辑级字段包，用于逐曲对位失败时的身份兜底")
+    source: str = Field(default="未知插件", description="提供该身份的插件名称")
+
+
 class ResourceSelectionContractData(ChainEventData):
     """
     ResourceSelection 的稳定输入/输出契约。
@@ -1037,11 +1073,13 @@ class MediaRecognizeConvertEventData(RequiredMediaIdentityMixin, ChainEventData)
 
 class StorageOperSelectionEventData(ChainEventData):
     """
-    StorageOperSelect 事件的数据模型。
+    存储适配器选择事件，保留旧首实例类型视图并提供精确实例身份。
     """
 
     # 输入参数
-    storage: Optional[str] = Field(default=None, description="存储类型")
+    storage: Optional[str] = Field(default=None, description="兼容引用：首实例为旧类型，后续实例为精确 ID")
+    storage_id: Optional[str] = Field(default=None, description="请求实例的稳定 ID；旧事件可能省略")
+    storage_type: Optional[str] = Field(default=None, description="存储提供方类型；旧事件可能省略")
 
     # 输出参数
     storage_oper: Optional[Callable[..., Any]] = Field(default=None, description="存储操作对象")

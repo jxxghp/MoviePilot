@@ -285,7 +285,7 @@ def test_music_final_directory_auto_defaults_reach_real_planner(tmp_path, monkey
     network = Mock(side_effect=AssertionError("完整本地标签不应请求在线识别"))
     monkeypatch.setattr(chain, "_match_music_album_context", network)
     monkeypatch.setattr(chain, "_match_music_recording_context", network)
-    monkeypatch.setattr(chain, "_TransferChain__select_storage_oper", lambda _storage: None)
+    monkeypatch.setattr(chain, "_TransferChain__select_storage_oper", lambda _storage, **_kwargs: None)
     planned = []
 
     def plan(task, **_kwargs):

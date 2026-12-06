@@ -336,3 +336,28 @@ def test_generic_setting_read_hides_channel_credentials_before_storage_access():
     spec = ALL_SETTING_SPECS[SystemConfigKey.ChannelSettings.value]
     assert service._load(spec) is None
     system.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_app_resource_search_enable_default_and_user_global_exposure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    APP 资源搜索开关默认开启、立即生效，并通过 `/system/global/user` 下发给客户端。
+    """
+    from app.api.endpoints.system import get_user_global_setting
+    from app.runtime.config import settings
+
+    assert Settings.model_fields["APP_RESOURCE_SEARCH_ENABLE"].default is True
+    spec = CORE_SETTING_SPECS["APP_RESOURCE_SEARCH_ENABLE"]
+    assert spec.group == "search"
+    assert spec.apply_mode == "immediate"
+
+    runtime = MagicMock()
+    runtime.system.user_global = AsyncMock(return_value={})
+
+    for enabled in (True, False):
+        monkeypatch.setattr(settings, "APP_RESOURCE_SEARCH_ENABLE", enabled)
+        response = await get_user_global_setting(_=MagicMock(), runtime=runtime)
+        assert response.success is True
+        assert response.data["APP_RESOURCE_SEARCH_ENABLE"] is enabled

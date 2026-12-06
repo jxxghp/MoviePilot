@@ -32,6 +32,13 @@ class RecognitionRuleService:
         customization: list[str] | str | None = self._config().get(SystemConfigKey.Customization)
         return customization
 
+    def get_content_variant_rules(self) -> list[str] | str | None:
+        """
+        按配置合同返回用户自定义内容变体识别词列表、文本值或空值。
+        """
+        rules: list[str] | str | None = self._config().get(SystemConfigKey.ContentVariantRules)
+        return rules
+
     def get_release_groups(self) -> list[str] | str | None:
         """
         按配置合同返回制作组列表、历史文本值或空值。

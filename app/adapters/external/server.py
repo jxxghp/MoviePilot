@@ -184,6 +184,17 @@ class PushRelayError(ValueError):
         self.retry_after = retry_after
 
 
+class RelayFieldRejectedError(PushRelayError):
+    """
+    私有通知服务以 422 拒绝了请求字段；调用方可去掉可选字段后重试，其他失败不属于此类。
+    """
+
+    def __init__(self, message: str) -> None:
+        """
+        将可选字段拒绝固定标记为 422，兼容原调用方并保留投递分类所需的状态。
+        """
+        super().__init__(message, 422)
+
 @observe_compat_facade("MoviePilotServerHelper")
 class MoviePilotServerHelper:
     """
@@ -282,6 +293,8 @@ class MoviePilotServerHelper:
                 if len(retry_header) <= 9 and retry_header.isascii() and retry_header.isdecimal():
                     retry_after = int(retry_header)
                 raise PushRelayError("消息中心请求过于频繁，请稍后重试", code, retry_after)
+            if code == 422:
+                raise RelayFieldRejectedError(f"私有通知服务请求失败（{code}）")
             raise PushRelayError(f"私有通知服务请求失败（{code}）", code)
         try:
             return _response_mapping(response)

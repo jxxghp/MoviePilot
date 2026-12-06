@@ -83,9 +83,10 @@ def test_formal_database_upgrades_directly_to_final_resources(tmp_path, monkeypa
     _formal_database(engine)
     config = _config(database)
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["f3b2d907ac54"]
+    assert script.get_heads() == ["d5c8e1a6f903"]
     assert {revision.revision for revision in script.iterate_revisions("head", "c4e8f1a29b03")} == {
         "62c91ad8b057", "bd47f1c9e2a6", "a6d9e4c2b731", "f3b2d907ac54",
+        "c3e8b5a1d942", "d5c8e1a6f903",
     }
     command.stamp(config, "d8a4c6e29170")
     command.upgrade(config, "c4e8f1a29b03")
@@ -128,7 +129,8 @@ def test_formal_database_upgrades_directly_to_final_resources(tmp_path, monkeypa
             ("group", "12", ("download",)),
         ]
         assert "TELEGRAM_CHAT_ID" not in settings.connections["telegram"].provider_config
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "f3b2d907ac54"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "d5c8e1a6f903"
+        assert "mcpapikey" in sa.inspect(connection).get_table_names()
         assert {"channelinboundreceipt", "channelruletaskgrant", "webpushsubscription"} <= set(
             sa.inspect(connection).get_table_names()
         )
@@ -140,7 +142,10 @@ def test_formal_database_upgrades_directly_to_final_resources(tmp_path, monkeypa
     engine.dispose()
 
 
-@pytest.mark.parametrize("current_revision", ["c4e8f1a29b03", "62c91ad8b057"])
+@pytest.mark.parametrize(
+    "current_revision",
+    ["c4e8f1a29b03", "62c91ad8b057", "f3b2d907ac54", "c3e8b5a1d942", "d5c8e1a6f903"],
+)
 def test_final_metadata_and_existing_final_revision_remain_usable(tmp_path, current_revision):
     """
     首次建表后的迁移和已处于最终 head 的数据库均不重复建表，也不需要改写版本标记。
@@ -154,7 +159,7 @@ def test_final_metadata_and_existing_final_revision_remain_usable(tmp_path, curr
     command.upgrade(config, "head")
     command.upgrade(config, "head")
     with engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "f3b2d907ac54"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "d5c8e1a6f903"
         assert {"owner_identity", "task_reference"} <= {
             column["name"] for column in sa.inspect(connection).get_columns("downloadhistory")
         }

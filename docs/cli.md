@@ -287,6 +287,12 @@ moviepilot setup --config-dir /path/to/moviepilot-config
   官方端点已公布的服务端联网搜索能力，第三方兼容端点不会被自动误判。
 - 下载目录按下载器内部路径原样保存，可用于远程下载器和路径映射；向导不会在本机解析或创建它。
   媒体库目录是 MoviePilot 本地路径，向导会确保其存在。
+  V3 的保存路径需位于已配置的下载目录内。Windows 下载目录可填写 `F:\downloads\qb`
+  或 `F:/downloads/qb`，提交时统一使用正斜杠；不能填写盘符相对路径或 `..`。
+  两端路径不同时，可在下载器路径映射中把 MoviePilot 的目录（如 `/downloads/nuc`）映射到
+  Windows 下载器目录 `F:\downloads\qb`，订阅选择 MoviePilot 一侧的目录。
+  仅提交远程下载任务不需要 SMB；如需 MoviePilot 整理下载文件，存储路径还需能够实际访问文件，
+  可使用已挂载目录或配置对应的 SMB 存储。
 - 用户站点认证
   可按需选择认证站点，并按站点要求填写用户名、UID、Passkey 等参数
 - 开机自启

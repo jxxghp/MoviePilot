@@ -4,7 +4,7 @@
 
 import json
 import time
-from typing import Any, Optional, Set, Tuple
+from typing import Any, Mapping, Optional, Set, Tuple
 
 from app.runtime.cache import CacheBackend, FileCache
 from app.runtime.log import logger
@@ -17,7 +17,7 @@ class SnapshotStore:
     """
     VERSION = 2
 
-    def __init__(self, cache: Optional[CacheBackend] = None):
+    def __init__(self, cache: Optional[CacheBackend] = None) -> None:
         """
         初始化快照存储。
 
@@ -25,13 +25,15 @@ class SnapshotStore:
         静默重建基线、漏处理期间新增的文件，因此始终保存在本地文件系统：不进入 Redis，
         既避免占用 Redis 内存，也避免被 ``allkeys-lru`` 淘汰。
         Redis 模式下升级前的快照仍在 Redis 中，读取时作为一次性旧数据来源兜底，
-        下一次保存落盘后删除旧键，避免升级后首轮轮询丢失基线。
+        下一次保存落盘后删除同一精确键的旧副本，避免升级后首轮轮询丢失基线。
+        无 ID 配置的历史类型键由原账号只读兼容保留，后续保存写入实例键。
         :param cache: 快照文件缓存，默认使用 CACHE_PATH/snapshots
         """
         self._cache: CacheBackend
         self._legacy_cache: Optional[CacheBackend] = None
         # 已完成旧键清理的快照键，避免每次轮询保存都访问 Redis
         self._legacy_dropped: Set[str] = set()
+        self._storage_aliases: dict[str, str] = {}
         if cache is not None:
             self._cache = cache
             return
@@ -40,6 +42,29 @@ class SnapshotStore:
         legacy_cache = FileCache(base=base)
         if legacy_cache.is_redis():
             self._legacy_cache = legacy_cache
+
+    def configure_storage_aliases(self, aliases: Mapping[str, str]) -> None:
+        """
+        绑定旧单实例账号的稳定缓存归属，不按当前首项顺序分配历史快照。
+
+        :param aliases: 由生命周期入口确认的原实例 ID 到旧类型键映射
+        """
+        self._storage_aliases = dict(aliases)
+
+    def _read_snapshot_bytes(self, storage: str) -> Any:
+        """
+        保留本地优先及旧 Redis 后备语义，读取失败直接交由调用方封口。
+
+        :param storage: 精确实例或明确授权的历史类型键
+        :return: 原始缓存字节；不存在时沿用后端空值
+        """
+        cache_key = f"{storage}_snapshot"
+        data = self._cache.get(cache_key, region="snapshots")
+        if not data and self._legacy_cache is not None:
+            data = self._legacy_cache.get(cache_key, region="snapshots")
+            if data:
+                logger.info(f"从 Redis 读取升级前的快照，下次保存后迁移到本地文件: {storage}")
+        return data
 
     def save(self, storage: str, snapshot: dict[str, Any], file_count: int = 0,
              last_snapshot_time: Optional[float] = None,
@@ -87,12 +112,9 @@ class SnapshotStore:
         :return: (快照数据或None, 是否读取成功)
         """
         try:
-            cache_key = f"{storage}_snapshot"
-            snapshot_data = self._cache.get(cache_key, region="snapshots")
-            if not snapshot_data and self._legacy_cache is not None:
-                snapshot_data = self._legacy_cache.get(cache_key, region="snapshots")
-                if snapshot_data:
-                    logger.info(f"从 Redis 读取升级前的快照，下次保存后迁移到本地文件: {storage}")
+            snapshot_data = self._read_snapshot_bytes(storage)
+            if not snapshot_data and (alias := self._storage_aliases.get(storage)):
+                snapshot_data = self._read_snapshot_bytes(alias)
             if snapshot_data:
                 data = json.loads(snapshot_data.decode('utf-8'))
                 logger.debug(f"成功加载快照: {storage}, 包含 {len(data.get('snapshot', {}))} 个文件")
@@ -119,13 +141,12 @@ class SnapshotStore:
         :return: 是否成功
         """
         try:
-            cache_key = f"{storage}_snapshot"
-            legacy_exists = self._drop_legacy(cache_key)
-            if self._cache.exists(cache_key, region="snapshots") or legacy_exists:
-                self._cache.delete(cache_key, region="snapshots")
-                logger.info(f"快照已重置: {storage}")
-                return True
-            logger.debug(f"快照文件不存在，无需重置: {storage}")
+            for reference in {storage, self._storage_aliases.get(storage, storage)}:
+                cache_key = f"{reference}_snapshot"
+                self._drop_legacy(cache_key)
+                if self._cache.exists(cache_key, region="snapshots"):
+                    self._cache.delete(cache_key, region="snapshots")
+            logger.info(f"快照已重置: {storage}")
             return True
         except Exception as e:
             logger.error(f"重置快照失败: {storage} - {e}")

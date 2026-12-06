@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Iterator, Optional
+from unittest.mock import Mock
 
 import pytest
 
@@ -18,6 +19,7 @@ from app.application.security import cookie as cookie_module
 from app.application.site.contract import SiteSnapshot
 from app.chain import site as site_module
 from app.chain.site import SiteChain, configure_site_ports, reset_site_ports
+from app.schemas.site import SiteUserData
 from app.startup.composition import site as site_composition
 from app.startup.initializers import site as site_initializer
 
@@ -758,3 +760,20 @@ def test_site_connectivity_reports_invalid_ua_instead_of_unreachable(
     assert http.calls == []
     assert len(warnings) == 1
     assert "User-Agent" in warnings[0]
+
+
+@pytest.mark.parametrize(("site_id", "expected"), [(12, "site:12"), (0, None), ("12", None), (None, None)])
+def test_site_message_notifications_reference_site_icon_by_id(site_id, expected) -> None:
+    """
+    未读汇总与消息正文通知只用有效的站点编号生成图标引用，不携带域名、地址或图标内容。
+    """
+    chain = object.__new__(SiteChain)
+    chain.post_message = Mock()
+    site = {"id": site_id, "name": "站点", "url": "https://site.example/"}
+
+    chain._post_site_messages(site, SiteUserData(message_unread=2))
+    chain._post_site_messages(site, SiteUserData(
+        message_unread=1, message_unread_contents=[("标题", "2026-01-01", "内容")],
+    ))
+
+    assert [call.args[0].icon for call in chain.post_message.call_args_list] == [expected, expected]

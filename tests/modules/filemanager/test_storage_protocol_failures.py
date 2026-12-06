@@ -3,6 +3,7 @@
 """
 
 from contextlib import contextmanager
+from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -19,6 +20,7 @@ def test_alipan_token_refresh_preserves_drive_configuration(monkeypatch):
     自动刷新只替换令牌字段，保留已授权空间和用户配置。
     """
     storage = object.__new__(AliPan)
+    storage._token_lock = Lock()
     configuration = {"refresh_token": "old", "access_token": "expired", "expires_in": 1,
                      "refresh_time": 1, "resource_drive_id": "drive", "custom": "preserved"}
     storage._request_utils = Mock()

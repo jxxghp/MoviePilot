@@ -21,6 +21,7 @@ from app.application.configuration import (
     get_chain_runtime_config_snapshot,
     get_configured_system_config,
 )
+from app.application.storage import StorageHelper, StorageModuleCallPolicy, storage_module_invocation
 from app.chain.base import ChainBase
 from app.chain.lyrics import LyricsChain
 from app.chain.media import MediaChain
@@ -1134,7 +1135,11 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         if not isinstance(fileitem, _SchemaFileItem) or not fileitem.path or not fileitem.storage:
             return
 
-        with scraping_lock:
+        # 事件内先展开路径再逐项刮削，整个批次沿用同一入口账号。
+        storage_policy = StorageModuleCallPolicy(fileitem.storage, methods=())
+        storage, file_path = storage_policy.storage_id, fileitem.path
+        fileitem = fileitem.model_copy(update={"storage": storage_policy.storage_id})
+        with scraping_lock, storage_policy.reference_scope():
             # 音乐刮削与影视共用 MediaChain 入口，按 ScrapingConfig 的音乐项写入标签与封面
             if getattr(mediainfo, "type", None) == MediaType.MUSIC:
                 scrape_kwargs: dict[str, Any] = {}
@@ -1189,7 +1194,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                         )
                     else:
                         all_dirs: set[Path] = set()
-                        root_path = Path(fileitem.path)
+                        root_path = Path(file_path)
 
                         logger.debug(f"开始收集目录，根目录：{root_path}")
                         all_dirs.add(root_path)
@@ -1223,7 +1228,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                                 key=lambda item: (len(item.parts), item.as_posix()),
                         ):
                             sub_dir_item = self.storagechain.get_file_item(
-                                storage=fileitem.storage, path=sub_dir
+                                storage=storage, path=sub_dir
                             )
                             if sub_dir_item:
                                 logger.info(f"为目录生成海报和nfo：{sub_dir}")
@@ -1241,7 +1246,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                         logger.info(f"开始刮削 {len(file_list)} 个文件")
                         for sub_file_path in sorted(file_list):
                             sub_file_item = self.storagechain.get_file_item(
-                                storage=fileitem.storage, path=Path(sub_file_path)
+                                storage=storage, path=Path(sub_file_path)
                             )
                             if sub_file_item:
                                 self.scrape_metadata(
@@ -1412,6 +1417,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                     reuse_targets=targets[1:],
                 )
 
+    @storage_module_invocation()
     def scrape_metadata(
             self,
             fileitem: _SchemaFileItem,
@@ -1440,6 +1446,8 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         if not fileitem or not fileitem.path or not fileitem.storage:
             return False, "未提供有效的刮削文件路径和存储类型"
 
+        if parent is not None:
+            parent = self._bind_storage_fileitem(parent)
         filepath = Path(fileitem.path)
         is_music = (
             getattr(mediainfo, "type", None) == MediaType.MUSIC
@@ -1497,6 +1505,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         logger.info(f"{filepath.name} 刮削完成")
         return True, f"{filepath.name} 刮削完成"
 
+    @storage_module_invocation()
     def scrape_music_metadata(
             self,
             fileitem: _SchemaFileItem,
@@ -1680,6 +1689,17 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 kwargs["musicbrainz_release_id"] = release_id
             cache[key] = MediaChain().get_music_album(**kwargs)
         return cache[key]
+
+    @staticmethod
+    def _bind_storage_fileitem(item: _SchemaFileItem) -> _SchemaFileItem:
+        """
+        固定附加文件的账号，复用外层请求别名且不修改调用方缓存的原对象。
+
+        :param item: 父目录或显式音乐音轨
+        :return: 仅在旧类型需要绑定时返回副本
+        """
+        storage = StorageHelper().get_storage_id(item.storage or "local")
+        return item.model_copy(update={"storage": storage}) if storage != item.storage else item
 
     @staticmethod
     def _music_file_key(item: _SchemaFileItem) -> tuple[str, str]:
@@ -1940,7 +1960,9 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                     or not cls._is_music_audio_file(item.path or "")
             ):
                 continue
-            key = (item.storage or "local", Path(item.path).as_posix())
+            item_path = Path(item.path)
+            item = cls._bind_storage_fileitem(item)
+            key = (item.storage or "local", item_path.as_posix())
             if key in seen:
                 continue
             seen.add(key)

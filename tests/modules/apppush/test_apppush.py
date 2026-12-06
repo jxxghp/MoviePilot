@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, text
 
-from app.adapters.external.server import MoviePilotServerHelper
+from app.adapters.external.server import MoviePilotServerHelper, PushRelayError, RelayFieldRejectedError
 from app.api.dependencies.auth import get_current_active_user
 from app.api.endpoints import notification
 from app.modules.apppush import AppPushModule
@@ -109,6 +109,107 @@ def test_apppush_preserves_poster_and_keeps_invalid_images_out_of_relay(monkeypa
     assert payload["title"] == message.title and payload["body"] == message.text and payload["route"] == "/history"
     assert payload.get("image") == expected
     assert ("image" in payload) == (expected is not None)
+
+
+@pytest.mark.parametrize(("icon", "expected"), [
+    ("site:12", "site:12"),
+    ("plugin:Paramount+_A.png", "plugin:Paramount+_A.png"),
+    ("https://icons.test/plugin.png", "https://icons.test/plugin.png"),
+    ("site:0", None),
+    ("site:abc", None),
+    ("plugin:../secret.png", None),
+    ("plugin:", None),
+    ("data:image/png;base64,AA", None),
+    ("https://user:secret@icons.test/plugin.png", None),
+    ("https://icons.test/a b.png", None),
+    ("https://icons.test/" + "a" * 2048, None),
+    (None, None),
+])
+def test_apppush_forwards_only_resolvable_source_icons(monkeypatch, icon, expected):
+    """
+    来源图标与海报并存交接；格式不合法的图标引用被忽略且不阻断正文。
+    """
+    conf = NotificationConf(name="App", type="apppush", enabled=True, switchs=["站点"])
+    module = AppPushModule.__new__(AppPushModule)
+    module._channel = NotificationChannel.AppPush
+    module._configs = {conf.name: conf}
+    calls = []
+    monkeypatch.setattr(module, "get_configs", lambda: {conf.name: conf})
+    monkeypatch.setattr(module, "_request", lambda *args: calls.append(args) or {"accepted": 1})
+    message = Message(mtype=MessageType.SiteMessage, targets={"apppush": "a" * 32}, title="站点消息",
+                      text="正文", poster="https://images.test/poster.jpg", icon=icon)
+    message.set_notification_route_scope("user")
+    module.post_message(message)
+    assert len(calls) == 1
+    payload = calls[0][3]
+    assert payload["title"] == "站点消息" and payload["body"] == "正文"
+    assert payload["image"] == "https://images.test/poster.jpg"
+    assert payload.get("icon") == expected
+    assert ("icon" in payload) == (expected is not None)
+
+
+@pytest.mark.parametrize(("responses", "expected", "attempts"), [
+    ([RelayFieldRejectedError("字段拒绝"), {"total": 1, "accepted": 1}], ("confirmed", None), 2),
+    ([RelayFieldRejectedError("字段拒绝"), RelayFieldRejectedError("仍然拒绝")],
+     ("permanent_failure", "relay_rejected"), 2),
+    ([PushRelayError("限流", 429, 7)], ("retryable_failure", "rate_limited", None, 7), 1),
+    ([ValueError("结果未知")], ("unknown", "relay_unconfirmed"), 1),
+])
+def test_apppush_icon_fallback_preserves_tracked_delivery_status(monkeypatch, responses, expected, attempts):
+    """
+    来源图标兼容重试保留最终投递状态，限流及未知结果不因可选字段而重复发送。
+    """
+    module = AppPushModule.__new__(AppPushModule)
+    conf = NotificationConf(name="App", type="apppush", enabled=True)
+    payload = {"owner": "a" * 32, "title": "测试", "body": "正文", "route": "/", "icon": "https://icons.test/a.png"}
+    calls = []
+    outcomes = iter(responses)
+
+    def request(_conf, _method, _path, body):
+        """
+        记录真实请求体并依序模拟服务端明确拒绝、确认或未知结果。
+        """
+        calls.append(dict(body))
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(module, "_request", request)
+    assert module._submit_tracked(conf, payload) == expected
+    assert len(calls) == attempts
+    assert "icon" in payload and "icon" in calls[0]
+    if attempts == 2:
+        assert calls[1] == {key: value for key, value in payload.items() if key != "icon"}
+
+
+def test_apppush_resends_without_icon_when_relay_rejects_the_field(monkeypatch):
+    """
+    旧版 Server 以 422 拒绝来源图标时去掉图标重发一次；没有图标的拒绝不重试。
+    """
+    conf = NotificationConf(name="App", type="apppush", enabled=True, switchs=["站点"])
+    module = AppPushModule.__new__(AppPushModule)
+    module._channel = NotificationChannel.AppPush
+    module._configs = {conf.name: conf}
+    calls = []
+
+    def request(_conf, _method, _path, payload):
+        """
+        模拟只认识旧字段的 Server：带图标即拒绝，其余接受。
+        """
+        calls.append(dict(payload))
+        if "icon" in payload or payload["title"] == "非法":
+            raise RelayFieldRejectedError("私有通知服务请求失败（422）")
+        return {"accepted": 1}
+
+    monkeypatch.setattr(module, "get_configs", lambda: {conf.name: conf})
+    monkeypatch.setattr(module, "_request", request)
+    for title, icon in (("站点消息", "site:12"), ("非法", None)):
+        message = Message(mtype=MessageType.SiteMessage, targets={"apppush": "a" * 32}, title=title, text="正文", icon=icon)
+        message.set_notification_route_scope("user")
+        module.post_message(message)
+    assert [("icon" in call, call["title"]) for call in calls] == [(True, "站点消息"), (False, "站点消息"), (False, "非法")]
+    assert calls[1]["body"] == "正文" and calls[1]["route"] == "/?shotcut=message"
 
 
 @pytest.mark.parametrize("scope", [None, "user", "admin", "all"])

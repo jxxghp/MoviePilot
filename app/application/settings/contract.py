@@ -357,6 +357,12 @@ SYSTEMCONFIG_CONTRACTS: dict[SystemConfigKey, _SystemConfigContract] = {
         operations=("replace",),
         examples=([], ["{title}", "{year}"]),
     ),
+    SystemConfigKey.ContentVariantRules: _contract(
+        "recognition_words",
+        Optional[list[str] | str],
+        operations=("replace",),
+        examples=([], ["万事屋 => House", "跑男的料 => Extra"]),
+    ),
     SystemConfigKey.CustomIdentifiers: _managed_contract(
         "recognition_words",
         Optional[list[str]],

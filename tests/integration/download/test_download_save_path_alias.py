@@ -145,9 +145,48 @@ def test_path_like_input_keeps_original_error(value, message):
         validate_download_save_path(value)
 
 
+@pytest.mark.parametrize("root", ["F:/downloads/qb", r"F:\downloads\qb"])
+@pytest.mark.parametrize("value", ["F:/downloads/qb/剧集", r"F:\downloads\qb\剧集"])
+def test_windows_save_path_accepts_both_separators_in_configured_root(root, value):
+    """
+    Windows 下载目录在不同宿主系统上均接受两种分隔符，并输出下载器可识别的盘符路径。
+    """
+    directory = TransferDirectoryConf(name="NUC", storage="local", download_path=root)
+    with patch.object(DirectoryHelper, "get_download_dirs", return_value=[directory]):
+        assert validate_download_save_path(value) == "F:/downloads/qb/剧集"
+        assert validate_download_save_path("NUC") == "F:/downloads/qb"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        r"F:\downloads\qb\..\secret",
+        "F:/downloads/qb/../secret",
+        r"F:\downloads\qb2\movie",
+        r"G:\downloads\qb\movie",
+        r"F:downloads\qb",
+        r"\\server\share\qb",
+        r"smb:/downloads\qb",
+    ],
+)
+def test_windows_save_path_keeps_configured_directory_boundary(value):
+    """
+    接受盘符反斜杠不放开越界、相对路径、UNC 或远端存储的 POSIX 路径规则。
+    """
+    directory = TransferDirectoryConf(name="NUC", storage="local", download_path=r"F:\downloads\qb")
+    with patch.object(DirectoryHelper, "get_download_dirs", return_value=[directory]):
+        with pytest.raises(ValueError):
+            validate_download_save_path(value)
+
+
 @pytest.mark.parametrize(
     ("storage", "root", "expected_storage"),
-    [("local", "/downloads/tv", "local"), ("rclone", "/media/tv", "rclone"), ("local", "D:/Downloads", "local")],
+    [
+        ("local", "/downloads/tv", "local"),
+        ("rclone", "/media/tv", "rclone"),
+        ("local", "D:/Downloads", "local"),
+        ("local", r"D:\Downloads", "local"),
+    ],
 )
 def test_resolve_media_download_dir_appends_type_folder_for_alias(storage, root, expected_storage):
     """
@@ -161,7 +200,7 @@ def test_resolve_media_download_dir_appends_type_folder_for_alias(storage, root,
     media = MediaInfo(type=MediaType.TV, title="测试剧集")
     with patch.object(DirectoryHelper, "get_download_dirs", return_value=dirs):
         result = DownloadSubtitleOwner._resolve_media_download_dir(media, save_path="剧集库")
-    assert result == (expected_storage, Path(root) / MediaType.TV.value, "")
+    assert result == (expected_storage, Path(root.replace("\\", "/")) / MediaType.TV.value, "")
 
 
 def test_resolve_media_download_dir_surfaces_unknown_alias_error():
@@ -183,12 +222,13 @@ def test_specified_download_save_path_treats_blank_as_unspecified(value, expecte
     assert specified_download_save_path(value) == expected
 
 
-def test_resolve_media_download_dir_uses_default_dir_for_blank_save_path():
+@pytest.mark.parametrize("root", ["/downloads/tv", r"F:\downloads\qb"])
+def test_resolve_media_download_dir_uses_default_dir_for_blank_save_path(root):
     """
     空字符串保存目录走媒体默认下载目录，而不是报“保存路径不能为空”。
     """
-    default_dir = TransferDirectoryConf(name="剧集库", priority=1, storage="local", download_path="/downloads/tv")
+    default_dir = TransferDirectoryConf(name="剧集库", priority=1, storage="local", download_path=root)
     media = MediaInfo(type=MediaType.TV, title="测试剧集")
     with patch.object(DirectoryHelper, "get_download_dir", return_value=default_dir):
         result = DownloadSubtitleOwner._resolve_media_download_dir(media, save_path="")
-    assert result == ("local", Path("/downloads/tv"), "")
+    assert result == ("local", Path(root.replace("\\", "/")), "")
