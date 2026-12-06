@@ -182,6 +182,29 @@ function update_pending_state() {
     tr -d '\r\n' < "${UPDATE_PENDING_FILE}"
 }
 
+# uv 同步以 root 运行时，wheel 成员权限位可能原样落盘，留下 root:0700/0600
+# 文件；降权到 uid 1000 的后端随后无法读取 venv。同步成功后把 venv 权限
+# 归一为镜像出厂的可读状态（目录加 X、文件加 r），只放宽、不收紧。
+function normalize_venv_permissions() {
+    local venv_path="${VENV_PATH:-}"
+    [ -n "${venv_path}" ] || return 0
+    # 拒绝包含 .. 的路径，避免解析后指向系统目录。
+    case "${venv_path}" in
+        *..*) return 0 ;;
+    esac
+    venv_path="${venv_path%/}"
+    # 拒绝危险的 venv 根路径，避免递归改动系统目录。
+    case "${venv_path:-/}" in
+        /|/app|/public|/opt|/usr|/etc|/var|/home|/root) return 0 ;;
+    esac
+    [ -d "${venv_path}" ] || return 0
+    [ -f "${venv_path}/bin/python3" ] || return 0
+    if ! chmod -R a+rX "${venv_path}"; then
+        WARN "→ 虚拟环境权限归一失败，后端可能无法读取新安装的依赖：${venv_path}"
+    fi
+    return 0
+}
+
 function sync_project_dependencies_for() {
     local project_dir="$1"
     local legacy_runtime_selector
@@ -219,9 +242,20 @@ function sync_project_dependencies_for() {
         uv_cmd+=(--no-default-groups --group "${runtime_group}")
     fi
     uv_cmd+=("${UV_OPTIONS[@]}")
-    env "${PACKAGE_ENV[@]}" \
-        "UV_PROJECT_ENVIRONMENT=${VENV_PATH}" \
-        "UV_LINK_MODE=copy" "${uv_cmd[@]}"
+    # umask 只在同步子进程内生效，不改变调用方（容器入口）的进程 umask；
+    # 归一权限在同步成功后执行，失败的同步不触碰可能残缺的 venv。
+    local sync_status=0
+    (
+        umask "${UMASK:-000}"
+        env "${PACKAGE_ENV[@]}" \
+            "UV_PROJECT_ENVIRONMENT=${VENV_PATH}" \
+            "UV_LINK_MODE=copy" "${uv_cmd[@]}"
+    ) || sync_status=$?
+    if [ "${sync_status}" -ne 0 ]; then
+        return "${sync_status}"
+    fi
+    normalize_venv_permissions
+    return 0
 }
 
 function restore_project_dependencies() {

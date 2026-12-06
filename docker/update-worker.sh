@@ -6,6 +6,9 @@ set -u
 VENV_PATH="${VENV_PATH:-/opt/venv}"
 CONFIG_DIR="${CONFIG_DIR:-/config}"
 export VENV_PATH CONFIG_DIR
+# root 安装器解压的源码和控制脚本不能由运行用户改写；
+# venv 的可读权限在依赖同步成功后单独归一，不复用后端的 UMASK。
+umask 022
 SUPERVISOR_CONFIG="/etc/supervisor/supervisord.conf"
 RESTART_REQUEST_FILE="${CONFIG_DIR}/temp/moviepilot.pending_supervisor_restart"
 INSTALL_MANIFEST="${CONFIG_DIR}/temp/moviepilot-update/install.json"
