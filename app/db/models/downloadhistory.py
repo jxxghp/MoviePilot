@@ -1,17 +1,25 @@
-import time
-from typing import Any, List, Optional
+"""
+下载历史及关联文件列表的 ORM 模型与会话内数据操作。
 
-from sqlalchemy import JSON, Index, Integer, String, delete, func, select, update
+会话及事务由调用方管理，本模块不负责提交或回滚。
+"""
+
+import time
+from typing import Any, List, Optional, Self
+
+from sqlalchemy import JSON, ColumnElement, Index, Integer, String, delete, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Mapped, Session, mapped_column
+from sqlalchemy.orm import InstrumentedAttribute, Mapped, Session, mapped_column
 
 from app.db.base import Base, execute_dml, get_id_column
 from app.db.models._constraints import media_identity_constraint
 from app.schemas.types import MediaSource
 
 
-def _title_like(column, title: str):
-    """构造跨数据库大小写不敏感的标题匹配条件。"""
+def _title_like(column: InstrumentedAttribute[str], title: str) -> ColumnElement[bool]:
+    """
+    构造跨数据库大小写不敏感的标题匹配条件。
+    """
     return column.ilike(f"%{title}%")
 
 
@@ -33,9 +41,9 @@ class DownloadHistory(Base):
     media_id: Mapped[Optional[str]] = mapped_column(String, index=True)
     # 音乐实体类型：recording 单曲、album 专辑
     music_type: Mapped[Optional[str]] = mapped_column(String)
-    # Sxx
+    # 下载资源的季范围文本，使用 Sxx 格式。
     seasons: Mapped[Optional[str]] = mapped_column(String)
-    # Exx
+    # 下载资源的集范围文本，使用 Exx 格式。
     episodes: Mapped[Optional[str]] = mapped_column(String)
     # 背景图
     image: Mapped[Optional[str]] = mapped_column(String)
@@ -84,17 +92,32 @@ class DownloadHistory(Base):
     )
 
     @classmethod
-    def get_by_hash(cls, db: Session, download_hash: str):
-        return db.execute(
+    def get_by_hash(cls, db: Session, download_hash: str) -> Optional["DownloadHistory"]:
+        """
+        按下载任务哈希读取登记时间最新的下载历史。
+
+        登记时间只精确到秒，同一秒内对同一任务的多次登记（例如同一季包连续追加两集）以主键为准，
+        保证总能读到最后写入的一条；已有任务的"确认选中记录"依赖这一点（见下载链历史登记）。
+        """
+        history: Optional[DownloadHistory] = db.execute(
             select(DownloadHistory)
             .where(DownloadHistory.download_hash == download_hash)
-            .order_by(DownloadHistory.date.desc())
+            .order_by(DownloadHistory.date.desc(), DownloadHistory.id.desc())
+            .limit(1)
         ).scalars().first()
+        return history
 
     @classmethod
-    def get_by_hashes(cls, db: Session, download_hashes: List[str]):
+    def get_by_hashes(
+        cls, db: Session, download_hashes: List[str], *, downloader: Optional[str] = None,
+    ) -> list["DownloadHistory"]:
         """
         批量查询多个下载任务的最新历史记录，避免在上层形成 N+1 查询。
+
+        :param db: 调用方持有的同步数据库会话
+        :param download_hashes: 待批量查询的下载任务哈希标识
+        :param downloader: 选取最新记录前限定下载器实例名称；None 表示跨实例查询
+        :return: 按请求顺序返回的最新历史列表，每个哈希最多一条
         """
         normalized_hashes = []
         seen_hashes = set()
@@ -107,10 +130,12 @@ class DownloadHistory(Base):
         if not normalized_hashes:
             return []
 
+        statement = select(DownloadHistory).where(DownloadHistory.download_hash.in_(normalized_hashes))
+        if downloader is not None:
+            statement = statement.where(DownloadHistory.downloader == downloader)
         histories = db.execute(
-            select(DownloadHistory)
-            .where(DownloadHistory.download_hash.in_(normalized_hashes))
-            .order_by(DownloadHistory.download_hash, DownloadHistory.date.desc())
+            # 登记时间只精确到秒，同一秒内的多条记录以主键为准，与 get_by_hash 的"最新"口径一致。
+            statement.order_by(DownloadHistory.download_hash, DownloadHistory.date.desc(), DownloadHistory.id.desc())
         ).scalars().all()
         latest_histories = {}
         for history in histories:
@@ -127,8 +152,10 @@ class DownloadHistory(Base):
     def get_by_media_identity(
             cls, db: Session, media_source: MediaSource, media_id: str,
             music_type: Optional[str] = None,
-    ):
-        """按规范媒体身份查询下载历史。"""
+    ) -> list["DownloadHistory"]:
+        """
+        按规范媒体身份查询下载历史。
+        """
         if not media_source or media_id is None or not str(media_id).strip():
             return []
         statement = select(DownloadHistory).where(
@@ -142,7 +169,10 @@ class DownloadHistory(Base):
     @classmethod
     def list_by_page(
         cls, db: Session, page: int = 1, count: int = 30
-    ):
+    ) -> list["DownloadHistory"]:
+        """
+        按时间和主键倒序分页读取下载历史。
+        """
         return list(db.execute(
             select(DownloadHistory)
             .order_by(DownloadHistory.date.desc(), DownloadHistory.id.desc())
@@ -152,10 +182,16 @@ class DownloadHistory(Base):
 
     @classmethod
     async def async_list_by_page(
-        cls, db: AsyncSession, page: int = 1, count: int = 30
-    ):
+        cls, db: AsyncSession, page: int = 1, count: int = 30, *, username: str | None = None,
+    ) -> list[Self]:
+        """
+        异步按时间和主键倒序分页读取下载历史。
+        """
+        statement = select(cls)
+        if username is not None:
+            statement = statement.where(cls.username == username)
         result = await db.execute(
-            select(cls)
+            statement
             .order_by(cls.date.desc(), cls.id.desc())
             .offset((page - 1) * count)
             .limit(count)
@@ -169,7 +205,10 @@ class DownloadHistory(Base):
         title: str,
         page: int = 1,
         count: int = 30,
-    ):
+    ) -> list[Self]:
+        """
+        异步按标题模糊匹配并分页读取下载历史。
+        """
         query = (
             select(cls).filter(_title_like(cls.title, title)).order_by(cls.date.desc())
         )
@@ -178,24 +217,38 @@ class DownloadHistory(Base):
         return list(result.scalars().all())
 
     @classmethod
-    async def async_count(cls, db: AsyncSession):
-        result = await db.execute(select(func.count(cls.id)))
-        return result.scalar()
+    async def async_count(cls, db: AsyncSession, *, username: str | None = None) -> int:
+        """
+        异步统计下载历史总数，空表返回零。
+        """
+        statement = select(func.count(cls.id))
+        if username is not None:
+            statement = statement.where(cls.username == username)
+        result = await db.execute(statement)
+        count: int = result.scalar()
+        return count
 
     @classmethod
-    async def async_count_by_title(cls, db: AsyncSession, title: str):
+    async def async_count_by_title(cls, db: AsyncSession, title: str) -> int:
+        """
+        异步统计标题模糊匹配的下载历史数量。
+        """
         result = await db.execute(
             select(func.count(cls.id)).filter(_title_like(cls.title, title))
         )
-        return result.scalar()
+        count: int = result.scalar()
+        return count
 
     @classmethod
-    def get_by_path(cls, db: Session, path: str):
-        """保存目录被多次下载复用时，按登记顺序返回最新历史。"""
-        return db.execute(
+    def get_by_path(cls, db: Session, path: str) -> Optional["DownloadHistory"]:
+        """
+        保存目录被多次下载复用时，按登记顺序返回最新历史。
+        """
+        history: Optional[DownloadHistory] = db.execute(
             select(DownloadHistory).where(DownloadHistory.path == path)
             .order_by(DownloadHistory.id.desc()).limit(1)
         ).scalars().first()
+        return history
 
     @classmethod
     def get_last_by(
@@ -208,7 +261,7 @@ class DownloadHistory(Base):
         episode: Optional[str] = None,
         media_source: Optional[MediaSource] = None,
         media_id: Optional[str] = None,
-    ):
+    ) -> list["DownloadHistory"]:
         """
         按媒体身份、季集或标题年份查询下载记录。
         """
@@ -235,11 +288,12 @@ class DownloadHistory(Base):
         ).scalars().all())
 
     @classmethod
-    def list_by_user_date(cls, db: Session, date: str, username: Optional[str] = None):
+    def list_by_user_date(cls, db: Session, date: str, username: Optional[str] = None) -> list["DownloadHistory"]:
         """
         查询某用户某时间之前的下载历史。
 
         条件是 date < 传入时刻，等于该时刻的那条不计入；oper 层的同名方法描述一致。
+
         :param db: 数据库会话
         :param date: 时间水位，取该时刻之前的记录
         :param username: 下载用户，不传则跨用户返回
@@ -261,7 +315,7 @@ class DownloadHistory(Base):
         media_source: MediaSource,
         media_id: str,
         seasons: Optional[str] = None,
-    ):
+    ) -> list["DownloadHistory"]:
         """
         查询某时间之后的下载历史
         """
@@ -278,7 +332,10 @@ class DownloadHistory(Base):
         ).scalars().all())
 
     @classmethod
-    def list_by_type(cls, db: Session, mtype: str, days: int):
+    def list_by_type(cls, db: Session, mtype: str, days: int) -> list["DownloadHistory"]:
+        """
+        读取指定媒体类型在最近若干天内的下载历史。
+        """
         return list(db.execute(
             select(DownloadHistory).where(
                 DownloadHistory.type == mtype,
@@ -302,7 +359,7 @@ class DownloadHistory(Base):
         ids = db.execute(
             select(cls.id)
             .where(cls.date < before_time)
-            .order_by(cls.id.asc())
+            .order_by(cls.date.asc(), cls.id.asc())
             .limit(limit)
         ).scalars().all()
         if not ids:
@@ -340,25 +397,39 @@ class DownloadFiles(Base):
     )
 
     @classmethod
-    def get_by_hash(cls, db: Session, download_hash: str, state: Optional[int] = None):
+    def get_by_hash(cls, db: Session, download_hash: str, state: Optional[int] = None) -> list[Self]:
+        """
+        按下载任务哈希读取文件列表，可选限定文件状态。
+        """
         statement = select(cls).where(cls.download_hash == download_hash)
         if state is not None:
             statement = statement.where(cls.state == state)
         return list(db.execute(statement).scalars().all())
 
     @classmethod
-    def get_by_fullpath(cls, db: Session, fullpath: str, all_files: bool = False):
-        result = db.execute(
-            select(cls).where(cls.fullpath == fullpath).order_by(cls.id.desc())
-        ).scalars()
-        return list(result.all()) if all_files else result.first()
+    def get_by_fullpath(cls, db: Session, fullpath: str, all_files: bool = False) -> list[Self] | Self | None:
+        """
+        按完整路径返回最新记录，或在 all_files 为真时返回全部记录。
+        """
+        statement = select(cls).where(cls.fullpath == fullpath).order_by(cls.id.desc())
+        if not all_files:
+            statement = statement.limit(1)
+        result = db.execute(statement).scalars()
+        files: list[Self] | Self | None = list(result.all()) if all_files else result.first()
+        return files
 
     @classmethod
-    def get_by_savepath(cls, db: Session, savepath: str):
+    def get_by_savepath(cls, db: Session, savepath: str) -> list[Self]:
+        """
+        读取同一保存目录下的全部下载文件记录。
+        """
         return list(db.execute(select(cls).where(cls.savepath == savepath)).scalars().all())
 
     @classmethod
-    def delete_by_fullpath(cls, db: Session, fullpath: str):
+    def delete_by_fullpath(cls, db: Session, fullpath: str) -> None:
+        """
+        把完整路径匹配的正常文件标记为删除，保留历史记录。
+        """
         db.execute(
             update(cls).where(cls.fullpath == fullpath, cls.state == 1).values(state=0)
         )
@@ -375,13 +446,14 @@ class DownloadFiles(Base):
         downloadfiles 没有时间字段，无法安全地按时间直接裁剪，
         因此只清理明确失去父记录的孤儿数据。
         """
+        parent_exists = exists(
+            select(DownloadHistory.id).where(
+                DownloadHistory.download_hash == cls.download_hash
+            )
+        )
         ids = db.execute(
             select(cls.id)
-            .outerjoin(
-                DownloadHistory,
-                DownloadHistory.download_hash == cls.download_hash,
-            )
-            .where(DownloadHistory.id.is_(None))
+            .where(~parent_exists)
             .order_by(cls.id.asc())
             .limit(limit)
         ).scalars().all()

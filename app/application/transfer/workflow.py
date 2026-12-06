@@ -14,10 +14,14 @@ TransferJob / TransferJobTask，那两个用 app.schemas 的同名 DTO——一�
 视图，分开表达之后两边都不必再迁就对方。
 """
 from typing import (
+    Any,
     Callable,
     List,
+    Optional,
+    Tuple,
 )
 
+from app.application.storage import StorageSnapshot
 from app.application.transfer.feedback import TransferFailureNotification
 from app.application.transfer.jobs import (
     DirectorySize,
@@ -29,6 +33,7 @@ from app.application.transfer.models import (
     TRANSFER_ADMISSION_ACCEPTED,
     TRANSFER_ADMISSION_PLANNED,
     TRANSFER_ADMISSION_PROVIDER_PENDING,
+    TRANSFER_PLAN_CHECKPOINT_CLASSIFICATION_VERSION,
     TRANSFER_PLAN_CHECKPOINT_LEGACY_VERSION,
     TRANSFER_PLAN_CHECKPOINT_VERSION,
     TRANSFER_PLANNING_INPUT_VERSION,
@@ -63,6 +68,7 @@ __all__ = [
     "TRANSFER_ADMISSION_ACCEPTED",
     "TRANSFER_ADMISSION_PLANNED",
     "TRANSFER_ADMISSION_PROVIDER_PENDING",
+    "TRANSFER_PLAN_CHECKPOINT_CLASSIFICATION_VERSION",
     "TRANSFER_PLAN_CHECKPOINT_LEGACY_VERSION",
     "TRANSFER_PLAN_CHECKPOINT_VERSION",
     "TRANSFER_PLANNING_INPUT_VERSION",
@@ -85,11 +91,25 @@ __all__ = [
     "TransferTask",
     "build_transfer_failure_group_key",
     "TransferQueueService",
+    "bind_transfer_storage_identity",
 ]
 
 
+def bind_transfer_storage_identity(task: TransferTask, snapshot: Optional[StorageSnapshot] = None) -> None:
+    """
+    在新任务登记前固定账号，恢复及已绑定任务不再读取当前配置。
+
+    :param task: 即将登记作业视图或持久准入的工作项
+    :param snapshot: 工作流入口已固定的身份表；直接入队时读取一次
+    """
+    if task.needs_storage_identity:
+        task.bind_storage_identity(snapshot if snapshot is not None else StorageSnapshot.capture())
+
+
 class TransferQueueService:
-    """协调整理任务登记、入队、移除和队列视图查询。"""
+    """
+    协调整理任务登记、入队、移除和队列视图查询。
+    """
 
     def __init__(
             self,
@@ -102,8 +122,13 @@ class TransferQueueService:
             remove_task: Callable[[FileItem], None],
             list_tasks: Callable[[], List[TransferJob]],
             expire_tasks: Callable[[], None],
+            list_tasks_page: Optional[
+                Callable[[int, int], Tuple[List[Any], int]]
+            ] = None,
     ) -> None:
-        """保存队列用例依赖，避免 Application 服务绑定具体线程队列实现。"""
+        """
+        保存队列用例依赖，避免 Application 服务绑定具体线程队列实现。
+        """
         self._register_task = register_task
         self._admit_task = admit_task
         self._enqueue = enqueue
@@ -112,9 +137,12 @@ class TransferQueueService:
         self._remove_task = remove_task
         self._list_tasks = list_tasks
         self._expire_tasks = expire_tasks
+        self._list_tasks_page = list_tasks_page
 
     def put(self, task: TransferTask, callback: TransferCallback) -> bool:
-        """先持久化准入事实再入队；任何前置失败都撤销内存作业视图。"""
+        """
+        先持久化准入事实再入队；任何前置失败都撤销内存作业视图。
+        """
         if not task or not self._register_task(task):
             return False
         try:
@@ -135,11 +163,30 @@ class TransferQueueService:
         return True
 
     def remove(self, fileitem: FileItem) -> None:
-        """从整理任务视图移除指定文件。"""
+        """
+        从整理任务视图移除指定文件。
+        """
         if fileitem:
             self._remove_task(fileitem)
 
     def list(self) -> List[TransferJob]:
-        """先处理失活任务，再返回当前整理作业视图。"""
+        """
+        先处理失活任务，再返回当前整理作业视图。
+        """
         self._expire_tasks()
         return self._list_tasks()
+
+    def list_page(self, page: int, count: int) -> Tuple[List[Any], int]:
+        """
+        返回受限队列快照，避免前端请求触发全量 DTO 序列化。
+        """
+        if page < 1 or count < 1:
+            raise ValueError("队列分页参数必须为正数")
+
+        self._expire_tasks()
+        if self._list_tasks_page is not None:
+            return self._list_tasks_page(page, count)
+
+        tasks = self._list_tasks()
+        start = (page - 1) * count
+        return tasks[start:start + count], len(tasks)

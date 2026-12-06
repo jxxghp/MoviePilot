@@ -1,4 +1,6 @@
-"""插件继承的契约基类与插件处理链。"""
+"""
+插件继承的契约基类与插件处理链。
+"""
 
 from abc import ABCMeta, abstractmethod
 from pathlib import Path
@@ -11,6 +13,7 @@ from app.db.oper.plugininstance import PluginInstanceOper
 from app.db.oper.systemconfig import SystemConfigOper
 from app.db.plugin.container import PluginDatabaseHandle
 from app.db.plugin.registry import get_database as get_plugin_database
+from app.domain.plugin import plugin_notification_icon_reference
 from app.runtime.events import EventManager
 from app.schemas.message import Message
 from app.schemas.types import MessageType, NotificationChannel
@@ -46,6 +49,9 @@ class _PluginBase(metaclass=ABCMeta):
     is_clone: bool = False
 
     def __init__(self) -> None:
+        """
+        创建插件链入口并初始化插件数据访问对象。
+        """
         # 插件数据
         self.plugindata = PluginDataOper()
         # 处理链
@@ -106,15 +112,22 @@ class _PluginBase(metaclass=ABCMeta):
     @abstractmethod
     def get_api(self) -> List[Dict[str, Any]]:
         """
-        注册插件API
+        声明由宿主统一注册的插件 API。
+
+        auth 可省略，宿主默认使用 apikey；bear 使用登录令牌。allow_anonymous=True
+        可显式声明匿名接口。这两个扩展字段仅由宿主消费，不是 FastAPI 路由参数。
+        插件安装、重载后宿主会刷新路由，插件无需自行创建 APIRouter 重复注册。
+
         [{
             "path": "/xx",
             "endpoint": self.xxx,
             "methods": ["GET", "POST"],
-            "auth: "apikey",  # 鉴权类型：apikey/bear
+            "auth": "apikey",
             "summary": "API名称",
             "description": "API说明"
         }]
+
+        :return: 插件接口声明列表；没有接口时返回空列表
         """
         pass
 
@@ -186,6 +199,29 @@ class _PluginBase(metaclass=ABCMeta):
         """
         pass
 
+    def get_widgets(self) -> Optional[List[Dict[str, Any]]]:
+        """
+        声明插件提供的移动端桌面小组件元信息。
+
+        每项至少包含插件内唯一的 ``key`` 与展示名称 ``name``，可选提供 ``description``、
+        ``kind``（``metrics``、``list``、``poster``、``nowPlaying`` 或 ``custom``）和建议刷新秒数 ``refresh``。
+
+        :return: 小组件声明字典列表；未提供专属声明时返回 None
+        """
+        pass
+
+    def get_widget_data(self, key: str = "") -> Optional[Dict[str, Any]]:
+        """
+        返回指定桌面小组件的只读展示数据或声明式布局节点树。
+
+        返回字典可包含 ``title``、``subtitle``、``kind``、``metrics``、``items``、
+        ``layout`` 或按尺寸区分的 ``layouts``；宿主会对体积、层级深度和链接执行有界清洗。
+
+        :param key: 插件内声明的小组件标识，缺省为空字符串以兼容单卡片实现
+        :return: 小组件快照字典；当前无可展示数据时返回 None
+        """
+        pass
+
     def get_auth_providers(self) -> Optional[List[Dict[str, Any]]]:
         """
         声明插件提供的登录认证入口。
@@ -197,6 +233,36 @@ class _PluginBase(metaclass=ABCMeta):
             "icon": "mdi-openid",
             "component": "AuthPage",
             "enabled": True
+        }]
+        """
+        pass
+
+    def get_agent_pets(self) -> Optional[List[Dict[str, Any]]]:
+        """
+        声明插件提供的 Agent 助手形象，仅对已启用的 Vue 联邦插件生效。
+
+        每项字段：
+        - key：插件内唯一，匹配 ``[a-z0-9_-]{1,32}``（必填）
+        - name：展示名（必填）
+        - description：一句话说明
+        - mode：``stage``（插件拥有角色和整个视口图层）或 ``renderer``
+          （宿主负责入口行为，插件只负责绘制），默认 ``renderer``
+        - component：联邦暴露名，默认 ``AgentPet``（即 ``./AgentPet``）
+        - api_version：形象契约版本，默认 1；前端忽略不认识的版本
+        - preview：预览图，相对插件联邦产物目录的路径，或 ``http(s)://``、``data:`` URL
+        - avatar：方形头像，用于 Agent 面板头部与消息头像，路径规则同 preview
+        - bubbles：仅 stage 模式，``host``（插件上报锚点、宿主画气泡，默认）或 ``self``
+        - random_actions：仅 renderer 模式，宿主随机动作的候选名单
+
+        任一字段非法的项会被宿主丢弃并记录警告，同一插件内重复的 key 只保留第一项。
+
+        返回示例：
+        [{
+            "key": "chibi",
+            "name": "Q 版看板娘",
+            "mode": "stage",
+            "preview": "preview.png",
+            "avatar": "avatar.png"
         }]
         """
         pass
@@ -357,7 +423,7 @@ class _PluginBase(metaclass=ABCMeta):
         """
         获取插件数据
         :param key: 数据key
-        :param plugin_id: plugin_id
+        :param plugin_id: 数据所属插件标识；为空时使用当前插件类名
         """
         if not plugin_id:
             plugin_id = self.__class__.__name__
@@ -381,7 +447,7 @@ class _PluginBase(metaclass=ABCMeta):
         """
         删除插件数据
         :param key: 数据key
-        :param plugin_id: plugin_id
+        :param plugin_id: 数据所属插件标识；为空时使用当前插件类名
         """
         if not plugin_id:
             plugin_id = self.__class__.__name__
@@ -390,18 +456,32 @@ class _PluginBase(metaclass=ABCMeta):
     def post_message(self, channel: Optional[NotificationChannel] = None,
                      mtype: Optional[MessageType] = None,
                      title: Optional[str] = None,
-                     text: Optional[str] = None, image: Optional[str] = None, link: Optional[str] = None,
+                     text: Optional[str] = None, image: Optional[Union[str, Path]] = None, link: Optional[str] = None,
                      userid: Optional[str] = None, username: Optional[str] = None,
+                     *, native_image: bool = False, file_path: Optional[Union[str, Path]] = None, file_name: Optional[str] = None,
                      **kwargs: Any) -> None:
         """
-        发送消息
+        发送消息，沿用宿主通知开关和收件人路由。
+
+        :param native_image: 将 image 作为完整 JPG/PNG 原图发送；支持 HTTP(S)、Base64 或本地路径，无需判断渠道
+        :param file_path: 本地附件路径；宿主负责渠道上传，发送后保留源文件
+        :param file_name: 可选的附件展示名；为空时使用源文件名
+        :param kwargs: 可传 rich_content 通用结构化通知；宿主按渠道能力排版，不支持附件的渠道明确提示。
+            可传 icon 覆盖来源图标引用，缺省使用插件自身图标
         """
         if not link:
             link = settings.MP_DOMAIN(f"#/plugins?tab=installed&id={self.__class__.__name__}")
+        if not kwargs.get("icon"):
+            kwargs["icon"] = plugin_notification_icon_reference(getattr(self, "plugin_icon", None))
         self.chain.post_message(Message(
             channel=channel, mtype=mtype, title=title, text=text,
-            image=image, link=link, userid=userid, username=username, **kwargs
+            image=str(image) if image is not None else None, native_image=native_image,
+            file_path=str(file_path) if file_path is not None else None, file_name=file_name,
+            link=link, userid=userid, username=username, **kwargs
         ))
 
     def close(self) -> None:
+        """
+        保留插件资源释放钩子，具体插件可覆盖实现。
+        """
         pass

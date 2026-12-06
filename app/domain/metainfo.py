@@ -1,3 +1,7 @@
+"""
+统一媒体名称与路径解析入口，协调可选加速器和 Python 回退解析。
+"""
+
 import hashlib
 import logging
 from dataclasses import dataclass
@@ -13,7 +17,7 @@ from app.domain.meta.infopath import (
     should_use_parent_title_for_file_stem,
 )
 from app.domain.meta.metaanime import MetaAnime
-from app.domain.meta.metabase import MetaBase
+from app.domain.meta.metabase import MetaBase, refine_subtitle_period_episode
 from app.domain.meta.metamusic import MetaMusic, infer_audio_lossless, normalize_audio_format
 from app.domain.meta.metavideo import MetaVideo
 from app.domain.meta.releasegroup import ReleaseGroupsMatcher
@@ -22,18 +26,29 @@ from app.domain.meta.runtime import (
     get_media_extensions,
     get_metainfo_accelerator,
 )
-from app.domain.meta.words import WordsMatcher, get_custom_words
+from app.domain.meta.variant import (
+    ContentVariantMatcher,
+    clear_content_variant_cache,
+    get_content_variant_rules,
+)
+from app.domain.meta.words import (
+    WordsMatcher,
+    get_custom_words,
+    normalize_global_custom_words,
+    resolve_custom_words,
+)
 from app.schemas.media import normalize_media_source, resolve_media_identity
 from app.schemas.types import MediaSource, MediaType
 
-_ANIME_BRACKET_RE = re.compile(r'【[+0-9XVPI-]+】\s*【', re.IGNORECASE)
+# 分辨率标签中的 p/i 不是集数或罗马数字证据，不能仅凭后续方括号进入动漫解析。
+_ANIME_BRACKET_RE = re.compile(r'【(?!\d+[PI]】)[+0-9XVPI-]+】\s*【', re.IGNORECASE)
 _ANIME_DASH_EPISODE_RE = re.compile(r'\s+-\s+[\dv]{1,4}\s+', re.IGNORECASE)
 _VIDEO_SEASON_EPISODE_RE = re.compile(
     r"S\d{2}\s*-\s*S\d{2}|S\d{2}|\s+S\d{1,2}|"
     r"EP?\d{2,4}\s*-\s*EP?\d{2,4}|EP?\d{2,4}|\s+EP?\d{1,4}",
     re.IGNORECASE,
 )
-_ANIME_SQUARE_BRACKET_RE = re.compile(r'\[[+0-9XVPI-]+]\s*\[', re.IGNORECASE)
+_ANIME_SQUARE_BRACKET_RE = re.compile(r'\[(?!\d+[PI]])[+0-9XVPI-]+]\s*\[', re.IGNORECASE)
 
 _BRACED_METAINFO_RE = re.compile(r'(?<={\[)[\W\w]+(?=]})')
 _BRACED_TMDBID_RE = re.compile(r'(?<=tmdbid=)\d+')
@@ -77,6 +92,13 @@ _EXTENDED_MEDIA_ID_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _GENERIC_MEDIA_ID_TAG_RE = re.compile(r'(?:^|[;\[])media_(?:source|id)=', re.IGNORECASE)
+# 季目录全名带年份（如 Season 5 (2026)，重命名规则会生成此类目录名）：
+# Rust 加速器（moviepilot-rust 0.3.13）仍把拼写出的季名误读为剧集名，
+# 必须由 Python 参考解析器处理；待 Rust 侧修复后可移除该分流（issue #7514）。
+_SEASON_DIR_WITH_YEAR_RE = re.compile(
+    r"^(?:Season\s+|S)(\d{1,3})\s*\(\d{4}\)$",
+    re.IGNORECASE,
+)
 _RUST_PARSE_OPTIONS_CACHE_KEY = "_cache_key"
 logger = logging.getLogger(__name__)
 
@@ -96,7 +118,16 @@ _LEGACY_ID_KEYS = (
 
 @dataclass(frozen=True, slots=True)
 class _PreparedMetaInput:
-    """Python 回退解析的阶段输入，保留原文与预处理结果之间的明确边界。"""
+    """
+    Python 回退解析的阶段输入，保留原文与预处理结果之间的明确边界。
+
+    :param original_title: 未经识别词处理的原始标题
+    :param parsed_title: 完成预处理后交给 Python 解析器的标题
+    :param subtitle: 用于补充季集和资源信息的副标题；未提供时为 None
+    :param isfile: 输入是否为文件名或文件路径
+    :param apply_words: 实际应用的识别词记录，保持应用顺序
+    :param explicit_metainfo: 标题中显式声明的媒体身份和剧集组信息
+    """
 
     original_title: str
     parsed_title: str
@@ -106,7 +137,7 @@ class _PreparedMetaInput:
     explicit_metainfo: Mapping[str, Any]
 
 
-def _empty_metainfo() -> dict:
+def _empty_metainfo() -> dict[str, Any]:
     """
     返回媒体标签的默认结构，避免不同识别请求之间共享可变状态。
     """
@@ -124,7 +155,7 @@ def _empty_metainfo() -> dict:
     }
 
 
-def _normalize_metainfo_identity(metainfo: dict) -> dict:
+def _normalize_metainfo_identity(metainfo: dict[str, Any]) -> dict[str, Any]:
     """
     将解析器输出归一为唯一媒体身份，并移除历史来源专用字段。
 
@@ -146,7 +177,9 @@ def _normalize_metainfo_identity(metainfo: dict) -> dict:
     return normalized
 
 
-def _apply_range_total(metainfo: dict, begin_key: str, end_key: str, total_key: str) -> None:
+def _apply_range_total(
+    metainfo: dict[str, Any], begin_key: str, end_key: str, total_key: str
+) -> None:
     """
     计算季/集范围总数；保留原有倒序输入自动交换的兼容行为。
     """
@@ -158,13 +191,16 @@ def _apply_range_total(metainfo: dict, begin_key: str, end_key: str, total_key: 
         metainfo[total_key] = 1
 
 
-def _rust_parse_options_cache_key(options: dict) -> str:
+def _rust_parse_options_cache_key(options: dict[str, Any]) -> str:
     """
     生成 Rust Meta 配置缓存键，避免扩展层每次重新展开大配置。
     """
     digest = hashlib.blake2b(digest_size=16)
 
-    def update(value) -> None:
+    def update(value: object) -> None:
+        """
+        将选项值及分隔符写入缓存摘要，避免相邻值直接拼接产生歧义。
+        """
         digest.update(repr(value).encode("utf-8"))
         digest.update(b"\0")
 
@@ -173,6 +209,7 @@ def _rust_parse_options_cache_key(options: dict) -> str:
     update(tuple(options.get("media_exts") or []))
     update(options.get("release_groups") or "")
     update(tuple(options.get("customization") or []))
+    update(tuple(options.get("content_variant_rules") or []))
     update(tuple(sorted(
         (str(key), str(value))
         for key, value in streaming_platforms.items()
@@ -180,7 +217,7 @@ def _rust_parse_options_cache_key(options: dict) -> str:
     return digest.hexdigest()
 
 
-def _find_metainfo_python(title: str) -> Tuple[str, dict]:
+def _find_metainfo_python(title: str) -> Tuple[str, dict[str, Any]]:
     """
     使用 Python 解析标题中的显式媒体标签，作为 Rust 入口不可用时的兜底。
     """
@@ -200,7 +237,6 @@ def _find_metainfo_python(title: str) -> Tuple[str, dict]:
                     normalized_id = legacy_match.group(0)
                     if normalized_id.isdigit() and normalized_id != "0":
                         legacy_identities[source] = normalized_id
-            # 查找媒体类型
             mtype = _BRACED_TYPE_RE.search(result)
             if mtype:
                 media_type = mtype.group(0)
@@ -208,25 +244,21 @@ def _find_metainfo_python(title: str) -> Tuple[str, dict]:
                     metainfo['type'] = MediaType.MOVIE
                 elif media_type == "tv":
                     metainfo['type'] = MediaType.TV
-            # 查找剧集组
             episode_group = _BRACED_EPISODE_GROUP_RE.search(result)
             if episode_group:
                 metainfo['episode_group'] = episode_group.group(1)
-            # 查找季信息
             begin_season = _BRACED_BEGIN_SEASON_RE.search(result)
             if begin_season and begin_season.group(0).isdigit():
                 metainfo['begin_season'] = int(begin_season.group(0))
             end_season = _BRACED_END_SEASON_RE.search(result)
             if end_season and end_season.group(0).isdigit():
                 metainfo['end_season'] = int(end_season.group(0))
-            # 查找集信息
             begin_episode = _BRACED_BEGIN_EPISODE_RE.search(result)
             if begin_episode and begin_episode.group(0).isdigit():
                 metainfo['begin_episode'] = int(begin_episode.group(0))
             end_episode = _BRACED_END_EPISODE_RE.search(result)
             if end_episode and end_episode.group(0).isdigit():
                 metainfo['end_episode'] = int(end_episode.group(0))
-            # 去除title中该部分
             if (
                 legacy_matches
                 or mtype
@@ -255,15 +287,15 @@ def _find_metainfo_python(title: str) -> Tuple[str, dict]:
                 break
 
     for source_name, patterns in _EXTENDED_MEDIA_ID_RE_LIST.items():
-        source = normalize_media_source(source_name)
-        if not source or source in legacy_identities:
+        extended_source = normalize_media_source(source_name)
+        if not extended_source or extended_source in legacy_identities:
             continue
         for media_id_re in patterns:
             media_id_match = media_id_re.search(title)
             if not media_id_match:
                 continue
             if media_id_match.group(1) != "0":
-                legacy_identities[source] = media_id_match.group(1)
+                legacy_identities[extended_source] = media_id_match.group(1)
             title = media_id_re.sub('', title).strip()
             break
 
@@ -275,7 +307,6 @@ def _find_metainfo_python(title: str) -> Tuple[str, dict]:
     metainfo['media_source'] = media_source
     metainfo['media_id'] = media_id
 
-    # 计算季集总数
     _apply_range_total(metainfo, 'begin_season', 'end_season', 'total_season')
     _apply_range_total(metainfo, 'begin_episode', 'end_episode', 'total_episode')
     return title, _normalize_metainfo_identity(metainfo)
@@ -313,7 +344,9 @@ def _prepare_meta_input(
 
 
 def _apply_explicit_metainfo(meta: MetaBase, metainfo: Mapping[str, Any]) -> None:
-    """以显式标签覆盖推断字段，保持用户声明拥有最高优先级。"""
+    """
+    以显式标签覆盖推断字段，保持用户声明拥有最高优先级。
+    """
     media_source, media_id = resolve_media_identity(media=dict(metainfo))
     if media_source and media_id:
         meta.media_source = media_source
@@ -341,7 +374,9 @@ def _build_meta_info(
         subtitle: Optional[str] = None,
         custom_words: Optional[List[str]] = None,
 ) -> MetaBase:
-    """按准备、分类解析、显式覆盖三个阶段构造 Python MetaInfo。"""
+    """
+    按准备、分类解析、显式覆盖三个阶段构造 Python MetaInfo。
+    """
     prepared = _prepare_meta_input(title, subtitle, custom_words)
     meta = MetaAnime(
         prepared.parsed_title,
@@ -363,7 +398,9 @@ def _build_python_meta_info(
         subtitle: Optional[str] = None,
         custom_words: Optional[List[str]] = None,
 ) -> MetaBase:
-    """构造并完成 original_name 的纯 Python 参考解析结果。"""
+    """
+    构造并完成 original_name 的纯 Python 参考解析结果。
+    """
     meta = _build_meta_info(title=title, subtitle=subtitle, custom_words=custom_words)
     if meta.apply_words:
         original_meta = _build_meta_info(title=title, subtitle=subtitle)
@@ -374,7 +411,7 @@ def _build_python_meta_info(
 
 
 @lru_cache(maxsize=1)
-def _rust_default_parse_options() -> dict:
+def _rust_default_parse_options() -> dict[str, Any]:
     """
     缓存 Rust Meta 默认解析配置，避免热路径反复读取配置并复制流媒体平台大表。
     """
@@ -385,12 +422,16 @@ def _rust_default_parse_options() -> dict:
     customization = CustomizationMatcher.normalize_customization(
         get_customization()
     )
+    content_variant_rules = ContentVariantMatcher.normalize_rules(
+        get_content_variant_rules()
+    )
     options = {
-        "custom_words": get_custom_words() or [],
+        "custom_words": normalize_global_custom_words(get_custom_words()),
         # PyO3 当前按 Python list 提取 Vec<String>，不能传 tuple。
         "media_exts": list(get_media_extensions()),
         "release_groups": release_groups,
         "customization": customization,
+        "content_variant_rules": content_variant_rules,
         "streaming_platforms": StreamingPlatforms().get_lookup_cache(),
     }
     options[_RUST_PARSE_OPTIONS_CACHE_KEY] = _rust_parse_options_cache_key(options)
@@ -398,7 +439,7 @@ def _rust_default_parse_options() -> dict:
 
 
 @lru_cache(maxsize=256)
-def _rust_custom_parse_options(custom_words: Tuple[str, ...]) -> dict:
+def _rust_custom_parse_options(custom_words: Tuple[str, ...]) -> dict[str, Any]:
     """
     缓存带自定义识别词的 Rust Meta 配置，避免同一组识别词重复构造配置对象。
     """
@@ -408,15 +449,23 @@ def _rust_custom_parse_options(custom_words: Tuple[str, ...]) -> dict:
     return options
 
 
-def _rust_parse_options(custom_words: List[str] = None) -> dict:
+def _rust_parse_options(custom_words: Optional[List[str]] = None) -> dict[str, Any]:
     """
     收集 Rust Meta 解析所需的运行时配置，避免 Rust 层直接访问数据库和 settings。
 
-    与 Python 识别词匹配器保持一致：None 或空列表沿用全局规则，非空列表覆盖全局规则。
+    与 Python 识别词匹配器保持一致：None 或空列表沿用全局规则，非空列表默认覆盖全局规则并支持 ``@global`` 展开全局规则。
+
+    :param custom_words: 临时或订阅自定义识别词列表
+    :return: 供 Rust 解析器消费的配置字典
     """
+    default_options = _rust_default_parse_options()
     if not custom_words:
-        return _rust_default_parse_options()
-    return _rust_custom_parse_options(tuple(custom_words))
+        return default_options
+    resolved_words = resolve_custom_words(
+        custom_words,
+        global_words=default_options["custom_words"],
+    )
+    return _rust_custom_parse_options(tuple(resolved_words))
 
 
 def clear_rust_parse_options_cache() -> None:
@@ -425,22 +474,45 @@ def clear_rust_parse_options_cache() -> None:
     """
     _rust_default_parse_options.cache_clear()
     _rust_custom_parse_options.cache_clear()
+    clear_content_variant_cache()
 
 
-def _meta_from_rust(parsed: dict) -> Optional[MetaBase]:
+def _meta_from_rust(
+    parsed: Optional[dict[str, Any]],
+    *,
+    path_fallback_candidates: Tuple[str, ...] = (),
+) -> Optional[MetaBase]:
     """
     将 Rust 解析结果灌回现有 MetaVideo/MetaAnime 对象，保留下游属性和方法兼容性。
+
+    当 Rust 扩展尚未原生返回 ``content_variant``（如旧版 ``moviepilot-rust``）时，
+    按当前内容变体规则在 Python 侧补全，保证跨版本行为一致。
     """
     if not parsed:
         return None
     parsed = _normalize_metainfo_identity(parsed)
     meta = MetaAnime("") if parsed.get("kind") == "anime" else MetaVideo("")
-    type_map = {
+    type_map: dict[object, MediaType] = {
         MediaType.MOVIE.value: MediaType.MOVIE,
         MediaType.TV.value: MediaType.TV,
         MediaType.COLLECTION.value: MediaType.COLLECTION,
         MediaType.UNKNOWN.value: MediaType.UNKNOWN,
     }
+    if "content_variant" in parsed:
+        content_variant = parsed.get("content_variant")
+    else:
+        matcher = ContentVariantMatcher()
+        candidates = path_fallback_candidates or (
+            parsed.get("org_string") or parsed.get("title") or "",
+        )
+        content_variant = None
+        for candidate in candidates:
+            if not candidate:
+                continue
+            matched = matcher.match(title=candidate)
+            if matched:
+                content_variant = matched
+                break
     fields = {
         "isfile": parsed.get("isfile") or False,
         "title": parsed.get("title") or "",
@@ -463,6 +535,7 @@ def _meta_from_rust(parsed: dict) -> Optional[MetaBase]:
         "resource_pix": parsed.get("resource_pix"),
         "resource_team": parsed.get("resource_team"),
         "customization": parsed.get("customization"),
+        "content_variant": content_variant,
         "web_source": parsed.get("web_source"),
         "video_encode": parsed.get("video_encode"),
         "video_bit": parsed.get("video_bit"),
@@ -475,24 +548,43 @@ def _meta_from_rust(parsed: dict) -> Optional[MetaBase]:
     }
     for key, value in fields.items():
         setattr(meta, key, value)
+    refine_subtitle_period_episode(meta)
     return meta
 
 
 def _requires_python_metainfo(
     title: str,
     custom_words: Optional[List[str]] = None,
+    path_parts: Optional[Tuple[str, ...]] = None,
 ) -> bool:
     """
-    判断标题或临时识别词是否必须由 Python 解析器处理媒体身份标签。
+    判断标题或临时识别词是否必须由 Python 解析器处理。
 
-    :param title: 原始标题
+    除媒体身份标签外，季目录全名带年份（如 Season 5 (2026)）也必须由
+    Python 参考解析器处理：Rust 加速器仍把拼写出的季名误读为剧集名。
+
+    :param title: 原始标题或路径上下文
     :param custom_words: 临时识别词
+    :param path_parts: 路径各段名称，仅路径入口传入，用于逐段识别季目录
     :return: 是否必须使用Python解析器
     """
-    candidates = [title or "", *(custom_words or [])]
+    resolved_words = (
+        resolve_custom_words(
+            custom_words,
+            global_words=_rust_default_parse_options()["custom_words"],
+        )
+        if custom_words
+        else []
+    )
+    candidates = [title or "", *resolved_words]
     if any(_GENERIC_MEDIA_ID_TAG_RE.search(candidate) for candidate in candidates):
         return True
     if any(_PARENTHESIZED_TMDB_RE.search(candidate) for candidate in candidates):
+        return True
+    if any(
+        _SEASON_DIR_WITH_YEAR_RE.match(candidate)
+        for candidate in [*candidates, *(path_parts or ())]
+    ):
         return True
     contains_extended_id = any(
         _EXTENDED_MEDIA_ID_TAG_RE.search(candidate) for candidate in candidates
@@ -503,16 +595,17 @@ def _requires_python_metainfo(
     )
 
 
-def MetaInfo(title: str, subtitle: Optional[str] = None, custom_words: List[str] = None,
+def MetaInfo(title: str, subtitle: Optional[str] = None, custom_words: Optional[List[str]] = None,
              force_video: bool = False, mtype: Optional[MediaType] = None) -> MetaBase:
     """
-    根据标题和副标题识别元数据
+    根据标题和副标题识别元数据。
+
     :param title: 标题、种子名、文件名
     :param subtitle: 副标题、描述
     :param custom_words: 自定义识别词列表
     :param force_video: 音频后缀的影视附加轨（如评论音轨）强制按视频解析，用于影视整理场景
     :param mtype: 已由调用方确定的媒体类型；音乐资源无文件后缀时也使用音乐解析器
-    :return: MetaAnime、MetaVideo、MetaMusic
+    :return: 解析得到的 MetaAnime、MetaVideo 或 MetaMusic 对象
     """
     # 媒体类型只选择解析器；音乐同样先应用用户识别词，影视附加音轨仍可强制按视频解析。
     audio_suffix = Path(title).suffix.lower() if title else ""
@@ -551,9 +644,10 @@ def MetaInfo(title: str, subtitle: Optional[str] = None, custom_words: List[str]
     )
 
 
-def MetaInfoPath(path: Path, custom_words: List[str] = None, force_video: bool = False) -> MetaBase:
+def MetaInfoPath(path: Path, custom_words: Optional[List[str]] = None, force_video: bool = False) -> MetaBase:
     """
-    根据路径识别元数据
+    根据路径识别元数据。
+
     :param path: 路径
     :param custom_words: 自定义识别词列表
     :param force_video: 音频后缀的影视附加轨（如评论音轨）强制按视频解析，用于影视整理场景
@@ -571,12 +665,17 @@ def MetaInfoPath(path: Path, custom_words: List[str] = None, force_video: bool =
     )
     rust_meta = None
     accelerator = get_metainfo_accelerator()
-    if accelerator and not _requires_python_metainfo(path_context, custom_words):
+    if accelerator and not _requires_python_metainfo(
+        path_context,
+        custom_words,
+        path_parts=(path.name, path.parent.name, path.parent.parent.name),
+    ):
         rust_meta = _meta_from_rust(
             accelerator.parse_metainfo_path(
                 str(path),
                 _rust_parse_options(custom_words),
-            )
+            ),
+            path_fallback_candidates=(path.stem, path.parent.name, path.parent.parent.name),
         )
     if rust_meta:
         return rust_meta
@@ -584,24 +683,21 @@ def MetaInfoPath(path: Path, custom_words: List[str] = None, force_video: bool =
     file_meta = _build_python_meta_info(title=path.name, custom_words=custom_words)
     if should_use_parent_title_for_file_stem(path.stem, path.parent.name, file_meta):
         clear_parsed_title_for_parent_merge(file_meta)
-    # 上级目录元数据
     dir_meta = _build_python_meta_info(title=path.parent.name, custom_words=custom_words)
     if file_meta.type == MediaType.TV or dir_meta.type != MediaType.TV:
-        # 合并元数据
         file_meta.merge(dir_meta)
-    # 上上级目录元数据
     root_meta = _build_python_meta_info(title=path.parent.parent.name, custom_words=custom_words)
     if file_meta.type == MediaType.TV or root_meta.type != MediaType.TV:
-        # 合并元数据
         file_meta.merge(root_meta)
     return file_meta
 
 
 def is_anime(name: str) -> bool:
     """
-    判断是否为动漫
-    :param name: 名称
-    :return: 是否动漫
+    根据集数命名选择动漫解析器，资源分辨率标签本身不构成集数证据。
+
+    :param name: 已完成识别词和显式媒体标签预处理的标题
+    :return: 标题是否包含需要动漫解析器处理的季集格式，不代表元数据源的题材分类
     """
     if not name:
         return False
@@ -616,9 +712,9 @@ def is_anime(name: str) -> bool:
     return False
 
 
-def find_metainfo(title: str) -> Tuple[str, dict]:
+def find_metainfo(title: str) -> Tuple[str, dict[str, Any]]:
     """
-    从标题中提取媒体信息
+    从标题中提取媒体信息。
     """
     rust_result = None
     accelerator = get_metainfo_accelerator()

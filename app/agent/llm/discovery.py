@@ -1,4 +1,6 @@
-"""LLM Provider 远端目录发现和 SDK 客户端 I/O 的唯一 owner。"""
+"""
+LLM Provider 远端目录发现和 SDK 客户端 I/O 的唯一 owner。
+"""
 
 from __future__ import annotations
 
@@ -15,13 +17,20 @@ from app.agent.llm.runtime import LLMProviderAuthError, LLMProviderError
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 
+# Anthropic `/v1/models` 单页上限；首页沿用端点默认分页，后续页按游标请求。
+_ANTHROPIC_MODELS_PAGE_LIMIT = 1000
+# 分页请求次数上限，防止兼容端点持续返回 has_more 造成无限翻页。
+_ANTHROPIC_MODELS_MAX_PAGES = 20
+
 
 def attach_server_tool_capabilities(
     provider: str,
     models: list[dict[str, Any]],
     base_url: Optional[str] = None,
 ) -> list[dict[str, Any]]:
-    """为 Provider 模型目录附加统一的服务端工具能力描述。"""
+    """
+    为 Provider 模型目录附加统一的服务端工具能力描述。
+    """
     from app.agent.llm.tools import ServerToolRegistry
 
     result = []
@@ -37,7 +46,9 @@ def attach_server_tool_capabilities(
 
 
 class _ProviderDiscovery:
-    """LLM Provider 远端目录发现和 SDK 客户端 I/O 的唯一 owner。"""
+    """
+    LLM Provider 远端目录发现和 SDK 客户端 I/O 的唯一 owner。
+    """
 
     _models_dev_lock: Any
     _models_dev_data: Optional[dict[str, Any]]
@@ -45,7 +56,9 @@ class _ProviderDiscovery:
     _models_dev_cache_path: Path
 
     def __getattr__(self, name: str) -> Any:
-        """将跨 owner 调用交给最终 Facade 的 MRO 解析。"""
+        """
+        将跨 owner 调用交给最终 Facade 的 MRO 解析。
+        """
         raise AttributeError(name)
 
     _MODELS_DEV_URL = "https://models.dev/api.json"
@@ -164,7 +177,9 @@ class _ProviderDiscovery:
         use_proxy: Optional[bool] = None,
         headers: Optional[dict[str, str]] = None,
     ) -> AsyncRequestUtils:
-        """按 LLM 代理策略构造统一异步 HTTP 请求客户端。"""
+        """
+        按 LLM 代理策略构造统一异步 HTTP 请求客户端。
+        """
         should_use_proxy = get_runtime_setting("LLM_USE_PROXY") if use_proxy is None else use_proxy
         proxy = get_runtime_setting("PROXY_HOST") if should_use_proxy else None
         proxies = {"http": proxy, "https": proxy} if proxy else None
@@ -177,7 +192,9 @@ class _ProviderDiscovery:
         )
 
     def _build_sdk_http_client(self, use_proxy: Optional[bool] = None) -> Any:
-        """为需要注入 transport 的第三方 SDK 构造统一异步客户端。"""
+        """
+        为需要注入 transport 的第三方 SDK 构造统一异步客户端。
+        """
         should_use_proxy = get_runtime_setting("LLM_USE_PROXY") if use_proxy is None else use_proxy
         proxy = get_runtime_setting("PROXY_HOST") if should_use_proxy else None
         return AsyncRequestUtils.create_sdk_client(
@@ -188,7 +205,9 @@ class _ProviderDiscovery:
         )
 
     async def _load_models_dev_from_disk(self) -> dict[str, Any] | None:
-        """从磁盘缓存加载 models.dev 数据。"""
+        """
+        从磁盘缓存加载 models.dev 数据。
+        """
         try:
             if not self._models_dev_cache_path.exists():
                 return None
@@ -204,7 +223,9 @@ class _ProviderDiscovery:
             return None
 
     def _load_bundled_models_dev_payload(self) -> dict[str, Any] | None:
-        """从随代码附带的离线文件加载 models.dev 数据。"""
+        """
+        从随代码附带的离线文件加载 models.dev 数据。
+        """
         try:
             if not self._MODELS_DEV_BUNDLED_PATH.exists():
                 return None
@@ -216,7 +237,9 @@ class _ProviderDiscovery:
         return payload if isinstance(payload, dict) else None
 
     async def _write_models_dev_to_disk(self, payload: dict[str, Any]) -> None:
-        """将 models.dev 数据写入磁盘缓存。"""
+        """
+        将 models.dev 数据写入磁盘缓存。
+        """
         try:
             self._models_dev_cache_path.parent.mkdir(parents=True, exist_ok=True)
             content = json.dumps(payload, ensure_ascii=False)
@@ -229,7 +252,9 @@ class _ProviderDiscovery:
             logger.warning(f"写入 models.dev 缓存失败: {err}")
 
     async def _fetch_models_dev(self, use_proxy: Optional[bool] = None) -> dict[str, Any]:
-        """通过网络请求获取最新 models.dev 数据。"""
+        """
+        通过网络请求获取最新 models.dev 数据。
+        """
         response = await self._build_async_request(
             use_proxy,
             headers={"User-Agent": get_runtime_setting("USER_AGENT")},
@@ -290,7 +315,9 @@ class _ProviderDiscovery:
                 raise LLMProviderError(f"获取 models.dev 数据失败: {err}") from err
 
     def _normalize_base_url_for_anthropic(self, base_url: str) -> str:
-        """对 Anthropic 的 Base URL 进行适配处理。"""
+        """
+        对 Anthropic 的 Base URL 进行适配处理。
+        """
         normalized = self._sanitize_base_url(base_url) or ""
         if normalized.endswith("/v1"):
             return normalized[:-3]
@@ -385,7 +412,9 @@ class _ProviderDiscovery:
         api_key: str,
         use_proxy: Optional[bool] = None,
     ) -> list[dict[str, Any]]:
-        """从 Google AI Studio 获取模型列表。"""
+        """
+        从 Google AI Studio 获取模型列表。
+        """
         from google import genai
         from google.genai.types import HttpOptions
 
@@ -412,27 +441,38 @@ class _ProviderDiscovery:
         try:
             response = await client.aio.models.list()
             results = []
-            for model in response.page:
-                supported = set(model.supported_actions or [])
-                if "generateContent" not in supported:
-                    continue
-                model_id = model.name
-                metadata = (
-                    await self._models_dev_model(
-                        "google",
-                        model_id,
-                        use_proxy=use_proxy,
+            tokens: set[str] = set()
+            for _page in range(100):
+                for model in response.page:
+                    supported = set(model.supported_actions or [])
+                    if "generateContent" not in supported:
+                        continue
+                    model_id = model.name
+                    metadata = (
+                        await self._models_dev_model(
+                            "google",
+                            model_id,
+                            use_proxy=use_proxy,
+                        )
+                        or {}
                     )
-                    or {}
-                )
-                results.append(
-                    self._normalize_model_record(
-                        model_id=model_id,
-                        display_name=model.display_name or metadata.get("name") or model_id,
-                        metadata=metadata,
-                        source="provider",
+                    results.append(
+                        self._normalize_model_record(
+                            model_id=model_id,
+                            display_name=model.display_name or metadata.get("name") or model_id,
+                            metadata=metadata,
+                            source="provider",
+                        )
                     )
-                )
+                token = response.config.get("page_token")
+                if not token:
+                    break
+                if token in tokens:
+                    raise LLMProviderError("Google 模型列表分页游标重复")
+                tokens.add(token)
+                await response.next_page()
+            else:
+                raise LLMProviderError("Google 模型列表分页超过上限")
             return sorted(results, key=lambda item: item["name"].lower())
         finally:
             try:
@@ -448,7 +488,9 @@ class _ProviderDiscovery:
         default_headers: Optional[dict[str, str]] = None,
         use_proxy: Optional[bool] = None,
     ) -> list[dict[str, Any]]:
-        """通过 OpenAI 兼容接口获取模型列表。"""
+        """
+        通过 OpenAI 兼容接口获取模型列表。
+        """
         from openai import AsyncOpenAI
 
         async with AsyncOpenAI(
@@ -479,6 +521,99 @@ class _ProviderDiscovery:
                         source="provider",
                     )
                 )
+        return sorted(results, key=lambda item: item["name"].lower())
+
+    @staticmethod
+    async def _fetch_anthropic_model_pages(
+        request: AsyncRequestUtils,
+        url: str,
+    ) -> list[Any]:
+        """
+        按 Anthropic `/v1/models` 的游标分页读取全部模型条目。
+
+        首页不附加查询参数，保持对不支持分页的兼容端点的原有请求；响应声明 ``has_more``
+        时再以 ``last_id`` 作为 ``after_id`` 继续请求。游标缺失、重复或达到页数上限时停止翻页并记录警告。
+
+        :param request: 已携带认证头和代理策略的异步请求客户端
+        :param url: 模型列表接口地址
+        :return: 各页 ``data`` 中的原始模型条目，按返回顺序拼接
+        :raises LLMProviderError: 任一页响应不是包含 ``data`` 列表的对象
+        """
+        raw_models: list[Any] = []
+        params: Optional[dict[str, Any]] = None
+        seen_cursors: set[str] = set()
+        for _ in range(_ANTHROPIC_MODELS_MAX_PAGES):
+            response = await request.get_res(url, params=params, raise_exception=True)
+            response.raise_for_status()
+            payload = response.json()
+            page = payload.get("data") if isinstance(payload, dict) else None
+            if not isinstance(page, list):
+                raise LLMProviderError("Anthropic 兼容模型列表响应格式不正确")
+            raw_models.extend(page)
+            if payload.get("has_more") is not True:
+                return raw_models
+            last_id = payload.get("last_id")
+            if not isinstance(last_id, str) or not last_id or last_id in seen_cursors:
+                logger.warning("Anthropic 兼容模型列表声明还有后续页，但未返回新的翻页游标，模型列表可能不完整")
+                return raw_models
+            seen_cursors.add(last_id)
+            params = {"limit": _ANTHROPIC_MODELS_PAGE_LIMIT, "after_id": last_id}
+        logger.warning(f"Anthropic 兼容模型列表超过 {_ANTHROPIC_MODELS_MAX_PAGES} 页，已停止翻页，模型列表可能不完整")
+        return raw_models
+
+    async def _list_models_from_anthropic_endpoint(
+        self,
+        provider_id: str,
+        api_key: str,
+        base_url: str,
+        default_headers: Optional[dict[str, str]] = None,
+        use_proxy: Optional[bool] = None,
+    ) -> list[dict[str, Any]]:
+        """
+        通过 Anthropic 兼容端点的 `/v1/models` 接口实时获取模型列表。
+
+        优先按标准 Anthropic 协议头（`x-api-key`、`anthropic-version`）请求目标端点，
+        并用本地缓存的 models.dev 元数据按需补齐上下文与能力字段，不依赖远端公共目录可达。
+        """
+        normalized_base_url = self._normalize_base_url_for_anthropic(base_url)
+        if not normalized_base_url:
+            raise LLMProviderError(f"{provider_id} 缺少有效的 Base URL")
+
+        headers = dict(default_headers or {})
+        headers["x-api-key"] = api_key
+        headers.setdefault("anthropic-version", "2023-06-01")
+        raw_models = await self._fetch_anthropic_model_pages(
+            self._build_async_request(use_proxy, headers=headers),
+            f"{normalized_base_url}/v1/models",
+        )
+
+        results = []
+        seen_model_ids: set[str] = set()
+        for item in raw_models:
+            if not isinstance(item, dict):
+                continue
+            model_id = str(item.get("id") or "").strip()
+            if not model_id or model_id in seen_model_ids:
+                continue
+            seen_model_ids.add(model_id)
+            metadata = (
+                self.resolve_cached_model_metadata(
+                    provider_id,
+                    model_id,
+                    base_url=base_url,
+                )
+                or {}
+            )
+            display_name = str(item.get("display_name") or "").strip() or metadata.get("name") or model_id
+            results.append(
+                self._normalize_model_record(
+                    model_id=model_id,
+                    display_name=display_name,
+                    metadata=metadata,
+                    transport="anthropic",
+                    source="provider",
+                )
+            )
         return sorted(results, key=lambda item: item["name"].lower())
 
     async def _list_models_from_models_dev_only(
@@ -574,7 +709,7 @@ class _ProviderDiscovery:
         按解析后的凭证创建 Bedrock boto3 客户端，Bearer 方式注入 Authorization 头
 
         :param service_name: boto3 服务名（bedrock 或 bedrock-runtime）
-        :param region: AWS Region
+        :param region: AWS 服务区域标识，如 us-east-1
         :param credentials: `_parse_bedrock_credentials` 的解析结果
         :param base_url: 用户配置的 Base URL，非标准端点（PrivateLink/FIPS 等）时透传给 boto3
         :param use_proxy: 是否使用系统代理
@@ -762,7 +897,9 @@ class _ProviderDiscovery:
         token: str,
         use_proxy: Optional[bool] = None,
     ) -> list[dict[str, Any]]:
-        """从 GitHub Copilot 端点获取模型列表。"""
+        """
+        从 GitHub Copilot 端点获取模型列表。
+        """
         response = await self._build_async_request(
             use_proxy,
             headers=self._copilot_headers(token),
@@ -841,7 +978,9 @@ class _ProviderDiscovery:
         base_url_preset_id: Optional[str] = None,
         use_proxy: Optional[bool] = None,
     ) -> list[dict[str, Any]]:
-        """获取开启 OAuth 的 ChatGPT 模型列表。"""
+        """
+        获取开启 OAuth 的 ChatGPT 模型列表。
+        """
         # ChatGPT OAuth 仍然是 chatgpt provider 专属能力，但模型目录不再维护
         # 一份内部名单，直接跟随当前 provider 对应的 models.dev 数据。
         payload = await self._models_dev_provider_payload(
@@ -876,7 +1015,9 @@ class _ProviderDiscovery:
         use_proxy: Optional[bool] = None,
         force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
-        """返回标准化后的模型目录。"""
+        """
+        返回标准化后的模型目录。
+        """
         spec = await self._get_provider_async(
             provider_id,
             force_refresh=force_refresh,
@@ -953,6 +1094,23 @@ class _ProviderDiscovery:
             return await self._list_models_from_bedrock(
                 api_key=runtime["api_key"],
                 base_url=runtime.get("base_url"),
+                use_proxy=use_proxy,
+            )
+
+        if resolved_model_list_strategy == "anthropic_endpoint":
+            return await self._list_models_from_anthropic_endpoint(
+                provider_id=provider_id,
+                api_key=runtime["api_key"],
+                base_url=self._resolve_provider_model_list_base_url(
+                    spec,
+                    runtime["base_url"],
+                    base_url_preset_id=base_url_preset_id,
+                )
+                or "",
+                default_headers=self._merge_user_agent_header(
+                    runtime.get("default_headers"),
+                    user_agent,
+                ),
                 use_proxy=use_proxy,
             )
 

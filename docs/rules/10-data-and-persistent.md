@@ -13,6 +13,11 @@ Models are SQLAlchemy declarative classes. Each model maps to one database table
 | `TransferHistory` | File transfer history |
 | `DownloadHistory` / `DownloadFiles` | Download task history and file list |
 | `MediaServerItem` | Media server library item cache |
+| `MusicArtistAlias` | MusicBrainz artist canonical names and confirmed aliases/source credits |
+
+`MusicArtistAlias` also retains MusicBrainz alias locale/type/primary metadata for
+stable display-name selection. An operator can set `display_name` on an artist row
+to override the configured alias preference for that MusicBrainz artist.
 | `SystemConfig` | Runtime key-value configuration store |
 | `UserConfig` | Per-user configuration store |
 | `User` | User accounts |
@@ -23,6 +28,8 @@ Models are SQLAlchemy declarative classes. Each model maps to one database table
 | `PluginInstance` | Per-instance plugin descriptor and configuration, one row per instance |
 | `PassKey` | Passkey authentication records |
 | `Workflow` | Workflow definitions |
+| `WidgetRegistration` | 每账号每安装的小组件只读凭据摘要与到期时间，不保存原文 |
+| `McpApiKey` | 每用户的个人 MCP API 密钥摘要、备注、脱敏前缀、到期时间与最近使用时间，不保存原文 |
 
 ---
 
@@ -35,10 +42,10 @@ Models are SQLAlchemy declarative classes. Each model maps to one database table
 **Generating a migration:**
 
 ```bash
-# Auto-generate from model diff
+# 根据模型与数据库的差异生成迁移脚本
 alembic revision --autogenerate -m "describe the change"
 
-# Create a blank migration for manual SQL
+# 创建空迁移脚本，以便填写需要手工控制的 SQL
 alembic revision -m "describe the change"
 ```
 
@@ -61,6 +68,7 @@ directly in chain, module, or endpoint code.
 | `DownloadFailureOper` | `oper/downloadfailure.py` |
 | `DownloadHistoryOper` | `oper/downloadhistory.py` |
 | `MediaServerOper` | `oper/mediaserver.py` |
+| `McpApiKeyOper` | `oper/mcpkey.py` |
 | `MessageOper` | `oper/message.py` |
 | `PluginDataOper` | `oper/plugindata.py` |
 | `PluginIdentityOper` | `oper/pluginidentity.py` |
@@ -98,6 +106,12 @@ adapters; it does not retain reusable repository implementations.
 验证唯一成功步骤确为原检查点的 `planning/reject`，删除该内部拒绝步骤和旧 pending，再创建新准入；
 旧失败历史只解除旧任务映射，记录与独立结算回执不删除，避免留下无法维护的悬空任务关联。
 任何外部操作步骤或版本/租约冲突都禁止走这条重规划路径。
+
+AI 识别修正由执行仓储在单一短事务中校验失败历史归属、结算版本、租约和剩余预算。
+仅包含一个成功 `planning/reject` 内部步骤的电影/电视剧拒绝可以退回 `accepted`；
+原计划和步骤先归档到新输入的 `options.ai_replan_evidence`，同一任务、历史绑定和独立结算回执保留，
+重试次数及世代递增，源、目标和整理方式不变。任何文件操作、复核状态或不确定证据均拒绝替换。
+失败结算提交后的自动 AI 唤醒只处理新回执，不依赖心跳或已有自动任务；重放回执不重复唤醒。
 
 ### Transaction ownership ratchet
 
@@ -212,6 +226,15 @@ shared `DATA_CLEANUP_ENABLE` policy when it has a safe time boundary:
 - `message`, `downloadhistory` and orphaned `downloadfiles`, `siteuserdata`,
   `transferhistory`, `downloadfailure`, and `subscribehistory` use their own
   user-configurable retention periods.
+- `subscribeactivity` follows subscription/history ownership rather than an age limit.
+  订阅与完成历史都不再持有同一 `activity_key` 时才可回收；显式删除及历史保留期清理在
+  同一 Session/UoW 中回收，正常完成先 flush 历史以保留活动。独立无归属活动维护项遵循总开关，
+  不依赖历史保留期大于零；实际 DELETE 必须重新检查两表 NOT EXISTS。完成与订阅删除通过数据库锁定方式
+  串行化：PostgreSQL 使用订阅行锁，SQLite 完成路径先用无值变化的 UPDATE 取得写锁，防止过期快照在回收后
+  重建归属；写前归属查询只减少迟到写入，遗留无归属活动仍由后续维护收敛。两张归属表的 `activity_key`
+  保持无索引；
+
+  不限制扫描工作量，规模增长可能增加维护耗时；索引是可选性能优化，不是正确性前提。详见[订阅生命周期](../subscribe-lifecycle.md#活动归属与清理)。
 - `agentchat` removes only expired sessions not referenced by an `agenttask`;
   Agent 原始会话存于独立 `config/agent/runtime/history/users/<user-key>/state.db`，
   不新增主库模型或 Alembic 表。独立库沿用 `DATA_CLEANUP_ENABLE` 和 Agent 会话保留期，
@@ -237,7 +260,7 @@ shared `DATA_CLEANUP_ENABLE` policy when it has a safe time boundary:
 - `outboxmessage` has separate completed and dead-letter retention periods;
   pending and processing intents are recovery state and are never age-deleted.
 
-`transferpending` and `plugininstallation` are recovery queues/journals rather
+`transferpending`, `downloadpending` and `plugininstallation` are recovery queues/journals rather
 than history. Their age is not proof that they are disposable, so generic
 retention cleanup must not delete them. Current-state tables keyed by a user,
 site, plugin, workflow, passkey, or media-library item are likewise outside
@@ -252,9 +275,10 @@ with `--write-host`; never refresh it to accept newly introduced debt.
 ```python
 with SessionFactory() as session:
     oper = SubscribeOper(session)
-    subscribe = oper.get(sid=1)       # Query in caller-owned Session
-    subscribes = oper.list()          # List in caller-owned Session
-    oper.stage_add(Subscribe(...))    # Stage only; caller-owned UoW commits
+    # 查询复用调用方的会话，新增操作只暂存，由调用方的工作单元提交
+    subscribe = oper.get(sid=1)
+    subscribes = oper.list()
+    oper.stage_add(Subscribe(...))
 ```
 
 The following no-Session form is legacy plugin ABI only and must not be copied
@@ -262,11 +286,11 @@ into host code:
 
 ```python
 oper = SubscribeOper()
-subscribe = oper.get(sid=1)           # Get by primary key or filter
-subscribes = oper.list()              # List all
-oper.add(Subscribe(...))              # Insert
-oper.update(sid=1, name="New Name")   # Update by key
-oper.delete(sid=1)                    # Delete by key
+subscribe = oper.get(sid=1)
+subscribes = oper.list()
+oper.add(Subscribe(...))
+oper.update(sid=1, name="New Name")
+oper.delete(sid=1)
 ```
 
 ---
@@ -366,10 +390,8 @@ from app.schemas.types import SystemConfigKey
 
 configuration = get_configured_system_config()
 
-# Read
 rss_urls = configuration.get(SystemConfigKey.RssUrls)
 
-# Write
 configuration.set(SystemConfigKey.RssUrls, ["https://example.com/rss"])
 ```
 
@@ -421,7 +443,7 @@ JSON values are copied so callers cannot mutate shared cache state.
 
 **Location:** `ConfigModel` and `Settings` in `app/runtime/config.py`
 
-These values are read from environment variables (or `.moviepilot.env`) at startup and are immutable at runtime. They are not stored in the database.
+These values are loaded at startup from process environment variables, `<CONFIG_DIR>/app.env`, secret files, and field defaults, in that order. Explicit constructor arguments take precedence. They are not stored in the database. Web/CLI updates write `app.env` only for locally managed fields; environment and secret-managed fields reject persistence. See [Secrets deployment](../secrets.md) for directory selection, formats, rotation, and migration.
 
 **Access:**
 
@@ -449,6 +471,12 @@ cache = FileCache(cache_name="tmdb", ttl=3600)
 
 @fresh(cache=cache, key_func=lambda tmdb_id: f"movie_{tmdb_id}")
 def get_movie_detail(tmdb_id: int) -> dict:
+    """
+    查询电影详情，并由装饰器复用一小时内的文件缓存。
+
+    :param tmdb_id: 电影在 TMDB 中的原生标识，同时用于区分缓存项
+    :return: 缓存命中时返回已缓存的详情，否则返回客户端查询结果
+    """
     return self._tmdb_client.get_movie(tmdb_id)
 ```
 

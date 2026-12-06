@@ -1,8 +1,11 @@
-"""插件宿主运行时依赖聚合与构造。"""
+"""
+插件宿主运行时依赖聚合与构造。
+"""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Protocol
@@ -46,41 +49,43 @@ from app.schemas.types import SystemConfigKey
 
 
 class PluginRuntimeHost(Protocol):
-    """声明运行时 owner 回调宿主生命周期门面的最小合同。"""
+    """
+    声明运行时 owner 回调宿主生命周期门面的最小合同。
+    """
 
     def reload_plugin(self, plugin_id: str) -> Any:
-        """重载指定插件。"""
+        """
+        重载指定插件。
+
+        :param plugin_id: 需要操作的插件实例标识
+        :return: 宿主完成重载后报告的插件运行状态
+        """
         ...
 
     def remove_plugin(self, plugin_id: str) -> Any:
-        """移除指定插件运行实例。"""
+        """
+        移除指定插件运行实例。
+
+        :param plugin_id: 需要操作的插件实例标识
+        :return: 宿主移除调用的结果；当前宿主实现不返回业务数据
+        """
         ...
 
     @staticmethod
     def get_plugin_remote_entry(plugin_id: str, page: str) -> str:
-        """构造插件远程页面入口。"""
+        """
+        构造插件远程页面入口。
+
+        :param plugin_id: 需要操作的插件实例标识
+        :param page: 插件远程页面名称
+        :return: 面向该插件页面的远程入口地址
+        """
         ...
 
     def _run_file_watcher(self) -> None:
-        """运行插件文件监控循环。"""
-        ...
-
-    def get_plugins_from_market(
-        self,
-        market: str,
-        package_version: Optional[str] = None,
-        force: bool = False,
-    ) -> Optional[list[Any]]:
-        """读取指定市场目录。"""
-        ...
-
-    async def async_get_plugins_from_market(
-        self,
-        market: str,
-        package_version: Optional[str] = None,
-        force: bool = False,
-    ) -> Optional[list[Any]]:
-        """异步读取指定市场目录。"""
+        """
+        运行插件文件监控循环。
+        """
         ...
 
 
@@ -91,7 +96,26 @@ PluginRemoteEntryBuilder = Callable[[str, str], str]
 
 @dataclass(frozen=True, slots=True)
 class PluginRuntimeEnvironment:
-    """保存由组合根提供的插件运行时外部端口。"""
+    """
+    保存由组合根提供的插件运行时外部端口。
+
+    :param plugins_root: 插件源码根目录
+    :param storage: 取得插件配置和数据存储服务的工厂
+    :param instance_directory: 取得插件实例目录的工厂
+    :param system: 取得已注入系统服务的工厂
+    :param database: 取得插件持久化服务的工厂
+    :param catalog_factory: 按运行环境创建插件目录的工厂
+    :param import_preparer: 导入插件前准备依赖资源的回调
+    :param import_scanner: 扫描插件导入依赖的回调
+    :param auth_level: 读取当前授权级别的回调
+    :param remote_entry: 构造插件远程页面入口的回调
+    :param development: 读取是否启用开发模式的回调
+    :param logger: 组合根注入的日志门面
+    :param set_default_target: 设置插件默认调用实例的回调，返回是否发生变更
+    :param clear_default_target: 清除插件默认调用实例的回调
+    :param runtime_declaration: 读取插件运行时声明的回调
+    :param event_scope: 可选的插件事件身份视图工厂，不向 Runtime 引入业务层依赖
+    """
 
     plugins_root: Path
     storage: Callable[[], PluginStorage]
@@ -105,17 +129,41 @@ class PluginRuntimeEnvironment:
     remote_entry: PluginRemoteEntryBuilder
     development: Callable[[], bool]
     logger: Any
-    # 默认调用目标的置位与清除必须在库层一个事务内清旧置新，因而由组合根直接给出
-    # 原子写入端口，不经过按实例逐行读写的实例表端口
     set_default_target: Callable[[str, str], bool]
     clear_default_target: Callable[[str], None]
-    # 运行时兼容门禁的唯一判据来源：安装时随载荷提交的 package 运行时声明快照
     runtime_declaration: PluginRuntimeDeclarationReader
+    event_scope: Callable[[Any, Any], AbstractContextManager[Any | None]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class PluginRuntime:
-    """聚合一个 PluginManager 生命周期内唯一的职责 owner。"""
+    """
+    聚合一个 PluginManager 生命周期内唯一的职责 owner。
+
+    :param registry: 当前生命周期的插件实例注册表
+    :param instances: 插件实例目录存储
+    :param configs: 插件配置存储
+    :param access: 插件访问权限策略
+    :param catalog: 本地与远程插件目录门面
+    :param paths: 插件路径解析服务
+    :param local_sync: 本地仓库源码同步服务
+    :param monitor: 源码变化监控控制器
+    :param admission: 插件变更的并发准入控制
+    :param dependencies: 插件依赖检查和安装服务
+    :param loader: 插件类加载与实例构造服务
+    :param tools: 插件工具目录
+    :param lifecycle: 插件启动、停止和重载服务
+    :param metadata: 插件元数据映射服务
+    :param sync: 插件目录与运行状态同步服务
+    :param clone: 插件分身创建和恢复服务
+    :param log_level: 插件实例日志等级控制
+    :param default_target: 插件默认调用目标控制
+    :param projection: 插件运行信息展示投影
+    :param classification: 插件媒体分类来源注册表
+    :param recent_local_sync: 各插件最近一次本地同步的时间记录
+    :param system: 取得已注入系统服务的工厂
+    :param event_scope: 可选的插件事件身份视图工厂
+    """
 
     registry: PluginRegistry
     instances: PluginInstanceStore
@@ -139,6 +187,7 @@ class PluginRuntime:
     classification: PluginClassificationRegistry
     recent_local_sync: dict[str, float]
     system: Callable[[], PluginSystemServices]
+    event_scope: Callable[[Any, Any], AbstractContextManager[Any | None]] | None = None
 
 
 def build_plugin_runtime(
@@ -147,7 +196,9 @@ def build_plugin_runtime(
     *,
     tool_build_max_attempts: int,
 ) -> PluginRuntime:
-    """按依赖顺序构造唯一插件运行时，各业务能力仍由对应 owner 实现。"""
+    """
+    按依赖顺序构造唯一插件运行时，各业务能力仍由对应 owner 实现。
+    """
     registry = PluginRegistry()
     instances = PluginInstanceStore(
         storage=environment.storage,
@@ -178,7 +229,9 @@ def build_plugin_runtime(
     classification = PluginClassificationRegistry(environment.logger)
 
     def refresh_classification(plugin_id: str, instance: Any) -> None:
-        """读取插件当前媒体来源声明并替换其分类扩展注册。"""
+        """
+        读取插件当前媒体来源声明并替换其分类扩展注册。
+        """
         classification.remove(plugin_id)
         declarations = (
             instance.get_media_source() or []
@@ -192,7 +245,8 @@ def build_plugin_runtime(
         loadable_plugins: list[str],
         validator: Callable[[Any], bool],
     ) -> list[Any]:
-        """加载物理插件或虚拟实例，并保持持久化实例顺序。
+        """
+        加载物理插件或虚拟实例，并保持持久化实例顺序。
 
         带具体实例 ID 的定向装载同样认启用位。实例存储的读取口刻意返回全部在册行
         （含停用的），加载器在收到具体插件 ID 时也只按这个 ID 找目录、不看可装载
@@ -218,7 +272,9 @@ def build_plugin_runtime(
         return plugins
 
     def runtime_compatible(plugin_id: str) -> bool:
-        """按分身归一到源插件目录后判断运行时兼容性。"""
+        """
+        按分身归一到源插件目录后判断运行时兼容性。
+        """
         instance = instances.get(plugin_id)
         source_id = instance.source_plugin_id if instance else plugin_id
         return loader.is_runtime_compatible(source_id)
@@ -244,6 +300,7 @@ def build_plugin_runtime(
         refresh_classification=refresh_classification,
         remove_classification=classification.remove,
         gil_fallback_recorder=registry.mark_gil_fallback,
+        enabled_state_recorder=registry.mark_enabled_state_changed,
     )
     metadata = PluginMetadataMapper(
         plugin_instance=registry.instance,
@@ -270,16 +327,6 @@ def build_plugin_runtime(
         storage=environment.storage,
         system=environment.system,
         market_catalog=lambda: environment.catalog_factory(metadata.map),
-        market_loader=lambda market, package_version=None, force=False: (
-            host.get_plugins_from_market(market, package_version, force)
-        ),
-        async_market_loader=lambda market, package_version=None, force=False: (
-            host.async_get_plugins_from_market(
-                market,
-                package_version,
-                force,
-            )
-        ),
         map_plugin=lambda **kwargs: metadata.map(
             plugin_id=kwargs["pid"],
             plugin_info=kwargs["plugin_info"],
@@ -347,12 +394,15 @@ def build_plugin_runtime(
     )
 
     def source_plugin_id(plugin_id: str) -> str:
-        """把虚拟实例归一到持久化的物理源码插件。"""
+        """
+        把虚拟实例归一到持久化的物理源码插件。
+        """
         instance = instances.get(plugin_id)
         return instance.source_plugin_id if instance else plugin_id
 
     def plugin_registered(plugin_id: str) -> bool:
-        """判断插件是否在册：装过（安装清单里有）或留有持久化的实例行。
+        """
+        判断插件是否在册：装过（安装清单里有）或留有持久化的实例行。
 
         默认调用目标与实例日志等级这两个管理接口问的都是「这个插件还在不在册、能不能
         被管理」，因此共用这一个判据，而不能绑在运行期类注册表上：启动只把启用中的
@@ -381,7 +431,8 @@ def build_plugin_runtime(
         *,
         ignore_instance_row: bool = False,
     ) -> bool:
-        """判断一个候选实例 ID 是否已被占用。
+        """
+        判断一个候选实例 ID 是否已被占用。
 
         创建分身的判存与自动分配后缀共用这一个判据，自动分配因此不可能挑中一个手填
         时会被拒绝的 ID。四条依据各自覆盖一类占用者，缺一条就会让新分身顶掉一个真实
@@ -460,6 +511,7 @@ def build_plugin_runtime(
         registry.running,
         environment.logger,
         environment.remote_entry,
+        plugins_root=environment.plugins_root,
     )
     return PluginRuntime(
         registry=registry,
@@ -473,7 +525,7 @@ def build_plugin_runtime(
             runner=host._run_file_watcher,
             log=environment.logger,
         ),
-        admission=PluginMutationAdmission(),
+        admission=PluginMutationAdmission(activity=lifecycle.activity),
         dependencies=dependencies,
         loader=loader,
         tools=tools,
@@ -487,4 +539,5 @@ def build_plugin_runtime(
         classification=classification,
         recent_local_sync=recent_local_sync,
         system=environment.system,
+        event_scope=environment.event_scope,
     )

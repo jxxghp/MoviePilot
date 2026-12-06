@@ -1,4 +1,6 @@
-"""LLM Provider 目录、预设和模型元数据的唯一 owner。"""
+"""
+LLM Provider 目录、预设和模型元数据的唯一 owner。
+"""
 
 from __future__ import annotations
 
@@ -13,7 +15,14 @@ from app.runtime.log import logger
 
 @dataclass(frozen=True)
 class ProviderAuthMethod:
-    """前端展示用的授权方式定义。"""
+    """
+    前端展示用的授权方式定义。
+
+    :param id: 提供商内部用于选择授权方式的标识
+    :param type: 授权流程类型，供前端选择对应交互方式
+    :param label: 授权方式的展示名称
+    :param description: 授权流程的补充说明；无说明时为空字符串
+    """
 
     id: str
     type: str
@@ -23,7 +32,17 @@ class ProviderAuthMethod:
 
 @dataclass(frozen=True)
 class ProviderUrlPreset:
-    """前端展示用的 Base URL 预设。"""
+    """
+    前端展示用的 Base URL 预设。
+
+    :param id: 接口地址预设标识
+    :param label: 预设地址的展示名称
+    :param value: 用于请求模型服务的基础地址
+    :param runtime: 该预设覆盖的客户端运行时类型；None 时沿用提供商默认值
+    :param model_list_strategy: 该预设采用的模型目录查询策略；None 时沿用默认值
+    :param model_list_base_url: 查询模型目录时使用的独立地址；None 时按提供商规则解析
+    :param models_dev_provider_id: models.dev 中对应的提供商标识；None 时沿用提供商映射
+    """
 
     id: str
     label: str
@@ -36,7 +55,26 @@ class ProviderUrlPreset:
 
 @dataclass(frozen=True)
 class ProviderSpec:
-    """描述一个可接入的 LLM provider。"""
+    """
+    描述一个可接入的 LLM provider。
+
+    :param id: 宿主识别的稳定提供商标识
+    :param name: 向用户展示的提供商名称
+    :param runtime: 创建模型客户端时使用的运行时适配类型
+    :param models_dev_provider_id: models.dev 目录中的提供商标识；无映射时为 None
+    :param default_base_url: 默认模型服务地址；无需或未指定时为 None
+    :param base_url_presets: 可选择的接口地址预设，按展示顺序保存
+    :param base_url_editable: 是否允许用户修改模型服务基础地址
+    :param requires_base_url: 是否必须明确提供模型服务基础地址
+    :param supports_api_key: 是否支持通过 API Key 认证，默认 True
+    :param api_key_label: 密钥输入项的展示名称
+    :param api_key_hint: 密钥输入提示；无提示时为空字符串
+    :param oauth_methods: 可用的 OAuth 授权方式；不支持时为空元组
+    :param supports_model_refresh: 是否支持刷新模型列表，默认 True
+    :param model_list_strategy: 模型目录查询策略，默认使用 OpenAI 兼容接口
+    :param sort_order: 提供商展示排序值，默认 100
+    :param description: 提供商能力或接入限制说明；无说明时为空字符串
+    """
 
     id: str
     name: str
@@ -57,84 +95,27 @@ class ProviderSpec:
 
 
 class _ProviderCatalog:
-    """LLM Provider 目录、预设和模型元数据的唯一 owner。"""
+    """
+    LLM Provider 目录、预设和模型元数据的唯一 owner。
+    """
 
     _models_dev_data: Optional[dict[str, Any]]
     _models_dev_cache_path: Path
 
     def __getattr__(self, name: str) -> Any:
-        """将跨 owner 调用交给最终 Facade 的 MRO 解析。"""
+        """
+        将跨 owner 调用交给最终 Facade 的 MRO 解析。
+        """
         raise AttributeError(name)
-
-    _MODELS_DEV_DYNAMIC_SKIP_IDS = {
-        "aihubmix",
-        "amazon-bedrock",
-        "azure",
-        "azure-cognitive-services",
-        "cloudflare-ai-gateway",
-        "cohere",
-        "gitlab",
-        "google-vertex",
-        "google-vertex-anthropic",
-        "kiro",
-        "sap-ai-core",
-        "v0",
-        "vercel",
-    }
-
-    _PROVIDER_PATCHES = {
-        "bailing": {
-            "runtime": "openai_compatible",
-            "default_base_url": "https://api.tbox.cn/api/llm/v1",
-            "description": "Bailing OpenAI-compatible 端点。",
-        },
-        "cerebras": {
-            "runtime": "openai_compatible",
-            "default_base_url": "https://api.cerebras.ai/v1",
-            "description": "Cerebras 官方兼容端点。",
-        },
-        "deepinfra": {
-            "runtime": "openai_compatible",
-            "default_base_url": "https://api.deepinfra.com/v1/openai",
-            "description": "DeepInfra 官方兼容端点。",
-        },
-        "mistral": {
-            "runtime": "openai_compatible",
-            "default_base_url": "https://api.mistral.ai/v1",
-            "description": "Mistral 官方兼容端点。",
-        },
-        "perplexity": {
-            "runtime": "openai_compatible",
-            "default_base_url": "https://api.perplexity.ai/v1",
-            "description": "Perplexity 官方兼容端点。",
-        },
-        "togetherai": {
-            "runtime": "openai_compatible",
-            "default_base_url": "https://api.together.xyz/v1",
-            "description": "Together AI 官方兼容端点。",
-        },
-        "venice": {
-            "runtime": "openai_compatible",
-            "default_base_url": "https://api.venice.ai/api/v1",
-            "description": "Venice AI 官方兼容端点。",
-        },
-        "cloudflare-workers-ai": {
-            "api_key_hint": "填写 Cloudflare API Token，并将 Base URL 中的 ${CLOUDFLARE_ACCOUNT_ID} 替换为真实账户 ID。",
-            "description": "Cloudflare Workers AI OpenAI-compatible 端点，需要替换账户 ID。",
-        },
-        "privatemode-ai": {
-            "api_key_hint": "如未启用鉴权，可填写任意占位值。",
-            "description": "Privatemode AI 本地 OpenAI-compatible 端点。",
-        },
-    }
 
     @classmethod
     def _builtin_provider_specs(cls) -> tuple[ProviderSpec, ...]:
         """
-        返回受支持的 provider 定义。
+        返回官方模型服务、云平台、知名聚合服务及通用兼容入口的内置定义。
 
-        OpenAI 保留为用户自定义 OpenAI-compatible 兜底入口，因此仍要求填写
-        Base URL；ChatGPT 则单独承接官方 API Key / ChatGPT 订阅鉴权。
+        OpenAI 兼容与 Anthropic 兼容分别保留为用户自定义 OpenAI-compatible 与
+        Anthropic-compatible 兜底入口，均要求填写 Base URL；ChatGPT 与 Anthropic
+        则单独承接官方端点与鉴权能力。
         """
         browser_auth = ProviderAuthMethod(
             id="browser_oauth",
@@ -149,7 +130,6 @@ class _ProviderCatalog:
             description="适合无回调环境，复制设备码到浏览器完成登录。",
         )
         url_preset = ProviderUrlPreset
-        provider_patches = cls._PROVIDER_PATCHES
 
         def openai_provider(
             provider_id: str,
@@ -164,6 +144,9 @@ class _ProviderCatalog:
             model_list_strategy: str = "openai_compatible",
             api_key_label: str = "API Key",
         ) -> ProviderSpec:
+            """
+            构建使用 OpenAI 兼容协议的模型服务或平台定义。
+            """
             return ProviderSpec(
                 id=provider_id,
                 name=name,
@@ -190,6 +173,9 @@ class _ProviderCatalog:
             description: Optional[str] = None,
             api_key_label: str = "API Key",
         ) -> ProviderSpec:
+            """
+            构建通过 models.dev 提供模型目录的平台定义。
+            """
             return openai_provider(
                 provider_id=provider_id,
                 name=name,
@@ -214,6 +200,9 @@ class _ProviderCatalog:
             api_key_hint: Optional[str] = None,
             description: Optional[str] = None,
         ) -> ProviderSpec:
+            """
+            构建使用 Anthropic 兼容协议的模型服务定义。
+            """
             return ProviderSpec(
                 id=provider_id,
                 name=name,
@@ -227,20 +216,6 @@ class _ProviderCatalog:
                 sort_order=sort_order,
             )
 
-        catalog_openai_providers = (
-            {"id": "huggingface", "name": "Hugging Face", "base_url": "https://router.huggingface.co/v1"},
-            {"id": "jiekou", "name": "接口 AI", "base_url": "https://api.jiekou.ai/openai"},
-            {"id": "kilo", "name": "Kilo Gateway", "base_url": "https://api.kilo.ai/api/gateway"},
-            {"id": "llama", "name": "Llama", "base_url": "https://api.llama.com/compat/v1/"},
-            {"id": "llmgateway", "name": "LLM Gateway", "base_url": "https://api.llmgateway.io/v1"},
-            {"id": "modelscope", "name": "ModelScope", "base_url": "https://api-inference.modelscope.cn/v1"},
-            {"id": "nova", "name": "Nova", "base_url": "https://api.nova.amazon.com/v1"},
-            {"id": "fireworks-ai", "name": "Fireworks AI", "base_url": "https://api.fireworks.ai/inference/v1/"},
-            {"id": "poe", "name": "Poe", "base_url": "https://api.poe.com/v1"},
-            {"id": "qihang-ai", "name": "启航 AI", "base_url": "https://api.qhaigc.net/v1"},
-            {"id": "qiniu-ai", "name": "七牛", "base_url": "https://api.qnaigc.com/v1"},
-        )
-
         providers = [
             ProviderSpec(
                 id="openai",
@@ -253,6 +228,19 @@ class _ProviderCatalog:
                 api_key_hint="填写 OpenAI-compatible 服务的 API Key；如服务未启用鉴权，可填写任意占位值。",
                 description="通用 OpenAI-compatible 模型服务。",
                 sort_order=1,
+            ),
+            ProviderSpec(
+                id="anthropic-compatible",
+                name="Anthropic 兼容",
+                runtime="anthropic_compatible",
+                default_base_url="",
+                base_url_editable=True,
+                requires_base_url=True,
+                supports_api_key=True,
+                api_key_hint="填写 Anthropic-compatible 服务的 API Key。",
+                model_list_strategy="anthropic_endpoint",
+                description="通用 Anthropic / Claude-compatible 模型服务。",
+                sort_order=2,
             ),
             ProviderSpec(
                 id="chatgpt",
@@ -744,6 +732,18 @@ class _ProviderCatalog:
                 description="天翼云 Token 服务（原模型推理服务）OpenAI-compatible 端点，支持通用与编码套餐地址预设。",
                 sort_order=176,
             ),
+            catalog_openai_provider(
+                provider_id="modelscope",
+                name="ModelScope",
+                default_base_url="https://api-inference.modelscope.cn/v1",
+                sort_order=178,
+            ),
+            catalog_openai_provider(
+                provider_id="qiniu-ai",
+                name="七牛",
+                default_base_url="https://api.qnaigc.com/v1",
+                sort_order=179,
+            ),
             ProviderSpec(
                 id="ollama-cloud",
                 name="Ollama Cloud",
@@ -824,28 +824,76 @@ class _ProviderCatalog:
                 api_key_hint="填写 Z.AI API Key，可在通用 API 与 Coding Plan 端点间切换。",
                 description="Z.AI 官方端点。",
             ),
+            openai_provider(
+                provider_id="atlascloud",
+                name="Atlas Cloud",
+                default_base_url="https://api.atlascloud.ai/v1",
+                sort_order=240,
+                description="Atlas Cloud 模型推理服务。",
+            ),
+            catalog_openai_provider(
+                provider_id="fireworks-ai",
+                name="Fireworks AI",
+                default_base_url="https://api.fireworks.ai/inference/v1",
+                sort_order=250,
+                description="Fireworks AI 官方模型推理服务。",
+            ),
+            catalog_openai_provider(
+                provider_id="huggingface",
+                name="Hugging Face",
+                default_base_url="https://router.huggingface.co/v1",
+                sort_order=260,
+                description="Hugging Face Inference Providers 官方入口。",
+            ),
+            catalog_openai_provider(
+                provider_id="jiekou",
+                name="接口AI",
+                default_base_url="https://api.jiekou.ai/openai",
+                sort_order=270,
+                description="接口AI 模型服务平台。",
+            ),
+            catalog_openai_provider(
+                provider_id="kilo",
+                name="Kilo",
+                default_base_url="https://api.kilo.ai/api/gateway",
+                sort_order=280,
+                description="Kilo 官方 AI Gateway。",
+            ),
+            catalog_openai_provider(
+                provider_id="llama",
+                name="Meta Llama",
+                default_base_url="https://api.llama.com/compat/v1",
+                sort_order=290,
+                description="Meta Llama 官方 OpenAI-compatible 端点。",
+            ),
+            catalog_openai_provider(
+                provider_id="llmgateway",
+                name="LLM Gateway",
+                default_base_url="https://api.llmgateway.io/v1",
+                sort_order=300,
+                description="LLM Gateway 官方模型网关服务。",
+            ),
+            catalog_openai_provider(
+                provider_id="nova",
+                name="Amazon Nova",
+                default_base_url="https://api.nova.amazon.com/v1",
+                sort_order=310,
+                description="Amazon Nova 官方模型服务。",
+            ),
+            catalog_openai_provider(
+                provider_id="poe",
+                name="Poe",
+                default_base_url="https://api.poe.com/v1",
+                sort_order=320,
+                description="Poe 官方 OpenAI-compatible API。",
+            ),
         ]
-
-        for sort_order, provider_entry in enumerate(
-            catalog_openai_providers,
-            start=1000,
-        ):
-            provider_id = provider_entry["id"]
-            overrides = provider_patches.get(provider_id, {})
-            providers.append(
-                catalog_openai_provider(
-                    provider_id=provider_id,
-                    name=provider_entry["name"],
-                    default_base_url=provider_entry["base_url"],
-                    sort_order=sort_order,
-                    api_key_hint=overrides.get("api_key_hint"),
-                    description=overrides.get("description"),
-                )
-            )
         return tuple(providers)
 
     def _cached_models_dev_payload(self) -> dict[str, Any]:
-        """获取缓存的 models.dev payload。"""
+        """
+        获取缓存的 models.dev payload。
+        """
         if isinstance(self._models_dev_data, dict):
             return self._models_dev_data
 
@@ -867,170 +915,11 @@ class _ProviderCatalog:
         self._models_dev_data = payload
         return payload
 
-    @staticmethod
-    def _models_dev_env_names(payload: dict[str, Any]) -> tuple[str, ...]:
-        """从 models.dev 数据中提取支持的环境变量名。"""
-        raw_env_names = payload.get("env")
-        if not isinstance(raw_env_names, list):
-            return ()
-        env_names = []
-        for item in raw_env_names:
-            value = str(item or "").strip()
-            if value:
-                env_names.append(value)
-        return tuple(env_names)
-
-    @classmethod
-    def _models_dev_reserved_provider_ids(cls, specs: tuple[ProviderSpec, ...]) -> set[str]:
-        """获取所有已保留的 models_dev_provider_id 集合。"""
-        reserved_ids: set[str] = set()
-        for spec in specs:
-            if spec.models_dev_provider_id:
-                reserved_ids.add(spec.models_dev_provider_id)
-            for preset in spec.base_url_presets:
-                if preset.models_dev_provider_id:
-                    reserved_ids.add(preset.models_dev_provider_id)
-        return reserved_ids
-
-    @staticmethod
-    def _dynamic_api_key_label(env_names: tuple[str, ...]) -> str:
-        """根据环境变量名动态推断 API Key 标签名称。"""
-        first_env = env_names[0].upper() if env_names else ""
-        if "TOKEN" in first_env and "KEY" not in first_env:
-            return "API Token"
-        return "API Key"
-
-    @classmethod
-    def _normalize_models_dev_base_url(cls, runtime: str, base_url: Optional[str]) -> Optional[str]:
-        """规范化从 models.dev 获取的 Base URL。"""
-        normalized = cls._sanitize_base_url(base_url)
-        if not normalized:
-            return None
-
-        suffixes = {
-            "openai_compatible": (
-                "/chat/completions",
-                "/completions",
-                "/responses",
-                "/embeddings",
-                "/audio/speech",
-                "/audio/transcriptions",
-            ),
-            "anthropic_compatible": ("/messages",),
-        }
-
-        for suffix in suffixes.get(runtime, ()):
-            if normalized.endswith(suffix):
-                normalized = normalized[: -len(suffix)]
-                break
-        return cls._sanitize_base_url(normalized)
-
-    @classmethod
-    def _models_dev_dynamic_provider_spec(
-        cls,
-        provider_id: str,
-        payload: dict[str, Any],
-        sort_order: int,
-    ) -> ProviderSpec | None:
-        """根据 models.dev 数据动态生成 ProviderSpec 实例。"""
-        normalized_id = str(provider_id or "").strip().lower()
-        if not normalized_id or normalized_id in cls._MODELS_DEV_DYNAMIC_SKIP_IDS:
-            return None
-
-        override = cls._PROVIDER_PATCHES.get(normalized_id, {})
-        npm_package = str(payload.get("npm") or "").strip()
-        runtime = override.get("runtime")
-        if not runtime:
-            if npm_package == "@ai-sdk/openai-compatible":
-                runtime = "openai_compatible"
-            elif npm_package == "@ai-sdk/anthropic":
-                runtime = "anthropic_compatible"
-            else:
-                return None
-
-        model_list_strategy = override.get("model_list_strategy")
-        if not model_list_strategy:
-            model_list_strategy = "anthropic_compatible" if runtime == "anthropic_compatible" else "models_dev_only"
-
-        default_base_url = cls._normalize_models_dev_base_url(
-            runtime=runtime,
-            base_url=override.get("default_base_url") or payload.get("api"),
-        )
-        requires_base_url = not bool(default_base_url)
-        env_names = cls._models_dev_env_names(payload)
-        api_key_label = override.get("api_key_label") or cls._dynamic_api_key_label(env_names)
-        name = str(payload.get("name") or override.get("name") or normalized_id).strip()
-        description = override.get("description")
-        if not description:
-            transport_name = "Anthropic-compatible" if runtime == "anthropic_compatible" else "OpenAI-compatible"
-            description = f"{name} {transport_name} 端点（来自 models.dev 目录）。"
-
-        api_key_hint = override.get("api_key_hint")
-        if not api_key_hint:
-            api_key_hint = f"填写 {name} {api_key_label}。"
-            if requires_base_url:
-                api_key_hint = f"填写 {name} {api_key_label}，并手动填写 Base URL。"
-
-        return ProviderSpec(
-            id=normalized_id,
-            name=name,
-            runtime=runtime,
-            models_dev_provider_id=normalized_id,
-            default_base_url=default_base_url,
-            base_url_editable=True,
-            requires_base_url=requires_base_url,
-            api_key_label=api_key_label,
-            api_key_hint=api_key_hint,
-            model_list_strategy=model_list_strategy,
-            description=description,
-            sort_order=sort_order,
-        )
-
-    def _dynamic_provider_specs(self, builtin_specs: tuple[ProviderSpec, ...]) -> tuple[ProviderSpec, ...]:
-        """获取从 models.dev 动态加载的所有 ProviderSpec 实例。"""
-        payload = self._cached_models_dev_payload()
-        if not payload:
-            return ()
-
-        explicit_ids = {spec.id for spec in builtin_specs}
-        reserved_ids = self._models_dev_reserved_provider_ids(builtin_specs)
-        candidates: list[tuple[str, str, dict[str, Any]]] = []
-
-        for provider_id, provider_payload in payload.items():
-            normalized_id = str(provider_id or "").strip().lower()
-            if not normalized_id or not isinstance(provider_payload, dict):
-                continue
-            if normalized_id in explicit_ids or normalized_id in reserved_ids:
-                continue
-
-            spec = self._models_dev_dynamic_provider_spec(
-                provider_id=normalized_id,
-                payload=provider_payload,
-                sort_order=0,
-            )
-            if not spec:
-                continue
-            candidates.append((spec.name.lower(), normalized_id, provider_payload))
-
-        dynamic_specs = []
-        for sort_order, (_, provider_id, provider_payload) in enumerate(
-            sorted(candidates),
-            start=700,
-        ):
-            spec = self._models_dev_dynamic_provider_spec(
-                provider_id=provider_id,
-                payload=provider_payload,
-                sort_order=sort_order,
-            )
-            if not spec:
-                continue
-            dynamic_specs.append(spec)
-        return tuple(dynamic_specs)
-
     def _provider_specs(self) -> tuple[ProviderSpec, ...]:
-        """获取所有支持的 ProviderSpec，包括内置和动态加载的。"""
-        builtin_specs = self._builtin_provider_specs()
-        return builtin_specs + self._dynamic_provider_specs(builtin_specs)
+        """
+        获取所有受支持的内置 ProviderSpec。
+        """
+        return self._builtin_provider_specs()
 
     async def _get_provider_async(
         self,
@@ -1038,19 +927,17 @@ class _ProviderCatalog:
         force_refresh: bool = False,
         use_proxy: Optional[bool] = None,
     ) -> ProviderSpec:
-        """异步获取指定 provider 的 ProviderSpec 实例。"""
+        """
+        异步获取指定 provider 的 ProviderSpec 实例。
+        """
+        del force_refresh, use_proxy
         normalized_provider_id = self._normalize_provider_id(provider_id)
-        try:
-            return self.get_provider(normalized_provider_id)
-        except LLMProviderError:
-            await self.get_models_dev_data(
-                force_refresh=force_refresh,
-                use_proxy=use_proxy,
-            )
-            return self.get_provider(normalized_provider_id)
+        return self.get_provider(normalized_provider_id)
 
     def _serialize_provider(self, spec: ProviderSpec) -> dict[str, Any]:
-        """将 ProviderSpec 序列化为前端可用的字典。"""
+        """
+        将 ProviderSpec 序列化为前端可用的字典。
+        """
         return {
             "id": spec.id,
             "name": spec.name,
@@ -1090,24 +977,28 @@ class _ProviderCatalog:
         force_refresh: bool = False,
         use_proxy: Optional[bool] = None,
     ) -> list[dict[str, Any]]:
-        """返回前端可渲染的 provider 目录，并优先补齐 models.dev 动态平台。"""
-        try:
-            await self.get_models_dev_data(
-                force_refresh=force_refresh,
-                use_proxy=use_proxy,
-            )
-        except Exception as err:
-            logger.debug(f"加载 models.dev provider 目录失败，回退内置列表: {err}")
+        """
+        返回前端可渲染的内置 provider 目录。
+        """
+        del force_refresh, use_proxy
         return self.list_providers()
 
     def list_providers(self) -> list[dict[str, Any]]:
-        """返回前端可渲染的 provider 目录。"""
+        """
+        返回前端可渲染的 provider 目录。
+        """
         return [
             self._serialize_provider(spec) for spec in sorted(self._provider_specs(), key=lambda item: item.sort_order)
         ]
 
     def get_provider(self, provider_id: str) -> ProviderSpec:
-        """按 provider id 获取定义。"""
+        """
+        按标识获取当前支持的内置提供商定义。
+
+        :param provider_id: 当前支持的提供商标识
+        :return: 用于连接模型服务的定义
+        :raises LLMProviderError: 提供商标识没有受支持的内置定义
+        """
         normalized = self._normalize_provider_id(provider_id)
         for spec in self._provider_specs():
             if spec.id == normalized:
@@ -1116,7 +1007,9 @@ class _ProviderCatalog:
 
     @staticmethod
     def _sanitize_base_url(base_url: Optional[str]) -> Optional[str]:
-        """清理 Base URL 中多余的空格和结尾斜杠。"""
+        """
+        清理 Base URL 中多余的空格和结尾斜杠。
+        """
         if base_url is None:
             return None
         value = str(base_url).strip()
@@ -1143,7 +1036,9 @@ class _ProviderCatalog:
 
     @classmethod
     def _default_base_url_for_provider(cls, spec: ProviderSpec) -> Optional[str]:
-        """获取 provider 的默认 Base URL。"""
+        """
+        获取 provider 的默认 Base URL。
+        """
         default_base_url = cls._sanitize_base_url(spec.default_base_url)
         if default_base_url:
             return default_base_url
@@ -1153,7 +1048,9 @@ class _ProviderCatalog:
 
     @classmethod
     def _normalize_provider_id(cls, provider_id: str) -> str:
-        """规范化 provider_id 以兼容旧版配置。"""
+        """
+        规范化 provider_id 以兼容旧版配置。
+        """
         normalized = (provider_id or "").strip().lower()
         if normalized == "minimax-coding":
             return "minimax"
@@ -1163,7 +1060,9 @@ class _ProviderCatalog:
 
     @classmethod
     def _normalize_base_url_preset_id(cls, provider_id: str, base_url_preset_id: Optional[str]) -> Optional[str]:
-        """规范化 Base URL 预设 ID。"""
+        """
+        规范化 Base URL 预设 ID。
+        """
         normalized_provider_id = cls._normalize_provider_id(provider_id)
         normalized_preset_id = str(base_url_preset_id or "").strip().lower() or None
         if not normalized_preset_id:
@@ -1181,7 +1080,9 @@ class _ProviderCatalog:
         base_url: Optional[str],
         base_url_preset_id: Optional[str] = None,
     ) -> Optional[ProviderUrlPreset]:
-        """根据给定的参数解析出适用的 Base URL 预设。"""
+        """
+        根据给定的参数解析出适用的 Base URL 预设。
+        """
         normalized_preset_id = cls._normalize_base_url_preset_id(spec.id, base_url_preset_id)
         if normalized_preset_id:
             for preset in spec.base_url_presets:
@@ -1211,7 +1112,9 @@ class _ProviderCatalog:
         base_url: Optional[str],
         base_url_preset_id: Optional[str] = None,
     ) -> str:
-        """解析提供商最终适用的 runtime。"""
+        """
+        解析提供商最终适用的 runtime。
+        """
         preset = cls._resolve_provider_preset(spec, base_url, base_url_preset_id)
         return preset.runtime or spec.runtime if preset else spec.runtime
 
@@ -1222,7 +1125,9 @@ class _ProviderCatalog:
         base_url: Optional[str],
         base_url_preset_id: Optional[str] = None,
     ) -> str:
-        """解析获取模型列表的策略。"""
+        """
+        解析获取模型列表的策略。
+        """
         preset = cls._resolve_provider_preset(spec, base_url, base_url_preset_id)
         return preset.model_list_strategy or spec.model_list_strategy if preset else spec.model_list_strategy
 
@@ -1233,7 +1138,9 @@ class _ProviderCatalog:
         base_url: Optional[str],
         base_url_preset_id: Optional[str] = None,
     ) -> Optional[str]:
-        """解析用于获取模型列表的 Base URL。"""
+        """
+        解析用于获取模型列表的 Base URL。
+        """
         preset = cls._resolve_provider_preset(spec, base_url, base_url_preset_id)
         if preset:
             preset_value = cls._sanitize_base_url(preset.value)
@@ -1252,7 +1159,9 @@ class _ProviderCatalog:
         base_url: Optional[str],
         base_url_preset_id: Optional[str] = None,
     ) -> Optional[str]:
-        """解析对应的 models.dev provider id。"""
+        """
+        解析对应的 models.dev provider id。
+        """
         preset = cls._resolve_provider_preset(spec, base_url, base_url_preset_id)
         if preset:
             return preset.models_dev_provider_id or spec.models_dev_provider_id
@@ -1270,8 +1179,10 @@ class _ProviderCatalog:
         base_url: Optional[str],
         base_url_preset_id: Optional[str] = None,
     ) -> bool:
-        """判断模型目录上限是否与当前 provider 端点具有明确对应关系。"""
-        if spec.id == "openai":
+        """
+        判断模型目录上限是否与当前 provider 端点具有明确对应关系。
+        """
+        if spec.id in {"openai", "anthropic-compatible"}:
             return False
 
         preset = cls._resolve_provider_preset(spec, base_url, base_url_preset_id)
@@ -1293,7 +1204,9 @@ class _ProviderCatalog:
         base_url: Optional[str],
         base_url_preset_id: Optional[str] = None,
     ) -> Optional[str]:
-        """解析对外暴露的用于获取模型列表的 Base URL。"""
+        """
+        解析对外暴露的用于获取模型列表的 Base URL。
+        """
         spec = self.get_provider(provider_id)
         return self._resolve_provider_model_list_base_url(
             spec,
@@ -1308,7 +1221,9 @@ class _ProviderCatalog:
         base_url_preset_id: Optional[str] = None,
         use_proxy: Optional[bool] = None,
     ) -> dict[str, Any]:
-        """获取指定 provider 在 models.dev 中的完整负载。"""
+        """
+        获取指定 provider 在 models.dev 中的完整负载。
+        """
         spec = await self._get_provider_async(
             provider_id,
             use_proxy=use_proxy,
@@ -1327,7 +1242,9 @@ class _ProviderCatalog:
         provider_id: str,
         model_id: str,
     ) -> tuple[str, ...]:
-        """生成模型目录查询候选，兼容 Provider 添加的透明模型前缀。"""
+        """
+        生成模型目录查询候选，兼容 Provider 添加的透明模型前缀。
+        """
         candidates = [model_id]
         if model_id.startswith("models/"):
             candidates.append(model_id.removeprefix("models/"))
@@ -1344,7 +1261,9 @@ class _ProviderCatalog:
         base_url_preset_id: Optional[str] = None,
         use_proxy: Optional[bool] = None,
     ) -> dict[str, Any] | None:
-        """获取指定模型的 models.dev 元数据。"""
+        """
+        获取指定模型的 models.dev 元数据。
+        """
         payload = await self._models_dev_provider_payload(
             provider_id,
             base_url=base_url,
@@ -1363,7 +1282,9 @@ class _ProviderCatalog:
 
     @staticmethod
     def _metadata_supports_prompt_cache(metadata: Any) -> bool:
-        """从统一模型元数据中判断是否声明了提示词缓存能力。"""
+        """
+        从统一模型元数据中判断是否声明了提示词缓存能力。
+        """
         if not isinstance(metadata, dict):
             return False
 
@@ -1387,7 +1308,9 @@ class _ProviderCatalog:
         base_url: Optional[str] = None,
         base_url_preset_id: Optional[str] = None,
     ) -> dict[str, Any] | None:
-        """从已缓存或内置的 models.dev 数据中同步读取模型元数据。"""
+        """
+        从已缓存或内置的 models.dev 数据中同步读取模型元数据。
+        """
         try:
             spec = self.get_provider(provider_id)
         except LLMProviderError:
@@ -1419,7 +1342,9 @@ class _ProviderCatalog:
         base_url: Optional[str] = None,
         base_url_preset_id: Optional[str] = None,
     ) -> dict[str, Any] | None:
-        """同步解析缓存中的模型元数据，不触发远端 models.dev 刷新。"""
+        """
+        同步解析缓存中的模型元数据，不触发远端 models.dev 刷新。
+        """
         if not model_id:
             return None
         metadata = self._cached_models_dev_model(
@@ -1437,6 +1362,11 @@ class _ProviderCatalog:
             models = provider_payload.get("models") if isinstance(provider_payload, dict) else None
             value = models.get(model_id) if isinstance(models, dict) else None
             return value if isinstance(value, dict) else None
+        if provider_id == "anthropic-compatible":
+            provider_payload = self._cached_models_dev_payload().get("anthropic", {})
+            models = provider_payload.get("models") if isinstance(provider_payload, dict) else None
+            value = models.get(model_id) if isinstance(models, dict) else None
+            return value if isinstance(value, dict) else None
         return None
 
     def _resolve_cached_model_record(
@@ -1447,7 +1377,9 @@ class _ProviderCatalog:
         base_url_preset_id: Optional[str] = None,
         transport: str = "openai",
     ) -> dict[str, Any] | None:
-        """从缓存中的模型元数据构造轻量模型记录，不触发远端模型列表刷新。"""
+        """
+        从缓存中的模型元数据构造轻量模型记录，不触发远端模型列表刷新。
+        """
         if not model_id:
             return None
         metadata = (
@@ -1544,7 +1476,9 @@ class _ProviderCatalog:
         base_url_preset_id: Optional[str] = None,
         use_proxy: Optional[bool] = None,
     ) -> dict[str, Any] | None:
-        """解析并返回指定模型在 models.dev 中的元数据。"""
+        """
+        解析并返回指定模型在 models.dev 中的元数据。
+        """
         if not model_id:
             return None
         metadata = await self._models_dev_model(
@@ -1565,6 +1499,12 @@ class _ProviderCatalog:
         if provider_id == "openai":
             models_dev = await self.get_models_dev_data(use_proxy=use_proxy)
             provider_payload = models_dev.get("openai", {})
+            models = provider_payload.get("models") if isinstance(provider_payload, dict) else None
+            value = models.get(model_id) if isinstance(models, dict) else None
+            return value if isinstance(value, dict) else None
+        if provider_id == "anthropic-compatible":
+            models_dev = await self.get_models_dev_data(use_proxy=use_proxy)
+            provider_payload = models_dev.get("anthropic", {})
             models = provider_payload.get("models") if isinstance(provider_payload, dict) else None
             value = models.get(model_id) if isinstance(models, dict) else None
             return value if isinstance(value, dict) else None

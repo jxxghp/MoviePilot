@@ -1,4 +1,6 @@
-"""插件事件订阅与发布接口。"""
+"""
+插件事件订阅与发布接口。
+"""
 
 from app.runtime.event.snapshot import EventPayloadSnapshot, snapshot_event_data
 from app.runtime.events import Event, EventManager, eventmanager
@@ -9,12 +11,16 @@ from app.schemas.event import (
     MediaSnapshot,
     MetadataScrapeContractData,
     MetaSnapshot,
+    MusicIdentityResolveEventData,
     ResourceDownloadContractData,
     ResourceDownloadInputContractData,
     ResourceDownloadOutputContractData,
     ResourceSelectionContractData,
     ResourceSelectionInputContractData,
     ResourceSelectionOutputContractData,
+    ResourceSubmitContractData,
+    ResourceSubmitInputContractData,
+    ResourceSubmitOutputContractData,
     SubscribeCompletionCheckContractData,
     SubscribeCompletionCheckInputContractData,
     SubscribeCompletionCheckOutputContractData,
@@ -31,12 +37,16 @@ __all__ = [
     "MediaSnapshot",
     "MetadataScrapeContractData",
     "MetaSnapshot",
+    "MusicIdentityResolveEventData",
     "ResourceDownloadContractData",
     "ResourceDownloadInputContractData",
     "ResourceDownloadOutputContractData",
     "ResourceSelectionContractData",
     "ResourceSelectionInputContractData",
     "ResourceSelectionOutputContractData",
+    "ResourceSubmitContractData",
+    "ResourceSubmitInputContractData",
+    "ResourceSubmitOutputContractData",
     "SubscribeCompletionCheckContractData",
     "SubscribeCompletionCheckInputContractData",
     "SubscribeCompletionCheckOutputContractData",

@@ -1,4 +1,6 @@
-"""搜索分页计划与异步逐页调度 owner。"""
+"""
+搜索分页计划与异步逐页调度 owner。
+"""
 
 import asyncio
 import time
@@ -8,6 +10,7 @@ from app.application.configuration import (
     get_chain_runtime_config_snapshot,
 )
 from app.chain.search.contract import _SearchOwnerBase
+from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.runtime.tasks import get_task_registry
 
@@ -23,16 +26,17 @@ async def _run_site_page(
     site: SiteIndexer,
     page_number: int,
 ) -> PageResult:
-    """执行一页请求，并把业务异常交回编排层统一传播。"""
+    """
+    执行一页请求，并把业务异常交回编排层统一传播。
+    """
     async with semaphore:
         started_at = time.perf_counter()
         try:
             return await search_page(site, page_number) or [], None, time.perf_counter() - started_at
         except asyncio.CancelledError:
             raise
+        # 将业务异常交给等待方传播，避免任务登记器和调用链重复记录同一故障。
         except Exception as error:  # noqa: BLE001
-            # TaskRegistry 会报告未收口的后台异常；这里由等待方同步传播，
-            # 避免同一 provider 故障同时被登记器和调用链重复记录。
             return [], error, time.perf_counter() - started_at
 
 
@@ -46,7 +50,9 @@ def _submit_site_page(
     search_page: Callable[[SiteIndexer, int], Awaitable[Optional[List[Any]]]],
     task_owner: str,
 ) -> None:
-    """登记一页请求及其续页位置，供统一终态收口。"""
+    """
+    登记一页请求及其续页位置，供统一终态收口。
+    """
     page_number = search_pages[page_index]
     task = get_task_registry().create(
         _run_site_page(semaphore, search_page, site, page_number),
@@ -58,7 +64,9 @@ def _submit_site_page(
 
 
 async def _cancel_pending_pages(pending_tasks: PendingPages) -> None:
-    """取消并等待仍由本次分页会话持有的全部任务。"""
+    """
+    取消并等待仍由本次分页会话持有的全部任务。
+    """
     tasks = tuple(pending_tasks)
     for task in tasks:
         if not task.done():
@@ -68,7 +76,9 @@ async def _cancel_pending_pages(pending_tasks: PendingPages) -> None:
 
 
 class SearchPaginationOwner(_SearchOwnerBase):
-    """搜索分页计划与异步逐页调度 owner。"""
+    """
+    搜索分页计划与异步逐页调度 owner。
+    """
 
     @staticmethod
     def _get_search_resource_pages() -> int:
@@ -129,7 +139,9 @@ class SearchPaginationOwner(_SearchOwnerBase):
         should_continue: Callable[[SiteIndexer, List[Any]], bool],
         task_owner: str,
     ) -> AsyncIterator[Tuple[SiteIndexer, int, List[Any], bool, float]]:
-        """统一调度站点逐页请求，并在调用方退出时取消、等待全部请求。"""
+        """
+        统一调度站点逐页请求，并在调用方退出时取消、等待全部请求。
+        """
         total_num = len(indexer_sites) * len(search_pages)
         semaphore = asyncio.Semaphore(self.runtime_config.search_threadpool_size or max(1, total_num))
         pending_tasks: PendingPages = {}
@@ -157,8 +169,17 @@ class SearchPaginationOwner(_SearchOwnerBase):
                     site, page_index, page_number = pending_tasks.pop(task)
                     page_results, error, elapsed = await task
                     if error is not None:
-                        raise error
-                    continued = should_continue(site, page_results) and page_index + 1 < len(search_pages)
+                        if not page_index:
+                            raise error
+                        # 站点已经在上一页给出结果，续页失败按「没有更多结果」收口：越界页报错、
+                        # 单页抖动都不该丢掉该站点已取到的资源，也不该让整次搜索失败。
+                        page_results = []
+                        logger.warning(
+                            f"站点 {site.get('name') or site.get('id')} 第 {page_number + 1} 页请求失败，"
+                            f"按没有更多结果结束本批分页：{error}"
+                        )
+                    continued = (error is None and should_continue(site, page_results)
+                                 and page_index + 1 < len(search_pages))
                     if continued:
                         _submit_site_page(
                             pending_tasks=pending_tasks,

@@ -1,10 +1,18 @@
+"""
+提供下载任务查询、控制和手动添加接口，保留当前用户与媒体身份。
+"""
+
 from typing import Annotated, Any, List, Optional, Union
 
 import anyio
 from fastapi import Body, Depends
 
 from app.adapters.web.security.access import verify_token
-from app.api.dependencies.auth import get_current_active_manage_user, get_current_active_user
+from app.api.dependencies.auth import (
+    get_current_active_manage_user,
+    get_current_active_user,
+    get_current_download_viewer,
+)
 from app.api.dependencies.site import get_site_sync_query_service
 from app.api.principal import ApiPrincipal
 from app.api.response import (
@@ -12,7 +20,10 @@ from app.api.response import (
     CompatiblePageParam,
     ResponseAPIRouter,
 )
-from app.application.configuration import get_configured_system_config
+from app.application.configuration import (
+    get_configured_system_config,
+    get_runtime_settings,
+)
 from app.application.directory import DirectoryHelper
 from app.application.download.organization import organize_existing_source
 from app.application.download.tasks import DownloadTaskMutationService
@@ -22,12 +33,19 @@ from app.application.site.query import (
     get_configured_site_query_service,
 )
 from app.chain.download import DownloadChain
+from app.chain.download.submission import convert_download_identity_to_tmdb
 from app.chain.media import MediaChain
+from app.domain.authorization import has_web_permission
 from app.domain.context import Context, MediaInfo, MusicInfo, SubtitleInfo, TorrentInfo
 from app.domain.media import is_music_media_source, normalize_music_type
 from app.domain.meta.metabase import MetaBase
 from app.domain.metainfo import MetaInfo
+from app.foundation.url import UrlUtils
+from app.schemas.common import JsonData
 from app.schemas.common import ServiceClientInfo as _SchemaServiceClientInfo
+from app.schemas.context import MediaInfo as _SchemaMediaInfo
+from app.schemas.context import SubtitleInfo as _SchemaSubtitleInfo
+from app.schemas.context import TorrentInfo as _SchemaTorrentInfo
 from app.schemas.download import DownloadAddedData as _SchemaDownloadAddedData
 from app.schemas.download import DownloadDirectory as _SchemaDownloadDirectory
 from app.schemas.download import DownloadSourceClassificationData as _SchemaDownloadSourceClassificationData
@@ -36,12 +54,11 @@ from app.schemas.download import DownloadTaskUpdateData as _SchemaDownloadTaskUp
 from app.schemas.download import DownloadTaskUpdateRequest as _SchemaDownloadTaskUpdateRequest
 from app.schemas.download import SubtitleDownloadData as _SchemaSubtitleDownloadData
 from app.schemas.file import FileURI as _SchemaFileURI
+from app.schemas.media import normalize_media_source, resolve_media_identity
+from app.schemas.music import MusicInfo as _SchemaMusicInfo
 from app.schemas.response import Response as _SchemaResponse
-from app.schemas.search import SubtitleInfo as _SchemaSubtitleInfo
-from app.schemas.system import TorrentInfo as _SchemaTorrentInfo
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.schemas.transfer import DownloaderTorrent as _SchemaDownloaderTorrent
-from app.schemas.transfer import MusicInfo as _SchemaMusicInfo
 from app.schemas.types import (
     MUSIC_ARTIST_COLLECTION_CATEGORY,
     MUSIC_ENTITY_ARTIST,
@@ -51,7 +68,6 @@ from app.schemas.types import (
     MusicTargetEntityType,
     SystemConfigKey,
 )
-from app.schemas.workflow import MediaInfo as _SchemaMediaInfo
 
 router = ResponseAPIRouter()
 
@@ -65,6 +81,8 @@ def _prepare_subtitle_download(
     """
     if subtitle.site is None:
         return False, "字幕站点信息为空"
+    if not subtitle.enclosure:
+        return False, "字幕下载链接为空"
 
     clean_url = SecurityUtils.verify_signed_url(
         subtitle.enclosure,
@@ -79,7 +97,7 @@ def _prepare_subtitle_download(
         return False, "字幕站点信息不存在"
 
     subtitle.enclosure = clean_url
-    subtitle.site_cookie = site.cookie
+    subtitle.site_cookie = site.cookie if UrlUtils.same_origin(site.url, clean_url) else None
     subtitle.site_ua = site.ua
     subtitle.site_proxy = bool(site.proxy)
     return True, ""
@@ -98,19 +116,21 @@ def _build_unrecognized_media_info(
     两者都不再要求识别出统一媒体信息即可继续下载。
     """
     if is_music:
+        raw_year = metainfo.year
+        music_year = int(raw_year) if isinstance(raw_year, str) and raw_year.isdigit() else raw_year if isinstance(raw_year, int) else None
         return MusicInfo(
             title=metainfo.title or torrent.title,
-            year=metainfo.year,
+            year=music_year,
             music_type=music_type or MUSIC_ENTITY_RECORDING,
         )
     try:
         media_type = MediaType(torrent.category)
     except (TypeError, ValueError):
-        media_type = MediaType.from_agent(torrent.category)
+        media_type = MediaType.from_agent(torrent.category or "") or MediaType.UNKNOWN
     if media_type == MediaType.COLLECTION:
         media_type = MediaType.MOVIE
     if media_type not in (MediaType.MOVIE, MediaType.TV):
-        media_type = metainfo.type
+        media_type = metainfo.type or MediaType.UNKNOWN
         # 合集类型在回退到元数据后同样归一为电影，避免落到 UNKNOWN
         if media_type == MediaType.COLLECTION:
             media_type = MediaType.MOVIE
@@ -119,8 +139,169 @@ def _build_unrecognized_media_info(
     return MediaInfo(
         type=media_type,
         title=metainfo.name or torrent.title,
-        year=metainfo.year,
+        year=str(metainfo.year) if metainfo.year is not None else None,
     )
+
+
+def _is_tmdb_recognize_source() -> bool:
+    """
+    判断当前系统影视识别源配置是否为 TMDB。
+    """
+    return normalize_media_source(get_runtime_settings().get("RECOGNIZE_SOURCE")) == MediaSource.TMDB
+
+
+def _should_convert_download_identity_to_tmdb(
+    torrent_in: _SchemaTorrentInfo,
+    media_source: MediaSource,
+    media_id: str,
+) -> bool:
+    """
+    判断下载请求携带的非 TMDB 影视身份是否应转换为 TMDB 主身份。
+
+    当系统识别源为 TMDB 时，IMDb 标识以及种子自身携带的非 TMDB 线索（如站点资源附带的
+    IMDb 或豆瓣 ID）优先投影为 TMDB 身份，以避免后续下载记录和整理锁死为外部来源标题或季级身份；
+    用户在高级选项中主动切换的其他非 TMDB 来源则保持原来源。
+    """
+    if media_source == MediaSource.TMDB or not _is_tmdb_recognize_source():
+        return False
+    if media_source == MediaSource.IMDb:
+        return True
+    return resolve_media_identity(media=torrent_in) == (media_source, media_id)
+
+
+def _resolve_converted_tmdb_media(
+    media_chain: MediaChain,
+    metainfo: MetaBase,
+    media_source: MediaSource,
+    media_id: str,
+    *,
+    source_media: Optional[MediaInfo] = None,
+) -> tuple[MetaBase, MediaInfo, dict[str, JsonData]] | None:
+    """
+    复用统一下载身份转换规则，将非 TMDB 影视身份投影并核验为完整 TMDB 媒体信息。
+    """
+    return convert_download_identity_to_tmdb(
+        media_chain,
+        metainfo,
+        media_source,
+        media_id,
+        source_media=source_media,
+    )
+
+
+def _convert_manual_download_media(
+    metainfo: MetaBase,
+    mediainfo: MediaInfo | MusicInfo,
+) -> tuple[MetaBase, MediaInfo | MusicInfo, Optional[dict[str, JsonData]]]:
+    """
+    在全局识别源为 TMDB 时，将手动下载携带的非 TMDB 影视媒体对象转换为 TMDB 主身份。
+
+    仅对电影和电视剧生效；已有 TMDB 身份、音乐、非 TMDB 识别源以及无法可靠转换或核验的目标
+    均保持原媒体与元数据对象不变。
+
+    :param metainfo: 种子标题解析出的元数据
+    :param mediainfo: 请求传入的影视或音乐媒体对象
+    :return: ``(最终元数据, 最终媒体对象, 原来源追溯字典)``；未转换时追溯字典为 None
+    """
+    if (
+        not isinstance(mediainfo, MediaInfo)
+        or mediainfo.type not in (MediaType.MOVIE, MediaType.TV)
+        or not _is_tmdb_recognize_source()
+    ):
+        return metainfo, mediainfo, None
+    source, media_id = resolve_media_identity(media=mediainfo)
+    if not source or not media_id or source == MediaSource.TMDB:
+        return metainfo, mediainfo, None
+    converted = _resolve_converted_tmdb_media(
+        MediaChain(),
+        metainfo,
+        source,
+        media_id,
+        source_media=mediainfo,
+    )
+    if converted is None:
+        return metainfo, mediainfo, None
+    return converted
+
+
+def _origin_media_for_converted_add(
+    media_source: MediaSource | None,
+    media_id: str | None,
+    mediainfo: MediaInfo | MusicInfo,
+) -> Optional[dict[str, JsonData]]:
+    """
+    判断无媒体信息下载是否发生了非 TMDB 到 TMDB 的主身份转换，并返回原来源追溯记录。
+
+    :param media_source: 请求提交的原媒体来源
+    :param media_id: 请求提交的原来源原生标识
+    :param mediainfo: 最终用于提交下载的媒体对象
+    :return: 发生跨来源转换时返回 ``{"media_source": ..., "media_id": ...}``，否则返回 None
+    """
+    if not isinstance(mediainfo, MediaInfo) or media_source is None or media_id is None:
+        return None
+    origin_source, origin_id = resolve_media_identity(
+        media_source=media_source,
+        media_id=media_id,
+    )
+    final_source, final_id = resolve_media_identity(media=mediainfo)
+    if (
+        origin_source
+        and origin_id
+        and origin_source != MediaSource.TMDB
+        and final_source == MediaSource.TMDB
+        and final_id
+    ):
+        return {
+            "media_source": origin_source.value,
+            "media_id": origin_id,
+        }
+    return None
+
+
+def _resolve_explicit_download_media(
+    torrent_in: _SchemaTorrentInfo,
+    metainfo: MetaBase,
+    media_source: MediaSource,
+    media_id: str,
+    *,
+    is_music: bool,
+    music_type: Optional[str],
+) -> tuple[MetaBase, MediaInfo | MusicInfo | None]:
+    """
+    使用显式来源身份识别下载媒体，适用时优先按 TMDB 识别源转换主身份并保留失败回退。
+    """
+    media_chain = MediaChain()
+    normalized_source, normalized_id = resolve_media_identity(
+        media_source=media_source,
+        media_id=media_id,
+    )
+    if (
+        not is_music
+        and normalized_source
+        and normalized_id
+        and _should_convert_download_identity_to_tmdb(
+            torrent_in,
+            normalized_source,
+            normalized_id,
+        )
+    ):
+        converted = _resolve_converted_tmdb_media(
+            media_chain,
+            metainfo,
+            normalized_source,
+            normalized_id,
+        )
+        if converted is not None:
+            converted_meta, converted_media, _origin_media = converted
+            return converted_meta, converted_media
+    mediainfo = media_chain.recognize_media(
+        meta=metainfo,
+        media_source=media_source,
+        media_id=media_id,
+        mtype=MediaType.MUSIC if is_music else None,
+        music_type=music_type,
+    )
+    return metainfo, mediainfo
 
 
 def _resolve_add_media(
@@ -129,8 +310,11 @@ def _resolve_add_media(
     media_id: str | None,
     music_type: MusicTargetEntityType | None,
     allow_unrecognized: bool,
-) -> tuple[MetaBase | None, MediaInfo | MusicInfo | None, _SchemaResponse | None]:
-    """校验媒体身份并为无媒体信息下载构建识别上下文。"""
+) -> tuple[MetaBase | None, MediaInfo | MusicInfo | None,
+           _SchemaResponse[_SchemaDownloadAddedData] | None]:
+    """
+    校验媒体身份并为无媒体信息下载构建识别上下文。
+    """
     normalized_music_type = normalize_music_type(music_type, allow_artist=False)
     if music_type is not None and not normalized_music_type:
         return (
@@ -166,14 +350,15 @@ def _resolve_add_media(
         )
     if is_music and not normalized_music_type:
         normalized_music_type = MUSIC_ENTITY_RECORDING
-    metainfo = MetaInfo(title=torrent_in.title, subtitle=torrent_in.description,
+    metainfo = MetaInfo(title=torrent_in.title or "", subtitle=torrent_in.description,
                         mtype=MediaType.MUSIC if is_music else None)
     if media_source and media_id:
-        mediainfo = MediaChain().recognize_media(
-            meta=metainfo,
-            media_source=media_source,
-            media_id=media_id,
-            mtype=MediaType.MUSIC if is_music else None,
+        metainfo, mediainfo = _resolve_explicit_download_media(
+            torrent_in,
+            metainfo,
+            media_source,
+            media_id,
+            is_music=is_music,
             music_type=normalized_music_type,
         )
     else:
@@ -209,11 +394,21 @@ def _resolve_add_media(
 
 
 @router.get("/", summary="正在下载", response_model=List[_SchemaDownloaderTorrent])
-def current(name: Optional[str] = None, _: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePageParam = None, count: CompatibleCountParam = None) -> Any:
+def current(name: Optional[str] = None, _: ApiPrincipal = Depends(get_current_download_viewer), page: CompatiblePageParam = None, count: CompatibleCountParam = None) -> Any:
     """
-    查询正在下载的任务
+    管理员及下载管理权限用户查询全局下载任务，其余已授权用户仅查询自己发起的任务。
     """
-    return DownloadChain().downloading(name)
+    tasks = DownloadChain().downloading(name)
+    can_view_all = bool(
+        _.is_superuser
+        or (
+            not getattr(_, "authorization_id", None)
+            and has_web_permission(False, getattr(_, "permissions", None), "manage", "manage.downloading")
+        )
+    )
+    if not can_view_all:
+        return [task for task in tasks if task.username == _.name]
+    return tasks
 
 
 @router.post(
@@ -231,31 +426,39 @@ def download(
     """
     添加下载任务（含媒体信息）
     """
+    mediainfo: MediaInfo | MusicInfo
     if isinstance(media_in, _SchemaMusicInfo):
         mediainfo = MusicInfo.from_dict(media_in.model_dump())
     else:
         mediainfo = MediaInfo()
         mediainfo.from_dict(media_in.model_dump())
-    metainfo = MetaInfo(title=torrent_in.title, subtitle=torrent_in.description, mtype=mediainfo.type)
+    metainfo = MetaInfo(title=torrent_in.title or "", subtitle=torrent_in.description, mtype=mediainfo.type)
+    metainfo, mediainfo, origin_media = _convert_manual_download_media(metainfo, mediainfo)
     # 种子信息
     torrentinfo = TorrentInfo()
     torrentinfo.from_dict(torrent_in.model_dump())
     # 手动下载始终使用选择的下载器
     torrentinfo.site_downloader = downloader
     # 上下文
-    context = Context(meta_info=metainfo, media_info=mediainfo, torrent_info=torrentinfo)
+    context = Context(
+        meta_info=metainfo,
+        media_info=mediainfo,
+        torrent_info=torrentinfo,
+        origin_media=origin_media,
+    )
     did = DownloadChain().download_single(
         context=context,
         username=current_user.name,
         save_path=save_path,
         source="Manual",
+        user_specified=True,
     )
     if not did:
         return _SchemaResponse(success=False, message="任务添加失败")
     return _SchemaResponse(success=True, data={"download_id": did})
 
 
-@router.post(  # type: ignore[misc]
+@router.post(
     "/artist-collection",
     summary="添加艺术家合集下载",
     response_model=_SchemaResponse[_SchemaDownloadAddedData],
@@ -269,13 +472,20 @@ def download_artist_collection(
     save_path: Annotated[str | None, Body()] = None,
     current_user: ApiPrincipal = Depends(get_current_active_user),
 ) -> Any:
-    """Add one artist-wide torrent without pretending that it is one album.
+    """
+    按艺术家身份添加一个合集种子，不将其伪装为单张专辑。
 
-    The artist identity remains available for history and subsequent collection
-    organization.  ``library_category`` is an intentional download-directory
-    classification snapshot: when resource category folders are enabled the
-    task starts under ``Artist Collection`` and therefore never needs an
-    out-of-band filesystem move that could break seeding.
+    艺术家身份保留到下载历史和后续合集整理中。library_category 是下载目录分类快照；
+    启用资源分类子目录时，任务直接下载到 Artist Collection 下，避免事后移动文件破坏做种。
+
+    :param artist_name: 艺术家名称，会去除首尾空白
+    :param artist_id: 对应音乐来源中的艺术家标识
+    :param media_source: 提供艺术家身份的音乐元数据来源
+    :param torrent_in: 待下载的种子信息
+    :param downloader: 指定下载器，None 使用默认选择
+    :param save_path: 指定下载目录，None 使用配置目录
+    :param current_user: 经过认证的操作用户，作为下载历史归属
+    :return: 下载添加结果，成功时包含下载任务标识
     """
     name = artist_name.strip()
     identity = artist_id.strip()
@@ -307,6 +517,7 @@ def download_artist_collection(
         username=current_user.name,
         save_path=save_path,
         source="Manual",
+        user_specified=True,
     )
     if not did:
         return _SchemaResponse(success=False, message="艺术家合集任务添加失败")
@@ -325,7 +536,7 @@ def add(
     music_type: Annotated[MusicTargetEntityType | None, Body()] = None,
     allow_unrecognized: Annotated[bool, Body()] = False,
     downloader: Annotated[str | None, Body()] = None,
-    # 保存路径, 支持<storage>:<path>, 如rclone:/MP, smb:/server/share/Movies等
+    # 保存路径, 支持<storage>:<path>（如rclone:/MP, smb:/server/share/Movies）或已配置下载目录的名称（别名）
     save_path: Annotated[str | None, Body()] = None,
     current_user: ApiPrincipal = Depends(get_current_active_user),
 ) -> Any:
@@ -347,7 +558,12 @@ def add(
     torrentinfo = TorrentInfo()
     torrentinfo.from_dict(torrent_in.model_dump())
     # 上下文
-    context = Context(meta_info=metainfo, media_info=mediainfo, torrent_info=torrentinfo)
+    context = Context(
+        meta_info=metainfo,
+        media_info=mediainfo,
+        torrent_info=torrentinfo,
+        origin_media=_origin_media_for_converted_add(media_source, media_id, mediainfo),
+    )
 
     did = DownloadChain().download_single(
         context=context,
@@ -355,6 +571,7 @@ def add(
         downloader=downloader,
         save_path=save_path,
         source="Manual",
+        user_specified=True,
     )
     if not did:
         return _SchemaResponse(success=False, message="任务添加失败")
@@ -406,10 +623,10 @@ def download_subtitle(
 def start(
     hashString: str,
     name: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: ApiPrincipal = Depends(get_current_active_manage_user),
 ) -> Any:
     """
-    开如下载任务
+    由管理用户启动指定下载任务。
     """
     ret = DownloadChain().set_downloading(hashString, "start", name=name)
     return _SchemaResponse(success=True if ret else False)
@@ -419,16 +636,16 @@ def start(
 def stop(
     hashString: str,
     name: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: ApiPrincipal = Depends(get_current_active_manage_user),
 ) -> Any:
     """
-    暂停下载任务
+    由管理用户暂停指定下载任务。
     """
     ret = DownloadChain().set_downloading(hashString, "stop", name=name)
     return _SchemaResponse(success=True if ret else False)
 
 
-@router.patch(  # type: ignore[misc]
+@router.patch(
     "/{hashString}",
     summary="高级更新下载任务",
     response_model=_SchemaResponse[_SchemaDownloadTaskUpdateData],
@@ -436,9 +653,11 @@ def stop(
 async def update_task(
     hashString: str,
     payload: _SchemaDownloadTaskUpdateRequest,
-    _: ApiPrincipal = Depends(get_current_active_user),
+    _: ApiPrincipal = Depends(get_current_active_manage_user),
 ) -> _SchemaResponse[Any]:
-    """执行下载任务启停、标签、限速、Tracker 和保存位置修改。"""
+    """
+    由管理用户执行下载任务启停、标签、限速、Tracker 和保存位置修改。
+    """
     chain = DownloadChain()
     service = DownloadTaskMutationService(
         list_torrents=chain.list_torrents,
@@ -461,7 +680,7 @@ async def update_task(
     )
 
 
-@router.post(  # type: ignore[misc]
+@router.post(
     "/{hashString}/classify-source",
     summary="识别并归类已有下载任务",
     response_model=_SchemaResponse[_SchemaDownloadSourceClassificationData],
@@ -471,7 +690,9 @@ async def classify_source(
     payload: _SchemaDownloadSourceClassificationRequest,
     _: ApiPrincipal = Depends(get_current_active_manage_user),
 ) -> _SchemaResponse[Any]:
-    """复用媒体识别链生成资源目录和根目录名，确认后仅通过下载器执行。"""
+    """
+    复用媒体识别链生成资源目录和根目录名，确认后仅通过下载器执行。
+    """
     chain = DownloadChain()
     try:
         data = await anyio.to_thread.run_sync(
@@ -489,9 +710,14 @@ async def classify_source(
 )
 async def clients(_: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePageParam = None, count: CompatibleCountParam = None) -> Any:
     """
-    查询可用下载器
+    查询已启用的下载器名称与类型。
+
+    :param _: 已验证的访问令牌
+    :param page: 兼容客户端的分页参数，此接口不据此分页
+    :param count: 兼容客户端的数量参数，此接口不据此截断
+    :return: 已启用下载器的名称和类型列表
     """
-    downloaders: List[dict] = get_configured_system_config().get(SystemConfigKey.Downloaders)
+    downloaders: List[dict[str, object]] = get_configured_system_config().get(SystemConfigKey.Downloaders)
     if downloaders:
         return [{"name": d.get("name"), "type": d.get("type")} for d in downloaders if d.get("enabled")]
     return []
@@ -500,7 +726,7 @@ async def clients(_: _SchemaTokenPayload = Depends(verify_token), page: Compatib
 @router.get("/paths", summary="查询可用下载路径", response_model=List[_SchemaDownloadDirectory])
 def paths(_: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePageParam = None, count: CompatibleCountParam = None) -> Any:
     """
-    查询可直接用于下载接口 save_path 参数的下载路径
+    查询可直接用于下载接口 save_path 参数的下载路径；返回项的非空 name 也可直接作为 save_path 提交
     """
     return [
         _SchemaDownloadDirectory(
@@ -525,10 +751,10 @@ def paths(_: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePagePa
 def delete(
     hashString: str,
     name: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: ApiPrincipal = Depends(get_current_active_manage_user),
 ) -> Any:
     """
-    删除下载任务
+    由管理用户删除下载任务及其源文件。
     """
     ret = DownloadChain().remove_downloading(hashString, name=name)
     return _SchemaResponse(success=True if ret else False)

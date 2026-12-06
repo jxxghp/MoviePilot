@@ -1,3 +1,7 @@
+"""
+集中登记领域路由的前缀和标签，供 API 入口按需挂载。
+"""
+
 from typing import NamedTuple
 
 from fastapi import APIRouter
@@ -7,8 +11,10 @@ from app.api.endpoints import (
     anilist,
     anthropic,
     auth,
+    authorization,
     bangumi,
     classification,
+    danmaku,
     dashboard,
     discover,
     douban,
@@ -18,6 +24,7 @@ from app.api.endpoints import (
     llm,
     login,
     mcp,
+    mcpkey,
     media,
     mediaserver,
     message,
@@ -43,20 +50,28 @@ from app.api.endpoints import (
     transfer,
     user,
     webhook,
+    widget,
     workflow,
 )
 
 
 class RouterSpec(NamedTuple):
-    """声明一个 v1 端点路由器及其公开路径元数据。"""
+    """
+    声明一个 v1 端点路由器及其公开路径元数据。
 
-    router: APIRouter  # 原始端点路由器
-    prefix: str  # 相对 v1 根路径的前缀
-    tags: tuple[str, ...]  # 追加到端点 OpenAPI 操作的标签
+    :param router: 领域端点原始路由器
+    :param prefix: 相对 v1 根路径的挂载前缀
+    :param tags: 追加到 OpenAPI 操作中的分类标签
+    """
+
+    router: APIRouter
+    prefix: str
+    tags: tuple[str, ...]
 
 
 API_V1_ROUTER_SPECS: tuple[RouterSpec, ...] = (
     RouterSpec(auth.router, "/auth", ("auth",)),
+    RouterSpec(authorization.router, "/authorization", ("authorization",)),
     RouterSpec(login.router, "/login", ("login",)),
     RouterSpec(user.router, "/user", ("user",)),
     RouterSpec(mfa.router, "/mfa", ("mfa",)),
@@ -78,6 +93,7 @@ API_V1_ROUTER_SPECS: tuple[RouterSpec, ...] = (
     RouterSpec(github.router, "/github", ("github",)),
     RouterSpec(github.initialization_router, "/login/github-auth", ("login",)),
     RouterSpec(notification.router, "/notification", ("notification",)),
+    RouterSpec(widget.router, "/widget", ("widget",)),
     RouterSpec(llm.router, "/llm", ("llm",)),
     RouterSpec(plugin.router, "/plugin", ("plugin",)),
     RouterSpec(pluginclone.router, "/plugin", ("plugin",)),
@@ -89,12 +105,14 @@ API_V1_ROUTER_SPECS: tuple[RouterSpec, ...] = (
     RouterSpec(storage.router, "/storage", ("storage",)),
     RouterSpec(transfer.router, "/transfer", ("transfer",)),
     RouterSpec(mediaserver.router, "/mediaserver", ("mediaserver",)),
+    RouterSpec(danmaku.router, "/danmaku", ("danmaku",)),
     RouterSpec(bangumi.router, "/bangumi", ("bangumi",)),
     RouterSpec(anilist.router, "/anilist", ("anilist",)),
     RouterSpec(discover.router, "/discover", ("discover",)),
     RouterSpec(recommend.router, "/recommend", ("recommend",)),
     RouterSpec(workflow.router, "/workflow", ("workflow",)),
     RouterSpec(torrent.router, "/torrent", ("torrent",)),
+    RouterSpec(mcpkey.router, "/mcp/keys", ("mcp",)),
     RouterSpec(mcp.router, "/mcp", ("mcp",)),
     RouterSpec(openai.router, "/openai/v1", ("openai",)),
     RouterSpec(anthropic.router, "/anthropic/v1", ("anthropic",)),

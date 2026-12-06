@@ -1,4 +1,6 @@
-"""工具策略例外与参数级策略解析。"""
+"""
+工具策略例外与参数级策略解析。
+"""
 
 from typing import Any, Mapping
 
@@ -14,11 +16,13 @@ from app.agent.policy.contracts import (
 )
 
 # 这些非管理员读取在运行时解析为强制 SAFE_READ；管理员门禁仍沿用原有授权事实源。
-SAFE_READ_TOOL_NAMES: frozenset[str] = frozenset()
+SAFE_READ_TOOL_NAMES: frozenset[str] = frozenset({"knowledge_search", "knowledge_read"})
 
 
 def requests_system_setting_secrets(arguments: Mapping[str, Any]) -> bool:
-    """判断结构化 API 参数是否请求读取未脱敏系统设置。"""
+    """
+    判断结构化 API 参数是否请求读取未脱敏系统设置。
+    """
     if str(arguments.get("operation_id") or "") not in {
         "config.system.get",
         "config.system.describe",
@@ -29,6 +33,19 @@ def requests_system_setting_secrets(arguments: Mapping[str, Any]) -> bool:
         if isinstance(values, Mapping) and values.get("show_secrets") is True:
             return True
     return False
+
+
+def requests_database_secret_rows(arguments: Mapping[str, Any]) -> bool:
+    """
+    判断数据库工具参数是否请求读取集中存放凭据的配置表行。
+    """
+    if str(arguments.get("action") or "") != "query":
+        return False
+    action_arguments = arguments.get("arguments")
+    return (
+        isinstance(action_arguments, Mapping)
+        and action_arguments.get("show_secrets") is True
+    )
 
 
 # 该清单只校验固定工具 inventory；未命中的固定或动态工具同样默认 LEGACY_SHADOW。
@@ -43,6 +60,7 @@ BUILTIN_LEGACY_SHADOW_INVENTORY = frozenset(
         "execute_code",
         "query_doctor_report",
         "read_file",
+        "read_log",
         "recognize_captcha",
         "search_web",
         "send_local_file",
@@ -60,7 +78,9 @@ BUILTIN_LEGACY_SHADOW_INVENTORY = frozenset(
 
 
 class ToolPolicyRegistry:
-    """解析固定和动态工具的宿主策略。"""
+    """
+    解析固定和动态工具的宿主策略。
+    """
 
     def __init__(
         self,
@@ -68,7 +88,9 @@ class ToolPolicyRegistry:
         safe_read_tool_names: frozenset[str] = SAFE_READ_TOOL_NAMES,
         builtin_legacy_shadow_inventory: frozenset[str] = (BUILTIN_LEGACY_SHADOW_INVENTORY),
     ) -> None:
-        """建立 SAFE_READ 例外与固定工具 inventory。"""
+        """
+        建立 SAFE_READ 例外与固定工具 inventory。
+        """
         overlap = safe_read_tool_names & builtin_legacy_shadow_inventory
         if overlap:
             raise ValueError(f"工具策略 inventory 存在重复项: {sorted(overlap)}")
@@ -77,7 +99,9 @@ class ToolPolicyRegistry:
 
     @property
     def builtin_tool_inventory(self) -> set[str]:
-        """返回用于测试校验的固定工具 inventory。"""
+        """
+        返回用于测试校验的固定工具 inventory。
+        """
         return set(self._safe_read_tool_names | self._builtin_legacy_shadow_inventory)
 
     def resolve(
@@ -87,7 +111,9 @@ class ToolPolicyRegistry:
         arguments: Mapping[str, Any],
         requires_admin: bool,
     ) -> ActionPolicy:
-        """根据工具名和宿主权限声明解析当前参数级策略。"""
+        """
+        根据工具名和宿主权限声明解析当前参数级策略。
+        """
         required_role = PrincipalRole.SYSTEM_ADMIN if requires_admin else PrincipalRole.USER
         if tool_name == 'execute_code':
             return ActionPolicy(
@@ -111,7 +137,7 @@ class ToolPolicyRegistry:
             }.get(action, ActionEffect.UNKNOWN)
             return ActionPolicy(
                 effect=effect,
-                required_role=PrincipalRole.SYSTEM_ADMIN,
+                required_role=required_role,
                 confirmation=(ConfirmationMode.NONE if effect is ActionEffect.SAFE_READ else ConfirmationMode.REQUIRED),
                 recovery=(RecoveryMode.NONE if effect is ActionEffect.SAFE_READ else RecoveryMode.RECONCILE),
                 result_sensitivity=ResultSensitivity.NORMAL,
@@ -170,6 +196,18 @@ class ToolPolicyRegistry:
                 recovery=operation.recovery,
                 result_sensitivity=operation.result_sensitivity,
                 migration_state=MigrationState.ENFORCED,
+            )
+        if tool_name == "database_operation" and requests_database_secret_rows(arguments):
+            return ActionPolicy(
+                effect=ActionEffect.SENSITIVE_READ,
+                required_role=PrincipalRole.SYSTEM_ADMIN,
+                confirmation=ConfirmationMode.REQUIRED,
+                recovery=RecoveryMode.MANUAL_ONLY,
+                result_sensitivity=ResultSensitivity.SECRET,
+                migration_state=MigrationState.ENFORCED,
+                machine_allowed=True,
+                background_allowed=False,
+                subagent_allowed=False,
             )
         if tool_name in self._safe_read_tool_names:
             return ActionPolicy(

@@ -1,37 +1,45 @@
+"""
+SMB 单共享与多共享存储的路径映射、严格查询和服务端文件操作。
+"""
+
 import errno
 import ntpath
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Any, List, Optional, TypeVar, Union
 
-from app.foundation.singleton import WeakSingleton
+from app.foundation.singleton import Singleton
 from app.modules.filemanager.storages import StorageBase, transfer_process
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.runtime.stop import runtime_stop_state
 from app.schemas.exception import StorageQueryError
+from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.file import StorageUsage as _SchemaStorageUsage
 from app.schemas.types import StorageSchema
-from app.schemas.workflow import FileItem as _SchemaFileItem
 
 # SMB SDK（smbclient/smbprotocol/spnego）约 12MB，存储发现会导入全部存储实现，
 # 因此各方法内按需导入，未配置 SMB 时不加载
 
-lock = threading.Lock()
+SMBResult = TypeVar("SMBResult")
 
 
 class SMBConnectionError(Exception):
     """
-    SMB 连接错误
+    SMB 连接错误。
     """
 
     pass
 
 
-class SMB(StorageBase, metaclass=WeakSingleton):
+class SMB(StorageBase, metaclass=Singleton):
     """
-    SMB网络挂载存储相关操作 - 使用 smbclient 高级接口
+    通过 smbclient 操作已配置的 SMB 共享及其文件。
+
+    单共享模式使用共享内路径；多共享模式在虚拟根下暴露各共享名称。
+    客户端按实例 ID 复用，连接缓存、重连锁和资源清理均限定在当前实例内。
     """
 
     # 存储类型
@@ -44,36 +52,75 @@ class SMB(StorageBase, metaclass=WeakSingleton):
         "link": "硬链接",
     }
 
-    # 文件块大小，默认10MB
+    # 文件读写块大小，默认 10 MiB
     chunk_size = 10 * 1024 * 1024
+
+    # 重连失败后等待 30 秒，避免整理队列对故障服务器连续认证。
+    reconnect_interval = 30
+    # 每次重建都推进代数，旧请求的迟到异常不能再次清除新连接。
+    _connection_generation = 0
 
     @property
     def snapshot_check_folder_modtime(self) -> bool:
-        """SMB 目录时间不保证传播后代变化，快照必须遍历到配置的深度上限。"""
+        """
+        禁用目录修改时间剪枝，避免漏掉后代目录变化。
+
+        :return: 固定为 False，快照遍历到配置深度上限
+        """
         return False
 
     @property
     def snapshot_strict_query(self) -> bool:
-        """SMB 快照必须区分真实空目录与读取失败，防止错误更新监控基线。"""
+        """
+        要求快照使用严格查询，避免故障被记作空目录。
+
+        :return: 固定为 True
+        """
         return True
 
-    def __init__(self):
-        """加载当前 SMB 配置并尝试建立连接。"""
-        super().__init__()
+    def __init__(self, storage_id: Optional[str] = None) -> None:
+        """
+        加载绑定实例的 SMB 配置，并使用私有连接缓存尝试建立连接。
+
+        :param storage_id: 独立实例 ID；省略时兼容首个 SMB 配置
+        """
+        super().__init__(storage_id)
+        self._connection_lock = threading.RLock()
+        self._connection_cache: dict[str, Any] = {}
+        self._retired_connections: dict[int, Any] = {}
+        self._connection_configuration: dict[str, Any] = {}
         self._connected = False
         self._server_path: Optional[str] = None
         self._shares: dict[str, str] = {}
         self._multi_share = False
-        self._host = None
-        self._username = None
-        self._password = None
+        self._host: Optional[str] = None
+        self._username: Optional[str] = None
+        self._password: Optional[str] = None
+        self._port = 445
+        self._reconnect_after = 0.0
 
-        self._init_connection()
+        with self._connection_lock:
+            self._init_connection()
 
-    def _init_connection(self):
+    def _connection_options(self) -> dict[str, Any]:
         """
-        按当前配置建立连接，清除上次状态以免配置无效时继续使用旧共享。
+        给每次 SDK 调用显式传入当前实例的凭据、端口和连接缓存。
         """
+        return {
+            "username": self._username,
+            "password": self._password,
+            "port": self._port,
+            "encrypt": False,
+            "connection_timeout": 60,
+            "connection_cache": self._connection_cache,
+            "auth_protocol": "negotiate",
+        }
+
+    def _init_connection(self) -> None:
+        """
+        在连接锁内按当前配置建立连接，失败后延迟下一次自动重连。
+        """
+        self._connection_generation += 1
         self._connected = False
         self._server_path = None
         self._shares = {}
@@ -81,6 +128,7 @@ class SMB(StorageBase, metaclass=WeakSingleton):
         from smbclient import ClientConfig, register_session
         try:
             conf = self.get_conf()
+            self._connection_configuration = conf
             if not conf:
                 return
 
@@ -88,38 +136,22 @@ class SMB(StorageBase, metaclass=WeakSingleton):
             self._username = conf.get("username")
             self._password = conf.get("password")
             domain = conf.get("domain", "")
+            if domain and self._username and "\\" not in self._username and "@" not in self._username:
+                self._username = f"{domain}\\{self._username}"
             port = conf.get("port", 445)
+            self._port = port
 
             if not self._host:
                 return
             self._configure_shares(conf)
 
-            # 配置全局客户端设置
-            ClientConfig(
-                username=self._username,
-                password=self._password,
-                domain=domain if domain else None,
-                connection_timeout=60,
-                port=port,
-                auth_protocol="negotiate",  # 使用协商认证
-                require_secure_negotiate=False,  # 匿名访问时可能需要关闭安全协商
-            )
+            # SDK 的协商策略只有进程级入口；凭据与端口绝不写入全局 ClientConfig。
+            ClientConfig(require_secure_negotiate=False)
+            register_session(self._host, **self._connection_options())
 
-            # 注册会话以启用连接池
-            register_session(
-                self._host,
-                username=self._username,
-                password=self._password,
-                port=port,
-                encrypt=False,  # 根据需要启用加密
-                connection_timeout=60,
-            )
-
-            # 测试连接
             self._test_connection()
 
             self._connected = True
-            # 判断是否为匿名访问
             if self._is_anonymous_access():
                 logger.info(f"【SMB】匿名连接成功：{self._server_path}")
             else:
@@ -130,9 +162,15 @@ class SMB(StorageBase, metaclass=WeakSingleton):
         except Exception as e:
             logger.error(f"【SMB】连接初始化失败：{e}")
             self._connected = False
+        finally:
+            self._reconnect_after = (
+                0.0 if self._connected else time.monotonic() + self.reconnect_interval
+            )
 
     def _configure_shares(self, conf: dict[str, object]) -> None:
-        """显式 shares 配置启用共享根命名空间，旧 share 保持共享内路径。"""
+        """
+        显式 shares 配置启用共享根命名空间，旧 share 保持共享内路径。
+        """
         self._multi_share = "shares" in conf
         names = conf.get("shares") if self._multi_share else [conf.get("share", "")]
         if not isinstance(names, list) or not names:
@@ -151,40 +189,129 @@ class SMB(StorageBase, metaclass=WeakSingleton):
         server = f"\\\\{self._host}"
         self._server_path = server if self._multi_share else f"{server}\\{names[0].strip()}"
 
-    def _test_connection(self):
+    def _test_connection(self) -> None:
         """
-        测试SMB连接
+        测试SMB连接。
         """
         import smbclient
         from smbprotocol.exceptions import SMBAuthenticationError, SMBException, SMBResponseException
         try:
-            # 尝试列出根目录来测试连接
             for share in self._shares.values():
-                smbclient.listdir(f"\\\\{self._host}\\{share}")
+                smbclient.listdir(f"\\\\{self._host}\\{share}", **self._connection_options())
         except SMBAuthenticationError as e:
-            raise SMBConnectionError(f"SMB认证失败：{e}")
+            raise SMBConnectionError(f"SMB认证失败：{e}") from e
         except SMBResponseException as e:
-            raise SMBConnectionError(f"SMB响应错误：{e}")
+            raise SMBConnectionError(f"SMB响应错误：{e}") from e
         except SMBException as e:
-            raise SMBConnectionError(f"SMB连接错误：{e}")
+            raise SMBConnectionError(f"SMB连接错误：{e}") from e
         except Exception as e:
-            raise SMBConnectionError(f"连接测试失败：{e}")
+            raise SMBConnectionError(f"连接测试失败：{e}") from e
 
     def _is_anonymous_access(self) -> bool:
         """
-        检查是否为匿名访问
+        检查是否为匿名访问。
         """
         return not self._username and not self._password
 
     def _check_connection(self) -> None:
         """
-        检查SMB连接状态
+        连接失效时串行替换当前主机的会话，失败后按退避时间再试。
+
+        :raises SMBConnectionError: 未配置共享、处于退避期或重连失败
         """
-        if not self._connected or not self._server_path:
-            raise SMBConnectionError("【SMB】连接未建立或已断开，请检查配置！")
+        with self._connection_lock:
+            if self._connection_configuration != self.get_conf():
+                self.init_storage()
+            if (not self._connected and self._server_path
+                    and time.monotonic() >= self._reconnect_after):
+                from smbclient import delete_session
+
+                previous = self._connection_cache.get(f"{(self._host or '').lower()}:{self._port}")
+                try:
+                    # SDK 可能仍缓存 transport.connected 为真的失效会话，直接注册会复用它。
+                    delete_session(self._host, port=self._port, timeout=5, connection_cache=self._connection_cache)
+                except Exception as err:
+                    # SDK 先移除缓存再关闭连接；关闭失败也应继续创建新会话。
+                    logger.debug(f"【SMB】关闭失效会话失败：{err}")
+                    if previous is not None:
+                        self._retired_connections[id(previous)] = previous
+                self._init_connection()
+            if not self._connected or not self._server_path:
+                raise SMBConnectionError("【SMB】连接未建立或已断开，请检查配置！")
+
+    @staticmethod
+    def _is_connection_error(error: Exception) -> bool:
+        """
+        识别网络、会话失效与 credits 耗尽，保留缺失、权限和空间错误。
+
+        :param error: SDK 原始异常或连接探测包装的异常
+        :return: 是否需要丢弃缓存会话后重连
+        """
+        from smbprotocol.exceptions import SMBConnectionClosed, SMBException
+        from smbprotocol.header import NtStatus
+
+        if isinstance(error, SMBConnectionError) and isinstance(error.__cause__, Exception):
+            return SMB._is_connection_error(error.__cause__)
+        if isinstance(error, (ConnectionError, TimeoutError, SMBConnectionClosed)):
+            return True
+        if isinstance(error, OSError) and error.errno in (
+                errno.ECONNRESET, errno.ECONNABORTED, errno.ENOTCONN, errno.EPIPE,
+                errno.ETIMEDOUT, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ENETDOWN,
+        ):
+            return True
+        status = getattr(error, "ntstatus", None) or getattr(error, "status", None)
+        if status in (
+                NtStatus.STATUS_NETWORK_NAME_DELETED, NtStatus.STATUS_USER_SESSION_DELETED,
+                NtStatus.STATUS_IO_TIMEOUT,
+        ):
+            return True
+        message = str(error)
+        return isinstance(error, SMBException) and (
+            ("credits but only" in message and "credits are available" in message)
+            or (message.startswith("Connection timeout of ")
+                and "response from the server" in message)
+        )
+
+    def _call_smb(
+            self, operation: Callable[..., SMBResult], *args: Any,
+            retry: bool = False, session: bool = True, **kwargs: Any,
+    ) -> SMBResult:
+        """
+        记录 SDK 连接故障，仅对可安全重放的查询重连并重试一次。
+
+        写操作及已打开句柄的读写失败只失效当前连接，由后续操作恢复，避免重复副作用。
+
+        :param operation: SMB SDK 操作或连接探测
+        :param args: 操作的位置参数
+        :param retry: 是否允许在重连后重放一次只读操作
+        :param session: SDK 路径操作注入私有连接参数；已打开句柄的读写设为 False
+        :param kwargs: 操作的关键字参数
+        :return: SDK 操作的原始结果
+        :raises Exception: 普通错误、写操作错误或重试后仍失败的原始异常
+        """
+        if session and getattr(operation, "__self__", None) is not self:
+            kwargs.update(self._connection_options())
+        with self._connection_lock:
+            generation = self._connection_generation
+        try:
+            return operation(*args, **kwargs)
+        except Exception as err:
+            if not self._is_connection_error(err):
+                raise
+            with self._connection_lock:
+                if generation == self._connection_generation:
+                    self._connected = False
+                    if not retry:
+                        self._reconnect_after = time.monotonic() + self.reconnect_interval
+            if not retry:
+                raise
+            self._check_connection()
+            return self._call_smb(operation, *args, session=session, **kwargs)
 
     def _normalize_path(self, path: Union[str, Path], *, writable: bool = False) -> str:
-        """映射存储路径到已配置共享，禁止越界以及修改虚拟根或共享根。"""
+        """
+        映射存储路径到已配置共享，禁止越界以及修改虚拟根或共享根。
+        """
         path_str = str(path).replace("\\", "/")
         parts = [part for part in path_str.split("/") if part and part != "."]
         if ".." in parts or any(":" in part or "\x00" in part for part in parts):
@@ -205,24 +332,24 @@ class SMB(StorageBase, metaclass=WeakSingleton):
         return self._server_path + ("\\" + "\\".join(parts) if parts else "")
 
     def _relative_path(self, file_path: str) -> str:
-        """去掉当前命名空间的 UNC 前缀，保留多共享模式的共享名称。"""
+        """
+        去掉当前命名空间的 UNC 前缀，保留多共享模式的共享名称。
+        """
         prefix = f"{self._server_path}\\"
         if not file_path.casefold().startswith(prefix.casefold()):
             raise ValueError("文件不属于当前 SMB 存储")
         return "/" + file_path[len(prefix):].replace("\\", "/")
 
     def _create_fileitem(
-        self, stat_result, file_path: str, name: str, *, strict: bool = False
+        self, stat_result: Any, file_path: str, name: str, *, strict: bool = False
     ) -> _SchemaFileItem:
         """
         创建文件项；严格查询不能把元数据读取失败回退成普通文件。
         """
         import smbclient
         try:
-            # 检查是否为目录
-            is_directory = smbclient.path.isdir(file_path)
+            is_directory = self._call_smb(smbclient.path.isdir, file_path, retry=True)
 
-            # 处理路径
             relative_path = self._relative_path(file_path)
             if not relative_path.startswith("/"):
                 relative_path = "/" + relative_path
@@ -230,7 +357,6 @@ class SMB(StorageBase, metaclass=WeakSingleton):
             if is_directory and not relative_path.endswith("/"):
                 relative_path += "/"
 
-            # 获取时间戳
             try:
                 modify_time = int(stat_result.st_mtime)
             except (AttributeError, TypeError):
@@ -238,7 +364,7 @@ class SMB(StorageBase, metaclass=WeakSingleton):
 
             if is_directory:
                 return _SchemaFileItem(
-                    storage=self.schema.value,
+                    storage=self.storage,
                     type="dir",
                     path=relative_path,
                     name=name,
@@ -247,7 +373,7 @@ class SMB(StorageBase, metaclass=WeakSingleton):
                 )
             else:
                 return _SchemaFileItem(
-                    storage=self.schema.value,
+                    storage=self.storage,
                     type="file",
                     path=relative_path,
                     name=name,
@@ -260,9 +386,8 @@ class SMB(StorageBase, metaclass=WeakSingleton):
             if strict:
                 raise StorageQueryError(f"【SMB】创建文件项失败: {file_path} - {e}") from e
             logger.error(f"【SMB】创建文件项失败：{e}")
-            # 返回基本的文件项信息
             return _SchemaFileItem(
-                storage=self.schema.value,
+                storage=self.storage,
                 type="file",
                 path=self._relative_path(file_path),
                 name=name,
@@ -270,32 +395,61 @@ class SMB(StorageBase, metaclass=WeakSingleton):
                 modify_time=int(time.time()),
             )
 
-    def init_storage(self):
+    def init_storage(self) -> None:
         """
-        保存或重置配置后清理旧会话并重新连接，即使配置未变或上次连接失败。
+        保存或重置配置后只关闭本实例的旧会话，再按最新配置重连。
         """
-        from smbclient import reset_connection_cache
-        # 重置连接缓存
-        reset_connection_cache()
-        self._init_connection()
+        with self._connection_lock:
+            if not self.close():
+                raise SMBConnectionError("【SMB】旧连接尚未关闭，请稍后重试")
+            self._init_connection()
+
+    def close(self) -> bool:
+        """
+        有界关闭本实例的全部连接，失败的连接保留供 owner 重试，绝不清理 SDK 全局缓存。
+
+        :return: 全部连接释放后为 True；任何连接关闭失败时为 False
+        """
+        with self._connection_lock:
+            self._connected = False
+            pending = {**self._retired_connections, **{
+                id(connection): connection for connection in self._connection_cache.values()
+            }}
+            for identity, connection in pending.items():
+                try:
+                    connection.disconnect(close=True, timeout=5)
+                except Exception as error:
+                    self._retired_connections[identity] = connection
+                    logger.debug(f"【SMB】关闭实例连接失败，保留重试：{error}")
+                    continue
+                self._retired_connections.pop(identity, None)
+                for key, current in list(self._connection_cache.items()):
+                    if current is connection:
+                        self._connection_cache.pop(key)
+            return not self._retired_connections and not self._connection_cache
 
     def check(self) -> bool:
         """
-        检查存储是否可用
-        """
-        if not self._connected:
-            return False
+        列举各已配置共享以确认连接可用。
 
+        :return: 全部共享探测成功返回 True；连接故障自动恢复一次，仍失败时返回 False
+        """
         try:
-            self._test_connection()
+            self._check_connection()
+            self._call_smb(self._test_connection, retry=True)
             return True
         except Exception as e:
             logger.debug(f"【SMB】连接检查失败：{e}")
-            self._connected = False
             return False
 
     def list_strict(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
-        """用于快照的完整目录查询，任一子项读取失败都拒绝返回部分结果。"""
+        """
+        完整列举目录，任一子项读取失败都拒绝返回部分结果。
+
+        :param fileitem: 目标目录项；文件项会执行严格详情查询
+        :return: 完整直接子项列表；文件不存在时为空列表
+        :raises StorageQueryError: 连接、目录或任一子项查询失败
+        """
         try:
             return self.list(fileitem, strict=True)
         except StorageQueryError:
@@ -305,34 +459,38 @@ class SMB(StorageBase, metaclass=WeakSingleton):
 
     def list(self, fileitem: _SchemaFileItem, *, strict: bool = False) -> List[_SchemaFileItem]:
         """
-        浏览文件；strict 供快照查询传播异常，普通浏览沿用容错回退。
+        浏览共享中的文件或目录，支持严格与普通容错模式。
+
+        :param fileitem: 待浏览项；多共享模式的根目录返回已配置共享列表
+        :param strict: 是否传播查询错误；默认 False，普通浏览会跳过失败子项
+        :return: 文件自身或直接子项列表；普通模式失败可返回部分结果或空列表
         """
         import smbclient
         from smbprotocol.exceptions import SMBException, SMBResponseException
         try:
             self._check_connection()
 
+            file_path = fileitem.path
+            if not file_path:
+                raise StorageQueryError("【SMB】文件查询缺少路径")
+
             if fileitem.type == "file":
-                if not fileitem.path:
-                    raise StorageQueryError("【SMB】文件查询缺少路径")
-                item = self.get_item_strict(Path(fileitem.path)) if strict else self.detail(fileitem)
+                item = self.get_item_strict(Path(file_path)) if strict else self.detail(fileitem)
                 if item:
                     return [item]
                 return []
 
-            if self._multi_share and not fileitem.path.rstrip("/\\"):
+            if self._multi_share and not file_path.rstrip("/\\"):
                 return [
-                    _SchemaFileItem(storage=self.schema.value, type="dir", path=f"/{share}/",
+                    _SchemaFileItem(storage=self.storage, type="dir", path=f"/{share}/",
                                     name=share, basename=share)
                     for share in self._shares.values()
                 ]
 
-            # 构建SMB路径
-            smb_path = self._normalize_path(fileitem.path.rstrip("/"))
+            smb_path = self._normalize_path(file_path.rstrip("/"))
 
-            # 列出目录内容
             try:
-                entries = smbclient.listdir(smb_path)
+                entries = self._call_smb(smbclient.listdir, smb_path, retry=True)
             except (SMBResponseException, SMBException) as e:
                 logger.error(f"【SMB】列出目录失败: {smb_path} - {e}")
                 if strict:
@@ -346,7 +504,7 @@ class SMB(StorageBase, metaclass=WeakSingleton):
 
                 entry_path = f"{smb_path}\\{entry}"
                 try:
-                    stat_result = smbclient.stat(entry_path)
+                    stat_result = self._call_smb(smbclient.stat, entry_path, retry=True)
                     item = self._create_fileitem(stat_result, entry_path, entry, strict=strict)
                     items.append(item)
                 except Exception as e:
@@ -366,22 +524,27 @@ class SMB(StorageBase, metaclass=WeakSingleton):
         self, fileitem: _SchemaFileItem, name: str
     ) -> Optional[_SchemaFileItem]:
         """
-        创建目录
+        创建共享内子目录，不允许修改虚拟根或共享根。
+
+        :param fileitem: 已有父目录项
+        :param name: 新子目录名称
+        :return: 创建后的目录项；路径、连接或创建失败返回 None
         """
         import smbclient
         try:
             self._check_connection()
+            file_path = fileitem.path
+            if not file_path:
+                raise ValueError("父目录路径不能为空")
 
-            new_path = self._normalize_path(Path(fileitem.path) / name, writable=True)
+            new_path = self._normalize_path(Path(file_path) / name, writable=True)
 
-            # 创建目录
-            smbclient.mkdir(new_path)
+            self._call_smb(smbclient.mkdir, new_path)
 
-            # 返回创建的目录信息
             return _SchemaFileItem(
-                storage=self.schema.value,
+                storage=self.storage,
                 type="dir",
-                path=f"{fileitem.path.rstrip('/')}/{name}/",
+                path=f"{file_path.rstrip('/')}/{name}/",
                 name=name,
                 basename=name,
                 modify_time=int(time.time()),
@@ -392,18 +555,19 @@ class SMB(StorageBase, metaclass=WeakSingleton):
 
     def get_folder(self, path: Path) -> Optional[_SchemaFileItem]:
         """
-        获取目录，如目录不存在则创建
+        取得共享内目录，必要时逐级创建缺失目录。
+
+        :param path: 以根目录开头的存储路径，多共享模式包含共享名
+        :return: 目标目录项；父项查询或创建失败返回 None
         """
-        # 检查目录是否存在
         folder = self.get_item(path)
         if folder:
             return folder
 
-        # 逐级创建目录
         parts = path.parts
         current_path = Path("/")
 
-        for part in parts[1:]:  # 跳过根目录
+        for part in parts[1:]:
             current_path = current_path / part
             folder = self.get_item(current_path)
             if not folder:
@@ -419,16 +583,18 @@ class SMB(StorageBase, metaclass=WeakSingleton):
 
     def get_item(self, path: Path) -> Optional[_SchemaFileItem]:
         """
-        获取文件或目录，不存在返回None
+        查询存储路径，根路径返回虚拟目录信息。
+
+        :param path: 存储内路径，多共享模式包含共享名
+        :return: 文件或目录项；不存在、路径不合法或查询失败返回 None
         """
         import smbclient
         try:
             self._check_connection()
 
-            # 处理根目录
             if str(path) == "/":
                 return _SchemaFileItem(
-                    storage=self.schema.value,
+                    storage=self.storage,
                     type="dir",
                     path="/",
                     name="",
@@ -438,11 +604,10 @@ class SMB(StorageBase, metaclass=WeakSingleton):
 
             smb_path = self._normalize_path(str(path).rstrip("/"))
 
-            # 检查路径是否存在
-            if not smbclient.path.exists(smb_path):
+            if not self._call_smb(smbclient.path.exists, smb_path, retry=True):
                 return None
 
-            stat_result = smbclient.stat(smb_path)
+            stat_result = self._call_smb(smbclient.stat, smb_path, retry=True)
             file_name = Path(path).name
 
             return self._create_fileitem(stat_result, smb_path, file_name)
@@ -453,18 +618,19 @@ class SMB(StorageBase, metaclass=WeakSingleton):
 
     def get_item_strict(self, path: Path) -> Optional[_SchemaFileItem]:
         """
-        获取文件或目录，确认不存在返回None；无法确认状态时抛出 StorageQueryError。
-        只有 ENOENT/ENOTDIR 才是「确认不存在」，连接中断、认证失败等都无法确认
-        目标状态，必须保守失败以免覆盖保护被绕过。
+        严格查询 SMB 路径，区分缺失和连接或认证故障。
+
+        :param path: 需要确认状态的存储内路径
+        :return: 文件或目录项；只有 ENOENT 或 ENOTDIR 表示确认缺失并返回 None
+        :raises StorageQueryError: 连接、路径或元数据状态无法确认
         """
         import smbclient
         try:
             self._check_connection()
 
-            # 处理根目录
             if str(path) == "/":
                 return _SchemaFileItem(
-                    storage=self.schema.value,
+                    storage=self.storage,
                     type="dir",
                     path="/",
                     name="",
@@ -474,7 +640,7 @@ class SMB(StorageBase, metaclass=WeakSingleton):
 
             smb_path = self._normalize_path(str(path).rstrip("/"))
             try:
-                stat_result = smbclient.stat(smb_path)
+                stat_result = self._call_smb(smbclient.stat, smb_path, retry=True)
             except OSError as err:
                 if err.errno in (errno.ENOENT, errno.ENOTDIR):
                     return None
@@ -487,35 +653,41 @@ class SMB(StorageBase, metaclass=WeakSingleton):
 
     def detail(self, fileitem: _SchemaFileItem) -> Optional[_SchemaFileItem]:
         """
-        获取文件详情
+        按存储项路径重新查询元数据。
+
+        :param fileitem: 待查询的文件或目录项
+        :return: 最新存储项；不存在或普通查询失败返回 None
         """
-        return self.get_item(Path(fileitem.path))
+        return self.get_item(Path(fileitem.path)) if fileitem.path else None
 
     def delete(self, fileitem: _SchemaFileItem) -> bool:
         """
-        删除文件或目录
+        删除文件或递归删除目录，保护虚拟根和共享根。
+
+        :param fileitem: 待删除的存储项；type 决定文件或目录删除方式
+        :return: 删除完成或普通存在性检查显示路径缺失返回 True；其他失败返回 False
         """
         import smbclient
         from smbprotocol.exceptions import SMBException, SMBResponseException
         try:
             self._check_connection()
+            file_path = fileitem.path
+            if not file_path:
+                raise ValueError("文件路径不能为空")
 
-            smb_path = self._normalize_path(fileitem.path.rstrip("/"), writable=True)
-            logger.info(f"【SMB】开始删除: {fileitem.path} (类型: {fileitem.type})")
+            smb_path = self._normalize_path(file_path.rstrip("/"), writable=True)
+            logger.info(f"【SMB】开始删除: {file_path} (类型: {fileitem.type})")
 
-            # 先检查路径是否存在
-            if not smbclient.path.exists(smb_path):
-                logger.warn(f"【SMB】路径不存在，跳过删除: {fileitem.path}")
+            if not self._call_smb(smbclient.path.exists, smb_path, retry=True):
+                logger.warn(f"【SMB】路径不存在，跳过删除: {file_path}")
                 return True
 
             if fileitem.type == "dir":
-                # 递归删除目录及其内容
                 logger.debug(f"【SMB】递归删除目录: {smb_path}")
                 self._recursive_delete(smb_path)
             else:
-                # 删除文件
                 logger.debug(f"【SMB】删除文件: {smb_path}")
-                smbclient.remove(smb_path)
+                self._call_smb(smbclient.remove, smb_path)
 
             logger.info(f"【SMB】删除成功: {fileitem.path}")
             return True
@@ -532,30 +704,26 @@ class SMB(StorageBase, metaclass=WeakSingleton):
             logger.error(f"【SMB】删除失败 - 未知错误: {fileitem.path} - {e}")
             return False
 
-    def _recursive_delete(self, smb_path: str):
+    def _recursive_delete(self, smb_path: str) -> None:
         """
-        递归删除目录及其所有内容
+        递归删除目录及其所有内容。
         """
         import smbclient
         from smbprotocol.exceptions import SMBException, SMBResponseException
         try:
-            # 检查路径是否存在
-            if not smbclient.path.exists(smb_path):
+            if not self._call_smb(smbclient.path.exists, smb_path, retry=True):
                 logger.debug(f"【SMB】路径不存在，跳过删除: {smb_path}")
                 return
 
-            # 如果是文件，直接删除
-            if smbclient.path.isfile(smb_path):
+            if self._call_smb(smbclient.path.isfile, smb_path, retry=True):
                 logger.debug(f"【SMB】删除文件: {smb_path}")
-                smbclient.remove(smb_path)
+                self._call_smb(smbclient.remove, smb_path)
                 return
 
-            # 如果是目录，先删除其内容
-            if smbclient.path.isdir(smb_path):
+            if self._call_smb(smbclient.path.isdir, smb_path, retry=True):
                 logger.debug(f"【SMB】开始删除目录内容: {smb_path}")
                 try:
-                    # 列出目录内容
-                    entries = smbclient.listdir(smb_path)
+                    entries = self._call_smb(smbclient.listdir, smb_path, retry=True)
                     logger.debug(f"【SMB】目录 {smb_path} 包含 {len(entries)} 个项目")
 
                     for entry in entries:
@@ -563,23 +731,22 @@ class SMB(StorageBase, metaclass=WeakSingleton):
                             continue
                         entry_path = f"{smb_path}\\{entry}"
                         logger.debug(f"【SMB】递归删除子项: {entry_path}")
-                        # 递归删除子项
                         self._recursive_delete(entry_path)
 
-                    # 删除空目录
                     logger.debug(f"【SMB】删除空目录: {smb_path}")
-                    smbclient.rmdir(smb_path)
+                    self._call_smb(smbclient.rmdir, smb_path)
                     logger.debug(f"【SMB】目录删除成功: {smb_path}")
 
                 except SMBResponseException as e:
+                    if self._is_connection_error(e):
+                        raise
                     # 如果目录不为空，尝试强制删除
                     logger.warn(f"【SMB】目录不为空，尝试强制删除: {smb_path} - {e}")
                     # 使用remove方法尝试删除（某些SMB服务器支持）
                     try:
-                        smbclient.remove(smb_path)
+                        self._call_smb(smbclient.remove, smb_path)
                         logger.info(f"【SMB】强制删除目录成功: {smb_path}")
                     except Exception as remove_error:
-                        # 如果还是失败，记录错误并抛出异常
                         logger.error(
                             f"【SMB】无法删除非空目录: {smb_path} - {remove_error}"
                         )
@@ -591,7 +758,6 @@ class SMB(StorageBase, metaclass=WeakSingleton):
                     raise SMBConnectionError(f"SMB操作失败 {smb_path}: {e}")
 
         except SMBConnectionError:
-            # 重新抛出SMB连接错误
             raise
         except Exception as e:
             logger.error(f"【SMB】递归删除失败: {smb_path} - {e}")
@@ -599,66 +765,113 @@ class SMB(StorageBase, metaclass=WeakSingleton):
 
     def rename(self, fileitem: _SchemaFileItem, name: str) -> bool:
         """
-        重命名文件
+        在原父目录内重命名存储项，禁止修改共享根。
+
+        :param fileitem: 源文件或目录项
+        :param name: 目标名称；已有目标由服务器重命名语义决定
+        :return: 操作完成返回 True，路径、连接或服务器失败返回 False
         """
         import smbclient
         try:
             self._check_connection()
+            file_path = fileitem.path
+            if not file_path:
+                raise ValueError("文件路径不能为空")
 
-            old_path = self._normalize_path(fileitem.path.rstrip("/"), writable=True)
-            parent_path = Path(fileitem.path).parent
+            old_path = self._normalize_path(file_path.rstrip("/"), writable=True)
+            parent_path = Path(file_path).parent
             new_path = self._normalize_path(parent_path / name, writable=True)
 
-            # 重命名
-            smbclient.rename(old_path, new_path)
+            self._call_smb(smbclient.rename, old_path, new_path)
 
-            logger.info(f"【SMB】重命名成功: {fileitem.path} -> {name}")
+            logger.info(f"【SMB】重命名成功: {file_path} -> {name}")
             return True
         except Exception as e:
             logger.error(f"【SMB】重命名失败: {e}")
             return False
 
-    def download(self, fileitem: _SchemaFileItem, path: Path = None) -> Optional[Path]:
+    def open_file_stream(self, fileitem: _SchemaFileItem) -> Optional[tuple[Any, int]]:
         """
-        带实时进度显示的下载
+        以可随机定位的二进制只读句柄打开 SMB 共享文件，供流媒体端点按 HTTP Range 边加载边播放。
+
+        :param fileitem: 待打开的共享内文件
+        :return: 只读句柄与字节长度；连接或打开失败返回 None
         """
         import smbclient
-        local_path = self._build_download_path(fileitem, path or get_runtime_setting('TEMP_PATH'))
-        if not local_path:
+
+        file_path = fileitem.path
+        if not file_path:
             return None
-        smb_path = self._normalize_path(fileitem.path)
         try:
             self._check_connection()
+            smb_path = self._normalize_path(file_path)
+            stat_info = self._call_smb(smbclient.stat, smb_path, retry=True)
+            size = int(stat_info.st_size)
+            stream = self._call_smb(
+                smbclient.open_file,
+                smb_path,
+                mode="rb",
+                share_access="rwd",
+                retry=True,
+            )
+            return stream, size
+        except Exception as e:
+            logger.error(f"【SMB】打开流式读取失败: {fileitem.name} - {e}")
+            return None
 
-            # 确保本地目录存在
+    def download(self, fileitem: _SchemaFileItem, path: Optional[Path] = None) -> Optional[Path]:
+        """
+        分块读取 SMB 文件到本地路径并报告进度。
+
+        取消时可能保留部分本地文件；捕获传输异常时尝试删除残留。路径规范化错误可直接传播。
+
+        :param fileitem: 源文件项，size 用于进度计算
+        :param path: 本地保存目录；为空时使用 TEMP_PATH，缺失目录会创建
+        :return: 下载完成的本地路径；取消或传输失败返回 None
+        """
+        import smbclient
+        file_path = fileitem.path
+        if not file_path:
+            return None
+        temp_path = path or get_runtime_setting('TEMP_PATH')
+        if not isinstance(temp_path, Path):
+            temp_path = Path(str(temp_path or "."))
+        local_path = self._build_download_path(fileitem, temp_path)
+        if not local_path:
+            return None
+        try:
+            self._check_connection()
+            smb_path = self._normalize_path(file_path)
+
             local_path.parent.mkdir(parents=True, exist_ok=True)
 
-            # 获取文件大小
             file_size = fileitem.size
 
-            # 初始化进度条
             logger.info(f"【SMB】开始下载: {fileitem.name} -> {local_path}")
-            progress_callback = transfer_process(Path(fileitem.path).as_posix())
+            progress_callback = transfer_process(Path(file_path).as_posix())
 
-            # 使用更高效的文件传输方式
-            with smbclient.open_file(smb_path, mode="rb") as src_file:
+            with self._call_smb(
+                smbclient.open_file,
+                smb_path,
+                mode="rb",
+                share_access="rwd",
+                retry=True,
+            ) as src_file:
                 with open(local_path, "wb") as dst_file:
                     downloaded_size = 0
                     while True:
-                        if runtime_stop_state.consume_transfer_stop(fileitem.path):
-                            logger.info(f"【SMB】{fileitem.path} 下载已取消！")
+                        if runtime_stop_state.consume_transfer_stop(file_path):
+                            logger.info(f"【SMB】{file_path} 下载已取消！")
                             return None
-                        chunk = src_file.read(self.chunk_size)
+                        chunk = self._call_smb(src_file.read, self.chunk_size, session=False)
                         if not chunk:
                             break
                         dst_file.write(chunk)
                         downloaded_size += len(chunk)
-                        # 更新进度
                         if file_size:
                             progress = (downloaded_size * 100) / file_size
                             progress_callback(progress)
 
-            # 完成下载
             progress_callback(100)
             logger.info(f"【SMB】下载完成: {fileitem.name}")
             return local_path
@@ -674,25 +887,29 @@ class SMB(StorageBase, metaclass=WeakSingleton):
         self, fileitem: _SchemaFileItem, path: Path, new_name: Optional[str] = None
     ) -> Optional[_SchemaFileItem]:
         """
-        带实时进度显示的上传
+        分块写入远端文件并报告进度，保留本地源文件。
+
+        :param fileitem: 远端已有目标目录
+        :param path: 本地源文件路径
+        :param new_name: 可选目标文件名；为空时使用本地文件名
+        :return: 上传后查询到的文件项；取消、传输或查询失败返回 None，远端可能保留部分内容
         """
         import smbclient
+        if not fileitem.path:
+            return None
         target_name = new_name or path.name
         target_path = Path(fileitem.path) / target_name
         try:
             self._check_connection()
             smb_path = self._normalize_path(target_path, writable=True)
 
-            # 获取文件大小
             file_size = path.stat().st_size
 
-            # 初始化进度条
             logger.info(f"【SMB】开始上传: {path} -> {target_path}")
             progress_callback = transfer_process(path.as_posix())
 
-            # 使用更高效的文件传输方式
             with open(path, "rb") as src_file:
-                with smbclient.open_file(smb_path, mode="wb") as dst_file:
+                with self._call_smb(smbclient.open_file, smb_path, mode="wb") as dst_file:
                     uploaded_size = 0
                     while True:
                         if runtime_stop_state.consume_transfer_stop(path.as_posix()):
@@ -701,29 +918,31 @@ class SMB(StorageBase, metaclass=WeakSingleton):
                         chunk = src_file.read(self.chunk_size)
                         if not chunk:
                             break
-                        dst_file.write(chunk)
+                        self._call_smb(dst_file.write, chunk, session=False)
                         uploaded_size += len(chunk)
-                        # 更新进度
                         if file_size:
                             progress = (uploaded_size * 100) / file_size
                             progress_callback(progress)
 
-            # 完成上传
             progress_callback(100)
             logger.info(f"【SMB】上传完成: {target_name}")
 
-            # 返回上传后的文件信息
             return self.get_item(target_path)
 
         except Exception as e:
             logger.error(f"【SMB】上传失败: {target_name} - {e}")
             return None
 
-    def copy(self, fileitem: _SchemaFileItem, path: Path, new_name: str) -> bool:
-        """在同一服务的已配置共享间执行服务端复制，失败时不回退到本地下载和上传。
+    def copy(self, fileitem: _SchemaFileItem, path: Path, new_name: str, **_kwargs: Any) -> bool:
+        """
+        在同一服务器的已配置共享间执行 CopyChunk 服务端复制。
 
-        使用 SMB CopyChunk；不能使用会自动回退客户端流式复制的 shutil 接口。
-        失败后的目标状态由整理步骤恢复机制核验，避免擅自删除已产生的结果。
+        不回退到本地下载上传；失败后的目标状态由整理恢复流程核验。
+
+        :param fileitem: 源文件项，不得与目标表示同一文件
+        :param path: 目标共享中的目录路径
+        :param new_name: 目标文件名
+        :return: 复制完成返回 True，失败返回 False 且保留已产生的目标内容
         """
         import smbclient
         try:
@@ -733,12 +952,12 @@ class SMB(StorageBase, metaclass=WeakSingleton):
             src_path = self._normalize_path(fileitem.path, writable=True)
             dst_path = self._normalize_path(path / new_name, writable=True)
             try:
-                if smbclient.path.samefile(src_path, dst_path):
+                if self._call_smb(smbclient.path.samefile, src_path, dst_path, retry=True):
                     raise ValueError("源文件和目标是同一文件，不能执行服务端复制")
             except OSError as err:
                 if err.errno != errno.ENOENT:
                     raise
-            smbclient.copyfile(src_path, dst_path)
+            self._call_smb(smbclient.copyfile, src_path, dst_path)
             logger.info(f"【SMB】服务端复制成功: {src_path} -> {dst_path}")
             return True
         except Exception as e:
@@ -746,10 +965,15 @@ class SMB(StorageBase, metaclass=WeakSingleton):
             return False
 
     def move(self, fileitem: _SchemaFileItem, path: Path, new_name: str) -> bool:
-        """共享内重命名；跨共享先完成服务端复制，再删除源文件。
+        """
+        共享内直接改名，跨共享先服务端复制再删除源文件。
 
-        跨共享移动不是原子操作，复制失败不删除源文件，删除失败保留两份并报错。
-        不确定结果交由持久步骤恢复，不执行客户端中转或无条件覆盖已有目标。
+        跨共享只接受不存在的新目标，移动不具备整体原子性；删除源失败时保留两份。
+
+        :param fileitem: 源文件项
+        :param path: 已配置共享中的目标目录
+        :param new_name: 目标文件名
+        :return: 全部步骤完成返回 True；复制或源文件删除失败返回 False
         """
         import smbclient
         try:
@@ -758,23 +982,39 @@ class SMB(StorageBase, metaclass=WeakSingleton):
                 raise ValueError("源文件路径不能为空")
             src_path = self._normalize_path(fileitem.path, writable=True)
             dst_path = self._normalize_path(path / new_name, writable=True)
-            if ntpath.splitdrive(src_path)[0].casefold() != ntpath.splitdrive(dst_path)[0].casefold():
+            if not self.supports_rename_move(Path(fileitem.path), path / new_name):
                 self._move_between_shares(fileitem, path, new_name, src_path, dst_path)
             else:
-                smbclient.rename(src_path, dst_path)
+                self._call_smb(smbclient.rename, src_path, dst_path)
             logger.info(f"【SMB】服务端移动成功: {src_path} -> {dst_path}")
             return True
         except Exception as e:
             logger.error(f"【SMB】服务端移动失败，不进行本地中转: {e}")
             return False
 
+    def supports_rename_move(self, source_path: Path, target_path: Path) -> bool:
+        """
+        只有源和目标映射到同一 SMB 共享时才允许用服务端改名代替复制。
+
+        :param source_path: SMB 虚拟根中的源文件路径
+        :param target_path: SMB 虚拟根中的目标文件路径
+        :return: 两条路径映射到同一共享且共享名非空时为 True
+        """
+        source = self._normalize_path(source_path, writable=True)
+        target = self._normalize_path(target_path, writable=True)
+        source_share = ntpath.splitdrive(source)[0]
+        target_share = ntpath.splitdrive(target)[0]
+        return bool(source_share) and source_share.casefold() == target_share.casefold()
+
     def _move_between_shares(
             self, fileitem: _SchemaFileItem, path: Path, new_name: str, src_path: str, dst_path: str,
     ) -> None:
-        """跨共享移动仅接受新目标，CopyChunk 完整成功后才允许删除源文件。"""
+        """
+        跨共享移动仅接受新目标，CopyChunk 完整成功后才允许删除源文件。
+        """
         import smbclient
         try:
-            smbclient.stat(dst_path)
+            self._call_smb(smbclient.stat, dst_path, retry=True)
         except OSError as err:
             if err.errno != errno.ENOENT:
                 raise
@@ -782,34 +1022,37 @@ class SMB(StorageBase, metaclass=WeakSingleton):
             raise FileExistsError("跨共享移动的目标已存在，请先由整理覆盖策略处理")
         if not self.copy(fileitem, path, new_name):
             raise OSError("跨共享服务端复制失败，保留源文件")
-        smbclient.remove(src_path)
+        self._call_smb(smbclient.remove, src_path)
 
     def link(self, fileitem: _SchemaFileItem, target_file: Path) -> bool:
         """
-        在当前共享内创建服务端硬链接，要求同一文件系统且服务器支持硬链接。
+        在同一共享内创建服务端硬链接并按需创建父目录。
+
+        :param fileitem: 源文件项，需存在且与目标在同一共享
+        :param target_file: 完整目标链接路径
+        :return: 创建成功返回 True；跨共享、路径或服务器不支持等失败返回 False
         """
         import smbclient
         from smbprotocol.exceptions import SMBResponseException
         try:
             self._check_connection()
+            if not fileitem.path:
+                raise ValueError("源文件路径不能为空")
             src_path = self._normalize_path(fileitem.path, writable=True)
             dst_path = self._normalize_path(target_file, writable=True)
 
             if ntpath.splitdrive(src_path)[0].casefold() != ntpath.splitdrive(dst_path)[0].casefold():
                 raise ValueError("SMB 不支持跨共享硬链接，请改用复制或移动，或使用包含两者的共同共享")
 
-            # 检查源文件是否存在
-            if not smbclient.path.exists(src_path):
+            if not self._call_smb(smbclient.path.exists, src_path, retry=True):
                 raise FileNotFoundError(f"源文件不存在: {src_path}")
 
-            # 确保目标路径的父目录存在
             dst_parent = "\\".join(dst_path.rsplit("\\", 1)[:-1])
-            if dst_parent and not smbclient.path.exists(dst_parent):
+            if dst_parent and not self._call_smb(smbclient.path.exists, dst_parent, retry=True):
                 logger.info(f"【SMB】创建目标目录: {dst_parent}")
-                smbclient.makedirs(dst_parent, exist_ok=True)
+                self._call_smb(smbclient.makedirs, dst_parent, exist_ok=True)
 
-            # 尝试创建硬链接
-            smbclient.link(src_path, dst_path)
+            self._call_smb(smbclient.link, src_path, dst_path)
             logger.info(f"【SMB】硬链接创建成功: {src_path} -> {dst_path}")
             return True
 
@@ -822,18 +1065,28 @@ class SMB(StorageBase, metaclass=WeakSingleton):
             return False
 
     def softlink(self, fileitem: _SchemaFileItem, target_file: Path) -> bool:
-        """当前 SMB 存储未提供软链接整理能力。"""
-        pass
+        """
+        保留符号链接接口；当前 SMB 存储不实现此操作。
+
+        :param fileitem: 兼容接口的源文件项，当前忽略
+        :param target_file: 兼容接口的目标路径，当前忽略
+        :return: 固定返回 None，不创建链接
+        """
+        return False
 
     def usage(self) -> Optional[_SchemaStorageUsage]:
-        """返回首个共享报告的卷容量和当前账号可用空间，不累计可能重叠的共享。"""
+        """
+        通过配置中的首个共享查询卷容量，避免累加重叠共享。
+
+        :return: 以字节为单位的卷总容量和当前账号可用容量；连接或查询失败返回 None
+        """
         import smbclient
         try:
             self._check_connection()
             # 多个共享可能共用存储池；SMB 的卷序列号也可能按共享生成，不能据此累加。
             # 沿用单卷用量合同，以配置首项作为容量查询入口，保持卡片和仪表板可用。
             share = next(iter(self._shares.values()))
-            volume_stat = smbclient.stat_volume(f"\\\\{self._host}\\{share}")
+            volume_stat = self._call_smb(smbclient.stat_volume, f"\\\\{self._host}\\{share}", retry=True)
             return _SchemaStorageUsage(
                 total=volume_stat.total_size,
                 available=volume_stat.caller_available_size,
@@ -843,14 +1096,12 @@ class SMB(StorageBase, metaclass=WeakSingleton):
             logger.error(f"【SMB】获取存储使用情况失败: {e}")
             return None
 
-    def __del__(self):
+    def __del__(self) -> None:
         """
-        析构函数，清理连接
+        实例回收时尽力关闭自己的连接，不影响其他实例或插件的 SMB 会话。
         """
         try:
-            if self._connected:
-                from smbclient import reset_connection_cache
-
-                reset_connection_cache()
+            if getattr(self, "_connection_lock", None) is not None:
+                self.close()
         except Exception as e:
             logger.debug(f"【SMB】清理连接失败: {e}")

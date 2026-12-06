@@ -1,50 +1,176 @@
+"""
+绿联媒体服务器客户端，协调内部加密接口、媒体库兼容接口及会话缓存。
+"""
+
 import hashlib
+import re
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Mapping, Optional, Union
+from typing import Any, Dict, Generator, Iterable, List, Mapping, Optional, Union
 from urllib.parse import parse_qs, urlparse
 
-from app.schemas.dashboard import Statistic as _SchemaStatistic
-from app.schemas.mediaserver import MediaServerItem as _SchemaMediaServerItem
-from app.schemas.mediaserver import MediaServerItemUserState as _SchemaMediaServerItemUserState
-from app.schemas.mediaserver import MediaServerLibrary as _SchemaMediaServerLibrary
-from app.schemas.mediaserver import MediaServerPlayItem as _SchemaMediaServerPlayItem
-from app.schemas.mediaserver import RefreshMediaItem as _SchemaRefreshMediaItem
-from app.schemas.mediaserver import WebhookEventInfo as _SchemaWebhookEventInfo
+from app.adapters.network.http import RequestUtils
 from app.application.configuration import get_configured_system_config
 from app.application.mediaserver import (
     MediaServerIdentityHelper,
     MusicMediaServerHelper,
     format_emby_family_item,
 )
-from app.runtime.log import logger
-from app.modules.ugreen.api import Api, UgreenMediaApi
-from app.schemas.types import MediaSource, MediaType, SystemConfigKey
 from app.foundation.url import UrlUtils
+from app.modules._base.embybrowse import (
+    EmbyBrowseConfig,
+    emby_browse_items,
+    emby_filter_options,
+    emby_item_detail,
+    emby_prepare_playback_session,
+    emby_report_progress_detail,
+    emby_search_library,
+    emby_season_episodes,
+    emby_seasons,
+    emby_stream_url,
+    emby_subtitle_url,
+)
+from app.modules.ugreen.api import Api, UgreenMediaApi
+from app.runtime.log import logger
+from app.schemas.dashboard import Statistic as _SchemaStatistic
+from app.schemas.mediaserver import (
+    MediaServerBrowseItem as _SchemaMediaServerBrowseItem,
+)
+from app.schemas.mediaserver import (
+    MediaServerBrowsePage as _SchemaMediaServerBrowsePage,
+)
+from app.schemas.mediaserver import (
+    MediaServerFilterOptions as _SchemaMediaServerFilterOptions,
+)
+from app.schemas.mediaserver import MediaServerItem as _SchemaMediaServerItem
+from app.schemas.mediaserver import (
+    MediaServerItemDetail as _SchemaMediaServerItemDetail,
+)
+from app.schemas.mediaserver import MediaServerItemUserState as _SchemaMediaServerItemUserState
+from app.schemas.mediaserver import MediaServerLibrary as _SchemaMediaServerLibrary
+from app.schemas.mediaserver import MediaServerPlayItem as _SchemaMediaServerPlayItem
+from app.schemas.mediaserver import RefreshMediaItem as _SchemaRefreshMediaItem
+from app.schemas.mediaserver import WebhookEventInfo as _SchemaWebhookEventInfo
+from app.schemas.types import MediaSource, MediaType, SystemConfigKey
+
+# 绿联影视在部分剧集标题尾部附加“第 1 季”“季 1”等季号后缀，匹配标题时去除该后缀。
+_UGREEN_SEASON_SUFFIX_RE = re.compile(r"\s*(?:第\s*\d+\s*季|季\s*\d+)$")
+
+
+def _media_service_items(data: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """
+    校验媒体库服务列表，保留合法空数组并拒绝未知响应结构。
+    """
+    items = data.get("Items")
+    if not isinstance(items, list):
+        raise ConnectionError("绿联媒体库服务列表响应格式错误")
+    return items
+
+
+def _normalize_ugreen_title(title: Optional[str]) -> str:
+    """
+    规整绿联媒体标题，去除首尾空白及尾部季号后缀。
+
+    :param title: 原始媒体标题
+    :return: 规整后的标题文本；空值返回空字符串
+    """
+    text = str(title or "").strip()
+    if not text:
+        return ""
+    stripped = _UGREEN_SEASON_SUFFIX_RE.sub("", text).strip()
+    return stripped or text
+
+
+def _matches_media_candidate(
+    *,
+    candidate_titles: Iterable[Optional[str]],
+    candidate_year: Optional[Union[str, int]],
+    candidate_source: Optional[MediaSource],
+    candidate_media_id: Optional[str],
+    title: str,
+    year: Optional[str],
+    media_source: Optional[MediaSource],
+    media_id: Optional[str],
+) -> bool:
+    """
+    判断绿联搜索候选项是否与目标媒体匹配。
+
+    先用统一身份排除明显冲突；若来源与媒体标识完全一致则直接命中，兼容绿联分季标题
+    与分季年份差异；否则按规整标题及可选年份核对。
+
+    :param candidate_titles: 候选项的名称与原始名称集合
+    :param candidate_year: 候选项年份
+    :param candidate_source: 候选项媒体来源
+    :param candidate_media_id: 候选项媒体来源标识
+    :param title: 目标媒体标题
+    :param year: 目标年份，空值不限年份
+    :param media_source: 目标媒体来源
+    :param media_id: 目标媒体来源标识
+    :return: 候选项匹配目标媒体时返回 True，否则返回 False
+    """
+    if not MediaServerIdentityHelper.are_compatible(
+        candidate_source,
+        candidate_media_id,
+        media_source,
+        media_id,
+    ):
+        return False
+
+    if (
+        media_source is not None
+        and media_id
+        and candidate_source == media_source
+        and str(candidate_media_id or "").strip() == str(media_id).strip()
+    ):
+        return True
+
+    target_raw = title.strip()
+    target_norm = _normalize_ugreen_title(title)
+    normalized_candidates = {
+        value
+        for candidate in candidate_titles
+        if candidate
+        for value in (str(candidate).strip(), _normalize_ugreen_title(candidate))
+        if value
+    }
+    if target_raw not in normalized_candidates and target_norm not in normalized_candidates:
+        return False
+    if year and str(candidate_year) != str(year):
+        return False
+    return True
 
 
 class Ugreen:
-    """绿联影视媒体服务器客户端。"""
+    """
+    绿联影视媒体服务器客户端。
+    """
 
+    # 目录索引最多读取 200 页，防止固件错误的分页标志导致无限循环。
     LIBRARY_PATH_PAGE_LIMIT = 200
+    # UGOS Pro 独立媒体库服务及系统 HTTPS 默认共用的 9443 端口。
     MEDIA_SERVICE_PORT = 9443
+    AUTO_CONNECTION_MODE = "auto"
     INTERNAL_CONNECTION_MODE = "internal"
     MEDIA_SERVICE_CONNECTION_MODE = "media_service"
+    # 自动识别模式下，媒体库服务接口返回这些状态码时回退尝试绿联内部接口。
+    MEDIA_SERVICE_FALLBACK_STATUS_CODES = frozenset({401, 403, 404})
 
     _username: Optional[str] = None
     _password: Optional[str] = None
 
-    _userinfo: Optional[dict] = None
+    # 用户资料、媒体库和会话负载沿用 API 的原始 JSON 字典合同。
+    _userinfo: Optional[dict[str, Any]] = None
     _host: Optional[str] = None
     _playhost: Optional[str] = None
 
-    _libraries: dict[str, dict] = {}
+    _libraries: dict[str, dict[str, Any]] = {}
     _library_paths: dict[str, str] = {}
     _sync_libraries: List[str] = []
     _scan_type: int = 2
     _verify_ssl: bool = True
     _connection_mode: str = INTERNAL_CONNECTION_MODE
+    _explicit_mode: bool = False
 
     _api: Optional[Api] = None
     _media_api: Optional[UgreenMediaApi] = None
@@ -55,14 +181,29 @@ class Ugreen:
         username: Optional[str] = None,
         password: Optional[str] = None,
         play_host: Optional[str] = None,
-        sync_libraries: Optional[list] = None,
+        sync_libraries: Optional[list[str]] = None,
         scan_mode: Optional[Union[str, int]] = None,
         scan_type: Optional[Union[str, int]] = None,
         verify_ssl: Optional[Union[bool, str, int]] = True,
         mode: Optional[str] = None,
-        **kwargs,
-    ):
-        """初始化绿联连接，并按地址端口或显式模式选择认证协议。"""
+        **kwargs: object,
+    ) -> None:
+        """
+        保存连接配置，并按端口或显式模式连接绿联影视服务。
+
+        地址或用户名密码缺失时不连接；内部接口优先复用持久化会话，媒体库服务重新认证。
+
+        :param host: 服务地址，9443 端口默认使用媒体库服务兼容接口
+        :param username: 登录用户名
+        :param password: 登录密码
+        :param play_host: 用于播放跳转和远程图片的外网地址
+        :param sync_libraries: 同步范围内的媒体库标识，空列表或包含 all 表示不限制
+        :param scan_mode: 扫描模式名称或编号，缺省使用补充缺失模式
+        :param scan_type: 显式扫描类型编号 1、2 或 3，优先于 scan_mode
+        :param verify_ssl: 是否验证证书；None 或无法识别的值默认启用
+        :param mode: 连接模式，支持 internal 和 media_service 及兼容别名；无有效显式值时按端口识别
+        :param kwargs: 通用服务配置的额外参数，当前不读取
+        """
         if not host or not username or not password:
             logger.error("绿联影视配置不完整！！")
             return
@@ -70,6 +211,7 @@ class Ugreen:
         self._host = host
         self._username = username
         self._password = password
+        self._explicit_mode = self.__has_explicit_connection_mode(mode)
         self._connection_mode = self.__resolve_connection_mode(host, mode)
         self._sync_libraries = sync_libraries or []
         # 绿联媒体库扫描模式：
@@ -86,19 +228,29 @@ class Ugreen:
 
     @property
     def api(self) -> Optional[Api]:
-        """获取当前绿联影视 API 客户端"""
+        """
+        读取内部加密接口客户端。
+
+        :return: 内部接口客户端；媒体库服务模式或未连接时为 None
+        """
         return self._api
 
-    def close(self):
-        """关闭绿联影视连接"""
+    def close(self) -> None:
+        """
+        关闭绿联影视连接。
+        """
         self.disconnect()
 
     def is_configured(self) -> bool:
-        """检查绿联影视连接配置是否完整"""
+        """
+        检查绿联影视连接配置是否完整。
+        """
         return bool(self._host and self._username and self._password)
 
     def is_authenticated(self) -> bool:
-        """检查绿联影视会话是否已认证"""
+        """
+        检查绿联影视会话是否已认证。
+        """
         if self.__is_media_service_mode():
             return bool(
                 self.is_configured()
@@ -114,7 +266,11 @@ class Ugreen:
         )
 
     def is_inactive(self) -> bool:
-        """检查绿联影视会话是否已失效"""
+        """
+        验证当前会话，并更新实例缓存的用户资料。
+
+        :return: 尚未认证或当前用户查询失败时返回 True；此检查会调用服务端接口
+        """
         if not self.is_authenticated():
             return True
         if self.__is_media_service_mode():
@@ -124,12 +280,29 @@ class Ugreen:
         return self._userinfo is None
 
     @staticmethod
+    def __has_explicit_connection_mode(mode: Optional[str] = None) -> bool:
+        """
+        判断是否显式指定了具体的绿联连接模式。
+
+        未配置或设为 auto 时返回 False，允许 9443 端口在媒体库服务认证不通过时回退内部接口。
+        """
+        configured_mode = str(mode or "").strip().lower()
+        return configured_mode in {
+            Ugreen.MEDIA_SERVICE_CONNECTION_MODE,
+            "media-server",
+            "media_server",
+            "emby",
+            Ugreen.INTERNAL_CONNECTION_MODE,
+            "ugreen",
+        }
+
+    @staticmethod
     def __resolve_connection_mode(host: str, mode: Optional[str] = None) -> str:
         """
         解析绿联连接模式。
 
-        显式配置优先；未配置时按 UGOS Pro 媒体库服务固定使用的 9443 端口
-        自动选择 Emby 兼容接口，其他地址继续使用原有内部接口。
+        显式配置优先；未配置或设为 auto 时按 UGOS Pro 9443 端口优先尝试媒体库服务
+        Emby 兼容接口，其他地址继续使用原有内部接口。
         """
         configured_mode = str(mode or "").strip().lower()
         if configured_mode in {
@@ -150,7 +323,9 @@ class Ugreen:
         return Ugreen.INTERNAL_CONNECTION_MODE
 
     def __is_media_service_mode(self) -> bool:
-        """判断当前实例是否使用媒体库服务 Emby 兼容接口。"""
+        """
+        判断当前实例是否使用媒体库服务 Emby 兼容接口。
+        """
         return getattr(self, "_connection_mode", self.INTERNAL_CONNECTION_MODE) == self.MEDIA_SERVICE_CONNECTION_MODE
 
     def __session_cache_key(self) -> str:
@@ -171,22 +346,40 @@ class Ugreen:
         return hashlib.sha256((self._password or "").encode("utf-8")).hexdigest()
 
     @staticmethod
-    def __load_all_session_cache() -> dict:
+    def __load_all_session_cache() -> dict[str, Any]:
+        """
+        读取系统配置中保存的所有绿联会话。
+
+        :return: 会话缓存字典；配置不存在或不是字典时返回空字典
+        """
         sessions = get_configured_system_config().get(SystemConfigKey.UgreenSessionCache)
         return sessions if isinstance(sessions, dict) else {}
 
     @staticmethod
-    def __save_all_session_cache(sessions: dict):
+    def __save_all_session_cache(sessions: dict[str, Any]) -> None:
+        """
+        把所有绿联实例的会话字典写回系统配置。
+
+        :param sessions: 完整会话缓存映射；本方法替换该配置值，不只更新单个实例
+        """
         get_configured_system_config().set(SystemConfigKey.UgreenSessionCache, sessions)
 
-    def __remove_persisted_session(self):
+    def __remove_persisted_session(self) -> None:
+        """
+        从持久化会话映射中删除当前地址和账号对应的记录。
+        """
         cache_key = self.__session_cache_key()
         sessions = self.__load_all_session_cache()
         if cache_key in sessions:
             sessions.pop(cache_key, None)
             self.__save_all_session_cache(sessions)
 
-    def __save_persisted_session(self):
+    def __save_persisted_session(self) -> None:
+        """
+        保存内部接口会话、Cookie、密码摘要和更新时间。
+
+        仅在内部 API 能导出有效会话时写入系统配置；其他实例的记录保留。
+        """
         if not self._api:
             return
         session_state = self._api.export_session_state()
@@ -204,7 +397,15 @@ class Ugreen:
         }
         self.__save_all_session_cache(sessions)
 
-    def __restore_persisted_session(self) -> bool:
+    def __restore_persisted_session(self, host: str) -> bool:
+        """
+        验证缓存会话的密码摘要和服务端用户状态，成功后接管客户端。
+
+        密码变更或会话失效时删除旧记录；验证失败后关闭临时客户端，调用方可继续密码登录。
+
+        :param host: 重连入口已校验的服务地址
+        :return: 恢复并验证成功时返回 True；记录缺失、配置变更或会话失效时返回 False
+        """
         cache_key = self.__session_cache_key()
         sessions = self.__load_all_session_cache()
         cached = sessions.get(cache_key)
@@ -217,7 +418,7 @@ class Ugreen:
             self.__remove_persisted_session()
             return False
 
-        api = Api(host=self._host, verify_ssl=self._verify_ssl)
+        api = Api(host=host, verify_ssl=self._verify_ssl)
         if not api.import_session_state(cached):
             api.close()
             self.__remove_persisted_session()
@@ -236,8 +437,86 @@ class Ugreen:
         logger.debug(f"{self._username} 已复用绿联影视持久化会话")
         return True
 
+    def _reconnect_media_service(
+        self,
+        media_host: str,
+        media_username: str,
+        media_password: str,
+        *,
+        log_failure: bool = True,
+    ) -> tuple[bool, Optional[int]]:
+        """
+        使用媒体库服务 Emby 兼容接口建立认证会话。
+
+        :param media_host: 绿联服务地址
+        :param media_username: 登录账号
+        :param media_password: 登录密码
+        :param log_failure: 收到非 2xx HTTP 状态码时是否记录错误日志
+        :return: 是否登录成功及最近一次 HTTP 状态码
+        """
+        media_api = UgreenMediaApi(
+            host=media_host,
+            verify_ssl=self._verify_ssl,
+        )
+        session = media_api.authenticate(
+            media_username,
+            media_password,
+            log_failure=log_failure,
+        )
+        if session is None:
+            status_code = media_api.last_status_code
+            media_api.close()
+            return False, status_code
+        self._media_api = media_api
+        self._userinfo = session.user or {
+            "Id": session.user_id,
+            "Name": media_username,
+        }
+        logger.debug(f"{self._username} 成功登录绿联媒体库服务")
+        return True, 200
+
+    def _reconnect_internal(
+        self,
+        media_host: str,
+        media_username: str,
+        media_password: str,
+    ) -> bool:
+        """
+        使用绿联内部加密接口恢复持久化会话或执行账号登录。
+
+        :param media_host: 绿联服务地址
+        :param media_username: 登录账号
+        :param media_password: 登录密码
+        :return: 登录并验证当前用户信息后返回 True，否则返回 False
+        """
+        if self.__restore_persisted_session(media_host):
+            return True
+
+        self._api = Api(host=media_host, verify_ssl=self._verify_ssl)
+        if self._api.login(media_username, media_password) is None:
+            self.__remove_persisted_session()
+            return False
+
+        self._userinfo = self._api.current_user()
+        if not self._userinfo:
+            self.__remove_persisted_session()
+            return False
+
+        # 登录成功后持久化参数，下次优先复用
+        self.__save_persisted_session()
+        logger.debug(f"{self._username} 成功登录绿联影视")
+        return True
+
     def reconnect(self) -> bool:
-        """关闭旧连接并按当前连接模式重新认证绿联服务。"""
+        """
+        关闭旧客户端并按配置重新认证，重置媒体库与目录缓存。
+
+        关闭旧连接时不主动登出，以保留可复用会话。内部接口成功登录后保存新会话，
+        媒体库服务模式不使用内部接口的会话持久化流程；未显式锁定模式且 9443 端口的
+        媒体库服务返回认证或路径不匹配状态时，自动回退尝试绿联内部接口。
+
+        :return: 认证并获取必要用户信息后返回 True；配置缺失或认证失败时返回 False
+        """
         if not self.is_configured():
             return False
 
@@ -254,42 +533,40 @@ class Ugreen:
         self.disconnect(logout=False)
 
         if self.__is_media_service_mode():
-            media_api = UgreenMediaApi(
-                host=media_host,
-                verify_ssl=self._verify_ssl,
+            allow_fallback = not getattr(self, "_explicit_mode", False)
+            ok, status_code = self._reconnect_media_service(
+                media_host,
+                media_username,
+                media_password,
+                log_failure=not allow_fallback,
             )
-            session = media_api.authenticate(media_username, media_password)
-            if session is None:
-                media_api.close()
+            if ok:
+                return True
+            if (
+                not allow_fallback
+                or status_code not in self.MEDIA_SERVICE_FALLBACK_STATUS_CODES
+            ):
                 return False
-            self._media_api = media_api
-            self._userinfo = session.user or {
-                "Id": session.user_id,
-                "Name": media_username,
-            }
-            logger.debug(f"{self._username} 成功登录绿联媒体库服务")
-            return True
-
-        if self.__restore_persisted_session():
-            return True
-
-        self._api = Api(host=self._host, verify_ssl=self._verify_ssl)
-        if self._api.login(self._username, self._password) is None:
-            self.__remove_persisted_session()
+            logger.info(
+                f"绿联 {media_host} 媒体库服务认证未通过（HTTP {status_code}），回退尝试绿联影视内部接口"
+            )
+            previous_mode = self._connection_mode
+            self._connection_mode = self.INTERNAL_CONNECTION_MODE
+            if self._reconnect_internal(media_host, media_username, media_password):
+                return True
+            self._connection_mode = previous_mode
             return False
 
-        self._userinfo = self._api.current_user()
-        if not self._userinfo:
-            self.__remove_persisted_session()
-            return False
+        return self._reconnect_internal(media_host, media_username, media_password)
 
-        # 登录成功后持久化参数，下次优先复用
-        self.__save_persisted_session()
-        logger.debug(f"{self._username} 成功登录绿联影视")
-        return True
+    def disconnect(self, logout: bool = False) -> None:
+        """
+        关闭客户端并清空内存中的用户、媒体库与路径状态。
 
-    def disconnect(self, logout: bool = False):
-        """关闭当前绿联连接，并按需注销内部接口会话。"""
+        媒体库服务模式只关闭 HTTP 会话，不调用服务端登出接口。
+
+        :param logout: 是否注销内部接口会话并删除持久化记录；默认保留供重连复用
+        """
         if self._media_api:
             self._media_api.close()
             self._media_api = None
@@ -309,6 +586,12 @@ class Ugreen:
 
     @staticmethod
     def __normalize_dir_path(path: Union[str, Path, None]) -> str:
+        """
+        将目录分隔符统一为斜杠，并去除尾部斜杠。
+
+        :param path: 字符串或路径对象；None 转为空字符串
+        :return: 用于字符串层级匹配的路径，不访问文件系统或解析符号链接
+        """
         if path is None:
             return ""
         value = str(path).replace("\\", "/").rstrip("/")
@@ -316,6 +599,13 @@ class Ugreen:
 
     @staticmethod
     def __is_subpath(path: Union[str, Path, None], parent: Union[str, Path, None]) -> bool:
+        """
+        按路径分隔符判断目标是否等于或位于父目录之下。
+
+        :param path: 待判断的目标路径
+        :param parent: 父目录路径
+        :return: 两个路径都非空且目标属于父目录时返回 True；比较区分大小写
+        """
         path_str = Ugreen.__normalize_dir_path(path)
         parent_str = Ugreen.__normalize_dir_path(parent)
         if not path_str or not parent_str:
@@ -350,6 +640,14 @@ class Ugreen:
         )
 
     def __resolve_image(self, path: Optional[str]) -> Optional[str]:
+        """
+        将图片地址转换为可用的外链或绿联图片中转地址。
+
+        scraper.ugnas.com 图片优先经本机 getImaStream 代理；普通外部 HTTP 地址保持原样。
+
+        :param path: 服务端原始图片地址或路径
+        :return: 可用 URL；过期签名且无法中转、相对路径或空值时返回 None
+        """
         if not path:
             return None
         if path.startswith("http://") or path.startswith("https://"):
@@ -390,7 +688,13 @@ class Ugreen:
             return False
 
     @staticmethod
-    def __parse_year(video_info: dict) -> Optional[Union[str, int]]:
+    def __parse_year(video_info: dict[str, Any]) -> Optional[Union[str, int]]:
+        """
+        读取有效年份，缺失时从发行时间戳推断。
+
+        :param video_info: 内部接口的视频信息字典
+        :return: 正整数年份；只有正的发行秒时间戳时按本地时区取年，无法转换时返回 None
+        """
         year = video_info.get("year")
         if isinstance(year, int) and year > 0:
             return year
@@ -404,6 +708,12 @@ class Ugreen:
 
     @staticmethod
     def __map_item_type(video_type: Any) -> Optional[str]:
+        """
+        将绿联内部数值类型映射为统一条目类型。
+
+        :param video_type: 0 为目录，1 为电影，2 为剧集，3 为合集
+        :return: Folder、Movie、Series 或 Collection；其他值统一返回 Video
+        """
         if video_type == 2:
             return "Series"
         if video_type == 1:
@@ -415,7 +725,16 @@ class Ugreen:
         return "Video"
 
     @staticmethod
-    def __build_media_server_item(video_info: dict, play_status: Optional[dict] = None):
+    def __build_media_server_item(
+        video_info: dict[str, Any], play_status: Optional[dict[str, Any]] = None,
+    ) -> Optional[_SchemaMediaServerItem]:
+        """
+        将内部视频信息和播放状态转换为统一媒体模型。
+
+        :param video_info: 含 ug_video_info_id、名称、类型及可选 TMDB 身份的视频信息
+        :param play_status: 可选播放状态，progress 为 0 至 1 的比例，watch_status=2 表示已看完
+        :return: 统一媒体条目；缺少 ug_video_info_id 时返回 None，仅正整数 tmdb_id 被接受为来源身份
+        """
         user_state = _SchemaMediaServerItemUserState()
         if isinstance(play_status, dict):
             progress = play_status.get("progress")
@@ -466,19 +785,27 @@ class Ugreen:
         return f"{host.rstrip('/')}/"
 
     def __build_play_url(self, item_id: Union[str, int], video_type: Any, media_lib_set_id: Any) -> str:
-        if self.__is_media_service_mode() and self._media_api:
-            host = self._playhost or self._media_api.host
-            server_id = self._media_api.server_id
-            server_query = f"&serverId={server_id}" if server_id else ""
-            return f"{host.rstrip('/')}/web/index.html#!/item?id={item_id}&context=home{server_query}"
-        # 绿联深链在部分版本会失效，统一回落到 NAS 根地址。
+        """
+        生成绿联网页跳转地址。
+
+        绿联 UGOS Pro（含 9443 媒体库服务）不提供 Emby `/web/index.html` 页面且内部深链
+        在不同版本间不稳定，因此统一回落到 NAS 根地址，避免点击卡片跳转 404。
+
+        :param item_id: 保留兼容的条目标识参数
+        :param video_type: 保留兼容的条目类型参数
+        :param media_lib_set_id: 保留兼容的媒体库标识参数
+        :return: 可访问的 NAS 根地址
+        """
+        _ = item_id, video_type, media_lib_set_id
         return self.__build_root_url()
 
     def __format_media_service_item(
         self,
         item: Mapping[str, Any],
     ) -> Optional[_SchemaMediaServerItem]:
-        """把媒体库服务返回的 Emby 条目转换为绿联媒体条目模型。"""
+        """
+        把媒体库服务返回的 Emby 条目转换为绿联媒体条目模型。
+        """
         if not isinstance(item, Mapping):
             return None
         media_item = format_emby_family_item(
@@ -492,7 +819,9 @@ class Ugreen:
 
     @staticmethod
     def __media_service_library_type(collection_type: Any) -> str:
-        """把 Emby 媒体库集合类型转换为 MoviePilot 媒体类型。"""
+        """
+        把 Emby 媒体库集合类型转换为 MoviePilot 媒体类型。
+        """
         normalized_type = str(collection_type or "").strip().lower()
         if normalized_type == "movies":
             return MediaType.MOVIE.value
@@ -503,13 +832,13 @@ class Ugreen:
         return MediaType.UNKNOWN.value
 
     def __build_media_service_library_link(self, library_id: Union[str, int]) -> str:
-        """生成媒体库服务媒体库视图的 Emby 网页链接。"""
-        if not self._media_api:
-            return self.__build_root_url()
-        host = self._playhost or self._media_api.host
-        server_id = self._media_api.server_id
-        server_query = f"serverId={server_id}&" if server_id else ""
-        return f"{host.rstrip('/')}/web/index.html#!/videos?{server_query}parentId={library_id}"
+        """
+        生成媒体库服务视图的跳转地址。
+
+        UGOS Pro 9443 端口不提供 Emby Web 前端 `/web/index.html`，统一回落至 NAS 根地址。
+        """
+        _ = library_id
+        return self.__build_root_url()
 
     def __get_media_service_librarys(self, hidden: Optional[bool] = False) -> Optional[List[_SchemaMediaServerLibrary]]:
         """
@@ -562,7 +891,9 @@ class Ugreen:
         return libraries
 
     def __build_media_service_play_item(self, item: Mapping[str, Any]) -> Optional[_SchemaMediaServerPlayItem]:
-        """把媒体库服务的继续观看或最近入库条目转换为播放模型。"""
+        """
+        把媒体库服务的继续观看或最近入库条目转换为播放模型。
+        """
         if not self._media_api or not isinstance(item, Mapping):
             return None
         item_id = item.get("Id")
@@ -605,7 +936,9 @@ class Ugreen:
         image_type: str = "Primary",
         remote: bool = False,
     ) -> Optional[str]:
-        """生成媒体库服务条目的图片地址，并在远程场景使用播放地址。"""
+        """
+        生成媒体库服务条目的图片地址，并在远程场景使用播放地址。
+        """
         if not self._media_api or not item_id:
             return None
         image_url = self._media_api.image_url(item_id, image_type)
@@ -617,8 +950,15 @@ class Ugreen:
             )
         return image_url
 
-    def __build_play_item_from_wrapper(self, wrapper: dict) -> Optional[_SchemaMediaServerPlayItem]:
-        video_info = wrapper.get("video_info") if isinstance(wrapper.get("video_info"), dict) else wrapper
+    def __build_play_item_from_wrapper(self, wrapper: dict[str, Any]) -> Optional[_SchemaMediaServerPlayItem]:
+        """
+        将内部接口的视频与播放状态包装转换为仪表盘条目。
+
+        :param wrapper: 包含 video_info、play_status 的包装，或直接传入视频信息字典
+        :return: 播放条目；缺少视频标识时返回 None，进度转换并限制在 0 至 100 之间
+        """
+        video_info_value = wrapper.get("video_info")
+        video_info = video_info_value if isinstance(video_info_value, dict) else wrapper
         if not isinstance(video_info, dict):
             return None
 
@@ -626,8 +966,10 @@ class Ugreen:
         if item_id is None:
             return None
 
-        play_status = wrapper.get("play_status") if isinstance(wrapper.get("play_status"), dict) else {}
-        progress = play_status.get("progress") if isinstance(play_status.get("progress"), (int, float)) else 0
+        play_status_value = wrapper.get("play_status")
+        play_status = play_status_value if isinstance(play_status_value, dict) else {}
+        progress_value = play_status.get("progress")
+        progress = progress_value if isinstance(progress_value, (int, float)) else 0
 
         if video_info.get("type") == 2:
             subtitle = play_status.get("tv_name") or "剧集"
@@ -654,6 +996,13 @@ class Ugreen:
 
     @staticmethod
     def __infer_library_type(name: str, path: Optional[str]) -> str:
+        """
+        在接口缺少媒体库类型时按名称与目录关键词推断。
+
+        :param name: 媒体库名称
+        :param path: 可选媒体库目录
+        :return: 优先判定剧集，再判定电影与音乐；无匹配关键词时返回未知类型
+        """
         name = name or ""
         path = path or ""
         if "电视剧" in path or any(key in name for key in ["剧", "综艺", "动漫", "纪录片"]):
@@ -665,6 +1014,12 @@ class Ugreen:
         return MediaType.UNKNOWN.value
 
     def __is_library_blocked(self, library_id: str) -> bool:
+        """
+        判断媒体库是否被当前同步范围排除。
+
+        :param library_id: 媒体库标识，比较时转换为字符串
+        :return: 非空同步列表不含 all 且未选中该库时返回 True
+        """
         return (
             True
             if (
@@ -691,6 +1046,7 @@ class Ugreen:
         # 优先使用显式 scan_type 数值配置。
         for value in (scan_type, scan_mode):
             try:
+                # None 等非法输入由紧邻的异常分支处理，兼容旧配置值类型。
                 parsed = int(value)  # type: ignore[arg-type]
                 if parsed in (1, 2, 3):
                     return parsed
@@ -720,6 +1076,12 @@ class Ugreen:
 
     @staticmethod
     def __resolve_verify_ssl(verify_ssl: Optional[Union[bool, str, int]]) -> bool:
+        """
+        解析证书验证开关，未知配置默认启用验证。
+
+        :param verify_ssl: 布尔值或 1/0、true/false、yes/no、on/off 文本
+        :return: 规范布尔开关，None 或无法识别的文本返回 True
+        """
         if isinstance(verify_ssl, bool):
             return verify_ssl
         if verify_ssl is None:
@@ -732,6 +1094,13 @@ class Ugreen:
         return True
 
     def __scan_library(self, library_id: str, scan_type: Optional[int] = None) -> bool:
+        """
+        向内部接口发送单个媒体库的扫描请求。
+
+        :param library_id: 媒体库集合标识
+        :param scan_type: 扫描类型，空值使用实例配置
+        :return: 请求业务成功时返回 True；内部 API 不存在或请求失败时返回 False，不等待扫描完成
+        """
         if not self._api:
             return False
         return self._api.scan(
@@ -741,6 +1110,11 @@ class Ugreen:
         )
 
     def __load_library_paths(self) -> dict[str, str]:
+        """
+        分页收集内部接口的媒体库目录，限制最多 200 页。
+
+        :return: 媒体库标识到路径的映射；接口失败保留此前结果，达到页数上限时记录警告并停止
+        """
         if not self._api:
             return {}
 
@@ -771,10 +1145,10 @@ class Ugreen:
 
     def get_librarys(self, hidden: Optional[bool] = False) -> Optional[List[_SchemaMediaServerLibrary]]:
         """
-        获取绿联影视媒体库列表
+        查询当前连接模式的媒体库，并刷新内存中的库及路径缓存。
 
-        :param hidden: 是否过滤未启用同步的媒体库
-        :return: 媒体库列表
+        :param hidden: 是否过滤同步范围外的媒体库，默认不过滤
+        :return: 统一媒体库列表；未认证或查询失败时返回 None
         """
         if self.__is_media_service_mode():
             return self.__get_media_service_librarys(hidden=hidden)
@@ -832,7 +1206,11 @@ class Ugreen:
         return libraries
 
     def get_user_count(self) -> int:
-        """获取绿联影视媒体库用户数量"""
+        """
+        查询媒体库用户数量。
+
+        :return: 内部模式返回接口用户数；媒体库服务不支持枚举，已认证时记 1、否则记 0
+        """
         if self.__is_media_service_mode():
             # 媒体库服务不开放用户枚举，当前实例只代表一个已认证媒体库账号。
             return 1 if self.is_authenticated() else 0
@@ -842,7 +1220,11 @@ class Ugreen:
         return len(users)
 
     def get_medias_count(self) -> _SchemaStatistic:
-        """获取绿联影视的电影和电视剧数量统计"""
+        """
+        查询电影、电视剧和音乐数量，按服务能力提供分集统计。
+
+        :return: 统一统计对象；未认证或查询失败时对应计数为空或零，内部模式的分集总数固定为 None
+        """
         if self.__is_media_service_mode():
             if not self.is_authenticated() or not self._media_api:
                 return _SchemaStatistic()
@@ -874,7 +1256,15 @@ class Ugreen:
         )
 
     def authenticate(self, username: str, password: str) -> Optional[str]:
-        """使用指定账号认证绿联内部接口或媒体库服务接口。"""
+        """
+        使用独立临时客户端验证账号，不替换当前实例会话。
+
+        媒体库模式验证后关闭临时连接；内部模式还会立即登出，因此返回令牌仅用于认证结果，不能据此长期复用该会话。
+
+        :param username: 待验证的登录用户名
+        :param password: 待验证的密码
+        :return: 成功时返回认证令牌，输入不完整或认证失败时返回 None
+        """
         host = self._host
         if not username or not password or not host:
             return None
@@ -895,7 +1285,13 @@ class Ugreen:
             api.close()
 
     @staticmethod
-    def __extract_video_info_list(bucket: Any) -> list[dict]:
+    def __extract_video_info_list(bucket: object) -> list[dict[str, Any]]:
+        """
+        从搜索分类桶的 video_arr 中提取有效 video_info 字典。
+
+        :param bucket: 按媒体类型分组的搜索结果
+        :return: 视频信息字典列表；分组或列表形状不符时返回空列表
+        """
         if not isinstance(bucket, Mapping):
             return []
         video_arr = bucket.get("video_arr")
@@ -917,7 +1313,9 @@ class Ugreen:
         media_source: Optional[MediaSource] = None,
         media_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerItem]]:
-        """通过媒体库服务用户条目接口查找电影。"""
+        """
+        通过媒体库服务用户条目接口查找电影。
+        """
         if not self.is_authenticated() or not self._media_api or not title:
             return None
         data = self._media_api.items(
@@ -926,17 +1324,24 @@ class Ugreen:
             limit=10,
             fields=("ProviderIds,OriginalTitle,ProductionYear,Path,UserDataPlayCount,UserDataLastPlayedDate,ParentId"),
         )
-        if data is None:
+        if data is None or not isinstance(data.get("Items"), list):
             return None
 
         movies: List[_SchemaMediaServerItem] = []
         for item in data.get("Items") or []:
             media_item = self.__format_media_service_item(item)
-            if not media_item or not MediaServerIdentityHelper.is_compatible(media_item, media_source, media_id):
+            if not media_item:
                 continue
-            if title not in [media_item.title, media_item.original_title]:
-                continue
-            if year and str(media_item.year) != str(year):
+            if not _matches_media_candidate(
+                candidate_titles=(media_item.title, media_item.original_title),
+                candidate_year=media_item.year,
+                candidate_source=media_item.media_source,
+                candidate_media_id=media_item.media_id,
+                title=title,
+                year=year,
+                media_source=media_source,
+                media_id=media_id,
+            ):
                 continue
             movies.append(media_item)
         return movies
@@ -947,7 +1352,9 @@ class Ugreen:
         artist: Optional[str] = None,
         album: Optional[str] = None,
     ) -> List[_SchemaMediaServerItem]:
-        """通过媒体库服务用户条目接口查找音乐。"""
+        """
+        通过媒体库服务用户条目接口查找音乐。
+        """
         if not self.is_authenticated() or not self._media_api:
             return []
         query = " ".join(filter(None, [title, artist, album])).strip()
@@ -971,34 +1378,77 @@ class Ugreen:
                 results.append(media_item)
         return results
 
-    def __search_media_service_tv_item(
+    def __search_media_service_tv_items(
         self,
         title: str,
         year: Optional[str] = None,
         media_source: Optional[MediaSource] = None,
         media_id: Optional[str] = None,
-    ) -> Optional[_SchemaMediaServerItem]:
-        """通过媒体库服务用户条目接口查找电视剧。"""
+    ) -> Optional[list[_SchemaMediaServerItem]]:
+        """
+        通过媒体库服务用户条目接口查找全部匹配的电视剧条目。
+
+        :return: 匹配列表，空列表表示已确认未找到；请求失败或响应结构异常时返回 None
+        """
         if not self.is_authenticated() or not self._media_api or not title:
             return None
         data = self._media_api.items(
             include_item_types="Series",
             search_term=title,
-            limit=10,
+            limit=20,
             fields="ProviderIds,OriginalTitle,ProductionYear,Path,ParentId",
         )
-        if not data:
+        if not isinstance(data, Mapping) or not isinstance(data.get("Items"), list):
             return None
-        for item in data.get("Items") or []:
+        matched: list[_SchemaMediaServerItem] = []
+        for item in data["Items"]:
             media_item = self.__format_media_service_item(item)
-            if not media_item or not MediaServerIdentityHelper.is_compatible(media_item, media_source, media_id):
+            if not media_item or not media_item.item_id:
                 continue
-            if title not in [media_item.title, media_item.original_title]:
+            if not _matches_media_candidate(
+                candidate_titles=(media_item.title, media_item.original_title),
+                candidate_year=media_item.year,
+                candidate_source=media_item.media_source,
+                candidate_media_id=media_item.media_id,
+                title=title,
+                year=year,
+                media_source=media_source,
+                media_id=media_id,
+            ):
                 continue
-            if year and str(media_item.year) != str(year):
-                continue
-            return media_item
-        return None
+            matched.append(media_item)
+        return matched
+
+    def __collect_media_service_episodes(
+        self,
+        item_ids: list[str],
+        season: Optional[int] = None,
+    ) -> Optional[Dict[int, List[int]]]:
+        """
+        汇总一个或多个媒体库服务剧集条目的已入库季集映射。
+
+        :param item_ids: 已确认身份兼容的剧集条目 ID 列表
+        :param season: 可选季号过滤
+        :return: 季号到去重升序集号列表的映射；任一分集接口调用失败时返回 None
+        """
+        if not self._media_api:
+            return None
+        season_episodes: Dict[int, List[int]] = {}
+        for series_id in item_ids:
+            episodes = self._media_api.episodes(series_id, season=season)
+            if episodes is None:
+                return None
+            for episode in episodes:
+                season_number = episode.get("ParentIndexNumber")
+                episode_number = episode.get("IndexNumber")
+                if not isinstance(season_number, int) or not isinstance(episode_number, int):
+                    continue
+                if season is not None and season_number != season:
+                    continue
+                season_episodes.setdefault(season_number, []).append(episode_number)
+        for season_number in list(season_episodes):
+            season_episodes[season_number] = sorted(set(season_episodes[season_number]))
+        return season_episodes
 
     def __get_media_service_tv_episodes(
         self,
@@ -1009,48 +1459,59 @@ class Ugreen:
         media_id: Optional[str] = None,
         season: Optional[int] = None,
     ) -> tuple[Optional[str], Optional[Dict[int, List[int]]]]:
-        """通过媒体库服务的 Shows/Episodes 接口查询已入库剧集。"""
+        """
+        通过媒体库服务的 Shows/Episodes 接口查询已入库剧集。
+
+        查询失败返回两项 None；确认未入库或身份冲突时返回 None 与空字典。
+        """
         if not self.is_authenticated() or not self._media_api:
             return None, None
-        cached_item_id = item_id
         if not item_id:
             if not title:
                 return None, None
-            tv_item = self.__search_media_service_tv_item(title, year, media_source, media_id)
-            if not tv_item or not tv_item.item_id:
+            matched_items = self.__search_media_service_tv_items(title, year, media_source, media_id)
+            if matched_items is None:
                 return None, None
-            item_id = tv_item.item_id
-        item_id = str(item_id)
-
-        item_info = self.get_iteminfo(item_id)
-        if not item_info and cached_item_id and title:
-            logger.warning(f"绿联媒体库服务缓存的电视剧媒体ID {cached_item_id} 已失效，尝试按标题重新搜索：{title}")
-            tv_item = self.__search_media_service_tv_item(title, year, media_source, media_id)
-            if not tv_item or not tv_item.item_id:
+            if not matched_items:
                 return None, {}
-            item_id = str(tv_item.item_id)
-            item_info = self.get_iteminfo(item_id)
+            matched_ids = [str(item.item_id) for item in matched_items if item.item_id]
+            season_episodes = self.__collect_media_service_episodes(matched_ids, season=season)
+            if season_episodes is None:
+                return None, None
+            return matched_ids[0], season_episodes
+
+        cached_id = str(item_id)
+        item_info = self.get_iteminfo(cached_id)
         if not item_info:
-            return None, {}
+            # 直接详情 404 或回退 Ids 查询返回 200 空列表均表示缓存条目已失效，其余状态视为查询失败。
+            status_code = getattr(self._media_api, "last_status_code", 404)
+            if status_code not in {200, 404}:
+                return None, None
+            if not title:
+                return None, {}
+            logger.warning(f"绿联媒体库服务缓存的电视剧媒体ID {cached_id} 已失效，尝试按标题重新搜索：{title}")
+            matched_items = self.__search_media_service_tv_items(title, year, media_source, media_id)
+            if matched_items is None:
+                return None, None
+            if not matched_items:
+                return None, {}
+            matched_ids = [str(item.item_id) for item in matched_items if item.item_id]
+            season_episodes = self.__collect_media_service_episodes(matched_ids, season=season)
+            if season_episodes is None:
+                return None, None
+            return matched_ids[0], season_episodes
+
         if not MediaServerIdentityHelper.is_compatible(item_info, media_source, media_id):
             return None, {}
-
-        episodes = self._media_api.episodes(item_id, season=season)
-        if episodes is None:
+        season_episodes = self.__collect_media_service_episodes([cached_id], season=season)
+        if season_episodes is None:
             return None, None
-        season_episodes: Dict[int, List[int]] = {}
-        for episode in episodes:
-            season_number = episode.get("ParentIndexNumber")
-            episode_number = episode.get("IndexNumber")
-            if not isinstance(season_number, int) or not isinstance(episode_number, int):
-                continue
-            season_episodes.setdefault(season_number, []).append(episode_number)
-        for season_number in list(season_episodes):
-            season_episodes[season_number] = sorted(set(season_episodes[season_number]))
-        return item_id, season_episodes
+        return cached_id, season_episodes
 
     def __get_media_service_latest_items(self, num: int = 20) -> Optional[List[dict[str, Any]]]:
-        """按创建时间获取媒体库服务中的最近电影和剧集条目。"""
+        """
+        按创建时间获取媒体库服务中的最近电影和剧集条目。
+        """
         if not self.is_authenticated() or not self._media_api:
             return None
         page_size = max(1, num)
@@ -1073,29 +1534,37 @@ class Ugreen:
         media_source: Optional[MediaSource] = None,
         media_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerItem]]:
+        """
+        按连接模式搜索电影，并核对名称、年份及来源身份。
+
+        :param title: 电影标题，内部模式同时匹配名称与原始名称
+        :param year: 可选年份，空值不限制年份
+        :param media_source: 用于排除身份冲突的来源
+        :param media_id: 对应来源内的媒体标识
+        :return: 匹配的统一电影列表；未认证或标题为空时返回 None，无结果时返回空列表
+        """
         if self.__is_media_service_mode():
             return self.__get_media_service_movies(title, year, media_source, media_id)
         if not self.is_authenticated() or not self._api or not title:
             return None
 
         data = self._api.search(title)
-        if not data:
-            return []
+        if data is None:
+            return None
 
         movies = []
         for info in self.__extract_video_info_list(data.get("movies_list")):
             info_tmdb = info.get("tmdb_id")
-            if not MediaServerIdentityHelper.are_compatible(
-                    MediaSource.TMDB if info_tmdb else None,
-                    str(info_tmdb) if info_tmdb else None,
-                    media_source,
-                    media_id,
+            if not _matches_media_candidate(
+                candidate_titles=(info.get("name"), info.get("original_name")),
+                candidate_year=self.__parse_year(info),
+                candidate_source=MediaSource.TMDB if info_tmdb else None,
+                candidate_media_id=str(info_tmdb) if info_tmdb else None,
+                title=title,
+                year=year,
+                media_source=media_source,
+                media_id=media_id,
             ):
-                continue
-            if title not in [info.get("name"), info.get("original_name")]:
-                continue
-            item_year = info.get("year")
-            if year and str(item_year) != str(year):
                 continue
             media_item = self.__build_media_server_item(info)
             if media_item:
@@ -1108,7 +1577,14 @@ class Ugreen:
         artist: Optional[str] = None,
         album: Optional[str] = None,
     ) -> List[_SchemaMediaServerItem]:
-        """按歌曲、艺术家或专辑名称查询绿联影视音乐条目。"""
+        """
+        按专辑、歌曲或艺术家名称查询音乐候选。
+
+        :param title: 歌曲标题
+        :param artist: 艺术家名称
+        :param album: 专辑名称，内部模式优先作为搜索词
+        :return: 统一音乐候选列表；无查询词、未认证或请求失败时返回空列表
+        """
         if self.__is_media_service_mode():
             return self.__get_media_service_music(title, artist, album)
         if not self.is_authenticated() or not self._api:
@@ -1132,34 +1608,82 @@ class Ugreen:
                     results.append(media_item)
         return results
 
-    def __search_tv_item(
-            self, title: str, year: Optional[str] = None,
-            media_source: Optional[MediaSource] = None,
-            media_id: Optional[str] = None,
-    ) -> Optional[dict]:
-        """按标题、年份与统一媒体身份查找电视剧条目。"""
+    def __search_tv_items(
+        self,
+        title: str,
+        year: Optional[str] = None,
+        media_source: Optional[MediaSource] = None,
+        media_id: Optional[str] = None,
+    ) -> Optional[list[dict[str, Any]]]:
+        """
+        按标题、年份与统一媒体身份查找内部接口中全部匹配的电视剧条目。
+
+        :return: 匹配的 video_info 列表，空列表表示确认未找到；搜索接口失败时返回 None
+        """
         if not self._api:
             return None
         data = self._api.search(title)
-        if not data:
+        if data is None:
             return None
 
+        matched: list[dict[str, Any]] = []
         for info in self.__extract_video_info_list(data.get("tv_list")):
             info_tmdb = info.get("tmdb_id")
-            if not MediaServerIdentityHelper.are_compatible(
-                    MediaSource.TMDB if info_tmdb else None,
-                    str(info_tmdb) if info_tmdb else None,
-                    media_source,
-                    media_id,
+            if not _matches_media_candidate(
+                candidate_titles=(info.get("name"), info.get("original_name")),
+                candidate_year=self.__parse_year(info),
+                candidate_source=MediaSource.TMDB if info_tmdb else None,
+                candidate_media_id=str(info_tmdb) if info_tmdb else None,
+                title=title,
+                year=year,
+                media_source=media_source,
+                media_id=media_id,
             ):
                 continue
-            if title not in [info.get("name"), info.get("original_name")]:
-                continue
-            item_year = info.get("year")
-            if year and str(item_year) != str(year):
-                continue
-            return info
-        return None
+            if info.get("ug_video_info_id") is not None:
+                matched.append(info)
+        return matched
+
+    def __collect_internal_tv_episodes(
+        self,
+        item_ids: list[str],
+        season: Optional[int] = None,
+    ) -> Optional[Dict[int, list[int]]]:
+        """
+        汇总内部接口一个或多个剧集条目的已入库季集映射。
+
+        :param item_ids: 已确认匹配的绿联剧集 ID 列表
+        :param season: 可选季号过滤
+        :return: 季号到去重升序集号列表的映射；任一详情查询失败时返回 None
+        """
+        if not self._api:
+            return None
+        season_episodes: Dict[int, list[int]] = {}
+        for series_id in item_ids:
+            tv_detail = self._api.get_tv(series_id, folder_path="ALL")
+            if tv_detail is None:
+                return None
+            season_map: dict[str, int] = {}
+            for info in tv_detail.get("season_info") or []:
+                if not isinstance(info, dict):
+                    continue
+                category_id = info.get("category_id")
+                season_num = info.get("season_num")
+                if category_id and isinstance(season_num, int):
+                    season_map[str(category_id)] = season_num
+            for ep in tv_detail.get("tv_info") or []:
+                if not isinstance(ep, dict):
+                    continue
+                episode = ep.get("episode")
+                if not isinstance(episode, int):
+                    continue
+                season_num = season_map.get(str(ep.get("category_id")), 1)
+                if season is not None and season_num != season:
+                    continue
+                season_episodes.setdefault(season_num, []).append(episode)
+        for season_num in list(season_episodes.keys()):
+            season_episodes[season_num] = sorted(set(season_episodes[season_num]))
+        return season_episodes
 
     def get_tv_episodes(
         self,
@@ -1169,9 +1693,12 @@ class Ugreen:
         media_source: Optional[MediaSource] = None,
         media_id: Optional[str] = None,
         season: Optional[int] = None,
-    ) -> tuple[Optional[str], Optional[Dict[int, list]]]:
+    ) -> tuple[Optional[str], Optional[Dict[int, list[int]]]]:
         """
         根据标题、年份、媒体身份和季号查询绿联媒体库中的电视剧已入库集数。
+
+        查询失败返回两项 None；确认未入库或身份冲突时返回 None 与空字典。
+
         :param item_id: 绿联媒体库中的剧集ID，存在缓存ID时优先使用
         :param title: 标题
         :param year: 年份
@@ -1192,71 +1719,55 @@ class Ugreen:
         if not self.is_authenticated() or not self._api:
             return None, None
 
-        cached_item_id = item_id
         if not item_id:
             if not title:
                 return None, None
-            if not (tv_info := self.__search_tv_item(
-                    title, year, media_source, media_id
-            )):
+            matched_infos = self.__search_tv_items(title, year, media_source, media_id)
+            if matched_infos is None:
                 return None, None
-            found_item_id = tv_info.get("ug_video_info_id")
-            if found_item_id is None:
+            if not matched_infos:
+                return None, {}
+            matched_ids = [str(info["ug_video_info_id"]) for info in matched_infos]
+            season_episodes = self.__collect_internal_tv_episodes(matched_ids, season=season)
+            if season_episodes is None:
                 return None, None
-            item_id = str(found_item_id)
-        else:
-            item_id = str(item_id)
+            return matched_ids[0], season_episodes
 
-        item_info = self.get_iteminfo(item_id)
-        if not item_info and cached_item_id and title:
-            # 媒体删除后重新入库会导致缓存ID失效，回退到标题搜索避免误判整部剧缺失。
-            logger.warning(f"绿联缓存的电视剧媒体ID {cached_item_id} 已失效，尝试按标题重新搜索：{title}")
-            if not (tv_info := self.__search_tv_item(
-                    title, year, media_source, media_id
-            )):
-                return None, {}
-            found_item_id = tv_info.get("ug_video_info_id")
-            if found_item_id is None:
-                return None, {}
-            item_id = str(found_item_id)
-            item_info = self.get_iteminfo(item_id)
+        cached_id = str(item_id)
+        item_info = self.get_iteminfo(cached_id)
         if not item_info:
-            return None, {}
+            if not title:
+                return None, {}
+            # 媒体删除后重新入库会导致缓存ID失效，回退到标题搜索避免误判整部剧缺失。
+            logger.warning(f"绿联缓存的电视剧媒体ID {cached_id} 已失效，尝试按标题重新搜索：{title}")
+            matched_infos = self.__search_tv_items(title, year, media_source, media_id)
+            if matched_infos is None:
+                return None, None
+            if not matched_infos:
+                return None, {}
+            matched_ids = [str(info["ug_video_info_id"]) for info in matched_infos]
+            season_episodes = self.__collect_internal_tv_episodes(matched_ids, season=season)
+            if season_episodes is None:
+                return None, None
+            return matched_ids[0], season_episodes
+
         if not MediaServerIdentityHelper.is_compatible(item_info, media_source, media_id):
             return None, {}
 
-        tv_detail = self._api.get_tv(item_id, folder_path="ALL")
-        if not tv_detail:
-            return None, {}
-
-        season_map = {}
-        for info in tv_detail.get("season_info") or []:
-            if not isinstance(info, dict):
-                continue
-            category_id = info.get("category_id")
-            season_num = info.get("season_num")
-            if category_id and isinstance(season_num, int):
-                season_map[str(category_id)] = season_num
-
-        season_episodes: Dict[int, list] = {}
-        for ep in tv_detail.get("tv_info") or []:
-            if not isinstance(ep, dict):
-                continue
-            episode = ep.get("episode")
-            if not isinstance(episode, int):
-                continue
-            season_num = season_map.get(str(ep.get("category_id")), 1)
-            if season is not None and season_num != season:
-                continue
-            season_episodes.setdefault(season_num, []).append(episode)
-
-        for season_num in list(season_episodes.keys()):
-            season_episodes[season_num] = sorted(set(season_episodes[season_num]))
-
-        return item_id, season_episodes
+        season_episodes = self.__collect_internal_tv_episodes([cached_id], season=season)
+        if season_episodes is None:
+            return None, None
+        return cached_id, season_episodes
 
     def refresh_root_library(self, scan_mode: Optional[Union[str, int]] = None) -> Optional[bool]:
-        """刷新绿联媒体库；媒体库服务模式暂未开放刷新接口。"""
+        """
+        请求刷新缓存中的全部媒体库；媒体库服务模式暂不支持。
+
+        未加载媒体库时先查询目录；只等待扫描请求被接受，不等待扫描结束。
+
+        :param scan_mode: 本次扫描模式，省略时使用实例配置
+        :return: 全部请求成功或没有媒体库时返回 True；未认证时返回 None，媒体库服务模式返回 False
+        """
         if self.__is_media_service_mode():
             if not self.is_authenticated():
                 return None
@@ -1283,6 +1794,12 @@ class Ugreen:
         return all(results) if results else True
 
     def __match_library_id_by_path(self, path: Optional[Path]) -> Optional[str]:
+        """
+        按目录层级查找目标路径所属的第一个媒体库。
+
+        :param path: 媒体整理后的目标路径
+        :return: 匹配的媒体库标识；路径为空或没有匹配时返回 None，路径缓存为空时先查询媒体库
+        """
         if path is None:
             return None
 
@@ -1300,7 +1817,15 @@ class Ugreen:
         items: List[_SchemaRefreshMediaItem],
         scan_mode: Optional[Union[str, int]] = None,
     ) -> Optional[bool]:
-        """按路径刷新绿联媒体库；媒体库服务模式暂未开放刷新接口。"""
+        """
+        合并媒体目标路径所属的库，并请求扫描。
+
+        无法定位任一目标或局部扫描失败时回退到刷新全部媒体库；空输入无需扫描并返回 True。
+
+        :param items: 包含目标路径的媒体刷新列表
+        :param scan_mode: 本次扫描模式，省略时使用实例配置
+        :return: 刷新结果；未认证时返回 None，媒体库服务模式不支持并返回 False
+        """
         if self.__is_media_service_mode():
             if not self.is_authenticated():
                 return None
@@ -1331,10 +1856,21 @@ class Ugreen:
 
     @staticmethod
     def get_webhook_message(body: Any) -> Optional[_SchemaWebhookEventInfo]:
+        """
+        保留统一 Webhook 解析入口，绿联当前不提供事件解析。
+
+        :param body: 兼容统一接口的请求体，当前不读取
+        :return: 始终返回 None
+        """
         return None
 
     def get_iteminfo(self, itemid: str) -> Optional[_SchemaMediaServerItem]:
-        """获取指定绿联媒体条目的统一详情模型。"""
+        """
+        按当前连接模式查询单个媒体条目。
+
+        :param itemid: 对应服务的条目标识
+        :return: 统一媒体详情；未认证、标识为空、查询失败或缺少视频身份时返回 None
+        """
         if self.__is_media_service_mode():
             if not self.is_authenticated() or not self._media_api or not itemid:
                 return None
@@ -1353,9 +1889,375 @@ class Ugreen:
 
         return self.__build_media_server_item(video_info, info.get("play_status"))
 
-    def _iter_library_videos(self, root_path: str, page_size: int = 100):
+    def _media_service_browse_config(self) -> Optional[EmbyBrowseConfig]:
+        """
+        为绿联媒体库服务（Emby 兼容）构造统一浏览协议配置。
+        """
+        if not self.__is_media_service_mode() or not self._media_api:
+            return None
+        if not self._media_api.host or not self._media_api.token or not self._media_api.user_id:
+            return None
+        verify_ssl = getattr(self, "_verify_ssl", True)
+        return EmbyBrowseConfig(
+            host=f"{self._media_api.host.rstrip('/')}/",
+            api_key=self._media_api.token,
+            user_id=self._media_api.user_id,
+            server_type="ugreen",
+            api_prefix="",
+            play_host=self._playhost,
+            server_id=self._media_api.server_id,
+            request_factory=lambda: RequestUtils(timeout=15, verify=verify_ssl),
+            include_api_key_param=True,
+            image_api_key=True,
+            is_user_token=True,
+            play_url_builder=lambda _: self.__build_root_url(),
+        )
+
+    def browse_items(
+        self,
+        *,
+        library_id: Optional[str] = None,
+        parent_id: Optional[str] = None,
+        item_type: Optional[str] = None,
+        genre: Optional[str] = None,
+        year: Optional[int] = None,
+        played_filter: Optional[str] = None,
+        sort_by: Optional[str] = None,
+        sort_order: Optional[str] = None,
+        keyword: Optional[str] = None,
+        start_index: int = 0,
+        limit: int = 30,
+        username: Optional[str] = None,
+    ) -> Optional[_SchemaMediaServerBrowsePage]:
+        """分页浏览绿联媒体库（优先走 Emby 兼容媒体库服务，内部模式回退列表接口）。"""
+        _ = username
+        cfg = self._media_service_browse_config()
+        if cfg:
+            return emby_browse_items(
+                cfg,
+                library_id=library_id,
+                parent_id=parent_id,
+                item_type=item_type,
+                genre=genre,
+                year=year,
+                played_filter=played_filter,
+                sort_by=sort_by,
+                sort_order=sort_order,
+                keyword=keyword,
+                start_index=start_index,
+                limit=limit,
+            )
+        if not self.is_authenticated() or not self._api:
+            return None
+        safe_start = max(0, int(start_index))
+        safe_limit = max(1, min(int(limit), 100))
+        page_num = (safe_start // safe_limit) + 1
+        classification = -103 if (item_type or "").casefold() in {"series", "tv", "电视剧"} else -102
+        data = (
+            self._api.search(keyword.strip())
+            if keyword and keyword.strip()
+            else self._api.video_all(
+                classification=classification,
+                page=page_num,
+                page_size=safe_limit,
+            )
+        )
+        if not isinstance(data, Mapping):
+            return None
+        raw_list = data.get("video_arr") or (
+            list(data.get("movie_list") or []) + list(data.get("tv_list") or [])
+        )
+        items: list[_SchemaMediaServerBrowseItem] = []
+        for entry in raw_list:
+            info = entry.get("video_info") if isinstance(entry, Mapping) and isinstance(entry.get("video_info"), Mapping) else entry
+            if not isinstance(info, Mapping) or not info.get("ug_video_info_id"):
+                continue
+            item_t = self.__map_item_type(info.get("type")) or "Movie"
+            item_year = self.__parse_year(dict(info))
+            if year and item_year and int(item_year) != int(year):
+                continue
+            poster = self.__resolve_image(info.get("poster_path"))
+            backdrop = self.__resolve_image(info.get("backdrop_path"))
+            items.append(
+                _SchemaMediaServerBrowseItem(
+                    item_id=str(info["ug_video_info_id"]),
+                    server_type="ugreen",
+                    item_type=item_t,
+                    media_type=MediaType.TV.value if item_t == "Series" else MediaType.MOVIE.value,
+                    title=str(info.get("name") or ""),
+                    original_title=info.get("original_name"),
+                    subtitle=str(item_year) if item_year else None,
+                    overview=info.get("overview"),
+                    year=item_year,
+                    rating=float(info["vote_average"]) if isinstance(info.get("vote_average"), (int, float)) else None,
+                    poster=poster,
+                    backdrop=backdrop,
+                    thumb=backdrop or poster,
+                )
+            )
+        total = int(data.get("total") or (safe_start + len(items)))
+        return _SchemaMediaServerBrowsePage(
+            items=items[:safe_limit],
+            total_count=total,
+            start_index=safe_start,
+            limit=safe_limit,
+            has_more=(safe_start + len(items)) < total,
+        )
+
+    def get_filter_options(
+        self, library_id: Optional[str] = None, username: Optional[str] = None
+    ) -> _SchemaMediaServerFilterOptions:
+        """获取绿联媒体库可用筛选选项。"""
+        _ = username
+        cfg = self._media_service_browse_config()
+        if cfg:
+            return emby_filter_options(cfg, library_id=library_id)
+        return _SchemaMediaServerFilterOptions(
+            genres=[],
+            years=[],
+            item_types=["Movie", "Series"],
+            sort_options=["date_created", "premiere_date", "rating", "name"],
+        )
+
+    def get_item_detail(
+        self, item_id: str, username: Optional[str] = None
+    ) -> Optional[_SchemaMediaServerItemDetail]:
+        """获取绿联条目完整详情。"""
+        _ = username
+        cfg = self._media_service_browse_config()
+        if cfg:
+            return emby_item_detail(cfg, item_id)
+        item = self.get_iteminfo(item_id)
+        if not item or not item.item_id:
+            return None
+        return _SchemaMediaServerItemDetail(
+            item_id=item.item_id,
+            server_type="ugreen",
+            item_type=item.item_type or "Movie",
+            media_type=MediaType.TV.value if item.item_type == "Series" else MediaType.MOVIE.value,
+            title=item.title or item.item_id,
+            original_title=item.original_title,
+            year=item.year,
+            media_source=item.media_source,
+            media_id=item.media_id,
+            tmdb_id=item.media_id if item.media_source == MediaSource.TMDB else None,
+            play_url=self.get_play_url(item.item_id),
+            can_play=item.item_type in {"Movie", "Episode"},
+        )
+
+    def get_seasons(
+        self, series_id: str, username: Optional[str] = None
+    ) -> Optional[List[_SchemaMediaServerBrowseItem]]:
+        """获取绿联电视剧的全部季卡片。"""
+        _ = username
+        cfg = self._media_service_browse_config()
+        if cfg:
+            return emby_seasons(cfg, series_id)
+        _, season_map = self.get_tv_episodes(item_id=series_id)
+        if season_map is None:
+            return None
+        return [
+            _SchemaMediaServerBrowseItem(
+                item_id=f"{series_id}:season:{season_num}",
+                server_type="ugreen",
+                item_type="Season",
+                media_type=MediaType.TV.value,
+                title=f"第 {season_num} 季" if season_num > 0 else "特别篇",
+                series_id=series_id,
+                season_number=season_num,
+                child_count=len(eps),
+            )
+            for season_num, eps in sorted(season_map.items())
+        ]
+
+    def get_season_episodes(
+        self,
+        series_id: str,
+        *,
+        season_id: Optional[str] = None,
+        season: Optional[int] = None,
+        username: Optional[str] = None,
+    ) -> Optional[List[_SchemaMediaServerBrowseItem]]:
+        """获取绿联指定季的全部单集详情卡片。"""
+        _ = username
+        cfg = self._media_service_browse_config()
+        if cfg:
+            return emby_season_episodes(cfg, series_id, season_id=season_id, season=season)
+        return []
+
+    def prepare_playback_session(
+        self,
+        item_id: str,
+        *,
+        media_source_id: Optional[str] = None,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        client_id: Optional[str] = None,
+        device_name: Optional[str] = None,
+        platform: Optional[str] = None,
+        app_version: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        为绿联媒体库服务（Emby 兼容）准备播放会话上下文。
+        """
+        _ = username
+        cfg = self._media_service_browse_config()
+        if not cfg:
+            return None
+        return emby_prepare_playback_session(
+            cfg,
+            item_id,
+            media_source_id=media_source_id,
+            user_token=user_token,
+            client_id=client_id,
+            device_name=device_name,
+            platform=platform,
+            app_version=app_version,
+        )
+
+    def get_stream_url(
+        self,
+        item_id: str,
+        item_type: Optional[str],
+        media_source_id: Optional[str] = None,
+        *,
+        play_session_id: Optional[str] = None,
+        user_token: Optional[str] = None,
+    ) -> Optional[str]:
+        """获取绿联媒体库服务的静态原始流地址。"""
+        cfg = self._media_service_browse_config()
+        return (
+            emby_stream_url(
+                cfg,
+                item_id,
+                item_type,
+                media_source_id=media_source_id,
+                play_session_id=play_session_id,
+                user_token=user_token,
+            )
+            if cfg
+            else None
+        )
+
+    def get_subtitle_url(self, item_id: str, subtitle_id: str) -> Optional[str]:
+        """解析绿联媒体库服务外挂字幕流地址。"""
+        cfg = self._media_service_browse_config()
+        return emby_subtitle_url(cfg, item_id, subtitle_id) if cfg else None
+
+    def report_progress(
+        self,
+        item_id: str,
+        *,
+        position_ms: int,
+        media_source_id: Optional[str] = None,
+        duration_ms: Optional[int] = None,
+        is_paused: bool = False,
+        state: str = "playing",
+        username: Optional[str] = None,
+        play_session_id: Optional[str] = None,
+        event_name: Optional[str] = None,
+        client_id: Optional[str] = None,
+        device_name: Optional[str] = None,
+        platform: Optional[str] = None,
+        app_version: Optional[str] = None,
+        play_method: str = "DirectPlay",
+        playback_time_ms: Optional[int] = None,
+        audio_stream_index: Optional[int] = None,
+        subtitle_stream_index: Optional[int] = None,
+        user_token: Optional[str] = None,
+        started_reported: bool = False,
+        allow_userdata_write: bool = True,
+        scrobbled: bool = False,
+    ) -> Dict[str, Any]:
+        """回传绿联媒体库服务的播放进度与实时会话状态。"""
+        _ = username, playback_time_ms, scrobbled
+        cfg = self._media_service_browse_config()
+        if not cfg:
+            return {"reported": False, "mode": "unsupported", "started_sent": False}
+        return emby_report_progress_detail(
+            cfg,
+            item_id,
+            position_ms,
+            media_source_id=media_source_id,
+            duration_ms=duration_ms,
+            is_paused=is_paused,
+            state=state,
+            play_session_id=play_session_id,
+            event_name=event_name,
+            client_id=client_id,
+            device_name=device_name,
+            platform=platform,
+            app_version=app_version,
+            play_method=play_method,
+            audio_stream_index=audio_stream_index,
+            subtitle_stream_index=subtitle_stream_index,
+            user_token=user_token,
+            started_reported=started_reported,
+            allow_userdata_write=allow_userdata_write,
+        )
+
+    def search_library(
+        self,
+        keyword: str,
+        types: list[str],
+        limit: int,
+        library_id: Optional[str] = None,
+    ) -> List[_SchemaMediaServerPlayItem]:
+        """通过绿联搜索接口返回电影、电视剧与音乐库单曲。"""
+        if not self.is_authenticated() or not keyword.strip():
+            return []
+        cfg = self._media_service_browse_config()
+        if cfg:
+            return emby_search_library(cfg, keyword, types, limit, library_id=library_id)
+        if not self._api:
+            return []
+        results: List[_SchemaMediaServerPlayItem] = []
+        data = self._api.search(keyword.strip()) or {}
+        buckets = []
+        if MediaType.MOVIE.value in types:
+            buckets.append((MediaType.MOVIE.value, data.get("movie_list")))
+        if MediaType.TV.value in types:
+            buckets.append((MediaType.TV.value, data.get("tv_list")))
+        for media_type, raw_bucket in buckets:
+            for info in self.__extract_video_info_list(raw_bucket):
+                item = self.__build_media_server_item(info)
+                if not item or not item.item_id or not item.title:
+                    continue
+                image = self.__resolve_image(info.get("poster_path")) or self.__resolve_image(
+                    info.get("backdrop_path")
+                )
+                results.append(
+                    _SchemaMediaServerPlayItem(
+                        id=item.item_id,
+                        item_id=item.item_id,
+                        title=item.title,
+                        subtitle=str(item.year) if item.year else None,
+                        year=item.year,
+                        type=media_type,
+                        image=image,
+                        server_type="ugreen",
+                    )
+                )
+                if len(results) >= limit:
+                    return results
+        return results
+
+    def _iter_library_videos(
+        self, root_path: str, page_size: int = 100,
+    ) -> Generator[dict[str, Any], None, None]:
+        """
+        广度优先分页遍历海报墙目录，最多访问 20000 个不同路径。
+
+        重复路径只访问一次。任意目录或分页失败都中止，不能将部分结果视为完整媒体库。
+        无视频或子目录时，接口列表字段可为 null，按空列表继续遍历。
+
+        :param root_path: 遍历起始目录
+        :param page_size: 每个目录的分页大小，默认 100
+        :yields: 服务端 video_arr 中的有效视频字典
+        :raises ConnectionError: 目录读取失败或超过完整遍历的路径数量上限
+        """
         if not self._api or not root_path:
-            return
+            raise ConnectionError("绿联内部服务尚未连接或媒体库路径为空")
 
         queue = deque([root_path])
         visited: set[str] = set()
@@ -1376,6 +2278,11 @@ class Ugreen:
                     sort_type=1,
                     order_type=1,
                 )
+                if data is None:
+                    raise ConnectionError("读取绿联海报墙目录失败")
+                if any(data.get(field) is not None and not isinstance(data[field], list)
+                       for field in ("video_arr", "folder_arr")):
+                    raise ConnectionError("绿联海报墙目录响应格式错误")
                 if not data:
                     break
 
@@ -1393,15 +2300,23 @@ class Ugreen:
                 if data.get("is_last_page"):
                     break
                 page += 1
+        if queue:
+            raise ConnectionError("绿联媒体库目录数量超过遍历上限")
 
     def __iter_media_service_items(
         self,
         parent: Union[str, int],
         start_index: Optional[int] = 0,
         limit: Optional[int] = -1,
-    ) -> Generator[_SchemaMediaServerItem, Any, None]:
-        """分页遍历媒体库服务用户可见的电影、剧集和音乐专辑。"""
-        if not self.is_authenticated() or not self._media_api or not parent or self.__is_library_blocked(str(parent)):
+    ) -> Generator[_SchemaMediaServerItem, None, None]:
+        """
+        分页遍历媒体库服务用户可见的电影、剧集和音乐专辑。
+
+        :raises ConnectionError: 未认证、分页失败或列表结构错误，调用方须保留旧缓存
+        """
+        if not self.is_authenticated() or not self._media_api or not parent:
+            raise ConnectionError("绿联媒体库服务尚未连接或媒体库标识为空")
+        if self.__is_library_blocked(str(parent)):
             return
 
         remaining = None if limit in (None, -1) else max(0, limit or 0)
@@ -1424,9 +2339,9 @@ class Ugreen:
                 fields=fields,
             )
             if data is None:
-                return
-            page_items = data.get("Items")
-            if not isinstance(page_items, list) or not page_items:
+                raise ConnectionError("读取绿联媒体库服务条目失败")
+            page_items = _media_service_items(data)
+            if not page_items:
                 return
 
             for raw_item in page_items:
@@ -1446,14 +2361,14 @@ class Ugreen:
             total_count = data.get("TotalRecordCount")
             try:
                 reached_total = total_count is not None and offset >= int(total_count)
-            except TypeError, ValueError:
+            except (TypeError, ValueError):
                 reached_total = False
             if len(page_items) < page_size or reached_total:
                 return
 
     def get_items_count(self, parent: Union[str, int]) -> Optional[int]:
         """
-        获取指定媒体库可同步的媒体条目总数
+        获取指定媒体库可同步的媒体条目总数。
 
         :param parent: 媒体库ID
         :return: 媒体条目总数，查询失败时返回None
@@ -1478,7 +2393,7 @@ class Ugreen:
             total_count = data.get("TotalRecordCount")
             try:
                 return int(total_count) if total_count is not None else None
-            except TypeError, ValueError:
+            except (TypeError, ValueError):
                 return None
         if not self.is_authenticated() or not self._api:
             return None
@@ -1494,31 +2409,43 @@ class Ugreen:
         parent: Union[str, int],
         start_index: Optional[int] = 0,
         limit: Optional[int] = -1,
-    ) -> Generator[_SchemaMediaServerItem | None | Any, Any, None]:
+    ) -> Generator[_SchemaMediaServerItem, None, None]:
         """
-        获取指定绿联影视媒体库的可同步条目
+        按连接模式逐项遍历媒体库中可同步的媒体。
 
-        :param parent: 媒体库ID
-        :param start_index: 起始条目索引
-        :param limit: 最大返回条目数，-1表示不限制
-        :return: 媒体条目生成器
+        内部模式按目录遍历并只返回电影、剧集，媒体库模式还支持音乐专辑。
+        当前内部模式对 limit=0 仍可能产生首个条目，媒体库模式不产生条目。
+        底层读取失败抛出异常，调用方不得清理未读取到的旧缓存。
+
+        :param parent: 媒体库标识
+        :param start_index: 跳过的条目数量，负值或空值按 0 处理
+        :param limit: 期望返回的条目上限，None 或 -1 表示不限；调用方应提供正数或不限标记
+        :yields: 统一媒体条目
+        :raises ConnectionError: 服务未连接、媒体库路径缺失或任意目录分页失败
         """
         if self.__is_media_service_mode():
             yield from self.__iter_media_service_items(parent, start_index, limit)
             return None
         if not self.is_authenticated() or not self._api:
-            return None
+            raise ConnectionError("绿联内部服务尚未认证")
 
         library_id = str(parent)
         if not self._library_paths:
             self.get_librarys()
 
         root_path = self._library_paths.get(library_id)
+        if not root_path and library_id not in self._libraries:
+            self.get_librarys()
+            root_path = self._library_paths.get(library_id)
         if not root_path:
-            return None
+            # 绿联海报墙目录列表不包含空媒体库，已确认条目数为 0 时按空库正常结束遍历。
+            library = self._libraries.get(library_id)
+            if library is not None and int(library.get("video_count") or 0) == 0:
+                return None
+            raise ConnectionError("绿联媒体库路径不可用")
 
         skip = max(0, start_index or 0)
-        remain = -1 if limit in [None, -1] else max(0, limit)
+        remain = -1 if limit is None or limit == -1 else max(0, limit)
 
         for video in self._iter_library_videos(root_path=root_path):
             video_type = video.get("type")
@@ -1540,7 +2467,12 @@ class Ugreen:
         return None
 
     def get_play_url(self, item_id: str) -> Optional[str]:
-        """获取指定绿联媒体条目的网页播放链接。"""
+        """
+        查询条目后生成当前连接模式的网页跳转链接。
+
+        :param item_id: 对应服务的媒体条目标识
+        :return: 媒体库模式返回条目链接，内部模式返回 NAS 根地址；未认证、条目无效或查询失败时返回 None
+        """
         if self.__is_media_service_mode():
             if not self.is_authenticated() or not self._media_api or not item_id:
                 return None
@@ -1570,7 +2502,12 @@ class Ugreen:
         )
 
     def get_resume(self, num: Optional[int] = 12) -> Optional[List[_SchemaMediaServerPlayItem]]:
-        """获取绿联媒体库账号的继续观看项目。"""
+        """
+        获取当前账号的继续观看条目。
+
+        :param num: 期望数量，空值或 0 使用 12，最少请求 1 条
+        :return: 播放条目列表；未认证或查询失败时返回 None，内部模式会排除同步范围外的媒体库
+        """
         if self.__is_media_service_mode():
             if not self.is_authenticated() or not self._media_api:
                 return None
@@ -1594,13 +2531,14 @@ class Ugreen:
         if data is None:
             return None
 
-        ret_resume = []
+        ret_resume: list[_SchemaMediaServerPlayItem] = []
         for item in data.get("video_arr") or []:
             if len(ret_resume) == page_size:
                 break
             if not isinstance(item, dict):
                 continue
-            video_info = item.get("video_info") if isinstance(item.get("video_info"), dict) else {}
+            video_info_value = item.get("video_info")
+            video_info = video_info_value if isinstance(video_info_value, dict) else {}
             library_id = str(video_info.get("media_lib_set_id") or "")
             if self.__is_library_blocked(library_id):
                 continue
@@ -1611,7 +2549,12 @@ class Ugreen:
         return ret_resume
 
     def get_latest(self, num: int = 20) -> Optional[List[_SchemaMediaServerPlayItem]]:
-        """获取绿联媒体库账号最近入库的电影和电视剧。"""
+        """
+        查询最近入库的电影和电视剧。
+
+        :param num: 期望条目数，最少请求 1 条
+        :return: 最新条目列表；未认证或查询失败时返回 None，内部模式会排除同步范围外的媒体库
+        """
         if self.__is_media_service_mode():
             items = self.__get_media_service_latest_items(num=num)
             if items is None:
@@ -1633,13 +2576,14 @@ class Ugreen:
         if data is None:
             return None
 
-        latest = []
+        latest: list[_SchemaMediaServerPlayItem] = []
         for item in data.get("video_arr") or []:
             if len(latest) == page_size:
                 break
             if not isinstance(item, dict):
                 continue
-            video_info = item.get("video_info") if isinstance(item.get("video_info"), dict) else {}
+            video_info_value = item.get("video_info")
+            video_info = video_info_value if isinstance(video_info_value, dict) else {}
             library_id = str(video_info.get("media_lib_set_id") or "")
             if self.__is_library_blocked(library_id):
                 continue
@@ -1650,7 +2594,13 @@ class Ugreen:
         return latest
 
     def get_latest_backdrops(self, num: int = 20, remote: bool = False) -> Optional[List[str]]:
-        """获取最近入库电影、电视剧的壁纸图片。"""
+        """
+        查询最近入库媒体可用的背景图，缺少时回退主封面。
+
+        :param num: 期望图片数量，默认 20
+        :param remote: 媒体库服务模式是否优先使用外网地址；内部模式不使用此参数
+        :return: 图片 URL 列表；未认证或媒体库服务查询失败时返回 None，内部模式无查询结果时返回空列表
+        """
         if self.__is_media_service_mode():
             items = self.__get_media_service_latest_items(num=num)
             if items is None:
@@ -1681,7 +2631,8 @@ class Ugreen:
             if not isinstance(item, dict):
                 continue
 
-            video_info = item.get("video_info") if isinstance(item.get("video_info"), dict) else {}
+            video_info_value = item.get("video_info")
+            video_info = video_info_value if isinstance(video_info_value, dict) else {}
             video_type = video_info.get("type") if isinstance(video_info, dict) else None
             if video_type != 1 and video_type != 2:
                 continue
@@ -1698,6 +2649,12 @@ class Ugreen:
         return images
 
     @staticmethod
-    def get_image_cookies(image_url: str):
+    def get_image_cookies(image_url: str) -> None:
         # 绿联图片流接口依赖加密鉴权头，当前图片代理仅支持Cookie注入。
+        """
+        保留图片 Cookie 接口；绿联图片认证不通过 Cookie 提供。
+
+        :param image_url: 兼容统一接口的图片地址，当前不读取
+        :return: 始终返回 None
+        """
         return None

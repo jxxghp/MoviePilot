@@ -1,12 +1,17 @@
+"""
+按存储快照轮询文件变化并分发整理任务。
+"""
+
 import traceback
 from pathlib import Path, PurePosixPath
 from threading import Lock
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
+from app.application.storage import storage_module_invocation
 from app.chain.storage import StorageChain
-from app.runtime.log import logger
 from app.monitor.dispatcher import TransferDispatcher
 from app.monitor.snapshot import SnapshotStore
+from app.runtime.log import logger
 
 
 class RemotePoller:
@@ -42,7 +47,7 @@ class RemotePoller:
         with self._locks_guard:
             return self._locks.setdefault(storage, Lock())
 
-    def _note_failure(self, storage: str, reason: str):
+    def _note_failure(self, storage: str, reason: str) -> None:
         """
         记录一次轮询异常，连续异常达到阈值时推送告警。
         :param storage: 存储名称
@@ -55,7 +60,7 @@ class RemotePoller:
             self._alert_cb(storage,
                            f"远程目录监控连续 {count} 次异常: {storage}\n原因: {reason}\n将继续按周期重试")
 
-    def _note_success(self, storage: str):
+    def _note_success(self, storage: str) -> None:
         """
         记录一次轮询成功，此前告警过时推送恢复消息。
         :param storage: 存储名称
@@ -65,7 +70,7 @@ class RemotePoller:
         self._failure_counts[storage] = 0
 
     @staticmethod
-    def _snapshot_for_path(snapshot: Dict[str, Dict], mon_path: Path) -> Dict[str, Dict]:
+    def _snapshot_for_path(snapshot: Dict[str, object], mon_path: Path) -> Dict[str, object]:
         """
         提取指定监控目录范围内的快照。
         :param snapshot: 完整存储快照
@@ -79,6 +84,7 @@ class RemotePoller:
             if PurePosixPath(file_path).is_relative_to(root_path)
         }
 
+    @storage_module_invocation()
     def poll(self, storage: str, mon_paths: List[Path]) -> Optional[int]:
         """
         执行一轮轮询监控。
@@ -161,7 +167,12 @@ class RemotePoller:
                 self._note_failure(storage, str(e))
                 return None
 
-    def _handle_changes(self, storage: str, old_snapshot: dict, new_snapshot: dict):
+    def _handle_changes(
+        self,
+        storage: str,
+        old_snapshot: dict[str, Any],
+        new_snapshot: dict[str, Any],
+    ) -> None:
         """
         比对快照并把变化文件送入整理链。
         :param storage: 存储名称
@@ -217,12 +228,20 @@ class RemotePoller:
         else:
             logger.debug(f"{storage} 无文件变化")
 
+    @storage_module_invocation()
     def force_full_scan(self, storage: str, mon_path: Path) -> bool:
         """
         强制全量扫描并处理所有文件（包括已存在的文件）。
         :param storage: 存储名称
         :param mon_path: 监控路径
         :return: 是否成功
+        """
+        with self._get_lock(storage):
+            return self._force_full_scan(storage, mon_path)
+
+    def _force_full_scan(self, storage: str, mon_path: Path) -> bool:
+        """
+        在存储快照锁内扫描单根，防止与同存储轮询读改写互相覆盖。
         """
         try:
             logger.info(f"开始强制全量扫描: {storage}:{mon_path}")
@@ -231,7 +250,7 @@ class RemotePoller:
             new_snapshot = StorageChain().snapshot_storage(
                 storage=storage,
                 path=mon_path,
-                last_snapshot_time=0  # 全量扫描，不使用增量
+                last_snapshot_time=0
             )
 
             if new_snapshot is None:
@@ -272,8 +291,15 @@ class RemotePoller:
                 logger.error(f"读取快照基线失败，已跳过落盘以避免覆盖其他监控路径: {storage}:{mon_path}")
                 return False
             old_snapshot = old_snapshot_data.get('snapshot', {}) if old_snapshot_data else {}
-            current_snapshot = {**old_snapshot, **new_snapshot}
-            if not self._store.save(storage, current_snapshot, len(current_snapshot)):
+            replaced_paths = self._snapshot_for_path(old_snapshot, mon_path)
+            current_snapshot = {
+                path: value for path, value in old_snapshot.items()
+                if path not in replaced_paths
+            }
+            current_snapshot.update(new_snapshot)
+            # 单根扫描不能推进存储级游标，否则会越过其他根尚未读取的修改。
+            cursor = old_snapshot_data.get("timestamp", 0) if old_snapshot_data else 0
+            if not self._store.save(storage, current_snapshot, len(current_snapshot), snapshot_time=cursor):
                 logger.error(f"保存快照基线失败，全量扫描未完成: {storage}:{mon_path}")
                 return False
 
