@@ -7,6 +7,7 @@ import hashlib
 import secrets
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union, cast, overload
 
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
     from requests import Response
 
 from app.adapters.network.http import HttpRequestError, RequestUtils
+from app.adapters.system.fileio import DropBehindReader, streaming_digests
 from app.foundation import temporal as time_tools
 from app.foundation.singleton import Singleton
 from app.modules.filemanager.storages import StorageBase, storage_authorization, transfer_process
@@ -24,6 +26,9 @@ from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.file import StorageUsage as _SchemaStorageUsage
 from app.schemas.types import StorageSchema
+
+# 秒传校验摘要不用于安全场景，允许在 FIPS 等受限环境中使用 SHA1。
+_sha1 = partial(hashlib.sha1, usedforsecurity=False)
 
 
 class NoCheckInException(Exception):
@@ -431,15 +436,9 @@ class AliPan(StorageBase, metaclass=Singleton):
         :param size: 读取的前缀字节数；None 或 0 表示读取全部内容
         :return: 十六进制摘要
         """
-        sha1 = hashlib.sha1()
-        with open(filepath, "rb") as f:
-            if size:
-                chunk = f.read(size)
-                sha1.update(chunk)
-            else:
-                while chunk := f.read(8192):
-                    sha1.update(chunk)
-        return sha1.hexdigest()
+        return streaming_digests(
+            filepath, {"sha1": _sha1}, {"sha1": size} if size else None
+        )["sha1"]
 
     def init_storage(self) -> None:
         """
@@ -614,14 +613,7 @@ class AliPan(StorageBase, metaclass=Singleton):
         :param file_path: 待上传的本地文件
         :return: 十六进制摘要
         """
-        sha1 = hashlib.sha1()
-        with open(file_path, "rb") as f:
-            while True:
-                chunk = f.read(8192)
-                if not chunk:
-                    break
-                sha1.update(chunk)
-        return sha1.hexdigest()
+        return streaming_digests(file_path, {"sha1": _sha1})["sha1"]
 
     def _create_file(
         self,
@@ -817,7 +809,8 @@ class AliPan(StorageBase, metaclass=Singleton):
         progress_callback = transfer_process(local_path.as_posix())
 
         uploaded_size = 0
-        with open(local_path, "rb") as f:
+        # 分片读入内存后即可回收页缓存，重试复用内存中的分片数据
+        with DropBehindReader(open(local_path, "rb")) as f:
             for part_info in part_info_list:
                 if runtime_stop_state.consume_transfer_stop(local_path.as_posix()):
                     logger.info(f"【阿里云盘】{target_name} 上传已取消！")
@@ -835,6 +828,7 @@ class AliPan(StorageBase, metaclass=Singleton):
 
                 f.seek(start)
                 data = f.read(current_chunk_size)
+                f.release_consumed()
 
                 success = False
                 for attempt in range(3):

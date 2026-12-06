@@ -3,6 +3,7 @@
 """
 
 import hashlib
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
@@ -209,3 +210,46 @@ def test_upload_sends_hash_headers_for_rapid_upload(storage) -> None:
     assert str(len(content)) == headers["Content-Length"]
     assert "application/octet-stream" == headers["Content-Type"]
     assert "/library/rapid.bin" == headers["File-Path"]
+
+
+def test_upload_streams_file_and_drops_page_cache(storage, tmp_path, monkeypatch) -> None:
+    """
+    哈希预计算和流式上传各自单遍读取，读完都回收整个文件的页缓存，上传内容不变。
+    """
+    content = hashlib.sha256(b"openlist").digest() * 4096
+    local_path = tmp_path / "stream.bin"
+    local_path.write_bytes(content)
+    calls: list[tuple[int, int, int]] = []
+    sent: list[bytes] = []
+
+    def record(_fd: int, offset: int, length: int, advice: int) -> None:
+        """
+        记录页缓存建议调用。
+        """
+        calls.append((offset, length, advice))
+
+    def put_res(_url, data):
+        """
+        像 HTTP 客户端一样分块读完请求体。
+        """
+        while chunk := data.read(8192):
+            sent.append(chunk)
+        return _FakeResponse({"code": 200, "message": "success", "data": None})
+
+    monkeypatch.setattr(os, "posix_fadvise", record, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_SEQUENTIAL", 2, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
+    request_utils = MagicMock()
+    request_utils.put_res.side_effect = put_res
+    uploaded_item = FileItem(storage="alist", type="file", path="/library/stream.bin", name="stream.bin")
+
+    with patch.object(Alist, "get_conf", return_value={"url": "http://openlist.test", "token": "token"}):
+        with patch.object(alist_module, "RequestUtils", return_value=request_utils):
+            with patch.object(storage, "_delay_get_item", return_value=uploaded_item):
+                result = storage.upload(_dir_item("/library/"), local_path)
+
+    assert uploaded_item == result
+    assert b"".join(sent) == content
+    assert calls.count((0, 0, 2)) == 2
+    assert calls.count((0, 0, 4)) == 2
+    assert calls[-1] == (0, 0, 4)
