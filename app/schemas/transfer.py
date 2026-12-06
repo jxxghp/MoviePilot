@@ -570,7 +570,7 @@ class ManualTransferPreviewItem(BaseModel):
     """
 
     source: Optional[str] = Field(default=None, description="待整理的源文件路径")
-    source_storage: Optional[str] = Field(default=None, description="源文件所在存储类型")
+    source_storage: Optional[str] = Field(default=None, description="源文件所在存储实例 ID 或兼容旧类型别名")
     source_item: Optional[FileItem] = Field(default=None, description="源文件信息，即待整理的文件信息")
     music: Optional[MusicTransferPreview] = Field(default=None, description="音乐识别证据与资源分组预览")
     target: Optional[str] = Field(default=None, description="预览生成的目标文件路径")

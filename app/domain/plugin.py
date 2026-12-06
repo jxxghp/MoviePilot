@@ -41,6 +41,21 @@ def normalize_plugin_documentation_url(value: object) -> Optional[str]:
     return None if parsed.username or parsed.password else url
 
 
+def plugin_notification_icon_reference(plugin_icon: object) -> Optional[str]:
+    """
+    把插件声明的图标转换为通知来源图标引用，由支持来源图标的渠道交给客户端解析。
+
+    :param plugin_icon: 插件声明的图标：HTTP(S) 地址，或可带目录前缀的图标文件名
+    :return: HTTP(S) 地址原样返回，文件名返回 ``plugin:<图标文件名>``；未声明图标时返回 None
+    """
+    icon = str(plugin_icon or "").strip()
+    if not icon:
+        return None
+    if icon.lower().startswith(("http://", "https://")):
+        return icon
+    return f"plugin:{icon.rsplit('/', 1)[-1]}"
+
+
 def normalize_plugin_market_repo_url(repo_url: str) -> str | None:
     """
     规范化 GitHub 插件市场地址，便于配置读取和请求去重。

@@ -6,11 +6,14 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any, Optional, Type
 
 from app.runtime.event.registry import EventRegistry
 from app.runtime.log import logger
+
+EventHandlerScope = Callable[[Any], AbstractContextManager[Any | None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,11 +24,13 @@ class EventHandlerBinding:
     :param instance: 接收处理器调用的绑定实例；无需绑定时为 None
     :param owner_name: 处理器的责任域名称，用于生命周期管理
     :param run_sync_in_threadpool: 是否将同步处理器交给受控线程池执行
+    :param event_scope: 上层注入的调用局部视图；返回 None 表示此处理器不能接收本次事件
     """
 
     instance: Optional[Any]
     owner_name: str
     run_sync_in_threadpool: bool = False
+    event_scope: EventHandlerScope | None = None
 
 
 HandlerInstanceResolver = Callable[

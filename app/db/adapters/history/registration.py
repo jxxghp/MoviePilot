@@ -41,6 +41,12 @@ class SessionTransferRegistrationRepository:
         """
         将有界声明和服务器事实映射为列，再由唯一约束返回获胜历史。
         """
+        for alias in write.source_aliases:
+            if alias == write.request.src_storage:
+                continue
+            previous = self.get_by_source(write.request.src, alias)
+            if previous is not None:
+                return TransferRegistrationResult(previous, False)
         values = asdict(write.request)
         values["media_source"] = write.request.media_source.value
         values.update(

@@ -4,7 +4,7 @@
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from math import isfinite
 from pathlib import Path
@@ -13,6 +13,7 @@ from unicodedata import normalize
 
 from app.application.history.contracts import TransferHistorySnapshot
 from app.application.history.mutation import HistoryUnitOfWork
+from app.application.storage import StorageSnapshot, storage_module_invocation
 from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem
 from app.schemas.history import TransferHistoryRegisterRequest, TransferRegistrationAudit
@@ -160,6 +161,7 @@ class TransferRegistrationWrite:
     :param destination: 目标文件已核验快照
     :param audit: 服务端生成的不可变审计
     :param date: 兼容历史页面的本地时间文本
+    :param source_aliases: 本次请求首实例可只读兼容的旧类型键，不写入历史列
     """
 
     request: TransferRegistrationDeclaration
@@ -167,6 +169,7 @@ class TransferRegistrationWrite:
     destination: RegistrationFileSnapshot
     audit: TransferRegistrationAudit
     date: str
+    source_aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,7 +243,7 @@ def _actor_display_name(actor: RegistrationActor) -> str:
 
 
 def _matching_receipt(
-    history: TransferHistorySnapshot, request: TransferRegistrationDeclaration,
+    history: TransferHistorySnapshot, request: TransferRegistrationDeclaration, snapshot: StorageSnapshot,
 ) -> TransferRegistrationResult:
     """
     只允许完整声明相同的既有外部成功记录作为重复回执。
@@ -250,7 +253,10 @@ def _matching_receipt(
     if history.transfer_settlement_revision is not None or history.registration is None:
         raise RegistrationConflictError("该源地址的历史不属于可重复的外部登记")
     for key, value in asdict(request).items():
-        if getattr(history, key) != value:
+        previous = getattr(history, key)
+        if key in {"src_storage", "dest_storage"}:
+            previous = snapshot.get_id(previous)
+        if previous != value:
             raise RegistrationConflictError("该源地址已有不同目标或媒体声明的历史，不能覆盖")
     return TransferRegistrationResult(history, False)
 
@@ -369,6 +375,7 @@ class TransferRegistrationCommand:
         if (source.dev, source.ino) != (dest.dev, dest.ino):
             raise RegistrationValidationError("源文件与目标文件不是同一原生硬链接")
 
+    @storage_module_invocation()
     def execute(
         self, request: TransferHistoryRegisterRequest, actor: RegistrationActor,
     ) -> TransferRegistrationResult:
@@ -379,11 +386,18 @@ class TransferRegistrationCommand:
         :param actor: 认证依赖提供的管理员身份
         :return: 事务提交后的新建或既有回执
         """
-        declaration = TransferRegistrationDeclaration.from_request(request)
+        snapshot = StorageSnapshot.capture()
+        declaration = replace(
+            TransferRegistrationDeclaration.from_request(request),
+            src_storage=snapshot.get_id(request.src_storage), dest_storage=snapshot.get_id(request.dest_storage),
+        )
+        if declaration.src_storage == declaration.dest_storage and declaration.src == declaration.dest:
+            raise RegistrationValidationError("源文件与目标文件不能是同一地址")
         with self._scope_factory() as scope:
-            previous = scope.repository.get_by_source(declaration.src, declaration.src_storage)
-            if previous is not None:
-                return _matching_receipt(previous, declaration)
+            for alias in snapshot.get_aliases(declaration.src_storage):
+                previous = scope.repository.get_by_source(declaration.src, alias)
+                if previous is not None:
+                    return _matching_receipt(previous, declaration, snapshot)
         source, destination, verification = self._verify_files(declaration)
         audit = TransferRegistrationAudit(
             actor_id=actor.id, actor_name=_actor_display_name(actor),
@@ -392,12 +406,13 @@ class TransferRegistrationCommand:
         )
         write = TransferRegistrationWrite(
             declaration, source, destination, audit, datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            source_aliases=snapshot.get_aliases(declaration.src_storage),
         )
         with self._scope_factory() as scope:
             try:
                 result = scope.repository.insert_if_absent(write)
                 if not result.created:
-                    result = _matching_receipt(result.history, declaration)
+                    result = _matching_receipt(result.history, declaration, snapshot)
                 scope.unit_of_work.commit()
                 return result
             except Exception:

@@ -606,3 +606,26 @@ def test_api_endpoint_http_exception_details_have_english_translations():
                         untranslated.append(f"{path}:{keyword.value.lineno}:{message}")
 
     assert untranslated == []
+
+
+def test_storage_identity_and_cross_instance_transfer_errors_have_translations():
+    """
+    新身份快照校验和跨实例中转错误在英文、繁中界面均保留可读的明确原因。
+    """
+    samples = {
+        "整理存储身份快照版本无效": "Invalid storage identity snapshot version",
+        "整理存储身份快照必须包含字符串映射": "The storage identity snapshot must contain string mappings",
+        "整理存储身份快照的身份与类型不完整": "The storage identity snapshot has incomplete identity and type mappings",
+        "整理存储身份快照的首项或提供方关系无效": "The storage identity snapshot has an invalid primary instance or provider mapping",
+        "文件 /movie.mkv 的存储身份已变化，禁止清理": "The storage identity of /movie.mkv has changed; cleanup is blocked",
+        "文件 /movie.mkv 的存储身份已变化，禁止复制": "The storage identity of /movie.mkv has changed; copying is blocked",
+        "文件 /movie.mkv 缺少跨存储复制所需的文件大小": "File /movie.mkv is missing the size required for copying between storage instances",
+        "文件 /movie.mkv 的下载结果不属于当前整理临时目录": "The downloaded file for /movie.mkv is outside this organization task temporary directory",
+        "文件 /movie.mkv 下载后的大小不一致，禁止上传": "The downloaded size of /movie.mkv does not match; uploading is blocked",
+        "目标文件 /movie.mkv 上传后的身份无法确认，保留源文件": "The uploaded target /movie.mkv could not be verified; the source file is retained",
+        "不支持 nas-home 到 nas-backup 的 link 文件整理": "File organization using link from nas-home to nas-backup is not supported",
+    }
+    for source, expected in samples.items():
+        assert LocaleHelper.translate_text(source, locale="en-US") == expected
+        assert LocaleHelper.translate_text(source, locale="zh-TW") != source
+        assert LocaleHelper.translate_text(source, locale="zh-CN") == source

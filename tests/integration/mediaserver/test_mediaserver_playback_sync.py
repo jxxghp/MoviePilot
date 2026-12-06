@@ -412,6 +412,144 @@ def test_upstream_stream_strips_extra_headers_on_cross_origin_redirect(monkeypat
     assert captured_calls[1][1]["Range"] == "bytes=0-10"
 
 
+def test_upstream_stream_preserves_user_agent_across_cross_origin_redirect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    验证跨源 302 重定向时保留 User-Agent 以匹配网盘直链签链校验，同时剥离全部敏感凭据头。
+    """
+    captured_calls: list[tuple[str, dict[str, str]]] = []
+    redirect_res = Mock(status_code=302, headers={"Location": "https://cdn.115.example/video.mkv?sign=abc"})
+    final_res = Mock(status_code=206, headers={"Content-Type": "video/x-matroska"})
+
+    class _FakeRequest:
+        """
+        捕获每跳上游流请求头。
+        """
+
+        def get_stream(self, url: str, headers: dict[str, str], **_kwargs: Any) -> Any:
+            """
+            记录请求地址与请求头并返回模拟流响应。
+            """
+            captured_calls.append((url, dict(headers)))
+            return nullcontext(redirect_res if len(captured_calls) == 1 else final_res)
+
+        def close(self) -> None:
+            """
+            释放模拟连接。
+            """
+
+    monkeypatch.setattr(mediastream, "RequestUtils", lambda **_kwargs: _FakeRequest())
+    monkeypatch.setattr(mediastream, "_validate_stream_url", lambda url, **_kwargs: url)
+
+    res, stream_cm, client = mediastream._open_upstream_stream(
+        "http://gateway.local:8098/emby/Videos/1/stream?static=true",
+        "bytes=0-1023",
+        {"gateway.local", "cdn.115.example"},
+        extra_headers={
+            "X-Emby-Token": "secret-tok",
+            "Authorization": "Bearer secret-jwt",
+            "Cookie": "sid=secret",
+            "User-Agent": "ExoPlayerLib/2.19.1 (Linux; Android 14)",
+        },
+    )
+    assert res.status_code == 206
+    stream_cm.__exit__(None, None, None)
+    client.close()
+
+    assert len(captured_calls) == 2
+    assert captured_calls[0][1]["User-Agent"] == "ExoPlayerLib/2.19.1 (Linux; Android 14)"
+    assert captured_calls[0][1]["X-Emby-Token"] == "secret-tok"
+    assert captured_calls[1][1]["User-Agent"] == "ExoPlayerLib/2.19.1 (Linux; Android 14)"
+    assert "X-Emby-Token" not in captured_calls[1][1]
+    assert "Authorization" not in captured_calls[1][1]
+    assert "Cookie" not in captured_calls[1][1]
+
+
+def test_stream_item_content_forwards_client_user_agent_through_302_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    验证代理流端点将播放器真实 User-Agent 透传给 302 网关及重定向后的 CDN，且保留既有存储 UA 优先级。
+    """
+    assert mediastream._merge_stream_user_agent(None, "Player/1.0\r\nInjected: bad") == {
+        "User-Agent": "Player/1.0Injected: bad"
+    }
+    assert mediastream._merge_stream_user_agent({"user-agent": "StorageUA/1.0"}, "Player/1.0") == {
+        "user-agent": "StorageUA/1.0"
+    }
+
+    captured_calls: list[tuple[str, dict[str, str]]] = []
+    redirect_res = Mock(status_code=302, headers={"Location": "https://cdn.115.example/file.mkv"})
+    final_res = Mock(
+        status_code=206,
+        headers={
+            "Content-Type": "video/x-matroska",
+            "Content-Range": "bytes 0-3/10",
+            "Content-Length": "4",
+            "Accept-Ranges": "bytes",
+        },
+        iter_content=lambda chunk_size=0: iter([b"DATA"]),
+    )
+
+    class _FakeRequest:
+        """
+        记录代理端点触发的多跳上游请求头。
+        """
+
+        def get_stream(self, url: str, headers: dict[str, str], **_kwargs: Any) -> Any:
+            """
+            首跳返回 302 重定向，次跳返回 206 媒体切片。
+            """
+            captured_calls.append((url, dict(headers)))
+            return nullcontext(redirect_res if len(captured_calls) == 1 else final_res)
+
+        def close(self) -> None:
+            """
+            释放模拟连接。
+            """
+
+    monkeypatch.setattr(
+        mediaserver_endpoint,
+        "_resolve_stream_item",
+        lambda itemid, user_id, server=None: (
+            "Emby",
+            MediaServerItem(item_id="101", title="测试影片", item_type="Movie"),
+            None,
+        ),
+    )
+    monkeypatch.setattr(
+        mediaserver_endpoint,
+        "_playback_source",
+        lambda *_args, **_kwargs: (
+            "server",
+            "http://redia.local:8098/emby/Videos/101/stream?static=true&api_key=k",
+            {"redia.local", "cdn.115.example"},
+        ),
+    )
+    monkeypatch.setattr(mediastream, "RequestUtils", lambda **_kwargs: _FakeRequest())
+    monkeypatch.setattr(mediastream, "_validate_stream_url", lambda url, **_kwargs: url)
+
+    app = FastAPI()
+    app.include_router(mediaserver_endpoint.router, prefix="/api/v1/mediaserver")
+    app.dependency_overrides[mediaserver_endpoint.verify_resource_token] = lambda: TokenPayload(
+        sub=1, username="alice"
+    )
+
+    with TestClient(app) as client:
+        resp = client.get(
+            "/api/v1/mediaserver/stream",
+            params={"itemid": "101", "server": "Emby"},
+            headers={"Range": "bytes=0-3", "User-Agent": "MoviePilot-Android/2.1.0 ExoPlayer"},
+        )
+        assert resp.status_code == 206
+        assert resp.content == b"DATA"
+
+    assert len(captured_calls) == 2
+    assert captured_calls[0][1]["User-Agent"] == "MoviePilot-Android/2.1.0 ExoPlayer"
+    assert captured_calls[1][1]["User-Agent"] == "MoviePilot-Android/2.1.0 ExoPlayer"
+
+
 def test_session_registry_ordering_idempotency_and_throttle() -> None:
     """
     验证播放会话注册表具备乱序丢弃、终态停止幂等和 UserData 30 秒节流能力。

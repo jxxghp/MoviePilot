@@ -8,6 +8,7 @@ from typing import Optional
 
 from pydantic import Field
 
+from app.application.history.retry import resolve_history
 from app.chain.storage import StorageChain
 from app.chain.transfer.facade import TransferChain
 from app.runtime.log import logger
@@ -15,6 +16,7 @@ from app.runtime.stop import runtime_stop_state
 from app.schemas.file import FileItem
 from app.schemas.workflow import ActionContext, ActionParams
 from app.workflow.actions import BaseAction
+from app.workflow.storage import file_cache_keys, get_action_storage_snapshot, storage_action_invocation
 
 
 class TransferFileParams(ActionParams):
@@ -58,6 +60,7 @@ class TransferFileAction(BaseAction):
         """
         return not self._has_error
 
+    @storage_action_invocation
     def execute(self, workflow_id: int, params: dict[str, object], context: ActionContext) -> ActionContext:
         """
         从 downloads / fileitems 中整理文件，记录到fileitems
@@ -72,6 +75,7 @@ class TransferFileAction(BaseAction):
             return True
 
         action_params = TransferFileParams.model_validate(params)
+        storage_snapshot = get_action_storage_snapshot()
         # 失败次数
         _failed_count = 0
         storagechain = StorageChain()
@@ -101,7 +105,9 @@ class TransferFileAction(BaseAction):
                 if not fileitem.path:
                     logger.warn("工作流文件缺少可查询的源路径，跳过")
                     continue
-                transferd = transferhis.get_by_src(fileitem.path, storage=fileitem.storage)
+                transferd = resolve_history(fileitem.path, storage=fileitem.storage,
+                                            transfer_history_oper=transferhis,
+                                            storage_aliases=storage_snapshot.get_aliases(fileitem.storage or "local"))
                 if transferd:
                     # 已经整理过的文件不再整理
                     continue
@@ -124,11 +130,13 @@ class TransferFileAction(BaseAction):
                     logger.warn("工作流文件缺少可查询的源路径，跳过")
                     continue
                 # 检查缓存
-                cache_key = f"{fileitem.path}"
-                if self.check_cache(workflow_id, cache_key):
+                cache_keys = file_cache_keys(fileitem)
+                if any(self.check_cache(workflow_id, key) for key in cache_keys):
                     logger.info(f"{fileitem.path} 已整理过，跳过")
                     continue
-                transferd = transferhis.get_by_src(fileitem.path, storage=fileitem.storage)
+                transferd = resolve_history(fileitem.path, storage=fileitem.storage,
+                                            transfer_history_oper=transferhis,
+                                            storage_aliases=storage_snapshot.get_aliases(fileitem.storage or "local"))
                 if transferd:
                     # 已经整理过的文件不再整理
                     continue
@@ -144,7 +152,7 @@ class TransferFileAction(BaseAction):
                 source_files.remove(fileitem)
                 self._fileitems.append(fileitem)
                 # 记录已整理的文件
-                self.save_cache(workflow_id, cache_key)
+                self.save_cache(workflow_id, cache_keys[0])
 
         return self._complete_transfer(context, _failed_count)
 

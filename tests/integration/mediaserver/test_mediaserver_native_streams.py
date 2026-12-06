@@ -3,6 +3,7 @@
 """
 
 from contextlib import nullcontext
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -15,11 +16,16 @@ from plexapi.video import Movie
 
 from app.adapters import mediastream
 from app.api.endpoints import mediaserver
+from app.application.storage import StorageHelper
+from app.chain.storage import StorageChain
 from app.modules.emby.emby import Emby
 from app.modules.jellyfin.jellyfin import Jellyfin
 from app.modules.navidrome import NavidromeModule
 from app.modules.plex.plex import Plex
+from app.runtime.extensions.module.dispatcher import ModuleInvocationDispatcher
+from app.schemas.file import FileItem
 from app.schemas.mediaserver import MediaServerItem
+from app.schemas.system import StorageConf
 from app.schemas.token import TokenPayload
 
 
@@ -46,6 +52,198 @@ def playback_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=17)
     with TestClient(app) as client:
         yield client, chain, path
+
+
+@pytest.fixture
+def storage_streams(monkeypatch, playback_client):
+    """
+    通过真实存储链、插件能力调度、票据加密和 HTTP 路由连接两个离线账号。
+    """
+    accounts = [StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")]
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: list(accounts)))
+    monkeypatch.setattr(mediastream, "get_runtime_setting", lambda _key: "synthetic-storage-ticket-secret")
+    calls, rotate = [], []
+    contents = {"nas-home": b"home-movie-bytes", "nas-backup": b"back-movie-bytes"}
+
+    class Streams:
+        """
+        明确声明实例能力的内存插件，记录实际账号并可在直链失败后触发改序。
+        """
+
+        supports_storage_instances = True
+
+        @staticmethod
+        def get_name():
+            """
+            返回本用例的离线提供方名称。
+            """
+            return "storage-stream-fixture"
+
+        @staticmethod
+        def get_priority():
+            """
+            保持单个离线提供方的稳定调度顺序。
+            """
+            return 1
+
+        def supports_file_stream(self, storage):
+            """
+            声明两个受测账号的流式能力，不访问外部文件。
+            """
+            return storage in contents
+
+        def get_file_stream_url(self, fileitem):
+            """
+            模拟没有 HTTP 直链，并可在回退前改变配置顺序。
+            """
+            calls.append(("url", fileitem.storage, StorageHelper().get_storage_id("smb")))
+            if rotate:
+                rotate.clear()
+                accounts.reverse()
+            return None
+
+        def open_file_stream(self, fileitem):
+            """
+            按精确账号返回可寻址内存句柄，两账号同路径的内容不同。
+            """
+            calls.append(("open", fileitem.storage, StorageHelper().get_storage_id("smb")))
+            value = contents[fileitem.storage]
+            return BytesIO(value), len(value)
+
+    provider = Streams()
+    errors = Mock()
+    chain = object.__new__(StorageChain)
+    chain._module_dispatcher = ModuleInvocationDispatcher(
+        module_catalog=SimpleNamespace(get_running_modules=lambda _method: []),
+        plugin_catalog=SimpleNamespace(get_plugin_modules=lambda: {("streams", "离线流插件"): {
+            method: getattr(provider, method) for method in ("supports_file_stream", "get_file_stream_url", "open_file_stream")
+        }}), plugin_error_handler=errors,
+        system_error_handler=errors, rate_limit_handler=errors,
+    )
+    monkeypatch.setattr(mediaserver, "StorageChain", lambda: chain)
+    client = playback_client[0]
+    client.app.dependency_overrides[mediaserver.get_current_active_manage_user] = lambda: SimpleNamespace(id=17, is_superuser=True)
+    return client, accounts, calls, rotate, errors
+
+
+@pytest.mark.parametrize("invalidated", ["deleted", "retyped"])
+def test_encrypted_instance_tickets_survive_reorder_and_invalidated_account_never_falls_back(storage_streams, invalidated):
+    """
+    两个同路径文件的真实加密票据固定账号，改序不换内容，删除后不回落兄弟账号。
+    """
+    client, accounts, calls, _rotate, errors = storage_streams
+    tickets = []
+    for storage in ("smb", "nas-backup"):
+        response = client.post("/api/v1/mediaserver/stream-ticket", json={
+            "file": {"storage": storage, "path": "/share/movie.mp4", "type": "file"}, "media_type": "video",
+        })
+        assert response.status_code == 200
+        tickets.append(response.json()["data"]["item_id"])
+    assert [mediastream._resolve_storage_file_stream_ticket(ticket, 17)[0].storage for ticket in tickets] == ["nas-home", "nas-backup"]
+    accounts.reverse()
+    for ticket, content in zip(tickets, (b"home", b"back")):
+        response = client.get("/api/v1/mediaserver/stream", params={"itemid": ticket}, headers={"Range": "bytes=0-3"})
+        assert response.status_code == 206 and response.content == content
+    assert [call[1] for call in calls] == ["nas-home", "nas-home", "nas-backup", "nas-backup"]
+    accounts[:] = [account for account in accounts if account.id != "nas-home"]
+    if invalidated == "retyped":
+        accounts.append(StorageConf(id="nas-home", type="alipan"))
+    calls.clear()
+    response = client.get("/api/v1/mediaserver/stream", params={"itemid": tickets[0]})
+    assert response.status_code == 404 and calls == []
+    response = client.head("/api/v1/mediaserver/stream", params={"itemid": tickets[1]})
+    assert response.status_code == 200 and response.headers["content-length"] == "16"
+    errors.assert_not_called()
+
+
+def test_ticket_identity_remains_bound_between_resolution_and_storage_dispatch(storage_streams, monkeypatch):
+    """
+    加密账号校验后再删除账号，实际流调用仍依据已核验快照拒绝副作用。
+    """
+    client, accounts, calls, _rotate, errors = storage_streams
+    response = client.post("/api/v1/mediaserver/stream-ticket", json={
+        "file": {"storage": "nas-home", "path": "/share/movie.mp4", "type": "file"}, "media_type": "video",
+    })
+    ticket = response.json()["data"]["item_id"]
+    playback_source = mediaserver._playback_source
+
+    def invalidate(*args, **kwargs):
+        """
+        在票据解码完成后、流提供方开始之前移除原账号。
+        """
+        accounts[:] = [account for account in accounts if account.id != "nas-home"]
+        return playback_source(*args, **kwargs)
+
+    monkeypatch.setattr(mediaserver, "_playback_source", invalidate)
+    response = client.get("/api/v1/mediaserver/stream", params={"itemid": ticket})
+    assert response.status_code == 501 and calls == []
+    errors.assert_not_called()
+
+
+def test_legacy_type_ticket_keeps_entry_account_between_url_and_handle_fallback(storage_streams):
+    """
+    旧票据按入口首项读取，直链失败期间改序也不改变后续句柄账号和插件类型索引。
+    """
+    client, accounts, calls, rotate, errors = storage_streams
+    ticket = mediastream._create_storage_file_stream_ticket(FileItem(storage="smb", path="/share/movie.mp4"), 17)
+    rotate.append(True)
+    response = client.get("/api/v1/mediaserver/stream", params={"itemid": ticket}, headers={"Range": "bytes=0-3"})
+    assert response.status_code == 206 and response.content == b"home"
+    assert calls == [("url", "nas-home", "nas-home"), ("open", "nas-home", "nas-home")]
+    assert accounts[0].id == "nas-backup" and StorageHelper().get_storage_id("smb") == "nas-backup"
+    errors.assert_not_called()
+
+
+@pytest.mark.parametrize("storage", ["nas-home", "nas-backup"])
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+@pytest.mark.parametrize("storage_headers,expected_agent", [
+    ({}, "MoviePilot-Storage-Test/1.0"),
+    ({"user-agent": "Storage-Signed-UA/1.0"}, "Storage-Signed-UA/1.0"),
+])
+def test_storage_ticket_stream_preserves_account_and_user_agent(
+    monkeypatch, storage_streams, storage, method, storage_headers, expected_agent,
+):
+    """
+    两账号的真实票据流均透传播放器 UA，并优先保留提供方签链 UA。
+
+    :param monkeypatch: 自动恢复离线网络与直链替身
+    :param storage_streams: 真实路由、存储链和隔离账号
+    :param storage: 本次票据绑定的精确账号
+    :param method: 普通读取或只读探测
+    :param storage_headers: 提供方要求的直链请求头
+    :param expected_agent: 上游实际应收到的 UA
+    """
+    client, _accounts, calls, _rotate, errors = storage_streams
+    bound_accounts = []
+
+    def direct_url(fileitem):
+        """
+        记录流请求经过冻结身份绑定后的账号，仅替换外部直链获取。
+
+        :param fileitem: 真实票据和账号作用域解析后的文件
+        :return: 离线直链及签链头
+        """
+        bound_accounts.append(fileitem.storage)
+        return f"http://media.test/{fileitem.storage}/movie.mp4", storage_headers
+
+    monkeypatch.setattr(mediaserver.StorageChain(), "get_file_stream_url", direct_url)
+    request = upstream_response(monkeypatch, 206)
+    monkeypatch.setattr(mediastream, "_validate_stream_url", lambda url, **_kwargs: url)
+    ticket_response = client.post("/api/v1/mediaserver/stream-ticket", json={
+        "file": {"storage": storage, "path": "/share/movie.mp4", "type": "file"}, "media_type": "video",
+    })
+    assert ticket_response.status_code == 200
+    ticket = ticket_response.json()["data"]["item_id"]
+    response = client.request(method, "/api/v1/mediaserver/stream", params={"itemid": ticket}, headers={
+        "Range": "bytes=2-5", "User-Agent": "MoviePilot-Storage-Test/1.0",
+    })
+    assert response.status_code == 206
+    assert response.content == (b"mote" if method == "GET" else b"")
+    assert bound_accounts == [storage] and calls == []
+    headers = {key.lower(): value for key, value in request.get_stream.call_args.kwargs["headers"].items()}
+    assert headers["user-agent"] == expected_agent
+    assert headers["range"] == "bytes=2-5"
+    errors.assert_not_called()
 
 
 def upstream_response(monkeypatch: pytest.MonkeyPatch, status_code: int, content_type: str = "video/mp4") -> Mock:
@@ -279,6 +477,9 @@ def test_emby_strm_item_exposes_direct_strm_url_without_server_key(
     }
 
     def fake_get_res(url: str, _params: dict[str, object]) -> Mock:
+        """
+        按端点返回条目详情或播放信息，保持本例的 HTTP 交互完全离线。
+        """
         resp = Mock(status_code=200)
         resp.json.return_value = playback_payload if url.endswith("/PlaybackInfo") else item_payload
         return resp

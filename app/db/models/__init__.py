@@ -18,6 +18,7 @@ _MODEL_EXPORTS = {
     "DownloadHistory": ("app.db.models.downloadhistory", "DownloadHistory"),
     "DownloadPending": ("app.db.models.downloadpending", "DownloadPending"),
     "MediaServerItem": ("app.db.models.mediaserver", "MediaServerItem"),
+    "McpApiKey": ("app.db.models.mcpkey", "McpApiKey"),
     "Message": ("app.db.models.message", "Message"),
     "MusicArtistAlias": ("app.db.models.musicartistalias", "MusicArtistAlias"),
     "OutboxMessage": ("app.db.models.outbox", "OutboxMessage"),

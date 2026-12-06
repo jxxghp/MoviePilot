@@ -101,6 +101,6 @@ class ManageRequest(BaseModel):
     动作与参数的具体语义由目标模块自行解释
     """
 
-    target: str = Field(description="管理目标标识，如渠道名或存储类型")
+    target: str = Field(description="管理目标标识，如渠道名、存储实例 ID 或兼容旧类型别名")
     action: str = Field(description="管理动作标识")
     params: Dict[str, Any] = Field(default_factory=dict, description="表单与动作参数，透传给目标模块")

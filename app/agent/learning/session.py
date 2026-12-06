@@ -167,10 +167,10 @@ class LearningSession:
         """
         仅识别宿主传入的最新用户原文；模型工具无法自行审批提案或接管技能。
         """
-        match = re.fullmatch(r'/memory\s+(pending|approve|discard)(?:\s+([a-f0-9]{32}))?\s*', text)
+        match = re.fullmatch(r'/memory\s+(pending|approve|discard)(?:\s+(all|[a-f0-9]{32}(?:\s+[a-f0-9]{32})*))?\s*', text)
         skill = re.fullmatch(r'/skills\s+(adopt|pin|unpin|restore)\s+([a-z0-9][a-z0-9_-]{0,63})\s*', text)
         if not match and not skill:
-            return ('学习命令：/memory pending、/memory approve ID、/memory discard ID；/skills adopt NAME、/skills pin NAME、/skills unpin NAME、/skills restore NAME。'
+            return ('学习命令：/memory pending、/memory approve ID、/memory discard ID [ID ...]、/memory discard all；/skills adopt NAME、/skills pin NAME、/skills unpin NAME、/skills restore NAME。'
                     if is_agent_learning_command(text) else None)
         try:
             if skill:
@@ -178,9 +178,19 @@ class LearningSession:
             else:
                 assert match is not None
                 if match[1] == 'pending':
+                    if match[2] == 'all' or match[2] and len(match[2].split()) > 1:
+                        raise ValueError('pending 命令只接受一个提案 ID')
                     result = await run_agent_blocking('default', self.tools.memory.pending, match[2])
+                elif match[1] == 'discard':
+                    if match[2] == 'all':
+                        result = await run_agent_blocking('default', self.tools.memory.discard_many)
+                    else:
+                        identifiers = match[2].split() if match[2] else []
+                        result = await run_agent_blocking('default', self.tools.memory.discard_many, identifiers)
                 else:
-                    result = await run_agent_blocking('default', self.tools.memory.resolve, match[2] or '', approve=match[1] == 'approve')
+                    if not match[2] or match[2] == 'all' or len(match[2].split()) != 1:
+                        raise ValueError('approve 命令只接受一个提案 ID')
+                    result = await run_agent_blocking('default', self.tools.memory.resolve, match[2], approve=True)
         except (OSError, ValueError) as error:
             result = dict(success=False, error=str(error))
         return json.dumps(result, ensure_ascii=False, indent=2)

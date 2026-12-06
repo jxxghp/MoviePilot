@@ -84,6 +84,7 @@ from app.application.plugin.runtime import (
     get_plugin_manager,
 )
 from app.application.plugin.source import CandidateInventory
+from app.application.plugin.storage import storage_event_scope
 from app.application.plugin.transaction import (
     PluginPersistenceService,
     get_plugin_persistence,
@@ -499,6 +500,7 @@ def build_plugin_runtime_graph(host: PluginRuntimeHost) -> PluginRuntime:
             set_default_target=_set_plugin_default_target,
             clear_default_target=_clear_plugin_default_target,
             runtime_declaration=_read_plugin_runtime_declaration,
+            event_scope=storage_event_scope,
         ),
         tool_build_max_attempts=PluginManager.AGENT_TOOLS_BUILD_MAX_ATTEMPTS,
     )
