@@ -131,3 +131,21 @@ def test_activity_api_normalizes_explicit_utc_boundaries_and_advertises_capabili
     assert earliest <= datetime.fromisoformat(legacy_query["since"]) <= latest
     assert legacy_query["until"] is None
     assert legacy_query["kind"] == "search" and legacy_query["before"] == "older" and legacy_query["limit"] == 10
+
+
+def test_activity_date_filter_keeps_immutable_owner_identity():
+    """
+    日期筛选和稳定归属一起传入仓储，不能因新增时间参数退回用户名授权。
+    """
+    client, app, _event, calls = _client()
+    app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(
+        name="owner", is_superuser=False, notification_identity="immutable-owner",
+    )
+    response = client.get(
+        "/subscribe/1/activity?since=2026-10-12T00:00:00Z&until=2026-10-13T00:00:00Z"
+    )
+    assert response.status_code == 200
+    query = calls[-1][3]
+    assert query["owner_identity"] == "immutable-owner"
+    assert query["since"] == "2026-10-12T00:00:00.000+00:00"
+    assert query["until"] == "2026-10-13T00:00:00.000+00:00"

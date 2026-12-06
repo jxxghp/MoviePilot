@@ -1105,6 +1105,70 @@
           "target_name": "resolve_media_identity"
         }
       },
+      "app.modules.discord.discord": {
+        "async_forward_message_to_host": {
+          "replacement": "app.sdk._legacy.ingress.async_forward_message_to_host",
+          "target_module": "app.application.messaging.ingress",
+          "target_name": "async_forward_message_to_host"
+        }
+      },
+      "app.modules.feishu.feishu": {
+        "submit_message_to_host": {
+          "replacement": "app.sdk._legacy.ingress.submit_message_to_host",
+          "target_module": "app.application.messaging.ingress",
+          "target_name": "submit_message_to_host"
+        }
+      },
+      "app.modules.qqbot.qqbot": {
+        "NotificationChannel": {
+          "replacement": "app.sdk.channel.NotificationChannel",
+          "target_module": "app.schemas.types",
+          "target_name": "NotificationChannel"
+        },
+        "submit_message_to_host": {
+          "replacement": "app.sdk._legacy.ingress.submit_message_to_host",
+          "target_module": "app.application.messaging.ingress",
+          "target_name": "submit_message_to_host"
+        }
+      },
+      "app.modules.slack.slack": {
+        "forward_message_to_host": {
+          "replacement": "app.sdk._legacy.ingress.forward_message_to_host",
+          "target_module": "app.application.messaging.ingress",
+          "target_name": "forward_message_to_host"
+        }
+      },
+      "app.modules.telegram.telegram": {
+        "NotificationChannel": {
+          "replacement": "app.sdk.channel.NotificationChannel",
+          "target_module": "app.schemas.types",
+          "target_name": "NotificationChannel"
+        },
+        "forward_message_to_host": {
+          "replacement": "app.sdk._legacy.ingress.forward_message_to_host",
+          "target_module": "app.application.messaging.ingress",
+          "target_name": "forward_message_to_host"
+        }
+      },
+      "app.modules.wechat.wechatbot": {
+        "submit_message_to_host": {
+          "replacement": "app.sdk._legacy.ingress.submit_message_to_host",
+          "target_module": "app.application.messaging.ingress",
+          "target_name": "submit_message_to_host"
+        }
+      },
+      "app.modules.wechatclawbot.wechatclawbot": {
+        "NotificationChannel": {
+          "replacement": "app.sdk.channel.NotificationChannel",
+          "target_module": "app.schemas.types",
+          "target_name": "NotificationChannel"
+        },
+        "forward_message_to_host": {
+          "replacement": "app.sdk._legacy.ingress.forward_message_to_host",
+          "target_module": "app.application.messaging.ingress",
+          "target_name": "forward_message_to_host"
+        }
+      },
       "app.plugins": {
         "PluginChian": {
           "replacement": "app.sdk.plugin.PluginChain",
@@ -1946,7 +2010,7 @@
           "043b1451d0995070b782b4c0e78186cbb1c019c9cfd23500cd9c84c0d1992218"
         ],
         "producer_fingerprints": [
-          "268702e19e01537b7e5c13981506cd3d75696d5da749ca0bd4c32eea1d7905a8",
+          "0f6fde13b1b74677cb30a3826e84e7cfe841f05248068e75cdc85a3aeafc49c8",
           "42f78d867c3555fe7ce92874c84226a6cd420535cb8addaf7d9f6c97d8b58a1d"
         ]
       },
@@ -2257,10 +2321,10 @@
         "events": [
           "EventType.NoticeMessage"
         ],
-        "fingerprint": "268702e19e01537b7e5c13981506cd3d75696d5da749ca0bd4c32eea1d7905a8",
+        "fingerprint": "0f6fde13b1b74677cb30a3826e84e7cfe841f05248068e75cdc85a3aeafc49c8",
         "invalid": false,
         "method": "send_event",
-        "qualname": "NotificationMixin._dispatch_notification_steps",
+        "qualname": "NotificationMixin._deliver_notification_step",
         "receiver_kind": "injected_event_manager"
       },
       {
@@ -9131,10 +9195,16 @@
     }
   },
   "run_module": {
-    "call_count": 296,
-    "dynamic_call_count": 0,
-    "dynamic_calls": [],
-    "method_count": 240,
+    "call_count": 270,
+    "dynamic_call_count": 1,
+    "dynamic_calls": [
+      {
+        "caller": "app.chain.message",
+        "count": 1,
+        "mode": "sync"
+      }
+    ],
+    "method_count": 227,
     "methods": {
       "anilist_credits": [
         {
@@ -9914,101 +9984,10 @@
           "mode": "sync"
         }
       ],
-      "download_discord_file_bytes": [
-        {
-          "caller": "app.chain.message",
-          "count": 2,
-          "mode": "sync"
-        }
-      ],
-      "download_feishu_file_bytes": [
-        {
-          "caller": "app.chain.message",
-          "count": 2,
-          "mode": "sync"
-        }
-      ],
-      "download_feishu_image_to_data_url": [
-        {
-          "caller": "app.chain.message",
-          "count": 1,
-          "mode": "sync"
-        }
-      ],
       "download_file": [
         {
           "caller": "app.chain.storage",
           "count": 1,
-          "mode": "sync"
-        }
-      ],
-      "download_qq_file_bytes": [
-        {
-          "caller": "app.chain.message",
-          "count": 2,
-          "mode": "sync"
-        }
-      ],
-      "download_slack_file_bytes": [
-        {
-          "caller": "app.chain.message",
-          "count": 2,
-          "mode": "sync"
-        }
-      ],
-      "download_slack_file_to_data_url": [
-        {
-          "caller": "app.chain.message",
-          "count": 2,
-          "mode": "sync"
-        }
-      ],
-      "download_synologychat_file_bytes": [
-        {
-          "caller": "app.chain.message",
-          "count": 2,
-          "mode": "sync"
-        }
-      ],
-      "download_telegram_file_bytes": [
-        {
-          "caller": "app.chain.message",
-          "count": 4,
-          "mode": "sync"
-        }
-      ],
-      "download_telegram_file_to_base64": [
-        {
-          "caller": "app.chain.message",
-          "count": 1,
-          "mode": "sync"
-        }
-      ],
-      "download_vocechat_file_bytes": [
-        {
-          "caller": "app.chain.message",
-          "count": 2,
-          "mode": "sync"
-        }
-      ],
-      "download_vocechat_image_to_data_url": [
-        {
-          "caller": "app.chain.message",
-          "count": 1,
-          "mode": "sync"
-        }
-      ],
-      "download_wechat_image_to_data_url": [
-        {
-          "caller": "app.chain.message",
-          "count": 3,
-          "mode": "sync"
-        }
-      ],
-      "download_wechat_media_bytes": [
-        {
-          "caller": "app.chain.message",
-          "count": 5,
           "mode": "sync"
         }
       ],
@@ -10355,6 +10334,11 @@
         {
           "caller": "app.chain.base",
           "count": 1,
+          "mode": "sync"
+        },
+        {
+          "caller": "app.chain.message",
+          "count": 3,
           "mode": "sync"
         }
       ],
@@ -11154,6 +11138,73 @@
         "kind": "import",
         "name": "ChainBase",
         "target": "app.chain.base.ChainBase"
+      }
+    ],
+    "app.sdk.channel": [
+      {
+        "kind": "import",
+        "name": "CHANNEL_EXTENSION_API_VERSION",
+        "target": "app.schemas.channel.CHANNEL_EXTENSION_API_VERSION"
+      },
+      {
+        "kind": "import",
+        "name": "ChannelActor",
+        "target": "app.domain.authorization.ChannelActor"
+      },
+      {
+        "kind": "import",
+        "name": "ChannelConnection",
+        "target": "app.schemas.channel.ChannelConnection"
+      },
+      {
+        "kind": "import",
+        "name": "ChannelConnectionInfo",
+        "target": "app.schemas.channel.ChannelConnectionInfo"
+      },
+      {
+        "kind": "import",
+        "name": "ChannelPlatform",
+        "target": "app.application.messaging.channel.platform.ChannelPlatform"
+      },
+      {
+        "kind": "import",
+        "name": "ChannelPlatformCapabilities",
+        "target": "app.schemas.channel.ChannelPlatformCapabilities"
+      },
+      {
+        "kind": "import",
+        "name": "IncomingMessage",
+        "target": "app.schemas.message.IncomingMessage"
+      },
+      {
+        "kind": "import",
+        "name": "InteractionPolicy",
+        "target": "app.schemas.channel.InteractionPolicy"
+      },
+      {
+        "kind": "import",
+        "name": "Message",
+        "target": "app.schemas.message.Message"
+      },
+      {
+        "kind": "import",
+        "name": "MessageAttachmentRead",
+        "target": "app.schemas.message.MessageAttachmentRead"
+      },
+      {
+        "kind": "import",
+        "name": "NotificationChannel",
+        "target": "app.schemas.types.NotificationChannel"
+      },
+      {
+        "kind": "import",
+        "name": "NotificationRoute",
+        "target": "app.schemas.channel.NotificationRoute"
+      },
+      {
+        "kind": "import",
+        "name": "NotificationRule",
+        "target": "app.schemas.channel.NotificationRule"
       }
     ],
     "app.sdk.classification": [

@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, text
 
-from app.adapters.external.server import MoviePilotServerHelper, RelayFieldRejectedError
+from app.adapters.external.server import MoviePilotServerHelper, PushRelayError, RelayFieldRejectedError
 from app.api.dependencies.auth import get_current_active_user
 from app.api.endpoints import notification
 from app.modules.apppush import AppPushModule
@@ -146,6 +146,41 @@ def test_apppush_forwards_only_resolvable_source_icons(monkeypatch, icon, expect
     assert payload["image"] == "https://images.test/poster.jpg"
     assert payload.get("icon") == expected
     assert ("icon" in payload) == (expected is not None)
+
+
+@pytest.mark.parametrize(("responses", "expected", "attempts"), [
+    ([RelayFieldRejectedError("字段拒绝"), {"total": 1, "accepted": 1}], ("confirmed", None), 2),
+    ([RelayFieldRejectedError("字段拒绝"), RelayFieldRejectedError("仍然拒绝")],
+     ("permanent_failure", "relay_rejected"), 2),
+    ([PushRelayError("限流", 429, 7)], ("retryable_failure", "rate_limited", None, 7), 1),
+    ([ValueError("结果未知")], ("unknown", "relay_unconfirmed"), 1),
+])
+def test_apppush_icon_fallback_preserves_tracked_delivery_status(monkeypatch, responses, expected, attempts):
+    """
+    来源图标兼容重试保留最终投递状态，限流及未知结果不因可选字段而重复发送。
+    """
+    module = AppPushModule.__new__(AppPushModule)
+    conf = NotificationConf(name="App", type="apppush", enabled=True)
+    payload = {"owner": "a" * 32, "title": "测试", "body": "正文", "route": "/", "icon": "https://icons.test/a.png"}
+    calls = []
+    outcomes = iter(responses)
+
+    def request(_conf, _method, _path, body):
+        """
+        记录真实请求体并依序模拟服务端明确拒绝、确认或未知结果。
+        """
+        calls.append(dict(body))
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(module, "_request", request)
+    assert module._submit_tracked(conf, payload) == expected
+    assert len(calls) == attempts
+    assert "icon" in payload and "icon" in calls[0]
+    if attempts == 2:
+        assert calls[1] == {key: value for key, value in payload.items() if key != "icon"}
 
 
 def test_apppush_resends_without_icon_when_relay_rejects_the_field(monkeypatch):
