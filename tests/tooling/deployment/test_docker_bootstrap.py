@@ -9,6 +9,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -217,6 +218,319 @@ runtime-free-threaded = ["free-threaded"]
     assert "--no-default-groups --group runtime-standard" in uv_log.read_text(
         encoding="utf-8"
     )
+
+
+def test_update_sync_normalizes_venv_permissions_after_install(
+    tmp_path: Path,
+) -> None:
+    """
+    root 同步写进 venv 的 0700/0600 文件必须归一为后端可读权限。
+
+    复现 #7756：uv 保留 wheel 成员权限位，root 运行的同步留下
+    root:0700 的 ``brotli.py``，降权后端 import 即 PermissionError。
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "moviepilot"\nversion = "0"\n',
+        encoding="utf-8",
+    )
+    (project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    venv = tmp_path / "venv"
+    site_packages = venv / "lib" / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    (venv / "bin" / "python3").parent.mkdir(exist_ok=True)
+    (venv / "bin" / "python3").write_text("#!/bin/bash\n", encoding="utf-8")
+    # 同步前已存在的文件保持原权限，不被归一改动。
+    kept = site_packages / "kept.py"
+    kept.write_text("kept\n", encoding="utf-8")
+    kept.chmod(0o644)
+    # venv 根目录本身也要归一，否则降权后端连目录都进不去。
+    venv.chmod(0o700)
+    # 归一范围只覆盖 venv，不触碰 venv 之外的文件。
+    outside = tmp_path / "outside.py"
+    outside.write_text("outside\n", encoding="utf-8")
+    outside.chmod(0o600)
+    uv_bin = tmp_path / "uv"
+    uv_log = tmp_path / "uv-umask.log"
+    uv_bin.write_text(
+        "#!/bin/bash\n"
+        "umask > \"${UV_UMASK_LOG}\"\n"
+        "site=\"${UV_PROJECT_ENVIRONMENT}/lib/python3.14/site-packages\"\n"
+        "mkdir -p \"${site}/brotli-pkg\"\n"
+        "printf 'x = 1\\n' > \"${site}/brotli.py\"\n"
+        "chmod 0700 \"${site}/brotli.py\"\n"
+        "printf 'y = 2\\n' > \"${site}/brotli-pkg/__init__.py\"\n"
+        "chmod 0600 \"${site}/brotli-pkg/__init__.py\"\n"
+        "chmod 0700 \"${site}/brotli-pkg\"\n",
+        encoding="utf-8",
+    )
+    uv_bin.chmod(0o755)
+    script = textwrap.dedent(
+        f"""\
+        CONFIG_DIR="$1"
+        VENV_PATH="$2"
+        UV_BIN="$3"
+        UMASK=000
+        source {UPDATER!s}
+        PACKAGE_ENV=()
+        UV_OPTIONS=()
+        sync_project_dependencies_for "$4"
+        """
+    )
+
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            script,
+            "venv-permission-test",
+            str(tmp_path / "config"),
+            str(venv),
+            str(uv_bin),
+            str(project),
+        ],
+        check=True,
+        env={**os.environ, "UV_UMASK_LOG": str(uv_log)},
+    )
+
+    assert uv_log.read_text(encoding="utf-8").strip() == "0000"
+    assert venv.stat().st_mode & 0o777 == 0o755
+    assert (site_packages / "brotli.py").stat().st_mode & 0o777 == 0o755
+    assert (site_packages / "brotli-pkg").stat().st_mode & 0o777 == 0o755
+    assert (site_packages / "brotli-pkg" / "__init__.py").stat().st_mode & 0o777 == 0o644
+    assert kept.stat().st_mode & 0o777 == 0o644
+    assert outside.stat().st_mode & 0o777 == 0o600
+    for path in (
+        site_packages / "brotli.py",
+        site_packages / "brotli-pkg" / "__init__.py",
+    ):
+        assert path.stat().st_mode & 0o004
+
+
+def test_update_sync_rejects_dotdot_venv_path(tmp_path: Path) -> None:
+    """
+    venv 路径含 .. 时不归一权限，避免解析后改动预期外的目录。
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "moviepilot"\nversion = "0"\n',
+        encoding="utf-8",
+    )
+    (project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    venv = tmp_path / "venv"
+    site_packages = venv / "lib" / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    (venv / "bin").mkdir()
+    (venv / "bin" / "python3").write_text("#!/bin/bash\n", encoding="utf-8")
+    uv_bin = tmp_path / "uv"
+    uv_bin.write_text(
+        "#!/bin/bash\n"
+        "site=\"${UV_PROJECT_ENVIRONMENT}/lib/python3.14/site-packages\"\n"
+        "printf 'x = 1\\n' > \"${site}/brotli.py\"\n"
+        "chmod 0700 \"${site}/brotli.py\"\n",
+        encoding="utf-8",
+    )
+    uv_bin.chmod(0o755)
+    script = textwrap.dedent(
+        f"""\
+        CONFIG_DIR="$1"
+        VENV_PATH="$2"
+        UV_BIN="$3"
+        source {UPDATER!s}
+        PACKAGE_ENV=()
+        UV_OPTIONS=()
+        sync_project_dependencies_for "$4"
+        """
+    )
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            script,
+            "venv-permission-dotdot-test",
+            str(tmp_path / "config"),
+            str(tmp_path / "venv" / ".." / "venv"),
+            str(uv_bin),
+            str(project),
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0
+    assert (site_packages / "brotli.py").stat().st_mode & 0o777 == 0o700
+
+
+def test_update_sync_failure_skips_venv_permission_normalization(
+    tmp_path: Path,
+) -> None:
+    """
+    同步失败时不归一权限，残缺的 venv 保持原状等待回滚恢复。
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "moviepilot"\nversion = "0"\n',
+        encoding="utf-8",
+    )
+    (project / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    venv = tmp_path / "venv"
+    site_packages = venv / "lib" / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    uv_bin = tmp_path / "uv"
+    uv_bin.write_text(
+        "#!/bin/bash\n"
+        "site=\"${UV_PROJECT_ENVIRONMENT}/lib/python3.14/site-packages\"\n"
+        "printf 'x = 1\\n' > \"${site}/brotli.py\"\n"
+        "chmod 0700 \"${site}/brotli.py\"\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    uv_bin.chmod(0o755)
+    script = textwrap.dedent(
+        f"""\
+        CONFIG_DIR="$1"
+        VENV_PATH="$2"
+        UV_BIN="$3"
+        source {UPDATER!s}
+        PACKAGE_ENV=()
+        UV_OPTIONS=()
+        sync_project_dependencies_for "$4"
+        """
+    )
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            script,
+            "venv-permission-failure-test",
+            str(tmp_path / "config"),
+            str(venv),
+            str(uv_bin),
+            str(project),
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert (site_packages / "brotli.py").stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("configured_umask", [None, "000", "002", "077"])
+def test_update_worker_preserves_trusted_payload_permissions(
+    tmp_path: Path, configured_umask: Optional[str]
+) -> None:
+    """
+    root 更新器解压的源码必须可供后端读取，且保持控制脚本不可由运行用户改写。
+
+    实际执行 worker 和后端解压方法；安装回调在解压后主动退出，避免操作 supervisor。
+    启动器校验只替换 root 属主和夹具外祖先目录的元数据，载荷权限仍读取真实文件。
+    """
+    source = tmp_path / "source"
+    _write_bundle(source, "source")
+    archive_path = tmp_path / "backend.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        for path in source.iterdir():
+            archive.write(path, f"MoviePilot-probe/docker/{path.name}")
+
+    config = tmp_path / "config"
+    install_manifest = config / "temp" / "moviepilot-update" / "install.json"
+    install_manifest.parent.mkdir(parents=True)
+    install_manifest.write_text("{}\n", encoding="utf-8")
+    destination = tmp_path / "unpacked"
+    python_bin = tmp_path / "venv" / "bin" / "python3"
+    python_bin.parent.mkdir(parents=True)
+    python_bin.write_text(
+        textwrap.dedent(
+            f"""\
+            #!/bin/bash
+            exec {shlex.quote(sys.executable)} - <<'PY'
+            import os
+            from pathlib import Path
+            from app.adapters.system.update import SystemUpdateManager
+
+            destination = Path(os.environ["PAYLOAD_DESTINATION"])
+            destination.mkdir()
+            manager = object.__new__(SystemUpdateManager)
+            manager._extract_backend_archive(
+                Path(os.environ["PAYLOAD_ARCHIVE"]), destination
+            )
+            raise SystemExit(42)
+            PY
+            """
+        ),
+        encoding="utf-8",
+    )
+    python_bin.chmod(0o755)
+    environment = {
+        **os.environ,
+        "CONFIG_DIR": str(config),
+        "VENV_PATH": str(python_bin.parent.parent),
+        "PAYLOAD_ARCHIVE": str(archive_path),
+        "PAYLOAD_DESTINATION": str(destination),
+        "PYTHONPATH": f"{ROOT}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
+    }
+    if configured_umask is None:
+        environment.pop("UMASK", None)
+    else:
+        environment["UMASK"] = configured_umask
+    script = textwrap.dedent(
+        """\
+        umask 000
+        WORKER_CWD="$1"
+        # 仅把容器工作目录映射到临时夹具，安装回调主动失败后不会触碰控制面。
+        cd() { builtin cd "${WORKER_CWD}"; }
+        source "$2"
+        """
+    )
+
+    result = subprocess.run(
+        ["bash", "-c", script, "worker-permission-test", str(tmp_path), str(UPDATE_WORKER)],
+        env=environment,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert not (config / "temp" / "moviepilot.pending_supervisor_restart").exists()
+    payload = destination / "MoviePilot-probe"
+    for path in (destination, payload, payload / "docker"):
+        assert path.stat().st_mode & 0o777 == 0o755
+    for name in BASE_CONTROL_FILES:
+        assert (payload / "docker" / name).stat().st_mode & 0o777 == 0o644
+
+    trust_script = textwrap.dedent(
+        """\
+        source "$1"
+        FIXTURE_ROOT="$2"
+        # 非 root 测试仅模拟属主和夹具外的系统目录，载荷自身权限继续调用真实 stat。
+        stat() {
+            if [[ "$1" = -c && "$2" = %u ]]; then
+                printf '0\\n'
+            elif [[ "$1" = -c && "$2" = %a && "$3" != "${FIXTURE_ROOT}"* ]]; then
+                printf '755\\n'
+            else
+                command stat "$@"
+            fi
+        }
+        source_bundle_is_trusted "${FIXTURE_ROOT}/MoviePilot-probe/docker"
+        """
+    )
+    trusted = subprocess.run(
+        ["bash", "-c", trust_script, "worker-trust-test", str(LAUNCHER), str(destination)],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert trusted.returncode == 0, trusted.stderr
 
 
 def test_build_profiles_use_full_runtime_capability_probe() -> None:
