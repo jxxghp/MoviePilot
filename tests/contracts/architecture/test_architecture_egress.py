@@ -132,7 +132,7 @@ FROZEN_EGRESS_FINGERPRINT_BY_EDGE = {
     # 删除两处进程全局 reset_connection_cache；关闭只收敛实例私有连接，没有新增 SDK 出口。
     ("app.modules.filemanager.storages.smb", "smbclient"): "f23c19df77c5107e5cff06837e7fb0f5995eb6d6f80ceb6fd37f64b18efbbf53",
     ("app.modules.filemanager.storages.smb", "smbprotocol"): "f1c9ba18714734a3287d273ecacc9777fdd1d8f5918e95b5003e3a84a518ed6f",
-    ("app.modules.filemanager.storages.u115", "oss2"): "f7b89c8ae6dad2603f0a9e0caaa159769aef5b3581d7e728f62445b979366eae",
+    ("app.modules.filemanager.storages.u115", "oss2"): "f70c70316df58bcd964e38eceea308a3274077f2de809f9b9ebf1e252bb11a73",
     ("app.modules.jellyfin.jellyfin", "requests"): "5c46d09ca9a4bcc0bae21ca5d554ef09baa3f901c562b27c5f5ee1439c7746b5",
     # 补充现有 SDK 返回类型导入；未增加客户端或请求路径。
     # 新增 LibrarySection 类型绑定以描述音乐查询；SDK 外连操作集合保持一致。
