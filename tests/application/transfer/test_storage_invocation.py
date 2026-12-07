@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.application.storage import StorageHelper, StorageModuleCallPolicy, StorageSnapshot
-from app.application.transfer.models import TransferPlanCheckpoint, TransferPlanningInput
+from app.application.transfer.models import TransferPlanCheckpoint, TransferPlanItem, TransferPlanningInput
 from app.application.transfer.storage import TransferStorageCallPolicy, transfer_storage_invocation
 from app.domain.context import MediaInfo
 from app.domain.meta.metabase import MetaBase
@@ -260,6 +260,13 @@ def test_host_planning_scope_keeps_legacy_input_and_handler_arguments(accounts, 
     provider.schema = SimpleNamespace(value="smb")
     handler = Mock()
     handler.get_dest_path.return_value = Path("/library/same.mkv")
+    planned_target = "/library/same.mkv/Movie/same.mkv"
+    planned = TransferPlanCheckpoint(
+        planning_input=planning_input, target_storage="smb", root_target_path="/library/same.mkv",
+        final_target_path=planned_target, resolved_transfer_type="copy",
+        items=(TransferPlanItem(sequence=0, source_fileitem=planning_input.source_fileitem,
+                                target_storage="smb", target_path=planned_target),),
+    )
 
     def plan(actual, **kwargs):
         """
@@ -269,7 +276,7 @@ def test_host_planning_scope_keeps_legacy_input_and_handler_arguments(accounts, 
         assert kwargs["source_oper"] is owner
         assert kwargs["target_storage"] == "smb"
         assert StorageHelper().get_storage("smb").id == expected
-        return "planned"
+        return planned
 
     handler.plan_transfer.side_effect = plan
     monkeypatch.setattr(filemanager_module, "TransHandler", lambda: handler)
@@ -278,7 +285,7 @@ def test_host_planning_scope_keeps_legacy_input_and_handler_arguments(accounts, 
     result = module.plan_transfer(FileItem(storage="smb", path="/same.mkv"), MetaBase("Movie"),
         MediaInfo(type=MediaType.MOVIE), target_storage="smb", target_path=Path("/library"),
         transfer_type="copy", planning_input=planning_input)
-    assert result == "planned"
+    assert result is planned
     assert planning_input.to_payload() == before
 
 
