@@ -1258,3 +1258,37 @@ class TransferAdmissionRepository(Protocol):
         :return: 实际删除的任务数量，未满足安全删除条件时为 0
         """
         ...
+
+    def cancel_unstarted_by_identity(
+            self,
+            *,
+            storage: str,
+            src_path: str,
+            owner_id: Optional[str] = None,
+    ) -> int:
+        """
+        删除指定源文件的未开始持久整理任务，避免重启后继续回放已取消项。
+
+        :param storage: 源文件存储标识
+        :param src_path: 源文件规范路径
+        :param owner_id: 当前进程租约拥有者标识；可为空
+        :return: 实际删除的任务数量，未满足安全删除条件时为 0
+        """
+        ...
+
+    def cancel_all_unstarted(self, *, owner_id: Optional[str] = None) -> int:
+        """
+        批量删除尚未开始外部步骤的持久整理任务，保留执行中与人工复核任务。
+
+        :param owner_id: 当前进程租约拥有者标识；可为空
+        :return: 实际删除的任务数量
+        """
+        ...
+
+    def count_unclaimed_unstarted(self) -> int:
+        """
+        统计尚未被认领到内存队列的未开始持久整理任务总数。
+
+        :return: 未认领且未开始的持久任务数量
+        """
+        ...

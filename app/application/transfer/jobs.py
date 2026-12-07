@@ -678,6 +678,52 @@ class JobManager:
                         return task, mediaid
             return None, None
 
+    def clear_non_running_tasks(self) -> int:
+        """
+        清理队列视图中所有未在直接执行的任务，仅保留当前运行中项等待收尾。
+
+        用于批量停止整理队列时立即清空数千条等待中及已完成展示项，同时不破坏
+        仍在执行线程中的任务状态追踪。
+
+        :return: 本次移除的待整理（非终态且未在执行）任务数量
+        """
+        removed_waiting = 0
+        with job_lock:
+            for mediaid in list(self._job_view):
+                job = self._job_view[mediaid]
+                kept_tasks: list[TransferJobTask] = []
+                removed_episodes: set[int] = set()
+                for task in _job_tasks(job):
+                    file_key = self.__get_file_key(_job_task_fileitem(task))
+                    if file_key and file_key in self._active_executions:
+                        kept_tasks.append(task)
+                        continue
+                    if task.state not in ("completed", "failed"):
+                        removed_waiting += 1
+                    if file_key:
+                        self._task_state_changed_at.pop(file_key, None)
+                    removed_episodes.update(getattr(task.meta, "episode_list", None) or [])
+                if kept_tasks:
+                    job.tasks = kept_tasks
+                    if mediaid in self._season_episodes and removed_episodes:
+                        self._season_episodes[mediaid] = list(
+                            set(self._season_episodes[mediaid]) - removed_episodes
+                        )
+                else:
+                    self._job_view.pop(mediaid, None)
+                    self._season_episodes.pop(mediaid, None)
+            for metaid, mediaids in list(self._meta_to_media_ids.items()):
+                remaining = {
+                    mediaid for mediaid in mediaids if mediaid in self._job_view
+                }
+                if metaid not in self._job_view and not remaining:
+                    self._meta_to_media_ids.pop(metaid, None)
+                elif remaining:
+                    self._meta_to_media_ids[metaid] = remaining
+                else:
+                    self._meta_to_media_ids.pop(metaid, None)
+        return removed_waiting
+
     def remove_job(self, task: TransferTask) -> Optional[TransferJob]:
         """
         移除任务对应的作业（强制，线程不安全）

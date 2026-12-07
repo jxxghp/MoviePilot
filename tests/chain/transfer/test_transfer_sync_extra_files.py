@@ -855,3 +855,136 @@ def test_candidate_collection_checks_continue_callback(monkeypatch):
     assert state is False
     assert errmsg == f"{source_fileitem.name} 已取消"
     assert callback_calls == ["collect"]
+
+
+def test_single_lyrics_transfer_inherits_sibling_audio_when_mtype_unspecified(monkeypatch):
+    """
+    未指定媒体类型的目录监控收到单独歌词文件时，应优先匹配同目录同名音频，避免误按影视识别。
+    """
+    from app.domain.meta.metamusic import MetaMusic
+
+    chain = make_transfer_chain()
+    planned = []
+    video_parse_calls = []
+    audio_fileitem = make_fileitem("/downloads/Music/Track01.flac")
+    lyrics_fileitem = make_fileitem("/downloads/Music/Track01.lrc")
+    parent_fileitem = FileItem(
+        storage="local",
+        path="/downloads/Music/",
+        type="dir",
+        name="Music",
+    )
+
+    monkeypatch.setattr(
+        chain,
+        "_TransferChain__get_trans_fileitems",
+        lambda fileitem, predicate: [(lyrics_fileitem, False)],
+    )
+    monkeypatch.setattr(chain, "_TransferChain__put_to_jobview", lambda task: True)
+    monkeypatch.setattr(chain, "_register_scrape_batch_task", lambda task: None)
+    monkeypatch.setattr(chain, "_close_scrape_batch", lambda batch_id: None)
+    monkeypatch.setattr(
+        chain,
+        "_TransferChain__handle_transfer",
+        lambda task, callback=None: (planned.append((task.fileitem.path, type(task.meta), task.mtype)) or (True, "")),
+    )
+    bind_empty_history_repositories(chain)
+    monkeypatch.setattr(
+        "app.chain.transfer.workflow.get_configured_system_config",
+        lambda: SimpleNamespace(get=lambda key: None),
+    )
+    monkeypatch.setattr(
+        "app.chain.transfer.format.get_configured_system_config",
+        lambda: SimpleNamespace(get=lambda key: None),
+    )
+    monkeypatch.setattr(
+        "app.chain.transfer.request.StorageChain",
+        lambda: SimpleNamespace(
+            get_parent_item=lambda fileitem: parent_fileitem,
+            list_files=lambda fileitem, recursion=False: [audio_fileitem, lyrics_fileitem],
+        ),
+    )
+    monkeypatch.setattr(
+        "app.chain.transfer.request.MediaChain.read_path_meta",
+        classmethod(lambda cls, path, storage="local": MetaMusic(title="Track01", artists=["Artist"], album="Album")),
+    )
+    monkeypatch.setattr(
+        "app.chain.transfer.request.MetaInfoPath",
+        lambda path, **kwargs: video_parse_calls.append(str(path)) or FakeMeta(1),
+    )
+
+    state, errmsg = TransferChain.do_transfer(
+        chain,
+        fileitem=lyrics_fileitem,
+        background=False,
+        sync_extra_files=False,
+    )
+
+    assert state is True
+    assert errmsg == ""
+    assert video_parse_calls == []
+    assert planned == [(lyrics_fileitem.path, MetaMusic, None)]
+
+
+@pytest.mark.parametrize("mtype", [MediaType.MUSIC, None])
+def test_orphan_single_lyrics_transfer_is_skipped_without_video_recognition(monkeypatch, mtype):
+    """
+    同目录无同名主音频或视频时，单独的歌词文件不应被当作影视目标触发识别。
+    """
+    chain = make_transfer_chain()
+    planned = []
+    video_parse_calls = []
+    lyrics_fileitem = make_fileitem("/downloads/Music/LonelySong.lrc")
+    parent_fileitem = FileItem(
+        storage="local",
+        path="/downloads/Music/",
+        type="dir",
+        name="Music",
+    )
+
+    monkeypatch.setattr(
+        chain,
+        "_TransferChain__get_trans_fileitems",
+        lambda fileitem, predicate: [(lyrics_fileitem, False)],
+    )
+    monkeypatch.setattr(chain, "_TransferChain__put_to_jobview", lambda task: True)
+    monkeypatch.setattr(chain, "_register_scrape_batch_task", lambda task: None)
+    monkeypatch.setattr(chain, "_close_scrape_batch", lambda batch_id: None)
+    monkeypatch.setattr(
+        chain,
+        "_TransferChain__handle_transfer",
+        lambda task, callback=None: (planned.append(task.fileitem.path) or (True, "")),
+    )
+    bind_empty_history_repositories(chain)
+    monkeypatch.setattr(
+        "app.chain.transfer.workflow.get_configured_system_config",
+        lambda: SimpleNamespace(get=lambda key: None),
+    )
+    monkeypatch.setattr(
+        "app.chain.transfer.format.get_configured_system_config",
+        lambda: SimpleNamespace(get=lambda key: None),
+    )
+    monkeypatch.setattr(
+        "app.chain.transfer.request.StorageChain",
+        lambda: SimpleNamespace(
+            get_parent_item=lambda fileitem: parent_fileitem,
+            list_files=lambda fileitem, recursion=False: [lyrics_fileitem],
+        ),
+    )
+    monkeypatch.setattr(
+        "app.chain.transfer.request.MetaInfoPath",
+        lambda path, **kwargs: video_parse_calls.append(str(path)) or FakeMeta(1),
+    )
+
+    state, errmsg = TransferChain.do_transfer(
+        chain,
+        fileitem=lyrics_fileitem,
+        mtype=mtype,
+        background=False,
+        sync_extra_files=False,
+    )
+
+    assert state is True
+    assert errmsg == ""
+    assert planned == []
+    assert video_parse_calls == []

@@ -1013,6 +1013,157 @@ class TransferPending(Base):
         )
 
     @classmethod
+    def _unstarted_cancel_filters(cls) -> tuple[ColumnElement[bool], ...]:
+        """
+        返回可安全取消的未开始任务过滤条件。
+
+        仅允许命中尚未产生任何外部步骤、执行检查点、人工复核或历史记录的
+        待整理任务，避免静默丢弃已经执行或需要人工判定的状态。
+
+        :return: 可直接传入 SQLAlchemy ``where`` 的过滤条件元组
+        """
+        return (
+            cls.state.in_(("accepted", "provider_pending", "planned")),
+            or_(
+                cls.execution_state == "not_started",
+                and_(
+                    cls.state == "accepted",
+                    cls.execution_state == "retry_wait",
+                    cls.checkpoint_version.is_(None),
+                    cls.checkpoint_payload.is_(None),
+                    cls.planned_at.is_(None),
+                ),
+            ),
+            cls.execution_version.is_(None),
+            cls.execution_payload.is_(None),
+            cls.execution_fingerprint.is_(None),
+            cls.settlement_revision == 0,
+            cls.terminal_history_id.is_(None),
+            cls.manual_review_revision == 0,
+            ~exists(
+                select(_TRANSFER_EXECUTION_STEP.c.task_id).where(
+                    _TRANSFER_EXECUTION_STEP.c.task_id == cls.task_id
+                )
+            ),
+            ~exists(
+                select(_TRANSFER_HISTORY.c.transfer_task_id).where(
+                    _TRANSFER_HISTORY.c.transfer_task_id == cls.task_id
+                )
+            ),
+        )
+
+    @classmethod
+    def cancel_unstarted_by_identity(
+            cls,
+            db: Session,
+            *,
+            storage: str,
+            src_path: str,
+            owner_id: Optional[str],
+            now_time: str,
+    ) -> int:
+        """
+        删除指定源文件的未开始持久整理任务，避免重启后继续回放已取消任务。
+
+        仅删除无租约、租约已过期或由当前进程持有的未开始任务，不会影响其他
+        存活进程正在执行的任务或已进入执行步骤/人工复核的任务。
+
+        :param db: 数据库会话
+        :param storage: 源文件存储标识
+        :param src_path: 源文件规范路径
+        :param owner_id: 当前进程租约拥有者标识，可为空
+        :param now_time: 当前 UTC 时间
+        :return: 实际删除的记录数
+        """
+        if not storage or not src_path or not now_time:
+            return 0
+        lease_filters = [
+            cls.lease_token.is_(None),
+            cls.lease_expires_at.is_(None),
+            cls.lease_expires_at <= now_time,
+        ]
+        if owner_id:
+            lease_filters.append(cls.lease_owner == owner_id)
+        return execute_dml(
+            db,
+            delete(cls).where(
+                cls.storage == storage,
+                cls.src_path == src_path,
+                or_(*lease_filters),
+                *cls._unstarted_cancel_filters(),
+            ),
+            execution_options={"synchronize_session": False},
+        )
+
+    @classmethod
+    def cancel_all_unstarted(
+            cls,
+            db: Session,
+            *,
+            owner_id: Optional[str],
+            now_time: str,
+    ) -> int:
+        """
+        批量删除所有尚未开始外部副作用的待整理任务。
+
+        同时清理已由当前进程认领但尚未执行的队列项与仍在数据库中等待回放的
+        未认领任务；已进入执行步骤、结算或人工复核的任务全部保留。
+
+        :param db: 数据库会话
+        :param owner_id: 当前进程租约拥有者标识，可为空
+        :param now_time: 当前 UTC 时间
+        :return: 实际删除的记录数
+        """
+        if not now_time:
+            return 0
+        lease_filters = [
+            cls.lease_token.is_(None),
+            cls.lease_expires_at.is_(None),
+            cls.lease_expires_at <= now_time,
+        ]
+        if owner_id:
+            lease_filters.append(cls.lease_owner == owner_id)
+        return execute_dml(
+            db,
+            delete(cls).where(
+                or_(*lease_filters),
+                *cls._unstarted_cancel_filters(),
+            ),
+            execution_options={"synchronize_session": False},
+        )
+
+    @classmethod
+    def count_unclaimed_unstarted(
+            cls,
+            db: Session,
+            *,
+            now_time: str,
+    ) -> int:
+        """
+        统计尚未被工作线程认领（或租约已过期）的未开始持久整理任务数。
+
+        用于前端在重启恢复或超大批次整理时展示真实的待恢复数量，避免界面只显示
+        已载入内存视图的少量任务。
+
+        :param db: 数据库会话
+        :param now_time: 当前 UTC 时间
+        :return: 未认领且未开始的持久任务总数
+        """
+        if not now_time:
+            return 0
+        count = db.scalar(
+            select(func.count(cls.id)).where(
+                or_(
+                    cls.lease_token.is_(None),
+                    cls.lease_expires_at.is_(None),
+                    cls.lease_expires_at <= now_time,
+                ),
+                *cls._unstarted_cancel_filters(),
+            )
+        )
+        return int(count or 0)
+
+    @classmethod
     def abandon_unstarted(
             cls,
             db: Session,

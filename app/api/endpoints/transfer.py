@@ -65,6 +65,7 @@ from app.schemas.transfer import TransferManualReviewPageData as _SchemaTransfer
 from app.schemas.transfer import TransferManualReviewRequest as _SchemaTransferManualReviewRequest
 from app.schemas.transfer import TransferManualReviewTaskData as _SchemaTransferManualReviewTaskData
 from app.schemas.transfer import TransferNamePreviewData as _SchemaTransferNamePreviewData
+from app.schemas.transfer import TransferQueueClearData as _SchemaTransferQueueClearData
 from app.schemas.transfer import TransferQueuePageData as _SchemaTransferQueuePageData
 from app.schemas.types import MUSIC_ENTITY_ALBUM, MUSIC_ENTITY_RECORDING, MediaSource, MediaType
 
@@ -869,12 +870,56 @@ async def query_queue_page(
     """
     返回前端所需的有限整理队列窗口，避免序列化完整云盘目录树。
     """
-    items, total = TransferChain().get_queue_tasks_page(page, count)
+    chain = TransferChain()
+    items, total = chain.get_queue_tasks_page(page, count)
+    pending_total = (
+        chain.count_unclaimed_pending_tasks()
+        if hasattr(chain, "count_unclaimed_pending_tasks")
+        else 0
+    )
     return _SchemaTransferQueuePageData(
         items=items,
         total=total,
+        pending_total=pending_total,
         page=page,
         count=count,
+    )
+
+
+@router.delete(
+    "/queue/all",
+    summary="批量停止并清空整理队列",
+    response_model=_SchemaResponse[_SchemaTransferQueueClearData],
+)
+def clear_queue(
+    _: Any = Depends(get_current_active_manage_user),
+) -> _SchemaResponse[_SchemaTransferQueueClearData]:
+    """
+    批量取消所有尚未开始外部步骤的整理任务，并向运行中任务发出停止信号。
+
+    待人工复核任务不会被此操作删除，需在人工复核面板单独或批量处理。
+
+    :param _: 管理权限校验
+    :return: 包含已取消数与停止中运行任务数的响应
+    """
+    result = TransferChain().clear_queue()
+    cancelled = int(result.get("cancelled", 0))
+    stopping = int(result.get("stopping", 0))
+    if cancelled == 0 and stopping == 0:
+        message = "当前没有可停止的整理任务"
+    elif stopping > 0 and cancelled > 0:
+        message = f"已取消 {cancelled} 个待整理任务，并向 {stopping} 个运行中任务发送停止信号"
+    elif stopping > 0:
+        message = f"已向 {stopping} 个运行中整理任务发送停止信号"
+    else:
+        message = f"已停止并清空 {cancelled} 个待整理任务"
+    return _SchemaResponse(
+        success=True,
+        message=message,
+        data=_SchemaTransferQueueClearData(
+            cancelled=cancelled,
+            stopping=stopping,
+        ),
     )
 
 
@@ -885,10 +930,10 @@ async def remove_queue(
     fileitem: _SchemaFileItem, _: Any = Depends(get_current_active_manage_user)
 ) -> Any:
     """
-    查询整理队列
+    从整理队列中移除指定任务，并取消其未开始排队状态或停止运行中传输。
 
     :param fileitem: 文件项
-    :param _: Token校验
+    :param _: 管理权限校验
     """
     TransferChain().remove_from_queue(fileitem)
     # 取消整理

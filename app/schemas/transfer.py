@@ -190,9 +190,19 @@ class TransferQueuePageData(BaseModel):
     """
 
     items: List[TransferQueueItemData] = Field(default_factory=list, description="当前页条目列表")
-    total: int = Field(default=0, description="总条目数量")
+    total: int = Field(default=0, description="内存队列中的总条目数量")
+    pending_total: int = Field(default=0, description="尚未载入内存队列但仍在等待整理的持久任务数量")
     page: int = Field(default=1, description="页码，从 1 开始")
     count: int = Field(default=100, description="每页最多返回的媒体分组数量，默认 100")
+
+
+class TransferQueueClearData(BaseModel):
+    """
+    批量停止整理队列后的执行摘要。
+    """
+
+    cancelled: int = Field(default=0, description="本次已取消的等待中或待恢复整理任务数量")
+    stopping: int = Field(default=0, description="已发送停止信号的运行中整理任务数量")
 
 
 class TransferInfo(BaseModel):
