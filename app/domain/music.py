@@ -773,12 +773,32 @@ class MusicMatch:
     """
     区分可自动采用的精确命中、仅可人工确认的候选和无关资源。
 
-    :param status: 匹配结论：exact 可自动采用，candidate 待人工确认，album 为专辑匹配，rejected 为拒绝
+    :param status: 匹配结论：exact 可自动采用，candidate 待人工确认，album 为单曲的关联专辑，rejected 为拒绝
     :param reason: 说明匹配结论所依据的原因
     """
 
     status: Literal["exact", "candidate", "album", "rejected"]
     reason: str
+
+    @property
+    def reason_text(self) -> str:
+        """
+        为日志和订阅活动提供相同的匹配说明，未知原因保留原始标识。
+        """
+        return {
+            "matched": "音乐资源与目标精确匹配",
+            "category_mismatch": "资源分类不是音乐",
+            "performance_mismatch": "资源演出署名与订阅目标不一致",
+            "title_mismatch": "资源名称与目标单曲或专辑不匹配",
+            "related_album": "仅匹配到单曲所属专辑，无法确认目标单曲，需人工确认",
+            "target_artist_missing": "订阅目标缺少可核验的艺术家信息",
+            "artist_unverified": "资源艺术家与目标的对应关系尚未确认",
+            "category_unknown": "站点未明确将资源分类为音乐",
+            "partial_album": "资源仅包含部分曲目，无法确认是完整专辑",
+            "year_mismatch": "资源发行年份与订阅目标不一致",
+            "version_mismatch": "资源录音版本与订阅目标不一致",
+            "edition_unverified": "资源尚未确认属于目标专辑的指定发行版本",
+        }.get(self.reason, self.reason)
 
 
 def unique_music_texts(values: Iterable[Optional[str]]) -> list[str]:

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from app.application.subscription.activity import SubscriptionActivityService
 from app.application.subscription.contract import (
     SubscriptionIdentity,
     SubscriptionPatch,
@@ -251,6 +252,79 @@ def test_music_subscribe_reuses_search_download_and_finish_flow():
     assert matched_context.meta_info.audio_format == "FLAC"
     assert matched_context.meta_info.audio_lossless is True
     chain.finish_subscribe_or_not.assert_called_once()
+
+
+@pytest.mark.parametrize("entry", ["search", "rss"])
+@pytest.mark.parametrize("title,reason", [
+    ("周杰伦 - 叶惠美 FLAC", "仅匹配到单曲所属专辑，无法确认目标单曲，需人工确认"),
+    ("Jay Chou - 晴天 FLAC", "资源艺术家与目标的对应关系尚未确认"),
+    ("周杰伦 - 晴天 (Live) FLAC", "资源录音版本与订阅目标不一致"),
+])
+def test_music_subscription_records_unconfirmed_identity(
+        entry: str, title: str, reason: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    关联专辑和待确认单曲不能静默消失，搜索与 RSS 均须保留拒因且不提交下载。
+    """
+    subscribe = _subscribe(keyword="晴天", activity_key="music-identity-rejection")
+    target = _music_info()
+    context = Context(torrent_info=TorrentInfo(
+        title=title, site=1, site_name="MusicSite", category=MediaType.MUSIC.value,
+        enclosure="https://music.example/download?passkey=private",
+    ))
+    search_chain = SearchChain()
+    monkeypatch.setattr(search_chain, "_SearchChain__search_all_sites", Mock(
+        return_value=[context.torrent_info, context.torrent_info],
+    ))
+    chain = SubscribeChain()
+    monkeypatch.setattr(chain, "check_and_handle_existing_media", Mock(return_value=(False, {})))
+    monkeypatch.setattr(chain, "finish_subscribe_or_not", Mock())
+    repository = Mock()
+    repository.get.return_value = subscribe
+    monkeypatch.setattr(chain, "subscription_repository", repository)
+    saved = []
+    service = SubscriptionActivityService(SimpleNamespace(save=saved.append))
+    monkeypatch.setattr(chain, "subscription_activity", service)
+
+    with patch.object(SubscribeChain, "_recognize_music_subscribe", return_value=target), \
+            patch("app.chain.subscribe.search.SearchChain", return_value=search_chain), \
+            patch("app.chain._music.DownloadChain") as download_chain, \
+            patch("app.chain.search.result.logger.info") as search_log, \
+            patch("app.chain._music.logger.scoped_info") as rss_log:
+        if entry == "search":
+            chain._search_music_subscribe(subscribe)
+        else:
+            with service.scope(subscribe, "refresh", "automatic"):
+                chain._match_music_subscribe(subscribe, [context, context])
+
+    download_chain.assert_not_called()
+    event = saved[-1]
+    assert event.counts["related"] == event.counts["rejected"] == 1
+    assert event.counts["qualified"] == event.counts["submitted"] == event.counts["download_failed"] == 0
+    assert event.details["resources"][0]["decision"] == "rejected"
+    assert event.details["resources"][0]["reason"] == reason
+    assert event.details["rejection_reasons"] == {reason: 1}
+    assert reason in event.details["reason"]
+    assert "private" not in str(event)
+    log = search_log if entry == "search" else rss_log
+    assert any(title in str(call) and reason in str(call) for call in log.call_args_list)
+    assert context.media_info is None
+
+
+def test_music_rss_does_not_count_unrelated_resources_as_rejections() -> None:
+    """
+    RSS 共享缓存中的其它作品不能污染当前音乐订阅的相关候选与拒绝统计。
+    """
+    subscribe = _subscribe(activity_key="unrelated-music-rss")
+    context = Context(torrent_info=TorrentInfo(
+        title="周杰伦 - 七里香 FLAC", category=MediaType.MUSIC.value,
+    ))
+    service = SubscriptionActivityService(SimpleNamespace(save=Mock()))
+    with service.scope(subscribe, "refresh", "automatic") as activity:
+        matched = SubscribeChain()._filter_music_subscribe_contexts(subscribe, _music_info(), [context])
+
+    assert matched == []
+    assert activity.counts["related"] == activity.counts["rejected"] == 0
 
 
 def test_music_search_honours_cancel_before_external_work():

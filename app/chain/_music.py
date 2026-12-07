@@ -27,10 +27,10 @@ from app.application.torrent.download import TorrentHelper
 from app.chain._contracts import MusicSubscribeMixinHost
 from app.chain.download import DownloadChain
 from app.chain.media import MediaChain
-from app.domain.context import Context, MediaInfo, MusicInfo
+from app.domain.context import Context, MediaInfo, MusicInfo, TorrentInfo
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.metainfo import MetaInfo
-from app.domain.music import match_music_resource, music_album_download_matches
+from app.domain.music import MusicMatch, match_music_resource, music_album_download_matches
 from app.runtime.log import logger
 from app.schemas.category import ClassificationSelection
 from app.schemas.common import JsonData
@@ -130,6 +130,17 @@ def _finalize_music_subscribe_recognition(
             effective_override=_music_subscribe_classification_override(subscribe),
         ),
     )
+
+
+def _record_music_subscribe_rejection(torrent: TorrentInfo, match: MusicMatch) -> None:
+    """
+    记录 RSS 关联专辑和待确认单曲的拒因，不把共享缓存中的无关资源计为相关候选。
+    """
+    if match.status not in ("album", "candidate"):
+        return
+    if activity := current_activity_run():
+        activity.resource(torrent, "rejected", match.reason_text)
+    logger.scoped_info(f"跳过音乐资源 {torrent.site_name} - {torrent.title}：{match.reason_text}（{match.reason}）")
 
 
 class MusicSubscribeMixin:
@@ -485,6 +496,7 @@ class MusicSubscribeMixin:
                 mediainfo, torrent_title, torrent.description or "", torrent.category, meta=meta,
             )
             if match.status != "exact":
+                _record_music_subscribe_rejection(torrent, match)
                 continue
             activity = current_activity_run()
             if activity:
