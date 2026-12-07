@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11335,
-  "edge_sha256": "b0d9b90909f04a98b874776b848fcb39639f1c466dc464e15f4e5c54c4781296",
+  "edge_count": 11331,
+  "edge_sha256": "90dd188de26fa3c5a6fd1ce286a92cf98a3e12615c46d6dbce79f56a0fab8a36",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4208,7 +4208,6 @@
     "app.application.messaging.image -> app.foundation",
     "app.application.messaging.image -> app.foundation.url",
     "app.application.messaging.image -> app.runtime",
-    "app.application.messaging.image -> app.runtime.log",
     "app.application.messaging.image -> app.runtime.settings",
     "app.application.messaging.ingress -> app.application",
     "app.application.messaging.ingress -> app.application.messaging",
@@ -9596,9 +9595,6 @@
     "app.modules.synologychat.synologychat -> app.adapters",
     "app.modules.synologychat.synologychat -> app.adapters.network",
     "app.modules.synologychat.synologychat -> app.adapters.network.http",
-    "app.modules.synologychat.synologychat -> app.application",
-    "app.modules.synologychat.synologychat -> app.application.messaging",
-    "app.modules.synologychat.synologychat -> app.application.messaging.image",
     "app.modules.synologychat.synologychat -> app.domain",
     "app.modules.synologychat.synologychat -> app.domain.context",
     "app.modules.synologychat.synologychat -> app.domain.metainfo",
