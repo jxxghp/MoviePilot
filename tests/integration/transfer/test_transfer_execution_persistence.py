@@ -767,6 +767,8 @@ def test_provider_predecessor_remains_owned_after_host_plan_promotion(
             "invocation": invocation.to_payload(),
         },
     )
+    # SQLite 不执行 VARCHAR 长度限制，需显式验证新库模型能容纳真实步骤名。
+    assert len(provider_intent.kind) <= TransferExecutionStep.__table__.c.kind.type.length
     prepared = command.prepare(
         task_id=task_id,
         lease_token=lease_token,
