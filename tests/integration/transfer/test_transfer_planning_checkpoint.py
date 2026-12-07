@@ -39,6 +39,7 @@ from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem
 from app.schemas.system import StorageConf, TransferDirectoryConf
 from app.schemas.transfer import TransferInfo
+from app.schemas.types import MediaType
 from tests.support.transfer.planning import (
     _bind_checkpoint,
     _bind_planning_input,
@@ -1179,17 +1180,20 @@ def test_host_planning_value_error_commits_rejection_instead_of_retrying():
     repository.record_planning_failure.assert_not_called()
 
 
-def test_missing_library_directory_commits_rejection_without_file_execution():
+@pytest.mark.parametrize("target_path", [None, Path("/library/Movie (2026)")])
+def test_invalid_library_target_commits_rejection_without_file_execution(target_path):
     """
-    真实目录匹配失败应提交业务拒绝检查点，无文件副作用或异常重试。
+    目录匹配失败或显式路径与模板重叠时提交业务拒绝，无文件副作用或异常重试。
     """
     repository = Mock()
     task = _task()
-    task.target_path = None
-    task.mediainfo = MediaInfo(title="Movie", year="2026")
+    task.target_path = target_path
+    task.meta = MetaBase("Movie.2026.mkv")
+    task.mediainfo = MediaInfo(type=MediaType.MOVIE, title="Movie", year="2026")
     task.bind_admission_task_id("task-missing-library")
     _bind_planning_input(task, replace(
-        _planning_input(), target_directory=None, target_path=None,
+        _planning_input(), target_directory=None,
+        target_path=target_path.as_posix() if target_path else None,
     ))
     repository.checkpoint_plan.side_effect = lambda **kwargs: _planned_admission(
         task, kwargs["checkpoint"],
@@ -1199,10 +1203,10 @@ def test_missing_library_directory_commits_rejection_without_file_execution():
     chain.plan_transfer.side_effect = module.plan_transfer
 
     with patch("app.modules.filemanager.module.Path.exists", return_value=True):
-        result = chain._plan_checkpoint_and_execute(task)
+        result = chain._plan_checkpoint_and_execute(task, source_oper=Mock())
 
     assert result.success is False
-    assert result.message == "未找到有效的媒体库目录"
+    assert ("目标路径已包含重命名模板的目录层级" if target_path else "未找到有效的媒体库目录") in result.message
     assert task.plan_checkpoint.rejection_error == result.message
     assert task.plan_checkpoint.items == ()
     assert task.execution_checkpoint is not None

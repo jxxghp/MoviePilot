@@ -683,6 +683,40 @@ class FileManagerModule(_ModuleBase):
             logger.error(f"整理目标路径 {target_path} 是一个文件")
             raise ValueError(f"{target_path} 不是有效目录")
 
+    @staticmethod
+    def _validate_explicit_transfer_target(
+        checkpoint: TransferPlanCheckpoint, target_path: Optional[Path],
+        target_directory: Optional[TransferDirectoryConf], media_type: Optional[MediaType],
+    ) -> None:
+        """
+        拒绝显式根目录与模板目录重叠的影视规划，避免静默创建重复层级。
+
+        只比较完整路径段，并使用已经过插件调整的规划结果，不重复渲染模板。
+        已匹配的目录配置和音乐最终目录继续使用各自的路径合同。
+
+        :param checkpoint: 尚未执行写入的整理检查点
+        :param target_path: 调用方原始目标路径，不包含本次追加的类型和分类目录
+        :param target_directory: 已匹配的目录配置；存在时不检查显式路径
+        :param media_type: 识别结果的媒体类型，仅检查电影和电视剧
+        :raises TransferPlanningRejectedError: 目标末段已包含模板开头的目录层级
+        """
+        if (
+            target_directory or not target_path or media_type not in (MediaType.MOVIE, MediaType.TV)
+            or checkpoint.skip_reason
+        ):
+            return
+        relative_target = Path(checkpoint.final_target_path).relative_to(checkpoint.root_target_path)
+        template_directories = (
+            relative_target.parts if checkpoint.planning_input.source_fileitem.get("type") == "dir"
+            else relative_target.parent.parts
+        )
+        for depth in range(1, min(len(target_path.parts), len(template_directories)) + 1):
+            if target_path.parts[-depth:] == template_directories[:depth]:
+                raise TransferPlanningRejectedError(
+                    f"目标路径已包含重命名模板的目录层级：{target_path}；"
+                    "请指定媒体库根目录，或将目标路径设为自动匹配后重新整理"
+                )
+
     @transfer_storage_invocation
     def plan_transfer(
             self,
@@ -704,7 +738,7 @@ class FileManagerModule(_ModuleBase):
         解析整理策略并生成零写副作用的冻结计划。
 
         目录配置优先于显式目标路径；未匹配配置时保留自定义路径能力并告警，
-        未提供显式路径时业务拒绝，不自动使用存储根目录。
+        未提供显式路径时业务拒绝，不自动使用存储根目录。显式路径已包含影视模板目录时拒绝规划。
 
         本次音乐最终目录沿用匹配目录的整理策略，未匹配目录且方式为自动时使用复制。
 
@@ -723,7 +757,7 @@ class FileManagerModule(_ModuleBase):
         :param preview: 是否仅预览；目录预览不冻结叶子操作
         :param planning_input: 请求接纳阶段冻结的原始请求，传入时不得改写
         :return: 可持久化的整理计划检查点
-        :raises TransferPlanningRejectedError: 未匹配到可用媒体库目录
+        :raises TransferPlanningRejectedError: 未匹配到可用媒体库目录，或显式路径与模板目录重叠
         :raises ValueError: 源路径、目标路径、整理方式或存储配置无效
         """
         handler = TransHandler()
@@ -736,6 +770,7 @@ class FileManagerModule(_ModuleBase):
         )
         music_target_path = Path(music_target) if isinstance(music_target, str) and music_target else None
         target_path = music_target_path or target_path
+        explicit_target_path = target_path
         library_type_folder = False if music_target_path else library_type_folder
         library_category_folder = False if music_target_path else library_category_folder
         if (
@@ -760,7 +795,6 @@ class FileManagerModule(_ModuleBase):
                                                need_type_folder=library_type_folder,
                                                need_category_folder=library_category_folder)
         elif target_path:
-            explicit_target_path = target_path
             transfer_type = transfer_type or ("copy" if music_target_path else None)
             need_scrape = scrape or False
             need_rename = True
@@ -827,7 +861,7 @@ class FileManagerModule(_ModuleBase):
             )
 
         logger.info(f"获取整理目标路径：【{target_storage}】{target_path}")
-        return handler.plan_transfer(
+        checkpoint = handler.plan_transfer(
             planning_input,
             meta=meta,
             mediainfo=mediainfo,
@@ -842,6 +876,8 @@ class FileManagerModule(_ModuleBase):
             episodes_info=episodes_info,
             preview=bool(preview),
         )
+        self._validate_explicit_transfer_target(checkpoint, explicit_target_path, target_directory, mediainfo.type)
+        return checkpoint
 
     @staticmethod
     def __cleanup_overlaps_new_target(checkpoint: TransferPlanCheckpoint, cleanup_item: FileItem) -> bool:
