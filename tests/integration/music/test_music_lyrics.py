@@ -13,6 +13,7 @@ from app.chain.lyrics import LyricsChain
 from app.chain.scraping import ScrapingChain
 from app.domain.context import MusicInfo, MusicLyrics
 from app.domain.meta.metamusic import MetaMusic
+from app.modules.amll.lyrics import parse_lyrics
 from app.schemas.workflow import FileItem
 
 
@@ -95,6 +96,31 @@ def test_lyrics_chain_selects_async_candidates(monkeypatch) -> None:
 
     assert result is not None
     assert result.synced_lyrics == "[00:01]sync"
+
+
+def test_amll_namespace_reset_wins_over_embedded_text_and_writes_synced_sidecars(tmp_path) -> None:
+    """
+    空命名空间的逐词候选应优先于内嵌纯文本，并写出 LRC 与原始 Lyricsfile。
+    """
+    lyrics = parse_lyrics(
+        '<tt xmlns="http://www.w3.org/ns/ttml"><body><div xmlns="">'
+        '<p begin="1" end="2"><span begin="1" end="1.5">示</span>'
+        '<span begin="1.5" end="2">例</span></p></div></body></tt>',
+        title="测试歌曲", artist="测试歌手", provider_id="1", match_score=95,
+    )
+    assert lyrics is not None
+    embedded = MusicLyrics(provider="embedded", plain_lyrics="[00:01.00]示例", match_score=100)
+    assert LyricsChain._select_best([embedded, lyrics]) is lyrics
+
+    chain = object.__new__(ScrapingChain)
+    audio_path = tmp_path / "track.flac"
+    assert chain._write_music_lyrics_sidecar(
+        fileitem=FileItem(storage="local", path=str(audio_path), type="file"),
+        local_path=audio_path, lyrics=lyrics, overwrite=False,
+    )
+    assert audio_path.with_suffix(".lrc").read_text(encoding="utf-8") == "[00:01.00]示例\n"
+    assert audio_path.with_suffix(".lyricsfile.yaml").read_text(encoding="utf-8") == lyrics.lyricsfile
+    assert not audio_path.with_suffix(".txt").exists()
 
 
 def test_audio_helper_reads_id3_synced_and_plain_lyrics(monkeypatch, tmp_path) -> None:

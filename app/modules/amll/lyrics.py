@@ -146,14 +146,14 @@ def _text(value: Optional[str]) -> str:
 
 def _fragments(element: etree._Element) -> list[_Fragment]:
     """
-    按 XML 混合内容顺序提取主唱片段，不把排除节点的正文混入歌词。
+    按混合内容顺序提取 TTML 或空命名空间片段，不混入辅助及未知命名空间正文。
     """
     parts = [_Fragment(_text(element.text))]
     for child in element:
         if not _is_auxiliary(child):
-            if child.tag == f"{_TTML}span":
+            if child.tag in (f"{_TTML}span", "span"):
                 parts.extend(_span_fragments(child))
-            elif child.tag == f"{_TTML}br":
+            elif child.tag in (f"{_TTML}br", "br"):
                 parts.append(_Fragment(" "))
         parts.append(_Fragment(_text(child.tail)))
     return [part for part in parts if part.text]
@@ -225,10 +225,10 @@ def _words_fit_line(
 
 def _main_lines(body: etree._Element) -> list[_Line]:
     """
-    按正文顺序读取歌词行，同时排除整个辅助轨道容器下的行。
+    按正文顺序兼容 TTML 与 xmlns="" 歌词行，排除辅助轨道容器下的行。
     """
     lines = []
-    for element in body.iter(f"{_TTML}p"):
+    for element in body.iter(f"{_TTML}p", "p"):
         if _is_auxiliary(element) or any(
             _is_auxiliary(parent) for parent in element.iterancestors()
         ):
