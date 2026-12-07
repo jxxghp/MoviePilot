@@ -22,6 +22,7 @@ from app.chain.listenbrainz import (
 from app.chain.recommend import RecommendChain
 from app.domain.media import normalize_music_type
 from app.runtime.events import eventmanager
+from app.runtime.features import media_enabled, music_enabled
 from app.schemas.context import MediaInfo as _SchemaMediaInfo
 from app.schemas.event import RecommendMediaSource as _SchemaRecommendMediaSource
 from app.schemas.event import RecommendSourceEventData
@@ -291,7 +292,7 @@ def source(_: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePageP
         if not isinstance(source_data, RecommendSourceEventData):
             raise AttributeError("推荐来源事件载荷缺少 extra_sources")
         if source_data.extra_sources:
-            return source_data.extra_sources
+            return [item for item in source_data.extra_sources if media_enabled(item.type)]
     return []
 
 
@@ -323,6 +324,10 @@ async def agent_recommendations(
     normalized_media_type = _normalize_agent_media_type(media_type)
     if normalized_media_type is None:
         return _SchemaResponse(success=False, message="无效的媒体类型")
+    if not music_enabled() and (
+        normalized_media_type == "music" or source in {"listenbrainz_chart", "listenbrainz_fresh"}
+    ):
+        raise HTTPException(status_code=403, detail="音乐功能已关闭")
     chain = RecommendChain()
     if source in {"listenbrainz_chart", "listenbrainz_fresh"}:
         return await _recommend_listenbrainz(
@@ -390,6 +395,8 @@ async def music_weekly(
     """
     浏览本周全站热门音乐。
     """
+    if not music_enabled():
+        raise HTTPException(status_code=403, detail="音乐功能已关闭")
     return await RecommendChain().async_music_weekly(page=page, count=count)
 
 
@@ -406,6 +413,8 @@ async def music_douban(
     """
     浏览豆瓣音乐推荐合集。
     """
+    if not music_enabled():
+        raise HTTPException(status_code=403, detail="音乐功能已关闭")
     return await RecommendChain().async_music_douban(page=page, count=count)
 
 

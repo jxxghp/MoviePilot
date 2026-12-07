@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11330,
-  "edge_sha256": "a4ce10f9767919de9254eb1577ed4cc8290b4e1ef159e0e1dba0f0708e75135c",
+  "edge_count": 11331,
+  "edge_sha256": "90dd188de26fa3c5a6fd1ce286a92cf98a3e12615c46d6dbce79f56a0fab8a36",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -3252,6 +3252,7 @@
     "app.api.endpoints.recommend -> app.domain.media",
     "app.api.endpoints.recommend -> app.runtime",
     "app.api.endpoints.recommend -> app.runtime.events",
+    "app.api.endpoints.recommend -> app.runtime.features",
     "app.api.endpoints.recommend -> app.schemas",
     "app.api.endpoints.recommend -> app.schemas.context",
     "app.api.endpoints.recommend -> app.schemas.event",
