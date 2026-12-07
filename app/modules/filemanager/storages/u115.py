@@ -1161,6 +1161,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
         取消不主动中止远端分片任务并保留续传记录；分片阶段的其他异常向上传播。
         成功后若索引尚不可见，按目标路径合成文件项，不保证此时已有远端文件标识。
         完成回调失败时先核验目标身份，无法确认则交由调用方人工复核，禁止自动重传。
+        秒传回执与路径命中不同 ID 时，仅在同目录、同名、大小及 SHA1 均一致后清理本次冗余副本。
 
         :param target_dir: 带文件标识的目标目录
         :param local_path: 本地源文件，完成后保留
@@ -1238,6 +1239,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
             self._upload_state().clear_resume(identity, resume_scope)
             return self.__resolve_rapid_upload(
                 init_result.get("file_id"), target_path, local_path, file_size,
+                target_dir=target_dir, file_sha1=file_sha1,
             )
 
         token_resp = self._request_api("GET", "/open/upload/get_token", "data")
@@ -1711,7 +1713,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
 
     def __resolve_rapid_upload(
         self, file_id: Optional[Union[str, int]], target_path: Path,
-        local_path: Path, file_size: int,
+        local_path: Path, file_size: int, *, target_dir: _SchemaFileItem, file_sha1: str,
     ) -> _SchemaFileItem:
         """
         确认秒传结果，无法确认时沿用按路径查询和临时元数据兜底。
@@ -1723,13 +1725,15 @@ class U115Pan(StorageBase, metaclass=Singleton):
         :param target_path: 上传请求指定的完整目标路径
         :param local_path: 本地源文件，用于临时元数据的修改时间
         :param file_size: 本地上传内容的精确字节数
+        :param target_dir: 上传指定的目录，用于限定重名文件的内容核验范围
+        :param file_sha1: 本地完整 SHA1，不能仅凭同名、同大小清理冗余副本
         :return: 已确认的远端文件项，或按目标路径构造的临时文件项
         """
         if file_id:
             logger.debug(f"【115】{target_path.name} 使用秒传返回ID获取文件信息")
             confirmed = self.__confirm_rapid_upload(file_id, target_path, file_size)
             if confirmed:
-                return confirmed
+                return self.__reconcile_rapid_upload(confirmed, target_dir, file_sha1)
         if self._risk_cooldown_active():
             logger.warn(f"【115】{target_path.name} 秒传后风控冷却中，使用目标路径构造整理结果")
             return self.__build_uploaded_fileitem(target_path, local_path, file_size)
@@ -1737,6 +1741,89 @@ class U115Pan(StorageBase, metaclass=Singleton):
         return uploaded_item or self.__build_uploaded_fileitem(
             target_path, local_path, file_size
         )
+
+    def __reconcile_rapid_upload(
+        self, uploaded: _SchemaFileItem, target_dir: _SchemaFileItem, file_sha1: str,
+    ) -> _SchemaFileItem:
+        """
+        收敛秒传偶发的同内容重名副本，使回执与后续路径查询指向同一文件。
+
+        正常情况只追加一次路径查询；两个 ID 不同时才分页核对目录内的同名、大小和 SHA1。
+        只删除本次秒传返回的副本，保留路径命中项及其他既有文件。证据不足时沿用原回执，
+        让整理步骤继续拦停不一致的目标；清理结果不确定时禁止自动重传。
+
+        :param uploaded: 已按秒传 ID 确认的文件项
+        :param target_dir: 上传请求指定的目标目录
+        :param file_sha1: 本地完整 SHA1
+        :return: 冗余副本已清理时返回路径命中项，否则保留秒传回执
+        :raises StorageOperationUncertainError: 冗余副本的删除未明确成功
+        """
+        if not target_dir.fileid or self._risk_cooldown_active():
+            return uploaded
+        target_path = Path(cast(str, uploaded.path))
+        retained = self.get_item(target_path)
+        if (retained is None or not retained.fileid or retained.fileid == uploaded.fileid
+                or retained.type != "file" or retained.name != target_path.name
+                or retained.size != uploaded.size):
+            return uploaded
+        try:
+            matched_ids = self.__rapid_upload_content_ids(target_dir, uploaded, file_sha1)
+            if not {uploaded.fileid, retained.fileid}.issubset(matched_ids):
+                return uploaded
+            current = self.get_item_strict(target_path)
+        except Exception as error:
+            logger.warn(f"【115】{target_path} 重名副本核验失败，保留原秒传回执：{error}")
+            return uploaded
+        if (current is None or current.fileid != retained.fileid
+                or current.type != "file" or current.name != target_path.name
+                or current.size != uploaded.size):
+            return uploaded
+        try:
+            if not self.delete(uploaded):
+                raise ValueError("删除接口未确认成功")
+        except Exception as error:
+            raise StorageOperationUncertainError(
+                f"【115】{target_path} 秒传已完成，但冗余副本清理结果不确定，"
+                f"请人工复核，禁止自动重传：{error}"
+            ) from error
+        logger.info(f"【115】{target_path} 已清理本次秒传冗余副本 {uploaded.fileid}，保留 {current.fileid}")
+        return current
+
+    def __rapid_upload_content_ids(
+        self, target_dir: _SchemaFileItem, uploaded: _SchemaFileItem, file_sha1: str,
+    ) -> set[str]:
+        """
+        分页取得目标目录中与秒传内容完全匹配的文件 ID，不执行任何清理。
+
+        列表失败或响应格式错误时丢弃部分结果，避免用不完整证据发起删除。
+
+        :param target_dir: 带目录 ID 的上传目标
+        :param uploaded: 提供目标文件名和精确字节数的秒传回执
+        :param file_sha1: 本地完整 SHA1，比较时忽略大小写
+        :return: 同目录、同名、同大小且同 SHA1 的文件 ID 集合
+        :raises StorageQueryError: 目录分页查询失败或响应不是列表
+        """
+        matched: set[str] = set()
+        target_name = Path(cast(str, uploaded.path)).name
+        offset = 0
+        while True:
+            entries = self._request_api(
+                "GET", "/open/ufile/files", "data",
+                params={"cid": int(cast(str, target_dir.fileid)), "limit": 1000,
+                        "offset": offset, "cur": True, "show_dir": 1},
+            )
+            if not isinstance(entries, list):
+                raise StorageQueryError(f"【115】无法核验 {target_dir.path} 的重名文件")
+            for entry in entries:
+                if (isinstance(entry, dict) and entry.get("fid")
+                        and str(entry.get("fc")) == "1" and entry.get("fn") == target_name
+                        and str(entry.get("fs")) == str(uploaded.size)
+                        and isinstance(entry.get("sha1"), str)
+                        and entry["sha1"].casefold() == file_sha1.casefold()):
+                    matched.add(str(entry["fid"]))
+            if len(entries) < 1000:
+                return matched
+            offset += len(entries)
 
     def __confirm_rapid_upload(
         self, file_id: Union[str, int], target_path: Path, file_size: int,

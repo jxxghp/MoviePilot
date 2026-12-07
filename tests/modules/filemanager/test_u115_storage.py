@@ -237,6 +237,188 @@ def _rapid_info(file_id: str = "200", size_byte: Any = 5, **overrides: Any) -> d
     }
 
 
+@pytest.fixture
+def rapid_duplicate_upload(tmp_path):
+    """
+    模拟秒传产生新 ID、路径命中旧 ID 的同目录文件，记录列表和删除顺序。
+    """
+    local_file = tmp_path / "Test.Show.S01E01.mkv"
+    local_file.write_bytes(b"movie")
+    target_dir = _target_dir()
+    target_path = Path(target_dir.path) / local_file.name
+    row = {"fc": "1", "fn": local_file.name, "fs": "5", "sha1": "SHA1"}
+    state = SimpleNamespace(
+        local_file=local_file, target_dir=target_dir, target_path=target_path,
+        rows=[{**row, "fid": "300"}, {**row, "fid": "200"}],
+        calls=[], deleted=[], delete_ok=True, path_id="300", list_failed=False,
+        change_after_list=False, change_after_delete=False, fail_after_first_page=False,
+    )
+
+    def request_api(method, endpoint, *_args, **kwargs):
+        """
+        在接口边界模拟目录分页、路径反查及按 ID 删除，不接触真实网盘。
+        """
+        state.calls.append((method, endpoint, kwargs))
+        if endpoint == "/open/upload/init":
+            return {"state": True, "data": {"status": 2, "file_id": "200"}}
+        if endpoint == "/open/folder/get_info":
+            if method == "GET":
+                return _rapid_info()
+            return {"state": True, "data": _rapid_info(file_id=state.path_id)}
+        if endpoint == "/open/ufile/files":
+            params = kwargs["params"]
+            assert params["cid"] == 100
+            if state.list_failed or (state.fail_after_first_page and params["offset"]):
+                return None
+            if state.change_after_list:
+                state.path_id = "400"
+            return state.rows[params["offset"]:params["offset"] + params["limit"]]
+        assert (method, endpoint) == ("POST", "/open/ufile/delete")
+        assert local_file.exists()
+        state.deleted.append(str(kwargs["data"]["file_ids"]))
+        if state.change_after_delete:
+            state.path_id = "400"
+        return {"state": state.delete_ok}
+
+    storage = _build_storage()
+    storage._request_api = request_api
+    storage.get_folder = lambda _path: target_dir
+    del storage.get_item
+    state.storage = storage
+    return state
+
+
+@pytest.mark.parametrize("different_content", [False, True])
+def test_rapid_upload_duplicate_move_keeps_content_replacement_guard(
+    rapid_duplicate_upload, different_content,
+):
+    """
+    相同内容仅清理本次秒传副本后完成移动；同大小的不同内容仍拦停并保留源文件。
+    """
+    state = rapid_duplicate_upload
+    if different_content:
+        state.rows[0]["sha1"] = "different"
+    local = object.__new__(LocalStorage)
+    source = local.get_item_strict(state.local_file)
+
+    def move():
+        """
+        通过真实整理步骤执行上传和删源，以验证修复没有绕过身份保护。
+        """
+        return TransHandler._TransHandler__execute_transfer_with_steps(
+            step_runner=None, source_fileitem=source.model_dump(mode="json"),
+            target_storage="u115", source_oper=local, target_oper=state.storage,
+            target_file=state.target_path, transfer_type="move",
+        )
+
+    if different_content:
+        with pytest.raises(TransferExecutionConflictError, match="已被替换"):
+            move()
+        assert state.local_file.read_bytes() == b"movie"
+        assert state.deleted == []
+    else:
+        item, error = move()
+        assert error == "" and item.fileid == "300"
+        assert not state.local_file.exists()
+        assert state.deleted == ["200"]
+
+
+def test_rapid_upload_duplicate_proof_spans_pages_and_only_removes_uploaded_id(rapid_duplicate_upload):
+    """
+    跨页核对两个 ID，保留其他同内容文件及同名异内容文件，避免扩大清理范围。
+    """
+    state = rapid_duplicate_upload
+    state.rows[1:1] = [
+        {**state.rows[0], "fid": str(1000 + index)} for index in range(999)
+    ]
+    state.rows.append({**state.rows[0], "fid": "9999", "sha1": "different"})
+
+    item = state.storage.upload(state.target_dir, state.local_file)
+
+    assert item.fileid == "300"
+    assert state.deleted == ["200"]
+    assert [kwargs["params"]["offset"] for _, endpoint, kwargs in state.calls
+            if endpoint == "/open/ufile/files"] == [0, 1000]
+
+
+def test_rapid_upload_duplicate_discards_partial_directory_proof(rapid_duplicate_upload):
+    """
+    首页面已包含两个 ID，后续分页失败时仍不允许凭部分结果清理。
+    """
+    state = rapid_duplicate_upload
+    state.rows.extend({**state.rows[0], "fid": str(1000 + index)} for index in range(998))
+    state.fail_after_first_page = True
+
+    item = state.storage.upload(state.target_dir, state.local_file)
+
+    assert item.fileid == "200"
+    assert state.deleted == []
+    assert state.local_file.exists()
+
+
+def test_rapid_upload_duplicate_replaced_after_cleanup_preserves_move_source(rapid_duplicate_upload):
+    """
+    收敛回执后路径再次被替换时，原有删源前身份校验仍必须拦停。
+    """
+    state = rapid_duplicate_upload
+    state.change_after_delete = True
+    local = object.__new__(LocalStorage)
+    source = local.get_item_strict(state.local_file)
+
+    with pytest.raises(TransferExecutionConflictError, match="已被替换"):
+        TransHandler._TransHandler__execute_transfer_with_steps(
+            step_runner=None, source_fileitem=source.model_dump(mode="json"),
+            target_storage="u115", source_oper=local, target_oper=state.storage,
+            target_file=state.target_path, transfer_type="move",
+        )
+
+    assert state.local_file.read_bytes() == b"movie"
+    assert state.deleted == ["200"]
+
+
+@pytest.mark.parametrize("row_index, overrides", [
+    (0, {"sha1": None}), (1, {"sha1": "different"}),
+    (0, {"fc": "0"}), (1, {"fn": "other.mkv"}),
+    (0, {"fs": "6"}), (1, {"fid": "999"}),
+])
+def test_rapid_upload_duplicate_requires_both_ids_to_match_content(
+    rapid_duplicate_upload, row_index, overrides,
+):
+    """
+    缺少摘要、文件身份或精确大小证据时不删除网盘文件，也不改写上传回执。
+    """
+    state = rapid_duplicate_upload
+    state.rows[row_index].update(overrides)
+
+    item = state.storage.upload(state.target_dir, state.local_file)
+
+    assert item.fileid == "200"
+    assert state.deleted == []
+    assert state.local_file.exists()
+
+
+@pytest.mark.parametrize("failure", ["list", "replacement", "delete"])
+def test_rapid_upload_duplicate_cleanup_failure_preserves_source(rapid_duplicate_upload, failure):
+    """
+    列表失败和路径变化不触发清理；删除结果不确定时禁止将上传当作失败重传。
+    """
+    state = rapid_duplicate_upload
+    state.list_failed = failure == "list"
+    state.change_after_list = failure == "replacement"
+    state.delete_ok = failure != "delete"
+
+    if failure == "delete":
+        with pytest.raises(StorageOperationUncertainError, match="冗余副本"):
+            state.storage.upload(state.target_dir, state.local_file)
+        assert state.deleted == ["200"]
+    else:
+        item = state.storage.upload(state.target_dir, state.local_file)
+        assert item.fileid == "200"
+        assert state.deleted == []
+    assert state.local_file.read_bytes() == b"movie"
+    assert sum(endpoint == "/open/upload/init" for _, endpoint, _ in state.calls) == 1
+
+
 def _rapid_upload(
     tmp_path, monkeypatch, info_responses: list[Any], *,
     path_item: Optional[FileItem] = None, file_id: Optional[str] = "200",
@@ -267,14 +449,16 @@ def _rapid_upload(
     return storage.upload(_target_dir(), local_file), sleeps, calls
 
 
-def test_rapid_upload_confirmed_on_first_attempt_does_not_sleep(tmp_path, monkeypatch):
+@pytest.mark.parametrize("path_visible", [False, True])
+def test_rapid_upload_confirmed_on_first_attempt_does_not_sleep(tmp_path, monkeypatch, path_visible):
     """
     秒传详情首次即可见时立即返回，不再固定等待。
     """
-    item, sleeps, calls = _rapid_upload(tmp_path, monkeypatch, [_rapid_info()])
+    path_item = FileItem(type="file", fileid="200", size=5) if path_visible else None
+    item, sleeps, calls = _rapid_upload(tmp_path, monkeypatch, [_rapid_info()], path_item=path_item)
 
     assert sleeps == []
-    assert calls == ["POST /open/upload/init", "GET /open/folder/get_info"]
+    assert calls == ["POST /open/upload/init", "GET /open/folder/get_info", "get_item"]
     assert item == FileItem(
         storage="u115", fileid="200",
         path="/library/Test Show (2026)/Season 1/Test.Show.S01E01.mkv",
@@ -345,7 +529,7 @@ def test_rapid_upload_pending_size_uses_local_exact_bytes(tmp_path, monkeypatch)
     item, sleeps, calls = _rapid_upload(tmp_path, monkeypatch, [_rapid_info(size_byte=0)] * 4)
 
     assert sleeps == [0.25, 0.5, 1.0]
-    assert "get_item" not in calls
+    assert calls.count("get_item") == 1
     assert item is not None and item.fileid == "200" and item.pickcode == "pickcode" and item.size == 5
 
 
