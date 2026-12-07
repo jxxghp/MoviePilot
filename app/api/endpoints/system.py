@@ -46,7 +46,7 @@ from app.application.configuration import (
 from app.application.database import get_database_governance
 from app.application.image import ImageHelper
 from app.application.mediaserver import get_mediaserver_configs
-from app.application.messaging.image import verify_wechat_image_url
+from app.application.messaging.image import verify_synologychat_image_url, verify_wechat_image_url
 from app.application.messaging.message import MessageHelper
 from app.application.network import get_configured_network_test_service
 from app.application.rules import RuleHelper
@@ -367,6 +367,48 @@ async def proxy_img(
         max_width=max_width,
         quality=quality,
     )
+
+
+@router.get(
+    "/img/{proxy}/{token}",
+    summary="通知图片中转",
+    response_model=None,
+    response_class=Response,
+    responses={
+        200: {
+            "description": "代理图片内容",
+            "content": {
+                "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+                "image/png": {"schema": {"type": "string", "format": "binary"}},
+                "image/webp": {"schema": {"type": "string", "format": "binary"}},
+            },
+        },
+    },
+)
+async def proxy_notification_img(
+    proxy: bool,
+    token: str,
+    if_none_match: Annotated[str | None, Header()] = None,
+) -> Response:
+    """
+    按短 id 返回群晖 Chat 通知使用的图片。
+
+    群晖 Chat 取图请求不携带登录态，且只接受路径以图片扩展名结尾的 file_url，
+    因此路径里只放内核登记过的短 id，回源仍复用统一图片代理的安全校验。
+    """
+    stem = token[:-4] if token.lower().endswith(".jpg") else token
+    source_url = verify_synologychat_image_url(stem)
+    if not source_url:
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    response = await fetch_image(
+        url=source_url,
+        proxy=proxy,
+        if_none_match=if_none_match,
+    )
+    if response is None:
+        raise HTTPException(status_code=502, detail="Failed to fetch the image")
+    return response
 
 
 @router.get(
