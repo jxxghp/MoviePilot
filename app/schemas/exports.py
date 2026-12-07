@@ -294,6 +294,7 @@ SCHEMA_EXPORTS = {
     'MediaServerMediaSource': ('app.schemas.mediaserver', 'MediaServerMediaSource'),
     'MediaServerMediaStream': ('app.schemas.mediaserver', 'MediaServerMediaStream'),
     'MediaServerMusicStreamRequest': ('app.schemas.mediaserver', 'MediaServerMusicStreamRequest'),
+    'MediaServerPartItem': ('app.schemas.mediaserver', 'MediaServerPartItem'),
     'MediaServerPerson': ('app.schemas.mediaserver', 'MediaServerPerson'),
     'MediaServerPlayData': ('app.schemas.mediaserver', 'MediaServerPlayData'),
     'MediaServerPlayItem': ('app.schemas.mediaserver', 'MediaServerPlayItem'),
