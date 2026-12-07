@@ -10,6 +10,7 @@ from typing import List, Optional
 from urllib.parse import quote
 
 from app.adapters.network.http import RequestUtils
+from app.application.messaging.image import build_synologychat_image_url
 from app.domain.context import Context, MediaInfo
 from app.domain.metainfo import MetaInfo
 from app.foundation import size as size_tools
@@ -75,7 +76,7 @@ class SynologyChat:
         :param text: 消息正文
         :param image: 可选图片下载地址
         :param userid: 指定数字用户标识；为空时查询机器人全部可见用户
-        :param link: 可选详情链接
+        :param link: 兼容调用参数；当前不附进正文，避免群晖 Chat 抓取链接预览
         :return: 发送成功返回 True；配置、内容、用户查询或发送失败时返回 False
         """
         if not title and not text:
@@ -84,7 +85,7 @@ class SynologyChat:
         if not self._webhook_url or not self._token:
             return False
         try:
-            payload_data = self._message_payload(title, text, image, link)
+            payload_data = self._message_payload(title, text, image, None)
             if userid:
                 payload_data['user_ids'] = [int(userid)]
             else:
@@ -94,29 +95,47 @@ class SynologyChat:
                     return False
                 payload_data['user_ids'] = userids
 
-            return self.__send_request(payload_data)
+            if self.__send_request(payload_data):
+                return True
+            if image and payload_data.pop("file_url", None):
+                logger.warning("SynologyChat带图消息发送失败，降级为纯文本重发")
+                caption = self._render_caption(title, text)
+                payload_data["text"] = quote(f"{caption}\n<{image}|图片>")
+                return self.__send_request(payload_data)
+            return False
 
         except Exception as msg_e:
             logger.error(f"SynologyChat发送消息错误：{str(msg_e)}")
             return False
 
     @staticmethod
-    def _message_payload(
-        title: str | None, text: str | None, image: str | None, link: str | None,
-    ) -> dict[str, object]:
+    def _render_caption(title: str | None, text: str | None) -> str:
         """
-        渲染统一消息为群晖 Chat Webhook 请求体。
+        渲染消息正文，供首次发送和带图降级重发复用。
         """
         if title and "\n" in title:
             title, continuation = title.split("\n", 1)
             text = "\n".join(part for part in (continuation, text) if part)
         caption = f"*{title}*\n{text}" if title and text else (title or text or "")
-        caption = caption.replace("\n\n", "\n")
+        return caption.replace("\n\n", "\n")
+
+    @classmethod
+    def _message_payload(
+        cls, title: str | None, text: str | None, image: str | None, link: str | None,
+    ) -> dict[str, object]:
+        """
+        渲染统一消息为群晖 Chat Webhook 请求体。
+
+        群晖 Chat 不渲染 Markdown 链接，改用与列表消息一致的 Slack 语法；
+        图片地址不满足群晖校验时由 ``build_synologychat_image_url`` 改写为中转地址。
+        """
+        caption = cls._render_caption(title, text)
         if link:
-            caption = f"{caption}\n[查看详情]({link})"
+            caption = f"{caption}\n<{link}|查看详情>"
         payload: dict[str, object] = {"text": quote(caption)}
-        if image:
-            payload["file_url"] = quote(image)
+        file_url = build_synologychat_image_url(image)
+        if file_url:
+            payload["file_url"] = quote(file_url)
         return payload
 
     def send_tracked_chunks(
@@ -270,7 +289,7 @@ class SynologyChat:
                 index += 1
 
             if link:
-                caption = f"{caption}\n[查看详情]({link})"
+                caption = f"{caption}\n<{link}|查看详情>"
 
             userids: List[object]
             if userid:
