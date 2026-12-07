@@ -611,6 +611,7 @@ SCHEMA_EXPORTS = {
     'TransferManualReviewTaskData': ('app.schemas.transfer', 'TransferManualReviewTaskData'),
     'TransferNamePreviewData': ('app.schemas.transfer', 'TransferNamePreviewData'),
     'TransferOverwriteCheckEventData': ('app.schemas.event', 'TransferOverwriteCheckEventData'),
+    'TransferQueueClearData': ('app.schemas.transfer', 'TransferQueueClearData'),
     'TransferQueueFileItemData': ('app.schemas.transfer', 'TransferQueueFileItemData'),
     'TransferQueueItemData': ('app.schemas.transfer', 'TransferQueueItemData'),
     'TransferQueueMediaData': ('app.schemas.transfer', 'TransferQueueMediaData'),

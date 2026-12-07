@@ -145,6 +145,9 @@ class TransferQueueOwner(_TransferOwnerBase):
         self._owned_leases: Dict[str, Tuple[str, float]] = {}
         self._queued_lease_tokens: set[Tuple[str, str]] = set()
         self._resident_tasks: Dict[Tuple[str, str], TransferTask] = {}
+        self._cancel_all_epoch: int = 0
+        self._cancelled_task_keys: set[Tuple[str, str]] = set()
+        self._queued_task_epochs: Dict[int, int] = {}
         # 下载器整理轮询把任务交给整理时记录的"选中文件总大小"，键为（下载器, hash）。整理结束打"已整理"
         # 标签前与当前值比对：期间同一任务被追加了新文件（即使已经下载完成）就不打标签，让下一轮整理
         # 把新文件也整理掉。只在内存中保存，重启后缺失时退回原有判断。
@@ -527,6 +530,18 @@ class TransferQueueOwner(_TransferOwnerBase):
             self._queued_lease_tokens = set()
         if not hasattr(self, "_resident_tasks"):
             self._resident_tasks = {}
+        self._ensure_cancel_runtime_state()
+
+    def _ensure_cancel_runtime_state(self) -> None:
+        """
+        补齐绕过构造器场景下的队列取消状态字段。
+        """
+        if not hasattr(self, "_cancel_all_epoch"):
+            self._cancel_all_epoch = 0
+        if not hasattr(self, "_cancelled_task_keys"):
+            self._cancelled_task_keys = set()
+        if not hasattr(self, "_queued_task_epochs"):
+            self._queued_task_epochs = {}
         if not hasattr(self, "_recovery_wakeup_event"):
             self._recovery_wakeup_event = threading.Event()
         if not hasattr(self, "_lease_heartbeat_thread"):
@@ -806,7 +821,10 @@ class TransferQueueOwner(_TransferOwnerBase):
         task = item.task
         assert task is not None
         key = self._resident_task_key(task)
+        self._TransferChain__ensure_lease_runtime_state()
         with self._worker_state_lock:
+            self._cancelled_task_keys.discard(key)
+            self._queued_task_epochs[id(task)] = self._cancel_all_epoch
             self._queue.put(item)
             self._resident_tasks[key] = task
             if task.admission_task_id and task.lease_token:
@@ -821,9 +839,86 @@ class TransferQueueOwner(_TransferOwnerBase):
             key = self._resident_task_key(task)
             if residents.get(key) is task:
                 residents.pop(key)
+            queued_epochs = getattr(self, "_queued_task_epochs", None)
+            if isinstance(queued_epochs, dict):
+                queued_epochs.pop(id(task), None)
             if task.admission_task_id and task.lease_token:
                 self._queued_lease_tokens.discard((task.admission_task_id, task.lease_token))
         self._queue.task_done()
+
+    def _is_task_cancelled(self, task: TransferTask) -> bool:
+        """
+        判断从内存队列取出的任务在进入执行前是否已被单条或批量取消。
+
+        :param task: 刚出队的整理任务
+        :return: 任务已被取消时返回 True，否则返回 False
+        """
+        self._TransferChain__ensure_lease_runtime_state()
+        key = self._resident_task_key(task)
+        with self._worker_state_lock:
+            enqueue_epoch = self._queued_task_epochs.get(id(task))
+            if enqueue_epoch is not None and enqueue_epoch < self._cancel_all_epoch:
+                return True
+            if key in self._cancelled_task_keys:
+                self._cancelled_task_keys.discard(key)
+                return True
+        return False
+
+    def _discard_cancelled_queue_task(self, task: TransferTask) -> None:
+        """
+        安全收口已在排队阶段取消的任务，清理未开始持久化记录与内存占位。
+
+        :param task: 已被取消且尚未开始执行的整理任务
+        """
+        key = self._resident_task_key(task)
+        self._cancel_unstarted_admission_by_key(key)
+        if task.admission_task_id and task.lease_token:
+            self._TransferChain__forget_owned_lease(
+                task.admission_task_id,
+                task.lease_token,
+            )
+        if task.fileitem:
+            self.jobview.remove_task(task.fileitem)
+        self._finish_scrape_batch_task(task)
+        self._finish_queue_item(task)
+        self._TransferChain__settle_transfer_progress_if_idle()
+
+    def _cancel_unstarted_admission_by_key(self, key: Tuple[str, str]) -> int:
+        """
+        通过持久准入仓储清理指定源文件的未开始任务记录。
+
+        :param key: 由存储标识和规范路径组成的源文件键
+        :return: 实际删除的持久记录数；测试替身不支持时返回 0
+        """
+        admissions = getattr(self, "_transfer_admissions", None)
+        cancel_fn = getattr(admissions, "cancel_unstarted_by_identity", None)
+        if not callable(cancel_fn):
+            return 0
+        try:
+            return int(
+                cancel_fn(
+                    storage=key[0],
+                    src_path=key[1],
+                    owner_id=getattr(self, "_worker_owner_id", None),
+                )
+            )
+        except Exception as err:
+            logger.error(f"取消持久待整理任务失败：{key[0]}:{key[1]} - {err}")
+            return 0
+
+    def _should_stop_replay(
+            self,
+            stop_event: threading.Event,
+            cancel_epoch: int,
+    ) -> bool:
+        """
+        判断待整理回放是否因关闭或用户批量停止队列而中止。
+
+        :param stop_event: 宿主关闭停止信号
+        :param cancel_epoch: 本轮回放开始时的批量取消世代
+        :return: 需要立即中止本轮回放时返回 True
+        """
+        return stop_event.is_set() or getattr(self, "_cancel_all_epoch", 0) != cancel_epoch
 
     def _TransferChain__enqueue_claimed_task(self, task: TransferTask) -> bool:
         """
@@ -866,9 +961,10 @@ class TransferQueueOwner(_TransferOwnerBase):
         :param stop_event: 宿主关闭信号；只阻止处理下一条登记，不取消运行中的同步 I/O
         """
         stop_event = stop_event or threading.Event()
-        if stop_event.is_set():
-            return
         self._TransferChain__ensure_lease_runtime_state()
+        cancel_epoch = self._cancel_all_epoch
+        if self._should_stop_replay(stop_event, cancel_epoch):
+            return
         try:
             pendings = self._TransferChain__claim_recovery_batch()
         except Exception as err:
@@ -887,11 +983,11 @@ class TransferQueueOwner(_TransferOwnerBase):
         logger.info(f"发现 {len(pendings)} 个上次未整理完的文件，正在重新送入整理链 ...")
         replayed = 0
         for index, admission in enumerate(pendings):
-            if stop_event.is_set():
+            if self._should_stop_replay(stop_event, cancel_epoch):
                 for unprocessed in pendings[index:]:
                     self._TransferChain__release_admission_claim(
                         unprocessed,
-                        error="整理宿主关闭，恢复任务尚未入队",
+                        error="整理宿主关闭或用户已停止队列，恢复任务尚未入队",
                     )
                 break
             storage = admission.storage
@@ -920,16 +1016,16 @@ class TransferQueueOwner(_TransferOwnerBase):
                         src_path,
                         admission.planning_input,
                     )
-                # stat 等同步 I/O 返回后重新检查，关闭期间不得注销尚未完成的登记。
-                if stop_event.is_set():
+                # stat 等同步 I/O 返回后重新检查，关闭或批量取消期间不得继续入队或注销未完成登记。
+                if self._should_stop_replay(stop_event, cancel_epoch):
                     self._TransferChain__release_admission_claim(
                         admission,
-                        error="整理宿主关闭，恢复任务尚未入队",
+                        error="整理宿主关闭或用户已停止队列，恢复任务尚未入队",
                     )
                     for unprocessed in pendings[index + 1:]:
                         self._TransferChain__release_admission_claim(
                             unprocessed,
-                            error="整理宿主关闭，恢复任务尚未入队",
+                            error="整理宿主关闭或用户已停止队列，恢复任务尚未入队",
                         )
                     break
                 if not fileitem:
@@ -1346,11 +1442,157 @@ class TransferQueueOwner(_TransferOwnerBase):
             self.jobview.remove_task(task.fileitem, finished_only=True)
         return bool(self.jobview.add_task(task))
 
+    @staticmethod
+    def _fileitem_resident_key(fileitem: FileItem) -> Optional[Tuple[str, str]]:
+        """
+        将外部传入的文件项规范为队列内部使用的存储与路径键。
+
+        :param fileitem: 文件项
+        :return: 规范化的 ``(storage, path)`` 键；缺少路径时返回 None
+        """
+        if not fileitem or not fileitem.path:
+            return None
+        path = Path(str(fileitem.path).replace("\\", "/")).as_posix().rstrip("/") or "/"
+        return fileitem.storage or "local", path
+
     def remove_from_queue(self, fileitem: FileItem) -> None:
         """
-        从待整理队列移除
+        从待整理队列移除单个任务，并同步取消其未开始的排队及持久化登记。
+
+        :param fileitem: 要取消的源文件项
         """
         self._transfer_queue_service().remove(fileitem)
+        key = self._fileitem_resident_key(fileitem)
+        if not key:
+            return
+        self._TransferChain__ensure_lease_runtime_state()
+        with self._worker_state_lock:
+            resident = self._resident_tasks.get(key)
+            if resident is not None:
+                self._cancelled_task_keys.add(key)
+        deleted = self._cancel_unstarted_admission_by_key(key)
+        if deleted and resident is not None and resident.admission_task_id and resident.lease_token:
+            self._TransferChain__forget_owned_lease(
+                resident.admission_task_id,
+                resident.lease_token,
+            )
+
+    def _drain_queued_tasks_locked(
+            self,
+            queue_obj: Optional[queue.Queue[TransferQueue | object]],
+    ) -> Tuple[List[TransferTask], List[str]]:
+        """
+        在状态锁内排空内存队列中的未执行项，保留停止哨兵并返回运行中任务路径。
+
+        :param queue_obj: 内存整理队列；测试替身缺少队列时为 None
+        :return: ``(已排空任务列表, 运行中任务源路径列表)``
+        """
+        drained_tasks: List[TransferTask] = []
+        sentinels: List[object] = []
+        self._cancel_all_epoch += 1
+        self._cancelled_task_keys.clear()
+        while queue_obj is not None:
+            try:
+                queued_item = queue_obj.get_nowait()
+            except queue.Empty:
+                break
+            if queued_item is self._QUEUE_STOP_SENTINEL:
+                sentinels.append(queued_item)
+                queue_obj.task_done()
+                continue
+            task = cast(TransferQueue, queued_item).task
+            if task is not None:
+                drained_tasks.append(task)
+                key = self._resident_task_key(task)
+                if self._resident_tasks.get(key) is task:
+                    self._resident_tasks.pop(key, None)
+                self._queued_task_epochs.pop(id(task), None)
+                if task.admission_task_id and task.lease_token:
+                    self._queued_lease_tokens.discard(
+                        (task.admission_task_id, task.lease_token)
+                    )
+            queue_obj.task_done()
+        if queue_obj is not None:
+            for sentinel in sentinels:
+                queue_obj.put(sentinel)
+        running_paths = [
+            running_task.fileitem.path
+            for running_task in self._resident_tasks.values()
+            if running_task.fileitem and running_task.fileitem.path
+        ]
+        return drained_tasks, running_paths
+
+    def clear_queue(self) -> Dict[str, int]:
+        """
+        批量停止并清空整理队列中的全部未开始任务，并向运行中任务发出停止信号。
+
+        安全边界：
+        - 递增取消世代，使正在扫描/入队或回放的批次立即中止；
+        - 排空内存队列中所有尚未执行的任务，同时保留已进入执行步骤、结算或人工复核的
+          持久化任务；
+        - 向仍在执行线程中的任务登记源路径停止信号，由存储适配器安全中断传输。
+
+        :return: 包含 ``cancelled``（已取消的待整理任务数）与 ``stopping``（已发停止信号的
+                 运行中任务数）的摘要字典
+        """
+        self._TransferChain__ensure_lease_runtime_state()
+        queue_obj = getattr(self, "_queue", None)
+        with self._worker_state_lock:
+            drained_tasks, running_paths = self._drain_queued_tasks_locked(queue_obj)
+
+        for task in drained_tasks:
+            if task.admission_task_id and task.lease_token:
+                self._TransferChain__forget_owned_lease(
+                    task.admission_task_id,
+                    task.lease_token,
+                )
+            self._finish_scrape_batch_task(task)
+
+        removed_waiting = (
+            self.jobview.clear_non_running_tasks()
+            if hasattr(self.jobview, "clear_non_running_tasks")
+            else 0
+        )
+
+        db_cancelled = 0
+        admissions = getattr(self, "_transfer_admissions", None)
+        cancel_all_fn = getattr(admissions, "cancel_all_unstarted", None)
+        if callable(cancel_all_fn):
+            db_cancelled = int(
+                cancel_all_fn(owner_id=getattr(self, "_worker_owner_id", None))
+            )
+
+        for path in running_paths:
+            runtime_stop_state.stop_transfer(path)
+
+        if queue_obj is not None:
+            self._TransferChain__settle_transfer_progress_if_idle()
+        cancelled_count = max(len(drained_tasks), db_cancelled, removed_waiting)
+        logger.info(
+            "已执行批量停止整理队列：取消 %s 个待整理任务，向 %s 个运行中任务发送停止信号",
+            cancelled_count,
+            len(running_paths),
+        )
+        return {
+            "cancelled": cancelled_count,
+            "stopping": len(running_paths),
+        }
+
+    def count_unclaimed_pending_tasks(self) -> int:
+        """
+        返回数据库中尚未载入内存队列的未开始待整理任务数量。
+
+        :return: 未认领且未开始的持久待整理任务数；查询异常或测试替身未实现时返回 0
+        """
+        admissions = getattr(self, "_transfer_admissions", None)
+        count_fn = getattr(admissions, "count_unclaimed_unstarted", None)
+        if not callable(count_fn):
+            return 0
+        try:
+            return int(count_fn())
+        except Exception as err:
+            logger.debug(f"统计未认领持久待整理任务失败：{err}")
+            return 0
 
     def _TransferChain__start_job_execution(self, task: TransferTask) -> None:
         """
@@ -1422,6 +1664,38 @@ class TransferQueueOwner(_TransferOwnerBase):
         self._finish_queue_item(task)
         self._TransferChain__settle_transfer_progress_if_idle()
 
+    def _prepare_queue_task_for_execution(self, task: TransferTask) -> bool:
+        """
+        在工作线程执行前校验取消标记并取得唯一执行租约。
+
+        :param task: 刚从内存队列取出的整理任务
+        :return: 可以继续进入整理执行返回 True；已取消或未取得租约返回 False
+        """
+        if task.admission_task_id and task.lease_token:
+            with self._worker_state_lock:
+                self._queued_lease_tokens.discard(
+                    (task.admission_task_id, task.lease_token)
+                )
+        if self._is_task_cancelled(task):
+            logger.info(f"整理任务已取消，跳过执行：{task.fileitem.name}")
+            self._discard_cancelled_queue_task(task)
+            return False
+        try:
+            self._TransferChain__claim_task_for_execution(task)
+        except TransferLeaseLostError as err:
+            logger.info(f"跳过未取得执行租约的整理任务：{err}")
+            self._TransferChain__release_task_claim(task, error=str(err))
+            self._finish_unclaimed_queue_task(task)
+            return False
+        except Exception as err:
+            logger.error(
+                f"整理任务 claim 失败，保留 durable admission：{err}"
+            )
+            self._finish_unclaimed_queue_task(task)
+            self._TransferChain__ensure_recovery_scheduler(immediate=False)
+            return False
+        return True
+
     def _TransferChain__start_transfer(self, stop_event: threading.Event) -> None:
         """
         处理当前 执行线程 代的队列，停止后不领取下一项任务。
@@ -1455,24 +1729,7 @@ class TransferQueueOwner(_TransferOwnerBase):
                     self._TransferChain__settle_transfer_progress_if_idle()
                     continue
 
-                if task.admission_task_id and task.lease_token:
-                    with self._worker_state_lock:
-                        self._queued_lease_tokens.discard(
-                            (task.admission_task_id, task.lease_token)
-                        )
-                try:
-                    self._TransferChain__claim_task_for_execution(task)
-                except TransferLeaseLostError as err:
-                    logger.info(f"跳过未取得执行租约的整理任务：{err}")
-                    self._TransferChain__release_task_claim(task, error=str(err))
-                    self._finish_unclaimed_queue_task(task)
-                    continue
-                except Exception as err:
-                    logger.error(
-                        f"整理任务 claim 失败，保留 durable admission：{err}"
-                    )
-                    self._finish_unclaimed_queue_task(task)
-                    self._TransferChain__ensure_recovery_scheduler(immediate=False)
+                if not self._prepare_queue_task_for_execution(task):
                     continue
 
                 fileitem = task.fileitem

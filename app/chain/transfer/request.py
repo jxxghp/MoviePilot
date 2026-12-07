@@ -471,6 +471,127 @@ class _TransferCandidatePlanner:
         """
         return list(self._deferred)
 
+    def _find_single_file_related_main(
+            self,
+            *,
+            current_item: FileItem,
+            sibling_main_items: List[FileItem],
+            sibling_extra_items: List[Tuple[FileItem, bool]],
+    ) -> Optional[FileItem]:
+        """
+        为单文件旁挂项查找同目录唯一主媒体；未指定媒体类型时，歌词可回退匹配同名音频。
+
+        :param current_item: 当前单文件整理项
+        :param sibling_main_items: 按当前批次类型筛出的同目录主媒体列表
+        :param sibling_extra_items: 同目录收集到的其余旁挂与音频文件
+        :return: 匹配到的唯一主媒体文件项；无匹配时返回 None
+        """
+        related_main_file_key = self._chain._get_related_main_file_key(
+            extra_fileitem=current_item,
+            main_fileitems=sibling_main_items,
+        )
+        related_main_fileitem = next(
+            (
+                main_item
+                for main_item in sibling_main_items
+                if self._chain._get_file_key(main_item) == related_main_file_key
+            ),
+            None,
+        )
+        if (
+                related_main_fileitem is not None
+                or self._batch_mtype is not None
+                or self._has_reliable_video_source()
+                or not self._chain._is_music_lyrics_file(current_item)
+        ):
+            return related_main_fileitem
+        audio_siblings = [
+            extra_item
+            for extra_item, _ in sibling_extra_items
+            if self._chain._is_audio_file(extra_item)
+        ]
+        related_audio_key = self._chain._get_related_main_file_key(
+            extra_fileitem=current_item,
+            main_fileitems=audio_siblings,
+        )
+        related_audio = next(
+            (
+                audio_item
+                for audio_item in audio_siblings
+                if self._chain._get_file_key(audio_item) == related_audio_key
+            ),
+            None,
+        )
+        if related_audio is not None:
+            self._batch_mtype = MediaType.MUSIC
+        return related_audio
+
+    def _should_skip_orphan_single_lyrics(
+            self,
+            *,
+            current_item: FileItem,
+            sibling_main_items: List[FileItem],
+    ) -> bool:
+        """
+        判断无主媒体可依附的单文件歌词是否应跳过，避免误按影视目标进入识别。
+
+        音乐批次中所有无归属歌词与多文件模式保持一致直接跳过；未指定类型且同目录
+        不存在任何主视频时，配置声明的歌词后缀同样不作为独立影视文件处理。
+
+        :param current_item: 当前单文件整理项
+        :param sibling_main_items: 同目录中的主媒体列表
+        :return: 应跳过该孤立歌词文件时返回 True
+        """
+        if self._batch_mtype == MediaType.MUSIC and self._chain._is_music_lyrics_file(current_item):
+            return True
+        return (
+            self._batch_mtype is None
+            and not self._has_reliable_video_source()
+            and self._chain._is_configured_lyrics_file(current_item)
+            and not sibling_main_items
+        )
+
+    def _plan_single_extra_file(
+            self,
+            *,
+            items: List[Tuple[FileItem, bool]],
+            current_item: FileItem,
+            sibling_main_items: List[FileItem],
+            sibling_extra_items: List[Tuple[FileItem, bool]],
+            download_history_repository: DownloadHistoryQueryPort,
+            inherited_map: Dict[Tuple[str, str], MetaBase],
+    ) -> Tuple[List[Tuple[FileItem, bool]], Dict[Tuple[str, str], MetaBase]]:
+        """
+        规划单文件旁挂项：继承同目录唯一主媒体上下文，或跳过孤立歌词文件。
+
+        :param items: 当前单文件整理项列表
+        :param current_item: 当前单文件旁挂项
+        :param sibling_main_items: 同目录主媒体列表
+        :param sibling_extra_items: 同目录其余旁挂及音频列表
+        :param download_history_repository: 下载历史查询端口
+        :param inherited_map: 待填充的元数据继承映射
+        :return: 规划后的整理项列表与继承元数据映射
+        """
+        related_main_fileitem = self._find_single_file_related_main(
+            current_item=current_item,
+            sibling_main_items=sibling_main_items,
+            sibling_extra_items=sibling_extra_items,
+        )
+        if related_main_fileitem:
+            main_meta = self._build_main_meta(
+                related_main_fileitem,
+                False,
+                download_history_repository,
+            )
+            if main_meta:
+                inherited_map[self._chain._get_file_key(current_item)] = deepcopy(main_meta)
+        elif self._should_skip_orphan_single_lyrics(
+                current_item=current_item,
+                sibling_main_items=sibling_main_items,
+        ):
+            return [], {}
+        return self._append_cue_companions(list(items), inherited_map)
+
     def _plan_file_items(
             self,
             items: List[Tuple[FileItem, bool]]
@@ -522,27 +643,14 @@ class _TransferCandidatePlanner:
                         or self._chain._is_audio_file(current_item)
                         or self._chain._is_music_lyrics_file(current_item)
                 ):
-                    related_main_file_key = self._chain._get_related_main_file_key(
-                        extra_fileitem=current_item,
-                        main_fileitems=sibling_main_items,
+                    return self._plan_single_extra_file(
+                        items=items,
+                        current_item=current_item,
+                        sibling_main_items=sibling_main_items,
+                        sibling_extra_items=sibling_extra_items,
+                        download_history_repository=download_history_repository,
+                        inherited_map=inherited_map,
                     )
-                    related_main_fileitem = next(
-                        (
-                            main_item
-                            for main_item in sibling_main_items
-                            if self._chain._get_file_key(main_item) == related_main_file_key
-                        ),
-                        None,
-                    )
-                    if related_main_fileitem:
-                        main_meta = self._build_main_meta(
-                            related_main_fileitem,
-                            False,
-                            download_history_repository,
-                        )
-                        if main_meta:
-                            inherited_map[self._chain._get_file_key(current_item)] = deepcopy(main_meta)
-                    return self._append_cue_companions(list(items), inherited_map)
 
         if not main_items:
             remaining = [

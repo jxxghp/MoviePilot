@@ -643,3 +643,65 @@ class TransferPendingOper(DbOper):
                 now_utc=now_utc,
             )
         )
+
+    def stage_cancel_unstarted_by_identity(
+            self,
+            *,
+            storage: str,
+            src_path: str,
+            owner_id: Optional[str],
+            now_time: str,
+    ) -> int:
+        """
+        暂存指定源文件的未开始持久整理任务删除。
+
+        :param storage: 源文件存储标识
+        :param src_path: 源文件规范路径
+        :param owner_id: 当前进程租约拥有者标识
+        :param now_time: 当前 UTC 时间
+        :return: 实际删除的记录数
+        """
+        return self._execute_sync_write(
+            lambda session: TransferPending.cancel_unstarted_by_identity(
+                session,
+                storage=storage,
+                src_path=src_path,
+                owner_id=owner_id,
+                now_time=now_time,
+            )
+        )
+
+    def stage_cancel_all_unstarted(
+            self,
+            *,
+            owner_id: Optional[str],
+            now_time: str,
+    ) -> int:
+        """
+        暂存批量删除所有未开始持久整理任务。
+
+        :param owner_id: 当前进程租约拥有者标识
+        :param now_time: 当前 UTC 时间
+        :return: 实际删除的记录数
+        """
+        return self._execute_sync_write(
+            lambda session: TransferPending.cancel_all_unstarted(
+                session,
+                owner_id=owner_id,
+                now_time=now_time,
+            )
+        )
+
+    def count_unclaimed_unstarted(self, *, now_time: str) -> int:
+        """
+        查询尚未认领的未开始持久整理任务数量。
+
+        :param now_time: 当前 UTC 时间
+        :return: 未认领且未开始的持久任务总数
+        """
+        return self._execute_sync_query(
+            lambda session: TransferPending.count_unclaimed_unstarted(
+                session,
+                now_time=now_time,
+            )
+        )

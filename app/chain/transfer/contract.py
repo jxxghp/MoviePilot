@@ -27,6 +27,7 @@ if TYPE_CHECKING:
         _success_target_files: Any
         _transfer_admissions: Any
         _owned_leases: Any
+        _cancel_all_epoch: int
         _worker_owner_id: str
         _worker_state_lock: Any
         download_history_repository: Any

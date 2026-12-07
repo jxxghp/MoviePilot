@@ -639,6 +639,33 @@ class TransferWorkflowOwner(_TransferOwnerBase):
         """
         return self._run_transfer_workflow(*args, **kwargs)
 
+    def _compose_cancel_aware_callback(
+        self,
+        continue_callback: Optional[Callable[[], bool]],
+        start_cancel_epoch: int,
+        *,
+        preview: bool,
+    ) -> Optional[Callable[[], bool]]:
+        """
+        将调用方取消回调与队列批量停止世代合并，使正在扫描或入队的大批次可即时中止。
+
+        :param continue_callback: 调用方原有的继续执行判断回调
+        :param start_cancel_epoch: 本次整理请求开始时的队列取消世代
+        :param preview: 是否处于预览模式；预览不关联后台队列停止世代
+        :return: 同时检查批量停止信号与原有回调的继续判断函数
+        """
+        if preview:
+            return continue_callback
+
+        def _should_continue() -> bool:
+            if getattr(self, "_cancel_all_epoch", 0) != start_cancel_epoch:
+                return False
+            if continue_callback is not None:
+                return bool(continue_callback())
+            return True
+
+        return _should_continue
+
     @capture_audio_metadata()
     def _run_transfer_workflow(
         self,
@@ -764,6 +791,12 @@ class TransferWorkflowOwner(_TransferOwnerBase):
 
         err_msgs: List[str] = []
         transfer_exclude_words = get_configured_system_config().get(SystemConfigKey.TransferExcludeWords)
+        start_cancel_epoch = getattr(self, "_cancel_all_epoch", 0)
+        continue_callback = self._compose_cancel_aware_callback(
+            continue_callback,
+            start_cancel_epoch,
+            preview=bool(preview),
+        )
 
         candidate_planner = _TransferCandidatePlanner(
             self,

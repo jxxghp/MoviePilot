@@ -686,3 +686,70 @@ class TransactionalTransferAdmissionRepository:
             except Exception:
                 transaction.rollback()
                 raise
+
+    def cancel_unstarted_by_identity(
+            self,
+            *,
+            storage: str,
+            src_path: str,
+            owner_id: Optional[str] = None,
+    ) -> int:
+        """
+        取消并删除指定源文件的未开始持久整理任务。
+
+        :param storage: 源文件存储标识
+        :param src_path: 源文件规范路径
+        :param owner_id: 当前进程租约拥有者标识；传入时允许清理本进程排队中的未开始任务
+        :return: 实际删除的记录数
+        """
+        if not storage or not src_path:
+            return 0
+        with self._session_factory() as session:
+            transaction = SqlAlchemyUnitOfWork(session)
+            try:
+                deleted = TransferPendingOper(db=session).stage_cancel_unstarted_by_identity(
+                    storage=storage,
+                    src_path=src_path,
+                    owner_id=owner_id,
+                    now_time=self._format_lease_time(self._lease_now()),
+                )
+                transaction.commit()
+                return deleted
+            except Exception:
+                transaction.rollback()
+                raise
+
+    def cancel_all_unstarted(
+            self,
+            *,
+            owner_id: Optional[str] = None,
+    ) -> int:
+        """
+        批量取消并删除所有未开始外部副作用的持久整理任务。
+
+        :param owner_id: 当前进程租约拥有者标识；传入时一并清理本进程已认领但未开始的任务
+        :return: 实际删除的记录数
+        """
+        with self._session_factory() as session:
+            transaction = SqlAlchemyUnitOfWork(session)
+            try:
+                deleted = TransferPendingOper(db=session).stage_cancel_all_unstarted(
+                    owner_id=owner_id,
+                    now_time=self._format_lease_time(self._lease_now()),
+                )
+                transaction.commit()
+                return deleted
+            except Exception:
+                transaction.rollback()
+                raise
+
+    def count_unclaimed_unstarted(self) -> int:
+        """
+        统计尚未被认领到内存队列的未开始持久整理任务数。
+
+        :return: 未认领且未开始的持久任务总数
+        """
+        with self._session_factory() as session:
+            return TransferPendingOper(db=session).count_unclaimed_unstarted(
+                now_time=self._format_lease_time(self._lease_now()),
+            )
