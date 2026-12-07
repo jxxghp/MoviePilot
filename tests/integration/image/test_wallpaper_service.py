@@ -179,11 +179,11 @@ def test_static_wallpaper_returns_local_or_remote_address_directly(monkeypatch):
 
 def test_wallpaper_settings_define_backward_compatible_defaults():
     """
-    未配置壁纸时保持无壁纸，轮换间隔和静态地址沿用兼容默认值。
+    默认壁纸来源为 TMDB，轮换间隔为 1 分钟，静态地址保持空值。
     """
-    assert ConfigModel.model_fields["WALLPAPER"].default == ""
-    assert ChainRuntimeConfig(media_extensions=()).wallpaper == ""
-    assert ConfigModel.model_fields["WALLPAPER_ROTATION_INTERVAL"].default == 15
+    assert ConfigModel.model_fields["WALLPAPER"].default == "tmdb"
+    assert ChainRuntimeConfig(media_extensions=()).wallpaper == "tmdb"
+    assert ConfigModel.model_fields["WALLPAPER_ROTATION_INTERVAL"].default == 60
     assert ConfigModel.model_fields["WALLPAPER_IMAGE_URL"].default is None
 
 

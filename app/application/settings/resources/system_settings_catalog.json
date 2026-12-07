@@ -1412,7 +1412,7 @@
       "source_file": "app/runtime/config.py"
     },
     "WALLPAPER": {
-      "description": "登录页面壁纸来源：空字符串表示无壁纸，另支持 tmdb/bing/mediaserver/customize/static",
+      "description": "壁纸来源：默认 tmdb（用于登录页与深色玻璃主界面），空字符串表示无壁纸，另支持 bing/mediaserver/customize/static",
       "group": "personalization",
       "source_file": "app/runtime/config.py"
     },
@@ -1422,7 +1422,7 @@
       "source_file": "app/runtime/config.py"
     },
     "WALLPAPER_ROTATION_INTERVAL": {
-      "description": "壁纸轮换间隔（秒），0 表示不轮换",
+      "description": "壁纸轮换间隔（秒），默认 60，0 表示不轮换",
       "group": "personalization",
       "source_file": "app/runtime/config.py"
     },
