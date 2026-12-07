@@ -51,14 +51,18 @@ from app.schemas.types import MediaSource, MediaType
 
 
 def _mock_response(payload: object, status_code: int = 200) -> Mock:
-    """构造简易 HTTP 响应桩对象。"""
+    """
+    构造可控制响应体和状态码的 HTTP 响应替身。
+    """
     resp = Mock(status_code=status_code)
     resp.json.return_value = payload
     return resp
 
 
 def _emby_config(http_mock: Mock) -> EmbyBrowseConfig:
-    """构造用于单测的 Emby 协议配置。"""
+    """
+    构造使用受控 HTTP 替身的 Emby 协议配置。
+    """
     return EmbyBrowseConfig(
         host="http://emby.test/",
         api_key="test-key",
@@ -334,8 +338,158 @@ def test_emby_browse_filters_detail_seasons_episodes_and_subtitles() -> None:
     assert http.delete_res.call_args.kwargs["params"]["PositionTicks"] == 2_400_000_000
 
 
+@pytest.mark.parametrize("server_type,api_prefix", [("emby", "emby/"), ("jellyfin", "")])
+@pytest.mark.parametrize("item_type", ["Movie", "Episode"])
+def test_emby_detail_expands_parts_without_mixing_media_versions(
+    server_type: str, api_prefix: str, item_type: str,
+) -> None:
+    """
+    分卷包含首段并遵循服务端顺序，后续 Video 条目不会混入多版本列表。
+
+    :param server_type: Emby 或 Jellyfin
+    :param api_prefix: 对应服务器的路由前缀
+    :param item_type: 主条目为电影或单集
+    """
+    http = Mock()
+    cfg = EmbyBrowseConfig(
+        host="http://media.test/", api_key="bound-token", user_id="viewer-1",
+        server_type=server_type, api_prefix=api_prefix, request_factory=lambda: http,
+        include_api_key_param=False,
+    )
+    http.get_res.side_effect = [
+        _mock_response({
+            "Id": "part-1", "Name": "第一段", "Type": item_type, "PartCount": 3,
+            "RunTimeTicks": 40_230_000, "Path": "/movies/cd1.mkv",
+            "MediaSources": [{"Id": "part-1"}, {"Id": "alternate-version"}],
+        }),
+        _mock_response({"Items": [
+            {"Id": "part-3", "Name": "服务端排序第一", "Type": "Video", "RunTimeTicks": 50_000_000,
+             "Path": "/movies/cd3.mkv", "MediaSources": [{"Id": "source-3"}]},
+            {"Id": "part-2", "Name": "服务端排序第二", "Type": "Video"},
+        ]}),
+    ]
+
+    detail = emby_item_detail(cfg, "part-1")
+
+    assert detail.part_count == 3
+    assert [part.model_dump() for part in detail.parts] == [
+        {"item_id": "part-1", "index": 1, "name": "第一段", "duration_ms": 4023,
+         "path": "/movies/cd1.mkv", "media_source_id": "part-1"},
+        {"item_id": "part-3", "index": 2, "name": "服务端排序第一", "duration_ms": 5000,
+         "path": "/movies/cd3.mkv", "media_source_id": "source-3"},
+        {"item_id": "part-2", "index": 3, "name": "服务端排序第二", "duration_ms": None,
+         "path": None, "media_source_id": None},
+    ]
+    assert [source.id for source in detail.media_sources] == ["part-1", "alternate-version"]
+    assert http.get_res.call_count == 2
+    assert http.get_res.call_args.args == (
+        f"http://media.test/{api_prefix}Videos/part-1/AdditionalParts", {"UserId": "viewer-1"},
+    )
+
+
+@pytest.mark.parametrize("part_count,expected", [(None, None), (1, 1), (0, None), (-1, None),
+                                                   (True, None), ("2", None), (2.5, None)])
+def test_emby_detail_only_fetches_parts_for_explicit_multipart_count(part_count: Any, expected: Any) -> None:
+    """
+    单文件、旧服务器及无效分卷数不增加远端查询，也不影响原有详情。
+
+    :param part_count: 上游报告的分卷数
+    :param expected: 归一后的分卷数
+    """
+    http = Mock()
+    http.get_res.return_value = _mock_response({
+        "Id": "movie", "Name": "电影", "Type": "Movie", "PartCount": part_count,
+    })
+
+    detail = emby_item_detail(_emby_config(http), "movie")
+
+    assert detail.title == "电影"
+    assert detail.part_count == expected
+    assert detail.parts == []
+    http.get_res.assert_called_once()
+
+
+@pytest.mark.parametrize("result", [
+    None, _mock_response({}, 404), _mock_response({}, 403), _mock_response({}, 500),
+    _mock_response({"Items": []}), _mock_response([]), _mock_response({"Items": {}}),
+    _mock_response({"Items": [None]}), _mock_response({"Items": [{"Name": "缺少标识"}]}),
+    _mock_response({"Items": [{"Id": "movie"}]}), RuntimeError("synthetic timeout"),
+])
+def test_emby_detail_keeps_primary_item_when_additional_parts_are_unavailable(result: Any) -> None:
+    """
+    分卷接口不可用或无法构造有效队列时保留主条目详情及多版本信息。
+
+    :param result: 分卷接口的失败或无效响应
+    """
+    http = Mock()
+    http.get_res.side_effect = [
+        _mock_response({"Id": "movie", "Name": "电影", "Type": "Movie", "PartCount": 2,
+                        "MediaSources": [{"Id": "movie"}]}),
+        result,
+    ]
+
+    detail = emby_item_detail(_emby_config(http), "movie")
+
+    assert detail.title == "电影"
+    assert detail.can_play is True
+    assert detail.part_count == 2
+    assert detail.parts == []
+    assert [source.id for source in detail.media_sources] == ["movie"]
+
+
+def test_emby_detail_uses_selected_version_item_for_its_own_parts() -> None:
+    """
+    用另一版本的媒体源标识重新查询详情时，首段和后续分卷均来自该版本。
+    """
+    http = Mock()
+    http.get_res.side_effect = [
+        _mock_response({"Id": "main", "Name": "默认版本", "Type": "Movie", "PartCount": 2,
+                        "MediaSources": [{"Id": "main"}, {"Id": "alternate"}]}),
+        _mock_response({"Items": [{"Id": "main-cd2", "Name": "默认版本第二段"}]}),
+        _mock_response({"Id": "alternate", "Name": "另一版本", "Type": "Movie", "PartCount": 2,
+                        "MediaSources": [{"Id": "alternate"}]}),
+        _mock_response({"Items": [{"Id": "alternate-cd2", "Name": "另一版本第二段"}]}),
+    ]
+    cfg = _emby_config(http)
+    main = emby_item_detail(cfg, "main")
+    selected = emby_item_detail(cfg, main.media_sources[1].id)
+
+    assert [part.item_id for part in main.parts] == ["main", "main-cd2"]
+    assert [part.item_id for part in selected.parts] == ["alternate", "alternate-cd2"]
+    assert http.get_res.call_args.args == (
+        "http://emby.test/emby/Videos/alternate/AdditionalParts", {"UserId": "user-1", "api_key": "test-key"},
+    )
+
+
+@pytest.mark.parametrize("path,expected", [
+    ("/movies/cd2.mkv", "/movies/cd2.mkv"),
+    ("https://cdn.test/cd2.mkv", "https://cdn.test/cd2.mkv"),
+    ("https://user:password@cdn.test/cd2.mkv", None),
+    ("https://cdn.test/cd2.mkv?api_key=test-key", None),
+    ("smb://user:password@media.test/cd2.mkv", None),
+])
+def test_emby_detail_parts_sanitize_remote_paths(path: str, expected: Any) -> None:
+    """
+    分卷保留可用路径，但不把媒体服务器密钥或远端账号密码返回客户端。
+
+    :param path: 分段条目报告的路径
+    :param expected: 允许返回客户端的路径
+    """
+    http = Mock()
+    http.get_res.side_effect = [
+        _mock_response({"Id": "movie", "Name": "电影", "Type": "Movie", "PartCount": 2}),
+        _mock_response({"Items": [{"Id": "cd2", "Path": path}]}),
+    ]
+
+    detail = emby_item_detail(_emby_config(http), "movie")
+
+    assert detail.parts[1].path == expected
+
+
 def test_plex_browse_detail_seasons_episodes_and_progress() -> None:
-    """验证 Plex 浏览、筛选、详情轨道解析、三层剧集、字幕流及进度回传。"""
+    """
+    验证 Plex 浏览、筛选、详情轨道解析、三层剧集、字幕流及进度回传。
+    """
     audio_stream = SimpleNamespace(streamType=2, index=1, codec="ac3", languageCode="eng", displayTitle="English 5.1", channels=6, default=True)
     ext_sub_stream = SimpleNamespace(streamType=3, id=901, index=2, codec="srt", languageCode="zho", displayTitle="中文", key="/library/streams/901")
     part = SimpleNamespace(id=55, container="mkv", size=123456, duration=3600000, streams=[audio_stream, ext_sub_stream])
@@ -399,6 +553,8 @@ def test_plex_browse_detail_seasons_episodes_and_progress() -> None:
     assert [(c.start_ms, c.title, c.image_url) for c in detail.chapters] == [(0, "片头", None), (60000, "正片", None)]
     movie.reload.assert_called_once_with(includeChapters=1)
     assert detail is not None
+    assert detail.part_count is None
+    assert detail.parts == []
     assert detail.tmdb_id == "603"
     assert detail.critic_rating == 83.0
     assert [(r.source, r.value, r.scale) for r in detail.ratings] == [
@@ -458,6 +614,11 @@ def test_mediaserver_browse_detail_and_server_subtitle_endpoints(monkeypatch: py
         title="第一集",
         resume_position_ms=30000,
         duration_ms=2400000,
+        part_count=2,
+        parts=[
+            {"item_id": "ep-1", "index": 1, "name": "第一段", "media_source_id": "src-1"},
+            {"item_id": "ep-1-cd2", "index": 2, "name": "第二段"},
+        ],
         media_sources=[
             MediaServerMediaSource(
                 id="src-1",
@@ -501,7 +662,14 @@ def test_mediaserver_browse_detail_and_server_subtitle_endpoints(monkeypatch: py
         assert browse["total_count"] == 1
         assert browse["items"][0]["unplayed_count"] == 8
         assert client.get("/api/v1/mediaserver/filters", params={"server": "Emby"}).json()["data"]["genres"] == ["科幻"]
-        assert client.get("/api/v1/mediaserver/detail", params={"server": "Emby", "itemid": "ep-1"}).json()["data"]["item_id"] == "ep-1"
+        detail_data = client.get(
+            "/api/v1/mediaserver/detail", params={"server": "Emby", "itemid": "ep-1"},
+        ).json()["data"]
+        assert detail_data["item_id"] == "ep-1"
+        assert detail_data["part_count"] == 2
+        assert [part["item_id"] for part in detail_data["parts"]] == ["ep-1", "ep-1-cd2"]
+        assert [part["index"] for part in detail_data["parts"]] == [1, 2]
+        assert [source["id"] for source in detail_data["media_sources"]] == ["src-1"]
         assert len(client.get("/api/v1/mediaserver/seasons", params={"server": "Emby", "itemid": "series-1"}).json()["data"]) == 1
         assert len(client.get("/api/v1/mediaserver/season-episodes", params={"server": "Emby", "itemid": "series-1", "season": 1}).json()["data"]) == 1
         assert client.post(
