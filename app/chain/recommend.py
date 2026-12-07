@@ -2,7 +2,9 @@
 影视和音乐推荐聚合、分页缓存与定期刷新。
 """
 
-from typing import Any, Callable, List, Optional, Protocol, Sequence, TypeVar
+import inspect
+from functools import wraps
+from typing import Any, Callable, List, Optional, Protocol, Sequence, TypeVar, cast
 
 # 导入时为 Pillow 注册 AVIF 解码能力，因此需要保留未直接引用的模块。
 import pillow_avif  # noqa: F401  # pylint: disable=unused-import
@@ -17,6 +19,7 @@ from app.domain.context import MusicInfo
 from app.foundation.singleton import Singleton
 from app.runtime.cache import cached, fresh
 from app.runtime.execution import log_execution_time
+from app.runtime.features import music_enabled
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.schemas.media import normalize_media_source
@@ -28,6 +31,34 @@ from app.schemas.types import (
 )
 
 _RecommendationFunction = TypeVar("_RecommendationFunction", bound=Callable[..., object])
+
+
+def _music_recommendation(function: _RecommendationFunction) -> _RecommendationFunction:
+    """
+    在推荐缓存读取前检查音乐开关，保留缓存以便重新开启时复用。
+    """
+    if inspect.iscoroutinefunction(function):
+        @wraps(function)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            """
+            音乐关闭时不进入异步榜单、来源或缓存分支。
+            """
+            if not music_enabled():
+                return []
+            return await function(*args, **kwargs)
+
+        return cast(_RecommendationFunction, async_wrapper)
+
+    @wraps(function)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        """
+        音乐关闭时不进入同步榜单、来源或缓存分支。
+        """
+        if not music_enabled():
+            return []
+        return function(*args, **kwargs)
+
+    return cast(_RecommendationFunction, wrapper)
 
 
 def _cached_recommendation(ttl: int, region: str) -> Callable[[_RecommendationFunction], _RecommendationFunction]:
@@ -201,6 +232,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         start = (normalized_page - 1) * normalized_count
         return cls._serialize_medias(medias[start:start + normalized_count])
 
+    @_music_recommendation
     def music_chart(
             self,
             range_name: str,
@@ -224,6 +256,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
             with_cover=with_cover,
         )
 
+    @_music_recommendation
     async def async_music_chart(
             self,
             range_name: str,
@@ -247,6 +280,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
             with_cover=with_cover,
         )
 
+    @_music_recommendation
     async def async_music_fresh_releases(
             self,
             days: int = 14,
@@ -274,6 +308,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
             with_cover=with_cover,
         )
 
+    @_music_recommendation
     def music_discover(
             self,
             media_source: MediaSource,
@@ -292,6 +327,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         request = self._music_discover_request(page, count, entity, mode, tags, sort)
         return DoubanChain().music_discover(**request)
 
+    @_music_recommendation
     async def async_music_discover(
             self,
             media_source: MediaSource,
@@ -360,8 +396,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
             self.douban_tv_animation,
             self.douban_movie_hot,
             self.douban_tv_hot,
-            self.music_weekly,
-            self.music_douban,
+            *([self.music_weekly, self.music_douban] if music_enabled() else []),
         ]
 
         recommends = []
@@ -475,6 +510,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         )
         return self._serialize_medias(TmdbChain().tmdb_discover(**request))
 
+    @_music_recommendation
     @log_execution_time(logger=logger)
     @_cached_recommendation(ttl=recommend_ttl, region=recommend_cache_region)
     def music_weekly(self, page: Optional[int] = 1, count: Optional[int] = 30) -> List[dict[str, Any]]:
@@ -489,6 +525,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         )
         return self._serialize_medias(medias)
 
+    @_music_recommendation
     @log_execution_time(logger=logger)
     @_cached_recommendation(ttl=recommend_ttl, region=recommend_cache_region)
     def music_douban(
@@ -719,6 +756,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         )
         return self._serialize_medias(movies)
 
+    @_music_recommendation
     @log_execution_time(logger=logger)
     @_cached_recommendation(ttl=recommend_ttl, region=recommend_cache_region)
     async def async_music_weekly(self, page: Optional[int] = 1, count: Optional[int] = 30) -> List[dict[str, Any]]:
@@ -733,6 +771,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         )
         return self._serialize_medias(medias)
 
+    @_music_recommendation
     @log_execution_time(logger=logger)
     @_cached_recommendation(ttl=recommend_ttl, region=recommend_cache_region)
     async def async_music_douban(

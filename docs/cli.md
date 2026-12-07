@@ -541,6 +541,13 @@ moviepilot config set MUSIC_RELEASE_SCRIPT_PRIORITY Hans,Hant,Latn
 moviepilot config set MUSIC_TRACK_MATCH fallback_ignore_duration
 ```
 
+音乐总开关 `MUSIC_ENABLE` 默认开启，可在网页“设定 → 高级设置 → 媒体”维护，也可使用
+`moviepilot config set MUSIC_ENABLE false` 关闭。保存后立即停止接纳音乐搜索、订阅、推荐、整理及音乐库同步，
+网页和原生 App 隐藏音乐入口、来源及专属设置；已保存的订阅、历史和配置保留，重新开启后恢复使用。
+关闭时纯音乐 PT 站点的刷新、RSS、索引及宿主网络 SDK 访问被屏蔽，混合站点的影视功能保持可用。
+CookieCloud 不自动探测或添加纯音乐站点，也不会重新创建已停用站点；需要音乐站点时请手工添加。
+插件通过宿主模块及网络 SDK 调用时遵循相同约束；自行使用第三方网络库的插件需单独停用相关任务。
+
 `MUSIC_LOCAL_COVER_ENABLE` 开启时，下载器监控和文件系统监控的自动音乐整理会同步同目录中
 符合 `MUSIC_COVER_FILE_PATTERNS` 的封面，再由刮削按在线优先、本地回退的顺序写入音轨。
 封面须在该次规划时已存在，并能关联到唯一专辑；后来才落盘的封面需要重新提交专辑目录整理。

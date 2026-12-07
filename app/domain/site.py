@@ -20,6 +20,21 @@ _RSS_AUTH_PARAMS = frozenset({
 _RSS_TIME_PARAMS = frozenset({"timestamp", "expires", "expire", "expiry", "exp", "t"})
 
 
+def is_music_only_site(site: Mapping[str, object]) -> bool:
+    """
+    根据资源声明识别纯音乐站点，包含音乐分类的混合站点仍属于影视可用站点。
+
+    :param site: 本地站点资源定义或合并后的索引配置
+    :return: 明确声明为纯音乐站点时返回 True
+    """
+    media_type = getattr(site.get("media_type"), "value", site.get("media_type"))
+    if media_type in ("music", "音乐"):
+        return True
+    categories = site.get("category")
+    return bool(isinstance(categories, Mapping) and categories.get("music")
+                and not categories.get("movie") and not categories.get("tv"))
+
+
 def normalize_rss_link(value: object, base_url: str, *, broad: bool = False) -> Optional[str]:
     """
     将生成页里的 RSS 地址补全为 HTTP(S) 地址，拒绝空锚点和页面脚本。

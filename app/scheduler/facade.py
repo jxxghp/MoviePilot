@@ -66,6 +66,7 @@ class Scheduler(
         "COOKIECLOUD_PASSWORD",
         "COOKIECLOUD_ENABLE_LOCAL",
         "MEDIASERVER_SYNC_INTERVAL",
+        "MUSIC_ENABLE",
         SystemConfigKey.MediaServers.value,
         "SUBSCRIBE_SEARCH",
         "SUBSCRIBE_SEARCH_INTERVAL",

@@ -12,4 +12,4 @@ priority = 5
 
 [activation]
 policy = "bootstrap"
-watch = ["LRCLIB_BASE_URL"]
+watch = ["LRCLIB_BASE_URL", "MUSIC_ENABLE"]

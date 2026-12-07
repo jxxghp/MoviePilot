@@ -58,6 +58,7 @@ from app.domain.metainfo import MetaInfo
 from app.foundation.url import UrlUtils, url_origin_for_log
 from app.runtime.cache import FileCache
 from app.runtime.events import eventmanager
+from app.runtime.features import media_enabled
 from app.runtime.locks import downloader_task_locks
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
@@ -1107,6 +1108,8 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
             同一种子已在下载器中、本次目标文件之前被取消选择时，按用户这次的明确要求重新选中；
             自动流程（订阅、工作流、插件）保持默认值 False，尊重之前的取消
         """
+        if not media_enabled(getattr(context.media_info, "type", None)) or not media_enabled(getattr(context.torrent_info, "category", None)):
+            return (None, "音乐功能已关闭") if return_detail else None
         owner_identity = get_download_owner()
         authorization = get_download_authorization()
         # 下载处理中的回调不能继承本次任务的归属或授权复核。

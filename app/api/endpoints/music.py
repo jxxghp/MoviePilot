@@ -19,6 +19,7 @@ from app.chain.media import MediaChain
 from app.chain.musicbrainz import MusicBrainzChain
 from app.chain.recommend import RecommendChain
 from app.domain.context import MediaInfo, MusicAlbumInfo, MusicArtistInfo, MusicInfo
+from app.runtime.features import music_enabled
 from app.schemas.music import MusicAlbumInfo as _SchemaMusicAlbumInfo
 from app.schemas.music import MusicArtistInfo as _SchemaMusicArtistInfo
 from app.schemas.music import MusicInfo as _SchemaMusicInfo
@@ -30,7 +31,16 @@ from app.schemas.response import Response as _SchemaResponse
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.schemas.types import MediaSource, MediaType
 
-router = ResponseAPIRouter()
+
+def require_music_enabled() -> None:
+    """
+    关闭音乐时拒绝音乐 REST 请求，避免旧客户端或深链接继续触发业务。
+    """
+    if not music_enabled():
+        raise HTTPException(status_code=403, detail="音乐功能已关闭")
+
+
+router = ResponseAPIRouter(dependencies=[Depends(require_music_enabled)])
 
 CountParam = Annotated[int, Query(ge=1, le=100)]
 PageParam = Annotated[int, Query(ge=1)]

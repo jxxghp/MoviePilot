@@ -39,3 +39,18 @@ def test_build_mediaserver_sync_schedules_keeps_ids_stable():
 
     assert first[0]["id"] == second[0]["id"]
     assert first[0]["interval"] == second[0]["interval"] == 8
+
+
+def test_music_switch_removes_music_server_jobs_and_restores_them(monkeypatch):
+    """
+    关闭音乐时卸载专用音乐服务任务，重开后恢复，影视同步不受影响。
+    """
+    servers = [
+        MediaServerConf(name="video", type="emby", enabled=True),
+        MediaServerConf(name="music", type="navidrome", enabled=True),
+    ]
+    monkeypatch.setattr("app.scheduler.catalog.music_enabled", lambda: False)
+    assert [item["server"] for item in Scheduler._build_mediaserver_sync_schedules(servers, 6)] == ["video"]
+    monkeypatch.setattr("app.scheduler.catalog.music_enabled", lambda: True)
+    assert [item["server"] for item in Scheduler._build_mediaserver_sync_schedules(servers, 6)] == ["video", "music"]
+    assert "MUSIC_ENABLE" in Scheduler.CONFIG_WATCH

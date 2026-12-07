@@ -628,3 +628,26 @@ def test_music_artist_related_returns_relationship_text():
         media_id="artist-1",
         count=5,
     )
+
+
+@pytest.mark.asyncio
+async def test_disabled_music_api_rejects_requests_before_business_execution(monkeypatch):
+    """
+    旧客户端直调音乐 REST 接口时收到关闭状态，业务链不被构造。
+    """
+    import httpx
+    from fastapi import FastAPI
+
+    from app.api.endpoints import music as endpoint
+    from app.runtime.config import settings
+
+    app = FastAPI()
+    app.include_router(endpoint.router, prefix="/music")
+    app.dependency_overrides[endpoint.verify_token] = lambda: Mock()
+    chain = Mock(side_effect=AssertionError("音乐关闭时不能进入业务链"))
+    monkeypatch.setattr(endpoint, "MediaChain", chain)
+    monkeypatch.setattr(settings, "MUSIC_ENABLE", False)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        response = await client.post("/music/recognize", json={"media_source": "musicbrainz", "media_id": "fixture"})
+    assert response.status_code == 403
+    chain.assert_not_called()

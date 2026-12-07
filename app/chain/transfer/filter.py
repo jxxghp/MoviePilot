@@ -41,6 +41,7 @@ from app.domain.music import (
     music_track_title_is_weak,
     music_version_matches,
 )
+from app.runtime.features import media_enabled, music_enabled
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.schemas.file import FileItem
@@ -257,6 +258,8 @@ class _MusicFileFilterBase(_TransferOwnerBase):
         """
         判断是否为主要媒体文件
         """
+        if not media_enabled(mtype) or (not music_enabled() and self._is_audio_file(fileitem)):
+            return False
         if mtype == MediaType.MUSIC:
             if fileitem.type != "file" or not fileitem.extension:
                 return False

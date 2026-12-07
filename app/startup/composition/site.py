@@ -597,6 +597,10 @@ def configure_site_access_composition() -> None:
     """
     reset_site_access_composition()
     try:
+        from app.application.site.access import site_url_access_allowed
+        from app.runtime.network import configure_site_access_policy
+
+        configure_site_access_policy(site_url_access_allowed)
         configure_site_protocol_composition()
         configure_rss_ports(
             http=cast(RssHttpPort, _RssHttpAdapter()),
@@ -624,6 +628,9 @@ def reset_site_access_composition() -> None:
     """
     统一释放站点访问端口，支持重复 lifespan 与失败回滚。
     """
+    from app.runtime.network import configure_site_access_policy
+
+    configure_site_access_policy(None)
     reset_site_ports()
     reset_torrent_port()
     reset_cookie_ports()

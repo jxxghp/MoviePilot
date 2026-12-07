@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import inspect
 from typing import Generator
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -61,6 +62,62 @@ def isolated_recommend_cache() -> Generator[None, None, None]:
     clear_recommend_cache()
     yield
     clear_recommend_cache()
+
+
+@pytest.mark.parametrize(("method", "kwargs"), [
+    ("music_chart", {"range_name": "this_week"}),
+    ("async_music_chart", {"range_name": "this_week"}),
+    ("async_music_fresh_releases", {}),
+    ("music_discover", {"media_source": "doubanmusic"}),
+    ("async_music_discover", {"media_source": "doubanmusic"}),
+])
+@pytest.mark.asyncio
+async def test_disabled_music_recommendations_never_construct_source_chains(monkeypatch, method, kwargs):
+    """
+    关闭音乐后所有无缓存推荐入口均在构造来源链之前返回空列表。
+    """
+    monkeypatch.setattr("app.runtime.config.settings.MUSIC_ENABLE", False)
+    forbidden = Mock(side_effect=AssertionError("不得构造音乐推荐来源"))
+    monkeypatch.setattr("app.chain.recommend.ListenBrainzChain", forbidden)
+    monkeypatch.setattr("app.chain.recommend.DoubanChain", forbidden)
+    result = getattr(RecommendChain(), method)(**kwargs)
+    if inspect.isawaitable(result):
+        result = await result
+    assert result == []
+    forbidden.assert_not_called()
+
+
+@pytest.mark.parametrize(("method", "provider"), [
+    ("music_weekly", "music_chart"),
+    ("async_music_weekly", "async_music_chart"),
+    ("music_douban", "music_discover"),
+    ("async_music_douban", "async_music_discover"),
+])
+@pytest.mark.asyncio
+async def test_disabled_music_hides_cached_recommendations_and_preserves_reopen_cache(monkeypatch, method, provider):
+    """
+    已缓存音乐榜单关闭后也不可读，重开恢复原缓存且不重新访问来源。
+    """
+    chain = RecommendChain()
+    item = MusicInfo(media_source="musicbrainz", media_id="album-1", title="已缓存音乐")
+    call = AsyncMock(return_value=[item]) if method.startswith("async_") else Mock(return_value=[item])
+    monkeypatch.setattr(chain, provider, call)
+    monkeypatch.setattr("app.runtime.config.settings.MUSIC_ENABLE", True)
+
+    async def read_page():
+        """
+        通过同一公开调用读取同步或异步推荐页。
+        """
+        result = getattr(chain, method)(page=1)
+        return await result if inspect.isawaitable(result) else result
+
+    original = await read_page()
+    assert original[0]["title"] == "已缓存音乐"
+    monkeypatch.setattr("app.runtime.config.settings.MUSIC_ENABLE", False)
+    assert await read_page() == []
+    monkeypatch.setattr("app.runtime.config.settings.MUSIC_ENABLE", True)
+    assert await read_page() == original
+    assert call.call_count == 1
 
 
 @pytest.mark.parametrize(

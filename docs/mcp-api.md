@@ -145,6 +145,14 @@ Server 使用独立 SQL 表长期保存关系，不属于识别缓存清理范�
 和 Authorization 区分缓存变体；切换身份后重新校验访问。其它业务 API
 继续按 `no-store` 读取。
 
+### 音乐功能开关
+
+`GET /api/v1/system/global/user` 为登录用户返回 `MUSIC_ENABLE`，缺省为 `true`。
+管理员通过现有设置或环境配置接口保存该布尔值，立即生效；关闭时 `/music/*`、音乐推荐及 Agent 音乐推荐返回 `403`，
+音乐来源不出现在 `media.source` 目录中，音乐业务及纯音乐站点请求被停止。
+沿用现有设置 operation，不新增 MCP 工具；开关不删除已有音乐订阅、历史和配置。
+关闭期间不读取原有音乐榜单缓存，重开后可继续使用缓存；推荐来源目录同时隐藏音乐来源。
+
 ### 音乐资源人工候选
 
 `GET /api/v1/search/media/{media_id}` 及对应 `/stream` 接口在显式设置

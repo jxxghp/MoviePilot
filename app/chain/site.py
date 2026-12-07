@@ -17,6 +17,7 @@ from app.application.configuration import get_configured_system_config
 from app.application.messaging.site import SiteInteractionHandler
 from app.application.rss import RssHelper, ensure_site_rss
 from app.application.security.cookie import CookieHelper
+from app.application.site.access import site_access_allowed, site_url_access_allowed
 from app.application.site.contract import (
     SiteCookieLoginSource,
     SiteMutation,
@@ -291,6 +292,8 @@ class SiteChain(InteractionChainMixin, ChainBase):
         :param site:  站点
         :return: 用户数据
         """
+        if site and not site_access_allowed(site):
+            return None
         userdata: SiteUserData = self.run_module("refresh_userdata", site=site)
         if userdata and userdata.userid and site:
             domain = site_domain(
@@ -373,7 +376,8 @@ class SiteChain(InteractionChainMixin, ChainBase):
         """
         any_site_updated = False
         result: dict[str, SiteUserData] = {}
-        sites = [site for site in SitesHelper().get_indexers() if site.get("is_active")]
+        sites = [site for site in SitesHelper().get_indexers()
+                 if site.get("is_active") and site_access_allowed(site)]
         total_num = len(sites)
         if progress_callback:
             progress_callback(
@@ -544,6 +548,13 @@ class SiteChain(InteractionChainMixin, ChainBase):
         """
         处理单个域名，并返回计数与是否继续发送更新事件。
         """
+        if site_info and not site_info.is_active:
+            return 0, 0, 0, False
+        if indexer and (not site_access_allowed(indexer) or (
+            site_info is None and site_rules.is_music_only_site(indexer)
+        )):
+            # 纯音乐站点由用户手工接入，CookieCloud 不发起探测或自动创建。
+            return 0, 0, 0, False
         if site_info and site_info.is_active:
             status, _ = self.test(domain)
             if status:
@@ -776,6 +787,8 @@ class SiteChain(InteractionChainMixin, ChainBase):
         :param url: 站点域名
         :return: 是否连通及连接成功提示或失败原因
         """
+        if not site_url_access_allowed(url):
+            return False, "音乐功能已关闭"
         domain = site_domain(url)
         repository = self.site_repository
         site_info = repository.get_by_domain(domain)

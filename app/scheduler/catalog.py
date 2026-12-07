@@ -24,6 +24,7 @@ from app.application.scheduling import (  # noqa: E402
     JobSpec,
 )
 from app.runtime.execution import IdleCacheReleasingThreadPoolExecutor
+from app.runtime.features import music_enabled
 from app.runtime.scheduling import TimerUtils
 from app.scheduler.contract import _SchedulerOwnerBase
 from app.scheduler.services import SchedulerServices
@@ -141,7 +142,8 @@ class SchedulerCatalogOwner(_SchedulerOwnerBase):
         schedules: List[_MediaServerSchedule] = []
         job_ids: set[str] = set()
         for mediaserver in mediaservers:
-            if not mediaserver or not mediaserver.enabled or not mediaserver.name:
+            if (not mediaserver or not mediaserver.enabled or not mediaserver.name
+                    or (not music_enabled() and mediaserver.type == "navidrome")):
                 continue
             interval = cls._get_mediaserver_sync_interval(
                 mediaserver=mediaserver,

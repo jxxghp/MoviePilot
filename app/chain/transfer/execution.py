@@ -41,6 +41,7 @@ from app.chain.transfer.records import apply_download_history_classification
 from app.domain.context import MediaInfo, MusicInfo
 from app.domain.media import is_music_media_source
 from app.domain.meta.metamusic import MetaMusic
+from app.runtime.features import media_enabled
 from app.runtime.log import logger
 from app.schemas.exception import StorageOperationUncertainError
 from app.schemas.transfer import TransferInfo
@@ -498,6 +499,8 @@ class TransferExecutionOwner(_TransferOwnerBase):
         """
         恢复准入时的 CUE 策略并执行，统一记录 checkpoint 前的失败或异常。
         """
+        if not media_enabled(getattr(task.mediainfo, "type", None)) or not media_enabled(task.mtype):
+            return False, "音乐功能已关闭"
         try:
             cue_enabled = cast(Optional[bool], task.planning_input.options.get("music_cue_enable")) if task.planning_input else None
             with use_music_cue(cue_enabled):

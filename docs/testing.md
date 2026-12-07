@@ -606,3 +606,13 @@ PR 的 architecture job 运行同一全量维护检查并上传报告，Git base
 - **PR 本地验证**：按上文「验证范围与维护者安排」选择 contributor 默认检查或已记录的维护者安排，统一处理证据复用与失败归属；需要断点、输出顺序或测试污染诊断时使用 `--serial`。确认受影响路径与零真实出站，准确标注验证范围；本地执行安排不改变 CI 的全量验证与复用合同。
 - **覆盖率门禁**：`Unit Tests with Coverage` jobs 会在 `v3` 的 PR、push 和手工触发中通过 `tests/run.py --exclude-architecture-gate --shard N/6` 并行采集覆盖率数据，`Coverage Report` 再合并全部分片并只读检查除 `app/plugins` 外全部 `app` Python 文件的逐文件低水位；已有文件覆盖率只能保持或提升，若可执行语句数减少且未覆盖行数不增加，也允许由此产生的比例下降；未覆盖行数增加仍判为回退。单独一行的 `...` 与 `pass` 一样属于无操作占位，不计入覆盖率，其他包含 `...` 的真实语句仍需覆盖。新文件必须达到至少 80%，同时上传 JSON / XML 工件。macOS 本地报告只用于诊断，不直接作为可提交基线。
 - 复现 CI 使用 `uv sync --locked`；主程序运行依赖位于 `[project].dependencies`，pytest 与覆盖率工具位于默认 `dev` 依赖组。
+
+### 音乐全局开关
+
+音乐开关默认开启并支持即时重载。关闭场景覆盖模块/插件调度前的拒绝、音乐订阅与整理、
+媒体库搜索和独立同步任务，以及网络 SDK 在创建请求前阻断纯音乐站点。混合站点和影视分支
+保持可用；CookieCloud 不自动探测/接入新发现的纯音乐站点，也不重新激活停用站点。
+`tests/application/site/test_site_access.py` 专门覆盖域名匹配与 SDK 边界，复用模块、音乐、
+媒体库及调度责任域的现有测试文件扩充关闭与重开场景，不替代真实站点账号验收。
+启动新增 `app.runtime.features`、`app.runtime.network`、`app.application.site.access` 三个
+策略模块；仅调整三个入口的模块数结构事实，各增加 3，保留原耗时记录与 3000ms 上限。

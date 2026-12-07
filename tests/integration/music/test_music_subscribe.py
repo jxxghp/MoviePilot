@@ -1603,3 +1603,21 @@ def test_refresh_enables_music_entry_fetch_when_music_subscribe_exists():
         chain.refresh()
 
     assert torrents_chain.refresh.call_args.kwargs["include_music"] is True
+
+
+def test_disabled_music_subscriptions_do_not_refresh_or_create(monkeypatch):
+    """
+    仅剩音乐订阅时不刷新任何站点，不自动追加音乐入口，也不接受新音乐订阅。
+    """
+    from app.runtime.config import settings
+
+    monkeypatch.setattr(settings, "MUSIC_ENABLE", False)
+    chain = object.__new__(SubscribeChain)
+    chain.subscription_repository = Mock()
+    chain.subscription_repository.list.return_value = [SimpleNamespace(type="音乐", state="R")]
+    assert chain.get_subscribed_sites() is None
+    assert chain.has_music_subscribe() is False
+    assert chain.add(title="fixture", year="2026", mtype=MediaType.MUSIC) == (None, "音乐功能已关闭")
+    assert asyncio.run(chain.async_add(title="fixture", year="2026", mtype=MediaType.MUSIC)) == (None, "音乐功能已关闭")
+    chain.subscription_repository.list.assert_called_once_with()
+    assert len(chain.subscription_repository.mock_calls) == 1

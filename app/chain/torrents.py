@@ -11,6 +11,7 @@ from app.application.configuration import (
     get_configured_system_config,
 )
 from app.application.rss import RssHelper, RssLinkResult, ensure_site_rss
+from app.application.site.access import site_access_allowed
 from app.application.site.observation import SiteSearchObservation, capture_site_search_observation
 from app.application.site.protocol import site_domain, torrent_resource_identity
 
@@ -30,6 +31,7 @@ from app.domain.meta.metamusic import MetaMusic
 from app.domain.metainfo import MetaInfo
 from app.foundation.url import UrlUtils
 from app.runtime.cache import cache_mutation
+from app.runtime.features import music_enabled
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.runtime.thread import ThreadHelper
@@ -133,6 +135,8 @@ class TorrentsChain(ChainBase):
 
         :param stype: 强制指定缓存类型，spider:爬虫缓存，rss:rss缓存
         """
+        if not music_enabled():
+            return {}
         stype = self._cache_type(stype)
         _video_file, music_file = self._cache_file_pair(stype)
         music_cache = self.load_cache(music_file) or {}
@@ -176,7 +180,7 @@ class TorrentsChain(ChainBase):
         stype = self._cache_type(stype)
         video_file, music_file = self._cache_file_pair(stype)
         torrents_cache = await self.async_load_cache(video_file) or {}
-        music_cache = await self.async_load_cache(music_file) or {}
+        music_cache = (await self.async_load_cache(music_file) or {}) if music_enabled() else {}
 
         # 兼容性处理：为旧版本的Context对象补齐新增候选识别字段
         self._ensure_context_compatibility(torrents_cache, stype=stype)
@@ -575,7 +579,7 @@ class TorrentsChain(ChainBase):
         """
         torrents.sort(key=lambda item: item.pubdate or "", reverse=True)
         video = [item for item in torrents if item.category != MediaType.MUSIC.value]
-        music = [item for item in torrents if item.category == MediaType.MUSIC.value]
+        music = [item for item in torrents if item.category == MediaType.MUSIC.value] if music_enabled() else []
         return video[:self.runtime_config.refresh_batch_size], music[:self.runtime_config.refresh_batch_size]
 
     def _commit_refresh_resources(
@@ -592,6 +596,8 @@ class TorrentsChain(ChainBase):
         contexts: List[Context] = []
         with cache_mutation("torrent-snapshots"):
             for filename, torrents in zip(self._cache_file_pair(stype), resources):
+                if filename == self._cache_file_pair(stype)[1] and not music_enabled():
+                    continue
                 cache, stored = self._load_site_cache(filename, domain, stype)
                 if clear_site:
                     cache[domain] = []
@@ -619,6 +625,9 @@ class TorrentsChain(ChainBase):
         :param include_music: 是否追加音乐专用入口
         :return: 站点域名、该站最新共享候选和不含凭据的执行事实
         """
+        if not site_access_allowed(indexer):
+            return site_domain(indexer.get("domain")), [], {"status": "skipped"}
+        include_music = include_music and music_enabled()
         site_id = int(indexer["id"])
         domain = site_domain(indexer.get("domain"))
         with self._refresh_sites_lock:

@@ -9,6 +9,8 @@
 import asyncio
 from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
+
 from app.chain.acoustid import AcoustIdChain
 from app.chain.media import MediaChain
 from app.domain.context import MUSIC_ENTITY_ALBUM, MusicInfo
@@ -20,6 +22,37 @@ from app.modules.theaudiodb import TheAudioDbModule
 from app.modules.themoviedb import TheMovieDbModule
 from app.runtime.config import ConfigModel
 from app.schemas.types import MediaSource, MediaType
+
+
+@pytest.mark.parametrize(("method", "kwargs", "expected"), [
+    ("search_music", {"query": "fixture"}, []),
+    ("async_search_music", {"query": "fixture"}, []),
+    ("recognize_music_from_source", {"media_source": "musicbrainz", "media_id": "album-1"}, None),
+    ("async_recognize_music_from_source", {"media_source": "musicbrainz", "media_id": "album-1"}, None),
+    ("get_music_album", {"media_source": "musicbrainz", "media_id": "album-1"}, None),
+    ("async_get_music_album", {"media_source": "musicbrainz", "media_id": "album-1"}, None),
+    ("async_get_music_album_related", {"media_source": "musicbrainz", "media_id": "album-1"}, []),
+    ("async_get_music_artist", {"media_source": "musicbrainz", "media_id": "artist-1"}, None),
+    ("async_get_music_artist_albums", {"media_source": "musicbrainz", "media_id": "artist-1"}, []),
+    ("async_get_music_artist_related", {"media_source": "musicbrainz", "media_id": "artist-1"}, []),
+])
+@pytest.mark.asyncio
+async def test_disabled_music_catalog_never_resolves_or_calls_sources(monkeypatch, method, kwargs, expected):
+    """
+    关闭音乐后搜索、识别和详情入口在解析来源及调用模块前返回空结果。
+    """
+    monkeypatch.setattr("app.runtime.config.settings.MUSIC_ENABLE", False)
+    chain = MediaChain()
+    forbidden = Mock(side_effect=AssertionError("关闭音乐后不得调用来源或模块"))
+    for boundary in ("_music_source_chain", "_music_catalog", "search", "async_search"):
+        monkeypatch.setattr(chain, boundary, forbidden)
+
+    result = getattr(chain, method)(**kwargs)
+    if asyncio.iscoroutine(result):
+        result = await result
+
+    assert result == expected
+    forbidden.assert_not_called()
 
 
 def _music_info() -> MusicInfo:

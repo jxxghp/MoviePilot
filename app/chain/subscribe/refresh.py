@@ -36,6 +36,7 @@ from app.domain.context import (
 from app.domain.meta.metabase import MetaBase
 from app.runtime.events import eventmanager
 from app.runtime.execution import await_task_to_terminal
+from app.runtime.features import media_enabled
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.runtime.tasks import get_task_registry
@@ -210,7 +211,7 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
         repository = self.subscription_repository
         # 检查订阅前先核对待确认提交，确保延迟出现在下载器的任务及时补记历史并更新订阅状态。
         _reconcile_pending_downloads_if_available(self)
-        subscribes = repository.list()
+        subscribes = [item for item in repository.list() if media_enabled(item.type)]
         if mtype is not None:
             subscribes = [subscribe for subscribe in subscribes if subscribe.type == mtype]
         fresh_fact_lease = FreshFactLease()
@@ -763,6 +764,8 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
         """
         按主程序口径重新计算并持久化订阅进度。
         """
+        if not media_enabled(subscribe.type):
+            return {}
         if subscribe.type != MediaType.TV.value:
             return {"scene": scene, "updated": False, "fields": [], "reason": "unsupported_subscribe_type"}
 

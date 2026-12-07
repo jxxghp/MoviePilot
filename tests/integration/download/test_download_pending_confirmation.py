@@ -711,7 +711,7 @@ def test_transfer_chain_reconciles_pending_before_scanning_completed_torrents():
 
     original_helper = transfer_queue.DirectoryHelper
     transfer_queue.DirectoryHelper = lambda: SimpleNamespace(
-        get_download_dirs=lambda: [SimpleNamespace(monitor_type="downloader")]
+        get_download_dirs=lambda: [SimpleNamespace(monitor_type="downloader", media_type=None)]
     )
     try:
         chain.process()
