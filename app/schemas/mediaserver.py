@@ -426,6 +426,19 @@ class MediaServerMediaSource(BaseModel):
     chapters: List[MediaServerChapter] = Field(default_factory=list, description="该播放版本单独提供的章节；未提供时为空列表")
 
 
+class MediaServerPartItem(BaseModel):
+    """
+    分卷作品中可独立播放的一段，使用自己的条目标识读取流、轨道和播放进度。
+    """
+
+    item_id: str = Field(description="该分段自身的媒体服务器条目标识")
+    index: int = Field(ge=1, description="从 1 开始的播放顺序，首段为 1")
+    name: Optional[str] = Field(default=None, description="服务端提供的分段名称")
+    duration_ms: Optional[int] = Field(default=None, description="该分段时长（毫秒）；未提供时为 None")
+    path: Optional[str] = Field(default=None, description="服务端提供的分段文件路径；含服务端密钥或内嵌账号密码的远端地址不返回")
+    media_source_id: Optional[str] = Field(default=None, description="该分段自身的默认媒体源标识；未提供时由播放接口选择")
+
+
 class MediaServerPerson(BaseModel):
     """
     媒体服务器条目关联的演职员信息。
@@ -535,6 +548,11 @@ class MediaServerItemDetail(MediaServerBrowseItem):
     season_count: Optional[int] = Field(default=None, description="剧集总季数")
     episode_count: Optional[int] = Field(default=None, description="剧集或当前季总集数")
     media_sources: List[MediaServerMediaSource] = Field(default_factory=list, description="可播放的多版本及音轨字幕轨道列表")
+    part_count: Optional[int] = Field(default=None, ge=1, description="服务端报告的当前条目总分卷数，包含首段；未提供或无效时为 None")
+    parts: List[MediaServerPartItem] = Field(
+        default_factory=list,
+        description="当前条目的完整分卷队列，含首段并按服务端顺序排列；单文件或分卷查询不可用时为空",
+    )
     chapters: List[MediaServerChapter] = Field(default_factory=list, description="条目默认播放版本的章节，按起点升序排列")
     ratings: List[MediaServerRatingItem] = Field(default_factory=list, description="媒体服务器返回的多来源评分列表")
     play_url: Optional[str] = Field(default=None, description="媒体服务器网页跳转地址")

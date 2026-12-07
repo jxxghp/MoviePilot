@@ -179,6 +179,17 @@ Emby 系使用实际查询用户在当前剧集或季上的 `UserData.UnplayedIt
 六小时后失效且不包含明文路径的 `file.` 条目标识。文件被替换或当前登录用户不匹配时票据失效。
 整理历史播放成功记录时使用目标文件，失败记录使用源文件；不会把媒体库目录或剧集系列作为播放对象。
 
+`GET /api/v1/mediaserver/detail?server=...&itemid=...` 的 Emby/Jellyfin 详情返回
+`part_count`（包含首段的总段数，未知时为 `null`）与 `parts`（包含首段的完整分卷队列）。
+每段包含自身的 `item_id`、从 1 开始的 `index`、可选 `name`、`duration_ms`、`path` 和
+`media_source_id`；顺序沿用服务器 `AdditionalParts` 的返回顺序。单文件、不支持分卷接口、
+空结果或分卷查询失败时 `parts=[]`，其余详情和多版本 `media_sources` 保持正常。
+客户端可按顺序把 `parts` 展开进播放队列，每段用自己的 `item_id` 及可选 `media_source_id`
+调用现有 `stream-info`，轨道和播放进度也按各段条目独立处理。
+Emby/Jellyfin 选择另一版本时，应先用该版本的媒体源 ID（即它自身的条目 ID）重新查询
+`detail`，再取该版本的 `parts`，不要沿用默认版本的分卷。该接口提供发现能力；选段和自动连播
+需要客户端接入队列。`PartCount` 是条目属性，不应作为 Jellyfin 的 `Fields` 枚举值请求。
+
 `GET /api/v1/mediaserver/stream-info?itemid=...` 按已入库媒体服务器条目返回 `content_url`
 、可选 `strm_url`、媒体类型、所属媒体服务器 `server` 和同目录同基础文件名的外挂字幕清单；音频条目还会返回表演者、专辑和可选 LRC 歌词地址。
 当条目对应无内嵌账号密码的 HTTP(S) `.strm` 媒体源时，`strm_url` 提供规范化后的客户端直链地址（供 App 优先直连播放并在不可达时回退 `content_url`）；普通媒体文件及需要服务端密钥鉴权的原始流不填充 `strm_url`，响应始终不包含本机文件路径或媒体服务器密钥。`POST /api/v1/mediaserver/stream-info/music` 接收
