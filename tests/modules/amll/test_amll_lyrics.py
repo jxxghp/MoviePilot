@@ -9,17 +9,20 @@ from app.domain.context import MusicLyrics
 from app.modules.amll.lyrics import parse_lyrics
 
 
-def _document(body: str, *, head: str = "", root_attributes: str = "") -> str:
+def _document(
+    body: str, *, head: str = "", root_attributes: str = "", namespace_reset: bool = False,
+) -> str:
     """
     用合成歌词构造符合 AMLL 命名空间的测试文档，避免访问真实歌词源。
     """
+    div_attributes = ' xmlns=""' if namespace_reset else ""
     return (
         '<tt xmlns="http://www.w3.org/ns/ttml" '
         'xmlns:ttm="http://www.w3.org/ns/ttml#metadata" '
         'xmlns:tts="http://www.w3.org/ns/ttml#styling" '
         'xmlns:itunes="http://itunes.apple.com/lyric-ttml-extensions" '
         f'xml:lang="en" {root_attributes}>'
-        f'<head>{head}</head><body dur="05:00.000"><div>{body}</div></body></tt>'
+        f'<head>{head}</head><body dur="05:00.000"><div{div_attributes}>{body}</div></body></tt>'
     )
 
 
@@ -33,7 +36,8 @@ def _parse(content: str):
     )
 
 
-def test_word_ttml_preserves_times_spaces_and_removes_auxiliary_tracks() -> None:
+@pytest.mark.parametrize("namespace_reset", [False, True])
+def test_word_ttml_preserves_times_spaces_and_removes_auxiliary_tracks(namespace_reset) -> None:
     """
     逐词歌词保留主唱绝对时轴和英文空格，不混入三类辅助声音或头部翻译。
     """
@@ -48,6 +52,7 @@ def test_word_ttml_preserves_times_spaces_and_removes_auxiliary_tracks() -> None
         '</p>',
         head='<metadata><translation><p begin="1" end="3">Sidecar</p>'
         '</translation></metadata>',
+        namespace_reset=namespace_reset,
     ))
 
     assert lyrics is not None
@@ -123,7 +128,8 @@ def test_word_internal_spaces_survive_formatted_document() -> None:
     assert yaml.safe_load(lyrics.lyricsfile)["lines"][0]["words"][0]["text"] == "Example "
 
 
-def test_nested_styles_keep_finest_word_times_and_exclude_ruby_annotations() -> None:
+@pytest.mark.parametrize("namespace_reset", [False, True])
+def test_nested_styles_keep_finest_word_times_and_exclude_ruby_annotations(namespace_reset) -> None:
     """
     嵌套样式不重复文本，Ruby 注音不混入主唱句子，词级时轴保持最细粒度。
     """
@@ -131,13 +137,31 @@ def test_nested_styles_keep_finest_word_times_and_exclude_ruby_annotations() -> 
         '<p begin="10" end="12"><span begin="10" end="12">'
         '<span begin="10" end="11"><span tts:ruby="base">示</span>'
         '<span tts:ruby="textContainer"><span tts:ruby="text">shi</span></span></span>'
-        '<span begin="11" end="12">例</span></span></p>'
+        '<span begin="11" end="12">例</span></span></p>',
+        namespace_reset=namespace_reset,
     ))
 
     assert lyrics is not None
     assert lyrics.plain_lyrics == "示例"
     assert lyrics.quality_rank == 4
     assert len(yaml.safe_load(lyrics.lyricsfile)["lines"][0]["words"]) == 2
+
+
+def test_mixed_namespaces_preserve_line_order_and_exclude_foreign_elements() -> None:
+    """
+    同一正文可混用默认和空命名空间，未知命名空间的行与片段仍不作为歌词。
+    """
+    lyrics = _parse(_document(
+        '<p begin="1" end="2">First</p>'
+        '<div xmlns=""><p begin="2" end="3"><span>Second</span><br/>'
+        '<span xmlns="urn:foreign">Foreign span</span><span>line</span></p>'
+        '<p xmlns="urn:foreign" begin="3" end="4">Foreign line</p></div>'
+        '<p begin="3" end="4">Third</p>'
+    ))
+
+    assert lyrics is not None
+    assert lyrics.synced_lyrics == "[00:01.00]First\n[00:02.00]Second line\n[00:03.00]Third"
+    assert lyrics.quality_rank == 3
 
 
 def test_word_times_can_supply_missing_line_time() -> None:

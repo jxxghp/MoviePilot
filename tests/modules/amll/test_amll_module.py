@@ -141,14 +141,16 @@ def test_capability_root_export_preserves_module_identity() -> None:
 
 
 @pytest.mark.parametrize("music_type", [MusicInfo, MetaMusic])
+@pytest.mark.parametrize("namespace_reset", [False, True])
 def test_search_fetches_selected_native_detail_and_preserves_word_lyrics(
-    amll_runtime, music_type: type,
+    amll_runtime, music_type: type, namespace_reset: bool,
 ) -> None:
     """
     正确匹配后必须按 ID 取回 TTML，并转换为标准逐词候选。
     """
     search = _search(_song())
-    detail = _detail()
+    content = _TTML.replace('<div>', '<div xmlns="">') if namespace_reset else _TTML
+    detail = _detail(lyrics=content)
     amll_runtime.responses.extend([search, detail])
     result = amll_runtime.module.music_lyrics_candidates(music_type(
         title="测试歌曲", artists=["测试歌手"], album="测试专辑", duration=300,
