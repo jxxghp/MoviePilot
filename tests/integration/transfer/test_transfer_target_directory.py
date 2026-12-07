@@ -9,6 +9,7 @@ from unittest.mock import Mock, call
 import pytest
 
 from app.application.transfer.execution import TransferPlanningRejectedError
+from app.application.transfer.workflow import TransferPlanningInput
 from app.domain.context import MediaInfo
 from app.domain.meta.metabase import MetaBase
 from app.domain.metainfo import MetaInfo
@@ -209,6 +210,7 @@ def test_explicit_target_validation_uses_plugin_result_without_rendering_twice(
     assert not (tmp_path / "media").exists()
 
 
+@pytest.mark.parametrize("frozen", [False, True])
 @pytest.mark.parametrize(
     ("root_name", "template", "expected"),
     [
@@ -221,23 +223,30 @@ def test_explicit_target_validation_uses_plugin_result_without_rendering_twice(
 )
 def test_explicit_target_accepts_library_root_and_filename_only_template(
     transfer_context: TransferContext, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    root_name: str, template: str, expected: str,
+    root_name: str, template: str, expected: str, frozen: bool,
 ) -> None:
     """
-    根目录、相似但不同的目录及只生成文件名的模板保持原有路径合同。
+    合法目标保持原有路径合同，已冻结快照可省略文件类型且不能被校验改写。
     """
     fileitem, _meta, media, source_oper, _warning = transfer_context
     media.type, media.title, media.year = MediaType.TV, "吞噬星空", "2020"
     monkeypatch.setattr(settings, "TV_RENAME_FORMAT", template)
     target = tmp_path / "media" / root_name
+    planning_input = TransferPlanningInput(
+        source_fileitem=fileitem.model_dump(mode="json", exclude={"type"}),
+    ) if frozen else None
+    fingerprint = planning_input.fingerprint if planning_input else None
 
     checkpoint = FileManagerModule().plan_transfer(
         fileitem=fileitem, meta=MetaInfo("Swallowed.Star.S01E236.mkv"), mediainfo=media,
-        target_path=target, transfer_type="copy", source_oper=source_oper,
+        target_path=target, transfer_type="copy", source_oper=source_oper, planning_input=planning_input,
     )
 
     assert checkpoint.final_target_path == (target / expected).as_posix()
     assert checkpoint.items[0].target_path == checkpoint.final_target_path
+    if planning_input:
+        assert checkpoint.planning_input is planning_input
+        assert planning_input.fingerprint == fingerprint
     assert source_oper.mock_calls == []
     assert not (tmp_path / "media").exists()
 

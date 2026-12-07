@@ -707,7 +707,7 @@ class FileManagerModule(_ModuleBase):
             return
         relative_target = Path(checkpoint.final_target_path).relative_to(checkpoint.root_target_path)
         template_directories = (
-            relative_target.parts if checkpoint.planning_input.source_fileitem["type"] == "dir"
+            relative_target.parts if checkpoint.planning_input.source_fileitem.get("type") == "dir"
             else relative_target.parent.parts
         )
         for depth in range(1, min(len(target_path.parts), len(template_directories)) + 1):
