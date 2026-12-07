@@ -3,13 +3,16 @@ Agent 渠道流式输出的 start/stop owner 生命周期测试。
 """
 
 import asyncio
-from unittest.mock import AsyncMock, patch
+from typing import Any, Optional
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 from app.agent.callback import StreamingHandler
+from app.agent.contracts import ReplyMode
 from app.agent.orchestrator import MoviePilotAgent
-from app.agent.web import _get_web_agent_streaming_handler_type
+from app.agent.web import _get_web_agent_streaming_handler_type, _get_web_agent_type
+from app.application.messaging.interaction import InteractionKey
 from app.schemas.message import MessageResponse
 from app.schemas.types import NotificationChannel
 
@@ -174,6 +177,87 @@ def test_web_agent_does_not_duplicate_thinking_running_event() -> None:
     assert events and len(events) == 1
     assert events[0]["type"] == "thinking"
     assert events[0]["status"] == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thread_id", [None, "web-thread"])
+async def test_web_agent_execution_streams_with_reply_thread_context(
+    monkeypatch: pytest.MonkeyPatch, thread_id: Optional[str]
+) -> None:
+    """
+    真实 WebAgent 执行器应兼容带话题和无话题的流式启动，并完成输出与收尾。
+    """
+    outputs: list[str] = []
+    agent = _get_web_agent_type()(
+        session_id="web-agent:streaming-thread",
+        user_id="7",
+        channel=NotificationChannel.WebAgent.value,
+        source="web-agent",
+        replay_mode=ReplyMode.CAPTURE_ONLY,
+        output_callback=outputs.append,
+    )
+    if thread_id:
+        agent.interaction_address = InteractionKey(
+            channel=NotificationChannel.WebAgent,
+            instance="web-agent",
+            actor="7",
+            conversation="web-conversation",
+            thread=thread_id,
+        )
+    monkeypatch.setattr(agent, "_create_agent", AsyncMock(return_value=object()))
+    monkeypatch.setattr(agent, "_learning_enabled", lambda: False)
+    monkeypatch.setattr(agent, "_should_persist_agent_chat", lambda: False)
+    save_display = AsyncMock()
+    execution_notice = AsyncMock()
+    usage_event = Mock()
+    monkeypatch.setattr(agent, "_save_assistant_display_message_once", save_display)
+    monkeypatch.setattr(agent, "_dispatch_execution_notice", execution_notice)
+    monkeypatch.setattr(agent, "_recover_interrupted_agent", AsyncMock())
+    monkeypatch.setattr(agent, "_send_agent_tokens_usage_event", usage_event)
+
+    async def stream_tokens(**kwargs: Any) -> None:
+        """
+        用确定的模型增量驱动真实 Web 流式处理器，保留执行器的启动和收尾路径。
+        """
+        handler = kwargs["stream_handler"]
+        assert handler is agent.stream_handler
+        assert handler._streaming_enabled is True
+        assert handler._thread_id == thread_id
+        assert handler._flush_task is None
+        kwargs["on_token"]("你")
+        kwargs["on_token"]("好")
+
+    monkeypatch.setattr(agent, "_stream_agent_tokens", stream_tokens)
+
+    await agent._execute_agent([])
+
+    assert outputs == ["你", "好"]
+    assert agent._streamed_output == "你好"
+    assert agent.stream_handler._streaming_enabled is False
+    assert agent.stream_handler._flush_task is None
+    save_display.assert_awaited_once_with("你好")
+    execution_notice.assert_not_awaited()
+    usage_event.assert_called_once_with(success=True, error=None)
+
+
+@pytest.mark.asyncio
+async def test_web_agent_streaming_restart_clears_previous_reply_thread() -> None:
+    """
+    Web 流式处理器复用时，未传话题的新请求不能沿用上一轮话题。
+    """
+    handler = _get_web_agent_streaming_handler_type()(lambda _text: None)
+
+    await handler.start_streaming(thread_id="previous-thread")
+    assert handler._thread_id == "previous-thread"
+    await handler.stop_streaming()
+
+    await handler.start_streaming()
+    try:
+        assert handler._thread_id is None
+        assert handler._streaming_enabled is True
+        assert handler._flush_task is None
+    finally:
+        await handler.stop_streaming()
 
 
 @pytest.mark.asyncio

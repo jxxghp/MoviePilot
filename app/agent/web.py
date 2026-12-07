@@ -227,9 +227,12 @@ class _WebAgentStreamingHandlerMixin:
         original_message_id: Optional[str] = None,
         original_chat_id: Optional[str] = None,
         title: str = "",
+        thread_id: Optional[str] = None,
     ) -> None:
         """
         Web SSE 自身负责外发，不启动消息模块编辑循环。
+
+        :param thread_id: 原会话内的回复话题；未传入时清除上一轮话题
         """
         self._channel = channel
         self._source = source
@@ -237,6 +240,7 @@ class _WebAgentStreamingHandlerMixin:
         self._username = username
         self._original_message_id = original_message_id
         self._original_chat_id = original_chat_id
+        self._thread_id = thread_id
         self._title = title
         self._streaming_enabled = True
         self._sent_text = ""
