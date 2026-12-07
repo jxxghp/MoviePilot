@@ -1711,9 +1711,9 @@ def item_detail(
     userinfo: _SchemaTokenPayload = Depends(verify_token),
 ) -> _SchemaResponse[_SchemaMediaServerItemDetail]:
     """
-    返回电影、剧集、季、集或音乐条目的完整详情（含多版本与音轨字幕轨道）。
+    返回电影、剧集、季、集或音乐条目的完整详情（含多版本、分卷与音轨字幕轨道）。
 
-    :param itemid: 媒体服务器条目标识
+    :param itemid: 媒体服务器条目标识；Emby/Jellyfin 切换版本时可传该版本自身的条目标识以读取其分卷
     :param server: 可选媒体服务器配置名称；省略时依次查询已启用服务器
     :param userinfo: 已验证的访问令牌
     :return: 条目完整详情
