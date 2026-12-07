@@ -83,15 +83,15 @@ def test_formal_database_upgrades_directly_to_final_resources(tmp_path, monkeypa
     _formal_database(engine)
     config = _config(database)
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["d5c8e1a6f903"]
-    assert {revision.revision for revision in script.iterate_revisions("head", "c4e8f1a29b03")} == {
+    assert len(script.get_heads()) == 1
+    assert {revision.revision for revision in script.iterate_revisions("d5c8e1a6f903", "c4e8f1a29b03")} == {
         "62c91ad8b057", "bd47f1c9e2a6", "a6d9e4c2b731", "f3b2d907ac54",
         "c3e8b5a1d942", "d5c8e1a6f903",
     }
     command.stamp(config, "d8a4c6e29170")
     command.upgrade(config, "c4e8f1a29b03")
-    command.upgrade(config, "head")
-    command.upgrade(config, "head")
+    command.upgrade(config, "d5c8e1a6f903")
+    command.upgrade(config, "d5c8e1a6f903")
     with engine.connect() as connection:
         assert connection.exec_driver_sql(
             "SELECT status, role, scopes FROM channelauthorization WHERE id = 'group'"
@@ -156,7 +156,7 @@ def test_formal_database_upgrades_directly_to_final_resources(tmp_path, monkeypa
 
 @pytest.mark.parametrize(
     "current_revision",
-    ["c4e8f1a29b03", "62c91ad8b057", "f3b2d907ac54", "c3e8b5a1d942", "d5c8e1a6f903"],
+    ["c4e8f1a29b03", "62c91ad8b057", "f3b2d907ac54", "c3e8b5a1d942", "d5c8e1a6f903", "6e0d4b9a2f71"],
 )
 def test_final_metadata_and_existing_final_revision_remain_usable(tmp_path, current_revision):
     """
@@ -167,11 +167,12 @@ def test_final_metadata_and_existing_final_revision_remain_usable(tmp_path, curr
     load_all_models()
     Base.metadata.create_all(engine)
     config = _config(database)
+    head = ScriptDirectory.from_config(config).get_current_head()
     command.stamp(config, current_revision)
     command.upgrade(config, "head")
     command.upgrade(config, "head")
     with engine.connect() as connection:
-        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "d5c8e1a6f903"
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == head
         assert {"owner_identity", "task_reference"} <= {
             column["name"] for column in sa.inspect(connection).get_columns("downloadhistory")
         }

@@ -1,11 +1,15 @@
 """
-整理执行证据 3.0.16 Alembic 迁移的保守升级与可逆性测试。
+整理执行证据的保守升级、步骤类型容量与可逆性测试。
 """
 
 import importlib
+import os
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from io import StringIO
 from types import SimpleNamespace
+from typing import Optional
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -30,6 +34,134 @@ from app.db.models.transferpending import TransferPending
 MIGRATION = "database.versions.e5c7a9b1d3f6_3_0_16"
 MANUAL_GRANT_MIGRATION = "database.versions.b7c1e3d5f9a2_transfer_manual_grant"
 LEGACY_DIAGNOSTIC = "升级检测到既有执行迹象，需人工确认后再处理"
+KIND_MIGRATION = "database.versions.6e0d4b9a2f71_transfer_step_kind"
+PROVIDER_KIND = "legacy_transfer_provider_sequence"
+
+
+@pytest.fixture(params=("sqlite", "postgresql"))
+def kind_connection(request: pytest.FixtureRequest) -> Iterator[sa.Connection]:
+    """
+    在内存 SQLite 或显式配置的 PostgreSQL 独立 schema 中验证长度迁移。
+
+    :param request: 指定本次验证的数据库方言
+    :yields: 仅供当前用例使用的事务连接，结束时清理 schema 并释放引擎
+    """
+    schema = f"transfer_kind_{uuid4().hex}"
+    if request.param == "postgresql":
+        prefix = "MOVIEPILOT_TEST_POSTGRESQL_"
+        host, database, username = (
+            os.getenv(f"{prefix}{name}") for name in ("HOST", "DATABASE", "USERNAME")
+        )
+        if not host or not database or not username:
+            pytest.skip("未配置隔离 PostgreSQL migration 测试库")
+        driver = "psycopg2" if importlib.util.find_spec("psycopg2") else "psycopg"
+        url = sa.URL.create(
+            f"postgresql+{driver}",
+            host=host,
+            port=int(os.getenv(f"{prefix}PORT", "5432")),
+            database=database,
+            username=username,
+            password=os.getenv(f"{prefix}PASSWORD", ""),
+        )
+    else:
+        url = sa.make_url("sqlite://")
+    engine = sa.create_engine(url)
+    try:
+        with engine.begin() as connection:
+            if request.param == "postgresql":
+                connection.execute(sa.schema.CreateSchema(schema))
+                connection.execute(sa.text(f'SET LOCAL search_path TO "{schema}"'))
+            try:
+                yield connection
+            finally:
+                if request.param == "postgresql":
+                    connection.execute(sa.schema.DropSchema(schema, cascade=True))
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("old_length", (32, 40, 128, None))
+def test_kind_migration_preserves_steps_and_supports_provider(
+        monkeypatch: pytest.MonkeyPatch,
+        kind_connection: sa.Connection,
+        old_length: Optional[int],
+) -> None:
+    """
+    扩容兼容原始和手动修复的字段，保留步骤、外键及索引并写入完整 provider 类型。
+
+    :param monkeypatch: 将迁移操作绑定到隔离事务
+    :param kind_connection: 当前数据库方言的独立连接
+    :param old_length: 升级前的字段容量；None 表示不限制长度
+    """
+    connection = kind_connection
+    metadata = sa.MetaData()
+    pending = sa.Table("transferpending", metadata, sa.Column("task_id", sa.String(64), primary_key=True))
+    metadata.create_all(connection)
+    connection.execute(pending.insert(), {"task_id": "provider-task"})
+    legacy = _bind_migration(monkeypatch, connection)
+    legacy._create_step_table()
+    legacy.op.create_index(
+        "ix_transferexecutionstep_task_state_ordinal", "transferexecutionstep", ["task_id", "state", "ordinal"]
+    )
+    with legacy.op.batch_alter_table("transferexecutionstep") as batch_op:
+        batch_op.alter_column("kind", existing_type=sa.String(32), type_=sa.String(old_length))
+    steps = sa.Table("transferexecutionstep", sa.MetaData(), autoload_with=connection)
+    row = {
+        "id": 1, "task_id": "provider-task", "operation_id": "1" * 64,
+        "checkpoint_fingerprint": "f" * 64, "ordinal": 0, "phase": "transfer",
+        "kind": "materialize_target", "state": "prepared", "attempt_count": 0,
+        "intent_version": 1, "intent_payload": {"source": "/downloads/movie.mkv"},
+        "prepared_at": "2026-12-07 10:00:00", "updated_at": "2026-12-07 10:00:00",
+    }
+    connection.execute(steps.insert(), row)
+    before = connection.execute(sa.select(steps)).mappings().one()
+    if connection.dialect.name == "postgresql" and old_length == 32:
+        with pytest.raises(sa.exc.DataError), connection.begin_nested():
+            connection.execute(steps.update().values(kind=PROVIDER_KIND))
+
+    migration = importlib.import_module(KIND_MIGRATION)
+    monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(connection)))
+    migration.upgrade()
+    migration.upgrade()
+    inspector = sa.inspect(connection)
+    column = next(item for item in inspector.get_columns(steps.name) if item["name"] == "kind")
+    assert column["type"].length == (None if old_length is None else max(64, old_length))
+    assert column["nullable"] is False
+    assert connection.execute(sa.select(steps)).mappings().one() == before
+    assert inspector.get_foreign_keys(steps.name)[0]["options"]["ondelete"] == "CASCADE"
+    assert {item["name"] for item in inspector.get_unique_constraints(steps.name)} == {
+        "uq_transferexecutionstep_operation_id", "uq_transferexecutionstep_task_ordinal",
+    }
+    assert "ix_transferexecutionstep_task_state_ordinal" in {
+        item["name"] for item in inspector.get_indexes(steps.name)
+    }
+    connection.execute(steps.update().values(kind=PROVIDER_KIND))
+    assert connection.scalar(sa.select(steps.c.kind)) == PROVIDER_KIND
+    with pytest.raises(RuntimeError, match="拒绝缩短字段"):
+        migration.downgrade()
+    assert connection.scalar(sa.select(steps.c.kind)) == PROVIDER_KIND
+    connection.execute(steps.update().values(kind="materialize_target"))
+    migration.downgrade()
+    assert connection.execute(sa.select(steps)).mappings().one() == before
+    assert next(
+        item for item in sa.inspect(connection).get_columns(steps.name) if item["name"] == "kind"
+    )["type"].length == 32
+
+
+def test_kind_migration_without_steps_is_a_safe_noop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    尚未创建整理步骤表时扩容和回退均不额外建表。
+    """
+    engine = sa.create_engine("sqlite://")
+    try:
+        with engine.begin() as connection:
+            migration = importlib.import_module(KIND_MIGRATION)
+            monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(connection)))
+            migration.upgrade()
+            migration.downgrade()
+            assert sa.inspect(connection).get_table_names() == []
+    finally:
+        engine.dispose()
 
 
 def _bind_migration(monkeypatch, connection):
