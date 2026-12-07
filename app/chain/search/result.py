@@ -281,7 +281,9 @@ def _match_torrents(
             if match.status == "exact" or include_candidates:
                 matches.append(MatchedTorrent(torrent, meta, "title", match))
             else:
-                logger.debug(f"音乐资源 {torrent.site_name} - {torrent.title} 未通过匹配：{match.reason}")
+                if activity := current_activity_run():
+                    activity.resource(torrent, "rejected", match.reason_text)
+                logger.info(f"跳过音乐资源 {torrent.site_name} - {torrent.title}：{match.reason_text}（{match.reason}）")
             continue
         source = _match_source(
             torrent=torrent,
