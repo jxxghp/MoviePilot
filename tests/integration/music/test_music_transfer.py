@@ -1293,6 +1293,7 @@ def test_downloader_process_forwards_music_history_type(tmp_path, monkeypatch):
         lambda _: [
             SimpleNamespace(
                 monitor_type="downloader",
+                media_type=None,
                 storage="local",
                 download_path=tmp_path.as_posix(),
             )
@@ -1334,3 +1335,15 @@ def test_downloader_process_forwards_music_history_type(tmp_path, monkeypatch):
     assert chain.do_transfer.call_args.kwargs["mtype"] == MediaType.MUSIC
     assert chain.do_transfer.call_args.kwargs["mediainfo"] is recognized
     run_module.assert_not_called()
+
+
+def test_disabled_music_transfer_stops_before_storage_access(monkeypatch):
+    """
+    显式音乐整理在读取存储、识别及规划前被拒绝，避免旧客户端继续写入音乐文件。
+    """
+    from app.runtime.config import settings
+
+    monkeypatch.setattr(settings, "MUSIC_ENABLE", False)
+    chain = object.__new__(TransferChain)
+    assert chain.do_transfer(fileitem=FileItem(storage="local", type="file", path="/fixture/song.flac"),
+                             mtype=MediaType.MUSIC) == (False, "音乐功能已关闭")

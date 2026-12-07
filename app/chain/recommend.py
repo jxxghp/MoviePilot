@@ -17,6 +17,7 @@ from app.domain.context import MusicInfo
 from app.foundation.singleton import Singleton
 from app.runtime.cache import cached, fresh
 from app.runtime.execution import log_execution_time
+from app.runtime.features import music_enabled
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.schemas.media import normalize_media_source
@@ -360,8 +361,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
             self.douban_tv_animation,
             self.douban_movie_hot,
             self.douban_tv_hot,
-            self.music_weekly,
-            self.music_douban,
+            *([self.music_weekly, self.music_douban] if music_enabled() else []),
         ]
 
         recommends = []

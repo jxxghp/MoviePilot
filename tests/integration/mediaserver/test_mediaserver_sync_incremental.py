@@ -679,3 +679,27 @@ def test_sync_stops_without_emitting_completion_after_stop_signal(monkeypatch):
 
     texts = [item.get("text") for item in progress]
     assert not any(text and "同步完成" in text for text in texts)
+
+
+def test_disabled_music_sync_skips_music_servers_and_libraries(monkeypatch):
+    """
+    关闭音乐时跳过音乐库统计与专用服务同步，同时保留其存量数据库。
+    """
+    from unittest.mock import Mock
+
+    monkeypatch.setattr("app.runtime.features.get_runtime_setting", lambda *_args: False)
+    chain = object.__new__(MediaServerChain)
+    chain.librarys = Mock(return_value=[
+        schemas.MediaServerLibrary(id="video", name="Movies", type="movies", item_count=5),
+        schemas.MediaServerLibrary(id="music", name="Albums", type="music", item_count=9),
+    ])
+    repository = Mock()
+    servers = [
+        schemas.MediaServerConf(name="video", type="emby", enabled=True),
+        schemas.MediaServerConf(name="music", type="navidrome", enabled=True),
+    ]
+    selected, count, contexts, total = chain._prepare_sync_contexts(servers, None, repository)
+    assert selected == [servers[0]] and count == 1 and total == 5
+    assert [library.id for library in contexts["video"][0]] == ["video"]
+    chain.librarys.assert_called_once()
+    repository.delete_excluded_servers.assert_called_once_with(["video", "music"])

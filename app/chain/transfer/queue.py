@@ -45,6 +45,7 @@ from app.application.transfer.workflow import (
 from app.chain.media import MediaChain
 from app.chain.transfer.contract import _TransferOwnerBase
 from app.chain.transfer.records import apply_download_history_classification
+from app.runtime.features import media_enabled
 from app.runtime.log import logger
 from app.runtime.progress import ProgressHelper
 from app.runtime.stop import runtime_stop_state
@@ -1944,7 +1945,8 @@ class TransferQueueOwner(_TransferOwnerBase):
         """
         # 全局锁，避免定时服务重复
         with downloader_lock:
-            download_dirs = DirectoryHelper().get_download_dirs()
+            download_dirs = [directory for directory in DirectoryHelper().get_download_dirs()
+                             if media_enabled(directory.media_type)]
 
             # 如果没有下载器监控的目录则不处理
             if not any(

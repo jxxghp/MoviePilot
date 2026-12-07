@@ -15,6 +15,7 @@ from cachetools import TTLCache
 from lxml import etree
 
 from app.application.configuration import get_chain_runtime_config_snapshot
+from app.application.site.access import site_url_access_allowed
 from app.application.site.contract import SiteRepository, SiteSnapshot
 from app.domain import site as site_rules
 from app.foundation.url import UrlUtils, mask_url_credentials
@@ -754,4 +755,6 @@ def ensure_site_rss(domain: str, repository: SiteRepository, *, expired_url: Opt
     :param helper: 可选的 RSS 边界，默认使用启动注入的真实端口
     :return: 地址、可供本轮复用的资源，以及脱敏的失败提示
     """
+    if not site_url_access_allowed(domain if "://" in domain else f"https://{domain}"):
+        return RssLinkResult(message="音乐功能已关闭")
     return _rss_link_recovery.ensure(domain, repository, expired_url=expired_url, helper=helper or RssHelper())

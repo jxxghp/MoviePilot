@@ -68,6 +68,7 @@ from app.domain.context import (
 )
 from app.domain.meta.metabase import MetaBase
 from app.runtime.execution import await_task_to_terminal
+from app.runtime.features import media_enabled
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.runtime.tasks import get_task_registry
@@ -983,10 +984,11 @@ class SubscribeSearchOwner(_SubscribeSearchQueueOwner):
         repository = self.subscription_repository
         if sid:
             subscribe = repository.get(sid)
-            return [subscribe] if subscribe else []
+            return [subscribe] if subscribe and media_enabled(subscribe.type) else []
         if sids is not None:
-            return [item for current_id in sids if (item := repository.get(current_id)) is not None]
+            return [item for current_id in sids if (item := repository.get(current_id)) is not None and media_enabled(item.type)]
         subscribes = cast(list[SubscriptionSnapshot], repository.list(self.get_states_for_search(state or "N")))
+        subscribes = [item for item in subscribes if media_enabled(item.type)]
         if scheduled_interval is None:
             return subscribes
         now = datetime.now(timezone.utc)
@@ -1122,6 +1124,8 @@ class SubscribeSearchOwner(_SubscribeSearchQueueOwner):
         """
         在订阅日志作用域内执行既有搜索、下载和完成判定。
         """
+        if not media_enabled(subscribe.type):
+            return subscribe
         _ensure_execution_active(execution_context)
         # 站点补查属于同一轮搜索，不能反复推迟下一轮健康站点的完整检查。
         if execution_context is None or not execution_context.resuming_sites:

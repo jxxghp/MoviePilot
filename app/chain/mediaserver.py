@@ -13,6 +13,7 @@ from app.application.mediaserver import (
 )
 from app.application.security.url import SecurityUtils
 from app.chain.base import ChainBase
+from app.runtime.features import media_enabled, music_enabled
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.schemas.event import AuthCredentials
@@ -85,6 +86,8 @@ class MediaServerChain(ChainBase):
         """
         if libraries is None:
             return None
+        libraries = [library for library in libraries
+                     if media_enabled(self._normalize_item_type(getattr(library, "type", None)))]
         for library in libraries:
             if library.image:
                 library.image = self._sign_image_url(library.image)
@@ -109,6 +112,7 @@ class MediaServerChain(ChainBase):
         """
         if items is None:
             return None
+        items = [item for item in items if media_enabled(self._normalize_item_type(item.type))]
         for item in items:
             if server and not item.server:
                 item.server = server
@@ -285,7 +289,9 @@ class MediaServerChain(ChainBase):
         if not query:
             return []
         default_types = [MediaType.MOVIE.value, MediaType.TV.value, MediaType.MUSIC.value]
-        selected_types = [value for value in (types or default_types) if value]
+        selected_types = [value for value in (types or default_types) if value and media_enabled(value)]
+        if not selected_types:
+            return []
         extra_kwargs: Dict[str, Any] = {}
         if server:
             extra_kwargs["server"] = server
@@ -1008,6 +1014,7 @@ class MediaServerChain(ChainBase):
         selected_servers = [
             item for item in mediaservers
             if item and item.enabled and isinstance(item.name, str)
+            and (music_enabled() or item.type != "navidrome")
             and (not server or item.name == server)
         ]
         total_servers = len(selected_servers)
@@ -1025,7 +1032,8 @@ class MediaServerChain(ChainBase):
             selected_libraries = [
                 library
                 for library in libraries
-                if not sync_libraries or "all" in sync_libraries or str(library.id) in sync_libraries
+                if media_enabled(self._normalize_item_type(getattr(library, "type", None)))
+                and (not sync_libraries or "all" in sync_libraries or str(library.id) in sync_libraries)
             ]
             library_media_counts = {}
             for library in selected_libraries:
@@ -1074,7 +1082,7 @@ class MediaServerChain(ChainBase):
             for item in self.items(server=server_name, library_id=library.id, query=_SYNC_QUERY):
                 if runtime_stop_state.is_system_stopped:
                     return total_count, global_media_finished
-                if not item or not item.item_id:
+                if not item or not item.item_id or not media_enabled(self._normalize_item_type(item.item_type)):
                     continue
                 logger.debug(f"正在同步 {item.title} ...")
                 library_count += 1

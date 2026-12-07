@@ -28,6 +28,7 @@ from urllib3.exceptions import InsecureRequestWarning
 
 from app.runtime.correlation import with_correlation_header
 from app.runtime.log import logger
+from app.runtime.network import site_request_allowed
 from app.runtime.tasks import get_task_registry
 
 urllib3.disable_warnings(InsecureRequestWarning)
@@ -940,6 +941,16 @@ class RequestUtils:
                 except Exception:
                     pass
 
+    def _prepare_request_cookies(self, kwargs: dict[str, Any]) -> None:
+        """
+        将站点 Cookie 字符串转换为 requests 接受的字典，并保留显式 CookieJar。
+        """
+        request_cookies = kwargs.get("cookies")
+        if isinstance(request_cookies, str):
+            kwargs["cookies"] = cookie_parse(request_cookies)
+        else:
+            kwargs.setdefault("cookies", self._cookies)
+
     def request(
         self, method: str, url: str, raise_exception: bool = False, **kwargs: Any
     ) -> Optional[Response]:
@@ -953,6 +964,8 @@ class RequestUtils:
         :return: HTTP响应对象
         :raises requests.exceptions.RequestException: 请求失败且 raise_exception=True
         """
+        if not site_request_allowed(url):
+            return None
         if self._session is None:
             req_method = requests.request
         else:
@@ -960,12 +973,7 @@ class RequestUtils:
         kwargs["headers"] = with_correlation_header(
             kwargs.get("headers", self._headers)
         )
-        request_cookies = kwargs.get("cookies")
-        if isinstance(request_cookies, str):
-            # requests 的请求准备阶段仅支持字典或 CookieJar，站点配置仍以字符串保存。
-            kwargs["cookies"] = cookie_parse(request_cookies)
-        else:
-            kwargs.setdefault("cookies", self._cookies)
+        self._prepare_request_cookies(kwargs)
         kwargs.setdefault("proxies", self._proxies)
         kwargs.setdefault("timeout", self._timeout)
         kwargs.setdefault("verify", self._verify)
@@ -1743,6 +1751,8 @@ class AsyncRequestUtils:
         :return: HTTP响应对象
         :raises httpx2.RequestError: 请求失败且 raise_exception=True
         """
+        if not site_request_allowed(url):
+            return None
         # 运行时 self._cookies 只能是 dict | None（cookie_parse 默认 array=False 返回 dict）
         cookies_dict: Optional[dict[str, Any]] = self._cookies if isinstance(self._cookies, dict) else None
 

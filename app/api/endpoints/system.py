@@ -509,6 +509,7 @@ async def get_user_global_setting(
             "APP_RESOURCE_SEARCH_ENABLE",
             "TMDB_LOCALE",
             "MUSIC_CUE_ENABLE",
+            "MUSIC_ENABLE",
             "AI_RECOMMEND_ENABLED",
         }
     )

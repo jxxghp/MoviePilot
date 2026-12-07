@@ -45,6 +45,7 @@ from app.domain.media import is_music_media_source, normalize_music_type, parse_
 from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.metainfo import MetaInfo, MetaInfoPath
+from app.runtime.features import media_enabled, music_enabled
 from app.schemas.category import CategoryConfig as _SchemaCategoryConfig
 from app.schemas.category import MediaCategoryMap as _SchemaMediaCategoryMap
 from app.schemas.context import Context as _SchemaContext
@@ -324,6 +325,9 @@ def _registered_media_sources() -> list[_SchemaMediaSourceInfo]:
             continue
         result.append(source)
         seen.add(source.media_source)
+    if not music_enabled():
+        result = [source.model_copy(update={"media_types": kinds}) for source in result
+                  if (kinds := [kind for kind in source.media_types if media_enabled(kind)])]
     return result
 
 

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -1193,3 +1193,40 @@ async def test_async_plugin_non_mapping_module_decl_is_reported_and_skipped() ->
 
     assert await dispatcher.async_dispatch("execute") == "ok"
     plugin_error.assert_called_once()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(("method", "kwargs"), [
+    ("search_music", {"name": "fixture"}),
+    ("music_discover", {}),
+    ("search_torrents", {"mtype": "音乐", "site": {}}),
+    ("recognize_media", {"media_source": "musicbrainz"}),
+])
+@pytest.mark.asyncio
+async def test_music_switch_prevents_host_and_plugin_dispatch(monkeypatch, asynchronous, method, kwargs):
+    """
+    音乐关闭后同步和异步调用都不进入宿主或插件目录，重新开启后恢复原分发。
+    """
+    from app.runtime.config import settings
+
+    dispatcher, _, _, _ = _dispatcher()
+    plugins = Mock()
+    modules = Mock()
+    monkeypatch.setattr(dispatcher, "execute_plugin_modules", plugins)
+    monkeypatch.setattr(dispatcher, "execute_system_modules", modules)
+    monkeypatch.setattr(dispatcher, "async_execute_plugin_modules", AsyncMock())
+    monkeypatch.setattr(dispatcher, "async_execute_system_modules", AsyncMock())
+    monkeypatch.setattr(settings, "MUSIC_ENABLE", False)
+    result = await dispatcher.async_dispatch(method, **kwargs) if asynchronous else dispatcher.dispatch(method, **kwargs)
+    assert result is None
+    plugins.assert_not_called()
+    modules.assert_not_called()
+    dispatcher.async_execute_plugin_modules.assert_not_awaited()
+    dispatcher.async_execute_system_modules.assert_not_awaited()
+    monkeypatch.setattr(settings, "MUSIC_ENABLE", True)
+    plugins.return_value = None
+    modules.return_value = "resumed"
+    dispatcher.async_execute_plugin_modules.return_value = None
+    dispatcher.async_execute_system_modules.return_value = "resumed"
+    result = await dispatcher.async_dispatch(method, **kwargs) if asynchronous else dispatcher.dispatch(method, **kwargs)
+    assert result == "resumed"

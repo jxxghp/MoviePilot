@@ -32,6 +32,7 @@ from app.runtime.browser import (
 )
 from app.runtime.execution import await_task_to_terminal
 from app.runtime.log import logger
+from app.runtime.network import site_request_allowed
 from app.runtime.resources import (
     acquire_managed_resource,
     acquire_managed_resource_async,
@@ -1247,6 +1248,8 @@ class BrowserSessionHelper:
         :param allow_private_network: 是否允许访问本机或私网地址
         :return: 原始 URL
         """
+        if not site_request_allowed(url):
+            raise ValueError("音乐功能已关闭")
         parsed = urlparse(url or "")
         if parsed.scheme not in {"http", "https"}:
             raise ValueError("仅支持 http/https URL")
@@ -2596,6 +2599,8 @@ class PlaywrightHelper:
         :param timeout: 导航超时，单位为秒；None 或 0 回退到 60 秒
         :return: 回调结果；初始化、导航或回调失败而未取得结果时返回 None
         """
+        if not site_request_allowed(url):
+            return None
         timeout = timeout or 60
         result = None
         try:
@@ -2637,16 +2642,26 @@ class PlaywrightHelper:
             except Exception as e:
                 logger.error(f"网页操作失败: {str(e)}")
             finally:
-                try:
-                    if page:
-                        page.close()
-                finally:
-                    if context:
-                        context.close()
+                self.__close_page_context(page, context)
         except Exception as e:
             logger.error(f"CloakBrowser初始化失败: {str(e)}")
 
         return result
+
+    @staticmethod
+    def __close_page_context(page: Optional[Any], context: Optional[Any]) -> None:
+        """
+        关闭页面后始终尝试释放浏览器上下文，避免页面关闭异常占用实例名额。
+
+        :param page: 已创建的页面；导航初始化失败时可为空
+        :param context: 独立浏览器上下文；初始化失败时可为空
+        """
+        try:
+            if page:
+                page.close()
+        finally:
+            if context:
+                context.close()
 
     def get_page_source(self, url: str,
                         cookies: Optional[str] = None,
@@ -2667,6 +2682,8 @@ class PlaywrightHelper:
         :param timeout: 页面加载与挑战等待上限，单位为秒；None 或 0 回退到 60 秒
         :return: 获取到的 HTML 文本；未取得源码时返回 None
         """
+        if not site_request_allowed(url):
+            return None
         timeout = timeout or 60
         source = None
         # 如果配置为 FlareSolverr，则直接调用获取页面源码
@@ -2721,12 +2738,7 @@ class PlaywrightHelper:
                 source = None
             finally:
                 # 页面关闭失败也必须尝试终止整个实例，避免一直占用唯一名额。
-                try:
-                    if page:
-                        page.close()
-                finally:
-                    if context:
-                        context.close()
+                self.__close_page_context(page, context)
         except Exception as e:
             logger.error(f"CloakBrowser初始化失败: {str(e)}")
 

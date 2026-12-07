@@ -1328,3 +1328,17 @@ manager.shutdown()
         f"模块 metadata 兼容检查失败：\nstdout:\n{result.stdout[-2000:]}\n"
         f"stderr:\n{result.stderr[-4000:]}"
     )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_global_music_switch_controls_music_module_activation(enabled):
+    """
+    总开关统一控制音乐提供方的生命周期，同时保留混合豆瓣模块的影视服务。
+    """
+    registry = module_adapter.build_host_module_registry()
+    snapshot = HostModuleConfigSnapshot(settings={"MUSIC_ENABLE": enabled}, services={})
+    specs = {spec.id: spec for spec in registry.list_specs()}
+    for module_id in ("MusicBrainzModule", "ListenBrainzModule", "TheAudioDbModule", "AmllModule", "LrclibModule"):
+        assert should_run_host_module(specs[module_id], snapshot) is enabled
+        assert "MUSIC_ENABLE" in specs[module_id].watch
+    assert should_run_host_module(specs["DoubanModule"], snapshot)

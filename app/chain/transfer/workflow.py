@@ -33,6 +33,7 @@ from app.chain.transfer.contract import _TransferOwnerBase
 from app.domain.context import MediaInfo, MusicAlbumInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
 from app.domain.music import music_package_error
+from app.runtime.features import media_enabled
 from app.runtime.log import logger
 from app.runtime.progress import ProgressHelper
 from app.runtime.stop import runtime_stop_state
@@ -746,18 +747,16 @@ class TransferWorkflowOwner(_TransferOwnerBase):
             整理轮询对只选中部分文件的任务经 ``_execute_transfer`` 提供，公开的 ``do_transfer`` 不接收此参数
         返回：成功标识，错误信息
         """
+        if not media_enabled(mtype) or not media_enabled(getattr(mediainfo, "type", None)):
+            return False, "音乐功能已关闭"
         (storage_snapshot, fileitem, target_directory, target_storage,
          cleanup_dest_fileitem, selected_fileitems) = _bind_transfer_request_storage(
             fileitem=fileitem, target_directory=target_directory, target_storage=target_storage,
             cleanup_dest_fileitem=cleanup_dest_fileitem, selected_fileitems=selected_fileitems,
             recovery=recovery_admission is not None,
         )
-        selected_music_album: Optional[MusicAlbumInfo]
-        if isinstance(mediainfo, MusicAlbumInfo):
-            selected_music_album = mediainfo
-            mediainfo = mediainfo.to_music_info()
-        else:
-            selected_music_album = None
+        selected_music_album = mediainfo if isinstance(mediainfo, MusicAlbumInfo) else None
+        mediainfo = mediainfo.to_music_info() if isinstance(mediainfo, MusicAlbumInfo) else mediainfo
         mediainfo, media_source, media_id, identity_error = _normalize_transfer_identity(
             mediainfo=mediainfo,
             mtype=mtype,

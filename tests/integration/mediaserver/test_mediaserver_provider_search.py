@@ -238,3 +238,32 @@ def test_vyo_library_search_discards_partial_results_after_page_failure(monkeypa
     )
 
     assert client.search_library("Series", [MediaType.TV.value], 5) == []
+
+
+def test_disabled_music_never_dispatches_music_library_search(monkeypatch):
+    """
+    关闭音乐后不调度纯音乐搜索，混合搜索只向模块传递影视类型。
+    """
+    monkeypatch.setattr("app.runtime.features.get_runtime_setting", lambda *_args: False)
+    chain = object.__new__(MediaServerChain)
+    chain.run_module = Mock(return_value=[])
+    assert chain.search_library("fixture", [MediaType.MUSIC.value]) == []
+    chain.run_module.assert_not_called()
+    assert chain.search_library("fixture", [MediaType.MUSIC.value, MediaType.TV.value]) == []
+    assert chain.run_module.call_args.kwargs["types"] == [MediaType.TV.value]
+
+
+def test_disabled_music_hides_cached_library_and_play_items(monkeypatch):
+    """
+    旧缓存的音乐库与播放记录不会继续出现在返回列表，影视条目仍保留。
+    """
+    from app.schemas.mediaserver import MediaServerLibrary
+
+    monkeypatch.setattr("app.runtime.features.get_runtime_setting", lambda *_args: False)
+    chain = object.__new__(MediaServerChain)
+    music = MediaServerLibrary(id="m", name="Music", type="music")
+    video = MediaServerLibrary(id="v", name="Video", type="movies")
+    assert chain._sign_library_images([music, video]) == [video]
+    song = MediaServerPlayItem(item_id="m", type="Audio")
+    movie = MediaServerPlayItem(item_id="v", type="Movie")
+    assert chain._sign_play_item_images([song, movie]) == [movie]

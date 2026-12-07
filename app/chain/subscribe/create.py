@@ -26,6 +26,7 @@ from app.chain.subscribe.identity import (
 from app.domain.context import MediaInfo
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.metainfo import MetaInfo
+from app.runtime.features import media_enabled
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.schemas.common import JsonData
@@ -724,6 +725,8 @@ class SubscribeCreateOwner(_SubscribeOwnerBase):
 
         :param _authorize: 渠道入口注入的订阅权限复核，仅对本次写入生效
         """
+        if not media_enabled(mtype):
+            return None, "音乐功能已关闭"
         logger.info(f"开始添加订阅，标题：{title} ...")
         context, error = self._SubscribeChain__build_subscribe_create_context(
             title,
@@ -778,6 +781,8 @@ class SubscribeCreateOwner(_SubscribeOwnerBase):
 
         :param _authorize: 渠道入口注入的订阅权限复核，仅对本次写入生效
         """
+        if not media_enabled(mtype):
+            return None, "音乐功能已关闭"
         logger.info(f"开始添加订阅，标题：{title} ...")
         context, error = await self._SubscribeChain__async_prepare_subscribe_create(
             title,

@@ -12,4 +12,4 @@ priority = 6
 
 [activation]
 policy = "bootstrap"
-watch = ["AMLL_BASE_URL"]
+watch = ["AMLL_BASE_URL", "MUSIC_ENABLE"]

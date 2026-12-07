@@ -35,6 +35,7 @@ from app.domain.context import (
 from app.domain.meta.metabase import MetaBase
 from app.domain.meta.words import WordsMatcher, is_global_custom_words_token
 from app.domain.metainfo import MetaInfo
+from app.runtime.features import media_enabled
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.schemas.media import resolve_media_identity
@@ -447,6 +448,8 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
         """
         if not torrents:
             for subscribe in self.subscription_repository.list():
+                if not media_enabled(subscribe.type):
+                    continue
                 if subscribe.state not in {"R", "P"} or (mtype and subscribe.type != mtype):
                     continue
                 with subscription_activity_scope(getattr(self, "subscription_activity", None), subscribe, "refresh", source) as activity:
@@ -500,7 +503,8 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
             if not lock_acquired:
                 return
 
-            subscribes = self.subscription_repository.list(self.get_states_for_search("R"))
+            subscribes = [item for item in self.subscription_repository.list(self.get_states_for_search("R"))
+                          if media_enabled(item.type)]
             if mtype is not None:
                 subscribes = [subscribe for subscribe in subscribes if subscribe.type == mtype]
             processed_torrents = self._prepare_match_torrents(_recognition_candidates(torrents, subscribes))
@@ -682,7 +686,7 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
 
         候选推断的媒体类型与身份一并严格复核，复核通过后再应用目标季集范围。
         """
-        if execution_context.should_stop():
+        if not media_enabled(subscribe.type) or execution_context.should_stop():
             return "skipped"
         logger.debug(f"开始匹配订阅，标题：{subscribe.name} ...")
         if subscribe.type == MediaType.MUSIC.value:

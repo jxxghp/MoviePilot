@@ -27,6 +27,7 @@ from app.domain.context import (
 from app.domain.meta.metabase import MetaBase
 from app.domain.metainfo import MetaInfo
 from app.domain.torrent import normalize_filter_pattern
+from app.runtime.features import media_enabled, music_enabled
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.schemas.media import normalize_media_source
@@ -153,6 +154,8 @@ class SubscribeQueryOwner(_SubscribeOwnerBase):
         has_searchable_subscription = False
         # 只刷新当前订阅涉及的 RSS 站点，避免访问无关站点。
         for subscribe in subscribes:
+            if not media_enabled(subscribe.type):
+                continue
             if mtype is not None and subscribe.type != mtype:
                 continue
             if subscribe.state in self.get_states_for_search("R"):
@@ -170,7 +173,7 @@ class SubscribeQueryOwner(_SubscribeOwnerBase):
         """
         判断指定范围内是否存在音乐订阅，用于决定是否额外刷新站点音乐入口。
         """
-        if mtype is not None and mtype != MediaType.MUSIC.value:
+        if not music_enabled() or (mtype is not None and mtype != MediaType.MUSIC.value):
             return False
         return cast(bool, self._subscription_query().has_music(self.get_states_for_search("R")))
 

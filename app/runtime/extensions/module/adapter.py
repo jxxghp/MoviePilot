@@ -240,7 +240,7 @@ def capture_host_module_config(
     """
     对本轮涉及的设置和服务配置各读取一次并冻结容器。
     """
-    setting_keys: set[str] = set()
+    setting_keys: set[str] = {"MUSIC_ENABLE"}
     service_keys: set[str] = set()
     if any(spec.activation is ActivationPolicy.BOOTSTRAP for spec in specs):
         setting_keys.add(MODULE_ENABLE_SETTING)
@@ -275,6 +275,9 @@ def should_run_host_module(
     """
     依据有限 selector 语法判断能力是否应拥有运行资源。
     """
+    if spec.id in {"MusicBrainzModule", "ListenBrainzModule", "TheAudioDbModule",
+                   "AmllModule", "LrclibModule", "NavidromeModule"} and snapshot.settings.get("MUSIC_ENABLE", True) is False:
+        return False
     if spec.activation is ActivationPolicy.BOOTSTRAP:
         if spec.id in NON_SWITCHABLE_HOST_MODULE_IDS:
             return True
@@ -309,6 +312,8 @@ def should_expose_host_module_option(
     服务模块在尚未创建任何实例时仍需展示，才能允许用户新增首个实例；
     已存在的服务配置全部关闭时则隐藏该类型，保持关闭模块后的选择器语义。
     """
+    if spec.id == "NavidromeModule" and snapshot.settings.get("MUSIC_ENABLE", True) is False:
+        return False
     if spec.activation is not ActivationPolicy.WHEN_CONFIGURED:
         return should_run_host_module(spec, snapshot)
     selector = spec.selector

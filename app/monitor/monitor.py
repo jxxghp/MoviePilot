@@ -23,6 +23,7 @@ from app.monitor.recovery import RecoveryExecutor, RecoveryState, probe_path
 from app.monitor.snapshot import SnapshotStore
 from app.monitor.syslimits import decide_monitor_mode, get_system_optimization_tips
 from app.monitor.watcher import LocalDirectoryWatcher
+from app.runtime.features import media_enabled
 from app.runtime.log import logger
 from app.runtime.reload import ConfigReloadMixin
 from app.runtime.settings import get_runtime_setting
@@ -40,7 +41,7 @@ class Monitor(ConfigReloadMixin, metaclass=SingletonClass):
     # 必须触发 init() 全量重建才能生效（MONITOR_RESCAN_DELAYS 为实时解析，无需在列）
     CONFIG_WATCH = {SystemConfigKey.Directories.value, SystemConfigKey.Storages.value,
                     "MONITOR_NETWORK_FAST_MODE",
-                    "MONITOR_POLL_DELAY_NETWORK"}
+                    "MONITOR_POLL_DELAY_NETWORK", "MUSIC_ENABLE"}
     # 目录监控健康检查间隔（秒）
     WATCHDOG_INTERVAL = 60
     # 连续多少个健康检查周期无新增重启后才宣告恢复，避免反复崩溃时告警刷屏
@@ -222,7 +223,7 @@ class Monitor(ConfigReloadMixin, metaclass=SingletonClass):
         # 读取目录配置
         storage_snapshot = StorageSnapshot(StorageHelper.get_storagies())
         monitor_dirs = [storage_snapshot.bind_directory(directory)
-                        for directory in DirectoryHelper().get_download_dirs()]
+                        for directory in DirectoryHelper().get_download_dirs() if media_enabled(directory.media_type)]
         self._store.configure_storage_aliases(storage_snapshot.legacy_snapshot_aliases)
         if not self.__accepting_work():
             return False

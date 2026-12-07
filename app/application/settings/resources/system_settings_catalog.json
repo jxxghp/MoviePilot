@@ -966,6 +966,11 @@
       "group": "music",
       "source_file": "app/runtime/config.py"
     },
+    "MUSIC_ENABLE": {
+      "description": "启用音乐功能；关闭后隐藏音乐入口及设置，停止音乐业务和纯音乐站点访问，保留已有配置与数据",
+      "group": "music",
+      "source_file": "app/runtime/config.py"
+    },
     "MUSIC_LOCAL_COVER_ENABLE": {
       "description": "是否同步整理同目录音乐封面，并在在线封面不可用时用于内嵌回退",
       "group": "music",
