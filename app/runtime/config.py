@@ -717,8 +717,11 @@ class ConfigModel(BaseModel):
     )
 
     # 个性化
-    WALLPAPER: str = Field(default="", description='登录页面壁纸来源：空字符串表示无壁纸，另支持 tmdb/bing/mediaserver/customize/static')
-    WALLPAPER_ROTATION_INTERVAL: int = Field(default=15, description='壁纸轮换间隔（秒），0 表示不轮换')
+    WALLPAPER: str = Field(
+        default="tmdb",
+        description='壁纸来源：默认 tmdb（用于登录页与深色玻璃主界面），空字符串表示无壁纸，另支持 bing/mediaserver/customize/static',
+    )
+    WALLPAPER_ROTATION_INTERVAL: int = Field(default=60, description='壁纸轮换间隔（秒），默认 60，0 表示不轮换')
     WALLPAPER_IMAGE_URL: Optional[str] = Field(default=None, description='静态壁纸地址，可使用前端可访问的本地路径或 URL')
     CUSTOMIZE_WALLPAPER_API_URL: Optional[str] = Field(default=None, description='自定义壁纸api地址')
 
