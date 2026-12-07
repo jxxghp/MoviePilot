@@ -4,10 +4,13 @@
 
 import asyncio
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from app.application.subscription.activity import SubscriptionActivityService
+from app.application.subscription.contract import SubscriptionSnapshot
 from app.chain.search import SearchChain
 from app.domain.context import MusicInfo, TorrentInfo
 from app.domain.meta.metamusic import MetaMusic
@@ -107,6 +110,30 @@ def test_music_manual_candidates_include_rejected_resources_with_reason():
     assert candidates[0].match_reason == "title_mismatch"
     assert candidates[0].media_info is None
     assert candidates[0].media_info_is_target is False
+
+
+@pytest.mark.parametrize("title,status", [
+    ("周杰伦 - 晴天 FLAC", "exact"),
+    ("周杰伦 - 叶惠美 FLAC", "candidate"),
+    ("周杰伦 - 七里香 FLAC", "candidate"),
+])
+def test_music_manual_candidates_do_not_record_automatic_rejections(title: str, status: str) -> None:
+    """
+    人工预览保留原有候选身份，新增订阅拒因不能误记正常返回的候选或精确结果。
+    """
+    target = MusicInfo(title="晴天", artists=["周杰伦"], album="叶惠美")
+    torrent = TorrentInfo(title=title, category=MediaType.MUSIC.value)
+    service = SubscriptionActivityService(SimpleNamespace(save=Mock()))
+    subscribe = SubscriptionSnapshot(id=1, name="晴天", activity_key="manual-music-candidates")
+    with service.scope(subscribe, "search", "manual") as activity:
+        contexts = SearchChain()._build_music_contexts(
+            [torrent], target, rule_groups=[], include_candidates=True,
+        )
+
+    assert len(contexts) == 1
+    assert contexts[0].match_status == status
+    assert contexts[0].media_info_is_target == (status == "exact")
+    assert activity.counts["rejected"] == activity.counts["submitted"] == 0
 
 
 def test_music_description_title_is_available_as_manual_candidate():
