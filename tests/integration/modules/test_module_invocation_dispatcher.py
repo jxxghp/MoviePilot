@@ -1230,3 +1230,33 @@ async def test_music_switch_prevents_host_and_plugin_dispatch(monkeypatch, async
     dispatcher.async_execute_system_modules.return_value = "resumed"
     result = await dispatcher.async_dispatch(method, **kwargs) if asynchronous else dispatcher.dispatch(method, **kwargs)
     assert result == "resumed"
+
+
+@pytest.mark.parametrize("entry", [
+    "execute_plugin_modules", "async_execute_plugin_modules",
+    "execute_system_modules", "async_execute_system_modules",
+    "execute_frozen_plugin_providers",
+])
+@pytest.mark.asyncio
+async def test_disabled_music_direct_provider_entries_preserve_previous_result(monkeypatch, entry):
+    """
+    插件直接调用或冻结任务重放也须遵守即时开关，保留既有聚合结果且不读取提供方目录。
+    """
+    monkeypatch.setattr("app.runtime.config.settings.MUSIC_ENABLE", False)
+    dispatcher, _, _, _ = _dispatcher()
+    forbidden = Mock(side_effect=AssertionError("关闭音乐后不得解析提供方"))
+    monkeypatch.setattr(dispatcher._module_catalog, "get_running_modules", forbidden)
+    monkeypatch.setattr(dispatcher._plugin_catalog, "get_plugin_modules", forbidden)
+    previous = ["existing"]
+    if entry == "execute_frozen_plugin_providers":
+        result = dispatcher.execute_frozen_plugin_providers(
+            "search_music", (FrozenPluginProviderRef("fixture", "音乐插件", "search_music"),),
+            initial_result=previous, before_invoke=forbidden,
+        )
+    else:
+        result = getattr(dispatcher, entry)("search_music", previous)
+    if inspect.isawaitable(result):
+        result = await result
+
+    assert result is previous
+    forbidden.assert_not_called()
