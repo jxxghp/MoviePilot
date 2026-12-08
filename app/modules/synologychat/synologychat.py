@@ -10,6 +10,7 @@ from typing import List, Optional
 from urllib.parse import quote
 
 from app.adapters.network.http import RequestUtils
+from app.application.messaging.image import build_synologychat_image_url
 from app.domain.context import Context, MediaInfo
 from app.domain.metainfo import MetaInfo
 from app.foundation import size as size_tools
@@ -71,11 +72,13 @@ class SynologyChat:
         """
         向指定用户或机器人全部可见用户发送消息。
 
+        仅在平台明确拒绝带图请求时重发正文；请求结果不确定时不重试，避免重复通知。
+
         :param title: 消息标题，可与正文择一提供；为空时只发送正文
         :param text: 消息正文
         :param image: 可选图片下载地址
         :param userid: 指定数字用户标识；为空时查询机器人全部可见用户
-        :param link: 可选详情链接
+        :param link: 兼容调用参数；当前不附进正文，避免群晖 Chat 抓取链接预览
         :return: 发送成功返回 True；配置、内容、用户查询或发送失败时返回 False
         """
         if not title and not text:
@@ -84,7 +87,7 @@ class SynologyChat:
         if not self._webhook_url or not self._token:
             return False
         try:
-            payload_data = self._message_payload(title, text, image, link)
+            payload_data = self._message_payload(title, text, image, None)
             if userid:
                 payload_data['user_ids'] = [int(userid)]
             else:
@@ -94,29 +97,57 @@ class SynologyChat:
                     return False
                 payload_data['user_ids'] = userids
 
-            return self.__send_request(payload_data)
+            status, _ = self.__post_tracked_payload(payload_data)
+            if status == "confirmed":
+                return True
+            if status == "permanent_failure" and payload_data.pop("file_url", None):
+                logger.warning("SynologyChat拒绝带图消息，降级为纯文本重发")
+                fallback_status, _ = self.__post_tracked_payload(payload_data)
+                return fallback_status == "confirmed"
+            return False
 
         except Exception as msg_e:
             logger.error(f"SynologyChat发送消息错误：{str(msg_e)}")
             return False
 
     @staticmethod
-    def _message_payload(
-        title: str | None, text: str | None, image: str | None, link: str | None,
-    ) -> dict[str, object]:
+    def _render_caption(title: str | None, text: str | None) -> str:
         """
-        渲染统一消息为群晖 Chat Webhook 请求体。
+        渲染消息正文，供首次发送和带图降级重发复用。
+
+        :param title: 消息标题，可包含换行并由首行充当标题
+        :param text: 消息正文
+        :return: 群晖 Chat 展示用的正文
         """
         if title and "\n" in title:
             title, continuation = title.split("\n", 1)
             text = "\n".join(part for part in (continuation, text) if part)
         caption = f"*{title}*\n{text}" if title and text else (title or text or "")
-        caption = caption.replace("\n\n", "\n")
+        return caption.replace("\n\n", "\n")
+
+    @classmethod
+    def _message_payload(
+        cls, title: str | None, text: str | None, image: str | None, link: str | None,
+    ) -> dict[str, object]:
+        """
+        渲染统一消息为群晖 Chat Webhook 请求体。
+
+        群晖 Chat 不渲染 Markdown 链接，改用与列表消息一致的 Slack 语法；图片
+        地址不满足群晖校验时由 ``build_synologychat_image_url`` 改写为限时中转地址。
+
+        :param title: 消息标题
+        :param text: 消息正文
+        :param image: 可选图片下载地址
+        :param link: 可选详情链接
+        :return: Webhook 请求体
+        """
+        caption = cls._render_caption(title, text)
         if link:
-            caption = f"{caption}\n[查看详情]({link})"
+            caption = f"{caption}\n<{link}|查看详情>"
         payload: dict[str, object] = {"text": quote(caption)}
-        if image:
-            payload["file_url"] = quote(image)
+        file_url = build_synologychat_image_url(image)
+        if file_url:
+            payload["file_url"] = quote(file_url)
         return payload
 
     def send_tracked_chunks(
@@ -124,7 +155,18 @@ class SynologyChat:
         *, broadcast: bool, receipt: DeliveryReceipt, part_sender: DeliveryPartSender, plan: DeliveryPartPlanner,
     ) -> bool:
         """
-        保存群晖 Chat 的明确接收人和内容分段，再逐人投递。
+        按接收人拆分群晖 Chat 分段，并在明确拒绝带图请求时仅降级重发正文。
+
+        :param title: 消息标题
+        :param texts: 按顺序发送的正文分段
+        :param image: 可选图片地址；不满足群晖规则时先改写为限时凭证地址
+        :param link: 可选详情链接
+        :param userid: 指定接收人；广播时为空
+        :param broadcast: userid 为空时是否查询并发送给全部可见用户
+        :param receipt: 记录每个接收人分段的投递结果
+        :param part_sender: 执行带确认状态的分段发送
+        :param plan: 持久化本次投递的目标、分段和载荷
+        :return: 所有目标的分段均确认送达时返回 True
         """
         if not self._webhook_url or not self._token:
             receipt(None, 0, "retryable_failure", "client_unavailable")
@@ -142,14 +184,43 @@ class SynologyChat:
         confirmed_targets: dict[str, bool] = {}
         for target, index, content, payload in prepared:
             confirmed = confirmed_targets.get(target, True)
-            status, code = part_sender(target, index, content, confirmed, partial(self._post_tracked_chunk, payload))
+            status, code = part_sender(
+                target, index, content, confirmed,
+                partial(self._post_tracked_chunk, payload, allow_text_fallback=True),
+            )
             confirmed_targets[target] = confirmed and status == "confirmed"
             receipt(target, index, status, code)
         return all(confirmed_targets.values())
 
-    def _post_tracked_chunk(self, payload: dict[str, object]) -> tuple[DeliveryStatus, str | None]:
+    def _post_tracked_chunk(
+        self, payload: dict[str, object], *, allow_text_fallback: bool = False,
+    ) -> tuple[DeliveryStatus, str | None]:
         """
         按 HTTP 和业务响应判断当前群晖分段的确认状态。
+
+        群晖 Chat 对不合规的 file_url 会返回 error 117 并丢弃整条消息；带图分段被
+        平台拒绝时只重发正文，不把可能含媒体服务器凭据的原始图片地址写进聊天。
+
+        :param payload: 已编码的分段请求体
+        :param allow_text_fallback: 平台拒绝带图分段时是否允许降级为纯文本重发
+        :return: 状态与稳定原因代码
+        """
+        status, code = self.__post_tracked_payload(payload)
+        if status != "permanent_failure" or not allow_text_fallback or not payload.get("file_url"):
+            return status, code
+        logger.warning("SynologyChat带图消息被拒绝，降级为纯文本重发")
+        fallback_payload = {key: value for key, value in payload.items() if key != "file_url"}
+        fallback_status, fallback_code = self.__post_tracked_payload(fallback_payload)
+        if fallback_status == "confirmed":
+            return "confirmed", "image_text_fallback"
+        return fallback_status, fallback_code
+
+    def __post_tracked_payload(self, payload: dict[str, object]) -> tuple[DeliveryStatus, str | None]:
+        """
+        提交单条群晖 Webhook 请求并给出确认状态。
+
+        :param payload: 已编码的分段请求体
+        :return: 状态与稳定原因代码
         """
         response = self._req.post_res(
             url=self._webhook_url, data=f"payload={json.dumps(payload)}", allow_redirects=False,
