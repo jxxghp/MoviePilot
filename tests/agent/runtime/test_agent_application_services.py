@@ -669,7 +669,7 @@ def test_download_task_services_validate_and_delegate(monkeypatch):
     """
     下载任务服务应补齐历史媒体并严格校验高级修改。
     """
-    torrent = SimpleNamespace(hash="a" * 40, downloader="qb")
+    torrent = SimpleNamespace(hash="a" * 40, downloader="qb", tags=None)
     history = SimpleNamespace(
         media_source=MediaSource.TMDB,
         media_id="1",
