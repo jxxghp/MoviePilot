@@ -46,7 +46,7 @@ from app.application.configuration import (
 from app.application.database import get_database_governance
 from app.application.image import ImageHelper
 from app.application.mediaserver import get_mediaserver_configs
-from app.application.messaging.image import verify_wechat_image_url
+from app.application.messaging.image import verify_synologychat_image_url, verify_wechat_image_url
 from app.application.messaging.message import MessageHelper
 from app.application.network import get_configured_network_test_service
 from app.application.rules import RuleHelper
@@ -435,6 +435,50 @@ async def notification_image(
 
     response = await fetch_image(
         url=source_url,
+        use_cache=bool(get_runtime_settings().get("GLOBAL_IMAGE_CACHE")),
+        if_none_match=if_none_match,
+    )
+    if response is None:
+        raise HTTPException(status_code=502, detail="Failed to fetch the image")
+    return response
+
+
+@router.get(
+    "/img/{proxy}/{token}",
+    summary="通知图片中转",
+    response_model=None,
+    response_class=Response,
+    responses={
+        200: {
+            "description": "代理图片内容",
+            "content": {
+                "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+                "image/png": {"schema": {"type": "string", "format": "binary"}},
+                "image/webp": {"schema": {"type": "string", "format": "binary"}},
+            },
+        },
+        304: {"description": "图片缓存未修改"},
+    },
+)
+async def proxy_notification_img(
+    proxy: bool,
+    token: str,
+    if_none_match: Annotated[str | None, Header()] = None,
+) -> Optional[Response]:
+    """
+    按限时凭证代理通知渠道使用的图片。
+
+    群晖 Chat 只接受路径以图片扩展名结尾、查询串不含百分号编码的 file_url，
+    因此路径里只放发送端登记过的随机标识。凭证带过期时间并可撤销，回源继续
+    走统一图片代理的域名、DNS 与图片内容校验。
+    """
+    image_id = token[:-4] if token.lower().endswith(".jpg") else token
+    source_url = verify_synologychat_image_url(image_id)
+    if not source_url:
+        raise HTTPException(status_code=404, detail="Not Found")
+    response = await fetch_image(
+        url=source_url,
+        proxy=proxy,
         use_cache=bool(get_runtime_settings().get("GLOBAL_IMAGE_CACHE")),
         if_none_match=if_none_match,
     )
