@@ -94,6 +94,33 @@ def test_chain_task_mutations_hold_task_lock(method, args):
     assert not stripe._is_owned()
 
 
+def test_downloading_hides_task_reference_from_display_tags():
+    """
+    非归属过滤分支同样隐藏内部提交标识，避免展示层渲染为普通标签。
+    """
+    reference = "mp-task-" + "c" * 32
+    torrents = [
+        DownloaderTorrent(hash="with-tags", tags=f"MOVIEPILOT,{reference},PT,保种"),
+        DownloaderTorrent(hash="only-reference", tags=reference),
+        DownloaderTorrent(hash="plain-tags", tags="MOVIEPILOT,PT"),
+        DownloaderTorrent(hash="no-tags"),
+    ]
+    service = DownloadTaskService(
+        list_torrents=lambda **_kwargs: torrents,
+        get_history_by_hashes=lambda _hashes: {},
+        start_torrents=lambda **_kwargs: True,
+        stop_torrents=lambda **_kwargs: True,
+        remove_torrents=lambda **_kwargs: True,
+    )
+
+    result = service.downloading()
+
+    assert result[0].tags == "MOVIEPILOT,PT,保种"
+    assert result[1].tags == ""
+    assert result[2].tags == "MOVIEPILOT,PT"
+    assert result[3].tags is None
+
+
 def test_owned_tasks_require_current_reference_and_exact_downloader():
     """
     同 Hash 只能匹配本次提交，改名和其他下载器的记录都不会改变可见范围。
