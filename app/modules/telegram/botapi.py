@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Union, cast
 from urllib.parse import urljoin
 
-from app.adapters.network.http import RequestUtils
+from app.adapters.network.http import RequestUtils, request_not_submitted
 from app.runtime.log import logger
 
 DEFAULT_API_URL = "https://api.telegram.org"
@@ -73,17 +73,22 @@ class TelegramNetworkError(Exception):
 
     requests 的异常文本包含完整请求地址，而地址路径里有 Bot token；这里只保留脱敏后的
     描述，并切断异常链，避免 token 经日志或 traceback 泄露。
+
+    ``submitted`` 区分异常是否发生在请求提交之后：只有连接建立阶段失败才能确定 Telegram
+    没有收到请求，重放不会造成重复投递；读取响应阶段的失败一律保守地视为可能已提交。
     """
 
-    def __init__(self, method: str, description: str):
+    def __init__(self, method: str, description: str, *, submitted: bool = True):
         """
         封装已经脱敏的网络错误说明。
 
         :param method: 失败的 Bot API 方法名
         :param description: 调用方已移除机器人令牌的错误描述
+        :param submitted: 请求是否可能已提交到平台；连接建立阶段失败时为 False
         """
         self.method = method
         self.description = description
+        self.submitted = submitted
         super().__init__(f"Telegram API {method} 请求失败：{description}")
 
 
@@ -132,6 +137,26 @@ class TelegramBotApi:
         :return: 官方接口使用的代理字典；自建服务或未配置代理时为 None
         """
         return self._proxy
+
+    def _submission_did_not_happen(self, error: Exception) -> bool:
+        """
+        判断网络错误是否发生在请求提交之前，只有确定未提交时才能重放。
+
+        :param error: 请求失败时捕获的原始异常
+        :return: 可以安全重放时返回 True
+        """
+        return request_not_submitted(error, socks_proxy=self._uses_socks_proxy())
+
+    def _uses_socks_proxy(self) -> bool:
+        """
+        判断出站请求是否经过 socks 代理。
+
+        :return: 代理配置中存在 socks 地址时为 True
+        """
+        return any(
+            str(value).lower().startswith("socks")
+            for value in (self._proxy or {}).values() if isinstance(value, str)
+        )
 
     def file_url(self, file_path: str) -> str:
         """
@@ -231,7 +256,9 @@ class TelegramBotApi:
         except Exception as err:
             # 请求异常可能带有包含令牌的 URL，先脱敏再向上报告
             description = f"{type(err).__name__}: {err}".replace(self._token, "<token>")
-            raise TelegramNetworkError(method, description) from None
+            raise TelegramNetworkError(
+                method, description, submitted=not self._submission_did_not_happen(err),
+            ) from None
         if response is None:
             raise TelegramNetworkError(method, "未收到响应")
         try:

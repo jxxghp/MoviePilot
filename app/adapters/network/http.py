@@ -164,6 +164,35 @@ def _can_retry_proxy_tls12(url: str, proxies: Any, method: str) -> bool:
     )
 
 
+def request_not_submitted(error: BaseException, *, socks_proxy: bool = False) -> bool:
+    """
+    判断请求异常是否发生在提交之前，调用方可据此安全重放。
+
+    连接建立阶段（DNS 解析、TCP 连接、代理隧道）失败时请求没有到达服务端，重放不会
+    产生重复副作用；读取响应阶段的异常无法确定服务端是否已处理，必须保守返回 False。
+
+    :param error: 请求失败时捕获的原始异常
+    :param socks_proxy: 本次请求是否经过 socks 代理；socks 代理可能在传输中断开
+    :return: 请求确定没有提交时返回 True
+    """
+    if isinstance(error, requests.exceptions.ConnectTimeout):
+        return True
+    if isinstance(error, requests.exceptions.ProxyError):
+        # http(s) 代理的 ProxyError 来自 CONNECT 隧道建立失败；socks 代理无法据此断言。
+        return not socks_proxy
+    if isinstance(error, requests.exceptions.ConnectionError):
+        cause = error.args[0] if error.args else None
+        return isinstance(
+            getattr(cause, "reason", None),
+            (
+                urllib3.exceptions.ConnectTimeoutError,
+                urllib3.exceptions.NameResolutionError,
+                urllib3.exceptions.NewConnectionError,
+            ),
+        )
+    return False
+
+
 def _build_tls12_context(verify: Union[bool, str]) -> ssl.SSLContext:
     """
     复制证书校验策略并把单次回退请求限制为 TLS 1.2。
