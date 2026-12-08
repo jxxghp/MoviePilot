@@ -9,6 +9,7 @@ import os
 import secrets
 import time
 from pathlib import Path
+from threading import Lock
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -26,9 +27,10 @@ SYNOLOGYCHAT_IMAGE_DIR_NAME = "synology_chat_images"
 SYNOLOGYCHAT_IMAGE_TTL_SECONDS = 7 * 24 * 60 * 60
 _SYNOLOGYCHAT_IMAGE_TOKEN_BYTES = 16
 _SYNOLOGYCHAT_IMAGE_TOKEN_LENGTH = _SYNOLOGYCHAT_IMAGE_TOKEN_BYTES * 2
-_SYNOLOGYCHAT_IMAGE_MAX_ENTRIES = 4096
+_SYNOLOGYCHAT_IMAGE_MAX_ENTRIES = 4096  # 登记时预留一位，确保写入后不超过上限。
 _SYNOLOGYCHAT_IMAGE_PROXY_PATH = "/system/img/true"
 _SYNOLOGYCHAT_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
+_synologychat_image_lock = Lock()
 
 
 def _is_douban_image_url(image_url: str) -> bool:
@@ -153,19 +155,23 @@ def _read_synologychat_image_record(path: Path) -> Optional[dict[str, object]]:
     return record if isinstance(record, dict) else None
 
 
-def _discard_synologychat_image(path: Path) -> None:
+def _discard_synologychat_image(path: Path) -> bool:
     """
     删除单条图片凭证，忽略并发删除导致的文件缺失。
 
     :param path: 凭证文件路径
+    :return: 文件确实被删除时返回 True
     """
     try:
         path.unlink()
+    except FileNotFoundError:
+        return False
     except OSError:
-        pass
+        return False
+    return True
 
 
-def _prune_synologychat_images(directory: Path, now: int) -> None:
+def _prune_synologychat_images(directory: Path, now: int, reserve: int = 0) -> None:
     """
     清理过期与超出上限的图片凭证。
 
@@ -174,6 +180,7 @@ def _prune_synologychat_images(directory: Path, now: int) -> None:
 
     :param directory: 图片凭证目录
     :param now: 当前时间戳，单位为秒
+    :param reserve: 登记新凭证时预留的名额数
     """
     try:
         paths = list(directory.glob("*.json"))
@@ -189,7 +196,7 @@ def _prune_synologychat_images(directory: Path, now: int) -> None:
             _discard_synologychat_image(path)
             continue
         live.append((modified, path))
-    overflow = len(live) - _SYNOLOGYCHAT_IMAGE_MAX_ENTRIES
+    overflow = len(live) - (_SYNOLOGYCHAT_IMAGE_MAX_ENTRIES - reserve)
     if overflow <= 0:
         return
     for _, path in sorted(live)[:overflow]:
@@ -216,13 +223,20 @@ def register_synologychat_image(image_url: str) -> Optional[str]:
         {"url": image_url, "expires_at": now + SYNOLOGYCHAT_IMAGE_TTL_SECONDS},
         ensure_ascii=False,
     )
+    temp_created = False
     try:
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        _prune_synologychat_images(directory, now)
-        temp.write_text(record, encoding="utf-8")
-        os.chmod(temp, 0o600)
-        temp.replace(target)
+        with _synologychat_image_lock:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            directory.chmod(0o700)
+            _prune_synologychat_images(directory, now, reserve=1)
+            file_descriptor = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            temp_created = True
+            with os.fdopen(file_descriptor, "w", encoding="utf-8") as image_file:
+                image_file.write(record)
+            temp.replace(target)
     except OSError as err:
+        if temp_created:
+            _discard_synologychat_image(temp)
         logger.debug(f"群晖 Chat 图片凭证写入失败：{err}")
         return None
     return image_id
@@ -256,6 +270,7 @@ def verify_synologychat_image_url(image_id: str) -> Optional[str]:
         return None
     parsed_url = urlparse(image_url)
     if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+        _discard_synologychat_image(path)
         return None
     return image_url
 
@@ -268,10 +283,7 @@ def revoke_synologychat_image(image_id: str) -> bool:
     :return: 确实删除了已登记凭证时返回 True
     """
     path = _synologychat_image_path(image_id, _synologychat_image_directory())
-    if path is None or not path.exists():
-        return False
-    _discard_synologychat_image(path)
-    return True
+    return _discard_synologychat_image(path) if path is not None else False
 
 
 def build_synologychat_image_url(image_url: Optional[str]) -> Optional[str]:

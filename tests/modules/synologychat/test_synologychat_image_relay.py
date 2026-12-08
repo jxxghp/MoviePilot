@@ -137,6 +137,18 @@ def test_revoked_credential_stops_resolving(relay_settings):
     assert image_module.revoke_synologychat_image(image_id) is False
 
 
+def test_revocation_reports_file_deletion_failure(relay_settings, monkeypatch):
+    """
+    删除凭证失败时不得报告撤销成功。
+    """
+    image_id = _relay_image_id(EMBY_BACKDROP)
+    path = _relay_directory(relay_settings) / f"{image_id}.json"
+    monkeypatch.setattr(Path, "unlink", Mock(side_effect=PermissionError("unlink denied")))
+
+    assert image_module.revoke_synologychat_image(image_id) is False
+    assert path.exists()
+
+
 def test_registration_prunes_entries_beyond_capacity(relay_settings, monkeypatch):
     """
     凭证数量受上限约束，超出时移除最旧记录，避免映射目录无限增长。
@@ -144,8 +156,18 @@ def test_registration_prunes_entries_beyond_capacity(relay_settings, monkeypatch
     monkeypatch.setattr(image_module, "_SYNOLOGYCHAT_IMAGE_MAX_ENTRIES", 3)
     issued = [image_module.register_synologychat_image(f"{EMBY_BACKDROP}&v={index}") for index in range(6)]
     directory = _relay_directory(relay_settings)
-    assert len(list(directory.glob("*.json"))) <= image_module._SYNOLOGYCHAT_IMAGE_MAX_ENTRIES + 1
+    assert len(list(directory.glob("*.json"))) <= image_module._SYNOLOGYCHAT_IMAGE_MAX_ENTRIES
     assert image_module.verify_synologychat_image_url(issued[-1]) is not None
+
+
+def test_failed_registration_removes_temporary_credential(relay_settings, monkeypatch):
+    """
+    原子替换失败时清理临时凭证，避免配置目录残留含媒体服务器密钥的文件。
+    """
+    monkeypatch.setattr(Path, "replace", Mock(side_effect=OSError("replace failed")))
+
+    assert image_module.register_synologychat_image(EMBY_BACKDROP) is None
+    assert not list(_relay_directory(relay_settings).glob("*.tmp"))
 
 
 def test_credential_files_are_private_to_the_service_account(relay_settings):
@@ -155,6 +177,7 @@ def test_credential_files_are_private_to_the_service_account(relay_settings):
     image_id = _relay_image_id(EMBY_BACKDROP)
     path = _relay_directory(relay_settings) / f"{image_id}.json"
     assert path.stat().st_mode & 0o077 == 0
+    assert path.parent.stat().st_mode & 0o077 == 0
 
 
 def test_registration_returns_none_when_credential_directory_is_unusable(relay_settings, tmp_path):
@@ -330,6 +353,17 @@ def test_image_send_failure_falls_back_to_text_without_source_url(relay_settings
     assert "emby.invalid" not in unquote(second["text"])
     assert "fixture-secret" not in unquote(second["text"])
     assert second["user_ids"] == [7]
+
+
+def test_unconfirmed_image_send_is_not_retried_as_text(relay_settings, configured_client):
+    """
+    图片请求结果不确定时不追加纯文本，避免原通知已送达但响应丢失造成重复。
+    """
+    client, transport = configured_client
+    transport.post_res.return_value = None
+
+    assert client.send_msg("head", "body", image=EMBY_BACKDROP, userid="7") is False
+    assert transport.post_res.call_count == 1
 
 
 def test_tracked_chunk_falls_back_to_text_without_source_url(relay_settings, configured_client):

@@ -72,6 +72,8 @@ class SynologyChat:
         """
         向指定用户或机器人全部可见用户发送消息。
 
+        仅在平台明确拒绝带图请求时重发正文；请求结果不确定时不重试，避免重复通知。
+
         :param title: 消息标题，可与正文择一提供；为空时只发送正文
         :param text: 消息正文
         :param image: 可选图片下载地址
@@ -95,11 +97,13 @@ class SynologyChat:
                     return False
                 payload_data['user_ids'] = userids
 
-            if self.__send_request(payload_data):
+            status, _ = self.__post_tracked_payload(payload_data)
+            if status == "confirmed":
                 return True
-            if payload_data.pop("file_url", None):
-                logger.warning("SynologyChat带图消息发送失败，降级为纯文本重发")
-                return self.__send_request(payload_data)
+            if status == "permanent_failure" and payload_data.pop("file_url", None):
+                logger.warning("SynologyChat拒绝带图消息，降级为纯文本重发")
+                fallback_status, _ = self.__post_tracked_payload(payload_data)
+                return fallback_status == "confirmed"
             return False
 
         except Exception as msg_e:
@@ -151,7 +155,18 @@ class SynologyChat:
         *, broadcast: bool, receipt: DeliveryReceipt, part_sender: DeliveryPartSender, plan: DeliveryPartPlanner,
     ) -> bool:
         """
-        保存群晖 Chat 的明确接收人和内容分段，再逐人投递。
+        按接收人拆分群晖 Chat 分段，并在明确拒绝带图请求时仅降级重发正文。
+
+        :param title: 消息标题
+        :param texts: 按顺序发送的正文分段
+        :param image: 可选图片地址；不满足群晖规则时先改写为限时凭证地址
+        :param link: 可选详情链接
+        :param userid: 指定接收人；广播时为空
+        :param broadcast: userid 为空时是否查询并发送给全部可见用户
+        :param receipt: 记录每个接收人分段的投递结果
+        :param part_sender: 执行带确认状态的分段发送
+        :param plan: 持久化本次投递的目标、分段和载荷
+        :return: 所有目标的分段均确认送达时返回 True
         """
         if not self._webhook_url or not self._token:
             receipt(None, 0, "retryable_failure", "client_unavailable")
@@ -202,7 +217,7 @@ class SynologyChat:
 
     def __post_tracked_payload(self, payload: dict[str, object]) -> tuple[DeliveryStatus, str | None]:
         """
-        提交单个群晖分段并给出确认状态。
+        提交单条群晖 Webhook 请求并给出确认状态。
 
         :param payload: 已编码的分段请求体
         :return: 状态与稳定原因代码

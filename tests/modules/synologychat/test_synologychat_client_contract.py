@@ -42,7 +42,7 @@ def configured_client(monkeypatch):
     """
     transport = Mock()
     transport.post_res.return_value = SimpleNamespace(
-        status_code=200, json=lambda: {"success": True}, text="", reason="OK",
+        status_code=200, json=lambda: {"success": True}, text="", reason="OK", close=lambda: None,
     )
     transport.get_res.return_value = SimpleNamespace(
         status_code=200, json=lambda: {"data": {"users": [{"user_id": 7, "deleted": False}]}},
