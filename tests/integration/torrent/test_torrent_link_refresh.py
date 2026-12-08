@@ -56,6 +56,9 @@ def refresh_chain(monkeypatch):
     """
     chain = object.__new__(TorrentsChain)
     chain.load_cache = Mock(return_value={})
+    # 按缓存键返回 load_cache 提供的同一对象；摘要为空时提交阶段不复用预读快照
+    chain._load_snapshot = lambda filename, _stype, _previous=None: SimpleNamespace(
+        cache=chain.load_cache(filename) or {}, digest=None)
     chain.save_cache = Mock()
     chain.browse = Mock(side_effect=lambda **kwargs: [] if kwargs.get("page") else chain.rss())
     chain.rss = Mock(return_value=[])
