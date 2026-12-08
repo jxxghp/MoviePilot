@@ -66,6 +66,9 @@ TELEGRAM_RATE_LIMIT_DEFAULT_SECONDS = 60.0
 TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS = 60.0
 # 单次最终发送或收尾编辑在等待预算内最多因 429 重试的次数
 TELEGRAM_RATE_LIMIT_MAX_RETRIES = 2
+# 持久通知只在「请求确定未提交」时按该间隔重试；已发出但未收到响应的请求不重放，
+# 避免同一条通知被重复推送给用户。
+TELEGRAM_NOT_SUBMITTED_RETRY_DELAYS: tuple[int, ...] = (3, 6)
 # 持续限流期间日志输出间隔，单位为秒
 TELEGRAM_RATE_LIMIT_LOG_INTERVAL_SECONDS = 60.0
 _TELEGRAM_RETRY_AFTER_PATTERN = re.compile(r"retry\s+after\s+(\d+)", re.IGNORECASE)
@@ -1506,7 +1509,7 @@ class Telegram:
 
     def _send_tracked_payload(self, method: str, payload: dict[str, Any]) -> DeliveryPartOutcome:
         """
-        只提交一次原生消息请求，在网络超时时保留未知状态。
+        提交原生消息请求；连接阶段失败可安全重放，响应未知时保留原状态。
 
         :param method: 渲染步骤选定的 Bot API 客户端方法
         :param payload: 目标和正文已固定的 Bot API 参数
@@ -1590,21 +1593,51 @@ class Telegram:
         self, chat_id: str, submit: Callable[[], JsonDict],
     ) -> DeliveryPartOutcome:
         """
-        根据一次 Telegram API 调用的确定结果分类，不重试未知提交。
+        根据 Telegram API 调用的确定结果分类，并只重试确定未提交的请求。
+
+        连接建立阶段失败说明请求没有到达 Telegram，可以按
+        ``TELEGRAM_NOT_SUBMITTED_RETRY_DELAYS`` 安全重放；一旦请求可能已提交，
+        就保留未知状态交给调用方查证，避免同一条通知被重复推送。
+
+        :param chat_id: 本次提交的目标会话，用于判断既有 429 冷却
+        :param submit: 只执行一次平台请求的提交函数
+        :return: 平台状态与脱敏错误分类
         """
         if self._is_chat_rate_limited(chat_id, operation="发送"):
             return "retryable_failure", "rate_limited"
-        try:
-            sent = submit()
-        except TelegramNetworkError:
-            return "unknown", "response_unconfirmed"
-        except TelegramApiError as error:
-            if error.error_code == 429:
-                self._mark_rate_limit(chat_id, error, operation="发送")
-                return "retryable_failure", "rate_limited", None, self._retry_after_seconds(error)
-            if error.error_code in {400, 401, 403, 404}:
-                return "permanent_failure", "platform_rejected"
-            return "unknown", "platform_unconfirmed"
+        delays = TELEGRAM_NOT_SUBMITTED_RETRY_DELAYS
+        attempt = 0
+        while True:
+            try:
+                return self._confirm_tracked_response(chat_id, submit())
+            except TelegramNetworkError as error:
+                if error.submitted:
+                    # 请求可能已到达平台，无法区分是否送达，不能重放
+                    return "unknown", "response_unconfirmed"
+                if attempt >= len(delays):
+                    # 连接阶段持续失败：请求始终没有提交，交给投递进度重放
+                    return "retryable_failure", "request_not_submitted"
+                logger.warn(
+                    f"Telegram 发送请求未提交：{error}，{delays[attempt]} 秒后重试 ..."
+                )
+                time.sleep(delays[attempt])
+                attempt += 1
+            except TelegramApiError as error:
+                if error.error_code == 429:
+                    self._mark_rate_limit(chat_id, error, operation="发送")
+                    return "retryable_failure", "rate_limited", None, self._retry_after_seconds(error)
+                if error.error_code in {400, 401, 403, 404}:
+                    return "permanent_failure", "platform_rejected"
+                return "unknown", "platform_unconfirmed"
+
+    def _confirm_tracked_response(self, chat_id: str, sent: JsonDict) -> DeliveryPartOutcome:
+        """
+        根据平台响应判断持久通知是否已确认送达。
+
+        :param chat_id: 本次提交的目标会话
+        :param sent: Bot API 返回的消息对象
+        :return: 已确认或无法确认的状态
+        """
         message_id = sent.get("message_id")
         if type(message_id) is int:
             self._remember_sent_message(sent, chat_id)
