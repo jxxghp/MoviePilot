@@ -227,7 +227,10 @@ class WorkflowExecutor:
         self.queued_actions: set[str] = set()
         self.active_concurrency_keys: set[str] = set()
         self.lock = threading.Lock()
-        self.executor = OwnedThreadPoolExecutor(max_workers=self.get_workflow_max_workers())
+        self.executor = OwnedThreadPoolExecutor(
+            max_workers=self.get_workflow_max_workers(),
+            thread_name_prefix="moviepilot-workflow",
+        )
         self.cancel_token = WorkflowCancelToken(self.workflow.id, self._stop_event)
         self.running_tasks = 0
 

@@ -19,6 +19,8 @@ import time
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import scoped_session, sessionmaker
 
 from app.db import decorators as decorators_module
 from app.db import engine as engine_module
@@ -140,6 +142,89 @@ def test_db_query_decorator_resolves_session_at_call_time(monkeypatch):
     # 按各 Oper 的常态调用：db 显式传 None，由装饰器补上会话
     assert _fetch(db=None) is fake_session
     fake_session.close.assert_called_once()
+
+
+@pytest.fixture
+def _memory_scoped_session(monkeypatch):
+    """
+    以内存 SQLite 会话注册表替换线程局部注册表，用例结束后释放引擎。
+    """
+    engine = create_engine("sqlite://")
+    registry = scoped_session(sessionmaker(bind=engine))
+    monkeypatch.setattr(session_module, "_scoped_session", registry)
+    yield registry
+    registry.remove()
+    engine.dispose()
+
+
+@pytest.mark.parametrize("decorator", [decorators_module.db_query, decorators_module.db_update])
+def test_sync_decorators_release_thread_registry_session(_memory_scoped_session, decorator):
+    """
+    装饰器自建的会话结束后须移出线程注册表，长期存活的线程池 worker 不再各自滞留一个会话。
+    """
+    seen = []
+
+    @decorator
+    def _fetch(db=None):
+        """
+        记录装饰器注入的会话。
+        """
+        seen.append(db)
+        return db.execute(text("select 1")).scalar()
+
+    assert _fetch(db=None) == 1
+    assert _memory_scoped_session.registry.has() is False
+    # 下一次调用取得新会话，而非复用已关闭的旧会话
+    _fetch(db=None)
+    assert seen[0] is not seen[1]
+
+
+@pytest.mark.parametrize("decorator", [decorators_module.db_query, decorators_module.db_update])
+def test_nested_decorators_keep_outer_registry_session(_memory_scoped_session, decorator):
+    """
+    嵌套调用复用外层会话，只有建立注册表会话的最外层调用负责移除。
+    """
+    seen = []
+
+    @decorator
+    def _inner(db=None):
+        """
+        记录内层拿到的会话及注册表状态。
+        """
+        seen.append(("inner", db, _memory_scoped_session.registry.has()))
+
+    @decorator
+    def _outer(db=None):
+        """
+        内层返回后注册表仍须保留外层会话。
+        """
+        _inner(db=None)
+        seen.append(("outer", db, _memory_scoped_session.registry.has()))
+        assert _memory_scoped_session() is db
+
+    _outer(db=None)
+
+    (_, inner_db, inner_bound), (_, outer_db, outer_bound) = seen
+    assert inner_db is outer_db
+    assert inner_bound is True and outer_bound is True
+    assert _memory_scoped_session.registry.has() is False
+
+
+def test_caller_bound_registry_session_is_not_removed(_memory_scoped_session):
+    """
+    调用方事先绑定的注册表会话不属于装饰器，结束后仍留在注册表中。
+    """
+    caller_db = _memory_scoped_session()
+
+    @decorators_module.db_query
+    def _fetch(db=None):
+        """
+        返回装饰器注入的会话。
+        """
+        return db
+
+    assert _fetch(db=None) is caller_db
+    assert _memory_scoped_session.registry.has() is True
 
 
 def test_concurrent_first_access_creates_exactly_one_engine(_reset_engines, monkeypatch):

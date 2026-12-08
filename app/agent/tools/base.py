@@ -30,6 +30,7 @@ from app.application.messaging.channel.admin import matches_channel_admin
 from app.application.notification import get_notification_configs
 from app.chain.base import ChainBase
 from app.foundation.identity import build_user_memory_key
+from app.runtime.execution import IdleCacheReleasingThreadPoolExecutor
 from app.runtime.log import logger
 from app.runtime.priority import is_interactive
 from app.runtime.settings import get_runtime_setting
@@ -336,7 +337,7 @@ def _submit_blocking_call(
         executor = _blocking_executors.get(bucket)
         if executor is None:
             limit = _BLOCKING_BUCKET_LIMITS[bucket.removeprefix("interactive:")]
-            executor = ThreadPoolExecutor(
+            executor = IdleCacheReleasingThreadPoolExecutor(
                 max_workers=limit,
                 thread_name_prefix=f"agent-tool-{bucket}",
             )

@@ -24,7 +24,12 @@ from typing import Any, Awaitable, Callable, Optional, TypeVar
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.db.session import ScopedSession, async_session_scope
+from app.db.session import (
+    ScopedSession,
+    async_session_scope,
+    discard_scoped_session,
+    scoped_session_bound,
+)
 from app.runtime.log import logger
 
 _R = TypeVar("_R")
@@ -122,8 +127,11 @@ def db_update(func: Callable[..., _R]) -> Callable[..., _R]:
         _close_db = False
         # 从参数中获取数据库会话
         db = _get_args_db(args, kwargs)
+        # 当前线程注册表尚无会话时由本次调用建立，结束时一并移出注册表；嵌套调用复用外层会话，不移除
+        _release_scope = False
         if not db:
             # 如果没有获取到数据库会话，创建一个
+            _release_scope = not scoped_session_bound()
             db = ScopedSession()
             # 标记需要关闭数据库会话
             _close_db = True
@@ -152,6 +160,9 @@ def db_update(func: Callable[..., _R]) -> Callable[..., _R]:
                     db.close()
                 except Exception as close_err:  # noqa: BLE001  释放故障不得改变调用结果
                     logger.error(f"释放数据库会话失败：{close_err}")
+                finally:
+                    if _release_scope:
+                        discard_scoped_session()
         return result
 
     return wrapper
@@ -215,8 +226,11 @@ def db_query(func: Callable[..., _R]) -> Callable[..., _R]:
         _close_db = False
         # 从参数中获取数据库会话
         db = _get_args_db(args, kwargs)
+        # 当前线程注册表尚无会话时由本次调用建立，结束时一并移出注册表；嵌套调用复用外层会话，不移除
+        _release_scope = False
         if not db:
             # 如果没有获取到数据库会话，创建一个
+            _release_scope = not scoped_session_bound()
             db = ScopedSession()
             # 标记需要关闭数据库会话
             _close_db = True
@@ -235,6 +249,9 @@ def db_query(func: Callable[..., _R]) -> Callable[..., _R]:
                     db.close()
                 except Exception as close_err:  # noqa: BLE001  释放故障不得改变调用结果
                     logger.error(f"释放数据库会话失败：{close_err}")
+                finally:
+                    if _release_scope:
+                        discard_scoped_session()
         return result
 
     return wrapper

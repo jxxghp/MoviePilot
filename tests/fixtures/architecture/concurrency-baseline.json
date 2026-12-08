@@ -32,12 +32,6 @@
     },
     "target": "asyncio.to_thread"
   },
-  "app/adapters/network/browser.py:concurrent.futures.ThreadPoolExecutor": {
-    "owners": {
-      "BrowserSessionHelper._get_session_executor": 1
-    },
-    "target": "concurrent.futures.ThreadPoolExecutor"
-  },
   "app/adapters/network/browser.py:threading.Thread": {
     "owners": {
       "_BrowserLaunchOwner.__init__": 1
@@ -214,12 +208,6 @@
       "close_terminal_scope": 1
     },
     "target": "asyncio.to_thread"
-  },
-  "app/agent/tools/base.py:concurrent.futures.ThreadPoolExecutor": {
-    "owners": {
-      "_submit_blocking_call": 1
-    },
-    "target": "concurrent.futures.ThreadPoolExecutor"
   },
   "app/agent/tools/impl/execute_command.py:asyncio.create_task": {
     "owners": {
@@ -443,18 +431,6 @@
       "TransferQueueOwner._TransferChain__start_lease_release_owner_locked": 1
     },
     "target": "threading.Thread"
-  },
-  "app/db/worker.py:concurrent.futures.Executor.submit": {
-    "owners": {
-      "DatabaseWorker.run": 1
-    },
-    "target": "concurrent.futures.Executor.submit"
-  },
-  "app/db/worker.py:concurrent.futures.ThreadPoolExecutor": {
-    "owners": {
-      "DatabaseWorker.start": 1
-    },
-    "target": "concurrent.futures.ThreadPoolExecutor"
   },
   "app/main.py:threading.Thread": {
     "owners": {

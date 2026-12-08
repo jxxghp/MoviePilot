@@ -27,7 +27,7 @@ from app.application.plugin.runtime import get_plugin_manager
 from app.chain.system import SystemChain
 from app.db.engine import check_connection_budget, get_engine, get_global_async_engine
 from app.foundation.environment import is_free_threaded_runtime, is_gil_enabled
-from app.runtime.execution import run_in_threadpool_to_completion
+from app.runtime.execution import install_default_loop_executor, run_in_threadpool_to_completion
 from app.runtime.health import get_application_health
 from app.runtime.log import logger, shutdown_log_writer, start_log_writer
 from app.runtime.loop import main_loop_registry  # noqa: E402
@@ -762,6 +762,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     health = get_application_health(app)
     health.begin_startup()
     main_loop = asyncio.get_running_loop()
+    # 须在任何 to_thread / run_in_executor(None, ...) 之前装好，否则标准库会先建出不交还线程缓存的默认池
+    install_default_loop_executor(main_loop)
     main_loop_owner: object | None = None
     enabled_components: tuple[LifecycleComponent, ...] = ()
     started_component_names: set[str] = set()

@@ -30,7 +30,10 @@ from app.runtime.browser import (
     check_browser_request,
     resolve_browser_queue_timeout,
 )
-from app.runtime.execution import await_task_to_terminal
+from app.runtime.execution import (
+    IdleCacheReleasingThreadPoolExecutor,
+    await_task_to_terminal,
+)
 from app.runtime.log import logger
 from app.runtime.network import site_request_allowed
 from app.runtime.resources import (
@@ -1713,7 +1716,7 @@ class BrowserSessionHelper:
                 if existing_owner is not owner:
                     raise PermissionError("浏览器会话不属于当前任务")
                 return executor
-            executor = ThreadPoolExecutor(
+            executor = IdleCacheReleasingThreadPoolExecutor(
                 max_workers=1,
                 thread_name_prefix=cls.SESSION_WORKER_NAME_PREFIX,
             )

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 
 import pytest
@@ -67,3 +68,44 @@ def test_owned_executor_releases_idle_worker_cache(flushes) -> None:
 
     assert pool.shutdown_bounded(timeout=5) is True
     assert len(flushes) == 1
+
+
+def test_owned_executor_names_worker_threads() -> None:
+    """
+    共享线程池 owner 按传入前缀命名 worker，线程快照中可定位所属线程池。
+    """
+    pool = OwnedThreadPoolExecutor(max_workers=1, thread_name_prefix="moviepilot-test")
+    try:
+        name = pool.submit(lambda: threading.current_thread().name).result(timeout=5)
+    finally:
+        assert pool.shutdown_bounded(timeout=5) is True
+
+    assert name.startswith("moviepilot-test_")
+
+
+def test_default_loop_executor_releases_idle_worker_cache(flushes) -> None:
+    """
+    事件循环默认执行器换成空闲刷新的有界具名线程池，to_thread 与 run_in_executor 共用且只安装一次。
+    """
+    async def scenario() -> tuple[object, object, str, str]:
+        """
+        在运行中的循环内安装默认执行器并分别经两条入口提交任务。
+        """
+        loop = asyncio.get_running_loop()
+        first = execution.install_default_loop_executor(loop)
+        second = execution.install_default_loop_executor(loop)
+        to_thread_name = await asyncio.to_thread(lambda: threading.current_thread().name)
+        executor_name = await loop.run_in_executor(None, lambda: threading.current_thread().name)
+        return first, second, to_thread_name, executor_name
+
+    first, second, to_thread_name, executor_name = asyncio.run(scenario())
+
+    assert first is second
+    assert isinstance(first, IdleCacheReleasingThreadPoolExecutor)
+    assert first._max_workers == execution.DEFAULT_LOOP_EXECUTOR_WORKERS
+    prefix = f"{execution.DEFAULT_LOOP_EXECUTOR_THREAD_PREFIX}_"
+    assert to_thread_name.startswith(prefix)
+    assert executor_name.startswith(prefix)
+    assert len(flushes) == 2
+    # asyncio.run 退出时经 shutdown_default_executor 回收同一执行器
+    assert first._shutdown is True

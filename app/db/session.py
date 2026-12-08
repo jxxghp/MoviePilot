@@ -84,6 +84,28 @@ def get_scoped_session() -> scoped_session:
     return _scoped_session
 
 
+def scoped_session_bound() -> bool:
+    """
+    判断当前线程的会话注册表里是否已绑定会话，注册表尚未创建时不触发引擎创建。
+
+    :return: 当前线程已有注册表会话时返回 True
+    """
+    registry = _scoped_session
+    return registry is not None and registry.registry.has()
+
+
+def discard_scoped_session() -> None:
+    """
+    从当前线程的会话注册表移除已由调用方关闭的会话。
+
+    线程池 worker 长期存活，注册表不清理时每个 worker 都会一直持有一个已关闭的会话对象。
+    只清理注册表、不再次关闭，避免重复关闭的故障顶替调用方的收尾结果。
+    """
+    registry = _scoped_session
+    if registry is not None:
+        registry.registry.clear()
+
+
 # SessionFactory / AsyncSessionFactory / ScopedSession 这三个旧名字保留为**转发函数**，
 # 而不是模块级 __getattr__（PEP 562）。
 #

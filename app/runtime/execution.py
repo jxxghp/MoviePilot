@@ -4,8 +4,10 @@
 
 import asyncio
 import inspect
+import os
 import threading
 import time
+import weakref
 from collections.abc import Iterator
 from concurrent.futures import Executor, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -112,11 +114,18 @@ class OwnedThreadPoolExecutor(IdleCacheReleasingThreadPoolExecutor):
     的历史完成语义；区别仅在于调用方可以在预算耗尽后保留同一实例继续收敛。
     """
 
-    def __init__(self, max_workers: int | None = None) -> None:
+    def __init__(
+            self,
+            max_workers: int | None = None,
+            thread_name_prefix: str = "",
+    ) -> None:
         """
         初始化线程池、提交准入状态和 Future owner 集合。
+
+        :param max_workers: 最大 worker 数，None 时沿用标准库默认值
+        :param thread_name_prefix: worker 线程名前缀，便于按线程名定位所属线程池
         """
-        super().__init__(max_workers=max_workers)
+        super().__init__(max_workers=max_workers, thread_name_prefix=thread_name_prefix)
         self._ownership_lock = threading.RLock()
         self._accepting = True
         self._owned_futures: set[Future[Any]] = set()
@@ -199,6 +208,43 @@ class OwnedThreadPoolExecutor(IdleCacheReleasingThreadPoolExecutor):
                 timeout=max(0.0, deadline - time.monotonic()),
             )
         return all(not worker_thread.is_alive() for worker_thread in worker_threads)
+
+
+# 事件循环默认执行器的 worker 上限，与标准库 ThreadPoolExecutor 默认值一致
+DEFAULT_LOOP_EXECUTOR_WORKERS = min(32, (os.process_cpu_count() or 1) + 4)
+# 默认执行器 worker 的线程名前缀，线程快照中与其他线程池区分
+DEFAULT_LOOP_EXECUTOR_THREAD_PREFIX = "moviepilot-asyncio"
+# 已安装默认执行器的事件循环；循环回收后条目自动消失，重复安装时复用同一执行器
+_installed_loop_executors: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, IdleCacheReleasingThreadPoolExecutor
+] = weakref.WeakKeyDictionary()
+_installed_loop_executors_lock = threading.Lock()
+
+
+def install_default_loop_executor(
+        loop: asyncio.AbstractEventLoop,
+) -> IdleCacheReleasingThreadPoolExecutor:
+    """
+    为事件循环安装空闲时交还分配器线程缓存的默认执行器。
+
+    ``asyncio.to_thread`` 与 ``run_in_executor(None, ...)`` 都使用循环的默认执行器；标准库
+    默认执行器的 worker 从不收缩，也不会交还 jemalloc 线程缓存，高峰后长期空闲的 worker
+    会把最后一个任务留下的空闲块一直计入 RSS。必须在循环首次使用默认执行器之前调用，
+    同一循环重复调用时复用已安装的执行器；循环关闭时由 ``shutdown_default_executor`` 回收。
+
+    :param loop: 需要安装默认执行器的事件循环
+    :return: 该循环当前使用的默认执行器
+    """
+    with _installed_loop_executors_lock:
+        executor = _installed_loop_executors.get(loop)
+        if executor is None:
+            executor = IdleCacheReleasingThreadPoolExecutor(
+                max_workers=DEFAULT_LOOP_EXECUTOR_WORKERS,
+                thread_name_prefix=DEFAULT_LOOP_EXECUTOR_THREAD_PREFIX,
+            )
+            loop.set_default_executor(executor)
+            _installed_loop_executors[loop] = executor
+        return executor
 
 
 async def await_task_to_terminal(
