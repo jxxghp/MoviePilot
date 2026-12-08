@@ -76,6 +76,11 @@ METRIC_SPECS = {
         MetricSpec("scheduler.job.overlap_skip", MetricKind.COUNTER, frozenset({"owner"})),
         MetricSpec("scheduler.job.retry", MetricKind.COUNTER, frozenset({"owner"})),
         MetricSpec("scheduler.job.dead_letter", MetricKind.COUNTER, frozenset({"owner"})),
+        MetricSpec(
+            "notification.delivery.result",
+            MetricKind.COUNTER,
+            frozenset({"platform", "status"}),
+        ),
         MetricSpec("subscription.refresh.site", MetricKind.COUNTER, frozenset({"owner", "outcome"})),
         MetricSpec("subscription.refresh.site.duration", MetricKind.HISTOGRAM, frozenset({"owner"})),
         MetricSpec("plugin.lifecycle.duration", MetricKind.HISTOGRAM, frozenset({"operation", "outcome"})),

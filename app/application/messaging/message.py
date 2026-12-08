@@ -1413,11 +1413,15 @@ class MessageQueueManager(metaclass=SingletonClass):
                     send_callback(*args, **kwargs)
                 finally:
                     for delivery in deliveries:
-                        record_metric(
-                            "notification.delivery.result",
-                            platform=delivery.channel.value,
-                            status=delivery.status,
-                        )
+                        try:
+                            record_metric(
+                                "notification.delivery.result",
+                                platform=delivery.channel.value,
+                                status=delivery.status,
+                            )
+                        except Exception as metric_error:  # pylint: disable=broad-except
+                            # 观测失败不能反向影响已完成的投递，更不能改写调用方异常
+                            logger.warning(f"记录投递指标失败：{metric_error}")
             except Exception as e:
                 logger.error(f"发送消息错误：{str(e)}")
                 if kwargs.get("raise_exception"):

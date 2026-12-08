@@ -22,6 +22,7 @@ from app.runtime.extensions.plugin.lifecycle import observe_plugin_lifecycle
 from app.runtime.extensions.plugin.manager import PluginManager
 from app.runtime.observability import (
     METRIC_SPECS,
+    MetricKind,
     MetricSpec,
     NoopObservationPort,
     configure_observation,
@@ -106,6 +107,26 @@ def test_unregistered_label_is_rejected_before_adapter() -> None:
             outcome="success",
             job_id="dynamic-123",
         )
+
+
+def test_delivery_result_metric_accepts_channel_and_status() -> None:
+    """
+    统一消息派发提交的渠道与状态必须已登记，否则每次发送都会抛出 KeyError。
+    """
+    port = RecordingObservationPort()
+    configure_observation(port)
+
+    record_metric(
+        "notification.delivery.result",
+        platform="telegram",
+        status="confirmed",
+    )
+
+    spec, value, labels = port.records[-1]
+    assert spec.name == "notification.delivery.result"
+    assert spec.kind is MetricKind.COUNTER
+    assert value == 1.0
+    assert labels == {"platform": "telegram", "status": "confirmed"}
 
 
 def test_duration_records_success_and_error_outcomes() -> None:

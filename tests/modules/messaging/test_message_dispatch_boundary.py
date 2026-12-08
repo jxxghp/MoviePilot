@@ -11,6 +11,7 @@ from app.application.messaging import ingress
 from app.application.messaging.delivery import collect_notification_preflight
 from app.application.security import authorization
 from app.modules.telegram.module import TelegramModule
+from app.schemas.delivery import DeliveryResult
 from app.schemas.message import Message
 from app.schemas.system import NotificationConf
 from app.schemas.types import NotificationChannel
@@ -112,3 +113,27 @@ def test_host_bound_receiver_overrides_configured_injection(module_connection, m
     operation, *args = queued[0]
     operation(*args)
     assert receiver.call_args.args[1:7] == ("bot", NotificationChannel.Telegram, "connection", "telegram", "namespace", "TelegramModule")
+
+
+def test_metric_failure_does_not_break_delivered_message(monkeypatch):
+    """
+    观测写入失败只能降级为告警，不能把已完成的投递当作发送失败上报。
+    """
+    from app.application.messaging import message as message_module
+
+    def failing_record_metric(*_args, **_kwargs):
+        """
+        模拟指标目录或导出端异常。
+        """
+        raise KeyError("notification.delivery.result")
+
+    monkeypatch.setattr(message_module, "record_metric", failing_record_metric)
+    message = Message(channel=NotificationChannel.Telegram, source="bot", userid="42", text="正文")
+    message.collect_delivery_results().append(
+        DeliveryResult(channel=NotificationChannel.Telegram, connection_id="connection", status="confirmed")
+    )
+    delivered = Mock()
+
+    message_module.MessageQueueManager._send_with_callback(delivered, "post_message", message=message)
+
+    delivered.assert_called_once()
