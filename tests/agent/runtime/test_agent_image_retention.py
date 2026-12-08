@@ -305,3 +305,42 @@ def test_non_image_data_and_existing_credential_redaction_remain_distinct():
     """
     payload = {"type": "ordinary", "base64": "non-image-encoded-data", "width": 12, "api_key": "secret"}
     assert sanitize_for_host(payload) == {**payload, "api_key": "***"}
+
+
+def test_memory_bounds_older_tool_images_per_session_without_touching_user_images():
+    """
+    单会话工具图像超限时只移除较早截图，最新截图、用户附件和入参列表保持原样。
+    """
+    memory = MemoryManager(
+        chat=SimpleNamespace(save_agent_messages=Mock()),
+        persistence=SimpleNamespace(async_save_agent_messages=AsyncMock()),
+        max_session_tool_image_bytes=len(_TOOL_PIXELS) * 3,
+    )
+    user = HumanMessage(content=[{"type": "text", "text": "用户附件"}, _image(pixels=_USER_PIXELS)])
+    older, newer = _tool_message(), _tool_message()
+    newer.tool_call_id = "newer-call"
+    messages = [user, older, AIMessage(content="继续"), newer]
+    original = messages_to_dict(messages)
+
+    memory.save_agent_messages(session_id="bounded", user_id="owner", messages=messages)
+
+    assert messages_to_dict(messages) == original
+    cached = memory.get_memory("bounded", "owner").messages
+    assert cached[0] is user and cached[3] is newer
+    assert "历史图像未保留" in str(cached[1].content) and cached[1].artifact is None
+    assert cached[1].tool_call_id == older.tool_call_id
+    assert memory.cache_bytes < len(_TOOL_PIXELS) * 4
+
+
+def test_memory_keeps_single_oversized_latest_tool_image():
+    """
+    最新截图即使超过单会话上限也保留，避免下一轮丢失唯一的视觉上下文。
+    """
+    memory = MemoryManager(
+        chat=SimpleNamespace(save_agent_messages=Mock()),
+        persistence=SimpleNamespace(async_save_agent_messages=AsyncMock()),
+        max_session_tool_image_bytes=10,
+    )
+    messages = [_tool_message()]
+    memory.save_agent_messages(session_id="single", user_id="owner", messages=messages)
+    assert memory.get_memory("single", "owner").messages is messages
