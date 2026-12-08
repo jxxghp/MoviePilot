@@ -3,6 +3,8 @@
 """
 
 import json
+import os
+import time
 from pathlib import Path
 from unittest.mock import Mock
 from urllib.parse import unquote
@@ -153,6 +155,106 @@ def test_credential_files_are_private_to_the_service_account(relay_settings):
     image_id = _relay_image_id(EMBY_BACKDROP)
     path = _relay_directory(relay_settings) / f"{image_id}.json"
     assert path.stat().st_mode & 0o077 == 0
+
+
+def test_registration_returns_none_when_credential_directory_is_unusable(relay_settings, tmp_path):
+    """
+    凭证目录不可创建时登记失败，调用方保留原地址并走纯文本降级。
+    """
+    blocking_file = tmp_path / "not-a-directory"
+    blocking_file.write_text("x", encoding="utf-8")
+    relay_settings["CONFIG_PATH"] = str(blocking_file)
+
+    assert image_module.register_synologychat_image(EMBY_BACKDROP) is None
+
+
+def test_credentials_are_pruned_after_ttl(relay_settings):
+    """
+    超过有效期的凭证在清理时被删除，历史地址不再可匿名取图。
+    """
+    directory = _relay_directory(relay_settings)
+    directory.mkdir(parents=True, exist_ok=True)
+    credential = directory / f"{'0' * image_module._SYNOLOGYCHAT_IMAGE_TOKEN_LENGTH}.json"
+    credential.write_text("{}", encoding="utf-8")
+    expired_at = time.time() - image_module.SYNOLOGYCHAT_IMAGE_TTL_SECONDS - 10
+    os.utime(credential, (expired_at, expired_at))
+
+    image_module._prune_synologychat_images(directory, int(time.time()))
+
+    assert not credential.exists()
+
+
+def test_prune_tolerates_unreadable_directory_and_entry_metadata():
+    """
+    目录不可列举或单条凭证元数据不可读时跳过，不让清理失败中断通知发送。
+    """
+    directory = Mock()
+    directory.glob.side_effect = OSError("listing failed")
+
+    image_module._prune_synologychat_images(directory, 0)
+
+    unreadable = Mock()
+    unreadable.stat.side_effect = OSError("stat failed")
+    directory.glob.side_effect = None
+    directory.glob.return_value = [unreadable]
+
+    image_module._prune_synologychat_images(directory, 0)
+
+    unreadable.unlink.assert_not_called()
+
+
+def test_malformed_credential_record_is_rejected_and_removed(relay_settings):
+    """
+    凭证内容字段类型非法时拒绝回源并删除，避免用损坏映射继续提供图片。
+    """
+    directory = _relay_directory(relay_settings)
+    directory.mkdir(parents=True, exist_ok=True)
+    image_id = "c" * image_module._SYNOLOGYCHAT_IMAGE_TOKEN_LENGTH
+    path = directory / f"{image_id}.json"
+    path.write_text(json.dumps({"url": 123, "expires_at": "soon"}), encoding="utf-8")
+
+    assert image_module.verify_synologychat_image_url(image_id) is None
+    assert not path.exists()
+
+
+def test_credential_pointing_outside_http_is_rejected(relay_settings):
+    """
+    凭证指向非 http(s) 地址时拒绝回源，避免中转被改成读取本地文件。
+    """
+    directory = _relay_directory(relay_settings)
+    directory.mkdir(parents=True, exist_ok=True)
+    image_id = "d" * image_module._SYNOLOGYCHAT_IMAGE_TOKEN_LENGTH
+    path = directory / f"{image_id}.json"
+    record = {"url": "file:///etc/passwd", "expires_at": int(time.time()) + 60}
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+    assert image_module.verify_synologychat_image_url(image_id) is None
+
+
+def test_build_keeps_original_for_unsupported_or_unregisterable_image(relay_settings, monkeypatch):
+    """
+    非 http(s) 地址或登记失败时不生成无法解析的中转地址，保留原值交给降级兜底。
+    """
+    assert image_module.build_synologychat_image_url("file:///tmp/a.jpg") == "file:///tmp/a.jpg"
+
+    monkeypatch.setattr(image_module, "register_synologychat_image", lambda _url: None)
+
+    assert image_module.build_synologychat_image_url(EMBY_BACKDROP) == EMBY_BACKDROP
+
+
+def test_settings_lookup_failure_degrades_to_original_behaviour(monkeypatch):
+    """
+    运行配置读取失败时回退到默认凭证目录并保留原图地址，不抛出异常。
+    """
+
+    def _unavailable(*_args, **_kwargs):
+        raise AttributeError("settings unavailable")
+
+    monkeypatch.setattr(image_module, "get_runtime_setting", _unavailable)
+    default_directory = Path("/config") / image_module.SYNOLOGYCHAT_IMAGE_DIR_NAME
+
+    assert image_module._synologychat_image_directory() == default_directory
+    assert image_module.build_synologychat_image_url(EMBY_BACKDROP) == EMBY_BACKDROP
 
 
 @pytest.fixture
