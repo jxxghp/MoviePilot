@@ -174,7 +174,8 @@ def _notification_client(client_class):
     else:
         client._webhook_url = "https://chat.test"
         client._token = "test"
-        client._SynologyChat__send_request = sent
+        sent = Mock(return_value=("confirmed", None))
+        client._SynologyChat__post_tracked_payload = sent
     return client, sent
 
 
