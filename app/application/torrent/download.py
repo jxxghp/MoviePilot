@@ -1091,6 +1091,8 @@ class TorrentHelper:
             }
             if candidate_year in target_years or (torrent_year and torrent_year in target_years):
                 return True, "年份与订阅的作品一致"
+            if not torrent_year:
+                return True, "资源未标年份，按名字查到的另一作品不能证明资源属于它"
 
         for field in ("tmdb_id", "imdb_id", "tvdb_id", "douban_id", "bangumi_id"):
             if field == "tmdb_id" and not same_type:
