@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
@@ -462,3 +463,87 @@ def test_memory_save_entries_share_cache_state_projection(monkeypatch):
     assert chat.save_agent_messages.call_args.kwargs == (
         persistence.async_save_agent_messages.await_args.kwargs
     )
+
+
+def _cache_messages(payload_chars: int) -> list:
+    """
+    构造指定载荷规模的会话消息，用于缓存容量测试。
+    """
+    return [HumanMessage(content="问"), AIMessage(content="答" + "x" * payload_chars)]
+
+
+def test_memory_cache_evicts_least_recently_updated_sessions_by_count():
+    """
+    会话数超限时淘汰最久未更新的会话，刚更新的会话移到末尾保留。
+    """
+    manager = MemoryManager(chat=MagicMock(), persistence=MagicMock(), max_sessions=2)
+    manager._update_agent_messages(session_id="a", user_id="1", messages=_cache_messages(10))
+    manager._update_agent_messages(session_id="b", user_id="1", messages=_cache_messages(10))
+    manager._update_agent_messages(session_id="a", user_id="1", messages=_cache_messages(10))
+    manager._update_agent_messages(session_id="c", user_id="1", messages=_cache_messages(10))
+
+    assert list(manager.memory_cache) == ["1:a", "1:c"]
+    assert manager.get_memory("b", "1") is None
+    assert manager.cache_bytes == sum(manager._entry_bytes.values())
+
+
+def test_memory_cache_evicts_by_byte_budget_but_keeps_newest_entry():
+    """
+    近似字节超出预算时按更新时间淘汰，单个超大会话仍保留以供下一轮使用。
+    """
+    manager = MemoryManager(chat=MagicMock(), persistence=MagicMock(), max_bytes=10_000)
+    manager._update_agent_messages(session_id="a", user_id="1", messages=_cache_messages(4_000))
+    manager._update_agent_messages(session_id="b", user_id="1", messages=_cache_messages(4_000))
+    assert list(manager.memory_cache) == ["1:a", "1:b"]
+
+    manager._update_agent_messages(session_id="c", user_id="1", messages=_cache_messages(4_000))
+    assert list(manager.memory_cache) == ["1:b", "1:c"]
+    assert manager.cache_bytes <= 10_000
+
+    manager._update_agent_messages(session_id="huge", user_id="1", messages=_cache_messages(50_000))
+    assert list(manager.memory_cache) == ["1:huge"]
+    assert manager.cache_bytes == manager._entry_bytes["1:huge"] > 50_000
+
+    manager.clear_memory("huge", "1")
+    assert not manager.memory_cache and manager.cache_bytes == 0 and not manager._entry_bytes
+
+
+def test_evicted_memory_restores_from_persisted_chat():
+    """
+    被淘汰的会话与进程重启后一致，下一次读取从数据库快照恢复。
+    """
+    snapshot = SimpleNamespace(
+        user_id="1",
+        username=None,
+        agent_messages=[{"type": "human", "data": {"content": "已持久化", "type": "human"}}],
+    )
+    chat = MagicMock()
+    chat.get_sync.return_value = snapshot
+    manager = MemoryManager(chat=chat, persistence=MagicMock(), max_sessions=1)
+    manager._update_agent_messages(session_id="old", user_id="1", messages=_cache_messages(10))
+    manager._update_agent_messages(session_id="new", user_id="1", messages=_cache_messages(10))
+    assert manager.get_memory("old", "1") is None
+
+    restored = manager.get_agent_messages("old", "1")
+    assert [message.content for message in restored] == ["已持久化"]
+    assert list(manager.memory_cache) == ["1:old"]
+
+
+def test_memory_retention_uses_full_duration_not_whole_days(monkeypatch):
+    """
+    保留期按完整时长判断，1 天配置不会让条目存活到第 2 天结束。
+    """
+    monkeypatch.setattr(
+        "app.agent.memory.get_runtime_setting",
+        lambda key: 1 if key == "LLM_MEMORY_RETENTION_DAYS" else None,
+    )
+    manager = MemoryManager(chat=MagicMock(), persistence=MagicMock())
+    now = datetime(2026, 1, 3, 12, 0, 0)
+    manager._update_agent_messages(session_id="stale", user_id="1", messages=_cache_messages(10))
+    manager._update_agent_messages(session_id="fresh", user_id="1", messages=_cache_messages(10))
+    manager.memory_cache["1:stale"].updated_at = now - timedelta(days=1, hours=1)
+    manager.memory_cache["1:fresh"].updated_at = now - timedelta(hours=23)
+
+    assert manager.cleanup_expired(now) == 1
+    assert list(manager.memory_cache) == ["1:fresh"]
+    assert manager.cache_bytes == manager._entry_bytes["1:fresh"]

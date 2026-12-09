@@ -3,14 +3,20 @@
 """
 
 import asyncio
+import threading
+from collections import OrderedDict
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Any, List, Optional
 
-from langchain_core.messages import BaseMessage, messages_from_dict, messages_to_dict
+from langchain_core.messages import BaseMessage, ToolMessage, messages_from_dict, messages_to_dict
 from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
 from app.agent.history.message import legacy_identity
-from app.agent.tools.result import messages_for_persistence
+from app.agent.tools.result import (
+    is_image_content_block,
+    messages_for_persistence,
+    sanitize_tool_image_message,
+)
 from app.application.messaging.chat import (
     AgentChatPersistenceService,
     AgentChatRecord,
@@ -20,6 +26,90 @@ from app.application.messaging.chat import (
 )
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
+
+# 内存缓存最多保留的会话数，超出时按最近更新时间淘汰，被淘汰会话下次从数据库恢复
+MEMORY_CACHE_MAX_SESSIONS = 128
+# 内存缓存的近似总字节预算，按消息文本与内嵌图像字符数估算
+MEMORY_CACHE_MAX_BYTES = 64 * 1024 * 1024
+# 单个会话缓存中工具图像的近似字节上限，超出时只移除较早的工具图像
+MEMORY_SESSION_MAX_TOOL_IMAGE_BYTES = 4 * 1024 * 1024
+# 每条消息的固定估算开销，覆盖对象与元数据
+_MESSAGE_OVERHEAD_BYTES = 256
+# 递归估算载荷时的最大深度，避免异常结构导致深度遍历
+_ESTIMATE_MAX_DEPTH = 8
+
+
+def _estimate_payload_bytes(value: Any, depth: int = 0) -> int:
+    """
+    只累计字符串长度估算载荷大小，不序列化也不复制图像。
+
+    :param value: 消息内容、artifact 或附加字段
+    :param depth: 当前递归深度
+    :return: 近似字节数
+    """
+    if isinstance(value, (str, bytes)):
+        return len(value)
+    if depth >= _ESTIMATE_MAX_DEPTH:
+        return 0
+    if isinstance(value, dict):
+        return sum(_estimate_payload_bytes(item, depth + 1) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return sum(_estimate_payload_bytes(item, depth + 1) for item in value)
+    return 0
+
+
+def estimate_message_bytes(message: BaseMessage) -> int:
+    """
+    估算单条消息在缓存中的主要载荷，内嵌 base64 图像按字符数计入。
+
+    :param message: LangChain 消息
+    :return: 近似字节数
+    """
+    size = _MESSAGE_OVERHEAD_BYTES + _estimate_payload_bytes(message.content)
+    size += _estimate_payload_bytes(message.additional_kwargs)
+    if isinstance(message, ToolMessage):
+        size += _estimate_payload_bytes(message.artifact)
+    return size
+
+
+def _tool_image_bytes(message: BaseMessage) -> int:
+    """
+    返回工具消息中图像块与 artifact 的近似字节数，用户附件不计入。
+
+    :param message: LangChain 消息
+    :return: 工具图像近似字节数；不含工具图像时为 0
+    """
+    if not isinstance(message, ToolMessage) or not isinstance(message.content, list):
+        return 0
+    images = [block for block in message.content if is_image_content_block(block)]
+    if not images:
+        return 0
+    return _estimate_payload_bytes(images) + _estimate_payload_bytes(message.artifact)
+
+
+def bound_tool_images(messages: List[BaseMessage], max_bytes: int) -> List[BaseMessage]:
+    """
+    从最新消息向前保留工具图像，超出单会话上限的较早图像改为持久化同款无像素副本。
+
+    最新一条带图工具回执始终保留；真实用户附件与其他消息不变，入参列表不被修改。
+
+    :param messages: 当前会话完整消息
+    :param max_bytes: 单会话工具图像近似字节上限
+    :return: 未超限时返回原列表，否则返回新列表
+    """
+    kept = 0
+    bounded: Optional[List[BaseMessage]] = None
+    for index in range(len(messages) - 1, -1, -1):
+        size = _tool_image_bytes(messages[index])
+        if not size:
+            continue
+        if kept == 0 or kept + size <= max_bytes:
+            kept += size
+            continue
+        if bounded is None:
+            bounded = list(messages)
+        bounded[index] = sanitize_tool_image_message(messages[index])
+    return messages if bounded is None else bounded
 
 
 class ConversationMemory(BaseModel):
@@ -55,14 +145,31 @@ class MemoryManager:
         self,
         chat: AgentChatService | None = None,
         persistence: AgentChatPersistenceService | None = None,
+        *,
+        max_sessions: int = MEMORY_CACHE_MAX_SESSIONS,
+        max_bytes: int = MEMORY_CACHE_MAX_BYTES,
+        max_session_tool_image_bytes: int = MEMORY_SESSION_MAX_TOOL_IMAGE_BYTES,
     ) -> None:
         """
-        创建记忆缓存，并保存组合根显式注入的会话能力。
+        创建有界记忆缓存，并保存组合根显式注入的会话能力。
+
+        :param chat: 会话查询与同步写入服务
+        :param persistence: 会话异步写入服务
+        :param max_sessions: 缓存最多保留的会话数
+        :param max_bytes: 缓存近似总字节预算
+        :param max_session_tool_image_bytes: 单会话缓存工具图像的近似字节上限
         """
         self._chat = chat
         self._persistence = persistence
-        # 内存中的会话记忆缓存
-        self.memory_cache: Dict[str, ConversationMemory] = {}
+        # 进程内会话记忆缓存，按最近更新时间排序，末尾为最新
+        self.memory_cache: OrderedDict[str, ConversationMemory] = OrderedDict()
+        self._entry_bytes: dict[str, int] = {}
+        self._total_bytes = 0
+        self._max_sessions = max(1, max_sessions)
+        self._max_bytes = max(1, max_bytes)
+        self._max_session_tool_image_bytes = max(0, max_session_tool_image_bytes)
+        # 同步写入可能来自线程池，缓存与字节统计共用一把锁
+        self._cache_lock = threading.RLock()
         # 内存缓存清理任务
         self.cleanup_task: Optional[asyncio.Task[None]] = None
 
@@ -96,14 +203,14 @@ class MemoryManager:
         try:
             if self.cleanup_task and not self.cleanup_task.done():
                 return
-            # 启动内存缓存清理任务（Redis通过TTL自动过期）
+            # 启动内存缓存过期清理任务
             self.cleanup_task = asyncio.create_task(
                 self._cleanup_expired_memories()
             )
             logger.info("对话记忆管理器初始化完成")
 
         except Exception as e:
-            logger.warning(f"Redis连接失败，将使用内存存储: {e}")
+            logger.warning(f"对话记忆清理任务启动失败: {e}")
 
     async def close(self) -> None:
         """
@@ -276,7 +383,7 @@ class MemoryManager:
         memory = self.get_memory(session_id, user_id)
         if not memory:
             memory = ConversationMemory(session_id=session_id, user_id=user_id)
-        memory.messages = messages
+        memory.messages = bound_tool_images(messages, self._max_session_tool_image_bytes)
         memory.updated_at = datetime.now()
         self.save_memory(memory)
 
@@ -284,7 +391,7 @@ class MemoryManager:
             self, session_id: str, user_id: str, messages: List[BaseMessage]
     ) -> None:
         """
-        当前会话在缓存保留原图，持久化副本只保存工具图片的失效说明。
+        缓存保留最近的工具原图，持久化副本只保存工具图片的失效说明。
         """
         self._update_agent_messages(
             session_id=session_id,
@@ -304,7 +411,7 @@ class MemoryManager:
         self, session_id: str, user_id: str, messages: List[BaseMessage]
     ) -> None:
         """
-        缓存保留原图，去除工具图片的副本经有界数据库 worker 持久化。
+        缓存保留最近的工具原图，去除工具图片的副本经有界数据库 worker 持久化。
         """
         self._update_agent_messages(
             session_id=session_id,
@@ -321,54 +428,88 @@ class MemoryManager:
         except Exception as e:
             logger.debug(f"持久化Agent消息失败: {e}")
 
+    @property
+    def cache_bytes(self) -> int:
+        """
+        返回缓存当前的近似总字节数。
+        """
+        return self._total_bytes
+
+    def _drop_entry(self, cache_key: str) -> bool:
+        """
+        移除缓存条目并扣减字节统计，调用方需持有缓存锁。
+
+        :param cache_key: 缓存键
+        :return: 条目存在并已移除时为 True
+        """
+        if self.memory_cache.pop(cache_key, None) is None:
+            return False
+        self._total_bytes -= self._entry_bytes.pop(cache_key, 0)
+        return True
+
     def save_memory(self, memory: ConversationMemory) -> None:
         """
-        保存记忆到内存缓存
+        保存记忆到进程内缓存，超出会话数或字节预算时淘汰最久未更新的其他会话。
 
-        注意：Redis中的记忆通过TTL机制自动过期，这里只更新内存缓存，Redis会在下次访问时自动过期
+        被淘汰的会话下次读取时按重启后的规则从数据库恢复，不影响刚写入的会话。
         """
         cache_key = self._get_memory_key(memory.session_id, memory.user_id)
-        self.memory_cache[cache_key] = memory
+        size = sum(estimate_message_bytes(message) for message in memory.messages)
+        evicted: list[str] = []
+        with self._cache_lock:
+            self._drop_entry(cache_key)
+            self.memory_cache[cache_key] = memory
+            self._entry_bytes[cache_key] = size
+            self._total_bytes += size
+            while len(self.memory_cache) > 1 and (
+                len(self.memory_cache) > self._max_sessions
+                or self._total_bytes > self._max_bytes
+            ):
+                oldest_key = next(iter(self.memory_cache))
+                self._drop_entry(oldest_key)
+                evicted.append(oldest_key)
+        if evicted:
+            logger.debug(f"对话记忆缓存超限，已淘汰{len(evicted)}个最久未更新的会话")
 
     def clear_memory(self, session_id: str, user_id: str) -> None:
         """
         清空会话记忆
         """
         cache_key = self._get_memory_key(session_id, user_id)
-        if cache_key in self.memory_cache:
-            del self.memory_cache[cache_key]
+        with self._cache_lock:
+            self._drop_entry(cache_key)
 
         logger.info(f"会话记忆已清空: session_id={session_id}, user_id={user_id}")
 
+    def cleanup_expired(self, now: Optional[datetime] = None) -> int:
+        """
+        移除超过保留时长未更新的缓存条目。
+
+        :param now: 判断基准时间，默认当前时间
+        :return: 移除的条目数
+        """
+        current_time = now or datetime.now()
+        retention_seconds = get_runtime_setting('LLM_MEMORY_RETENTION_DAYS') * 86400
+        with self._cache_lock:
+            expired = [
+                cache_key
+                for cache_key, memory in self.memory_cache.items()
+                if (current_time - memory.updated_at).total_seconds() > retention_seconds
+            ]
+            for cache_key in expired:
+                self._drop_entry(cache_key)
+        return len(expired)
+
     async def _cleanup_expired_memories(self) -> None:
         """
-        清理内存中过期记忆的后台任务
-
-        注意：Redis中的记忆通过TTL机制自动过期，这里只清理内存缓存
+        每小时清理进程内缓存中的过期记忆，数据库中的持久化会话不受影响。
         """
         while True:
             try:
-                # 每小时清理一次
                 await asyncio.sleep(3600)
-
-                current_time = datetime.now()
-                expired_sessions = []
-
-                # 只检查内存缓存中的过期记忆
-                # Redis中的记忆会通过TTL自动过期，无需手动处理
-                for cache_key, memory in self.memory_cache.items():
-                    if (
-                            current_time - memory.updated_at
-                    ).days > get_runtime_setting('LLM_MEMORY_RETENTION_DAYS'):
-                        expired_sessions.append(cache_key)
-
-                # 只清理内存缓存，不删除Redis中的键（Redis会自动过期）
-                for cache_key in expired_sessions:
-                    if cache_key in self.memory_cache:
-                        del self.memory_cache[cache_key]
-
-                if expired_sessions:
-                    logger.info(f"清理了{len(expired_sessions)}个过期内存会话记忆")
+                expired_count = self.cleanup_expired()
+                if expired_count:
+                    logger.info(f"清理了{expired_count}个过期内存会话记忆")
 
             except asyncio.CancelledError:
                 break

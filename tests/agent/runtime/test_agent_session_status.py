@@ -5,13 +5,14 @@
 import asyncio
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage
 
+from app.agent.memory import ConversationMemory, MemoryManager
 from app.agent.middleware.usage import UsageMiddleware
 from app.agent.manager import AgentManager
 from app.chain.message import MessageChain
@@ -181,3 +182,25 @@ def test_agent_manager_collects_idle_sessions() -> None:
     manager._session_last_used["fresh-session"] = ("10002", datetime.now())
 
     assert [("idle-session", "10001")] == manager._expired_idle_sessions()
+
+
+@pytest.mark.anyio
+async def test_idle_session_cleanup_drops_memory_cache_entry() -> None:
+    """
+    空闲回收经 clear_session 释放会话时，同时移除记忆缓存条目及其字节统计。
+    """
+    memory = MemoryManager(chat=SimpleNamespace(), persistence=SimpleNamespace())
+    manager = AgentManager(memory=memory)
+    manager._idle_session_ttl = timedelta(seconds=1)
+    memory.save_memory(ConversationMemory(
+        session_id="idle-session", user_id="10001", messages=[AIMessage(content="x" * 1000)],
+    ))
+    manager.active_agents["idle-session"] = SimpleNamespace(cleanup=AsyncMock(return_value=True))
+    manager._session_last_used["idle-session"] = ("10001", datetime.now() - timedelta(seconds=2))
+
+    for session_id, user_id in manager._expired_idle_sessions():
+        await manager.clear_session(session_id=session_id, user_id=user_id)
+
+    assert memory.get_memory("idle-session", "10001") is None
+    assert memory.cache_bytes == 0
+    assert "idle-session" not in manager.active_agents
