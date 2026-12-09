@@ -55,14 +55,17 @@ class CandidateIndex:
     ) -> List[Context]:
         """
         返回严格身份候选，并按需附加显式标记的标题兜底副本。
+
+        匹配判断只读取候选字段，先在原对象上判断，仅对命中的候选深拷贝，
+        避免每个订阅都复制全部缓存候选。
         """
         results: List[Context] = []
         for _domain, context in self._ordered:
-            copied = copy.deepcopy(context)
-            if self.strict_matches(copied, subscribe):
-                results.append(copied)
+            if self.strict_matches(context, subscribe):
+                results.append(copy.deepcopy(context))
                 continue
-            if allow_title_match and self.title_matches(copied, subscribe):
+            if allow_title_match and self.title_matches(context, subscribe):
+                copied = copy.deepcopy(context)
                 self.mark_title_candidate(copied, subscribe)
                 results.append(copied)
         return results

@@ -19,11 +19,31 @@ from app.application.history import (
     DownloadHistoryWrite,
 )
 from app.db.oper.downloadhistory import DownloadHistoryOper
+from app.db.oper.downloadtask import DownloadTaskOper
 from app.db.uow import SqlAlchemyAsyncUnitOfWork, SqlAlchemyUnitOfWork
 from app.schemas.media import normalize_media_source
 from app.schemas.types import MediaSource
 
 ResultT = TypeVar("ResultT")
+
+
+def stage_download_history(session: Session, history: DownloadHistoryWrite) -> int:
+    """
+    在调用方事务中一起暂存下载历史和新建任务的账号绑定。
+
+    复用或追加已有任务时提交标识为空，不覆盖其原归属。
+
+    :param session: 由调用方提交或回滚的同步会话
+    :param history: 本次受理的历史字段
+    :return: 已分配的历史主键
+    """
+    record = DownloadHistoryOper(session).stage_add(history.to_payload())
+    if history.task_reference and history.downloader and history.download_hash:
+        DownloadTaskOper(session).stage_bind(
+            downloader=history.downloader, download_hash=history.download_hash,
+            owner_identity=history.owner_identity, history_id=record.id,
+        )
+    return int(record.id)
 
 
 def _project_history(record: object) -> DownloadHistorySnapshot:
@@ -182,14 +202,17 @@ class TransactionalDownloadHistoryRepository:
             )
         )
 
-    def get_owned_tasks(self, owner_identity: str, references: list[str]) -> dict[str, DownloadHistorySnapshot]:
+    def get_owned_tasks(
+        self, owner_identity: str, tasks: list[tuple[str, str]],
+    ) -> dict[tuple[str, str], DownloadHistorySnapshot | None]:
         """
-        在下载历史事务内读取已证明归属的任务快照。
+        在短 Session 内读取内部归属绑定，历史已清理的任务仍保留键。
         """
-        return self._read(lambda repository: {
-            reference: _project_history(record)
-            for reference, record in repository.get_owned_tasks(owner_identity, references).items()
-        })
+        with self._sync_session() as session:
+            return {
+                task: _project_history(record) if record else None
+                for task, record in DownloadTaskOper(session).get_owned_tasks(owner_identity, tasks).items()
+            }
 
     def get_by_media_identity(
         self,
@@ -292,10 +315,9 @@ class TransactionalDownloadHistoryRepository:
         unit_of_work = SqlAlchemyUnitOfWork(session)
         try:
             repository = DownloadHistoryOper(session)
-            record = repository.stage_add(history.to_payload())
+            history_id = stage_download_history(session, history)
             if files:
                 repository.stage_add_files([file_item.to_payload() for file_item in files])
-            history_id = int(record.id)
             unit_of_work.commit()
             return history_id
         except Exception:

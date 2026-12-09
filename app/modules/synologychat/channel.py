@@ -8,6 +8,7 @@ from app.schemas.channel import (
     ChannelPlatformCapabilities,
     NotificationRule,
 )
+from app.schemas.common import JsonData
 from app.schemas.message import Message, MessageAttachmentRead
 
 
@@ -23,7 +24,7 @@ class SynologyChatPlatform(ChannelPlatformBase):
     private_forbidden_suffixes = ("@chatroom",)
     interaction = True
     binding_fields = ("synologychat_userid",)
-    edit_fields = ("SYNOLOGYCHAT_WEBHOOK",)
+    edit_fields = ("SYNOLOGYCHAT_WEBHOOK", "SYNOLOGYCHAT_DETAIL_LINK")
     public_fields = frozenset()
     write_only = frozenset({"SYNOLOGYCHAT_WEBHOOK"})
     default_targets = ()
@@ -40,6 +41,20 @@ class SynologyChatPlatform(ChannelPlatformBase):
         return self.capabilities_model.model_copy(
             update={"rule_kinds": ("user",) if connection.provider_config.get("SYNOLOGYCHAT_TOKEN") else ()}
         )
+
+    def form_values(self, connection: ChannelConnection) -> dict[str, JsonData]:
+        """
+        回填连接表单，并为缺省的快捷跳转开关补上默认开启。
+
+        旧连接没有保存该字段，若直接回填空值会让开关显示为关闭，随后保存会把默认
+        开启误写成关闭，因此这里显式给出默认值。
+
+        :param connection: 当前共享连接
+        :return: 可公开回填的连接字段
+        """
+        values = super().form_values(connection)
+        values.setdefault("SYNOLOGYCHAT_DETAIL_LINK", True)
+        return values
 
     def address_message(self, message: Message, rule: NotificationRule) -> Message:
         """

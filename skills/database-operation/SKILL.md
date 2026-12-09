@@ -1,6 +1,6 @@
 ---
 name: database-operation
-version: 22
+version: 23
 description: >-
   Use this skill when you need to inspect, query, maintain, or carefully modify
   the MoviePilot database. This skill uses the bundled scripts/mp-db.py helper,
@@ -239,6 +239,12 @@ and pass the flag only for an explicitly authorized repair.
 - Useful queries: Inspecting pending infohashes, target scopes, subscription links, expiry timestamps, and duplicate-submission locks.
 - Write boundary: Recovery state owned by download reconciliation; never delete or alter rows manually to bypass duplicate protection, and ordinary history retention does not purge it.
 - Columns: `id`, `pending_key`, `target_key`, `type`, `title`, `year`, `media_source`, `media_id`, `season`, `episodes`, `downloader`, `hashes`, `torrent_name`, `source`, `subscription_id`, `payload`, `submitted_at`, `last_checked_at`, `expires_at`
+
+### `downloadtask`
+- Purpose: Stores internal account bindings keyed by downloader instance and torrent hash, without downloader labels.
+- Useful queries: Inspecting a task's immutable account owner and optional creation-history reference.
+- Write boundary: Written atomically with new downloads; reuse preserves the owner and history cleanup keeps the binding. Never forge owners or use direct writes to claim another account's tasks.
+- Columns: `id`, `downloader`, `download_hash`, `owner_identity`, `history_id`
 
 ### `mcpapikey`
 - Purpose: Stores per-user personal MCP API key metadata, expiry, last-used timestamp, and SHA-256 digests; raw secrets are never stored and credentials are restricted to MCP endpoints.

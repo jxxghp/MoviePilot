@@ -544,7 +544,10 @@ moviepilot config set MUSIC_TRACK_MATCH fallback_ignore_duration
 音乐总开关 `MUSIC_ENABLE` 默认开启，可在网页“设定 → 高级设置 → 媒体”维护，也可使用
 `moviepilot config set MUSIC_ENABLE false` 关闭。保存后立即停止接纳音乐搜索、订阅、推荐、整理及音乐库同步，
 网页和原生 App 隐藏音乐入口、来源及专属设置；已保存的订阅、历史和配置保留，重新开启后恢复使用。
-关闭时纯音乐 PT 站点的刷新、RSS、索引及宿主网络 SDK 访问被屏蔽，混合站点的影视功能保持可用。
+默认关闭时纯音乐 PT 站点访问也被屏蔽，混合站点的影视功能保持可用。
+如需继续签到和刷新账号状态，可在同一页面开启“关闭音乐后保留站点访问”，或设置
+`moviepilot config set MUSIC_SITE_ACCESS_ENABLE true`。该选项默认关闭，保存后立即生效；
+它允许已接入的纯音乐站点继续访问，不会开启音乐搜索、订阅、下载、整理及音乐库同步。
 CookieCloud 不自动探测或添加纯音乐站点，也不会重新创建已停用站点；需要音乐站点时请手工添加。
 插件通过宿主模块及网络 SDK 调用时遵循相同约束；自行使用第三方网络库的插件需单独停用相关任务。
 

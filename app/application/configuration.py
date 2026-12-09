@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, TypeVar, cast
+from urllib.parse import urlsplit
 
 from app.application.database import AsyncDatabaseExecutor
 from app.schemas.common import JsonData
@@ -575,6 +576,23 @@ class ChainRuntimeConfig:
             return None
         normalized_path = file_path.removeprefix("/")
         return f"https://{self.tmdb_image_domain}/t/p/{file_size}/{normalized_path}"
+
+    def normalize_tmdb_image_url(self, image_url: str) -> str:
+        """
+        将外部完整 TMDB 图片地址应用到当前实例配置的图片域名。
+
+        :param image_url: 外部响应中的图片地址；仅改写 HTTP(S) 的 TMDB 官方主机
+        :return: 使用配置域名且保留协议、尺寸、路径、查询和片段的地址；其他来源或无效地址原样返回
+        """
+        try:
+            parsed = urlsplit(image_url)
+        except ValueError:
+            return image_url
+        if parsed.scheme not in {"http", "https"} or parsed.hostname not in {
+            "image.tmdb.org", "images.tmdb.org",
+        }:
+            return image_url
+        return parsed._replace(netloc=self.tmdb_image_domain).geturl()
 
 
 @dataclass(frozen=True, slots=True)

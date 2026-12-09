@@ -234,7 +234,7 @@ class DownloadHistoryWrite:
     :param episode_group: 当前媒体使用的剧集组标识
     :param custom_words: 该任务专用的自定义识别词
     :param owner_identity: 经认证的不可变账号身份
-    :param task_reference: 与本次下载器提交绑定的不透明标识
+    :param task_reference: 仅在内部保存的新建任务提交标识，不写入下载器标签
     """
 
     path: str
@@ -372,9 +372,18 @@ class DownloadHistoryQueryPort(Protocol):
         """
         ...
 
-    def get_owned_tasks(self, owner_identity: str, references: list[str]) -> dict[str, DownloadHistorySnapshot]:
+    def get_owned_tasks(
+        self, owner_identity: str, tasks: list[tuple[str, str]],
+    ) -> dict[tuple[str, str], DownloadHistorySnapshot | None]:
         """
-        按已认证账号及下载器当前提交标识读取绑定的下载历史。
+        从内部绑定表读取每个下载器任务最近一次新建时绑定的账号归属。
+
+        复用或追加已有任务不改变原归属；同一下载器再次新建同 Hash 任务时以新记录为准，
+        包括没有账号归属的新任务。旧版带提交标识的记录继续有效，标签不参与授权。
+
+        :param owner_identity: 经认证的稳定账号身份；为空时不查询
+        :param tasks: 当前任务的下载器名称与 Hash 对；为空时不查询
+        :return: 本人任务到历史快照的映射；历史已清理时值为空，绑定仍有效
         """
         ...
 

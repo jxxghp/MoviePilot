@@ -21,12 +21,32 @@ from app.schemas.delivery import DeliveryPartPlanner, DeliveryPartSender, Delive
 lock = Lock()
 
 
+def _detail_link_enabled(value: object) -> bool:
+    """
+    解析连接配置中的快捷跳转开关，兼容布尔、数字和字符串形态。
+
+    :param value: 连接 provider_config 中的原始值
+    :return: 缺省或无法识别时返回 True，保持附带「查看详情」的既有行为
+    """
+    if value is None or value == "":
+        return True
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() not in {"false", "0", "off", "no"}
+
+
 class SynologyChat:
     """
     管理群晖 Chat 机器人凭据并发送文本和资源列表。
     """
 
-    def __init__(self, SYNOLOGYCHAT_WEBHOOK: Optional[str] = None, SYNOLOGYCHAT_TOKEN: Optional[str] = None, **kwargs: object) -> None:
+    # 连接级「查看详情」开关的默认值；测试替身直接构造实例时同样保持既有行为。
+    _detail_link = True
+
+    def __init__(self, SYNOLOGYCHAT_WEBHOOK: Optional[str] = None, SYNOLOGYCHAT_TOKEN: Optional[str] = None,
+                 SYNOLOGYCHAT_DETAIL_LINK: object = None, **kwargs: object) -> None:
         """
         保存群晖机器人凭据，配置完整时创建 HTTP 客户端。
 
@@ -34,11 +54,13 @@ class SynologyChat:
 
         :param SYNOLOGYCHAT_WEBHOOK: 发送消息的 Webhook 地址
         :param SYNOLOGYCHAT_TOKEN: 机器人认证令牌，供入站校验和用户查询共用
+        :param SYNOLOGYCHAT_DETAIL_LINK: 是否在通知正文附带「查看详情」，缺省开启
         :param kwargs: 兼容通知配置中的其他字段，当前忽略
         """
         self._webhook_url = ""
         self._token: Optional[str] = None
         self._domain: Optional[str] = None
+        self._detail_link = _detail_link_enabled(SYNOLOGYCHAT_DETAIL_LINK)
         if not SYNOLOGYCHAT_WEBHOOK or not SYNOLOGYCHAT_TOKEN:
             logger.error("SynologyChat配置不完整！")
             return
@@ -128,6 +150,7 @@ class SynologyChat:
     @classmethod
     def _message_payload(
         cls, title: str | None, text: str | None, image: str | None, link: str | None,
+        *, detail_link: bool = True,
     ) -> dict[str, object]:
         """
         渲染统一消息为群晖 Chat Webhook 请求体。
@@ -139,10 +162,11 @@ class SynologyChat:
         :param text: 消息正文
         :param image: 可选图片下载地址
         :param link: 可选详情链接
+        :param detail_link: 是否附带详情链接；关闭后不生成链接预览
         :return: Webhook 请求体
         """
         caption = cls._render_caption(title, text)
-        if link:
+        if link and detail_link:
             caption = f"{caption}\n<{link}|查看详情>"
         payload: dict[str, object] = {"text": quote(caption)}
         file_url = build_synologychat_image_url(image)
@@ -173,7 +197,10 @@ class SynologyChat:
             return False
         target_ids = [userid] if userid else (self.__get_bot_users() if broadcast else [])
         targets = tuple(dict.fromkeys(int(item) for item in map(str, target_ids) if item.isascii() and item.isdecimal()))
-        chunks = [self._message_payload(title, text, image, link) for text in texts if title or text]
+        chunks = [
+            self._message_payload(title, text, image, link, detail_link=self._detail_link)
+            for text in texts if title or text
+        ]
         if not targets or not chunks:
             receipt(None, 0, "skipped", "no_target" if not targets else "empty_content")
             return False

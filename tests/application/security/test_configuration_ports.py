@@ -4,6 +4,7 @@
 
 import asyncio
 from dataclasses import FrozenInstanceError
+from typing import Optional
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -23,6 +24,40 @@ from app.application.configuration import (
 )
 from app.application.security.userconfig import UserConfigurationService
 from app.schemas.types import SystemConfigKey
+
+
+@pytest.mark.parametrize("url,expected", [
+    (
+        "https://image.tmdb.org/t/p/w500/poster.jpg?lang=zh%2DCN#preview",
+        "https://tmdb.example:8443/t/p/w500/poster.jpg?lang=zh%2DCN#preview",
+    ),
+    (
+        "http://images.tmdb.org/t/p/original/backdrop.jpg",
+        "http://tmdb.example:8443/t/p/original/backdrop.jpg",
+    ),
+    (
+        "https://IMAGE.TMDB.ORG:443/t/p/w780/backdrop.jpg",
+        "https://tmdb.example:8443/t/p/w780/backdrop.jpg",
+    ),
+    ("https://tmdb.example:8443/t/p/w500/poster.jpg", None),
+    ("https://img.doubanio.com/view/photo.jpg", None),
+    ("https://image.tmdb.org.example/t/p/w500/poster.jpg", None),
+    ("https://image.tmdb.org@other.example/poster.jpg", None),
+    ("https://other.example/poster.jpg?url=https://image.tmdb.org/a.jpg", None),
+    ("ftp://image.tmdb.org/t/p/w500/poster.jpg", None),
+    ("https://[invalid/poster.jpg", None),
+    ("/poster.jpg", None),
+    ("", None),
+])
+def test_chain_runtime_config_localizes_only_official_tmdb_image_urls(
+    url: str, expected: Optional[str],
+) -> None:
+    """
+    外部完整图片地址仅替换 TMDB 官方主机，保留尺寸、路径、查询参数和其他来源。
+    """
+    config = ChainRuntimeConfig(media_extensions=(), tmdb_image_domain="tmdb.example:8443")
+
+    assert config.normalize_tmdb_image_url(url) == (url if expected is None else expected)
 
 
 class _InlineDatabaseExecutor:

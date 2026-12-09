@@ -123,6 +123,9 @@ def db_update(func: Callable[..., _R]) -> Callable[..., _R]:
     """
 
     def wrapper(*args: Any, **kwargs: Any) -> _R:
+        """
+        提交或回滚同步写入，并释放本次调用创建的会话和线程注册表记录。
+        """
         # 是否关闭数据库会话
         _close_db = False
         # 从参数中获取数据库会话
@@ -174,6 +177,9 @@ def async_db_update(func: Callable[..., Awaitable[_R]]) -> Callable[..., Awaitab
     """
 
     async def wrapper(*args: Any, **kwargs: Any) -> _R:
+        """
+        提交或回滚异步写入，并退出本次调用创建的会话作用域。
+        """
         # 是否关闭数据库会话；作用域与 _scope 同生共死，先置空以便静态检查看清
         _close_db = False
         _scope = None
@@ -222,6 +228,9 @@ def db_query(func: Callable[..., _R]) -> Callable[..., _R]:
     """
 
     def wrapper(*args: Any, **kwargs: Any) -> _R:
+        """
+        执行同步查询，并释放本次调用创建的会话和线程注册表记录。
+        """
         # 是否关闭数据库会话
         _close_db = False
         # 从参数中获取数据库会话
@@ -264,6 +273,9 @@ def async_db_query(func: Callable[..., Awaitable[_R]]) -> Callable[..., Awaitabl
     """
 
     async def wrapper(*args: Any, **kwargs: Any) -> _R:
+        """
+        执行异步查询，并退出本次调用创建的会话作用域。
+        """
         # 是否关闭数据库会话
         _close_db = False
         _scope = None

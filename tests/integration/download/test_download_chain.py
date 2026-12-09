@@ -183,7 +183,8 @@ class _FakeSubtitleResponseWithHeader:
     }
 
 
-def test_download_single_submits_download_added_to_background(monkeypatch):
+@pytest.mark.parametrize("owner,label", [("a" * 32, None), ("a" * 32, "PT,保种"), (None, None)])
+def test_download_single_submits_download_added_to_background(monkeypatch, owner, label):
     """
     添加下载成功后，站点字幕等后处理应提交到后台，不能阻塞下载接口返回。
     """
@@ -221,19 +222,21 @@ def test_download_single_submits_download_added_to_background(monkeypatch):
         ),
     )
 
-    with scoped_download_owner("a" * 32):
+    with scoped_download_owner(owner):
         result = chain.download_single(
             context=context,
             torrent_content=b"torrent-content",
             save_path="/downloads",
             username="tester",
+            label=label,
         )
-        assert get_download_owner() == "a" * 32
+        assert get_download_owner() == owner
 
     assert result == "hash123"
     history, _ = chain.download_history_repository.add.call_args.args
-    assert history.owner_identity == "a" * 32
-    assert history.task_reference in chain.download.call_args.kwargs["label"].split(",")
+    assert history.owner_identity == owner
+    assert history.task_reference and len(history.task_reference) == 32
+    assert chain.download.call_args.kwargs["label"] == label
     assert get_download_owner() is None
     chain.download_added.assert_not_called()
     assert len(_FakeThreadHelper.submitted) == 1

@@ -497,6 +497,7 @@ can be accepted only once without Application knowing the configured backend.
 
 - **TransferHistory:** Records are inserted after every successful file transfer. Do not delete records without user confirmation.
 - **DownloadHistory:** Records are inserted when a download task is added. Linked `DownloadFiles` records track individual files within a torrent. Host query/write callers use frozen DTOs and the typed DownloadHistory port; ORM rows remain inside the adapter Session.
+- **DownloadTask:** Internal account bindings are keyed by downloader instance and torrent Hash, staged atomically with a newly created task's history. Reusing a task preserves its owner; a new creation replaces the binding. History retention uses `ON DELETE SET NULL` and never removes the binding. Downloader labels carry no ownership information.
 - **SystemConfig:** Values may be read and written freely at runtime. Changes to watched config keys trigger `on_config_changed()` on registered classes via `ConfigReloadMixin`.
 - **MediaServerItem:** This is a cache of the remote media server library. It is refreshed on media server sync events and can be safely cleared and rebuilt.
 

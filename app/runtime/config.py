@@ -428,7 +428,11 @@ class ConfigModel(BaseModel):
     BANGUMI_IMAGE_DOMAIN: str = Field(default="", description='Bangumi图片代理地址，非空时把响应里的官方图片域名替换为该地址，留空则由后端代理端点直接拉取原始图片')
 
     # 音乐配置
-    MUSIC_ENABLE: bool = Field(default=True, description='启用音乐功能；关闭后隐藏音乐入口及设置，停止音乐业务和纯音乐站点访问，保留已有配置与数据')
+    MUSIC_ENABLE: bool = Field(default=True, description='启用音乐功能；关闭后隐藏音乐入口及设置并停止音乐业务，纯音乐站点访问由 MUSIC_SITE_ACCESS_ENABLE 控制，保留已有配置与数据')
+    MUSIC_SITE_ACCESS_ENABLE: bool = Field(
+        default=False,
+        description='音乐功能关闭后是否保留纯音乐站点访问，用于签到、账号状态刷新等站点维护；默认关闭，不启用音乐搜索、订阅、下载或整理',
+    )
     MUSIC_COVER_PROXY: str = Field(
         default="",
         description='音乐封面代理地址（用于解决 coverartarchive.org 无法访问导致的封面不显示问题，留空则使用官方地址）',

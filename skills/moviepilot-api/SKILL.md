@@ -67,6 +67,10 @@ allowed-api-operations: >-
 
 # MoviePilot API
 
+`subscription.popular` and `subscription.shares` apply the instance's
+`TMDB_IMAGE_DOMAIN` to TMDB posters and backdrops while preserving image sizes
+and paths. Other providers keep their original URLs. Use the returned image URLs directly.
+
 `torrent.cache.reidentify` releases that resource's automatic download-failure
 cooldown and invalid-link marker only after recognition and cache persistence
 succeed. It does not submit a download or bypass site limits or duplicate-task

@@ -2,6 +2,14 @@
 
 本文面向通过 MCP 调用 MoviePilot 的外部 Agent 和工具开发者。接入后，客户端通过工具目录发现能力，按 JSON Schema 构造参数，并根据业务结果判断操作是否完成。
 
+### 共享订阅图片域名
+
+`subscription.popular`（`GET /api/v1/subscribe/popular`）和 `subscription.shares`
+（`GET /api/v1/subscribe/shares`）返回的 TMDB 海报、背景图会应用当前实例的
+`TMDB_IMAGE_DOMAIN`。仅替换 `image.tmdb.org`、`images.tmdb.org` 的主机，保留原协议、
+图片尺寸、路径、查询参数与片段；豆瓣等其他来源的图片地址保持原值。
+配置变化在后续请求生效，无需等待共享数据缓存过期；图片代理仍按既有访问策略校验目标地址。
+
 ### 浏览器通知登记与取消
 
 `POST /api/v1/message/webpush/subscribe` 和 `/unsubscribe` 使用当前启用本地账号，
@@ -149,7 +157,9 @@ Server 使用独立 SQL 表长期保存关系，不属于识别缓存清理范�
 
 `GET /api/v1/system/global/user` 为登录用户返回 `MUSIC_ENABLE`，缺省为 `true`。
 管理员通过现有设置或环境配置接口保存该布尔值，立即生效；关闭时 `/music/*`、音乐推荐及 Agent 音乐推荐返回 `403`，
-音乐来源不出现在 `media.source` 目录中，音乐业务及纯音乐站点请求被停止。
+音乐来源不出现在 `media.source` 目录中，音乐业务被停止。
+`MUSIC_SITE_ACCESS_ENABLE` 默认 `false`，设为 `true` 时允许音乐业务关闭后继续访问纯音乐站点，
+供签到、账号状态刷新等站点维护使用，不放行音乐业务。管理员通过现有设置或环境配置接口维护该选项，立即生效。
 沿用现有设置 operation，不新增 MCP 工具；开关不删除已有音乐订阅、历史和配置。
 关闭期间不读取原有音乐榜单缓存，重开后可继续使用缓存；推荐来源目录同时隐藏音乐来源。
 

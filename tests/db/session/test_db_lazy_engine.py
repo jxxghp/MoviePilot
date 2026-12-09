@@ -227,6 +227,60 @@ def test_caller_bound_registry_session_is_not_removed(_memory_scoped_session):
     assert _memory_scoped_session.registry.has() is True
 
 
+@pytest.mark.parametrize("decorator", [decorators_module.db_query, decorators_module.db_update])
+@pytest.mark.parametrize("body_fails", [False, True])
+def test_sync_decorators_clear_registry_after_close_failure(
+    _memory_scoped_session, monkeypatch, decorator, body_fails,
+):
+    """
+    关闭会话失败仍须移出注册表，且不能覆盖业务结果或原始异常。
+    """
+    original_close = None
+
+    def fail_close():
+        """
+        模拟会话释放阶段的连接故障。
+        """
+        raise RuntimeError("close failed")
+
+    @decorator
+    def operation(db=None):
+        """
+        取得真实临时会话后注入关闭故障，并按参数选择业务结果。
+        """
+        nonlocal original_close
+        original_close = db.close
+        monkeypatch.setattr(db, "close", fail_close)
+        if body_fails:
+            raise ValueError("business failed")
+        return db.execute(text("select 1")).scalar()
+
+    try:
+        if body_fails:
+            with pytest.raises(ValueError, match="business failed"):
+                operation(db=None)
+        else:
+            assert operation(db=None) == 1
+        assert _memory_scoped_session.registry.has() is False
+    finally:
+        if original_close is not None:
+            original_close()
+
+
+def test_scoped_session_registry_helpers_do_not_create_engine(monkeypatch):
+    """
+    尚未创建会话注册表时，查询与清理注册表都不得触发数据库初始化。
+    """
+    monkeypatch.setattr(session_module, "_scoped_session", None)
+    factory = MagicMock(side_effect=AssertionError("不应创建数据库会话工厂"))
+    monkeypatch.setattr(session_module, "get_session_factory", factory)
+
+    assert session_module.scoped_session_bound() is False
+    session_module.discard_scoped_session()
+
+    factory.assert_not_called()
+
+
 def test_concurrent_first_access_creates_exactly_one_engine(_reset_engines, monkeypatch):
     """
     多线程同时首次取引擎，只能创建出一个实例。
