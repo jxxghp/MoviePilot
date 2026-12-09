@@ -67,6 +67,9 @@ allowed-api-operations: >-
 
 # MoviePilot API
 
+`subscription.popular` 和 `subscription.shares` 返回的 TMDB 海报、背景图会应用当前实例的
+`TMDB_IMAGE_DOMAIN`，保留图片尺寸及路径；其他来源图片保持原值。直接使用响应中的图片地址。
+
 `torrent.cache.reidentify` releases that resource's automatic download-failure
 cooldown and invalid-link marker only after recognition and cache persistence
 succeed. It does not submit a download or bypass site limits or duplicate-task

@@ -2,6 +2,14 @@
 
 本文面向通过 MCP 调用 MoviePilot 的外部 Agent 和工具开发者。接入后，客户端通过工具目录发现能力，按 JSON Schema 构造参数，并根据业务结果判断操作是否完成。
 
+### 共享订阅图片域名
+
+`subscription.popular`（`GET /api/v1/subscribe/popular`）和 `subscription.shares`
+（`GET /api/v1/subscribe/shares`）返回的 TMDB 海报、背景图会应用当前实例的
+`TMDB_IMAGE_DOMAIN`。仅替换 `image.tmdb.org`、`images.tmdb.org` 的主机，保留原协议、
+图片尺寸、路径、查询参数与片段；豆瓣等其他来源的图片地址保持原值。
+配置变化在后续请求生效，无需等待共享数据缓存过期；图片代理仍按既有访问策略校验目标地址。
+
 ### 浏览器通知登记与取消
 
 `POST /api/v1/message/webpush/subscribe` 和 `/unsubscribe` 使用当前启用本地账号，

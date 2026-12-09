@@ -58,6 +58,7 @@ from app.api.response import (
 )
 from app.application.configuration import (
     get_api_runtime_config_snapshot,
+    get_chain_runtime_config_snapshot,
     get_configured_system_config,
 )
 from app.application.security.authorization import get_channel_authorization
@@ -796,7 +797,7 @@ async def popular_subscribes(
     _: _SchemaTokenPayload = Depends(verify_token),
 ) -> Any:
     """
-    查询热门订阅
+    查询热门订阅，并按当前实例图片域名返回 TMDB 海报和背景图。
     """
     subscribes = await MoviePilotServerHelper.async_get_subscribe_statistic(
         stype=stype,
@@ -808,6 +809,7 @@ async def popular_subscribes(
         sort_type=sort_type,
     )
     if subscribes:
+        runtime_config = get_chain_runtime_config_snapshot()
         ret_medias = []
         for sub in subscribes:
             # 订阅人数
@@ -856,10 +858,10 @@ async def popular_subscribes(
                 media.vote_average = float(raw_vote)
             raw_poster = sub.get("poster")
             if raw_poster is not None:
-                media.poster_path = str(raw_poster)
+                media.poster_path = runtime_config.normalize_tmdb_image_url(str(raw_poster))
             raw_backdrop = sub.get("backdrop")
             if raw_backdrop is not None:
-                media.backdrop_path = str(raw_backdrop)
+                media.backdrop_path = runtime_config.normalize_tmdb_image_url(str(raw_backdrop))
             media.popularity = count
             ret_medias.append(media)
         return [media.to_dict() for media in ret_medias]
@@ -1036,9 +1038,9 @@ async def subscribe_shares(
     _: _SchemaTokenPayload = Depends(verify_token),
 ) -> Any:
     """
-    查询分享的订阅
+    查询分享的订阅，并按当前实例图片域名返回 TMDB 海报和背景图。
     """
-    return await MoviePilotServerHelper.async_get_subscribe_shares(
+    subscribes = await MoviePilotServerHelper.async_get_subscribe_shares(
         name=name,
         page=page,
         count=count,
@@ -1047,6 +1049,17 @@ async def subscribe_shares(
         max_rating=max_rating,
         sort_type=sort_type,
     )
+    runtime_config = get_chain_runtime_config_snapshot()
+    results = []
+    for sub in subscribes:
+        # 共享响应会被缓存，按记录复制后再应用当前实例的配置。
+        item = dict(sub)
+        for field in ("poster", "backdrop"):
+            image_url = item.get(field)
+            if isinstance(image_url, str):
+                item[field] = runtime_config.normalize_tmdb_image_url(image_url)
+        results.append(item)
+    return results
 
 
 @router.get(
