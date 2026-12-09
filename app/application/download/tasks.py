@@ -2,7 +2,6 @@
 下载任务查询与控制应用服务。
 """
 
-import re
 from typing import Any, Callable, List, Optional
 
 from app.application.directory import validate_download_save_path
@@ -10,9 +9,6 @@ from app.application.download.validation import validate_torrent_hash
 from app.application.history import DownloadHistorySnapshot
 from app.schemas.transfer import DownloaderTorrent, DownloadTaskMedia
 from app.schemas.types import TorrentStatus
-
-TASK_REFERENCE_PREFIX = "mp-task-"
-_TASK_REFERENCE = re.compile(r"mp-task-[0-9a-f]{32}")
 
 
 class DownloadTaskService:
@@ -31,7 +27,9 @@ class DownloadTaskService:
         stop_torrents: Callable[..., bool],
         remove_torrents: Callable[..., bool],
         *,
-        get_owned_tasks: Callable[[str, list[str]], dict[str, DownloadHistorySnapshot]] | None = None,
+        get_owned_tasks: Callable[
+            [str, list[tuple[str, str]]], dict[tuple[str, str], DownloadHistorySnapshot | None]
+        ] | None = None,
     ) -> None:
         """
         注入下载器操作和历史读取端口。
@@ -47,7 +45,6 @@ class DownloadTaskService:
         """
         查询下载中任务，并附加对应下载历史的媒体与用户信息。
 
-        返回前从展示标签中移除内部提交标识，下载器上的原始标签不受影响；
         指定 ``owner_identity`` 时只保留该账号实际提交的任务。
 
         :param name: 指定下载器；为空时沿用下载器选择规则
@@ -64,7 +61,6 @@ class DownloadTaskService:
             return self._owned_downloading(torrents, owner_identity)
         history_map = self._get_history_by_hashes([torrent.hash for torrent in torrents if torrent.hash])
         for torrent in torrents:
-            self._hide_reference(torrent)
             if not torrent.hash:
                 continue
             history = history_map.get(torrent.hash)
@@ -77,9 +73,9 @@ class DownloadTaskService:
         self, torrents: list[DownloaderTorrent], owner_identity: str,
     ) -> list[DownloaderTorrent]:
         """
-        只返回与该账户的提交记录、下载器和任务 Hash 同时匹配的当前任务。
+        按内部绑定表中的账号归属、下载器和任务 Hash 查询本人任务，不依赖任务标签。
 
-        返回值是脱敏副本，原任务对象及其标签保持不变。
+        返回独立副本，保留下载器返回的标签。
 
         :param torrents: 下载器返回的当前任务列表
         :param owner_identity: 本次请求的稳定账号身份
@@ -88,44 +84,17 @@ class DownloadTaskService:
         lookup = self._get_owned_tasks
         if not lookup or not owner_identity:
             return []
-        tagged = [(torrent, self._read_reference(torrent.tags)) for torrent in torrents]
-        references = sorted({reference for _, reference in tagged if reference})
-        history_map = lookup(owner_identity, references)
+        tasks = sorted({(torrent.downloader, torrent.hash) for torrent in torrents if torrent.downloader and torrent.hash})
+        history_map = lookup(owner_identity, tasks)
         owned = []
-        for torrent, reference in tagged:
-            history = history_map.get(reference) if reference else None
-            if (history and torrent.hash and torrent.downloader
-                    and torrent.hash == history.download_hash and torrent.downloader == history.downloader):
+        for torrent in torrents:
+            task = (torrent.downloader, torrent.hash) if torrent.downloader and torrent.hash else None
+            if task is not None and task in history_map:
                 snapshot = torrent.model_copy()
-                self._hide_reference(snapshot)
-                self._populate_history(snapshot, history)
+                if history := history_map[task]:
+                    self._populate_history(snapshot, history)
                 owned.append(snapshot)
         return owned
-
-    @staticmethod
-    def _hide_reference(torrent: DownloaderTorrent) -> None:
-        """
-        从展示标签中移除内部提交标识，下载器上的原始标签保持不变。
-
-        仅移除形如 ``mp-task-`` 加 32 位十六进制的完整标签，其余标签原序保留。
-
-        :param torrent: 待投影到展示层的任务对象，本方法就地修改其 tags 字段
-        """
-        if torrent.tags is None:
-            return
-        remaining = ",".join(
-            tag for tag in torrent.tags.split(",") if not _TASK_REFERENCE.fullmatch(tag.strip())
-        )
-        if remaining != torrent.tags:
-            torrent.tags = remaining
-
-    @staticmethod
-    def _read_reference(tags: str | None) -> str | None:
-        """
-        取当前任务的唯一提交标识。无法区分的多标识任务不授予本人可见性。
-        """
-        references = {value for tag in (tags or "").split(",") if _TASK_REFERENCE.fullmatch(value := tag.strip())}
-        return references.pop() if len(references) == 1 else None
 
     @staticmethod
     def _populate_history(torrent: DownloaderTorrent, history: DownloadHistorySnapshot) -> None:

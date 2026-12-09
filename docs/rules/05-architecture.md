@@ -203,6 +203,12 @@ not read it or infer persistent owners from it.
   `app/application/`. Mapper-level invariants (`app/db/models/_identity.py`
   normalizing `media_source` / `media_id` via `app/schemas/media.py`) ensure
   `app/db` has zero dependency on `app/domain`.
+- Download ownership lives in `app/db/models/downloadtask.py` and its mirrored
+  Oper, keyed by downloader instance and torrent Hash. The shared history
+  staging adapter binds new tasks in the history/Outbox transaction; reuse
+  preserves the binding and history cleanup only clears its optional history
+  reference. Downloader tags are neither an identity store nor an authorization
+  source.
 - **Durable post-commit Outbox** — `app/application/outbox.py` separates
   in-transaction `OutboxStager` from short-transaction `OutboxDispatchStore`
   (implemented in `app/db/adapters/outbox.py`, wired by

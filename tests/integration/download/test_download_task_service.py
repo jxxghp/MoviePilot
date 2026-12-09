@@ -94,9 +94,9 @@ def test_chain_task_mutations_hold_task_lock(method, args):
     assert not stripe._is_owned()
 
 
-def test_downloading_hides_task_reference_from_display_tags():
+def test_downloading_preserves_downloader_tags():
     """
-    非归属过滤分支同样隐藏内部提交标识，避免展示层渲染为普通标签。
+    下载任务展示保持下载器原始标签，不特殊处理内部前缀或空标签。
     """
     reference = "mp-task-" + "c" * 32
     torrents = [
@@ -115,24 +115,24 @@ def test_downloading_hides_task_reference_from_display_tags():
 
     result = service.downloading()
 
-    assert result[0].tags == "MOVIEPILOT,PT,保种"
-    assert result[1].tags == ""
+    assert result[0].tags == f"MOVIEPILOT,{reference},PT,保种"
+    assert result[1].tags == reference
     assert result[2].tags == "MOVIEPILOT,PT"
     assert result[3].tags is None
 
 
-def test_owned_tasks_require_current_reference_and_exact_downloader():
+@pytest.mark.parametrize("history_retained", [True, False])
+def test_owned_tasks_use_internal_binding_and_exact_downloader(history_retained):
     """
-    同 Hash 只能匹配本次提交，改名和其他下载器的记录都不会改变可见范围。
+    本人任务通过内部记录匹配下载器与 Hash，改名及删除旧标签不影响归属。
     """
     reference = "mp-task-" + "a" * 32
-    other_reference = "mp-task-" + "b" * 32
     torrents = [
-        DownloaderTorrent(downloader="first", hash="shared", tags=f"moviepilot,{reference}"),
+        DownloaderTorrent(downloader="first", hash="shared", tags="moviepilot,PT"),
         DownloaderTorrent(downloader="second", hash="shared", tags=reference),
-        DownloaderTorrent(downloader="first", hash="shared"),
         DownloaderTorrent(downloader="first", hash="other", tags=reference),
-        DownloaderTorrent(downloader="first", hash="shared", tags=f"{reference},{other_reference}"),
+        DownloaderTorrent(hash="shared", tags=reference),
+        DownloaderTorrent(downloader="first", tags=reference),
     ]
     history = DownloadHistorySnapshot(
         id=1, path="/downloads/test", type="电影", title="自己的电影",
@@ -140,12 +140,12 @@ def test_owned_tasks_require_current_reference_and_exact_downloader():
     )
     seen = []
 
-    def lookup(owner, references):
+    def lookup(owner, tasks):
         """
         记录按当前账号提交的查询范围。
         """
-        seen.append((owner, references))
-        return {reference: history} if owner == "account-before-rename" else {}
+        seen.append((owner, tasks))
+        return {("first", "shared"): history if history_retained else None} if owner == "account-before-rename" else {}
 
     service = DownloadTaskService(
         list_torrents=lambda **_kwargs: torrents,
@@ -156,8 +156,12 @@ def test_owned_tasks_require_current_reference_and_exact_downloader():
         get_owned_tasks=lookup,
     )
     (result,) = service.downloading(owner_identity="account-before-rename")
-    assert result.media and result.media.title == "自己的电影"
-    assert result.tags == "moviepilot"
-    assert torrents[0].tags == f"moviepilot,{reference}"
+    if history_retained:
+        assert result.media and result.media.title == "自己的电影"
+    else:
+        assert result.media is None
+    assert result.tags == "moviepilot,PT"
+    assert torrents[0].tags == "moviepilot,PT"
     assert service.downloading(owner_identity="different-account") == []
-    assert seen == [("account-before-rename", [reference]), ("different-account", [reference])]
+    tasks = [("first", "other"), ("first", "shared"), ("second", "shared")]
+    assert seen == [("account-before-rename", tasks), ("different-account", tasks)]
