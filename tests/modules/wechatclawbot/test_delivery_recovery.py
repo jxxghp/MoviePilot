@@ -17,6 +17,7 @@ from app.application.messaging.delivery import (
 )
 from app.modules.wechatclawbot import WechatClawBotModule
 from app.modules.wechatclawbot.wechatclawbot import ILinkClient, WechatClawBot
+from app.schemas.exception import NotificationDeliveryError
 from app.schemas.message import Message
 from app.schemas.system import NotificationConf
 from app.schemas.types import NotificationChannel
@@ -94,3 +95,45 @@ def test_clawbot_durable_text_recovery_uses_one_protocol_address(monkeypatch, tr
     assert post.call_count == (3 if transient and managed else 2)
     assert all(call.kwargs["json"]["msg"]["to_user_id"] == "alice" for call in post.call_args_list)
     assert all(call.args[0] == "https://ilink.example/ilink/bot/sendmessage" for call in post.call_args_list)
+
+
+@pytest.mark.parametrize("http_status,payload,expected", [
+    (200, {"ret": -2, "errmsg": "synthetic-private-platform-detail"}, "permanent_failure/ilink_message_rejected"),
+    (429, {}, "retryable_failure/ilink_rate_limited"),
+    (503, {}, "unknown/ilink_submission_unconfirmed"),
+])
+def test_private_clawbot_failure_preserves_classification_without_fallback(
+    monkeypatch, http_status, payload, expected,
+):
+    """
+    真实私聊入口保留 iLink 拒绝、限流及未知确认的分类，后续分段不再提交或回退收件人。
+    """
+    sender = ILinkClient("https://ilink.example", "fixture-token", "fixture-bot")
+    bot = object.__new__(WechatClawBot)
+    bot._default_target = "another-user"
+    bot._state = {"known_targets": {"another-user": {}}}
+    monkeypatch.setattr(bot, "_build_client", lambda: sender)
+    response = Mock(status_code=http_status, content=b"synthetic-response", **{"json.return_value": payload})
+    post = Mock(return_value=response)
+    monkeypatch.setattr("app.modules.wechatclawbot.wechatclawbot.RequestUtils", Mock(**{"return_value.post_res": post}))
+    module = WechatClawBotModule()
+    monkeypatch.setattr(module, "_channel", NotificationChannel.WechatClawBot)
+    conf = NotificationConf(id="claw", name="claw", type="wechatclawbot", enabled=True, identity_namespace="binding")
+    monkeypatch.setattr(module, "get_configs", lambda: {conf.name: conf})
+    monkeypatch.setattr(module, "get_config", lambda _: conf)
+    monkeypatch.setattr(module, "get_instance", lambda _: bot)
+    message = Message(channel=NotificationChannel.WechatClawBot, source="claw", userid="alice@im.wechat",
+                      private_delivery=True, delivery_kind="task_result", title="自检结果", text="甲" * 1200)
+
+    with pytest.raises(NotificationDeliveryError, match=expected) as caught:
+        module.post_message(message)
+
+    assert "未回退" in str(caught.value)
+    assert "synthetic-private-platform-detail" not in str(caught.value)
+    assert "alice" not in str(caught.value) and "fixture-token" not in str(caught.value)
+    results = message.collect_delivery_results()
+    assert results[0].code == expected.rsplit("/", maxsplit=1)[-1]
+    assert results[1].code == "previous_part_unconfirmed"
+    assert len(results) == 3
+    assert post.call_count == 1
+    assert post.call_args.kwargs["json"]["msg"]["to_user_id"] == "alice@im.wechat"

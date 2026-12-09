@@ -21,6 +21,7 @@ from app.chain.agent import AgentChain
 from app.foundation.identity import SYSTEM_INTERNAL_USER_ID
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
+from app.schemas.exception import NotificationDeliveryError
 from app.schemas.message import Message
 from app.schemas.types import MessageType
 
@@ -211,7 +212,10 @@ class AgentTaskOwner(AgentLifecycleOwner):
             )
         except PermissionError:
             return
-        await AgentChain().async_post_message(message)
+        try:
+            await AgentChain().async_post_message(message)
+        except NotificationDeliveryError as error:
+            logger.error(f"定时任务结果通知投递失败：{error}")
 
     @staticmethod
     def _build_heartbeat_prompt() -> str:
