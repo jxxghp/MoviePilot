@@ -110,3 +110,26 @@ def test_rust_accel_update_uses_field_policy(monkeypatch) -> None:
     assert success is False
     assert message == "free-threaded 运行时必须启用 Rust 加速"
     assert config.RUST_ACCEL is True
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_music_site_access_setting_survives_save_and_reload(tmp_path, monkeypatch, enabled) -> None:
+    """
+    独立站点访问默认关闭，保存和重载后仍保持音乐业务关闭及用户选择。
+    """
+    env_path = tmp_path / "app.env"
+    env_path.write_text("MUSIC_ENABLE=false\n", encoding="utf-8")
+    monkeypatch.delenv("MUSIC_ENABLE", raising=False)
+    monkeypatch.delenv("MUSIC_SITE_ACCESS_ENABLE", raising=False)
+    monkeypatch.setattr("app.runtime.config.get_env_path", lambda: env_path)
+    config = Settings(_env_file=env_path, CONFIG_DIR=str(tmp_path), API_TOKEN="0123456789abcdef")
+    assert config.MUSIC_SITE_ACCESS_ENABLE is False
+
+    success, _message = config.update_setting("MUSIC_SITE_ACCESS_ENABLE", enabled)
+
+    assert success is not False
+    assert config.MUSIC_SITE_ACCESS_ENABLE is enabled
+    assert config.MUSIC_ENABLE is False
+    reloaded = Settings(_env_file=env_path, CONFIG_DIR=str(tmp_path), API_TOKEN="0123456789abcdef")
+    assert reloaded.MUSIC_SITE_ACCESS_ENABLE is enabled
+    assert reloaded.MUSIC_ENABLE is False

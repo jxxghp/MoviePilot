@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11342,
-  "edge_sha256": "6f0a796de0126af37f14472ba12fa1671a2959cf9868b79b85060bebaedc1c5d",
+  "edge_count": 11344,
+  "edge_sha256": "64b07bdb5de1bc1fbc95187921a40aafd169f97d7946843fbcb1bd715c17e671",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -10464,6 +10464,8 @@
     "app.runtime.extensions.module.channel -> app.runtime.extensions.module.adapter",
     "app.runtime.extensions.module.channel -> app.schemas",
     "app.runtime.extensions.module.channel -> app.schemas.types",
+    "app.runtime.extensions.module.dispatcher -> app.domain",
+    "app.runtime.extensions.module.dispatcher -> app.domain.site",
     "app.runtime.extensions.module.dispatcher -> app.foundation",
     "app.runtime.extensions.module.dispatcher -> app.foundation.reflection",
     "app.runtime.extensions.module.dispatcher -> app.runtime",

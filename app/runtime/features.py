@@ -12,6 +12,15 @@ def music_enabled() -> bool:
     return get_runtime_setting("MUSIC_ENABLE", True) is not False
 
 
+def music_site_access_enabled() -> bool:
+    """
+    音乐开启或显式保留站点访问时放行，旧配置仍沿用音乐总开关。
+
+    :return: 当前配置是否允许访问纯音乐站点，不影响音乐业务门禁
+    """
+    return music_enabled() or get_runtime_setting("MUSIC_SITE_ACCESS_ENABLE", False) is True
+
+
 def media_enabled(media_type: object) -> bool:
     """
     判断媒体类型是否可运行，关闭音乐时影视及未指定类型仍保持可用。

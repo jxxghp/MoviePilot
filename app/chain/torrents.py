@@ -11,7 +11,7 @@ from app.application.configuration import (
     get_configured_system_config,
 )
 from app.application.rss import RssHelper, RssLinkResult, ensure_site_rss
-from app.application.site.access import site_access_allowed
+from app.application.site.access import site_resource_access_allowed
 from app.application.site.observation import SiteSearchObservation, capture_site_search_observation
 from app.application.site.protocol import site_domain, torrent_resource_identity
 
@@ -365,6 +365,8 @@ class TorrentsChain(ChainBase):
         """
         获取站点 RSS 内容，补全缺失地址，并在明确过期后同轮恢复一次。
 
+        音乐业务关闭时不抓取纯音乐站点资源，即使启用了站点维护访问。
+
         :param domain: 站点域名
         :return: 本轮获取的种子清单；普通网络故障不触发凭据更新
         """
@@ -372,6 +374,8 @@ class TorrentsChain(ChainBase):
         site = SitesHelper().get_indexer(domain)
         if not site:
             logger.error(f'站点 {domain} 不存在！')
+            return []
+        if not site_resource_access_allowed(site):
             return []
         rss_items = self._rss_items(domain, site)
         if rss_items is None:
@@ -619,13 +623,14 @@ class TorrentsChain(ChainBase):
         独占一个站点直至抓取、识别和缓存合并真实结束，其他站点可同时处理。
 
         网络和媒体识别不持有共享缓存锁；只在读取与合并时短暂持锁。
+        音乐业务关闭时跳过纯音乐站点，站点维护访问不会放行资源抓取。
 
         :param indexer: 已选择的站点索引配置，不写入排程快照或日志
         :param stype: 缓存与抓取模式，spider 或 rss
         :param include_music: 是否追加音乐专用入口
         :return: 站点域名、该站最新共享候选和不含凭据的执行事实
         """
-        if not site_access_allowed(indexer):
+        if not site_resource_access_allowed(indexer):
             return site_domain(indexer.get("domain")), [], {"status": "skipped"}
         include_music = include_music and music_enabled()
         site_id = int(indexer["id"])
