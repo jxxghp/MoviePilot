@@ -6,7 +6,17 @@ from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 from app.domain.site import is_music_only_site
-from app.runtime.features import music_site_access_enabled
+from app.runtime.features import music_enabled, music_site_access_enabled
+
+
+def site_resource_access_allowed(site: Mapping[str, object]) -> bool:
+    """
+    音乐关闭时停止纯音乐站点的资源抓取，保留访问只用于站点维护。
+
+    :param site: 含资源媒体类型及分类的站点索引配置
+    :return: 当前音乐业务策略是否允许抓取该站点资源
+    """
+    return music_enabled() or not is_music_only_site(site)
 
 
 def site_access_allowed(site: Mapping[str, object]) -> bool:

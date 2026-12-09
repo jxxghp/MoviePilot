@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol, cast
 
+from app.domain.site import is_music_only_site
 from app.foundation.reflection import ObjectUtils
 from app.runtime.execution import run_in_threadpool_to_completion
 from app.runtime.extensions.module.contracts import (
@@ -61,9 +62,25 @@ ModuleErrorHandler = Callable[..., None]
 AsyncFunctionRunner = Callable[..., Any]
 
 
+def _music_site_resource_request(method: str, site: object) -> bool:
+    """
+    识别纯音乐站点的资源请求，避免未指定媒体类型的搜索绕过业务关闭策略。
+
+    :param method: 模块方法名称
+    :param site: 调用方提供的站点索引配置
+    :return: 是否为纯音乐站点的搜索或种子刷新请求
+    """
+    return (
+        method in {"search_torrents", "async_search_torrents", "refresh_torrents", "async_refresh_torrents"}
+        and isinstance(site, Mapping) and is_music_only_site(site)
+    )
+
+
 def _request_disabled(method: str, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> bool:
     """
-    在插件与宿主提供方执行前检查即时音乐门禁及站点策略。
+    在插件与宿主提供方执行前检查即时音乐门禁、站点策略及资源边界。
+
+    保留站点维护访问只允许签到和账号状态等维护请求，不会放行纯音乐资源抓取。
 
     :param method: 模块方法名称
     :param args: 模块调用的位置参数
@@ -75,7 +92,7 @@ def _request_disabled(method: str, args: tuple[Any, ...], kwargs: Mapping[str, A
         return True
     if music_enabled():
         return False
-    if get_module_method_contract(method).family == "music":
+    if _music_site_resource_request(method, site) or get_module_method_contract(method).family == "music":
         return True
     for value in (*args, *kwargs.values()):
         if not media_enabled(value) or not media_enabled(getattr(value, "type", None)):

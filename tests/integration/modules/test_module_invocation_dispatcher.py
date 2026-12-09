@@ -1201,6 +1201,10 @@ async def test_async_plugin_non_mapping_module_decl_is_reported_and_skipped() ->
     ("search_music", {"name": "fixture"}),
     ("music_discover", {}),
     ("search_torrents", {"mtype": "音乐", "site": {}}),
+    ("search_torrents", {"site": {"media_type": "music"}}),
+    ("async_search_torrents", {"site": {"category": {"music": [1]}}}),
+    ("refresh_torrents", {"site": {"media_type": "music"}}),
+    ("async_refresh_torrents", {"site": {"category": {"music": [1]}}}),
     ("recognize_media", {"media_source": "musicbrainz"}),
 ])
 @pytest.mark.asyncio
@@ -1239,12 +1243,18 @@ async def test_music_switch_prevents_host_and_plugin_dispatch(monkeypatch, async
     "execute_system_modules", "async_execute_system_modules",
     "execute_frozen_plugin_providers",
 ])
+@pytest.mark.parametrize(("method", "kwargs"), [
+    ("search_music", {}),
+    ("search_torrents", {"site": {"media_type": "music"}}),
+    ("async_refresh_torrents", {"site": {"category": {"music": [1]}}}),
+])
 @pytest.mark.asyncio
-async def test_disabled_music_direct_provider_entries_preserve_previous_result(monkeypatch, entry):
+async def test_disabled_music_direct_provider_entries_preserve_previous_result(monkeypatch, entry, method, kwargs):
     """
     插件直接调用或冻结任务重放也须遵守即时开关，保留既有聚合结果且不读取提供方目录。
     """
     monkeypatch.setattr("app.runtime.config.settings.MUSIC_ENABLE", False)
+    monkeypatch.setattr("app.runtime.config.settings.MUSIC_SITE_ACCESS_ENABLE", True)
     dispatcher, _, _, _ = _dispatcher()
     forbidden = Mock(side_effect=AssertionError("关闭音乐后不得解析提供方"))
     monkeypatch.setattr(dispatcher._module_catalog, "get_running_modules", forbidden)
@@ -1252,11 +1262,11 @@ async def test_disabled_music_direct_provider_entries_preserve_previous_result(m
     previous = ["existing"]
     if entry == "execute_frozen_plugin_providers":
         result = dispatcher.execute_frozen_plugin_providers(
-            "search_music", (FrozenPluginProviderRef("fixture", "音乐插件", "search_music"),),
-            initial_result=previous, before_invoke=forbidden,
+            method, (FrozenPluginProviderRef("fixture", "音乐插件", method),),
+            initial_result=previous, before_invoke=forbidden, **kwargs,
         )
     else:
-        result = getattr(dispatcher, entry)("search_music", previous)
+        result = getattr(dispatcher, entry)(method, previous, **kwargs)
     if inspect.isawaitable(result):
         result = await result
 

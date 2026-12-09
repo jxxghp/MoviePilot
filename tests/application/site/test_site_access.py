@@ -8,8 +8,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.application.site.access import site_access_allowed, site_url_access_allowed
+from app.application.site.access import site_access_allowed, site_resource_access_allowed, site_url_access_allowed
 from app.chain.site import SiteChain
+from app.chain.torrents import TorrentsChain
 from app.domain.site import is_music_only_site
 from app.runtime.config import settings
 from app.runtime.features import media_enabled
@@ -29,6 +30,7 @@ def site_catalog(monkeypatch):
         {"media_type": "music"} if domain == "music.example" else {"category": {"movie": [1], "music": [2]}}
     )
     monkeypatch.setattr(sites, "SitesHelper", lambda: helper)
+    monkeypatch.setattr("app.chain.torrents.SitesHelper", lambda: helper)
     return helper
 
 
@@ -49,6 +51,7 @@ def test_music_site_policy_preserves_mixed_sites(monkeypatch, site, expected, en
     monkeypatch.setattr(settings, "MUSIC_ENABLE", enabled)
     monkeypatch.setattr(settings, "MUSIC_SITE_ACCESS_ENABLE", keep_access)
     assert site_access_allowed(site) is (enabled or keep_access or not expected)
+    assert site_resource_access_allowed(site) is (enabled or not expected)
     assert media_enabled("music") is enabled
 
 
@@ -121,6 +124,26 @@ def test_music_site_userdata_refresh_follows_access_switch(monkeypatch, keep_acc
         chain.run_module.assert_called_once_with("refresh_userdata", site=site)
     else:
         chain.run_module.assert_not_called()
+
+
+@pytest.mark.parametrize("stype", ["spider", "rss"])
+def test_disabled_music_never_refreshes_resources_when_site_access_is_retained(monkeypatch, site_catalog, stype):
+    """
+    保留站点维护访问后，订阅刷新和直接 RSS 抓取仍不请求纯音乐资源。
+    """
+    monkeypatch.setattr(settings, "MUSIC_ENABLE", False)
+    monkeypatch.setattr(settings, "MUSIC_SITE_ACCESS_ENABLE", True)
+    chain = object.__new__(TorrentsChain)
+    forbidden = Mock(side_effect=AssertionError("不得抓取已关闭的音乐资源"))
+    chain._fetch_refresh_resources = forbidden
+    chain._rss_items = forbidden
+    site = {"id": 1, "domain": "https://music.example", "media_type": "music"}
+
+    assert chain.refresh_site(site, stype) == ("music.example", [], {"status": "skipped"})
+    assert chain.rss("music.example") == []
+
+    site_catalog.get_indexer.assert_called_with("music.example")
+    forbidden.assert_not_called()
 
 
 @pytest.mark.parametrize("keep_access", [False, True])
