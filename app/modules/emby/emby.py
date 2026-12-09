@@ -550,7 +550,12 @@ class Emby:
         """
         if not self._host or not self._apikey:
             return None
-        url = f"{self._host}emby/Items"
+        # 按用户搜索，只返回该用户可见的剧集。全局搜索在同名剧集分属不同媒体库时，
+        # 可能先返回该用户不可见的条目，随后按用户读取条目信息失败，被误判为查询失败。
+        if self.user:
+            url = f"{self._host}emby/Users/{self.user}/Items"
+        else:
+            url = f"{self._host}emby/Items"
         params = {
             "IncludeItemTypes": "Series",
             "Fields": "ProductionYear",
