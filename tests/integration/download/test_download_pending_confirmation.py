@@ -455,7 +455,8 @@ def test_unconfirmed_submission_persists_sanitized_pending_and_reconciles_to_his
     assert record.payload is not None
     assert record.payload["owner_identity"] == "owner-alice"
     task_reference = str(record.payload["task_reference"])
-    assert task_reference in chain.download.call_args.kwargs["label"]
+    assert len(task_reference) == 32
+    assert chain.download.call_args.kwargs["label"] is None
     serialized_text = str(record.payload)
     assert "passkey=secret" not in serialized_text
     assert "pass=secret" not in serialized_text

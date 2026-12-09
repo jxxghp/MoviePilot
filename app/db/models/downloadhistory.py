@@ -65,7 +65,7 @@ class DownloadHistory(Base):
     username: Mapped[Optional[str]] = mapped_column(String)
     # 认证入口写入的账号归属，历史记录或系统下载可为空。
     owner_identity: Mapped[Optional[str]] = mapped_column(String(32))
-    # 下载器中的标签可证明当前任务来自这次提交。
+    # 仅内部保存的新建提交标识；复用任务时为空，不再写入下载器标签。
     task_reference: Mapped[Optional[str]] = mapped_column(String(64), index=True, unique=True)
     # 下载渠道
     channel: Mapped[Optional[str]] = mapped_column(String)

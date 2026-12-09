@@ -82,6 +82,7 @@ def load_all_models() -> None:
     """
     import_module("app.db.models.authorization")
     import_module("app.db.models.webpush")
+    import_module("app.db.models.downloadtask")
     for module_name, _ in dict.fromkeys(_MODEL_EXPORTS.values()):
         import_module(module_name)
 

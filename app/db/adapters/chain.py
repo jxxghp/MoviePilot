@@ -44,6 +44,7 @@ from app.application.transfer.execution import (
     TransferExecutionState,
     TransferSettlementResult,
 )
+from app.db.adapters.history.download import stage_download_history
 from app.db.adapters.history.transfer import project_transfer_history
 from app.db.adapters.outbox import (
     SqlAlchemyOutboxDispatchStore,
@@ -183,12 +184,12 @@ class TransactionalChainDurableEventWriter(ChainDurableEventWriter):
                 """
                 在同一事务暂存下载历史和可选文件清单。
                 """
-                record = repository.stage_add(history.to_payload())
+                history_id = stage_download_history(session, history)
                 if files:
                     repository.stage_add_files([
                         file_item.to_payload() for file_item in files
                     ])
-                return int(record.id)
+                return history_id
 
             def build_effects(history_id: int) -> tuple[DurableOutboxEffect, ...]:
                 """
