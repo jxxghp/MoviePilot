@@ -2,11 +2,13 @@
 订阅候选批次与无损索引合同测试。
 """
 
+import copy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
+from app.application.subscription import candidates as candidates_module
 from app.application.subscription.candidates import CandidateIndex
 from app.application.subscription.contract import SubscriptionSnapshot
 from app.application.subscription.facts import FreshFactLease
@@ -147,7 +149,8 @@ def test_refresh_returns_complete_cache_with_new_candidates():
         return {}
 
     with (
-        patch.object(chain, "load_cache", side_effect=_load_cache),
+        patch.object(chain, "_load_snapshot", side_effect=lambda filename, *_args: SimpleNamespace(
+            cache=_load_cache(filename), digest=None)),
         patch.object(chain, "rss", return_value=[duplicate, fresh]),
         patch.object(chain, "save_cache"),
         patch("app.chain.torrents.SitesHelper", return_value=sites_helper),
@@ -285,3 +288,22 @@ def test_candidate_index_target_scale_avoids_subscription_candidate_product():
     assert len(fact_loads) == media_count
     assert lease.loads == media_count
     assert lease.hits == subscription_count - media_count
+
+
+def test_select_cache_candidates_copies_only_matched_contexts(monkeypatch):
+    """
+    逐订阅筛选缓存候选时只深拷贝命中项，未命中的候选不产生副本。
+    """
+    candidates = {
+        "site.example": [
+            _context(f"其他剧集 S01E{index:02d}", media_id=str(200 + index)) for index in range(10)
+        ] + [_context("目标剧集 S01E01", media_id="100")],
+    }
+    deepcopy = Mock(side_effect=copy.deepcopy)
+    monkeypatch.setattr(candidates_module.copy, "deepcopy", deepcopy)
+
+    selected = CandidateIndex(candidates).select_cache_candidates(_subscribe())
+
+    assert [context.torrent_info.title for context in selected] == ["目标剧集 S01E01"]
+    assert selected[0] is not candidates["site.example"][-1]
+    assert deepcopy.call_count == 1

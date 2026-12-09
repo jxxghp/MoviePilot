@@ -1,5 +1,5 @@
 """
-逐站刷新以真实序列化计数缓存读写，验证减少整包读写后仍保留并发写入和返回候选。
+逐站刷新以真实序列化计数缓存读写与反序列化，验证减少整包读写后仍保留并发写入和返回候选。
 """
 
 import dataclasses
@@ -60,13 +60,15 @@ def storage() -> dict[str, bytes]:
 @pytest.fixture
 def chain(monkeypatch, storage):
     """
-    仅替换缓存后端与外部识别边界，并以 Mock 包装真实读写以统计调用次数。
+    仅替换缓存后端与外部识别边界，并以 Mock 包装真实反序列化与保存以统计调用次数。
     """
     owner = object.__new__(TorrentsChain)
     owner.filecache = SimpleNamespace(get=storage.get, set=storage.__setitem__)
     owner.runtime_config = ChainRuntimeConfig(media_extensions=())
     owner._build_refresh_context = Mock(side_effect=lambda torrent, _stype: Context(torrent_info=torrent))
-    owner.load_cache = Mock(side_effect=lambda filename: ChainBase.load_cache(owner, filename))
+    # 只统计种子链读取快照时的整包反序列化，用例自身通过 ChainBase 读写不计入
+    owner.decodes = Mock(side_effect=pickle.loads)
+    monkeypatch.setattr(torrents_module, "pickle", SimpleNamespace(loads=owner.decodes))
     owner.save_cache = Mock(side_effect=lambda cache, filename, **kwargs: ChainBase.save_cache(
         owner, cache, filename, **kwargs))
     monkeypatch.setattr(TorrentsChain, "_refresh_sites_lock", threading.Lock())
@@ -91,16 +93,16 @@ def _saved_files(chain) -> list[str]:
     return [call.args[1] for call in chain.save_cache.call_args_list]
 
 
-def test_video_only_refresh_reads_three_times_and_skips_unchanged_music(chain, storage):
+def test_video_only_refresh_decodes_each_snapshot_once_and_skips_unchanged_music(chain, storage):
     """
-    仅有影视资源时不预读音乐快照，也不重写本站未变化的音乐快照。
+    仅有影视资源时不预读音乐快照，也不重写本站未变化的音乐快照；影视快照提交时内容未变，复用预读结果。
     """
     _seed(storage, {DOMAIN: [Context(torrent_info=_torrent(1))]},
           {DOMAIN: [Context(torrent_info=_torrent(9, music=True))], "other.example": []})
     music_bytes = storage[MUSIC_FILE]
     chain.rss = Mock(return_value=[_torrent(1, seeders=5), _torrent(2)])
     _, contexts, fact = chain.refresh_site(_site(), stype="rss")
-    assert chain.load_cache.call_count == 3
+    assert chain.decodes.call_count == 2
     assert _saved_files(chain) == [VIDEO_FILE]
     assert storage[MUSIC_FILE] is music_bytes
     assert _titles(contexts) == ["Resource 1-1", "Resource 1-2", "Resource 1-9"]
@@ -116,7 +118,7 @@ def test_empty_fetch_reads_only_under_lock_and_writes_nothing(chain, storage):
     _seed(storage, {DOMAIN: [Context(torrent_info=_torrent(1))]}, {DOMAIN: []})
     chain.rss = Mock(return_value=[])
     _, contexts, _ = chain.refresh_site(_site(), stype="rss")
-    assert chain.load_cache.call_count == 2
+    assert chain.decodes.call_count == 2
     assert chain.save_cache.call_count == 0
     assert _titles(contexts) == ["Resource 1-1"]
 
@@ -163,14 +165,14 @@ def test_music_cleanup_trim_and_no_cache_still_rewrite_music(chain, storage):
     assert _titles(contexts) == ["Resource 1-1"]
 
 
-def test_music_resources_still_read_and_write_both_files(chain, storage):
+def test_music_resources_decode_once_and_write_both_files(chain, storage):
     """
-    含音乐资源时两类快照均预读并保存，返回影视在前、音乐在后的候选。
+    含音乐资源时两类快照均预读并保存，提交时复用未变化的预读结果，返回影视在前、音乐在后的候选。
     """
     _seed(storage, {DOMAIN: []}, {DOMAIN: [Context(torrent_info=_torrent(9, music=True))]})
     chain.rss = Mock(return_value=[_torrent(1), _torrent(9, music=True), _torrent(10, music=True)])
     _, contexts, fact = chain.refresh_site(_site(), stype="rss")
-    assert chain.load_cache.call_count == 4
+    assert chain.decodes.call_count == 2
     assert sorted(_saved_files(chain)) == sorted([VIDEO_FILE, MUSIC_FILE])
     assert _titles(contexts) == ["Resource 1-1", "Resource 1-9", "Resource 1-10"]
     assert fact["new_candidates"] == 2
@@ -208,9 +210,38 @@ def test_writes_between_fetch_and_commit_are_preserved(chain, storage):
     chain.rss = rss
     chain._build_refresh_context.side_effect = identify
     _, contexts, _ = chain.refresh_site(_site(), stype="rss")
+    # 影视快照在预读后被修改，提交时内容摘要不同而重新反序列化；音乐快照未预读
+    assert chain.decodes.call_count == 3
     video, music = pickle.loads(storage[VIDEO_FILE]), pickle.loads(storage[MUSIC_FILE])
     assert _titles(video["site2.example"]) == ["Resource 2-1"]
     assert _titles(music["site2.example"]) == ["Resource 2-2"]
     assert video[DOMAIN][0].media_info.title == "人工修正"
     assert video[DOMAIN][0].torrent_info.seeders == 7
     assert _titles(contexts) == ["Resource 1-1", "Resource 1-2"]
+
+
+def test_refresh_reuses_preread_snapshot_across_sequential_cycles(chain, storage):
+    """
+    连续多轮刷新时每轮每个快照最多反序列化一次，前一轮保存的新内容在下一轮可见。
+    """
+    _seed(storage, {DOMAIN: []}, {DOMAIN: []})
+    for cycle in range(3):
+        chain.decodes.reset_mock()
+        chain.rss = Mock(return_value=[_torrent(cycle + 1), _torrent(cycle + 10, music=True)])
+        _, contexts, _ = chain.refresh_site(_site(), stype="rss")
+        assert chain.decodes.call_count == 2
+        assert len(contexts) == 2 * (cycle + 1)
+    assert _titles(pickle.loads(storage[VIDEO_FILE])[DOMAIN]) == ["Resource 1-1", "Resource 1-2", "Resource 1-3"]
+
+
+def test_corrupt_snapshot_is_not_reused_and_is_rewritten(chain, storage):
+    """
+    无法解析的快照按空缓存处理且不参与复用，提交时重新读取并写入有效快照。
+    """
+    storage[VIDEO_FILE] = b"not a pickle"
+    storage[MUSIC_FILE] = pickle.dumps({DOMAIN: []})
+    chain.rss = Mock(return_value=[_torrent(1)])
+    _, contexts, _ = chain.refresh_site(_site(), stype="rss")
+    assert chain.decodes.call_count == 3
+    assert _titles(contexts) == ["Resource 1-1"]
+    assert _titles(pickle.loads(storage[VIDEO_FILE])[DOMAIN]) == ["Resource 1-1"]
