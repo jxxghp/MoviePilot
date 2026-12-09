@@ -13,6 +13,7 @@ from contextvars import copy_context
 from dataclasses import dataclass
 from typing import Callable, Optional, TypeVar, cast
 
+from app.runtime.execution import IdleCacheReleasingThreadPoolExecutor
 from app.runtime.observability import record_metric
 from app.runtime.priority import (
     INTERACTIVE_DATABASE_CAPACITY,
@@ -118,7 +119,7 @@ class DatabaseWorker:
                 raise RuntimeError("数据库 worker 不能跨事件循环复用")
             return
         self._loop = asyncio.get_running_loop()
-        self._executor = ThreadPoolExecutor(
+        self._executor = IdleCacheReleasingThreadPoolExecutor(
             max_workers=self._max_workers,
             thread_name_prefix="moviepilot-db",
         )

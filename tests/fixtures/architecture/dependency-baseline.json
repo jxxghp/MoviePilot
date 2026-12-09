@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11345,
-  "edge_sha256": "f68996aaa53236dc05b6f3f216bdeddc2ce8caa09db9340c51c0ad8912d1dc2f",
+  "edge_count": 11347,
+  "edge_sha256": "9f63dd0df4d49e41423f973c80b37518d99375abe64a78abc6d14b7e59323c1e",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1981,6 +1981,7 @@
     "app.agent.tools.base -> app.foundation",
     "app.agent.tools.base -> app.foundation.identity",
     "app.agent.tools.base -> app.runtime",
+    "app.agent.tools.base -> app.runtime.execution",
     "app.agent.tools.base -> app.runtime.log",
     "app.agent.tools.base -> app.runtime.priority",
     "app.agent.tools.base -> app.runtime.settings",
@@ -7797,6 +7798,7 @@
     "app.db.session -> app.runtime.observability",
     "app.db.session -> app.runtime.settings",
     "app.db.worker -> app.runtime",
+    "app.db.worker -> app.runtime.execution",
     "app.db.worker -> app.runtime.observability",
     "app.db.worker -> app.runtime.priority",
     "app.db.worker -> app.schemas",

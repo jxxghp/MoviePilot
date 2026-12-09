@@ -349,7 +349,8 @@ class PluginCatalogService:
         并发读取多个市场及代际，汇总本轮结果并按稳定优先级合并。
         """
         with concurrent.futures.ThreadPoolExecutor(
-            max_workers=self._max_concurrency
+            max_workers=self._max_concurrency,
+            thread_name_prefix="moviepilot-plugin-catalog",
         ) as executor:
             futures_meta: dict[
                 concurrent.futures.Future[_CatalogIndexRead],

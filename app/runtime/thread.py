@@ -31,7 +31,7 @@ class ThreadHelper(metaclass=Singleton):
         """
         self._lifecycle_lock = threading.RLock()
         self.pool = self._new_pool()
-        self._interactive_pool = OwnedThreadPoolExecutor(max_workers=INTERACTIVE_THREAD_WORKERS)
+        self._interactive_pool = self._new_interactive_pool()
 
     @staticmethod
     def _new_pool() -> OwnedThreadPoolExecutor:
@@ -39,7 +39,18 @@ class ThreadHelper(metaclass=Singleton):
         按当前运行配置构造一个新的共享线程池 owner。
         """
         return OwnedThreadPoolExecutor(
-            max_workers=get_runtime_setting('CONF').threadpool
+            max_workers=get_runtime_setting('CONF').threadpool,
+            thread_name_prefix="moviepilot-pool",
+        )
+
+    @staticmethod
+    def _new_interactive_pool() -> OwnedThreadPoolExecutor:
+        """
+        构造交互保留容量的线程池 owner。
+        """
+        return OwnedThreadPoolExecutor(
+            max_workers=INTERACTIVE_THREAD_WORKERS,
+            thread_name_prefix="moviepilot-interactive",
         )
 
     def submit(
@@ -81,7 +92,7 @@ class ThreadHelper(metaclass=Singleton):
             if not normal_stopped or not interactive_stopped:
                 return False
             self.pool = self._new_pool()
-            self._interactive_pool = OwnedThreadPoolExecutor(max_workers=INTERACTIVE_THREAD_WORKERS)
+            self._interactive_pool = self._new_interactive_pool()
             return True
 
     def shutdown(

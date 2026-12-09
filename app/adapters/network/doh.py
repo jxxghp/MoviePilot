@@ -60,7 +60,7 @@ def _get_executor_locked() -> OwnedThreadPoolExecutor:
     """
     global _executor
     if _executor is None:
-        _executor = OwnedThreadPoolExecutor()
+        _executor = OwnedThreadPoolExecutor(thread_name_prefix="moviepilot-doh")
     return _executor
 
 

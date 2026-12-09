@@ -411,22 +411,34 @@ async def test_lifespan_reaps_browser_task_before_releasing_modules(
 
 def test_lifespan_can_start_and_stop_resource_owners_twice(monkeypatch) -> None:
     """
-    同一应用连续两轮 lifespan 必须各自启动并关闭日志和消息 owner。
+    同一应用两轮 lifespan 复用循环执行器，并分别启停日志和消息 owner。
     """
     shutdown_steps = _patch_lifespan(monkeypatch)
     app = FastAPI()
+    worker_names: list[str] = []
+
+    async def initialize_modules() -> None:
+        """
+        在初始化阶段实际提交线程任务，验证默认执行器已先于组件启动安装。
+        """
+        worker_names.append(await asyncio.to_thread(lambda: threading.current_thread().name))
+
+    monkeypatch.setattr(lifecycle, "init_modules", AsyncMock(side_effect=initialize_modules))
 
     async def run_two_cycles() -> None:
         """
-        连续运行两轮隔离生命周期。
+        连续运行两轮隔离生命周期，确认执行器在两轮之间仍可接收任务。
         """
+        loop = asyncio.get_running_loop()
         async with lifecycle.lifespan(app):
-            pass
+            executor = loop._default_executor
         async with lifecycle.lifespan(app):
-            pass
+            assert loop._default_executor is executor
 
     asyncio.run(run_two_cycles())
 
+    assert len(worker_names) == 2
+    assert all(name.startswith("moviepilot-asyncio_") for name in worker_names)
     assert lifecycle.initialize_log_runtime.call_count == 2
     assert lifecycle.initialize_message_runtime.call_count == 2
     assert shutdown_steps["message"].call_count == 2
