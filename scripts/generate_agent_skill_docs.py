@@ -19,7 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 # 与对应 SKILL.md 同步维护，重新生成不能回退用户同步所需的版本。
 MOVIEPILOT_API_SKILL_VERSION = "83"
-DATABASE_OPERATION_SKILL_VERSION = "22"
+DATABASE_OPERATION_SKILL_VERSION = "23"
 
 
 DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
@@ -98,6 +98,12 @@ DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
         "Stores recovery state for download submissions accepted by a downloader but not yet confirmed as a visible task.",
         "Inspecting pending infohashes, target scopes, subscription links, expiry timestamps, and duplicate-submission locks.",
         "Recovery state owned by download reconciliation; never delete or alter rows manually to bypass duplicate protection, and ordinary history retention does not purge it.",
+    ),
+    "downloadtask": (
+        "Stores internal account bindings keyed by downloader instance and torrent hash, without downloader labels.",
+        "Inspecting a task's immutable account owner and optional creation-history reference.",
+        "Written atomically with new downloads; reuse preserves the owner and history cleanup keeps the binding. "
+        "Never forge owners or use direct writes to claim another account's tasks.",
     ),
     "mediaserveritem": (
         "Stores the local index and canonical media identity projected from media-server libraries.",

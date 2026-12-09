@@ -52,6 +52,7 @@ from app.application.transfer.execution import (
 from app.db.adapters.chain import TransactionalChainDurableEventWriter
 from app.db.base import Base
 from app.db.models.downloadhistory import DownloadFiles, DownloadHistory
+from app.db.models.downloadtask import DownloadTask
 from app.db.models.outbox import OutboxMessage
 from app.db.models.transferexecutionstep import TransferExecutionStep
 from app.db.models.transferhistory import TransferHistory
@@ -403,7 +404,7 @@ def test_transfer_outbox_dispatches_video_release_ending_in_aac(monkeypatch):
 
 def test_download_history_and_event_intent_share_one_transaction():
     """
-    下载历史、文件和四项具名 intent 在同一事务内提交。
+    下载历史、账号绑定、文件和四项具名 intent 在同一事务内提交。
     """
     factory = _session_factory()
     writer = TransactionalChainDurableEventWriter(factory)
@@ -416,6 +417,9 @@ def test_download_history_and_event_intent_share_one_transaction():
             type=MediaType.MOVIE.value,
             title="Demo",
             download_hash="hash-2",
+            downloader="qb",
+            owner_identity="alice-identity",
+            task_reference="a" * 32,
         ),
         files=(
             DownloadFileWrite(
@@ -446,11 +450,15 @@ def test_download_history_and_event_intent_share_one_transaction():
 
     with factory() as session:
         history = session.execute(select(DownloadHistory)).scalar_one()
+        binding = session.execute(select(DownloadTask)).scalar_one()
         download_file = session.execute(select(DownloadFiles)).scalar_one()
         outboxes = session.execute(
             select(OutboxMessage).order_by(OutboxMessage.id)
         ).scalars().all()
     assert history.download_hash == "hash-2"
+    assert (binding.downloader, binding.download_hash, binding.owner_identity, binding.history_id) == (
+        "qb", "hash-2", "alice-identity", history.id,
+    )
     assert download_file.fullpath == "/downloads/Demo.mkv"
     assert [message.topic for message in outboxes] == [
         DOWNLOAD_ADDED_TOPIC,
@@ -473,6 +481,7 @@ def test_download_history_and_event_intent_share_one_transaction():
             type=MediaType.MOVIE.value,
             title="Duplicate",
             download_hash="hash-2",
+            downloader="qb",
         ),
         files=(),
         event_payload={
@@ -490,6 +499,7 @@ def test_download_history_and_event_intent_share_one_transaction():
         publish=lambda _payload: None,
     )
     with factory() as session:
+        assert session.execute(select(DownloadTask)).scalar_one().owner_identity == "alice-identity"
         histories = session.execute(
             select(DownloadHistory).order_by(DownloadHistory.id)
         ).scalars().all()
@@ -529,6 +539,9 @@ def test_download_post_commit_effects_do_not_run_when_commit_fails(monkeypatch):
                 type=MediaType.MOVIE.value,
                 title="Failed",
                 download_hash="hash-failed",
+                downloader="qb",
+                owner_identity="alice-identity",
+                task_reference="b" * 32,
             ),
             files=(),
             event_payload={
@@ -547,6 +560,7 @@ def test_download_post_commit_effects_do_not_run_when_commit_fails(monkeypatch):
 
     with factory() as session:
         assert session.execute(select(DownloadHistory)).scalar_one_or_none() is None
+        assert session.execute(select(DownloadTask)).scalar_one_or_none() is None
         assert session.execute(select(OutboxMessage)).scalar_one_or_none() is None
     assert calls == []
 

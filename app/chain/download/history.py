@@ -104,7 +104,7 @@ class DownloadHistoryOwner(_DownloadOwnerBase):
         :param downloader_scope: 请求指向的下载器范围，重复提交退避按它记录
 
         :param owner_identity: 发起本次下载的已认证账号身份
-        :param task_reference: 交给下载器的本次提交标识
+        :param task_reference: 仅内部保存的本次新建任务提交标识
         """
         if layout == "NoSubfolder" or not folder_name:
             download_path = download_dir / file_list[0] if file_list else download_dir

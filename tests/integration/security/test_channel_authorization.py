@@ -1127,12 +1127,13 @@ def test_channel_download_pagination_filters_before_count_and_page(channel_autho
     from app.application.history import HistoryQueryService
     from app.db.adapters.history.download import TransactionalDownloadHistoryRepository
     from app.db.models.downloadhistory import DownloadHistory
+    from app.db.models.downloadtask import DownloadTask
 
     service, _, _ = channel_authorization
     member = _approve(service)
     first = service.principal(member.id)
     second = service.principal(_approve(service, source="机器人B").id)
-    db.add(
+    first_history, _, _ = db.add(
         DownloadHistory(
             path="/synthetic/first.mkv",
             type="电影",
@@ -1140,6 +1141,8 @@ def test_channel_download_pagination_filters_before_count_and_page(channel_autho
             username="旧用户名",
             owner_identity=first.notification_identity,
             task_reference="mp-task-" + "a" * 32,
+            downloader="qb",
+            download_hash="own-task",
             date="2026-11-16 10:00:00",
         ),
         DownloadHistory(
@@ -1158,6 +1161,10 @@ def test_channel_download_pagination_filters_before_count_and_page(channel_autho
             date="2026-11-18 10:00:00",
         ),
     )
+    db.add(DownloadTask(
+        downloader="qb", download_hash="own-task", owner_identity=first.notification_identity,
+        history_id=first_history.id,
+    ))
     repository = TransactionalDownloadHistoryRepository(sync_session=SessionFactory, async_session=async_session_scope)
     response = Response()
     records = asyncio.run(download_history(
@@ -1168,9 +1175,9 @@ def test_channel_download_pagination_filters_before_count_and_page(channel_autho
     ))
     assert [record.title for record in records] == ["自己的下载"]
     assert response.headers["X-Total-Count"] == "1"
-    references = ["mp-task-" + "a" * 32]
-    assert list(repository.get_owned_tasks(first.notification_identity, references)) == references
-    assert repository.get_owned_tasks(second.notification_identity, references) == {}
+    tasks = [("qb", "own-task")]
+    assert list(repository.get_owned_tasks(first.notification_identity, tasks)) == tasks
+    assert repository.get_owned_tasks(second.notification_identity, tasks) == {}
 
 
 def test_scheduled_execution_uses_current_delivery_and_stops_after_revocation(channel_authorization, db, monkeypatch):
