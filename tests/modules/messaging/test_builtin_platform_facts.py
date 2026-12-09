@@ -225,3 +225,19 @@ def test_clawbot_cache_reconciliation_uses_connection_identity_and_reports_failu
     assert reconcile.call_args.args[0][0]["id"] == reconcile.call_args.args[1][0]["id"] == "fixture"
     assert entry.manage("unsupported", {"saved_connection": True}) is None
     assert entry.manage("status", {}) is None
+
+
+def test_synologychat_detail_link_switch_is_editable_and_defaults_on():
+    """
+    快捷跳转开关属于连接级配置；旧连接没有保存该字段时回填为开启。
+    """
+    from app.schemas.channel import ChannelConnection
+
+    entry = platform_catalog().get("synologychat")
+    connection = ChannelConnection(
+        id="fixture", name="Fixture", provider="synologychat", mode="standard",
+        identity_namespace="space", enabled=True, revision=1, provider_config={},
+    )
+
+    assert "SYNOLOGYCHAT_DETAIL_LINK" in entry.editable_fields(connection)
+    assert entry.form_values(connection)["SYNOLOGYCHAT_DETAIL_LINK"] is True

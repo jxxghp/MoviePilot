@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11344,
-  "edge_sha256": "64b07bdb5de1bc1fbc95187921a40aafd169f97d7946843fbcb1bd715c17e671",
+  "edge_count": 11345,
+  "edge_sha256": "f68996aaa53236dc05b6f3f216bdeddc2ce8caa09db9340c51c0ad8912d1dc2f",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -9599,6 +9599,7 @@
     "app.modules.synologychat.channel -> app.modules._base.channel",
     "app.modules.synologychat.channel -> app.schemas",
     "app.modules.synologychat.channel -> app.schemas.channel",
+    "app.modules.synologychat.channel -> app.schemas.common",
     "app.modules.synologychat.channel -> app.schemas.message",
     "app.modules.synologychat.synologychat -> app.adapters",
     "app.modules.synologychat.synologychat -> app.adapters.network",

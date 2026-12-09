@@ -327,6 +327,30 @@ def test_payload_uses_synologychat_link_syntax(relay_settings):
     assert unquote(payload["text"]) == "*head*\nbody\n<https://mp.invalid/detail|查看详情>"
 
 
+def test_detail_link_switch_parsing_keeps_legacy_default():
+    """
+    连接配置中的开关兼容布尔与字符串，缺省保持附带链接。
+    """
+    assert client_module._detail_link_enabled(None) is True
+    assert client_module._detail_link_enabled("") is True
+    assert client_module._detail_link_enabled("true") is True
+    assert client_module._detail_link_enabled(True) is True
+    assert client_module._detail_link_enabled(False) is False
+    assert client_module._detail_link_enabled("false") is False
+    assert client_module._detail_link_enabled(0) is False
+
+
+def test_payload_omits_detail_link_when_connection_disables_it(relay_settings):
+    """
+    关闭连接上的快捷跳转开关后正文不再附带链接，避免通知渠道抓取链接预览。
+    """
+    payload = SynologyChat._message_payload(
+        "head", "body", None, "https://mp.invalid/detail", detail_link=False,
+    )
+
+    assert unquote(payload["text"]) == "*head*\nbody"
+
+
 def test_payload_replaces_noncompliant_image_with_relay(relay_settings):
     """
     通知载荷只携带群晖可拉取的中转地址，不暴露原图地址。
