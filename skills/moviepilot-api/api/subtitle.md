@@ -102,7 +102,7 @@ This category document is self-contained: the shared models below are included s
 - `path` (string|null; default `/`): 文件路径
 - `pickcode` (string|null): 115 文件下载提取码
 - `size` (integer|null): 文件大小，单位为字节；目录或来源未提供时可为 None
-- `storage` (string|null; default `local`): 存储类型，默认 local 表示本地存储
+- `storage` (string|null; default `local`): 存储实例 ID 或旧类型别名，默认 local 表示本地存储
 - `thumbnail` (string|null): 缩略图
 - `type` (string|null): 条目类型，dir 表示目录，file 表示文件
 - `url` (string|null): 访问地址
@@ -172,8 +172,8 @@ This runtime model has no directly writable fields.
 - `source_state*` (string(present,absent)): 核验时源文件存在或确认不存在
 - `verification*` (string(matching_sizes,native_hardlink,destination_only)): 两端大小匹配、本地硬链接或仅目标存在；均不代表内容校验和
 
-### `WorkflowExecutionConfig`
-工作流并发、汇合、分支和失败策略。
+### `WorkflowExecutionConfig-Input`
+工作流并发、汇合、分支和失败策略，保留未知 JSON 扩展字段。
 - `max_workers` (integer|null): 最大并发动作数
 
 ### `WorkflowExecutionState-Input`

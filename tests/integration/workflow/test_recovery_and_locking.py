@@ -127,7 +127,11 @@ def test_paused_workflow_edit_does_not_register_timer():
     workflow = _workflow()
     workflow.state = "P"
     command, dependencies = _command(workflow)
-    assert command.update({"id": 7, "description": "修改说明"}).success
+    assert command.update({
+        "id": 7,
+        "description": "修改说明",
+        "expected_definition_revision": 0,
+    }).success
     dependencies["add_timer"].assert_not_called()
 
 

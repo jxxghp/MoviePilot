@@ -1,6 +1,9 @@
 {
   "$defs": {
     "Action-Input": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonData-Input"
+      },
       "description": "工作流中的一个可执行动作节点。",
       "properties": {
         "branch_policy": {
@@ -135,7 +138,7 @@
         "position": {
           "anyOf": [
             {
-              "$ref": "#/$defs/ActionPosition"
+              "$ref": "#/$defs/ActionPosition-Input"
             },
             {
               "type": "null"
@@ -146,7 +149,7 @@
         "retry": {
           "anyOf": [
             {
-              "$ref": "#/$defs/ActionRetry"
+              "$ref": "#/$defs/ActionRetry-Input"
             },
             {
               "type": "null"
@@ -183,6 +186,9 @@
       "type": "object"
     },
     "ActionFlow-Input": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonData-Input"
+      },
       "description": "工作流动作节点间的一条有向连接。",
       "properties": {
         "animated": {
@@ -289,8 +295,11 @@
       "title": "ActionFlow",
       "type": "object"
     },
-    "ActionPosition": {
-      "description": "工作流编辑器中的动作节点坐标。",
+    "ActionPosition-Input": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonData-Input"
+      },
+      "description": "工作流编辑器中的动作节点坐标，保留未知 JSON 扩展字段。",
       "properties": {
         "x": {
           "default": 0,
@@ -308,8 +317,11 @@
       "title": "ActionPosition",
       "type": "object"
     },
-    "ActionRetry": {
-      "description": "工作流动作的重试限制与时间设置。",
+    "ActionRetry-Input": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonData-Input"
+      },
+      "description": "工作流动作的重试限制与时间设置，保留未知 JSON 扩展字段。",
       "properties": {
         "backoff": {
           "default": 1,
@@ -2290,7 +2302,7 @@
             }
           ],
           "default": "local",
-          "description": "存储类型，默认 local 表示本地存储",
+          "description": "存储实例 ID 或旧类型别名，默认 local 表示本地存储",
           "title": "Storage"
         },
         "thumbnail": {
@@ -2480,7 +2492,7 @@
           "type": "object"
         },
         "target": {
-          "description": "管理目标标识，如渠道名或存储类型",
+          "description": "管理目标标识，如渠道名、存储实例 ID 或兼容旧类型别名",
           "title": "Target",
           "type": "string"
         }
@@ -4315,6 +4327,24 @@
           "description": "附加信息",
           "title": "Note"
         },
+        "ownership_pending": {
+          "default": false,
+          "description": "该订阅的账号归属是否等待管理员确认",
+          "title": "Ownership Pending",
+          "type": "boolean"
+        },
+        "ownership_revision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "旧记录的归属复核版本",
+          "title": "Ownership Revision"
+        },
         "poster": {
           "anyOf": [
             {
@@ -5685,7 +5715,7 @@
               "type": "null"
             }
           ],
-          "description": "目标存储类型",
+          "description": "目标存储实例 ID 或兼容旧类型别名",
           "title": "Dest Storage"
         },
         "download_hash": {
@@ -5945,7 +5975,7 @@
               "type": "null"
             }
           ],
-          "description": "源存储类型",
+          "description": "源存储实例 ID 或兼容旧类型别名",
           "title": "Src Storage"
         },
         "status": {
@@ -6346,7 +6376,7 @@
       "type": "object"
     },
     "Workflow-Input": {
-      "description": "创建或更新操作接受的完整工作流定义。",
+      "description": "创建操作接受的完整工作流定义；更新操作另需 expected_definition_revision。",
       "properties": {
         "actions": {
           "anyOf": [
@@ -6386,6 +6416,13 @@
           ],
           "description": "已执行动作",
           "title": "Current Action"
+        },
+        "definition_revision": {
+          "default": 0,
+          "description": "可编辑定义的条件写版本，不因运行状态变化递增",
+          "minimum": 0.0,
+          "title": "Definition Revision",
+          "type": "integer"
         },
         "description": {
           "anyOf": [
@@ -6429,7 +6466,7 @@
         "execution_config": {
           "anyOf": [
             {
-              "$ref": "#/$defs/WorkflowExecutionConfig"
+              "$ref": "#/$defs/WorkflowExecutionConfig-Input"
             },
             {
               "type": "null"
@@ -6565,8 +6602,11 @@
       "title": "Workflow",
       "type": "object"
     },
-    "WorkflowExecutionConfig": {
-      "description": "工作流并发、汇合、分支和失败策略。",
+    "WorkflowExecutionConfig-Input": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonData-Input"
+      },
+      "description": "工作流并发、汇合、分支和失败策略，保留未知 JSON 扩展字段。",
       "properties": {
         "max_workers": {
           "anyOf": [
@@ -6934,6 +6974,138 @@
         }
       },
       "title": "WorkflowShare",
+      "type": "object"
+    },
+    "WorkflowUpdate": {
+      "description": "带 expected_definition_revision 条件版本的工作流定义更新请求。",
+      "properties": {
+        "actions": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/Action-Input"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "动作节点定义；省略时保留当前节点",
+          "title": "Actions"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "工作流描述；省略时保留当前描述",
+          "title": "Description"
+        },
+        "event_conditions": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "$ref": "#/$defs/JsonData-Input"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "事件条件；省略时保留当前条件",
+          "title": "Event Conditions"
+        },
+        "event_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "事件触发类型；省略时保留当前值",
+          "title": "Event Type"
+        },
+        "execution_config": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkflowExecutionConfig-Input"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "执行配置；省略时保留当前配置"
+        },
+        "expected_definition_revision": {
+          "description": "提交者读取到的可编辑定义版本；PUT 必须提供且与服务端当前版本一致",
+          "minimum": 0.0,
+          "title": "Expected Definition Revision",
+          "type": "integer"
+        },
+        "flows": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ActionFlow-Input"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "动作连线定义；省略时保留当前连线",
+          "title": "Flows"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "工作流名称；省略时保留当前名称",
+          "title": "Name"
+        },
+        "timer": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "定时触发表达式；省略时保留当前值",
+          "title": "Timer"
+        },
+        "trigger_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "触发类型；省略时保留当前类型",
+          "title": "Trigger Type"
+        }
+      },
+      "required": [
+        "expected_definition_revision"
+      ],
+      "title": "WorkflowUpdate",
       "type": "object"
     }
   },
@@ -16559,7 +16731,7 @@
     },
     {
       "additionalProperties": false,
-      "description": "读取一个已配置工作流的完整定义。请求方法：GET；路径：/api/v1/workflow/{workflow_id}。操作效果：safe_read；身份范围：admin。所需角色：system_admin。",
+      "description": "读取一个已配置工作流的完整定义及 definition_revision；更新前必须使用最新版本。请求方法：GET；路径：/api/v1/workflow/{workflow_id}。操作效果：safe_read；身份范围：admin。所需角色：system_admin。",
       "properties": {
         "operation_id": {
           "const": "workflow.get",
@@ -16568,7 +16740,7 @@
         },
         "path_params": {
           "additionalProperties": false,
-          "description": "workflow.get 的资源标识参数。读取一个已配置工作流的完整定义。仅使用下列已声明字段。",
+          "description": "workflow.get 的资源标识参数。读取一个已配置工作流的完整定义及 definition_revision；更新前必须使用最新版本。仅使用下列已声明字段。",
           "properties": {
             "workflow_id": {
               "description": "workflow.list 返回的持久化工作流标识。",
@@ -17021,11 +17193,11 @@
     },
     {
       "additionalProperties": false,
-      "description": "替换一个已配置工作流的定义。请求方法：PUT；路径：/api/v1/workflow/{workflow_id}。操作效果：reversible_write；身份范围：admin。所需角色：system_admin。",
+      "description": "使用 expected_definition_revision 条件替换工作流定义；版本冲突返回 409，不得盲目覆盖。请求方法：PUT；路径：/api/v1/workflow/{workflow_id}。操作效果：reversible_write；身份范围：admin。所需角色：system_admin。",
       "properties": {
         "body": {
-          "$ref": "#/$defs/Workflow-Input",
-          "description": "workflow.update 的请求内容。替换一个已配置工作流的定义。严格使用下列类型和字段。"
+          "$ref": "#/$defs/WorkflowUpdate",
+          "description": "workflow.update 的请求内容。使用 expected_definition_revision 条件替换工作流定义；版本冲突返回 409，不得盲目覆盖。严格使用下列类型和字段。"
         },
         "operation_id": {
           "const": "workflow.update",
@@ -17034,7 +17206,7 @@
         },
         "path_params": {
           "additionalProperties": false,
-          "description": "workflow.update 的资源标识参数。替换一个已配置工作流的定义。仅使用下列已声明字段。",
+          "description": "workflow.update 的资源标识参数。使用 expected_definition_revision 条件替换工作流定义；版本冲突返回 409，不得盲目覆盖。仅使用下列已声明字段。",
           "properties": {
             "workflow_id": {
               "description": "workflow.list 返回的持久化工作流标识。",

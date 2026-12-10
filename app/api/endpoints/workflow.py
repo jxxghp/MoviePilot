@@ -4,7 +4,7 @@
 
 from typing import Any, List, Literal, Optional
 
-from fastapi import Depends, Response
+from fastapi import Depends, HTTPException, Response, status
 
 from app.adapters.external.server import MoviePilotServerHelper
 from app.api.dependencies.auth import (
@@ -40,6 +40,7 @@ from app.schemas.workflow import PluginWorkflowActionGroup as _SchemaPluginWorkf
 from app.schemas.workflow import Workflow as _SchemaWorkflow
 from app.schemas.workflow import WorkflowActionDefinition as _SchemaWorkflowActionDefinition
 from app.schemas.workflow import WorkflowShare as _SchemaWorkflowShare
+from app.schemas.workflow import WorkflowUpdate as _SchemaWorkflowUpdate
 
 router = ResponseAPIRouter()
 
@@ -133,7 +134,9 @@ async def create_workflow(
     """
     创建工作流
     """
-    result = await command.create(workflow.model_dump(exclude={"id"}))
+    result = await command.create(
+        workflow.model_dump(exclude={"id", "definition_revision"}, exclude_unset=True)
+    )
     return _SchemaResponse(success=result.success, message=result.message)
 
 
@@ -317,19 +320,43 @@ async def get_workflow(
     return await query.get(workflow_id)
 
 
-@router.put("/{workflow_id}", summary="更新工作流", response_model=_SchemaResponse[None])
+@router.put(
+    "/{workflow_id}",
+    summary="更新工作流",
+    response_model=_SchemaResponse[None],
+    responses={
+        428: {
+            "model": _SchemaResponse[None],
+            "description": "缺少 expected_definition_revision",
+        },
+    },
+)
 def update_workflow(
     workflow_id: int,
-    workflow: _SchemaWorkflow,
+    workflow: _SchemaWorkflowUpdate,
     command: WorkflowMutationCommand = Depends(get_workflow_mutation_command),
     _: Any = Depends(get_current_active_manage_user),
 ) -> Any:
     """
     更新工作流，路径 ID 是本次更新的唯一目标。
     """
-    workflow_data = workflow.model_dump()
+    if "expected_definition_revision" not in workflow.model_fields_set:
+        raise HTTPException(
+            status_code=status.HTTP_428_PRECONDITION_REQUIRED,
+            detail="工作流更新必须携带 expected_definition_revision",
+        )
+    workflow_data = workflow.model_dump(
+        exclude={"expected_definition_revision", "definition_revision"},
+        exclude_unset=True,
+    )
+    workflow_data["expected_definition_revision"] = workflow.expected_definition_revision
     workflow_data["id"] = workflow_id
     result = command.update(workflow_data)
+    if result.conflict:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=result.message,
+        )
     return _SchemaResponse(success=result.success, message=result.message)
 
 

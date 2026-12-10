@@ -130,6 +130,7 @@ class WorkflowSnapshot:
     :param execution_state: 节点执行和恢复所需的持久化状态
     :param add_time: 工作流创建时间字符串，未记录时为 None
     :param last_time: 最近运行时间字符串，未运行时为 None
+    :param definition_revision: 可编辑定义的条件写版本，不包含运行状态变更
     """
 
     id: int
@@ -150,6 +151,7 @@ class WorkflowSnapshot:
     execution_state: Mapping[str, JsonData]
     add_time: Optional[str]
     last_time: Optional[str]
+    definition_revision: int = 0
 
 
 class WorkflowRuntime(Protocol):
@@ -519,10 +521,12 @@ class WorkflowMutationResult:
 
     :param success: 工作流修改是否完成
     :param message: 可向用户展示的修改结果或拒绝原因
+    :param conflict: 是否因提交版本过期而拒绝本次修改
     """
 
     success: bool
     message: str = ""
+    conflict: bool = False
 
 
 class WorkflowMutationRepository(Protocol):
@@ -556,6 +560,22 @@ class WorkflowMutationRepository(Protocol):
         :param workflow_id: 工作流持久化主键
         :param payload: 已通过用例校验的工作流定义字段，主键不参与修改
         :return: 当前事务中更新后的对象，不存在时为 None；本方法不提交事务
+        """
+        ...
+
+    def stage_update_if_revision(
+        self,
+        workflow_id: int,
+        payload: Mapping[str, Any],
+        expected_revision: int,
+    ) -> Optional[Any]:
+        """
+        仅在定义版本匹配时条件更新工作流定义。
+
+        :param workflow_id: 工作流持久化主键
+        :param payload: 待更新的定义字段；运行状态字段由持久化实现过滤
+        :param expected_revision: 调用方读取到的定义版本
+        :return: 更新后的工作流对象；版本过期或记录不存在时返回 None
         """
         ...
 
@@ -915,6 +935,11 @@ class WorkflowMutationCommand:
         更新工作流定义，并在提交后刷新调度器和事件注册。
         """
         values = dict(payload)
+        expected_revision = values.pop("expected_definition_revision", None)
+        values.pop("definition_revision", None)
+        if (not isinstance(expected_revision, int)
+                or isinstance(expected_revision, bool) or expected_revision < 0):
+            return WorkflowMutationResult(False, "工作流定义版本不能为空或无效")
         workflow_id = values.get("id")
         if not workflow_id:
             return WorkflowMutationResult(False, "工作流ID不能为空")
@@ -931,10 +956,18 @@ class WorkflowMutationCommand:
         if not current.trigger_type:
             values["trigger_type"] = WORKFLOW_TRIGGER_TIMER
 
-        updated = self._repository.stage_update(workflow_id, values)
+        updated = self._repository.stage_update_if_revision(
+            workflow_id,
+            values,
+            expected_revision,
+        )
         if not updated:
             self._unit_of_work.rollback()
-            return WorkflowMutationResult(False, "工作流不存在")
+            return WorkflowMutationResult(
+                False,
+                "工作流已被其他操作修改，请重新读取后再保存",
+                conflict=True,
+            )
         self._commit()
         self._remove_timer(updated)
         if (

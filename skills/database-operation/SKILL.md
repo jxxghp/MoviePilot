@@ -1,6 +1,6 @@
 ---
 name: database-operation
-version: 23
+version: 24
 description: >-
   Use this skill when you need to inspect, query, maintain, or carefully modify
   the MoviePilot database. This skill uses the bundled scripts/mp-db.py helper,
@@ -431,7 +431,7 @@ and pass the flag only for an explicitly authorized repair.
 - Purpose: Stores workflow definitions, triggers, action graphs, execution context, and runtime state.
 - Useful queries: Inspecting scheduled/event workflows, pause state, current action, run count, and failures.
 - Write boundary: Create, modify, run, pause, or reset through the workflow API.
-- Columns: `id`, `name`, `description`, `timer`, `trigger_type`, `event_type`, `event_conditions`, `state`, `current_action`, `result`, `run_count`, `actions`, `flows`, `context`, `execution_config`, `execution_state`, `add_time`, `last_time`
+- Columns: `id`, `name`, `description`, `timer`, `trigger_type`, `event_type`, `event_conditions`, `state`, `definition_revision`, `current_action`, `result`, `run_count`, `actions`, `flows`, `context`, `execution_config`, `execution_state`, `add_time`, `last_time`
 
 ## Database Action Contract
 

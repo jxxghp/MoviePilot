@@ -579,6 +579,35 @@ def test_api_mcp_schema_gives_every_field_concrete_chinese_guidance() -> None:
     assert all(re.search(r"[\u3400-\u9fff]", item) for item in descriptions)
 
 
+def test_workflow_update_mcp_contract_requires_current_definition_revision() -> None:
+    """
+    工作流更新的 MCP 合同要求先读取版本并携带条件修订号。
+    """
+    schema = MoviePilotApiTool(
+        session_id="session",
+        user_id="api_user",
+    ).get_mcp_input_schema()
+    branches = {
+        branch["properties"]["operation_id"]["const"]: branch
+        for branch in schema["oneOf"]
+    }
+    workflow_get = branches["workflow.get"]
+    workflow_update = branches["workflow.update"]
+    update_model_name = workflow_update["properties"]["body"]["$ref"].rsplit("/", 1)[-1]
+
+    assert "definition_revision" in workflow_get["description"]
+    assert "409" in workflow_update["description"]
+    assert "expected_definition_revision" in schema["$defs"][update_model_name]["required"]
+    assert "expected_definition_revision" in schema["$defs"][update_model_name]["properties"]
+    for model_name in (
+        "Action-Input", "ActionPosition-Input", "ActionRetry-Input",
+        "ActionFlow-Input", "WorkflowExecutionConfig-Input",
+    ):
+        definition = schema["$defs"][model_name]
+        assert definition["additionalProperties"] == {"$ref": "#/$defs/JsonData-Input"}
+        assert re.search(r"[\u3400-\u9fff]", definition["description"])
+
+
 def test_policy_classifies_api_operation_by_operation_id() -> None:
     """
     网关策略必须按 operation ID 分类，而不能把整个网关视为普通读取。

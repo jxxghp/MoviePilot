@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 83
+version: 84
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -454,6 +454,7 @@ token exchange downloads retain their existing credential rules.
 - Changing the work, season, episode group, or music entity resets the previous target's download and upgrade progress. Missing episodes restart from the new total; clearing the episode group also changes the target.
 - Servarr duplicate series additions return the real existing subscription ID. If a cancelled search loses its executor, lease expiry settles the cancellation and permits a new search.
 - Workflow recovery retries failed nodes and nodes skipped because of failed dependencies while retaining successful node results. Editing a paused workflow keeps its timer disabled; Cron uses the host scheduler timezone.
+- Workflow updates require `expected_definition_revision` from the latest `workflow.get`. A stale version returns `409`; reread and reconcile the draft before retrying. Updates only replace submitted definition fields and preserve omitted definition and runtime state.
 
 ## Collection Counts And Pagination
 

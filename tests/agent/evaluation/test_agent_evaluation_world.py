@@ -113,6 +113,21 @@ def test_world_operation_fields_match_current_moviepilot_schema() -> None:
     assert namespace["_SUBSCRIPTION_FIELDS"] == set(schema["$defs"]["Subscribe"]["properties"])
 
 
+def test_subscription_creation_does_not_trust_ownership_review_fields() -> None:
+    """
+    接受完整 Schema 的读回字段时，模拟创建不能把调用方的归属复核声明持久化。
+    """
+    world = EvaluationWorld("dedup_existing")
+    result = world.execute("subscription.add", body={
+        "name": "独立归属验收", "media_source": "themoviedb", "media_id": "new-ownership",
+        "ownership_pending": True, "ownership_revision": "untrusted-revision",
+    })
+    assert result["success"] is True
+    created = world.ledger[-1]["effects"][0]["record"]
+    assert "ownership_pending" not in created
+    assert "ownership_revision" not in created
+
+
 def test_existing_identity_is_found_under_old_title_without_writing() -> None:
     """
     旧名订阅和不同资源标题仍应通过媒体身份与 Hash 复用。

@@ -93,7 +93,7 @@ Purpose: 删除一条整理历史，并可选择同时删除文件。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: `deletedest` (boolean|null; default `False`): 删除整理历史时是否同时删除整理后的目标文件。; `deletesrc` (boolean|null; default `False`): 删除整理历史时是否同时删除记录中的源文件。
-- `body`: `audio_format` (string|null): 实际音频格式; `audio_lossless` (boolean|null): 是否无损音频; `auto_paused` (boolean; default `False`): 是否因反复失败而自动暂停; `bit_depth` (integer|null): 实际位深（bit）; `bitrate` (integer|null): 实际码率（bps）; `category` (string|null): 实际媒体类别兼容路径快照; `classification_policy_revision` (integer|null): 执行时分类策略版本; `classification_rule_id` (string|null): 命中的分类规则标识; `classification_source` (string|null): 最终分类来源; `cleanup_error` (string|null): 下载器清理失败的原因; `cleanup_status` (string|null): 下载器清理独立于媒体入库结果; `date` (string|null): 日期; `dest` (string|null): 目的目录; `dest_fileitem` (JsonData-Input|null): 目标文件项; `dest_storage` (string|null): 目标存储类型; `download_hash` (string|null): 下载器Hash; `episode_group` (string|null): 自定义剧集组; `episodes` (string|null): 集Exx; `errmsg` (string|null): 失败原因; `failure_stage` (string|null): 从失败原因和失败计数派生的用户可操作状态; `files` (JsonData-Input|null): 文件清单; `id*` (integer): 记录标识; `image` (string|null): 海报; `media_category_id` (string|null): 实际媒体类别稳定标识; `media_id` (string|null): 数据源原生ID; `media_source` (MediaSource|null): 媒体数据源; `mode` (string|null): 转移模式; `music_type` (string|null): 音乐实体类型：recording 单曲、album 专辑; `origin` (string=external|null): external 为外部登记；旧行未记录来源; `recovery_action` (string|null): 当前失败状态下可执行的恢复操作; `registration` (TransferRegistrationAudit|null): 外部登记审计与核验说明; `retry_count` (integer|null): 已执行的重试次数; `retry_exhausted` (boolean; default `False`): 是否已耗尽重试次数; `sample_rate` (integer|null): 实际采样率（Hz）; `seasons` (string|null): 季Sxx; `src` (string|null): 源目录; `src_fileitem` (JsonData-Input|null): 源文件项（含文件大小等运行时字段，与 to_dict 直出保持一致）; `src_storage` (string|null): 源存储类型; `status` (boolean; default `True`): 状态 1-成功，0-失败; `title` (string|null): 标题; `total_tracks` (integer|null): 专辑预期总曲目数; `transfer_settlement_revision` (integer|null): 宿主 AI 接管使用的结算版本，不属于公开历史响应; `transfer_task_id` (string|null): durable 整理任务标识仅供宿主入口选择重试协议，不属于公开历史响应; `type` (string|null): 类型：电影、电视剧、音乐; `year` (string|null): 年份
+- `body`: `audio_format` (string|null): 实际音频格式; `audio_lossless` (boolean|null): 是否无损音频; `auto_paused` (boolean; default `False`): 是否因反复失败而自动暂停; `bit_depth` (integer|null): 实际位深（bit）; `bitrate` (integer|null): 实际码率（bps）; `category` (string|null): 实际媒体类别兼容路径快照; `classification_policy_revision` (integer|null): 执行时分类策略版本; `classification_rule_id` (string|null): 命中的分类规则标识; `classification_source` (string|null): 最终分类来源; `cleanup_error` (string|null): 下载器清理失败的原因; `cleanup_status` (string|null): 下载器清理独立于媒体入库结果; `date` (string|null): 日期; `dest` (string|null): 目的目录; `dest_fileitem` (JsonData-Input|null): 目标文件项; `dest_storage` (string|null): 目标存储实例 ID 或兼容旧类型别名; `download_hash` (string|null): 下载器Hash; `episode_group` (string|null): 自定义剧集组; `episodes` (string|null): 集Exx; `errmsg` (string|null): 失败原因; `failure_stage` (string|null): 从失败原因和失败计数派生的用户可操作状态; `files` (JsonData-Input|null): 文件清单; `id*` (integer): 记录标识; `image` (string|null): 海报; `media_category_id` (string|null): 实际媒体类别稳定标识; `media_id` (string|null): 数据源原生ID; `media_source` (MediaSource|null): 媒体数据源; `mode` (string|null): 转移模式; `music_type` (string|null): 音乐实体类型：recording 单曲、album 专辑; `origin` (string=external|null): external 为外部登记；旧行未记录来源; `recovery_action` (string|null): 当前失败状态下可执行的恢复操作; `registration` (TransferRegistrationAudit|null): 外部登记审计与核验说明; `retry_count` (integer|null): 已执行的重试次数; `retry_exhausted` (boolean; default `False`): 是否已耗尽重试次数; `sample_rate` (integer|null): 实际采样率（Hz）; `seasons` (string|null): 季Sxx; `src` (string|null): 源目录; `src_fileitem` (JsonData-Input|null): 源文件项（含文件大小等运行时字段，与 to_dict 直出保持一致）; `src_storage` (string|null): 源存储实例 ID 或兼容旧类型别名; `status` (boolean; default `True`): 状态 1-成功，0-失败; `title` (string|null): 标题; `total_tracks` (integer|null): 专辑预期总曲目数; `transfer_settlement_revision` (integer|null): 宿主 AI 接管使用的结算版本，不属于公开历史响应; `transfer_task_id` (string|null): durable 整理任务标识仅供宿主入口选择重试协议，不属于公开历史响应; `type` (string|null): 类型：电影、电视剧、音乐; `year` (string|null): 年份
 - 失败历史的目标路径与目标快照均为空时，勾选目标删除会返回 `already_missing` 并继续删除记录；源文件仅在 `deletesrc=true` 时处理。持久失败任务仍须通过终态和结算版本校验，独立结算回执保留。
 
 ### `transfer.history.redo`
@@ -192,7 +192,7 @@ Purpose: 从实例整理队列移除一个精确存储项目，并停止其整�
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: none
-- `body`: `basename` (string|null): 不含扩展名的文件基本名称; `change_time_ns` (integer|null): 本地状态变化时间的 Unix 纳秒值，JSON 使用十进制字符串；用于同路径清理核验，未提供时为 None; `children` (array<FileItem-Input>|null): 子节点; `drive_id` (string|null): 云盘驱动器标识; `extension` (string|null): 文件后缀; `fileid` (string|null): 存储服务分配的文件标识; `modify_time` (number|null): 文件修改时间的 Unix 时间戳，单位为秒，未提供时为 None; `modify_time_ns` (integer|null): 本地修改时间的 Unix 纳秒值，JSON 使用十进制字符串避免精度丢失；旧快照或远端未提供时为 None; `name` (string|null): 文件名; `parent_fileid` (string|null): 父ID; `path` (string|null; default `/`): 文件路径; `pickcode` (string|null): 115 文件下载提取码; `size` (integer|null): 文件大小，单位为字节；目录或来源未提供时可为 None; `storage` (string|null; default `local`): 存储类型，默认 local 表示本地存储; `thumbnail` (string|null): 缩略图; `type` (string|null): 条目类型，dir 表示目录，file 表示文件; `url` (string|null): 访问地址
+- `body`: `basename` (string|null): 不含扩展名的文件基本名称; `change_time_ns` (integer|null): 本地状态变化时间的 Unix 纳秒值，JSON 使用十进制字符串；用于同路径清理核验，未提供时为 None; `children` (array<FileItem-Input>|null): 子节点; `drive_id` (string|null): 云盘驱动器标识; `extension` (string|null): 文件后缀; `fileid` (string|null): 存储服务分配的文件标识; `modify_time` (number|null): 文件修改时间的 Unix 时间戳，单位为秒，未提供时为 None; `modify_time_ns` (integer|null): 本地修改时间的 Unix 纳秒值，JSON 使用十进制字符串避免精度丢失；旧快照或远端未提供时为 None; `name` (string|null): 文件名; `parent_fileid` (string|null): 父ID; `path` (string|null; default `/`): 文件路径; `pickcode` (string|null): 115 文件下载提取码; `size` (integer|null): 文件大小，单位为字节；目录或来源未提供时可为 None; `storage` (string|null; default `local`): 存储实例 ID 或旧类型别名，默认 local 表示本地存储; `thumbnail` (string|null): 缩略图; `type` (string|null): 条目类型，dir 表示目录，file 表示文件; `url` (string|null): 访问地址
 
 ### `transfer.target_path`
 `POST /api/v1/transfer/manual/target-path`; policy effect: `safe_read`.
@@ -282,7 +282,7 @@ This category document is self-contained: the shared models below are included s
 - `path` (string|null; default `/`): 文件路径
 - `pickcode` (string|null): 115 文件下载提取码
 - `size` (integer|null): 文件大小，单位为字节；目录或来源未提供时可为 None
-- `storage` (string|null; default `local`): 存储类型，默认 local 表示本地存储
+- `storage` (string|null; default `local`): 存储实例 ID 或旧类型别名，默认 local 表示本地存储
 - `thumbnail` (string|null): 缩略图
 - `type` (string|null): 条目类型，dir 表示目录，file 表示文件
 - `url` (string|null): 访问地址
@@ -352,8 +352,8 @@ This runtime model has no directly writable fields.
 - `source_state*` (string(present,absent)): 核验时源文件存在或确认不存在
 - `verification*` (string(matching_sizes,native_hardlink,destination_only)): 两端大小匹配、本地硬链接或仅目标存在；均不代表内容校验和
 
-### `WorkflowExecutionConfig`
-工作流并发、汇合、分支和失败策略。
+### `WorkflowExecutionConfig-Input`
+工作流并发、汇合、分支和失败策略，保留未知 JSON 扩展字段。
 - `max_workers` (integer|null): 最大并发动作数
 
 ### `WorkflowExecutionState-Input`

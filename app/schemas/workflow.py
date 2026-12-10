@@ -21,6 +21,10 @@ class WorkflowExecutionConfig(BaseModel):
 
     max_workers: Optional[int] = Field(default=None, ge=1, description="最大并发动作数")
 
+    # 定义 JSON 的扩展字段必须随读取和保存保留，旧客户端不负责解释未来调度选项。
+    model_config = ConfigDict(extra="allow")
+    __pydantic_extra__: dict[str, JsonData] = Field(init=False, description="未来调度选项的 JSON 扩展字段")
+
 
 class WorkflowNodeState(BaseModel):
     """
@@ -67,6 +71,9 @@ class ActionPosition(BaseModel):
     x: float = Field(default=0, description="工作流画布横坐标")
     y: float = Field(default=0, description="工作流画布纵坐标")
 
+    model_config = ConfigDict(extra="allow")
+    __pydantic_extra__: dict[str, JsonData] = Field(init=False, description="画布位置的 JSON 扩展字段")
+
 
 class ActionRetry(BaseModel):
     """
@@ -76,6 +83,9 @@ class ActionRetry(BaseModel):
     max_attempts: int = Field(default=1, ge=1, description="最大执行次数，包含首次执行")
     interval: float = Field(default=0, ge=0, description="首次重试的等待时间，单位为秒")
     backoff: float = Field(default=1, ge=1, description="每次重试的等待时间增长倍数")
+
+    model_config = ConfigDict(extra="allow")
+    __pydantic_extra__: dict[str, JsonData] = Field(init=False, description="重试策略的 JSON 扩展字段")
 
 
 class Workflow(BaseModel):
@@ -105,8 +115,38 @@ class Workflow(BaseModel):
     )
     add_time: Optional[str] = Field(default=None, description="创建时间")
     last_time: Optional[str] = Field(default=None, description="最后执行时间")
+    definition_revision: int = Field(default=0, ge=0, description="可编辑定义的条件写版本，不因运行状态变化递增")
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class WorkflowUpdate(BaseModel):
+    """
+    工作流定义替换请求。
+
+    仅接受本次实际要修改的定义字段，并必须携带读取详情时取得的版本；运行态由服务端保留。
+    """
+
+    name: Optional[str] = Field(default=None, description="工作流名称；省略时保留当前名称")
+    description: Optional[str] = Field(default=None, description="工作流描述；省略时保留当前描述")
+    timer: Optional[str] = Field(default=None, description="定时触发表达式；省略时保留当前值")
+    trigger_type: Optional[str] = Field(default=None, description="触发类型；省略时保留当前类型")
+    event_type: Optional[str] = Field(default=None, description="事件触发类型；省略时保留当前值")
+    event_conditions: Optional[dict[str, JsonData]] = Field(default=None, description="事件条件；省略时保留当前条件")
+    actions: Optional[list["Action"]] = Field(default=None, description="动作节点定义；省略时保留当前节点")
+    flows: Optional[list["ActionFlow"]] = Field(default=None, description="动作连线定义；省略时保留当前连线")
+    execution_config: Optional[WorkflowExecutionConfig] = Field(default=None, description="执行配置；省略时保留当前配置")
+    expected_definition_revision: int = Field(
+        default_factory=int,
+        ge=0,
+        strict=True,
+        description="提交者读取到的可编辑定义版本；PUT 必须提供且与服务端当前版本一致",
+    )
+
+    # 保持非空整数的必填协议；端点检查显式字段集合，把缺失版本翻译为 428。
+    model_config = ConfigDict(
+        json_schema_extra={"required": ["expected_definition_revision"]},
+    )
 
 
 class ActionParams(BaseModel):
@@ -135,6 +175,9 @@ class Action(BaseModel):
     concurrency_key: Optional[str] = Field(default=None, description="并发互斥键")
     timeout: Optional[int] = Field(default=None, description="动作执行超时时间（秒）")
     retry: Optional[ActionRetry] = Field(default=None, description="动作重试策略")
+
+    model_config = ConfigDict(extra="allow")
+    __pydantic_extra__: dict[str, JsonData] = Field(init=False, description="动作定义的 JSON 扩展字段")
 
 
 class ActionExecution(BaseModel):
@@ -190,6 +233,9 @@ class ActionFlow(BaseModel):
     condition: Optional[str] = Field(default=None, description="流转条件表达式")
     join_policy: Optional[str] = Field(default=None, description="目标节点汇合策略")
     branch_policy: Optional[str] = Field(default=None, description="源节点分支策略")
+
+    model_config = ConfigDict(extra="allow")
+    __pydantic_extra__: dict[str, JsonData] = Field(init=False, description="动作连线的 JSON 扩展字段")
 
 
 class WorkflowShare(BaseModel):

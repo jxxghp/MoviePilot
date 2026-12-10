@@ -125,6 +125,49 @@ def test_workflow_staged_writes_require_matching_caller_sessions(db) -> None:
     asyncio.run(check())
 
 
+def test_definition_update_uses_compare_and_set_and_preserves_runtime_fields(db):
+    """
+    工作流定义条件更新只替换定义字段，旧版本和运行态字段不能覆盖当前记录。
+    """
+    workflow = _flow("wf-cas", state="R", run_count=4)
+    workflow.definition_revision = 3
+    workflow.current_action = "node-1"
+    workflow.result = "running"
+    workflow.context = {"keep": True}
+    workflow.execution_state = {"node-1": {"state": "running"}}
+    created = db.add(workflow)
+    repository = WorkflowOper(db.session)
+
+    updated = repository.stage_update_if_revision(
+        created.id,
+        {
+            "name": "wf-cas-updated",
+            "actions": [{"id": "node-2"}],
+            "state": "P",
+            "run_count": 99,
+            "context": {"overwrite": True},
+        },
+        expected_revision=3,
+    )
+
+    assert updated is not None
+    assert updated.definition_revision == 4
+    assert updated.name == "wf-cas-updated"
+    assert updated.state == "R"
+    assert updated.run_count == 4
+    assert updated.current_action == "node-1"
+    assert updated.context == {"keep": True}
+    assert repository.stage_update_if_revision(
+        created.id,
+        {"name": "stale"},
+        expected_revision=3,
+    ) is None
+    db.session.commit()
+    refreshed = Workflow.get(db.session, created.id)
+    assert refreshed.definition_revision == 4
+    assert refreshed.name == "wf-cas-updated"
+
+
 def test_query_repository_returns_detached_deep_copied_snapshot(db):
     """
     查询仓储必须在关闭短 Session 前投影，且 JSON 不与 ORM 记录共享。

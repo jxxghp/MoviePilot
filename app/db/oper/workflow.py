@@ -2,14 +2,14 @@
 工作流定义及执行状态的数据访问入口，适配调用方会话及兼容事务执行器。
 """
 
-from typing import Any, List, Mapping, Optional, Tuple
+from typing import Any, List, Mapping, Optional, Tuple, cast
 
 from sqlalchemy import delete as sqlalchemy_delete
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.db.base import DbOper
+from app.db.base import DbOper, execute_dml
 from app.db.models.workflow import Workflow
 from app.db.oper.query import literal_contains
 
@@ -98,6 +98,59 @@ class WorkflowOper(DbOper):
         for key, value in payload.items():
             if key != "id":
                 setattr(workflow, key, value)
+        return workflow
+
+    def stage_update_if_revision(
+            self,
+            workflow_id: int,
+            payload: Mapping[str, Any],
+            expected_revision: int,
+    ) -> Optional[Workflow]:
+        """
+        在定义版本匹配时原子替换可编辑字段并递增版本。
+
+        运行状态字段不会从请求载荷写回，条件更新在数据库语句内完成，避免读取后
+        到提交前的并发窗口覆盖另一会话的定义。
+
+        :param workflow_id: 工作流持久化主键
+        :param payload: 工作流定义字段候选值
+        :param expected_revision: 调用方读取到的定义版本
+        :return: 更新后的工作流；版本不匹配或记录不存在时返回 None
+        """
+        if not isinstance(self._db, Session):
+            raise RuntimeError("工作流条件更新需要调用方提供同步 Session")
+        definition_fields = {
+            "name",
+            "description",
+            "timer",
+            "trigger_type",
+            "event_type",
+            "event_conditions",
+            "actions",
+            "flows",
+            "execution_config",
+        }
+        values = {
+            key: value
+            for key, value in payload.items()
+            if key in definition_fields
+        }
+        values["definition_revision"] = Workflow.definition_revision + 1
+        affected = execute_dml(
+            self._db,
+            update(Workflow)
+            .where(
+                Workflow.id == workflow_id,
+                Workflow.definition_revision == expected_revision,
+            )
+            .values(**values)
+            .execution_options(synchronize_session="fetch"),
+        )
+        if affected != 1:
+            return None
+        workflow = cast(Optional[Workflow], self._db.get(Workflow, workflow_id))
+        if workflow is not None:
+            self._db.refresh(workflow)
         return workflow
 
     def stage_delete(self, workflow_id: int) -> None:

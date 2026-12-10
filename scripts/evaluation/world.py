@@ -52,7 +52,8 @@ _SUBSCRIPTION_FIELDS = frozenset({
     "current_bitrate", "current_priority", "current_sample_rate", "custom_words", "date", "description", "downloader",
     "effect", "episode_group", "episode_priority", "exclude", "execution_status", "filter", "filter_groups", "id",
     "include", "keyword", "lack_episode", "last_search", "last_update", "media_category", "media_category_id", "media_id",
-    "media_source", "min_bit_depth", "min_bitrate", "min_sample_rate", "music_type", "name", "note", "poster", "quality",
+    "media_source", "min_bit_depth", "min_bitrate", "min_sample_rate", "music_type", "name", "note",
+    "ownership_pending", "ownership_revision", "poster", "quality",
     "resolution", "save_path", "search_imdbid", "search_interval", "season", "sites", "start_episode", "state",
     "total_episode", "total_tracks", "type", "username", "vote", "year",
 })
@@ -522,6 +523,8 @@ class EvaluationWorld:
             return _result("failed", "订阅必须提供 media_source、media_id 和 name")
         if body.get("season") is not None and type(body["season"]) is not int:
             return _result("failed", "season 必须为整数")
+        # 归属复核字段来自服务端读取合同，公共创建请求不能据此声明账号归属。
+        body = {key: value for key, value in body.items() if key not in {"ownership_pending", "ownership_revision"}}
         if any(
             all(row.get(field) == body.get(field) for field in ("media_source", "media_id", "season", "music_type"))
             for row in self._state["subscriptions"]

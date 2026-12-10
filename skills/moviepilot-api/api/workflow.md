@@ -19,7 +19,7 @@ Purpose: 根据完整定义创建一个工作流。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: none
-- `body`: `actions` (array<Action-Input>|null): 任务列表; `add_time` (string|null): 创建时间; `current_action` (string|null): 已执行动作; `description` (string|null): 工作流描述; `event_conditions` (object|null): 事件条件（JSON格式，用于过滤事件）; `event_type` (string|null): 事件类型（当trigger_type为event时使用）; `execution_config` (WorkflowExecutionConfig|null): 工作流执行配置; `execution_state` (WorkflowExecutionState-Input|null): 工作流结构化执行状态; `flows` (array<ActionFlow-Input>|null): 任务流; `id` (integer|null): 工作流ID; `last_time` (string|null): 最后执行时间; `name` (string|null): 工作流名称; `result` (string|null): 任务执行结果; `run_count` (integer|null; default `0`): 已执行次数; `state` (string|null): 状态; `timer` (string|null): 定时器; `trigger_type` (string|null; default `timer`): 触发类型：timer-定时触发 event-事件触发 manual-手动触发
+- `body`: `actions` (array<Action-Input>|null): 任务列表; `add_time` (string|null): 创建时间; `current_action` (string|null): 已执行动作; `definition_revision` (integer; default `0`; minimum `0.0`): 可编辑定义的条件写版本，不因运行状态变化递增; `description` (string|null): 工作流描述; `event_conditions` (object|null): 事件条件（JSON格式，用于过滤事件）; `event_type` (string|null): 事件类型（当trigger_type为event时使用）; `execution_config` (WorkflowExecutionConfig-Input|null): 工作流执行配置; `execution_state` (WorkflowExecutionState-Input|null): 工作流结构化执行状态; `flows` (array<ActionFlow-Input>|null): 任务流; `id` (integer|null): 工作流ID; `last_time` (string|null): 最后执行时间; `name` (string|null): 工作流名称; `result` (string|null): 任务执行结果; `run_count` (integer|null; default `0`): 已执行次数; `state` (string|null): 状态; `timer` (string|null): 定时器; `trigger_type` (string|null; default `timer`): 触发类型：timer-定时触发 event-事件触发 manual-手动触发
 
 ### `workflow.delete`
 `DELETE /api/v1/workflow/{workflow_id}`; policy effect: `destructive_write`.
@@ -48,7 +48,7 @@ Identity scope: `admin`; required role: `system_admin`.
 
 ### `workflow.get`
 `GET /api/v1/workflow/{workflow_id}`; policy effect: `safe_read`.
-Purpose: 读取一个已配置工作流的完整定义。
+Purpose: 读取一个已配置工作流的完整定义及 definition_revision；更新前必须使用最新版本。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: `workflow_id*` (integer): workflow.list 返回的持久化工作流标识。
 - `query`: none
@@ -131,11 +131,11 @@ Identity scope: `admin`; required role: `system_admin`.
 
 ### `workflow.update`
 `PUT /api/v1/workflow/{workflow_id}`; policy effect: `reversible_write`.
-Purpose: 替换一个已配置工作流的定义。
+Purpose: 使用 expected_definition_revision 条件替换工作流定义；版本冲突返回 409，不得盲目覆盖。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: `workflow_id*` (integer): workflow.list 返回的持久化工作流标识。
 - `query`: none
-- `body`: `actions` (array<Action-Input>|null): 任务列表; `add_time` (string|null): 创建时间; `current_action` (string|null): 已执行动作; `description` (string|null): 工作流描述; `event_conditions` (object|null): 事件条件（JSON格式，用于过滤事件）; `event_type` (string|null): 事件类型（当trigger_type为event时使用）; `execution_config` (WorkflowExecutionConfig|null): 工作流执行配置; `execution_state` (WorkflowExecutionState-Input|null): 工作流结构化执行状态; `flows` (array<ActionFlow-Input>|null): 任务流; `id` (integer|null): 工作流ID; `last_time` (string|null): 最后执行时间; `name` (string|null): 工作流名称; `result` (string|null): 任务执行结果; `run_count` (integer|null; default `0`): 已执行次数; `state` (string|null): 状态; `timer` (string|null): 定时器; `trigger_type` (string|null; default `timer`): 触发类型：timer-定时触发 event-事件触发 manual-手动触发
+- `body`: `actions` (array<Action-Input>|null): 动作节点定义；省略时保留当前节点; `description` (string|null): 工作流描述；省略时保留当前描述; `event_conditions` (object|null): 事件条件；省略时保留当前条件; `event_type` (string|null): 事件触发类型；省略时保留当前值; `execution_config` (WorkflowExecutionConfig-Input|null): 执行配置；省略时保留当前配置; `expected_definition_revision*` (integer; minimum `0.0`): 提交者读取到的可编辑定义版本；PUT 必须提供且与服务端当前版本一致; `flows` (array<ActionFlow-Input>|null): 动作连线定义；省略时保留当前连线; `name` (string|null): 工作流名称；省略时保留当前名称; `timer` (string|null): 定时触发表达式；省略时保留当前值; `trigger_type` (string|null): 触发类型；省略时保留当前类型
 
 ## Body Models
 
@@ -217,7 +217,7 @@ This category document is self-contained: the shared models below are included s
 - `path` (string|null; default `/`): 文件路径
 - `pickcode` (string|null): 115 文件下载提取码
 - `size` (integer|null): 文件大小，单位为字节；目录或来源未提供时可为 None
-- `storage` (string|null; default `local`): 存储类型，默认 local 表示本地存储
+- `storage` (string|null; default `local`): 存储实例 ID 或旧类型别名，默认 local 表示本地存储
 - `thumbnail` (string|null): 缩略图
 - `type` (string|null): 条目类型，dir 表示目录，file 表示文件
 - `url` (string|null): 访问地址
@@ -287,8 +287,8 @@ This runtime model has no directly writable fields.
 - `source_state*` (string(present,absent)): 核验时源文件存在或确认不存在
 - `verification*` (string(matching_sizes,native_hardlink,destination_only)): 两端大小匹配、本地硬链接或仅目标存在；均不代表内容校验和
 
-### `WorkflowExecutionConfig`
-工作流并发、汇合、分支和失败策略。
+### `WorkflowExecutionConfig-Input`
+工作流并发、汇合、分支和失败策略，保留未知 JSON 扩展字段。
 - `max_workers` (integer|null): 最大并发动作数
 
 ### `WorkflowExecutionState-Input`

@@ -35,6 +35,13 @@ class Workflow(Base):
     event_conditions: Mapped[Optional[Any]] = mapped_column(JSON, default=dict)
     # 状态：W-等待 R-运行中 P-暂停 S-成功 F-失败
     state: Mapped[str] = mapped_column(String, nullable=False, index=True, default='W')
+    # 可编辑定义的条件写版本；运行状态更新不递增此版本。
+    definition_revision: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
     # 已执行动作（,分隔）
     current_action: Mapped[Optional[str]] = mapped_column(String)
     # 任务执行结果

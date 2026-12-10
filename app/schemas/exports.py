@@ -653,6 +653,7 @@ SCHEMA_EXPORTS = {
     'WorkflowNodeState': ('app.schemas.workflow', 'WorkflowNodeState'),
     'WorkflowRuntimeState': ('app.schemas.workflow', 'WorkflowRuntimeState'),
     'WorkflowShare': ('app.schemas.workflow', 'WorkflowShare'),
+    'WorkflowUpdate': ('app.schemas.workflow', 'WorkflowUpdate'),
     'compute_subscribe_completed_episode': ('app.schemas.subscribe', 'compute_subscribe_completed_episode'),
     'compute_subscribe_completed_tracks': ('app.schemas.subscribe', 'compute_subscribe_completed_tracks'),
     'dataclass': ('app.schemas.system', 'dataclass'),

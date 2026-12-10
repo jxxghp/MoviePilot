@@ -223,14 +223,36 @@ def test_update_refreshes_timer_and_event_after_commit():
     workflow = _workflow()
     command, dependencies = _command(workflow)
 
-    result = command.update({"id": 7, "name": "updated"})
+    result = command.update({"id": 7, "name": "updated", "expected_definition_revision": 0})
 
     assert result.success is True
-    dependencies["repository"].stage_update.assert_called_once()
+    dependencies["repository"].stage_update_if_revision.assert_called_once_with(
+        7,
+        {"id": 7, "name": "updated"},
+        0,
+    )
     dependencies["unit_of_work"].commit.assert_called_once_with()
     dependencies["remove_timer"].assert_called_once_with(workflow)
     dependencies["add_timer"].assert_called_once_with(workflow)
     dependencies["refresh_event"].assert_called_once_with(workflow)
+
+
+def test_update_rejects_stale_definition_revision_without_side_effects():
+    """
+    条件写版本过期时返回可识别冲突，不提交或刷新运行时副作用。
+    """
+    workflow = _workflow()
+    command, dependencies = _command(workflow)
+    dependencies["repository"].stage_update_if_revision.return_value = None
+
+    result = command.update({"id": 7, "name": "updated", "expected_definition_revision": 2})
+
+    assert result.success is False
+    assert result.conflict is True
+    assert "重新读取" in result.message
+    dependencies["unit_of_work"].rollback.assert_called_once_with()
+    dependencies["unit_of_work"].commit.assert_not_called()
+    dependencies["refresh_event"].assert_not_called()
 
 
 def _definition_command(*, existing=None, commit_error=None, report_fork=None):

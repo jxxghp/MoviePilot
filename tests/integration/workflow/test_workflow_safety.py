@@ -435,6 +435,7 @@ def test_invalid_graph_is_rejected_before_definition_write(actions, flows, error
     """
     repository = SimpleNamespace(async_get_by_name=AsyncMock(return_value=None),
                                  stage_create=AsyncMock(), stage_update=Mock(),
+                                 stage_update_if_revision=Mock(),
                                  get=Mock(return_value=SimpleNamespace(trigger_type="manual", actions=[], flows=[])))
     if operation == "update":
         unit = SimpleNamespace(commit=Mock(), rollback=Mock())
@@ -442,7 +443,12 @@ def test_invalid_graph_is_rejected_before_definition_write(actions, flows, error
             repository=repository, unit_of_work=unit, add_timer=Mock(), remove_timer=Mock(),
             load_event=Mock(), remove_event=Mock(), refresh_event=Mock(), stop_running=Mock(), delete_cache=Mock(),
         )
-        result = command.update({"id": 1, "actions": actions, "flows": flows})
+        result = command.update({
+            "id": 1,
+            "actions": actions,
+            "flows": flows,
+            "expected_definition_revision": 0,
+        })
         repository.stage_update.assert_not_called()
         unit.commit.assert_not_called()
     else:

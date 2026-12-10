@@ -28,6 +28,7 @@ def _command(workflow=None, commit_error=None):
     repository.get = Mock(return_value=workflow)
     repository.stage_state = Mock(return_value=True)
     repository.stage_update = Mock(return_value=workflow)
+    repository.stage_update_if_revision = Mock(return_value=workflow)
     repository.stage_delete = Mock()
     unit_of_work = Mock()
     unit_of_work.commit = Mock(side_effect=commit_error)

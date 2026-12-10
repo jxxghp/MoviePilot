@@ -80,6 +80,7 @@ def _project_workflow(record: object) -> WorkflowSnapshot:
         ),
         add_time=getattr(record, "add_time", None),
         last_time=getattr(record, "last_time", None),
+        definition_revision=getattr(record, "definition_revision", 0),
     )
 
 
