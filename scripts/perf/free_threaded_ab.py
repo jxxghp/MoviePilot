@@ -56,7 +56,7 @@ COMMON_PREFLIGHT_IMPORTS = frozenset({
     "greenlet",
     "lxml",
     "moviepilot-rust",
-    "orjson",
+    "meteorjson",
     "oss2",
     "pillow",
     "pillow-avif-plugin",
@@ -391,7 +391,7 @@ def probe(name, module_name):
 moviepilot_rust = probe("moviepilot-rust", "moviepilot_rust")
 probe("site-resource", "app.application.site.sites")
 probe("lxml", "lxml.etree")
-probe("orjson", "orjson")
+probe("meteorjson", "meteorjson")
 probe("zstandard", "zstandard")
 probe("bcrypt", "bcrypt._bcrypt")
 probe("pydantic-core", "pydantic_core._pydantic_core")
@@ -458,7 +458,7 @@ print(json.dumps({
         "bcrypt": version("bcrypt"),
         "brotli": version("brotli"),
         "lxml": version("lxml"),
-        "orjson": version("orjson"),
+        "meteorjson": version("meteorjson"),
         "zstandard": version("zstandard"),
         "crcmod": version("crcmod"),
         "crcmod-plus": version("crcmod-plus"),
@@ -911,9 +911,11 @@ def validate_preflight(variant: str, payload: dict[str, Any]) -> list[str]:
         if line.strip().startswith("The package `")
     ]
     allowed_pip_check_errors = [
-        "The package `oss2` requires `crcmod>=1.7`, but it's not installed"
+        "The package `oss2` requires `crcmod>=1.7`, but it's not installed",
+        "The package `langgraph-sdk` requires `orjson>=3.11.5`, but it's not installed",
+        "The package `langsmith` requires `orjson>=3.9.14`, but it's not installed",
     ]
-    if pip_check_errors and pip_check_errors != allowed_pip_check_errors:
+    if any(error not in allowed_pip_check_errors for error in pip_check_errors):
         errors.append("uv pip check 出现未声明的包元数据不兼容")
     if not pip_check_errors and pip_check.get("returncode") != 0:
         errors.append("uv pip check 未通过且未返回可识别的不兼容项")
@@ -923,7 +925,7 @@ def validate_preflight(variant: str, payload: dict[str, Any]) -> list[str]:
         errors.append(f"核心组件导入失败：{', '.join(failed_imports)}")
     for package, version in {
         "brotli": "1.2.0",
-        "orjson": "3.12.0",
+        "meteorjson": "3.13.0",
     }.items():
         if packages.get(package) != version:
             errors.append(f"{package} 必须为 {version}")
@@ -966,7 +968,7 @@ def validate_preflight(variant: str, payload: dict[str, Any]) -> list[str]:
         required_versions = {
             "bcrypt": "5.0.0",
             "lxml": "7.0.0b1",
-            "orjson": "3.12.0",
+            "meteorjson": "3.13.0",
             "crcmod-plus": "2.3.1",
             "psycopg": "3.3.4",
         }
