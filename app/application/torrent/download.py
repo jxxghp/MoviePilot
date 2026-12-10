@@ -1063,7 +1063,8 @@ class TorrentHelper:
         判断缺少年份的别名命中能否按目标作品处理。
 
         当目标缺少整剧首播年时，即使按名字查到不同编号，也需要候选的日期符合资源年份，
-        才能把它当作另一部作品。目标有年份时，保留无年份资源原有的比较规则。
+        才能把它当作另一部作品。目标有年份且资源未标年份时，跨来源的首播年差异
+        只有在双方存在可比较的媒体编号时才作为反证。
         TMDB 的电影与电视剧数字 ID 不可跨类型比较。
 
         :param target_mediainfo: 搜索或订阅指定的目标
@@ -1091,7 +1092,6 @@ class TorrentHelper:
             }
             if candidate_year in target_years or (torrent_year and torrent_year in target_years):
                 return True, "年份与订阅的作品一致"
-
         for field in ("tmdb_id", "imdb_id", "tvdb_id", "douban_id", "bangumi_id"):
             if field == "tmdb_id" and not same_type:
                 continue
@@ -1099,6 +1099,17 @@ class TorrentHelper:
             candidate_id = getattr(candidate_mediainfo, field)
             if target_id and candidate_id and str(target_id) == str(candidate_id):
                 return True, "与订阅的作品有相同的媒体编号"
+
+        comparable_ids = any(
+            getattr(target_mediainfo, field) and getattr(candidate_mediainfo, field)
+            for field in ("tmdb_id", "imdb_id", "tvdb_id", "douban_id", "bangumi_id")
+            if field != "tmdb_id" or same_type
+        )
+        if target_mediainfo.year and not torrent_year and not comparable_ids and (
+                all(target_identity) and all(candidate_identity) and
+                target_identity[0] != candidate_identity[0]
+        ):
+            return True, "资源未标年份且缺少可比较的媒体编号，跨来源首播年份不能证明资源属于另一作品"
 
         if not target_mediainfo.year:
             if TorrentHelper._matches_torrent_year(target_mediainfo, torrent_meta):
