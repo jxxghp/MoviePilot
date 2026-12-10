@@ -1470,14 +1470,13 @@ class MessageChain(ChainBase):
 
         def _dispatch_agent_choice(callback_data: str, context: InteractionContext) -> InteractionDispatch:
             """
-            将已解析的选择回调交给当前 Agent，并返回是否处理的结果。
+            消费已匹配的选择回调，仅在 Agent 成功接续时延迟结束处理状态。
             """
-            handled = self._handle_agent_choice_callback(
+            defer_processing_finish = self._handle_agent_choice_callback(
                 callback_data=callback_data,
                 context=context,
             )
-            # Agent 选择回调会接续会话，需要延迟结束处理中状态
-            return InteractionDispatch(handled=handled, defer_processing_finish=handled)
+            return InteractionDispatch(handled=True, defer_processing_finish=defer_processing_finish)
 
         def _dispatch_plugin_callback(callback_data: str, context: InteractionContext) -> InteractionDispatch:
             """
@@ -1600,6 +1599,8 @@ class MessageChain(ChainBase):
     ) -> bool:
         """
         将 Agent 按钮选择回传为同一会话中的下一条用户消息。
+
+        :return: 是否成功接续 Agent 会话；失效、撤权或服务不可用时不延迟结束处理状态
         """
         callback = parse_agent_choice_callback(callback_data)
         if not callback:
