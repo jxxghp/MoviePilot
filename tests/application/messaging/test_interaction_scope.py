@@ -114,9 +114,11 @@ def test_revoked_agent_choice_does_not_consume_request(monkeypatch):
     monkeypatch.setattr(chain, "_handle_ai_message", Mock())
     context = InteractionContext(channel, "bot", "42", None, original_chat_id="room")
     try:
-        assert not chain._handle_agent_choice_callback(
+        assert not chain._handle_callback(
             callback_data=f"agent_choice:{request.request_id}:1", context=context,
         )
+        chain.post_message.assert_called_once()
+        assert chain.post_message.call_args.args[0].title == "当前渠道权限已变化，请重新发起操作"
         chain._handle_ai_message.assert_not_called()
         active.resolve.assert_called_once_with(channel.value, "bot", "42")
         assert agent_interaction_manager.get_request(request.request_id, "42") is request

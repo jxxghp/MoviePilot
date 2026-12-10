@@ -51,7 +51,8 @@ dependencies = [
     "moviepilot-rust~=0.3.17",
     "mutagen~=1.47.0",
     "openai~=2.41.1",
-    "orjson==3.12.0",
+    # 安全修复分支提供原生 JSON 实现及兼容导入，保留现有 SDK 和插件的 orjson 调用。
+    "meteorjson[orjson]==3.13.0",
     "oss2~=2.19.1",
     "packaging~=26.3",
     "parse~=1.22.1",
@@ -162,6 +163,9 @@ conflicts = [
     ],
 ]
 exclude-dependencies = [
+    # 两个 SDK 沿用兼容导入，由 meteorjson-orjson 提供实现，排除其上游漏洞发行包。
+    { package = { name = "langgraph-sdk" }, dependencies = ["orjson"] },
+    { package = { name = "langsmith" }, dependencies = ["orjson"] },
     { package = { name = "docker" }, dependencies = ["pywin32"] },
     { package = { name = "oss2" }, dependencies = ["crcmod"] },
 ]
@@ -181,7 +185,7 @@ required-environments = [
 ]
 
 [tool.uv.extra-build-variables]
-orjson = { ORJSON_BUILD_FREETHREADED = "1" }
+meteorjson = { METEORJSON_BUILD_FREETHREADED = "1" }
 
 [tool.uv.sources]
 # 1.2.1 发布分支尚无无 GIL 声明；源码分支保留 1.2.0 版本号，固定到官方解码器安全修复提交。
