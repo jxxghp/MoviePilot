@@ -125,8 +125,9 @@ def test_subscription_search_drops_bang_dream_candidates(target, monkeypatch, ye
     media_chain.recognize_by_meta.assert_not_called()
 
 
-def test_undated_alias_survives_unrelated_cached_recognition(monkeypatch):
-    """无年份续集资源不能只因另一来源缓存命中旧剧而被排除。"""
+@pytest.mark.parametrize("cache_hit", [True, False])
+def test_undated_alias_survives_unrelated_cached_recognition(monkeypatch, cache_hit):
+    """跨来源缓存命中旧剧或未命中时，无年份续集资源均保留。"""
     sequel = MediaInfo(media_source=MediaSource.Douban, media_id="34607563",
                        title="第二个信号", names=["Signal"], type=MediaType.TV,
                        year="2026", season_years={1: "2026"}, seasons={1: [1]})
@@ -135,7 +136,7 @@ def test_undated_alias_survives_unrelated_cached_recognition(monkeypatch):
                          year="2016", season_years={1: "2016"}, seasons={1: [1]})
     torrent = TorrentInfo(title="Signal S01 1080p WEB-DL", category=MediaType.TV.value)
     media_chain = Mock()
-    media_chain.recognize_by_meta.return_value = original
+    media_chain.recognize_by_meta.return_value = original if cache_hit else None
     monkeypatch.setattr(search_module, "MediaChain", Mock(return_value=media_chain))
 
     assert search_module._match_source(torrent, MetaInfo(torrent.title), sequel, {}) == "title"
