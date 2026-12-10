@@ -294,7 +294,7 @@ async def upload_web_agent_file(
         ) from err
     target_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
     try:
-        size = await web_agent_application.save_web_agent_upload(file, target_path)
+        upload_result = await web_agent_application.save_web_agent_upload(file, target_path)
     except web_agent_application.WebAgentUploadTooLargeError as err:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
@@ -316,7 +316,8 @@ async def upload_web_agent_file(
             "ref": attachment["url"],
             "local_path": str(target_path),
             "status": "ready",
-            "size": size,
+            "size": upload_result.size,
+            "sha256": upload_result.sha256,
         }
     )
     return _SchemaResponse(success=True, data=attachment)

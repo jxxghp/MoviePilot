@@ -126,6 +126,7 @@ class AgentChatAttachment(BaseModel):
     name: Optional[str] = Field(None, description="附件名称")
     mime_type: Optional[str] = Field(None, description="MIME 类型")
     size: Optional[int] = Field(None, description="附件大小，单位为字节")
+    sha256: Optional[str] = Field(None, description="附件完整内容的 SHA-256 摘要")
     local_path: Optional[str] = Field(None, description="服务端本地路径")
 
 

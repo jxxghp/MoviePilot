@@ -2669,6 +2669,7 @@ class MoviePilotAgent:
                     "name": file.get("name") or f"attachment-{index}",
                     "mime_type": mime_type,
                     "size": file.get("size"),
+                    "sha256": file.get("sha256"),
                     "local_path": file.get("local_path"),
                 }
             )

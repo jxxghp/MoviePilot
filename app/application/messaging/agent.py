@@ -183,6 +183,19 @@ class WebAgentUploadTooLargeError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class WebAgentUploadResult:
+    """
+    WebAgent 上传完成后的不可变字节摘要。
+
+    :param size: 实际写入的字节数
+    :param sha256: 实际写入内容的 SHA-256 摘要
+    """
+
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
 class WebAgentStreamCommand:
     """
     WebAgent 流式对话用例所需的传输无关输入。
@@ -656,15 +669,16 @@ async def get_web_agent_upload_dir(
     return upload_dir
 
 
-async def save_web_agent_upload(upload_file: WebAgentUpload, target_path: Path) -> int:
+async def save_web_agent_upload(upload_file: WebAgentUpload, target_path: Path) -> WebAgentUploadResult:
     """
     分块保存 Web Agent 上传文件，并限制单文件体积。
 
     :param upload_file: FastAPI 上传文件对象
     :param target_path: 目标落盘路径
-    :return: 已写入的字节数
+    :return: 已写入的字节数与内容摘要
     """
     size = 0
+    digest = hashlib.sha256()
     try:
         async with aiofiles.open(target_path, "wb") as output:
             while True:
@@ -675,12 +689,13 @@ async def save_web_agent_upload(upload_file: WebAgentUpload, target_path: Path) 
                 if size > WEB_AGENT_UPLOAD_MAX_BYTES:
                     raise WebAgentUploadTooLargeError("附件超过 32MB，无法发送给智能助手")
                 await output.write(chunk)
+                digest.update(chunk)
     except Exception:
         await run_in_threadpool(target_path.unlink, missing_ok=True)
         raise
     finally:
         await upload_file.close()
-    return size
+    return WebAgentUploadResult(size=size, sha256=digest.hexdigest())
 
 
 def cleanup_web_agent_file_registry() -> None:
@@ -776,6 +791,7 @@ def build_web_agent_input_attachments(
                 "name": file.get("name") or f"attachment-{index}",
                 "mime_type": mime_type,
                 "size": file.get("size"),
+                "sha256": file.get("sha256"),
                 "local_path": file.get("local_path"),
             }
         )

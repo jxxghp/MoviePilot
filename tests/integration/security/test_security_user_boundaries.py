@@ -248,6 +248,89 @@ def test_upload_denies_foreign_session_without_saving_file(monkeypatch):
     save.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_web_agent_upload_returns_complete_size_and_sha256(tmp_path, monkeypatch):
+    """
+    上传边界以内的分块内容必须完整落盘，并返回与文件一致的摘要。
+    """
+    monkeypatch.setattr(web_agent, "WEB_AGENT_UPLOAD_MAX_BYTES", 6)
+    source = SimpleNamespace(
+        read=AsyncMock(side_effect=[b"abc", b"def", b""]),
+        close=AsyncMock(),
+    )
+    target = tmp_path / "attachment.bin"
+
+    result = await web_agent.save_web_agent_upload(source, target)
+
+    assert result.size == 6
+    assert result.sha256 == "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721"
+    assert target.read_bytes() == b"abcdef"
+    source.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_web_agent_upload_rejects_oversize_without_partial_file(tmp_path, monkeypatch):
+    """
+    超过统一容量上限时必须拒绝并删除已写入的部分文件，不能静默截断。
+    """
+    monkeypatch.setattr(web_agent, "WEB_AGENT_UPLOAD_MAX_BYTES", 6)
+    source = SimpleNamespace(
+        read=AsyncMock(side_effect=[b"abc", b"def", b"g"]),
+        close=AsyncMock(),
+    )
+    target = tmp_path / "oversize.bin"
+
+    with pytest.raises(web_agent.WebAgentUploadTooLargeError):
+        await web_agent.save_web_agent_upload(source, target)
+
+    assert not target.exists()
+    source.close.assert_awaited_once()
+
+
+def test_web_agent_upload_response_includes_complete_sha256(tmp_path, monkeypatch):
+    """
+    HTTP 上传响应必须把服务端完整字节摘要传给客户端，供三端闭环校验。
+    """
+    principal = SimpleNamespace(id=2, name="owner", is_superuser=False)
+    service = SimpleNamespace(get=AsyncMock(return_value=None))
+    target = tmp_path / "upload.bin"
+
+    async def save(_upload, _target):
+        target.write_bytes(b"abcdef")
+        return web_agent.WebAgentUploadResult(
+            size=6,
+            sha256="bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721",
+        )
+
+    def register(*_args, **_kwargs):
+        return {
+            "kind": "file",
+            "url": "message/agent/file/test",
+            "download_url": "message/agent/file/test",
+            "name": "upload.bin",
+            "mime_type": "application/octet-stream",
+            "size": 6,
+        }
+
+    monkeypatch.setattr(web_agent, "get_web_agent_upload_dir", AsyncMock(return_value=tmp_path))
+    monkeypatch.setattr(web_agent, "save_web_agent_upload", save)
+    monkeypatch.setattr(web_agent, "register_web_agent_file", register)
+    app = FastAPI()
+    app.include_router(agent_endpoint.router, prefix="/agent")
+    app.dependency_overrides[get_current_active_user] = lambda: principal
+    app.dependency_overrides[get_agent_chat_service] = lambda: service
+    with TestClient(app) as client:
+        response = client.post(
+            "/agent/upload",
+            data={"session_id": "web-agent:owner"},
+            files={"file": ("upload.bin", b"abcdef", "application/octet-stream")},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["size"] == 6
+    assert response.json()["data"]["sha256"] == "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721"
+
+
 def test_web_agent_file_download_is_scoped_to_owner(tmp_path):
     """
     Web Agent 临时附件只能由登记它的用户下载，旧无归属记录同样不可访问。

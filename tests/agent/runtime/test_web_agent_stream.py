@@ -570,6 +570,7 @@ def test_build_web_agent_input_attachments_marks_kinds():
                 "name": "report.txt",
                 "mime_type": "text/plain",
                 "size": 5,
+                "sha256": "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721",
             }
         ],
         audio_refs=["message/agent/file/audio-1"],
@@ -577,6 +578,7 @@ def test_build_web_agent_input_attachments_marks_kinds():
 
     assert [item["kind"] for item in attachments] == ["image", "file", "audio"]
     assert attachments[1]["name"] == "report.txt"
+    assert attachments[1]["sha256"].startswith("bef57ec7f53a6d40")
 
 
 def test_build_web_agent_command_items_returns_slash_commands():
