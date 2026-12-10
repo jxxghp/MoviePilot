@@ -271,6 +271,8 @@ class TmdbCache(metaclass=WeakSingleton):
         从 TMDB 结果更新识别缓存，区分未命中和网络失败。
 
         拒绝把电影结果写入已判定为电视剧的键；电影元数据回退识别为电视剧时允许缓存。
+        名称识别的结果年份与元数据年份不符时拒绝写入：硬年份查不到、只能回退到年份
+        不符的备选时，结果照常返回，但不能让这一次误判在整个有效期内反复命中。
 
         :param meta: 用于生成缓存键和检查媒体类型的元数据
         :param info: TMDB 识别结果；空字典记录短期未命中，None 表示失败且不缓存
@@ -288,6 +290,13 @@ class TmdbCache(metaclass=WeakSingleton):
                 if info.get("media_type") == MediaType.MOVIE else info.get('first_air_date')
             if cache_year:
                 cache_year = cache_year[:4]
+            media_id = meta.media_id if meta.media_source == MediaSource.TMDB else None
+            meta_year = str(meta.year)[:4] if meta.year else None
+            if not media_id and meta_year and cache_year and meta_year != cache_year:
+                # 名称识别按名称建键，年份不符的映射会污染该名称在该年份下的整季识别
+                logger.warn(f"识别结果年份与元数据不符，不写入识别缓存：{key} -> "
+                            f"{cache_title}({cache_year})")
+                return
 
             with lock:
                 cache_data = {
