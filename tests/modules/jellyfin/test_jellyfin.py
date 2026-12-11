@@ -19,11 +19,12 @@ class _FakeResponse:
     保存预设接口响应并提供 JSON 读取能力。
     """
 
-    def __init__(self, payload: dict):
+    def __init__(self, payload: dict, status_code: int = 200):
         """
         保存模拟接口的响应内容与状态，避免实际网络请求。
         """
         self._payload = payload
+        self.status_code = status_code
 
     def json(self):
         """
@@ -272,20 +273,20 @@ def test_get_librarys_other_unknown_types_keep_library_route() -> None:
 
 @pytest.mark.parametrize("play_host", [None, "https://play.example/jellyfin/"])
 @pytest.mark.parametrize(
-    "collection_type,query_suffix",
+    "collection_type,query_suffix,library_type",
     [
-        ("boxsets", "&collectionType=boxsets"),
-        ("books", "&collectionType=books"),
-        ("homevideos", ""),
-        ("playlists", "&collectionType=playlists"),
-        ("livetv", ""),
+        ("boxsets", "&collectionType=boxsets", "合集"),
+        ("books", "&collectionType=books", MediaType.UNKNOWN.value),
+        ("homevideos", "", MediaType.UNKNOWN.value),
+        ("playlists", "&collectionType=playlists", MediaType.UNKNOWN.value),
+        ("livetv", "", MediaType.UNKNOWN.value),
     ],
 )
 def test_get_librarys_uses_dedicated_routes(
-    play_host: Optional[str], collection_type: str, query_suffix: str,
+    play_host: Optional[str], collection_type: str, query_suffix: str, library_type: str,
 ) -> None:
     """
-    特殊类型库使用对应前端路由，并优先使用外网播放地址。
+    特殊类型库保留各自分类和专属前端路由，并优先使用外网播放地址。
     """
     client = _build_client()
     client._playhost = play_host
@@ -298,7 +299,49 @@ def test_get_librarys_uses_dedicated_routes(
     assert libraries[0].link == (
         f"{host}web/index.html#!/{collection_type}?topParentId=library-id{query_suffix}"
     )
-    assert libraries[0].type == MediaType.UNKNOWN.value
+    assert libraries[0].type == library_type
+
+
+@pytest.mark.parametrize("item_count", [29, 0, None])
+def test_get_librarys_counts_boxsets_without_expanding_members(item_count: Optional[int]) -> None:
+    """
+    合集库按 BoxSet 查询总数，保留空库和无法取得数量的区别。
+
+    :param item_count: 服务端返回的合集数量；None 表示没有可用统计
+    """
+    client = _build_client()
+    client._host = "http://jellyfin.local:8096/"
+    with patch.object(jellyfin_module, "RequestUtils") as request_utils_cls:
+        request_utils_cls.return_value.get_res.side_effect = [
+            _FakeResponse({"Items": [{"Id": "boxsets-id", "Name": "合集", "CollectionType": "boxsets"}]}),
+            _FakeResponse({"TotalRecordCount": item_count}),
+        ]
+
+        libraries = client.get_librarys(
+            hidden=True,
+            query=MediaServerQueryOptions(fields=frozenset({MediaServerField.COUNTS, MediaServerField.LINK})),
+        )
+
+    assert libraries is not None
+    assert len(libraries) == 1
+    assert libraries[0].type == "合集"
+    assert libraries[0].item_count == item_count
+    assert libraries[0].link == (
+        "http://jellyfin.local:8096/web/index.html#!/boxsets?topParentId=boxsets-id&collectionType=boxsets"
+    )
+    views_request, count_request = request_utils_cls.return_value.get_res.call_args_list
+    assert views_request.args[0] == "http://jellyfin.local:8096/Users/fallback-user/Views"
+    assert count_request.args == (
+        "http://jellyfin.local:8096/Users/fallback-user/Items",
+        {
+            "ParentId": "boxsets-id",
+            "Recursive": "true",
+            "CollapseBoxSetItems": "false",
+            "IncludeItemTypes": "BoxSet",
+            "Limit": 0,
+            "api_key": "api-key",
+        },
+    )
 
 
 def test_get_latest_queries_movies_and_series_by_date_created() -> None:
