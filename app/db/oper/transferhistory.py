@@ -19,7 +19,9 @@ from app.db.oper.query import (
     descending,
     enum_values,
     execute_page,
+    execute_template_page,
     literal_contains,
+    media_group_keys,
     media_identity_conditions,
     music_type_condition,
     required_media_identity_conditions,
@@ -36,6 +38,36 @@ class TransferHistoryOper(DbOper):
     """
     转移历史管理
     """
+
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[TransferHistory], int]:
+        """
+        只读通知上下文选择器按媒体身份合并记录，再统计和分页。
+
+        :param page: 从一开始的页码
+        :param count: 当前页记录上限
+        :param media_type: 电影、电视剧或音乐；为空时不限类型
+        :param keyword: 标题的字面包含关键词
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 每个媒体身份最新的记录和去重后的总数
+        """
+        conditions = [TransferHistory.type == media_type] if media_type else []
+        if keyword:
+            conditions.append(literal_contains(TransferHistory.title, keyword))
+        conditions.append(TransferHistory.status.is_(True))
+        order = [func.coalesce(TransferHistory.date, "").desc(), TransferHistory.id.desc()]
+        groups = media_group_keys(
+            record_id=TransferHistory.id, media_type=TransferHistory.type, media_source=TransferHistory.media_source,
+            media_id=TransferHistory.media_id, title=TransferHistory.title, year=TransferHistory.year,
+            season=TransferHistory.seasons, music_type=TransferHistory.music_type,
+        )
+        return cast(tuple[list[TransferHistory], int], await self._execute_async_query(
+            lambda session: execute_template_page(
+                session, TransferHistory, groups, order, conditions, page, count, latest_only=latest_only,
+            )
+        ))
 
     def stage_insert_if_source_absent(self, values: dict[str, Any]) -> tuple[TransferHistory, bool]:
         """

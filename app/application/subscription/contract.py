@@ -639,6 +639,22 @@ class SubscriptionQueryPort(Protocol):
     Chain、Workflow、Agent 和 Application 共用的订阅查询端口。
     """
 
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[SubscriptionSnapshot], int]:
+        """
+        管理员通知选择器在数据库分页前按媒体身份合并，只返回每组最新记录。
+
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 电影、电视剧或音乐；省略表示全部
+        :param keyword: 标题的字面包含检索
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 当前页的会话外快照和去重后的精确总数
+        """
+        ...
+
     def exists(self, identity: SubscriptionIdentity) -> bool:
         """
         同步判断完整媒体身份是否已有订阅。
@@ -782,6 +798,22 @@ class SubscriptionHistoryQueryPort(Protocol):
     """
     订阅历史公开查询端口。
     """
+
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[SubscriptionHistorySnapshot], int]:
+        """
+        管理员通知选择器在数据库分页前按媒体身份合并，只返回每组最新记录。
+
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 电影、电视剧或音乐；省略表示全部
+        :param keyword: 标题的字面包含检索
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 当前页的会话外快照和去重后的精确总数
+        """
+        ...
 
     async def async_get(self, history_id: int) -> Optional[SubscriptionHistorySnapshot]:
         """

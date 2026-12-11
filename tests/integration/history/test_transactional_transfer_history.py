@@ -250,6 +250,9 @@ def test_transactional_repository_async_queries_and_delete(db) -> None:
         by_id = await repository.async_get(created.id)
         assert by_id == created
         by_title = await repository.async_list_by_title("Typed", count=10)
+        selected = await repository.async_template_page(media_type=MediaType.TV.value, keyword="Typed", latest_only=True)
+        assert selected == ([created], 1)
+        assert await repository.async_template_page(media_type=MediaType.MOVIE.value, keyword="Typed") == ([], 0)
         by_page = await repository.async_list_by_page(count=10)
         total = await repository.async_count()
         matching = await repository.async_count_by_title("Typed")
