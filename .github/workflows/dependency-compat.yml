@@ -47,6 +47,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Free-threaded runtimes are published as Linux images; meteorjson has no Windows free-threaded wheel.
           - name: Linux x64
             runner: ubuntu-24.04
             python-version: '3.14'
@@ -80,13 +81,6 @@ jobs:
             python-version: '3.14'
             runtime-group: runtime-standard
             expected-profile: standard
-            expected-system: Windows
-            expected-machine: AMD64
-          - name: Windows x64 free-threaded
-            runner: windows-2025
-            python-version: '3.14t'
-            runtime-group: runtime-free-threaded
-            expected-profile: free-threaded
             expected-system: Windows
             expected-machine: AMD64
 
