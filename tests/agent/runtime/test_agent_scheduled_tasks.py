@@ -25,9 +25,9 @@ from app.agent.manager import AgentManager
 from app.agent.middleware.selection import ToolSelectorMiddleware
 from app.agent.orchestrator import MoviePilotAgent
 from app.agent.session import _MessageTask
+from app.agent.tasks import AgentTaskOwner
 from app.agent.tools.factory import MoviePilotToolFactory
 from app.agent.tools.impl.agent_task import AgentTaskInput, AgentTaskTool
-from app.agent.tasks import AgentTaskOwner
 from app.agent.tools.impl.send_message import SendMessageTool
 from app.agent.tools.tags import ToolTag
 from app.chain.agent import AgentChain
