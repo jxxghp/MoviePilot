@@ -21,6 +21,7 @@ from app.schemas.agent import AgentMcpServerConfig
 from app.schemas.category import ClassificationPolicyState
 from app.schemas.channel import ChannelSettings
 from app.schemas.common import JsonData
+from app.schemas.notification import NotificationTemplate
 from app.schemas.plugin import PluginFoldersData
 from app.schemas.rule import CustomRule, FilterRuleGroup
 from app.schemas.site import SiteAuth
@@ -501,7 +502,7 @@ SYSTEMCONFIG_CONTRACTS: dict[SystemConfigKey, _SystemConfigContract] = {
         sensitive=True,
     ),
     SystemConfigKey.NotificationTemplates: _contract(
-        "notifications", Optional[dict[str, str]], operations=_OBJECT_OPERATIONS
+        "notifications", dict[str, NotificationTemplate], operations=_OBJECT_OPERATIONS
     ),
     SystemConfigKey.NotificationClearBefore: _internal_contract(
         "notifications", Optional[NotificationClearState]

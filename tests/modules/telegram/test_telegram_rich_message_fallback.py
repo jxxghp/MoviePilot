@@ -15,6 +15,7 @@ from app.modules.telegram.telegram import (
     Telegram,
     _is_non_retryable_api_error,
 )
+from app.schemas.message import Message
 
 
 def _make_client() -> Telegram:
@@ -27,6 +28,166 @@ def _make_client() -> Telegram:
         client = Telegram(TELEGRAM_TOKEN="token", TELEGRAM_CHAT_ID="chat")
     client._bot = MagicMock()
     return client
+
+
+def test_immediate_rich_retries_only_the_unsubmitted_chunk(monkeypatch) -> None:
+    """
+    第一段已确认、第二段连接失败时，只对未提交的第二段执行有限退避。
+    """
+    client = _make_client()
+    chunks = [{"html": "一"}, {"html": "二"}]
+    monkeypatch.setattr(client, "_build_rich_message_chunks", lambda *_: chunks)
+    waits = []
+    monkeypatch.setattr("app.modules.telegram.telegram.time.sleep", waits.append)
+    client._api.send_rich_message.side_effect = [
+        {"message_id": 1}, TelegramNetworkError("sendRichMessage", "连接失败", submitted=False), {"message_id": 2},
+    ]
+    assert client.send_msg(None, text="正文", rich_message="一二")["success"]
+    assert waits == [3]
+    assert [call.kwargs["rich_message"] for call in client._api.send_rich_message.call_args_list] == [
+        chunks[0], chunks[1], chunks[1],
+    ]
+    client._api.send_message.assert_not_called()
+
+
+@pytest.mark.parametrize("long_html,outcome", [
+    (False, "success"), (True, "success"),
+    (False, "rejected"), (True, "rejected"),
+    (False, "network"), (True, "network"),
+    (False, "server"), (True, "server"),
+    (True, "partial"),
+])
+def test_html_delivery_uses_text_plan_without_consuming_system_image(long_html, outcome):
+    """
+    HTML 单段、多段及失败均不读取系统封面；长文拒绝后的全文回退超限失败，部分成功不重发。
+    """
+    client = _make_client()
+    client._api.send_rich_message.return_value = {"message_id": 10}
+
+    def send_plain_message(**payload):
+        """
+        模拟普通 sendMessage 的 4096 字符上限，超限时明确拒绝。
+
+        :param payload: 实际发送载荷，包含完整纯文本正文
+        :return: 未超限消息的成功回执
+        :raises TelegramApiError: 正文超过普通消息上限
+        """
+        if len(payload["text"]) > 4096:
+            raise TelegramApiError("sendMessage", "Bad Request: message is too long", 400)
+        return {"message_id": 11}
+
+    client._api.send_message.side_effect = send_plain_message
+    if outcome == "partial":
+        client._api.send_rich_message.side_effect = [
+            {"message_id": 10}, TelegramApiError("sendRichMessage", "rejected", 400),
+        ]
+    elif outcome != "success":
+        client._api.send_rich_message.side_effect = {
+            "rejected": TelegramApiError("sendRichMessage", "unsupported", 404),
+            "network": TelegramNetworkError("sendRichMessage", "timeout"),
+            "server": TelegramApiError("sendRichMessage", "server error", 500),
+        }[outcome]
+    body = "界" * 12000 if long_html else "正文"
+    with patch.object(client, "_Telegram__process_image") as process_image:
+        result = client.send_msg(
+            None, image="https://fixture.example/system-cover.jpg",
+            rich_message=f"<p><b>标题</b><br>{body} &amp; 值</p>", rich_message_format="html",
+        )
+    process_image.assert_not_called()
+    fallback = outcome == "rejected"
+    assert result["success"] is (outcome == "success" or (fallback and not long_html))
+    expected_calls = 2 if long_html and outcome in {"success", "partial"} else 1
+    assert client._api.send_rich_message.call_count == expected_calls
+    if fallback:
+        client._api.send_message.assert_called_once()
+        assert client._api.send_message.call_args.kwargs["text"] == f"标题\n{body} & 值"
+        assert client._api.send_message.call_args.kwargs["parse_mode"] == ""
+        assert (len(client._api.send_message.call_args.kwargs["text"]) > 4096) is long_html
+    else:
+        client._api.send_message.assert_not_called()
+    client._api.send_photo.assert_not_called()
+
+
+@pytest.mark.parametrize("long_html,rejected", [(False, False), (True, False), (False, True), (True, True)])
+def test_html_tracked_plan_and_fallback_do_not_send_system_image(long_html, rejected):
+    """
+    持久 HTML 计划不含普通图片；单段拒绝只退回文字，多段拒绝不另发图片或全文。
+    """
+    from app.adapters.external.telegram import telegram_rich_message_fallback_text
+
+    client = _make_client()
+    client._api.send_rich_message.return_value = {"message_id": 10}
+    client._api.send_message.return_value = {"message_id": 11}
+    message = Message(
+        title="普通标题", text="普通正文", image="https://fixture.example/system-cover.jpg",
+        rich_message="<p>" + "界" * (12000 if long_html else 1) + "</p>", rich_message_format="html",
+    )
+    with (
+        patch.object(client, "_Telegram__process_image") as process_image,
+        patch(
+            "app.modules.telegram.telegram.telegram_rich_message_fallback_text",
+            wraps=telegram_rich_message_fallback_text,
+        ) as fallback,
+    ):
+        payloads = client._tracked_payloads(message, "chat", {"message_thread_id": 7}, message.rich_message, "html")
+    process_image.assert_not_called()
+    assert fallback.call_count == int(not long_html)
+    assert (len(payloads) > 1) is long_html
+    assert all(method == "send_rich_message" for method, _payload in payloads)
+    assert all(not ({"photo", "image", "media"} & payload.keys()) for _method, payload in payloads)
+    assert all(payload["chat_id"] == "chat" and payload["message_thread_id"] == 7 for _method, payload in payloads)
+    assert ("fallback_text" in payloads[0][1]) is (not long_html)
+    if rejected:
+        client._api.send_rich_message.side_effect = TelegramApiError("sendRichMessage", "unsupported", 404)
+    if long_html and rejected:
+        with pytest.raises(TelegramApiError):
+            client._submit_tracked_payload(*payloads[0])
+    else:
+        for method, payload in payloads:
+            client._submit_tracked_payload(method, payload)
+    if rejected and not long_html:
+        client._api.send_message.assert_called_once()
+        assert client._api.send_message.call_args.kwargs["text"] == "界"
+        assert client._api.send_message.call_args.kwargs["parse_mode"] == ""
+        assert client._api.send_message.call_args.kwargs["message_thread_id"] == 7
+    else:
+        client._api.send_message.assert_not_called()
+    client._api.send_photo.assert_not_called()
+
+
+def test_html_tracked_rejection_keeps_detail_link_url():
+    """
+    正式 HTML 源文明确被拒后，实际纯文本请求仍包含宿主详情入口。
+    """
+    from app.adapters.external.telegram import telegram_notification_rich_payload
+
+    client = _make_client()
+    client._api.send_rich_message.side_effect = TelegramApiError("sendRichMessage", "unsupported", 404)
+    client._api.send_message.return_value = {"message_id": 11}
+    message = Message(
+        title="标题", text="正文", rich_message="<b>已入库</b>", rich_message_format="html",
+        link="https://example.test/history",
+    )
+    source, rich_format, _fallback = telegram_notification_rich_payload(message)
+    assert source is not None
+    for method, payload in client._tracked_payloads(message, "chat", {}, source, rich_format):
+        client._submit_tracked_payload(method, payload)
+    client._api.send_message.assert_called_once()
+    assert "查看详情 (https://example.test/history)" in client._api.send_message.call_args.kwargs["text"]
+
+
+def test_html_edit_rejection_uses_readable_text_on_same_message():
+    """
+    HTML 编辑明确拒绝后以可读纯文本覆盖同一消息，不创建新消息。
+    """
+    client = _make_client()
+    client._api.edit_message_text.side_effect = [
+        TelegramApiError("editMessageText", "rejected", 400), {"message_id": 5},
+    ]
+    assert client.edit_msg(chat_id="chat", message_id=5, text="正文", rich_message="<b>结果</b>", rich_message_format="html")
+    assert client._api.edit_message_text.call_count == 2
+    assert client._api.edit_message_text.call_args.kwargs["text"] == "结果"
+    client._api.send_message.assert_not_called()
 
 
 class TestNonRetryableApiError:
@@ -94,9 +255,9 @@ class TestSendRichMessageRetry:
         sleep_mock.assert_not_called()
         assert client._api.send_rich_message.call_count == 1
 
-    def test_500_retries(self):
+    def test_500_preserves_unknown_submission(self):
         """
-        5xx 仍按原逻辑重试。
+        服务端错误不能证明未送达，富文本请求不立即重放。
         """
         client = _make_client()
         client._api.send_rich_message.side_effect = TelegramApiError(
@@ -108,7 +269,7 @@ class TestSendRichMessageRetry:
                 chat_id="chat", rich_message="# 结果"
             )
 
-        assert client._api.send_rich_message.call_count == 3
+        assert client._api.send_rich_message.call_count == 1
 
     def test_error_message_keeps_telegram_description(self):
         """
@@ -131,7 +292,7 @@ class TestSendRichMessageRetry:
 
 class TestSendMsgFallsBackToPlainText:
     """
-    Rich Message 发送失败时降级为纯文本，通知不丢失。
+    Rich Message 被明确拒绝时尝试纯文本回退，并报告最终发送结果。
     """
 
     def test_falls_back_when_rich_message_fails(self):
@@ -278,7 +439,7 @@ class TestSendMsgFallsBackToPlainText:
 
         monkeypatch.setattr("app.modules.telegram.telegram.time.sleep", advance)
         chunks = [{"html": "<b>第一块</b>"}, {"html": "<b>第二块</b>"}, {"html": "<b>第三块</b>"}]
-        monkeypatch.setattr(client, "_build_rich_message_chunks", lambda _text: chunks)
+        monkeypatch.setattr(client, "_build_rich_message_chunks", lambda _text, _format: chunks)
         client._api.send_rich_message.side_effect = [
             {"message_id": 1, "chat": {"id": "chat"}},
             TelegramApiError("sendRichMessage", "Too Many Requests", 429, {"retry_after": 5}),

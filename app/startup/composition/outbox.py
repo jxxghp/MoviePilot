@@ -72,6 +72,8 @@ def _dispatch_notification(message: ClaimedOutboxMessage, *, subscription: bool 
     if not isinstance(snapshot, dict):
         raise RuntimeError("通知快照格式无效")
     notification = Message.model_validate(snapshot)
+    # 此边界只恢复已生成的消息快照；升级前缺少标记的通知也不得再次套用模板。
+    notification.content_generated = True
     if subscription and notification.subscription_owner_identity is None:
         notification.subscription_owner_identity = ""
     _deliver_outbox_notification(message, notification)

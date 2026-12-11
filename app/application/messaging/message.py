@@ -36,6 +36,7 @@ from typing import (
 from jinja2 import Template
 
 from app.application.configuration import get_chain_runtime_config_snapshot, get_configured_system_config
+from app.application.messaging.template.render import TemplateRenderError, render_content
 from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
 from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
@@ -48,6 +49,7 @@ from app.runtime.log import logger
 from app.runtime.observability import record_metric
 from app.runtime.stop import runtime_stop_state
 from app.schemas.message import Message
+from app.schemas.notification import NotificationTemplate
 from app.schemas.tmdb import TmdbEpisode
 from app.schemas.transfer import TransferInfo
 from app.schemas.types import MUSIC_ENTITY_ALBUM, MessageType, SystemConfigKey
@@ -381,6 +383,20 @@ class TemplateContextBuilder:
             context["artists"] = [zhconv_convert(artist, "zh-hans") for artist in context["artists"]]
 
     @classmethod
+    def media_label(cls, media: Union[MediaInfo, MusicInfo]) -> str:
+        """
+        使用媒体摘要的展示标题，沿用音乐上下文的文字规范化。
+
+        :param media: 仅需提供标题和年份的媒体摘要
+        :return: 可用于上下文选择器的标题与年份
+        """
+        if isinstance(media, MusicInfo):
+            label = {"title_year": cls.__convert_invalid_characters(media.title_year)}
+            cls._simplify_music_context(label)
+            return label["title_year"]
+        return media.title_year
+
+    @classmethod
     def _add_media_info(
             cls,
             context: Dict[str, Any],
@@ -509,7 +525,7 @@ class TemplateContextBuilder:
                 int(_meta_season),
                 None) if (mediainfo.season_years and _meta_season) else None,
             # 演员
-            "actors": '、 '.join([actor['name'] for actor in mediainfo.actors[:5]]),
+            "actors": '、 '.join(name for actor in mediainfo.actors[:5] if isinstance(name := actor.get("name"), str)),
             # 简介
             "overview": mediainfo.overview,
             # TMDB 媒体标识
@@ -642,6 +658,16 @@ class TemplateContextBuilder:
         context.update({**meta_info, **tech_metadata, **episode_data})
 
     @staticmethod
+    def torrent_description(description: str) -> str:
+        """
+        清洗种子简介中的 HTML，供真实通知与历史记录预览共用。
+
+        :param description: 种子描述原文
+        :return: 模板可展示的简介
+        """
+        return re.sub(r'<[^>]+>', '', description)
+
+    @staticmethod
     def _add_torrent_info(context: Dict[str, Any], torrentinfo: Optional[TorrentInfo]) -> None:
         """
         将种子信息写入 ``context``，描述字段会去除 HTML 标签。
@@ -662,9 +688,7 @@ class TemplateContextBuilder:
             size = 0
 
         if torrentinfo.description:
-            html_re = re.compile(r'<[^>]+>', re.S)
-            description = html_re.sub('', torrentinfo.description)
-            torrentinfo.description = re.sub(r'<[^>]+>', '', description)
+            torrentinfo.description = TemplateContextBuilder.torrent_description(torrentinfo.description)
 
         torrent_info = {
             # 种子标题
@@ -811,7 +835,7 @@ class TemplateHelper(metaclass=SingletonClass):
         生成缓存键
         """
         if isinstance(cuntent, dict):
-            base_str = cuntent.get("title", '') + cuntent.get("text", '')
+            base_str = (cuntent.get("title") or '') + (cuntent.get("text") or '')
             return HashUtils.md5(json.dumps(base_str, sort_keys=True, ensure_ascii=False))
 
         return HashUtils.md5(cuntent)
@@ -886,7 +910,7 @@ class TemplateHelper(metaclass=SingletonClass):
         context: 渲染用的上下文数据
         """
         template = Template(template_content)
-        return cast(str, template.render(context))
+        return template.render(context)
 
     @staticmethod
     def parse_template_content(template_content: Union[str, Dict[str, Any]],
@@ -1004,16 +1028,17 @@ class MessageTemplateHelper:
         mediainfo = kwargs.get("mediainfo")
         if isinstance(message, Message) and not message.poster and isinstance(mediainfo, (MediaInfo, MusicInfo)):
             message.poster = mediainfo.get_poster_image() or None
-        if not MessageTemplateHelper.is_instance_valid(message):
-            if MessageTemplateHelper.meets_update_conditions(message, *args, **kwargs):
-                logger.info("将使用模板渲染消息内容")
-                return MessageTemplateHelper._apply_template_data(message, *args, **kwargs)
+        if MessageTemplateHelper.meets_update_conditions(message, *args, **kwargs):
+            return MessageTemplateHelper._apply_template_data(message, *args, **kwargs)
         return message
 
     @staticmethod
     def is_instance_valid(message: Message) -> bool:
         """
-        检查消息是否有效
+        为公开兼容调用判断消息是否含普通标题或正文。
+
+        :param message: 待检查的消息对象
+        :return: 消息类型正确且含标题或正文时为 True
         """
         if isinstance(message, Message):
             return bool(message.title or message.text)
@@ -1022,55 +1047,91 @@ class MessageTemplateHelper:
     @staticmethod
     def meets_update_conditions(message: Message, *args: Any, **kwargs: Any) -> bool:
         """
-        判断是否满足消息实例更新条件
+        选择尚未生成内容且带有业务上下文的场景通知。
 
-        满足条件需同时具备：
-        1. 消息为有效Notification实例
-        2. 消息指定了模板类型(ctype)
-        3. 存在待渲染的模板变量数据
+        授权回执、有现成文字的回复以及文件、语音和原图沿用各自内容来源。
+
+        :param message: 待判断的业务消息
+        :param args: 调用方提供的位置上下文
+        :param kwargs: 调用方提供的业务对象和展示变量
+        :return: 需要按场景生成文字时为 True
         """
         if isinstance(message, Message):
-            return True if message.ctype and (args or kwargs) else False
+            return bool(
+                message.ctype and (args or kwargs) and not message.content_generated
+                and message.delivery_kind != "authorization_receipt"
+                and (message.delivery_kind != "reply" or not (message.title or message.text or message.rich_message))
+                and not (message.file_path or message.voice_path or message.native_image)
+            )
         return False
 
     @staticmethod
     def _apply_template_data(message: Message, *args: Any, **kwargs: Any) -> Optional[Message]:
         """
-        更新消息实例
+        使用同一上下文选择文字来源并一次生成结果，定制失败才生成默认内容。
+
+        :param message: 含场景及宿主身份的业务消息
+        :param args: 保留调用面的位置参数
+        :param kwargs: 本次事件的业务对象及补充变量
+        :return: 完整定制结果或完整默认结果，不修改输入消息的文字
         """
+        scene = message.ctype.value if message.ctype else "unknown"
         try:
-            if template := MessageTemplateHelper._get_template(message):
-                try:
-                    rendered = TemplateHelper().render(template, *args, **kwargs)
-                except ValueError as err:
-                    logger.warning(
-                        f"通知模板 {message.ctype.value if message.ctype else 'unknown'} 渲染失败，消息保持原样：{str(err)}"
-                    )
-                    return message
-                if not isinstance(rendered, dict):
-                    raise ValueError("通知模板渲染结果必须是字典")
-                for key, value in rendered.items():
-                    if hasattr(message, key):
-                        setattr(message, key, value)
-            return message
-        except Exception as e:
-            logger.error(f"更新Notification时出现错误：{str(e)}")
-            return message
+            helper = TemplateHelper()
+            context = helper.builder.build(aggregate_music_album=True, **kwargs)
+            rendered = MessageTemplateHelper._render_scene(message, context, scene)
+        except Exception:
+            # 通知在业务提交前冻结，上游展示数据异常不能中断下载历史或订阅写入。
+            logger.error(f"通知默认内容 {scene} 生成失败，使用场景提示")
+            return message.model_copy(update={
+                "title": message.title or f"{scene} 通知", "text": message.text or "业务操作已完成",
+                "rich_message": None, "rich_content": None, "content_generated": True,
+            })
+        try:
+            helper.set_cache_context({"title": rendered.title, "text": rendered.text}, context)
+        except Exception:
+            logger.warning(f"通知 {scene} 已生成，插件上下文缓存写入失败")
+        return rendered
 
     @staticmethod
-    def _get_template(message: Message) -> Optional[str]:
+    def _render_scene(message: Message, context: dict[str, Any], scene: str) -> Message:
         """
-        获取消息模板
+        从本次事件的上下文生成最终通知，定制不可用时采用系统默认。
+
+        :param message: 待冻结的业务通知
+        :param context: 同一次构建的业务上下文
+        :param scene: 用于诊断的场景名
+        :return: 保留投递绑定的最终消息
         """
         try:
-            template_dict = get_configured_system_config().get(SystemConfigKey.NotificationTemplates) or {}
-            if isinstance(template_dict, dict):
-                configured = template_dict.get(message.ctype.value) if message.ctype else None
-                if str(configured or "").strip() not in {"", "{}", "{ }"}:
-                    return configured
-        except Exception as err:
-            logger.warning(f"读取通知模板失败：{str(err)}")
-        return None
+            template = MessageTemplateHelper._get_template(message)
+        except Exception:
+            logger.warning(f"通知模板 {scene} 的配置处理失败，使用系统默认内容")
+            template = NotificationTemplate()
+        if template.model_fields_set & {"title", "text", "rich_message"}:
+            try:
+                return render_content(message, template, context)
+            except (ValueError, TypeError) as error:
+                field = error.diagnostic.field if isinstance(error, TemplateRenderError) else "configuration"
+                logger.warning(f"通知模板 {scene} 的 {field} 处理失败，使用系统默认内容")
+        return render_content(message, NotificationTemplate(), context)
+
+    @staticmethod
+    def _get_template(message: Message) -> NotificationTemplate:
+        """
+        读取当前场景的结构化文字定制。
+
+        :param message: 用于选择通知场景的业务消息
+        :return: 已校验的显式定制字段；未配置返回默认选择
+        :raises ValueError: 持久化内容不符合新模型
+        """
+        templates = get_configured_system_config().get(SystemConfigKey.NotificationTemplates)
+        if templates is None:
+            return NotificationTemplate()
+        if not isinstance(templates, dict):
+            raise ValueError("通知模板配置必须为对象")
+        scene = message.ctype.value if message.ctype else "unknown"
+        return NotificationTemplate.model_validate(templates.get(scene, {}))
 
 
 class MessageQueueClient:

@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 83
+version: 84
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -71,6 +71,23 @@ allowed-api-operations: >-
 `TMDB_IMAGE_DOMAIN` to TMDB posters and backdrops while preserving image sizes
 and paths. Other providers keep their original URLs. Use the returned image URLs directly.
 
+When `config.system.update` changes `NotificationTemplates`, pass the `revision`
+returned by the read as `expected_revision`. The value remains one mapping of
+four scenes to objects allowing only string fields `title`, `text`, and
+`rich_message`. Custom rich text always uses restricted Telegram Rich HTML;
+inherited business Markdown retains its internal format. No format discriminator
+is accepted or returned in public template configuration, defaults, preview, or test.
+Other channels use ordinary text. HTML variables
+are autoescaped; `safe`, arbitrary attributes, and non-http(s) links are rejected.
+Omit a field to inherit its system default; an empty string
+explicitly clears it. Keep a nonempty title or plain-text source, which may be
+inherited from the default; rich text alone cannot replace both ordinary fields.
+Reject `null`, Python source, and unknown fields. Read the
+complete mapping and preserve other scenes; reread after a conflict instead of
+overwriting another administrator's changes. Preview and test are administrator
+browser REST routes without gateway operations; this skill does not authorize
+arbitrary HTTP calls to them.
+
 `torrent.cache.reidentify` releases that resource's automatic download-failure
 cooldown and invalid-link marker only after recognition and cache persistence
 succeed. It does not submit a download or bypass site limits or duplicate-task
@@ -118,6 +135,70 @@ applies authorization and confirmation policy, and returns the API response.
 `slash.run` confirms that a command was triggered, not that execution finished.
 Channel receipts use the host-verified sender; calls without a channel use the
 existing administrator notification route and may have no delivery target.
+
+The notification template editor's administrator REST endpoint
+`GET /system/notification/template/{template_type}/context` returns
+`source_label` for the scenario's fixed source and
+`default_record: {id, label, media_type?}` when a record is available, together with
+`configuration: {value, revision}` to initialize the full configuration and its
+revision in one request. An unconfigured `value` is `null`. Saving preserves the
+other scenarios and submits that revision; no separate settings query is needed.
+Record keys are strings. The backend selects the latest record by business time
+and then descending primary key. Completed subscriptions include movies, TV, and
+music. Transfer contexts include successful records only. Default selection returns
+the first record in this order. The options query filters by media type and literal
+keyword, groups by media identity, and paginates each group's latest record.
+Omitted media type includes all types. Keywords match titles and download torrent
+names; wildcards and file paths are not searched. Default records and options share
+`{id, label, media_type?}`. Options return `items`, `page`, `count`, and the matching group `total`.
+The scenario alone determines the source; options queries and responses do not include
+`source_id`, and preview/test `context` accepts only `record_id` and public `overrides`.
+When no record exists, the request succeeds without `default_record`; nonempty
+public `context.overrides` can still provide a standalone preview. Description
+and preview requests do not send notifications. Test sends require an explicit
+call to `/system/notification/template/test`.
+Rich HTML previews return `message.format: rich`, validated nonempty `html`,
+and readable `fallback_text`. Plain views use the title and text. Empty HTML markup falls back to the plain view.
+Use the actual source field without guessing content or executing protocol chunks.
+Diagnostics identify only `title`, `text`, or `rich_message`.
+HTML supports headings, code blocks, nested lists and read-only checkboxes, quotations,
+spoilers, HTTP(S) image blocks, and details/summary under the documented restricted
+attribute and structure matrix. Inline images remain ordered in `message.html`;
+no image is copied to `message.image`. Image-only plain fallback retains the URL.
+Anchor fallback includes its URL without duplicating URL labels. Tables with
+row-spanning cells stay in one chunk and are rejected if they cannot fit safely.
+Other tables split only between complete rows; oversized rows are rejected.
+Dynamic image URLs and list numbers are checked after rendering. Semantic containers
+that cannot be split safely return a `rich_message` diagnostic; ordered list chunks
+preserve numbering and each media node appears once. Preview `poster/backdrop`
+variables use recorded public image summaries without external metadata lookups.
+Recorded media source and ID remain available in the `__mediainfo__` snapshot.
+Save, preview and test share static validation of tags, attributes, and
+determinable structure, with at most 128 paths. Repeated conditions within the
+same variable scope keep consistent choices. Rendered macro and capture output
+is checked in its actual insertion context.
+Rich HTML previews omit the ordinary system image. A final `message.format: plain`
+returns the ordinary branch's `image` when available, including an empty rich
+source falling back to plain. Treat `encoded_chunks` as protocol diagnostics,
+never trusted DOM. HTML failures identify the `rich_message` field. A diagnostic
+can include a 1-based line and Unicode character column in the original template.
+Errors found only after rendering or transforming HTML identify the field alone.
+Unknown or partially delivered Telegram requests are not
+resent as plain text; confirmed format rejection permits one readable fallback.
+Immediate fallback sends the complete text in one `sendMessage` request without
+an ordinary image or splitting; text over the 4096-character limit still fails.
+Tracked/outbox fallback is available only for a single rich chunk whose plain
+text fits that limit.
+Preview responses include `variable_values`, a safe JSON snapshot after merging
+`context.overrides`, preserving Jinja root names, nested objects, arrays, and nulls.
+Missing keys indicate unavailable values. Template errors also include this
+snapshot when context construction succeeded, with `message: null`; unvalidated
+draft text is never returned as rendered content. Preview/test nullable response
+fields remain JSON null. The description endpoint omits the snapshot; hovering
+does not require a backend request.
+The `variables` catalog contains path strings without examples, descriptions, or
+type labels. Read current values from `variable_values`, displaying missing values
+as `null`, rather than maintaining a separate field description table.
 
 The gateway connects directly to the local backend listener using `HOST` and
 `PORT`, bypassing environment proxies. `APP_DOMAIN` is for public URLs such as

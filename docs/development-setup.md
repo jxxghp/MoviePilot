@@ -336,7 +336,7 @@ CI 上传 `complexity-report` 工件，门禁失败时也保留已生成的指�
 
 门禁拒绝新增或变化的 `type: ignore`、没有错误码的忽略、`no_type_check`、文件内 mypy
 配置和未经复核的本地类型桩；同时锁定完整 mypy 配置，防止缩小检查范围或扩大导入豁免。
-供应方导入仍使用现有 `follow_imports=skip` 边界；已接入的 LangChain/LangGraph、Pydantic、
+供应方导入仍使用现有 `follow_imports=skip` 边界；已接入的 Jinja2、LangChain/LangGraph、Pydantic、
 FastAPI/Starlette、Slack 等读取真实供应方声明，不允许用本地类型桩遮蔽它们。
 缺失导入豁免只覆盖配置中逐一列出的既有无类型 SDK，新依赖不会自动得到豁免。
 psutil、regex、tqdm 的正式类型声明由锁文件中的开发依赖提供。
