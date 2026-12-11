@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11347,
-  "edge_sha256": "9f63dd0df4d49e41423f973c80b37518d99375abe64a78abc6d14b7e59323c1e",
+  "edge_count": 11349,
+  "edge_sha256": "c7936745c004e2d9a7aeefc630240c78f6c952513fdf908d53c41b269f9b734a",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1940,6 +1940,7 @@
     "app.agent.tasks -> app.runtime.log",
     "app.agent.tasks -> app.runtime.settings",
     "app.agent.tasks -> app.schemas",
+    "app.agent.tasks -> app.schemas.exception",
     "app.agent.tasks -> app.schemas.message",
     "app.agent.tasks -> app.schemas.types",
     "app.agent.terminal.manager -> app.agent",
@@ -8061,6 +8062,7 @@
     "app.modules -> app.runtime.reload",
     "app.modules -> app.schemas",
     "app.modules -> app.schemas.delivery",
+    "app.modules -> app.schemas.exception",
     "app.modules -> app.schemas.file",
     "app.modules -> app.schemas.message",
     "app.modules -> app.schemas.system",

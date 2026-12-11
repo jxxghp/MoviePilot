@@ -361,6 +361,7 @@ SCHEMA_EXPORTS = {
     'NotificationChannel': ('app.schemas.notification', 'NotificationChannel'),
     'NotificationConf': ('app.schemas.system', 'NotificationConf'),
     'NotificationContent': ('app.schemas.message', 'NotificationContent'),
+    'NotificationDeliveryError': ('app.schemas.exception', 'NotificationDeliveryError'),
     'NotificationSwitch': ('app.schemas.message', 'NotificationSwitch'),
     'NotificationSwitchConf': ('app.schemas.system', 'NotificationSwitchConf'),
     'NotificationTextFormat': ('app.schemas.notification', 'NotificationTextFormat'),

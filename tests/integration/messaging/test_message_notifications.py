@@ -385,6 +385,20 @@ def test_plugin_helper_message_deduplicates_recent_sse_messages() -> None:
     assert helper.get() is None
 
 
+def test_helper_message_supports_explicit_long_lived_deduplication_key() -> None:
+    """
+    相同任务故障使用稳定去重键时，在指定窗口内只进入实时通知队列一次。
+    """
+    helper = MessageHelper()
+    _reset_message_helper(helper)
+
+    helper.put("平台失败", role="system", title="任务投递失败", dedup_key="task:1", dedup_ttl=86400)
+    helper.put("平台失败", role="system", title="任务投递失败", dedup_key="task:1", dedup_ttl=86400)
+
+    assert json.loads(helper.get())["text"] == "平台失败"
+    assert helper.get() is None
+
+
 def test_helper_message_queue_drops_oldest_when_full() -> None:
     """
     没有 SSE 消费者时实时消息队列有上限，超出后丢弃最旧消息，保留最新消息。

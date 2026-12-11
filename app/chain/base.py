@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import pickle
 import traceback
 from abc import ABCMeta
@@ -25,7 +26,7 @@ from app.runtime.locks import downloader_task_locks
 from app.runtime.log import logger
 from app.schemas.context import MediaPerson
 from app.schemas.download import PendingDownloadCheckResult
-from app.schemas.exception import BusinessRejectedError, RateLimitExceededException
+from app.schemas.exception import BusinessRejectedError, NotificationDeliveryError, RateLimitExceededException
 from app.schemas.file import FileItem
 from app.schemas.mediaserver import ExistMediaInfo, MediaServerQueryOptions, WebhookEventInfo
 from app.schemas.message import IncomingMessage, Message
@@ -43,6 +44,10 @@ from app.schemas.types import (
 if TYPE_CHECKING:
     from app.application.transfer.workflow import TransferPlanCheckpoint, TransferPlanningInput
     from app.domain import torrent as torrent_rules
+
+
+# 同一任务结果的同类渠道故障每天提示一次，发送尝试和日志不受影响。
+_TASK_DELIVERY_ERROR_TTL_SECONDS = 24 * 60 * 60
 
 
 class ChainBase(RecognitionMixin, MessageProcessingMixin, NotificationMixin, metaclass=ABCMeta):
@@ -226,11 +231,20 @@ class ChainBase(RecognitionMixin, MessageProcessingMixin, NotificationMixin, met
         """
         处理系统模块执行错误，通知保留调用位置和异常原因，完整堆栈写入日志与事件。
         """
-        if kwargs.get("raise_exception"):
-            raise err
         if isinstance(err, BusinessRejectedError):
             logger.info(f"模块 {module_id}.{method} 拒绝处理：{str(err)}")
             return
+        message = kwargs.get("message")
+        if (
+            isinstance(err, NotificationDeliveryError) and isinstance(message, Message)
+            and message.delivery_kind == "task_result"
+        ):
+            self._report_task_delivery_failure(err, message, module_id, module_name, method)
+            if kwargs.get("raise_exception"):
+                raise err
+            return
+        if kwargs.get("raise_exception"):
+            raise err
         logger.error(f"运行模块 {module_id}.{method} 出错：{str(err)}\n{traceback.format_exc()}")
         self.messagehelper.put(
             title=f"{module_name}运行失败",
@@ -248,6 +262,26 @@ class ChainBase(RecognitionMixin, MessageProcessingMixin, NotificationMixin, met
                 "error": str(err),
                 "traceback": traceback.format_exc(),
             },
+        )
+
+    def _report_task_delivery_failure(
+        self, error: NotificationDeliveryError, message: Message,
+        module_id: str, module_name: str, method: str,
+    ) -> None:
+        """
+        保留每次任务结果投递失败日志，相同连接、收件人、结果标题及原因在一天内提示一次。
+
+        仅合并通知中心提示，不重新发送、不回退目标，也不广播任务执行错误。
+        """
+        logger.warning(f"定时任务结果投递失败：{module_id}.{method}：{error}")
+        key = json.dumps([
+            "task_delivery_failure", module_id, method, message.channel, message.source,
+            message.delivery_connection, message.userid, message.task_recipient, message.title, str(error),
+        ], ensure_ascii=False, default=str)
+        self.messagehelper.put(
+            title=f"{module_name}投递失败",
+            message=f"{module_id}.{method}：{error}",
+            role="system", level="warning", dedup_key=key, dedup_ttl=_TASK_DELIVERY_ERROR_TTL_SECONDS,
         )
 
     @staticmethod

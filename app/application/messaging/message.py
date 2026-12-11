@@ -43,7 +43,7 @@ from app.foundation import size as size_tools
 from app.foundation.crypto import HashUtils
 from app.foundation.singleton import Singleton, SingletonClass
 from app.foundation.text import convert as zhconv_convert
-from app.runtime.cache import TTLCache
+from app.runtime.cache import TTLCache, cache_mutation
 from app.runtime.log import logger
 from app.runtime.observability import record_metric
 from app.runtime.stop import runtime_stop_state
@@ -1529,16 +1529,22 @@ class MessageHelper(metaclass=Singleton):
         )
 
     def _is_recent_system_notification(
-            self, message: Any, role: str, title: Optional[str] = None, note: Optional[Union[List[Any], Dict[str, Any]]] = None
+            self, message: Any, role: str, title: Optional[str] = None,
+            note: Optional[Union[List[Any], Dict[str, Any]]] = None,
+            *, dedup_key: Optional[str] = None, dedup_ttl: int = 60,
     ) -> bool:
         """
-        判断系统通知是否在短时间内重复。
+        原子检查并登记通知去重键，显式键可跨分钟合并同一故障。
+
+        :param dedup_key: 调用方冻结的业务身份；为空时沿用正文及分钟级去重
+        :param dedup_ttl: 去重记录保留秒数，重复命中不会延长窗口
         """
-        key = self._build_system_notification_key(message, role, title=title, note=note)
-        if self._recent_notification_keys.get(key):
-            return True
-        self._recent_notification_keys.set(key, True)
-        return False
+        key = dedup_key or self._build_system_notification_key(message, role, title=title, note=note)
+        with cache_mutation("message:notification"):
+            if self._recent_notification_keys.get(key):
+                return True
+            self._recent_notification_keys.set(key, True, ttl=dedup_ttl)
+            return False
 
     def put(
             self,
@@ -1548,6 +1554,9 @@ class MessageHelper(metaclass=Singleton):
             note: Optional[Union[List[Any], Dict[str, Any]]] = None,
             mtype: Optional[MessageType] = None,
             level: Optional[NotificationLevel] = None,
+            *,
+            dedup_key: Optional[str] = None,
+            dedup_ttl: int = 60,
     ) -> None:
         """
         存消息
@@ -1558,13 +1567,17 @@ class MessageHelper(metaclass=Singleton):
         :param mtype: 业务类型，前端据此选择业务图标，例如订阅消息显示订阅图标
         :param level: 严重级别 info/success/warning/error；未设置时前端按普通通知展示，
                       失败或需要用户处理的消息必须显式标记，才会显示为警示样式
+        :param dedup_key: 可选的稳定业务键，不写入前端消息；不同收件人或故障原因应使用不同键
+        :param dedup_ttl: 去重窗口秒数，默认保持一分钟
         """
         if role not in ["system", "plugin"]:
             return
         # 没有标题时获取插件名称
         if role == "plugin" and not title:
             title = "插件通知"
-        if self._is_recent_system_notification(message, role, title=title, note=note):
+        if self._is_recent_system_notification(
+            message, role, title=title, note=note, dedup_key=dedup_key, dedup_ttl=dedup_ttl,
+        ):
             return
         self._put_drop_oldest(json.dumps({
             "type": role,
