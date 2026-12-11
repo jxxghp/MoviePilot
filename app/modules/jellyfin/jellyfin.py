@@ -297,6 +297,8 @@ class Jellyfin:
         """
         读取用户可见媒体库，并转换为统一媒体库模型。
 
+        合集库按 BoxSet 统计数量，并使用 Jellyfin 的合集专属跳转路由。
+
         :param username: 用于限定可见内容的用户名，省略时使用当前实例的查询用户
         :param hidden: 是否隐藏未选入同步范围的媒体库；默认返回全部可见库
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
@@ -332,15 +334,12 @@ class Jellyfin:
                 library_type = MediaType.MUSIC.value
                 link = f"{self._playhost or self._host}web/index.html#!/music.html?topParentId={library.get('Id')}"
             elif library.get("CollectionType") in ("boxsets", "books", "playlists"):
-                library_type = MediaType.UNKNOWN.value
                 collection_type = library.get("CollectionType")
+                library_type = "合集" if collection_type == "boxsets" else MediaType.UNKNOWN.value
                 link = (
                     f"{self._playhost or self._host}web/index.html#!/{collection_type}"
                     f"?topParentId={library.get('Id')}&collectionType={collection_type}"
                 )
-            elif library.get("CollectionType") == "boxsets":
-                library_type = "合集"
-                link = f"{self._playhost or self._host}web/index.html#!/library.html?topParentId={library.get('Id')}"
             elif library.get("CollectionType") in ("homevideos", "livetv"):
                 library_type = MediaType.UNKNOWN.value
                 link = (
