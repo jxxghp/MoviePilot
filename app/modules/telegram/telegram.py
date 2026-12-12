@@ -1757,12 +1757,18 @@ class Telegram:
         try:
             with stream:
                 digest = file_digest(stream, "sha256").hexdigest()
-                stream.seek(0)
                 content = json.dumps((field, name, digest, payload), ensure_ascii=False, sort_keys=True)
                 plan(((address, 0, content),))
                 media: Any = (name, stream) if field == "document" else stream
-                request = getattr(self._api, f"send_{field}")
-                submit = partial(request, **payload, **{field: media})
+                request: Callable[..., JsonDict] = getattr(self._api, f"send_{field}")
+
+                def submit() -> JsonDict:
+                    """
+                    每次提交前重置文件流指针，避免未提交重试上传空文件。
+                    """
+                    stream.seek(0)
+                    return request(**payload, **{field: media})
+
                 result, code = part_sender(address, 0, content, True, partial(self._confirm_tracked_request, chat_id, submit))
         finally:
             if discard_voice and field == "voice":
