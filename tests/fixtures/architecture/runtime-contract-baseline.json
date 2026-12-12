@@ -2011,6 +2011,7 @@
         ],
         "producer_fingerprints": [
           "0f6fde13b1b74677cb30a3826e84e7cfe841f05248068e75cdc85a3aeafc49c8",
+          "37aafa1d83650bb1d5231cbdd143b3e625aa74ee600de65abec43ef6a8485bd6",
           "42f78d867c3555fe7ce92874c84226a6cd420535cb8addaf7d9f6c97d8b58a1d"
         ]
       },
@@ -2141,11 +2142,11 @@
         ]
       }
     },
-    "fact_count": 98,
+    "fact_count": 99,
     "invalid_consumer_count": 0,
     "invalid_producer_count": 0,
-    "producer_call_count": 78,
-    "producer_event_reference_count": 78,
+    "producer_call_count": 79,
+    "producer_event_reference_count": 79,
     "producers": [
       {
         "caller": "app.agent.orchestrator",
@@ -2325,6 +2326,18 @@
         "invalid": false,
         "method": "send_event",
         "qualname": "NotificationMixin._deliver_notification_step",
+        "receiver_kind": "injected_event_manager"
+      },
+      {
+        "caller": "app.chain._messaging",
+        "dynamic": false,
+        "events": [
+          "EventType.NoticeMessage"
+        ],
+        "fingerprint": "37aafa1d83650bb1d5231cbdd143b3e625aa74ee600de65abec43ef6a8485bd6",
+        "invalid": false,
+        "method": "send_event",
+        "qualname": "NotificationMixin._prepare_notification_steps.prepare",
         "receiver_kind": "injected_event_manager"
       },
       {
@@ -3083,7 +3096,7 @@
       }
     ],
     "static_consumer_count": 19,
-    "static_producer_call_count": 76
+    "static_producer_call_count": 77
   },
   "event_specs": {
     "ChainEventType.AgentLLMProvider": {
