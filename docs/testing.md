@@ -280,7 +280,9 @@ MP 曾确认选中（下载历史 note 中的 `confirmed_selection`）、现在�
 只选中部分文件的任务进入下载器整理轮询时逐文件确认，附上下载器报告未下完的文件（相对任务内容路径），整理时跳过，
 蓝光原盘盘内有未完成文件时整盘跳过；音频同目录的 CUE 未下完时该目录的音频本轮延期，同时本轮不写“已整理”。读不到
 文件状态或路径对应不上时本轮不整理。打“已整理”前确认选中部分已下完、选中大小与交给整理时一致；移动整理后删除任务前
-确认任务目录里没有未整理的媒体文件。见 `tests/chain/transfer/test_transfer_downloader_storage.py`、`tests/integration/music/test_music_cue.py`、
+确认任务目录里没有未整理的媒体文件。重启逐文件回放时，打标还必须确认内存同种子任务全部成功，且持久登记中没有
+同种子的待处理、重试、人工复核或失败记录；成功结算注销登记后才允许打标。下载器轮询发现仍有持久任务时不创建或
+覆盖扫描记录，但继续发现同批新文件；无法查询持久状态时不打标。见 `tests/chain/transfer/test_transfer_downloader_storage.py`、`tests/integration/music/test_music_cue.py`、
 `tests/integration/transfer/test_transfer_mark_torrent_completed.py` 与 `tests/chain/transfer/test_transfer_torrent_cleanup.py`。rTorrent 按
 `d.is_partially_done` 合成完成标记（进度仍按全部数据计算），添加前按 hash 预查，校验期间按运行处理，恢复时补
 `d.resume`，见 `tests/modules/rtorrent/test_rtorrent_responses.py`；这些命令按文档实现，尚未在真实 rTorrent 实例上验证。
