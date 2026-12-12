@@ -238,6 +238,12 @@ def make_transfer_chain() -> TransferChain:
     )
     admissions.claim_task.side_effect = claim_task
     admissions.checkpoint_plan.side_effect = checkpoint_plan
+    admissions.has_torrent_tasks.side_effect = lambda *, download_hash, downloader: any(
+        admission.planning_input is not None
+        and admission.planning_input.options.get("download_hash") == download_hash
+        and (downloader is None or admission.planning_input.options.get("downloader") in (None, downloader))
+        for admission in admissions_by_id.values()
+    )
     admissions.abandon_unstarted.return_value = 1
     admissions.release_claim.return_value = True
     chain._transfer_admissions = admissions

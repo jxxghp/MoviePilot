@@ -271,6 +271,28 @@ class TransferPending(Base):
         )))
 
     @classmethod
+    def has_torrent_tasks(cls, db: Session, *, download_hash: str, downloader: Optional[str]) -> bool:
+        """
+        从冻结规划输入匹配种子身份，确认是否仍有文件未成功结算。
+
+        成功结算会原子删除登记；因此任何剩余状态都阻止已整理标签，不能仅检查可回放状态。
+        未指定实例的旧输入保守匹配同 Hash，查询不要求其余规划字段或检查点可以投影。
+
+        :param db: 调用方拥有的数据库会话
+        :param download_hash: 下载任务的 Hash
+        :param downloader: 下载器实例名称；None 表示不限实例
+        :return: 任意匹配的持久任务存在时为 True
+        """
+        options = cls.planning_input["options"]
+        statement = select(cls.task_id).where(options["download_hash"].as_string() == download_hash)
+        if downloader is not None:
+            statement = statement.where(or_(
+                options["downloader"].as_string() == downloader,
+                options["downloader"].as_string().is_(None),
+            ))
+        return db.scalar(statement.limit(1)) is not None
+
+    @classmethod
     def list_claimable_candidates(
             cls,
             db: Session,

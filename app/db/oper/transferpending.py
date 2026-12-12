@@ -111,6 +111,20 @@ class TransferPendingOper(DbOper):
             )
         )
 
+    def has_torrent_tasks(self, *, download_hash: str, downloader: Optional[str]) -> bool:
+        """
+        使用调用方会话查询种子是否仍有持久任务，包含重试、人工复核及失败记录。
+
+        :param download_hash: 下载任务的 Hash
+        :param downloader: 下载器实例名称；None 表示不限实例
+        :return: 找到任何未成功注销的任务时为 True
+        """
+        return bool(self._execute_sync_query(
+            lambda session: TransferPending.has_torrent_tasks(
+                session, download_hash=download_hash, downloader=downloader,
+            )
+        ))
+
     def get_by_task_id(self, *, task_id: str) -> Optional[TransferPending]:
         """
         使用当前会话按稳定任务标识查询接纳记录。
