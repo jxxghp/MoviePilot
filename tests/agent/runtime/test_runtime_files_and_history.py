@@ -646,10 +646,12 @@ async def test_webagent_background_turns_preserve_display_history(tmp_path, monk
     from app.application.messaging.chat import AgentChatPersistenceService, AgentChatService
     from app.application.messaging.webagent.stream import WebAgentStreamDependencies, build_agent_web_agent_stream
     from app.db.models.agentchat import AgentChat
+    from app.db.models.agentinvocation import AgentInvocation
     from app.db.oper.agentchat import AgentChatOper
 
     engine = create_engine(f"sqlite:///{tmp_path / 'chat.db'}")
     AgentChat.__table__.create(engine)
+    AgentInvocation.__table__.create(engine)
     factory = sessionmaker(engine, expire_on_commit=False)
 
     async def get(session_id, user_id=None):

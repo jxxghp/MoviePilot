@@ -5,8 +5,9 @@ Agent 会话索引与消息历史的 ORM 模型与会话内数据操作。
 """
 
 from typing import Any, Optional
+from uuid import uuid4
 
-from sqlalchemy import JSON, Index, Integer, String, select
+from sqlalchemy import JSON, BigInteger, Boolean, Index, Integer, String, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -41,6 +42,18 @@ class AgentChat(Base):
     agent_messages: Mapped[Optional[Any]] = mapped_column(JSON)
     # 展示给用户的消息记录，包含文字、工具提示、附件与选择卡片
     display_messages: Mapped[Optional[Any]] = mapped_column(JSON)
+    # 会话实例身份；删除重建时生成新值，迟到 worker 不能沿用旧实例。
+    display_epoch: Mapped[str] = mapped_column(String(36), nullable=False, default=lambda: str(uuid4()))
+    # 展示快照条件写版本，仅与该次消息变更一起提交后生效。
+    display_revision: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+    # 规范会话和精确用户身份的唯一绑定；旧重复行保留为空。
+    history_key: Mapped[Optional[str]] = mapped_column(String(64))
+    # 已启用版本合同的会话拒绝无前置版本的完整替换。
+    history_protected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+    # 轮次准入及提交回执与消息同列事务，不使用过期时间自动重放。
+    history_turns: Mapped[Any] = mapped_column(JSON, nullable=False, default=dict, server_default="{}")
+    # 与轮次 ledger 同事务派生的未确认数量，维护 DELETE 用此条件避免回收恢复依据。
+    history_pending_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     # 展示消息数量
     message_count: Mapped[Optional[int]] = mapped_column(Integer, default=0)
     # 创建时间
@@ -49,6 +62,7 @@ class AgentChat(Base):
     updated_at: Mapped[Optional[str]] = mapped_column(String)
 
     __table_args__ = (
+        Index("ux_agentchat_history_key", "history_key", unique=True),
         Index("ix_agentchat_session_user", "session_id", "user_id"),
         Index("ix_agentchat_user_updated", "user_id", "updated_at", "id"),
         Index("ix_agentchat_channel_updated", "channel", "updated_at", "id"),

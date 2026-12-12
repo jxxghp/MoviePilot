@@ -236,6 +236,7 @@ shared `DATA_CLEANUP_ENABLE` policy when it has a safe time boundary:
 
   不限制扫描工作量，规模增长可能增加维护耗时；索引是可选性能优化，不是正确性前提。详见[订阅生命周期](../subscribe-lifecycle.md#活动归属与清理)。
 - `agentchat` removes only expired sessions not referenced by an `agenttask`;
+  存在未确认展示轮次的会话同样保留，最终 DELETE 重新比较全部清理条件。
   Agent 原始会话存于独立 `config/agent/runtime/history/users/<user-key>/state.db`，
   不新增主库模型或 Alembic 表。独立库沿用 `DATA_CLEANUP_ENABLE` 和 Agent 会话保留期，
   活跃用户后台维护按 last_active 分批删除；显式删除同步收回原文和 FTS，墓碑阻止在途复活。
@@ -246,7 +247,13 @@ shared `DATA_CLEANUP_ENABLE` policy when it has a safe time boundary:
 - `agentinvocation` stores only write-call identity, argument digests and fixed
   host status summaries. Successful/failed receipts and pending receipts that
   confirm an asynchronous submission are deleted in the same transaction as
-  their owning chat, including shared chat retention cleanup. Pending means
+  an explicit deletion of their last owning chat. 显式删除仍只删除目标单行，最终回执
+  DELETE 排除该行后重新检查是否还有同主体、同会话的聊天行；所有同步、异步终态删除
+  均先按回执主键顺序加锁，再删除回执和聊天行。自动会话保留期清理只删除符合条件的聊天行，终态回执由
+  独立清理项在同主体、同会话的所有聊天行均已消失后回收，避免遗留重复行丢失去重依据。
+  所有版本历史准备及旧接口创建均在 ensure 中先按主键锁现有回执，再创建或更新聊天行；孤立回执清理按同序获锁后，
+  使用独立 DELETE 重新检查终态、时间和聊天归属，保证 PostgreSQL READ COMMITTED
+  等待期间提交的新会话可见。Pending means
   submission is confirmed while downstream completion has not been observed;
   it is history rather than a queue to execute. Replaying the same invocation
   never repeats submission, but a new user intent may submit again.

@@ -276,13 +276,16 @@ async def test_agent_chat_persistence_rolls_back_compound_write(monkeypatch) -> 
         async_executor=worker,
         sync_transaction=run_sync_transaction,
     )
-    original = AgentChatOper.save_display_messages
+    original = AgentChatOper._stage_display
 
     def fail_after_stage(self, *args, **kwargs):
+        """
+        在共同 CAS 暂存后注入失败，继续验证整个真实事务回滚。
+        """
         original(self, *args, **kwargs)
         raise RuntimeError("display snapshot failed")
 
-    monkeypatch.setattr(AgentChatOper, "save_display_messages", fail_after_stage)
+    monkeypatch.setattr(AgentChatOper, "_stage_display", fail_after_stage)
     try:
         with pytest.raises(RuntimeError, match="display snapshot failed"):
             await persistence.async_append_display_messages(

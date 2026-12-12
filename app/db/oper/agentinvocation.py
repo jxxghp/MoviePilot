@@ -4,24 +4,54 @@
 
 from typing import cast
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import Select, delete, exists, select, update
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.dml import Delete
 
 from app.db.base import DbOper, execute_dml
+from app.db.models.agentchat import AgentChat
 from app.db.models.agentinvocation import AgentInvocation
 
 
-def terminal_session_delete(principal_id: str, session_id: str) -> Delete:
+def session_receipt_lock(principal_id: str, session_id: str) -> Select[tuple[int]]:
     """
-    只构造已确认提交和终态历史删除语句，不创建会话或访问数据库。
+    构造同身份回执按主键加锁的查询，供同步和异步删除及历史准备共用锁顺序。
+
+    :param principal_id: 会话所属的可信主体
+    :param session_id: 精确会话标识
+    :return: 调用方必须完整消费且锁持有至事务结束的查询
     """
+    return select(AgentInvocation.id).where(
+        AgentInvocation.principal_id == principal_id,
+        AgentInvocation.session_id == session_id,
+    ).order_by(AgentInvocation.id).with_for_update()
+
+
+def terminal_session_delete(
+    principal_id: str, session_id: str, *, excluded_chat_id: int | None = None,
+) -> Delete:
+    """
+    构造最终仍无其他同身份聊天行时才生效的终态回执删除语句。
+
+    不创建会话或访问数据库。调用方必须先完整获取同身份回执行锁，再删回执和目标聊天行。
+
+    :param principal_id: 会话所属的可信主体
+    :param session_id: 精确会话标识
+    :param excluded_chat_id: 同事务即将删除的单一聊天行；为空时要求没有任何所属聊天行
+    :return: 保留运行中及未知回执，且在实际执行时重查聊天归属的删除语句
+    """
+    chat_reference = select(AgentChat.id).where(
+        AgentChat.user_id == principal_id, AgentChat.session_id == session_id,
+    )
+    if excluded_chat_id is not None:
+        chat_reference = chat_reference.where(AgentChat.id != excluded_chat_id)
     return delete(AgentInvocation).where(
         AgentInvocation.principal_id == principal_id,
         AgentInvocation.session_id == session_id,
         AgentInvocation.status.in_(("succeeded", "failed", "pending")),
+        ~exists(chat_reference),
     )
 
 
@@ -50,6 +80,20 @@ class AgentInvocationOper(DbOper):
                 AgentInvocation.invocation_id == invocation_id,
             )
         ).scalar_one_or_none())
+
+    def lock_session_receipts(self, principal_id: str, session_id: str) -> None:
+        """
+        在创建会话前锁住同身份现有回执，与孤立回执清理串行，锁持有至调用方事务结束。
+
+        统一先按主键锁回执再写聊天行，避免与会话删除形成相反的锁顺序。
+        不创建缺失回执，不提交或回滚事务。
+
+        :param principal_id: 准备会话的可信主体
+        :param session_id: 将要创建或打开的规范会话标识
+        """
+        self._session.execute(
+            session_receipt_lock(principal_id, session_id),
+        ).scalars().all()
 
     def find_unresolved(
         self,
@@ -130,12 +174,20 @@ class AgentInvocationOper(DbOper):
             execution_options={"synchronize_session": False},
         )
 
-    def stage_delete_session(self, principal_id: str, session_id: str) -> int:
+    def stage_delete_session(
+        self, principal_id: str, session_id: str, *, excluded_chat_id: int | None = None,
+    ) -> int:
         """
-        仅暂存指定会话的已确认提交和终态回执删除。
+        按主键锁定回执后，仅暂存最终无其他聊天归属的已确认提交和终态回执删除。
+
+        :param principal_id: 会话所属的可信主体
+        :param session_id: 精确会话标识
+        :param excluded_chat_id: 同事务即将删除的单一聊天行，不排除其他遗留重复行
+        :return: 实际暂存删除的终态回执数；存在其他所属聊天行时为零
         """
+        self.lock_session_receipts(principal_id, session_id)
         return execute_dml(
             self._session,
-            terminal_session_delete(principal_id, session_id),
+            terminal_session_delete(principal_id, session_id, excluded_chat_id=excluded_chat_id),
             execution_options={"synchronize_session": False},
         )

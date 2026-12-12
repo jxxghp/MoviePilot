@@ -2,15 +2,31 @@
 Agent 会话索引与消息历史的数据访问入口，适配调用方会话及兼容事务执行器。
 """
 
+import hashlib
+import json
+import re
 import time
+from copy import deepcopy
 from typing import Any, Optional, Union
+from uuid import UUID, uuid4
 
+from sqlalchemy import case, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.db.base import DbOper
+from app.application.messaging.chat import (
+    AgentHistoryAdmission,
+    AgentHistoryConflictError,
+    AgentHistoryReceipt,
+    AgentHistorySnapshot,
+    AgentHistoryTurnCommit,
+    AgentHistoryVersion,
+    AgentHistoryWriteConflictError,
+)
+from app.db.base import DbOper, execute_dml
 from app.db.models.agentchat import AgentChat
-from app.db.oper.agentinvocation import AgentInvocationOper, terminal_session_delete
+from app.db.oper.agentinvocation import AgentInvocationOper, session_receipt_lock, terminal_session_delete
 from app.schemas.types import NotificationChannel
 
 DEFAULT_AGENT_CHAT_TITLE = "未命名会话"
@@ -123,44 +139,42 @@ class AgentChatOper(DbOper):
         client_session_id: Optional[str] = None,
     ) -> Optional[AgentChat]:
         """
-        确保 Agent 会话记录存在，并刷新基础渠道信息。
+        确保 Agent 会话记录存在，先锁同身份回执，再刷新基础渠道信息。
         """
-        now = self._now()
-        chat = self.get(session_id=session_id, user_id=user_id)
-        if not chat:
-            chat = self.get(session_id=session_id)
-        payload = {
-            "user_id": user_id,
-            "username": username,
-            "channel": self._channel_value(channel),
-            "source": source,
-            "original_chat_id": original_chat_id,
-            "client_session_id": client_session_id,
-            "updated_at": now,
-        }
-        payload = {key: value for key, value in payload.items() if value is not None}
-        if chat:
-            self._stage_update(chat, payload)
-            return self.get(session_id=session_id, user_id=user_id) or self.get(session_id=session_id)
+        def stage(session: Session) -> AgentChat:
+            """
+            在唯一调用方事务建立规范行，不跨事务返回旧绑定的另一条重复行。
+            """
+            if user_id is not None:
+                # 旧入口也可能先暂存聊天补丁；取回执行锁之前不能自动 flush 聊天写入。
+                with session.no_autoflush:
+                    AgentInvocationOper(session).lock_session_receipts(user_id, session_id)
+            repository = AgentChatOper(session)
+            chat = repository._history_session(session_id, user_id)
+            now = self._now()
+            payload = {
+                "username": username, "channel": self._channel_value(channel),
+                "source": source, "original_chat_id": original_chat_id,
+                "client_session_id": client_session_id, "updated_at": now,
+            }
+            if chat is None:
+                chat = AgentChat(session_id=session_id, user_id=user_id,
+                    history_key=self._history_key(session_id, user_id),
+                    title=DEFAULT_AGENT_CHAT_TITLE, preview="", agent_messages=[],
+                    display_messages=[], message_count=0, created_at=now,
+                )
+                session.add(chat)
+            repository._stage_update(chat, {key: value for key, value in payload.items() if value is not None})
+            session.flush()
+            return chat
 
-        chat = AgentChat(
-            session_id=session_id,
-            user_id=user_id,
-            username=username,
-            channel=self._channel_value(channel),
-            source=source,
-            original_chat_id=original_chat_id,
-            client_session_id=client_session_id,
-            title=DEFAULT_AGENT_CHAT_TITLE,
-            preview="",
-            agent_messages=[],
-            display_messages=[],
-            message_count=0,
-            created_at=now,
-            updated_at=now,
-        )
-        self._stage_create(chat)
-        return self.get(session_id=session_id, user_id=user_id) or self.get(session_id=session_id)
+        try:
+            return self._execute_sync_write(stage)
+        except IntegrityError as error:
+            reason = str(error.orig)
+            if "agentchat.history_key" not in reason and "ux_agentchat_history_key" not in reason:
+                raise
+            raise AgentHistoryWriteConflictError("规范会话已由另一事务建立，请重新读取") from error
 
     def save_agent_messages(
         self,
@@ -171,9 +185,7 @@ class AgentChatOper(DbOper):
         """
         保存可恢复 Agent 上下文的原始消息。
         """
-        chat = self.get(session_id=session_id, user_id=user_id)
-        if not chat:
-            chat = self.get(session_id=session_id)
+        chat = self._history_session(session_id, user_id)
         if not chat:
             chat = self.ensure_session(session_id=session_id, user_id=user_id)
         if not chat:
@@ -260,17 +272,9 @@ class AgentChatOper(DbOper):
             if self.has_custom_title(chat.title)
             else self._normalize_title(title, normalized_messages)
         )
-        self._stage_update(
-            chat,
-            {
-                "title": normalized_title,
-                "preview": self._normalize_preview(normalized_messages),
-                "display_messages": normalized_messages,
-                "message_count": len(normalized_messages),
-                "updated_at": self._now(),
-            },
+        return self._stage_display(
+            chat, normalized_messages, title=normalized_title, require_unprotected=True,
         )
-        return self.get(session_id=session_id, user_id=user_id) or self.get(session_id=session_id)
 
     def append_display_messages(
         self,
@@ -300,18 +304,305 @@ class AgentChatOper(DbOper):
         # JSON 列不是 MutableList；必须复制旧列表，原地 extend 会让 SQLAlchemy 误认为字段未变化。
         display_messages = list(self._normalize_messages(chat.display_messages))
         display_messages.extend(self._normalize_messages(messages))
-        title = chat.title if self.has_custom_title(chat.title) else None
-        return self.save_display_messages(
-            session_id=session_id,
-            user_id=user_id,
-            messages=display_messages,
-            username=username or chat.username,
-            channel=channel or chat.channel,
-            source=source or chat.source,
-            original_chat_id=original_chat_id or chat.original_chat_id,
-            client_session_id=client_session_id or chat.client_session_id,
-            title=title,
+        from app.domain.chat import merge_choice_state
+
+        display_messages = merge_choice_state(chat.display_messages or [], display_messages)
+        return self._stage_display(chat, display_messages)
+
+    @staticmethod
+    def _history_key(session_id: str, user_id: Optional[str]) -> str:
+        """
+        对精确会话与主体编码，None、空串及同名账号不会共享绑定。
+        """
+        return hashlib.sha256(json.dumps(
+            [session_id, user_id], ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+
+    def _history_session(self, session_id: str, user_id: Optional[str]) -> Optional[AgentChat]:
+        """
+        优先读取已绑定的规范行，遗留重复行不覆盖正式准入后的行身份。
+        """
+        key = self._history_key(session_id, user_id)
+
+        def query(session: Session) -> Optional[AgentChat]:
+            """
+            在当前会话读取至多一条规范聊天行，缺失时保留空结果语义。
+            """
+            chat: Optional[AgentChat] = session.execute(
+                select(AgentChat).where(AgentChat.session_id == session_id, AgentChat.user_id == user_id)
+                .order_by(case((AgentChat.history_key == key, 1), else_=0).desc(), AgentChat.id.desc()),
+            ).scalars().first()
+            return chat
+
+        return self._execute_sync_query(query)
+
+    def _stage_display(
+        self, chat: AgentChat, messages: list[dict[str, object]], *,
+        title: Optional[str] = None, require_unprotected: bool = False,
+        turns: Optional[dict[str, object]] = None,
+    ) -> AgentChat:
+        """
+        用数据库条件更新消息与版本；只暂存，提交和冲突重试属于调用方。
+        """
+        if chat.history_protected:
+            messages = self._unique_history_messages(messages)
+        epoch, revision, chat_id = chat.display_epoch, chat.display_revision, chat.id
+        payload: dict[str, object] = {
+            "display_messages": deepcopy(messages), "display_revision": revision + 1,
+            "message_count": len(messages), "preview": self._normalize_preview(messages),
+            "title": title or (chat.title if self.has_custom_title(chat.title)
+                               else self._normalize_title(None, messages)),
+            "updated_at": self._now(),
+        }
+        if turns is not None:
+            payload["history_turns"] = turns
+            payload["history_pending_count"] = sum(
+                1 for receipt in turns.values() if isinstance(receipt, dict) and receipt.get("state") == "accepted"
+            )
+
+        def stage(session: Session) -> AgentChat:
+            """
+            精确比较行实例及版本，拒绝迟到覆盖或已保护行的无条件替换。
+            """
+            statement = update(AgentChat).where(
+                AgentChat.id == chat_id, AgentChat.display_epoch == epoch,
+                AgentChat.display_revision == revision,
+            )
+            if require_unprotected:
+                statement = statement.where(AgentChat.history_protected.is_(False))
+            affected = execute_dml(session, statement.values(**payload), {"synchronize_session": False})
+            if affected != 1:
+                raise AgentHistoryWriteConflictError("展示已更新、会话已删除或替换缺少版本条件")
+            session.flush()
+            record: Optional[AgentChat] = session.get(AgentChat, chat_id, populate_existing=True)
+            if record is None:
+                raise AgentHistoryConflictError("展示提交目标已不存在")
+            return record
+
+        return self._execute_sync_write(stage)
+
+    @staticmethod
+    def _unique_history_messages(messages: list[dict[str, object]]) -> list[dict[str, object]]:
+        """
+        规范历史身份，仅归一完全相同的遗留重复，冲突内容原子拒绝。
+        """
+        result: list[dict[str, object]] = []
+        seen: dict[str, dict[str, object]] = {}
+        for message in messages:
+            identity = message.get("id")
+            if not isinstance(identity, str) or not identity:
+                raise AgentHistoryConflictError("版本历史消息缺少稳定 wire ID")
+            if identity in seen:
+                if seen[identity] != message:
+                    raise AgentHistoryConflictError("同一 wire ID 对应冲突内容")
+                continue
+            seen[identity] = message
+            result.append(deepcopy(message))
+        return result
+
+    @staticmethod
+    def _history_receipt(client_turn_id: str, value: dict[str, Any]) -> AgentHistoryReceipt:
+        """
+        把同一行内的轮次记录投影为不带可变容器的回执。
+        """
+        return AgentHistoryReceipt(
+            client_turn_id=client_turn_id, turn_id=value["turn_id"],
+            request_digest=value["request_digest"], state=value["state"],
+            message_ids=tuple(value["message_ids"]), commit_revision=value["commit_revision"],
         )
+
+    @classmethod
+    def _history_snapshot(cls, chat: AgentChat, turn_ids: tuple[str, ...]) -> AgentHistorySnapshot:
+        """
+        从实际同一行投影消息、版本和指定回执，不另行读取可变化的 ledger。
+        """
+        turns = chat.history_turns or {}
+        return AgentHistorySnapshot(
+            version=AgentHistoryVersion(chat.id, chat.session_id, chat.user_id,
+                                        chat.display_epoch, chat.display_revision),
+            messages_json=json.dumps(cls._unique_history_messages(chat.display_messages or []),
+                                     ensure_ascii=False, separators=(",", ":"), sort_keys=True),
+            receipts=tuple(cls._history_receipt(key, turns[key]) for key in turn_ids if key in turns),
+        )
+
+    def stage_history_prepare(self, session_id: str, user_id: str) -> AgentHistorySnapshot:
+        """
+        显式创建或打开版本会话，只提供行实例，不为任何输入发放执行资格。
+
+        在聊天行写入前先锁现有工具回执；孤立回执回收必须等准备事务结束后
+        重新检查会话归属，避免存活会话丢失已执行工具的去重依据。
+
+        :return: 当前事务准备的历史快照，提交事实由调用方事务保证
+        """
+        if not session_id or not user_id:
+            raise ValueError("准备历史需要规范会话与可信主体")
+        if not isinstance(self._db, Session):
+            raise RuntimeError("历史准备需要调用方提供同步事务")
+        self.ensure_session(session_id, user_id)
+        snapshot = self.stage_history_session(session_id, user_id, ())
+        if snapshot is None:
+            raise AgentHistoryConflictError("准备的会话未能持久化")
+        return snapshot
+
+    def stage_history_admission(
+        self, version: AgentHistoryVersion, client_turn_id: str, request_digest: str,
+    ) -> AgentHistoryAdmission:
+        """
+        仅在捕获的原行与 epoch 接纳输入，删除重建后迟到 POST 不能重新取得资格。
+        """
+        if not version.user_id or str(UUID(client_turn_id)) != client_turn_id:
+            raise ValueError("历史准入需要原认证主体及规范 UUID")
+        if re.fullmatch(r"[0-9a-f]{64}", request_digest) is None:
+            raise ValueError("历史准入需要规范 SHA-256 输入摘要")
+        chat = self._bound_history(version)
+        if not chat.history_protected:
+            raise AgentHistoryConflictError("输入准入必须先显式准备版本会话")
+        turns = deepcopy(chat.history_turns or {})
+        prior = turns.get(client_turn_id)
+        if prior is not None:
+            if prior["request_digest"] != request_digest:
+                raise AgentHistoryConflictError("输入身份已绑定另一组执行参数")
+            return AgentHistoryAdmission(self._history_snapshot(chat, (client_turn_id,)),
+                                         self._history_receipt(client_turn_id, prior), False)
+        turns[client_turn_id] = {
+            "turn_id": str(uuid4()), "request_digest": request_digest, "state": "accepted",
+            "message_ids": [], "commit_revision": None, "output_digest": None,
+        }
+        # 准入与展示变更共用 revision，避免旧快照在保护开启的同时绕过条件写。
+        chat = self._stage_display(chat, self._unique_history_messages(chat.display_messages or []), turns=turns)
+        snapshot = self._history_snapshot(chat, (client_turn_id,))
+        return AgentHistoryAdmission(snapshot, snapshot.receipts[0], True)
+
+    def stage_history_session(
+        self, session_id: str, user_id: str, turn_ids: tuple[str, ...],
+    ) -> Optional[AgentHistorySnapshot]:
+        """
+        对协商 v2 的实际会话惰性开启保护，不创建缺失行或按用户名推断归属。
+        """
+        if not user_id or not session_id or len(turn_ids) > 100 or len(set(turn_ids)) != len(turn_ids):
+            raise ValueError("历史读取需要精确主体、会话及至多 100 个独立轮次")
+        if not isinstance(self._db, Session):
+            raise RuntimeError("历史保护需要调用方提供同步事务")
+        chat = self._history_session(session_id, user_id)
+        if chat is None:
+            return None
+        if not chat.history_protected:
+            chat = self._stage_display(chat, self._unique_history_messages(chat.display_messages or []))
+            self._db.execute(update(AgentChat).where(AgentChat.id == chat.id).values(
+                history_protected=True, history_key=self._history_key(session_id, user_id),
+            ))
+            self._db.flush()
+        return self._history_snapshot(chat, turn_ids)
+
+    def read_history(self, version: AgentHistoryVersion, turn_ids: tuple[str, ...]) -> AgentHistorySnapshot:
+        """
+        精确读取原行实例；最多查询 100 个输入，不静默截断未知项。
+        """
+        if len(turn_ids) > 100 or len(set(turn_ids)) != len(turn_ids):
+            raise ValueError("轮次查询最多 100 项且不能重复")
+        chat = self._bound_history(version)
+        return self._history_snapshot(chat, turn_ids)
+
+    def _bound_history(self, version: AgentHistoryVersion) -> AgentChat:
+        """
+        读取捕获的行与 epoch，不按字符串 ensure，从而阻止删除后的迟到复活。
+        """
+        if not isinstance(self._db, Session):
+            raise RuntimeError("历史操作需要调用方提供同步事务")
+        chat: Optional[AgentChat] = self._db.execute(select(AgentChat).where(
+            AgentChat.id == version.chat_id, AgentChat.display_epoch == version.epoch,
+            AgentChat.session_id == version.session_id, AgentChat.user_id == version.user_id,
+        ).execution_options(populate_existing=True)).scalar_one_or_none()
+        if chat is None:
+            raise AgentHistoryConflictError("历史实例已删除、重建或主体不匹配")
+        return chat
+
+    def stage_history_commit(
+        self, version: AgentHistoryVersion, client_turn_id: str, request_digest: str,
+        messages: list[dict[str, object]],
+    ) -> AgentHistorySnapshot:
+        """
+        以纯追加操作提交已准入输入，回执与消息在同一条件更新中生效。
+        """
+        normalized = self._unique_history_messages(messages)
+        commit = AgentHistoryTurnCommit(client_turn_id, request_digest,
+                                        tuple(str(message["id"]) for message in normalized))
+        return self.stage_history_commits(version, (commit,), normalized)
+
+    def stage_history_commits(
+        self, version: AgentHistoryVersion, commits: tuple[AgentHistoryTurnCommit, ...],
+        messages: list[dict[str, object]],
+    ) -> AgentHistorySnapshot:
+        """
+        单条 CAS 原子提交普通及 steering 的独立回执；已提交部分不再次追加或复活。
+        """
+        identities = tuple(commit.client_turn_id for commit in commits)
+        if not commits or len(commits) > 100 or len(set(identities)) != len(identities):
+            raise ValueError("一次提交需要 1 至 100 个不重复输入")
+        chat = self._bound_history(version)
+        turns = deepcopy(chat.history_turns or {})
+        normalized = self._unique_history_messages(messages)
+        by_id = {message["id"]: message for message in normalized}
+        referenced: set[str] = set()
+        new_ids: set[str] = set()
+        for commit in commits:
+            referenced.update(commit.message_ids)
+            if not self._stage_turn_receipt(chat, turns, commit, by_id):
+                continue
+            new_ids.update(commit.message_ids)
+        if referenced != set(by_id):
+            raise AgentHistoryConflictError("提交展示存在无归属行或映射缺失")
+        if not new_ids:
+            return self._history_snapshot(chat, identities)
+        appended = [message for message in normalized if message["id"] in new_ids]
+        combined = self._unique_history_messages(list(chat.display_messages or []) + appended)
+        chat = self._stage_display(chat, combined, turns=turns)
+        return self._history_snapshot(chat, identities)
+
+    @staticmethod
+    def _stage_turn_receipt(
+        chat: AgentChat, turns: dict[str, Any], commit: AgentHistoryTurnCommit,
+        by_id: dict[object, dict[str, object]],
+    ) -> bool:
+        """
+        仅按原请求及原输出摘要判断重入，不以当前展示是否仍有原消息猜幂等。
+        """
+        receipt = turns.get(commit.client_turn_id)
+        if receipt is None or receipt["request_digest"] != commit.request_digest:
+            raise AgentHistoryConflictError("没有匹配的持久化输入准入")
+        if (not commit.message_ids or len(set(commit.message_ids)) != len(commit.message_ids)
+                or any(identity not in by_id for identity in commit.message_ids)):
+            raise AgentHistoryConflictError("输入提交映射为空、重复或缺少展示行")
+        output_digest = hashlib.sha256(json.dumps(
+            {"message_ids": commit.message_ids, "messages": [by_id[key] for key in commit.message_ids]},
+            sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+        if receipt["state"] == "committed":
+            if receipt["output_digest"] != output_digest:
+                raise AgentHistoryConflictError("已提交轮次不能绑定不同展示结果")
+            return False
+        receipt.update(state="committed", message_ids=list(commit.message_ids),
+                       commit_revision=chat.display_revision + 1, output_digest=output_digest)
+        return True
+
+    def stage_history_replace(
+        self, version: AgentHistoryVersion, messages: list[dict[str, object]],
+    ) -> AgentHistorySnapshot:
+        """
+        以用户实际读取的版本替换完整展示，旧版本冲突不自动重放。
+        """
+        chat = self._bound_history(version)
+        if chat.display_revision != version.revision:
+            raise AgentHistoryConflictError("展示版本已变化，请重新读取")
+        from app.domain.chat import merge_choice_state
+
+        explicit = self._unique_history_messages(messages)
+        identities = {message["id"] for message in explicit}
+        merged = merge_choice_state(chat.display_messages or [], explicit)
+        # v2 已比较用户读取版本，明确省略的行就是删除；只保护仍保留行的首次选择。
+        normalized = [message for message in merged if message.get("id") in identities]
+        chat = self._stage_display(chat, normalized)
+        return self._history_snapshot(chat, ())
 
     async def async_list_by_page(
         self,
@@ -349,17 +640,19 @@ class AgentChatOper(DbOper):
 
     def delete_by_id(self, chat_id: int) -> None:
         """
-        在同一事务按主键删除 Agent 会话及对应已确认回执。
+        在同一事务按主键删除一条 Agent 会话，最后一条所属聊天行才回收已确认回执。
         """
         def stage(session: Session) -> None:
             """
-            仅在会话存在时回收成功、失败或已确认提交的调用记录。
+            先锁回执并重查其他聊天归属，再删除目标单行，不波及存活的遗留重复行。
             """
             chat = AgentChat.get(session, chat_id)
             if chat is None:
                 return
             if chat.user_id is not None:
-                AgentInvocationOper(session).stage_delete_session(chat.user_id, chat.session_id)
+                AgentInvocationOper(session).stage_delete_session(
+                    chat.user_id, chat.session_id, excluded_chat_id=chat.id,
+                )
             session.delete(chat)
 
         self._execute_sync_write(stage)
@@ -370,7 +663,7 @@ class AgentChatOper(DbOper):
         user_id: Optional[str] = None,
     ) -> bool:
         """
-        暂存 Agent 会话删除并 flush，不提交请求级事务。
+        暂存单条 Agent 会话删除并 flush，无其他所属行时回收终态回执，不提交请求事务。
         """
         if not isinstance(self._db, AsyncSession):
             raise RuntimeError("Agent 会话暂存删除需要调用方提供 AsyncSession")
@@ -378,8 +671,10 @@ class AgentChatOper(DbOper):
         if not chat:
             return False
         if chat.user_id is not None:
+            locked = await self._db.execute(session_receipt_lock(chat.user_id, chat.session_id))
+            locked.scalars().all()
             await self._db.execute(
-                terminal_session_delete(chat.user_id, chat.session_id)
+                terminal_session_delete(chat.user_id, chat.session_id, excluded_chat_id=chat.id)
             )
         await self._db.delete(chat)
         await self._db.flush()

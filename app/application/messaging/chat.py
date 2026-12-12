@@ -5,6 +5,8 @@ Agent 会话历史的查询、授权与删除应用服务。
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, List, Optional, Protocol
@@ -28,6 +30,215 @@ def has_custom_agent_chat_title(value: Optional[str]) -> bool:
     判断会话标题是否已经脱离默认占位标题。
     """
     return bool(value and value.strip() and value.strip() != "未命名会话")
+
+
+def agent_history_request_digest(payload: dict[str, object]) -> str:
+    """
+    对完整已验证执行请求计算摘要，保留 null、空集合和 Unicode 字符差异。
+
+    调用方传入排除 client_turn_id 后的全部执行参数，必须包含规范会话、
+    普通输入、附件身份及 choice/steering 模式；不能只传正文或展示字段。
+    JSON 使用排序键、UTF-8、紧凑分隔，不接受 NaN 或非 JSON 对象。
+
+    :param payload: 已验证且不包含认证秘密的完整执行请求
+    :return: 小写十六进制 SHA-256，重复请求必须使用同一投影规则
+    :raises ValueError: 输入包含非有限数值
+    :raises TypeError: 输入包含不能由 JSON 表达的对象
+    """
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False,
+                         allow_nan=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class AgentHistoryConflictError(ValueError):
+    """
+    会话实例、展示版本或轮次内容冲突，调用方必须重新读取而不能盲重放业务。
+    """
+
+
+class AgentHistoryWriteConflictError(AgentHistoryConflictError):
+    """
+    数据库写版本或规范身份竞争，仅允许新事务重读纯准入或追加操作。
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class AgentHistoryVersion:
+    """
+    已绑定实际数据库行的展示版本，不能仅凭会话字符串重建。
+
+    :param chat_id: 准入时绑定的持久化行主键
+    :param session_id: 规范服务端会话标识
+    :param user_id: 精确用户身份，None 与空串均不等同于真实账号
+    :param epoch: 会话本次实例的随机身份
+    :param revision: 同实例内单调递增的展示提交版本
+    """
+
+    chat_id: int
+    session_id: str
+    user_id: Optional[str]
+    epoch: str
+    revision: int
+
+
+@dataclass(frozen=True, slots=True)
+class AgentHistoryReceipt:
+    """
+    单个输入的持久化准入或提交事实，不代表副作用可安全重新执行。
+
+    :param client_turn_id: 客户端生成并在原请求中提交的规范 UUID
+    :param turn_id: 服务器准入时生成的轮次 UUID
+    :param request_digest: 规范输入的 SHA-256，必须涵盖全部执行参数
+    :param state: accepted 表示结果尚未知；committed 表示展示与回执已原子提交
+    :param message_ids: 已提交输入及回复的有序 wire 身份，未提交时为空
+    :param commit_revision: 展示提交版本，未提交时为 None
+    """
+
+    client_turn_id: str
+    turn_id: str
+    request_digest: str
+    state: str
+    message_ids: tuple[str, ...]
+    commit_revision: Optional[int]
+
+
+@dataclass(frozen=True, slots=True)
+class AgentHistorySnapshot:
+    """
+    从单行一致读取的不可变消息快照与指定输入回执。
+
+    :param version: 本次快照的实际数据库实例及版本
+    :param messages_json: 完整消息的规范 JSON，避免可变列表越过事务边界
+    :param receipts: 查询指定输入所得回执，缺失代表未知而非可重新执行
+    """
+
+    version: AgentHistoryVersion
+    messages_json: str
+    receipts: tuple[AgentHistoryReceipt, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AgentHistoryTurnCommit:
+    """
+    一次主运行中某个普通或 steering 输入的提交映射。
+
+    :param client_turn_id: 已准入的原输入 UUID
+    :param request_digest: 原执行请求的规范摘要
+    :param message_ids: 仅属于本输入的有序 wire ID，不可盲记主运行的全部消息
+    """
+
+    client_turn_id: str
+    request_digest: str
+    message_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AgentHistoryAdmission:
+    """
+    持久化准入返回值，只能在事务成功提交后交给业务执行方。
+
+    :param snapshot: 准入事务所见的展示快照
+    :param receipt: 已接纳输入的稳定身份，accepted 不等于已执行或已保存结果
+    :param admitted: 仅首次成功接纳为 True；重复请求必须查询原结果，不能再次执行
+    """
+
+    snapshot: AgentHistorySnapshot
+    receipt: AgentHistoryReceipt
+    admitted: bool
+
+
+class AgentHistoryRepository(Protocol):
+    """
+    版本历史的短事务端口；所有值必须在成功提交或一致读取后返回。
+    """
+
+    def prepare(self, session_id: str, user_id: str) -> AgentHistorySnapshot:
+        """
+        显式准备规范会话并返回服务器 epoch，不接受输入或发放业务执行资格。
+
+        :param session_id: 本次显式创建或打开的规范会话标识
+        :param user_id: 当前可信认证主体，不按用户名认领旧行
+        :return: 准备成功后的实际行与 epoch；同一现存会话重复准备不清空历史
+        """
+        ...
+
+    def admit(self, version: AgentHistoryVersion, client_turn_id: str,
+              request_digest: str) -> AgentHistoryAdmission:
+        """
+        在已准备的精确实例准入输入；不 ensure 或重建不存在的行。
+
+        :param version: 服务器此前准备的行、主体及 epoch，revision 不作准入前置条件
+        :param client_turn_id: 本次实际输入的规范 UUID
+        :param request_digest: 包含所有执行参数的规范输入 SHA-256
+        :return: 提交后的准入事实；admitted 为 False 时禁止再次执行
+        :raises AgentHistoryConflictError: 实例被删除或重建、主体不符或输入身份已绑定其他参数
+        """
+        ...
+
+    def read(self, version: AgentHistoryVersion,
+             client_turn_ids: tuple[str, ...]) -> AgentHistorySnapshot:
+        """
+        从同一行读取展示与指定轮次回执，不把不存在回执解释为未执行。
+
+        :param version: 原准入绑定的行和实例，revision 不作为读取前置条件
+        :param client_turn_ids: 待读取的输入身份，最多 100 项，不静默截断
+        :return: 单一快照；回执缺失代表未知
+        :raises AgentHistoryConflictError: 行已删除、实例变化或身份不符
+        """
+        ...
+
+    def read_session(self, session_id: str, user_id: str,
+                     client_turn_ids: tuple[str, ...]) -> Optional[AgentHistorySnapshot]:
+        """
+        按可信规范身份开启 v2 保护并读取，不建立不存在的会话或猜旧账号归属。
+
+        :param session_id: 规范服务端会话标识
+        :param user_id: 可信认证主体，不按显示名认领匿名旧行
+        :param client_turn_ids: 需要读取的输入身份，最多 100 项且不重复
+        :return: 同行快照；不存在精确归属会话时为 None
+        :raises AgentHistoryConflictError: 遗留消息身份冲突或绑定竞争无法收口
+        """
+        ...
+
+    def commit_turn(self, version: AgentHistoryVersion, client_turn_id: str,
+                    request_digest: str, messages: list[dict[str, object]]) -> AgentHistorySnapshot:
+        """
+        原子追加本轮展示并提交回执；同轮次重入只能核对原内容。
+
+        :param version: 准入绑定的实际实例；追加可基于较新版本重放纯追加操作
+        :param client_turn_id: 已持久化准入的输入身份
+        :param request_digest: 原规范输入摘要
+        :param messages: 本轮最终展示，wire ID 必须唯一且不得覆盖已存在的不同内容
+        :return: 消息及 committed 回执均成功提交后的同一快照
+        :raises AgentHistoryConflictError: 轮次未知、内容冲突或实例已变化
+        """
+        ...
+
+    def commit_turns(self, version: AgentHistoryVersion,
+                     commits: tuple[AgentHistoryTurnCommit, ...],
+                     messages: list[dict[str, object]]) -> AgentHistorySnapshot:
+        """
+        在一次展示 CAS 中原子提交主运行内多个输入各自的有序映射。
+
+        :param version: 主运行准入绑定的实际行实例
+        :param commits: 普通及 steering 输入的独立映射，最多 100 项且不得重复
+        :param messages: 全部待提交输入涉及的展示行，必须覆盖映射且没有无归属行
+        :return: 成功提交后同一版本的展示及指定输入回执
+        :raises AgentHistoryConflictError: 准入、映射、历史实例或已有提交内容冲突
+        """
+        ...
+
+    def replace(self, version: AgentHistoryVersion,
+                messages: list[dict[str, object]]) -> AgentHistorySnapshot:
+        """
+        按精确版本完整替换展示，冲突时不重放旧快照。
+
+        :param version: 用户编辑所依据的实际实例与展示版本
+        :param messages: 完整新展示，显式空列表清空
+        :return: 提交后的权威快照，原轮次提交回执继续保留
+        :raises AgentHistoryConflictError: 版本过期、身份冲突或重复 wire ID 内容冲突
+        """
+        ...
 
 
 class AgentChatPrincipal(Protocol):
@@ -639,19 +850,25 @@ class AgentChatPersistenceService:
         """
         异步追加展示消息，等待同步事务取得确定终态。
         """
-        await self._run_write(
-            session_id,
-            lambda repository: repository.append_display_messages(
-                session_id=session_id,
-                user_id=user_id,
-                messages=messages,
-                username=username,
-                channel=channel,
-                source=source,
-                original_chat_id=original_chat_id,
-                client_session_id=client_session_id,
-            )
-        )
+        for attempt in range(4):
+            try:
+                await self._run_write(
+                    session_id,
+                    lambda repository: repository.append_display_messages(
+                        session_id=session_id,
+                        user_id=user_id,
+                        messages=messages,
+                        username=username,
+                        channel=channel,
+                        source=source,
+                        original_chat_id=original_chat_id,
+                        client_session_id=client_session_id,
+                    )
+                )
+                break
+            except AgentHistoryWriteConflictError:
+                if attempt == 3:
+                    raise
         return None
 
     async def async_save_display_messages(

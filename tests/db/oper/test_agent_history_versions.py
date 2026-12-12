@@ -1,0 +1,839 @@
+"""
+用真实 SQLite 短事务验证输入准入、展示回执及遗留写者的版本隔离。
+"""
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.application.messaging.chat import (
+    AgentHistoryConflictError,
+    AgentHistoryTurnCommit,
+    agent_history_request_digest,
+)
+from app.db.adapters.chat import TransactionalAgentHistoryRepository
+from app.db.models.agentchat import AgentChat
+from app.db.models.agentinvocation import AgentInvocation
+from app.db.models.agenttask import AgentTask
+from app.db.oper.agentchat import AgentChatOper
+
+
+@pytest.fixture
+def history(tmp_path):
+    """
+    为本用例创建独占文件数据库，每个操作使用新 Session，结束后关闭所有连接。
+    """
+    engine = create_engine(f"sqlite:///{tmp_path / 'history.db'}", connect_args={"timeout": 30})
+    AgentChat.__table__.create(engine)
+    AgentInvocation.__table__.create(engine)
+    AgentTask.__table__.create(engine)
+    factory = sessionmaker(engine, expire_on_commit=False)
+    yield TransactionalAgentHistoryRepository(factory), factory
+    engine.dispose()
+
+
+def _request(text="相同正文"):
+    """
+    构造包含模式和附件参数的完整规范执行摘要。
+    """
+    return agent_history_request_digest({"session_id": "s", "text": text, "attachments": [], "mode": "ordinary"})
+
+
+def _admit(repository, session_id, user_id, client_turn_id, digest):
+    """
+    模拟显式准备后携带服务器实例接纳输入，不用缺少 epoch 的安全旁路。
+    """
+    prepared = repository.prepare(session_id, user_id)
+    return repository.admit(prepared.version, client_turn_id, digest)
+
+
+def _message(identity, content="内容", role="assistant"):
+    """
+    构造包含稳定 wire 身份的最终展示行。
+    """
+    return {"id": identity, "role": role, "content": content, "createdAt": "2026-12-13T00:00:00Z"}
+
+
+def test_admission_repeat_is_query_only_and_different_input_conflicts(history):
+    """
+    同输入仅一次取得资格，accepted 无论经过多久都不自动重新发放执行资格。
+    """
+    repository, _ = history
+    client_id = str(uuid4())
+    first = _admit(repository, "s", "alice", client_id, _request())
+    repeated = _admit(repository, "s", "alice", client_id, _request())
+    assert first.admitted is True
+    assert repeated.admitted is False
+    assert first.receipt == repeated.receipt
+    assert repeated.receipt.state == "accepted"
+    assert repeated.receipt.commit_revision is None
+    with pytest.raises(AgentHistoryConflictError, match="执行参数"):
+        _admit(repository, "s", "alice", client_id, _request("另一输入"))
+
+
+def test_commit_receipt_and_messages_share_atomic_version_and_are_immutable(history):
+    """
+    只有展示实际提交后才能读取 committed 回执，输入容器后续修改不影响冻结结果。
+    """
+    repository, _ = history
+    client_id = str(uuid4())
+    first = _admit(repository, "s", "alice", client_id, _request())
+    messages = [_message("u", role="user"), _message("a")]
+    committed = repository.commit_turn(first.snapshot.version, client_id, _request(), messages)
+    messages[0]["content"] = "外部修改"
+    assert json.loads(committed.messages_json)[0]["content"] == "内容"
+    assert committed.receipts[0].state == "committed"
+    assert committed.receipts[0].message_ids == ("u", "a")
+    assert committed.receipts[0].commit_revision == committed.version.revision
+    assert repository.read(first.snapshot.version, (client_id,)) == committed
+    assert repository.commit_turn(first.snapshot.version, client_id, _request(), [_message("u", role="user"), _message("a")]) == committed
+    with pytest.raises(AgentHistoryConflictError, match="不同展示"):
+        repository.commit_turn(first.snapshot.version, client_id, _request(), [_message("changed")])
+
+
+def test_old_replace_cannot_overwrite_protected_history_and_cas_rejects_stale_edit(history):
+    """
+    原无条件 PUT 写者被拒绝，明确版本替换保留回执，过期编辑不能覆盖新展示。
+    """
+    repository, factory = history
+    client_id = str(uuid4())
+    first = _admit(repository, "s", "alice", client_id, _request())
+    committed = repository.commit_turn(first.snapshot.version, client_id, _request(), [_message("a")])
+    with factory.begin() as session:
+        with pytest.raises(AgentHistoryConflictError):
+            AgentChatOper(session).save_display_messages("s", "alice", [])
+    with pytest.raises(AgentHistoryConflictError, match="版本"):
+        repository.replace(first.snapshot.version, [])
+    cleared = repository.replace(committed.version, [])
+    assert json.loads(cleared.messages_json) == []
+    current = repository.read(committed.version, (client_id,))
+    assert current.receipts == committed.receipts
+    assert current.version.revision == committed.version.revision + 1
+
+
+def test_rollback_does_not_publish_admission_or_committed_receipt(history):
+    """
+    暂存后回滚既不产生执行资格，也不产生展示成功回执。
+    """
+    repository, factory = history
+    client_id = str(uuid4())
+    prepared = repository.prepare("s", "alice")
+    with factory() as session:
+        staged = AgentChatOper(session).stage_history_admission(prepared.version, client_id, _request())
+        session.rollback()
+    first = _admit(repository, "s", "alice", client_id, _request())
+    assert first.admitted is True
+    assert first.snapshot.version.epoch == staged.snapshot.version.epoch
+    assert first.receipt.turn_id != staged.receipt.turn_id
+    with factory() as session:
+        AgentChatOper(session).stage_history_commit(first.snapshot.version, client_id, _request(), [_message("a")])
+        session.rollback()
+    current = repository.read(first.snapshot.version, (client_id,))
+    assert current.receipts[0].state == "accepted"
+    assert json.loads(current.messages_json) == []
+
+
+def test_delete_recreate_fences_old_worker_even_if_primary_key_reused(history):
+    """
+    删除后同会话字符串乃至主键复用也生成新 epoch，旧 worker 不得复活或污染新实例。
+    """
+    repository, factory = history
+    client_id = str(uuid4())
+    first = _admit(repository, "s", "alice", client_id, _request())
+    with factory.begin() as session:
+        AgentChatOper(session).delete_by_id(first.snapshot.version.chat_id)
+    recreated = _admit(repository, "s", "alice", str(uuid4()), _request())
+    assert recreated.snapshot.version.epoch != first.snapshot.version.epoch
+    with pytest.raises(AgentHistoryConflictError, match="实例"):
+        repository.commit_turn(first.snapshot.version, client_id, _request(), [_message("old")])
+    assert json.loads(repository.read(recreated.snapshot.version, ()).messages_json) == []
+
+
+def test_identity_principals_do_not_alias_and_legacy_duplicates_are_preserved(history):
+    """
+    null、空串及不同实际主体不串行；同名和重复遗留记录不被删除或错误绑定。
+    """
+    repository, factory = history
+    with factory.begin() as session:
+        session.add_all([AgentChat(session_id="s", user_id=value, username="同名", display_messages=[])
+                         for value in (None, "", "alice", "alice", "bob")])
+    first = _admit(repository, "s", "alice", str(uuid4()), _request())
+    other = _admit(repository, "s", "bob", str(uuid4()), _request())
+    assert first.snapshot.version.chat_id != other.snapshot.version.chat_id
+    with factory() as session:
+        rows = session.scalars(select(AgentChat).order_by(AgentChat.id)).all()
+        assert len(rows) == 5
+        assert [row.user_id for row in rows] == [None, "", "alice", "alice", "bob"]
+        assert first.snapshot.version.chat_id == rows[3].id
+    with pytest.raises(AgentHistoryConflictError, match="主体"):
+        repository.read(replace(first.snapshot.version, user_id="bob"), ())
+
+
+def test_conflicting_duplicate_message_rejects_whole_turn(history):
+    """
+    冲突 wire 身份不会留下部分展示或 committed 回执。
+    """
+    repository, _ = history
+    client_id = str(uuid4())
+    first = _admit(repository, "s", "alice", client_id, _request())
+    with pytest.raises(AgentHistoryConflictError, match="wire ID"):
+        repository.commit_turn(first.snapshot.version, client_id, _request(), [_message("same", "a"), _message("same", "b")])
+    current = repository.read(first.snapshot.version, (client_id,))
+    assert current.receipts[0].state == "accepted"
+    assert json.loads(current.messages_json) == []
+
+
+def test_two_sessions_concurrently_admit_same_input_only_once(history):
+    """
+    独立数据库连接同时首次接纳一个输入，只提交一个规范行和一次执行资格。
+    """
+    repository, factory = history
+    client_id = str(uuid4())
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(_admit, repository, "s", "alice", client_id, _request()) for _ in range(2)]
+        results = [future.result(timeout=30) for future in futures]
+    assert sorted(result.admitted for result in results) == [False, True]
+    assert results[0].receipt == results[1].receipt
+    with factory() as session:
+        assert len(session.scalars(select(AgentChat)).all()) == 1
+
+
+def test_concurrent_turns_append_without_lost_updates(history):
+    """
+    两个独立事务提交不同输入，竞争重读只重放追加操作，不覆盖另一个展示或回执。
+    """
+    repository, _ = history
+    identities = [str(uuid4()), str(uuid4())]
+    admissions = [_admit(repository, "s", "alice", identity, _request()) for identity in identities]
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(repository.commit_turn, admission.snapshot.version, identity, _request(), [_message(identity)])
+                   for identity, admission in zip(identities, admissions)]
+        [future.result(timeout=30) for future in futures]
+    current = repository.read(admissions[0].snapshot.version, tuple(identities))
+    assert {message["id"] for message in json.loads(current.messages_json)} == set(identities)
+    assert all(receipt.state == "committed" for receipt in current.receipts)
+    assert len({receipt.commit_revision for receipt in current.receipts}) == 2
+
+
+def test_legacy_append_advances_revision_and_keeps_history_receipt(history):
+    """
+    仍在使用的旧保存入口推进同一展示版本，不丢回执且不能追加冲突身份。
+    """
+    repository, factory = history
+    client_id = str(uuid4())
+    first = _admit(repository, "s", "alice", client_id, _request())
+    with factory.begin() as session:
+        AgentChatOper(session).append_display_messages("s", "alice", [_message("legacy")])
+    current = repository.read(first.snapshot.version, (client_id,))
+    assert current.version.revision == first.snapshot.version.revision + 1
+    assert current.receipts == first.snapshot.receipts
+    assert json.loads(current.messages_json) == [_message("legacy")]
+
+
+def test_request_digest_covers_complete_execution_parameters():
+    """
+    对象键顺序无关，但附件、模式、null 和空列表均参与执行摘要。
+    """
+    assert agent_history_request_digest({"a": 1, "b": []}) == agent_history_request_digest({"b": [], "a": 1})
+    assert agent_history_request_digest({"a": None}) != agent_history_request_digest({"a": []})
+    assert _request() != agent_history_request_digest({"session_id": "s", "text": "相同正文", "attachments": [], "mode": "steering"})
+    with pytest.raises(ValueError):
+        agent_history_request_digest({"value": float("nan")})
+
+
+def test_batch_commits_distinct_turn_maps_once_and_reentry_never_resurrects_cleared_rows(history):
+    """
+    ordinary 与 steering 一次提交各自映射；用户清空后旧结果重入不重新追加。
+    """
+    repository, _ = history
+    ordinary, steering = str(uuid4()), str(uuid4())
+    first = _admit(repository, "s", "alice", ordinary, _request())
+    _admit(repository, "s", "alice", steering, _request("追问"))
+    messages = [_message("u1", role="user"), _message("a1"), _message("u2", role="user"), _message("a2")]
+    commits = (AgentHistoryTurnCommit(ordinary, _request(), ("u1", "a1")),
+               AgentHistoryTurnCommit(steering, _request("追问"), ("u2", "a2")))
+    result = repository.commit_turns(first.snapshot.version, commits, messages)
+    assert [receipt.message_ids for receipt in result.receipts] == [("u1", "a1"), ("u2", "a2")]
+    assert {receipt.commit_revision for receipt in result.receipts} == {result.version.revision}
+    cleared = repository.replace(result.version, [])
+    repeated = repository.commit_turns(first.snapshot.version, commits, messages)
+    assert repeated.version == cleared.version
+    assert json.loads(repeated.messages_json) == []
+    assert repeated.receipts == result.receipts
+    changed = [*messages[:-1], _message("a2", "改变结果")]
+    with pytest.raises(AgentHistoryConflictError, match="不同展示"):
+        repository.commit_turns(first.snapshot.version, commits, changed)
+
+
+def test_batch_failure_is_atomic_and_committed_subset_is_not_appended_again(history):
+    """
+    坏映射整批回滚；新输入与已提交旧输入混合时不复活用户已删除的旧展示。
+    """
+    repository, _ = history
+    old, new = str(uuid4()), str(uuid4())
+    first = _admit(repository, "s", "alice", old, _request())
+    result = repository.commit_turn(first.snapshot.version, old, _request(), [_message("old")])
+    repository.replace(result.version, [])
+    second = _admit(repository, "s", "alice", new, _request("新输入"))
+    bad = (AgentHistoryTurnCommit(new, _request("新输入"), ("new",)),
+           AgentHistoryTurnCommit(str(uuid4()), _request(), ("missing",)))
+    with pytest.raises(AgentHistoryConflictError):
+        repository.commit_turns(second.snapshot.version, bad, [_message("new"), _message("missing")])
+    assert repository.read(second.snapshot.version, (new,)).receipts[0].state == "accepted"
+    mixed = (AgentHistoryTurnCommit(old, _request(), ("old",)),
+             AgentHistoryTurnCommit(new, _request("新输入"), ("new",)))
+    committed = repository.commit_turns(second.snapshot.version, mixed, [_message("old"), _message("new")])
+    assert json.loads(committed.messages_json) == [_message("new")]
+
+
+def test_failed_database_commit_never_returns_false_committed_receipt(history, monkeypatch):
+    """
+    提交边界抛错时 API 只收到异常，回读仍为原 accepted 与原展示。
+    """
+    from app.db.uow import SqlAlchemyUnitOfWork
+
+    repository, _ = history
+    client_id = str(uuid4())
+    admission = _admit(repository, "s", "alice", client_id, _request())
+
+    def fail_commit(_self):
+        """
+        在真实 SQL 暂存完成后、数据库 commit 前注入失败。
+        """
+        raise RuntimeError("commit rejected")
+
+    monkeypatch.setattr(SqlAlchemyUnitOfWork, "commit", fail_commit)
+    with pytest.raises(RuntimeError, match="commit rejected"):
+        repository.commit_turn(admission.snapshot.version, client_id, _request(), [_message("a")])
+    current = repository.read(admission.snapshot.version, (client_id,))
+    assert current.receipts[0].state == "accepted"
+    assert current.version == admission.snapshot.version
+    assert json.loads(current.messages_json) == []
+
+
+def test_separate_process_admissions_share_database_uniqueness(history, tmp_path):
+    """
+    两个独立进程各建 Session，同时首建同一输入，仅一个取得提交后的执行资格。
+    """
+    repository, factory = history
+    client_id = str(uuid4())
+    script = """
+import json, sys, time
+from pathlib import Path
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from app.db.adapters.chat import TransactionalAgentHistoryRepository
+engine = create_engine(sys.argv[1], connect_args={"timeout": 30})
+repository = TransactionalAgentHistoryRepository(sessionmaker(engine, expire_on_commit=False))
+ready, release = Path(sys.argv[4]), Path(sys.argv[5])
+ready.write_text('ready')
+start = time.monotonic()
+while not release.exists():
+    if time.monotonic() - start > 30:
+        raise RuntimeError('barrier timeout')
+    time.sleep(0.01)
+prepared = repository.prepare('process-session', 'alice')
+result = repository.admit(prepared.version, sys.argv[2], sys.argv[3])
+print(json.dumps({'admitted': result.admitted, 'turn': result.receipt.turn_id, 'epoch': result.snapshot.version.epoch}))
+engine.dispose()
+"""
+    release = tmp_path / "release"
+    workers = []
+    try:
+        for number in range(2):
+            ready = tmp_path / f"ready-{number}"
+            worker = subprocess.Popen([sys.executable, "-c", script, str(factory.kw["bind"].url),
+                client_id, _request(), str(ready), str(release)], stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, env=os.environ.copy())
+            workers.append(worker)
+        deadline = time.monotonic() + 30
+        while not all((tmp_path / f"ready-{number}").exists() for number in range(2)):
+            assert time.monotonic() < deadline, "子进程未到真实数据库准入屏障"
+            time.sleep(0.01)
+        release.write_text("go")
+        results = []
+        for worker in workers:
+            stdout, stderr = worker.communicate(timeout=40)
+            assert worker.returncode == 0, stderr
+            results.append(json.loads(stdout.splitlines()[-1]))
+        assert sorted(result["admitted"] for result in results) == [False, True]
+        assert results[0]["turn"] == results[1]["turn"]
+        assert results[0]["epoch"] == results[1]["epoch"]
+        assert _admit(repository, "process-session", "alice", client_id, _request()).admitted is False
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=10)
+
+
+def test_lazy_v2_read_protects_exact_existing_owner_without_creating_or_claiming(history):
+    """
+    v2 GET 惰性保护现有精确主体，不创建空会话，也不按同名认领匿名历史。
+    """
+    repository, factory = history
+    assert repository.read_session("missing", "alice", ()) is None
+    with factory.begin() as session:
+        session.add(AgentChat(session_id="s", user_id=None, username="alice", display_messages=[]))
+    assert repository.read_session("s", "alice", ()) is None
+    with factory.begin() as session:
+        AgentChatOper(session).append_display_messages("s", "alice", [_message("a")])
+    current = repository.read_session("s", "alice", ())
+    assert json.loads(current.messages_json) == [_message("a")]
+    assert current.receipts == ()
+    assert repository.read_session("s", "alice", ()) == current
+    with factory.begin() as session:
+        with pytest.raises(AgentHistoryConflictError):
+            AgentChatOper(session).save_display_messages("s", "alice", [])
+    with factory() as session:
+        rows = session.scalars(select(AgentChat)).all()
+        assert len(rows) == 2
+        assert sorted(row.history_protected for row in rows) == [False, True]
+
+
+def test_legacy_ensure_keeps_bound_row_and_distinguishes_null_empty_and_other_users(history):
+    """
+    后插入遗留重复行也不替代规范绑定；匿名写入不能复用另一主体的记录。
+    """
+    repository, factory = history
+    admission = _admit(repository, "s", "alice", str(uuid4()), _request())
+    with factory.begin() as session:
+        session.add(AgentChat(session_id="s", user_id="alice", display_messages=[]))
+    with factory.begin() as session:
+        record = AgentChatOper(session).ensure_session("s", "alice", username="新显示名")
+        assert record.id == admission.snapshot.version.chat_id
+        anonymous = AgentChatOper(session).ensure_session("s", None)
+        empty = AgentChatOper(session).ensure_session("s", "")
+        other = AgentChatOper(session).ensure_session("s", "bob")
+        assert len({record.id, anonymous.id, empty.id, other.id}) == 4
+        assert [anonymous.user_id, empty.user_id, other.user_id] == [None, "", "bob"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_worker_retries_pure_append_in_new_transaction_after_cas_conflict(history, monkeypatch):
+    """
+    旧异步 worker 的纯追加遇竞争后先回滚再开新事务，不仅记录异常而丢失保存。
+    """
+    import asyncio
+
+    from app.application.messaging.chat import AgentChatPersistenceService, AgentHistoryWriteConflictError
+
+    _, factory = history
+    sessions = []
+    staged = []
+    original = AgentChatOper._stage_display
+
+    class Executor:
+        """
+        把真实独占数据库事务交给线程，不在事件循环运行同步 SQL。
+        """
+
+        async def run(self, operation):
+            """
+            等待真实线程事务终态，异常向应用端口返回。
+            """
+            return await asyncio.to_thread(operation)
+
+    def transaction(operation):
+        """
+        每次调用新建真实 Session，上次竞争必须先回滚并关闭。
+        """
+        with factory.begin() as session:
+            sessions.append(session)
+            return operation(session)
+
+    def conflict_after_stage(self, *args, **kwargs):
+        """
+        首次真实 SQL 暂存后注入 CAS 竞争，下一次保留同一追加输入。
+        """
+        result = original(self, *args, **kwargs)
+        staged.append(result.id)
+        if len(staged) == 1:
+            raise AgentHistoryWriteConflictError("competing version")
+        return result
+
+    monkeypatch.setattr(AgentChatOper, "_stage_display", conflict_after_stage)
+    service = AgentChatPersistenceService(repository=AgentChatOper, async_executor=Executor(),
+                                          sync_transaction=transaction)
+    await service.async_append_display_messages(session_id="legacy-worker", user_id="alice",
+                                                messages=[_message("saved-once")])
+    assert len(sessions) == 2 and sessions[0] is not sessions[1]
+    with factory() as session:
+        rows = session.scalars(select(AgentChat)).all()
+        assert len(rows) == 1
+        assert rows[0].display_messages == [_message("saved-once")]
+        assert rows[0].display_revision == 1
+
+
+def test_reader_cannot_observe_new_receipt_before_display_transaction_commits(history):
+    """
+    写事务暂存期间，另一连接只能看到旧消息及 accepted，提交后同时看到新消息及回执。
+    """
+    from threading import Event
+
+    repository, factory = history
+    client_id = str(uuid4())
+    first = _admit(repository, "s", "alice", client_id, _request())
+    staged, release = Event(), Event()
+
+    def writer():
+        """
+        真实 SQL 更新后停在提交前屏障，供独立读连接检查不可见状态。
+        """
+        with factory.begin() as session:
+            AgentChatOper(session).stage_history_commit(first.snapshot.version, client_id, _request(), [_message("new")])
+            staged.set()
+            assert release.wait(timeout=10), "读验证未释放真实提交屏障"
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(writer)
+        try:
+            assert staged.wait(timeout=10)
+            before = repository.read(first.snapshot.version, (client_id,))
+            assert before == first.snapshot
+        finally:
+            release.set()
+        pending.result(timeout=15)
+    after = repository.read(first.snapshot.version, (client_id,))
+    assert json.loads(after.messages_json) == [_message("new")]
+    assert after.receipts[0].state == "committed"
+    assert after.receipts[0].commit_revision == after.version.revision
+
+
+def test_version_replace_preserves_first_choice_feedback_and_timestamp(history):
+    """
+    新版本写仍保留既有首次选项和时间，不让旧 pending 快照反转已选结果。
+    """
+    repository, factory = history
+    selected = {"id": "choice-selection-q", "role": "user", "content": "", "createdAt": 123,
+                "choice_selection": {"choice_id": "q", "selected_value": "first", "selected_label": "第一次"}}
+    assistant = {**_message("assistant"), "createdAt": 100,
+                 "choices": [{"id": "q", "status": "selected", "selected_value": "first"}]}
+    with factory.begin() as session:
+        AgentChatOper(session).append_display_messages("s", "alice", [assistant, selected])
+    current = repository.read_session("s", "alice", ())
+    replacement = {**assistant, "choices": [{"id": "q", "status": "pending"}]}
+    stale_feedback = {**selected, "createdAt": 999,
+                      "choice_selection": {"choice_id": "q", "selected_value": "changed"}}
+    result = repository.replace(current.version, [replacement, stale_feedback])
+    rows = json.loads(result.messages_json)
+    assert rows[0]["choices"][0]["status"] == "selected"
+    assert rows[0]["choices"][0]["selected_value"] == "first"
+    assert rows[1]["choice_selection"]["selected_value"] == "first"
+    assert rows[1]["createdAt"] == 123
+
+
+def test_explicit_v2_clear_and_feedback_delete_do_not_resurrect_choice_rows(history):
+    """
+    有前置版本的显式删除不会被旧 choice 防降级合并补回，完整清空真实生效。
+    """
+    repository, factory = history
+    selected = {"id": "choice-selection-q", "role": "user", "content": "", "createdAt": 123,
+                "choice_selection": {"choice_id": "q", "selected_value": "first"}}
+    assistant = {**_message("a"), "createdAt": 100,
+                 "choices": [{"id": "q", "status": "selected", "selected_value": "first"}]}
+    with factory.begin() as session:
+        AgentChatOper(session).append_display_messages("s", "alice", [assistant, selected])
+    current = repository.read_session("s", "alice", ())
+    deleted = repository.replace(current.version, [assistant])
+    assert [row["id"] for row in json.loads(deleted.messages_json)] == ["a"]
+    assert json.loads(deleted.messages_json)[0]["choices"][0]["selected_value"] == "first"
+    cleared = repository.replace(deleted.version, [])
+    assert json.loads(cleared.messages_json) == []
+
+
+def test_maintenance_preserves_unknown_turns_but_still_expires_committed_sessions(history):
+    """
+    accepted 不因 TTL 消失，committed 后仍遵守原会话保留策略，不永久豁免全部 v2。
+    """
+    from app.db.maintenance import DatabaseCleanupRepository
+
+    repository, factory = history
+    pending_id, committed_id = str(uuid4()), str(uuid4())
+    pending = _admit(repository, "pending", "alice", pending_id, _request())
+    admission = _admit(repository, "committed", "alice", committed_id, _request())
+    committed = repository.commit_turn(admission.snapshot.version, committed_id, _request(), [_message("a")])
+    with factory.begin() as session:
+        for row in session.scalars(select(AgentChat)):
+            row.updated_at = "2000-01-01 00:00:00"
+        assert session.get(AgentChat, pending.snapshot.version.chat_id).history_pending_count == 1
+        assert session.get(AgentChat, committed.version.chat_id).history_pending_count == 0
+    with factory.begin() as session:
+        assert DatabaseCleanupRepository.delete_agent_chats(session, "2020-01-01 00:00:00", 100) == 1
+    assert repository.read(pending.snapshot.version, (pending_id,)).receipts[0].state == "accepted"
+    with pytest.raises(AgentHistoryConflictError):
+        repository.read(committed.version, ())
+
+
+def test_maintenance_actual_delete_rechecks_admission_after_candidate_selection(history):
+    """
+    两个真实连接在候选选出后竞争准入，最后 DELETE 重新检查条件，保留新 accepted。
+    """
+    from sqlalchemy import event
+
+    from app.db.maintenance import DatabaseCleanupRepository
+
+    repository, factory = history
+    with factory.begin() as session:
+        AgentChatOper(session).append_display_messages("race", "alice", [_message("old")])
+        row = session.scalars(select(AgentChat)).one()
+        row.updated_at = "2000-01-01 00:00:00"
+    raced = []
+    engine = factory.kw["bind"]
+    identity = str(uuid4())
+
+    def before_delete(_connection, _cursor, statement, _parameters, _context, _executemany):
+        """
+        原 SQL 真正执行前用另一独占事务提交输入，模拟候选与删除之间的竞争。
+        """
+        if statement.startswith("DELETE FROM agentchat") and not raced:
+            raced.append(_admit(repository, "race", "alice", identity, _request()))
+
+    event.listen(engine, "before_cursor_execute", before_delete)
+    try:
+        with factory.begin() as session:
+            assert DatabaseCleanupRepository.delete_agent_chats(session, "2020-01-01 00:00:00", 100) == 0
+    finally:
+        event.remove(engine, "before_cursor_execute", before_delete)
+    assert len(raced) == 1
+    assert repository.read(raced[0].snapshot.version, (identity,)).receipts[0].state == "accepted"
+
+
+def test_delayed_admission_cannot_recreate_or_join_replacement_epoch(history):
+    """
+    显式 prepare 不给执行资格，旧 POST 捕获的 epoch 在删除和同名重建后都拒绝。
+    """
+    repository, factory = history
+    prepared = repository.prepare("s", "alice")
+    assert prepared.receipts == ()
+    assert json.loads(prepared.messages_json) == []
+    identity = str(uuid4())
+    with factory.begin() as session:
+        AgentChatOper(session).delete_by_id(prepared.version.chat_id)
+    with pytest.raises(AgentHistoryConflictError, match="实例"):
+        repository.admit(prepared.version, identity, _request())
+    assert repository.read_session("s", "alice", ()) is None
+    replacement = repository.prepare("s", "alice")
+    assert replacement.version.epoch != prepared.version.epoch
+    with pytest.raises(AgentHistoryConflictError, match="实例"):
+        repository.admit(prepared.version, identity, _request())
+    assert repository.read(replacement.version, (identity,)).receipts == ()
+    fresh = repository.admit(replacement.version, str(uuid4()), _request())
+    assert fresh.admitted is True
+
+
+def _terminal_invocation(session_id):
+    """
+    构造真实终态工具回执，稳定身份用于后续写工具去重。
+    """
+    return AgentInvocation(principal_id="alice", session_id=session_id,
+        invocation_id="already-executed", tool_name="test-write", arguments_digest="a" * 64,
+        claim_token="b" * 32, status="succeeded", summary="已执行一次",
+        created_at="2000-01-01 00:00:00", updated_at="2000-01-01 00:00:00")
+
+
+def test_duplicate_cleanup_keeps_terminal_receipt_for_surviving_pending_canonical(history):
+    """
+    删除旧重复行不能顺带清掉存活规范会话的终态写回执，避免失去去重依据。
+    """
+    from app.db.maintenance import DatabaseCleanupRepository
+
+    repository, factory = history
+    identity = str(uuid4())
+    admission = _admit(repository, "duplicate", "alice", identity, _request())
+    with factory.begin() as session:
+        session.add(AgentChat(session_id="duplicate", user_id="alice", display_messages=[],
+            created_at="2000-01-01 00:00:00", updated_at="2000-01-01 00:00:00"))
+        session.add(_terminal_invocation("duplicate"))
+    with factory.begin() as session:
+        deleted = DatabaseCleanupRepository.delete_agent_chats(session, "2020-01-01 00:00:00", 100)
+    assert deleted == 1
+    assert repository.read(admission.snapshot.version, (identity,)).receipts[0].state == "accepted"
+    with factory() as session:
+        assert len(session.scalars(select(AgentInvocation)).all()) == 1, "存活待确认会话不能丢失已执行回执"
+    with factory.begin() as session:
+        assert DatabaseCleanupRepository.delete_agent_invocations(session, "2020-01-01 00:00:00", 100) == 0
+
+
+@pytest.mark.parametrize("creator", ["prepare", "legacy"])
+def test_orphan_receipt_delete_rechecks_session_creation_after_candidate_selection(history, creator):
+    """
+    孤立回执选出后另一真实连接通过新旧入口创建会话，最终删除仍须保留去重依据。
+    """
+    from sqlalchemy import event
+
+    from app.db.maintenance import DatabaseCleanupRepository
+
+    repository, factory = history
+    with factory.begin() as session:
+        session.add(_terminal_invocation("orphan-race"))
+    engine = factory.kw["bind"]
+    prepared = []
+
+    def before_delete(_connection, _cursor, statement, _parameters, _context, _executemany):
+        """
+        在实际 DELETE 语句前从另一独占连接提交版本准备或旧接口创建的会话。
+        """
+        if statement.startswith("DELETE FROM agentinvocation") and not prepared:
+            if creator == "prepare":
+                prepared.append(repository.prepare("orphan-race", "alice"))
+            else:
+                with factory.begin() as session:
+                    prepared.append(AgentChatOper(session).ensure_session("orphan-race", "alice"))
+
+    event.listen(engine, "before_cursor_execute", before_delete)
+    try:
+        with factory.begin() as session:
+            deleted = DatabaseCleanupRepository.delete_agent_invocations(session, "2020-01-01 00:00:00", 100)
+    finally:
+        event.remove(engine, "before_cursor_execute", before_delete)
+    assert len(prepared) == 1
+    assert deleted == 0, "准备已提交的存活会话不能丢失候选终态回执"
+    with factory() as session:
+        assert len(session.scalars(select(AgentInvocation)).all()) == 1
+
+
+@pytest.mark.parametrize("changed", [
+    {"status": "running"},
+    {"status": "unknown"},
+    {"updated_at": "2030-01-01 00:00:00"},
+])
+def test_orphan_receipt_delete_rechecks_status_and_cutoff(history, changed):
+    """
+    孤立候选被另一连接改成恢复状态或刷新时间后，实际删除重新比较全部清理资格。
+    """
+    from sqlalchemy import event, update
+
+    from app.db.maintenance import DatabaseCleanupRepository
+
+    _, factory = history
+    with factory.begin() as session:
+        session.add(_terminal_invocation("changed-orphan"))
+    engine = factory.kw["bind"]
+    changed_before_delete = []
+
+    def before_delete(_connection, _cursor, statement, _parameters, _context, _executemany):
+        """
+        在真实 DELETE 发送前，从独立连接提交候选的保留条件变化。
+        """
+        if statement.startswith("DELETE FROM agentinvocation") and not changed_before_delete:
+            changed_before_delete.append(True)
+            with factory.begin() as session:
+                session.execute(update(AgentInvocation).values(**changed))
+
+    event.listen(engine, "before_cursor_execute", before_delete)
+    try:
+        with factory.begin() as session:
+            deleted = DatabaseCleanupRepository.delete_agent_invocations(session, "2020-01-01 00:00:00", 100)
+    finally:
+        event.remove(engine, "before_cursor_execute", before_delete)
+    assert changed_before_delete == [True]
+    assert deleted == 0
+    with factory() as session:
+        record = session.scalars(select(AgentInvocation)).one()
+        assert all(getattr(record, key) == value for key, value in changed.items())
+
+
+def _delete_history_chat(factory, chat_id, asynchronous):
+    """
+    用真实同步或异步事务删除一个会话行，异步入口遵循原有最新行选择语义。
+
+    :param factory: 只连接当前测试临时数据库的同步会话工厂
+    :param chat_id: 同步删除的精确行，异步删除从该行获取会话及主体
+    :param asynchronous: 是否通过独立异步引擎执行暂存删除
+    """
+    if not asynchronous:
+        with factory.begin() as session:
+            AgentChatOper(session).delete_by_id(chat_id)
+        return
+    with factory() as session:
+        row = session.get(AgentChat, chat_id)
+        session_id, user_id = row.session_id, row.user_id
+
+    async def delete():
+        """
+        异步会话和连接池只存活于当前事件循环，提交后释放全部连接。
+        """
+        engine = create_async_engine(factory.kw["bind"].url.set(drivername="sqlite+aiosqlite"))
+        try:
+            async with AsyncSession(engine) as session:
+                assert await AgentChatOper(session).async_stage_delete(session_id, user_id)
+                await session.commit()
+        finally:
+            await engine.dispose()
+
+    asyncio.run(delete())
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_explicit_duplicate_delete_preserves_surviving_canonical_receipts(history, asynchronous):
+    """
+    显式删除一条遗留重复行保留规范行及全部工具回执，删除最后一行才回收终态。
+    """
+    repository, factory = history
+    identity = str(uuid4())
+    admitted = _admit(repository, "explicit-duplicate", "alice", identity, _request())
+    with factory.begin() as session:
+        duplicate = AgentChat(session_id="explicit-duplicate", user_id="alice", display_messages=[],
+            created_at="2000-01-01 00:00:00", updated_at="2000-01-01 00:00:00")
+        session.add(duplicate)
+        for status in ("succeeded", "failed", "pending", "running", "unknown"):
+            receipt = _terminal_invocation("explicit-duplicate")
+            receipt.invocation_id, receipt.status = status, status
+            session.add(receipt)
+        session.flush()
+        duplicate_id = duplicate.id
+    _delete_history_chat(factory, duplicate_id, asynchronous)
+    assert repository.read(admitted.snapshot.version, (identity,)).receipts[0].state == "accepted"
+    with factory() as session:
+        assert session.scalars(select(AgentChat.id)).all() == [admitted.snapshot.version.chat_id]
+        assert len(session.scalars(select(AgentInvocation)).all()) == 5, "存活规范行的工具回执必须完整保留"
+    _delete_history_chat(factory, admitted.snapshot.version.chat_id, asynchronous)
+    with factory() as session:
+        assert session.scalars(select(AgentChat.id)).all() == []
+        assert set(session.scalars(select(AgentInvocation.status))) == {"running", "unknown"}
+
+
+def test_explicit_receipt_delete_rechecks_new_duplicate_at_delete(history):
+    """
+    显式删除选出单行后另一连接提交新重复行，回执实际 DELETE 仍重新检查剩余归属。
+    """
+    from sqlalchemy import event
+
+    repository, factory = history
+    prepared = repository.prepare("new-duplicate", "alice")
+    with factory.begin() as session:
+        session.add(_terminal_invocation("new-duplicate"))
+    engine = factory.kw["bind"]
+    raced = []
+
+    def before_delete(_connection, _cursor, statement, _parameters, _context, _executemany):
+        """
+        在真实回执 DELETE 执行前由独立连接提交遗留重复行。
+        """
+        if statement.startswith("DELETE FROM agentinvocation") and not raced:
+            raced.append(True)
+            with factory.begin() as session:
+                session.add(AgentChat(session_id="new-duplicate", user_id="alice", display_messages=[]))
+
+    event.listen(engine, "before_cursor_execute", before_delete)
+    try:
+        _delete_history_chat(factory, prepared.version.chat_id, False)
+    finally:
+        event.remove(engine, "before_cursor_execute", before_delete)
+    assert raced == [True]
+    with factory() as session:
+        assert session.get(AgentChat, prepared.version.chat_id) is None
+        assert len(session.scalars(select(AgentChat)).all()) == 1
+        assert len(session.scalars(select(AgentInvocation)).all()) == 1
