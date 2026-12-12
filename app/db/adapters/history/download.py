@@ -345,11 +345,44 @@ class SessionDownloadHistoryRepository:
     把 API 请求持有的 Session 适配为下载历史查询和暂存端口。
     """
 
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[DownloadHistorySnapshot], int]:
+        """
+        在调用方异步会话中读取合并后的通知上下文页，不提交或修改历史。
+
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 可选媒体类型筛选
+        :param keyword: 可选字面包含关键词
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 脱离 ORM 的最新记录快照及去重后的总数
+        """
+        if not isinstance(self._session, AsyncSession):
+            raise RuntimeError("通知上下文查询需要 AsyncSession")
+        records, total = await DownloadHistoryOper(self._session).async_template_page(
+            page=page, count=count, media_type=media_type, keyword=keyword, latest_only=latest_only,
+        )
+        return [_project_history(record) for record in records], total
+
     def __init__(self, session: Union[Session, AsyncSession]) -> None:
         """
         保存由请求依赖独占的数据库 Session。
         """
         self._session = session
+
+    async def async_get(self, history_id: int) -> Optional[DownloadHistorySnapshot]:
+        """
+        按主键读取下载快照，不向应用层暴露 ORM 对象。
+
+        :param history_id: 下载历史主键
+        :return: 不可变下载快照；不存在时为空
+        """
+        if not isinstance(self._session, AsyncSession):
+            raise RuntimeError("下载历史异步查询需要 AsyncSession")
+        record = await DownloadHistoryOper(self._session).async_get_by_id(history_id)
+        return _project_history(record) if record else None
 
     async def async_list_by_page(
         self,

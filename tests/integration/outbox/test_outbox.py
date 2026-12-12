@@ -59,6 +59,40 @@ class _Staged:
     created = True
 
 
+@pytest.mark.parametrize("subscription", [False, True])
+def test_pre_marker_notification_snapshot_remains_frozen(monkeypatch, subscription: bool) -> None:
+    """
+    升级前缺少内容标记的持久快照恢复后，配置变化也不重新执行模板。
+    """
+    from app.application.messaging.message import MessageTemplateHelper
+    from app.schemas.types import ContentType
+
+    payload = Message(
+        ctype=ContentType.DownloadAdded, title="升级前标题", text="升级前正文", rich_message="升级前富文",
+    ).model_dump(mode="json")
+    payload.pop("content_generated")
+    claimed = ClaimedOutboxMessage(1, "frozen:v1", DOWNLOAD_NOTIFICATION_TOPIC, {"message": payload}, 1, 2)
+    template_read = Mock(side_effect=AssertionError("冻结快照不得读取更新后的配置"))
+    monkeypatch.setattr(MessageTemplateHelper, "_get_template", template_read)
+    delivered = []
+
+    def deliver(_claim, notification):
+        """
+        通过正式内容入口检查恢复消息并收集最终文本。
+        """
+        rendered = MessageTemplateHelper.render(notification, current_time="2026-12-07 00:00:00")
+        delivered.append(rendered)
+
+    monkeypatch.setattr(outbox_runtime, "_deliver_outbox_notification", deliver)
+    outbox_runtime._dispatch_notification(claimed, subscription=subscription)
+    assert len(delivered) == 1
+    assert delivered[0].content_generated is True
+    assert (delivered[0].title, delivered[0].text, delivered[0].rich_message) == (
+        "升级前标题", "升级前正文", "升级前富文",
+    )
+    template_read.assert_not_called()
+
+
 def test_subscription_and_outbox_intent_commit_together() -> None:
     """
     业务行与 intent 均 stage 成功后才允许同一次 commit。

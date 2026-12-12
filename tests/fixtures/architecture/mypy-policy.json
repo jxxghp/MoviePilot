@@ -19,7 +19,7 @@
     "mypy-click.*,fastapi.*": {
       "follow_imports": "silent"
     },
-    "mypy-langchain.*,langchain_core.*,langgraph.*,starlette.*": {
+    "mypy-jinja2.*,langchain.*,langchain_core.*,langgraph.*,starlette.*": {
       "follow_imports": "silent"
     },
     "mypy-lxml.*,Pinyin2Hanzi.*,anitopy.*,apscheduler.*,boto3.*,botocore.*,cloakbrowser.*,cn2an.*,http_ece.*,moviepilot_rust.*,oss2.*,pillow_avif.*,py_vapid.*,pyquery.*,pystray.*,smbclient.*,smbprotocol.*,telegramify_markdown.*,torrentool.*": {

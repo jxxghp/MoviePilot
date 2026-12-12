@@ -5,8 +5,9 @@
 from typing import Any, Dict, List, Optional, cast
 
 from sqlalchemy import delete as sqlalchemy_delete
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy import update as sqlalchemy_update
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.db.base import DbOper
@@ -15,7 +16,9 @@ from app.db.oper.query import (
     descending,
     enum_values,
     execute_page,
+    execute_template_page,
     literal_contains,
+    media_group_keys,
     media_identity_conditions,
     music_type_condition,
 )
@@ -32,6 +35,35 @@ class DownloadHistoryOper(DbOper):
     下载历史管理
     """
 
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[DownloadHistory], int]:
+        """
+        只读通知上下文选择器按媒体身份合并记录，再统计和分页。
+
+        :param page: 从一开始的页码
+        :param count: 当前页记录上限
+        :param media_type: 电影、电视剧或音乐；为空时不限类型
+        :param keyword: 标题或种子名的字面包含关键词
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 每个媒体身份最新的记录和去重后的总数
+        """
+        conditions = [DownloadHistory.type == media_type] if media_type else []
+        if keyword:
+            conditions.append(or_(literal_contains(DownloadHistory.title, keyword), literal_contains(DownloadHistory.torrent_name, keyword)))
+        order = [func.coalesce(DownloadHistory.date, "").desc(), DownloadHistory.id.desc()]
+        groups = media_group_keys(
+            record_id=DownloadHistory.id, media_type=DownloadHistory.type, media_source=DownloadHistory.media_source,
+            media_id=DownloadHistory.media_id, title=DownloadHistory.title, year=DownloadHistory.year,
+            season=DownloadHistory.seasons, music_type=DownloadHistory.music_type,
+        )
+        return cast(tuple[list[DownloadHistory], int], await self._execute_async_query(
+            lambda session: execute_template_page(
+                session, DownloadHistory, groups, order, conditions, page, count, latest_only=latest_only,
+            )
+        ))
+
     def get_by_id(self, record_id: int) -> Optional[DownloadHistory]:
         """
         按稳定记录 ID 读取单条下载历史。
@@ -44,6 +76,25 @@ class DownloadHistoryOper(DbOper):
                 ).scalars().first()
             ),
         )
+
+    async def async_get_by_id(self, record_id: int) -> Optional[DownloadHistory]:
+        """
+        在异步会话内按稳定主键读取下载历史。
+
+        :param record_id: 下载历史主键
+        :return: 匹配记录；不存在时为空
+        """
+        async def query(session: AsyncSession) -> Optional[DownloadHistory]:
+            """
+            执行单条有界查询。
+
+            :param session: 调用方异步会话
+            :return: 匹配的下载记录
+            """
+            result = await session.execute(select(DownloadHistory).where(DownloadHistory.id == record_id))
+            return cast(Optional[DownloadHistory], result.scalar_one_or_none())
+
+        return await self._execute_async_query(query)
 
     def query(
         self,

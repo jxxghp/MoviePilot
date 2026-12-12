@@ -412,6 +412,152 @@ Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` �
 该凭据不适用于普通 REST/MCP，小组件接口也不加入 Agent 工具目录；
 详见[授权、权限与快照协议](widgets.md)。主登录凭据不得交给系统扩展。
 
+### 通知文字模板管理
+
+以下 REST 管理入口均要求系统管理员，沿用 `Response` envelope；本次不增加 MCP operation。
+`NotificationTemplates` 仍为单个系统配置项，值为四场景（`organizeSuccess`、`downloadAdded`、
+`subscribeAdded`、`subscribeComplete`）到文字模板对象的映射。对象仅允许 `title`、`text`、
+`rich_message` 三个字符串字段。自定义富文本固定采用受限 HTML；系统或插件业务消息继承的
+Markdown 在后端保留其内部格式。配置、默认源码、预览与试发请求及响应均不暴露格式标识字段。
+缺省继承代码默认来源，空字符串显式清空，`null`、未知字段、
+未知场景和旧 Python/JSON 源码字符串均拒绝。
+标题和普通正文至少保留一个非空来源，可继承默认；仅提供富文本而显式清空两者的草稿无效。
+
+- `GET /api/v1/system/setting/NotificationTemplates` 返回 `data: {value}`。通知模板编辑器通过下方 context 接口读取完整配置及其修订标识。
+- `POST /api/v1/system/setting/NotificationTemplates?expected_revision=<revision>` 的 JSON body
+  直接为完整场景映射。保留其他场景，删除字段表示恢复默认，空场景对象表示整场景默认。
+  保存重新校验全部字段、Jinja2 语法和静态 HTML，拒绝没有标题及普通正文来源的配置；在同一短事务核对修订并提交一条配置记录，过期返回 HTTP 409。
+  省略修订拒绝保存。通用 `/system/settings` 与 `config.system.update` 更新该项也必须提供
+  既有 `expected_revision` 字段，合并操作同样校验最终完整映射，不能绕过约束。
+- `GET /api/v1/system/notification/template/{template_type}/context` 返回 `defaults`、`source_label`
+  和变量路径目录 `variables: ["title_year", "season_fmt", ...]`，不提供示例、变量说明或类型标签。
+  每个场景固定使用各自来源，`source_label` 只用于展示来源名称，不提供来源切换参数。
+  默认模板由代码维护，不写回用户配置。响应同时返回
+  `configuration: {value, revision}`，其中 `value` 为四场景完整已保存配置，未配置时为 JSON `null`；
+  `revision` 从同一次读取的原始持久值生成，`value` 只导出三字段配置。打开编辑器仅需此请求初始化配置和上下文，不再单独查询 `/system/setting/NotificationTemplates`；保存仍提交完整映射并携带该修订号。
+  记录列表与预览继续独立查询，初始化不会自动渲染或投递。
+  仅管理员可用；有真实记录时另返回 `default_record: {id, label, media_type?}`，与列表选项共用结构。
+  `id` 为字符串，`label` 为标题及年份，只返回最小展示投影，不返回完整业务模型或覆盖值；
+  无记录时正常返回 `success: true` 并省略 `default_record`，前端等待选择记录或填写公开覆盖值，不自动调用试发。
+  最近记录按来源的 `date` 倒序、`id` 倒序确定：`organizeSuccess` 使用成功整理历史的整理时间，
+  `downloadAdded` 使用下载历史的记录创建时间，`subscribeAdded` 使用当前订阅的创建时间，
+  `subscribeComplete` 使用订阅历史的完成时间。四种场景均按 options 的排序直接读取首条，
+  不限制媒体类型。`media_type` 保留记录的真实类型，缺失时省略，未知类型按全部查询。
+  记录在描述后被删除时，预览仍返回原有记录不存在错误，需重新获取或选择。
+- `GET /api/v1/system/notification/template/{template_type}/context/options` 接受
+  `query`（最多 100 字符）、`page`（默认 1）和 `count`（默认 20，上限 100）。
+  `organizeSuccess`、`downloadAdded`、`subscribeAdded`、`subscribeComplete` 分别固定查询
+  成功整理历史、下载历史、当前订阅、已完成订阅，来源完全由路径中的场景决定。
+  四种来源共用 `media_type=电影|电视剧|音乐` 筛选，省略表示全部类型。
+  查询先按媒体身份合并，再按业务时间、主键倒序分页，每组仅保留最新记录。
+  关键词在数据库中按标题作字面包含匹配，下载来源也匹配种子名；不解释通配符或搜索文件路径。
+  返回 `{items: [{id, label, media_type?}], page, count, total}`，总数为同一筛选范围的媒体组数。
+  普通历史与订阅列表继续采用各自既有查询合同。
+- `POST /api/v1/system/notification/template/preview` 接受下例完整草稿；预览无保存、入队或发送副作用。
+- `POST /api/v1/system/notification/template/test` 接受相同草稿并增加 `target: "all"`，重新渲染后调用
+  正式通知发送入口，保留既有通知开关、授权、接收范围和结果记录。返回 `{accepted, preview}`；
+  `accepted` 只表示已受理，不能据此宣称所有渠道已送达。非法草稿不发送。
+
+```json
+{
+  "template_type": "downloadAdded",
+  "template": {"title": "{{ title_year }} 开始下载", "text": "站点：{{ site_name }}"},
+  "format": "rich",
+  "channel": "telegram",
+  "context": {"record_id": "13"}
+}
+```
+
+无真实记录时可以省略 `record_id` 并输入非空的公开变量 `context.overrides` 进行预览；
+记录仅从 `template_type` 对应的固定来源加载，预览和试发输入不接受 `source_id`。
+模板能否成功渲染取决于覆盖值是否满足所用变量。
+空选择且没有覆盖值返回 HTTP 400，不能把空上下文伪装成真实样例。
+覆盖值仅允许有界公开标量或标量数组，不接受身份、路径、渠道配置和任意对象。
+上下文及覆盖值不进入持久配置，所选记录中的账号和投递绑定不用于测试收件人。
+
+预览结果为 `{valid, empty, errors, message, variables, variable_values, fallback_reason?, encoded_chunks}`。
+`variable_values` 是本次预览实际使用的安全 JSON 上下文，合并记录与 `context.overrides` 后再次
+应用正式 `project_context` 投影，顶层仅来自公开字段白名单和批准的对象入口。它保留嵌套对象、
+数组、数字、布尔、空字符串与 `null`，缺失键表示当前上下文未提供；不会补出目录中的所有变量。
+可用变量列表仅展示路径及从 `variable_values` 读取的当前值；缺失时显示 `null`，
+不在目录重复返回变量值，也不维护额外的字段说明表。
+例如 `{"title_year":"覆盖标题","season_fmt":"S02","__mediainfo__":{"title":"电影"}}`，
+前端可在本地读取 `variable_values.title_year` 或沿 `__mediainfo__.title` 路径读取值。
+使用实际 Jinja 根名称，不提供 `media.title` 等额外别名，不求值方法、过滤器或循环局部变量。
+模板语法、渲染或富文本转换失败但已成功构造上下文时，响应仍带同一快照；非法上下文等
+HTTP 400 请求不返回快照。失败响应统一为 `message: null`，不返回未通过校验的草稿正文；
+可选响应字段保留 JSON `null`。显式试发的嵌套 `preview` 使用相同结构。
+`context` 描述接口仍只提供默认记录引用和变量目录，不返回 `variable_values`；记录选择、草稿或
+覆盖值变化后复用下一次预览响应刷新缓存，鼠标移动无需请求后端。构造快照不增加记录查询，
+不从外部补查数据，不包含完整业务对象、凭据、文件路径或对象方法，不触发发送。
+`errors` 用 `field: title|text|rich_message` 定位编辑区，富文本格式问题也定位 `rich_message`，仅在能定位到原始模板时返回从 1 开始的行列。渲染后 HTML 或静态分支转换改变了错误位置时只标明字段。
+`message.format` 是实际使用格式；富文本不可用时返回普通标题和正文及降级原因。
+`encoded_chunks` 使用正式 Telegram 转换和分段规则，只供协议诊断，不能直接插入浏览器 DOM。
+四个系统模板的富文预览返回 `message.format="rich"`、经过校验的非空 `html` 及可读 `fallback_text`。合法的空标记使用普通图文。
+前端根据实际源文字段展示，不猜测内容类型，也不执行 `encoded_chunks`。
+富文视图不返回普通系统图片；最终 `message.format="plain"` 时返回普通图文分支使用的
+`image`（如有），包括富文为空而降级为 plain 的情况，不按富文源格式判断图片。
+HTML 仅供 Telegram，其他渠道继续使用普通标题、正文或其结构化内容。
+白名单保留 `p,b,strong,i,em,u,s,del,code,br,hr,a,table,caption,thead,tbody,tfoot,tr,th,td`，
+并支持 `ins,strike,mark,sub,sup,h1,h2,h3,h4,h5,h6,footer,pre,ul,ol,li,input,blockquote,aside,cite,img,tg-spoiler,details,summary`。
+链接 `href` 和图片必填 `src` 仅接受绝对 HTTP(S) URL，无凭据、控制字符或非法端口。图片作为独立块，
+只允许位于根部、列表项、引用或折叠正文，保留 `html` 中的源顺序；不将内嵌图复制到 `message.image`。
+图片不接受尺寸、alt、style 或事件属性。仅图片的纯文本回退为独立行“图片：URL”。
+锚点的纯文本回退保留“文字（URL）”；文字本身就是 URL 时不重复地址。
+
+`pre` 无属性；仅其直接子 `code` 支持 `class="language-标识"`，标识受宿主 `[A-Za-z0-9_+-]{1,64}` 限制。
+列表直接子只允许 `li` 和空白；`ol` 支持 `start/type/reversed`，有序列表的直接 `li` 支持 `value/type`。
+编号样式仅 `1/a/A/i/I`，编号受宿主有符号 32 位整数限制（并非 Telegram 官方数值范围）。
+任务项仅支持位于 `li` 首个有效位置的一个 `input type="checkbox"`，可带布尔 `checked`，预览只读。
+`blockquote` 可带布尔 `expandable`，`aside` 正文仅行内；无属性 `cite` 必须直接位于引用末尾且至多一个。
+`details` 可带布尔 `open`，必须有唯一、首位的直接 `summary`，标题仅行内，正文可含合法块。
+表格可位于根部、列表项、引用或折叠正文；保留布尔 `bordered/striped/compact` 和单元格
+`colspan/rowspan`（1–100），包括跨行占用在内最多 20 列，单元格禁止块与媒体。
+无跨行单元格的表格只在完整行之间分段，单行连同表格上下文超限时拒绝发送，不把后半行移到前列。
+含跨行单元格的表格整体保持在一个分段，不能完整容纳时拒绝发送，不把后续行改成独立表格。
+其余任意属性、class、style、事件、表单及特殊链接协议均拒绝。
+
+HTML 动态文本及属性自动转义，静态标签、宏和捕获块保留转义语义；禁止 `safe` 和修改 autoescape。
+保存、预览和试发按路径检查标签、属性及可确定的 HTML 结构。重复条件在同一变量作用域内采用一致的选值。
+静态路径组合最多 128 条，超限拒绝草稿。宏和捕获块生成的结构按实际插入位置校验，动态 `src`、编号和最终结构均在渲染后复验。源文最多 128 KiB、
+5000 解析事件，词法扫描深度最多 64 层；完整结构遵守官方 16 层协议嵌套限制。
+各 Telegram 分段保守限制规范源码 32 KiB、500 区块（含嵌套块、列表项、表格行及隐式段落）、50 媒体。
+代码块、引用和折叠整体分段；列表只在完整 `li` 边界拆分，显式保留后段编号、倒序和样式，
+每张图仅出现一次。不能安全分段的语义容器返回可定位的 `rich_message` 错误；不截断标签或实体。
+分段增量成本由共同领域规则单次扫描产生，每段仍完整复验。公开 `poster/backdrop` 变量从记录已有
+图片摘要及记录已有的 `media_source/media_id` 复用正式上下文构建器，媒体身份保留在
+`__mediainfo__` 的展示快照；无记录时可显式覆盖公开图片字段，不从外部补查元数据。
+连接阶段明确未提交的分段可有限重试。仅明确平台 400/404 拒绝可回退一次可读纯文本；未知、超时和 5xx 不追加发送，部分成功不整体重发，
+429 沿用有限冷却。即时发送的拒绝回退将完整纯文本一次提交给 `sendMessage`，不分段、也不携带普通
+系统图片；正文超过普通消息的 4096 字符上限时，回退仍会失败，不能保证长文降级送达。
+tracked/outbox 仅为单段且回退正文不超过 4096 字符的富文保留纯文本回退，将 HTML 格式、实际载荷
+和安全回退纳入分段摘要，保留已确认与未知进度。
+普通视图也校验完整富文本草稿；任一字段失败不使用正式通知的默认回退冒充草稿有效。
+
+正式通知和预览使用同一个有界 Jinja 沙箱。对象属性、循环、常用过滤器及字典只读查询继续可用；
+`__meta__`、`__mediainfo__`、`__torrentinfo__`、`__transferinfo__`、`__episodes_info__`
+仅公开批准展示字段的独立快照，不提供真实业务对象或其方法。凭据、私有字段、原始元数据、
+文件路径及路径列表不可读取；显式访问隐藏字段产生字段错误。记录预览仅提供历史 DTO 已保存的信息，
+订阅的音频格式和音质筛选不作为实际音频参数展示，缺少音频事实时保持未知。
+通过正式构建器派生大小与订阅后缀并清洗种子描述；下载历史有受支持的 `note.music` 版本化快照时，
+恢复媒体及解析值对象再安全投影，预览专辑、艺术家与音质与正式通知一致，旧记录回退摘要。
+变量目录展示当前可用的安全对象路径，不从外部补查缺失数据。
+`attr`、`format`、`safe` 过滤器、
+字符串 `%` 格式化、业务方法与容器修改不开放。依赖这些危险能力的历史模板需要调整，
+迁移在转换旧字面量后还会执行新运行时的静态语法校验；不兼容场景以 `incompatible_template`
+恢复默认并记录原文，避免旧模板阻塞其他场景保存。模板在真实上下文中的渲染预算仍独立检查。
+升级迁移逐字段识别 V3 原始默认文案并保留继承，仅保存用户改动。
+旧配置中非空 `rich_message` 采用原有 Markdown 合同，迁移恢复该场景默认并以
+`legacy_rich_message` 原因记录原文，不把旧富文本直接解释成 HTML；可靠的普通文字字段
+仍按场景整体转换，超过新字段 32768 字符上限的场景以 `field_too_long` 恢复默认并记录原文，
+不会留下新运行时拒绝且阻塞其他场景保存的配置；其余无法可靠转换的场景恢复默认。
+
+每字段源码最多 32768 字符，语法树最多 4096 节点／64 层；上下文最多 10000 节点／16 层，
+累计文本及字段输出各限制为 131072 字符，整数最多 128 位。每字段执行预算为 50000 步，
+覆盖无输出循环、比较、过滤器、容器与中间值，包括原生 range 归约及 `loop.changed` 比较；
+缩进按原生分行规则预检总长度，等长替换和纯标量比较不误用放大限制。模板调用最多嵌套 32 层。超限返回字段诊断，
+正式通知放弃全部定制后按既有规则整体回退默认内容；不启动超时后仍在运行的线程或进程。
+
 ### 通知配置与交互身份
 
 渠道用户和管理员统一在“消息 & 交互 → 消息渠道”右侧的“渠道授权”弹窗管理。`GET /api/v1/authorization/`

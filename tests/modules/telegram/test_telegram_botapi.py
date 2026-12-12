@@ -37,6 +37,38 @@ def post_res():
         yield mock_post
 
 
+@pytest.mark.parametrize("body", [
+    {"ok": False, "error_code": 400, "description": "format rejected"},
+    {"ok": True, "result": {"message_id": 7}},
+])
+def test_http_server_error_cannot_masquerade_as_confirmed_rejection_or_success(post_res, body):
+    """
+    HTTP 5xx 不可信正文不能伪装成确定格式拒绝或成功，以免触发重复补发。
+    """
+    post_res.return_value = _response(body, status_code=503)
+    with pytest.raises(TelegramApiError) as error:
+        TelegramBotApi("1:abc").send_rich_message(chat_id=1, rich_message={"html": "<b>值</b>"})
+    assert error.value.error_code == 503
+
+
+@pytest.mark.parametrize("response", [
+    None, _response(None, status_code=400), _response(None, status_code=404),
+    _response([]), _response({"error_code": 400}), _response({"ok": "false", "error_code": 400}),
+])
+def test_unconfirmed_rich_response_cannot_trigger_resend(post_res, response):
+    """
+    无响应、代理错误页及无效的 Bot API 信封都不能确认平台拒绝了已发送的请求。
+
+    :param post_res: 捕获请求的离线 HTTP 替身
+    :param response: 缺失或无法确认的协议响应
+    """
+    post_res.return_value = response
+    with pytest.raises(TelegramNetworkError) as error:
+        TelegramBotApi("1:abc").send_rich_message(chat_id=1, rich_message={"html": "<b>值</b>"})
+    assert error.value.submitted is True
+    post_res.assert_called_once()
+
+
 def test_default_api_uses_official_host_and_proxy(post_res):
     """
     官方地址走全局代理，自定义地址只取主机并跳过代理。
