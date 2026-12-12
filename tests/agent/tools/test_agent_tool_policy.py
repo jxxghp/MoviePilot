@@ -1115,12 +1115,15 @@ def test_system_settings_coerced_show_secrets_requires_sensitive_policy(argument
         {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": 0}},
         {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "no"}},
         {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "off"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "maybe"}},
         {"operation_id": "config.system.get", "body": '{"setting_key": "API_TOKEN", "show_secrets": false}'},
+        {"operation_id": "config.system.get", "body": "{not-valid-json"},
+        {"operation_id": "config.system.get", "body": '["not-a-mapping"]'},
     ],
 )
 def test_system_settings_falsy_coerced_show_secrets_stays_safe_read(arguments: dict[str, object]) -> None:
     """
-    明确解析为 False 的 show_secrets 写法仍维持普通只读策略，不误触发敏感确认。
+    解析为 False、非法布尔文本或非对象字符串 body 均维持普通只读策略，不误触发敏感确认。
     """
     policy = DEFAULT_TOOL_POLICY_REGISTRY.resolve(
         tool_name="moviepilot_api",
