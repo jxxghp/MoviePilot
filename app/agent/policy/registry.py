@@ -2,7 +2,10 @@
 工具策略例外与参数级策略解析。
 """
 
-from typing import Any, Mapping
+import json
+from typing import Any, Mapping, Optional
+
+from pydantic import TypeAdapter, ValidationError
 
 from app.agent.policy.api import resolve_api_operation
 from app.agent.policy.contracts import (
@@ -17,11 +20,56 @@ from app.agent.policy.contracts import (
 
 # 这些非管理员读取在运行时解析为强制 SAFE_READ；管理员门禁仍沿用原有授权事实源。
 SAFE_READ_TOOL_NAMES: frozenset[str] = frozenset({"knowledge_search", "knowledge_read"})
+# 与 API 合同及 FastAPI 查询参数共用 Pydantic 布尔转换语义，防止真值写法绕过判敏。
+_BOOL_FLAG_ADAPTER: TypeAdapter[bool] = TypeAdapter(bool)
+
+
+def _mapping_payload(value: Any) -> Optional[Mapping[str, Any]]:
+    """
+    提取对象或 JSON 对象字符串形式的参数容器。
+
+    :param value: 工具参数中的 ``query`` 或 ``body`` 原始值
+    :return: 解析得到的映射对象；非对象输入或 JSON 解析失败时返回 None
+    """
+    if isinstance(value, Mapping):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+        if isinstance(parsed, Mapping):
+            return parsed
+    return None
+
+
+def _is_truthy_bool_flag(value: Any) -> bool:
+    """
+    判断参数值在 Pydantic/FastAPI 布尔解析下是否为 True。
+
+    :param value: 待检查的开关字段原始值
+    :return: 会被解析为 True 时返回 True；False、None 或非法类型返回 False
+    """
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    try:
+        return _BOOL_FLAG_ADAPTER.validate_python(value) is True
+    except ValidationError:
+        return False
 
 
 def requests_system_setting_secrets(arguments: Mapping[str, Any]) -> bool:
     """
     判断结构化 API 参数是否请求读取未脱敏系统设置。
+
+    同时识别查询参数、对象或 JSON 字符串形式的请求体，以及会被执行器或 FastAPI
+    转换为布尔真值的写法（如 ``"true"``、``"1"``、``1``、``"yes"``、``"on"``），
+    避免模型通过类型转换绕过人工确认或回执脱敏。
+
+    :param arguments: 原始或已规范化的 ``moviepilot_api`` 调用参数
+    :return: 请求返回未脱敏系统设置值时返回 True
     """
     if str(arguments.get("operation_id") or "") not in {
         "config.system.get",
@@ -29,8 +77,8 @@ def requests_system_setting_secrets(arguments: Mapping[str, Any]) -> bool:
     }:
         return False
     for location in ("body", "query"):
-        values = arguments.get(location)
-        if isinstance(values, Mapping) and values.get("show_secrets") is True:
+        values = _mapping_payload(arguments.get(location))
+        if values is not None and _is_truthy_bool_flag(values.get("show_secrets")):
             return True
     return False
 

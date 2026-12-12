@@ -96,18 +96,22 @@ class AgentPolicyMiddleware(AgentMiddleware):
         tool_calls = messages[-1].tool_calls or []
         sensitive_call = None
         sensitive_tool = None
+        sensitive_arguments: dict[str, Any] | None = None
         for tool_call in tool_calls:
             arguments = tool_call.get("args")
             tool = self._tools.get(tool_call.get("name"))
-            if (
-                isinstance(tool, MoviePilotApiTool)
-                and isinstance(arguments, dict)
-                and requests_system_setting_secrets(arguments)
-            ):
+            if not (isinstance(tool, MoviePilotApiTool) and isinstance(arguments, dict)):
+                continue
+            try:
+                normalized_arguments = tool.canonical_arguments(arguments)
+            except (TypeError, ValueError):
+                normalized_arguments = arguments
+            if requests_system_setting_secrets(normalized_arguments):
                 sensitive_call = tool_call
                 sensitive_tool = tool
+                sensitive_arguments = normalized_arguments
                 break
-        if sensitive_call is None or sensitive_tool is None:
+        if sensitive_call is None or sensitive_tool is None or sensitive_arguments is None:
             return None
 
         confirmation_handler = (
@@ -120,7 +124,7 @@ class AgentPolicyMiddleware(AgentMiddleware):
         else:
             confirmation_message = await confirmation_handler(
                 sensitive_tool,
-                sensitive_call.get("args") or {},
+                sensitive_arguments,
             )
 
         paused_messages: list[AnyMessage] = [

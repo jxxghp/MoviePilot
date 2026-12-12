@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from pydantic import BaseModel, Field
 
 import app.agent.orchestrator as agent_module
@@ -1073,3 +1073,225 @@ def test_main_agent_preserves_memory_middleware_order() -> None:
     assert memory_middleware.user_memory_dir == str(
         agent_module.agent_runtime_manager.get_user_memory_dir("user-1")
     )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "true"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "1"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": 1}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "yes"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "on"}},
+        {"operation_id": "config.system.describe", "query": {"setting_key": "API_TOKEN", "show_secrets": "true"}},
+        {"operation_id": "config.system.get", "body": '{"setting_key": "API_TOKEN", "show_secrets": true}'},
+        {"operation_id": "config.system.get", "body": '{"setting_key": "API_TOKEN", "show_secrets": "1"}'},
+    ],
+)
+def test_system_settings_coerced_show_secrets_requires_sensitive_policy(arguments: dict[str, object]) -> None:
+    """
+    可被执行器或 FastAPI 转为 True 的 show_secrets 写法与 JSON 字符串 body 都必须命中敏感读取策略。
+    """
+    policy = DEFAULT_TOOL_POLICY_REGISTRY.resolve(
+        tool_name="moviepilot_api",
+        arguments=arguments,
+        requires_admin=True,
+    )
+
+    assert policy.migration_state is MigrationState.ENFORCED
+    assert policy.effect is ActionEffect.SENSITIVE_READ
+    assert policy.required_role is PrincipalRole.SYSTEM_ADMIN
+    assert policy.confirmation is ConfirmationMode.REQUIRED
+    assert policy.result_sensitivity is ResultSensitivity.SECRET
+    assert policy.background_allowed is False
+    assert policy.subagent_allowed is False
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "false"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "0"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": 0}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "no"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "off"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "maybe"}},
+        {"operation_id": "config.system.get", "body": '{"setting_key": "API_TOKEN", "show_secrets": false}'},
+        {"operation_id": "config.system.get", "body": "{not-valid-json"},
+        {"operation_id": "config.system.get", "body": '["not-a-mapping"]'},
+    ],
+)
+def test_system_settings_falsy_coerced_show_secrets_stays_safe_read(arguments: dict[str, object]) -> None:
+    """
+    解析为 False、非法布尔文本或非对象字符串 body 均维持普通只读策略，不误触发敏感确认。
+    """
+    policy = DEFAULT_TOOL_POLICY_REGISTRY.resolve(
+        tool_name="moviepilot_api",
+        arguments=arguments,
+        requires_admin=True,
+    )
+
+    assert policy.migration_state is MigrationState.ENFORCED
+    assert policy.effect is ActionEffect.SAFE_READ
+    assert policy.confirmation is ConfirmationMode.NONE
+    assert policy.result_sensitivity is ResultSensitivity.PRIVATE
+
+
+@pytest.mark.parametrize(
+    "raw_args",
+    [
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "true"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": 1}},
+        {
+            "operation_id": "config.system.describe",
+            "path_params": {"setting_key": "API_TOKEN"},
+            "query": {"show_secrets": "1"},
+        },
+        {"operation_id": "config.system.get", "body": '{"setting_key": "API_TOKEN", "show_secrets": true}'},
+    ],
+)
+def test_sensitive_pause_blocks_coerced_and_json_string_body_secret_reads(raw_args: dict[str, object]) -> None:
+    """
+    中间件暂停检查必须按执行合同规范化参数，阻止布尔强转与字符串请求体绕过人工确认。
+    """
+    tool = MoviePilotApiTool(session_id="session-1", user_id="1")
+    confirmation_handler = AsyncMock(return_value="请回复确认")
+    context = ToolPolicyContext(
+        session_id="session-1",
+        user_id="1",
+        origin=ToolOrigin.AGENT_INTERACTIVE,
+        principal_type=PrincipalType.HUMAN,
+        auth_source=AuthSource.WEB_SESSION,
+        agent_context={"is_admin": True, "secret_confirmation_handler": confirmation_handler},
+    )
+    middleware = AgentPolicyMiddleware(context=context, tools=[tool])
+    state = {
+        "messages": [
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "call-secret", "name": tool.name, "args": raw_args}],
+            )
+        ]
+    }
+
+    paused = asyncio.run(middleware.aafter_model(state, runtime=None))
+
+    assert paused is not None
+    assert paused["jump_to"] == "end"
+    confirmation_handler.assert_awaited_once()
+    called_tool, called_args = confirmation_handler.await_args.args
+    assert called_tool is tool
+    assert called_args["query"]["show_secrets"] is True
+    assert called_args["body"] is None
+
+
+def test_sensitive_pause_fails_closed_when_canonicalization_rejects_extra_field() -> None:
+    """
+    参数包含非法字段导致合同规范化失败时，敏感设置读取仍必须被暂停拦截。
+    """
+    tool = MoviePilotApiTool(session_id="session-1", user_id="1")
+    confirmation_handler = AsyncMock(return_value="敏感设置读取参数无效，未执行读取。")
+    context = ToolPolicyContext(
+        session_id="session-1",
+        user_id="1",
+        origin=ToolOrigin.AGENT_INTERACTIVE,
+        principal_type=PrincipalType.HUMAN,
+        auth_source=AuthSource.WEB_SESSION,
+        agent_context={"is_admin": True, "secret_confirmation_handler": confirmation_handler},
+    )
+    middleware = AgentPolicyMiddleware(context=context, tools=[tool])
+    state = {
+        "messages": [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call-invalid-secret",
+                        "name": tool.name,
+                        "args": {
+                            "operation_id": "config.system.get",
+                            "query": {"setting_key": "API_TOKEN", "show_secrets": "true", "unknown_flag": 1},
+                        },
+                    }
+                ],
+            )
+        ]
+    }
+
+    paused = asyncio.run(middleware.aafter_model(state, runtime=None))
+
+    assert paused is not None
+    assert paused["jump_to"] == "end"
+    confirmation_handler.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "raw_args",
+    [
+        {"operation_id": "config.system.get", "query": {"setting_key": "COOKIECLOUD_KEY", "show_secrets": "true"}},
+        {"operation_id": "config.system.get", "body": '{"setting_key": "COOKIECLOUD_KEY", "show_secrets": true}'},
+    ],
+)
+def test_agent_middleware_redacts_receipt_logs_for_coerced_secret_read(raw_args: dict[str, object]) -> None:
+    """
+    使用字符串布尔或 JSON 字符串 body 读取敏感设置时，策略编排器同样必须遮蔽回执日志。
+    """
+    secret_marker = "coerced-secret-setting-marker"
+    executor = AsyncMock()
+    executor.execute.return_value = json.dumps(
+        {"success": True, "data": {"value": secret_marker}},
+        ensure_ascii=False,
+    )
+    tool = MoviePilotApiTool(session_id="session-1", user_id="1", executor=executor)
+    tool.set_agent_context({"is_admin": True})
+    middleware = AgentPolicyMiddleware(context=_interactive_context())
+    request = SimpleNamespace(
+        tool=tool,
+        tool_call={"id": "call-coerced-secret", "name": tool.name, "args": raw_args},
+    )
+    mock_logger = MagicMock()
+
+    async def _handler(_request):
+        result = await tool._arun(**raw_args)
+        return ToolMessage(content=result, tool_call_id="call-coerced-secret")
+
+    with patch("app.agent.policy.orchestrator.logger", mock_logger):
+        result = asyncio.run(middleware.awrap_tool_call(request, _handler))
+
+    assert secret_marker in result.content
+    logged = "\n".join(str(call) for call in (mock_logger.debug.call_args_list + mock_logger.info.call_args_list))
+    assert secret_marker not in logged
+    assert '"protected_result": "***"' in logged
+
+
+def test_register_secret_confirmation_normalizes_coerced_arguments() -> None:
+    """
+    登记敏感设置确认时应把字符串 body 与布尔强转规范化为冻结参数。
+    """
+    agent = agent_module.MoviePilotAgent(
+        session_id="session-1",
+        user_id="1",
+        channel=NotificationChannel.WebAgent.value,
+        source="web-agent",
+    )
+    tool = MoviePilotApiTool(session_id="session-1", user_id="1")
+    emitted: list[str] = []
+    agent.protected_output_callback = AsyncMock()
+
+    with (
+        patch.object(agent, "_is_system_admin_context", AsyncMock(return_value=True)),
+        patch.object(agent, "_emit_output", side_effect=emitted.append),
+    ):
+        message = asyncio.run(
+            agent._register_secret_confirmation(
+                tool,
+                {"operation_id": "config.system.get", "body": '{"setting_key": "API_TOKEN", "show_secrets": "true"}'},
+            )
+        )
+
+    assert "API_TOKEN" in message
+    assert agent._pending_secret_confirmation is not None
+    assert agent._pending_secret_confirmation.arguments["query"]["setting_key"] == "API_TOKEN"
+    assert agent._pending_secret_confirmation.arguments["query"]["show_secrets"] is True
+    assert agent._pending_secret_confirmation.arguments["body"] is None
+    assert emitted == [message]
