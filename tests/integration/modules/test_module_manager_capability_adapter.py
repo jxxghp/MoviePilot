@@ -825,6 +825,128 @@ def test_shutdown_reports_unreleased_module_owner(module_manager_harness) -> Non
     assert running.stop.call_count == 2
 
 
+@pytest.mark.parametrize("catalog_first", [False, True])
+def test_disabled_music_site_policy_does_not_recreate_starting_module_manager(
+    tmp_path: Path, catalog_first: bool,
+) -> None:
+    """
+    首次读取站点资源经域名协议回调时复用启动中的目录，飞牛连接和音乐访问门禁均保持有效。
+
+    :param tmp_path: 隔离子进程配置与测试产物的临时目录
+    :param catalog_first: 是否由站点资源首次加载触发模块启动
+    """
+    body = r'''
+from unittest.mock import Mock, patch
+
+from app.adapters.network.http import RequestUtils
+from app.application.service import configure_service_directory
+from app.application.site.access import site_url_access_allowed
+from app.application.site.protocol import site_domain
+from app.runtime.capabilities.registry import CapabilityRegistry
+from app.runtime.config import settings
+from app.runtime.extensions.module import manager as manager_module
+from app.runtime.extensions.module.adapter import (
+    HOST_MODULE_SELECTOR_SCHEMAS,
+    build_host_module_registry,
+)
+from app.runtime.extensions.module.manager import ModuleManager
+from app.runtime.extensions.service import ServiceConfigHelper, configure_service_config_reader
+from app.runtime.log import logger
+from app.schemas.types import SystemConfigKey
+from app.startup.composition.site import configure_site_access_composition
+
+
+class Sites:
+    """
+    保留编译站点资源构造时经 SDK 解析域名的回调，不依赖本机扩展或真实账号。
+    """
+
+    def __init__(self):
+        """
+        读取目录前先通过真实模块调度器解析资源中的域名。
+        """
+        self.domain = site_domain("https://music.example/")
+
+    def get_indexsites(self):
+        """
+        提供只含展示信息的音乐站点目录。
+        """
+        return {self.domain: {"name": "音乐站"}}
+
+    def get_indexer(self, domain):
+        """
+        按匹配域名提供完整媒体类型声明。
+
+        :param domain: 目录匹配到的站点域名
+        :return: 纯音乐站点配置
+        """
+        assert domain == self.domain
+        return {"media_type": "music"}
+
+
+def respond(_session, method, url, **kwargs):
+    """
+    在会话传输边界回放版本、登录、用户信息和媒体库响应。
+
+    :param _session: 飞牛客户端复用的 HTTP 会话
+    :param method: HTTP 方法
+    :param url: 本次请求地址
+    :param kwargs: 客户端生成的请求选项
+    :return: 对应端点的成功响应
+    """
+    del method, kwargs
+    payloads = {
+        "/sys/version": {"version": "0.8.53", "mediasrvVersion": "0.8.23"},
+        "/user/loginByPassword": {"token": "fixture"},
+        "/user/info": {"uid": "1", "username": "fixture", "is_admin": 0},
+        "/mediadb/list": [],
+    }
+    payload = next(value for suffix, value in payloads.items() if url.endswith(suffix))
+    response = Mock(status_code=200)
+    response.json.return_value = {"code": 0, "data": payload}
+    return response
+
+
+settings.MUSIC_ENABLE = False
+settings.MUSIC_SITE_ACCESS_ENABLE = False
+sys.modules["app.application.site.sites"].SitesHelper = Sites
+configs = [{
+    "name": "fixture", "type": "trimemedia", "enabled": True,
+    "config": {"host": "http://127.0.0.1:5666/v", "username": "fixture", "password": "synthetic"},
+}]
+configure_service_config_reader(lambda key: configs if key is SystemConfigKey.MediaServers else [])
+configure_service_directory(configs=ServiceConfigHelper.get_configs, modules=lambda _type: [])
+specs = {spec.id: spec for spec in build_host_module_registry().list_specs()
+         if spec.id in {"IndexerModule", "TrimeMediaModule"}}
+registry = CapabilityRegistry(specs, kinds={"host_module"}, selector_schemas=HOST_MODULE_SELECTOR_SCHEMAS)
+configure_site_access_composition()
+
+with patch.object(manager_module, "build_host_module_registry", return_value=registry) as discover, \
+     patch("requests.Session.request", autospec=True, side_effect=respond) as transport, \
+     patch.object(logger, "error") as errors:
+    if CATALOG_FIRST:
+        Sites()
+    manager = ModuleManager()
+    try:
+        discover.assert_called_once()
+        assert ModuleManager.get_existing_instance() is manager
+        module = manager.get_running_module("TrimeMediaModule")
+        assert module is not None
+        assert module.get_init_errors() == {}
+        server = module.get_instances()["fixture"]
+        assert server.is_authenticated()
+        assert server.get_librarys() == []
+        assert transport.call_count == 5
+        assert site_url_access_allowed("http://127.0.0.1:5666/v") is True
+        assert RequestUtils().get_res("https://music.example/torrents.php") is None
+        assert transport.call_count == 5
+        errors.assert_not_called()
+    finally:
+        manager.shutdown()
+'''
+    _run_real_host_module_check(tmp_path, body.replace("CATALOG_FIRST", repr(catalog_first)))
+
+
 def test_all_real_host_modules_zero_arg_construct_without_starting_resources(
     tmp_path: Path,
 ) -> None:

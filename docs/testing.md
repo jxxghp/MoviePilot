@@ -116,6 +116,11 @@ AppPush 的所有用户范围由 `tests/integration/messaging/test_notification_
 Cloudflare、空浏览器页面和通用检测的连通提示；这些检测不会验证用户认证页的 UID 或 Passkey。
 认证扩展的传输诊断与各平台 ABI 由 MoviePilot-Build 的离线回放和编译资源验证负责。
 
+`tests/integration/modules/test_module_manager_capability_adapter.py` 覆盖关闭音乐后的首次启动：
+站点资源构造经域名协议回调时，复用正在启动的唯一模块目录，飞牛版本探测、登录和媒体库查询
+正常完成，纯音乐站点仍被阻断。分别验证资源先加载及模块先启动两种顺序，HTTP 在会话边界回放；
+不依赖本机站点扩展或真实账号，不代替 Docker 与真实飞牛服务验收。
+
 ## 外部依赖：一律 mock，零真实网络
 
 季集选集由 `tests/integration/download/test_episode_file_selection.py`、`tests/integration/download/test_download_batch_phases.py` 和
