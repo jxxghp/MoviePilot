@@ -195,9 +195,15 @@ class ModuleManager(metaclass=Singleton):
         changed_keys: Optional[set[str]] = None,
     ) -> tuple[CapabilitySpec, ...]:
         """
-        按变更键筛选本轮需要协调的宿主模块声明。
+        按变更键筛选协调范围，先启动提供站点域名协议的索引模块。
+
+        客户端初始化的出站访问可能首次读取站点资源，回调时域名协议必须已经就绪。
+        仅调整生命周期协调顺序，兼容目录和模块分发顺序保持不变。
+
+        :param changed_keys: 配置变更键；为 None 时协调全部模块
+        :return: 索引模块优先、其余模块保持发现顺序的声明快照
         """
-        return tuple(
+        selected = (
             spec
             for spec in self._specs
             if (
@@ -209,6 +215,7 @@ class ModuleManager(metaclass=Singleton):
                 )
             )
         )
+        return tuple(sorted(selected, key=lambda spec: spec.id != "IndexerModule"))
 
     @staticmethod
     def _module_init_errors(instance: object) -> dict[Optional[str], str]:
