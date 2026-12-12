@@ -3,9 +3,11 @@
 """
 
 import socket
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from anyio import Path as AsyncPath
 
 from app.application.security.url import (
     SecurityUtils,
@@ -880,3 +882,64 @@ def test_async_evaluation_returns_same_diagnosis() -> None:
     assert not diag.allowed
     assert diag.reason is UrlSafetyReason.NON_GLOBAL_DNS_RESULT
     assert diag.ips == ["198.18.16.96"]
+
+
+def test_is_safe_path_checks_resolved_symlink_suffix(tmp_path: Path) -> None:
+    """
+    基准目录内的符号链接必须按解析后真实目标的后缀校验白名单，防止借壳绕过。
+    """
+    base_dir = tmp_path / "logs"
+    base_dir.mkdir()
+    secret_file = base_dir / "secret.env"
+    secret_file.write_text("API_TOKEN=secret", encoding="utf-8")
+    valid_log = base_dir / "app.LOG"
+    valid_log.write_text("ok", encoding="utf-8")
+    outside_log = tmp_path / "outside.log"
+    outside_log.write_text("outside", encoding="utf-8")
+
+    disguised_link = base_dir / "disguised.log"
+    disguised_link.symlink_to(secret_file)
+    valid_link = base_dir / "latest.log"
+    valid_link.symlink_to(valid_log)
+    escape_link = base_dir / "escape.log"
+    escape_link.symlink_to(outside_log)
+
+    assert SecurityUtils.is_safe_path(base_dir, disguised_link, allowed_suffixes={".log"}) is False
+    assert SecurityUtils.is_safe_path(base_dir, valid_link, allowed_suffixes={".LOG"}) is True
+    assert SecurityUtils.is_safe_path(base_dir, escape_link, allowed_suffixes={".log"}) is False
+    assert SecurityUtils.is_safe_path(base_dir, disguised_link, allowed_suffixes=None) is True
+
+
+@pytest.mark.asyncio
+async def test_async_is_safe_path_checks_resolved_symlink_suffix(tmp_path: Path) -> None:
+    """
+    异步路径安全校验同样必须以解析后真实目标的后缀为准，拒绝目录内软链绕过。
+    """
+    base_dir = tmp_path / "logs"
+    base_dir.mkdir()
+    secret_file = base_dir / "secret.env"
+    secret_file.write_text("API_TOKEN=secret", encoding="utf-8")
+    valid_log = base_dir / "app.log"
+    valid_log.write_text("ok", encoding="utf-8")
+    outside_log = tmp_path / "outside.log"
+    outside_log.write_text("outside", encoding="utf-8")
+
+    disguised_link = base_dir / "disguised.log"
+    disguised_link.symlink_to(secret_file)
+    valid_link = base_dir / "latest.log"
+    valid_link.symlink_to(valid_log)
+    escape_link = base_dir / "escape.log"
+    escape_link.symlink_to(outside_log)
+
+    assert await SecurityUtils.async_is_safe_path(
+        AsyncPath(base_dir), AsyncPath(disguised_link), allowed_suffixes={".log"},
+    ) is False
+    assert await SecurityUtils.async_is_safe_path(
+        AsyncPath(base_dir), AsyncPath(valid_link), allowed_suffixes={".LOG"},
+    ) is True
+    assert await SecurityUtils.async_is_safe_path(
+        AsyncPath(base_dir), AsyncPath(escape_link), allowed_suffixes={".log"},
+    ) is False
+    assert await SecurityUtils.async_is_safe_path(
+        AsyncPath(base_dir), AsyncPath(disguised_link), allowed_suffixes=None,
+    ) is True
