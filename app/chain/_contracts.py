@@ -67,6 +67,15 @@ class ChainRuntimeMixinHost(Protocol):
         """
         ...
 
+    def prepare_notification_plugins(self, message: Message) -> bool:
+        """
+        在冻结宿主分段前执行通知插件，保留插件对消息内容的修改。
+
+        :param message: 已完成路由、允许插件修改的本次消息
+        :return: 插件没有接管通知、需要继续宿主投递时返回 True
+        """
+        ...
+
     async def async_run_module(self, method: str, **kwargs: Any) -> Any:
         """
         调用异步模块能力。

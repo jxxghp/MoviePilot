@@ -326,6 +326,20 @@ class ChainBase(RecognitionMixin, MessageProcessingMixin, NotificationMixin, met
         """
         self.deliver_host_notification(message)
 
+    def prepare_notification_plugins(self, message: Message) -> bool:
+        """
+        在宿主冻结清单前执行旧通知插件，保留有效返回值接管通知的既有语义。
+
+        :param message: 插件可以原地修改的当前路由消息
+        :return: 插件未接管通知时返回 True，继续宿主预检与发送
+        :raises RuntimeError: 插件接管强制私聊却没有明确确认成功
+        """
+        result = self._module_dispatcher.execute_plugin_modules("post_message", None, message=message, strict_errors=True)
+        handled = not self._module_dispatcher.is_valid_empty(result) and not isinstance(result, list)
+        if handled and message.private_delivery and result is not True:
+            raise RuntimeError("私聊投递没有提供方确认，未回退其他目标")
+        return not handled
+
     def deliver_host_notification(self, message: Message) -> Any:
         """
         执行宿主通知提供方。旧插件回调由原派发单独触发。
