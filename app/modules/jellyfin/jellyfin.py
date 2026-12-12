@@ -4,6 +4,7 @@ Jellyfin 媒体服务器客户端，负责内容查询、图片、刷新及 Webh
 
 import hashlib
 import json
+import os
 import posixpath
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple, Union
@@ -69,6 +70,26 @@ def _optional_text(value: object) -> Optional[str]:
     if value is None or isinstance(value, str):
         return value
     raise TypeError("Jellyfin 文本字段格式错误")
+
+
+def _normalize_jellyfin_path(value: object) -> str:
+    """
+    规范化本地与服务端路径用于比较：统一分隔符、去除尾部斜杠，Windows 下忽略大小写。
+
+    MoviePilot 与 Jellyfin 可能处于不同的路径命名空间（容器挂载），这里不做解析或存在性校验，
+    只做字符串层面的归一化；跨命名空间的路径只能由标题/年份兜底定位。
+    """
+    text = str(value).replace("\\", "/").rstrip("/")
+    if os.name == "nt":
+        text = text.casefold()
+    return text
+
+
+def _path_looks_like_file(value: str) -> bool:
+    """
+    判断路径是否更像媒体文件而不是目录，用于决定精确匹配还是目录范围匹配。
+    """
+    return bool(Path(value).suffix)
 
 
 def _user_id(value: object) -> Optional[Union[str, int]]:
@@ -1397,8 +1418,9 @@ class Jellyfin:
         """
         按媒体身份和目标路径定位 Jellyfin 条目，并逐个触发完整元数据刷新。
 
-        条目级刷新使用 ``MetadataRefreshMode=FullRefresh`` 与 ``ReplaceAllMetadata=true``，
-        让本地 NFO 覆盖已有标题与简介；同时保持 ``ReplaceAllImages=false`` 避免覆盖已生成的图片。
+        条目级刷新使用 ``MetadataRefreshMode=FullRefresh``；默认 ``ReplaceAllMetadata=true``
+        让本地 NFO 覆盖已有标题与简介，检测到本地 NFO 元数据保存器启用时降级为不替换，
+        避免刷新跳过本地 NFO Provider 并反写 NFO。始终 ``ReplaceAllImages=false`` 保护已生成图片。
         无法定位到具体条目时退回整库扫描，不对整库执行替换元数据。
 
         :param items: 包含媒体类型、标题、年份及目标路径的刷新请求列表
@@ -1407,6 +1429,9 @@ class Jellyfin:
         if not items:
             return False
         logger.info("开始刷新Jellyfin媒体库条目...")
+        replace_metadata = not self.__jellyfin_nfo_saver_enabled()
+        if not replace_metadata:
+            logger.warning("检测到 Jellyfin 启用了本地 NFO 元数据保存器，条目刷新将不替换元数据以避免覆盖 NFO")
         item_ids: List[str] = []
         fallback_root = False
         for item in items:
@@ -1419,7 +1444,7 @@ class Jellyfin:
                 fallback_root = True
         success = True
         for item_id in item_ids:
-            refreshed = self.__refresh_jellyfin_item(item_id)
+            refreshed = self.__refresh_jellyfin_item(item_id, replace_metadata=replace_metadata)
             success = bool(refreshed) and success
         if fallback_root:
             logger.warning("存在无法定位到 Jellyfin 条目的刷新请求，退回整库扫描")
@@ -1427,11 +1452,12 @@ class Jellyfin:
         logger.info("Jellyfin媒体库条目刷新完成")
         return success
 
-    def __refresh_jellyfin_item(self, item_id: str) -> bool:
+    def __refresh_jellyfin_item(self, item_id: str, *, replace_metadata: bool = True) -> bool:
         """
         请求 Jellyfin 对单个条目执行完整元数据刷新。
 
         :param item_id: Jellyfin 条目标识
+        :param replace_metadata: 是否替换已有元数据；本地 NFO 保存器启用时应为 False
         :return: 请求被接受时返回 True；配置缺失、条目不存在或请求异常时返回 False
         """
         if not self._host or not self._apikey:
@@ -1439,7 +1465,7 @@ class Jellyfin:
         url = f"{self._host}Items/{item_id}/Refresh"
         params = {
             "MetadataRefreshMode": "FullRefresh",
-            "ReplaceAllMetadata": "true",
+            "ReplaceAllMetadata": "true" if replace_metadata else "false",
             "ReplaceAllImages": "false",
         }
         try:
@@ -1447,12 +1473,43 @@ class Jellyfin:
             if res:
                 return True
             if res is not None:
-                logger.error(f"刷新Jellyfin条目 {item_id} 失败，HTTP状态：{res.status_code}")
+                if res.status_code in (401, 403):
+                    logger.error(f"刷新Jellyfin条目 {item_id} 失败，鉴权或权限不足：HTTP {res.status_code}")
+                elif res.status_code == 404:
+                    logger.error(f"刷新Jellyfin条目 {item_id} 失败，条目不存在：HTTP 404")
+                else:
+                    logger.error(f"刷新Jellyfin条目 {item_id} 失败，HTTP状态：{res.status_code}")
             else:
                 logger.error(f"刷新Jellyfin条目 {item_id} 失败，无法连接Jellyfin！")
         except Exception as e:
             logger.error(f"刷新Jellyfin条目 {item_id} 出错：{str(e)}")
             return False
+        return False
+
+    def __jellyfin_nfo_saver_enabled(self) -> bool:
+        """
+        检查任一媒体库是否启用了本地 NFO 元数据保存器。
+
+        启用 NFO 保存器时，Jellyfin 在 ``ReplaceAllMetadata=true`` 下会跳过本地 NFO Provider，
+        反而可能用远端元数据反写 MoviePilot 生成的 NFO；此时应降级为不替换元数据。
+
+        :return: 存在启用 NFO 保存器的媒体库时返回 True；查询失败时按 False 处理并记录错误
+        """
+        if not self._host or not self._apikey:
+            return False
+        url = f"{self._host}Library/VirtualFolders"
+        try:
+            res = self._request().get_res(url, {"api_key": self._apikey})
+            if not res:
+                return False
+            for folder in res.json():
+                type_options = (folder.get("LibraryOptions") or {}).get("TypeOptions") or []
+                for option in type_options:
+                    for saver in option.get("MetadataSavers") or []:
+                        if "nfo" in str(saver).lower():
+                            return True
+        except Exception as e:
+            logger.error(f"读取Jellyfin媒体库配置出错：{str(e)}")
         return False
 
     def __get_jellyfin_item_id_by_item(self, item: _SchemaRefreshMediaItem) -> List[str]:
@@ -1474,6 +1531,12 @@ class Jellyfin:
                 matched = self.__get_jellyfin_items_by_path(series_id, item.target_path)
                 if matched:
                     return matched
+                # 已定位到剧集但按路径找不到季/集时，不退回对整剧执行 ReplaceAllMetadata 强制刷新。
+                logger.warning(
+                    f"未能在剧集 {item.title} 下定位到路径 {item.target_path} 对应的季/集条目，"
+                    f"将退回整库扫描"
+                )
+                return []
             return [series_id]
         if item.type == MediaType.MOVIE and item.title and item.year:
             movies = self.get_movies(item.title, str(item.year)) or []
@@ -1484,16 +1547,17 @@ class Jellyfin:
         """
         在指定剧集下按路径定位季或集条目，避免整剧刷新。
 
+        文件路径只精确匹配 Jellyfin 的 Episode.Path（文件全路径）；目录路径才进行范围匹配，
+        覆盖该目录及其下的 Season/Episode。路径比较前统一归一化分隔符、尾斜杠与 Windows 大小写。
+
         :param parent_id: 剧集条目标识
         :param target_path: 待刷新的文件或目录路径
         :return: 匹配条目标识列表；路径无法匹配或查询失败时返回空列表
         """
         if not self._host or not self._apikey or not self.user:
             return []
-        target = Path(target_path)
-        if target.suffix:
-            # 目标路径是文件时，取其所在目录与季/集条目路径匹配。
-            target = target.parent
+        target = _normalize_jellyfin_path(target_path)
+        is_file = _path_looks_like_file(target)
         url = f"{self._host}Users/{self.user}/Items"
         params = {
             "ParentId": parent_id,
@@ -1509,16 +1573,12 @@ class Jellyfin:
                 item_path = _optional_text(item.get("Path"))
                 if not item_id or not item_path:
                     continue
-                try:
-                    candidate = Path(item_path)
-                except (TypeError, ValueError):
-                    continue
-                try:
-                    within = candidate == target or candidate.is_relative_to(target)
-                except ValueError:
-                    # Windows 下跨盘符比较会抛异常，按不匹配处理。
-                    within = False
-                if within:
+                candidate = _normalize_jellyfin_path(item_path)
+                if is_file:
+                    # 单集文件只匹配目标 Episode，不扩大到同目录其它集。
+                    if candidate == target:
+                        matched.append(item_id)
+                elif candidate == target or candidate.startswith(target + "/"):
                     matched.append(item_id)
         except Exception as e:
             logger.error(f"按路径定位Jellyfin条目出错：{str(e)}")

@@ -1,8 +1,8 @@
 """
 Jellyfin 条目级元数据刷新回归测试。
 
-覆盖整剧/电影按标题定位、按目标路径精确到季集、整库回退、失败与重复请求抑制，
-不发起真实网络请求。
+覆盖整剧/电影按标题定位、单集文件精确匹配、季/剧集目录范围匹配、
+Episode 定位失败回退、NFO 保存器降级与失败去重，不发起真实网络请求。
 """
 
 from pathlib import Path
@@ -15,6 +15,26 @@ from app.modules.jellyfin import jellyfin as jellyfin_module
 from app.modules.jellyfin.jellyfin import Jellyfin
 from app.schemas.mediaserver import RefreshMediaItem
 from app.schemas.types import MediaType
+
+SERIES_DIR = "/tv/妄想学生会 (2026)"
+SEASON1_DIR = f"{SERIES_DIR}/Season 1"
+SEASON2_DIR = f"{SERIES_DIR}/Season 2"
+EP101 = f"{SEASON1_DIR}/妄想学生会 S01E01 - 1080p.mkv"
+EP201 = f"{SEASON2_DIR}/妄想学生会 S02E01 - 1080p.mkv"
+EP202 = f"{SEASON2_DIR}/妄想学生会 S02E02 - 1080p.mkv"
+
+
+def _series_items() -> list[dict]:
+    """
+    模拟真实 Jellyfin 层级：Season.Path 是目录，Episode.Path 是文件全路径。
+    """
+    return [
+        {"Id": "season-1", "Path": SEASON1_DIR},
+        {"Id": "season-2", "Path": SEASON2_DIR},
+        {"Id": "ep-101", "Path": EP101},
+        {"Id": "ep-201", "Path": EP201},
+        {"Id": "ep-202", "Path": EP202},
+    ]
 
 
 class _Response:
@@ -57,22 +77,36 @@ def _client() -> Jellyfin:
     return client
 
 
-def _request_mock(monkeypatch: pytest.MonkeyPatch, *, post: Mock = None, get: Mock = None) -> Mock:
+def _patch_request(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    post: Mock = None,
+    virtual_folders: list = None,
+) -> Mock:
     """
     替换请求工具，返回可断言 POST/GET 调用与响应的请求对象。
+
+    GET 默认返回无 NFO 保存器的空媒体库列表。
     """
     request = Mock()
     request.post_res = post or Mock(return_value=_Response(204))
-    request.get_res = get or Mock(return_value=_Response(200, {"Items": []}))
+    request.get_res = Mock(return_value=_Response(200, virtual_folders or []))
     monkeypatch.setattr(jellyfin_module, "RequestUtils", Mock(return_value=request))
     return request
 
 
-def _series_id(client: Jellyfin, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+def _patch_series_id(client: Jellyfin, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     """
     固定剧集查找结果，隔离真实标题查询。
     """
     monkeypatch.setattr(client, "_Jellyfin__get_jellyfin_series_id_by_name", Mock(return_value=value))
+
+
+def _patch_items(monkeypatch: pytest.MonkeyPatch, items: list) -> None:
+    """
+    固定季/集路径查询结果。
+    """
+    monkeypatch.setattr(jellyfin_module, "read_emby_query_items", Mock(return_value=items))
 
 
 def test_refresh_tv_series_uses_full_refresh_without_replacing_images(
@@ -82,9 +116,9 @@ def test_refresh_tv_series_uses_full_refresh_without_replacing_images(
     按标题定位到剧集后，以 FullRefresh + ReplaceAllMetadata 刷新，且不替换图片。
     """
     client = _client()
-    _series_id(client, monkeypatch, "series-1")
+    _patch_series_id(client, monkeypatch, "series-1")
     post = Mock(return_value=_Response(204))
-    request = _request_mock(monkeypatch, post=post)
+    _patch_request(monkeypatch, post=post)
 
     result = client.refresh_library_by_items([
         RefreshMediaItem(title="妄想学生会", year=2026, type=MediaType.TV),
@@ -98,7 +132,33 @@ def test_refresh_tv_series_uses_full_refresh_without_replacing_images(
         "ReplaceAllMetadata": "true",
         "ReplaceAllImages": "false",
     }
-    request.get_res.assert_not_called()
+
+
+def test_nfo_saver_enabled_downgrades_replace_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    本地 NFO 元数据保存器启用时，条目刷新不替换元数据，避免反写 NFO。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    post = Mock(return_value=_Response(204))
+    _patch_request(
+        monkeypatch,
+        post=post,
+        virtual_folders=[{"LibraryOptions": {"TypeOptions": [
+            {"Type": "Episode", "MetadataSavers": ["Nfo"]},
+        ]}}],
+    )
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(title="妄想学生会", year=2026, type=MediaType.TV),
+    ])
+
+    assert result is True
+    assert post.call_args.kwargs["params"] == {
+        "MetadataRefreshMode": "FullRefresh",
+        "ReplaceAllMetadata": "false",
+        "ReplaceAllImages": "false",
+    }
 
 
 def test_refresh_movie_uses_matched_item_id(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -111,7 +171,7 @@ def test_refresh_movie_uses_matched_item_id(monkeypatch: pytest.MonkeyPatch) -> 
         Mock(return_value=[SimpleNamespace(item_id="movie-1")]),
     )
     post = Mock(return_value=_Response(204))
-    _request_mock(monkeypatch, post=post)
+    _patch_request(monkeypatch, post=post)
 
     result = client.refresh_library_by_items([
         RefreshMediaItem(title="某电影", year="2026", type=MediaType.MOVIE),
@@ -122,47 +182,105 @@ def test_refresh_movie_uses_matched_item_id(monkeypatch: pytest.MonkeyPatch) -> 
     assert post.call_args.args[0] == "http://jellyfin.local:8096/Items/movie-1/Refresh"
 
 
-def test_refresh_tv_by_path_refreshes_matched_season_and_episodes(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        (EP201, {"ep-201"}),
+        (EP202, {"ep-202"}),
+        (EP101, {"ep-101"}),
+    ],
+)
+def test_file_path_matches_exact_episode_only(
+    monkeypatch: pytest.MonkeyPatch, target: str, expected: set,
 ) -> None:
     """
-    电视剧给出目标路径时，只刷新该路径下的季与集，而不是整剧。
+    单集文件路径只刷新对应 Episode，不扩大到同目录其它集。
     """
     client = _client()
-    _series_id(client, monkeypatch, "series-1")
-    monkeypatch.setattr(
-        jellyfin_module, "read_emby_query_items",
-        Mock(return_value=[
-            {"Id": "season-2", "Path": "/tv/妄想学生会 (2026)/Season 2"},
-            {"Id": "ep-1", "Path": "/tv/妄想学生会 (2026)/Season 2"},
-            {"Id": "ep-2", "Path": "/tv/妄想学生会 (2026)/Season 2"},
-            {"Id": "season-1", "Path": "/tv/妄想学生会 (2026)/Season 1"},
-        ]),
-    )
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_items(monkeypatch, _series_items())
     post = Mock(return_value=_Response(204))
-    _request_mock(monkeypatch, post=post)
+    _patch_request(monkeypatch, post=post)
 
     result = client.refresh_library_by_items([
-        RefreshMediaItem(
-            title="妄想学生会", year=2026, type=MediaType.TV,
-            target_path=Path("/tv/妄想学生会 (2026)/Season 2"),
-        ),
+        RefreshMediaItem(title="妄想学生会", year=2026, type=MediaType.TV, target_path=Path(target)),
+    ])
+
+    assert result is True
+    assert post.call_count == 1
+    assert {c.args[0].rstrip("/").split("/")[-2] for c in post.call_args_list} == expected
+
+
+def test_season_dir_refreshes_season_and_episodes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Season 目录只刷新该季及其子集，不误刷其它季。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_items(monkeypatch, _series_items())
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(title="妄想学生会", year=2026, type=MediaType.TV, target_path=Path(SEASON2_DIR)),
     ])
 
     assert result is True
     assert post.call_count == 3
-    refreshed = {call.args[0].rstrip("/").split("/")[-2] for call in post.call_args_list}
-    assert refreshed == {"season-2", "ep-1", "ep-2"}
+    assert {c.args[0].rstrip("/").split("/")[-2] for c in post.call_args_list} == {"season-2", "ep-201", "ep-202"}
+
+
+def test_series_dir_refreshes_all_seasons_and_episodes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Series 目录刷新整剧的季与集，不误匹配其它电视剧。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_items(monkeypatch, _series_items())
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(title="妄想学生会", year=2026, type=MediaType.TV, target_path=Path(SERIES_DIR)),
+    ])
+
+    assert result is True
+    assert post.call_count == 5
+    assert {c.args[0].rstrip("/").split("/")[-2] for c in post.call_args_list} == {
+        "season-1", "season-2", "ep-101", "ep-201", "ep-202",
+    }
+
+
+def test_series_found_episode_not_found_falls_back_to_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    找到剧集但按路径找不到目标 Episode 时，不强制刷新 Series，退回整库扫描。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_items(monkeypatch, _series_items())
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV,
+            target_path=Path(f"{SEASON2_DIR}/妄想学生会 S02E03 - 1080p.mkv"),
+        ),
+    ])
+
+    assert result is True
+    post.assert_called_once()
+    assert post.call_args.args[0] == "http://jellyfin.local:8096/Library/Refresh"
 
 
 def test_unresolvable_item_falls_back_to_root_scan(monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    无法定位到具体条目时退回整库扫描，不对整库执行替换元数据。
+    找不到剧集时退回整库扫描，不对整库执行替换元数据。
     """
     client = _client()
-    _series_id(client, monkeypatch, "")
+    _patch_series_id(client, monkeypatch, "")
     post = Mock(return_value=_Response(204))
-    _request_mock(monkeypatch, post=post)
+    _patch_request(monkeypatch, post=post)
 
     result = client.refresh_library_by_items([
         RefreshMediaItem(title="不存在的剧", year=2026, type=MediaType.TV),
@@ -179,21 +297,24 @@ def test_empty_items_returns_false_without_request(monkeypatch: pytest.MonkeyPat
     """
     client = _client()
     post = Mock(return_value=_Response(204))
-    request = _request_mock(monkeypatch, post=post)
+    request = _patch_request(monkeypatch, post=post)
 
     assert client.refresh_library_by_items([]) is False
     post.assert_not_called()
     request.get_res.assert_not_called()
 
 
-def test_refresh_404_returns_false_without_raising(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("status", [401, 403, 404, 500])
+def test_refresh_http_error_returns_false_without_raising(
+    monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
     """
-    条目不存在（404）时返回 False，不影响调用方。
+    Jellyfin 返回鉴权/权限/不存在/服务端错误时返回 False，不影响调用方。
     """
     client = _client()
-    _series_id(client, monkeypatch, "series-1")
-    post = Mock(return_value=_Response(404))
-    _request_mock(monkeypatch, post=post)
+    _patch_series_id(client, monkeypatch, "series-1")
+    post = Mock(return_value=_Response(status))
+    _patch_request(monkeypatch, post=post)
 
     assert client.refresh_library_by_items([
         RefreshMediaItem(title="某剧", year=2026, type=MediaType.TV),
@@ -202,12 +323,12 @@ def test_refresh_404_returns_false_without_raising(monkeypatch: pytest.MonkeyPat
 
 def test_refresh_unreachable_returns_false_without_raising(monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    请求无响应时返回 False，不影响调用方。
+    请求无响应（超时/连接失败）时返回 False，不影响调用方。
     """
     client = _client()
-    _series_id(client, monkeypatch, "series-1")
+    _patch_series_id(client, monkeypatch, "series-1")
     post = Mock(return_value=None)
-    _request_mock(monkeypatch, post=post)
+    _patch_request(monkeypatch, post=post)
 
     assert client.refresh_library_by_items([
         RefreshMediaItem(title="某剧", year=2026, type=MediaType.TV),
@@ -219,9 +340,9 @@ def test_same_item_is_refreshed_once(monkeypatch: pytest.MonkeyPatch) -> None:
     多个请求命中同一条目时只刷新一次，避免重复请求。
     """
     client = _client()
-    _series_id(client, monkeypatch, "series-1")
+    _patch_series_id(client, monkeypatch, "series-1")
     post = Mock(return_value=_Response(204))
-    _request_mock(monkeypatch, post=post)
+    _patch_request(monkeypatch, post=post)
 
     result = client.refresh_library_by_items([
         RefreshMediaItem(title="某剧", year=2026, type=MediaType.TV),
@@ -230,3 +351,21 @@ def test_same_item_is_refreshed_once(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert result is True
     post.assert_called_once()
+
+
+def test_refresh_never_sets_replace_all_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    任何条目刷新都不开启图片替换，保护 MoviePilot 已生成的海报与背景。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_items(monkeypatch, _series_items())
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    client.refresh_library_by_items([
+        RefreshMediaItem(title="妄想学生会", year=2026, type=MediaType.TV, target_path=Path(EP201)),
+    ])
+
+    for call in post.call_args_list:
+        assert call.kwargs["params"]["ReplaceAllImages"] == "false"
