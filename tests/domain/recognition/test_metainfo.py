@@ -315,6 +315,48 @@ def test_torrent_title_match_rejects_season_absent_from_target_series():
     assert not TorrentHelper.match_torrent(mediainfo, torrent_meta, torrent)
 
 
+def test_torrent_subtitle_match_ignores_truncated_tail():
+    """
+    站点截断副标题留下的名称前缀不能匹配别名，完整片段仍可匹配。
+    """
+    mediainfo = SimpleNamespace(
+        title="目击者约瑟芬",
+        original_title="Josephine",
+        names=["约瑟芬"],
+        type=MediaType.MOVIE,
+        year="2026",
+        tmdb_id=1299329,
+        douban_id=None,
+        imdb_id=None,
+        season_years={},
+    )
+    torrent_meta = SimpleNamespace(
+        cn_name=None,
+        en_name="Stormen",
+        type=MediaType.MOVIE,
+        year="2026",
+        org_string="Stormen 2026 1080p Netflix WEB-DL AVC DDP5.1 3Audios-QHstudIo",
+    )
+    torrent = SimpleNamespace(
+        site_name="测试站点",
+        title=torrent_meta.org_string,
+        category=MediaType.MOVIE.value,
+        description=(
+            "风暴生日宴 / 友情暴风雪 “风雪封庄，宴会现裂痕” 【瑞典语+多规格音轨 | 内封(官方)简繁瑞英字幕】"
+            "【导演：约瑟芬·伯恩布什（Josephine | 主演：古斯塔夫·斯卡尔斯高（Gustaf | "
+            "阿利耶特·奥费姆（Alette | 菲利普·伯格（Filip | 约瑟芬·.."
+        ),
+    )
+
+    assert not TorrentHelper.match_torrent(mediainfo, torrent_meta, torrent)
+
+    torrent.description = "风暴生日宴 | 约瑟芬·…"
+    assert not TorrentHelper.match_torrent(mediainfo, torrent_meta, torrent)
+
+    torrent.description = "约瑟芬 | 主演：古斯塔夫·斯卡尔斯高（Gustaf | 约瑟芬·.."
+    assert TorrentHelper.match_torrent(mediainfo, torrent_meta, torrent)
+
+
 def test_python_metainfo_fallback_preserves_xxx_movie_title():
     """
     Python 兜底解析不应删除合法 xXx 片名。

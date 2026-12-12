@@ -320,6 +320,16 @@ def _title_fragments(value: str, separators: str) -> set[str]:
     return {fragment for fragment in fragments if not text_tools.is_english_word(fragment)}
 
 
+def _drop_truncated_tail(description: str) -> str:
+    """
+    去掉站点截断副标题后留下的最后一段。
+
+    列表页截断过长的副标题后以 .. 或 … 收尾，最后一段只剩名称前缀，
+    如“约瑟芬·..”去掉标点后恰好等于别名“约瑟芬”，不能作为作品身份依据。
+    """
+    return re.sub(r'[^\s/【】|]*(?:\.\.|…)\s*$', '', description)
+
+
 class TorrentHelper:
     """
     种子帮助类
@@ -890,7 +900,7 @@ class TorrentHelper:
                 return True
         # 在副标题中（非英文单词）判断是否存在标题、原语种标题、别名、译名
         if torrent.description:
-            subtitles = _title_fragments(torrent.description, r'[\s/【】|]+')
+            subtitles = _title_fragments(_drop_truncated_tail(torrent.description), r'[\s/【】|]+')
             if media_titles.intersection(subtitles) or media_names.intersection(subtitles):
                 logger.info(f'{mediainfo.title} 通过副标题匹配到资源：{torrent.site_name} - {torrent.title}，'
                             f'副标题：{torrent.description}')
