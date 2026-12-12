@@ -826,14 +826,16 @@ def test_shutdown_reports_unreleased_module_owner(module_manager_harness) -> Non
 
 
 @pytest.mark.parametrize("catalog_first", [False, True])
+@pytest.mark.parametrize("provider", ["emby", "trimemedia"])
 def test_disabled_music_site_policy_does_not_recreate_starting_module_manager(
-    tmp_path: Path, catalog_first: bool,
+    tmp_path: Path, catalog_first: bool, provider: str,
 ) -> None:
     """
-    首次读取站点资源经域名协议回调时复用启动中的目录，飞牛连接和音乐访问门禁均保持有效。
+    首次站点域名回调复用启动目录，索引模块前后的媒体服务和音乐门禁均保持有效。
 
     :param tmp_path: 隔离子进程配置与测试产物的临时目录
     :param catalog_first: 是否由站点资源首次加载触发模块启动
+    :param provider: 验证按发现顺序位于索引模块前后的 Emby 或飞牛服务
     """
     body = r'''
 from unittest.mock import Mock, patch
@@ -842,6 +844,7 @@ from app.adapters.network.http import RequestUtils
 from app.application.service import configure_service_directory
 from app.application.site.access import site_url_access_allowed
 from app.application.site.protocol import site_domain
+from app.foundation.singleton import Singleton
 from app.runtime.capabilities.registry import CapabilityRegistry
 from app.runtime.config import settings
 from app.runtime.extensions.module import manager as manager_module
@@ -856,7 +859,7 @@ from app.schemas.types import SystemConfigKey
 from app.startup.composition.site import configure_site_access_composition
 
 
-class Sites:
+class Sites(metaclass=Singleton):
     """
     保留编译站点资源构造时经 SDK 解析域名的回调，不依赖本机扩展或真实账号。
     """
@@ -865,11 +868,17 @@ class Sites:
         """
         读取目录前先通过真实模块调度器解析资源中的域名。
         """
+        manager = ModuleManager.get_existing_instance()
+        if manager is not None:
+            assert manager.get_running_module("IndexerModule") is not None
+            assert manager.get_running_module(module_id) is None
         self.domain = site_domain("https://music.example/")
 
     def get_indexsites(self):
         """
         提供只含展示信息的音乐站点目录。
+
+        :return: 域名到展示信息的映射
         """
         return {self.domain: {"name": "音乐站"}}
 
@@ -888,7 +897,7 @@ def respond(_session, method, url, **kwargs):
     """
     在会话传输边界回放版本、登录、用户信息和媒体库响应。
 
-    :param _session: 飞牛客户端复用的 HTTP 会话
+    :param _session: 媒体服务器客户端复用的 HTTP 会话
     :param method: HTTP 方法
     :param url: 本次请求地址
     :param kwargs: 客户端生成的请求选项
@@ -901,23 +910,32 @@ def respond(_session, method, url, **kwargs):
         "/user/info": {"uid": "1", "username": "fixture", "is_admin": 0},
         "/mediadb/list": [],
     }
+    if PROVIDER == "emby":
+        payloads = {
+            "/Users": [{"Id": "fixture-user", "Name": "fixture", "Policy": {"IsAdministrator": True}}],
+            "/Library/SelectableMediaFolders": [],
+            "/System/Info": {"Id": "fixture-server"},
+            "/Users/fixture-user/Views": {"Items": []},
+        }
     payload = next(value for suffix, value in payloads.items() if url.endswith(suffix))
     response = Mock(status_code=200)
-    response.json.return_value = {"code": 0, "data": payload}
+    response.json.return_value = payload if PROVIDER == "emby" else {"code": 0, "data": payload}
     return response
 
 
 settings.MUSIC_ENABLE = False
 settings.MUSIC_SITE_ACCESS_ENABLE = False
 sys.modules["app.application.site.sites"].SitesHelper = Sites
+module_id = "EmbyModule" if PROVIDER == "emby" else "TrimeMediaModule"
+host = "http://127.0.0.1:8096" if PROVIDER == "emby" else "http://127.0.0.1:5666/v"
 configs = [{
-    "name": "fixture", "type": "trimemedia", "enabled": True,
-    "config": {"host": "http://127.0.0.1:5666/v", "username": "fixture", "password": "synthetic"},
+    "name": "fixture", "type": PROVIDER, "enabled": True,
+    "config": {"host": host, "apikey": "synthetic", "username": "fixture", "password": "synthetic"},
 }]
 configure_service_config_reader(lambda key: configs if key is SystemConfigKey.MediaServers else [])
 configure_service_directory(configs=ServiceConfigHelper.get_configs, modules=lambda _type: [])
 specs = {spec.id: spec for spec in build_host_module_registry().list_specs()
-         if spec.id in {"IndexerModule", "TrimeMediaModule"}}
+         if spec.id in {"IndexerModule", module_id}}
 registry = CapabilityRegistry(specs, kinds={"host_module"}, selector_schemas=HOST_MODULE_SELECTOR_SCHEMAS)
 configure_site_access_composition()
 
@@ -930,21 +948,32 @@ with patch.object(manager_module, "build_host_module_registry", return_value=reg
     try:
         discover.assert_called_once()
         assert ModuleManager.get_existing_instance() is manager
-        module = manager.get_running_module("TrimeMediaModule")
+        assert [spec.id for spec in manager.list_specs()] == (
+            [module_id, "IndexerModule"] if PROVIDER == "emby" else ["IndexerModule", module_id]
+        )
+        module = manager.get_running_module(module_id)
         assert module is not None
         assert module.get_init_errors() == {}
         server = module.get_instances()["fixture"]
-        assert server.is_authenticated()
+        if PROVIDER == "emby":
+            assert server.user == "fixture-user"
+            assert server.serverid == "fixture-server"
+        else:
+            assert server.is_authenticated()
         assert server.get_librarys() == []
-        assert transport.call_count == 5
-        assert site_url_access_allowed("http://127.0.0.1:5666/v") is True
+        expected_calls = 4 if PROVIDER == "emby" else 5
+        assert transport.call_count == expected_calls
+        assert site_url_access_allowed(host) is True
         assert RequestUtils().get_res("https://music.example/torrents.php") is None
-        assert transport.call_count == 5
+        assert transport.call_count == expected_calls
         errors.assert_not_called()
     finally:
         manager.shutdown()
 '''
-    _run_real_host_module_check(tmp_path, body.replace("CATALOG_FIRST", repr(catalog_first)))
+    _run_real_host_module_check(
+        tmp_path,
+        body.replace("CATALOG_FIRST", repr(catalog_first)).replace("PROVIDER", repr(provider)),
+    )
 
 
 def test_all_real_host_modules_zero_arg_construct_without_starting_resources(
