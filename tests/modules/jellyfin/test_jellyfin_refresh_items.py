@@ -161,6 +161,24 @@ def test_nfo_saver_enabled_downgrades_replace_metadata(monkeypatch: pytest.Monke
     }
 
 
+def test_nfo_saver_state_unknown_downgrades_replace_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    NFO 保存器配置查询失败（未知）时，保守处理不替换元数据，避免误覆盖 NFO。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    post = Mock(return_value=_Response(204))
+    request = _patch_request(monkeypatch, post=post)
+    request.get_res.return_value = None
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(title="妄想学生会", year=2026, type=MediaType.TV),
+    ])
+
+    assert result is True
+    assert post.call_args.kwargs["params"]["ReplaceAllMetadata"] == "false"
+
+
 def test_refresh_movie_uses_matched_item_id(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     电影按标题与年份定位后刷新对应条目标识。

@@ -1429,9 +1429,15 @@ class Jellyfin:
         if not items:
             return False
         logger.info("开始刷新Jellyfin媒体库条目...")
-        replace_metadata = not self.__jellyfin_nfo_saver_enabled()
-        if not replace_metadata:
+        nfo_saver = self.__jellyfin_nfo_saver_state()
+        if nfo_saver is None:
+            replace_metadata = False
+            logger.warning("无法确认 Jellyfin 本地 NFO 元数据保存器配置，条目刷新将不替换元数据")
+        elif nfo_saver:
+            replace_metadata = False
             logger.warning("检测到 Jellyfin 启用了本地 NFO 元数据保存器，条目刷新将不替换元数据以避免覆盖 NFO")
+        else:
+            replace_metadata = True
         item_ids: List[str] = []
         fallback_root = False
         for item in items:
@@ -1486,31 +1492,32 @@ class Jellyfin:
             return False
         return False
 
-    def __jellyfin_nfo_saver_enabled(self) -> bool:
+    def __jellyfin_nfo_saver_state(self) -> Optional[bool]:
         """
-        检查任一媒体库是否启用了本地 NFO 元数据保存器。
+        检查媒体库的本地 NFO 元数据保存器配置状态。
 
         启用 NFO 保存器时，Jellyfin 在 ``ReplaceAllMetadata=true`` 下会跳过本地 NFO Provider，
         反而可能用远端元数据反写 MoviePilot 生成的 NFO；此时应降级为不替换元数据。
 
-        :return: 存在启用 NFO 保存器的媒体库时返回 True；查询失败时按 False 处理并记录错误
+        :return: True 表示已启用 NFO 保存器，False 表示未启用，None 表示查询失败无法确认
         """
         if not self._host or not self._apikey:
-            return False
+            return None
         url = f"{self._host}Library/VirtualFolders"
         try:
             res = self._request().get_res(url, {"api_key": self._apikey})
             if not res:
-                return False
+                return None
             for folder in res.json():
                 type_options = (folder.get("LibraryOptions") or {}).get("TypeOptions") or []
                 for option in type_options:
                     for saver in option.get("MetadataSavers") or []:
                         if "nfo" in str(saver).lower():
                             return True
+            return False
         except Exception as e:
             logger.error(f"读取Jellyfin媒体库配置出错：{str(e)}")
-        return False
+            return None
 
     def __get_jellyfin_item_id_by_item(self, item: _SchemaRefreshMediaItem) -> List[str]:
         """
