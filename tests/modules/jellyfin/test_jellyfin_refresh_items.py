@@ -7,7 +7,7 @@ Jellyfin 条目级元数据刷新回归测试。
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
