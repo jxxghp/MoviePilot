@@ -253,7 +253,7 @@ A field name ending in `*` is required. Put every action parameter in the `argum
 - `scan_mode` (string|integer): UGREEN 原生扫描模式；其他服务必须省略。
 
 ### `metadata.refresh`
-刷新匹配条目的服务端元数据。 Effect: `external_side_effect`. Providers: `emby, plex, zspace, ugreen, trimemedia`.
+刷新匹配条目的服务端元数据。 Effect: `external_side_effect`. Providers: `emby, jellyfin, plex, zspace, ugreen, trimemedia`.
 - `items*` (object[]): 待刷新的条目。每项支持 title 字符串、year 字符串或整数、type 精确 MoviePilot 媒体类型值、category 字符串及 target_path 字符串。
 
 ### `playback.sessions`

@@ -272,7 +272,7 @@ ACTIONS: dict[str, ActionSpec] = {
     "metadata.refresh": ActionSpec(
         "刷新匹配条目的服务端元数据。",
         "external_side_effect",
-        ("emby", "plex", "zspace", "ugreen", "trimemedia"),
+        ("emby", "jellyfin", "plex", "zspace", "ugreen", "trimemedia"),
         (
             ArgumentSpec(
                 "items",

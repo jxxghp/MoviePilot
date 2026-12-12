@@ -5,6 +5,7 @@ Jellyfin 媒体服务器客户端，负责内容查询、图片、刷新及 Webh
 import hashlib
 import json
 import posixpath
+from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple, Union
 
 from requests import Response
@@ -56,6 +57,7 @@ from app.schemas.mediaserver import (
 )
 from app.schemas.mediaserver import MediaServerLibrary as _SchemaMediaServerLibrary
 from app.schemas.mediaserver import MediaServerPlayItem as _SchemaMediaServerPlayItem
+from app.schemas.mediaserver import RefreshMediaItem as _SchemaRefreshMediaItem
 from app.schemas.mediaserver import WebhookEventInfo as _SchemaWebhookEventInfo
 from app.schemas.types import MediaSource, MediaType
 
@@ -1390,6 +1392,138 @@ class Jellyfin:
             logger.error("连接Library/Refresh出错：" + str(e))
             return False
         return None
+
+    def refresh_library_by_items(self, items: List[_SchemaRefreshMediaItem]) -> Optional[bool]:
+        """
+        按媒体身份和目标路径定位 Jellyfin 条目，并逐个触发完整元数据刷新。
+
+        条目级刷新使用 ``MetadataRefreshMode=FullRefresh`` 与 ``ReplaceAllMetadata=true``，
+        让本地 NFO 覆盖已有标题与简介；同时保持 ``ReplaceAllImages=false`` 避免覆盖已生成的图片。
+        无法定位到具体条目时退回整库扫描，不对整库执行替换元数据。
+
+        :param items: 包含媒体类型、标题、年份及目标路径的刷新请求列表
+        :return: 输入为空时返回 False；有任一刷新失败时返回 False，全部成功或无需刷新时返回 True
+        """
+        if not items:
+            return False
+        logger.info("开始刷新Jellyfin媒体库条目...")
+        item_ids: List[str] = []
+        fallback_root = False
+        for item in items:
+            resolved = self.__get_jellyfin_item_id_by_item(item)
+            if resolved:
+                for item_id in resolved:
+                    if item_id and item_id not in item_ids:
+                        item_ids.append(item_id)
+            else:
+                fallback_root = True
+        success = True
+        for item_id in item_ids:
+            refreshed = self.__refresh_jellyfin_item(item_id)
+            success = bool(refreshed) and success
+        if fallback_root:
+            logger.warning("存在无法定位到 Jellyfin 条目的刷新请求，退回整库扫描")
+            success = bool(self.refresh_root_library()) and success
+        logger.info("Jellyfin媒体库条目刷新完成")
+        return success
+
+    def __refresh_jellyfin_item(self, item_id: str) -> bool:
+        """
+        请求 Jellyfin 对单个条目执行完整元数据刷新。
+
+        :param item_id: Jellyfin 条目标识
+        :return: 请求被接受时返回 True；配置缺失、条目不存在或请求异常时返回 False
+        """
+        if not self._host or not self._apikey:
+            return False
+        url = f"{self._host}Items/{item_id}/Refresh"
+        params = {
+            "MetadataRefreshMode": "FullRefresh",
+            "ReplaceAllMetadata": "true",
+            "ReplaceAllImages": "false",
+        }
+        try:
+            res = self._request().post_res(url, params=params)
+            if res:
+                return True
+            if res is not None:
+                logger.error(f"刷新Jellyfin条目 {item_id} 失败，HTTP状态：{res.status_code}")
+            else:
+                logger.error(f"刷新Jellyfin条目 {item_id} 失败，无法连接Jellyfin！")
+        except Exception as e:
+            logger.error(f"刷新Jellyfin条目 {item_id} 出错：{str(e)}")
+            return False
+        return False
+
+    def __get_jellyfin_item_id_by_item(self, item: _SchemaRefreshMediaItem) -> List[str]:
+        """
+        根据媒体身份与目标路径定位需要刷新的 Jellyfin 条目。
+
+        电视剧优先按目标路径精确到季或集，电影按标题与年份定位；缺少足够身份信息时返回空列表。
+
+        :param item: 待刷新的媒体信息与目标路径
+        :return: Jellyfin 条目标识列表；无法定位时返回空列表
+        """
+        if not item.type:
+            return []
+        if item.type == MediaType.TV and item.title and item.year:
+            series_id = self.__get_jellyfin_series_id_by_name(item.title, str(item.year))
+            if not series_id:
+                return []
+            if item.target_path:
+                matched = self.__get_jellyfin_items_by_path(series_id, item.target_path)
+                if matched:
+                    return matched
+            return [series_id]
+        if item.type == MediaType.MOVIE and item.title and item.year:
+            movies = self.get_movies(item.title, str(item.year)) or []
+            return [movie.item_id for movie in movies if movie.item_id]
+        return []
+
+    def __get_jellyfin_items_by_path(self, parent_id: str, target_path: Path) -> List[str]:
+        """
+        在指定剧集下按路径定位季或集条目，避免整剧刷新。
+
+        :param parent_id: 剧集条目标识
+        :param target_path: 待刷新的文件或目录路径
+        :return: 匹配条目标识列表；路径无法匹配或查询失败时返回空列表
+        """
+        if not self._host or not self._apikey or not self.user:
+            return []
+        target = Path(target_path)
+        if target.suffix:
+            # 目标路径是文件时，取其所在目录与季/集条目路径匹配。
+            target = target.parent
+        url = f"{self._host}Users/{self.user}/Items"
+        params = {
+            "ParentId": parent_id,
+            "Recursive": "true",
+            "IncludeItemTypes": "Season,Episode",
+            "Fields": "Path",
+            "api_key": self._apikey,
+        }
+        matched: List[str] = []
+        try:
+            for item in read_emby_query_items(self._request(), url, params):
+                item_id = _optional_text(item.get("Id"))
+                item_path = _optional_text(item.get("Path"))
+                if not item_id or not item_path:
+                    continue
+                try:
+                    candidate = Path(item_path)
+                except (TypeError, ValueError):
+                    continue
+                try:
+                    within = candidate == target or candidate.is_relative_to(target)
+                except ValueError:
+                    # Windows 下跨盘符比较会抛异常，按不匹配处理。
+                    within = False
+                if within:
+                    matched.append(item_id)
+        except Exception as e:
+            logger.error(f"按路径定位Jellyfin条目出错：{str(e)}")
+            return []
+        return matched
 
     def get_webhook_message(self, body: Any) -> Optional[_SchemaWebhookEventInfo]:
         """
