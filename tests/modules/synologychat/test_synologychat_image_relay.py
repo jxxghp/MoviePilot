@@ -5,6 +5,7 @@
 import json
 import os
 import time
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock
 from urllib.parse import unquote
@@ -13,7 +14,17 @@ import pytest
 
 import app.application.messaging.image as image_module
 import app.modules.synologychat.synologychat as client_module
+from app.application.messaging.delivery import (
+    NotificationParts,
+    claim_notification_part,
+    collect_notification_preflight,
+    merge_notification_progress,
+    observe_notification_progress,
+    seal_notification_plan,
+)
 from app.modules.synologychat.synologychat import SynologyChat
+from app.schemas.message import Message
+from app.schemas.types import NotificationChannel
 
 EMBY_BACKDROP = "https://emby.invalid/Items/343053/Images/Backdrop?api_key=fixture-secret"
 TMDB_POSTER = "https://image.tmdb.org/t/p/w500/poster.jpg"
@@ -432,3 +443,169 @@ def test_tracked_chunks_reports_confirmed_after_image_fallback(relay_settings, c
     assert "file_url" in first
     assert "file_url" not in second
     assert unquote(second["text"]) == "*head*\nbody"
+
+
+def _rate_limited_response():
+    """
+    构造群晖 429 限流响应。
+    """
+    response = Mock(status_code=429)
+    return response
+
+
+def _run_outbox_delivery_pass(
+    client: SynologyChat,
+    snapshot: dict,
+    *,
+    texts: list[str | None],
+    image: str | None,
+    userid: str | None,
+    broadcast: bool,
+    initial_attempt: bool,
+    preflight: bool = False,
+) -> tuple[bool, Message, dict]:
+    """
+    以与 Outbox 投递器一致的进度栅栏执行一次预检或实际发送轮次。
+    """
+    state = {"snapshot": snapshot}
+
+    def observe(results):
+        """
+        将提交结果合入进度快照。
+        """
+        state["snapshot"] = merge_notification_progress(state["snapshot"], results)
+
+    def reserve(part, should_submit):
+        """
+        按真实分段摘要规则校验并认领当前分段。
+        """
+        recorded, updated = claim_notification_part(
+            state["snapshot"], part, initial_attempt=initial_attempt, should_submit=should_submit,
+            planned_only=True,
+        )
+        state["snapshot"] = updated
+        return recorded
+
+    def freeze(parts):
+        """
+        在预检阶段冻结完整分段计划。
+        """
+        state["snapshot"] = seal_notification_plan(state["snapshot"], parts)
+
+    message = Message(title="head", text=texts[0], image=image, userid=userid)
+    message.collect_delivery_results()
+    parts = NotificationParts(NotificationChannel.SynologyChat, "syno-conn", "ns-chat")
+    with observe_notification_progress(observe, reserve=reserve, freeze=freeze if preflight else None):
+        if preflight:
+            with collect_notification_preflight():
+                delivered = client.send_tracked_chunks(
+                    "head", texts, image, None, userid,
+                    broadcast=broadcast,
+                    receipt=partial(parts.record, message),
+                    part_sender=parts.send,
+                    plan=parts.plan,
+                )
+        else:
+            delivered = client.send_tracked_chunks(
+                "head", texts, image, None, userid,
+                broadcast=broadcast,
+                receipt=partial(parts.record, message),
+                part_sender=parts.send,
+                plan=parts.plan,
+            )
+    return delivered, message, state["snapshot"]
+
+
+def test_tracked_chunks_keeps_stable_digest_and_single_token_across_outbox_preflight(relay_settings, configured_client):
+    """
+    Outbox 预检与正式发送两轮执行时，中转图片的随机凭证不得破坏摘要校验，
+    且预检零落盘、同轮多分段仅签发一枚凭证。
+    """
+    client, transport = configured_client
+    directory = _relay_directory(relay_settings)
+
+    delivered, _, snapshot = _run_outbox_delivery_pass(
+        client, {}, texts=["part-1", "part-2"], image=EMBY_BACKDROP, userid="7",
+        broadcast=False, initial_attempt=True, preflight=True,
+    )
+    assert delivered is True
+    assert transport.post_res.call_count == 0
+    assert not directory.exists()
+
+    delivered, message, snapshot = _run_outbox_delivery_pass(
+        client, snapshot, texts=["part-1", "part-2"], image=EMBY_BACKDROP, userid="7",
+        broadcast=False, initial_attempt=True,
+    )
+    assert delivered is True
+    results = message.collect_delivery_results()
+    assert [(item.part, item.status, item.code) for item in results] == [
+        (0, "confirmed", None),
+        (1, "confirmed", None),
+    ]
+    token_files = list(directory.glob("*.json"))
+    assert len(token_files) == 1
+    sent = _sent_payloads(transport)
+    assert len(sent) == 2
+    first_url = unquote(sent[0]["file_url"])
+    second_url = unquote(sent[1]["file_url"])
+    assert first_url == second_url
+    assert first_url.startswith(RELAY_PREFIX)
+    assert "fixture-secret" not in first_url
+
+
+def test_tracked_chunks_retry_after_rate_limit_preserves_content_digest(relay_settings, configured_client):
+    """
+    首轮带非直连图片触发可重试失败后，次轮重试仍通过摘要校验并成功送达。
+    """
+    client, transport = configured_client
+    transport.post_res.side_effect = [_rate_limited_response(), _accepted_response()]
+
+    _, _, snapshot = _run_outbox_delivery_pass(
+        client, {}, texts=["body"], image=EMBY_BACKDROP, userid="7",
+        broadcast=False, initial_attempt=True, preflight=True,
+    )
+    delivered, first_msg, snapshot = _run_outbox_delivery_pass(
+        client, snapshot, texts=["body"], image=EMBY_BACKDROP, userid="7",
+        broadcast=False, initial_attempt=True,
+    )
+    assert delivered is False
+    assert [(item.status, item.code) for item in first_msg.collect_delivery_results()] == [
+        ("retryable_failure", "rate_limited"),
+    ]
+
+    delivered, retry_msg, _ = _run_outbox_delivery_pass(
+        client, snapshot, texts=["body"], image=EMBY_BACKDROP, userid="7",
+        broadcast=False, initial_attempt=False,
+    )
+    assert delivered is True
+    assert [(item.status, item.code) for item in retry_msg.collect_delivery_results()] == [
+        ("confirmed", None),
+    ]
+    sent = _sent_payloads(transport)
+    assert len(sent) == 2
+    assert all(unquote(item["file_url"]).startswith(RELAY_PREFIX) for item in sent)
+
+
+def test_tracked_chunks_without_image_sends_plain_payload_in_outbox(relay_settings, configured_client):
+    """
+    无图片通知走 Outbox 预检与正式发送时不携带 file_url，也不创建图片凭证目录。
+    """
+    client, transport = configured_client
+    directory = _relay_directory(relay_settings)
+
+    _, _, snapshot = _run_outbox_delivery_pass(
+        client, {}, texts=["plain"], image=None, userid="7",
+        broadcast=False, initial_attempt=True, preflight=True,
+    )
+    delivered, message, _ = _run_outbox_delivery_pass(
+        client, snapshot, texts=["plain"], image=None, userid="7",
+        broadcast=False, initial_attempt=True,
+    )
+    assert delivered is True
+    assert [(item.status, item.code) for item in message.collect_delivery_results()] == [
+        ("confirmed", None),
+    ]
+    assert not directory.exists()
+    sent = _sent_payloads(transport)
+    assert len(sent) == 1
+    assert "file_url" not in sent[0]
