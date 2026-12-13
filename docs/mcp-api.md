@@ -174,7 +174,11 @@ Server 使用独立 SQL 表长期保存关系，不属于识别缓存清理范�
 通过 `config.system.*` 读写 `MusicIndexerSites`（站点 ID 数组），可用站点由 `site.searchable`
 的 `media_type=music` 返回。音乐搜索未指定站点时使用此范围，未设置或空数组表示全部支持音乐的启用站点。
 单次传入非空 `sites` 仅覆盖本次搜索，仍按音乐能力筛选。影视和字幕继续使用 `IndexerSites`，
-订阅站点配置 `RssSites` 保持独立。客户端可通过 `GET /api/v1/system/setting/public/MusicIndexerSites` 读取默认值。
+常规订阅继续使用 `RssSites`。客户端可通过 `GET /api/v1/system/setting/public/MusicIndexerSites` 读取默认值。
+
+音乐订阅通过 `MusicRssSites`（站点 ID 数组）独立配置，空数组表示全部启用的音乐站点。
+单条订阅只能在该范围内选站，无交集时跳过主动搜索和 RSS 匹配。GET /api/v1/site/rss?media_type=music
+返回单条音乐订阅可选的站点，省略参数时仍返回常规订阅站点。
 
 ### 音乐资源人工候选
 

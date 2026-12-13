@@ -108,7 +108,8 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
         :param _stop_event: 异步宿主取消本轮时停止接纳新站点，等待已接受工作真实结束
         """
         # 触发刷新站点资源，从缓存中匹配订阅
-        sites = self.get_subscribed_sites(mtype)
+        music_sites: set[int] = set()
+        sites = self.get_subscribed_sites(mtype, music_sites=music_sites)
         if sites is None:
             if progress_callback:
                 progress_callback(value=100, text="没有订阅需要刷新")
@@ -157,7 +158,8 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
                 sites=sites,
                 progress_callback=_update_refresh_progress if progress_callback else None,
                 # 存在音乐订阅时额外抓取站点音乐专用入口，音乐不一定在默认种子首页
-                include_music=self.has_music_subscribe(mtype),
+                include_music=bool(music_sites),
+                music_sites=music_sites,
                 site_observer=site_facts.append,
             )
         except Exception:

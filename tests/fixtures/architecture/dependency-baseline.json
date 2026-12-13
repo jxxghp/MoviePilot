@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11478,
-  "edge_sha256": "34ebbccfa756888f78e0bc210d8366667ec7219485a50a1b8976deffd25c4cc4",
+  "edge_count": 11480,
+  "edge_sha256": "a7c102bc270acb6242451654c880361eb147cab56307b37dd26ccb8e4e0b8952",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -6527,6 +6527,7 @@
     "app.chain.subscribe.query -> app.application",
     "app.chain.subscribe.query -> app.application.configuration",
     "app.chain.subscribe.query -> app.application.mediaserver",
+    "app.chain.subscribe.query -> app.application.site",
     "app.chain.subscribe.query -> app.application.subscription",
     "app.chain.subscribe.query -> app.application.subscription.contract",
     "app.chain.subscribe.query -> app.chain",
@@ -6543,6 +6544,7 @@
     "app.chain.subscribe.query -> app.domain.meta",
     "app.chain.subscribe.query -> app.domain.meta.metabase",
     "app.chain.subscribe.query -> app.domain.metainfo",
+    "app.chain.subscribe.query -> app.domain.site",
     "app.chain.subscribe.query -> app.domain.torrent",
     "app.chain.subscribe.query -> app.runtime",
     "app.chain.subscribe.query -> app.runtime.features",

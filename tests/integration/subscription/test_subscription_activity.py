@@ -381,7 +381,7 @@ def test_refresh_failure_is_visible_without_claiming_a_match(monkeypatch):
         replace(_snapshot(), id=2, state="S", type="电视剧"),
         replace(_snapshot(), id=3, state="R", type="电影"),
     ])
-    owner.get_subscribed_sites = lambda _type: [1]
+    owner.get_subscribed_sites = lambda _type, **_kwargs: [1]
     owner.has_music_subscribe = lambda _type: False
 
     def fail_refresh(*_args, **_kwargs):

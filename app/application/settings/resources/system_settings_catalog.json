@@ -1578,6 +1578,11 @@
       "enum_name": "MusicIndexerSites",
       "source_file": "app/schemas/types.py"
     },
+    "MusicRssSites": {
+      "description": "音乐订阅站点范围，留空时使用全部支持音乐的启用站点",
+      "enum_name": "MusicRssSites",
+      "source_file": "app/schemas/types.py"
+    },
     "NativePasskeyInstanceUrls": {
       "description": "管理员在官方 App 中明确确认的原生通行密钥实例入口",
       "enum_name": "NativePasskeyInstanceUrls",

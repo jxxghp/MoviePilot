@@ -359,3 +359,23 @@ async def test_async_refresh_cancellation_retains_real_work_owner(monkeypatch):
     finally:
         release.set()
         await registry.shutdown()
+
+
+def test_scheduled_music_entry_only_requested_on_subscribed_sites(monkeypatch):
+    """
+    定时刷新在同一批站点中仅为有音乐订阅的站点追加专用入口。
+    """
+    def scoped_sites(*, music_sites):
+        """
+        模拟影视和音乐各占一个站点的订阅快照。
+        """
+        music_sites.add(2)
+        return [1, 2]
+
+    owner = _owner()
+    owner.get_subscribed_sites = scoped_sites
+    fetch = Mock(side_effect=_result)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        _isolate(monkeypatch, workers, fetch)
+        SubscriptionRefreshPoll(owner, RefreshPolicy()).run()
+    assert {call.args[0]["id"]: call.args[2] for call in fetch.call_args_list} == {1: False, 2: True}

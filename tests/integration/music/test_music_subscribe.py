@@ -37,10 +37,20 @@ from app.domain.context import (
 )
 from app.domain.meta.metamusic import MetaMusic
 from app.schemas.category import ClassificationSelection
-from app.schemas.types import MediaSource, MediaType, NotificationChannel
+from app.schemas.types import MediaSource, MediaType, NotificationChannel, SystemConfigKey
 from tests.support.music.subscriptions import (
     _subscribe,
 )
+
+
+@pytest.fixture(autouse=True)
+def music_site_directory(monkeypatch):
+    """
+    使用合成启用目录隔离音乐站点解析，常规影视站不应出现在音乐订阅中。
+    """
+    sites = [{"id": 1, "media_type": "music"}, {"id": 2, "media_type": "movie"},
+             {"id": 3, "category": {"music": [1], "movie": [2]}}]
+    monkeypatch.setattr("app.chain.subscribe.query.SitesHelper", lambda: SimpleNamespace(get_indexers=lambda: sites))
 
 
 def test_revoked_member_cannot_submit_music_subscription(monkeypatch):
@@ -221,7 +231,7 @@ def test_music_subscribe_reuses_search_download_and_finish_flow():
     context = Context(
         torrent_info=TorrentInfo(
             title="周杰伦 - 晴天 FLAC",
-            category=MediaType.MUSIC.value,
+            site=1, category=MediaType.MUSIC.value,
         )
     )
     search_chain = _search_chain_for_torrents([context])
@@ -242,7 +252,7 @@ def test_music_subscribe_reuses_search_download_and_finish_flow():
 
     search_chain.process.assert_called_once()
     assert search_chain.process.call_args.kwargs["keyword"] == "周杰伦 晴天"
-    assert search_chain.process.call_args.kwargs["sites"] == []
+    assert search_chain.process.call_args.kwargs["sites"] == [1, 3]
     download_chain.batch_download.assert_called_once()
     matched_context = download_chain.batch_download.call_args.kwargs["contexts"][0]
     assert matched_context is not context
@@ -317,7 +327,7 @@ def test_music_rss_does_not_count_unrelated_resources_as_rejections() -> None:
     """
     subscribe = _subscribe(activity_key="unrelated-music-rss")
     context = Context(torrent_info=TorrentInfo(
-        title="周杰伦 - 七里香 FLAC", category=MediaType.MUSIC.value,
+        title="周杰伦 - 七里香 FLAC", site=1, category=MediaType.MUSIC.value,
     ))
     service = SubscriptionActivityService(SimpleNamespace(save=Mock()))
     with service.scope(subscribe, "refresh", "automatic") as activity:
@@ -363,7 +373,7 @@ def test_music_best_version_filters_before_stopping_keyword_search():
         """
         calls.append(kwargs["keyword"])
         quality = "16bit 44.1kHz" if len(calls) == 1 else "24bit 96kHz"
-        return [TorrentInfo(title=f"周杰伦 - 晴天 FLAC {quality}", category=MediaType.MUSIC.value)]
+        return [TorrentInfo(title=f"周杰伦 - 晴天 FLAC {quality}", site=1, category=MediaType.MUSIC.value)]
 
     search_chain._SearchChain__search_all_sites = Mock(side_effect=search)
     with (
@@ -392,7 +402,7 @@ def test_music_download_marks_shared_execution_context_before_side_effect():
     downloaded = Context(
         torrent_info=TorrentInfo(
             title="周杰伦 - 晴天 FLAC",
-            category=MediaType.MUSIC.value,
+            site=1, category=MediaType.MUSIC.value,
         ),
         meta_info=MetaMusic.from_music_info(target),
         media_info=target,
@@ -459,7 +469,7 @@ def test_music_accepted_search_downloads_paused_subscription(prepared_state):
     current = _subscribe(state="S")
     target = _music_info()
     candidate = Context(
-        torrent_info=TorrentInfo(title="周杰伦 - 晴天 FLAC", category=MediaType.MUSIC.value),
+        torrent_info=TorrentInfo(title="周杰伦 - 晴天 FLAC", site=1, category=MediaType.MUSIC.value),
         meta_info=MetaMusic.from_music_info(target),
         media_info=target,
     )
@@ -580,10 +590,10 @@ def test_music_subscribe_filters_declared_bitrate_and_format():
     subscribe = _subscribe(audio_format="MP3", min_bitrate=320000)
     contexts = [
         Context(torrent_info=TorrentInfo(
-            title="周杰伦 - 晴天 MP3 192kbps", category=MediaType.MUSIC.value,
+            title="周杰伦 - 晴天 MP3 192kbps", site=1, category=MediaType.MUSIC.value,
         )),
         Context(torrent_info=TorrentInfo(
-            title="周杰伦 - 晴天 MP3 320kbps", category=MediaType.MUSIC.value,
+            title="周杰伦 - 晴天 MP3 320kbps", site=1, category=MediaType.MUSIC.value,
         )),
     ]
     chain = SubscribeChain()
@@ -602,10 +612,10 @@ def test_music_best_version_only_accepts_higher_audio_score():
     subscribe = _subscribe(best_version=1, current_priority=90)
     contexts = [
         Context(torrent_info=TorrentInfo(
-            title="周杰伦 - 晴天 FLAC 16bit 44.1kHz", category=MediaType.MUSIC.value,
+            title="周杰伦 - 晴天 FLAC 16bit 44.1kHz", site=1, category=MediaType.MUSIC.value,
         )),
         Context(torrent_info=TorrentInfo(
-            title="周杰伦 - 晴天 FLAC 24bit 96kHz", category=MediaType.MUSIC.value,
+            title="周杰伦 - 晴天 FLAC 24bit 96kHz", site=1, category=MediaType.MUSIC.value,
         )),
     ]
     chain = SubscribeChain()
@@ -625,7 +635,7 @@ def test_music_best_version_preserves_configured_format_priority():
     subscribe = _subscribe(best_version=1, current_priority=90)
     context = Context(torrent_info=TorrentInfo(
         title="周杰伦 - 晴天 MP3 320kbps",
-        category=MediaType.MUSIC.value,
+        site=1, category=MediaType.MUSIC.value,
     ))
     chain = SubscribeChain()
 
@@ -658,7 +668,7 @@ def test_music_best_version_persists_downloaded_rule_priority():
     downloaded = Context(
         torrent_info=TorrentInfo(
             title="周杰伦 - 晴天 MP3 320kbps",
-            category=MediaType.MUSIC.value,
+            site=1, category=MediaType.MUSIC.value,
             pri_order=100,
         ),
         meta_info=meta,
@@ -700,7 +710,7 @@ def test_music_filter_keeps_cached_torrent_priority_isolated():
     subscribe = _subscribe(best_version=1, current_priority=90)
     source_torrent = TorrentInfo(
         title="周杰伦 - 晴天 MP3 320kbps",
-        category=MediaType.MUSIC.value,
+        site=1, category=MediaType.MUSIC.value,
         pri_order=0,
     )
     source_context = Context(torrent_info=source_torrent)
@@ -735,7 +745,7 @@ def test_music_subscribe_matches_artist_from_resource_description():
     context = Context(torrent_info=TorrentInfo(
         title="晴天 FLAC",
         description="周杰伦 - 叶惠美 2003",
-        category=MediaType.MUSIC.value,
+        site=1, category=MediaType.MUSIC.value,
     ))
     chain = SubscribeChain()
     chain.filter_torrents = Mock(side_effect=lambda **kwargs: kwargs["torrent_list"])
@@ -754,7 +764,7 @@ def test_music_rss_applies_subscription_words_without_mutating_cache():
     RSS 与主动搜索使用同一订阅识别词，并保持缓存中的资源原文独立。
     """
     subscribe = _subscribe(custom_words="错误曲名 => 晴天")
-    torrent = TorrentInfo(title="周杰伦 - 错误曲名 FLAC", category=MediaType.MUSIC.value)
+    torrent = TorrentInfo(title="周杰伦 - 错误曲名 FLAC", site=1, category=MediaType.MUSIC.value)
     original_meta = MetaMusic.parse_resource(torrent.title)
     context = Context(torrent_info=torrent, meta_info=original_meta)
     chain = SubscribeChain()
@@ -782,7 +792,7 @@ def test_music_rss_rejects_subtitle_version_or_partial_album(album_target):
     context = Context(torrent_info=TorrentInfo(
         title="周杰伦 - 晴天 FLAC",
         description="专辑：叶惠美" if album_target else "版本：Live",
-        category=MediaType.MUSIC.value,
+        site=1, category=MediaType.MUSIC.value,
     ))
     chain = SubscribeChain()
     chain.filter_torrents = Mock(side_effect=lambda **kwargs: kwargs["torrent_list"])
@@ -814,7 +824,7 @@ def test_album_best_version_waits_for_accumulated_full_coverage():
     downloaded = Context(
         torrent_info=TorrentInfo(
             title="周杰伦 - 叶惠美 FLAC",
-            category=MediaType.MUSIC.value,
+            site=1, category=MediaType.MUSIC.value,
             pri_order=100,
         ),
         meta_info=meta,
@@ -897,7 +907,7 @@ def test_music_subscribe_ignores_unrelated_music_title():
     context = Context(
         torrent_info=TorrentInfo(
             title="周杰伦 - 七里香 FLAC",
-            category=MediaType.MUSIC.value,
+            site=1, category=MediaType.MUSIC.value,
         )
     )
     search_chain = _search_chain_for_torrents([context])
@@ -953,7 +963,7 @@ def test_music_rss_match_reuses_cached_context_without_second_site_search():
     download_chain.batch_download.side_effect = lambda **kwargs: (kwargs["contexts"], None)
     chain = SubscribeChain()
     chain.check_and_handle_existing_media = Mock(return_value=(False, {}))
-    chain.get_sub_sites = Mock(return_value=[])
+    chain.get_sub_sites = Mock(return_value=[1])
     chain.get_params = Mock(return_value={})
     chain.filter_torrents = Mock(side_effect=lambda **kwargs: kwargs["torrent_list"])
     chain.finish_subscribe_or_not = Mock()
@@ -1271,7 +1281,7 @@ def test_album_download_facts_accumulate_and_finish_at_total_tracks():
         total_tracks=3,
     )
     download = Context(
-        torrent_info=TorrentInfo(title="叶惠美 FLAC", category=MediaType.MUSIC.value),
+        torrent_info=TorrentInfo(title="叶惠美 FLAC", site=1, category=MediaType.MUSIC.value),
         meta_info=MetaMusic.from_music_info(album),
         media_info=album,
         music_track_keys=["[1,2]", "[1,2]", "[1,3]"],
@@ -1591,7 +1601,6 @@ def test_refresh_enables_music_entry_fetch_when_music_subscribe_exists():
     """
     chain = SubscribeChain()
     subscribe_oper = Mock()
-    # get_subscribed_sites 不带状态查询，has_music_subscribe 按可搜索状态查询
     subscribe_oper.list.side_effect = lambda state=None: [_subscribe(state="R")]
     chain.subscription_repository = subscribe_oper
     torrents_chain = Mock()
@@ -1603,6 +1612,8 @@ def test_refresh_enables_music_entry_fetch_when_music_subscribe_exists():
         chain.refresh()
 
     assert torrents_chain.refresh.call_args.kwargs["include_music"] is True
+    assert torrents_chain.refresh.call_args.kwargs["sites"] == [1, 3]
+    assert torrents_chain.refresh.call_args.kwargs["music_sites"] == {1, 3}
 
 
 def test_disabled_music_subscriptions_do_not_refresh_or_create(monkeypatch):
@@ -1621,3 +1632,51 @@ def test_disabled_music_subscriptions_do_not_refresh_or_create(monkeypatch):
     assert asyncio.run(chain.async_add(title="fixture", year="2026", mtype=MediaType.MUSIC)) == (None, "音乐功能已关闭")
     chain.subscription_repository.list.assert_called_once_with()
     assert len(chain.subscription_repository.mock_calls) == 1
+
+
+@pytest.mark.parametrize("configured, chosen, expected", [
+    ([], [], [1, 3]), ([2, 3], [], [3]), ([], [1], [1]), ([1], [3], []), ([99], [], []),
+])
+def test_music_subscription_scope_is_independent(monkeypatch, configured, chosen, expected):
+    """
+    主动搜索和共享缓存匹配只认音乐订阅与单条限制的交集，空交集跳过外部工作。
+    """
+    settings = {SystemConfigKey.RssSites: [2], SystemConfigKey.MusicRssSites: configured,
+                SystemConfigKey.MusicIndexerSites: [3]}
+    monkeypatch.setattr("app.chain.subscribe.query.get_configured_system_config", lambda: settings)
+    subscribe = _subscribe(sites=chosen)
+    chain = SubscribeChain()
+    assert chain.get_sub_sites(subscribe) == expected
+    assert chain.get_sub_sites(_subscribe(type=MediaType.TV.value)) == [2]
+    monkeypatch.setattr(chain, "subscription_repository", SimpleNamespace(list=lambda: [subscribe]))
+    assert chain.get_subscribed_sites() == (expected or None)
+    monkeypatch.setattr(chain, "filter_torrents", lambda **kwargs: kwargs["torrent_list"])
+    contexts = [Context(torrent_info=TorrentInfo(
+        title="周杰伦 - 晴天 FLAC", site=site, category=MediaType.MUSIC.value,
+    )) for site in (1, 2, 3)]
+    matches = chain._filter_music_subscribe_contexts(subscribe, _music_info(), contexts)
+    assert [item.torrent_info.site for item in matches] == expected
+    if not expected:
+        search = Mock()
+        target = _music_info()
+        monkeypatch.setattr(chain, "_prepare_music_subscribe", lambda *_args, **_kwargs: (
+            subscribe, target, MetaMusic.from_music_info(target),
+        ))
+        chain._process_search_subscription(subscribe, search)
+        search.process.assert_not_called()
+
+
+@pytest.mark.parametrize("regular, expected", [([2], [1, 2]), ([], [])])
+def test_mixed_refresh_preserves_regular_scope(monkeypatch, regular, expected):
+    """
+    音乐与影视混合刷新时，影视不设限仍可刷新全部，音乐入口只在单条已选站点启用。
+    """
+    settings = {SystemConfigKey.RssSites: regular, SystemConfigKey.MusicRssSites: [1, 3]}
+    monkeypatch.setattr("app.chain.subscribe.query.get_configured_system_config", lambda: settings)
+    chain = SubscribeChain()
+    subscriptions = [_subscribe(sites=[1]), _subscribe(sites=[3], state="S"), _subscribe(type=MediaType.TV.value)]
+    monkeypatch.setattr(chain, "subscription_repository", SimpleNamespace(list=lambda: subscriptions))
+    music_sites = set()
+    assert chain.get_subscribed_sites(music_sites=music_sites) == expected
+    assert music_sites == {1}
+    assert chain.get_subscribed_sites(MediaType.MUSIC.value) == [1]

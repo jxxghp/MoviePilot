@@ -38,7 +38,7 @@ from tests.support.music.subscriptions import _subscribe
         "FLAC / Lossless / Log (100%) / Cue / CD / 自抓 / 1990",
     ),
 ])
-def test_bilingual_music_resource_matches_verified_names(music_type, title, artist, aliases, resource):
+def test_bilingual_music_resource_matches_verified_names(music_type, title, artist, aliases, resource, monkeypatch):
     """
     双语署名各部分均属于已确认实体时，同步搜索与订阅复核应保留资源。
     """
@@ -47,6 +47,7 @@ def test_bilingual_music_resource_matches_verified_names(music_type, title, arti
         title=title, title_aliases=["Nanni Bay"] if title == "南泥湾" else [],
         artists=[artist], artist_aliases=aliases,
     )
+    monkeypatch.setattr("app.chain.subscribe.query._music_sites", lambda: [1])
     snapshot = deepcopy(target.to_dict())
     torrent = TorrentInfo(title=resource, category=MediaType.MUSIC.value, site=1)
 

@@ -4,12 +4,17 @@
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi import Response
 
 from app.api.endpoints import site as site_endpoint
 from app.api.endpoints import storage as storage_endpoint
 from app.api.endpoints import workflow as workflow_endpoint
 from app.schemas.file import FileItem
 from app.schemas.token import TokenPayload
+from app.schemas.types import SystemConfigKey
 
 
 class _SiteQuery:
@@ -63,6 +68,12 @@ class _SiteQuery:
             offset = (page - 1) * count
             sites = sites[offset:offset + count]
         return sites
+
+    async def count_ordered(self, **filters):
+        """
+        在分页前统计经过站点和启用状态过滤的可读记录数。
+        """
+        return len(await self.list_ordered(**filters))
 
     async def get_by_domain(self, domain):
         """
@@ -190,7 +201,7 @@ def test_site_rss_list_hides_secrets_for_normal_users(monkeypatch) -> None:
     )
 
     result = asyncio.run(
-        site_endpoint.read_rss_sites(query=_SiteQuery(), token_payload=_token(super_user=False))
+        site_endpoint.read_rss_sites(Response(), query=_SiteQuery(), token_payload=_token(super_user=False))
     )
 
     assert [item["name"] for item in result] == ["Active Site", "Inactive Site"]
@@ -212,7 +223,7 @@ def test_site_rss_list_keeps_secrets_for_superusers(monkeypatch) -> None:
     )
 
     result = asyncio.run(
-        site_endpoint.read_rss_sites(query=_SiteQuery(), token_payload=_token(super_user=True))
+        site_endpoint.read_rss_sites(Response(), query=_SiteQuery(), token_payload=_token(super_user=True))
     )
 
     assert [site.name for site in result] == ["Active Site"]
@@ -322,3 +333,21 @@ def test_storage_agent_list_reuses_bounded_filter_and_sort(monkeypatch) -> None:
     )
 
     assert [item.name for item in result] == ["Episode 2", "Episode 10"]
+
+
+@pytest.mark.parametrize("selected, expected", [([], [1]), ([1], [1]), ([2], []), ([99], [])])
+def test_music_rss_choices_use_active_music_sites(monkeypatch, selected, expected):
+    """
+    单条订阅只能选择音乐范围内的启用站点，失效配置不放宽范围，数量与投影一致。
+    """
+    settings = {SystemConfigKey.RssSites: [2], SystemConfigKey.MusicRssSites: selected}
+    sites = [{"id": 1, "category": {"music": [1]}}, {"id": 2, "media_type": "music"}]
+    monkeypatch.setattr(site_endpoint, "get_configured_system_config", lambda: settings)
+    monkeypatch.setattr(site_endpoint, "SitesHelper", lambda: SimpleNamespace(async_get_indexers=AsyncMock(return_value=sites)))
+    response = Response()
+    result = asyncio.run(site_endpoint.read_rss_sites(
+        response, query=_SiteQuery(), token_payload=_token(super_user=False), media_type="music",
+    ))
+    assert [item["id"] for item in result] == expected
+    assert response.headers[site_endpoint.COLLECTION_TOTAL_HEADER] == str(len(expected))
+    assert all("cookie" not in item for item in result)

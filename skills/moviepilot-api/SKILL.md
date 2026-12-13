@@ -478,7 +478,8 @@ Select the operation for the task first, then send only fields declared by that 
 For music searches, use `site.searchable` with `media_type=music` to find eligible sites.
 Use `config.system.*` with `MusicIndexerSites` for the default site ID list. An empty
 list selects all eligible sites. Nonempty search `sites` override the default for
-one request. Keep `IndexerSites` and `RssSites` independent.
+one request. Music subscriptions use `MusicRssSites` independently. Empty selects all eligible music
+sites. Individual subscriptions can narrow that set. Keep `IndexerSites` and `RssSites` independent.
 
 `site.category` returns category entries without search settings. Category `id`
 values may be integers or text; numeric strings retain the integer response.
