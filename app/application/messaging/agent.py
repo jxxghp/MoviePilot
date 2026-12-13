@@ -1984,6 +1984,122 @@ async def _commit_web_agent_history_turns(
     )
 
 
+async def _replay_web_agent_turn_events(
+    session_id: str,
+    turn_event: dict[str, Any],
+) -> AsyncIterator[dict[str, Any]]:
+    """
+    并发重入命中已准入轮次时，仅输出带 replayed 回执的 start 与 done 事件。
+    """
+    yield {"type": "start", "session_id": session_id, "turn": turn_event}
+    yield {"type": "done"}
+
+
+async def _admit_web_agent_turn(
+    *,
+    command: WebAgentStreamCommand,
+    session_id: str,
+    admit_history_turn: Optional[
+        Callable[[], Awaitable[tuple[Optional[WebAgentHistoryTurnContext], Optional[dict[str, Any]]]]]
+    ],
+) -> tuple[WebAgentStreamCommand, Optional[WebAgentStreamResult]]:
+    """
+    在输入校验与音频准备全部通过后执行版本 2 延迟准入，并发重复直接返回回放流。
+    """
+    if command.history_turn is not None or admit_history_turn is None:
+        return command, None
+    history_turn, replay_turn = await admit_history_turn()
+    if replay_turn is not None:
+        return command, WebAgentStreamResult(
+            events=_replay_web_agent_turn_events(session_id, replay_turn),
+        )
+    return replace(command, history_turn=history_turn), None
+
+
+async def _prepare_traditional_web_agent_stream_result(
+    *,
+    command: WebAgentStreamCommand,
+    current_user: AgentChatPrincipal,
+    session_id: str,
+    prompt: str,
+    display_prompt: str,
+    service: AgentChatService,
+    persistence: AgentChatPersistenceService,
+    is_disconnected: Callable[[], Awaitable[bool]],
+    admit_history_turn: Optional[
+        Callable[[], Awaitable[tuple[Optional[WebAgentHistoryTurnContext], Optional[dict[str, Any]]]]]
+    ],
+) -> WebAgentStreamResult:
+    """
+    校验传统命令权限与命令名后再执行版本 2 准入，并构造传统命令事件流。
+    """
+    denied_message = ensure_web_agent_command_allowed(current_user)
+    if denied_message:
+        return WebAgentStreamResult(events=_single_web_agent_event({"type": "error", "message": denied_message}))
+    unknown_command_message = get_web_agent_unknown_command_message(prompt)
+    if unknown_command_message:
+        return WebAgentStreamResult(
+            events=_single_web_agent_event({"type": "error", "message": unknown_command_message})
+        )
+    command, replay_result = await _admit_web_agent_turn(
+        command=command,
+        session_id=session_id,
+        admit_history_turn=admit_history_turn,
+    )
+    if replay_result is not None:
+        return replay_result
+    return WebAgentStreamResult(
+        events=_build_traditional_web_agent_stream(
+            command=command,
+            current_user=current_user,
+            session_id=session_id,
+            prompt=prompt,
+            display_prompt=display_prompt,
+            service=service,
+            persistence=persistence,
+            is_disconnected=is_disconnected,
+        )
+    )
+
+
+async def _prepare_agent_prompt_input(
+    *,
+    command: WebAgentStreamCommand,
+    current_user: AgentChatPrincipal,
+    manager: Any,
+    prompt: str,
+    display_prompt: str,
+) -> tuple[str, str, Optional[str], Optional[WebAgentStreamResult]]:
+    """
+    校验智能助手启用状态、就绪状态与音频转写结果；任一前置失败均不触发版本 2 准入。
+    """
+    if not get_api_runtime_config_snapshot().ai_agent_enable:
+        return prompt, display_prompt, None, WebAgentStreamResult(
+            events=_single_web_agent_event({"type": "error", "message": "智能助手未启用，请先在系统设置中开启。"})
+        )
+    if manager is None:
+        return prompt, display_prompt, None, WebAgentStreamResult(
+            events=_single_web_agent_event({"type": "error", "message": "智能助手服务尚未就绪，请稍后重试。"})
+        )
+    transcript = await transcribe_web_agent_audio_input(
+        command.audio_refs,
+        owner_id=str(current_user.id),
+    )
+    prompt = merge_web_agent_prompt_with_transcript(prompt, transcript)
+    display_prompt = merge_web_agent_prompt_with_transcript(display_prompt, transcript)
+    if not prompt and command.audio_refs and not command.images and not command.files:
+        return prompt, display_prompt, transcript, WebAgentStreamResult(
+            events=_single_web_agent_event({"type": "error", "message": "语音识别失败，请稍后重试。"})
+        )
+    if not prompt and not command.images and not command.files and not command.audio_refs:
+        return prompt, display_prompt, transcript, WebAgentStreamResult(
+            events=_single_web_agent_event(
+                {"type": "error", "message": "请输入要发送给智能助手的内容或选择附件。"}
+            )
+        )
+    return prompt, display_prompt, transcript, None
+
+
 async def build_web_agent_stream(
     command: WebAgentStreamCommand,
     *,
@@ -1992,11 +2108,14 @@ async def build_web_agent_stream(
     protected_transport_supported: bool,
     service: Optional[AgentChatService] = None,
     persistence: Optional[AgentChatPersistenceService] = None,
+    admit_history_turn: Optional[
+        Callable[[], Awaitable[tuple[Optional[WebAgentHistoryTurnContext], Optional[dict[str, Any]]]]]
+    ] = None,
 ) -> WebAgentStreamResult:
     """
     编排 WebAgent 会话、传统消息、音频输入、事件投影与展示持久化。
 
-    版本 2 准入发生在输入校验与音频准备之后，重复轮次只返回原持久化回执。
+    版本 2 准入发生在输入校验、服务就绪检查与音频准备之后，重复轮次只返回原持久化回执。
     旧版请求继续沿用原有业务分支。
     """
     prompt = command.text.strip()
@@ -2063,66 +2182,41 @@ async def build_web_agent_stream(
         is_web_agent_traditional_message(prompt) or has_web_agent_traditional_interaction(str(current_user.id), command.original_chat_id)
     )
     if is_traditional_message:
-        denied_message = ensure_web_agent_command_allowed(current_user)
-        if denied_message:
-            return WebAgentStreamResult(events=_single_web_agent_event({"type": "error", "message": denied_message}))
-        unknown_command_message = get_web_agent_unknown_command_message(prompt)
-        if unknown_command_message:
-            return WebAgentStreamResult(
-                events=_single_web_agent_event({"type": "error", "message": unknown_command_message})
-            )
-        return WebAgentStreamResult(
-            events=_build_traditional_web_agent_stream(
-                command=command,
-                current_user=current_user,
-                session_id=session_id,
-                prompt=prompt,
-                display_prompt=display_prompt,
-                service=service,
-                persistence=persistence,
-                is_disconnected=is_disconnected,
-            )
+        return await _prepare_traditional_web_agent_stream_result(
+            command=command,
+            current_user=current_user,
+            session_id=session_id,
+            prompt=prompt,
+            display_prompt=display_prompt,
+            service=service,
+            persistence=persistence,
+            is_disconnected=is_disconnected,
+            admit_history_turn=admit_history_turn,
         )
 
-    if not get_api_runtime_config_snapshot().ai_agent_enable:
-        return WebAgentStreamResult(
-            events=_single_web_agent_event({"type": "error", "message": "智能助手未启用，请先在系统设置中开启。"})
+    prompt, display_prompt, transcript, prep_error = await _prepare_agent_prompt_input(
+        command=command,
+        current_user=current_user,
+        manager=manager,
+        prompt=prompt,
+        display_prompt=display_prompt,
+    )
+    if prep_error is not None:
+        return prep_error
+    if not is_secret_confirmation_control:
+        command, replay_result = await _admit_web_agent_turn(
+            command=command,
+            session_id=session_id,
+            admit_history_turn=admit_history_turn,
         )
-    if manager is None:
-        return WebAgentStreamResult(
-            events=_single_web_agent_event(
-                {
-                    "type": "error",
-                    "message": "智能助手服务尚未就绪，请稍后重试。",
-                }
-            )
-        )
+        if replay_result is not None:
+            return replay_result
     from app.application.messaging.webagent.stream import (
         WebAgentStreamDependencies,
         _build_steering_ack_stream,
         build_agent_web_agent_stream,
         submit_web_agent_steering,
     )
-
-    transcript = await transcribe_web_agent_audio_input(
-        command.audio_refs,
-        owner_id=str(current_user.id),
-    )
-    prompt = merge_web_agent_prompt_with_transcript(prompt, transcript)
-    display_prompt = merge_web_agent_prompt_with_transcript(display_prompt, transcript)
-    if not prompt and command.audio_refs and not command.images and not command.files:
-        return WebAgentStreamResult(
-            events=_single_web_agent_event({"type": "error", "message": "语音识别失败，请稍后重试。"})
-        )
-    if not prompt and not command.images and not command.files and not command.audio_refs:
-        return WebAgentStreamResult(
-            events=_single_web_agent_event(
-                {
-                    "type": "error",
-                    "message": "请输入要发送给智能助手的内容或选择附件。",
-                }
-            )
-        )
     # 活动 Agent 运行内的补充输入走同一张图；无活动运行时才创建新一轮。
     steering_message = None if command.choice_selection else await submit_web_agent_steering(
         manager=manager,

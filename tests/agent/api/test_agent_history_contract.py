@@ -1287,6 +1287,243 @@ async def test_http_v2_callback_modern_and_traditional_and_secret_control(histor
 
 
 @pytest.mark.asyncio
+async def test_http_v2_stream_defers_admission_across_readiness_and_transcription_retries(
+    history_http, monkeypatch,
+):
+    """
+    服务未就绪、语音转写失败或空输入前置校验失败时不得落库准入，
+    使用同一 client_turn_id 重试在恢复后必须正常执行并提交。
+    """
+    from app.application.messaging import agent as web_agent_app
+
+    detail = await _prepare_http(history_http, seed="v2-defer-admission")
+    session_id = detail["session_id"]
+    epoch = detail["history_meta"]["display_epoch"]
+
+    monkeypatch.setattr(
+        web_agent_app, "get_api_runtime_config_snapshot", lambda: SimpleNamespace(ai_agent_enable=True),
+    )
+    monkeypatch.setattr(web_agent_app, "bind_web_agent_user_session", lambda _uid, _sid: None)
+    monkeypatch.setattr(agent_endpoint.agent_application, "get_running_agent_manager", lambda: None)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_running_agent_manager", lambda: None)
+
+    readiness_turn = _uuid(821)
+    first_not_ready = await history_http.client.post(
+        f"{API_PREFIX}/stream",
+        headers={HISTORY_HEADER: "2"},
+        json={
+            "session_id": session_id,
+            "client_turn_id": readiness_turn,
+            "expected_display_epoch": epoch,
+            "text": "查询订阅",
+        },
+    )
+    assert first_not_ready.status_code == 200, first_not_ready.text
+    assert any(item.get("type") == "error" for item in _parse_sse_events(first_not_ready.text))
+    check_unadmitted = await history_http.client.get(
+        f"{API_PREFIX}/sessions/{session_id}",
+        params={"client_turn_id": readiness_turn},
+        headers={HISTORY_HEADER: "2"},
+    )
+    assert check_unadmitted.json()["data"]["history_meta"]["turn_receipts"][0]["display_state"] == "unknown"
+
+    run_calls: list[str] = []
+
+    async def _run_agent(**kwargs):
+        """
+        记录真实执行的提示词并输出答复。
+        """
+        run_calls.append(kwargs["message"])
+        kwargs["output_callback"](f"已处理:{kwargs['message']}")
+
+    fake_manager = SimpleNamespace(
+        is_session_busy=lambda _sid: False,
+        matches_secret_confirmation=lambda *_args, **_kwargs: False,
+        submit_steering_message=AsyncMock(return_value=None),
+        process_message=AsyncMock(side_effect=_run_agent),
+    )
+    monkeypatch.setattr(agent_endpoint.agent_application, "get_running_agent_manager", lambda: fake_manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_running_agent_manager", lambda: fake_manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_web_agent_type", lambda: object)
+
+    # 服务恢复后以同一 client_turn_id 重试，应真正执行并提交。
+    retry_ready = await history_http.client.post(
+        f"{API_PREFIX}/stream",
+        headers={HISTORY_HEADER: "2"},
+        json={
+            "session_id": session_id,
+            "client_turn_id": readiness_turn,
+            "expected_display_epoch": epoch,
+            "text": "查询订阅",
+        },
+    )
+    assert retry_ready.status_code == 200, retry_ready.text
+    await web_agent_app.wait_web_agent_background_tasks()
+    assert run_calls == ["查询订阅"]
+    check_committed = await history_http.client.get(
+        f"{API_PREFIX}/sessions/{session_id}",
+        params={"client_turn_id": readiness_turn},
+        headers={HISTORY_HEADER: "2"},
+    )
+    assert check_committed.json()["data"]["history_meta"]["turn_receipts"][0]["display_state"] == "committed"
+
+    # 语音识别瞬时失败不得消耗 client_turn_id，恢复后同 ID 重试必须成功。
+    audio_turn = _uuid(822)
+    monkeypatch.setattr(web_agent_app, "transcribe_web_agent_audio_input", AsyncMock(return_value=""))
+    audio_fail = await history_http.client.post(
+        f"{API_PREFIX}/stream",
+        headers={HISTORY_HEADER: "2"},
+        json={
+            "session_id": session_id,
+            "client_turn_id": audio_turn,
+            "expected_display_epoch": epoch,
+            "text": "",
+            "audio_refs": ["audio-1"],
+        },
+    )
+    assert audio_fail.status_code == 200, audio_fail.text
+    assert any("语音识别失败" in str(item.get("message", "")) for item in _parse_sse_events(audio_fail.text))
+    check_audio_unadmitted = await history_http.client.get(
+        f"{API_PREFIX}/sessions/{session_id}",
+        params={"client_turn_id": audio_turn},
+        headers={HISTORY_HEADER: "2"},
+    )
+    assert check_audio_unadmitted.json()["data"]["history_meta"]["turn_receipts"][0]["display_state"] == "unknown"
+
+    monkeypatch.setattr(web_agent_app, "transcribe_web_agent_audio_input", AsyncMock(return_value="搜索沙丘"))
+    audio_retry = await history_http.client.post(
+        f"{API_PREFIX}/stream",
+        headers={HISTORY_HEADER: "2"},
+        json={
+            "session_id": session_id,
+            "client_turn_id": audio_turn,
+            "expected_display_epoch": epoch,
+            "text": "",
+            "audio_refs": ["audio-1"],
+        },
+    )
+    assert audio_retry.status_code == 200, audio_retry.text
+    await web_agent_app.wait_web_agent_background_tasks()
+    assert run_calls == ["查询订阅", "搜索沙丘"]
+    check_audio_committed = await history_http.client.get(
+        f"{API_PREFIX}/sessions/{session_id}",
+        params={"client_turn_id": audio_turn},
+        headers={HISTORY_HEADER: "2"},
+    )
+    assert check_audio_committed.json()["data"]["history_meta"]["turn_receipts"][0]["display_state"] == "committed"
+
+    # 未知传统命令和空提示均不得落库准入。
+    monkeypatch.setattr(web_agent_app, "transcribe_web_agent_audio_input", AsyncMock(return_value=""))
+    for bad_turn, bad_text in ((_uuid(823), ""), (_uuid(824), "/unknown_cmd")):
+        monkeypatch.setattr(web_agent_app, "ensure_web_agent_command_allowed", lambda _user: None)
+        monkeypatch.setattr(
+            web_agent_app,
+            "get_web_agent_unknown_command_message",
+            lambda txt: "未知命令" if txt == "/unknown_cmd" else None,
+        )
+        bad_resp = await history_http.client.post(
+            f"{API_PREFIX}/stream",
+            headers={HISTORY_HEADER: "2"},
+            json={
+                "session_id": session_id,
+                "client_turn_id": bad_turn,
+                "expected_display_epoch": epoch,
+                "text": bad_text,
+            },
+        )
+        assert bad_resp.status_code == 200, bad_resp.text
+        check_bad = await history_http.client.get(
+            f"{API_PREFIX}/sessions/{session_id}",
+            params={"client_turn_id": bad_turn},
+            headers={HISTORY_HEADER: "2"},
+        )
+        assert check_bad.json()["data"]["history_meta"]["turn_receipts"][0]["display_state"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_http_v2_stream_deferred_admission_handles_concurrent_replay_and_conflict(
+    history_http, monkeypatch,
+):
+    """
+    通过初次读取后的并发延迟准入在重复提交时仅回放回执不二次执行，摘要冲突返回 409。
+    """
+    from app.application.messaging import agent as web_agent_app
+
+    detail = await _prepare_http(history_http, seed="v2-defer-race")
+    session_id = detail["session_id"]
+    epoch = detail["history_meta"]["display_epoch"]
+
+    run_calls: list[str] = []
+
+    async def _run_agent(**kwargs):
+        """
+        记录主 Agent 是否被调用。
+        """
+        run_calls.append(kwargs["message"])
+        kwargs["output_callback"]("完成")
+
+    fake_manager = SimpleNamespace(
+        is_session_busy=lambda _sid: False,
+        matches_secret_confirmation=lambda *_args, **_kwargs: False,
+        submit_steering_message=AsyncMock(return_value=None),
+        process_message=AsyncMock(side_effect=_run_agent),
+    )
+    monkeypatch.setattr(agent_endpoint.agent_application, "get_running_agent_manager", lambda: fake_manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_running_agent_manager", lambda: fake_manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_web_agent_type", lambda: object)
+    monkeypatch.setattr(
+        web_agent_app, "get_api_runtime_config_snapshot", lambda: SimpleNamespace(ai_agent_enable=True),
+    )
+    monkeypatch.setattr(web_agent_app, "bind_web_agent_user_session", lambda _uid, _sid: None)
+
+    race_turn = _uuid(825)
+    body = {
+        "session_id": session_id,
+        "client_turn_id": race_turn,
+        "expected_display_epoch": epoch,
+        "text": "并发测试",
+    }
+    first_read = await history_http.persistence.async_read_history_session(
+        session_id=session_id, user_id="1", client_turn_ids=(race_turn,),
+    )
+    assert first_read is not None
+    # 先在延迟准入前模拟另一个并发请求已完成同摘要准入。
+    digest = agent_endpoint._stream_history_digest(
+        session_id,
+        agent_endpoint.AgentHistoryStreamRequest(**body),
+    )
+    await history_http.persistence.async_admit_history(
+        version=first_read.version,
+        client_turn_id=race_turn,
+        request_digest=digest,
+    )
+
+    # 强制本次请求绕过初次快照快路径，验证延迟准入回调的并发重放路径。
+    monkeypatch.setattr(
+        history_http.persistence,
+        "async_read_history_session",
+        AsyncMock(return_value=first_read),
+    )
+    replay_resp = await history_http.client.post(
+        f"{API_PREFIX}/stream", headers={HISTORY_HEADER: "2"}, json=body,
+    )
+    assert replay_resp.status_code == 200, replay_resp.text
+    events = _parse_sse_events(replay_resp.text)
+    assert [item["type"] for item in events] == ["start", "done"]
+    assert events[0]["turn"]["replayed"] is True
+    assert run_calls == []
+
+    # 并发请求若参数摘要冲突，延迟准入抛出的 AgentHistoryConflictError 必须映射为 409。
+    conflict_resp = await history_http.client.post(
+        f"{API_PREFIX}/stream",
+        headers={HISTORY_HEADER: "2"},
+        json={**body, "text": "不同内容"},
+    )
+    assert conflict_resp.status_code == 409
+    assert run_calls == []
+
+
+@pytest.mark.asyncio
 async def test_http_v2_choice_followup_stream_reuses_persisted_receipt_without_wire_id_conflict(
     history_http, monkeypatch,
 ):
