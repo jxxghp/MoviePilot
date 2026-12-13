@@ -150,26 +150,29 @@ class SynologyChat:
     @classmethod
     def _message_payload(
         cls, title: str | None, text: str | None, image: str | None, link: str | None,
-        *, detail_link: bool = True,
+        *, detail_link: bool = True, resolve_image: bool = True,
     ) -> dict[str, object]:
         """
         渲染统一消息为群晖 Chat Webhook 请求体。
 
         群晖 Chat 不渲染 Markdown 链接，改用与列表消息一致的 Slack 语法；图片
         地址不满足群晖校验时由 ``build_synologychat_image_url`` 改写为限时中转地址。
+        需要稳定内容摘要的 Outbox 分段计划可关闭 ``resolve_image``，把随机中转凭证
+        推迟到实际提交前再签发。
 
         :param title: 消息标题
         :param text: 消息正文
         :param image: 可选图片下载地址
         :param link: 可选详情链接
         :param detail_link: 是否附带详情链接；关闭后不生成链接预览
+        :param resolve_image: 是否立即将不合规图片改写为随机限时中转地址
         :return: Webhook 请求体
         """
         caption = cls._render_caption(title, text)
         if link and detail_link:
             caption = f"{caption}\n<{link}|查看详情>"
         payload: dict[str, object] = {"text": quote(caption)}
-        file_url = build_synologychat_image_url(image)
+        file_url = build_synologychat_image_url(image) if resolve_image else image
         if file_url:
             payload["file_url"] = quote(file_url)
         return payload
@@ -183,7 +186,7 @@ class SynologyChat:
 
         :param title: 消息标题
         :param texts: 按顺序发送的正文分段
-        :param image: 可选图片地址；不满足群晖规则时先改写为限时凭证地址
+        :param image: 可选图片地址；不满足群晖规则时在实际提交前改写为限时凭证地址
         :param link: 可选详情链接
         :param userid: 指定接收人；广播时为空
         :param broadcast: userid 为空时是否查询并发送给全部可见用户
@@ -198,7 +201,9 @@ class SynologyChat:
         target_ids = [userid] if userid else (self.__get_bot_users() if broadcast else [])
         targets = tuple(dict.fromkeys(int(item) for item in map(str, target_ids) if item.isascii() and item.isdecimal()))
         chunks = [
-            self._message_payload(title, text, image, link, detail_link=self._detail_link)
+            self._message_payload(
+                title, text, image, link, detail_link=self._detail_link, resolve_image=False,
+            )
             for text in texts if title or text
         ]
         if not targets or not chunks:
@@ -208,12 +213,25 @@ class SynologyChat:
                  for target in targets for index, payload in enumerate(chunks)]
         prepared = [(target, index, json.dumps(payload, sort_keys=True), payload) for target, index, payload in parts]
         plan(tuple((target, index, content) for target, index, content, _ in prepared))
+        resolved_image: list[str] = []
+
+        def submit_chunk(base_payload: dict[str, object]) -> tuple[DeliveryStatus, str | None]:
+            """
+            仅在真正提交前签发并复用本轮中转图片凭证，避免预检和重试破坏摘要一致性。
+            """
+            payload = base_payload
+            if image:
+                if not resolved_image:
+                    resolved_image.append(build_synologychat_image_url(image) or image)
+                payload = {**base_payload, "file_url": quote(resolved_image[0])}
+            return self._post_tracked_chunk(payload, allow_text_fallback=True)
+
         confirmed_targets: dict[str, bool] = {}
         for target, index, content, payload in prepared:
             confirmed = confirmed_targets.get(target, True)
             status, code = part_sender(
                 target, index, content, confirmed,
-                partial(self._post_tracked_chunk, payload, allow_text_fallback=True),
+                partial(submit_chunk, payload),
             )
             confirmed_targets[target] = confirmed and status == "confirmed"
             receipt(target, index, status, code)
