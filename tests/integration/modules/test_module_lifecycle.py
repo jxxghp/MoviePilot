@@ -976,17 +976,17 @@ def test_telegram_polling_takeover_handles_stop_error_and_concurrent_supersede()
         with Telegram._polling_registry_lock:
             Telegram._active_pollers[slot_key] = winner
 
-    middle = Telegram.__new__(Telegram)
-    middle._polling_slot_key = None
-    middle._polling_thread = None
-    middle._bot = Mock()
-    middle._bot.stop_polling = Mock(return_value=True)
+    middle_bot = Mock()
+    middle_bot.get_me.return_value = {"username": "race_bot"}
+    middle_bot.stop_polling.return_value = True
 
     try:
-        with patch.object(failing_old, "_stop_polling_only", side_effect=supersede_during_handoff):
-            middle._start_polling(slot_key)
+        with patch.object(failing_old, "_stop_polling_only", side_effect=supersede_during_handoff), \
+                patch("app.modules.telegram.telegram.TelegramBotApi", return_value=middle_bot):
+            middle = Telegram(TELEGRAM_TOKEN="race-token", TELEGRAM_CHAT_ID="1")
         assert middle._polling_thread is None
         failing_old._bot.stop_polling.assert_called_once_with(0)
+        middle.stop()
     finally:
         with Telegram._polling_registry_lock:
             Telegram._active_pollers.pop(slot_key, None)

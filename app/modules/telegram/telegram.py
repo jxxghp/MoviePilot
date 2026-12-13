@@ -314,7 +314,18 @@ class Telegram:
             logger.error(f"获取bot信息失败: {e}")
             self._bot_username = None
 
-        self._start_polling(self._polling_key(kwargs.get("API_URL"), TELEGRAM_TOKEN))
+        polling_key = self._polling_key(kwargs.get("API_URL"), TELEGRAM_TOKEN)
+        self._claim_polling_slot(polling_key)
+        with self._polling_registry_lock:
+            if self._active_pollers.get(polling_key) is not self:
+                return
+            self._polling_thread = threading.Thread(
+                target=self._run_polling,
+                name="MoviePilot-TelegramPolling",
+                daemon=True,
+            )
+            self._polling_thread.start()
+        logger.info("Telegram消息接收服务启动")
 
     @staticmethod
     def _polling_key(api_url: Optional[str], token: str) -> tuple[str, str]:
@@ -328,12 +339,12 @@ class Telegram:
         base = urljoin(api_url or DEFAULT_API_URL, "/").rstrip("/")
         return (base, token)
 
-    def _start_polling(self, polling_key: tuple[str, str]) -> None:
+    def _claim_polling_slot(self, polling_key: tuple[str, str]) -> None:
         """
-        接管目标 Bot 令牌的唯一入站轮询槽位并启动轮询线程。
+        接管目标 Bot 令牌的唯一入站轮询槽位，并停止同令牌旧实例的轮询。
 
-        若同一令牌已有其他活实例在轮询，先仅停止其入站轮询以消除 409 冲突，
-        同时保留其出站发送会话以兼容同令牌多话题配置。
+        仅停止旧实例的 ``getUpdates`` 循环以消除 409 冲突，保留其出站发送会话，
+        兼容同令牌多话题配置。
 
         :param polling_key: 归一化 Bot API 基址与令牌二元组
         """
@@ -344,16 +355,6 @@ class Telegram:
         if previous is not None and previous is not self:
             logger.warning("检测到同一 Telegram Bot 令牌存在重复入站轮询，已停止旧实例轮询")
             previous._stop_polling_only()
-        with self._polling_registry_lock:
-            if self._active_pollers.get(polling_key) is not self:
-                return
-            self._polling_thread = threading.Thread(
-                target=self._run_polling,
-                name="MoviePilot-TelegramPolling",
-                daemon=True,
-            )
-            self._polling_thread.start()
-        logger.info("Telegram消息接收服务启动")
 
     def _release_polling_slot(self) -> None:
         """
