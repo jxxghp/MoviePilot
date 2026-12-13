@@ -21,7 +21,9 @@ from app.chain.subscribe.contract import _SubscribeOwnerBase
 from app.chain.subscribe.identity import (
     async_find_existing_subscription,
     find_existing_subscription,
+    infer_tv_season_by_year,
     media_recognize_kwargs,
+    resolve_converted_tmdb_target,
 )
 from app.domain.context import MediaInfo
 from app.domain.meta.metamusic import MetaMusic
@@ -264,10 +266,23 @@ class SubscribeCreateOwner(_SubscribeOwnerBase):
                 f"{context.mediainfo.title_year if context.mediainfo else context.title}"
             )
             return
-        if context.season is None and converted.type == MediaType.TV:
-            projected_season = tmdbinfo.get("season") if tmdbinfo else None
-            if isinstance(projected_season, int) and projected_season > 0:
-                context.season = projected_season
+        source_year = (getattr(context.mediainfo, "year", None) if context.mediainfo else None) or getattr(
+            context, "year", None
+        )
+        accepted, target_season = resolve_converted_tmdb_target(
+            source_year=source_year,
+            requested_season=context.season,
+            projected_season=tmdbinfo.get("season") if tmdbinfo else None,
+            converted=converted,
+        )
+        if not accepted:
+            logger.warning(
+                f"转换结果与原订阅年份不符，订阅沿用原身份：{source}:{media_id} -> "
+                f"TMDB {tmdb_id}（{converted.title_year}）"
+            )
+            return
+        if context.season is None and target_season is not None:
+            context.season = target_season
         logger.info(f"订阅身份已由 {source}:{media_id} 转换为 TMDB {tmdb_id}：{converted.title_year}")
         context.mediainfo = converted
 
@@ -426,7 +441,7 @@ class SubscribeCreateOwner(_SubscribeOwnerBase):
             context.season = None
             return None
         if context.season is None:
-            context.season = 1
+            context.season = infer_tv_season_by_year(mediainfo, getattr(context, "year", None)) or 1
         if not context.options.get("total_episode"):
             if not mediainfo.seasons or context.episode_group:
                 mediainfo = MediaChain().recognize_media(
@@ -474,7 +489,7 @@ class SubscribeCreateOwner(_SubscribeOwnerBase):
             context.season = None
             return None
         if context.season is None:
-            context.season = 1
+            context.season = infer_tv_season_by_year(mediainfo, getattr(context, "year", None)) or 1
         if not context.options.get("total_episode"):
             if not mediainfo.seasons or context.episode_group:
                 mediainfo = await MediaChain().async_recognize_media(
