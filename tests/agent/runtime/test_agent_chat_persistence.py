@@ -5,17 +5,32 @@ AgentChat 同步短事务经有界 worker 委托的应用端口测试。
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import asynccontextmanager
+from dataclasses import FrozenInstanceError, fields, is_dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import create_engine, delete, event, select
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.endpoints.agent import save_agent_chat_display
-from app.application.messaging.chat import AgentChatPersistenceService, AgentChatService
+from app.application.messaging.chat import (
+    AgentChatPersistenceService,
+    AgentChatService,
+    AgentHistoryAdmission,
+    AgentHistorySnapshot,
+    AgentHistoryTurnCommit,
+    agent_history_request_digest,
+)
+from app.db.adapters.chat import TransactionalAgentHistoryRepository
 from app.db.models.agentchat import AgentChat
+from app.db.models.agentinvocation import AgentInvocation
 from app.db.oper.agentchat import AgentChatOper
 from app.db.session import SessionFactory, async_session_scope
 from app.db.uow import run_sync_transaction
@@ -33,6 +48,9 @@ class _Executor:
     """
 
     def __init__(self) -> None:
+        """
+        初始化线程调用计数和返回值记录。
+        """
         self.calls = 0
         self.worker_thread_id: int | None = None
         self.results: list[object] = []
@@ -44,6 +62,9 @@ class _Executor:
         self.calls += 1
 
         def invoke():
+            """
+            在独立线程记录操作的执行位置和原始返回值。
+            """
             self.worker_thread_id = threading.get_ident()
             result = operation()
             self.results.append(result)
@@ -58,6 +79,9 @@ class _Repository:
     """
 
     def __init__(self) -> None:
+        """
+        初始化遗留仓储的调用记录。
+        """
         self.calls: list[tuple[str, dict]] = []
 
     def append_display_messages(self, **kwargs):
@@ -311,6 +335,9 @@ async def test_agent_chat_persistence_bounds_session_waiters_and_releases_cancel
         通过事件控制执行时机，放大会话准入和关闭竞态。
         """
         def __init__(self) -> None:
+            """
+            创建控制后台操作开始与释放的事件。
+            """
             self.started = asyncio.Event()
             self.release = asyncio.Event()
 
@@ -375,6 +402,9 @@ async def test_agent_chat_persistence_session_admission_is_fair() -> None:
         通过事件控制执行时机，放大会话准入和关闭竞态。
         """
         def __init__(self) -> None:
+            """
+            创建控制热点会话与其他会话共享执行器的事件。
+            """
             self.started = asyncio.Event()
             self.release = asyncio.Event()
 
@@ -420,6 +450,9 @@ async def test_agent_chat_persistence_shutdown_drains_active_writes() -> None:
         通过事件控制执行时机，放大会话准入和关闭竞态。
         """
         def __init__(self) -> None:
+            """
+            创建停机等待验证所需的开始与释放事件。
+            """
             self.started = asyncio.Event()
             self.release = asyncio.Event()
 
@@ -556,6 +589,9 @@ async def test_agent_chat_persistence_serializes_same_session_writes() -> None:
     )
 
     async def append(content: str) -> None:
+        """
+        经真实 worker 向首次创建的同一会话追加一行展示。
+        """
         await persistence.async_append_display_messages(
             session_id=session_id,
             user_id="worker-race-user",
@@ -563,6 +599,9 @@ async def test_agent_chat_persistence_serializes_same_session_writes() -> None:
         )
 
     async def append_existing(content: str) -> None:
+        """
+        经真实 worker 向已有会话追加一行展示。
+        """
         await persistence.async_append_display_messages(
             session_id=existing_session_id,
             user_id="worker-race-user",
@@ -594,4 +633,459 @@ async def test_agent_chat_persistence_serializes_same_session_writes() -> None:
         with SessionFactory() as session:
             session.execute(delete(AgentChat).where(AgentChat.session_id.in_((session_id, existing_session_id))))
             session.commit()
+        await worker.shutdown()
+
+
+class _HistoryCommitBarrier:
+    """
+    在真实 Session 提交前阻塞一次事务，并观察提交与回滚终态。
+
+    :ivar started: 已到达实际数据库提交前的线程事件
+    :ivar release: 允许在途事务继续提交或抛错的线程事件
+    :ivar armed: 下一个提交是否需要停在屏障
+    :ivar fail: 屏障释放后是否注入提交失败
+    :ivar committed: 成功提交的次数
+    :ivar rolled_back: 回滚的次数
+    :ivar thread_ids: 进入提交的线程身份，用于核对 worker 边界
+    """
+
+    def __init__(self) -> None:
+        """
+        初始化一次性事务屏障与数据库终态计数。
+        """
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.armed = False
+        self.fail = False
+        self.committed = 0
+        self.rolled_back = 0
+        self.thread_ids: list[int] = []
+
+    def arm(self, *, fail: bool = False) -> None:
+        """
+        让下一次实际提交等待测试释放，并可选择提交前失败。
+
+        :param fail: True 时在释放屏障后抛错，验证适配器回滚
+        """
+        self.started.clear()
+        self.release.clear()
+        self.armed = True
+        self.fail = fail
+
+    def before_commit(self, _session: Session) -> None:
+        """
+        记录真实提交线程，仅对已装配的下一次提交启用屏障。
+        """
+        self.thread_ids.append(threading.get_ident())
+        if self.armed:
+            self.armed = False
+            self.started.set()
+            if not self.release.wait(5):
+                raise TimeoutError("历史提交屏障没有被释放")
+            if self.fail:
+                raise RuntimeError("history commit failed")
+
+    def after_commit(self, _session: Session) -> None:
+        """
+        仅在数据库实际提交成功后增加成功计数。
+        """
+        self.committed += 1
+
+    def after_rollback(self, _session: Session) -> None:
+        """
+        记录失败事务已经完成回滚。
+        """
+        self.rolled_back += 1
+
+
+HistoryDatabase = tuple[sessionmaker[Session], _HistoryCommitBarrier]
+
+
+@pytest.fixture
+def history_database(tmp_path: Path) -> Iterator[HistoryDatabase]:
+    """
+    创建独占文件 SQLite，所有 worker 操作使用各自的短 Session。
+    """
+    engine = create_engine(f"sqlite:///{tmp_path / 'facade-history.db'}", connect_args={"timeout": 5})
+    AgentChat.__table__.create(engine)
+    AgentInvocation.__table__.create(engine)
+    factory = sessionmaker(engine, expire_on_commit=False)
+    barrier = _HistoryCommitBarrier()
+    event.listen(factory, "before_commit", barrier.before_commit)
+    event.listen(factory, "after_commit", barrier.after_commit)
+    event.listen(factory, "after_rollback", barrier.after_rollback)
+    try:
+        yield factory, barrier
+    finally:
+        barrier.release.set()
+        engine.dispose()
+
+
+@asynccontextmanager
+async def _history_service(
+    history_database: HistoryDatabase, *, capacity: int = 4, session_capacity: int = 4,
+) -> AsyncIterator[tuple[AgentChatPersistenceService, DatabaseWorker, MagicMock]]:
+    """
+    用同一真实 worker 装配版本历史与遗留事务，退出前始终收口任务。
+
+    :param history_database: 本用例的独占 SQLite Session 工厂与提交屏障
+    :param capacity: 共享服务最多接收的非交互在途操作数
+    :param session_capacity: 单会话最多接收的在途操作数
+    :yields: 共享持久化服务、真实 worker 及可核对调用次数的遗留事务端口
+    """
+    factory, barrier = history_database
+
+    def legacy_transaction(operation: Callable[[Session], object]) -> object:
+        """
+        在独占 Session 提交遗留操作，失败则回滚并关闭连接。
+        """
+        with factory() as session:
+            try:
+                result = operation(session)
+                session.commit()
+                return result
+            except Exception:
+                session.rollback()
+                raise
+
+    transaction = MagicMock(side_effect=legacy_transaction)
+    worker = DatabaseWorker(max_workers=2, capacity=8)
+    await worker.start()
+    service = AgentChatPersistenceService(
+        repository=AgentChatOper,
+        async_executor=worker,
+        sync_transaction=transaction,
+        capacity=capacity,
+        session_capacity=session_capacity,
+        history_repository=TransactionalAgentHistoryRepository(factory),
+    )
+    try:
+        yield service, worker, transaction
+    finally:
+        barrier.release.set()
+        await service.shutdown()
+        await worker.shutdown()
+
+
+def _history_message(identity: str, content: str = "内容") -> dict[str, object]:
+    """
+    构造包含唯一 wire 身份的最终展示行。
+    """
+    return {"id": identity, "role": "assistant", "content": content, "createdAt": "2026-12-13T00:00:00Z"}
+
+
+def _assert_frozen_history(value: object) -> None:
+    """
+    递归核对返回合同只有冻结 DTO、元组及标量，不夹带 ORM 或可变容器。
+    """
+    if is_dataclass(value):
+        field_names = fields(value)
+        with pytest.raises(FrozenInstanceError):
+            setattr(value, field_names[0].name, None)
+        for field in field_names:
+            _assert_frozen_history(getattr(value, field.name))
+    elif isinstance(value, tuple):
+        for item in value:
+            _assert_frozen_history(item)
+    else:
+        assert value is None or isinstance(value, (str, bool, int))
+
+
+@pytest.mark.asyncio
+async def test_history_facade_returns_complete_frozen_contract(history_database: HistoryDatabase) -> None:
+    """
+    全部版本 API 返回提交后的完整冻结合同，且不再包裹遗留事务。
+    """
+    _, barrier = history_database
+    async with _history_service(history_database) as (service, _, transaction):
+        assert await service.async_read_history_session(session_id="missing", user_id="alice") is None
+        prepared = await service.async_prepare_history(session_id="facade", user_id="alice")
+        assert isinstance(prepared, AgentHistorySnapshot)
+        assert prepared.version.session_id == "facade"
+        assert prepared.version.user_id == "alice"
+        assert prepared.version.chat_id > 0
+        assert prepared.version.epoch
+        assert prepared.version.revision > 0
+        assert prepared.messages_json == "[]"
+        client_id = str(uuid4())
+        digest = agent_history_request_digest({"session_id": "facade", "input": "first"})
+        admission = await service.async_admit_history(
+            version=prepared.version, client_turn_id=client_id, request_digest=digest,
+        )
+        assert isinstance(admission, AgentHistoryAdmission)
+        assert admission.admitted is True
+        assert admission.receipt.client_turn_id == client_id
+        assert admission.receipt.request_digest == digest
+        assert admission.receipt.turn_id
+        assert admission.receipt.state == "accepted"
+        assert admission.receipt.message_ids == ()
+        assert admission.receipt.commit_revision is None
+        assert admission.snapshot.version.revision == prepared.version.revision + 1
+        repeated = await service.async_admit_history(
+            version=prepared.version, client_turn_id=client_id, request_digest=digest,
+        )
+        assert repeated.admitted is False
+        assert repeated.receipt == admission.receipt
+        messages = [_history_message("first")]
+        committed = await service.async_commit_history_turn(
+            version=prepared.version, client_turn_id=client_id, request_digest=digest, messages=messages,
+        )
+        messages[0]["content"] = "调用方修改"
+        assert json.loads(committed.messages_json) == [_history_message("first")]
+        assert committed.receipts[0].message_ids == ("first",)
+        assert committed.receipts[0].state == "committed"
+        assert committed.receipts[0].commit_revision == committed.version.revision
+        assert committed.version.revision == admission.snapshot.version.revision + 1
+        assert await service.async_read_history(version=prepared.version, client_turn_ids=(client_id,)) == committed
+        assert await service.async_read_history_session(
+            session_id="facade", user_id="alice", client_turn_ids=(client_id,),
+        ) == committed
+        second_ids = (str(uuid4()), str(uuid4()))
+        for identity in second_ids:
+            await service.async_admit_history(version=prepared.version, client_turn_id=identity, request_digest=digest)
+        batch = await service.async_commit_history_turns(
+            version=prepared.version,
+            commits=tuple(AgentHistoryTurnCommit(identity, digest, (identity,)) for identity in second_ids),
+            messages=[_history_message(identity) for identity in second_ids],
+        )
+        assert batch.version.revision == committed.version.revision + 3
+        assert {receipt.client_turn_id for receipt in batch.receipts} == set(second_ids)
+        assert all(receipt.state == "committed" for receipt in batch.receipts)
+        replaced = await service.async_replace_history(version=batch.version, messages=[])
+        assert replaced.messages_json == "[]"
+        assert replaced.version.revision == batch.version.revision + 1
+        reread = await service.async_read_history(version=replaced.version, client_turn_ids=(client_id, *second_ids))
+        assert len(reread.receipts) == 3
+        for value in (prepared, admission, repeated, committed, batch, replaced, reread):
+            _assert_frozen_history(value)
+        assert transaction.call_count == 0
+        assert barrier.committed == 10
+        assert all(identity != threading.get_ident() for identity in barrier.thread_ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ("admit", "commit"))
+@pytest.mark.parametrize("fail", (False, True))
+async def test_history_facade_waits_for_commit_and_rolls_back_failure(
+    history_database: HistoryDatabase, phase: str, fail: bool,
+) -> None:
+    """
+    准入及展示提交都不能提前返回，真实提交失败后必须回滚未发布的事实。
+    """
+    factory, barrier = history_database
+    async with _history_service(history_database) as (service, _, transaction):
+        prepared = await service.async_prepare_history(session_id="barrier", user_id="alice")
+        client_id = str(uuid4())
+        digest = agent_history_request_digest({"session_id": "barrier", "input": "request"})
+        if phase == "commit":
+            await service.async_admit_history(version=prepared.version, client_turn_id=client_id, request_digest=digest)
+        previous = await service.async_read_history(version=prepared.version, client_turn_ids=(client_id,))
+        committed_before = barrier.committed
+        barrier.arm(fail=fail)
+        if phase == "admit":
+            operation = service.async_admit_history(
+                version=prepared.version, client_turn_id=client_id, request_digest=digest,
+            )
+        else:
+            operation = service.async_commit_history_turn(
+                version=prepared.version, client_turn_id=client_id,
+                request_digest=digest, messages=[_history_message("answer")],
+            )
+        task = asyncio.create_task(operation)
+        try:
+            assert await asyncio.to_thread(barrier.started.wait, 2)
+            assert not task.done()
+            assert barrier.committed == committed_before
+            with factory() as session:
+                row = session.get(AgentChat, prepared.version.chat_id)
+                assert row.display_messages in (None, [])
+                assert row.display_revision == previous.version.revision
+                assert bool(row.history_turns) is (phase == "commit")
+        finally:
+            barrier.release.set()
+        if fail:
+            with pytest.raises(RuntimeError, match="history commit failed"):
+                await task
+            assert barrier.committed == committed_before
+            assert barrier.rolled_back == 1
+        else:
+            result = await task
+            _assert_frozen_history(result)
+            assert barrier.committed == committed_before + 1
+        current = await service.async_read_history(version=prepared.version, client_turn_ids=(client_id,))
+        if phase == "admit":
+            assert len(current.receipts) == (0 if fail else 1)
+        else:
+            assert current.receipts[0].state == ("accepted" if fail else "committed")
+            assert json.loads(current.messages_json) == ([] if fail else [_history_message("answer")])
+        assert transaction.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_history_cancellation_keeps_worker_and_drain_until_transaction_finishes(
+    history_database: HistoryDatabase,
+) -> None:
+    """
+    取消等待不会提前释放在途事务、共享容量或停机等待所有权。
+    """
+    _, barrier = history_database
+    async with _history_service(history_database) as (service, worker, _):
+        prepared = await service.async_prepare_history(session_id="cancel", user_id="alice")
+        client_id = str(uuid4())
+        digest = agent_history_request_digest({"session_id": "cancel", "input": "request"})
+        barrier.arm()
+        task = asyncio.create_task(service.async_admit_history(
+            version=prepared.version, client_turn_id=client_id, request_digest=digest,
+        ))
+        try:
+            assert await asyncio.to_thread(barrier.started.wait, 2)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            await asyncio.sleep(0)
+            shutdown = asyncio.create_task(service.shutdown())
+            await asyncio.sleep(0)
+            assert not task.done()
+            assert not shutdown.done()
+            assert service._pending_writes == 1
+            assert worker.snapshot().running == 1
+            assert worker._executor is not None
+        finally:
+            barrier.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await shutdown
+        assert service._pending_writes == 0
+        repository = TransactionalAgentHistoryRepository(history_database[0])
+        assert repository.read(prepared.version, (client_id,)).receipts[0].state == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_history_and_legacy_share_capacity_session_lock_and_shutdown(history_database: HistoryDatabase) -> None:
+    """
+    历史与遗留写入共用总容量、会话锁和停机 drain，关闭后两者均拒绝。
+    """
+    factory, barrier = history_database
+    async with _history_service(history_database, capacity=2) as (service, _, transaction):
+        barrier.arm()
+        history = asyncio.create_task(service.async_prepare_history(session_id="shared", user_id="alice"))
+        try:
+            assert await asyncio.to_thread(barrier.started.wait, 2)
+            legacy = asyncio.create_task(service.async_save_agent_messages(
+                session_id="shared", user_id="alice", messages=[{"type": "human", "content": "stored"}],
+            ))
+            await asyncio.sleep(0)
+            assert service._pending_writes == 2
+            assert transaction.call_count == 0
+            with pytest.raises(AgentChatPersistenceUnavailableError, match="容量"):
+                await service.async_read_history_session(session_id="other", user_id="alice")
+            with pytest.raises(AgentChatPersistenceUnavailableError, match="容量"):
+                await service.async_save_agent_messages(session_id="other", user_id="alice", messages=[])
+            shutdown = asyncio.create_task(service.shutdown())
+            await asyncio.sleep(0)
+            assert not shutdown.done()
+            with pytest.raises(AgentChatPersistenceUnavailableError, match="不可接收"):
+                await service.async_prepare_history(session_id="closed", user_id="alice")
+            with pytest.raises(AgentChatPersistenceUnavailableError, match="不可接收"):
+                await service.async_save_agent_messages(session_id="closed", user_id="alice", messages=[])
+        finally:
+            barrier.release.set()
+        prepared = await history
+        assert await legacy is None
+        await shutdown
+        assert service._pending_writes == 0
+        assert service._pending_by_session == {}
+        assert transaction.call_count == 1
+        with factory() as session:
+            row = session.get(AgentChat, prepared.version.chat_id)
+            assert row.agent_messages == [{"type": "human", "content": "stored"}]
+        assert barrier.committed == 2
+
+
+@pytest.mark.asyncio
+async def test_history_and_legacy_share_session_limit_without_blocking_other_sessions(
+    history_database: HistoryDatabase,
+) -> None:
+    """
+    同会话历史与遗留操作共用会话容量，其他会话仍能通过同一 worker 读取。
+    """
+    _, barrier = history_database
+    async with _history_service(history_database, session_capacity=1) as (service, _, transaction):
+        barrier.arm()
+        task = asyncio.create_task(service.async_prepare_history(session_id="hot", user_id="alice"))
+        try:
+            assert await asyncio.to_thread(barrier.started.wait, 2)
+            with pytest.raises(AgentChatPersistenceUnavailableError, match="单会话"):
+                await service.async_read_history_session(session_id="hot", user_id="alice")
+            with pytest.raises(AgentChatPersistenceUnavailableError, match="单会话"):
+                await service.async_save_agent_messages(session_id="hot", user_id="alice", messages=[])
+            assert await service.async_read_history_session(session_id="other", user_id="alice") is None
+            assert service._pending_writes == 1
+            assert transaction.call_count == 0
+        finally:
+            barrier.release.set()
+            await task
+
+
+@pytest.mark.asyncio
+async def test_history_facade_requires_explicit_repository_with_legacy_constructor() -> None:
+    """
+    旧构造继续可用，但未装配版本仓库时不得静默使用无版本写入。
+    """
+    executor = _Executor()
+    service = AgentChatPersistenceService(
+        repository=lambda _session: _Repository(), async_executor=executor,
+        sync_transaction=lambda operation: operation(object()),
+    )
+    with pytest.raises(AgentChatPersistenceUnavailableError, match="版本仓库尚未配置"):
+        await service.async_prepare_history(session_id="not-configured", user_id="alice")
+    assert executor.calls == 0
+    assert service._pending_writes == 0
+
+
+@pytest.mark.asyncio
+async def test_agent_composition_injects_history_into_shared_persistence_owner(
+    history_database: HistoryDatabase, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    实际组合根把事务历史仓库注入同一持久化实例，继续共用宿主 worker 与停机入口。
+    """
+    from app.db.adapters.transaction import TransactionalWriteRunner
+    from app.startup.composition import agent as agent_composition
+    from app.startup.composition.database import DatabaseRuntime
+
+    factory, barrier = history_database
+    monkeypatch.setattr(agent_composition, "SessionFactory", factory)
+    transaction = TransactionalWriteRunner(sync_session=factory, async_session=async_session_scope)
+    legacy_sync = MagicMock(wraps=transaction.sync)
+    monkeypatch.setattr(transaction, "sync", legacy_sync)
+    worker = DatabaseWorker(max_workers=1, capacity=4)
+    await worker.start()
+    composition = agent_composition.compose_agent(
+        runtime=DatabaseRuntime(worker=worker, transaction=transaction),
+        system_config=MagicMock(), dependencies=MagicMock(), knowledge=MagicMock(),
+    )
+    persistence = composition.persistence
+    try:
+        assert composition.data.chat_persistence is persistence
+        assert persistence._async_executor is worker
+        prepared = await composition.data.chat_persistence.async_prepare_history(
+            session_id="composed", user_id="alice",
+        )
+        _assert_frozen_history(prepared)
+        assert barrier.committed == 1
+        legacy_sync.assert_not_called()
+        await persistence.async_save_agent_messages(
+            session_id="composed", user_id="alice", messages=[{"type": "human", "content": "composed"}],
+        )
+        legacy_sync.assert_called_once()
+        with factory() as session:
+            row = session.get(AgentChat, prepared.version.chat_id)
+            assert row.history_protected is True
+            assert row.agent_messages == [{"type": "human", "content": "composed"}]
+        await persistence.shutdown()
+        with pytest.raises(AgentChatPersistenceUnavailableError, match="不可接收"):
+            await composition.data.chat_persistence.async_prepare_history(session_id="closed", user_id="alice")
+    finally:
+        await persistence.shutdown()
         await worker.shutdown()

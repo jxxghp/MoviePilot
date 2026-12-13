@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 84
+version: 85
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -438,8 +438,9 @@ token exchange downloads retain their existing credential rules.
 - For `agent_task` updates, `enabled=null` preserves the current enabled state. Renaming a paused task does not resume its schedule.
 - `agent_task` pins both the execution account and channel authorization at creation. Channel members need the schedule capability, not a web-login account. Background APIs, tools, and subagents recheck that same identity and live authority. Recreate unconfirmed legacy channel tasks in the original conversation; never substitute a same-name account or fall back to the superuser.
 - Traditional message sessions are scoped by channel, configured source, and user ID. A stop, clear, status query, or confirmation targets the current source's session.
-- Background WebAgent completion appends the current turn to display history. Frontend complete snapshots keep their existing replacement contract.
-- Complete snapshot replacement retains hidden choice receipts so delayed snapshots cannot restore a selected card to pending; ordinary messages retain replacement behavior.
+- Background WebAgent completion appends the current turn to display history. Unprotected v1 complete snapshots keep their existing replacement contract; protected histories reject a versionless replacement with HTTP 428, and ordinary write conflicts return 409.
+- V1 complete snapshot replacement retains hidden choice receipts so delayed snapshots cannot restore a selected card to pending; ordinary messages retain replacement behavior.
+- Agent history v2 is not enabled: the authenticated REST capability reports `history_versions: []`. The default deployment returns HTTP 501 for v2 prepare/read/CAS, sending, and callbacks. The prepare/read/CAS foundation does not authorize sending, callback execution, or automatic retries. An accepted receipt, `done`, or `is_processing=false` is not a display commit. These REST-only routes do not add a gateway operation; see [the history contract](../../docs/mcp-api.md#webagent-%E7%89%88%E6%9C%AC%E5%8E%86%E5%8F%B2%E6%8E%A5%E7%BA%BF%E4%B8%AD).
 - WebAgent choice callbacks save the first selection before replying. `already_selected=true` means
   execution was claimed; restore its feedback without sending another message. Unclaimed selections
   can retry the same value. Idle waiting workers do not count toward `is_processing`.

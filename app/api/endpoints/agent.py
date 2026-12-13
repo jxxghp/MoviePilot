@@ -5,7 +5,8 @@
 import json
 import mimetypes
 import uuid
-from typing import Annotated, Any, AsyncIterator, Optional
+from collections.abc import Callable, Coroutine
+from typing import Annotated, Any, AsyncIterator, Optional, Union
 from urllib.parse import unquote
 
 from fastapi import (
@@ -19,13 +20,21 @@ from fastapi import (
     UploadFile,
     status,
 )
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import ValidationError
+from starlette.responses import Response as HttpResponse
 
 from app.adapters.web.security.access import verify_resource_token, verify_token
 from app.agent.mcp import agent_mcp_manager
 from app.api.dependencies.agent import (
+    AGENT_HISTORY_HEADER,
     get_agent_chat_persistence,
     get_agent_chat_service,
+    get_agent_history_capabilities,
+    get_agent_history_display_request,
+    get_agent_history_version,
+    is_agent_history_json_content_type,
 )
 from app.api.dependencies.auth import get_current_active_user
 from app.api.presentation.sse import build_sse_response
@@ -33,6 +42,7 @@ from app.api.principal import ApiPrincipal
 from app.api.response import (
     CompatibleCountParam,
     CompatiblePageParam,
+    ResponseAPIRoute,
     ResponseAPIRouter,
 )
 from app.application import agent as agent_application
@@ -40,10 +50,15 @@ from app.application.messaging import agent as web_agent_application
 from app.application.messaging.chat import (
     AgentChatPersistenceService,
     AgentChatService,
+    AgentHistoryConflictError,
+    AgentHistoryPreconditionRequiredError,
+    AgentHistorySessionMetadata,
+    AgentHistorySnapshot,
     get_configured_agent_chat_persistence,
     get_configured_agent_chat_service,
 )
 from app.application.messaging.interaction.agent import parse_agent_choice_callback
+from app.domain.chat import normalize_display_timestamps
 from app.runtime.events import eventmanager
 from app.runtime.localization import LocaleHelper
 from app.runtime.log import logger
@@ -53,6 +68,19 @@ from app.schemas.agent import AgentChatSessionSummary as _SchemaAgentChatSession
 from app.schemas.agent import AgentChatUploadAttachment as _SchemaAgentChatUploadAttachment
 from app.schemas.agent import AgentCommandRunData as _SchemaAgentCommandRunData
 from app.schemas.agent import AgentCommandRunRequest as _SchemaAgentCommandRunRequest
+from app.schemas.agent import (
+    AgentHistoryAcceptedReceipt,
+    AgentHistoryCapabilities,
+    AgentHistoryCommittedReceipt,
+    AgentHistoryDisplaySaveRequest,
+    AgentHistoryMessage,
+    AgentHistoryMetadata,
+    AgentHistoryPrepareRequest,
+    AgentHistoryReadQuery,
+    AgentHistorySessionDetail,
+    AgentHistoryTurnReceipt,
+    AgentHistoryUnknownReceipt,
+)
 from app.schemas.agent import AgentMcpServerListData as _SchemaAgentMcpServerListData
 from app.schemas.agent import AgentMcpServersSaveRequest as _SchemaAgentMcpServersSaveRequest
 from app.schemas.agent import AgentMcpServerTestRequest as _SchemaAgentMcpServerTestRequest
@@ -66,7 +94,68 @@ from app.schemas.response import Response as _SchemaResponse
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.schemas.types import NotificationChannel
 
-router = ResponseAPIRouter()
+
+class _AgentHistoryAPIRoute(ResponseAPIRoute):
+    """
+    在校验、认证及业务响应外围统一执行显式历史协商和缓存边界。
+    """
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, HttpResponse]]:
+        """
+        包装真实 FastAPI handler，保留响应模型和应用已登记的异常处理器。
+
+        :return: 会在响应及业务失败上补充版本确认的异步 handler
+        """
+        handler = super().get_route_handler()
+        history_paths = ("/history-capabilities", "/sessions/prepare", "/stream", "/callback", "/sessions/{session_id}/display")
+        if not (self.path.endswith(history_paths)
+                or (self.path.endswith("/sessions/{session_id}") and "GET" in (self.methods or set()))):
+            return handler
+
+        async def history_handler(request: Request) -> HttpResponse:
+            """
+            拒绝未知版本和未协商新字段，再交给认证与正式请求模型。
+
+            :param request: 当前真实 HTTP 请求
+            :return: 受原响应模型约束的成功响应或应用的标准错误响应
+            """
+            values = request.headers.getlist(AGENT_HISTORY_HEADER)
+            selected = values == ["2"]
+            try:
+                if values and not selected:
+                    raise HTTPException(status_code=400, detail="不支持的 Agent 历史协议版本")
+                if (not values and request.method in {"POST", "PUT"}
+                        and is_agent_history_json_content_type(request.headers.get("Content-Type"))):
+                    try:
+                        body = await request.json()
+                    except (ValueError, UnicodeDecodeError):
+                        body = None
+                    if isinstance(body, dict) and {
+                        "client_turn_id", "expected_display_epoch", "expected_display_revision",
+                    }.intersection(body):
+                        raise HTTPException(status_code=400, detail="新增历史字段必须显式协商版本 2")
+                response = await handler(request)
+            except Exception as error:
+                # 继续使用主应用的本地化与错误信封；不在此绕开成功响应模型。
+                for error_type in type(error).__mro__:
+                    exception_handler = request.app.exception_handlers.get(error_type)
+                    if exception_handler is not None:
+                        response = await exception_handler(request, error)
+                        break
+                else:
+                    raise
+            if selected:
+                response.headers[AGENT_HISTORY_HEADER] = "2"
+            vary = response.headers.get("Vary", "")
+            if AGENT_HISTORY_HEADER.lower() not in {value.strip().lower() for value in vary.split(",")}:
+                response.headers["Vary"] = ", ".join(filter(None, (vary, AGENT_HISTORY_HEADER)))
+            response.headers["Cache-Control"] = "no-store"
+            return response
+
+        return history_handler
+
+
+router = ResponseAPIRouter(route_class=_AgentHistoryAPIRoute)
 
 
 def _ensure_superuser(user: ApiPrincipal) -> None:
@@ -331,14 +420,18 @@ async def upload_web_agent_file(
 async def web_agent_callback(
     payload: _SchemaAgentWebChoiceRequest,
     current_user: ApiPrincipal = Depends(get_current_active_user),
+    history_version: int = Depends(get_agent_history_version),
 ) -> _SchemaResponse[dict[str, object]]:
     """
     接收 Web 智能助手选择卡片回调。
 
     :param payload: 按钮选择请求
     :param current_user: 当前登录用户
+    :param history_version: 显式历史协议版本；版本 2 回调尚未接线，业务执行前拒绝
     :return: 下一条需要发送给 Agent 的用户消息与卡片反馈
     """
+    if history_version == 2:
+        raise HTTPException(status_code=501, detail="版本 2 的按钮回调尚未接入")
     if not parse_agent_choice_callback(payload.callback_data):
         denied_message = web_agent_application.ensure_web_agent_command_allowed(current_user)
         if denied_message:
@@ -455,23 +548,172 @@ async def list_agent_chat_sessions(
 
 
 @router.get(
+    "/history-capabilities",
+    summary="查询完整 Agent 历史协议能力",
+    response_model=_SchemaResponse[AgentHistoryCapabilities],
+)
+async def get_agent_chat_history_capabilities(
+    current_user: ApiPrincipal = Depends(get_current_active_user),
+    capabilities: AgentHistoryCapabilities = Depends(get_agent_history_capabilities),
+) -> _SchemaResponse[AgentHistoryCapabilities]:
+    """
+    认证后只读查询部署能力，不创建历史或取得执行资格。
+
+    :param current_user: 已认证的当前用户
+    :param capabilities: 静态完整协议能力，生产目前保持空列表
+    :return: 标准信封中的能力列表
+    """
+    return _SchemaResponse(success=True, data=capabilities)
+
+
+def _history_detail(
+    snapshot: AgentHistorySnapshot,
+    client_turn_ids: tuple[str, ...] = (),
+) -> AgentHistorySessionDetail:
+    """
+    仅从一个冻结同行快照构造严格历史，缺失回执明确映射 unknown。
+
+    :param snapshot: 仓库在同一行投影的消息、版本、摘要和指定输入回执
+    :param client_turn_ids: 本次请求顺序，不额外返回未请求输入
+    :return: 完整类型化协议 2 详情；运行忙碌状态仅是独立提示
+    """
+    version = snapshot.version
+    receipts = {receipt.client_turn_id: receipt for receipt in snapshot.receipts}
+    projected: list[AgentHistoryTurnReceipt] = []
+    for client_id in client_turn_ids:
+        receipt = receipts.get(client_id)
+        if receipt is None:
+            projected.append(AgentHistoryUnknownReceipt(client_turn_id=client_id, display_state="unknown"))
+        elif receipt.state == "accepted":
+            if receipt.message_ids or receipt.commit_revision is not None:
+                raise ValueError("尚未提交的历史回执包含提交事实")
+            projected.append(AgentHistoryAcceptedReceipt(
+                client_turn_id=client_id, display_state="accepted", server_turn_id=receipt.turn_id,
+                message_ids=list(receipt.message_ids), commit_revision=receipt.commit_revision,
+            ))
+        elif receipt.state == "committed":
+            projected.append(AgentHistoryCommittedReceipt(
+                client_turn_id=client_id, display_state="committed", server_turn_id=receipt.turn_id,
+                message_ids=list(receipt.message_ids), commit_revision=str(receipt.commit_revision),
+            ))
+        else:
+            raise ValueError("历史仓库返回不支持的回执状态")
+    summary = snapshot.summary
+    manager = agent_application.get_running_agent_manager()
+    return AgentHistorySessionDetail(
+        id=version.chat_id, session_id=version.session_id, user_id=version.user_id,
+        client_session_id=summary.client_session_id, title=summary.title,
+        channel=summary.channel, source=summary.source, username=summary.username,
+        original_chat_id=summary.original_chat_id, message_count=summary.message_count,
+        created_at=summary.created_at, updated_at=summary.updated_at,
+        messages=[AgentHistoryMessage.model_validate(message)
+                  for message in normalize_display_timestamps(json.loads(snapshot.messages_json))],
+        is_processing=bool(manager and manager.is_session_busy(version.session_id)),
+        history_meta=AgentHistoryMetadata(
+            version=2, display_epoch=version.epoch, display_revision=str(version.revision),
+            turn_receipts=projected,
+        ),
+    )
+
+
+def _history_requested_ids(values: Optional[list[str]]) -> tuple[str, ...]:
+    """
+    对真实重复查询参数执行规范 UUID、唯一性和批量上限校验。
+
+    :param values: HTTP 查询参数的原始有序列表
+    :return: 原顺序的完整输入身份，不截断或静默去重
+    :raises RequestValidationError: 任意输入不符合严格查询合同
+    """
+    try:
+        return tuple(AgentHistoryReadQuery(client_turn_id=values or []).client_turn_id)
+    except ValidationError as error:
+        issues = [{**issue, "loc": ("query", *issue["loc"])} for issue in error.errors()]
+        raise RequestValidationError(issues) from error
+
+
+@router.post(
+    "/sessions/prepare",
+    summary="显式准备版本化 Agent 会话",
+    response_model=_SchemaResponse[AgentHistorySessionDetail],
+)
+async def prepare_agent_chat_history(
+    payload: AgentHistoryPrepareRequest,
+    current_user: ApiPrincipal = Depends(get_current_active_user),
+    service: AgentChatService = Depends(get_agent_chat_service),
+    persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
+    history_version: int = Depends(get_agent_history_version),
+) -> _SchemaResponse[AgentHistorySessionDetail]:
+    """
+    显式准备规范会话，metadata 与保护实例在同一事务写入。
+
+    :param payload: 只包含原始种子或规范会话身份的严格请求
+    :param current_user: 可信账号主体，管理员读取权不提供认领资格
+    :param service: 仅用于规范身份和已有归属检查的查询服务
+    :param persistence: 共享 worker 上的原子历史端口
+    :param history_version: 显式协商并通过部署能力验证的版本
+    :return: 提交后的权威同行快照，不接纳任何业务输入
+    """
+    if history_version != 2:
+        raise HTTPException(status_code=400, detail="准备历史必须显式协商版本 2")
+    try:
+        session_id = await web_agent_application.build_web_agent_session_id_async(
+            current_user, payload.session_id, service,
+        )
+        existing = await service.get(session_id)
+        if existing is not None and existing.user_id != str(current_user.id):
+            raise PermissionError("会话不存在或无权操作")
+        snapshot = await persistence.async_prepare_history(
+            session_id=session_id, user_id=str(current_user.id),
+            metadata=AgentHistorySessionMetadata(
+                client_session_id=payload.session_id, username=current_user.name,
+                channel=NotificationChannel.WebAgent.value, source=web_agent_application.WEB_AGENT_SOURCE,
+                original_chat_id=None,
+            ),
+        )
+    except PermissionError as error:
+        raise HTTPException(status_code=404, detail="会话不存在或无权操作") from error
+    except AgentHistoryConflictError as error:
+        raise HTTPException(status_code=409, detail="会话历史已变化，请重新读取") from error
+    return _SchemaResponse(success=True, data=_history_detail(snapshot))
+
+
+@router.get(
     "/sessions/{session_id}",
     summary="获取 Agent 历史会话详情",
-    response_model=_SchemaResponse[_SchemaAgentChatSessionDetail],
+    response_model=_SchemaResponse[Union[AgentHistorySessionDetail, _SchemaAgentChatSessionDetail]],
 )
 async def get_agent_chat_session(
     session_id: str,
     current_user: ApiPrincipal = Depends(get_current_active_user),
     service: AgentChatService = Depends(get_agent_chat_service),
-) -> _SchemaResponse[dict[str, object]]:
+    persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
+    history_version: int = Depends(get_agent_history_version),
+    client_turn_id: Annotated[Optional[list[str]], Query(description="最多一百个不同的规范客户端输入 UUID")] = None,
+) -> _SchemaResponse[Union[AgentHistorySessionDetail, dict[str, object]]]:
     """
     获取一条 Agent 历史会话详情。
 
     :param session_id: Agent 会话 ID
     :param current_user: 当前登录用户
     :param service: Agent 会话应用服务
+    :param persistence: 在共享 worker 上读取同行版本、消息和回执的端口
+    :param history_version: 经显式协商及部署能力校验的协议版本
+    :param client_turn_id: 原始有序查询参数；版本 2 只接受最多一百个不同规范 UUID
     :return: 会话详情
     """
+    if history_version == 2:
+        requested = _history_requested_ids(client_turn_id)
+        try:
+            snapshot = await persistence.async_read_history_session(
+                session_id=session_id, user_id=str(current_user.id), client_turn_ids=requested,
+            )
+        except AgentHistoryConflictError as error:
+            raise HTTPException(status_code=409, detail="会话历史已变化，请重新读取") from error
+        if snapshot is None:
+            raise HTTPException(status_code=404, detail="会话不存在或无权访问")
+        return _SchemaResponse(success=True, data=_history_detail(snapshot, requested))
+    if isinstance(client_turn_id, list) and client_turn_id:
+        raise HTTPException(status_code=400, detail="输入回执查询必须显式协商版本 2")
     chat = await web_agent_application.get_accessible_agent_chat(service, session_id, current_user)
     server_session_id = session_id
     if not chat:
@@ -511,14 +753,15 @@ async def get_agent_chat_session(
 @router.put(
     "/sessions/{session_id}/display",
     summary="保存 Agent 展示会话",
-    response_model=_SchemaResponse[_SchemaAgentChatSessionSummary],
+    response_model=_SchemaResponse[Union[AgentHistorySessionDetail, _SchemaAgentChatSessionSummary]],
 )
 async def save_agent_chat_display(
     session_id: str,
-    payload: _SchemaAgentChatDisplaySaveRequest,
+    payload: Union[_SchemaAgentChatDisplaySaveRequest, AgentHistoryDisplaySaveRequest] = Depends(get_agent_history_display_request),
     current_user: ApiPrincipal = Depends(get_current_active_user),
     service: AgentChatService = Depends(get_agent_chat_service),
     persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
+    history_version: int = Depends(get_agent_history_version),
 ) -> _SchemaResponse[_SchemaAgentChatSessionSummary]:
     """
     保存前端聚合后的 Agent 展示消息。
@@ -527,8 +770,30 @@ async def save_agent_chat_display(
     :param payload: 展示消息保存请求
     :param current_user: 当前登录用户
     :param service: Agent 会话应用服务
+    :param persistence: 共享 worker 上的原子 CAS 及遗留保存端口
+    :param history_version: 经显式协商及部署能力校验的协议版本
     :return: 保存后的会话摘要
     """
+    if history_version == 2:
+        if not isinstance(payload, AgentHistoryDisplaySaveRequest):
+            raise HTTPException(status_code=422, detail="版本 2 需要精确展示版本前置条件")
+        try:
+            snapshot = await persistence.async_read_history_session(
+                session_id=session_id, user_id=str(current_user.id),
+            )
+            if snapshot is None:
+                raise HTTPException(status_code=404, detail="会话不存在或无权访问")
+            if snapshot.version.epoch != payload.expected_display_epoch:
+                raise HTTPException(status_code=409, detail="会话实例已变化，请重新读取")
+            if str(snapshot.version.revision) != payload.expected_display_revision:
+                raise HTTPException(status_code=409, detail="展示版本已变化，请重新读取")
+            snapshot = await persistence.async_replace_history(
+                version=snapshot.version, title=payload.title,
+                messages=[message.model_dump(exclude_unset=True) for message in payload.messages],
+            )
+        except AgentHistoryConflictError as error:
+            raise HTTPException(status_code=409, detail="会话历史已变化，请重新读取") from error
+        return _SchemaResponse(success=True, data=_history_detail(snapshot))
     existing_chat = await service.get_accessible(session_id, current_user)
     if existing_chat is None:
         unrestricted_chat = await service.get(session_id)
@@ -538,14 +803,19 @@ async def save_agent_chat_display(
         return _SchemaResponse(success=False, message="会话不存在或无权访问")
 
     messages = [message.model_dump(exclude_none=True) for message in payload.messages]
-    await web_agent_application.save_web_agent_display_snapshot(
-        session_id=session_id,
-        current_user=current_user,
-        messages=messages,
-        client_session_id=existing_chat.client_session_id if existing_chat else session_id,
-        service=service,
-        persistence=persistence,
-    )
+    try:
+        await web_agent_application.save_web_agent_display_snapshot(
+            session_id=session_id,
+            current_user=current_user,
+            messages=messages,
+            client_session_id=existing_chat.client_session_id if existing_chat else session_id,
+            service=service,
+            persistence=persistence,
+        )
+    except AgentHistoryPreconditionRequiredError as error:
+        raise HTTPException(status_code=428, detail="保存此会话需要实例及展示版本前置条件") from error
+    except AgentHistoryConflictError as error:
+        raise HTTPException(status_code=409, detail="会话历史已变化，请重新读取") from error
     # 写入由独立 worker 事务完成，使用组合根登记的短会话服务复读，避免请求会话
     # 的 identity map 返回写入前的 ORM 快照。
     chat_service = get_configured_agent_chat_service()
@@ -707,10 +977,20 @@ async def web_agent_stream(
     request: Request,
     current_user: ApiPrincipal = Depends(get_current_active_user),
     persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
+    history_version: int = Depends(get_agent_history_version),
 ) -> StreamingResponse:
     """
     Web 智能助手流式对话的稳定公开路由入口。
+
+    :param payload: 保持旧版语义的业务输入
+    :param request: 当前 HTTP 请求，用于连接状态和受保护交互协商
+    :param current_user: 可信登录用户
+    :param persistence: 共享有界历史持久化端口
+    :param history_version: 版本 2 发送尚未接线，业务执行前明确拒绝
+    :return: 旧版 SSE 流；尚未接线版本返回请求级错误
     """
+    if history_version == 2:
+        raise HTTPException(status_code=501, detail="版本 2 的业务发送尚未接入")
     return await _web_agent_stream_impl(
         payload,
         request,

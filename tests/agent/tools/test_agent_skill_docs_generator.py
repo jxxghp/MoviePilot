@@ -72,7 +72,10 @@ def test_full_regeneration_is_current_and_idempotent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    在临时目录重建全部技能，验证已提交产物同步且重复执行无变化。
+    在临时目录重建全部技能，验证版本升级与重复执行均保留完整指南。
+
+    :param tmp_path: 复制技能及源契约的独立临时目录
+    :param monkeypatch: 将生成器根目录切换到测试副本，并在测试结束后还原
     """
     source_root = generator.PROJECT_ROOT
     shutil.copytree(source_root / "skills", tmp_path / "skills")
@@ -84,6 +87,9 @@ def test_full_regeneration_is_current_and_idempotent(
         path.relative_to(tmp_path): path.read_bytes()
         for path in (tmp_path / "skills").rglob("*.md")
     }
+    api_skill = tmp_path / "skills/moviepilot-api/SKILL.md"
+    api_skill.write_text(re.sub(r"(?m)^version: \d+$", "version: 84",
+                               api_skill.read_text(encoding="utf-8"), count=1), encoding="utf-8")
     database_skill = tmp_path / "skills/database-operation/SKILL.md"
     database_skill.write_text(re.sub(r"(?m)^version: \d+$", "version: 11",
                                     database_skill.read_text(encoding="utf-8"), count=1), encoding="utf-8")

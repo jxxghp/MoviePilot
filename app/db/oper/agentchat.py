@@ -7,10 +7,11 @@ import json
 import re
 import time
 from copy import deepcopy
+from dataclasses import asdict
 from typing import Any, Optional, Union
 from uuid import UUID, uuid4
 
-from sqlalchemy import case, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
@@ -18,7 +19,10 @@ from sqlalchemy.orm import Session
 from app.application.messaging.chat import (
     AgentHistoryAdmission,
     AgentHistoryConflictError,
+    AgentHistoryPreconditionRequiredError,
     AgentHistoryReceipt,
+    AgentHistorySessionMetadata,
+    AgentHistorySessionSummary,
     AgentHistorySnapshot,
     AgentHistoryTurnCommit,
     AgentHistoryVersion,
@@ -330,7 +334,8 @@ class AgentChatOper(DbOper):
             """
             chat: Optional[AgentChat] = session.execute(
                 select(AgentChat).where(AgentChat.session_id == session_id, AgentChat.user_id == user_id)
-                .order_by(case((AgentChat.history_key == key, 1), else_=0).desc(), AgentChat.id.desc()),
+                .order_by(case((AgentChat.history_key == key, 1), else_=0).desc(), AgentChat.id.desc())
+                .execution_options(populate_existing=True),
             ).scalars().first()
             return chat
 
@@ -339,19 +344,26 @@ class AgentChatOper(DbOper):
     def _stage_display(
         self, chat: AgentChat, messages: list[dict[str, object]], *,
         title: Optional[str] = None, require_unprotected: bool = False,
-        turns: Optional[dict[str, object]] = None,
+        turns: Optional[dict[str, object]] = None, preserve_title: bool = False,
     ) -> AgentChat:
         """
         用数据库条件更新消息与版本；只暂存，提交和冲突重试属于调用方。
+
+        :param preserve_title: 原样保留旧标题，包括 null、空白和默认占位标题
+        :raises AgentHistoryPreconditionRequiredError: 已保护会话缺少替换版本条件
         """
+        if require_unprotected and chat.history_protected:
+            raise AgentHistoryPreconditionRequiredError("替换版本历史需要先读取并提供版本条件")
         if chat.history_protected:
             messages = self._unique_history_messages(messages)
         epoch, revision, chat_id = chat.display_epoch, chat.display_revision, chat.id
         payload: dict[str, object] = {
             "display_messages": deepcopy(messages), "display_revision": revision + 1,
             "message_count": len(messages), "preview": self._normalize_preview(messages),
-            "title": title or (chat.title if self.has_custom_title(chat.title)
-                               else self._normalize_title(None, messages)),
+            "title": chat.title if preserve_title else (
+                title or (chat.title if self.has_custom_title(chat.title)
+                          else self._normalize_title(None, messages))
+            ),
             "updated_at": self._now(),
         }
         if turns is not None:
@@ -372,6 +384,10 @@ class AgentChatOper(DbOper):
                 statement = statement.where(AgentChat.history_protected.is_(False))
             affected = execute_dml(session, statement.values(**payload), {"synchronize_session": False})
             if affected != 1:
+                if require_unprotected:
+                    current = session.get(AgentChat, chat_id, populate_existing=True)
+                    if current is not None and current.display_epoch == epoch and current.history_protected:
+                        raise AgentHistoryPreconditionRequiredError("替换版本历史需要先读取并提供版本条件")
                 raise AgentHistoryWriteConflictError("展示已更新、会话已删除或替换缺少版本条件")
             session.flush()
             record: Optional[AgentChat] = session.get(AgentChat, chat_id, populate_existing=True)
@@ -417,20 +433,29 @@ class AgentChatOper(DbOper):
         从实际同一行投影消息、版本和指定回执，不另行读取可变化的 ledger。
         """
         turns = chat.history_turns or {}
+        messages = cls._unique_history_messages(chat.display_messages or [])
         return AgentHistorySnapshot(
             version=AgentHistoryVersion(chat.id, chat.session_id, chat.user_id,
                                         chat.display_epoch, chat.display_revision),
-            messages_json=json.dumps(cls._unique_history_messages(chat.display_messages or []),
+            messages_json=json.dumps(messages,
                                      ensure_ascii=False, separators=(",", ":"), sort_keys=True),
             receipts=tuple(cls._history_receipt(key, turns[key]) for key in turn_ids if key in turns),
+            summary=AgentHistorySessionSummary(
+                client_session_id=chat.client_session_id, title=chat.title,
+                channel=chat.channel, source=chat.source, username=chat.username,
+                original_chat_id=chat.original_chat_id, message_count=len(messages),
+                created_at=chat.created_at, updated_at=chat.updated_at,
+            ),
         )
 
-    def stage_history_prepare(self, session_id: str, user_id: str) -> AgentHistorySnapshot:
+    def stage_history_prepare(self, session_id: str, user_id: str,
+                              metadata: Optional[AgentHistorySessionMetadata] = None) -> AgentHistorySnapshot:
         """
         显式创建或打开版本会话，只提供行实例，不为任何输入发放执行资格。
 
         在聊天行写入前先锁现有工具回执；孤立回执回收必须等准备事务结束后
         重新检查会话归属，避免存活会话丢失已执行工具的去重依据。
+        来源仅补齐缺失字段；按规范 ID 再次打开不能覆盖首次客户端别名及现有渠道。
 
         :return: 当前事务准备的历史快照，提交事实由调用方事务保证
         """
@@ -438,7 +463,20 @@ class AgentChatOper(DbOper):
             raise ValueError("准备历史需要规范会话与可信主体")
         if not isinstance(self._db, Session):
             raise RuntimeError("历史准备需要调用方提供同步事务")
-        self.ensure_session(session_id, user_id)
+        chat = self.ensure_session(session_id, user_id)
+        if chat is None:
+            raise AgentHistoryConflictError("准备的会话未能持久化")
+        if metadata is not None:
+            additions = {key: func.coalesce(getattr(AgentChat, key), value)
+                         for key, value in asdict(metadata).items() if value is not None}
+            if additions:
+                affected = execute_dml(self._db, update(AgentChat).where(
+                    AgentChat.id == chat.id, AgentChat.display_epoch == chat.display_epoch,
+                ).values(**additions), {"synchronize_session": False})
+                if affected != 1:
+                    raise AgentHistoryConflictError("准备的会话实例已删除或重建")
+                self._db.flush()
+                self._db.refresh(chat)
         snapshot = self.stage_history_session(session_id, user_id, ())
         if snapshot is None:
             raise AgentHistoryConflictError("准备的会话未能持久化")
@@ -587,9 +625,12 @@ class AgentChatOper(DbOper):
 
     def stage_history_replace(
         self, version: AgentHistoryVersion, messages: list[dict[str, object]],
+        *, title: Optional[str] = None,
     ) -> AgentHistorySnapshot:
         """
-        以用户实际读取的版本替换完整展示，旧版本冲突不自动重放。
+        以用户实际读取的版本替换完整展示和显式标题，旧版本冲突不自动重放。
+
+        :param title: None 保留原标题，显式空白按本次新展示生成默认标题
         """
         chat = self._bound_history(version)
         if chat.display_revision != version.revision:
@@ -601,7 +642,8 @@ class AgentChatOper(DbOper):
         merged = merge_choice_state(chat.display_messages or [], explicit)
         # v2 已比较用户读取版本，明确省略的行就是删除；只保护仍保留行的首次选择。
         normalized = [message for message in merged if message.get("id") in identities]
-        chat = self._stage_display(chat, normalized)
+        normalized_title = self._normalize_title(title, normalized) if title is not None else None
+        chat = self._stage_display(chat, normalized, title=normalized_title, preserve_title=title is None)
         return self._history_snapshot(chat, ())
 
     async def async_list_by_page(

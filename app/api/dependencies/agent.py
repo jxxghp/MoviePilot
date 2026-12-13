@@ -2,9 +2,12 @@
 Agent 与消息查询依赖。
 """
 
-from typing import cast
+import email.message
+from typing import Optional, Union, cast
 
-from fastapi import Depends
+from fastapi import Body, Depends, Header, HTTPException
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.context import (
@@ -24,7 +27,80 @@ from app.application.messaging.message import (
     AsyncMessageQueryRepository,
     MessageQueryService,
 )
+from app.schemas.agent import (
+    AgentChatDisplaySaveRequest,
+    AgentHistoryCapabilities,
+    AgentHistoryDisplaySaveRequest,
+)
+from app.schemas.common import JsonData
 from app.startup.composition.context import AgentChatRuntime, HostRuntime
+
+AGENT_HISTORY_HEADER = "X-MoviePilot-Agent-History"
+
+
+def is_agent_history_json_content_type(value: Optional[str]) -> bool:
+    """
+    对齐 FastAPI 的 application/json 和 application/*+json 媒体类型识别。
+
+    :param value: 原始 Content-Type 请求头，缺失时保留既有正文检查
+    :return: 该正文应按 JSON 检查是否包含未协商的历史字段
+    """
+    if not value:
+        return True
+    message = email.message.Message()
+    message["content-type"] = value
+    subtype = message.get_content_subtype()
+    return message.get_content_maintype() == "application" and (subtype == "json" or subtype.endswith("+json"))
+
+
+def get_agent_history_capabilities() -> AgentHistoryCapabilities:
+    """
+    返回当前部署的完整历史能力；所有发送与写者接齐前保持关闭。
+
+    :return: 只读静态能力，不初始化服务或创建会话
+    """
+    return AgentHistoryCapabilities()
+
+
+def get_agent_history_version(
+    history_header: Optional[str] = Header(None, alias=AGENT_HISTORY_HEADER),
+    capabilities: AgentHistoryCapabilities = Depends(get_agent_history_capabilities),
+) -> int:
+    """
+    显式解析请求版本并验证完整部署能力，不从正文猜测协议版本。
+
+    :param history_header: 原始历史协商请求头；缺省保持旧版
+    :param capabilities: 当前部署能力，可由隔离测试显式注入
+    :return: 旧版 1 或明确请求并已启用的 2
+    :raises HTTPException: 未知版本或当前部署尚未完整支持版本 2
+    """
+    if history_header is None:
+        return 1
+    if history_header != "2":
+        raise HTTPException(status_code=400, detail="不支持的 Agent 历史协议版本")
+    if 2 not in capabilities.history_versions:
+        raise HTTPException(status_code=501, detail="Agent 历史协议版本 2 尚未启用")
+    return 2
+
+
+def get_agent_history_display_request(
+    payload: dict[str, JsonData] = Body(...),
+    history_version: int = Depends(get_agent_history_version),
+) -> Union[AgentChatDisplaySaveRequest, AgentHistoryDisplaySaveRequest]:
+    """
+    按协商版本选择唯一输入模型，禁止非法 v2 回退到宽松的旧版模型。
+
+    :param payload: FastAPI 已解码的对象正文
+    :param history_version: 经过能力校验的明确协议版本
+    :return: 对应版本的类型化保存请求
+    :raises RequestValidationError: 正文不满足所选协议的严格合同
+    """
+    model = AgentHistoryDisplaySaveRequest if history_version == 2 else AgentChatDisplaySaveRequest
+    try:
+        return model.model_validate(payload)
+    except ValidationError as error:
+        issues = [{**issue, "loc": ("body", *issue["loc"])} for issue in error.errors()]
+        raise RequestValidationError(issues) from error
 
 
 def get_agent_chat_service(

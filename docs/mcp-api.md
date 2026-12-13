@@ -313,6 +313,33 @@ Agent/MCP 网关要求更新对象非空，且拒绝把 `***` 等宿主脱敏占
 工具事件沿用 `tool_id` 与 `assistant_message_id`，跨 steering 后仍更新原助手段。
 全流结束收口所有助手段；缺少终态的结构化工具标为 `error`，旧文本提示保留完成兼容。
 
+### WebAgent 版本历史（接线中）
+
+认证只读入口 `GET /api/v1/message/agent/history-capabilities` 返回标准信封中的
+`{"history_versions":[]}`。当前部署尚未启用历史 v2；显式携带
+`X-MoviePilot-Agent-History: 2` 的准备、读取及替换请求返回 `501`，不创建会话或写展示。
+发送和按钮回调也拒绝 v2；以下基础路由仅在隔离测试注入能力后执行，不能据此开启客户端业务。
+这些 REST 路由不增加 MCP operation。
+
+| 基础路由 | 已实现合同（生产能力仍关闭） |
+| --- | --- |
+| `POST /message/agent/sessions/prepare` | 严格正文只有 `session_id`。按可信用户准备规范实例，来源和首次别名仅补缺，不接纳业务输入。 |
+| `GET /message/agent/sessions/{session_id}` | 同行读取消息、摘要及 `history_meta`；重复查询参数 `client_turn_id` 最多 100 个不同的规范 UUID，不截断。 |
+| `PUT /message/agent/sessions/{session_id}/display` | 必须提供 `expected_display_epoch`、规范十进制字符串 `expected_display_revision` 及完整 `messages`；过期条件返回 `409`，不盲重试。 |
+
+`history_meta` 包含 `version:2`、`display_epoch`、字符串 `display_revision` 和按请求顺序返回的
+`turn_receipts`。缺失回执为 `unknown`；`accepted` 只表示已准入且结果未知；`committed` 的
+`message_ids` 与 `commit_revision` 必须和展示同一事务提交。`done`、queued、断流或
+`is_processing=false` 均不是落库确认，也不授权重新执行业务。v2 不按用户名或管理员查看权认领其他主体的会话。
+
+明确 v2 请求的成功、认证失败及校验错误均保留同名确认头、`Vary` 和 `Cache-Control: no-store`；
+CORS 暴露 History 与既有 Control 头。未知/重复协商头，以及未协商却发送新增历史字段，返回 `400`。
+严格嵌套展示拒绝重复 wire ID、未知字段和非有限数值。标题省略或 `null` 保留原值，显式空白按本次展示重新生成；
+空消息列表明确清空。已经受保护的会话通过旧无版本 PUT 替换时返回 `428`，普通写竞争为 `409`；
+尚未保护的 v1 会话沿用既有合同，v1 响应不泄露新元数据。
+
+实际发送、steering、choice、传统收集器、Web 写者和三端恢复尚未贯通；不得把基础路由或测试能力注入当作完整恢复支持。
+
 ### 资源搜索诊断
 
 Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` 事件增加可选

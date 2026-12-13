@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11358,
-  "edge_sha256": "1d62c16bd956bb01c34407b35bb9179f7128df35afe49a7b19cad245dc767984",
+  "edge_count": 11364,
+  "edge_sha256": "b8fe5b4c4dd881c86dd287d4b8f4eb874870eb60dde1305ad235832bd82cef6c",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -2322,6 +2322,9 @@
     "app.api.dependencies.agent -> app.application.messaging",
     "app.api.dependencies.agent -> app.application.messaging.chat",
     "app.api.dependencies.agent -> app.application.messaging.message",
+    "app.api.dependencies.agent -> app.schemas",
+    "app.api.dependencies.agent -> app.schemas.agent",
+    "app.api.dependencies.agent -> app.schemas.common",
     "app.api.dependencies.agent -> app.startup",
     "app.api.dependencies.agent -> app.startup.composition",
     "app.api.dependencies.agent -> app.startup.composition.context",
@@ -2530,6 +2533,8 @@
     "app.api.endpoints.agent -> app.application.messaging.chat",
     "app.api.endpoints.agent -> app.application.messaging.interaction",
     "app.api.endpoints.agent -> app.application.messaging.interaction.agent",
+    "app.api.endpoints.agent -> app.domain",
+    "app.api.endpoints.agent -> app.domain.chat",
     "app.api.endpoints.agent -> app.runtime",
     "app.api.endpoints.agent -> app.runtime.events",
     "app.api.endpoints.agent -> app.runtime.localization",
@@ -11234,6 +11239,7 @@
     "app.startup.composition.agent -> app.db",
     "app.startup.composition.agent -> app.db.adapters",
     "app.startup.composition.agent -> app.db.adapters.agent",
+    "app.startup.composition.agent -> app.db.adapters.chat",
     "app.startup.composition.agent -> app.db.adapters.invocation",
     "app.startup.composition.agent -> app.db.adapters.recall",
     "app.startup.composition.agent -> app.db.oper",

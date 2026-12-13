@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -19,13 +20,17 @@ from sqlalchemy.orm import sessionmaker
 
 from app.application.messaging.chat import (
     AgentHistoryConflictError,
+    AgentHistoryPreconditionRequiredError,
+    AgentHistorySessionMetadata,
     AgentHistoryTurnCommit,
+    AgentHistoryWriteConflictError,
     agent_history_request_digest,
 )
 from app.db.adapters.chat import TransactionalAgentHistoryRepository
 from app.db.models.agentchat import AgentChat
 from app.db.models.agentinvocation import AgentInvocation
 from app.db.models.agenttask import AgentTask
+from app.db.oper import agentchat as chat_oper_module
 from app.db.oper.agentchat import AgentChatOper
 
 
@@ -63,6 +68,271 @@ def _message(identity, content="内容", role="assistant"):
     构造包含稳定 wire 身份的最终展示行。
     """
     return {"id": identity, "role": role, "content": content, "createdAt": "2026-12-13T00:00:00Z"}
+
+
+def test_prepare_commits_source_metadata_with_the_same_snapshot_and_keeps_original_alias(history):
+    """
+    首次准备提交完整来源，规范 ID 再打开保留原种子、渠道及展示内容。
+    """
+    repository, factory = history
+    metadata = AgentHistorySessionMetadata(client_session_id="client-seed", username="alice-name",
+        channel="Web", source="web-agent", original_chat_id="original")
+    prepared = repository.prepare("canonical", "alice", metadata)
+    assert prepared.version.user_id == "alice"
+    assert prepared.summary.client_session_id == "client-seed"
+    assert prepared.summary.username == "alice-name"
+    assert prepared.summary.channel == "Web"
+    assert prepared.summary.source == "web-agent"
+    assert prepared.summary.original_chat_id == "original"
+    assert prepared.summary.message_count == 0
+    assert prepared.summary.created_at and prepared.summary.updated_at
+    with factory() as session:
+        row = session.get(AgentChat, prepared.version.chat_id)
+        assert row.client_session_id == prepared.summary.client_session_id
+        assert row.created_at == prepared.summary.created_at
+        assert row.history_protected
+    reopened = repository.prepare("canonical", "alice", AgentHistorySessionMetadata(
+        client_session_id="canonical", channel="Telegram", source="another", username="other-name"))
+    assert reopened.version == prepared.version
+    assert reopened.summary.client_session_id == "client-seed"
+    assert reopened.summary.channel == "Web"
+    assert reopened.summary.source == "web-agent"
+    assert reopened.summary.username == "alice-name"
+    assert reopened.messages_json == "[]"
+    assert reopened.receipts == ()
+
+
+def test_prepare_metadata_failure_rolls_back_chat_and_protection(history, monkeypatch):
+    """
+    元数据写入及保护处于同一短事务，提交失败不留下半条已准备会话。
+    """
+    repository, factory = history
+
+    def fail_commit(_unit_of_work):
+        """
+        在适配器实际提交边界抛错，后续仍由生产回滚路径收尾。
+        """
+        raise RuntimeError("prepare commit failed")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr("app.db.adapters.chat.SqlAlchemyUnitOfWork.commit", fail_commit)
+        with pytest.raises(RuntimeError, match="prepare commit failed"):
+            repository.prepare("failed-prepare", "alice", AgentHistorySessionMetadata(client_session_id="seed"))
+    with factory() as session:
+        assert session.execute(select(AgentChat).where(AgentChat.session_id == "failed-prepare")).scalar_one_or_none() is None
+
+
+def test_history_summary_uses_same_row_and_cas_title_preserves_or_explicitly_resets(history):
+    """
+    标题与展示在同一 CAS 提交，冻结摘要不会被后续行修改污染。
+    """
+    repository, _ = history
+    prepared = repository.prepare("summary", "alice")
+    messages = [_message("input", "首条输入", role="user")]
+    renamed = repository.replace(prepared.version, messages, title="显式标题")
+    assert renamed.summary.title == "显式标题"
+    assert renamed.summary.message_count == len(json.loads(renamed.messages_json)) == 1
+    preserved = repository.replace(renamed.version, messages)
+    assert preserved.summary.title == "显式标题"
+    reset = repository.replace(preserved.version, messages, title="  ")
+    assert reset.summary.title == "首条输入"
+    assert renamed.summary.title == "显式标题"
+    with pytest.raises(AgentHistoryConflictError, match="展示版本"):
+        repository.replace(renamed.version, [], title="迟到标题")
+    assert repository.read(reset.version, ()).summary.title == "首条输入"
+
+
+def test_concurrent_prepare_fills_missing_metadata_without_overwriting_first_alias(history, monkeypatch):
+    """
+    两个事务先读到空字段后先后提交，后提交者不能覆盖已落库的首次别名及来源。
+    """
+    repository, _ = history
+    monkeypatch.setattr(AgentChatOper, "_now", staticmethod(lambda: "2026-12-13 01:02:03"))
+    prepared = repository.prepare("metadata-race", "alice")
+    second_ready = threading.Event()
+    first_committed = threading.Event()
+    local = threading.local()
+    original_ensure = AgentChatOper.ensure_session
+
+    def ordered_ensure(self, *args, **kwargs):
+        """
+        两个实际 Session 均读取缺失字段后，固定第一事务先提交再释放第二事务。
+        """
+        chat = original_ensure(self, *args, **kwargs)
+        assert chat.client_session_id is None
+        if local.position == "first":
+            assert second_ready.wait(5), "第二准备事务未读到缺失别名"
+        else:
+            second_ready.set()
+            assert first_committed.wait(5), "第一准备事务尚未提交"
+        return chat
+
+    def prepare(position):
+        """
+        使用独立生产短事务补齐不同候选元数据，仅为已确认先提交者保留来源。
+        """
+        local.position = position
+        metadata = AgentHistorySessionMetadata(
+            client_session_id="client-seed" if position == "first" else "metadata-race",
+            username="alice-name" if position == "first" else "later-name",
+            channel="Web" if position == "first" else "Telegram",
+            source="web-agent" if position == "first" else "another",
+            original_chat_id="original" if position == "first" else "later",
+        )
+        result = repository.prepare("metadata-race", "alice", metadata)
+        if position == "first":
+            first_committed.set()
+        return result
+
+    monkeypatch.setattr(AgentChatOper, "ensure_session", ordered_ensure)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(prepare, "first")
+        second = executor.submit(prepare, "second")
+        left, right = first.result(timeout=10), second.result(timeout=10)
+    current = repository.read(prepared.version, ())
+    assert current.summary.client_session_id == "client-seed"
+    assert current.summary.username == "alice-name"
+    assert current.summary.channel == "Web"
+    assert current.summary.source == "web-agent"
+    assert current.summary.original_chat_id == "original"
+    assert left.summary == right.summary == current.summary
+    assert left.version == right.version == current.version
+
+
+def test_prepare_after_concurrent_display_commit_returns_one_current_row_snapshot(history, monkeypatch):
+    """
+    准备读取旧行后另一事务提交展示，元数据提交响应必须使用同一当前行重新投影。
+    """
+    repository, _ = history
+    monkeypatch.setattr(AgentChatOper, "_now", staticmethod(lambda: "2026-12-13 01:02:03"))
+    prepared = repository.prepare("summary-race", "alice")
+    original_ensure = AgentChatOper.ensure_session
+    ready = threading.Event()
+    writer_committed = threading.Event()
+    messages = [_message("concurrent", "已提交的新展示", role="user")]
+
+    def pause_after_old_read(self, *args, **kwargs):
+        """
+        保留实际准备事务读出的旧对象，等另一个真实展示事务提交后才继续写元数据。
+        """
+        chat = original_ensure(self, *args, **kwargs)
+        assert chat.display_revision == prepared.version.revision
+        assert chat.display_messages == []
+        ready.set()
+        assert writer_committed.wait(5), "独立展示事务尚未提交"
+        return chat
+
+    def write_display():
+        """
+        在独立 Session 通过真实 CAS 提交新标题和展示，不替换数据库执行结果。
+        """
+        assert ready.wait(5), "准备事务尚未读到旧行"
+        result = repository.replace(prepared.version, messages, title="新标题")
+        writer_committed.set()
+        return result
+
+    monkeypatch.setattr(AgentChatOper, "ensure_session", pause_after_old_read)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        pending = executor.submit(repository.prepare, "summary-race", "alice",
+                                  AgentHistorySessionMetadata(client_session_id="client-seed"))
+        writer = executor.submit(write_display)
+        response, committed = pending.result(timeout=10), writer.result(timeout=10)
+    actual = repository.read(prepared.version, ())
+    assert response == actual
+    assert response.version == committed.version
+    assert response.version.revision == prepared.version.revision + 1
+    assert json.loads(response.messages_json) == messages
+    assert response.summary.title == "新标题"
+    assert response.summary.message_count == 1
+    assert response.summary.client_session_id == "client-seed"
+
+
+@pytest.mark.parametrize("old_title", (None, "", "  ", "未命名会话", "原自定义标题"))
+def test_v2_replace_omitted_title_preserves_every_stored_title_and_v1_still_generates(
+    history, old_title,
+):
+    """
+    v2 标题省略原样保留 null、空白及占位值；显式空白重置，v1 自动生成保持。
+    """
+    repository, factory = history
+    prepared = repository.prepare("nullable-title", "alice")
+    with factory.begin() as session:
+        session.get(AgentChat, prepared.version.chat_id).title = old_title
+    before = repository.read(prepared.version, ())
+    messages = [_message("user-input", "新输入标题", role="user")]
+    preserved = repository.replace(before.version, messages)
+    assert preserved.summary.title == old_title
+    assert repository.read(preserved.version, ()).summary.title == old_title
+    reset = repository.replace(preserved.version, messages, title="  ")
+    assert reset.summary.title == "新输入标题"
+    with factory.begin() as session:
+        legacy = AgentChatOper(session).save_display_messages("legacy-title", "alice", messages)
+        assert legacy.title == "新输入标题"
+
+
+def test_protected_legacy_replace_requires_version_preconditions(history):
+    """
+    已保护会话的旧完整替换抛专用前置条件错误，不能误报普通写竞争或修改展示。
+    """
+    repository, factory = history
+    prepared = repository.prepare("protected-legacy", "alice")
+    with factory.begin() as session:
+        with pytest.raises(AgentHistoryPreconditionRequiredError):
+            AgentChatOper(session).save_display_messages("protected-legacy", "alice", [_message("late")])
+    actual = repository.read(prepared.version, ())
+    assert actual.version == prepared.version
+    assert actual.messages_json == prepared.messages_json
+
+
+@pytest.mark.parametrize("change", ("protect", "revision", "delete", "recreate"))
+def test_legacy_cas_refreshes_protection_but_keeps_other_conflicts_distinct(history, monkeypatch, change):
+    """
+    旧读后保护翻转须用专类；实际 SQL 的纯版本竞争、删除及新 epoch 仍保持写冲突。
+    """
+    repository, factory = history
+    monkeypatch.setattr(AgentChatOper, "_now", staticmethod(lambda: "2026-12-13 01:02:03"))
+    with factory.begin() as session:
+        original = AgentChatOper(session).save_display_messages("legacy-cas", "alice", [_message("original")])
+        chat_id, original_epoch = original.id, original.display_epoch
+    original_execute = chat_oper_module.execute_dml
+    rowcounts = []
+
+    with factory() as stale_session:
+        def competing_execute(db, statement, execution_options=None):
+            """
+            在旧 CAS 的真实 SQL 发送前提交独立竞争事务，再执行原 UPDATE 取得实际零行结果。
+            """
+            if db is stale_session:
+                if change == "protect":
+                    repository.read_session("legacy-cas", "alice", ())
+                elif change == "revision":
+                    with factory.begin() as writer:
+                        AgentChatOper(writer).append_display_messages("legacy-cas", "alice", [_message("winner")])
+                else:
+                    with factory.begin() as writer:
+                        writer.delete(writer.get(AgentChat, chat_id))
+                    if change == "recreate":
+                        recreated = repository.prepare("legacy-cas", "alice")
+                        assert recreated.version.epoch != original_epoch
+                affected = original_execute(db, statement, execution_options)
+                rowcounts.append(affected)
+                return affected
+            return original_execute(db, statement, execution_options)
+
+        monkeypatch.setattr(chat_oper_module, "execute_dml", competing_execute)
+        expected = AgentHistoryPreconditionRequiredError if change == "protect" else AgentHistoryWriteConflictError
+        with pytest.raises(expected) as caught:
+            AgentChatOper(stale_session).save_display_messages("legacy-cas", "alice", [_message("stale")])
+        assert isinstance(caught.value, AgentHistoryPreconditionRequiredError) is (change == "protect")
+        assert rowcounts == [0]
+        stale_session.rollback()
+    with factory() as session:
+        row = session.get(AgentChat, chat_id)
+        if change == "delete":
+            assert row is None
+        else:
+            assert all(message.get("id") != "stale" for message in row.display_messages)
+            assert bool(row.history_protected) is (change in ("protect", "recreate"))
 
 
 def test_admission_repeat_is_query_only_and_different_input_conflicts(history):

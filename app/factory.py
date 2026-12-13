@@ -410,6 +410,7 @@ def create_app() -> FastAPI:
         allow_credentials=allow_credentials,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-MoviePilot-Agent-Control", "X-MoviePilot-Agent-History"],
     )
     _app.add_middleware(CorrelationIdMiddleware)
     _app.add_middleware(ExecutionPriorityMiddleware)

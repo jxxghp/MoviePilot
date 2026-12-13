@@ -9,7 +9,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, List, Optional, Protocol
+from typing import Any, List, Optional, Protocol, TypeVar
 from weakref import WeakValueDictionary
 
 from app.application.database import (
@@ -23,6 +23,7 @@ from app.schemas.exception import AgentChatPersistenceUnavailableError
 
 DEFAULT_AGENT_CHAT_WRITE_CAPACITY = 32
 DEFAULT_AGENT_CHAT_SESSION_CAPACITY = 4
+ResultT = TypeVar("ResultT")
 
 
 def has_custom_agent_chat_title(value: Optional[str]) -> bool:
@@ -59,6 +60,12 @@ class AgentHistoryConflictError(ValueError):
 class AgentHistoryWriteConflictError(AgentHistoryConflictError):
     """
     数据库写版本或规范身份竞争，仅允许新事务重读纯准入或追加操作。
+    """
+
+
+class AgentHistoryPreconditionRequiredError(AgentHistoryConflictError):
+    """
+    已保护的会话拒绝缺少版本条件的完整替换，调用方必须先读取版本。
     """
 
 
@@ -103,6 +110,52 @@ class AgentHistoryReceipt:
 
 
 @dataclass(frozen=True, slots=True)
+class AgentHistorySessionMetadata:
+    """
+    组合层确认的会话来源，仅在显式准备时补齐原本缺失的元数据。
+
+    :param client_session_id: 原始客户端种子，已有别名不被规范 ID 覆盖
+    :param username: 当前可信主体的显示名称，不参与身份归属判断
+    :param channel: 实际消息渠道，不覆盖现存渠道
+    :param source: 渠道内的来源标识
+    :param original_chat_id: 外部聊天标识，不用于接管其他主体
+    """
+
+    client_session_id: Optional[str] = None
+    username: Optional[str] = None
+    channel: Optional[str] = None
+    source: Optional[str] = None
+    original_chat_id: Optional[str] = None
+
+
+@dataclass(frozen=True, slots=True)
+class AgentHistorySessionSummary:
+    """
+    与展示及回执从同一实际行读取的脱离会话摘要，不另查易变化的 ORM。
+
+    :param client_session_id: 首次建立的客户端别名
+    :param title: 当前保存的会话标题
+    :param channel: 当前消息渠道
+    :param source: 当前渠道来源
+    :param username: 会话用户显示名称，不构成归属凭据
+    :param original_chat_id: 外部渠道的原聊天标识
+    :param message_count: 本次规范展示快照的消息数量
+    :param created_at: 数据库保存的创建时间文本，旧行可能为空
+    :param updated_at: 数据库保存的更新时间文本，旧行可能为空
+    """
+
+    client_session_id: Optional[str]
+    title: Optional[str]
+    channel: Optional[str]
+    source: Optional[str]
+    username: Optional[str]
+    original_chat_id: Optional[str]
+    message_count: int
+    created_at: Optional[str]
+    updated_at: Optional[str]
+
+
+@dataclass(frozen=True, slots=True)
 class AgentHistorySnapshot:
     """
     从单行一致读取的不可变消息快照与指定输入回执。
@@ -110,11 +163,13 @@ class AgentHistorySnapshot:
     :param version: 本次快照的实际数据库实例及版本
     :param messages_json: 完整消息的规范 JSON，避免可变列表越过事务边界
     :param receipts: 查询指定输入所得回执，缺失代表未知而非可重新执行
+    :param summary: 同一行投影的会话摘要，与展示版本一起离开事务
     """
 
     version: AgentHistoryVersion
     messages_json: str
     receipts: tuple[AgentHistoryReceipt, ...]
+    summary: AgentHistorySessionSummary
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,12 +207,14 @@ class AgentHistoryRepository(Protocol):
     版本历史的短事务端口；所有值必须在成功提交或一致读取后返回。
     """
 
-    def prepare(self, session_id: str, user_id: str) -> AgentHistorySnapshot:
+    def prepare(self, session_id: str, user_id: str,
+                metadata: Optional[AgentHistorySessionMetadata] = None) -> AgentHistorySnapshot:
         """
         显式准备规范会话并返回服务器 epoch，不接受输入或发放业务执行资格。
 
         :param session_id: 本次显式创建或打开的规范会话标识
         :param user_id: 当前可信认证主体，不按用户名认领旧行
+        :param metadata: 已验证来源信息，仅补齐缺失字段；None 保留已有元数据
         :return: 准备成功后的实际行与 epoch；同一现存会话重复准备不清空历史
         """
         ...
@@ -229,12 +286,13 @@ class AgentHistoryRepository(Protocol):
         ...
 
     def replace(self, version: AgentHistoryVersion,
-                messages: list[dict[str, object]]) -> AgentHistorySnapshot:
+                messages: list[dict[str, object]], *, title: Optional[str] = None) -> AgentHistorySnapshot:
         """
         按精确版本完整替换展示，冲突时不重放旧快照。
 
         :param version: 用户编辑所依据的实际实例与展示版本
         :param messages: 完整新展示，显式空列表清空
+        :param title: 显式新标题；None 保留原标题，空白按新展示生成默认标题
         :return: 提交后的权威快照，原轮次提交回执继续保留
         :raises AgentHistoryConflictError: 版本过期、身份冲突或重复 wire ID 内容冲突
         """
@@ -717,6 +775,9 @@ class AgentChatService:
 class AgentChatPersistenceService:
     """
     把 Agent 编排所需的同步持久化操作委托给有界数据库 worker。
+
+    遗留写入与版本历史共用容量、会话串行锁和停机等待；版本历史返回冻结投影，
+    其短事务完全由注入仓库管理，不再包裹遗留事务执行器。
     """
 
     def __init__(
@@ -726,9 +787,18 @@ class AgentChatPersistenceService:
         sync_transaction: SyncAgentChatTransaction,
         capacity: int = DEFAULT_AGENT_CHAT_WRITE_CAPACITY,
         session_capacity: int = DEFAULT_AGENT_CHAT_SESSION_CAPACITY,
+        *,
+        history_repository: Optional[AgentHistoryRepository] = None,
     ) -> None:
         """
-        保存同步仓储工厂、事务端口和两级写入容量。
+        保存同步仓储工厂、事务端口和两级操作容量。
+
+        :param repository: 遗留写入使用的会话绑定仓储工厂
+        :param async_executor: 等待同步事务终态的有界数据库执行器
+        :param sync_transaction: 遗留写入的独占事务端口
+        :param capacity: 非交互执行组最多接收的在途操作数
+        :param session_capacity: 同一会话最多接收的在途操作数
+        :param history_repository: 自行管理短事务并返回冻结投影的版本历史仓库；None 保留旧构造
         """
         if capacity < 1:
             raise ValueError("AgentChat 写入容量必须大于 0")
@@ -737,6 +807,7 @@ class AgentChatPersistenceService:
         self._repository = repository
         self._async_executor = async_executor
         self._sync_transaction = sync_transaction
+        self._history_repository = history_repository
         self._capacity = capacity
         self._session_capacity = session_capacity
         self._pending_writes = 0
@@ -765,13 +836,17 @@ class AgentChatPersistenceService:
         """
         self._closing = True
 
-    async def _run_write(
+    async def _run_operation(
         self,
         session_id: str,
-        operation: Callable[[SyncAgentChatRepository], object],
-    ) -> None:
+        operation: Callable[[], ResultT],
+    ) -> ResultT:
         """
-        在线程 worker 内完成同步写入并丢弃仓储对象返回值。
+        通过共享准入与会话锁执行同步短事务，终态后返回其投影。
+
+        :param session_id: 操作绑定的规范会话，用于串行化及容量核算
+        :param operation: 自行完成提交或一致读取的同步操作，不得返回活动 ORM 对象
+        :return: worker 收口后取得的操作结果；取消等待也必须先让在途事务结束
         """
         # 同时限制全局和单会话等待量，避免一个热点会话占满总 admission 后饿死其他会话。
         if self._closing:
@@ -801,15 +876,7 @@ class AgentChatPersistenceService:
         record_metric("agent.chat.persistence.pending", 1)
         try:
             async with self._session_lock(session_id):
-                def execute() -> None:
-                    """
-                    在单一同步事务中执行写入，不让 ORM 对象越过 worker 边界。
-                    """
-                    self._sync_transaction(
-                        lambda session: operation(self._repository(session))
-                    )
-
-                await self._async_executor.run(execute)
+                return await self._async_executor.run(operation)
         finally:
             self._pending_writes -= 1
             if interactive:
@@ -822,6 +889,145 @@ class AgentChatPersistenceService:
             if current is not None:
                 self._active_tasks.discard(current)
             record_metric("agent.chat.persistence.pending", -1)
+
+    async def _run_write(
+        self,
+        session_id: str,
+        operation: Callable[[SyncAgentChatRepository], object],
+    ) -> None:
+        """
+        在遗留同步事务内完成写入，继续丢弃 ORM 返回值。
+
+        :param session_id: 本次写入绑定的规范会话
+        :param operation: 接收调用方事务仓储的暂存操作
+        """
+        def execute() -> None:
+            """
+            在 worker 内提交遗留事务，不让仓储返回值越过线程边界。
+            """
+            self._sync_transaction(lambda session: operation(self._repository(session)))
+
+        await self._run_operation(session_id, execute)
+
+    def _require_history_repository(self) -> AgentHistoryRepository:
+        """
+        返回组合根注入的版本仓库，旧构造调用新合同则明确拒绝。
+
+        :return: 自行管理短事务的版本历史仓库
+        :raises AgentChatPersistenceUnavailableError: 当前服务没有装配版本历史仓库
+        """
+        if self._history_repository is None:
+            raise AgentChatPersistenceUnavailableError("Agent 历史版本仓库尚未配置")
+        return self._history_repository
+
+    async def async_prepare_history(
+        self, *, session_id: str, user_id: str, metadata: Optional[AgentHistorySessionMetadata] = None,
+    ) -> AgentHistorySnapshot:
+        """
+        经共享 worker 显式准备会话，提交后返回服务器实例。
+
+        :param session_id: 本次创建或打开的规范会话标识
+        :param user_id: 当前可信认证主体
+        :param metadata: 组合层确认的来源，仅补齐原本缺失字段，保留既有别名
+        :return: 成功提交后的冻结历史快照，不授予业务执行资格
+        """
+        repository = self._require_history_repository()
+        return await self._run_operation(session_id, lambda: repository.prepare(session_id, user_id, metadata))
+
+    async def async_admit_history(
+        self, *, version: AgentHistoryVersion, client_turn_id: str, request_digest: str,
+    ) -> AgentHistoryAdmission:
+        """
+        在精确会话实例接纳输入，准入事务提交后才返回资格。
+
+        :param version: 服务器准备的实际行、主体与 epoch
+        :param client_turn_id: 原执行请求中的规范输入 UUID
+        :param request_digest: 涵盖全部执行参数的规范摘要
+        :return: 冻结准入事实，重复请求的 admitted 为 False
+        """
+        repository = self._require_history_repository()
+        return await self._run_operation(
+            version.session_id, lambda: repository.admit(version, client_turn_id, request_digest),
+        )
+
+    async def async_read_history(
+        self, *, version: AgentHistoryVersion, client_turn_ids: tuple[str, ...] = (),
+    ) -> AgentHistorySnapshot:
+        """
+        经共享 worker 读取同一行的展示和指定输入回执。
+
+        :param version: 已绑定的实际行与会话实例，不以 revision 限制读取
+        :param client_turn_ids: 需要核对的输入身份，缺失回执仍代表未知
+        :return: 一致读取后脱离数据库会话的冻结快照
+        """
+        repository = self._require_history_repository()
+        return await self._run_operation(version.session_id, lambda: repository.read(version, client_turn_ids))
+
+    async def async_read_history_session(
+        self, *, session_id: str, user_id: str, client_turn_ids: tuple[str, ...] = (),
+    ) -> Optional[AgentHistorySnapshot]:
+        """
+        按可信身份打开已有历史保护并读取，不创建缺失会话。
+
+        :param session_id: 已认证请求的规范会话标识
+        :param user_id: 当前可信认证主体，不按显示名认领旧行
+        :param client_turn_ids: 需要读取的输入身份
+        :return: 保护提交后的冻结快照；没有精确归属会话时为 None
+        """
+        repository = self._require_history_repository()
+        return await self._run_operation(
+            session_id, lambda: repository.read_session(session_id, user_id, client_turn_ids),
+        )
+
+    async def async_commit_history_turn(
+        self, *, version: AgentHistoryVersion, client_turn_id: str,
+        request_digest: str, messages: list[dict[str, object]],
+    ) -> AgentHistorySnapshot:
+        """
+        在单次短事务原子追加本输入展示并保存提交回执。
+
+        :param version: 准入绑定的实际会话实例
+        :param client_turn_id: 已准入输入的原 UUID
+        :param request_digest: 准入所用的完整执行摘要
+        :param messages: 带有唯一 wire ID 的本轮最终展示
+        :return: 展示和 committed 回执均提交成功后的冻结快照
+        """
+        repository = self._require_history_repository()
+        return await self._run_operation(
+            version.session_id, lambda: repository.commit_turn(version, client_turn_id, request_digest, messages),
+        )
+
+    async def async_commit_history_turns(
+        self, *, version: AgentHistoryVersion, commits: tuple[AgentHistoryTurnCommit, ...],
+        messages: list[dict[str, object]],
+    ) -> AgentHistorySnapshot:
+        """
+        在一次展示提交中保存主运行内各输入的独立回执映射。
+
+        :param version: 主运行准入绑定的实际会话实例
+        :param commits: 普通及 steering 输入各自的有序 wire 身份映射
+        :param messages: 覆盖所有映射且不存在无归属行的最终展示
+        :return: 整批展示及回执成功提交后的冻结快照
+        """
+        repository = self._require_history_repository()
+        return await self._run_operation(
+            version.session_id, lambda: repository.commit_turns(version, commits, messages),
+        )
+
+    async def async_replace_history(
+        self, *, version: AgentHistoryVersion, messages: list[dict[str, object]],
+        title: Optional[str] = None,
+    ) -> AgentHistorySnapshot:
+        """
+        按精确展示版本替换完整快照，冲突时不重放旧内容。
+
+        :param version: 用户编辑所依据的实际实例和展示版本
+        :param messages: 完整新展示，空列表表示明确清空
+        :param title: 显式新标题；None 保留原标题，空白按新展示生成默认标题
+        :return: 替换成功提交后的权威冻结快照，原提交回执保留
+        """
+        repository = self._require_history_repository()
+        return await self._run_operation(version.session_id, lambda: repository.replace(version, messages, title=title))
 
     async def shutdown(self) -> None:
         """

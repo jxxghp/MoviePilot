@@ -117,6 +117,7 @@ def compose_agent(
     """
     from app.agent.history.storage import SqliteRecallRepository
     from app.agent.runtime import agent_runtime_manager
+    from app.db.adapters.chat import TransactionalAgentHistoryRepository
     if knowledge is None:
         from app.adapters.external.knowledge import KnowledgeClient
         from app.runtime.version import get_app_version
@@ -128,6 +129,7 @@ def compose_agent(
         async_executor=runtime.worker,
         sync_transaction=runtime.transaction.sync,
         capacity=runtime.worker.snapshot().capacity,
+        history_repository=TransactionalAgentHistoryRepository(SessionFactory),
     )
     recall = RecallService(SqliteRecallRepository(agent_runtime_manager.runtime_dir, legacy=LegacyRecallRepository(SessionFactory), retention_cutoff=_history_retention_cutoff), runtime.worker, tasks)
     chat_service = AgentChatService(repository=AgentChatOper(), recall=recall)

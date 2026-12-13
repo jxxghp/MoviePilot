@@ -5,6 +5,7 @@
 from collections.abc import Iterator
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -146,6 +147,8 @@ def test_history_endpoint_reads_legacy_receipt_and_survives_old_snapshot_save(
     app = FastAPI()
     app.include_router(agent_endpoint.router)
     app.dependency_overrides[agent_endpoint.get_agent_chat_service] = get_configured_agent_chat_service
+    persistence = Mock(spec=(), side_effect=AssertionError("旧版详情读取不应调用版本历史端口"))
+    app.dependency_overrides[agent_endpoint.get_agent_chat_persistence] = lambda: persistence
     app.dependency_overrides[agent_endpoint.get_current_active_user] = lambda: SimpleNamespace(
         id=501, name="alice", is_superuser=False,
     )
@@ -165,6 +168,7 @@ def test_history_endpoint_reads_legacy_receipt_and_survives_old_snapshot_save(
                     messages=legacy if not replace_snapshot else [legacy[0], legacy[2]],
                 )
                 db.commit()
+    assert persistence.mock_calls == []
     with SessionFactory() as db:
         row = AgentChatOper(db).get(session_id)
         assert all(AgentChatMessage.model_validate(message) for message in row.display_messages)

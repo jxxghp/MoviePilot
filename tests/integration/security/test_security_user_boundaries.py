@@ -382,8 +382,11 @@ def test_session_endpoints_deny_foreign_session_without_server_error(monkeypatch
     app.include_router(agent_endpoint.router, prefix="/agent")
     app.dependency_overrides[get_current_active_user] = lambda: principal
     app.dependency_overrides[get_agent_chat_service] = lambda: service
+    persistence = Mock(spec=(), side_effect=AssertionError("旧版会话拒绝不应调用版本历史端口"))
+    app.dependency_overrides[agent_endpoint.get_agent_chat_persistence] = lambda: persistence
     with TestClient(app) as client:
         response = client.request(method, path)
+    assert persistence.mock_calls == []
     assert response.status_code == 200
     assert response.json()["success"] is False
     assert response.json()["message"] == "会话不存在或无权访问"
