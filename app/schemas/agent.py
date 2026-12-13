@@ -699,20 +699,6 @@ class AgentHistoryStreamRequest(_AgentHistoryContract):
     original_chat_id: Optional[Union[str, int]] = Field(None, description="原聊天会话标识")
     echo_user: bool = Field(True, description="是否在展示历史中回显用户消息")
 
-    @_field_validator("session_id")
-    @classmethod
-    def validate_nonblank_session(cls, value: str) -> str:
-        """
-        拒绝纯空白会话标识，避免跳过实例绑定。
-
-        :param value: 请求传入的会话标识
-        :return: 非空白原始会话标识
-        :raises ValueError: 会话标识仅包含空白字符
-        """
-        if not value.strip():
-            raise ValueError("会话标识不能为纯空白")
-        return value
-
 
 class AgentHistoryCallbackRequest(_AgentHistoryContract):
     """
@@ -725,20 +711,6 @@ class AgentHistoryCallbackRequest(_AgentHistoryContract):
     original_chat_id: Optional[Union[str, int]] = Field(None, description="原聊天会话标识")
     client_turn_id: AgentHistoryUUID = Field(description="本次回调反馈的客户端轮次 UUID")
     expected_display_epoch: AgentHistoryUUID = Field(description="回调绑定的会话实例 UUID")
-
-    @_field_validator("session_id")
-    @classmethod
-    def validate_nonblank_session(cls, value: str) -> str:
-        """
-        拒绝纯空白会话标识，确保回调归属可精确校验。
-
-        :param value: 请求传入的会话标识
-        :return: 非空白原始会话标识
-        :raises ValueError: 会话标识仅包含空白字符
-        """
-        if not value.strip():
-            raise ValueError("会话标识不能为纯空白")
-        return value
 
 
 class AgentHistoryChoiceFeedback(_AgentHistoryContract):

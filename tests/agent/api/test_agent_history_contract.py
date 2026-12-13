@@ -854,6 +854,40 @@ async def test_http_negotiated_extension_json_incomplete_senders_never_execute(
         assert list(session.scalars(select(AgentChat))) == []
 
 
+@pytest.mark.parametrize("route,business_method,body", [
+    ("/stream", "build_web_agent_stream", {
+        "text": "输入",
+        "session_id": " \t ",
+        "client_turn_id": _uuid(1),
+        "expected_display_epoch": _uuid(99),
+    }),
+    ("/callback", "resolve_and_save_web_agent_choice_v2", {
+        "callback_data": "callback",
+        "session_id": " \t ",
+        "client_turn_id": _uuid(1),
+        "expected_display_epoch": _uuid(99),
+    }),
+])
+@pytest.mark.asyncio
+async def test_http_v2_rejects_whitespace_session_before_business_execution(
+    history_http, monkeypatch, route, business_method, body,
+):
+    """
+    版本 2 的流式输入和按钮回调拒绝纯空白会话标识，且在进入业务逻辑前返回 422。
+    """
+    business = AsyncMock(side_effect=AssertionError("业务不应执行"))
+    monkeypatch.setattr(agent_endpoint.web_agent_application, business_method, business)
+    response = await history_http.client.post(
+        f"{API_PREFIX}{route}", content=json.dumps(body),
+        headers={HISTORY_HEADER: "2", "Content-Type": "application/vnd.moviepilot+json"},
+    )
+    assert response.status_code == 422, response.text
+    _assert_history_headers(response)
+    business.assert_not_awaited()
+    with history_http.sessions() as session:
+        assert list(session.scalars(select(AgentChat))) == []
+
+
 def _parse_sse_events(body: str) -> list[dict]:
     """
     解析标准 SSE 响应文本中的所有 JSON 数据帧。
