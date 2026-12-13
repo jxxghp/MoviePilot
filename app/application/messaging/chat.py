@@ -217,6 +217,25 @@ class AgentHistoryAdmission:
     admitted: bool
 
 
+@dataclass(frozen=True, slots=True)
+class WebAgentHistoryTurnContext:
+    """
+    版本 2 对话流与运行中补充消息共用的已准入轮次上下文。
+
+    :param version: 准入绑定的实际会话实例与快照版本
+    :param client_turn_id: 客户端提交的规范轮次 UUID
+    :param request_digest: 完整执行参数的规范 SHA-256 摘要
+    :param turn_event: 用于 start/steering 事件的公共 turn 载荷，不含内部摘要
+    :param existing_messages_json: 准入事务读取到的当前展示 JSON，用于构造目标替换
+    """
+
+    version: AgentHistoryVersion
+    client_turn_id: str
+    request_digest: str
+    turn_event: dict[str, Any]
+    existing_messages_json: str = "[]"
+
+
 class AgentHistoryRepository(Protocol):
     """
     版本历史的短事务端口；所有值必须在成功提交或一致读取后返回。

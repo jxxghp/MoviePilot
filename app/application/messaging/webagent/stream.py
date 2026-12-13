@@ -34,6 +34,7 @@ class WebAgentStreamDependencies:
     :param create_background_task: 将协程交给宿主管理并返回后台任务
     :param source: 本次会话使用的 WebAgent 来源标识
     :param heartbeat_seconds: 事件流空闲时发送心跳的间隔，单位为秒
+    :param commit_history_turns: 版本 2 多轮次原子提交回调，旧版调用可省略
     """
 
     event_publisher_factory: Callable[[], Any]
@@ -49,6 +50,7 @@ class WebAgentStreamDependencies:
     ]
     source: str
     heartbeat_seconds: float
+    commit_history_turns: Optional[Callable[..., Awaitable[Any]]] = None
 
 
 async def submit_web_agent_steering(
@@ -60,15 +62,35 @@ async def submit_web_agent_steering(
     images: list[str],
     files: list[dict[str, Any]],
     audio_refs: list[str],
+    history_turn: Any = None,
 ) -> Optional[SteeringMessage]:
     """
-    把活动 WebAgent 的补充输入提交到会话 inbox；无活动运行时返回 None。
+    把活动 WebAgent 的补充输入提交到会话队列；无活动运行时返回 None。
+
+    轮次上下文随队列消息传给原运行，只有实际应用的补充输入才进入最终提交。
+
+    :param manager: 当前 Agent 会话管理器
+    :param session_id: 规范服务端会话标识
+    :param user_id: 当前认证用户标识
+    :param prompt: 补充输入正文
+    :param images: 图片引用列表
+    :param files: 普通文件元数据列表
+    :param audio_refs: 音频附件引用列表
+    :param history_turn: 版本 2 轮次上下文；旧版调用为 None
+    :return: 成功排队的消息；管理器不支持补充输入或当前没有活动运行时为 None
     """
     steering_files = [file for file in files if str(file.get("ref") or "") not in set(audio_refs)]
     steering_files.extend({"ref": audio_ref, "mime_type": "audio/*"} for audio_ref in audio_refs)
     submit = getattr(manager, "submit_steering_message", None)
     if not callable(submit):
         return None
+    extra: dict[str, Any] = {}
+    if history_turn is not None:
+        extra["history_turn"] = {
+            "client_turn_id": history_turn.client_turn_id,
+            "request_digest": history_turn.request_digest,
+            "turn_event": dict(history_turn.turn_event),
+        }
     return cast(
         Optional[SteeringMessage],
         await submit(
@@ -77,6 +99,7 @@ async def submit_web_agent_steering(
             message=prompt,
             images=images,
             files=steering_files or None,
+            **extra,
         ),
     )
 
@@ -85,22 +108,35 @@ def _build_steering_ack_stream(
     *,
     session_id: str,
     message: SteeringMessage,
+    history_turn: Any = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """
     为运行中补充消息返回短 ACK 流，不创建第二个助手展示气泡。
+
+    版本 2 回执与补充消息身份一同返回；ACK 只确认排队，不表示消息已应用。
+
+    :param session_id: 规范服务端会话标识
+    :param message: 已成功排队的补充消息
+    :param history_turn: 版本 2 轮次上下文；旧版调用为 None
+    :return: 按序产出 start、steering 与 done 事件的异步迭代器
     """
 
     async def event_generator() -> AsyncIterator[dict[str, Any]]:
         """
         按统一 WebAgent SSE 协议报告已排队的消息 ID。
         """
-        yield {"type": "start", "session_id": session_id}
-        yield {
+        start_event: dict[str, Any] = {"type": "start", "session_id": session_id}
+        steering_event: dict[str, Any] = {
             "type": "steering",
             "status": "queued",
             "message_id": message.message_id,
             "content": message.text,
         }
+        if history_turn is not None:
+            start_event["turn"] = dict(history_turn.turn_event)
+            steering_event["turn"] = dict(history_turn.turn_event)
+        yield start_event
+        yield steering_event
         yield {"type": "done"}
 
     return event_generator()
@@ -138,9 +174,20 @@ def _build_web_agent_steering_callback(
     event_publisher: Any,
     build_display_message: Callable[..., dict[str, Any]],
     build_input_attachments: Callable[..., list[dict[str, Any]]],
+    turn_groups: Optional[list[tuple[str, str, list[dict[str, Any]]]]] = None,
 ) -> Callable[[SteeringMessage, str], None]:
     """
     构造运行中补充消息的应用回调，并同步展示快照与 SSE 时间线。
+
+    应用事件按消息身份插入实际助手边界；版本 2 分组只包含本次输入及其续答段。
+
+    :param display_messages: 当前运行的有序展示消息列表
+    :param assistant_message_ref: 当前助手消息的可替换引用
+    :param event_publisher: 向原运行事件流发布应用事件的发布器
+    :param build_display_message: 创建用户或助手展示消息的工厂
+    :param build_input_attachments: 规范化输入附件的工厂
+    :param turn_groups: 版本 2 提交映射分组；旧版调用为 None
+    :return: 接受 SteeringMessage 和应用状态并更新展示的同步回调
     """
 
     def steering_status_callback(message: SteeringMessage, status: str) -> None:
@@ -175,17 +222,31 @@ def _build_web_agent_steering_callback(
         continuation = build_display_message(role="assistant", status="streaming")
         display_messages.insert(assistant_index + 2, continuation)
         assistant_message_ref["message"] = continuation
-        event_publisher.publish(
-            {
-                "type": "steering",
-                "status": "applied",
-                "message_id": message.message_id,
-                "content": message.text,
-                "display_message": display_message,
-                "assistant_message_id": assistant_message.get("id"),
-                "continuation_message_id": continuation.get("id"),
-            }
-        )
+        steering_event: dict[str, Any] = {
+            "type": "steering",
+            "status": "applied",
+            "message_id": message.message_id,
+            "content": message.text,
+            "display_message": display_message,
+            "assistant_message_id": assistant_message.get("id"),
+            "continuation_message_id": continuation.get("id"),
+        }
+        steering_turn = getattr(message, "history_turn", None)
+        if isinstance(steering_turn, dict):
+            if turn_groups is not None:
+                turn_groups.append((
+                    str(steering_turn["client_turn_id"]),
+                    str(steering_turn["request_digest"]),
+                    [display_message, continuation],
+                ))
+            turn_payload = dict(steering_turn["turn_event"])
+            if display_message.get("id"):
+                turn_payload["input_message_id"] = str(display_message["id"])
+            steering_event["turn"] = turn_payload
+        elif turn_groups:
+            # 无独立 v2 轮次的旧版补充输入仍归属主运行展示集合。
+            turn_groups[0][2].extend((display_message, continuation))
+        event_publisher.publish(steering_event)
 
     return steering_status_callback
 
@@ -298,6 +359,83 @@ def _prepare_web_agent_run(command: Any, current_user: Any, session_id: str) -> 
     return manager, agent_factory, bool(choice_id)
 
 
+def _build_main_start_event(
+    *,
+    session_id: str,
+    assistant_message_id: Any,
+    history_turn: Any,
+    is_secret_confirmation_control: bool,
+    input_message_id: Optional[str],
+) -> dict[str, Any]:
+    """
+    构造主流 start 事件，并在版本 2 普通轮次上附加准入回执与输入消息绑定。
+
+    :param session_id: 规范服务端会话标识
+    :param assistant_message_id: 当前助手展示段 ID
+    :param history_turn: 版本 2 轮次准入上下文
+    :param is_secret_confirmation_control: 是否为敏感确认控制帧
+    :param input_message_id: 本轮用户展示消息 ID
+    :return: 完整 start 事件字典
+    """
+    start_event: dict[str, Any] = {
+        "type": "start",
+        "session_id": session_id,
+        # 让前端把本地占位助手段绑定到服务端展示段，后续 steering
+        # 应用事件即可按稳定 ID 定位真实消息边界。
+        "assistant_message_id": assistant_message_id,
+    }
+    if history_turn is not None and not is_secret_confirmation_control:
+        turn_payload = dict(history_turn.turn_event)
+        if input_message_id:
+            turn_payload["input_message_id"] = input_message_id
+        start_event["turn"] = turn_payload
+    return start_event
+
+
+async def _persist_agent_run_messages(
+    *,
+    session_id: str,
+    current_user: Any,
+    command: Any,
+    display_messages: list[dict[str, Any]],
+    service: Any,
+    persistence: Any,
+    dependencies: WebAgentStreamDependencies,
+    history_turn: Any,
+    turn_groups: Optional[list[tuple[str, str, list[dict[str, Any]]]]],
+) -> None:
+    """
+    根据协议版本选择单事务多轮次原子提交或旧版追加快照保存。
+
+    :param session_id: 规范服务端会话标识
+    :param current_user: 当前可信登录用户
+    :param command: 本次流式命令对象
+    :param display_messages: 本次运行产生的有序展示消息
+    :param service: 会话查询服务
+    :param persistence: 共享持久化服务
+    :param dependencies: 流式展示依赖集合
+    :param history_turn: 版本 2 主轮次准入上下文
+    :param turn_groups: 主轮次及已应用补充消息对应的提交分组
+    """
+    if history_turn is not None and turn_groups and dependencies.commit_history_turns is not None:
+        await dependencies.commit_history_turns(
+            persistence=persistence,
+            version=history_turn.version,
+            turn_groups=turn_groups,
+            messages=display_messages,
+        )
+        return
+    await dependencies.save_display_snapshot(
+        session_id=session_id,
+        current_user=current_user,
+        messages=display_messages,
+        client_session_id=command.session_id or session_id,
+        service=service,
+        persistence=persistence,
+        append=True,
+    )
+
+
 def _build_web_agent_event_generator(
     *,
     command: Any,
@@ -319,9 +457,19 @@ def _build_web_agent_event_generator(
     message_callback: Callable[[Message], Awaitable[None]],
     protected_output_callback: Callable[[str], bool],
     steering_status_callback: Callable[[SteeringMessage, str], None],
+    history_turn: Any = None,
+    turn_groups: Optional[list[tuple[str, str, list[dict[str, Any]]]]] = None,
+    input_message_id: Optional[str] = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """
     构造后台 Agent 任务并按断线与终态语义消费展示事件。
+
+    客户端断线时保留后台执行；最终展示与各输入回执在同一版本提交。
+
+    :param history_turn: 主轮次准入上下文；敏感控制帧和旧版请求为 None
+    :param turn_groups: 主轮次及已应用补充输入的消息归属映射
+    :param input_message_id: 本轮用户展示身份；未展示输入时为 None
+    :return: 依序产出 Agent 展示事件的异步迭代器
     """
     files = _build_web_agent_files(command)
 
@@ -374,14 +522,16 @@ def _build_web_agent_event_generator(
             event_publisher.publish(done_event)
             if not is_secret_confirmation_control and (not choice_id or choice_claimed):
                 try:
-                    await dependencies.save_display_snapshot(
+                    await _persist_agent_run_messages(
                         session_id=session_id,
                         current_user=current_user,
-                        messages=display_messages,
-                        client_session_id=command.session_id or session_id,
+                        command=command,
+                        display_messages=display_messages,
                         service=service,
                         persistence=persistence,
-                        append=True,
+                        dependencies=dependencies,
+                        history_turn=history_turn,
+                        turn_groups=turn_groups,
                     )
                 except Exception as err:
                     logger.error(f"保存WebAgent展示历史失败：{err}")
@@ -394,13 +544,13 @@ def _build_web_agent_event_generator(
         disconnected = False
         terminal_sent = False
         try:
-            yield {
-                "type": "start",
-                "session_id": session_id,
-                # 让前端把本地占位助手段绑定到服务端展示段，后续 steering
-                # 应用事件即可按稳定 ID 定位真实消息边界。
-                "assistant_message_id": assistant_message_ref["message"].get("id"),
-            }
+            yield _build_main_start_event(
+                session_id=session_id,
+                assistant_message_id=assistant_message_ref["message"].get("id"),
+                history_turn=history_turn,
+                is_secret_confirmation_control=is_secret_confirmation_control,
+                input_message_id=input_message_id,
+            )
             while not runtime_stop_state.is_system_stopped:
                 if await is_disconnected():
                     disconnected = True
@@ -448,9 +598,15 @@ def build_agent_web_agent_stream(
     persistence: Any,
     is_disconnected: Callable[[], Awaitable[bool]],
     dependencies: WebAgentStreamDependencies,
+    history_turn: Any = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """
     构造标准 Agent 执行链路的 WebAgent 事件流。
+
+    版本 2 上下文将输入身份与展示消息绑定；旧版调用继续使用原有追加保存路径。
+
+    :param history_turn: 已提交准入的版本 2 轮次上下文；旧版请求为 None
+    :return: 按 Agent 运行生命周期产出展示事件的异步迭代器
     """
     dependencies.bind_user_session(str(current_user.id), session_id)
     event_publisher = dependencies.event_publisher_factory()
@@ -460,6 +616,7 @@ def build_agent_web_agent_stream(
         audio_refs=command.audio_refs,
     )
     display_messages = []
+    input_message_id: Optional[str] = None
     if (command.echo_user or command.choice_selection) and not is_secret_confirmation_control:
         user_display_message = dependencies.build_display_message(
             role="user",
@@ -469,6 +626,7 @@ def build_agent_web_agent_stream(
         if command.choice_selection:
             user_display_message["choice_selection"] = command.choice_selection
             user_display_message["id"] = f"choice-selection-{command.choice_selection['choice_id']}"
+        input_message_id = str(user_display_message["id"])
         display_messages.append(user_display_message)
     assistant_display_message = dependencies.build_display_message(
         role="assistant",
@@ -476,6 +634,11 @@ def build_agent_web_agent_stream(
     )
     display_messages.append(assistant_display_message)
     assistant_message_ref = {"message": assistant_display_message}
+    turn_groups: Optional[list[tuple[str, str, list[dict[str, Any]]]]] = (
+        [(history_turn.client_turn_id, history_turn.request_digest, list(display_messages))]
+        if history_turn is not None and not is_secret_confirmation_control
+        else None
+    )
     output_callback = _build_web_agent_output_callback(
         assistant_message_ref=assistant_message_ref,
         event_publisher=event_publisher,
@@ -500,6 +663,7 @@ def build_agent_web_agent_stream(
         event_publisher=event_publisher,
         build_display_message=dependencies.build_display_message,
         build_input_attachments=dependencies.build_input_attachments,
+        turn_groups=turn_groups,
     )
 
     return _build_web_agent_event_generator(
@@ -522,6 +686,9 @@ def build_agent_web_agent_stream(
         message_callback=message_callback,
         protected_output_callback=protected_output_callback,
         steering_status_callback=steering_status_callback,
+        history_turn=history_turn,
+        turn_groups=turn_groups,
+        input_message_id=input_message_id,
     )
 
 

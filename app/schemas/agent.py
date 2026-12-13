@@ -668,6 +668,124 @@ class AgentHistoryDisplaySaveRequest(_AgentHistoryContract):
     expected_display_revision: AgentHistoryRevision = Field(description="本次编辑所依据的规范十进制版本")
 
 
+class AgentHistoryStreamFile(_AgentHistoryContract):
+    """
+    版本 2 对话流请求的严格附件描述，拒绝未知属性和布尔型大小。
+    """
+
+    ref: str = Field(min_length=1, description="非空服务端附件引用")
+    name: Optional[str] = Field(None, description="附件显示名称")
+    mime_type: Optional[str] = Field(None, description="附件 MIME 类型")
+    size: Optional[int] = Field(None, ge=0, description="附件字节大小")
+    local_path: Optional[str] = Field(None, description="服务端临时路径")
+    status: Optional[str] = Field(None, description="附件上传状态")
+
+
+class AgentHistoryStreamRequest(_AgentHistoryContract):
+    """
+    版本 2 对话流请求，所有真实输入必须绑定会话实例与客户端轮次 UUID。
+    """
+
+    session_id: str = Field(min_length=1, pattern=r"\S", description="非空白规范会话或客户端别名")
+    client_turn_id: AgentHistoryUUID = Field(description="客户端生成的规范轮次 UUID")
+    expected_display_epoch: AgentHistoryUUID = Field(description="请求绑定的会话实例 UUID")
+    text: str = Field("", description="用户发送给智能助手的文本")
+    display_text: Optional[str] = Field(None, description="前端展示文本")
+    images: Optional[list[str]] = Field(None, description="图片引用列表")
+    audio_refs: Optional[list[str]] = Field(None, description="音频引用列表")
+    files: Optional[list[AgentHistoryStreamFile]] = Field(None, description="文件附件引用列表")
+    choice_selection: Optional[AgentHistorySelection] = Field(None, description="关联的选择快照")
+    original_message_id: Optional[Union[str, int]] = Field(None, description="原助手消息标识")
+    original_chat_id: Optional[Union[str, int]] = Field(None, description="原聊天会话标识")
+    echo_user: bool = Field(True, description="是否在展示历史中回显用户消息")
+
+    @_field_validator("session_id")
+    @classmethod
+    def validate_nonblank_session(cls, value: str) -> str:
+        """
+        拒绝纯空白会话标识，避免跳过实例绑定。
+
+        :param value: 请求传入的会话标识
+        :return: 非空白原始会话标识
+        :raises ValueError: 会话标识仅包含空白字符
+        """
+        if not value.strip():
+            raise ValueError("会话标识不能为纯空白")
+        return value
+
+
+class AgentHistoryCallbackRequest(_AgentHistoryContract):
+    """
+    版本 2 按钮回调请求，将首次选择反馈与后续流式执行作为独立轮次管理。
+    """
+
+    session_id: str = Field(min_length=1, pattern=r"\S", description="非空白规范会话或客户端别名")
+    callback_data: str = Field(min_length=1, description="按钮回调原始数据")
+    original_message_id: Optional[Union[str, int]] = Field(None, description="原助手消息标识")
+    original_chat_id: Optional[Union[str, int]] = Field(None, description="原聊天会话标识")
+    client_turn_id: AgentHistoryUUID = Field(description="本次回调反馈的客户端轮次 UUID")
+    expected_display_epoch: AgentHistoryUUID = Field(description="回调绑定的会话实例 UUID")
+
+    @_field_validator("session_id")
+    @classmethod
+    def validate_nonblank_session(cls, value: str) -> str:
+        """
+        拒绝纯空白会话标识，确保回调归属可精确校验。
+
+        :param value: 请求传入的会话标识
+        :return: 非空白原始会话标识
+        :raises ValueError: 会话标识仅包含空白字符
+        """
+        if not value.strip():
+            raise ValueError("会话标识不能为纯空白")
+        return value
+
+
+class AgentHistoryChoiceFeedback(_AgentHistoryContract):
+    """
+    版本 2 现代选择回调的严格反馈快照。
+    """
+
+    request_id: AgentHistoryMessageID = Field(description="选择请求稳定身份")
+    title: Optional[str] = Field(None, description="选择标题")
+    prompt: str = Field("", description="选择提示")
+    selected_label: str = Field(min_length=1, description="首次已选按钮文案")
+    selected_value: str = Field(description="首次已选业务值")
+    selected_description: Optional[str] = Field(None, description="首次已选说明")
+    buttons: list[AgentHistoryButton] = Field(default_factory=list, description="按钮列表")
+    button_rows: list[list[AgentHistoryButton]] = Field(default_factory=list, description="按钮行布局")
+
+
+class AgentHistoryModernCallbackData(_AgentHistoryContract):
+    """
+    版本 2 现代选择回调提交后的严格回执，与后续续流执行解耦。
+    """
+
+    message: str = Field(description="后续续流使用的业务消息")
+    already_selected: bool = Field(description="是否已领取执行；为 True 时仅恢复反馈")
+    display_message: str = Field(description="可读展示文案")
+    session_id: str = Field(min_length=1, description="规范服务端会话标识")
+    traditional: Literal[False] = Field(False, description="固定为现代 Agent 选择回调")
+    original_message_id: Optional[Union[str, int]] = Field(None, description="原助手消息标识")
+    original_chat_id: Optional[Union[str, int]] = Field(None, description="原聊天会话标识")
+    choice_selection: AgentHistorySelection = Field(description="首次选择快照")
+    feedback: AgentHistoryChoiceFeedback = Field(description="选择反馈快照")
+    selection_message_id: AgentHistoryMessageID = Field(description="持久化选择回显的稳定消息身份")
+    history_meta: AgentHistoryMetadata = Field(description="本次回调事务提交后的同行历史元数据")
+
+
+class AgentHistoryTraditionalCallbackData(_AgentHistoryContract):
+    """
+    版本 2 传统消息链按钮回调响应，只转换载荷不伪造展示回执。
+    """
+
+    message: str = Field(description="传统消息链回调文本")
+    display_message: Optional[str] = Field(None, description="可选展示文案")
+    traditional: Literal[True] = Field(True, description="固定为传统消息链回调")
+    original_message_id: Optional[Union[str, int]] = Field(None, description="原助手消息标识")
+    original_chat_id: Optional[Union[str, int]] = Field(None, description="原聊天会话标识")
+
+
 class AgentSessionStopData(BaseModel):
     """
     Agent 会话停止结果。

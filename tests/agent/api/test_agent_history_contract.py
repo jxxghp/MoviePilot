@@ -315,11 +315,30 @@ async def history_http(tmp_path, monkeypatch):
         async with async_sessions() as session:
             return await AgentChatService(AgentChatOper(session)).get_accessible(session_id, current_user)
 
+    async def fresh_get(session_id):
+        """
+        使用独立查询 Session 读取真实会话行。
+        """
+        async with async_sessions() as session:
+            return await AgentChatService(AgentChatOper(session)).get(session_id)
+
+    async def fresh_by_client(client_session_id, user_id):
+        """
+        使用独立查询 Session 按客户端别名解析规范会话。
+        """
+        async with async_sessions() as session:
+            return await AgentChatService(AgentChatOper(session)).get_by_client_session_id(
+                client_session_id, user_id,
+            )
+
     # 不改变主应用插件路由登记；CORS 与所有异常响应仍来自真实 create_app。
     monkeypatch.setattr(app_factory, "configure_plugin_routes", lambda _registry: None)
     monkeypatch.setattr(agent_endpoint.agent_application, "get_running_agent_manager", lambda: None)
     monkeypatch.setattr(agent_endpoint, "get_configured_agent_chat_service", lambda: SimpleNamespace(
-        get_accessible=fresh_accessible, to_summary=AgentChatService.to_summary,
+        get_accessible=fresh_accessible,
+        get=fresh_get,
+        get_by_client_session_id=fresh_by_client,
+        to_summary=AgentChatService.to_summary,
     ))
     app = app_factory.create_app()
     app.include_router(agent_endpoint.router, prefix=API_PREFIX)
@@ -462,9 +481,9 @@ async def test_http_v2_fields_without_header_refuse_before_business(history_http
     ("/callback", {"callback_data": "callback", "session_id": "existing"}),
 ])
 @pytest.mark.asyncio
-async def test_http_pending_senders_refuse_explicit_v2_before_business(history_http, monkeypatch, route, body):
+async def test_http_v2_senders_reject_missing_identity_before_business(history_http, monkeypatch, route, body):
     """
-    即使隔离测试允许基础合同，尚未接线的 stream/callback 仍在副作用前明确拒绝。
+    启用版本 2 时，缺少轮次或实例身份的 stream/callback 在副作用前以 422 拒绝。
     """
     business = AsyncMock(side_effect=AssertionError("业务不应执行"))
     monkeypatch.setattr(agent_endpoint.web_agent_application, "build_web_agent_stream", business)
@@ -472,7 +491,7 @@ async def test_http_pending_senders_refuse_explicit_v2_before_business(history_h
     response = await history_http.client.post(
         f"{API_PREFIX}{route}", json=body, headers={HISTORY_HEADER: "2"},
     )
-    assert response.status_code == 501
+    assert response.status_code == 422
     _assert_history_headers(response)
     business.assert_not_awaited()
 
@@ -807,17 +826,17 @@ async def test_http_negotiated_extension_json_uses_strict_cas_and_disabled_gate(
     _assert_history_headers(disabled)
 
 
-@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("enabled,expected_status", [(True, 422), (False, 501)])
 @pytest.mark.parametrize("route,body", [
     ("/stream", {"text": "输入", "session_id": "existing", "client_turn_id": _uuid(1)}),
     ("/callback", {"callback_data": "callback", "session_id": "existing", "expected_display_epoch": _uuid(99)}),
 ])
 @pytest.mark.asyncio
-async def test_http_negotiated_extension_json_pending_senders_never_execute(
-    history_http, monkeypatch, enabled, route, body,
+async def test_http_negotiated_extension_json_incomplete_senders_never_execute(
+    history_http, monkeypatch, enabled, expected_status, route, body,
 ):
     """
-    扩展 JSON 的显式版本 2 在完整能力关闭或测试基础能力开启时都不执行尚未接线发送。
+    扩展 JSON 的显式版本 2 在能力关闭时报 501，在能力开启且缺少必填身份时报 422，均不执行业务。
     """
     if not enabled:
         history_http.app.dependency_overrides.pop(get_agent_history_capabilities)
@@ -828,8 +847,406 @@ async def test_http_negotiated_extension_json_pending_senders_never_execute(
         f"{API_PREFIX}{route}", content=json.dumps(body),
         headers={HISTORY_HEADER: "2", "Content-Type": "application/vnd.moviepilot+json"},
     )
-    assert response.status_code == 501, response.text
+    assert response.status_code == expected_status, response.text
     _assert_history_headers(response)
     business.assert_not_awaited()
     with history_http.sessions() as session:
         assert list(session.scalars(select(AgentChat))) == []
+
+
+def _parse_sse_events(body: str) -> list[dict]:
+    """
+    解析标准 SSE 响应文本中的所有 JSON 数据帧。
+
+    :param body: SSE 完整响应正文
+    :return: 按接收顺序排列的事件字典列表
+    """
+    events: list[dict] = []
+    for block in body.split("\n\n"):
+        for line in block.splitlines():
+            if line.startswith("data: "):
+                raw = line[6:].strip()
+                if raw and raw != "[DONE]":
+                    events.append(json.loads(raw))
+    return events
+
+
+@pytest.mark.asyncio
+async def test_http_v2_stream_admits_commits_replays_and_rejects_conflicts(history_http, monkeypatch):
+    """
+    版本 2 主对话流在执行前完成持久化准入，结束原子提交回执；相同轮次仅回放不重跑，参数或实例冲突 409。
+    """
+    from app.application.messaging import agent as web_agent_app
+
+    detail = await _prepare_http(history_http, seed="v2-stream-main")
+    session_id = detail["session_id"]
+    epoch = detail["history_meta"]["display_epoch"]
+    run_calls: list[str] = []
+
+    async def fake_process_message(**kwargs):
+        """
+        模拟一次正常 Agent 运行并输出文本增量。
+        """
+        run_calls.append(kwargs["message"])
+        kwargs["output_callback"]("收到回复")
+
+    fake_manager = SimpleNamespace(
+        is_session_busy=lambda _sid: False,
+        matches_secret_confirmation=lambda *_args, **_kwargs: False,
+        submit_steering_message=AsyncMock(return_value=None),
+        process_message=fake_process_message,
+    )
+    monkeypatch.setattr(agent_endpoint.agent_application, "get_running_agent_manager", lambda: fake_manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_running_agent_manager", lambda: fake_manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_web_agent_type", lambda: object)
+    monkeypatch.setattr(
+        web_agent_app, "get_api_runtime_config_snapshot", lambda: SimpleNamespace(ai_agent_enable=True),
+    )
+    monkeypatch.setattr(web_agent_app, "bind_web_agent_user_session", lambda _uid, _sid: None)
+
+    turn_id = _uuid(501)
+    body = {
+        "session_id": session_id,
+        "client_turn_id": turn_id,
+        "expected_display_epoch": epoch,
+        "text": "你好",
+        "display_text": "你好",
+        "echo_user": True,
+    }
+    first = await history_http.client.post(f"{API_PREFIX}/stream", json=body, headers={HISTORY_HEADER: "2"})
+    assert first.status_code == 200, first.text
+    _assert_history_headers(first)
+    await web_agent_app.wait_web_agent_background_tasks()
+    events = _parse_sse_events(first.text)
+    start = next(item for item in events if item["type"] == "start")
+    assert start["turn"]["client_turn_id"] == turn_id
+    assert start["turn"]["display_state"] == "accepted"
+    assert start["turn"]["replayed"] is False
+    assert start["turn"]["display_epoch"] == epoch
+    assert start["turn"]["message_ids"] == []
+    assert start["turn"]["commit_revision"] is None
+    assert start["turn"]["input_message_id"]
+    assert run_calls == ["你好"]
+
+    # GET 快照确认展示与回执原子提交。
+    fetched = await history_http.client.get(
+        f"{API_PREFIX}/sessions/{session_id}",
+        params={"client_turn_id": turn_id},
+        headers={HISTORY_HEADER: "2"},
+    )
+    assert fetched.status_code == 200, fetched.text
+    data = fetched.json()["data"]
+    receipt = data["history_meta"]["turn_receipts"][0]
+    assert receipt["display_state"] == "committed"
+    assert receipt["commit_revision"] == data["history_meta"]["display_revision"]
+    assert int(receipt["commit_revision"]) > int(detail["history_meta"]["display_revision"])
+    assert receipt["message_ids"] == [start["turn"]["input_message_id"], start["assistant_message_id"]]
+    assert [msg["content"] for msg in data["messages"]] == ["你好", "收到回复"]
+
+    # 重复提交同一轮次只回放已提交回执，绝不二次执行 Agent。
+    replay = await history_http.client.post(f"{API_PREFIX}/stream", json=body, headers={HISTORY_HEADER: "2"})
+    assert replay.status_code == 200, replay.text
+    _assert_history_headers(replay)
+    replay_events = _parse_sse_events(replay.text)
+    assert [item["type"] for item in replay_events] == ["start", "done"]
+    assert replay_events[0]["turn"]["replayed"] is True
+    assert replay_events[0]["turn"]["display_state"] == "committed"
+    assert replay_events[0]["turn"]["message_ids"] == receipt["message_ids"]
+    assert run_calls == ["你好"]
+
+    # 同一轮次复用不同参数返回 409；过期 epoch 返回 409；缺失会话返回 404。
+    conflict = await history_http.client.post(
+        f"{API_PREFIX}/stream", json={**body, "text": "篡改"}, headers={HISTORY_HEADER: "2"},
+    )
+    assert conflict.status_code == 409
+    stale_epoch = await history_http.client.post(
+        f"{API_PREFIX}/stream",
+        json={**body, "client_turn_id": _uuid(502), "expected_display_epoch": _uuid(999)},
+        headers={HISTORY_HEADER: "2"},
+    )
+    assert stale_epoch.status_code == 409
+    missing = await history_http.client.post(
+        f"{API_PREFIX}/stream",
+        json={**body, "session_id": "no-such-session", "client_turn_id": _uuid(503)},
+        headers={HISTORY_HEADER: "2"},
+    )
+    assert missing.status_code == 404
+    assert run_calls == ["你好"]
+
+
+@pytest.mark.asyncio
+async def test_http_v2_steering_commits_main_and_followup_turns_atomically(history_http, monkeypatch):
+    """
+    版本 2 运行中补充消息独立准入、返回带 turn 的 steering ACK，并在主运行结束时与主轮次同事务提交。
+    """
+    from app.agent.steering import SteeringInbox
+    from app.application.messaging import agent as web_agent_app
+
+    detail = await _prepare_http(history_http, seed="v2-steering")
+    session_id = detail["session_id"]
+    epoch = detail["history_meta"]["display_epoch"]
+    inbox = SteeringInbox(session_id=session_id, user_id="1")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_process_message(**kwargs):
+        """
+        模拟主运行等待补充消息入队后消费并续答。
+        """
+        await inbox.begin_run(kwargs["steering_status_callback"])
+        try:
+            kwargs["output_callback"]("主回复前段")
+            entered.set()
+            await release.wait()
+            applied = await inbox.consume()
+            assert len(applied) == 1
+            kwargs["output_callback"]("续答后段")
+        finally:
+            await inbox.finish_run()
+
+    async def fake_submit_steering(**kwargs):
+        """
+        直接投递到测试会话的真实 SteeringInbox。
+        """
+        return await inbox.enqueue(
+            user_id=kwargs["user_id"],
+            text=kwargs["message"],
+            images=kwargs.get("images"),
+            files=kwargs.get("files"),
+            history_turn=kwargs.get("history_turn"),
+        )
+
+    fake_manager = SimpleNamespace(
+        is_session_busy=lambda _sid: inbox.running,
+        matches_secret_confirmation=lambda *_args, **_kwargs: False,
+        submit_steering_message=fake_submit_steering,
+        process_message=fake_process_message,
+    )
+    monkeypatch.setattr(agent_endpoint.agent_application, "get_running_agent_manager", lambda: fake_manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_running_agent_manager", lambda: fake_manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_web_agent_type", lambda: object)
+    monkeypatch.setattr(
+        web_agent_app, "get_api_runtime_config_snapshot", lambda: SimpleNamespace(ai_agent_enable=True),
+    )
+    monkeypatch.setattr(web_agent_app, "bind_web_agent_user_session", lambda _uid, _sid: None)
+
+    main_turn = _uuid(601)
+    steer_turn = _uuid(602)
+    main_task = asyncio.create_task(
+        history_http.client.post(
+            f"{API_PREFIX}/stream",
+            json={"session_id": session_id, "client_turn_id": main_turn,
+                  "expected_display_epoch": epoch, "text": "主问题", "echo_user": True},
+            headers={HISTORY_HEADER: "2"},
+        )
+    )
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    ack = await history_http.client.post(
+        f"{API_PREFIX}/stream",
+        json={"session_id": session_id, "client_turn_id": steer_turn,
+              "expected_display_epoch": epoch, "text": "补充指令", "echo_user": True},
+        headers={HISTORY_HEADER: "2"},
+    )
+    assert ack.status_code == 200, ack.text
+    _assert_history_headers(ack)
+    assert ack.headers.get("X-MoviePilot-Agent-Control") == "steering"
+    ack_events = _parse_sse_events(ack.text)
+    queued = next(item for item in ack_events if item["type"] == "steering" and item["status"] == "queued")
+    assert queued["turn"]["client_turn_id"] == steer_turn
+    assert queued["turn"]["display_state"] == "accepted"
+    assert queued["turn"]["replayed"] is False
+
+    release.set()
+    main_resp = await main_task
+    assert main_resp.status_code == 200, main_resp.text
+    await web_agent_app.wait_web_agent_background_tasks()
+    main_events = _parse_sse_events(main_resp.text)
+    applied_event = next(item for item in main_events if item["type"] == "steering" and item["status"] == "applied")
+    assert applied_event["turn"]["client_turn_id"] == steer_turn
+    assert applied_event["turn"]["input_message_id"] == applied_event["display_message"]["id"]
+
+    fetched = await history_http.client.get(
+        f"{API_PREFIX}/sessions/{session_id}",
+        params=[("client_turn_id", main_turn), ("client_turn_id", steer_turn)],
+        headers={HISTORY_HEADER: "2"},
+    )
+    assert fetched.status_code == 200, fetched.text
+    receipts = fetched.json()["data"]["history_meta"]["turn_receipts"]
+    assert [item["display_state"] for item in receipts] == ["committed", "committed"]
+    assert receipts[0]["commit_revision"] == receipts[1]["commit_revision"] == fetched.json()["data"]["history_meta"]["display_revision"]
+    assert set(receipts[0]["message_ids"]).isdisjoint(set(receipts[1]["message_ids"]))
+    assert [msg["content"] for msg in fetched.json()["data"]["messages"]] == [
+        "主问题", "主回复前段", "补充指令", "续答后段",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_http_v2_traditional_stream_commits_and_replaces_existing_message(history_http, monkeypatch):
+    """
+    版本 2 传统命令流支持原子提交与既有消息的 message_update 原子替换。
+    """
+    from app.application.messaging import agent as web_agent_app
+
+    detail = await _prepare_http(history_http, seed="v2-traditional")
+    session_id = detail["session_id"]
+    epoch = detail["history_meta"]["display_epoch"]
+
+    # 先通过版本 2 PUT 写入一条可被 message_update 替换的既有消息。
+    seed_put = await history_http.client.put(
+        f"{API_PREFIX}/sessions/{session_id}/display",
+        headers={HISTORY_HEADER: "2"},
+        json={
+            "messages": [{"id": "card-1", "role": "assistant", "content": "旧内容", "createdAt": 1}],
+            "expected_display_epoch": epoch,
+            "expected_display_revision": detail["history_meta"]["display_revision"],
+        },
+    )
+    assert seed_put.status_code == 200, seed_put.text
+
+    monkeypatch.setattr(web_agent_app, "ensure_web_agent_command_allowed", lambda _user: None)
+    monkeypatch.setattr(web_agent_app, "get_web_agent_unknown_command_message", lambda _text: None)
+    monkeypatch.setattr(
+        web_agent_app,
+        "collect_web_agent_traditional_events",
+        AsyncMock(return_value=[{
+            "type": "message_update",
+            "target_message": {
+                "id": "card-1", "role": "assistant", "content": "已替换内容",
+                "status": "done", "tools": [], "attachments": [], "choices": [],
+                "segments": [{"type": "text", "content": "已替换内容"}],
+            },
+        }]),
+    )
+
+    turn_id = _uuid(701)
+    response = await history_http.client.post(
+        f"{API_PREFIX}/stream",
+        json={"session_id": session_id, "client_turn_id": turn_id,
+              "expected_display_epoch": epoch, "text": "/refresh", "echo_user": False},
+        headers={HISTORY_HEADER: "2"},
+    )
+    assert response.status_code == 200, response.text
+    _assert_history_headers(response)
+    await web_agent_app.wait_web_agent_background_tasks()
+    events = _parse_sse_events(response.text)
+    assert events[0]["type"] == "start"
+    assert events[0]["turn"]["client_turn_id"] == turn_id
+
+    fetched = await history_http.client.get(
+        f"{API_PREFIX}/sessions/{session_id}",
+        params={"client_turn_id": turn_id},
+        headers={HISTORY_HEADER: "2"},
+    )
+    assert fetched.status_code == 200, fetched.text
+    data = fetched.json()["data"]
+    assert data["history_meta"]["turn_receipts"][0]["display_state"] == "committed"
+    assert [(msg["id"], msg["content"]) for msg in data["messages"]] == [("card-1", "已替换内容")]
+
+
+@pytest.mark.asyncio
+async def test_http_v2_callback_modern_and_traditional_and_secret_control(history_http, monkeypatch):
+    """
+    版本 2 回调区分现代原子提交与传统纯转换，敏感确认控制帧不产生持久化轮次回执。
+    """
+    from app.application.messaging import agent as web_agent_app
+    from app.application.messaging.interaction.agent import (
+        AgentInteractionOption,
+        agent_interaction_manager,
+        build_agent_choice_callback,
+    )
+
+    detail = await _prepare_http(history_http, seed="v2-callback")
+    session_id = detail["session_id"]
+    epoch = detail["history_meta"]["display_epoch"]
+
+    pending = agent_interaction_manager.create_request(
+        session_id=session_id,
+        user_id="1",
+        channel="WebAgent",
+        source="web-agent",
+        username="user-1",
+        title="确认方案",
+        prompt="请选择",
+        options=[
+            AgentInteractionOption(label="保留", value="keep", description="保留旧值"),
+            AgentInteractionOption(label="覆盖", value="overwrite"),
+        ],
+    )
+    callback_data = build_agent_choice_callback(pending.request_id, 1)
+    turn_id = _uuid(801)
+    first = await history_http.client.post(
+        f"{API_PREFIX}/callback",
+        headers={HISTORY_HEADER: "2"},
+        json={"session_id": session_id, "callback_data": callback_data,
+              "client_turn_id": turn_id, "expected_display_epoch": epoch},
+    )
+    assert first.status_code == 200, first.text
+    _assert_history_headers(first)
+    payload = first.json()["data"]
+    assert payload["traditional"] is False
+    assert payload["already_selected"] is False
+    assert payload["selection_message_id"] == f"choice-selection-{pending.request_id}"
+    assert payload["history_meta"]["turn_receipts"][0]["display_state"] == "committed"
+
+    # 重复提交同一回调轮次只恢复反馈且 already_selected=True。
+    replayed = await history_http.client.post(
+        f"{API_PREFIX}/callback",
+        headers={HISTORY_HEADER: "2"},
+        json={"session_id": session_id, "callback_data": callback_data,
+              "client_turn_id": turn_id, "expected_display_epoch": epoch},
+    )
+    assert replayed.status_code == 200, replayed.text
+    assert replayed.json()["data"]["already_selected"] is True
+
+    # 同一轮次改用不同 callback_data 返回 409。
+    mismatch = await history_http.client.post(
+        f"{API_PREFIX}/callback",
+        headers={HISTORY_HEADER: "2"},
+        json={"session_id": session_id, "callback_data": build_agent_choice_callback(pending.request_id, 2),
+              "client_turn_id": turn_id, "expected_display_epoch": epoch},
+    )
+    assert mismatch.status_code == 409
+
+    # 传统回调只转换 payload，不伪造 turn_receipts。
+    monkeypatch.setattr(web_agent_app, "ensure_web_agent_command_allowed", lambda _user: None)
+    trad = await history_http.client.post(
+        f"{API_PREFIX}/callback",
+        headers={HISTORY_HEADER: "2"},
+        json={"session_id": session_id, "callback_data": "plugin:ok",
+              "client_turn_id": _uuid(802), "expected_display_epoch": epoch},
+    )
+    assert trad.status_code == 200, trad.text
+    assert trad.json()["data"]["traditional"] is True
+    assert trad.json()["data"]["message"] == "CALLBACK:plugin:ok"
+
+    # 敏感确认控制帧不写轮次回执，并保留 secret-confirmation 控制头。
+    fake_manager = SimpleNamespace(
+        is_session_busy=lambda _sid: False,
+        matches_secret_confirmation=lambda *_args, **_kwargs: True,
+        submit_steering_message=AsyncMock(return_value=None),
+        process_message=AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(agent_endpoint.agent_application, "get_running_agent_manager", lambda: fake_manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_running_agent_manager", lambda: fake_manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_web_agent_type", lambda: object)
+    monkeypatch.setattr(
+        web_agent_app, "get_api_runtime_config_snapshot", lambda: SimpleNamespace(ai_agent_enable=True),
+    )
+    monkeypatch.setattr(web_agent_app, "bind_web_agent_user_session", lambda _uid, _sid: None)
+
+    secret_turn = _uuid(803)
+    secret_resp = await history_http.client.post(
+        f"{API_PREFIX}/stream",
+        headers={HISTORY_HEADER: "2", "X-MoviePilot-Agent-Interaction": "1"},
+        json={"session_id": session_id, "client_turn_id": secret_turn,
+              "expected_display_epoch": epoch, "text": "确认", "echo_user": True},
+    )
+    assert secret_resp.status_code == 200, secret_resp.text
+    assert secret_resp.headers.get("X-MoviePilot-Agent-Control") == "secret-confirmation"
+    await web_agent_app.wait_web_agent_background_tasks()
+    check_secret = await history_http.client.get(
+        f"{API_PREFIX}/sessions/{session_id}",
+        params={"client_turn_id": secret_turn},
+        headers={HISTORY_HEADER: "2"},
+    )
+    assert check_secret.json()["data"]["history_meta"]["turn_receipts"][0]["display_state"] == "unknown"

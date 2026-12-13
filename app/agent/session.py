@@ -555,9 +555,18 @@ class AgentSessionOwner:
         message: str,
         images: Optional[List[str]] = None,
         files: Optional[List[dict[str, Any]]] = None,
+        history_turn: Optional[dict[str, Any]] = None,
     ) -> Optional[SteeringMessage]:
         """
         把运行中补充消息提交到当前 Agent；没有活动运行时返回 None 让入口走普通轮次。
+
+        :param session_id: 规范 Agent 会话标识
+        :param user_id: 当前认证用户标识
+        :param message: 补充消息正文
+        :param images: 附带图片引用列表
+        :param files: 附带文件元数据列表
+        :param history_turn: 版本 2 轮次准入上下文，旧版请求为 None
+        :return: 成功入队的消息对象；无活动运行或队列满时返回 None
         """
         async with self._lifecycle_lock:
             task = self._session_active_tasks.get(session_id)
@@ -569,6 +578,7 @@ class AgentSessionOwner:
             text=message,
             images=images,
             files=files,
+            history_turn=history_turn,
         )
 
     @staticmethod

@@ -172,6 +172,8 @@
     "Agent 历史协议版本 2 尚未启用": "Agent history protocol version 2 is not enabled",
     "新增历史字段必须显式协商版本 2": "New history fields require explicit version 2 negotiation",
     "版本 2 的按钮回调尚未接入": "Version 2 choice callbacks are not implemented yet",
+    "版本 2 需要严格按钮回调参数": "Version 2 requires a valid button callback request",
+    "版本 2 需要严格轮次与实例参数": "Version 2 requires valid turn and instance parameters",
     "准备历史必须显式协商版本 2": "Preparing history requires explicit version 2 negotiation",
     "会话不存在或无权操作": "The conversation does not exist or you do not have permission to modify it",
     "会话历史已变化，请重新读取": "The conversation history has changed; read it again",

@@ -5,6 +5,7 @@ WebAgent 附件处理、展示快照与流式对话的应用编排。
 import asyncio
 import copy
 import hashlib
+import json
 import mimetypes
 import shutil
 import time
@@ -38,6 +39,12 @@ from app.application.messaging.chat import (
     AgentChatPrincipal,
     AgentChatRecord,
     AgentChatService,
+    AgentHistoryConflictError,
+    AgentHistoryMessageReplacement,
+    AgentHistorySnapshot,
+    AgentHistoryTurnCommit,
+    WebAgentHistoryTurnContext,
+    agent_history_request_digest,
     get_configured_agent_chat_persistence,
     get_configured_agent_chat_service,
 )
@@ -210,6 +217,7 @@ class WebAgentStreamCommand:
     :param original_message_id: 来源消息标识，供渠道回执或回复关联使用
     :param original_chat_id: 来源聊天标识，无外部渠道上下文时为 None
     :param echo_user: 是否把用户消息写入展示流，默认开启
+    :param history_turn: 版本 2 历史轮次准入上下文，旧版请求为 None
     """
 
     text: str = ""
@@ -222,6 +230,7 @@ class WebAgentStreamCommand:
     original_message_id: Optional[Union[str, int]] = None
     original_chat_id: Optional[Union[str, int]] = None
     echo_user: bool = True
+    history_turn: Optional[WebAgentHistoryTurnContext] = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1234,6 +1243,150 @@ async def resolve_and_save_web_agent_choice(
     return result
 
 
+def _build_replayed_choice_data(
+    request: Any,
+    *,
+    original_message_id: Optional[Union[str, int]],
+    original_chat_id: Optional[Union[str, int]],
+) -> Optional[dict[str, Any]]:
+    """
+    为重复提交的同一版本 2 回调只读重建反馈，不再改变选择状态或派发新任务。
+
+    :param request: 内存中仍可查询到的交互选择请求
+    :param original_message_id: 请求携带的原助手消息标识
+    :param original_chat_id: 请求携带的原聊天标识
+    :return: 带 already_selected=True 的反馈载荷；请求无已选项时返回 None
+    """
+    selected_index = request.selected_index
+    if selected_index is None or selected_index < 1 or selected_index > len(request.options):
+        return None
+    option = request.options[selected_index - 1]
+    buttons, button_rows = agent_interaction.build_agent_choice_button_rows(request)
+    selected_description = option.description or option.label
+    return {
+        "message": option.value,
+        "display_message": selected_description,
+        "session_id": request.session_id,
+        "already_selected": True,
+        "traditional": False,
+        "original_message_id": original_message_id,
+        "original_chat_id": original_chat_id,
+        "choice_selection": {
+            "choice_id": request.request_id,
+            "title": request.title,
+            "prompt": request.prompt,
+            "buttons": buttons,
+            "button_rows": button_rows,
+            "selected_label": option.label,
+            "selected_value": option.value,
+            "selected_description": selected_description,
+        },
+        "feedback": {
+            "request_id": request.request_id,
+            "title": request.title,
+            "prompt": request.prompt,
+            "selected_label": option.label,
+            "selected_value": option.value,
+            "selected_description": selected_description,
+            "buttons": buttons,
+            "button_rows": button_rows,
+        },
+    }
+
+
+async def resolve_and_save_web_agent_choice_v2(
+    *,
+    callback_data: str,
+    session_id: str,
+    expected_display_epoch: str,
+    client_turn_id: str,
+    original_message_id: Optional[Union[str, int]],
+    original_chat_id: Optional[Union[str, int]],
+    current_user: AgentChatPrincipal,
+    service: Optional[AgentChatService] = None,
+    persistence: Optional[AgentChatPersistenceService] = None,
+) -> Optional[tuple[dict[str, Any], str, AgentHistorySnapshot]]:
+    """
+    以版本 2 准入与原子提交语义处理现代选择回调，并将反馈与续流执行解耦。
+
+    :param callback_data: 按钮回调原始数据
+    :param session_id: 请求传入的会话标识或别名
+    :param expected_display_epoch: 请求绑定的会话实例 UUID
+    :param client_turn_id: 本次反馈轮次的客户端 UUID
+    :param original_message_id: 原助手消息标识
+    :param original_chat_id: 原聊天标识
+    :param current_user: 当前可信登录用户
+    :param service: 会话查询服务
+    :param persistence: 共享版本历史持久化服务
+    :return: (反馈字典, 选择消息 ID, 同行快照)；选择失效或跨会话时返回 None
+    :raises LookupError: 目标会话不存在或无权访问
+    :raises AgentHistoryConflictError: 会话实例或轮次参数冲突
+    """
+    service = service or get_configured_agent_chat_service()
+    persistence = persistence or get_configured_agent_chat_persistence()
+    try:
+        canonical_session = await build_web_agent_session_id_async(current_user, session_id, service)
+    except PermissionError as err:
+        raise LookupError("会话不存在或无权访问") from err
+    snapshot = await persistence.async_read_history_session(
+        session_id=canonical_session, user_id=str(current_user.id),
+    )
+    if snapshot is None:
+        raise LookupError("会话不存在或无权访问")
+    if snapshot.version.epoch != expected_display_epoch:
+        raise AgentHistoryConflictError("会话实例已变化，请重新读取")
+    parsed = agent_interaction.parse_agent_choice_callback(callback_data)
+    if parsed is None:
+        return None
+    request = agent_interaction.agent_interaction_manager.get_request(parsed[0], str(current_user.id))
+    if request is None or request.session_id != canonical_session:
+        return None
+    request_digest = agent_history_request_digest({
+        "kind": "callback",
+        "session_id": canonical_session,
+        "callback_data": callback_data,
+        "original_message_id": original_message_id,
+        "original_chat_id": original_chat_id,
+    })
+    admission = await persistence.async_admit_history(
+        version=snapshot.version,
+        client_turn_id=client_turn_id,
+        request_digest=request_digest,
+    )
+    selection_message_id = f"choice-selection-{request.request_id}"
+    if not admission.admitted:
+        replayed = _build_replayed_choice_data(
+            request, original_message_id=original_message_id, original_chat_id=original_chat_id,
+        )
+        if replayed is None:
+            return None
+        return replayed, selection_message_id, admission.snapshot
+    result = resolve_web_agent_choice_payload(callback_data, str(current_user.id))
+    if result is None or result.get("session_id") != canonical_session:
+        return None
+    result["original_message_id"] = original_message_id
+    result["original_chat_id"] = original_chat_id
+    receipt = build_web_agent_display_message(role="user")
+    receipt["id"] = selection_message_id
+    receipt["choice_selection"] = result["choice_selection"]
+    try:
+        committed = await persistence.async_commit_history_turn(
+            version=admission.snapshot.version,
+            client_turn_id=client_turn_id,
+            request_digest=request_digest,
+            messages=[receipt],
+        )
+    except Exception:
+        agent_interaction.agent_interaction_manager.finish_web_choice(
+            request.request_id, str(current_user.id), persisted=False,
+        )
+        raise
+    agent_interaction.agent_interaction_manager.finish_web_choice(
+        request.request_id, str(current_user.id), persisted=True,
+    )
+    return result, selection_message_id, committed
+
+
 def build_web_agent_message_events(
     message: Message,
     *,
@@ -1591,6 +1744,108 @@ async def _single_web_agent_event(event: dict[str, Any]) -> AsyncIterator[dict[s
     yield event
 
 
+def _build_traditional_replacements(
+    existing_messages_json: str,
+    display_messages: list[dict[str, Any]],
+) -> tuple[AgentHistoryMessageReplacement, ...]:
+    """
+    识别传统 message_update 命中的既有展示消息，构造精确的原子替换前置条件。
+
+    :param existing_messages_json: 准入事务读取到的当前展示 JSON
+    :param display_messages: 本轮准备提交的展示消息列表
+    :return: 命中既有消息身份的替换描述元组
+    """
+    try:
+        previous = json.loads(existing_messages_json)
+    except ValueError:
+        return ()
+    if not isinstance(previous, list):
+        return ()
+    previous_by_id = {
+        str(item["id"]): item for item in previous if isinstance(item, dict) and item.get("id")
+    }
+    replacements: list[AgentHistoryMessageReplacement] = []
+    for message in display_messages:
+        message_id = str(message.get("id") or "")
+        if message_id in previous_by_id:
+            replacements.append(
+                AgentHistoryMessageReplacement(
+                    message_id=message_id,
+                    expected_message_json=json.dumps(previous_by_id[message_id], ensure_ascii=False),
+                    replacement_message_json=json.dumps(message, ensure_ascii=False),
+                )
+            )
+    return tuple(replacements)
+
+
+def _attach_history_start_turn(
+    start_event: dict[str, Any],
+    history_turn: Optional[WebAgentHistoryTurnContext],
+    input_message_id: Optional[str],
+) -> dict[str, Any]:
+    """
+    在版本 2 流起始事件上附加已准入轮次信息及可选用户消息身份。
+
+    :param start_event: 基础 start 事件字典
+    :param history_turn: 版本 2 轮次准入上下文，旧版为 None
+    :param input_message_id: 本轮创建的用户展示消息 ID
+    :return: 补充 turn 字段后的 start 事件字典
+    """
+    if history_turn is None:
+        return start_event
+    turn_payload = dict(history_turn.turn_event)
+    if input_message_id:
+        turn_payload["input_message_id"] = input_message_id
+    return {**start_event, "turn": turn_payload}
+
+
+async def _persist_traditional_display_messages(
+    *,
+    session_id: str,
+    current_user: AgentChatPrincipal,
+    command: WebAgentStreamCommand,
+    display_messages: list[dict[str, Any]],
+    service: AgentChatService,
+    persistence: AgentChatPersistenceService,
+) -> None:
+    """
+    按协议版本提交传统命令流的展示消息与可选目标替换。
+
+    :param session_id: 规范服务端会话标识
+    :param current_user: 当前可信登录用户
+    :param command: 原始流式命令及可选版本 2 轮次上下文
+    :param display_messages: 本轮待提交展示消息列表
+    :param service: 会话查询服务
+    :param persistence: 共享持久化服务
+    """
+    history_turn = command.history_turn
+    if history_turn is not None:
+        replacements = _build_traditional_replacements(
+            history_turn.existing_messages_json, display_messages,
+        )
+        commit = AgentHistoryTurnCommit(
+            client_turn_id=history_turn.client_turn_id,
+            request_digest=history_turn.request_digest,
+            message_ids=tuple(str(item["id"]) for item in display_messages),
+        )
+        await persistence.async_commit_history_turns(
+            version=history_turn.version,
+            commits=(commit,),
+            messages=display_messages,
+            replacements=replacements,
+        )
+        return
+    await save_web_agent_display_snapshot(
+        session_id=session_id,
+        current_user=current_user,
+        messages=display_messages,
+        client_session_id=command.session_id or session_id,
+        service=service,
+        persistence=persistence,
+        append=True,
+    )
+
+
 def _build_traditional_web_agent_stream(
     *,
     command: WebAgentStreamCommand,
@@ -1604,21 +1859,26 @@ def _build_traditional_web_agent_stream(
 ) -> AsyncIterator[dict[str, Any]]:
     """
     构造传统消息链路的 WebAgent 事件流。
+
+    版本 2 输入与传统命令结果按原准入版本提交，并以稳定身份原子替换更新消息。
+    旧版调用继续追加展示快照。
     """
+    history_turn = command.history_turn
     user_attachments = build_web_agent_input_attachments(
         images=command.images,
         files=command.files,
         audio_refs=command.audio_refs,
     )
     display_messages = []
+    input_message_id: Optional[str] = None
     if command.echo_user:
-        display_messages.append(
-            build_web_agent_display_message(
-                role="user",
-                content=display_prompt or prompt,
-                attachments=user_attachments,
-            )
+        user_msg = build_web_agent_display_message(
+            role="user",
+            content=display_prompt or prompt,
+            attachments=user_attachments,
         )
+        input_message_id = str(user_msg["id"])
+        display_messages.append(user_msg)
 
     ready = asyncio.Event()
     events: list[dict[str, Any]] = []
@@ -1639,19 +1899,24 @@ def _build_traditional_web_agent_stream(
         except Exception as err:
             logger.error(f"WebAgent传统消息链路执行失败: {str(err)}", exc_info=True)
             events.append({"type": "error", "message": "智能助手执行失败，请稍后重试"})
-            return
+            if history_turn is None:
+                return
+            display_messages.append(
+                build_web_agent_display_message(
+                    role="assistant", content="智能助手执行失败，请稍后重试", status="error",
+                )
+            )
         finally:
             ready.set()
 
         try:
-            await save_web_agent_display_snapshot(
+            await _persist_traditional_display_messages(
                 session_id=session_id,
                 current_user=current_user,
-                messages=display_messages,
-                client_session_id=command.session_id or session_id,
+                command=command,
+                display_messages=display_messages,
                 service=service,
                 persistence=persistence,
-                append=True,
             )
         except Exception as err:
             logger.error(f"保存WebAgent传统消息快照失败: {str(err)}")
@@ -1664,7 +1929,9 @@ def _build_traditional_web_agent_stream(
         """
         仅等待回执就绪，断线或取消读取不会向正在执行的命令传播取消。
         """
-        yield {"type": "start", "session_id": session_id}
+        yield _attach_history_start_turn(
+            {"type": "start", "session_id": session_id}, history_turn, input_message_id,
+        )
         try:
             while not ready.is_set():
                 try:
@@ -1686,6 +1953,37 @@ def _build_traditional_web_agent_stream(
     return event_generator()
 
 
+async def _commit_web_agent_history_turns(
+    *,
+    persistence: AgentChatPersistenceService,
+    version: Any,
+    turn_groups: list[tuple[str, str, list[dict[str, Any]]]],
+    messages: list[dict[str, Any]],
+) -> None:
+    """
+    将主运行及运行中补充消息的展示分组一次性原子提交到版本历史仓库。
+
+    :param persistence: 共享版本历史持久化服务
+    :param version: 准入绑定的会话实例
+    :param turn_groups: 每个输入对应的 (client_turn_id, request_digest, messages) 分组
+    :param messages: 本次运行的完整展示消息列表
+    """
+    commits = tuple(
+        AgentHistoryTurnCommit(
+            client_turn_id=cid,
+            request_digest=digest,
+            message_ids=tuple(str(item["id"]) for item in group),
+        )
+        for cid, digest, group in turn_groups
+        if group
+    )
+    await persistence.async_commit_history_turns(
+        version=version,
+        commits=commits,
+        messages=messages,
+    )
+
+
 async def build_web_agent_stream(
     command: WebAgentStreamCommand,
     *,
@@ -1697,6 +1995,9 @@ async def build_web_agent_stream(
 ) -> WebAgentStreamResult:
     """
     编排 WebAgent 会话、传统消息、音频输入、事件投影与展示持久化。
+
+    版本 2 准入发生在输入校验与音频准备之后，重复轮次只返回原持久化回执。
+    旧版请求继续沿用原有业务分支。
     """
     prompt = command.text.strip()
     display_prompt = (command.display_text or command.text).strip()
@@ -1831,10 +2132,15 @@ async def build_web_agent_stream(
         images=command.images,
         files=command.files,
         audio_refs=command.audio_refs,
+        history_turn=(None if is_secret_confirmation_control else command.history_turn),
     )
     if steering_message is not None:
         return WebAgentStreamResult(
-            events=_build_steering_ack_stream(session_id=session_id, message=steering_message),
+            events=_build_steering_ack_stream(
+                session_id=session_id,
+                message=steering_message,
+                history_turn=(None if is_secret_confirmation_control else command.history_turn),
+            ),
             control="steering",
         )
 
@@ -1853,6 +2159,7 @@ async def build_web_agent_stream(
         create_background_task=create_web_agent_background_task,
         source=WEB_AGENT_SOURCE,
         heartbeat_seconds=WEB_AGENT_STREAM_HEARTBEAT_SECONDS,
+        commit_history_turns=_commit_web_agent_history_turns,
     )
     return WebAgentStreamResult(
         events=build_agent_web_agent_stream(
@@ -1868,6 +2175,7 @@ async def build_web_agent_stream(
             persistence=persistence,
             is_disconnected=is_disconnected,
             dependencies=stream_dependencies,
+            history_turn=(None if is_secret_confirmation_control else command.history_turn),
         ),
         control=("secret-confirmation" if is_secret_confirmation_control else None),
     )

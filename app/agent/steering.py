@@ -28,6 +28,7 @@ class SteeringMessage:
     :param files: 本次补充的文件元数据，构造时复制调用方字典
     :param created_at: 消息创建时间的 UTC ISO 格式字符串
     :param original_message_id: 来源渠道消息标识，用于回复关联；没有关联时为 None
+    :param history_turn: 版本 2 历史轮次准入上下文，旧版请求为 None
     """
 
     message_id: str
@@ -38,6 +39,7 @@ class SteeringMessage:
     files: tuple[dict[str, Any], ...] = ()
     created_at: str = ""
     original_message_id: Optional[str] = None
+    history_turn: Optional[dict[str, Any]] = None
 
     @classmethod
     def create(
@@ -49,9 +51,21 @@ class SteeringMessage:
         images: Optional[list[str]] = None,
         files: Optional[list[dict[str, Any]]] = None,
         original_message_id: Optional[str] = None,
+        history_turn: Optional[dict[str, Any]] = None,
     ) -> "SteeringMessage":
         """
         生成宿主侧消息 ID，并复制输入附件以隔离调用方可变对象。
+
+        版本 2 上下文只携带稳定轮次身份和事件摘要，不共享调用方可变字典。
+
+        :param session_id: 规范 Agent 会话标识
+        :param user_id: 当前认证用户标识
+        :param text: 补充消息正文
+        :param images: 图片引用列表
+        :param files: 文件元数据列表
+        :param original_message_id: 来源消息标识；没有来源关联时为 None
+        :param history_turn: 版本 2 轮次上下文；旧版调用为 None
+        :return: 已复制附件并生成消息身份的不可变队列消息
         """
         return cls(
             message_id=uuid.uuid4().hex,
@@ -62,6 +76,7 @@ class SteeringMessage:
             files=tuple(dict(file) for file in (files or [])),
             created_at=datetime.now(timezone.utc).isoformat(),
             original_message_id=original_message_id,
+            history_turn=dict(history_turn) if history_turn is not None else None,
         )
 
 
@@ -121,9 +136,18 @@ class SteeringInbox:
         images: Optional[list[str]] = None,
         files: Optional[list[dict[str, Any]]] = None,
         original_message_id: Optional[str] = None,
+        history_turn: Optional[dict[str, Any]] = None,
     ) -> Optional[SteeringMessage]:
         """
-        在运行窗口内排队消息；窗口结束的瞬间会原子地回退到普通轮次。
+        在运行窗口内排队消息；窗口结束时返回 None，由入口创建普通轮次。
+
+        :param user_id: 当前认证用户标识
+        :param text: 补充消息正文
+        :param images: 图片引用列表
+        :param files: 文件元数据列表
+        :param original_message_id: 来源消息标识；没有关联时为 None
+        :param history_turn: 版本 2 轮次上下文；旧版调用为 None
+        :return: 成功排队的消息；队列已关闭、用户不匹配、运行结束或已满时为 None
         """
         async with self._lock:
             if self._closed or not self._running or str(user_id) != self.user_id:
@@ -137,6 +161,7 @@ class SteeringInbox:
                 images=images,
                 files=files,
                 original_message_id=original_message_id,
+                history_turn=history_turn,
             )
             self._pending.append(message)
             return message
