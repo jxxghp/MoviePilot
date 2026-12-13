@@ -743,6 +743,34 @@ class AgentSessionOwner:
         await _async_finish_processing_status(task.processing_status, task.user_id)
         task.processing_status = None
 
+    @staticmethod
+    async def _process_steering_message(
+        agent: Any,
+        message: SteeringMessage,
+        terminal_scope: Any,
+    ) -> str:
+        """
+        在同一运行窗口内顺序执行单条收尾阶段取出的补充消息。
+
+        :param agent: 当前会话绑定的 Agent 实例
+        :param message: 已触发 applied 状态的单条补充消息
+        :param terminal_scope: 本轮绑定的独立终端作用域，没有时为 None
+        :return: Agent 处理该补充消息后的结果文本
+        """
+        return cast(
+            str,
+            await agent.process(
+                message.text,
+                images=list(message.images) or None,
+                files=list(message.files) or None,
+                has_audio_input=any(
+                    str(file.get("mime_type") or "").startswith("audio/")
+                    for file in message.files
+                ),
+                terminal_scope=terminal_scope,
+            ),
+        )
+
     async def _process_message_internal(self, task: _MessageTask) -> str:
         """
         实际处理单条消息
@@ -865,24 +893,15 @@ class AgentSessionOwner:
         await inbox.begin_run(steering_status_callback)
         try:
             result = await agent.process(task.message, **process_kwargs)
-            # 模型最终回合返回后仍可能有一条已入 inbox 的消息；在同一 worker
-            # 内继续处理，避免 WebAgent 已经 ACK 的补充消息变成无展示的后台轮次。
-            while True:
-                pending = await inbox.consume()
-                if not pending:
-                    break
-                for message in pending:
-                    result = await agent.process(
-                        message.text,
-                        images=list(message.images) or None,
-                        files=list(message.files) or None,
-                        has_audio_input=any(
-                            str(file.get("mime_type") or "").startswith("audio/")
-                            for file in message.files
-                        ),
-                        terminal_scope=task.terminal_scope,
-                    )
-            # consume 与 finish_run 之间仍有一个极窄的入队窗口；已接受的消息
+            # 模型最终回合返回后仍可能有已入 inbox 的补充消息；按 FIFO 逐条取出
+            # 并先执行当前消息再通知下一条 applied，避免连续补充消息提前关闭前段气泡或覆盖回复目标。
+            while (message := await inbox.consume_one()) is not None:
+                result = await self._process_steering_message(
+                    agent,
+                    message,
+                    task.terminal_scope,
+                )
+            # consume_one 与 finish_run 之间仍有一个极窄的入队窗口；已接受的消息
             # 也在当前 worker 内执行，且先发布 applied 以完成前端展示收口。
             pending = await inbox.finish_run()
             if pending:
@@ -893,15 +912,10 @@ class AgentSessionOwner:
                             callback(message, "applied")
                         except Exception:
                             pass
-                    result = await agent.process(
-                        message.text,
-                        images=list(message.images) or None,
-                        files=list(message.files) or None,
-                        has_audio_input=any(
-                            str(file.get("mime_type") or "").startswith("audio/")
-                            for file in message.files
-                        ),
-                        terminal_scope=task.terminal_scope,
+                    result = await self._process_steering_message(
+                        agent,
+                        message,
+                        task.terminal_scope,
                     )
             return result
         except BaseException:
