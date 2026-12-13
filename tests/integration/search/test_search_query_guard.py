@@ -30,7 +30,7 @@ def search(monkeypatch):
     保留真实逐页识别与收集，仅替换站点请求、同名消歧及排序的外部边界。
     """
     owner = SearchChain()
-    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites: [{"id": 1}, {"id": 2}])
+    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites, *, media_type: [{"id": 1}, {"id": 2}])
     monkeypatch.setattr(owner, "search_plugin_torrents", lambda **_params: [])
     monkeypatch.setattr(owner, "get_search_page_size", lambda **_params: 100)
     monkeypatch.setattr(TorrentHelper, "match_torrent", staticmethod(

@@ -95,7 +95,7 @@ def test_subscription_stops_deep_paging_when_available_episode_is_cooling(subscr
     target = SubscriptionSearchTarget(current, build_subscribe_meta(current), scope.media,
                                       _missing(scope, current), "tmdb:1")
     search = SearchChain()
-    monkeypatch.setattr(search, "_sync_indexers", lambda _sites: [{"id": 1, "name": "A", "parser": "mTorrent"}])
+    monkeypatch.setattr(search, "_sync_indexers", lambda _sites, *, media_type: [{"id": 1, "name": "A", "parser": "mTorrent"}])
     monkeypatch.setattr(search, "search_plugin_torrents", lambda **_params: [])
     monkeypatch.setattr(scope.chain, "get_sub_sites", lambda _subscribe: [1])
     monkeypatch.setattr(subscribe_search, "DownloadChain", lambda: scope.download)
@@ -156,7 +156,7 @@ def test_cumulative_episode_subscription_reaches_download_submission(subscriptio
         subscribe, build_subscribe_meta(subscribe), scope.media, _missing(scope, subscribe), "tmdb:1",
     )
     search = SearchChain()
-    monkeypatch.setattr(search, "_sync_indexers", lambda _sites: [{"id": 1, "name": "A"}])
+    monkeypatch.setattr(search, "_sync_indexers", lambda _sites, *, media_type: [{"id": 1, "name": "A"}])
     monkeypatch.setattr(search, "get_search_page_size", lambda **_params: 100)
     monkeypatch.setattr(search, "search_plugin_torrents", lambda **_params: [])
     monkeypatch.setattr(scope.chain, "get_sub_sites", lambda _subscribe: [1])
@@ -214,7 +214,7 @@ def test_paged_search_keeps_new_missing_episodes_in_completion(subscription, mon
     target = SubscriptionSearchTarget(scope.initial, build_subscribe_meta(scope.initial), scope.media,
                                       _missing(scope, scope.initial), "tmdb:1")
     search = SearchChain()
-    monkeypatch.setattr(search, "_sync_indexers", lambda _sites: [{"id": 1, "name": "A"}])
+    monkeypatch.setattr(search, "_sync_indexers", lambda _sites, *, media_type: [{"id": 1, "name": "A"}])
     monkeypatch.setattr(search, "get_search_page_size", lambda **_params: 100)
     monkeypatch.setattr(search, "search_plugin_torrents", lambda **_params: [])
     monkeypatch.setattr(scope.chain, "get_sub_sites", lambda _subscribe: [1])
@@ -351,7 +351,7 @@ def test_full_best_version_search_does_not_fall_back_to_normal_rules(
     target = SubscriptionSearchTarget(current, build_subscribe_meta(current), scope.media,
                                       _missing(scope, current), "tmdb:1")
     search = SearchChain()
-    monkeypatch.setattr(search, "_sync_indexers", lambda _sites: [{"id": 1, "name": "A"}])
+    monkeypatch.setattr(search, "_sync_indexers", lambda _sites, *, media_type: [{"id": 1, "name": "A"}])
     monkeypatch.setattr(search, "get_search_page_size", lambda **_params: 100)
     monkeypatch.setattr(search, "search_plugin_torrents", lambda **_params: [])
     monkeypatch.setattr(scope.chain, "get_sub_sites", lambda _subscribe: [1])
@@ -517,7 +517,7 @@ def test_whole_season_downloads_late_complete_pack_before_early_parts(subscripti
     if explicit_missing:
         target.missing["tmdb:1"][1].episodes = [1, 2]
     search = SearchChain()
-    monkeypatch.setattr(search, "_sync_indexers", lambda _sites: [{"id": 1, "name": "A"}])
+    monkeypatch.setattr(search, "_sync_indexers", lambda _sites, *, media_type: [{"id": 1, "name": "A"}])
     monkeypatch.setattr(search, "get_search_page_size", lambda **_params: 100)
     monkeypatch.setattr(search, "search_plugin_torrents", lambda **_params: [])
     monkeypatch.setattr(scope.chain, "get_sub_sites", lambda _subscribe: [1])
@@ -570,7 +570,7 @@ def ticket_search(subscription, monkeypatch):
     target = SubscriptionSearchTarget(current, build_subscribe_meta(current), scope.media,
                                       _missing(scope, current), "tmdb:1")
     search = SearchChain()
-    monkeypatch.setattr(search, "_sync_indexers", lambda _sites: [{"id": 1, "name": "A"}, {"id": 2, "name": "B"}])
+    monkeypatch.setattr(search, "_sync_indexers", lambda _sites, *, media_type: [{"id": 1, "name": "A"}, {"id": 2, "name": "B"}])
     monkeypatch.setattr(search, "get_search_page_size", lambda **_params: 100)
     monkeypatch.setattr(search, "search_plugin_torrents", lambda **_params: [])
     monkeypatch.setattr(scope.chain, "get_sub_sites", lambda _subscribe: [1, 2])
@@ -958,7 +958,7 @@ def test_scan_end_preserves_newer_automatic_total_and_missing(subscription, monk
                                       _missing(scope, initial), "tmdb:1")
     scope.current["value"] = replace(initial, total_episode=3, note=[1, 2])
     search = SearchChain()
-    monkeypatch.setattr(search, "_sync_indexers", lambda _sites: [])
+    monkeypatch.setattr(search, "_sync_indexers", lambda _sites, *, media_type: [])
     monkeypatch.setattr(search, "search_plugin_torrents", lambda **_params: [])
     monkeypatch.setattr(scope.chain, "get_sub_sites", lambda _subscribe: [])
     _process_paged_subscription(scope.chain, initial, search, target, SystemConfigKey.SubscribeFilterRuleGroups, None)

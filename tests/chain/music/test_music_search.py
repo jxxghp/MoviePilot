@@ -12,9 +12,11 @@ import pytest
 from app.application.subscription.activity import SubscriptionActivityService
 from app.application.subscription.contract import SubscriptionSnapshot
 from app.chain.search import SearchChain
-from app.domain.context import MusicInfo, TorrentInfo
+from app.chain.search.execution import MediaSearchPlan
+from app.chain.search.scan import SearchSources
+from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
 from app.domain.meta.metamusic import MetaMusic
-from app.schemas.types import MediaSource, MediaType
+from app.schemas.types import MediaSource, MediaType, SystemConfigKey
 
 
 @pytest.mark.parametrize("mode", ["sync", "async", "stream"])
@@ -448,3 +450,46 @@ def test_search_by_id_routes_music_identity_to_recognize_and_process():
         area="title",
         no_exists=None,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("defaults", "sites", "expected"), [
+    ([2], None, [2]), ([2], [], [2]), ([2], [1, 3], [3]),
+    (None, None, [2, 3]), ([], None, [2, 3]), ([4], None, []),
+])
+async def test_music_site_scope_defaults_and_overrides(monkeypatch, defaults, sites, expected):
+    """
+    同步、流式和手动分页均按音乐能力选站，显式范围优先，失效 ID 不扩展为全站。
+    """
+    chain = SearchChain()
+    catalog = [
+        {"id": 1, "category": {"movie": [1]}, "subtitles": True},
+        {"id": 2, "media_type": "music"},
+        {"id": 3, "category": {"movie": [1], "music": [2]}},
+    ]
+    config = {SystemConfigKey.IndexerSites: [1], SystemConfigKey.MusicIndexerSites: defaults}
+    helper = SimpleNamespace(get_indexers=lambda: catalog, async_get_indexers=AsyncMock(return_value=catalog))
+    monkeypatch.setattr("app.chain.search.provider.SitesHelper", lambda: helper)
+    monkeypatch.setattr("app.chain.search.provider.get_configured_system_config", lambda: config)
+    monkeypatch.setattr(chain, "_prepare_params", lambda **_kwargs: (None, ["歌名"]))
+    media = MediaInfo(title="歌名", type=MediaType.MUSIC)
+    sources = SearchSources(chain, MediaSearchPlan(media, sites=sites))
+    assert list(sources.sites) == [str(item) for item in expected]
+    assert [item["id"] for item in await chain._async_indexers(sites, media_type=MediaType.MUSIC)] == expected
+    assert chain._sync_indexers(None, media_type=MediaType.TV) == catalog[:1]
+    assert await chain._async_indexers(None, subtitles=True) == catalog[:1]
+
+
+def test_deleted_sites_removed_from_both_search_scopes(monkeypatch):
+    """
+    删除站点同步清理两个独立范围，保留其他 ID，重置时清空两份配置。
+    """
+    keys = SystemConfigKey.IndexerSites, SystemConfigKey.MusicIndexerSites
+    saved = {keys[0]: [1, 2], keys[1]: [2, 3]}
+    config = SimpleNamespace(get=saved.get, set=saved.__setitem__)
+    monkeypatch.setattr("app.chain.search.site.get_configured_system_config", lambda: config)
+    chain = SearchChain()
+    chain.remove_site(SimpleNamespace(event_data={"site_id": 2}))
+    assert saved == {keys[0]: [1], keys[1]: [3]}
+    chain.remove_site(SimpleNamespace(event_data={"site_id": "*"}))
+    assert saved == {keys[0]: [], keys[1]: []}

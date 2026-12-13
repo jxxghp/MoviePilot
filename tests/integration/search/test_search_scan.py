@@ -39,7 +39,7 @@ def owner(monkeypatch):
     构造已隔离站点、插件和过滤依赖的搜索链。
     """
     chain = SearchChain()
-    monkeypatch.setattr(chain, "_sync_indexers", lambda _sites: [{"id": 1, "name": "test", "parser": "mTorrent"}])
+    monkeypatch.setattr(chain, "_sync_indexers", lambda _sites, *, media_type: [{"id": 1, "name": "test", "parser": "mTorrent"}])
     monkeypatch.setattr(chain, "search_plugin_torrents", lambda **_params: [])
     monkeypatch.setattr(chain, "get_search_page_size", lambda **_params: 100)
     monkeypatch.setattr(TorrentHelper, "match_torrent", staticmethod(lambda **_params: True))
@@ -280,7 +280,7 @@ def test_single_page_waits_for_other_sites_before_choosing(owner, monkeypatch):
     """
     单页策略等各站点首页返回后再选择下载候选。
     """
-    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites: [{"id": 1}, {"id": 2}])
+    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites, *, media_type: [{"id": 1}, {"id": 2}])
     calls = []
     def request(**params):
         calls.append((params["site"]["id"], params["page"]))
@@ -373,7 +373,7 @@ def test_whole_season_waits_for_late_pack_across_sites_and_checkpoint(owner, mon
     from app.application.site.observation import SiteSearchObservation
     from app.chain.search.scan import ScanPage
 
-    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites: [
+    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites, *, media_type: [
         {"id": 1, "name": "A"}, {"id": 2, "name": "B"}])
     season_plan = plan([])
     season_plan.no_exists["tmdb:1"][1].total_episode = 3
@@ -593,7 +593,7 @@ def test_cross_site_barrier_keeps_late_opportunistic_candidate(owner, monkeypatc
     """
     各站第一页到齐后先提交已找到的集，不等其他站翻完。
     """
-    monkeypatch.setattr(owner, "_sync_indexers", lambda _ids: [{"id": 1}, {"id": 2}])
+    monkeypatch.setattr(owner, "_sync_indexers", lambda _ids, *, media_type: [{"id": 1}, {"id": 2}])
     data = {1: {0: [torrent(1)], 1: [torrent(4)], 2: [torrent(1, 7), torrent(4, 2)]},
             2: {0: [torrent(9)], 1: [torrent(1, 3), torrent(4, 3)], 2: [torrent(9, 2)]}}
     calls = []
@@ -751,7 +751,7 @@ def test_site_rate_limit_window_defers_retry_until_window_refresh(owner, monkeyp
     """
     分页搜索按实际限流原因等待，短间隔不扩大为计数窗口，也不提前结束来源。
     """
-    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites: [
+    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites, *, media_type: [
         {"id": 1, "name": "test", "parser": "mTorrent",
          "limit_interval": 3600, "limit_count": 25, "limit_seconds": 20}
     ])
@@ -816,7 +816,7 @@ def test_scan_persists_local_rate_limit_window_on_site_budget(owner, monkeypatch
             captured.update(kwargs)
             return True
 
-    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites: [
+    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites, *, media_type: [
         {"id": 1, "name": "test", "parser": "mTorrent",
          "limit_interval": 3600, "limit_count": 25, "limit_seconds": 20}
     ])
@@ -845,7 +845,7 @@ def test_defer_ignores_expired_retries_and_terminal_sources(owner, monkeypatch):
     """
     from app.application.subscription.sitebudget import SubscriptionSearchDeferred
 
-    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites: [
+    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites, *, media_type: [
         {"id": site_id, "name": f"test-{site_id}", "parser": "mTorrent"} for site_id in (1, 2, 3)
     ])
     scan = SearchScan(owner=owner, plan=plan([1]))
@@ -1345,7 +1345,7 @@ def test_deep_page_submission_skips_other_sites_only_when_no_released_gap_remain
     """
     深页补完已收录缺集后立即停止翻页；下载失败时继续搜索其他来源的候选。
     """
-    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites: [{"id": 1}, {"id": 2}])
+    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites, *, media_type: [{"id": 1}, {"id": 2}])
     site_pages = {(1, 0): [torrent(30)], (2, 0): [torrent(31)],
                   (1, 1): [torrent(15)], (2, 1): [torrent(15, 2)]}
     calls = []
@@ -1698,7 +1698,7 @@ def test_long_wait_site_is_skipped_and_cached_candidates_submit(owner, monkeypat
     要等很久的站点本轮直接跳过，不拖住其他站点已找到的资源；跳过只在本轮有效。
     """
     monkeypatch.setattr(owner, "_sync_indexers",
-                        lambda _sites: [{"id": 1, "name": "test", "parser": "mTorrent"},
+                        lambda _sites, *, media_type: [{"id": 1, "name": "test", "parser": "mTorrent"},
                                         {"id": 2, "name": "dead", "parser": "mTorrent"}])
     site_pages = {(1, 0): [torrent(1)], (1, 1): []}
 
@@ -1849,7 +1849,7 @@ def test_whole_season_submits_first_page_pack_without_paging_deeper(owner, monke
     """
     首次订阅缺整季时，各站第一页已凑齐全部缺集就立即提交，不再翻完所有页。
     """
-    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites: [{"id": 1, "name": "A"}, {"id": 2, "name": "B"}])
+    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites, *, media_type: [{"id": 1, "name": "A"}, {"id": 2, "name": "B"}])
     season_plan = plan([])
     season_plan.no_exists["tmdb:1"][1].total_episode = 3
     pack = TorrentInfo(site=2, description="complete", title="Show 2026 S01 Complete 1080p",
@@ -1919,7 +1919,7 @@ def test_pack_first_keeps_looking_for_pack_when_first_page_only_has_singles(owne
     """
     首次下载优先整包时，第一页凑齐全套散集也继续找，另一个站深页的整季包仍参与选择。
     """
-    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites: [{"id": 1, "name": "A"}, {"id": 2, "name": "B"}])
+    monkeypatch.setattr(owner, "_sync_indexers", lambda _sites, *, media_type: [{"id": 1, "name": "A"}, {"id": 2, "name": "B"}])
     season_plan = plan([])
     season_plan.no_exists["tmdb:1"][1].total_episode = 3
     pack = TorrentInfo(site=2, description="complete", title="Show 2026 S01 Complete 1080p",

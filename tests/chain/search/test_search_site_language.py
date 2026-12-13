@@ -72,7 +72,7 @@ def _assert_english_site_is_searched_before_chinese_match_stops_search(
     monkeypatch.setattr(provider_module, "AsyncProgressHelper", lambda *_args: SimpleNamespace(
         start=AsyncMock(), update=AsyncMock(), end=AsyncMock(),
     ))
-    chain._sync_indexers = lambda _sites: sites
+    chain._sync_indexers = lambda _sites, *, media_type: sites
     chain._async_indexers = AsyncMock(return_value=sites)
     chain._prepare_params = lambda **_kwargs: (None, ["星际穿越", "Interstellar"])
     chain._build_search_pages = lambda _page: [0, 1, 2]

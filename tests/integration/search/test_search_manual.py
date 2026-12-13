@@ -45,7 +45,7 @@ def manual_owner(monkeypatch, page_clock):
     """
     owner = SearchChain()
     sites = [{"id": 1, "name": "A"}, {"id": 2, "name": "B"}]
-    monkeypatch.setattr(owner, "_sync_indexers", lambda ids: [site for site in sites if not ids or site["id"] in ids])
+    monkeypatch.setattr(owner, "_sync_indexers", lambda ids, *, media_type: [site for site in sites if not ids or site["id"] in ids])
     monkeypatch.setattr(owner, "search_plugin_torrents", lambda **_params: [])
     monkeypatch.setattr(owner, "get_search_page_size", lambda **_params: 100)
     saved = []
@@ -263,7 +263,7 @@ async def test_title_search_keeps_unrestricted_mteam_categories_and_explicit_typ
                 "total": count * 2}})
 
     monkeypatch.setattr(mtorrent_module, "RequestUtils", FakeRequest)
-    monkeypatch.setattr(owner, "_sync_indexers", lambda _ids: [{"id": 1, "name": "M-Team"}])
+    monkeypatch.setattr(owner, "_sync_indexers", lambda _ids, *, media_type: [{"id": 1, "name": "M-Team"}])
     def request(**params):
         assert params["mtype"] == expected
         error, torrents = spider.search(keyword=params["keyword"], mtype=params["mtype"], page=params["page"])
@@ -655,7 +655,7 @@ async def test_recovery_requests_both_pages_through_existing_site_interval(manua
     monkeypatch.setattr(IndexerModule, "_IndexerModule__spider_search", staticmethod(spider_request))
     monkeypatch.setattr(owner, "search_site_torrents", module.search_torrents)
     monkeypatch.setattr(site_throttle, "_site_requests", rate.RequestRateLimiter())
-    monkeypatch.setattr(owner, "_sync_indexers", lambda _ids: [{"id": 1, "name": "A", "limit_seconds": 10}])
+    monkeypatch.setattr(owner, "_sync_indexers", lambda _ids, *, media_type: [{"id": 1, "name": "A", "limit_seconds": 10}])
     waits = []
     def sleep(delay):
         """

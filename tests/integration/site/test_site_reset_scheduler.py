@@ -61,6 +61,7 @@ async def test_reset_submits_cookiecloud_after_site_transaction(monkeypatch):
     system_config.async_set.assert_any_await(
         site_endpoint.SystemConfigKey.IndexerSites, []
     )
+    system_config.async_set.assert_any_await(site_endpoint.SystemConfigKey.MusicIndexerSites, [])
     system_config.async_set.assert_any_await(site_endpoint.SystemConfigKey.RssSites, [])
     assert task_registry.calls == [
         (

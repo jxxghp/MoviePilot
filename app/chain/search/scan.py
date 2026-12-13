@@ -147,7 +147,8 @@ class SearchSources:
         self.activity = current_activity_run()
         self.owner = cast(_SearchOwnerBase, owner)
         self.media = cast(MediaInfo, plan.mediainfo)
-        self.sites = {str(site["id"]): site for site in self.owner._sync_indexers(plan.sites)}
+        indexers = self.owner._sync_indexers(plan.sites, media_type=self.media.type)
+        self.sites = {str(site["id"]): site for site in indexers}
         if self.activity:
             self.activity.plan_sites(int(site_id) for site_id in self.sites)
         self.season_episodes, self.keywords = self.owner._prepare_params(

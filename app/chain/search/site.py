@@ -27,10 +27,11 @@ class SearchSiteOwner(_SearchOwnerBase):
         site_id = event_data.get("site_id")
         if not site_id:
             return
-        if site_id == "*":
-            get_configured_system_config().set(SystemConfigKey.IndexerSites, [])
-            return
-        selected_sites = get_configured_system_config().get(SystemConfigKey.IndexerSites) or []
-        if site_id in selected_sites:
-            selected_sites.remove(site_id)
-            get_configured_system_config().set(SystemConfigKey.IndexerSites, selected_sites)
+        config = get_configured_system_config()
+        for key in (SystemConfigKey.IndexerSites, SystemConfigKey.MusicIndexerSites):
+            if site_id == "*":
+                config.set(key, [])
+                continue
+            selected_sites = config.get(key) or []
+            if site_id in selected_sites:
+                config.set(key, [item for item in selected_sites if item != site_id])

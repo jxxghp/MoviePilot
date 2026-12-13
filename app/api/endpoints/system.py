@@ -118,6 +118,7 @@ _PUBLIC_SYSTEM_CONFIG_KEYS = {
         SystemConfigKey.Directories,
         SystemConfigKey.Storages,
         SystemConfigKey.IndexerSites,
+        SystemConfigKey.MusicIndexerSites,
         SystemConfigKey.EpisodeFormatRuleTable,
         SystemConfigKey.DefaultMovieSubscribeConfig,
         SystemConfigKey.DefaultTvSubscribeConfig,

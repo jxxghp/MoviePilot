@@ -10,6 +10,7 @@ import pytest
 from fastapi import HTTPException
 
 from app.api.endpoints import site as site_endpoint
+from app.domain.site import indexer_supports_media_type
 from app.schemas.types import MediaType
 
 
@@ -29,7 +30,7 @@ def test_indexer_supports_requested_media_type(indexer, media_type, expected):
     """
     站点媒体声明和分类配置应生成正确的媒体类型兼容结果。
     """
-    assert site_endpoint._indexer_supports_media_type(indexer, media_type) is expected
+    assert indexer_supports_media_type(indexer, media_type) is expected
 
 
 @pytest.mark.parametrize(
