@@ -16,6 +16,8 @@ from app.application.mediaserver import MediaServerItemRef
 from app.domain.context import MediaInfo as CoreMediaInfo
 from app.domain.context import MusicArtistInfo as CoreMusicArtistInfo
 from app.domain.context import MusicInfo as CoreMusicInfo
+from app.modules.imdb import ImdbModule
+from app.modules.imdb.api import ImdbEpisode, ImdbTitle
 from app.schemas.types import MediaSource, MediaType
 
 
@@ -213,22 +215,15 @@ async def test_douban_media_response_filters_unknown_season_years() -> None:
     assert response.json()["data"][0]["season_years"] == {"2": "2025"}
 
 
-@pytest.mark.asyncio
-async def test_media_detail_response_accepts_music_numeric_year(monkeypatch) -> None:
+async def _get_media_detail(
+    monkeypatch: pytest.MonkeyPatch, media: CoreMediaInfo | CoreMusicInfo
+) -> dict:
     """
-    通用详情接口应按音乐模型序列化 MusicBrainz 的整数年份。
+    用指定的识别结果走真实详情路由，校验响应模型并读取业务数据。
     """
-    media_id = "b79e2ffd-7e44-4dbf-91f9-167c05d1fc91"
-    music = CoreMusicInfo(
-        media_source=MediaSource.MusicBrainz,
-        media_id=media_id,
-        title="示例单曲",
-        artists=["示例歌手"],
-        album="示例专辑",
-        year=2004,
-    )
+    assert media.media_source and media.media_id and media.type
     media_chain = Mock()
-    media_chain.async_recognize_media = AsyncMock(return_value=music)
+    media_chain.async_recognize_media = AsyncMock(return_value=media)
     media_chain.async_obtain_images = AsyncMock(return_value=None)
     monkeypatch.setattr(media_endpoint, "MediaChain", Mock(return_value=media_chain))
 
@@ -240,12 +235,70 @@ async def test_media_detail_response_accepts_music_numeric_year(monkeypatch) -> 
         base_url="http://testserver",
     ) as client:
         response = await client.get(
-            f"/api/v1/media/{media_id}",
-            params={"media_source": "musicbrainz", "type_name": "音乐"},
+            f"/api/v1/media/{media.media_id}",
+            params={"media_source": media.media_source.value, "type_name": media.type.value},
         )
 
     assert response.status_code == 200
-    result = response.json()["data"]
+    return response.json()["data"]
+
+
+@pytest.mark.asyncio
+async def test_media_detail_preserves_imdb_episode_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    IMDb 电视剧详情应保留整季各集的独立标识及集号。
+    """
+    # 以首集标识为起点生成 49 集测试数据，覆盖整季响应校验。
+    episodes = [
+        ImdbEpisode(id=f"tt{4009155 + number}", season="1", episodeNumber=number)
+        for number in range(1, 50)
+    ]
+    media = ImdbModule._to_media_info(
+        ImdbTitle(id="tt0143007", type="tvSeries", primaryTitle="勇者王我王凱牙"),
+        episodes=episodes,
+    )
+
+    result = await _get_media_detail(monkeypatch, media)
+
+    assert result["media_id"] == "tt0143007"
+    assert [(item["id"], item["episode_number"]) for item in result["season_info"][0]["episodes"]] == [
+        (episode.id, episode.episode_number) for episode in episodes
+    ]
+
+
+@pytest.mark.asyncio
+async def test_media_detail_keeps_tmdb_episode_ids_numeric(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    TMDB 单集标识仍输出整数，缺失标识时保留空值。
+    """
+    media = CoreMediaInfo(
+        media_source=MediaSource.TMDB,
+        media_id="42",
+        type=MediaType.TV,
+        season_info=[{"season_number": 1, "episodes": [{"id": 123}, {"id": None}]}],
+        next_episode_to_air={"id": "456"},
+    )
+
+    result = await _get_media_detail(monkeypatch, media)
+
+    assert [item["id"] for item in result["season_info"][0]["episodes"]] == [123, None]
+    assert result["next_episode_to_air"]["id"] == 456
+
+
+@pytest.mark.asyncio
+async def test_media_detail_response_accepts_music_numeric_year(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    通用详情接口应按音乐模型序列化 MusicBrainz 的整数年份。
+    """
+    music = CoreMusicInfo(
+        media_source=MediaSource.MusicBrainz,
+        media_id="b79e2ffd-7e44-4dbf-91f9-167c05d1fc91",
+        title="示例单曲",
+        artists=["示例歌手"],
+        album="示例专辑",
+        year=2004,
+    )
+    result = await _get_media_detail(monkeypatch, music)
     assert result["type"] == MediaType.MUSIC.value
     assert result["music_type"] == "recording"
     assert result["artists"] == ["示例歌手"]

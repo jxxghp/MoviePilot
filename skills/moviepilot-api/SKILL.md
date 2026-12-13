@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 85
+version: 86
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -308,6 +308,10 @@ are separate operation contracts, not interchangeable parameter templates.
 `media.detail` requires both the source-native ID and its source/type. Recent
 subscription executions use `limit`, not `page` or `count`. `site.rss` lists
 RSS-enabled sites; it does not accept a `site_id` filter.
+
+For TV series, `media.detail` returns IMDb episode IDs as `tt` strings and TMDB
+episode IDs as integers in `data.season_info[].episodes[].id`. A missing ID is
+`null`. Use `episode_number` for the episode's position within its season.
 
 `media.detail` and `transfer.file` accept `movie`, `tv`, or `music` in
 `type_name`; `subscription.add` accepts the same values in `type`. The

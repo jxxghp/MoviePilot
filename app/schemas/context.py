@@ -217,10 +217,12 @@ class MediaReleaseDate(BaseModel):
 
 class MediaEpisode(BaseModel):
     """
-    电视剧即将播出的单集摘要。
+    电视剧季详情和下一集预告共用的单集摘要。
     """
 
-    id: Optional[int] = Field(default=None, description="记录标识")
+    id: Optional[int | Annotated[str, Field(pattern=r"^tt[0-9]+$")]] = Field(
+        default=None, description="单集标识，TMDB 为整数，IMDb 为 tt 开头的原生 ID"
+    )
     air_date: Optional[str] = Field(default=None, description="首次播出日期")
     episode_number: Optional[int] = Field(default=None, description="集号")
     episode_type: Optional[str] = Field(default=None, description="单集类型")
