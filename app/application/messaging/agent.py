@@ -1294,6 +1294,30 @@ def _build_replayed_choice_data(
     }
 
 
+def _build_web_choice_receipt(
+    snapshot: AgentHistorySnapshot, message_id: str, selection: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    复查时沿用首次选择的展示时间，其余字段仍由事务逐项校验，避免同名冲突被覆盖。
+
+    :param snapshot: 当前轮次准入时取得的同一会话快照
+    :param message_id: 首次选择的稳定展示标识
+    :param selection: 经交互管理器确认的首次选项
+    :return: 待原子提交的选择回显
+    """
+    receipt = build_web_agent_display_message(role="user")
+    receipt["id"] = message_id
+    receipt["choice_selection"] = selection
+    for message in json.loads(snapshot.messages_json):
+        if message["id"] == message_id:
+            receipt["createdAt"] = message["createdAt"]
+            # 完整详情回存会把缺省的补充输入标识写成 null，非空值仍交给事务拒绝。
+            if "steering_message_id" in message:
+                receipt["steering_message_id"] = None
+            break
+    return receipt
+
+
 async def resolve_and_save_web_agent_choice_v2(
     *,
     callback_data: str,
@@ -1366,9 +1390,7 @@ async def resolve_and_save_web_agent_choice_v2(
         return None
     result["original_message_id"] = original_message_id
     result["original_chat_id"] = original_chat_id
-    receipt = build_web_agent_display_message(role="user")
-    receipt["id"] = selection_message_id
-    receipt["choice_selection"] = result["choice_selection"]
+    receipt = _build_web_choice_receipt(admission.snapshot, selection_message_id, result["choice_selection"])
     try:
         committed = await persistence.async_commit_history_turn(
             version=admission.snapshot.version,

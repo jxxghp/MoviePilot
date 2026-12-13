@@ -1241,6 +1241,56 @@ async def test_http_v2_callback_modern_and_traditional_and_secret_control(histor
     )
     assert mismatch.status_code == 409
 
+    # 显式复查使用新轮次。固定后续时钟以稳定复现重新构造回显导致的时间戳冲突。
+    history_url = f"{API_PREFIX}/sessions/{session_id}"
+    before = await history_http.client.get(history_url, headers={HISTORY_HEADER: "2"})
+    (original,) = before.json()["data"]["messages"]
+    build_message = web_agent_app.build_web_agent_display_message
+
+    def later_message(*args, **kwargs):
+        """
+        让后续构造的每条展示消息比首次回执晚一秒，不依赖实际调度时间。
+        """
+        return {**build_message(*args, **kwargs), "createdAt": original["createdAt"] + 1000}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(web_agent_app, "build_web_agent_display_message", later_message)
+        for turn, claimed in ((806, False), (807, True)):
+            if claimed:
+                assert agent_interaction_manager.claim_web_choice(pending.request_id, "1", session_id)
+            recheck = await history_http.client.post(
+                f"{API_PREFIX}/callback", headers={HISTORY_HEADER: "2"},
+                json={"session_id": session_id, "callback_data": callback_data,
+                      "client_turn_id": _uuid(turn), "expected_display_epoch": epoch},
+            )
+            assert recheck.status_code == 200, recheck.text
+            checked = recheck.json()["data"]
+            assert checked["already_selected"] is claimed
+            assert checked["selection_message_id"] == original["id"]
+            (receipt,) = checked["history_meta"]["turn_receipts"]
+            assert receipt["client_turn_id"] == _uuid(turn)
+            assert receipt["display_state"] == "committed"
+            assert receipt["message_ids"] == [original["id"]]
+
+            if not claimed:
+                saved = await history_http.client.put(
+                    f"{history_url}/display", headers={HISTORY_HEADER: "2"},
+                    json={"expected_display_epoch": epoch, "messages": [original],
+                          "expected_display_revision": checked["history_meta"]["display_revision"]},
+                )
+                assert saved.status_code == 200, saved.text
+
+        # 同一 ID 对应不同选择内容时仍须拒绝，不能借复查覆盖已有回显。
+        patch.setattr(pending, "title", "不同的方案")
+        conflict = await history_http.client.post(
+            f"{API_PREFIX}/callback", headers={HISTORY_HEADER: "2"},
+            json={"session_id": session_id, "callback_data": callback_data,
+                  "client_turn_id": _uuid(805), "expected_display_epoch": epoch},
+        )
+        assert conflict.status_code == 409, conflict.text
+    after = await history_http.client.get(history_url, headers={HISTORY_HEADER: "2"})
+    assert after.json()["data"]["messages"] == [original]
+
     # 传统回调只转换 payload，不伪造 turn_receipts。
     monkeypatch.setattr(web_agent_app, "ensure_web_agent_command_allowed", lambda _user: None)
     trad = await history_http.client.post(
