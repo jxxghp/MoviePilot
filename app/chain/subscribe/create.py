@@ -266,7 +266,9 @@ class SubscribeCreateOwner(_SubscribeOwnerBase):
                 f"{context.mediainfo.title_year if context.mediainfo else context.title}"
             )
             return
-        source_year = (context.mediainfo.year if context.mediainfo else None) or context.year
+        source_year = (getattr(context.mediainfo, "year", None) if context.mediainfo else None) or getattr(
+            context, "year", None
+        )
         accepted, target_season = resolve_converted_tmdb_target(
             source_year=source_year,
             requested_season=context.season,
@@ -439,7 +441,7 @@ class SubscribeCreateOwner(_SubscribeOwnerBase):
             context.season = None
             return None
         if context.season is None:
-            context.season = infer_tv_season_by_year(mediainfo, context.year) or 1
+            context.season = infer_tv_season_by_year(mediainfo, getattr(context, "year", None)) or 1
         if not context.options.get("total_episode"):
             if not mediainfo.seasons or context.episode_group:
                 mediainfo = MediaChain().recognize_media(
@@ -487,7 +489,7 @@ class SubscribeCreateOwner(_SubscribeOwnerBase):
             context.season = None
             return None
         if context.season is None:
-            context.season = infer_tv_season_by_year(mediainfo, context.year) or 1
+            context.season = infer_tv_season_by_year(mediainfo, getattr(context, "year", None)) or 1
         if not context.options.get("total_episode"):
             if not mediainfo.seasons or context.episode_group:
                 mediainfo = await MediaChain().async_recognize_media(
