@@ -1307,7 +1307,7 @@ async def _handle_web_agent_stream_v2(
     if snapshot.receipts:
         existing = snapshot.receipts[0]
         if existing.request_digest != request_digest:
-            raise HTTPException(status_code=409, detail="同一 client_turn_id 不能复用不同的请求内容")
+            raise HTTPException(status_code=409, detail="输入身份已绑定另一组执行参数")
         turn_event = _build_turn_event_payload(
             AgentHistoryAdmission(snapshot=snapshot, receipt=existing, admitted=False)
         )
