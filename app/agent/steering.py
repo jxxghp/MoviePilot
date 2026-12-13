@@ -97,6 +97,7 @@ class SteeringInbox:
         self._pending: Deque[SteeringMessage] = deque()
         self._lock = asyncio.Lock()
         self._running = False
+        self._draining = False
         self._closed = False
         self._status_callback: Optional[SteeringStatusCallback] = None
 
@@ -115,6 +116,7 @@ class SteeringInbox:
             if self._closed:
                 return
             self._running = True
+            self._draining = False
             self._status_callback = status_callback
 
     async def finish_run(self) -> tuple[SteeringMessage, ...]:
@@ -191,7 +193,7 @@ class SteeringInbox:
         在下一次模型调用前一次性取出消息，并通知原 SSE 已应用。
         """
         async with self._lock:
-            if not self._pending:
+            if self._draining or not self._pending:
                 return ()
             messages = tuple(self._pending)
             self._pending.clear()
@@ -211,6 +213,8 @@ class SteeringInbox:
         async with self._lock:
             if not self._pending:
                 return None
+            # 补充轮次也会运行模型中间件。进入收尾后由会话逐条执行，避免再次批量注入。
+            self._draining = True
             message = self._pending.popleft()
             callback = self._status_callback
         self._notify_applied(callback, (message,))
@@ -220,7 +224,7 @@ class SteeringInbox:
         """
         为同步 Agent 调用提供无等待消费；并发持锁时安全地等待下一轮。
         """
-        if self._lock.locked() or not self._pending:
+        if self._draining or self._lock.locked() or not self._pending:
             return ()
         messages = tuple(self._pending)
         self._pending.clear()

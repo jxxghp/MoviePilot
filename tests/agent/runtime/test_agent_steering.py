@@ -373,6 +373,9 @@ async def test_steering_inbox_consume_one_drains_fifo_and_notifies_per_message()
     consumed_first = await inbox.consume_one()
     assert consumed_first == first
     assert events == [("第一条", "applied")]
+    # 第一条补充消息重新进入模型时，后续消息仍属于收尾队列。
+    assert inbox.consume_nowait() == ()
+    assert await inbox.consume() == ()
     assert inbox.pending_count == 1
 
     consumed_second = await inbox.consume_one()
@@ -380,6 +383,13 @@ async def test_steering_inbox_consume_one_drains_fifo_and_notifies_per_message()
     assert events == [("第一条", "applied"), ("第二条", "applied")]
     assert inbox.pending_count == 0
     assert await inbox.consume_one() is None
+    assert await inbox.finish_run() == ()
+
+    await inbox.begin_run(flaky_callback)
+    next_message = await inbox.enqueue(user_id="user", text="下一轮")
+    assert await inbox.consume() == (next_message,)
+    assert events[-1] == ("下一轮", "applied")
+    assert await inbox.finish_run() == ()
 
 
 @pytest.mark.asyncio
@@ -438,6 +448,17 @@ async def test_post_run_steering_drain_preserves_webagent_bubbles_and_channel_re
                 started.set()
                 await release.wait()
                 return "主回复"
+            # 真实 Agent 会把同一 inbox 绑定给补充轮次的模型中间件。
+            graph = create_agent(
+                model=GenericFakeChatModel(messages=iter([AIMessage(content="完成")])),
+                tools=[],
+                middleware=[SteeringMiddleware()],
+            )
+            token = bind_steering_inbox(self.steering_inbox)
+            try:
+                await graph.ainvoke({"messages": [HumanMessage(content=message)]})
+            finally:
+                reset_steering_inbox(token)
             reply = f"回复:{message}"
             self.output_callback(reply)
             return reply
