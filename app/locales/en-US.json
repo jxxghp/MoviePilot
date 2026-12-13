@@ -182,6 +182,7 @@
     "会话实例已变化，请重新读取": "The conversation instance has changed; read it again",
     "展示版本已变化，请重新读取": "The display version has changed; read it again",
     "保存此会话需要实例及展示版本前置条件": "Saving this conversation requires instance and display version preconditions",
+    "输入身份已绑定另一组执行参数": "This input identity is already bound to different request parameters",
     "版本 2 的业务发送尚未接入": "Version 2 business submission is not implemented yet",
     "音乐功能已关闭": "Music is disabled",
     "整理任务已清理": "The organization task has been cleared",
