@@ -964,7 +964,8 @@ class ImageHelper(metaclass=Singleton):
         """
         同步获取图片及其内容识别 MIME 类型。
 
-        网络响应在写入缓存前完整验证一次；缓存命中仅重新识别格式头。
+        网络响应在写入缓存前完整验证一次；仅在 ``use_cache`` 为 True 时读写磁盘缓存，
+        缓存命中仅重新识别格式头。
         """
         request = ImageHelper._fetch_request(url, proxy, use_cache, cookies)
         if request is None:
@@ -995,7 +996,8 @@ class ImageHelper(metaclass=Singleton):
             ))
         if result is None:
             return None
-        self.file_cache.set(request.cache_path, result[0], region="images")
+        if request.use_cache:
+            self.file_cache.set(request.cache_path, result[0], region="images")
         return result
 
     async def async_fetch_image(
@@ -1026,7 +1028,8 @@ class ImageHelper(metaclass=Singleton):
         """
         异步获取图片及其内容识别 MIME 类型。
 
-        网络响应在写入缓存前完整验证一次；缓存命中仅重新识别格式头。
+        网络响应在写入缓存前完整验证一次；仅在 ``use_cache`` 为 True 时读写磁盘缓存，
+        缓存命中仅重新识别格式头。
         """
         request = ImageHelper._fetch_request(url, proxy, use_cache, cookies)
         if request is None:
@@ -1057,7 +1060,8 @@ class ImageHelper(metaclass=Singleton):
             ))
         if result is None:
             return None
-        await self.async_file_cache.set(
-            request.cache_path, result[0], region="images"
-        )
+        if request.use_cache:
+            await self.async_file_cache.set(
+                request.cache_path, result[0], region="images"
+            )
         return result
