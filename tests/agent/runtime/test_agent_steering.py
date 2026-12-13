@@ -347,3 +347,362 @@ async def test_channel_steering_falls_back_to_queue_when_full_or_finished(runnin
     await owner.process_message(**context, message="不能丢失")
     assert inbox.pending_count == (STEERING_QUEUE_MAX_SIZE if running else 0)
     assert owner._session_queues["session"].get_nowait().message == "不能丢失"
+
+
+@pytest.mark.asyncio
+async def test_steering_inbox_consume_one_drains_fifo_and_notifies_per_message() -> None:
+    """
+    consume_one 应按 FIFO 每次只取出一条消息并仅触发该条的 applied 回调，且回调异常不阻断消费。
+    """
+    events: list[tuple[str, str]] = []
+
+    def flaky_callback(message, status: str) -> None:
+        """
+        记录状态通知并在首条消息时抛出异常以验证容错。
+        """
+        events.append((message.text, status))
+        if message.text == "第一条":
+            raise RuntimeError("display callback error")
+
+    inbox = SteeringInbox("session", "user")
+    await inbox.begin_run(flaky_callback)
+    first = await inbox.enqueue(user_id="user", text="第一条")
+    second = await inbox.enqueue(user_id="user", text="第二条")
+    assert first is not None and second is not None
+
+    consumed_first = await inbox.consume_one()
+    assert consumed_first == first
+    assert events == [("第一条", "applied")]
+    assert inbox.pending_count == 1
+
+    consumed_second = await inbox.consume_one()
+    assert consumed_second == second
+    assert events == [("第一条", "applied"), ("第二条", "applied")]
+    assert inbox.pending_count == 0
+    assert await inbox.consume_one() is None
+
+
+@pytest.mark.asyncio
+async def test_post_run_steering_drain_preserves_webagent_bubbles_and_channel_reply_targets(monkeypatch) -> None:
+    """
+    主运行结束后顺序收尾多条补充消息时，应逐条通知 applied 再执行，避免空助手段和渠道回复目标被覆盖。
+    """
+    from app.application.messaging.agent import (
+        apply_web_agent_display_event,
+        build_web_agent_display_message,
+        build_web_agent_input_attachments,
+        split_web_agent_output,
+    )
+    from app.application.messaging.webagent.stream import (
+        _build_web_agent_output_callback,
+        _build_web_agent_steering_callback,
+    )
+
+    monkeypatch.setattr("app.agent.session._async_start_processing_status", AsyncMock(return_value=None))
+    monkeypatch.setattr("app.agent.session._async_finish_processing_status", AsyncMock())
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    timeline: list[str] = []
+
+    class SequentialWebAgent:
+        """
+        模拟主运行未在图内消费补充消息、交由收尾路径顺序执行的 WebAgent。
+        """
+
+        def __init__(self, **kwargs):
+            """
+            保存宿主注入的输出回调和会话状态。
+            """
+            self.__dict__.update(kwargs)
+
+        def set_output_callback(self, callback):
+            """
+            更新文本输出回调。
+            """
+            self.output_callback = callback
+
+        def set_protected_output_callback(self, callback):
+            """
+            兼容敏感输出回调注入。
+            """
+            self.protected_output_callback = callback
+
+        async def process(self, message, **_kwargs):
+            """
+            首轮等待两条补充消息进入 inbox，随后每轮把各自输出写入当前助手气泡。
+            """
+            timeline.append(f"process:{message}")
+            if message == "主问题":
+                self.output_callback("主回复")
+                started.set()
+                await release.wait()
+                return "主回复"
+            reply = f"回复:{message}"
+            self.output_callback(reply)
+            return reply
+
+    owner = AgentSessionOwner()
+    owner._accepting_tasks = True
+    published_events: list[dict] = []
+
+    class _Publisher:
+        """
+        收集发布给前端的展示事件。
+        """
+
+        @staticmethod
+        def publish(event: dict) -> None:
+            """
+            记录发布的事件并追踪 applied 时间线。
+            """
+            published_events.append(event)
+            if event.get("type") == "steering" and event.get("status") == "applied":
+                timeline.append(f"applied:{event['content']}")
+
+    user_msg = build_web_agent_display_message(role="user", content="主问题")
+    assistant_msg = build_web_agent_display_message(role="assistant", status="streaming")
+    display_messages = [user_msg, assistant_msg]
+    assistant_ref = {"message": assistant_msg}
+    turn_groups = [("turn-main", "digest-main", list(display_messages))]
+    output_callback = _build_web_agent_output_callback(
+        assistant_message_ref=assistant_ref,
+        event_publisher=_Publisher,
+        split_output=split_web_agent_output,
+        apply_display_event=apply_web_agent_display_event,
+    )
+    steering_callback = _build_web_agent_steering_callback(
+        display_messages=display_messages,
+        assistant_message_ref=assistant_ref,
+        event_publisher=_Publisher,
+        build_display_message=build_web_agent_display_message,
+        build_input_attachments=build_web_agent_input_attachments,
+        turn_groups=turn_groups,
+    )
+
+    try:
+        main_task = asyncio.create_task(
+            owner.process_message(
+                session_id="web-seq",
+                user_id="1",
+                message="主问题",
+                channel=NotificationChannel.WebAgent.value,
+                source="web-agent",
+                output_callback=output_callback,
+                steering_status_callback=steering_callback,
+                wait_for_completion=True,
+                agent_factory=SequentialWebAgent,
+            )
+        )
+        await asyncio.wait_for(started.wait(), 2)
+        steer_one = await owner.submit_steering_message(
+            session_id="web-seq",
+            user_id="1",
+            message="补充一",
+            history_turn={
+                "client_turn_id": "turn-1",
+                "request_digest": "digest-1",
+                "turn_event": {"client_turn_id": "turn-1"},
+            },
+        )
+        steer_two = await owner.submit_steering_message(
+            session_id="web-seq",
+            user_id="1",
+            message="补充二",
+            history_turn={
+                "client_turn_id": "turn-2",
+                "request_digest": "digest-2",
+                "turn_event": {"client_turn_id": "turn-2"},
+            },
+        )
+        assert steer_one is not None and steer_two is not None
+        release.set()
+        assert await asyncio.wait_for(main_task, 2) == "回复:补充二"
+    finally:
+        release.set()
+        worker = owner._session_workers.get("web-seq")
+        if worker:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    assert timeline == [
+        "process:主问题",
+        "applied:补充一",
+        "process:补充一",
+        "applied:补充二",
+        "process:补充二",
+    ]
+    assert [(item["role"], item["content"]) for item in display_messages] == [
+        ("user", "主问题"),
+        ("assistant", "主回复"),
+        ("user", "补充一"),
+        ("assistant", "回复:补充一"),
+        ("user", "补充二"),
+        ("assistant", "回复:补充二"),
+    ]
+    assert [
+        (turn_id, [(msg["role"], msg["content"]) for msg in msgs])
+        for turn_id, _digest, msgs in turn_groups
+    ] == [
+        ("turn-main", [("user", "主问题"), ("assistant", "主回复")]),
+        ("turn-1", [("user", "补充一"), ("assistant", "回复:补充一")]),
+        ("turn-2", [("user", "补充二"), ("assistant", "回复:补充二")]),
+    ]
+
+    # 非 Web 渠道收尾顺序执行时，每条补充消息执行期间的 original_message_id 必须对应自身。
+    channel_started = asyncio.Event()
+    channel_release = asyncio.Event()
+    seen_targets: list[tuple[str, str | None]] = []
+
+    class SequentialChannelAgent:
+        """
+        记录每条补充消息实际执行时的渠道回复目标 ID。
+        """
+
+        def __init__(self, **kwargs):
+            """
+            保存渠道上下文与流处理器桩。
+            """
+            self.__dict__.update(kwargs)
+            self.stream_handler = Mock()
+            self._tool_context = {"user_reply_sent": True}
+
+        def start_steering_reply(self, original_message_id=None):
+            """
+            调用真实渠道切分逻辑更新 original_message_id。
+            """
+            MoviePilotAgent.start_steering_reply(self, original_message_id)
+
+        async def process(self, message, **_kwargs):
+            """
+            记录当前执行消息与生效的 original_message_id。
+            """
+            seen_targets.append((message, self.original_message_id))
+            if message == "初始消息":
+                channel_started.set()
+                await channel_release.wait()
+            return f"ok:{message}"
+
+    channel_owner = AgentSessionOwner()
+    channel_owner._accepting_tasks = True
+    channel_context = {
+        "session_id": "tg-seq",
+        "user_id": "user",
+        "channel": NotificationChannel.Telegram.value,
+        "source": "bot",
+        "original_chat_id": "chat",
+        "is_channel_admin": True,
+    }
+    try:
+        await channel_owner.process_message(
+            **channel_context,
+            message="初始消息",
+            original_message_id="msg-0",
+            agent_factory=SequentialChannelAgent,
+        )
+        await asyncio.wait_for(channel_started.wait(), 2)
+        await channel_owner.process_message(
+            **channel_context,
+            message="后续一",
+            original_message_id="msg-1",
+        )
+        await channel_owner.process_message(
+            **channel_context,
+            message="后续二",
+            original_message_id="msg-2",
+        )
+        channel_release.set()
+        await asyncio.wait_for(channel_owner._session_queues["tg-seq"].join(), 2)
+    finally:
+        channel_release.set()
+        worker = channel_owner._session_workers.get("tg-seq")
+        if worker:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    assert seen_targets == [
+        ("初始消息", "msg-0"),
+        ("后续一", "msg-1"),
+        ("后续二", "msg-2"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_post_run_steering_drain_stops_without_marking_later_message_applied_on_error(monkeypatch) -> None:
+    """
+    收尾顺序执行前一条补充消息失败时，不得将后续未执行的消息提前标记为 applied。
+    """
+    monkeypatch.setattr("app.agent.session._async_start_processing_status", AsyncMock(return_value=None))
+    monkeypatch.setattr("app.agent.session._async_finish_processing_status", AsyncMock())
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    applied_texts: list[str] = []
+    executed_texts: list[str] = []
+
+    class FailingFollowupAgent:
+        """
+        在第一条收尾补充消息执行时抛错的测试 Agent。
+        """
+
+        def __init__(self, **kwargs):
+            """
+            保存宿主注入参数。
+            """
+            self.__dict__.update(kwargs)
+
+        def set_output_callback(self, callback):
+            """
+            兼容输出回调注入。
+            """
+            self.output_callback = callback
+
+        def set_protected_output_callback(self, callback):
+            """
+            兼容敏感输出回调注入。
+            """
+            self.protected_output_callback = callback
+
+        async def process(self, message, **_kwargs):
+            """
+            主消息放行两条补充消息后结束，第一条补充消息失败。
+            """
+            executed_texts.append(message)
+            if message == "主消息":
+                started.set()
+                await release.wait()
+                return "主完成"
+            if message == "会失败的补充":
+                raise RuntimeError("followup failed")
+            return "不应执行"
+
+    owner = AgentSessionOwner()
+    owner._accepting_tasks = True
+    try:
+        main_task = asyncio.create_task(
+            owner.process_message(
+                session_id="web-fail",
+                user_id="1",
+                message="主消息",
+                channel=NotificationChannel.WebAgent.value,
+                source="web-agent",
+                steering_status_callback=lambda msg, status: applied_texts.append(f"{msg.text}:{status}"),
+                wait_for_completion=True,
+                agent_factory=FailingFollowupAgent,
+            )
+        )
+        await asyncio.wait_for(started.wait(), 2)
+        assert await owner.submit_steering_message(session_id="web-fail", user_id="1", message="会失败的补充") is not None
+        assert await owner.submit_steering_message(session_id="web-fail", user_id="1", message="未执行的补充") is not None
+        release.set()
+        with pytest.raises(RuntimeError, match="followup failed"):
+            await asyncio.wait_for(main_task, 2)
+    finally:
+        release.set()
+        worker = owner._session_workers.get("web-fail")
+        if worker:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    assert applied_texts == ["会失败的补充:applied"]
+    assert executed_texts == ["主消息", "会失败的补充"]
