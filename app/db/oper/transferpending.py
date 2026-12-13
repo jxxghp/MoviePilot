@@ -2,6 +2,7 @@
 持久化整理任务、检查点与租约的数据访问入口，适配调用方会话及兼容事务执行器。
 """
 
+from collections.abc import Sequence
 from typing import Any, Optional
 
 from app.db.base import DbOper
@@ -320,6 +321,33 @@ class TransferPendingOper(DbOper):
                 session,
                 task_id=task_id,
                 lease_token=lease_token,
+                now_time=now_time,
+                lease_expires_at=lease_expires_at,
+            )
+        )
+
+    def stage_heartbeat_batch(
+            self,
+            *,
+            owner_id: str,
+            leases: Sequence[tuple[str, str]],
+            now_time: str,
+            lease_expires_at: str,
+    ) -> set[str]:
+        """
+        在调用方事务内按拥有者与令牌批量续期未过期整理任务租约。
+
+        :param owner_id: 当前整理进程标识
+        :param leases: 待续期的 ``(task_id, lease_token)`` 序列
+        :param now_time: 当前 UTC 时间
+        :param lease_expires_at: 新租约到期时间
+        :return: 本次成功续期的任务标识集合
+        """
+        return self._execute_sync_write(
+            lambda session: TransferPending.heartbeat_batch(
+                session,
+                owner_id=owner_id,
+                leases=leases,
                 now_time=now_time,
                 lease_expires_at=lease_expires_at,
             )

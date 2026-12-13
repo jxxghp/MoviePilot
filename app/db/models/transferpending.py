@@ -4,6 +4,7 @@
 会话及事务由调用方管理，本模块不负责提交或回滚。
 """
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, List, Optional, cast
 from uuid import uuid4
@@ -962,6 +963,52 @@ class TransferPending(Base):
             ),
             execution_options={"synchronize_session": False},
         )
+
+    @classmethod
+    def heartbeat_batch(
+            cls,
+            db: Session,
+            *,
+            owner_id: str,
+            leases: Sequence[tuple[str, str]],
+            now_time: str,
+            lease_expires_at: str,
+    ) -> set[str]:
+        """
+        在调用方单个事务内按拥有者与令牌批量续期未过期整理任务租约。
+
+        :param db: 数据库会话
+        :param owner_id: 当前整理进程标识
+        :param leases: 待续期的 ``(task_id, lease_token)`` 序列
+        :param now_time: 当前 UTC 时间
+        :param lease_expires_at: 新租约到期时间
+        :return: 本次成功续期的任务标识集合
+        """
+        if not owner_id or not leases or not now_time or not lease_expires_at:
+            return set()
+        renewed: set[str] = set()
+        for task_id, lease_token in leases:
+            if not task_id or not lease_token:
+                continue
+            updated = execute_dml(
+                db,
+                update(cls)
+                .where(
+                    cls.task_id == task_id,
+                    cls.lease_owner == owner_id,
+                    cls.lease_token == lease_token,
+                    cls.lease_expires_at.is_not(None),
+                    cls.lease_expires_at > now_time,
+                )
+                .values(
+                    lease_expires_at=lease_expires_at,
+                    heartbeat_at=now_time,
+                ),
+                execution_options={"synchronize_session": False},
+            )
+            if updated:
+                renewed.add(task_id)
+        return renewed
 
     @classmethod
     def defer_planning(

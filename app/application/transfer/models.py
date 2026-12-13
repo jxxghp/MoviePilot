@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1242,6 +1243,23 @@ class TransferAdmissionRepository(Protocol):
         :param lease_token: 当前认领获得的有效租约令牌，用于拒绝过期执行者
         :param lease_seconds: 认领或续租后有效的租约时长，单位为秒
         :return: 延长租约后的任务；令牌失效或任务不存在时为 None
+        """
+        ...
+
+    def heartbeat_batch(
+            self,
+            *,
+            owner_id: str,
+            leases: Mapping[str, str],
+            lease_seconds: int,
+    ) -> set[str]:
+        """
+        在单次或分批短事务中为同一拥有者的多个未过期令牌批量续租。
+
+        :param owner_id: 当前整理进程或执行者标识
+        :param leases: 任务标识到当前租约令牌的映射
+        :param lease_seconds: 认领或续租后有效的租约时长，单位为秒
+        :return: 本次成功续租的任务标识集合
         """
         ...
 

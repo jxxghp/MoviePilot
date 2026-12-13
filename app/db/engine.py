@@ -61,25 +61,53 @@ def _register_database_pool_metrics(engine: SyncEngine) -> None:
     event.listen(engine.pool, "checkin", record_checkin)
 
 
+# WAL 模式下 checkpoint 后的日志截断上限（64 MiB），避免大批量写入后 WAL 文件长期膨胀。
+_SQLITE_WAL_JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+
+
+def _sqlite_busy_timeout_ms() -> int:
+    """
+    将数据库超时配置换算为 SQLite ``busy_timeout`` 毫秒值。
+
+    :return: 非负的锁等待超时，单位为毫秒
+    """
+    return max(0, int(float(get_runtime_setting("DB_TIMEOUT") or 0) * 1000))
+
+
 def _register_sqlite_foreign_keys(engine: SyncEngine) -> None:
     """
-    为每条 SQLite 连接启用模型声明的级联和引用完整性约束。
+    为每条 SQLite 连接启用外键约束及高并发 WAL 所需的运行参数。
+
+    除启用模型声明的级联与引用完整性外，显式配置 ``busy_timeout`` 与 ``temp_store=MEMORY``；
+    启用 WAL 模式时额外配置 ``synchronous=NORMAL`` 与 ``journal_size_limit``，
+    降低高频短事务提交的磁盘同步阻塞并防止 WAL 文件长期膨胀。
+
+    :param engine: 同步 SQLite 引擎，或异步引擎底层的 ``sync_engine``
     """
 
-    def enable_foreign_keys(
+    def configure_sqlite_connection(
         dbapi_connection: Any,
         _connection_record: Any,
     ) -> None:
         """
-        在连接进入池前启用 SQLite 外键检查。
+        在连接进入池前应用 SQLite 外键与并发保护 PRAGMA。
         """
+        busy_timeout_ms = _sqlite_busy_timeout_ms()
+        wal_enabled = bool(get_runtime_setting("DB_WAL_ENABLE"))
         cursor = dbapi_connection.cursor()
         try:
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            cursor.execute("PRAGMA temp_store=MEMORY")
+            if wal_enabled:
+                # WAL 下 NORMAL 仍保持崩溃后数据库完整性，同时避免每次提交额外 fsync；
+                # 限制 journal_size_limit 让 checkpoint 完成后及时收缩超大 WAL 文件。
+                cursor.execute("PRAGMA synchronous=NORMAL")
+                cursor.execute(f"PRAGMA journal_size_limit={_SQLITE_WAL_JOURNAL_SIZE_LIMIT_BYTES}")
         finally:
             cursor.close()
 
-    event.listen(engine, "connect", enable_foreign_keys)
+    event.listen(engine, "connect", configure_sqlite_connection)
 
 
 def _async_pool_kwargs(pooled: bool) -> dict[str, object]:
