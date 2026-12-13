@@ -65,6 +65,32 @@ U115_UPLOAD_STATE_TTL = 7 * 24 * 60 * 60
 U115_UPLOAD_STATE_MAX_ENTRIES = 256
 # 上传状态结构版本，结构变化后旧记录自动失效。
 U115_UPLOAD_STATE_VERSION = 1
+# 上传接口响应中不得原样写入日志的敏感字段，按小写键名匹配。
+U115_LOG_SENSITIVE_KEYS = frozenset({
+    "accesskeyid",
+    "accesskeysecret",
+    "securitytoken",
+    "sign_key",
+    "pick_code",
+    "callback",
+})
+
+
+def _mask_u115_log_fields(value: Any) -> Any:
+    """
+    递归脱敏 115 接口响应，避免 STS 凭证与上传会话签名落入日志。
+
+    :param value: 待脱敏的接口响应或其子结构
+    :return: 敏感字段替换为占位符后的副本，其余字段原样保留
+    """
+    if isinstance(value, dict):
+        return {
+            key: "<REDACTED>" if str(key).lower() in U115_LOG_SENSITIVE_KEYS else _mask_u115_log_fields(val)
+            for key, val in value.items()
+        }
+    if isinstance(value, list):
+        return [_mask_u115_log_fields(item) for item in value]
+    return value
 
 
 @dataclass(frozen=True)
@@ -1197,7 +1223,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
             logger.warn(f"【115】初始化上传失败: {init_resp.get('error')}")
             return None
         init_result = cast(dict[str, Any], init_resp.get("data"))
-        logger.debug(f"【115】上传 Step 1 初始化结果: {init_result}")
+        logger.debug(f"【115】上传 Step 1 初始化结果: {_mask_u115_log_fields(init_result)}")
         bucket_name = init_result.get("bucket")
         object_name = init_result.get("object")
         callback = init_result.get("callback")
@@ -1224,7 +1250,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
                 logger.warn(f"【115】上传二次认证失败: {init_resp.get('error')}")
                 return None
             init_result = cast(dict[str, Any], init_resp.get("data"))
-            logger.debug(f"【115】上传 Step 2 二次认证结果: {init_result}")
+            logger.debug(f"【115】上传 Step 2 二次认证结果: {_mask_u115_log_fields(init_result)}")
             if not pick_code:
                 pick_code = init_result.get("pick_code")
             if not bucket_name:
@@ -1246,7 +1272,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
         if not isinstance(token_resp, dict) or not token_resp:
             logger.warn("【115】获取上传凭证失败")
             return None
-        logger.debug(f"【115】上传 Step 4 获取上传凭证结果: {token_resp}")
+        logger.debug(f"【115】上传 Step 4 获取上传凭证结果: {_mask_u115_log_fields(token_resp)}")
 
         bucket_name, object_name, callback, resume_state = self.__negotiate_upload_session(
             file_size, target_param, file_sha1, pick_code,
@@ -1308,7 +1334,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
             },
         )
         if isinstance(resume_resp, dict) and resume_resp:
-            logger.debug(f"【115】上传 Step 5 断点续传结果: {resume_resp}")
+            logger.debug(f"【115】上传 Step 5 断点续传结果: {_mask_u115_log_fields(resume_resp)}")
             return resume_resp
         return None
 

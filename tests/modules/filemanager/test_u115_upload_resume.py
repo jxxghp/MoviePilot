@@ -20,6 +20,7 @@ from app.modules.filemanager.storages.u115 import (
     U115Pan,
     U115UploadFileIdentity,
     U115UploadStateStore,
+    _mask_u115_log_fields,
 )
 from app.schemas.file import FileItem
 
@@ -576,3 +577,68 @@ def test_resume_payload_rejects_malformed_records():
     assert U115MultipartResumeState.from_payload({**good, "upload_id": ""}) is None
     assert U115MultipartResumeState.from_payload({**good, "parts": [[1, "e", 4], [1, "e", 4]]}) is None
     assert U115MultipartResumeState.from_payload({"file_sha1": "sha"}) is None
+
+
+# ---------------------------------------------------------------- 日志脱敏
+
+
+def test_mask_u115_log_fields_redacts_sensitive_keys():
+    """
+    脱敏函数递归替换 STS 凭证与上传会话签名，其余字段原样保留。
+    """
+    payload = {
+        "endpoint": "endpoint",
+        "AccessKeyId": "id",
+        "AccessKeySecret": "secret",
+        "SecurityToken": "token",
+        "bucket": "bucket",
+        "object": "object",
+        "pick_code": "pick",
+        "sign_key": "key",
+        "callback": {"callback": "cb", "callback_var": "var"},
+        "nested": [{"Sign_Key": "x", "keep": "keep"}],
+    }
+
+    masked = _mask_u115_log_fields(payload)
+
+    assert masked["endpoint"] == "endpoint"
+    assert masked["bucket"] == "bucket"
+    assert masked["object"] == "object"
+    assert masked["AccessKeyId"] == "<REDACTED>"
+    assert masked["AccessKeySecret"] == "<REDACTED>"
+    assert masked["SecurityToken"] == "<REDACTED>"
+    assert masked["pick_code"] == "<REDACTED>"
+    assert masked["sign_key"] == "<REDACTED>"
+    assert masked["callback"] == "<REDACTED>"
+    assert masked["nested"][0]["Sign_Key"] == "<REDACTED>"
+    assert masked["nested"][0]["keep"] == "keep"
+
+
+def test_upload_debug_logs_do_not_leak_credentials(tmp_path, local_file):
+    """
+    上传过程的 debug 日志不得包含 STS 临时凭证与上传会话签名的明文值。
+    """
+    storage = _storage(tmp_path, _request_api_factory(["pick"]))
+    oss = FakeOss()
+    captured: list[str] = []
+
+    def spy_debug(message: str, *args: Any, **kwargs: Any) -> None:
+        """
+        记录本次上传输出的 debug 日志文本。
+        """
+        captured.append(message % args if args else message)
+
+    with patch.object(u115_module.logger, "debug", spy_debug), patch(
+        "oss2.determine_part_size", return_value=PART_SIZE
+    ), patch("oss2.StsAuth", return_value=object()), patch(
+        "oss2.Bucket", oss.bucket_class()
+    ), patch.object(u115_module, "transfer_process", return_value=lambda _value: None):
+        assert storage.upload(_target_dir(), local_file, "Movie.mkv") is not None
+
+    joined = "\n".join(captured)
+    assert "'secret'" not in joined
+    assert "'token'" not in joined
+    assert "'pick'" not in joined
+    assert "'cb-pick'" not in joined
+    assert "AccessKeySecret': '<REDACTED>'" in joined
+    assert "SecurityToken': '<REDACTED>'" in joined
