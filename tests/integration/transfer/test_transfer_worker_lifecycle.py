@@ -1083,6 +1083,64 @@ def test_heartbeat_refreshes_current_token_and_forgets_lost_lease() -> None:
     assert "heartbeat-task" not in chain._owned_leases
 
 
+def test_heartbeat_counts_lock_wait_towards_interval_and_lease(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    首轮写锁等待超时后应在租约到期前再次续期，成功时也不能把锁等待算作额外租期。
+
+    :param monkeypatch: 仅替换队列模块的单调时钟和停止事件的等待行为
+    """
+    chain = _build_chain()
+    chain._owned_leases = {"task": ("token", 120.0)}
+    now = 0.0
+    starts: list[float] = []
+    waits: list[float] = []
+
+    def wait(seconds: float) -> bool:
+        """
+        推进模拟时钟，在第二轮心跳结束后收到停止信号。
+
+        :param seconds: 下一轮心跳前的等待秒数
+        :return: 是否停止心跳
+        """
+        nonlocal now
+        waits.append(seconds)
+        now += seconds
+        return len(waits) > 2
+
+    class BatchAdmissions:
+        """
+        模拟 SQLite 首轮等待写锁超时、第二轮在原租约到期前取得写锁。
+        """
+
+        @staticmethod
+        def heartbeat_batch(*, leases: dict[str, str], **_kwargs: object) -> set[str]:
+            """
+            按请求开始时刻判断租约是否仍可续期。
+
+            :param leases: 待续期的任务和令牌
+            :param _kwargs: 其余续租参数
+            :return: 成功续期的任务标识
+            :raises RuntimeError: 首轮写锁等待超时
+            """
+            nonlocal now
+            starts.append(now)
+            if len(starts) == 1:
+                now += 60
+                raise RuntimeError("database is locked")
+            renewed = set(leases) if now < 120 else set()
+            now += 3
+            return renewed
+
+    chain._transfer_admissions = BatchAdmissions()
+    monkeypatch.setattr("app.chain.transfer.queue.time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(chain._lease_heartbeat_stop_event, "wait", wait)
+    chain._TransferChain__run_lease_heartbeat(chain._lease_heartbeat_stop_event)
+
+    assert starts == [30, 90]
+    assert waits == [30, 0, 27]
+    assert chain._owned_leases == {"task": ("token", 210)}
+
+
 def test_close_timeout_keeps_heartbeat_alive_until_blocked_worker_converges() -> None:
     """
     阻塞 worker 未退出时关闭不得停止 heartbeat 或允许租约过期接管。

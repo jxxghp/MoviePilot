@@ -610,11 +610,17 @@ class TransferQueueOwner(_TransferOwnerBase):
 
     def _TransferChain__run_lease_heartbeat(self, stop_event: threading.Event) -> None:
         """
-        按固定周期续期本进程已 claim 且尚未结算的任务。
+        按每轮开始时间安排心跳，将数据库锁等待计入续期间隔。
+
+        :param stop_event: 关闭时中断等待，即使上一轮已耗尽间隔也先检查停止信号
         """
+        delay = self._LEASE_HEARTBEAT_INTERVAL_SECONDS
         try:
-            while not stop_event.wait(self._LEASE_HEARTBEAT_INTERVAL_SECONDS):
+            while not stop_event.wait(delay):
+                started_at = time.monotonic()
                 self._TransferChain__heartbeat_owned_leases()
+                elapsed = time.monotonic() - started_at
+                delay = max(0.0, self._LEASE_HEARTBEAT_INTERVAL_SECONDS - elapsed)
         finally:
             with self._worker_state_lock:
                 if self._lease_heartbeat_thread is threading.current_thread():
@@ -636,6 +642,7 @@ class TransferQueueOwner(_TransferOwnerBase):
             self._heartbeat_owned_leases_batch(owned_leases)
             return
         for task_id, (lease_token, deadline) in owned_leases:
+            next_deadline = time.monotonic() + self._WORKER_LEASE_SECONDS
             try:
                 admission = self._transfer_admissions.heartbeat(
                     task_id=task_id,
@@ -664,20 +671,20 @@ class TransferQueueOwner(_TransferOwnerBase):
             with self._worker_state_lock:
                 current = self._owned_leases.get(task_id)
                 if current and current[0] == lease_token:
-                    self._owned_leases[task_id] = (
-                        lease_token,
-                        time.monotonic() + self._WORKER_LEASE_SECONDS,
-                    )
+                    self._owned_leases[task_id] = (lease_token, next_deadline)
 
     def _heartbeat_owned_leases_batch(
             self,
             owned_leases: list[tuple[str, tuple[str, float]]],
     ) -> None:
         """
-        在单批短事务中续期本进程持有的全部整理租约，并同步更新本地期限镜像。
+        批量续期本进程持有的整理租约，并同步更新本地期限。
+
+        仓储在等待写锁前计算整批到期时间，本地也从发起续期时计时，避免高估剩余租期。
 
         :param owned_leases: 当前待续期的 ``(task_id, (lease_token, deadline))`` 快照列表
         """
+        next_deadline = time.monotonic() + self._WORKER_LEASE_SECONDS
         try:
             renewed = self._transfer_admissions.heartbeat_batch(
                 owner_id=self._worker_owner_id,
@@ -705,7 +712,6 @@ class TransferQueueOwner(_TransferOwnerBase):
                     err,
                 )
             return
-        next_deadline = time.monotonic() + self._WORKER_LEASE_SECONDS
         lost_task_ids: list[str] = []
         with self._worker_state_lock:
             for task_id, (lease_token, _) in owned_leases:
