@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.application.messaging.chat import (
     AgentHistoryAdmission,
     AgentHistoryConflictError,
+    AgentHistoryMessageReplacement,
     AgentHistoryPreconditionRequiredError,
     AgentHistoryReceipt,
     AgentHistorySessionMetadata,
@@ -569,10 +570,18 @@ class AgentChatOper(DbOper):
 
     def stage_history_commits(
         self, version: AgentHistoryVersion, commits: tuple[AgentHistoryTurnCommit, ...],
-        messages: list[dict[str, object]],
+        messages: list[dict[str, object]], *,
+        replacements: tuple[AgentHistoryMessageReplacement, ...] = (),
     ) -> AgentHistorySnapshot:
         """
-        单条 CAS 原子提交普通及 steering 的独立回执；已提交部分不再次追加或复活。
+        单条 CAS 原子提交目标完整替换、追加展示及输入回执，重入不复活用户删改。
+
+        :param version: 原准入绑定的实例，目标替换必须仍处于捕获的展示版本
+        :param commits: 一至一百个已准入输入的独立映射
+        :param messages: 覆盖全部映射的最终展示，包含完整替换结果
+        :param replacements: 既有目标的原对象和完整新对象，不接受重复或无归属目标
+        :return: 全部操作提交后的同行快照
+        :raises AgentHistoryConflictError: 目标、实例、版本、输入或提交映射发生冲突
         """
         identities = tuple(commit.client_turn_id for commit in commits)
         if not commits or len(commits) > 100 or len(set(identities)) != len(identities):
@@ -581,26 +590,80 @@ class AgentChatOper(DbOper):
         turns = deepcopy(chat.history_turns or {})
         normalized = self._unique_history_messages(messages)
         by_id = {message["id"]: message for message in normalized}
+        replacement_by_id = {item.message_id: item for item in replacements}
+        if len(replacement_by_id) != len(replacements):
+            raise AgentHistoryConflictError("同一次提交不能重复替换目标")
+        for identity, item in replacement_by_id.items():
+            replacement_message = json.loads(item.replacement_message_json)
+            if replacement_message != by_id.get(identity):
+                raise AgentHistoryConflictError("替换描述必须与本批完整展示一致")
         referenced: set[str] = set()
         new_ids: set[str] = set()
         for commit in commits:
             referenced.update(commit.message_ids)
-            if not self._stage_turn_receipt(chat, turns, commit, by_id):
+            if not self._stage_turn_receipt(chat, turns, commit, by_id, replacement_by_id):
                 continue
             new_ids.update(commit.message_ids)
         if referenced != set(by_id):
             raise AgentHistoryConflictError("提交展示存在无归属行或映射缺失")
+        if not set(replacement_by_id).issubset(referenced):
+            raise AgentHistoryConflictError("替换目标没有归属本批输入")
         if not new_ids:
             return self._history_snapshot(chat, identities)
-        appended = [message for message in normalized if message["id"] in new_ids]
-        combined = self._unique_history_messages(list(chat.display_messages or []) + appended)
+        active_replacements = {
+            key: value for key, value in replacement_by_id.items() if key in new_ids
+        }
+        if active_replacements and chat.display_revision != version.revision:
+            raise AgentHistoryConflictError("目标展示版本已变化，请重新读取")
+        previous = self._unique_history_messages(chat.display_messages or [])
+        previous_by_id = {str(message["id"]): message for message in previous}
+        self._guard_retired_history_ids(chat.history_turns or {}, new_ids, set(previous_by_id))
+        for identity, item in active_replacements.items():
+            if (identity not in previous_by_id
+                    or previous_by_id[identity] != json.loads(item.expected_message_json)):
+                raise AgentHistoryConflictError("目标已修改或删除，不能覆盖新的展示")
+        replaced = [
+            deepcopy(by_id[message["id"]]) if message["id"] in active_replacements else message
+            for message in previous
+        ]
+        appended = [message for message in normalized
+                    if message["id"] in new_ids and message["id"] not in active_replacements]
+        combined = self._unique_history_messages(replaced + appended)
+        from app.domain.chat import merge_choice_state
+
+        identities_to_keep = {message["id"] for message in combined}
+        combined = [message for message in merge_choice_state(previous, combined)
+                    if message.get("id") in identities_to_keep]
         chat = self._stage_display(chat, combined, turns=turns)
         return self._history_snapshot(chat, identities)
+
+    @staticmethod
+    def _guard_retired_history_ids(
+        turns: dict[str, Any], appended_ids: set[str], existing_ids: set[str],
+    ) -> None:
+        """
+        拒绝新输入借纯追加复活已提交但被显式删除的消息。
+
+        仍存在的首次选择回显可由反馈和执行共同引用；完整替换的目标存在及版本条件
+        另行验证。这里只限制已提交回执仍保存但展示中已经没有的旧身份，不按正文去重。
+
+        :param turns: 暂存本批回执变更前，数据库实际保存的完整输入回执
+        :param appended_ids: 本次尚未提交输入涉及的消息身份，不包含仅重入的旧输入
+        :param existing_ids: 本事务实际读取到的当前展示身份
+        :raises AgentHistoryConflictError: 新输入试图重新追加已经删除的旧消息身份
+        """
+        committed_ids = {
+            identity for receipt in turns.values() if receipt["state"] == "committed"
+            for identity in receipt["message_ids"]
+        }
+        if (appended_ids - existing_ids) & committed_ids:
+            raise AgentHistoryConflictError("已删除的已提交消息不能由新输入重新追加，请使用新的消息身份")
 
     @staticmethod
     def _stage_turn_receipt(
         chat: AgentChat, turns: dict[str, Any], commit: AgentHistoryTurnCommit,
         by_id: dict[object, dict[str, object]],
+        replacements: dict[str, AgentHistoryMessageReplacement],
     ) -> bool:
         """
         仅按原请求及原输出摘要判断重入，不以当前展示是否仍有原消息猜幂等。
@@ -611,9 +674,15 @@ class AgentChatOper(DbOper):
         if (not commit.message_ids or len(set(commit.message_ids)) != len(commit.message_ids)
                 or any(identity not in by_id for identity in commit.message_ids)):
             raise AgentHistoryConflictError("输入提交映射为空、重复或缺少展示行")
+        output: dict[str, object] = {"message_ids": commit.message_ids, "messages": [by_id[key] for key in commit.message_ids]}
+        expected_targets = {
+            key: json.loads(replacements[key].expected_message_json)
+            for key in commit.message_ids if key in replacements
+        }
+        if expected_targets:
+            output["expected_targets"] = expected_targets
         output_digest = hashlib.sha256(json.dumps(
-            {"message_ids": commit.message_ids, "messages": [by_id[key] for key in commit.message_ids]},
-            sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+            output, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
         ).encode("utf-8")).hexdigest()
         if receipt["state"] == "committed":
             if receipt["output_digest"] != output_digest:

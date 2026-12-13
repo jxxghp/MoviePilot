@@ -20,6 +20,7 @@ from sqlalchemy.orm import sessionmaker
 
 from app.application.messaging.chat import (
     AgentHistoryConflictError,
+    AgentHistoryMessageReplacement,
     AgentHistoryPreconditionRequiredError,
     AgentHistorySessionMetadata,
     AgentHistoryTurnCommit,
@@ -1107,3 +1108,342 @@ def test_explicit_receipt_delete_rechecks_new_duplicate_at_delete(history):
         assert session.get(AgentChat, prepared.version.chat_id) is None
         assert len(session.scalars(select(AgentChat)).all()) == 1
         assert len(session.scalars(select(AgentInvocation)).all()) == 1
+
+
+@pytest.mark.parametrize("target_count", [1, 2])
+def test_target_replacement_and_append_receipt_share_one_sql_cas(history, target_count):
+    """
+    多个传统目标完整清空并追加新消息，全部替换与回执只使用一次 SQL CAS。
+
+    :param history: 当前用例独占的真实 SQLite 仓储和会话工厂
+    :param target_count: 同一事务替换的既有目标数
+    """
+    from sqlalchemy import event
+
+    repository, factory = history
+    prepared = repository.prepare("atomic-target", "alice")
+    old = [_message(f"target-{index}", "旧正文") for index in range(target_count)]
+    seeded = repository.replace(prepared.version, old)
+    identity = str(uuid4())
+    admitted = repository.admit(seeded.version, identity, _request())
+    replacement_messages = [{**message, "content": "", "choices": [], "attachments": [], "tools": []}
+                            for message in old]
+    appended = _message("new-input", "用户输入", role="user")
+    messages = [*replacement_messages, appended]
+    replacements = tuple(AgentHistoryMessageReplacement(message["id"], json.dumps(message), json.dumps(updated))
+                         for message, updated in zip(old, replacement_messages))
+    updates = []
+
+    def record_sql(_connection, _cursor, statement, _parameters, _context, _many):
+        """
+        观察实际生产 SQL，不替换锁、数据库或提交行为。
+        """
+        if statement.startswith("UPDATE agentchat SET"):
+            updates.append(statement)
+
+    event.listen(factory.kw["bind"], "before_cursor_execute", record_sql)
+    try:
+        result = repository.commit_turns(admitted.snapshot.version,
+            (AgentHistoryTurnCommit(identity, _request(), tuple(message["id"] for message in messages)),),
+            messages, replacements=replacements)
+    finally:
+        event.remove(factory.kw["bind"], "before_cursor_execute", record_sql)
+    assert len(updates) == 1
+    assert json.loads(result.messages_json) == messages
+    assert result.version.revision == admitted.snapshot.version.revision + 1
+    assert result.receipts[0].state == "committed"
+    assert result.receipts[0].message_ids == tuple(message["id"] for message in messages)
+    assert result.receipts[0].commit_revision == result.version.revision
+
+
+@pytest.mark.parametrize("change", ["revision", "target", "deleted", "duplicate", "result"])
+def test_target_replacement_conflict_keeps_all_messages_and_receipt_unknown(history, change):
+    """
+    旧目标、旧版本或非法替换描述冲突时整批回滚，不能提交部分消息或展示回执。
+
+    :param history: 当前用例独占的真实 SQLite 仓储和会话工厂
+    :param change: 本次在实际提交前改变的目标前置条件
+    """
+    repository, _ = history
+    prepared = repository.prepare("target-conflict", "alice")
+    old = _message("target", "旧正文")
+    seeded = repository.replace(prepared.version, [old])
+    identity = str(uuid4())
+    admitted = repository.admit(seeded.version, identity, _request())
+    updated = {**old, "content": ""}
+    replacement = AgentHistoryMessageReplacement("target", json.dumps(old), json.dumps(updated))
+    replacements = (replacement,)
+    if change in {"revision", "deleted"}:
+        repository.replace(admitted.snapshot.version, [] if change == "deleted" else [old])
+    elif change == "target":
+        replacements = (replace(replacement, expected_message_json=json.dumps({**old, "content": "错误旧对象"})),)
+    elif change == "duplicate":
+        replacements = (replacement, replacement)
+    else:
+        replacements = (replace(replacement, replacement_message_json=json.dumps({**old, "content": "另一对象"})),)
+    before = repository.read(admitted.snapshot.version, (identity,))
+    with pytest.raises(AgentHistoryConflictError):
+        repository.commit_turns(admitted.snapshot.version,
+            (AgentHistoryTurnCommit(identity, _request(), ("target", "new-input")),),
+            [updated, _message("new-input", "不得落库", role="user")], replacements=replacements)
+    after = repository.read(admitted.snapshot.version, (identity,))
+    assert after == before
+    assert after.receipts[0].state == "accepted"
+
+
+def test_committed_target_replacement_retry_never_resurrects_removed_messages(history):
+    """
+    重复提交只核对原输入输出，用户后续清空目标及新增行也不会被重入复活。
+
+    :param history: 当前用例独占的真实 SQLite 仓储和会话工厂
+    """
+    repository, _ = history
+    prepared = repository.prepare("target-replay", "alice")
+    old = _message("target", "旧正文")
+    seeded = repository.replace(prepared.version, [old])
+    identity = str(uuid4())
+    admitted = repository.admit(seeded.version, identity, _request())
+    updated = {**old, "content": ""}
+    replacements = (AgentHistoryMessageReplacement("target", json.dumps(old), json.dumps(updated)),)
+    commits = (AgentHistoryTurnCommit(identity, _request(), ("target", "new-input")),)
+    messages = [updated, _message("new-input", role="user")]
+    committed = repository.commit_turns(admitted.snapshot.version, commits, messages, replacements=replacements)
+    cleared = repository.replace(committed.version, [])
+    retried = repository.commit_turns(admitted.snapshot.version, commits, messages, replacements=replacements)
+    assert retried.version == cleared.version
+    assert retried.messages_json == "[]"
+    assert retried.receipts[0].state == "committed"
+    assert retried.receipts[0].commit_revision == committed.version.revision
+    with pytest.raises(AgentHistoryConflictError, match="不同展示结果"):
+        repository.commit_turns(admitted.snapshot.version, commits, messages,
+            replacements=(replace(replacements[0], expected_message_json=json.dumps({**old, "content": "改写证据"})),))
+    assert repository.read(cleared.version, ()).messages_json == "[]"
+
+
+def test_target_replacement_commit_failure_rolls_back_all_operations(history, monkeypatch):
+    """
+    生产提交失败时多目标修改、新增行及 committed 回执全部回滚。
+
+    :param history: 当前用例独占的真实 SQLite 仓储和会话工厂
+    :param monkeypatch: 自动恢复生产提交边界
+    """
+    repository, _ = history
+    prepared = repository.prepare("target-rollback", "alice")
+    old = _message("target", "旧正文")
+    seeded = repository.replace(prepared.version, [old])
+    identity = str(uuid4())
+    admitted = repository.admit(seeded.version, identity, _request())
+    updated = {**old, "content": ""}
+    replacements = (AgentHistoryMessageReplacement("target", json.dumps(old), json.dumps(updated)),)
+
+    def fail_commit(_unit_of_work):
+        """
+        在真实 CAS 已执行但尚未提交的边界抛错。
+        """
+        raise RuntimeError("拒绝最后提交")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr("app.db.adapters.chat.SqlAlchemyUnitOfWork.commit", fail_commit)
+        with pytest.raises(RuntimeError, match="拒绝最后提交"):
+            repository.commit_turns(admitted.snapshot.version,
+                (AgentHistoryTurnCommit(identity, _request(), ("target", "new-input")),),
+                [updated, _message("new-input", role="user")], replacements=replacements)
+    assert repository.read(admitted.snapshot.version, (identity,)) == admitted.snapshot
+
+
+
+def test_main_commit_keeps_concurrent_first_choice_and_retry_digest(history):
+    """
+    反馈先提交后主流追加 pending 卡片时，同一事务保留首次选择；旧提交重入不改摘要。
+
+    :param history: 当前用例独占的真实 SQLite 仓储和会话工厂
+    """
+    repository, _ = history
+    prepared = repository.prepare("choice-race", "alice")
+    main_id = str(uuid4())
+    main = repository.admit(prepared.version, main_id, _request("main"))
+    feedback_id = str(uuid4())
+    feedback = repository.admit(prepared.version, feedback_id, _request("feedback"))
+    selection = {**_message("choice-selection-choice", role="user"), "choice_selection": {
+        "choice_id": "choice", "selected_label": "首次", "selected_value": "first",
+        "selected_description": "首次选项", "buttons": [], "button_rows": [],
+    }}
+    feedback_committed = repository.commit_turn(feedback.snapshot.version, feedback_id, _request("feedback"), [selection])
+    assistant = {**_message("assistant"), "choices": [{"id": "choice", "status": "pending"}]}
+    committed = repository.commit_turn(main.snapshot.version, main_id, _request("main"), [assistant])
+    messages = json.loads(committed.messages_json)
+    assert len(messages) == 2
+    assert messages[0] == selection
+    assert messages[1]["choices"][0]["status"] == "selected"
+    assert messages[1]["choices"][0]["selected_value"] == "first"
+    assert committed.version.revision == feedback_committed.version.revision + 1
+    repeated = repository.commit_turn(main.snapshot.version, main_id, _request("main"), [assistant])
+    assert repeated == committed
+
+
+
+@pytest.mark.parametrize("include_committed_input", [False, True])
+def test_new_input_cannot_append_retired_committed_wire_id(history, include_committed_input):
+    """
+    新输入不能借纯追加复活已提交但被显式删除的消息，旧轮次是否同批均不影响。
+
+    :param history: 当前用例独占的真实 SQLite 仓库和短会话工厂
+    :param include_committed_input: 是否在本批中同时重入已提交输入
+    """
+    repository, _ = history
+    prepared = repository.prepare("retired-message", "alice")
+    old_id, new_id = str(uuid4()), str(uuid4())
+    old = repository.admit(prepared.version, old_id, _request("old"))
+    retired = _message("retired", "已删除内容")
+    old_commit = AgentHistoryTurnCommit(old_id, _request("old"), ("retired",))
+    committed = repository.commit_turns(old.snapshot.version, (old_commit,), [retired])
+    cleared = repository.replace(committed.version, [])
+    fresh = repository.admit(cleared.version, new_id, _request("new"))
+    new_commit = AgentHistoryTurnCommit(new_id, _request("new"), ("retired", "fresh"))
+    commits = (old_commit, new_commit) if include_committed_input else (new_commit,)
+    before = repository.read(fresh.snapshot.version, (old_id, new_id))
+    with pytest.raises(AgentHistoryConflictError, match="已删除"):
+        repository.commit_turns(fresh.snapshot.version, commits, [retired, _message("fresh")])
+    after = repository.read(fresh.snapshot.version, (old_id, new_id))
+    assert after == before
+    assert json.loads(after.messages_json) == []
+    assert [receipt.state for receipt in after.receipts] == ["committed", "accepted"]
+
+
+def test_existing_first_choice_reference_can_belong_to_distinct_feedback_and_execution(history):
+    """
+    两个独立输入可引用仍存在的首次选择回显，不能以全局禁止复用消息身份误拒续流。
+
+    :param history: 当前用例独占的真实 SQLite 仓库和短会话工厂
+    """
+    repository, _ = history
+    prepared = repository.prepare("existing-choice", "alice")
+    feedback_id, execution_id = str(uuid4()), str(uuid4())
+    feedback = repository.admit(prepared.version, feedback_id, _request("feedback"))
+    selected = {**_message("choice-selection-q", role="user"), "choice_selection": {
+        "choice_id": "q", "selected_value": "first", "selected_label": "第一次",
+    }}
+    feedback_saved = repository.commit_turn(feedback.snapshot.version, feedback_id, _request("feedback"), [selected])
+    execution = repository.admit(feedback_saved.version, execution_id, _request("execution"))
+    commits = (AgentHistoryTurnCommit(execution_id, _request("execution"), (selected["id"], "answer")),)
+    messages = [selected, _message("answer")]
+    completed = repository.commit_turns(execution.snapshot.version, commits, messages)
+    assert json.loads(completed.messages_json) == messages
+    assert json.loads(completed.messages_json)[0]["createdAt"] == selected["createdAt"]
+    receipts = repository.read(completed.version, (feedback_id, execution_id)).receipts
+    assert [receipt.message_ids for receipt in receipts] == [(selected["id"],), (selected["id"], "answer")]
+    assert receipts[0].commit_revision < receipts[1].commit_revision
+    cleared = repository.replace(completed.version, [])
+    replay = repository.commit_turns(execution.snapshot.version, commits, messages)
+    assert replay.version == cleared.version
+    assert replay.messages_json == "[]"
+    assert replay.receipts[0] == receipts[1]
+
+
+def test_new_input_can_replace_existing_committed_target_with_precise_preconditions(history):
+    """
+    新输入可按原版本完整替换先前轮次仍存在的目标，后续删除不能通过旧替换重入复活。
+
+    :param history: 当前用例独占的真实 SQLite 仓库和短会话工厂
+    """
+    repository, _ = history
+    prepared = repository.prepare("existing-target", "alice")
+    first_id, replacing_id = str(uuid4()), str(uuid4())
+    first = repository.admit(prepared.version, first_id, _request("first"))
+    old = _message("target", "原正文")
+    saved = repository.commit_turn(first.snapshot.version, first_id, _request("first"), [old])
+    replacing = repository.admit(saved.version, replacing_id, _request("replace"))
+    updated = {**old, "content": "", "attachments": [], "choices": [], "tools": [], "segments": []}
+    replacement = AgentHistoryMessageReplacement(old["id"], json.dumps(old), json.dumps(updated))
+    commits = (AgentHistoryTurnCommit(replacing_id, _request("replace"), (old["id"], "fresh")),)
+    messages = [updated, _message("fresh")]
+    completed = repository.commit_turns(replacing.snapshot.version, commits, messages, replacements=(replacement,))
+    assert json.loads(completed.messages_json) == messages
+    assert completed.receipts[0].state == "committed"
+    cleared = repository.replace(completed.version, [])
+    replay = repository.commit_turns(replacing.snapshot.version, commits, messages, replacements=(replacement,))
+    assert replay.version == cleared.version
+    assert replay.messages_json == "[]"
+
+
+def test_absent_committed_target_cannot_be_resurrected_by_declared_replacement(history):
+    """
+    明确声明替换仍要求目标存在，不能把已删除旧目标包装成替换绕过防复活检查。
+
+    :param history: 当前用例独占的真实 SQLite 仓库和短会话工厂
+    """
+    repository, _ = history
+    prepared = repository.prepare("missing-target", "alice")
+    first_id, replacing_id = str(uuid4()), str(uuid4())
+    first = repository.admit(prepared.version, first_id, _request("first"))
+    old = _message("target", "已删除")
+    saved = repository.commit_turn(first.snapshot.version, first_id, _request("first"), [old])
+    cleared = repository.replace(saved.version, [])
+    replacing = repository.admit(cleared.version, replacing_id, _request("replace"))
+    updated = {**old, "content": "不得复活"}
+    replacement = AgentHistoryMessageReplacement(old["id"], json.dumps(old), json.dumps(updated))
+    before = repository.read(replacing.snapshot.version, (first_id, replacing_id))
+    with pytest.raises(AgentHistoryConflictError, match="删除"):
+        repository.commit_turns(replacing.snapshot.version,
+            (AgentHistoryTurnCommit(replacing_id, _request("replace"), (old["id"],)),),
+            [updated], replacements=(replacement,))
+    assert repository.read(replacing.snapshot.version, (first_id, replacing_id)) == before
+
+
+def test_distinct_inputs_may_share_one_existing_target_replacement_in_same_commit(history):
+    """
+    同批独立回执可以共同引用一个真实替换目标，仍只产生一条目标展示和一个提交版本。
+
+    :param history: 当前用例独占的真实 SQLite 仓库和短会话工厂
+    """
+    repository, _ = history
+    prepared = repository.prepare("shared-existing-target", "alice")
+    old = _message("target", "旧正文")
+    saved = repository.replace(prepared.version, [old])
+    first_id, second_id = str(uuid4()), str(uuid4())
+    repository.admit(saved.version, first_id, _request("one"))
+    admitted = repository.admit(saved.version, second_id, _request("two"))
+    updated = {**old, "content": "新正文"}
+    replacement = AgentHistoryMessageReplacement(old["id"], json.dumps(old), json.dumps(updated))
+    completed = repository.commit_turns(admitted.snapshot.version,
+        (AgentHistoryTurnCommit(first_id, _request("one"), (old["id"], "one")),
+         AgentHistoryTurnCommit(second_id, _request("two"), (old["id"], "two"))),
+        [updated, _message("one"), _message("two")], replacements=(replacement,))
+    assert [message["id"] for message in json.loads(completed.messages_json)] == ["target", "one", "two"]
+    assert {receipt.commit_revision for receipt in completed.receipts} == {completed.version.revision}
+
+
+
+def test_identical_body_after_clear_uses_fresh_wire_id_and_real_commit_rollback(history, monkeypatch):
+    """
+    删除后同文新输入使用新身份可以提交，真实提交失败则新消息和回执全部回滚。
+
+    :param history: 当前用例独占的真实 SQLite 仓库和短会话工厂
+    :param monkeypatch: 用例结束后自动恢复真实提交方法
+    """
+    repository, _ = history
+    prepared = repository.prepare("new-identity", "alice")
+    first_id, new_id = str(uuid4()), str(uuid4())
+    first = repository.admit(prepared.version, first_id, _request("same-text"))
+    saved = repository.commit_turn(first.snapshot.version, first_id, _request("same-text"), [_message("retired", "同文")])
+    cleared = repository.replace(saved.version, [])
+    new = repository.admit(cleared.version, new_id, _request("same-text"))
+    commits = (AgentHistoryTurnCommit(new_id, _request("same-text"), ("fresh",)),)
+    messages = [_message("fresh", "同文")]
+    before = repository.read(new.snapshot.version, (first_id, new_id))
+
+    def fail_commit(_unit_of_work):
+        """
+        在真实 SQL 条件更新之后拒绝事务最终提交。
+        """
+        raise RuntimeError("最终提交失败")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr("app.db.adapters.chat.SqlAlchemyUnitOfWork.commit", fail_commit)
+        with pytest.raises(RuntimeError, match="最终提交失败"):
+            repository.commit_turns(new.snapshot.version, commits, messages)
+    assert repository.read(new.snapshot.version, (first_id, new_id)) == before
+    completed = repository.commit_turns(new.snapshot.version, commits, messages)
+    assert json.loads(completed.messages_json) == messages
+    assert completed.receipts[0].state == "committed"
+    assert "retired" not in completed.messages_json

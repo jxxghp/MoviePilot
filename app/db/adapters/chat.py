@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.application.messaging.chat import (
     AgentHistoryAdmission,
+    AgentHistoryMessageReplacement,
     AgentHistorySessionMetadata,
     AgentHistorySnapshot,
     AgentHistoryTurnCommit,
@@ -109,13 +110,20 @@ class TransactionalAgentHistoryRepository:
 
     def commit_turns(self, version: AgentHistoryVersion,
                      commits: tuple[AgentHistoryTurnCommit, ...],
-                     messages: list[dict[str, object]]) -> AgentHistorySnapshot:
+                     messages: list[dict[str, object]], *,
+                     replacements: tuple[AgentHistoryMessageReplacement, ...] = ()) -> AgentHistorySnapshot:
         """
-        一次提交主运行内多个输入映射，竞争时只重新读取并暂存同一批追加。
+        一次提交多个输入映射；完整目标替换发生冲突时不重放旧对象。
+
+        :param version: 原准入绑定的实例，含目标替换时还要求精确匹配展示版本
+        :param commits: 已准入输入各自的有序消息映射
+        :param messages: 追加和完整替换涉及的最终消息
+        :param replacements: 同事务替换的目标及其执行前完整快照
+        :return: 消息与回执提交后的同行快照
         """
         return self._write(lambda repository: repository.stage_history_commits(
-            version, commits, messages,
-        ), retry=True)
+            version, commits, messages, replacements=replacements,
+        ), retry=not replacements)
 
     def replace(self, version: AgentHistoryVersion,
                 messages: list[dict[str, object]], *, title: Optional[str] = None) -> AgentHistorySnapshot:

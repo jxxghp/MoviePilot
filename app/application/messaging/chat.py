@@ -188,6 +188,21 @@ class AgentHistoryTurnCommit:
 
 
 @dataclass(frozen=True, slots=True)
+class AgentHistoryMessageReplacement:
+    """
+    基于同一会话实例和已读取版本完整替换既有消息，不通过追加制造重复身份。
+
+    :param message_id: 必须已存在且被本批输入映射引用的目标 wire ID
+    :param expected_message_json: 执行前捕获的完整目标消息 JSON，不能在冲突后换成新值
+    :param replacement_message_json: 完整新消息 JSON，空正文及空集合按原值生效
+    """
+
+    message_id: str
+    expected_message_json: str
+    replacement_message_json: str
+
+
+@dataclass(frozen=True, slots=True)
 class AgentHistoryAdmission:
     """
     持久化准入返回值，只能在事务成功提交后交给业务执行方。
@@ -273,13 +288,15 @@ class AgentHistoryRepository(Protocol):
 
     def commit_turns(self, version: AgentHistoryVersion,
                      commits: tuple[AgentHistoryTurnCommit, ...],
-                     messages: list[dict[str, object]]) -> AgentHistorySnapshot:
+                     messages: list[dict[str, object]], *,
+                     replacements: tuple[AgentHistoryMessageReplacement, ...] = ()) -> AgentHistorySnapshot:
         """
         在一次展示 CAS 中原子提交主运行内多个输入各自的有序映射。
 
         :param version: 主运行准入绑定的实际行实例
         :param commits: 普通及 steering 输入的独立映射，最多 100 项且不得重复
         :param messages: 全部待提交输入涉及的展示行，必须覆盖映射且没有无归属行
+        :param replacements: 同事务完整替换的既有目标；非空时必须匹配捕获版本且不重试
         :return: 成功提交后同一版本的展示及指定输入回执
         :raises AgentHistoryConflictError: 准入、映射、历史实例或已有提交内容冲突
         """
@@ -1000,6 +1017,7 @@ class AgentChatPersistenceService:
     async def async_commit_history_turns(
         self, *, version: AgentHistoryVersion, commits: tuple[AgentHistoryTurnCommit, ...],
         messages: list[dict[str, object]],
+        replacements: tuple[AgentHistoryMessageReplacement, ...] = (),
     ) -> AgentHistorySnapshot:
         """
         在一次展示提交中保存主运行内各输入的独立回执映射。
@@ -1007,11 +1025,12 @@ class AgentChatPersistenceService:
         :param version: 主运行准入绑定的实际会话实例
         :param commits: 普通及 steering 输入各自的有序 wire 身份映射
         :param messages: 覆盖所有映射且不存在无归属行的最终展示
+        :param replacements: 捕获版本下既有消息的完整替换，与追加及回执一次提交
         :return: 整批展示及回执成功提交后的冻结快照
         """
         repository = self._require_history_repository()
         return await self._run_operation(
-            version.session_id, lambda: repository.commit_turns(version, commits, messages),
+            version.session_id, lambda: repository.commit_turns(version, commits, messages, replacements=replacements),
         )
 
     async def async_replace_history(
