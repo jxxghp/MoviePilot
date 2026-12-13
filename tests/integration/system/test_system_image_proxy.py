@@ -1216,3 +1216,87 @@ def test_fetch_image_adds_nosniff_to_not_modified_response():
     assert response.status_code == 304
     assert response.headers["content-type"] == "image/jpeg"
     assert response.headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_fetch_image_does_not_write_disk_cache_when_use_cache_disabled(
+    isolated_image_cache: ImageHelper,
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    """
+    use_cache=False 时不得向磁盘缓存写入图片，避免关闭全局图片缓存后持续落盘或污染缓存。
+    """
+    private_content = _image_bytes("PNG", color=(255, 0, 0))
+    public_content = _image_bytes("PNG", color=(0, 0, 255))
+    response = Mock(status_code=200, content=private_content)
+    transport = _FakeImageTransport(sync_response=response, async_response=response)
+    configure_image_ports(transport=transport, internal_address=_FakeInternalAddress())
+    url = "https://images.example/private/poster.png"
+    cache_key = ImageHelper._prepare_cache_path(url)
+
+    if mode == "sync":
+        first = isolated_image_cache.fetch_image_with_mime_type(
+            url, use_cache=False, cookies="session=private",
+        )
+    else:
+        first = await isolated_image_cache.async_fetch_image_with_mime_type(
+            url, use_cache=False, cookies="session=private",
+        )
+
+    assert first == (private_content, "image/png")
+    assert isolated_image_cache.file_cache.get(cache_key, region="images") is None
+    assert not list((tmp_path / "images").rglob("*"))
+
+    # 后续开启缓存请求同一地址时，不应命中先前 use_cache=False 拉取的响应。
+    response.content = public_content
+    if mode == "sync":
+        second = isolated_image_cache.fetch_image_with_mime_type(url, use_cache=True)
+    else:
+        second = await isolated_image_cache.async_fetch_image_with_mime_type(url, use_cache=True)
+
+    assert second == (public_content, "image/png")
+    assert len(transport.sync_calls + transport.async_calls) == 2
+    assert isolated_image_cache.file_cache.get(cache_key, region="images") == public_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("global_image_cache", [False, True])
+async def test_cache_img_endpoint_respects_global_image_cache_setting(
+    isolated_image_cache: ImageHelper,
+    tmp_path: Path,
+    global_image_cache: bool,
+) -> None:
+    """
+    /cache/image 端点仅在 GLOBAL_IMAGE_CACHE 开启时把图片写入本地磁盘缓存。
+    """
+    content = _image_bytes("PNG")
+    response_obj = Mock(status_code=200, content=content)
+    transport = _FakeImageTransport(async_response=response_obj)
+    configure_image_ports(transport=transport, internal_address=_FakeInternalAddress())
+    url = "https://image.tmdb.org/t/p/w500/cache-toggle.png"
+    cache_key = ImageHelper._prepare_cache_path(url)
+
+    with patch.object(
+        system_endpoint,
+        "get_runtime_settings",
+        return_value={"GLOBAL_IMAGE_CACHE": global_image_cache},
+    ), patch.object(
+        system_endpoint.SecurityUtils,
+        "is_safe_image_url_async",
+        new=AsyncMock(return_value=True),
+    ), patch.object(
+        system_endpoint,
+        "ImageHelper",
+        return_value=isolated_image_cache,
+    ):
+        result = await system_endpoint.cache_img(url=url, _=SimpleNamespace())
+
+    assert result is not None
+    assert result.body == content
+    if global_image_cache:
+        assert isolated_image_cache.file_cache.get(cache_key, region="images") == content
+    else:
+        assert isolated_image_cache.file_cache.get(cache_key, region="images") is None
+        assert not list((tmp_path / "images").rglob("*"))
