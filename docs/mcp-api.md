@@ -41,6 +41,12 @@
 `supports_date_filter: true`。该字段用于客户端判断后端能力，不新增 MCP operation；未提供边界时
 `days` 的旧行为不变。
 
+### 电视剧单集标识
+
+`media.detail`（`GET /api/v1/media/{media_id}`）返回的 `data.season_info[].episodes[].id`
+是单集在来源中的标识。IMDb 使用带 `tt` 前缀的字符串，TMDB 使用整数，缺失时为 `null`。
+季内集号请读取 `episode_number`。
+
 ### 已有的跨来源 TMDB 对应关系
 
 登录用户可通过 `GET /api/v1/media/mapping` 查询非 TMDB 影视来源已有的对应关系，
