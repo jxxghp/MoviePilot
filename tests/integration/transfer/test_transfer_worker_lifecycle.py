@@ -1382,3 +1382,82 @@ def test_close_release_db_block_respects_deadline_and_keeps_heartbeat() -> None:
     assert chain.close_workers(timeout_seconds=1) is True
     assert heartbeat.is_alive() is False
     assert chain._lease_release_thread is None
+
+
+def test_heartbeat_uses_batch_repository_and_handles_lost_and_transient_errors() -> None:
+    """
+    仓储提供批量续租时应一次性续期全部任务，移除失联租约且在瞬态错误时保留未超期任务。
+    """
+    chain = _build_chain()
+
+    class _BatchAdmissions:
+        """
+        仅暴露批量续租方法的轻量仓储替身，用于验证队列批量续租与失败收敛路径。
+        """
+
+        def __init__(self) -> None:
+            """
+            初始化调用记录和受控响应。
+            """
+            self.calls: list[tuple[str, dict[str, str], int]] = []
+            self.result: set[str] = set()
+            self.error: Exception | None = None
+            self.on_call = None
+
+        def heartbeat_batch(self, *, owner_id: str, leases: dict[str, str], lease_seconds: int) -> set[str]:
+            """
+            记录批量续租参数并返回预设续期集合或抛出模拟数据库错误。
+            """
+            self.calls.append((owner_id, dict(leases), lease_seconds))
+            if self.on_call:
+                self.on_call()
+            if self.error is not None:
+                raise self.error
+            return set(self.result)
+
+    admissions = _BatchAdmissions()
+    chain._transfer_admissions = admissions
+
+    # 空租约集合直接返回，不触发数据库调用
+    chain._TransferChain__heartbeat_owned_leases()
+    assert admissions.calls == []
+
+    now = time.monotonic()
+    chain._owned_leases = {
+        "alive": ("tok-alive", now + 1),
+        "lost": ("tok-lost", now + 1),
+        "finished-concurrently": ("tok-done", now + 1),
+    }
+    chain._queued_lease_tokens = {("lost", "tok-lost")}
+    admissions.result = {"alive"}
+    admissions.on_call = lambda: chain._owned_leases.pop("finished-concurrently", None)
+
+    chain._TransferChain__heartbeat_owned_leases()
+
+    assert len(admissions.calls) == 1
+    assert admissions.calls[0][0] == "worker-owner"
+    assert set(admissions.calls[0][1]) == {"alive", "lost", "finished-concurrently"}
+    assert "alive" in chain._owned_leases
+    assert chain._owned_leases["alive"][1] > now + 1
+    assert "lost" not in chain._owned_leases
+    assert ("lost", "tok-lost") not in chain._queued_lease_tokens
+    assert "finished-concurrently" not in chain._owned_leases
+
+    # 批量数据库错误：仅移除已过本地期限的任务，未超期任务保留等待下轮续期
+    admissions.on_call = None
+    admissions.error = RuntimeError("database is locked")
+    chain._owned_leases = {
+        "expired": ("tok-expired", time.monotonic() - 1),
+        "still-valid": ("tok-valid", time.monotonic() + 60),
+    }
+    chain._TransferChain__heartbeat_owned_leases()
+
+    assert "expired" not in chain._owned_leases
+    assert "still-valid" in chain._owned_leases
+
+    # 所有待续期任务均已超期时直接遗忘且不额外输出汇总重试日志
+    chain._owned_leases = {
+        "all-expired": ("tok-all-expired", time.monotonic() - 1),
+    }
+    chain._TransferChain__heartbeat_owned_leases()
+    assert chain._owned_leases == {}
