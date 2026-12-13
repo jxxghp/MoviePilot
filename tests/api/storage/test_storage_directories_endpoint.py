@@ -2,9 +2,16 @@
 存储目录与存储选项查询接口测试。
 """
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from app.api.endpoints import storage
 from app.api.endpoints.storage import directory_settings, storage_options
+from app.schemas.file import FileItem
 from app.schemas.system import StorageConf, TransferDirectoryConf
 
 
@@ -82,7 +89,6 @@ def test_instance_metadata_schema_rejects_credentials() -> None:
     """
     卡片保存模型拒绝连接配置字段，避免客户端意外发送过期凭据。
     """
-    import pytest
     from pydantic import ValidationError
 
     from app.schemas.storage import StorageInstanceSettings
@@ -97,7 +103,6 @@ def test_instance_save_is_admin_only_and_returns_safe_options() -> None:
     """
     import asyncio
     import inspect
-    from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     from app.api.dependencies.auth import get_current_active_superuser
@@ -126,10 +131,8 @@ def test_instance_save_validation_failure_returns_422() -> None:
     重复 ID 或改变类型等业务校验错误明确返回给客户端，不误报保存成功。
     """
     import asyncio
-    from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    import pytest
     from fastapi import HTTPException
 
     from app.api.endpoints.storage import save_storage_instances
@@ -158,3 +161,40 @@ def test_catalog_includes_configured_plugin_types_once_without_credentials() -> 
     assert matching[0].name == "plugin-drive"
     assert matching[0].remote is True
     assert "secret" not in matching[0].model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_directory_name_filter_precedes_pagination() -> None:
+    """
+    通过实际管理路由验证尾部文件、目录、大小写和通配符，分页总数只计算匹配项。
+    """
+    app = FastAPI()
+    app.include_router(storage.router, prefix="/storage")
+    app.dependency_overrides[storage.get_current_active_manage_user] = lambda: SimpleNamespace(is_superuser=True)
+    entries = [FileItem(name=f"part-{i}.txt", type="file") for i in range(205)]
+    entries.extend([
+        FileItem(name="Z[剧]1.MKV", type="file", path="/media/Z[剧]1.MKV", fileid="tail"),
+        FileItem(name="Z[剧]2.mkv", type="file"),
+        FileItem(name="Z[剧]3", type="dir"),
+    ])
+    directory = {"storage": "local", "path": "/media/", "type": "dir"}
+    params = {"page": 1, "count": 200, "sort": "name"}
+    with patch.object(storage.StorageChain, "list_files", return_value=entries):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            initial = await client.post("/storage/list", json=directory, params=params)
+            matches = await client.post("/storage/list", json=directory, params={**params, "keyword": "*[[]剧]*"})
+            pattern = {"keyword": "Z[[]剧]?.mkv", "count": 1, "sort": "name"}
+            second = await client.post("/storage/list", json=directory, params={**pattern, "page": 2})
+            exact = await client.post("/storage/list", json=directory, params={**pattern, "case_sensitive": True})
+            restored = await client.post("/storage/list", json=directory)
+
+    assert len(initial.json()["data"]) == 200
+    assert not any(row["fileid"] == "tail" for row in initial.json()["data"])
+    assert matches.headers["X-Total-Count"] == "3"
+    assert matches.json()["data"][0]["fileid"] == "tail"
+    assert matches.json()["data"][2]["type"] == "dir"
+    assert second.headers["X-Total-Count"] == "2"
+    assert [row["name"] for row in second.json()["data"]] == ["Z[剧]2.mkv"]
+    assert exact.headers["X-Total-Count"] == "1"
+    assert exact.json()["data"][0]["name"] == "Z[剧]2.mkv"
+    assert len(restored.json()["data"]) == 208

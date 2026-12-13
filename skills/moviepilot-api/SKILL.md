@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 86
+version: 87
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -244,6 +244,11 @@ Never provide a URL, method, authentication header, API key, or access token.
 Never fall back to a retired tool name or `moviepilot tool` MCP command. If an
 operation is not listed in this skill, do not simulate it through arbitrary HTTP;
 use a more specific skill or explain that the structured operation is unavailable.
+
+For `storage.list`, use `keyword` with a whole-name glob such as `*title*` or
+`S01E??.mkv`. Matching is case-insensitive within the current directory and
+precedes pagination. The file manager's `case_sensitive` option is unavailable
+on the Agent route.
 
 For SMB organization, keep the source `FileItem.storage` and share-relative
 `path` together. Downloader task paths mapped to SMB retain the `smb:` prefix;

@@ -201,6 +201,11 @@ Emby 系使用实际查询用户在当前剧集或季上的 `UserData.UnplayedIt
 每条结果包含服务器配置名 `server`、可播放条目标识 `item_id` 和签名海报地址 `image`，供 App
 在播放前精确读取同一服务器的电视剧季集或单曲清单。
 
+文件管理通过 `POST /api/v1/storage/list` 提交目录 `FileItem`。服务端仅匹配当前目录的直接子项，
+按名称或修改时间排序后再按 `page`、`count` 分页，`X-Total-Count` 返回匹配总数。省略两个分页参数时返回完整列表。
+`keyword` 为完整名称的通配符模式，如 `*片名*`、`S01E??.mkv`，字面量 `[` 写为 `[[]`。
+默认忽略大小写，管理端可传 `case_sensitive=true`。Agent 的 `storage.list` 保持原有目录权限与参数。
+
 `POST /api/v1/mediaserver/stream-ticket` 仅供已登录的管理用户使用，接收文件管理器选中的
 `FileItem` 和 `media_type=video|audio`。接口再次核验用户的存储目录范围，只接受本地支持的视频、音频或 `.strm` 文件，并返回绑定当前用户、
 六小时后失效且不包含明文路径的 `file.` 条目标识。文件被替换或当前登录用户不匹配时票据失效。

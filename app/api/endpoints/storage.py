@@ -232,18 +232,22 @@ def list_files(
     _: ApiPrincipal = Depends(get_current_active_manage_user),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
+    case_sensitive: bool = False,
 ) -> Any:
     """
-    查询当前目录下所有目录和文件
+    在完整的当前目录中按名称匹配，再排序并按需分页。
 
     :param fileitem: 文件项
     :param sort: 排序方式，name:按名称排序，time:按修改时间排序
     :param keyword: 通配符过滤，支持 * 和 ?，如 *.mkv、movie?.*
     :param _: 依赖注入的已登录管理身份，仅用于权限校验
-    :return: 所有目录和文件
+    :param page: 从 1 开始的结果页码，和 count 同时省略时返回全部匹配项
+    :param count: 每页匹配条数
+    :param case_sensitive: 名称匹配是否区分大小写，默认忽略大小写
+    :return: 当前目录中匹配的文件和目录
     """
     fileitem = _ensure_manage_storage_item(fileitem, _)
-    return _list_files(fileitem=fileitem, sort=sort, keyword=keyword)
+    return _list_files(fileitem=fileitem, sort=sort, keyword=keyword, case_sensitive=case_sensitive)
 
 
 def _list_files(
@@ -251,14 +255,21 @@ def _list_files(
     fileitem: _SchemaFileItem,
     sort: Optional[str],
     keyword: Optional[str],
+    case_sensitive: bool = False,
 ) -> List[_SchemaFileItem]:
     """
     执行目录查询、通配符过滤和稳定排序，供管理端与 Agent 安全入口复用。
+
+    :param fileitem: 已完成权限校验的目录项
+    :param sort: 名称或修改时间排序
+    :param keyword: 完整文件名的通配符模式
+    :param case_sensitive: 是否区分大小写，Agent 入口沿用默认行为
+    :return: 分页前的全部匹配项
     """
     file_list = StorageChain().list_files(fileitem)
     if file_list:
         if keyword:
-            _pat = re.compile(fnmatch.translate(keyword), re.IGNORECASE)
+            _pat = re.compile(fnmatch.translate(keyword), 0 if case_sensitive else re.IGNORECASE)
             file_list = [f for f in file_list if _pat.match(f.name or "")]
         if sort == "name":
             file_list.sort(key=lambda x: text_tools.natural_sort_key(x.name or ""))
