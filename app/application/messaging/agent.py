@@ -1620,60 +1620,63 @@ def _build_traditional_web_agent_stream(
             )
         )
 
-    async def event_generator() -> AsyncIterator[dict[str, Any]]:
+    ready = asyncio.Event()
+    events: list[dict[str, Any]] = []
+
+    async def collect_and_save() -> None:
         """
-        等待传统消息结果并投影为传输无关事件。
+        在同一个应用任务中收集和保存。展示就绪后立即通知 SSE，落库仍由该任务负责。
         """
-        yield {"type": "start", "session_id": session_id}
-        collection_task = asyncio.create_task(
-            collect_web_agent_traditional_events(
+        try:
+            collected = await collect_web_agent_traditional_events(
                 text=prompt,
                 current_user=current_user,
                 original_message_id=command.original_message_id,
                 original_chat_id=command.original_chat_id,
             )
-        )
+            display_messages.append(build_web_agent_display_message_from_events(collected))
+            events.extend(collected)
+        except Exception as err:
+            logger.error(f"WebAgent传统消息链路执行失败: {str(err)}", exc_info=True)
+            events.append({"type": "error", "message": "智能助手执行失败，请稍后重试"})
+            return
+        finally:
+            ready.set()
+
         try:
-            while True:
+            await save_web_agent_display_snapshot(
+                session_id=session_id,
+                current_user=current_user,
+                messages=display_messages,
+                client_session_id=command.session_id or session_id,
+                service=service,
+                persistence=persistence,
+                append=True,
+            )
+        except Exception as err:
+            logger.error(f"保存WebAgent传统消息快照失败: {str(err)}")
+
+    # 在返回响应前交给应用管理。关闭时若任务在首次调度前被取消，也要唤醒等待方。
+    owner = create_web_agent_background_task(collect_and_save())
+    owner.add_done_callback(lambda _: ready.set())
+
+    async def event_generator() -> AsyncIterator[dict[str, Any]]:
+        """
+        仅等待回执就绪，断线或取消读取不会向正在执行的命令传播取消。
+        """
+        yield {"type": "start", "session_id": session_id}
+        try:
+            while not ready.is_set():
                 try:
-                    events = await asyncio.wait_for(
-                        asyncio.shield(collection_task),
-                        timeout=WEB_AGENT_STREAM_HEARTBEAT_SECONDS,
-                    )
-                    break
+                    await asyncio.wait_for(ready.wait(), timeout=WEB_AGENT_STREAM_HEARTBEAT_SECONDS)
                 except asyncio.TimeoutError:
                     if await is_disconnected():
-                        collection_task.cancel()
                         return
                     yield {"type": "heartbeat"}
         except asyncio.CancelledError:
             return
-        finally:
-            if not collection_task.done():
-                collection_task.cancel()
-                await asyncio.gather(collection_task, return_exceptions=True)
-
-        display_messages.append(build_web_agent_display_message_from_events(events))
-
-        async def save_display_snapshot() -> None:
-            """
-            后台保存传统消息展示快照，不阻塞事件流终态。
-            """
-            try:
-                await save_web_agent_display_snapshot(
-                    session_id=session_id,
-                    current_user=current_user,
-                    messages=display_messages,
-                    client_session_id=command.session_id or session_id,
-                    service=service,
-                    persistence=persistence,
-                    append=True,
-                )
-            except Exception as err:
-                logger.error(f"保存WebAgent传统消息快照失败: {str(err)}")
-
-        create_web_agent_background_task(save_display_snapshot())
-        await asyncio.sleep(0)
+        if owner.cancelled():
+            return
         for event in events:
             yield copy.deepcopy(event)
             if await is_disconnected():

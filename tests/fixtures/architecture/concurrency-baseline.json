@@ -301,8 +301,7 @@
   },
   "app/application/messaging/agent.py:asyncio.create_task": {
     "owners": {
-      "WebAgentEventPublisher.__init__": 1,
-      "_build_traditional_web_agent_stream.event_generator": 1
+      "WebAgentEventPublisher.__init__": 1
     },
     "target": "asyncio.create_task"
   },

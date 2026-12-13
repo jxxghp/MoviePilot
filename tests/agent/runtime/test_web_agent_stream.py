@@ -2624,9 +2624,9 @@ def test_web_agent_traditional_stream_keeps_alive_and_saves_after_done():
     assert snapshot_finished.wait(timeout=1)
 
 
-def test_web_agent_traditional_stream_drains_collection_on_cancellation():
+def test_web_agent_traditional_stream_saves_after_reader_cancellation():
     """
-    传统 SSE 被取消时必须等待请求级 collection 子任务完成清理。
+    传统 SSE 客户端断开后仍应由应用任务所有者完成收集并安排历史保存。
     """
     payload = schemas.AgentWebChatRequest(text="/状态", session_id="traditional-cancel")
     request = SimpleNamespace(is_disconnected=AsyncMock(return_value=False))
@@ -2634,25 +2634,20 @@ def test_web_agent_traditional_stream_drains_collection_on_cancellation():
 
     async def scenario():
         """
-        取消正在等待的 SSE 读取，并观察 collection 的清理时序。
+        取消 SSE 消费并观察独立传统任务仍能取得终态。
         """
         started = asyncio.Event()
-        cancelling = asyncio.Event()
-        release_cleanup = asyncio.Event()
-        cleanup_finished = asyncio.Event()
+        release_collection = asyncio.Event()
+        collection_finished = asyncio.Event()
 
         async def blocked_collect(**_kwargs):
             """
-            阻塞传统消息收集，并在取消后等待测试释放清理。
+            阻塞传统消息收集，等待测试模拟消息链路完成。
             """
             started.set()
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                cancelling.set()
-                await release_cleanup.wait()
-                cleanup_finished.set()
-                raise
+            await release_collection.wait()
+            collection_finished.set()
+            return [{"type": "delta", "content": "结果已收集"}]
 
         with (
             patch(
@@ -2675,6 +2670,10 @@ def test_web_agent_traditional_stream_drains_collection_on_cancellation():
                 "app.application.messaging.agent.collect_web_agent_traditional_events",
                 side_effect=blocked_collect,
             ),
+            patch(
+                "app.application.messaging.agent.save_web_agent_display_snapshot",
+                new_callable=AsyncMock,
+            ) as save_snapshot,
         ):
             response = await web_agent_stream(payload, request, user)
             iterator = response.body_iterator.__aiter__()
@@ -2682,16 +2681,82 @@ def test_web_agent_traditional_stream_drains_collection_on_cancellation():
             pending_chunk = asyncio.create_task(anext(iterator))
             await asyncio.wait_for(started.wait(), timeout=1)
             pending_chunk.cancel()
-            await asyncio.wait_for(cancelling.wait(), timeout=1)
-            assert pending_chunk.done() is False
-            assert cleanup_finished.is_set() is False
-
-            release_cleanup.set()
             result = await asyncio.gather(pending_chunk, return_exceptions=True)
             assert isinstance(result[0], StopAsyncIteration)
-            assert cleanup_finished.is_set() is True
+            assert collection_finished.is_set() is False
+
+            release_collection.set()
+            await wait_web_agent_background_tasks()
+            assert collection_finished.is_set() is True
+            save_snapshot.assert_awaited_once()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("outcome", ["unconsumed", "timeout", "shutdown", "disconnect"])
+async def test_web_agent_traditional_execution_before_first_frame(outcome: str) -> None:
+    """
+    验证未读首帧时的执行归属、业务超时终态、应用关停和心跳探测断线。
+
+    :param outcome: 受控的业务结果或传输中断时机
+    """
+    payload = schemas.AgentWebChatRequest(text="/状态", session_id="traditional-unconsumed")
+    request = SimpleNamespace(is_disconnected=AsyncMock(return_value=outcome == "disconnect"))
+    user = SimpleNamespace(id=1, name="admin", is_superuser=True)
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def collect(**_kwargs):
+        """
+        通过屏障区分客户端关闭和应用关闭，超时异常不得被作为保活信号吞掉。
+        """
+        started.set()
+        try:
+            if outcome == "timeout":
+                raise TimeoutError("internal timeout details")
+            await release.wait()
+            return [{"type": "delta", "content": "结果已收集"}]
+        finally:
+            finished.set()
+
+    with (
+        patch.object(agent_application, "WEB_AGENT_STREAM_HEARTBEAT_SECONDS", 0.01),
+        patch.object(agent_application, "is_web_agent_traditional_message", return_value=True),
+        patch.object(agent_application, "ensure_web_agent_command_allowed", return_value=None),
+        patch.object(agent_application, "get_web_agent_unknown_command_message", return_value=None),
+        patch.object(agent_application, "build_web_agent_session_id_async", return_value="web-agent:traditional"),
+        patch.object(agent_application, "collect_web_agent_traditional_events", side_effect=collect) as collector,
+        patch.object(agent_application, "save_web_agent_display_snapshot", new_callable=AsyncMock) as save_snapshot,
+    ):
+        response = await web_agent_stream(payload, request, user)
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            if outcome == "shutdown":
+                await agent_application.shutdown_web_agent_background_tasks()
+                assert finished.is_set()
+            elif outcome != "unconsumed":
+                async with asyncio.timeout(1):
+                    body = "".join([chunk async for chunk in response.body_iterator])
+                if outcome == "timeout":
+                    assert '"type": "error"' in body
+                    assert body.count('"type": "done"') == 1
+                    assert "internal timeout details" not in body
+                else:
+                    assert '"type": "done"' not in body
+                    assert not finished.is_set()
+        finally:
+            release.set()
+            await asyncio.wait_for(wait_web_agent_background_tasks(), timeout=1)
+
+    collector.assert_awaited_once()
+    assert finished.is_set()
+    if outcome in {"unconsumed", "disconnect"}:
+        save_snapshot.assert_awaited_once()
+        assert [row["content"] for row in save_snapshot.await_args.kwargs["messages"]] == ["/状态", "结果已收集"]
+    else:
+        save_snapshot.assert_not_awaited()
 
 
 def test_web_agent_stream_sends_done_before_snapshot_persistence_finishes():
