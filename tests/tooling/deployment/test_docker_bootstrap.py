@@ -66,15 +66,30 @@ def test_dockerfile_control_bundle_build_checks_fail_closed() -> None:
         "COPY --link --from=prepare_control /bundle/rootfs/ /" in dockerfile
     )
     assert 'ENTRYPOINT [ "/usr/bin/tini", "-g", "--", "/entrypoint.sh" ]' in dockerfile
-    assert "CMD /usr/bin/curl -fsS" in dockerfile
-    assert '"http://127.0.0.1:${PORT:-3001}/health/ready"' in dockerfile
-    assert "system/global?token=moviepilot" not in dockerfile
     assert (
         "for control_script in "
         '/bundle/rootfs/usr/local/lib/moviepilot/control/*.sh; do '
         'bash -n "${control_script}" || exit 1; done'
         in dockerfile
     )
+
+
+def test_docker_healthcheck_bounds_curl_before_docker_timeout() -> None:
+    """
+    探针应由 curl 直接执行，在 Docker 强制终止前自行超时，避免留下阻塞的子进程。
+    """
+    dockerfile = (ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
+    healthcheck = next(
+        line for line in dockerfile.splitlines() if line.startswith("HEALTHCHECK ")
+    )
+    options, command = healthcheck.split(" CMD ", 1)
+
+    assert "--timeout=5s" in options.split()
+    assert command == (
+        "exec /usr/bin/curl -fsS --connect-timeout 2 --max-time 3 "
+        '"http://127.0.0.1:${PORT:-3001}/health/ready" >/dev/null'
+    )
+    assert "system/global?token=moviepilot" not in dockerfile
 
 
 def test_update_sync_selects_target_interpreter_runtime_group(tmp_path: Path) -> None:
