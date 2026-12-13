@@ -673,6 +673,65 @@ def test_lazy_v2_read_protects_exact_existing_owner_without_creating_or_claiming
         assert sorted(row.history_protected for row in rows) == [False, True]
 
 
+def test_first_versioned_read_preserves_legacy_activity_and_summary(history) -> None:
+    """
+    首次打开旧历史只升级保护并归一相同消息，不能触发改名、重排或刷新清理期限。
+
+    :param history: 独占数据库的事务仓库与会话工厂
+    """
+    repository, factory = history
+    message = _message("old", "不应生成新标题", role="user")
+    timestamp = "2001-01-01 00:00:00"
+    with factory.begin() as session:
+        session.add(AgentChat(
+            session_id="archive", user_id="alice", display_messages=[message, message],
+            title=None, preview="保留原预览", message_count=2, created_at=timestamp, updated_at=timestamp,
+        ))
+    first = repository.read_session("archive", "alice", ())
+    assert first is not None
+    assert (first.summary.updated_at, first.summary.title) == (timestamp, None)
+    assert first.summary.message_count == 1
+    assert json.loads(first.messages_json) == [message]
+    assert repository.read_session("archive", "alice", ()) == first
+    with factory() as session:
+        chat = session.get(AgentChat, first.version.chat_id)
+        assert chat.history_protected and chat.history_key
+        assert chat.display_messages == [message] and chat.message_count == 1
+        assert (chat.updated_at, chat.title, chat.preview) == (timestamp, None, "保留原预览")
+
+
+def test_first_versioned_read_retries_with_concurrent_append(history, monkeypatch) -> None:
+    """
+    首次保护前另一事务追加消息时重新读取，避免用旧展示覆盖最新消息。
+
+    :param history: 真实短事务仓库和独立会话工厂
+    :param monkeypatch: 在保护更新发出前提交另一个写者
+    """
+    repository, factory = history
+    with factory.begin() as session:
+        AgentChatOper(session).append_display_messages("race", "alice", [_message("first")])
+    original = chat_oper_module.execute_dml
+    attempts = []
+
+    def append_before_update(db, statement, execution_options=None):
+        """
+        第一次更新前用独立会话追加，记录原更新和重试实际影响的行数。
+        """
+        if not attempts:
+            with monkeypatch.context() as patcher, factory.begin() as writer:
+                patcher.setattr(chat_oper_module, "execute_dml", original)
+                AgentChatOper(writer).append_display_messages("race", "alice", [_message("second")])
+        affected = original(db, statement, execution_options)
+        attempts.append(affected)
+        return affected
+
+    monkeypatch.setattr(chat_oper_module, "execute_dml", append_before_update)
+    current = repository.read_session("race", "alice", ())
+    assert attempts == [0, 1]
+    assert json.loads(current.messages_json) == [_message("first"), _message("second")]
+    assert repository.read_session("race", "alice", ()) == current
+
+
 def test_legacy_ensure_keeps_bound_row_and_distinguishes_null_empty_and_other_users(history):
     """
     后插入遗留重复行也不替代规范绑定；匿名写入不能复用另一主体的记录。

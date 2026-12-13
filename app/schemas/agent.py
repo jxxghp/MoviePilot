@@ -130,7 +130,7 @@ class AgentHistoryMetadata(_AgentHistoryContract):
 
 class AgentHistoryCapabilities(_AgentHistoryContract):
     """
-    只有全部发送与写入路径接齐后才能宣告历史版本，目前默认不启用。
+    可协商的完整历史版本由部署显式提供，缺省对象不宣告任何版本。
     """
 
     history_versions: list[Literal[2]] = Field(default_factory=list, max_length=1, description="当前可完整使用的协议版本；空列表表示尚未启用")

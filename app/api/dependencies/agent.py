@@ -55,11 +55,11 @@ def is_agent_history_json_content_type(value: Optional[str]) -> bool:
 
 def get_agent_history_capabilities() -> AgentHistoryCapabilities:
     """
-    返回当前部署的完整历史能力；所有发送与写者接齐前保持关闭。
+    宣告可显式协商的历史版本，未携带版本头的请求仍使用旧版。
 
     :return: 只读静态能力，不初始化服务或创建会话
     """
-    return AgentHistoryCapabilities()
+    return AgentHistoryCapabilities(history_versions=[2])
 
 
 def get_agent_history_version(

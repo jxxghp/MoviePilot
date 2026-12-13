@@ -339,32 +339,34 @@ Agent/MCP 网关要求更新对象非空，且拒绝把 `***` 等宿主脱敏占
 工具事件沿用 `tool_id` 与 `assistant_message_id`，跨 steering 后仍更新原助手段。
 全流结束收口所有助手段；缺少终态的结构化工具标为 `error`，旧文本提示保留完成兼容。
 
-### WebAgent 版本历史（接线中）
+### WebAgent 版本历史
 
-认证只读入口 `GET /api/v1/message/agent/history-capabilities` 返回标准信封中的
-`{"history_versions":[]}`。当前部署尚未启用历史 v2；显式携带
-`X-MoviePilot-Agent-History: 2` 的准备、读取及替换请求返回 `501`，不创建会话或写展示。
-发送和按钮回调也拒绝 v2；以下基础路由仅在隔离测试注入能力后执行，不能据此开启客户端业务。
-这些 REST 路由不增加 MCP operation。
+登录后通过 `GET /api/v1/message/agent/history-capabilities` 查询能力。返回信封的 `data` 为
+`{"history_versions":[2]}` 时，客户端可以显式发送 `X-MoviePilot-Agent-History: 2` 并核对响应同名确认头。
+旧服务返回空列表或没有能力入口时，新请求沿用 v1。已协商的轮次如果缺少确认头或历史元数据，应保留待确认内容并提示重新读取。
+未携带版本头的请求继续使用 v1。未启用该能力的服务收到显式 v2 请求时返回 `501`。
+以下路径相对 `/api/v1`，仅用于 REST，不增加 MCP operation。
 
-| 基础路由 | 已实现合同（生产能力仍关闭） |
+| 路由 | 版本 2 行为 |
 | --- | --- |
-| `POST /message/agent/sessions/prepare` | 严格正文只有 `session_id`。按可信用户准备规范实例，来源和首次别名仅补缺，不接纳业务输入。 |
-| `GET /message/agent/sessions/{session_id}` | 同行读取消息、摘要及 `history_meta`；重复查询参数 `client_turn_id` 最多 100 个不同的规范 UUID，不截断。 |
-| `PUT /message/agent/sessions/{session_id}/display` | 必须提供 `expected_display_epoch`、规范十进制字符串 `expected_display_revision` 及完整 `messages`；过期条件返回 `409`，不盲重试。 |
+| `POST /message/agent/sessions/prepare` | 正文只有 `session_id`。新会话首发前准备实例，保存首次别名，不执行对话。 |
+| `GET /message/agent/sessions/{session_id}` | 用规范 ID 打开已有会话。首次读取开启版本保护，保留原活动时间和标题，缺失时不创建。重复查询参数 `client_turn_id` 最多 100 个不同的规范 UUID。 |
+| `POST /message/agent/stream` | 普通输入、运行中补充、选择续流和传统命令均携带 `session_id`、独立的 `client_turn_id` 和 `expected_display_epoch`。重复的已准入轮次只回放回执。同一轮次的执行参数或实例冲突返回 `409`。 |
+| `POST /message/agent/callback` | 携带同样的身份字段和原按钮数据。现代选择返回 `selection_message_id` 和反馈回执，后续流使用另一轮次。传统按钮只转换命令，不生成执行回执。 |
+| `PUT /message/agent/sessions/{session_id}/display` | 显式编辑必须提供 `expected_display_epoch`、规范十进制字符串 `expected_display_revision` 和完整 `messages`。过期条件返回 `409`，不自动重试。 |
 
-`history_meta` 包含 `version:2`、`display_epoch`、字符串 `display_revision` 和按请求顺序返回的
-`turn_receipts`。缺失回执为 `unknown`；`accepted` 只表示已准入且结果未知；`committed` 的
-`message_ids` 与 `commit_revision` 必须和展示同一事务提交。`done`、queued、断流或
-`is_processing=false` 均不是落库确认，也不授权重新执行业务。v2 不按用户名或管理员查看权认领其他主体的会话。
+`history_meta` 包含 `version:2`、`display_epoch`、字符串 `display_revision` 和按查询顺序返回的
+`turn_receipts`。缺失回执为 `unknown`，`accepted` 仅表示已准入。仅在同一实例的历史快照中看到
+`committed` 且展示版本达到 `commit_revision` 后，才能按 `message_ids` 合并并移除本地待确认内容。
+`done`、排队、断流或 `is_processing=false` 均不能证明已保存，也不授权重新执行。恢复只读历史，不自动重发或覆盖整段展示。
+需要继续选择操作时，先按原续流轮次核对，现代选择还须显式复查执行领取状态。已领取时只读历史。
 
-明确 v2 请求的成功、认证失败及校验错误均保留同名确认头、`Vary` 和 `Cache-Control: no-store`；
-CORS 暴露 History 与既有 Control 头。未知/重复协商头，以及未协商却发送新增历史字段，返回 `400`。
-严格嵌套展示拒绝重复 wire ID、未知字段和非有限数值。标题省略或 `null` 保留原值，显式空白按本次展示重新生成；
-空消息列表明确清空。已经受保护的会话通过旧无版本 PUT 替换时返回 `428`，普通写竞争为 `409`；
-尚未保护的 v1 会话沿用既有合同，v1 响应不泄露新元数据。
-
-实际发送、steering、choice、传统收集器、Web 写者和三端恢复尚未贯通；不得把基础路由或测试能力注入当作完整恢复支持。
+版本 2 按当前主体和会话实例校验归属，用户名或管理员查看权限不授予其他主体的轮次操作权。
+显式协商的成功、认证失败和校验错误响应均保留确认头、`Vary` 和 `Cache-Control: no-store`。
+CORS 暴露 History 与既有 Control 头。未知或重复协商头、未经协商的新增历史字段返回 `400`。
+严格展示请求拒绝重复消息 ID、未知字段和非有限数值。标题省略或 `null` 保留原值，显式空白按本次展示重新生成。
+消息列表为空表示明确清空。受保护会话的无版本 PUT 返回 `428`，普通写竞争返回 `409`。
+尚未保护的 v1 会话沿用既有合同，v1 响应不包含新元数据。
 
 ### 资源搜索诊断
 

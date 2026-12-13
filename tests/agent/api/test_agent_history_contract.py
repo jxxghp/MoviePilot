@@ -202,7 +202,7 @@ def test_metadata_rejects_more_than_one_hundred_receipts():
 
 def test_capabilities_default_to_disabled_and_never_accept_other_versions():
     """
-    基础 DTO 不宣告尚未接完的发送能力，显式能力只能包含一个原生整数 2。
+    空能力对象不隐式开启协商，显式能力只能包含一个原生整数 2。
     """
     assert AgentHistoryCapabilities().model_dump() == {"history_versions": []}
     assert AgentHistoryCapabilities(history_versions=[2]).model_dump() == {"history_versions": [2]}
@@ -256,7 +256,7 @@ async def history_http(tmp_path, monkeypatch):
     """
     在独占文件数据库装配真实 facade、worker、查询服务与主应用 HTTP 边界。
 
-    只替换认证主体和静态能力，数据库提交及响应模型使用生产实现。
+    隔离认证主体和外围运行时，能力协商、数据库提交及响应模型使用生产实现。
 
     :param tmp_path: pytest 外置 basetemp 下的独占目录
     :param monkeypatch: 自动恢复运行时与纯业务入口探针
@@ -345,7 +345,6 @@ async def history_http(tmp_path, monkeypatch):
     app.dependency_overrides[get_current_active_user] = principal
     app.dependency_overrides[get_agent_chat_service] = query_service
     app.dependency_overrides[get_agent_chat_persistence] = lambda: persistence
-    app.dependency_overrides[get_agent_history_capabilities] = lambda: AgentHistoryCapabilities(history_versions=[2])
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test.invalid") as client:
         try:
             yield SimpleNamespace(client=client, app=app, persistence=persistence, sessions=sessions)
@@ -378,17 +377,26 @@ def _assert_history_headers(response):
 
 
 @pytest.mark.asyncio
-async def test_http_capabilities_are_authenticated_read_only_and_default_disabled(history_http):
+async def test_http_capabilities_advertise_v2_without_side_effects(history_http) -> None:
     """
-    生产能力保持空列表；认证、只读及部署关闭均由真实 ASGI 验证。
+    真实部署依赖宣告版本 2，未协商请求继续使用旧合同，查询本身不创建会话。
+
+    :param history_http: 使用独占数据库与正式路由的异步 HTTP 夹具
     """
-    history_http.app.dependency_overrides.pop(get_agent_history_capabilities)
     response = await history_http.client.get(f"{API_PREFIX}/history-capabilities")
-    assert response.json() == {"success": True, "message": "", "data": {"history_versions": []}}
+    assert response.status_code == 200
+    assert response.json() == {"success": True, "message": "", "data": {"history_versions": [2]}}
+    assert response.headers["Cache-Control"] == "no-store"
+    assert HISTORY_HEADER not in response.headers
     rejected = await history_http.client.get(
         f"{API_PREFIX}/history-capabilities", headers={"X-Test-Principal": "anonymous"},
     )
     assert rejected.status_code == 401
+    with history_http.sessions() as session:
+        assert list(session.scalars(select(AgentChat))) == []
+    history_http.app.dependency_overrides[get_agent_history_capabilities] = lambda: AgentHistoryCapabilities()
+    unavailable = await history_http.client.get(f"{API_PREFIX}/history-capabilities")
+    assert unavailable.json()["data"] == {"history_versions": []}
     disabled = await history_http.client.post(
         f"{API_PREFIX}/sessions/prepare", json={"session_id": "disabled"}, headers={HISTORY_HEADER: "2"},
     )
@@ -803,7 +811,7 @@ async def test_http_non_json_media_types_keep_framework_validation_without_write
 @pytest.mark.asyncio
 async def test_http_negotiated_extension_json_uses_strict_cas_and_disabled_gate(history_http):
     """
-    显式版本 2 的扩展 JSON 使用严格模型和原子 CAS；生产关闭能力时仍准确 501。
+    显式版本 2 的扩展 JSON 使用严格模型和原子 CAS，关闭能力时仍准确返回 501。
     """
     detail = await _prepare_http(history_http)
     url = f"{API_PREFIX}/sessions/{detail['session_id']}/display"
@@ -820,7 +828,7 @@ async def test_http_negotiated_extension_json_uses_strict_cas_and_disabled_gate(
     assert saved.status_code == 200, saved.text
     assert saved.json()["data"]["messages"][0]["id"] == "vendor"
     _assert_history_headers(saved)
-    history_http.app.dependency_overrides.pop(get_agent_history_capabilities)
+    history_http.app.dependency_overrides[get_agent_history_capabilities] = lambda: AgentHistoryCapabilities()
     disabled = await history_http.client.put(url, content=json.dumps(body), headers=headers)
     assert disabled.status_code == 501
     _assert_history_headers(disabled)
@@ -839,7 +847,7 @@ async def test_http_negotiated_extension_json_incomplete_senders_never_execute(
     扩展 JSON 的显式版本 2 在能力关闭时报 501，在能力开启且缺少必填身份时报 422，均不执行业务。
     """
     if not enabled:
-        history_http.app.dependency_overrides.pop(get_agent_history_capabilities)
+        history_http.app.dependency_overrides[get_agent_history_capabilities] = lambda: AgentHistoryCapabilities()
     business = AsyncMock(side_effect=AssertionError("业务不应执行"))
     monkeypatch.setattr(agent_endpoint.web_agent_application, "build_web_agent_stream", business)
     monkeypatch.setattr(agent_endpoint.web_agent_application, "resolve_and_save_web_agent_choice", business)
@@ -906,13 +914,161 @@ def _parse_sse_events(body: str) -> list[dict]:
 
 
 @pytest.mark.asyncio
-async def test_http_v2_stream_admits_commits_replays_and_rejects_conflicts(history_http, monkeypatch):
+async def test_history_ignores_other_owners_retired_epochs_and_cancelled_tasks(history_http):
     """
-    版本 2 主对话流在执行前完成持久化准入，结束原子提交回执；相同轮次仅回放不重跑，参数或实例冲突 409。
+    旧实例和其他主体的后台任务不阻止当前会话结束轮询，同一实例最后一个任务退出才清除忙碌状态。
+
+    :param history_http: 使用独立数据库和真实路由的测试环境
     """
     from app.application.messaging import agent as web_agent_app
 
-    detail = await _prepare_http(history_http, seed="v2-stream-main")
+    session = await _prepare_http(history_http, seed="recreated")
+    session_id = session["session_id"]
+    epoch = session["history_meta"]["display_epoch"]
+    tasks = []
+
+    async def processing():
+        """从当前账号的版本 2 详情读取处理中标志。"""
+        response = await history_http.client.get(f"{API_PREFIX}/sessions/{session_id}", headers={HISTORY_HEADER: "2"})
+        return response.json()["data"]["is_processing"]
+
+    def start(user_id, instance):
+        """登记指定主体和实例的后台任务，交由测试统一收尾。"""
+        task = web_agent_app.create_web_agent_background_task(
+            asyncio.Event().wait(), session_id=session_id, user_id=user_id, epoch=instance,
+        )
+        tasks.append(task)
+        return task
+
+    try:
+        start("2", epoch)
+        start("1", _uuid(501))
+        assert await processing() is False
+        first = start("1", epoch)
+        second = start("1", epoch)
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        assert await processing() is True
+        second.cancel()
+        await asyncio.gather(second, return_exceptions=True)
+        assert await processing() is False
+        start("1", None)
+        assert await processing() is True
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert await processing() is False
+
+
+@pytest.mark.parametrize("traditional", [False, True], ids=["model", "command"])
+@pytest.mark.asyncio
+async def test_history_stays_busy_until_background_display_is_saved(history_http, monkeypatch, traditional: bool) -> None:
+    """
+    第二台设备没有轮次编号。流已结束但展示尚未提交时，它必须继续轮询直到读到最终回复。
+
+    :param history_http: 使用独立数据库和真实路由的测试环境
+    :param monkeypatch: 在真实写入前暂停，并在旧快照读取后放行
+    :param traditional: 同时覆盖普通对话和传统命令收集器
+    """
+    from app.application.messaging import agent as web_agent_app
+
+    session = await _prepare_http(history_http, seed="saving")
+    other = await _prepare_http(history_http, seed="unrelated")
+    session_id = session["session_id"]
+    url = f"{API_PREFIX}/sessions/{session_id}"
+    headers = {HISTORY_HEADER: "2"}
+    saving = asyncio.Event()
+    release = asyncio.Event()
+    persistence = history_http.persistence
+    commit = persistence.async_commit_history_turns
+    read = persistence.async_read_history_session
+
+    async def delayed_commit(**kwargs):
+        """等另一客户端读取历史时再提交展示和回执。"""
+        saving.set()
+        await asyncio.wait_for(release.wait(), timeout=10)
+        return await commit(**kwargs)
+
+    async def read_before_commit(**kwargs):
+        """固定先读取旧快照、后完成后台写入、最后构造响应的并发顺序。"""
+        snapshot = await read(**kwargs)
+        release.set()
+        await web_agent_app.wait_web_agent_background_tasks()
+        return snapshot
+
+    async def answer(**kwargs):
+        """模拟已结束的模型调用，使用真实消息事件和持久化流程。"""
+        kwargs["output_callback"]("最终结果")
+
+    manager = SimpleNamespace(
+        is_session_busy=lambda _sid: False, process_message=answer,
+        submit_steering_message=AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(web_agent_app.agent_application, "get_running_agent_manager", lambda: manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_web_agent_type", lambda: object)
+    monkeypatch.setattr(web_agent_app, "get_api_runtime_config_snapshot", lambda: SimpleNamespace(ai_agent_enable=True))
+    monkeypatch.setattr(web_agent_app, "bind_web_agent_user_session", lambda _uid, _sid: None)
+    monkeypatch.setattr(web_agent_app, "ensure_web_agent_command_allowed", lambda _user: None)
+    monkeypatch.setattr(web_agent_app, "get_web_agent_unknown_command_message", lambda _text: None)
+    monkeypatch.setattr(web_agent_app, "collect_web_agent_traditional_events", AsyncMock(
+        return_value=[{"type": "delta", "content": "最终结果"}],
+    ))
+    monkeypatch.setattr(persistence, "async_commit_history_turns", delayed_commit)
+    try:
+        response = await history_http.client.post(f"{API_PREFIX}/stream", headers=headers, json={
+            "session_id": session_id, "client_turn_id": _uuid(500),
+            "expected_display_epoch": session["history_meta"]["display_epoch"],
+            "text": "/refresh" if traditional else "问题",
+        })
+        assert response.status_code == 200 and _parse_sse_events(response.text)[-1]["type"] == "done"
+        await asyncio.wait_for(saving.wait(), timeout=3)
+        unrelated = await history_http.client.get(f"{API_PREFIX}/sessions/{other['session_id']}", headers=headers)
+        assert unrelated.json()["data"]["is_processing"] is False
+        pending = (await history_http.client.get(url, headers=headers)).json()["data"]
+        assert pending["messages"] == [] and pending["history_meta"]["turn_receipts"] == []
+        assert pending["is_processing"] is True
+        legacy = (await history_http.client.get(url)).json()["data"]
+        assert legacy["is_processing"] is True and "history_meta" not in legacy
+        with monkeypatch.context() as patcher:
+            patcher.setattr(persistence, "async_read_history_session", read_before_commit)
+            racing = (await history_http.client.get(url, headers=headers)).json()["data"]
+        assert racing["messages"] == [] and racing["is_processing"] is True
+    finally:
+        release.set()
+        await web_agent_app.wait_web_agent_background_tasks()
+    final = (await history_http.client.get(url, headers=headers)).json()["data"]
+    assert final["is_processing"] is False
+    assert final["messages"][-1]["content"] == "最终结果"
+    assert (await history_http.client.get(url)).json()["data"]["is_processing"] is False
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "legacy"])
+@pytest.mark.asyncio
+async def test_http_v2_stream_admits_commits_replays_and_rejects_conflicts(history_http, monkeypatch, existing: bool) -> None:
+    """
+    新旧会话都在执行前完成轮次准入，结束后原子提交回执。重复请求仅回放，参数或实例冲突返回 409。
+
+    :param history_http: 使用正式历史协商依赖和独立数据库的 HTTP 夹具
+    :param monkeypatch: 隔离外部模型和会话注册
+    :param existing: 旧版有内容的会话直接读取，新会话显式准备
+    """
+    from app.application.messaging import agent as web_agent_app
+
+    if existing:
+        saved = await history_http.client.put(
+            f"{API_PREFIX}/sessions/legacy/display",
+            json={"messages": [{"id": "old", "role": "user", "content": "你好", "createdAt": 1}]},
+        )
+        assert saved.status_code == 200 and saved.json()["success"]
+        opened = await history_http.client.get(f"{API_PREFIX}/sessions/legacy", headers={HISTORY_HEADER: "2"})
+        _assert_history_headers(opened)
+        detail = opened.json()["data"]
+        assert [message["id"] for message in detail["messages"]] == ["old"]
+        stale = await history_http.client.put(f"{API_PREFIX}/sessions/legacy/display", json={"messages": []})
+        assert stale.status_code == 428
+    else:
+        detail = await _prepare_http(history_http, seed="v2-stream-main")
     session_id = detail["session_id"]
     epoch = detail["history_meta"]["display_epoch"]
     run_calls: list[str] = []
@@ -975,7 +1131,9 @@ async def test_http_v2_stream_admits_commits_replays_and_rejects_conflicts(histo
     assert receipt["commit_revision"] == data["history_meta"]["display_revision"]
     assert int(receipt["commit_revision"]) > int(detail["history_meta"]["display_revision"])
     assert receipt["message_ids"] == [start["turn"]["input_message_id"], start["assistant_message_id"]]
-    assert [msg["content"] for msg in data["messages"]] == ["你好", "收到回复"]
+    expected_prefix = ["你好"] if existing else []
+    assert [msg["content"] for msg in data["messages"]] == [*expected_prefix, "你好", "收到回复"]
+    assert [msg["id"] for msg in data["messages"]] == (["old"] if existing else []) + receipt["message_ids"]
 
     # 重复提交同一轮次只回放已提交回执，绝不二次执行 Agent。
     replay = await history_http.client.post(f"{API_PREFIX}/stream", json=body, headers={HISTORY_HEADER: "2"})

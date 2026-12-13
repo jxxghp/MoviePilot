@@ -60,14 +60,22 @@ from app.schemas.types import NotificationChannel
 __all__ = ["dispatch_command"]
 
 
-_WEB_AGENT_BACKGROUND_TASKS: set[asyncio.Task[object]] = set()
+# 保留原有停机等待的任务所有权，仅记录展示归属，不保留正文、回执或用户对象。
+_WEB_AGENT_BACKGROUND_TASKS: dict[asyncio.Task[object], tuple[str, str, Optional[str]]] = {}
 
 
 def create_web_agent_background_task(
     coroutine: Coroutine[Any, Any, object],
+    *, session_id: str = "", user_id: str = "", epoch: Optional[str] = None,
 ) -> asyncio.Task[object]:
     """
     登记 Web Agent 后台任务，使应用关闭时可以统一收口。
+
+    :param coroutine: 持有执行及最终展示写入的协程
+    :param session_id: 规范会话标识，留空的任务不参与历史状态查询
+    :param user_id: 执行主体的持久化标识
+    :param epoch: 版本化输入绑定的会话实例，旧版输入不携带实例
+    :return: 由应用托管至最终写入结束的任务
     """
     task = cast(
         asyncio.Task[object],
@@ -76,9 +84,22 @@ def create_web_agent_background_task(
             owner="api.agent.web_execution",
         ),
     )
-    _WEB_AGENT_BACKGROUND_TASKS.add(task)
-    task.add_done_callback(_WEB_AGENT_BACKGROUND_TASKS.discard)
+    _WEB_AGENT_BACKGROUND_TASKS[task] = (session_id, user_id, epoch)
+    task.add_done_callback(_WEB_AGENT_BACKGROUND_TASKS.pop)
     return task
+
+
+def active_web_agent_displays(user_id: str) -> frozenset[tuple[str, Optional[str]]]:
+    """
+    获取当前主体仍在执行或保存的会话实例，避免模型结束后过早停止历史轮询。
+
+    :param user_id: 当前认证主体标识
+    :return: 本进程活跃的会话和实例，持久化的未决回执不能单独证明任务存活
+    """
+    return frozenset(
+        (session_id, epoch) for task, (session_id, owner, epoch) in _WEB_AGENT_BACKGROUND_TASKS.items()
+        if session_id and owner == user_id and not task.done()
+    )
 
 
 async def shutdown_web_agent_background_tasks() -> None:
@@ -1944,7 +1965,10 @@ def _build_traditional_web_agent_stream(
             logger.error(f"保存WebAgent传统消息快照失败: {str(err)}")
 
     # 在返回响应前交给应用管理。关闭时若任务在首次调度前被取消，也要唤醒等待方。
-    owner = create_web_agent_background_task(collect_and_save())
+    owner = create_web_agent_background_task(
+        collect_and_save(), session_id=session_id, user_id=str(current_user.id),
+        epoch=history_turn.version.epoch if history_turn is not None else None,
+    )
     owner.add_done_callback(lambda _: ready.set())
 
     async def event_generator() -> AsyncIterator[dict[str, Any]]:
@@ -2272,7 +2296,10 @@ async def build_web_agent_stream(
         ),
         save_display_snapshot=save_web_agent_display_snapshot,
         split_output=split_web_agent_output,
-        create_background_task=create_web_agent_background_task,
+        create_background_task=partial(
+            create_web_agent_background_task, session_id=session_id, user_id=str(current_user.id),
+            epoch=command.history_turn.version.epoch if command.history_turn is not None else None,
+        ),
         source=WEB_AGENT_SOURCE,
         heartbeat_seconds=WEB_AGENT_STREAM_HEARTBEAT_SECONDS,
         commit_history_turns=_commit_web_agent_history_turns,
