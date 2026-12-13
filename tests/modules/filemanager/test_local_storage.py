@@ -314,3 +314,85 @@ def test_softlink_repair_requires_confirmed_missing_target(
     assert target.is_symlink() and not target.exists()
     assert target.readlink() == original_link
     assert not list(tmp_path.glob(".*.mp"))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(errno.ENOENT, "No such file or directory"),
+        OSError(errno.EIO, "Input/output error"),
+        OSError(errno.EOPNOTSUPP, "Operation not supported"),
+        OSError(errno.ENOTCONN, "Transport endpoint is not connected"),
+        OSError(getattr(errno, "ENOTRECOVERABLE", errno.EPERM), "State not recoverable"),
+        OSError("unexpected os error without errno"),
+    ],
+    ids=["enoent", "eio", "eopnotsupp", "enotconn", "enotrecoverable", "no-errno"],
+)
+def test_non_exdev_move_failure_does_not_fallback_to_copy(tmp_path: Path, error: OSError) -> None:
+    """
+    挂载掉线、I/O 错误或不支持的操作等非 EXDEV 失败必须直接报错，不能降级为全量复制。
+    """
+    source = tmp_path / "mount-source.mkv"
+    target = tmp_path / "mount-target.mkv"
+    source.write_bytes(b"remote-mount-media")
+    storage = _make_storage()
+
+    with (
+        patch.object(local_storage_module.os, "replace", side_effect=error),
+        patch.object(
+            storage,
+            "_write_atomically",
+            side_effect=AssertionError("非 EXDEV 移动失败不应触发降级复制"),
+        ) as fallback_copy,
+        patch.object(local_storage_module.logger, "error") as error_log,
+    ):
+        result = storage.move(
+            schemas.FileItem(path=source.as_posix()),
+            tmp_path,
+            target.name,
+        )
+
+    assert result is False
+    assert source.read_bytes() == b"remote-mount-media"
+    assert not target.exists()
+    fallback_copy.assert_not_called()
+    error_log.assert_called_once()
+
+
+def test_exdev_move_fallback_logs_warning(tmp_path: Path) -> None:
+    """
+    真正触发 EXDEV 跨文件系统降级复制时，应输出 warning 日志便于排查磁盘写入来源。
+    """
+    source = tmp_path / "exdev-source.mkv"
+    target = tmp_path / "exdev-target.mkv"
+    source.write_bytes(b"cross-device-payload")
+    storage = _make_storage()
+    real_replace = local_storage_module.os.replace
+
+    def _exdev_for_source(src_path, dst_path, *args, **kwargs):
+        """
+        仅对源到目标的直接替换注入 EXDEV，放行降级路径里的临时文件替换。
+        """
+        if Path(src_path) == source:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real_replace(src_path, dst_path, *args, **kwargs)
+
+    with (
+        patch.object(
+            local_storage_module.LocalStorage,
+            "_LocalStorage__should_show_progress",
+            return_value=False,
+        ),
+        patch.object(local_storage_module.os, "replace", side_effect=_exdev_for_source),
+        patch.object(local_storage_module.logger, "warning") as warning_log,
+    ):
+        result = storage.move(
+            schemas.FileItem(path=source.as_posix()),
+            tmp_path,
+            target.name,
+        )
+
+    assert result is True
+    assert not source.exists()
+    assert target.read_bytes() == b"cross-device-payload"
+    warning_log.assert_called_once()
