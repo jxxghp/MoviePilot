@@ -1,5 +1,5 @@
 """
-_PluginBase 自有数据库钩子与插件 SDK 数据库入口。
+_PluginBase 数据目录与自有数据库钩子。
 """
 
 from __future__ import annotations
@@ -79,7 +79,7 @@ def _isolate_plugin_databases():
 @pytest.fixture
 def plugin_data_root(tmp_path, monkeypatch) -> Path:
     """
-    把插件数据库文件隔离到进程私有的临时目录。
+    把插件数据目录和自有数据库隔离到用例私有的临时目录。
     """
     root = tmp_path / "plugins"
     monkeypatch.setattr(
@@ -88,6 +88,38 @@ def plugin_data_root(tmp_path, monkeypatch) -> Path:
         lambda key, default=None: root if key == "PLUGIN_DATA_PATH" else default,
     )
     return root
+
+
+def test_get_data_path_creates_and_reuses_plugin_directories(plugin_data_root: Path) -> None:
+    """
+    默认使用插件类名，显式标识可指定其他插件，重复获取时沿用已有目录。
+
+    :param plugin_data_root: 隔离的插件数据根目录
+    """
+    plugin = _SamplePlugin()
+    default = plugin.get_data_path()
+    assert default == plugin_data_root / "_SamplePlugin"
+    assert default.is_dir()
+    assert plugin.get_data_path("") == default
+
+    other = plugin.get_data_path("Other-Plugin")
+    assert other == plugin_data_root / "Other-Plugin"
+    assert other.is_dir()
+    assert plugin.get_data_path("Other-Plugin") == other
+
+
+def test_get_data_path_rejects_invalid_ids_before_creation(plugin_data_root: Path) -> None:
+    """
+    非法插件标识应在创建任何目录前被拒绝，数据根内外都不留残余。
+
+    :param plugin_data_root: 隔离的插件数据根目录
+    """
+    plugin = _SamplePlugin()
+    absolute = plugin_data_root.parent / "absolute"
+    for plugin_id in (".", "..", "../outside", "a/b", r"a\b", r"C:\x", str(absolute)):
+        with pytest.raises(ValueError):
+            plugin.get_data_path(plugin_id)
+    assert not any(plugin_data_root.parent.iterdir())
 
 
 def test_database_declaration_hooks_default_to_no_declaration():

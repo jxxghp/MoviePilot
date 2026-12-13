@@ -15,6 +15,7 @@ from app.db.plugin.container import PluginDatabaseHandle
 from app.db.plugin.registry import get_database as get_plugin_database
 from app.domain.plugin import plugin_notification_icon_reference
 from app.runtime.events import EventManager
+from app.runtime.extensions.plugin.datadir import resolve_plugin_data_directory
 from app.schemas.message import Message
 from app.schemas.types import MessageType, NotificationChannel
 from app.sdk.config import settings
@@ -373,13 +374,16 @@ class _PluginBase(metaclass=ABCMeta):
 
     def get_data_path(self, plugin_id: Optional[str] = None) -> Path:
         """
-        获取插件数据保存目录
+        按宿主的插件标识规则获取数据目录，目录不存在时自动创建。
+
+        :param plugin_id: 插件标识，省略或传入空字符串时使用当前插件类名
+        :return: 插件的数据保存目录
+        :raises ValueError: 插件标识不是合法的单层目录名
         """
         if not plugin_id:
             plugin_id = self.__class__.__name__
-        data_path: Path = settings.PLUGIN_DATA_PATH / f"{plugin_id}"
-        if not data_path.exists():
-            data_path.mkdir(parents=True)
+        data_path: Path = resolve_plugin_data_directory(plugin_id)
+        data_path.mkdir(parents=True, exist_ok=True)
         return data_path
 
     def get_database(self, plugin_id: Optional[str] = None) -> PluginDatabaseHandle:
