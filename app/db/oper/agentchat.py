@@ -517,6 +517,14 @@ class AgentChatOper(DbOper):
     ) -> Optional[AgentHistorySnapshot]:
         """
         对协商 v2 的实际会话惰性开启保护，不创建缺失行或按用户名推断归属。
+
+        首次读取只在原版本上归一重复消息并开启保护，保留列表排序、清理时间和原摘要。
+
+        :param session_id: 规范会话标识
+        :param user_id: 已认证的会话所有者标识
+        :param turn_ids: 需要读取回执的客户端轮次标识
+        :return: 同行历史快照，找不到对应会话时返回 None
+        :raises AgentHistoryWriteConflictError: 读取后有并发更新或会话被删除重建
         """
         if not user_id or not session_id or len(turn_ids) > 100 or len(set(turn_ids)) != len(turn_ids):
             raise ValueError("历史读取需要精确主体、会话及至多 100 个独立轮次")
@@ -526,11 +534,17 @@ class AgentChatOper(DbOper):
         if chat is None:
             return None
         if not chat.history_protected:
-            chat = self._stage_display(chat, self._unique_history_messages(chat.display_messages or []))
-            self._db.execute(update(AgentChat).where(AgentChat.id == chat.id).values(
+            messages = self._unique_history_messages(chat.display_messages or [])
+            affected = execute_dml(self._db, update(AgentChat).where(
+                AgentChat.id == chat.id, AgentChat.display_epoch == chat.display_epoch,
+                AgentChat.display_revision == chat.display_revision,
+            ).values(
                 history_protected=True, history_key=self._history_key(session_id, user_id),
-            ))
-            self._db.flush()
+                display_revision=chat.display_revision + 1, display_messages=messages, message_count=len(messages),
+            ), {"synchronize_session": False})
+            if affected != 1:
+                raise AgentHistoryWriteConflictError("开启历史保护时会话已变化，请重新读取")
+            self._db.refresh(chat)
         return self._history_snapshot(chat, turn_ids)
 
     def read_history(self, version: AgentHistoryVersion, turn_ids: tuple[str, ...]) -> AgentHistorySnapshot:

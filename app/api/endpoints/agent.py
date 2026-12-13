@@ -715,7 +715,7 @@ async def get_agent_chat_history_capabilities(
     认证后只读查询部署能力，不创建历史或取得执行资格。
 
     :param current_user: 已认证的当前用户
-    :param capabilities: 静态完整协议能力，生产目前保持空列表
+    :param capabilities: 当前部署允许客户端显式协商的历史版本
     :return: 标准信封中的能力列表
     """
     return _SchemaResponse(success=True, data=capabilities)
@@ -762,20 +762,41 @@ def _history_meta(
     )
 
 
+def _history_processing(
+    session_id: str, user_id: str, before: frozenset[tuple[str, Optional[str]]], epoch: Optional[str] = None,
+) -> bool:
+    """
+    查询前后的任务均需考虑，防止读到旧展示后写入恰好结束，客户端便停止轮询。
+
+    :param session_id: 已核对访问权限的规范会话
+    :param user_id: 当前主体标识
+    :param before: 读取历史前仍在执行或保存的会话实例
+    :param epoch: 版本 2 记录的实际实例，避免删除重建后继承旧写入状态
+    :return: 是否仍需轮询以确认展示更新
+    """
+    manager = agent_application.get_running_agent_manager()
+    if manager and manager.is_session_busy(session_id):
+        return True
+    active = before | web_agent_application.active_web_agent_displays(user_id)
+    return any(key == session_id and (epoch is None or instance is None or instance == epoch)
+               for key, instance in active)
+
+
 def _history_detail(
     snapshot: AgentHistorySnapshot,
     client_turn_ids: tuple[str, ...] = (),
+    before: frozenset[tuple[str, Optional[str]]] = frozenset(),
 ) -> AgentHistorySessionDetail:
     """
     仅从一个冻结同行快照构造严格历史，缺失回执明确映射 unknown。
 
     :param snapshot: 仓库在同一行投影的消息、版本、摘要和指定输入回执
     :param client_turn_ids: 本次请求顺序，不额外返回未请求输入
+    :param before: 读取开始前仍由后台任务负责的展示
     :return: 完整类型化协议 2 详情；运行忙碌状态仅是独立提示
     """
     version = snapshot.version
     summary = snapshot.summary
-    manager = agent_application.get_running_agent_manager()
     return AgentHistorySessionDetail(
         id=version.chat_id, session_id=version.session_id, user_id=version.user_id,
         client_session_id=summary.client_session_id, title=summary.title,
@@ -784,7 +805,7 @@ def _history_detail(
         created_at=summary.created_at, updated_at=summary.updated_at,
         messages=[AgentHistoryMessage.model_validate(message)
                   for message in normalize_display_timestamps(json.loads(snapshot.messages_json))],
-        is_processing=bool(manager and manager.is_session_busy(version.session_id)),
+        is_processing=_history_processing(version.session_id, version.user_id or "", before, version.epoch),
         history_meta=_history_meta(snapshot, client_turn_ids),
     )
 
@@ -874,6 +895,8 @@ async def get_agent_chat_session(
     :param client_turn_id: 原始有序查询参数；版本 2 只接受最多一百个不同规范 UUID
     :return: 会话详情
     """
+    user_id = str(current_user.id)
+    before = web_agent_application.active_web_agent_displays(user_id)
     if history_version == 2:
         requested = _history_requested_ids(client_turn_id)
         try:
@@ -884,7 +907,7 @@ async def get_agent_chat_session(
             raise HTTPException(status_code=409, detail="会话历史已变化，请重新读取") from error
         if snapshot is None:
             raise HTTPException(status_code=404, detail="会话不存在或无权访问")
-        return _SchemaResponse(success=True, data=_history_detail(snapshot, requested))
+        return _SchemaResponse(success=True, data=_history_detail(snapshot, requested, before))
     if isinstance(client_turn_id, list) and client_turn_id:
         raise HTTPException(status_code=400, detail="输入回执查询必须显式协商版本 2")
     chat = await web_agent_application.get_accessible_agent_chat(service, session_id, current_user)
@@ -905,8 +928,7 @@ async def get_agent_chat_session(
                 current_user,
             )
     if not chat:
-        manager = agent_application.get_running_agent_manager()
-        if manager and manager.is_session_busy(server_session_id):
+        if _history_processing(server_session_id, user_id, before):
             return _SchemaResponse(
                 success=True,
                 data={
@@ -918,8 +940,7 @@ async def get_agent_chat_session(
             )
         return _SchemaResponse(success=False, message="会话不存在或无权访问")
     data = service.to_detail(chat).model_dump()
-    manager = agent_application.get_running_agent_manager()
-    data["is_processing"] = bool(manager and manager.is_session_busy(chat.session_id))
+    data["is_processing"] = _history_processing(chat.session_id, user_id, before)
     return _SchemaResponse(success=True, data=data)
 
 
