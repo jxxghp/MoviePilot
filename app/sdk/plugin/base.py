@@ -374,7 +374,11 @@ class _PluginBase(metaclass=ABCMeta):
 
     def get_data_path(self, plugin_id: Optional[str] = None) -> Path:
         """
-        获取插件数据保存目录
+        按宿主的插件标识规则获取数据目录，目录不存在时自动创建。
+
+        :param plugin_id: 插件标识，省略或传入空字符串时使用当前插件类名
+        :return: 插件的数据保存目录
+        :raises ValueError: 插件标识不是合法的单层目录名
         """
         if not plugin_id:
             plugin_id = self.__class__.__name__
