@@ -6,7 +6,9 @@ import json
 from collections.abc import AsyncIterable, Iterable
 from typing import Any
 
+import anyio
 from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 SSE_HEADERS = {
     "Cache-Control": "no-cache, no-transform",
@@ -39,6 +41,28 @@ def encode_named_event(event: str, payload: dict[str, Any]) -> str:
     )
 
 
+class _ClosingSSEResponse(StreamingResponse):
+    """
+    在 ASGI 响应退出、客户端断线或发送取消后立即关闭底层异步事件迭代器。
+
+    Starlette 的 ``StreamingResponse`` 在客户端于 ``send()`` 期间断开时不会主动
+    调用 ``body_iterator.aclose()``，导致下游异步生成器滞留到垃圾回收才释放；
+    本子类在响应退出时以屏蔽取消作用域立即收尾，确保发布器及时关闭。
+    """
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """
+        发送 SSE 响应并在结束、断线或取消后立即关闭底层异步迭代器。
+        """
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if callable(aclose):
+                with anyio.CancelScope(shield=True):
+                    await aclose()
+
+
 def build_sse_response(
     content: AsyncIterable[str] | Iterable[str],
     *,
@@ -51,7 +75,7 @@ def build_sse_response(
     :param headers: 协议附加响应头；同名项覆盖默认头，None 表示使用默认值
     :return: 交给 HTTP 框架消费和关闭的流式响应
     """
-    return StreamingResponse(
+    return _ClosingSSEResponse(
         content,
         media_type="text/event-stream",
         headers={**SSE_HEADERS, **(headers or {})},

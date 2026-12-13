@@ -568,7 +568,7 @@ def _build_web_agent_event_generator(
                 yield event
                 if event.get("type") == "done":
                     break
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, GeneratorExit):
             disconnected = True
             return
         finally:

@@ -1168,6 +1168,9 @@ async def _web_agent_stream_impl(
     service: Optional[AgentChatService] = None,
     persistence: Optional[AgentChatPersistenceService] = None,
     history_turn: Optional[WebAgentHistoryTurnContext] = None,
+    admit_history_turn: Optional[
+        Callable[[], Coroutine[Any, Any, tuple[Optional[WebAgentHistoryTurnContext], Optional[dict[str, Any]]]]]
+    ] = None,
 ) -> StreamingResponse:
     """
     把 FastAPI 对话请求映射为 Application 事件流并完成 SSE framing。
@@ -1180,6 +1183,7 @@ async def _web_agent_stream_impl(
     :param service: Agent 会话查询服务；未注入时从组合根读取
     :param persistence: Agent 历史持久化服务；未注入时从组合根读取
     :param history_turn: 已提交准入的版本 2 轮次上下文；旧版请求为 None
+    :param admit_history_turn: 版本 2 延迟准入回调，在校验与音频准备后由用例触发
     :return: 浏览器可消费的 SSE 响应
     """
     if not isinstance(service, AgentChatService):
@@ -1218,6 +1222,7 @@ async def _web_agent_stream_impl(
         protected_transport_supported=(getattr(request, "headers", {}).get("X-MoviePilot-Agent-Interaction") == "1"),
         service=service,
         persistence=persistence,
+        admit_history_turn=admit_history_turn,
     )
     locale = LocaleHelper.get_locale_from_request(request)
 
@@ -1225,17 +1230,22 @@ async def _web_agent_stream_impl(
         """
         把 Application 事件编码为浏览器可消费的 SSE 帧。
         """
-        async for event in result.events:
-            event_payload = dict(event)
-            event_type = str(event_payload.pop("type", ""))
-            if event_type == "heartbeat":
-                yield ": heartbeat\n\n"
-                continue
-            yield _build_web_agent_sse(
-                event_type,
-                event_payload,
-                locale=locale,
-            )
+        try:
+            async for event in result.events:
+                event_payload = dict(event)
+                event_type = str(event_payload.pop("type", ""))
+                if event_type == "heartbeat":
+                    yield ": heartbeat\n\n"
+                    continue
+                yield _build_web_agent_sse(
+                    event_type,
+                    event_payload,
+                    locale=locale,
+                )
+        finally:
+            aclose = getattr(result.events, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
     return build_sse_response(
         sse_events(),
@@ -1268,7 +1278,9 @@ async def _handle_web_agent_stream_v2(
     except PermissionError as err:
         raise HTTPException(status_code=404, detail="会话不存在或无权访问") from err
     snapshot = await persistence.async_read_history_session(
-        session_id=session_id, user_id=str(current_user.id),
+        session_id=session_id,
+        user_id=str(current_user.id),
+        client_turn_ids=(payload.client_turn_id,),
     )
     if snapshot is None:
         raise HTTPException(status_code=404, detail="会话不存在或无权访问")
@@ -1297,36 +1309,50 @@ async def _handle_web_agent_stream_v2(
         )
 
     request_digest = _stream_history_digest(session_id, payload)
-    try:
-        admission = await persistence.async_admit_history(
-            version=snapshot.version,
-            client_turn_id=payload.client_turn_id,
-            request_digest=request_digest,
+    if snapshot.receipts:
+        existing = snapshot.receipts[0]
+        if existing.request_digest != request_digest:
+            raise HTTPException(status_code=409, detail="输入身份已绑定另一组执行参数")
+        turn_event = _build_turn_event_payload(
+            AgentHistoryAdmission(snapshot=snapshot, receipt=existing, admitted=False)
         )
-    except AgentHistoryConflictError as err:
-        raise HTTPException(status_code=409, detail=str(err)) from err
-    turn_event = _build_turn_event_payload(admission)
-    if not admission.admitted:
         return _build_replayed_turn_sse(
             session_id=session_id,
             turn_event=turn_event,
             locale=LocaleHelper.get_locale_from_request(request),
         )
-    history_turn = WebAgentHistoryTurnContext(
-        version=admission.snapshot.version,
-        client_turn_id=payload.client_turn_id,
-        request_digest=request_digest,
-        turn_event=turn_event,
-        existing_messages_json=admission.snapshot.messages_json,
-    )
-    return await _web_agent_stream_impl(
-        payload,
-        request,
-        current_user,
-        service=service,
-        persistence=persistence,
-        history_turn=history_turn,
-    )
+
+    async def admit_history_turn() -> tuple[Optional[WebAgentHistoryTurnContext], Optional[dict[str, Any]]]:
+        """
+        在输入校验、就绪检查与音频准备全部完成后再落库轮次准入。
+        """
+        admission = await persistence.async_admit_history(
+            version=snapshot.version,
+            client_turn_id=payload.client_turn_id,
+            request_digest=request_digest,
+        )
+        turn_event = _build_turn_event_payload(admission)
+        if not admission.admitted:
+            return None, turn_event
+        return WebAgentHistoryTurnContext(
+            version=admission.snapshot.version,
+            client_turn_id=payload.client_turn_id,
+            request_digest=request_digest,
+            turn_event=turn_event,
+            existing_messages_json=admission.snapshot.messages_json,
+        ), None
+
+    try:
+        return await _web_agent_stream_impl(
+            payload,
+            request,
+            current_user,
+            service=service,
+            persistence=persistence,
+            admit_history_turn=admit_history_turn,
+        )
+    except AgentHistoryConflictError as err:
+        raise HTTPException(status_code=409, detail=str(err)) from err
 
 
 @router.post(
