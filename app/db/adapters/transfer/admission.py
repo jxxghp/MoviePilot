@@ -3,7 +3,7 @@
 """
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from json import JSONDecodeError
 from typing import Optional
@@ -39,6 +39,7 @@ class TransactionalTransferAdmissionRepository:
     """
 
     _MAX_RECOVERY_SCAN_TASKS = 5000
+    _HEARTBEAT_BATCH_SIZE = 200
     _REPLACEMENT_CONFLICT = (
         "源文件已有活动整理任务或关联整理历史，请等待当前任务结束，或在整理历史中重新整理"
     )
@@ -495,6 +496,58 @@ class TransactionalTransferAdmissionRepository:
             except Exception:
                 transaction.rollback()
                 raise
+
+    def heartbeat_batch(
+            self,
+            *,
+            owner_id: str,
+            leases: Mapping[str, str],
+            lease_seconds: int,
+    ) -> set[str]:
+        """
+        在单次或分批短事务内续期多个有效整理租约，避免队列积压时逐条提交争抢写锁。
+
+        :param owner_id: 当前整理进程标识
+        :param leases: 任务标识到当前租约令牌的映射
+        :param lease_seconds: 续租后有效的租约时长，单位为秒
+        :return: 本次续租成功的任务标识集合
+        """
+        self._validate_claim_arguments(
+            owner_id=owner_id,
+            lease_seconds=lease_seconds,
+        )
+        items = [
+            (task_id, lease_token)
+            for task_id, lease_token in leases.items()
+            if task_id and lease_token
+        ]
+        if not items:
+            return set()
+        now = self._lease_now()
+        now_time = self._format_lease_time(now)
+        lease_expires_at = self._format_lease_time(
+            now + timedelta(seconds=lease_seconds)
+        )
+        renewed: set[str] = set()
+        for offset in range(0, len(items), self._HEARTBEAT_BATCH_SIZE):
+            chunk = items[offset:offset + self._HEARTBEAT_BATCH_SIZE]
+            with self._session_factory() as session:
+                transaction = SqlAlchemyUnitOfWork(session)
+                try:
+                    oper = TransferPendingOper(db=session)
+                    renewed.update(
+                        oper.stage_heartbeat_batch(
+                            owner_id=owner_id,
+                            leases=chunk,
+                            now_time=now_time,
+                            lease_expires_at=lease_expires_at,
+                        )
+                    )
+                    transaction.commit()
+                except Exception:
+                    transaction.rollback()
+                    raise
+        return renewed
 
     def defer_planning(self, *, task_id: str, lease_token: str, error: str,
                        retry_after: int, max_retries: int) -> bool:

@@ -623,10 +623,18 @@ class TransferQueueOwner(_TransferOwnerBase):
     def _TransferChain__heartbeat_owned_leases(self) -> None:
         """
         经 Application Port 续期所有排队中或执行中的任务租约。
+
+        当仓储提供批量续租能力时合并为单次短事务，避免大批文件排队时逐条提交
+        引发 SQLite 写锁雪崩；未提供批量接口的旧替身自动回退单条续租。
         """
         self._TransferChain__ensure_lease_runtime_state()
         with self._worker_state_lock:
             owned_leases = list(self._owned_leases.items())
+        if not owned_leases:
+            return
+        if callable(getattr(type(self._transfer_admissions), "heartbeat_batch", None)):
+            self._heartbeat_owned_leases_batch(owned_leases)
+            return
         for task_id, (lease_token, deadline) in owned_leases:
             try:
                 admission = self._transfer_admissions.heartbeat(
@@ -660,6 +668,58 @@ class TransferQueueOwner(_TransferOwnerBase):
                         lease_token,
                         time.monotonic() + self._WORKER_LEASE_SECONDS,
                     )
+
+    def _heartbeat_owned_leases_batch(
+            self,
+            owned_leases: list[tuple[str, tuple[str, float]]],
+    ) -> None:
+        """
+        在单批短事务中续期本进程持有的全部整理租约，并同步更新本地期限镜像。
+
+        :param owned_leases: 当前待续期的 ``(task_id, (lease_token, deadline))`` 快照列表
+        """
+        try:
+            renewed = self._transfer_admissions.heartbeat_batch(
+                owner_id=self._worker_owner_id,
+                leases={task_id: lease_token for task_id, (lease_token, _) in owned_leases},
+                lease_seconds=self._WORKER_LEASE_SECONDS,
+            )
+        except Exception as err:
+            now_monotonic = time.monotonic()
+            expired_tasks = [
+                (task_id, lease_token)
+                for task_id, (lease_token, deadline) in owned_leases
+                if now_monotonic >= deadline
+            ]
+            for task_id, lease_token in expired_tasks:
+                self._TransferChain__forget_owned_lease(task_id, lease_token)
+                logger.error(
+                    "整理任务租约续期持续失败并已超过本地期限：%s - %s",
+                    task_id,
+                    err,
+                )
+            if len(expired_tasks) < len(owned_leases):
+                logger.error(
+                    "整理任务批量租约续期失败（共 %s 个任务）：%s",
+                    len(owned_leases) - len(expired_tasks),
+                    err,
+                )
+            return
+        next_deadline = time.monotonic() + self._WORKER_LEASE_SECONDS
+        lost_task_ids: list[str] = []
+        with self._worker_state_lock:
+            for task_id, (lease_token, _) in owned_leases:
+                current = self._owned_leases.get(task_id)
+                if not current or current[0] != lease_token:
+                    continue
+                if task_id in renewed:
+                    self._owned_leases[task_id] = (lease_token, next_deadline)
+                else:
+                    self._owned_leases.pop(task_id, None)
+                    self._queued_lease_tokens.discard((task_id, lease_token))
+                    lost_task_ids.append(task_id)
+        for task_id in lost_task_ids:
+            logger.error(f"整理任务租约已失效或被接管：{task_id}")
 
     def _TransferChain__forget_owned_lease(self, task_id: str, lease_token: str) -> None:
         """

@@ -196,3 +196,92 @@ def test_pooled_path_does_not_consume_fallback_quota(monkeypatch):
 
     before, during = asyncio.run(run())
     assert before == during, "池化路径不应消耗回退配额"
+
+
+def test_sqlite_engine_applies_wal_concurrency_pragmas(tmp_path, monkeypatch):
+    """
+    SQLite 同步与异步连接在启用 WAL 时必须应用 busy_timeout、temp_store、NORMAL 同步与日志截断上限。
+    """
+    from sqlalchemy import text
+
+    import app.db.engine as engine_module
+    from app.db.engine import (
+        _SQLITE_WAL_JOURNAL_SIZE_LIMIT_BYTES,
+        _get_sqlite_engine,
+        build_sqlite_engine,
+    )
+
+    db_file = tmp_path / "wal_pragmas.db"
+    real_get_setting = engine_module.get_runtime_setting
+    overrides = {
+        "DB_TIMEOUT": 45,
+        "DB_WAL_ENABLE": True,
+        "DB_SQLITE_URL": lambda driver=None: f"sqlite+{driver}:///{db_file}" if driver else f"sqlite:///{db_file}",
+    }
+    monkeypatch.setattr(
+        engine_module,
+        "get_runtime_setting",
+        lambda name: overrides[name] if name in overrides else real_get_setting(name),
+    )
+
+    sync_engine = build_sqlite_engine(f"sqlite:///{db_file}")
+    try:
+        with sync_engine.connect() as conn:
+            assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+            assert conn.execute(text("PRAGMA busy_timeout")).scalar() == 45_000
+            assert conn.execute(text("PRAGMA temp_store")).scalar() == 2
+            assert conn.execute(text("PRAGMA synchronous")).scalar() == 1
+            assert (
+                conn.execute(text("PRAGMA journal_size_limit")).scalar()
+                == _SQLITE_WAL_JOURNAL_SIZE_LIMIT_BYTES
+            )
+    finally:
+        sync_engine.dispose()
+
+    async def verify_async() -> tuple[int, int, int, int, int]:
+        """
+        核对异步 SQLite 引擎新连接上的运行期 PRAGMA。
+        """
+        async_engine = _get_sqlite_engine(is_async=True, pooled=False)
+        try:
+            async with async_engine.connect() as conn:
+                return (
+                    int((await conn.execute(text("PRAGMA foreign_keys"))).scalar()),
+                    int((await conn.execute(text("PRAGMA busy_timeout"))).scalar()),
+                    int((await conn.execute(text("PRAGMA temp_store"))).scalar()),
+                    int((await conn.execute(text("PRAGMA synchronous"))).scalar()),
+                    int((await conn.execute(text("PRAGMA journal_size_limit"))).scalar()),
+                )
+        finally:
+            await async_engine.dispose()
+
+    assert asyncio.run(verify_async()) == (
+        1,
+        45_000,
+        2,
+        1,
+        _SQLITE_WAL_JOURNAL_SIZE_LIMIT_BYTES,
+    )
+
+
+def test_sqlite_engine_keeps_full_synchronous_when_wal_disabled(tmp_path, monkeypatch):
+    """
+    关闭 WAL 时不得下调 synchronous 级别，仍需配置外键、busy_timeout 与内存临时存储。
+    """
+    from sqlalchemy import text
+
+    from app.db.engine import build_sqlite_engine
+
+    db_file = tmp_path / "delete_pragmas.db"
+    monkeypatch.setattr(settings, "DB_TIMEOUT", 15, raising=False)
+    monkeypatch.setattr(settings, "DB_WAL_ENABLE", False, raising=False)
+
+    engine = build_sqlite_engine(f"sqlite:///{db_file}")
+    try:
+        with engine.connect() as conn:
+            assert conn.execute(text("PRAGMA foreign_keys")).scalar() == 1
+            assert conn.execute(text("PRAGMA busy_timeout")).scalar() == 15_000
+            assert conn.execute(text("PRAGMA temp_store")).scalar() == 2
+            assert conn.execute(text("PRAGMA synchronous")).scalar() == 2
+    finally:
+        engine.dispose()

@@ -12,7 +12,12 @@ from app.application.configuration import (
     get_chain_runtime_config_snapshot,
     get_configured_system_config,
 )
-from app.application.rss import RssHelper, RssLinkResult, ensure_site_rss
+from app.application.rss import (
+    RssHelper,
+    RssLinkResult,
+    ensure_site_rss,
+    extract_rss_torrent_metadata,
+)
 from app.application.site.access import site_resource_access_allowed
 from app.application.site.observation import SiteSearchObservation, capture_site_search_observation
 from app.application.site.protocol import site_domain, torrent_resource_identity
@@ -439,6 +444,7 @@ class TorrentsChain(ChainBase):
             for item in rss_items:
                 if not item.get("title"):
                     continue
+                description, labels = extract_rss_torrent_metadata(item)
                 torrentinfo = TorrentInfo(
                     site=site.get("id"),
                     site_name=site.get("name"),
@@ -452,12 +458,14 @@ class TorrentsChain(ChainBase):
                     site_order=int(site.get("pri") or 0),
                     site_downloader=site.get("downloader"),
                     title=item.get("title"),
+                    description=description,
                     enclosure=item.get("enclosure"),
                     page_url=item.get("link"),
                     size=float(item.get("size") or 0),
                     pubdate=item["pubdate"].strftime("%Y-%m-%d %H:%M:%S") if item.get("pubdate") else None,
                     # RSS 报文不带站点分类，按站点媒体类型补充，否则音乐资源无法进入音乐订阅匹配
                     category=site_media_type.value if site_media_type else None,
+                    labels=labels,
                 )
                 ret_torrents.append(torrentinfo)
         finally:

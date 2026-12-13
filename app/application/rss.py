@@ -3,9 +3,13 @@ RSS 订阅获取、站点链接生成、浏览器回退与资源解析。
 """
 
 import hashlib
+import html
+import re
 import threading
 import time
 import traceback
+from collections import defaultdict, deque
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, List, Literal, Optional, Protocol, Tuple, Union
@@ -223,6 +227,291 @@ def _require_rss_ports() -> Tuple[RssHttpPort, RssBrowserPort, RssParserPort]:
     return _rss_http_port, _rss_browser_port, _rss_parser_port
 
 
+# RSS 副标题与标签提取的字符上限及解析模式，防止整页 HTML 详情污染副标题与缓存体积。
+_RSS_MAX_SUBTITLE_LENGTH = 200
+_RSS_MAX_LABEL_LENGTH = 24
+_RSS_MAX_SUBTITLE_LINES = 3
+_RSS_EXTRA_XML_HINTS = ("<tag", "<label", "<subtitle", "<small_descr", ":attr", "<attr")
+_RSS_ATTR_LABEL_NAMES = frozenset({"tag", "tags", "label", "labels"})
+_RSS_RICH_DESC_MARKERS = (
+    "<img", "<table", "<fieldset", "<iframe", "<script", "<style",
+    "[img]", "[quote]", "mediainfo", "◎译", "◎譯", "◎片", "◎年", "unique id",
+)
+_RSS_LABEL_SPLIT_RE = re.compile(r"[,，、;|/]+")
+_RSS_HTML_BLOCK_BREAK_RE = re.compile(r"(?:<br\s*/?>|</(?:p|div|li|tr|h[1-6])>)", re.IGNORECASE)
+_RSS_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_RSS_HTML_TAG_BADGE_RE = re.compile(
+    r"""<span\b[^>]*class=["'](?:[^"']*[\s_-])?(?:tag|tags|label|labels|badge)(?:[\s_-][^"']*)?["'][^>]*>([^<]{1,40})</span>""",
+    re.IGNORECASE,
+)
+_RSS_SUBTITLE_LINE_RE = re.compile(r"^\s*(?:副标题|副標題|subtitle)\s*[:：]\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+_RSS_TAGS_LINE_RE = re.compile(r"^\s*(?:标签|標籤|tags?)\s*[:：]\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+
+
+def _parse_xml_root(ret_xml: str) -> Any:
+    """
+    以禁用外部实体与网络访问的安全选项解析 RSS/Atom XML，失败时回退到 HTML 节点解析。
+
+    :param ret_xml: 已完成编码修正的 RSS 文档文本
+    :return: 解析后的根节点；无法解析时返回 None
+    """
+    parser = None
+    try:
+        parser = etree.XMLParser(
+            recover=True,
+            strip_cdata=False,
+            resolve_entities=False,
+            no_network=True,
+            huge_tree=False,
+        )
+        return etree.fromstring(ret_xml.encode("utf-8"), parser=parser)
+    except etree.XMLSyntaxError as xml_error:
+        logger.debug(f"XML解析失败：{str(xml_error)}，尝试HTML解析")
+        try:
+            root = etree.HTML(ret_xml)
+            if root is not None:
+                rss_root = root.xpath("//rss | //feed")
+                if rss_root:
+                    return rss_root[0]
+            return root
+        except Exception as err:
+            logger.error(f"HTML解析也失败：{str(err)}")
+            return None
+    except Exception as general_error:
+        logger.error(f"解析RSS时发生未预期错误：{str(general_error)}")
+        return None
+    finally:
+        if parser is not None:
+            try:
+                parser.close()
+            except Exception as close_error:
+                logger.debug(f"关闭解析器时出错：{str(close_error)}")
+            del parser
+
+
+def _normalize_label_tokens(raw_values: Iterable[object]) -> list[str]:
+    """
+    将 RSS 标签文本或字符串序列规整为去重后的非空短标签列表。
+
+    :param raw_values: 原始标签值序列，支持单项标签或逗号、斜杠分隔的标签串
+    :return: 保留首次出现顺序的去重标签列表
+    """
+    labels: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_values:
+        if raw is None:
+            continue
+        if isinstance(raw, (list, tuple, set)):
+            nested = _normalize_label_tokens(raw)
+            for token in nested:
+                lowered = token.casefold()
+                if lowered not in seen:
+                    seen.add(lowered)
+                    labels.append(token)
+            continue
+        text = html.unescape(_RSS_HTML_TAG_RE.sub(" ", str(raw)))
+        for part in _RSS_LABEL_SPLIT_RE.split(text):
+            token = " ".join(part.split()).strip("[]【】()（）")
+            if not token or len(token) > _RSS_MAX_LABEL_LENGTH:
+                continue
+            lowered = token.casefold()
+            if lowered not in seen:
+                seen.add(lowered)
+                labels.append(token)
+    return labels
+
+
+def _clean_rss_subtitle_text(raw: object) -> Optional[str]:
+    """
+    清洗单行 RSS 副标题文本，移除轻量 HTML 标签并限制长度。
+
+    :param raw: 原始副标题或短描述文本
+    :return: 规整后的非空副标题；为空或超出副标题长度上限时返回 None
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    cleaned = " ".join(html.unescape(_RSS_HTML_TAG_RE.sub(" ", raw)).split())
+    if not cleaned or len(cleaned) > _RSS_MAX_SUBTITLE_LENGTH:
+        return None
+    return cleaned
+
+
+def _extract_xml_item_extras(item: Any) -> tuple[Optional[str], list[str]]:
+    """
+    从 RSS/Atom 条目 XML 节点提取显式副标题与标签节点。
+
+    支持 ``<subtitle>``、``<small_descr>``、``<tags>``、``<tag>``、``<labels>``、``<label>``
+    以及 Torznab/Newznab ``<*:attr name="tag|tags|label|labels" value="..."/>``。
+
+    :param item: 单条 ``<item>`` 或 ``<entry>`` XML 元素
+    :return: ``(显式副标题, 规范化标签列表)`` 二元组
+    """
+    subtitle: Optional[str] = None
+    for node in item.xpath('.//*[local-name()="subtitle" or local-name()="small_descr"]'):
+        subtitle = _clean_rss_subtitle_text(getattr(node, "text", None))
+        if subtitle:
+            break
+
+    raw_labels: list[object] = []
+    for node in item.xpath(
+        './/*[local-name()="tags" or local-name()="tag" or local-name()="labels" or local-name()="label"]'
+    ):
+        if len(node) == 0 and getattr(node, "text", None):
+            raw_labels.append(node.text)
+    for node in item.xpath('.//*[local-name()="attr"]'):
+        attr_name = str(node.get("name") or "").strip().casefold()
+        attr_value = node.get("value")
+        if attr_name in _RSS_ATTR_LABEL_NAMES and attr_value:
+            raw_labels.append(attr_value)
+    return subtitle, _normalize_label_tokens(raw_labels)
+
+
+def _attach_xml_item_extras(target: dict[str, Any], item: Any) -> None:
+    """
+    将 XML 条目中存在的显式副标题与标签附加到解析结果字典，缺失时不引入空键。
+    """
+    subtitle, labels = _extract_xml_item_extras(item)
+    if subtitle:
+        target["subtitle"] = subtitle
+    if labels:
+        target["labels"] = labels
+
+
+def _xml_item_identity(node: Any) -> Optional[tuple[str, str]]:
+    """
+    提取单条 XML 条目的标题与资源链接键，用于与 Rust 解析结果精准对齐。
+    """
+    title_nodes = node.xpath(".//title")
+    title = title_nodes[0].text if title_nodes and title_nodes[0].text else ""
+    if not title:
+        return None
+    link_nodes = node.xpath(".//link")
+    link = (
+        link_nodes[0].text
+        if link_nodes and hasattr(link_nodes[0], "text") and link_nodes[0].text
+        else (link_nodes[0].get("href", "") if link_nodes else "")
+    )
+    enclosure_nodes = node.xpath(".//enclosure")
+    enclosure = enclosure_nodes[0].get("url", "") if enclosure_nodes else ""
+    resource = enclosure or link
+    if not resource:
+        return None
+    return title.strip(), resource.strip()
+
+
+def _enrich_rust_rss_items(ret_xml: str, items: list[dict[str, Any]], max_items: int) -> list[dict[str, Any]]:
+    """
+    为 Rust 快速路径返回的 RSS 条目补齐显式 XML 标签与副标题字段。
+
+    仅当原文包含相关扩展元素标记时才触发 XML 补扫，普通 RSS 保持零额外解析开销。
+
+    :param ret_xml: 解码后的 RSS 文档正文
+    :param items: Rust 解析器返回的条目字典列表
+    :param max_items: 允许处理的最大条目数
+    :return: 补充后的条目列表
+    """
+    lowered_xml = ret_xml.casefold()
+    if not items or not any(hint in lowered_xml for hint in _RSS_EXTRA_XML_HINTS):
+        return items
+    root = _parse_xml_root(ret_xml)
+    if root is None:
+        return items
+    try:
+        extras_by_key: dict[tuple[str, str], deque[tuple[Optional[str], list[str]]]] = defaultdict(deque)
+        for node in root.xpath(".//item | .//entry")[:max_items]:
+            identity = _xml_item_identity(node)
+            if identity is None:
+                continue
+            extras = _extract_xml_item_extras(node)
+            if extras[0] or extras[1]:
+                extras_by_key[identity].append(extras)
+
+        for entry in items:
+            key = (
+                str(entry.get("title") or "").strip(),
+                str(entry.get("enclosure") or entry.get("link") or "").strip(),
+            )
+            queue = extras_by_key.get(key)
+            if not queue:
+                continue
+            subtitle, labels = queue.popleft()
+            if subtitle and not entry.get("subtitle"):
+                entry["subtitle"] = subtitle
+            if labels and not entry.get("labels"):
+                entry["labels"] = labels
+    finally:
+        del root
+    return items
+
+
+def _is_rich_rss_description(raw_text: str) -> bool:
+    """
+    判断 RSS 描述是否属于包含图片、表格、MediaInfo 或多段详情的正文而非单行副标题。
+    """
+    lowered = raw_text.casefold()
+    if any(marker in lowered for marker in _RSS_RICH_DESC_MARKERS):
+        return True
+    block_text = html.unescape(_RSS_HTML_TAG_RE.sub(" ", _RSS_HTML_BLOCK_BREAK_RE.sub("\n", raw_text)))
+    non_empty_lines = [line.strip() for line in block_text.splitlines() if line.strip()]
+    if len(non_empty_lines) > _RSS_MAX_SUBTITLE_LINES:
+        return True
+    return len(" ".join(non_empty_lines)) > _RSS_MAX_SUBTITLE_LENGTH
+
+
+def _extract_description_metadata(
+    raw_description: str,
+    *,
+    title: Optional[str],
+) -> tuple[Optional[str], list[str]]:
+    """
+    从 RSS 描述字段安全提取副标题与站点标签，避免把整页 HTML 详情写入种子副标题。
+    """
+    badge_labels = (
+        _normalize_label_tokens(_RSS_HTML_TAG_BADGE_RE.findall(raw_description))
+        if "<" in raw_description
+        else []
+    )
+    if _is_rich_rss_description(raw_description):
+        plain_lines = html.unescape(
+            _RSS_HTML_TAG_RE.sub(" ", _RSS_HTML_BLOCK_BREAK_RE.sub("\n", raw_description))
+        )
+        subtitle_match = _RSS_SUBTITLE_LINE_RE.search(plain_lines)
+        subtitle = _clean_rss_subtitle_text(subtitle_match.group(1)) if subtitle_match else None
+        line_labels = _normalize_label_tokens(_RSS_TAGS_LINE_RE.findall(plain_lines))
+        return subtitle, _normalize_label_tokens([badge_labels, line_labels])
+
+    subtitle = _clean_rss_subtitle_text(raw_description)
+    if subtitle and title and subtitle == " ".join(title.split()):
+        subtitle = None
+    return subtitle, badge_labels
+
+
+def extract_rss_torrent_metadata(item: Mapping[str, Any]) -> tuple[Optional[str], list[str]]:
+    """
+    从 RSS 解析条目中提取适用于 ``TorrentInfo`` 的副标题与标签列表。
+
+    优先采用显式 ``subtitle``、``labels`` / ``tags`` 字段，再从 ``description`` 中安全提取
+    短副标题或结构化标签徽章，跳过整页 HTML/MediaInfo 详情，避免污染标题识别与过滤规则。
+
+    :param item: ``RssHelper.parse()`` 返回的单条 RSS 字典
+    :return: ``(副标题, 标签列表)`` 二元组
+    """
+    title = item.get("title")
+    title_text = title if isinstance(title, str) else None
+    subtitle = _clean_rss_subtitle_text(item.get("subtitle"))
+    explicit_labels = _normalize_label_tokens([item.get("labels"), item.get("tags")])
+
+    raw_description = item.get("description")
+    desc_subtitle: Optional[str] = None
+    desc_labels: list[str] = []
+    if isinstance(raw_description, str) and raw_description.strip():
+        desc_subtitle, desc_labels = _extract_description_metadata(raw_description, title=title_text)
+
+    final_subtitle = subtitle or desc_subtitle
+    final_labels = _normalize_label_tokens([explicit_labels, desc_labels])
+    return final_subtitle, final_labels
+
+
 class RssHelper:
     """
     RSS帮助类，解析RSS报文、获取RSS地址等
@@ -278,7 +567,7 @@ class RssHelper:
             return None
         if len(rust_items) > self.MAX_RSS_ITEMS:
             logger.warning(f"RSS条目过多: 超过{self.MAX_RSS_ITEMS}，仅处理前{self.MAX_RSS_ITEMS}个")
-        return rust_items[:self.MAX_RSS_ITEMS]
+        return _enrich_rust_rss_items(ret_xml, rust_items[:self.MAX_RSS_ITEMS], self.MAX_RSS_ITEMS)
 
     def parse(self, url: str, proxy: bool = False,
               timeout: Optional[int] = 15, headers: Optional[dict[str, str]] = None, ua: Optional[str] = None) -> Union[List[dict[str, Any]], None, bool]:
@@ -349,45 +638,7 @@ class RssHelper:
                 if rust_items is not None:
                     return rust_items
 
-                parser = None
-                try:
-                    # 创建解析器，禁用网络访问以提高安全性和性能
-                    parser = etree.XMLParser(
-                        # 容错模式
-                        recover=True,
-                        # 保留CDATA
-                        strip_cdata=False,
-                        # 禁用外部实体解析
-                        resolve_entities=False,
-                        # 禁用网络访问
-                        no_network=True,
-                        # 禁用大文档解析，避免内存问题
-                        huge_tree=False
-                    )
-                    root = etree.fromstring(ret_xml.encode('utf-8'), parser=parser)
-                except etree.XMLSyntaxError as xml_error:
-                    logger.debug(f"XML解析失败：{str(xml_error)}，尝试HTML解析")
-                    # 如果XML解析失败，尝试作为HTML解析
-                    try:
-                        root = etree.HTML(ret_xml)
-                        if root is not None:
-                            rss_root = root.xpath('//rss | //feed')
-                            if rss_root:
-                                root = rss_root[0]
-                    except Exception as e:
-                        logger.error(f"HTML解析也失败：{str(e)}")
-                        return False
-                except Exception as general_error:
-                    logger.error(f"解析RSS时发生未预期错误：{str(general_error)}")
-                    return False
-                finally:
-                    if parser is not None:
-                        try:
-                            parser.close()
-                        except Exception as close_error:
-                            logger.debug(f"关闭解析器时出错：{str(close_error)}")
-                        del parser
-
+                root = _parse_xml_root(ret_xml)
                 if root is None:
                     logger.error("无法解析RSS内容")
                     return False
@@ -459,6 +710,7 @@ class RssHelper:
                             # 如果豆瓣昵称不为空，返回数据增加豆瓣昵称，供doubansync插件获取
                             if nickname:
                                 tmp_dict['nickname'] = nickname
+                            _attach_xml_item_extras(tmp_dict, item)
                             ret_array.append(tmp_dict)
 
                         except Exception as e1:

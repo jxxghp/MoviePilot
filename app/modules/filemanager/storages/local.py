@@ -659,14 +659,16 @@ class LocalStorage(StorageBase):
             new_name: str
     ) -> bool:
         """
-        先尝试直接替换目标，失败后复制完成再删除源文件。
+        先尝试直接替换目标，仅在跨文件系统（``EXDEV``）时降级为复制再删除源文件。
 
+        挂载掉线、权限不足或 I/O 异常等非 ``EXDEV`` 错误直接返回失败并保留源文件，
+        避免 FUSE/WebDAV 等虚拟挂载瞬断时把远程文件误降级为全量复制。
         复制成功但删除源失败时只记录警告，仍返回 True，此时源和目标可能同时存在。
 
         :param fileitem: 源文件项
         :param path: 已存在的目标目录
         :param new_name: 目标文件名
-        :return: 目标完成或源目标路径相同返回 True；复制失败返回 False
+        :return: 目标完成或源目标路径相同返回 True；非跨设备移动失败或复制失败返回 False
         """
         if not fileitem.path:
             return False
@@ -681,7 +683,10 @@ class LocalStorage(StorageBase):
             os.replace(src, dest)
             return True
         except OSError as err:
-            logger.debug(f"【本地】直接移动未成功，降级为复制：{src} -> {dest} - {err}")
+            if err.errno != errno.EXDEV:
+                logger.error(f"【本地】直接移动文件失败，不降级为复制：{src} -> {dest} - {err}")
+                return False
+            logger.warning(f"【本地】源与目标跨文件系统，移动降级为复制再删除源文件：{src} -> {dest} - {err}")
         # 跨文件系统：先原子地把内容落到目标，确认完整之后才删源。
         # 顺序不能反——先删源再失败就是永久丢件
         if not self._write_atomically(src, dest):
