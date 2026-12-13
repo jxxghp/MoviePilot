@@ -22,6 +22,80 @@ from app.schemas.types import (
 )
 
 
+def _parse_four_digit_year(value: object) -> Optional[int]:
+    """
+    提取四位数字年份，无法解析时返回 None。
+    """
+    text = str(value or "").strip()[:4]
+    return int(text) if len(text) == 4 and text.isdigit() else None
+
+
+def _known_media_years(
+    mediainfo: object,
+    *,
+    target_season_only: bool = False,
+) -> set[int]:
+    """
+    提取媒体对象声明的已知年份集合；电视剧指定季时优先使用目标季首播年份。
+    """
+    season_years = getattr(mediainfo, "season_years", None)
+    if target_season_only and getattr(mediainfo, "type", None) == MediaType.TV:
+        season = getattr(mediainfo, "season", None)
+        if season is not None and isinstance(season_years, dict):
+            season_year = _parse_four_digit_year(season_years.get(season))
+            if season_year is not None:
+                return {season_year}
+    years: set[int] = set()
+    primary_year = _parse_four_digit_year(getattr(mediainfo, "year", None))
+    if primary_year is not None:
+        years.add(primary_year)
+    if isinstance(season_years, dict):
+        for raw_year in season_years.values():
+            parsed = _parse_four_digit_year(raw_year)
+            if parsed is not None:
+                years.add(parsed)
+    return years
+
+
+def _is_compatible_auxiliary(
+    mediainfo: MediaInfo,
+    auxiliary: object,
+) -> bool:
+    """
+    判断辅助来源识别结果是否与主媒体兼容，防止异年同名或前作误并入别名与外部标识。
+
+    仅在双方均给出明确类型或明确年份时拦截冲突；若双方已共享同一外部编号，
+    或任一方缺少对应年份事实，则沿用既有合并行为。
+    """
+    primary_type = getattr(mediainfo, "type", None)
+    auxiliary_type = getattr(auxiliary, "type", None)
+    if (
+        primary_type in (MediaType.MOVIE, MediaType.TV)
+        and auxiliary_type in (MediaType.MOVIE, MediaType.TV)
+        and primary_type != auxiliary_type
+    ):
+        return False
+
+    primary_source = normalize_media_source(getattr(mediainfo, "media_source", None))
+    auxiliary_source = normalize_media_source(getattr(auxiliary, "media_source", None))
+    primary_id = getattr(mediainfo, "media_id", None)
+    auxiliary_id = getattr(auxiliary, "media_id", None)
+    if primary_source and primary_source == auxiliary_source and primary_id and auxiliary_id:
+        return str(primary_id) == str(auxiliary_id)
+
+    for field in ("tmdb_id", "imdb_id", "tvdb_id", "douban_id", "bangumi_id"):
+        left = getattr(mediainfo, field, None)
+        right = getattr(auxiliary, field, None)
+        if left and right and str(left) == str(right):
+            return True
+
+    primary_years = _known_media_years(mediainfo, target_season_only=True)
+    auxiliary_years = _known_media_years(auxiliary)
+    if primary_years and auxiliary_years:
+        return any(abs(py - ay) <= 1 for py in primary_years for ay in auxiliary_years)
+    return True
+
+
 class MediaAuxiliaryOwner(_MediaOwnerBase):
     """
     媒体辅助来源聚合与补充 owner。
@@ -107,7 +181,7 @@ class MediaAuxiliaryOwner(_MediaOwnerBase):
         selected_sources: Optional[MediaSourceSelection],
     ) -> MediaInfo:
         """
-        合并多来源别名，并仅接受 TMDB 的兼容字段补充。
+        合并多来源别名，并仅接受与主媒体兼容的辅助来源补充。
         """
         aliases = cls._media_alias_candidates(mediainfo)
         seen_aliases = {" ".join(alias.casefold().split()) for alias in aliases}
@@ -115,6 +189,13 @@ class MediaAuxiliaryOwner(_MediaOwnerBase):
         for auxiliary in auxiliary_medias or []:
             auxiliary_source = normalize_media_source(getattr(auxiliary, "media_source", None))
             if not auxiliary_source or (selected and auxiliary_source not in selected):
+                continue
+            if not _is_compatible_auxiliary(mediainfo, auxiliary):
+                logger.warning(
+                    f"跳过与主媒体不兼容的辅助来源结果：{mediainfo.title_year} "
+                    f"!= {getattr(auxiliary, 'title', '')}({getattr(auxiliary, 'year', '')}) "
+                    f"[{auxiliary_source.value}]"
+                )
                 continue
             for alias in cls._media_alias_candidates(auxiliary):
                 normalized = " ".join(alias.casefold().split())

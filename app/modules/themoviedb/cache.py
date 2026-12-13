@@ -204,9 +204,35 @@ class TmdbCache(metaclass=WeakSingleton):
                 return False
         return bool(media_type == MediaType.MOVIE)
 
+    @staticmethod
+    def __is_year_conflicted(meta: MetaBase, cache_data: dict[str, Any]) -> bool:
+        """
+        判断名称识别正缓存的年份是否与元数据冲突。
+
+        显式 TMDB 标识查询和短期未命中负缓存不受年份限制；按目标季首播年份命中的
+        剧集缓存带有 ``season_year`` 标记，与元数据年份一致时不视为冲突。旧版本残留的
+        年份不符脏缓存会在读取时被判定为冲突并丢弃，避免异年续集反复命中多年前前作。
+
+        :param meta: 待识别媒体元数据
+        :param cache_data: 缓存中读取的正缓存条目
+        :return: 存在年份冲突时返回 True
+        """
+        media_id = meta.media_id if meta.media_source == MediaSource.TMDB else None
+        if media_id or not cache_data.get("id"):
+            return False
+        meta_year = str(meta.year)[:4] if meta.year else None
+        cache_year = str(cache_data.get("year"))[:4] if cache_data.get("year") else None
+        if not meta_year or not cache_year or meta_year == cache_year:
+            return False
+        if meta.type == MediaType.TV and meta.begin_season is not None:
+            cached_season_year = str(cache_data.get("season_year") or "")[:4]
+            if cached_season_year == meta_year:
+                return False
+        return True
+
     def get(self, meta: MetaBase) -> dict[str, Any]:
         """
-        读取元数据对应的有效识别缓存，并剔除类型冲突条目。
+        读取元数据对应的有效识别缓存，并剔除类型或年份冲突的陈旧条目。
 
         :param meta: 待识别媒体元数据，用于生成与当前语言相关的缓存键
         :return: 缓存条目，id 为 0 表示短期未命中；缺失、无效或冲突时返回空字典
@@ -224,6 +250,13 @@ class TmdbCache(metaclass=WeakSingleton):
                 # 脏条目不丢弃就会被无限期沿用，正确的识别逻辑永远没有执行机会
                 logger.warn(f"识别缓存类型与元数据冲突，已丢弃并重新识别：{key} -> "
                             f"{cache_data.get('title')}({cache_data.get('type')})")
+                self._cache.delete(key)
+                self._expires_at.pop(key, None)
+                self._dirty = True
+                return {}
+            if self.__is_year_conflicted(meta, cache_data):
+                logger.warn(f"识别缓存年份与元数据冲突，已丢弃并重新识别：{key} -> "
+                            f"{cache_data.get('title')}({cache_data.get('year')})")
                 self._cache.delete(key)
                 self._expires_at.pop(key, None)
                 self._dirty = True
@@ -321,20 +354,17 @@ class TmdbCache(metaclass=WeakSingleton):
                 cache_year = cache_year[:4]
             media_id = meta.media_id if meta.media_source == MediaSource.TMDB else None
             meta_year = str(meta.year)[:4] if meta.year else None
-            if (
-                not media_id
-                and meta_year
-                and cache_year
-                and meta_year != cache_year
-                and not self.__matches_season_year(meta, info, meta_year)
-            ):
-                # 名称识别按名称建键，年份不符的映射会污染该名称在该年份下的整季识别；
-                # 但既然已有有效识别结果（含共享识别回填），不能让旧的未命中负缓存继续滞留。
-                with lock:
-                    self._negative.delete(key)
-                logger.warn(f"识别结果年份与元数据不符，不写入识别缓存：{key} -> "
-                            f"{cache_title}({cache_year})")
-                return
+            season_year_matched = False
+            if not media_id and meta_year and cache_year and meta_year != cache_year:
+                season_year_matched = self.__matches_season_year(meta, info, meta_year)
+                if not season_year_matched:
+                    # 名称识别按名称建键，年份不符的映射会污染该名称在该年份下的整季识别；
+                    # 但既然已有有效识别结果（含共享识别回填），不能让旧的未命中负缓存继续滞留。
+                    with lock:
+                        self._negative.delete(key)
+                    logger.warn(f"识别结果年份与元数据不符，不写入识别缓存：{key} -> "
+                                f"{cache_title}({cache_year})")
+                    return
 
             with lock:
                 cache_data = {
@@ -345,6 +375,8 @@ class TmdbCache(metaclass=WeakSingleton):
                     "poster_path": info.get("poster_path"),
                     "backdrop_path": info.get("backdrop_path")
                 }
+                if season_year_matched and meta_year:
+                    cache_data["season_year"] = meta_year
                 self._set(key, cache_data)
                 # 识别成功后清除同键的未命中记录，避免管理列表与读取出现矛盾
                 self._negative.delete(key)

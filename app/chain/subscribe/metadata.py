@@ -19,7 +19,10 @@ from app.application.subscription.contract import (
 from app.application.subscription.facts import FreshFactLease
 from app.chain.media import MediaChain
 from app.chain.subscribe.contract import _SubscribeOwnerBase
-from app.chain.subscribe.identity import subscribe_recognize_kwargs
+from app.chain.subscribe.identity import (
+    resolve_converted_tmdb_target,
+    subscribe_recognize_kwargs,
+)
 from app.domain.context import MediaInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
 from app.runtime.log import logger
@@ -177,10 +180,18 @@ class SubscribeMetadataOwner(_SubscribeOwnerBase):
             )
             return None
 
-        target_season = subscribe.season
-        projected_season = tmdb_info.get("season") if isinstance(tmdb_info, dict) else None
-        if target_season is None and isinstance(projected_season, int) and projected_season > 0:
-            target_season = projected_season
+        accepted, target_season = resolve_converted_tmdb_target(
+            source_year=subscribe.year,
+            requested_season=subscribe.season,
+            projected_season=tmdb_info.get("season") if isinstance(tmdb_info, dict) else None,
+            converted=converted,
+        )
+        if not accepted:
+            logger.warning(
+                f"订阅身份巡检结果与原订阅年份不符，暂时沿用原身份：{source}:{media_id} -> "
+                f"TMDB {tmdb_id}（{converted.title_year}）"
+            )
+            return None
         update_data: dict[str, Any] = {
             "name": converted.title,
             "year": str(converted.year) if converted.year is not None else None,

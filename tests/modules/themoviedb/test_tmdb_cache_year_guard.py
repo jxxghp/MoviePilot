@@ -264,3 +264,84 @@ def test_update_skips_movie_year_mismatch_and_clears_stale_negative_cache():
 
     assert cache._cache.data == {}
     assert key not in cache._negative.data
+
+
+def test_get_evicts_stale_year_conflicted_name_cache_entry():
+    """
+    旧版本残留的年份不符正缓存必须在读取时被剔除并标脏，避免续集持续命中前作。
+    """
+    meta = SimpleNamespace(
+        type=MediaType.TV,
+        year="2026",
+        begin_season=None,
+        name="第二个信号",
+        media_source=None,
+        media_id=None,
+    )
+    key = f"[电视剧][{settings.TMDB_LOCALE}]第二个信号-2026-None"
+    cache = _build_cache({
+        key: {
+            "id": 64840,
+            "type": MediaType.TV,
+            "year": "2016",
+            "title": "信号",
+        }
+    })
+    cache._expires_at[key] = 9999999999
+
+    assert cache.get(meta) == {}
+    assert key not in cache._cache.data
+    assert key not in cache._expires_at
+    assert cache._dirty is True
+
+
+def test_get_keeps_verified_tv_season_year_and_explicit_id_cache_entries():
+    """
+    按目标季首播年份写入的剧集缓存、显式 TMDB 标识缓存与无年份缓存读取时均应正常命中。
+    """
+    season_meta = SimpleNamespace(
+        type=MediaType.TV,
+        year="2022",
+        begin_season=4,
+        name="Stranger Things",
+        media_source=None,
+        media_id=None,
+    )
+    cache = _build_cache()
+    info = {
+        "id": 66732,
+        "media_type": MediaType.TV,
+        "name": "怪奇物语",
+        "first_air_date": "2016-07-15",
+        "seasons": [
+            {"season_number": 1, "air_date": "2016-07-15"},
+            {"season_number": 4, "air_date": "2022-05-27"},
+        ],
+    }
+    cache.update(season_meta, info)
+
+    hit = cache.get(season_meta)
+    assert hit["id"] == 66732
+    assert hit["season_year"] == "2022"
+
+    # 未携带 season_year 的旧版错年季缓存仍会被剔除
+    stale_season_meta = SimpleNamespace(
+        type=MediaType.TV,
+        year="2026",
+        begin_season=2,
+        name="Hello Life",
+        media_source=None,
+        media_id=None,
+    )
+    stale_key = f"[电视剧][{settings.TMDB_LOCALE}]Hello Life-2026-2"
+    cache._cache.set(stale_key, {"id": 112774, "type": MediaType.TV, "year": "2019", "title": "你好生活"})
+    assert cache.get(stale_season_meta) == {}
+
+    # 显式 TMDB 标识与缺少元年份的条目不受年份拦截
+    explicit_meta = _build_tmdb_id_meta(year="2026")
+    cache.update(explicit_meta, _tv_info(release_year="2019"))
+    assert cache.get(explicit_meta)["id"] == 112774
+
+    undated_meta = _build_name_meta(year=None)
+    cache.update(undated_meta, _tv_info(release_year="2019"))
+    assert cache.get(undated_meta)["id"] == 112774

@@ -373,3 +373,138 @@ def test_supplement_media_info_forces_classification_refresh() -> None:
     assert refresh is True
     assert supplemented.tmdb_id == 42
     assert supplemented.genre_ids == [16]
+
+
+def test_auxiliary_merge_skips_year_or_type_conflicted_and_same_source_mismatch() -> None:
+    """
+    辅助来源返回异年旧作、跨类型或同来源不同编号时，不得向主媒体并入别名与外部标识。
+    """
+    sequel = MediaInfo(
+        media_source=MediaSource.Douban,
+        media_id="34607563",
+        douban_id="34607563",
+        type=MediaType.TV,
+        title="第二个信号",
+        year="2026",
+        season_years={1: "2026"},
+    )
+    prequel_tmdb = MediaInfo(
+        tmdb_info={
+            "id": 64840,
+            "media_type": MediaType.TV,
+            "name": "信号",
+            "first_air_date": "2016-01-22",
+            "seasons": [{"season_number": 1, "air_date": "2016-01-22"}],
+            "external_ids": {"imdb_id": "tt5332206"},
+        }
+    )
+    prequel_tmdb.names = ["信号", "Signal"]
+    wrong_type = MediaInfo(
+        tmdb_info={
+            "id": 99999,
+            "media_type": MediaType.MOVIE,
+            "title": "第二个信号电影版",
+            "release_date": "2026-01-01",
+        }
+    )
+    other_douban = MediaInfo(
+        media_source=MediaSource.Douban,
+        media_id="26310143",
+        douban_id="26310143",
+        type=MediaType.TV,
+        title="信号",
+        year="2026",
+    )
+
+    result = MediaChain._merge_media_auxiliary(
+        sequel,
+        [prequel_tmdb, wrong_type, other_douban],
+        (MediaSource.Douban, MediaSource.TMDB),
+    )
+
+    assert result.tmdb_id is None
+    assert result.imdb_id is None
+    assert result.names == ["第二个信号"]
+
+
+def test_auxiliary_merge_accepts_matching_season_year_and_shared_external_id() -> None:
+    """
+    TMDB 续季首播年份与主媒体目标季年份吻合，或双方共享外部编号时，应正常合并辅助信息。
+    """
+    sequel = MediaInfo(
+        media_source=MediaSource.Douban,
+        media_id="34607563",
+        douban_id="34607563",
+        type=MediaType.TV,
+        title="第二个信号",
+        year="2026",
+        season=2,
+        season_years={2: "2026"},
+    )
+    multi_season_tmdb = MediaInfo(
+        tmdb_info={
+            "id": 64840,
+            "media_type": MediaType.TV,
+            "name": "信号",
+            "first_air_date": "2016-01-22",
+            "seasons": [
+                {"season_number": 1, "air_date": "2016-01-22"},
+                {"season_number": 2, "air_date": "2026-06-01"},
+            ],
+            "external_ids": {"imdb_id": "tt5332206"},
+        }
+    )
+    multi_season_tmdb.names = ["信号", "Signal"]
+
+    result = MediaChain._merge_media_auxiliary(
+        sequel,
+        [multi_season_tmdb],
+        (MediaSource.TMDB,),
+    )
+
+    assert result.tmdb_id == 64840
+    assert result.imdb_id == "tt5332206"
+    assert "Signal" in result.names
+
+    # 已共享同一外部编号时即使年份存在偏差也视为同一作品
+    linked_primary = MediaInfo(
+        media_source=MediaSource.Douban,
+        media_id="1001",
+        imdb_id="tt1111111",
+        type=MediaType.MOVIE,
+        title="重映电影",
+        year="2026",
+    )
+    linked_tmdb = MediaInfo(
+        tmdb_info={
+            "id": 777,
+            "media_type": MediaType.MOVIE,
+            "title": "Reissue Movie",
+            "release_date": "2020-01-01",
+            "external_ids": {"imdb_id": "tt1111111"},
+        }
+    )
+    merged = MediaChain._merge_media_auxiliary(linked_primary, [linked_tmdb], (MediaSource.TMDB,))
+    assert merged.tmdb_id == 777
+    assert "Reissue Movie" in merged.names
+
+    # 目标季缺失有效年份、非字典 season_years 或非法年份字符串时回退主年份而不报错
+    fallback_primary = MediaInfo(
+        media_source=MediaSource.Douban,
+        media_id="2002",
+        type=MediaType.TV,
+        title="回退剧",
+        year="2026",
+        season=2,
+        season_years={1: "invalid"},
+    )
+    fallback_aux = SimpleNamespace(
+        media_source=MediaSource.TMDB,
+        media_id="888",
+        type=MediaType.TV,
+        title="Fallback Show",
+        year="2026",
+        season_years=None,
+    )
+    merged_fallback = MediaChain._merge_media_auxiliary(fallback_primary, [fallback_aux], (MediaSource.TMDB,))
+    assert "Fallback Show" in merged_fallback.names
