@@ -213,7 +213,8 @@ class ServiceBase(Generic[TService, TConf], metaclass=ABCMeta):
         configs = self.get_configs()
         if configs is None:
             return
-        previous_instances = dict(self._instances) if self._instances else {}
+        existing_instances = getattr(self, "_instances", None)
+        previous_instances = dict(existing_instances) if existing_instances else {}
         if not service_type:
             self._configs = configs
             self._instances = {}

@@ -465,3 +465,17 @@ def test_init_service_stops_previous_instances_on_type_clear_and_total_failure()
         service.init_service("telegram", failing_factory)
     assert stopped == ["first", "second"]
     assert service.get_instances() == {}
+
+
+def test_init_service_tolerates_subclass_without_preinitialized_instances():
+    """
+    未在 __init__ 中调用 ServiceBase.__init__ 的多继承模块（如 AppPushModule）
+    在首次 init_service 时不得因缺少 _instances 属性抛错。
+    """
+    service = _Service.__new__(_Service)
+    service.available_configs = {"apppush": NotificationConf(name="apppush", config={})}
+
+    service.init_service("apppush")
+
+    assert service.get_instances() == {}
+    assert "apppush" in service.get_configs()

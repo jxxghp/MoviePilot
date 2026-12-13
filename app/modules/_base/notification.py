@@ -106,8 +106,9 @@ class _MessageChannelModuleBase(_ModuleBase, _MessageBase[TService]):
                     logger.error("停止%s模块实例失败：%s", self.get_name(), err)
                     converged = False
                     continue
-            if self._instances is not None and self._instances.get(name) is client:
-                self._instances.pop(name, None)
+            instances = getattr(self, "_instances", None)
+            if instances is not None and instances.get(name) is client:
+                instances.pop(name, None)
         return converged
 
     def register_commands(self, commands: Dict[str, dict[str, Any]]) -> None:
