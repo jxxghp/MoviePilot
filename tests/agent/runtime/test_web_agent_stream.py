@@ -2986,3 +2986,102 @@ def test_personal_learning_commands_are_not_admin_traditional_commands():
     assert is_web_agent_traditional_message('/memory-other')
     assert is_web_agent_traditional_message('/skills')
     assert is_web_agent_traditional_message('/skills install example')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spec_version", ["2.0", "2.4"])
+async def test_web_agent_stream_keeps_running_and_closes_publisher_on_asgi_send_disconnect(
+    spec_version: str,
+) -> None:
+    """
+    客户端在 ASGI send() 期间断线关闭流（触发 GeneratorExit）时，不得取消后台 run_agent()，
+    同时必须立即关闭事件发布器拒绝敏感输出，并把完整助手回复持久化到历史。
+    """
+    from starlette.requests import ClientDisconnect
+
+    payload = schemas.AgentWebChatRequest(text="检查系统状态", session_id="browser-send-disconnect")
+    request = SimpleNamespace(
+        headers={"X-MoviePilot-Agent-Interaction": "1"},
+        is_disconnected=AsyncMock(return_value=False),
+    )
+    user = SimpleNamespace(id=1, name="admin", is_superuser=True)
+    chunk_sent = asyncio.Event()
+    allow_finish = asyncio.Event()
+    observed = {"cancelled": False, "protected_after_disconnect": None}
+
+    async def running_agent(**kwargs):
+        """
+        先发送首段触发 ASGI send 阻塞，等待断线后继续产生尾段并验证受保护回调已被关闭。
+        """
+        kwargs["output_callback"]("前段回复")
+        try:
+            await asyncio.wait_for(allow_finish.wait(), timeout=2)
+        except asyncio.CancelledError:
+            observed["cancelled"] = True
+            raise
+        observed["protected_after_disconnect"] = kwargs["protected_output_callback"]("secret-value")
+        kwargs["output_callback"]("后段完整回复")
+
+    fake_manager = SimpleNamespace(
+        is_session_busy=lambda _sid: False,
+        matches_secret_confirmation=lambda *_args, **_kwargs: False,
+        submit_steering_message=AsyncMock(return_value=None),
+        process_message=AsyncMock(side_effect=running_agent),
+    )
+    save_snapshot = AsyncMock()
+    disconnect_ready = asyncio.Event()
+    body_frames = 0
+
+    async def send(message: dict) -> None:
+        """
+        在发送第二条正文帧时模拟客户端断线。
+        """
+        nonlocal body_frames
+        if message["type"] == "http.response.body":
+            body_frames += 1
+            if body_frames == 2:
+                chunk_sent.set()
+                if spec_version == "2.4":
+                    raise OSError("client socket closed")
+                disconnect_ready.set()
+                await asyncio.Event().wait()
+
+    async def receive() -> dict:
+        """
+        在 ASGI 2.0 模式下发送 http.disconnect 中断 stream_response。
+        """
+        await disconnect_ready.wait()
+        return {"type": "http.disconnect"}
+
+    with (
+        patch.object(
+            agent_application,
+            "get_api_runtime_config_snapshot",
+            return_value=SimpleNamespace(ai_agent_enable=True),
+        ),
+        patch.object(agent_application, "is_web_agent_traditional_message", return_value=False),
+        patch.object(agent_application, "has_web_agent_traditional_interaction", return_value=False),
+        patch.object(agent_application, "build_web_agent_session_id_async", return_value="web-agent:send-dc"),
+        patch.object(agent_application, "bind_web_agent_user_session"),
+        patch.object(agent_application.agent_application, "get_running_agent_manager", return_value=fake_manager),
+        patch.object(agent_application.agent_application, "get_web_agent_type", return_value=object),
+        patch.object(agent_application, "save_web_agent_display_snapshot", save_snapshot),
+    ):
+        response = await web_agent_stream(payload, request, user)
+        scope = {"type": "http", "asgi": {"spec_version": spec_version}}
+        if spec_version == "2.4":
+            with pytest.raises(ClientDisconnect):
+                await response(scope, receive, send)
+        else:
+            await response(scope, receive, send)
+        assert chunk_sent.is_set()
+        allow_finish.set()
+        await asyncio.wait_for(wait_web_agent_background_tasks(), timeout=2)
+
+    assert observed["cancelled"] is False
+    assert observed["protected_after_disconnect"] is False
+    save_snapshot.assert_awaited_once()
+    saved_messages = save_snapshot.await_args.kwargs["messages"]
+    assert saved_messages[-1]["role"] == "assistant"
+    assert "前段回复" in saved_messages[-1]["content"]
+    assert "后段完整回复" in saved_messages[-1]["content"]
