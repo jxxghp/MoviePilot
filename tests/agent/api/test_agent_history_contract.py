@@ -1252,6 +1252,8 @@ async def test_http_v2_callback_modern_and_traditional_and_secret_control(histor
     assert trad.status_code == 200, trad.text
     assert trad.json()["data"]["traditional"] is True
     assert trad.json()["data"]["message"] == "CALLBACK:plugin:ok"
+    assert "already_selected" not in trad.json()["data"]
+    assert "history_meta" not in trad.json()["data"]
 
     # 敏感确认控制帧不写轮次回执，并保留 secret-confirmation 控制头。
     fake_manager = SimpleNamespace(
@@ -1735,3 +1737,34 @@ async def test_http_v2_choice_followup_stream_after_deleted_receipt_does_not_res
     assert len(body["messages"]) == 1
     assert body["messages"][0]["role"] == "assistant"
     assert "已完成覆盖" in body["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_http_legacy_traditional_callback_keeps_legacy_envelope(history_http, monkeypatch):
+    """
+    未协商版本的传统按钮必须返回旧客户端依赖的明确领取标志，不能被精简的 v2 联合响应模型截走。
+    """
+    from app.application.messaging import agent as web_agent_app
+
+    monkeypatch.setattr(web_agent_app, "ensure_web_agent_command_allowed", lambda _user: None)
+    response = await history_http.client.post(
+        f"{API_PREFIX}/callback",
+        json={"session_id": "legacy", "callback_data": "plugin:ok", "original_message_id": 17, "original_chat_id": "chat"},
+    )
+    assert response.status_code == 200, response.text
+    assert HISTORY_HEADER not in response.headers
+    assert response.json() == {
+        "success": True,
+        "message": "",
+        "data": {
+            "message": "CALLBACK:plugin:ok",
+            "already_selected": False,
+            "display_message": "plugin:ok",
+            "session_id": None,
+            "traditional": True,
+            "original_message_id": 17,
+            "original_chat_id": "chat",
+            "choice_selection": None,
+            "feedback": None,
+        },
+    }

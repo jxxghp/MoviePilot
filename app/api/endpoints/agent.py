@@ -505,10 +505,13 @@ async def web_agent_callback(
             return _SchemaResponse(success=False, message=denied_message)
         return _SchemaResponse(
             success=True,
-            data=web_agent_application.build_web_agent_traditional_callback_payload(
-                payload.callback_data,
-                original_message_id=payload.original_message_id,
-                original_chat_id=payload.original_chat_id,
+            # 明确绑定旧版模型，避免联合响应把传统按钮匹配为缺少 already_selected 的 v2 精简结构。
+            data=_SchemaAgentWebCallbackData.model_validate(
+                web_agent_application.build_web_agent_traditional_callback_payload(
+                    payload.callback_data,
+                    original_message_id=payload.original_message_id,
+                    original_chat_id=payload.original_chat_id,
+                ),
             ),
         )
 
