@@ -8,11 +8,13 @@ import json
 import re
 import threading
 import time
+import weakref
 from functools import partial
 from hashlib import file_digest, sha256
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union, cast
+from typing import Any, Callable, ClassVar, Dict, List, Optional, Union, cast
+from urllib.parse import urljoin
 
 from telegramify_markdown import standardize, telegramify
 
@@ -38,6 +40,7 @@ from app.domain.context import Context, MediaInfo
 from app.domain.metainfo import MetaInfo
 from app.foundation import size as size_tools
 from app.modules.telegram.botapi import (
+    DEFAULT_API_URL,
     FORWARDED_CONTENT_TYPES,
     JsonDict,
     TelegramApiError,
@@ -236,6 +239,11 @@ class Telegram:
     _shutdown_timeout_seconds = 10
     # getUpdates 长轮询等待秒数；停止时不等待进行中的请求，因此不受关闭预算约束。
     _long_polling_timeout_seconds = 30
+    # 进程内按 (API 基址, Bot 令牌) 维护唯一入站轮询实例，防止重复实例化触发持续 409 冲突。
+    _polling_registry_lock: ClassVar[threading.Lock] = threading.Lock()
+    _active_pollers: ClassVar[weakref.WeakValueDictionary[tuple[str, str], "Telegram"]] = (
+        weakref.WeakValueDictionary()
+    )
 
     def __init__(
             self,
@@ -265,7 +273,8 @@ class Telegram:
                 self._telegram_topic_id = int(topic_id)
             else:
                 logger.warning("Telegram话题ID无效，通知将发送到默认话题")
-        self._polling_thread = None
+        self._polling_thread: Optional[threading.Thread] = None
+        self._polling_slot_key: Optional[tuple[str, str]] = None
         # 一个 Telegram 配置对应一个 SDK client，运行状态不能被其他配置共享。
         self._user_chat_mapping: Dict[str, str] = {}
         # 出站编辑使用独立状态，避免高频流式回调把限流放大为重复请求。
@@ -305,13 +314,72 @@ class Telegram:
             logger.error(f"获取bot信息失败: {e}")
             self._bot_username = None
 
-        self._polling_thread = threading.Thread(
-            target=self._run_polling,
-            name="MoviePilot-TelegramPolling",
-            daemon=True,
-        )
-        self._polling_thread.start()
+        polling_key = self._polling_key(kwargs.get("API_URL"), TELEGRAM_TOKEN)
+        self._claim_polling_slot(polling_key)
+        with self._polling_registry_lock:
+            if self._active_pollers.get(polling_key) is not self:
+                return
+            self._polling_thread = threading.Thread(
+                target=self._run_polling,
+                name="MoviePilot-TelegramPolling",
+                daemon=True,
+            )
+            self._polling_thread.start()
         logger.info("Telegram消息接收服务启动")
+
+    @staticmethod
+    def _polling_key(api_url: Optional[str], token: str) -> tuple[str, str]:
+        """
+        构造用于进程内去重的轮询槽位键，区分不同 Bot API 基址与机器人令牌。
+
+        :param api_url: 可选自建 Bot API 地址；为空时使用官方接口地址
+        :param token: 机器人令牌
+        :return: 归一化基址与令牌组成的二元组
+        """
+        base = urljoin(api_url or DEFAULT_API_URL, "/").rstrip("/")
+        return (base, token)
+
+    def _claim_polling_slot(self, polling_key: tuple[str, str]) -> None:
+        """
+        接管目标 Bot 令牌的唯一入站轮询槽位，并停止同令牌旧实例的轮询。
+
+        仅停止旧实例的 ``getUpdates`` 循环以消除 409 冲突，保留其出站发送会话，
+        兼容同令牌多话题配置。
+
+        :param polling_key: 归一化 Bot API 基址与令牌二元组
+        """
+        with self._polling_registry_lock:
+            previous = self._active_pollers.get(polling_key)
+            self._active_pollers[polling_key] = self
+            self._polling_slot_key = polling_key
+        if previous is not None and previous is not self:
+            logger.warning("检测到同一 Telegram Bot 令牌存在重复入站轮询，已停止旧实例轮询")
+            previous._stop_polling_only()
+
+    def _release_polling_slot(self) -> None:
+        """
+        仅当当前实例仍持有该令牌的活跃轮询槽位时释放登记。
+        """
+        polling_key = getattr(self, "_polling_slot_key", None)
+        if polling_key is None:
+            return
+        with self._polling_registry_lock:
+            if self._active_pollers.get(polling_key) is self:
+                self._active_pollers.pop(polling_key, None)
+        self._polling_slot_key = None
+
+    def _stop_polling_only(self) -> None:
+        """
+        仅终止当前实例的 getUpdates 轮询，保留出站发送会话。
+        """
+        self._release_polling_slot()
+        bot = self._bot
+        if bot is not None:
+            try:
+                bot.stop_polling(0)
+            except Exception as err:
+                logger.warning(f"停止旧 Telegram 实例轮询失败：{err}")
+        self._polling_thread = None
 
     @property
     def _api(self) -> TelegramBotApi:
@@ -621,6 +689,8 @@ class Telegram:
             )
         except Exception as err:
             logger.error(f"Telegram消息接收服务异常：{str(err)}")
+        finally:
+            self._release_polling_slot()
 
     def _handle_update(self, update: JsonDict) -> None:
         """
@@ -3397,6 +3467,7 @@ class Telegram:
                 return False
             # 进行中的 getUpdates 不再等待；它返回后只会丢弃结果并退出线程。
             bot.close()
+        self._release_polling_slot()
         self._polling_thread = None
         self._bot = None
         logger.info("Telegram消息接收服务已停止")

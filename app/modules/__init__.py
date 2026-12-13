@@ -213,10 +213,13 @@ class ServiceBase(Generic[TService, TConf], metaclass=ABCMeta):
         configs = self.get_configs()
         if configs is None:
             return
+        existing_instances = getattr(self, "_instances", None)
+        previous_instances = dict(existing_instances) if existing_instances else {}
         if not service_type:
             self._configs = configs
             self._instances = {}
             self._init_errors = {}
+            self._stop_replaced_instances(service_name, previous_instances, {})
             return
         instances, init_errors, first_error = self._build_service_instances(
             service_name=service_name,
@@ -226,8 +229,40 @@ class ServiceBase(Generic[TService, TConf], metaclass=ABCMeta):
         self._configs = configs
         self._instances = instances
         self._init_errors = init_errors
+        self._stop_replaced_instances(service_name, previous_instances, instances)
         if configs and not instances and first_error is not None:
             raise first_error
+
+    @staticmethod
+    def _stop_replaced_instances(
+        service_name: str,
+        previous_instances: Mapping[Optional[str], TService],
+        current_instances: Mapping[Optional[str], TService],
+    ) -> None:
+        """
+        释放被新配置映射替换掉的旧服务实例，避免重复初始化时泄漏后台线程或连接。
+
+        仅停止未在新映射中继续保留的实例；单条清理失败只记录日志，不阻断其余旧实例回收。
+
+        :param service_name: 服务类型名称，用于错误日志标识
+        :param previous_instances: 替换前持有的实例映射
+        :param current_instances: 替换后生效的实例映射
+        """
+        if not previous_instances:
+            return
+        retained_ids = {id(instance) for instance in current_instances.values()}
+        for name, instance in previous_instances.items():
+            if id(instance) in retained_ids:
+                continue
+            stop = getattr(instance, "stop", None)
+            if not callable(stop):
+                continue
+            try:
+                stop()
+            except Exception as err:
+                logger.error(
+                    f"释放被替换的 {service_name} 服务实例 {name or '<未命名>'} 失败：{err}"
+                )
 
     def _build_service_instances(
         self,

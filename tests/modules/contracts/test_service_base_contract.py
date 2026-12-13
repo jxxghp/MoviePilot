@@ -357,3 +357,125 @@ def test_service_module_bases_report_init_errors_before_healthy_siblings():
     assert dl_ok is False and "bad-qb" in dl_msg and "认证失败" in dl_msg
     assert ms_ok is False and "bad-emby" in ms_msg and "地址无效" in ms_msg
     assert nt_ok is False and "bad-tg" in nt_msg and "令牌无效" in nt_msg
+
+
+def test_init_service_stops_replaced_instances_and_isolates_cleanup_errors(monkeypatch):
+    """
+    未先调用 stop 就重新执行 init_service 时，必须释放被替换掉的旧实例且保留未变实例。
+    """
+    from app.modules import logger as module_logger
+
+    logged_errors = []
+    monkeypatch.setattr(module_logger, "error", logged_errors.append)
+
+    stopped = []
+
+    class _Stoppable:
+        """
+        记录自身是否被释放，并支持模拟释放异常。
+        """
+
+        def __init__(self, label, *, fail=False):
+            """
+            保存实例标识与是否抛错开关。
+            """
+            self.label = label
+            self.fail = fail
+
+        def stop(self):
+            """
+            记录停止调用，或在测试需要时抛出异常。
+            """
+            stopped.append(self.label)
+            if self.fail:
+                raise RuntimeError(f"stop:{self.label}")
+
+    kept = _Stoppable("kept")
+    broken_old = _Stoppable("broken_old", fail=True)
+    replaced_old = _Stoppable("replaced_old")
+    plain_old = object()
+    service = _Service(
+        {
+            "kept": NotificationConf(name="kept", config={}),
+            "broken": NotificationConf(name="broken", config={}),
+            "replaced": NotificationConf(name="replaced", config={}),
+            "plain": NotificationConf(name="plain", config={}),
+        }
+    )
+    initial_map = {
+        "kept": kept,
+        "broken": broken_old,
+        "replaced": replaced_old,
+        "plain": plain_old,
+    }
+    service.init_service("telegram", lambda conf: initial_map[conf.name])
+    assert stopped == []
+
+    replacement = _Stoppable("replacement")
+    service.available_configs = {
+        "kept": NotificationConf(name="kept", config={}),
+        "replaced": NotificationConf(name="replaced", config={}),
+    }
+    next_map = {"kept": kept, "replaced": replacement}
+    service.init_service("telegram", lambda conf: next_map[conf.name])
+
+    assert service.get_instances() == {"kept": kept, "replaced": replacement}
+    assert stopped == ["broken_old", "replaced_old"]
+    assert any("broken" in msg and "stop:broken_old" in msg for msg in logged_errors)
+
+
+def test_init_service_stops_previous_instances_on_type_clear_and_total_failure():
+    """
+    清空 service_type 或新配置全部初始化失败时，都必须释放此前持有的旧实例。
+    """
+    stopped = []
+
+    class _Stoppable:
+        """
+        记录停止调用次数。
+        """
+
+        def __init__(self, label):
+            """
+            记录实例名称。
+            """
+            self.label = label
+
+        def stop(self):
+            """
+            记录当前实例已被停止。
+            """
+            stopped.append(self.label)
+
+    service = _Service({"first": NotificationConf(name="first", config={})})
+    service.init_service("telegram", lambda _conf: _Stoppable("first"))
+    service.init_service("telegram", None)
+    assert stopped == ["first"]
+    assert service.get_instances() == {}
+
+    service.init_service("telegram", lambda _conf: _Stoppable("second"))
+
+    def failing_factory(_conf):
+        """
+        模拟全部配置初始化失败。
+        """
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        service.init_service("telegram", failing_factory)
+    assert stopped == ["first", "second"]
+    assert service.get_instances() == {}
+
+
+def test_init_service_tolerates_subclass_without_preinitialized_instances():
+    """
+    未在 __init__ 中调用 ServiceBase.__init__ 的多继承模块（如 AppPushModule）
+    在首次 init_service 时不得因缺少 _instances 属性抛错。
+    """
+    service = _Service.__new__(_Service)
+    service.available_configs = {"apppush": NotificationConf(name="apppush", config={})}
+
+    service.init_service("apppush")
+
+    assert service.get_instances() == {}
+    assert "apppush" in service.get_configs()

@@ -90,18 +90,25 @@ class _MessageChannelModuleBase(_ModuleBase, _MessageBase[TService]):
     def _stop_service_instances(self) -> bool:
         """
         停止全部渠道实例，并聚合客户端返回的资源收敛结果。
+
+        已收敛的实例会从当前实例映射中移除，避免后续重载或重试重复停止；
+        未收敛或停止抛错的实例继续保留，供下次重试收尾。
         """
         converged = True
-        for client in self.get_instances().values():
+        for name, client in list(self.get_instances().items()):
             stop = getattr(client, "stop", None)
-            if not callable(stop):
-                continue
-            try:
-                if stop() is False:
+            if callable(stop):
+                try:
+                    if stop() is False:
+                        converged = False
+                        continue
+                except Exception as err:
+                    logger.error("停止%s模块实例失败：%s", self.get_name(), err)
                     converged = False
-            except Exception as err:
-                logger.error("停止%s模块实例失败：%s", self.get_name(), err)
-                converged = False
+                    continue
+            instances = getattr(self, "_instances", None)
+            if instances is not None and instances.get(name) is client:
+                instances.pop(name, None)
         return converged
 
     def register_commands(self, commands: Dict[str, dict[str, Any]]) -> None:

@@ -837,3 +837,156 @@ def test_slack_stop_propagates_socket_close_failure() -> None:
 
     service.close.side_effect = None
     assert client.stop() is True
+
+
+def test_message_channel_stop_evicts_converged_and_prevents_duplicate_stop_on_reinit() -> None:
+    """
+    已收敛的渠道实例在 stop 后立即移出映射，重试或随后重新初始化不得重复停止。
+    """
+    module = TelegramModule()
+    blocked_client = Mock()
+    blocked_client.stop.return_value = False
+    healthy_client = Mock()
+    healthy_client.stop.return_value = True
+    passive_client = object()
+    module._instances = {
+        "blocked": blocked_client,
+        "healthy": healthy_client,
+        "passive": passive_client,
+    }
+
+    assert module.stop() is False
+    assert module.get_instances() == {"blocked": blocked_client}
+    blocked_client.stop.assert_called_once_with()
+    healthy_client.stop.assert_called_once_with()
+
+    blocked_client.stop.return_value = True
+    assert module.stop() is True
+    assert module.get_instances() == {}
+    assert blocked_client.stop.call_count == 2
+    assert healthy_client.stop.call_count == 1
+
+    replacement = Mock()
+    with patch.object(module, "get_configs", return_value={"new": Mock(name="new", config={})}):
+        module.init_service("telegram", lambda _conf: replacement)
+    assert healthy_client.stop.call_count == 1
+    assert blocked_client.stop.call_count == 2
+
+
+def test_telegram_same_token_supersedes_previous_poller_without_breaking_send() -> None:
+    """
+    同一 Bot 令牌创建多个 Telegram 实例时，旧轮询必须被立即停止以避免 409 冲突，
+    同时旧实例的出站发送能力与不同令牌/自建地址的轮询均保持独立可用。
+    """
+    first_entered = threading.Event()
+    first_release = threading.Event()
+    second_entered = threading.Event()
+    second_release = threading.Event()
+    other_entered = threading.Event()
+    other_release = threading.Event()
+
+    def make_bot(entered: threading.Event, release: threading.Event, token: str, api_url=None) -> TelegramBotApi:
+        """
+        构造使用本地长轮询阻塞替身的真实 TelegramBotApi，禁止外部网络请求。
+        """
+        bot = TelegramBotApi(token, api_url=api_url)
+        bot.get_me = Mock(return_value={"username": "test_bot"})  # type: ignore[method-assign]
+        bot.send_message = Mock(return_value={"message_id": 1})  # type: ignore[method-assign]
+
+        def blocking_get_updates(offset, timeout):
+            entered.set()
+            release.wait(timeout=2.0)
+            return []
+
+        bot.get_updates = blocking_get_updates  # type: ignore[method-assign]
+        return bot
+
+    bot1 = make_bot(first_entered, first_release, "dup-token")
+    bot2 = make_bot(second_entered, second_release, "dup-token")
+    bot_other = make_bot(other_entered, other_release, "dup-token", api_url="https://bot.local")
+
+    clients: list[Telegram] = []
+    try:
+        with patch("app.modules.telegram.telegram.TelegramBotApi", side_effect=[bot1, bot2, bot_other]):
+            first = Telegram(TELEGRAM_TOKEN="dup-token", TELEGRAM_CHAT_ID="-1001", TELEGRAM_TOPIC_ID="101")
+            clients.append(first)
+            first_thread = first._polling_thread
+            assert first_thread is not None
+            assert first_entered.wait(0.5)
+
+            second = Telegram(TELEGRAM_TOKEN="dup-token", TELEGRAM_CHAT_ID="-1001", TELEGRAM_TOPIC_ID="202")
+            clients.append(second)
+            second_thread = second._polling_thread
+            assert second_thread is not None
+            assert second_entered.wait(0.5)
+
+            # 旧实例收到停止信号，长轮询解除阻塞后线程立即退出，不再重复调用 getUpdates。
+            assert bot1._polling_stop.is_set()
+            assert first._polling_thread is None
+            first_release.set()
+            first_thread.join(timeout=1.0)
+            assert not first_thread.is_alive()
+
+            # 旧实例仍保留发送会话，同令牌多话题配置发消息不受影响。
+            assert first.send_msg(title="", text="话题1")["success"]
+            bot1.send_message.assert_called_once()
+
+            # 自建 API_URL 的同令牌实例拥有独立轮询槽位，不会顶掉官方地址实例。
+            other = Telegram(
+                TELEGRAM_TOKEN="dup-token",
+                TELEGRAM_CHAT_ID="-1002",
+                API_URL="https://bot.local",
+            )
+            clients.append(other)
+            assert other_entered.wait(0.5)
+            assert not bot2._polling_stop.is_set()
+            assert second_thread.is_alive()
+    finally:
+        first_release.set()
+        second_release.set()
+        other_release.set()
+        for client in clients:
+            client.stop()
+
+
+def test_telegram_polling_takeover_handles_stop_error_and_concurrent_supersede() -> None:
+    """
+    旧实例停止轮询抛错不阻断新实例启动；接管过程中被更新实例抢占时不再拉起冗余线程。
+    """
+    failing_old = Telegram.__new__(Telegram)
+    failing_old._polling_slot_key = Telegram._polling_key(None, "race-token")
+    failing_old._polling_thread = None
+    failing_old._bot = Mock()
+    failing_old._bot.stop_polling.side_effect = RuntimeError("stop polling boom")
+
+    slot_key = Telegram._polling_key(None, "race-token")
+    with Telegram._polling_registry_lock:
+        Telegram._active_pollers[slot_key] = failing_old
+
+    winner = Telegram.__new__(Telegram)
+    winner._polling_slot_key = slot_key
+    winner._polling_thread = None
+    winner._bot = None
+
+    def supersede_during_handoff() -> None:
+        """
+        模拟在旧实例停止期间出现更新一代实例抢占槽位。
+        """
+        Telegram._stop_polling_only(failing_old)
+        with Telegram._polling_registry_lock:
+            Telegram._active_pollers[slot_key] = winner
+
+    middle_bot = Mock()
+    middle_bot.get_me.return_value = {"username": "race_bot"}
+    middle_bot.stop_polling.return_value = True
+
+    try:
+        with patch.object(failing_old, "_stop_polling_only", side_effect=supersede_during_handoff), \
+                patch("app.modules.telegram.telegram.TelegramBotApi", return_value=middle_bot):
+            middle = Telegram(TELEGRAM_TOKEN="race-token", TELEGRAM_CHAT_ID="1")
+        assert middle._polling_thread is None
+        failing_old._bot.stop_polling.assert_called_once_with(0)
+        middle.stop()
+    finally:
+        with Telegram._polling_registry_lock:
+            Telegram._active_pollers.pop(slot_key, None)
