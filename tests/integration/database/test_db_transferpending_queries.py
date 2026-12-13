@@ -88,6 +88,44 @@ def _planning_fields(path: str) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("task_downloader", ["qbittorrent", "transmission", None])
+def test_torrent_query_scopes_downloader_and_preserves_pending_evidence(db, task_downloader):
+    """
+    按冻结的 Hash 和下载器匹配；旧记录缺少实例时保守阻断，查询不投影损坏的其余字段。
+    """
+    pending = _leased_pending(task_id="torrent-query", execution_state="manual_review")
+    pending.planning_input = {"options": {"download_hash": "hash1", "downloader": task_downloader}}
+    db.add(pending)
+    db.session.flush()
+    before = pending.to_dict()
+    oper = TransferPendingOper(db.session)
+
+    assert oper.has_torrent_tasks(download_hash="hash1", downloader="qbittorrent") is (
+        task_downloader in (None, "qbittorrent")
+    )
+    assert oper.has_torrent_tasks(download_hash="hash1", downloader=None) is True
+    assert oper.has_torrent_tasks(download_hash="hash2", downloader="qbittorrent") is False
+    assert oper.has_torrent_tasks(download_hash="hash1", downloader="other") is (task_downloader is None)
+    assert pending.to_dict() == before
+
+
+def test_torrent_query_matches_legacy_input_without_downloader(db):
+    """
+    旧输入未保存下载器实例时仍阻止对应种子误打标签，无下载身份的手动任务不匹配。
+    """
+    pending = _leased_pending(task_id="legacy-torrent-query", execution_state="retry_wait")
+    pending.planning_input = {"options": {"download_hash": "legacy-hash"}}
+    unrelated = _leased_pending(task_id="manual-torrent-query", execution_state="failed")
+    unrelated.planning_input = {"options": {}}
+    db.add(pending)
+    db.add(unrelated)
+    db.session.flush()
+    oper = TransferPendingOper(db.session)
+
+    assert oper.has_torrent_tasks(download_hash="legacy-hash", downloader="qbittorrent") is True
+    assert oper.has_torrent_tasks(download_hash="unknown", downloader=None) is False
+
+
 def test_stage_admit_is_idempotent_and_keeps_stable_task_id(db):
     """
     显式准入重复执行时必须复用首个稳定任务标识。

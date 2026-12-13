@@ -261,12 +261,18 @@ class TelegramBotApi:
             ) from None
         if response is None:
             raise TelegramNetworkError(method, "未收到响应")
+        if response.status_code >= 500:
+            raise TelegramApiError(method, "平台响应未确认", response.status_code)
         try:
             payload = response.json()
         except ValueError:
-            raise TelegramApiError(
-                method, f"非 JSON 响应（HTTP {response.status_code}）", response.status_code
-            ) from None
+            description = f"非 JSON 响应（HTTP {response.status_code}）"
+            # 中间代理的错误页不能确认 Telegram 拒绝富文本，也不能据此补发。
+            if response.status_code in (400, 404):
+                raise TelegramNetworkError(method, description) from None
+            raise TelegramApiError(method, description, response.status_code) from None
+        if not isinstance(payload, dict) or not isinstance(payload.get("ok"), bool):
+            raise TelegramNetworkError(method, "响应结构未确认")
         if not payload.get("ok"):
             raise TelegramApiError(
                 method,

@@ -822,16 +822,20 @@ class TransferSettlementOwner(_TransferOwnerBase):
             history_exists: bool = True,
     ) -> None:
         """
-        当同一种子的任务都已结束且种子已完成下载时，回写下载器已整理标签。
+        当同一种子的内存任务全部成功、持久任务全部注销且下载完成时，回写已整理标签。
 
         "确认已完成"到"写入标签"整段持有 ``downloader_task_locks``：下载链在同一季包上追加新集时
         也持有这把锁。否则可能出现"这里刚确认完成 → 下载链追加了一个数据已齐的文件 → 这里写入标签"，
         下载器模块写标签后的复核看不到未完成文件，标签留下，追加的文件就再也不会进入下载器整理。
+
+        :param download_hash: 下载任务的 Hash；为空时不打标
+        :param downloader: 下载器实例名称
+        :param history_exists: 是否有足以确认整理结果的历史依据
         """
         if (
                 not history_exists
                 or not download_hash
-                or not self.jobview.is_torrent_done(download_hash)
+                or not self.jobview.is_torrent_success(download_hash)
         ):
             return
         with downloader_task_locks.hold({download_hash}):
@@ -843,10 +847,20 @@ class TransferSettlementOwner(_TransferOwnerBase):
                     f"种子 {download_hash} 尚未下载完成或状态未知，暂不设置已整理标签"
                 )
                 return
-            if not self.jobview.is_torrent_done(download_hash):
+            if not self.jobview.is_torrent_success(download_hash):
                 logger.debug(
-                    f"种子 {download_hash} 存在新登记的整理任务，暂不设置已整理标签"
+                    f"种子 {download_hash} 存在未成功的整理任务，暂不设置已整理标签"
                 )
+                return
+            try:
+                # 重启每次只回放部分文件，剩余文件及失败记录必须以持久层为准。
+                if self.transfer_admission_repository.has_torrent_tasks(
+                        download_hash=download_hash, downloader=downloader,
+                ):
+                    logger.debug(f"种子 {download_hash} 仍有未成功结算的持久整理任务，暂不设置已整理标签")
+                    return
+            except Exception as error:
+                logger.error(f"核实种子 {download_hash} 持久整理任务失败，暂不设置已整理标签：{error}")
                 return
             self.transfer_completed(hashs=download_hash, downloader=downloader)
             self._transfer_scan_size_records().pop((downloader, download_hash), None)

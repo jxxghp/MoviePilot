@@ -1332,7 +1332,9 @@ class MoviePilotAgent:
             self._pending_secret_confirmation = None
             return "敏感设置读取参数无法校验，未执行读取。"
         try:
-            validated_arguments = args_schema.model_validate(arguments).model_dump()
+            validated_arguments = tool.canonical_arguments(
+                args_schema.model_validate(arguments).model_dump()
+            )
         except Exception:
             self._pending_secret_confirmation = None
             return "敏感设置读取参数无效，未执行读取。"
@@ -1347,9 +1349,20 @@ class MoviePilotAgent:
             self._pending_secret_confirmation = None
             return permission_result
 
-        body = validated_arguments.get("body") or {}
-        query = validated_arguments.get("query") or {}
-        target = body.get("setting_key") or query.get("setting_key") or body.get("group") or query.get("group") or "all"
+        raw_path_params = validated_arguments.get("path_params")
+        raw_body = validated_arguments.get("body")
+        raw_query = validated_arguments.get("query")
+        path_params = raw_path_params if isinstance(raw_path_params, dict) else {}
+        body = raw_body if isinstance(raw_body, dict) else {}
+        query = raw_query if isinstance(raw_query, dict) else {}
+        target = (
+            path_params.get("setting_key")
+            or body.get("setting_key")
+            or query.get("setting_key")
+            or body.get("group")
+            or query.get("group")
+            or "all"
+        )
         confirmation_message = (
             f"即将读取系统设置 {target} 的未脱敏值。"
             "结果会直接发送给您，不会交给模型或写入对话历史。"

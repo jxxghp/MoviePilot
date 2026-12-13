@@ -25,6 +25,12 @@ _frozen_rules: ContextVar[FrozenNotificationRules | None] = ContextVar("frozen_n
 _DELIVERY_PLAN_KEY = "_frozen_delivery_plan"
 _ATTACHMENT_LAYOUT_KEY = "_attachment_layout_v2"
 _LEGACY_NOTICE_CLAIM_KEY = "_legacy_notice_claimed"
+# 插件处理后的内容必须与宿主分段计划一起恢复，不能在重试时再次执行插件。
+_PREPARED_MESSAGES_KEY = "_prepared_notification_messages"
+
+# 检查点只保存消息数据及路由展示范围；授权凭证仍由本次派发提供。
+type NotificationMessageSnapshots = tuple[dict[str, JsonData], ...]
+type NotificationMessageCheckpoint = Callable[[NotificationMessageSnapshots | None], NotificationMessageSnapshots | None]
 
 _sending_windows: ContextVar[tuple[NotificationSendTime | None, ...] | None] = ContextVar(
     "notification_sending_windows", default=None,
@@ -82,6 +88,7 @@ _plan_freezer: ContextVar[Callable[[tuple[DeliveryResult, ...]], None] | None] =
 _preflight_parts: ContextVar[dict[str, DeliveryResult] | None] = ContextVar("notification_preflight", default=None)
 _legacy_attachment_layout: ContextVar[bool] = ContextVar("legacy_attachment_layout", default=False)
 _legacy_notice_claim: ContextVar[Callable[[], bool] | None] = ContextVar("legacy_notice_claim", default=None)
+_message_checkpoint: ContextVar[NotificationMessageCheckpoint | None] = ContextVar("notification_message_checkpoint", default=None)
 
 
 @contextmanager
@@ -93,9 +100,12 @@ def observe_notification_progress(
     claim_legacy_notice: Callable[[], bool] | None = None,
     legacy_attachment_layout: bool = False,
     rules: FrozenNotificationRules | None = None,
+    message_checkpoint: NotificationMessageCheckpoint | None = None,
 ) -> Iterator[None]:
     """
     将严格通知的实际回执交给当前持有租约的 Outbox 处理器。
+
+    :param message_checkpoint: 插件处理后消息的租约检查点；None 沿用无持久消息快照的调用方式
     """
     token = _progress_observer.set(observer)
     part_token = _part_reservation.set(reserve)
@@ -104,9 +114,11 @@ def observe_notification_progress(
     legacy_token = _legacy_notice_claim.set(claim_legacy_notice)
     attachment_token = _legacy_attachment_layout.set(legacy_attachment_layout)
     rule_token = _frozen_rules.set(rules)
+    message_token = _message_checkpoint.set(message_checkpoint)
     try:
         yield
     finally:
+        _message_checkpoint.reset(message_token)
         _frozen_rules.reset(rule_token)
         _legacy_attachment_layout.reset(attachment_token)
         _legacy_notice_claim.reset(legacy_token)
@@ -148,6 +160,67 @@ def reserve_legacy_notification_dispatch(
     if claimed is True or (claimed is not False and not allow_first_dispatch):
         return False, snapshot
     return True, {**snapshot, _LEGACY_NOTICE_CLAIM_KEY: True}
+
+
+def prepare_notification_messages(
+    original: Message, messages: tuple[Message, ...], prepare: Callable[[Message], bool],
+) -> tuple[Message, ...]:
+    """
+    先执行一次旧通知回调，再保存宿主实际发送的消息；恢复时沿用保存内容。
+
+    :param original: 当前已校验的通知，提供不可序列化的连接范围及授权绑定
+    :param messages: 本轮路由产生的消息
+    :param prepare: 执行通知事件及插件，返回是否继续宿主发送
+    :return: 宿主需要预检和发送的消息，不包含已被插件接管的路由
+    """
+    checkpoint = _message_checkpoint.get()
+    saved = checkpoint(None) if checkpoint is not None else None
+    if saved is not None:
+        return tuple(_restore_notification_message(original, item) for item in saved)
+    if not claim_legacy_notification_dispatch():
+        return messages
+    prepared = tuple(message for message in messages if prepare(message))
+    if checkpoint is not None:
+        checkpoint(tuple({
+            "message": message.model_dump(mode="json"),
+            "scope": message.notification_route_scope,
+            "owner": message.notification_owner_identity,
+        } for message in prepared))
+    return prepared
+
+
+def _restore_notification_message(original: Message, snapshot: dict[str, JsonData]) -> Message:
+    """
+    恢复插件处理后的内容与路由范围，授权及连接限制仍来自本次已校验的通知。
+    """
+    restored = Message.model_validate(snapshot["message"])
+    message = original.model_copy(update={name: getattr(restored, name) for name in Message.model_fields})
+    scope, owner = snapshot.get("scope"), snapshot.get("owner")
+    if isinstance(scope, str):
+        message.set_notification_route_scope(scope)
+    if isinstance(owner, str):
+        message.set_notification_owner_identity(owner)
+    return message
+
+
+def read_or_freeze_notification_messages(
+    snapshot: dict[str, JsonData], messages: NotificationMessageSnapshots | None,
+) -> tuple[NotificationMessageSnapshots | None, dict[str, JsonData]]:
+    """
+    在当前 Outbox 租约内读写插件处理后的路由消息，不覆盖既有检查点。
+
+    :param snapshot: 当前通知进度
+    :param messages: 首次准备后的消息；None 表示只读
+    :return: 已保存消息及新的进度，尚未准备时返回 None
+    """
+    if _PREPARED_MESSAGES_KEY in snapshot:
+        stored = snapshot[_PREPARED_MESSAGES_KEY]
+        if not isinstance(stored, list) or any(not isinstance(item, dict) for item in stored):
+            raise ValueError("通知消息检查点格式无效")
+        return tuple(item for item in stored if isinstance(item, dict)), snapshot
+    if messages is None:
+        return None, snapshot
+    return messages, {**snapshot, _PREPARED_MESSAGES_KEY: list(messages)}
 
 
 def publish_notification_progress(results: list[DeliveryResult]) -> None:
@@ -372,15 +445,16 @@ def seal_notification_plan(snapshot: dict[str, JsonData], parts: tuple[DeliveryR
         raise ValueError("已有投递进度，无法再次冻结通知清单")
     return {
         **freeze_notification_parts(snapshot, parts),
-        _DELIVERY_PLAN_KEY: True, _LEGACY_NOTICE_CLAIM_KEY: False, _ATTACHMENT_LAYOUT_KEY: True,
+        _DELIVERY_PLAN_KEY: True, _LEGACY_NOTICE_CLAIM_KEY: snapshot.get(_LEGACY_NOTICE_CLAIM_KEY, False),
+        _ATTACHMENT_LAYOUT_KEY: True,
     }
 
 
 def notification_plan_incomplete(snapshot: dict[str, JsonData]) -> bool:
     """
-    此意图只有连接范围时，宿主尚可为首次实际发送准备清单。
+    仅有连接、规则或插件准备检查点时，宿主尚可冻结首次实际发送的清单。
     """
-    return not (snapshot.keys() - {_CONNECTION_PLAN_KEY, _RULE_PLAN_KEY})
+    return not (snapshot.keys() - {_CONNECTION_PLAN_KEY, _RULE_PLAN_KEY, _LEGACY_NOTICE_CLAIM_KEY, _PREPARED_MESSAGES_KEY})
 
 
 def notification_rules_for_dispatch(config: NotificationConf) -> tuple[NotificationRule, ...] | None:

@@ -310,10 +310,17 @@ class Message(BaseModel):
     parse_mode: Optional[str] = Field(default=None, description="平台文本格式提示，由所属模块校验和编码")
     rich_message: Optional[str] = Field(
         default=None,
-        description="平台富文本兼容正文，公共文本回退使用 text",
+        description="平台富文本兼容正文，按 rich_message_format 编码，公共文本回退使用 text",
+    )
+    rich_message_format: _Literal["markdown", "html"] = Field(
+        default="markdown", description="平台富文本格式；缺省为 Markdown，HTML 仅由 Telegram Rich Message 使用",
     )
     rich_content: Optional[NotificationContent] = Field(default=None, description="渠道无关的结构化通知，宿主按能力渲染；text 始终保留为纯文本回退")
     save_history: bool = Field(default=True, description="是否写入消息历史")
+    content_generated: bool = Field(
+        default=False,
+        description="宿主已生成并冻结场景文字；持久投递与重试不再套用配置模板，用户模板不可赋值",
+    )
 
     # 通知隔离路由范围，仅在运行时传递给通知模块，不写入消息数据
     _notification_route_scope: Optional[str] = _PrivateAttr(default=None)

@@ -293,6 +293,32 @@ def test_session_repository_counts_history_in_caller_async_session(db) -> None:
             asyncio.run(SessionDownloadHistoryRepository(session).async_count())
 
 
+def test_session_download_context_lookup_returns_snapshot_by_id(db) -> None:
+    """
+    模板上下文按主键有界读取下载快照，缺失记录返回空，不泄露 ORM。
+    """
+    history_id = _repository().add(_history_write(download_hash="notification-context-id"))
+
+    async def exercise():
+        """
+        在请求会话内读取存在和缺失的主键。
+        """
+        async with async_session_scope() as session:
+            repository = SessionDownloadHistoryRepository(session)
+            found = await repository.async_get(history_id)
+            missing = await repository.async_get(history_id + 100000)
+            return found, missing
+
+    found, missing = asyncio.run(exercise())
+    assert isinstance(found, DownloadHistorySnapshot)
+    assert found.id == history_id and found.title == "Typed Show"
+    assert not hasattr(found, "_sa_instance_state")
+    assert missing is None
+    with SessionFactory() as session:
+        with pytest.raises(RuntimeError, match="AsyncSession"):
+            asyncio.run(SessionDownloadHistoryRepository(session).async_get(history_id))
+
+
 def test_owned_tasks_match_latest_creation_without_claiming_reused_tasks():
     """
     按下载器与 Hash 查询最近新建任务的归属，复用、重建及无归属任务不会误认领。
@@ -377,3 +403,29 @@ def test_task_binding_migration_preserves_latest_explicit_owner(monkeypatch):
         migration.downgrade()
         migration.downgrade()
         assert not sa.inspect(connection).has_table("downloadtask")
+
+
+def test_download_context_search_uses_template_page_and_literal_keyword(db):
+    """
+    下载选择器仅通过专用分页检索标题或种子名，百分号不作为通配符解释。
+    """
+    first, second, _other = db.add(
+        DownloadHistory(path="/one", type="电影", title="context%one", date="2026-01-01"),
+        DownloadHistory(path="/two", type="电影", title="other", torrent_name="context%two", date="2026-01-01"),
+        DownloadHistory(path="/wild", type="电影", title="contextXwild", date="2026-01-01"),
+    )
+
+    async def exercise():
+        """
+        在选择器实际使用的请求仓储中检查两页结果与总数。
+        """
+        async with async_session_scope() as session:
+            repository = SessionDownloadHistoryRepository(session)
+            records, total = await repository.async_template_page(page=1, count=1, keyword="context%")
+            assert [record.id for record in records] == [second.id]
+            assert total == 2
+            records, total = await repository.async_template_page(page=2, count=1, keyword="context%")
+            assert [record.id for record in records] == [first.id]
+            assert total == 2
+
+    asyncio.run(exercise())

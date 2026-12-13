@@ -62,6 +62,19 @@ class TransactionalTransferAdmissionRepository:
                 storage=storage, src_path=src_path,
             )
 
+    def has_torrent_tasks(self, *, download_hash: str, downloader: Optional[str]) -> bool:
+        """
+        在短会话中核对种子的全部持久任务，不反序列化规划或执行检查点。
+
+        :param download_hash: 下载任务的 Hash
+        :param downloader: 下载器实例名称；None 表示不限实例
+        :return: 仍存在未成功注销的同种子任务时为 True
+        """
+        with self._session_factory() as session:
+            return TransferPendingOper(db=session).has_torrent_tasks(
+                download_hash=download_hash, downloader=downloader,
+            )
+
     @staticmethod
     def _now() -> str:
         """

@@ -183,6 +183,69 @@ def test_legacy_recovery_uses_only_recorded_binding_and_keeps_confirmed_digest()
     assert changed[delivery.notification_part_key(_part())]["content_digest"] == "digest-a"
 
 
+def test_prepared_message_checkpoint_restores_content_without_persisting_authority():
+    """
+    插件只执行一次，恢复内容与路由范围，但授权和允许连接只能来自当前已校验消息。
+    """
+    original = Message(image="https://images.example.com/w500/poster.jpg")
+    original.bind_delivery_connection("original", "account-a")
+    original.bind_task_recipient("member-a", 1, "identity-a")
+    snapshot = {}
+
+    def checkpoint(messages):
+        """
+        模拟数据库 JSON 往返，保存已准备消息并禁止后续覆盖。
+        """
+        import json
+
+        nonlocal snapshot
+        saved, snapshot = delivery.read_or_freeze_notification_messages(snapshot, messages)
+        snapshot = json.loads(json.dumps(snapshot))
+        return saved
+
+    def update(message):
+        """
+        模拟同时改变图片及原路由范围的通知插件。
+        """
+        message.image = message.image.replace("/w500/", "/w1280/")
+        message.set_notification_route_scope("all")
+        message.set_notification_owner_identity("owner-a")
+        return True
+
+    prepare = Mock(side_effect=update)
+    with delivery.observe_notification_progress(lambda _results: None, message_checkpoint=checkpoint):
+        first, = delivery.prepare_notification_messages(original, (original.model_copy(),), prepare)
+        assert first.image == "https://images.example.com/w1280/poster.jpg"
+        assert delivery.notification_plan_incomplete(snapshot)
+        snapshot = delivery.seal_notification_plan(snapshot, ())
+        current = Message(image="replacement.jpg")
+        current.bind_delivery_connection("current", "account-b")
+        current.bind_task_recipient("member-b", 2, "identity-b")
+        current.limit_delivery_connections(frozenset({("current", "account-b")}))
+        restored, = delivery.prepare_notification_messages(current, (current,), prepare)
+    prepare.assert_called_once()
+    assert restored.image == first.image and restored.notification_route_scope == "all"
+    assert restored.notification_owner_identity == "owner-a"
+    assert restored.delivery_connection == current.delivery_connection
+    assert restored.task_recipient == current.task_recipient
+    assert restored.accepts_delivery_connection("current", "account-b")
+    assert not restored.accepts_delivery_connection("original", "account-a")
+    assert delivery.read_or_freeze_notification_messages(snapshot, ())[0][0]["message"]["image"] == first.image
+    assert "task_recipient" not in str(snapshot) and "member-a" not in str(snapshot)
+    outside = Mock(return_value=True)
+    delivery.prepare_notification_messages(original, (original,), outside)
+    outside.assert_called_once()
+
+
+@pytest.mark.parametrize("stored", [None, {}, [None]])
+def test_invalid_prepared_message_checkpoint_fails_closed(stored):
+    """
+    损坏的消息检查点不能被新内容或空计划覆盖。
+    """
+    with pytest.raises(ValueError, match="检查点格式无效"):
+        delivery.read_or_freeze_notification_messages({"_prepared_notification_messages": stored}, ())
+
+
 @pytest.mark.parametrize("raw,expected,reference", [
     (MessageResponse(success=True, message_id="id"), "confirmed", "id"),
     (MessageResponse(success=False), "retryable_failure", None),

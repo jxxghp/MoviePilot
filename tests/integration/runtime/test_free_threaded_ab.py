@@ -69,7 +69,7 @@ def valid_preflight(variant: str) -> dict:
                     "crcmod": None,
                     "crcmod-plus": "2.3.1",
                     "lxml": "6.1.2",
-                    "orjson": "3.12.0",
+                    "meteorjson": "3.13.0",
                     "psycopg": None,
                     "psycopg2-binary": "2.9.12",
                     "zhconv-rs": None,
@@ -96,7 +96,7 @@ def valid_preflight(variant: str) -> dict:
                     "brotli": "1.2.0",
                     "crcmod": None,
                     "lxml": "7.0.0b1",
-                    "orjson": "3.12.0",
+                    "meteorjson": "3.13.0",
                     "crcmod-plus": "2.3.1",
                     "psycopg": "3.3.4",
                     "psycopg2-binary": None,
@@ -121,7 +121,7 @@ def valid_preflight(variant: str) -> dict:
         "greenlet",
         "lxml",
         "moviepilot-rust",
-        "orjson",
+        "meteorjson",
         "oss2",
         "pillow",
         "pillow-avif-plugin",
@@ -361,6 +361,17 @@ def test_preflight_enforces_runtime_and_native_profiles() -> None:
 
     assert harness.validate_preflight("v3", valid_preflight("v3")) == []
     assert harness.validate_preflight("v3t", valid_preflight("v3t")) == []
+
+    compatible = valid_preflight("v3")
+    compatible["uv_pip_check"]["stderr"] += (
+        "\nThe package `langgraph-sdk` requires `orjson>=3.11.5`, but it's not installed"
+        "\nThe package `langsmith` requires `orjson>=3.9.14`, but it's not installed"
+    )
+    assert harness.validate_preflight("v3", compatible) == []
+    compatible["uv_pip_check"]["stderr"] += (
+        "\nThe package `unexpected` requires `missing>=1`, but it's not installed"
+    )
+    assert "uv pip check 出现未声明的包元数据不兼容" in harness.validate_preflight("v3", compatible)
 
     incomplete_text = valid_preflight("v3")
     incomplete_text["has_zhconv_fast"] = False

@@ -16,6 +16,9 @@ from app.db.oper.query import (
     descending,
     enum_values,
     execute_page,
+    execute_template_page,
+    literal_contains,
+    media_group_keys,
     media_identity_conditions,
     music_type_condition,
 )
@@ -33,6 +36,35 @@ class SubscribeHistoryOper(DbOper):
     """
     订阅历史管理。
     """
+
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[SubscribeHistory], int]:
+        """
+        只读通知上下文选择器按媒体身份合并记录，再统计和分页。
+
+        :param page: 从一开始的页码
+        :param count: 当前页记录上限
+        :param media_type: 电影、电视剧或音乐；为空时不限类型
+        :param keyword: 标题的字面包含关键词
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 每个媒体身份最新的记录和去重后的总数
+        """
+        conditions = [SubscribeHistory.type == media_type] if media_type else []
+        if keyword:
+            conditions.append(literal_contains(SubscribeHistory.name, keyword))
+        order = [func.coalesce(SubscribeHistory.date, "").desc(), SubscribeHistory.id.desc()]
+        groups = media_group_keys(
+            record_id=SubscribeHistory.id, media_type=SubscribeHistory.type, media_source=SubscribeHistory.media_source,
+            media_id=SubscribeHistory.media_id, title=SubscribeHistory.name, year=SubscribeHistory.year,
+            season=SubscribeHistory.season, music_type=SubscribeHistory.music_type,
+        )
+        return cast(tuple[list[SubscribeHistory], int], await self._execute_async_query(
+            lambda session: execute_template_page(
+                session, SubscribeHistory, groups, order, conditions, page, count, latest_only=latest_only,
+            )
+        ))
 
     @staticmethod
     def _persistable(payload: Mapping[str, JsonData]) -> dict[str, JsonData]:

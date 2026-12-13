@@ -58,9 +58,20 @@ def call_policy_hook(
 
 def _normalize_policy_arguments(tool: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
     """
-    为策略生成 Pydantic 规范化副本，不改变真实执行参数。
+    为策略生成规范化参数副本，不改变真实执行参数。
+
+    工具提供 ``canonical_arguments`` 时优先按实际执行合同规范化，避免策略观测
+    与执行器在字符串请求体或标量布尔转换上产生语义偏差。
     """
     raw_arguments = dict(arguments or {})
+    canonicalize = getattr(tool, "canonical_arguments", None)
+    if callable(canonicalize):
+        try:
+            normalized = canonicalize(raw_arguments)
+            if isinstance(normalized, dict):
+                return normalized
+        except (AttributeError, TypeError, ValueError, ValidationError):
+            pass
     args_schema = getattr(tool, "args_schema", None)
     if not args_schema:
         return raw_arguments

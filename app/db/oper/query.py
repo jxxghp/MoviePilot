@@ -10,7 +10,8 @@ from collections.abc import Iterable
 from enum import Enum
 from typing import Any, TypeVar
 
-from sqlalchemy import func, or_
+from sqlalchemy import String, case, cast, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.db.base import Base
@@ -111,6 +112,68 @@ def execute_page(
     return records, total
 
 
+def media_group_keys(
+    *, record_id: Any, media_type: Any, media_source: Any, media_id: Any,
+    title: Any, year: Any, season: Any, music_type: Any,
+) -> list[Any]:
+    """
+    为只读选择器构造媒体身份分组列，不按标题合并同名异片。
+
+    :param record_id: 无可用身份或标题时隔离记录的主键列
+    :param media_type: 媒体分类列
+    :param media_source: 原生媒体来源列
+    :param media_id: 来源内媒体标识列
+    :param title: 没有原生身份时使用的标题列
+    :param year: 标题回退身份的年份列
+    :param season: 电视剧的季号或季范围列
+    :param music_type: 音乐实体类型列
+    :return: 可供窗口函数使用的分组列；来源、类型、年份和季不会互相混并
+    """
+    source = func.trim(func.coalesce(media_source, ""))
+    identifier = func.trim(func.coalesce(media_id, ""))
+    name = func.trim(func.coalesce(title, ""))
+    native = (source != "") & (identifier != "") & (identifier != "0")
+    return [
+        func.coalesce(media_type, ""),
+        case((native, "native"), (name != "", "title"), else_="record"),
+        case((native, source), else_=""),
+        case((native, identifier), (name != "", name), else_=cast(record_id, String)),
+        case(((media_type == "电影") | ~native, func.coalesce(year, "")), else_=""),
+        case((media_type == "电视剧", func.coalesce(cast(season, String), "")), else_=""),
+        case((media_type == "音乐", func.coalesce(music_type, "recording")), else_=""),
+    ]
+
+
+async def execute_template_page(
+    session: AsyncSession, model: type[ModelT], groups: list[Any], order: list[Any], conditions: list[Any],
+    page: int, count: int, *, latest_only: bool = False,
+) -> tuple[list[ModelT], int]:
+    """
+    按调用方的表、条件和稳定排序取默认记录，或对媒体分组计数并分页。
+
+    :param session: 调用方持有的异步会话
+    :param model: 具体历史表或订阅表
+    :param groups: 具体表的媒体身份列
+    :param order: 业务时间和主键降序
+    :param conditions: 当前来源的成功状态、媒体类型与检索条件
+    :param page: 分组查询的页码
+    :param count: 分组查询的每页上限
+    :param latest_only: 仅查询最新一条，结果总数为零或一
+    :return: 当前窗口的记录和该查询范围的精确总数
+    """
+    if latest_only:
+        statement = select(model).where(*conditions).order_by(*order).limit(1)
+        latest = list((await session.execute(statement)).scalars().all())
+        return latest, len(latest)
+    ranked = select(
+        model.id.label("record_id"), func.row_number().over(partition_by=groups, order_by=order).label("rank"),
+    ).where(*conditions).subquery()
+    matches = model.id.in_(select(ranked.c.record_id).where(ranked.c.rank == 1))
+    total = int((await session.execute(select(func.count(model.id)).where(matches))).scalar_one() or 0)
+    statement = select(model).where(matches).order_by(*order).offset((page - 1) * count).limit(count)
+    return list((await session.execute(statement)).scalars().all()), total
+
+
 def descending(page: QueryPageRequest) -> bool:
     """
     返回公开分页排序是否为降序，集中处理枚举表示。
@@ -123,6 +186,8 @@ __all__ = [
     "enum_value",
     "enum_values",
     "execute_page",
+    "execute_template_page",
+    "media_group_keys",
     "literal_contains",
     "media_identity_conditions",
     "music_type_condition",

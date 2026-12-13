@@ -1594,7 +1594,7 @@
       "source_file": "app/schemas/types.py"
     },
     "NotificationTemplates": {
-      "description": "通知消息格式模板",
+      "description": "四场景通知文字模板对象；仅 title/text/rich_message，省略继承默认，空字符串清空；保存必须携带 expected_revision",
       "enum_name": "NotificationTemplates",
       "source_file": "app/schemas/types.py"
     },

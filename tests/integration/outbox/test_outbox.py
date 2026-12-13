@@ -59,6 +59,40 @@ class _Staged:
     created = True
 
 
+@pytest.mark.parametrize("subscription", [False, True])
+def test_pre_marker_notification_snapshot_remains_frozen(monkeypatch, subscription: bool) -> None:
+    """
+    升级前缺少内容标记的持久快照恢复后，配置变化也不重新执行模板。
+    """
+    from app.application.messaging.message import MessageTemplateHelper
+    from app.schemas.types import ContentType
+
+    payload = Message(
+        ctype=ContentType.DownloadAdded, title="升级前标题", text="升级前正文", rich_message="升级前富文",
+    ).model_dump(mode="json")
+    payload.pop("content_generated")
+    claimed = ClaimedOutboxMessage(1, "frozen:v1", DOWNLOAD_NOTIFICATION_TOPIC, {"message": payload}, 1, 2)
+    template_read = Mock(side_effect=AssertionError("冻结快照不得读取更新后的配置"))
+    monkeypatch.setattr(MessageTemplateHelper, "_get_template", template_read)
+    delivered = []
+
+    def deliver(_claim, notification):
+        """
+        通过正式内容入口检查恢复消息并收集最终文本。
+        """
+        rendered = MessageTemplateHelper.render(notification, current_time="2026-12-07 00:00:00")
+        delivered.append(rendered)
+
+    monkeypatch.setattr(outbox_runtime, "_deliver_outbox_notification", deliver)
+    outbox_runtime._dispatch_notification(claimed, subscription=subscription)
+    assert len(delivered) == 1
+    assert delivered[0].content_generated is True
+    assert (delivered[0].title, delivered[0].text, delivered[0].rich_message) == (
+        "升级前标题", "升级前正文", "升级前富文",
+    )
+    template_read.assert_not_called()
+
+
 def test_subscription_and_outbox_intent_commit_together() -> None:
     """
     业务行与 intent 均 stage 成功后才允许同一次 commit。
@@ -314,6 +348,7 @@ def test_wechat_app_recovers_unsent_target_after_worker_interruption(tmp_path, m
         host = SimpleNamespace(
             runtime_config=SimpleNamespace(superuser="admin"),
             prepare_notification_parts=module.post_message,
+            _prepare_notification_steps=lambda _original, steps: steps,
             _deliver_notification_step=deliver_step,
         )
         NotificationMixin._dispatch_notification_steps(host, message, strict_delivery=True, kwargs={})
@@ -766,9 +801,9 @@ def test_managed_notification_retries_host_without_repeating_legacy_handlers(tmp
             status, code = parts.send(target, 0, "正文", True, submit)
             parts.record(message, target, 0, status, code)
 
-        combined = Mock(side_effect=lambda _method, message: host(message))
+        prepare = Mock(return_value=True)
         host_only = Mock(side_effect=host)
-        monkeypatch.setattr(chain, "run_module_strict", combined)
+        monkeypatch.setattr(chain, "prepare_notification_plugins", prepare)
         monkeypatch.setattr(chain, "deliver_host_notification", host_only)
         store = SqlAlchemyOutboxDispatchStore(factory)
         first = store.claim_by_event_key(intent.event_key, now, now + timedelta(seconds=1))
@@ -779,14 +814,101 @@ def test_managed_notification_retries_host_without_repeating_legacy_handlers(tmp
         second = store.claim_by_event_key(intent.event_key, later, later + timedelta(seconds=10))
         assert second is not None
         outbox_runtime._dispatch_notification(second)
-        combined.assert_called_once()
-        host_only.assert_called_once()
+        prepare.assert_called_once()
+        assert host_only.call_count == 2
         notices.assert_called_once()
         assert submit.call_count == 2
         with factory() as session:
             progress = session.scalars(select(OutboxMessage)).one().notification_progress
             assert progress["_legacy_notice_claimed"] is True
             assert [part["status"] for part in progress.values() if isinstance(part, dict)] == ["confirmed"]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("plugin_mode", ["disabled", "noop", "image", "intercept"])
+@pytest.mark.parametrize("retry", [False, True])
+def test_notification_plugin_updates_content_before_plan_is_frozen(tmp_path, monkeypatch, plugin_mode, retry) -> None:
+    """
+    返回 None 的旧通知插件可以改写图片；持久计划和实际提交必须使用同一内容。
+    """
+    from app.command import CommandChain
+    from app.runtime.extensions.module.dispatcher import ModuleInvocationDispatcher
+
+    engine = create_engine(f"sqlite+pysqlite:///{tmp_path / 'plugin-notice.db'}")
+    try:
+        OutboxMessage.__table__.create(engine)
+        factory = sessionmaker(engine)
+        monkeypatch.setattr(outbox_runtime, "SessionFactory", factory)
+        now = datetime(2026, 8, 24, tzinfo=timezone.utc)
+        notification = Message(
+            channel=NotificationChannel.Wechat, userid="alice", title="下载完成", text="通知正文",
+            image="https://images.example.com/w500/poster.jpg", save_history=False,
+        )
+        with factory.begin() as session:
+            SqlAlchemyOutboxStager(session).stage(OutboxIntent(
+                event_key="notifications:plugin-image", topic=DOWNLOAD_NOTIFICATION_TOPIC,
+                payload={"message": notification.model_dump(mode="json")},
+            ), now)
+
+        config = NotificationConf(id="app", name="app", type="wechat", enabled=True, identity_namespace="app")
+        monkeypatch.setattr(outbox_runtime, "get_notification_configs", lambda: [config])
+        module = WechatModule()
+        module._channel = NotificationChannel.Wechat
+        client = WeChat.__new__(WeChat)
+        client._appid = "fixture-app"
+        monkeypatch.setattr(module, "get_configs", lambda: {config.name: config})
+        monkeypatch.setattr(module, "get_config", lambda _: config)
+        monkeypatch.setattr(module, "get_instance", lambda _: client)
+        submit = Mock(side_effect=[("retryable_failure", "rate_limited"), ("confirmed", None)] if retry else [("confirmed", None)])
+        monkeypatch.setattr(client, "_send_tracked_part", submit)
+
+        def post_message(message=None, **_kwargs):
+            """
+            模拟只改写通知图片并返回 None 的第三方插件。
+            """
+            if plugin_mode == "image":
+                message.image = message.image.replace("/w500/", "/w1280/")
+            return True if plugin_mode == "intercept" else None
+
+        plugin = Mock(side_effect=post_message)
+        plugins = {} if plugin_mode == "disabled" else {("NotifyImage", "通知高清图片"): {"post_message": plugin}}
+        chain = CommandChain()
+        monkeypatch.setattr(chain.eventmanager, "send_event", Mock())
+        dispatcher = ModuleInvocationDispatcher(
+            module_catalog=SimpleNamespace(get_running_modules=lambda _method: [module]),
+            plugin_catalog=SimpleNamespace(get_plugin_modules=lambda: plugins),
+            plugin_error_handler=Mock(), system_error_handler=Mock(), rate_limit_handler=Mock(),
+        )
+        monkeypatch.setattr(chain, "_module_dispatcher", dispatcher)
+        monkeypatch.setattr(outbox_runtime, "CommandChain", lambda: chain)
+        store = SqlAlchemyOutboxDispatchStore(factory)
+        worker = OutboxDispatcher(store, {DOWNLOAD_NOTIFICATION_TOPIC: outbox_runtime._dispatch_notification}, clock=lambda: now)
+
+        assert worker.dispatch_one()
+        if retry and plugin_mode != "intercept":
+            with factory() as session:
+                row = session.scalars(select(OutboxMessage)).one()
+                assert row.status == "pending" and "未确认" in row.last_error
+            now += timedelta(seconds=31)
+            assert worker.dispatch_one()
+        with factory() as session:
+            row = session.scalars(select(OutboxMessage)).one()
+            assert row.status == "completed", row.last_error
+            receipts = [item for item in row.notification_progress.values() if isinstance(item, dict)]
+            if plugin_mode == "intercept":
+                assert receipts == []
+            else:
+                assert len(receipts) == 1 and receipts[0]["status"] == "confirmed"
+        if plugin_mode == "intercept":
+            submit.assert_not_called()
+        else:
+            assert submit.call_count == (2 if retry else 1)
+            payloads = [call.args[0] for call in submit.call_args_list]
+            expected_size = "w1280" if plugin_mode == "image" else "w500"
+            assert all(f"/{expected_size}/" in payload["news"]["articles"][0]["picurl"] for payload in payloads)
+            assert payloads[0] == payloads[-1]
+        assert plugin.call_count == (0 if plugin_mode == "disabled" else 1)
     finally:
         engine.dispose()
 

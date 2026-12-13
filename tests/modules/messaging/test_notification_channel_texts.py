@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from app.adapters.external.telegram import telegram_notification_rich_payload
 from app.application.messaging.channel import platform_for_channel
 from app.modules.dingtalk import DingTalkModule
 from app.modules.discord import DiscordModule
@@ -64,6 +65,32 @@ def test_module_passes_only_own_rich_text(module_class, channel, method):
     assert kwargs["userid"] == "target"
     assert message.text == "原有完整正文"
     assert Message.model_validate_json(message.model_dump_json()).rich_content == message.rich_content
+
+
+@pytest.mark.parametrize("method", ["post_message", "send_direct_message"])
+def test_telegram_empty_rich_notification_reaches_client_with_plain_fallback(method):
+    """
+    已冻结的纯富文本编码为空时，正式发送与直接发送均向客户端传递可发送提示。
+    """
+    from app.schemas.types import ContentType
+
+    module = TelegramModule()
+    client = SimpleNamespace(send_msg=Mock(return_value={"success": True, "message_id": 1}))
+    message = Message(
+        channel=NotificationChannel.Telegram, ctype=ContentType.DownloadAdded, userid="target",
+        title="", text="", rich_message="[ref]: https://example.test", content_generated=True,
+    )
+    with (patch.object(module, "get_configs", return_value={"test": _configuration(module)}),
+          patch.object(module, "check_message", return_value=True),
+          patch.object(module, "get_instance", return_value=client)):
+        getattr(module, method)(message)
+    kwargs = client.send_msg.call_args.kwargs
+    assert kwargs["title"] == "downloadAdded 通知"
+    assert kwargs["text"] == "业务操作已完成"
+    assert kwargs["rich_message"] is None
+    assert kwargs["userid"] == "target"
+    assert message.title == "" and message.text == ""
+    assert message.rich_message == "[ref]: https://example.test"
 
 
 @pytest.mark.parametrize("module_class", [TelegramModule, SlackModule])
@@ -373,13 +400,13 @@ def test_telegram_channel_summary_includes_detail_link_without_changing_legacy_r
 
     message = _message()
     message.link = 'https://example.com/?a=1&b="value"'
-    rich = TelegramModule._notification_rich_message(message)
-    converted = "".join(chunk["html"] for chunk in Telegram._build_rich_message_chunks(rich))
+    rich, rich_message_format, _fallback = telegram_notification_rich_payload(message)
+    converted = "".join(chunk["html"] for chunk in Telegram._build_rich_message_chunks(rich, rich_message_format))
     assert '<a href="https://example.com/?a=1&amp;b=%22value%22">查看详情</a>' in converted
     assert "&lt;a href" not in converted
     message.rich_content = None
     message.rich_message = "原有完整 Rich Message"
-    assert TelegramModule._notification_rich_message(message) == message.rich_message
+    assert telegram_notification_rich_payload(message)[0] == message.rich_message
 
 
 def test_telegram_notification_sections_have_native_list_indentation():
@@ -396,8 +423,8 @@ def test_telegram_notification_sections_have_native_list_indentation():
         NotificationBlock(title="成功 · 28"),
         NotificationBlock(title="签到成功", text="站点四、站点五"),
     ]))
-    body = "".join(chunk["html"] for chunk in Telegram._build_rich_message_chunks(
-        TelegramModule._notification_rich_message(message)))
+    rich, rich_message_format, _fallback = telegram_notification_rich_payload(message)
+    body = "".join(chunk["html"] for chunk in Telegram._build_rich_message_chunks(rich, rich_message_format))
     assert "<h3>失败 · 9</h3>" in body
     assert "<h3>成功 · 28</h3>" in body
     assert body.count("<li>") == 3
@@ -415,7 +442,8 @@ def test_telegram_long_section_list_splits_without_losing_items():
     blocks.extend(NotificationBlock(title=f"失败原因{index}：" + "网络连接失败" * 20,
                                     text=f"完整站点{index:03d}") for index in range(150))
     message = Message(rich_content=NotificationContent(title="签到结果", blocks=blocks))
-    chunks = Telegram._build_rich_message_chunks(TelegramModule._notification_rich_message(message))
+    rich, rich_message_format, _fallback = telegram_notification_rich_payload(message)
+    chunks = Telegram._build_rich_message_chunks(rich, rich_message_format)
     assert len(chunks) > 1
     body = "".join(chunk["html"] for chunk in chunks)
     assert all(body.count(f"完整站点{index:03d}") == 1 for index in range(150))

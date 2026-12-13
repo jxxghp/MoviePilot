@@ -309,6 +309,22 @@ class TransferHistoryQueryPort(Protocol):
     宿主整理、历史、Agent 和工作流所需的类型化查询端口。
     """
 
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[TransferHistorySnapshot], int]:
+        """
+        管理员通知选择器在数据库分页前按媒体身份合并，只返回每组最新记录。
+
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 电影、电视剧或音乐；省略表示全部
+        :param keyword: 标题的字面包含检索
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 当前页的会话外快照和去重后的精确总数；仅包含成功记录
+        """
+        ...
+
     def get(self, history_id: int) -> Optional[TransferHistorySnapshot]:
         """
         按主键返回整理历史快照。

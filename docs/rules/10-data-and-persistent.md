@@ -51,6 +51,15 @@ alembic revision -m "describe the change"
 
 **Review the auto-generated migration before committing** — auto-generation can miss nullable changes, index modifications, or SQLite-incompatible operations.
 
+`c7e0a3f5b912` merges the workflow-definition/Agent-history branch
+(`a4c8e2f6b901` → `b6d9f2a4c810`) with the native-notification branch
+(`f2a6c8e1d903`). Startup upgrades an existing single revision by executing only
+the missing branch, then records the unique merge head. Keep a complete database
+backup before upgrading. Automatic downgrade stops at the merge revision before
+changing columns, data, or version markers; to roll back, stop the service and
+restore the complete pre-upgrade backup with its matching application version.
+Reverting application code alone does not undo this migration.
+
 ---
 
 ## Data Access Layer (Oper Pattern)

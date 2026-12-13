@@ -1001,3 +1001,211 @@ def test_local_setup_apply_config_rejects_invalid_stable_category_without_overwr
     assert persisted.value == [
         {"name": "existing", "download_path": "/existing"}
     ]
+
+@pytest.mark.parametrize(
+    "current_revision, missing_revisions",
+    [
+        ("9b7a2e4c6d81", {"a4c8e2f6b901", "b6d9f2a4c810", "f2a6c8e1d903"}),
+        ("a4c8e2f6b901", {"b6d9f2a4c810", "f2a6c8e1d903"}),
+        ("b6d9f2a4c810", {"f2a6c8e1d903"}),
+        ("f2a6c8e1d903", {"a4c8e2f6b901", "b6d9f2a4c810"}),
+        ("c7e0a3f5b912", set()),
+    ],
+)
+def test_merged_lineage_upgrades_each_deployed_branch_without_replay(
+    tmp_path, monkeypatch, current_revision, missing_revisions,
+) -> None:
+    """
+    真实分叉只补尚未执行的一侧，保留已修改通知、工作流版本和历史回执。
+
+    :param tmp_path: 当前用例独占的外置临时目录
+    :param monkeypatch: 自动恢复迁移函数替换
+    :param current_revision: 模拟已部署数据库的唯一版本
+    :param missing_revisions: 到合并 head 仍必须执行的业务修订
+    """
+    from alembic.config import Config
+    from alembic.runtime.environment import EnvironmentContext
+    from alembic.script import ScriptDirectory
+
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).resolve().parents[3] / "database"))
+    scripts = ScriptDirectory.from_config(config)
+    merged = "c7e0a3f5b912"
+    assert scripts.get_heads() == [merged]
+    engine = create_engine(f"sqlite:///{tmp_path / 'merged.db'}")
+    executed = []
+
+    def run(connection, target):
+        """
+        在用例显式持有的连接上运行正式 Alembic 升级计划。
+
+        :param connection: 当前独占临时连接
+        :param target: 本次升级目标 revision
+        """
+        def upgrade_revisions(current, _context):
+            """
+            根据数据库实际版本计算升级步骤。
+
+            :param current: Alembic 读取的当前版本
+            :param _context: 当前迁移上下文
+            :return: 真实升级计划
+            """
+            return scripts._upgrade_revs(target, current)
+
+        with EnvironmentContext(config, scripts, fn=upgrade_revisions) as environment:
+            environment.configure(connection=connection)
+            with environment.begin_transaction():
+                environment.run_migrations()
+        connection.commit()
+
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("CREATE TABLE workflow (id INTEGER PRIMARY KEY)")
+            connection.exec_driver_sql("INSERT INTO workflow VALUES (1)")
+            connection.exec_driver_sql("CREATE TABLE agentchat (id INTEGER PRIMARY KEY, session_id TEXT, user_id TEXT, display_messages JSON)")
+            connection.exec_driver_sql("INSERT INTO agentchat VALUES (1, 's', 'alice', '[{\"content\":\"first\"}]'), (2, 's', 'alice', '[{\"content\":\"second\"}]')")
+            table = Table("systemconfig", MetaData(), Column("id", Integer, primary_key=True),
+                          Column("key", String, unique=True), Column("value", JSON))
+            table.create(connection)
+            connection.execute(table.insert().values(key="NotificationTemplates", value={
+                "downloadAdded": "{'title': '保留旧模板'}",
+            }))
+            connection.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)")
+            connection.exec_driver_sql("INSERT INTO alembic_version VALUES ('9b7a2e4c6d81')")
+            connection.commit()
+            run(connection, current_revision)
+            columns = {column["name"] for column in inspect(connection).get_columns("workflow")}
+            if "definition_revision" in columns:
+                connection.exec_driver_sql("UPDATE workflow SET definition_revision = 7")
+            history_columns = {column["name"] for column in inspect(connection).get_columns("agentchat")}
+            if "history_turns" in history_columns:
+                connection.exec_driver_sql("UPDATE agentchat SET history_turns = '{\"turn\":{\"state\":\"accepted\"}}', history_pending_count = 1 WHERE id = 2")
+            if current_revision in {"f2a6c8e1d903", merged}:
+                connection.execute(table.update().values(value={
+                    "downloadAdded": {"title": "管理员升级后修改"},
+                    "organizeSuccess": {}, "subscribeAdded": {}, "subscribeComplete": {},
+                }))
+            connection.commit()
+            before = connection.exec_driver_sql("SELECT * FROM agentchat ORDER BY id").mappings().all()
+
+            def trace(revision):
+                """
+                记录实际执行的修订后调用原函数，不替换业务行为。
+
+                :param revision: 被跟踪的修订标识
+                """
+                module = scripts.get_revision(revision).module
+                original = module.upgrade
+
+                def upgrade():
+                    """
+                    记录本次真实升级调用。
+                    """
+                    executed.append(revision)
+                    original()
+
+                monkeypatch.setattr(module, "upgrade", upgrade)
+
+            for revision in ("a4c8e2f6b901", "b6d9f2a4c810", "f2a6c8e1d903", merged):
+                trace(revision)
+            db_init._validate_migration_lineage(scripts, (current_revision,), tuple(scripts.get_heads()))
+            run(connection, "head")
+            expected = missing_revisions | ({merged} if current_revision != merged else set())
+            assert set(executed) == expected
+            assert len(executed) == len(expected)
+            assert MigrationContext.configure(connection).get_current_heads() == (merged,)
+            rows = connection.exec_driver_sql("SELECT * FROM agentchat ORDER BY id").mappings().all()
+            assert len(rows) == 2
+            assert [row["display_messages"] for row in rows] == [row["display_messages"] for row in before]
+            if "display_epoch" in history_columns:
+                assert rows == before
+            assert len({row["display_epoch"] for row in rows}) == 2
+            assert connection.exec_driver_sql("SELECT definition_revision FROM workflow").scalar_one() == (
+                0 if current_revision in {"9b7a2e4c6d81", "f2a6c8e1d903"} else 7
+            )
+            value = connection.scalar(sa.select(table.c.value))
+            assert value["downloadAdded"]["title"] == (
+                "管理员升级后修改" if current_revision in {"f2a6c8e1d903", merged} else "保留旧模板"
+            )
+            run(connection, "head")
+            assert len(executed) == len(expected)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("target", ["b6d9f2a4c810", "f2a6c8e1d903", "9b7a2e4c6d81"])
+def test_merged_lineage_rejects_downgrade_before_version_or_data_change(tmp_path, target) -> None:
+    """
+    在 SQLite 文件库重连确认拒绝降级不拆分版本、不移除字段或丢失历史回执。
+
+    :param tmp_path: 当前用例独占的外置临时目录
+    :param target: 两侧父 head 或共同祖先
+    """
+    from alembic.config import Config
+    from alembic.runtime.environment import EnvironmentContext
+    from alembic.script import ScriptDirectory
+
+    config = Config()
+    config.set_main_option("script_location", str(Path(__file__).resolve().parents[3] / "database"))
+    scripts = ScriptDirectory.from_config(config)
+    merged = "c7e0a3f5b912"
+    engine = create_engine(f"sqlite:///{tmp_path / 'downgrade.db'}")
+
+    def state(connection):
+        """
+        采集版本、完整字段和数据，避免只断言异常而遗漏部分持久化。
+
+        :param connection: 当前临时数据库连接
+        :return: 所有受影响表的结构与记录
+        """
+        return {
+            "heads": MigrationContext.configure(connection).get_current_heads(),
+            "tables": {
+                name: {
+                    "columns": [
+                        {**column, "type": str(column["type"])}
+                        for column in inspect(connection).get_columns(name)
+                    ],
+                    "rows": connection.exec_driver_sql(f"SELECT * FROM {name}").all(),
+                }
+                for name in ("agentchat", "workflow", "systemconfig")
+            },
+        }
+
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("CREATE TABLE workflow (id INTEGER PRIMARY KEY, definition_revision INTEGER NOT NULL DEFAULT 0)")
+            connection.exec_driver_sql("INSERT INTO workflow VALUES (1, 7)")
+            connection.exec_driver_sql("CREATE TABLE agentchat (id INTEGER PRIMARY KEY, session_id TEXT, user_id TEXT, display_messages JSON, display_epoch TEXT, display_revision BIGINT DEFAULT 0, history_key TEXT, history_protected BOOLEAN DEFAULT 0, history_turns JSON, history_pending_count INTEGER DEFAULT 0)")
+            connection.exec_driver_sql("CREATE UNIQUE INDEX ux_agentchat_history_key ON agentchat (history_key)")
+            connection.exec_driver_sql("INSERT INTO agentchat VALUES (1, 's', 'alice', '[{\"content\":\"保留\"}]', 'preserved-epoch', 7, 'key', 1, '{\"turn\":{\"state\":\"accepted\"}}', 1)")
+            connection.exec_driver_sql("CREATE TABLE systemconfig (key TEXT PRIMARY KEY, value JSON)")
+            connection.exec_driver_sql("INSERT INTO systemconfig VALUES ('NotificationTemplates', '{\"downloadAdded\":{\"title\":\"保留\"}}')")
+            connection.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)")
+            connection.exec_driver_sql("INSERT INTO alembic_version VALUES ('c7e0a3f5b912')")
+            connection.commit()
+            before = state(connection)
+
+            def downgrade_revisions(current, _context):
+                """
+                计算真实降级图，确保阻断发生在 merge 入口。
+
+                :param current: 当前实际版本
+                :param _context: 当前迁移上下文
+                :return: Alembic 降级步骤
+                """
+                return scripts._downgrade_revs(target, current)
+
+            with pytest.raises(RuntimeError, match="停服务.*完整备份.*配套旧版本"):
+                with EnvironmentContext(config, scripts, fn=downgrade_revisions) as environment:
+                    environment.configure(connection=connection)
+                    with environment.begin_transaction():
+                        environment.run_migrations()
+        with engine.connect() as connection:
+            assert state(connection) == before
+            assert MigrationContext.configure(connection).get_current_heads() == (merged,)
+            assert "ux_agentchat_history_key" in {
+                index["name"] for index in inspect(connection).get_indexes("agentchat")
+            }
+    finally:
+        engine.dispose()

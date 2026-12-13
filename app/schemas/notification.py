@@ -4,11 +4,193 @@
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, Optional, Set
+from typing import Dict, Literal, Optional, Set
+from typing import Union as _Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+from pydantic import model_validator as _model_validator
+from pydantic.json_schema import SkipJsonSchema as _SkipJsonSchema
 
-from app.schemas.types import NotificationChannel
+from app.schemas.common import JsonData
+from app.schemas.types import ContentType, NotificationChannel
+
+
+class NotificationTemplate(BaseModel):
+    """
+    场景文字定制；缺省字段继承系统来源，空字符串显式清空。
+
+    显式自定义富文本固定为 HTML，继承的业务富文本继续使用内部记录的格式。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: _Union[StrictStr, _SkipJsonSchema[None]] = Field(default=None, max_length=32768, description="标题模板；缺省继承默认")
+    text: _Union[StrictStr, _SkipJsonSchema[None]] = Field(default=None, max_length=32768, description="普通正文模板；缺省继承默认")
+    rich_message: _Union[StrictStr, _SkipJsonSchema[None]] = Field(
+        default=None, max_length=32768,
+        description="HTML 富文本模板；缺省遵循正文选择规则，空字符串清空继承富文本",
+    )
+
+    @field_validator("title", "text", "rich_message", mode="before")
+    @classmethod
+    def reject_explicit_null(cls, value: object) -> object:
+        """
+        拒绝显式 null，避免与缺省和空字符串混淆。
+
+        :param value: 调用方显式提交的字段值
+        :return: 未改写的原值，交给字符串约束继续校验
+        :raises ValueError: 显式提交 null
+        """
+        if value is None:
+            raise ValueError("模板字段不能为 null；使用默认请省略字段")
+        return value
+
+
+class NotificationTemplateDefaults(BaseModel):
+    """
+    代码维护的默认文字源码；富文本来源格式仅在内部选择和渲染时处理。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: Optional[str] = Field(default=None, description="代码维护的默认标题模板；无来源时为空")
+    text: Optional[str] = Field(default=None, description="代码维护的默认普通正文模板；无来源时为空")
+    rich_message: Optional[str] = Field(default=None, description="代码维护的默认富文本模板；无来源时为空")
+
+
+class TemplateContextSelection(BaseModel):
+    """
+    当前预览会话的上下文选择，不写入模板配置。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    record_id: Optional[str | int] = Field(default=None, description="当前通知场景对应来源中的业务记录主键")
+    overrides: dict[str, JsonData] = Field(default_factory=dict, description="仅用于预览和测试的公开上下文覆盖值")
+
+
+class TemplatePreviewRequest(BaseModel):
+    """
+    完整三字段草稿的预览输入。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    template_type: ContentType = Field(description="既有通知场景")
+    template: NotificationTemplate = Field(description="尚未保存的三字段定制")
+    format: Literal["plain", "rich"] = Field(description="当前预览格式")
+    channel: Literal["telegram"] = Field(default="telegram", description="本期预览渠道")
+    context: TemplateContextSelection = Field(default_factory=TemplateContextSelection, description="临时上下文选择")
+
+
+class TemplateTestRequest(TemplatePreviewRequest):
+    """
+    显式发送当前草稿；目标仍受宿主授权和规则约束。
+    """
+
+    target: Literal["all"] = Field(description="全部符合既有规则的已配置渠道")
+
+
+class TemplateDiagnostic(BaseModel):
+    """
+    指向单个文字字段的模板诊断。
+    """
+
+    field: Literal["title", "text", "rich_message"] = Field(description="错误所属文字字段")
+    message: str = Field(description="可展示的错误原因")
+    line: Optional[int] = Field(default=None, ge=1, description="原始模板的行号，从 1 开始。仅有渲染或转换后位置时为空")
+    column: Optional[int] = Field(default=None, ge=1, description="原始模板的 Unicode 字符列号，从 1 开始")
+
+
+class TemplateRenderedMessage(BaseModel):
+    """
+    渠道选择后的展示内容；不携带身份和投递字段。
+    """
+
+    format: Literal["plain", "rich"] = Field(description="实际采用的内容格式")
+    title: Optional[str] = Field(default=None, description="普通标题")
+    text: Optional[str] = Field(default=None, description="普通正文")
+    html: Optional[str] = Field(default=None, description="经过后端受限校验的 Telegram Rich HTML；不作为通用浏览器 HTML 信任源")
+    fallback_text: Optional[str] = Field(default=None, description="从富文本生成的可读纯文本回退，不包含标签源码")
+    image: Optional[str] = Field(default=None, description="系统提供的图片")
+
+    @_model_validator(mode="after")
+    def validate_source(self) -> "TemplateRenderedMessage":
+        """
+        富文本视图包含实际 HTML 源文，普通视图只使用标题和正文。
+
+        :return: 已满足展示格式合同的响应
+        :raises ValueError: 展示格式与 HTML 源文不一致
+        """
+        if (self.format == "rich") != bool(self.html and self.html.strip()):
+            raise ValueError("仅富文本预览包含非空 HTML 源文")
+        return self
+
+
+class TemplatePreviewResponse(BaseModel):
+    """
+    当前完整草稿的权威校验与预览结果。
+    """
+
+    valid: bool = Field(description="完整草稿是否通过校验")
+    empty: bool = Field(description="实际输出是否没有可发送内容")
+    errors: list[TemplateDiagnostic] = Field(default_factory=list, description="逐字段诊断")
+    message: Optional[TemplateRenderedMessage] = Field(default=None, description="当前格式的实际内容；校验失败时为空，不返回未通过校验的草稿")
+    variables: list[str] = Field(default_factory=list, description="公开变量路径目录；当前值由 variable_values 提供")
+    variable_values: dict[str, JsonData] = Field(
+        default_factory=dict,
+        description="本次预览合并覆盖值后的安全上下文快照，保留实际 Jinja 根变量名及嵌套结构；缺失键表示不可用",
+    )
+    fallback_reason: Optional[str] = Field(default=None, description="请求富文本但实际采用普通正文的原因")
+    encoded_chunks: list[dict[str, str | bool]] = Field(default_factory=list, description="正式 Telegram 编码和分段结果")
+
+
+class TemplateContextOption(BaseModel):
+    """
+    默认记录与记录选择器共用的最小公开投影。
+    """
+
+    id: str = Field(description="业务记录主键")
+    label: str = Field(description="标题与年份组成的显示名称")
+    media_type: Optional[str] = Field(default=None, description="记录的真实媒体类型；未知时省略或保留原值")
+
+
+class TemplateContextDescription(BaseModel):
+    """
+    场景默认模板、固定来源名称与公开变量目录。
+    """
+
+    template_type: ContentType = Field(description="通知场景")
+    defaults: NotificationTemplateDefaults = Field(description="代码维护的默认内容模板，与自定义 HTML 模板独立")
+    source_label: str = Field(description="当前通知场景固定使用的业务来源名称")
+    variables: list[str] = Field(description="有界公开变量路径目录")
+    configuration: dict[str, JsonData] = Field(
+        default_factory=dict,
+        description="编辑初始化配置，包含四场景完整配置 value（未配置时为空）及由同次读取计算的 revision",
+    )
+    default_record: Optional[TemplateContextOption] = Field(
+        default=None, description="最近可用真实记录的主键、标签及媒体类型；无记录时省略，与列表选项共用结构",
+    )
+
+
+class TemplateContextOptions(BaseModel):
+    """
+    从一开始的有界分页；四种来源共用媒体类型筛选和字面检索。
+    """
+
+    items: list[TemplateContextOption] = Field(description="当前通知场景对应来源中的本页可选记录")
+    page: int = Field(description="页码，从一开始")
+    count: int = Field(description="每页上限")
+    total: int = Field(description="同一筛选范围内的记录总数")
+
+
+class TemplateTestResponse(BaseModel):
+    """
+    显式测试已交给正式通知入口，不声称所有渠道已送达。
+    """
+
+    accepted: bool = Field(description="是否已受理实际试发")
+    preview: TemplatePreviewResponse = Field(description="试发草稿的完整校验结果")
 
 
 class WechatClawBotKnownTarget(BaseModel):

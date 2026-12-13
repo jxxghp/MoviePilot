@@ -6,8 +6,11 @@ import json
 import re
 from functools import partial
 from typing import Any, List, Optional, Tuple, Union
-from urllib.parse import quote
 
+from app.adapters.external.telegram import (
+    prepare_telegram_notification,
+    telegram_notification_rich_source,
+)
 from app.application.messaging.channel.admin import (
     matches_channel_admin,
     register_channel_admin_resolver,
@@ -473,20 +476,6 @@ class TelegramModule(_MessageChannelModuleBase[Telegram]):
 
         return cleaned
 
-    @staticmethod
-    def _notification_rich_message(message: Message) -> Optional[str]:
-        """
-        渠道正文附上宿主详情入口；原有 Rich Message 调用仍保持完整正文语义。
-        """
-        rich_text = message.channel_text(NotificationChannel.Telegram)
-        if not rich_text:
-            return message.rich_message
-        if message.link:
-            # 输入仍是 Markdown，HTML 标签会被 richify 当作普通文本转义。
-            link = quote(message.link, safe=":/?#&=%")
-            rich_text = f'{rich_text}\n\n[查看详情](<{link}>)'
-        return rich_text
-
     def post_message(self, message: Message, **kwargs: object) -> Optional[bool]:
         """
         向符合通知规则的实例发送文件、语音或文本图文。
@@ -499,7 +488,7 @@ class TelegramModule(_MessageChannelModuleBase[Telegram]):
         :raises RuntimeError: 一个或多个匹配实例缺失客户端或未确认发送成功
         :return: 强制私聊实际发送并确认后返回 True；普通通知或平台不匹配返回 None
         """
-        message = self.prepare_message(message)
+        message = prepare_telegram_notification(self.prepare_message(message))
         failures = []
         for conf, message in self.iter_message_configs(message):
             targets = self.get_notification_targets(message)
@@ -555,6 +544,7 @@ class TelegramModule(_MessageChannelModuleBase[Telegram]):
                     original_message_id = (
                         message.original_message_id if has_interaction_context else None
                     )
+                    source, rich_message_format = telegram_notification_rich_source(message)
                     result = self.record_delivery(message, conf, client.send_msg(
                         title=message.title,
                         text=message.text,
@@ -568,7 +558,9 @@ class TelegramModule(_MessageChannelModuleBase[Telegram]):
                         thread_id=message.thread_id,
                         disable_web_page_preview=message.disable_web_page_preview,
                         parse_mode=message.parse_mode,
-                        rich_message=self._notification_rich_message(message), private_delivery=message.private_delivery,
+                        rich_message=source,
+                        rich_message_format=rich_message_format,
+                        private_delivery=message.private_delivery,
                     ))
                 if message.private_delivery and message.attachment_part_final:
                     return True
@@ -597,9 +589,10 @@ class TelegramModule(_MessageChannelModuleBase[Telegram]):
                 discard_voice=not managed_notification_dispatch(),
             )
         else:
+            source, rich_message_format = telegram_notification_rich_source(message)
             result = client.send_tracked_message(
                 message, userid, receipt=receipt, part_sender=parts.send, plan=parts.plan,
-                rich_message=self._notification_rich_message(message),
+                rich_message=source, rich_message_format=rich_message_format,
             )
         return bool(self.confirm_private_delivery(message, result))
 
@@ -819,7 +812,7 @@ class TelegramModule(_MessageChannelModuleBase[Telegram]):
         :param message: 待发送通知；语音单独处理，其他内容发送文本或图文，强制回复保留原消息关系
         :return: 成功消息的标识和来源；没有成功结果或指定用户无 Telegram 目标时返回 None
         """
-        message = self.prepare_message(message)
+        message = prepare_telegram_notification(self.prepare_message(message))
         for conf in self.get_configs().values():
             if not self.check_message(message, conf.name):
                 continue
@@ -864,6 +857,7 @@ class TelegramModule(_MessageChannelModuleBase[Telegram]):
                     # 带话题的直接消息回到原话题，旧私信仍沿用接收人。
                     original_chat_id = message.original_chat_id if message.force_reply or message.thread_id else None
                     original_message_id = message.original_message_id if message.force_reply else None
+                    source, rich_message_format = telegram_notification_rich_source(message)
                     result = self.record_delivery(message, conf, client.send_msg(
                         title=message.title,
                         text=message.text,
@@ -876,7 +870,8 @@ class TelegramModule(_MessageChannelModuleBase[Telegram]):
                         thread_id=message.thread_id,
                         disable_web_page_preview=message.disable_web_page_preview,
                         parse_mode=message.parse_mode,
-                        rich_message=self._notification_rich_message(message),
+                        rich_message=source,
+                        rich_message_format=rich_message_format,
                         private_delivery=message.private_delivery,
                     ))
                 if result and result.get("success"):

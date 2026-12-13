@@ -42,6 +42,7 @@ def monitored_source(monkeypatch):
     run_workflow = create_autospec(owner._run_transfer_workflow, return_value=(True, ""))
     chain = SimpleNamespace(
         jobview=Mock(), list_torrents=Mock(return_value=[torrent]),
+        transfer_admission_repository=Mock(),
         download_history_repository=Mock(),
         _build_transfer_fileitem=owner._build_transfer_fileitem,
         # 整理轮询记录交给整理时的选中大小，打"已整理"标签前比对，见 test_transfer_mark_torrent_completed.py。
@@ -60,6 +61,7 @@ def monitored_source(monkeypatch):
         lambda: queue_module.TransferQueueOwner._transfer_scan_size_records(chain)
     )
     chain.jobview.get_all_torrent_hashes.return_value = set()
+    chain.transfer_admission_repository.has_torrent_tasks.return_value = False
     chain.download_history_repository.get_by_hash.return_value = None
     return SimpleNamespace(
         chain=chain, storage=storage, source=source, torrent=torrent, directory=directory, run_workflow=run_workflow,
@@ -105,6 +107,37 @@ def test_downloader_monitor_remembers_selected_size_for_tagging(monitored_source
         queue_module.TransferQueueOwner.process(state.chain)
 
     assert state.chain._transfer_scan_sizes == {("remote-qb", "hash-smb"): 2048}
+
+
+@pytest.mark.parametrize("previous_scan", [None, 1024])
+def test_downloader_poll_does_not_certify_pending_replay_batch(monitored_source, previous_scan):
+    """
+    尚有持久文件时轮询不新建或覆盖扫描凭据，继续交给整理入口发现同批新文件。
+    """
+    state = monitored_source
+    state.chain.transfer_admission_repository.has_torrent_tasks.return_value = True
+    state.torrent.selected_size = 2048
+    if previous_scan is not None:
+        state.chain._transfer_scan_sizes[("remote-qb", "hash-smb")] = previous_scan
+
+    queue_module.TransferQueueOwner.process(state.chain)
+
+    expected = {} if previous_scan is None else {("remote-qb", "hash-smb"): previous_scan}
+    assert state.chain._transfer_scan_sizes == expected
+    state.chain.do_transfer.assert_called_once()
+
+
+def test_downloader_poll_query_failure_does_not_refresh_scan(monitored_source):
+    """
+    持久队列查询失败时仍可交给整理入口发现文件，但不能生成可用于打标的扫描凭据。
+    """
+    state = monitored_source
+    state.chain.transfer_admission_repository.has_torrent_tasks.side_effect = RuntimeError("database unavailable")
+
+    queue_module.TransferQueueOwner.process(state.chain)
+
+    assert state.chain._transfer_scan_sizes == {}
+    state.chain.do_transfer.assert_called_once()
 
 
 def test_downloader_monitor_passes_incomplete_files_to_transfer(monitored_source):

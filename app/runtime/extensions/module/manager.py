@@ -45,7 +45,12 @@ from app.schemas.types import (
 class ModuleManager(metaclass=Singleton):
     """
     以 Capability Runtime 管理宿主模块，并保留旧插件同步查询合同。
+
+    :cvar _retain_failed_singleton: 构造前发布唯一 owner，供启动回调复用及失败清理读取
     """
+
+    # 客户端初始化会经站点资源和域名协议回调目录；必须复用当前 owner，避免递归启动全部模块。
+    _retain_failed_singleton = True
 
     SubType = Union[
         DownloaderType,
@@ -59,6 +64,8 @@ class ModuleManager(metaclass=Singleton):
     def __init__(self) -> None:
         """
         发现 data-only manifest，并按当前配置激活所需宿主模块。
+
+        激活前先建立运行目录，启动回调只能读到已就绪模块，不能重复构造目录或暴露候选实例。
         """
         self._lock = threading.RLock()
         self._lifecycle_lock = threading.RLock()
@@ -188,9 +195,15 @@ class ModuleManager(metaclass=Singleton):
         changed_keys: Optional[set[str]] = None,
     ) -> tuple[CapabilitySpec, ...]:
         """
-        按变更键筛选本轮需要协调的宿主模块声明。
+        按变更键筛选协调范围，先启动提供站点域名协议的索引模块。
+
+        客户端初始化的出站访问可能首次读取站点资源，回调时域名协议必须已经就绪。
+        仅调整生命周期协调顺序，兼容目录和模块分发顺序保持不变。
+
+        :param changed_keys: 配置变更键；为 None 时协调全部模块
+        :return: 索引模块优先、其余模块保持发现顺序的声明快照
         """
-        return tuple(
+        selected = (
             spec
             for spec in self._specs
             if (
@@ -202,6 +215,7 @@ class ModuleManager(metaclass=Singleton):
                 )
             )
         )
+        return tuple(sorted(selected, key=lambda spec: spec.id != "IndexerModule"))
 
     @staticmethod
     def _module_init_errors(instance: object) -> dict[Optional[str], str]:

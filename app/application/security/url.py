@@ -210,17 +210,17 @@ class SecurityUtils:
     def _resolved_path_is_safe(
         base_path: Union[Path, AsyncPath],
         user_path: Union[Path, AsyncPath],
-        user_suffix: str,
         allowed_suffixes: Optional[Union[Set[str], List[str]]],
     ) -> bool:
         """
-        统一检查解析后路径是否位于基准目录内，以及后缀是否在白名单中。
+        统一检查解析后路径是否位于基准目录内，以及真实目标后缀是否在白名单中。
         """
         if base_path != user_path and base_path not in user_path.parents:
             return False
         if allowed_suffixes is None:
             return True
-        return user_suffix.lower() in set(allowed_suffixes)
+        normalized_suffixes = {suffix.lower() for suffix in allowed_suffixes}
+        return user_path.suffix.lower() in normalized_suffixes
 
     @staticmethod
     def _path_validation_failed(error: Exception) -> bool:
@@ -236,6 +236,7 @@ class SecurityUtils:
         """
         验证用户提供的路径是否在基准目录内，并检查文件类型是否合法，防止目录遍历攻击。
 
+        后缀白名单以符号链接解析后的真实目标路径为准，避免目录内软链借壳绕过类型限制。
         路径解析失败会记录诊断日志并返回 False，不向调用方传播解析异常。
 
         :param base_path: 基准目录，允许访问的根目录
@@ -251,7 +252,6 @@ class SecurityUtils:
             return SecurityUtils._resolved_path_is_safe(
                 base_path_resolved,
                 user_path_resolved,
-                user_path.suffix,
                 allowed_suffixes,
             )
         except Exception as e:
@@ -263,6 +263,7 @@ class SecurityUtils:
         """
         异步验证用户提供的路径是否在基准目录内，并检查文件类型是否合法，防止目录遍历攻击。
 
+        后缀白名单以符号链接解析后的真实目标路径为准，避免目录内软链借壳绕过类型限制。
         路径解析失败会记录诊断日志并返回 False，不向调用方传播解析异常。
 
         :param base_path: 基准目录，允许访问的根目录
@@ -278,7 +279,6 @@ class SecurityUtils:
             return SecurityUtils._resolved_path_is_safe(
                 base_path_resolved,
                 user_path_resolved,
-                user_path.suffix,
                 allowed_suffixes,
             )
         except Exception as e:

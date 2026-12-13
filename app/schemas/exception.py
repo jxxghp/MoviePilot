@@ -9,6 +9,7 @@ __all__ = (
     "RateLimitExceededException",
     "OperationInterrupted",
     "PluginMutationRejectedError",
+    "NotificationDeliveryError",
     "StorageQueryError",
     "TMDbException",
 )
@@ -54,6 +55,14 @@ class BusinessRejectedError(Exception):
     严格调用仍按调用方约定传播该异常。
     """
     pass
+
+
+class NotificationDeliveryError(RuntimeError):
+    """
+    平台未确认私聊投递，异常说明保留回执中的脱敏状态与固定分类码。
+
+    严格调用继续向上传播；任务结果投递由通知边界合并提示，不当作任务执行故障广播。
+    """
 
 
 class SiteDomainConflictError(BusinessRejectedError):

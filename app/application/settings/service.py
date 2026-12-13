@@ -682,6 +682,9 @@ class SystemSettingsService:
             match_field,
             match_value,
         )
+        # 模板由系统配置写入边界一次完成模型、语法及 HTML 校验。
+        if spec.systemconfig_key == SystemConfigKey.NotificationTemplates:
+            return next_value
         normalized_value = self._normalize_systemconfig_value(next_value)
         validated_value = validate_setting_value(spec, normalized_value)
         candidate = TypeAdapter(spec.value_annotation).dump_python(validated_value, mode="json", exclude_unset=True)
@@ -711,6 +714,8 @@ class SystemSettingsService:
         spec = resolve_setting_spec(setting_key)
         if spec is None:
             raise ValueError(f"系统设置项 '{setting_key}' 不存在")
+        if spec.systemconfig_key == SystemConfigKey.NotificationTemplates and expected_revision is None:
+            raise ValueError("保存通知模板必须携带 expected_revision，请重新读取配置")
         if enforce_expected_value and spec.source != "systemconfig":
             raise ValueError("条件更新仅支持数据库系统配置")
         self._assert_update_allowed(
@@ -750,7 +755,7 @@ class SystemSettingsService:
                     else None
                 )
 
-                def mutate(current_value: Any) -> tuple[tuple[Any, Any, bool], Any]:
+                def mutate(current_value: Any) -> tuple[Any, Any]:
                     """
                     在配置写锁内校验 revision 或旧值并构造合法结果。
                     """
@@ -775,18 +780,15 @@ class SystemSettingsService:
                         match_field,
                         match_value,
                     )
-                    return (
-                        current_value,
-                        normalized_next,
-                        current_value != normalized_next,
-                    ), normalized_next
+                    return current_value, normalized_next
 
-                previous_value, event_value, changed = (
-                    await self._system_config.async_update_atomically(
+                previous_value, event_value = (
+                    await self._system_config.async_update_atomically_with_normalized_value(
                         spec.systemconfig_key,
                         mutate,
                     )
                 )
+                changed = previous_value != event_value
             else:
                 previous_value = self._load(spec)
                 event_value = self._prepare_systemconfig_value(
@@ -810,7 +812,7 @@ class SystemSettingsService:
                 await self._publish_config_changed(spec.key, event_value)
             elif self._recover_unhealthy_modules is not None:
                 await self._recover_unhealthy_modules(spec.key)
-            saved_value = self._load(spec)
+            saved_value = event_value if mutation_key == SystemConfigKey.NotificationTemplates else self._load(spec)
             previous_revision = build_setting_revision(previous_value)
             saved_revision = build_setting_revision(saved_value)
             redact_values = should_redact_setting(spec, previous_value) or should_redact_setting(spec, saved_value)

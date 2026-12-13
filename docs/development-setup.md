@@ -258,6 +258,14 @@ uvx --from pip-audit pip-audit \
 
 导出文件由 `uv.lock` 生成且保留哈希，不作为项目依赖清单提交。
 
+JSON 原生实现暂用 Trail of Bits 的 [`meteorjson[orjson]==3.13.0`](https://github.com/trailofbits/meteorjson)，
+修复上游 `orjson` 尚未修复的 `PYSEC-2026-4403` 至 `PYSEC-2026-4406`。
+兼容 extra 保留 `import orjson`，并通过根项目的
+`exclude-dependencies` 排除 LangSmith、LangGraph SDK 的上游 `orjson` 发行包依赖，
+保留现有 SDK 版本与插件兼容导入。
+free-threaded 构建使用 `METEORJSON_BUILD_FREETHREADED=1`。该分支维护窗口到
+2027-05-31，届时需重新评估上游安全版本；不得仅取消审计或移除兼容层来通过发布。
+
 Docker 镜像直接基于官方基础镜像构建，只安装应用运行所需的系统依赖；不运行镜像漏洞扫描，
 也不为扫描结果刷新系统包、删除基础镜像自带工具或维护漏洞忽略清单。正式版和 Beta 均直接构建
 并发布标准版与 free-threaded 版的双架构镜像。应用锁定依赖仍按上述流程审计。
@@ -328,7 +336,7 @@ CI 上传 `complexity-report` 工件，门禁失败时也保留已生成的指�
 
 门禁拒绝新增或变化的 `type: ignore`、没有错误码的忽略、`no_type_check`、文件内 mypy
 配置和未经复核的本地类型桩；同时锁定完整 mypy 配置，防止缩小检查范围或扩大导入豁免。
-供应方导入仍使用现有 `follow_imports=skip` 边界；已接入的 LangChain/LangGraph、Pydantic、
+供应方导入仍使用现有 `follow_imports=skip` 边界；已接入的 Jinja2、LangChain/LangGraph、Pydantic、
 FastAPI/Starlette、Slack 等读取真实供应方声明，不允许用本地类型桩遮蔽它们。
 缺失导入豁免只覆盖配置中逐一列出的既有无类型 SDK，新依赖不会自动得到豁免。
 psutil、regex、tqdm 的正式类型声明由锁文件中的开发依赖提供。

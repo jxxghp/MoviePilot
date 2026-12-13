@@ -12,6 +12,7 @@ from app.application.messaging.delivery import collect_notification_preflight
 from app.application.security import authorization
 from app.modules.telegram.module import TelegramModule
 from app.schemas.delivery import DeliveryResult
+from app.schemas.exception import NotificationDeliveryError
 from app.schemas.message import Message
 from app.schemas.system import NotificationConf
 from app.schemas.types import NotificationChannel
@@ -115,25 +116,52 @@ def test_host_bound_receiver_overrides_configured_injection(module_connection, m
     assert receiver.call_args.args[1:7] == ("bot", NotificationChannel.Telegram, "connection", "telegram", "namespace", "TelegramModule")
 
 
-def test_metric_failure_does_not_break_delivered_message(monkeypatch):
+@pytest.mark.parametrize("result", [False, None, (False, "synthetic-secret"), {"success": False, "error": "synthetic-secret"}])
+def test_private_failure_without_receipts_keeps_unconfirmed_contract(module_connection, result):
     """
-    观测写入失败只能降级为告警，不能把已完成的投递当作发送失败上报。
+    旧客户端无回执时继续拒绝未确认私聊，不把平台原始正文拼入异常。
+    """
+    module, _conf = module_connection
+    message = Message(private_delivery=True)
+    with pytest.raises(NotificationDeliveryError) as caught:
+        module.confirm_private_delivery(message, result)
+    assert str(caught.value) == "私聊投递未确认，未回退到群聊或默认目标"
+    assert module.confirm_private_delivery(message, True) is True
+    assert module.confirm_private_delivery(Message(), result) is result
+
+
+@pytest.mark.parametrize("send_fails", [False, True])
+def test_metric_failure_preserves_delivery_outcome_and_later_receipts(monkeypatch, send_fails):
+    """
+    指标异常既不覆盖原始发送异常，也不把成功改为失败，后续回执仍逐项记录。
     """
     from app.application.messaging import message as message_module
 
-    def failing_record_metric(*_args, **_kwargs):
-        """
-        模拟指标目录或导出端异常。
-        """
-        raise KeyError("notification.delivery.result")
-
-    monkeypatch.setattr(message_module, "record_metric", failing_record_metric)
+    record = Mock(side_effect=[KeyError("notification.delivery.result"), None])
+    monkeypatch.setattr(message_module, "record_metric", record)
+    log_error = Mock()
+    monkeypatch.setattr(message_module.logger, "error", log_error)
     message = Message(channel=NotificationChannel.Telegram, source="bot", userid="42", text="正文")
-    message.collect_delivery_results().append(
-        DeliveryResult(channel=NotificationChannel.Telegram, connection_id="connection", status="confirmed")
-    )
-    delivered = Mock()
+    for part in range(2):
+        message.collect_delivery_results().append(DeliveryResult(
+            channel=NotificationChannel.Telegram, connection_id="connection", part=part,
+            status="permanent_failure" if send_fails else "confirmed",
+        ))
+    original_error = RuntimeError("平台发送失败")
+    delivered = Mock(side_effect=original_error if send_fails else None)
 
-    message_module.MessageQueueManager._send_with_callback(delivered, "post_message", message=message)
+    if send_fails:
+        with pytest.raises(RuntimeError) as caught:
+            message_module.MessageQueueManager._send_with_callback(
+                delivered, "post_message", message=message, raise_exception=True,
+            )
+        assert caught.value is original_error
+        assert "平台发送失败" in log_error.call_args.args[0]
+    else:
+        message_module.MessageQueueManager._send_with_callback(
+            delivered, "post_message", message=message, raise_exception=True,
+        )
+        log_error.assert_not_called()
 
     delivered.assert_called_once()
+    assert record.call_count == 2

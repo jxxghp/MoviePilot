@@ -439,3 +439,50 @@ def test_history_exists_matches_async_twin(db):
     )
 
     assert sync_found.id == async_found.id
+
+
+def test_template_context_subscription_search_uses_database_window_and_literal_keyword(db):
+    """
+    专用选择器统一检索、分页和统计，普通订阅页顺序及历史详情入口保持原合同。
+    """
+    from app.application.subscription.query import SubscriptionQueryService
+    from app.db.adapters.subscription import SessionSubscriptionHistoryRepository, SessionSubscriptionRepository
+
+    one, two, _other = db.add(
+        _sub("context%one", media_id="99101", mtype="电影"),
+        _sub("context%two", media_id="99102", mtype="电影"),
+        _sub("contextXthree", media_id="99103", mtype="电影"),
+    )
+    history_one, history_two = db.add(
+        SubscribeHistory(name="context%first", type="电影", date="2026-01-01"),
+        SubscribeHistory(name="context%second", type="电影", date="2026-01-01"),
+    )
+    db.add(SubscribeHistory(name="context%series", type="电视剧", date="2026-01-01"),
+           SubscribeHistory(name="contextXother", type="电影", date="2026-01-01"))
+
+    async def exercise():
+        """
+        复用请求级仓储及公开投影，筛选和总数由专用分页查询完成。
+        """
+        async with async_session_scope() as session:
+            repository = SessionSubscriptionRepository(session)
+            history = SessionSubscriptionHistoryRepository(session)
+            query = SubscriptionQueryService(repository, async_repository=repository, history_repository=history)
+            unpaged = await query.list_public()
+            default_page = await query.list_public(page=2, count=1)
+            assert [record.id for record in default_page] == [unpaged[1].id]
+            first, total = await query.list_template_records(page=1, count=1, keyword="context%")
+            second, total2 = await query.list_template_records(page=2, count=1, keyword="context%")
+            assert [record.id for record in first] == [two.id]
+            assert [record.id for record in second] == [one.id]
+            assert total == total2 == 2
+            complete, complete_total = await query.list_template_records(
+                completed=True, media_type="电影", page=2, count=1, keyword="context%",
+            )
+            assert len(complete) == 1 and complete[0].id == history_one.id
+            assert complete_total == 2
+            found = await query.get_history_public(history_two.id)
+            assert found.name == "context%second"
+            assert await query.get_history_public(history_two.id + 100000) is None
+
+    asyncio.run(exercise())

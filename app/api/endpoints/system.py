@@ -8,7 +8,7 @@ import json
 import zipfile
 from collections.abc import AsyncIterator
 from datetime import datetime
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Literal, Optional
 from urllib.parse import urlsplit
 
 import anyio
@@ -25,6 +25,7 @@ from app.api.dependencies.auth import (
     get_current_active_superuser_async,
     get_current_active_user_async,
 )
+from app.api.dependencies.notification import get_notification_template_preview_service
 from app.api.endpoints.identifier import router as system_identifiers_router
 from app.api.endpoints.module import router as module_router
 from app.api.endpoints.settings import (
@@ -48,11 +49,13 @@ from app.application.image import ImageHelper
 from app.application.mediaserver import get_mediaserver_configs
 from app.application.messaging.image import verify_synologychat_image_url, verify_wechat_image_url
 from app.application.messaging.message import MessageHelper
+from app.application.messaging.template.preview import NotificationTemplatePreviewService
 from app.application.network import get_configured_network_test_service
 from app.application.rules import RuleHelper
 from app.application.scheduling import get_scheduler
 from app.application.security.image import normalize_image_domain, site_image_domains
 from app.application.security.url import SecurityUtils
+from app.application.settings.service import build_setting_revision
 from app.application.site.query import get_configured_site_query_service
 
 # 站点目录由外部资源加载，静态检查无法解析其动态导出。
@@ -75,6 +78,12 @@ from app.schemas.common import JsonObject as _SchemaJsonObject
 from app.schemas.common import JsonObjectList as _SchemaJsonObjectList
 from app.schemas.common import TimeData as _SchemaTimeData
 from app.schemas.common import ValueData as _SchemaValueData
+from app.schemas.notification import TemplateContextDescription as _SchemaTemplateContextDescription
+from app.schemas.notification import TemplateContextOptions as _SchemaTemplateContextOptions
+from app.schemas.notification import TemplatePreviewRequest as _SchemaTemplatePreviewRequest
+from app.schemas.notification import TemplatePreviewResponse as _SchemaTemplatePreviewResponse
+from app.schemas.notification import TemplateTestRequest as _SchemaTemplateTestRequest
+from app.schemas.notification import TemplateTestResponse as _SchemaTemplateTestResponse
 from app.schemas.response import Response as _SchemaResponse
 from app.schemas.system import DatabaseBackupArtifactData as _SchemaDatabaseBackupArtifactData
 from app.schemas.system import DatabaseBackupVerificationData as _SchemaDatabaseBackupVerificationData
@@ -86,7 +95,7 @@ from app.schemas.system import SystemEnvironmentUpdateData as _SchemaSystemEnvir
 from app.schemas.system import SystemUpdateRequest as _SchemaSystemUpdateRequest
 from app.schemas.system import SystemUpdateStatus as _SchemaSystemUpdateStatus
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
-from app.schemas.types import SystemConfigKey
+from app.schemas.types import ContentType, SystemConfigKey
 from app.startup.composition.context import HostRuntime
 
 router = ResponseAPIRouter()
@@ -1247,3 +1256,86 @@ def run_scheduler2(jobid: str, _: Annotated[str, Depends(verify_apitoken)]) -> _
 
 # 设置实现由独立模块维护，路由仍挂载到原有 system 入口。
 router.routes.extend(system_settings_router.routes)
+
+
+@router.get(
+    "/notification/template/{template_type}/context",
+    summary="查询通知模板默认内容与固定来源名称",
+    response_model=_SchemaResponse[_SchemaTemplateContextDescription], response_model_exclude_none=True,
+)
+async def notification_template_context(
+    template_type: ContentType,
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    service: NotificationTemplatePreviewService = Depends(get_notification_template_preview_service),
+) -> _SchemaResponse[_SchemaTemplateContextDescription]:
+    """
+    返回默认模板、公开变量、最近可用记录及完整配置修订，仅管理员可用，不渲染或发送。
+    """
+    value = get_configured_system_config().get(SystemConfigKey.NotificationTemplates)
+    data = await service.describe_with_default(template_type)
+    data.configuration = {"value": value, "revision": build_setting_revision(value)}
+    return _SchemaResponse(success=True, data=data)
+
+
+@router.get(
+    "/notification/template/{template_type}/context/options",
+    summary="分页查询通知模板真实上下文记录",
+    response_model=_SchemaResponse[_SchemaTemplateContextOptions], response_model_exclude_none=True,
+)
+async def notification_template_options(
+    template_type: ContentType,
+    page: Annotated[int, Query(ge=1, description="页码，从一开始")] = 1,
+    count: Annotated[int, Query(ge=1, le=100, description="每页条数上限")] = 20,
+    media_type: Annotated[Literal["电影", "电视剧", "音乐"] | None, Query(description="媒体类型筛选；省略表示全部来源媒体类型")] = None,
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    service: NotificationTemplatePreviewService = Depends(get_notification_template_preview_service),
+    query: Annotated[str | None, Query(max_length=100, description="记录标题或种子名关键词")] = None,
+) -> _SchemaResponse[_SchemaTemplateContextOptions]:
+    """
+    仅查询当前场景固定来源的分页记录，不返回敏感模型或投递身份。
+    """
+    try:
+        data = await service.options(template_type, page=page, count=count, media_type=media_type, query=query)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return _SchemaResponse(success=True, data=data)
+
+
+@router.post(
+    "/notification/template/preview",
+    summary="预览完整通知模板草稿",
+    response_model=_SchemaResponse[_SchemaTemplatePreviewResponse],
+)
+async def notification_template_preview(
+    payload: _SchemaTemplatePreviewRequest,
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    service: NotificationTemplatePreviewService = Depends(get_notification_template_preview_service),
+) -> _SchemaResponse[_SchemaTemplatePreviewResponse]:
+    """
+    执行同一内容渲染与渠道选择，无保存和发送副作用。
+    """
+    try:
+        data = await service.preview(payload)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return _SchemaResponse(success=True, data=data)
+
+
+@router.post(
+    "/notification/template/test",
+    summary="显式试发当前通知模板草稿",
+    response_model=_SchemaResponse[_SchemaTemplateTestResponse],
+)
+async def notification_template_test(
+    payload: _SchemaTemplateTestRequest,
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    service: NotificationTemplatePreviewService = Depends(get_notification_template_preview_service),
+) -> _SchemaResponse[_SchemaTemplateTestResponse]:
+    """
+    重新校验草稿并调用实际通知入口，accepted 不代表所有渠道已送达。
+    """
+    try:
+        data = await service.test(payload)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return _SchemaResponse(success=True, data=data)

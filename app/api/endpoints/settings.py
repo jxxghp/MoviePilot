@@ -70,19 +70,30 @@ async def get_setting(
 @router.post(
     "/setting/{key}",
     summary="更新系统设置",
-    response_model=_SchemaResponse[None],
+    response_model=_SchemaResponse[_SchemaJsonObject],
 )
 async def set_setting(
     key: str,
     value: Annotated[Union[list[Any], dict[str, Any], bool, int, str] | None, Body()] = None,
     _: ApiPrincipal = Depends(get_current_active_superuser_async),
     runtime: HostRuntime = Depends(get_host_runtime),
+    expected_revision: Annotated[str | None, Query(description="通知模板保存必须携带读取时的修订标识")] = None,
 ) -> _SchemaResponse[Any]:
     """
     更新系统设置（仅管理员）。
     """
     if key == SystemConfigKey.Notifications.value:
         return await _save_app_notifications(value)
+    if key == SystemConfigKey.NotificationTemplates.value:
+        try:
+            data = await _settings_service(runtime).update(
+                setting_key=key, value=value, expected_revision=expected_revision,
+            )
+        except SystemSettingConflictError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except ValueError as error:
+            return _SchemaResponse(success=False, message=str(error))
+        return _SchemaResponse(success=True, data=data)
     result = await runtime.system.update_setting(key, value)
     return _SchemaResponse(success=result.success, message=result.message or "")
 

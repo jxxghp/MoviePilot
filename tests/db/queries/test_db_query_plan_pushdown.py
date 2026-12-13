@@ -2,6 +2,7 @@
 验证高频清理与单行查询的索引顺序对齐、NOT EXISTS 反连接与 LIMIT 1 提前返回下推。
 """
 
+import pytest
 from sqlalchemy import event
 
 from app.db.models.downloadhistory import DownloadFiles, DownloadHistory
@@ -9,8 +10,95 @@ from app.db.models.message import Message
 from app.db.models.siteuserdata import SiteUserData
 from app.db.models.subscribe import Subscribe
 from app.db.models.subscribeactivity import SubscribeActivity
+from app.db.models.subscribehistory import SubscribeHistory
 from app.db.models.transferhistory import TransferHistory
+from app.db.oper.downloadhistory import DownloadHistoryOper
+from app.db.oper.subscribe import SubscribeOper
 from app.db.oper.subscribeactivity import SubscribeActivityOper
+from app.db.oper.subscribehistory import SubscribeHistoryOper
+from app.db.oper.transferhistory import TransferHistoryOper
+
+
+@pytest.mark.parametrize(("model", "oper_type"), [
+    (Subscribe, SubscribeOper), (SubscribeHistory, SubscribeHistoryOper),
+    (DownloadHistory, DownloadHistoryOper), (TransferHistory, TransferHistoryOper),
+])
+def test_template_selector_groups_media_before_pagination(db, model, oper_type):
+    """
+    四种来源都在分页前合并媒体身份，保留最新且不混并同名异片、季或类型。
+
+    :param db: 使用临时数据库并负责回收本次记录的 fixture
+    :param model: 当前来源的 ORM 表类型
+    :param oper_type: 对应表级查询入口
+    """
+    db.watermark(model)
+    title_field = "name" if model in {Subscribe, SubscribeHistory} else "title"
+    season_field = "season" if model in {Subscribe, SubscribeHistory} else "seasons"
+    def record(index, *, media_id="identity", media_type="电视剧", year="2026", season=1, source="themoviedb", date=None):
+        """
+        构造独立的历史或订阅记录；同媒体的文件与集数变化不扩大分组身份。
+        """
+        values = {
+            title_field: "同名影片", "type": media_type, "year": year,
+            "media_source": source, "media_id": media_id,
+            "date": date if date is not None else f"2026-12-01 00:00:{index:02d}",
+            season_field: season if season_field == "season" else f"S{season:02d}",
+        }
+        if model is Subscribe:
+            values["username"] = f"user-{index}"
+        if model is TransferHistory:
+            values.update(src=f"/temp/{index}", src_storage="local", status=True)
+        if model is DownloadHistory:
+            values.update(
+                path=f"/media/{index}", download_hash=f"template-{index}", torrent_name=f"种子 {index}"
+            )
+        return model(**values)
+    older, latest = db.add(record(1), record(2))
+    same_name_other_id = db.add(record(3, media_id="other"))
+    other_season = db.add(record(4, season=2))
+    other_type = db.add(record(5, media_type="电影"))
+    fallback_older, fallback_latest = db.add(record(6, media_id=None, source=None), record(7, media_id=None, source=None))
+    other_year = db.add(record(8, media_id=None, source=None, year="2025"))
+    null_date = db.add(record(9, media_id="null-date", date=""))
+    same_date_latest = db.add(record(10, media_id="other", date="2026-12-01 00:00:03"))
+    same_time_other_group = db.add(record(12, media_id="tie-order", date="2026-12-01 00:00:03"))
+    if model is TransferHistory:
+        failed = record(11)
+        failed.status = False
+        db.add(failed)
+    async def query(session):
+        """
+        在真实异步会话中读取全部页、媒体筛选和关键词范围。
+        """
+        oper = oper_type(session)
+        first, total = await oper.async_template_page(page=1, count=2)
+        statements, detach = _capture_sql(session)
+        try:
+            latest_rows, latest_count = await oper.async_template_page(latest_only=True)
+        finally:
+            detach()
+        assert latest_rows == first[:1] and latest_count == 1
+        assert len(statements) == 1
+        sql = statements[0].upper()
+        assert "LIMIT" in sql and "ROW_NUMBER" not in sql and "COUNT(" not in sql
+        second, total2 = await oper.async_template_page(page=2, count=2)
+        third, total3 = await oper.async_template_page(page=3, count=2)
+        fourth, total4 = await oper.async_template_page(page=4, count=2)
+        filtered, filtered_total = await oper.async_template_page(media_type="电影")
+        matching, matching_total = await oper.async_template_page(keyword="同名")
+        empty, empty_total = await oper.async_template_page(keyword="不存在")
+        return first + second + third + fourth, (total, total2, total3, total4), filtered, filtered_total, matching, matching_total, empty, empty_total
+    rows, totals, filtered, filtered_total, matching, matching_total, empty, empty_total = db.run_async_session(query)
+    ordered = [other_year.id, fallback_latest.id, other_type.id, other_season.id,
+               same_time_other_group.id, same_date_latest.id, latest.id, null_date.id]
+    expected = set(ordered)
+    assert [row.id for row in rows] == ordered
+    assert totals == (len(expected),) * 4
+    assert rows[-1].id == null_date.id
+    assert not ({older.id, fallback_older.id, same_name_other_id.id} & {row.id for row in rows})
+    assert [row.id for row in filtered] == [other_type.id] and filtered_total == 1
+    assert [row.id for row in matching] == ordered and matching_total == len(expected)
+    assert empty == [] and empty_total == 0
 
 
 def _capture_sql(session):
@@ -21,6 +109,9 @@ def _capture_sql(session):
     engine = session.get_bind()
 
     def _before_cursor_execute(_conn, _cursor, statement, _parameters, _context, _executemany):
+        """
+        记录本次捕获期间执行的语句。
+        """
         statements.append(statement)
 
     event.listen(engine, "before_cursor_execute", _before_cursor_execute)

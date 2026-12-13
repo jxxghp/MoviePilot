@@ -313,23 +313,24 @@ def test_native_dependency_update_probe_has_narrow_automatic_triggers():
     assert set(workflow["jobs"]) == {"probe"}
 
 
-def test_dependency_compatibility_covers_windows_free_threaded_profile():
+def test_dependency_compatibility_covers_supported_native_profiles():
     """
-    依赖门禁必须真实安装并检查 Windows free-threaded profile。
+    依赖门禁覆盖用户支持的平台，并在发布目标 Linux 上检查 free-threaded 镜像。
     """
     workflow = _load_workflow("dependency-compat.yml")
     matrix = workflow["jobs"]["install"]["strategy"]["matrix"]["include"]
-    free_threaded = next(item for item in matrix if item["expected-profile"] == "free-threaded")
-
-    assert free_threaded == {
-        "name": "Windows x64 free-threaded",
-        "runner": "windows-2025",
-        "python-version": "3.14t",
-        "runtime-group": "runtime-free-threaded",
-        "expected-profile": "free-threaded",
-        "expected-system": "Windows",
-        "expected-machine": "AMD64",
+    assert {item["name"] for item in matrix} == {
+        "Linux x64", "Linux ARM64", "macOS Intel", "macOS ARM", "Windows x64",
     }
+    assert all(item["expected-profile"] == "standard" for item in matrix)
+
+    docker_matrix = workflow["jobs"]["docker-dependencies"]["strategy"]["matrix"]["include"]
+    free_threaded_targets = {
+        (item["platform"], item["python-variant"])
+        for item in docker_matrix
+        if item["python-variant"] == "free-threaded"
+    }
+    assert free_threaded_targets == {("linux/amd64", "free-threaded"), ("linux/arm64", "free-threaded")}
     install = _step_commands(workflow, "install")
     assert "--group ${{ matrix.runtime-group }}" in install
     assert "python -m scripts.verify_runtime_profile" in install
@@ -341,10 +342,3 @@ def test_dependency_compatibility_covers_windows_free_threaded_profile():
     }
     assert expected_paths <= set(workflow["on"]["pull_request"]["paths"])
     assert expected_paths <= set(workflow["on"]["push"]["paths"])
-    postgres_step = next(
-        step
-        for step in workflow["jobs"]["install"]["steps"]
-        if step.get("name") == "Expose PostgreSQL build tools"
-    )
-    assert postgres_step["if"] == "matrix.expected-profile == 'free-threaded'"
-    assert "Test-Path -LiteralPath $env:PGBIN -PathType Container" in postgres_step["run"]

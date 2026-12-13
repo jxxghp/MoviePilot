@@ -14,6 +14,7 @@ from app.application.chain.events import (
     restore_transfer_result,
 )
 from app.application.messaging.delivery import (
+    NotificationMessageSnapshots,
     claim_notification_part,
     freeze_notification_parts,
     merge_notification_progress,
@@ -23,6 +24,7 @@ from app.application.messaging.delivery import (
     observe_notification_progress,
     pending_notification_parts,
     read_or_freeze_notification_connections,
+    read_or_freeze_notification_messages,
     read_or_freeze_notification_rules,
     reserve_legacy_notification_dispatch,
     seal_notification_plan,
@@ -72,6 +74,8 @@ def _dispatch_notification(message: ClaimedOutboxMessage, *, subscription: bool 
     if not isinstance(snapshot, dict):
         raise RuntimeError("通知快照格式无效")
     notification = Message.model_validate(snapshot)
+    # 此边界只恢复已生成的消息快照；升级前缺少标记的通知也不得再次套用模板。
+    notification.content_generated = True
     if subscription and notification.subscription_owner_identity is None:
         notification.subscription_owner_identity = ""
     _deliver_outbox_notification(message, notification)
@@ -168,10 +172,17 @@ def _deliver_outbox_notification(
             current, allow_first_dispatch=message.attempt == 1 or can_prepare,
         ))
 
+    def message_checkpoint(messages: NotificationMessageSnapshots | None) -> NotificationMessageSnapshots | None:
+        """
+        在当前租约下保存或恢复插件处理后的通知，不重放插件副作用。
+        """
+        return store.update_notification_progress(message, lambda current: read_or_freeze_notification_messages(current, messages))
+
     try:
         with observe_notification_progress(record, reserve=reserve, plan=plan, freeze=freeze if can_prepare else None,
                                            claim_legacy_notice=claim_legacy_notice,
-                                           legacy_attachment_layout=legacy_attachment_layout, rules=rules):
+                                           legacy_attachment_layout=legacy_attachment_layout, rules=rules,
+                                           message_checkpoint=message_checkpoint):
             CommandChain().post_message_strict(notification, event_key=message.event_key)
         if pending - seen_parts:
             raise RuntimeError("通知原投递目标已不可用，仍有未确认的分段")

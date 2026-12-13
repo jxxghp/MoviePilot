@@ -1073,3 +1073,140 @@ def test_stream_info_returns_chapters_for_selected_version(
     assert [chapter["start_ms"] for chapter in chapters] == expected
     assert all(chapter["image_url"] is None for chapter in chapters)
     chain.item_detail.assert_called_once_with(server="Emby", item_id="episode", username="reader")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect_stage", ["before_first_chunk", "mid_stream"])
+async def test_seekable_stream_response_closes_handle_on_disconnect(disconnect_stage: str) -> None:
+    """
+    可定位流在首块发出前或流中途断开时，必须在 ASGI 退出前确定性关闭句柄且只关闭一次。
+    """
+    from starlette.requests import ClientDisconnect
+
+    close_count = 0
+
+    class _TrackedStream:
+        """
+        记录关闭次数并提供两块内容的受控可读流。
+        """
+
+        def __init__(self) -> None:
+            """
+            初始化两段测试分片状态。
+            """
+            self._reads = 0
+
+        def seek(self, _offset: int) -> None:
+            """
+            忽略定位偏移，满足可定位流协议。
+            """
+
+        def read(self, _size: int) -> bytes:
+            """
+            依次返回两块非空数据后结束。
+            """
+            self._reads += 1
+            if self._reads <= 2:
+                return b"abcd"
+            return b""
+
+        def close(self) -> None:
+            """
+            统计底层句柄关闭次数。
+            """
+            nonlocal close_count
+            close_count += 1
+
+    response = mediastream._seekable_stream_response(_TrackedStream(), 8, "demo.mp4", None)
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+
+    async def receive() -> dict[str, str]:
+        """
+        不主动推送断开事件的占位接收回调。
+        """
+        return {"type": "http.request"}
+
+    sent_body_chunks = 0
+
+    async def send(message: dict[str, object]) -> None:
+        """
+        按测试阶段在响应头或首块正文阶段模拟客户端断开。
+        """
+        nonlocal sent_body_chunks
+        if disconnect_stage == "before_first_chunk" and message["type"] == "http.response.start":
+            raise OSError("client disconnected before headers")
+        if disconnect_stage == "mid_stream" and message["type"] == "http.response.body":
+            sent_body_chunks += 1
+            raise OSError("client aborted mid-stream")
+
+    with pytest.raises(ClientDisconnect):
+        await response(scope, receive, send)
+
+    assert close_count == 1
+    if disconnect_stage == "mid_stream":
+        assert sent_body_chunks == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect_stage", ["before_first_chunk", "mid_stream"])
+async def test_remote_stream_response_closes_upstream_on_disconnect(
+    monkeypatch: pytest.MonkeyPatch, disconnect_stage: str
+) -> None:
+    """
+    远端代理流在首块发出前或流中途断开时，必须立即退出上游上下文并关闭 HTTP 客户端。
+    """
+    from starlette.requests import ClientDisconnect
+
+    upstream = Mock(
+        status_code=200,
+        headers={"Content-Type": "video/mp4", "Content-Length": "8"},
+        iter_content=Mock(return_value=iter([b"part1", b"part2"])),
+    )
+    context = Mock()
+    context.__exit__ = Mock(return_value=False)
+    client = Mock()
+    monkeypatch.setattr(
+        mediastream,
+        "_open_upstream_stream",
+        lambda *_args, **_kwargs: (upstream, context, client),
+    )
+
+    response = mediastream._remote_stream_response("https://media.example/video.mp4", None, set())
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+
+    async def receive() -> dict[str, str]:
+        """
+        不主动推送断开事件的占位接收回调。
+        """
+        return {"type": "http.request"}
+
+    async def send(message: dict[str, object]) -> None:
+        """
+        在响应头或首块正文阶段模拟播放器断开连接。
+        """
+        if disconnect_stage == "before_first_chunk" and message["type"] == "http.response.start":
+            raise OSError("client disconnected before first chunk")
+        if disconnect_stage == "mid_stream" and message["type"] == "http.response.body":
+            raise OSError("client seek cancelled stream")
+
+    with pytest.raises(ClientDisconnect):
+        await response(scope, receive, send)
+
+    context.__exit__.assert_called_once_with(None, None, None)
+    client.close.assert_called_once()
+
+
+def test_file_stream_response_closes_handle_when_stat_fails() -> None:
+    """
+    本地文件打开成功但后续 stat 抛出 OSError 时，必须关闭已打开句柄再返回 404。
+    """
+    handle = Mock()
+    fake_path = Mock(name="broken.mkv")
+    fake_path.open.return_value = handle
+    fake_path.stat.side_effect = OSError("stat failed")
+
+    with pytest.raises(HTTPException) as err:
+        mediastream._file_stream_response(fake_path, None)
+
+    assert err.value.status_code == 404
+    handle.close.assert_called_once()

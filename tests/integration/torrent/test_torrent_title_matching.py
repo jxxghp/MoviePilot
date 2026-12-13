@@ -123,3 +123,34 @@ def test_subscription_search_drops_bang_dream_candidates(target, monkeypatch, ye
 
     assert [context.torrent_info.title for context in contexts] == [torrents[1].title]
     media_chain.recognize_by_meta.assert_not_called()
+
+
+@pytest.mark.parametrize("cache_hit", [True, False])
+def test_undated_alias_survives_unrelated_cached_recognition(monkeypatch, cache_hit):
+    """跨来源缓存命中旧剧或未命中时，无年份续集资源均保留。"""
+    sequel = MediaInfo(media_source=MediaSource.Douban, media_id="34607563",
+                       title="第二个信号", names=["Signal"], type=MediaType.TV,
+                       year="2026", season_years={1: "2026"}, seasons={1: [1]})
+    original = MediaInfo(media_source=MediaSource.TMDB, media_id="64840",
+                         title="信号", names=["Signal"], type=MediaType.TV,
+                         year="2016", season_years={1: "2016"}, seasons={1: [1]})
+    torrent = TorrentInfo(title="Signal S01 1080p WEB-DL", category=MediaType.TV.value)
+    media_chain = Mock()
+    media_chain.recognize_by_meta.return_value = original if cache_hit else None
+    monkeypatch.setattr(search_module, "MediaChain", Mock(return_value=media_chain))
+
+    assert search_module._match_source(torrent, MetaInfo(torrent.title), sequel, {}) == "title"
+    media_chain.recognize_by_meta.assert_called_once()
+
+
+def test_dated_alias_still_rejects_other_work():
+    """资源自带旧剧年份时仍拒绝误归到续集。"""
+    sequel = MediaInfo(media_source=MediaSource.Douban, media_id="34607563",
+                       title="第二个信号", names=["Signal"], type=MediaType.TV,
+                       year="2026", season_years={1: "2026"}, seasons={1: [1]})
+    original = MediaInfo(media_source=MediaSource.TMDB, media_id="64840",
+                         title="信号", type=MediaType.TV, year="2016")
+    torrent = TorrentInfo(title="Signal S01 2016 1080p WEB-DL")
+    matched, _ = TorrentHelper.match_same_work_evidence(sequel, original, MetaInfo(torrent.title))
+
+    assert not matched

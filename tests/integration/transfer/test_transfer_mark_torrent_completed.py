@@ -6,8 +6,16 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+from sqlalchemy import create_engine, delete, select
+from sqlalchemy.orm import sessionmaker
+
+from app.application.transfer.models import TransferPlanningInput
 from app.application.transfer.workflow import JobManager, TransferTask
 from app.chain.transfer.facade import TransferChain
+from app.db.adapters.transfer.admission import TransactionalTransferAdmissionRepository
+from app.db.models.transferhistory import TransferHistory
+from app.db.models.transferpending import TransferPending
 from app.domain.meta.metabase import MetaBase
 from app.runtime.config import settings
 from app.schemas.file import FileItem
@@ -98,6 +106,8 @@ def _make_chain() -> TransferChain:
     chain._success_target_files = {}
     chain._scrape_batches = {}
     chain._transfer_scan_sizes = {}
+    chain.transfer_admission_repository = MagicMock()
+    chain.transfer_admission_repository.has_torrent_tasks.return_value = False
     return chain
 
 
@@ -137,6 +147,147 @@ def _finish_task(chain: TransferChain, task: TransferTask):
     assert chain.jobview.add_task(task)
     chain.jobview.running_task(task)
     chain.jobview.finish_task(task)
+
+
+@pytest.fixture
+def durable_chain(tmp_path):
+    """
+    用独立 SQLite 保存尚未回放的文件，内存只登记已完成的第一集。
+    """
+    engine = create_engine(f"sqlite:///{tmp_path / 'pending.db'}")
+    TransferHistory.__table__.create(engine)
+    TransferPending.__table__.create(engine)
+    factory = sessionmaker(bind=engine)
+    chain = _make_chain()
+    chain.transfer_admission_repository = TransactionalTransferAdmissionRepository(factory)
+    remaining = _make_task(2, "hash1", "qbittorrent")
+    chain.transfer_admission_repository.admit(
+        storage=remaining.fileitem.storage, src_path=remaining.fileitem.path,
+        planning_input=TransferPlanningInput(
+            source_fileitem=remaining.fileitem.model_dump(mode="json"),
+            options={"download_hash": "hash1", "downloader": "qbittorrent"},
+        ),
+    )
+    completed = []
+    chain.transfer_completed = lambda **kwargs: completed.append(kwargs)
+    chain.list_torrents = lambda **_kwargs: [DownloaderTorrent(hash="hash1", progress=100, selected_size=100)]
+    chain._covered_by_downloader_polling = lambda _torrent: True
+    chain._transfer_scan_sizes[("qbittorrent", "hash1")] = 100
+    _finish_task(chain, _make_task(1, "hash1", "qbittorrent"))
+    try:
+        yield SimpleNamespace(chain=chain, factory=factory, completed=completed)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("state", "execution_state"),
+    [("accepted", "not_started"), ("provider_pending", "not_started"),
+     ("planned", "not_started"), ("planned", "running"), ("planned", "retry_wait"),
+     ("planned", "settling"), ("planned", "manual_review"), ("planned", "failed")],
+)
+def test_replayed_file_does_not_tag_torrent_with_durable_remainder(durable_chain, state, execution_state):
+    """
+    即使轮询已写入扫描记录，内存单文件成功也不能掩盖未回放、重试、复核或失败的同种子文件。
+    """
+    row = durable_chain
+    with row.factory() as session:
+        pending = session.execute(select(TransferPending)).scalar_one()
+        pending.state = state
+        pending.execution_state = execution_state
+        session.commit()
+
+    _mark(row.chain, "hash1", "qbittorrent")
+
+    assert row.completed == []
+    assert row.chain._transfer_scan_sizes == {("qbittorrent", "hash1"): 100}
+
+
+def test_torrent_can_be_tagged_after_last_durable_task_settles(durable_chain):
+    """
+    持久任务成功注销后才允许打标，并清理原扫描记录。
+    """
+    row = durable_chain
+    _mark(row.chain, "hash1", "qbittorrent")
+    assert row.completed == []
+    with row.factory() as session:
+        session.execute(delete(TransferPending))
+        session.commit()
+
+    _mark(row.chain, "hash1", "qbittorrent")
+
+    assert row.completed == [{"hashs": "hash1", "downloader": "qbittorrent"}]
+    assert row.chain._transfer_scan_sizes == {}
+
+
+@pytest.mark.parametrize("states", [("failed",), ("completed", "failed")])
+def test_failed_files_never_count_as_transferred(states):
+    """
+    全部失败或部分失败时不打已整理标签，成功重试后才允许打标。
+    """
+    chain = _make_chain()
+    completed = []
+    chain.transfer_completed = lambda **kwargs: completed.append(kwargs)
+    chain.list_torrents = lambda **_kwargs: [SimpleNamespace(progress=100)]
+    tasks = [_make_task(index, "hash1", "qbittorrent") for index in range(1, len(states) + 1)]
+    for task, state in zip(tasks, states):
+        _finish_task(chain, task)
+        if state == "failed":
+            chain.jobview.fail_task(task)
+
+    _mark(chain, "hash1", "qbittorrent")
+    assert completed == []
+    for task in tasks:
+        chain.jobview.finish_task(task)
+    _mark(chain, "hash1", "qbittorrent")
+    assert completed == [{"hashs": "hash1", "downloader": "qbittorrent"}]
+
+
+def test_pending_query_failure_does_not_tag_or_discard_scan():
+    """
+    无法核实持久任务时保留扫描记录，不把数据库异常当作整理完成。
+    """
+    chain = _make_chain()
+    chain.transfer_admission_repository.has_torrent_tasks.side_effect = RuntimeError("database unavailable")
+    completed = []
+    chain.transfer_completed = lambda **kwargs: completed.append(kwargs)
+    chain.list_torrents = lambda **_kwargs: [SimpleNamespace(progress=100, selected_size=100)]
+    chain._transfer_scan_sizes[("qbittorrent", "hash1")] = 100
+    _finish_task(chain, _make_task(1, "hash1", "qbittorrent"))
+
+    _mark(chain, "hash1", "qbittorrent")
+
+    assert completed == []
+    assert chain._transfer_scan_sizes == {("qbittorrent", "hash1"): 100}
+
+
+def test_mark_rechecks_durable_tasks_after_downloader_query(durable_chain):
+    """
+    下载器查询期间新登记的持久任务也必须阻止打标，不能复用查询前的空队列判断。
+    """
+    row = durable_chain
+    with row.factory() as session:
+        session.execute(delete(TransferPending))
+        session.commit()
+
+    def list_torrents(**_kwargs):
+        """
+        模拟查下载进度时另一个文件完成持久准入，尚未进入内存作业视图。
+        """
+        task = _make_task(2, "hash1", "qbittorrent")
+        row.chain.transfer_admission_repository.admit(
+            storage=task.fileitem.storage, src_path=task.fileitem.path,
+            planning_input=TransferPlanningInput(
+                source_fileitem=task.fileitem.model_dump(mode="json"),
+                options={"download_hash": "hash1", "downloader": "qbittorrent"},
+            ),
+        )
+        return [DownloaderTorrent(hash="hash1", progress=100, selected_size=100)]
+
+    row.chain.list_torrents = list_torrents
+    _mark(row.chain, "hash1", "qbittorrent")
+
+    assert row.completed == []
 
 
 def test_mark_skips_tag_when_torrent_still_downloading():

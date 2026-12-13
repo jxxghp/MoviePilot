@@ -177,12 +177,18 @@ class StorageAwareSystemConfigService(SystemConfigService):
             return normalize_storage_configurations(value)
         return value
 
-    def update_atomically(self, key: Any, mutation: Callable[[Any], tuple[_T, Any]]) -> _T:
+    def update_atomically_with_normalized_value(
+        self, key: Any, mutation: Callable[[Any], tuple[_T, Any]],
+    ) -> tuple[_T, Any]:
         """
         存储条件更新使用与 get 一致的身份视图，保持 revision 校验与按 ID 修改有效。
+
+        :param key: 系统配置键
+        :param mutation: 根据事务内旧值返回业务结果和候选配置
+        :return: 业务结果及交给持久化端口的规范化值
         """
         if key != SystemConfigKey.Storages and key != SystemConfigKey.Storages.value:
-            return super().update_atomically(key, mutation)
+            return super().update_atomically_with_normalized_value(key, mutation)
 
         def reconcile(current: Any) -> tuple[_T, Any]:
             """
@@ -191,7 +197,7 @@ class StorageAwareSystemConfigService(SystemConfigService):
             result, value = mutation(normalize_storage_configurations(current))
             return result, normalize_storage_configurations(value, previous=current)
 
-        return super().update_atomically(key, reconcile)
+        return super().update_atomically_with_normalized_value(key, reconcile)
 
     def _storage_mutation(
         self, key: Any, value: Any,

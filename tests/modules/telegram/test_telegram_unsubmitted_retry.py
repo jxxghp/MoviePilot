@@ -11,6 +11,7 @@ from urllib3.exceptions import MaxRetryError, NewConnectionError, ProtocolError
 
 from app.modules.telegram.botapi import TelegramApiError, TelegramBotApi, TelegramNetworkError
 from app.modules.telegram.telegram import Telegram
+from app.schemas.message import Message
 
 PROXY = {"https": "http://127.0.0.1:7890"}
 
@@ -181,3 +182,67 @@ def test_tracked_payload_recovers_from_proxy_drop(client, sleeping):
     assert outcome[2] == "88"
     assert client._api.send_message.call_count == 2
     sleeping.assert_called_once_with(3)
+
+
+@pytest.mark.parametrize(
+    ("filename", "field", "payload_bytes", "is_voice"),
+    [
+        ("report.txt", "document", b"full-document-content", False),
+        ("poster.png", "photo", b"\x89PNG\r\n\x1a\nfull-image-content", False),
+        ("reply.ogg", "voice", b"OggS-full-voice-content", True),
+    ],
+)
+def test_tracked_attachment_rewinds_stream_before_unsubmitted_retry(
+    client, sleeping, tmp_path, filename, field, payload_bytes, is_voice,
+):
+    """
+    附件首轮构造请求体读尽文件流后若在连接阶段失败，未提交重试必须重置流位置并上传完整内容。
+    """
+    attachment = tmp_path / filename
+    attachment.write_bytes(payload_bytes)
+    observed_uploads: list[bytes] = []
+
+    def send_media(**kwargs):
+        """
+        模拟 requests 在连接前读尽流，首轮抛未提交连接异常，次轮校验完整字节。
+        """
+        media = kwargs[field]
+        stream = media[1] if field == "document" else media
+        data = stream.read()
+        observed_uploads.append(data)
+        if len(observed_uploads) == 1:
+            raise TelegramNetworkError(f"send_{field}", "ProxyError: unable to connect", submitted=False)
+        return {"message_id": 99}
+
+    getattr(client._api, f"send_{field}").side_effect = send_media
+    receipt = Mock()
+    planned = Mock()
+
+    def part_sender(_target, _part, _content, _should_submit, send):
+        """
+        在独立平台测试中直接执行提交回调。
+        """
+        outcome = send()
+        return outcome[0], outcome[1]
+
+    message = (
+        Message(voice_path=str(attachment), voice_caption="语音说明")
+        if is_voice
+        else Message(file_path=str(attachment), title="附件标题", text="附件说明")
+    )
+
+    assert client.send_tracked_attachment(
+        message,
+        None,
+        receipt=receipt,
+        part_sender=part_sender,
+        plan=planned,
+        discard_voice=is_voice,
+    ) is True
+    assert observed_uploads == [payload_bytes, payload_bytes]
+    receipt.assert_called_once_with("chat:-100", 0, "confirmed", None)
+    sleeping.assert_called_once_with(3)
+    if is_voice:
+        assert not attachment.exists()
+    else:
+        assert attachment.exists()

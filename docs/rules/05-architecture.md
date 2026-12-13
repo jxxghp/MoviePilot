@@ -146,6 +146,23 @@ not read it or infer persistent owners from it.
 - `app/modules/_base/` (`downloader.py`, `mediaserver.py`, `notification.py`)
   holds only shared connection, reconnect, auth and command-registration
   templates typed by `TService`, never per-provider business logic.
+- Notification content templates belong to `application/messaging/template/`:
+  field source selection, rendering, defaults and preview use cases share one
+  content path. `context.py` projects approved business fields into independent
+  display snapshots; `sandbox.py` owns the shared Jinja safety and execution
+  budgets, without starting threads or processes. `contract.py` owns
+  `TemplateChannelFormatPort`; the concrete
+  Telegram formatting and encoding implementation lives in
+  `adapters/external/telegram.py` and is injected by startup. Preview and delivery
+  share source and format selection. Delivery computes a plain fallback for
+  eligible plans or a confirmed rejection. Pure HTML rules and token budgets
+  belong to `domain/html.py`, while Telegram splitting of the validated tokens
+  belongs to `adapters/external/html.py`. Preview never
+  imports a module client or sends a platform request. Default selection takes
+  the first record in the same stable order as the options query. Only the
+  paginated options group by media identity and count groups. Frozen `Message` content is reused on retries. Custom
+  template fields use HTML and retain a title or ordinary body source; inherited
+  business Markdown keeps its declared format.
 - Notification modules consume the same `Message` image/file intent through
   `_MessageBase.iter_message_configs`; `application/messaging/attachment.py`
   owns composition and unsupported-capability notices, while

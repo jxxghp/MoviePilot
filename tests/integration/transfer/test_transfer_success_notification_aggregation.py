@@ -496,13 +496,13 @@ def test_success_notifications_render_configured_template(chain, monkeypatch, me
     单文件与汇总通知经真实入口渲染，仅在配置域名时提供整理记录按钮。
     """
     chain.runtime_config = replace(chain.runtime_config, history_url=history_url)
-    template = """{
-        'title': '自定义 {{ title_year }}{% if track_number %} #{{ track_number }}{% endif %}'
-                 '{% if season_episode %} {{ season_episode }}{% endif %}',
-        'text': '{{ type }}|文件={{ file_count }}|大小={{ total_size }}'
-                '{% if total_tracks %}|总曲目={{ total_tracks }}{% endif %}'
-                '|目录={{ __transferinfo__.target_diritem.path }}'
-    }"""
+    template = {
+        "title": "自定义 {{ title_year }}{% if track_number %} #{{ track_number }}{% endif %}"
+        "{% if season_episode %} {{ season_episode }}{% endif %}",
+        "text": "{{ type }}|文件={{ file_count }}|大小={{ total_size }}"
+        "{% if total_tracks %}|总曲目={{ total_tracks }}{% endif %}"
+        "|对象文件数={{ __transferinfo__.file_count }}",
+    }
     config = Mock()
     config.get.return_value = {ContentType.OrganizeSuccess.value: template}
     monkeypatch.setattr("app.application.messaging.message.get_configured_system_config", lambda: config)
@@ -536,7 +536,7 @@ def test_success_notifications_render_configured_template(chain, monkeypatch, me
     }[media_type]
     assert message.title == f"自定义 {expected_title}"
     assert message.text.startswith(f"{media_type.value}|文件={file_count}|大小={file_count * 100}.0B")
-    assert message.text.endswith("|目录=/library/Album")
+    assert message.text.endswith(f"|对象文件数={file_count}")
     if media_type == MediaType.MUSIC:
         assert "|总曲目=74" in message.text
         assert "#" not in message.title
@@ -633,10 +633,10 @@ def test_bluray_directory_transfer_reports_real_size_in_aggregated_notification(
         target_oper=storage,
     )
 
-    template = """{
-        'title': '{{ title_year }} 已入库',
-        'text': '共{{ file_count }}个文件，大小：{{ total_size }}'
-    }"""
+    template = {
+        "title": "{{ title_year }} 已入库",
+        "text": "共{{ file_count }}个文件，大小：{{ total_size }}",
+    }
     config = Mock()
     config.get.return_value = {ContentType.OrganizeSuccess.value: template}
     monkeypatch.setattr("app.application.messaging.message.get_configured_system_config", lambda: config)

@@ -12,7 +12,7 @@ from collections.abc import Generator
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 from uuid import uuid4
 
 import pytest
@@ -25,6 +25,7 @@ from app.agent.manager import AgentManager
 from app.agent.middleware.selection import ToolSelectorMiddleware
 from app.agent.orchestrator import MoviePilotAgent
 from app.agent.session import _MessageTask
+from app.agent.tasks import AgentTaskOwner
 from app.agent.tools.factory import MoviePilotToolFactory
 from app.agent.tools.impl.agent_task import AgentTaskInput, AgentTaskTool
 from app.agent.tools.impl.send_message import SendMessageTool
@@ -45,6 +46,7 @@ from app.runtime.scheduling import TimerUtils
 from app.scheduler.facade import Scheduler
 from app.scheduler.registry import ExecutionRegistry
 from app.schemas import ScheduleInfo
+from app.schemas.exception import NotificationDeliveryError
 
 
 class _FakeAgentTaskScheduler:
@@ -226,6 +228,43 @@ def _build_tool(tool_class, user_id: str):
     )
     tool.set_agent_context({"is_admin": True})
     return tool
+
+
+@pytest.mark.anyio
+async def test_channel_task_delivery_rejection_is_logged(monkeypatch) -> None:
+    """
+    原渠道拒绝任务失败通知时记录投递错误，并让调度结果完成收尾。
+    """
+    service = SimpleNamespace(prepare_task_result=Mock())
+    monkeypatch.setattr(
+        "app.application.security.authorization.get_channel_authorization",
+        Mock(return_value=service),
+    )
+    run = SimpleNamespace(
+        name="定时检查",
+        execution_authorization_id="authorization-id",
+        execution_user_id=7,
+        execution_user_identity="user@example.test",
+    )
+    message = object()
+    prepare_result = AsyncMock(return_value=message)
+    monkeypatch.setattr("app.agent.tasks.run_agent_blocking", prepare_result)
+    error = NotificationDeliveryError("平台拒绝投递")
+    post_message = AsyncMock(side_effect=error)
+    monkeypatch.setattr(
+        "app.agent.tasks.AgentChain",
+        lambda: SimpleNamespace(async_post_message=post_message),
+    )
+    log_error = Mock()
+    monkeypatch.setattr("app.agent.tasks.logger.error", log_error)
+
+    await AgentTaskOwner._report_channel_task_failure(run, "执行失败")
+
+    prepare_result.assert_awaited_once_with(
+        "db", service.prepare_task_result, ANY, "authorization-id", 7, "user@example.test"
+    )
+    post_message.assert_awaited_once_with(message)
+    log_error.assert_called_once_with("定时任务结果通知投递失败：平台拒绝投递")
 
 
 def test_timer_utils_validates_date_and_cron_triggers() -> None:

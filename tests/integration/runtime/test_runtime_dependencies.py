@@ -2,7 +2,9 @@
 验证运行依赖清单、锁定版本与环境约束。
 """
 
+import json
 import tomllib
+from importlib import import_module, metadata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -99,6 +101,29 @@ def test_runtime_profiles_share_gil_safe_crcmod_distribution():
     } in document["tool"]["uv"]["exclude-dependencies"]
 
 
+def test_json_compatibility_uses_patched_native_implementation():
+    """
+    现有 SDK 的兼容导入必须使用安全实现，覆盖大字符串、数字和嵌套数组序列化。
+    """
+    import meteorjson
+
+    orjson = import_module("orjson")
+
+    assert orjson.dumps is meteorjson.dumps
+    assert orjson.loads is meteorjson.loads
+    assert metadata.version("meteorjson") == "3.13.0"
+    with pytest.raises(metadata.PackageNotFoundError):
+        metadata.version("orjson")
+
+    payload = [["中文" * 4096, 1234567890123456789, -1.5], {"value": [None, True]}]
+    assert json.loads(orjson.dumps(payload)) == payload
+    assert orjson.loads(json.dumps(payload)) == payload
+    view = memoryview(bytearray(b'{"value": 1}'))
+    view.release()
+    with pytest.raises(ValueError):
+        orjson.loads(view)
+
+
 def test_windows_runtime_profiles_isolate_pywin32_dependency():
     """
     标准 Windows 保留 named-pipe 依赖，free-threaded profile 不解析 pywin32。
@@ -133,6 +158,9 @@ def test_standard_runtime_uses_shared_rust_text_capabilities(monkeypatch):
     )
 
     def import_module(name):
+        """
+        记录探针导入，只为 Rust 文本能力返回预设实现。
+        """
         imported.append(name)
         return moviepilot_rust if name == "moviepilot_rust" else SimpleNamespace()
 

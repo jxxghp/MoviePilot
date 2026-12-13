@@ -1870,11 +1870,20 @@ class TransferQueueOwner(_TransferOwnerBase):
         此时不能打标签，否则新文件不会再进入下载器整理。
         记录不会在打标签前被下一轮覆盖：任务在整理作业视图里还有作业时，轮询不会再扫描它（见 ``process`` 的
         ``existing_hashes``），而打标签发生在整理回调里、作业移出作业视图之前；两轮轮询之间由 ``downloader_lock``
-        串行。
+        串行。重启回放尚有持久任务时，本轮可能只发现其中一部分文件，不能创建或覆盖扫描凭据；
+        等原任务全部成功注销后，再由下一轮完整扫描核实。
 
         :param torrent: 本轮交给整理的已完成任务
         """
         if torrent.hash:
+            try:
+                if self.transfer_admission_repository.has_torrent_tasks(
+                        download_hash=torrent.hash, downloader=torrent.downloader,
+                ):
+                    return
+            except Exception as error:
+                logger.error(f"核实种子 {torrent.hash} 持久整理任务失败，不记录本轮扫描：{error}")
+                return
             self._transfer_scan_size_records()[(torrent.downloader, torrent.hash)] = torrent.selected_size
 
     def _transfer_scan_size_records(self) -> Dict[Tuple[Optional[str], str], Optional[float]]:

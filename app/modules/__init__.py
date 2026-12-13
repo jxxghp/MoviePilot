@@ -23,6 +23,7 @@ from app.runtime.extensions.service import ServiceConfigHelper
 from app.runtime.log import logger
 from app.runtime.reload import ConfigReloadMixin
 from app.schemas.delivery import DeliveryResult, DeliveryStatus
+from app.schemas.exception import NotificationDeliveryError
 from app.schemas.file import FileURI
 from app.schemas.message import Message, MessageResponse
 from app.schemas.system import DownloaderConf, MediaServerConf, NotificationConf
@@ -421,6 +422,8 @@ class _MessageBase(ServiceBase[TService, NotificationConf]):
         except ValueError as error:
             raise PermissionError("强制私聊不能使用群地址或未知平台") from error
         userid = platform.private_target(str(message.userid).strip())
+        # 直接调用模块时也要收集回执；浅拷贝与调用方共享本次发送的记录。
+        message.collect_delivery_results()
         return message.model_copy(update={
             "channel": channel, "userid": userid, "targets": None,
             "original_chat_id": None, "original_message_id": None, "thread_id": None, "force_reply": False,
@@ -434,7 +437,7 @@ class _MessageBase(ServiceBase[TService, NotificationConf]):
         :param message: 待确认的通知；普通消息沿用原发送结果
         :param result: 平台布尔、元组或带 success 字段的结果
         :return: 原平台结果
-        :raises RuntimeError: 强制私聊没有明确成功确认
+        :raises NotificationDeliveryError: 强制私聊没有明确成功确认，附带已有回执的脱敏分类
         """
         if message.private_delivery:
             if isinstance(result, dict):
@@ -444,7 +447,12 @@ class _MessageBase(ServiceBase[TService, NotificationConf]):
             else:
                 confirmed = result
             if confirmed is not True:
-                raise RuntimeError("私聊投递未确认，未回退到群聊或默认目标")
+                reasons = dict.fromkeys(
+                    f"{item.status}/{item.code}" if item.code else item.status
+                    for item in message.collect_delivery_results() if item.status != "confirmed"
+                )
+                detail = f"（{'、'.join(reasons)}）" if reasons else ""
+                raise NotificationDeliveryError(f"私聊投递未确认，未回退到群聊或默认目标{detail}")
         return result
 
     def record_delivery(

@@ -82,6 +82,30 @@ class SubscriptionQueryService:
             view.ownership_revision = subscription_owner_revision(record)
         return view
 
+    async def list_template_records(
+        self, *, completed: bool = False, page: int = 1, count: int = 20,
+        media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[SubscribeView], int]:
+        """
+        管理员选择器按媒体身份查询当前或已完成订阅，不改变普通历史页语义。
+
+        :param completed: 是否查询已完成订阅历史
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 可选电影、电视剧或音乐筛选
+        :param keyword: 订阅标题的字面包含检索
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 每组最新记录的公开 DTO 和去重后的总数
+        """
+        repository = self._history_repository if completed else self._async_repository
+        if repository is None:
+            raise RuntimeError("通知上下文查询端口未注册")
+        records, total = await repository.async_template_page(
+            page=page, count=count, media_type=media_type, keyword=keyword, latest_only=latest_only,
+        )
+        return [self._to_public_view(record) for record in records], total
+
     async def list_public(
         self,
         username: Optional[str] = None,
@@ -247,6 +271,18 @@ class SubscriptionQueryService:
                 item.lack_episode = 0
             result.append(item)
         return result
+
+    async def get_history_public(self, history_id: int) -> Optional[SubscribeView]:
+        """
+        读取已完成订阅的公开模板上下文来源。
+
+        :param history_id: 订阅历史主键
+        :return: 公开订阅 DTO；不存在时为空
+        """
+        if self._history_repository is None:
+            raise RuntimeError("订阅历史查询端口未注册")
+        record = await self._history_repository.async_get(history_id)
+        return self._to_public_view(record) if record else None
 
     async def count_history(
         self,
