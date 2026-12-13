@@ -266,13 +266,42 @@ class TmdbCache(metaclass=WeakSingleton):
                 return redis_data
             return {}
 
+    @staticmethod
+    def __matches_season_year(
+        meta: MetaBase,
+        info: dict[str, Any],
+        meta_year: str,
+    ) -> bool:
+        """
+        判断电视剧结果中目标季的首播年份是否与元数据年份一致。
+
+        :param meta: 包含目标起始季号的识别元数据
+        :param info: TMDB 识别结果字典
+        :param meta_year: 四位年份字符串
+        :return: 目标季首播年份与元数据年份相符时返回 True
+        """
+        if info.get("media_type") != MediaType.TV or meta.begin_season is None:
+            return False
+        seasons = info.get("seasons")
+        if not isinstance(seasons, list):
+            return False
+        for season_info in seasons:
+            if (
+                isinstance(season_info, dict)
+                and season_info.get("season_number") == meta.begin_season
+            ):
+                air_date = season_info.get("air_date")
+                if isinstance(air_date, str) and air_date[:4] == meta_year:
+                    return True
+        return False
+
     def update(self, meta: MetaBase, info: Optional[dict[str, Any]]) -> None:
         """
         从 TMDB 结果更新识别缓存，区分未命中和网络失败。
 
         拒绝把电影结果写入已判定为电视剧的键；电影元数据回退识别为电视剧时允许缓存。
-        名称识别的结果年份与元数据年份不符时拒绝写入：硬年份查不到、只能回退到年份
-        不符的备选时，结果照常返回，但不能让这一次误判在整个有效期内反复命中。
+        名称识别的结果年份与元数据年份不符（且电视剧目标季首播年份也不符）时拒绝写入正缓存，
+        并清除同键陈旧负缓存，避免误判污染长期缓存或旧未命中记录阻塞后续识别。
 
         :param meta: 用于生成缓存键和检查媒体类型的元数据
         :param info: TMDB 识别结果；空字典记录短期未命中，None 表示失败且不缓存
@@ -292,8 +321,17 @@ class TmdbCache(metaclass=WeakSingleton):
                 cache_year = cache_year[:4]
             media_id = meta.media_id if meta.media_source == MediaSource.TMDB else None
             meta_year = str(meta.year)[:4] if meta.year else None
-            if not media_id and meta_year and cache_year and meta_year != cache_year:
-                # 名称识别按名称建键，年份不符的映射会污染该名称在该年份下的整季识别
+            if (
+                not media_id
+                and meta_year
+                and cache_year
+                and meta_year != cache_year
+                and not self.__matches_season_year(meta, info, meta_year)
+            ):
+                # 名称识别按名称建键，年份不符的映射会污染该名称在该年份下的整季识别；
+                # 但既然已有有效识别结果（含共享识别回填），不能让旧的未命中负缓存继续滞留。
+                with lock:
+                    self._negative.delete(key)
                 logger.warn(f"识别结果年份与元数据不符，不写入识别缓存：{key} -> "
                             f"{cache_title}({cache_year})")
                 return
