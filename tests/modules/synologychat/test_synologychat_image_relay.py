@@ -12,6 +12,8 @@ from urllib.parse import unquote
 
 import pytest
 
+import app.application.messaging.image as image_module
+import app.modules.synologychat.synologychat as client_module
 from app.application.messaging.delivery import (
     NotificationParts,
     claim_notification_part,
@@ -20,8 +22,6 @@ from app.application.messaging.delivery import (
     observe_notification_progress,
     seal_notification_plan,
 )
-import app.application.messaging.image as image_module
-import app.modules.synologychat.synologychat as client_module
 from app.modules.synologychat.synologychat import SynologyChat
 from app.schemas.message import Message
 from app.schemas.types import NotificationChannel
