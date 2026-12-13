@@ -87,11 +87,19 @@ docker exec -it <container> moviepilot doctor
 Dockerfile 同时提供 `HEALTHCHECK`，用于标记容器健康状态。应用进程重启由容器内 supervisor 负责，
 Docker restart policy 只影响整个容器的恢复。
 
-镜像健康检查与 entrypoint 的后端就绪等待统一访问公开的 `/health/ready`：只有数据库迁移、
-Alembic head 校验和生命周期启动完成后才返回 200；启动失败或关停时返回 503。单纯确认进程
-和事件循环可响应可访问 `/health/live`。这两个探针无需 token，响应只包含最小状态，不提供
+镜像健康检查访问公开的 `/health/ready`。curl 最多等待 2 秒建立连接，整个请求最多耗时 3 秒，
+在 Docker 的 5 秒超时前退出。旧容器需拉取包含修复的镜像并重新创建才能更新健康检查，
+仅更新容器内的应用代码或重启容器不会改变探针命令。
+
+`/health/ready` 只有在数据库迁移、Alembic head 校验和生命周期启动完成后才返回 200。
+启动失败或关停时返回 503。如需单独确认进程和事件循环能否响应，可访问 `/health/live`。
+这两个探针无需 token，响应只包含最小状态，不提供
 数据库路径、revision、插件名称或异常栈；详细原因应通过本地 `moviepilot doctor`、受控 Agent
 诊断或管理员渠道查看。
+
+如需限制进程异常增长对宿主机的影响，可在 Compose 的 MoviePilot 服务下设置 `pids_limit`。
+先用 `docker stats` 观察浏览器、插件和并发任务运行时的 PIDS 峰值，并为后端重启预留余量。
+达到上限后 supervisor 也可能无法创建新进程。
 
 ## Telegram 收信中断
 

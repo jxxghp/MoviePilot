@@ -395,5 +395,6 @@ COPY --link --from=prepare_backend /app /app
 
 EXPOSE 3000
 VOLUME [ "${CONFIG_DIR}" ]
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD /usr/bin/curl -fsS "http://127.0.0.1:${PORT:-3001}/health/ready" >/dev/null || exit 1
+# 让 curl 在 Docker 超时前自行退出，使用 exec 避免强制终止 shell 后留下子进程。
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD exec /usr/bin/curl -fsS --connect-timeout 2 --max-time 3 "http://127.0.0.1:${PORT:-3001}/health/ready" >/dev/null
 ENTRYPOINT [ "/usr/bin/tini", "-g", "--", "/entrypoint.sh" ]
