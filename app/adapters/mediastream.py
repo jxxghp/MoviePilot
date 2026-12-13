@@ -7,14 +7,18 @@ import json
 import mimetypes
 import re
 import socket
+import threading
+from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
+import anyio
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException, Request, status
 from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from app.adapters.network.http import HttpTlsError, RequestUtils
 from app.runtime.settings import get_runtime_setting
@@ -679,6 +683,76 @@ def _parse_range_header(range_header: Optional[str], size: int) -> tuple[int, in
     return start, end, status.HTTP_206_PARTIAL_CONTENT
 
 
+def _make_once_closer(close: Callable[[], None]) -> Callable[[], None]:
+    """
+    将流清理回调包装为线程安全的单次执行函数，防止正常结束与断开清理重复关闭。
+
+    :param close: 实际释放底层句柄或上游连接池的回调
+    :return: 仅首次调用生效的幂等清理函数
+    """
+    lock = threading.Lock()
+    closed = False
+
+    def close_once() -> None:
+        """
+        若尚未关闭则释放底层资源。
+        """
+        nonlocal closed
+        with lock:
+            if closed:
+                return
+            closed = True
+        close()
+
+    return close_once
+
+
+class _ManagedStreamingResponse(StreamingResponse):
+    """
+    带确定性资源释放回调的流式响应。
+
+    Starlette 的 ``StreamingResponse`` 在首块发出前断开或流中途被取消时不会主动关闭
+    同步生成器；本子类在 ASGI 生命周期退出时通过屏蔽取消的工作线程调用幂等清理回调，
+    保证本地文件、SMB 句柄与上游 HTTP 会话及时释放且不阻塞事件循环。
+    """
+
+    def __init__(
+        self,
+        content: Iterator[bytes],
+        *,
+        on_close: Callable[[], None],
+        status_code: int = 200,
+        headers: Optional[Mapping[str, str]] = None,
+        media_type: Optional[str] = None,
+    ) -> None:
+        """
+        绑定流式内容迭代器与幂等资源清理回调。
+
+        :param content: 输出媒体字节块的同步迭代器
+        :param on_close: 响应结束、客户端断开或任务取消时执行的幂等清理回调
+        :param status_code: HTTP 响应状态码
+        :param headers: 附加 HTTP 响应头
+        :param media_type: 响应内容 MIME 类型
+        """
+        super().__init__(
+            content,
+            status_code=status_code,
+            headers=headers,
+            media_type=media_type,
+        )
+        self._on_close = on_close
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """
+        发送流式响应，并在正常结束、客户端断开或取消后确保在工作线程释放底层资源。
+        """
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(self._on_close)
+
+
 def _seekable_stream_response(
     stream: Any,
     size: int,
@@ -693,10 +767,11 @@ def _seekable_stream_response(
     - 音频文件显式返回 IANA MIME 并采用 64KB 分片，便于移动端播放器边缓冲边播放；
     - 支持 `HEAD` 元数据/Range 探测请求。
     """
+    close_stream = _make_once_closer(stream.close)
     try:
         start, end, response_status = _parse_range_header(range_header, size)
     except HTTPException:
-        stream.close()
+        close_stream()
         raise
     length = max(0, end - start + 1)
     headers = {
@@ -716,7 +791,7 @@ def _seekable_stream_response(
     chunk_size = _AUDIO_STREAM_CHUNK_SIZE if suffix in _AUDIO_EXTENSIONS else _STREAM_CHUNK_SIZE
 
     if head_only:
-        stream.close()
+        close_stream()
         return StreamingResponse(
             iter(()),
             status_code=response_status,
@@ -738,10 +813,11 @@ def _seekable_stream_response(
                 remaining -= len(chunk)
                 yield chunk
         finally:
-            stream.close()
+            close_stream()
 
-    return StreamingResponse(
+    return _ManagedStreamingResponse(
         chunks(),
+        on_close=close_stream,
         status_code=response_status,
         media_type=content_type or "application/octet-stream",
         headers=headers,
@@ -765,10 +841,13 @@ def _file_stream_response(
     :param head_only: 为 True 时只返回响应头而不输出正文
     :return: 带正确长度及 Content-Range 的流式响应
     """
+    file: Optional[Any] = None
     try:
         file = path.open("rb")
         size = path.stat().st_size
     except OSError:
+        if file is not None:
+            file.close()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="媒体文件不可读取") from None
     return _seekable_stream_response(file, size, path.name, range_header, head_only=head_only)
 
@@ -998,48 +1077,58 @@ def _remote_stream_response(
     upstream, context, client = _open_upstream_stream(
         url, range_header, configured_hosts, extra_headers=extra_headers
     )
-    if upstream.status_code == status.HTTP_416_RANGE_NOT_SATISFIABLE:
-        headers = {key: upstream.headers[key] for key in ("Content-Range", "Accept-Ranges") if key in upstream.headers}
-        context.__exit__(None, None, None)
-        client.close()
-        raise HTTPException(
-            status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
-            detail="请求的字节范围无效",
-            headers=headers,
-        )
-    if upstream.status_code not in {status.HTTP_200_OK, status.HTTP_206_PARTIAL_CONTENT}:
-        context.__exit__(None, None, None)
-        client.close()
-        mapped_status = {
-            status.HTTP_404_NOT_FOUND: status.HTTP_404_NOT_FOUND,
-            status.HTTP_405_METHOD_NOT_ALLOWED: status.HTTP_501_NOT_IMPLEMENTED,
-            status.HTTP_501_NOT_IMPLEMENTED: status.HTTP_501_NOT_IMPLEMENTED,
-        }.get(upstream.status_code, status.HTTP_502_BAD_GATEWAY)
-        raise HTTPException(status_code=mapped_status, detail="STRM 上游媒体读取失败")
-    content_type = upstream.headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
-    if content_type in {"text/html", "application/xhtml+xml", "application/json"}:
-        context.__exit__(None, None, None)
-        client.close()
-        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="上游未返回媒体文件流")
-    if range_header and upstream.status_code != status.HTTP_206_PARTIAL_CONTENT:
-        context.__exit__(None, None, None)
-        client.close()
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="STRM 上游不支持 Range，无法提供可靠跳转",
-        )
-    response_headers = {
-        key: upstream.headers[key]
-        for key in ("Accept-Ranges", "Content-Length", "Content-Range", "ETag", "Last-Modified")
-        if key in upstream.headers
-    }
-    response_headers["Cache-Control"] = "private, no-store"
-    media_type = upstream.headers.get("Content-Type", "application/octet-stream")
-    upstream_status = upstream.status_code
+
+    def _close_upstream() -> None:
+        """
+        先退出上游响应上下文再关闭 HTTP 客户端，互不阻断释放。
+        """
+        try:
+            context.__exit__(None, None, None)
+        finally:
+            client.close()
+
+    close_upstream = _make_once_closer(_close_upstream)
+    try:
+        if upstream.status_code == status.HTTP_416_RANGE_NOT_SATISFIABLE:
+            headers = {
+                key: upstream.headers[key]
+                for key in ("Content-Range", "Accept-Ranges")
+                if key in upstream.headers
+            }
+            raise HTTPException(
+                status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
+                detail="请求的字节范围无效",
+                headers=headers,
+            )
+        if upstream.status_code not in {status.HTTP_200_OK, status.HTTP_206_PARTIAL_CONTENT}:
+            mapped_status = {
+                status.HTTP_404_NOT_FOUND: status.HTTP_404_NOT_FOUND,
+                status.HTTP_405_METHOD_NOT_ALLOWED: status.HTTP_501_NOT_IMPLEMENTED,
+                status.HTTP_501_NOT_IMPLEMENTED: status.HTTP_501_NOT_IMPLEMENTED,
+            }.get(upstream.status_code, status.HTTP_502_BAD_GATEWAY)
+            raise HTTPException(status_code=mapped_status, detail="STRM 上游媒体读取失败")
+        content_type = upstream.headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
+        if content_type in {"text/html", "application/xhtml+xml", "application/json"}:
+            raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="上游未返回媒体文件流")
+        if range_header and upstream.status_code != status.HTTP_206_PARTIAL_CONTENT:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="STRM 上游不支持 Range，无法提供可靠跳转",
+            )
+        response_headers = {
+            key: upstream.headers[key]
+            for key in ("Accept-Ranges", "Content-Length", "Content-Range", "ETag", "Last-Modified")
+            if key in upstream.headers
+        }
+        response_headers["Cache-Control"] = "private, no-store"
+        media_type = upstream.headers.get("Content-Type", "application/octet-stream")
+        upstream_status = upstream.status_code
+    except Exception:
+        close_upstream()
+        raise
 
     if head_only:
-        context.__exit__(None, None, None)
-        client.close()
+        close_upstream()
         return StreamingResponse(
             iter(()),
             status_code=upstream_status,
@@ -1058,11 +1147,11 @@ def _remote_stream_response(
                 if chunk:
                     yield chunk
         finally:
-            context.__exit__(None, None, None)
-            client.close()
+            close_upstream()
 
-    return StreamingResponse(
+    return _ManagedStreamingResponse(
         chunks(),
+        on_close=close_upstream,
         status_code=upstream_status,
         media_type=media_type,
         headers=response_headers,
