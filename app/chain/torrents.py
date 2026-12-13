@@ -914,6 +914,7 @@ class TorrentsChain(ChainBase):
             progress_callback: Optional[Callable[..., None]] = None,
             include_music: bool = False,
             site_observer: Optional[Callable[[dict[str, object]], None]] = None,
+            music_sites: Optional[set[int]] = None,
     ) -> Dict[str, List[Context]]:
         """
         刷新所选站点并合并共享候选，保留手工及插件入口的同步调用合同。
@@ -923,6 +924,7 @@ class TorrentsChain(ChainBase):
         :param progress_callback: 每个站点完成后更新进度
         :param include_music: 是否追加音乐专用入口
         :param site_observer: 接收各站点的请求、结果和候选事实
+        :param music_sites: 只在指定站点追加音乐入口，旧调用未指定时沿用 include_music
         :return: 本次所选站点的最新共享候选
         """
         stype = self._cache_type(stype)
@@ -955,7 +957,8 @@ class TorrentsChain(ChainBase):
             """
             while (claimed := _next_indexer()) is not None:
                 position, indexer = claimed
-                domain, contexts, fact = self.refresh_site(indexer, stype, include_music)
+                fetch_music = include_music and (music_sites is None or indexer.get("id") in music_sites)
+                domain, contexts, fact = self.refresh_site(indexer, stype, fetch_music)
                 with state_lock:
                     results[position] = (domain, contexts)
                     state["finished"] += 1

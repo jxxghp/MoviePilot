@@ -1153,11 +1153,15 @@ class SubscribeSearchOwner(_SubscribeSearchQueueOwner):
             execution_context.report_phase("searching")
         if not isinstance(mediainfo, MusicInfo):
             return _process_paged_subscription(self, subscribe, searchchain, target, rule_key, execution_context)
+        music_sites = self.get_sub_sites(subscribe)
+        if not music_sites:
+            logger.info(f"音乐订阅 {subscribe.name} 没有可用的订阅站点，跳过搜索")
+            return subscribe
         contexts = searchchain.process(
             mediainfo=mediainfo,
             keyword=subscribe.keyword,
             no_exists=no_exists,
-            sites=self.get_sub_sites(subscribe),
+            sites=music_sites,
             rule_groups=subscribe.filter_groups or get_configured_system_config().get(rule_key) or [],
             area="imdbid" if subscribe.search_imdbid and mediainfo.imdb_id else "title",
             custom_words=subscribe.custom_words.split("\n") if subscribe.custom_words else None,

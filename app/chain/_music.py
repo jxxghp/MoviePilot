@@ -483,7 +483,7 @@ class MusicSubscribeMixin:
                 continue
             # 过滤模块会就地写入 pri_order；RSS 缓存会被多个订阅复用，必须隔离候选副本。
             torrent = copy.copy(source_torrent)
-            if sites and torrent.site not in sites:
+            if torrent.site not in sites:
                 continue
             torrent_title = torrent.title or ""
             meta = cast(MetaMusic, MetaInfo(

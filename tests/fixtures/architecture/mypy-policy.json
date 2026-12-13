@@ -540,16 +540,6 @@
     },
     {
       "path": "app/api/endpoints/site.py",
-      "owner": "read_rss_sites",
-      "codes": [
-        "assignment"
-      ],
-      "fingerprint": "a0403da9f7c8b6b49abfc99b194cdd9e517c0913b8c9ef739a5dad2d2f213fa0",
-      "statement": "@router.get('/rss', summary='所有订阅站点', response_model=List[_SchemaSite], openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True})\nasync def read_rss_sites(response: Response=None, query: SiteQueryService=Depends(get_site_query_service), token_payload: _SchemaTokenPayload=Depends(verify_token), page: CompatiblePageParam=None, count: CompatibleCountParam=None) -> List[_SchemaSite | dict[str, JsonData]]:",
-      "reason": "fastapi-response-default"
-    },
-    {
-      "path": "app/api/endpoints/site.py",
       "owner": "read_sites",
       "codes": [
         "assignment"

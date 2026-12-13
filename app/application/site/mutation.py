@@ -91,16 +91,8 @@ class SyncSiteReferenceMutationService:
         在锁定的同步事实源中暂存 RSS 和订阅站点变化。
         """
         changes: dict[SystemConfigKey, JsonData] = {}
-        original_rss = self._configuration.get_for_update(SystemConfigKey.RssSites)
-        rss_sites = [
-            int(value)
-            for value in original_rss
-            if isinstance(value, int) and site_id != "*" and value != site_id
-        ] if isinstance(original_rss, list) else []
-        if rss_sites != (original_rss or []):
-            rss_payload = list[JsonData](rss_sites)
-            self._configuration.stage_set(SystemConfigKey.RssSites, rss_payload)
-            changes[SystemConfigKey.RssSites] = rss_payload
+        rss_sites = self._stage_rss(SystemConfigKey.RssSites, site_id, changes)
+        self._stage_rss(SystemConfigKey.MusicRssSites, site_id, changes)
 
         subscription_ids = []
         for subscription in self._subscriptions.list_for_reference_rewrite():
@@ -121,6 +113,23 @@ class SyncSiteReferenceMutationService:
             SiteReferenceMutation(tuple(rss_sites), tuple(subscription_ids)),
             changes,
         )
+
+    def _stage_rss(
+        self, key: SystemConfigKey, site_id: int | str, changes: dict[SystemConfigKey, JsonData],
+    ) -> list[int]:
+        """
+        在同一事务内清理一类订阅的站点引用，只发布发生变化的配置。
+        """
+        original = self._configuration.get_for_update(key)
+        retained = [
+            int(value) for value in original
+            if isinstance(value, int) and site_id != "*" and value != site_id
+        ] if isinstance(original, list) else []
+        if retained != (original or []):
+            payload = list[JsonData](retained)
+            self._configuration.stage_set(key, payload)
+            changes[key] = payload
+        return retained
 
 
 class SiteMutationCommand:

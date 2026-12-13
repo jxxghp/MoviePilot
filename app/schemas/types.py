@@ -456,6 +456,8 @@ class SystemConfigKey(Enum):
     MusicIndexerSites = "MusicIndexerSites"
     # 订阅站点范围
     RssSites = "RssSites"
+    # 音乐订阅站点范围，留空时使用全部支持音乐的启用站点
+    MusicRssSites = "MusicRssSites"
     # 自定义制作组/字幕组
     CustomReleaseGroups = "CustomReleaseGroups"
     # 自定义占位符

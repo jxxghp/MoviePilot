@@ -65,6 +65,10 @@ def _seed_references(db) -> int:
             key=SystemConfigKey.RssSites.value,
             value=[1, 2, 3],
         ),
+        SystemConfig(
+            key=SystemConfigKey.MusicRssSites.value,
+            value=[1, 3],
+        ),
     ]
     subscription = Subscribe(
         name="跨表引用订阅",
@@ -269,6 +273,7 @@ def test_site_reference_mutation_commits_and_rolls_back_atomically(db) -> None:
             service.apply(1)
 
     assert _config_value(db, SystemConfigKey.RssSites) == [1, 2, 3]
+    assert _config_value(db, SystemConfigKey.MusicRssSites) == [1, 3]
     db.session.expire_all()
     assert db.session.get(Subscribe, subscribe_id).sites == [1, 2]
 
@@ -282,6 +287,7 @@ def test_site_reference_mutation_commits_and_rolls_back_atomically(db) -> None:
         result = service.apply(1)
 
     assert _config_value(db, SystemConfigKey.RssSites) == [2, 3]
+    assert _config_value(db, SystemConfigKey.MusicRssSites) == [3]
     db.session.expire_all()
     assert db.session.get(Subscribe, subscribe_id).sites == [2]
     assert result.subscription_ids == (subscribe_id,)
@@ -297,6 +303,7 @@ def test_site_reference_mutation_commits_and_rolls_back_atomically(db) -> None:
         reset_result = service.apply("*")
 
     assert _config_value(db, SystemConfigKey.RssSites) == []
+    assert _config_value(db, SystemConfigKey.MusicRssSites) == []
     db.session.expire_all()
     assert db.session.get(Subscribe, subscribe_id).sites == []
     assert reset_result.rss_sites == ()

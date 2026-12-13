@@ -58,6 +58,23 @@ def indexer_supports_media_type(indexer: dict[str, Any], media_type: MediaType) 
     return True
 
 
+def music_subscription_sites(indexers: list[dict[str, Any]], configured: list[int]) -> list[int]:
+    """
+    取启用目录中支持音乐且在音乐订阅范围内的站点，空结果不可回退到全站。
+
+    :param indexers: 当前启用的索引器目录
+    :param configured: 全局音乐订阅范围，未勾选表示不额外限制
+    :return: 可供音乐订阅选择的站点主键
+    """
+    allowed = set(configured)
+    return [
+        site_id for indexer in indexers
+        if isinstance(site_id := indexer.get("id"), int)
+        and (not allowed or site_id in allowed)
+        and indexer_supports_media_type(indexer, MediaType.MUSIC)
+    ]
+
+
 def is_music_only_site(site: Mapping[str, object]) -> bool:
     """
     根据资源声明识别纯音乐站点，包含音乐分类的混合站点仍属于影视可用站点。

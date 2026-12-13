@@ -448,3 +448,16 @@ def test_music_cache_not_evicted_by_video_torrents():
         if context.torrent_info.category == MediaType.MUSIC.value
     }
     assert music_titles == {"Album 0", "Album 1"}
+
+
+def test_refresh_limits_music_entry_to_music_subscriptions(monkeypatch):
+    """
+    混合手动刷新保留全部普通入口，仅给音乐订阅涉及的站点追加音乐入口。
+    """
+    chain = TorrentsChain()
+    sites = [{"id": 1}, {"id": 2}]
+    monkeypatch.setattr(chain, "refresh_indexers", lambda _sites: sites)
+    fetch = Mock(side_effect=lambda site, *_args: (str(site["id"]), [], {}))
+    monkeypatch.setattr(chain, "refresh_site", fetch)
+    chain.refresh(stype="rss", sites=[1, 2], include_music=True, music_sites={2})
+    assert {call.args[0]["id"]: call.args[2] for call in fetch.call_args_list} == {1: False, 2: True}

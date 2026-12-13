@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 
 from app.application.configuration import get_configured_system_config
 from app.application.mediaserver import MEDIA_SERVER_EXISTENCE_QUERY, MediaServerHelper
+from app.application.site.sites import SitesHelper  # pylint: disable=import-error,no-name-in-module
 from app.application.subscription.contract import (
     SubscriptionIdentity,
     SubscriptionRepository,
@@ -26,6 +27,7 @@ from app.domain.context import (
 )
 from app.domain.meta.metabase import MetaBase
 from app.domain.metainfo import MetaInfo
+from app.domain.site import music_subscription_sites
 from app.domain.torrent import normalize_filter_pattern
 from app.runtime.features import media_enabled, music_enabled
 from app.runtime.log import logger
@@ -113,6 +115,21 @@ def _public_subscribe_view(subscribe: SubscriptionSnapshot) -> _SchemaSubscribe:
     return _SchemaSubscribe.model_validate(payload)
 
 
+def _music_sites() -> list[int]:
+    """
+    解析音乐订阅专用目录，避免空列表被搜索或种子链解释为常规默认站点。
+    """
+    configured = get_configured_system_config().get(SystemConfigKey.MusicRssSites) or []
+    return music_subscription_sites(SitesHelper().get_indexers(), configured)
+
+
+def _selected_music_sites(available: list[int], subscribe: SubscriptionSnapshot) -> list[int]:
+    """
+    单条音乐订阅只能缩小范围，已选站点全部失效时保持空集。
+    """
+    return [site for site in available if not subscribe.sites or site in subscribe.sites]
+
+
 class SubscribeQueryOwner(_SubscribeOwnerBase):
     """
     订阅查询、关注与现存媒体投影，作为 SubscribeChain 的单一职责组件。
@@ -126,6 +143,8 @@ class SubscribeQueryOwner(_SubscribeOwnerBase):
         :param subscribe: 订阅信息对象
         :return: 涉及的站点清单
         """
+        if subscribe.type == MediaType.MUSIC.value:
+            return _selected_music_sites(_music_sites(), subscribe)
         default_sites = get_configured_system_config().get(SystemConfigKey.RssSites) or []
         # 如果订阅未指定站点，直接返回默认站点
         if not subscribe.sites:
@@ -138,36 +157,38 @@ class SubscribeQueryOwner(_SubscribeOwnerBase):
         # 如果交集为空，返回默认站点
         return intersection_sites if intersection_sites else default_sites
 
-    def get_subscribed_sites(self, mtype: Optional[str] = None) -> Optional[List[int]]:
+    def get_subscribed_sites(
+        self, mtype: Optional[str] = None, *, music_sites: Optional[set[int]] = None,
+    ) -> Optional[List[int]]:
         """
-        获取指定媒体类型订阅涉及的站点清单（节约资源）
-        指定范围没有可搜索订阅时返回 None，包括全局订阅全部暂停或尚未开始的情况，
-        避免调用方把空站点误解为“搜索所有站点”。
+        汇总本轮订阅站点，混合刷新时从同一份订阅快照中记录需要音乐入口的站点。
 
         :param mtype: 可选媒体类型
-        :return: 返回 [] 代表有效订阅沿用默认或全部站点，None 代表没有可搜索订阅
+        :param music_sites: 调用方提供的空集合，接收确实有音乐订阅的站点主键
+        :return: 常规订阅不限制站点时返回空列表；无可刷新站点时返回 None
         """
-        ret_sites = []
-        subscribes = self.subscription_repository.list()
-        if not subscribes:
-            return None
-        has_searchable_subscription = False
-        # 只刷新当前订阅涉及的 RSS 站点，避免访问无关站点。
-        for subscribe in subscribes:
-            if not media_enabled(subscribe.type):
+        selected: set[int] = set()
+        available = None
+        unrestricted = False
+        states = self.get_states_for_search("R")
+        for subscribe in self.subscription_repository.list() or []:
+            if not media_enabled(subscribe.type) or (mtype is not None and subscribe.type != mtype):
                 continue
-            if mtype is not None and subscribe.type != mtype:
+            if subscribe.state not in states:
                 continue
-            if subscribe.state in self.get_states_for_search("R"):
-                has_searchable_subscription = True
-                ret_sites.extend(self.get_sub_sites(subscribe))
-        if ret_sites:
-            ret_sites = list(set(ret_sites))
-
-        if not has_searchable_subscription:
-            return None
-
-        return ret_sites
+            if subscribe.type == MediaType.MUSIC.value:
+                if available is None:
+                    available = _music_sites()
+                sites = _selected_music_sites(available, subscribe)
+                if music_sites is not None:
+                    music_sites.update(sites)
+            else:
+                sites = self.get_sub_sites(subscribe)
+                unrestricted |= not sites
+            selected.update(sites)
+        if unrestricted:
+            return []
+        return sorted(selected) or None
 
     def has_music_subscribe(self, mtype: Optional[str] = None) -> bool:
         """
