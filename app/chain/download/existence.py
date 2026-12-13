@@ -25,6 +25,25 @@ from app.schemas.types import (
 )
 
 
+def _target_season_episodes_unknown(mediainfo: MediaInfo, meta: MetaBase) -> bool:
+    """
+    判断识别结果里是否缺少元数据指定季的分集。
+
+    数据源请求失败、超时或剧集组没有分集时，识别结果会没有该季或给出空列表，
+    此时无法判断目标季是否已下载完成，不能按已全部入库处理。
+
+    :param mediainfo: 本次识别到的媒体信息
+    :param meta: 本次检查使用的元数据
+    :return: 没有季集信息，或指定季没有任何分集时为 True
+    """
+    seasons = mediainfo.seasons or {}
+    if not seasons:
+        return True
+    if not meta.sea:
+        return False
+    return any(not seasons.get(season) for season in meta.season_list)
+
+
 class DownloadExistenceOwner(_DownloadOwnerBase):
     """
     媒体存在性计算与缺失集投影 owner。
@@ -95,7 +114,7 @@ class DownloadExistenceOwner(_DownloadOwnerBase):
             if not isinstance(mediainfo, MediaInfo):
                 return False, {}
             # 请求中的季信息可能来自默认排序，选择剧集组后必须按该组重新识别。
-            if not mediainfo.seasons or mediainfo.episode_group:
+            if mediainfo.episode_group or _target_season_episodes_unknown(mediainfo, meta):
                 recognized_media = MediaChain().recognize_media(
                     mtype=mediainfo.type,
                     media_source=media_source,
@@ -106,8 +125,8 @@ class DownloadExistenceOwner(_DownloadOwnerBase):
                     logger.error("媒体信息识别失败！")
                     return False, {}
                 mediainfo = recognized_media
-                if not mediainfo.seasons:
-                    logger.error(f"媒体信息中没有季集信息：{mediainfo.title_year}")
+                if _target_season_episodes_unknown(mediainfo, meta):
+                    logger.error(f"媒体信息中没有目标季的季集信息：{mediainfo.title_year}")
                     return False, {}
             exists_tvs = self._media_exists_with_server_cache(
                 mediainfo=mediainfo,

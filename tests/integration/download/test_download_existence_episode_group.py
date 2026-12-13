@@ -185,3 +185,37 @@ def test_group_existence_preserves_accumulated_missing_media(grouped_existence) 
     assert missing is previous
     assert missing["douban:123"][1].total_episode == 12
     assert set(missing["tmdb:107371"]) == set(_GROUP_TOTALS)
+
+
+@pytest.mark.parametrize("seasons", [{}, {3: []}, {1: list(range(1, 53))}])
+def test_target_season_without_episodes_is_not_complete(grouped_existence, seasons) -> None:
+    """
+    识别的剧集组没有目标季分集时按未知处理，不能判定已全部下载（#7871）。
+    """
+    owner, recognize, exists = grouped_existence
+    recognize.return_value = _media(seasons)
+    meta = MetaInfo("一念永恒")
+    meta.begin_season = 3
+
+    exist_flag, missing = owner.get_no_exists_info(meta, _media({3: []}), totals={3: 12})
+
+    assert exist_flag is False
+    assert missing == {}
+    assert recognize.called
+    exists.assert_not_called()
+
+
+def test_target_season_with_episodes_still_reports_missing(grouped_existence) -> None:
+    """
+    目标季有分集时仍按原有口径计算缺集，未知判定只覆盖空分集。
+    """
+    owner, recognize, exists = grouped_existence
+    recognize.return_value = _media({1: list(range(1, 53)), 3: list(range(1, 13))})
+    exists.return_value = ExistMediaInfo(type=MediaType.TV, seasons={3: list(range(1, 11))})
+    meta = MetaInfo("一念永恒")
+    meta.begin_season = 3
+
+    exist_flag, missing = owner.get_no_exists_info(meta, _media({3: []}), totals={3: 12})
+
+    assert exist_flag is False
+    assert missing["tmdb:107371"][3].episodes == [11, 12]
