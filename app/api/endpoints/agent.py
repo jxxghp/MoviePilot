@@ -1225,17 +1225,22 @@ async def _web_agent_stream_impl(
         """
         把 Application 事件编码为浏览器可消费的 SSE 帧。
         """
-        async for event in result.events:
-            event_payload = dict(event)
-            event_type = str(event_payload.pop("type", ""))
-            if event_type == "heartbeat":
-                yield ": heartbeat\n\n"
-                continue
-            yield _build_web_agent_sse(
-                event_type,
-                event_payload,
-                locale=locale,
-            )
+        try:
+            async for event in result.events:
+                event_payload = dict(event)
+                event_type = str(event_payload.pop("type", ""))
+                if event_type == "heartbeat":
+                    yield ": heartbeat\n\n"
+                    continue
+                yield _build_web_agent_sse(
+                    event_type,
+                    event_payload,
+                    locale=locale,
+                )
+        finally:
+            aclose = getattr(result.events, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
     return build_sse_response(
         sse_events(),
