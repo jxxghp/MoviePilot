@@ -37,6 +37,8 @@ from app.schemas.types import MediaType
         ("[哈哈哈哈哈 第四季 村超特辑].Ha.Ha.Ha.Ha.Ha.Special.2024.S04E01.WEB-DL.4K.EDR.HEVC.AAC-CMCTV.mp4", "Special"),
         ("奔跑吧 S14E01 2160p.WEB-DL.x265.DDP 2.0.Plus-ADWeb.mkv", "Plus"),
         ("奔跑吧 S14E01 2160p.WEB-DL.x265.DDP 2.0.Extra-ADWeb.mkv", "Extra"),
+        ("奔跑吧 S14E01 2160p.WEB-DL.x265.DDP 2.0.彩蛋-ADWeb.mkv", "Bonus"),
+        ("奔跑吧 S14E01 2160p.WEB-DL.x265.DDP 2.0.先导-ADWeb.mkv", "Preview"),
         ("奔跑吧 S14E01 2160p.WEB-DL.x265.DDP 2.0-ADWeb.mkv", ""),
     ],
 )

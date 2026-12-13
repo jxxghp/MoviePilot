@@ -102,7 +102,9 @@ _ZH_VARIANT_RE = re.compile(
     r"预热直播|"
     r"观演区|陪看|"
     r"福利篇|"
+    r"彩蛋|"
     r"特辑|"
+    r"先导(?:片)?|"
     r"花絮|番外|未播"
     r")",
     re.IGNORECASE,
@@ -148,6 +150,7 @@ _ZH_CANONICAL_MAP: tuple[tuple[str, str], ...] = (
     ("抢鲜", "Preview"),
     ("抢先", "Preview"),
     ("超前", "Preview"),
+    ("先导", "Preview"),
     ("纯享", "Pure"),
     ("沉浸", "Immersive"),
     ("歌手集结", "Gathering"),
@@ -155,6 +158,7 @@ _ZH_CANONICAL_MAP: tuple[tuple[str, str], ...] = (
     ("观演区", "ViewingRoom"),
     ("陪看", "ViewingRoom"),
     ("福利篇", "Benefit"),
+    ("彩蛋", "Bonus"),
     ("特辑", "Special"),
     ("花絮", "Extra"),
     ("番外", "Extra"),
