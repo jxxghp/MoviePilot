@@ -5,6 +5,8 @@ WebAgent 主运行流和运行中补充消息的展示桥接。
 from __future__ import annotations
 
 import asyncio
+import json
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, AsyncIterator, Awaitable, Callable, Coroutine, Optional, cast
@@ -584,6 +586,64 @@ def _build_web_agent_event_generator(
     return event_generator()
 
 
+def _find_persisted_history_message(
+    existing_messages_json: str,
+    message_id: str,
+) -> Optional[dict[str, Any]]:
+    """
+    从版本 2 准入快照中查找指定 wire ID 的既有展示消息副本。
+
+    :param existing_messages_json: 准入事务读取到的当前展示 JSON
+    :param message_id: 待复用的稳定消息 wire ID
+    :return: 命中既有消息时返回深拷贝，未命中或快照非法时返回 None
+    """
+    try:
+        previous = json.loads(existing_messages_json)
+    except ValueError:
+        return None
+    if not isinstance(previous, list):
+        return None
+    for item in previous:
+        if isinstance(item, dict) and str(item.get("id") or "") == message_id:
+            return deepcopy(item)
+    return None
+
+
+def _build_main_user_display_message(
+    *,
+    command: Any,
+    prompt: str,
+    display_prompt: str,
+    user_attachments: list[dict[str, Any]],
+    is_secret_confirmation_control: bool,
+    history_turn: Any,
+    build_display_message: Callable[..., dict[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """
+    生成主轮次对应的用户展示消息；版本 2 选择续流复用回调已落库的稳定回执。
+
+    版本 2 回调已持久化 ``choice-selection-{choice_id}`` 回执，续流直接复用该快照可保持
+    wire ID 与内容严格一致；若回执在续流前已被用户显式删除，则不再以旧 ID 复活该消息。
+    """
+    if is_secret_confirmation_control or not (command.echo_user or command.choice_selection):
+        return None
+    if command.choice_selection and history_turn is not None:
+        choice_message_id = f"choice-selection-{command.choice_selection['choice_id']}"
+        return _find_persisted_history_message(
+            getattr(history_turn, "existing_messages_json", "[]"),
+            choice_message_id,
+        )
+    user_display_message = build_display_message(
+        role="user",
+        content=(display_prompt or prompt) if command.echo_user else "",
+        attachments=user_attachments,
+    )
+    if command.choice_selection:
+        user_display_message["choice_selection"] = command.choice_selection
+        user_display_message["id"] = f"choice-selection-{command.choice_selection['choice_id']}"
+    return user_display_message
+
+
 def build_agent_web_agent_stream(
     *,
     command: Any,
@@ -617,15 +677,16 @@ def build_agent_web_agent_stream(
     )
     display_messages = []
     input_message_id: Optional[str] = None
-    if (command.echo_user or command.choice_selection) and not is_secret_confirmation_control:
-        user_display_message = dependencies.build_display_message(
-            role="user",
-            content=(display_prompt or prompt) if command.echo_user else "",
-            attachments=user_attachments,
-        )
-        if command.choice_selection:
-            user_display_message["choice_selection"] = command.choice_selection
-            user_display_message["id"] = f"choice-selection-{command.choice_selection['choice_id']}"
+    user_display_message = _build_main_user_display_message(
+        command=command,
+        prompt=prompt,
+        display_prompt=display_prompt,
+        user_attachments=user_attachments,
+        is_secret_confirmation_control=is_secret_confirmation_control,
+        history_turn=history_turn,
+        build_display_message=dependencies.build_display_message,
+    )
+    if user_display_message is not None:
         input_message_id = str(user_display_message["id"])
         display_messages.append(user_display_message)
     assistant_display_message = dependencies.build_display_message(

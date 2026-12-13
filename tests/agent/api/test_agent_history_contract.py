@@ -1284,3 +1284,217 @@ async def test_http_v2_callback_modern_and_traditional_and_secret_control(histor
         headers={HISTORY_HEADER: "2"},
     )
     assert check_secret.json()["data"]["history_meta"]["turn_receipts"][0]["display_state"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_http_v2_choice_followup_stream_reuses_persisted_receipt_without_wire_id_conflict(
+    history_http, monkeypatch,
+):
+    """
+    版本 2 选择回调后的 /stream 续流（含默认 echo_user=True）必须复用回调落库的
+    choice-selection 回执，不触发 wire ID 冲突并完整提交助手回复。
+    """
+    from app.application.messaging import agent as web_agent_app
+    from app.application.messaging.interaction.agent import (
+        AgentInteractionOption,
+        agent_interaction_manager,
+        build_agent_choice_callback,
+    )
+    from app.application.messaging.webagent.stream import _find_persisted_history_message
+
+    assert _find_persisted_history_message("{bad-json", "id") is None
+    assert _find_persisted_history_message("{}", "id") is None
+
+    detail = await _prepare_http(history_http, seed="v2-choice-followup")
+    session_id = detail["session_id"]
+    epoch = detail["history_meta"]["display_epoch"]
+
+    pending = agent_interaction_manager.create_request(
+        session_id=session_id,
+        user_id="1",
+        channel="WebAgent",
+        source="web-agent",
+        username="user-1",
+        title="确认方案",
+        prompt="请选择",
+        options=[AgentInteractionOption(label="保留", value="keep", description="保留旧值")],
+    )
+    callback_turn = _uuid(811)
+    cb_resp = await history_http.client.post(
+        f"{API_PREFIX}/callback",
+        headers={HISTORY_HEADER: "2"},
+        json={
+            "session_id": session_id,
+            "callback_data": build_agent_choice_callback(pending.request_id, 1),
+            "client_turn_id": callback_turn,
+            "expected_display_epoch": epoch,
+        },
+    )
+    assert cb_resp.status_code == 200, cb_resp.text
+    cb_data = cb_resp.json()["data"]
+    selection_id = cb_data["selection_message_id"]
+    after_cb = await history_http.client.get(
+        f"{API_PREFIX}/sessions/{session_id}", headers={HISTORY_HEADER: "2"},
+    )
+    persisted_receipt = after_cb.json()["data"]["messages"][0]
+    assert persisted_receipt["id"] == selection_id
+
+    async def _run_choice(**kwargs):
+        """
+        向事件流输出助手答复，验证续流持久化提交。
+        """
+        kwargs["output_callback"]("已按你的选择保留旧值")
+
+    fake_manager = SimpleNamespace(
+        is_session_busy=lambda _sid: False,
+        matches_secret_confirmation=lambda *_args, **_kwargs: False,
+        submit_steering_message=AsyncMock(return_value=None),
+        process_message=AsyncMock(side_effect=_run_choice),
+    )
+    monkeypatch.setattr(agent_endpoint.agent_application, "get_running_agent_manager", lambda: fake_manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_running_agent_manager", lambda: fake_manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_web_agent_type", lambda: object)
+    monkeypatch.setattr(
+        web_agent_app, "get_api_runtime_config_snapshot", lambda: SimpleNamespace(ai_agent_enable=True),
+    )
+    monkeypatch.setattr(web_agent_app, "bind_web_agent_user_session", lambda _uid, _sid: None)
+
+    exec_turn = _uuid(812)
+    stream_resp = await history_http.client.post(
+        f"{API_PREFIX}/stream",
+        headers={HISTORY_HEADER: "2"},
+        json={
+            "session_id": session_id,
+            "client_turn_id": exec_turn,
+            "expected_display_epoch": epoch,
+            "text": "keep",
+            "echo_user": True,
+            "choice_selection": cb_data["choice_selection"],
+        },
+    )
+    assert stream_resp.status_code == 200, stream_resp.text
+    events = _parse_sse_events(stream_resp.text)
+    start_event = next(item for item in events if item.get("turn"))
+    assert start_event["turn"]["input_message_id"] == selection_id
+    await web_agent_app.wait_web_agent_background_tasks()
+
+    final = await history_http.client.get(
+        f"{API_PREFIX}/sessions/{session_id}",
+        params=[("client_turn_id", callback_turn), ("client_turn_id", exec_turn)],
+        headers={HISTORY_HEADER: "2"},
+    )
+    assert final.status_code == 200, final.text
+    body = final.json()["data"]
+    receipts = {item["client_turn_id"]: item for item in body["history_meta"]["turn_receipts"]}
+    assert receipts[callback_turn]["display_state"] == "committed"
+    assert receipts[exec_turn]["display_state"] == "committed"
+    assert receipts[exec_turn]["commit_revision"] == body["history_meta"]["display_revision"]
+    assert len(body["messages"]) == 2
+    assert body["messages"][0]["id"] == selection_id
+    assert body["messages"][0]["createdAt"] == persisted_receipt["createdAt"]
+    assert body["messages"][1]["role"] == "assistant"
+    assert "保留旧值" in body["messages"][1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_http_v2_choice_followup_stream_after_deleted_receipt_does_not_resurrect_retired_id(
+    history_http, monkeypatch,
+):
+    """
+    回调落库的 choice-selection 消息在续流前被用户清空时，续流不得以旧 ID 复活该消息，
+    仍应正常持久化本次助手回复。
+    """
+    from app.application.messaging import agent as web_agent_app
+    from app.application.messaging.interaction.agent import (
+        AgentInteractionOption,
+        agent_interaction_manager,
+        build_agent_choice_callback,
+    )
+
+    detail = await _prepare_http(history_http, seed="v2-choice-deleted")
+    session_id = detail["session_id"]
+    epoch = detail["history_meta"]["display_epoch"]
+
+    pending = agent_interaction_manager.create_request(
+        session_id=session_id,
+        user_id="1",
+        channel="WebAgent",
+        source="web-agent",
+        username="user-1",
+        title="确认方案",
+        prompt="请选择",
+        options=[AgentInteractionOption(label="覆盖", value="overwrite")],
+    )
+    cb_resp = await history_http.client.post(
+        f"{API_PREFIX}/callback",
+        headers={HISTORY_HEADER: "2"},
+        json={
+            "session_id": session_id,
+            "callback_data": build_agent_choice_callback(pending.request_id, 1),
+            "client_turn_id": _uuid(813),
+            "expected_display_epoch": epoch,
+        },
+    )
+    assert cb_resp.status_code == 200, cb_resp.text
+    cb_data = cb_resp.json()["data"]
+    cb_revision = cb_data["history_meta"]["display_revision"]
+
+    cleared = await history_http.client.put(
+        f"{API_PREFIX}/sessions/{session_id}/display",
+        headers={HISTORY_HEADER: "2"},
+        json={
+            "expected_display_epoch": epoch,
+            "expected_display_revision": cb_revision,
+            "messages": [],
+        },
+    )
+    assert cleared.status_code == 200, cleared.text
+
+    async def _run_choice(**kwargs):
+        """
+        输出助手回复以验证无旧回执时的续流提交。
+        """
+        kwargs["output_callback"]("已完成覆盖")
+
+    fake_manager = SimpleNamespace(
+        is_session_busy=lambda _sid: False,
+        matches_secret_confirmation=lambda *_args, **_kwargs: False,
+        submit_steering_message=AsyncMock(return_value=None),
+        process_message=AsyncMock(side_effect=_run_choice),
+    )
+    monkeypatch.setattr(agent_endpoint.agent_application, "get_running_agent_manager", lambda: fake_manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_running_agent_manager", lambda: fake_manager)
+    monkeypatch.setattr(web_agent_app.agent_application, "get_web_agent_type", lambda: object)
+    monkeypatch.setattr(
+        web_agent_app, "get_api_runtime_config_snapshot", lambda: SimpleNamespace(ai_agent_enable=True),
+    )
+    monkeypatch.setattr(web_agent_app, "bind_web_agent_user_session", lambda _uid, _sid: None)
+
+    exec_turn = _uuid(814)
+    stream_resp = await history_http.client.post(
+        f"{API_PREFIX}/stream",
+        headers={HISTORY_HEADER: "2"},
+        json={
+            "session_id": session_id,
+            "client_turn_id": exec_turn,
+            "expected_display_epoch": epoch,
+            "text": "overwrite",
+            "echo_user": True,
+            "choice_selection": cb_data["choice_selection"],
+        },
+    )
+    assert stream_resp.status_code == 200, stream_resp.text
+    await web_agent_app.wait_web_agent_background_tasks()
+
+    final = await history_http.client.get(
+        f"{API_PREFIX}/sessions/{session_id}",
+        params={"client_turn_id": exec_turn},
+        headers={HISTORY_HEADER: "2"},
+    )
+    assert final.status_code == 200, final.text
+    body = final.json()["data"]
+    assert body["history_meta"]["turn_receipts"][0]["display_state"] == "committed"
+    assert body["history_meta"]["turn_receipts"][0]["commit_revision"] == body["history_meta"]["display_revision"]
+    assert len(body["messages"]) == 1
+    assert body["messages"][0]["role"] == "assistant"
+    assert "已完成覆盖" in body["messages"][0]["content"]
