@@ -17,6 +17,8 @@ def test_execute_builds_core_torrent_info_for_downstream_workflow() -> None:
     rss_items = [
         {
             "title": "Example RSS Torrent",
+            "description": "示例副标题 国语中字",
+            "labels": ["官方", "中字"],
             "enclosure": "https://example.com/example.torrent",
             "link": "https://example.com/details",
             "size": 1024,
@@ -39,5 +41,7 @@ def test_execute_builds_core_torrent_info_for_downstream_workflow() -> None:
     torrent_info = context.torrents[0].torrent_info
     assert isinstance(torrent_info, TorrentInfo)
     assert torrent_info.category is None
+    assert torrent_info.description == "示例副标题 国语中字"
+    assert torrent_info.labels == ["官方", "中字"]
     assert callable(getattr(torrent_info, "to_dict", None))
     assert "2026-05-19 08:30:00" == torrent_info.pubdate

@@ -7,7 +7,7 @@ from typing import Any, Optional, cast
 from pydantic import Field
 
 from app.application.configuration import get_chain_runtime_config_snapshot
-from app.application.rss import RssHelper
+from app.application.rss import RssHelper, extract_rss_torrent_metadata
 from app.chain.media import MediaChain
 from app.domain.context import Context, TorrentInfo
 from app.domain.metainfo import MetaInfo
@@ -106,13 +106,16 @@ class FetchRssAction(BaseAction):
                 break
             if not item.get("title"):
                 continue
+            description, labels = extract_rss_torrent_metadata(item)
             torrentinfo = TorrentInfo(
                 title=item.get("title"),
+                description=description,
                 site_proxy=bool(action_params.proxy),
                 enclosure=item.get("enclosure"),
                 page_url=item.get("link"),
                 size=float(item["size"]) if isinstance(item.get("size"), (int, float)) else 0.0,
                 pubdate=item["pubdate"].strftime("%Y-%m-%d %H:%M:%S") if item.get("pubdate") else None,
+                labels=labels,
             )
             meta = MetaInfo(title=torrentinfo.title or "", subtitle=torrentinfo.description)
             mediainfo = None
