@@ -203,6 +203,7 @@ def test_sqlite_engine_applies_wal_concurrency_pragmas(tmp_path, monkeypatch):
     SQLite 同步与异步连接在启用 WAL 时必须应用 busy_timeout、temp_store、NORMAL 同步与日志截断上限。
     """
     from sqlalchemy import text
+
     import app.db.engine as engine_module
     from app.db.engine import (
         _SQLITE_WAL_JOURNAL_SIZE_LIMIT_BYTES,
@@ -268,6 +269,7 @@ def test_sqlite_engine_keeps_full_synchronous_when_wal_disabled(tmp_path, monkey
     关闭 WAL 时不得下调 synchronous 级别，仍需配置外键、busy_timeout 与内存临时存储。
     """
     from sqlalchemy import text
+
     from app.db.engine import build_sqlite_engine
 
     db_file = tmp_path / "delete_pragmas.db"
