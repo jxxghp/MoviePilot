@@ -169,6 +169,13 @@ Server 使用独立 SQL 表长期保存关系，不属于识别缓存清理范�
 沿用现有设置 operation，不新增 MCP 工具；开关不删除已有音乐订阅、历史和配置。
 关闭期间不读取原有音乐榜单缓存，重开后可继续使用缓存；推荐来源目录同时隐藏音乐来源。
 
+### 音乐搜索站点
+
+通过 `config.system.*` 读写 `MusicIndexerSites`（站点 ID 数组），可用站点由 `site.searchable`
+的 `media_type=music` 返回。音乐搜索未指定站点时使用此范围，未设置或空数组表示全部支持音乐的启用站点。
+单次传入非空 `sites` 仅覆盖本次搜索，仍按音乐能力筛选。影视和字幕继续使用 `IndexerSites`，
+订阅站点配置 `RssSites` 保持独立。客户端可通过 `GET /api/v1/system/setting/public/MusicIndexerSites` 读取默认值。
+
 ### 音乐资源人工候选
 
 `GET /api/v1/search/media/{media_id}` 及对应 `/stream` 接口在显式设置

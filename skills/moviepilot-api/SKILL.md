@@ -475,6 +475,11 @@ Select the operation for the task first, then send only fields declared by that 
 | `download.tasks.active` | none | optional `page`, `count`, `name` |
 | `site.list` | none | optional `page`, `count`, `name`, `status=all\|active\|inactive` |
 
+For music searches, use `site.searchable` with `media_type=music` to find eligible sites.
+Use `config.system.*` with `MusicIndexerSites` for the default site ID list. An empty
+list selects all eligible sites. Nonempty search `sites` override the default for
+one request. Keep `IndexerSites` and `RssSites` independent.
+
 `site.category` returns category entries without search settings. Category `id`
 values may be integers or text; numeric strings retain the integer response.
 Join selected IDs with commas for `site.resource`'s `query.cat`, preserving text IDs.

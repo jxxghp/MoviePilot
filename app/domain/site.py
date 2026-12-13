@@ -10,6 +10,7 @@ from lxml import etree
 
 from app.foundation.dom import DomUtils
 from app.foundation.url import UrlUtils, split_netloc
+from app.schemas.types import MediaType
 
 # 生成页返回的认证参数必须整体更新，不能混用旧凭据、签名或有效期。
 _RSS_AUTH_PARAMS = frozenset({
@@ -18,6 +19,43 @@ _RSS_AUTH_PARAMS = frozenset({
 })
 # 有效期和时间参数可能也是用户配置；只有生成页返回新值时才替换。
 _RSS_TIME_PARAMS = frozenset({"timestamp", "expires", "expire", "expiry", "exp", "t"})
+
+
+def indexer_supports_media_type(indexer: dict[str, Any], media_type: MediaType) -> bool:
+    """
+    判断站点索引器是否支持指定媒体类型。
+
+    :param indexer: 站点索引器配置
+    :param media_type: 待搜索的媒体类型
+    :return: 是否支持该媒体类型的站点搜索
+    """
+    declared_media_type = indexer.get("media_type")
+    site_media_type: Optional[MediaType]
+    if isinstance(declared_media_type, MediaType):
+        site_media_type = declared_media_type
+    elif isinstance(declared_media_type, str):
+        site_media_type = MediaType.from_agent(declared_media_type)
+    else:
+        site_media_type = None
+    if site_media_type:
+        return site_media_type == media_type
+
+    categories = indexer.get("category") or {}
+    if not isinstance(categories, dict):
+        return media_type != MediaType.MUSIC
+
+    category_key = media_type.to_agent()
+    if media_type == MediaType.MUSIC:
+        return bool(categories.get(category_key))
+
+    declared_category_keys = {
+        item.to_agent()
+        for item in (MediaType.MOVIE, MediaType.TV, MediaType.MUSIC)
+        if categories.get(item.to_agent())
+    }
+    if declared_category_keys:
+        return category_key in declared_category_keys
+    return True
 
 
 def is_music_only_site(site: Mapping[str, object]) -> bool:

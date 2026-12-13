@@ -28,6 +28,7 @@ from app.application.subscription.sitebudget import (
 )
 from app.chain.search.contract import _SearchOwnerBase
 from app.domain.context import MediaInfo, SubtitleInfo, TorrentInfo
+from app.domain.site import indexer_supports_media_type
 from app.foundation import text as text_tools
 from app.runtime.log import logger
 from app.runtime.progress import AsyncProgressHelper, ProgressHelper
@@ -226,19 +227,21 @@ class _SearchProviderSyncOwner(_SearchOwnerBase):
     """
 
     @staticmethod
-    def _selected_site_ids(sites: Optional[List[int]]) -> List[int]:
+    def _selected_site_ids(sites: Optional[List[int]], media_type: Optional[MediaType]) -> List[int]:
         """
-        返回调用方指定或系统配置的站点 ID。
+        单次指定的站点优先，音乐与常规搜索各自读取默认范围。
         """
         if sites:
             return list(sites)
-        return list(get_configured_system_config().get(SystemConfigKey.IndexerSites) or [])
+        key = SystemConfigKey.MusicIndexerSites if media_type == MediaType.MUSIC else SystemConfigKey.IndexerSites
+        return list(get_configured_system_config().get(key) or [])
 
     @staticmethod
     def _select_indexers(
         indexers: List[SiteIndexer],
         selected_sites: List[int],
         *,
+        media_type: Optional[MediaType],
         subtitles: bool,
     ) -> List[SiteIndexer]:
         """
@@ -249,12 +252,14 @@ class _SearchProviderSyncOwner(_SearchOwnerBase):
             for indexer in indexers
             if (not subtitles or indexer.get("subtitles"))
             and (not selected_sites or indexer.get("id") in selected_sites)
+            and (media_type != MediaType.MUSIC or indexer_supports_media_type(indexer, media_type))
         ]
 
     def _sync_indexers(
         self,
         sites: Optional[List[int]],
         *,
+        media_type: Optional[MediaType] = None,
         subtitles: bool = False,
     ) -> List[SiteIndexer]:
         """
@@ -262,7 +267,8 @@ class _SearchProviderSyncOwner(_SearchOwnerBase):
         """
         return self._select_indexers(
             SitesHelper().get_indexers(),
-            self._selected_site_ids(sites),
+            self._selected_site_ids(sites, media_type),
+            media_type=media_type,
             subtitles=subtitles,
         )
 
@@ -270,6 +276,7 @@ class _SearchProviderSyncOwner(_SearchOwnerBase):
         self,
         sites: Optional[List[int]],
         *,
+        media_type: Optional[MediaType] = None,
         subtitles: bool = False,
     ) -> List[SiteIndexer]:
         """
@@ -277,7 +284,8 @@ class _SearchProviderSyncOwner(_SearchOwnerBase):
         """
         return self._select_indexers(
             await SitesHelper().async_get_indexers(),
-            self._selected_site_ids(sites),
+            self._selected_site_ids(sites, media_type),
+            media_type=media_type,
             subtitles=subtitles,
         )
 
@@ -583,8 +591,8 @@ class _SearchProviderSyncOwner(_SearchOwnerBase):
         """
         共享线程按站点翻页；恢复搜索仅查询待完成且仍启用的站点。
         """
-        indexer_sites = self._sync_indexers(sites)
         media_type = self._torrent_type(mediainfo, mtype)
+        indexer_sites = self._sync_indexers(sites, media_type=media_type)
         search_keyword = self._torrent_keyword(keyword, mediainfo, area)
         budget = getattr(self, "_subscription_site_budget", None)
         pending_site_ids = budget.pending_site_ids if isinstance(budget, SubscriptionSiteBudget) else None
@@ -912,8 +920,8 @@ class SearchProviderOwner(_SearchProviderSyncOwner):
         """
         构造种子 provider 的 canonical 事件流。
         """
-        indexer_sites = await self._async_indexers(sites)
         media_type = self._torrent_type(mediainfo, mtype)
+        indexer_sites = await self._async_indexers(sites, media_type=media_type)
         search_keyword = self._torrent_keyword(keyword, mediainfo, area)
         plugin_results = await self.async_search_plugin_torrents(
             keyword=search_keyword,

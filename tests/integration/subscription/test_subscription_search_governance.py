@@ -270,7 +270,7 @@ def test_due_search_restores_healthy_sites_while_ordinary_resume_keeps_scope(
         pending_site_ids=(9,),
     )
     searchchain = object.__new__(SearchChain)
-    searchchain._sync_indexers = lambda _sites: [{"id": 1}, {"id": 9}]
+    searchchain._sync_indexers = lambda _sites, *, media_type: [{"id": 1}, {"id": 9}]
     searchchain._torrent_type = lambda *_args: None
     searchchain._torrent_keyword = lambda *_args: subscribe.name
     searchchain._build_search_pages = lambda _page: [0]

@@ -452,6 +452,8 @@ class SystemConfigKey(Enum):
     Storages = "Storages"
     # 搜索站点范围
     IndexerSites = "IndexerSites"
+    # 音乐资源搜索站点范围，留空时使用全部支持音乐的启用站点
+    MusicIndexerSites = "MusicIndexerSites"
     # 订阅站点范围
     RssSites = "RssSites"
     # 自定义制作组/字幕组

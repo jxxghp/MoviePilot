@@ -898,7 +898,7 @@ def test_retry_provider_only_searches_pending_enabled_sites(monkeypatch):
         repository=_WaitingRepository(), owner="retry", cancelled=lambda: False,
         stop_state=ProcessStopState(), pending_site_ids=(2, 3),
     ))
-    chain._sync_indexers = lambda _sites: [{"id": 1}, {"id": 2}]
+    chain._sync_indexers = lambda _sites, *, media_type: [{"id": 1}, {"id": 2}]
     chain._torrent_type = lambda *_args: None
     chain._torrent_keyword = lambda *_args: "movie"
     chain._build_search_pages = lambda _page: [0]

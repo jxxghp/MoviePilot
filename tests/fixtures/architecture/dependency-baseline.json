@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11473,
-  "edge_sha256": "4f227a7e163aed3356eb91ab26d7fa09b1b0a4eedb36c47213ef6aee9ac5425f",
+  "edge_count": 11478,
+  "edge_sha256": "34ebbccfa756888f78e0bc210d8366667ec7219485a50a1b8976deffd25c4cc4",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -3383,6 +3383,8 @@
     "app.api.endpoints.site -> app.chain",
     "app.api.endpoints.site -> app.chain.site",
     "app.api.endpoints.site -> app.chain.torrents",
+    "app.api.endpoints.site -> app.domain",
+    "app.api.endpoints.site -> app.domain.site",
     "app.api.endpoints.site -> app.runtime",
     "app.api.endpoints.site -> app.runtime.log",
     "app.api.endpoints.site -> app.runtime.tasks",
@@ -6095,6 +6097,7 @@
     "app.chain.search.provider -> app.chain.search.contract",
     "app.chain.search.provider -> app.domain",
     "app.chain.search.provider -> app.domain.context",
+    "app.chain.search.provider -> app.domain.site",
     "app.chain.search.provider -> app.foundation",
     "app.chain.search.provider -> app.foundation.text",
     "app.chain.search.provider -> app.runtime",
@@ -8098,6 +8101,8 @@
     "app.domain.site -> app.foundation",
     "app.domain.site -> app.foundation.dom",
     "app.domain.site -> app.foundation.url",
+    "app.domain.site -> app.schemas",
+    "app.domain.site -> app.schemas.types",
     "app.domain.title -> app.foundation",
     "app.domain.title -> app.foundation.text",
     "app.domain.title -> app.schemas",

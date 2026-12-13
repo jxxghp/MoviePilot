@@ -43,6 +43,7 @@ from app.application.site.query import SiteQueryService
 from app.application.site.sites import SitesHelper  # pylint: disable=import-error,no-name-in-module
 from app.chain.site import SiteChain
 from app.chain.torrents import TorrentsChain
+from app.domain.site import indexer_supports_media_type
 from app.runtime.log import logger
 from app.runtime.tasks import TaskRegistry
 from app.schemas.common import JsonData
@@ -109,43 +110,6 @@ def _project_readable_site(
     if token_payload.super_user:
         return site
     return _project_agent_site(site, include_secrets=False)
-
-
-def _indexer_supports_media_type(indexer: dict[str, Any], media_type: MediaType) -> bool:
-    """
-    判断站点索引器是否支持指定媒体类型。
-
-    :param indexer: 站点索引器配置
-    :param media_type: 待搜索的媒体类型
-    :return: 是否应在该媒体类型的站点选择列表中显示
-    """
-    declared_media_type = indexer.get("media_type")
-    site_media_type: Optional[MediaType]
-    if isinstance(declared_media_type, MediaType):
-        site_media_type = declared_media_type
-    elif isinstance(declared_media_type, str):
-        site_media_type = MediaType.from_agent(declared_media_type)
-    else:
-        site_media_type = None
-    if site_media_type:
-        return site_media_type == media_type
-
-    categories = indexer.get("category") or {}
-    if not isinstance(categories, dict):
-        return media_type != MediaType.MUSIC
-
-    category_key = media_type.to_agent()
-    if media_type == MediaType.MUSIC:
-        return bool(categories.get(category_key))
-
-    declared_category_keys = {
-        item.to_agent()
-        for item in (MediaType.MOVIE, MediaType.TV, MediaType.MUSIC)
-        if categories.get(item.to_agent())
-    }
-    if declared_category_keys:
-        return category_key in declared_category_keys
-    return True
 
 
 def _normalize_site_ids(values: Any) -> list[int]:
@@ -263,7 +227,7 @@ async def read_sites_by_media_type(
     supported_ids: set[int] = set()
     supported_domains: set[str] = set()
     for indexer in await SitesHelper().async_get_indexers() or []:
-        if not _indexer_supports_media_type(indexer, target_media_type):
+        if not indexer_supports_media_type(indexer, target_media_type):
             continue
         if indexer.get("id") is not None:
             supported_ids.update(_normalize_site_ids([indexer.get("id")]))
@@ -366,6 +330,7 @@ async def reset(
     """
     result = await command.reset()
     await get_configured_system_config().async_set(SystemConfigKey.IndexerSites, [])
+    await get_configured_system_config().async_set(SystemConfigKey.MusicIndexerSites, [])
     await get_configured_system_config().async_set(SystemConfigKey.RssSites, [])
     resolve_background_task_registry(task_registry).create_sync(
         get_scheduler().start,

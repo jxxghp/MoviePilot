@@ -337,6 +337,7 @@ def test_system_public_setting_storages_returns_safe_instance_metadata(monkeypat
     [
         SystemConfigKey.Directories,
         SystemConfigKey.IndexerSites,
+        SystemConfigKey.MusicIndexerSites,
         SystemConfigKey.EpisodeFormatRuleTable,
         SystemConfigKey.DefaultMovieSubscribeConfig,
         SystemConfigKey.DefaultTvSubscribeConfig,

@@ -102,6 +102,8 @@ async def test_settings_persists_type_adapter_result() -> None:
     config = SimpleNamespace(get=lambda key: saved.get(key), async_set_with_normalized_value=write)
     service = SystemSettingsService(None, config, AsyncMock())
     await service.update(setting_key="IndexerSites", value=["1", "2"])
+    await service.update(setting_key="MusicIndexerSites", value=["3"])
+    assert saved[SystemConfigKey.MusicIndexerSites] == [3]
     assert saved[SystemConfigKey.IndexerSites] == [1, 2]
 
 

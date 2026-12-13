@@ -34,7 +34,7 @@ def owner(monkeypatch):
     构造已隔离站点、插件和过滤依赖的搜索链，固定三个站点。
     """
     chain = SearchChain()
-    monkeypatch.setattr(chain, "_sync_indexers", lambda _sites: [
+    monkeypatch.setattr(chain, "_sync_indexers", lambda _sites, *, media_type: [
         {"id": site_id, "name": f"site-{site_id}", "parser": "mTorrent"} for site_id in SITE_IDS])
     monkeypatch.setattr(chain, "search_plugin_torrents", lambda **_params: [])
     monkeypatch.setattr(chain, "get_search_page_size", lambda **_params: 100)
