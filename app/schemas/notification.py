@@ -66,7 +66,7 @@ class TemplateContextSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     record_id: Optional[str | int] = Field(default=None, description="当前通知场景对应来源中的业务记录主键")
-    overrides: dict[str, JsonData] = Field(default_factory=dict, description="仅用于预览和测试的公开上下文覆盖值")
+    overrides: dict[str, JsonData] = Field(default_factory=dict, description="预览和试发的顶层展示变量，支持自定义名称，不改变投递身份")
 
 
 class TemplatePreviewRequest(BaseModel):
@@ -136,10 +136,10 @@ class TemplatePreviewResponse(BaseModel):
     empty: bool = Field(description="实际输出是否没有可发送内容")
     errors: list[TemplateDiagnostic] = Field(default_factory=list, description="逐字段诊断")
     message: Optional[TemplateRenderedMessage] = Field(default=None, description="当前格式的实际内容；校验失败时为空，不返回未通过校验的草稿")
-    variables: list[str] = Field(default_factory=list, description="公开变量路径目录；当前值由 variable_values 提供")
+    variables: list[str] = Field(default_factory=list, description="根据本次安全上下文生成的实际变量路径目录，值为 null 时不列出；当前值由 variable_values 提供")
     variable_values: dict[str, JsonData] = Field(
         default_factory=dict,
-        description="本次预览合并覆盖值后的安全上下文快照，保留实际 Jinja 根变量名及嵌套结构；缺失键表示不可用",
+        description="合并覆盖值后的展示快照，保留实际 Jinja 根变量名和嵌套结构，媒体来源数据按剩余预算裁剪",
     )
     fallback_reason: Optional[str] = Field(default=None, description="请求富文本但实际采用普通正文的原因")
     encoded_chunks: list[dict[str, str | bool]] = Field(default_factory=list, description="正式 Telegram 编码和分段结果")
@@ -163,7 +163,7 @@ class TemplateContextDescription(BaseModel):
     template_type: ContentType = Field(description="通知场景")
     defaults: NotificationTemplateDefaults = Field(description="代码维护的默认内容模板，与自定义 HTML 模板独立")
     source_label: str = Field(description="当前通知场景固定使用的业务来源名称")
-    variables: list[str] = Field(description="有界公开变量路径目录")
+    variables: list[str] = Field(description="初始化时为空的变量路径目录，选择记录或手填变量后由预览响应生成")
     configuration: dict[str, JsonData] = Field(
         default_factory=dict,
         description="编辑初始化配置，包含四场景完整配置 value（未配置时为空）及由同次读取计算的 revision",

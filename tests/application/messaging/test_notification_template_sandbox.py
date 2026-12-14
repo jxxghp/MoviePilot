@@ -8,11 +8,18 @@ from typing import Optional
 import pytest
 from jinja2 import TemplateError, filters
 
+from app.application.messaging.message import TemplateContextBuilder
 from app.application.messaging.template import sandbox
-from app.application.messaging.template.context import MAX_TEXT_LENGTH, project_context
+from app.application.messaging.template.context import (
+    MAX_CONTEXT_DEPTH,
+    MAX_CONTEXT_ITEMS,
+    MAX_TEXT_LENGTH,
+    project_context,
+)
 from app.application.messaging.template.render import TemplateRenderError, render_content, validate_templates
 from app.application.messaging.template.sandbox import compile_field, render_field
-from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
+from app.domain.context import MediaInfo, MusicAlbumInfo, MusicArtistInfo, MusicInfo, MusicRelease, TorrentInfo
+from app.domain.meta.metamusic import MetaMusic
 from app.domain.meta.metavideo import MetaVideo
 from app.schemas.file import FileItem
 from app.schemas.message import Message
@@ -20,6 +27,22 @@ from app.schemas.notification import NotificationTemplate
 from app.schemas.tmdb import TmdbEpisode, TmdbEpisodeCrew, TmdbEpisodeGuestStar
 from app.schemas.transfer import TransferInfo
 from app.schemas.types import ContentType, MediaSource, MediaType, NotificationChannel
+
+
+@pytest.mark.parametrize("name", ["path", "_label", "__custom__", "site_cookie", "enclosure", "page_url",
+                                  "detail_link", "torrent_page_url", "api_token", "apiKey", "raw_data"])
+def test_caller_dictionary_keeps_display_fields(name: str) -> None:
+    """
+    调用方提供的普通字典允许同名展示字段，嵌套私有键仍不可读。
+    """
+    context = {name: "顶层值", "nested": {name: "内部值"}}
+    assert render_field("{{ " + name + " }}", context) == "顶层值"
+    if name.startswith("_"):
+        assert project_context(context)["nested"] == {}
+        with pytest.raises(TemplateError):
+            render_field("{{ nested." + name + " }}", context)
+    else:
+        assert render_field("{{ nested." + name + " }}", context) == "内部值"
 
 
 def test_raw_torrent_mutation_is_rejected() -> None:
@@ -34,26 +57,120 @@ def test_raw_torrent_mutation_is_rejected() -> None:
     assert render_field("{{ __torrentinfo__.from_dict }}", {"__torrentinfo__": torrent}) == ""
 
 
-@pytest.mark.parametrize("expression", [
-    "__torrentinfo__.site_cookie",
-    "__torrentinfo__['site_cookie']",
-    "__torrentinfo__.__class__",
-    "nested.site_cookie",
-    "nested.api_token",
-    "nested.apiKey",
-    "nested._private",
-])
-def test_private_sensitive_and_callable_fields_are_absent(expression: str) -> None:
+def test_torrent_exclusions_follow_type_across_nested_aliases() -> None:
     """
-    属性读取、索引和嵌套 JSON 都不暴露凭据、私有状态或模型方法。
+    按实际类型排除下载凭据、候选标识和动态属性，别名、列表与整体序列化遵守同样规则。
     """
-    context = {
-        "__torrentinfo__": TorrentInfo(title="资源", site_cookie="credential"),
-        "nested": {"site_cookie": "credential", "api_token": "credential", "apiKey": "credential", "_private": "credential"},
-    }
+    torrent = TorrentInfo(site_cookie="credential", enclosure="credential", search_resource_id="credential",
+                          site_order=3, pri_order=5, site_proxy=True, site_downloader="qb", site_ua="UA")
+    setattr(torrent, "extra_field", "credential")
+    context = {"__torrentinfo__": torrent, "other": {"rows": [torrent], "enclosure": "展示值"}}
+    assert render_field("{{ __torrentinfo__.site_order }}/{{ other.rows[0].pri_order }} "
+                        "{{ other.rows[0].site_downloader }} {{ other.enclosure }}", context) == "3/5 qb 展示值"
+    assert render_field("{{ __torrentinfo__.site_cookie }}{{ other.rows[0]['enclosure'] }}", context) == ""
+    assert "credential" not in render_field("{{ __torrentinfo__ | tojson }} {{ other | tojson }}", context)
     with pytest.raises(TemplateError):
-        render_field("{{ " + expression + " }}", context)
-    assert "credential" not in render_field("{{ __torrentinfo__ }} / {{ nested }}", context)
+        render_field("{{ __torrentinfo__.__class__ }}", context)
+
+
+def test_media_and_music_sources_keep_public_fields_without_credentials() -> None:
+    """
+    四个影视来源及音乐专辑、曲目、艺术家均能展示来源字段，嵌套原文不能带出凭据。
+    """
+    media = MediaInfo(popularity=8.5, production_companies=[{"name": "电影公司"}], content_rating="PG")
+    sources = ("tmdb_info", "douban_info", "bangumi_info", "anilist_info")
+    for key in sources:
+        setattr(media, key, {"site": key, "credits": [{"name": "演员", "apiKey": "credential"}]})
+    track = MusicInfo(title="歌曲", isrc="XYZ", raw_data={"disc": 1, "access_token": "credential"})
+    album = MusicAlbumInfo(tracks=[track], releases=[MusicRelease(date="2026-01-02")],
+                           raw_data={"label": "唱片公司", "clientSecret": "credential"})
+    context = {
+        "media": media, "album": album, "artist": MusicArtistInfo(country="中国", raw_data={"id": 9, "cookie": "credential"}),
+        "meta": MetaMusic(album="专辑", track_number=2, artists=["歌手"]),
+    }
+    assert render_field("{{ media.popularity }} {{ media.production_companies[0].name }} {{ media.content_rating }} "
+                        "{{ album.tracks[0].isrc }} {{ album.releases[0].year }} {{ artist.country }} "
+                        "{{ meta.album }} {{ meta.track_number }} {{ meta.artist }}", context) == (
+        "8.5 电影公司 PG XYZ 2026 中国 专辑 2 歌手"
+    )
+    values = project_context(context)
+    for key in sources:
+        assert values["media"][key] == {"site": key, "credits": [{"name": "演员"}]}
+    assert render_field("{{ album.raw_data.label }} {{ album.tracks[0].raw_data.disc }} {{ artist.raw_data.id }}",
+                        context) == "唱片公司 1 9"
+    assert "credential" not in json.dumps(values)
+    assert "credential" not in render_field("{{ media | tojson }} {{ album | tojson }} {{ artist | tojson }}", context)
+
+
+def test_source_projection_prunes_only_deep_and_cyclic_references() -> None:
+    """
+    保留最后一层可见字段，循环回边不影响兄弟节点或其他分支共享的数据。
+    """
+    shared = {"name": "演员"}
+    source = {"cast": [shared], "director": shared}
+    source["cycle"] = source
+    source["cast"].append(source["cast"])
+    node = source
+    for level in range(2, MAX_CONTEXT_DEPTH + 2):
+        node["level"] = level
+        node["next"] = {}
+        node = node["next"]
+    media = MediaInfo(title="电影")
+    media.tmdb_info = source
+    result = project_context({"media": media})["media"]["tmdb_info"]
+    assert "cycle" not in result and result["cast"] == [shared] and result["director"] == shared
+    result["director"]["name"] = "导演"
+    assert result["cast"][0]["name"] == shared["name"] == "演员"
+    for level in range(2, MAX_CONTEXT_DEPTH):
+        assert result["level"] == level
+        result = result["next"]
+    assert result == {} and "cycle" in source
+
+
+def test_source_limits_preserve_regular_fields_and_shallow_siblings() -> None:
+    """
+    先保留后置的普通字段和同层短值，超长文本不截成伪链接，数组只取预算内的前缀。
+    """
+    media = MediaInfo(title="长片")
+    media.tmdb_info = {"cast": [{"name": "主演"}] * MAX_CONTEXT_ITEMS, "huge": "x" * MAX_TEXT_LENGTH, "rating": 8.5}
+    context = {"media": media, "suffix": "后置", "extra": "字" * (MAX_TEXT_LENGTH - 1024)}
+    result = project_context(context)
+    cast = result["media"]["tmdb_info"]["cast"]
+    assert 0 < len(cast) < MAX_CONTEXT_ITEMS and cast[0] == {"name": "主演"}
+    assert "huge" not in result["media"]["tmdb_info"]
+    assert result["extra"] == context["extra"]
+    assert render_field("{{ media.title }} {{ media.tmdb_info.rating }} {{ suffix }}", context) == "长片 8.5 后置"
+
+
+def test_source_projection_omits_unsafe_nodes_without_mutating_input() -> None:
+    """
+    仅来源分支忽略不支持的节点和含凭据链接，保留合法空值和普通链接。
+    """
+    url = "https://example.test/album?id=1"
+    raw = {"url": url, "_internal": 1, "nested": [None, 0, False, "", object(), 2 ** 130, float("inf")],
+           "track": {"url": f"{url}&passkey=credential", "id": 42}, "credentials": "credential",
+           "private": "https://user:credential@example.test/", "session": {"Authorization": "credential"}}
+    media = MusicInfo(raw_data=raw)
+    values = project_context({"media": media, "custom": {"apiKey": "公开"}})
+    assert values["media"]["raw_data"] == {
+        "url": url, "nested": [None, 0, False, ""], "track": {"id": 42}, "session": {},
+    }
+    assert values["custom"]["apiKey"] == "公开" and "url" in raw["track"]
+
+
+@pytest.mark.parametrize("url", ["https://pt.example/custom?id=42&lang=zh#comments", "/view/abc-123#files"])
+def test_torrent_page_link_survives_projection_and_html_escaping(url: str) -> None:
+    """
+    站点自定义路径、参数和锚点原样保留在正式通知与快照中，富文本属性仅转义一次。
+    """
+    torrent = TorrentInfo(page_url=url, site_name="站点", enclosure="credential")
+    context = TemplateContextBuilder().build(torrentinfo=torrent)
+    for values in (context, project_context(context)):
+        assert render_field("{{ torrent_page_url }}|{{ __torrentinfo__.page_url }}", values) == f"{url}|{url}"
+        assert render_field('<a href="{{ torrent_page_url }}">{{ site_name }}</a>', values, autoescape=True) == (
+            f'<a href="{url.replace("&", "&amp;")}">站点</a>'
+        )
+        assert "credential" not in render_field("{{ __torrentinfo__ }}", values)
 
 
 def test_projection_keeps_public_objects_lists_and_filters() -> None:
@@ -609,32 +726,20 @@ def test_empty_rendered_content_is_rejected() -> None:
                        NotificationTemplate(title=" ", text="\n", rich_message=""), {})
 
 
-@pytest.mark.parametrize("expression", [
-    "__transferinfo__.target_diritem.path",
-    "__transferinfo__.file_list",
-    "__transferinfo__['file_list_new']",
-    "__transferinfo__.fail_list",
-    "files | map(attribute='path') | list",
-])
-def test_transfer_paths_cannot_bypass_public_projection(expression: str) -> None:
+def test_transfer_paths_are_visible_without_nested_download_credentials() -> None:
     """
-    路径列表和嵌套文件路径均不可读取，安全失败交由调用方回退，公开文件数仍可读。
+    整理通知可展示路径、URI 和文件清单，源和目标文件及子项不携带网盘下载凭据。
     """
+    child = FileItem(path="/movie.mkv", pickcode="credential", thumbnail="credential", url="credential")
     transfer = TransferInfo(
-        file_count=2, total_size=1024, target_diritem=FileItem(name="媒体目录", path="/private/root"),
-        file_list=["/private/source/movie.mkv"], file_list_new=["/private/root/movie.mkv"],
-        fail_list=["/private/failure/movie.mkv"],
+        file_count=2, fileitem=child, target_item=child,
+        target_diritem=FileItem(name="媒体目录", storage="cloud", path="/root", children=[child]),
+        file_list=["/source/movie.mkv"], file_list_new=["/root/movie.mkv"], fail_list=["/failure/movie.mkv"],
     )
-    context = {"__transferinfo__": transfer, "files": [{"name": "movie.mkv", "path": "/private/root/movie.mkv"}]}
-    projected = project_context(context)
-    assert not {"file_list", "file_list_new", "fail_list"}.intersection(projected["__transferinfo__"])
-    assert "path" not in projected["__transferinfo__"]["target_diritem"]
-    assert "/private" not in render_field("{{ __transferinfo__ | tojson }} / {{ files | tojson }}", context)
-    with pytest.raises(TemplateRenderError) as captured:
-        render_content(Message(channel=NotificationChannel.Telegram),
-                       NotificationTemplate(text="{{ " + expression + " }}"), context)
-    assert captured.value.diagnostic.field == "text"
-    assert "/private" not in captured.value.diagnostic.message
-    assert render_field("{{ __transferinfo__.file_count }} / {{ __transferinfo__.target_diritem.name }}", context) == (
-        "2 / 媒体目录"
+    context = {"__transferinfo__": transfer, "files": [child]}
+    result = render_field(
+        "{% set info = __transferinfo__ %}{{ info.target_diritem.uri }} {{ info.file_list[0] }} "
+        "{{ info['file_list_new'][0] }} {{ info.fail_list[0] }} {{ files | map(attribute='path') | join }}", context,
     )
+    assert result == "cloud:/root /source/movie.mkv /root/movie.mkv /failure/movie.mkv /movie.mkv"
+    assert "credential" not in render_field("{{ __transferinfo__ | tojson }} / {{ files | tojson }}", context)

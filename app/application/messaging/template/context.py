@@ -2,96 +2,139 @@
 将通知模板上下文投影为有界的展示数据，隔离业务对象、方法和凭据。
 """
 
+from dataclasses import fields, is_dataclass
 from enum import Enum
-from typing import Any, cast
+from math import isfinite
+from typing import Any, Union, cast
 
-from app.domain.context import MediaInfo, MusicAlbumInfo, MusicArtistInfo, MusicInfo, TorrentInfo
+from pydantic import BaseModel
+
+from app.application.security.secrets import is_secret_setting_key
+from app.domain.context import MediaInfo, MusicAlbumInfo, MusicArtistInfo, MusicInfo, MusicRelease, TorrentInfo
 from app.domain.meta.metaanime import MetaAnime
 from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.meta.metavideo import MetaVideo
+from app.foundation.url import URL_QUERY_CREDENTIAL_PATTERN, URL_USERINFO_CREDENTIAL_PATTERN
+from app.schemas.category import ClassificationResult, ClassificationSelection
 from app.schemas.file import FileItem
+from app.schemas.music import MusicMeta
 from app.schemas.tmdb import TmdbEpisode, TmdbEpisodeCrew, TmdbEpisodeGuestStar
 from app.schemas.transfer import TransferInfo
+from app.schemas.types import MediaSource
 
 # 同时限制节点、深度与文本总量，防止小容器嵌套和共享引用放大投影成本。
 MAX_CONTEXT_ITEMS = 10000
 MAX_CONTEXT_DEPTH = 16
 MAX_TEXT_LENGTH = 131072
 MAX_INTEGER_BITS = 128
-_RAW_NAMES = frozenset({"__meta__", "__mediainfo__", "__torrentinfo__", "__transferinfo__", "__episodes_info__"})
-_SENSITIVE_PARTS = (
-    "cookie", "password", "passwd", "secret", "token", "credential", "authorization", "passkey", "api_key", "apikey",
-)
-_HIDDEN_NAMES = frozenset({
-    "enclosure", "page_url", "raw_data", "tmdb_info", "douban_info", "bangumi_info", "anilist_info",
-    "path", "file_list", "file_list_new", "fail_list",
-})
-_MEDIA_FIELDS = (
-    "media_source media_id type title en_title hk_title tw_title sg_title year season tmdb_id imdb_id tvdb_id "
-    "douban_id bangumi_id anilist_id original_language original_title release_date backdrop_path poster_path "
-    "vote_average overview genre_ids names seasons season_info season_years category library_category metadata_category "
-    "directors actors genres first_air_date last_air_date number_of_episodes number_of_seasons origin_country "
-    "original_name status tagline vote_count runtime episode_run_time title_year stars vote_star"
-).split()
-_MUSIC_FIELDS = (
-    "media_source media_id music_type type title name artists artist album album_artist album_id year original_year "
-    "release_year release_date disc_number track_number total_tracks total_discs duration version audio_format "
-    "audio_lossless bit_depth sample_rate bitrate audio_specs category library_category metadata_category genres tags "
-    "names title_aliases album_aliases artist_aliases composers conductors orchestras performers title_year overview "
-    "poster_path backdrop_path vote_average musicbrainz_release_id musicbrainz_release_group_id"
-).split()
-_META_FIELDS = (
-    "isfile title org_string subtitle type cn_name en_name original_name year total_season begin_season end_season "
-    "total_episode begin_episode end_episode part resource_type resource_effect resource_pix resource_team "
-    "customization content_variant web_source video_encode video_bit audio_encode apply_words media_source media_id "
-    "episode_group fps name season episode season_episode season_list episode_list resource_term edition release_group "
-    "video_term audio_term "
-    "artists artist album album_artist disc_number track_number total_tracks total_discs audio_format audio_specs"
-).split()
-_MODEL_FIELDS: dict[type, list[str]] = {
-    MediaInfo: _MEDIA_FIELDS,
-    MusicInfo: _MUSIC_FIELDS,
-    MusicAlbumInfo: _MUSIC_FIELDS,
-    MusicArtistInfo: _MUSIC_FIELDS,
-    MetaBase: _META_FIELDS,
-    MetaVideo: _META_FIELDS,
-    MetaAnime: _META_FIELDS,
-    MetaMusic: _META_FIELDS,
-    TorrentInfo: (
-        "site site_name title description media_source media_id size seeders peers grabs pubdate date_elapsed freedate "
-        "uploadvolumefactor downloadvolumefactor hit_and_run labels category volume_factor"
-    ).split(),
-    TransferInfo: (
-        "success fileitem target_diritem target_item transfer_type file_count total_size "
-        "message overwrite_skipped failure_stage recovery_action cleanup_status cleanup_error"
-    ).split(),
-    FileItem: "type name basename extension size modify_time children".split(),
-    TmdbEpisode: (
-        "air_date episode_number episode_type id name overview runtime season_number still_path vote_average crew guest_stars"
-    ).split(),
-    TmdbEpisodeCrew: "adult gender id known_for_department name original_name popularity profile_path department job".split(),
-    TmdbEpisodeGuestStar: "adult gender id name original_name profile_path character order".split(),
+_MEDIA_ID_FIELDS = {
+    MediaSource.TMDB: "tmdb_id", MediaSource.IMDb: "imdb_id", MediaSource.Douban: "douban_id",
+    MediaSource.Bangumi: "bangumi_id", MediaSource.AniList: "anilist_id", MediaSource.TVDB: "tvdb_id",
 }
+# 只展开通知会使用的模型。字段随模型声明更新，不枚举实例动态挂载的属性。
+_EXCLUDED_FIELDS: dict[type, set[str]] = {
+    TorrentInfo: {"site_cookie", "enclosure", "search_resource_id"},
+    FileItem: {"pickcode", "url", "thumbnail"},
+}
+# 来源原文只使用普通字段投影后的剩余预算，顺序固定以便复现裁剪结果。
+_SOURCE_FIELDS: dict[type, tuple[str, ...]] = {
+    MediaInfo: ("tmdb_info", "douban_info", "bangumi_info", "anilist_info"),
+    MusicInfo: ("raw_data",),
+    MusicAlbumInfo: ("raw_data",),
+    MusicArtistInfo: ("raw_data",),
+}
+# 限制自动补全路径的单段长度，避免超长公共前缀在大量子路径中重复展开。
+_MAX_SOURCE_KEY_LENGTH = 256
+_OMIT = object()
 
 
-def is_public_name(name: str) -> bool:
+def _public_source_key(key: str) -> bool:
     """
-    判断展示字段是否可公开，不将凭据字典的键作为模板变量。
+    仅对来源原文过滤私有键和凭据，调用方自定义的展示变量沿用原规则。
 
-    :param name: 字段名称
-    :return: 允许读取时为 True
+    :param key: 来源 JSON 的字段名
+    :return: 是否允许继续读取该字段
     """
-    lowered = name.lower()
-    return not name.startswith("_") and lowered not in _HIDDEN_NAMES and not any(
-        part in lowered for part in _SENSITIVE_PARTS
+    if not key or len(key) > _MAX_SOURCE_KEY_LENGTH or key.startswith("_"):
+        return False
+    if is_secret_setting_key(key) or _has_url_credentials(key):
+        return False
+    lowered = key.lower()
+    return not any(part in lowered for part in ("secret", "credential", "cookie")) and lowered not in {
+        "auth", "authkey", "access_key", "signature", "enclosure", "pickcode", "search_resource_id",
+    }
+
+
+def _has_url_credentials(text: str) -> bool:
+    """
+    来源中的带凭据地址不进入展示快照，普通媒体链接保留原文。
+
+    :param text: 已通过长度检查的来源字符串
+    :return: 是否含有凭据查询参数或地址口令
+    """
+    return bool(
+        ("?" in text or "&" in text) and URL_QUERY_CREDENTIAL_PATTERN.search(text)
+        or "://" in text and "@" in text and URL_USERINFO_CREDENTIAL_PATTERN.search(text)
     )
+
+
+def _display_fields(model: type) -> tuple[str, ...]:
+    """
+    按模型缓存声明字段和业务计算属性，跳过框架属性、方法和该类型的排除项。
+
+    :param model: 已确认支持的业务模型类型
+    :return: 保持声明顺序且不重复的展示字段名
+    """
+    if is_dataclass(model):
+        names = dict.fromkeys(field.name for field in fields(model))
+    elif issubclass(model, BaseModel):
+        names = dict.fromkeys(model.model_fields)
+    else:
+        raise TypeError("通知展示模型必须声明数据字段")
+    if model is MetaMusic:
+        # 音乐解析器继承基础数据类，额外的实例字段由音乐元数据契约声明。
+        names.update(dict.fromkeys(MusicMeta.model_fields))
+    for base in model.__mro__:
+        if base in (BaseModel, object):
+            break
+        for name, member in vars(base).items():
+            if isinstance(member, property):
+                names[name] = None
+    excluded = _EXCLUDED_FIELDS.get(model, set()).union(_SOURCE_FIELDS.get(model, ()))
+    return tuple(name for name in names if not name.startswith("_") and name not in excluded)
+
+
+_DISPLAY_FIELDS = {model: _display_fields(model) for model in (
+    *_EXCLUDED_FIELDS, *_SOURCE_FIELDS, MusicRelease, MetaBase, MetaVideo, MetaAnime, MetaMusic, TransferInfo,
+    TmdbEpisode, TmdbEpisodeCrew, TmdbEpisodeGuestStar, ClassificationResult, ClassificationSelection,
+)}
+
+
+def media_display_ids(media: MediaInfo) -> dict[str, Any]:
+    """
+    保留已有辅助标识，只有主来源明确时才从原生 ID 补齐该来源的展示字段。
+
+    :param media: 正式通知或历史摘要恢复的媒体信息
+    :return: 以业务对象属性名为键的展示标识，不改写原媒体对象
+    """
+    ids = {name: getattr(media, name) for name in _MEDIA_ID_FIELDS.values()}
+    field = _MEDIA_ID_FIELDS.get(media.media_source) if media.media_source else None
+    if not field or ids[field] is not None or not media.media_id:
+        return ids
+    if field in {"imdb_id", "douban_id"}:
+        ids[field] = media.media_id
+    elif len(media.media_id) <= 20 and media.media_id.isdecimal():
+        ids[field] = int(media.media_id)
+    return ids
 
 
 class _ContextProjection:
     """
     持有单次上下文复制的预算和祖先引用，不跨渲染共享状态。
 
+    :ivar sources: 待展开的来源字段、目标副本及所在模型的上下文深度
+    :ivar sources_complete: 来源字段是否全部适配当前节点和文本预算
     :ivar items: 剩余节点数
     :ivar text: 剩余文本字符数
     :ivar active: 当前递归路径中的原对象标识
@@ -101,11 +144,13 @@ class _ContextProjection:
         """
         初始化独立投影预算。
         """
+        self.sources: list[tuple[dict[str, Any], dict[str, Any], int]] = []
+        self.sources_complete = True
         self.items = MAX_CONTEXT_ITEMS
         self.text = MAX_TEXT_LENGTH
         self.active: set[int] = set()
 
-    def project(self, value: Any, depth: int = 0, root: bool = False) -> Any:
+    def project(self, value: Any, depth: int = 0) -> Any:
         """
         复制已批准的数据类型，并在展开之前检查节点和祖先引用。
         """
@@ -127,11 +172,11 @@ class _ContextProjection:
             raise ValueError("模板上下文包含循环引用")
         self.active.add(id(value))
         try:
-            return self._container(value, depth, root)
+            return self._container(value, depth)
         finally:
             self.active.remove(id(value))
 
-    def _container(self, value: Any, depth: int, root: bool) -> Any:
+    def _container(self, value: Any, depth: int) -> Any:
         """
         仅展开枚举、JSON 容器与已批准业务对象。
         """
@@ -143,27 +188,123 @@ class _ContextProjection:
             if len(value) > MAX_CONTEXT_ITEMS:
                 raise ValueError("模板上下文容器超过限制")
             if type(value) is dict:
-                return self._mapping(value, depth, root)
+                return self._mapping(value, depth)
             return [self.project(item, depth + 1) for item in value]
-        fields = _MODEL_FIELDS.get(type(value))
-        if fields is None:
+        names = _DISPLAY_FIELDS.get(type(value))
+        if names is None:
             raise ValueError("模板上下文对象类型不受支持")
         self._check_properties(value)
-        return {name: self.project(getattr(value, name), depth + 1) for name in fields if hasattr(value, name)}
+        result = {name: self.project(getattr(value, name, None), depth + 1) for name in names}
+        if source_fields := _SOURCE_FIELDS.get(type(value)):
+            sources = {key: raw for key in source_fields if type(raw := getattr(value, key, None)) is dict and raw}
+            if sources:
+                self.sources.append((sources, result, depth))
+        if type(value) is MediaInfo:
+            for name, identifier in media_display_ids(value).items():
+                if result[name] is None and identifier is not None:
+                    result[name] = self.project(identifier, depth + 1)
+        return result
 
-    def _mapping(self, value: dict[Any, Any], depth: int, root: bool) -> dict[Any, Any]:
+    def add_sources(self) -> None:
         """
-        隐藏私有与凭据键，只在根节点保留历史业务对象入口。
+        普通字段全部就绪后再填入来源数据，避免大响应挤占业务字段的预算。
+        """
+        for source, target, depth in self.sources:
+            self._source_mapping(source, target, depth)
+        self.sources.clear()
+
+    def _source_mapping(self, source: dict[str, Any], target: dict[str, Any], depth: int) -> None:
+        """
+        优先保留同层字段，再展开子容器。跳过的键也扣减遍历预算，防止大量无效节点放大工作量。
+
+        :param source: 来源数据或模型上的来源字段集合
+        :param target: 当前字典的独立副本
+        :param depth: 字典在整个上下文中的深度
+        """
+        if depth >= MAX_CONTEXT_DEPTH:
+            return
+        children: list[tuple[str, Any]] = []
+        for key, value in source.items():
+            if self.items < 2:
+                self.sources_complete = False
+                break
+            self.items -= 2
+            if type(key) is not str or not _public_source_key(key):
+                continue
+            if len(key) + (len(value) if type(value) is str else 0) > self.text:
+                self.sources_complete = False
+                continue
+            self.text -= len(key)
+            if type(value) in (dict, list, tuple):
+                children.append((key, value))
+            elif (child := self._source_value(value, depth + 1)) is not _OMIT:
+                target[key] = child
+        for key, value in children:
+            if (child := self._source_value(value, depth + 1)) is not _OMIT:
+                target[key] = child
+
+    def _source_value(self, value: Any, depth: int) -> Any:
+        """
+        只接收可展示的 JSON 数据。循环只跳过当前回边，其他分支可复用相同数据。
+
+        :param value: 已扣减节点预算的来源值
+        :param depth: 节点在整个上下文中的深度
+        :return: 独立容器、标量或跳过此节点的内部标记
+        """
+        if value is None or type(value) is bool:
+            return value
+        if type(value) is str:
+            if len(value) > self.text:
+                self.sources_complete = False
+                return _OMIT
+            self.text -= len(value)
+            return _OMIT if _has_url_credentials(value) else value
+        if type(value) is int:
+            return value if value.bit_length() <= MAX_INTEGER_BITS else _OMIT
+        if type(value) is float:
+            return value if isfinite(value) else _OMIT
+        if type(value) not in (dict, list, tuple) or id(value) in self.active:
+            return _OMIT
+        self.active.add(id(value))
+        try:
+            if type(value) is dict:
+                result: dict[str, Any] = {}
+                self._source_mapping(value, result, depth)
+                return result
+            return self._source_list(value, depth)
+        finally:
+            self.active.remove(id(value))
+
+    def _source_list(self, source: Union[list[Any], tuple[Any, ...]], depth: int) -> list[Any]:
+        """
+        按顺序展开每项的内容，避免长数组耗尽节点后只留下大量空对象。
+
+        :param source: 来源数组或元组
+        :param depth: 数组在整个上下文中的深度
+        :return: 预算内可展示的数组项
+        """
+        if depth >= MAX_CONTEXT_DEPTH:
+            return []
+        result = []
+        for value in source:
+            if not self.items:
+                self.sources_complete = False
+                break
+            self.items -= 1
+            if (child := self._source_value(value, depth + 1)) is not _OMIT:
+                result.append(child)
+        return result
+
+    def _mapping(self, value: dict[Any, Any], depth: int) -> dict[Any, Any]:
+        """
+        普通字典由调用方提供展示内容，嵌套私有键不可读，内部业务对象仍按实际类型投影。
         """
         result = {}
         for key, item in value.items():
-            if type(key) is str:
-                if len(key) > MAX_TEXT_LENGTH:
-                    raise ValueError("模板上下文键名超过限制")
-                if not (is_public_name(key) or (root and key in _RAW_NAMES)):
-                    continue
-            elif type(key) is not int:
+            if type(key) not in (str, int):
                 raise ValueError("模板字典键类型不受支持")
+            if depth and type(key) is str and key.startswith("_"):
+                continue
             self.project(key, depth + 1)
             result[key] = self.project(item, depth + 1)
         return result
@@ -187,10 +328,10 @@ class _ContextProjection:
 
 def project_context(context: dict[str, Any]) -> dict[str, Any]:
     """
-    复制 JSON 值和已批准业务字段，保留历史对象入口的属性与列表访问。
+    复制 JSON 值，按模型类型排除敏感字段，不向模板传递原对象或可调用方法。
 
-    不调用序列化方法，不枚举任意属性，不向模板传递原对象。未知对象拒绝进入上下文；
-    字典私有键及凭据键被移除。返回容器由模板沙箱禁止修改，与调用方容器没有共享引用。
+    顶层变量不按名称过滤，普通嵌套字典仅移除私有键。媒体来源原文过滤凭据并按剩余预算裁剪。
+    返回容器与调用方容器没有共享引用。
 
     :param context: 本次通知的业务上下文
     :return: 只含独立字典、列表和标量的展示快照
@@ -198,4 +339,63 @@ def project_context(context: dict[str, Any]) -> dict[str, Any]:
     """
     if type(context) is not dict:
         raise ValueError("模板上下文必须是对象")
-    return cast(dict[str, Any], _ContextProjection().project(context, root=True))
+    projection = _ContextProjection()
+    values = cast(dict[str, Any], projection.project(context))
+    projection.add_sources()
+    return values
+
+
+class TemplateSnapshot:
+    """
+    预览和试发共用的展示快照。来源数据在目录中被裁剪时，按实际引用的变量重新计算预算。
+
+    :ivar values: 通过类型和规模检查的独立展示数据
+    :ivar complete: 目录是否保留了预算允许的全部来源字段
+    """
+
+    def __init__(self, context: dict[str, Any], overrides: dict[str, Any]) -> None:
+        """
+        投影本次预览的变量目录。
+
+        :param context: 已合并手填值的本次通知上下文
+        :param overrides: 手填值，详情链接同时覆盖对象属性
+        """
+        self._context = context
+        self._overrides = overrides
+        projection = _ContextProjection()
+        self.values: dict[str, Any] = projection.project(context)
+        projection.add_sources()
+        self.complete = projection.sources_complete
+        self._apply_links(self.values)
+
+    def _apply_links(self, values: dict[str, Any]) -> None:
+        """
+        只在投影副本同步手填链接，清空时移除原链接。
+
+        :param values: 预览目录或单个模板字段的展示快照
+        """
+        for name, root, field in (
+            ("detail_link", "__mediainfo__", "detail_link"),
+            ("torrent_page_url", "__torrentinfo__", "page_url"),
+        ):
+            if name not in self._overrides or root in self._overrides:
+                continue
+            if root in self._context and root not in values:
+                continue
+            obj = values.setdefault(root, {})
+            link = self._overrides[name]
+            if isinstance(link, str) and link:
+                obj[field] = link
+            else:
+                obj.pop(field, None)
+
+    def for_render(self, required: set[str]) -> dict[str, Any]:
+        """
+        用与正式通知相同的预算投影单个字段需要的数据。
+
+        :param required: 当前模板实际引用的根变量名
+        :return: 当前字段可读取的展示数据
+        """
+        values = project_context({name: value for name, value in self._context.items() if name in required})
+        self._apply_links(values)
+        return values

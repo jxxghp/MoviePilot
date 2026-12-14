@@ -191,14 +191,46 @@ Tracked/outbox fallback is available only for a single rich chunk whose plain
 text fits that limit.
 Preview responses include `variable_values`, a safe JSON snapshot after merging
 `context.overrides`, preserving Jinja root names, nested objects, arrays, and nulls.
-Missing keys indicate unavailable values. Template errors also include this
+The catalog may omit provider fields that fit the rendering budget of an
+individual template field. Template errors also include this
 snapshot when context construction succeeded, with `message: null`; unvalidated
 draft text is never returned as rendered content. Preview/test nullable response
 fields remain JSON null. The description endpoint omits the snapshot; hovering
 does not require a backend request.
-The `variables` catalog contains path strings without examples, descriptions, or
-type labels. Read current values from `variable_values`, displaying missing values
-as `null`, rather than maintaining a separate field description table.
+The description endpoint returns `variables: []`. Preview and test responses
+build that catalog from actual safe context paths, without examples, descriptions
+or type labels. Missing and null-valued paths are omitted; zero, false, empty
+strings and empty arrays remain available. Read current values from
+`variable_values` rather than maintaining a separate field description table.
+Live notifications, previews and tests accept custom top-level display names.
+Supply only values intended for recipients. Nested dictionaries omit private keys
+but do not filter credential names. Pass business objects directly so their type
+exclusions apply, including inside lists. When available, media objects expose
+`tmdb_info`, `douban_info`, `bangumi_info` and `anilist_info`. Music tracks, albums
+and artists expose `raw_data`. History and caches may lack these fields. Check
+for a value before using it. Provider data uses the remaining budget after regular
+fields, with scalar fields considered before child containers in each object.
+Deep or cyclic branches, oversized strings, unsupported values, private keys,
+keys longer than 256 characters, recognized credentials and URLs containing credentials are
+omitted. Arrays can be partial, so their length may differ from the source total.
+Transfer objects expose file paths, URIs and file lists. File items omit `pickcode`,
+`url` and `thumbnail`, including in child entries.
+Preview and test overrides accept bounded scalars or scalar lists. Keys such as
+`userid` and `channel` affect only rendered text. Use `detail_link`
+or `__mediainfo__.detail_link` for the primary media page when available.
+`media_source` and `media_id` identify that source. Use available `tmdbid`,
+`doubanid`, `imdbid`, `bangumiid` or `anilistid` to build other links. Preview
+never imports the original recipient's identity or fetches missing metadata.
+`effect` describes the actual resource. Notifications, previews and tests omit
+the subscription object and its effect filter.
+Download notifications expose `torrent_page_url` and `__torrentinfo__.page_url`
+as supplied by the site. Guard links with `{% if torrent_page_url %}`.
+Download history does not store the torrent page. Supply `torrent_page_url`
+when previewing or testing a template that needs it.
+Media and torrent detail links preserve query parameters and fragments. Keep
+credentials out of these addresses. Preview link overrides update both the
+root variable and its corresponding object attribute. Torrent objects omit
+`site_cookie`, `enclosure` and `search_resource_id`.
 
 The gateway connects directly to the local backend listener using `HOST` and
 `PORT`, bypassing environment proxies. `APP_DOMAIN` is for public URLs such as

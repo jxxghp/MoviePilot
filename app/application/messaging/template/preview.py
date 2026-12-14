@@ -9,7 +9,7 @@ from typing import Any, Optional, Union
 from app.application.configuration import get_chain_runtime_config_snapshot
 from app.application.history import HistoryQueryService
 from app.application.messaging.message import TemplateContextBuilder
-from app.application.messaging.template.context import project_context
+from app.application.messaging.template.context import TemplateSnapshot
 from app.application.messaging.template.contract import TemplateChannelFormatPort
 from app.application.messaging.template.defaults import DEFAULT_TEMPLATES
 from app.application.messaging.template.render import TemplateRenderError, render_content
@@ -19,6 +19,7 @@ from app.domain.html import TelegramRichHtmlError
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.meta.metavideo import MetaVideo
 from app.foundation.size import format_compact_size
+from app.schemas.file import FileItem
 from app.schemas.history import DownloadHistory, TransferHistory
 from app.schemas.message import Message
 from app.schemas.notification import (
@@ -50,18 +51,11 @@ _MESSAGE_TYPES = {
     ContentType.DownloadAdded: MessageType.Download,
     ContentType.OrganizeSuccess: MessageType.Organize,
 }
-# 只开放展示字段；身份、路径、Cookie、配置和投递绑定均不进入模板变量。
-_PUBLIC_FIELDS = frozenset({
-    "title", "name", "title_year", "year", "type", "season", "season_fmt", "season_episode",
-    "download_episodes", "site_name", "torrent_title", "description", "overview", "vote_average",
-    "category", "file_count", "total_size", "size", "err_msg", "msgstr", "resource_term",
-    "artist", "artists", "album", "album_artist", "track_number", "disc_number", "total_tracks",
-    "audio_specs", "audio_format", "audio_quality", "audio_lossless", "bit_depth", "sample_rate", "bitrate",
-    "actors", "pubdate", "freedate", "seeders", "volume_factor", "hit_and_run", "labels", "poster", "backdrop",
+# 仅复制语义相同的历史字段，订阅的特效等筛选条件不能覆盖正式构建器的解析结果。
+_RECORD_FIELDS = frozenset({
+    "title", "name", "year", "type", "season", "description", "category", "poster", "backdrop", "total_tracks",
+    "audio_format", "audio_lossless", "bit_depth", "sample_rate", "bitrate",
 })
-
-
-_OBJECT_ROOTS = frozenset({"__meta__", "__mediainfo__", "__torrentinfo__", "__transferinfo__"})
 
 
 def _object_variables(value: dict[str, Any], path: str) -> list[str]:
@@ -77,26 +71,30 @@ def _object_variables(value: dict[str, Any], path: str) -> list[str]:
         child = f"{path}.{name}"
         if isinstance(item, dict):
             result.extend(_object_variables(item, child))
-        elif item is not None and _safe_value(item):
+        elif item is not None:
             result.append(child)
     return result
 
 
-def _variables(context: dict[str, Any] | None = None) -> list[str]:
+# 只把当前已投影上下文中的路径用于编辑器自动补全；空上下文目录即为空。
+def _variables(context: Optional[dict[str, Any]] = None) -> list[str]:
     """
-    返回公开变量路径目录；嵌套路径仅来自当前受控上下文，实际值由快照提供。
+    返回当前实际投影的数据和对象字段路径，不维护静态模板变量名单。
+
+    :param context: 当前独立投影后的展示上下文
+    :return: 有界标量根路径及已安全化的嵌套属性路径
     """
-    values = context or {}
-    result = sorted(_PUBLIC_FIELDS)
-    for root in sorted(_OBJECT_ROOTS):
-        if isinstance(values.get(root), dict):
-            result.extend(_object_variables(values[root], root))
-    return result
+    if not context:
+        return []
+    return sorted(name for name, value in context.items() if value is not None and not isinstance(value, dict)) + sorted(
+        path for root, value in context.items() if isinstance(value, dict)
+        for path in _object_variables(value, root)
+    )
 
 
 def _safe_value(value: object) -> bool:
     """
-    只允许有界公开标量和标量列表，不接受任意对象或嵌套映射。
+    限制预览覆盖值和历史摘要的标量与列表规模，不接受任意对象或嵌套映射。
     """
     if value is None or isinstance(value, (bool, int, float)):
         return True
@@ -207,23 +205,48 @@ def _record_option(record: Union[Subscribe, DownloadHistory, TransferHistory]) -
     return TemplateContextOption(id=str(record.id), label=label, media_type=record.type)
 
 
+def _history_file_item(data: object, path: Optional[str], storage: Optional[str]) -> Optional[FileItem]:
+    """
+    从整理记录还原文件项，让历史和实时文件共用同一套字段排除规则。
+
+    :param data: 历史文件项快照
+    :param path: 旧记录单独保存的路径
+    :param storage: 历史存储实例标识
+    :return: 已保存的文件项，未记录时返回 None
+    """
+    if not isinstance(data, dict) and not path:
+        return None
+    item = dict(data) if isinstance(data, dict) else {}
+    item.setdefault("path", path)
+    if storage:
+        item.setdefault("storage", storage)
+    return FileItem.model_validate(item)
+
+
 def _transfer_context(record: TransferHistory) -> dict[str, Any]:
     """
     从整理清单和源文件项恢复有记录的统计值及公开对象字段。
 
     :param record: 成功整理历史
-    :return: 扁平统计值及不含路径的整理快照
+    :return: 扁平统计值、源文件清单及已保存的文件项
     """
     item = record.src_fileitem if isinstance(record.src_fileitem, dict) else {}
-    fileitem = {key: item[key] for key in ("type", "name", "size") if item.get(key) is not None}
-    facts: dict[str, Any] = {"success": record.status, "message": record.errmsg, "transfer_type": record.mode}
-    if fileitem:
-        facts["fileitem"] = fileitem
+    facts: dict[str, Any] = {
+        "success": record.status, "message": record.errmsg, "transfer_type": record.mode,
+        "fileitem": _history_file_item(record.src_fileitem, record.src, record.src_storage),
+        "target_item": _history_file_item(record.dest_fileitem, record.dest, record.dest_storage),
+    }
+    if isinstance(record.files, list) and all(isinstance(path, str) for path in record.files):
+        facts["file_list"] = record.files
     if isinstance(record.files, list) and record.files:
         facts["file_count"] = len(record.files)
     elif item.get("type") == "file" or (item.get("type") is None and item.get("size") is not None):
         facts["file_count"] = 1
     context: dict[str, Any] = {}
+    if record.mode:
+        context["transfer_type"] = record.mode
+    if "extension" in item and isinstance(item["extension"], str):
+        context["fileExt"] = item["extension"]
     if "file_count" in facts:
         context["file_count"] = facts["file_count"]
     size = item.get("size")
@@ -234,9 +257,23 @@ def _transfer_context(record: TransferHistory) -> dict[str, Any]:
     return context
 
 
+def _add_download_context(context: dict[str, Any], record: DownloadHistory) -> None:
+    """
+    从下载摘要恢复站点、种子标题和描述，未记录的种子字段保持缺失。
+
+    :param context: 待合并覆盖值和安全投影的通知上下文
+    :param record: 已加载的下载历史
+    """
+    torrent = {"title": record.torrent_name, "site_name": record.torrent_site}
+    if record.torrent_description is not None:
+        description = TemplateContextBuilder.torrent_description(record.torrent_description)
+        torrent["description"] = context["description"] = description
+    context["__torrentinfo__"] = {key: value for key, value in torrent.items() if value is not None}
+
+
 def _record_context(record: Subscribe | DownloadHistory | TransferHistory) -> dict[str, Any]:
     """
-    将记录摘要交给正式构建器派生字段，再返回同形的安全对象展示快照。
+    将记录摘要交给正式构建器派生字段，合并覆盖值后由调用方统一投影。
 
     :param record: 查询服务返回的公开 DTO；不遍历 ORM、身份或任意模型属性
     :return: 公开扁平变量与可用对象入口，缺失历史字段不从外部补查
@@ -257,7 +294,7 @@ def _record_context(record: Subscribe | DownloadHistory | TransferHistory) -> di
         data["category"] = record.media_category
     music = _record_music(record)
     media = music[0] if music else _record_media(data, title, season)
-    context = {key: value for key, value in data.items() if key in _PUBLIC_FIELDS and _safe_value(value)}
+    context = {key: value for key, value in data.items() if key in _RECORD_FIELDS and _safe_value(value)}
     aliases = {
         "site_name": "torrent_site", "torrent_title": "torrent_name",
         "overview": "description", "vote_average": "vote", "download_episodes": "episodes", "err_msg": "errmsg",
@@ -288,12 +325,8 @@ def _record_context(record: Subscribe | DownloadHistory | TransferHistory) -> di
     if isinstance(record, TransferHistory):
         built.update(_transfer_context(record))
     elif isinstance(record, DownloadHistory):
-        torrent = {"title": record.torrent_name, "site_name": record.torrent_site}
-        if record.torrent_description is not None:
-            description = TemplateContextBuilder.torrent_description(record.torrent_description)
-            torrent["description"] = built["description"] = description
-        built["__torrentinfo__"] = {key: value for key, value in torrent.items() if value is not None}
-    return project_context({key: value for key, value in built.items() if key in _PUBLIC_FIELDS or key in _OBJECT_ROOTS})
+        _add_download_context(built, record)
+    return built
 
 
 class NotificationTemplatePreviewService:
@@ -335,7 +368,7 @@ class NotificationTemplatePreviewService:
                 key: value for key, value in DEFAULT_TEMPLATES[scene.value].items()
                 if key in {"title", "text", "rich_message"}
             }),
-            source_label=_SOURCE_LABELS[scene], variables=_variables(),
+            source_label=_SOURCE_LABELS[scene], variables=[],
         )
 
     async def describe_with_default(self, scene: ContentType) -> TemplateContextDescription:
@@ -408,11 +441,11 @@ class NotificationTemplatePreviewService:
 
     async def _context(
         self, scene: ContentType, selection: TemplateContextSelection,
-    ) -> tuple[dict[str, Any], Subscribe | DownloadHistory | TransferHistory | None]:
+    ) -> tuple[TemplateSnapshot, Subscribe | DownloadHistory | TransferHistory | None]:
         """
         校验覆盖值后，从当前场景的固定来源按主键加载记录；不复制投递身份。
 
-        合并覆盖值后复用正式安全投影，渲染和悬浮快照共享同一份独立 JSON 上下文。
+        合并覆盖值后复用正式展示投影，来源字段按剩余预算逐项裁剪。
 
         :param scene: 当前通知场景
         :param selection: 真实记录引用和允许的公开覆盖值
@@ -420,9 +453,8 @@ class NotificationTemplatePreviewService:
         :raises ValueError: 记录或覆盖值无效，或合并上下文超过安全限制
         """
         overrides = selection.overrides
-        if (len(overrides) > len(_PUBLIC_FIELDS) or set(overrides) - _PUBLIC_FIELDS
-                or any(not _safe_value(value) for value in overrides.values())):
-            raise ValueError("上下文覆盖值包含未开放变量或超过允许规模")
+        if len(overrides) > 1000 or any(not _safe_value(value) for value in overrides.values()):
+            raise ValueError("上下文覆盖值类型不受支持或超过允许规模")
         context: dict[str, Any] = {}
         record: Subscribe | DownloadHistory | TransferHistory | None = None
         if selection.record_id is not None:
@@ -448,7 +480,7 @@ class NotificationTemplatePreviewService:
         if not context and not overrides:
             raise ValueError("请选择真实记录或输入公开上下文覆盖值")
         context.update(overrides)
-        return project_context(context), record
+        return TemplateSnapshot(context, overrides), record
 
     @staticmethod
     def _system_message(
@@ -481,10 +513,11 @@ class NotificationTemplatePreviewService:
         HTML 富文本及其拒绝后的纯文本回退均不消费普通系统图片。
         最终预览格式为普通图文时，仍展示该分支使用的系统单图。
         """
-        context, record = await self._context(request.template_type, request.context)
+        snapshot, record = await self._context(request.template_type, request.context)
+        context = snapshot.values
         base = self._system_message(request.template_type, record)
         try:
-            rendered = render_content(base, request.template, context, validate_draft=True)
+            rendered = render_content(base, request.template, snapshot, validate_draft=True)
             source, rich_message_format, fallback_text = self._formatter.rich_payload(rendered)
             # 无论当前编辑视图如何，完整草稿的富文本编码都必须可用。
             chunks = self._formatter.encode(source, rich_message_format) if source else []

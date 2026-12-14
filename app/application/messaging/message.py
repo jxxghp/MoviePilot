@@ -36,6 +36,7 @@ from typing import (
 from jinja2 import Template
 
 from app.application.configuration import get_chain_runtime_config_snapshot, get_configured_system_config
+from app.application.messaging.template.context import media_display_ids
 from app.application.messaging.template.render import TemplateRenderError, render_content
 from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
 from app.domain.meta.metabase import MetaBase
@@ -356,6 +357,8 @@ class TemplateContextBuilder:
         context: Dict[str, Any] = {}
         self._add_episode_details(context, meta, episodes_info)
         self._add_media_info(context, mediainfo, aggregate_music_album)
+        if aggregate_music_album and mediainfo:
+            self._add_notification_media(context, mediainfo)
         self._add_transfer_info(context, transferinfo)
         self._add_torrent_info(context, torrentinfo)
         self._add_file_info(context, file_extension)
@@ -367,6 +370,22 @@ class TemplateContextBuilder:
             self._add_raw_objects(context, meta, mediainfo, torrentinfo, transferinfo, episodes_info)
 
         return {k: v for k, v in context.items() if v is not None}
+
+    @staticmethod
+    def _add_notification_media(context: dict[str, Any], media: Union[MediaInfo, MusicInfo]) -> None:
+        """
+        通知与记录预览共享详情页和主来源展示标识，不改变重命名模板的取值。
+
+        :param context: 本次通知上下文，就地补充缺失的展示字段
+        :param media: 已识别或由历史摘要恢复的媒体信息
+        """
+        if link := media.detail_link:
+            context["detail_link"] = link
+        if isinstance(media, MediaInfo):
+            for name, identifier in media_display_ids(media).items():
+                key = name.replace("_", "")
+                if key in context and context[key] is None:
+                    context[key] = identifier
 
     @staticmethod
     def _simplify_music_context(context: Dict[str, Any]) -> None:
@@ -693,6 +712,8 @@ class TemplateContextBuilder:
         torrent_info = {
             # 种子标题
             "torrent_title": torrentinfo.title,
+            # 站点种子详情页
+            "torrent_page_url": torrentinfo.page_url,
             # 发布时间
             "pubdate": torrentinfo.pubdate,
             # 免费剩余时间

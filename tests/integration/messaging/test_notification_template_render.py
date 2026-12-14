@@ -7,6 +7,7 @@
 """
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import sqlalchemy as sa
@@ -169,6 +170,35 @@ def test_template_helper_supports_string_cache_keys_and_rejects_invalid_literal(
     assert helper.parse_template_content("{'title':", "literal") is None
 
 
+def test_subscription_notifications_only_show_actual_effect(notification_templates, monkeypatch) -> None:
+    """
+    新增和完成订阅只展示解析出的资源特效，不附带订阅筛选条件。
+    """
+    from app.application.subscription.contract import SubscriptionSnapshot
+    from app.chain.subscribe.notify import SubscribeNotificationOwner
+    from app.domain.meta.metavideo import MetaVideo
+    from app.schemas.types import MediaType
+
+    template = {"title": "{{ title }}", "text": "{{ effect }}{% if __subscribe__ is defined %}含订阅对象{% endif %}"}
+    notification_templates.set(SystemConfigKey.NotificationTemplates, {
+        "subscribeAdded": template, "subscribeComplete": template,
+    })
+    owner = SubscribeNotificationOwner()
+    owner.runtime_config = SimpleNamespace(movie_subscribe_url="/movie")
+    monkeypatch.setattr(owner, "_SubscribeChain__subscribe_added_link", lambda _type: "/movie")
+    media = MediaInfo(title="示例", type=MediaType.MOVIE)
+    meta = MetaVideo("Movie.2026")
+    meta.resource_effect = "DV"
+    context = SimpleNamespace(message=True, mediainfo=media, metainfo=meta, options={"effect": "HDR"},
+                              username=None, channel=None, source=None, userid=None)
+    added = owner._SubscribeChain__build_subscribe_notification(context)
+    assert added["text"] == "DV"
+    completed = owner._SubscribeChain__build_completion_notification(
+        subscribe=SubscriptionSnapshot(id=1, name="示例", effect="HDR10"), mediainfo=media, meta=meta,
+    )
+    assert completed.text == "DV"
+
+
 def test_message_renders_from_db_config(notification_templates: SystemConfigOper) -> None:
     """
     结构化配置应生成消息副本，原消息文字不被逐字段修改。
@@ -200,6 +230,28 @@ def test_rendered_scene_preserves_plugin_context(notification_templates, monkeyp
     assert context["__mediainfo__"] is media
     assert context["actors"] == "演员"
     assert result.title.startswith("定制" if custom.get("title", "").startswith("定制") else "示例")
+
+
+def test_notification_renders_caller_variables_and_projects_nested_objects(notification_templates, monkeypatch) -> None:
+    """
+    调用方补充的标量、字典和对象可直接用于通知，模板只读对象展示字段，插件仍拿到原对象。
+    """
+    helper = TemplateHelper()
+    monkeypatch.setattr(helper, "cache", {})
+    notification_templates.set(SystemConfigKey.NotificationTemplates, {"downloadAdded": {
+        "title": "{{ _label }} {{ progress.done }}/{{ progress.total }} {{ path }}",
+        "text": "{{ related.title }} {{ related.homepage }} {{ related.tmdb_info.credits.cast[0].name }}",
+    }})
+    related = MediaInfo(title="关联影片", homepage="https://example.org/private")
+    related.tmdb_info = {"credits": {"cast": [{"name": "主演", "token": "不可见"}]}, "large": "x" * 140000}
+    result = MessageTemplateHelper.render(
+        Message(ctype=ContentType.DownloadAdded), _label="下载进度", path="展示路径", progress={"done": 0, "total": 3},
+        related=related,
+    )
+    assert result.title == "下载进度 0/3 展示路径"
+    assert result.text == "关联影片 https://example.org/private 主演"
+    assert related.tmdb_info["credits"]["cast"][0]["token"] == "不可见"
+    assert helper.get_cache_context(result.to_dict())["related"] is related
 
 
 def test_business_context_failure_preserves_delivery_and_freezes_notice(monkeypatch) -> None:

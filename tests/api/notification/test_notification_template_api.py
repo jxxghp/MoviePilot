@@ -160,6 +160,88 @@ def test_record_preview_retains_saved_media_identity(client, preview_service, me
     preview_service[2].get_download.assert_awaited_once()
 
 
+@pytest.mark.parametrize(("source", "identifier", "field", "url"), [
+    ("douban", "1292052", "douban", "https://movie.douban.com/subject/1292052"),
+    ("imdb", "tt0111161", "imdb", "https://www.imdb.com/title/tt0111161"),
+    ("themoviedb", "278", "tmdb", "https://www.themoviedb.org/movie/278"),
+    ("bangumi", "123", "bangumi", "https://bgm.tv/subject/123"),
+    ("anilist", "123", "anilist", "https://anilist.co/anime/123"),
+])
+def test_primary_media_links_match_preview_and_delivery(client, preview_service, source, identifier, field, url):
+    """
+    下载摘要只保存主来源身份时，预览与试发仍可用详情页、专用 ID 和对象属性。
+    """
+    preview_service[2].get_download.return_value = DownloadHistory(
+        id=13, title="示例", type="电影", media_source=source, media_id=identifier, username="保密身份",
+    )
+    request = _draft(format="rich", context={"record_id": "13"}, template={
+        "title": "{{ media_source }}/{{ media_id }}",
+        "text": "{{ " + field + "id }} / {{ __mediainfo__." + field + "_id }}",
+        "rich_message": '<a href="{{ detail_link }}">{{ __mediainfo__.detail_link }}</a>',
+    })
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["valid"] and data["message"]["title"] == f"{source}/{identifier}"
+    assert data["message"]["text"] == f"{identifier} / {identifier}"
+    assert data["message"]["html"] == f'<a href="{url}">{url}</a>'
+    assert {"detail_link", "__mediainfo__.detail_link", field + "id", "media_id", "media_source"} <= set(data["variables"])
+    assert "保密身份" not in str(data)
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] and preview_service[3].await_args.args[0].rich_message == data["message"]["html"]
+
+
+@pytest.mark.parametrize("with_record", [False, True])
+def test_media_link_override_replaces_both_entries(client, preview_service, with_record) -> None:
+    """
+    手填链接原样同步到对象属性，清空时不遗留旧链接。
+    """
+    preview_service[2].get_download.return_value = DownloadHistory(
+        id=13, title="示例", type="电影", media_source="douban", media_id="123",
+    )
+    link = "https://www.imdb.com/title/tt0111161/"
+    context = {"overrides": {"detail_link": link}}
+    if with_record:
+        context["record_id"] = "13"
+    request = _draft(context=context, template={
+        "title": "示例", "text": "{{ detail_link }}|{{ __mediainfo__.detail_link }}",
+    })
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["message"]["text"] == f"{link}|{link}"
+    if with_record:
+        assert data["variable_values"]["__mediainfo__"]["title"] == "示例"
+    else:
+        preview_service[2].get_download.assert_not_awaited()
+    request["context"]["overrides"]["detail_link"] = link + "?custom=1"
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["message"]["text"] == f"{link}?custom=1|{link}?custom=1"
+    request["context"]["overrides"]["detail_link"] = ""
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["message"]["text"] == "|"
+    assert "detail_link" not in data["variable_values"]["__mediainfo__"]
+
+
+@pytest.mark.parametrize(("scene", "query"), [
+    ("subscribeAdded", "get_public"), ("subscribeComplete", "get_history_public"),
+])
+def test_subscription_preview_omits_effect_filter(client, preview_service, scene, query) -> None:
+    """
+    预览不提供订阅筛选条件，试发可手填实际资源特效。
+    """
+    getattr(preview_service[1], query).return_value = Subscribe(
+        id=11, name="示例", type="电影", effect="HDR", username="隐私", save_path="/private",
+    )
+    request = _draft(template_type=scene, context={"record_id": "11"}, template={
+        "title": "示例", "text": "{{ effect or '未知' }}",
+    })
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["message"]["text"] == "未知"
+    assert "__subscribe__" not in data["variable_values"]
+    assert "__subscribe__.effect" not in data["variables"]
+    assert "effect" not in data["variable_values"]
+    request["context"]["overrides"] = {"effect": "DV"}
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] and preview_service[3].await_args.args[0].text == "DV"
+
+
 def test_preview_validates_entire_draft_without_send(client, preview_service):
     """
     普通视图也校验富文本语法，预览不会触发发送或数据库记录查询。
@@ -199,7 +281,7 @@ def test_template_shape_is_rejected_by_http_dto(client, preview_service, templat
 
 
 @pytest.mark.parametrize("context", [
-    {}, {"overrides": {"userid": "attacker"}}, {"overrides": {"title": {"__class__": "unsafe"}}},
+    {}, {"overrides": {"title": {"__class__": "unsafe"}}},
     {"overrides": {"title": "x" * 8193}},
     {"record_id": "invalid"}, {"record_id": "0"}, {"record_id": -1},
 ])
@@ -210,6 +292,25 @@ def test_context_rejects_missing_records_dangerous_values_and_invalid_keys(clien
     assert client.post("/system/notification/template/preview", json=_draft(context=context)).status_code == 400
     preview_service[2].get_download.assert_not_awaited()
     preview_service[3].assert_not_awaited()
+
+
+def test_custom_top_level_overrides_are_display_only(client, preview_service):
+    """
+    自定义顶层名称在目录、预览和试发中一致，不允许覆盖消息投递绑定。
+    """
+    overrides = {"_label": "示例", "path": "展示路径", "userid": "显示编号", "channel": "显示渠道"}
+    request = _draft(context={"overrides": overrides}, template={
+        "title": "{{ _label }} {{ path }}", "text": "{{ userid }} {{ channel }}",
+    })
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["variable_values"] == overrides
+    assert set(overrides) <= set(data["variables"])
+    assert data["message"]["title"] == "示例 展示路径"
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] and tested["preview"]["message"] == data["message"]
+    sent = preview_service[3].await_args.args[0]
+    assert sent.text == "显示编号 显示渠道"
+    assert sent.userid is None and sent.channel is None
 
 
 def test_html_preview_and_test_return_safe_html_fallback_and_protocol_chunks(client, preview_service):
@@ -330,8 +431,7 @@ def test_all_four_scenes_supply_bounded_options_and_real_context(client, preview
     assert "sources" not in description and "default_context" not in description
     assert set(description["defaults"]) <= {"title", "text", "rich_message"}
     assert "variable_values" not in description
-    assert all(isinstance(path, str) for path in description["variables"])
-    assert "title_year" in description["variables"]
+    assert description["variables"] == []
     assert description["default_record"]["id"] == record_id
     query = preview_service[1] if scene.startswith("subscribe") else preview_service[2]
     assert query.list_template_records.await_args.kwargs == {
@@ -384,6 +484,7 @@ def test_context_without_records_omits_default_and_allows_public_overrides(clien
     description = client.get(f"/system/notification/template/{scene}/context").json()["data"]
     assert "default_record" not in description
     assert description["source_label"]
+    assert description["variables"] == []
     options = client.get(f"/system/notification/template/{scene}/context/options").json()["data"]
     assert options == {"items": [], "page": 1, "count": 20, "total": 0}
     preview = client.post("/system/notification/template/preview", json=_draft(template_type=scene)).json()["data"]
@@ -572,6 +673,9 @@ def test_editor_uses_stored_torrent_facts_and_inferred_episodes(client, preview_
     preview = client.post("/system/notification/template/preview", json=request).json()["data"]
     values = preview["variable_values"]
     assert values["category"] == "美剧" and values["season_episode"] == "S02E03"
+    assert values["videoFormat"] == "1080p"
+    assert {"videoFormat", "episode"} <= set(preview["variables"])
+    assert {"videoCodec", "videoBit", "releaseGroup", "webSource"}.isdisjoint(preview["variables"])
     assert {"hit_and_run", "size", "seeders"}.isdisjoint(values)
     assert {"hit_and_run", "size", "seeders"}.isdisjoint(values["__torrentinfo__"])
     tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
@@ -597,6 +701,26 @@ def test_transfer_preview_uses_file_list_and_falls_back_for_empty_markup(client,
     assert values["file_count"] == values["__transferinfo__"]["file_count"] == 3
     assert "total_size" not in values and "total_size" not in values["__transferinfo__"]
     assert "共3个文件" in preview["message"]["text"] and "大小" not in preview["message"]["text"]
+
+
+def test_transfer_preview_and_test_project_stored_file_items(client, preview_service) -> None:
+    """
+    历史文件项与正式整理共用字段排除规则，试发可读取路径和源清单，不复制下载凭据。
+    """
+    preview_service[2].get_transfer.return_value = TransferHistory(
+        id=14, type="电影", title="电影", src="/source", dest="/dest", dest_storage="cloud",
+        files=["/source/a.mkv"], src_fileitem={"type": "dir", "pickcode": "credential",
+                                            "children": [{"path": "/source/a.mkv", "url": "credential"}]},
+        dest_fileitem={"thumbnail": "credential"},
+    )
+    request = _draft(template_type="organizeSuccess", context={"record_id": 14}, template={
+        "title": "整理", "text": "{% set info = __transferinfo__ %}{{ info.fileitem.path }} "
+        "{{ info.target_item.uri }} {{ info.file_list[0] }} {{ info.fileitem.children[0].path }}",
+    })
+    data = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert data["accepted"] and "credential" not in str(data)
+    assert "__transferinfo__.target_item.uri" in data["preview"]["variables"]
+    assert preview_service[3].await_args.args[0].text == "/source cloud:/dest /source/a.mkv /source/a.mkv"
 
 
 @pytest.mark.parametrize("value", [None, {}, {
@@ -930,7 +1054,7 @@ def test_empty_encoded_rich_draft_is_not_accepted(client, preview_service, monke
 
 def test_record_preview_keeps_safe_object_paths_and_variable_catalog(client, preview_service):
     """
-    记录预览支持正式模板的公开对象属性，变量目录不含凭据、路径和模型方法。
+    下载预览提供媒体与种子属性，不复制下载目录、记录备注或模型方法。
     """
     preview_service[2].get_download.return_value = DownloadHistory(
         id=13, title="电影", year="2026", type="电影", torrent_site="站点",
@@ -947,7 +1071,7 @@ def test_record_preview_keeps_safe_object_paths_and_variable_catalog(client, pre
     paths = set(data["variables"])
     assert all(isinstance(path, str) for path in data["variables"])
     assert {"__mediainfo__.title_year", "__torrentinfo__.site_name", "__meta__.resource_term"} <= paths
-    assert not any("cookie" in path or "path" in path or "to_dict" in path for path in paths)
+    assert {"path", "note", "__torrentinfo__.site_cookie", "__mediainfo__.to_dict"}.isdisjoint(paths)
     assert "credential" not in str(data) and "/private" not in str(data)
     values = data["variable_values"]
     assert values["__mediainfo__"]["title_year"] == data["message"]["title"]
@@ -980,6 +1104,8 @@ def test_variable_values_include_overrides_and_preserve_json_values(client, prev
     assert data["message"]["title"] == overrides["title_year"]
     assert data["message"]["text"] == overrides["season_fmt"]
     assert {key: data["variable_values"][key] for key in overrides} == overrides
+    assert set(overrides) - {"overview"} <= set(data["variables"])
+    assert {"overview", "unprovided"}.isdisjoint(data["variables"])
     if with_record:
         preview_service[2].get_download.assert_awaited_once_with(13)
     else:
@@ -1197,10 +1323,36 @@ def test_music_subscription_filters_do_not_become_audio_facts(
     assert record.audio_format == audio_format and record.audio_quality == audio_quality
 
 
+def test_partial_source_catalog_keeps_independent_render_budget(client, preview_service) -> None:
+    """
+    手填值占用目录预算时，保留来源摘要，单独引用来源详情的正文仍与正式渲染一致。
+    """
+    from app.application.messaging.template.sandbox import render_field
+    from app.domain.context import MusicInfo
+
+    media = MusicInfo(title="专辑", raw_data={"id": 7, "notes": "文" * 80000})
+    preview_service[2].get_download.return_value = DownloadHistory(
+        id=13, title="专辑", type="音乐", note={"music": {"version": 1, "media": media.to_dict()}},
+    )
+    overrides = {"custom": ["字" * 1000] * 60, "detail_link": "https://example.org/album"}
+    source = "{{ __mediainfo__.raw_data.id }} / {{ __mediainfo__.raw_data.notes | length }}"
+    request = _draft(context={"record_id": 13, "overrides": overrides}, template={
+        "title": "{{ __mediainfo__.detail_link }}", "text": source,
+    })
+    data = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    preview = data["preview"]
+    assert data["accepted"] and preview["variable_values"]["custom"] == overrides["custom"]
+    assert preview["variable_values"]["__mediainfo__"]["raw_data"] == {"id": 7}
+    assert "__mediainfo__.raw_data.notes" not in preview["variables"]
+    assert preview["message"]["title"] == overrides["detail_link"]
+    assert preview["message"]["text"] == render_field(source, {"__mediainfo__": media}) == "7 / 80000"
+    assert preview_service[3].await_args.args[0].text == "7 / 80000"
+
+
 @pytest.mark.parametrize("music_type", ["album", "recording"])
 def test_download_music_snapshot_preview_matches_formal_notification(client, preview_service, music_type):
     """
-    版本化音乐快照恢复艺术家、专辑、音质及解析属性，专辑选择器与正式标题一致且不泄露备注。
+    从含来源数据的版本化快照恢复音乐属性，预览与试发共用裁剪结果，不泄露备注和凭据。
     """
     from app.application.messaging.message import TemplateContextBuilder
     from app.application.messaging.template.context import project_context
@@ -1210,6 +1362,7 @@ def test_download_music_snapshot_preview_matches_formal_notification(client, pre
     media = MusicInfo(
         title="晴天", album="叶惠美", artists=["周杰伦"], year=2003, music_type=music_type,
         audio_format="FLAC", audio_lossless=True, bit_depth=24, sample_rate=96000,
+        raw_data={"release": {"label": "唱片公司", "api_key": "credential"}, "oversized": "x" * 140000},
     )
     meta = MetaMusic(title="晴天", album="叶惠美", artists=["周杰伦"], year=2003, track_number=3)
     record = DownloadHistory(
@@ -1220,18 +1373,26 @@ def test_download_music_snapshot_preview_matches_formal_notification(client, pre
     preview_service[2].list_template_records.side_effect = None
     preview_service[2].list_template_records.return_value = ([record], 1)
     formal = project_context(TemplateContextBuilder().build(mediainfo=media, meta=meta, aggregate_music_album=True))
-    request = _draft(context={"record_id": "13"}, template={"title": "{{ title_year }}", "text": "{{ artist }} / {{ album }} / {{ audio_specs }}"})
+    request = _draft(context={"record_id": "13"}, template={
+        "title": "{{ title_year }}",
+        "text": "{{ artist }} / {{ album }} / {{ audio_specs }} / {{ __mediainfo__.raw_data.release.label }}",
+    })
     preview = client.post("/system/notification/template/preview", json=request).json()["data"]
     assert preview["valid"] is True
     values = preview["variable_values"]
     for key in ("title_year", "title", "artist", "album", "audio_specs", "__meta__", "__mediainfo__"):
         assert values[key] == formal[key]
+    assert values["__mediainfo__"]["raw_data"] == {"release": {"label": "唱片公司"}}
+    assert "__mediainfo__.raw_data.release.label" in preview["variables"]
+    assert preview["message"]["text"].endswith(" / 唱片公司")
     assert "credential" not in json.dumps(preview, ensure_ascii=False)
     options = client.get("/system/notification/template/downloadAdded/context/options").json()["data"]
     assert options["items"][0]["label"] == formal["title_year"]
     tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
     assert tested["accepted"] is True
     assert preview_service[3].await_args.args[0].title == formal["title_year"]
+    assert preview_service[3].await_args.args[0].text == preview["message"]["text"]
+    assert tested["preview"] == preview
     assert record.note["music"]["media"] == media.to_dict()
 
 
@@ -1249,6 +1410,46 @@ def test_old_or_invalid_music_snapshot_uses_recorded_summary(client, preview_ser
     )).json()["data"]
     assert response["valid"] is True
     assert response["message"]["title"] == "旧音乐 (2003)"
+
+
+@pytest.mark.parametrize("with_record", [True, False])
+def test_torrent_page_preview_and_test_use_manual_links(client, preview_service, with_record) -> None:
+    """
+    下载历史不恢复详情地址，手填链接同时用于变量目录、富文本和试发。
+    """
+    url = "https://pt.example/details.php?id=42&hit=1"
+    preview_service[2].get_download.return_value = DownloadHistory(
+        id=13, title="电影", type="电影", note={"enclosure": "private"},
+    )
+    request = _draft(
+        format="rich", context={"record_id": "13"} if with_record else {},
+        template={
+            "title": "下载", "text": "{{ __torrentinfo__.page_url }}",
+            "rich_message": ('{% if torrent_page_url %}<a href="{{ torrent_page_url }}">详情</a>'
+                             '{% else %}无链接{% endif %}'),
+        },
+    )
+    if with_record:
+        data = client.post("/system/notification/template/preview", json=request).json()["data"]
+        assert data["message"]["html"] == "无链接"
+        assert "torrent_page_url" not in data["variable_values"]
+        assert "page_url" not in data["variable_values"]["__torrentinfo__"]
+    request["context"]["overrides"] = {"torrent_page_url": url}
+    preview = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert preview["valid"] is True
+    assert {"torrent_page_url", "__torrentinfo__.page_url"} <= set(preview["variables"])
+    values = preview["variable_values"]
+    assert values["torrent_page_url"] == values["__torrentinfo__"]["page_url"] == url
+    assert preview["message"]["html"] == '<a href="https://pt.example/details.php?id=42&amp;hit=1">详情</a>'
+    assert "private" not in str(preview)
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] is True
+    assert preview_service[3].await_args.args[0].text == url
+    request["context"]["overrides"] = {"torrent_page_url": "https://pt.example/custom/42"}
+    custom = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert custom["message"]["html"] == '<a href="https://pt.example/custom/42">详情</a>'
+    assert custom["variable_values"]["__torrentinfo__"]["page_url"] == "https://pt.example/custom/42"
+    assert "private" not in str(custom) and url not in str(custom)
 
 
 def test_download_torrent_description_matches_formal_cleaning_without_mutating_record(client, preview_service):
