@@ -31,6 +31,11 @@
 客户端必须在调起系统认证器前校验 challenge 的 MPN1 实例绑定，不能只检查 RP。
 协议、配置、迁移及签名部署条件见 [App 原生通行密钥](native-passkeys.md)。
 
+### 新增订阅的搜索周期（REST）
+
+调用 `POST /api/v1/subscribe/` 时，省略 `search_interval` 会继承识别后媒体类型的默认订阅规则。
+传入 1 至 8760 的整数可单独指定小时数，显式传入 `null` 则跟随系统周期。修改默认规则不影响已有订阅。
+
 ### 订阅活动日期筛选（REST）
 
 `GET /api/v1/subscribe/{id}/activity` 保留 `history`、`kind`、`days`、`before` 与 `limit`。

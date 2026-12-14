@@ -140,6 +140,11 @@ class SubscribeCreateOwner(_SubscribeOwnerBase):
             if not kwargs.get("filter_groups")
             else kwargs.get("filter_groups"),
         }
+        if "search_interval" not in kwargs:
+            # 旧配置可能绕过当前设置校验，非法周期不能写入新订阅。
+            interval = self._SubscribeChain__get_default_subscribe_config(mtype, "search_interval")
+            if isinstance(interval, int) and not isinstance(interval, bool) and 1 <= interval <= 8760:
+                defaults["search_interval"] = interval
         if mtype == MediaType.MUSIC:
             # 音乐允许按音质洗版，但没有电视剧整包洗版和 IMDB 搜索语义。
             defaults.update(

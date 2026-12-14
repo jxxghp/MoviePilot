@@ -6,7 +6,7 @@ import importlib
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import sqlalchemy as sa
@@ -14,14 +14,18 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from pydantic import ValidationError
 
+from app.api.endpoints.subscribe import create_subscribe
 from app.application.subscription.contract import SubscriptionSnapshot
 from app.application.subscription.query import subscription_search_due
 from app.chain.subscribe.facade import SubscribeChain
 from app.db.adapters.subscription import TransactionalSubscriptionRepository
+from app.db.models.outbox import OutboxMessage
 from app.db.models.subscribe import Subscribe
 from app.db.session import SessionFactory, async_session_scope
+from app.domain.context import MusicInfo
 from app.scheduler.catalog import _subscription_search_job_specs
 from app.schemas.subscribe import Subscribe as SubscribeSchema
+from app.schemas.types import MediaSource, MediaType, SystemConfigKey
 
 NOW = datetime(2026, 9, 8, 12, tzinfo=timezone.utc)
 
@@ -105,6 +109,65 @@ def test_public_write_can_clear_interval_but_cannot_forge_search_time():
         payload = SubscribeSchema(search_interval=value, last_search=NOW.isoformat())
         assert payload.to_public_write_payload(exclude_unset=True) == {"search_interval": None}
     assert SubscribeSchema().to_public_write_payload(exclude_unset=True) == {}
+
+
+@pytest.mark.parametrize("options,expected", [({}, 7), ({"search_interval": 1}, 1), ({"search_interval": None}, None)])
+@pytest.mark.asyncio
+async def test_music_creation_distinguishes_default_interval_from_explicit_system(db, monkeypatch, options, expected):
+    """
+    从新增接口到隔离库回读音乐规则，区分省略周期、自定义周期与显式跟随系统。
+    """
+    db.watermark(Subscribe, OutboxMessage)
+    media = MusicInfo(
+        media_source=MediaSource.MusicBrainz, media_id=f"interval-album-{expected}", music_type="album",
+        title="周期测试专辑", album="周期测试专辑", total_tracks=11,
+    )
+    defaults = {
+        "search_interval": 7, "audio_quality": "hires|lossless", "audio_format": "AIFF",
+        "min_bitrate": 320000, "min_bit_depth": 24, "min_sample_rate": 176400,
+    }
+    configured = {SystemConfigKey.DefaultMusicSubscribeConfig.value: defaults}
+    chain = object.__new__(SubscribeChain)
+    chain.subscription_repository = TransactionalSubscriptionRepository(
+        sync_session=SessionFactory, async_session=async_session_scope,
+    )
+    monkeypatch.setattr("app.api.endpoints.subscribe.SubscribeChain", lambda: chain)
+    monkeypatch.setattr("app.chain.subscribe.query.get_configured_system_config", lambda: configured)
+    monkeypatch.setattr("app.chain.subscribe.create.media_enabled", lambda _: True)
+    recognizer = SimpleNamespace(async_recognize_media=AsyncMock(return_value=media))
+    monkeypatch.setattr("app.chain.subscribe.create.MediaChain", lambda: recognizer)
+    monkeypatch.setattr(chain, "_SubscribeChain__build_subscribe_notification", Mock(return_value=None))
+    monkeypatch.setattr(chain, "_SubscribeChain__async_post_subscribe_added", AsyncMock(return_value=True))
+    response = await create_subscribe(
+        subscribe_in=SubscribeSchema(
+            name=media.title, year="2026", type=MediaType.MUSIC.value, media_source=media.media_source,
+            media_id=media.media_id, music_type="album", **options,
+        ),
+        current_user=SimpleNamespace(name="music-user", is_superuser=False),
+    )
+    assert response.success, response.message
+    saved = chain.subscription_repository.get(response.data["id"])
+    assert saved.search_interval == expected
+    for field, value in defaults.items():
+        if field != "search_interval":
+            assert getattr(saved, field) == value
+
+
+@pytest.mark.parametrize("interval", [None, -1, 0, True, 1.5, "bad", 8761, 1, 8760])
+def test_creation_ignores_invalid_legacy_default_intervals(monkeypatch, interval):
+    """
+    只继承合法整数小时，电影和剧集按媒体类型读各自的规则。
+    """
+    configured = {
+        SystemConfigKey.DefaultMovieSubscribeConfig.value: {"search_interval": interval},
+        SystemConfigKey.DefaultTvSubscribeConfig.value: {"search_interval": 12},
+    }
+    monkeypatch.setattr("app.chain.subscribe.query.get_configured_system_config", lambda: configured)
+    chain = object.__new__(SubscribeChain)
+    movie = chain._SubscribeChain__get_default_kwargs(MediaType.MOVIE)
+    expected = interval if type(interval) is int and interval in (1, 8760) else None
+    assert movie.get("search_interval") == expected
+    assert chain._SubscribeChain__get_default_kwargs(MediaType.TV)["search_interval"] == 12
 
 
 def test_schedule_persists_across_repository_recreation(db):

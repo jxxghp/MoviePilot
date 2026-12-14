@@ -359,6 +359,9 @@ async def create_subscribe(
     # 空标题由订阅识别链按显式媒体身份补全，但调用契约始终使用字符串。
     title = subscribe_in.name or ""
     subscribe_dict = subscribe_in.to_public_write_payload()
+    # 省略周期时由最终识别出的媒体类型决定默认规则。显式 null 仍表示跟随系统。
+    if "search_interval" not in subscribe_in.model_fields_set:
+        subscribe_dict.pop("search_interval", None)
     identity_fields = {"media_source", "media_id"}.intersection(subscribe_in.model_fields_set)
     if identity_fields:
         media_source, media_id = resolve_media_identity(
