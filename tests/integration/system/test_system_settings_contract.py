@@ -23,6 +23,22 @@ from app.schemas.types import SystemConfigKey
 from scripts import generate_system_settings_catalog as catalog_generator
 
 
+def test_scraping_policy_contract_matches_runtime() -> None:
+    """
+    合同推荐现行覆盖策略，兼容旧值，并拒绝未知操作。
+    """
+    from pydantic import ValidationError
+
+    spec = ALL_SETTING_SPECS[SystemConfigKey.ScrapingSwitchs.value]
+    schema = build_value_schema(spec)["anyOf"][0]["additionalProperties"]
+    assert schema["anyOf"][1]["enum"] == ["skip", "missingOnly", "overwrite", "upgrade"]
+    for value in (True, False, "skip", "missingOnly", "overwrite", "upgrade"):
+        assert validate_setting_value(spec, {"music_lyrics": value}) == {"music_lyrics": value}
+    assert validate_setting_value(spec, {"movie_nfo": "always"}) == {"movie_nfo": "overwrite"}
+    with pytest.raises(ValidationError):
+        validate_setting_value(spec, {"movie_poster": "unknown"})
+
+
 def test_subscription_search_strategy_contract_declares_three_choices() -> None:
     """
     订阅搜索策略 Schema 明确声明智能、完整和单页三种选项。

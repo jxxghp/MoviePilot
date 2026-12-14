@@ -258,7 +258,7 @@ class ScrapingOption:
         elif isinstance(value, ScrapingPolicy):
             self.policy = value
         elif isinstance(value, str):
-            self.policy = ScrapingPolicy(value)
+            self.policy = ScrapingPolicy(ScrapingPolicy.normalize(value))
         else:
             logger.error(
                 f"无效的刮削选项：type={type}, metadata={metadata}, value={value}"
