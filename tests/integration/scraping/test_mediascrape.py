@@ -166,6 +166,28 @@ def test_scraping_config_does_not_share_policy_state_between_instances(path_cont
     assert ScrapingPolicy.MISSINGONLY == second_config.option(ScrapingTarget.MOVIE, ScrapingMetadata.NFO).policy
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (True, ScrapingPolicy.MISSINGONLY),
+        (False, ScrapingPolicy.SKIP),
+        ("skip", ScrapingPolicy.SKIP),
+        ("missingOnly", ScrapingPolicy.MISSINGONLY),
+        ("always", ScrapingPolicy.OVERWRITE),
+        ("overwrite", ScrapingPolicy.OVERWRITE),
+        ("upgrade", ScrapingPolicy.UPGRADE),
+    ],
+)
+def test_scraping_config_compatibility(value, expected) -> None:
+    """
+    旧布尔、历史覆盖别名和原生端刮削策略均应按原意执行，省略歌词策略时保留质量升级。
+    """
+    config = ScrapingConfig({"movie_nfo": value})
+    assert config.option("movie", "nfo").policy == expected
+    assert config.option("music", "lyrics").is_upgrade
+    assert config.option("episode", "thumb").policy == ScrapingPolicy.MISSINGONLY
+
+
 def test_movie_dir_nfo_path(path_context) -> None:
     """
     电影目录的元数据使用目录名称。
