@@ -6,16 +6,20 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
+from app.schemas.types import MediaSource
+
 
 class CalendarSubscription(BaseModel):
     """
-    日历使用的订阅摘要，仅保留卡片展示与入库状态所需字段。
+    日历使用的订阅摘要，仅保留卡片展示、媒体详情跳转与入库状态所需字段。
     """
 
     id: Optional[int] = Field(default=None, description="订阅标识")
     name: Optional[str] = Field(default=None, description="订阅名称")
     type: Optional[str] = Field(default=None, description="电影或电视剧")
     year: Optional[str] = Field(default=None, description="发行年份")
+    media_source: Optional[MediaSource] = Field(default=None, description="媒体数据源")
+    media_id: Optional[str] = Field(default=None, description="数据源原生 ID")
     season: Optional[int] = Field(default=None, description="订阅季号")
     poster: Optional[str] = Field(default=None, description="海报地址")
     start_episode: Optional[int] = Field(default=None, description="开始集数")

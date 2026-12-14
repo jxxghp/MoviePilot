@@ -136,6 +136,11 @@ async def test_calendar_filters_real_dates_before_sorting_and_pagination(monkeyp
     assert result.total == 10
     assert [item.date for item in result.items] == ["2026-10-04", "2026-10-05", "2026-10-06"]
     assert [item.subscribe.id for item in result.items] == [7, 6, 5]
+    assert [(item.subscribe.media_source, item.subscribe.media_id) for item in result.items] == [
+        (MediaSource.TMDB, "7"),
+        (MediaSource.TMDB, "6"),
+        (MediaSource.TMDB, "5"),
+    ]
     assert "description" not in result.items[0].subscribe.model_dump()
 
 
