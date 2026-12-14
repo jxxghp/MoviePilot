@@ -889,6 +889,22 @@ def test_transfer_preview_uses_recorded_numbering_for_episode_details(
     assert preview_service[3].await_args.args[0].text == preview["message"]["text"]
 
 
+@pytest.mark.parametrize("episodes,expected", [
+    ("E02-E04", "S01 E02-E04"), ("E02-E02", "S01 E02"), ("E04-E02", "S01"), (None, "S01"),
+])
+def test_transfer_preview_formats_recorded_episode_bounds(client, preview_service, episodes, expected) -> None:
+    """
+    单条整理历史按首尾集号展示，重复边界折叠为单集，逆序或缺失时只显示季号。
+    """
+    preview_service[2].get_transfer.return_value = TransferHistory(
+        id=14, title="剧集", type="电视剧", seasons="S01", episodes=episodes,
+    )
+    request = _draft(template_type="organizeSuccess", context={"record_id": 14}, template={})
+    preview = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert preview["message"]["title"] == f"剧集 {expected} 已入库"
+    assert preview["variable_values"]["season_episode"] == expected
+
+
 @pytest.mark.parametrize("large_text", [False, True])
 def test_transfer_catalog_omits_oversized_season_but_keeps_field_limits(client, preview_service, large_text) -> None:
     """

@@ -399,7 +399,7 @@ def _record_context(
             current_time=record.date, download_episodes=record.episodes,
         )
     return builder.build(
-        scene, NotificationFacts(organized_episodes=meta.episode_list if meta and media.type == MediaType.TV else []),
+        scene, NotificationFacts(),
         meta=meta, mediainfo=media, transferinfo=_record_transfer(record), episodes_info=episodes, current_time=record.date,
     )
 

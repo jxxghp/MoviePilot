@@ -35,11 +35,21 @@ class NotificationFacts:
     仅供通知场景推导使用的业务事实，不进入展示变量或投递参数。
 
     :param best_version: 订阅记录的洗版标记
-    :param organized_episodes: 实际入库集号，空列表表示仅展示季号，未提供则沿用原模板参数
+    :param organized_episodes: 作业实际入库集号，空列表表示仅展示季号；单条历史未提供清单时使用记录的元数据
     """
 
     best_version: Optional[int] = None
     organized_episodes: Optional[list[int]] = None
+
+
+def format_notification_time(timestamp: datetime) -> str:
+    """
+    统一通知模板和队列扩展参数使用的本地时间格式。
+
+    :param timestamp: 业务发生时间或本次投递时间
+    :return: 精确到秒的展示文本
+    """
+    return timestamp.strftime("%Y-%m-%d %H:%M:%S")
 
 
 class NotificationContextBuilder:
@@ -66,25 +76,31 @@ class NotificationContextBuilder:
         """
         if scene == ContentType.SubscribeComplete:
             kwargs.setdefault("msgstr", "洗版" if facts and facts.best_version else "订阅")
-        elif scene == ContentType.OrganizeSuccess and facts and facts.organized_episodes is not None:
-            if "season_episode" not in kwargs:
-                kwargs["season_episode"] = self._organized_range(
-                    kwargs.get("meta"), kwargs.get("mediainfo"), facts.organized_episodes,
-                )
+        elif scene == ContentType.OrganizeSuccess and facts is not None and "season_episode" not in kwargs:
+            kwargs["season_episode"] = self._organized_range(
+                kwargs.get("meta"), kwargs.get("mediainfo"), facts.organized_episodes,
+            )
         timestamp = kwargs.get("current_time")
         if isinstance(timestamp, datetime):
-            kwargs["current_time"] = timestamp.strftime("%Y-%m-%d %H:%M:%S")
+            kwargs["current_time"] = format_notification_time(timestamp)
         return self._builder.build(aggregate_music_album=True, **kwargs)
 
     @staticmethod
-    def _organized_range(meta: MetaBase | None, media: MediaInfo | MusicInfo | None, numbers: list[int]) -> str | None:
+    def _organized_range(
+        meta: MetaBase | None, media: MediaInfo | MusicInfo | None, numbers: Optional[list[int]],
+    ) -> Optional[str]:
         """
-        按实际入库集号生成季集范围，排序不能修改作业管理器持有的列表。
+        作业清单与单条历史共用季集格式，只有作业管理器持有的多集列表需要复制后排序。
         """
         if not meta or not media or media.type != MediaType.TV:
             return None
         season = meta.season or ""
-        return f"{season} {format_ranges(numbers.copy())}" if season and numbers else season
+        if numbers is None:
+            check_episode_range(meta)
+            numbers = meta.episode_list
+        elif len(numbers) > 1:
+            numbers = numbers.copy()
+        return f"{season} {format_ranges(numbers)}" if season and numbers else season
 
 
 # 同时限制节点、深度与文本总量，防止小容器嵌套和共享引用放大投影成本。
@@ -434,6 +450,7 @@ class TemplateSnapshot:
     预览与试发共用的有界变量目录。渲染所需数据不能因目录预算不足而被截断。
 
     :ivar values: 通过类型和规模检查的独立展示数据
+    :ivar complete: 根变量和来源数据都未因目录预算被裁剪时，可跳过模板依赖分析
     :ivar _sources_complete: 来源字段是否全部适配目录预算
     :ivar _integer_keys: 渲染后需要转换的整数键及其所在字典
     """
@@ -465,6 +482,7 @@ class TemplateSnapshot:
                 del projection.sources[sources:]
         projection.add_sources()
         self._sources_complete = projection.sources_complete
+        self.complete = self._sources_complete and len(self.values) == len(context)
         self._apply_links(self.values)
 
     def _apply_links(self, values: dict[str, Any]) -> None:

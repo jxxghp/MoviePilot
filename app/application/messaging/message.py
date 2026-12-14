@@ -704,43 +704,27 @@ class TemplateContextBuilder:
         """
         if not torrentinfo:
             return
-        size: Union[str, int] = 0
-        if torrentinfo.size:
-            if str(torrentinfo.size).replace(".", "").isdigit():
-                size = size_tools.format_compact_size(torrentinfo.size)
-            else:
-                size = str(torrentinfo.size)
-        else:
-            size = 0
-
         if torrentinfo.description:
             torrentinfo.description = TemplateContextBuilder.torrent_description(torrentinfo.description)
-
-        torrent_info = {
-            # 种子标题
-            "torrent_title": torrentinfo.title,
-            # 站点种子详情页
-            "torrent_page_url": torrentinfo.page_url,
-            # 发布时间
-            "pubdate": torrentinfo.pubdate,
-            # 免费剩余时间
-            "freedate": torrentinfo.freedate_diff,
-            # 做种数
-            "seeders": torrentinfo.seeders,
-            # 促销信息
-            "volume_factor": torrentinfo.volume_factor,
-            # 是否受下载后必须做种的 Hit&Run 规则约束
-            "hit_and_run": "是" if torrentinfo.hit_and_run else "否",
-            # 种子标签
-            "labels": ' '.join(torrentinfo.labels),
-            # 描述
-            "description": torrentinfo.description,
-            # 站点名称
-            "site_name": torrentinfo.site_name,
-            # 种子大小
-            "size": size,
-        }
-        context.update(torrent_info)
+        size: Optional[Union[str, int]] = None
+        if torrentinfo.size:
+            text = str(torrentinfo.size)
+            size = size_tools.format_compact_size(torrentinfo.size) if text.replace(".", "").isdigit() else text
+        elif torrentinfo.size is not None:
+            size = 0
+        context.update(
+            torrent_title=torrentinfo.title,
+            description=torrentinfo.description,
+            site_name=torrentinfo.site_name,
+            torrent_page_url=torrentinfo.page_url,
+            pubdate=torrentinfo.pubdate,
+            freedate=torrentinfo.freedate_diff,
+            seeders=torrentinfo.seeders,
+            volume_factor=torrentinfo.volume_factor,
+            hit_and_run=None if torrentinfo.hit_and_run is None else ("是" if torrentinfo.hit_and_run else "否"),
+            labels=" ".join(torrentinfo.labels) if torrentinfo.labels is not None else None,
+            size=size,
+        )
 
     @staticmethod
     def _add_transfer_info(context: Dict[str, Any], transferinfo: Optional[TransferInfo]) -> None:
@@ -749,13 +733,12 @@ class TemplateContextBuilder:
         """
         if not transferinfo:
             return
-        ctx = {
-            "transfer_type": transferinfo.transfer_type,
-            "file_count": transferinfo.file_count,
-            "total_size": size_tools.format_compact_size(transferinfo.total_size or 0),
-            "err_msg": transferinfo.message,
-        }
-        context.update(ctx)
+        context.update(
+            transfer_type=transferinfo.transfer_type,
+            file_count=transferinfo.file_count,
+            total_size=size_tools.format_compact_size(transferinfo.total_size or 0),
+            err_msg=transferinfo.message,
+        )
 
     @staticmethod
     def _add_file_info(context: Dict[str, Any], file_extension: Optional[str]) -> None:
