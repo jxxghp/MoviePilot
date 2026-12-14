@@ -139,7 +139,7 @@ class TemplatePreviewResponse(BaseModel):
     variables: list[str] = Field(default_factory=list, description="根据本次安全上下文生成的实际变量路径目录，值为 null 时不列出；当前值由 variable_values 提供")
     variable_values: dict[str, JsonData] = Field(
         default_factory=dict,
-        description="合并覆盖值后的展示快照，保留实际 Jinja 根变量名和嵌套结构，媒体来源数据按剩余预算裁剪",
+        description="合并覆盖值后的展示快照，保留实际 Jinja 根变量名和嵌套结构。目录可省略超限根变量并裁剪媒体来源数据，渲染按字段独立校验",
     )
     fallback_reason: Optional[str] = Field(default=None, description="请求富文本但实际采用普通正文的原因")
     encoded_chunks: list[dict[str, str | bool]] = Field(default_factory=list, description="正式 Telegram 编码和分段结果")

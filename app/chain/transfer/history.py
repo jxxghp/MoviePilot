@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, List, Literal, Optional, Tuple, Union, cast
 
 from app.application.audio import use_music_cue
+from app.application.messaging.template.context import NotificationFacts, check_episode_range
 from app.application.transfer.models import TransferTask
 from app.application.transfer.notifications import (
     TransferSuccessNotification,
@@ -15,7 +16,6 @@ from app.application.transfer.notifications import (
 )
 from app.chain.media import MediaChain
 from app.chain.transfer.contract import _TransferOwnerBase
-from app.domain import episode as episode_rules
 from app.domain.context import MediaInfo, MusicAlbumInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
 from app.runtime.log import logger
@@ -397,6 +397,8 @@ class TransferHistoryOwner(_TransferOwnerBase):
             episodes_info: Optional[List[TmdbEpisode]] = None,
             username: Optional[str] = None,
             buttons: Optional[list[list[dict[str, Any]]]] = None,
+            *,
+            organized_episodes: list[int] | None = None,
     ) -> None:
         """
         通过入库通知模板发送单文件或聚合后的成功结果，不预填标题和正文。
@@ -408,6 +410,7 @@ class TransferHistoryOwner(_TransferOwnerBase):
         :param episodes_info: 当前季的全部集信息
         :param username: 用户名
         :param buttons: 批次通知使用的历史入口
+        :param organized_episodes: 单次作业或批次实际入库的集号，显式季集文本优先
         """
         message = Message(
             mtype=MessageType.Organize,
@@ -417,14 +420,19 @@ class TransferHistoryOwner(_TransferOwnerBase):
             link=self.runtime_config.history_url,
             buttons=buttons,
         )
+        episode_data: dict[str, Any]
+        if season_episode is None and organized_episodes is not None:
+            episode_data = {"_notification_facts": NotificationFacts(organized_episodes=organized_episodes)}
+        else:
+            episode_data = {"season_episode": season_episode}
         self.post_message(
             message,
             meta=meta,
             mediainfo=mediainfo,
             transferinfo=transferinfo,
-            season_episode=season_episode,
             episodes_info=episodes_info,
             username=username,
+            **episode_data,
         )
 
     def notify_successful_transfer(self, task: TransferTask, transferinfo: TransferInfo) -> None:
@@ -484,15 +492,14 @@ class TransferHistoryOwner(_TransferOwnerBase):
         if isinstance(media, MusicInfo) and media.album:
             media = deepcopy(media)
             media.music_type = MUSIC_ENTITY_ALBUM
-        episodes = sorted({
-            episode for notice in notifications for episode in notice.meta.episode_list
-        })
-        season_episode = first.meta.season if media.type == MediaType.TV else None
-        if season_episode and episodes:
-            season_episode = f"{season_episode} {episode_rules.format_ranges(episodes)}"
+        episodes: set[int] = set()
+        if media.type == MediaType.TV:
+            for notice in notifications:
+                check_episode_range(notice.meta)
+                episodes.update(notice.meta.episode_list)
         self.send_transfer_message(
             meta=first.meta, mediainfo=media, transferinfo=merged,
-            season_episode=season_episode, episodes_info=first.episodes_info, username=first.username,
+            organized_episodes=list(episodes), episodes_info=first.episodes_info, username=first.username,
             buttons=[[{"text": "查看整理记录", "url": self.runtime_config.history_url}]]
             if len(files) > 1 and self.runtime_config.history_url else None,
         )

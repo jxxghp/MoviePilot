@@ -171,7 +171,7 @@ Other tables split only between complete rows; oversized rows are rejected.
 Dynamic image URLs and list numbers are checked after rendering. Semantic containers
 that cannot be split safely return a `rich_message` diagnostic; ordered list chunks
 preserve numbering and each media node appears once. Preview `poster/backdrop`
-variables use recorded public image summaries without external metadata lookups.
+variables use recognized artwork with recorded images as fallback.
 Recorded media source and ID remain available in the `__mediainfo__` snapshot.
 Save, preview and test share static validation of tags, attributes, and
 determinable structure, with at most 128 paths. Repeated conditions within the
@@ -191,8 +191,11 @@ Tracked/outbox fallback is available only for a single rich chunk whose plain
 text fits that limit.
 Preview responses include `variable_values`, a safe JSON snapshot after merging
 `context.overrides`, preserving Jinja root names, nested objects, arrays, and nulls.
-The catalog may omit provider fields that fit the rendering budget of an
-individual template field. Template errors also include this
+The catalog prioritizes overrides and omits whole business roots that exceed its
+budget. Provider data is pruned separately using the remaining space. Missing keys
+may still be available when rendering an individual field with its own budget.
+An oversized unused season cannot block preview. Referencing an oversized season
+fails that field and prevents sending. Template errors also include this
 snapshot when context construction succeeded, with `message: null`; unvalidated
 draft text is never returned as rendered content. Preview/test nullable response
 fields remain JSON null. The description endpoint omits the snapshot; hovering
@@ -219,8 +222,27 @@ Preview and test overrides accept bounded scalars or scalar lists. Keys such as
 `userid` and `channel` affect only rendered text. Use `detail_link`
 or `__mediainfo__.detail_link` for the primary media page when available.
 `media_source` and `media_id` identify that source. Use available `tmdbid`,
-`doubanid`, `imdbid`, `bangumiid` or `anilistid` to build other links. Preview
-never imports the original recipient's identity or fetches missing metadata.
+`doubanid`, `imdbid`, `bangumiid` or `anilistid` to build other links.
+Subscription and download previews and tests expose `username` for display only.
+Delivery never inherits the selected record's routing identity. Subscription `__meta__`
+uses the saved title and season. Use `overview` for the synopsis and `msgstr` only
+for completion. Download `current_time` uses the history timestamp. `download_episodes`
+may include the resource's episode range when no explicit selection was recorded.
+Download `season_episode` keeps the parsed resource range when available. Transfer
+`season_episode` uses the delivery format (e.g. `S01 E01-E03`) for the selected
+record. Preview and test sends fill gaps with the same torrent and transfer model
+values used for new objects. Zero seeders, no Hit&Run requirement, zero files or
+`0.0B` may be sample defaults. Override them to test other values.
+Preview and test enrich only the selected record by media source, ID and type.
+Recognition uses the existing cache and may query the provider on a miss for
+`category`, `vote_average`, `actors` and other metadata. A failed lookup falls
+back to recorded data. Manual overrides take precedence. Opening the editor,
+listing options, using only overrides and restoring saved music snapshots skip lookup.
+TV transfer previews and tests use the TMDB ID, season (including zero) and episode
+group to populate `__episodes_info__`, `total_episodes`, `episode_title` and
+`episode_date` when available. Use `__transferinfo__.fileitem.extension` when
+recorded. System images prefer the recognized backdrop, then the recognized poster,
+then recorded artwork. Template poster and backdrop variables fall back independently.
 `effect` describes the actual resource. Notifications, previews and tests omit
 the subscription object and its effect filter.
 Download notifications expose `torrent_page_url` and `__torrentinfo__.page_url`

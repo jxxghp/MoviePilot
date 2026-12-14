@@ -1,16 +1,18 @@
 """
-将通知模板上下文投影为有界的展示数据，隔离业务对象、方法和凭据。
+统一通知场景的上下文规则，并将业务对象投影为有界的展示数据。
 """
 
-from dataclasses import fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass
+from datetime import datetime
 from enum import Enum
 from math import isfinite
-from typing import Any, Union, cast
+from typing import TYPE_CHECKING, Any, Optional, Union, cast
 
 from pydantic import BaseModel
 
 from app.application.security.secrets import is_secret_setting_key
 from app.domain.context import MediaInfo, MusicAlbumInfo, MusicArtistInfo, MusicInfo, MusicRelease, TorrentInfo
+from app.domain.episode import format_ranges
 from app.domain.meta.metaanime import MetaAnime
 from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
@@ -21,7 +23,69 @@ from app.schemas.file import FileItem
 from app.schemas.music import MusicMeta
 from app.schemas.tmdb import TmdbEpisode, TmdbEpisodeCrew, TmdbEpisodeGuestStar
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import MediaSource
+from app.schemas.types import ContentType, MediaSource, MediaType
+
+if TYPE_CHECKING:
+    from app.application.messaging.message import TemplateContextBuilder
+
+
+@dataclass(frozen=True, slots=True)
+class NotificationFacts:
+    """
+    仅供通知场景推导使用的业务事实，不进入展示变量或投递参数。
+
+    :param best_version: 订阅记录的洗版标记
+    :param organized_episodes: 实际入库集号，空列表表示仅展示季号，未提供则沿用原模板参数
+    """
+
+    best_version: Optional[int] = None
+    organized_episodes: Optional[list[int]] = None
+
+
+class NotificationContextBuilder:
+    """
+    正式通知、预览和试发共用的场景规则。通用变量仍交给无状态模板构建器生成。
+    """
+
+    def __init__(self, builder: "TemplateContextBuilder") -> None:
+        """
+        保存可跨请求使用的通用构建器，不保留单次业务数据。
+        """
+        self._builder = builder
+
+    def build(
+        self, scene: Optional[ContentType], facts: Optional[NotificationFacts] = None, /, **kwargs: Any,
+    ) -> dict[str, Any]:
+        """
+        将场景事实转换为模板参数，显式展示值优先，其他插件变量原样传递。
+
+        :param scene: 消息内容类型，位置参数不占用插件的同名变量
+        :param facts: 独立传递的内部事实，不占用插件变量名
+        :param kwargs: 本次业务对象和调用方补充的展示变量
+        :return: 包含业务对象引用的独立上下文
+        """
+        if scene == ContentType.SubscribeComplete:
+            kwargs.setdefault("msgstr", "洗版" if facts and facts.best_version else "订阅")
+        elif scene == ContentType.OrganizeSuccess and facts and facts.organized_episodes is not None:
+            if "season_episode" not in kwargs:
+                kwargs["season_episode"] = self._organized_range(
+                    kwargs.get("meta"), kwargs.get("mediainfo"), facts.organized_episodes,
+                )
+        timestamp = kwargs.get("current_time")
+        if isinstance(timestamp, datetime):
+            kwargs["current_time"] = timestamp.strftime("%Y-%m-%d %H:%M:%S")
+        return self._builder.build(aggregate_music_album=True, **kwargs)
+
+    @staticmethod
+    def _organized_range(meta: MetaBase | None, media: MediaInfo | MusicInfo | None, numbers: list[int]) -> str | None:
+        """
+        按实际入库集号生成季集范围，排序不能修改作业管理器持有的列表。
+        """
+        if not meta or not media or media.type != MediaType.TV:
+            return None
+        season = meta.season or ""
+        return f"{season} {format_ranges(numbers.copy())}" if season and numbers else season
+
 
 # 同时限制节点、深度与文本总量，防止小容器嵌套和共享引用放大投影成本。
 MAX_CONTEXT_ITEMS = 10000
@@ -129,6 +193,26 @@ def media_display_ids(media: MediaInfo) -> dict[str, Any]:
     return ids
 
 
+def check_episode_range(meta: MetaBase) -> None:
+    """
+    在读取集号列表或间接展开列表的计算属性之前校验季集规模。
+
+    :param meta: 文件或历史记录解析出的元数据
+    :raises ValueError: 离散集号或连续季集范围超过节点预算
+    """
+    if meta._explicit_episodes is not None and len(meta._explicit_episodes) > MAX_CONTEXT_ITEMS:
+        raise ValueError("模板离散集号超过限制")
+    for start, end in ((meta.begin_season, meta.end_season), (meta.begin_episode, meta.end_episode)):
+        if start is not None and end is not None and abs(end - start) >= MAX_CONTEXT_ITEMS:
+            raise ValueError("模板季集区间超过限制")
+
+
+class _ProjectionLimit(ValueError):
+    """
+    单次投影预算已耗尽。仅变量目录允许省略整个根变量，其他数据错误仍需上报。
+    """
+
+
 class _ContextProjection:
     """
     持有单次上下文复制的预算和祖先引用，不跨渲染共享状态。
@@ -138,6 +222,7 @@ class _ContextProjection:
     :ivar items: 剩余节点数
     :ivar text: 剩余文本字符数
     :ivar active: 当前递归路径中的原对象标识
+    :ivar integer_keys: 仅预览记录投影副本中的整数键，渲染结束后转换成 JSON 键
     """
 
     def __init__(self) -> None:
@@ -149,6 +234,7 @@ class _ContextProjection:
         self.items = MAX_CONTEXT_ITEMS
         self.text = MAX_TEXT_LENGTH
         self.active: set[int] = set()
+        self.integer_keys: list[tuple[dict[Any, Any], int]] | None = None
 
     def project(self, value: Any, depth: int = 0) -> Any:
         """
@@ -156,7 +242,7 @@ class _ContextProjection:
         """
         self.items -= 1
         if self.items < 0 or depth > MAX_CONTEXT_DEPTH:
-            raise ValueError("模板上下文超过节点或深度限制")
+            raise _ProjectionLimit("模板上下文超过节点或深度限制")
         if value is None or type(value) in (bool, float):
             return value
         if type(value) is int:
@@ -166,7 +252,7 @@ class _ContextProjection:
         if type(value) is str:
             self.text -= len(value)
             if self.text < 0:
-                raise ValueError("模板上下文文本超过限制")
+                raise _ProjectionLimit("模板上下文文本超过限制")
             return value
         if id(value) in self.active:
             raise ValueError("模板上下文包含循环引用")
@@ -186,7 +272,7 @@ class _ContextProjection:
             return self.project({"name": value.name, "value": value.value}, depth + 1)
         if type(value) in (dict, list, tuple):
             if len(value) > MAX_CONTEXT_ITEMS:
-                raise ValueError("模板上下文容器超过限制")
+                raise _ProjectionLimit("模板上下文容器超过限制")
             if type(value) is dict:
                 return self._mapping(value, depth)
             return [self.project(item, depth + 1) for item in value]
@@ -299,13 +385,17 @@ class _ContextProjection:
         """
         普通字典由调用方提供展示内容，嵌套私有键不可读，内部业务对象仍按实际类型投影。
         """
-        result = {}
+        result: dict[Any, Any] = {}
         for key, item in value.items():
             if type(key) not in (str, int):
                 raise ValueError("模板字典键类型不受支持")
             if depth and type(key) is str and key.startswith("_"):
                 continue
             self.project(key, depth + 1)
+            if type(key) is int and self.integer_keys is not None:
+                if str(key) in value:
+                    raise ValueError("模板字典中的整数键与字符串键在 JSON 中重名")
+                self.integer_keys.append((result, key))
             result[key] = self.project(item, depth + 1)
         return result
 
@@ -316,14 +406,8 @@ class _ContextProjection:
         """
         if type(value) is MediaInfo and value.vote_average and abs(value.vote_average) > MAX_TEXT_LENGTH:
             raise ValueError("模板媒体评分超过限制")
-        if type(value) not in (MetaBase, MetaVideo, MetaAnime, MetaMusic):
-            return
-        explicit_episodes = value._explicit_episodes
-        if explicit_episodes is not None and len(explicit_episodes) > MAX_CONTEXT_ITEMS:
-            raise ValueError("模板离散集号超过限制")
-        for start, end in ((value.begin_season, value.end_season), (value.begin_episode, value.end_episode)):
-            if start is not None and end is not None and abs(end - start) > MAX_CONTEXT_ITEMS:
-                raise ValueError("模板季集区间超过限制")
+        if isinstance(value, MetaBase):
+            check_episode_range(value)
 
 
 def project_context(context: dict[str, Any]) -> dict[str, Any]:
@@ -347,30 +431,45 @@ def project_context(context: dict[str, Any]) -> dict[str, Any]:
 
 class TemplateSnapshot:
     """
-    预览和试发共用的展示快照。来源数据在目录中被裁剪时，按实际引用的变量重新计算预算。
+    预览与试发共用的有界变量目录。渲染所需数据不能因目录预算不足而被截断。
 
     :ivar values: 通过类型和规模检查的独立展示数据
-    :ivar complete: 目录是否保留了预算允许的全部来源字段
+    :ivar _sources_complete: 来源字段是否全部适配目录预算
+    :ivar _integer_keys: 渲染后需要转换的整数键及其所在字典
     """
 
     def __init__(self, context: dict[str, Any], overrides: dict[str, Any]) -> None:
         """
-        投影本次预览的变量目录。
+        先校验手填值，超限的普通根变量整项省略，剩余预算用于来源数据。
 
-        :param context: 已合并手填值的本次通知上下文
-        :param overrides: 手填值，详情链接同时覆盖对象属性
+        :param context: 已合并覆盖值的本次通知上下文
+        :param overrides: 用户手填值，超过预算时拒绝整个请求
         """
         self._context = context
         self._overrides = overrides
+        self._integer_keys: list[tuple[dict[Any, Any], int]] = []
         projection = _ContextProjection()
-        self.values: dict[str, Any] = projection.project(context)
+        projection.integer_keys = self._integer_keys
+        self.values: dict[str, Any] = projection.project(overrides)
+        for name, value in context.items():
+            if name in overrides:
+                continue
+            items, text, keys = projection.items, projection.text, len(self._integer_keys)
+            sources = len(projection.sources)
+            try:
+                projection.project(name, 1)
+                self.values[name] = projection.project(value, 1)
+            except _ProjectionLimit:
+                projection.items, projection.text = items, text
+                del self._integer_keys[keys:]
+                del projection.sources[sources:]
         projection.add_sources()
-        self.complete = projection.sources_complete
+        self._sources_complete = projection.sources_complete
         self._apply_links(self.values)
 
     def _apply_links(self, values: dict[str, Any]) -> None:
         """
-        只在投影副本同步手填链接，清空时移除原链接。
+        只在投影副本同步手填链接，清空时移除原链接，目录省略的对象不补造局部数据。
 
         :param values: 预览目录或单个模板字段的展示快照
         """
@@ -391,11 +490,25 @@ class TemplateSnapshot:
 
     def for_render(self, required: set[str]) -> dict[str, Any]:
         """
-        用与正式通知相同的预算投影单个字段需要的数据。
+        目录裁剪了来源数据或省略了引用的根变量时，按正式通知的单字段预算重新投影。
 
         :param required: 当前模板实际引用的根变量名
-        :return: 当前字段可读取的展示数据
+        :return: 可供沙箱读取的独立展示数据
+        :raises ValueError: 当前字段所需数据超限或不受支持
         """
+        if self._sources_complete and all(name in self.values or name not in self._context for name in required):
+            return self.values
         values = project_context({name: value for name, value in self._context.items() if name in required})
         self._apply_links(values)
         return values
+
+    def response_values(self) -> dict[str, Any]:
+        """
+        完成全部模板渲染后，将快照中的整数季号等转换为 JSON 对象键。
+
+        :return: 可提交给预览响应校验的快照，不再用于渲染
+        """
+        for mapping, key in self._integer_keys:
+            mapping[str(key)] = mapping.pop(key)
+        self._integer_keys.clear()
+        return self.values

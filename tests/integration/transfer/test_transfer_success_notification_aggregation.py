@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.application.configuration import ChainRuntimeConfig
+from app.application.messaging.message import MessageTemplateHelper, TemplateHelper
 from app.application.transfer.execution import TransferExecutionCheckpoint, TransferSettlementResult
 from app.application.transfer.jobs import JobManager
 from app.application.transfer.models import TransferTask
@@ -25,6 +26,7 @@ from app.domain.metainfo import MetaInfo
 from app.runtime.config import ConfigModel
 from app.runtime.loop import main_loop_registry
 from app.schemas.file import FileItem
+from app.schemas.notification import NotificationTemplate
 from app.schemas.transfer import TransferInfo
 from app.schemas.types import ContentType, EventType, MediaType, MessageType, SystemConfigKey
 from tests.support.transfer.files import make_transfer_chain
@@ -260,7 +262,20 @@ def test_single_file_workflow_notification_policy(chain, monkeypatch, manual, so
     assert not owner._scrape_batches
 
 
-def test_monitor_episode_batches_merge_after_last_completion(chain, monkeypatch):
+@pytest.fixture
+def dispatched(chain, monkeypatch):
+    """
+    用正式发送入口渲染默认模板，在路由边界截获结果，避免读写全局配置和缓存。
+    """
+    monkeypatch.setattr(MessageTemplateHelper, "_get_template", lambda _message: NotificationTemplate())
+    monkeypatch.setattr(TemplateHelper(), "cache", {})
+    chain.messageoper = Mock()
+    chain._dispatch_notification_steps = Mock()
+    chain.post_message.side_effect = TransferChain.post_message.__get__(chain)
+    return chain._dispatch_notification_steps
+
+
+def test_monitor_episode_batches_merge_after_last_completion(chain, monkeypatch, dispatched):
     """
     13 个间隔十秒的单文件批次只在末集静默三十秒后发一条季集汇总。
     """
@@ -286,7 +301,8 @@ def test_monitor_episode_batches_merge_after_last_completion(chain, monkeypatch)
     loop.advance(1)
     chain.post_message.assert_called_once()
     context = chain.post_message.call_args.kwargs
-    assert context["season_episode"] == "S01 E01-E13"
+    rendered = dispatched.call_args.args[0]
+    assert rendered.title == "Show (2026) S01 E01-E13 已入库"
     assert context["transferinfo"].file_count == 13
     assert context["transferinfo"].total_size == 1300
     assert chain.post_message.call_args.args[0].title is None
@@ -404,7 +420,7 @@ def test_movie_batch_uses_same_success_aggregation(chain):
     assert chain.post_message.call_count == 1
 
 
-def test_television_batch_retains_season_episode_range(chain):
+def test_television_batch_retains_season_episode_range(chain, dispatched):
     """
     影视汇总保留季集范围，不把不同季混合。
     """
@@ -416,7 +432,8 @@ def test_television_batch_retains_season_episode_range(chain):
     chain.success_notification_aggregator.release_batch("batch")
     message = chain.post_message.call_args.args[0]
     assert message.title is None and message.text is None
-    assert chain.post_message.call_args.kwargs["season_episode"] == "S01 E01-E02"
+    rendered = dispatched.call_args.args[0]
+    assert rendered.title == "Show (2026) S01 E01-E02 已入库"
 
 
 def test_mixed_outcomes_preserve_each_history_event_and_only_count_success(chain, monkeypatch):
@@ -684,8 +701,9 @@ def test_bluray_directory_transfer_reports_real_size_in_aggregated_notification(
     assert message.text == "共3个文件，大小：2.0K"
 
 
+@pytest.mark.parametrize("television", [False, True])
 def test_non_aggregated_notification_preserves_directory_total_size_when_jobview_zero(
-    chain, monkeypatch,
+    chain, monkeypatch, dispatched, television,
 ):
     """
     关闭成功通知聚合且源目录无法再统计大小时，结算通知保留执行结果累计的字节数。
@@ -705,8 +723,8 @@ def test_non_aggregated_notification_preserves_directory_total_size_when_jobview
     monkeypatch.setattr("app.chain.transfer.settlement.clear_transfer_failures", Mock())
 
     root = FileItem(storage="alist", path="/downloads/Odyssey.2026", name="Odyssey.2026", type="dir")
-    meta = MetaInfo("The.Odyssey.2026.2160p.UHD.Blu-ray")
-    mediainfo = MediaInfo(title="奥德赛", year="2026", type=MediaType.MOVIE, tmdb_id=99999)
+    meta = MetaInfo("Show.S02E03" if television else "The.Odyssey.2026.2160p.UHD.Blu-ray")
+    mediainfo = MediaInfo(title="奥德赛", year="2026", type=MediaType.TV if television else MediaType.MOVIE, tmdb_id=99999)
     task = TransferTask(
         fileitem=root,
         meta=meta,
@@ -737,3 +755,6 @@ def test_non_aggregated_notification_preserves_directory_total_size_when_jobview
 
     chain.post_message.assert_called_once()
     assert chain.post_message.call_args.kwargs["transferinfo"].total_size == 4096
+    rendered = dispatched.call_args.args[0]
+    assert rendered.title == ("奥德赛 (2026) S02 E03 已入库" if television else "奥德赛 (2026) 已入库")
+    assert "大小：4.0K" in rendered.text

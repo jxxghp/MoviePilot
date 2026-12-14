@@ -622,13 +622,10 @@ def render_field(
     token = _BUDGET.set(_Budget())
     try:
         field = compile_field(source, autoescape=autoescape) if isinstance(source, str) else source
+        required = meta.find_undeclared_variables(field.tree)
         if type(context) is TemplateSnapshot:
-            safe_context = (
-                context.values if context.complete else context.for_render(meta.find_undeclared_variables(field.tree))
-            )
+            safe_context = context.for_render(required)
         elif type(context) is dict:
-            # 正式通知只投影实际引用的变量，未使用的完整季集对象不消耗展示预算。
-            required = meta.find_undeclared_variables(field.tree)
             safe_context = project_context({name: value for name, value in context.items() if name in required})
         else:
             raise ValueError("模板上下文必须是对象")

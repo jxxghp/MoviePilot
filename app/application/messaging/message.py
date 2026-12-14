@@ -36,7 +36,12 @@ from typing import (
 from jinja2 import Template
 
 from app.application.configuration import get_chain_runtime_config_snapshot, get_configured_system_config
-from app.application.messaging.template.context import media_display_ids
+from app.application.messaging.template.context import (
+    NotificationContextBuilder,
+    NotificationFacts,
+    check_episode_range,
+    media_display_ids,
+)
 from app.application.messaging.template.render import TemplateRenderError, render_content
 from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
 from app.domain.meta.metabase import MetaBase
@@ -355,6 +360,8 @@ class TemplateContextBuilder:
         :return: 渲染上下文字典
         """
         context: Dict[str, Any] = {}
+        if aggregate_music_album and isinstance(meta, MetaBase):
+            check_episode_range(meta)
         self._add_episode_details(context, meta, episodes_info)
         self._add_media_info(context, mediainfo, aggregate_music_album)
         if aggregate_music_album and mediainfo:
@@ -848,6 +855,7 @@ class TemplateHelper(metaclass=SingletonClass):
         初始化模板上下文构建器和短期渲染缓存。
         """
         self.builder = TemplateContextBuilder()
+        self.notification_builder = NotificationContextBuilder(self.builder)
         self.cache = TTLCache(region="notification", maxsize=100, ttl=600)
 
     @staticmethod
@@ -1099,7 +1107,8 @@ class MessageTemplateHelper:
         scene = message.ctype.value if message.ctype else "unknown"
         try:
             helper = TemplateHelper()
-            context = helper.builder.build(aggregate_music_album=True, **kwargs)
+            facts = args[0] if args and isinstance(args[0], NotificationFacts) else None
+            context = helper.notification_builder.build(message.ctype, facts, **kwargs)
             rendered = MessageTemplateHelper._render_scene(message, context, scene)
         except Exception:
             # 通知在业务提交前冻结，上游展示数据异常不能中断下载历史或订阅写入。

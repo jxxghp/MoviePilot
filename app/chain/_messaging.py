@@ -19,6 +19,7 @@ from app.application.messaging.delivery import (
     publish_notification_progress,
 )
 from app.application.messaging.message import MessageTemplateHelper, apply_message_reply
+from app.application.messaging.template.context import NotificationFacts
 from app.application.notification import get_notification_missing_user_policy, get_notification_switch
 from app.application.security.user import ChainUserRepository
 from app.chain._contracts import ChainRuntimeMixinHost
@@ -253,11 +254,14 @@ def _render_notification_message(
     """
     使用同步和异步入口共用的上下文规范化并渲染通知。
     """
-    kwargs.setdefault("current_time", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     if message is None:
         return None
+    if "current_time" not in kwargs:
+        kwargs["current_time"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # 只有宿主的类型化参数离开投递字典，插件同名展示变量仍原样传递。
+    facts = kwargs.pop("_notification_facts") if isinstance(kwargs.get("_notification_facts"), NotificationFacts) else None
     return MessageTemplateHelper.render(
-        message=message,
+        message, facts,
         meta=meta,
         mediainfo=mediainfo,
         torrentinfo=torrentinfo,

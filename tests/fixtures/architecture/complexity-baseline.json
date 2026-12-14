@@ -61,7 +61,7 @@
       "app/chain/transfer/queue.py:TransferQueueOwner.process": 16,
       "app/chain/transfer/request.py:_TransferCandidatePlanner._plan_file_items": 22,
       "app/chain/transfer/retry.py:FailedRetryMixin._re_transfer": 21,
-      "app/chain/transfer/settlement.py:TransferSettlementOwner._TransferChain__default_callback": 18,
+      "app/chain/transfer/settlement.py:TransferSettlementOwner._TransferChain__default_callback": 16,
       "app/chain/transfer/workflow.py:TransferWorkflowOwner._build_transfer_tasks": 32,
       "app/chain/transfer/workflow.py:TransferWorkflowOwner._collect_transfer_candidates": 16,
       "app/chain/transfer/workflow.py:TransferWorkflowOwner._execute_transfer_tasks": 18,

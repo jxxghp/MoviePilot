@@ -254,6 +254,61 @@ def test_notification_renders_caller_variables_and_projects_nested_objects(notif
     assert helper.get_cache_context(result.to_dict())["related"] is related
 
 
+@pytest.mark.parametrize(("scene", "facts", "variable"), [
+    (ContentType.SubscribeComplete, {"best_version": 1}, "msgstr"),
+    (ContentType.DownloadAdded, {"download_time": "2026-04-01 17:23:04"}, "current_time"),
+    (ContentType.OrganizeSuccess, {"organized_episodes": [3, 1]}, "season_episode"),
+])
+def test_scene_defaults_respect_plugin_values(monkeypatch, scene, facts, variable) -> None:
+    """
+    插件显式展示值优先于场景推导值，同名 scene 变量仍可由插件使用。
+    """
+    from app.application.messaging.template.context import NotificationFacts
+    from app.schemas.notification import NotificationTemplate
+
+    template = NotificationTemplate(title="{{ scene }} {{ facts }}", text="{{ " + variable + " }}")
+    monkeypatch.setattr(MessageTemplateHelper, "_get_template", lambda _message: template)
+    monkeypatch.setattr(TemplateHelper(), "cache", {})
+    result = MessageTemplateHelper.render(
+        Message(ctype=scene), NotificationFacts(best_version=1, organized_episodes=[3, 1]),
+        scene="自定义", facts="业务", **facts, **{variable: "手填"},
+    )
+    assert (result.title, result.text) == ("自定义 业务", "手填")
+    context = TemplateHelper().get_cache_context(result.to_dict())
+    assert all(context[key] == value for key, value in facts.items())
+
+
+@pytest.mark.parametrize("scene", [ContentType.SubscribeComplete, ContentType.DownloadAdded, ContentType.OrganizeSuccess])
+def test_post_message_preserves_plugin_scene_names(monkeypatch, scene) -> None:
+    """
+    普通插件字符串不能被当成洗版、下载时间或整理集号，也不能丢失同名展示值。
+    """
+    from unittest.mock import Mock
+
+    from app.chain.message import MessageChain
+    from app.domain.meta.metavideo import MetaVideo
+    from app.schemas.notification import NotificationTemplate
+    from app.schemas.types import MediaType
+
+    template = NotificationTemplate(
+        title="{{ best_version }} {{ download_time }} {{ organized_episodes }} {{ _notification_facts }}",
+        text="{{ msgstr|default('无') }} {{ season_episode }}",
+    )
+    monkeypatch.setattr(MessageTemplateHelper, "_get_template", lambda _message: template)
+    monkeypatch.setattr(TemplateHelper(), "cache", {})
+    chain = object.__new__(MessageChain)
+    chain.messageoper = Mock()
+    chain._dispatch_notification_steps = Mock()
+    chain.post_message(
+        Message(ctype=scene), meta=MetaVideo("Show.S01E02"), mediainfo=MediaInfo(title="Show", type=MediaType.TV),
+        best_version="普通", download_time="昨晚", organized_episodes="前两集", _notification_facts="来源",
+    )
+    sent = chain._dispatch_notification_steps.call_args.args[0]
+    assert sent.title == "普通 昨晚 前两集 来源"
+    assert sent.text == ("订阅 S01E02" if scene == ContentType.SubscribeComplete else "无 S01E02")
+    assert chain._dispatch_notification_steps.call_args.kwargs["kwargs"]["_notification_facts"] == "来源"
+
+
 def test_business_context_failure_preserves_delivery_and_freezes_notice(monkeypatch) -> None:
     """
     元数据构建失败时保留业务绑定并冻结可发送的提示，以便业务事务继续。
