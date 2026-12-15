@@ -141,16 +141,92 @@ def test_save_validation_rejects_static_html_and_accepts_dynamic_html_template()
 
 @pytest.mark.parametrize("source", [
     "{% if title_year %}<script>执行</script>{% endif %}",
-    '<p>{{ title_year|safe }}</p>',
+    "<p>{{ '<script>执行</script>' | safe }}</p>",
+    '''{{ '<a href="%s">未格式化</a>' | safe }}''',
+    '''{{ '<ol start="{0}"><li>未格式化</li></ol>' | safe }}''',
+    '''{{ '<a href="relative/%s">静态相对地址</a>' | safe | format(title_year) }}''',
     '{% autoescape false %}<p>{{ title_year }}</p>{% endautoescape %}',
     '<a href="{{ title_year }}" onclick="bad()">详情</a>',
 ])
 def test_save_rejects_html_bypasses_even_in_jinja_branches(source: str) -> None:
     """
-    保存边界检查所有静态分支的白名单，禁止关闭转义或使用 safe。
+    保存时检查所有静态分支与显式标记的字面量，禁止关闭自动转义。
     """
     with pytest.raises(ValueError):
         validate_templates({"downloadAdded": {"rich_message": source}})
+
+
+def test_safe_fragments_keep_html_and_other_values_remain_escaped() -> None:
+    """
+    显式标记的片段可在列表中插入，普通变量及受信格式串中的动态参数仍自动转义。
+    """
+    source = "<ul>{{ fragment | safe }}</ul>{{ '<b>%s</b>' | safe | format(title) }} {{ title }}"
+    fields = {"rich_message": source}
+    assert validate_templates({"downloadAdded": fields}) == {"downloadAdded": fields}
+    assert _render_html(source, {"fragment": "<li>电影</li>", "title": "A&B"}) == (
+        "<ul><li>电影</li></ul><b>A&amp;B</b> A&amp;B"
+    )
+
+
+@pytest.mark.parametrize("source", [
+    "<details>{{ header | safe }}正文</details>",
+    "{% set heading = header | safe %}<details>{{ heading }}正文</details>",
+])
+def test_safe_heading_uses_its_insertion_context(source: str) -> None:
+    """
+    直接输出和赋值后的标题片段按相同规则保存，实际内容仍须提供合法标题。
+    """
+    assert validate_templates({"downloadAdded": {"rich_message": source}})
+    assert _render_html(source, {"header": "<summary>标题</summary>"}) == (
+        "<details><summary>标题</summary>正文</details>"
+    )
+    with pytest.raises(TemplateRenderError, match="summary"):
+        _render_html(source, {"header": "<b>标题</b>"})
+
+
+@pytest.mark.parametrize(("source", "value", "expected"), [
+    ('''{{ '<ol start="%s"><li>项目</li></ol>' | safe | format(value) }}''', 3, '<ol start="3"><li>项目</li></ol>'),
+    ('''{{ '<a href="%s">详情</a>' | safe | format(value) }}''', 'https://example.org/film',
+     '<a href="https://example.org/film">详情</a>'),
+    ('''{{ '<img src="%s">' | safe | format(value) }}''', 'https://example.org/cover.jpg',
+     '<img src="https://example.org/cover.jpg">'),
+    ('''{{ ('<a href="%(url)s">详情</a>' | safe) % dict(url=value) }}''', 'https://example.org/',
+     '<a href="https://example.org/">详情</a>'),
+    ('''{{ ('<ol start="{0}"><li>项目</li></ol>' | safe).format(value) }}''', 3, '<ol start="3"><li>项目</li></ol>'),
+    ('''{% set fmt = '<a href="{url}">详情</a>' | safe %}{{ fmt.format_map(dict(url=value)) }}''',
+     'https://example.org/', '<a href="https://example.org/">详情</a>'),
+])
+def test_safe_format_attributes_use_rendered_values(source: str, value: object, expected: str) -> None:
+    """
+    受信格式串的动态属性在保存时保留占位语义，最终按链接或编号规则复验。
+    """
+    assert validate_templates({"downloadAdded": {"rich_message": source}})
+    assert _render_html(source, {"value": value}) == expected
+    with pytest.raises(TemplateRenderError, match="href|src|start"):
+        _render_html(source, {"value": "无效值"})
+
+
+def test_html_format_methods_escape_dynamic_values() -> None:
+    """
+    显式受信格式片段的内容保留结构，普通动态值在各种格式化写法下均转义一次。
+    """
+    source = "{{ ('<b>{0}</b>' | safe).format(title) }} {{ ('<i>%(title)s</i>' | safe) % dict(title=title) }}"
+    assert _render_html(source, {"title": "A&B"}) == "<b>A&amp;B</b> <i>A&amp;B</i>"
+
+
+@pytest.mark.parametrize("fragment", [
+    "<script>坏</script>", '<a href="javascript:bad">点击</a>', '<b onclick="bad()">值</b>', "<b>未闭合",
+])
+def test_safe_cannot_skip_final_html_validation(fragment: str) -> None:
+    """
+    动态标记仍须在实际输出中通过标签、链接、属性和嵌套检查，预览与投递均不返回部分结果。
+    """
+    source = "<p>{{ fragment | safe }}</p>"
+    for draft in (True, False):
+        with pytest.raises(TemplateRenderError) as error:
+            render_content(Message(ctype=ContentType.DownloadAdded), NotificationTemplate(rich_message=source),
+                           {"fragment": fragment}, validate_draft=draft)
+        assert error.value.diagnostic.field == "rich_message"
 
 
 @pytest.mark.parametrize("mode", ["first", "second", "third"])
@@ -244,6 +320,7 @@ def test_save_allows_conditional_structure_and_runtime_checks_selected_branch() 
     "{% if enabled %}<p>合法</p>{% else %}<details><p>缺少标题</p></details>{% endif %}",
     "{% raw %}<details>{# 原样保留的正文 #}<summary>标题</summary></details>{% endraw %}",
     "{% macro unused() %}<b>正文</b>{% endmacro %}<details><p>缺少标题</p></details>",
+    "{% set unused = header | safe %}<details><p>缺少标题</p></details>",
 ])
 def test_jinja_does_not_disable_static_html_structure_checks(source: str) -> None:
     """

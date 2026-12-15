@@ -101,10 +101,13 @@ def _draft(**changes):
     return request
 
 
-@pytest.mark.parametrize("source", ["{{ 'abc' | truncate(0) }}", "{{ {'a': 1} | random }}"])
-def test_preview_reports_native_filter_errors_without_sending(client, preview_service, source):
+@pytest.mark.parametrize("source", [
+    "{{ 'abc' | truncate(0) }}", "{{ {'a': 1} | random }}",
+    "{% set d = dict(a=1, b=2) %}{% for k, v in d.items() %}{% do d.pop(k) %}{% endfor %}",
+])
+def test_preview_reports_native_render_errors_without_sending(client, preview_service, source: str) -> None:
     """
-    合法语法的过滤器参数错误仍返回字段诊断，试发不得调用真实发送入口。
+    过滤器参数错误和迭代中修改字典均返回字段诊断，试发不得调用真实发送入口。
     """
     request = _draft(template={"text": source})
     for route in ("preview", "test"):
@@ -538,7 +541,7 @@ def test_catalog_paths_render_original_keys_and_keep_range_callable(client, prev
     media = MediaInfo(title="剧集", type=MediaType.TV, media_source="themoviedb", media_id="42", season_years={3: "2026"})
     media.tmdb_info = {"artist-credit": [{"name": "艺人"}], "items": {"3": "第三项"}, 'a."b': "引号"}
     preview_service[4].return_value = media
-    overrides = {"range": "1-3", "bad-key": "保留原值"}
+    overrides = {"range": "1-3", "namespace": 1, "dict": 2, "cycler": 3, "joiner": 4, "lipsum": 5, "bad-key": "保留原值"}
     request = _draft(template_type="subscribeAdded", context={"record_id": 11, "overrides": overrides})
     data = client.post("/system/notification/template/preview", json=request).json()["data"]
     paths = data["variables"]
@@ -557,6 +560,38 @@ def test_catalog_paths_render_original_keys_and_keep_range_callable(client, prev
     tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
     assert tested["accepted"] and tested["preview"]["message"]["title"] == "012"
     assert preview_service[3].await_args.args[0].text == "2026 艺人 第三项 引号"
+
+
+def test_local_template_state_is_shared_by_save_preview_and_test(client, preview_service, saved_settings):
+    """
+    同一模板经保存、预览与试发得到相同结果，局部追加不改写响应目录或试发上下文。
+    """
+    state, _, _publish = saved_settings
+    revision = build_setting_revision(state["value"])
+    template = {
+        "title": "{% do tags.append('乙') %}{{ '评分 %.1f' | format(score) }} {{ tags | join('/') }}",
+        "text": (
+            "{% set ns = namespace(names=[]) %}{% set c = cycler('甲', '乙') %}"
+            "{% for part in names.split(',') %}{% if not part.strip() %}{% continue %}{% endif %}"
+            "{% do ns.names.append(c.next() ~ part.strip()) %}{% if ns.names | length == 2 %}{% break %}{% endif %}{% endfor %}"
+            "{{ dict(labels=ns.names) | attr('labels') | join('/') }}"
+        ),
+        "rich_message": "{{ '<b>评分</b>' | safe }} {{ score }} {{ tags | join('/') }}",
+    }
+    saved = client.post(f"/system/setting/NotificationTemplates?expected_revision={revision}",
+                        json={"downloadAdded": template}).json()
+    assert saved["success"] and state["value"]["downloadAdded"] == template
+    overrides = {"names": " 电影, , 剧集 ,忽略", "score": 8.25, "tags": ["甲"]}
+    request = _draft(format="rich", template=template, context={"overrides": overrides})
+    preview = client.post("/system/notification/template/preview", json=request).json()["data"]
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] and tested["preview"] == preview
+    sent = preview_service[3].await_args.args[0]
+    assert preview["message"]["title"] == sent.title == "评分 8.2 甲/乙"
+    assert preview["message"]["text"] == sent.text == "甲电影/乙剧集"
+    assert preview["message"]["html"] == sent.rich_message == "<b>评分</b> 8.25 甲"
+    assert preview["variable_values"]["names"] == overrides["names"]
+    assert preview["variable_values"]["tags"] == ["甲"]
 
 
 def test_html_preview_and_test_return_safe_html_fallback_and_protocol_chunks(client, preview_service):

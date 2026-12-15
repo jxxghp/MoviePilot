@@ -12,7 +12,13 @@ from jinja2 import TemplateError, TemplateSyntaxError, nodes
 
 from app.application.messaging.template.context import TemplateSnapshot
 from app.application.messaging.template.defaults import DEFAULT_TEMPLATES
-from app.application.messaging.template.sandbox import CompiledTemplateField, compile_field, lex_source, render_field
+from app.application.messaging.template.sandbox import (
+    CompiledTemplateField,
+    compile_field,
+    iter_safe_literals,
+    lex_source,
+    render_field,
+)
 from app.domain.html import TelegramRichHtmlError, validate_telegram_rich_html
 from app.schemas.message import Message
 from app.schemas.notification import NotificationTemplate, TemplateDiagnostic
@@ -227,7 +233,7 @@ def _html_validation_source(source: str, marker: str) -> str:
 
 def _has_generated_markup(tree: nodes.Template) -> bool:
     """
-    找出实际用于渲染的宏或捕获块；这些片段的父子关系取决于插入位置。
+    找出实际用于渲染的宏、捕获块或显式 HTML 片段，其父子关系取决于插入位置。
 
     :param tree: 已通过语法校验的模板树
     :return: 模板是否可能用 Jinja 生成结构标记
@@ -237,8 +243,19 @@ def _has_generated_markup(tree: nodes.Template) -> bool:
                      if isinstance(block.target, nodes.Name))
     if tree.find(nodes.CallBlock) is not None:
         return True
-    return any(name.name in fragments for output in tree.find_all(nodes.Output)
-               for name in output.find_all(nodes.Name))
+
+    def uses_fragment(node: nodes.Node) -> bool:
+        """
+        识别直接标记的片段和对已有片段的读取，排除赋值目标自身。
+        """
+        return any(item.name == "safe" for item in node.find_all(nodes.Filter)) or any(
+            name.ctx == "load" and name.name in fragments for name in node.find_all(nodes.Name)
+        )
+
+    for assignment in tree.find_all(nodes.Assign):
+        if isinstance(assignment.target, nodes.Name) and uses_fragment(assignment):
+            fragments.add(assignment.target.name)
+    return any(uses_fragment(output) for output in tree.find_all(nodes.Output))
 
 
 def _validate_html_source(source: str, tree: nodes.Template) -> None:
@@ -258,6 +275,11 @@ def _validate_html_source(source: str, tree: nodes.Template) -> None:
     marker = next(chr(point) for point in range(0xF0000, 0xFFFFE) if chr(point) not in used)
     check_structure = not _has_generated_markup(tree)
     try:
+        # 字面量片段不在词法正文中，保存时仍检查其标签和属性，插入后的结构由最终正文校验。
+        for literal in iter_safe_literals(tree, marker):
+            if literal.strip():
+                candidate = _html_validation_source(literal, marker) if marker in literal else literal
+                validate_telegram_rich_html(candidate, check_structure=False, allow_empty=True)
         for variant in _html_validation_variants(source, marker):
             if variant.strip():
                 candidate = _html_validation_source(variant, marker)
@@ -334,7 +356,7 @@ def _render_field(
     rich_message_format: str,
 ) -> str:
     """
-    使用只读展示投影和字段预算生成文字，并归一化失败诊断。
+    使用独立展示投影和字段预算生成文字，并归一化失败诊断。
 
     :param field: 用于定位诊断的通知文字字段
     :param source: 字段的 Jinja 源码或本次草稿已校验的编译结果
@@ -349,7 +371,8 @@ def _render_field(
             context,
             autoescape=field == "rich_message" and rich_message_format == "html",
         )
-    except (TemplateError, ValueError, TypeError, AttributeError, ArithmeticError, LookupError, AssertionError, RecursionError) as error:
+    except (TemplateError, ValueError, TypeError, AttributeError, ArithmeticError, LookupError, AssertionError, RuntimeError) as error:
+        # 迭代中增删字典键和递归超限都由 Python 抛出运行时错误，统一生成字段诊断。
         diagnostic = TemplateDiagnostic(
             field=field,
             message="模板语法错误" if isinstance(error, TemplateSyntaxError) else "模板渲染失败或输出超过限制",
