@@ -11,7 +11,7 @@ TemplateContextBuilder 的并发安全单元测试。
 import threading
 
 from app.application.messaging.message import TemplateContextBuilder, TemplateHelper
-from app.domain.context import MediaInfo, TorrentInfo
+from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.metainfo import MetaInfo
 from app.modules.filemanager.transhandler import TransHandler
@@ -466,13 +466,75 @@ def test_build_season_poster_falls_back_to_default_tmdb_domain_when_unconfigured
     )
 
 
+def test_build_exposes_music_album_type_and_secondary_types(monkeypatch) -> None:
+    """
+    音乐重命名与通知上下文应暴露 album_type 与 secondary_types，支持优先级合并与字符清理。
+    """
+    from app.application.configuration import ChainRuntimeConfig
+
+    monkeypatch.setattr(
+        "app.application.messaging.message.get_chain_runtime_config_snapshot",
+        lambda: ChainRuntimeConfig(
+            media_extensions=(),
+            music_metadata_to_simplified=True,
+        ),
+    )
+
+    # 1) 仅提供 MetaMusic 时直接读取标签解析出的发行主副类型，清理非法路径字符并去重
+    tag_meta = MetaMusic(
+        title="破茧",
+        artists=["张韶涵"],
+        album="破茧",
+        album_artist="张韶涵",
+        year=2020,
+        album_type=" Single ",
+        secondary_types=["Mixtape/Street", "Live", "Live", "  "],
+    )
+    meta_ctx = TemplateContextBuilder().build(meta=tag_meta)
+    assert meta_ctx["album_type"] == "Single"
+    assert meta_ctx["secondary_types"] == ["Mixtape／Street", "Live"]
+
+    # 2) MusicInfo 已识别发行类型时优先于标签，缺失时回退标签，且不受简繁转换改写
+    recognized = MusicInfo(
+        media_source="musicbrainz",
+        media_id="rg-ep-1",
+        music_type="album",
+        title="精选EP",
+        artists=["張韶涵"],
+        album="精選EP",
+        album_artist="張韶涵",
+        year=2010,
+        album_type="EP",
+        secondary_types=["Compilation", "Soundtrack"],
+    )
+    merged_ctx = TemplateContextBuilder().build(meta=tag_meta, mediainfo=recognized)
+    assert merged_ctx["album_type"] == "EP"
+    assert merged_ctx["secondary_types"] == ["Compilation", "Soundtrack"]
+    assert merged_ctx["album_artist"] == "张韶涵"
+
+    # 3) MusicInfo 未携带发行类型时回退保留 MetaMusic 中的主副类型
+    partial_info = MusicInfo(
+        title="破茧",
+        artists=["张韶涵"],
+        album="破茧",
+        year=2020,
+    )
+    fallback_ctx = TemplateContextBuilder().build(meta=tag_meta, mediainfo=partial_info)
+    assert fallback_ctx["album_type"] == "Single"
+    assert fallback_ctx["secondary_types"] == ["Mixtape／Street", "Live"]
+
+    # 4) 仅提供 MusicInfo 且未配置发行类型时过滤掉空的 album_type，secondary_types 保留空列表
+    empty_info = MusicInfo(title="无类型曲目", artists=["歌手"], album="专辑", album_type=" ")
+    empty_ctx = TemplateContextBuilder().build(mediainfo=empty_info)
+    assert "album_type" not in empty_ctx
+    assert empty_ctx["secondary_types"] == []
+
+
 def test_build_exposes_season_actors_with_top5_and_fallback() -> None:
     """
     通知与模板上下文应暴露 season_actors，按当前季取前 5 位演员并与 actors 保持一致格式，
     豆瓣按季条目复用自身演员，电影或缺失季演员时回退到 actors。
     """
-    from types import SimpleNamespace
-
     from app.application.messaging.template.context import (
         NotificationContextBuilder,
         NotificationFacts,
@@ -557,16 +619,10 @@ def test_build_exposes_season_actors_with_top5_and_fallback() -> None:
     assert TemplateContextBuilder.resolve_tv_season_target(None, movie) is None
     assert TemplateContextBuilder.resolve_tv_season_target(MetaInfo("Running.Man.S05E01.mkv"), tv_media) is None
     assert TemplateContextBuilder.resolve_tv_season_target(MetaInfo("Running.Man.S06E01.mkv"), tv_media) == (66600, 6)
-    multi_meta = SimpleNamespace(**{**vars(_build_fake_meta()), "season_seq": "1-2", "season": "S01-S02"})
-    assert TemplateContextBuilder.resolve_tv_season_target(
-        multi_meta,
-        MediaInfo(media_source=MediaSource.TMDB, media_id="66600", type=MediaType.TV),
-    ) is None
-    assert TemplateContextBuilder.resolve_tv_season_target(
-        multi_meta,
-        MediaInfo(media_source=MediaSource.TMDB, media_id="66600", type=MediaType.TV),
-        default_season=1,
-    ) == (66600, 1)
+    multi_meta = MetaInfo("Running.Man.S05E01.mkv")
+    multi_meta.end_season = 6
+    assert TemplateContextBuilder.resolve_tv_season_target(multi_meta, tv_media, default_season=1) is None
+    assert TemplateContextBuilder().build(meta=multi_meta, mediainfo=tv_media)["season_actors"] == ctx_s5["actors"]
 
     # 6) NotificationContextBuilder 通过 NotificationFacts 注入当季演员且允许显式覆盖
     notif_builder = NotificationContextBuilder(TemplateContextBuilder())

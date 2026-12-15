@@ -598,7 +598,7 @@ class TemplateContextBuilder:
         """
         判断是否需要向 TMDB 按季补查演员名单，并返回 ``(tmdb_id, season_number)``。
 
-        电影、音乐、缺少 TMDB ID、豆瓣已自带当季演员、或 ``season_info`` 已含当季演员时返回 None。
+        电影、音乐、多季范围、缺少 TMDB ID、豆瓣已自带当季演员，或 ``season_info`` 已含当季演员时返回 None。
 
         :param meta: 当前业务元数据
         :param mediainfo: 当前媒体信息
@@ -612,7 +612,9 @@ class TemplateContextBuilder:
         tmdb_id = media_display_ids(mediainfo).get("tmdb_id")
         if not isinstance(tmdb_id, int) or isinstance(tmdb_id, bool) or tmdb_id <= 0:
             return None
-        meta_season = getattr(meta, "season_seq", None) if meta is not None else None
+        if "-" in (getattr(meta, "season", None) or ""):
+            return None
+        meta_season = getattr(meta, "season_seq", None)
         season_number = cls._resolve_season_number(meta_season, mediainfo.season)
         if season_number is None:
             season_number = default_season
@@ -621,6 +623,38 @@ class TemplateContextBuilder:
         if cls.format_actors(cls._find_season_cast_in_media(mediainfo, season_number)):
             return None
         return tmdb_id, season_number
+
+    @classmethod
+    def _sanitize_music_release_type(cls, value: Optional[str]) -> Optional[str]:
+        """
+        清理音乐发行主类型文本中的空白与非法路径字符，保持规范英文枚举语义。
+
+        :param value: 原始发行主类型（如 ``"Album"``、``"Single"``、``"EP"``）
+        :return: 可安全用于重命名路径与通知模板的类型字符串；缺失或空白时返回 None
+        """
+        if not isinstance(value, str):
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        return cls.__convert_invalid_characters(stripped)
+
+    @classmethod
+    def _sanitize_music_secondary_types(cls, values: Any) -> list[str]:
+        """
+        清理音乐发行副类型列表并按原有顺序去重，避免非法字符污染路径模板。
+
+        :param values: 原始发行副类型序列（如 ``["Compilation", "Live"]``）
+        :return: 清洗且去重后的副类型列表
+        """
+        if not isinstance(values, (list, tuple)):
+            return []
+        sanitized: list[str] = []
+        for item in values:
+            cleaned = cls._sanitize_music_release_type(item)
+            if cleaned and cleaned not in sanitized:
+                sanitized.append(cleaned)
+        return sanitized
 
     @classmethod
     def _add_media_info(
@@ -678,6 +712,14 @@ class TemplateContextBuilder:
                 if is_album_context
                 else (context.get("track_number") or mediainfo.track_number)
             )
+            album_type = (
+                cls._sanitize_music_release_type(mediainfo.album_type)
+                or cls._sanitize_music_release_type(context.get("album_type"))
+            )
+            secondary_types = (
+                cls._sanitize_music_secondary_types(mediainfo.secondary_types)
+                or cls._sanitize_music_secondary_types(context.get("secondary_types"))
+            )
             context.update({
                 "type": (mediainfo.type.value if mediainfo.type else ""),
                 "title": title,
@@ -686,6 +728,8 @@ class TemplateContextBuilder:
                 "artist": artist,
                 "album": album,
                 "album_artist": album_artist,
+                "album_type": album_type,
+                "secondary_types": secondary_types,
                 "year": year,
                 "title_year": f"{title} ({year})" if title and year else title,
                 "disc_number": disc_number,
@@ -757,7 +801,8 @@ class TemplateContextBuilder:
             # 演员
             "actors": actors,
             # 当前季演员（缺失或电影场景回退到整体演员）
-            "season_actors": cls._resolve_season_actors(mediainfo, season_number, actors),
+            "season_actors": actors if "-" in (context.get("season_fmt") or "") else
+            cls._resolve_season_actors(mediainfo, season_number, actors),
             # 简介
             "overview": mediainfo.overview,
             # TMDB 媒体标识
@@ -802,6 +847,8 @@ class TemplateContextBuilder:
                     cls.__convert_invalid_characters(meta.album or ""), meta.year
                 ),
                 "album_artist": cls.__convert_invalid_characters(meta.album_artist or ""),
+                "album_type": cls._sanitize_music_release_type(meta.album_type),
+                "secondary_types": cls._sanitize_music_secondary_types(meta.secondary_types),
                 "year": meta.year,
                 "disc_number": meta.disc_number,
                 "track_number": meta.track_number,

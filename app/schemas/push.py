@@ -42,3 +42,24 @@ class AppPushRequest(BaseModel):
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise ValueError("实例地址无效")
         return value.rstrip("/")
+
+
+class HarmonyAppPushRequest(BaseModel):
+    """
+    鸿蒙沿用当前已认证账号，安装标识同时用于系统 Push Kit 账号绑定。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["status", "register", "unregister", "test"]
+    installation: str = Field(pattern=r"^[a-f0-9]{32}$", description="本次账号绑定的随机安装标识")
+    origin: str = Field(min_length=1, max_length=2048, description="App 正在连接的实例地址")
+    token: Optional[str] = Field(default=None, min_length=16, max_length=512, pattern=r"^[!-~]+$", description="保留原样的 Push Kit 令牌")
+    topic: Optional[str] = Field(default=None, min_length=1, max_length=255, pattern=r"^[A-Za-z0-9_.]+$", description="签名安装包对应的应用标识")
+
+    @field_validator("origin")
+    @classmethod
+    def validate_origin(cls, value: str) -> str:
+        """
+        复用 iOS 设备接口对实例地址的约束。
+        """
+        return AppPushRequest.validate_origin(value)

@@ -45,7 +45,7 @@ async def test_disabled_music_catalog_never_resolves_or_calls_sources(monkeypatc
     chain = MediaChain()
     forbidden = Mock(side_effect=AssertionError("关闭音乐后不得调用来源或模块"))
     for boundary in ("_music_source_chain", "_music_catalog", "search", "async_search"):
-        monkeypatch.setattr(chain, boundary, forbidden)
+        monkeypatch.setattr(MediaChain, boundary, forbidden)
 
     result = getattr(chain, method)(**kwargs)
     if asyncio.iscoroutine(result):

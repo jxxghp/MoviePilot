@@ -158,6 +158,33 @@ def test_durable_history_redo_only_requests_persistent_retry(monkeypatch):
     ]
 
 
+def test_regenerate_history_skips_persistent_retry_shortcut(monkeypatch):
+    """
+    regenerate=True 必须跳过持久计划复用捷径，重新识别并重新规划。
+    """
+    repository = _install_retry_port(monkeypatch)
+    history = SimpleNamespace(
+        id=81,
+        transfer_task_id="transfer-task-81",
+        src="/missing/source.mkv",
+    )
+    monkeypatch.setattr(
+        "app.chain.transfer.retry.Path.exists",
+        lambda _path: False,
+    )
+    chain = object.__new__(TransferChain)
+    chain.transfer_execution_repository = repository
+    chain.transfer_history_repository = SimpleNamespace(
+        get=lambda history_id: history
+    )
+
+    state, message = chain._re_transfer(logid=81, regenerate=True)
+
+    assert state is False
+    assert message == "源目录不存在：/missing/source.mkv"
+    assert _RetryCommand.calls == []
+
+
 def test_explicit_history_redo_discards_failed_task_before_replanning(monkeypatch):
     """
     显式 /redo 身份应先解除旧失败任务，再执行新的识别和整理。

@@ -154,6 +154,22 @@ def _original_language(info: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _project_keywords(builder: ProjectionBuilder, info: Mapping[str, Any]) -> None:
+    """
+    从豆瓣详情的 ``tags`` 或 ``keywords`` 中提取去重关键词名称并写入投影。
+    """
+    raw = info.get("tags") or info.get("keywords")
+    if not isinstance(raw, (list, tuple)):
+        return
+    result: list[str] = []
+    for item in raw:
+        candidate = item.get("name") if isinstance(item, Mapping) else item
+        if isinstance(candidate, str) and (text := candidate.strip()) and text not in result:
+            result.append(text)
+    if result:
+        builder.set_missing("keywords", result)
+
+
 def project(
     current: Mapping[str, Any],
     info: Mapping[str, Any],
@@ -236,6 +252,7 @@ def project(
         builder.set("season_years", season_years)
     if not builder.get("genres"):
         builder.set("genres", [{"id": genre, "name": genre} for genre in info.get("genres") or []])
+    _project_keywords(builder, info)
     if not builder.get("runtime") and info.get("durations"):
         match = re.search(r"\d+", str(info["durations"][0]))
         if match:
@@ -245,5 +262,5 @@ def project(
             "production_countries",
             [{"id": country, "name": country} for country in info.get("countries") or []],
         )
-    builder.fill_missing(info, skip=frozenset({"season_years"}))
+    builder.fill_missing(info, skip=frozenset({"season_years", "keywords"}))
     return builder.build()

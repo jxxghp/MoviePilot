@@ -211,10 +211,34 @@ class AppPushModule(_ModuleBase, _MessageBase[object]):
             elif action == "test":
                 data = self._request(conf, "POST", "messages", {"owner": owner, "title": "MoviePilot 测试通知", "body": "通知服务已连接"})
             else:
-                return {"success": False, "message": "不支持的 AppPush 操作"}
+                data = self._manage_harmony(conf, action, params)
             return {"success": True, "data": data}
         except ValueError as error:
             return {"success": False, "message": str(error)}
+
+    def _manage_harmony(self, conf: NotificationConf, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        """
+        按已鉴权账号和安装管理鸿蒙设备，保持现有 APNs 与网页操作合同。
+        """
+        device = {"owner": params["owner"], "installation": params.get("installation")}
+        if action == "harmony_status":
+            devices = self._request(conf, "GET", "devices", {"owner": device["owner"]}).get("devices", [])
+            return {"registered": any(item.get("installation") == device["installation"] and item.get("transport") == "harmony"
+                                      for item in devices if isinstance(item, dict))}
+        if action == "harmony_register":
+            if not params.get("token") or not params.get("topic"):
+                raise ValueError("尚未取得系统推送令牌")
+            return self._request(conf, "POST", "devices/harmony", {
+                **device, "origin": params.get("origin"), "token": params["token"], "topic": params["topic"],
+            })
+        if action == "harmony_unregister":
+            return self._request(conf, "DELETE", "devices", device)
+        if action == "harmony_test":
+            result = self._request(conf, "POST", "devices/harmony/test", device)
+            if result.get("total") != 1 or result.get("accepted") != 1 or result.get("failed"):
+                raise ValueError("鸿蒙测试通知未获推送服务确认")
+            return result
+        raise ValueError("不支持的 AppPush 操作")
 
     def _notification_owners(self, message: Message) -> tuple[str, ...]:
         """

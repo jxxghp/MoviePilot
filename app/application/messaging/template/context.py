@@ -2,6 +2,7 @@
 统一通知场景的上下文规则，并将业务对象投影为有界的展示数据。
 """
 
+from copy import deepcopy
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime
 from enum import Enum
@@ -470,7 +471,6 @@ class TemplateSnapshot:
     预览与试发共用的有界变量目录。渲染所需数据不能因目录预算不足而被截断。
 
     :ivar values: 通过类型和规模检查的独立展示数据
-    :ivar complete: 根变量和来源数据都未因目录预算被裁剪时，可跳过模板依赖分析
     :ivar _sources_complete: 来源字段是否全部适配目录预算
     :ivar _integer_keys: 渲染后需要转换的整数键及其所在字典
     """
@@ -502,7 +502,6 @@ class TemplateSnapshot:
                 del projection.sources[sources:]
         projection.add_sources()
         self._sources_complete = projection.sources_complete
-        self.complete = self._sources_complete and len(self.values) == len(context)
         self._apply_links(self.values)
 
     def _apply_links(self, values: dict[str, Any]) -> None:
@@ -528,6 +527,7 @@ class TemplateSnapshot:
 
     def for_render(self, required: set[str]) -> dict[str, Any]:
         """
+        仅复制当前字段引用的展示容器，避免嵌套修改影响其他字段和响应目录。
         目录裁剪了来源数据或省略了引用的根变量时，按正式通知的单字段预算重新投影。
 
         :param required: 当前模板实际引用的根变量名
@@ -535,7 +535,7 @@ class TemplateSnapshot:
         :raises ValueError: 当前字段所需数据超限或不受支持
         """
         if self._sources_complete and all(name in self.values or name not in self._context for name in required):
-            return self.values
+            return {name: deepcopy(self.values[name]) for name in required if name in self.values}
         values = project_context({name: value for name, value in self._context.items() if name in required})
         self._apply_links(values)
         return values

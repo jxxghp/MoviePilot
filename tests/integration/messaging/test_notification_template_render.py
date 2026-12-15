@@ -385,12 +385,19 @@ def test_v3_migration_overwrites_templates_once(monkeypatch) -> None:
     assert "音乐" in templates["downloadAdded"]
 
 
-def test_failed_custom_field_falls_back_without_partial_update(notification_templates) -> None:
+@pytest.mark.parametrize("source", [
+    "{{ 1 / 0 }}",
+    "{% set d = dict(a=1, b=2) %}{% for k, v in d.items() %}{% do d.pop(k) %}{% endfor %}",
+])
+def test_failed_custom_field_falls_back_without_partial_update(
+    notification_templates: SystemConfigOper, source: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """
-    后一个字段失败时不能留下已成功的自定义标题。
+    后一个字段失败时不能留下已成功的自定义标题，迭代异常也须回退到完整的场景默认文案。
     """
+    monkeypatch.setattr(TemplateHelper(), "cache", {})
     notification_templates.set(SystemConfigKey.NotificationTemplates, {
-        "organizeSuccess": {"title": "不应留下", "text": "{{ 1 / 0 }}"},
+        "organizeSuccess": {"title": "不应留下", "text": source},
     })
     message = Message(ctype=ContentType.OrganizeSuccess)
     rendered = MessageTemplateHelper.render(message, **MUSIC_CONTEXT)

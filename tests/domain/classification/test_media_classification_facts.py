@@ -191,3 +191,99 @@ def test_local_music_opt_in_does_not_accept_incomplete_or_video_evidence() -> No
     for media in (MusicInfo(title="Track 01"), MediaInfo(title="Example", type=MediaType.MOVIE)):
         with pytest.raises(ValueError, match="media_source"):
             build_classification_facts(media, allow_local_music=True)
+
+
+def test_video_facts_project_keywords_across_sources_and_keep_missing_as_none() -> None:
+    """
+    影视事实应从 TMDB、豆瓣、Bangumi 与 AniList 投影去重关键词，缺失时保持 None 且不混入音乐。
+    """
+    tmdb_movie = MediaInfo(
+        tmdb_info={
+            "id": 1001,
+            "media_type": "movie",
+            "title": "周杰伦嘉年华世界巡回演唱会",
+            "keywords": {
+                "keywords": [
+                    {"id": 1, "name": "concert"},
+                    {"id": 2, "name": " live performance "},
+                    {"id": 3, "name": "concert"},
+                    {"id": 4, "name": ""},
+                ]
+            },
+        }
+    )
+    tmdb_tv = MediaInfo(
+        tmdb_info={
+            "id": 1002,
+            "media_type": "tv",
+            "name": "葬送的芙莉莲",
+            "keywords": {
+                "results": [
+                    {"id": 210024, "name": "anime"},
+                    {"id": 9951, "name": "magic"},
+                ]
+            },
+        }
+    )
+    douban = MediaInfo(
+        douban_info={
+            "id": "2001",
+            "title": "地球脉动",
+            "subtype": "tv",
+            "tags": [{"name": "纪录片"}, "自然", "自然"],
+        }
+    )
+    bangumi = MediaInfo(
+        bangumi_info={
+            "id": 3001,
+            "name_cn": "命运石之门",
+            "platform": "TV",
+            "tags": [{"name": "科幻"}, {"name": "悬疑"}],
+        }
+    )
+    anilist = MediaInfo(
+        anilist_info={
+            "id": 4001,
+            "title": {"native": "Steins;Gate"},
+            "format": "TV",
+            "tags": [{"name": "Time Manipulation"}, {"name": "Sci-Fi"}],
+        }
+    )
+    no_keywords = MediaInfo(
+        tmdb_info={"id": 1003, "media_type": "movie", "title": "无关键词电影"},
+    )
+    tmdb_list_keywords = MediaInfo(
+        tmdb_info={
+            "id": 1004,
+            "media_type": "movie",
+            "title": "列表关键词电影",
+            "keywords": ["space", {"name": "sci-fi"}],
+        }
+    )
+    tmdb_empty_keywords = MediaInfo(
+        tmdb_info={
+            "id": 1005,
+            "media_type": "movie",
+            "title": "空关键词电影",
+            "keywords": {"keywords": []},
+        }
+    )
+    music = MusicInfo(
+        media_source="musicbrainz",
+        media_id="rec-1",
+        title="Live Track",
+        tags=["concert"],
+    )
+
+    assert build_classification_facts(tmdb_movie).media.keywords == ["concert", "live performance"]
+    assert build_classification_facts(tmdb_tv).media.keywords == ["anime", "magic"]
+    assert build_classification_facts(tmdb_list_keywords).media.keywords == ["space", "sci-fi"]
+    assert build_classification_facts(tmdb_empty_keywords).media.keywords is None
+    assert build_classification_facts(douban).media.keywords == ["纪录片", "自然"]
+    assert build_classification_facts(bangumi).media.keywords == ["科幻", "悬疑"]
+    assert build_classification_facts(anilist).media.keywords == ["Time Manipulation", "Sci-Fi"]
+    assert build_classification_facts(no_keywords).media.keywords is None
+    music_facts = build_classification_facts(music)
+    assert music_facts.media.keywords is None
+    assert music_facts.music is not None
+    assert music_facts.music.tags == ["concert"]

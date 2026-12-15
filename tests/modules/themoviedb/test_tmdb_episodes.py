@@ -105,6 +105,104 @@ def test_episode_group_keeps_episode_id_after_renumbering() -> None:
         ]
 
 
+def test_episode_group_merges_shared_order_episodes() -> None:
+    """
+    剧集组同一 order 的多条单集应归并为一个逻辑集，支持两条以上并保留首条标识。
+    """
+    module = _module_with_resources(
+        group_episodes=[
+            {
+                "order": 1,
+                "episodes": [
+                    {
+                        "id": 2001,
+                        "season_number": 1,
+                        "episode_number": 1,
+                        "order": 0,
+                        "name": "起始",
+                        "overview": "初始剧情",
+                        "runtime": 50,
+                        "air_date": "2016-04-04",
+                    },
+                    {
+                        "id": 3001,
+                        "season_number": 1,
+                        "episode_number": 2,
+                        "order": 1,
+                        "name": "前半",
+                        "overview": "第一段",
+                        "runtime": 24,
+                        "air_date": "2016-04-18",
+                        "still_path": "/first.jpg",
+                    },
+                    {
+                        "id": 3002,
+                        "season_number": 1,
+                        "episode_number": 3,
+                        "order": 1,
+                        "name": "后半",
+                        "overview": "第二段",
+                        "runtime": 25,
+                        "air_date": "2016-04-11",
+                        "still_path": "/second.jpg",
+                    },
+                    {
+                        "id": 3003,
+                        "season_number": 1,
+                        "episode_number": 4,
+                        "order": 2,
+                        "name": "三段一",
+                        "overview": "",
+                        "runtime": 10,
+                        "air_date": "2016-04-25",
+                    },
+                    {
+                        "id": 3004,
+                        "season_number": 1,
+                        "episode_number": 5,
+                        "order": 2,
+                        "name": "三段二",
+                        "overview": "",
+                        "runtime": 11,
+                        "air_date": "2016-05-02",
+                    },
+                    {
+                        "id": 3005,
+                        "season_number": 1,
+                        "episode_number": 6,
+                        "order": 2,
+                        "name": "三段一",
+                        "overview": "",
+                        "runtime": 12,
+                        "air_date": "2016-05-09",
+                    },
+                ],
+            }
+        ]
+    )
+
+    sync_episodes, async_episodes = _both_entries(module, season=1, episode_group=GROUP_ID)
+    assert sync_episodes == async_episodes
+    assert [
+        (item.id, item.episode_number, item.name, item.overview, item.runtime, item.air_date, item.still_path)
+        for item in sync_episodes
+    ] == [
+        (2001, 1, "起始", "初始剧情", 50, "2016-04-04", None),
+        (3001, 2, "前半 / 后半", "第一段\n\n第二段", 49, "2016-04-11", "/first.jpg"),
+        (3003, 3, "三段一 / 三段二", "", 33, "2016-04-25", None),
+    ]
+
+
+def test_episode_group_empty_season_returns_empty() -> None:
+    """
+    没有单集的剧集组季不产生逻辑集。
+    """
+    module = _module_with_resources(group_episodes=[{"order": 1, "episodes": []}])
+
+    for episodes in _both_entries(module, season=1, episode_group=GROUP_ID):
+        assert episodes == []
+
+
 def test_episode_without_id_stays_in_list() -> None:
     """
     原始数据缺少单集标识时该字段为空，同批其他集照常返回。

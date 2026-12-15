@@ -7,9 +7,12 @@ import re
 import shutil
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
@@ -48,10 +51,13 @@ from app.foundation.text import convert
 from app.runtime.cache import cached
 from app.runtime.events import Event, eventmanager
 from app.runtime.log import logger
+from app.runtime.loop import main_loop_registry
 from app.runtime.reload import ConfigReloadMixin
 from app.runtime.settings import get_runtime_setting
+from app.runtime.tasks import get_task_registry
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.media import resolve_media_identity
+from app.schemas.mediaserver import RefreshMediaItem
 from app.schemas.types import (
     MUSIC_ENTITY_ALBUM,
     MUSIC_ENTITY_RECORDING,
@@ -219,6 +225,40 @@ class _MusicScrapeFileResult:
     metadata_success: bool = True
     lyrics_status: str = "disabled"
     album_track_matched: Optional[bool] = None
+
+
+@dataclass
+class _NfoRefreshBatch:
+    """
+    收集单次刮削批次成功写入 NFO 后需要通知媒体服务器刷新的条目。
+
+    :param items: 按媒体身份和目标路径去重后的刷新请求
+    :param keys: 已收集请求的去重键集合
+    """
+
+    items: list[RefreshMediaItem] = field(default_factory=list)
+    keys: set[tuple[str, str, str, str]] = field(default_factory=set)
+
+
+_NFO_REFRESH_BATCH: ContextVar[Optional[_NfoRefreshBatch]] = ContextVar(
+    "scraping_nfo_refresh_batch", default=None
+)
+
+
+def _with_nfo_refresh_batch(func: Callable[..., None]) -> Callable[..., None]:
+    """
+    为刮削事件处理器包住刷新批次上下文。
+    """
+
+    @wraps(func)
+    def wrapper(self: Any, event: Event) -> None:
+        """
+        在批次最外层结束时提交媒体服务器刷新。
+        """
+        with self._nfo_refresh_batch():
+            func(self, event)
+
+    return wrapper
 
 
 class ScrapingOption:
@@ -482,6 +522,89 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 f"{scraping_option.type.value} {scraping_option.metadata.value} 文件已存在，跳过"
             )
             return False
+
+    @contextmanager
+    def _nfo_refresh_batch(self) -> Iterator[None]:
+        """
+        为当前刮削批次收集 NFO 刷新目标，并在最外层结束时提交媒体服务器刷新。
+        """
+        if _NFO_REFRESH_BATCH.get() is not None:
+            yield
+            return
+        batch = _NfoRefreshBatch()
+        token = _NFO_REFRESH_BATCH.set(batch)
+        try:
+            yield
+        finally:
+            _NFO_REFRESH_BATCH.reset(token)
+            if batch.items:
+                self._submit_mediaserver_refresh(batch.items)
+
+    def _record_nfo_refresh(
+            self,
+            current_fileitem: _SchemaFileItem,
+            mediainfo: MediaInfo,
+            item_type: ScrapingTarget,
+    ) -> None:
+        """
+        记录成功写入 NFO 的媒体，供批次结束时通知媒体服务器刷新条目。
+
+        :param current_fileitem: NFO 对应的媒体文件或目录项
+        :param mediainfo: 媒体信息
+        :param item_type: 刮削目标类型
+        """
+        batch = _NFO_REFRESH_BATCH.get()
+        if (
+                batch is None
+                or not current_fileitem.path
+                or current_fileitem.path.strip() == "/"
+                or not mediainfo.title
+                or not mediainfo.year
+                or item_type not in (
+                    ScrapingTarget.MOVIE,
+                    ScrapingTarget.TV,
+                    ScrapingTarget.SEASON,
+                    ScrapingTarget.EPISODE,
+                )
+        ):
+            return
+        media_type = MediaType.MOVIE if item_type == ScrapingTarget.MOVIE else MediaType.TV
+        key = (media_type.value, mediainfo.title, str(mediainfo.year), current_fileitem.path)
+        if key in batch.keys:
+            return
+        batch.keys.add(key)
+        batch.items.append(RefreshMediaItem(
+            title=mediainfo.title,
+            year=mediainfo.year,
+            type=media_type,
+            target_path=Path(current_fileitem.path),
+        ))
+
+    def _submit_mediaserver_refresh(self, items: list[RefreshMediaItem]) -> None:
+        """
+        异步提交条目级媒体服务器刷新，避免阻塞刮削流程。
+
+        :param items: 本批次成功写入 NFO 的媒体刷新请求列表
+        """
+        if not items:
+            return
+
+        async def refresh() -> None:
+            """
+            通过模块调度向所有媒体服务器提交条目刷新。
+            """
+            await self.async_run_module("mediaserver_refresh_items", items=items)
+
+        coroutine = refresh()
+        try:
+            get_task_registry().submit_threadsafe(
+                coroutine,
+                loop=main_loop_registry.require(),
+                owner="chain.scraping.mediaserver_refresh",
+            )
+        except RuntimeError as err:
+            coroutine.close()
+            logger.warning(f"提交媒体服务器条目刷新任务失败：{err}")
 
     def _save_file(
             self, fileitem: _SchemaFileItem, path: Path, content: Union[bytes, str]
@@ -1120,9 +1243,10 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         return merged or None
 
     @eventmanager.register(EventType.MetadataScrape)
+    @_with_nfo_refresh_batch
     def scrape_metadata_event(self, event: Event) -> None:
         """
-        监控手动刮削事件
+        监控手动刮削事件，并在事件批次结束后提交媒体服务器刷新。
         """
         if not event:
             return
@@ -1312,6 +1436,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             )
             if nfo_content:
                 self._save_file(fileitem=base_item, path=nfo_path, content=nfo_content)
+                self._record_nfo_refresh(current_fileitem, mediainfo, item_type)
             else:
                 logger.warn(f"{nfo_path.name} NFO 文件生成失败！")
 
@@ -1496,8 +1621,9 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             logger.warn(f"{filepath} 媒体类型不支持刮削：{mediainfo.type}")
             return False, "媒体类型不支持刮削"
         try:
-            handler(fileitem=fileitem, meta=meta, mediainfo=mediainfo, init_folder=init_folder,
-                    parent=parent, overwrite=overwrite, recursive=recursive)
+            with self._nfo_refresh_batch():
+                handler(fileitem=fileitem, meta=meta, mediainfo=mediainfo, init_folder=init_folder,
+                        parent=parent, overwrite=overwrite, recursive=recursive)
         except OSError as error:
             logger.warning(f"{filepath} 刮削失败：{error}")
             return False, str(error)

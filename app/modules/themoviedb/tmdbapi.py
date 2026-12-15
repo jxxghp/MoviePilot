@@ -23,6 +23,59 @@ _DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _IMDB_ID_PATTERN = re.compile(r"^tt\d+$", re.IGNORECASE)
 
 
+def _merge_group_episode(items: List[_MediaRecord], episode_number: int) -> _MediaRecord:
+    """
+    合并同属一个逻辑集的剧集组单集记录并写入逻辑集号。
+
+    :param items: 同一 order 下的原始单集记录
+    :param episode_number: 逻辑集在剧集组季内的序号
+    :return: 保留首条记录字段并合并标题、简介、时长、播出日期和剧照的单集字典
+    """
+    episode = {**items[0], "episode_number": episode_number}
+    if len(items) == 1:
+        return episode
+    names = list(dict.fromkeys(str(name) for item in items if (name := item.get("name"))))
+    if names:
+        episode["name"] = " / ".join(names)
+    overviews = list(
+        dict.fromkeys(str(overview) for item in items if (overview := item.get("overview")))
+    )
+    if overviews:
+        episode["overview"] = "\n\n".join(overviews)
+    runtimes = [runtime for item in items if isinstance(runtime := item.get("runtime"), int)]
+    if runtimes:
+        episode["runtime"] = sum(runtimes)
+    air_dates = [str(air_date) for item in items if (air_date := item.get("air_date"))]
+    if air_dates:
+        episode["air_date"] = min(air_dates)
+    still_paths = [still_path for item in items if (still_path := item.get("still_path"))]
+    if still_paths:
+        episode["still_path"] = still_paths[0]
+    return episode
+
+
+def _merge_group_episodes(episodes: List[_MediaRecord]) -> List[_MediaRecord]:
+    """
+    按剧集组单集 order 归并同一逻辑集的多条记录并重编集号。
+
+    同一 order 的多条记录表示同一集包含多个原始单集；缺少 order 时保持原有顺序编号。
+
+    :param episodes: 剧集组某一季返回的单集列表
+    :return: 按逻辑集重编 episode_number 的单集列表
+    """
+    if episodes and all(isinstance(episode.get("order"), int) for episode in episodes):
+        buckets: dict[int, List[_MediaRecord]] = {}
+        for episode in episodes:
+            buckets.setdefault(episode["order"], []).append(episode)
+        groups = [buckets[order] for order in sorted(buckets)]
+    else:
+        groups = [[episode] for episode in episodes]
+    return [
+        _merge_group_episode(items, number)
+        for number, items in enumerate(groups, start=1)
+    ]
+
+
 class _MatchTarget(Enum):
     """
     描述一次媒体匹配计划需要调用的真实 TMDB 查询。
@@ -1411,7 +1464,8 @@ class TmdbApi:
                                                                "alternative_titles,"
                                                                "translations,"
                                                                "release_dates,"
-                                                               "external_ids",
+                                                               "external_ids,"
+                                                               "keywords",
                            raise_on_connection_error: bool = False) -> Optional[_MediaRecord]:
         """
         查询电影或电视剧详情，保留连接失败与空结果的区别。
@@ -1447,7 +1501,8 @@ class TmdbApi:
                                                             "translations,"
                                                             "content_ratings,"
                                                             "external_ids,"
-                                                            "episode_groups",
+                                                            "episode_groups,"
+                                                            "keywords",
                         raise_on_connection_error: bool = False) -> Optional[_MediaRecord]:
         """
         查询电影或电视剧详情，保留连接失败与空结果的区别。
@@ -1776,7 +1831,7 @@ class TmdbApi:
         """
         获取电视剧剧集组季集列表。
 
-        保留剧集组顺序，并将每组 episode_number 重新编号为从 1 开始。
+        按单集 order 归并同一逻辑集的多条记录，并将每组 episode_number 重新编号为从 1 开始。
 
         :param group_id: TMDB 剧集组标识
         :return: 当前请求的结果列表；无结果或查询失败时为空列表
@@ -1789,11 +1844,7 @@ class TmdbApi:
             return [
                 {
                     **group_season,
-                    "episodes": [
-                        {**ep, "episode_number": idx}
-                        # 剧集组中每个季的episode_number从1开始
-                        for idx, ep in enumerate(group_season.get("episodes", []), start=1)
-                    ]
+                    "episodes": _merge_group_episodes(group_season.get("episodes") or [])
                 }
                 for group_season in group_seasons
             ]
@@ -1964,7 +2015,8 @@ class TmdbApi:
                                                                            "alternative_titles,"
                                                                            "translations,"
                                                                            "release_dates,"
-                                                                           "external_ids",
+                                                                           "external_ids,"
+                                                                           "keywords",
                                        raise_on_connection_error: bool = False) -> Optional[_MediaRecord]:
         """
         查询电影或电视剧详情，保留连接失败与空结果的区别。
@@ -2000,7 +2052,8 @@ class TmdbApi:
                                                                         "translations,"
                                                                         "content_ratings,"
                                                                         "external_ids,"
-                                                                        "episode_groups",
+                                                                        "episode_groups,"
+                                                                        "keywords",
                                     raise_on_connection_error: bool = False) -> Optional[_MediaRecord]:
         """
         查询电影或电视剧详情，保留连接失败与空结果的区别。
@@ -2509,7 +2562,7 @@ class TmdbApi:
         """
         获取电视剧剧集组季集列表（异步版本）。
 
-        保留剧集组顺序，并将每组 episode_number 重新编号为从 1 开始。
+        按单集 order 归并同一逻辑集的多条记录，并将每组 episode_number 重新编号为从 1 开始。
 
         :param group_id: TMDB 剧集组标识
         :return: 当前请求的结果列表；无结果或查询失败时为空列表
@@ -2522,11 +2575,7 @@ class TmdbApi:
             return [
                 {
                     **group_season,
-                    "episodes": [
-                        {**ep, "episode_number": idx}
-                        # 剧集组中每个季的episode_number从1开始
-                        for idx, ep in enumerate(group_season.get("episodes", []), start=1)
-                    ]
+                    "episodes": _merge_group_episodes(group_season.get("episodes") or [])
                 }
                 for group_season in group_seasons
             ]

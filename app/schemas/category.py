@@ -282,6 +282,7 @@ class ClassificationMediaFacts(_ClassificationModel):
     content_rating: Optional[str] = Field(default=None, description="内容分级")
     companies: Optional[list[str]] = Field(default=None, description="出品公司或工作室名称")
     networks: Optional[list[str]] = Field(default=None, description="电视台或播出平台名称")
+    keywords: Optional[list[str]] = Field(default=None, description="数据源提供的影视关键词或标签")
 
 
 class ClassificationMusicFacts(_ClassificationModel):

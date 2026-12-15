@@ -77,8 +77,9 @@ four scenes to objects allowing only string fields `title`, `text`, and
 `rich_message`. Custom rich text always uses restricted Telegram Rich HTML;
 inherited business Markdown retains its internal format. No format discriminator
 is accepted or returned in public template configuration, defaults, preview, or test.
-Other channels use ordinary text. HTML variables
-are autoescaped; `safe`, arbitrary attributes, and non-http(s) links are rejected.
+Other channels use ordinary text. HTML variables are autoescaped by default.
+Use `safe` only on trusted markup, never on external titles, descriptions or links.
+The final HTML must still pass tag, attribute, HTTP(S) URL and structure checks.
 Omit a field to inherit its system default; an empty string
 explicitly clears it. Keep a nonempty title or plain-text source, which may be
 inherited from the default; rich text alone cannot replace both ordinary fields.
@@ -208,7 +209,15 @@ strings and empty arrays remain available. Read current values from
 Catalog paths use integer subscripts for season keys and quoted subscripts for
 special keys such as `__mediainfo__.raw_data["artist-credit"]` or dictionary
 method names. Top-level keys that cannot be referenced directly remain in
-`variable_values` only. `range` always refers to the built-in function.
+`variable_values` only. Context values cannot override `range`, `namespace`, `dict`, `cycler`, `joiner` or `lipsum`.
+String methods, `%` formatting, `.format()` and `format_map()` are available within the field budget.
+Use `attr` to read public fields. Each field gets independent display data. List and dictionary edits
+only affect that field, leaving the original record and preview directory intact.
+Use `{% do rows.append(item) %}` to suppress the return value. Inside a loop, `continue` skips
+one item and `break` ends the innermost loop. Skipped iterations still use the field budget.
+The V3 migration validates `title` and `text` independently and skips all other fields.
+Export any original text you need before upgrading. The migration does not archive skipped fields.
+Preview corrected fields against a real record before saving. Already migrated databases do not rerun the conversion.
 Live notifications, previews and tests accept custom top-level display names.
 Supply only values intended for recipients. Nested dictionaries omit private keys
 but do not filter credential names. Pass business objects directly so their type

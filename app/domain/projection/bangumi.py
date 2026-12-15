@@ -60,6 +60,21 @@ def _companies_directors(info: Mapping[str, Any]) -> tuple[list[dict[str, Any]],
     return companies, directors
 
 
+def _project_tags(builder: ProjectionBuilder, info: Mapping[str, Any]) -> None:
+    """
+    从 Bangumi 详情的 ``tags`` 同时投影风格与去重关键词列表。
+    """
+    tag_names: list[str] = []
+    for tag in info.get("tags") or []:
+        if isinstance(tag, Mapping) and isinstance((raw_name := tag.get("name")), str):
+            if (cleaned := raw_name.strip()) and cleaned not in tag_names:
+                tag_names.append(cleaned)
+    if not builder.get("genres"):
+        builder.set("genres", [{"id": name, "name": name} for name in tag_names])
+    if tag_names:
+        builder.set_missing("keywords", tag_names)
+
+
 def project(
     current: Mapping[str, Any],
     info: Mapping[str, Any],
@@ -110,15 +125,7 @@ def project(
             builder.set("seasons", {season: list(range(1, episode_count + 1))})
             builder.set("number_of_episodes", episode_count)
             builder.set("number_of_seasons", 1)
-    if not builder.get("genres"):
-        builder.set(
-            "genres",
-            [
-                {"id": tag.get("name"), "name": tag.get("name")}
-                for tag in info.get("tags") or []
-                if isinstance(tag, Mapping) and tag.get("name")
-            ],
-        )
+    _project_tags(builder, info)
     companies, directors = _companies_directors(info)
     if companies and not builder.get("production_companies"):
         builder.set("production_companies", companies)
