@@ -2063,3 +2063,55 @@ def test_recorded_image_variables_match_formal_context_without_metadata_lookup(
     assert values["poster"] == formal["poster"]
     assert values["backdrop"] == formal["backdrop"]
     assert response["message"].get("image") is None
+
+
+def test_tv_template_preview_exposes_season_poster_variable(client, preview_service) -> None:
+    """
+    电视剧订阅通知模板预览与试发应暴露按当前季号解析的 season_poster，并可在富文本中直接引用。
+    """
+    from app.domain.context import MediaInfo
+    from app.schemas.types import MediaSource, MediaType
+
+    preview_service[1].get_public.return_value = Subscribe(
+        id=21,
+        name="季播剧",
+        year="2025",
+        type="电视剧",
+        tmdbid=54321,
+        media_source="tmdb",
+        media_id="54321",
+        season=2,
+        poster="https://image.tmdb.org/t/p/w500/record.jpg",
+    )
+    preview_service[4].return_value = MediaInfo(
+        media_source=MediaSource.TMDB,
+        media_id="54321",
+        tmdb_id=54321,
+        type=MediaType.TV,
+        title="季播剧",
+        year="2025",
+        poster_path="https://image.tmdb.org/t/p/original/show.jpg",
+        season_info=[
+            {"season_number": 1, "poster_path": "/s1.jpg"},
+            {"season_number": 2, "poster_path": "/s2.jpg"},
+        ],
+    )
+    response = client.post(
+        "/system/notification/template/preview",
+        json=_draft(
+            template_type="subscribeAdded",
+            format="rich",
+            context={"record_id": "21"},
+            template={
+                "title": "{{ title_year }} {{ season_fmt }}",
+                "text": "季海报：{{ season_poster }}",
+                "rich_message": '<img src="{{ season_poster }}"><p>{{ title }}</p>',
+            },
+        ),
+    ).json()["data"]
+
+    assert response["valid"] is True
+    assert "season_poster" in response["variables"]
+    assert response["variable_values"]["season_poster"] == "https://image.tmdb.org/t/p/w500/s2.jpg"
+    assert response["variable_values"]["poster"] == "https://image.tmdb.org/t/p/w500/show.jpg"
+    assert "https://image.tmdb.org/t/p/w500/s2.jpg" in response["message"]["html"]

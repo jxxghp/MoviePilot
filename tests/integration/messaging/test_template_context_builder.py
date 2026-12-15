@@ -328,3 +328,139 @@ def test_music_rename_keeps_plain_album_title() -> None:
     context = _build_music_context(album="叶惠美", year=2003)
 
     assert context["album"] == "叶惠美"
+
+
+def test_build_exposes_tv_season_poster_with_fallback(monkeypatch) -> None:
+    """
+    电视剧上下文应按当前季号解析 w500 季度海报，支持第 0 季特别篇、自定义域名与整体海报回退。
+    """
+    from types import SimpleNamespace
+
+    from app.application.configuration import ChainRuntimeConfig
+
+    monkeypatch.setattr(
+        "app.application.messaging.message.get_chain_runtime_config_snapshot",
+        lambda: ChainRuntimeConfig(
+            media_extensions=(),
+            tmdb_image_domain="tmdb.custom.example",
+        ),
+    )
+    mediainfo = MediaInfo(
+        title="测试剧集",
+        type=MediaType.TV,
+        season=2,
+        poster_path="https://tmdb.custom.example/t/p/original/series.jpg",
+        season_info=[
+            "invalid-entry",
+            {"season_number": False, "poster_path": "/wrong-bool.jpg"},
+            {"season_number": 0, "poster_path": "/specials.jpg"},
+            {"season_number": 1, "poster_path": "https://image.tmdb.org/t/p/original/s1.jpg"},
+            {"season_number": 2, "poster_path": "/s2.jpg"},
+            {"season_number": 3, "poster_path": ""},
+        ],
+    )
+
+    # 1) meta 季号优先（包含前导零与第 0 季特别篇）
+    ctx_s2 = TemplateContextBuilder().build(
+        meta=MetaInfo("Test.Show.S02E01.mkv"),
+        mediainfo=mediainfo,
+    )
+    assert ctx_s2["season_poster"] == "https://tmdb.custom.example/t/p/w500/s2.jpg"
+    assert ctx_s2["poster"] == "https://tmdb.custom.example/t/p/w500/series.jpg"
+
+    ctx_s0 = TemplateContextBuilder().build(
+        meta=MetaInfo("Test.Show.S00E01.mkv"),
+        mediainfo=mediainfo,
+    )
+    assert ctx_s0["season_poster"] == "https://tmdb.custom.example/t/p/w500/specials.jpg"
+
+    # 2) 完整 TMDB URL 也会缩放为 w500 并应用实例配置的图片域名
+    ctx_s1 = TemplateContextBuilder().build(
+        meta=MetaInfo("Test.Show.S01E01.mkv"),
+        mediainfo=mediainfo,
+    )
+    assert ctx_s1["season_poster"] == "https://tmdb.custom.example/t/p/w500/s1.jpg"
+
+    # 3) 无 meta 时读取 mediainfo.season（如订阅新增/完成通知）
+    ctx_media_season = TemplateContextBuilder().build(mediainfo=mediainfo)
+    assert ctx_media_season["season_poster"] == "https://tmdb.custom.example/t/p/w500/s2.jpg"
+
+    # 4) 目标季缺少 poster_path 或未收录该季时回退到整剧海报
+    ctx_s3 = TemplateContextBuilder().build(
+        meta=MetaInfo("Test.Show.S03E01.mkv"),
+        mediainfo=mediainfo,
+    )
+    assert ctx_s3["season_poster"] == "https://tmdb.custom.example/t/p/w500/series.jpg"
+
+    ctx_s9 = TemplateContextBuilder().build(
+        meta=MetaInfo("Test.Show.S09E01.mkv"),
+        mediainfo=mediainfo,
+    )
+    assert ctx_s9["season_poster"] == "https://tmdb.custom.example/t/p/w500/series.jpg"
+
+    # 5) 多季范围或无季号时不报错，回退到 mediainfo.season 或整体海报；整型季号也可直接解析
+    multi_meta = SimpleNamespace(
+        **{
+            **vars(_build_fake_meta()),
+            "season_seq": "1-2",
+            "season": "S01-S02",
+        }
+    )
+    ctx_multi = TemplateContextBuilder().build(meta=multi_meta, mediainfo=mediainfo)
+    assert ctx_multi["season_poster"] == "https://tmdb.custom.example/t/p/w500/s2.jpg"
+    int_season_meta = SimpleNamespace(
+        **{
+            **vars(_build_fake_meta()),
+            "season_seq": 0,
+            "season": "S00",
+        }
+    )
+    assert TemplateContextBuilder().build(meta=int_season_meta, mediainfo=mediainfo)["season_poster"] == (
+        "https://tmdb.custom.example/t/p/w500/specials.jpg"
+    )
+
+    # 6) 电影不受影响，season_poster 回退到自身海报
+    movie = MediaInfo(
+        title="测试电影",
+        type=MediaType.MOVIE,
+        poster_path="https://tmdb.custom.example/t/p/original/movie.jpg",
+    )
+    ctx_movie = TemplateContextBuilder().build(mediainfo=movie)
+    assert ctx_movie["poster"] == "https://tmdb.custom.example/t/p/w500/movie.jpg"
+    assert ctx_movie["season_poster"] == "https://tmdb.custom.example/t/p/w500/movie.jpg"
+
+
+def test_build_season_poster_falls_back_to_default_tmdb_domain_when_unconfigured(
+    monkeypatch,
+) -> None:
+    """
+    运行时配置尚未装配的独立调用场景下，相对季度海报路径应回退默认 TMDB 域名且不抛错。
+    """
+
+    def _raise_unconfigured():
+        """
+        模拟运行时配置尚未装配。
+        """
+        raise RuntimeError("运行时配置尚未装配")
+
+    monkeypatch.setattr(
+        "app.application.messaging.message.get_chain_runtime_config_snapshot",
+        _raise_unconfigured,
+    )
+    mediainfo = MediaInfo(
+        title="独立剧集",
+        type=MediaType.TV,
+        season=1,
+        poster_path="https://image.tmdb.org/t/p/original/show.jpg",
+        season_info=[
+            {"season_number": 1, "poster_path": "/s1.jpg"},
+            {"season_number": 2, "poster_path": "https://image.tmdb.org/t/p/original/s2.jpg"},
+        ],
+    )
+    assert TemplateContextBuilder().build(mediainfo=mediainfo)["season_poster"] == (
+        "https://image.tmdb.org/t/p/w500/s1.jpg"
+    )
+    mediainfo.season = 2
+    assert TemplateContextBuilder().build(mediainfo=mediainfo)["season_poster"] == (
+        "https://image.tmdb.org/t/p/w500/s2.jpg"
+    )

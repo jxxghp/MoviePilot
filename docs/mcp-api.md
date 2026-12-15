@@ -586,7 +586,8 @@ HTTP 400 请求不返回快照。失败响应统一为 `message: null`，不返�
 查询成功时可用 `__episodes_info__` 和 `total_episodes`，匹配到对应集时可读 `episode_title` 和 `episode_date`。
 查询失败仍可使用历史季集。整理场景不自动提供 `fileExt`，有记录时可读 `__transferinfo__.fileitem.extension`。
 系统图片依次使用匹配媒体的新背景图、新海报和记录图片。模板的 `poster`、`backdrop` 各自回退到
-记录中的对应图片，手填展示变量不改变系统图片。
+记录中的对应图片，手填展示变量不改变系统图片。电视剧场景还会按当前季号提供 `season_poster`（`w500` 规格），
+缺失季海报或电影场景回退到 `poster`。
 `errors` 用 `field: title|text|rich_message` 定位编辑区，富文本格式问题也定位 `rich_message`，仅在能定位到原始模板时返回从 1 开始的行列。渲染后 HTML 或静态分支转换改变了错误位置时只标明字段。
 `message.format` 是实际使用格式；富文本不可用时返回普通标题和正文及降级原因。
 `encoded_chunks` 使用正式 Telegram 转换和分段规则，只供协议诊断，不能直接插入浏览器 DOM。
