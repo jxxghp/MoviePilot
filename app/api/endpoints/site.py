@@ -722,12 +722,20 @@ async def site_resource(
         )
     if not site.domain:
         raise HTTPException(status_code=400, detail="站点域名未配置")
+    browse_mtype = None
+    if mtype:
+        browse_mtype = MediaType.from_agent(mtype)
+        if not browse_mtype:
+            try:
+                browse_mtype = MediaType(mtype)
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail="不支持的媒体类型") from error
     torrents = await TorrentsChain().async_browse(
         domain=site.domain,
         keyword=keyword,
         cat=cat,
         page=page,
-        mtype=MediaType.from_agent(mtype) or MediaType(mtype) if mtype else None,
+        mtype=browse_mtype,
     )
     if not torrents:
         return []
