@@ -636,9 +636,12 @@ class AgentChatService:
     ) -> list[AgentChatSessionSummary]:
         """
         分页返回当前用户可见的会话摘要。
+
+        列表与详情读取共用同一归属边界：所有用户（含超级管理员）均按本人归属过滤，
+        避免列表展示跨渠道会话而详情按 owner 隔离后无法打开。
         """
-        user_id = None if principal.is_superuser else str(principal.id)
-        username = None if principal.is_superuser else principal.name
+        user_id = str(principal.id)
+        username = principal.name
         records = await self._repository.async_list_by_page(
             page=page,
             count=count,

@@ -1976,3 +1976,35 @@ async def test_http_legacy_traditional_callback_keeps_legacy_envelope(history_ht
             "feedback": None,
         },
     }
+
+
+@pytest.mark.asyncio
+async def test_http_superuser_list_scopes_to_own_sessions(history_http):
+    """
+    超级管理员的会话列表同样按本人归属过滤，不展示跨渠道（跨 owner）的会话。
+
+    :param history_http: 使用独占数据库与正式路由的异步 HTTP 夹具
+    """
+    # 构造一条飞书渠道会话（user_id 为 openid，非网页数字 ID）与一条超管自己的会话。
+    with history_http.sessions() as session:
+        AgentChatOper(session).ensure_session(
+            session_id="feishu-session",
+            user_id="ou_xxx",
+            username="飞书用户",
+        )
+        AgentChatOper(session).ensure_session(
+            session_id="admin-session",
+            user_id="9",
+            username="user-9",
+        )
+        session.commit()
+
+    # 超管（X-Test-Principal: 9，is_superuser=True）获取列表，应只看到自己的会话。
+    response = await history_http.client.get(
+        f"{API_PREFIX}/sessions",
+        headers={"X-Test-Principal": "9"},
+    )
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert {str(item["user_id"]) for item in data} == {"9"}
+    assert all(item["session_id"] != "feishu-session" for item in data)
