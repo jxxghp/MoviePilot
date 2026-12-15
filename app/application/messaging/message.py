@@ -58,7 +58,7 @@ from app.schemas.message import Message
 from app.schemas.notification import NotificationTemplate
 from app.schemas.tmdb import TmdbEpisode
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import MUSIC_ENTITY_ALBUM, MediaType, MessageType, SystemConfigKey
+from app.schemas.types import MUSIC_ENTITY_ALBUM, MediaSource, MediaType, MessageType, SystemConfigKey
 
 # 专辑名尾部的括号年份标记；重命名模板会独立追加 `({{year}})`，
 # 标签或目录名中自带的尾部年份若不剥离，会生成重复年份的目录名（issue #6355）
@@ -423,6 +423,45 @@ class TemplateContextBuilder:
         return media.title_year
 
     @staticmethod
+    def format_actors(actors: Any) -> str:
+        """
+        格式化演员列表为前 5 位顿号空格拼接文本，与 ``actors`` 变量格式一致。
+
+        :param actors: 演员条目序列（元素可为含 ``name`` 字段的字典或姓名字符串）
+        :return: 前 5 位有效演员姓名的拼接文本；无有效演员时返回空字符串
+        """
+        if not isinstance(actors, (list, tuple)):
+            return ""
+        names: list[str] = []
+        for actor in actors:
+            name = actor.get("name") if isinstance(actor, dict) else actor
+            if isinstance(name, str) and name:
+                names.append(name)
+                if len(names) >= 5:
+                    break
+        return "、 ".join(names)
+
+    @staticmethod
+    def extract_season_cast(season_detail: Any) -> list[dict[str, Any]]:
+        """
+        从季详情字典中提取演员列表，兼容 ``actors`` 与 TMDB ``credits.cast`` 结构。
+
+        :param season_detail: 单季详情字典（如 TMDB 季详情响应）
+        :return: 演员条目列表；结构缺失或无演员时返回空列表
+        """
+        if not isinstance(season_detail, dict):
+            return []
+        raw_actors = season_detail.get("actors")
+        if isinstance(raw_actors, list) and raw_actors:
+            return raw_actors
+        credits_info = season_detail.get("credits")
+        if isinstance(credits_info, dict):
+            cast_list = credits_info.get("cast")
+            if isinstance(cast_list, list) and cast_list:
+                return cast_list
+        return []
+
+    @staticmethod
     def _resolve_season_number(
         context_season: Any,
         media_season: Optional[int],
@@ -498,6 +537,90 @@ class TemplateContextBuilder:
             if isinstance(raw_poster, str) and (poster_path := raw_poster.strip()):
                 return cls._format_season_poster_url(poster_path)
         return fallback
+
+    @classmethod
+    def _find_season_cast_in_media(
+        cls,
+        mediainfo: MediaInfo,
+        season_number: Optional[int],
+    ) -> list[dict[str, Any]]:
+        """
+        在 ``mediainfo.season_info`` 中查找指定季已携带的演员列表。
+
+        :param mediainfo: 当前媒体信息
+        :param season_number: 目标季号，包含第 0 季特别篇
+        :return: 该季已携带的演员列表；未收录或未含演员时返回空列表
+        """
+        if season_number is None or not mediainfo.season_info:
+            return []
+        for item in mediainfo.season_info:
+            if not isinstance(item, dict):
+                continue
+            item_season = item.get("season_number")
+            if not isinstance(item_season, int) or isinstance(item_season, bool):
+                continue
+            if item_season != season_number:
+                continue
+            season_cast = cls.extract_season_cast(item)
+            if season_cast:
+                return season_cast
+        return []
+
+    @classmethod
+    def _resolve_season_actors(
+        cls,
+        mediainfo: MediaInfo,
+        season_number: Optional[int],
+        fallback_actors: str,
+    ) -> str:
+        """
+        解析当前电视剧季度的前 5 位演员文本，缺失或电影场景回退到 ``actors``。
+
+        :param mediainfo: 当前媒体信息
+        :param season_number: 当前季号；为空或非电视剧时直接回退到整体演员
+        :param fallback_actors: 已格式化的整体演员文本（豆瓣按季条目本身即当前季演员）
+        :return: 按顿号空格拼接的当季演员文本；不可用时返回 ``fallback_actors``
+        """
+        if mediainfo.type != MediaType.TV:
+            return fallback_actors
+        season_cast = cls._find_season_cast_in_media(mediainfo, season_number)
+        formatted = cls.format_actors(season_cast)
+        return formatted or fallback_actors
+
+    @classmethod
+    def resolve_tv_season_target(
+        cls,
+        meta: Optional[MetaBase],
+        mediainfo: Optional[Union[MediaInfo, MusicInfo]],
+        *,
+        default_season: Optional[int] = None,
+    ) -> Optional[tuple[int, int]]:
+        """
+        判断是否需要向 TMDB 按季补查演员名单，并返回 ``(tmdb_id, season_number)``。
+
+        电影、音乐、缺少 TMDB ID、豆瓣已自带当季演员、或 ``season_info`` 已含当季演员时返回 None。
+
+        :param meta: 当前业务元数据
+        :param mediainfo: 当前媒体信息
+        :param default_season: 季号未知时的可选默认季号（仅用于整理历史预览）
+        :return: 需要查询 TMDB 季详情时的 ``(tmdb_id, season_number)``，否则返回 None
+        """
+        if not isinstance(mediainfo, MediaInfo) or mediainfo.type != MediaType.TV:
+            return None
+        if mediainfo.media_source == MediaSource.Douban and mediainfo.actors:
+            return None
+        tmdb_id = media_display_ids(mediainfo).get("tmdb_id")
+        if not isinstance(tmdb_id, int) or isinstance(tmdb_id, bool) or tmdb_id <= 0:
+            return None
+        meta_season = getattr(meta, "season_seq", None) if meta is not None else None
+        season_number = cls._resolve_season_number(meta_season, mediainfo.season)
+        if season_number is None:
+            season_number = default_season
+        if season_number is None:
+            return None
+        if cls.format_actors(cls._find_season_cast_in_media(mediainfo, season_number)):
+            return None
+        return tmdb_id, season_number
 
     @classmethod
     def _add_media_info(
@@ -613,6 +736,7 @@ class TemplateContextBuilder:
 
         _meta_season = context.get("season")
         season_number = cls._resolve_season_number(_meta_season, mediainfo.season)
+        actors = cls.format_actors(mediainfo.actors)
         media_info = {
             # 类型
             "type": (mediainfo.type.value if mediainfo.type else ""),
@@ -631,7 +755,9 @@ class TemplateContextBuilder:
                 int(_meta_season),
                 None) if (mediainfo.season_years and _meta_season) else None,
             # 演员
-            "actors": '、 '.join(name for actor in mediainfo.actors[:5] if isinstance(name := actor.get("name"), str)),
+            "actors": actors,
+            # 当前季演员（缺失或电影场景回退到整体演员）
+            "season_actors": cls._resolve_season_actors(mediainfo, season_number, actors),
             # 简介
             "overview": mediainfo.overview,
             # TMDB 媒体标识
@@ -1208,6 +1334,26 @@ class MessageTemplateHelper:
                 field = error.diagnostic.field if isinstance(error, TemplateRenderError) else "configuration"
                 logger.warning(f"通知模板 {scene} 的 {field} 处理失败，使用系统默认内容")
         return render_content(message, NotificationTemplate(), context)
+
+    @staticmethod
+    def template_uses_variable(message: Message, variable_name: str) -> bool:
+        """
+        检查当前场景已保存的通知模板是否引用指定变量，避免未启用时发起额外外部查询。
+
+        :param message: 待渲染的业务通知消息
+        :param variable_name: 目标模板变量名（如 ``"season_actors"``）
+        :return: 场景模板任意正文或标题字段包含该变量名时返回 True，否则返回 False
+        """
+        if not isinstance(message, Message) or not message.ctype or not variable_name:
+            return False
+        try:
+            template = MessageTemplateHelper._get_template(message)
+        except Exception:
+            return False
+        return any(
+            isinstance(field_value, str) and variable_name in field_value
+            for field_value in (template.title, template.text, template.rich_message)
+        )
 
     @staticmethod
     def _get_template(message: Message) -> NotificationTemplate:

@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Optional, Union
 
 from app.application.messaging.message import MessageTemplateHelper
+from app.application.messaging.template.context import NotificationFacts
+from app.chain._messaging import resolve_notification_season_actors
 from app.chain.download.contract import _DownloadOwnerBase
 from app.domain.context import (
     Context,
@@ -47,17 +49,27 @@ class DownloadProcessingOwner(_DownloadOwnerBase):
 
         标题与正文完全由通知模板决定，不额外拼接订阅下载来源。
         """
+        message = Message(
+            channel=channel,
+            source=source if channel else None,
+            mtype=MessageType.Download,
+            ctype=ContentType.DownloadAdded,
+            image=media.get_message_image(),
+            link=self.runtime_config.downloading_url,
+            userid=userid,
+            username=username,
+        )
+        season_actors = resolve_notification_season_actors(
+            self,
+            message,
+            meta=meta,
+            mediainfo=media,
+            kwargs={},
+        )
+        facts = NotificationFacts(season_actors=season_actors) if season_actors else None
         return MessageTemplateHelper.render(
-            message=Message(
-                channel=channel,
-                source=source if channel else None,
-                mtype=MessageType.Download,
-                ctype=ContentType.DownloadAdded,
-                image=media.get_message_image(),
-                link=self.runtime_config.downloading_url,
-                userid=userid,
-                username=username,
-            ),
+            message,
+            facts,
             meta=meta,
             mediainfo=media,
             torrentinfo=torrent,

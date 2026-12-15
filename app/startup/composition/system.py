@@ -522,9 +522,11 @@ def compose_notification_template_preview_service(
     :return: 只有显式测试操作才能调用发送的模板应用服务
     """
     from app.adapters.external.telegram import TelegramTemplateFormat
+    from app.application.messaging.message import TemplateContextBuilder
     from app.application.messaging.template.preview import NotificationTemplatePreviewService
     from app.chain.media import MediaChain
     from app.chain.tmdb import TmdbChain
+    from app.schemas.types import MediaType
 
     async def recognize(meta: MetaVideo | MetaMusic) -> MediaInfo | MusicInfo | None:
         """
@@ -555,6 +557,20 @@ def compose_notification_template_preview_service(
         except (OSError, RuntimeError, ValueError):
             return []
 
+    async def season_actors(tmdb_id: int, season: int) -> list[dict[str, Any]]:
+        """
+        按 TMDB 标识与季号读取当季演职人员名单，来源不可用时回退媒体整体演员。
+
+        :param tmdb_id: 电视剧的 TMDB 标识
+        :param season: 目标季，零表示特别篇
+        :return: 当季演员条目列表，查询失败时为空列表
+        """
+        try:
+            detail = await TmdbChain().async_tmdb_info(tmdbid=tmdb_id, mtype=MediaType.TV, season=season)
+        except (OSError, RuntimeError, ValueError):
+            return []
+        return TemplateContextBuilder.extract_season_cast(detail)
+
     async def send(message: Message) -> None:
         """
         通过既有异步正式入口，沿用通知开关、接收范围和结果记录。
@@ -565,5 +581,5 @@ def compose_notification_template_preview_service(
 
     return NotificationTemplatePreviewService(
         subscriptions=subscriptions, history=history, recognize=recognize, season_episodes=season_episodes,
-        send=send, formatter=TelegramTemplateFormat(),
+        season_actors=season_actors, send=send, formatter=TelegramTemplateFormat(),
     )
