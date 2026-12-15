@@ -20,7 +20,7 @@ from app.application.messaging.template.context import (
     MAX_CONTEXT_ITEMS,
     MAX_INTEGER_BITS,
     MAX_TEXT_LENGTH,
-    is_public_name,
+    TemplateSnapshot,
     project_context,
 )
 
@@ -354,7 +354,7 @@ class _BoundedEnvironment(ImmutableSandboxedEnvironment):
         逐次计量属性读取，并对隐藏属性报错，避免生成残缺文字。
         """
         _budget().spend()
-        if not is_public_name(attribute):
+        if attribute.startswith("_"):
             raise SecurityError("模板属性不属于公开展示上下文")
         return super().getattr(obj, attribute)
 
@@ -363,15 +363,9 @@ class _BoundedEnvironment(ImmutableSandboxedEnvironment):
         索引、过滤器属性路径及映射访问逐次扣减预算，并使用同一公开字段规则。
         """
         _budget().spend()
-        if isinstance(argument, str) and not is_public_name(argument):
+        if isinstance(argument, str) and argument.startswith("_"):
             raise SecurityError("模板索引不属于公开展示上下文")
         return super().getitem(obj, argument)
-
-    def is_safe_attribute(self, obj: Any, attr: str, value: Any) -> bool:
-        """
-        同时阻止私有、敏感属性及有副作用的容器方法。
-        """
-        return is_public_name(attr) and super().is_safe_attribute(obj, attr, value)
 
     def is_safe_callable(self, obj: Any) -> bool:
         """
@@ -564,6 +558,18 @@ _ENVIRONMENT = _BoundedEnvironment()
 _HTML_ENVIRONMENT = _BoundedEnvironment(autoescape=True)
 
 
+def is_template_variable(name: str) -> bool:
+    """
+    判断名称能否在模板中直接作为顶层展示变量读取。
+
+    :param name: 调用方或预览表单提供的原始键名
+    :return: 合法标识符且不与内置函数、模板引用、字面量或前缀运算符冲突时为真
+    """
+    return name.isidentifier() and name not in _ENVIRONMENT.globals and name not in {
+        "self", "not", "true", "True", "false", "False", "none", "None",
+    }
+
+
 def _environment_for(autoescape: bool) -> _BoundedEnvironment:
     """
     选择普通或 HTML 自动转义环境。
@@ -612,7 +618,7 @@ def compile_field(source: str, *, autoescape: bool = False) -> CompiledTemplateF
 
 
 def render_field(
-    source: Union[str, CompiledTemplateField], context: dict[str, Any], *, autoescape: bool = False,
+    source: Union[str, CompiledTemplateField], context: Union[dict[str, Any], TemplateSnapshot], *, autoescape: bool = False,
 ) -> str:
     """
     投影展示快照并在独立预算内生成一个完整文字字段。
@@ -627,12 +633,20 @@ def render_field(
     """
     token = _BUDGET.set(_Budget())
     try:
-        if type(context) is not dict:
-            raise ValueError("模板上下文必须是对象")
         field = compile_field(source, autoescape=autoescape) if isinstance(source, str) else source
-        # 只投影字段实际引用的根变量，未使用的完整季集对象不消耗展示预算。
-        required = meta.find_undeclared_variables(field.tree)
-        safe_context = project_context({name: context[name] for name in required if name in context})
+        if type(context) is TemplateSnapshot:
+            safe_context = (
+                context.values if context.complete else context.for_render(meta.find_undeclared_variables(field.tree))
+            )
+            # 正式投递的依赖分析排除了全局函数，复用目录时也不能用同名展示值覆盖它们。
+            global_names = field.template.environment.globals
+            if not safe_context.keys().isdisjoint(global_names):
+                safe_context = {name: value for name, value in safe_context.items() if name not in global_names}
+        elif type(context) is dict:
+            required = meta.find_undeclared_variables(field.tree)
+            safe_context = project_context({name: value for name, value in context.items() if name in required})
+        else:
+            raise ValueError("模板上下文必须是对象")
         output = []
         length = 0
         for chunk in field.template.generate(safe_context):

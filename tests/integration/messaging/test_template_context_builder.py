@@ -16,6 +16,7 @@ from app.domain.meta.metamusic import MetaMusic
 from app.domain.metainfo import MetaInfo
 from app.modules.filemanager.transhandler import TransHandler
 from app.schemas.tmdb import TmdbEpisode
+from app.schemas.transfer import TransferInfo
 from app.schemas.types import MediaSource, MediaType
 
 THREAD_COUNT = 8
@@ -176,6 +177,19 @@ def test_build_projects_torrent_size_and_strips_html_description() -> None:
     assert context["description"] == "简介 内容"
     assert context["hit_and_run"] == "是"
     assert context["labels"] == "免费"
+
+
+def test_live_torrent_and_transfer_keep_zero_and_false_values() -> None:
+    """
+    真实的零做种、零字节、空标签和无保种要求仍可用于条件判断，实时整理保留旧大小回退。
+    """
+    context = TemplateContextBuilder().build(
+        torrentinfo=TorrentInfo(size=0, seeders=0, hit_and_run=False, labels=[]),
+        transferinfo=TransferInfo(total_size=None, file_count=0),
+    )
+    assert context["size"] == context["seeders"] == context["file_count"] == 0
+    assert context["hit_and_run"] == "否" and context["labels"] == ""
+    assert context["total_size"] == "0.0B"
 
 
 def test_build_preserves_special_season_context() -> None:

@@ -10,6 +10,7 @@ from app.application.configuration import (
     get_chain_runtime_config_snapshot,
 )
 from app.application.messaging.message import MessageTemplateHelper
+from app.application.messaging.template.context import NotificationFacts
 from app.application.subscription.contract import (
     SubscriptionSnapshot,
     subscription_added_event_key,
@@ -330,7 +331,6 @@ class SubscribeNotificationOwner(_SubscribeOwnerBase):
         """
         构造订阅完成通知，保持模板、链接与接收人字段语义。
         """
-        msgstr = "订阅" if not subscribe.best_version else "洗版"
         if mediainfo.type == MediaType.TV:
             link = self.runtime_config.television_subscribe_url
         elif mediainfo.type == MediaType.MUSIC:
@@ -347,10 +347,9 @@ class SubscribeNotificationOwner(_SubscribeOwnerBase):
         )
         _completion_message = (
             MessageTemplateHelper.render(
-                _completion_message,
+                _completion_message, NotificationFacts(best_version=subscribe.best_version),
                 meta=meta,
                 mediainfo=mediainfo,
-                msgstr=msgstr,
                 username=subscribe.username,
             )
             or _completion_message

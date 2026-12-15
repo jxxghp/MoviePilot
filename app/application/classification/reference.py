@@ -182,6 +182,27 @@ class EffectiveClassificationSnapshot:
             source=self.source,
         )
 
+    def apply_to(self, media: object) -> None:
+        """
+        在调用方持有的媒体副本上同步生效分类和兼容路径，保留原有推荐分类。
+
+        :param media: 本次业务独占的媒体对象，浅拷贝时也不会改写共享的分类结果
+        """
+        if not self.selected:
+            return
+        classification = getattr(media, "classification", None)
+        if isinstance(classification, ClassificationResult):
+            result = classification.model_copy()
+            result.effective = self.to_selection()
+            if self.policy_revision is not None:
+                result.policy_revision = self.policy_revision
+        else:
+            result = ClassificationResult(
+                effective=self.to_selection(), policy_revision=self.policy_revision or 0, state="complete",
+            )
+        setattr(media, "classification", result)
+        setattr(media, "library_category", self.path or "")
+
 
 def effective_classification_snapshot(
     media: object | None,
@@ -256,21 +277,7 @@ def apply_persisted_classification_snapshot(
     if media is None or not snapshot.selected:
         return media
     frozen_media = deepcopy(media)
-    selection = snapshot.to_selection()
-    classification = getattr(frozen_media, "classification", None)
-    if isinstance(classification, ClassificationResult):
-        result = classification.model_copy(deep=True)
-        result.effective = selection
-        if snapshot.policy_revision is not None:
-            result.policy_revision = snapshot.policy_revision
-    else:
-        result = ClassificationResult(
-            effective=selection,
-            policy_revision=snapshot.policy_revision or 0,
-            state="complete",
-        )
-    setattr(frozen_media, "classification", result)
-    setattr(frozen_media, "library_category", snapshot.path or "")
+    snapshot.apply_to(frozen_media)
     return frozen_media
 
 

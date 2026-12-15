@@ -36,6 +36,12 @@ from typing import (
 from jinja2 import Template
 
 from app.application.configuration import get_chain_runtime_config_snapshot, get_configured_system_config
+from app.application.messaging.template.context import (
+    NotificationContextBuilder,
+    NotificationFacts,
+    check_episode_range,
+    media_display_ids,
+)
 from app.application.messaging.template.render import TemplateRenderError, render_content
 from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
 from app.domain.meta.metabase import MetaBase
@@ -354,8 +360,12 @@ class TemplateContextBuilder:
         :return: 渲染上下文字典
         """
         context: Dict[str, Any] = {}
+        if aggregate_music_album and isinstance(meta, MetaBase):
+            check_episode_range(meta)
         self._add_episode_details(context, meta, episodes_info)
         self._add_media_info(context, mediainfo, aggregate_music_album)
+        if aggregate_music_album and mediainfo:
+            self._add_notification_media(context, mediainfo)
         self._add_transfer_info(context, transferinfo)
         self._add_torrent_info(context, torrentinfo)
         self._add_file_info(context, file_extension)
@@ -367,6 +377,22 @@ class TemplateContextBuilder:
             self._add_raw_objects(context, meta, mediainfo, torrentinfo, transferinfo, episodes_info)
 
         return {k: v for k, v in context.items() if v is not None}
+
+    @staticmethod
+    def _add_notification_media(context: dict[str, Any], media: Union[MediaInfo, MusicInfo]) -> None:
+        """
+        通知与记录预览共享详情页和主来源展示标识，不改变重命名模板的取值。
+
+        :param context: 本次通知上下文，就地补充缺失的展示字段
+        :param media: 已识别或由历史摘要恢复的媒体信息
+        """
+        if link := media.detail_link:
+            context["detail_link"] = link
+        if isinstance(media, MediaInfo):
+            for name, identifier in media_display_ids(media).items():
+                key = name.replace("_", "")
+                if key in context and context[key] is None:
+                    context[key] = identifier
 
     @staticmethod
     def _simplify_music_context(context: Dict[str, Any]) -> None:
@@ -678,41 +704,27 @@ class TemplateContextBuilder:
         """
         if not torrentinfo:
             return
-        size: Union[str, int] = 0
-        if torrentinfo.size:
-            if str(torrentinfo.size).replace(".", "").isdigit():
-                size = size_tools.format_compact_size(torrentinfo.size)
-            else:
-                size = str(torrentinfo.size)
-        else:
-            size = 0
-
         if torrentinfo.description:
             torrentinfo.description = TemplateContextBuilder.torrent_description(torrentinfo.description)
-
-        torrent_info = {
-            # 种子标题
-            "torrent_title": torrentinfo.title,
-            # 发布时间
-            "pubdate": torrentinfo.pubdate,
-            # 免费剩余时间
-            "freedate": torrentinfo.freedate_diff,
-            # 做种数
-            "seeders": torrentinfo.seeders,
-            # 促销信息
-            "volume_factor": torrentinfo.volume_factor,
-            # 是否受下载后必须做种的 Hit&Run 规则约束
-            "hit_and_run": "是" if torrentinfo.hit_and_run else "否",
-            # 种子标签
-            "labels": ' '.join(torrentinfo.labels),
-            # 描述
-            "description": torrentinfo.description,
-            # 站点名称
-            "site_name": torrentinfo.site_name,
-            # 种子大小
-            "size": size,
-        }
-        context.update(torrent_info)
+        size: Optional[Union[str, int]] = None
+        if torrentinfo.size:
+            text = str(torrentinfo.size)
+            size = size_tools.format_compact_size(torrentinfo.size) if text.replace(".", "").isdigit() else text
+        elif torrentinfo.size is not None:
+            size = 0
+        context.update(
+            torrent_title=torrentinfo.title,
+            description=torrentinfo.description,
+            site_name=torrentinfo.site_name,
+            torrent_page_url=torrentinfo.page_url,
+            pubdate=torrentinfo.pubdate,
+            freedate=torrentinfo.freedate_diff,
+            seeders=torrentinfo.seeders,
+            volume_factor=torrentinfo.volume_factor,
+            hit_and_run=None if torrentinfo.hit_and_run is None else ("是" if torrentinfo.hit_and_run else "否"),
+            labels=" ".join(torrentinfo.labels) if torrentinfo.labels is not None else None,
+            size=size,
+        )
 
     @staticmethod
     def _add_transfer_info(context: Dict[str, Any], transferinfo: Optional[TransferInfo]) -> None:
@@ -721,13 +733,12 @@ class TemplateContextBuilder:
         """
         if not transferinfo:
             return
-        ctx = {
-            "transfer_type": transferinfo.transfer_type,
-            "file_count": transferinfo.file_count,
-            "total_size": size_tools.format_compact_size(transferinfo.total_size or 0),
-            "err_msg": transferinfo.message,
-        }
-        context.update(ctx)
+        context.update(
+            transfer_type=transferinfo.transfer_type,
+            file_count=transferinfo.file_count,
+            total_size=size_tools.format_compact_size(transferinfo.total_size or 0),
+            err_msg=transferinfo.message,
+        )
 
     @staticmethod
     def _add_file_info(context: Dict[str, Any], file_extension: Optional[str]) -> None:
@@ -827,6 +838,7 @@ class TemplateHelper(metaclass=SingletonClass):
         初始化模板上下文构建器和短期渲染缓存。
         """
         self.builder = TemplateContextBuilder()
+        self.notification_builder = NotificationContextBuilder(self.builder)
         self.cache = TTLCache(region="notification", maxsize=100, ttl=600)
 
     @staticmethod
@@ -1078,7 +1090,8 @@ class MessageTemplateHelper:
         scene = message.ctype.value if message.ctype else "unknown"
         try:
             helper = TemplateHelper()
-            context = helper.builder.build(aggregate_music_album=True, **kwargs)
+            facts = args[0] if args and isinstance(args[0], NotificationFacts) else None
+            context = helper.notification_builder.build(message.ctype, facts, **kwargs)
             rendered = MessageTemplateHelper._render_scene(message, context, scene)
         except Exception:
             # 通知在业务提交前冻结，上游展示数据异常不能中断下载历史或订阅写入。
