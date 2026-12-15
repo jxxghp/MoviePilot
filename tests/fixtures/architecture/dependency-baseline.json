@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11471,
-  "edge_sha256": "73b2d047eb5df79667a2516e993bdc54c3d516cc10d42b653266bb55edc0af5e",
+  "edge_count": 11494,
+  "edge_sha256": "ff4dc600be5ff7f2929bb5b37b0e0d83a0dcc00690abe1521b32caa67555808f",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
