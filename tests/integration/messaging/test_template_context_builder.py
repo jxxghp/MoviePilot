@@ -11,7 +11,7 @@ TemplateContextBuilder 的并发安全单元测试。
 import threading
 
 from app.application.messaging.message import TemplateContextBuilder, TemplateHelper
-from app.domain.context import MediaInfo, TorrentInfo
+from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.metainfo import MetaInfo
 from app.modules.filemanager.transhandler import TransHandler
@@ -464,3 +464,67 @@ def test_build_season_poster_falls_back_to_default_tmdb_domain_when_unconfigured
     assert TemplateContextBuilder().build(mediainfo=mediainfo)["season_poster"] == (
         "https://image.tmdb.org/t/p/w500/s2.jpg"
     )
+
+
+def test_build_exposes_music_album_type_and_secondary_types(monkeypatch) -> None:
+    """
+    音乐重命名与通知上下文应暴露 album_type 与 secondary_types，支持优先级合并与字符清理。
+    """
+    from app.application.configuration import ChainRuntimeConfig
+
+    monkeypatch.setattr(
+        "app.application.messaging.message.get_chain_runtime_config_snapshot",
+        lambda: ChainRuntimeConfig(
+            media_extensions=(),
+            music_metadata_to_simplified=True,
+        ),
+    )
+
+    # 1) 仅提供 MetaMusic 时直接读取标签解析出的发行主副类型，清理非法路径字符并去重
+    tag_meta = MetaMusic(
+        title="破茧",
+        artists=["张韶涵"],
+        album="破茧",
+        album_artist="张韶涵",
+        year=2020,
+        album_type=" Single ",
+        secondary_types=["Mixtape/Street", "Live", "Live", "  "],
+    )
+    meta_ctx = TemplateContextBuilder().build(meta=tag_meta)
+    assert meta_ctx["album_type"] == "Single"
+    assert meta_ctx["secondary_types"] == ["Mixtape／Street", "Live"]
+
+    # 2) MusicInfo 已识别发行类型时优先于标签，缺失时回退标签，且不受简繁转换改写
+    recognized = MusicInfo(
+        media_source="musicbrainz",
+        media_id="rg-ep-1",
+        music_type="album",
+        title="精选EP",
+        artists=["張韶涵"],
+        album="精選EP",
+        album_artist="張韶涵",
+        year=2010,
+        album_type="EP",
+        secondary_types=["Compilation", "Soundtrack"],
+    )
+    merged_ctx = TemplateContextBuilder().build(meta=tag_meta, mediainfo=recognized)
+    assert merged_ctx["album_type"] == "EP"
+    assert merged_ctx["secondary_types"] == ["Compilation", "Soundtrack"]
+    assert merged_ctx["album_artist"] == "张韶涵"
+
+    # 3) MusicInfo 未携带发行类型时回退保留 MetaMusic 中的主副类型
+    partial_info = MusicInfo(
+        title="破茧",
+        artists=["张韶涵"],
+        album="破茧",
+        year=2020,
+    )
+    fallback_ctx = TemplateContextBuilder().build(meta=tag_meta, mediainfo=partial_info)
+    assert fallback_ctx["album_type"] == "Single"
+    assert fallback_ctx["secondary_types"] == ["Mixtape／Street", "Live"]
+
+    # 4) 仅提供 MusicInfo 且未配置发行类型时过滤掉空的 album_type，secondary_types 保留空列表
+    empty_info = MusicInfo(title="无类型曲目", artists=["歌手"], album="专辑", album_type=" ")
+    empty_ctx = TemplateContextBuilder().build(mediainfo=empty_info)
+    assert "album_type" not in empty_ctx
+    assert empty_ctx["secondary_types"] == []
