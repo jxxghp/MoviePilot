@@ -17,11 +17,14 @@ from app.db.models.downloadhistory import DownloadFiles, DownloadHistory
 from app.db.models.message import Message
 from app.db.models.outbox import OutboxMessage
 from app.db.models.siteuserdata import SiteUserData
+from app.db.models.subscribeactivity import SubscribeActivity
 from app.db.models.subscribehistory import SubscribeHistory
 from app.db.models.subscriptionsearch import SubscriptionSearchBatch, SubscriptionSearchTask
 from app.db.models.transferhistory import TransferHistory
 from app.db.oper.subscribeactivity import SubscribeActivityOper
 from app.db.uow import SqlAlchemyUnitOfWork
+
+_SEARCH_TASK_TERMINAL_STATES = ("completed", "failed", "cancelled", "skipped")
 
 
 class DatabaseCleanupRepository:
@@ -132,6 +135,44 @@ class DatabaseCleanupRepository:
         return SubscribeActivityOper.reclaim_orphans(db, limit)
 
     @staticmethod
+    def delete_subscribe_activity(db: Any, cutoff: str, limit: int, *, empty: bool) -> int:
+        """
+        仅回收已结束的搜索与刷新轮次，保留生命周期事件和持久队列的恢复事实。
+
+        :param db: 持有当前批次事务的维护会话
+        :param cutoff: 以 UTC ISO 字符串表示的轮次结束时间上限
+        :param limit: 当前事务最多删除的活动行数
+        :param empty: 为真时只选空跑状态，否则选择其他已知终态
+        :return: 当前批次暂存删除的行数
+        """
+        if limit <= 0:
+            return 0
+        statuses = ("empty",) if empty else ("completed", "cancelled", "not_submitted", "failed")
+        resumable_task = exists(select(SubscriptionSearchTask.id).where(
+            SubscriptionSearchTask.task_id == SubscribeActivity.event_id,
+            SubscriptionSearchTask.state.not_in(_SEARCH_TASK_TERMINAL_STATES),
+        ))
+        eligible = (
+            SubscribeActivity.status.in_(statuses),
+            SubscribeActivity.kind.in_(("search", "refresh")),
+            SubscribeActivity.finished_at < cutoff,
+            ~resumable_task,
+        )
+        ids = db.scalars(
+            select(SubscribeActivity.id)
+            .where(*eligible)
+            .order_by(SubscribeActivity.status, SubscribeActivity.finished_at, SubscribeActivity.id)
+            .limit(limit)
+        ).all()
+        if not ids:
+            return 0
+        # PostgreSQL 可能在等待行锁时遇到轮次复写，删除时重新校验当前活动状态和结束时间。
+        return execute_dml(
+            db, delete(SubscribeActivity).where(SubscribeActivity.id.in_(ids), *eligible),
+            execution_options={"synchronize_session": False},
+        )
+
+    @staticmethod
     def delete_agent_chats(db: Any, cutoff: str, limit: int) -> int:
         """
         回收无任务引用及未确认轮次的旧会话，回执留给独立孤立记录清理。
@@ -223,7 +264,7 @@ class DatabaseCleanupRepository:
             db=db,
             model=SubscriptionSearchTask,
             condition=(
-                SubscriptionSearchTask.state.in_(("completed", "failed", "cancelled", "skipped"))
+                SubscriptionSearchTask.state.in_(_SEARCH_TASK_TERMINAL_STATES)
                 & (SubscriptionSearchTask.updated_at < cutoff)
             ),
             limit=limit,
@@ -243,7 +284,7 @@ class DatabaseCleanupRepository:
             db=db,
             model=SubscriptionSearchBatch,
             condition=(
-                SubscriptionSearchBatch.state.in_(("completed", "failed", "cancelled", "skipped"))
+                SubscriptionSearchBatch.state.in_(_SEARCH_TASK_TERMINAL_STATES)
                 & (SubscriptionSearchBatch.updated_at < cutoff)
                 & ~task_reference
             ),

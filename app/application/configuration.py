@@ -387,6 +387,8 @@ class ChainRuntimeConfig:
     :param data_cleanup_transfer_history_days: 整理历史表保留天数，0为不清理
     :param data_cleanup_download_failure_days: 下载失败冷却记录保留天数，0为不清理
     :param data_cleanup_subscribe_history_days: 订阅完成历史保留天数，0为不清理
+    :param data_cleanup_subscribe_activity_empty_days: 空跑订阅轮次保留天数，0为不清理
+    :param data_cleanup_subscribe_activity_days: 其他终态订阅轮次保留天数，0为不清理
     :param data_cleanup_agent_chat_days: Agent 会话历史保留天数，0为不清理
     :param data_cleanup_agent_task_run_days: Agent 定时任务运行历史保留天数，0为不清理
     :param data_cleanup_outbox_completed_days: Outbox 已完成记录保留天数，0为不清理
@@ -483,6 +485,8 @@ class ChainRuntimeConfig:
     data_cleanup_transfer_history_days: Any = 0
     data_cleanup_download_failure_days: Any = 0
     data_cleanup_subscribe_history_days: Any = 0
+    data_cleanup_subscribe_activity_empty_days: Any = 0
+    data_cleanup_subscribe_activity_days: Any = 0
     data_cleanup_agent_chat_days: Any = 0
     data_cleanup_agent_task_run_days: Any = 0
     data_cleanup_outbox_completed_days: Any = 0

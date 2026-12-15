@@ -78,3 +78,26 @@ def test_cleanup_index_migration_is_idempotent_and_reversible(monkeypatch) -> No
         migration.downgrade()
         for table_name, (index_name, _columns) in INDEXES.items():
             assert index_name not in _index_columns(connection, table_name)
+
+
+def test_subscribe_activity_retention_migration_preserves_existing_rows(monkeypatch) -> None:
+    """
+    升级已有订阅活动表可重复创建保留期索引，降级只移除该索引。
+    """
+    engine = sa.create_engine("sqlite://")
+    migration = importlib.import_module("database.versions.d46f3b90ce27_subscribe_activity_retention")
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "CREATE TABLE subscribeactivity (id INTEGER PRIMARY KEY, status TEXT, finished_at TEXT)"
+        )
+        connection.exec_driver_sql("INSERT INTO subscribeactivity VALUES (1, 'empty', '2026-07-01T12:00:00+00:00')")
+        monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(connection)))
+
+        migration.upgrade()
+        migration.upgrade()
+        assert _index_columns(connection, "subscribeactivity") == {
+            "ix_subscribeactivity_status_finished_id": ("status", "finished_at", "id"),
+        }
+        migration.downgrade()
+        assert _index_columns(connection, "subscribeactivity") == {}
+        assert connection.exec_driver_sql("SELECT status FROM subscribeactivity WHERE id = 1").scalar_one() == "empty"

@@ -160,6 +160,27 @@ def _postgres_environment(
     return environment
 
 
+def compact_sqlite_database(database: Path) -> tuple[int, int]:
+    """
+    独占已有 SQLite 主库直到压缩和 WAL 检查点结束。
+
+    :param database: 需要离线压缩的 SQLite 主库文件
+    :return: 合并 WAL 后的压缩前、压缩后主库大小，单位为字节
+    """
+    database = database.resolve()
+    uri = f"{database.as_uri()}?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=0.0, isolation_level=None)) as connection:
+        connection.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()
+        connection.execute("BEGIN EXCLUSIVE")
+        # VACUUM 需要在事务之外运行，独占模式让已获得的锁跨越 COMMIT。
+        connection.execute("COMMIT")
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        before = database.stat().st_size
+        connection.execute("VACUUM")
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        return before, database.stat().st_size
+
+
 class SQLiteBackupBackend:
     """
     使用 SQLite 在线备份 API 管理活动文件数据库。

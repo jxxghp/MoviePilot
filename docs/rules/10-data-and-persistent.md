@@ -235,15 +235,15 @@ shared `DATA_CLEANUP_ENABLE` policy when it has a safe time boundary:
 - `message`, `downloadhistory` and orphaned `downloadfiles`, `siteuserdata`,
   `transferhistory`, `downloadfailure`, and `subscribehistory` use their own
   user-configurable retention periods.
-- `subscribeactivity` follows subscription/history ownership rather than an age limit.
-  订阅与完成历史都不再持有同一 `activity_key` 时才可回收；显式删除及历史保留期清理在
+- `subscribeactivity` 按活动归属及终态轮次保留期清理。
+  无归属回收要求订阅与完成历史都不再持有同一 `activity_key`。显式删除及历史保留期清理在
   同一 Session/UoW 中回收，正常完成先 flush 历史以保留活动。独立无归属活动维护项遵循总开关，
   不依赖历史保留期大于零；实际 DELETE 必须重新检查两表 NOT EXISTS。完成与订阅删除通过数据库锁定方式
   串行化：PostgreSQL 使用订阅行锁，SQLite 完成路径先用无值变化的 UPDATE 取得写锁，防止过期快照在回收后
   重建归属；写前归属查询只减少迟到写入，遗留无归属活动仍由后续维护收敛。两张归属表的 `activity_key`
-  保持无索引；
-
-  不限制扫描工作量，规模增长可能增加维护耗时；索引是可选性能优化，不是正确性前提。详见[订阅生命周期](../subscribe-lifecycle.md#活动归属与清理)。
+  保持无索引。批次 LIMIT 限制删除数量，扫描工作量仍随记录增长。
+  搜索与刷新轮次按 UTC 结束时间及明确的终态分批清理，保留仍关联可恢复搜索任务的活动。
+  空跑与其他终态使用独立保留期。详见[订阅生命周期](../subscribe-lifecycle.md#活动归属与清理)。
 - `agentchat` removes only expired sessions not referenced by an `agenttask`;
   存在未确认展示轮次的会话同样保留，最终 DELETE 重新比较全部清理条件。
   Agent 原始会话存于独立 `config/agent/runtime/history/users/<user-key>/state.db`，

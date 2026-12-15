@@ -5,7 +5,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -41,6 +41,7 @@ from app.db.models.outbox import OutboxMessage
 from app.db.models.subscribe import Subscribe
 from app.db.models.subscribeactivity import SubscribeActivity as ActivityRow
 from app.db.models.subscribehistory import SubscribeHistory
+from app.db.models.subscriptionsearch import SubscriptionSearchTask
 from app.db.oper.subscribe import SubscribeOper
 from app.db.oper.subscribeactivity import SubscribeActivityOper
 from app.db.oper.subscribehistory import SubscribeHistoryOper
@@ -719,6 +720,73 @@ def test_orphan_maintenance_uses_total_switch_without_history_retention(store, e
     with factory() as session:
         assert len(list(session.scalars(select(ActivityRow.id)))) == (1 if enabled else 3)
         assert session.scalar(select(SubscribeHistory.id)) is not None
+
+
+@pytest.mark.parametrize("empty_days,terminal_days", [(14, 90), (0, 90), (14, 0)])
+def test_activity_retention_cleans_owned_terminal_runs_by_finished_time(
+    store, empty_days: int, terminal_days: int,
+) -> None:
+    """
+    验证当前订阅和历史中的轮次分批过期，保留边界、生命周期事件和可恢复轮次。
+    """
+    factory, _ = store
+    old = "2026-07-01T12:00:00.000+00:00"
+    empty_cutoff = "2026-11-15T12:00:00.000+00:00"
+    terminal_cutoff = "2026-08-31T12:00:00+00:00"
+    expired_empty = {
+        "empty-search": ("active", "search", "empty", old),
+        "empty-refresh": ("history", "refresh", "empty", "2026-11-15T11:59:59.999+00:00"),
+    }
+    expired_terminal = {
+        state: ("history", "search", state, old)
+        for state in ("completed", "cancelled", "not_submitted", "failed")
+    }
+    kept = {
+        "empty-cutoff": ("active", "search", "empty", empty_cutoff),
+        "completed-cutoff": ("active", "search", "completed", terminal_cutoff),
+        "recent-failure": ("active", "refresh", "failed", "2026-11-01T12:00:00.000+00:00"),
+        "no-finish": ("active", "search", "empty", None),
+        "in-progress": ("active", "search", "running", None),
+        "site-retry": ("active", "search", "waiting", old),
+        "later-state": ("active", "search", "unknown", old),
+        "creation": ("active", "created", "completed", old),
+        "resumable": ("active", "search", "failed", old),
+    }
+    with factory.begin() as session:
+        subscription = _subscription("active")
+        session.add_all([subscription, SubscribeHistory(name="有效历史", activity_key="history")])
+        session.flush()
+        session.add(SubscriptionSearchTask(
+            task_id="resumable", batch_id="batch", subscription_id=subscription.id,
+            active_key="active", source="manual", position=0, state="queued",
+            created_at=old, updated_at=old,
+        ))
+        for event_id, (key, kind, status, finished_at) in (expired_empty | expired_terminal | kept).items():
+            row = _activity(key, event_id=event_id)
+            row.kind, row.status, row.started_at, row.finished_at = kind, status, old, finished_at
+            session.add(row)
+
+    with factory.begin() as session:
+        assert DatabaseCleanupRepository.delete_subscribe_activity(
+            session, empty_cutoff, limit=-1, empty=True,
+        ) == 0
+
+    policy = replace(_policy(), subscribe_activity_empty_days=empty_days, subscribe_activity_days=terminal_days)
+    report = DataCleanupService(
+        repository=DatabaseCleanupRepository(session_factory=factory), policy_reader=lambda: policy,
+        clock=lambda: datetime(2026, 11, 29, 12, 0, 0, 500000, tzinfo=timezone.utc),
+    ).execute(batch_size=1)
+
+    with factory() as session:
+        remaining = set(session.scalars(select(ActivityRow.event_id)))
+    assert remaining == set(kept) | (set() if empty_days else set(expired_empty)) | (
+        set() if terminal_days else set(expired_terminal)
+    )
+    assert report["tables"]["subscribeactivity_empty"]["deleted"] == (2 if empty_days else 0)
+    assert report["tables"]["subscribeactivity_empty"]["batches"] == (2 if empty_days else 0)
+    assert report["tables"]["subscribeactivity_terminal"]["deleted"] == (4 if terminal_days else 0)
+    assert report["tables"]["subscribeactivity_terminal"]["batches"] == (4 if terminal_days else 0)
+    assert report["tables"]["subscribeactivity_orphans"]["deleted"] == 0
 
 
 def test_orphan_delete_rechecks_owners_and_contains_two_not_exists(store) -> None:
