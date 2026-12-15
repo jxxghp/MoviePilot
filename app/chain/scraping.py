@@ -7,11 +7,12 @@ import re
 import shutil
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
@@ -242,6 +243,22 @@ class _NfoRefreshBatch:
 _NFO_REFRESH_BATCH: ContextVar[Optional[_NfoRefreshBatch]] = ContextVar(
     "scraping_nfo_refresh_batch", default=None
 )
+
+
+def _with_nfo_refresh_batch(func: Callable[..., None]) -> Callable[..., None]:
+    """
+    为刮削事件处理器包住刷新批次上下文。
+    """
+
+    @wraps(func)
+    def wrapper(self: Any, event: Event) -> None:
+        """
+        在批次最外层结束时提交媒体服务器刷新。
+        """
+        with self._nfo_refresh_batch():
+            func(self, event)
+
+    return wrapper
 
 
 class ScrapingOption:
@@ -1226,16 +1243,10 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         return merged or None
 
     @eventmanager.register(EventType.MetadataScrape)
+    @_with_nfo_refresh_batch
     def scrape_metadata_event(self, event: Event) -> None:
         """
         监控手动刮削事件，并在事件批次结束后提交媒体服务器刷新。
-        """
-        with self._nfo_refresh_batch():
-            self._handle_scrape_metadata_event(event)
-
-    def _handle_scrape_metadata_event(self, event: Event) -> None:
-        """
-        按事件载荷展开目标路径并逐项执行元数据刮削。
         """
         if not event:
             return
