@@ -14,6 +14,7 @@ from app.application.messaging.template.context import (
     MAX_CONTEXT_DEPTH,
     MAX_CONTEXT_ITEMS,
     MAX_TEXT_LENGTH,
+    TemplateSnapshot,
     project_context,
 )
 from app.application.messaging.template.render import TemplateRenderError, render_content, validate_templates
@@ -140,6 +141,28 @@ def test_source_limits_preserve_regular_fields_and_shallow_siblings() -> None:
     assert "huge" not in result["media"]["tmdb_info"]
     assert result["extra"] == context["extra"]
     assert render_field("{{ media.title }} {{ media.tmdb_info.rating }} {{ suffix }}", context) == "长片 8.5 后置"
+
+
+@pytest.mark.parametrize("prefix", [[], ["第一首"]])
+def test_source_array_stops_at_first_over_budget_string(prefix: list[str]) -> None:
+    """
+    数组中的超长标题不能让后续曲目占用它的索引，同层其他数组仍可使用剩余预算。
+    """
+    media = MusicInfo(raw_data={"titles": [*prefix, "长" * MAX_TEXT_LENGTH, "后续曲目"], "artists": ["艺人"]})
+    projected = project_context({"media": media})["media"]["raw_data"]
+    assert projected == {"titles": prefix, "artists": ["艺人"]}
+
+
+@pytest.mark.parametrize("trimmed", [False, True])
+def test_snapshot_and_delivery_keep_range_global(trimmed: bool) -> None:
+    """
+    快照完整与来源裁剪两条路径均应与正式投递一样使用内置循环函数。
+    """
+    context = {"range": "1-3", "media": MusicInfo(raw_data={"notes": "文" * MAX_TEXT_LENGTH} if trimmed else {})}
+    snapshot = TemplateSnapshot(context, {"range": "1-3"})
+    source = "{% for n in range(3) %}{{ n }}{% endfor %}"
+    assert render_field(source, snapshot) == render_field(source, context) == "012"
+    assert snapshot.response_values()["range"] == "1-3"
 
 
 def test_source_projection_omits_unsafe_nodes_without_mutating_input() -> None:

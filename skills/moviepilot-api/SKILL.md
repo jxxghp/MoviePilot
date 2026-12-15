@@ -205,6 +205,10 @@ build that catalog from actual safe context paths, without examples, description
 or type labels. Missing and null-valued paths are omitted; zero, false, empty
 strings and empty arrays remain available. Read current values from
 `variable_values` rather than maintaining a separate field description table.
+Catalog paths use integer subscripts for season keys and quoted subscripts for
+special keys such as `__mediainfo__.raw_data["artist-credit"]` or dictionary
+method names. Top-level keys that cannot be referenced directly remain in
+`variable_values` only. `range` always refers to the built-in function.
 Live notifications, previews and tests accept custom top-level display names.
 Supply only values intended for recipients. Nested dictionaries omit private keys
 but do not filter credential names. Pass business objects directly so their type
@@ -216,6 +220,7 @@ fields, with scalar fields considered before child containers in each object.
 Deep or cyclic branches, oversized strings, unsupported values, private keys,
 keys longer than 256 characters, recognized credentials and URLs containing credentials are
 omitted. Arrays can be partial, so their length may differ from the source total.
+An array stops at the first string that exceeds the remaining text budget.
 Transfer objects expose file paths, URIs and file lists. File items omit `pickcode`,
 `url` and `thumbnail`, including in child entries.
 Preview and test overrides accept bounded scalars or scalar lists. Keys such as
@@ -228,7 +233,8 @@ Delivery never inherits the selected record's routing identity. Subscription `__
 uses the saved title and season. Use `overview` for the synopsis and `msgstr` only
 for completion. Download `current_time` uses the history timestamp. `download_episodes`
 may include the resource's episode range when no explicit selection was recorded.
-Download `season_episode` keeps the parsed resource range when available. Transfer
+Download `season_episode` keeps the parsed resource range when available. Otherwise
+recorded selections preserve gaps such as `S01E01、E03`. Transfer
 `season_episode` uses the delivery format (e.g. `S01 E01-E03`) for the selected
 record. Preview and test sends fill gaps with the same torrent and transfer model
 values used for new objects. Zero seeders, no Hit&Run requirement, zero files or
@@ -236,7 +242,10 @@ values used for new objects. Zero seeders, no Hit&Run requirement, zero files or
 Preview and test enrich only the selected record by media source, ID and type.
 Recognition uses the existing cache and may query the provider on a miss for
 `category`, `vote_average`, `actors` and other metadata. A failed lookup falls
-back to recorded data. Manual overrides take precedence. Opening the editor,
+back to recorded data. Active subscription categories follow the current policy.
+Completed subscriptions, downloads and transfers prefer their saved effective
+classification. Missing or empty file item paths and storage IDs fall back to
+separate history fields. Manual overrides take precedence. Opening the editor,
 listing options, using only overrides and restoring saved music snapshots skip lookup.
 TV transfer previews and tests use the TMDB ID, season (including zero) and episode
 group to populate `__episodes_info__`, `total_episodes`, `episode_title` and

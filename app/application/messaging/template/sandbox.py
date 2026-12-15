@@ -558,6 +558,18 @@ _ENVIRONMENT = _BoundedEnvironment()
 _HTML_ENVIRONMENT = _BoundedEnvironment(autoescape=True)
 
 
+def is_template_variable(name: str) -> bool:
+    """
+    判断名称能否在模板中直接作为顶层展示变量读取。
+
+    :param name: 调用方或预览表单提供的原始键名
+    :return: 合法标识符且不与内置函数、模板引用、字面量或前缀运算符冲突时为真
+    """
+    return name.isidentifier() and name not in _ENVIRONMENT.globals and name not in {
+        "self", "not", "true", "True", "false", "False", "none", "None",
+    }
+
+
 def _environment_for(autoescape: bool) -> _BoundedEnvironment:
     """
     选择普通或 HTML 自动转义环境。
@@ -626,6 +638,10 @@ def render_field(
             safe_context = (
                 context.values if context.complete else context.for_render(meta.find_undeclared_variables(field.tree))
             )
+            # 正式投递的依赖分析排除了全局函数，复用目录时也不能用同名展示值覆盖它们。
+            global_names = field.template.environment.globals
+            if not safe_context.keys().isdisjoint(global_names):
+                safe_context = {name: value for name, value in safe_context.items() if name not in global_names}
         elif type(context) is dict:
             required = meta.find_undeclared_variables(field.tree)
             safe_context = project_context({name: value for name, value in context.items() if name in required})

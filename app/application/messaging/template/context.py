@@ -76,6 +76,11 @@ class NotificationContextBuilder:
         """
         if scene == ContentType.SubscribeComplete:
             kwargs.setdefault("msgstr", "洗版" if facts and facts.best_version else "订阅")
+        elif scene == ContentType.DownloadAdded and "season_episode" not in kwargs:
+            meta = kwargs.get("meta")
+            if isinstance(meta, MetaBase) and meta._explicit_episodes:
+                check_episode_range(meta)
+                kwargs["season_episode"] = f"{meta.season or ''}{format_ranges(meta.episode_list)}"
         elif scene == ContentType.OrganizeSuccess and facts is not None and "season_episode" not in kwargs:
             kwargs["season_episode"] = self._organized_range(
                 kwargs.get("meta"), kwargs.get("mediainfo"), facts.organized_episodes,
@@ -216,10 +221,15 @@ def check_episode_range(meta: MetaBase) -> None:
     :param meta: 文件或历史记录解析出的元数据
     :raises ValueError: 离散集号或连续季集范围超过节点预算
     """
-    if meta._explicit_episodes is not None and len(meta._explicit_episodes) > MAX_CONTEXT_ITEMS:
-        raise ValueError("模板离散集号超过限制")
-    for start, end in ((meta.begin_season, meta.end_season), (meta.begin_episode, meta.end_episode)):
-        if start is not None and end is not None and abs(end - start) >= MAX_CONTEXT_ITEMS:
+    if meta.begin_season is not None and meta.end_season is not None:
+        if abs(meta.end_season - meta.begin_season) >= MAX_CONTEXT_ITEMS:
+            raise ValueError("模板季集区间超过限制")
+    # 离散集号不会展开首尾之间的空档，只按实际清单计量。
+    if meta._explicit_episodes is not None:
+        if len(meta._explicit_episodes) > MAX_CONTEXT_ITEMS:
+            raise ValueError("模板离散集号超过限制")
+    elif meta.begin_episode is not None and meta.end_episode is not None:
+        if abs(meta.end_episode - meta.begin_episode) >= MAX_CONTEXT_ITEMS:
             raise ValueError("模板季集区间超过限制")
 
 
@@ -356,9 +366,6 @@ class _ContextProjection:
         if value is None or type(value) is bool:
             return value
         if type(value) is str:
-            if len(value) > self.text:
-                self.sources_complete = False
-                return _OMIT
             self.text -= len(value)
             return _OMIT if _has_url_credentials(value) else value
         if type(value) is int:
@@ -389,7 +396,8 @@ class _ContextProjection:
             return []
         result = []
         for value in source:
-            if not self.items:
+            # 超预算时保留数组前缀，不能让后续短值顶替原索引。
+            if not self.items or (type(value) is str and len(value) > self.text):
                 self.sources_complete = False
                 break
             self.items -= 1

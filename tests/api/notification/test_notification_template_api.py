@@ -316,6 +316,63 @@ def test_subscription_recognition_failure_keeps_summary_and_overrides(client, pr
     assert preview_service[4].await_args.kwargs["meta"].begin_season == 0
 
 
+@pytest.mark.parametrize("scene", ["subscribeAdded", "subscribeComplete", "downloadAdded", "organizeSuccess"])
+def test_preview_uses_effective_record_classification(client, preview_service, scene) -> None:
+    """
+    活动订阅按稳定 ID 解析当前路径，历史冻结原路径与版本，两者均不改写识别缓存。
+    """
+    from app.application.classification.reference import (
+        ClassificationCategoryResolver,
+        configure_classification_category_resolver,
+        reset_classification_category_resolver,
+    )
+    from app.domain.context import MediaInfo
+    from app.schemas.category import (
+        ClassificationCategory,
+        ClassificationPolicy,
+        ClassificationResult,
+        ClassificationSelection,
+    )
+    from app.schemas.types import MediaType
+
+    identity = dict(id=13, type="电影", media_source="themoviedb", media_id="42", media_category_id="movie.favorite")
+    active = scene == "subscribeAdded"
+    if not active:
+        identity.update(classification_source="subscription", classification_policy_revision=3)
+    if scene.startswith("subscribe"):
+        query = preview_service[1].get_public if active else preview_service[1].get_history_public
+        query.return_value = Subscribe(**identity, name="电影", media_category="电影/旧收藏")
+    elif scene == "downloadAdded":
+        preview_service[2].get_download.return_value = DownloadHistory(**identity, title="电影", media_category="电影/旧收藏")
+    else:
+        preview_service[2].get_transfer.return_value = TransferHistory(**identity, title="电影", category="电影/旧收藏")
+    auto = ClassificationSelection(category_id="movie.auto", category_path=["电影", "动作"], source="automatic")
+    media = MediaInfo(title="电影", type=MediaType.MOVIE, media_source="themoviedb", media_id="42", category="电影/动作",
+                      classification=ClassificationResult(recommended=auto, effective=auto, policy_revision=7))
+    preview_service[4].return_value = media
+    policy = ClassificationPolicy(revision=7, categories=[ClassificationCategory(
+        id="movie.favorite", media_type="电影", name="收藏", path=["电影", "新收藏"],
+    )])
+    request = _draft(template_type=scene, context={"record_id": 13}, template={
+        "title": "{{ category }}", "text": "{{ __mediainfo__.library_category }} / "
+        "{{ __mediainfo__.classification.effective.category_path | join('/') }}",
+    })
+    previous = configure_classification_category_resolver(ClassificationCategoryResolver(lambda: policy))
+    try:
+        data = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    finally:
+        reset_classification_category_resolver(previous)
+    path = "电影/新收藏" if active else "电影/旧收藏"
+    sent = preview_service[3].await_args.args[0]
+    assert sent.title == path and sent.text == f"{path} / {path}"
+    values = data["preview"]["variable_values"]["__mediainfo__"]
+    assert values["category"] == path
+    assert values["classification"]["policy_revision"] == (7 if active else 3)
+    assert values["classification"]["effective"]["source"] == "subscription"
+    assert values["classification"]["recommended"]["category_id"] == "movie.auto"
+    assert media.category == "电影/动作" and media.classification.effective == auto
+
+
 @pytest.mark.parametrize("scene", ["downloadAdded", "organizeSuccess"])
 def test_history_enrichment_preserves_resource_and_manual_values(client, preview_service, scene) -> None:
     """
@@ -466,6 +523,40 @@ def test_custom_top_level_overrides_are_display_only(client, preview_service):
     sent = preview_service[3].await_args.args[0]
     assert sent.text == "显示编号 显示渠道"
     assert sent.userid is None and sent.channel is None
+
+
+def test_catalog_paths_render_original_keys_and_keep_range_callable(client, preview_service) -> None:
+    """
+    编辑器目录可直接读取包含连字符、引号和同名方法的键，顶层覆盖值不替换内置函数。
+    """
+    from app.domain.context import MediaInfo
+    from app.schemas.types import MediaType
+
+    preview_service[1].get_public.return_value = Subscribe(
+        id=11, name="剧集", type="电视剧", season=3, media_source="themoviedb", media_id="42",
+    )
+    media = MediaInfo(title="剧集", type=MediaType.TV, media_source="themoviedb", media_id="42", season_years={3: "2026"})
+    media.tmdb_info = {"artist-credit": [{"name": "艺人"}], "items": {"3": "第三项"}, 'a."b': "引号"}
+    preview_service[4].return_value = media
+    overrides = {"range": "1-3", "bad-key": "保留原值"}
+    request = _draft(template_type="subscribeAdded", context={"record_id": 11, "overrides": overrides})
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    paths = data["variables"]
+    assert not set(overrides).intersection(paths)
+    assert all(data["variable_values"][key] == value for key, value in overrides.items())
+    prefix = "__mediainfo__.tmdb_info"
+    assert "__mediainfo__.season_years[3]" in paths
+    assert f'{prefix}["artist-credit"]' in paths
+    assert f'{prefix}["items"]["3"]' in paths
+    quoted = next(path for path in paths if path.startswith(f'{prefix}["a.'))
+    request["template"] = {
+        "title": "{% for i in range(3) %}{{ i }}{% endfor %}",
+        "text": '{{ __mediainfo__.season_years[3] }} {{ __mediainfo__.tmdb_info["artist-credit"][0].name }} '
+        '{{ __mediainfo__.tmdb_info["items"]["3"] }} {{ ' + quoted + ' }}',
+    }
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] and tested["preview"]["message"]["title"] == "012"
+    assert preview_service[3].await_args.args[0].text == "2026 艺人 第三项 引号"
 
 
 def test_html_preview_and_test_return_safe_html_fallback_and_protocol_chunks(client, preview_service):
@@ -966,8 +1057,33 @@ def test_preview_renders_omitted_media_with_its_own_budget_and_manual_link(clien
     assert not invalid["valid"] and invalid["errors"][0]["field"] == "title"
 
 
+@pytest.mark.parametrize(("episodes", "numbers"), [
+    ("E01、E03", [1, 3]), ("E01-E03、E05-E07", [1, 2, 3, 5, 6, 7]), ("E01、E10001", [1, 10001]),
+])
+def test_download_history_preserves_episode_gaps(client, preview_service, episodes, numbers) -> None:
+    """
+    种子名仅含季号时恢复离散选集，有明确资源范围时选集不覆盖资源本身。
+    """
+    record = DownloadHistory(id=13, type="电视剧", title="剧集", seasons="S01", episodes=episodes,
+                             torrent_name="Show.S01.1080p")
+    preview_service[2].get_download.return_value = record
+    request = _draft(context={"record_id": 13}, template={
+        "title": "{{ season_episode }}", "text": "{{ __meta__.episode_list | join(',') }} / {{ download_episodes }}",
+    })
+    data = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert data["preview"]["variable_values"]["__meta__"]["episode_list"] == numbers
+    sent = preview_service[3].await_args.args[0]
+    assert sent.title == f"S01{episodes}" and sent.text == f"{','.join(map(str, numbers))} / {episodes}"
+    record.torrent_name = "Show.S01E02.1080p"
+    preview = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert preview["message"]["title"] == "S01E02"
+    assert preview["message"]["text"] == f"2 / {episodes}"
+
+
 @pytest.mark.parametrize("scene", ["downloadAdded", "organizeSuccess"])
-@pytest.mark.parametrize("seasons,episodes", [("S01-S10001", "E01"), ("S01", "E01-E10001")])
+@pytest.mark.parametrize("seasons,episodes", [
+    ("S01-S10001", "E01"), ("S01", "E01-E10001"), ("S01", "E01-E6000、E6002-E11000"),
+])
 def test_history_rejects_ranges_before_expansion_or_lookup(
     client, preview_service, monkeypatch, scene, seasons, episodes,
 ) -> None:
@@ -1041,15 +1157,16 @@ def test_transfer_preview_uses_file_list_and_falls_back_for_empty_markup(client,
     assert f"共{count}个文件，大小：0.0B" in preview["message"]["text"]
 
 
-def test_transfer_preview_and_test_project_stored_file_items(client, preview_service) -> None:
+@pytest.mark.parametrize("address", [{}, {"path": None, "storage": None}, {"path": "", "storage": ""}])
+def test_transfer_preview_and_test_project_stored_file_items(client, preview_service, address) -> None:
     """
     历史文件项与正式整理共用字段排除规则，试发可读取路径和源清单，不复制下载凭据。
     """
     preview_service[2].get_transfer.return_value = TransferHistory(
         id=14, type="电影", title="电影", src="/source", dest="/dest", dest_storage="cloud",
-        files=["/source/a.mkv"], src_fileitem={"type": "dir", "pickcode": "credential",
+        files=["/source/a.mkv"], src_fileitem={**address, "type": "dir", "pickcode": "credential",
                                             "children": [{"path": "/source/a.mkv", "url": "credential"}]},
-        dest_fileitem={"thumbnail": "credential"},
+        dest_fileitem={**address, "thumbnail": "credential"},
     )
     request = _draft(template_type="organizeSuccess", context={"record_id": 14}, template={
         "title": "整理", "text": "{% set info = __transferinfo__ %}{{ info.fileitem.path }} "

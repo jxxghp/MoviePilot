@@ -2,15 +2,22 @@
 通知模板管理的只读上下文、完整草稿预览和显式试发用例。
 """
 
+import json
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from copy import copy
 from typing import Any, Optional, Union, cast
 
+from app.application.classification.reference import (
+    EffectiveClassificationSnapshot,
+    persisted_classification_snapshot,
+    subscription_classification_override,
+)
 from app.application.configuration import get_chain_runtime_config_snapshot
 from app.application.history import HistoryQueryService
 from app.application.messaging.message import TemplateContextBuilder, TemplateHelper
 from app.application.messaging.template.context import (
+    MAX_CONTEXT_ITEMS,
     NotificationFacts,
     TemplateSnapshot,
     check_episode_range,
@@ -19,6 +26,7 @@ from app.application.messaging.template.context import (
 from app.application.messaging.template.contract import TemplateChannelFormatPort
 from app.application.messaging.template.defaults import DEFAULT_TEMPLATES
 from app.application.messaging.template.render import TemplateRenderError, render_content
+from app.application.messaging.template.sandbox import is_template_variable
 from app.application.subscription.contract import (
     SubscriptionSnapshot,
     build_subscribe_meta,
@@ -66,9 +74,10 @@ _MESSAGE_TYPES = {
 }
 _Record = Union[Subscribe, DownloadHistory, TransferHistory]
 _RecognizeMedia = Callable[[MetaVideo | MetaMusic], Awaitable[MediaInfo | MusicInfo | None]]
+_EPISODE_INTERVAL = re.compile(r"E(\d+)(?:-E(\d+))?")
 
 
-def _object_variables(value: dict[str, Any], path: str) -> list[str]:
+def _object_variables(value: dict[Union[str, int], Any], path: str) -> list[str]:
     """
     只从已安全投影的记录快照生成属性路径，不遍历业务对象或方法。
 
@@ -78,10 +87,16 @@ def _object_variables(value: dict[str, Any], path: str) -> list[str]:
     """
     result = []
     for name, item in value.items():
-        child = f"{path}.{name}"
+        if item is None:
+            continue
+        # 点号优先读取字典方法，特殊键和整数键必须按原始类型索引。
+        if isinstance(name, str) and name.isidentifier() and name not in vars(dict):
+            child = f"{path}.{name}"
+        else:
+            child = f"{path}[{json.dumps(name, ensure_ascii=False)}]"
         if isinstance(item, dict):
             result.extend(_object_variables(item, child))
-        elif item is not None:
+        else:
             result.append(child)
     return result
 
@@ -96,10 +111,19 @@ def _variables(context: Optional[dict[str, Any]] = None) -> list[str]:
     """
     if not context:
         return []
-    return sorted(name for name, value in context.items() if value is not None and not isinstance(value, dict)) + sorted(
-        path for root, value in context.items() if isinstance(value, dict)
-        for path in _object_variables(value, root)
-    )
+    roots: list[str] = []
+    paths: list[str] = []
+    for name, value in context.items():
+        if value is None or not is_template_variable(name):
+            continue
+        if isinstance(value, dict):
+            paths.extend(_object_variables(value, name))
+        else:
+            roots.append(name)
+    roots.sort()
+    paths.sort()
+    roots.extend(paths)
+    return roots
 
 
 def _safe_value(value: object) -> bool:
@@ -127,11 +151,10 @@ def _record_media(record: _Record, season: Optional[int] = None) -> MediaInfo | 
     title = _record_title(record)
     poster = record.image if isinstance(record, TransferHistory) else record.poster
     backdrop = record.backdrop if isinstance(record, Subscribe) else record.image
-    category = record.category if isinstance(record, TransferHistory) else record.media_category
     if record.type == MediaType.MUSIC.value:
         media = MusicInfo(
             title=title, year=int(record.year) if record.year and record.year.isdecimal() else None,
-            media_source=record.media_source, media_id=record.media_id, category=category or "",
+            media_source=record.media_source, media_id=record.media_id,
             cover_url=poster or backdrop, total_tracks=getattr(record, "total_tracks", None),
         )
         if record.music_type:
@@ -145,7 +168,7 @@ def _record_media(record: _Record, season: Optional[int] = None) -> MediaInfo | 
         return media
     return MediaInfo(
         title=title, year=record.year, season=season, type=next((item for item in MediaType if item.value == record.type), None),
-        media_source=record.media_source, media_id=record.media_id, category=category or "",
+        media_source=record.media_source, media_id=record.media_id,
         vote_average=(record.vote or 0) if isinstance(record, Subscribe) else 0,
         overview=record.description if isinstance(record, Subscribe) else None,
         poster_path=poster, backdrop_path=backdrop,
@@ -235,9 +258,10 @@ def _history_file_item(data: object, path: Optional[str], storage: Optional[str]
     if not isinstance(data, dict) and not path:
         return None
     item = dict(data) if isinstance(data, dict) else {}
-    item.setdefault("path", path)
-    if storage:
-        item.setdefault("storage", storage)
+    if not item.get("path"):
+        item["path"] = path
+    if storage and not item.get("storage"):
+        item["storage"] = storage
     return FileItem.model_validate(item)
 
 
@@ -309,8 +333,6 @@ def _merge_media(summary: MediaInfo | MusicInfo, result: MediaInfo | MusicInfo |
     media = copy(result)
     media.title = media.title or summary.title
     media.year = media.year or summary.year
-    if not media.category:
-        media.category = summary.category
     if isinstance(media, MediaInfo) and isinstance(summary, MediaInfo):
         if summary.season is not None:
             media.season = summary.season
@@ -329,6 +351,32 @@ def _merge_media(summary: MediaInfo | MusicInfo, result: MediaInfo | MusicInfo |
     return media
 
 
+def _record_classification(scene: ContentType, record: _Record, media: MediaInfo | MusicInfo) -> None:
+    """
+    活动订阅按稳定标识解析人工覆盖，已完成业务按记录恢复当时的生效分类。
+
+    :param scene: 区分当前订阅和已完成订阅
+    :param record: 带分类标识和兼容路径的公开记录
+    :param media: 本次预览独占的媒体副本，缺少分类事实时保留识别推荐
+    """
+    path = record.category if isinstance(record, TransferHistory) else record.media_category
+    if scene == ContentType.SubscribeAdded:
+        override = subscription_classification_override(
+            category_id=record.media_category_id, path_snapshot=path, media_type=media.type,
+        )
+        if not override:
+            return
+        snapshot = EffectiveClassificationSnapshot(
+            category_id=override.category_id, category_path=tuple(override.category_path), source=override.source,
+        )
+    else:
+        snapshot = persisted_classification_snapshot(
+            category_id=record.media_category_id, category_path=path, rule_id=record.classification_rule_id,
+            policy_revision=record.classification_policy_revision, source=record.classification_source,
+        )
+    snapshot.apply_to(media)
+
+
 def _subscription_meta(record: Subscribe) -> MetaBase | None:
     """
     按正式订阅的解析规则还原展示元数据。旧记录没有名称或类型无效时只使用媒体摘要。
@@ -343,6 +391,37 @@ def _subscription_meta(record: Subscribe) -> MetaBase | None:
         media_source=record.media_source, media_id=record.media_id, music_type=record.music_type,
         total_tracks=record.total_tracks,
     ))
+
+
+def _restore_episodes(meta: MetaVideo, text: str) -> None:
+    """
+    还原历史中的单集、连续区间和顿号分隔的选集。先累计所有区间的实际长度，再展开离散清单。
+
+    :param meta: 待补充集号的资源解析结果
+    :param text: 下载选集或整理集号文本，非标准历史值不覆盖解析结果
+    :raises ValueError: 累计集数超出通知上下文限制
+    """
+    if "、" not in text:
+        if match := _EPISODE_INTERVAL.fullmatch(text):
+            meta.set_episode([part for part in match.groups() if part])
+        return
+    if text.count("、") >= MAX_CONTEXT_ITEMS:
+        raise ValueError("模板季集区间超过限制")
+    ranges = []
+    count = 0
+    for part in text.split("、"):
+        match = _EPISODE_INTERVAL.fullmatch(part)
+        if not match:
+            return
+        start = int(match[1])
+        end = int(match[2] or match[1])
+        if end < start:
+            return
+        count += end - start + 1
+        if count > MAX_CONTEXT_ITEMS:
+            raise ValueError("模板季集区间超过限制")
+        ranges.append(range(start, end + 1))
+    meta.set_episode_list([number for interval in ranges for number in interval])
 
 
 def _history_meta(record: DownloadHistory | TransferHistory) -> MetaVideo | None:
@@ -364,9 +443,8 @@ def _history_meta(record: DownloadHistory | TransferHistory) -> MetaVideo | None
     if seasons := re.fullmatch(r"S(\d+)(?:-S(\d+))?", record.seasons or ""):
         meta.set_season([part for part in seasons.groups() if part])
     # 下载历史合并了选集和资源集数，只有种子名无法提供集号时才用记录补齐。
-    if isinstance(record, TransferHistory) or meta.begin_episode is None:
-        if episodes := re.fullmatch(r"E(\d+)(?:-E(\d+))?", record.episodes or ""):
-            meta.set_episode([part for part in episodes.groups() if part])
+    if record.episodes and (isinstance(record, TransferHistory) or meta.begin_episode is None):
+        _restore_episodes(meta, record.episodes)
     return meta
 
 
@@ -384,6 +462,7 @@ def _record_context(
     :param episodes: 整理记录对应季的剧集详情
     :return: 供手填值覆盖和统一投影的通知上下文
     """
+    _record_classification(scene, record, media)
     builder = TemplateHelper().notification_builder
     if isinstance(record, Subscribe):
         return builder.build(

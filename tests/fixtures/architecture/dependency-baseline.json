@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11502,
-  "edge_sha256": "d8fae2bf81c285e7f0bd3ad13bd112e11cdb186defb91394edac263707739039",
+  "edge_count": 11505,
+  "edge_sha256": "5f1962008fbda1da98f8001b2c8964717a34229af3a6931ff46c16058c08328d",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4387,6 +4387,8 @@
     "app.application.messaging.template.contract -> app.schemas",
     "app.application.messaging.template.contract -> app.schemas.message",
     "app.application.messaging.template.preview -> app.application",
+    "app.application.messaging.template.preview -> app.application.classification",
+    "app.application.messaging.template.preview -> app.application.classification.reference",
     "app.application.messaging.template.preview -> app.application.configuration",
     "app.application.messaging.template.preview -> app.application.history",
     "app.application.messaging.template.preview -> app.application.messaging",
@@ -4396,6 +4398,7 @@
     "app.application.messaging.template.preview -> app.application.messaging.template.contract",
     "app.application.messaging.template.preview -> app.application.messaging.template.defaults",
     "app.application.messaging.template.preview -> app.application.messaging.template.render",
+    "app.application.messaging.template.preview -> app.application.messaging.template.sandbox",
     "app.application.messaging.template.preview -> app.application.subscription",
     "app.application.messaging.template.preview -> app.application.subscription.contract",
     "app.application.messaging.template.preview -> app.application.subscription.query",
