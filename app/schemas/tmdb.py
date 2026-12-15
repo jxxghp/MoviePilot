@@ -63,7 +63,7 @@ class TmdbEpisode(BaseModel):
     episode_type: Optional[str] = Field(default=None, description="单集类型")
     id: Optional[int] = Field(
         default=None,
-        description="TMDB 单集标识；按剧集组返回时集号为组内序号，该标识仍指向原单集",
+        description="TMDB 单集标识；按剧集组返回时集号为组内序号，合并多集时指向首条原单集",
     )
     name: Optional[str] = Field(default=None, description="显示名称")
     overview: Optional[str] = Field(default=None, description="简介")
