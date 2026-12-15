@@ -324,6 +324,65 @@ def test_device_management_endpoint_reaches_private_relay_without_exposing_key(m
     assert module.channel_manage("AppPush", "unsupported", owner=owner)["success"] is False
 
 
+def test_harmony_device_management_keeps_provider_and_account_scoped(monkeypatch):
+    """
+    鸿蒙安装使用独立存量兼容接口，测试只转发当前账号的指定设备。
+    """
+    owner = "a" * 32
+    installation = "1" * 32
+    conf = NotificationConf(name="private", type="apppush", enabled=True)
+    module = AppPushModule.__new__(AppPushModule)
+    calls = []
+    accepted = True
+
+    def relay(_configuration, method, path, payload):
+        """
+        模拟外部中转边界，状态夹具含另一个平台的同号设备。
+        """
+        calls.append((method, path, payload))
+        if method == "GET":
+            return {"devices": [{"installation": installation, "transport": "apns"},
+                                {"installation": installation, "transport": "harmony"}]}
+        if path == "devices/harmony/test":
+            return {"total": 1, "accepted": int(accepted), "failed": [] if accepted else ["provider-error"]}
+        return {"transport": "harmony", "removed": True}
+
+    class Chain:
+        """
+        通过真实 AppPush 模块消费专用端点传来的账号和安装。
+        """
+
+        def manage_channel(self, **params):
+            """
+            保留已经由端点认证的参数。
+            """
+            return module.channel_manage(**params)
+
+    monkeypatch.setattr(module, "get_configs", lambda: {"private": conf})
+    monkeypatch.setattr(module, "_request", relay)
+    monkeypatch.setattr(notification, "NotificationChain", Chain)
+    app = FastAPI()
+    app.include_router(notification.router, prefix="/notification")
+    app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(notification_identity=owner)
+    body = {"installation": installation, "origin": "https://mp.test/base"}
+    token = "CaseSensitive+PushKitToken="
+    path = "/notification/app/harmony"
+    with TestClient(app) as client:
+        assert client.post(path, json={**body, "action": "status", "owner": "b" * 32}).status_code == 422
+        assert client.post(path, json={**body, "action": "status"}).json()["data"] == {"registered": True}
+        assert client.post(path, json={**body, "action": "register"}).json()["success"] is False
+        registered = client.post(path, json={**body, "action": "register", "token": token, "topic": "com.moviepilot.client"})
+        assert registered.json()["success"] is True
+        assert calls[-1] == ("POST", "devices/harmony", {**body, "token": token, "owner": owner,
+                                                        "topic": "com.moviepilot.client"})
+        assert client.post(path, json={**body, "action": "test"}).json()["success"] is True
+        assert calls[-1] == ("POST", "devices/harmony/test", {"owner": owner, "installation": installation})
+        accepted = False
+        assert client.post(path, json={**body, "action": "test"}).json()["success"] is False
+        assert client.post(path, json={**body, "action": "unregister"}).json()["success"] is True
+        assert calls[-1] == ("DELETE", "devices", {"owner": owner, "installation": installation})
+
+
 def test_server_request_keeps_key_in_header_and_rejects_redirects(monkeypatch):
     """
     中转只允许固定接口和 HTTPS，不跟随重定向，不把错误正文或密钥暴露给客户端。

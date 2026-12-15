@@ -210,6 +210,22 @@ class AppPushModule(_ModuleBase, _MessageBase[object]):
                 data = self._request(conf, "DELETE", "devices", {"owner": owner, "installation": installation})
             elif action == "test":
                 data = self._request(conf, "POST", "messages", {"owner": owner, "title": "MoviePilot 测试通知", "body": "通知服务已连接"})
+            elif action == "harmony_status":
+                devices = self._request(conf, "GET", "devices", {"owner": owner}).get("devices", [])
+                data = {"registered": any(device.get("installation") == installation and device.get("transport") == "harmony"
+                                          for device in devices if isinstance(device, dict))}
+            elif action == "harmony_register":
+                if not params.get("token") or not params.get("topic"):
+                    return {"success": False, "message": "尚未取得系统推送令牌"}
+                data = self._request(conf, "POST", "devices/harmony", {key: params[key] for key in (
+                    "owner", "origin", "installation", "token", "topic",
+                )})
+            elif action == "harmony_unregister":
+                data = self._request(conf, "DELETE", "devices", {"owner": owner, "installation": installation})
+            elif action == "harmony_test":
+                data = self._request(conf, "POST", "devices/harmony/test", {"owner": owner, "installation": installation})
+                if data.get("total") != 1 or data.get("accepted") != 1 or data.get("failed"):
+                    return {"success": False, "message": "鸿蒙测试通知未获推送服务确认"}
             else:
                 return {"success": False, "message": "不支持的 AppPush 操作"}
             return {"success": True, "data": data}
