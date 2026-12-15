@@ -3,6 +3,7 @@
 """
 
 from app.api.protocol import (
+    _history_before_latest_user,
     build_anthropic_messages,
     build_completion_payload,
     build_prompt,
@@ -86,6 +87,14 @@ def test_build_prompt_with_trailing_assistant_drops_latest_user_from_history() -
     assert "user: 第二句" not in prompt
     assert "assistant: 第二答" not in prompt
     assert "当前用户消息：\n第二句" in prompt
+
+
+def test_history_before_latest_user_returns_full_transcript_without_user() -> None:
+    """
+    转录中没有 user 消息时原样返回，不丢失任何历史内容。
+    """
+    assert _history_before_latest_user(["assistant: 第一答"]) == ["assistant: 第一答"]
+    assert _history_before_latest_user([]) == []
 
 
 def test_build_prompt_with_server_session_ignores_history_block() -> None:
