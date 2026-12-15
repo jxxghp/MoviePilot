@@ -17,6 +17,12 @@ from app.runtime.log import logger
 # QQ 开放平台规定第 25 位订阅群聊与单聊事件。
 INTENT_GROUP_AND_C2C = 1 << 25
 
+# 心跳 ACK 是连接存活的唯一判据；丢包或 NAT 超时后 send 仍可能成功，必须由看门狗兜底。
+HEARTBEAT_ACK_TIMEOUT_MULTIPLIER = 1.5
+HEARTBEAT_ACK_TIMEOUT_GRACE_SECONDS = 5.0
+# 看门狗每秒检查一次；心跳间隔更短时按间隔唤醒，避免改变发送节奏。
+HEARTBEAT_WATCHDOG_INTERVAL_SECONDS = 1.0
+
 
 def run_gateway(
     app_id: str,
@@ -41,6 +47,7 @@ def run_gateway(
     :param ws_holder: 调用方持有的单元素列表，存放当前 WebSocketApp，供 stop() 时 close 以打断 run_forever
     """
     last_seq: Optional[int] = None
+    last_ack_at = 0.0
     attempt = 0
     heartbeat_thread: Optional[threading.Thread] = None
     heartbeat_stop_event: Optional[threading.Event] = None
@@ -55,11 +62,23 @@ def run_gateway(
         ws: websocket.WebSocketApp,
     ) -> None:
         """
-        在当前连接代次 内串行发送心跳，停止后不再派生新线程。
+        在当前连接代次内发送心跳，并监视 ACK 超时。
+
+        发送节奏仍由 heartbeat_interval 决定；看门狗按秒级粒度检查最近一次
+        Hello/ACK 的时间，连接处于半开状态时主动关闭以触发外层重连。
+
+        :param generation_epoch: 心跳线程所属连接代次
+        :param generation_stop_event: 当前代次的停止事件
+        :param interval_seconds: 服务端下发的心跳间隔（秒）
+        :param ws: 当前连接，超时或发送失败时会被关闭
+        :return: 无返回值
         """
-        while not generation_stop_event.wait(interval_seconds):
+        wait_seconds = min(HEARTBEAT_WATCHDOG_INTERVAL_SECONDS, interval_seconds)
+        next_heartbeat_at = time.monotonic() + interval_seconds
+        while not generation_stop_event.wait(wait_seconds):
             if stop_event.is_set():
                 return
+            now = time.monotonic()
             with heartbeat_state_lock:
                 if (
                     generation_epoch != heartbeat_epoch
@@ -67,6 +86,20 @@ def run_gateway(
                 ):
                     return
                 sequence = last_seq
+                ack_age = now - last_ack_at
+            ack_timeout = (
+                interval_seconds * HEARTBEAT_ACK_TIMEOUT_MULTIPLIER
+                + HEARTBEAT_ACK_TIMEOUT_GRACE_SECONDS
+            )
+            if ack_age > ack_timeout:
+                logger.warning(
+                    f"[QQ Gateway:{config_name}] Heartbeat ACK timeout after "
+                    f"{ack_age:.1f}s, closing connection"
+                )
+                ws.close()
+                return
+            if now < next_heartbeat_at:
+                continue
             try:
                 payload = {"op": 1, "d": sequence}
                 ws.send(json.dumps(payload))
@@ -74,7 +107,28 @@ def run_gateway(
                     f"[QQ Gateway:{config_name}] Heartbeat sent, seq={sequence}"
                 )
             except Exception as err:
-                logger.debug(f"[QQ Gateway:{config_name}] Heartbeat error: {err}")
+                # send 失败代表链路已不可写，仅记录日志会让外层继续等待一个死连接。
+                logger.warning(
+                    f"[QQ Gateway:{config_name}] Heartbeat send failed: {err}, "
+                    "closing connection"
+                )
+                ws.close()
+                return
+            next_heartbeat_at = now + interval_seconds
+
+    def refresh_heartbeat_ack(ws: websocket.WebSocketApp) -> None:
+        """
+        用当前连接的 Hello 或心跳 ACK 刷新存活时间。
+
+        只接受 ws_holder 中的当前连接，避免旧连接迟到的 ACK 延长新连接的看门狗期限。
+
+        :param ws: 收到 Hello 或 ACK 的连接
+        :return: 无返回值
+        """
+        nonlocal last_ack_at
+        with heartbeat_state_lock:
+            if ws_holder and ws_holder[0] is ws:
+                last_ack_at = time.monotonic()
 
     def invalidate_heartbeat_generation() -> tuple[Optional[threading.Thread], int]:
         """
@@ -189,6 +243,8 @@ def run_gateway(
         if op == 10:
             heartbeat_interval_ms = d.get("heartbeat_interval", 30000)
             logger.info(f"[QQ Gateway:{config_name}] Hello received, heartbeat_interval={heartbeat_interval_ms}")
+            # Hello 建立初始存活基准，等待首个心跳 ACK 继续续期。
+            refresh_heartbeat_ack(ws)
 
             # 每次连接重新认证，不恢复上一次会话。
             identify = {
@@ -203,6 +259,10 @@ def run_gateway(
             logger.info(f"[QQ Gateway:{config_name}] Identify sent")
 
             start_heartbeat(ws, heartbeat_interval_ms)
+
+        elif op == 11:
+            # 心跳 ACK 无业务数据，只用于续期连接存活时间。
+            refresh_heartbeat_ack(ws)
 
         elif op == 0:
             if t == "READY":
@@ -306,8 +366,9 @@ def run_gateway(
                     on_close=on_ws_close,
                 )
                 with heartbeat_state_lock:
-                    # 当前每次都重新认证，不能携带上一会话的心跳序号。
+                    # 当前每次都重新认证，不能携带上一会话的心跳序号与确认时间。
                     last_seq = None
+                    last_ack_at = 0.0
                     ws_holder.clear()
                     ws_holder.append(ws)
 
