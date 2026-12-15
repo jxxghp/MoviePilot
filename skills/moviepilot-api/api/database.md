@@ -67,6 +67,7 @@ This category document is self-contained: the shared models below are included s
 - `countries` (array<string>|null): 标准国家或地区代码
 - `genre_keys` (array<string>|null): MoviePilot 规范化类型键
 - `genre_names` (array<string>|null): 数据源提供的类型名称
+- `keywords` (array<string>|null): 数据源提供的影视关键词或标签
 - `language` (string|null): 标准语言代码
 - `networks` (array<string>|null): 电视台或播出平台名称
 - `runtime` (integer|null): 影视时长，单位为分钟

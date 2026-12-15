@@ -192,9 +192,18 @@ def test_invalid_scene_is_wholly_restored_to_default(
     assert migration._convert_scene(source, scene="downloadAdded")[1:] == ("restored_default", reason)
 
 
-@pytest.mark.parametrize("source", [
-    "{{ title | safe }}", "{{ title | attr('name') }}", "{% if %}",
-])
+def test_compatible_template_filters_survive_migration(migration_database: _MigrationDatabase) -> None:
+    """
+    已受支持的普通文字过滤器原样保留，迁移不因字段引用需要在运行时解析而丢弃场景。
+    """
+    migration, table, connection = migration_database
+    fields = {"title": "{{ title | safe }}", "text": "{{ title | attr('name') }} {{ '%.1f' | format(score) }}"}
+    _save(connection, table, {"downloadAdded": repr(fields)})
+    migration.upgrade()
+    assert _stored(connection, table)["downloadAdded"] == fields
+
+
+@pytest.mark.parametrize("source", ["{{ title | missing_filter }}", "{% if %}"])
 def test_incompatible_jinja_restores_scene_and_allows_saving_other_scene(
     migration_database: _MigrationDatabase, monkeypatch: pytest.MonkeyPatch, source: str,
 ) -> None:

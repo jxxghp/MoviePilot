@@ -69,6 +69,22 @@ def extract_text_and_images(content: Any) -> Tuple[str, List[str]]:
     return "\n".join(text_parts).strip(), image_urls
 
 
+def _history_before_latest_user(transcript: List[str]) -> List[str]:
+    """
+    返回最后一条用户消息之前的会话历史。
+
+    最后一条用户消息会作为「当前用户消息」单独输出，历史需按其位置剔除，
+    避免同一条用户输入被重复注入；找不到用户消息时保留完整转录。
+
+    :param transcript: 已格式化的会话转录
+    :return: 最后一条用户消息之前的历史，找不到时返回完整转录
+    """
+    for index in range(len(transcript) - 1, -1, -1):
+        if transcript[index].startswith("user: "):
+            return transcript[:index]
+    return transcript
+
+
 def build_prompt(
     messages: List[Any], use_server_session: bool
 ) -> Tuple[str, List[str]]:
@@ -112,7 +128,11 @@ def build_prompt(
         prompt_parts.append("系统要求：\n" + "\n\n".join(system_texts))
 
     if not use_server_session and transcript:
-        history = transcript[:-1] if transcript[-1].startswith("user: ") else transcript
+        history = (
+            _history_before_latest_user(transcript)
+            if latest_user_text
+            else transcript
+        )
         if history:
             prompt_parts.append("对话上下文：\n" + "\n".join(history[-10:]))
 

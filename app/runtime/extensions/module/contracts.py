@@ -339,6 +339,15 @@ _METHOD_CONTRACTS = {
         optional_parameters=("username", "remote_user_id"),
         public_to_plugins=False,
     ),
+    "mediaserver_refresh_items": ModuleMethodContract(
+        family="media-server",
+        input_contract="MediaServerRefreshRequest",
+        result_contract="None",
+        aggregation=ModuleResultAggregation.FAN_OUT,
+        required_parameters=("items",),
+        public_to_plugins=False,
+        plugin_short_circuit=False,
+    ),
     "mediaserver_report_progress": ModuleMethodContract(
         family="media-server",
         input_contract="MediaServerProgressReportRequest",
@@ -1963,6 +1972,7 @@ _OBSERVED_HOST_METHODS = (
     "mediaserver_librarys",
     "mediaserver_play_url",
     "mediaserver_playing",
+    "mediaserver_refresh_items",
     "mediaserver_season_episode_ids",
     "mediaserver_tv_episodes",
     "message_parser",

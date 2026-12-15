@@ -82,7 +82,7 @@ def test_contract_v2_freezes_every_observed_host_method() -> None:
                              "test_site", "parse_torrent_download_response", "get_site_domain", "torrent_resource_identity",
                              "is_expiring_download_url", "is_torrent_download_confirmation", "parse_torrent_download_confirmation",
                              "mediaserver_stream_url", "mediaserver_playback_session", "mediaserver_subtitle_url", "mediaserver_report_progress",
-                             "mediaserver_set_played", "mediaserver_chapter_image_url",
+                             "mediaserver_set_played", "mediaserver_chapter_image_url", "mediaserver_refresh_items",
                              "get_site_rss_recipe", "is_site_rss_expired", "has_site_subtitle_api", "encrypt_site_payload"}
     for method_name, contract in contracts.items():
         assert contract.version == 1
@@ -380,6 +380,20 @@ def test_torrent_filter_contract_preserves_original_argument_list_merge() -> Non
         "torrent_list",
         "mediainfo",
     )
+
+
+def test_mediaserver_refresh_items_contract_is_fan_out_side_effect() -> None:
+    """
+    条目刷新应分发给全部媒体服务器且不短路，插件不实现该宿主内部动作。
+    """
+    contract = get_module_method_contract("mediaserver_refresh_items")
+
+    assert contract.family == "media-server"
+    assert contract.aggregation is ModuleResultAggregation.FAN_OUT
+    assert contract.result_contract == "None"
+    assert contract.required_parameters == ("items",)
+    assert contract.public_to_plugins is False
+    assert contract.plugin_short_circuit is False
 
 
 def test_side_effect_hooks_use_non_short_circuiting_fan_out_contracts() -> None:

@@ -101,11 +101,11 @@ class FailedRetryMixin(_TransferOwnerBase):
             ]
         ]
 
-    def redo_transfer_history(self, history_id: int) -> Tuple[bool, str]:
+    def redo_transfer_history(self, history_id: int, *, regenerate: bool = False) -> Tuple[bool, str]:
         """
-        按历史记录直接重新整理，自动重新识别媒体信息。
+        按历史记录重新整理；regenerate 为 True 时强制重新识别媒体信息并重新规划。
         """
-        return self._re_transfer(logid=history_id)
+        return self._re_transfer(logid=history_id, regenerate=regenerate)
 
     @staticmethod
     def parse_failed_transfer_callback(
@@ -149,6 +149,7 @@ class FailedRetryMixin(_TransferOwnerBase):
                 source=source,
                 userid=userid,
                 username=username,
+                regenerate=action == "regenerate",
             )
         else:
             self._take_over_transfer_history_by_ai(
@@ -167,9 +168,18 @@ class FailedRetryMixin(_TransferOwnerBase):
             source: Optional[str],
             userid: Union[str, int],
             username: Optional[str],
+            *,
+            regenerate: bool = False,
     ) -> None:
         """
         立即重新整理一条失败的整理记录。
+
+        :param history_id: 整理历史记录 ID
+        :param channel: 通知渠道
+        :param source: 渠道来源
+        :param userid: 触发用户 ID
+        :param username: 触发用户名
+        :param regenerate: 是否强制重新识别媒体并重新生成整理计划
         """
         from app.runtime.errors import public_error_message
 
@@ -184,7 +194,7 @@ class FailedRetryMixin(_TransferOwnerBase):
             )
         )
 
-        state, errmsg = self.redo_transfer_history(history_id)
+        state, errmsg = self.redo_transfer_history(history_id, regenerate=regenerate)
         if state:
             public_message = public_error_message(errmsg, context="transfer") if errmsg else ""
             self.post_message(
@@ -407,6 +417,7 @@ class FailedRetryMixin(_TransferOwnerBase):
             mtype: Optional[MediaType] = None,
             media_source: Optional[MediaSource] = None,
             media_id: Optional[str] = None,
+            regenerate: bool = False,
     ) -> Tuple[bool, str]:
         """
         根据历史记录，重新识别整理，只支持简单条件
@@ -415,16 +426,18 @@ class FailedRetryMixin(_TransferOwnerBase):
         :param mtype: 媒体类型
         :param media_source: 媒体数据源
         :param media_id: 数据源原生 ID，必须与 media_source 成对提供
+        :param regenerate: 强制重新识别媒体并重新规划，不复用已有持久计划
         """
         history = self.transfer_history_repository.get(logid)
         if not history:
             logger.error(f"整理记录不存在，ID：{logid}")
             return False, "整理记录不存在"
         # 显式媒体身份代表用户要求重新规划；普通 /redo 才复用原 持久计划。
+        # 重新生成计划按钮同样要求重新规划，此时跳过持久计划复用捷径。
         explicit_identity = media_source is not None or media_id is not None
         if explicit_identity and (not media_source or not media_id):
             return False, "媒体重新识别需要同时提供 media_source 和 media_id"
-        if not explicit_identity:
+        if not explicit_identity and not regenerate:
             durable_retry = _request_durable_transfer_retry(
                 history,
                 requested_by="history_redo",

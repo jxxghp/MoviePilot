@@ -571,7 +571,7 @@ Markdown 在后端保留其内部格式。配置、默认源码、预览与试�
 季号等整数键在模板中用 `{{ __mediainfo__.season_years[3] }}` 读取，在 JSON 快照中对应字符串键 `"3"`。
 目录对含连字符等特殊字符、纯数字字符串或与字典方法同名的键使用带引号的索引，例如
 `__mediainfo__.raw_data["artist-credit"]` 和 `__mediainfo__.raw_data["items"]`。
-不能直接引用的顶层名称仍保留在 `variable_values` 中，目录不列出。`range` 始终表示模板内置函数。
+不能直接引用的顶层名称仍保留在 `variable_values` 中，目录不列出。`range`、`namespace`、`dict`、`cycler`、`joiner` 和 `lipsum` 优先使用模板内置函数，手填同名变量不会覆盖它们。
 使用实际 Jinja 根名称，不提供 `media.title` 等额外别名，不求值方法、过滤器或循环局部变量。
 模板语法、渲染或富文本转换失败但已成功构造上下文时，响应仍带同一快照；非法上下文等
 HTTP 400 请求不返回快照。失败响应统一为 `message: null`，不返回未通过校验的草稿正文；
@@ -615,7 +615,9 @@ HTML 仅供 Telegram，其他渠道继续使用普通标题、正文或其结构
 含跨行单元格的表格整体保持在一个分段，不能完整容纳时拒绝发送，不把后续行改成独立表格。
 其余任意属性、class、style、事件、表单及特殊链接协议均拒绝。
 
-HTML 动态文本及属性自动转义，静态标签、宏和捕获块保留转义语义；禁止 `safe` 和修改 autoescape。
+HTML 动态文本及属性默认自动转义，静态标签、宏和捕获块保留转义语义。`safe` 可将可信的 HTML 片段标记为已转义，
+例如 `{{ '<b>%s</b>' | safe | format(title_year) }}` 保留加粗标签并转义标题。不要对来自外部的标题、描述或链接直接使用 `safe`。
+最终 HTML 仍须通过标签、属性、链接和结构检查，模板不能修改 `autoescape`。
 保存、预览和试发按路径检查标签、属性及可确定的 HTML 结构。重复条件在同一变量作用域内采用一致的选值。
 独立闭合的条件片段分别校验。跨条件结构的静态组合超过 128 条时，保存仍检查各分支内可识别的标签与属性，
 其余结构按实际输出校验。宏和捕获块按实际插入位置校验，动态 `src`、编号和最终结构均在渲染后复验。源文最多 128 KiB、
@@ -636,7 +638,7 @@ tracked/outbox 仅为单段且回退正文不超过 4096 字符的富文保留�
 和安全回退纳入分段摘要，保留已确认与未知进度。
 普通视图也校验完整富文本草稿；任一字段失败不使用正式通知的默认回退冒充草稿有效。
 
-正式通知和预览使用同一个有界 Jinja 沙箱。对象属性、循环、常用过滤器及字典只读查询继续可用；
+正式通知和预览使用同一个有界 Jinja 沙箱。每个字段只可修改自己引用的展示数据副本；
 `__meta__`、`__mediainfo__`、`__torrentinfo__`、`__transferinfo__`、`__episodes_info__`
 提供模型声明的公开字段和计算属性快照，排除私有属性、动态挂载的字段及方法。
 种子对象排除 `site_cookie`、`enclosure` 和 `search_resource_id`。文件项及子项排除 `pickcode`、`url` 和 `thumbnail`。
@@ -658,9 +660,29 @@ tracked/outbox 仅为单段且回退正文不超过 4096 字符的富文保留�
 来源应避免在详情地址中携带凭据，否则这些内容也会进入通知。渠道的富文本链接规则仍然生效。
 手填 `torrent_page_url` 或 `detail_link` 会同步更新对应对象属性，清空时移除旧链接。
 富文本可用 `{% if torrent_page_url %}<a href="{{ torrent_page_url }}">{{ site_name }}</a>{% else %}{{ site_name }}{% endif %}`。
-`attr`、`format`、`safe` 过滤器、
-字符串 `%` 格式化、业务方法与容器修改不开放。依赖这些危险能力的历史模板需要调整，
-迁移在转换旧字面量后还会执行新运行时的静态语法校验；不兼容场景以 `incompatible_template`
+
+模板可用 `namespace()` 在循环间保存状态，`dict()` 构造字典，`cycler()` 轮换值，`joiner()` 按需添加分隔符。
+字符串支持 `.strip()`、`.split()`、`.replace()`、`.startswith()` 等方法。`attr` 可按名称读取公开属性。
+`{{ '%.1f' % vote_average }}`、`{{ '%.1f' | format(vote_average) }}` 和 `{{ '{:.1f}'.format(vote_average) }}`
+均可格式化评分。宽度、精度和累计结果受字段预算限制。
+列表和字典可以就地修改，例如 `{% set _ = tags.append('新标签') %}`。同一字段内所有列表的 `append`
+共用追加预算，清空或切换列表不会重置预算。修改只在当前字段生效，
+不影响其他字段、预览变量目录或原始业务记录。模板不能调用业务对象的方法。
+`do` 可执行调用而不输出返回值。循环中用 `continue` 跳过当前项，用 `break` 提前结束当前循环。
+下载通知的 `labels` 是以空格连接的展示文本。要只显示前三个非空标签，可直接遍历 `__torrentinfo__.labels` 数组。
+
+```jinja2
+{% set result = [] %}
+{% for tag in (__torrentinfo__ and __torrentinfo__.labels) or [] %}
+  {% set label = tag.strip() %}
+  {% if not label %}{% continue %}{% endif %}
+  {% do result.append(label) %}
+  {% if result | length == 3 %}{% break %}{% endif %}
+{% endfor %}
+{{ result | join(' / ') }}
+```
+
+迁移在转换旧字面量后还会执行新运行时的静态语法校验，不兼容场景以 `incompatible_template`
 恢复默认并记录原文，避免旧模板阻塞其他场景保存。模板在真实上下文中的渲染预算仍独立检查。
 升级迁移逐字段识别 V3 原始默认文案并保留继承，仅保存用户改动。
 旧配置中非空 `rich_message` 采用原有 Markdown 合同，迁移恢复该场景默认并以

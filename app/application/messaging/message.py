@@ -500,6 +500,38 @@ class TemplateContextBuilder:
         return fallback
 
     @classmethod
+    def _sanitize_music_release_type(cls, value: Optional[str]) -> Optional[str]:
+        """
+        清理音乐发行主类型文本中的空白与非法路径字符，保持规范英文枚举语义。
+
+        :param value: 原始发行主类型（如 ``"Album"``、``"Single"``、``"EP"``）
+        :return: 可安全用于重命名路径与通知模板的类型字符串；缺失或空白时返回 None
+        """
+        if not isinstance(value, str):
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        return cls.__convert_invalid_characters(stripped)
+
+    @classmethod
+    def _sanitize_music_secondary_types(cls, values: Any) -> list[str]:
+        """
+        清理音乐发行副类型列表并按原有顺序去重，避免非法字符污染路径模板。
+
+        :param values: 原始发行副类型序列（如 ``["Compilation", "Live"]``）
+        :return: 清洗且去重后的副类型列表
+        """
+        if not isinstance(values, (list, tuple)):
+            return []
+        sanitized: list[str] = []
+        for item in values:
+            cleaned = cls._sanitize_music_release_type(item)
+            if cleaned and cleaned not in sanitized:
+                sanitized.append(cleaned)
+        return sanitized
+
+    @classmethod
     def _add_media_info(
             cls,
             context: Dict[str, Any],
@@ -555,6 +587,14 @@ class TemplateContextBuilder:
                 if is_album_context
                 else (context.get("track_number") or mediainfo.track_number)
             )
+            album_type = (
+                cls._sanitize_music_release_type(mediainfo.album_type)
+                or cls._sanitize_music_release_type(context.get("album_type"))
+            )
+            secondary_types = (
+                cls._sanitize_music_secondary_types(mediainfo.secondary_types)
+                or cls._sanitize_music_secondary_types(context.get("secondary_types"))
+            )
             context.update({
                 "type": (mediainfo.type.value if mediainfo.type else ""),
                 "title": title,
@@ -563,6 +603,8 @@ class TemplateContextBuilder:
                 "artist": artist,
                 "album": album,
                 "album_artist": album_artist,
+                "album_type": album_type,
+                "secondary_types": secondary_types,
                 "year": year,
                 "title_year": f"{title} ({year})" if title and year else title,
                 "disc_number": disc_number,
@@ -676,6 +718,8 @@ class TemplateContextBuilder:
                     cls.__convert_invalid_characters(meta.album or ""), meta.year
                 ),
                 "album_artist": cls.__convert_invalid_characters(meta.album_artist or ""),
+                "album_type": cls._sanitize_music_release_type(meta.album_type),
+                "secondary_types": cls._sanitize_music_secondary_types(meta.secondary_types),
                 "year": meta.year,
                 "disc_number": meta.disc_number,
                 "track_number": meta.track_number,

@@ -591,6 +591,7 @@ FIELD_DESCRIPTIONS.update(
         "adult": "媒体是否标记为成人内容。",
         "job_id": "scheduler.list 返回的精确调度任务标识。",
         "join_policy": "控制下游何时继续执行的工作流汇合策略。",
+        "keywords": "媒体数据源提供的关键词或标签。",
         "language": "分类规则使用的规范化媒体语言代码。",
         "last_time": "工作流最近一次执行的时间戳。",
         "kind": "请求选定的分类规则类型或预览输入类型。",

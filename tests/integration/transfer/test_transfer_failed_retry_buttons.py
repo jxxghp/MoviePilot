@@ -111,10 +111,32 @@ def test_transfer_retry_callback_retries_history():
             )
 
     assert handled
-    redo.assert_called_once_with(12)
+    redo.assert_called_once_with(12, regenerate=False)
     assert post_message.call_count == 2
     assert post_message.call_args_list[0].args[0].title == "开始重新整理记录 #12 ..."
     assert post_message.call_args_list[1].args[0].title == "整理记录 #12 已重新整理"
+
+
+def test_transfer_regenerate_callback_regenerates_plan():
+    """
+    重新生成计划回调应以 regenerate=True 重新整理，与普通重试区分。
+    """
+    chain = TransferChain()
+
+    with patch.object(chain, "redo_transfer_history", return_value=(True, "")) as redo:
+        with patch.object(chain, "post_message") as post_message:
+            handled = chain.handle_failed_transfer_callback(
+                callback_data="transfer_regenerate_12",
+                channel=NotificationChannel.Telegram,
+                source="telegram-test",
+                userid="10001",
+                username="tester",
+            )
+
+    assert handled
+    redo.assert_called_once_with(12, regenerate=True)
+    assert post_message.call_count == 2
+    assert post_message.call_args_list[0].args[0].title == "开始重新整理记录 #12 ..."
 
 
 @pytest.mark.parametrize("durable", [False, True])

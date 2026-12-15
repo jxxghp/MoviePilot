@@ -8,10 +8,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from app.api.endpoints import douban, media, mediaserver, subscribe, tmdb, transfer
+from app.api.endpoints import douban, media, mediaserver, search, site, subscribe, tmdb, transfer
 from app.runtime.config import settings
 from app.schemas.file import FileItem
 from app.schemas.subscribe import Subscribe
@@ -307,3 +307,94 @@ def test_manual_transfer_rejects_invalid_type_before_execution(monkeypatch) -> N
     assert result.success is False
     assert result.message == "不支持的媒体类型：unsupported"
     chain_factory.assert_not_called()
+
+
+@pytest.mark.parametrize("endpoint,operation", [
+    ("tmdb_similar", "similar"),
+    ("tmdb_recommend", "recommend"),
+    ("tmdb_credits", "credits"),
+])
+def test_tmdb_endpoints_reject_invalid_type_name(monkeypatch, endpoint, operation) -> None:
+    """
+    非法 type_name 应返回 400 参数错误，而不是触发未捕获的 ValueError。
+    """
+    chain = SimpleNamespace(**{
+        f"async_movie_{operation}": AsyncMock(return_value=[]),
+        f"async_tv_{operation}": AsyncMock(return_value=[]),
+    })
+    monkeypatch.setattr(tmdb, "TmdbChain", lambda: chain)
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(getattr(tmdb, endpoint)(tmdbid=123, type_name="unsupported"))
+
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize("endpoint,operation", [
+    ("douban_credits", "credits"),
+    ("douban_recommend", "recommend"),
+    ("douban_interests", "interests"),
+    ("douban_reviews", "reviews"),
+])
+def test_douban_endpoints_reject_invalid_type_name(monkeypatch, endpoint, operation) -> None:
+    """
+    豆瓣关联内容端点对非法 type_name 应返回 400 而非 500。
+    """
+    chain = SimpleNamespace(**{
+        f"async_movie_{operation}": AsyncMock(return_value=[]),
+        f"async_tv_{operation}": AsyncMock(return_value=[]),
+    })
+    monkeypatch.setattr(douban, "DoubanChain", lambda: chain)
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(getattr(douban, endpoint)(doubanid="123", type_name="unsupported"))
+
+    assert exc_info.value.status_code == 400
+
+
+def test_media_detail_rejects_invalid_type_name(monkeypatch) -> None:
+    """
+    详情入口对非法 type_name 应返回 400，且不进入识别链。
+    """
+    recognize = AsyncMock(return_value=None)
+    monkeypatch.setattr(media, "MediaChain", lambda: SimpleNamespace(
+        async_recognize_media=recognize,
+    ))
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(media.detail(
+            media_id="123", media_source=MediaSource.TMDB, type_name="unsupported",
+        ))
+
+    assert exc_info.value.status_code == 400
+    recognize.assert_not_called()
+
+
+def test_search_parse_media_type_rejects_invalid() -> None:
+    """
+    搜索端点共享的媒体类型解析对非法取值应返回 400。
+    """
+    assert search._parse_media_type(None) is None
+    assert search._parse_media_type("") is None
+
+    with pytest.raises(HTTPException) as exc_info:
+        search._parse_media_type("unsupported")
+
+    assert exc_info.value.status_code == 400
+
+
+def test_site_resource_rejects_invalid_mtype() -> None:
+    """
+    站点资源浏览对非法 mtype 应返回 400，而不是在链调用处抛 ValueError。
+    """
+    query = SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(domain="example.com")))
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(site.site_resource(
+            site_id=1,
+            mtype="unsupported",
+            query=query,
+            _=SimpleNamespace(is_superuser=True),
+        ))
+
+    assert exc_info.value.status_code == 400

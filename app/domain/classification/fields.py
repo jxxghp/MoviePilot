@@ -133,6 +133,13 @@ _STANDARD_FIELD_SPECS: Final[tuple[_FieldSpec, ...]] = (
         "options": ALL_MEDIA_TYPES,
     },
     {
+        "id": "media.title",
+        "label": "媒体标题",
+        "description": "标准媒体标题，可配合包含、前缀、后缀等条件按标题关键词分类",
+        "value_type": "string",
+        "media_types": ALL_MEDIA_TYPES,
+    },
+    {
         "id": "media.year",
         "label": "发行年份",
         "value_type": "year",
@@ -199,6 +206,14 @@ _STANDARD_FIELD_SPECS: Final[tuple[_FieldSpec, ...]] = (
         "group": "影视",
         "value_type": "string_list",
         "media_types": ("电视剧",),
+    },
+    {
+        "id": "media.keywords",
+        "label": "关键词",
+        "description": "媒体数据源提供的关键词或标签（如 TMDB 关键词与 Bangumi/豆瓣/AniList 标签）",
+        "group": "影视",
+        "value_type": "string_list",
+        "media_types": VIDEO_MEDIA_TYPES,
     },
     {
         "id": "music.entity_type",

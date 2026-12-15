@@ -712,6 +712,7 @@ class FileFilterMixin(_TransferOwnerBase):
         file_info.artist_ids = list(saved_info.artist_ids)
         file_info.album_id = saved_info.album_id
         file_info.album_type = saved_info.album_type
+        file_info.secondary_types = list(saved_info.secondary_types)
         file_info.release_date = saved_info.release_date
         file_info.cover_url = saved_info.cover_url
         file_info.lyrics = saved_info.lyrics
