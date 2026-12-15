@@ -887,6 +887,8 @@ async def get_agent_chat_session(
     """
     获取一条 Agent 历史会话详情。
 
+    版本 2 下超级管理员可查看其他主体的展示快照，回执仅对会话所有者可见。
+
     :param session_id: Agent 会话 ID
     :param current_user: 当前登录用户
     :param service: Agent 会话应用服务
@@ -901,8 +903,12 @@ async def get_agent_chat_session(
         requested = _history_requested_ids(client_turn_id)
         try:
             snapshot = await persistence.async_read_history_session(
-                session_id=session_id, user_id=str(current_user.id), client_turn_ids=requested,
+                session_id=session_id, user_id=user_id, client_turn_ids=requested,
             )
+            if snapshot is None and current_user.is_superuser:
+                snapshot = await persistence.async_view_history_session(session_id=session_id)
+                # 其他会话的忙碌状态按实际所有者判断。
+                before = frozenset()
         except AgentHistoryConflictError as error:
             raise HTTPException(status_code=409, detail="会话历史已变化，请重新读取") from error
         if snapshot is None:
