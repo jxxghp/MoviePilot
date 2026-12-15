@@ -15,7 +15,7 @@ Identity scope: `admin`; required role: `system_admin`.
 ### `site.auth.options`
 `GET /api/v1/site/auth`; policy effect: `safe_read`.
 Purpose: 列出站点账号认证提供方及所需输入定义。
-Identity scope: `bound_user`; required role: `user`.
+Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: none
 - `body`: none

@@ -29,7 +29,9 @@ def submission_client(monkeypatch):
     """
     app = FastAPI()
     app.include_router(transfer.router, prefix="/api/v1/transfer")
-    app.dependency_overrides[transfer.get_current_active_manage_user] = lambda: object()
+    app.dependency_overrides[transfer.get_current_active_manage_user] = lambda: SimpleNamespace(
+        is_superuser=False, permissions={"manage": True},
+    )
     app.dependency_overrides[transfer.get_transfer_history_lookup_service] = lambda: SimpleNamespace(get=lambda _id: None)
     calls = []
     outcomes = []

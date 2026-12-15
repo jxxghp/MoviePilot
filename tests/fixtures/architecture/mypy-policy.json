@@ -529,56 +529,6 @@
       "reason": "fastapi-response-default"
     },
     {
-      "path": "app/api/endpoints/site.py",
-      "owner": "read_agent_sites",
-      "codes": [
-        "assignment"
-      ],
-      "fingerprint": "ec4309e6fdb9f6bac1d58a2ca622738c53aa76a962db240f70c7e00fb1d7d644",
-      "statement": "@router.get('/agent', summary='查询 Agent 可用站点', response_model=List[_SchemaJsonObject], openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True})\nasync def read_agent_sites(response: Response=None, status: Literal['active', 'inactive', 'all']='all', name: Optional[str]=None, query: SiteQueryService=Depends(get_site_query_service), current_user: Any=Depends(get_current_active_user_async), page: CompatiblePageParam=None, count: CompatibleCountParam=None) -> List[dict[str, JsonData]]:",
-      "reason": "fastapi-response-default"
-    },
-    {
-      "path": "app/api/endpoints/site.py",
-      "owner": "read_sites",
-      "codes": [
-        "assignment"
-      ],
-      "fingerprint": "30da12edc5e17efcbac408a03e569d3367c434168c33838ecfec80d316ccafe9",
-      "statement": "@router.get('/', summary='所有站点', response_model=List[_SchemaSite], openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True})\nasync def read_sites(response: Response=None, query: SiteQueryService=Depends(get_site_query_service), _: ApiPrincipal=Depends(get_current_active_manage_user_async), page: CompatiblePageParam=None, count: CompatibleCountParam=None) -> List[_SchemaSite]:",
-      "reason": "fastapi-response-default"
-    },
-    {
-      "path": "app/api/endpoints/site.py",
-      "owner": "read_sites_by_media_type",
-      "codes": [
-        "assignment"
-      ],
-      "fingerprint": "516f867a614eb3e4e087a2d68824f7bfc68394f4c6530af300914654724c46df",
-      "statement": "@router.get('/media/{media_type}', summary='按媒体类型获取可搜索站点', response_model=List[_SchemaSite], openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True})\nasync def read_sites_by_media_type(media_type: str, response: Response=None, query: SiteQueryService=Depends(get_site_query_service), _: ApiPrincipal=Depends(get_current_active_manage_user_async), page: CompatiblePageParam=None, count: CompatibleCountParam=None) -> List[_SchemaSite]:",
-      "reason": "fastapi-response-default"
-    },
-    {
-      "path": "app/api/endpoints/site.py",
-      "owner": "read_statistics",
-      "codes": [
-        "assignment"
-      ],
-      "fingerprint": "4d039846f54c2384890bb483f6c01ed8c740811b7637fef6e65cc48fed74d98e",
-      "statement": "@router.get('/statistic', summary='所有站点统计信息', response_model=List[_SchemaSiteStatistic], openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True})\nasync def read_statistics(response: Response=None, query: SiteQueryService=Depends(get_site_query_service), _: _SchemaTokenPayload=Depends(verify_token), page: CompatiblePageParam=None, count: CompatibleCountParam=None) -> Any:",
-      "reason": "fastapi-response-default"
-    },
-    {
-      "path": "app/api/endpoints/site.py",
-      "owner": "read_userdata_latest",
-      "codes": [
-        "assignment"
-      ],
-      "fingerprint": "0227700f2929c70a4b0c7df9db8b69c5da7450092e7e260cf5598c834d0f7d12",
-      "statement": "@router.get('/userdata/latest', summary='查询所有站点最新用户数据', response_model=List[_SchemaSiteUserData], openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True})\nasync def read_userdata_latest(response: Response=None, query: SiteQueryService=Depends(get_site_query_service), _: ApiPrincipal=Depends(get_current_active_manage_user_async), page: CompatiblePageParam=None, count: CompatibleCountParam=None) -> Any:",
-      "reason": "fastapi-response-default"
-    },
-    {
       "path": "app/api/endpoints/subscribe.py",
       "owner": "list_subscribes",
       "codes": [
@@ -616,26 +566,6 @@
       ],
       "fingerprint": "a58d920e4edf317adad4f8b110ce1a0a9d2f61ac27bf6ab7abe1bf129b8f6fc6",
       "statement": "@router.get('/', summary='所有用户', response_model=List[_SchemaUser], openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True})\nasync def list_users(response: Response=None, service: UserService=Depends(get_user_service), current_user: Any=Depends(get_current_active_superuser_async), page: CompatiblePageParam=None, count: CompatibleCountParam=None) -> Any:",
-      "reason": "fastapi-response-default"
-    },
-    {
-      "path": "app/api/endpoints/workflow.py",
-      "owner": "list_agent_workflows",
-      "codes": [
-        "assignment"
-      ],
-      "fingerprint": "8f4f92cd77eb0ecd82aec77d674c4e0b3de719dee710552c359947504b9723c5",
-      "statement": "@router.get('/agent', summary='查询 Agent 可用工作流', response_model=List[_SchemaJsonObject], openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True})\nasync def list_agent_workflows(response: Response=None, state: Literal['W', 'R', 'P', 'S', 'F', 'all']='all', name: Optional[str]=None, trigger_type: Literal['timer', 'event', 'manual', 'all']='all', query: WorkflowQueryService=Depends(get_workflow_query_service), _: Any=Depends(get_current_active_manage_user_async), page: CompatiblePageParam=None, count: CompatibleCountParam=None) -> List[dict[str, Any]]:",
-      "reason": "fastapi-response-default"
-    },
-    {
-      "path": "app/api/endpoints/workflow.py",
-      "owner": "list_workflows",
-      "codes": [
-        "assignment"
-      ],
-      "fingerprint": "d1290f1c6190ea9bb8afe4f01985ff8aacc1e1cd0e1386b48c41539b0a5b12d1",
-      "statement": "@router.get('/', summary='所有工作流', response_model=List[_SchemaWorkflow], openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True})\nasync def list_workflows(response: Response=None, query: WorkflowQueryService=Depends(get_workflow_query_service), _: Any=Depends(get_current_active_manage_user_async), page: CompatiblePageParam=None, count: CompatibleCountParam=None) -> Any:",
       "reason": "fastapi-response-default"
     },
     {

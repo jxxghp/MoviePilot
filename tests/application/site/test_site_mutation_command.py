@@ -131,6 +131,38 @@ async def test_update_site_returns_legacy_not_found_without_writes():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("url", ["https://other.example/", "http://demo.example/", "https://demo.example:444/"])
+async def test_delegated_site_edit_cannot_move_saved_credentials(url):
+    """
+    受托管理不能改变站点的主机、协议或有效端口，失败时不写入也不发布更新。
+    """
+    command, dependencies = _command(url_normalizer=lambda value: value)
+    repository = dependencies["repository"]
+    repository.get_by_id.return_value = SimpleNamespace(url="https://demo.example/")
+    result = await command.update({"id": 7, "url": url}, allow_origin_change=False)
+    assert result.success is False
+    repository.stage_update.assert_not_awaited()
+    dependencies["unit_of_work"].commit.assert_not_awaited()
+    dependencies["publish_updated"].assert_not_awaited()
+    assert (await command.update({"id": 7, "url": url}, allow_origin_change=True)).success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [{}, {"url": "https://DEMO.example:443/"}])
+async def test_delegated_site_note_preserves_configuration(fields):
+    """
+    修改备注可省略地址，也可传等价的同源地址，写入字段中不补齐任何凭据。
+    """
+    command, dependencies = _command(url_normalizer=lambda value: value)
+    repository = dependencies["repository"]
+    repository.get_by_id.return_value = SimpleNamespace(url="https://demo.example/")
+    result = await command.update({"id": 7, "note": "新备注", **fields}, allow_origin_change=False)
+    assert result.success is True
+    values = repository.stage_update.await_args.args[1].values
+    assert values == {"note": "新备注", "domain": "demo.example", "url": fields.get("url", "https://demo.example/")}
+
+
+@pytest.mark.asyncio
 async def test_set_cookie_updates_only_cookie_fields_after_commit():
     """
     浏览器 Cookie 精细写入不得覆盖其他站点配置，并须先提交再发事件。

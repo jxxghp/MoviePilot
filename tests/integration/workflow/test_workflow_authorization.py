@@ -11,7 +11,6 @@ from fastapi import HTTPException
 from fastapi.routing import APIRoute
 from pydantic import ValidationError
 
-from app.adapters.web.security.access import verify_token
 from app.api.deps import (
     get_current_active_manage_user,
     get_current_active_manage_user_async,
@@ -92,22 +91,28 @@ def test_workflow_manage_dependencies_reuse_active_user_resolution():
     ]
 
 
-def test_workflow_routes_require_manage_dependency_not_bare_verify_token():
+@pytest.mark.asyncio
+async def test_all_workflow_routes_enforce_live_feature_permission():
     """
-    Workflow 路由必须使用管理权限依赖，不能直接裸用 verify_token。
+    逐条验证同步和异步工作流路由，兼容历史权限并拒绝显式关闭的开关。
     """
     routes = _workflow_routes()
     assert routes
-
     for route in routes:
-        dependencies = _declared_dependencies(route.endpoint)
-        assert verify_token not in dependencies, route.path
-        if inspect.iscoroutinefunction(route.endpoint):
-            assert get_current_active_manage_user_async in dependencies, route.path
-            assert get_current_active_manage_user not in dependencies, route.path
-        else:
-            assert get_current_active_manage_user in dependencies, route.path
-            assert get_current_active_manage_user_async not in dependencies, route.path
+        check = inspect.signature(route.endpoint).parameters["_"].default.dependency
+        asynchronous = inspect.iscoroutinefunction(route.endpoint)
+        active = get_current_active_user_async if asynchronous else get_current_active_user
+        assert _declared_dependencies(check) == [active], route.path
+        user = SimpleNamespace(is_superuser=False, permissions={"manage": True})
+        result = await check(current_user=user) if asynchronous else check(current_user=user)
+        assert result is user
+        user.permissions["features"] = {"manage.workflow": False}
+        with pytest.raises(HTTPException) as denied:
+            if asynchronous:
+                await check(current_user=user)
+            else:
+                check(current_user=user)
+        assert denied.value.status_code == 403, route.path
 
 
 def test_workflow_update_requires_definition_revision_and_maps_conflict():

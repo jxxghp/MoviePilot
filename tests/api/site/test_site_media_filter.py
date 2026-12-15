@@ -84,6 +84,7 @@ def test_read_sites_by_media_type_filters_configured_active_sites(monkeypatch, m
     result = asyncio.run(
         site_endpoint.read_sites_by_media_type(
             media_type,
+            current_user=SimpleNamespace(is_superuser=True),
             query=SimpleNamespace(list_ordered=list_sites),
         )
     )

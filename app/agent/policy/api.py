@@ -395,7 +395,7 @@ API_EXTENDED_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
         effect=ActionEffect.DESTRUCTIVE_WRITE,
         recovery=_DELETE_RECOVERABLE,
     ),
-    _spec("site.auth.options"),
+    _admin_read("site.auth.options"),
     _spec(
         "site.authenticate",
         effect=ActionEffect.EXTERNAL_SIDE_EFFECT,

@@ -34,7 +34,7 @@ from app.adapters.mediastream import (
     _create_storage_file_stream_ticket as _create_media_storage_file_stream_ticket,
 )
 from app.adapters.web.security.access import verify_resource_token, verify_token
-from app.api.dependencies.auth import get_current_active_manage_user
+from app.api.dependencies.auth import require_web_operation
 from app.api.dependencies.history import get_mediaserver_query_service
 from app.api.endpoints.storage import _ensure_manage_storage_item
 from app.api.principal import ApiPrincipal
@@ -484,7 +484,7 @@ def _is_audio_item(item: _SchemaMediaServerItem, path: Optional[Path]) -> bool:
 )
 def create_file_stream_ticket(
     request: _SchemaMediaServerFileStreamTicketRequest,
-    current_user: ApiPrincipal = Depends(get_current_active_manage_user),
+    current_user: ApiPrincipal = Depends(require_web_operation("storage.list")),
 ) -> _SchemaResponse[_SchemaMediaServerFileStreamTicket]:
     """
     验证管理用户可访问的媒体文件（本地或支持 Range 流式的远端存储，如 SMB / OpenList / 阿里云盘 / 115）并签发短期票据。

@@ -6,15 +6,17 @@ import asyncio
 import inspect
 import io
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from fastapi import HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi.testclient import TestClient
 from starlette.requests import Request
 from starlette.responses import Response
 
 from app.adapters.web.security.access import verify_resource_token, verify_token
+from app.api.dependencies import auth
 from app.api.deps import (
-    get_current_active_manage_user,
     get_current_active_manage_user_async,
     get_current_active_superuser,
     get_current_active_superuser_async,
@@ -23,13 +25,16 @@ from app.api.deps import (
 )
 from app.api.endpoints import agent as agent_endpoint
 from app.api.endpoints import dashboard as dashboard_endpoint
+from app.api.endpoints import download as download_endpoint
 from app.api.endpoints import github as github_endpoint
 from app.api.endpoints import history as history_endpoint
 from app.api.endpoints import login as login_endpoint
 from app.api.endpoints import media as media_endpoint
+from app.api.endpoints import mediaserver as mediaserver_endpoint
 from app.api.endpoints import message as message_endpoint
 from app.api.endpoints import plugin as plugin_endpoint
 from app.api.endpoints import rule as rule_endpoint
+from app.api.endpoints import search as search_endpoint
 from app.api.endpoints import site as site_endpoint
 from app.api.endpoints import storage as storage_endpoint
 from app.api.endpoints import subscribe as subscribe_endpoint
@@ -37,6 +42,9 @@ from app.api.endpoints import system as system_endpoint
 from app.api.endpoints import transfer as transfer_endpoint
 from app.api.endpoints import user as user_endpoint
 from app.application.security.token import decode_access_token
+from app.schemas.site import Site
+from app.schemas.token import TokenPayload
+from app.schemas.transfer import ManualTransferItem
 from app.schemas.types import SystemConfigKey
 
 
@@ -171,10 +179,12 @@ def test_plugin_dashboard_endpoints_require_superuser():
     assert _dependency_of(plugin_endpoint.reload_plugin, "_") is get_current_active_superuser
 
 
-def test_site_destructive_commands_require_superuser():
+def test_site_system_operations_require_superuser():
     """
-    CookieCloud 同步和站点重置必须保持超级管理员边界。
+    系统站点认证、CookieCloud 同步和站点重置必须保持超级管理员边界。
     """
+    assert _dependency_of(site_endpoint.read_auth_sites, "_") is get_current_active_superuser_async
+    assert _dependency_of(site_endpoint.auth_site, "_") is get_current_active_superuser
     assert _dependency_of(site_endpoint.cookie_cloud_sync, "_") is get_current_active_superuser_async
     assert _dependency_of(site_endpoint.reset, "_") is get_current_active_superuser_async
 
@@ -205,54 +215,228 @@ def test_global_mutations_and_agent_file_access_keep_privilege_boundaries():
     assert _dependency_of(subscribe_endpoint.followed_subscribers, "_") is get_current_active_manage_user_async
     assert _dependency_of(subscribe_endpoint.follow_subscriber, "_") is get_current_active_manage_user_async
     assert _dependency_of(subscribe_endpoint.unfollow_subscriber, "_") is get_current_active_manage_user_async
-    assert _dependency_of(transfer_endpoint.remove_queue, "_") is get_current_active_manage_user
-    assert _dependency_of(transfer_endpoint.clear_queue, "_") is get_current_active_manage_user
-    assert _dependency_of(history_endpoint.delete_download_history, "_") is get_current_active_manage_user
     assert _dependency_of(message_endpoint.clear_notification_message, "_") is get_current_active_superuser
     assert _dependency_of(agent_endpoint.download_web_agent_file, "token_payload") is verify_resource_token
 
 
-def test_manage_page_endpoints_accept_manage_permission():
+@pytest.mark.parametrize(("feature", "endpoints"), [
+    ("manage.filemanager", [
+        storage_endpoint.directory_settings, storage_endpoint.list_files, storage_endpoint.list_agent_files,
+        storage_endpoint.mkdir, storage_endpoint.delete, storage_endpoint.download, storage_endpoint.image,
+        storage_endpoint.rename, media_endpoint.scrape, mediaserver_endpoint.create_file_stream_ticket,
+    ]),
+    ("manage.site", [
+        site_endpoint.read_sites, site_endpoint.read_sites_by_media_type, site_endpoint.read_site,
+        site_endpoint.read_site_by_domain, site_endpoint.add_site, site_endpoint.update_site,
+        site_endpoint.delete_site, site_endpoint.update_sites_priority, site_endpoint.update_cookie_by_body,
+        site_endpoint.update_cookie, site_endpoint.set_cookie_by_body, site_endpoint.refresh_userdata,
+        site_endpoint.read_userdata_latest, site_endpoint.read_userdata, site_endpoint.site_resource,
+        site_endpoint.test_site, site_endpoint.site_category, site_endpoint.read_statistics,
+        site_endpoint.read_statistic_by_domain,
+    ]),
+    ("manage.downloading", [
+        download_endpoint.start, download_endpoint.stop, download_endpoint.update_task,
+        download_endpoint.classify_source, download_endpoint.delete, history_endpoint.delete_download_history,
+    ]),
+    ("manage.history", [
+        history_endpoint.transfer_history, history_endpoint.delete_transfer_history,
+        history_endpoint.ai_redo_transfer_history, history_endpoint.batch_ai_redo_transfer_history,
+        history_endpoint.resolve_transfer_cleanup, history_endpoint.discard_corrupt_transfer_history,
+        history_endpoint.replan_transfer_history, transfer_endpoint.query_queue, transfer_endpoint.query_queue_page,
+        transfer_endpoint.clear_queue, transfer_endpoint.remove_queue, transfer_endpoint.recommend_episode_format,
+        transfer_endpoint.query_name, transfer_endpoint.preview_name,
+    ]),
+])
+@pytest.mark.asyncio
+async def test_manage_routes_check_category_and_feature(feature, endpoints):
     """
-    管理页面接口允许具备 manage 权限的普通用户访问。
+    旧账号继承大类，单独关闭本项立即失效，只有功能开关不能替代大类授权。
     """
-    sync_endpoints = [
-        storage_endpoint.directory_settings,
-        storage_endpoint.list_files,
-        storage_endpoint.mkdir,
-        storage_endpoint.delete,
-        storage_endpoint.download,
-        storage_endpoint.image,
-        storage_endpoint.rename,
-        site_endpoint.update_cookie_by_body,
-        site_endpoint.update_cookie,
-        site_endpoint.refresh_userdata,
-        history_endpoint.delete_transfer_history,
-        history_endpoint.ai_redo_transfer_history,
-        history_endpoint.batch_ai_redo_transfer_history,
-        transfer_endpoint.match_manual_transfer_target_path,
-        transfer_endpoint.manual_transfer,
-        transfer_endpoint.recommend_episode_format,
-        media_endpoint.scrape,
-    ]
-    async_endpoints = [
-        site_endpoint.read_sites,
-        site_endpoint.read_sites_by_media_type,
-        site_endpoint.add_site,
-        site_endpoint.update_site,
-        site_endpoint.update_sites_priority,
-        site_endpoint.read_userdata_latest,
-        site_endpoint.read_userdata,
-        site_endpoint.site_resource,
-        site_endpoint.read_site,
-        site_endpoint.delete_site,
-        site_endpoint.set_cookie_by_body,
-    ]
+    for endpoint in endpoints:
+        parameter = "current_user" if "current_user" in inspect.signature(endpoint).parameters else "_"
+        check = _dependency_of(endpoint, parameter)
+        for permissions, expected in [
+            ({"manage": True}, True),
+            ({"manage": True, "features": {feature: False}}, False),
+            ({"manage": False, "features": {feature: True}}, False),
+        ]:
+            user = SimpleNamespace(is_superuser=False, permissions=permissions)
+            try:
+                result = await check(user) if inspect.iscoroutinefunction(check) else check(user)
+            except HTTPException as error:
+                assert not expected and error.status_code == 403, endpoint.__name__
+            else:
+                assert expected and result is user, endpoint.__name__
 
-    for endpoint in sync_endpoints:
-        assert _dependency_of(endpoint, "_") is get_current_active_manage_user
-    for endpoint in async_endpoints:
-        assert _dependency_of(endpoint, "_") is get_current_active_manage_user_async
+
+@pytest.fixture
+def permission_api(monkeypatch):
+    """
+    挂载真实路由，保留激活、权限与响应序列化，仅替换身份来源和业务端口。
+    """
+    app = FastAPI()
+    for module in (site_endpoint, search_endpoint, history_endpoint, transfer_endpoint, download_endpoint, storage_endpoint):
+        app.include_router(module.router, prefix="/" + module.__name__.split(".")[-1])
+    user = SimpleNamespace(id=7, name="reader", is_active=True, is_superuser=False, permissions={})
+    site = Site(id=1, name="示例", domain="example.test", url="https://example.test/", cookie="fixture-cookie",
+                apikey="fixture-key", token="fixture-token", rss="https://example.test/rss?key=private")
+    query = SimpleNamespace(
+        get=AsyncMock(return_value=site), list_ordered=AsyncMock(return_value=[site]),
+        count_ordered=AsyncMock(return_value=1), list_transfer=AsyncMock(return_value={"list": [], "total": 0}),
+        update=AsyncMock(return_value=SimpleNamespace(success=True, message="")),
+    )
+    app.dependency_overrides[auth.get_current_user] = lambda: user
+    app.dependency_overrides[auth.get_current_user_async] = lambda: user
+    app.dependency_overrides[auth.get_auth_service] = lambda: SimpleNamespace(get_user_by_id=lambda _id: user)
+    app.dependency_overrides[site_endpoint.get_site_query_service] = lambda: query
+    app.dependency_overrides[site_endpoint.get_site_mutation_command] = lambda: query
+    app.dependency_overrides[history_endpoint.get_history_query_service] = lambda: query
+    app.dependency_overrides[transfer_endpoint.get_transfer_history_lookup_service] = lambda: query
+    monkeypatch.setattr(site_endpoint, "get_configured_system_config", lambda: {})
+    indexers = AsyncMock(return_value=[{"id": 1, "media_type": "music"}])
+    monkeypatch.setattr(site_endpoint, "SitesHelper", lambda: SimpleNamespace(async_get_indexers=indexers))
+    monkeypatch.setattr(transfer_endpoint, "TransferChain", Mock(return_value=SimpleNamespace(get_queue_tasks=Mock(return_value=[]))))
+    monkeypatch.setattr(search_endpoint, "SearchChain", Mock(return_value=SimpleNamespace(
+        async_search_by_title=AsyncMock(return_value=[]), async_save_search_context=AsyncMock(),
+    )))
+    monkeypatch.setattr(download_endpoint, "_resolve_add_media", Mock(return_value=(None, None, None)))
+    with TestClient(app) as client:
+        yield client, user, query
+
+
+@pytest.mark.parametrize("permissions", [
+    {},
+    {"manage": True, "features": {"manage.site": False, "manage.history": False,
+                                  "manage.filemanager": False, "manage.downloading": True}},
+    {"manage": True, "features": {"manage.site": False, "manage.history": False,
+                                  "manage.filemanager": False, "manage.downloading": False}},
+])
+def test_denied_rest_requests_stop_before_business_calls(permission_api, permissions):
+    """
+    未授权请求应在读取站点和历史、执行搜索、识别媒体或修改状态之前返回 403。
+    """
+    client, user, query = permission_api
+    user.permissions = permissions
+    client.app.dependency_overrides[verify_token] = lambda: TokenPayload(sub=user.id)
+    client.app.dependency_overrides[verify_resource_token] = lambda: TokenPayload(sub=user.id, purpose="resource")
+    for path in ("/site/", "/site/1", "/site/agent", "/site/media/music", "/history/transfer", "/transfer/queue",
+                 "/transfer/queue/page", "/search/title", "/search/title/stream", "/search/last/context",
+                 "/search/subtitle/title", "/search/media/1?media_source=themoviedb"):
+        assert client.get(path).status_code == 403, path
+    assert client.put("/site/", json={"id": 1, "note": "修改"}).status_code == 403
+    assert client.post("/download/add", json={"torrent_in": {"title": "示例"}}).status_code == 403
+    assert client.post("/storage/delete", json={"type": "file", "path": "/example"}).status_code == 403
+    assert client.post("/transfer/manual", json={"logid": 1}).status_code == 403
+    for operation in vars(query).values():
+        operation.assert_not_awaited()
+    search_endpoint.SearchChain.assert_not_called()
+    transfer_endpoint.TransferChain.assert_not_called()
+    download_endpoint._resolve_add_media.assert_not_called()
+
+
+def test_site_permission_and_projection_follow_live_account(permission_api):
+    """
+    受托管理用户可以更新站点，凭据不随查询或空表单回传，超级管理员仍可读取和清空。
+    """
+    client, user, query = permission_api
+    user.permissions = {"manage": True, "features": {"manage.site": True}}
+    secrets = {"cookie", "apikey", "token", "rss"}
+    response = client.get("/site/")
+    assert response.status_code == 200
+    assert response.headers[site_endpoint.COLLECTION_TOTAL_HEADER] == "1"
+    assert secrets.isdisjoint(response.json()["data"][0])
+    site = client.get("/site/1").json()["data"]
+    assert site["id"] == 1 and secrets.isdisjoint(site)
+    assert client.put("/site/", json={**site, "note": "新备注", "cookie": "", "token": None}).status_code == 200
+    update = query.update.await_args
+    assert update.args[0]["note"] == "新备注" and secrets.isdisjoint(update.args[0])
+    assert update.kwargs["allow_origin_change"] is False
+    user.permissions["features"]["manage.site"] = False
+    assert client.get("/site/1").status_code == 403
+    user.is_superuser = True
+    full = client.get("/site/1").json()["data"]
+    assert all(full.get(key) for key in secrets)
+    assert client.put("/site/", json={**full, "cookie": None}).status_code == 200
+    assert query.update.await_args.args[0]["cookie"] is None
+    assert query.update.await_args.kwargs["allow_origin_change"] is True
+
+
+def test_search_site_choices_do_not_grant_configuration_access(permission_api):
+    """
+    搜索框只能看到启用选项，列表分页总数使用相同筛选，读取详情与修改仍需站点管理权限。
+    """
+    client, user, query = permission_api
+    user.permissions = {"search": True, "manage": True, "features": {"manage.site": False}}
+    for path in ("/site/", "/site/media/music", "/site/agent?status=active"):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.json()["data"] == [{"id": 1, "name": "示例", "is_active": True}]
+        assert query.list_ordered.await_args.kwargs["is_active"] is True
+        assert query.count_ordered.await_args.kwargs["is_active"] is True
+    assert client.get("/site/1").status_code == 403
+    assert client.put("/site/", json={"id": 1, "note": "修改"}).status_code == 403
+    query.get.assert_not_awaited()
+    query.update.assert_not_awaited()
+
+
+def test_search_and_download_permissions_are_independent(permission_api):
+    """
+    搜索开关同时控制普通和流式搜索，独立订阅权限可添加下载，不能读取整理历史。
+    """
+    client, user, query = permission_api
+    assert client.get("/search/title").status_code == 401
+    client.app.dependency_overrides[verify_token] = lambda: TokenPayload(sub=user.id)
+    user.permissions = {"search": True, "features": {"search.resource": False}}
+    assert client.get("/search/title").status_code == 403
+    payload = {"torrent_in": {"title": "示例"}}
+    assert client.post("/download/add", json=payload).status_code == 403
+    user.permissions["subscribe"] = True
+    assert client.post("/download/add", json=payload).status_code == 200
+    assert client.get("/search/title").status_code == 403
+    assert client.get("/history/transfer").status_code == 403
+    choices = client.get("/site/rss").json()["data"]
+    assert choices == [{"id": 1, "name": "示例", "is_active": True}]
+    user.permissions = {"search": True}
+    assert client.get("/search/title").status_code == 200
+    assert search_endpoint.SearchChain.return_value.async_save_search_context.await_args.args[0] == user.id
+    assert client.post("/download/add", json=payload).status_code == 200
+    assert download_endpoint._resolve_add_media.call_count == 2
+    user.permissions = {"manage": True, "features": {"manage.history": True}}
+    assert client.get("/history/transfer").status_code == 200
+    assert client.get("/transfer/queue").status_code == 200
+    query.list_transfer.assert_awaited_once()
+    user.is_active = False
+    assert client.get("/history/transfer").status_code == 401
+    assert client.get("/search/title").status_code == 401
+
+
+@pytest.mark.parametrize("source", [{"logid": 1}, {"logids": [2]}, {"fileitem": {"path": "/example"}}])
+def test_manual_transfer_uses_source_permission(source):
+    """
+    文件整理和历史重整使用相同路由，按实际请求来源分别校验。
+    """
+    item = ManualTransferItem(**source)
+    check = _dependency_of(transfer_endpoint.manual_transfer, "_")
+    features = {"manage.history": "fileitem" not in source, "manage.filemanager": "fileitem" in source}
+    user = SimpleNamespace(is_superuser=False, permissions={"manage": True, "features": features})
+    assert check(item, current_user=user) is user
+    user.permissions["features"] = {key: not value for key, value in features.items()}
+    with pytest.raises(HTTPException) as denied:
+        check(item, current_user=user)
+    assert denied.value.status_code == 403
+
+
+def test_channel_download_scope_is_independent_of_web_categories():
+    """
+    渠道下载能力不依赖网页登录开关，也不能借用搜索能力获取下载授权。
+    """
+    check = _dependency_of(download_endpoint.add, "current_user")
+    user = SimpleNamespace(is_superuser=False, authorization_id="member", permissions={"download": True})
+    assert check(user) is user
+    user.permissions = {"search": True}
+    with pytest.raises(HTTPException) as denied:
+        check(user)
+    assert denied.value.status_code == 403
 
 
 def test_system_public_setting_allows_only_non_sensitive_keys(monkeypatch):

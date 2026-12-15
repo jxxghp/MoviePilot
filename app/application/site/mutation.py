@@ -21,6 +21,7 @@ from app.application.subscription.contract import (
     SubscriptionReferenceStagingPort,
 )
 from app.application.subscription.delete import AsyncUnitOfWork
+from app.foundation.url import UrlUtils
 from app.schemas.common import JsonData
 from app.schemas.exception import SiteDomainConflictError
 from app.schemas.types import SystemConfigKey
@@ -205,19 +206,31 @@ class SiteMutationCommand:
     async def update(
         self,
         payload: Mapping[str, JsonData],
+        *,
+        allow_origin_change: bool = True,
     ) -> SiteMutationResult:
         """
-        更新站点并在提交后发布完整的兼容事件载荷。
+        更新站点并在提交后发布兼容事件。
+
+        :param payload: 要写入的站点字段，未提供的凭据维持原值
+        :param allow_origin_change: 只有受信任的调用方可以更改已有站点的请求来源
+        :return: 校验或持久化结果
         """
         values = dict(payload)
         site_id = values.get("id")
-        if not isinstance(site_id, int) or not site_id or not await self._repository.get_by_id(site_id):
+        if not isinstance(site_id, int) or not site_id:
+            return SiteMutationResult(False, "站点不存在")
+        existing = await self._repository.get_by_id(site_id)
+        if not existing:
             return SiteMutationResult(False, "站点不存在")
 
-        raw_url = values.get("url")
+        raw_url = values["url"] if "url" in values else existing.url
         normalized_url = self._url_normalizer(
             raw_url.strip() if isinstance(raw_url, str) else ""
         )
+        # 不允许把脱敏表单保留的凭据随站点地址迁移到其他来源。
+        if not allow_origin_change and not UrlUtils.same_origin(existing.url, normalized_url):
+            return SiteMutationResult(False, "只有超级管理员可以更改站点来源")
         normalized_domain = self._domain_extractor(normalized_url)
         values["url"] = normalized_url
         values["domain"] = normalized_domain

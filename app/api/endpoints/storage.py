@@ -14,9 +14,9 @@ from starlette.background import BackgroundTask
 from starlette.responses import FileResponse, Response
 
 from app.api.dependencies.auth import (
-    get_current_active_manage_user,
     get_current_active_superuser,
     get_current_active_user,
+    require_web_operation,
 )
 from app.api.principal import ApiPrincipal
 from app.api.response import (
@@ -66,7 +66,7 @@ def directory_settings(
     directory_type: str = "all",
     storage_type: str = "all",
     name: Optional[str] = None,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("storage.settings")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> _SchemaResponse[Any]:
@@ -229,7 +229,7 @@ def list_files(
     fileitem: _SchemaFileItem,
     sort: Optional[str] = "updated_at",
     keyword: Optional[str] = None,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("storage.list")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
     case_sensitive: bool = False,
@@ -512,7 +512,7 @@ def list_agent_files(
     fileitem: _SchemaFileItem,
     sort: Optional[str] = "updated_at",
     keyword: Optional[str] = None,
-    _: Any = Depends(get_current_active_user),
+    _: Any = Depends(require_web_operation("storage.list")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> List[_SchemaFileItem]:
@@ -529,7 +529,7 @@ def list_agent_files(
 def mkdir(
     fileitem: _SchemaFileItem,
     name: str,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("storage.mkdir")),
 ) -> Any:
     """
     创建目录
@@ -553,7 +553,7 @@ def mkdir(
 @router.post("/delete", summary="删除文件或目录", response_model=_SchemaResponse[None])
 def delete(
     fileitem: _SchemaFileItem,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("storage.delete")),
 ) -> Any:
     """
     删除文件或目录
@@ -598,7 +598,7 @@ def _cleanup_remote_temp_file(fileitem: _SchemaFileItem, tmp_file: Path) -> None
 )
 def download(
     fileitem: _SchemaFileItem,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("storage.list")),
 ) -> Any:
     """
     下载文件或目录
@@ -633,7 +633,7 @@ def download(
 )
 def image(
     fileitem: _SchemaFileItem,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("storage.list")),
 ) -> Any:
     """
     读取存储中的图片并作为 JPEG 响应返回。
@@ -658,7 +658,7 @@ def rename(
     fileitem: _SchemaFileItem,
     new_name: str,
     recursive: Optional[bool] = False,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("storage.rename")),
 ) -> Any:
     """
     重命名文件或目录

@@ -22,8 +22,9 @@ from app.api.context import (
     resolve_background_task_registry,
 )
 from app.api.dependencies.auth import (
-    get_current_active_manage_user,
     get_current_active_superuser,
+    require_web_operation,
+    require_web_operation_async,
 )
 from app.api.dependencies.history import (
     get_download_history_mutation_command,
@@ -349,7 +350,7 @@ async def download_history(
 def delete_download_history(
     history_in: _SchemaDownloadHistory,
     command: DownloadHistoryMutationCommand = Depends(get_download_history_mutation_command),
-    _: Any = Depends(get_current_active_manage_user),
+    _: Any = Depends(require_web_operation("download.history.delete")),
 ) -> Any:
     """
     删除下载历史记录
@@ -370,7 +371,7 @@ async def transfer_history(
     status: Optional[bool] = None,
     origin: Optional[Literal["external"]] = None,
     query: HistoryQueryService = Depends(get_history_query_service),
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: object = Depends(require_web_operation_async("transfer.history")),
 ) -> Any:
     """
     按条件分页查询整理记录，title 支持通配符 * 和 ?（如 *.mkv、*2024*）。
@@ -381,7 +382,7 @@ async def transfer_history(
     :param status: 可选整理成功状态筛选，None 表示不限制
     :param origin: 可选来源筛选，external 仅返回外部登记历史
     :param query: 下载与整理历史查询服务
-    :param _: 已验证的访问令牌载荷
+    :param _: 具备整理历史权限的当前用户
     :return: 包含当前页整理记录与精确总数的统一响应
     """
     page = page if page is not None else 1
@@ -461,7 +462,7 @@ def delete_transfer_history(
     deletesrc: Optional[bool] = False,
     deletedest: Optional[bool] = False,
     command: TransferHistoryMutationCommand = Depends(get_transfer_history_mutation_command),
-    _: object = Depends(get_current_active_manage_user),
+    _: object = Depends(require_web_operation("transfer.history.delete")),
 ) -> Any:
     """
     删除整理记录。
@@ -487,7 +488,7 @@ def delete_transfer_history(
 def resolve_transfer_cleanup(
     history_id: int,
     command: TransferHistoryMutationCommand = Depends(get_transfer_history_mutation_command),
-    _: object = Depends(get_current_active_manage_user),
+    _: object = Depends(require_web_operation("transfer.history.delete")),
 ) -> Any:
     """
     确认用户已在下载器中人工完成清理，并关闭该历史的清理失败提示。
@@ -514,9 +515,9 @@ async def _get_discard_transfer_history(
 )
 def discard_corrupt_transfer_history(
     history_id: int,
+    _: object = Depends(require_web_operation("transfer.history.delete")),
     history: Optional[_SchemaTransferHistory] = Depends(_get_discard_transfer_history),
     execution_repository: TransferExecutionRepository = Depends(get_transfer_execution_repository),
-    _: object = Depends(get_current_active_manage_user),
 ) -> Any:
     """
     清理无活动租约的损坏 durable 任务，保留历史供重新生成计划。
@@ -547,7 +548,7 @@ def replan_transfer_history(
     history_id: int,
     payload: _SchemaTransferHistoryReplanRequest,
     execution_repository: TransferExecutionRepository = Depends(get_transfer_execution_repository),
-    _: object = Depends(get_current_active_manage_user),
+    _: object = Depends(require_web_operation("transfer.history.replan")),
 ) -> Any:
     """
     对已核实身份且没有文件副作用的识别拒绝重新规划，保留同一任务、原始证据及重试预算。
@@ -609,7 +610,7 @@ async def ai_redo_transfer_history(
     history_id: int,
     query: HistoryQueryService = Depends(get_history_query_service),
     runtime_config: ApiRuntimeConfig = Depends(get_api_runtime_config),
-    _: object = Depends(get_current_active_manage_user),
+    _: object = Depends(require_web_operation_async("transfer.history.redo")),
     task_registry: TaskRegistry = Depends(get_background_task_registry),
     execution_repository: TransferExecutionRepository = Depends(get_transfer_execution_repository),
 ) -> Any:
@@ -653,7 +654,7 @@ async def batch_ai_redo_transfer_history(
     payload: _SchemaBatchTransferHistoryRedoRequest,
     query: HistoryQueryService = Depends(get_history_query_service),
     runtime_config: ApiRuntimeConfig = Depends(get_api_runtime_config),
-    _: object = Depends(get_current_active_manage_user),
+    _: object = Depends(require_web_operation_async("transfer.history.redo_batch")),
     task_registry: TaskRegistry = Depends(get_background_task_registry),
     execution_repository: TransferExecutionRepository = Depends(get_transfer_execution_repository),
 ) -> Any:

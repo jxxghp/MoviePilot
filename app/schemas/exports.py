@@ -537,6 +537,7 @@ SCHEMA_EXPORTS = {
     'SiteEventData': ('app.schemas.event', 'SiteEventData'),
     'SiteIconData': ('app.schemas.site', 'SiteIconData'),
     'SiteMappingData': ('app.schemas.site', 'SiteMappingData'),
+    'SiteOption': ('app.schemas.site', 'SiteOption'),
     'SitePriorityUpdate': ('app.schemas.site', 'SitePriorityUpdate'),
     'SiteStatistic': ('app.schemas.site', 'SiteStatistic'),
     'SiteUnreadMessage': ('app.schemas.site', 'SiteUnreadMessage'),
