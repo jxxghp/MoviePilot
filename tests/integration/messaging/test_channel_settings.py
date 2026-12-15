@@ -37,7 +37,7 @@ def test_channel_settings_http_contract(monkeypatch):
     """
     source = _Configuration([{
         "id": "fixture", "name": "机器人", "type": "telegram", "enabled": True,
-        "switchs": ["下载"], "config": {},
+        "switchs": ["下载"], "config": {"TELEGRAM_TOKEN": "fixture-secret"},
     }])
     monkeypatch.setattr(notification, "get_configured_system_config", lambda: source)
     monkeypatch.setattr(settings_endpoint, "get_configured_system_config", lambda: source)
@@ -53,6 +53,10 @@ def test_channel_settings_http_contract(monkeypatch):
         assert before.status_code == 200
         data = before.json()["data"]
         route, = data["notifications"]
+        form_response = client.get("/channels/fixture/connection")
+        assert form_response.status_code == 200
+        assert form_response.json()["data"]["configured_fields"] == ["TELEGRAM_TOKEN"]
+        assert "fixture-secret" not in form_response.text
         reference = client.get("/channels/fixture/references")
         assert reference.status_code == 200
         assert reference.json()["data"] == {"member_count": 2, "task_count": 3}
@@ -436,6 +440,7 @@ async def test_wechat_app_edit_and_rotation_keep_identity_and_hide_credentials(m
     form = service.read_connection_form("corp")
     assert set(form.editable_fields) == {"WECHAT_TOKEN", "WECHAT_ENCODING_AESKEY"}
     assert not {"WECHAT_TOKEN", "WECHAT_ENCODING_AESKEY", "WECHAT_APP_SECRET"}.intersection(form.values)
+    assert form.configured_fields == ("WECHAT_APP_SECRET", "WECHAT_ENCODING_AESKEY", "WECHAT_TOKEN")
     edited = await service.edit_connection("corp", ChannelConnectionEdit(
         name="corp", enabled=True, expected_revision=1,
         provider_config={"WECHAT_TOKEN": "", "WECHAT_ENCODING_AESKEY": "replacement-callback-key"},

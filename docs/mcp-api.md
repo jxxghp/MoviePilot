@@ -737,7 +737,7 @@ Web 会话沿用当前用户；无渠道调用不携带收件人，插件回执�
 `scopes`（从 `search`、`subscribe`、`download`、`schedule` 选取）。两种规则支持布尔值 `enabled`。QQ 支持 `group` 和 `user`。
 对 VoceChat，可用连接编辑端点设置只写的 `inbound_token`，连接摘要仅公布是否已配置。
 
-`GET /api/v1/notification/channels/{connection_id}/connection` 可读取二次编辑的版本、非敏感值和可写字段名称。
+`GET /api/v1/notification/channels/{connection_id}/connection` 可读取二次编辑的版本、非敏感值、可写字段名称以及已保存但不回显明文的隐藏字段名称（`configured_fields`）。
 `PUT` 使用同一路径提交带 `expected_revision` 的 `provider_config` 局部更新。
 `PUT /api/v1/notification/channels/order/{feature}` 接收 `expected_order` 和 `order`，分别保存通知或交互的卡片顺序。
 

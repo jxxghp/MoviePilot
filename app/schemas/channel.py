@@ -321,6 +321,10 @@ class ChannelConnectionForm(BaseModel):
     revision: ChannelRevision = Field(description="读取表单时的连接版本")
     values: dict[str, JsonData] = Field(description="可回显的表单字段，机密值保持脱敏")
     editable_fields: tuple[str, ...] = Field(description="当前连接允许修改的平台配置字段")
+    configured_fields: tuple[str, ...] = Field(
+        default=(),
+        description="已保存但不回显明文的平台配置字段名称，用于界面展示已配置提示",
+    )
 
 
 class ChannelConnectionEdit(BaseModel):

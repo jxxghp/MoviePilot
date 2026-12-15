@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11494,
-  "edge_sha256": "ff4dc600be5ff7f2929bb5b37b0e0d83a0dcc00690abe1521b32caa67555808f",
+  "edge_count": 11495,
+  "edge_sha256": "f5b5fbc4e4fd51c241431a33fc0c5612b294b619a7b3c0e98be3ce7b38b063df",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4182,6 +4182,7 @@
     "app.application.messaging.channel.catalog -> app.schemas",
     "app.application.messaging.channel.catalog -> app.schemas.channel",
     "app.application.messaging.channel.catalog -> app.schemas.common",
+    "app.application.messaging.channel.catalog -> app.schemas.legacychannel",
     "app.application.messaging.channel.catalog -> app.schemas.system",
     "app.application.messaging.channel.platform -> app.application",
     "app.application.messaging.channel.platform -> app.application.configuration",
