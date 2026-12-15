@@ -106,6 +106,12 @@ class TelegramRichHtmlError(ValueError):
         super().__init__(message)
 
 
+class TelegramRichHtmlIncompleteError(TelegramRichHtmlError):
+    """
+    已读部分合法，但输入结束时仍有未闭合的标签。模板片段可与后续内容合并再校验。
+    """
+
+
 class _TelegramHtmlParser(HTMLParser):
     """
     按固定白名单解析并重新序列化 Telegram Rich HTML。
@@ -735,7 +741,7 @@ def _parse_telegram_rich_html(
     parser.close()
     if check_structure and parser.stack:
         line, column = parser.getpos()
-        raise TelegramRichHtmlError(f"HTML 标签未闭合：{parser.stack[-1]}", line, column + 1)
+        raise TelegramRichHtmlIncompleteError(f"HTML 标签未闭合：{parser.stack[-1]}", line, column + 1)
     result = "".join(parser.parts)
     if not parser.has_content:
         if allow_empty:
