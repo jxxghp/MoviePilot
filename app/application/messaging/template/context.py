@@ -37,10 +37,12 @@ class NotificationFacts:
 
     :param best_version: 订阅记录的洗版标记
     :param organized_episodes: 作业实际入库集号，空列表表示仅展示季号；单条历史未提供清单时使用记录的元数据
+    :param season_actors: 当前季演职人员名单，为空时回退媒体整体演员
     """
 
     best_version: Optional[int] = None
     organized_episodes: Optional[list[int]] = None
+    season_actors: Optional[list[dict[str, Any]]] = None
 
 
 def format_notification_time(timestamp: datetime) -> str:
@@ -86,6 +88,16 @@ class NotificationContextBuilder:
             kwargs["season_episode"] = self._organized_range(
                 kwargs.get("meta"), kwargs.get("mediainfo"), facts.organized_episodes,
             )
+        if (
+            facts is not None
+            and facts.season_actors
+            and "season_actors" not in kwargs
+            and isinstance((media := kwargs.get("mediainfo")), MediaInfo)
+            and media.type == MediaType.TV
+        ):
+            formatted_season_actors = self._builder.format_actors(facts.season_actors)
+            if formatted_season_actors:
+                kwargs["season_actors"] = formatted_season_actors
         timestamp = kwargs.get("current_time")
         if isinstance(timestamp, datetime):
             kwargs["current_time"] = format_notification_time(timestamp)

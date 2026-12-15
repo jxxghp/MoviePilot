@@ -7,7 +7,7 @@ eventmanager、messageoper、messagequeue 等协作对象。
 """
 import copy
 from collections.abc import Generator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Callable, ClassVar, Dict, List, Optional, Union, cast
 
@@ -250,6 +250,7 @@ def _render_notification_message(
     torrentinfo: Optional[TorrentInfo],
     transferinfo: Optional[TransferInfo],
     kwargs: dict[str, Any],
+    season_actors: Optional[list[dict[str, Any]]] = None,
 ) -> Optional[Message]:
     """
     使用同步和异步入口共用的上下文规范化并渲染通知。
@@ -260,6 +261,12 @@ def _render_notification_message(
         kwargs["current_time"] = format_notification_time(datetime.now())
     # 只有宿主的类型化参数离开投递字典，插件同名展示变量仍原样传递。
     facts = kwargs.pop("_notification_facts") if isinstance(kwargs.get("_notification_facts"), NotificationFacts) else None
+    if season_actors:
+        facts = (
+            replace(facts, season_actors=season_actors)
+            if facts is not None
+            else NotificationFacts(season_actors=season_actors)
+        )
     return MessageTemplateHelper.render(
         message, facts,
         meta=meta,
@@ -417,6 +424,13 @@ class NotificationMixin:
         """
         strict_delivery = bool(kwargs.pop("_strict_delivery", False))
         strict_source = kwargs.pop("_strict_source", None)
+        season_actors = MessageTemplateHelper.resolve_season_actors(
+            self,
+            message,
+            meta=meta,
+            mediainfo=mediainfo,
+            kwargs=kwargs,
+        )
         message = _render_notification_message(
             message=message,
             meta=meta,
@@ -424,6 +438,7 @@ class NotificationMixin:
             torrentinfo=torrentinfo,
             transferinfo=transferinfo,
             kwargs=kwargs,
+            season_actors=season_actors,
         )
         if not message:
             logger.warning("消息为空，跳过发送")
@@ -615,6 +630,13 @@ class NotificationMixin:
         :param kwargs:  其他参数(覆盖业务对象属性值)
         """
         strict_delivery = bool(kwargs.pop("_strict_delivery", False))
+        season_actors = await MessageTemplateHelper.async_resolve_season_actors(
+            self,
+            message,
+            meta=meta,
+            mediainfo=mediainfo,
+            kwargs=kwargs,
+        )
         message = _render_notification_message(
             message=message,
             meta=meta,
@@ -622,6 +644,7 @@ class NotificationMixin:
             torrentinfo=torrentinfo,
             transferinfo=transferinfo,
             kwargs=kwargs,
+            season_actors=season_actors,
         )
         if not message:
             logger.warning("消息为空，跳过发送")

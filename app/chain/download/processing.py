@@ -47,17 +47,35 @@ class DownloadProcessingOwner(_DownloadOwnerBase):
 
         标题与正文完全由通知模板决定，不额外拼接订阅下载来源。
         """
-        return MessageTemplateHelper.render(
-            message=Message(
-                channel=channel,
-                source=source if channel else None,
-                mtype=MessageType.Download,
-                ctype=ContentType.DownloadAdded,
-                image=media.get_message_image(),
-                link=self.runtime_config.downloading_url,
-                userid=userid,
+        message = Message(
+            channel=channel,
+            source=source if channel else None,
+            mtype=MessageType.Download,
+            ctype=ContentType.DownloadAdded,
+            image=media.get_message_image(),
+            link=self.runtime_config.downloading_url,
+            userid=userid,
+            username=username,
+        )
+        season_actors = MessageTemplateHelper.resolve_season_actors(
+            self,
+            message,
+            meta=meta,
+            mediainfo=media,
+        )
+        if season_actors:
+            return MessageTemplateHelper.render(
+                message,
+                MessageTemplateHelper.build_season_actors_facts(season_actors),
+                meta=meta,
+                mediainfo=media,
+                torrentinfo=torrent,
+                download_episodes=download_episodes,
                 username=username,
-            ),
+                current_time=datetime.now(),
+            )
+        return MessageTemplateHelper.render(
+            message=message,
             meta=meta,
             mediainfo=media,
             torrentinfo=torrent,

@@ -451,6 +451,7 @@ def _history_meta(record: DownloadHistory | TransferHistory) -> MetaVideo | None
 def _record_context(
     scene: ContentType, record: _Record, media: MediaInfo | MusicInfo, meta: MetaBase | None,
     episodes: list[TmdbEpisode] | None = None,
+    season_actors: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     复用正式构建器派生媒体字段，只补充场景独有的历史事实。
@@ -460,25 +461,28 @@ def _record_context(
     :param media: 补全后的媒体或本地摘要
     :param meta: 订阅、资源或已保存的音乐元数据
     :param episodes: 整理记录对应季的剧集详情
+    :param season_actors: 电视剧当前季演员名单，缺失时回退媒体整体演员
     :return: 供手填值覆盖和统一投影的通知上下文
     """
     _record_classification(scene, record, media)
     builder = TemplateHelper().notification_builder
     if isinstance(record, Subscribe):
         return builder.build(
-            scene, NotificationFacts(best_version=record.best_version),
+            scene,
+            NotificationFacts(best_version=record.best_version, season_actors=season_actors),
             meta=meta, mediainfo=media, username=record.username,
         )
     if isinstance(record, DownloadHistory):
         torrent = TorrentInfo(
             title=record.torrent_name, site_name=record.torrent_site, description=record.torrent_description,
         )
+        facts = NotificationFacts(season_actors=season_actors) if season_actors else None
         return builder.build(
-            scene, meta=meta, mediainfo=media, torrentinfo=torrent, username=record.username,
+            scene, facts, meta=meta, mediainfo=media, torrentinfo=torrent, username=record.username,
             current_time=record.date, download_episodes=record.episodes,
         )
     return builder.build(
-        scene, NotificationFacts(),
+        scene, NotificationFacts(season_actors=season_actors),
         meta=meta, mediainfo=media, transferinfo=_record_transfer(record), episodes_info=episodes, current_time=record.date,
     )
 
@@ -497,6 +501,7 @@ class NotificationTemplatePreviewService:
         season_episodes: Callable[[int, int, str | None], Awaitable[list[TmdbEpisode]]],
         send: Callable[[Message], Awaitable[None]],
         formatter: TemplateChannelFormatPort,
+        season_detail: Callable[[int, int], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         """
         注入只读业务查询和由宿主拥有的正式发送入口。
@@ -507,6 +512,7 @@ class NotificationTemplatePreviewService:
         :param season_episodes: 按 TMDB 标识、季号和剧集组读取整理通知的剧集详情
         :param send: 显式测试才调用的实际通知入口
         :param formatter: 正式渠道的无发送正文选择与编码接口
+        :param season_detail: 可选按 TMDB 标识和季号读取当季详情字典的异步入口
         """
         self._subscriptions = subscriptions
         self._history = history
@@ -514,6 +520,7 @@ class NotificationTemplatePreviewService:
         self._season_episodes = season_episodes
         self._send = send
         self._formatter = formatter
+        self._season_detail = season_detail
 
     @staticmethod
     def describe(scene: ContentType) -> TemplateContextDescription:
@@ -635,7 +642,17 @@ class NotificationTemplatePreviewService:
                 # 与正式整理一致，季号未知时使用第一季，特别篇保留第零季。
                 number = media.season if media.season is not None else 1
                 episodes = await self._season_episodes(tmdb_id, number, record.episode_group or media.episode_group)
-        return _record_context(scene, record, media, meta, episodes), image
+        season_actors = None
+        if self._season_detail is not None:
+            season_target = TemplateContextBuilder.resolve_tv_season_target(
+                meta,
+                media,
+                default_season=1 if isinstance(record, TransferHistory) else None,
+            )
+            if season_target is not None:
+                detail = await self._season_detail(*season_target)
+                season_actors = TemplateContextBuilder.extract_season_cast(detail) or None
+        return _record_context(scene, record, media, meta, episodes, season_actors), image
 
     async def _context(
         self, scene: ContentType, selection: TemplateContextSelection,

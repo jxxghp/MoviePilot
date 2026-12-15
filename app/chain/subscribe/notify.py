@@ -263,15 +263,33 @@ class SubscribeNotificationOwner(_SubscribeOwnerBase):
             username=context.username,
             subscription_owner_identity=str(context.options.get("owner_identity") or ""),
         )
-        rendered = (
-            MessageTemplateHelper.render(
-                message,
-                meta=context.metainfo,
-                mediainfo=context.mediainfo,
-                username=context.username,
-            )
-            or message
+        season_actors = MessageTemplateHelper.resolve_season_actors(
+            self,
+            message,
+            meta=context.metainfo,
+            mediainfo=context.mediainfo,
         )
+        if season_actors:
+            rendered = (
+                MessageTemplateHelper.render(
+                    message,
+                    NotificationFacts(season_actors=season_actors),
+                    meta=context.metainfo,
+                    mediainfo=context.mediainfo,
+                    username=context.username,
+                )
+                or message
+            )
+        else:
+            rendered = (
+                MessageTemplateHelper.render(
+                    message,
+                    meta=context.metainfo,
+                    mediainfo=context.mediainfo,
+                    username=context.username,
+                )
+                or message
+            )
         return rendered.model_dump(mode="json")
 
     def _SubscribeChain__notify_subscribe_create_failure(
@@ -345,9 +363,19 @@ class SubscribeNotificationOwner(_SubscribeOwnerBase):
             link=link,
             username=subscribe.username,
         )
+        season_actors = MessageTemplateHelper.resolve_season_actors(
+            self,
+            _completion_message,
+            meta=meta,
+            mediainfo=mediainfo,
+        )
         _completion_message = (
             MessageTemplateHelper.render(
-                _completion_message, NotificationFacts(best_version=subscribe.best_version),
+                _completion_message,
+                NotificationFacts(
+                    best_version=subscribe.best_version,
+                    season_actors=season_actors,
+                ),
                 meta=meta,
                 mediainfo=mediainfo,
                 username=subscribe.username,

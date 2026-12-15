@@ -53,10 +53,21 @@ def preview_service(monkeypatch):
     )
     chain = SimpleNamespace(async_post_message=AsyncMock(), async_recognize_media=AsyncMock(return_value=None))
     monkeypatch.setattr("app.chain.media.MediaChain", lambda: chain)
-    tmdb = SimpleNamespace(async_tmdb_episodes=AsyncMock(return_value=[]))
+    tmdb = SimpleNamespace(
+        async_tmdb_episodes=AsyncMock(return_value=[]),
+        async_tmdb_info=AsyncMock(return_value={}),
+    )
     monkeypatch.setattr("app.chain.tmdb.TmdbChain", lambda: tmdb)
     service = get_notification_template_preview_service(subscriptions=subscriptions, history=history)
-    return service, subscriptions, history, chain.async_post_message, chain.async_recognize_media, tmdb.async_tmdb_episodes
+    return (
+        service,
+        subscriptions,
+        history,
+        chain.async_post_message,
+        chain.async_recognize_media,
+        tmdb.async_tmdb_episodes,
+        tmdb.async_tmdb_info,
+    )
 
 
 @pytest.fixture
@@ -2071,6 +2082,158 @@ def test_torrent_page_preview_and_test_use_manual_links(client, preview_service,
     assert custom["message"]["html"] == '<a href="https://pt.example/custom/42">详情</a>'
     assert custom["variable_values"]["__torrentinfo__"]["page_url"] == "https://pt.example/custom/42"
     assert "private" not in str(custom) and url not in str(custom)
+
+
+def test_tv_template_preview_exposes_season_actors_variable(client, preview_service) -> None:
+    """
+    电视剧模板预览与试发应自动补查 TMDB 当季演职人员并暴露 season_actors，
+    豆瓣按季条目与电影场景不额外查 TMDB 并正确回退。
+    """
+    from app.domain.context import MediaInfo
+    from app.schemas.types import MediaSource, MediaType
+
+    preview_service[2].get_transfer.return_value = TransferHistory(
+        id=14,
+        title="奔跑吧",
+        type="电视剧",
+        year="2014",
+        media_source="themoviedb",
+        media_id="66600",
+        seasons="S05",
+        episodes="E01",
+        status=True,
+        src="/downloads/Running.Man.S05E01.mkv",
+        dest="/library/Running.Man/Season 5/S05E01.mkv",
+    )
+    preview_service[4].return_value = MediaInfo(
+        media_source=MediaSource.TMDB,
+        media_id="66600",
+        tmdb_id=66600,
+        title="奔跑吧",
+        type=MediaType.TV,
+        year="2014",
+        actors=[{"name": "邓超"}, {"name": "杨颖"}, {"name": "李晨"}],
+    )
+    preview_service[6].return_value = {
+        "credits": {
+            "cast": [
+                {"name": "李晨"},
+                {"name": "郑恺"},
+                {"name": "沙溢"},
+                {"name": "白鹿"},
+                {"name": "周深"},
+                {"name": "范丞丞"},
+            ]
+        }
+    }
+
+    request = _draft(
+        template_type="organizeSuccess",
+        context={"record_id": "14"},
+        template={
+            "title": "{{ title }} {{ season_fmt }}",
+            "text": "整剧：{{ actors }}\n本季：{{ season_actors }}",
+        },
+    )
+    preview = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert preview["valid"] is True
+    assert "season_actors" in preview["variables"]
+    assert preview["variable_values"]["actors"] == "邓超、 杨颖、 李晨"
+    assert preview["variable_values"]["season_actors"] == "李晨、 郑恺、 沙溢、 白鹿、 周深"
+    assert preview["message"]["text"] == "整剧：邓超、 杨颖、 李晨\n本季：李晨、 郑恺、 沙溢、 白鹿、 周深"
+    preview_service[6].assert_awaited_once_with(tmdbid=66600, mtype=MediaType.TV, season=5)
+
+    # 豆瓣按季条目直接复用自身演员，不再调用 TMDB 按季接口
+    preview_service[6].reset_mock()
+    preview_service[1].get_public.return_value = Subscribe(
+        id=11,
+        name="向往的生活 第五季",
+        type="电视剧",
+        season=5,
+        media_source="douban",
+        media_id="35400001",
+    )
+    preview_service[4].return_value = MediaInfo(
+        media_source=MediaSource.Douban,
+        media_id="35400001",
+        douban_id="35400001",
+        tmdb_id=66600,
+        title="向往的生活 第五季",
+        type=MediaType.TV,
+        season=5,
+        actors=[{"name": "何炅"}, {"name": "黄磊"}, {"name": "张艺兴"}],
+    )
+    douban_preview = client.post(
+        "/system/notification/template/preview",
+        json=_draft(
+            template_type="subscribeAdded",
+            context={"record_id": "11"},
+            template={"title": "{{ title }}", "text": "{{ season_actors }}"},
+        ),
+    ).json()["data"]
+    assert douban_preview["valid"] is True
+    assert douban_preview["message"]["text"] == "何炅、 黄磊、 张艺兴"
+    preview_service[6].assert_not_awaited()
+
+    # 电影记录不查 TMDB 季详情，season_actors 回退到 actors
+    preview_service[6].reset_mock()
+    preview_service[1].get_public.return_value = Subscribe(
+        id=11,
+        name="流浪地球",
+        type="电影",
+        media_source="themoviedb",
+        media_id="1001",
+    )
+    preview_service[4].return_value = MediaInfo(
+        media_source=MediaSource.TMDB,
+        media_id="1001",
+        tmdb_id=1001,
+        title="流浪地球",
+        type=MediaType.MOVIE,
+        actors=[{"name": "吴京"}, {"name": "屈楚萧"}],
+    )
+    movie_preview = client.post(
+        "/system/notification/template/preview",
+        json=_draft(
+            template_type="subscribeAdded",
+            context={"record_id": "11"},
+            template={"title": "{{ title }}", "text": "{{ season_actors }}"},
+        ),
+    ).json()["data"]
+    assert movie_preview["valid"] is True
+    assert movie_preview["message"]["text"] == "吴京、 屈楚萧"
+    preview_service[6].assert_not_awaited()
+
+    # TMDB 按季查询异常时不中断预览，静默回退到整体演员
+    preview_service[6].reset_mock()
+    preview_service[6].side_effect = OSError("tmdb unreachable")
+    preview_service[2].get_download.return_value = DownloadHistory(
+        id=13,
+        title="奔跑吧",
+        type="电视剧",
+        media_source="themoviedb",
+        media_id="66600",
+        seasons="S05",
+        torrent_name="Running.Man.S05E01.mkv",
+    )
+    preview_service[4].return_value = MediaInfo(
+        media_source=MediaSource.TMDB,
+        media_id="66600",
+        tmdb_id=66600,
+        title="奔跑吧",
+        type=MediaType.TV,
+        actors=[{"name": "邓超"}, {"name": "李晨"}],
+    )
+    fallback_preview = client.post(
+        "/system/notification/template/preview",
+        json=_draft(
+            template_type="downloadAdded",
+            context={"record_id": "13"},
+            template={"title": "{{ title }}", "text": "{{ season_actors }}"},
+        ),
+    ).json()["data"]
+    assert fallback_preview["valid"] is True
+    assert fallback_preview["message"]["text"] == "邓超、 李晨"
 
 
 def test_download_torrent_description_matches_formal_cleaning_without_mutating_record(client, preview_service):
