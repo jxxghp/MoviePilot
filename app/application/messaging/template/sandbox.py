@@ -2,16 +2,21 @@
 在同一 Jinja 沙箱中校验和渲染通知字段，执行协作式资源预算。
 """
 
-from collections.abc import Iterator
+import re
+from collections.abc import ItemsView, Iterator, KeysView, MappingView, ValuesView
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
+from operator import mod
+from string import Formatter
+from types import BuiltinMethodType, MethodType
 from typing import Any, Optional, Union, cast
 
-from jinja2 import Template, TemplateSyntaxError, Undefined, meta, nodes, pass_context
+from jinja2 import Template, TemplateSyntaxError, Undefined, meta, nodes, pass_context, pass_eval_context
 from jinja2.exceptions import SecurityError
-from jinja2.runtime import Context, LoopContext, Macro
-from jinja2.sandbox import ImmutableSandboxedEnvironment
+from jinja2.runtime import Context, LoopContext, Macro, markup_join, str_join
+from jinja2.sandbox import SandboxedEnvironment, SandboxedEscapeFormatter, SandboxedFormatter
+from jinja2.utils import Cycler, Joiner, Namespace, generate_lorem_ipsum
 from jinja2.visitor import NodeTransformer
 from markupsafe import Markup
 
@@ -32,9 +37,11 @@ _MAX_STEPS = 50000
 # 长字符串的遍历以每 1024 个字符折算一步，避免大值反复比较只计一次。
 _TEXT_STEP_LENGTH = 1024
 _MAX_CALL_DEPTH = 32
-# 格式字符串可在生成结果前分配巨量空间；模板使用普通拼接和受限过滤器。
-_BLOCKED_FILTERS = frozenset({"format", "attr", "safe"})
-_READ_METHODS = frozenset({"get", "items", "keys", "values"})
+# 逐项识别 Jinja 的百分号格式，未完成的转换也必须命中并拒绝。
+_FORMAT_SPEC = re.compile(
+    r"%(?:%|(?:\((?P<key>[^)]*)\))?[#0 +\-]*+(?P<width>[0-9]+|\*)?"
+    r"(?:\.(?P<precision>[0-9]*|\*))?[hlL]?[diouxXeEfFgGcrsa])?"
+)
 
 
 class _Budget:
@@ -44,6 +51,7 @@ class _Budget:
     :ivar steps: 剩余协作检查次数
     :ivar output: 已生成的文字字符数，包括宏与捕获块的中间输出
     :ivar depth: 当前模板可调用对象的嵌套层数
+    :ivar appended: 当前字段所有列表追加项的累计文本开销
     """
 
     def __init__(self) -> None:
@@ -53,6 +61,7 @@ class _Budget:
         self.steps = _MAX_STEPS
         self.output = 0
         self.depth = 0
+        self.appended = 0
 
     def spend(self, amount: int = 1) -> None:
         """
@@ -106,7 +115,7 @@ def _measure(value: Any, depth: int = 0) -> int:
             raise ValueError("模板 range 超过限制")
         _budget().spend(size)
         return size
-    if type(value) in (dict, list, tuple):
+    if isinstance(value, (dict, list, tuple, ItemsView, KeysView, ValuesView)):
         if len(value) > MAX_CONTEXT_ITEMS:
             raise ValueError("模板中间容器超过限制")
         total = 2
@@ -119,6 +128,123 @@ def _measure(value: Any, depth: int = 0) -> int:
                 raise ValueError("模板中间容器文本超过限制")
         return total
     raise SecurityError("模板中间值类型不受支持")
+
+
+def _bounded_lipsum(n: int = 5, html: bool = True, min: int = 20, max: int = 100) -> str:
+    """
+    按段落和每段最大词数为原生示例文本预留预算，空段也计费。
+    """
+    if n > MAX_CONTEXT_ITEMS or max > MAX_CONTEXT_ITEMS or min < 0:
+        raise ValueError("模板示例文本超过限制")
+    _budget().spend(n * (max + 1) if n > 0 and max > 0 else 0)
+    result = generate_lorem_ipsum(n, html, min, max)
+    _measure(result)
+    return result
+
+
+class _FieldFormatter(SandboxedFormatter):
+    """
+    在 Jinja 解析完动态宽度和精度后、原生格式化分配前检查字段预算。
+
+    :ivar remaining: 此次调用中所有占位符可用的剩余字符数
+    """
+
+    def __init__(self, environment: SandboxedEnvironment, **kwargs: Any) -> None:
+        """
+        每次格式化独立计量，属性与索引解析沿用 Jinja 沙箱。
+        """
+        super().__init__(environment, **kwargs)
+        self.remaining = MAX_TEXT_LENGTH
+
+    def format_field(self, value: Any, format_spec: str) -> str:
+        """
+        逐项检查规格及实际输出，包括嵌套格式说明符和重复字段。
+        """
+        if any(int(number) > MAX_TEXT_LENGTH for number in re.findall(r"\d+", format_spec)):
+            raise ValueError("模板格式化宽度或精度超过限制")
+        _measure(value)
+        part: str = super().format_field(value, format_spec)
+        self.remaining -= len(part)
+        if self.remaining < 0:
+            raise ValueError("模板格式化结果超过限制")
+        return part
+
+
+class _HtmlFieldFormatter(_FieldFormatter, SandboxedEscapeFormatter):
+    """
+    受信 HTML 格式串继续通过 Jinja 的转义格式化器处理动态值。
+    """
+
+
+def _bounded_format(value: str, /, *args: Any, **kwargs: Any) -> str:
+    """
+    逐个转换说明符执行 Jinja 的百分号格式化，保留 Markup 对参数的自动转义。
+
+    :param value: 含位置或命名占位符的格式字符串
+    :param args: 位置值及星号指定的宽度和精度
+    :param kwargs: 按名称引用的展示值
+    :return: 总长度受限的格式化文本
+    :raises ValueError: 参数不匹配、格式无效或分配前超过宽度与精度预算
+    """
+    if not isinstance(value, str):
+        raise ValueError("模板格式必须是字符串")
+    if args and kwargs:
+        raise ValueError("模板格式化不能混用位置和命名参数")
+    return _format_percent(value, args, kwargs)
+
+
+def _format_percent(value: str, args: tuple[Any, ...], mapping: dict[Any, Any]) -> str:
+    """
+    按占位符计量并转换。百分号运算直接读取原映射，保留未被引用的整数键。
+
+    :param value: 普通文本或保留转义语义的格式串
+    :param args: 位置参数，使用命名占位符时为空
+    :param mapping: 命名参数或百分号运算的右侧字典
+    :return: 通过本次格式化预算检查的文本
+    """
+    position = 0
+    end = 0
+    remaining = MAX_TEXT_LENGTH
+
+    def convert(match: re.Match[str]) -> str:
+        """
+        先核对本次分配，再按实际结果扣减剩余额度，重复引用同一字段也逐次计费。
+        """
+        nonlocal position, end, remaining
+        remaining -= match.start() - end
+        end = match.end()
+        if match[0] == "%":
+            raise ValueError("模板格式说明符无效")
+        if match[0] == "%%":
+            remaining -= 1
+            return "%"
+        start = position
+        for field in ("width", "precision"):
+            token = match[field]
+            if token == "*":
+                size = args[position]
+                position += 1
+            else:
+                size = int(token or 0)
+            if type(size) is not int or abs(size) > (remaining if field == "width" else MAX_TEXT_LENGTH):
+                raise ValueError("模板格式化宽度或精度超过限制")
+            _budget().spend(1 + abs(size) // _TEXT_STEP_LENGTH)
+        if match["key"] is None:
+            position += 1
+        else:
+            # 命名字段可以被多次引用，即使精度截短输出也需计入原值的转换成本。
+            _measure(mapping[match["key"]])
+        # 与 Jinja 原生过滤器共用百分号语义，切片保留格式串的 Markup 类型。
+        part = mod(value[match.start():match.end()], mapping or args[start:position])
+        remaining -= len(part)
+        if remaining < 0:
+            raise ValueError("模板格式化结果超过限制")
+        return str(part)
+
+    result = _FORMAT_SPEC.sub(convert, value)
+    if position != len(args):
+        raise ValueError("模板格式化参数数量不匹配")
+    return Markup(result) if isinstance(value, Markup) else result
 
 
 def _bounded_range(*args: int) -> range:
@@ -147,7 +273,7 @@ def _json_size(value: Any, indent: int, depth: int = 0) -> int:
     if isinstance(value, str):
         # 非 BMP 字符在 ensure_ascii 模式下最多展开为两个 Unicode 转义。
         size = len(value) * 12 + 2
-    elif type(value) in (dict, list, tuple):
+    elif isinstance(value, (dict, list, tuple)):
         size = 2 + len(value) * (2 + (depth + 1) * indent) + depth * indent + 2
         items = value.items() if type(value) is dict else enumerate(value)
         for key, item in items:
@@ -250,10 +376,17 @@ class _BoundedNodes(NodeTransformer):
         拼接前核对各中间值，避免输出限制晚于字符串分配。
         """
         self.generic_visit(node, *args, **kwargs)
-        return self._call("bounded_concat", [nodes.List(node.nodes)], node.lineno)
+        # Jinja 将纯字面量拼接折叠为普通字符串，包括标为 safe 的字面量。
+        # 这里仅识别常量，仍在运行时逐项计量，不在编译时执行过滤器。
+        literal = all(
+            isinstance(item, nodes.Const) or (
+                isinstance(item, nodes.Filter) and item.name == "safe" and isinstance(item.node, nodes.Const)
+            ) for item in node.nodes
+        )
+        return self._call("bounded_concat", [nodes.List(node.nodes), nodes.Const(literal)], node.lineno)
 
 
-class _BoundedEnvironment(ImmutableSandboxedEnvironment):
+class _BoundedEnvironment(SandboxedEnvironment):
     """
     仅开放展示数据及受限 Jinja 能力，不执行业务对象方法。
     """
@@ -267,14 +400,12 @@ class _BoundedEnvironment(ImmutableSandboxedEnvironment):
         :param autoescape: HTML 模板是否自动转义变量文本和属性值
         """
         super().__init__(optimized=False, autoescape=autoescape)
-        self.globals.clear()
-        self.globals["range"] = _bounded_range
-        for name, function in list(self.filters.items()):
-            if name in _BLOCKED_FILTERS:
-                del self.filters[name]
-            else:
-                self.filters[name] = self._wrap_function(name, function)
-        for name, function in list(self.tests.items()):
+        self.globals.update(range=_bounded_range, lipsum=_bounded_lipsum)
+        self.filters["format"] = _bounded_format
+        for name, function in self.filters.items():
+            self.filters[name] = self._wrap_function(name, function)
+        self.filters["attr"] = self._attribute
+        for name, function in self.tests.items():
             self.tests[name] = self._wrap_function(name, function)
 
     def _parse(self, source: str, name: Optional[str], filename: Optional[str]) -> nodes.Template:
@@ -293,7 +424,7 @@ class _BoundedEnvironment(ImmutableSandboxedEnvironment):
                 raise ValueError("模板语法树超过限制")
             if isinstance(node, nodes.Filter) and node.name not in self.filters:
                 raise TemplateSyntaxError("模板过滤器不受支持", node.lineno)
-            if isinstance(node, nodes.ScopedEvalContextModifier):
+            if self.autoescape and isinstance(node, nodes.ScopedEvalContextModifier):
                 raise SecurityError("模板不允许修改自动转义上下文")
             pending.extend((child, depth + 1) for child in node.iter_child_nodes())
         return cast(nodes.Template, _BoundedNodes().visit(tree))
@@ -313,15 +444,17 @@ class _BoundedEnvironment(ImmutableSandboxedEnvironment):
         _measure(value)
         return value
 
-    def bounded_template_data(self, value: str) -> Markup:
+    @pass_eval_context
+    def bounded_template_data(self, eval_ctx: nodes.EvalContext, value: str) -> str:
         """
-        保留 HTML 模板静态标记，同时计入有界输出预算。
+        静态文字只计入输出预算，局部开启自动转义时也保留模板原文。
 
+        :param eval_ctx: 当前输出位置的 Jinja 转义作用域
         :param value: 用户模板中的静态标签与固定文字
-        :return: HTML 环境中的安全静态标记
+        :return: 当前作用域无需再次转义的静态文字
         """
         _measure(value)
-        text = Markup(value) if self.autoescape else value
+        text = Markup(value) if eval_ctx.autoescape else value
         budget = _budget()
         budget.output += len(text)
         if budget.output > MAX_TEXT_LENGTH:
@@ -340,12 +473,18 @@ class _BoundedEnvironment(ImmutableSandboxedEnvironment):
             raise ValueError("模板输出超过允许长度")
         return Markup(text) if isinstance(value, Markup) else text
 
-    def bounded_concat(self, values: list[Any]) -> Any:
+    @pass_eval_context
+    def bounded_concat(self, eval_ctx: nodes.EvalContext, values: list[Any], literal: bool) -> str:
         """
-        对 Jinja 的波浪线拼接先估算，再保留 HTML 自动转义的 Markup 语义。
+        在拼接前后计量，按当前位置的自动转义规则调用 Jinja 原生拼接。
+
+        :param eval_ctx: 拼接表达式所在的转义作用域
+        :param values: 按源码顺序求值的拼接项
+        :param literal: 全部为字面量时沿用 Jinja 常量拼接的普通文本语义
+        :return: 当前作用域中的拼接结果
         """
         _measure(values)
-        result = Markup("").join(values) if self.autoescape else "".join(str(value) for value in values)
+        result = markup_join(values) if eval_ctx.autoescape and not literal else str_join(values)
         _measure(result)
         return result
 
@@ -367,34 +506,113 @@ class _BoundedEnvironment(ImmutableSandboxedEnvironment):
             raise SecurityError("模板索引不属于公开展示上下文")
         return super().getitem(obj, argument)
 
-    def is_safe_callable(self, obj: Any) -> bool:
+    def wrap_str_format(self, value: Any) -> Any:
         """
-        只允许受控 range、模板宏、递归循环和字典只读查询。
+        在属性读取阶段包装 format 和 format_map，保存方法引用后调用也执行相同检查。
         """
-        if obj is _bounded_range or isinstance(obj, (Macro, LoopContext)):
-            return True
-        owner = getattr(obj, "__self__", None)
-        name = getattr(obj, "__name__", "")
-        if isinstance(owner, LoopContext) and name in {"cycle", "changed"}:
-            return True
-        return (owner is self and name in {
-            "bounded_iter", "bounded_value", "bounded_output", "bounded_template_data", "bounded_concat",
-        }) or (type(owner) is dict and name in _READ_METHODS)
+        if not isinstance(value, (MethodType, BuiltinMethodType)) or value.__name__ not in {"format", "format_map"}:
+            return None
+        text = value.__self__
+        if not isinstance(text, str):
+            return None
 
-    def call(self, context: Context, obj: Any, *args: Any, **kwargs: Any) -> Any:
+        def format_text(*args: Any, **kwargs: Any) -> str:
+            """
+            使用 Jinja 的字段访问规则，受信片段只转义动态参数。
+            """
+            if value.__name__ == "format_map":
+                if len(args) != 1 or kwargs or not isinstance(args[0], dict):
+                    raise TypeError("format_map 需要一个字典")
+                kwargs = args[0]
+                args = ()
+            _measure(text)
+            _measure(args)
+            _measure(kwargs)
+            formatter = _HtmlFieldFormatter(self, escape=text.escape) if isinstance(text, Markup) else _FieldFormatter(self)
+            result = formatter.vformat(text, args, kwargs)
+            _measure(result)
+            return Markup(result) if isinstance(text, Markup) else result
+
+        return format_text
+
+    def _check_method_expansion(self, name: str, owner: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
         """
-        在执行模板可调用对象前检查递归深度，不向业务方法开放调用。
+        只对可能放大分配的方法预检，替换和拼接与同名过滤器共用规则。
+        """
+        if name == "replace":
+            self._check_expansion(name, owner, args, kwargs)
+        elif name == "join" and args:
+            self._check_expansion(name, args[0], (owner,), {})
+        elif name == "translate" and args:
+            self._check_translation(owner, args[0])
+        elif name == "expandtabs":
+            width = args[0] if args else kwargs.get("tabsize", 8)
+            if owner.count("\t") * width > MAX_TEXT_LENGTH:
+                raise ValueError("模板制表符展开超过限制")
+        elif name in {"center", "zfill", "ljust", "rjust", "to_bytes"}:
+            if (args[0] if args else kwargs.get("length", 1)) > MAX_TEXT_LENGTH:
+                raise ValueError("模板方法分配超过限制")
+
+    @staticmethod
+    def _check_translation(text: str, table: Any) -> None:
+        """
+        按码点统计映射或序列提供的替换文本，缺失码点沿用原字符。
+        """
+        size = 0
+        for char in text:
+            try:
+                mapped = table[ord(char)]
+            except LookupError:
+                mapped = char
+            size += len(mapped) if isinstance(mapped, str) else 1
+            if size > MAX_TEXT_LENGTH:
+                raise ValueError("模板字符替换超过限制")
+
+    def _call_method(self, context: Context, obj: Any, owner: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        """
+        原生方法共用参数和结果检查，容器写入后再检查新内容，以识别循环引用。
+        """
+        name = obj.__name__
+        if isinstance(owner, str) or name in {"sort", "index", "count", "reverse", "remove"}:
+            _measure(owner)
+        if args and name != "append":
+            _measure(args)
+        if kwargs:
+            _measure(kwargs)
+        self._check_method_expansion(name, owner, args, kwargs)
+        result = super().call(context, obj, *args, **kwargs)
+        if name == "append":
+            # 交替追加到不同列表时也只计量新增项，不重复扫描已有元素。
+            budget = _budget()
+            budget.appended += _measure(owner[-1], 1) + 2
+            if len(owner) > MAX_CONTEXT_ITEMS or budget.appended > MAX_TEXT_LENGTH:
+                raise ValueError("模板追加超过限制")
+        elif name in {"extend", "update", "insert", "setdefault"}:
+            _measure(owner)
+        if isinstance(result, (str, list, tuple, dict)):
+            _measure(result)
+        return result
+
+    def call(self, context: Context, obj: Any, /, *args: Any, **kwargs: Any) -> Any:
+        """
+        所有调用共享字段深度与步数预算；普通方法的访问权限交给原生沙箱。
         """
         budget = _budget()
         budget.spend()
-        if isinstance(getattr(obj, "__self__", None), LoopContext) and getattr(obj, "__name__", "") == "changed":
-            _measure(args)
-            _measure(kwargs)
         if budget.depth >= _MAX_CALL_DEPTH:
             raise ValueError("模板调用嵌套超过限制")
         budget.depth += 1
         try:
-            return super().call(context, obj, *args, **kwargs)
+            owner = getattr(obj, "__self__", None)
+            if isinstance(owner, (str, list, dict, tuple, int, LoopContext)) or owner is dict:
+                # Jinja 的内部作用域参数由 Context.call 消费，不是业务方法的实参。
+                kwargs.pop("_loop_vars", None)
+                kwargs.pop("_block_vars", None)
+                return self._call_method(context, obj, owner, args, kwargs)
+            result = super().call(context, obj, *args, **kwargs)
+            if obj is dict:
+                _measure(result)
+            return result
         finally:
             budget.depth -= 1
 
@@ -415,7 +633,12 @@ class _BoundedEnvironment(ImmutableSandboxedEnvironment):
                     if max(count, 0) * size > MAX_TEXT_LENGTH:
                         raise ValueError("模板重复运算超过限制")
         if operator == "%" and isinstance(left, str):
-            raise SecurityError("模板不允许格式字符串运算")
+            if isinstance(right, dict) and "%(" in left:
+                result = _format_percent(left, (), right)
+            else:
+                result = _format_percent(left, right if isinstance(right, tuple) else (right,), {})
+            _measure(result)
+            return result
         if operator == "+" and isinstance(left, (str, list, tuple)) and left_size + right_size > MAX_TEXT_LENGTH:
             raise ValueError("模板拼接超过限制")
         result = super().call_binop(context, operator, left, right)
@@ -428,13 +651,15 @@ class _BoundedEnvironment(ImmutableSandboxedEnvironment):
         """
         @pass_context
         @wraps(function)
-        def bounded(context: Context, value: Any, *args: Any, **kwargs: Any) -> Any:
+        def bounded(context: Context, value: Any, /, *args: Any, **kwargs: Any) -> Any:
             """
             保留 Jinja 注入参数的约定，在原生调用前后计量全部展示值。
             """
-            if isinstance(value, Macro):
+            if isinstance(value, (Macro, Namespace, Cycler, Joiner)) or (
+                callable(value) and any(value is builtin for builtin in self.globals.values())
+            ):
                 if name not in {"callable", "defined", "undefined"}:
-                    raise SecurityError("模板宏只能用于安全的状态测试")
+                    raise SecurityError("模板局部对象只能用于状态测试")
                 _budget().spend()
             else:
                 value = self._materialize(value)
@@ -446,19 +671,30 @@ class _BoundedEnvironment(ImmutableSandboxedEnvironment):
             prefix = {"context": context, "eval_context": context.eval_ctx, "environment": self}
             positional = [prefix[pass_arg.name]] if pass_arg is not None else []
             result = function(*positional, value, *args, **kwargs)
-            if name == "groupby":
-                result = [{"grouper": group.grouper, "list": group.list} for group in result]
             result = self._materialize(result)
             _measure(result)
             return result
 
         return bounded
 
+    @pass_context
+    def _attribute(self, context: Context, value: Any, /, name: str) -> Any:
+        """
+        业务对象已投影为字典，动态字段与点号共用公开属性规则，方法调用沿用原生沙箱检查。
+
+        :param context: Jinja 运行上下文，确保属性读取在本次字段预算内执行
+        :param value: 展示对象或模板局部状态
+        :param name: 只读取一级属性，不解析嵌套表达式
+        :return: 字段值、方法引用或未定义值
+        """
+        _measure(name)
+        return self.getattr(value, name)
+
     def _materialize(self, value: Any) -> Any:
         """
         在过滤器内部消费生成器时逐项检查，避免绕过循环预算。
         """
-        if isinstance(value, Iterator) or type(value).__name__ in {"dict_items", "dict_keys", "dict_values"}:
+        if isinstance(value, (Iterator, MappingView)):
             result: list[Any] = []
             for item in self.bounded_iter(value):
                 if len(result) >= MAX_CONTEXT_ITEMS:
@@ -588,6 +824,58 @@ def lex_source(source: str) -> Iterator[tuple[int, str, str]]:
     :return: 源码行号、token 类型和原文组成的只读迭代器
     """
     return _HTML_ENVIRONMENT.lex(source)
+
+
+def _literal_formats(tree: nodes.Template) -> dict[nodes.Node, str]:
+    """
+    只标记实际作为格式串的表达式，包括先赋值再使用的片段。普通字面量中的百分号和花括号原样保留。
+    """
+    formats: dict[nodes.Node, str] = {}
+    bindings: dict[str, nodes.Node] = {}
+    source: nodes.Node
+    for node in tree.find_all((nodes.Assign, nodes.Filter, nodes.Mod, nodes.Getattr)):
+        if isinstance(node, nodes.Assign) and isinstance(node.target, nodes.Name):
+            bindings[node.target.name] = node.node
+            continue
+        if isinstance(node, nodes.Mod):
+            source, style = node.left, "%"
+        elif isinstance(node, nodes.Filter) and node.name == "format" and node.node is not None:
+            source, style = node.node, "%"
+        elif isinstance(node, nodes.Getattr) and node.attr in {"format", "format_map"}:
+            source, style = node.node, "{}"
+        else:
+            continue
+        if isinstance(source, nodes.Name):
+            source = bindings.get(source.name, source)
+        formats[source] = style
+    return formats
+
+
+def iter_safe_literals(tree: nodes.Template, marker: str) -> Iterator[str]:
+    """
+    提取显式标为已转义的字符串，静态检查时只替换格式占位符，不执行模板或格式化参数。
+
+    :param tree: 已通过语法检查的富文本模板
+    :param marker: 后续按属性类型替换的动态值标记
+    :yields: 保留固定文字和转义定界符的字面量片段
+    """
+    formats: Optional[dict[nodes.Node, str]] = None
+    for item in tree.find_all(nodes.Filter):
+        if item.name != "safe" or not isinstance(item.node, nodes.Const) or not isinstance(item.node.value, str):
+            continue
+        value = item.node.value
+        if "%" not in value and "{" not in value:
+            yield value
+            continue
+        if formats is None:
+            formats = _literal_formats(tree)
+        style = formats.get(item)
+        if style == "%":
+            value = _FORMAT_SPEC.sub(lambda match: "%" if match[0] in {"%", "%%"} else marker, value)
+        elif style == "{}":
+            value = "".join(literal + (marker if field is not None else "")
+                            for literal, field, _, _ in Formatter().parse(value))
+        yield value
 
 
 @dataclass(frozen=True, slots=True)

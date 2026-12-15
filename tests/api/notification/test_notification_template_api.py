@@ -538,7 +538,7 @@ def test_catalog_paths_render_original_keys_and_keep_range_callable(client, prev
     media = MediaInfo(title="剧集", type=MediaType.TV, media_source="themoviedb", media_id="42", season_years={3: "2026"})
     media.tmdb_info = {"artist-credit": [{"name": "艺人"}], "items": {"3": "第三项"}, 'a."b': "引号"}
     preview_service[4].return_value = media
-    overrides = {"range": "1-3", "bad-key": "保留原值"}
+    overrides = {"range": "1-3", "namespace": 1, "dict": 2, "cycler": 3, "joiner": 4, "lipsum": 5, "bad-key": "保留原值"}
     request = _draft(template_type="subscribeAdded", context={"record_id": 11, "overrides": overrides})
     data = client.post("/system/notification/template/preview", json=request).json()["data"]
     paths = data["variables"]
