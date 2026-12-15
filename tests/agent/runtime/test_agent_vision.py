@@ -28,7 +28,12 @@ from app.agent.middleware.summarization import (
     ContextPreservingSummarizationMiddleware,
     FinalRequestCompactionMiddleware,
 )
-from app.agent.middleware.vision import VISION_REJECTED_MODEL, VISION_UNAVAILABLE, VisionMiddleware
+from app.agent.middleware.vision import (
+    UPLOADED_IMAGE_UNAVAILABLE,
+    VISION_REJECTED_MODEL,
+    VISION_UNAVAILABLE,
+    VisionMiddleware,
+)
 from app.agent.tools.impl.browse_webpage import BrowseWebpageTool
 from app.agent.tools.result import TOOL_OBSERVATION_MARKER
 from app.runtime.config import settings
@@ -83,6 +88,51 @@ def _request(messages, model=None, state=None):
     """
     model = model or FakeMessagesListChatModel(responses=[AIMessage(content="reply")])
     return ModelRequest(model=model, messages=messages, state=state or {}, tools=[])
+
+
+@pytest.mark.asyncio
+async def test_legacy_and_current_uploads_are_inlined_for_deepseek_without_writing_back(image_url):
+    """
+    模型出站消息可读本轮和历史上传，失效附件以文字标明，原始引用继续用于会话展示。
+    """
+    older = "message/agent/file/" + "a" * 32
+    current = "/api/v1/message/agent/file/" + "b" * 32
+    expired = "message/agent/file/" + "c" * 32
+    external = "https://synthetic.invalid/image.png"
+    previous = HumanMessage(content=[
+        {"type": "text", "text": "此前的问题"},
+        {"type": "image_url", "image_url": {"url": older}},
+    ])
+    latest = HumanMessage(content=[
+        {"type": "text", "text": "继续"},
+        {"type": "image_url", "image_url": {"url": current, "detail": "low"}},
+        {"type": "image_url", "image_url": {"url": expired}},
+        {"type": "image_url", "image_url": {"url": external}},
+    ])
+    model = ChatDeepSeek(model="deepseek-flash", api_key="test-key", base_url="https://model.invalid/v1")
+    request = _request([previous, AIMessage(content="此前的回复"), latest], model=model)
+    original = messages_to_dict(request.messages)
+
+    async def resolve(refs):
+        """
+        模拟只有当前账号的两张有效上传图片能够解析。
+        """
+        assert refs == [older, current, expired]
+        return {older: image_url, current: image_url}
+
+    async def handler(projected):
+        """
+        检查实际 DeepSeek SDK 序列化后的出站格式。
+        """
+        payload = model._get_request_payload(projected.messages)
+        assert payload["messages"][0]["content"][1]["image_url"]["url"] == image_url
+        assert payload["messages"][2]["content"][1]["image_url"] == {"url": image_url, "detail": "low"}
+        assert payload["messages"][2]["content"][2] == {"type": "text", "text": UPLOADED_IMAGE_UNAVAILABLE}
+        assert payload["messages"][2]["content"][3]["image_url"]["url"] == external
+        return ModelResponse(result=[AIMessage(content="继续回复")])
+
+    await VisionMiddleware(resolve_user_images=resolve).awrap_model_call(request, handler)
+    assert messages_to_dict(request.messages) == original
 
 
 def test_projection_keeps_complete_tool_batch_and_original_graph(image_url):

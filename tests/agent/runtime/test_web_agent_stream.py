@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import base64
 import json
 import time
 import uuid
@@ -988,6 +989,46 @@ def test_build_web_agent_message_events_registers_local_file(tmp_path):
     assert attachment["url"].startswith("message/agent/file/")
     assert agent_application.get_web_agent_registered_file(attachment["url"], owner_id="1")
     assert agent_application.get_web_agent_registered_file(attachment["url"], owner_id="2") is None
+
+
+@pytest.mark.asyncio
+async def test_resolve_web_agent_uploaded_images_checks_owner_and_inline_budget(tmp_path, monkeypatch):
+    """
+    只能解析本人的真实图片，对旧引用、错归属和超过单次预算的数据保留失效语义。
+    """
+    monkeypatch.setattr(agent_application, "_WEB_AGENT_FILE_REGISTRY", {})
+    png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAK+QyX8AAAAASUVORK5CYII="
+    )
+    old_path, current_path, private_path = (
+        tmp_path / "old.png", tmp_path / "current-upload", tmp_path / "private.png",
+    )
+    for path in (old_path, current_path, private_path):
+        path.write_bytes(png)
+    old = agent_application.register_web_agent_file(str(old_path), owner_id="1")["url"]
+    current = agent_application.register_web_agent_file(str(current_path), owner_id="1")["url"]
+    private = agent_application.register_web_agent_file(str(private_path), owner_id="2")["url"]
+    malformed = f"{current}/extra"
+    api_ref = f"/api/v1/{current}"
+    monkeypatch.setattr(agent_application, "WEB_AGENT_UPLOAD_MAX_BYTES", len(png))
+    agent = _get_web_agent_type()(
+        session_id="web-agent:upload-vision",
+        user_id="1",
+        channel=NotificationChannel.WebAgent.value,
+        source="web-agent",
+    )
+    resolve = agent._get_user_image_resolver()
+    expected = f"data:image/png;base64,{base64.b64encode(png).decode('ascii')}"
+
+    assert await resolve([old, api_ref]) == {api_ref: expected}
+    assert await resolve([malformed, private]) == {}
+    current_path.unlink()
+    agent_application._WEB_AGENT_FILE_REGISTRY[old.rsplit("/", 1)[1]]["created_at"] = 0
+    assert await resolve([old, current, private]) == {}
+    agent.user_id = "2"
+    assert await resolve([private]) == {private: expected}
+    agent.source = None
+    assert await resolve([private]) == {}
 
 
 def test_build_web_agent_message_events_registers_voice_attachment(tmp_path):

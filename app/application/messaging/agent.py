@@ -3,10 +3,12 @@ WebAgent 附件处理、展示快照与流式对话的应用编排。
 """
 
 import asyncio
+import base64
 import copy
 import hashlib
 import json
 import mimetypes
+import re
 import shutil
 import time
 import uuid
@@ -1031,13 +1033,13 @@ async def prepare_web_agent_audio_attachment_path_async(voice_path: str) -> Path
         return source_path
 
 
-def get_web_agent_registered_file(ref: str, *, owner_id: str) -> Optional[dict[str, Any]]:
+def _get_web_agent_file_entry(ref: str, *, owner_id: str) -> Optional[tuple[str, dict[str, Any]]]:
     """
-    根据前端附件引用读取当前用户登记的 WebAgent 临时文件。
+    从进程中的附件登记表核对当前用户和有效期。
 
     :param ref: message/agent/file/{file_id} 形式的短期引用
-    :param owner_id: 请求读取附件的用户 ID
-    :return: 文件登记信息，引用无效、过期或不属于当前用户时返回 None
+    :param owner_id: 请求附件的用户 ID
+    :return: 已核对的文件 ID 和登记信息
     """
     normalized_owner_id = str(owner_id).strip()
     normalized_ref = (ref or "").strip()
@@ -1050,11 +1052,76 @@ def get_web_agent_registered_file(ref: str, *, owner_id: str) -> Optional[dict[s
     file_info = _WEB_AGENT_FILE_REGISTRY.get(file_id)
     if not file_info or file_info.get("owner_id") != normalized_owner_id:
         return None
+    return file_id, file_info
+
+
+def get_web_agent_registered_file(ref: str, *, owner_id: str) -> Optional[dict[str, Any]]:
+    """
+    根据前端附件引用读取当前用户登记的 WebAgent 临时文件。
+
+    :param ref: message/agent/file/{file_id} 形式的短期引用
+    :param owner_id: 请求读取附件的用户 ID
+    :return: 可读取的文件登记信息
+    """
+    entry = _get_web_agent_file_entry(ref, owner_id=owner_id)
+    if entry is None:
+        return None
+    file_id, file_info = entry
     file_path = Path(file_info["path"])
     if not file_path.exists() or not file_path.is_file():
         _WEB_AGENT_FILE_REGISTRY.pop(file_id, None)
         return None
     return file_info
+
+
+def _web_agent_image_mime_type(content: bytes) -> Optional[str]:
+    """
+    依据文件签名识别视觉模型接受的图片类型。
+
+    :param content: 上传文件字节
+    :return: JPEG、PNG、GIF 或 WebP 的 MIME 类型
+    """
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+async def resolve_web_agent_uploaded_images(refs: list[str], *, owner_id: str) -> dict[str, str]:
+    """
+    优先异步读取当前账号最近上传的图片，复用上传容量作为单次解析预算。
+
+    :param refs: 当前模型请求中新旧用户消息引用的临时附件
+    :param owner_id: 经过认证的账号标识
+    :return: 已读取的临时内嵌图，失效、跨账号与不支持的引用均不返回
+    """
+    encoded: dict[str, str] = {}
+    remaining = WEB_AGENT_UPLOAD_MAX_BYTES
+    for ref in dict.fromkeys(reversed(refs)):
+        if remaining <= 0:
+            break
+        relative_path = ref.strip().lstrip("/").removeprefix("api/v1/")
+        if not re.fullmatch(r"message/agent/file/[0-9a-f]{32}", relative_path):
+            continue
+        entry = _get_web_agent_file_entry(relative_path, owner_id=owner_id)
+        if entry is None:
+            continue
+        try:
+            async with aiofiles.open(entry[1]["path"], "rb") as source:
+                content = await source.read(remaining + 1)
+        except OSError:
+            continue
+        mime_type = _web_agent_image_mime_type(content)
+        if not mime_type or len(content) > remaining:
+            continue
+        remaining -= len(content)
+        encoded[ref] = f"data:{mime_type};base64,{base64.b64encode(content).decode('ascii')}"
+    return encoded
 
 
 def resolve_web_agent_audio_refs(

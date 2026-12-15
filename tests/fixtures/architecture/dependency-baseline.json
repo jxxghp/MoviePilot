@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11495,
-  "edge_sha256": "f5b5fbc4e4fd51c241431a33fc0c5612b294b619a7b3c0e98be3ce7b38b063df",
+  "edge_count": 11497,
+  "edge_sha256": "f96f781cbff53b09b65ea0a5ace4e7075f18ad3e108b00a9d5158fbcf5867af8",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -2304,6 +2304,8 @@
     "app.agent.web -> app.agent.tools",
     "app.agent.web -> app.agent.tools.base",
     "app.agent.web -> app.application",
+    "app.agent.web -> app.application.messaging",
+    "app.agent.web -> app.application.messaging.agent",
     "app.agent.web -> app.application.security",
     "app.agent.web -> app.application.security.user",
     "app.agent.web -> app.runtime",

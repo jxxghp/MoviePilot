@@ -338,6 +338,25 @@ class _WebAgentMoviePilotAgentMixin:
             return False
         return True
 
+    def _get_user_image_resolver(self) -> Callable[[list[str]], Awaitable[dict[str, str]]]:
+        """
+        为 WebAgent 出站图片绑定当前运行的认证主体，复用图时仍读取本轮账号。
+        """
+        from app.application.messaging.agent import resolve_web_agent_uploaded_images
+
+        async def resolve(refs: list[str]) -> dict[str, str]:
+            """
+            使用调用时的 WebAgent 登录账号解析私有上传文件。
+
+            :param refs: 本次出站请求里的内部图片引用
+            :return: 当前账号拥有且仍可读取的图片数据 URL
+            """
+            if self.channel != NotificationChannel.WebAgent.value or self.source != "web-agent":
+                return {}
+            return await resolve_web_agent_uploaded_images(refs, owner_id=str(self.user_id or ""))
+
+        return resolve
+
     def set_message_callback(
         self,
         message_callback: Optional[Callable[[Message], Awaitable[None] | None]],
