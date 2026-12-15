@@ -22,6 +22,75 @@ HEARTBEAT_ACK_TIMEOUT_MULTIPLIER = 1.5
 HEARTBEAT_ACK_TIMEOUT_GRACE_SECONDS = 5.0
 # 看门狗每秒检查一次；心跳间隔更短时按间隔唤醒，避免改变发送节奏。
 HEARTBEAT_WATCHDOG_INTERVAL_SECONDS = 1.0
+# 智能体交互选项回调前缀提取模式，单聊与群聊消息共用。
+_CHOICE_CALLBACK_PATTERN = re.compile(
+    r"(agent_interaction:choice:[\w\-]+:\d+|agent_choice:[\w\-]+:\d+)"
+)
+
+
+def _send_heartbeat_or_close(
+    ws: websocket.WebSocketApp,
+    config_name: str,
+    sequence: Optional[int],
+) -> bool:
+    """
+    向当前连接发送心跳帧，发送失败时主动关闭半开连接以触发外层重连。
+
+    :param ws: 当前活动的 WebSocket 连接
+    :param config_name: 配置名称，用于日志标识
+    :param sequence: 最近收到的网关序号
+    :return: 发送成功返回 True，发送异常并关闭连接返回 False
+    """
+    try:
+        ws.send(json.dumps({"op": 1, "d": sequence}))
+        logger.debug(f"[QQ Gateway:{config_name}] Heartbeat sent, seq={sequence}")
+        return True
+    except Exception as err:
+        # send 失败代表链路已不可写，仅记录日志会让外层继续等待一个死连接。
+        logger.warning(
+            f"[QQ Gateway:{config_name}] Heartbeat send failed: {err}, "
+            "closing connection"
+        )
+        ws.close()
+        return False
+
+
+def _dispatch_gateway_chat_event(
+    event_type: str,
+    data: dict[str, object],
+    on_message_fn: Callable[[dict[str, object]], None],
+) -> None:
+    """
+    将单聊或群聊网关事件规整为统一消息载荷并交给上层回调。
+
+    :param event_type: 网关事件类型，支持 C2C_MESSAGE_CREATE 或 GROUP_AT_MESSAGE_CREATE
+    :param data: 网关事件正文
+    :param on_message_fn: 上层消息处理回调
+    """
+    raw_author = data.get("author")
+    author = raw_author if isinstance(raw_author, dict) else {}
+    raw_content = data.get("content")
+    content = raw_content.strip() if isinstance(raw_content, str) else ""
+    match = _CHOICE_CALLBACK_PATTERN.search(content)
+    if match:
+        content = f"CALLBACK:{match.group(1)}"
+    if not content and not data.get("attachments"):
+        return
+    if event_type == "C2C_MESSAGE_CREATE":
+        payload_author = {"user_openid": author.get("user_openid", "")}
+        extra: dict[str, object] = {}
+    else:
+        payload_author = {"member_openid": author.get("member_openid", "")}
+        extra = {"group_openid": data.get("group_openid", "")}
+    on_message_fn({
+        **data,
+        "type": event_type,
+        "content": content,
+        "author": payload_author,
+        "id": data.get("id", ""),
+        **extra,
+        "timestamp": data.get("timestamp", ""),
+    })
 
 
 def run_gateway(
@@ -100,19 +169,7 @@ def run_gateway(
                 return
             if now < next_heartbeat_at:
                 continue
-            try:
-                payload = {"op": 1, "d": sequence}
-                ws.send(json.dumps(payload))
-                logger.debug(
-                    f"[QQ Gateway:{config_name}] Heartbeat sent, seq={sequence}"
-                )
-            except Exception as err:
-                # send 失败代表链路已不可写，仅记录日志会让外层继续等待一个死连接。
-                logger.warning(
-                    f"[QQ Gateway:{config_name}] Heartbeat send failed: {err}, "
-                    "closing connection"
-                )
-                ws.close()
+            if not _send_heartbeat_or_close(ws, config_name, sequence):
                 return
             next_heartbeat_at = now + interval_seconds
 
@@ -272,42 +329,8 @@ def run_gateway(
             elif t == "RESUMED":
                 attempt = 0
                 logger.info(f"[QQ Gateway:{config_name}] 连接成功 Session resumed")
-            elif t == "C2C_MESSAGE_CREATE":
-                author = d.get("author", {})
-                user_openid = author.get("user_openid", "")
-                content = d.get("content", "").strip()
-                match = re.search(r'(agent_interaction:choice:[\w\-]+:\d+|agent_choice:[\w\-]+:\d+)', content)
-                if match:
-                    content = f"CALLBACK:{match.group(1)}"
-                msg_id = d.get("id", "")
-                if content or d.get("attachments"):
-                    on_message_fn({
-                        **d,
-                        "type": "C2C_MESSAGE_CREATE",
-                        "content": content,
-                        "author": {"user_openid": user_openid},
-                        "id": msg_id,
-                        "timestamp": d.get("timestamp", ""),
-                    })
-            elif t == "GROUP_AT_MESSAGE_CREATE":
-                author = d.get("author", {})
-                member_openid = author.get("member_openid", "")
-                group_openid = d.get("group_openid", "")
-                content = d.get("content", "").strip()
-                match = re.search(r'(agent_interaction:choice:[\w\-]+:\d+|agent_choice:[\w\-]+:\d+)', content)
-                if match:
-                    content = f"CALLBACK:{match.group(1)}"
-                msg_id = d.get("id", "")
-                if content or d.get("attachments"):
-                    on_message_fn({
-                        **d,
-                        "type": "GROUP_AT_MESSAGE_CREATE",
-                        "content": content,
-                        "author": {"member_openid": member_openid},
-                        "id": msg_id,
-                        "group_openid": group_openid,
-                        "timestamp": d.get("timestamp", ""),
-                    })
+            elif t in ("C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"):
+                _dispatch_gateway_chat_event(t, d, on_message_fn)
 
         elif op == 7:
             logger.info(f"[QQ Gateway:{config_name}] Reconnect requested")
