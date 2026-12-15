@@ -667,6 +667,19 @@ tracked/outbox 仅为单段且回退正文不超过 4096 字符的富文保留�
 列表和字典可以就地修改，例如 `{% set _ = tags.append('新标签') %}`。同一字段内所有列表的 `append`
 共用追加预算，清空或切换列表不会重置预算。修改只在当前字段生效，
 不影响其他字段、预览变量目录或原始业务记录。模板不能调用业务对象的方法。
+`do` 可执行调用而不输出返回值。循环中用 `continue` 跳过当前项，用 `break` 提前结束当前循环。
+下载通知的 `labels` 是以空格连接的展示文本。要只显示前三个非空标签，可直接遍历 `__torrentinfo__.labels` 数组。
+
+```jinja2
+{% set result = [] %}
+{% for tag in (__torrentinfo__ and __torrentinfo__.labels) or [] %}
+  {% set label = tag.strip() %}
+  {% if not label %}{% continue %}{% endif %}
+  {% do result.append(label) %}
+  {% if result | length == 3 %}{% break %}{% endif %}
+{% endfor %}
+{{ result | join(' / ') }}
+```
 
 迁移在转换旧字面量后还会执行新运行时的静态语法校验，不兼容场景以 `incompatible_template`
 恢复默认并记录原文，避免旧模板阻塞其他场景保存。模板在真实上下文中的渲染预算仍独立检查。

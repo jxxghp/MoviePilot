@@ -399,7 +399,7 @@ class _BoundedEnvironment(SandboxedEnvironment):
 
         :param autoescape: HTML 模板是否自动转义变量文本和属性值
         """
-        super().__init__(optimized=False, autoescape=autoescape)
+        super().__init__(optimized=False, autoescape=autoescape, extensions=["jinja2.ext.do", "jinja2.ext.loopcontrols"])
         self.globals.update(range=_bounded_range, lipsum=_bounded_lipsum)
         self.filters["format"] = _bounded_format
         for name, function in self.filters.items():
@@ -415,10 +415,10 @@ class _BoundedEnvironment(SandboxedEnvironment):
         if len(source) > _MAX_SOURCE_LENGTH:
             raise ValueError("模板源码超过限制")
         tree = super()._parse(source, name, filename)
-        pending: list[tuple[nodes.Node, int]] = [(tree, 0)]
+        pending: list[tuple[nodes.Node, int, bool]] = [(tree, 0, False)]
         count = 0
         while pending:
-            node, depth = pending.pop()
+            node, depth, in_loop = pending.pop()
             count += 1
             if count > _MAX_AST_NODES or depth > _MAX_AST_DEPTH:
                 raise ValueError("模板语法树超过限制")
@@ -426,7 +426,17 @@ class _BoundedEnvironment(SandboxedEnvironment):
                 raise TemplateSyntaxError("模板过滤器不受支持", node.lineno)
             if self.autoescape and isinstance(node, nodes.ScopedEvalContextModifier):
                 raise SecurityError("模板不允许修改自动转义上下文")
-            pending.extend((child, depth + 1) for child in node.iter_child_nodes())
+            # 扩展只解析指令。提前报告不在循环体中的控制语句，避免编译时丢失模板行号。
+            if isinstance(node, (nodes.Break, nodes.Continue)) and not in_loop:
+                raise TemplateSyntaxError("循环控制语句必须位于循环体中", node.lineno)
+            if isinstance(node, (nodes.Macro, nodes.CallBlock, nodes.Block)):
+                in_loop = False
+            if isinstance(node, nodes.For):
+                pending.extend((child, depth + 1, True) for child in node.body)
+                pending.extend((child, depth + 1, in_loop and not node.recursive)
+                               for child in node.iter_child_nodes(exclude=("body",)))
+            else:
+                pending.extend((child, depth + 1, in_loop) for child in node.iter_child_nodes())
         return cast(nodes.Template, _BoundedNodes().visit(tree))
 
     def bounded_iter(self, value: Any) -> Iterator[Any]:

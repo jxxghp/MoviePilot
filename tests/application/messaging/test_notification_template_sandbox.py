@@ -316,6 +316,36 @@ def test_legacy_expressions_match_original_jinja(source: str) -> None:
     assert values["rows"] == ["甲", "丙"] and values["data"] == {"name": "电影"}
 
 
+def test_loop_controls_affect_only_the_nearest_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    跳过和中断只作用于最近的循环，静默追加不会输出返回值，跳过的迭代同样计入预算。
+    """
+    source = (
+        "{% set result = [] %}{% for group in groups %}{% for n in group %}"
+        "{% if n < 0 %}{% continue %}{% endif %}{% if n == 0 %}{% break %}{% endif %}"
+        "{% do result.append(n) %}{% endfor %}{% endfor %}{{ result | join(',') }}"
+    )
+    assert render_field(source, {"groups": [[-1, 2, 0, 3], [4, -1, 5]]}) == "2,4,5"
+    monkeypatch.setattr(sandbox, "_MAX_STEPS", 100)
+    with pytest.raises(ValueError, match="预算"):
+        render_field("{% for n in range(500) %}{% continue %}{% endfor %}", {})
+    assert render_field("{% for n in range(500) %}{{ n }}{% break %}{% endfor %}", {}) == "0"
+
+
+@pytest.mark.parametrize("source", [
+    "第一行\n{% break %}",
+    "{% for n in [] %}{% else %}\n{% continue %}{% endfor %}",
+    "{% for n in [1] %}{% macro inner() %}\n{% break %}{% endmacro %}{% endfor %}",
+])
+def test_invalid_loop_controls_report_template_line(source: str) -> None:
+    """
+    循环外和独立宏内的控制语句在保存时返回模板行号。
+    """
+    with pytest.raises(TemplateRenderError) as error:
+        validate_templates({"downloadAdded": {"text": source}})
+    assert error.value.diagnostic.field == "text" and error.value.diagnostic.line == 2
+
+
 def test_native_globals_and_repeated_list_appends() -> None:
     """
     默认示例文本支持指定段落和词数，按条目追加不重复消耗已加入元素的预算。

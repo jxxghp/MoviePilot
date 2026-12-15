@@ -213,6 +213,8 @@ method names. Top-level keys that cannot be referenced directly remain in
 String methods, `%` formatting, `.format()` and `format_map()` are available within the field budget.
 Use `attr` to read public fields. Each field gets independent display data. List and dictionary edits
 only affect that field, leaving the original record and preview directory intact.
+Use `{% do rows.append(item) %}` to suppress the return value. Inside a loop, `continue` skips
+one item and `break` ends the innermost loop. Skipped iterations still use the field budget.
 Live notifications, previews and tests accept custom top-level display names.
 Supply only values intended for recipients. Nested dictionaries omit private keys
 but do not filter credential names. Pass business objects directly so their type
