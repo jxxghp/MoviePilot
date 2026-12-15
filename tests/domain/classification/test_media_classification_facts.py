@@ -252,6 +252,22 @@ def test_video_facts_project_keywords_across_sources_and_keep_missing_as_none() 
     no_keywords = MediaInfo(
         tmdb_info={"id": 1003, "media_type": "movie", "title": "无关键词电影"},
     )
+    tmdb_list_keywords = MediaInfo(
+        tmdb_info={
+            "id": 1004,
+            "media_type": "movie",
+            "title": "列表关键词电影",
+            "keywords": ["space", {"name": "sci-fi"}],
+        }
+    )
+    tmdb_empty_keywords = MediaInfo(
+        tmdb_info={
+            "id": 1005,
+            "media_type": "movie",
+            "title": "空关键词电影",
+            "keywords": {"keywords": []},
+        }
+    )
     music = MusicInfo(
         media_source="musicbrainz",
         media_id="rec-1",
@@ -261,6 +277,8 @@ def test_video_facts_project_keywords_across_sources_and_keep_missing_as_none() 
 
     assert build_classification_facts(tmdb_movie).media.keywords == ["concert", "live performance"]
     assert build_classification_facts(tmdb_tv).media.keywords == ["anime", "magic"]
+    assert build_classification_facts(tmdb_list_keywords).media.keywords == ["space", "sci-fi"]
+    assert build_classification_facts(tmdb_empty_keywords).media.keywords is None
     assert build_classification_facts(douban).media.keywords == ["纪录片", "自然"]
     assert build_classification_facts(bangumi).media.keywords == ["科幻", "悬疑"]
     assert build_classification_facts(anilist).media.keywords == ["Time Manipulation", "Sci-Fi"]
