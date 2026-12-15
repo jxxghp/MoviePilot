@@ -948,7 +948,12 @@ async def detail(
     """
     根据媒体来源和原生 ID 查询影视或音乐信息
     """
-    mtype = MediaType.from_agent(type_name) or MediaType(type_name)
+    mtype = MediaType.from_agent(type_name)
+    if not mtype:
+        try:
+            mtype = MediaType(type_name)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail="不支持的媒体类型") from error
     normalized_source, normalized_media_id = resolve_media_identity(
         media_source=media_source,
         media_id=media_id,

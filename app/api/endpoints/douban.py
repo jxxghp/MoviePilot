@@ -4,7 +4,7 @@
 
 from typing import Any, List, Optional, Sequence
 
-from fastapi import Depends
+from fastapi import Depends, HTTPException
 
 from app.adapters.web.security.access import verify_token
 from app.api.response import (
@@ -38,7 +38,13 @@ def _resolve_media_type(type_name: str) -> Optional[MediaType]:
     """
     把 Agent 类型名或中文类型名解析为媒体类型。
     """
-    return MediaType.from_agent(type_name) or MediaType(type_name)
+    mediatype = MediaType.from_agent(type_name)
+    if mediatype:
+        return mediatype
+    try:
+        return MediaType(type_name)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="不支持的媒体类型") from error
 
 
 @router.get(

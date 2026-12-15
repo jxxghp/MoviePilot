@@ -8,7 +8,7 @@ import time
 from typing import Any, AsyncGenerator, AsyncIterator, Coroutine, Iterator, List, Optional, cast
 from uuid import uuid4
 
-from fastapi import Body, Depends, Request
+from fastapi import Body, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from app.api.dependencies.auth import require_operation_token
@@ -103,7 +103,13 @@ def _parse_media_type(mtype: Optional[str]) -> Optional[MediaType]:
     """
     if not mtype:
         return None
-    return MediaType.from_agent(mtype) or MediaType(mtype)
+    mediatype = MediaType.from_agent(mtype)
+    if mediatype:
+        return mediatype
+    try:
+        return MediaType(mtype)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="不支持的媒体类型") from error
 
 
 def _resolve_media_season(
