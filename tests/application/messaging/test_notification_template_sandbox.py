@@ -165,6 +165,21 @@ def test_snapshot_and_delivery_keep_range_global(trimmed: bool) -> None:
     assert snapshot.response_values()["range"] == "1-3"
 
 
+@pytest.mark.parametrize("trimmed", [False, True])
+def test_field_changes_do_not_reach_other_fields_or_preview_directory(trimmed: bool) -> None:
+    """
+    完整目录与裁剪后重新投影都要隔离嵌套数据，字段写入不能破坏后续响应的整数键转换。
+    """
+    context = {"seasons": {1: {"episodes": [2, 1]}}, "media": MusicInfo(raw_data={"name": "文" * MAX_TEXT_LENGTH} if trimmed else {})}
+    snapshot = TemplateSnapshot(context, {})
+    field = snapshot.for_render({"seasons"})
+    field["seasons"][1]["episodes"].sort()
+    field["seasons"].pop(1)
+    assert render_field("{{ seasons[1].episodes | join(',') }}", snapshot) == "2,1"
+    assert snapshot.response_values()["seasons"] == {"1": {"episodes": [2, 1]}}
+    assert context["seasons"] == {1: {"episodes": [2, 1]}}
+
+
 def test_source_projection_omits_unsafe_nodes_without_mutating_input() -> None:
     """
     仅来源分支忽略不支持的节点和含凭据链接，保留合法空值和普通链接。

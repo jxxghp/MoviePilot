@@ -634,16 +634,11 @@ def render_field(
     token = _BUDGET.set(_Budget())
     try:
         field = compile_field(source, autoescape=autoescape) if isinstance(source, str) else source
+        # 预览和正式投递仅复制当前字段依赖的根变量，Jinja 已排除同名内置函数。
+        required = meta.find_undeclared_variables(field.tree)
         if type(context) is TemplateSnapshot:
-            safe_context = (
-                context.values if context.complete else context.for_render(meta.find_undeclared_variables(field.tree))
-            )
-            # 正式投递的依赖分析排除了全局函数，复用目录时也不能用同名展示值覆盖它们。
-            global_names = field.template.environment.globals
-            if not safe_context.keys().isdisjoint(global_names):
-                safe_context = {name: value for name, value in safe_context.items() if name not in global_names}
+            safe_context = context.for_render(required)
         elif type(context) is dict:
-            required = meta.find_undeclared_variables(field.tree)
             safe_context = project_context({name: value for name, value in context.items() if name in required})
         else:
             raise ValueError("模板上下文必须是对象")
