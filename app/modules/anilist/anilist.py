@@ -149,6 +149,7 @@ class AniListApi:
           }}
         }}
         externalLinks {{ site url type }}
+        tags {{ name }}
     """
     _page_query = f"""
         query (

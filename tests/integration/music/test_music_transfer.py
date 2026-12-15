@@ -168,6 +168,123 @@ def test_music_rename_format_is_independent_from_movie_format():
     assert settings.RENAME_FORMAT(MediaType.MOVIE) == settings.MOVIE_RENAME_FORMAT
 
 
+def test_music_rename_supports_album_type_and_secondary_types_templates():
+    """
+    音乐重命名模板可直接引用 album_type 与 secondary_types 按歌手聚合不同发行类型（issue #7739）。
+    """
+    from app.application.directory import DirectoryHelper
+    from app.modules.filemanager.transhandler import TransHandler
+
+    by_subdir_template = (
+        "{{album_artist or artist or 'Unknown Artist'}}"
+        "{% if album_type %}/{{album_type}}{% endif %}"
+        "/{% if year %}{{year}} — {% endif %}{{album}}"
+        "/{{artist}} - {{title}}{{fileExt}}"
+    )
+    by_tag_template = (
+        "{{album_artist or artist or 'Unknown Artist'}}"
+        "/{% if year %}{{year}} {% endif %}"
+        "{% if album_type %}[{{album_type}}] — {% endif %}{{album}}"
+        "/{{artist}} - {{title}}{{fileExt}}"
+    )
+
+    cases = [
+        (
+            "Single",
+            [],
+            2020,
+            "破茧",
+            "破茧",
+            "张韶涵/Single/2020 — 破茧/张韶涵 - 破茧.flac",
+            "张韶涵/2020 [Single] — 破茧/张韶涵 - 破茧.flac",
+        ),
+        (
+            "Album",
+            [],
+            2004,
+            "欧若拉",
+            "欧若拉",
+            "张韶涵/Album/2004 — 欧若拉/张韶涵 - 欧若拉.flac",
+            "张韶涵/2004 [Album] — 欧若拉/张韶涵 - 欧若拉.flac",
+        ),
+        (
+            "EP",
+            ["Live"],
+            2010,
+            "有形的翅膀",
+            "有形的翅膀",
+            "张韶涵/EP/2010 — 有形的翅膀/张韶涵 - 有形的翅膀.flac",
+            "张韶涵/2010 [EP] — 有形的翅膀/张韶涵 - 有形的翅膀.flac",
+        ),
+    ]
+
+    for album_type, secondary_types, year, album, title, expected_subdir, expected_tag in cases:
+        meta = MetaMusic(
+            org_string=f"张韶涵 - {title}.flac",
+            title=title,
+            artists=["张韶涵"],
+            album=album,
+            album_artist="张韶涵",
+            year=year,
+        )
+        info = MusicInfo(
+            media_source="musicbrainz",
+            media_id=f"rg-{album_type.lower()}",
+            music_type="album",
+            title=album,
+            artists=["张韶涵"],
+            album=album,
+            album_artist="张韶涵",
+            album_type=album_type,
+            secondary_types=secondary_types,
+            year=year,
+        )
+        naming = TransHandler.get_naming_dict(meta=meta, mediainfo=info, file_ext=".flac")
+        assert naming["album_type"] == album_type
+        assert naming["secondary_types"] == secondary_types
+        rendered_subdir = Template(by_subdir_template).render(naming)
+        rendered_tag = Template(by_tag_template).render(naming)
+        assert rendered_subdir == expected_subdir
+        assert rendered_tag == expected_tag
+        assert DirectoryHelper.get_media_root_path(
+            by_subdir_template,
+            Path("/music") / rendered_subdir,
+            media_type=MediaType.MUSIC,
+        ) == Path(f"/music/张韶涵/{album_type}/{year} — {album}")
+        assert DirectoryHelper.get_media_root_path(
+            by_tag_template,
+            Path("/music") / rendered_tag,
+            media_type=MediaType.MUSIC,
+        ) == Path(f"/music/张韶涵/{year} [{album_type}] — {album}")
+
+
+def test_restore_music_download_context_preserves_release_types():
+    """
+    从下载历史恢复音乐上下文时应一并保留 album_type 与 secondary_types，确保整理重命名可用。
+    """
+    meta, info = _music_context()
+    info.album_type = "EP"
+    info.secondary_types = ["Compilation", "Live"]
+    history = SimpleNamespace(
+        note={
+            "music": {
+                "version": 1,
+                "meta": meta.to_dict(),
+                "media": info.to_dict(),
+            }
+        }
+    )
+
+    _, restored_info = TransferChain._restore_music_download_context(
+        history,
+        Path("/remote/08 - Get Lucky.flac"),
+    )
+
+    assert restored_info is not None
+    assert restored_info.album_type == "EP"
+    assert restored_info.secondary_types == ["Compilation", "Live"]
+
+
 def test_audio_is_primary_only_in_music_context():
     """
     音频文件只在音乐上下文中作为主要媒体文件。

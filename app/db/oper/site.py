@@ -770,10 +770,9 @@ class SiteOper(DbOper):
 
                 if seconds is not None:
                     note[lst_date] = seconds or 1
-                    avg_times = len(note.keys())
-                    if avg_times > 10:
+                    if len(note) > 10:
                         note = dict(sorted(note.items(), key=lambda x: x[0], reverse=True)[:10])
-                    avg_seconds = sum([v for v in note.values()]) // avg_times
+                    avg_seconds = sum(note.values()) // len(note)
 
                 for key, value in {
                     "success": sta.success + 1,
@@ -839,12 +838,11 @@ class SiteOper(DbOper):
                 avg_seconds = None
                 if seconds is not None:
                     note[lst_date] = seconds or 1
-                    avg_times = len(note.keys())
-                    if avg_times > 10:
+                    if len(note) > 10:
                         note = dict(sorted(
                             note.items(), key=lambda item: item[0], reverse=True
                         )[:10])
-                    avg_seconds = sum(note.values()) // avg_times
+                    avg_seconds = sum(note.values()) // len(note)
                 sta.success += 1
                 sta.seconds = avg_seconds or sta.seconds
                 sta.lst_state = 0

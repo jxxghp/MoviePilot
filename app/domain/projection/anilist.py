@@ -93,6 +93,19 @@ def select_chinese_title(info: Mapping[str, Any]) -> Optional[str]:
     return str(translated)
 
 
+def _project_keywords(builder: ProjectionBuilder, info: Mapping[str, Any]) -> None:
+    """
+    从 AniList 详情的 ``tags`` 中提取去重关键词名称并写入投影。
+    """
+    tag_names: list[str] = []
+    for tag in info.get("tags") or []:
+        candidate = tag.get("name") if isinstance(tag, Mapping) else tag
+        if isinstance(candidate, str) and (cleaned := candidate.strip()) and cleaned not in tag_names:
+            tag_names.append(cleaned)
+    if tag_names:
+        builder.set_missing("keywords", tag_names)
+
+
 def project(
     current: Mapping[str, Any],
     info: Mapping[str, Any],
@@ -184,6 +197,7 @@ def project(
         )
     if not builder.get("genres"):
         builder.set("genres", [{"id": genre, "name": genre} for genre in info.get("genres") or []])
+    _project_keywords(builder, info)
     builder.set_missing("actors", info.get("actors") or [])
     builder.set_missing("directors", info.get("directors") or [])
 

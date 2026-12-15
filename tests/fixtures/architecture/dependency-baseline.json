@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11498,
-  "edge_sha256": "796699d488ebcd7183f5c493db9e2286ef21cc723dfa81ecc9d0dff089ab0f79",
+  "edge_count": 11501,
+  "edge_sha256": "f8198fd7179d42727a643d33964a282ae5d71d4ec5326dd5c60dee1e39e319e5",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -5961,11 +5961,14 @@
     "app.chain.scraping -> app.runtime.cache",
     "app.chain.scraping -> app.runtime.events",
     "app.chain.scraping -> app.runtime.log",
+    "app.chain.scraping -> app.runtime.loop",
     "app.chain.scraping -> app.runtime.reload",
     "app.chain.scraping -> app.runtime.settings",
+    "app.chain.scraping -> app.runtime.tasks",
     "app.chain.scraping -> app.schemas",
     "app.chain.scraping -> app.schemas.file",
     "app.chain.scraping -> app.schemas.media",
+    "app.chain.scraping -> app.schemas.mediaserver",
     "app.chain.scraping -> app.schemas.types",
     "app.chain.search.cache -> app.application",
     "app.chain.search.cache -> app.application.search",

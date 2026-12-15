@@ -196,9 +196,18 @@ def test_migration_keeps_only_usable_fields(
     assert any("downloadAdded" in error and reason in error for error in errors)
 
 
-@pytest.mark.parametrize("source", [
-    "{{ title | safe }}", "{{ title | attr('name') }}", "{% if %}",
-])
+def test_compatible_template_filters_survive_migration(migration_database: _MigrationDatabase) -> None:
+    """
+    已受支持的普通文字过滤器原样保留，迁移不因字段引用需要在运行时解析而丢弃场景。
+    """
+    migration, table, connection = migration_database
+    fields = {"title": "{{ title | safe }}", "text": "{{ title | attr('name') }} {{ '%.1f' | format(score) }}"}
+    _save(connection, table, {"downloadAdded": repr(fields)})
+    migration.upgrade()
+    assert _stored(connection, table)["downloadAdded"] == fields
+
+
+@pytest.mark.parametrize("source", ["{{ title | missing_filter }}", "{% if %}"])
 def test_incompatible_jinja_restores_field_and_allows_saving_other_scene(
     migration_database: _MigrationDatabase, monkeypatch: pytest.MonkeyPatch, source: str,
 ) -> None:
@@ -411,8 +420,8 @@ def test_alembic_version_prevents_notification_migration_reexecution(
     config, script = _scripts()
     assert script.get_revision(migration.revision).down_revision == "9b7a2e4c6d81"
     fields = {
-        "title": "{{ title | trim | replace(' ', '.') }} 第{{ season }}季",
-        "text": "{{ tags | join('/') }}\n评分 {{ score }}",
+        "title": "{{ title.strip().replace(' ', '.') }} S{{ '%02d' % season }}",
+        "text": "{% set _ = tags.append('中文') %}{{ tags | join('/') }}\n评分 {{ '{:.1f}'.format(score) }}",
     }
     original = {"downloadAdded": repr(fields), "subscribeAdded": "{'title': '保留'}"}
     _save(connection, table, original)
@@ -440,10 +449,10 @@ def test_alembic_version_prevents_notification_migration_reexecution(
     assert saved["subscribeAdded"] == {"title": "保留"}
     monkeypatch.setattr(messaging, "get_configured_system_config", lambda: {SystemConfigKey.NotificationTemplates: saved})
     monkeypatch.setattr(messaging.TemplateHelper(), "cache", {})
-    rendered = messaging.MessageTemplateHelper.render(
-        Message(ctype=ContentType.DownloadAdded), title=" 甲 乙 ", season=2, tags=["4K", "中文"], score=8.2,
-    )
-    assert (rendered.title, rendered.text, rendered.rich_message) == ("甲.乙 第2季", "4K/中文\n评分 8.2", None)
+    values = {"title": " 甲 乙 ", "season": 2, "tags": ["4K"], "score": 8.25}
+    rendered = messaging.MessageTemplateHelper.render(Message(ctype=ContentType.DownloadAdded), **values)
+    assert (rendered.title, rendered.text, rendered.rich_message) == ("甲.乙 S02", "4K/中文\n评分 8.2", None)
+    assert values["tags"] == ["4K"]
     saved["subscribeAdded"] = {"title": "升级后修改", "rich_message": "<b>已添加订阅</b>"}
     connection.execute(table.update().where(table.c.key == "NotificationTemplates").values(value=saved))
     connection.commit()
