@@ -68,6 +68,26 @@ def test_build_prompt_without_server_session_keeps_recent_history() -> None:
     assert images == []
 
 
+def test_build_prompt_with_trailing_assistant_drops_latest_user_from_history() -> None:
+    """
+    末尾是 assistant 消息时，历史仍按最后一条用户消息的位置剔除，
+    避免该条输入在历史与当前用户消息中重复出现。
+    """
+    prompt, _ = build_prompt(
+        [
+            {"role": "user", "content": "第一句"},
+            {"role": "assistant", "content": "第一答"},
+            {"role": "user", "content": "第二句"},
+            {"role": "assistant", "content": "第二答"},
+        ],
+        use_server_session=False,
+    )
+    assert "对话上下文：\nuser: 第一句\nassistant: 第一答" in prompt
+    assert "user: 第二句" not in prompt
+    assert "assistant: 第二答" not in prompt
+    assert "当前用户消息：\n第二句" in prompt
+
+
 def test_build_prompt_with_server_session_ignores_history_block() -> None:
     """
     已有服务端会话时不重复附加历史消息块。
