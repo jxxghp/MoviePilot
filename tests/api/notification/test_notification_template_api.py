@@ -1912,6 +1912,8 @@ def test_download_music_snapshot_preview_matches_formal_notification(client, pre
 
     media = MusicInfo(
         title="晴天", album="叶惠美", artists=["周杰伦"], year=2003, music_type=music_type,
+        album_type="Single" if music_type == "recording" else "EP",
+        secondary_types=["Live"],
         audio_format="FLAC", audio_lossless=True, bit_depth=24, sample_rate=96000,
         raw_data={"release": {"label": "唱片公司", "api_key": "credential"}, "oversized": "x" * 140000},
     )
@@ -1926,13 +1928,25 @@ def test_download_music_snapshot_preview_matches_formal_notification(client, pre
     formal = project_context(TemplateContextBuilder().build(mediainfo=media, meta=meta, aggregate_music_album=True))
     request = _draft(context={"record_id": "13"}, template={
         "title": "{{ title_year }}",
-        "text": "{{ artist }} / {{ album }} / {{ audio_specs }} / {{ __mediainfo__.raw_data.release.label }}",
+        "text": "{{ artist }} / {{ album }} [{{ album_type }}] / {{ audio_specs }} / {{ __mediainfo__.raw_data.release.label }}",
     })
     preview = client.post("/system/notification/template/preview", json=request).json()["data"]
     assert preview["valid"] is True
     values = preview["variable_values"]
-    for key in ("title_year", "title", "artist", "album", "audio_specs", "__meta__", "__mediainfo__"):
+    for key in (
+        "title_year",
+        "title",
+        "artist",
+        "album",
+        "album_type",
+        "secondary_types",
+        "audio_specs",
+        "__meta__",
+        "__mediainfo__",
+    ):
         assert values[key] == formal[key]
+    assert values["album_type"] == ("Single" if music_type == "recording" else "EP")
+    assert values["secondary_types"] == ["Live"]
     assert values["__mediainfo__"]["raw_data"] == {"release": {"label": "唱片公司"}}
     assert "__mediainfo__.raw_data.release.label" in preview["variables"]
     assert preview["message"]["text"].endswith(" / 唱片公司")
