@@ -18,7 +18,6 @@ from app.schemas.channel import (
     RuleKind,
 )
 from app.schemas.common import JsonData
-from app.schemas.legacychannel import LEGACY_CHANNELS
 from app.schemas.system import NotificationConf
 
 
@@ -86,6 +85,9 @@ def provider_configured_fields(
     token_key = platform.inbound_token_key()
     if token_key:
         excluded.add(token_key)
+    # 仅在读取连接配置表单时按需加载旧兼容映射，避免拉高宿主冷启动模块数。
+    from app.schemas.legacychannel import LEGACY_CHANNELS
+
     legacy = LEGACY_CHANNELS.get(connection.provider)
     if legacy:
         excluded.update(key for key in legacy[1:3] if key)
