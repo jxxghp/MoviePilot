@@ -190,7 +190,7 @@ def test_cleanup_removes_expired_rows_in_batches(session_factory) -> None:
         )
         db.commit()
 
-    with _cleanup_settings():
+    with _cleanup_settings(DATA_CLEANUP_SUBSCRIBE_ACTIVITY_EMPTY_DAYS=10, DATA_CLEANUP_SUBSCRIBE_ACTIVITY_DAYS=60):
         _configure_cleanup_service(session_factory)
         report = SchedulerChain().cleanup(batch_size=1)
 
@@ -200,6 +200,8 @@ def test_cleanup_removes_expired_rows_in_batches(session_factory) -> None:
     assert report["tables"]["downloadfiles"]["deleted"] == 3
     assert report["tables"]["siteuserdata"]["deleted"] == 2
     assert report["tables"]["transferhistory"]["deleted"] == 1
+    assert report["tables"]["subscribeactivity_empty"]["retention_days"] == 10
+    assert report["tables"]["subscribeactivity_terminal"]["retention_days"] == 60
 
     with session_factory() as db:
         assert db.query(Message).count() == 1

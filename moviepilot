@@ -24,6 +24,7 @@ Runtime Commands:
   moviepilot start|stop|restart|status|logs|version
   moviepilot doctor [--json] [--fix] [--deep]
   moviepilot config ...
+  moviepilot database compact --confirm
   moviepilot tool list|show|run ...
   moviepilot scheduler list|run ...
 
@@ -85,6 +86,7 @@ Runtime Commands
   config set
   config keys
   config describe
+  database compact
   tool list
   tool show
   tool run

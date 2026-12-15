@@ -29,7 +29,7 @@ from app.runtime.settings import (
 )
 from app.runtime.state import SystemHelper
 from app.runtime.version import get_app_version, get_frontend_version
-from app.startup.composition.database import build_database_governance
+from app.startup.composition.database import build_database_governance, compact_database
 
 BACKEND_RUNTIME_FILE = get_runtime_setting("TEMP_PATH") / "moviepilot.runtime.json"
 BACKEND_STDIO_LOG_FILE = get_runtime_setting("LOG_PATH") / "moviepilot.stdout.log"
@@ -1265,7 +1265,7 @@ def _format_backup_artifact(artifact: BackupArtifact) -> str:
 @cli.group(context_settings=CONTEXT_SETTINGS)
 def database() -> None:
     """
-    创建、列举、校验和离线还原本地数据库备份
+    管理数据库备份、离线还原或压缩 SQLite
     """
 
 
@@ -1333,6 +1333,23 @@ def database_restore(name: str, confirm: bool) -> None:
     except Exception as error:
         raise click.ClickException(f"数据库还原失败：{error}") from error
     click.echo(f"数据库还原完成：{artifact.name}")
+
+
+@database.command("compact", context_settings=CONTEXT_SETTINGS)
+@click.option("--confirm", is_flag=True, help="确认 MoviePilot 已停止，允许独占压缩 SQLite")
+def database_compact(confirm: bool) -> None:
+    """
+    在 MoviePilot 停止后压缩 SQLite 主库，回收磁盘空间
+    """
+    if not confirm:
+        raise click.ClickException("离线压缩必须使用 --confirm 明确确认")
+    if _get_process(_backend_runtime()) is not None:
+        raise click.ClickException("MoviePilot 正在运行，请停止后重试")
+    try:
+        before, after = compact_database()
+    except Exception as error:
+        raise click.ClickException(f"SQLite 压缩失败：{error}") from error
+    click.echo(f"SQLite 压缩完成，主库大小由 {before:,} 字节变为 {after:,} 字节")
 
 
 @cli.command(context_settings=CONTEXT_SETTINGS)

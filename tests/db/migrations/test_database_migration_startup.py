@@ -1021,7 +1021,7 @@ def test_merged_lineage_upgrades_each_deployed_branch_without_replay(
     :param tmp_path: 当前用例独占的外置临时目录
     :param monkeypatch: 自动恢复迁移函数替换
     :param current_revision: 模拟已部署数据库的唯一版本
-    :param missing_revisions: 到合并 head 仍必须执行的业务修订
+    :param missing_revisions: 到合并修订仍必须执行的业务修订
     """
     from alembic.config import Config
     from alembic.runtime.environment import EnvironmentContext
@@ -1031,7 +1031,8 @@ def test_merged_lineage_upgrades_each_deployed_branch_without_replay(
     config.set_main_option("script_location", str(Path(__file__).resolve().parents[3] / "database"))
     scripts = ScriptDirectory.from_config(config)
     merged = "c7e0a3f5b912"
-    assert scripts.get_heads() == [merged]
+    head, = scripts.get_heads()
+    db_init._validate_migration_lineage(scripts, (merged,), (head,))
     engine = create_engine(f"sqlite:///{tmp_path / 'merged.db'}")
     executed = []
 
@@ -1108,8 +1109,8 @@ def test_merged_lineage_upgrades_each_deployed_branch_without_replay(
 
             for revision in ("a4c8e2f6b901", "b6d9f2a4c810", "f2a6c8e1d903", merged):
                 trace(revision)
-            db_init._validate_migration_lineage(scripts, (current_revision,), tuple(scripts.get_heads()))
-            run(connection, "head")
+            db_init._validate_migration_lineage(scripts, (current_revision,), (merged,))
+            run(connection, merged)
             expected = missing_revisions | ({merged} if current_revision != merged else set())
             assert set(executed) == expected
             assert len(executed) == len(expected)
@@ -1127,7 +1128,7 @@ def test_merged_lineage_upgrades_each_deployed_branch_without_replay(
             assert value["downloadAdded"]["title"] == (
                 "管理员升级后修改" if current_revision in {"f2a6c8e1d903", merged} else "保留旧模板"
             )
-            run(connection, "head")
+            run(connection, merged)
             assert len(executed) == len(expected)
     finally:
         engine.dispose()

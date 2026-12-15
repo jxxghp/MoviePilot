@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 from app.adapters.system.backup.database import (
     PostgreSQLBackupBackend,
     SQLiteBackupBackend,
+    compact_sqlite_database,
 )
 from app.adapters.system.backup.files import BackupFiles
 from app.application.backup import (
@@ -224,6 +226,18 @@ def reset_database_services() -> None:
     reset_workflow_query()
     reset_plugin_persistence()
     reset_data_query_service()
+
+
+def compact_database() -> tuple[int, int]:
+    """
+    从当前配置解析主库并离线压缩，避免初始化在线引擎和改变日志模式。
+
+    :return: 压缩前和压缩后的 SQLite 数据库字节数
+    """
+    if get_runtime_setting("DB_TYPE").lower() != "sqlite":
+        raise ValueError("数据库离线压缩仅支持 SQLite")
+    database: Path = get_runtime_setting("DB_SQLITE_PATH")
+    return compact_sqlite_database(database)
 
 
 def build_database_governance() -> DatabaseGovernance:

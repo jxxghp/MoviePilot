@@ -121,6 +121,13 @@ MoviePilot 当前以媒体类型和洗版方式组合出常用订阅模式。普
 时不扫描，显式删除仍同步回收。报告中该项的 `retention_days=0`、`cutoff="unowned"` 表示按
 归属清理，且 `retention_required=False`，不是关闭该项。历史保留天数仍只决定何时删除历史。
 
+总开关开启后，当前订阅和完成历史中的搜索、刷新轮次还会按 UTC 结束时间分批清理。
+`DATA_CLEANUP_SUBSCRIBE_ACTIVITY_EMPTY_DAYS` 默认保留空跑轮次 14 天，
+`DATA_CLEANUP_SUBSCRIBE_ACTIVITY_DAYS` 默认保留其他终态轮次 90 天。两项均可设为 `0`，
+分别关闭对应的时间清理。清理保留进行中、等待及仍被可恢复搜索任务引用的轮次，也保留创建、
+修改、状态变更和完成等生命周期事件。SQLite 主库的磁盘空间可在停机后通过
+[`moviepilot database compact --confirm`](cli.md#sqlite-离线压缩)回收。
+
 活动写入前刷新同事务的新主记录，再检查订阅或完成历史是否仍持有原 key；无归属就跳过快照
 和生命周期事实写入。该查询减少迟到写入，但没有墓碑或跨事务锁，检查与保存之间归属仍可能
 变化，遗留无归属活动由后续维护回收，属于最终一致性。

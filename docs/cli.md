@@ -632,6 +632,27 @@ docker compose start <service>
 - 备份、列举和校验可独立通过 CLI 执行
 - 还原会覆盖当前数据库，执行前必须停止 MoviePilot；运行中的 Web API 和插件 SDK 不提供还原入口
 
+## SQLite 离线压缩
+
+定时清理删除过期记录后，SQLite 会在主库内复用释放的页。需要缩小 `user.db` 时，先创建并校验
+数据库备份，停止 MoviePilot 及使用同一文件的其他进程，在主库所在磁盘预留约两倍当前主库大小
+的空闲空间，再执行压缩。
+
+```shell
+moviepilot database compact --confirm
+```
+
+命令独占当前配置目录中的 `user.db`，报告压缩前后的字节数。仍有活跃连接占用数据库时会退出，
+可待相关进程关闭后重试。本地源码部署也可用项目虚拟环境执行 `python -m app.cli database compact --confirm`。
+
+Docker Compose 部署应沿用原服务的环境变量和 `/config` 挂载。
+
+```shell
+docker compose stop <service>
+docker compose run --rm --no-deps --entrypoint moviepilot <service> database compact --confirm
+docker compose start <service>
+```
+
 ## Tool 命令
 
 列出所有 MCP 工具：

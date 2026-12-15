@@ -348,6 +348,8 @@ class ConfigModel(BaseModel):
     DATA_CLEANUP_SITE_USERDATA_DAYS: int = Field(default=180, description='站点用户数据表保留天数，0为不清理')
     DATA_CLEANUP_TRANSFER_HISTORY_DAYS: int = Field(default=365 * 3, description='整理历史表保留天数，0为不清理')
     DATA_CLEANUP_DOWNLOAD_FAILURE_DAYS: int = Field(default=7, description='下载失败冷却记录保留天数，0为不清理')
+    DATA_CLEANUP_SUBSCRIBE_ACTIVITY_EMPTY_DAYS: int = Field(default=14, description='空跑订阅轮次保留天数，0为不清理')
+    DATA_CLEANUP_SUBSCRIBE_ACTIVITY_DAYS: int = Field(default=90, description='其他终态订阅轮次保留天数，0为不清理')
     DATA_CLEANUP_SUBSCRIBE_HISTORY_DAYS: int = Field(default=365 * 3, description='订阅完成历史保留天数，0为不清理')
     DATA_CLEANUP_AGENT_CHAT_DAYS: int = Field(default=180, description='Agent 会话历史保留天数，0为不清理')
     DATA_CLEANUP_AGENT_TASK_RUN_DAYS: int = Field(default=180, description='Agent 定时任务运行历史保留天数，0为不清理')
@@ -1546,6 +1548,13 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
             return f"{self.DB_POSTGRESQL_HOST}:{self.DB_POSTGRESQL_PORT}"
         return self.DB_POSTGRESQL_HOST
 
+    @property
+    def DB_SQLITE_PATH(self) -> Path:
+        """
+        返回运行时和离线维护共用的主 SQLite 数据库文件路径。
+        """
+        return self.CONFIG_PATH / "user.db"
+
     def DB_SQLITE_URL(self, driver: Optional[str] = None) -> str:
         """
         SQLite 连接串。与 DB_POSTGRESQL_URL 对称，避免各调用点各自拼接后悄悄漂移
@@ -1554,7 +1563,7 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
         :param driver: 驱动名，如 aiosqlite；留空为同步驱动
         """
         scheme = "sqlite" if not driver else f"sqlite+{driver}"
-        return f"{scheme}:///{self.CONFIG_PATH}/user.db"
+        return f"{scheme}:///{self.DB_SQLITE_PATH}"
 
     def DB_POSTGRESQL_URL(self, driver: Optional[str] = None) -> str:
         """

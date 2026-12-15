@@ -13,11 +13,15 @@ from app import cli as cli_module
 from app.application.backup import BackupArtifact, BackupVerification
 from app.cli import cli
 from app.sdk import database as database_sdk
+from app.startup.composition import database as database_composition
 
 NAME = "moviepilot_v3.0.0_sqlite_20260819_030000.db"
 
 
 def _artifact(tmp_path: Path) -> BackupArtifact:
+    """
+    创建供 CLI 和 SDK 读取的本地测试制品。
+    """
     path = tmp_path / NAME
     path.write_bytes(b"snapshot")
     return BackupArtifact(NAME, "sqlite", datetime(2026, 8, 19, 3, 0), path, 8)
@@ -58,6 +62,41 @@ def test_cli_restore_requires_explicit_offline_confirmation(tmp_path: Path, monk
     assert rejected.exit_code == 1
     governance.restore_backup.assert_called_once_with(NAME)
     assert restored.exit_code == 0 and "还原完成" in restored.output
+
+
+def test_cli_compact_requires_confirmation_and_stopped_backend(monkeypatch) -> None:
+    """
+    确认参数和受管后端活动检查通过后，CLI 才开始 SQLite 压缩。
+    """
+    compact = Mock(return_value=(32768, 8192))
+    backend_process = Mock(side_effect=(object(), None))
+    monkeypatch.setattr(cli_module, "compact_database", compact)
+    monkeypatch.setattr(cli_module, "_backend_runtime", lambda: {})
+    monkeypatch.setattr(cli_module, "_get_process", backend_process)
+
+    runner = CliRunner()
+    rejected = runner.invoke(cli, ["database", "compact"])
+    busy = runner.invoke(cli, ["database", "compact", "--confirm"])
+    compacted = runner.invoke(cli, ["database", "compact", "--confirm"])
+
+    assert rejected.exit_code == 1 and "必须使用 --confirm" in rejected.output
+    assert busy.exit_code == 1 and "MoviePilot 正在运行" in busy.output
+    assert compacted.exit_code == 0, compacted.output
+    assert "32,768 字节变为 8,192 字节" in compacted.output
+    compact.assert_called_once_with()
+
+
+def test_cli_compact_rejects_postgresql_without_initializing_engine(monkeypatch) -> None:
+    """
+    PostgreSQL 配置下直接拒绝压缩，不连接后端数据库。
+    """
+    get_engine = Mock()
+    monkeypatch.setattr(cli_module, "_backend_runtime", lambda: {})
+    monkeypatch.setattr(database_composition, "get_engine", get_engine)
+    monkeypatch.setattr(database_composition, "get_runtime_setting", {"DB_TYPE": "postgresql"}.__getitem__)
+    result = CliRunner().invoke(cli, ["database", "compact", "--confirm"])
+    assert result.exit_code == 1 and "仅支持 SQLite" in result.output
+    get_engine.assert_not_called()
 
 
 def test_sdk_exposes_backup_without_restore_or_policy_controls(tmp_path: Path, monkeypatch) -> None:
