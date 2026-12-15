@@ -3,6 +3,7 @@
 """
 
 import copy
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -37,9 +38,12 @@ def snapshot_chain(monkeypatch):
     chain = object.__new__(TorrentsChain)
     chain._cache_type = lambda stype=None: "rss"
     chain._cache_file_pair = lambda stype: ("video.dat", "music.dat")
-    chain._ensure_context_compatibility = lambda cache, stype=None: None
-    chain.load_cache = Mock(side_effect=lambda filename: copy.deepcopy(store.get(filename)))
-    chain.save_cache = Mock(side_effect=lambda data, filename, **_kw: store.__setitem__(filename, copy.deepcopy(data)))
+    chain._spider_file = "video.dat"
+    chain.filecache = SimpleNamespace(
+        get=lambda filename: chain._encode_cache(filename, store[filename]) if filename in store else None,
+        set=lambda filename, data: store.__setitem__(filename, chain._decode_cache(filename, data)),
+    )
+    chain.save_cache = Mock(wraps=chain.save_cache)
     return chain, store
 
 

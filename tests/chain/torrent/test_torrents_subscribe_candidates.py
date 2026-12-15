@@ -26,12 +26,15 @@ def _use_cache(monkeypatch, cache: dict) -> None:
     monkeypatch.setattr(TorrentsChain, "_candidate_memo", None)
     monkeypatch.setattr(
         TorrentsChain, "_load_snapshot",
-        lambda self, filename, stype, previous=None: SimpleNamespace(
+        lambda self, filename, previous=None: SimpleNamespace(
             cache=cache if filename == TorrentsChain._rss_file else {}, digest=None),
     )
 
 
 def _subscribe(**kwargs):
+    """
+    提供默认影视订阅，可按用例覆盖目标身份和季号。
+    """
     defaults = {
         "media_source": MediaSource.TMDB,
         "media_id": "100",
@@ -55,6 +58,9 @@ def _ctx(
         begin_season: int = 1,
         end_season: int = None,
 ) -> Context:
+    """
+    构造带可独立设置的标题元数据和已识别媒体信息的候选。
+    """
     return Context(
         meta_info=SimpleNamespace(
             title=title,
@@ -140,6 +146,9 @@ def test_cache_candidates_ignore_default_meta_season_list_when_no_explicit_meta_
     没有显式季信息时忽略元数据默认季列表，避免误判季冲突。
     """
     class _MetaWithDefaultSeasonList:
+        """
+        模拟标题未声明季号但属性给出缺省第一季的旧解析结果。
+        """
         title = "测试剧 E05"
         name = "测试剧"
         type = MediaType.TV
