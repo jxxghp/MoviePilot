@@ -173,8 +173,9 @@ that cannot be split safely return a `rich_message` diagnostic; ordered list chu
 preserve numbering and each media node appears once. Preview `poster/backdrop`
 variables use recognized artwork with recorded images as fallback.
 Recorded media source and ID remain available in the `__mediainfo__` snapshot.
-Save, preview and test share static validation of tags, attributes, and
-determinable structure, with at most 128 paths. Repeated conditions within the
+Save, preview and test validate independent HTML sections separately. If a shared
+structure exceeds 128 static paths, complete tags and attributes are still checked
+and remaining structure is checked on the rendered output. Repeated conditions within the
 same variable scope keep consistent choices. Rendered macro and capture output
 is checked in its actual insertion context.
 Rich HTML previews omit the ordinary system image. A final `message.format: plain`

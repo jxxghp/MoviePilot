@@ -3,6 +3,7 @@
 """
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from html.parser import HTMLParser
@@ -13,7 +14,7 @@ from jinja2 import TemplateError, TemplateSyntaxError, nodes
 from app.application.messaging.template.context import TemplateSnapshot
 from app.application.messaging.template.defaults import DEFAULT_TEMPLATES
 from app.application.messaging.template.sandbox import CompiledTemplateField, compile_field, lex_source, render_field
-from app.domain.html import TelegramRichHtmlError, validate_telegram_rich_html
+from app.domain.html import TelegramRichHtmlError, TelegramRichHtmlIncompleteError, validate_telegram_rich_html
 from app.schemas.message import Message
 from app.schemas.notification import NotificationTemplate, TemplateDiagnostic
 from app.schemas.types import NotificationChannel
@@ -132,6 +133,12 @@ def _html_static_parts(source: str, marker: str) -> list[tuple[str, tuple[str, .
     return parts
 
 
+class _HtmlPathLimit(Exception):
+    """
+    某段模板需要的组合超过静态分析预算，改为逐片段检查并保留最终结构校验。
+    """
+
+
 @dataclass(slots=True)
 class _HtmlBranch:
     """
@@ -156,7 +163,7 @@ class _HtmlBranch:
 
         :param variants: 当前子句生成的草稿
         :param include_unmatched: 没有兜底子句时记录全部条件均未命中的空草稿
-        :raises ValueError: 静态路径组合超过允许数量
+        :raises _HtmlPathLimit: 剩余结构需在渲染后确定
         """
         choices = self.remaining if self.condition is None else self.remaining | {self.condition}
         candidates = [(body, facts | choices) for body, facts in variants]
@@ -170,23 +177,22 @@ class _HtmlBranch:
                 if any(-fact in facts for fact in facts):
                     continue
                 if len(self.alternatives) >= _HTML_BRANCH_VARIANTS_LIMIT:
-                    raise ValueError("HTML 条件分支组合超过静态检查限制")
+                    raise _HtmlPathLimit
                 self.alternatives.append((prefix + body, facts))
 
 
-def _html_validation_variants(source: str, marker: str) -> list[str]:
+def _html_validation_variants(parts_list: list[tuple[str, tuple[str, ...]]]) -> list[str]:
     """
     为可达分支生成静态 HTML 草稿，在相同变量作用域内复用重复条件。
 
-    :param source: 已通过 Jinja 语法校验的 HTML 模板
-    :param marker: 动态输出表达式标记
+    :param parts_list: 同一段内可能共享标签或属性的词法片段
     :return: 有界的静态 HTML 草稿，仍须用真实值验证运行结果
     """
     variants: list[_HtmlVariant] = [("", frozenset())]
     stack: list[_HtmlBranch] = []
     tests: dict[tuple[int, tuple[str, ...]], int] = {}
     scope = 0
-    for tag, parts in _html_static_parts(source, marker):
+    for tag, parts in parts_list:
         if tag == "text":
             variants = [(body + parts[0], facts) for body, facts in variants]
             continue
@@ -211,7 +217,7 @@ def _html_validation_variants(source: str, marker: str) -> list[str]:
     return [body for body, _facts in variants]
 
 
-def _html_validation_source(source: str, marker: str) -> str:
+def _html_validation_source(source: str, marker: str, *, separate: bool = False) -> str:
     """
     为模板表达式生成属性专属占位符，最终渲染仍以真实值完整复验。
 
@@ -219,10 +225,96 @@ def _html_validation_source(source: str, marker: str) -> str:
     """
     parser = _StaticHtmlParser(source, marker)
     parser.feed(source)
+    if separate and parser.rawdata:
+        # HTMLParser.close 会把半个起始标签当成正文，必须先将它与条件属性重新合并。
+        raise TelegramRichHtmlIncompleteError("HTML 标记跨越模板条件")
     parser.close()
     for start, end, replacement in reversed(parser.replacements):
         source = source[:start] + replacement + source[end:]
     return source.replace(marker, "x")
+
+
+def _html_sections(parts: list[tuple[str, tuple[str, ...]]]) -> Iterator[list[tuple[str, tuple[str, ...]]]]:
+    """
+    只在最外层控制组边界尝试切分，内嵌的条件、循环和属性分支保持完整。
+    """
+    start = depth = 0
+    for index, (tag, _) in enumerate(parts):
+        if tag in {"if", "for"}:
+            if not depth and start < index:
+                yield parts[start:index]
+                start = index
+            depth += 1
+        elif tag in {"endif", "endfor"}:
+            depth -= 1
+            if not depth:
+                yield parts[start:index + 1]
+                start = index + 1
+    if start < len(parts):
+        yield parts[start:]
+
+
+def _validate_html_fragments(parts: list[tuple[str, tuple[str, ...]]], marker: str) -> None:
+    """
+    组合预算耗尽时检查各分支连续的正文和表达式，跨控制语句拼成的标签由实际输出复验。
+    """
+    chunks: list[str] = []
+    for tag, values in parts:
+        if tag == "text":
+            chunks.append(values[0])
+        elif chunks:
+            _validate_html_fragment("".join(chunks), marker)
+            chunks.clear()
+    if chunks:
+        _validate_html_fragment("".join(chunks), marker)
+
+
+def _validate_html_fragment(source: str, marker: str) -> None:
+    """
+    独立检查完整静态标记。标签内部的属性或文本可能随其他条件拼接，不能推断其父级。
+    """
+    if source.strip() and "<" in source:
+        validate_telegram_rich_html(_html_validation_source(source, marker), check_structure=False, allow_empty=True)
+
+
+def _validate_html_sections(source: str, marker: str, check_structure: bool) -> None:
+    """
+    独立闭合的顶层片段分别校验，不做笛卡尔积。遇到跨分支结构时保留共同前缀与条件约束。
+
+    :param source: 已通过 Jinja 语法校验的富文本
+    :param marker: 输出表达式占位符
+    :param check_structure: 是否能在渲染前判断片段的父子关系
+    """
+    parts = _html_static_parts(source, marker)
+    start = 0
+    for section in _html_sections(parts):
+        try:
+            variants = _html_validation_variants(section)
+            for variant in variants:
+                if variant.strip():
+                    # 即使模板含宏，也只在确定回到 HTML 根节点后才切断组合。
+                    candidate = _html_validation_source(variant, marker, separate=True)
+                    validate_telegram_rich_html(candidate, allow_empty=True)
+        except (TelegramRichHtmlIncompleteError, _HtmlPathLimit):
+            break
+        except TelegramRichHtmlError:
+            # 已确定的错误不能因后续无关条件耗尽路径预算而丢失。生成片段仍需按插入位置判断。
+            if check_structure:
+                raise
+            break
+        start += len(section)
+    if start == len(parts):
+        return
+    remaining = parts[start:]
+    try:
+        variants = _html_validation_variants(remaining)
+    except _HtmlPathLimit:
+        _validate_html_fragments(remaining, marker)
+        return
+    for variant in variants:
+        if variant.strip():
+            candidate = _html_validation_source(variant, marker)
+            validate_telegram_rich_html(candidate, check_structure=check_structure, allow_empty=True)
 
 
 def _has_generated_markup(tree: nodes.Template) -> bool:
@@ -258,10 +350,7 @@ def _validate_html_source(source: str, tree: nodes.Template) -> None:
     marker = next(chr(point) for point in range(0xF0000, 0xFFFFE) if chr(point) not in used)
     check_structure = not _has_generated_markup(tree)
     try:
-        for variant in _html_validation_variants(source, marker):
-            if variant.strip():
-                candidate = _html_validation_source(variant, marker)
-                validate_telegram_rich_html(candidate, check_structure=check_structure, allow_empty=True)
+        _validate_html_sections(source, marker, check_structure)
     except TelegramRichHtmlError as error:
         # 分支展开和占位符替换后的坐标不属于编辑器中的原文。
         raise TelegramRichHtmlError(str(error)) from error
