@@ -58,7 +58,7 @@ from app.schemas.message import Message
 from app.schemas.notification import NotificationTemplate
 from app.schemas.tmdb import TmdbEpisode
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import MUSIC_ENTITY_ALBUM, MessageType, SystemConfigKey
+from app.schemas.types import MUSIC_ENTITY_ALBUM, MediaType, MessageType, SystemConfigKey
 
 # 专辑名尾部的括号年份标记；重命名模板会独立追加 `({{year}})`，
 # 标签或目录名中自带的尾部年份若不剥离，会生成重复年份的目录名（issue #6355）
@@ -422,6 +422,83 @@ class TemplateContextBuilder:
             return label["title_year"]
         return media.title_year
 
+    @staticmethod
+    def _resolve_season_number(
+        context_season: Any,
+        media_season: Optional[int],
+    ) -> Optional[int]:
+        """
+        从上下文或媒体信息中解析单个整数季号，保留第 0 季特别篇并忽略多季区间文本。
+
+        :param context_season: 元数据已写入的季号值（如 ``"02"``、``"0"``、``2`` 或空字符串）
+        :param media_season: 媒体信息携带的整数季号
+        :return: 可用于索引季详情的整数季号；无法确定单个季号时返回 None
+        """
+        if isinstance(context_season, int) and not isinstance(context_season, bool):
+            return context_season
+        if isinstance(context_season, str):
+            stripped = context_season.strip()
+            if stripped.isdecimal():
+                return int(stripped)
+        if isinstance(media_season, int) and not isinstance(media_season, bool):
+            return media_season
+        return None
+
+    @staticmethod
+    def _format_season_poster_url(poster_path: str) -> str:
+        """
+        将季度海报原始路径或完整地址规范化为 ``w500`` 规格 URL。
+
+        :param poster_path: 非空的季度海报相对路径或完整 URL
+        :return: 可用于通知展示的 ``w500`` 海报 URL
+        """
+        if poster_path.startswith(("http://", "https://")):
+            scaled = poster_path.replace("original", "w500")
+            try:
+                return get_chain_runtime_config_snapshot().normalize_tmdb_image_url(scaled)
+            except RuntimeError:
+                return scaled
+        try:
+            resolved = get_chain_runtime_config_snapshot().tmdb_image_url(
+                poster_path,
+                file_size="w500",
+            )
+        except RuntimeError:
+            return f"https://image.tmdb.org/t/p/w500/{poster_path.removeprefix('/')}"
+        return resolved or f"https://image.tmdb.org/t/p/w500/{poster_path.removeprefix('/')}"
+
+    @classmethod
+    def _resolve_season_poster(
+        cls,
+        mediainfo: MediaInfo,
+        season_number: Optional[int],
+    ) -> str:
+        """
+        解析当前电视剧季度的 ``w500`` 海报地址，缺失或电影场景回退到整体海报。
+
+        优先从 ``mediainfo.season_info`` 匹配目标季号的 ``poster_path``；相对路径按当前实例
+        配置的 TMDB 图片域名拼接 ``w500`` 规格，完整地址统一缩放为 ``w500``。
+
+        :param mediainfo: 当前媒体信息
+        :param season_number: 当前季号；为空或非电视剧时直接回退到整体海报
+        :return: 季度海报完整 URL；不可用时回退到 ``mediainfo.get_poster_image()``
+        """
+        fallback = mediainfo.get_poster_image()
+        if mediainfo.type != MediaType.TV or season_number is None or not mediainfo.season_info:
+            return fallback
+        for item in mediainfo.season_info:
+            if not isinstance(item, dict):
+                continue
+            item_season = item.get("season_number")
+            if not isinstance(item_season, int) or isinstance(item_season, bool):
+                continue
+            if item_season != season_number:
+                continue
+            raw_poster = item.get("poster_path")
+            if isinstance(raw_poster, str) and (poster_path := raw_poster.strip()):
+                return cls._format_season_poster_url(poster_path)
+        return fallback
+
     @classmethod
     def _add_media_info(
             cls,
@@ -535,6 +612,7 @@ class TemplateContextBuilder:
         }
 
         _meta_season = context.get("season")
+        season_number = cls._resolve_season_number(_meta_season, mediainfo.season)
         media_info = {
             # 类型
             "type": (mediainfo.type.value if mediainfo.type else ""),
@@ -544,6 +622,8 @@ class TemplateContextBuilder:
             "vote_average": mediainfo.vote_average,
             # 海报
             "poster": mediainfo.get_poster_image(),
+            # 当前季海报（缺失或电影场景回退到整体海报）
+            "season_poster": cls._resolve_season_poster(mediainfo, season_number),
             # 背景图
             "backdrop": mediainfo.get_backdrop_image(),
             # 季年份根据season值获取

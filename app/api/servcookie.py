@@ -201,7 +201,7 @@ def get_decrypted_cookie_data(
 
 @cookie_router.get("/get/{uuid}", response_model=_SchemaCookieEncryptedPayload)
 async def get_cookie(
-    uuid: Annotated[str, Path(min_length=5, pattern="^[a-zA-Z0-9]+$")],
+    uuid: Annotated[str, Path(min_length=1, max_length=128, pattern="^[a-zA-Z0-9_-]+$")],
 ) -> _SchemaCookieEncryptedPayload:
     """
     GET 下载加密数据
@@ -216,7 +216,7 @@ async def get_cookie(
     response_model=_SchemaCookieEncryptedPayload | _SchemaCookieDecryptedPayload | None,
 )
 async def post_cookie(
-    uuid: Annotated[str, Path(min_length=5, pattern="^[a-zA-Z0-9]+$")],
+    uuid: Annotated[str, Path(min_length=1, max_length=128, pattern="^[a-zA-Z0-9_-]+$")],
     request: Optional[_SchemaCookiePassword] = Body(None),
 ) -> _SchemaCookieEncryptedPayload | _SchemaCookieDecryptedPayload | None:
     """

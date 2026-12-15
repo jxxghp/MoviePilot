@@ -165,3 +165,74 @@ def test_cookiecloud_openapi_declares_native_success_models(cookiecloud_app):
     assert root_content["text/plain"]["schema"] == {"type": "string"}
     assert update_schema["$ref"].endswith("/CookieActionResponse")
     assert download_schema["$ref"].endswith("/CookieEncryptedPayload")
+
+
+@pytest.mark.parametrize("custom_uuid", ["a", "abc", "my-custom_key-01"])
+async def test_custom_user_key_roundtrip_and_local_download(
+    cookiecloud_app, monkeypatch, custom_uuid
+):
+    """
+    内置 CookieCloud 服务应支持短字符串及含下划线/连字符的自定义用户 KEY 上传、读取与本地同步解密。
+    """
+    from app.adapters.external.cookiecloud import CookieCloudHelper
+    from app.foundation.crypto import CryptoJsUtils, HashUtils
+
+    password = "test-password"
+    aes_key = HashUtils.md5(f"{custom_uuid}-{password}")[:16].encode("utf-8")
+    plaintext = json.dumps(
+        {
+            "cookie_data": {
+                "example.com": [
+                    {"domain": ".example.com", "name": "sid", "value": "token-123"}
+                ]
+            }
+        }
+    ).encode("utf-8")
+    encrypted = CryptoJsUtils.encrypt(plaintext, aes_key).decode("utf-8")
+
+    async with make_client(cookiecloud_app) as client:
+        upload = await client.post(
+            "/cookiecloud/update",
+            json={"uuid": custom_uuid, "encrypted": encrypted},
+        )
+        assert upload.status_code == 200
+        assert upload.json() == {"action": "done"}
+
+        get_resp = await client.get(f"/cookiecloud/get/{custom_uuid}")
+        assert get_resp.status_code == 200
+        assert get_resp.json() == {"encrypted": encrypted}
+
+        post_resp = await client.post(
+            f"/cookiecloud/get/{custom_uuid}",
+            json={"password": password},
+        )
+        assert post_resp.status_code == 200
+        assert post_resp.json()["cookie_data"]["example.com"][0]["value"] == "token-123"
+
+    monkeypatch.setattr(settings, "COOKIECLOUD_KEY", custom_uuid)
+    monkeypatch.setattr(settings, "COOKIECLOUD_PASSWORD", password)
+    cookies, message = CookieCloudHelper().download()
+    assert message == ""
+    assert cookies == {"example.com": "sid=token-123"}
+
+
+@pytest.mark.parametrize(
+    "invalid_uuid",
+    ["", " ", "../secret", "a/b", "a\\b", "a.b", "key with space", "a" * 129],
+)
+async def test_rejects_unsafe_or_oversized_cookiecloud_keys(cookiecloud_app, invalid_uuid):
+    """
+    空值、超长或包含路径分隔符/点号/空白的非法用户 KEY 必须被拒绝。
+    """
+    async with make_client(cookiecloud_app) as client:
+        update_resp = await client.post(
+            "/cookiecloud/update",
+            json={"uuid": invalid_uuid, "encrypted": "payload"},
+        )
+        assert update_resp.status_code == 422
+
+        if invalid_uuid and "/" not in invalid_uuid and "\\" not in invalid_uuid:
+            get_resp = await client.get(f"/cookiecloud/get/{invalid_uuid}")
+            post_resp = await client.post(f"/cookiecloud/get/{invalid_uuid}")
+            assert get_resp.status_code == 422
+            assert post_resp.status_code == 422
