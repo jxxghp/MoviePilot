@@ -2,6 +2,16 @@
 
 本文面向通过 MCP 调用 MoviePilot 的外部 Agent 和工具开发者。接入后，客户端通过工具目录发现能力，按 JSON Schema 构造参数，并根据业务结果判断操作是否完成。
 
+### 网页账号的 REST 操作权限
+
+后端按账号当前权限检查站点、下载、整理、文件和工作流操作。未配置子开关的旧账号继承大类权限。
+关闭子开关后，后续请求立即受限。身份无效返回 HTTP 401，账号缺少所需权限返回 HTTP 403。
+
+- 普通和流式资源搜索需要 `search.resource`。提交下载需要资源搜索或订阅权限，控制下载任务需要 `manage.downloading`。
+- 整理历史、整理队列和从历史重整需要 `manage.history`。从文件发起整理需要 `manage.filemanager`。工作流管理需要 `manage.workflow`。
+- 读取配置和编辑站点需要 `manage.site`。搜索、订阅和工作流中的站点选择器对无站点管理权限的账号只返回编号、名称和启用状态。
+- 只有超级管理员能读取站点 Cookie、API Key、Token 和 RSS 地址。受托管理员编辑站点时，留空这些字段会保留原值。变更已有站点的协议、主机或端口需由超级管理员操作。
+
 ### 共享订阅图片域名
 
 `subscription.popular`（`GET /api/v1/subscribe/popular`）和 `subscription.shares`

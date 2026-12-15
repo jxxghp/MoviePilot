@@ -9,9 +9,9 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal, Optional, cast
+from typing import Annotated, Any, Literal, Optional, cast
 
-from pydantic import TypeAdapter
+from pydantic import BeforeValidator, TypeAdapter
 from pydantic_core import PydanticUndefined
 from typing_extensions import TypedDict
 
@@ -35,7 +35,7 @@ from app.schemas.system import (
     TransferDirectoryConf,
 )
 from app.schemas.transfer import EpisodeFormatRule
-from app.schemas.types import SystemConfigKey
+from app.schemas.types import ScrapingPolicy, SystemConfigKey
 
 SettingOperation = Literal[
     "replace",
@@ -113,7 +113,10 @@ class SubscribeDefaultParams(TypedDict, total=False):
     min_seeders_time: int
 
 
-ScrapingPolicyValue = bool | Literal["skip", "missingOnly", "always", "upgrade"]
+ScrapingPolicyValue = Annotated[
+    bool | Literal["skip", "missingOnly", "overwrite", "upgrade"],
+    BeforeValidator(ScrapingPolicy.normalize),
+]
 
 
 @dataclass(frozen=True, slots=True)

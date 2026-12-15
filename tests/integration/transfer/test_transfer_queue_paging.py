@@ -6,14 +6,14 @@ import asyncio
 import inspect
 import queue
 import threading
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
-from app.adapters.web.security.access import verify_token
-from app.api.deps import get_current_active_manage_user
 from app.api.endpoints import transfer as transfer_endpoint
 from app.application.transfer.jobs import JobManager
 from app.application.transfer.workflow import (
@@ -157,7 +157,10 @@ def test_queue_page_endpoint_exposes_bounded_projection_with_existing_transfer_a
     )
 
     dependency = inspect.signature(transfer_endpoint.query_queue_page).parameters["_"].default.dependency
-    assert dependency is verify_token
+    user = SimpleNamespace(is_superuser=False, permissions={"manage": True, "features": {"manage.history": False}})
+    with pytest.raises(HTTPException) as denied:
+        asyncio.run(dependency(current_user=user))
+    assert denied.value.status_code == 403
     assert calls == [(2, 3)]
     assert result.model_dump() == {
         "items": [],
@@ -230,7 +233,10 @@ def test_clear_queue_endpoint_requires_manage_user_and_returns_summary(monkeypat
     result = transfer_endpoint.clear_queue(_=object())
 
     dependency = inspect.signature(transfer_endpoint.clear_queue).parameters["_"].default.dependency
-    assert dependency is get_current_active_manage_user
+    user = SimpleNamespace(is_superuser=False, permissions={"manage": True, "features": {"manage.history": False}})
+    with pytest.raises(HTTPException) as denied:
+        dependency(current_user=user)
+    assert denied.value.status_code == 403
     assert result.success is True
     assert "42" in (result.message or "")
     assert "1" in (result.message or "")

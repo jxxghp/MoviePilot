@@ -921,6 +921,16 @@ class ScrapingPolicy(NameValueEnum):
     # 质量升级
     UPGRADE = "质量升级"
 
+    @staticmethod
+    def normalize(value: object) -> object:
+        """
+        把旧设置合同的覆盖别名转为当前策略名，保留布尔配置供调用方按历史语义处理。
+
+        :param value: 持久化或待写入的策略值
+        :return: 与运行时枚举和客户端一致的策略值
+        """
+        return "overwrite" if value == "always" else value
+
 
 # 刮削目标类型
 class ScrapingTarget(NameValueEnum):

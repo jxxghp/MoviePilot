@@ -2,13 +2,14 @@
 用户身份、授权与认证服务依赖。
 """
 
+from collections.abc import Callable
 from typing import Any, cast
 
 from fastapi import Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.adapters.web.security.access import verify_token
+from app.adapters.web.security.access import verify_resource_token, verify_token
 from app.api.context import get_async_session, get_host_runtime, get_sync_session
 from app.application.security.auth import (
     AuthConfigRepository,
@@ -23,7 +24,7 @@ from app.application.security.user import (
     UserService,
 )
 from app.application.security.userconfig import get_configured_user_configuration
-from app.domain.authorization import has_web_permission
+from app.domain.authorization import CHANNEL_OPERATION_SCOPES, authorize_web_operation, has_web_permission
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.startup.composition.context import HostRuntime
 
@@ -159,12 +160,98 @@ async def get_current_active_user_async(
     return current_user
 
 
+def is_web_operation_allowed(current_user: Any, operation_id: str) -> bool:
+    """
+    按实时网页权限判断操作，渠道成员沿用独立的能力范围。
+
+    :param current_user: 经过激活校验的用户或经渠道授权复核的主体
+    :param operation_id: 由服务端指定的业务操作
+    :return: 当前主体是否具备操作权限
+    """
+    if current_user.is_superuser:
+        return True
+    permissions = getattr(current_user, "permissions", None)
+    if getattr(current_user, "authorization_id", None):
+        scope = CHANNEL_OPERATION_SCOPES.get(operation_id)
+        return scope is not None and permissions is not None and permissions.get(scope) is True
+    return authorize_web_operation(False, permissions, operation_id)[0]
+
+
+def ensure_web_operation(current_user: Any, operation_id: str) -> Any:
+    """
+    校验本次请求的操作权限，返回原主体供后续归属检查使用。
+
+    :param current_user: 当前激活用户或已复核的渠道主体
+    :param operation_id: 服务端指定的业务操作
+    :return: 通过授权的主体
+    :raises HTTPException: 当前用户缺少该操作权限时返回 403
+    """
+    if not is_web_operation_allowed(current_user, operation_id):
+        raise HTTPException(status_code=403, detail="用户权限不足")
+    return current_user
+
+
+def require_web_operation(operation_id: str) -> Callable[..., Any]:
+    """
+    为同步路由绑定固定的操作权限，调用方不能通过请求参数改写操作名。
+    """
+    def check(current_user: Any = Depends(get_current_active_user)) -> Any:
+        """
+        使用本次请求读取的激活用户校验权限。
+        """
+        return ensure_web_operation(current_user, operation_id)
+
+    return check
+
+
+def require_web_operation_async(operation_id: str) -> Callable[..., Any]:
+    """
+    为异步路由绑定操作权限，复用请求的异步账号查询。
+    """
+    async def check(current_user: Any = Depends(get_current_active_user_async)) -> Any:
+        """
+        使用异步读取的激活用户校验权限。
+        """
+        return ensure_web_operation(current_user, operation_id)
+
+    return check
+
+
+def require_operation_token(operation_id: str, *, resource: bool = False) -> Callable[..., _SchemaTokenPayload]:
+    """
+    校验搜索权限并保留令牌中的搜索归属，流式请求只接受资源 Cookie。
+
+    :param operation_id: 搜索或结果读取操作
+    :param resource: 是否使用资源令牌而非普通访问令牌
+    :return: 使用独立短会话读取实时权限的依赖，避免搜索流长期占用数据库连接
+    """
+    verify = verify_resource_token if resource else verify_token
+
+    def check(
+        token: _SchemaTokenPayload = Depends(verify),
+        auth: AuthService = Depends(get_auth_service),
+    ) -> _SchemaTokenPayload:
+        """
+        渠道令牌已按请求路径和操作复核，普通账号按最新权限复核。
+        """
+        if token.agent_authorization_id:
+            if token.agent_operation != operation_id:
+                raise HTTPException(status_code=403, detail="用户权限不足")
+            return token
+        user = auth.get_user_by_id(token.sub) if token.sub is not None else None
+        if not user or not user.is_active:
+            raise HTTPException(status_code=401, detail="用户不存在或已禁用", headers={"WWW-Authenticate": "Bearer"})
+        ensure_web_operation(user, operation_id)
+        return token
+
+    return check
+
+
 def _ensure_manage_user(current_user: Any) -> Any:
     """
     校验用户具备全局管理权限。
     """
-    permissions = current_user.permissions or {}
-    if not current_user.is_superuser and not bool(permissions.get("manage")):
+    if not current_user.is_superuser and not has_web_permission(False, current_user.permissions, "manage"):
         raise HTTPException(status_code=403, detail="用户权限不足")
     return current_user
 

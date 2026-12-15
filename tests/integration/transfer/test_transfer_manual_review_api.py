@@ -11,7 +11,6 @@ import pytest
 from fastapi import HTTPException
 from pydantic import ValidationError
 
-from app.api.dependencies.auth import get_current_active_manage_user
 from app.api.endpoints import transfer as transfer_endpoint
 from app.application.transfer.execution import (
     TransferExecutionConflictError,
@@ -81,17 +80,23 @@ def _install_command(monkeypatch) -> object:
         transfer_endpoint.list_transfer_manual_reviews,
         transfer_endpoint.get_transfer_manual_review,
         transfer_endpoint.resolve_transfer_manual_review,
+        transfer_endpoint.discard_transfer_manual_review,
     ],
 )
 def test_manual_review_endpoints_require_manage_permission(endpoint) -> None:
     """
-    人工复核发现、详情与判定必须复用全局 manage 权限依赖。
+    人工复核发现、详情与判定都需要整理历史权限。
     """
     dependency = inspect.signature(
         endpoint
     ).parameters["current_user"].default.dependency
 
-    assert dependency is get_current_active_manage_user
+    user = SimpleNamespace(is_superuser=False, permissions={"manage": True})
+    assert dependency(current_user=user) is user
+    user.permissions["features"] = {"manage.history": False}
+    with pytest.raises(HTTPException) as denied:
+        dependency(current_user=user)
+    assert denied.value.status_code == 403
 
 
 @pytest.mark.parametrize(

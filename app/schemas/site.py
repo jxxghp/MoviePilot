@@ -44,6 +44,18 @@ class Site(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
+class SiteOption(BaseModel):
+    """
+    搜索、订阅和工作流选择站点时需要的最小信息。
+    """
+
+    id: Optional[int] = Field(description="站点标识")
+    name: Optional[str] = Field(description="站点名称")
+    is_active: Optional[bool] = Field(description="站点是否启用")
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class SitePriorityUpdate(BaseModel):
     """
     站点批量优先级更新项。
