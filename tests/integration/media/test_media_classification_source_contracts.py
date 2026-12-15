@@ -60,6 +60,7 @@ def _tmdb_fixtures() -> tuple[ClassificationFacts, ...]:
                     "content_rating": "TV-14",
                     "production_companies": [{"name": "Studio A"}],
                     "networks": [{"name": "Network A"}],
+                    "keywords": {"results": [{"id": 210024, "name": "anime"}]},
                 }
             ),
             MediaInfo(
@@ -87,6 +88,7 @@ def _douban_fixtures() -> tuple[ClassificationFacts, ...]:
                     "subtype": "movie",
                     "year": "2023",
                     "genres": ["剧情", "动画"],
+                    "tags": [{"name": "治愈"}],
                     "countries": ["中国大陆"],
                     "durations": ["108分钟"],
                 }
@@ -148,6 +150,7 @@ def _anilist_fixtures() -> tuple[ClassificationFacts, ...]:
                     "isAdult": False,
                     "duration": 25,
                     "studios": {"nodes": [{"name": "Studio C"}]},
+                    "tags": [{"name": "Time Travel"}],
                 }
             ),
             MediaInfo(

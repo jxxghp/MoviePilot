@@ -1411,7 +1411,8 @@ class TmdbApi:
                                                                "alternative_titles,"
                                                                "translations,"
                                                                "release_dates,"
-                                                               "external_ids",
+                                                               "external_ids,"
+                                                               "keywords",
                            raise_on_connection_error: bool = False) -> Optional[_MediaRecord]:
         """
         查询电影或电视剧详情，保留连接失败与空结果的区别。
@@ -1447,7 +1448,8 @@ class TmdbApi:
                                                             "translations,"
                                                             "content_ratings,"
                                                             "external_ids,"
-                                                            "episode_groups",
+                                                            "episode_groups,"
+                                                            "keywords",
                         raise_on_connection_error: bool = False) -> Optional[_MediaRecord]:
         """
         查询电影或电视剧详情，保留连接失败与空结果的区别。
@@ -1964,7 +1966,8 @@ class TmdbApi:
                                                                            "alternative_titles,"
                                                                            "translations,"
                                                                            "release_dates,"
-                                                                           "external_ids",
+                                                                           "external_ids,"
+                                                                           "keywords",
                                        raise_on_connection_error: bool = False) -> Optional[_MediaRecord]:
         """
         查询电影或电视剧详情，保留连接失败与空结果的区别。
@@ -2000,7 +2003,8 @@ class TmdbApi:
                                                                         "translations,"
                                                                         "content_ratings,"
                                                                         "external_ids,"
-                                                                        "episode_groups",
+                                                                        "episode_groups,"
+                                                                        "keywords",
                                     raise_on_connection_error: bool = False) -> Optional[_MediaRecord]:
         """
         查询电影或电视剧详情，保留连接失败与空结果的区别。

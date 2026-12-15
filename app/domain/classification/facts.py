@@ -69,6 +69,7 @@ def build_classification_facts(
         content_rating=None if is_music else _optional_text(getattr(media, "content_rating", None)),
         companies=None if is_music else _named_values(getattr(media, "production_companies", None)),
         networks=None if is_music else _named_values(getattr(media, "networks", None)),
+        keywords=None if is_music else _named_values(getattr(media, "keywords", None)),
     )
     return ClassificationFacts(
         identity=ClassificationIdentityFacts(

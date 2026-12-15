@@ -159,3 +159,31 @@ def test_catalog_source_candidates_preserve_original_values_and_are_isolated() -
     genres.source_options["anilist"].clear()
     fresh = {item.id: item for item in build_classification_field_catalog()}
     assert fresh["media.genre_names"].source_options["anilist"]
+
+
+def test_catalog_exposes_title_and_keywords_fields_for_keyword_classification() -> None:
+    """
+    标准字段目录应暴露媒体标题与影视关键词字段，支持标题子串及来源关键词规则（issue #7600）。
+    """
+    fields = {item.id: item for item in build_classification_field_catalog()}
+
+    title_field = fields["media.title"]
+    assert title_field.label == "媒体标题"
+    assert title_field.value_type == "string"
+    assert {"contains", "starts_with", "ends_with", "equals", "in"} <= set(title_field.operators)
+    assert set(title_field.media_types) == {"电影", "电视剧", "音乐"}
+    assert all(level == "native" for level in title_field.source_support.values())
+
+    keywords_field = fields["media.keywords"]
+    assert keywords_field.label == "关键词"
+    assert keywords_field.group == "影视"
+    assert keywords_field.value_type == "string_list"
+    assert {"contains_any", "contains_all", "contains_none", "exists", "not_exists"} <= set(
+        keywords_field.operators
+    )
+    assert set(keywords_field.media_types) == {"电影", "电视剧"}
+    assert keywords_field.source_support["themoviedb"] == "partial"
+    assert keywords_field.source_support["douban"] == "partial"
+    assert keywords_field.source_support["bangumi"] == "partial"
+    assert keywords_field.source_support["anilist"] == "partial"
+    assert keywords_field.source_support["musicbrainz"] == "unavailable"

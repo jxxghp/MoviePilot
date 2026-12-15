@@ -88,6 +88,26 @@ def _release_dates(info: Mapping[str, Any]) -> list[dict[str, Any]]:
     return values
 
 
+def _project_keywords(builder: ProjectionBuilder, info: Mapping[str, Any]) -> None:
+    """
+    提取 TMDB 电影（``keywords.keywords``）或电视剧（``keywords.results``）中的去重关键词并写入投影。
+    """
+    raw = info.get("keywords")
+    if isinstance(raw, Mapping):
+        items = raw.get("keywords") or raw.get("results") or []
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        items = raw
+    else:
+        return
+    result: list[str] = []
+    for item in items:
+        candidate = item.get("name") if isinstance(item, Mapping) else item
+        if isinstance(candidate, str) and (text := candidate.strip()) and text not in result:
+            result.append(text)
+    if result:
+        builder.set_missing("keywords", result)
+
+
 def _project_seasons(
     builder: ProjectionBuilder,
     seasons: object,
@@ -185,6 +205,7 @@ def project(
     directors, actors = _credits(info)
     builder.set("directors", directors)
     builder.set("actors", actors)
+    _project_keywords(builder, info)
     builder.set("names", info.get("names") or [])
-    builder.fill_missing(info)
+    builder.fill_missing(info, skip=frozenset({"keywords"}))
     return builder.build()
