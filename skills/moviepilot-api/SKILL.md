@@ -215,6 +215,9 @@ Use `attr` to read public fields. Each field gets independent display data. List
 only affect that field, leaving the original record and preview directory intact.
 Use `{% do rows.append(item) %}` to suppress the return value. Inside a loop, `continue` skips
 one item and `break` ends the innermost loop. Skipped iterations still use the field budget.
+The V3 migration validates `title` and `text` independently and skips all other fields.
+Export any original text you need before upgrading. The migration does not archive skipped fields.
+Preview corrected fields against a real record before saving. Already migrated databases do not rerun the conversion.
 Live notifications, previews and tests accept custom top-level display names.
 Supply only values intended for recipients. Nested dictionaries omit private keys
 but do not filter credential names. Pass business objects directly so their type
