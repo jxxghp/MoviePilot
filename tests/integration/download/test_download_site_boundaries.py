@@ -316,7 +316,8 @@ async def test_f049_f050_cache_reidentification_merges_and_reports_write_error(f
         assert results[0][0] is False
     else:
         assert all(result[0] for result in results)
-        assert [c.media_info.media_id for c in pickle.loads(files['__torrents_cache__'])['site.invalid']] == ['1', '2']
+        cached = await chain.async_get_torrents()
+        assert [context.media_info.media_id for context in cached['site.invalid']] == ['1', '2']
 
 
 def test_f067_favicon_cross_origin_drops_cookie(monkeypatch):

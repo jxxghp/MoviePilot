@@ -132,28 +132,54 @@ class ChainBase(RecognitionMixin, MessageProcessingMixin, NotificationMixin, met
         self._runtime_config_provider = None
         self._runtime_config = configuration
 
+    def _decode_cache(self, _filename: str, content: bytes) -> Any:
+        """
+        解码链使用的缓存，默认保持通用的 pickle 格式。
+
+        :param _filename: 缓存键，允许业务链识别自己的格式
+        :param content: 缓存后端返回的字节
+        :return: 已解码的缓存值
+        """
+        return pickle.loads(content)
+
+    def _encode_cache(self, _filename: str, cache: Any) -> bytes:
+        """
+        编码链使用的缓存，默认保持通用的 pickle 格式。
+
+        :param _filename: 缓存键，允许业务链识别自己的格式
+        :param cache: 待保存的业务数据
+        :return: 写入缓存后端的字节
+        """
+        return pickle.dumps(cache)
+
     def load_cache(self, filename: str) -> Any:
         """
-        加载缓存
+        从同步缓存后端读取并解码业务数据。
+
+        :param filename: 缓存键
+        :return: 缓存值；未找到或解码失败时返回 None
         """
         content = self.filecache.get(filename)
         if not content:
             return None
         try:
-            return pickle.loads(content)
+            return self._decode_cache(filename, content)
         except Exception as err:
             logger.error(f"加载缓存 {filename} 出错：{str(err)}")
             return None
 
     async def async_load_cache(self, filename: str) -> Any:
         """
-        异步加载缓存
+        从异步缓存后端读取并解码业务数据。
+
+        :param filename: 缓存键
+        :return: 缓存值；未找到或解码失败时返回 None
         """
         content = await self.async_filecache.get(filename)
         if not content:
             return None
         try:
-            return pickle.loads(content)
+            return self._decode_cache(filename, content)
         except Exception as err:
             logger.error(f"异步加载缓存 {filename} 出错：{str(err)}")
             return None
@@ -167,7 +193,7 @@ class ChainBase(RecognitionMixin, MessageProcessingMixin, NotificationMixin, met
         :param strict: 为True时向需要确认落盘的用例传播失败
         """
         try:
-            await self.async_filecache.set(filename, pickle.dumps(cache))
+            await self.async_filecache.set(filename, self._encode_cache(filename, cache))
         except Exception as err:
             logger.error(f"异步保存缓存 {filename} 出错：{str(err)}")
             if strict:
@@ -183,7 +209,7 @@ class ChainBase(RecognitionMixin, MessageProcessingMixin, NotificationMixin, met
         :param strict: 为 True 时向需要确认保存的用例传播失败
         """
         try:
-            self.filecache.set(filename, pickle.dumps(cache))
+            self.filecache.set(filename, self._encode_cache(filename, cache))
         except Exception as err:
             logger.error(f"保存缓存 {filename} 出错：{str(err)}")
             if strict:
