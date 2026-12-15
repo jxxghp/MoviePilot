@@ -30,6 +30,7 @@ with stub_modules(
     from app.domain.metainfo import MetaInfo
     from app.runtime.events import Event
     from app.schemas.file import FileItem
+    from app.schemas.mediaserver import RefreshMediaItem
     from app.schemas.types import (
         EventType,
         MediaSource,
@@ -400,6 +401,58 @@ def test_scrape_nfo_overwrite_exists_scrape(nfo_context) -> None:
     )
     nfo_context.media_chain.metadata_nfo.assert_called_once()
     nfo_context.media_chain._save_file.assert_called_once()
+
+
+def test_scrape_nfo_success_records_refresh(nfo_context, monkeypatch) -> None:
+    """
+    成功保存 NFO 后，在批次结束时提交对应媒体条目的刷新请求。
+    """
+    chain = nfo_context.media_chain
+    chain.scraping_policies.option.return_value = ScrapingOption(
+        "movie", "nfo", ScrapingPolicy.MISSINGONLY
+    )
+    chain.storagechain.get_file_item.return_value = None
+    nfo_context.mediainfo = MediaInfo(title="Avatar", year="2009")
+    submit = MagicMock()
+    monkeypatch.setattr(chain, "_submit_mediaserver_refresh", submit)
+
+    with chain._nfo_refresh_batch():
+        chain._scrape_nfo_generic(
+            nfo_context.fileitem, nfo_context.meta, nfo_context.mediainfo, ScrapingTarget.MOVIE
+        )
+
+    submit.assert_called_once()
+    assert submit.call_args.args[0] == [
+        RefreshMediaItem(
+            title="Avatar",
+            year="2009",
+            type=MediaType.MOVIE,
+            target_path=Path("/movies/Avatar (2009)"),
+        )
+    ]
+
+
+def test_scrape_nfo_save_failure_skips_refresh(nfo_context, monkeypatch) -> None:
+    """
+    NFO 保存失败时不提交媒体服务器刷新请求。
+    """
+    chain = nfo_context.media_chain
+    chain.scraping_policies.option.return_value = ScrapingOption(
+        "movie", "nfo", ScrapingPolicy.MISSINGONLY
+    )
+    chain.storagechain.get_file_item.return_value = None
+    chain._save_file.side_effect = OSError("write failed")
+    nfo_context.mediainfo = MediaInfo(title="Avatar", year="2009")
+    submit = MagicMock()
+    monkeypatch.setattr(chain, "_submit_mediaserver_refresh", submit)
+
+    with chain._nfo_refresh_batch():
+        with pytest.raises(OSError):
+            chain._scrape_nfo_generic(
+                nfo_context.fileitem, nfo_context.meta, nfo_context.mediainfo, ScrapingTarget.MOVIE
+            )
+
+    submit.assert_not_called()
 
 
 def test_scrape_images_mapping(image_context) -> None:

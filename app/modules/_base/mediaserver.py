@@ -21,6 +21,7 @@ from app.schemas.mediaserver import MediaServerBrowsePage as _SchemaMediaServerB
 from app.schemas.mediaserver import MediaServerField, MediaServerQueryOptions
 from app.schemas.mediaserver import MediaServerFilterOptions as _SchemaMediaServerFilterOptions
 from app.schemas.mediaserver import MediaServerItemDetail as _SchemaMediaServerItemDetail
+from app.schemas.mediaserver import RefreshMediaItem as _SchemaRefreshMediaItem
 from app.schemas.types import ChainEventType, MediaType
 
 if TYPE_CHECKING:
@@ -671,6 +672,23 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
                 **_optional_remote_user_id_kwargs(setter, remote_user_id),
             ),
         )
+
+    def mediaserver_refresh_items(self, items: list[_SchemaRefreshMediaItem]) -> None:
+        """
+        通知已配置的媒体服务器按媒体条目刷新元数据。
+
+        :param items: 需要刷新的媒体身份与目标路径列表
+        """
+        if not items:
+            return
+        for name, server in self.get_instances().items():
+            refresher = getattr(server, "refresh_library_by_items", None)
+            if not callable(refresher):
+                continue
+            try:
+                refresher(items)
+            except Exception as err:
+                logger.warning(f"{self.get_name()}服务器 {name} 刷新条目失败：{err}")
 
     def mediaserver_report_progress(
         self,
