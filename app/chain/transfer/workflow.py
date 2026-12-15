@@ -1199,6 +1199,8 @@ class TransferWorkflowOwner(_TransferOwnerBase):
                     scrape=scrape,
                     library_type_folder=library_type_folder,
                     library_category_folder=library_category_folder,
+                    # 自动整理没有独立的操作用户入口，下载历史中的用户即发起下载的用户。
+                    username=download_history.username if download_history else None,
                     downloader=_downloader,
                     download_hash=_download_hash,
                     download_history=download_history,

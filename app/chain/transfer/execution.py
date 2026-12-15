@@ -543,6 +543,11 @@ class TransferExecutionOwner(_TransferOwnerBase):
         未规划任务缺少文件名元数据时走可结算的规划拒绝，不猜测季集或执行文件操作。
         """
         try:
+            # 用户归属独立于识别路径：下载器轮询可能已预载媒体信息，
+            # 入库通知仍需回到发起下载的用户。
+            download_history = task.download_history
+            if download_history and not task.username:
+                task.username = download_history.username
             if task.plan_checkpoint is not None:
                 return cast(
                     Optional[Tuple[bool, str]],
@@ -564,9 +569,7 @@ class TransferExecutionOwner(_TransferOwnerBase):
             mediainfo_changed = False
             need_obtain_images = False
             if not mediainfo:
-                download_history = task.download_history
                 if download_history:
-                    task.username = download_history.username
                     history_year_conflict = self._is_movie_year_conflict(
                         task.meta, download_history
                     )
