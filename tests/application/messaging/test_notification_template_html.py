@@ -240,6 +240,15 @@ def test_save_preserves_mutually_exclusive_attribute_branches(mode: str) -> None
     assert _render_html(source, {"mode": mode}) == f'<a href="https://{expected}.example/">详情</a>'
 
 
+def test_conditional_attributes_are_validated_together_with_the_opening_tag() -> None:
+    """
+    分段不能把未完成的起始标签当作普通文字，也不能漏掉未选分支的不支持属性。
+    """
+    source = '<a {% if enabled %}href="https://a.example/"{% else %}href="javascript:bad"{% endif %}>详情</a>'
+    with pytest.raises(TemplateRenderError, match="href"):
+        validate_templates({"downloadAdded": {"rich_message": source}})
+
+
 @pytest.mark.parametrize("separator", ["\r", "\u2028", "\n"])
 def test_static_attribute_offsets_follow_html_parser_newlines(separator: str) -> None:
     """
@@ -264,17 +273,41 @@ def test_static_branches_follow_jinja_lexical_boundaries(source: str, context: d
     assert _render_html(source, context)
 
 
-def test_static_branch_variants_have_a_bounded_combination_budget() -> None:
+@pytest.mark.parametrize("count", [7, 8, 20])
+def test_independent_html_branches_render_without_cartesian_limit(count: int) -> None:
     """
-    多个独立条件的组合路径在静态扫描前有上限，保留字段错误而不放大校验。
+    重复条件保持一致，跨越原组合上限的独立条件仍可正常保存并按实际数据选择分支。
     """
     source = '{% if value %}<b>是</b>{% else %}<i>否</i>{% endif %}' * 8
     assert validate_templates({"downloadAdded": {"rich_message": source}})
     independent = "".join(
-        "{% if value" + str(index) + " %}<b>是</b>{% else %}<i>否</i>{% endif %}" for index in range(8)
+        "{% if value" + str(index) + " %}<b>是</b>{% else %}<i>否</i>{% endif %}" for index in range(count)
     )
-    with pytest.raises(ValueError, match="rich_message"):
-        validate_templates({"downloadAdded": {"rich_message": independent}})
+    assert validate_templates({"downloadAdded": {"rich_message": independent}})
+    assert _render_html(independent, {"value0": True}) == "<b>是</b>" + "<i>否</i>" * (count - 1)
+    invalid = "<details>缺少标题</details>"
+    for template in (independent + invalid, invalid + independent):
+        with pytest.raises(TemplateRenderError, match="summary"):
+            validate_templates({"downloadAdded": {"rich_message": template}})
+
+
+@pytest.mark.parametrize("invalid", ["<script>坏</script>", '<a href="javascript:bad">坏</a>', '<b onclick="x">坏</b>'])
+def test_overflow_keeps_lexical_checks_and_final_validation(invalid: str) -> None:
+    """
+    列表中的条件超过组合预算后，末尾未选中的非法标记仍在保存时被拒绝，实际结构和动态地址仍须复验。
+    """
+    items = "".join("{% if v" + str(index) + " %}<li>项目</li>{% endif %}" for index in range(20))
+    with pytest.raises(TemplateRenderError, match="rich_message"):
+        validate_templates({"downloadAdded": {"rich_message": "<ul>" + items + "{% if bad %}" + invalid + "{% endif %}</ul>"}})
+    source = '<ul>' + items + '{% if bad %}<b>结构错误</b>{% endif %}<li><a href="{{ url }}">链接</a></li></ul>'
+    assert validate_templates({"downloadAdded": {"rich_message": source}})
+    assert _render_html(source, {"v19": True, "url": "https://example.org"}) == (
+        '<ul><li>项目</li><li><a href="https://example.org">链接</a></li></ul>'
+    )
+    with pytest.raises(TemplateRenderError, match="列表"):
+        _render_html(source, {"bad": True, "url": "https://example.org"})
+    with pytest.raises(TemplateRenderError, match="href"):
+        _render_html(source, {"url": "javascript:bad"})
 
 
 @pytest.mark.parametrize("tag", ["tr", "caption"])

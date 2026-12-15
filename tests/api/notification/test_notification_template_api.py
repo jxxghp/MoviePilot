@@ -594,6 +594,25 @@ def test_local_template_state_is_shared_by_save_preview_and_test(client, preview
     assert preview["variable_values"]["tags"] == ["甲"]
 
 
+def test_twenty_independent_html_conditions_save_preview_and_send(client, preview_service, saved_settings):
+    """
+    实际保存、预览、试发同一份二十个开关的草稿，试发消息只包含启用的项目。
+    """
+    state, _, _publish = saved_settings
+    revision = build_setting_revision(state["value"])
+    source = "".join(f"{{% if v{i} %}}<p>行{i}</p>{{% endif %}}" for i in range(20))
+    template = {"title": "标题", "rich_message": source}
+    saved = client.post(f"/system/setting/NotificationTemplates?expected_revision={revision}",
+                        json={"downloadAdded": template}).json()
+    assert saved["success"] and state["value"]["downloadAdded"] == template
+    request = _draft(format="rich", template=template, context={"overrides": {"v0": True, "v19": True}})
+    preview = client.post("/system/notification/template/preview", json=request).json()["data"]
+    receipt = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert receipt["accepted"] and receipt["preview"] == preview
+    sent = preview_service[3].await_args.args[0]
+    assert preview["message"]["html"] == sent.rich_message == "<p>行0</p><p>行19</p>"
+
+
 def test_html_preview_and_test_return_safe_html_fallback_and_protocol_chunks(client, preview_service):
     """
     HTML 预览与试发返回经过校验的 HTML 和可读回退，不把协议块作为 DOM。
