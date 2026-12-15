@@ -334,6 +334,7 @@ class MediaInfo(OptionalMediaIdentityMixin, BaseModel):
     created_by: Optional[list[MediaCredit]] = Field(default_factory=list, description="创建人")
     episode_run_time: Optional[list[int]] = Field(default_factory=list, description="来源提供的单集时长列表，单位为分钟；省略时为空列表，也允许显式传入 None")
     genres: Optional[List[MediaGenre]] = Field(default_factory=list, description="风格")
+    keywords: Optional[list[str]] = Field(default_factory=list, description="关键词")
     first_air_date: Optional[str] = Field(default=None, description="首播日期")
     homepage: Optional[str] = Field(default=None, description="首页")
     languages: Optional[list[str]] = Field(default_factory=list, description="语种")

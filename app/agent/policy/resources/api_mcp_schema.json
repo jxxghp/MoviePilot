@@ -1055,6 +1055,21 @@
           "description": "数据源提供的类型名称",
           "title": "Genre Names"
         },
+        "keywords": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "数据源提供的影视关键词或标签",
+          "title": "Keywords"
+        },
         "language": {
           "anyOf": [
             {

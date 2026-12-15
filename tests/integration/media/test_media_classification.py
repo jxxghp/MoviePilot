@@ -803,6 +803,70 @@ def test_per_rule_leaf_condition_limit_is_enforced() -> None:
     _assert_validation_error(payload, "max_conditions_exceeded")
 
 
+def test_keyword_rules_match_title_substrings_and_metadata_keywords() -> None:
+    """
+    分类策略支持按媒体标题关键词与来源关键词列表进行校验和求值，缺失关键词时不误命中否定规则。
+    """
+    payload = _base_policy_payload()
+    payload["rules"] = [
+        _category_rule(
+            "rule.title-keyword",
+            {
+                "any": [
+                    _leaf("media.title", "contains", "演唱会"),
+                    _leaf("media.title", "starts_with", "名侦探柯南"),
+                ]
+            },
+        ),
+        _category_rule(
+            "rule.meta-keywords",
+            {
+                "all": [
+                    _leaf("media.keywords", "contains_any", ["concert", "anime"]),
+                    _leaf("media.keywords", "contains_none", ["short film"]),
+                ]
+            },
+        ),
+    ]
+    report = _validation_report(payload)
+    assert report.valid is True
+    assert all(
+        issue.severity == "warning"
+        and issue.code == "partial_field_support"
+        and issue.path[:2] == ["rules", 1]
+        for issue in report.issues
+    )
+
+    policy = _policy(*payload["rules"])
+    title_hit = _evaluate(
+        policy,
+        _facts(values={"media.title": "周杰伦嘉年华世界巡回演唱会", "media.keywords": None}),
+    )
+    assert title_hit.result.recommended.category_id == "movie.hit"
+    assert title_hit.result.recommended.rule_id == "rule.title-keyword"
+
+    keyword_hit = _evaluate(
+        policy,
+        _facts(values={"media.title": "普通片名", "media.keywords": ["anime", "magic"]}),
+    )
+    assert keyword_hit.result.recommended.category_id == "movie.hit"
+    assert keyword_hit.result.recommended.rule_id == "rule.meta-keywords"
+
+    excluded_miss = _evaluate(
+        policy,
+        _facts(values={"media.title": "普通片名", "media.keywords": ["anime", "short film"]}),
+    )
+    assert excluded_miss.result.recommended.category_id == "movie.fallback"
+    assert excluded_miss.result.recommended.rule_id is None
+
+    missing_miss = _evaluate(
+        policy,
+        _facts(values={"media.title": "普通片名", "media.keywords": None}),
+    )
+    assert missing_miss.result.recommended.category_id == "movie.fallback"
+    assert missing_miss.result.recommended.rule_id is None
+
+
 def test_every_enabled_media_type_requires_a_fallback() -> None:
     """
     每种启用媒体类型都必须配置可用兜底。
