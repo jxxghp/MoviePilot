@@ -1,8 +1,7 @@
 """
 一次性将旧通知模板转换为原生内容对象。
 
-无法可靠转换的场景使用默认模板，并在 ERROR 日志中记录失败原文，不建立归档表。
-配置替换由 Alembic 事务管理。
+只保留通过校验的定制字段。未转换的内容不另存，日志只记录问题位置和原因。
 """
 
 import ast
@@ -16,6 +15,7 @@ import sqlalchemy as sa
 from alembic import op
 
 from app.runtime.log import logger
+from app.schemas.types import SystemConfigKey
 
 revision = "f2a6c8e1d903"
 down_revision = "9b7a2e4c6d81"
@@ -24,9 +24,9 @@ depends_on = None
 
 # 固定历史场景和字段，避免未来运行时枚举变化改变已发布迁移的含义。
 _SCENES = ("organizeSuccess", "downloadAdded", "subscribeAdded", "subscribeComplete")
-_FIELDS = frozenset(("title", "text", "rich_message"))
+_FIELDS = frozenset(("title", "text"))
 _FIELD_MAX_LENGTH = 32768
-_CONFIG_KEY = "NotificationTemplates"
+_CONFIG_KEY = SystemConfigKey.NotificationTemplates.value
 # 4dadad1d161a 实际写入的七个字段的 UTF-8 摘要，按解析后的源码比较。
 # 固定历史值，避免未来修改系统默认文案改变这次升级对用户定制的判断。
 _V3_DEFAULT_DIGESTS = {
@@ -44,13 +44,13 @@ _V3_DEFAULT_DIGESTS = {
         "text": "eec8ea4b4b8b304683c70eca1a2e0da060827fcf2c92b9470cdabe5991048daa",
     },
 }
-# 旧处理器会再次还原这些控制字符；残留转义无法区分用户原意，必须恢复默认。
+# 旧处理器在渲染后再次还原控制字符。不能在编译前改写含这类转义的 Jinja 表达式。
 _AMBIGUOUS_ESCAPE = re.compile(r"\\[nrtbf]")
 
 
 class _JSONObject(dict[str, Any]):
     """
-    保存 JSON 对象及重复键，允许只恢复有问题的场景。
+    保存原始对象及重复键，避免把最后一次出现的值误当成唯一配置。
 
     :ivar duplicate_keys: 同一对象中重复出现的键，不包含模板值
     """
@@ -71,11 +71,11 @@ class _JSONObject(dict[str, Any]):
 
 def _parse_scene(source: str) -> dict[str, Any]:
     """
-    仅在迁移中解析 JSON 或 Python 字面量，拒绝重复键和非字典表达式。
+    只解析 JSON 或 Python 字面量，保留重复字段的标记，不执行模板。
 
     :param source: 一个场景的旧模板源码
     :return: 尚未校验字段契约的模板字典
-    :raises ValueError: 模板不是可靠的字面量字典，或包含重复键
+    :raises ValueError: 模板不是可靠的字面量字典
     """
     try:
         parsed = json.loads(source, object_pairs_hook=_JSONObject)
@@ -89,119 +89,130 @@ def _parse_scene(source: str) -> dict[str, Any]:
         keys = [ast.literal_eval(key) for key in expression.keys]
         if any(not isinstance(key, str) for key in keys):
             raise ValueError("invalid_fields")
-        if len(keys) != len(set(keys)):
-            raise ValueError("duplicate_keys")
-        parsed = ast.literal_eval(expression)
+        parsed = _JSONObject([(key, ast.literal_eval(value)) for key, value in zip(keys, expression.values)])
     if not isinstance(parsed, dict):
         raise ValueError("invalid_scene_structure")
-    if isinstance(parsed, _JSONObject) and parsed.duplicate_keys:
-        raise ValueError("duplicate_keys")
     return parsed
 
 
-def _convert_scene(source: Any, *, scene: str) -> tuple[dict[str, str], str, str]:
+def _field_issue(value: Any) -> Optional[str]:
     """
-    整个场景无损转换，任何字段不可靠时恢复该场景默认。
+    检查旧标题或正文能否直接沿用。
 
-    :param source: 旧模板字符串或已结构化对象；空模板恢复默认
-    :param scene: 固定历史场景，用于判断缺省普通正文是否有系统来源
-    :return: 三字段对象、处理状态和不含用户内容的原因码
+    :param value: 旧配置中的字段值
+    :return: 不可转换的原因，能直接沿用时返回 None
+    """
+    if not isinstance(value, str):
+        return "non_string_field（字段不是字符串）"
+    if len(value) > _FIELD_MAX_LENGTH:
+        return f"field_too_long（超过 {_FIELD_MAX_LENGTH} 字符）"
+    if _AMBIGUOUS_ESCAPE.search(value):
+        return "ambiguous_escape（控制字符转义含义不明确）"
+    return None
+
+
+def _validate_scene(scene: str, custom: dict[str, str], issues: list[str]) -> None:
+    """
+    用正式保存校验定位不兼容字段，移除后重新检查剩余普通文字来源。
+
+    :param scene: 固定历史场景
+    :param custom: 原地移除无法启用的字段，省略项继承系统默认
+    :param issues: 追加不含用户内容的字段诊断
+    """
+    from app.application.messaging.template.render import TemplateRenderError, validate_templates
+
+    while custom:
+        try:
+            validate_templates({scene: custom})
+            return
+        except TemplateRenderError as error:
+            diagnostic = error.diagnostic
+            field = diagnostic.field
+            if not custom.get(field, "").strip():
+                # 清空唯一的普通文字来源时，诊断指向正文，但缺失的也可能是标题。
+                issues.append(f"{scene}.title/text：empty_plain_content（缺少标题或普通正文）")
+                custom.clear()
+                return
+            issues.append(f"incompatible_template（{diagnostic.message}）")
+            del custom[field]
+
+
+def _convert_scene(source: Any, scene: str, issues: list[str]) -> dict[str, str]:
+    """
+    按字段继承 V3 默认文案，保留其余可用的定制。
+
+    :param source: 场景的旧模板字面量或已解码对象
+    :param scene: 固定历史场景
+    :param issues: 追加未转换字段的诊断，不包含模板原文
+    :return: 通过当前运行时静态校验的定制字段
     """
     if source is None or source == "":
-        return {}, "restored_default", "empty_template"
+        return {}
     try:
         parsed = _parse_scene(source) if isinstance(source, str) else source
     except (ValueError, SyntaxError, SyntaxWarning, TypeError, RecursionError) as error:
         reason = str(error)
-        if reason not in {"duplicate_keys", "invalid_fields", "invalid_scene_structure"}:
+        if reason not in {"invalid_fields", "invalid_scene_structure"}:
             reason = "invalid_literal"
-        return {}, "restored_default", reason
+        issues.append(f"{scene}：{reason}（无法解析旧模板字典）")
+        return {}
     if not isinstance(parsed, dict):
-        return {}, "restored_default", "invalid_scene_structure"
-    if isinstance(parsed, _JSONObject) and parsed.duplicate_keys:
-        return {}, "restored_default", "duplicate_keys"
-    if any(key not in _FIELDS for key in parsed):
-        return {}, "restored_default", "extra_fields"
-    if any(not isinstance(value, str) for value in parsed.values()):
-        return {}, "restored_default", "non_string_field"
-    if any(len(value) > _FIELD_MAX_LENGTH for value in parsed.values()):
-        return {}, "restored_default", "field_too_long"
-    if any(_AMBIGUOUS_ESCAPE.search(value) for value in parsed.values()):
-        return {}, "restored_default", "ambiguous_escape"
-    if not parsed:
-        return {}, "restored_default", "empty_template"
-    if parsed.get("rich_message", "").strip():
-        # 旧字段采用 Markdown，不能在 HTML 模板合同中原样继承或声称无损转换。
-        return {}, "restored_default", "legacy_rich_message"
-    if all(field in parsed and not parsed[field].strip() for field in ("title", "text")) or (
-        scene == "subscribeAdded" and "title" in parsed and not parsed["title"].strip()
-        and not parsed.get("text", "").strip()
-    ):
-        return {}, "restored_default", "empty_plain_content"
-    # 转换后的源码还必须满足本次升级安装的运行时合同，且此检查不执行模板。
-    from app.application.messaging.template.render import validate_templates
-
-    custom = {
-        field: value for field, value in parsed.items()
-        if hashlib.sha256(value.encode("utf-8", errors="surrogatepass")).hexdigest() != _V3_DEFAULT_DIGESTS[scene].get(field)
-    }
-    try:
-        validate_templates({scene: custom})
-    except ValueError:
-        return {}, "restored_default", "incompatible_template"
-    return custom, "converted", "lossless"
+        issues.append(f"{scene}：invalid_scene_structure（场景不是字典）")
+        return {}
+    if parsed.keys() - _FIELDS:
+        issues.append(f"{scene}：extra_fields（含不支持的字段）")
+    custom = {}
+    for field, value in parsed.items():
+        if field not in _FIELDS:
+            continue
+        if isinstance(parsed, _JSONObject) and field in parsed.duplicate_keys:
+            issues.append(f"{scene}.{field}：duplicate_keys（字段重复）")
+            continue
+        issue = _field_issue(value)
+        if issue:
+            issues.append(f"{scene}.{field}：{issue}")
+            continue
+        try:
+            digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+        except UnicodeEncodeError:
+            issues.append(f"{scene}.{field}：invalid_unicode（无法编码为 UTF-8）")
+            continue
+        if digest != _V3_DEFAULT_DIGESTS[scene].get(field):
+            custom[field] = value
+    _validate_scene(scene, custom, issues)
+    return custom
 
 
-def _convert_config(
-    original: Optional[str], source_present: bool,
-) -> tuple[dict[str, dict[str, str]], dict[str, Any]]:
+def _convert_config(original: Optional[str]) -> tuple[dict[str, dict[str, str]], list[str]]:
     """
-    构造四场景的新配置及仅供本次日志统计的处理报告。
+    构造四场景配置，重复场景继承默认内容，其他场景独立转换。
 
-    :param original: 数据库保存的完整 JSON 文本，SQL NULL 保持 None
-    :param source_present: 原配置行是否存在，用于区别首次安装和已有空值
-    :return: 新场景映射和逐场景处理报告，失败项附带仅供日志输出的原文
+    :param original: 数据库存储的 JSON 原文，缺失或 SQL NULL 时为 None
+    :return: 可直接保存的配置和不含用户原文的诊断
     """
-    config = {scene: {} for scene in _SCENES}
-    report: dict[str, Any] = {"scenes": {}, "unknown_scenes": []}
+    config: dict[str, dict[str, str]] = {scene: {} for scene in _SCENES}
+    issues: list[str] = []
+    if original is None:
+        return config, issues
     try:
-        source = json.loads(original, object_pairs_hook=_JSONObject) if original is not None else None
+        source = json.loads(original, object_pairs_hook=_JSONObject)
     except (ValueError, RecursionError):
         source = None
-    if not isinstance(source, dict):
-        reason = "invalid_top_level" if source_present else "missing_configuration"
-        report["scenes"] = {
-            scene: {"status": "restored_default", "reason": reason, "original": original}
-            for scene in _SCENES
-        }
-        return config, report
+    if not isinstance(source, _JSONObject):
+        return config, ["invalid_top_level（通知模板配置不是有效的场景映射）"]
     for scene in _SCENES:
-        if scene not in source:
-            status, reason = "restored_default", "missing_scene"
-        elif scene in source.duplicate_keys:
-            status, reason = "restored_default", "duplicate_keys"
-        else:
-            config[scene], status, reason = _convert_scene(source[scene], scene=scene)
-        report["scenes"][scene] = {"status": status, "reason": reason}
-        if status == "restored_default" and scene in source:
-            value = source[scene]
-            # 重复键在解码时发生覆盖，输出完整配置以保留全部旧值。
-            report["scenes"][scene]["original"] = original if (
-                scene in source.duplicate_keys or isinstance(value, _JSONObject) and value.duplicate_keys
-            ) else value
-    report["unknown_scenes"] = [
-        {"scene": scene, "status": "restored_default", "reason": "unknown_scene", "original": source[scene]}
-        for scene in source if scene not in _SCENES
-    ]
-    return config, report
+        if scene in source.duplicate_keys:
+            issues.append(f"{scene}：duplicate_keys（场景重复）")
+        elif scene in source:
+            config[scene] = _convert_scene(source[scene], scene, issues)
+    if source.keys() - config.keys():
+        issues.append("unknown_scene（含不支持的场景）")
+    return config, issues
 
 
 def upgrade() -> None:
     """
-    转换旧配置，无法可靠转换的场景恢复默认，原文仅输出到错误日志。
-
-    不自行提交，更新失败由 Alembic 事务回滚；版本表防止重复升级。
-    空场景对象由运行时继承对应默认模板。
+    在 Alembic 事务内更新通知模板，省略的字段由运行时继承系统默认。
     """
     connection = op.get_bind()
     systemconfig = sa.table(
@@ -210,32 +221,14 @@ def upgrade() -> None:
     row = connection.execute(
         sa.select(sa.cast(systemconfig.c.value, sa.Text())).where(systemconfig.c.key == _CONFIG_KEY)
     ).first()
-    original = row[0] if row else None
-    config, report = _convert_config(original, row is not None)
+    config, issues = _convert_config(row[0] if row else None)
     if row is None:
         connection.execute(systemconfig.insert().values(key=_CONFIG_KEY, value=config))
     else:
         connection.execute(systemconfig.update().where(systemconfig.c.key == _CONFIG_KEY).values(value=config))
-    for scene, result in report["scenes"].items():
-        if result["status"] == "restored_default" and result["reason"] not in {
-            "empty_template", "missing_scene", "missing_configuration",
-        }:
-            logger.error(
-                f"通知模板迁移 {revision}：场景 {scene} 转换失败，"
-                f"原因：{result['reason']}；已恢复默认，请在通知设置中检查并修改模板；"
-                f"升级前原文：\n{result.get('original')}"
-            )
-    for result in report["unknown_scenes"]:
-        logger.error(
-            f"通知模板迁移 {revision}：不支持的场景 {result['scene']!r}，"
-            "原因：unknown_scene；未保留该场景，请在通知设置中检查模板；"
-            f"升级前原文：\n{result['original']}"
-        )
-    converted = sum(item["status"] == "converted" for item in report["scenes"].values())
-    logger.info(
-        f"通知模板迁移 {revision}：已转换 {converted} 场景，"
-        f"已恢复默认 {len(_SCENES) - converted} 场景"
-    )
+    for issue in issues:
+        logger.error(f"通知模板迁移 {revision}：{issue}。已跳过不兼容的内容，请在通知设置中检查并预览。")
+    logger.info(f"通知模板迁移 {revision}：保留 {sum(map(len, config.values()))} 个定制字段，发现 {len(issues)} 个问题")
 
 
 def downgrade() -> None:
