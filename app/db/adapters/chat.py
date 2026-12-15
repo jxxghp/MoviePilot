@@ -99,6 +99,16 @@ class TransactionalAgentHistoryRepository:
             session_id, user_id, client_turn_ids,
         ), retry=True)
 
+    def view_session(self, session_id: str) -> Optional[AgentHistorySnapshot]:
+        """
+        在独占只读会话中投影展示，保留会话原有保护状态及版本。
+
+        :param session_id: 调用方已通过管理员授权的规范会话标识
+        :return: 与数据库会话脱离的展示快照，缺失时为 None
+        """
+        with self._session() as session:
+            return AgentChatOper(session).view_history_session(session_id)
+
     def commit_turn(self, version: AgentHistoryVersion, client_turn_id: str,
                     request_digest: str, messages: list[dict[str, object]]) -> AgentHistorySnapshot:
         """

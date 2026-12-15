@@ -365,7 +365,7 @@ Agent/MCP 网关要求更新对象非空，且拒绝把 `***` 等宿主脱敏占
 | 路由 | 版本 2 行为 |
 | --- | --- |
 | `POST /message/agent/sessions/prepare` | 正文只有 `session_id`。新会话首发前准备实例，保存首次别名，不执行对话。 |
-| `GET /message/agent/sessions/{session_id}` | 用规范 ID 打开已有会话。首次读取开启版本保护，保留原活动时间和标题，缺失时不创建。重复查询参数 `client_turn_id` 最多 100 个不同的规范 UUID。 |
+| `GET /message/agent/sessions/{session_id}` | 用规范 ID 打开已有会话，缺失时不创建。所有者首次读取开启版本保护，保留原活动时间和标题。超级管理员可只读查看其他主体和无归属会话。重复查询参数 `client_turn_id` 最多 100 个不同的规范 UUID。 |
 | `POST /message/agent/stream` | 普通输入、运行中补充、选择续流和传统命令均携带 `session_id`、独立的 `client_turn_id` 和 `expected_display_epoch`。重复的已准入轮次只回放回执。同一轮次的执行参数或实例冲突返回 `409`。 |
 | `POST /message/agent/callback` | 携带同样的身份字段和原按钮数据。现代选择返回 `selection_message_id` 和反馈回执，后续流使用另一轮次。传统按钮只转换命令，不生成执行回执。 |
 | `PUT /message/agent/sessions/{session_id}/display` | 显式编辑必须提供 `expected_display_epoch`、规范十进制字符串 `expected_display_revision` 和完整 `messages`。过期条件返回 `409`，不自动重试。 |
@@ -376,7 +376,7 @@ Agent/MCP 网关要求更新对象非空，且拒绝把 `***` 等宿主脱敏占
 `done`、排队、断流或 `is_processing=false` 均不能证明已保存，也不授权重新执行。恢复只读历史，不自动重发或覆盖整段展示。
 需要继续选择操作时，先按原续流轮次核对，现代选择还须显式复查执行领取状态。已领取时只读历史。
 
-版本 2 按当前主体和会话实例校验归属，用户名或管理员查看权限不授予其他主体的轮次操作权。
+版本 2 按当前主体和会话实例校验写入及轮次归属。超级管理员查看其他主体的历史时，查询的轮次一律返回 `unknown`。
 显式协商的成功、认证失败和校验错误响应均保留确认头、`Vary` 和 `Cache-Control: no-store`。
 CORS 暴露 History 与既有 Control 头。未知或重复协商头、未经协商的新增历史字段返回 `400`。
 严格展示请求拒绝重复消息 ID、未知字段和非有限数值。标题省略或 `null` 保留原值，显式空白按本次展示重新生成。

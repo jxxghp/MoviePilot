@@ -519,29 +519,97 @@ async def test_http_requested_ids_reject_duplicates_invalid_and_excess(history_h
 
 
 @pytest.mark.asyncio
+async def test_http_admin_opens_feishu_history_without_changing_channel_writes(history_http):
+    """
+    超级管理员可打开列表中的飞书历史，飞书仍能按原归属写入并显示后续回复。
+    """
+    session_id = "feishu-session"
+    url = f"{API_PREFIX}/sessions/{session_id}"
+    admin = {"X-Test-Principal": "9"}
+    v2 = {HISTORY_HEADER: "2"}
+    await history_http.persistence.async_append_display_messages(
+        session_id=session_id, user_id="ou_example", username="user-2",
+        channel="飞书", source="智能助手",
+        messages=[{"id": "feishu-user", "role": "user", "content": "飞书输入", "createdAt": 1}],
+    )
+    with history_http.sessions() as session:
+        original = session.scalars(select(AgentChat)).one()
+
+    listed = await history_http.client.get(f"{API_PREFIX}/sessions", headers=admin)
+    assert [(item["session_id"], item["channel"]) for item in listed.json()["data"]] == [(session_id, "飞书")]
+    response = await history_http.client.get(url, headers={**v2, **admin})
+    assert response.status_code == 200, response.text
+    _assert_history_headers(response)
+    data = response.json()["data"]
+    assert data["user_id"] == "ou_example"
+    assert data["source"] == "智能助手"
+    assert [message["content"] for message in data["messages"]] == ["飞书输入"]
+    assert data["history_meta"]["display_epoch"] == original.display_epoch
+    assert data["history_meta"]["display_revision"] == str(original.display_revision)
+
+    restricted = await history_http.client.get(url, headers={**v2, "X-Test-Principal": "2"})
+    assert restricted.status_code == 404
+    _assert_history_headers(restricted)
+    with history_http.sessions() as session:
+        row = session.scalars(select(AgentChat)).one()
+        assert row.history_protected is False
+        assert row.user_id == original.user_id
+        assert row.history_key == original.history_key
+        assert row.display_revision == original.display_revision
+        assert row.updated_at == original.updated_at
+
+    await history_http.persistence.async_append_display_messages(
+        session_id=session_id, user_id="ou_example", channel="飞书", source="智能助手",
+        messages=[{"id": "feishu-reply", "role": "assistant", "content": "飞书回复", "createdAt": 2}],
+    )
+    reloaded = await history_http.client.get(url, headers={**v2, **admin})
+    assert reloaded.status_code == 200, reloaded.text
+    assert [message["content"] for message in reloaded.json()["data"]["messages"]] == ["飞书输入", "飞书回复"]
+
+
+@pytest.mark.asyncio
 async def test_http_owner_restrictions_never_claim_other_or_unowned_sessions(history_http):
     """
-    管理员读取权限也不能 prepare、版本读取或 CAS 认领其他账号及无 owner 旧行。
+    管理员可查看其他账号和无归属旧行，准备、回执和条件写入均需精确归属。
     """
     detail = await _prepare_http(history_http)
+    owned = await history_http.persistence.async_read_history_session(session_id=detail["session_id"], user_id="1")
+    await history_http.persistence.async_admit_history(
+        version=owned.version, client_turn_id=_uuid(1), request_digest="a" * 64,
+    )
     with history_http.sessions() as session:
         AgentChatOper(session).ensure_session(session_id="ownerless", username="user-9")
         session.commit()
+    headers = {HISTORY_HEADER: "2", "X-Test-Principal": "9"}
     for session_id in (detail["session_id"], "ownerless"):
+        url = f"{API_PREFIX}/sessions/{session_id}"
         response = await history_http.client.post(
-            f"{API_PREFIX}/sessions/prepare", json={"session_id": session_id},
-            headers={HISTORY_HEADER: "2", "X-Test-Principal": "9"},
+            f"{API_PREFIX}/sessions/prepare", json={"session_id": session_id}, headers=headers,
         )
         assert response.status_code == 404
         response = await history_http.client.get(
-            f"{API_PREFIX}/sessions/{session_id}", headers={HISTORY_HEADER: "2", "X-Test-Principal": "9"},
+            url, headers=headers, params={"client_turn_id": _uuid(1)},
         )
-        assert response.status_code == 404
+        assert response.status_code == 200, response.text
         _assert_history_headers(response)
+        meta = response.json()["data"]["history_meta"]
+        assert meta["turn_receipts"] == [{"client_turn_id": _uuid(1), "display_state": "unknown"}]
+        replacement = await history_http.client.put(
+            f"{url}/display", headers=headers, json={
+                "messages": [], "expected_display_epoch": meta["display_epoch"],
+                "expected_display_revision": meta["display_revision"],
+            },
+        )
+        assert replacement.status_code == 404
+    missing = await history_http.client.get(f"{API_PREFIX}/sessions/missing", headers=headers)
+    assert missing.status_code == 404
+    _assert_history_headers(missing)
     with history_http.sessions() as session:
-        rows = list(session.scalars(select(AgentChat)))
-        assert len(rows) == 2
-        assert {row.user_id for row in rows} == {"1", None}
+        rows = {row.session_id: row for row in session.scalars(select(AgentChat))}
+        assert rows.keys() == {detail["session_id"], "ownerless"}
+        assert rows[detail["session_id"]].user_id == "1"
+        assert rows["ownerless"].user_id is None
+        assert rows["ownerless"].history_protected is False
 
 
 @pytest.mark.asyncio
