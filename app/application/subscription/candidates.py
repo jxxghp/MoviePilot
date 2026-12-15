@@ -3,6 +3,7 @@
 """
 
 import copy
+from collections.abc import Iterable
 from typing import Any, Dict, List, Optional, cast
 
 from app.application.subscription.contract import SubscriptionSnapshot
@@ -12,6 +13,41 @@ from app.schemas.media import resolve_media_identity
 from app.schemas.types import MediaSource, MediaType
 
 CandidateGroups = Dict[str, List[Context]]
+
+
+class CacheCandidateIndex:
+    """
+    记录单站缓存可用于订阅查询的身份、标题和位置。
+
+    索引不持有完整资源对象。已知身份与标题兜底互斥，查询方只需解码可能命中的站点，
+    再用原资源字段确认类型、季和身份。
+    """
+
+    def __init__(self, candidates: List[Context]) -> None:
+        """
+        用候选在原快照中的位置建索引，允许旧数据夹有空条目。
+        """
+        self._identities: dict[tuple[str, str], list[int]] = {}
+        self._titles: dict[int, tuple[str, ...]] = {}
+        for position, context in enumerate(candidates):
+            if not context:
+                continue
+            identities = CandidateIndex.context_identities(context)
+            for identity in identities:
+                self._identities.setdefault(identity, []).append(position)
+            if not identities:
+                self._titles[position] = CandidateIndex.cache_titles(context)
+
+    def positions(self, identity: Optional[tuple[str, str]], title: str) -> list[int]:
+        """
+        按原顺序返回身份命中或标题可能命中的候选位置。
+        """
+        known = self._identities.get(identity, []) if identity is not None else []
+        if not title:
+            return known
+        fallback = [position for position, titles in self._titles.items()
+                    if any(title in candidate for candidate in titles)]
+        return sorted(known + fallback)
 
 
 class CandidateIndex:
@@ -59,14 +95,26 @@ class CandidateIndex:
         匹配判断只读取候选字段，先在原对象上判断，仅对命中的候选深拷贝，
         避免每个订阅都复制全部缓存候选。
         """
+        return self.select_cache_contexts((context for _, context in self._ordered), subscribe, allow_title_match)
+
+    @classmethod
+    def select_cache_contexts(
+        cls,
+        candidates: Iterable[Context],
+        subscribe: SubscriptionSnapshot,
+        allow_title_match: bool,
+    ) -> List[Context]:
+        """
+        复核身份、季号和类型，仅复制通过严格匹配或标题兜底的候选。
+        """
         results: List[Context] = []
-        for _domain, context in self._ordered:
-            if self.strict_matches(context, subscribe):
+        for context in candidates:
+            if cls.strict_matches(context, subscribe):
                 results.append(copy.deepcopy(context))
                 continue
-            if allow_title_match and self.title_matches(context, subscribe):
+            if allow_title_match and cls.title_matches(context, subscribe):
                 copied = copy.deepcopy(context)
-                self.mark_title_candidate(copied, subscribe)
+                cls.mark_title_candidate(copied, subscribe)
                 results.append(copied)
         return results
 
@@ -143,18 +191,18 @@ class CandidateIndex:
         subscribe_title = cls.normalize_title(subscribe.name)
         if not subscribe_title:
             return False
+        return any(subscribe_title in title for title in cls.cache_titles(context))
+
+    @classmethod
+    def cache_titles(cls, context: Context) -> tuple[str, ...]:
+        """
+        提取供缓存候选和低置信标题匹配共用的规范化标题。
+        """
         meta_info = getattr(context, "meta_info", None)
         torrent_info = getattr(context, "torrent_info", None)
-        candidate_titles = (
-            getattr(torrent_info, "title", None),
-            getattr(meta_info, "title", None),
-            getattr(meta_info, "name", None),
-        )
-        return any(
-            subscribe_title in candidate_title
-            for candidate_title in (cls.normalize_title(title) for title in candidate_titles)
-            if candidate_title
-        )
+        titles = (getattr(torrent_info, "title", None), getattr(meta_info, "title", None),
+                  getattr(meta_info, "name", None))
+        return tuple(title for value in titles if (title := cls.normalize_title(value)))
 
     @staticmethod
     def mark_title_candidate(context: Context, subscribe: SubscriptionSnapshot) -> None:

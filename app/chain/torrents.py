@@ -26,7 +26,7 @@ from app.application.site.protocol import site_domain, torrent_resource_identity
 # 站点资源包在启动时加载，静态检查环境可能无法解析其实现。
 from app.application.site.sites import SitesHelper  # pylint: disable=import-error,no-name-in-module
 from app.application.site.throttle import site_request_cooldown
-from app.application.subscription.candidates import CandidateIndex
+from app.application.subscription.candidates import CacheCandidateIndex, CandidateIndex
 from app.application.subscription.contract import SubscriptionSnapshot
 from app.application.subscription.refresh import RefreshPolicy
 from app.application.torrent.download import TorrentHelper
@@ -80,19 +80,33 @@ class _SiteCacheSnapshot(NamedTuple):
     stored_count: Optional[int]
 
 
+class _CandidateSnapshot(NamedTuple):
+    """
+    插件候选查询复用的站点目录及轻量索引。
+
+    :ivar snapshot: 影视或音乐缓存目录，含原始摘要和各站压缩数据
+    :ivar indexes: 各站的候选位置索引，仅持有身份和标题
+    """
+
+    snapshot: _CacheSnapshot
+    indexes: dict[str, CacheCandidateIndex]
+
+
 class TorrentsChain(ChainBase):
     """
     站点首页或RSS种子处理链，服务于订阅、刷流等。
 
     :cvar _refresh_sites_lock: 保护站点刷新准入集合的进程锁
     :cvar _refreshing_sites: 仍在抓取或识别的站点，真实结束前不释放
-    :cvar _candidate_memo: 最近一次订阅候选索引及其所依据的快照，内容不变时跨订阅复用
+    :cvar _candidate_memo_lock: 保证同一时刻只有一个查询装载和更新索引
+    :cvar _candidate_memo: 最近一次插件查询使用的分站索引和压缩数据
     """
 
     _refresh_sites_lock = threading.Lock()
     _refreshing_sites: set[int] = set()
+    _candidate_memo_lock = threading.Lock()
     _candidate_memo: Optional[
-        tuple[str, _CacheSnapshot, Optional[_CacheSnapshot], CandidateIndex]
+        tuple[str, _CandidateSnapshot, Optional[_CandidateSnapshot]]
     ] = None
 
     _spider_file = "__torrents_cache__"
@@ -331,40 +345,61 @@ class TorrentsChain(ChainBase):
         主程序只提供缓存读取与轻量候选筛选，不在这里判断站点证据能否扩展
         订阅目标或放行完成；标题兜底候选会显式标记为低置信来源。
         """
-        return self._subscribe_candidate_index(stype).select_cache_candidates(
-            subscribe,
-            allow_title_match=allow_title_match,
-        )
-
-    def _subscribe_candidate_index(self, stype: Optional[str]) -> CandidateIndex:
-        """
-        返回当前缓存内容对应的候选索引；内容未变时复用上次反序列化结果。
-
-        插件逐个订阅读取候选时，每次都整包反序列化全部站点缓存会造成大量短命对象。
-        这里每次仍读取原始字节并比较摘要，保证并行刷新写入后立即可见；索引只被读取，
-        返回给调用方的始终是深拷贝，因此共享快照不会被修改。仅保留最近一份快照。
-        """
         stype = self._cache_type(stype)
+        sources = self._subscribe_candidate_snapshots(stype)
+        identity = CandidateIndex.media_identity(subscribe)
+        title = CandidateIndex.normalize_title(subscribe.name) if allow_title_match else ""
+        domains = dict.fromkeys(domain for _, source in sources for domain in source.indexes)
+        result: List[Context] = []
+        for domain in domains:
+            for filename, source in sources:
+                index = source.indexes.get(domain)
+                if index is None or not (positions := index.positions(identity, title)):
+                    continue
+                contexts = self._decode_site(filename, domain, source.snapshot.cache[domain])
+                if contexts:
+                    selected = [contexts[position] for position in positions]
+                    self._ensure_context_compatibility({domain: selected}, stype=stype)
+                    result.extend(CandidateIndex.select_cache_contexts(selected, subscribe, allow_title_match))
+        return result
+
+    def _subscribe_candidate_snapshots(self, stype: str) -> list[tuple[str, _CandidateSnapshot]]:
+        """
+        获取与当前缓存对应的索引，保留影视和音乐的原顺序。
+
+        并发查询复用一次加载的结果，站点刷新写入后下一次查询立即读取新内容。
+        """
         video_file, music_file = self._cache_file_pair(stype)
-        memo = TorrentsChain._candidate_memo
-        if memo is not None and memo[0] != stype:
-            memo = None
-        video = self._load_snapshot(video_file, memo[1] if memo else None)
-        music = self._load_snapshot(music_file, memo[2] if memo else None) if music_enabled() else None
-        if memo is not None and video is memo[1] and music is memo[2]:
-            return memo[3]
-        # 新建容器合并，避免改动可能被下次复用的快照本身
-        candidates: Dict[str, List[Context]] = {}
-        for filename, snapshot in ((video_file, video), (music_file, music)):
-            if snapshot is None:
+        with TorrentsChain._candidate_memo_lock:
+            memo = TorrentsChain._candidate_memo
+            if memo is not None and memo[0] != stype:
+                memo = None
+            video = self._load_candidate_snapshot(video_file, memo[1] if memo else None)
+            music = self._load_candidate_snapshot(music_file, memo[2] if memo else None) if music_enabled() else None
+            TorrentsChain._candidate_memo = (stype, video, music)
+        sources = [(video_file, video)]
+        if music is not None:
+            sources.append((music_file, music))
+        return sources
+
+    def _load_candidate_snapshot(self, filename: str, previous: Optional[_CandidateSnapshot]) -> _CandidateSnapshot:
+        """
+        仅重建内容变化的站点索引，旧版快照在内存中转为压缩目录。
+        """
+        snapshot = self._load_snapshot(filename, previous.snapshot if previous is not None else None)
+        if previous is not None and snapshot is previous.snapshot:
+            return previous
+        directory: dict[str, _SiteCacheEntry] = {}
+        indexes: dict[str, CacheCandidateIndex] = {}
+        for domain, entry in snapshot.cache.items():
+            if previous is not None and entry == previous.snapshot.cache.get(domain):
+                directory[domain] = previous.snapshot.cache[domain]
+                indexes[domain] = previous.indexes[domain]
                 continue
-            for domain, entry in snapshot.cache.items():
-                contexts = self._decode_site(filename, domain, entry)
-                candidates.setdefault(domain, []).extend(context for context in contexts or [] if context)
-        self._ensure_context_compatibility(candidates, stype=stype)
-        index = CandidateIndex(candidates)
-        TorrentsChain._candidate_memo = (stype, video, music, index)
-        return index
+            contexts = self._decode_site(filename, domain, entry) or []
+            directory[domain] = entry if isinstance(entry, bytes) else self._encode_site(contexts)
+            indexes[domain] = CacheCandidateIndex(contexts)
+        return _CandidateSnapshot(_CacheSnapshot(directory, snapshot.digest), indexes)
 
     @classmethod
     def _context_matches_subscribe(
