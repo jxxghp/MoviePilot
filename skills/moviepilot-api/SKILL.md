@@ -209,6 +209,9 @@ Catalog paths use integer subscripts for season keys and quoted subscripts for
 special keys such as `__mediainfo__.raw_data["artist-credit"]` or dictionary
 method names. Top-level keys that cannot be referenced directly remain in
 `variable_values` only. `range` always refers to the built-in function.
+The V3 migration validates `title` and `text` independently and skips all other fields.
+Export any original text you need before upgrading. The migration does not archive skipped fields.
+Preview corrected fields against a real record before saving. Already migrated databases do not rerun the conversion.
 Live notifications, previews and tests accept custom top-level display names.
 Supply only values intended for recipients. Nested dictionaries omit private keys
 but do not filter credential names. Pass business objects directly so their type
