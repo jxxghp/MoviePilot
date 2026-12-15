@@ -458,7 +458,7 @@ class MessageChain(ChainBase):
         """
         识别消息内容并执行对应操作。
 
-        外部渠道中以标点或符号开头的纯文本优先交给插件，避免验证码等插件输入被
+        外部渠道中以 ASCII 标点或符号开头的纯文本优先交给插件，避免验证码等插件输入被
         智能体拦截或写入普通消息历史；斜杠命令和 Web 聊天仍按原路由处理。
         """
         if not channel_interaction_is_enabled(channel, source):
@@ -632,7 +632,7 @@ class MessageChain(ChainBase):
         将插件专用文本优先投递给活动输入会话，无会话时广播原有用户消息事件。
 
         :param context: 本次消息的渠道、发送者及会话信息
-        :param text: 已确认以标点或符号开头的原始纯文本
+        :param text: 已确认以 ASCII 标点或符号开头的原始纯文本
         :param reply_to_message_id: 回复目标，用于匹配插件输入会话
         """
         if self._plugin_input_interaction_handler().handle_text(
@@ -898,7 +898,7 @@ class MessageChain(ChainBase):
         """
         在语音、传统交互和 Agent 执行前处理申请并统一检查渠道成员状态。
 
-        缺失或待审批成员的标点/符号开头纯文本可继续交给插件消息入口；其它未授权消息
+        缺失或待审批成员的 ASCII 标点/符号开头纯文本可继续交给插件消息入口；其它未授权消息
         仍只收到申请入口。已授权普通成员不能执行传统管理命令。
 
         :param allow_plugin_input: 调用方已排除回调、附件及 Web 聊天的插件专用纯文本标记
@@ -1314,15 +1314,21 @@ class MessageChain(ChainBase):
     @staticmethod
     def _is_special_plugin_text(text: Optional[str]) -> bool:
         """
-        判断纯文本是否以标点或符号开头，可作为插件消息输入。
+        判断纯文本是否以 ASCII 标点或符号开头，可作为插件消息输入。
+
+        插件输入前缀约定为 ASCII 标点/符号。CJK 标点、全角符号和 emoji 在自然语言
+        起句中很常见，若按 Unicode 类别一并拦截，提问会在插件事件后静默丢失。
 
         斜杠命令保留宿主路由；调用方负责排除回调、附件及 Web 聊天。
 
         :param text: 渠道收到的原始文本
-        :return: 首个非空白字符为标点或符号且不是斜杠时返回 True
+        :return: 首个非空白字符为 ASCII 标点或符号且不是斜杠时返回 True
         """
         normalized = (text or "").lstrip()
         if not normalized or normalized.startswith("/"):
+            return False
+        # 先限制为 ASCII，避免中文书名号、引号、省略号及 emoji 被误判为插件前缀。
+        if not normalized[0].isascii():
             return False
         return unicodedata.category(normalized[0])[0] in {"P", "S"}
 
