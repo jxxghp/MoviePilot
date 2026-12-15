@@ -766,6 +766,11 @@ def test_activity_retention_cleans_owned_terminal_runs_by_finished_time(
             row.kind, row.status, row.started_at, row.finished_at = kind, status, old, finished_at
             session.add(row)
 
+    with factory.begin() as session:
+        assert DatabaseCleanupRepository.delete_subscribe_activity(
+            session, empty_cutoff, limit=-1, empty=True,
+        ) == 0
+
     policy = replace(_policy(), subscribe_activity_empty_days=empty_days, subscribe_activity_days=terminal_days)
     report = DataCleanupService(
         repository=DatabaseCleanupRepository(session_factory=factory), policy_reader=lambda: policy,

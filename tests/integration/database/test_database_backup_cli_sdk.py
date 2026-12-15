@@ -2,6 +2,8 @@
 验证数据库备份命令与插件 SDK 的授权边界和参数传递。
 """
 
+import sqlite3
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock
@@ -64,11 +66,21 @@ def test_cli_restore_requires_explicit_offline_confirmation(tmp_path: Path, monk
     assert restored.exit_code == 0 and "还原完成" in restored.output
 
 
-def test_cli_compact_requires_confirmation_and_stopped_backend(monkeypatch) -> None:
+def test_cli_compact_requires_confirmation_and_stopped_backend(tmp_path: Path, monkeypatch) -> None:
     """
     确认参数和受管后端活动检查通过后，CLI 才开始 SQLite 压缩。
     """
-    compact = Mock(return_value=(32768, 8192))
+    database = tmp_path / "user.db"
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("CREATE TABLE entries (value BLOB NOT NULL)")
+        connection.execute("INSERT INTO entries VALUES (zeroblob(32768))")
+        connection.execute("DELETE FROM entries")
+    before = database.stat().st_size
+    get_engine = Mock()
+    runtime_settings = {"DB_TYPE": "sqlite", "DB_SQLITE_PATH": database}
+    monkeypatch.setattr(database_composition, "get_engine", get_engine)
+    monkeypatch.setattr(database_composition, "get_runtime_setting", runtime_settings.__getitem__)
+    compact = Mock(wraps=cli_module.compact_database)
     backend_process = Mock(side_effect=(object(), None))
     monkeypatch.setattr(cli_module, "compact_database", compact)
     monkeypatch.setattr(cli_module, "_backend_runtime", lambda: {})
@@ -82,8 +94,11 @@ def test_cli_compact_requires_confirmation_and_stopped_backend(monkeypatch) -> N
     assert rejected.exit_code == 1 and "必须使用 --confirm" in rejected.output
     assert busy.exit_code == 1 and "MoviePilot 正在运行" in busy.output
     assert compacted.exit_code == 0, compacted.output
-    assert "32,768 字节变为 8,192 字节" in compacted.output
+    after = database.stat().st_size
+    assert after < before
+    assert f"{before:,} 字节变为 {after:,} 字节" in compacted.output
     compact.assert_called_once_with()
+    get_engine.assert_not_called()
 
 
 def test_cli_compact_rejects_postgresql_without_initializing_engine(monkeypatch) -> None:
