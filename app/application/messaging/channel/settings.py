@@ -15,6 +15,7 @@ from app.application.messaging.channel.catalog import (
     patch_provider_config,
     platform_capabilities,
     project_legacy_channels,
+    provider_configured_fields,
     provider_editable_fields,
     provider_form_values,
     supported_admission_modes,
@@ -218,11 +219,18 @@ class ChannelSettingsService:
 
     def read_connection_form(self, connection_id: str) -> ChannelConnectionForm:
         """
-        为平台表单返回经过允许列表筛选的值。
+        为平台表单返回经过允许列表筛选的值，并附带隐藏字段的已配置状态。
+
+        :param connection_id: 共享连接的稳定 ID
+        :return: 仅含公开值、可编辑字段与已配置隐藏字段名的脱敏表单
         """
         record = self._editable_connection(self._read_snapshot(), connection_id)
+        values = provider_form_values(record)
         return ChannelConnectionForm(
-            revision=record.revision, values=provider_form_values(record), editable_fields=provider_editable_fields(record),
+            revision=record.revision,
+            values=values,
+            editable_fields=provider_editable_fields(record),
+            configured_fields=provider_configured_fields(record, values),
         )
 
     def _read_snapshot(self) -> ChannelSettings:

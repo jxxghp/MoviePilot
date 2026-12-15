@@ -291,6 +291,15 @@ class AgentHistoryRepository(Protocol):
         """
         ...
 
+    def view_session(self, session_id: str) -> Optional[AgentHistorySnapshot]:
+        """
+        为已授权的超级管理员只读投影会话展示，保留原行的历史保护状态。
+
+        :param session_id: 规范服务端会话标识
+        :return: 不含轮次回执的同行快照，缺失时为 None
+        """
+        ...
+
     def commit_turn(self, version: AgentHistoryVersion, client_turn_id: str,
                     request_digest: str, messages: list[dict[str, object]]) -> AgentHistorySnapshot:
         """
@@ -1014,6 +1023,16 @@ class AgentChatPersistenceService:
         return await self._run_operation(
             session_id, lambda: repository.read_session(session_id, user_id, client_turn_ids),
         )
+
+    async def async_view_history_session(self, *, session_id: str) -> Optional[AgentHistorySnapshot]:
+        """
+        经共享 worker 读取超级管理员可查看的展示快照。
+
+        :param session_id: 调用方已校验超级管理员权限的规范会话标识
+        :return: 不含轮次回执的冻结快照，缺失时为 None
+        """
+        repository = self._require_history_repository()
+        return await self._run_operation(session_id, lambda: repository.view_session(session_id))
 
     async def async_commit_history_turn(
         self, *, version: AgentHistoryVersion, client_turn_id: str,

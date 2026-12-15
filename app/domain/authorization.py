@@ -189,7 +189,10 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     "subtitle.search.media": (("search", "search.resource"),),
     "download.add": (("search", "search.resource"), ("subscribe", None)),
     "download.artist_collection": (("search", "search.resource"), ("subscribe", "subscribe.music")),
+    # 站点和工作流编辑器仅需已启用下载器的名称和类型。
     "download.clients": (
+        ("manage", "manage.site"),
+        ("manage", "manage.workflow"),
         ("search", "search.resource"),
         ("subscribe", None),
         ("manage", "manage.downloading"),
@@ -241,7 +244,8 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     "subscription.follow.list": (("manage", None),),
     "subscription.follow.add": (("manage", None),),
     "subscription.follow.delete": (("manage", None),),
-    # 受托管理：站点
+    # 受托管理：站点。完整配置与供搜索、订阅选择的 site.list 分开授权。
+    "site.get": (("manage", "manage.site"),),
     "site.add": (("manage", "manage.site"),),
     "site.update": (("manage", "manage.site"),),
     "site.delete": (("manage", "manage.site"),),
@@ -253,12 +257,14 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     "site.priorities.update": (("manage", "manage.site"),),
     "site.category": (("manage", "manage.site"),),
     "site.resource": (("manage", "manage.site"),),
-    "site.searchable": (("manage", "manage.site"),),
-    "site.rss": (("manage", "manage.site"),),
+    "site.searchable": (("manage", "manage.site"), ("search", "search.resource")),
+    # 订阅和工作流编辑器也需要选择 RSS 站点，普通用户只接收脱敏后的选项。
+    "site.rss": (("manage", "manage.site"), ("subscribe", None), ("manage", "manage.workflow")),
     "site.test": (("manage", "manage.site"),),
     "site.statistics": (("manage", "manage.site"),),
     "site.statistic": (("manage", "manage.site"),),
     # 受托管理：下载与整理历史
+    "download.manage": (("manage", "manage.downloading"),),
     "download.history.delete": (("manage", "manage.downloading"),),
     "transfer.history": (("manage", "manage.history"),),
     "transfer.history.delete": (("manage", "manage.history"),),

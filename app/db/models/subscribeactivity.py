@@ -27,5 +27,8 @@ class SubscribeActivity(Base):
     details: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     tracking: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
 
-    __table_args__ = (Index("ix_subscribeactivity_key_event", "activity_key", "event_id"),
-                      Index("ix_subscribeactivity_key_time", "activity_key", "started_at", "id"))
+    __table_args__ = (
+        Index("ix_subscribeactivity_key_event", "activity_key", "event_id"),
+        Index("ix_subscribeactivity_key_time", "activity_key", "started_at", "id"),
+        Index("ix_subscribeactivity_status_finished_id", "status", "finished_at", "id"),
+    )

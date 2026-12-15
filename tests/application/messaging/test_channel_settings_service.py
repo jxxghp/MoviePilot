@@ -315,6 +315,7 @@ async def test_platform_form_updates_values_without_exposing_or_overwriting_cred
     service = ChannelSettingsService(config)
     form = service.read_connection_form("qq")
     assert form.values == {"QQ_APP_ID": "app"}
+    assert form.configured_fields == ("QQ_APP_SECRET",)
     assert "QQ_GROUP_OPENID" not in form.editable_fields
     route = service.read().notifications[0]
     assert route.rules and route.rules[1].target == "old"
@@ -382,6 +383,7 @@ async def test_wechat_bot_protected_fields_and_unverified_gateway_remain_closed(
     form = service.read_connection_form("bot")
     assert form.editable_fields == ("WECHAT_BOT_SECRET",)
     assert "WECHAT_BOT_SECRET" not in form.values
+    assert form.configured_fields == ("WECHAT_BOT_SECRET",)
     await service.edit_connection("bot", ChannelConnectionEdit(
         name="bot", enabled=True, expected_revision=1, provider_config={"WECHAT_BOT_SECRET": "replacement-key"},
     ))
@@ -432,3 +434,69 @@ async def test_resource_service_rotation_requires_same_verified_platform_identit
     current = ChannelSettings.model_validate(source.state[SystemConfigKey.ChannelSettings])
     assert current.connections["first"].provider_config["TELEGRAM_TOKEN"] == "replacement"
     assert not project_runtime_channels(current)[0].enabled
+
+
+def test_connection_form_reports_configured_hidden_fields_without_leaking_values():
+    """
+    连接表单只返回已保存但未回显的隐藏字段名称，排除空白、目标、专用回调令牌、旧授权键和未知平台。
+    """
+    source = _Configuration([
+        {
+            "id": "wechat-proxy",
+            "name": "代理企业微信",
+            "type": "wechat",
+            "enabled": True,
+            "config": {
+                "WECHAT_MODE": "app",
+                "WECHAT_CORPID": "ww123",
+                "WECHAT_APP_ID": "1000010",
+                "WECHAT_PROXY": "https://wx.example.test:7777",
+                "WECHAT_APP_SECRET": "app-secret-value",
+                "WECHAT_TOKEN": "   ",
+                "WECHAT_ENCODING_AESKEY": "aes-key-value",
+                "WECHAT_ADMINS": "legacy-admin",
+            },
+        },
+        {
+            "id": "voce",
+            "name": "VoceChat",
+            "type": "vocechat",
+            "enabled": True,
+            "config": {
+                "VOCECHAT_HOST": "https://voce.example.test",
+                "VOCECHAT_API_KEY": "voce-key-value",
+                "VOCECHAT_INBOUND_TOKEN": "a" * 32,
+                "VOCECHAT_CHANNEL_ID": "10",
+            },
+        },
+        {
+            "id": "custom",
+            "name": "未知渠道",
+            "type": "custom-unknown",
+            "enabled": True,
+            "config": {"SECRET": "should-not-appear"},
+        },
+    ])
+    service = ChannelSettingsService(source)
+
+    wechat_form = service.read_connection_form("wechat-proxy")
+    assert wechat_form.values == {
+        "WECHAT_MODE": "app",
+        "WECHAT_CORPID": "ww123",
+        "WECHAT_APP_ID": "1000010",
+        "WECHAT_PROXY": "https://wx.example.test:7777",
+    }
+    assert wechat_form.editable_fields == ("WECHAT_TOKEN", "WECHAT_ENCODING_AESKEY")
+    assert wechat_form.configured_fields == ("WECHAT_APP_SECRET", "WECHAT_ENCODING_AESKEY")
+    assert "app-secret-value" not in wechat_form.model_dump_json()
+    assert "aes-key-value" not in wechat_form.model_dump_json()
+
+    voce_form = service.read_connection_form("voce")
+    assert voce_form.values == {"VOCECHAT_HOST": "https://voce.example.test"}
+    assert voce_form.configured_fields == ("VOCECHAT_API_KEY",)
+    assert "voce-key-value" not in voce_form.model_dump_json()
+
+    custom_form = service.read_connection_form("custom")
+    assert custom_form.values == {}
+    assert custom_form.editable_fields == ()
+    assert custom_form.configured_fields == ()

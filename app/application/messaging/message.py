@@ -36,6 +36,12 @@ from typing import (
 from jinja2 import Template
 
 from app.application.configuration import get_chain_runtime_config_snapshot, get_configured_system_config
+from app.application.messaging.template.context import (
+    NotificationContextBuilder,
+    NotificationFacts,
+    check_episode_range,
+    media_display_ids,
+)
 from app.application.messaging.template.render import TemplateRenderError, render_content
 from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
 from app.domain.meta.metabase import MetaBase
@@ -52,7 +58,7 @@ from app.schemas.message import Message
 from app.schemas.notification import NotificationTemplate
 from app.schemas.tmdb import TmdbEpisode
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import MUSIC_ENTITY_ALBUM, MessageType, SystemConfigKey
+from app.schemas.types import MUSIC_ENTITY_ALBUM, MediaType, MessageType, SystemConfigKey
 
 # 专辑名尾部的括号年份标记；重命名模板会独立追加 `({{year}})`，
 # 标签或目录名中自带的尾部年份若不剥离，会生成重复年份的目录名（issue #6355）
@@ -354,8 +360,12 @@ class TemplateContextBuilder:
         :return: 渲染上下文字典
         """
         context: Dict[str, Any] = {}
+        if aggregate_music_album and isinstance(meta, MetaBase):
+            check_episode_range(meta)
         self._add_episode_details(context, meta, episodes_info)
         self._add_media_info(context, mediainfo, aggregate_music_album)
+        if aggregate_music_album and mediainfo:
+            self._add_notification_media(context, mediainfo)
         self._add_transfer_info(context, transferinfo)
         self._add_torrent_info(context, torrentinfo)
         self._add_file_info(context, file_extension)
@@ -367,6 +377,22 @@ class TemplateContextBuilder:
             self._add_raw_objects(context, meta, mediainfo, torrentinfo, transferinfo, episodes_info)
 
         return {k: v for k, v in context.items() if v is not None}
+
+    @staticmethod
+    def _add_notification_media(context: dict[str, Any], media: Union[MediaInfo, MusicInfo]) -> None:
+        """
+        通知与记录预览共享详情页和主来源展示标识，不改变重命名模板的取值。
+
+        :param context: 本次通知上下文，就地补充缺失的展示字段
+        :param media: 已识别或由历史摘要恢复的媒体信息
+        """
+        if link := media.detail_link:
+            context["detail_link"] = link
+        if isinstance(media, MediaInfo):
+            for name, identifier in media_display_ids(media).items():
+                key = name.replace("_", "")
+                if key in context and context[key] is None:
+                    context[key] = identifier
 
     @staticmethod
     def _simplify_music_context(context: Dict[str, Any]) -> None:
@@ -395,6 +421,83 @@ class TemplateContextBuilder:
             cls._simplify_music_context(label)
             return label["title_year"]
         return media.title_year
+
+    @staticmethod
+    def _resolve_season_number(
+        context_season: Any,
+        media_season: Optional[int],
+    ) -> Optional[int]:
+        """
+        从上下文或媒体信息中解析单个整数季号，保留第 0 季特别篇并忽略多季区间文本。
+
+        :param context_season: 元数据已写入的季号值（如 ``"02"``、``"0"``、``2`` 或空字符串）
+        :param media_season: 媒体信息携带的整数季号
+        :return: 可用于索引季详情的整数季号；无法确定单个季号时返回 None
+        """
+        if isinstance(context_season, int) and not isinstance(context_season, bool):
+            return context_season
+        if isinstance(context_season, str):
+            stripped = context_season.strip()
+            if stripped.isdecimal():
+                return int(stripped)
+        if isinstance(media_season, int) and not isinstance(media_season, bool):
+            return media_season
+        return None
+
+    @staticmethod
+    def _format_season_poster_url(poster_path: str) -> str:
+        """
+        将季度海报原始路径或完整地址规范化为 ``w500`` 规格 URL。
+
+        :param poster_path: 非空的季度海报相对路径或完整 URL
+        :return: 可用于通知展示的 ``w500`` 海报 URL
+        """
+        if poster_path.startswith(("http://", "https://")):
+            scaled = poster_path.replace("original", "w500")
+            try:
+                return get_chain_runtime_config_snapshot().normalize_tmdb_image_url(scaled)
+            except RuntimeError:
+                return scaled
+        try:
+            resolved = get_chain_runtime_config_snapshot().tmdb_image_url(
+                poster_path,
+                file_size="w500",
+            )
+        except RuntimeError:
+            return f"https://image.tmdb.org/t/p/w500/{poster_path.removeprefix('/')}"
+        return resolved or f"https://image.tmdb.org/t/p/w500/{poster_path.removeprefix('/')}"
+
+    @classmethod
+    def _resolve_season_poster(
+        cls,
+        mediainfo: MediaInfo,
+        season_number: Optional[int],
+    ) -> str:
+        """
+        解析当前电视剧季度的 ``w500`` 海报地址，缺失或电影场景回退到整体海报。
+
+        优先从 ``mediainfo.season_info`` 匹配目标季号的 ``poster_path``；相对路径按当前实例
+        配置的 TMDB 图片域名拼接 ``w500`` 规格，完整地址统一缩放为 ``w500``。
+
+        :param mediainfo: 当前媒体信息
+        :param season_number: 当前季号；为空或非电视剧时直接回退到整体海报
+        :return: 季度海报完整 URL；不可用时回退到 ``mediainfo.get_poster_image()``
+        """
+        fallback = mediainfo.get_poster_image()
+        if mediainfo.type != MediaType.TV or season_number is None or not mediainfo.season_info:
+            return fallback
+        for item in mediainfo.season_info:
+            if not isinstance(item, dict):
+                continue
+            item_season = item.get("season_number")
+            if not isinstance(item_season, int) or isinstance(item_season, bool):
+                continue
+            if item_season != season_number:
+                continue
+            raw_poster = item.get("poster_path")
+            if isinstance(raw_poster, str) and (poster_path := raw_poster.strip()):
+                return cls._format_season_poster_url(poster_path)
+        return fallback
 
     @classmethod
     def _add_media_info(
@@ -509,6 +612,7 @@ class TemplateContextBuilder:
         }
 
         _meta_season = context.get("season")
+        season_number = cls._resolve_season_number(_meta_season, mediainfo.season)
         media_info = {
             # 类型
             "type": (mediainfo.type.value if mediainfo.type else ""),
@@ -518,6 +622,8 @@ class TemplateContextBuilder:
             "vote_average": mediainfo.vote_average,
             # 海报
             "poster": mediainfo.get_poster_image(),
+            # 当前季海报（缺失或电影场景回退到整体海报）
+            "season_poster": cls._resolve_season_poster(mediainfo, season_number),
             # 背景图
             "backdrop": mediainfo.get_backdrop_image(),
             # 季年份根据season值获取
@@ -678,41 +784,27 @@ class TemplateContextBuilder:
         """
         if not torrentinfo:
             return
-        size: Union[str, int] = 0
-        if torrentinfo.size:
-            if str(torrentinfo.size).replace(".", "").isdigit():
-                size = size_tools.format_compact_size(torrentinfo.size)
-            else:
-                size = str(torrentinfo.size)
-        else:
-            size = 0
-
         if torrentinfo.description:
             torrentinfo.description = TemplateContextBuilder.torrent_description(torrentinfo.description)
-
-        torrent_info = {
-            # 种子标题
-            "torrent_title": torrentinfo.title,
-            # 发布时间
-            "pubdate": torrentinfo.pubdate,
-            # 免费剩余时间
-            "freedate": torrentinfo.freedate_diff,
-            # 做种数
-            "seeders": torrentinfo.seeders,
-            # 促销信息
-            "volume_factor": torrentinfo.volume_factor,
-            # 是否受下载后必须做种的 Hit&Run 规则约束
-            "hit_and_run": "是" if torrentinfo.hit_and_run else "否",
-            # 种子标签
-            "labels": ' '.join(torrentinfo.labels),
-            # 描述
-            "description": torrentinfo.description,
-            # 站点名称
-            "site_name": torrentinfo.site_name,
-            # 种子大小
-            "size": size,
-        }
-        context.update(torrent_info)
+        size: Optional[Union[str, int]] = None
+        if torrentinfo.size:
+            text = str(torrentinfo.size)
+            size = size_tools.format_compact_size(torrentinfo.size) if text.replace(".", "").isdigit() else text
+        elif torrentinfo.size is not None:
+            size = 0
+        context.update(
+            torrent_title=torrentinfo.title,
+            description=torrentinfo.description,
+            site_name=torrentinfo.site_name,
+            torrent_page_url=torrentinfo.page_url,
+            pubdate=torrentinfo.pubdate,
+            freedate=torrentinfo.freedate_diff,
+            seeders=torrentinfo.seeders,
+            volume_factor=torrentinfo.volume_factor,
+            hit_and_run=None if torrentinfo.hit_and_run is None else ("是" if torrentinfo.hit_and_run else "否"),
+            labels=" ".join(torrentinfo.labels) if torrentinfo.labels is not None else None,
+            size=size,
+        )
 
     @staticmethod
     def _add_transfer_info(context: Dict[str, Any], transferinfo: Optional[TransferInfo]) -> None:
@@ -721,13 +813,12 @@ class TemplateContextBuilder:
         """
         if not transferinfo:
             return
-        ctx = {
-            "transfer_type": transferinfo.transfer_type,
-            "file_count": transferinfo.file_count,
-            "total_size": size_tools.format_compact_size(transferinfo.total_size or 0),
-            "err_msg": transferinfo.message,
-        }
-        context.update(ctx)
+        context.update(
+            transfer_type=transferinfo.transfer_type,
+            file_count=transferinfo.file_count,
+            total_size=size_tools.format_compact_size(transferinfo.total_size or 0),
+            err_msg=transferinfo.message,
+        )
 
     @staticmethod
     def _add_file_info(context: Dict[str, Any], file_extension: Optional[str]) -> None:
@@ -827,6 +918,7 @@ class TemplateHelper(metaclass=SingletonClass):
         初始化模板上下文构建器和短期渲染缓存。
         """
         self.builder = TemplateContextBuilder()
+        self.notification_builder = NotificationContextBuilder(self.builder)
         self.cache = TTLCache(region="notification", maxsize=100, ttl=600)
 
     @staticmethod
@@ -1078,7 +1170,8 @@ class MessageTemplateHelper:
         scene = message.ctype.value if message.ctype else "unknown"
         try:
             helper = TemplateHelper()
-            context = helper.builder.build(aggregate_music_album=True, **kwargs)
+            facts = args[0] if args and isinstance(args[0], NotificationFacts) else None
+            context = helper.notification_builder.build(message.ctype, facts, **kwargs)
             rendered = MessageTemplateHelper._render_scene(message, context, scene)
         except Exception:
             # 通知在业务提交前冻结，上游展示数据异常不能中断下载历史或订阅写入。

@@ -63,7 +63,7 @@ class DownloadProcessingOwner(_DownloadOwnerBase):
             torrentinfo=torrent,
             download_episodes=download_episodes,
             username=username,
-            current_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            current_time=datetime.now(),
         )
 
     def _submit_download_added_task(

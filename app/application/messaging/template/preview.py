@@ -2,23 +2,43 @@
 通知模板管理的只读上下文、完整草稿预览和显式试发用例。
 """
 
+import json
 import re
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Any, Optional, Union
+from copy import copy
+from typing import Any, Optional, Union, cast
 
+from app.application.classification.reference import (
+    EffectiveClassificationSnapshot,
+    persisted_classification_snapshot,
+    subscription_classification_override,
+)
 from app.application.configuration import get_chain_runtime_config_snapshot
 from app.application.history import HistoryQueryService
-from app.application.messaging.message import TemplateContextBuilder
-from app.application.messaging.template.context import project_context
+from app.application.messaging.message import TemplateContextBuilder, TemplateHelper
+from app.application.messaging.template.context import (
+    MAX_CONTEXT_ITEMS,
+    NotificationFacts,
+    TemplateSnapshot,
+    check_episode_range,
+    media_display_ids,
+)
 from app.application.messaging.template.contract import TemplateChannelFormatPort
 from app.application.messaging.template.defaults import DEFAULT_TEMPLATES
 from app.application.messaging.template.render import TemplateRenderError, render_content
+from app.application.messaging.template.sandbox import is_template_variable
+from app.application.subscription.contract import (
+    SubscriptionSnapshot,
+    build_subscribe_meta,
+    resolve_subscribe_media_type,
+)
 from app.application.subscription.query import SubscriptionQueryService
-from app.domain.context import MediaInfo, MusicInfo
+from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
 from app.domain.html import TelegramRichHtmlError
+from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.meta.metavideo import MetaVideo
-from app.foundation.size import format_compact_size
+from app.schemas.file import FileItem
 from app.schemas.history import DownloadHistory, TransferHistory
 from app.schemas.message import Message
 from app.schemas.notification import (
@@ -35,6 +55,8 @@ from app.schemas.notification import (
     TemplateTestResponse,
 )
 from app.schemas.subscribe import Subscribe
+from app.schemas.tmdb import TmdbEpisode
+from app.schemas.transfer import TransferInfo
 from app.schemas.types import ContentType, MediaType, MessageType
 
 # 来源由通知场景固定决定，客户端只展示来源名称。
@@ -50,21 +72,12 @@ _MESSAGE_TYPES = {
     ContentType.DownloadAdded: MessageType.Download,
     ContentType.OrganizeSuccess: MessageType.Organize,
 }
-# 只开放展示字段；身份、路径、Cookie、配置和投递绑定均不进入模板变量。
-_PUBLIC_FIELDS = frozenset({
-    "title", "name", "title_year", "year", "type", "season", "season_fmt", "season_episode",
-    "download_episodes", "site_name", "torrent_title", "description", "overview", "vote_average",
-    "category", "file_count", "total_size", "size", "err_msg", "msgstr", "resource_term",
-    "artist", "artists", "album", "album_artist", "track_number", "disc_number", "total_tracks",
-    "audio_specs", "audio_format", "audio_quality", "audio_lossless", "bit_depth", "sample_rate", "bitrate",
-    "actors", "pubdate", "freedate", "seeders", "volume_factor", "hit_and_run", "labels", "poster", "backdrop",
-})
+_Record = Union[Subscribe, DownloadHistory, TransferHistory]
+_RecognizeMedia = Callable[[MetaVideo | MetaMusic], Awaitable[MediaInfo | MusicInfo | None]]
+_EPISODE_INTERVAL = re.compile(r"E(\d+)(?:-E(\d+))?")
 
 
-_OBJECT_ROOTS = frozenset({"__meta__", "__mediainfo__", "__torrentinfo__", "__transferinfo__"})
-
-
-def _object_variables(value: dict[str, Any], path: str) -> list[str]:
+def _object_variables(value: dict[Union[str, int], Any], path: str) -> list[str]:
     """
     只从已安全投影的记录快照生成属性路径，不遍历业务对象或方法。
 
@@ -74,29 +87,48 @@ def _object_variables(value: dict[str, Any], path: str) -> list[str]:
     """
     result = []
     for name, item in value.items():
-        child = f"{path}.{name}"
+        if item is None:
+            continue
+        # 点号优先读取字典方法，特殊键和整数键必须按原始类型索引。
+        if isinstance(name, str) and name.isidentifier() and name not in vars(dict):
+            child = f"{path}.{name}"
+        else:
+            child = f"{path}[{json.dumps(name, ensure_ascii=False)}]"
         if isinstance(item, dict):
             result.extend(_object_variables(item, child))
-        elif item is not None and _safe_value(item):
+        else:
             result.append(child)
     return result
 
 
-def _variables(context: dict[str, Any] | None = None) -> list[str]:
+# 只把当前已投影上下文中的路径用于编辑器自动补全；空上下文目录即为空。
+def _variables(context: Optional[dict[str, Any]] = None) -> list[str]:
     """
-    返回公开变量路径目录；嵌套路径仅来自当前受控上下文，实际值由快照提供。
+    返回当前实际投影的数据和对象字段路径，不维护静态模板变量名单。
+
+    :param context: 当前独立投影后的展示上下文
+    :return: 有界标量根路径及已安全化的嵌套属性路径
     """
-    values = context or {}
-    result = sorted(_PUBLIC_FIELDS)
-    for root in sorted(_OBJECT_ROOTS):
-        if isinstance(values.get(root), dict):
-            result.extend(_object_variables(values[root], root))
-    return result
+    if not context:
+        return []
+    roots: list[str] = []
+    paths: list[str] = []
+    for name, value in context.items():
+        if value is None or not is_template_variable(name):
+            continue
+        if isinstance(value, dict):
+            paths.extend(_object_variables(value, name))
+        else:
+            roots.append(name)
+    roots.sort()
+    paths.sort()
+    roots.extend(paths)
+    return roots
 
 
 def _safe_value(value: object) -> bool:
     """
-    只允许有界公开标量和标量列表，不接受任意对象或嵌套映射。
+    限制预览覆盖值的标量与列表规模，不接受任意对象或嵌套映射。
     """
     if value is None or isinstance(value, (bool, int, float)):
         return True
@@ -108,31 +140,38 @@ def _safe_value(value: object) -> bool:
     )
 
 
-def _record_media(data: dict[str, Any], title: str, season: int | None) -> MediaInfo | MusicInfo:
+def _record_media(record: _Record, season: Optional[int] = None) -> MediaInfo | MusicInfo:
     """
-    从记录已保存的媒体摘要构造独立值对象，复用正式上下文的派生规则。
+    从记录构造本地媒体摘要，用于候选标签和识别失败时的展示。
 
-    :param data: 公开记录 DTO 的 JSON 值
-    :param title: 记录保存的媒体标题
-    :param season: 记录保存或季号文本确定的单季
-    :return: 不加载外部元数据的媒体值对象
+    :param record: 订阅、下载或整理记录
+    :param season: 记录中的首季，特别篇保留零值
+    :return: 不含订阅筛选条件的媒体摘要
     """
-    if data.get("type") == MediaType.MUSIC.value:
-        year = data.get("year")
-        fields = {name: data[name] for name in (
-            "music_type", "total_tracks", "audio_format", "audio_lossless", "bit_depth", "sample_rate", "bitrate",
-        ) if data.get(name) is not None}
-        return MusicInfo(
-            title=title, year=int(year) if year and str(year).isdecimal() else None,
-            media_source=data.get("media_source"), media_id=data.get("media_id"),
-            cover_url=data.get("poster") or data.get("image") or data.get("backdrop"), **fields,
+    title = _record_title(record)
+    poster = record.image if isinstance(record, TransferHistory) else record.poster
+    backdrop = record.backdrop if isinstance(record, Subscribe) else record.image
+    if record.type == MediaType.MUSIC.value:
+        media = MusicInfo(
+            title=title, year=int(record.year) if record.year and record.year.isdecimal() else None,
+            media_source=record.media_source, media_id=record.media_id,
+            cover_url=poster or backdrop, total_tracks=getattr(record, "total_tracks", None),
         )
-    media_type = next((item for item in MediaType if item.value == data.get("type")), None)
+        if record.music_type:
+            media.music_type = record.music_type
+        if isinstance(record, TransferHistory):
+            media.audio_format = record.audio_format
+            media.audio_lossless = record.audio_lossless
+            media.bit_depth = record.bit_depth
+            media.sample_rate = record.sample_rate
+            media.bitrate = record.bitrate
+        return media
     return MediaInfo(
-        title=title, year=data.get("year"), season=season, type=media_type,
-        media_source=data.get("media_source"), media_id=data.get("media_id"),
-        vote_average=data.get("vote") or 0, overview=data.get("description"), category=data.get("category") or "",
-        poster_path=data.get("poster"), backdrop_path=data.get("backdrop") or data.get("image"),
+        title=title, year=record.year, season=season, type=next((item for item in MediaType if item.value == record.type), None),
+        media_source=record.media_source, media_id=record.media_id,
+        vote_average=(record.vote or 0) if isinstance(record, Subscribe) else 0,
+        overview=record.description if isinstance(record, Subscribe) else None,
+        poster_path=poster, backdrop_path=backdrop,
     )
 
 
@@ -196,7 +235,7 @@ def _record_option(record: Union[Subscribe, DownloadHistory, TransferHistory]) -
     :return: 标识、媒体类型及展示标签
     """
     music = _record_music(record)
-    media = music[0] if music else _record_media({"type": record.type, "year": record.year}, _record_title(record), None)
+    media = music[0] if music else _record_media(record)
     label = (
         TemplateContextBuilder().build(mediainfo=media, meta=music[1], aggregate_music_album=True)["title_year"]
         if music else TemplateContextBuilder.media_label(media)
@@ -207,93 +246,241 @@ def _record_option(record: Union[Subscribe, DownloadHistory, TransferHistory]) -
     return TemplateContextOption(id=str(record.id), label=label, media_type=record.type)
 
 
-def _transfer_context(record: TransferHistory) -> dict[str, Any]:
+def _history_file_item(data: object, path: Optional[str], storage: Optional[str]) -> Optional[FileItem]:
     """
-    从整理清单和源文件项恢复有记录的统计值及公开对象字段。
+    从整理记录还原文件项，让历史和实时文件共用同一套字段排除规则。
+
+    :param data: 历史文件项快照
+    :param path: 旧记录单独保存的路径
+    :param storage: 历史存储实例标识
+    :return: 已保存的文件项，未记录时返回 None
+    """
+    if not isinstance(data, dict) and not path:
+        return None
+    item = dict(data) if isinstance(data, dict) else {}
+    if not item.get("path"):
+        item["path"] = path
+    if storage and not item.get("storage"):
+        item["storage"] = storage
+    return FileItem.model_validate(item)
+
+
+def _record_transfer(record: TransferHistory) -> TransferInfo:
+    """
+    用整理清单和文件项补充正式整理结果，缺少统计值时沿用模型默认值。
 
     :param record: 成功整理历史
-    :return: 扁平统计值及不含路径的整理快照
+    :return: 用于模板预览和试发的整理结果
     """
+    transfer = TransferInfo(
+        success=record.status, message=record.errmsg, transfer_type=record.mode,
+        fileitem=_history_file_item(record.src_fileitem, record.src, record.src_storage),
+        target_item=_history_file_item(record.dest_fileitem, record.dest, record.dest_storage),
+    )
     item = record.src_fileitem if isinstance(record.src_fileitem, dict) else {}
-    fileitem = {key: item[key] for key in ("type", "name", "size") if item.get(key) is not None}
-    facts: dict[str, Any] = {"success": record.status, "message": record.errmsg, "transfer_type": record.mode}
-    if fileitem:
-        facts["fileitem"] = fileitem
-    if isinstance(record.files, list) and record.files:
-        facts["file_count"] = len(record.files)
-    elif item.get("type") == "file" or (item.get("type") is None and item.get("size") is not None):
-        facts["file_count"] = 1
-    context: dict[str, Any] = {}
-    if "file_count" in facts:
-        context["file_count"] = facts["file_count"]
     size = item.get("size")
     if type(size) is int and size >= 0:
-        facts["total_size"] = size
-        context["total_size"] = format_compact_size(size)
-    context["__transferinfo__"] = {key: value for key, value in facts.items() if value is not None}
-    return context
+        transfer.total_size = size
+    files = record.files
+    if isinstance(files, list) and files:
+        transfer.file_count = len(files)
+        if all(isinstance(path, str) for path in files):
+            transfer.file_list = cast(list[str], files)
+    elif item.get("type") == "file" or (item.get("type") is None and size is not None):
+        transfer.file_count = 1
+    return transfer
 
 
-def _record_context(record: Subscribe | DownloadHistory | TransferHistory) -> dict[str, Any]:
+def _recognition_meta(record: _Record, media: MediaInfo | MusicInfo) -> MetaVideo | MetaMusic | None:
     """
-    将记录摘要交给正式构建器派生字段，再返回同形的安全对象展示快照。
+    从明确的媒体身份生成独立的缓存查询参数，识别模块对参数的修改不影响资源解析结果。
 
-    :param record: 查询服务返回的公开 DTO；不遍历 ORM、身份或任意模型属性
-    :return: 公开扁平变量与可用对象入口，缺失历史字段不从外部补查
+    :param record: 提供剧集组或音乐实体类型的记录
+    :param media: 本地媒体摘要
+    :return: 可按 ID 识别的参数，身份不完整时不进行名称搜索
     """
-    data = record.model_dump(mode="json")
+    if not media.media_source or not media.media_id:
+        return None
+    if isinstance(media, MusicInfo):
+        if record.music_type not in ("recording", "album"):
+            return None
+        return MetaMusic(title=media.title, year=media.year, media_source=media.media_source,
+                         media_id=media.media_id, music_type=record.music_type)
+    if media.type not in (MediaType.MOVIE, MediaType.TV):
+        return None
+    meta = MetaVideo(media.title or "")
+    meta.type = media.type
+    meta.year = media.year
+    meta.begin_season = media.season
+    meta.media_source = media.media_source
+    meta.media_id = media.media_id
+    meta.episode_group = record.episode_group
+    return meta
+
+
+def _merge_media(summary: MediaInfo | MusicInfo, result: MediaInfo | MusicInfo | None) -> MediaInfo | MusicInfo:
+    """
+    优先使用同一媒体的识别结果，保留记录的季号、实测音频参数和来源缺少的展示值。
+
+    :param summary: 本地记录摘要
+    :param result: 按来源和 ID 查询到的媒体，可能由识别缓存共享
+    :return: 不修改缓存的本次预览媒体对象
+    """
+    if not result or result.type != summary.type or (result.media_source, result.media_id) != (
+        summary.media_source, summary.media_id,
+    ):
+        return summary
+    media = copy(result)
+    media.title = media.title or summary.title
+    media.year = media.year or summary.year
+    if isinstance(media, MediaInfo) and isinstance(summary, MediaInfo):
+        if summary.season is not None:
+            media.season = summary.season
+        media.overview = media.overview or summary.overview
+        media.vote_average = media.vote_average or summary.vote_average
+        media.backdrop_path = media.backdrop_path or summary.backdrop_path
+        media.poster_path = media.poster_path or summary.poster_path
+    elif isinstance(media, MusicInfo) and isinstance(summary, MusicInfo):
+        if media.music_type != summary.music_type:
+            return summary
+        media.cover_url = media.cover_url or summary.cover_url
+        media.total_tracks = media.total_tracks or summary.total_tracks
+        for name in ("audio_format", "audio_lossless", "bit_depth", "sample_rate", "bitrate"):
+            if (value := getattr(summary, name)) is not None:
+                setattr(media, name, value)
+    return media
+
+
+def _record_classification(scene: ContentType, record: _Record, media: MediaInfo | MusicInfo) -> None:
+    """
+    活动订阅按稳定标识解析人工覆盖，已完成业务按记录恢复当时的生效分类。
+
+    :param scene: 区分当前订阅和已完成订阅
+    :param record: 带分类标识和兼容路径的公开记录
+    :param media: 本次预览独占的媒体副本，缺少分类事实时保留识别推荐
+    """
+    path = record.category if isinstance(record, TransferHistory) else record.media_category
+    if scene == ContentType.SubscribeAdded:
+        override = subscription_classification_override(
+            category_id=record.media_category_id, path_snapshot=path, media_type=media.type,
+        )
+        if not override:
+            return
+        snapshot = EffectiveClassificationSnapshot(
+            category_id=override.category_id, category_path=tuple(override.category_path), source=override.source,
+        )
+    else:
+        snapshot = persisted_classification_snapshot(
+            category_id=record.media_category_id, category_path=path, rule_id=record.classification_rule_id,
+            policy_revision=record.classification_policy_revision, source=record.classification_source,
+        )
+    snapshot.apply_to(media)
+
+
+def _subscription_meta(record: Subscribe) -> MetaBase | None:
+    """
+    按正式订阅的解析规则还原展示元数据。旧记录没有名称或类型无效时只使用媒体摘要。
+
+    :param record: 当前或已完成订阅的公开记录
+    :return: 仅由标题、年份、季号和媒体身份生成的元数据
+    """
+    if not record.name or record.id is None or (record.type and resolve_subscribe_media_type(record.type) is None):
+        return None
+    return build_subscribe_meta(SubscriptionSnapshot(
+        id=record.id, name=record.name, year=record.year, type=record.type, season=record.season,
+        media_source=record.media_source, media_id=record.media_id, music_type=record.music_type,
+        total_tracks=record.total_tracks,
+    ))
+
+
+def _restore_episodes(meta: MetaVideo, text: str) -> None:
+    """
+    还原历史中的单集、连续区间和顿号分隔的选集。先累计所有区间的实际长度，再展开离散清单。
+
+    :param meta: 待补充集号的资源解析结果
+    :param text: 下载选集或整理集号文本，非标准历史值不覆盖解析结果
+    :raises ValueError: 累计集数超出通知上下文限制
+    """
+    if "、" not in text:
+        if match := _EPISODE_INTERVAL.fullmatch(text):
+            meta.set_episode([part for part in match.groups() if part])
+        return
+    if text.count("、") >= MAX_CONTEXT_ITEMS:
+        raise ValueError("模板季集区间超过限制")
+    ranges = []
+    count = 0
+    for part in text.split("、"):
+        match = _EPISODE_INTERVAL.fullmatch(part)
+        if not match:
+            return
+        start = int(match[1])
+        end = int(match[2] or match[1])
+        if end < start:
+            return
+        count += end - start + 1
+        if count > MAX_CONTEXT_ITEMS:
+            raise ValueError("模板季集区间超过限制")
+        ranges.append(range(start, end + 1))
+    meta.set_episode_list([number for interval in ranges for number in interval])
+
+
+def _history_meta(record: DownloadHistory | TransferHistory) -> MetaVideo | None:
+    """
+    保留文件名解析的资源信息，整理时优先使用实际写入历史的季集编号。
+
+    :param record: 下载或成功整理历史
+    :return: 影视资源元数据，下载选集不覆盖资源本身的集数
+    """
+    if record.type == MediaType.MUSIC.value:
+        return None
+    source = _record_source_name(record)
+    if not record.seasons and not record.episodes and (
+        isinstance(record, DownloadHistory) or record.type != MediaType.TV.value
+    ):
+        return MetaVideo(source) if source else None
+    meta = MetaVideo(source or "")
+    meta.type = MediaType.TV
+    if seasons := re.fullmatch(r"S(\d+)(?:-S(\d+))?", record.seasons or ""):
+        meta.set_season([part for part in seasons.groups() if part])
+    # 下载历史合并了选集和资源集数，只有种子名无法提供集号时才用记录补齐。
+    if record.episodes and (isinstance(record, TransferHistory) or meta.begin_episode is None):
+        _restore_episodes(meta, record.episodes)
+    return meta
+
+
+def _record_context(
+    scene: ContentType, record: _Record, media: MediaInfo | MusicInfo, meta: MetaBase | None,
+    episodes: list[TmdbEpisode] | None = None,
+) -> dict[str, Any]:
+    """
+    复用正式构建器派生媒体字段，只补充场景独有的历史事实。
+
+    :param scene: 决定订阅完成后缀的通知场景
+    :param record: 已选记录，不将其身份绑定复制到待发送消息
+    :param media: 补全后的媒体或本地摘要
+    :param meta: 订阅、资源或已保存的音乐元数据
+    :param episodes: 整理记录对应季的剧集详情
+    :return: 供手填值覆盖和统一投影的通知上下文
+    """
+    _record_classification(scene, record, media)
+    builder = TemplateHelper().notification_builder
     if isinstance(record, Subscribe):
-        # 订阅保存的是格式和音质筛选条件，不能作为媒体的实际音频参数。
-        data.pop("audio_format", None)
-        data.pop("audio_quality", None)
-    title = _record_title(record)
-    season_match = re.search(r"S(\d+)", data.get("seasons") or "")
-    season = data.get("season")
-    if season is None and season_match:
-        season = int(season_match.group(1))
-    if isinstance(record, TransferHistory):
-        data["poster"] = data.get("image")
-    elif isinstance(record, DownloadHistory):
-        data["category"] = record.media_category
-    music = _record_music(record)
-    media = music[0] if music else _record_media(data, title, season)
-    context = {key: value for key, value in data.items() if key in _PUBLIC_FIELDS and _safe_value(value)}
-    aliases = {
-        "site_name": "torrent_site", "torrent_title": "torrent_name",
-        "overview": "description", "vote_average": "vote", "download_episodes": "episodes", "err_msg": "errmsg",
-    }
-    for key, source in aliases.items():
-        if data.get(source) is not None and _safe_value(data[source]):
-            context[key] = data[source]
-    seasons = data.get("seasons") or (f"S{season:02d}" if season is not None else "")
-    if seasons:
-        context["season_fmt"] = seasons
-    if isinstance(record, Subscribe):
-        context["msgstr"] = "洗版" if record.best_version else "订阅"
-    source_name = _record_source_name(record)
-    meta = music[1] if music else (
-        MetaVideo(source_name) if source_name and data.get("type") != MediaType.MUSIC.value else None
+        return builder.build(
+            scene, NotificationFacts(best_version=record.best_version),
+            meta=meta, mediainfo=media, username=record.username,
+        )
+    if isinstance(record, DownloadHistory):
+        torrent = TorrentInfo(
+            title=record.torrent_name, site_name=record.torrent_site, description=record.torrent_description,
+        )
+        return builder.build(
+            scene, meta=meta, mediainfo=media, torrentinfo=torrent, username=record.username,
+            current_time=record.date, download_episodes=record.episodes,
+        )
+    return builder.build(
+        scene, NotificationFacts(),
+        meta=meta, mediainfo=media, transferinfo=_record_transfer(record), episodes_info=episodes, current_time=record.date,
     )
-    if seasons or data.get("episodes"):
-        season_prefix = seasons or (meta.season if isinstance(meta, MetaVideo) else "")
-        context["season_episode"] = f"{season_prefix}{data.get('episodes') or ''}"
-    if music:
-        # 快照有完整媒体字段时交给正式构建器派生，避免顶层摘要覆盖专辑标题和简体转换。
-        for key in ("title", "name", "year", "type", "poster", "backdrop"):
-            context.pop(key, None)
-    built = TemplateContextBuilder().build(
-        mediainfo=media, meta=meta,
-        aggregate_music_album=True, **context,
-    )
-    if isinstance(record, TransferHistory):
-        built.update(_transfer_context(record))
-    elif isinstance(record, DownloadHistory):
-        torrent = {"title": record.torrent_name, "site_name": record.torrent_site}
-        if record.torrent_description is not None:
-            description = TemplateContextBuilder.torrent_description(record.torrent_description)
-            torrent["description"] = built["description"] = description
-        built["__torrentinfo__"] = {key: value for key, value in torrent.items() if value is not None}
-    return project_context({key: value for key, value in built.items() if key in _PUBLIC_FIELDS or key in _OBJECT_ROOTS})
 
 
 class NotificationTemplatePreviewService:
@@ -306,6 +493,8 @@ class NotificationTemplatePreviewService:
         *,
         subscriptions: SubscriptionQueryService,
         history: HistoryQueryService,
+        recognize: _RecognizeMedia,
+        season_episodes: Callable[[int, int, str | None], Awaitable[list[TmdbEpisode]]],
         send: Callable[[Message], Awaitable[None]],
         formatter: TemplateChannelFormatPort,
     ) -> None:
@@ -314,11 +503,15 @@ class NotificationTemplatePreviewService:
 
         :param subscriptions: 当前订阅与订阅历史公开查询服务
         :param history: 下载与整理历史公开查询服务
+        :param recognize: 按选中记录的媒体身份查询详情，复用识别缓存
+        :param season_episodes: 按 TMDB 标识、季号和剧集组读取整理通知的剧集详情
         :param send: 显式测试才调用的实际通知入口
         :param formatter: 正式渠道的无发送正文选择与编码接口
         """
         self._subscriptions = subscriptions
         self._history = history
+        self._recognize = recognize
+        self._season_episodes = season_episodes
         self._send = send
         self._formatter = formatter
 
@@ -335,7 +528,7 @@ class NotificationTemplatePreviewService:
                 key: value for key, value in DEFAULT_TEMPLATES[scene.value].items()
                 if key in {"title", "text", "rich_message"}
             }),
-            source_label=_SOURCE_LABELS[scene], variables=_variables(),
+            source_label=_SOURCE_LABELS[scene], variables=[],
         )
 
     async def describe_with_default(self, scene: ContentType) -> TemplateContextDescription:
@@ -406,24 +599,62 @@ class NotificationTemplatePreviewService:
             page=page, count=count, media_type=media_type, keyword=keyword, latest_only=latest_only,
         )
 
+    async def _selected_context(self, scene: ContentType, record: _Record) -> tuple[dict[str, Any], Optional[str]]:
+        """
+        只对已选记录补查媒体。完整音乐快照优先，旧记录和不可识别的媒体保留本地展示。
+
+        :param scene: 当前通知场景
+        :param record: 当前场景已按主键读取的记录
+        :return: 尚未应用手动覆盖值的上下文和匹配媒体的优先通知图片
+        """
+        if music := _record_music(record):
+            return _record_context(scene, record, *music), None
+        meta: MetaBase | None
+        if isinstance(record, Subscribe):
+            meta = _subscription_meta(record)
+            season = record.season
+        else:
+            meta = _history_meta(record)
+            season = meta.begin_season if meta else None
+        if meta is not None:
+            check_episode_range(meta)
+        media = _record_media(record, season)
+        query = _recognition_meta(record, media)
+        image = None
+        if query is not None:
+            result = await self._recognize(query)
+            merged = _merge_media(media, result)
+            if merged is not media and result is not None:
+                # 系统图片优先使用识别结果的海报，模板背景图仍可单独回退到记录。
+                image = result.get_message_image()
+            media = merged
+        episodes = None
+        if isinstance(record, TransferHistory) and isinstance(media, MediaInfo) and media.type == MediaType.TV:
+            tmdb_id = media_display_ids(media)["tmdb_id"]
+            if tmdb_id:
+                # 与正式整理一致，季号未知时使用第一季，特别篇保留第零季。
+                number = media.season if media.season is not None else 1
+                episodes = await self._season_episodes(tmdb_id, number, record.episode_group or media.episode_group)
+        return _record_context(scene, record, media, meta, episodes), image
+
     async def _context(
         self, scene: ContentType, selection: TemplateContextSelection,
-    ) -> tuple[dict[str, Any], Subscribe | DownloadHistory | TransferHistory | None]:
+    ) -> tuple[TemplateSnapshot, Message]:
         """
         校验覆盖值后，从当前场景的固定来源按主键加载记录；不复制投递身份。
 
-        合并覆盖值后复用正式安全投影，渲染和悬浮快照共享同一份独立 JSON 上下文。
+        合并覆盖值后生成有界变量目录，渲染按每个字段实际需要的根变量检查规模。
 
         :param scene: 当前通知场景
         :param selection: 真实记录引用和允许的公开覆盖值
-        :return: 合并投影后的展示上下文，以及用于系统图片和详情入口的记录
+        :return: 合并投影后的展示上下文，以及不受手填值影响的系统消息
         :raises ValueError: 记录或覆盖值无效，或合并上下文超过安全限制
         """
         overrides = selection.overrides
-        if (len(overrides) > len(_PUBLIC_FIELDS) or set(overrides) - _PUBLIC_FIELDS
-                or any(not _safe_value(value) for value in overrides.values())):
-            raise ValueError("上下文覆盖值包含未开放变量或超过允许规模")
+        if len(overrides) > 1000 or any(not _safe_value(value) for value in overrides.values()):
+            raise ValueError("上下文覆盖值类型不受支持或超过允许规模")
         context: dict[str, Any] = {}
+        image = None
         record: Subscribe | DownloadHistory | TransferHistory | None = None
         if selection.record_id is not None:
             try:
@@ -444,35 +675,38 @@ class NotificationTemplatePreviewService:
                     record = None
             if record is None:
                 raise ValueError("上下文记录不存在，请重新选择")
-            context = _record_context(record)
+            context, image = await self._selected_context(scene, record)
         if not context and not overrides:
             raise ValueError("请选择真实记录或输入公开上下文覆盖值")
+        base = self._system_message(scene, record, context.get("__mediainfo__"), image)
         context.update(overrides)
-        return project_context(context), record
+        return TemplateSnapshot(context, overrides), base
 
     @staticmethod
     def _system_message(
-        scene: ContentType, record: Subscribe | DownloadHistory | TransferHistory | None,
+        scene: ContentType, record: _Record | None, media: MediaInfo | MusicInfo | None, image: Optional[str],
     ) -> Message:
         """
         系统图片和详情入口独立于可编辑变量，不继承所选记录的投递身份。
         """
         config = get_chain_runtime_config_snapshot()
-        data = record.model_dump(mode="json") if record is not None else {}
         if scene == ContentType.DownloadAdded:
             link = config.downloading_url
         elif scene == ContentType.OrganizeSuccess:
             link = config.history_url
-        elif data.get("type") == "电视剧":
+        elif record and record.type == MediaType.TV.value:
             link = config.television_subscribe_url
-        elif data.get("type") == "音乐":
+        elif record and record.type == MediaType.MUSIC.value:
             link = config.music_subscribe_url
         else:
             link = config.movie_subscribe_url
-        return Message(
-            ctype=scene, mtype=_MESSAGE_TYPES[scene], link=link,
-            image=data.get("backdrop") or data.get("image") or data.get("poster"), poster=data.get("poster"),
-        )
+        image = image or (media.get_message_image() if media else None)
+        poster = media.get_poster_image() if media else None
+        if isinstance(record, DownloadHistory):
+            # 旧音乐快照可能没有封面，仍可使用下载历史中单独保存的图片。
+            image = image or record.image or record.poster
+            poster = poster or record.poster
+        return Message(ctype=scene, mtype=_MESSAGE_TYPES[scene], link=link, image=image or None, poster=poster or None)
 
     async def _render(self, request: TemplatePreviewRequest) -> tuple[TemplatePreviewResponse, Message | None]:
         """
@@ -481,10 +715,10 @@ class NotificationTemplatePreviewService:
         HTML 富文本及其拒绝后的纯文本回退均不消费普通系统图片。
         最终预览格式为普通图文时，仍展示该分支使用的系统单图。
         """
-        context, record = await self._context(request.template_type, request.context)
-        base = self._system_message(request.template_type, record)
+        snapshot, base = await self._context(request.template_type, request.context)
+        context = snapshot.values
         try:
-            rendered = render_content(base, request.template, context, validate_draft=True)
+            rendered = render_content(base, request.template, snapshot, validate_draft=True)
             source, rich_message_format, fallback_text = self._formatter.rich_payload(rendered)
             # 无论当前编辑视图如何，完整草稿的富文本编码都必须可用。
             chunks = self._formatter.encode(source, rich_message_format) if source else []
@@ -493,7 +727,7 @@ class NotificationTemplatePreviewService:
         except TemplateRenderError as error:
             return TemplatePreviewResponse(
                 valid=False, empty=True, errors=[error.diagnostic], variables=_variables(context),
-                variable_values=context,
+                variable_values=snapshot.response_values(),
             ), None
         except (TelegramRichHtmlError, ValueError, TypeError) as error:
             return TemplatePreviewResponse(
@@ -502,11 +736,12 @@ class NotificationTemplatePreviewService:
                     field="rich_message",
                     message=str(error) if isinstance(error, TelegramRichHtmlError) else "富文本转换失败",
                 )],
-                variables=_variables(context), variable_values=context,
+                variables=_variables(context), variable_values=snapshot.response_values(),
             ), None
         rich = request.format == "rich" and bool(source)
         response = TemplatePreviewResponse(
-            valid=True, empty=False, variables=_variables(context), variable_values=context, encoded_chunks=chunks,
+            valid=True, empty=False, variables=_variables(context), variable_values=snapshot.response_values(),
+            encoded_chunks=chunks,
             fallback_reason="当前内容没有富文本，采用普通标题和正文" if request.format == "rich" and not rich else None,
             message=TemplateRenderedMessage(
                 format="rich" if rich else "plain", title=rendered.title, text=rendered.text,

@@ -269,6 +269,7 @@ class MoviePilotServerHelper:
         """
         server = MoviePilotServerHelper.normalize_relay_url(server)
         allowed = {("GET", "devices"), ("POST", "devices"), ("DELETE", "devices"),
+                   ("POST", "devices/harmony"), ("POST", "devices/harmony/test"),
                    ("POST", "pairings"), ("POST", "messages"), ("POST", "instances"),
                    ("PUT", "instances/credentials"), ("DELETE", "instances")}
         if (method, path) not in allowed:

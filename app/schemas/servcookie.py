@@ -15,7 +15,12 @@ class CookieData(BaseModel):
     """
 
     encrypted: str = Field(min_length=1, max_length=1024 * 1024 * 50, description="加密后的登录凭据内容")
-    uuid: str = Field(min_length=5, pattern="^[a-zA-Z0-9]+$", description="CookieCloud 用户标识")
+    uuid: str = Field(
+        min_length=1,
+        max_length=128,
+        pattern="^[a-zA-Z0-9_-]+$",
+        description="CookieCloud 用户标识",
+    )
 
 
 class CookiePassword(BaseModel):

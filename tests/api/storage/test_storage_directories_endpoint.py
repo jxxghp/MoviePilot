@@ -9,6 +9,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from app.api.dependencies.auth import get_current_active_user
 from app.api.endpoints import storage
 from app.api.endpoints.storage import directory_settings, storage_options
 from app.schemas.file import FileItem
@@ -170,7 +171,7 @@ async def test_directory_name_filter_precedes_pagination() -> None:
     """
     app = FastAPI()
     app.include_router(storage.router, prefix="/storage")
-    app.dependency_overrides[storage.get_current_active_manage_user] = lambda: SimpleNamespace(is_superuser=True)
+    app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(is_superuser=True)
     entries = [FileItem(name=f"part-{i}.txt", type="file") for i in range(205)]
     entries.extend([
         FileItem(name="Z[剧]1.MKV", type="file", path="/media/Z[剧]1.MKV", fileid="tail"),

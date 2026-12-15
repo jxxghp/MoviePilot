@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.application.history import DownloadHistorySnapshot
 from app.application.transfer.execution import TransferExecutionState
 from app.application.transfer.jobs import JobManager
 from app.application.transfer.workflow import TransferTask
@@ -110,6 +111,30 @@ def test_missing_meta_is_rejected_before_recognition_and_file_operations(
         assert task.plan_checkpoint.items == ()
         assert task.execution_checkpoint.payload["outcome"] == "failed"
         assert [step.kind for step in chain._transfer_executions.steps.values()] == ["reject"]
+
+
+def test_download_history_username_is_bound_before_meta_and_recognition(
+    monkeypatch,
+) -> None:
+    """
+    已预载识别结果的下载器任务即使缺少文件名元数据，也要保留下载用户归属。
+    """
+    task = _task(preview=True, has_media=True)
+    task.download_history = DownloadHistorySnapshot(
+        id=1,
+        path=str(task.fileitem.path),
+        type=MediaType.TV.value,
+        title="侦探已死",
+        username="alice",
+    )
+    chain, media, _tmdb = _execution_chain(monkeypatch, task)
+
+    state, message = chain._TransferChain__handle_transfer(task)
+
+    assert state is False
+    assert "缺少文件名元数据" in message
+    assert task.username == "alice"
+    media.recognize_by_meta.assert_not_called()
 
 
 @pytest.mark.parametrize(

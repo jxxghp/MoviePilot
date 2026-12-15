@@ -406,6 +406,16 @@
       "group": "data_cleanup",
       "source_file": "app/runtime/config.py"
     },
+    "DATA_CLEANUP_SUBSCRIBE_ACTIVITY_DAYS": {
+      "description": "其他终态订阅轮次保留天数，0为不清理",
+      "group": "data_cleanup",
+      "source_file": "app/runtime/config.py"
+    },
+    "DATA_CLEANUP_SUBSCRIBE_ACTIVITY_EMPTY_DAYS": {
+      "description": "空跑订阅轮次保留天数，0为不清理",
+      "group": "data_cleanup",
+      "source_file": "app/runtime/config.py"
+    },
     "DATA_CLEANUP_SUBSCRIBE_HISTORY_DAYS": {
       "description": "订阅完成历史保留天数，0为不清理",
       "group": "data_cleanup",

@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from app.application.history import DownloadHistorySnapshot
 from app.application.history.retry import (
     clear_transfer_failures,
     failed_retry_count,
@@ -436,6 +437,61 @@ class TestTransferJobManager:
         assert (state)
         # 手动集数偏移只能应用一次，避免 E14 + (-1) 被二次处理成 E12。
         assert ([13]) == (planned_episodes)
+
+    def test_downloader_transfer_binds_history_username_with_preloaded_media(self):
+        """
+        下载器轮询预载识别结果时，整理任务仍要保留下载用户，入库通知才能回到操作用户。
+        """
+        chain = make_transfer_chain()
+        source_fileitem = make_fileitem("/downloads/Test.Show.2026.S01E14.mkv")
+        captured_tasks = []
+
+        chain._TransferChain__get_trans_fileitems = lambda fileitem, predicate: [
+            (source_fileitem, False)
+        ]
+        chain._TransferChain__put_to_jobview = lambda task: True
+        chain._register_scrape_batch_task = lambda task: None
+        chain._close_scrape_batch = lambda batch_id: None
+
+        def fake_handle_transfer(task, callback=None):
+            """
+            捕获整理任务并返回预设结果，隔离真实文件操作。
+            """
+            captured_tasks.append(task)
+            return True, ""
+
+        chain._TransferChain__handle_transfer = fake_handle_transfer
+        chain.transfer_history_repository = SimpleNamespace(
+            get_by_src=lambda src, storage=None: None
+        )
+        chain.download_history_repository = SimpleNamespace(
+            get_by_hash=lambda download_hash: DownloadHistorySnapshot(
+                id=1,
+                path=str(source_fileitem.path),
+                type=MediaType.TV.value,
+                title="Test Show",
+                downloader="qbittorrent",
+                download_hash=download_hash,
+                username="alice",
+            ),
+            get_file_by_fullpath=lambda fullpath: None,
+            get_files_by_savepath=lambda savepath: [],
+            get_by_path=lambda path: None,
+        )
+        system_config_oper = SimpleNamespace(get=lambda key: None)
+
+        with patch("app.chain.transfer.workflow.get_configured_system_config", return_value=system_config_oper), \
+                patch("app.chain.transfer.request.MetaInfoPath", lambda *args, **kwargs: FakeMeta(14)):
+            state, errmsg = chain.do_transfer(
+                fileitem=source_fileitem,
+                mediainfo=FakeMedia(),
+                download_hash="hash1",
+                target_path=Path("/library"),
+                background=False,
+            )
+
+        assert (state), errmsg
+        assert ("alice") == (captured_tasks[0].username)
 
     def test_completed_media_job_is_removed_after_last_meta_task_fails(self):
         """

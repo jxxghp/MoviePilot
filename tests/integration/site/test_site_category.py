@@ -13,6 +13,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.api.dependencies.auth import get_current_active_user_async
 from app.api.endpoints import site
 from app.modules.indexer.spider import SiteSpider
 from app.schemas.site import SiteCategory
@@ -59,7 +60,7 @@ def test_site_categories_serialize_real_resource_configs(category_indexers, monk
     app = FastAPI()
     app.include_router(site.router, prefix="/api/v1/site")
     app.dependency_overrides[site.get_site_query_service] = lambda: query
-    app.dependency_overrides[site.verify_token] = lambda: None
+    app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(is_superuser=False, permissions={"manage": True})
 
     with TestClient(app) as client:
         response = client.get("/api/v1/site/category/1")

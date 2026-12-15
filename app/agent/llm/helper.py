@@ -1264,6 +1264,22 @@ class LLMHelper:
         return supported if isinstance(supported, bool) else True
 
     @staticmethod
+    def is_unsupported_image_url_format_error(error: BaseException) -> bool:
+        """
+        识别服务方对图片 URL 格式的明确拒绝，保留与模型不具备视觉能力的区别。
+
+        :param error: 模型 SDK 返回的异常
+        :return: 400 或 422 图片 URL 格式错误，或未携带状态码的同义错误
+        """
+        status = getattr(error, "status_code", None)
+        if isinstance(status, int) and status not in {400, 422}:
+            return False
+        return any(
+            "unsupported image_url format" in str(value).lower()
+            for value in (error, getattr(error, "message", None), getattr(error, "body", None))
+        )
+
+    @staticmethod
     def is_unsupported_image_input_error(error: BaseException) -> bool:
         """
         仅识别图片能力拒绝，不把认证、限流或普通请求故障降级为图片问题。

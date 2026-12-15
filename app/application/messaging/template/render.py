@@ -10,6 +10,7 @@ from typing import Any, Literal, Optional, Union
 
 from jinja2 import TemplateError, TemplateSyntaxError, nodes
 
+from app.application.messaging.template.context import TemplateSnapshot
 from app.application.messaging.template.defaults import DEFAULT_TEMPLATES
 from app.application.messaging.template.sandbox import CompiledTemplateField, compile_field, lex_source, render_field
 from app.domain.html import TelegramRichHtmlError, validate_telegram_rich_html
@@ -329,7 +330,7 @@ def validate_templates(value: object) -> dict[str, dict[str, str]]:
 def _render_field(
     field: _TemplateField,
     source: Union[str, CompiledTemplateField],
-    context: dict[str, Any],
+    context: Union[dict[str, Any], TemplateSnapshot],
     rich_message_format: str,
 ) -> str:
     """
@@ -358,7 +359,8 @@ def _render_field(
 
 
 def render_content(
-    message: Message, template: NotificationTemplate, context: dict[str, Any], *, validate_draft: bool = False,
+    message: Message, template: NotificationTemplate, context: Union[dict[str, Any], TemplateSnapshot],
+    *, validate_draft: bool = False,
 ) -> Message:
     """
     先选择字段来源，再统一生成文字；失败不改变输入消息。

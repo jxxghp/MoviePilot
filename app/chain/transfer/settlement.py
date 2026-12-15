@@ -48,7 +48,6 @@ from app.application.transfer.workflow import (
 from app.chain.storage import StorageChain
 from app.chain.transfer.contract import _TransferOwnerBase
 from app.chain.transfer.format import build_failure_notification
-from app.domain import episode as episode_rules
 from app.domain.context import MediaInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
 from app.runtime.locks import downloader_task_locks
@@ -437,20 +436,13 @@ class TransferSettlementOwner(_TransferOwnerBase):
                     transferinfo.need_notify and (task.background or not task.manual)
                     and not self.runtime_config.transfer_success_notification_aggregation
             ):
-                se_str = None
-                if mediainfo.type == MediaType.TV:
-                    season_episodes = self.jobview.season_episodes(
-                        mediainfo, meta.begin_season
-                    )
-                    if season_episodes:
-                        se_str = f"{meta.season} {episode_rules.format_ranges(season_episodes)}"
-                    else:
-                        se_str = f"{meta.season}"
+                season_episodes = (self.jobview.season_episodes(mediainfo, meta.begin_season)
+                                   if mediainfo.type == MediaType.TV else [])
                 self.send_transfer_message(
                     meta=meta,
                     mediainfo=mediainfo,
                     transferinfo=transferinfo,
-                    season_episode=se_str,
+                    organized_episodes=season_episodes,
                     episodes_info=task.episodes_info,
                     username=task.username,
                 )

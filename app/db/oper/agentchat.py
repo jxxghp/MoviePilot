@@ -547,6 +547,16 @@ class AgentChatOper(DbOper):
             self._db.refresh(chat)
         return self._history_snapshot(chat, turn_ids)
 
+    def view_history_session(self, session_id: str) -> Optional[AgentHistorySnapshot]:
+        """
+        按旧版详情的会话选取顺序读取展示快照，保留渠道写入原有的版本与保护状态。
+
+        :param session_id: 调用方已通过管理员授权的规范会话标识
+        :return: 不含轮次回执的同行快照，缺失时为 None
+        """
+        chat = self.get(session_id)
+        return self._history_snapshot(chat, ()) if chat is not None else None
+
     def read_history(self, version: AgentHistoryVersion, turn_ids: tuple[str, ...]) -> AgentHistorySnapshot:
         """
         精确读取原行实例；最多查询 100 个输入，不静默截断未知项。

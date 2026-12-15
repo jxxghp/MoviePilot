@@ -592,12 +592,15 @@ def test_history_route_passes_only_explicit_origin_to_query(origin):
     真实路由保留旧查询的参数省略形态，显式外部来源仍完整传给查询服务。
     """
     from app.api.dependencies import history as dependencies
+    from app.api.dependencies.auth import get_current_active_user_async
     from app.api.endpoints import history
 
     query = SimpleNamespace(list_transfer=AsyncMock(return_value={"list": [], "total": 0}))
     application = FastAPI()
     application.include_router(history.router, prefix="/api/v1/history")
-    application.dependency_overrides[history.verify_token] = lambda: None
+    application.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(
+        is_superuser=False, permissions={"manage": True},
+    )
     application.dependency_overrides[dependencies.get_history_query_service] = lambda: query
     parameters = {"title": "Movie*", "page": 2, "count": 5, "status": "true"}
     expected = {"title": "Movie*", "page": 2, "count": 5, "status": True}

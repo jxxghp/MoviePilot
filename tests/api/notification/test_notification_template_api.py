@@ -51,10 +51,12 @@ def preview_service(monkeypatch):
         )),
         get_transfer=AsyncMock(return_value=TransferHistory(id=14, title="整理", type="电影")),
     )
-    chain = SimpleNamespace(async_post_message=AsyncMock())
+    chain = SimpleNamespace(async_post_message=AsyncMock(), async_recognize_media=AsyncMock(return_value=None))
     monkeypatch.setattr("app.chain.media.MediaChain", lambda: chain)
+    tmdb = SimpleNamespace(async_tmdb_episodes=AsyncMock(return_value=[]))
+    monkeypatch.setattr("app.chain.tmdb.TmdbChain", lambda: tmdb)
     service = get_notification_template_preview_service(subscriptions=subscriptions, history=history)
-    return service, subscriptions, history, chain.async_post_message
+    return service, subscriptions, history, chain.async_post_message, chain.async_recognize_media, tmdb.async_tmdb_episodes
 
 
 @pytest.fixture
@@ -160,6 +162,298 @@ def test_record_preview_retains_saved_media_identity(client, preview_service, me
     preview_service[2].get_download.assert_awaited_once()
 
 
+@pytest.mark.parametrize(("source", "identifier", "field", "url"), [
+    ("douban", "1292052", "douban", "https://movie.douban.com/subject/1292052"),
+    ("imdb", "tt0111161", "imdb", "https://www.imdb.com/title/tt0111161"),
+    ("themoviedb", "278", "tmdb", "https://www.themoviedb.org/movie/278"),
+    ("bangumi", "123", "bangumi", "https://bgm.tv/subject/123"),
+    ("anilist", "123", "anilist", "https://anilist.co/anime/123"),
+])
+def test_primary_media_links_match_preview_and_delivery(client, preview_service, source, identifier, field, url):
+    """
+    下载摘要只保存主来源身份时，预览与试发仍可用详情页、专用 ID 和对象属性。
+    """
+    preview_service[2].get_download.return_value = DownloadHistory(
+        id=13, title="示例", type="电影", media_source=source, media_id=identifier, userid="保密身份",
+    )
+    request = _draft(format="rich", context={"record_id": "13"}, template={
+        "title": "{{ media_source }}/{{ media_id }}",
+        "text": "{{ " + field + "id }} / {{ __mediainfo__." + field + "_id }}",
+        "rich_message": '<a href="{{ detail_link }}">{{ __mediainfo__.detail_link }}</a>',
+    })
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["valid"] and data["message"]["title"] == f"{source}/{identifier}"
+    assert data["message"]["text"] == f"{identifier} / {identifier}"
+    assert data["message"]["html"] == f'<a href="{url}">{url}</a>'
+    assert {"detail_link", "__mediainfo__.detail_link", field + "id", "media_id", "media_source"} <= set(data["variables"])
+    assert "保密身份" not in str(data)
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] and preview_service[3].await_args.args[0].rich_message == data["message"]["html"]
+
+
+@pytest.mark.parametrize("with_record", [False, True])
+def test_media_link_override_replaces_both_entries(client, preview_service, with_record) -> None:
+    """
+    手填链接原样同步到对象属性，清空时不遗留旧链接。
+    """
+    preview_service[2].get_download.return_value = DownloadHistory(
+        id=13, title="示例", type="电影", media_source="douban", media_id="123",
+    )
+    link = "https://www.imdb.com/title/tt0111161/"
+    context = {"overrides": {"detail_link": link}}
+    if with_record:
+        context["record_id"] = "13"
+    request = _draft(context=context, template={
+        "title": "示例", "text": "{{ detail_link }}|{{ __mediainfo__.detail_link }}",
+    })
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["message"]["text"] == f"{link}|{link}"
+    if with_record:
+        assert data["variable_values"]["__mediainfo__"]["title"] == "示例"
+    else:
+        preview_service[2].get_download.assert_not_awaited()
+    request["context"]["overrides"]["detail_link"] = link + "?custom=1"
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["message"]["text"] == f"{link}?custom=1|{link}?custom=1"
+    request["context"]["overrides"]["detail_link"] = ""
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["message"]["text"] == "|"
+    assert "detail_link" not in data["variable_values"]["__mediainfo__"]
+
+
+@pytest.mark.parametrize(("scene", "query"), [
+    ("subscribeAdded", "get_public"), ("subscribeComplete", "get_history_public"),
+])
+def test_subscription_preview_enriches_conditional_lines_without_routing_to_owner(
+    client, preview_service, scene, query,
+) -> None:
+    """
+    零评分订阅补齐类别、评分和演职员，用户名仅用于展示，预览和试发共用正式变量。
+    """
+    from app.domain.context import MediaInfo
+    from app.schemas.types import MediaSource, MediaType
+
+    record = Subscribe(id=11, name="紫川 第三季", year="2027", type="电视剧", season=3, vote=0,
+                       username="admin", media_source="themoviedb", media_id="321", episode_group="group",
+                       description="旧简介", backdrop="https://fixture.example/old.jpg")
+    getattr(preview_service[1], query).return_value = record
+    media = MediaInfo(title=record.name, year=record.year, type=MediaType.TV, media_source=MediaSource.TMDB,
+                      media_id="321", category="国产剧", vote_average=9.0, overview="简介",
+                      season_years={3: "2027"}, seasons={3: [1, 2]}, poster_path="https://fixture.example/original/new.jpg",
+                      actors=[{"name": "韩东君"}, {"name": "傅菁"}])
+    recognize = preview_service[4]
+    recognize.return_value = media
+    request = _draft(template_type=scene, context={"record_id": 11}, template={
+        "title": "{{ title_year }} {{ season_fmt }} / {{ __mediainfo__.season_years[3] }}",
+        "text": "{% if username %}{{ username }}{% endif %}{% if category %} / {{ category }}{% endif %}"
+                "{% if vote_average %} / {{ vote_average }}{% endif %}{% if actors %} / {{ actors }}{% endif %}",
+    })
+    preview = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert preview["message"]["title"] == "紫川 第三季 (2027) S03 / 2027"
+    assert preview["message"]["text"] == "admin / 国产剧 / 9.0 / 韩东君、 傅菁"
+    assert {"username", "category", "vote_average", "actors"} <= set(preview["variables"])
+    values = preview["variable_values"]
+    assert values["__mediainfo__"]["season"] == values["__meta__"]["begin_season"] == 3
+    assert values["season_year"] == "2027" and values["original_name"] == record.name
+    assert values["__mediainfo__"]["seasons"] == {"3": [1, 2]} and media.seasons == {3: [1, 2]}
+    assert values["overview"] == "简介" and "description" not in values
+    if scene == "subscribeComplete":
+        assert values["msgstr"] == "订阅"
+    else:
+        assert "msgstr" not in values
+    assert preview["message"]["image"] == values["poster"] == media.get_message_image()
+    assert values["backdrop"] == values["__mediainfo__"]["backdrop_path"] == record.backdrop
+    assert media.backdrop_path is None and media.season is None and record.vote == 0
+    recognize.assert_awaited_once()
+    args = recognize.await_args.kwargs
+    assert args["cache"] and args["meta"].begin_season == 3 and args["episode_group"] == "group"
+    assert (args["mtype"], args["media_source"], args["media_id"]) == (MediaType.TV, MediaSource.TMDB, "321")
+    preview_service[3].assert_not_awaited()
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] and tested["preview"] == preview
+    sent = preview_service[3].await_args.args[0]
+    assert sent.text == preview["message"]["text"]
+    assert sent.image == sent.poster == media.get_message_image()
+    assert sent.userid is None and sent.username is None and sent.channel is None and sent.source is None
+    preview_service[5].assert_not_awaited()
+
+
+def test_preview_rejects_ambiguous_json_keys(client, preview_service) -> None:
+    """
+    同一对象里两种键转成 JSON 后重名时明确拒绝，不能让悬浮值与实际渲染值不一致。
+    """
+    from app.domain.context import MediaInfo
+    from app.schemas.types import MediaType
+
+    preview_service[1].get_public.return_value = Subscribe(
+        id=11, name="剧集", type="电视剧", season=1, media_source="themoviedb", media_id="42",
+    )
+    preview_service[4].return_value = MediaInfo(
+        title="剧集", type=MediaType.TV, media_source="themoviedb", media_id="42",
+        actors=[{1: "甲", "1": "乙"}],
+    )
+    request = _draft(template_type="subscribeAdded", context={"record_id": 11})
+    response = client.post("/system/notification/template/preview", json=request)
+    assert response.status_code == 400 and "重名" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("failure", [None, TimeoutError(), RuntimeError("媒体服务不可用")])
+def test_subscription_recognition_failure_keeps_summary_and_overrides(client, preview_service, failure) -> None:
+    """
+    查询超时、异常和未命中都保留订阅的特别篇、评分、类别和简介，手填值优先。
+    """
+    preview_service[1].get_public.return_value = Subscribe(
+        id=11, name="剧集", season=0, type="电视剧", username="订阅人", description="记录简介",
+        media_category="历史分类", vote=7.5, media_source="douban", media_id="42",
+    )
+    preview_service[4].side_effect = failure
+    request = _draft(template_type="subscribeAdded", context={"record_id": 11, "overrides": {"username": "手填"}},
+                     template={"title": "{{ title }} {{ season_fmt }}",
+                               "text": "{{ username }} {{ category }} {{ vote_average }} {{ overview }}"})
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["message"]["title"] == "剧集 S00"
+    assert data["message"]["text"] == "手填 历史分类 7.5 记录简介"
+    assert preview_service[4].await_args.kwargs["meta"].begin_season == 0
+
+
+@pytest.mark.parametrize("scene", ["subscribeAdded", "subscribeComplete", "downloadAdded", "organizeSuccess"])
+def test_preview_uses_effective_record_classification(client, preview_service, scene) -> None:
+    """
+    活动订阅按稳定 ID 解析当前路径，历史冻结原路径与版本，两者均不改写识别缓存。
+    """
+    from app.application.classification.reference import (
+        ClassificationCategoryResolver,
+        configure_classification_category_resolver,
+        reset_classification_category_resolver,
+    )
+    from app.domain.context import MediaInfo
+    from app.schemas.category import (
+        ClassificationCategory,
+        ClassificationPolicy,
+        ClassificationResult,
+        ClassificationSelection,
+    )
+    from app.schemas.types import MediaType
+
+    identity = dict(id=13, type="电影", media_source="themoviedb", media_id="42", media_category_id="movie.favorite")
+    active = scene == "subscribeAdded"
+    if not active:
+        identity.update(classification_source="subscription", classification_policy_revision=3)
+    if scene.startswith("subscribe"):
+        query = preview_service[1].get_public if active else preview_service[1].get_history_public
+        query.return_value = Subscribe(**identity, name="电影", media_category="电影/旧收藏")
+    elif scene == "downloadAdded":
+        preview_service[2].get_download.return_value = DownloadHistory(**identity, title="电影", media_category="电影/旧收藏")
+    else:
+        preview_service[2].get_transfer.return_value = TransferHistory(**identity, title="电影", category="电影/旧收藏")
+    auto = ClassificationSelection(category_id="movie.auto", category_path=["电影", "动作"], source="automatic")
+    media = MediaInfo(title="电影", type=MediaType.MOVIE, media_source="themoviedb", media_id="42", category="电影/动作",
+                      classification=ClassificationResult(recommended=auto, effective=auto, policy_revision=7))
+    preview_service[4].return_value = media
+    policy = ClassificationPolicy(revision=7, categories=[ClassificationCategory(
+        id="movie.favorite", media_type="电影", name="收藏", path=["电影", "新收藏"],
+    )])
+    request = _draft(template_type=scene, context={"record_id": 13}, template={
+        "title": "{{ category }}", "text": "{{ __mediainfo__.library_category }} / "
+        "{{ __mediainfo__.classification.effective.category_path | join('/') }}",
+    })
+    previous = configure_classification_category_resolver(ClassificationCategoryResolver(lambda: policy))
+    try:
+        data = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    finally:
+        reset_classification_category_resolver(previous)
+    path = "电影/新收藏" if active else "电影/旧收藏"
+    sent = preview_service[3].await_args.args[0]
+    assert sent.title == path and sent.text == f"{path} / {path}"
+    values = data["preview"]["variable_values"]["__mediainfo__"]
+    assert values["category"] == path
+    assert values["classification"]["policy_revision"] == (7 if active else 3)
+    assert values["classification"]["effective"]["source"] == "subscription"
+    assert values["classification"]["recommended"]["category_id"] == "movie.auto"
+    assert media.category == "电影/动作" and media.classification.effective == auto
+
+
+@pytest.mark.parametrize("scene", ["downloadAdded", "organizeSuccess"])
+def test_history_enrichment_preserves_resource_and_manual_values(client, preview_service, scene) -> None:
+    """
+    下载与整理使用同一媒体详情，保留实际资源信息和手填零评分，候选列表不发起识别。
+    """
+    from app.domain.context import MediaInfo
+    from app.schemas.types import MediaType
+
+    identity = {"id": 13, "title": "旧标题", "type": "电影", "media_source": "themoviedb", "media_id": "42"}
+    if scene == "downloadAdded":
+        record = DownloadHistory(**identity, torrent_name="Film.2026.1080p", torrent_site="站点", userid="保密身份")
+        preview_service[2].get_download.return_value = record
+    else:
+        record = TransferHistory(**identity, src_fileitem={"name": "Film.2026.1080p.mkv", "size": 1024})
+        preview_service[2].get_transfer.return_value = record
+    preview_service[2].list_template_records.side_effect = None
+    preview_service[2].list_template_records.return_value = ([record], 1)
+    recognize = preview_service[4]
+    recognize.return_value = MediaInfo(title="电影", type=MediaType.MOVIE, media_source="themoviedb", media_id="42",
+                                       vote_average=8.0, category="动作", actors=[{"name": "演员"}],
+                                       backdrop_path="https://fixture.example/original/film.jpg")
+    for suffix in ("context", "context/options"):
+        assert client.get(f"/system/notification/template/{scene}/{suffix}").status_code == 200
+    recognize.assert_not_awaited()
+    request = _draft(template_type=scene, context={"record_id": 13, "overrides": {"vote_average": 0}}, template={
+        "title": "{{ title }} {{ category }} {{ videoFormat }}", "text": "{{ actors }} {{ vote_average }}",
+    })
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["message"]["title"] == "电影 动作 1080p"
+    assert data["message"]["text"] == "演员 0"
+    assert data["message"]["image"] == "https://fixture.example/w500/film.jpg"
+    preview_service[5].assert_not_awaited()
+    assert data["variable_values"]["__mediainfo__"]["vote_average"] == 8.0
+    assert "保密身份" not in str(data)
+    assert data["variable_values"].get("site_name" if scene == "downloadAdded" else "file_count") == (
+        "站点" if scene == "downloadAdded" else 1
+    )
+
+
+def test_music_preview_uses_album_identity_and_recorded_audio(client, preview_service) -> None:
+    """
+    识别专辑时保留实体类型，整理记录中的实际音频参数优先于远端信息。
+    """
+    from app.domain.context import MusicInfo
+
+    preview_service[2].get_transfer.return_value = TransferHistory(
+        id=14, title="原专辑", type="音乐", music_type="album", media_source="musicbrainz", media_id="123",
+        audio_format="FLAC", audio_lossless=True,
+    )
+    preview_service[4].return_value = MusicInfo(title="专辑", album="专辑", artists=["歌手"], music_type="album",
+                                               media_source="musicbrainz", media_id="123", audio_format="MP3")
+    request = _draft(template_type="organizeSuccess", context={"record_id": 14},
+                     template={"title": "{{ title }}", "text": "{{ artist }} {{ audio_format }}"})
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["message"]["text"] == "歌手 FLAC"
+    assert preview_service[4].await_args.kwargs["music_type"] == "album"
+
+
+@pytest.mark.parametrize(("scene", "query"), [
+    ("subscribeAdded", "get_public"), ("subscribeComplete", "get_history_public"),
+])
+def test_subscription_preview_omits_effect_filter(client, preview_service, scene, query) -> None:
+    """
+    预览不提供订阅筛选条件，试发可手填实际资源特效。
+    """
+    getattr(preview_service[1], query).return_value = Subscribe(
+        id=11, name="示例", type="电影", effect="HDR", username="隐私", save_path="/private",
+    )
+    request = _draft(template_type=scene, context={"record_id": "11"}, template={
+        "title": "示例", "text": "{{ effect or '未知' }}",
+    })
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["message"]["text"] == "未知"
+    assert "__subscribe__" not in data["variable_values"]
+    assert "__subscribe__.effect" not in data["variables"]
+    assert "effect" not in data["variable_values"]
+    request["context"]["overrides"] = {"effect": "DV"}
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] and preview_service[3].await_args.args[0].text == "DV"
+
+
 def test_preview_validates_entire_draft_without_send(client, preview_service):
     """
     普通视图也校验富文本语法，预览不会触发发送或数据库记录查询。
@@ -199,7 +493,7 @@ def test_template_shape_is_rejected_by_http_dto(client, preview_service, templat
 
 
 @pytest.mark.parametrize("context", [
-    {}, {"overrides": {"userid": "attacker"}}, {"overrides": {"title": {"__class__": "unsafe"}}},
+    {}, {"overrides": {"title": {"__class__": "unsafe"}}},
     {"overrides": {"title": "x" * 8193}},
     {"record_id": "invalid"}, {"record_id": "0"}, {"record_id": -1},
 ])
@@ -210,6 +504,59 @@ def test_context_rejects_missing_records_dangerous_values_and_invalid_keys(clien
     assert client.post("/system/notification/template/preview", json=_draft(context=context)).status_code == 400
     preview_service[2].get_download.assert_not_awaited()
     preview_service[3].assert_not_awaited()
+
+
+def test_custom_top_level_overrides_are_display_only(client, preview_service):
+    """
+    自定义顶层名称在目录、预览和试发中一致，不允许覆盖消息投递绑定。
+    """
+    overrides = {"_label": "示例", "path": "展示路径", "userid": "显示编号", "channel": "显示渠道"}
+    request = _draft(context={"overrides": overrides}, template={
+        "title": "{{ _label }} {{ path }}", "text": "{{ userid }} {{ channel }}",
+    })
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["variable_values"] == overrides
+    assert set(overrides) <= set(data["variables"])
+    assert data["message"]["title"] == "示例 展示路径"
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] and tested["preview"]["message"] == data["message"]
+    sent = preview_service[3].await_args.args[0]
+    assert sent.text == "显示编号 显示渠道"
+    assert sent.userid is None and sent.channel is None
+
+
+def test_catalog_paths_render_original_keys_and_keep_range_callable(client, preview_service) -> None:
+    """
+    编辑器目录可直接读取包含连字符、引号和同名方法的键，顶层覆盖值不替换内置函数。
+    """
+    from app.domain.context import MediaInfo
+    from app.schemas.types import MediaType
+
+    preview_service[1].get_public.return_value = Subscribe(
+        id=11, name="剧集", type="电视剧", season=3, media_source="themoviedb", media_id="42",
+    )
+    media = MediaInfo(title="剧集", type=MediaType.TV, media_source="themoviedb", media_id="42", season_years={3: "2026"})
+    media.tmdb_info = {"artist-credit": [{"name": "艺人"}], "items": {"3": "第三项"}, 'a."b': "引号"}
+    preview_service[4].return_value = media
+    overrides = {"range": "1-3", "bad-key": "保留原值"}
+    request = _draft(template_type="subscribeAdded", context={"record_id": 11, "overrides": overrides})
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    paths = data["variables"]
+    assert not set(overrides).intersection(paths)
+    assert all(data["variable_values"][key] == value for key, value in overrides.items())
+    prefix = "__mediainfo__.tmdb_info"
+    assert "__mediainfo__.season_years[3]" in paths
+    assert f'{prefix}["artist-credit"]' in paths
+    assert f'{prefix}["items"]["3"]' in paths
+    quoted = next(path for path in paths if path.startswith(f'{prefix}["a.'))
+    request["template"] = {
+        "title": "{% for i in range(3) %}{{ i }}{% endfor %}",
+        "text": '{{ __mediainfo__.season_years[3] }} {{ __mediainfo__.tmdb_info["artist-credit"][0].name }} '
+        '{{ __mediainfo__.tmdb_info["items"]["3"] }} {{ ' + quoted + ' }}',
+    }
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] and tested["preview"]["message"]["title"] == "012"
+    assert preview_service[3].await_args.args[0].text == "2026 艺人 第三项 引号"
 
 
 def test_html_preview_and_test_return_safe_html_fallback_and_protocol_chunks(client, preview_service):
@@ -330,8 +677,7 @@ def test_all_four_scenes_supply_bounded_options_and_real_context(client, preview
     assert "sources" not in description and "default_context" not in description
     assert set(description["defaults"]) <= {"title", "text", "rich_message"}
     assert "variable_values" not in description
-    assert all(isinstance(path, str) for path in description["variables"])
-    assert "title_year" in description["variables"]
+    assert description["variables"] == []
     assert description["default_record"]["id"] == record_id
     query = preview_service[1] if scene.startswith("subscribe") else preview_service[2]
     assert query.list_template_records.await_args.kwargs == {
@@ -354,7 +700,9 @@ def test_all_four_scenes_supply_bounded_options_and_real_context(client, preview
     assert "title_year" in variables
     assert data["variable_values"]["title_year"]
     assert all(isinstance(path, str) for path in data["variables"])
-    assert not ({"userid", "username", "note", "path", "cookie"} & variables)
+    assert not ({"userid", "channel", "note", "path", "cookie"} & variables)
+    if scene == "downloadAdded":
+        assert data["variable_values"]["username"] == "保密身份"
     preview_service[3].assert_not_awaited()
     test_response = client.post("/system/notification/template/test", json={**request, "target": "all"})
     assert test_response.status_code == 200
@@ -384,6 +732,7 @@ def test_context_without_records_omits_default_and_allows_public_overrides(clien
     description = client.get(f"/system/notification/template/{scene}/context").json()["data"]
     assert "default_record" not in description
     assert description["source_label"]
+    assert description["variables"] == []
     options = client.get(f"/system/notification/template/{scene}/context/options").json()["data"]
     assert options == {"items": [], "page": 1, "count": 20, "total": 0}
     preview = client.post("/system/notification/template/preview", json=_draft(template_type=scene)).json()["data"]
@@ -474,13 +823,20 @@ def test_explicit_test_sends_current_draft_and_never_copies_record_identity(clie
     """
     试发只发送当前草稿，记录中的账号和渠道不进入投递消息。
     """
-    request = _draft(target="all", context={"record_id": "13"})
+    preview_service[2].get_download.return_value = DownloadHistory(
+        id=13, title="下载", type="电视剧", username="下载人", userid="用户标识", channel="telegram",
+        date="2026-04-01 17:23:04", torrent_name="Show.S02E01-E12", seasons="S02", episodes="E03-E05",
+    )
+    request = _draft(target="all", context={"record_id": "13"}, template={
+        "title": "{{ title_year }}", "text": "{{ username }} {{ current_time }} {{ download_episodes }}",
+    })
     result = client.post("/system/notification/template/test", json=request).json()["data"]
     assert result["accepted"] is True
     values = result["preview"]["variable_values"]
-    assert values["title_year"] == "下载"
+    assert values["episode"] == "1-12" and {"channel", "userid"}.isdisjoint(values)
+    assert values["season_episode"] == "S02E01-E12"
     sent = preview_service[3].await_args.args[0]
-    assert sent.title == "下载" and sent.text == "正文"
+    assert sent.title == "下载" and sent.text == "下载人 2026-04-01 17:23:04 E03-E05"
     assert sent.ctype == ContentType.DownloadAdded
     assert sent.userid is None and sent.username is None and sent.channel is None
 
@@ -561,9 +917,9 @@ async def test_template_save_returns_its_own_committed_revision(saved_settings):
     assert state["value"] == second
 
 
-def test_editor_uses_stored_torrent_facts_and_inferred_episodes(client, preview_service):
+def test_editor_uses_torrent_defaults_and_inferred_episodes(client, preview_service):
     """
-    预览与试发保留分类及解析出的季集，历史未记录的保种状态和人数不生成默认值。
+    下载预览和试发使用正式种子默认值，保留历史分类、解析季集和手填优先级。
     """
     preview_service[2].get_download.return_value = DownloadHistory(
         id=13, type="电视剧", title="Show", torrent_name="Show.S02E03.1080p", media_category="美剧",
@@ -572,19 +928,221 @@ def test_editor_uses_stored_torrent_facts_and_inferred_episodes(client, preview_
     preview = client.post("/system/notification/template/preview", json=request).json()["data"]
     values = preview["variable_values"]
     assert values["category"] == "美剧" and values["season_episode"] == "S02E03"
-    assert {"hit_and_run", "size", "seeders"}.isdisjoint(values)
-    assert {"hit_and_run", "size", "seeders"}.isdisjoint(values["__torrentinfo__"])
+    preview_service[4].assert_not_awaited()
+    assert values["videoFormat"] == "1080p"
+    assert {"videoFormat", "episode"} <= set(preview["variables"])
+    assert {"videoCodec", "videoBit", "releaseGroup", "webSource"}.isdisjoint(preview["variables"])
+    torrent = values["__torrentinfo__"]
+    assert values["seeders"] == torrent["seeders"] == values["size"] == torrent["size"] == 0
+    assert values["hit_and_run"] == "否" and torrent["hit_and_run"] is False
+    assert values["volume_factor"] == torrent["volume_factor"] == "未知"
+    assert values["labels"] == "" and torrent["labels"] == []
+    assert {"seeders", "__torrentinfo__.hit_and_run", "size"} <= set(preview["variables"])
+    assert {"site_cookie", "enclosure", "search_resource_id"}.isdisjoint(torrent)
+    assert "Hit&Run：否" in preview["message"]["text"]
+    request["context"]["overrides"] = {"seeders": 8, "hit_and_run": "是"}
     tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
-    assert tested["accepted"] and "Hit&Run" not in preview_service[3].await_args.args[0].text
+    sent = preview_service[3].await_args.args[0]
+    assert tested["accepted"] and sent.text == tested["preview"]["message"]["text"]
+    assert "做种数：8" in sent.text and "Hit&Run：是" in sent.text
 
 
-def test_transfer_preview_uses_file_list_and_falls_back_for_empty_markup(client, preview_service):
+@pytest.mark.parametrize(("season", "source", "group"), [(0, "Show.S02E03.mkv", "special"), (2, None, None)])
+def test_transfer_preview_uses_recorded_numbering_for_episode_details(
+    client, preview_service, season, source, group,
+) -> None:
     """
-    目录统计采用已保存的文件数，空富文本标记沿用普通正文及系统图片。
+    以整理后的季集号查询特别篇或常规季，文件名冲突和旧记录缺少文件名时都匹配正式模板。
+    """
+    from app.schemas.tmdb import TmdbEpisode
+
+    record = TransferHistory(
+        id=14, title="剧集", type="电视剧", media_source="themoviedb", media_id="42", seasons=f"S{season:02d}",
+        episodes="E02", episode_group=group, src_fileitem={"name": source, "extension": "mkv"} if source else None,
+    )
+    preview_service[2].get_transfer.return_value = record
+    lookup = preview_service[5]
+    lookup.return_value = [TmdbEpisode(episode_number=1, name="首集"),
+                           TmdbEpisode(episode_number=2, name="重逢", air_date="2026-05-01")]
+    request = _draft(template_type="organizeSuccess", context={"record_id": 14}, template={
+        "title": "{{ season_episode }} {{ episode_title }}",
+        "text": "{{ episode_date }} / {{ total_episodes }} / {{ __episodes_info__[0].name }}",
+    })
+    preview = client.post("/system/notification/template/preview", json=request).json()["data"]
+    lookup.assert_awaited_once_with(tmdbid=42, season=season, episode_group=group)
+    assert preview["message"]["title"] == f"S{season:02d} E02 重逢"
+    assert preview["variable_values"]["__meta__"]["begin_season"] == season
+    assert preview["variable_values"]["episode"] == "2"
+    assert preview["message"]["text"] == "2026-05-01 / 2 / 首集"
+    assert "fileExt" not in preview["variable_values"]
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] and tested["preview"] == preview
+    assert preview_service[3].await_args.args[0].text == preview["message"]["text"]
+
+
+@pytest.mark.parametrize("episodes,expected", [
+    ("E02-E04", "S01 E02-E04"), ("E02-E02", "S01 E02"), ("E04-E02", "S01"), (None, "S01"),
+])
+def test_transfer_preview_formats_recorded_episode_bounds(client, preview_service, episodes, expected) -> None:
+    """
+    单条整理历史按首尾集号展示，重复边界折叠为单集，逆序或缺失时只显示季号。
+    """
+    preview_service[2].get_transfer.return_value = TransferHistory(
+        id=14, title="剧集", type="电视剧", seasons="S01", episodes=episodes,
+    )
+    request = _draft(template_type="organizeSuccess", context={"record_id": 14}, template={})
+    preview = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert preview["message"]["title"] == f"剧集 {expected} 已入库"
+    assert preview["variable_values"]["season_episode"] == expected
+
+
+@pytest.mark.parametrize("large_text", [False, True])
+def test_transfer_catalog_omits_oversized_season_but_keeps_field_limits(client, preview_service, large_text) -> None:
+    """
+    整季演职员或简介过大不影响扁平变量，直接使用超限根对象则拒绝该字段及试发。
+    """
+    from app.schemas.tmdb import TmdbEpisode, TmdbEpisodeCrew
+
+    preview_service[2].get_transfer.return_value = TransferHistory(
+        id=14, title="剧集", type="电视剧", media_source="themoviedb", media_id="42", seasons="S01", episodes="E02",
+    )
+    crew = [] if large_text else [TmdbEpisodeCrew(name="工作人员") for _ in range(20)]
+    preview_service[5].return_value = [
+        TmdbEpisode(episode_number=number, name=f"第{number}集", crew=crew, overview="文" * 3000 if large_text else None)
+        for number in range(1, 51)
+    ]
+    request = _draft(template_type="organizeSuccess", context={"record_id": 14}, template={
+        "title": "{{ title }} {{ season_episode }}", "text": "{{ episode_title }}/{{ total_episodes }}",
+    })
+    preview = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert preview["valid"] and preview["message"]["title"] == "剧集 S01 E02"
+    assert preview["message"]["text"] == "第2集/50"
+    assert "__episodes_info__" not in preview["variables"] and "__episodes_info__" not in preview["variable_values"]
+    assert preview["variable_values"]["__mediainfo__"]["title"] == "剧集"
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] and tested["preview"] == preview
+    assert preview_service[3].await_args.args[0].text == "第2集/50"
+    request["template"]["text"] = "{{ __episodes_info__ | length }}"
+    failed = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert not failed["accepted"] and failed["preview"]["errors"][0]["field"] == "text"
+    assert failed["preview"]["message"] is None
+    preview_service[3].assert_awaited_once()
+
+
+def test_preview_renders_omitted_media_with_its_own_budget_and_manual_link(client, preview_service) -> None:
+    """
+    媒体摘要和原对象合计超限时，单字段仍能读完整对象、整数键和手填链接。
+    """
+    from app.domain.context import MediaInfo
+    from app.schemas.types import MediaType
+
+    preview_service[1].get_public.return_value = Subscribe(
+        id=11, name="剧集", type="电视剧", season=1, media_source="themoviedb", media_id="42",
+    )
+    media = MediaInfo(title="剧集", type=MediaType.TV, media_source="themoviedb", media_id="42",
+                      overview="文" * 70000, season_years={1: "2026"})
+    media.tmdb_info = {"original_language": "zh", "api_token": "credential"}
+    preview_service[4].return_value = media
+    link = "https://example.org/show"
+    request = _draft(template_type="subscribeAdded", context={"record_id": 11, "overrides": {"detail_link": link}},
+                     template={"title": "{{ __mediainfo__.season_years[1] }} {{ __mediainfo__.detail_link }} "
+                                        "{{ __mediainfo__.tmdb_info.original_language }}",
+                               "text": "{{ overview | length }}"})
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["message"]["title"] == f"2026 {link} zh" and data["message"]["text"] == "70000"
+    assert "__mediainfo__" not in data["variable_values"] and data["variable_values"]["detail_link"] == link
+    assert media.season_years == {1: "2026"} and media.detail_link != link
+    request["template"]["title"] = "{{ __mediainfo__.title }} {{ overview | length }}"
+    invalid = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert not invalid["valid"] and invalid["errors"][0]["field"] == "title"
+
+
+@pytest.mark.parametrize(("episodes", "numbers"), [
+    ("E01、E03", [1, 3]), ("E01-E03、E05-E07", [1, 2, 3, 5, 6, 7]), ("E01、E10001", [1, 10001]),
+])
+def test_download_history_preserves_episode_gaps(client, preview_service, episodes, numbers) -> None:
+    """
+    种子名仅含季号时恢复离散选集，有明确资源范围时选集不覆盖资源本身。
+    """
+    record = DownloadHistory(id=13, type="电视剧", title="剧集", seasons="S01", episodes=episodes,
+                             torrent_name="Show.S01.1080p")
+    preview_service[2].get_download.return_value = record
+    request = _draft(context={"record_id": 13}, template={
+        "title": "{{ season_episode }}", "text": "{{ __meta__.episode_list | join(',') }} / {{ download_episodes }}",
+    })
+    data = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert data["preview"]["variable_values"]["__meta__"]["episode_list"] == numbers
+    sent = preview_service[3].await_args.args[0]
+    assert sent.title == f"S01{episodes}" and sent.text == f"{','.join(map(str, numbers))} / {episodes}"
+    record.torrent_name = "Show.S01E02.1080p"
+    preview = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert preview["message"]["title"] == "S01E02"
+    assert preview["message"]["text"] == f"2 / {episodes}"
+
+
+@pytest.mark.parametrize("scene", ["downloadAdded", "organizeSuccess"])
+@pytest.mark.parametrize("seasons,episodes", [
+    ("S01-S10001", "E01"), ("S01", "E01-E10001"), ("S01", "E01-E6000、E6002-E11000"),
+])
+def test_history_rejects_ranges_before_expansion_or_lookup(
+    client, preview_service, monkeypatch, scene, seasons, episodes,
+) -> None:
+    """
+    季集区间按包含首尾计算，超限记录不能先分配列表或访问媒体源。
+    """
+    from app.domain.meta.metabase import MetaBase
+
+    record = dict(id=1, title="剧集", type="电视剧", seasons=seasons, episodes=episodes,
+                  media_source="themoviedb", media_id="42")
+    preview_service[2].get_download.return_value = DownloadHistory(**record)
+    preview_service[2].get_transfer.return_value = TransferHistory(**record)
+    forbidden = Mock(side_effect=AssertionError("超限记录不可展开"))
+    monkeypatch.setattr(MetaBase, "episode_list", property(forbidden))
+    monkeypatch.setattr(MetaBase, "season_list", property(forbidden))
+    request = _draft(template_type=scene, context={"record_id": 1})
+    result = client.post("/system/notification/template/test", json={**request, "target": "all"})
+    assert result.status_code == 400 and "季集区间" in result.json()["detail"]
+    forbidden.assert_not_called()
+    for boundary in preview_service[3:]:
+        boundary.assert_not_awaited()
+
+
+@pytest.mark.parametrize("tmdb_id", [None, 321])
+def test_transfer_episode_lookup_requires_tmdb_identity_and_preserves_history_on_timeout(
+    client, preview_service, tmdb_id,
+) -> None:
+    """
+    非 TMDB 主键不能用作剧集查询标识，已识别的辅助标识可用，查询超时仍展示历史季集。
+    """
+    from app.domain.context import MediaInfo
+    from app.schemas.types import MediaType
+
+    preview_service[2].get_transfer.return_value = TransferHistory(
+        id=14, title="剧集", type="电视剧", media_source="douban", media_id="42", seasons="S01", episodes="E03",
+    )
+    preview_service[4].return_value = MediaInfo(
+        title="剧集", type=MediaType.TV, media_source="douban", media_id="42", tmdb_id=tmdb_id,
+    )
+    lookup = preview_service[5]
+    lookup.side_effect = TimeoutError()
+    request = _draft(template_type="organizeSuccess", context={"record_id": 14}, template={})
+    data = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["valid"] and data["message"]["title"] == "剧集 S01 E03 已入库"
+    assert {"episode_title", "episode_date"}.isdisjoint(data["variable_values"])
+    if tmdb_id:
+        lookup.assert_awaited_once_with(tmdbid=tmdb_id, season=1, episode_group=None)
+    else:
+        lookup.assert_not_awaited()
+
+
+@pytest.mark.parametrize("files,count", [(["a", "b", "c"], 3), (None, 0)])
+def test_transfer_preview_uses_file_list_and_falls_back_for_empty_markup(client, preview_service, files, count):
+    """
+    整理目录优先采用清单文件数，缺少统计时使用正式模型默认值，空富文本回退普通正文和系统图片。
     """
     preview_service[2].get_transfer.return_value = TransferHistory(
         id=14, type="电影", title="电影", image="https://fixture.example/image.jpg",
-        files=["a", "b", "c"], src_fileitem={"type": "dir", "name": "BDMV"},
+        files=files, src_fileitem={"type": "dir", "name": "BDMV"},
     )
     request = _draft(
         template_type="organizeSuccess", format="rich", context={"record_id": 14},
@@ -594,9 +1152,30 @@ def test_transfer_preview_uses_file_list_and_falls_back_for_empty_markup(client,
     assert preview["valid"] and preview["message"]["format"] == "plain"
     assert preview["encoded_chunks"] == [] and preview["message"]["image"].endswith("image.jpg")
     values = preview["variable_values"]
-    assert values["file_count"] == values["__transferinfo__"]["file_count"] == 3
-    assert "total_size" not in values and "total_size" not in values["__transferinfo__"]
-    assert "共3个文件" in preview["message"]["text"] and "大小" not in preview["message"]["text"]
+    assert values["file_count"] == values["__transferinfo__"]["file_count"] == count
+    assert values["total_size"] == "0.0B" and values["__transferinfo__"]["total_size"] == 0
+    assert f"共{count}个文件，大小：0.0B" in preview["message"]["text"]
+
+
+@pytest.mark.parametrize("address", [{}, {"path": None, "storage": None}, {"path": "", "storage": ""}])
+def test_transfer_preview_and_test_project_stored_file_items(client, preview_service, address) -> None:
+    """
+    历史文件项与正式整理共用字段排除规则，试发可读取路径和源清单，不复制下载凭据。
+    """
+    preview_service[2].get_transfer.return_value = TransferHistory(
+        id=14, type="电影", title="电影", src="/source", dest="/dest", dest_storage="cloud",
+        files=["/source/a.mkv"], src_fileitem={**address, "type": "dir", "pickcode": "credential",
+                                            "children": [{"path": "/source/a.mkv", "url": "credential"}]},
+        dest_fileitem={**address, "thumbnail": "credential"},
+    )
+    request = _draft(template_type="organizeSuccess", context={"record_id": 14}, template={
+        "title": "整理", "text": "{% set info = __transferinfo__ %}{{ info.fileitem.path }} "
+        "{{ info.target_item.uri }} {{ info.file_list[0] }} {{ info.fileitem.children[0].path }}",
+    })
+    data = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert data["accepted"] and "credential" not in str(data)
+    assert "__transferinfo__.target_item.uri" in data["preview"]["variables"]
+    assert preview_service[3].await_args.args[0].text == "/source cloud:/dest /source/a.mkv /source/a.mkv"
 
 
 @pytest.mark.parametrize("value", [None, {}, {
@@ -930,7 +1509,7 @@ def test_empty_encoded_rich_draft_is_not_accepted(client, preview_service, monke
 
 def test_record_preview_keeps_safe_object_paths_and_variable_catalog(client, preview_service):
     """
-    记录预览支持正式模板的公开对象属性，变量目录不含凭据、路径和模型方法。
+    下载预览提供媒体与种子属性，不复制下载目录、记录备注或模型方法。
     """
     preview_service[2].get_download.return_value = DownloadHistory(
         id=13, title="电影", year="2026", type="电影", torrent_site="站点",
@@ -947,7 +1526,7 @@ def test_record_preview_keeps_safe_object_paths_and_variable_catalog(client, pre
     paths = set(data["variables"])
     assert all(isinstance(path, str) for path in data["variables"])
     assert {"__mediainfo__.title_year", "__torrentinfo__.site_name", "__meta__.resource_term"} <= paths
-    assert not any("cookie" in path or "path" in path or "to_dict" in path for path in paths)
+    assert {"path", "note", "__torrentinfo__.site_cookie", "__mediainfo__.to_dict"}.isdisjoint(paths)
     assert "credential" not in str(data) and "/private" not in str(data)
     values = data["variable_values"]
     assert values["__mediainfo__"]["title_year"] == data["message"]["title"]
@@ -980,6 +1559,8 @@ def test_variable_values_include_overrides_and_preserve_json_values(client, prev
     assert data["message"]["title"] == overrides["title_year"]
     assert data["message"]["text"] == overrides["season_fmt"]
     assert {key: data["variable_values"][key] for key in overrides} == overrides
+    assert set(overrides) - {"overview"} <= set(data["variables"])
+    assert {"overview", "unprovided"}.isdisjoint(data["variables"])
     if with_record:
         preview_service[2].get_download.assert_awaited_once_with(13)
     else:
@@ -1012,6 +1593,101 @@ def test_download_preview_preserves_recorded_season_range(client, preview_servic
     default = client.post("/system/notification/template/preview", json=request).json()["data"]
     assert default["valid"] is True
     assert "S01-S03" in default["message"]["title"]
+
+
+@pytest.mark.parametrize(("scene", "body", "expected"), [
+    ("subscribeAdded", "{{ username }} {{ __meta__.season }} {{ msgstr|default('新增') }}", "用户 S02 新增"),
+    ("subscribeComplete", "{{ username }} {{ __meta__.season }} {{ msgstr }}", "用户 S02 洗版"),
+    ("downloadAdded", "{{ username }} {{ current_time }} {{ download_episodes }} {{ site_name }} "
+                      "{{ torrent_title }} {{ description }} {{ __torrentinfo__.description }}",
+     "用户 2026-04-01 17:23:04 E03 站点 Show.S02E03 推荐 推荐"),
+    ("organizeSuccess", "{{ current_time }} {{ transfer_type }} {{ file_count }} {{ total_size }} "
+                        "{{ __transferinfo__.fileitem.name }} {{ __transferinfo__.total_size }}",
+     "2026-04-01 17:23:04 复制 1 0.0B Show.S02E03 0"),
+])
+def test_same_facts_match_delivery_preview_and_test(client, preview_service, monkeypatch, scene, body, expected):
+    """
+    从业务链冻结通知，与相同数据的历史预览及试发比较标题、正文和对象展示规则。
+    """
+    from datetime import datetime
+
+    from app.application.messaging.message import MessageTemplateHelper, TemplateHelper
+    from app.application.subscription.contract import SubscriptionSnapshot
+    from app.chain.download.processing import DownloadProcessingOwner
+    from app.chain.subscribe.notify import SubscribeNotificationOwner
+    from app.chain.transfer.facade import TransferChain
+    from app.domain.context import MediaInfo, TorrentInfo
+    from app.domain.meta.metavideo import MetaVideo
+    from app.schemas.file import FileItem
+    from app.schemas.message import Message
+    from app.schemas.notification import NotificationTemplate
+    from app.schemas.transfer import TransferInfo
+    from app.schemas.types import MediaType
+
+    now = datetime(2026, 4, 1, 17, 23, 4)
+    date = "2026-04-01 17:23:04"
+    media = MediaInfo(title="Show", type=MediaType.TV, season=2)
+    meta = MetaVideo("Show.S02E03")
+    draft = {"title": "{{ title }} {{ season_episode }}", "text": body}
+    monkeypatch.setattr(MessageTemplateHelper, "_get_template", lambda _message: NotificationTemplate(**draft))
+    monkeypatch.setattr(TemplateHelper(), "cache", {})
+    if scene.startswith("subscribe"):
+        record = Subscribe(id=1, name="Show", type="电视剧", season=2, best_version=1, username="用户")
+        meta = MetaVideo("Show")
+        meta.type = MediaType.TV
+        meta.begin_season = 2
+        owner = SubscribeNotificationOwner()
+        owner.runtime_config = SimpleNamespace(television_subscribe_url="/tv")
+        if scene == "subscribeComplete":
+            preview_service[1].get_history_public.return_value = record
+            sent = owner._SubscribeChain__build_completion_notification(
+                SubscriptionSnapshot(id=1, name="Show", username=record.username, best_version=1), media, meta,
+            )
+        else:
+            preview_service[1].get_public.return_value = record
+            sent = Message.model_validate(owner._SubscribeChain__build_subscribe_notification(SimpleNamespace(
+                message=True, mediainfo=media, metainfo=meta, username=record.username, options={},
+                channel=None, source=None, userid=None,
+            )))
+    elif scene == "downloadAdded":
+        torrent = TorrentInfo(title="Show.S02E03", site_name="站点", description="<b>推荐</b>")
+        preview_service[2].get_download.return_value = DownloadHistory(
+            id=1, title="Show", type="电视剧", seasons="S02", episodes="E03", date=date, username="用户",
+            torrent_name=torrent.title, torrent_site=torrent.site_name, torrent_description=torrent.description,
+        )
+        downloader = DownloadProcessingOwner()
+        downloader.runtime_config = SimpleNamespace(downloading_url="/downloading")
+        monkeypatch.setattr("app.chain.download.processing.datetime", SimpleNamespace(now=lambda: now))
+        sent = downloader._build_download_notification(
+            media=media, meta=meta, torrent=torrent, channel=None, source=None, userid=None,
+            username="用户", download_episodes="E03",
+        )
+    else:
+        item = FileItem(type="file", name="Show.S02E03", size=0)
+        preview_service[2].get_transfer.return_value = TransferHistory(
+            id=1, title="Show", type="电视剧", seasons="S02", episodes="E03", date=date, mode="复制",
+            src_fileitem=item.model_dump(),
+        )
+        chain = object.__new__(TransferChain)
+        chain.runtime_config = SimpleNamespace(history_url="/history")
+        chain.messageoper = Mock()
+        chain._dispatch_notification_steps = Mock()
+        monkeypatch.setattr("app.chain._messaging.datetime", SimpleNamespace(now=lambda: now))
+        chain.send_transfer_message(
+            meta, media, TransferInfo(fileitem=item, file_count=1, total_size=0, transfer_type="复制"),
+            organized_episodes=[3],
+        )
+        sent = chain._dispatch_notification_steps.call_args.args[0]
+        assert "_notification_facts" not in chain._dispatch_notification_steps.call_args.kwargs["kwargs"]
+    request = _draft(template_type=scene, template=draft, context={"record_id": 1})
+    preview = client.post("/system/notification/template/preview", json=request).json()["data"]
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] and tested["preview"] == preview
+    assert sent.title == preview["message"]["title"] == preview_service[3].await_args.args[0].title
+    assert sent.text == preview["message"]["text"] == preview_service[3].await_args.args[0].text == expected
+    internal = {"download_time", "best_version", "organized_episodes", "_notification_facts"}
+    assert internal.isdisjoint(preview["variable_values"])
+    assert internal.isdisjoint(TemplateHelper().get_cache_context(sent.to_dict()))
 
 
 @pytest.mark.parametrize("title_only", [False, True])
@@ -1190,6 +1866,7 @@ def test_music_subscription_filters_do_not_become_audio_facts(
     for key in ("audio_format", "audio_quality", "audio_specs"):
         assert preview["variable_values"].get(key) == formal.get(key) is None
     assert preview["variable_values"]["__mediainfo__"].get("audio_format") is None
+    assert preview["variable_values"]["__meta__"]["title"] == "专辑"
     assert preview["message"]["text"] == "格式=未知|等级=未知|音质=未知"
     tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
     assert tested["accepted"] is True
@@ -1197,10 +1874,36 @@ def test_music_subscription_filters_do_not_become_audio_facts(
     assert record.audio_format == audio_format and record.audio_quality == audio_quality
 
 
+def test_partial_source_catalog_keeps_independent_render_budget(client, preview_service) -> None:
+    """
+    手填值占用目录预算时，保留来源摘要，单独引用来源详情的正文仍与正式渲染一致。
+    """
+    from app.application.messaging.template.sandbox import render_field
+    from app.domain.context import MusicInfo
+
+    media = MusicInfo(title="专辑", raw_data={"id": 7, "notes": "文" * 80000})
+    preview_service[2].get_download.return_value = DownloadHistory(
+        id=13, title="专辑", type="音乐", note={"music": {"version": 1, "media": media.to_dict()}},
+    )
+    overrides = {"custom": ["字" * 1000] * 60, "detail_link": "https://example.org/album"}
+    source = "{{ __mediainfo__.raw_data.id }} / {{ __mediainfo__.raw_data.notes | length }}"
+    request = _draft(context={"record_id": 13, "overrides": overrides}, template={
+        "title": "{{ __mediainfo__.detail_link }}", "text": source,
+    })
+    data = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    preview = data["preview"]
+    assert data["accepted"] and preview["variable_values"]["custom"] == overrides["custom"]
+    assert preview["variable_values"]["__mediainfo__"]["raw_data"] == {"id": 7}
+    assert "__mediainfo__.raw_data.notes" not in preview["variables"]
+    assert preview["message"]["title"] == overrides["detail_link"]
+    assert preview["message"]["text"] == render_field(source, {"__mediainfo__": media}) == "7 / 80000"
+    assert preview_service[3].await_args.args[0].text == "7 / 80000"
+
+
 @pytest.mark.parametrize("music_type", ["album", "recording"])
 def test_download_music_snapshot_preview_matches_formal_notification(client, preview_service, music_type):
     """
-    版本化音乐快照恢复艺术家、专辑、音质及解析属性，专辑选择器与正式标题一致且不泄露备注。
+    从含来源数据的版本化快照恢复音乐属性，预览与试发共用裁剪结果，不泄露备注和凭据。
     """
     from app.application.messaging.message import TemplateContextBuilder
     from app.application.messaging.template.context import project_context
@@ -1210,6 +1913,7 @@ def test_download_music_snapshot_preview_matches_formal_notification(client, pre
     media = MusicInfo(
         title="晴天", album="叶惠美", artists=["周杰伦"], year=2003, music_type=music_type,
         audio_format="FLAC", audio_lossless=True, bit_depth=24, sample_rate=96000,
+        raw_data={"release": {"label": "唱片公司", "api_key": "credential"}, "oversized": "x" * 140000},
     )
     meta = MetaMusic(title="晴天", album="叶惠美", artists=["周杰伦"], year=2003, track_number=3)
     record = DownloadHistory(
@@ -1220,19 +1924,28 @@ def test_download_music_snapshot_preview_matches_formal_notification(client, pre
     preview_service[2].list_template_records.side_effect = None
     preview_service[2].list_template_records.return_value = ([record], 1)
     formal = project_context(TemplateContextBuilder().build(mediainfo=media, meta=meta, aggregate_music_album=True))
-    request = _draft(context={"record_id": "13"}, template={"title": "{{ title_year }}", "text": "{{ artist }} / {{ album }} / {{ audio_specs }}"})
+    request = _draft(context={"record_id": "13"}, template={
+        "title": "{{ title_year }}",
+        "text": "{{ artist }} / {{ album }} / {{ audio_specs }} / {{ __mediainfo__.raw_data.release.label }}",
+    })
     preview = client.post("/system/notification/template/preview", json=request).json()["data"]
     assert preview["valid"] is True
     values = preview["variable_values"]
     for key in ("title_year", "title", "artist", "album", "audio_specs", "__meta__", "__mediainfo__"):
         assert values[key] == formal[key]
+    assert values["__mediainfo__"]["raw_data"] == {"release": {"label": "唱片公司"}}
+    assert "__mediainfo__.raw_data.release.label" in preview["variables"]
+    assert preview["message"]["text"].endswith(" / 唱片公司")
     assert "credential" not in json.dumps(preview, ensure_ascii=False)
     options = client.get("/system/notification/template/downloadAdded/context/options").json()["data"]
     assert options["items"][0]["label"] == formal["title_year"]
     tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
     assert tested["accepted"] is True
     assert preview_service[3].await_args.args[0].title == formal["title_year"]
+    assert preview_service[3].await_args.args[0].text == preview["message"]["text"]
+    assert tested["preview"] == preview
     assert record.note["music"]["media"] == media.to_dict()
+    preview_service[4].assert_not_awaited()
 
 
 @pytest.mark.parametrize("snapshot", [None, {}, {"version": 2, "media": {}}, {"version": 1, "media": []},
@@ -1249,6 +1962,47 @@ def test_old_or_invalid_music_snapshot_uses_recorded_summary(client, preview_ser
     )).json()["data"]
     assert response["valid"] is True
     assert response["message"]["title"] == "旧音乐 (2003)"
+
+
+@pytest.mark.parametrize("with_record", [True, False])
+def test_torrent_page_preview_and_test_use_manual_links(client, preview_service, with_record) -> None:
+    """
+    下载历史不恢复详情地址，手填链接同时用于变量目录、富文本和试发。
+    """
+    url = "https://pt.example/details.php?id=42&hit=1"
+    preview_service[2].get_download.return_value = DownloadHistory(
+        id=13, title="电影", type="电影", note={"enclosure": "private"},
+    )
+    request = _draft(
+        format="rich", context={"record_id": "13"} if with_record else {},
+        template={
+            "title": "下载", "text": "{{ __torrentinfo__.page_url }}",
+            "rich_message": ('{% if torrent_page_url %}<a href="{{ torrent_page_url }}">详情</a>'
+                             '{% else %}无链接{% endif %}'),
+        },
+    )
+    if with_record:
+        data = client.post("/system/notification/template/preview", json=request).json()["data"]
+        assert data["message"]["html"] == "无链接"
+        assert "torrent_page_url" not in data["variable_values"]
+        assert data["variable_values"]["__torrentinfo__"]["page_url"] is None
+        assert "__torrentinfo__.page_url" not in data["variables"]
+    request["context"]["overrides"] = {"torrent_page_url": url}
+    preview = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert preview["valid"] is True
+    assert {"torrent_page_url", "__torrentinfo__.page_url"} <= set(preview["variables"])
+    values = preview["variable_values"]
+    assert values["torrent_page_url"] == values["__torrentinfo__"]["page_url"] == url
+    assert preview["message"]["html"] == '<a href="https://pt.example/details.php?id=42&amp;hit=1">详情</a>'
+    assert "private" not in str(preview)
+    tested = client.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert tested["accepted"] is True
+    assert preview_service[3].await_args.args[0].text == url
+    request["context"]["overrides"] = {"torrent_page_url": "https://pt.example/custom/42"}
+    custom = client.post("/system/notification/template/preview", json=request).json()["data"]
+    assert custom["message"]["html"] == '<a href="https://pt.example/custom/42">详情</a>'
+    assert custom["variable_values"]["__torrentinfo__"]["page_url"] == "https://pt.example/custom/42"
+    assert "private" not in str(custom) and url not in str(custom)
 
 
 def test_download_torrent_description_matches_formal_cleaning_without_mutating_record(client, preview_service):
@@ -1309,3 +2063,55 @@ def test_recorded_image_variables_match_formal_context_without_metadata_lookup(
     assert values["poster"] == formal["poster"]
     assert values["backdrop"] == formal["backdrop"]
     assert response["message"].get("image") is None
+
+
+def test_tv_template_preview_exposes_season_poster_variable(client, preview_service) -> None:
+    """
+    电视剧订阅通知模板预览与试发应暴露按当前季号解析的 season_poster，并可在富文本中直接引用。
+    """
+    from app.domain.context import MediaInfo
+    from app.schemas.types import MediaSource, MediaType
+
+    preview_service[1].get_public.return_value = Subscribe(
+        id=21,
+        name="季播剧",
+        year="2025",
+        type="电视剧",
+        tmdbid=54321,
+        media_source="tmdb",
+        media_id="54321",
+        season=2,
+        poster="https://image.tmdb.org/t/p/w500/record.jpg",
+    )
+    preview_service[4].return_value = MediaInfo(
+        media_source=MediaSource.TMDB,
+        media_id="54321",
+        tmdb_id=54321,
+        type=MediaType.TV,
+        title="季播剧",
+        year="2025",
+        poster_path="https://image.tmdb.org/t/p/original/show.jpg",
+        season_info=[
+            {"season_number": 1, "poster_path": "/s1.jpg"},
+            {"season_number": 2, "poster_path": "/s2.jpg"},
+        ],
+    )
+    response = client.post(
+        "/system/notification/template/preview",
+        json=_draft(
+            template_type="subscribeAdded",
+            format="rich",
+            context={"record_id": "21"},
+            template={
+                "title": "{{ title_year }} {{ season_fmt }}",
+                "text": "季海报：{{ season_poster }}",
+                "rich_message": '<img src="{{ season_poster }}"><p>{{ title }}</p>',
+            },
+        ),
+    ).json()["data"]
+
+    assert response["valid"] is True
+    assert "season_poster" in response["variables"]
+    assert response["variable_values"]["season_poster"] == "https://image.tmdb.org/t/p/w500/s2.jpg"
+    assert response["variable_values"]["poster"] == "https://image.tmdb.org/t/p/w500/show.jpg"
+    assert "https://image.tmdb.org/t/p/w500/s2.jpg" in response["message"]["html"]

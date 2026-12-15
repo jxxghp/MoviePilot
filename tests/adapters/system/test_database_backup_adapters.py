@@ -19,6 +19,7 @@ from sqlalchemy.engine import make_url
 from app.adapters.system.backup.database import (
     PostgreSQLBackupBackend,
     SQLiteBackupBackend,
+    compact_sqlite_database,
     verify_database_backup,
 )
 
@@ -54,6 +55,61 @@ def test_sqlite_backup_can_be_verified_without_active_engine(tmp_path: Path) -> 
         connection.execute("CREATE TABLE entries (value TEXT NOT NULL)")
 
     assert verify_database_backup(artifact, db_type="sqlite").valid is True
+
+
+@pytest.mark.parametrize("journal_mode", ("delete", "wal"))
+def test_sqlite_compact_reclaims_file_space_and_preserves_data(tmp_path: Path, journal_mode: str) -> None:
+    """
+    压缩实际减小已有库文件，并保留数据、完整性和日志模式。
+    """
+    database = tmp_path / "旧配置 #1.db"
+    with closing(sqlite3.connect(database)) as connection, connection:
+        assert connection.execute(f"PRAGMA journal_mode={journal_mode}").fetchone() == (journal_mode,)
+        connection.execute("CREATE TABLE entries (id INTEGER PRIMARY KEY, value BLOB NOT NULL)")
+        connection.executemany("INSERT INTO entries VALUES (?, ?)", [(i, b"x" * 4096) for i in range(100)])
+        connection.execute("DELETE FROM entries WHERE id > 1")
+    original_size = database.stat().st_size
+
+    before, after = compact_sqlite_database(database)
+
+    assert before == original_size
+    assert after == database.stat().st_size < before
+    with closing(sqlite3.connect(database)) as connection:
+        assert connection.execute("SELECT id, length(value) FROM entries ORDER BY id").fetchall() == [(0, 4096), (1, 4096)]
+        assert connection.execute("PRAGMA freelist_count").fetchone() == (0,)
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert connection.execute("PRAGMA journal_mode").fetchone() == (journal_mode,)
+
+
+@pytest.mark.parametrize("journal_mode", ("delete", "wal"))
+@pytest.mark.parametrize("transaction", ("BEGIN", "BEGIN IMMEDIATE"))
+def test_sqlite_compact_refuses_database_in_use(tmp_path: Path, journal_mode: str, transaction: str) -> None:
+    """
+    有活跃读写事务时立即拒绝压缩，让其他连接保留事务和数据。
+    """
+    database = tmp_path / "user.db"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()
+        connection.execute("CREATE TABLE entries (value TEXT)")
+        connection.execute("INSERT INTO entries VALUES ('keep')")
+        connection.commit()
+        original_size = database.stat().st_size
+        connection.execute(transaction)
+        assert connection.execute("SELECT value FROM entries").fetchone() == ("keep",)
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            compact_sqlite_database(database)
+        assert connection.in_transaction
+        assert database.stat().st_size == original_size
+
+
+def test_sqlite_compact_does_not_create_missing_database(tmp_path: Path) -> None:
+    """
+    配置路径指向尚不存在的数据库时直接失败。
+    """
+    database = tmp_path / "user.db"
+    with pytest.raises(sqlite3.OperationalError, match="unable to open"):
+        compact_sqlite_database(database)
+    assert not database.exists()
 
 
 def test_sqlite_restore_replaces_database_and_removes_old_wal_files(tmp_path: Path) -> None:

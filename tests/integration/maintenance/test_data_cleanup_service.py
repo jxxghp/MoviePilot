@@ -113,6 +113,12 @@ class FakeCleanupRepository:
         """
         return self._delete("subscribeactivity_orphans")
 
+    def delete_subscribe_activity(self, db, cutoff: str, limit: int, *, empty: bool) -> int:
+        """
+        记录两类订阅轮次的保留期清理调用。
+        """
+        return self._delete("subscribeactivity_empty" if empty else "subscribeactivity_terminal")
+
     def delete_agent_chats(self, db, cutoff: str, limit: int) -> int:
         """
         模拟 Agent 会话删除。
@@ -168,6 +174,8 @@ def _policy(**overrides) -> CleanupPolicy:
         "transfer_history_days": 1,
         "download_failure_days": 1,
         "subscribe_history_days": 1,
+        "subscribe_activity_empty_days": 14,
+        "subscribe_activity_days": 90,
         "agent_chat_days": 1,
         "agent_task_run_days": 1,
         "outbox_completed_days": 1,
@@ -208,6 +216,8 @@ def test_cleanup_service_owns_batching_report_and_progress() -> None:
         "downloadfailure",
         "subscribehistory",
         "subscribeactivity_orphans",
+        "subscribeactivity_empty",
+        "subscribeactivity_terminal",
         "agentchat",
         "agentinvocation",
         "agenttaskrun",

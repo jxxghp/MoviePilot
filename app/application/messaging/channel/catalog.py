@@ -2,6 +2,7 @@
 导入正式版本通知配置，生成连接及通知、交互资源和运行态服务投影。
 """
 
+from collections.abc import Mapping
 from typing import cast
 
 import app.application.messaging.channel as channel_platform
@@ -46,6 +47,57 @@ def provider_form_values(connection: ChannelConnection) -> dict[str, JsonData]:
     """
     platform = channel_platform.platform_catalog().get(connection.provider)
     return platform.form_values(connection) if platform else {}
+
+
+def _has_configured_value(value: JsonData) -> bool:
+    """
+    判断私有配置项是否已保存有效内容，空白字符串视为未配置。
+
+    :param value: 持久化保存的字段值
+    :return: 非空字符串或其他非空值返回 True
+    """
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    return True
+
+
+def provider_configured_fields(
+    connection: ChannelConnection,
+    form_values: Mapping[str, JsonData] | None = None,
+) -> tuple[str, ...]:
+    """
+    返回已保存但不在公开表单中回显的字段名称，绝不泄露字段明文。
+
+    排除已公开回显的字段、已移交投递规则的旧目标字段、专用回调验证令牌以及旧版授权名单键，
+    使前端可以区分已保存密钥与未填写字段。
+
+    :param connection: 含私有配置的当前共享连接
+    :param form_values: 已生成的公开表单值；省略时从平台扩展读取
+    :return: 按字典序排列的已配置隐藏字段名元组；未知平台返回空元组
+    """
+    platform = channel_platform.platform_catalog().get(connection.provider)
+    if platform is None:
+        return ()
+    visible = form_values if form_values is not None else platform.form_values(connection)
+    excluded: set[str] = set(visible) | set(platform.target_fields())
+    token_key = platform.inbound_token_key()
+    if token_key:
+        excluded.add(token_key)
+    # 仅在读取连接配置表单时按需加载旧兼容映射，避免拉高宿主冷启动模块数。
+    from app.schemas.legacychannel import LEGACY_CHANNELS
+
+    legacy = LEGACY_CHANNELS.get(connection.provider)
+    if legacy:
+        excluded.update(key for key in legacy[1:3] if key)
+    return tuple(
+        sorted(
+            key
+            for key, value in connection.provider_config.items()
+            if key not in excluded and _has_configured_value(value)
+        )
+    )
 
 
 def channel_supports_interaction(provider: str) -> bool:
