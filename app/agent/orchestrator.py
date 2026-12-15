@@ -14,7 +14,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, cast
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
@@ -477,6 +477,7 @@ HEARTBEAT_SESSION_PREFIX = "__agent_heartbeat_"
 UNSUPPORTED_IMAGE_INPUT_MESSAGE = (
     "当前模型不支持图片输入，请更换支持图片输入的模型，或在系统设置中关闭图片输入支持后重试。"
 )
+INVALID_IMAGE_URL_MESSAGE = "这张图片无法读取或格式不受支持，请重新上传 JPEG、PNG、GIF 或 WebP 图片。"
 AGENT_EXECUTION_ERROR_PREFIX = "智能助手执行失败"
 AGENT_EXECUTION_ERROR_MESSAGE = "智能助手执行失败，请稍后重试"
 AGENT_DISPLAY_HISTORY_SKIP_CHANNELS = {NotificationChannel.WebAgent.value}
@@ -1820,10 +1821,30 @@ class MoviePilotAgent:
         """
         if isinstance(error, TimeoutError):
             return "本次请求执行超时，请稍后重试。已开始的后台操作可能仍在收尾，请先确认状态，避免重复执行。"
+        if LLMHelper.is_unsupported_image_url_format_error(error):
+            return INVALID_IMAGE_URL_MESSAGE
         message = cls._primary_exception_message(error)
         if not message:
             return AGENT_EXECUTION_ERROR_MESSAGE
         return AGENT_EXECUTION_ERROR_MESSAGE
+
+    def _report_execution_error(self, error: Exception, messages: List[BaseMessage]) -> tuple[str, str]:
+        """
+        记录执行失败，返回用户提示和用量事件的错误说明。
+
+        图片拒绝的服务方正文可能回显图片数据，只记录匹配的错误类型。
+        """
+        friendly_message = self._friendly_execution_error_message(error)
+        if friendly_message == INVALID_IMAGE_URL_MESSAGE:
+            logger.warning("模型未接受图片的 URL 格式")
+            return friendly_message, friendly_message
+        if (self._messages_have_image_input(messages) or self._session_usage.last_image_count) and (
+            self._is_unsupported_image_input_error(error)
+        ):
+            logger.warning("当前模型不支持图片输入")
+            return UNSUPPORTED_IMAGE_INPUT_MESSAGE, UNSUPPORTED_IMAGE_INPUT_MESSAGE
+        logger.error(f"Agent执行失败: {error} - {traceback.format_exc()}")
+        return friendly_message, str(error)
 
     async def _dispatch_execution_notice(self, message: str) -> None:
         """
@@ -2455,7 +2476,7 @@ class MoviePilotAgent:
                         summarizer=summarization_middleware,
                     )
                 )
-                middlewares.append(VisionMiddleware())
+                middlewares.append(VisionMiddleware(resolve_user_images=self._get_user_image_resolver()))
                 if learning_middleware:
                     middlewares.append(LearningCaptureMiddleware(learning_middleware.session))
 
@@ -3062,13 +3083,7 @@ class MoviePilotAgent:
             raise
         except Exception as e:
             await self._recover_interrupted_agent(agent, agent_config)
-            execution_error = str(e)
-            if (self._messages_have_image_input(messages) or self._session_usage.last_image_count) and self._is_unsupported_image_input_error(e):
-                logger.warning(f"当前模型不支持图片输入，已向用户发送友好提示: {e}")
-                await self._dispatch_execution_notice(UNSUPPORTED_IMAGE_INPUT_MESSAGE)
-                return UNSUPPORTED_IMAGE_INPUT_MESSAGE, {}
-            logger.error(f"Agent执行失败: {e} - {traceback.format_exc()}")
-            friendly_message = self._friendly_execution_error_message(e)
+            friendly_message, execution_error = self._report_execution_error(e, messages)
             await self._dispatch_execution_notice(friendly_message)
             return friendly_message, {}
         finally:
@@ -3090,6 +3105,12 @@ class MoviePilotAgent:
             # 确保停止流式输出
             if not streaming_stopped:
                 await self.stream_handler.stop_streaming()
+
+    def _get_user_image_resolver(self) -> Optional[Callable[[list[str]], Awaitable[dict[str, str]]]]:
+        """
+        返回本渠道的私有图片解析器。WebAgent 提供其上传附件解析实现。
+        """
+        return None
 
     def _interaction_thread_id(self) -> Optional[str]:
         """

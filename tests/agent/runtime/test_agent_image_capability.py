@@ -181,3 +181,18 @@ def test_unsupported_image_error_recognizes_vlm_text_only_message():
     )
 
     assert MoviePilotAgent._is_unsupported_image_input_error(error)
+
+
+@pytest.mark.parametrize(("status", "is_format_rejection"), [(400, True), (422, True), (401, False), (429, False)])
+def test_provider_image_url_format_error_gets_attachment_feedback(status, is_format_rejection):
+    """
+    图片 URL 拒绝给出重新上传提示，鉴权和限流不会被标成图片错误。
+    """
+    error = RuntimeError("Bad request")
+    vars(error).update(
+        status_code=status,
+        body={"error": {"message": "messages[1].content[1]: Unsupported image_url format"}},
+    )
+    assert LLMHelper.is_unsupported_image_url_format_error(error) is is_format_rejection
+    assert not MoviePilotAgent._is_unsupported_image_input_error(error)
+    assert ("重新上传" in MoviePilotAgent._friendly_execution_error_message(error)) is is_format_rejection

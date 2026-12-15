@@ -1,5 +1,5 @@
 """
-将工具图像投影为兼容模型协议的临时观察，不改变真实用户消息或工具授权。
+将工具图像和用户上传引用投影为模型可读的出站附件，不改写会话消息。
 """
 
 import base64
@@ -26,6 +26,7 @@ from app.agent.tools.result import TOOL_OBSERVATION_MARKER, is_image_content_blo
 VISION_REJECTED_MODEL = "tool_vision_rejected_model"
 VISION_UNAVAILABLE = "当前模型未接收这张工具图片，不能据此声称已看见图像；请使用文字结果继续核查。"
 MAX_INLINE_IMAGE_CHARS = 1024 * 1024
+UPLOADED_IMAGE_UNAVAILABLE = "[上传的图片已失效或格式无法识别。需要查看原图时，请让用户重新上传。]"
 
 
 class VisionState(AgentState):
@@ -41,7 +42,7 @@ class VisionState(AgentState):
 
 class VisionMiddleware(AgentMiddleware[VisionState, Any, Any]):
     """
-    在最终压缩之后投影工具图片，确保 Chat 与 Responses 都收到真实图像输入。
+    在最终压缩之后为 Chat 与 Responses 构造用户和工具图片输入。
     """
 
     state_schema = VisionState
@@ -49,13 +50,71 @@ class VisionMiddleware(AgentMiddleware[VisionState, Any, Any]):
     def __init__(
         self, *, supports_images: Optional[Callable[[Any], bool]] = None,
         is_unsupported_error: Optional[Callable[[BaseException], bool]] = None,
+        resolve_user_images: Optional[Callable[[list[str]], Awaitable[dict[str, str]]]] = None,
     ) -> None:
         """
         策略依据实际请求模型，外部拒绝只触发本轮有界文字回退。
+
+        :param resolve_user_images: 解析当前渠道用户上传图片的可选异步入口
         """
         super().__init__()
         self.supports_images = supports_images or LLMHelper.supports_model_image_input
         self.is_unsupported_error = is_unsupported_error or LLMHelper.is_unsupported_image_input_error
+        self.resolve_user_images = resolve_user_images
+
+    @staticmethod
+    def _uploaded_image_reference(block: Any) -> Optional[str]:
+        """
+        识别本机上传路径，外部 URL 与内嵌图片继续使用原有模型协议。
+
+        :param block: 用户消息中的结构化内容块
+        :return: 待解析的本机图片引用，其他内容返回 None
+        """
+        if not isinstance(block, dict) or block.get("type") != "image_url":
+            return None
+        source = block.get("image_url")
+        url = source.get("url") if isinstance(source, dict) else None
+        if isinstance(url, str) and url.strip().lstrip("/").removeprefix("api/v1/").startswith(
+            "message/agent/file/"
+        ):
+            return url
+        return None
+
+    async def _project_uploaded_images(self, request: ModelRequest) -> ModelRequest:
+        """
+        为当前推理解析包括历史在内的上传引用，保留可用正文和未变更的历史。
+
+        :param request: 模型调用前的原始请求
+        :return: 仅在包含本机引用时创建的出站请求副本
+        """
+        if self.resolve_user_images is None:
+            return request
+        positions = [
+            (index, part_index, ref)
+            for index, message in enumerate(request.messages)
+            if isinstance(message, HumanMessage) and isinstance(message.content, list)
+            for part_index, block in enumerate(message.content)
+            if (ref := self._uploaded_image_reference(block)) is not None
+        ]
+        if not positions:
+            return request
+        resolved = await self.resolve_user_images([ref for _, _, ref in positions])
+        messages = list(request.messages)
+        contents: dict[int, list[str | dict[str, Any]]] = {}
+        for index, part_index, ref in positions:
+            if index not in contents:
+                contents[index] = list(cast(list[str | dict[str, Any]], messages[index].content))
+            content = contents[index]
+            url = resolved.get(ref)
+            if url:
+                block = cast(dict[str, Any], content[part_index])
+                source = cast(dict[str, Any], block["image_url"])
+                content[part_index] = {**block, "image_url": {**source, "url": url}}
+            else:
+                content[part_index] = {"type": "text", "text": UPLOADED_IMAGE_UNAVAILABLE}
+        for index, content in contents.items():
+            messages[index] = messages[index].model_copy(update={"content": content})
+        return request.override(messages=messages)
 
     def before_agent(self, state: VisionState, runtime: Any) -> dict[str, Any]:
         """
@@ -208,13 +267,14 @@ class VisionMiddleware(AgentMiddleware[VisionState, Any, Any]):
         """
         异步调用保持相同的错误分类、单次回退和原始状态保护。
         """
-        projected = self.project_request(request)
+        uploaded = await self._project_uploaded_images(request)
+        projected = self.project_request(uploaded)
         try:
             return await handler(projected)
         except Exception as error:
-            if projected is request or not self.is_unsupported_error(error) or not any(
+            if projected is uploaded or not self.is_unsupported_error(error) or not any(
                 message.additional_kwargs.get(TOOL_OBSERVATION_MARKER) is True for message in projected.messages
             ):
                 raise
-            result = await handler(self.project_request(request, force_text=True))
+            result = await handler(self.project_request(uploaded, force_text=True))
             return self._fallback_result(request, result)
