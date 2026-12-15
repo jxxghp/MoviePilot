@@ -2,6 +2,8 @@
 站点 SQLAlchemy 适配器的快照与事务边界测试。
 """
 
+from datetime import datetime
+
 import pytest
 
 from app.application.security.image import SiteImageDomainCache
@@ -322,3 +324,84 @@ def test_update_cookie_trims_surrounding_whitespace(db) -> None:
     assert result.success is True
     saved = repository.get_by_domain("cookie-trim.example")
     assert saved is not None and saved.cookie == "sid=abc; uid=1"
+
+
+class _FixedDateTime:
+    """
+    固定返回指定时刻的 datetime 替身，把第 11 次访问的 note 键固定为最新值。
+    """
+
+    def __init__(self, value: datetime) -> None:
+        """
+        保存固定返回的日期时间。
+
+        :param value: 每次 now() 都要返回的时刻
+        """
+        self._value = value
+
+    def now(self) -> datetime:
+        """
+        返回构造时固定的时刻，替代 datetime.now()。
+
+        :return: 固定时刻
+        """
+        return self._value
+
+
+def test_success_averages_last_ten_notes_after_truncation(db, monkeypatch) -> None:
+    """
+    note 累计超过 10 条时，平均耗时按截断后保留的最近 10 个值计算，分母为 10。
+
+    回归修复：曾在截断前取 len(note)=11 作分母，却用截断后 10 个值之和做分子，
+    使平均耗时被低估约 9%。
+    """
+    domain = "avg-response.example"
+    # 10 条历史耗时：最旧一条值为 1（超出上限后会被丢弃），其余 9 条值为 10。
+    old_note = {
+        f"2026-08-13 10:00:{index:02d}": (1 if index == 0 else 10)
+        for index in range(10)
+    }
+    db.add(SiteStatistic(domain=domain, success=10, fail=0, seconds=1, note=old_note))
+
+    # 固定第 11 次访问的时间键，晚于全部历史键，避免与历史键同秒冲突。
+    monkeypatch.setattr(
+        "app.db.oper.site.datetime",
+        _FixedDateTime(datetime(2026, 8, 13, 10, 0, 30)),
+    )
+    SiteOper().success(domain, seconds=10)
+
+    with SessionFactory() as session:
+        saved = SiteStatistic.get_by_domain(session, domain)
+
+    assert saved is not None
+    # 截断后保留最近 10 个值：9 条历史 10 加上新增 10，合计 100，平均 = 100 // 10。
+    assert saved.seconds == 10
+    assert len(saved.note) == 10
+    assert "2026-08-13 10:00:00" not in saved.note
+
+
+@pytest.mark.asyncio
+async def test_async_success_averages_last_ten_notes_after_truncation(db, monkeypatch) -> None:
+    """
+    异步站点访问成功与同步一致：note 超过 10 条时按截断后保留的 10 个值取平均。
+    """
+    domain = "avg-response-async.example"
+    old_note = {
+        f"2026-08-13 10:00:{index:02d}": (1 if index == 0 else 10)
+        for index in range(10)
+    }
+    db.add(SiteStatistic(domain=domain, success=10, fail=0, seconds=1, note=old_note))
+
+    monkeypatch.setattr(
+        "app.db.oper.site.datetime",
+        _FixedDateTime(datetime(2026, 8, 13, 10, 0, 30)),
+    )
+    await SiteOper().async_success(domain, seconds=10)
+
+    with SessionFactory() as session:
+        saved = SiteStatistic.get_by_domain(session, domain)
+
+    assert saved is not None
+    assert saved.seconds == 10
+    assert len(saved.note) == 10
+    assert "2026-08-13 10:00:00" not in saved.note
