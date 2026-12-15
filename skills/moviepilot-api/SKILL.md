@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 87
+version: 88
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -431,6 +431,12 @@ is reserved for direct authenticated management clients and is not a callable
 Agent operation. It clears corrupt task state while retaining the history record.
 
 ## Calling Contract
+
+REST calls use the current account permissions for each operation, including streamed
+searches. A 403 means the account lacks permission. Stop the operation and report the
+missing permission. Site selection may return only the ID, name and enabled state.
+Only superusers can read saved site credentials or change the origin of an existing
+site. Omit unchanged credentials from site updates.
 
 For failed histories with neither a destination path nor a destination snapshot,
 `transfer.history.delete` reports requested destination cleanup as `already_missing`

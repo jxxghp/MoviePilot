@@ -2,6 +2,7 @@
 最近页搜索上下文的用户隔离与接口兼容回归。
 """
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -180,6 +181,30 @@ async def test_ordinary_search_failure_does_not_publish_context(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_search_responses_omit_site_cookie_without_mutating_cached_results(monkeypatch):
+    """
+    普通结果、流式事件和旧快照均不能携带 Cookie，传输层脱敏不改变缓存原件。
+    """
+    from app.domain.context import Context, TorrentInfo
+
+    context = Context(torrent_info=TorrentInfo(site=1, title="示例", site_cookie="fixture-cookie"))
+    raw = context.to_dict()
+    snapshot = SearchLastContextData.model_validate({"results": [raw]})
+    chain = SimpleNamespace(async_last_search_context=AsyncMock(return_value=snapshot),
+                            async_last_search_results=AsyncMock(return_value=[context]))
+    monkeypatch.setattr(endpoint, "SearchChain", lambda: chain)
+    latest = await endpoint.search_latest(TokenPayload(sub=1))
+    assert "site_cookie" not in latest[0]["torrent_info"]
+    response = await endpoint.search_latest_context(TokenPayload(sub=1))
+    assert "fixture-cookie" not in response.model_dump_json()
+    event = endpoint._sse_event({"type": "append", "items": [raw, {"site_cookie": "fixture-cookie"}]})
+    assert "fixture-cookie" not in event
+    assert json.loads(event.removeprefix("data: "))["items"][0]["torrent_info"]["title"] == "示例"
+    assert raw["torrent_info"]["site_cookie"] == "fixture-cookie"
+    assert "fixture-cookie" in snapshot.model_dump_json()
+
+
+@pytest.mark.asyncio
 async def test_last_subtitle_context_signs_again_without_modifying_saved_snapshot(monkeypatch):
     """
     最近字幕每次读取都重新签名，持久快照不保存临时签名且不被读取过程修改。
@@ -187,7 +212,7 @@ async def test_last_subtitle_context_signs_again_without_modifying_saved_snapsho
     from app.schemas.context import SubtitleInfo
 
     snapshot = SearchLastContextData(params={"keyword": "Show", "result_type": "subtitle"}, results=[
-        SubtitleInfo(title="字幕", site=1, enclosure="https://example.test/subtitle"),
+        SubtitleInfo(title="字幕", site=1, enclosure="https://example.test/subtitle", site_cookie="fixture-cookie"),
     ])
     monkeypatch.setattr(endpoint, "SearchChain", lambda: SimpleNamespace(async_last_search_context=AsyncMock(return_value=snapshot)))
     signed = []
@@ -202,6 +227,8 @@ async def test_last_subtitle_context_signs_again_without_modifying_saved_snapsho
     monkeypatch.setattr(endpoint.SecurityUtils, "sign_url", sign)
     response = await endpoint.search_latest_context(TokenPayload(sub=1))
     assert response.data.results[0].enclosure == "https://example.test/signed"
+    assert response.data.results[0].site_cookie is None
+    assert snapshot.results[0].site_cookie == "fixture-cookie"
     assert snapshot.results[0].enclosure == "https://example.test/subtitle"
     assert signed[0][1]["purpose"] == endpoint.SecurityUtils.subtitle_download_purpose(1)
 

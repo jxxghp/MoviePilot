@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from plexapi.video import Movie
 
 from app.adapters import mediastream
+from app.api.dependencies.auth import get_current_active_user
 from app.api.endpoints import mediaserver
 from app.application.storage import StorageHelper
 from app.chain.storage import StorageChain
@@ -122,7 +123,7 @@ def storage_streams(monkeypatch, playback_client):
     )
     monkeypatch.setattr(mediaserver, "StorageChain", lambda: chain)
     client = playback_client[0]
-    client.app.dependency_overrides[mediaserver.get_current_active_manage_user] = lambda: SimpleNamespace(id=17, is_superuser=True)
+    client.app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(id=17, is_superuser=True)
     return client, accounts, calls, rotate, errors
 
 

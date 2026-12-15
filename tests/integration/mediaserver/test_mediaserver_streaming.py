@@ -17,6 +17,7 @@ from starlette.datastructures import URL
 from starlette.requests import Request
 
 from app.adapters import mediastream
+from app.api.dependencies.auth import get_current_active_user
 from app.api.endpoints import mediaserver
 from app.chain.mediaserver import MediaServerChain
 from app.schemas.mediaserver import MediaServerItem, MediaServerPlayItem, MediaServerSeasonInfo
@@ -203,7 +204,7 @@ def test_file_stream_ticket_route_mounts_only_the_selected_local_file(
     current_user_id = [17]
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver.get_current_active_manage_user] = lambda: current_user
+    app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=current_user_id[0])
     app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=current_user_id[0])
 
@@ -247,7 +248,7 @@ def test_audio_file_ticket_mounts_matching_lrc_and_range_stream(
     current_user = SimpleNamespace(id=17, is_superuser=True, permissions={})
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver.get_current_active_manage_user] = lambda: current_user
+    app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=17)
     app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=17)
 
@@ -473,7 +474,7 @@ def test_local_strm_ticket_returns_client_direct_url_while_proxy_blocks_unconfig
     current_user = SimpleNamespace(id=17, is_superuser=True, permissions={})
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver.get_current_active_manage_user] = lambda: current_user
+    app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=17)
     app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=17)
 
@@ -792,7 +793,7 @@ def test_stream_route_supports_head_and_range_for_local_audio_ticket(
     current_user = SimpleNamespace(id=19, is_superuser=True, permissions={})
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver.get_current_active_manage_user] = lambda: current_user
+    app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=19)
     app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=19)
 
@@ -871,7 +872,7 @@ def test_remote_storage_smb_and_http_progressive_stream_tickets(
     current_user = SimpleNamespace(id=21, is_superuser=True, permissions={})
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver.get_current_active_manage_user] = lambda: current_user
+    app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=21)
     app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=21)
 

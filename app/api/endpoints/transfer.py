@@ -8,8 +8,13 @@ from typing import Annotated, Any, List, Literal, Optional, Union
 
 from fastapi import Depends, HTTPException, Query, status
 
-from app.adapters.web.security.access import verify_apitoken, verify_token
-from app.api.dependencies.auth import get_current_active_manage_user
+from app.adapters.web.security.access import verify_apitoken
+from app.api.dependencies.auth import (
+    ensure_web_operation,
+    get_current_active_manage_user,
+    require_web_operation,
+    require_web_operation_async,
+)
 from app.api.dependencies.history import get_transfer_execution_repository, get_transfer_history_lookup_service
 from app.api.endpoints.transferhistory import (
     restore_manual_transfer_history_batch,
@@ -48,7 +53,6 @@ from app.schemas.file import FileItem
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.response import Response as _SchemaResponse
 from app.schemas.system import TransferDirectoryConf as _SchemaTransferDirectoryConf
-from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.schemas.transfer import EpisodeFormat as _SchemaEpisodeFormat
 from app.schemas.transfer import EpisodeFormatRecommendData as _SchemaEpisodeFormatRecommendData
 from app.schemas.transfer import EpisodeFormatRecommendItem, ManualTransferItem
@@ -476,7 +480,7 @@ def list_transfer_manual_reviews(
     ),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=30, ge=1, le=100),
-    current_user: object = Depends(get_current_active_manage_user),
+    current_user: object = Depends(require_web_operation("transfer.manual_reviews")),
     repository: TransferExecutionRepository = Depends(
         get_transfer_execution_repository
     ),
@@ -508,7 +512,7 @@ def list_transfer_manual_reviews(
 )
 def get_transfer_manual_review(
     task_id: str,
-    current_user: object = Depends(get_current_active_manage_user),
+    current_user: object = Depends(require_web_operation("transfer.manual_review")),
     repository: TransferExecutionRepository = Depends(
         get_transfer_execution_repository
     ),
@@ -534,7 +538,7 @@ def get_transfer_manual_review(
 def resolve_transfer_manual_review(
     task_id: str,
     review: _SchemaTransferManualReviewRequest,
-    current_user: object = Depends(get_current_active_manage_user),
+    current_user: object = Depends(require_web_operation("transfer.manual_review.resolve")),
     repository: TransferExecutionRepository = Depends(
         get_transfer_execution_repository
     ),
@@ -586,7 +590,7 @@ def resolve_transfer_manual_review(
 def discard_transfer_manual_review(
     task_id: str,
     review: _SchemaTransferManualReviewDiscardRequest,
-    current_user: object = Depends(get_current_active_manage_user),
+    current_user: object = Depends(require_web_operation("transfer.manual_review.resolve")),
     repository: TransferExecutionRepository = Depends(get_transfer_execution_repository),
 ) -> Any:
     """解除无法确认的整理任务；不删除、不移动且不回滚任何文件。"""
@@ -620,14 +624,14 @@ def discard_transfer_manual_review(
     response_model=_SchemaResponse[_SchemaNameData],
 )
 def query_name(
-    path: str, filetype: str, _: _SchemaTokenPayload = Depends(verify_token)
+    path: str, filetype: str, _: object = Depends(require_web_operation("transfer.name"))
 ) -> Any:
     """
     查询整理后的名称
 
     :param path: 文件路径
     :param filetype: 文件类型
-    :param _: Token校验
+    :param _: 通过对应操作权限校验的当前用户
     """
     context = MediaChain().recognize_by_path(
         path,
@@ -768,7 +772,7 @@ def preview_name(
     media_id: Optional[str] = None,
     mtype: Optional[MediaType] = None,
     music_type: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: object = Depends(require_web_operation("transfer.name")),
 ) -> Any:
     """
     按当前重命名模板和分类、目录配置预览识别结果整理后的目录与文件名。
@@ -848,11 +852,15 @@ def preview_name(
 
 
 @router.get("/queue", summary="查询整理队列", response_model=List[_SchemaTransferJob])
-async def query_queue(_: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePageParam = None, count: CompatibleCountParam = None) -> Any:
+async def query_queue(
+    _: object = Depends(require_web_operation_async("transfer.queue")),
+    page: CompatiblePageParam = None,
+    count: CompatibleCountParam = None,
+) -> Any:
     """
     查询整理队列
 
-    :param _: Token校验
+    :param _: 通过对应操作权限校验的当前用户
     """
     return TransferChain().get_queue_tasks()
 
@@ -863,7 +871,7 @@ async def query_queue(_: _SchemaTokenPayload = Depends(verify_token), page: Comp
     response_model=_SchemaTransferQueuePageData,
 )
 async def query_queue_page(
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: object = Depends(require_web_operation_async("transfer.queue")),
     page: int = Query(1, ge=1),
     count: int = Query(100, ge=1, le=COLLECTION_MAX_PAGE_SIZE),
 ) -> _SchemaTransferQueuePageData:
@@ -892,7 +900,7 @@ async def query_queue_page(
     response_model=_SchemaResponse[_SchemaTransferQueueClearData],
 )
 def clear_queue(
-    _: Any = Depends(get_current_active_manage_user),
+    _: Any = Depends(require_web_operation("transfer.queue.delete")),
 ) -> _SchemaResponse[_SchemaTransferQueueClearData]:
     """
     批量取消所有尚未开始外部步骤的整理任务，并向运行中任务发出停止信号。
@@ -927,7 +935,7 @@ def clear_queue(
     "/queue", summary="从整理队列中删除任务", response_model=_SchemaResponse[None]
 )
 async def remove_queue(
-    fileitem: _SchemaFileItem, _: Any = Depends(get_current_active_manage_user)
+    fileitem: _SchemaFileItem, _: Any = Depends(require_web_operation_async("transfer.queue.delete"))
 ) -> Any:
     """
     从整理队列中移除指定任务，并取消其未开始排队状态或停止运行中传输。
@@ -1034,6 +1042,17 @@ def _get_manual_transfer_target_key(
     )
 
 
+def _authorize_manual_transfer(
+    transer_item: ManualTransferItem,
+    current_user: Any = Depends(get_current_active_manage_user),
+) -> Any:
+    """
+    按实际使用的来源授权，历史重整与直接选择文件分别遵循历史和文件管理开关。
+    """
+    operation = "transfer.history" if transer_item.logid or transer_item.logids else "transfer.file"
+    return ensure_web_operation(current_user, operation)
+
+
 @router.post(
     "/manual/target-path",
     summary="匹配手动转移目的路径",
@@ -1044,14 +1063,14 @@ def match_manual_transfer_target_path(
     history_query: TransferHistoryLookupService = Depends(
         get_transfer_history_lookup_service
     ),
-    _: object = Depends(get_current_active_manage_user),
+    _: object = Depends(_authorize_manual_transfer),
 ) -> Any:
     """
     根据源文件匹配手动整理目的路径。
 
     :param transer_item: 手工整理项
     :param history_query: 整理历史投影服务
-    :param _: Token校验
+    :param _: 通过对应操作权限校验的当前用户
     """
     src_fileitems, error_message = _resolve_manual_transfer_source_fileitems(
         transer_item=transer_item,
@@ -1111,14 +1130,14 @@ def query_manual_transfer_history(
     history_query: TransferHistoryLookupService = Depends(
         get_transfer_history_lookup_service
     ),
-    _: object = Depends(get_current_active_manage_user),
+    _: object = Depends(_authorize_manual_transfer),
 ) -> Any:
     """
     查询文件或目录命中的成功整理记录。
 
     :param transer_item: 手工整理项
     :param history_query: 整理历史投影服务
-    :param _: Token校验
+    :param _: 通过对应操作权限校验的当前用户
     """
     src_fileitems, error_message = _resolve_manual_transfer_source_fileitems(
         transer_item=transer_item,
@@ -1148,7 +1167,7 @@ def manual_transfer(
     history_query: TransferHistoryLookupService = Depends(
         get_transfer_history_lookup_service
     ),
-    _: object = Depends(get_current_active_manage_user),
+    _: object = Depends(_authorize_manual_transfer),
 ) -> Any:
     """
     解析手动整理 HTTP 请求并委托兼容用例处理器。
@@ -1156,7 +1175,7 @@ def manual_transfer(
     :param transer_item: 手工整理项
     :param background: 后台运行
     :param history_query: 整理历史投影服务
-    :param _: Token校验
+    :param _: 通过对应操作权限校验的当前用户
     """
     return _route_manual_transfer(
         transer_item=transer_item,
@@ -1487,13 +1506,13 @@ def _execute_manual_transfer(
 )
 def recommend_episode_format(
     recommend_item: EpisodeFormatRecommendItem,
-    _: object = Depends(get_current_active_manage_user),
+    _: object = Depends(require_web_operation("transfer.episode_format.recommend")),
 ) -> Any:
     """
     根据目录样本推荐集数定位模板
 
     :param recommend_item: 推荐请求
-    :param _: Token校验
+    :param _: 通过对应操作权限校验的当前用户
     """
     target_path = recommend_item.fileitem.path if recommend_item.fileitem else None
     logger.info(f"开始推荐集数定位模板：{target_path}")

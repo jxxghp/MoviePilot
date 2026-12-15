@@ -9,6 +9,7 @@ import pytest
 from fastapi import FastAPI
 
 from app.adapters.web.security.access import verify_token
+from app.api.dependencies.auth import get_auth_service
 from app.api.endpoints import search as endpoint
 from app.chain.search import media
 from app.chain.search.facade import SearchChain
@@ -40,7 +41,9 @@ async def test_music_manual_candidate_opt_in_survives_http_and_serialization(inc
     metadata.async_supplement_media_info = AsyncMock(side_effect=lambda mediainfo: mediainfo)
     app = FastAPI()
     app.include_router(endpoint.router, prefix="/api/v1/search")
-    app.dependency_overrides[verify_token] = lambda: Mock()
+    app.dependency_overrides[verify_token] = lambda: Mock(sub=1, agent_authorization_id=None)
+    user = Mock(is_active=True, is_superuser=False, authorization_id=None, permissions={"search": True})
+    app.dependency_overrides[get_auth_service] = lambda: Mock(get_user_by_id=Mock(return_value=user))
     with (
         patch.object(endpoint, "SearchChain", return_value=chain),
         patch.object(media, "MediaChain", return_value=metadata),

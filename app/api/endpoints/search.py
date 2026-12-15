@@ -11,7 +11,7 @@ from uuid import uuid4
 from fastapi import Body, Depends, Request
 from fastapi.responses import StreamingResponse
 
-from app.adapters.web.security.access import verify_resource_token, verify_token
+from app.api.dependencies.auth import require_operation_token
 from app.api.response import (
     CompatibleCountParam,
     CompatiblePageParam,
@@ -148,21 +148,35 @@ async def _resolve_media_search_params(
     return params, ""
 
 
+def _public_search_item(item: dict[str, Any]) -> dict[str, Any]:
+    """
+    清除字幕或种子中的站点 Cookie，保留搜索缓存和下载链使用的原始结果。
+
+    :param item: 字幕、种子或含种子的搜索结果
+    :return: 不带站点 Cookie 的客户端结果
+    """
+    result = item.copy()
+    result.pop("site_cookie", None)
+    torrent = result.get("torrent_info")
+    if isinstance(torrent, dict) and "site_cookie" in torrent:
+        result["torrent_info"] = torrent.copy()
+        result["torrent_info"].pop("site_cookie")
+    return result
+
+
 def _sse_event(data: dict[str, Any], locale: Optional[str] = None) -> str:
     """
     转换为SSE事件
     """
-    payload = data
+    payload = data.copy()
+    if isinstance(data.get("items"), list):
+        payload["items"] = [_public_search_item(item) if isinstance(item, dict) else item for item in data["items"]]
     message = payload.get("message")
     text = payload.get("text")
-    if isinstance(message, str) or isinstance(text, str):
-        payload = data.copy()
-        if isinstance(message, str):
-            payload["message_i18n"] = LocaleHelper.translate_text(
-                message, locale=locale
-            )
-        if isinstance(text, str):
-            payload["text_i18n"] = LocaleHelper.translate_text(text, locale=locale)
+    if isinstance(message, str):
+        payload["message_i18n"] = LocaleHelper.translate_text(message, locale=locale)
+    if isinstance(text, str):
+        payload["text_i18n"] = LocaleHelper.translate_text(text, locale=locale)
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
@@ -180,7 +194,7 @@ def _serialize_signed_subtitle_result(subtitle: Any) -> dict[str, Any]:
             enclosure,
             purpose=SecurityUtils.subtitle_download_purpose(site_id),
         )
-    return data
+    return _public_search_item(data)
 
 
 def _serialize_signed_subtitle_results(subtitles: List[Any]) -> List[dict[str, Any]]:
@@ -194,7 +208,7 @@ def _serialize_context_results(contexts: list[Context]) -> list[dict[str, Any]]:
     """
     序列化 canonical 搜索上下文，集中保持传输层投影合同。
     """
-    return [context.to_dict() for context in contexts]
+    return [_public_search_item(context.to_dict()) for context in contexts]
 
 
 def _sign_subtitle_search_event(event: dict[str, Any]) -> dict[str, Any]:
@@ -411,7 +425,11 @@ async def _stream_search_events(
 
 
 @router.get("/last", summary="查询搜索结果", response_model=List[_SchemaContext])
-async def search_latest(_: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePageParam = None, count: CompatibleCountParam = None) -> Any:
+async def search_latest(
+    _: _SchemaTokenPayload = Depends(require_operation_token("search.results")),
+    page: CompatiblePageParam = None,
+    count: CompatibleCountParam = None,
+) -> Any:
     """
     查询搜索结果
     """
@@ -424,17 +442,20 @@ async def search_latest(_: _SchemaTokenPayload = Depends(verify_token), page: Co
     summary="查询上次搜索上下文",
     response_model=_SchemaResponse[_SchemaSearchLastContextData],
 )
-async def search_latest_context(_: _SchemaTokenPayload = Depends(verify_token)) -> Any:
+async def search_latest_context(_: _SchemaTokenPayload = Depends(require_operation_token("search.results"))) -> Any:
     """
     查询当前用户最近完成的搜索上下文，首次搜索前返回空快照。
     """
     user_id = _search_user_id(_)
     context = await SearchChain().async_last_search_context(user_id) if user_id is not None else _SchemaSearchLastContextData()
-    if context.params.get("result_type") == "subtitle":
+    if context.results:
+        results = [item.model_dump(mode="json") for item in context.results]
+        if context.params.get("result_type") == "subtitle":
+            projected = _serialize_signed_subtitle_results(results)
+        else:
+            projected = [_public_search_item(item) for item in results]
         context = _SchemaSearchLastContextData.model_validate({
-            "params": context.params,
-            "results": _serialize_signed_subtitle_results([item.model_dump(mode="json") for item in context.results]),
-            "diagnostics": context.diagnostics,
+            "params": context.params, "results": projected, "diagnostics": context.diagnostics,
         })
     return _SchemaResponse(success=True, data=context)
 
@@ -464,7 +485,7 @@ async def search_by_id_stream(
     manual_paging: bool = False,
     page: int = 0,
     source: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_resource_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("search.torrents", resource=True)),
 ) -> Any:
     """
     根据媒体来源和原生 ID 渐进式搜索站点资源，返回格式为 SSE。
@@ -532,7 +553,7 @@ async def search_by_id(
     sites: Optional[str] = None,
     music_type: Optional[str] = None,
     include_candidates: bool = False,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("search.torrents")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -591,7 +612,7 @@ async def search_by_title_stream(
     sites: Optional[str] = None,
     manual_paging: bool = False,
     source: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_resource_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("search.title", resource=True)),
 ) -> Any:
     """
     根据名称渐进式模糊搜索站点资源，返回格式为SSE
@@ -630,7 +651,7 @@ async def search_by_title(
     mtype: Optional[str] = None,
     page: Optional[int] = 0,
     sites: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("search.title")),
 ) -> Any:
     """
     根据名称模糊搜索站点资源，支持分页，关键词为空是返回首页资源
@@ -670,7 +691,7 @@ async def search_subtitle_by_title_stream(
     keyword: Optional[str] = None,
     page: Optional[int] = 0,
     sites: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_resource_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("subtitle.search.title", resource=True)),
 ) -> Any:
     """
     根据名称渐进式模糊搜索站点字幕资源，返回格式为SSE。
@@ -703,7 +724,7 @@ async def search_subtitle_by_title(
     keyword: Optional[str] = None,
     page: Optional[int] = 0,
     sites: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("subtitle.search.title")),
 ) -> Any:
     """
     根据名称模糊搜索站点字幕资源，支持分页。
@@ -788,7 +809,7 @@ async def search_subtitle_by_id_stream(
     season: Optional[str] = None,
     episode: Optional[str] = None,
     sites: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_resource_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("subtitle.search.media", resource=True)),
 ) -> Any:
     """
     根据媒体来源和原生 ID 渐进式精确搜索站点字幕资源，返回格式为 SSE。
@@ -839,7 +860,7 @@ async def search_subtitle_by_id(
     season: Optional[str] = None,
     episode: Optional[str] = None,
     sites: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("subtitle.search.media")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -881,7 +902,7 @@ async def recommend_search_results(
     ),
     check_only: bool = Body(False, embed=True, description="仅检查状态，不启动新任务"),
     force: bool = Body(False, embed=True, description="强制重新推荐，清除旧结果"),
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("search.recommend")),
 ) -> Any:
     """
     启动 AI 推荐或只读查询当前状态，禁用和只读状态无需读取搜索结果缓存。

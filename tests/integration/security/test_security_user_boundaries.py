@@ -18,7 +18,7 @@ from app.agent.memory import MemoryManager
 from app.agent.orchestrator import MoviePilotAgent
 from app.agent.web import _get_web_agent_type
 from app.api.dependencies.agent import get_agent_chat_service
-from app.api.dependencies.auth import get_current_active_user
+from app.api.dependencies.auth import get_current_active_user, get_current_active_user_async
 from app.api.endpoints import agent as agent_endpoint
 from app.api.endpoints import download as download_endpoint
 from app.application.messaging import agent as web_agent
@@ -46,6 +46,7 @@ def test_download_management_rejects_user_without_manage(monkeypatch, method, pa
     app = FastAPI()
     app.include_router(download_endpoint.router, prefix="/download")
     app.dependency_overrides[get_current_active_user] = lambda: principal
+    app.dependency_overrides[get_current_active_user_async] = lambda: principal
     app.dependency_overrides[verify_token] = lambda: SimpleNamespace(
         sub=principal.id, username=principal.name, super_user=False,
     )
@@ -296,6 +297,7 @@ def test_web_agent_upload_response_includes_complete_sha256(tmp_path, monkeypatc
     target = tmp_path / "upload.bin"
 
     async def save(_upload, _target):
+        """写入固定样本并返回对应的长度与摘要。"""
         target.write_bytes(b"abcdef")
         return web_agent.WebAgentUploadResult(
             size=6,
@@ -303,6 +305,7 @@ def test_web_agent_upload_response_includes_complete_sha256(tmp_path, monkeypatc
         )
 
     def register(*_args, **_kwargs):
+        """生成上传测试用的文件登记信息。"""
         return {
             "kind": "file",
             "url": "message/agent/file/test",

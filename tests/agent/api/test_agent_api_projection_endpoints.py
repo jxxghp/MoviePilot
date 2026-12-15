@@ -13,7 +13,6 @@ from app.api.endpoints import site as site_endpoint
 from app.api.endpoints import storage as storage_endpoint
 from app.api.endpoints import workflow as workflow_endpoint
 from app.schemas.file import FileItem
-from app.schemas.token import TokenPayload
 from app.schemas.types import SystemConfigKey
 
 
@@ -186,10 +185,6 @@ def test_site_agent_projection_returns_auth_fields_only_to_superusers() -> None:
     assert result[0]["apikey"] == "secret-key"
 
 
-def _token(*, super_user: bool) -> TokenPayload:
-    return TokenPayload(sub=1, username="tester", super_user=super_user, purpose="authentication")
-
-
 def test_site_rss_list_hides_secrets_for_normal_users(monkeypatch) -> None:
     """
     订阅站点列表对普通用户只返回选择站点所需的字段，不返回认证凭据。
@@ -201,7 +196,7 @@ def test_site_rss_list_hides_secrets_for_normal_users(monkeypatch) -> None:
     )
 
     result = asyncio.run(
-        site_endpoint.read_rss_sites(Response(), query=_SiteQuery(), token_payload=_token(super_user=False))
+        site_endpoint.read_rss_sites(Response(), query=_SiteQuery(), current_user=SimpleNamespace(is_superuser=False))
     )
 
     assert [item["name"] for item in result] == ["Active Site", "Inactive Site"]
@@ -223,7 +218,7 @@ def test_site_rss_list_keeps_secrets_for_superusers(monkeypatch) -> None:
     )
 
     result = asyncio.run(
-        site_endpoint.read_rss_sites(Response(), query=_SiteQuery(), token_payload=_token(super_user=True))
+        site_endpoint.read_rss_sites(Response(), query=_SiteQuery(), current_user=SimpleNamespace(is_superuser=True))
     )
 
     assert [site.name for site in result] == ["Active Site"]
@@ -238,14 +233,14 @@ def test_site_by_domain_hides_secrets_for_normal_users() -> None:
         site_endpoint.read_site_by_domain(
             site_url="https://example.invalid/",
             query=_SiteQuery(),
-            token_payload=_token(super_user=False),
+            current_user=SimpleNamespace(is_superuser=False),
         )
     )
     admin = asyncio.run(
         site_endpoint.read_site_by_domain(
             site_url="https://example.invalid/",
             query=_SiteQuery(),
-            token_payload=_token(super_user=True),
+            current_user=SimpleNamespace(is_superuser=True),
         )
     )
 
@@ -346,7 +341,7 @@ def test_music_rss_choices_use_active_music_sites(monkeypatch, selected, expecte
     monkeypatch.setattr(site_endpoint, "SitesHelper", lambda: SimpleNamespace(async_get_indexers=AsyncMock(return_value=sites)))
     response = Response()
     result = asyncio.run(site_endpoint.read_rss_sites(
-        response, query=_SiteQuery(), token_payload=_token(super_user=False), media_type="music",
+        response, query=_SiteQuery(), current_user=SimpleNamespace(is_superuser=False), media_type="music",
     ))
     assert [item["id"] for item in result] == expected
     assert response.headers[site_endpoint.COLLECTION_TOTAL_HEADER] == str(len(expected))
