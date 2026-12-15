@@ -7,8 +7,6 @@ from pathlib import Path
 from typing import Optional, Union
 
 from app.application.messaging.message import MessageTemplateHelper
-from app.application.messaging.template.context import NotificationFacts
-from app.chain._messaging import resolve_notification_season_actors
 from app.chain.download.contract import _DownloadOwnerBase
 from app.domain.context import (
     Context,
@@ -59,17 +57,25 @@ class DownloadProcessingOwner(_DownloadOwnerBase):
             userid=userid,
             username=username,
         )
-        season_actors = resolve_notification_season_actors(
+        season_actors = MessageTemplateHelper.resolve_season_actors(
             self,
             message,
             meta=meta,
             mediainfo=media,
-            kwargs={},
         )
-        facts = NotificationFacts(season_actors=season_actors) if season_actors else None
+        if season_actors:
+            return MessageTemplateHelper.render(
+                message,
+                MessageTemplateHelper.build_season_actors_facts(season_actors),
+                meta=meta,
+                mediainfo=media,
+                torrentinfo=torrent,
+                download_episodes=download_episodes,
+                username=username,
+                current_time=datetime.now(),
+            )
         return MessageTemplateHelper.render(
-            message,
-            facts,
+            message=message,
             meta=meta,
             mediainfo=media,
             torrentinfo=torrent,

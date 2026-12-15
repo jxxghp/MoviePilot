@@ -501,7 +501,7 @@ class NotificationTemplatePreviewService:
         season_episodes: Callable[[int, int, str | None], Awaitable[list[TmdbEpisode]]],
         send: Callable[[Message], Awaitable[None]],
         formatter: TemplateChannelFormatPort,
-        season_actors: Callable[[int, int], Awaitable[list[dict[str, Any]]]] | None = None,
+        season_detail: Callable[[int, int], Awaitable[dict[str, Any]]] | None = None,
     ) -> None:
         """
         注入只读业务查询和由宿主拥有的正式发送入口。
@@ -512,7 +512,7 @@ class NotificationTemplatePreviewService:
         :param season_episodes: 按 TMDB 标识、季号和剧集组读取整理通知的剧集详情
         :param send: 显式测试才调用的实际通知入口
         :param formatter: 正式渠道的无发送正文选择与编码接口
-        :param season_actors: 可选按 TMDB 标识和季号读取当季演员名单的异步入口
+        :param season_detail: 可选按 TMDB 标识和季号读取当季详情字典的异步入口
         """
         self._subscriptions = subscriptions
         self._history = history
@@ -520,7 +520,7 @@ class NotificationTemplatePreviewService:
         self._season_episodes = season_episodes
         self._send = send
         self._formatter = formatter
-        self._season_actors = season_actors
+        self._season_detail = season_detail
 
     @staticmethod
     def describe(scene: ContentType) -> TemplateContextDescription:
@@ -643,14 +643,15 @@ class NotificationTemplatePreviewService:
                 number = media.season if media.season is not None else 1
                 episodes = await self._season_episodes(tmdb_id, number, record.episode_group or media.episode_group)
         season_actors = None
-        if self._season_actors is not None:
+        if self._season_detail is not None:
             season_target = TemplateContextBuilder.resolve_tv_season_target(
                 meta,
                 media,
                 default_season=1 if isinstance(record, TransferHistory) else None,
             )
             if season_target is not None:
-                season_actors = await self._season_actors(*season_target) or None
+                detail = await self._season_detail(*season_target)
+                season_actors = TemplateContextBuilder.extract_season_cast(detail) or None
         return _record_context(scene, record, media, meta, episodes, season_actors), image
 
     async def _context(

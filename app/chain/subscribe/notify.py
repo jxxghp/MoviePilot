@@ -15,7 +15,6 @@ from app.application.subscription.contract import (
     SubscriptionSnapshot,
     subscription_added_event_key,
 )
-from app.chain._messaging import resolve_notification_season_actors
 from app.chain.subscribe.context import _SubscribeCreateContext, _SubscribePostCommitContext
 from app.chain.subscribe.contract import _SubscribeOwnerBase
 from app.domain.context import (
@@ -264,24 +263,33 @@ class SubscribeNotificationOwner(_SubscribeOwnerBase):
             username=context.username,
             subscription_owner_identity=str(context.options.get("owner_identity") or ""),
         )
-        season_actors = resolve_notification_season_actors(
+        season_actors = MessageTemplateHelper.resolve_season_actors(
             self,
             message,
             meta=context.metainfo,
             mediainfo=context.mediainfo,
-            kwargs={},
         )
-        facts = NotificationFacts(season_actors=season_actors) if season_actors else None
-        rendered = (
-            MessageTemplateHelper.render(
-                message,
-                facts,
-                meta=context.metainfo,
-                mediainfo=context.mediainfo,
-                username=context.username,
+        if season_actors:
+            rendered = (
+                MessageTemplateHelper.render(
+                    message,
+                    NotificationFacts(season_actors=season_actors),
+                    meta=context.metainfo,
+                    mediainfo=context.mediainfo,
+                    username=context.username,
+                )
+                or message
             )
-            or message
-        )
+        else:
+            rendered = (
+                MessageTemplateHelper.render(
+                    message,
+                    meta=context.metainfo,
+                    mediainfo=context.mediainfo,
+                    username=context.username,
+                )
+                or message
+            )
         return rendered.model_dump(mode="json")
 
     def _SubscribeChain__notify_subscribe_create_failure(
@@ -355,12 +363,11 @@ class SubscribeNotificationOwner(_SubscribeOwnerBase):
             link=link,
             username=subscribe.username,
         )
-        season_actors = resolve_notification_season_actors(
+        season_actors = MessageTemplateHelper.resolve_season_actors(
             self,
             _completion_message,
             meta=meta,
             mediainfo=mediainfo,
-            kwargs={},
         )
         _completion_message = (
             MessageTemplateHelper.render(

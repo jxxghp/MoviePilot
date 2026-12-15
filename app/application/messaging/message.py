@@ -1356,6 +1356,102 @@ class MessageTemplateHelper:
         )
 
     @staticmethod
+    def build_season_actors_facts(
+        season_actors: Optional[list[dict[str, Any]]],
+    ) -> Optional[NotificationFacts]:
+        """
+        将已解析的当季演员列表封装为通知内部事实，避免调用方跨模块导入 ``NotificationFacts``。
+
+        :param season_actors: 当季演职人员名单
+        :return: 非空时返回 ``NotificationFacts``，否则返回 None
+        """
+        return NotificationFacts(season_actors=season_actors) if season_actors else None
+
+    @staticmethod
+    def resolve_season_actors(
+        owner: Any,
+        message: Optional[Message],
+        *,
+        meta: Optional[MetaBase],
+        mediainfo: Optional[Union[MediaInfo, MusicInfo]],
+        kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Optional[list[dict[str, Any]]]:
+        """
+        同步按需补查 TMDB 当季演员名单，仅在模板引用 ``season_actors`` 时触发且不阻断通知发送。
+
+        :param owner: 提供 ``run_module`` 的处理链宿主，独立测试桩未绑定时直接跳过补查
+        :param message: 待渲染的通知消息
+        :param meta: 当前元数据
+        :param mediainfo: 当前媒体信息
+        :param kwargs: 调用方补充展示变量，已显式指定 ``season_actors`` 时跳过补查
+        :return: TMDB 当季演职人员列表；无需查询或查询失败时返回 None
+        """
+        if message is None or (kwargs and "season_actors" in kwargs):
+            return None
+        if not MessageTemplateHelper.template_uses_variable(message, "season_actors"):
+            return None
+        run_module = getattr(owner, "run_module", None)
+        if not callable(run_module):
+            return None
+        target = TemplateContextBuilder.resolve_tv_season_target(meta, mediainfo)
+        if target is None:
+            return None
+        tmdb_id, season_number = target
+        try:
+            detail = run_module(
+                "tmdb_info",
+                tmdbid=tmdb_id,
+                mtype=MediaType.TV,
+                season=season_number,
+            )
+        except Exception as err:
+            logger.debug(f"补查 TMDB 第 {season_number} 季演员名单失败，回退整体演员：{err}")
+            return None
+        return TemplateContextBuilder.extract_season_cast(detail) or None
+
+    @staticmethod
+    async def async_resolve_season_actors(
+        owner: Any,
+        message: Optional[Message],
+        *,
+        meta: Optional[MetaBase],
+        mediainfo: Optional[Union[MediaInfo, MusicInfo]],
+        kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Optional[list[dict[str, Any]]]:
+        """
+        异步按需补查 TMDB 当季演员名单，仅在模板引用 ``season_actors`` 时触发且不阻断通知发送。
+
+        :param owner: 提供 ``async_run_module`` 的处理链宿主，独立测试桩未绑定时直接跳过补查
+        :param message: 待渲染的通知消息
+        :param meta: 当前元数据
+        :param mediainfo: 当前媒体信息
+        :param kwargs: 调用方补充展示变量，已显式指定 ``season_actors`` 时跳过补查
+        :return: TMDB 当季演职人员列表；无需查询或查询失败时返回 None
+        """
+        if message is None or (kwargs and "season_actors" in kwargs):
+            return None
+        if not MessageTemplateHelper.template_uses_variable(message, "season_actors"):
+            return None
+        async_run_module = getattr(owner, "async_run_module", None)
+        if not callable(async_run_module):
+            return None
+        target = TemplateContextBuilder.resolve_tv_season_target(meta, mediainfo)
+        if target is None:
+            return None
+        tmdb_id, season_number = target
+        try:
+            detail = await async_run_module(
+                "async_tmdb_info",
+                tmdbid=tmdb_id,
+                mtype=MediaType.TV,
+                season=season_number,
+            )
+        except Exception as err:
+            logger.debug(f"异步补查 TMDB 第 {season_number} 季演员名单失败，回退整体演员：{err}")
+            return None
+        return TemplateContextBuilder.extract_season_cast(detail) or None
+
+    @staticmethod
     def _get_template(message: Message) -> NotificationTemplate:
         """
         读取当前场景的结构化文字定制。

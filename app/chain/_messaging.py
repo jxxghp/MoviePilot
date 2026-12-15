@@ -18,11 +18,7 @@ from app.application.messaging.delivery import (
     prepare_notification_messages,
     publish_notification_progress,
 )
-from app.application.messaging.message import (
-    MessageTemplateHelper,
-    TemplateContextBuilder,
-    apply_message_reply,
-)
+from app.application.messaging.message import MessageTemplateHelper, apply_message_reply
 from app.application.messaging.template.context import NotificationFacts, format_notification_time
 from app.application.notification import get_notification_missing_user_policy, get_notification_switch
 from app.application.security.user import ChainUserRepository
@@ -35,7 +31,7 @@ from app.runtime.log import logger
 from app.schemas.message import Message, MessageResponse
 from app.schemas.notification import ChannelCapability, ChannelCapabilityManager
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import EventType, MediaType, NotificationChannel
+from app.schemas.types import EventType, NotificationChannel
 
 
 class _IncompleteNotificationDelivery(RuntimeError):
@@ -246,90 +242,6 @@ def _notification_route_steps(
         )
 
 
-def resolve_notification_season_actors(
-    owner: Any,
-    message: Optional[Message],
-    *,
-    meta: Optional[MetaBase],
-    mediainfo: Optional[Union[MediaInfo, MusicInfo]],
-    kwargs: Mapping[str, Any],
-) -> Optional[list[dict[str, Any]]]:
-    """
-    同步按需补查 TMDB 当季演员名单，仅在模板引用 ``season_actors`` 时触发且不阻断通知发送。
-
-    :param owner: 提供 ``run_module`` 的处理链宿主，独立测试桩未绑定时直接跳过补查
-    :param message: 待渲染的通知消息
-    :param meta: 当前元数据
-    :param mediainfo: 当前媒体信息
-    :param kwargs: 调用方补充展示变量，已显式指定 ``season_actors`` 时跳过补查
-    :return: TMDB 当季演职人员列表；无需查询或查询失败时返回 None
-    """
-    if message is None or "season_actors" in kwargs:
-        return None
-    if not MessageTemplateHelper.template_uses_variable(message, "season_actors"):
-        return None
-    run_module = getattr(owner, "run_module", None)
-    if not callable(run_module):
-        return None
-    target = TemplateContextBuilder.resolve_tv_season_target(meta, mediainfo)
-    if target is None:
-        return None
-    tmdb_id, season_number = target
-    try:
-        detail = run_module(
-            "tmdb_info",
-            tmdbid=tmdb_id,
-            mtype=MediaType.TV,
-            season=season_number,
-        )
-    except Exception as err:
-        logger.debug(f"补查 TMDB 第 {season_number} 季演员名单失败，回退整体演员：{err}")
-        return None
-    return TemplateContextBuilder.extract_season_cast(detail) or None
-
-
-async def async_resolve_notification_season_actors(
-    owner: Any,
-    message: Optional[Message],
-    *,
-    meta: Optional[MetaBase],
-    mediainfo: Optional[Union[MediaInfo, MusicInfo]],
-    kwargs: Mapping[str, Any],
-) -> Optional[list[dict[str, Any]]]:
-    """
-    异步按需补查 TMDB 当季演员名单，仅在模板引用 ``season_actors`` 时触发且不阻断通知发送。
-
-    :param owner: 提供 ``async_run_module`` 的处理链宿主，独立测试桩未绑定时直接跳过补查
-    :param message: 待渲染的通知消息
-    :param meta: 当前元数据
-    :param mediainfo: 当前媒体信息
-    :param kwargs: 调用方补充展示变量，已显式指定 ``season_actors`` 时跳过补查
-    :return: TMDB 当季演职人员列表；无需查询或查询失败时返回 None
-    """
-    if message is None or "season_actors" in kwargs:
-        return None
-    if not MessageTemplateHelper.template_uses_variable(message, "season_actors"):
-        return None
-    async_run_module = getattr(owner, "async_run_module", None)
-    if not callable(async_run_module):
-        return None
-    target = TemplateContextBuilder.resolve_tv_season_target(meta, mediainfo)
-    if target is None:
-        return None
-    tmdb_id, season_number = target
-    try:
-        detail = await async_run_module(
-            "async_tmdb_info",
-            tmdbid=tmdb_id,
-            mtype=MediaType.TV,
-            season=season_number,
-        )
-    except Exception as err:
-        logger.debug(f"异步补查 TMDB 第 {season_number} 季演员名单失败，回退整体演员：{err}")
-        return None
-    return TemplateContextBuilder.extract_season_cast(detail) or None
-
-
 def _render_notification_message(
     *,
     message: Optional[Message],
@@ -512,7 +424,7 @@ class NotificationMixin:
         """
         strict_delivery = bool(kwargs.pop("_strict_delivery", False))
         strict_source = kwargs.pop("_strict_source", None)
-        season_actors = resolve_notification_season_actors(
+        season_actors = MessageTemplateHelper.resolve_season_actors(
             self,
             message,
             meta=meta,
@@ -718,7 +630,7 @@ class NotificationMixin:
         :param kwargs:  其他参数(覆盖业务对象属性值)
         """
         strict_delivery = bool(kwargs.pop("_strict_delivery", False))
-        season_actors = await async_resolve_notification_season_actors(
+        season_actors = await MessageTemplateHelper.async_resolve_season_actors(
             self,
             message,
             meta=meta,
