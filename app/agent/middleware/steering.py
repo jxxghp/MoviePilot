@@ -11,6 +11,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage
 
+from app.agent.evidence.scope import replace_conversation_reference
 from app.agent.steering import SteeringMessage, current_steering_inbox
 
 STEERING_MESSAGE_ID_KEY = "moviepilot_steering_message_id"
@@ -63,10 +64,11 @@ class SteeringMiddleware(AgentMiddleware):
         messages: tuple[SteeringMessage, ...],
     ) -> ModelRequest[Any]:
         """
-        把已消费消息写入图状态和本次模型请求，确保可持久化且只出现一次。
+        将补充输入写入图状态，并同步更新只供模型请求使用的会话参考。
         """
         if not messages:
             return request
+        replace_conversation_reference(messages[-1].conversation_context)
         injected = [_to_human_message(message) for message in messages]
         request_messages = list(request.messages)
         state_messages = request.state.get("messages")

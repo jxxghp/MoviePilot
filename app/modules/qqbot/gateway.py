@@ -59,22 +59,29 @@ def _dispatch_gateway_chat_event(
     event_type: str,
     data: dict[str, object],
     on_message_fn: Callable[[dict[str, object]], None],
+    *,
+    receive_group_context: bool = False,
 ) -> None:
     """
     将单聊或群聊网关事件规整为统一消息载荷并交给上层回调。
 
-    :param event_type: 网关事件类型，支持 C2C_MESSAGE_CREATE 或 GROUP_AT_MESSAGE_CREATE
+    群全量事件与原有交互事件共用 Intent，是否使用全量事件由当前 QQ 连接决定。
+
+    :param event_type: QQ 单聊、群 @ 或群全量消息事件
     :param data: 网关事件正文
     :param on_message_fn: 上层消息处理回调
+    :param receive_group_context: 当前 QQ 连接是否接收全量群消息
     """
+    if event_type == "GROUP_MESSAGE_CREATE" and not receive_group_context:
+        return
     raw_author = data.get("author")
     author = raw_author if isinstance(raw_author, dict) else {}
     raw_content = data.get("content")
     content = raw_content.strip() if isinstance(raw_content, str) else ""
-    match = _CHOICE_CALLBACK_PATTERN.search(content)
+    match = _CHOICE_CALLBACK_PATTERN.search(content) if event_type != "GROUP_MESSAGE_CREATE" else None
     if match:
         content = f"CALLBACK:{match.group(1)}"
-    if not content and not data.get("attachments"):
+    if event_type != "GROUP_MESSAGE_CREATE" and not content and not data.get("attachments"):
         return
     if event_type == "C2C_MESSAGE_CREATE":
         payload_author = {"user_openid": author.get("user_openid", "")}
@@ -82,6 +89,8 @@ def _dispatch_gateway_chat_event(
     else:
         payload_author = {"member_openid": author.get("member_openid", "")}
         extra = {"group_openid": data.get("group_openid", "")}
+        if event_type == "GROUP_MESSAGE_CREATE":
+            payload_author["bot"] = author.get("bot", False)
     on_message_fn({
         **data,
         "type": event_type,
@@ -102,6 +111,8 @@ def run_gateway(
     on_message_fn: Callable[[dict[str, object]], None],
     stop_event: threading.Event,
     ws_holder: List[websocket.WebSocketApp],
+    *,
+    receive_group_context: bool = False,
 ) -> None:
     """
     在后台线程中运行 Gateway WebSocket 连接。
@@ -114,6 +125,7 @@ def run_gateway(
     :param on_message_fn: 收到消息时的回调 (payload_dict) -> None
     :param stop_event: 停止事件，set 时退出循环
     :param ws_holder: 调用方持有的单元素列表，存放当前 WebSocketApp，供 stop() 时 close 以打断 run_forever
+    :param receive_group_context: 是否分发全量群消息，使用原有 GROUP_AND_C2C Intent
     """
     last_seq: Optional[int] = None
     last_ack_at = 0.0
@@ -329,8 +341,8 @@ def run_gateway(
             elif t == "RESUMED":
                 attempt = 0
                 logger.info(f"[QQ Gateway:{config_name}] 连接成功 Session resumed")
-            elif t in ("C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"):
-                _dispatch_gateway_chat_event(t, d, on_message_fn)
+            elif t in ("C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"):
+                _dispatch_gateway_chat_event(t, d, on_message_fn, receive_group_context=receive_group_context)
 
         elif op == 7:
             logger.info(f"[QQ Gateway:{config_name}] Reconnect requested")

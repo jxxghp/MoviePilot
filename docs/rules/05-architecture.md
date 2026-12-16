@@ -202,6 +202,11 @@ not read it or infer persistent owners from it.
   temporary content. Summarization inputs and state commands redact it at their
   producer boundary, while history and recovery remove local references.
   Evidence never grants tool authority or becomes a cross-turn result cache.
+- Authenticated QQ group mentions can carry an opt-in in-memory transcript
+  snapshot for the same connection and group. Ordinary messages update the
+  QQ client's bounded cache. The message chain uses the mention to determine
+  identity, authorization and routing. The Agent's final model request
+  projects the transcript as untrusted reference after history compaction.
 - `app/application/knowledge.py` owns the locally switchable read-only knowledge use
   case and technical Port. `app/adapters/external/knowledge.py` implements the
   protocol through the host HTTP layer; shared configuration and response DTOs

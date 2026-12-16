@@ -305,7 +305,7 @@ async def test_orders_are_independent_and_reject_stale_card_sets():
 @pytest.mark.asyncio
 async def test_platform_form_updates_values_without_exposing_or_overwriting_credentials():
     """
-    二次编辑通过版本约束只提交允许的字段，不更换已保存的平台身份。
+    QQ 连接编辑允许显式开启群聊上下文，按版本保护既有平台身份和凭据。
     """
     config = _Configuration([{
         "id": "qq", "name": "QQ", "type": "qqbot", "enabled": True,
@@ -323,14 +323,16 @@ async def test_platform_form_updates_values_without_exposing_or_overwriting_cred
         enabled=True, rules=(route.rules[1].model_copy(update={"target": "new"}),), expected_revision=route.revision,
     ))
     assert "QQ_APP_SECRET" in form.editable_fields
+    assert "QQ_GROUP_CONTEXT" in form.editable_fields
     saved = await service.edit_connection("qq", ChannelConnectionEdit(
         name="QQ", enabled=True, expected_revision=form.revision,
-        provider_config={"QQ_APP_SECRET": ""},
+        provider_config={"QQ_APP_SECRET": "", "QQ_GROUP_CONTEXT": True},
     ))
     snapshot = config.get(SystemConfigKey.ChannelSettings)
     assert snapshot["connections"]["qq"]["provider_config"] == {
-        "QQ_APP_ID": "app", "QQ_APP_SECRET": "existing-secret",
+        "QQ_APP_ID": "app", "QQ_APP_SECRET": "existing-secret", "QQ_GROUP_CONTEXT": True,
     }
+    assert service.read_connection_form("qq").values == {"QQ_APP_ID": "app", "QQ_GROUP_CONTEXT": True}
     with pytest.raises(ValueError, match="平台身份"):
         await service.edit_connection("qq", ChannelConnectionEdit(
             name="QQ", enabled=True, expected_revision=saved.revision, provider_config={"QQ_APP_ID": "another"},

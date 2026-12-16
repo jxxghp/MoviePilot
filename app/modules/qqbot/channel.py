@@ -22,7 +22,7 @@ class QQPlatform(ChannelPlatformBase):
     private_forbidden_suffixes = ("@chatroom",)
     interaction = True
     binding_fields = ("qq_userid", "qq_openid")
-    edit_fields = ("QQ_OPENID", "QQ_GROUP_OPENID", "QQ_APP_SECRET")
+    edit_fields = ("QQ_OPENID", "QQ_GROUP_OPENID", "QQ_APP_SECRET", "QQ_GROUP_CONTEXT")
     public_fields = frozenset({"QQ_APP_ID"})
     write_only = frozenset({"QQ_APP_SECRET"})
     default_targets = (("QQ_GROUP_OPENID", "conversation"), ("QQ_OPENID", "user"))

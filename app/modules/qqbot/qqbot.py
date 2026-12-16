@@ -7,9 +7,12 @@ import io
 import json
 import pickle
 import threading
+from collections import deque
 from functools import partial
+from time import monotonic
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from cachetools import LRUCache
 from PIL import Image
 
 from app.adapters.network.http import RequestUtils
@@ -35,6 +38,13 @@ from app.schemas.delivery import DeliveryPartOutcome, DeliveryPartPlanner, Deliv
 _DEFAULT_IMAGE_SIZE: Tuple[int, int] = (208, 320)
 _MAX_IMAGE_SIZE: Tuple[int, int] = (512, 512)
 
+# 群上下文只在当前连接的内存中保留，分别限制群数、单群消息量和单条正文。
+_GROUP_CONTEXT_MAX_GROUPS = 128
+_GROUP_CONTEXT_MAX_MESSAGES = 10
+_GROUP_CONTEXT_MAX_CHARS = 300
+_GROUP_CONTEXT_TTL_SECONDS = 300
+_GROUP_CONTEXT_MAX_PENDING = 256
+
 
 class QQBot:
     """
@@ -53,6 +63,7 @@ class QQBot:
             name: Optional[str] = None,
             *,
             start_gateway: bool = True,
+            QQ_GROUP_CONTEXT: bool = False,
             **kwargs: Any,
     ) -> None:
         """
@@ -66,7 +77,8 @@ class QQBot:
         :param QQ_GROUP_OPENID: 默认群聊标识；同时配置单聊时优先使用群聊
         :param name: 通知配置名称，用于区分消息来源和持久化缓存
         :param start_gateway: 启动接收机器人交互的后台网关
-        :param kwargs: 兼容额外配置字段，当前不使用
+        :param QQ_GROUP_CONTEXT: 接收普通群消息作为同群 Agent 的短期上下文
+        :param kwargs: 兼容额外配置，宿主通过 message_ingress 绑定认证入站回调
         """
         self._gateway_stop = None
         self._gateway_thread: Optional[threading.Thread] = None
@@ -93,6 +105,15 @@ class QQBot:
         # 已处理的消息 ID，用于去重（避免同一条消息重复处理）
         self._processed_msg_ids: set[object] = set()
         self._max_processed_ids = 1000
+        self._group_context_enabled = QQ_GROUP_CONTEXT is True
+        # 群消息窗口只由网关线程访问；快照由宿主解析线程按消息 ID 一次性取走。
+        self._group_messages: LRUCache[str, deque[tuple[float, str, str]]] = LRUCache(
+            maxsize=_GROUP_CONTEXT_MAX_GROUPS
+        )
+        self._group_context_snapshots: LRUCache[tuple[str, str], tuple[str, ...]] = LRUCache(
+            maxsize=_GROUP_CONTEXT_MAX_PENDING
+        )
+        self._group_context_lock = threading.Lock()
 
         if start_gateway:
             self._gateway_stop = threading.Event()
@@ -132,8 +153,14 @@ class QQBot:
 
     def _on_gateway_message(self, payload: dict[str, Any]) -> None:
         """
-        Gateway 收到消息时转发至 MP 消息链，并记录发送者用于广播。
+        按事件类型维护群消息窗口，只有单聊或明确 @ 事件提交交互链。
         """
+        msg_type = payload.get("type")
+        if msg_type == "GROUP_MESSAGE_CREATE":
+            if self._group_context_enabled:
+                self._record_group_message(payload)
+            return
+
         msg_id = payload.get("id")
         if msg_id:
             if msg_id in self._processed_msg_ids:
@@ -144,7 +171,6 @@ class QQBot:
                 self._processed_msg_ids.clear()
 
         # 记录发送者，用于无默认接收者时的广播
-        msg_type = payload.get("type")
         if msg_type == "C2C_MESSAGE_CREATE":
             openid = (payload.get("author") or {}).get("user_openid")
             if openid:
@@ -155,12 +181,73 @@ class QQBot:
             if group_openid:
                 self._known_targets.add((group_openid, True))
                 self._save_known_targets()
+                if self._group_context_enabled and msg_id:
+                    self._snapshot_group_context(group_openid, msg_id)
 
-        self._forward_to_message_chain(payload)
+        if not self._forward_to_message_chain(payload) and msg_type == "GROUP_AT_MESSAGE_CREATE":
+            self.take_group_context(payload.get("group_openid"), msg_id)
+
+    def _record_group_message(self, payload: dict[str, Any]) -> None:
+        """
+        在连接内记录群目标和普通文本，附件只用于识别目标，不进入上下文。
+        """
+        group_openid = payload.get("group_openid")
+        if not isinstance(group_openid, str) or not group_openid:
+            return
+        target = (group_openid, True)
+        if target not in self._known_targets:
+            self._known_targets.add(target)
+            self._save_known_targets()
+
+        author = payload.get("author") or {}
+        content = payload.get("content")
+        msg_id = payload.get("id")
+        if (author.get("bot") or not isinstance(content, str) or not content
+                or not isinstance(msg_id, str) or not msg_id):
+            return
+        # 全量事件也可能包含 @ 消息。交互已处理时不重复留存该消息。
+        if msg_id in self._processed_msg_ids:
+            return
+        messages = self._group_messages.get(group_openid)
+        if messages is None:
+            messages = deque(maxlen=_GROUP_CONTEXT_MAX_MESSAGES)
+            self._group_messages[group_openid] = messages
+        if any(saved_id == msg_id for _, saved_id, _ in messages):
+            return
+        messages.append((monotonic(), msg_id, content[:_GROUP_CONTEXT_MAX_CHARS]))
+
+    def _snapshot_group_context(self, group_openid: str, msg_id: str) -> None:
+        """
+        在提交 @ 消息前冻结同群前文，排除当前消息的全量事件副本。
+
+        仅在客户端内传递快照，保证入站事件的去重指纹不随群聊内容变化。
+        """
+        messages = self._group_messages.get(group_openid)
+        if not messages:
+            return
+        expires_before = monotonic() - _GROUP_CONTEXT_TTL_SECONDS
+        recent = [
+            (ts, saved_id, text) for ts, saved_id, text in messages
+            if ts > expires_before and saved_id != msg_id
+        ]
+        messages.clear()
+        messages.extend(recent)
+        if recent:
+            with self._group_context_lock:
+                self._group_context_snapshots[group_openid, msg_id] = tuple(text for _, _, text in recent)
+
+    def take_group_context(self, group_openid: object, msg_id: object) -> tuple[str, ...]:
+        """
+        一次性取走该连接、群和 @ 消息关联的快照，未命中时返回空元组。
+        """
+        if not isinstance(group_openid, str) or not isinstance(msg_id, str):
+            return ()
+        with self._group_context_lock:
+            return self._group_context_snapshots.pop((group_openid, msg_id), ())
 
     def _start_gateway(self) -> None:
         """
-        启动 Gateway WebSocket 连接（后台线程）。
+        启动 Gateway 后台连接，按实例选项分发全量群消息。
         """
         try:
             self._gateway_thread = threading.Thread(
@@ -174,6 +261,7 @@ class QQBot:
                     "on_message_fn": self._on_gateway_message,
                     "stop_event": self._gateway_stop,
                     "ws_holder": self._gateway_ws_holder,
+                    "receive_group_context": self._group_context_enabled,
                 },
                 daemon=True,
             )

@@ -29,7 +29,7 @@ Python 插件本身运行于受信任的宿主进程中，本契约不是任意 
 | slack | `slack/slack.py` 的 Bolt App + Socket Mode，应用/OAuth 凭据 | 绑定提交 → `SlackModule` parser，用户/频道/线程由模块解释 | 原协议 `ack()` 顺序保留。`timeout` 关键字在私有适配方法中保留，但进程内提交不进行 HTTP 等待 |
 | discord | `discord/discord.py` 的官方客户端/Gateway、机器人 Token | `_post_to_ds` → 绑定提交 → `DiscordModule` parser | Discord 的 defer/平台响应仍归客户端；旧异步 HTTP helper 仅作为显式插件兼容入口 |
 | feishu | `feishu/feishu.py` 的 `FeishuOpenApi`、`FeishuLongConnection`，应用认证和网关帧归传输实现 | 绑定提交 → `FeishuModule` parser | 帧应答语义保留，卡片 toast 按队列是否接受显示结果；旧 helper 保留。宿主长连接采用自研传输，已存在的 lark-oapi 插件依赖不在本轮删除 |
-| qqbot | `qqbot/qqbot.py` + `gateway.py`，应用凭据、Gateway 事件与平台 ID | 绑定提交 → `QQBotModule` parser | SDK 事件缓存与平台重连保持原语义；当前缓存登记先于提交，不宣称失败事件必被重投 |
+| qqbot | `qqbot/qqbot.py` + `gateway.py`，应用凭据、Gateway 事件与平台 ID | 绑定提交 → `QQBotModule` parser | 单聊和 @ 消息提交交互入口。开启 QQ 群聊上下文时，普通群消息更新同一连接的内存窗口及群通知目标，@ 事件的快照由认证解析器按消息 ID 取用 |
 | wechat（智能机器人） | `wechat/wechatbot.py`，当前官方长连接订阅认证、本机器人 ID、当前 socket 及停机检查 | 文本和私聊附件均进入绑定提交 → `WechatModule` parser；群组文本需要宿主 SDK 解析上下文 | 不再单独构造/注入已验证文本接收器，也不回环 HTTP。HTTP 兼容 JSON 不获得 SDK 标记；群组附件能力未扩大 |
 | wechat（自建应用） | `WechatModule.message_parser` 拥有 XML 验签解密、应用 ID/时间/消息 ID 核验 | 公开 HTTP → 固定宿主 parser → 相同授权处理链 | 验证 URL 和现有回调保留；有效短时证明包含 provider 与身份空间。无有效平台证明的 API_TOKEN 请求不能使用规则豁免 |
 | wechatclawbot | `wechatclawbot/wechatclawbot.py` 的 iLink 登录与官方服务轮询 | 绑定提交 → `WechatClawBotModule` parser | 原先先保存轮询游标的语义保留，不增加失败重投保证；模块消息缓存继续保留。登出/重新登录复用实例时保留绑定，停止事件阻止入站 |

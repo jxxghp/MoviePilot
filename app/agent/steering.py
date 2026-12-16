@@ -8,7 +8,7 @@ import asyncio
 import contextvars
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Deque, Optional
 
@@ -29,6 +29,7 @@ class SteeringMessage:
     :param created_at: 消息创建时间的 UTC ISO 格式字符串
     :param original_message_id: 来源渠道消息标识，用于回复关联；没有关联时为 None
     :param history_turn: 版本 2 历史轮次准入上下文，旧版请求为 None
+    :param conversation_context: 渠道认证后附带的会话参考，在消息应用时生效
     """
 
     message_id: str
@@ -40,6 +41,7 @@ class SteeringMessage:
     created_at: str = ""
     original_message_id: Optional[str] = None
     history_turn: Optional[dict[str, Any]] = None
+    conversation_context: tuple[str, ...] = field(default=(), repr=False)
 
     @classmethod
     def create(
@@ -52,6 +54,7 @@ class SteeringMessage:
         files: Optional[list[dict[str, Any]]] = None,
         original_message_id: Optional[str] = None,
         history_turn: Optional[dict[str, Any]] = None,
+        conversation_context: tuple[str, ...] = (),
     ) -> "SteeringMessage":
         """
         生成宿主侧消息 ID，并复制输入附件以隔离调用方可变对象。
@@ -65,6 +68,7 @@ class SteeringMessage:
         :param files: 文件元数据列表
         :param original_message_id: 来源消息标识；没有来源关联时为 None
         :param history_turn: 版本 2 轮次上下文；旧版调用为 None
+        :param conversation_context: 当前渠道消息附带的不可变会话参考
         :return: 已复制附件并生成消息身份的不可变队列消息
         """
         return cls(
@@ -77,6 +81,7 @@ class SteeringMessage:
             created_at=datetime.now(timezone.utc).isoformat(),
             original_message_id=original_message_id,
             history_turn=dict(history_turn) if history_turn is not None else None,
+            conversation_context=conversation_context,
         )
 
 
@@ -139,6 +144,7 @@ class SteeringInbox:
         files: Optional[list[dict[str, Any]]] = None,
         original_message_id: Optional[str] = None,
         history_turn: Optional[dict[str, Any]] = None,
+        conversation_context: tuple[str, ...] = (),
     ) -> Optional[SteeringMessage]:
         """
         在运行窗口内排队消息；窗口结束时返回 None，由入口创建普通轮次。
@@ -149,6 +155,7 @@ class SteeringInbox:
         :param files: 文件元数据列表
         :param original_message_id: 来源消息标识；没有关联时为 None
         :param history_turn: 版本 2 轮次上下文；旧版调用为 None
+        :param conversation_context: 等待本条补充消息实际应用的会话参考
         :return: 成功排队的消息；队列已关闭、用户不匹配、运行结束或已满时为 None
         """
         async with self._lock:
@@ -164,6 +171,7 @@ class SteeringInbox:
                 files=files,
                 original_message_id=original_message_id,
                 history_turn=history_turn,
+                conversation_context=conversation_context,
             )
             self._pending.append(message)
             return message

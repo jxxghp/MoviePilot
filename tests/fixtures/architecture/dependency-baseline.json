@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11501,
-  "edge_sha256": "f8198fd7179d42727a643d33964a282ae5d71d4ec5326dd5c60dee1e39e319e5",
+  "edge_count": 11506,
+  "edge_sha256": "9df83fe39fa6a369062789af4a7859f191489a835329d6a04b8779c56748c5de",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1728,6 +1728,8 @@
     "app.agent.middleware.skills -> app.runtime",
     "app.agent.middleware.skills -> app.runtime.log",
     "app.agent.middleware.steering -> app.agent",
+    "app.agent.middleware.steering -> app.agent.evidence",
+    "app.agent.middleware.steering -> app.agent.evidence.scope",
     "app.agent.middleware.steering -> app.agent.steering",
     "app.agent.middleware.subagents -> app.agent",
     "app.agent.middleware.subagents -> app.agent.llm",
@@ -1753,6 +1755,7 @@
     "app.agent.middleware.summarization -> app.agent.evidence.scope",
     "app.agent.middleware.summarization -> app.agent.middleware",
     "app.agent.middleware.summarization -> app.agent.middleware.usage",
+    "app.agent.middleware.summarization -> app.agent.middleware.utils",
     "app.agent.middleware.summarization -> app.runtime",
     "app.agent.middleware.summarization -> app.runtime.log",
     "app.agent.middleware.terminal -> app.agent",
@@ -1889,6 +1892,8 @@
     "app.agent.runtime -> app.runtime.log",
     "app.agent.session -> app.agent",
     "app.agent.session -> app.agent.contracts",
+    "app.agent.session -> app.agent.evidence",
+    "app.agent.session -> app.agent.evidence.scope",
     "app.agent.session -> app.agent.memory",
     "app.agent.session -> app.agent.orchestrator",
     "app.agent.session -> app.agent.steering",

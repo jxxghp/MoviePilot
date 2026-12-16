@@ -344,6 +344,7 @@ class InteractionContext:
     :param original_message_id: 渠道原始消息标识，未知时为 None
     :param original_chat_id: 渠道原始聊天标识，未知时为 None
     :param is_channel_admin: 渠道管理员身份判断；None 表示尚未判定
+    :param conversation_context: 认证消息附带的会话前文，仅供本轮 Agent 参考
     """
 
     channel: NotificationChannel
@@ -353,6 +354,7 @@ class InteractionContext:
     original_message_id: Optional[Union[str, int]] = None
     original_chat_id: Optional[str] = None
     is_channel_admin: Optional[bool] = None
+    conversation_context: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True, slots=True)
