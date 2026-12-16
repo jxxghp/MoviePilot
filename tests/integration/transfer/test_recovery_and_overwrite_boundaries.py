@@ -64,6 +64,34 @@ def test_batch_retransfer_restores_only_common_episode_group(groups, expected):
     assert request.episode_group == expected
 
 
+@pytest.mark.parametrize(
+    "seasons, episodes, expected_season, expected_detail",
+    [
+        (["S02", "S02"], ["E12", "E12"], 2, "12"),
+        (["S02", "S02"], ["E01-E03", "E01-E03"], 2, "1,2,3"),
+        (["S01", "S02"], ["E01", "E02"], None, None),
+    ],
+)
+def test_batch_retransfer_restores_common_seasons_and_episodes(
+    seasons, episodes, expected_season, expected_detail
+):
+    """
+    批量重整应恢复整批一致的季号与集数，混合批次保持请求原值。
+    """
+    histories = [
+        SimpleNamespace(status=True, mode="copy", src_fileitem={"path": f"/{index}"},
+                        type="电视剧", media_source="themoviedb", media_id="123",
+                        music_type=None, downloader=None, download_hash=None,
+                        episode_group=None, seasons=season, episodes=episode)
+        for index, (season, episode) in enumerate(zip(seasons, episodes))
+    ]
+    request = ManualTransferItem(logids=list(range(len(histories))), from_history=True)
+    result = restore_manual_transfer_history_batch(request, SimpleNamespace(get=lambda identifier: histories[identifier]))
+    assert result[-1] is None
+    assert request.season == expected_season
+    assert request.episode_detail == expected_detail
+
+
 def test_episode_scraping_preserves_explicit_source(monkeypatch):
     """
     单集重新识别后继续使用本次请求指定的刮削来源。
