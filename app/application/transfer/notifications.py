@@ -11,13 +11,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
 from app.application.transfer.feedback import TransferFailureNotification
-from app.domain.context import MediaInfo, MusicInfo
+from app.domain.context import MUSIC_ENTITY_ALBUM, MediaInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
 from app.runtime.log import logger
 from app.schemas.media import resolve_media_identity
 from app.schemas.tmdb import TmdbEpisode
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import MUSIC_ENTITY_ALBUM
 
 if TYPE_CHECKING:
     from app.application.transfer.models import TransferTask

@@ -16,7 +16,6 @@ from app.application.transfer.jobs import JobManager
 from app.application.transfer.models import TransferTask
 from app.application.transfer.notifications import (
     TransferNotificationAggregator,
-    TransferSuccessNotification,
     TransferSuccessNotificationAggregator,
     build_transfer_success_group_key,
 )
