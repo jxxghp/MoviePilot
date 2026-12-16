@@ -2,12 +2,13 @@
 Jellyfin 条目级元数据刷新回归测试。
 
 覆盖整剧/电影按标题定位、单集文件精确匹配、季/剧集目录范围匹配、
-Episode 定位失败回退、NFO 保存器降级与失败去重，不发起真实网络请求。
+多版本媒体源路径匹配、季集号兜底、Episode 定位失败回退、NFO 保存器降级与失败去重，
+不发起真实网络请求。
 """
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -22,6 +23,7 @@ SEASON2_DIR = f"{SERIES_DIR}/Season 2"
 EP101 = f"{SEASON1_DIR}/妄想学生会 S01E01 - 1080p.mkv"
 EP201 = f"{SEASON2_DIR}/妄想学生会 S02E01 - 1080p.mkv"
 EP202 = f"{SEASON2_DIR}/妄想学生会 S02E02 - 1080p.mkv"
+EP202_ENCORE = f"{SEASON2_DIR}/妄想学生会 S02E02 - Encore.Ver.mkv"
 
 
 def _series_items() -> list[dict]:
@@ -34,6 +36,29 @@ def _series_items() -> list[dict]:
         {"Id": "ep-101", "Path": EP101},
         {"Id": "ep-201", "Path": EP201},
         {"Id": "ep-202", "Path": EP202},
+    ]
+
+
+def _typed_series_items() -> list[dict]:
+    """
+    模拟带类型、季集号与多版本 MediaSources 的 Jellyfin 条目。
+    """
+    return [
+        {"Id": "season-1", "Type": "Season", "IndexNumber": 1, "Path": SEASON1_DIR},
+        {"Id": "season-2", "Type": "Season", "IndexNumber": 2, "Path": SEASON2_DIR},
+        {
+            "Id": "ep-101", "Type": "Episode", "IndexNumber": 1, "ParentIndexNumber": 1,
+            "Path": EP101, "MediaSources": [{"Path": EP101}],
+        },
+        {
+            "Id": "ep-201", "Type": "Episode", "IndexNumber": 1, "ParentIndexNumber": 2,
+            "Path": EP201, "MediaSources": [{"Path": EP201}],
+        },
+        {
+            "Id": "ep-202", "Type": "Episode", "IndexNumber": 2, "ParentIndexNumber": 2,
+            "Path": EP202,
+            "MediaSources": [{"Path": EP202}, {"Path": EP202_ENCORE}],
+        },
     ]
 
 
@@ -107,6 +132,13 @@ def _patch_items(monkeypatch: pytest.MonkeyPatch, items: list) -> None:
     固定季/集路径查询结果。
     """
     monkeypatch.setattr(jellyfin_module, "read_emby_query_items", Mock(return_value=items))
+
+
+def _patch_series_unique(client: Jellyfin, monkeypatch: pytest.MonkeyPatch, value: bool) -> None:
+    """
+    固定剧集身份唯一性检查结果。
+    """
+    monkeypatch.setattr(client, "_Jellyfin__is_jellyfin_series_unique", Mock(return_value=value))
 
 
 def test_refresh_tv_series_uses_full_refresh_without_replacing_images(
@@ -246,6 +278,274 @@ def test_season_dir_refreshes_season_and_episodes(monkeypatch: pytest.MonkeyPatc
     assert result is True
     assert post.call_count == 3
     assert {c.args[0].rstrip("/").split("/")[-2] for c in post.call_args_list} == {"season-2", "ep-201", "ep-202"}
+
+
+def test_multiversion_secondary_path_matches_episode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    多版本分集的第二版文件路径通过 MediaSources 匹配到同一 Episode，不退回整库扫描。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_items(monkeypatch, _typed_series_items())
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, target_path=Path(EP202_ENCORE),
+        ),
+    ])
+
+    assert result is True
+    post.assert_called_once()
+    assert post.call_args.args[0] == "http://jellyfin.local:8096/Items/ep-202/Refresh"
+
+
+def test_path_mismatch_falls_back_to_season_episode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    重新整理改名后路径尚未同步时，按季号与集号定位目标 Episode。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_series_unique(client, monkeypatch, True)
+    _patch_items(monkeypatch, _typed_series_items())
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    with patch.object(jellyfin_module.logger, "info") as info_mock:
+        result = client.refresh_library_by_items([
+            RefreshMediaItem(
+                title="妄想学生会", year=2026, type=MediaType.TV, season=2, episode=1,
+                target_path=Path(f"{SEASON2_DIR}/妄想学生会 S02E01 - 重命名.mkv"),
+            ),
+        ])
+
+    assert result is True
+    post.assert_called_once()
+    assert post.call_args.args[0] == "http://jellyfin.local:8096/Items/ep-201/Refresh"
+    assert any("按季集号兜底刷新 1 个条目" in str(call.args[0]) for call in info_mock.call_args_list)
+
+
+def test_season_fallback_refreshes_season_and_its_episodes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    季级 NFO 路径未同步且无集号时，按季号匹配该季及其全部分集。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_series_unique(client, monkeypatch, True)
+    _patch_items(monkeypatch, _typed_series_items())
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2,
+            target_path=Path(f"{SERIES_DIR}/Season 02 旧目录"),
+        ),
+    ])
+
+    assert result is True
+    assert post.call_count == 3
+    assert {c.args[0].rstrip("/").split("/")[-2] for c in post.call_args_list} == {
+        "season-2", "ep-201", "ep-202",
+    }
+
+
+def test_season_episode_fallback_miss_falls_back_to_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    路径与季集号都定位不到时不强制刷新剧集，退回整库扫描。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_series_unique(client, monkeypatch, True)
+    _patch_items(monkeypatch, _typed_series_items())
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2, episode=99,
+            target_path=Path(f"{SEASON2_DIR}/妄想学生会 S02E99 - 1080p.mkv"),
+        ),
+    ])
+
+    assert result is True
+    post.assert_called_once()
+    assert post.call_args.args[0] == "http://jellyfin.local:8096/Library/Refresh"
+
+
+def test_ambiguous_series_skips_season_episode_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    同名同年剧集条目不唯一时跳过季集号兜底，退回整库扫描。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_series_unique(client, monkeypatch, False)
+    _patch_items(monkeypatch, _typed_series_items())
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2, episode=1,
+            target_path=Path(f"{SEASON2_DIR}/妄想学生会 S02E01 - 重命名.mkv"),
+        ),
+    ])
+
+    assert result is True
+    post.assert_called_once()
+    assert post.call_args.args[0] == "http://jellyfin.local:8096/Library/Refresh"
+
+
+def test_ambiguous_season_episode_match_falls_back_to_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    季集号兜底命中多个条目时不盲目刷新，退回整库扫描。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_series_unique(client, monkeypatch, True)
+    items = _typed_series_items() + [
+        {
+            "Id": "ep-201-copy", "Type": "Episode", "IndexNumber": 1, "ParentIndexNumber": 2,
+            "Path": f"{SEASON2_DIR}/妄想学生会 S02E01 - 1080p copy.mkv",
+        },
+    ]
+    _patch_items(monkeypatch, items)
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2, episode=1,
+            target_path=Path(f"{SEASON2_DIR}/妄想学生会 S02E01 - 重命名.mkv"),
+        ),
+    ])
+
+    assert result is True
+    post.assert_called_once()
+    assert post.call_args.args[0] == "http://jellyfin.local:8096/Library/Refresh"
+
+
+def test_duplicate_season_items_fall_back_to_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    同一季号存在多个季条目时不盲目刷新，退回整库扫描。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_series_unique(client, monkeypatch, True)
+    items = _typed_series_items() + [
+        {"Id": "season-2-copy", "Type": "Season", "IndexNumber": 2, "Path": f"{SERIES_DIR}/Season 02"},
+    ]
+    _patch_items(monkeypatch, items)
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2,
+            target_path=Path(f"{SERIES_DIR}/Season 02 旧目录"),
+        ),
+    ])
+
+    assert result is True
+    post.assert_called_once()
+    assert post.call_args.args[0] == "http://jellyfin.local:8096/Library/Refresh"
+
+
+def test_duplicate_episode_numbers_in_season_fall_back_to_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    季级兜底发现同一集号对应多个分集时不盲目刷新，退回整库扫描。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_series_unique(client, monkeypatch, True)
+    items = _typed_series_items() + [
+        {
+            "Id": "ep-201-copy", "Type": "Episode", "IndexNumber": 1, "ParentIndexNumber": 2,
+            "Path": f"{SEASON2_DIR}/妄想学生会 S02E01 - 1080p copy.mkv",
+        },
+    ]
+    _patch_items(monkeypatch, items)
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2,
+            target_path=Path(f"{SERIES_DIR}/Season 02 旧目录"),
+        ),
+    ])
+
+    assert result is True
+    post.assert_called_once()
+    assert post.call_args.args[0] == "http://jellyfin.local:8096/Library/Refresh"
+
+
+def test_series_unique_check_is_cached_within_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    同一批次内同剧多条兜底刷新复用剧集身份唯一性结果。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_items(monkeypatch, _typed_series_items())
+    unique_mock = Mock(return_value=True)
+    monkeypatch.setattr(client, "_Jellyfin__is_jellyfin_series_unique", unique_mock)
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2, episode=1,
+            target_path=Path(f"{SEASON2_DIR}/妄想学生会 S02E01 - 重命名.mkv"),
+        ),
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2, episode=2,
+            target_path=Path(f"{SEASON2_DIR}/妄想学生会 S02E02 - 重命名.mkv"),
+        ),
+    ])
+
+    assert result is True
+    assert post.call_count == 2
+    unique_mock.assert_called_once()
+
+
+def test_is_series_unique_requires_exact_single_match(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    剧集身份唯一性检查只认可单个标题与年份完全匹配的条目。
+    """
+    client = _client()
+    _patch_request(monkeypatch)
+    items = [
+        {"Id": "series-1", "Name": "妄想学生会", "ProductionYear": 2026},
+        {"Id": "series-2", "Name": "妄想学生会", "ProductionYear": 2025},
+    ]
+    _patch_items(monkeypatch, items)
+    assert client._Jellyfin__is_jellyfin_series_unique("妄想学生会", "2026") is True
+    _patch_items(monkeypatch, items[:1])
+    assert client._Jellyfin__is_jellyfin_series_unique("妄想学生会", None) is True
+
+    _patch_items(monkeypatch, [
+        {"Id": "series-1", "Name": "妄想学生会", "ProductionYear": 2026},
+        {"Id": "series-2", "Name": "妄想学生会", "ProductionYear": 2026},
+    ])
+    assert client._Jellyfin__is_jellyfin_series_unique("妄想学生会", "2026") is False
+    _patch_items(monkeypatch, [])
+    assert client._Jellyfin__is_jellyfin_series_unique("妄想学生会", "2026") is False
+    client.user = None
+    assert client._Jellyfin__is_jellyfin_series_unique("妄想学生会", "2026") is False
+
+
+def test_is_series_unique_returns_false_on_query_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    剧集身份唯一性查询失败时不启用季集号兜底。
+    """
+    client = _client()
+    _patch_request(monkeypatch)
+    monkeypatch.setattr(
+        jellyfin_module, "read_emby_query_items",
+        Mock(side_effect=RuntimeError("boom")),
+    )
+    assert client._Jellyfin__is_jellyfin_series_unique("妄想学生会", "2026") is False
 
 
 def test_series_dir_refreshes_all_seasons_and_episodes(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -160,6 +160,8 @@ class RefreshMediaItem(BaseModel):
     year: Optional[Union[str, int]] = Field(default=None, description="年份")
     type: Optional[MediaType] = Field(default=None, description="类型")
     category: Optional[str] = Field(default=None, description="类别")
+    season: Optional[int] = Field(default=None, description="季编号")
+    episode: Optional[int] = Field(default=None, description="集编号")
     target_path: Optional[Path] = Field(default=None, description="目录")
 
 

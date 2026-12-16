@@ -92,6 +92,24 @@ def _path_looks_like_file(value: str) -> bool:
     return bool(Path(value).suffix)
 
 
+def _jellyfin_item_paths(item: dict[str, Any]) -> List[str]:
+    """
+    读取条目及其多版本媒体源的规范化路径，供按路径定位时匹配非主版本文件。
+    """
+    raw_paths = [item.get("Path")]
+    raw_paths.extend(
+        source.get("Path")
+        for source in (item.get("MediaSources") or [])
+        if isinstance(source, dict)
+    )
+    paths: List[str] = []
+    for raw_path in raw_paths:
+        text = _optional_text(raw_path)
+        if text:
+            paths.append(_normalize_jellyfin_path(text))
+    return paths
+
+
 def _user_id(value: object) -> Optional[Union[str, int]]:
     """
     读取兼容字符串或整数的服务端用户标识，保留空值。
@@ -1440,8 +1458,9 @@ class Jellyfin:
             replace_metadata = True
         item_ids: List[str] = []
         fallback_root = False
+        series_unique_cache: dict[tuple[str, str], bool] = {}
         for item in items:
-            resolved = self.__get_jellyfin_item_id_by_item(item)
+            resolved = self.__get_jellyfin_item_id_by_item(item, series_unique_cache)
             if resolved:
                 for item_id in resolved:
                     if item_id and item_id not in item_ids:
@@ -1519,13 +1538,19 @@ class Jellyfin:
             logger.error(f"读取Jellyfin媒体库配置出错：{str(e)}")
             return None
 
-    def __get_jellyfin_item_id_by_item(self, item: _SchemaRefreshMediaItem) -> List[str]:
+    def __get_jellyfin_item_id_by_item(
+            self,
+            item: _SchemaRefreshMediaItem,
+            series_unique_cache: Optional[dict[tuple[str, str], bool]] = None,
+    ) -> List[str]:
         """
         根据媒体身份与目标路径定位需要刷新的 Jellyfin 条目。
 
-        电视剧优先按目标路径精确到季或集，电影按标题与年份定位；缺少足够身份信息时返回空列表。
+        电视剧优先按目标路径（含多版本媒体源路径）定位到季或集，路径尚未同步时按季集号兜底；
+        电影按标题与年份定位；缺少足够身份信息时返回空列表。
 
         :param item: 待刷新的媒体信息与目标路径
+        :param series_unique_cache: 批次内剧集身份唯一性缓存
         :return: Jellyfin 条目标识列表；无法定位时返回空列表
         """
         if not item.type:
@@ -1538,7 +1563,10 @@ class Jellyfin:
                 matched = self.__get_jellyfin_items_by_path(series_id, item.target_path)
                 if matched:
                     return matched
-                # 已定位到剧集但按路径找不到季/集时，不退回对整剧执行 ReplaceAllMetadata 强制刷新。
+                matched = self.__get_jellyfin_fallback_item_ids(item, series_id, series_unique_cache)
+                if matched:
+                    return matched
+                # 已定位到剧集但按路径和季集号都找不到季/集时，不退回对整剧执行 ReplaceAllMetadata 强制刷新。
                 logger.warning(
                     f"未能在剧集 {item.title} 下定位到路径 {item.target_path} 对应的季/集条目，"
                     f"将退回整库扫描"
@@ -1550,12 +1578,86 @@ class Jellyfin:
             return [movie.item_id for movie in movies if movie.item_id]
         return []
 
+    def __get_jellyfin_fallback_item_ids(
+            self,
+            item: _SchemaRefreshMediaItem,
+            series_id: str,
+            series_unique_cache: Optional[dict[tuple[str, str], bool]] = None,
+    ) -> List[str]:
+        """
+        路径未同步时按季集号兜底定位季或集条目。
+
+        仅在剧集身份与季集命中均唯一时生效；命中多条或剧集不唯一时返回空列表，
+        由调用方退回整库扫描。
+
+        :param item: 待刷新的媒体信息与季集号
+        :param series_id: 已定位的剧集条目标识
+        :param series_unique_cache: 批次内剧集身份唯一性缓存
+        :return: 唯一匹配的条目标识列表；否则返回空列表
+        """
+        title = item.title or ""
+        if not title or item.season is None:
+            return []
+        year = str(item.year)
+        cache = series_unique_cache if series_unique_cache is not None else {}
+        cache_key = (title, year)
+        unique = cache.get(cache_key)
+        if unique is None:
+            unique = self.__is_jellyfin_series_unique(title, year)
+            cache[cache_key] = unique
+        if not unique:
+            logger.warning(f"剧集 {title} ({year}) Jellyfin 条目不唯一或无法确认，跳过季集号兜底")
+            return []
+        matched, ambiguous = self.__get_jellyfin_items_by_season_episode(
+            series_id, item.season, item.episode
+        )
+        if ambiguous:
+            logger.warning(f"剧集 {title} 季集号兜底命中重复条目，退回整库扫描")
+            return []
+        if not matched:
+            return []
+        logger.info(f"剧集 {title} 路径未同步，按季集号兜底刷新 {len(matched)} 个条目")
+        return matched
+
+    def __is_jellyfin_series_unique(self, name: Optional[str], year: Optional[str]) -> bool:
+        """
+        检查 Jellyfin 中标题与年份完全匹配的剧集条目是否唯一。
+
+        :param name: 剧名
+        :param year: 首播年份
+        :return: 唯一命中时返回 True；无命中、多命中或查询失败时返回 False
+        """
+        if not self._host or not self._apikey or not self.user or not name:
+            return False
+        url = f"{self._host}Users/{self.user}/Items"
+        params = {
+            "IncludeItemTypes": "Series",
+            "Recursive": "true",
+            "searchTerm": name,
+            "Limit": 10,
+            "api_key": self._apikey,
+        }
+        matched = 0
+        try:
+            for res_item in read_emby_query_items(self._request(), url, params):
+                if res_item.get("Name") == name and (
+                    not year or str(res_item.get("ProductionYear")) == str(year)
+                ):
+                    matched += 1
+                    if matched > 1:
+                        return False
+        except Exception as e:
+            logger.error(f"查询Jellyfin剧集条目出错：{str(e)}")
+            return False
+        return matched == 1
+
     def __get_jellyfin_items_by_path(self, parent_id: str, target_path: Path) -> List[str]:
         """
         在指定剧集下按路径定位季或集条目，避免整剧刷新。
 
-        文件路径只精确匹配 Jellyfin 的 Episode.Path（文件全路径）；目录路径才进行范围匹配，
-        覆盖该目录及其下的 Season/Episode。路径比较前统一归一化分隔符、尾斜杠与 Windows 大小写。
+        文件路径精确匹配 Jellyfin 的 Episode.Path 或任一 MediaSources[].Path（多版本文件）；
+        目录路径才进行范围匹配，覆盖该目录及其下的 Season/Episode。路径比较前统一归一化分隔符、
+        尾斜杠与 Windows 大小写。
 
         :param parent_id: 剧集条目标识
         :param target_path: 待刷新的文件或目录路径
@@ -1570,27 +1672,84 @@ class Jellyfin:
             "ParentId": parent_id,
             "Recursive": "true",
             "IncludeItemTypes": "Season,Episode",
-            "Fields": "Path",
+            "Fields": "Path,MediaSources",
             "api_key": self._apikey,
         }
         matched: List[str] = []
         try:
             for item in read_emby_query_items(self._request(), url, params):
                 item_id = _optional_text(item.get("Id"))
-                item_path = _optional_text(item.get("Path"))
-                if not item_id or not item_path:
+                candidates = _jellyfin_item_paths(item)
+                if not item_id or not candidates:
                     continue
-                candidate = _normalize_jellyfin_path(item_path)
                 if is_file:
                     # 单集文件只匹配目标 Episode，不扩大到同目录其它集。
-                    if candidate == target:
+                    if target in candidates:
                         matched.append(item_id)
-                elif candidate == target or candidate.startswith(target + "/"):
+                elif any(
+                        candidate == target or candidate.startswith(target + "/")
+                        for candidate in candidates
+                ):
                     matched.append(item_id)
         except Exception as e:
             logger.error(f"按路径定位Jellyfin条目出错：{str(e)}")
             return []
         return matched
+
+    def __get_jellyfin_items_by_season_episode(
+            self,
+            parent_id: str,
+            season: int,
+            episode: Optional[int] = None,
+    ) -> tuple[List[str], bool]:
+        """
+        在指定剧集下按季号/集号定位季或集条目，供目标路径尚未同步到 Jellyfin 时兜底。
+
+        :param parent_id: 剧集条目标识
+        :param season: 季编号
+        :param episode: 集编号；为空时匹配该季及其下全部分集
+        :return: (匹配标识列表, 是否命中重复条目)；无法匹配或查询失败时返回 ([], False)
+        """
+        if not self._host or not self._apikey or not self.user:
+            return [], False
+        url = f"{self._host}Users/{self.user}/Items"
+        params = {
+            "ParentId": parent_id,
+            "Recursive": "true",
+            "IncludeItemTypes": "Season,Episode",
+            "api_key": self._apikey,
+        }
+        matched: List[str] = []
+        season_matched = False
+        seen_episode_numbers: set[object] = set()
+        try:
+            for item in read_emby_query_items(self._request(), url, params):
+                item_id = _optional_text(item.get("Id"))
+                if not item_id:
+                    continue
+                item_type = item.get("Type")
+                if item_type == "Season" and episode is None and item.get("IndexNumber") == season:
+                    if season_matched:
+                        return [], True
+                    season_matched = True
+                    matched.append(item_id)
+                elif (
+                        item_type == "Episode"
+                        and item.get("ParentIndexNumber") == season
+                        and (episode is None or item.get("IndexNumber") == episode)
+                ):
+                    if episode is not None and matched:
+                        return [], True
+                    if episode is None:
+                        number = item.get("IndexNumber")
+                        if number in seen_episode_numbers:
+                            return [], True
+                        seen_episode_numbers.add(number)
+                    matched.append(item_id)
+        except Exception as e:
+            logger.error(f"按季集号定位Jellyfin条目出错：{str(e)}")
+            return [], False
+        return matched, False
 
     def get_webhook_message(self, body: Any) -> Optional[_SchemaWebhookEventInfo]:
         """

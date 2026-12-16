@@ -53,7 +53,9 @@ def test_nfo_refresh_batch_deduplicates_and_submits_once(
         with scraping_chain._nfo_refresh_batch():
             scraping_chain._record_nfo_refresh(movie, movie_info, ScrapingTarget.MOVIE)
             scraping_chain._record_nfo_refresh(movie, movie_info, ScrapingTarget.MOVIE)
-            scraping_chain._record_nfo_refresh(episode, show_info, ScrapingTarget.EPISODE)
+            scraping_chain._record_nfo_refresh(
+                episode, show_info, ScrapingTarget.EPISODE, season=1, episode=1
+            )
 
     submit.assert_called_once()
     items = submit.call_args.args[0]
@@ -68,6 +70,8 @@ def test_nfo_refresh_batch_deduplicates_and_submits_once(
             title="Show",
             year="2026",
             type=MediaType.TV,
+            season=1,
+            episode=1,
             target_path=Path("/tv/Show/Season 1/S01E01.mkv"),
         ),
     ]
