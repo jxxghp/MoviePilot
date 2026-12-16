@@ -43,17 +43,17 @@ class CalendarEpisode(BaseModel):
 
 class CalendarDate(BaseModel):
     """
-    单个订阅在同一播出日期的事件摘要。
+    单个订阅在同一发行或播出日期的事件摘要。
     """
 
-    date: str = Field(description="播出或上映日期，格式为 YYYY-MM-DD")
+    date: str = Field(description="电影数字发行日（缺失时取上映日）或剧集播出日，格式为 YYYY-MM-DD")
     episodes: list[CalendarEpisode] = Field(default_factory=list, description="当天播出的分集，电影为空")
     runtime: Optional[int] = Field(default=None, description="单集或电影时长，单位分钟")
 
 
 class SubscribeCalendarEvent(CalendarDate):
     """
-    关联订阅与其播出日期的可展示日历项。
+    关联订阅与其发行或播出日期的可展示日历项。
     """
 
     subscribe: CalendarSubscription = Field(description="当前用户可见的订阅摘要及入库进度")
