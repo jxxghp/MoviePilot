@@ -33,8 +33,6 @@ from typing import (
     overload,
 )
 
-from jinja2 import Template
-
 from app.application.configuration import get_chain_runtime_config_snapshot, get_configured_system_config
 from app.application.messaging.template.context import (
     NotificationContextBuilder,
@@ -49,6 +47,7 @@ from app.domain.meta.metamusic import MetaMusic
 from app.foundation import size as size_tools
 from app.foundation.crypto import HashUtils
 from app.foundation.singleton import Singleton, SingletonClass
+from app.foundation.template import render_sandboxed_template
 from app.foundation.text import convert as zhconv_convert
 from app.runtime.cache import TTLCache, cache_mutation
 from app.runtime.log import logger
@@ -1170,12 +1169,16 @@ class TemplateHelper(metaclass=SingletonClass):
     @staticmethod
     def render_with_context(template_content: str, context: Dict[str, Any]) -> str:
         """
-        使用指定上下文渲染 Jinja2 模板字符串
-        template_content: Jinja2 模板字符串
-        context: 渲染用的上下文数据
+        使用指定上下文在沙箱中渲染 Jinja2 模板字符串。
+
+        允许访问上下文变量的公开属性与安全调用，拒绝内部或私有属性访问。
+
+        :param template_content: Jinja2 模板字符串
+        :param context: 渲染用的上下文数据
+        :return: 渲染后的文本结果
+        :raises SecurityError: 模板访问了不安全属性或触发了不安全调用
         """
-        template = Template(template_content)
-        return template.render(context)
+        return render_sandboxed_template(template_content, context)
 
     @staticmethod
     def parse_template_content(template_content: Union[str, Dict[str, Any]],

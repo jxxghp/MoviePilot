@@ -9,6 +9,11 @@ TemplateContextBuilder 的并发安全单元测试。
 线程下连续调用 ``build()``，校验每个线程拿到的字典只反映自己的入参。
 """
 import threading
+from types import SimpleNamespace
+
+import pytest
+from jinja2 import Template
+from jinja2.exceptions import SecurityError
 
 from app.application.messaging.message import TemplateContextBuilder, TemplateHelper
 from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
@@ -850,3 +855,67 @@ def test_chain_notification_resolves_season_actors_on_demand(monkeypatch) -> Non
         MetaInfo("Go.Fighting.S05"),
     )
     assert sub_done.text == "完成演员：岳云鹏、 雷佳音、 迪丽热巴、 罗志祥、 张艺兴"
+
+
+@pytest.mark.parametrize(
+    "unsafe_template",
+    [
+        "{{ ''.__class__ }}",
+        "{{ ''.__class__.__mro__[1].__subclasses__() }}",
+        "{{ lipsum.__globals__ }}",
+        "{{ __meta__.__class__ }}",
+    ],
+)
+def test_template_helper_render_with_context_rejects_unsafe_access(unsafe_template: str) -> None:
+    """
+    验证公开方法 TemplateHelper.render_with_context 在沙箱中拒绝内部对象访问，
+    且通过 TemplateHelper.render 调用时仍按既有契约包装为 ValueError。
+
+    :param unsafe_template: 包含不安全属性访问的 Jinja2 模板文本
+    """
+    triggered = []
+
+    def probe() -> str:
+        """
+        记录是否发生意外执行的探针函数。
+
+        :return: 探针返回值
+        """
+        triggered.append(True)
+        return "executed"
+
+    context = {
+        "title": "示例",
+        "__meta__": SimpleNamespace(title="示例"),
+        "probe": probe,
+    }
+    with pytest.raises(SecurityError):
+        TemplateHelper.render_with_context(unsafe_template, context)
+
+    with pytest.raises(ValueError, match="模板处理失败") as exc_info:
+        TemplateHelper().render(
+            template_content=unsafe_template,
+            template_type="string",
+            title="示例",
+        )
+    assert isinstance(exc_info.value.__cause__, SecurityError)
+    assert not triggered
+
+
+def test_template_helper_render_with_context_preserves_normal_templates() -> None:
+    """
+    验证 TemplateHelper.render_with_context 保持正常过滤器、循环、条件及原始对象公开属性兼容。
+    """
+    meta = MetaInfo("Dune.Part.Two.2024.2160p.WEB-DL.mkv")
+    media = MediaInfo(title="沙丘 2", year="2024", type=MediaType.MOVIE)
+    context = TemplateHelper().builder.build(meta=meta, mediainfo=media, file_extension=".mkv")
+    template_content = (
+        "{{ title|replace(' ', '.') }}.{{ year }}"
+        "{% if __meta__.resource_pix %}-{{ __meta__.resource_pix }}{% endif %}"
+        "{% for tag in ['HDR', 'DV'] %}[{{ tag }}]{% endfor %}"
+        "-{{ __mediainfo__.title }}"
+    )
+
+    assert TemplateHelper.render_with_context(template_content, context) == Template(
+        template_content
+    ).render(context)

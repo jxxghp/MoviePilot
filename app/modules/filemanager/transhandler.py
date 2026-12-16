@@ -9,8 +9,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, List, Optional, Tuple, Union, cast
 
-from jinja2 import Template
-
 from app.adapters.system.fsproxy import fsproxy
 from app.adapters.system.host import SystemUtils
 from app.application.audio import AudioMetadataHelper
@@ -41,6 +39,7 @@ from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.meta.variant import normalize_content_variant_key
 from app.domain.metainfo import MetaInfoPath
+from app.foundation.template import render_sandboxed_template
 from app.modules.filemanager.storages import StorageBase
 from app.runtime.events import eventmanager
 from app.runtime.log import logger
@@ -3554,8 +3553,7 @@ class TransHandler:
         if build_event and isinstance(build_event.event_data, TransferRenameBuildEventData):
             rename_dict = build_event.event_data.rename_dict
 
-        template = Template(template_string)
-        render_str = template.render(rename_dict)
+        render_str = render_sandboxed_template(template_string, rename_dict)
 
         logger.debug(f"Initial render string: {render_str}")
         event_data = TransferRenameEventData(
