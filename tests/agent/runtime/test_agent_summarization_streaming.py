@@ -6,7 +6,7 @@ import asyncio
 import json
 import uuid
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from langchain.agents import create_agent
@@ -1015,6 +1015,30 @@ def test_conversation_reference_reaches_main_model_without_entering_checkpoint(c
     assert reference[0] not in repr(persisted)
     assert reference[0] not in repr(model.seen_messages[1])
     assert summarizer.calls == int(context_window == 2048)
+
+
+def test_over_budget_conversation_reference_keeps_the_current_model_request():
+    """
+    群聊前文超出模型上下文窗口时，当前 @ 消息仍按原请求完成推理。
+    """
+    summarizer = _CountingSummaryLLM("summary")
+    middleware = FinalRequestCompactionMiddleware(
+        summarizer=ContextPreservingSummarizationMiddleware(
+            model=summarizer, trigger=("fraction", 0.85), keep=("messages", 20),
+        ),
+    )
+    request = _final_request(messages=[HumanMessage(content="刚才聊的是哪部剧？")])
+    request.model.profile["max_input_tokens"] = 256
+    reference = ("之前的群聊消息 " * 30,) * 10
+    response = ModelResponse(result=[AIMessage(content="回复当前消息")])
+    handle = Mock(return_value=response)
+
+    with conversation_reference_scope(reference):
+        result = middleware.wrap_model_call(request, handle)
+
+    handle.assert_called_once_with(request)
+    assert result is response
+    assert summarizer.calls == 0
 
 
 def test_real_agent_does_not_compact_request_below_threshold():
