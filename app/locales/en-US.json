@@ -785,7 +785,8 @@
     "整理存储身份快照版本无效": "Invalid storage identity snapshot version",
     "整理存储身份快照必须包含字符串映射": "The storage identity snapshot must contain string mappings",
     "整理存储身份快照的身份与类型不完整": "The storage identity snapshot has incomplete identity and type mappings",
-    "整理存储身份快照的首项或提供方关系无效": "The storage identity snapshot has an invalid primary instance or provider mapping"
+    "整理存储身份快照的首项或提供方关系无效": "The storage identity snapshot has an invalid primary instance or provider mapping",
+    "获取 Release 列表失败，请稍后重试": "Failed to get the Release list. Try again later"
   },
   "message_patterns": [
     {

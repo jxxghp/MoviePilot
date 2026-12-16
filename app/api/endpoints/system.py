@@ -1000,7 +1000,7 @@ async def latest_version(
     releases = await runtime.system.releases()
     if releases:
         return _SchemaResponse(success=True, data=releases)
-    return _SchemaResponse(success=False)
+    return _SchemaResponse(success=False, message="获取 Release 列表失败，请稍后重试")
 
 
 @router.get(
