@@ -395,15 +395,17 @@ class ChannelAuthorizationService:
 
     def prepare_task_result(
         self, message: Message, member_id: str, user_id: int | None, user_identity: str | None,
+        *, origin_chat_id: str | None = None,
     ) -> Message:
         """
-        每次发送任务结果前核对原执行者和定时权限，并限定原连接私聊。
+        核对原执行者及定时权限后，按连接配置决定任务结果的投递位置。
 
         :param message: 已生成的结果或工具消息
         :param member_id: 任务冻结的渠道授权
         :param user_id: 任务冻结的账号主键
         :param user_identity: 任务冻结的不可变账号身份
-        :return: 已绑定投递连接的私聊消息
+        :param origin_chat_id: 宿主从任务记录读取的会话地址，独立于消息载荷
+        :return: 已绑定原连接及目标的任务结果，默认私聊
         :raises PermissionError: 执行账号失效、权限撤销或连接不可用
         """
         user = self.principal(member_id, capability="schedule")
@@ -421,24 +423,30 @@ class ChannelAuthorizationService:
             if grant is not None:
                 self._validate_rule_task_grant(config, member, grant)
             sender = member.sender_id
+        group_chat_id = None
+        if origin_chat_id and not message.private_delivery:
+            platform = channel_platform.platform_catalog().get(config.type or "")
+            resolve_group = getattr(platform, "task_result_group", None)
+            if callable(resolve_group):
+                group_chat_id = resolve_group(config.config or {}, origin_chat_id)
         outgoing = message.model_copy(update={
             "channel": NotificationChannel(member.channel), "source": config.name,
             "userid": sender, "username": user.name, "targets": None,
-            "original_message_id": None, "original_chat_id": None, "thread_id": None,
-            "private_delivery": True, "delivery_kind": "task_result",
+            "original_message_id": None, "original_chat_id": group_chat_id, "thread_id": None,
+            "force_reply": False, "private_delivery": group_chat_id is None, "delivery_kind": "task_result",
         })
         outgoing.bind_delivery_connection(config.id, config.identity_namespace or config.id)
-        outgoing.bind_task_recipient(member_id, user.id, user_identity)
+        outgoing.bind_task_recipient(member_id, user.id, user_identity, group_chat_id=group_chat_id)
         return outgoing
 
     def revalidate_task_result(self, message: Message) -> Message:
         """
-        出队派发前从当前授权重建私聊地址，拒绝已经失效的账号或连接绑定。
+        出队派发前复核当前授权和群投递配置，拒绝已失效的账号或连接绑定。
         """
         recipient = message.task_recipient
         if recipient is None or message.delivery_connection is None:
             raise PermissionError("任务结果缺少有效的执行主体或连接")
-        refreshed = self.prepare_task_result(message, *recipient)
+        refreshed = self.prepare_task_result(message, *recipient, origin_chat_id=message.task_group_chat_id)
         if refreshed.delivery_connection != message.delivery_connection or refreshed.userid != message.userid:
             raise PermissionError("任务结果的连接或接收人已改变")
         return refreshed
