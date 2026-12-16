@@ -414,6 +414,39 @@ class QQBotModule(_MessageChannelModuleBase[QQBot]):
             return resp.content
         return None
 
+    @staticmethod
+    def _resolve_broadcast_target(
+        targets: dict[str, Any],
+        config: Optional[dict[str, Any]] = None,
+        *,
+        private_delivery: bool = False,
+    ) -> Optional[str]:
+        """
+        按连接配置的目标优先级从通知目标字典解析 QQ 广播收件地址。
+
+        默认保持私聊优先（``private``），无个人目标时回退群聊；当连接显式配置
+        ``QQ_BROADCAST_TARGET_PRIORITY="group"`` 且非强制私聊时，优先群聊、
+        无群目标再回退私聊。
+
+        :param targets: 当前路由解析出的 QQ 通知目标字典
+        :param config: QQ 连接配置字典
+        :param private_delivery: True 表示强制私聊投递，始终优先个人目标
+        :return: 规范化收件地址（群目标带 ``group:`` 前缀），均缺失时返回 None
+        """
+        personal = targets.get("qq_userid") or targets.get("qq_openid")
+        group_id = targets.get("qq_group_openid") or targets.get("qq_group")
+        personal_target = str(personal) if personal else None
+        group_target = f"group:{group_id}" if group_id else None
+        raw_priority = (config or {}).get("QQ_BROADCAST_TARGET_PRIORITY")
+        prefer_group = (
+            not private_delivery
+            and isinstance(raw_priority, str)
+            and raw_priority.strip().lower() == "group"
+        )
+        if prefer_group:
+            return group_target or personal_target
+        return personal_target or group_target
+
     def post_message(self, message: Message, **kwargs: Any) -> Optional[bool]:
         """
         按通知路由发送 QQ 消息，并保留原正文作为权限不足时的回退。
@@ -425,11 +458,11 @@ class QQBotModule(_MessageChannelModuleBase[QQBot]):
             chat_id = (message.task_group_chat_id or message.original_chat_id) if not message.private_delivery else None
             userid = chat_id or message.userid
             if not userid and targets:
-                userid = targets.get("qq_userid") or targets.get("qq_openid")
-                if not userid:
-                    userid = targets.get("qq_group_openid") or targets.get("qq_group")
-                    if userid:
-                        userid = f"group:{userid}"
+                userid = self._resolve_broadcast_target(
+                    targets,
+                    conf.config,
+                    private_delivery=bool(message.private_delivery),
+                )
             address = str(userid).strip() if userid is not None else None
             if not address and not self._has_admin_default(conf):
                 self.record_delivery(message, conf, None, status="skipped", code="no_target")
@@ -490,11 +523,11 @@ class QQBotModule(_MessageChannelModuleBase[QQBot]):
             targets = self.get_notification_targets(message)
             userid = message.original_chat_id if not message.private_delivery and message.original_chat_id else message.userid
             if not userid and targets:
-                userid = targets.get("qq_userid") or targets.get("qq_openid")
-                if not userid:
-                    g = targets.get("qq_group_openid") or targets.get("qq_group")
-                    if g:
-                        userid = f"group:{g}"
+                userid = self._resolve_broadcast_target(
+                    targets,
+                    conf.config,
+                    private_delivery=bool(message.private_delivery),
+                )
             client = self.get_message_client(conf.name, message)
             if client:
                 self.record_delivery(message, conf, client.send_medias_msg(
@@ -518,11 +551,11 @@ class QQBotModule(_MessageChannelModuleBase[QQBot]):
             targets = self.get_notification_targets(message)
             userid = message.original_chat_id if not message.private_delivery and message.original_chat_id else message.userid
             if not userid and targets:
-                userid = targets.get("qq_userid") or targets.get("qq_openid")
-                if not userid:
-                    g = targets.get("qq_group_openid") or targets.get("qq_group")
-                    if g:
-                        userid = f"group:{g}"
+                userid = self._resolve_broadcast_target(
+                    targets,
+                    conf.config,
+                    private_delivery=bool(message.private_delivery),
+                )
             client = self.get_message_client(conf.name, message)
             if client:
                 self.record_delivery(message, conf, client.send_torrents_msg(

@@ -290,12 +290,29 @@ class ChannelPlatformBase:
             raise PermissionError("强制私聊不能使用群地址或无效个人地址")
         return value
 
-    def bound_address(self, message: Message) -> NotificationRule | None:
+    def bound_target_order(
+        self,
+        config: Mapping[str, object] | None = None,
+    ) -> tuple[tuple[str, NotificationTargetKind, bool], ...]:
+        """
+        返回当前连接配置下的绑定目标优先级顺序。
+
+        :param config: 当前连接的私有配置，默认忽略并沿用静态 ``bound_targets``
+        :return: ``(目标键, 目标类型, 是否可安全合并窗口)`` 元组序列
+        """
+        del config
+        return self.bound_targets
+
+    def bound_address(
+        self,
+        message: Message,
+        config: Mapping[str, object] | None = None,
+    ) -> NotificationRule | None:
         """
         仅以模块能证明的同类地址合并窗口，不合并不同身份空间。
         """
         targets = message.targets or {}
-        for field, kind, comparable in self.bound_targets:
+        for field, kind, comparable in self.bound_target_order(config):
             value = targets.get(field)
             if type(value) not in (str, int) or not str(value).strip():
                 continue

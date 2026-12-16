@@ -318,6 +318,7 @@ async def test_platform_form_updates_values_without_exposing_or_overwriting_cred
     assert form.configured_fields == ("QQ_APP_SECRET",)
     assert "QQ_GROUP_OPENID" not in form.editable_fields
     assert "QQ_TASK_RESULT_TO_GROUP" in form.editable_fields
+    assert "QQ_BROADCAST_TARGET_PRIORITY" in form.editable_fields
     route = service.read().notifications[0]
     assert route.rules and route.rules[1].target == "old"
     await service.edit_notification("qq", NotificationRouteEdit(
@@ -327,19 +328,36 @@ async def test_platform_form_updates_values_without_exposing_or_overwriting_cred
     assert "QQ_GROUP_CONTEXT" in form.editable_fields
     saved = await service.edit_connection("qq", ChannelConnectionEdit(
         name="QQ", enabled=True, expected_revision=form.revision,
-        provider_config={"QQ_APP_SECRET": "", "QQ_GROUP_CONTEXT": True, "QQ_TASK_RESULT_TO_GROUP": True},
+        provider_config={
+            "QQ_APP_SECRET": "",
+            "QQ_GROUP_CONTEXT": True,
+            "QQ_TASK_RESULT_TO_GROUP": True,
+            "QQ_BROADCAST_TARGET_PRIORITY": " GROUP ",
+        },
     ))
     snapshot = config.get(SystemConfigKey.ChannelSettings)
     assert snapshot["connections"]["qq"]["provider_config"] == {
         "QQ_APP_ID": "app", "QQ_APP_SECRET": "existing-secret",
         "QQ_GROUP_CONTEXT": True, "QQ_TASK_RESULT_TO_GROUP": True,
+        "QQ_BROADCAST_TARGET_PRIORITY": "group",
     }
     assert service.read_connection_form("qq").values == {
         "QQ_APP_ID": "app", "QQ_GROUP_CONTEXT": True, "QQ_TASK_RESULT_TO_GROUP": True,
+        "QQ_BROADCAST_TARGET_PRIORITY": "group",
     }
+    reset = await service.edit_connection("qq", ChannelConnectionEdit(
+        name="QQ", enabled=True, expected_revision=saved.revision,
+        provider_config={"QQ_BROADCAST_TARGET_PRIORITY": ""},
+    ))
+    assert service.read_connection_form("qq").values["QQ_BROADCAST_TARGET_PRIORITY"] == "private"
+    with pytest.raises(ValueError, match="private 或 group"):
+        await service.edit_connection("qq", ChannelConnectionEdit(
+            name="QQ", enabled=True, expected_revision=reset.revision,
+            provider_config={"QQ_BROADCAST_TARGET_PRIORITY": "invalid"},
+        ))
     with pytest.raises(ValueError, match="平台身份"):
         await service.edit_connection("qq", ChannelConnectionEdit(
-            name="QQ", enabled=True, expected_revision=saved.revision, provider_config={"QQ_APP_ID": "another"},
+            name="QQ", enabled=True, expected_revision=reset.revision, provider_config={"QQ_APP_ID": "another"},
         ))
     assert service.read().notifications[0].rules[0].target == "new"
     assert service.read().rule_kinds["qq"] == ("group", "user")

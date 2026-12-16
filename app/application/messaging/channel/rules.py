@@ -2,7 +2,7 @@
 内置渠道投递目的地、旧配置迁移及主动事件匹配。
 """
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 
 import app.application.messaging.channel as channel_platform
 from app.application.messaging.delivery import (
@@ -143,7 +143,7 @@ def routed_notification_messages(
             key = (None, None, None)
             routed = message
             if rule.kind == "bound":
-                bound = _bound_address(message, config.type or "")
+                bound = _bound_address(message, config.type or "", config.config)
                 if bound is not None:
                     addressed = _addressed_message(message, config, bound)
                     key = (str(addressed.userid or ""), addressed.original_chat_id, addressed.thread_id)
@@ -159,12 +159,16 @@ def routed_notification_messages(
             yield routed
 
 
-def _bound_address(message: Message, provider: str) -> NotificationRule | None:
+def _bound_address(
+    message: Message,
+    provider: str,
+    config: Mapping[str, object] | None = None,
+) -> NotificationRule | None:
     """
     按适配器的绑定目标优先级合并相同收件人的窗口，群组与私聊保持隔离。
     """
     platform = channel_platform.platform_catalog().get(provider)
-    return platform.bound_address(message) if platform else None
+    return platform.bound_address(message, config) if platform else None
 
 
 def _account_messages(
