@@ -1595,27 +1595,28 @@ class Jellyfin:
         :param series_unique_cache: 批次内剧集身份唯一性缓存
         :return: 唯一匹配的条目标识列表；否则返回空列表
         """
-        if item.season is None:
+        title = item.title or ""
+        if not title or item.season is None:
             return []
         year = str(item.year)
         cache = series_unique_cache if series_unique_cache is not None else {}
-        cache_key = (item.title, year)
+        cache_key = (title, year)
         unique = cache.get(cache_key)
         if unique is None:
-            unique = self.__is_jellyfin_series_unique(item.title, year)
+            unique = self.__is_jellyfin_series_unique(title, year)
             cache[cache_key] = unique
         if not unique:
-            logger.warning(f"剧集 {item.title} ({year}) Jellyfin 条目不唯一或无法确认，跳过季集号兜底")
+            logger.warning(f"剧集 {title} ({year}) Jellyfin 条目不唯一或无法确认，跳过季集号兜底")
             return []
         matched, ambiguous = self.__get_jellyfin_items_by_season_episode(
             series_id, item.season, item.episode
         )
         if ambiguous:
-            logger.warning(f"剧集 {item.title} 季集号兜底命中重复条目，退回整库扫描")
+            logger.warning(f"剧集 {title} 季集号兜底命中重复条目，退回整库扫描")
             return []
         if not matched:
             return []
-        logger.info(f"剧集 {item.title} 路径未同步，按季集号兜底刷新 {len(matched)} 个条目")
+        logger.info(f"剧集 {title} 路径未同步，按季集号兜底刷新 {len(matched)} 个条目")
         return matched
 
     def __is_jellyfin_series_unique(self, name: Optional[str], year: Optional[str]) -> bool:
@@ -1720,7 +1721,7 @@ class Jellyfin:
         }
         matched: List[str] = []
         season_matched = False
-        seen_episode_numbers: set = set()
+        seen_episode_numbers: set[object] = set()
         try:
             for item in read_emby_query_items(self._request(), url, params):
                 item_id = _optional_text(item.get("Id"))
