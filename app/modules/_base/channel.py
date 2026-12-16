@@ -290,29 +290,20 @@ class ChannelPlatformBase:
             raise PermissionError("强制私聊不能使用群地址或无效个人地址")
         return value
 
-    def bound_target_order(
-        self,
-        config: Mapping[str, object] | None = None,
-    ) -> tuple[tuple[str, NotificationTargetKind, bool], ...]:
-        """
-        返回当前连接配置下的绑定目标优先级顺序。
-
-        :param config: 当前连接的私有配置，默认忽略并沿用静态 ``bound_targets``
-        :return: ``(目标键, 目标类型, 是否可安全合并窗口)`` 元组序列
-        """
-        del config
-        return self.bound_targets
-
-    def bound_address(
+    def _resolve_bound_address(
         self,
         message: Message,
-        config: Mapping[str, object] | None = None,
+        target_order: tuple[tuple[str, NotificationTargetKind, bool], ...],
     ) -> NotificationRule | None:
         """
-        仅以模块能证明的同类地址合并窗口，不合并不同身份空间。
+        按指定目标顺序解析可用于合并窗口的规范绑定地址。
+
+        :param message: 宿主已限制受众的消息
+        :param target_order: ``(目标键, 目标类型, 是否可安全合并窗口)`` 优先级序列
+        :return: 可用于合并相同目标的规范地址
         """
         targets = message.targets or {}
-        for field, kind, comparable in self.bound_target_order(config):
+        for field, kind, comparable in target_order:
             value = targets.get(field)
             if type(value) not in (str, int) or not str(value).strip():
                 continue
@@ -322,6 +313,12 @@ class ChannelPlatformBase:
                 else None
             )
         return None
+
+    def bound_address(self, message: Message) -> NotificationRule | None:
+        """
+        仅以模块能证明的同类地址合并窗口，不合并不同身份空间。
+        """
+        return self._resolve_bound_address(message, self.bound_targets)
 
     def address_message(self, message: Message, rule: NotificationRule) -> Message:
         """

@@ -185,16 +185,11 @@ class ChannelPlatform(Protocol):
         """
         ...
 
-    def bound_address(
-        self,
-        message: Message,
-        config: Mapping[str, object] | None = None,
-    ) -> NotificationRule | None:
+    def bound_address(self, message: Message) -> NotificationRule | None:
         """
         按平台优先级解析已绑定地址，仅产生路由事实。
 
         :param message: 宿主已限制受众的消息
-        :param config: 当前连接的私有配置，可选用于决定绑定目标解析顺序
         :return: 可用于合并相同目标的规范地址
         """
         ...

@@ -11,9 +11,10 @@ from app.modules._base.channel import ChannelPlatformBase
 from app.schemas.channel import (
     ChannelConnection,
     ChannelPlatformCapabilities,
+    NotificationRule,
     NotificationTargetKind,
 )
-from app.schemas.message import MessageAttachmentRead
+from app.schemas.message import Message, MessageAttachmentRead
 
 _BROADCAST_TARGET_PRIORITIES = frozenset({"private", "group"})
 
@@ -112,20 +113,25 @@ class QQPlatform(ChannelPlatformBase):
                 raise ValueError("QQ 广播通知目标优先级仅支持 private 或 group")
         return super().patch_config(connection, normalized_patch)
 
-    def bound_target_order(
+    def bound_address_for_config(
         self,
+        message: Message,
         config: Mapping[str, object] | None = None,
-    ) -> tuple[tuple[str, NotificationTargetKind, bool], ...]:
+    ) -> NotificationRule | None:
         """
-        根据 ``QQ_BROADCAST_TARGET_PRIORITY`` 返回 QQ 绑定目标的解析顺序。
+        根据 ``QQ_BROADCAST_TARGET_PRIORITY`` 解析 QQ 绑定目标规范地址，仅用于路由窗口合并。
 
-        :param config: 当前连接的私有配置
-        :return: 配置为 ``group`` 时返回群优先顺序，否则保持私聊优先
+        :param message: 宿主已限制受众的消息
+        :param config: 当前 QQ 连接的私有配置
+        :return: 配置为 ``group`` 时优先群目标、否则私聊优先的规范绑定地址
         """
         raw_priority = (config or {}).get("QQ_BROADCAST_TARGET_PRIORITY")
-        if isinstance(raw_priority, str) and raw_priority.strip().lower() == "group":
-            return self._group_first_bound_targets
-        return self.bound_targets
+        target_order = (
+            self._group_first_bound_targets
+            if isinstance(raw_priority, str) and raw_priority.strip().lower() == "group"
+            else self.bound_targets
+        )
+        return self._resolve_bound_address(message, target_order)
 
     def attachment_reference(self, kind: str, reference: str) -> MessageAttachmentRead | None:
         """

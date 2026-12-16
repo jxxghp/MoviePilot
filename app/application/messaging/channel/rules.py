@@ -168,7 +168,13 @@ def _bound_address(
     按适配器的绑定目标优先级合并相同收件人的窗口，群组与私聊保持隔离。
     """
     platform = channel_platform.platform_catalog().get(provider)
-    return platform.bound_address(message, config) if platform else None
+    if platform is None:
+        return None
+    resolve_for_config = getattr(platform, "bound_address_for_config", None)
+    if callable(resolve_for_config):
+        resolved = resolve_for_config(message, config)
+        return resolved if isinstance(resolved, NotificationRule) else None
+    return platform.bound_address(message)
 
 
 def _account_messages(
