@@ -480,7 +480,7 @@ def test_host_telegram_html_preserves_literal_content():
     assert "&lt;!channel&gt;" in converted
     assert '<a href="https://bad.example"' not in converted
     assert "@\u200ball" in converted
-    assert "<h6>站点自动签到</h6>" in converted
+    assert "<h3>站点自动签到</h3>" in converted
 
 def _card_content() -> NotificationContent:
     """
@@ -501,12 +501,12 @@ def _card_content() -> NotificationContent:
 
 def test_structured_fields_render_as_paired_table_for_telegram():
     """
-    Telegram 卡片总标题使用 h6，字段两两并排，落单和整行字段跨列，链接在表格末行，折叠段落可展开，页脚使用 footer。
+    Telegram 卡片总标题使用 h3，字段两两并排，落单和整行字段跨列，链接在表格末行，折叠段落可展开，页脚使用 footer。
     """
     from app.schemas.notification import NotificationTextFormat
 
     html = _card_content().render(NotificationTextFormat.RICH_HTML)
-    assert html.startswith("<h6>剧集 S01 已暂停</h6>")
+    assert html.startswith("<h3>剧集 S01 已暂停</h3>")
     assert ("<tr><td>类型</td><td><b>电视剧</b></td><td>季号</td><td><b>S01</b></td></tr>"
             "<tr><td>用户</td><td colspan=\"3\">admin</td></tr>") in html
     assert "<td colspan=\"3\">&lt;b&gt;注入&lt;/b&gt; [x](https://bad.example)</td>" in html

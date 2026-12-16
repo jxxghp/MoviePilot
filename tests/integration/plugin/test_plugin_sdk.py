@@ -435,3 +435,32 @@ def test_plugin_notification_rejects_invalid_template_options(monkeypatch, optio
     with pytest.raises(ValueError):
         _PluginBase.post_message(plugin, title="订阅已暂停", **options)
     plugin.chain.post_message.assert_not_called()
+
+
+def test_sdk_notification_exports_structured_contract() -> None:
+    """
+    app.sdk.notification 公开导出结构化通知和通知类型声明契约，与内部 schema 一致。
+    """
+    from app.schemas.message import (
+        NotificationBlock,
+        NotificationContent,
+        NotificationField,
+        NotificationLink,
+        PluginNotificationSample,
+        PluginNotificationType,
+    )
+    from app.schemas.types import ContentType
+    from app.sdk import notification as sdk_notification
+
+    expected = {
+        "ContentType": ContentType,
+        "NotificationBlock": NotificationBlock,
+        "NotificationContent": NotificationContent,
+        "NotificationField": NotificationField,
+        "NotificationLink": NotificationLink,
+        "PluginNotificationSample": PluginNotificationSample,
+        "PluginNotificationType": PluginNotificationType,
+    }
+    assert set(sdk_notification.__all__) == set(expected)
+    for name, symbol in expected.items():
+        assert getattr(sdk_notification, name) is symbol
