@@ -3,21 +3,31 @@
 """
 
 from abc import ABCMeta, abstractmethod
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 from app.application.messaging.message import MessageHelper
+from app.application.messaging.template.plugin import validate_plugin_template_vars
 from app.chain.base import ChainBase
 from app.db.oper.plugindata import PluginDataOper
 from app.db.oper.plugininstance import PluginInstanceOper
 from app.db.oper.systemconfig import SystemConfigOper
 from app.db.plugin.container import PluginDatabaseHandle
 from app.db.plugin.registry import get_database as get_plugin_database
+from app.domain.context import MediaInfo, MusicInfo
+from app.domain.meta.metabase import MetaBase
 from app.domain.plugin import plugin_notification_icon_reference
 from app.runtime.events import EventManager
 from app.runtime.extensions.plugin.datadir import resolve_plugin_data_directory
-from app.schemas.message import Message
-from app.schemas.types import MessageType, NotificationChannel
+from app.schemas.message import (
+    Message,
+    NotificationContent,
+    PluginNoticeRef,
+    PluginNotificationType,
+    validate_notice_type,
+)
+from app.schemas.types import ContentType, MessageType, NotificationChannel
 from app.sdk.config import settings
 
 __all__ = ["PluginChain", "_PluginBase"]
@@ -48,6 +58,8 @@ class _PluginBase(metaclass=ABCMeta):
     plugin_order: Optional[int] = 9999
     # 是否为插件分身
     is_clone: bool = False
+    # 分身的源插件 ID，由宿主加载分身时设置；源插件本身为空
+    plugin_source_id: Optional[str] = None
 
     def __init__(self) -> None:
         """
@@ -463,26 +475,72 @@ class _PluginBase(metaclass=ABCMeta):
                      text: Optional[str] = None, image: Optional[Union[str, Path]] = None, link: Optional[str] = None,
                      userid: Optional[str] = None, username: Optional[str] = None,
                      *, native_image: bool = False, file_path: Optional[Union[str, Path]] = None, file_name: Optional[str] = None,
+                     rich_content: Optional[NotificationContent] = None,
+                     notice_type: Optional[str] = None,
+                     mediainfo: Optional[Union[MediaInfo, MusicInfo]] = None,
+                     meta: Optional[MetaBase] = None,
+                     template_vars: Optional[Mapping[str, Any]] = None,
                      **kwargs: Any) -> None:
         """
         发送消息，沿用宿主通知开关和收件人路由。
 
+        传入 ``notice_type`` 的通知按用户配置的插件通知模板生成文字，未配置模板时原样发送。
+
         :param native_image: 将 image 作为完整 JPG/PNG 原图发送；支持 HTTP(S)、Base64 或本地路径，无需判断渠道
         :param file_path: 本地附件路径；宿主负责渠道上传，发送后保留源文件
         :param file_name: 可选的附件展示名；为空时使用源文件名
-        :param kwargs: 可传 rich_content 通用结构化通知；宿主按渠道能力排版，不支持附件的渠道明确提示。
-            可传 icon 覆盖来源图标引用，缺省使用插件自身图标
+        :param rich_content: 通用结构化通知；宿主按渠道能力排版，text 作为纯文本回退，省略 text 时由结构化内容生成
+        :param notice_type: 插件在 ``get_notification_types`` 中声明的通知类型，模板用 ``notice.type`` 区分
+        :param mediainfo: 可选媒体信息，补充独立海报并为模板提供媒体变量
+        :param meta: 可选元数据，为模板提供季集等变量
+        :param template_vars: 模板顶层变量，名称不能以下划线开头或使用保留名，取值只能是 JSON 数据；需要同时传入 notice_type
+        :param kwargs: 其余消息字段，可传 icon 覆盖来源图标引用，缺省使用插件自身图标
+        :raises ValueError: 通知类型或模板变量不合法，或传入模板变量时未指定通知类型
         """
+        if template_vars is not None and notice_type is None:
+            raise ValueError("传入 template_vars 时需要同时指定 notice_type")
+        # 结构化内容缺少纯文本回退时由宿主生成，保证不支持富文本的渠道和消息历史有正文。
+        if text is None and rich_content is not None:
+            text = rich_content.plain_text() or None
+        plugin_notice = None
+        if notice_type is not None:
+            instance_id = self.__class__.__name__
+            plugin_notice = PluginNoticeRef(
+                plugin_id=self.plugin_source_id or instance_id, instance_id=instance_id,
+                plugin_name=self.plugin_name or "", type=validate_notice_type(notice_type),
+            )
+        variables = validate_plugin_template_vars(template_vars) if template_vars else None
         if not link:
             link = settings.MP_DOMAIN(f"#/plugins?tab=installed&id={self.__class__.__name__}")
         if not kwargs.get("icon"):
             kwargs["icon"] = plugin_notification_icon_reference(getattr(self, "plugin_icon", None))
-        self.chain.post_message(Message(
-            channel=channel, mtype=mtype, title=title, text=text,
-            image=str(image) if image is not None else None, native_image=native_image,
-            file_path=str(file_path) if file_path is not None else None, file_name=file_name,
-            link=link, userid=userid, username=username, **kwargs
-        ))
+        if plugin_notice is not None:
+            kwargs.update(ctype=ContentType.PluginMessage, plugin_notice=plugin_notice)
+        # 模板上下文只在提供时传给处理链，未使用模板的插件调用保持原有参数。
+        context: dict[str, Any] = {
+            name: value
+            for name, value in (("meta", meta), ("mediainfo", mediainfo), ("_plugin_template_vars", variables))
+            if value is not None
+        }
+        self.chain.post_message(
+            Message(
+                channel=channel, mtype=mtype, title=title, text=text,
+                image=str(image) if image is not None else None, native_image=native_image,
+                file_path=str(file_path) if file_path is not None else None, file_name=file_name,
+                link=link, userid=userid, username=username, rich_content=rich_content, **kwargs
+            ),
+            **context,
+        )
+
+    def get_notification_types(self) -> Optional[List[PluginNotificationType]]:
+        """
+        声明插件会发送的通知类型，供通知模板设置页列出类型说明和预览样本。
+
+        只返回固定声明，不读取外部服务或插件数据；插件未启用时也会被调用。
+
+        :return: 插件通知类型列表，默认不声明
+        """
+        pass
 
     def close(self) -> None:
         """

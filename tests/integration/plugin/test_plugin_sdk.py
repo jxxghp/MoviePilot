@@ -335,3 +335,103 @@ def test_plugin_notifications_default_to_declared_icon(monkeypatch, plugin_icon,
     message = plugin.chain.post_message.call_args.args[0]
     assert message.icon == expected
     assert message.image is None and message.poster is None
+
+
+class _NotifyingPlugin:
+    """
+    只提供插件发送通知所需身份属性的替身。
+    """
+
+    plugin_name = "订阅助手"
+    plugin_icon = None
+    plugin_source_id = None
+
+    def __init__(self) -> None:
+        """
+        捕获交给插件处理链的消息和模板参数。
+        """
+        self.chain = Mock()
+
+
+def test_plugin_notice_type_marks_message_and_passes_template_context(monkeypatch) -> None:
+    """
+    指定通知类型的插件消息带上模板身份，媒体对象与模板变量只交给处理链参数，不写入消息。
+    """
+    from app.domain.context import MediaInfo
+    from app.schemas.message import NotificationContent, NotificationField
+    from app.schemas.types import ContentType
+
+    monkeypatch.setattr(plugin_base, "settings", SimpleNamespace(MP_DOMAIN=lambda path: None))
+    plugin = _NotifyingPlugin()
+    media = MediaInfo(title="示例剧")
+    content = NotificationContent(fields=[NotificationField("原因", "无资源")])
+    variables = {"season": 2}
+    _PluginBase.post_message(
+        plugin, mtype=MessageType.Plugin, title="订阅已暂停", rich_content=content,
+        notice_type="pause", mediainfo=media, template_vars=variables,
+    )
+    call = plugin.chain.post_message.call_args
+    message = call.args[0]
+    assert message.ctype == ContentType.PluginMessage and message.rich_content == content
+    assert message.plugin_notice.model_dump() == {
+        "plugin_id": "_NotifyingPlugin", "instance_id": "_NotifyingPlugin", "plugin_name": "订阅助手", "type": "pause",
+    }
+    assert call.kwargs == {"mediainfo": media, "_plugin_template_vars": {"season": 2}}
+    assert call.kwargs["_plugin_template_vars"] is not variables
+
+
+def test_structured_notification_without_text_uses_plain_text_fallback(monkeypatch) -> None:
+    """
+    只传结构化内容时由宿主生成纯文本正文，供不支持富文本的渠道和消息历史使用，显式正文保持原样。
+    """
+    from app.schemas.message import NotificationContent, NotificationField
+
+    monkeypatch.setattr(plugin_base, "settings", SimpleNamespace(MP_DOMAIN=lambda path: None))
+    plugin = _NotifyingPlugin()
+    content = NotificationContent(fields=[NotificationField("原因", "无资源")])
+    _PluginBase.post_message(plugin, title="订阅已暂停", rich_content=content)
+    assert plugin.chain.post_message.call_args.args[0].text == content.plain_text() == "原因：无资源"
+    _PluginBase.post_message(plugin, title="订阅已暂停", text="自定义正文", rich_content=content)
+    assert plugin.chain.post_message.call_args.args[0].text == "自定义正文"
+
+
+def test_plugin_clone_selects_templates_by_source_plugin(monkeypatch) -> None:
+    """
+    分身发送时模板身份使用源插件 ID，实例 ID 保留分身自身的类名。
+    """
+    monkeypatch.setattr(plugin_base, "settings", SimpleNamespace(MP_DOMAIN=lambda path: None))
+    clone = type("SubscribeAssistantCopy", (_NotifyingPlugin,), {"plugin_source_id": "SubscribeAssistant"})()
+    _PluginBase.post_message(clone, title="订阅已暂停", notice_type="pause")
+    call = clone.chain.post_message.call_args
+    ref = call.args[0].plugin_notice
+    assert (ref.plugin_id, ref.instance_id) == ("SubscribeAssistant", "SubscribeAssistantCopy")
+    assert call.kwargs == {}
+
+
+def test_plugin_message_without_notice_type_keeps_previous_call_shape(monkeypatch) -> None:
+    """
+    未指定通知类型的插件消息不进入插件通知模板，处理链只收到消息本身。
+    """
+    monkeypatch.setattr(plugin_base, "settings", SimpleNamespace(MP_DOMAIN=lambda path: None))
+    plugin = _NotifyingPlugin()
+    _PluginBase.post_message(plugin, title="普通通知", source="custom")
+    call = plugin.chain.post_message.call_args
+    assert call.args[0].ctype is None and call.args[0].plugin_notice is None
+    assert call.args[0].source == "custom" and call.kwargs == {}
+
+
+@pytest.mark.parametrize("options", [
+    {"template_vars": {"season": 2}},
+    {"notice_type": "Pause"},
+    {"notice_type": "pause", "template_vars": {"notice": "覆盖"}},
+    {"notice_type": "pause", "template_vars": {"value": object()}},
+])
+def test_plugin_notification_rejects_invalid_template_options(monkeypatch, options) -> None:
+    """
+    模板变量缺少通知类型、类型不合法或变量不合法时直接报错，不发送消息。
+    """
+    monkeypatch.setattr(plugin_base, "settings", SimpleNamespace(MP_DOMAIN=lambda path: None))
+    plugin = _NotifyingPlugin()
+    with pytest.raises(ValueError):
+        _PluginBase.post_message(plugin, title="订阅已暂停", **options)
+    plugin.chain.post_message.assert_not_called()

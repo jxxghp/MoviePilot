@@ -19,7 +19,7 @@ from app.db.oper.systemconfig import SystemConfigOper
 from app.domain.context import MUSIC_ENTITY_ALBUM, MediaInfo, MusicInfo
 from app.domain.meta.metamusic import MetaMusic
 from app.schemas.message import Message
-from app.schemas.types import ContentType, SystemConfigKey
+from app.schemas.types import ContentType, MediaType, SystemConfigKey
 
 MUSIC_ORGANIZE_TEMPLATE = """
 {
@@ -496,7 +496,7 @@ def test_telegram_empty_encoding_uses_plain_scene_fallback(rich_source) -> None:
 
 def test_shared_telegram_format_keeps_structured_body_and_host_link() -> None:
     """
-    仅改标题保留结构化正文和系统详情入口，改普通正文后不再采用旧结构化富文。
+    仅改标题保留结构化正文和系统详情入口，结构化标题随之替换；改普通正文后不再采用旧结构化富文。
     """
     from app.adapters.external.telegram import TelegramTemplateFormat
     from app.application.messaging.template.render import render_content
@@ -510,12 +510,14 @@ def test_shared_telegram_format_keeps_structured_body_and_host_link() -> None:
         rich_content=NotificationContent(title="系统标题", blocks=[NotificationBlock(text="系统段落")]),
     )
     title_only = render_content(message, NotificationTemplate(title="新标题"), {})
-    markdown, rich_message_format, fallback = formatter.rich_payload(title_only)
-    assert rich_message_format == "markdown" and fallback == markdown
-    assert "系统段落" in markdown
-    assert markdown.count("[查看详情]") == 1
-    assert "https://example.test/history/%E7%94%B5%E5%BD%B1" in markdown
-    assert formatter.encode(markdown, rich_message_format)
+    source, rich_message_format, fallback = formatter.rich_payload(title_only)
+    assert rich_message_format == "html"
+    assert "<h6>新标题</h6>" in source and "系统标题" not in source
+    assert message.rich_content.title == "系统标题"
+    assert "系统段落" in source and "系统段落" in fallback and "<" not in fallback
+    assert source.count("查看详情</a>") == 1
+    assert 'href="https://example.test/history/%E7%94%B5%E5%BD%B1"' in source
+    assert formatter.encode(source, rich_message_format)
     replaced = render_content(message, NotificationTemplate(text="新正文"), {})
     assert replaced.text == "新正文"
     assert formatter.rich_payload(replaced)[0] is None
@@ -535,3 +537,65 @@ def test_reply_business_notification_renders_before_freezing(notification_templa
     assert rendered.text == "开始下载"
     assert rendered.delivery_kind == "reply"
     assert rendered.content_generated is True
+
+
+def _plugin_message(**changes) -> Message:
+    """
+    构造插件经 SDK 发送、带通知类型和结构化内容的消息。
+    """
+    from app.schemas.message import NotificationContent, NotificationField, PluginNoticeRef
+
+    values = {
+        "ctype": ContentType.PluginMessage, "title": "订阅已暂停", "text": "原因：无资源",
+        "rich_content": NotificationContent(fields=[NotificationField("原因", "无资源")]),
+        "plugin_notice": PluginNoticeRef(
+            plugin_id="SubscribeAssistant", instance_id="SubscribeAssistantCopy", plugin_name="订阅助手分身", type="pause",
+        ),
+    }
+    values.update(changes)
+    return Message(**values)
+
+
+def test_plugin_message_without_templates_is_sent_unchanged(notification_templates) -> None:
+    """
+    未配置插件通知模板时保留插件原文字和结构化内容，不冻结为模板结果。
+    """
+    notification_templates.set(SystemConfigKey.NotificationTemplates, {"downloadAdded": {"title": "下载"}})
+    message = _plugin_message()
+    rendered = MessageTemplateHelper.render(message, current_time="2026-12-16 08:00:00")
+    assert (rendered.title, rendered.text) == ("订阅已暂停", "原因：无资源")
+    assert rendered.rich_content == message.rich_content
+    assert rendered.content_generated is False
+
+
+def test_plugin_override_merges_with_common_template_by_source_plugin(notification_templates) -> None:
+    """
+    分身按源插件 ID 选择覆盖，覆盖字段逐项替换通用模板，其他插件只用通用模板。
+    """
+    notification_templates.set(SystemConfigKey.NotificationTemplates, {
+        "pluginMessage": {"title": "[{{ notice.plugin_name }}] {{ notice.title }}", "text": "{{ notice.text }}"},
+        "pluginMessage:SubscribeAssistant": {
+            "text": "{% if notice.type == 'pause' %}暂停 {{ title_year }} 第{{ season }}季{% endif %}"
+                    "{% for item in notice.fields %}\n{{ item.label }}={{ item.value }}{% endfor %}",
+        },
+    })
+    media = MediaInfo(title="示例剧", year="2026", type=MediaType.TV)
+    rendered = MessageTemplateHelper.render(_plugin_message(), mediainfo=media, season=2)
+    assert rendered.title == "[订阅助手分身] 订阅已暂停"
+    assert rendered.text == "暂停 示例剧 (2026) 第2季\n原因=无资源"
+    assert rendered.rich_content is None and rendered.content_generated is True
+    other = _plugin_message(plugin_notice=_plugin_message().plugin_notice.model_copy(update={"plugin_id": "Other"}))
+    assert MessageTemplateHelper.render(other, season=2).text == "原因：无资源"
+
+
+def test_plugin_template_failure_keeps_original_message(notification_templates) -> None:
+    """
+    模板渲染失败时发送插件原消息，不改写为场景提示，也不清空结构化内容。
+    """
+    notification_templates.set(SystemConfigKey.NotificationTemplates, {
+        "pluginMessage": {"text": "{{ 1 / 0 }}"},
+    })
+    message = _plugin_message()
+    rendered = MessageTemplateHelper.render(message, current_time="2026-12-16 08:00:00")
+    assert rendered is message
+    assert rendered.rich_content is not None and rendered.content_generated is False

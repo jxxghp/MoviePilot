@@ -6,6 +6,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from copy import copy
+from datetime import datetime
 from typing import Any, Optional, Union, cast
 
 from app.application.classification.reference import (
@@ -13,7 +14,7 @@ from app.application.classification.reference import (
     persisted_classification_snapshot,
     subscription_classification_override,
 )
-from app.application.configuration import get_chain_runtime_config_snapshot
+from app.application.configuration import get_chain_runtime_config_snapshot, get_configured_system_config
 from app.application.history import HistoryQueryService
 from app.application.messaging.message import TemplateContextBuilder, TemplateHelper
 from app.application.messaging.template.context import (
@@ -21,11 +22,13 @@ from app.application.messaging.template.context import (
     NotificationFacts,
     TemplateSnapshot,
     check_episode_range,
+    format_notification_time,
     media_display_ids,
 )
 from app.application.messaging.template.contract import TemplateChannelFormatPort
 from app.application.messaging.template.defaults import DEFAULT_TEMPLATES
-from app.application.messaging.template.render import TemplateRenderError, render_content
+from app.application.messaging.template.plugin import plugin_notice_variables, validate_plugin_template_vars
+from app.application.messaging.template.render import TemplateRenderError, render_content, select_template
 from app.application.messaging.template.sandbox import is_template_variable
 from app.application.subscription.contract import (
     SubscriptionSnapshot,
@@ -38,11 +41,18 @@ from app.domain.html import TelegramRichHtmlError
 from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.meta.metavideo import MetaVideo
+from app.domain.plugin import plugin_notification_icon_reference
+from app.runtime.log import logger
 from app.schemas.file import FileItem
 from app.schemas.history import DownloadHistory, TransferHistory
-from app.schemas.message import Message
+from app.schemas.message import Message, PluginNoticeRef, PluginNotificationCatalogEntry, PluginNotificationType
 from app.schemas.notification import (
+    PLUGIN_TEMPLATE_KEY_PREFIX,
+    NotificationTemplate,
     NotificationTemplateDefaults,
+    PluginNotificationTypeInfo,
+    PluginNotificationTypes,
+    PluginNotificationTypesItem,
     TemplateContextDescription,
     TemplateContextOption,
     TemplateContextOptions,
@@ -53,11 +63,12 @@ from app.schemas.notification import (
     TemplateRenderedMessage,
     TemplateTestRequest,
     TemplateTestResponse,
+    parse_notification_template_key,
 )
 from app.schemas.subscribe import Subscribe
 from app.schemas.tmdb import TmdbEpisode
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import ContentType, MediaType, MessageType
+from app.schemas.types import ContentType, MediaType, MessageType, SystemConfigKey
 
 # 来源由通知场景固定决定，客户端只展示来源名称。
 _SOURCE_LABELS = {
@@ -65,6 +76,7 @@ _SOURCE_LABELS = {
     ContentType.SubscribeComplete: "已完成订阅",
     ContentType.DownloadAdded: "下载历史",
     ContentType.OrganizeSuccess: "成功整理历史",
+    ContentType.PluginMessage: "插件通知示例",
 }
 _MESSAGE_TYPES = {
     ContentType.SubscribeAdded: MessageType.Subscribe,
@@ -74,6 +86,7 @@ _MESSAGE_TYPES = {
 }
 _Record = Union[Subscribe, DownloadHistory, TransferHistory]
 _RecognizeMedia = Callable[[MetaVideo | MetaMusic], Awaitable[MediaInfo | MusicInfo | None]]
+_PluginCatalog = Callable[[], Sequence[PluginNotificationCatalogEntry]]
 _EPISODE_INTERVAL = re.compile(r"E(\d+)(?:-E(\d+))?")
 
 
@@ -487,6 +500,20 @@ def _record_context(
     )
 
 
+def _usable_sample(plugin_id: str, item: PluginNotificationType) -> bool:
+    """
+    跳过变量不符合插件模板变量规则的示例，避免单个插件的错误声明影响预览接口。
+    """
+    if item.sample is None:
+        return True
+    try:
+        validate_plugin_template_vars(item.sample.variables)
+    except ValueError as error:
+        logger.warning(f"插件 {plugin_id} 的通知类型 {item.type} 示例变量不合法，已跳过：{error}")
+        return False
+    return True
+
+
 class NotificationTemplatePreviewService:
     """
     通过既有查询服务构造上下文，并共用正式内容生成和渠道格式规则。
@@ -502,6 +529,7 @@ class NotificationTemplatePreviewService:
         send: Callable[[Message], Awaitable[None]],
         formatter: TemplateChannelFormatPort,
         season_detail: Callable[[int, int], Awaitable[dict[str, Any]]] | None = None,
+        plugin_catalog: _PluginCatalog | None = None,
     ) -> None:
         """
         注入只读业务查询和由宿主拥有的正式发送入口。
@@ -513,6 +541,7 @@ class NotificationTemplatePreviewService:
         :param send: 显式测试才调用的实际通知入口
         :param formatter: 正式渠道的无发送正文选择与编码接口
         :param season_detail: 可选按 TMDB 标识和季号读取当季详情字典的异步入口
+        :param plugin_catalog: 读取已加载插件通知类型声明的只读入口；缺省时没有插件示例
         """
         self._subscriptions = subscriptions
         self._history = history
@@ -521,47 +550,104 @@ class NotificationTemplatePreviewService:
         self._send = send
         self._formatter = formatter
         self._season_detail = season_detail
+        self._plugin_catalog = plugin_catalog
 
     @staticmethod
-    def describe(scene: ContentType) -> TemplateContextDescription:
+    def describe(template_key: str) -> TemplateContextDescription:
         """
         描述代码默认来源，不读取业务记录或执行模板。
 
-        :param scene: 四个既有通知场景之一
+        :param template_key: 通知场景或 ``pluginMessage:<插件ID>`` 插件覆盖
         :return: 默认模板、来源和公开变量目录
+        :raises ValueError: 模板键无效
         """
+        scene, _plugin_id = parse_notification_template_key(template_key)
         return TemplateContextDescription(
-            template_type=scene, defaults=NotificationTemplateDefaults.model_validate({
+            template_type=template_key, defaults=NotificationTemplateDefaults.model_validate({
                 key: value for key, value in DEFAULT_TEMPLATES[scene.value].items()
                 if key in {"title", "text", "rich_message"}
             }),
             source_label=_SOURCE_LABELS[scene], variables=[],
         )
 
-    async def describe_with_default(self, scene: ContentType) -> TemplateContextDescription:
+    async def describe_with_default(self, template_key: str) -> TemplateContextDescription:
         """
         返回场景描述，并用有界查询选择最近可用记录的列表投影。
 
-        沿用选择器的时间、主键倒序直接取首条，成功整理仅接受成功记录。
+        沿用选择器的时间、主键倒序直接取首条，成功整理仅接受成功记录；插件通知取第一个示例。
         无记录时省略默认选择，不构造样例、不执行渲染或发送。
 
-        :param scene: 四个既有通知场景之一
+        :param template_key: 通知场景或 ``pluginMessage:<插件ID>`` 插件覆盖
         :return: 默认模板、固定来源名称、变量目录及可选的真实记录选项
+        :raises ValueError: 模板键无效
         """
-        description = self.describe(scene)
+        description = self.describe(template_key)
+        scene, plugin_id = parse_notification_template_key(template_key)
+        if scene == ContentType.PluginMessage:
+            samples = self._plugin_samples(plugin_id)
+            if samples:
+                description.default_record = samples[0][0]
+            return description
         records, _total = await self._records(scene, page=1, count=1, latest_only=True)
         if records:
             description.default_record = _record_option(records[0])
         return description
 
+    def plugin_types(self, templates: object) -> PluginNotificationTypes:
+        """
+        列出声明了通知类型的源插件，并标出已保存的覆盖和找不到插件的覆盖。
+
+        :param templates: 已保存的通知模板配置
+        :return: 插件目录及孤立覆盖的插件 ID
+        """
+        entries = self._plugin_catalog() if self._plugin_catalog else []
+        configured = {
+            key[len(PLUGIN_TEMPLATE_KEY_PREFIX):] for key in templates if key.startswith(PLUGIN_TEMPLATE_KEY_PREFIX)
+        } if isinstance(templates, dict) else set()
+        return PluginNotificationTypes(
+            plugins=[
+                PluginNotificationTypesItem(
+                    plugin_id=entry.plugin_id, plugin_name=entry.plugin_name, plugin_icon=entry.plugin_icon,
+                    types=[
+                        PluginNotificationTypeInfo(type=item.type, name=item.name, description=item.description)
+                        for item in entry.types
+                    ],
+                    configured=entry.plugin_id in configured,
+                )
+                for entry in entries
+            ],
+            orphans=sorted(configured - {entry.plugin_id for entry in entries}),
+        )
+
+    def _plugin_samples(
+        self, plugin_id: Optional[str],
+    ) -> list[tuple[TemplateContextOption, PluginNotificationCatalogEntry, PluginNotificationType]]:
+        """
+        展开插件声明的通知类型为示例选项；指定插件时只列该插件。
+
+        :param plugin_id: 插件覆盖的源插件 ID；为空时列出全部插件
+        :return: 示例选项及其所属插件和类型声明，不含变量不合法的示例
+        """
+        entries = self._plugin_catalog() if self._plugin_catalog else []
+        return [
+            (TemplateContextOption(
+                id=f"{entry.plugin_id}:{item.type}", label=f"{entry.plugin_name} · {item.name}",
+            ), entry, item)
+            for entry in entries if plugin_id is None or entry.plugin_id == plugin_id
+            for item in entry.types
+            if _usable_sample(entry.plugin_id, item)
+        ]
+
     async def options(
-        self, scene: ContentType, *, page: int = 1, count: int = 20, media_type: str | None = None,
+        self, template_key: str, *, page: int = 1, count: int = 20, media_type: str | None = None,
         query: str | None = None,
     ) -> TemplateContextOptions:
         """
         在数据库端按媒体身份保留最新记录后分页，成功整理只查询成功记录。
 
-        :param scene: 选择器所属通知场景
+        插件通知列出插件声明的示例，按名称字面检索，不使用媒体类型筛选。
+
+        :param template_key: 选择器所属通知场景或 ``pluginMessage:<插件ID>`` 插件覆盖
         :param page: 页码，从一开始
         :param count: 每页条数，最多一百
         :param media_type: 四种来源共用的媒体类型筛选；省略表示全部
@@ -573,6 +659,12 @@ class NotificationTemplatePreviewService:
         keyword = (query or "").strip()
         if len(keyword) > 100:
             raise ValueError("检索关键词超过允许长度")
+        scene, plugin_id = parse_notification_template_key(template_key)
+        if scene == ContentType.PluginMessage:
+            matched = [option for option, _entry, _item in self._plugin_samples(plugin_id) if keyword in option.label]
+            return TemplateContextOptions(
+                items=matched[(page - 1) * count:page * count], page=page, count=count, total=len(matched),
+            )
         records, total = await self._records(
             scene, page=page, count=count, media_type=media_type, keyword=keyword or None,
         )
@@ -655,14 +747,14 @@ class NotificationTemplatePreviewService:
         return _record_context(scene, record, media, meta, episodes, season_actors), image
 
     async def _context(
-        self, scene: ContentType, selection: TemplateContextSelection,
+        self, template_key: str, selection: TemplateContextSelection,
     ) -> tuple[TemplateSnapshot, Message]:
         """
         校验覆盖值后，从当前场景的固定来源按主键加载记录；不复制投递身份。
 
         合并覆盖值后生成有界变量目录，渲染按每个字段实际需要的根变量检查规模。
 
-        :param scene: 当前通知场景
+        :param template_key: 当前通知场景或 ``pluginMessage:<插件ID>`` 插件覆盖
         :param selection: 真实记录引用和允许的公开覆盖值
         :return: 合并投影后的展示上下文，以及不受手填值影响的系统消息
         :raises ValueError: 记录或覆盖值无效，或合并上下文超过安全限制
@@ -670,6 +762,11 @@ class NotificationTemplatePreviewService:
         overrides = selection.overrides
         if len(overrides) > 1000 or any(not _safe_value(value) for value in overrides.values()):
             raise ValueError("上下文覆盖值类型不受支持或超过允许规模")
+        scene, plugin_id = parse_notification_template_key(template_key)
+        if scene == ContentType.PluginMessage:
+            plugin_context, plugin_base = await self._plugin_context(plugin_id, selection.record_id)
+            plugin_context.update(overrides)
+            return TemplateSnapshot(plugin_context, overrides), plugin_base
         context: dict[str, Any] = {}
         image = None
         record: Subscribe | DownloadHistory | TransferHistory | None = None
@@ -698,6 +795,69 @@ class NotificationTemplatePreviewService:
         base = self._system_message(scene, record, context.get("__mediainfo__"), image)
         context.update(overrides)
         return TemplateSnapshot(context, overrides), base
+
+    async def _plugin_context(
+        self, plugin_id: Optional[str], record_id: Optional[str | int],
+    ) -> tuple[dict[str, Any], Message]:
+        """
+        按插件示例构造与正式发送相同的 ``notice`` 和插件变量，声明媒体场景时叠加该场景最近一条记录。
+
+        未选择示例时只提供空的 ``notice``，供手填覆盖值预览。
+
+        :param plugin_id: 插件覆盖的源插件 ID；为空时可选择任意插件的示例
+        :param record_id: ``<插件ID>:<通知类型>`` 示例标识
+        :return: 尚未应用手填覆盖值的上下文和示例消息
+        :raises ValueError: 示例不存在或示例变量不合法
+        """
+        builder = TemplateHelper().notification_builder
+        current_time = format_notification_time(datetime.now())
+        if record_id is None:
+            base = Message(ctype=ContentType.PluginMessage, mtype=MessageType.Plugin)
+            context = builder.build(
+                ContentType.PluginMessage, None, current_time=current_time, notice=plugin_notice_variables(base),
+            )
+            return context, base
+        matched = [(entry, item) for option, entry, item in self._plugin_samples(plugin_id) if option.id == str(record_id)]
+        if not matched:
+            raise ValueError("插件通知示例不存在，请重新选择")
+        entry, item = matched[0]
+        sample = item.sample
+        media: dict[str, Any] = {}
+        borrowed_image: Optional[str] = None
+        borrowed_record: _Record | None = None
+        if sample and sample.media_scene:
+            records, _total = await self._records(sample.media_scene, page=1, count=1, latest_only=True)
+            if records:
+                borrowed_record = records[0]
+                record_context, borrowed_image = await self._selected_context(sample.media_scene, borrowed_record)
+                # 正式发送只有插件传入的元数据和媒体信息，借用场景的站点、季集等专属变量不进入预览。
+                media = {"meta": record_context.get("__meta__"), "mediainfo": record_context.get("__mediainfo__")}
+        mediainfo = media.get("mediainfo")
+        sample_image = sample.image if sample else None
+        if not sample_image and borrowed_record is not None:
+            sample_image = borrowed_image or (
+                mediainfo.get_message_image() if isinstance(mediainfo, (MediaInfo, MusicInfo)) else None
+            )
+            if isinstance(borrowed_record, DownloadHistory):
+                sample_image = sample_image or borrowed_record.image or borrowed_record.poster
+        base = Message(
+            ctype=ContentType.PluginMessage, mtype=MessageType.Plugin,
+            title=sample.title if sample else item.name,
+            text=sample.text if sample else item.description,
+            image=sample_image or None,
+            poster=mediainfo.get_poster_image() or None if isinstance(mediainfo, (MediaInfo, MusicInfo)) else None,
+            icon=plugin_notification_icon_reference(entry.plugin_icon),
+            rich_content=sample.content if sample else None,
+            plugin_notice=PluginNoticeRef(
+                plugin_id=entry.plugin_id, instance_id=entry.plugin_id, plugin_name=entry.plugin_name, type=item.type,
+            ),
+        )
+        variables = validate_plugin_template_vars(sample.variables) if sample else {}
+        context = builder.build(
+            ContentType.PluginMessage, None,
+            **{**media, **variables, "current_time": current_time, "notice": plugin_notice_variables(base)},
+        )
+        return context, base
 
     @staticmethod
     def _system_message(
@@ -735,7 +895,8 @@ class NotificationTemplatePreviewService:
         snapshot, base = await self._context(request.template_type, request.context)
         context = snapshot.values
         try:
-            rendered = render_content(base, request.template, snapshot, validate_draft=True)
+            template = self._effective_template(request.template_type, request.template)
+            rendered = render_content(base, template, snapshot, validate_draft=True)
             source, rich_message_format, fallback_text = self._formatter.rich_payload(rendered)
             # 无论当前编辑视图如何，完整草稿的富文本编码都必须可用。
             chunks = self._formatter.encode(source, rich_message_format) if source else []
@@ -769,6 +930,30 @@ class NotificationTemplatePreviewService:
             ),
         )
         return response, rendered
+
+    @staticmethod
+    def _effective_template(template_key: str, draft: NotificationTemplate) -> NotificationTemplate:
+        """
+        插件覆盖草稿与已保存的通用插件模板逐字段合并，其他键直接使用草稿。
+
+        :param template_key: 当前编辑的模板键
+        :param draft: 尚未保存的三字段草稿
+        :return: 与正式发送合并规则一致的定制
+        :raises TemplateRenderError: 已保存的通用插件模板不符合模板模型
+        """
+        _scene, plugin_id = parse_notification_template_key(template_key)
+        if plugin_id is None:
+            return draft
+        saved = get_configured_system_config().get(SystemConfigKey.NotificationTemplates)
+        try:
+            common = select_template(saved if isinstance(saved, dict) else {}, ContentType.PluginMessage)
+        except ValueError as error:
+            raise TemplateRenderError(TemplateDiagnostic(
+                field="text", message="已保存的通用插件通知模板无效，请先修正",
+            )) from error
+        return NotificationTemplate.model_validate({
+            **common.model_dump(exclude_unset=True), **draft.model_dump(exclude_unset=True),
+        })
 
     async def preview(self, request: TemplatePreviewRequest) -> TemplatePreviewResponse:
         """

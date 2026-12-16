@@ -740,3 +740,38 @@ def test_message_endpoints_filter_admin_scope_for_normal_user(monkeypatch) -> No
 
     assert [row["title"] for row in history] == ["本人提问", "入库广播"]
     assert [row["title"] for row in notifications] == ["入库广播"]
+
+
+def test_plugin_template_vars_render_without_reaching_message_queue(monkeypatch) -> None:
+    """
+    插件模板变量只参与渲染，渲染后的消息进入队列时不再携带这些变量。
+    """
+    from types import SimpleNamespace
+
+    from app.application.messaging import message as message_module
+    from app.schemas.message import PluginNoticeRef
+    from app.schemas.types import ContentType
+
+    _clear_messages()
+    chain = ChainBase()
+    monkeypatch.setattr(message_module, "get_configured_system_config", lambda: SimpleNamespace(get=lambda _key: {
+        "pluginMessage": {"text": "{{ notice.title }}：第{{ season }}季"},
+    }))
+    monkeypatch.setattr(chain.user_repository, "get_notification_settings", lambda _username: {"telegram_userid": "admin-1"})
+    send_message = Mock()
+    monkeypatch.setattr(chain.messagequeue, "send_message", send_message)
+    monkeypatch.setattr(chain.eventmanager, "send_event", Mock())
+
+    chain.post_message(
+        Message(
+            mtype=MessageType.Plugin, ctype=ContentType.PluginMessage, title="订阅已暂停",
+            plugin_notice=PluginNoticeRef(plugin_id="Demo", instance_id="Demo", type="pause"),
+        ),
+        _plugin_template_vars={"season": 2},
+    )
+
+    send_message.assert_called_once()
+    queued = send_message.call_args
+    assert queued.kwargs["message"].text == "订阅已暂停：第2季"
+    assert "_plugin_template_vars" not in queued.kwargs and "season" not in queued.kwargs
+    assert MessageOper().list_by_page(page=1, count=10)[0].text == "订阅已暂停：第2季"

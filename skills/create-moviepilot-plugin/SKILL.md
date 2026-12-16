@@ -381,6 +381,15 @@ Use only the extension points the requested plugin actually needs:
   protocol, and provides an explicit notice when a local attachment cannot be sent.
   Source files are preserved. The default `image` cover behavior remains unchanged.
   See `docs/message-attachments.md` for the maintained host capability matrix.
+- Rich notifications: pass `rich_content=NotificationContent(...)` from
+  `app.sdk.notification` with fields, links, blocks and optional footer, and
+  keep `text` as the plain fallback (`content.plain_text()`). The host renders
+  tables, links, collapsible blocks and footer per channel, so never build
+  channel HTML or Markdown yourself. Pass `notice_type="<type>"` to let users
+  restyle the notification through plugin notification templates, optionally
+  with `mediainfo`, `meta` and JSON-only `template_vars`. Declare the types with
+  `get_notification_types()` returning `PluginNotificationType` items with
+  preview samples; keep it a pure declaration without external reads.
 - APIs: return route definitions from `get_api()`; default auth is `apikey`
   when `auth` is omitted. Vue component APIs should normally use
   `auth: "bear"` and be called through the `api` prop passed by the frontend.

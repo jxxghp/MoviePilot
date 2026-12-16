@@ -53,6 +53,7 @@ from app.runtime.settings import get_runtime_setting
 from app.runtime.thread import ThreadHelper
 from app.schemas.category import ClassificationFactValue, ClassificationFieldDefinition
 from app.schemas.exception import PluginMutationRejectedError
+from app.schemas.message import PluginNotificationCatalogEntry
 from app.schemas.plugin import Plugin as _SchemaPlugin
 from app.schemas.plugin import PluginDashboard as _SchemaPluginDashboard
 from app.schemas.plugin import PluginInstance, PluginLifecycleActivity, PluginRuntimeStatus
@@ -1239,6 +1240,14 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         聚合所有已启用 Vue 插件声明的 Agent 助手形象（get_agent_pets）。
         """
         return self._plugin_projection().agent_pets()
+
+    def get_plugin_notification_types(self) -> List[PluginNotificationCatalogEntry]:
+        """
+        聚合已加载插件声明的通知类型，按源插件去重。
+
+        :return: 按源插件 ID 排序的通知类型目录
+        """
+        return self._plugin_projection().notification_types()
 
     def get_plugin_dashboard_meta(self) -> List[Dict[str, str]]:
         """

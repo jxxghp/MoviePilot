@@ -2346,3 +2346,189 @@ def test_tv_template_preview_exposes_season_poster_variable(client, preview_serv
     assert response["variable_values"]["season_poster"] == "https://image.tmdb.org/t/p/w500/s2.jpg"
     assert response["variable_values"]["poster"] == "https://image.tmdb.org/t/p/w500/show.jpg"
     assert "https://image.tmdb.org/t/p/w500/s2.jpg" in response["message"]["html"]
+
+
+def _plugin_catalog():
+    """
+    构造一个声明两类通知的源插件目录，其中暂停类型借用订阅完成场景的真实记录。
+    """
+    from app.schemas.message import (
+        NotificationContent,
+        NotificationField,
+        PluginNotificationCatalogEntry,
+        PluginNotificationSample,
+        PluginNotificationType,
+    )
+
+    return [PluginNotificationCatalogEntry(
+        plugin_id="Assistant", plugin_name="订阅助手", plugin_icon="assistant.png",
+        types=(
+            PluginNotificationType(
+                type="pause", name="暂停", description="订阅暂停时发送",
+                sample=PluginNotificationSample(
+                    title="订阅已暂停", text="原因：无资源",
+                    content=NotificationContent(fields=[NotificationField("原因", "无资源")]),
+                    variables={"days": 7}, media_scene=ContentType.SubscribeComplete,
+                ),
+            ),
+            PluginNotificationType(type="cleanup", name="清理"),
+        ),
+    )]
+
+
+@pytest.fixture
+def plugin_preview(client, preview_service, monkeypatch):
+    """
+    为预览服务注入插件目录和已保存的通用插件模板。
+    """
+    from app.application.messaging.template import preview as preview_module
+
+    monkeypatch.setattr(preview_service[0], "_plugin_catalog", _plugin_catalog)
+    saved = {"pluginMessage": {"title": "[{{ notice.plugin_name }}] {{ notice.title }}"}}
+    monkeypatch.setattr(preview_module, "get_configured_system_config", lambda: SimpleNamespace(get=lambda _key: saved))
+    return client
+
+
+def test_plugin_types_list_declarations_configured_overrides_and_orphans(plugin_preview, monkeypatch):
+    """
+    插件目录列出声明的类型和已保存覆盖，找不到声明插件的覆盖单独列出。
+    """
+    monkeypatch.setattr(system, "get_configured_system_config", lambda: SimpleNamespace(get=lambda _key: {
+        "pluginMessage": {"title": "通用"}, "pluginMessage:Assistant": {"text": "覆盖"}, "pluginMessage:Removed": {"text": "旧"},
+    }))
+    response = plugin_preview.get("/system/notification/template/plugin/types")
+    assert response.status_code == 200
+    assert response.json()["data"] == {
+        "plugins": [{
+            "plugin_id": "Assistant", "plugin_name": "订阅助手", "plugin_icon": "assistant.png", "configured": True,
+            "types": [
+                {"type": "pause", "name": "暂停", "description": "订阅暂停时发送"},
+                {"type": "cleanup", "name": "清理", "description": None},
+            ],
+        }],
+        "orphans": ["Removed"],
+    }
+
+
+def test_plugin_key_context_lists_samples_instead_of_records(plugin_preview, preview_service):
+    """
+    插件模板键使用插件示例作为上下文来源，按插件筛选并支持名称检索。
+    """
+    description = plugin_preview.get("/system/notification/template/pluginMessage:Assistant/context").json()["data"]
+    assert description["template_type"] == "pluginMessage:Assistant"
+    assert description["source_label"] == "插件通知示例"
+    assert description["defaults"] == {"title": "{{ notice.title }}", "text": "{{ notice.text }}"}
+    assert description["default_record"] == {"id": "Assistant:pause", "label": "订阅助手 · 暂停"}
+    options = plugin_preview.get("/system/notification/template/pluginMessage/context/options?query=清理").json()["data"]
+    assert options == {"items": [{"id": "Assistant:cleanup", "label": "订阅助手 · 清理"}], "page": 1, "count": 20, "total": 1}
+    empty = plugin_preview.get("/system/notification/template/pluginMessage:Other/context/options").json()["data"]
+    assert empty["items"] == [] and empty["total"] == 0
+    for query in preview_service[1:3]:
+        query.list_template_records.assert_not_awaited()
+
+
+def test_plugin_override_preview_merges_saved_common_template_and_sample_media(plugin_preview, preview_service):
+    """
+    插件覆盖草稿与已保存的通用模板合并，示例叠加借用场景的媒体变量、插件变量和 notice。
+    """
+    request = {
+        "template_type": "pluginMessage:Assistant", "format": "plain",
+        "template": {"text": "{{ title_year }} {{ notice.type }} {{ days }}天{% for f in notice.fields %} {{ f.value }}{% endfor %}"},
+        "context": {"record_id": "Assistant:pause"},
+    }
+    data = plugin_preview.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["valid"] is True, data
+    assert data["message"]["title"] == "[订阅助手] 订阅已暂停"
+    assert data["message"]["text"] == "完成 pause 7天 无资源"
+    assert data["variable_values"]["notice"]["plugin_id"] == "Assistant"
+    assert preview_service[1].list_template_records.await_args.kwargs["completed"] is True
+    sent = plugin_preview.post("/system/notification/template/test", json={**request, "target": "all"}).json()["data"]
+    assert sent["accepted"] is True
+    message = preview_service[3].await_args.args[0]
+    assert message.ctype == ContentType.PluginMessage and message.content_generated is True
+
+
+def test_plugin_sample_media_scene_only_lends_media_objects(plugin_preview, preview_service):
+    """
+    借用场景记录的示例只提供媒体与元数据变量，场景专属变量不进入插件预览，发送时间与正式发送一致可用。
+    """
+    request = {
+        "template_type": "pluginMessage:Assistant", "format": "plain", "template": {},
+        "context": {"record_id": "Assistant:pause"},
+    }
+    data = plugin_preview.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["valid"] is True, data
+    assert "title_year" in data["variables"] and "current_time" in data["variables"]
+    assert "msgstr" not in data["variables"]
+    assert data["variable_values"]["days"] == 7
+    plugin_preview.post("/system/notification/template/test", json={**request, "target": "all"})
+    message = preview_service[3].await_args.args[0]
+    assert message.icon == "plugin:assistant.png"
+    assert message.plugin_notice.plugin_id == "Assistant"
+
+
+def test_plugin_samples_with_invalid_variables_are_not_listed(plugin_preview, preview_service, monkeypatch):
+    """
+    示例变量不符合插件模板变量规则时只跳过该示例，同插件的其他示例照常列出。
+    """
+    from app.schemas.message import (
+        PluginNotificationCatalogEntry,
+        PluginNotificationSample,
+        PluginNotificationType,
+    )
+
+    monkeypatch.setattr(preview_service[0], "_plugin_catalog", lambda: [PluginNotificationCatalogEntry(
+        plugin_id="Assistant", plugin_name="订阅助手", plugin_icon=None, types=(
+            PluginNotificationType(type="bad", name="坏示例", sample=PluginNotificationSample(
+                title="x", variables={"notice": "覆盖"})),
+            PluginNotificationType(type="good", name="好示例"),
+        ),
+    )])
+    options = plugin_preview.get("/system/notification/template/pluginMessage:Assistant/context/options").json()["data"]
+    assert [item["id"] for item in options["items"]] == ["Assistant:good"]
+    request = {"template_type": "pluginMessage", "format": "plain", "template": {}, "context": {"record_id": "Assistant:bad"}}
+    assert plugin_preview.post("/system/notification/template/preview", json=request).status_code == 400
+
+
+def test_plugin_sample_without_template_previews_structured_content(plugin_preview, preview_service):
+    """
+    插件示例在模板未改写正文时按结构化内容生成 Telegram 富文本，声明媒体场景且未自填封面时复用借用记录封面。
+    """
+    preview_service[1].list_template_records.side_effect = None
+    preview_service[1].list_template_records.return_value = (
+        [Subscribe(
+            id=12, name="完成", type="电视剧", season=2,
+            backdrop="https://image.tmdb.org/t/p/w500/borrowed.jpg",
+        )],
+        1,
+    )
+    request = {
+        "template_type": "pluginMessage", "format": "rich", "template": {},
+        "context": {"record_id": "Assistant:pause"},
+    }
+    data = plugin_preview.post("/system/notification/template/preview", json=request).json()["data"]
+    assert data["valid"] is True, data
+    assert data["message"]["format"] == "rich"
+    assert '<img src="https://image.tmdb.org/t/p/w500/borrowed.jpg">' in data["message"]["html"]
+    assert data["variable_values"]["notice"]["image"] == "https://image.tmdb.org/t/p/w500/borrowed.jpg"
+    assert "<table" in data["message"]["html"] and "无资源" in data["message"]["html"]
+
+
+@pytest.mark.parametrize("key", ["pluginMessage:bad-id", "pluginMessage:", "unknown"])
+def test_invalid_template_keys_are_rejected_by_routes(plugin_preview, key):
+    """
+    路径和请求体中的模板键都按同一规则校验。
+    """
+    assert plugin_preview.get(f"/system/notification/template/{key}/context").status_code == 422
+    preview = plugin_preview.post("/system/notification/template/preview", json=_draft(template_type=key))
+    assert preview.status_code == 422
+
+
+def test_unknown_plugin_sample_is_reported(plugin_preview):
+    """
+    选择不存在的示例时返回明确错误，不回退到空上下文。
+    """
+    request = {"template_type": "pluginMessage", "format": "plain", "template": {}, "context": {"record_id": "Assistant:none"}}
+    response = plugin_preview.post("/system/notification/template/preview", json=request)
+    assert response.status_code == 400
+    assert "示例不存在" in response.json()["detail"]

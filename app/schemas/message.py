@@ -2,6 +2,7 @@
 通知、交互消息和推送订阅的数据结构。
 """
 
+import re as _re
 from dataclasses import asdict as _asdict
 from dataclasses import dataclass as _dataclass
 from dataclasses import field as _field
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field, field_validator
 from pydantic import ConfigDict as _ConfigDict
 from pydantic import PrivateAttr as _PrivateAttr
 
+from app.foundation.url import is_safe_http_url as _is_safe_http_url
 from app.schemas.common import JsonData
 from app.schemas.delivery import DeliveryResult as _DeliveryResult
 from app.schemas.notification import ChannelCapabilityManager as _ChannelCapabilityManager
@@ -225,10 +227,48 @@ class NotificationBlock:
 
     :param title: 段落或分节标题，省略时只显示正文
     :param text: 段落正文，省略时只显示标题
+    :param collapsed: 支持折叠的渠道是否折叠显示正文；其他渠道按普通段落显示
     """
 
     title: Optional[str] = None
     text: Optional[str] = None
+    collapsed: bool = False
+
+
+@_dataclass
+class NotificationField:
+    """
+    通知字段行，名称和值均为普通文本。
+
+    :param label: 字段名称
+    :param value: 字段值
+    :param full_width: 是否独占一行；默认与相邻字段两两并排
+    """
+
+    label: str
+    value: str
+    full_width: bool = False
+
+
+@_dataclass
+class NotificationLink:
+    """
+    通知链接，只接受不含凭据的 http(s) 地址。
+
+    :param label: 链接文字
+    :param url: 链接地址
+    :raises ValueError: 地址不是安全的 http(s) 地址
+    """
+
+    label: str
+    url: str
+
+    def __post_init__(self) -> None:
+        """
+        在构造时拒绝渠道会解析出不同目标的地址。
+        """
+        if not _is_safe_http_url(self.url):
+            raise ValueError("通知链接只支持不含凭据的 http(s) 地址")
 
 
 @_dataclass
@@ -236,22 +276,47 @@ class NotificationContent:
     """
     通用结构化通知，由宿主按渠道能力渲染。
 
-    此结构只表达标题与段落，不包含签到等业务规则。
+    版式固定为标题、字段、链接、段落和页脚，不包含签到等业务规则。
 
     :param title: 整条通知的标题
     :param blocks: 按展示顺序排列的通知段落，默认空列表
+    :param fields: 字段行，默认空列表
+    :param links: 链接，默认空列表
+    :param footer: 通知页脚，例如来源说明，默认为空
     """
 
     title: Optional[str] = None
     blocks: List[NotificationBlock] = _field(default_factory=list)
+    fields: List[NotificationField] = _field(default_factory=list)
+    links: List[NotificationLink] = _field(default_factory=list)
+    footer: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """
-        返回普通的标题和段落数据，不包含渠道配置或格式标记。
+        返回普通的标题、字段、链接、段落和页脚数据，不包含渠道配置或格式标记。
 
-        :return: 递归转换后的标题和段落字典
+        仅输出非默认扩展字段（段落省略默认的 ``collapsed=False``，主体省略空 ``fields``、
+        ``links`` 与 ``footer``），保持仅使用标题和段落的既有调用方键集合兼容。
+
+        :return: 递归转换后的字典
         """
-        return _asdict(self)
+        serialized_blocks: List[Dict[str, Any]] = []
+        for block in self.blocks:
+            item: Dict[str, Any] = {"title": block.title, "text": block.text}
+            if block.collapsed:
+                item["collapsed"] = True
+            serialized_blocks.append(item)
+        payload: Dict[str, Any] = {
+            "title": self.title,
+            "blocks": serialized_blocks,
+        }
+        if self.fields:
+            payload["fields"] = [_asdict(field) for field in self.fields]
+        if self.links:
+            payload["links"] = [_asdict(link) for link in self.links]
+        if self.footer is not None:
+            payload["footer"] = self.footer
+        return payload
 
     def render(self, text_format: _NotificationTextFormat) -> str:
         """
@@ -260,10 +325,158 @@ class NotificationContent:
         :param text_format: 渠道声明支持的正文语法
         :return: 已按目标语法转义并排版的通知正文
         """
+        return self._render(text_format.value)
+
+    def plain_text(self) -> str:
+        """
+        生成不含标记和标题的纯文本，供插件作为 text 回退。
+
+        :return: 字段、链接、段落和页脚按行拼接的纯文本
+        """
+        return self._render("plain")
+
+    def _render(self, text_format: str) -> str:
+        """
+        把数据交给无状态文本转换。
+        """
         # 按需加载文本转换，保持普通消息模型导入轻量。
         from app.foundation.text import render_notification as _render_notification
 
-        return _render_notification(self.title, [_asdict(block) for block in self.blocks], text_format.value)
+        return _render_notification(
+            self.title,
+            [_asdict(block) for block in self.blocks],
+            text_format,
+            fields=[_asdict(field) for field in self.fields],
+            links=[_asdict(link) for link in self.links],
+            footer=self.footer,
+        )
+
+
+_NOTICE_TYPE_PATTERN = _re.compile(r"[a-z][a-z0-9_]{0,31}")
+# 插件样本可借用的真实媒体场景，插件通知自身不能作为来源。
+_SAMPLE_MEDIA_SCENES = frozenset({
+    ContentType.SubscribeAdded, ContentType.SubscribeComplete, ContentType.OrganizeSuccess, ContentType.DownloadAdded,
+})
+
+
+def validate_notice_type(value: str) -> str:
+    """
+    校验插件通知类型，类型用于模板中的 ``notice.type`` 分支。
+
+    :param value: 插件声明或发送时传入的通知类型
+    :return: 原样返回的合法类型
+    :raises ValueError: 不是小写字母开头、只含小写字母、数字和下划线的 1 至 32 个字符
+    """
+    if not isinstance(value, str) or not _NOTICE_TYPE_PATTERN.fullmatch(value):
+        raise ValueError("插件通知类型必须以小写字母开头，只含小写字母、数字和下划线，最长 32 个字符")
+    return value
+
+
+@_dataclass
+class PluginNotificationSample:
+    """
+    插件通知类型的预览样本，供通知模板设置页渲染和试发。
+
+    :param title: 样本标题
+    :param text: 样本纯文本正文
+    :param image: 样本图片的 http(s) 地址
+    :param content: 样本结构化内容
+    :param variables: 样本的插件模板变量，规则与发送时的 ``template_vars`` 相同
+    :param media_scene: 借用该既有场景最近一条真实记录生成媒体变量；省略时只用样本数据
+    :raises ValueError: 媒体场景不是四个既有场景之一
+    """
+
+    title: str
+    text: Optional[str] = None
+    image: Optional[str] = None
+    content: Optional[NotificationContent] = None
+    variables: Dict[str, Any] = _field(default_factory=dict)
+    media_scene: Optional[ContentType] = None
+
+    def __post_init__(self) -> None:
+        """
+        在声明时拒绝字段类型错误和不能提供真实媒体记录的场景，使错误留在插件钩子内被隔离。
+        """
+        if not isinstance(self.title, str) or not all(
+            value is None or isinstance(value, str) for value in (self.text, self.image)
+        ):
+            raise ValueError("样本标题必须是字符串，正文和图片为字符串或空")
+        if self.content is not None and not isinstance(self.content, NotificationContent):
+            raise ValueError("样本结构化内容必须是 NotificationContent")
+        if not isinstance(self.variables, dict):
+            raise ValueError("样本变量必须是字典")
+        if self.media_scene is not None and self.media_scene not in _SAMPLE_MEDIA_SCENES:
+            raise ValueError("样本媒体场景只能是订阅添加、订阅完成、下载开始或入库成功")
+
+
+@_dataclass
+class PluginNotificationType:
+    """
+    插件声明的一类通知，由 ``get_notification_types`` 返回。
+
+    :param type: 发送时传入的 ``notice_type``
+    :param name: 设置页展示的类型名称
+    :param description: 类型说明，提示该类型何时发送
+    :param sample: 预览样本；省略时用名称和说明生成
+    :raises ValueError: 类型不符合 :func:`validate_notice_type`
+    """
+
+    type: str
+    name: str
+    description: Optional[str] = None
+    sample: Optional[PluginNotificationSample] = None
+
+    def __post_init__(self) -> None:
+        """
+        在声明时拒绝发送时无法使用的类型和字段类型错误。
+        """
+        validate_notice_type(self.type)
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("插件通知类型名称必须是非空字符串")
+        if self.description is not None and not isinstance(self.description, str):
+            raise ValueError("插件通知类型说明必须是字符串或空")
+        if self.sample is not None and not isinstance(self.sample, PluginNotificationSample):
+            raise ValueError("插件通知类型样本必须是 PluginNotificationSample")
+
+
+@_dataclass(frozen=True)
+class PluginNotificationCatalogEntry:
+    """
+    一个源插件声明的通知类型，由插件运行时投影，供通知模板设置和预览读取。
+
+    :param plugin_id: 源插件 ID，与 ``pluginMessage:<插件ID>`` 覆盖键一致
+    :param plugin_name: 源插件展示名
+    :param plugin_icon: 插件图标引用，原样交给前端展示
+    :param types: 去重后的通知类型声明，保持插件声明顺序
+    """
+
+    plugin_id: str
+    plugin_name: str
+    plugin_icon: Optional[str]
+    types: tuple[PluginNotificationType, ...]
+
+
+class PluginNoticeRef(BaseModel):
+    """
+    插件通知的模板身份，由插件 SDK 填写，不写入消息历史表。
+
+    分身使用源插件 ID 选择模板覆盖，实例 ID 和展示名只供模板区分来源。
+    """
+
+    model_config = _ConfigDict(frozen=True)
+
+    plugin_id: str = Field(description="源插件 ID，选择 pluginMessage:<插件ID> 覆盖")
+    instance_id: str = Field(description="发送通知的插件运行实例 ID，分身与源插件不同")
+    plugin_name: str = Field(default="", description="发送通知的插件实例展示名")
+    type: str = Field(description="插件声明的通知类型")
+
+    @field_validator("type")
+    @classmethod
+    def check_type(cls, value: str) -> str:
+        """
+        与插件声明共用通知类型规则。
+        """
+        return validate_notice_type(value)
 
 
 class Message(BaseModel):
@@ -320,6 +533,9 @@ class Message(BaseModel):
         default="markdown", description="平台富文本格式；缺省为 Markdown，HTML 仅由 Telegram Rich Message 使用",
     )
     rich_content: Optional[NotificationContent] = Field(default=None, description="渠道无关的结构化通知，宿主按能力渲染；text 始终保留为纯文本回退")
+    plugin_notice: Optional[PluginNoticeRef] = Field(
+        default=None, description="插件通知的模板身份；存在时 ctype 为 pluginMessage，由宿主按插件通知模板生成文字",
+    )
     save_history: bool = Field(default=True, description="是否写入消息历史")
     content_generated: bool = Field(
         default=False,

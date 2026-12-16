@@ -40,7 +40,8 @@ from app.application.messaging.template.context import (
     check_episode_range,
     media_display_ids,
 )
-from app.application.messaging.template.render import TemplateRenderError, render_content
+from app.application.messaging.template.plugin import plugin_notice_variables
+from app.application.messaging.template.render import TemplateRenderError, render_content, select_template
 from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
 from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
@@ -57,7 +58,7 @@ from app.schemas.message import Message
 from app.schemas.notification import NotificationTemplate
 from app.schemas.tmdb import TmdbEpisode
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import MUSIC_ENTITY_ALBUM, MediaSource, MediaType, MessageType, SystemConfigKey
+from app.schemas.types import MUSIC_ENTITY_ALBUM, ContentType, MediaSource, MediaType, MessageType, SystemConfigKey
 
 # 专辑名尾部的括号年份标记；重命名模板会独立追加 `({{year}})`，
 # 标签或目录名中自带的尾部年份若不剥离，会生成重复年份的目录名（issue #6355）
@@ -1297,6 +1298,8 @@ class MessageTemplateHelper:
         if isinstance(message, Message) and not message.poster and isinstance(mediainfo, (MediaInfo, MusicInfo)):
             message.poster = mediainfo.get_poster_image() or None
         if MessageTemplateHelper.meets_update_conditions(message, *args, **kwargs):
+            if message.ctype == ContentType.PluginMessage:
+                return MessageTemplateHelper._apply_plugin_template(message, *args, **kwargs)
             return MessageTemplateHelper._apply_template_data(message, *args, **kwargs)
         return message
 
@@ -1360,6 +1363,45 @@ class MessageTemplateHelper:
             helper.set_cache_context({"title": rendered.title, "text": rendered.text}, context)
         except Exception:
             logger.warning(f"通知 {scene} 已生成，插件上下文缓存写入失败")
+        return rendered
+
+    @staticmethod
+    def _apply_plugin_template(message: Message, *args: Any, **kwargs: Any) -> Message:
+        """
+        按通用插件模板及插件覆盖生成文字，未配置或任一步骤失败时保留插件原消息。
+
+        插件已提供的文字和结构化内容就是默认内容，不改写为场景提示，也不清空结构化内容。
+
+        :param message: 带插件通知身份的消息
+        :param args: 首项可为宿主内部的通知事实
+        :param kwargs: 插件传入的媒体对象和模板变量
+        :return: 渲染后的冻结消息，或未修改的插件原消息
+        """
+        ref = message.plugin_notice
+        source = f"{ref.plugin_id}.{ref.type}" if ref else ContentType.PluginMessage.value
+        try:
+            template = MessageTemplateHelper._get_template(message)
+        except Exception:
+            logger.warning(f"插件通知模板 {source} 的配置处理失败，按插件原内容发送")
+            return message
+        if not template.model_fields_set & {"title", "text", "rich_message"}:
+            return message
+        try:
+            helper = TemplateHelper()
+            facts = args[0] if args and isinstance(args[0], NotificationFacts) else None
+            context = helper.notification_builder.build(
+                message.ctype, facts, **{**kwargs, "notice": plugin_notice_variables(message)},
+            )
+            rendered = render_content(message, template, context)
+        except Exception as error:
+            # 插件业务已完成，模板或展示数据异常只影响排版，不能丢失插件原有内容。
+            field = error.diagnostic.field if isinstance(error, TemplateRenderError) else "context"
+            logger.warning(f"插件通知模板 {source} 的 {field} 处理失败，按插件原内容发送")
+            return message
+        try:
+            helper.set_cache_context({"title": rendered.title, "text": rendered.text}, context)
+        except Exception:
+            logger.warning(f"插件通知 {source} 已生成，插件上下文缓存写入失败")
         return rendered
 
     @staticmethod
@@ -1504,19 +1546,19 @@ class MessageTemplateHelper:
     @staticmethod
     def _get_template(message: Message) -> NotificationTemplate:
         """
-        读取当前场景的结构化文字定制。
+        读取当前场景的结构化文字定制，插件通知合并通用模板和源插件的覆盖。
 
         :param message: 用于选择通知场景的业务消息
         :return: 已校验的显式定制字段；未配置返回默认选择
         :raises ValueError: 持久化内容不符合新模型
         """
         templates = get_configured_system_config().get(SystemConfigKey.NotificationTemplates)
-        if templates is None:
+        if templates is None or not message.ctype:
             return NotificationTemplate()
         if not isinstance(templates, dict):
             raise ValueError("通知模板配置必须为对象")
-        scene = message.ctype.value if message.ctype else "unknown"
-        return NotificationTemplate.model_validate(templates.get(scene, {}))
+        plugin_id = message.plugin_notice.plugin_id if message.plugin_notice else None
+        return select_template(templates, message.ctype, plugin_id)
 
 
 class MessageQueueClient:

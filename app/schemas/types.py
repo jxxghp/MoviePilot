@@ -517,7 +517,7 @@ class SystemConfigKey(Enum):
     GithubAuth = "GithubAuth"
     # AI智能体外部MCP服务器配置
     AIAgentMcpServers = "AIAgentMcpServers"
-    # 四场景通知文字模板对象；仅 title/text/rich_message，省略继承默认，空字符串清空；保存必须携带 expected_revision
+    # 通知文字模板对象；键为四个通知场景、pluginMessage 或 pluginMessage:<插件ID>，值仅 title/text/rich_message，省略继承默认，空字符串清空；插件覆盖与 pluginMessage 逐字段合并；保存必须携带 expected_revision
     NotificationTemplates = "NotificationTemplates"
     # 通知中心清理时间
     NotificationClearBefore = "NotificationClearBefore"
@@ -598,6 +598,8 @@ class ContentType(str, Enum):
     OrganizeSuccess = "organizeSuccess"
     # 下载开始(添加下载任务成功)
     DownloadAdded = "downloadAdded"
+    # 声明了通知类型的插件通知，按通用插件模板及该插件的覆盖生成文字
+    PluginMessage = "pluginMessage"
 
 
 # 通知渠道

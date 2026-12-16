@@ -490,13 +490,30 @@ Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` �
 ### 通知文字模板管理
 
 以下 REST 管理入口均要求系统管理员，沿用 `Response` envelope；本次不增加 MCP operation。
-`NotificationTemplates` 仍为单个系统配置项，值为四场景（`organizeSuccess`、`downloadAdded`、
-`subscribeAdded`、`subscribeComplete`）到文字模板对象的映射。对象仅允许 `title`、`text`、
+`NotificationTemplates` 仍为单个系统配置项，值为模板键到文字模板对象的映射。模板键包括四个场景
+（`organizeSuccess`、`downloadAdded`、`subscribeAdded`、`subscribeComplete`）、通用插件通知
+`pluginMessage` 和插件覆盖 `pluginMessage:<插件ID>`。对象仅允许 `title`、`text`、
 `rich_message` 三个字符串字段。自定义富文本固定采用受限 HTML；系统或插件业务消息继承的
 Markdown 在后端保留其内部格式。配置、默认源码、预览与试发请求及响应均不暴露格式标识字段。
 缺省继承代码默认来源，空字符串显式清空，`null`、未知字段、
 未知场景和旧 Python/JSON 源码字符串均拒绝。
 标题和普通正文至少保留一个非空来源，可继承默认；仅提供富文本而显式清空两者的草稿无效。
+
+插件通知模板的规则如下：
+
+- 只有插件发送时指定了 `notice_type`，消息才按插件通知模板生成文字。带附件、原图（`native_image`）或作为交互回复的消息不套用模板。未配置任何插件模板时原样发送插件内容。
+- `<插件ID>` 是源插件 ID，规则与插件实例 ID 相同。分身发送的通知使用源插件的覆盖，插件未安装时也可以保存覆盖。
+- 插件覆盖与 `pluginMessage` 逐字段合并，覆盖中的字段优先。合并后仍须有标题或普通正文来源。
+- 通知类型不单独占用模板键，模板用 `{% if notice.type == 'pause' %}` 分支。
+- 保存时剔除没有任何字段的插件覆盖，整份配置最多 128 个键。
+- 模板渲染或上下文构建失败时发送插件原内容，不改写为场景提示。
+- 模板变量 `notice` 包含 `title`、`text`、`image`、`link`（缺失为空串）、`plugin_id`、`instance_id`、
+  `plugin_name`、`type`，以及结构化内容的 `content_title`、`fields`、`links`、`blocks`、`footer`。插件传入 `mediainfo`
+  或 `meta` 时另有对应的媒体变量，插件的 `template_vars` 放在顶层，同名时优先于宿主默认变量。
+- 自定义 `text` 或 `rich_message` 后，该条通知不再使用结构化内容：Telegram 使用自定义富文本，其他渠道使用
+  标题和普通正文（仅自定义 `rich_message` 时，飞书、Slack、企业微信机器人等其他渠道也会随之回退到普通正文，
+  如需同步调整其他渠道排版请一并编辑 `text`）。只自定义 `title` 时结构化内容保留，其标题替换为自定义标题，
+  Telegram 富文本显示该标题。
 
 - `GET /api/v1/system/setting/NotificationTemplates` 返回 `data: {value}`。通知模板编辑器通过下方 context 接口读取完整配置及其修订标识。
 - `POST /api/v1/system/setting/NotificationTemplates?expected_revision=<revision>` 的 JSON body
@@ -504,12 +521,25 @@ Markdown 在后端保留其内部格式。配置、默认源码、预览与试�
   保存重新校验全部字段、Jinja2 语法和静态 HTML，拒绝没有标题及普通正文来源的配置；在同一短事务核对修订并提交一条配置记录，过期返回 HTTP 409。
   省略修订拒绝保存。通用 `/system/settings` 与 `config.system.update` 更新该项也必须提供
   既有 `expected_revision` 字段，合并操作同样校验最终完整映射，不能绕过约束。
+- `GET /api/v1/system/notification/template/plugin/types` 返回 `{plugins, orphans}`。`plugins` 列出已加载且声明了
+  通知类型的源插件，每项含 `plugin_id`、`plugin_name`、`plugin_icon`、`types: [{type, name, description}]`，
+  以及是否已保存覆盖的 `configured`。`orphans` 列出已保存覆盖、但对应插件未加载或未声明通知类型的插件 ID。
+  插件可以不声明类型而直接发送带 `notice_type` 的通知，此时覆盖仍然生效，删除前应确认。
+- 路径和请求体中的 `template_type` 均接受上述模板键，非法键返回 HTTP 422。插件模板键的 context、options、
+  preview 和 test 规则如下：
+  - 来源是插件声明的示例，`source_label` 为「插件通知示例」。选项 `id` 为 `<插件ID>:<通知类型>`，
+    `label` 为插件名与类型名称。
+  - `pluginMessage` 列出全部插件的示例，`pluginMessage:<插件ID>` 只列该插件的示例。
+  - `query` 按选项名称字面匹配，`media_type` 不参与筛选。
+  - 示例声明了 `media_scene` 时，预览从该场景最近一条真实记录还原元数据和媒体信息，按插件通知的方式生成
+    媒体变量，不带入该场景专属的站点、季集等变量。变量不合法的示例不列出。
+  - 插件覆盖的草稿与已保存的 `pluginMessage` 逐字段合并后预览和试发。
 - `GET /api/v1/system/notification/template/{template_type}/context` 返回 `defaults`、`source_label`
   和当下为空的变量路径目录 `variables: []`；用户选择记录或填写上下文后，预览响应的 `variables`
   根据实际安全变量值生成。目录不含示例、变量说明或类型标签，也不列出缺失或值为 `null` 的路径。
   每个场景固定使用各自来源，`source_label` 只用于展示来源名称，不提供来源切换参数。
   默认模板由代码维护，不写回用户配置。响应同时返回
-  `configuration: {value, revision}`，其中 `value` 为四场景完整已保存配置，未配置时为 JSON `null`；
+  `configuration: {value, revision}`，其中 `value` 为全部模板键的完整已保存配置，未配置时为 JSON `null`；
   `revision` 从同一次读取的原始持久值生成，`value` 只导出三字段配置。打开编辑器仅需此请求初始化配置和上下文，不再单独查询 `/system/setting/NotificationTemplates`；保存仍提交完整映射并携带该修订号。
   记录列表与预览继续独立查询，初始化不会自动渲染或投递。
   仅管理员可用；有真实记录时另返回 `default_record: {id, label, media_type?}`，与列表选项共用结构。
