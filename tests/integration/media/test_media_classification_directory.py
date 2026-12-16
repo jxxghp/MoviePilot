@@ -19,12 +19,15 @@ from app.application.directory import (
     normalize_directory_system_config_value,
     reset_directory_classification_resolver,
 )
+from app.application.transfer.workflow import TransferTask
 from app.chain.download.subtitle import DownloadSubtitleOwner
+from app.chain.transfer.filter import FileFilterMixin
 from app.chain.transfer.workflow import TransferWorkflowOwner
 from app.domain.classification.validation import (
     validate_classification_category_path,
 )
 from app.domain.context import MediaInfo, MusicInfo
+from app.domain.metainfo import MetaInfo
 from app.modules.filemanager.transhandler import TransHandler
 from app.schemas.category import (
     ClassificationCategory,
@@ -32,6 +35,7 @@ from app.schemas.category import (
     ClassificationResult,
     ClassificationSelection,
 )
+from app.schemas.file import FileItem
 from app.schemas.system import TransferDirectoryConf
 from app.schemas.types import MediaType, SystemConfigKey
 
@@ -116,15 +120,14 @@ def directory_resolver() -> ClassificationCategoryResolver:
     """
     装配并在用例后清理目录分类解析器。
     """
-    resolver = ClassificationCategoryResolver(
-        _PolicyProvider(
-            _policy(
-                _category("tv.anime.jp", "电视剧", ["动漫", "日番"]),
-                _category("movie.animation", "电影", ["动画"]),
-                _category("music.live", "音乐", ["音乐", "现场"]),
-            )
-        )
+    policy = _policy(
+        _category("tv.anime.jp", "电视剧", ["动漫", "日番"]),
+        _category("movie.animation", "电影", ["动画"]),
+        _category("music.live", "音乐", ["音乐", "现场"]),
+        _category("music.default", "音乐", ["Music"]),
     )
+    policy.fallbacks["音乐"] = "music.default"
+    resolver = ClassificationCategoryResolver(_PolicyProvider(policy))
     previous = configure_directory_classification_resolver(resolver)
     yield resolver
     reset_directory_classification_resolver(previous)
@@ -474,6 +477,86 @@ def test_directory_media_type_aliases_match_consistently(
     assert helper.matches_media(TransferDirectoryConf(media_type="tv"), media)
     assert helper.matches_media(TransferDirectoryConf(media_type="电视剧"), media)
     assert not helper.matches_media(TransferDirectoryConf(media_type="movie"), media)
+
+
+@pytest.mark.parametrize("fixed_category", [True, False])
+def test_unclassified_music_uses_default_for_download_and_transfer(
+    directory_resolver: ClassificationCategoryResolver,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fixed_category: bool,
+) -> None:
+    """
+    只有种子标题的音乐和无分类的下载历史都能使用策略中已启用的默认分类。
+    """
+    download_root = tmp_path / "Download"
+    if fixed_category:
+        download_root /= "Music"
+    library_root = tmp_path / "Library"
+    download_root.mkdir(parents=True)
+    directory = TransferDirectoryConf(
+        media_type="音乐",
+        media_category_id="music.default" if fixed_category else None,
+        media_category="Music" if fixed_category else None,
+        download_path=str(download_root),
+        library_path=str(library_root),
+        monitor_type="monitor",
+        download_category_folder=not fixed_category,
+        library_category_folder=not fixed_category,
+    )
+    monkeypatch.setattr(DirectoryHelper, "get_dirs", staticmethod(lambda: [directory]))
+    meta = MetaInfo("Fish Leong- Courage 2000", mtype=MediaType.MUSIC)
+    media = MusicInfo.from_meta(meta)
+    media.classification = ClassificationResult(state="not_evaluated")
+
+    expected_download = download_root if fixed_category else download_root / "Music"
+    assert DownloadSubtitleOwner._resolve_media_download_dir(media) == ("local", expected_download, "")
+
+    # 旧下载记录可能只保存标题等字段，整理时仍需从当前策略解析目录。
+    saved_music = media.to_dict()
+    saved_music.pop("classification")
+    restored_media = MusicInfo.from_dict(saved_music)
+    source = expected_download / "08 昨天.flac"
+    selected = DirectoryHelper(directory_resolver).get_dir(
+        restored_media, storage="local", src_path=source,
+    )
+    assert selected is directory
+    task = TransferTask(
+        fileitem=FileItem(storage="local", path=str(source), type="file"),
+        mediainfo=restored_media,
+        target_directory=selected,
+    )
+    assert FileFilterMixin._transfer_validation_error(task) is None
+    expected_library = library_root if fixed_category else library_root / "Music"
+    assert TransHandler.get_dest_dir(restored_media, selected) == expected_library
+
+
+def test_music_default_keeps_existing_category(
+    directory_resolver: ClassificationCategoryResolver,
+) -> None:
+    """
+    人工分类或旧版路径仍由原始分类决定目标目录。
+    """
+    helper = DirectoryHelper(directory_resolver)
+    media = MusicInfo(title="现场录音", library_category="自定义")
+    assert helper.resolve_media_category(media).path == ("自定义",)
+
+    media.classification = ClassificationResult(
+        effective=ClassificationSelection(category_id="music.live", source="manual"),
+    )
+    assert helper.resolve_media_category(media).path == ("音乐", "现场")
+
+
+@pytest.mark.parametrize("fallbacks", [{}, {"音乐": "music.disabled"}])
+def test_music_default_requires_enabled_policy_category(fallbacks: dict[str, str]) -> None:
+    """
+    只有活动策略明确启用的默认分类才能用于缺少分类的音乐。
+    """
+    policy = _policy(_category("music.disabled", "音乐", ["Music"], enabled=False))
+    policy.fallbacks.update(fallbacks)
+    helper = DirectoryHelper(ClassificationCategoryResolver(_PolicyProvider(policy)))
+
+    assert not helper.resolve_media_category(MusicInfo(title="勇气")).usable
 
 
 def test_library_path_uses_current_multilevel_path_without_duplicate_type_root(
