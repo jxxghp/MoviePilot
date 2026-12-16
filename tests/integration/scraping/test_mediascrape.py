@@ -432,6 +432,47 @@ def test_scrape_nfo_success_records_refresh(nfo_context, monkeypatch) -> None:
     ]
 
 
+def test_scrape_episode_nfo_records_season_episode(nfo_context, monkeypatch) -> None:
+    """
+    单集 NFO 成功保存后，刷新项携带季集号供媒体服务器兜底定位。
+    """
+    chain = nfo_context.media_chain
+    chain.scraping_policies.option.return_value = ScrapingOption(
+        "episode", "nfo", ScrapingPolicy.MISSINGONLY
+    )
+    chain.storagechain.get_file_item.return_value = None
+    nfo_context.mediainfo = MediaInfo(title="Show", year="2026")
+    fileitem = FileItem(
+        path="/tv/Show/Season 1/S01E01.mkv", name="S01E01.mkv", type="file", storage="local"
+    )
+    parent = FileItem(path="/tv/Show/Season 1", name="Season 1", type="dir", storage="local")
+    submit = MagicMock()
+    monkeypatch.setattr(chain, "_submit_mediaserver_refresh", submit)
+
+    with chain._nfo_refresh_batch():
+        chain._scrape_nfo_generic(
+            fileitem,
+            MetaInfo("Show S01E01"),
+            nfo_context.mediainfo,
+            ScrapingTarget.EPISODE,
+            parent_fileitem=parent,
+            season_number=1,
+            episode_number=1,
+        )
+
+    submit.assert_called_once()
+    assert submit.call_args.args[0] == [
+        RefreshMediaItem(
+            title="Show",
+            year="2026",
+            type=MediaType.TV,
+            season=1,
+            episode=1,
+            target_path=Path("/tv/Show/Season 1/S01E01.mkv"),
+        )
+    ]
+
+
 def test_scrape_nfo_save_failure_skips_refresh(nfo_context, monkeypatch) -> None:
     """
     NFO 保存失败时不提交媒体服务器刷新请求。

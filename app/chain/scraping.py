@@ -545,6 +545,8 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             current_fileitem: _SchemaFileItem,
             mediainfo: MediaInfo,
             item_type: ScrapingTarget,
+            season: Optional[int] = None,
+            episode: Optional[int] = None,
     ) -> None:
         """
         记录成功写入 NFO 的媒体，供批次结束时通知媒体服务器刷新条目。
@@ -552,6 +554,8 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         :param current_fileitem: NFO 对应的媒体文件或目录项
         :param mediainfo: 媒体信息
         :param item_type: 刮削目标类型
+        :param season: 季编号，用于剧集或分集定位
+        :param episode: 集编号，用于分集定位
         """
         batch = _NFO_REFRESH_BATCH.get()
         if (
@@ -577,6 +581,8 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             title=mediainfo.title,
             year=mediainfo.year,
             type=media_type,
+            season=season,
+            episode=episode,
             target_path=Path(current_fileitem.path),
         ))
 
@@ -1436,7 +1442,13 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             )
             if nfo_content:
                 self._save_file(fileitem=base_item, path=nfo_path, content=nfo_content)
-                self._record_nfo_refresh(current_fileitem, mediainfo, item_type)
+                self._record_nfo_refresh(
+                    current_fileitem,
+                    mediainfo,
+                    item_type,
+                    season=season_number,
+                    episode=episode_number,
+                )
             else:
                 logger.warn(f"{nfo_path.name} NFO 文件生成失败！")
 

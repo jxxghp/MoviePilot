@@ -2,7 +2,8 @@
 Jellyfin 条目级元数据刷新回归测试。
 
 覆盖整剧/电影按标题定位、单集文件精确匹配、季/剧集目录范围匹配、
-Episode 定位失败回退、NFO 保存器降级与失败去重，不发起真实网络请求。
+多版本媒体源路径匹配、季集号兜底、Episode 定位失败回退、NFO 保存器降级与失败去重，
+不发起真实网络请求。
 """
 
 from pathlib import Path
@@ -22,6 +23,7 @@ SEASON2_DIR = f"{SERIES_DIR}/Season 2"
 EP101 = f"{SEASON1_DIR}/妄想学生会 S01E01 - 1080p.mkv"
 EP201 = f"{SEASON2_DIR}/妄想学生会 S02E01 - 1080p.mkv"
 EP202 = f"{SEASON2_DIR}/妄想学生会 S02E02 - 1080p.mkv"
+EP202_ENCORE = f"{SEASON2_DIR}/妄想学生会 S02E02 - Encore.Ver.mkv"
 
 
 def _series_items() -> list[dict]:
@@ -34,6 +36,29 @@ def _series_items() -> list[dict]:
         {"Id": "ep-101", "Path": EP101},
         {"Id": "ep-201", "Path": EP201},
         {"Id": "ep-202", "Path": EP202},
+    ]
+
+
+def _typed_series_items() -> list[dict]:
+    """
+    模拟带类型、季集号与多版本 MediaSources 的 Jellyfin 条目。
+    """
+    return [
+        {"Id": "season-1", "Type": "Season", "IndexNumber": 1, "Path": SEASON1_DIR},
+        {"Id": "season-2", "Type": "Season", "IndexNumber": 2, "Path": SEASON2_DIR},
+        {
+            "Id": "ep-101", "Type": "Episode", "IndexNumber": 1, "ParentIndexNumber": 1,
+            "Path": EP101, "MediaSources": [{"Path": EP101}],
+        },
+        {
+            "Id": "ep-201", "Type": "Episode", "IndexNumber": 1, "ParentIndexNumber": 2,
+            "Path": EP201, "MediaSources": [{"Path": EP201}],
+        },
+        {
+            "Id": "ep-202", "Type": "Episode", "IndexNumber": 2, "ParentIndexNumber": 2,
+            "Path": EP202,
+            "MediaSources": [{"Path": EP202}, {"Path": EP202_ENCORE}],
+        },
     ]
 
 
@@ -246,6 +271,95 @@ def test_season_dir_refreshes_season_and_episodes(monkeypatch: pytest.MonkeyPatc
     assert result is True
     assert post.call_count == 3
     assert {c.args[0].rstrip("/").split("/")[-2] for c in post.call_args_list} == {"season-2", "ep-201", "ep-202"}
+
+
+def test_multiversion_secondary_path_matches_episode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    多版本分集的第二版文件路径通过 MediaSources 匹配到同一 Episode，不退回整库扫描。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_items(monkeypatch, _typed_series_items())
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, target_path=Path(EP202_ENCORE),
+        ),
+    ])
+
+    assert result is True
+    post.assert_called_once()
+    assert post.call_args.args[0] == "http://jellyfin.local:8096/Items/ep-202/Refresh"
+
+
+def test_path_mismatch_falls_back_to_season_episode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    重新整理改名后路径尚未同步时，按季号与集号定位目标 Episode。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_items(monkeypatch, _typed_series_items())
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2, episode=1,
+            target_path=Path(f"{SEASON2_DIR}/妄想学生会 S02E01 - 重命名.mkv"),
+        ),
+    ])
+
+    assert result is True
+    post.assert_called_once()
+    assert post.call_args.args[0] == "http://jellyfin.local:8096/Items/ep-201/Refresh"
+
+
+def test_season_fallback_refreshes_season_and_its_episodes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    季级 NFO 路径未同步且无集号时，按季号匹配该季及其全部分集。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_items(monkeypatch, _typed_series_items())
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2,
+            target_path=Path(f"{SERIES_DIR}/Season 02 旧目录"),
+        ),
+    ])
+
+    assert result is True
+    assert post.call_count == 3
+    assert {c.args[0].rstrip("/").split("/")[-2] for c in post.call_args_list} == {
+        "season-2", "ep-201", "ep-202",
+    }
+
+
+def test_season_episode_fallback_miss_falls_back_to_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    路径与季集号都定位不到时不强制刷新剧集，退回整库扫描。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_items(monkeypatch, _typed_series_items())
+    post = Mock(return_value=_Response(204))
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2, episode=99,
+            target_path=Path(f"{SEASON2_DIR}/妄想学生会 S02E99 - 1080p.mkv"),
+        ),
+    ])
+
+    assert result is True
+    post.assert_called_once()
+    assert post.call_args.args[0] == "http://jellyfin.local:8096/Library/Refresh"
 
 
 def test_series_dir_refreshes_all_seasons_and_episodes(monkeypatch: pytest.MonkeyPatch) -> None:
