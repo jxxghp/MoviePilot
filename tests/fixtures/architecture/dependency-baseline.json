@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11511,
-  "edge_sha256": "a351fec1fc4d4f699cd3f5544b5c49c00d67f54f4c82ee99e1d08c64d0d60a1a",
+  "edge_count": 11512,
+  "edge_sha256": "41a936deb520e0ffca032366821ccb886cdfeb1b9aed55a1cee31bd594453e2f",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4163,6 +4163,7 @@
     "app.application.messaging.agent -> app.application.messaging.webagent.events",
     "app.application.messaging.agent -> app.application.messaging.webagent.stream",
     "app.application.messaging.agent -> app.runtime",
+    "app.application.messaging.agent -> app.runtime.cache",
     "app.application.messaging.agent -> app.runtime.execution",
     "app.application.messaging.agent -> app.runtime.log",
     "app.application.messaging.agent -> app.runtime.tasks",

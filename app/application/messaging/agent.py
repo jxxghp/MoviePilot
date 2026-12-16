@@ -7,6 +7,7 @@ import base64
 import copy
 import hashlib
 import json
+import math
 import mimetypes
 import re
 import shutil
@@ -31,6 +32,7 @@ from typing import (
 )
 
 import aiofiles
+from anyio import Path as AsyncPath
 
 from app.application import agent as agent_application
 from app.application.agent import is_audio_input_available, transcribe_audio
@@ -53,6 +55,7 @@ from app.application.messaging.chat import (
 from app.application.messaging.interaction import agent as agent_interaction
 from app.application.messaging.router import has_pending_interaction
 from app.application.messaging.webagent import events as web_agent_events
+from app.runtime.cache import AsyncCacheBackend, AsyncFileCache
 from app.runtime.execution import run_in_threadpool
 from app.runtime.log import logger
 from app.runtime.tasks import get_task_registry
@@ -130,6 +133,9 @@ WEB_AGENT_SESSION_PREFIX = "web-agent:"
 WEB_AGENT_SOURCE = "web-agent"
 WEB_AGENT_FILE_TTL_SECONDS = 6 * 60 * 60
 WEB_AGENT_FILE_MAX_ITEMS = 256
+_WEB_AGENT_FILE_PREFIX = "message/agent/file/"
+_WEB_AGENT_FILE_REGION = "agent_file_registry"
+_WEB_AGENT_FILE_ID = re.compile(r"[0-9a-f]{32}")
 WEB_AGENT_UPLOAD_MAX_BYTES = 32 * 1024 * 1024
 WEB_AGENT_UPLOAD_CHUNK_SIZE = 1024 * 1024
 WEB_AGENT_AUDIO_CONVERSION_TIMEOUT_SECONDS = 60.0
@@ -140,7 +146,6 @@ WEB_AGENT_STREAM_HEARTBEAT_SECONDS = 15.0
 WEB_AGENT_STREAM_COALESCE_SECONDS = 0.03
 WEB_AGENT_STREAM_COALESCE_MAX_CHARS = 256
 WEB_AGENT_STREAM_QUEUE_MAX_SIZE = 64
-_WEB_AGENT_FILE_REGISTRY: dict[str, dict[str, Any]] = {}
 _web_agent_message_handler: Optional[Callable[..., object]] = None
 _web_agent_session_binder: Optional[Callable[[str, str], None]] = None
 
@@ -688,6 +693,7 @@ async def get_web_agent_upload_dir(
 
     :param user: 当前登录用户
     :param session_id: 前端会话标识
+    :param service: 可注入的会话归属校验服务
     :return: 已创建的临时附件目录
     """
     server_session_id = await build_web_agent_session_id_async(
@@ -730,28 +736,51 @@ async def save_web_agent_upload(upload_file: WebAgentUpload, target_path: Path) 
     return WebAgentUploadResult(size=size, sha256=digest.hexdigest())
 
 
-def cleanup_web_agent_file_registry() -> None:
+def _decode_web_agent_file_entry(payload: bytes) -> Optional[dict[str, Any]]:
     """
-    清理过期或过量的 Web Agent 临时附件引用。
-    """
-    now = time.time()
-    expired_ids = [
-        file_id
-        for file_id, info in _WEB_AGENT_FILE_REGISTRY.items()
-        if now - info.get("created_at", now) > WEB_AGENT_FILE_TTL_SECONDS
-    ]
-    for file_id in expired_ids:
-        _WEB_AGENT_FILE_REGISTRY.pop(file_id, None)
+    解析本地附件元数据，拒绝缺失归属或字段不完整的记录。
 
-    overflow = len(_WEB_AGENT_FILE_REGISTRY) - WEB_AGENT_FILE_MAX_ITEMS
-    if overflow <= 0:
-        return
-    sorted_items = sorted(
-        _WEB_AGENT_FILE_REGISTRY.items(),
-        key=lambda item: item[1].get("created_at", 0),
-    )
-    for file_id, _ in sorted_items[:overflow]:
-        _WEB_AGENT_FILE_REGISTRY.pop(file_id, None)
+    :param payload: 临时附件登记文件的 JSON 字节
+    :return: 可用于校验归属和有效期的元数据
+    """
+    try:
+        entry = json.loads(payload)
+    except ValueError:
+        return None
+    if not isinstance(entry, dict):
+        return None
+    created_at = entry.get("created_at")
+    if not isinstance(created_at, (int, float)) or not 0 < created_at < math.inf:
+        return None
+    if not all(isinstance(entry.get(key), str) for key in ("path", "name", "mime_type", "owner_id")):
+        return None
+    return entry
+
+
+async def _prune_web_agent_file_entries(cache: AsyncCacheBackend, now: float) -> None:
+    """
+    回收过期或超出容量的本地附件引用。并发回收不影响单个引用的有效期检查。
+
+    :param cache: 与本地附件共用临时目录的缓存后端
+    :param now: 当前 Unix 时间戳
+    """
+    current = []
+    cutoff = now - WEB_AGENT_FILE_TTL_SECONDS
+    try:
+        async for file_id, payload in cache.items(region=_WEB_AGENT_FILE_REGION):
+            if not _WEB_AGENT_FILE_ID.fullmatch(file_id):
+                continue
+            entry = _decode_web_agent_file_entry(payload)
+            if entry is None or entry["created_at"] < cutoff:
+                await cache.delete(file_id, region=_WEB_AGENT_FILE_REGION)
+            else:
+                current.append((entry["created_at"], file_id))
+        overflow = len(current) - WEB_AGENT_FILE_MAX_ITEMS
+        if overflow > 0:
+            for _, file_id in sorted(current)[:overflow]:
+                await cache.delete(file_id, region=_WEB_AGENT_FILE_REGION)
+    except OSError as err:
+        logger.debug("WebAgent 清理附件引用未完成: %s", err)
 
 
 def guess_web_agent_attachment_kind(mime_type: Optional[str], fallback: str = "file") -> str:
@@ -840,7 +869,7 @@ def build_web_agent_input_attachments(
     return attachments
 
 
-def register_web_agent_file(
+async def register_web_agent_file(
     file_path: Optional[str],
     file_name: Optional[str] = None,
     kind: Optional[str] = None,
@@ -849,7 +878,7 @@ def register_web_agent_file(
     owner_id: str,
 ) -> Optional[dict[str, Any]]:
     """
-    注册 Web Agent 本地附件并返回前端可访问的短期下载地址。
+    持久化 Web Agent 本地附件的短期引用，供同实例的进程读取。
 
     :param file_path: 本地文件路径
     :param file_name: 前端展示文件名
@@ -862,31 +891,83 @@ def register_web_agent_file(
     if not file_path or not normalized_owner_id:
         return None
     try:
-        resolved_path = Path(file_path).expanduser().resolve(strict=True)
+        source_path = await AsyncPath(file_path).expanduser()
+        resolved_path = await source_path.resolve(strict=True)
+        if not await resolved_path.is_file():
+            return None
+        size = (await resolved_path.stat()).st_size
     except OSError:
         return None
-    if not resolved_path.is_file():
-        return None
 
-    cleanup_web_agent_file_registry()
     file_id = uuid.uuid4().hex
     display_name = file_name or resolved_path.name
     resolved_mime_type = mime_type or mimetypes.guess_type(display_name or str(resolved_path))[0]
-    file_url = f"message/agent/file/{file_id}"
-    _WEB_AGENT_FILE_REGISTRY[file_id] = {
-        "path": resolved_path,
+    file_url = f"{_WEB_AGENT_FILE_PREFIX}{file_id}"
+    now = time.time()
+    entry = {
+        "path": str(resolved_path),
         "name": display_name,
         "mime_type": resolved_mime_type or "application/octet-stream",
         "owner_id": normalized_owner_id,
-        "created_at": time.time(),
+        "created_at": now,
     }
+    try:
+        cache = AsyncFileCache(local_only=True)
+        await cache.set(file_id, json.dumps(entry).encode("utf-8"), region=_WEB_AGENT_FILE_REGION)
+    except OSError as err:
+        logger.warning("WebAgent 保存附件引用失败: %s", err)
+        return None
+    await _prune_web_agent_file_entries(cache, now)
     return {
         "kind": kind or guess_web_agent_attachment_kind(resolved_mime_type),
         "url": file_url,
         "download_url": file_url,
         "name": display_name,
         "mime_type": resolved_mime_type,
-        "size": resolved_path.stat().st_size,
+        "size": size,
+    }
+
+
+async def store_web_agent_upload(
+    upload_file: WebAgentUpload,
+    filename: Optional[str],
+    mime_type: Optional[str],
+    upload_dir: Path,
+    *,
+    owner_id: str,
+) -> Optional[dict[str, Any]]:
+    """
+    保存已鉴权会话的上传附件，并在文件和引用都可用后返回描述。
+
+    :param upload_file: 上传内容流
+    :param filename: 上传请求提供的文件名
+    :param mime_type: 已知 MIME 类型
+    :param upload_dir: 已校验会话归属且已创建的目录
+    :param owner_id: 当前认证主体的账号标识
+    :return: 可用于发送消息和下载的附件描述，登记失败时返回 None
+    :raises WebAgentUploadTooLargeError: 上传超过单文件大小上限
+    """
+    resolved_mime_type = mime_type or mimetypes.guess_type(filename or "")[0]
+    safe_name = sanitize_web_agent_upload_name(filename, resolved_mime_type)
+    target_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+    upload_result = await save_web_agent_upload(upload_file, target_path)
+    attachment = await register_web_agent_file(
+        str(target_path),
+        file_name=safe_name,
+        kind=guess_web_agent_attachment_kind(resolved_mime_type),
+        mime_type=resolved_mime_type,
+        owner_id=owner_id,
+    )
+    if attachment is None:
+        await AsyncPath(target_path).unlink(missing_ok=True)
+        return None
+    return {
+        **attachment,
+        "ref": attachment["url"],
+        "local_path": str(target_path),
+        "status": "ready",
+        "size": upload_result.size,
+        "sha256": upload_result.sha256,
     }
 
 
@@ -1033,45 +1114,33 @@ async def prepare_web_agent_audio_attachment_path_async(voice_path: str) -> Path
         return source_path
 
 
-def _get_web_agent_file_entry(ref: str, *, owner_id: str) -> Optional[tuple[str, dict[str, Any]]]:
+async def get_web_agent_registered_file(ref: str, *, owner_id: str) -> Optional[dict[str, Any]]:
     """
-    从进程中的附件登记表核对当前用户和有效期。
+    从本地登记表读取属于当前用户且仍有效的临时附件。
 
     :param ref: message/agent/file/{file_id} 形式的短期引用
     :param owner_id: 请求附件的用户 ID
-    :return: 已核对的文件 ID 和登记信息
+    :return: 已核对的文件路径和登记信息
     """
     normalized_owner_id = str(owner_id).strip()
     normalized_ref = (ref or "").strip()
-    prefix = "message/agent/file/"
-    if not normalized_owner_id or not normalized_ref.startswith(prefix):
+    file_id = normalized_ref.removeprefix(_WEB_AGENT_FILE_PREFIX)
+    if not normalized_owner_id or file_id == normalized_ref or not _WEB_AGENT_FILE_ID.fullmatch(file_id):
         return None
 
-    cleanup_web_agent_file_registry()
-    file_id = normalized_ref[len(prefix) :].split("/", 1)[0]
-    file_info = _WEB_AGENT_FILE_REGISTRY.get(file_id)
-    if not file_info or file_info.get("owner_id") != normalized_owner_id:
+    try:
+        payload = await AsyncFileCache(local_only=True).get(file_id, region=_WEB_AGENT_FILE_REGION)
+        entry = _decode_web_agent_file_entry(payload) if payload is not None else None
+        if entry is None or entry["owner_id"] != normalized_owner_id:
+            return None
+        if entry["created_at"] < time.time() - WEB_AGENT_FILE_TTL_SECONDS:
+            return None
+        file_path = Path(entry["path"])
+        if await AsyncPath(file_path).is_file():
+            return {**entry, "path": file_path}
+    except (OSError, ValueError):
         return None
-    return file_id, file_info
-
-
-def get_web_agent_registered_file(ref: str, *, owner_id: str) -> Optional[dict[str, Any]]:
-    """
-    根据前端附件引用读取当前用户登记的 WebAgent 临时文件。
-
-    :param ref: message/agent/file/{file_id} 形式的短期引用
-    :param owner_id: 请求读取附件的用户 ID
-    :return: 可读取的文件登记信息
-    """
-    entry = _get_web_agent_file_entry(ref, owner_id=owner_id)
-    if entry is None:
-        return None
-    file_id, file_info = entry
-    file_path = Path(file_info["path"])
-    if not file_path.exists() or not file_path.is_file():
-        _WEB_AGENT_FILE_REGISTRY.pop(file_id, None)
-        return None
-    return file_info
+    return None
 
 
 def _web_agent_image_mime_type(content: bytes) -> Optional[str]:
@@ -1106,13 +1175,13 @@ async def resolve_web_agent_uploaded_images(refs: list[str], *, owner_id: str) -
         if remaining <= 0:
             break
         relative_path = ref.strip().lstrip("/").removeprefix("api/v1/")
-        if not re.fullmatch(r"message/agent/file/[0-9a-f]{32}", relative_path):
+        if not relative_path.startswith(_WEB_AGENT_FILE_PREFIX):
             continue
-        entry = _get_web_agent_file_entry(relative_path, owner_id=owner_id)
+        entry = await get_web_agent_registered_file(relative_path, owner_id=owner_id)
         if entry is None:
             continue
         try:
-            async with aiofiles.open(entry[1]["path"], "rb") as source:
+            async with aiofiles.open(entry["path"], "rb") as source:
                 content = await source.read(remaining + 1)
         except OSError:
             continue
@@ -1124,13 +1193,13 @@ async def resolve_web_agent_uploaded_images(refs: list[str], *, owner_id: str) -
     return encoded
 
 
-def resolve_web_agent_audio_refs(
+async def resolve_web_agent_audio_refs(
     audio_refs: list[str],
     *,
     owner_id: str,
 ) -> list[tuple[str, Path, str]]:
     """
-    在调用协程中解析当前用户的音频引用，返回不依赖登记表的文件快照。
+    读取当前用户的音频引用，返回可在线程池中使用的文件快照。
 
     :param audio_refs: 前端提交的临时音频引用
     :param owner_id: 请求转写音频的用户 ID
@@ -1138,7 +1207,7 @@ def resolve_web_agent_audio_refs(
     """
     audio_files = []
     for audio_ref in audio_refs:
-        file_info = get_web_agent_registered_file(audio_ref, owner_id=owner_id)
+        file_info = await get_web_agent_registered_file(audio_ref, owner_id=owner_id)
         if not file_info:
             logger.warning("WebAgent 语音引用不存在或已过期: ref=%s", audio_ref)
             continue
@@ -1154,8 +1223,7 @@ def transcribe_web_agent_audio_files(
     """
     转写 WebAgent 上传的本地录音附件。
 
-    文件信息已在调用协程中从短期登记表解析，阻塞文件读取和 provider 调用可在
-    worker 中执行，避免跨线程访问登记表。
+    根据已核对归属的文件快照读取音频并调用语音识别服务。
     """
     if not audio_files:
         return None
@@ -1193,7 +1261,7 @@ async def transcribe_web_agent_audio_input(
     :param owner_id: 请求转写音频的用户 ID
     :return: 合并后的转写文本，没有可转写内容时返回 None
     """
-    audio_files = resolve_web_agent_audio_refs(audio_refs, owner_id=owner_id)
+    audio_files = await resolve_web_agent_audio_refs(audio_refs, owner_id=owner_id)
     if not audio_files:
         return None
     return await asyncio.to_thread(transcribe_web_agent_audio_files, audio_files)
@@ -1497,18 +1565,16 @@ async def resolve_and_save_web_agent_choice_v2(
     return result, selection_message_id, committed
 
 
-def build_web_agent_message_events(
+async def build_web_agent_message_events_async(
     message: Message,
     *,
     owner_id: str,
-    prepared_audio_path: Optional[Path] = None,
 ) -> list[dict[str, Any]]:
     """
-    将 Agent 工具通知转换为当前用户的 Web SSE 事件。
+    将 Agent 工具通知转换为当前用户的 Web SSE 事件，异步转码和登记本地附件。
 
     :param message: 工具产生的通知消息
     :param owner_id: 当前接收通知的用户 ID
-    :param prepared_audio_path: 已准备好的语音文件路径
     :return: 前端可直接应用到当前助手消息的事件列表
     """
     events = []
@@ -1525,7 +1591,7 @@ def build_web_agent_message_events(
         image_path = Path(image_ref).expanduser()
         attachment = None
         if not image_ref.startswith(("http://", "https://", "data:", "blob:")):
-            attachment = register_web_agent_file(
+            attachment = await register_web_agent_file(
                 image_ref,
                 file_name=Path(image_ref).name,
                 kind="image",
@@ -1540,8 +1606,8 @@ def build_web_agent_message_events(
         events.append({"type": "attachment", "attachment": attachment})
 
     if message.voice_path:
-        audio_path = prepared_audio_path or Path(message.voice_path)
-        attachment = register_web_agent_file(
+        audio_path = await prepare_web_agent_audio_attachment_path_async(message.voice_path)
+        attachment = await register_web_agent_file(
             str(audio_path),
             file_name=audio_path.name,
             kind="audio",
@@ -1552,7 +1618,7 @@ def build_web_agent_message_events(
             events.append({"type": "attachment", "attachment": attachment})
 
     if message.file_path:
-        attachment = register_web_agent_file(
+        attachment = await register_web_agent_file(
             message.file_path,
             file_name=message.file_name or Path(message.file_path).name,
             owner_id=owner_id,
@@ -1561,28 +1627,6 @@ def build_web_agent_message_events(
             events.append({"type": "attachment", "attachment": attachment})
 
     return events
-
-
-async def build_web_agent_message_events_async(
-    message: Message,
-    *,
-    owner_id: str,
-) -> list[dict[str, Any]]:
-    """
-    异步构造当前用户的 WebAgent 通知，确保语音转码不占用事件循环。
-
-    :param message: 工具产生的通知消息
-    :param owner_id: 当前接收通知的用户 ID
-    :return: 前端可直接应用到当前助手消息的事件列表
-    """
-    prepared_audio_path = None
-    if message.voice_path:
-        prepared_audio_path = await prepare_web_agent_audio_attachment_path_async(message.voice_path)
-    return build_web_agent_message_events(
-        message,
-        owner_id=owner_id,
-        prepared_audio_path=prepared_audio_path,
-    )
 
 
 def build_web_agent_display_message_from_events(

@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -24,6 +25,7 @@ from app.api.endpoints import download as download_endpoint
 from app.application.messaging import agent as web_agent
 from app.application.messaging.chat import AgentChatService
 from app.db.models.agentchat import AgentChat
+from app.runtime.cache import AsyncFileCache, FileCache
 
 
 @pytest.mark.parametrize("method,path,payload", [
@@ -304,7 +306,7 @@ def test_web_agent_upload_response_includes_complete_sha256(tmp_path, monkeypatc
             sha256="bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721",
         )
 
-    def register(*_args, **_kwargs):
+    async def register(*_args, **_kwargs):
         """生成上传测试用的文件登记信息。"""
         return {
             "kind": "file",
@@ -334,30 +336,33 @@ def test_web_agent_upload_response_includes_complete_sha256(tmp_path, monkeypatc
     assert response.json()["data"]["sha256"] == "bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721"
 
 
-def test_web_agent_file_download_is_scoped_to_owner(tmp_path):
+def test_web_agent_file_download_is_scoped_to_owner(tmp_path, monkeypatch):
     """
-    Web Agent 临时附件只能由登记它的用户下载，旧无归属记录同样不可访问。
+    Web Agent 下载接口从本地登记读取文件，始终要求附件归属当前用户。
     """
+    region = "agent_file_registry"
+    cache_root = tmp_path / "temp"
+    monkeypatch.setattr(web_agent, "AsyncFileCache", lambda **kwargs: AsyncFileCache(base=cache_root, **kwargs))
     private_file = tmp_path / "private.txt"
     private_file.write_text("private attachment", encoding="utf-8")
-    attachment = web_agent.register_web_agent_file(str(private_file), owner_id="1")
+    attachment = asyncio.run(web_agent.register_web_agent_file(str(private_file), owner_id="1"))
     assert attachment is not None
     file_id = attachment["url"].rsplit("/", 1)[-1]
 
     app = FastAPI()
     app.include_router(agent_endpoint.router, prefix="/agent")
     app.dependency_overrides[agent_endpoint.verify_resource_token] = lambda: SimpleNamespace(sub=1)
-    try:
-        with TestClient(app) as client:
-            own_response = client.get(f"/agent/file/{file_id}")
-            app.dependency_overrides[agent_endpoint.verify_resource_token] = lambda: SimpleNamespace(sub=2)
-            foreign_response = client.get(f"/agent/file/{file_id}")
+    with TestClient(app) as client:
+        own_response = client.get(f"/agent/file/{file_id}")
+        app.dependency_overrides[agent_endpoint.verify_resource_token] = lambda: SimpleNamespace(sub=2)
+        foreign_response = client.get(f"/agent/file/{file_id}")
 
-            web_agent._WEB_AGENT_FILE_REGISTRY[file_id].pop("owner_id")
-            app.dependency_overrides[agent_endpoint.verify_resource_token] = lambda: SimpleNamespace(sub=1)
-            legacy_response = client.get(f"/agent/file/{file_id}")
-    finally:
-        web_agent._WEB_AGENT_FILE_REGISTRY.pop(file_id, None)
+        cache = FileCache(base=cache_root, local_only=True)
+        entry = json.loads(cache.get(file_id, region=region))
+        entry.pop("owner_id")
+        cache.set(file_id, json.dumps(entry).encode("utf-8"), region=region)
+        app.dependency_overrides[agent_endpoint.verify_resource_token] = lambda: SimpleNamespace(sub=1)
+        legacy_response = client.get(f"/agent/file/{file_id}")
 
     assert own_response.status_code == 200
     assert own_response.content == b"private attachment"

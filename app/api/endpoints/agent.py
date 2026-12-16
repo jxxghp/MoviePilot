@@ -3,8 +3,6 @@
 """
 
 import json
-import mimetypes
-import uuid
 from collections.abc import Callable, Coroutine
 from typing import Annotated, Any, AsyncIterator, Optional, Union
 from urllib.parse import unquote
@@ -338,14 +336,14 @@ async def download_web_agent_file(
     token_payload: _SchemaTokenPayload = Depends(verify_resource_token),
 ) -> FileResponse:
     """
-    下载 Web 智能助手本轮生成的临时附件。
+    下载当前用户仍在有效期内的智能助手附件。
 
     :param file_id: 附件随机标识
     :param token_payload: 当前资源令牌中的登录用户身份
     :return: 附件文件响应
     """
     owner_id = str(token_payload.sub) if token_payload.sub is not None else ""
-    file_info = web_agent_application.get_web_agent_registered_file(
+    file_info = await web_agent_application.get_web_agent_registered_file(
         f"message/agent/file/{file_id}",
         owner_id=owner_id,
     )
@@ -353,9 +351,6 @@ async def download_web_agent_file(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="附件不存在或已过期")
 
     file_path = file_info["path"]
-    if not file_path.exists() or not file_path.is_file():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="附件不存在或已过期")
-
     return FileResponse(
         path=file_path,
         media_type=file_info.get("mime_type") or "application/octet-stream",
@@ -380,10 +375,9 @@ async def upload_web_agent_file(
     :param file: 浏览器选择的文件
     :param session_id: 前端会话标识
     :param current_user: 当前登录用户
+    :param service: 会话归属校验服务
     :return: Agent 可消费的附件描述
     """
-    mime_type = file.content_type or mimetypes.guess_type(file.filename or "")[0]
-    safe_name = web_agent_application.sanitize_web_agent_upload_name(file.filename, mime_type)
     try:
         upload_dir = await web_agent_application.get_web_agent_upload_dir(current_user, session_id, service)
     except PermissionError as err:
@@ -391,34 +385,17 @@ async def upload_web_agent_file(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="会话不存在或无权访问",
         ) from err
-    target_path = upload_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
     try:
-        upload_result = await web_agent_application.save_web_agent_upload(file, target_path)
+        attachment = await web_agent_application.store_web_agent_upload(
+            file, file.filename, file.content_type, upload_dir, owner_id=str(current_user.id),
+        )
     except web_agent_application.WebAgentUploadTooLargeError as err:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail=str(err),
         ) from err
-    attachment = web_agent_application.register_web_agent_file(
-        str(target_path),
-        file_name=safe_name,
-        kind=web_agent_application.guess_web_agent_attachment_kind(mime_type),
-        mime_type=mime_type,
-        owner_id=str(current_user.id),
-    )
     if not attachment:
-        target_path.unlink(missing_ok=True)
         return _SchemaResponse(success=False, message="附件保存失败")
-
-    attachment.update(
-        {
-            "ref": attachment["url"],
-            "local_path": str(target_path),
-            "status": "ready",
-            "size": upload_result.size,
-            "sha256": upload_result.sha256,
-        }
-    )
     return _SchemaResponse(success=True, data=attachment)
 
 
