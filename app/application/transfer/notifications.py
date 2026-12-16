@@ -59,15 +59,56 @@ class TransferSuccessNotification:
     username: Optional[str]
 
 
+def _resolve_success_media_identity(task: TransferTask) -> Optional[str]:
+    """
+    解析成功通知使用的媒体聚合身份，音乐按专辑聚合以避免同专辑曲目拆组。
+
+    :param task: 整理任务
+    :return: 可跨种子复用的媒体身份文本；无法确定时为 None
+    """
+    mediainfo = task.mediainfo
+    media_source, media_id = resolve_media_identity(media=mediainfo)
+    if not media_source or not media_id:
+        media_source, media_id = resolve_media_identity(media=task)
+    if isinstance(mediainfo, MusicInfo):
+        if getattr(mediainfo, "music_type", None) == "album":
+            album_id = media_id or getattr(mediainfo, "album_id", None)
+        else:
+            album_id = (
+                getattr(mediainfo, "album_id", None)
+                or getattr(mediainfo, "musicbrainz_release_group_id", None)
+            )
+        if album_id:
+            return f"music:{media_source}:{album_id}" if media_source else f"music:album:{album_id}"
+        return None
+    if media_source and media_id:
+        return f"{media_source}:{media_id}"
+    return None
+
+
 def build_transfer_success_group_key(task: TransferTask, result: TransferInfo) -> str:
     """
-    按下载来源、媒体目录、季和用户隔离成功通知，避免跨专辑或用户混发。
+    按媒体身份、媒体目录、季和用户聚合成功通知，允许同媒体跨种子合并。
     """
     directory = result.target_diritem
     destination = (directory.storage, directory.path) if directory else (task.target_storage, str(task.target_path))
-    source = (task.downloader, task.download_hash) if task.download_hash else (task.fileitem.storage, str(Path(task.fileitem.path or "").parent))
-    season = getattr(task.meta, "begin_season", None)
-    return repr((source, destination, season, task.username))
+    season = getattr(task.meta, "begin_season", None) if task.meta else None
+    username = task.username or ""
+    identity = _resolve_success_media_identity(task)
+    if identity:
+        return f"media:{identity}:season:{season}:dest:{destination}:user:{username}"
+    if task.download_hash:
+        return (
+            f"download:{task.downloader}:{task.download_hash}:"
+            f"dest:{destination}:season:{season}:user:{username}"
+        )
+    source_path = str(task.fileitem.path) if task.fileitem else ""
+    parent_path = str(Path(source_path).parent) if source_path else ""
+    source_storage = task.fileitem.storage if task.fileitem else None
+    return (
+        f"path:{source_storage}:{parent_path or source_path}:"
+        f"dest:{destination}:season:{season}:user:{username}"
+    )
 
 
 class TransferNotificationAggregator[Notification]:
@@ -287,3 +328,11 @@ class TransferFailureNotificationAggregator(TransferNotificationAggregator[Trans
     """
     保留失败通知已有入口及三十秒静默聚合行为。
     """
+
+
+class TransferSuccessNotificationAggregator(TransferNotificationAggregator[TransferSuccessNotification]):
+    """
+    成功通知聚合器，使用更长的静默窗口覆盖追剧逐集种子陆续入库的间隔。
+    """
+
+    NOTIFICATION_DEBOUNCE_SECONDS = 600
