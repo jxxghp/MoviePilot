@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
+from types import MappingProxyType
 from typing import Any, Optional, cast
 
 from sqlalchemy import Select, func, select, update
@@ -18,6 +19,7 @@ from app.application.security.user import (
     ChainUserRepository,
     FrozenJson,
     LastActiveSuperuserError,
+    OwnerNotificationSettings,
     UserAuthSnapshot,
     UserNameConflictError,
     UserRepository,
@@ -400,33 +402,40 @@ class TransactionalUserRepository(ChainUserRepository):
 
     @staticmethod
     def _owner_notification_query(owner_identity: str) -> Select[tuple[User]]:
+        """
+        按稳定通知身份查询当前启用的本地账号。
+        """
         return select(User).where(
             User.notification_identity == owner_identity, User.is_active.is_(True), User.account_type == "local",
         )
 
     @staticmethod
-    def _owner_notification_targets(user: User | None) -> Optional[Mapping[str, FrozenJson]]:
+    def _owner_notification_settings(user: User | None) -> Optional[OwnerNotificationSettings]:
+        """
+        从同一账号记录提取用户名和通知目标，设备推送使用服务器保存的身份。
+        """
         if user is None:
             return None
-        return {
+        targets = MappingProxyType({
             **_to_snapshot(user).settings,
             "apppush": user.notification_identity,
             "webpush": user.notification_identity,
-        }
+        })
+        return OwnerNotificationSettings(username=user.name, targets=targets)
 
-    def get_owner_notification_settings(self, owner_identity: str) -> Optional[Mapping[str, FrozenJson]]:
+    def get_owner_notification_settings(self, owner_identity: str) -> Optional[OwnerNotificationSettings]:
         """
-        按已确认的账号身份读取当前通知目标。
+        在一次同步查询中读取归属账号的用户名和当前通知目标。
         """
         with self._sync_session() as session:
-            return self._owner_notification_targets(session.scalar(self._owner_notification_query(owner_identity)))
+            return self._owner_notification_settings(session.scalar(self._owner_notification_query(owner_identity)))
 
-    async def async_get_owner_notification_settings(self, owner_identity: str) -> Optional[Mapping[str, FrozenJson]]:
+    async def async_get_owner_notification_settings(self, owner_identity: str) -> Optional[OwnerNotificationSettings]:
         """
-        按已确认的账号身份异步读取当前通知目标。
+        在一次异步查询中读取归属账号的用户名和当前通知目标。
         """
         async with self._async_session() as session:
-            return self._owner_notification_targets(await session.scalar(self._owner_notification_query(owner_identity)))
+            return self._owner_notification_settings(await session.scalar(self._owner_notification_query(owner_identity)))
 
     def get_notification_broadcast_targets(self) -> Mapping[str, tuple[str, ...]]:
         """

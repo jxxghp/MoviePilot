@@ -625,3 +625,35 @@ async def test_notification_broadcast_targets_only_include_active_immutable_iden
         session.commit()
     assert repository.get_notification_broadcast_targets() == {}
     assert await repository.async_get_notification_broadcast_targets() == {}
+
+
+@pytest.mark.asyncio
+async def test_owner_notification_settings_follow_active_local_identity(user_repository) -> None:
+    """
+    订阅归属读取当前启用本地账号的用户名和通知目标，改名时沿用稳定身份。
+    """
+    repository, sync_factory = user_repository
+    user_id = _insert_user(sync_factory, name="alice", settings={"apppush": "injected-owner"})
+    _insert_user(sync_factory, name="relay", account_type="channel", notification_identity="relay-identity")
+    with sync_factory() as session:
+        identity = session.get(User, user_id).notification_identity
+
+    owner = repository.get_owner_notification_settings(identity)
+    assert owner is not None and owner.username == "alice"
+    assert owner.targets == {"apppush": identity, "webpush": identity}
+    assert await repository.async_get_owner_notification_settings(identity) == owner
+    assert repository.get_owner_notification_settings("missing") is None
+    assert await repository.async_get_owner_notification_settings("relay-identity") is None
+
+    with sync_factory() as session:
+        session.get(User, user_id).name = "renamed"
+        session.commit()
+    renamed = await repository.async_get_owner_notification_settings(identity)
+    assert renamed is not None and renamed.username == "renamed" and renamed.targets == owner.targets
+
+    with sync_factory() as session:
+        session.get(User, user_id).is_active = False
+        session.commit()
+
+    assert repository.get_owner_notification_settings(identity) is None
+    assert await repository.async_get_owner_notification_settings(identity) is None

@@ -183,7 +183,8 @@ def test_legacy_recovery_uses_only_recorded_binding_and_keeps_confirmed_digest()
     assert changed[delivery.notification_part_key(_part())]["content_digest"] == "digest-a"
 
 
-def test_prepared_message_checkpoint_restores_content_without_persisting_authority():
+@pytest.mark.parametrize(("scope", "include_user"), [("all", False), ("admin", True)])
+def test_prepared_message_checkpoint_restores_content_without_persisting_authority(scope, include_user):
     """
     插件只执行一次，恢复内容与路由范围，但授权和允许连接只能来自当前已校验消息。
     """
@@ -208,7 +209,7 @@ def test_prepared_message_checkpoint_restores_content_without_persisting_authori
         模拟同时改变图片及原路由范围的通知插件。
         """
         message.image = message.image.replace("/w500/", "/w1280/")
-        message.set_notification_route_scope("all")
+        message.set_notification_route_scope(scope, include_user=include_user)
         message.set_notification_owner_identity("owner-a")
         return True
 
@@ -224,7 +225,8 @@ def test_prepared_message_checkpoint_restores_content_without_persisting_authori
         current.limit_delivery_connections(frozenset({("current", "account-b")}))
         restored, = delivery.prepare_notification_messages(current, (current,), prepare)
     prepare.assert_called_once()
-    assert restored.image == first.image and restored.notification_route_scope == "all"
+    assert restored.image == first.image and restored.notification_route_scope == scope
+    assert restored.notification_includes_user is include_user
     assert restored.notification_owner_identity == "owner-a"
     assert restored.delivery_connection == current.delivery_connection
     assert restored.task_recipient == current.task_recipient

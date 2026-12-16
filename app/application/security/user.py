@@ -205,6 +205,19 @@ class UserUpdateResult:
     previous_name: str
 
 
+@dataclass(frozen=True, slots=True)
+class OwnerNotificationSettings:
+    """
+    同一次读取确认的订阅账号用户名及通知目标。
+
+    :param username: 当前启用账号的用户名，用于匹配配置中的管理员
+    :param targets: 含稳定账号身份的只读通知目标
+    """
+
+    username: str
+    targets: Mapping[str, FrozenJson]
+
+
 class ChainUserRepository(Protocol):
     """
     用户 Chain 和 Agent 共享的类型化查询与创建端口。
@@ -264,21 +277,21 @@ class ChainUserRepository(Protocol):
         :return: 用户通知设置的只读快照；用户不存在时返回 None
         """
 
-    def get_owner_notification_settings(self, owner_identity: str) -> Optional[Mapping[str, FrozenJson]]:
+    def get_owner_notification_settings(self, owner_identity: str) -> Optional[OwnerNotificationSettings]:
         """
-        读取仍有效的订阅账号通知地址。
+        一次读取仍有效的订阅账号用户名和通知目标。
 
         :param owner_identity: 已确认的稳定业务归属，不使用展示用户名
-        :return: 当前有效账号的只读通知目标；停用或不存在时为空
+        :return: 当前启用的本地账号通知快照；没有匹配账号时返回 None
         """
         ...
 
-    async def async_get_owner_notification_settings(self, owner_identity: str) -> Optional[Mapping[str, FrozenJson]]:
+    async def async_get_owner_notification_settings(self, owner_identity: str) -> Optional[OwnerNotificationSettings]:
         """
-        异步读取仍有效的订阅账号通知地址。
+        异步一次读取仍有效的订阅账号用户名和通知目标。
 
         :param owner_identity: 已确认的稳定业务归属，不使用展示用户名
-        :return: 当前有效账号的只读通知目标；停用或不存在时为空
+        :return: 当前启用的本地账号通知快照；没有匹配账号时返回 None
         """
         ...
 

@@ -271,6 +271,7 @@ class Message(BaseModel):
     消息。
 
     :ivar _notification_route_scope: 仅在运行时使用的通知隔离路由范围，不写入消息数据
+    :ivar _notification_includes_user: 合并后的管理员路由是否同时匹配订阅账号的个人通知规则
     :ivar _task_group_chat_id: 由任务投递授权绑定的群地址，不写入消息数据
     """
 
@@ -327,6 +328,7 @@ class Message(BaseModel):
 
     # 通知隔离路由范围，仅在运行时传递给通知模块，不写入消息数据
     _notification_route_scope: Optional[str] = _PrivateAttr(default=None)
+    _notification_includes_user: bool = _PrivateAttr(default=False)
     _delivery_connection: tuple[str, str] | None = _PrivateAttr(default=None)
     _delivery_connections: frozenset[tuple[str, str]] | None = _PrivateAttr(default=None)
     _delivery_results: Optional[list[_DeliveryResult]] = _PrivateAttr(default=None)
@@ -489,11 +491,15 @@ class Message(BaseModel):
         chunks.append("\n\n".join(current))
         return chunks
 
-    def set_notification_route_scope(self, scope: Optional[str]) -> None:
+    def set_notification_route_scope(self, scope: Optional[str], *, include_user: bool = False) -> None:
         """
         设置运行时通知路由范围，支持管理员默认目标和用户个人目标的区分。
+
+        :param scope: 渠道使用的通知路由范围
+        :param include_user: 管理员同时为订阅归属人时，允许该路由匹配个人通知规则
         """
         self._notification_route_scope = scope
+        self._notification_includes_user = scope == "admin" and include_user
 
     @property
     def notification_route_scope(self) -> Optional[str]:
@@ -501,6 +507,13 @@ class Message(BaseModel):
         返回运行时通知路由范围，不影响消息序列化和历史记录。
         """
         return self._notification_route_scope
+
+    @property
+    def notification_includes_user(self) -> bool:
+        """
+        表示合并后的管理员路由是否也应匹配个人通知规则。
+        """
+        return self._notification_includes_user
 
     def to_dict(self) -> dict[str, Any]:
         """

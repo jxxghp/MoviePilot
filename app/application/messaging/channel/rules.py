@@ -88,10 +88,14 @@ def matches_notification_rule(message: Message, rule: NotificationRule, *, check
     """
     仅对启用的规则检查事件条件及宿主已确认的通知范围。
     """
+    audiences = rule.matched_audiences
     return (
         rule.enabled and (not check_time or notification_rule_time_allows(rule))
         and message.mtype is not None and message.mtype.value in rule.message_types
-        and (not rule.matched_audiences or message.notification_route_scope in rule.matched_audiences)
+        and (
+            not audiences or message.notification_route_scope in audiences
+            or (message.notification_includes_user and "user" in audiences)
+        )
         and (not rule.legacy_usernames or message.username in rule.legacy_usernames)
         and (not rule.owner_identity or rule.owner_identity == message.notification_owner_identity)
     )
