@@ -334,6 +334,30 @@ def test_legacy_single_audience_rules_keep_the_same_scope(legacy, expected):
     assert restored.audiences is None
 
 
+def test_qq_group_broadcast_priority_deduplicates_bound_and_explicit_group_rules():
+    """
+    QQ 开启群优先广播时，绑定目标和显式同群规则应合并为一次投递，默认私聊优先则各自独立。
+    """
+    event = Message(
+        mtype=MessageType.Subscribe,
+        targets={"qq_openid": "user-1", "qq_group_openid": "room-1"},
+    )
+    event.set_notification_route_scope("admin")
+    rules = (_rule("bound"), _rule("conversation", "room-1"))
+
+    group_conf = NotificationConf(
+        id="qq",
+        type="qqbot",
+        config={"QQ_BROADCAST_TARGET_PRIORITY": "group"},
+    )
+    group_routed = list(routed_notification_messages(event, group_conf, rules, has_bound_target=True))
+    assert len(group_routed) == 1
+
+    private_conf = NotificationConf(id="qq", type="qqbot", config={})
+    private_routed = list(routed_notification_messages(event, private_conf, rules, has_bound_target=True))
+    assert len(private_routed) == 2
+
+
 @pytest.mark.parametrize("audiences", [[], ["admin"], ["user"], ["all", "admin"], ["all", "user"]])
 def test_multi_audience_cannot_expand_platform_all_or_personal_destinations(audiences):
     """

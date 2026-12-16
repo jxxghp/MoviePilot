@@ -64,6 +64,7 @@ class QQBot:
             *,
             start_gateway: bool = True,
             QQ_GROUP_CONTEXT: bool = False,
+            QQ_BROADCAST_TARGET_PRIORITY: Optional[str] = None,
             **kwargs: Any,
     ) -> None:
         """
@@ -74,15 +75,24 @@ class QQBot:
         :param QQ_APP_ID: 机器人应用标识，必填
         :param QQ_APP_SECRET: 机器人应用密钥，必填
         :param QQ_OPENID: 默认单聊接收人标识
-        :param QQ_GROUP_OPENID: 默认群聊标识；同时配置单聊时优先使用群聊
+        :param QQ_GROUP_OPENID: 默认群聊标识；未显式配置广播优先级时优先使用群聊
         :param name: 通知配置名称，用于区分消息来源和持久化缓存
         :param start_gateway: 启动接收机器人交互的后台网关
         :param QQ_GROUP_CONTEXT: 接收普通群消息作为同群 Agent 的短期上下文
+        :param QQ_BROADCAST_TARGET_PRIORITY: 广播通知目标优先级（``private`` 或 ``group``）
         :param kwargs: 兼容额外配置，宿主通过 message_ingress 绑定认证入站回调
         """
         self._gateway_stop = None
         self._gateway_thread: Optional[threading.Thread] = None
         self._gateway_ws_holder: list[Any] = []
+        raw_priority = (
+            QQ_BROADCAST_TARGET_PRIORITY.strip().lower()
+            if isinstance(QQ_BROADCAST_TARGET_PRIORITY, str)
+            else ""
+        )
+        self._broadcast_target_priority: Optional[str] = (
+            raw_priority if raw_priority in ("private", "group") else None
+        )
         if not QQ_APP_ID or not QQ_APP_SECRET:
             logger.error("QQ Bot 配置不完整：缺少 AppID 或 AppSecret")
             self._ready = False
@@ -321,18 +331,27 @@ class QQBot:
                 return userid[6:].strip(), True
             return str(userid), False
 
+        prefer_private = getattr(self, "_broadcast_target_priority", None) == "private"
+        candidates: list[tuple[Optional[str], bool]] = []
         if targets:
             qq_openid = targets.get("qq_userid") or targets.get("qq_openid")
             qq_group = targets.get("qq_group_openid") or targets.get("qq_group")
-            if qq_group:
-                return str(qq_group), True
-            if qq_openid:
-                return str(qq_openid), False
+            candidates.extend(
+                [(qq_openid, False), (qq_group, True)]
+                if prefer_private
+                else [(qq_group, True), (qq_openid, False)]
+            )
 
-        if self._default_group_openid:
-            return self._default_group_openid, True
-        if self._default_openid:
-            return self._default_openid, False
+        default_openid = getattr(self, "_default_openid", None)
+        default_group = getattr(self, "_default_group_openid", None)
+        candidates.extend(
+            [(default_openid, False), (default_group, True)]
+            if prefer_private
+            else [(default_group, True), (default_openid, False)]
+        )
+        for target_id, is_group in candidates:
+            if target_id:
+                return str(target_id), is_group
 
         return None, False
 

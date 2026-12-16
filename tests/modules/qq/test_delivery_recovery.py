@@ -185,3 +185,153 @@ def test_qq_recovers_known_parts_and_only_falls_back_on_explicit_rejection(monke
             "first_timeout": ["第一段"],
         }
         assert [item["markdown"]["content"] for item in payloads] == expected[scenario]
+
+
+@pytest.mark.parametrize(
+    ("priority_config", "targets", "expected_target"),
+    [
+        ({}, {"qq_openid": "user-1", "qq_group_openid": "grp-1"}, "user-1"),
+        ({"QQ_BROADCAST_TARGET_PRIORITY": "private"}, {"qq_openid": "user-1", "qq_group_openid": "grp-1"}, "user-1"),
+        ({"QQ_BROADCAST_TARGET_PRIORITY": "private"}, {"qq_group_openid": "grp-1"}, "group:grp-1"),
+        ({"QQ_BROADCAST_TARGET_PRIORITY": "group"}, {"qq_openid": "user-1", "qq_group_openid": "grp-1"}, "group:grp-1"),
+        ({"QQ_BROADCAST_TARGET_PRIORITY": " GROUP "}, {"qq_userid": "user-2", "qq_group": "grp-2"}, "group:grp-2"),
+        ({"QQ_BROADCAST_TARGET_PRIORITY": "group"}, {"qq_openid": "user-1"}, "user-1"),
+    ],
+)
+def test_qq_broadcast_target_priority_applies_consistently_across_three_send_entries(
+    monkeypatch,
+    priority_config,
+    targets,
+    expected_target,
+):
+    """
+    post_message、post_medias_message、post_torrents_message 三处入口均应遵守
+    QQ_BROADCAST_TARGET_PRIORITY（默认 private 优先，配置 group 时群优先且无群回退私聊）。
+    """
+    config = NotificationConf(
+        id="qq",
+        name="qq",
+        type="qqbot",
+        enabled=True,
+        config=dict(priority_config),
+        identity_namespace="binding",
+    )
+    client = Mock()
+    client.send_msg.return_value = True
+    client.send_medias_msg.return_value = True
+    client.send_torrents_msg.return_value = True
+
+    module = QQBotModule()
+    module._channel = NotificationChannel.QQ
+    monkeypatch.setattr(module, "get_configs", lambda: {"qq": config})
+    monkeypatch.setattr(module, "get_config", lambda _: config)
+    monkeypatch.setattr(module, "get_instance", lambda _: client)
+
+    msg = Message(channel=NotificationChannel.QQ, source="qq", title="广播", text="正文", targets=dict(targets))
+    module.post_message(msg)
+    assert client.send_msg.call_args.kwargs["userid"] == expected_target
+
+    media_msg = Message(channel=NotificationChannel.QQ, source="qq", title="媒体列表", targets=dict(targets))
+    module.post_medias_message(media_msg, [])
+    assert client.send_medias_msg.call_args.kwargs["userid"] == expected_target
+
+    torrent_msg = Message(channel=NotificationChannel.QQ, source="qq", title="种子列表", targets=dict(targets))
+    module.post_torrents_message(torrent_msg, [])
+    assert client.send_torrents_msg.call_args.kwargs["userid"] == expected_target
+
+
+def test_qq_private_delivery_keeps_personal_target_even_when_group_priority_enabled(monkeypatch):
+    """
+    强制私聊投递即使在 QQ_BROADCAST_TARGET_PRIORITY=group 时也必须优先使用个人目标。
+    """
+    assert (
+        QQBotModule._resolve_broadcast_target(
+            {"qq_openid": "user-1", "qq_group_openid": "grp-1"},
+            {"QQ_BROADCAST_TARGET_PRIORITY": "group"},
+            private_delivery=True,
+        )
+        == "user-1"
+    )
+    config = NotificationConf(
+        id="qq",
+        name="qq",
+        type="qqbot",
+        enabled=True,
+        config={"QQ_BROADCAST_TARGET_PRIORITY": "group"},
+        identity_namespace="binding",
+    )
+    client = Mock()
+    client.send_msg.return_value = True
+    module = QQBotModule()
+    module._channel = NotificationChannel.QQ
+    monkeypatch.setattr(module, "get_configs", lambda: {"qq": config})
+    monkeypatch.setattr(module, "get_config", lambda _: config)
+    monkeypatch.setattr(module, "get_instance", lambda _: client)
+
+    private_msg = Message(
+        channel=NotificationChannel.QQ,
+        source="qq",
+        userid="user-1",
+        original_chat_id="group:grp-1",
+        title="私聊",
+        text="敏感结果",
+        private_delivery=True,
+        targets={"qq_openid": "user-1", "qq_group_openid": "grp-1"},
+    )
+    module.post_message(private_msg)
+    assert client.send_msg.call_args.kwargs["userid"] == "user-1"
+
+
+def test_qqbot_client_get_target_respects_broadcast_target_priority():
+    """
+    QQBot 客户端在无显式 userid 时应遵守显式配置的广播目标优先级，未配置时保持既有行为。
+    """
+    client_default = QQBot(
+        QQ_APP_ID="app",
+        QQ_APP_SECRET="secret",
+        QQ_OPENID="user-default",
+        QQ_GROUP_OPENID="group-default",
+        start_gateway=False,
+    )
+    assert client_default._get_target() == ("group-default", True)
+    assert client_default._get_target(targets={"qq_openid": "u1", "qq_group_openid": "g1"}) == ("g1", True)
+    assert client_default._get_target(targets={"qq_openid": "u1"}) == ("u1", False)
+
+    client_private = QQBot(
+        QQ_APP_ID="app",
+        QQ_APP_SECRET="secret",
+        QQ_OPENID="user-default",
+        QQ_GROUP_OPENID="group-default",
+        QQ_BROADCAST_TARGET_PRIORITY="private",
+        start_gateway=False,
+    )
+    assert client_private._get_target() == ("user-default", False)
+    assert client_private._get_target(targets={"qq_openid": "u1", "qq_group_openid": "g1"}) == ("u1", False)
+    assert client_private._get_target(targets={"qq_group_openid": "g1"}) == ("g1", True)
+
+    client_private_fallback = QQBot(
+        QQ_APP_ID="app",
+        QQ_APP_SECRET="secret",
+        QQ_OPENID=None,
+        QQ_GROUP_OPENID="group-default",
+        QQ_BROADCAST_TARGET_PRIORITY="private",
+        start_gateway=False,
+    )
+    assert client_private_fallback._get_target() == ("group-default", True)
+
+    client_group = QQBot(
+        QQ_APP_ID="app",
+        QQ_APP_SECRET="secret",
+        QQ_OPENID="user-default",
+        QQ_GROUP_OPENID=None,
+        QQ_BROADCAST_TARGET_PRIORITY="group",
+        start_gateway=False,
+    )
+    assert client_group._get_target() == ("user-default", False)
+
+    client_empty = QQBot(
+        QQ_APP_ID="app",
+        QQ_APP_SECRET="secret",
+        start_gateway=False,
+    )
+    assert client_empty._get_target() == (None, False)
