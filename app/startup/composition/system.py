@@ -10,7 +10,7 @@ import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, List
 
 import aiofiles
 from anyio import Path as AsyncPath
@@ -380,7 +380,7 @@ class _ReleaseCatalogAdapter(ReleaseCatalogPort):
                 return cached
             return None
 
-    async def _fetch_releases(self) -> list[dict[str, Any]] | None:
+    async def _fetch_releases(self) -> List[dict[str, Any]] | None:
         """
         请求 GitHub Release 列表，对网络异常、限流与 5xx 做退避重试。
         """
