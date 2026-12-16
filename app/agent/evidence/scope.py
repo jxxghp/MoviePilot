@@ -200,6 +200,51 @@ _PUBLISHER: ContextVar[Optional[Callable[[str, Optional[Mapping[str, str]]], str
 )
 
 
+@dataclass(slots=True)
+class _ConversationReference:
+    """
+    本轮主模型可用的会话参考，补充消息应用时替换，轮次结束时清空。
+
+    :param lines: 认证入口提供的同会话文本，正文只用于模型请求投影
+    """
+
+    lines: tuple[str, ...] = field(repr=False)
+
+
+_CONVERSATION_REFERENCE: ContextVar[_ConversationReference | None] = ContextVar(
+    "agent_conversation_reference", default=None,
+)
+
+
+@contextmanager
+def conversation_reference_scope(lines: tuple[str, ...]) -> Iterator[None]:
+    """
+    在实际会话任务执行时绑定短期参考，避免队列 worker 继承上一个请求的原文。
+    """
+    reference = _ConversationReference(lines)
+    with _CONVERSATION_REFERENCE.set(reference):
+        try:
+            yield
+        finally:
+            reference.lines = ()
+
+
+def current_conversation_reference() -> tuple[str, ...]:
+    """
+    返回本轮用于主模型请求的会话参考；作用域外返回空元组。
+    """
+    reference = _CONVERSATION_REFERENCE.get()
+    return reference.lines if reference is not None else ()
+
+
+def replace_conversation_reference(lines: tuple[str, ...]) -> None:
+    """
+    在同一会话的补充输入生效时更新本轮参考，空值撤回旧快照。
+    """
+    if (reference := _CONVERSATION_REFERENCE.get()) is not None:
+        reference.lines = lines
+
+
 @contextmanager
 def evidence_turn() -> Iterator[EvidenceScope]:
     """

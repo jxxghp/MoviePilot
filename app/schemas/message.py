@@ -192,6 +192,8 @@ class IncomingMessage(BaseModel):
     callback_data: Optional[str] = Field(default=None, description="结构化按钮回调数据（优先于 CALLBACK: 文本前缀）")
 
     _admission_proof: object = _PrivateAttr(default=None)
+    # 仅受信入站解析器登记本轮的会话参考，模型序列化不携带群聊原文。
+    _conversation_context: tuple[str, ...] = _PrivateAttr(default=())
 
     @field_validator("images", mode="before")
     @classmethod

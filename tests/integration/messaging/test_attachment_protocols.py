@@ -22,11 +22,16 @@ from app.modules.wechatclawbot.wechatclawbot import ILinkClient, WechatClawBot
 from app.schemas.types import NotificationChannel
 
 
-@pytest.mark.parametrize("event", ["C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE"])
+@pytest.mark.parametrize(("event", "receive_context"), [
+    ("C2C_MESSAGE_CREATE", False),
+    ("GROUP_AT_MESSAGE_CREATE", False),
+    ("GROUP_MESSAGE_CREATE", True),
+    ("GROUP_MESSAGE_CREATE", False),
+])
 @pytest.mark.parametrize("text", ["", "Attached review"])
-def test_qq_gateway_preserves_attachments(monkeypatch, event, text):
+def test_qq_gateway_preserves_attachments(monkeypatch, event, text, receive_context):
     """
-    两种网关事件均转交纯附件及带文字附件，实际回调处理保留原附件字段。
+    网关保留获准分发的消息字段，普通群消息按连接选项过滤。
     """
     stop = threading.Event()
     attachments = [{"url": "https://files.invalid/review.pdf", "content_type": "application/pdf"}]
@@ -49,7 +54,11 @@ def test_qq_gateway_preserves_attachments(monkeypatch, event, text):
 
     monkeypatch.setattr(gateway.websocket, "WebSocketApp", websocket)
     gateway.run_gateway("id", "secret", "review", lambda *_args: "token",
-                        lambda _token: "wss://gateway.invalid", received.append, stop, [])
+                        lambda _token: "wss://gateway.invalid", received.append, stop, [],
+                        receive_group_context=receive_context)
+    if event == "GROUP_MESSAGE_CREATE" and not receive_context:
+        assert received == []
+        return
     assert received[0]["attachments"] == attachments
     assert received[0]["content"] == text
 

@@ -152,6 +152,7 @@ class QQBotModule(_MessageChannelModuleBase[QQBot]):
         解析网关单聊或群聊消息，校验发言人的管理员权限。
 
         群聊回复路由使用 group:群标识，管理员身份仍按实际发言人判断。
+        仅认证网关的 @ 消息可取走当前 QQ 客户端保存的群聊快照。
 
         :param source: 通知配置名称
         :param body: 网关事件字典或编码为 JSON 的字节
@@ -230,7 +231,7 @@ class QQBotModule(_MessageChannelModuleBase[QQBot]):
                 f"text={(content or '')[:50]}..., images={len(images) if images else 0}, "
                 f"audios={len(audio_refs) if audio_refs else 0}, files={len(files) if files else 0}"
             )
-            return IncomingMessage(
+            message = IncomingMessage(
                 channel=NotificationChannel.QQ,
                 source=client_config.name,
                 userid=member_openid,
@@ -247,6 +248,9 @@ class QQBotModule(_MessageChannelModuleBase[QQBot]):
                 audio_refs=audio_refs,
                 files=files,
             )
+            if client and isinstance(args, dict) and args.get("_authenticated_sdk") is True:
+                message._conversation_context = client.take_group_context(group_openid, msg_body.get("id"))
+            return message
         return None
 
     @classmethod

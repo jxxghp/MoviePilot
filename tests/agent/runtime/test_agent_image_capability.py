@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from app.agent.evidence.scope import conversation_reference_scope
 from app.agent.llm.capability import AgentCapabilityManager
 from app.agent.llm.helper import LLMHelper
 from app.agent.llm.provider import LLMProviderManager
@@ -186,13 +187,20 @@ def test_unsupported_image_error_recognizes_vlm_text_only_message():
 @pytest.mark.parametrize(("status", "is_format_rejection"), [(400, True), (422, True), (401, False), (429, False)])
 def test_provider_image_url_format_error_gets_attachment_feedback(status, is_format_rejection):
     """
-    图片 URL 拒绝给出重新上传提示，鉴权和限流不会被标成图片错误。
+    图片 URL 拒绝保留重新上传提示，带群聊参考的其他错误仅记录异常类型。
     """
-    error = RuntimeError("Bad request")
+    reference = "服务方可能回显的群聊正文"
+    error = RuntimeError(f"Bad request: {reference}")
     vars(error).update(
         status_code=status,
         body={"error": {"message": "messages[1].content[1]: Unsupported image_url format"}},
     )
     assert LLMHelper.is_unsupported_image_url_format_error(error) is is_format_rejection
     assert not MoviePilotAgent._is_unsupported_image_input_error(error)
-    assert ("重新上传" in MoviePilotAgent._friendly_execution_error_message(error)) is is_format_rejection
+    agent = object.__new__(MoviePilotAgent)
+    agent._session_usage = Mock(last_image_count=0)
+    with conversation_reference_scope((reference,)), patch("app.agent.orchestrator.logger") as log:
+        friendly_message, usage_error = agent._report_execution_error(error, [])
+    assert ("重新上传" in friendly_message) is is_format_rejection
+    assert usage_error == (friendly_message if is_format_rejection else "RuntimeError")
+    assert reference not in repr(log.mock_calls)

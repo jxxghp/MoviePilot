@@ -13,6 +13,7 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
+from app.agent.evidence.scope import conversation_reference_scope, current_conversation_reference
 from app.agent.middleware.steering import SteeringMiddleware
 from app.agent.orchestrator import MoviePilotAgent
 from app.agent.session import AgentSessionOwner, _MessageTask
@@ -23,11 +24,11 @@ from app.schemas.types import NotificationChannel, ReplyMode
 @pytest.mark.asyncio
 async def test_steering_message_is_injected_as_real_human_message() -> None:
     """
-    下一次模型调用应在图状态中看到真实 HumanMessage，而不是提示词拼接。
+    补充输入写入图状态；随输入更新的会话参考留在本轮请求作用域。
     """
     inbox = SteeringInbox("session", "user")
     await inbox.begin_run()
-    queued = await inbox.enqueue(user_id="user", text="补充要求")
+    queued = await inbox.enqueue(user_id="user", text="补充要求", conversation_context=("新群聊前文",))
     assert queued is not None
 
     graph = create_agent(
@@ -38,14 +39,18 @@ async def test_steering_message_is_injected_as_real_human_message() -> None:
     )
     token = bind_steering_inbox(inbox)
     try:
-        result = await graph.ainvoke(
-            {"messages": [HumanMessage(content="开始任务")]},
-            config={"configurable": {"thread_id": "session"}},
-        )
+        with conversation_reference_scope(("旧群聊前文",)):
+            result = await graph.ainvoke(
+                {"messages": [HumanMessage(content="开始任务")]},
+                config={"configurable": {"thread_id": "session"}},
+            )
+            assert current_conversation_reference() == ("新群聊前文",)
     finally:
         reset_steering_inbox(token)
 
     messages = result["messages"]
+    assert current_conversation_reference() == ()
+    assert "群聊前文" not in repr(messages)
     assert [message.type for message in messages] == ["human", "human", "ai"]
     assert "补充要求" in messages[1].content[0]["text"]
     assert messages[1].additional_kwargs["moviepilot_steering_message_id"] == queued.message_id

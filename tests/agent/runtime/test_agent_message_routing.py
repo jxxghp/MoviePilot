@@ -31,6 +31,7 @@ from app.db.session import SessionFactory
 from app.runtime.config import settings
 from app.runtime.loop import main_loop_registry
 from app.runtime.tasks import TaskRegistry
+from app.schemas.message import IncomingMessage
 from app.schemas.types import EventType, MessageType, NotificationChannel
 
 
@@ -259,6 +260,35 @@ def test_message_chain_passes_stable_channel_admin_principal_to_agent():
         )
 
     assert manager.process_message.call_args.kwargs["is_channel_admin"] is True
+
+
+@pytest.mark.parametrize("authenticated_sdk", [True, False])
+def test_group_context_is_reference_for_authenticated_agent_input(authenticated_sdk):
+    """
+    认证入站前文交给 Agent 单独参考，当前消息及发言人的授权事实独立传递。
+    """
+    chain = MessageChain()
+    chain.runtime_config = replace(chain.runtime_config, ai_agent_enable=True)
+    manager = Mock(process_message=AsyncMock())
+    incoming = IncomingMessage(
+        channel=NotificationChannel.QQ, source="qq-test", userid="speaker", chat_id="group:example",
+        conversation_type="group", text="/ai 刚才聊的是哪部剧？", is_channel_admin=False,
+    )
+    incoming._conversation_context = ("昨晚看了漫长的季节",)
+    with (
+        patch.object(main_loop_registry, "require", return_value=_running_loop_stub()),
+        patch("app.chain.message.get_running_agent_manager", return_value=manager),
+        patch("app.chain.message.asyncio.run_coroutine_threadsafe", side_effect=lambda coro, _loop: (coro.close(), Mock())[1]),
+        patch.object(chain, "_mark_message_processing_finished"),
+    ):
+        chain.process_incoming(incoming, verified_event_claimed=authenticated_sdk)
+
+    submitted = manager.process_message.call_args.kwargs
+    assert submitted["message"] == "刚才聊的是哪部剧？"
+    assert submitted["user_id"] == "speaker"
+    assert submitted["is_channel_admin"] is False
+    assert submitted["original_chat_id"] == "group:example"
+    assert submitted["conversation_context"] == (("昨晚看了漫长的季节",) if authenticated_sdk else ())
 
 
 def test_message_chain_does_not_trust_channel_display_username():

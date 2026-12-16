@@ -30,7 +30,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from app.agent.callback import StreamingHandler
 from app.agent.contracts import ReplyMode, build_display_message
 from app.agent.evidence.middleware import EphemeralEvidenceMiddleware
-from app.agent.evidence.scope import evidence_turn, redact_evidence_message
+from app.agent.evidence.scope import current_conversation_reference, evidence_turn, redact_evidence_message
 from app.agent.graph import AgentGraphCache, CompiledAgentBundle
 from app.agent.identity import require_execution_user
 from app.agent.learning.session import LearningSession
@@ -1833,6 +1833,7 @@ class MoviePilotAgent:
         记录执行失败，返回用户提示和用量事件的错误说明。
 
         图片拒绝的服务方正文可能回显图片数据，只记录匹配的错误类型。
+        渠道会话前文也可能被回显，于错误分类后仅记录异常类型。
         """
         friendly_message = self._friendly_execution_error_message(error)
         if friendly_message == INVALID_IMAGE_URL_MESSAGE:
@@ -1843,6 +1844,10 @@ class MoviePilotAgent:
         ):
             logger.warning("当前模型不支持图片输入")
             return UNSUPPORTED_IMAGE_INPUT_MESSAGE, UNSUPPORTED_IMAGE_INPUT_MESSAGE
+        if current_conversation_reference():
+            error_type = type(error).__name__
+            logger.error("含会话参考的 Agent 执行失败: error_type=%s", error_type)
+            return friendly_message, error_type
         logger.error(f"Agent执行失败: {error} - {traceback.format_exc()}")
         return friendly_message, str(error)
 
