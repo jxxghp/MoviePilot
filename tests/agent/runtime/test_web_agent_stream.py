@@ -27,12 +27,6 @@ from app.api.endpoints import agent as agent_endpoint
 from app.api.endpoints.agent import web_agent_stream
 from app.application.messaging import agent as agent_application
 from app.application.messaging.agent import (
-    _WEB_AGENT_FILE_REGISTRY,
-    configure_web_agent_message_runtime,
-    reset_web_agent_message_runtime,
-    wait_web_agent_background_tasks,
-)
-from app.application.messaging.agent import (
     WebAgentEventPublisher as _WebAgentEventPublisher,
 )
 from app.application.messaging.agent import (
@@ -51,7 +45,7 @@ from app.application.messaging.agent import (
     build_web_agent_input_attachments as _build_web_agent_input_attachments,
 )
 from app.application.messaging.agent import (
-    build_web_agent_message_events as _build_web_agent_message_events,
+    build_web_agent_message_events_async as _build_web_agent_message_events,
 )
 from app.application.messaging.agent import (
     build_web_agent_session_id as _build_web_agent_session_id,
@@ -64,6 +58,11 @@ from app.application.messaging.agent import (
 )
 from app.application.messaging.agent import (
     collect_web_agent_traditional_events as _collect_web_agent_traditional_events,
+)
+from app.application.messaging.agent import (
+    configure_web_agent_message_runtime,
+    reset_web_agent_message_runtime,
+    wait_web_agent_background_tasks,
 )
 from app.application.messaging.agent import (
     has_web_agent_traditional_interaction as _has_web_agent_traditional_interaction,
@@ -104,6 +103,7 @@ from app.application.messaging.webagent.stream import (
 )
 from app.chain.message import MessageChain
 from app.db.oper.agentchat import AgentChatOper
+from app.runtime.cache import AsyncFileCache
 from app.runtime.events import Event
 from app.schemas.notification import ChannelCapability, ChannelCapabilityManager
 from app.schemas.types import EventType, MessageType, NotificationChannel
@@ -861,11 +861,12 @@ def test_web_agent_channel_supports_streaming_and_attachments():
     assert ChannelCapabilityManager.supports_capability(NotificationChannel.WebAgent, ChannelCapability.FILE_SENDING)
 
 
-def test_build_web_agent_message_events_extracts_image():
+@pytest.mark.asyncio
+async def test_build_web_agent_message_events_extracts_image():
     """
     Agent 工具发送图片消息时应转换为图片附件事件。
     """
-    events = _build_web_agent_message_events(
+    events = await _build_web_agent_message_events(
         schemas.Message(
             channel=NotificationChannel.WebAgent,
             mtype=MessageType.Agent,
@@ -962,14 +963,15 @@ def test_collect_web_agent_traditional_events_does_not_emit_submit_hint():
     assert events == []
 
 
-def test_build_web_agent_message_events_registers_local_file(tmp_path):
+@pytest.mark.asyncio
+async def test_build_web_agent_message_events_registers_local_file(tmp_path):
     """
     Agent 工具发送本地文件时应生成可下载附件事件。
     """
     file_path = tmp_path / "report.txt"
     file_path.write_text("hello", encoding="utf-8")
 
-    events = _build_web_agent_message_events(
+    events = await _build_web_agent_message_events(
         schemas.Message(
             channel=NotificationChannel.WebAgent,
             mtype=MessageType.Agent,
@@ -987,8 +989,27 @@ def test_build_web_agent_message_events_registers_local_file(tmp_path):
     assert attachment["mime_type"] == "text/plain"
     assert attachment["size"] == 5
     assert attachment["url"].startswith("message/agent/file/")
-    assert agent_application.get_web_agent_registered_file(attachment["url"], owner_id="1")
-    assert agent_application.get_web_agent_registered_file(attachment["url"], owner_id="2") is None
+    assert await agent_application.get_web_agent_registered_file(attachment["url"], owner_id="1")
+    assert await agent_application.get_web_agent_registered_file(attachment["url"], owner_id="2") is None
+
+
+@pytest.mark.asyncio
+async def test_register_web_agent_file_prunes_oldest_entry(tmp_path, monkeypatch):
+    """
+    达到容量后淘汰最早的附件引用，同时保留源文件和最新登记。
+    """
+    monkeypatch.setattr(agent_application, "WEB_AGENT_FILE_MAX_ITEMS", 1)
+    monkeypatch.setattr(agent_application, "AsyncFileCache", lambda **kwargs: AsyncFileCache(base=tmp_path, **kwargs))
+    source = tmp_path / "report.txt"
+    source.write_text("hello", encoding="utf-8")
+    older = await agent_application.register_web_agent_file(str(source), owner_id="1")
+    newer = await agent_application.register_web_agent_file(str(source), owner_id="1")
+
+    assert older and newer
+    assert await agent_application.get_web_agent_registered_file(older["url"], owner_id="1") is None
+    stored = await agent_application.get_web_agent_registered_file(newer["url"], owner_id="1")
+    assert stored and stored["path"] == source
+    assert source.read_text(encoding="utf-8") == "hello"
 
 
 @pytest.mark.asyncio
@@ -996,7 +1017,6 @@ async def test_resolve_web_agent_uploaded_images_checks_owner_and_inline_budget(
     """
     只能解析本人的真实图片，对旧引用、错归属和超过单次预算的数据保留失效语义。
     """
-    monkeypatch.setattr(agent_application, "_WEB_AGENT_FILE_REGISTRY", {})
     png = base64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAK+QyX8AAAAASUVORK5CYII="
     )
@@ -1005,9 +1025,15 @@ async def test_resolve_web_agent_uploaded_images_checks_owner_and_inline_budget(
     )
     for path in (old_path, current_path, private_path):
         path.write_bytes(png)
-    old = agent_application.register_web_agent_file(str(old_path), owner_id="1")["url"]
-    current = agent_application.register_web_agent_file(str(current_path), owner_id="1")["url"]
-    private = agent_application.register_web_agent_file(str(private_path), owner_id="2")["url"]
+    now = time.time()
+    expired = now - agent_application.WEB_AGENT_FILE_TTL_SECONDS - 1
+    monkeypatch.setattr(agent_application, "time", SimpleNamespace(time=lambda: expired))
+    old = (await agent_application.register_web_agent_file(str(old_path), owner_id="1"))["url"]
+    assert await agent_application.resolve_web_agent_uploaded_images([old], owner_id="1")
+    monkeypatch.setattr(agent_application, "time", SimpleNamespace(time=lambda: now))
+    assert await agent_application.resolve_web_agent_uploaded_images([old], owner_id="1") == {}
+    current = (await agent_application.register_web_agent_file(str(current_path), owner_id="1"))["url"]
+    private = (await agent_application.register_web_agent_file(str(private_path), owner_id="2"))["url"]
     malformed = f"{current}/extra"
     api_ref = f"/api/v1/{current}"
     monkeypatch.setattr(agent_application, "WEB_AGENT_UPLOAD_MAX_BYTES", len(png))
@@ -1021,9 +1047,8 @@ async def test_resolve_web_agent_uploaded_images_checks_owner_and_inline_budget(
     expected = f"data:image/png;base64,{base64.b64encode(png).decode('ascii')}"
 
     assert await resolve([old, api_ref]) == {api_ref: expected}
-    assert await resolve([malformed, private]) == {}
+    assert await resolve([malformed, private, old]) == {}
     current_path.unlink()
-    agent_application._WEB_AGENT_FILE_REGISTRY[old.rsplit("/", 1)[1]]["created_at"] = 0
     assert await resolve([old, current, private]) == {}
     agent.user_id = "2"
     assert await resolve([private]) == {private: expected}
@@ -1031,14 +1056,15 @@ async def test_resolve_web_agent_uploaded_images_checks_owner_and_inline_budget(
     assert await resolve([private]) == {}
 
 
-def test_build_web_agent_message_events_registers_voice_attachment(tmp_path):
+@pytest.mark.asyncio
+async def test_build_web_agent_message_events_registers_voice_attachment(tmp_path):
     """
     Agent 工具发送语音时应转换为可播放的音频附件事件。
     """
     voice_path = tmp_path / "reply.wav"
     voice_path.write_bytes(b"wav-bytes")
 
-    events = _build_web_agent_message_events(
+    events = await _build_web_agent_message_events(
         schemas.Message(
             channel=NotificationChannel.WebAgent,
             mtype=MessageType.Agent,
@@ -1388,43 +1414,29 @@ def test_prepare_web_agent_audio_attachment_async_timeout_falls_back(tmp_path):
     assert killed is True
 
 
-def test_transcribe_web_agent_audio_files_reads_registered_upload(tmp_path):
+@pytest.mark.asyncio
+async def test_transcribe_web_agent_audio_files_reads_registered_upload(tmp_path):
     """
     WebAgent 上传录音应从临时附件登记表读取并转写为文本。
     """
     voice_path = tmp_path / "recording.webm"
     voice_path.write_bytes(b"webm-bytes")
-    _WEB_AGENT_FILE_REGISTRY["audio-test"] = {
-        "path": voice_path,
-        "name": "recording.webm",
-        "mime_type": "audio/webm",
-        "owner_id": "1",
-        "created_at": time.time(),
-    }
-
-    try:
-        with (
-            patch(
-                "app.application.messaging.agent.is_audio_input_available",
-                return_value=True,
-            ),
-            patch(
-                "app.application.messaging.agent.transcribe_audio",
-                return_value="帮我推荐一部电影",
-            ) as transcribe_audio,
-        ):
-            audio_files = _resolve_web_agent_audio_refs(
-                ["message/agent/file/audio-test"],
-                owner_id="1",
-            )
-            foreign_audio_files = _resolve_web_agent_audio_refs(
-                ["message/agent/file/audio-test"],
-                owner_id="2",
-            )
-            _WEB_AGENT_FILE_REGISTRY.pop("audio-test", None)
-            transcript = _transcribe_web_agent_audio_files(audio_files)
-    finally:
-        _WEB_AGENT_FILE_REGISTRY.pop("audio-test", None)
+    attachment = await agent_application.register_web_agent_file(str(voice_path), owner_id="1")
+    assert attachment is not None
+    ref = attachment["url"]
+    audio_files = await _resolve_web_agent_audio_refs([ref], owner_id="1")
+    foreign_audio_files = await _resolve_web_agent_audio_refs([ref], owner_id="2")
+    with (
+        patch(
+            "app.application.messaging.agent.is_audio_input_available",
+            return_value=True,
+        ),
+        patch(
+            "app.application.messaging.agent.transcribe_audio",
+            return_value="帮我推荐一部电影",
+        ) as transcribe_audio,
+    ):
+        transcript = _transcribe_web_agent_audio_files(audio_files)
 
     assert len(audio_files) == 1
     assert foreign_audio_files == []
@@ -2910,11 +2922,12 @@ async def _collect_streaming_response(
     return chunks
 
 
-def test_build_web_agent_message_events_extracts_choice_card():
+@pytest.mark.asyncio
+async def test_build_web_agent_message_events_extracts_choice_card():
     """
     Agent 按钮通知应转换为 Web 选择卡片事件而非普通文本。
     """
-    events = _build_web_agent_message_events(
+    events = await _build_web_agent_message_events(
         schemas.Message(
             channel=NotificationChannel.WebAgent,
             mtype=MessageType.Agent,
