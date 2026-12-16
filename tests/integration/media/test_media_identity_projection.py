@@ -543,3 +543,116 @@ def test_subscribe_metadata_retry_converts_imdb_subscription_to_tmdb() -> None:
         mtype=MediaType.MOVIE,
         season=None,
     )
+
+
+def test_tmdb_tv_to_douban_extracts_first_air_date_and_prefers_season_year() -> None:
+    """
+    TMDB 剧集转豆瓣未指定季时应读取 first_air_date，指定季时优先取目标季首播年份并在缺失时回退。
+    """
+
+    class _TvSyncChain(_SyncProjectionChain):
+        """
+        返回仅含 first_air_date 与多季信息的 TMDB 电视剧详情桩。
+        """
+
+        @staticmethod
+        def tmdb_info(
+            tmdbid: int,
+            mtype: Optional[MediaType],
+        ) -> dict[str, Any]:
+            """
+            返回 2026 版同名剧集详情（无 release_date）。
+            """
+            assert tmdbid == 297921
+            assert mtype == MediaType.TV
+            return {
+                "id": tmdbid,
+                "name": "雪中悍刀行",
+                "first_air_date": "2026-12-17",
+                "seasons": [
+                    "invalid",
+                    {"season_number": False, "air_date": "1999-01-01"},
+                    {"season_number": 0, "air_date": "2025-11-01"},
+                    {"season_number": 1, "air_date": "2026-12-17"},
+                    {"season_number": 2, "air_date": "2027-06-01"},
+                    {"season_number": 3, "air_date": ""},
+                ],
+            }
+
+    class _TvAsyncChain(_AsyncProjectionChain):
+        """
+        异步返回同名剧集详情的测试桩。
+        """
+
+        async def async_tmdb_info(
+            self,
+            tmdbid: int,
+            mtype: Optional[MediaType],
+        ) -> dict[str, Any]:
+            """
+            复用同步剧集详情桩。
+            """
+            return _TvSyncChain.tmdb_info(tmdbid, mtype)
+
+    # 1) 未指定季时（如 GET /api/v1/media/{tmdb_id}）同步与异步均应从 first_air_date 提取年份
+    sync_chain = _TvSyncChain()
+    MediaChain.convert_media_identity(
+        sync_chain,
+        target_source=MediaSource.Douban,
+        media_source=MediaSource.TMDB,
+        media_id="297921",
+        mtype=MediaType.TV,
+    )
+    assert sync_chain.douban_match == {
+        "name": "雪中悍刀行",
+        "year": "2026",
+        "mtype": MediaType.TV,
+        "imdbid": None,
+        "season": None,
+    }
+
+    async_chain = _TvAsyncChain()
+    asyncio.run(
+        MediaChain.async_convert_media_identity(
+            async_chain,
+            target_source=MediaSource.Douban,
+            media_source=MediaSource.TMDB,
+            media_id="297921",
+            mtype=MediaType.TV,
+        )
+    )
+    assert async_chain.douban_match == sync_chain.douban_match
+
+    # 2) 指定季时仍优先匹配目标季首播年份，不被 first_air_date 遮蔽；布尔 season_number 不误命中第 0 季
+    MediaChain.convert_media_identity(
+        sync_chain,
+        target_source=MediaSource.Douban,
+        media_source=MediaSource.TMDB,
+        media_id="297921",
+        mtype=MediaType.TV,
+        season=2,
+    )
+    assert sync_chain.douban_match["year"] == "2027"
+
+    MediaChain.convert_media_identity(
+        sync_chain,
+        target_source=MediaSource.Douban,
+        media_source=MediaSource.TMDB,
+        media_id="297921",
+        mtype=MediaType.TV,
+        season=0,
+    )
+    assert sync_chain.douban_match["year"] == "2025"
+
+    # 3) 指定季缺少 air_date 时回退 first_air_date；电影仍优先 release_date；全空返回 None
+    MediaChain.convert_media_identity(
+        sync_chain,
+        target_source=MediaSource.Douban,
+        media_source=MediaSource.TMDB,
+        media_id="297921",
+        mtype=MediaType.TV,
+        season=3,
+    )
+    assert sync_chain.douban_match["year"] == "2026"
+    assert MediaChain._extract_year_from_tmdb({"release_date": "2024-05-01"}) == "2024"
+    assert MediaChain._extract_year_from_tmdb({"name": "无日期剧集", "seasons": "bad"}, season=1) is None

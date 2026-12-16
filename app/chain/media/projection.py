@@ -652,21 +652,32 @@ class MediaProjectionOwner(_MediaOwnerBase):
         season: Optional[int] = None,
     ) -> Optional[str]:
         """
-        优先从 TMDB 首映日期、再从指定季日期中提取年份。
+        优先从电影上映日期、再从指定季首播日期、最后从剧集首播日期中提取年份。
+
+        :param tmdbinfo: TMDB 电影或电视剧详情字典
+        :param season: 指定电视剧季号，为 None 或未命中季日期时回退 ``first_air_date``
+        :return: 四位年份文本；缺少有效日期字段时返回 None
         """
         release_date = _optional_text(tmdbinfo.get("release_date"))
         if release_date:
             return release_date[:4]
         seasons = tmdbinfo.get("seasons")
-        if not isinstance(seasons, Sequence) or season is None:
-            return None
-        for season_info in seasons:
-            if not isinstance(season_info, Mapping):
-                continue
-            air_date = _optional_text(season_info.get("air_date"))
-            if season_info.get("season_number") == season and air_date:
-                return air_date[:4]
-        return None
+        if (
+            isinstance(seasons, Sequence)
+            and not isinstance(seasons, (str, bytes))
+            and season is not None
+        ):
+            for season_info in seasons:
+                if not isinstance(season_info, Mapping):
+                    continue
+                season_number = season_info.get("season_number")
+                if isinstance(season_number, bool) or season_number != season:
+                    continue
+                air_date = _optional_text(season_info.get("air_date"))
+                if air_date:
+                    return air_date[:4]
+        first_air_date = _optional_text(tmdbinfo.get("first_air_date"))
+        return first_air_date[:4] if first_air_date else None
 
     def _match_tmdb_with_names(
         self,
