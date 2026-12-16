@@ -245,6 +245,7 @@ async def test_channel_task_delivery_rejection_is_logged(monkeypatch) -> None:
         execution_authorization_id="authorization-id",
         execution_user_id=7,
         execution_user_identity="user@example.test",
+        original_chat_id="group:origin",
     )
     message = object()
     prepare_result = AsyncMock(return_value=message)
@@ -261,7 +262,8 @@ async def test_channel_task_delivery_rejection_is_logged(monkeypatch) -> None:
     await AgentTaskOwner._report_channel_task_failure(run, "执行失败")
 
     prepare_result.assert_awaited_once_with(
-        "db", service.prepare_task_result, ANY, "authorization-id", 7, "user@example.test"
+        "db", service.prepare_task_result, ANY, "authorization-id", 7, "user@example.test",
+        origin_chat_id="group:origin",
     )
     post_message.assert_awaited_once_with(message)
     log_error.assert_called_once_with("定时任务结果通知投递失败：平台拒绝投递")

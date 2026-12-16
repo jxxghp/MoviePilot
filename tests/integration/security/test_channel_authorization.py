@@ -1274,6 +1274,7 @@ def test_scheduled_execution_uses_current_delivery_and_stops_after_revocation(ch
     context = process.await_args.kwargs
     assert context["user_id"] == "42" and context["source"] == "已改名"
     assert context["channel"] == "Telegram" and context["original_chat_id"] is None
+    assert context["scheduled_origin_chat_id"] == "旧群聊"
     assert context["authorization_id"] == member.id and context["execution_user_id"] == member.user_id
     process.reset_mock()
     service.update(member.id, status="approved", role="member", scopes=("search",), reviewer_id=1)
@@ -1289,38 +1290,87 @@ def test_scheduled_execution_uses_current_delivery_and_stops_after_revocation(ch
 
 
 @pytest.mark.asyncio
-async def test_scheduled_final_message_rechecks_current_grant_and_uses_private_target(channel_authorization, monkeypatch):
+@pytest.mark.parametrize(("channel", "provider", "expected_group"), [
+    ("QQ", "qqbot", "group:origin"),
+    ("Telegram", "telegram", None),
+])
+async def test_scheduled_final_message_rechecks_current_grant_and_uses_bound_target(
+    channel_authorization, monkeypatch, channel, provider, expected_group,
+):
     """
-    定时任务完成时重新核对权限，结果只私发给当前连接中的原执行者。
+    定时任务完成时重新核对权限，并按任务保存的原会话与当前连接设置投递。
     """
     from app.agent.orchestrator import MoviePilotAgent
     from app.agent.terminal.ownership import TerminalScope, bind_terminal_scope
     from app.chain.agent import AgentChain
 
     service, configs, _ = channel_authorization
-    member = _approve(service, scopes=("search", "schedule"))
+    config = NotificationConf(
+        id=f"scheduled-{provider}", name="任务机器人", type=provider, enabled=True,
+        config={"QQ_TASK_RESULT_TO_GROUP": True},
+    )
+    configs.append(config)
+    pending = service.request(channel, config.name, "42", "任务成员")
+    member = service.update(pending.id, status="approved", role="member", scopes=("search", "schedule"), reviewer_id=1)
     agent = MoviePilotAgent(
         session_id="scheduled-authorization", user_id=member.sender_id,
-        channel=member.channel, source="机器人A", original_chat_id="原群聊",
+        channel=member.channel, source=config.name, original_chat_id="group:unrelated",
     )
     agent.authorization_id = member.id
     agent.execution_user_id = member.user_id
     agent.execution_user_identity = member.user_identity
+    agent.scheduled_origin_chat_id = "group:origin"
     notify = AsyncMock()
     monkeypatch.setattr(AgentChain, "async_post_message", notify)
-    config = configs[0]
     config.name = "新名称"
     with bind_terminal_scope(TerminalScope(member.sender_id, "run", "scheduled")):
         await agent.send_agent_message("任务完成")
         outgoing = notify.await_args.args[0]
-        assert outgoing.delivery_kind == "task_result" and outgoing.private_delivery
-        assert outgoing.original_chat_id is None and outgoing.userid == member.sender_id
+        assert outgoing.delivery_kind == "task_result" and outgoing.private_delivery is (expected_group is None)
+        assert outgoing.original_chat_id == expected_group and outgoing.userid == member.sender_id
         assert outgoing.source == config.name and outgoing.delivery_connection == (config.id, config.id)
         notify.reset_mock()
         service.update(member.id, status="approved", role="member", scopes=("search",), reviewer_id=1)
         await agent.send_agent_message("撤销后的任务结果")
     notify.assert_not_awaited()
     assert agent._tool_context["execution_identity_error"]["message"]
+
+
+def test_qq_task_result_requires_opt_in_and_retains_authorized_group_at_dispatch(channel_authorization):
+    """
+    QQ 原群投递只接受任务记录，关闭开关后队列结果回到私聊，重新开启不扩大已入队的受众。
+    """
+    from app.application.messaging.message import MessageQueueManager
+
+    service, configs, _ = channel_authorization
+    config = NotificationConf(id="qq-scheduled", name="QQ 机器人", type="qqbot", enabled=True)
+    configs.append(config)
+    pending = service.request("QQ", config.name, "qq-user", "任务成员")
+    member = service.update(pending.id, status="approved", role="member", scopes=("schedule",), reviewer_id=1)
+    recipient = (member.id, member.user_id, member.user_identity)
+    message = Message(text="定时结果", original_chat_id="group:other", original_message_id="old", thread_id="thread")
+
+    private = service.prepare_task_result(message, *recipient, origin_chat_id="group:origin")
+    assert private.private_delivery and private.original_chat_id is None
+    config.config = {"QQ_TASK_RESULT_TO_GROUP": True}
+    assert service.revalidate_task_result(private).private_delivery
+    for origin_chat_id in (None, "qq-private-user", "group:", "group:some/group"):
+        result = service.prepare_task_result(message, *recipient, origin_chat_id=origin_chat_id)
+        assert result.private_delivery and result.original_chat_id is None
+    explicit_private = message.model_copy(update={"private_delivery": True})
+    assert service.prepare_task_result(explicit_private, *recipient, origin_chat_id="group:origin").private_delivery
+
+    group = service.prepare_task_result(message, *recipient, origin_chat_id="group:origin")
+    assert group.original_message_id is None and group.thread_id is None and group.targets is None
+    deliver = Mock()
+    tampered = group.model_copy(update={"original_chat_id": "group:other"})
+    MessageQueueManager._send_with_callback(deliver, "post_message", message=tampered)
+    assert deliver.call_args.kwargs["message"].original_chat_id == "group:origin"
+
+    config.config = {"QQ_TASK_RESULT_TO_GROUP": False}
+    MessageQueueManager._send_with_callback(deliver, "post_message", message=group)
+    forwarded = deliver.call_args.kwargs["message"]
+    assert forwarded.private_delivery and forwarded.original_chat_id is None and forwarded.userid == "qq-user"
 
 
 def test_queued_task_result_rechecks_current_grant_and_connection(channel_authorization):

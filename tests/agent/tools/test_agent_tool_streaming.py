@@ -380,6 +380,7 @@ async def test_scheduled_tool_delivery_revalidates_execution_identity(state):
     tool = DummyTool(session_id="task", user_id="member")
     tool.set_agent_context({
         "scheduled_authorization_id": "approval",
+        "scheduled_origin_chat_id": "group:origin",
         "execution_user_id": 17,
         "execution_user_identity": "stable-owner",
     })
@@ -408,7 +409,10 @@ async def test_scheduled_tool_delivery_revalidates_execution_identity(state):
     if state == "unavailable":
         executor.assert_not_awaited()
     else:
-        executor.assert_awaited_once_with("db", service.prepare_task_result, original, "approval", 17, "stable-owner")
+        executor.assert_awaited_once_with(
+            "db", service.prepare_task_result, original, "approval", 17, "stable-owner",
+            origin_chat_id="group:origin",
+        )
 
 
 class TestAgentToolStreaming:

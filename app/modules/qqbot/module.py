@@ -23,6 +23,7 @@ from app.domain.context import Context, MediaInfo
 from app.modules._base.notification import _MessageChannelModuleBase
 from app.modules.qqbot.qqbot import QQBot
 from app.runtime.log import logger
+from app.schemas.exception import NotificationDeliveryError
 from app.schemas.message import IncomingMessage, Message
 from app.schemas.system import NotificationConf
 from app.schemas.types import ModuleType, NotificationChannel
@@ -421,7 +422,8 @@ class QQBotModule(_MessageChannelModuleBase[QQBot]):
         message = self.prepare_message(message)
         for conf, message in self.iter_message_configs(message):
             targets = self.get_notification_targets(message)
-            userid = message.original_chat_id if not message.private_delivery and message.original_chat_id else message.userid
+            chat_id = (message.task_group_chat_id or message.original_chat_id) if not message.private_delivery else None
+            userid = chat_id or message.userid
             if not userid and targets:
                 userid = targets.get("qq_userid") or targets.get("qq_openid")
                 if not userid:
@@ -435,6 +437,8 @@ class QQBotModule(_MessageChannelModuleBase[QQBot]):
             client = self.get_message_client(conf.name, message)
             if client is None:
                 self.record_delivery(message, conf, None, target=address, status="retryable_failure", code="client_unavailable")
+                if message.task_group_chat_id:
+                    raise NotificationDeliveryError("QQ 群任务结果投递未确认（client_unavailable）")
             elif isinstance(client, QQBot):
                 self._post_tracked_notification(message, conf, client, address)
                 if message.private_delivery and message.attachment_part_final:
@@ -459,14 +463,21 @@ class QQBotModule(_MessageChannelModuleBase[QQBot]):
         self, message: Message, conf: NotificationConf, client: QQBot, address: str | None,
     ) -> None:
         """
-        绑定 QQ 分段回执与当前通知连接。
+        绑定 QQ 分段回执与当前连接，对任务结果保留平台未确认的原因。
         """
         parts = NotificationParts(NotificationChannel.QQ, conf.id, conf.identity_namespace, part_offset=message.attachment_part_offset)
-        self.confirm_private_delivery(message, client.send_tracked_message(
+        result = client.send_tracked_message(
             message.title or "", message.text, message.image, message.link, address,
             message.channel_text_chunks(NotificationChannel.QQ),
             receipt=partial(parts.record, message), part_sender=parts.send, plan=parts.plan,
-        ))
+        )
+        self.confirm_private_delivery(message, result)
+        if message.task_group_chat_id and not result:
+            codes = dict.fromkeys(
+                item.code or item.status for item in message.collect_delivery_results() if item.status != "confirmed"
+            )
+            detail = f"（{'、'.join(codes)}）" if codes else ""
+            raise NotificationDeliveryError(f"QQ 群任务结果投递未确认{detail}")
 
     def post_medias_message(self, message: Message, medias: List[MediaInfo]) -> None:
         """

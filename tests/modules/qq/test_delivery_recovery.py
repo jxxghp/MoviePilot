@@ -17,9 +17,48 @@ from app.application.messaging.delivery import (
 )
 from app.modules.qqbot.module import QQBotModule
 from app.modules.qqbot.qqbot import QQBot
+from app.schemas.exception import NotificationDeliveryError
 from app.schemas.message import Message
 from app.schemas.system import NotificationConf
 from app.schemas.types import NotificationChannel
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_qq_scheduled_group_result_only_uses_bound_group(monkeypatch, confirmed):
+    """
+    定时任务结果使用原群的主动发送接口，平台响应未知时只报告该次投递失败。
+    """
+    client = QQBot.__new__(QQBot)
+    client._ready = True
+    client._app_id = "fixture-app"
+    client._app_secret = "fixture-secret"
+    client._default_group_openid = "other-group"
+    response = Mock(status_code=200, **{"json.return_value": {"id": "fixture-message"}}) if confirmed else None
+    post = Mock(return_value=response)
+    monkeypatch.setattr("app.modules.qqbot.api.RequestUtils", Mock(**{"return_value.post_res": post}))
+    monkeypatch.setattr("app.modules.qqbot.qqbot.get_access_token", lambda *_: "fixture-token")
+    config = NotificationConf(id="qq", name="qq", type="qqbot", enabled=True, identity_namespace="binding")
+    module = QQBotModule()
+    module._channel = NotificationChannel.QQ
+    monkeypatch.setattr(module, "get_configs", lambda: {"qq": config})
+    monkeypatch.setattr(module, "get_config", lambda _: config)
+    monkeypatch.setattr(module, "get_instance", lambda _: client)
+    message = Message(
+        channel=NotificationChannel.QQ, source="qq", userid="qq-user",
+        original_chat_id="group:other-group", delivery_kind="task_result", text="任务完成",
+    )
+    message.bind_delivery_connection(config.id, "binding")
+    message.bind_task_recipient("member", 1, "identity", group_chat_id="group:origin")
+    results = message.collect_delivery_results()
+
+    with nullcontext() if confirmed else pytest.raises(NotificationDeliveryError, match="QQ 群任务结果投递未确认"):
+        module.post_message(message)
+
+    post.assert_called_once()
+    assert post.call_args.args[0].endswith("/v2/groups/origin/messages")
+    result, = results
+    assert result.target_id == "group:origin"
+    assert result.status == ("confirmed" if confirmed else "unknown")
 
 
 def _observe_recovery(state, *, initial):

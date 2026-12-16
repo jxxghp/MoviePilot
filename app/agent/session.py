@@ -122,6 +122,7 @@ class _MessageTask:
     :param completion_future: 向排队调用方交付最终文本或异常的 Future；无需等待时为 None
     :param enqueued_at: 入队时的单调时钟秒数；尚未入队时为 None
     :param scheduled_run_id: 定时任务持久化运行标识；普通消息任务为 None
+    :param scheduled_origin_chat_id: 调度器从任务记录读取的原会话，仅用于结果投递
     :param execution_user_id: 宿主已验证的计划任务执行账号；普通会话为 None
     :param execution_user_identity: 执行账号的不可变身份；普通会话为 None
     :param authorization_id: 定时任务冻结的渠道授权身份，交互入口按当前渠道解析
@@ -158,6 +159,7 @@ class _MessageTask:
     completion_future: Optional[asyncio.Future[str]] = None
     enqueued_at: Optional[float] = None
     scheduled_run_id: Optional[str] = None
+    scheduled_origin_chat_id: Optional[str] = None
     execution_user_id: Optional[int] = None
     execution_user_identity: Optional[str] = None
     authorization_id: Optional[str] = None
@@ -380,6 +382,7 @@ class AgentSessionOwner:
             agent_setup: Optional[Callable[[MoviePilotAgent], None]] = None,
             wait_for_completion: bool = False,
             scheduled_run_id: Optional[str] = None,
+            scheduled_origin_chat_id: Optional[str] = None,
             execution_user_id: Optional[int] = None,
             execution_user_identity: Optional[str] = None,
             authorization_id: Optional[str] = None,
@@ -393,6 +396,7 @@ class AgentSessionOwner:
         :param execution_user_id: 宿主已验证的计划任务执行账号，不由模型或渠道输入指定
         :param execution_user_identity: 对应账号的不可变身份，避免删除后的用户主键复用
         :param authorization_id: 本轮定时执行绑定的渠道授权，不接受模型参数覆盖
+        :param scheduled_origin_chat_id: 定时任务记录中的原会话地址，不用于交互处理
         :param conversation_context: 认证渠道提供的同会话参考，仅在实际执行期间有效
         """
         completion_future: Optional[asyncio.Future[str]] = (
@@ -422,6 +426,7 @@ class AgentSessionOwner:
             agent_setup=agent_setup,
             completion_future=completion_future,
             scheduled_run_id=scheduled_run_id,
+            scheduled_origin_chat_id=scheduled_origin_chat_id,
             execution_user_id=execution_user_id,
             execution_user_identity=execution_user_identity,
             authorization_id=authorization_id,
@@ -874,6 +879,7 @@ class AgentSessionOwner:
         agent.execution_user_id = task.execution_user_id
         agent.execution_user_identity = task.execution_user_identity
         agent.authorization_id = task.authorization_id
+        agent.scheduled_origin_chat_id = task.scheduled_origin_chat_id
         agent.interaction_address = task.interaction_address
         task.agent = agent
         inbox = self._session_steering_inboxes.get(session_id)

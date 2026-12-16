@@ -271,6 +271,7 @@ class Message(BaseModel):
     消息。
 
     :ivar _notification_route_scope: 仅在运行时使用的通知隔离路由范围，不写入消息数据
+    :ivar _task_group_chat_id: 由任务投递授权绑定的群地址，不写入消息数据
     """
 
     channel: Optional[NotificationChannel] = Field(default=None, description="消息渠道")
@@ -332,6 +333,7 @@ class Message(BaseModel):
     _attachment_part: int = _PrivateAttr(default=0)
     _attachment_part_final: bool = _PrivateAttr(default=True)
     _task_recipient: tuple[str, int, str] | None = _PrivateAttr(default=None)
+    _task_group_chat_id: str | None = _PrivateAttr(default=None)
 
     _notification_owner_identity: str | None = _PrivateAttr(default=None)
 
@@ -348,15 +350,19 @@ class Message(BaseModel):
         """
         self._notification_owner_identity = identity
 
-    def bind_task_recipient(self, authorization_id: str, user_id: int, identity: str) -> None:
+    def bind_task_recipient(
+        self, authorization_id: str, user_id: int, identity: str, *, group_chat_id: str | None = None,
+    ) -> None:
         """
         保留宿主签发的任务接收人供出队检查，序列化时不携带该授权。
 
         :param authorization_id: 任务冻结的渠道成员 ID
         :param user_id: 执行账号的主键
         :param identity: 执行账号的不可变身份
+        :param group_chat_id: 已授权的原群地址；默认向个人投递
         """
         self._task_recipient = (authorization_id, user_id, identity)
+        self._task_group_chat_id = group_chat_id
 
     @property
     def task_recipient(self) -> tuple[str, int, str] | None:
@@ -364,6 +370,13 @@ class Message(BaseModel):
         返回当前进程内任务投递的授权和账号绑定。
         """
         return self._task_recipient
+
+    @property
+    def task_group_chat_id(self) -> str | None:
+        """
+        返回入队时已授权的原群地址，供派发前复核。
+        """
+        return self._task_group_chat_id
 
     def bind_delivery_connection(self, connection_id: str, identity_namespace: str) -> None:
         """

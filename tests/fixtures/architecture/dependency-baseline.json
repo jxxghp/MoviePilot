@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11506,
-  "edge_sha256": "9df83fe39fa6a369062789af4a7859f191489a835329d6a04b8779c56748c5de",
+  "edge_count": 11507,
+  "edge_sha256": "396b33d8c3ae2df787efc0940f033d3d8d504e2bd1981f5f8ea04371667fed51",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -9603,6 +9603,7 @@
     "app.modules.qqbot.module -> app.runtime",
     "app.modules.qqbot.module -> app.runtime.log",
     "app.modules.qqbot.module -> app.schemas",
+    "app.modules.qqbot.module -> app.schemas.exception",
     "app.modules.qqbot.module -> app.schemas.message",
     "app.modules.qqbot.module -> app.schemas.system",
     "app.modules.qqbot.module -> app.schemas.types",

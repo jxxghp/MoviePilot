@@ -571,6 +571,7 @@ class MoviePilotAgent:
         self.is_channel_admin = is_channel_admin
         # 定时任务的渠道授权随任务冻结；交互入口每轮按渠道实例重新解析。
         self.authorization_id: str | None = None
+        self.scheduled_origin_chat_id: str | None = None
         self.original_message_id = original_message_id
         self.original_chat_id = original_chat_id
         self.interaction_address: Optional["InteractionKey"] = None
@@ -1261,6 +1262,7 @@ class MoviePilotAgent:
             "execution_user_identity": self.execution_user_identity,
             "authorization_id": authorization_id,
             "scheduled_authorization_id": self.authorization_id if terminal_scope and terminal_scope.kind == "scheduled" else None,
+            "scheduled_origin_chat_id": self.scheduled_origin_chat_id,
             "channel_authorization_required": authorization_required,
             "memory_owner_id": self._memory_owner_id,
             "execution_identity_error": {},
@@ -3161,7 +3163,7 @@ class MoviePilotAgent:
 
     async def _prepare_scheduled_reply(self, outgoing: Message) -> Message:
         """
-        用当前审批记录约束最后一条自动回复的连接和个人地址。
+        用当前审批和原任务会话约束最后一条自动回复的投递。
         """
         from app.application.security.authorization import get_channel_authorization
 
@@ -3171,6 +3173,7 @@ class MoviePilotAgent:
         return cast(Message, await run_agent_blocking(
             "db", service.prepare_task_result, outgoing, self.authorization_id,
             self.execution_user_id, self.execution_user_identity,
+            origin_chat_id=self.scheduled_origin_chat_id,
         ))
 
     async def cleanup(self) -> bool:

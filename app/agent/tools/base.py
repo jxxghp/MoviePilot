@@ -1091,7 +1091,7 @@ class MoviePilotTool(BaseTool, metaclass=ABCMeta):
         self, message: Message, authorization_id: str, *, strict_delivery: bool = False,
     ) -> None:
         """
-        复核本轮任务的执行身份，把工具消息限定为原连接私聊。
+        复核本轮任务的执行身份，按原会话及连接配置投递工具消息。
 
         :param strict_delivery: 是否要求实际投递确认，失败时透传异常
         """
@@ -1100,12 +1100,14 @@ class MoviePilotTool(BaseTool, metaclass=ABCMeta):
         service = get_channel_authorization()
         user_id = self._agent_context.get("execution_user_id")
         identity = self._agent_context.get("execution_user_identity")
+        origin_chat_id = self._agent_context.get("scheduled_origin_chat_id")
         try:
             if service is None:
                 raise PermissionError("渠道授权服务不可用")
             outgoing = await run_agent_blocking(
                 "db", service.prepare_task_result, message, authorization_id,
                 user_id if isinstance(user_id, int) else None, identity if isinstance(identity, str) else None,
+                origin_chat_id=origin_chat_id if isinstance(origin_chat_id, str) else None,
             )
         except PermissionError as error:
             self._record_identity_error(str(error))
