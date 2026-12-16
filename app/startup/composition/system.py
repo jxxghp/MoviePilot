@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -342,24 +343,81 @@ class _ReleaseCatalogAdapter(ReleaseCatalogPort):
     通过 GitHub API 读取主程序 Release 列表。
     """
 
+    _RELEASES_URL = "https://api.github.com/repos/jxxghp/MoviePilot/releases"
+    _MAX_ATTEMPTS = 3
+    _RETRY_BASE_DELAY = 0.5
+    _CACHE_TTL_SECONDS = 300.0
+    _STALE_CACHE_TTL_SECONDS = 3600.0
+
     def __init__(self, settings: RuntimeSettingsService) -> None:
         """
-        保存 GitHub 代理与请求头设置提供器。
+        保存 GitHub 代理与请求头设置提供器，并初始化进程内缓存。
         """
         self._settings = settings
+        self._lock = asyncio.Lock()
+        self._cached_releases: list[dict[str, Any]] | None = None
+        self._cached_at: float = 0.0
 
     async def list(self) -> list[dict[str, Any]] | None:
         """
-        读取有效 JSON 列表，失败时返回空值。
+        读取 Release 列表。
+
+        成功结果在短时间内复用；请求失败时退回一小时内的旧缓存。
         """
-        response = await AsyncRequestUtils(
-            proxies=self._settings.get("PROXY"),
-            headers=self._settings.get("GITHUB_HEADERS"),
-        ).get_res("https://api.github.com/repos/jxxghp/MoviePilot/releases")
-        if response is None or response.status_code != 200:
+        cached = self._cached_releases
+        if cached is not None and time.monotonic() - self._cached_at < self._CACHE_TTL_SECONDS:
+            return cached
+        async with self._lock:
+            cached = self._cached_releases
+            if cached is not None and time.monotonic() - self._cached_at < self._CACHE_TTL_SECONDS:
+                return cached
+            releases = await self._fetch_releases()
+            if releases is not None:
+                self._cached_releases = releases
+                self._cached_at = time.monotonic()
+                return releases
+            if cached is not None and time.monotonic() - self._cached_at < self._STALE_CACHE_TTL_SECONDS:
+                return cached
             return None
-        payload = response.json()
-        return payload if isinstance(payload, list) else None
+
+    async def _fetch_releases(self) -> list[dict[str, Any]] | None:
+        """
+        请求 GitHub Release 列表，对网络异常、限流与 5xx 做退避重试。
+        """
+        for attempt in range(1, self._MAX_ATTEMPTS + 1):
+            delay = self._RETRY_BASE_DELAY * (2 ** (attempt - 1))
+            try:
+                response = await AsyncRequestUtils(
+                    proxies=self._settings.get("PROXY"),
+                    headers=self._settings.get("GITHUB_HEADERS"),
+                ).get_res(self._RELEASES_URL)
+            except Exception:
+                response = None
+            if response is not None:
+                status_code = getattr(response, "status_code", None)
+                if status_code == 200:
+                    try:
+                        payload = response.json()
+                    except Exception:
+                        return None
+                    return payload if isinstance(payload, list) else None
+                if status_code != 429 and not (isinstance(status_code, int) and status_code >= 500):
+                    return None
+                delay = max(delay, self._retry_after(response))
+            if attempt < self._MAX_ATTEMPTS:
+                await asyncio.sleep(delay)
+        return None
+
+    @staticmethod
+    def _retry_after(response: Any) -> float:
+        """
+        解析 Retry-After 响应头，非法或缺失时按零处理。
+        """
+        headers = getattr(response, "headers", None) or {}
+        try:
+            return min(max(float(headers.get("Retry-After") or 0), 0.0), 30.0)
+        except (TypeError, ValueError):
+            return 0.0
 
 
 class _RuntimeFeatureAdapter(RuntimeFeaturePort):
