@@ -512,7 +512,7 @@ def test_shared_telegram_format_keeps_structured_body_and_host_link() -> None:
     title_only = render_content(message, NotificationTemplate(title="新标题"), {})
     source, rich_message_format, fallback = formatter.rich_payload(title_only)
     assert rich_message_format == "html"
-    assert "<h6>新标题</h6>" in source and "系统标题" not in source
+    assert "<h3>新标题</h3>" in source and "系统标题" not in source
     assert message.rich_content.title == "系统标题"
     assert "系统段落" in source and "系统段落" in fallback and "<" not in fallback
     assert source.count("查看详情</a>") == 1

@@ -140,13 +140,13 @@ def _render_notification_html(
     """
     生成 Telegram 受限 HTML：字段为表格，分节内条目为列表，折叠段落为可展开引用，页脚为 footer。
 
-    不含分节标题的卡片通知使用 ``<h6>`` 总标题，保留标题层级并控制字号紧凑；
+    不含分节标题的卡片通知使用 ``<h3>`` 总标题；
     含分节标题的长报告保留 ``<h2>`` 总标题与 ``<h3>`` 分节标题层级。
     """
     parts = []
     has_sections = any(block.get("title") and not block.get("text") for block in blocks)
     if title:
-        heading_tag = "h2" if has_sections else "h6"
+        heading_tag = "h2" if has_sections else "h3"
         parts.append(f"<{heading_tag}>{_escape_html_text(title)}</{heading_tag}>")
     links_html = " · ".join(
         f'<a href="{html.escape(str(link["url"]), quote=True)}">{_escape_html_text(link.get("label") or link["url"])}</a>'
