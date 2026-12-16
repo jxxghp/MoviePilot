@@ -299,3 +299,29 @@ def test_missing_declared_protocol_is_not_generic_connectivity(protocol_boundary
     receipt = protocol_boundary.module.test_site({"domain": "https://mirror.example/", **resource})
     assert receipt.supported and not receipt.success
     assert receipt.message == "站点适配器未提供连接检测能力"
+
+
+def test_site_connection_receipt_reports_cookie_verification_per_adapter(protocol_boundary, monkeypatch):
+    """
+    仅使用 API Key 或 Token 探活的适配器必须标记 cookie_verified=False，
+    使用 Cookie 登录态校验的适配器标记 cookie_verified=True。
+    """
+    monkeypatch.setattr(indexer.SunnyPTSpider, "test_connection", lambda _self: (True, "连接成功"))
+    monkeypatch.setattr(indexer.MTorrentSpider, "test_connection", lambda _self: (True, "连接成功"))
+    monkeypatch.setattr(indexer.TNodeSpider, "test_connection", lambda _self: (True, "连接成功"))
+    monkeypatch.setattr(indexer.YemaSpider, "test_connection", lambda _self: (True, "连接成功"))
+
+    sunny = protocol_boundary.module.test_site({"domain": "https://sunnypt.top/", "apikey": "sk-test"})
+    assert sunny == SiteConnectionResult(supported=True, success=True, message="连接成功", cookie_verified=False)
+
+    mteam = protocol_boundary.module.test_site({"domain": "https://m-team.io/", "apikey": "mt-test"})
+    assert mteam.supported and mteam.success and not mteam.cookie_verified
+
+    tnode = protocol_boundary.module.test_site({"domain": "https://zhuque.in/", "cookie": "sid=ok"})
+    assert tnode == SiteConnectionResult(supported=True, success=True, message="连接成功", cookie_verified=True)
+
+    yema_api = protocol_boundary.module.test_site({"domain": "https://yemapt.org/", "apikey": "auth-key"})
+    assert yema_api.supported and yema_api.success and not yema_api.cookie_verified
+
+    yema_legacy = protocol_boundary.module.test_site({"domain": "https://yemapt.org/", "cookie": "sid=ok"})
+    assert yema_legacy.supported and yema_legacy.success and yema_legacy.cookie_verified

@@ -25,6 +25,8 @@ class TNodeSpider:
     _baseurl = "%sapi/torrent/advancedSearch"
     _downloadurl = "%sapi/torrent/download/%s"
     _pageurl = "%storrent/info/%s"
+    # 连接检测使用当前 Cookie 提取 CSRF 并校验用户信息接口。
+    test_connection_verifies_cookie: bool = True
 
     @classmethod
     def get_search_page_size(cls, keyword: Optional[str] = None) -> Optional[int]:

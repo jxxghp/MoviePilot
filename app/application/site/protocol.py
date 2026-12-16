@@ -18,11 +18,13 @@ class SiteConnectionResult:
     :param supported: 是否由适配器接管检测；False 时用例才可执行通用网页检测
     :param success: 适配器检测是否成功；不支持时保持 False
     :param message: 可以展示给用户的连接、认证或权限说明
+    :param cookie_verified: 本次检测是否实际校验了站点 Cookie 登录态；仅校验 API Key 或 Token 时为 False
     """
 
     supported: bool
     success: bool = False
     message: str = ""
+    cookie_verified: bool = False
 
 
 class SiteProtocolPort(Protocol):
