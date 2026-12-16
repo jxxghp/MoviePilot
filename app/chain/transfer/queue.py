@@ -27,8 +27,7 @@ from app.application.transfer.execution import (
 )
 from app.application.transfer.jobs import JobId
 from app.application.transfer.notifications import (
-    TransferNotificationAggregator,
-    TransferSuccessNotification,
+    TransferSuccessNotificationAggregator,
 )
 from app.application.transfer.workflow import (
     JobManager,
@@ -124,7 +123,7 @@ class TransferQueueOwner(_TransferOwnerBase):
         self.jobview = JobManager()
         # 整理失败通知聚合器
         self.failure_notification_aggregator = TransferFailureNotificationAggregator()
-        self.success_notification_aggregator = TransferNotificationAggregator[TransferSuccessNotification]()
+        self.success_notification_aggregator = TransferSuccessNotificationAggregator()
         # 持久准入仓库先于内存入队保存任务，进程退出后仍可恢复。
         self._transfer_admissions = self.transfer_admission_repository
         self._transfer_executions = self.transfer_execution_repository
