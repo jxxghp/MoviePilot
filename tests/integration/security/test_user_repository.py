@@ -625,3 +625,26 @@ async def test_notification_broadcast_targets_only_include_active_immutable_iden
         session.commit()
     assert repository.get_notification_broadcast_targets() == {}
     assert await repository.async_get_notification_broadcast_targets() == {}
+
+
+@pytest.mark.asyncio
+async def test_owner_username_follows_active_local_identity(user_repository):
+    """
+    订阅归属用户名只返回仍有效的本地账号，停用或不存在时为空。
+    """
+    repository, sync_factory = user_repository
+    user_id = _insert_user(sync_factory, name="alice")
+    with sync_factory() as session:
+        identity = session.get(User, user_id).notification_identity
+
+    assert repository.get_owner_username(identity) == "alice"
+    assert await repository.async_get_owner_username(identity) == "alice"
+    assert repository.get_owner_username("missing") is None
+    assert await repository.async_get_owner_username("missing") is None
+
+    with sync_factory() as session:
+        session.get(User, user_id).is_active = False
+        session.commit()
+
+    assert repository.get_owner_username(identity) is None
+    assert await repository.async_get_owner_username(identity) is None
