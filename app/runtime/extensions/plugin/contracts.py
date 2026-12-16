@@ -59,6 +59,7 @@ PLUGIN_HOOK_CONTRACTS = {
         PluginHookContract("get_form"),
         PluginHookContract("get_page"),
         PluginHookContract("get_render_mode", isolates_errors=False),
+        PluginHookContract("get_notification_types"),
     )
 }
 

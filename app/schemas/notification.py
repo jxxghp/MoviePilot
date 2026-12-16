@@ -4,15 +4,48 @@
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import Annotated as _Annotated
 from typing import Dict, Literal, Optional, Set
 from typing import Union as _Union
 
+from pydantic import AfterValidator as _AfterValidator
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 from pydantic import model_validator as _model_validator
 from pydantic.json_schema import SkipJsonSchema as _SkipJsonSchema
 
 from app.schemas.common import JsonData
+from app.schemas.plugin import validate_plugin_id as _validate_plugin_id
 from app.schemas.types import ContentType, NotificationChannel
+
+# 插件覆盖键的前缀，键的其余部分是源插件 ID。
+PLUGIN_TEMPLATE_KEY_PREFIX = f"{ContentType.PluginMessage.value}:"
+
+
+def parse_notification_template_key(value: str) -> tuple[ContentType, Optional[str]]:
+    """
+    拆分通知模板键，插件覆盖键只接受合法的源插件 ID。
+
+    :param value: 既有场景值、``pluginMessage`` 或 ``pluginMessage:<插件ID>``
+    :return: 通知场景及插件覆盖对应的源插件 ID；非插件覆盖时 ID 为空
+    :raises ValueError: 场景未知或插件 ID 不合法
+    """
+    if value.startswith(PLUGIN_TEMPLATE_KEY_PREFIX):
+        return ContentType.PluginMessage, _validate_plugin_id(value[len(PLUGIN_TEMPLATE_KEY_PREFIX):])
+    try:
+        return ContentType(value), None
+    except ValueError as error:
+        raise ValueError("通知模板键必须是既有通知场景、pluginMessage 或 pluginMessage:<插件ID>") from error
+
+
+def _validate_notification_template_key(value: str) -> str:
+    """
+    供请求模型校验模板键，原样返回合法值。
+    """
+    parse_notification_template_key(value)
+    return value
+
+
+NotificationTemplateKey = _Annotated[str, _AfterValidator(_validate_notification_template_key)]
 
 
 class NotificationTemplate(BaseModel):
@@ -65,7 +98,7 @@ class TemplateContextSelection(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    record_id: Optional[str | int] = Field(default=None, description="当前通知场景对应来源中的业务记录主键")
+    record_id: Optional[str | int] = Field(default=None, description="当前通知场景对应来源中的业务记录主键；插件通知为示例标识")
     overrides: dict[str, JsonData] = Field(default_factory=dict, description="预览和试发的顶层展示变量，支持自定义名称，不改变投递身份")
 
 
@@ -76,7 +109,7 @@ class TemplatePreviewRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    template_type: ContentType = Field(description="既有通知场景")
+    template_type: NotificationTemplateKey = Field(description="通知场景或 pluginMessage:<插件ID> 插件覆盖")
     template: NotificationTemplate = Field(description="尚未保存的三字段定制")
     format: Literal["plain", "rich"] = Field(description="当前预览格式")
     channel: Literal["telegram"] = Field(default="telegram", description="本期预览渠道")
@@ -150,8 +183,8 @@ class TemplateContextOption(BaseModel):
     默认记录与记录选择器共用的最小公开投影。
     """
 
-    id: str = Field(description="业务记录主键")
-    label: str = Field(description="标题与年份组成的显示名称")
+    id: str = Field(description="业务记录主键；插件通知为 <插件ID>:<通知类型> 示例标识")
+    label: str = Field(description="标题与年份组成的显示名称；插件通知为插件名与类型名称")
     media_type: Optional[str] = Field(default=None, description="记录的真实媒体类型；未知时省略或保留原值")
 
 
@@ -160,17 +193,48 @@ class TemplateContextDescription(BaseModel):
     场景默认模板、固定来源名称与公开变量目录。
     """
 
-    template_type: ContentType = Field(description="通知场景")
+    template_type: NotificationTemplateKey = Field(description="通知场景或 pluginMessage:<插件ID> 插件覆盖")
     defaults: NotificationTemplateDefaults = Field(description="代码维护的默认内容模板，与自定义 HTML 模板独立")
     source_label: str = Field(description="当前通知场景固定使用的业务来源名称")
     variables: list[str] = Field(description="初始化时为空的变量路径目录，选择记录或手填变量后由预览响应生成")
     configuration: dict[str, JsonData] = Field(
         default_factory=dict,
-        description="编辑初始化配置，包含四场景完整配置 value（未配置时为空）及由同次读取计算的 revision",
+        description="编辑初始化配置，包含全部通知模板配置 value（未配置时为空）及由同次读取计算的 revision",
     )
     default_record: Optional[TemplateContextOption] = Field(
         default=None, description="最近可用真实记录的主键、标签及媒体类型；无记录时省略，与列表选项共用结构",
     )
+
+
+class PluginNotificationTypeInfo(BaseModel):
+    """
+    插件声明的一类通知，供设置页提示模板分支。
+    """
+
+    type: str = Field(description="模板中 notice.type 的取值")
+    name: str = Field(description="类型名称")
+    description: Optional[str] = Field(default=None, description="类型说明")
+
+
+class PluginNotificationTypesItem(BaseModel):
+    """
+    声明了通知类型的源插件。
+    """
+
+    plugin_id: str = Field(description="源插件 ID，覆盖键为 pluginMessage:<插件ID>")
+    plugin_name: str = Field(description="源插件展示名")
+    plugin_icon: Optional[str] = Field(default=None, description="插件图标引用")
+    types: list[PluginNotificationTypeInfo] = Field(description="插件声明的通知类型")
+    configured: bool = Field(description="是否已保存该插件的模板覆盖")
+
+
+class PluginNotificationTypes(BaseModel):
+    """
+    插件通知模板设置所需的插件目录。
+    """
+
+    plugins: list[PluginNotificationTypesItem] = Field(description="已加载且声明了通知类型的源插件，按插件 ID 排序")
+    orphans: list[str] = Field(description="已保存覆盖、但对应插件未加载或未声明通知类型的插件 ID")
 
 
 class TemplateContextOptions(BaseModel):
@@ -261,8 +325,8 @@ class NotificationTextFormat(Enum):
 
     # 基础 Markdown 正文
     MARKDOWN = "markdown"
-    # 支持富文本扩展的 Markdown 正文
-    RICH_MARKDOWN = "rich_markdown"
+    # Telegram Rich Message 受限 HTML 正文
+    RICH_HTML = "rich_html"
     # 卡片内部使用的 Markdown 正文
     CARD_MARKDOWN = "card_markdown"
     # Slack 风格的 mrkdwn 正文
@@ -308,7 +372,7 @@ class ChannelCapabilityManager:
     _capabilities: Dict[NotificationChannel, ChannelCapabilities] = {
         NotificationChannel.Telegram: ChannelCapabilities(
             channel=NotificationChannel.Telegram,
-            notification_text_format=NotificationTextFormat.RICH_MARKDOWN,
+            notification_text_format=NotificationTextFormat.RICH_HTML,
             capabilities={
                 ChannelCapability.INLINE_BUTTONS,
                 ChannelCapability.MENU_COMMANDS,

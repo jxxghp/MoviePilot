@@ -3,8 +3,8 @@
 """
 
 import re
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from html.parser import HTMLParser
 from typing import Any, Literal, Optional, Union
@@ -22,14 +22,21 @@ from app.application.messaging.template.sandbox import (
 )
 from app.domain.html import TelegramRichHtmlError, TelegramRichHtmlIncompleteError, validate_telegram_rich_html
 from app.schemas.message import Message
-from app.schemas.notification import NotificationTemplate, TemplateDiagnostic
-from app.schemas.types import NotificationChannel
+from app.schemas.notification import (
+    PLUGIN_TEMPLATE_KEY_PREFIX,
+    NotificationTemplate,
+    TemplateDiagnostic,
+    parse_notification_template_key,
+)
+from app.schemas.types import ContentType, NotificationChannel
 
 type _TemplateField = Literal["title", "text", "rich_message"]
 type _HtmlVariant = tuple[str, frozenset[int]]
 
 _FIELDS: tuple[_TemplateField, ...] = ("title", "text", "rich_message")
 _HTML_BRANCH_VARIANTS_LIMIT = 128
+# 插件覆盖按插件累积，限制总键数以约束保存校验和设置页的规模。
+MAX_TEMPLATE_KEYS = 128
 
 
 class TemplateRenderError(ValueError):
@@ -378,20 +385,36 @@ def _validate_html_source(source: str, tree: nodes.Template) -> None:
         raise TelegramRichHtmlError(str(error)) from error
 
 
-def _compile_custom_fields(scene: str, explicit: dict[str, str]) -> dict[_TemplateField, CompiledTemplateField]:
+def _check_text_source(scene: str, explicit: Mapping[str, str], label: Optional[str] = None) -> None:
+    """
+    确认标题或普通正文至少有一个非空来源，省略字段按场景默认计算。
+
+    :param scene: 选择默认来源的通知场景
+    :param explicit: 显式配置的字段
+    :param label: 诊断中展示的模板键，缺省使用场景名
+    :raises TemplateRenderError: 标题和普通正文来源都为空
+    """
+    defaults = DEFAULT_TEMPLATES.get(scene, {})
+    if not any(explicit.get(field, defaults.get(field, "")).strip() for field in ("title", "text")):
+        raise TemplateRenderError(TemplateDiagnostic(
+            field="text", message=f"通知模板 {label or scene} 需要可发送的标题或普通正文来源",
+        ))
+
+
+def _compile_custom_fields(
+    scene: str, explicit: dict[str, str], label: Optional[str] = None,
+) -> dict[_TemplateField, CompiledTemplateField]:
     """
     检查普通文字来源和各显式模板字段，保留同次预览可用的编译结果。
 
     :param scene: 当前通知场景
     :param explicit: 用户提供的字段，省略项继承场景默认
+    :param label: 诊断中展示的模板键，插件覆盖使用完整键，缺省使用场景名
     :return: 按文字字段索引的 Jinja 编译结果
     :raises TemplateRenderError: 普通文字来源缺失、字段语法非法或超出限制
     """
-    defaults = DEFAULT_TEMPLATES.get(scene, {})
-    if not any(explicit.get(field, defaults.get(field, "")).strip() for field in ("title", "text")):
-        raise TemplateRenderError(TemplateDiagnostic(
-            field="text", message=f"通知模板 {scene} 需要可发送的标题或普通正文来源",
-        ))
+    _check_text_source(scene, explicit, label)
+    label = label or scene
     fields = {}
     for field in _FIELDS:
         if field not in explicit:
@@ -404,38 +427,70 @@ def _compile_custom_fields(scene: str, explicit: dict[str, str]) -> dict[_Templa
             fields[field] = compiled
         except TemplateSyntaxError as error:
             raise TemplateRenderError(TemplateDiagnostic(
-                field=field, message=f"通知模板 {scene}.{field} 第 {error.lineno} 行语法错误", line=error.lineno,
+                field=field, message=f"通知模板 {label}.{field} 第 {error.lineno} 行语法错误", line=error.lineno,
             )) from error
         except TelegramRichHtmlError as error:
             location = f" 第 {error.line} 行" if error.line is not None else ""
             raise TemplateRenderError(TemplateDiagnostic(
-                field=field, message=f"通知模板 {scene}.{field}{location}：{error}",
+                field=field, message=f"通知模板 {label}.{field}{location}：{error}",
                 line=error.line, column=error.column,
             )) from error
         except (TemplateError, ValueError, ArithmeticError, RecursionError) as error:
             raise TemplateRenderError(TemplateDiagnostic(
-                field=field, message=f"通知模板 {scene}.{field} 超过安全限制",
+                field=field, message=f"通知模板 {label}.{field} 超过安全限制",
             )) from error
     return fields
 
 
 def validate_templates(value: object) -> dict[str, dict[str, str]]:
     """
-    校验配置的场景、字段类型及全部 Jinja2 语法。
+    校验配置键、字段类型及全部 Jinja2 语法，并剔除未设置任何字段的插件覆盖。
+
+    插件覆盖不要求对应插件已安装，与通用插件模板逐字段合并后仍须有标题或普通正文来源。
 
     :param value: 外部提交或持久化读取的完整定制映射
     :return: 仅含显式配置字段的规范对象
-    :raises ValueError: 场景、字段或语法无效
+    :raises ValueError: 键、字段、语法或键数量无效
     """
-    if not isinstance(value, dict) or set(value) - set(DEFAULT_TEMPLATES):
-        raise ValueError("通知模板必须是四个既有场景的对象映射")
-    result = {}
-    for scene, fields in value.items():
-        template = NotificationTemplate.model_validate(fields)
-        explicit = template.model_dump(exclude_unset=True)
-        _compile_custom_fields(scene, explicit)
-        result[scene] = explicit
+    if not isinstance(value, dict):
+        raise ValueError("通知模板必须是对象映射")
+    result: dict[str, dict[str, str]] = {}
+    for key, fields in value.items():
+        if not isinstance(key, str):
+            raise ValueError("通知模板键必须是字符串")
+        scene, plugin_id = parse_notification_template_key(key)
+        explicit = NotificationTemplate.model_validate(fields).model_dump(exclude_unset=True)
+        if plugin_id is not None and not explicit:
+            continue
+        # 超限在编译前拒绝，避免为注定失败的请求逐项编译模板。
+        if len(result) >= MAX_TEMPLATE_KEYS:
+            raise ValueError(f"通知模板最多保存 {MAX_TEMPLATE_KEYS} 项")
+        _compile_custom_fields(scene.value, explicit, key)
+        result[key] = explicit
+    common = result.get(ContentType.PluginMessage.value, {})
+    for key, explicit in result.items():
+        if key.startswith(PLUGIN_TEMPLATE_KEY_PREFIX):
+            _check_text_source(ContentType.PluginMessage.value, {**common, **explicit}, key)
     return result
+
+
+def select_template(
+    templates: Mapping[str, object], scene: ContentType, plugin_id: Optional[str] = None,
+) -> NotificationTemplate:
+    """
+    从已保存配置中选出场景的显式定制，插件通知按通用模板和插件覆盖逐字段合并。
+
+    :param templates: 已保存的完整定制映射
+    :param scene: 通知场景
+    :param plugin_id: 插件通知的源插件 ID；为空时只读取通用插件模板
+    :return: 只含显式字段的定制；未配置时没有显式字段
+    :raises ValueError: 配置内容不符合模板模型
+    """
+    explicit = NotificationTemplate.model_validate(templates.get(scene.value, {})).model_dump(exclude_unset=True)
+    if scene == ContentType.PluginMessage and plugin_id:
+        override = templates.get(f"{PLUGIN_TEMPLATE_KEY_PREFIX}{plugin_id}", {})
+        explicit.update(NotificationTemplate.model_validate(override).model_dump(exclude_unset=True))
+    return NotificationTemplate.model_validate(explicit)
 
 
 def _render_field(
@@ -517,6 +572,9 @@ def render_content(
             )) from error
     if "text" in custom or "rich_message" in custom:
         content["rich_content"] = None
+    elif "title" in custom and message.rich_content is not None:
+        # 结构化内容的标题是 Telegram 富文本显示的标题，自定义标题同步替换后各渠道看到同一标题。
+        content["rich_content"] = replace(message.rich_content, title=content["title"] or None)
     if not any(str(content[field] or "").strip() for field in _FIELDS):
         raise TemplateRenderError(TemplateDiagnostic(field="text", message="模板没有可发送的文字内容"))
     if message.channel != NotificationChannel.Telegram and not any(

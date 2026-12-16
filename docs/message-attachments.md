@@ -13,6 +13,14 @@ self.post_message(title="字幕附件", text="请下载查看", file_path=subtit
 `channel`、`userid`、`source`、`mtype` 等既有路由参数继续适用。省略渠道时沿用用户的通知配置，
 不会因为带附件而绕过通知权限或把私聊转为群发。
 
+结构化富文本使用 `rich_content` 传入 `app.sdk.notification` 中的数据类型，宿主按渠道能力排版。
+结构化内容带 `image` 时，Telegram 服务器按原地址拉取封面，宿主不代为下载上传。封面地址不可访问时，
+Telegram 会拒绝整条富文本消息：单条富文本且纯文本投影不超过 4096 字时，主程序自动降级为纯文本重发，
+表格等富文本样式会丢失；超出分段或长度上限时整条发送失败，不会降级重发。附带封面的长通知应确保封面可由
+Telegram 服务器访问，内网或本地图片需要原图展示时应改用 `native_image=True`。
+指定 `notice_type` 后，用户可以用插件通知模板调整样式。写法和示例见官方插件仓的
+[插件富文本通知](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/faq/23-rich-notification.md)。
+
 | 参数 | 统一含义 |
 | --- | --- |
 | `image` | 默认是原有通知封面；使用 `native_image=True` 时表示独立原图 |

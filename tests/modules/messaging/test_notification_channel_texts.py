@@ -2,6 +2,7 @@
 渠道专用正文应独立渲染，同时保留普通渠道和历史的纯文本。
 """
 
+import html as html_lib
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -25,7 +26,7 @@ from app.modules.wechat.wechat import WeChat
 from app.modules.wechat.wechatbot import WeChatBot
 from app.schemas.message import Message, NotificationBlock, NotificationContent
 from app.schemas.system import NotificationConf
-from app.schemas.types import NotificationChannel
+from app.schemas.types import ContentType, NotificationChannel
 
 
 def _configuration(module):
@@ -427,9 +428,10 @@ def test_telegram_notification_sections_have_native_list_indentation():
     body = "".join(chunk["html"] for chunk in Telegram._build_rich_message_chunks(rich, rich_message_format))
     assert "<h3>失败 · 9</h3>" in body
     assert "<h3>成功 · 28</h3>" in body
+    assert "<h2>签到结果</h2>" in body
     assert body.count("<li>") == 3
-    assert "<b>Cookie已失效</b><br/>站点一、站点二" in body
-    assert "<b>签到成功</b><br/>站点四、站点五" in body
+    assert "<b>Cookie已失效</b><br>站点一、站点二" in body
+    assert "<b>签到成功</b><br>站点四、站点五" in body
 
 
 def test_telegram_long_section_list_splits_without_losing_items():
@@ -465,18 +467,208 @@ def test_host_renders_raw_data_safely_for_every_declared_format():
     assert "&#42;" in content.render(NotificationTextFormat.CARD_MARKDOWN)
 
 
-def test_host_telegram_native_conversion_preserves_literal_content():
+def test_host_telegram_html_preserves_literal_content():
     """
-    宿主的 Rich Markdown 转换保留特殊字符原意，不产生注入链接。
+    宿主生成的 Telegram HTML 保留特殊字符原意，不产生注入标签、链接或提醒。
     """
-    from telegramify_markdown import richify
-
     from app.schemas.notification import NotificationTextFormat
 
     content = NotificationContent(title="站点自动签到", blocks=[NotificationBlock(
-        title="站*点_", text="<!channel> [链接](https://bad.example)")])
-    converted = richify(content.render(NotificationTextFormat.RICH_MARKDOWN), mode="html").html
+        title="站*点_", text="<!channel> [链接](https://bad.example) <a href=\"https://bad.example\">x</a> @all")])
+    converted = content.render(NotificationTextFormat.RICH_HTML)
     assert "<b>站*点_</b>" in converted
     assert "&lt;!channel&gt;" in converted
     assert '<a href="https://bad.example"' not in converted
-    assert "<h2>站点自动签到</h2>" in converted
+    assert "@\u200ball" in converted
+    assert "<h6>站点自动签到</h6>" in converted
+
+def _card_content() -> NotificationContent:
+    """
+    构造包含并排字段、整行字段、链接和折叠段落的通知。
+    """
+    from app.schemas.message import NotificationField, NotificationLink
+
+    return NotificationContent(
+        title="剧集 S01 已暂停",
+        fields=[NotificationField("类型", "电视剧"), NotificationField("季号", "S01"),
+                NotificationField("用户", "admin"), NotificationField("原因", "<b>注入</b> [x](https://bad.example)",
+                                                                       full_width=True)],
+        links=[NotificationLink("TMDB", "https://www.themoviedb.org/tv/1?q=(a)|b>c")],
+        blocks=[NotificationBlock(title="剧情简介", text="第一行\n第二行", collapsed=True)],
+        footer="来源：测试插件",
+    )
+
+
+def test_structured_fields_render_as_paired_table_for_telegram():
+    """
+    Telegram 卡片总标题使用 h6，字段两两并排，落单和整行字段跨列，链接在表格末行，折叠段落可展开，页脚使用 footer。
+    """
+    from app.schemas.notification import NotificationTextFormat
+
+    html = _card_content().render(NotificationTextFormat.RICH_HTML)
+    assert html.startswith("<h6>剧集 S01 已暂停</h6>")
+    assert ("<tr><td>类型</td><td><b>电视剧</b></td><td>季号</td><td><b>S01</b></td></tr>"
+            "<tr><td>用户</td><td colspan=\"3\">admin</td></tr>") in html
+    assert "<td colspan=\"3\">&lt;b&gt;注入&lt;/b&gt; [x](https://bad.example)</td>" in html
+    assert '<tr><td>链接</td><td colspan="3"><a href="https://www.themoviedb.org/tv/1?q=(a)|b&gt;c">TMDB</a>' in html
+    assert "<blockquote expandable><b>剧情简介</b><br>第一行<br>第二行</blockquote>" in html
+    assert "<footer>来源：测试插件</footer>" in html
+    assert html.index("<table") < html.index("<blockquote") < html.index("<footer>来源：测试插件</footer>")
+
+
+def test_structured_fields_without_pairs_use_two_columns():
+    """
+    没有并排字段时表格只有两列，不输出跨列属性。
+    """
+    from app.schemas.message import NotificationField
+    from app.schemas.notification import NotificationTextFormat
+
+    html = NotificationContent(fields=[NotificationField("原因", "缺资源", full_width=True)]).render(
+        NotificationTextFormat.RICH_HTML)
+    assert "<tr><td>原因</td><td>缺资源</td></tr>" in html
+    assert "colspan" not in html
+
+
+def test_structured_links_escape_link_syntax_for_markdown_channels():
+    """
+    Markdown 与 mrkdwn 链接对会截断语法的地址字符做百分号编码，标题不在正文中重复。
+    """
+    from app.schemas.notification import NotificationTextFormat
+
+    content = _card_content()
+    markdown = content.render(NotificationTextFormat.MARKDOWN)
+    assert "[TMDB](https://www.themoviedb.org/tv/1?q=%28a%29|b%3Ec)" in markdown
+    assert "**原因**：＜b＞注入＜/b＞ \\[x\\]\\(https://bad\\.example\\)" in markdown
+    assert "剧集 S01 已暂停" not in markdown
+    mrkdwn = content.render(NotificationTextFormat.MRKDWN)
+    assert "<https://www.themoviedb.org/tv/1?q=(a)%7Cb%3Ec|TMDB>" in mrkdwn
+    assert "*类型*：电视剧" in mrkdwn
+    assert markdown.endswith("\n\n来源：测试插件")
+    assert mrkdwn.endswith("\n\n来源：测试插件")
+
+
+def test_structured_plain_text_has_no_markup_or_title():
+    """
+    纯文本回退保留原文，不带转义符、HTML 实体或总标题。
+    """
+    text = _card_content().plain_text()
+    assert text.startswith("类型：电视剧\n季号：S01")
+    assert "原因：<b>注入</b> [x](https://bad.example)" in text
+    assert "TMDB：https://www.themoviedb.org/tv/1?q=(a)|b>c" in text
+    assert "剧情简介\n第一行\n第二行" in text
+    assert text.endswith("\n\n来源：测试插件")
+    assert "剧集 S01 已暂停" not in text
+    assert "&" not in text and "\\" not in text
+
+
+def test_notification_content_to_dict_omits_empty_extensions_and_default_collapsed():
+    """
+    只含标题与普通段落的序列化保留旧键集合；有扩展字段或折叠标记时完整输出。
+    """
+    legacy = NotificationContent(title="签到结果", blocks=[NotificationBlock(title="成功", text="站点一")])
+    assert legacy.to_dict() == {
+        "title": "签到结果",
+        "blocks": [{"title": "成功", "text": "站点一"}],
+    }
+    rich = _card_content().to_dict()
+    assert set(rich) == {"title", "blocks", "fields", "links", "footer"}
+    assert rich["blocks"] == [{"title": "剧情简介", "text": "第一行\n第二行", "collapsed": True}]
+    assert rich["footer"] == "来源：测试插件"
+
+
+def test_oversized_collapsed_block_degrades_to_splittable_paragraph():
+    """
+    超过原子块上限的折叠段落改为普通段落，避免 Telegram 无法分段。
+    """
+    from app.schemas.notification import NotificationTextFormat
+
+    content = NotificationContent(blocks=[NotificationBlock(title="诊断", text="长" * 8000, collapsed=True)])
+    html = content.render(NotificationTextFormat.RICH_HTML)
+    assert "<blockquote" not in html
+    assert html.startswith("<p><b>诊断</b><br>")
+
+
+@pytest.mark.parametrize("url", [
+    "javascript:alert(1)", "data:text/html,x", "https://user:pass@example.com/", "https://example.com/a b",
+    " https://example.com/", "file:///etc/passwd", "https://exa\\mple.com/",
+])
+def test_notification_link_rejects_unsafe_urls(url):
+    """
+    链接只接受不含凭据、空白和反斜杠的 http(s) 地址。
+    """
+    from app.schemas.message import NotificationLink
+
+    with pytest.raises(ValueError):
+        NotificationLink("坏链接", url)
+
+
+@pytest.mark.parametrize("image,native,expected", [
+    ("https://image.tmdb.org/t/p/w500/a.jpg", False, True),
+    ("https://image.tmdb.org/t/p/w500/a.jpg", True, False),
+    ("/config/temp/cover.jpg", False, False),
+    ("data:image/png;base64,AAAA", False, False),
+    ("http://192.168.1.2:32400/photo/:/transcode?url=/library/1/thumb&X-Plex-Token=abc", False, True),
+    ("https://image.tmdb.org/t/p/w500/a b.jpg", False, False),
+])
+def test_telegram_structured_content_prepends_safe_cover(image, native, expected):
+    """
+    Telegram 结构化富文本按原地址前置安全 http(s) 封面，原图模式、本地或内联图片以及不安全的地址不进入正文。
+    """
+    from app.modules.telegram.telegram import Telegram
+
+    message = Message(title="标题", text="正文", image=image, native_image=native, rich_content=_card_content())
+    rich, rich_message_format, fallback = telegram_notification_rich_payload(message)
+    assert rich_message_format == "html"
+    assert rich.startswith(f'<img src="{html_lib.escape(image, quote=True)}">') is expected
+    assert "<table bordered striped compact>" in rich
+    assert Telegram._build_rich_message_chunks(rich, rich_message_format)
+    assert "TMDB" in fallback
+
+
+@pytest.mark.parametrize("link", ["#/plugins?id=demo", "magnet:?xt=urn:btih:abc", "javascript:alert(1)"])
+def test_telegram_structured_content_omits_non_http_detail_link(link):
+    """
+    结构化富文本只为安全 http(s) 地址附加详情入口，站内路由和其他协议不进入正文且不影响编码。
+    """
+    from app.modules.telegram.telegram import Telegram
+
+    message = Message(title="标题", text="正文", link=link, rich_content=_card_content())
+    rich, rich_message_format, _ = telegram_notification_rich_payload(message)
+    assert "查看详情" not in rich
+    assert Telegram._build_rich_message_chunks(rich, rich_message_format)
+
+
+def test_telegram_structured_content_with_https_link_appends_detail_entry():
+    """
+    安全 http(s) 地址作为详情入口附加在结构化正文末尾。
+    """
+    message = Message(title="标题", text="正文", link="https://example.com/a?b=1", rich_content=_card_content())
+    rich, _, _ = telegram_notification_rich_payload(message)
+    assert rich.endswith('<a href="https://example.com/a?b=1">查看详情</a>')
+
+
+def test_telegram_structured_content_over_protocol_limit_falls_back_to_plain_text():
+    """
+    宿主生成的结构化 HTML 超出 Telegram 元素上限时不使用富文本，消息改走普通标题和正文。
+    """
+    from app.adapters.external.telegram import prepare_telegram_notification, telegram_notification_rich_source
+
+    message = Message(title="标题", text="正文回退", rich_content=NotificationContent(
+        blocks=[NotificationBlock(text="ok\n" * 2600)]))
+    assert telegram_notification_rich_source(message) == (None, "markdown")
+    assert telegram_notification_rich_payload(message) == (None, "markdown", None)
+    scene = Message(ctype=ContentType.OrganizeSuccess, content_generated=True, title="", text="",
+                    rich_content=message.rich_content)
+    hint = prepare_telegram_notification(scene)
+    assert (hint.title, hint.text, hint.rich_content) == ("organizeSuccess 通知", "业务操作已完成", None)
+
+
+def test_collapsed_block_size_counts_escaped_markup():
+    """
+    折叠段落按转义后的体积判断，原文较短但实体和换行展开后超限的段落改为普通段落。
+    """
+    from app.schemas.notification import NotificationTextFormat
+
+    content = NotificationContent(blocks=[NotificationBlock(title="诊断", text="<\n" * 6000, collapsed=True)])
+    assert len(("<\n" * 6000).encode("utf-8")) < 16384
+    assert "<blockquote" not in content.render(NotificationTextFormat.RICH_HTML)

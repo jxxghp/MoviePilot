@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Iterable, Mapping, Optional, Tuple, Union
 from urllib import parse
-from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlsplit, urlunparse
 
 REDACTED_URL_CREDENTIAL = "<REDACTED>"
 # 站点 RSS 与开放接口常把凭据放在查询串里，参数名保留用于定位，只遮盖参数值。
@@ -343,3 +343,29 @@ def is_link(value: str) -> bool:
     if re.match(r"^(http|https|ftp|ftps|sftp|ws|wss)://", value):
         return True
     return re.match(r"^[a-zA-Z0-9.-]+(\.[a-zA-Z]{2,})?$", value) is not None
+
+
+def is_safe_http_url(value: str) -> bool:
+    """
+    判断地址是否为明确且有效的 http 或 https URL，供富文本链接与图片共用。
+
+    拒绝首尾空白、内部空白、反斜杠、控制字符、内嵌凭据和非法端口，避免渠道解析出与原文不同的目标。
+
+    :param value: 待检查的链接或图片地址
+    :return: scheme、hostname 和 port 均符合要求时返回 True
+    """
+    if (not value or value != value.strip() or "\\" in value or any(character.isspace() for character in value)
+            or any(ord(character) < 0x20 or ord(character) == 0x7F for character in value)
+            or not value.lower().startswith(("http://", "https://"))):
+        return False
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        return False
+    return (
+        parsed.scheme.lower() in {"http", "https"} and bool(hostname)
+        and parsed.username is None and parsed.password is None
+        and (port is None or 1 <= port <= 65535)
+    )

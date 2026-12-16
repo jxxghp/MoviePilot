@@ -23,9 +23,14 @@ class _Plugin(SimpleNamespace):
 
     def __init__(self, enabled=True, **hooks):
         """
-        保存启用状态、插件名称和 hook 实现。
+        保存启用状态、插件名称、源插件标识、图标和 hook 实现。
         """
-        super().__init__(plugin_name=hooks.pop("plugin_name", "测试插件"), **hooks)
+        super().__init__(
+            plugin_name=hooks.pop("plugin_name", "测试插件"),
+            plugin_source_id=hooks.pop("plugin_source_id", None),
+            plugin_icon=hooks.pop("plugin_icon", None),
+            **hooks,
+        )
         self._enabled = enabled
 
     def get_state(self):
@@ -659,3 +664,57 @@ def test_projection_widget_data_supports_explicit_hooks_and_vuetify_or_vue_fallb
 
     assert projection.widget_data("EmptyDash") is None
     assert projection.widget_data("Plain") is None
+
+
+def test_notification_types_dedupe_clones_and_isolate_declaration_errors() -> None:
+    """
+    通知类型按源插件去重并由本体提供名称，未启用插件也会列出，单个插件的异常或非法项只跳过自身。
+    """
+    from app.schemas.message import PluginNotificationType
+
+    pause = PluginNotificationType(type="pause", name="暂停")
+    clone = _Plugin(
+        plugin_name="分身", plugin_source_id="Assistant",
+        get_notification_types=lambda: [PluginNotificationType(type="other", name="分身类型")],
+    )
+    source = _Plugin(
+        enabled=False, plugin_name="订阅助手", plugin_icon="assistant.png",
+        get_notification_types=lambda: [pause, {"type": "dict"}, PluginNotificationType(type="pause", name="重复")],
+    )
+
+    def broken():
+        """
+        模拟声明钩子读取外部状态失败。
+        """
+        raise RuntimeError("boom")
+
+    projection = PluginProjection({
+        "AssistantCopy": clone, "Assistant": source,
+        "Broken": _Plugin(get_notification_types=broken), "Empty": _Plugin(get_notification_types=lambda: None),
+    })
+    entries = projection.notification_types()
+    assert [(entry.plugin_id, entry.plugin_name, entry.plugin_icon) for entry in entries] == [
+        ("Assistant", "订阅助手", "assistant.png"),
+    ]
+    assert entries[0].types == (pause,)
+
+
+def test_notification_types_normalize_plugin_display_attributes() -> None:
+    """
+    插件名称不是非空字符串时用插件 ID 展示，图标不是字符串时视为无图标。
+    """
+    from app.schemas.message import PluginNotificationType
+
+    def declared():
+        """
+        声明一个合法的通知类型。
+        """
+        return [PluginNotificationType(type="summary", name="汇总")]
+
+    projection = PluginProjection({
+        "Nameless": _Plugin(plugin_name=None, plugin_icon=1, get_notification_types=declared),
+        "Named": _Plugin(plugin_name="已命名", plugin_icon=b"x", get_notification_types=declared),
+    })
+    assert [(entry.plugin_id, entry.plugin_name, entry.plugin_icon) for entry in projection.notification_types()] == [
+        ("Named", "已命名", None), ("Nameless", "Nameless", None),
+    ]

@@ -17,6 +17,7 @@ from app.runtime.extensions.plugin.contracts import (
 )
 from app.runtime.log import logger as default_logger
 from app.runtime.log import wrap_for_plugin_instance
+from app.schemas.message import PluginNotificationCatalogEntry, PluginNotificationType
 from app.schemas.plugin import PluginDashboard
 
 # Agent 助手形象 key 规则：插件内唯一，前端以 "<plugin_id>:<key>" 组合成全局选择值
@@ -576,6 +577,39 @@ class PluginProjection:
             raise RuntimeError("插件联邦入口生成器尚未配置")
         entry_dir = posixpath.dirname(self._remote_entry_factory(plugin_id, dist_path))
         return self._versioned_url(f"{entry_dir}/{preview}", plugin)
+
+    def notification_types(self) -> List[PluginNotificationCatalogEntry]:
+        """
+        投影已加载插件声明的通知类型，同一源插件的本体和分身只列一次。
+
+        声明钩子不要求插件启用。源插件本体优先提供名称和图标；单个插件的异常只跳过该插件，
+        非 ``PluginNotificationType`` 项和重复类型只跳过该项。
+        """
+        catalog: dict[str, PluginNotificationCatalogEntry] = {}
+        # 本体先于分身处理，分身的展示名不覆盖源插件。
+        items = sorted(self._items(None), key=lambda pair: (bool(pair[1].plugin_source_id), pair[0]))
+        for plugin_id, plugin in items:
+            source_id = plugin.plugin_source_id or plugin_id
+            if source_id in catalog or not supports_plugin_hook(plugin, "get_notification_types"):
+                continue
+            try:
+                declared = list(plugin.get_notification_types() or [])
+            except Exception as error:
+                self._logger.error(f"获取插件[{plugin_id}]通知类型出错：{str(error)}")
+                continue
+            types: dict[str, PluginNotificationType] = {}
+            for item in declared:
+                if not isinstance(item, PluginNotificationType) or item.type in types:
+                    self._logger.warning(f"插件[{plugin_id}]通知类型声明无效或重复，已跳过")
+                    continue
+                types[item.type] = item
+            if types:
+                name, icon = plugin.plugin_name, plugin.plugin_icon
+                catalog[source_id] = PluginNotificationCatalogEntry(
+                    plugin_id=source_id, plugin_name=name if isinstance(name, str) and name else source_id,
+                    plugin_icon=icon if isinstance(icon, str) else None, types=tuple(types.values()),
+                )
+        return sorted(catalog.values(), key=lambda entry: entry.plugin_id)
 
     def dashboard_metadata(self) -> List[Dict[str, str]]:
         """

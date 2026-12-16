@@ -11722,6 +11722,43 @@
         "target": "app.adapters.external.location.WebUtils"
       }
     ],
+    "app.sdk.notification": [
+      {
+        "kind": "import",
+        "name": "ContentType",
+        "target": "app.schemas.types.ContentType"
+      },
+      {
+        "kind": "import",
+        "name": "NotificationBlock",
+        "target": "app.schemas.message.NotificationBlock"
+      },
+      {
+        "kind": "import",
+        "name": "NotificationContent",
+        "target": "app.schemas.message.NotificationContent"
+      },
+      {
+        "kind": "import",
+        "name": "NotificationField",
+        "target": "app.schemas.message.NotificationField"
+      },
+      {
+        "kind": "import",
+        "name": "NotificationLink",
+        "target": "app.schemas.message.NotificationLink"
+      },
+      {
+        "kind": "import",
+        "name": "PluginNotificationSample",
+        "target": "app.schemas.message.PluginNotificationSample"
+      },
+      {
+        "kind": "import",
+        "name": "PluginNotificationType",
+        "target": "app.schemas.message.PluginNotificationType"
+      }
+    ],
     "app.sdk.queries": [
       {
         "kind": "import",

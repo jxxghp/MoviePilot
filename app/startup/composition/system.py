@@ -515,7 +515,7 @@ def compose_notification_template_preview_service(
     *, subscriptions: SubscriptionQueryService, history: HistoryQueryService,
 ) -> NotificationTemplatePreviewService:
     """
-    为管理预览注入记录查询、按身份识别媒体和正式通知发送入口。
+    为管理预览注入记录查询、按身份识别媒体、插件通知类型目录和正式通知发送入口。
 
     :param subscriptions: 请求级订阅公开查询服务
     :param history: 请求级历史公开查询服务
@@ -523,6 +523,7 @@ def compose_notification_template_preview_service(
     """
     from app.adapters.external.telegram import TelegramTemplateFormat
     from app.application.messaging.template.preview import NotificationTemplatePreviewService
+    from app.application.plugin.runtime import get_plugin_manager
     from app.chain.media import MediaChain
     from app.chain.tmdb import TmdbChain
     from app.schemas.types import MediaType
@@ -581,4 +582,5 @@ def compose_notification_template_preview_service(
     return NotificationTemplatePreviewService(
         subscriptions=subscriptions, history=history, recognize=recognize, season_episodes=season_episodes,
         season_detail=season_detail, send=send, formatter=TelegramTemplateFormat(),
+        plugin_catalog=lambda: get_plugin_manager().get_plugin_notification_types(),
     )

@@ -73,8 +73,15 @@ and paths. Other providers keep their original URLs. Use the returned image URLs
 
 When `config.system.update` changes `NotificationTemplates`, pass the `revision`
 returned by the read as `expected_revision`. The value remains one mapping of
-four scenes to objects allowing only string fields `title`, `text`, and
-`rich_message`. Custom rich text always uses restricted Telegram Rich HTML;
+template keys to objects allowing only string fields `title`, `text`, and
+`rich_message`. Keys are the four scenes, `pluginMessage` for all plugin
+notifications, and `pluginMessage:<PluginId>` for one source plugin. A plugin
+override is merged field by field over `pluginMessage`; overrides without fields
+are dropped and the mapping holds at most 128 keys. Plugin templates apply only
+to notifications sent with a notice type and read the `notice` variable.
+`GET /system/notification/template/plugin/types` lists plugins that declare
+notice types, whether each has an override, and `orphans` whose plugin is not
+loaded or declares no notice types (such an override may still apply). Custom rich text always uses restricted Telegram Rich HTML;
 inherited business Markdown retains its internal format. No format discriminator
 is accepted or returned in public template configuration, defaults, preview, or test.
 Other channels use ordinary text. HTML variables are autoescaped by default.

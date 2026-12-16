@@ -1,7 +1,7 @@
 """
 Telegram 正式通知与管理预览共用的无发送正文转换。
 
-业务 Markdown 使用 ``telegramify_markdown`` 编码；自定义 HTML 按 Telegram
+业务 Markdown 使用 ``telegramify_markdown`` 编码；结构化内容与自定义 HTML 按 Telegram
 白名单校验后直接分段。正文、格式和纯文本回退由同一次选择确定。
 """
 
@@ -12,35 +12,59 @@ from urllib.parse import quote
 from telegramify_markdown import richify, split_rich
 
 from app.adapters.external.html import split_telegram_rich_html
-from app.domain.html import telegram_rich_html_plain_text, telegram_rich_html_with_plain_text
+from app.domain.html import TelegramRichHtmlError, telegram_rich_html_plain_text, telegram_rich_html_with_plain_text
+from app.foundation.url import is_safe_http_url
+from app.runtime.log import logger
 from app.schemas.message import Message
 from app.schemas.types import NotificationChannel
+
+
+def _append_detail_link(source: str, link: Optional[str]) -> str:
+    """
+    在 HTML 正文末尾附加系统详情入口，只接受安全 http(s) 地址，站内路由和其他协议不附加。
+    """
+    if link:
+        quoted = quote(link, safe=":/?#&=%")
+        if is_safe_http_url(quoted):
+            return f'{source}\n\n<a href="{html_lib.escape(quoted, quote=True)}">查看详情</a>'
+    return source
+
+
+def _structured_rich_source(message: Message, body: str) -> tuple[Optional[str], str]:
+    """
+    为宿主生成的结构化 HTML 加上封面和详情入口，超出协议限制时放弃富文本，由普通标题和正文发送。
+    """
+    if message.image and not message.native_image and is_safe_http_url(message.image):
+        body = f'<img src="{html_lib.escape(message.image, quote=True)}">{body}'
+    body = _append_detail_link(body, message.link)
+    try:
+        split_telegram_rich_html(body)
+    except TelegramRichHtmlError as error:
+        logger.warning(f"Telegram 结构化通知超出富文本限制，改用普通正文发送：{error}")
+        return None, "markdown"
+    return body, "html"
 
 
 def telegram_notification_rich_source(message: Message) -> tuple[Optional[str], str]:
     """
     选择 Telegram 富文本正文和协议格式，供分段及可选纯文本回退使用。
 
-    结构化内容采用业务 Markdown，显式富文本采用消息声明的格式。系统详情入口
+    结构化内容由宿主生成受限 HTML，显式富文本采用消息声明的格式。富文本模式不再单独发送
+    图片，结构化内容的安全 http(s) 封面放在正文开头，由平台服务器按原地址拉取；系统详情入口
     随结构化内容或 HTML 附加，业务已提供的 Markdown 保持原文。
 
     :param message: 已完成内容处理的消息，不修改身份、正文或投递绑定
     :return: 可选富文本源文及 ``markdown``／``html`` 格式
     """
-    source = message.channel_text(NotificationChannel.Telegram)
-    rich_message_format = "markdown" if source else message.rich_message_format
-    if source:
-        if message.link:
-            link = quote(message.link, safe=":/?#&=%")
-            source = f"{source}\n\n[查看详情](<{link}>)"
-    else:
-        source = message.rich_message
-        if not source or not source.strip():
-            return None, rich_message_format
-        if rich_message_format == "html" and message.link:
-            link = html_lib.escape(quote(message.link, safe=":/?#&=%"), quote=True)
-            source = f'{source}\n\n<a href="{link}">查看详情</a>'
-    return source, rich_message_format
+    structured = message.channel_text(NotificationChannel.Telegram)
+    if structured:
+        return _structured_rich_source(message, structured)
+    source = message.rich_message
+    if not source or not source.strip():
+        return None, message.rich_message_format
+    if message.rich_message_format == "html":
+        source = _append_detail_link(source, message.link)
+    return source, message.rich_message_format
 
 
 def telegram_notification_rich_payload(message: Message) -> tuple[Optional[str], str, Optional[str]]:
@@ -108,8 +132,11 @@ def prepare_telegram_notification(message: Message) -> Message:
             or message.file_path or message.voice_path or message.native_image):
         return message
     source, rich_message_format = telegram_notification_rich_source(message)
-    if source and telegram_rich_message_chunks(source, rich_message_format):
-        return message
+    try:
+        if source and telegram_rich_message_chunks(source, rich_message_format):
+            return message
+    except ValueError as error:
+        logger.warning(f"Telegram 场景通知富文本无法编码，改用场景提示：{error}")
     return message.model_copy(update={
         "title": f"{message.ctype.value} 通知", "text": "业务操作已完成",
         "rich_message": None, "rich_message_format": "markdown", "rich_content": None,

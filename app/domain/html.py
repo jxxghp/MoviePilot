@@ -12,7 +12,8 @@ import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Literal, NoReturn, Optional
-from urllib.parse import urlsplit
+
+from app.foundation.url import is_safe_http_url
 
 TELEGRAM_RICH_HTML_TAGS = frozenset({
     "p", "b", "strong", "i", "em", "u", "s", "del", "code", "br", "hr", "a",
@@ -520,7 +521,7 @@ class _TelegramHtmlParser(HTMLParser):
         if tag in {"a", "img"}:
             name = "href" if tag == "a" else "src"
             url = values.get(name)
-            if url is None or not _safe_http_url(url):
+            if url is None or not is_safe_http_url(url):
                 self._fail(f"HTML {name} 仅允许有效 http 或 https URL")
             return {name: url}
         if tag in {"ol", "li"} and "type" in values and values["type"] not in {"1", "a", "A", "i", "I"}:
@@ -656,30 +657,6 @@ class _TelegramHtmlParser(HTMLParser):
             self._fail(f"HTML 块标签不能嵌套在 {parent} 中")
         if tag == "a" and "a" in self.stack:
             self._fail("HTML 链接不能嵌套")
-
-
-def _safe_http_url(value: str) -> bool:
-    """
-    判断链接是否为明确且有效的 http 或 https URL。
-
-    :param value: HTML href 属性值
-    :return: scheme、hostname 和 port 均符合要求时返回 True
-    """
-    if (not value or value != value.strip() or "\\" in value or any(character.isspace() for character in value)
-            or any(ord(character) < 0x20 or ord(character) == 0x7F for character in value)
-            or not value.lower().startswith(("http://", "https://"))):
-        return False
-    try:
-        parsed = urlsplit(value)
-        hostname = parsed.hostname
-        port = parsed.port
-    except ValueError:
-        return False
-    return (
-        parsed.scheme.lower() in {"http", "https"} and bool(hostname)
-        and parsed.username is None and parsed.password is None
-        and (port is None or 1 <= port <= 65535)
-    )
 
 
 def validate_telegram_rich_html(

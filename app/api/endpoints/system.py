@@ -78,6 +78,8 @@ from app.schemas.common import JsonObject as _SchemaJsonObject
 from app.schemas.common import JsonObjectList as _SchemaJsonObjectList
 from app.schemas.common import TimeData as _SchemaTimeData
 from app.schemas.common import ValueData as _SchemaValueData
+from app.schemas.notification import NotificationTemplateKey as _SchemaNotificationTemplateKey
+from app.schemas.notification import PluginNotificationTypes as _SchemaPluginNotificationTypes
 from app.schemas.notification import TemplateContextDescription as _SchemaTemplateContextDescription
 from app.schemas.notification import TemplateContextOptions as _SchemaTemplateContextOptions
 from app.schemas.notification import TemplatePreviewRequest as _SchemaTemplatePreviewRequest
@@ -95,7 +97,7 @@ from app.schemas.system import SystemEnvironmentUpdateData as _SchemaSystemEnvir
 from app.schemas.system import SystemUpdateRequest as _SchemaSystemUpdateRequest
 from app.schemas.system import SystemUpdateStatus as _SchemaSystemUpdateStatus
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
-from app.schemas.types import ContentType, SystemConfigKey
+from app.schemas.types import SystemConfigKey
 from app.startup.composition.context import HostRuntime
 
 router = ResponseAPIRouter()
@@ -1260,12 +1262,28 @@ router.routes.extend(system_settings_router.routes)
 
 
 @router.get(
+    "/notification/template/plugin/types",
+    summary="查询声明了通知类型的插件及插件模板覆盖",
+    response_model=_SchemaResponse[_SchemaPluginNotificationTypes],
+)
+async def notification_template_plugin_types(
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    service: NotificationTemplatePreviewService = Depends(get_notification_template_preview_service),
+) -> _SchemaResponse[_SchemaPluginNotificationTypes]:
+    """
+    列出插件声明的通知类型、是否已有覆盖，以及插件未加载或未声明通知类型的覆盖，仅管理员可用。
+    """
+    value = get_configured_system_config().get(SystemConfigKey.NotificationTemplates)
+    return _SchemaResponse(success=True, data=service.plugin_types(value))
+
+
+@router.get(
     "/notification/template/{template_type}/context",
     summary="查询通知模板默认内容与固定来源名称",
     response_model=_SchemaResponse[_SchemaTemplateContextDescription], response_model_exclude_none=True,
 )
 async def notification_template_context(
-    template_type: ContentType,
+    template_type: _SchemaNotificationTemplateKey,
     _: ApiPrincipal = Depends(get_current_active_superuser_async),
     service: NotificationTemplatePreviewService = Depends(get_notification_template_preview_service),
 ) -> _SchemaResponse[_SchemaTemplateContextDescription]:
@@ -1284,7 +1302,7 @@ async def notification_template_context(
     response_model=_SchemaResponse[_SchemaTemplateContextOptions], response_model_exclude_none=True,
 )
 async def notification_template_options(
-    template_type: ContentType,
+    template_type: _SchemaNotificationTemplateKey,
     page: Annotated[int, Query(ge=1, description="页码，从一开始")] = 1,
     count: Annotated[int, Query(ge=1, le=100, description="每页条数上限")] = 20,
     media_type: Annotated[Literal["电影", "电视剧", "音乐"] | None, Query(description="媒体类型筛选；省略表示全部来源媒体类型")] = None,

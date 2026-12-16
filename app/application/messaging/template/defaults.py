@@ -1,5 +1,5 @@
 """
-代码管理的四场景默认文字模板，与用户定制分开维护。
+代码管理的通知场景默认文字模板，与用户定制分开维护。
 """
 
 # 默认模板作为字段来源，成功路径不会预先渲染整份默认消息。
@@ -47,5 +47,10 @@ DEFAULT_TEMPLATES: dict[str, dict[str, str]] = {
         "{% if username %}，来自用户：{{ username }}{% endif %}"
         "{% if actors %}\n演员：{{ actors }}{% endif %}"
         "{% if overview %}\n简介：{{ overview }}{% endif %}",
+    },
+    # 插件通知未配置模板时原样发送，默认来源只用于保存校验、预览和覆盖继承。
+    "pluginMessage": {
+        "title": "{{ notice.title }}",
+        "text": "{{ notice.text }}",
     },
 }

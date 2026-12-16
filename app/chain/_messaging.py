@@ -303,6 +303,8 @@ def _render_notification_message(
         kwargs["current_time"] = format_notification_time(datetime.now())
     # 只有宿主的类型化参数离开投递字典，插件同名展示变量仍原样传递。
     facts = kwargs.pop("_notification_facts") if isinstance(kwargs.get("_notification_facts"), NotificationFacts) else None
+    # SDK 校验过的插件模板变量只参与渲染，不随消息进入发送队列。
+    template_vars = kwargs.pop("_plugin_template_vars", None) or {}
     if season_actors:
         facts = (
             replace(facts, season_actors=season_actors)
@@ -315,7 +317,7 @@ def _render_notification_message(
         mediainfo=mediainfo,
         torrentinfo=torrentinfo,
         transferinfo=transferinfo,
-        **kwargs,
+        **{**kwargs, **template_vars},
     )
 
 
