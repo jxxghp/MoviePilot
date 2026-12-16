@@ -56,6 +56,22 @@ class _NotificationRouteLookup:
 
 
 @dataclass(frozen=True, slots=True)
+class _OwnerNotificationResolution:
+    """
+    订阅归属查询的路由结果，管理员标记不进入消息目标。
+
+    :param targets: 当前有效账号的通知地址；账号不存在时为空
+    :param is_configured_admin: 该账号用户名是否等于配置中的管理员
+    """
+
+    targets: Optional[Mapping[str, object]]
+    is_configured_admin: bool
+
+
+_NotificationLookupResult = Union[Optional[Mapping[str, object]], _OwnerNotificationResolution]
+
+
+@dataclass(frozen=True, slots=True)
 class _NotificationRouteDelivery:
     """
     通知路由状态机产出的单次投递决策。
@@ -112,9 +128,18 @@ def _notification_broadcast_message(
     return routed
 
 
+def _notification_lookup_targets(result: _NotificationLookupResult) -> Optional[Mapping[str, object]]:
+    """
+    取出路由查询返回的通知地址。归属查询附带的管理员标记不进入消息目标。
+    """
+    if isinstance(result, _OwnerNotificationResolution):
+        return result.targets
+    return result
+
+
 def _notification_personal_route(
     message: Message, superuser: str, admin_sent: bool, missing_user: str,
-) -> Generator[_NotificationRouteStep, Optional[Mapping[str, object]], bool | None]:
+) -> Generator[_NotificationRouteStep, _NotificationLookupResult, bool | None]:
     """
     处理个人路由，返回本轮管理员投递状态，None 表示跳过该路由。
     """
@@ -122,20 +147,26 @@ def _notification_personal_route(
     if owner_identity is not None:
         if not owner_identity:
             return None
-        settings = yield _NotificationRouteLookup(
+        resolved = yield _NotificationRouteLookup(
             username=None, log_message="按订阅归属读取用户通知地址", owner_identity=owner_identity,
         )
+        if isinstance(resolved, _OwnerNotificationResolution):
+            settings = resolved.targets
+            owner_is_admin = resolved.is_configured_admin
+        else:
+            settings = resolved
+            owner_is_admin = False
         if not settings:
             return None
         message.targets = dict(settings)
         message.set_notification_route_scope("user")
-        return admin_sent
+        return admin_sent or owner_is_admin
 
     username = cast(Optional[str], message.username)
     if username:
-        settings = yield _NotificationRouteLookup(
+        settings = _notification_lookup_targets((yield _NotificationRouteLookup(
             username=username, log_message=f"{message.mtype} 的消息已设置发送给用户 {username}",
-        )
+        )))
         if settings is not None:
             if not any(str(value or "").strip() for value in settings.values()):
                 yield _NotificationRouteLog(message=f"用户 {username} 未绑定通知渠道，消息不会发送")
@@ -155,7 +186,7 @@ def _notification_personal_route(
         yield _NotificationRouteLog(message=detail)
         return None
     detail = f"用户 {username} 不存在，消息将发送给管理员" if username else "消息未关联用户，消息将发送给管理员"
-    settings = yield _NotificationRouteLookup(username=superuser, log_message=detail)
+    settings = _notification_lookup_targets((yield _NotificationRouteLookup(username=superuser, log_message=detail)))
     message.targets = dict(settings) if settings is not None else None
     message.set_notification_route_scope("admin")
     return True
@@ -168,7 +199,7 @@ def _notification_route_steps(
     missing_user: str = "admin",
 ) -> Generator[
     _NotificationRouteStep,
-    Optional[Mapping[str, object]],
+    _NotificationLookupResult,
     None,
 ]:
     """
@@ -192,10 +223,10 @@ def _notification_route_steps(
     for route_action in route_actions:
         routed_message = copy.deepcopy(message)
         if route_action == "admin" and not admin_sent:
-            settings = yield _NotificationRouteLookup(
+            settings = _notification_lookup_targets((yield _NotificationRouteLookup(
                 username=superuser,
                 log_message=f"{routed_message.mtype} 的消息已设置发送给管理员",
-            )
+            )))
             admin_sent = True
             routed_message.targets = dict(settings) if settings is not None else None
             routed_message.set_notification_route_scope("admin")
@@ -205,10 +236,10 @@ def _notification_route_steps(
                 continue
             admin_sent = resolved_admin
         elif route_action == "all":
-            broadcast_targets = yield _NotificationRouteLookup(
+            broadcast_targets = _notification_lookup_targets((yield _NotificationRouteLookup(
                 username=None,
                 log_message=f"{routed_message.mtype} 的消息已设置发送给所有用户",
-            )
+            )))
             message = _notification_broadcast_message(
                 message,
                 cast(Mapping[str, tuple[str, ...]], broadcast_targets or {}),
@@ -222,10 +253,10 @@ def _notification_route_steps(
             )
             if admin_sent:
                 continue
-            settings = yield _NotificationRouteLookup(
+            settings = _notification_lookup_targets((yield _NotificationRouteLookup(
                 username=superuser,
                 log_message="通知路由无效，消息将发送给管理员",
-            )
+            )))
             admin_sent = True
             routed_message.targets = dict(settings) if settings is not None else None
             routed_message.set_notification_route_scope("admin")
@@ -379,6 +410,26 @@ class MessageProcessingMixin:
         )
         return dispatch_message
 
+    def _owner_notification_resolution(self, owner_identity: str) -> _OwnerNotificationResolution:
+        """
+        读取订阅主人的通知地址，并判断该账号是否为配置管理员。
+        """
+        username = self.user_repository.get_owner_username(owner_identity)
+        return _OwnerNotificationResolution(
+            targets=self.user_repository.get_owner_notification_settings(owner_identity),
+            is_configured_admin=bool(username) and username == self.runtime_config.superuser,
+        )
+
+    async def _async_owner_notification_resolution(self, owner_identity: str) -> _OwnerNotificationResolution:
+        """
+        异步读取订阅主人的通知地址，并判断该账号是否为配置管理员。
+        """
+        username = await self.user_repository.async_get_owner_username(owner_identity)
+        return _OwnerNotificationResolution(
+            targets=await self.user_repository.async_get_owner_notification_settings(owner_identity),
+            is_configured_admin=bool(username) and username == self.runtime_config.superuser,
+        )
+
     @staticmethod
     def _build_notice_message_data(message: Message) -> dict[str, Any]:
         """
@@ -523,7 +574,7 @@ class NotificationMixin:
             superuser=self.runtime_config.superuser,
             missing_user=get_notification_missing_user_policy(message.mtype),
         )
-        lookup_result: Optional[Mapping[str, object]] = None
+        lookup_result: _NotificationLookupResult = None
         planned_steps: list[_NotificationRouteDelivery] | None = (
             [] if strict_delivery and managed_notification_dispatch() else None
         )
@@ -536,7 +587,7 @@ class NotificationMixin:
             if isinstance(step, _NotificationRouteLookup):
                 logger.info(step.log_message)
                 if step.owner_identity:
-                    lookup_result = self.user_repository.get_owner_notification_settings(step.owner_identity)
+                    lookup_result = self._owner_notification_resolution(step.owner_identity)
                 else:
                     lookup_result = (
                         self.user_repository.get_notification_broadcast_targets()
@@ -674,7 +725,7 @@ class NotificationMixin:
             superuser=self.runtime_config.superuser,
             missing_user=get_notification_missing_user_policy(message.mtype),
         )
-        lookup_result: Optional[Mapping[str, object]] = None
+        lookup_result: _NotificationLookupResult = None
         try:
             step = next(steps)
         except StopIteration:
@@ -684,7 +735,7 @@ class NotificationMixin:
             if isinstance(step, _NotificationRouteLookup):
                 logger.info(step.log_message)
                 if step.owner_identity:
-                    lookup_result = await self.user_repository.async_get_owner_notification_settings(step.owner_identity)
+                    lookup_result = await self._async_owner_notification_resolution(step.owner_identity)
                 else:
                     lookup_result = (
                         await self.user_repository.async_get_notification_broadcast_targets()

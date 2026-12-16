@@ -282,6 +282,24 @@ class ChainUserRepository(Protocol):
         """
         ...
 
+    def get_owner_username(self, owner_identity: str) -> Optional[str]:
+        """
+        读取订阅归属对应的当前用户名，供判断该账号是否为配置管理员。
+
+        :param owner_identity: 已确认的稳定业务归属，不使用展示用户名
+        :return: 仍有效账号的用户名；停用或不存在时为空
+        """
+        ...
+
+    async def async_get_owner_username(self, owner_identity: str) -> Optional[str]:
+        """
+        异步读取订阅归属对应的当前用户名。
+
+        :param owner_identity: 已确认的稳定业务归属，不使用展示用户名
+        :return: 仍有效账号的用户名；停用或不存在时为空
+        """
+        ...
+
     def get_notification_broadcast_targets(self) -> Mapping[str, tuple[str, ...]]:
         """
         查询所有启用用户的逐账号通知目标，仅由所有用户范围使用。

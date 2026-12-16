@@ -31,12 +31,16 @@ class _NotificationSettingsRepository:
         settings: dict[str, Optional[dict[str, object]]],
         *,
         failure: Optional[str] = None,
+        owner_names: Optional[dict[str, str]] = None,
+        owner_targets: Optional[dict[str, Optional[dict[str, object]]]] = None,
     ) -> None:
         """
         保存测试设置、失败用户名和两种查询调用记录。
         """
         self.settings = settings
         self.failure = failure
+        self.owner_names = owner_names or {}
+        self.owner_targets = owner_targets or {}
         self.sync_calls: list[str] = []
         self.async_calls: list[str] = []
 
@@ -78,6 +82,30 @@ class _NotificationSettingsRepository:
         异步查询使用相同的测试账号集合。
         """
         return self.get_notification_broadcast_targets()
+
+    def get_owner_notification_settings(self, owner_identity: str) -> Optional[dict[str, object]]:
+        """
+        按订阅归属返回测试通知地址。
+        """
+        return self.owner_targets.get(owner_identity)
+
+    async def async_get_owner_notification_settings(self, owner_identity: str) -> Optional[dict[str, object]]:
+        """
+        异步按订阅归属返回测试通知地址。
+        """
+        return self.get_owner_notification_settings(owner_identity)
+
+    def get_owner_username(self, owner_identity: str) -> Optional[str]:
+        """
+        按订阅归属返回测试用户名；未配置时表示该账号不是管理员。
+        """
+        return self.owner_names.get(owner_identity)
+
+    async def async_get_owner_username(self, owner_identity: str) -> Optional[str]:
+        """
+        异步按订阅归属返回测试用户名。
+        """
+        return self.get_owner_username(owner_identity)
 
 
 class _NotificationHarness(MessageProcessingMixin, NotificationMixin):
@@ -228,6 +256,60 @@ def test_subscription_notification_routes_by_confirmed_owner(monkeypatch, owner,
     else:
         sync_lookup.assert_not_called()
         async_lookup.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("owner_identity", "operator", "expected_targets", "expected_scopes"),
+    [
+        ("admin-identity", "cmk", [{"telegram": "admin-chat"}], ["user"]),
+        (
+            "cmk-identity",
+            "admin",
+            [{"telegram": "cmk-chat"}, {"telegram": "admin-chat"}],
+            ["user", "admin"],
+        ),
+    ],
+)
+def test_configured_admin_owner_skips_duplicate_admin_route(
+    monkeypatch,
+    mode: str,
+    owner_identity: str,
+    operator: str,
+    expected_targets: list[dict[str, str]],
+    expected_scopes: list[str],
+) -> None:
+    """
+    订阅主人是配置管理员时只投递一次；操作者用户名不能代替主人决定是否跳过管理员份。
+    """
+    monkeypatch.setattr("app.chain._messaging.get_notification_switch", lambda _mtype: "user,admin")
+    repository = _NotificationSettingsRepository(
+        {"admin": {"telegram": "admin-chat"}, "cmk": {"telegram": "cmk-chat"}},
+        owner_names={"admin-identity": "admin", "cmk-identity": "cmk"},
+        owner_targets={
+            "admin-identity": {"telegram": "admin-chat"},
+            "cmk-identity": {"telegram": "cmk-chat"},
+        },
+    )
+    chain = _NotificationHarness(repository)
+    message = Message(
+        mtype=MessageType.Subscribe,
+        title="已添加订阅",
+        username=operator,
+        subscription_owner_identity=owner_identity,
+    )
+
+    if mode == "sync":
+        chain.post_message(message)
+        deliveries = chain.messagequeue.send_message.call_args_list
+    else:
+        asyncio.run(chain.async_post_message(message))
+        deliveries = chain.messagequeue.async_send_message.call_args_list
+
+    sent = [call.kwargs["message"] for call in deliveries]
+    assert [item.targets for item in sent] == expected_targets
+    assert [item.notification_route_scope for item in sent] == expected_scopes
+    assert all("is_configured_admin" not in (item.targets or {}) for item in sent)
 
 
 @pytest.mark.parametrize("mode", ["sync", "async", "strict"])

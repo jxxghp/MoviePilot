@@ -428,6 +428,22 @@ class TransactionalUserRepository(ChainUserRepository):
         async with self._async_session() as session:
             return self._owner_notification_targets(await session.scalar(self._owner_notification_query(owner_identity)))
 
+    def get_owner_username(self, owner_identity: str) -> Optional[str]:
+        """
+        按已确认的账号身份读取当前用户名。
+        """
+        with self._sync_session() as session:
+            user = session.scalar(self._owner_notification_query(owner_identity))
+            return user.name if user is not None else None
+
+    async def async_get_owner_username(self, owner_identity: str) -> Optional[str]:
+        """
+        按已确认的账号身份异步读取当前用户名。
+        """
+        async with self._async_session() as session:
+            user = await session.scalar(self._owner_notification_query(owner_identity))
+            return user.name if user is not None else None
+
     def get_notification_broadcast_targets(self) -> Mapping[str, tuple[str, ...]]:
         """
         在独立会话中读取启用账号的通知身份，不使用可编辑的个人设置。
