@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
 from app.application.transfer.feedback import TransferFailureNotification
-from app.domain.context import MUSIC_ENTITY_ALBUM, MediaInfo, MusicInfo
+from app.domain.context import MediaInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
 from app.runtime.log import logger
 from app.schemas.media import resolve_media_identity
@@ -71,7 +71,7 @@ def _resolve_success_media_identity(task: TransferTask) -> Optional[str]:
     if not media_source or not media_id:
         media_source, media_id = resolve_media_identity(media=task)
     if isinstance(mediainfo, MusicInfo):
-        if getattr(mediainfo, "music_type", None) == MUSIC_ENTITY_ALBUM:
+        if getattr(mediainfo, "music_type", None) == "album":
             album_id = media_id or getattr(mediainfo, "album_id", None)
         else:
             album_id = (
