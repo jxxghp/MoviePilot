@@ -81,6 +81,15 @@ class YemaSpider:
             "User-Agent": self._user_agent,
         }
 
+    @property
+    def test_connection_verifies_cookie(self) -> bool:
+        """
+        判断本次连接检测是否实际校验了 Cookie 登录态。
+
+        仅在未配置 AuthKey 且启用主站旧 Cookie 检测时为 True，其余均只校验 AuthKey。
+        """
+        return not self._api_key and bool(self._connection_site.get("legacy_cookie_test"))
+
     def test_connection(self) -> Tuple[bool, str]:
         """
         验证 AuthKey；主站未配置时在本适配器内兼容旧 Cookie 会话检测。

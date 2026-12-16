@@ -658,3 +658,122 @@ def test_failed_userdata_is_not_persisted_as_a_successful_refresh(monkeypatch):
     assert result is failed_data
     chain.site_repository.update_userdata.assert_not_called()
     chain.eventmanager.send_event.assert_not_called()
+
+
+def test_cookiecloud_sync_updates_api_key_site_cookie_when_changed_and_skips_verified(monkeypatch):
+    """
+    SunnyPT 等 API Key 站点连通性测试未校验 Cookie 时，CookieCloud 应在 Cookie 变化时更新、
+    相同时跳过、空 Cookie 时不覆盖；实际校验 Cookie 的站点连通通过后保持跳过（issue #7939）。
+    """
+    from app.application.site.contract import SiteWriteResult
+    from app.application.site.protocol import SiteConnectionResult
+    from app.chain.site import _normalize_cookie_pairs
+
+    assert _normalize_cookie_pairs("b=2; ; flag; a=1") == (("a", "1"), ("b", "2"), ("flag", ""))
+    assert _normalize_cookie_pairs("") == ()
+
+    monkeypatch.setattr(
+        "app.chain.site.SitesHelper",
+        Mock(return_value=Mock(get_indexer=Mock(return_value={"domain": "https://sunnypt.top/"}))),
+    )
+    monkeypatch.setattr("app.chain.site.ensure_site_rss", Mock())
+
+    def _make_chain(site: SiteSnapshot, receipt: SiteConnectionResult) -> tuple[SiteChain, Mock]:
+        """
+        构造走真实 SiteChain.test 与指定适配器回执的同步链桩。
+        """
+        chain = object.__new__(SiteChain)
+        repository = Mock()
+        repository.get_by_domain.return_value = site
+        repository.update_cookie.return_value = SiteWriteResult(success=True, message="ok")
+        chain.site_repository = repository
+        chain.run_module = Mock(return_value=receipt)
+        return chain, repository
+
+    sunny_site = SiteSnapshot(
+        id=1,
+        name="Sunny",
+        domain="sunnypt.top",
+        url="https://sunnypt.top/",
+        cookie="token=expired; uid=100",
+        apikey="valid-api-key",
+        rss="https://sunnypt.top/rss",
+        is_active=True,
+        public=False,
+    )
+    api_ok = SiteConnectionResult(supported=True, success=True, message="连接成功", cookie_verified=False)
+
+    # 1) API Key 有效但未校验 Cookie，CookieCloud 带来新 Cookie 时必须写入更新
+    chain, repo = _make_chain(sunny_site, api_ok)
+    assert chain._sync_cookiecloud_domain(
+        domain="sunnypt.top",
+        cookie="uid=100;token=fresh",
+        indexer={"domain": "https://sunnypt.top/"},
+        site_info=sunny_site,
+        repository=repo,
+        rsshelper=Mock(),
+    ) == (1, 0, 0, True)
+    repo.update_cookie.assert_called_once_with(domain="sunnypt.top", cookies="uid=100;token=fresh")
+
+    # 2) Cookie 内容等价（仅空白与顺序不同）时跳过写入，避免重复触发站点更新
+    chain, repo = _make_chain(sunny_site, api_ok)
+    assert chain._sync_cookiecloud_domain(
+        domain="sunnypt.top",
+        cookie="uid=100;token=expired",
+        indexer={"domain": "https://sunnypt.top/"},
+        site_info=sunny_site,
+        repository=repo,
+        rsshelper=Mock(),
+    ) == (0, 0, 0, False)
+    repo.update_cookie.assert_not_called()
+
+    # 3) CookieCloud 返回空 Cookie 时不得清空已有站点 Cookie
+    chain, repo = _make_chain(sunny_site, api_ok)
+    assert chain._sync_cookiecloud_domain(
+        domain="sunnypt.top",
+        cookie="   ",
+        indexer={"domain": "https://sunnypt.top/"},
+        site_info=sunny_site,
+        repository=repo,
+        rsshelper=Mock(),
+    ) == (0, 0, 0, False)
+    repo.update_cookie.assert_not_called()
+
+    # 4) 适配器检测实际校验了 Cookie（如 TNode）且通过时，直接跳过覆盖
+    cookie_ok = SiteConnectionResult(supported=True, success=True, message="连接成功", cookie_verified=True)
+    chain, repo = _make_chain(sunny_site, cookie_ok)
+    assert chain._sync_cookiecloud_domain(
+        domain="sunnypt.top",
+        cookie="uid=100;token=different",
+        indexer={"domain": "https://sunnypt.top/"},
+        site_info=sunny_site,
+        repository=repo,
+        rsshelper=Mock(),
+    ) == (0, 0, 0, False)
+    repo.update_cookie.assert_not_called()
+
+    # 5) 通用网页检测（supported=False）的非公开站点通过时同样视为已校验 Cookie，保持跳过
+    chain, repo = _make_chain(sunny_site, SiteConnectionResult(supported=False))
+    monkeypatch.setattr(SiteChain, "_SiteChain__test", lambda _self, _site: (True, "连接成功"))
+    assert chain._sync_cookiecloud_domain(
+        domain="sunnypt.top",
+        cookie="uid=100;token=different",
+        indexer={"domain": "https://sunnypt.top/"},
+        site_info=sunny_site,
+        repository=repo,
+        rsshelper=Mock(),
+    ) == (0, 0, 0, False)
+    repo.update_cookie.assert_not_called()
+
+    # 6) 站点检测失败时仍照常使用 CookieCloud 覆盖
+    api_fail = SiteConnectionResult(supported=True, success=False, message="API Key 失效", cookie_verified=False)
+    chain, repo = _make_chain(sunny_site, api_fail)
+    assert chain._sync_cookiecloud_domain(
+        domain="sunnypt.top",
+        cookie="uid=100;token=fresh",
+        indexer={"domain": "https://sunnypt.top/"},
+        site_info=sunny_site,
+        repository=repo,
+        rsshelper=Mock(),
+    ) == (1, 0, 0, True)
+    repo.update_cookie.assert_called_once_with(domain="sunnypt.top", cookies="uid=100;token=fresh")

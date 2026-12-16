@@ -616,9 +616,16 @@ class IndexerModule(_ModuleBase):
             parser_class = SPIDER_PARSER_CLASSES.get(parser_name)
             if parser_class is not None and callable(getattr(parser_class, "test_connection", None)):
                 current_site = {**site, **_DOMAIN_CONNECTION_SETTINGS.get(domain, {})}
-                test_connection = getattr(parser_class(current_site), "test_connection")
+                spider = parser_class(current_site)
+                test_connection = getattr(spider, "test_connection")
                 success, message = cast(Tuple[bool, str], test_connection())
-                return SiteConnectionResult(supported=True, success=success, message=message)
+                cookie_verified = bool(getattr(spider, "test_connection_verifies_cookie", False))
+                return SiteConnectionResult(
+                    supported=True,
+                    success=success,
+                    message=message,
+                    cookie_verified=cookie_verified,
+                )
             if parser_name in _CONNECTION_PROTOCOL_NAMES:
                 return SiteConnectionResult(supported=True, message="站点适配器未提供连接检测能力")
         return SiteConnectionResult(supported=False)

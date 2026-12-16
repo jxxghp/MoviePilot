@@ -6,6 +6,7 @@ import base64
 import re
 import threading
 from contextlib import AbstractContextManager
+from contextvars import ContextVar
 from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from typing import Any, Callable, Dict, Mapping, Optional, Protocol, Tuple, Union
@@ -42,6 +43,34 @@ from app.runtime.stop import runtime_stop_state
 from app.schemas.message import Message
 from app.schemas.site import SiteUserData
 from app.schemas.types import EventType, MessageType, NotificationChannel
+
+# 记录当前 CookieCloud 同步内调用 SiteChain.test() 时是否实际校验了站点 Cookie。
+_COOKIE_VERIFIED_PROBE: ContextVar[Optional[list[bool]]] = ContextVar(
+    "site_cookie_verified_probe",
+    default=None,
+)
+
+
+def _normalize_cookie_pairs(cookie: Optional[str]) -> tuple[tuple[str, str], ...]:
+    """
+    将分号分隔的 Cookie 文本规范化为有序键值对，忽略空白与排列顺序差异。
+
+    :param cookie: 原始 Cookie 请求头文本
+    :return: 按键值稳定排序的 Cookie 二元组序列
+    """
+    if not cookie:
+        return ()
+    pairs: list[tuple[str, str]] = []
+    for segment in str(cookie).split(";"):
+        item = segment.strip()
+        if not item:
+            continue
+        if "=" in item:
+            name, value = item.split("=", 1)
+            pairs.append((name.strip(), value.strip()))
+        else:
+            pairs.append((item, ""))
+    return tuple(sorted(pairs))
 
 
 class SiteResponsePort(Protocol):
@@ -556,9 +585,7 @@ class SiteChain(InteractionChainMixin, ChainBase):
             # 纯音乐站点由用户手工接入，CookieCloud 不发起探测或自动创建。
             return 0, 0, 0, False
         if site_info and site_info.is_active:
-            status, _ = self.test(domain)
-            if status:
-                logger.info(f"站点【{site_info.name}】连通性正常，不同步CookieCloud数据")
+            if self._should_skip_cookiecloud_update(domain, cookie, site_info):
                 if not site_info.public and not str(site_info.rss or "").strip():
                     ensure_site_rss(domain, repository, helper=rsshelper)
                 return 0, 0, 0, False
@@ -597,6 +624,46 @@ class SiteChain(InteractionChainMixin, ChainBase):
             return 0, 0, 1, False
         ensure_site_rss(domain, repository, helper=rsshelper)
         return 0, 1, 0, True
+
+    def _should_skip_cookiecloud_update(
+            self,
+            domain: str,
+            cookie: str,
+            site_info: SiteSnapshot,
+    ) -> bool:
+        """
+        判断已激活站点是否可直接跳过 CookieCloud 的 Cookie 覆盖。
+
+        仅当连通性测试通过且本次检测实际校验了 Cookie 登录态（或公开站点无需登录）时直接跳过；
+        对于仅通过 API Key 或 Token 探活的适配器，若 CookieCloud 携带了与本地不同的非空 Cookie，
+        仍需写入更新，避免依赖 Cookie 的签到等功能在过期后无法自愈。
+
+        :param domain: 规范化站点域名
+        :param cookie: CookieCloud 拉取到的 Cookie 文本
+        :param site_info: 当前已保存的站点快照
+        :return: True 表示跳过写入，False 表示应写入 CookieCloud Cookie
+        """
+        probe: list[bool] = []
+        token = _COOKIE_VERIFIED_PROBE.set(probe)
+        try:
+            status, _ = self.test(domain)
+        finally:
+            _COOKIE_VERIFIED_PROBE.reset(token)
+        if not status:
+            return False
+        cookie_verified = probe[-1] if probe else True
+        if site_info.public or cookie_verified:
+            logger.info(f"站点【{site_info.name}】连通性正常，不同步CookieCloud数据")
+            return True
+        incoming_cookie = str(cookie or "").strip()
+        if not incoming_cookie:
+            logger.info(f"站点【{site_info.name}】连通性正常，CookieCloud 无有效 Cookie，不同步CookieCloud数据")
+            return True
+        if _normalize_cookie_pairs(getattr(site_info, "cookie", None)) == _normalize_cookie_pairs(incoming_cookie):
+            logger.info(f"站点【{site_info.name}】连通性正常且 Cookie 未变化，不同步CookieCloud数据")
+            return True
+        logger.info(f"站点【{site_info.name}】连通性检测未校验 Cookie，正在同步 CookieCloud 数据 ...")
+        return False
 
     def _cookiecloud_blacklisted(self, domain: str) -> bool:
         """
@@ -802,10 +869,12 @@ class SiteChain(InteractionChainMixin, ChainBase):
             result: Optional[SiteConnectionResult] = self.run_module(
                 "test_site", site={**indexer, **current_site, "domain": site_info.url}, raise_exception=True,
             )
+            cookie_verified = False
             if result is None:
                 state, message = False, "站点 Module 未提供连接检测结果"
             elif result.supported:
                 state, message = result.success, result.message
+                cookie_verified = result.cookie_verified
             else:
                 state, message = self.__test(
                     replace(
@@ -813,6 +882,10 @@ class SiteChain(InteractionChainMixin, ChainBase):
                         url=site_rules.resolve_page_url(site_info.url, indexer.get("login_path")),
                     )
                 )
+                cookie_verified = not site_info.public
+            probe = _COOKIE_VERIFIED_PROBE.get()
+            if probe is not None:
+                probe.append(cookie_verified)
             seconds = (datetime.now() - start_time).seconds
             if state:
                 repository.success(domain=domain, seconds=seconds)
