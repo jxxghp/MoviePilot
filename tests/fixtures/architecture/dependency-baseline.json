@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11507,
-  "edge_sha256": "396b33d8c3ae2df787efc0940f033d3d8d504e2bd1981f5f8ea04371667fed51",
+  "edge_count": 11511,
+  "edge_sha256": "a351fec1fc4d4f699cd3f5544b5c49c00d67f54f4c82ee99e1d08c64d0d60a1a",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4300,6 +4300,7 @@
     "app.application.messaging.message -> app.foundation.crypto",
     "app.application.messaging.message -> app.foundation.singleton",
     "app.application.messaging.message -> app.foundation.size",
+    "app.application.messaging.message -> app.foundation.template",
     "app.application.messaging.message -> app.foundation.text",
     "app.application.messaging.message -> app.runtime",
     "app.application.messaging.message -> app.runtime.cache",
@@ -8805,6 +8806,8 @@
     "app.modules.filemanager.transhandler -> app.domain.meta.metamusic",
     "app.modules.filemanager.transhandler -> app.domain.meta.variant",
     "app.modules.filemanager.transhandler -> app.domain.metainfo",
+    "app.modules.filemanager.transhandler -> app.foundation",
+    "app.modules.filemanager.transhandler -> app.foundation.template",
     "app.modules.filemanager.transhandler -> app.modules",
     "app.modules.filemanager.transhandler -> app.modules.filemanager",
     "app.modules.filemanager.transhandler -> app.modules.filemanager.storages",
@@ -9174,6 +9177,7 @@
     "app.modules.indexer.spider -> app.domain.site",
     "app.modules.indexer.spider -> app.foundation",
     "app.modules.indexer.spider -> app.foundation.size",
+    "app.modules.indexer.spider -> app.foundation.template",
     "app.modules.indexer.spider -> app.foundation.temporal",
     "app.modules.indexer.spider -> app.foundation.url",
     "app.modules.indexer.spider -> app.runtime",
@@ -12479,7 +12483,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1272,
+  "module_count": 1273,
   "modules": [
     "app",
     "app.adapters",
@@ -13281,6 +13285,7 @@
     "app.foundation.reflection",
     "app.foundation.singleton",
     "app.foundation.size",
+    "app.foundation.template",
     "app.foundation.temporal",
     "app.foundation.text",
     "app.foundation.url",

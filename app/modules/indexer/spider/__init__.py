@@ -17,6 +17,7 @@ from app.domain import site as site_rules
 from app.foundation import size as size_tools
 from app.foundation import temporal as time_tools
 from app.foundation import url as url_tools
+from app.foundation.template import compile_sandboxed_template
 from app.foundation.url import UrlUtils, mask_url_credentials
 from app.runtime.execution import run_in_threadpool
 from app.runtime.log import logger
@@ -222,7 +223,7 @@ class SiteSpider:
 
     def __build_field_templates(self) -> dict[str, Template]:
         """
-        预编译字段模板，避免按每条种子重复构造 Jinja Template。
+        在共享沙箱环境中预编译字段模板，避免按每条种子重复编译。
         """
         templates = {}
         for name in ("title", "description", "date"):
@@ -230,7 +231,7 @@ class SiteSpider:
             template_text = selector.get("text") if isinstance(selector, dict) else None
             if not template_text:
                 continue
-            templates[name] = Template(template_text)
+            templates[name] = compile_sandboxed_template(template_text)
         return templates
 
     @classmethod
@@ -509,7 +510,7 @@ class SiteSpider:
                 title_optional_selector = self.fields.get('title_optional', {})
                 title_optional = self._safe_query(torrent, title_optional_selector)
                 render_dict.update({'title_optional': title_optional})
-            template = self._field_templates.get("title") or Template(selector.get("text"))
+            template = self._field_templates.get("title") or compile_sandboxed_template(selector.get("text"))
             self.torrents_info['title'] = template.render(fields=render_dict)
         self.torrents_info['title'] = self.__filter_text(self.torrents_info.get('title'),
                                                          selector.get('filters'))
@@ -545,7 +546,7 @@ class SiteSpider:
                 description_normal_selector = self.fields.get("description_normal", {})
                 description_normal = self._safe_query(torrent, description_normal_selector)
                 render_dict.update({"description_normal": description_normal})
-            template = self._field_templates.get("description") or Template(selector.get("text"))
+            template = self._field_templates.get("description") or compile_sandboxed_template(selector.get("text"))
             self.torrents_info['description'] = template.render(fields=render_dict)
         self.torrents_info['description'] = self.__filter_text(self.torrents_info.get('description'),
                                                                selector.get('filters'))
@@ -741,7 +742,7 @@ class SiteSpider:
         if not any(render_dict.values()):
             return None
 
-        template = self._field_templates.get("date") or Template(template_text)
+        template = self._field_templates.get("date") or compile_sandboxed_template(template_text)
         pubdate_str = template.render(fields=render_dict)
         if pubdate_str == "now" or self.__is_relative_pubdate_text(pubdate_str):
             return None

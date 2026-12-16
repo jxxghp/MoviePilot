@@ -14,12 +14,23 @@ MoviePilot 的"插件实例反查"机制（``__get_class_instance`` 要求 handl
    注入到 ``TransferRenameBuildEventData``，便于插件做条件早退。
 """
 
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+from jinja2 import Template
+from jinja2.exceptions import SecurityError
+
+from app.application.messaging.message import TemplateHelper
+from app.domain.context import MediaInfo, MusicInfo
+from app.domain.meta.metamusic import MetaMusic
+from app.domain.metainfo import MetaInfo
 from app.modules.filemanager.transhandler import TransHandler
+from app.runtime.config import ConfigModel
 from app.runtime.events import Event
 from app.schemas.event import TransferRenameBuildEventData
-from app.schemas.types import ChainEventType
+from app.schemas.types import ChainEventType, MediaType
 
 # 只有插件补充 effect 或 codec 时才输出对应片段，用于验证事件修改在首次渲染生效。
 TEMPLATE = "{{title}}{% if effect %} {{effect}}{% endif %}{% if codec %} {{codec}}{% endif %}"
@@ -148,3 +159,107 @@ def test_event_data_carries_source_metadata() -> None:
 
     assert captured["source_path"] is None
     assert captured["source_item"] is None
+
+
+@pytest.mark.parametrize(
+    "unsafe_template",
+    [
+        "{{ ''.__class__ }}",
+        "{{ ''.__class__.__mro__[1].__subclasses__() }}",
+        "{{ lipsum.__globals__ }}",
+        "{{ __meta__.__class__.__mro__ }}",
+        "{{ __mediainfo__.__dict__ }}",
+    ],
+)
+def test_get_rename_path_rejects_unsafe_template_access(unsafe_template: str) -> None:
+    """
+    验证重命名模板访问内部对象属性时抛出 SecurityError 且不会执行后续事件。
+
+    :param unsafe_template: 包含不安全属性访问的重命名模板
+    """
+    post_events = []
+
+    def fake_send_event(event_type, data, **_kwargs):
+        """
+        记录事件触发顺序，确认沙箱拒绝后不会触发渲染后的路径调整事件。
+        """
+        post_events.append(event_type)
+        return _make_event(event_type, data)
+
+    rename_dict = {
+        "title": "Demo",
+        "__meta__": SimpleNamespace(title="Demo"),
+        "__mediainfo__": SimpleNamespace(title="Demo"),
+    }
+    with patch(
+        "app.modules.filemanager.transhandler.eventmanager.send_event",
+        side_effect=fake_send_event,
+    ):
+        with pytest.raises(SecurityError):
+            TransHandler.get_rename_path(
+                template_string=unsafe_template,
+                rename_dict=rename_dict,
+            )
+
+    assert post_events == [ChainEventType.TransferRenameBuild]
+
+
+def test_get_rename_path_preserves_default_formats_and_raw_object_access() -> None:
+    """
+    验证默认电影/剧集/音乐重命名格式以及过滤器、循环和原始对象公开属性读取均保持兼容。
+    """
+    defaults = ConfigModel()
+    movie_meta = MetaInfo("The.Matrix.1999.1080p.BluRay.x265.mkv")
+    movie_media = MediaInfo(title="黑客帝国", year="1999", type=MediaType.MOVIE)
+    movie_ctx = TemplateHelper().builder.build(
+        meta=movie_meta,
+        mediainfo=movie_media,
+        file_extension=".mkv",
+    )
+
+    tv_meta = MetaInfo("Severance.S01E02.2160p.WEB-DL.mkv")
+    tv_media = MediaInfo(title="人生切割术", year="2022", type=MediaType.TV)
+    tv_ctx = TemplateHelper().builder.build(
+        meta=tv_meta,
+        mediainfo=tv_media,
+        file_extension=".mkv",
+    )
+
+    music_meta = MetaMusic("01 - Song.flac")
+    music_meta.track_number = 1
+    music_meta.disc_number = 2
+    music_meta.total_discs = 2
+    music_media = MusicInfo(
+        title="Song",
+        album="Album",
+        artists=["Artist"],
+        album_artist="Album Artist",
+        year="2024",
+    )
+    music_ctx = TemplateHelper().builder.build(
+        meta=music_meta,
+        mediainfo=music_media,
+        file_extension=".flac",
+    )
+
+    custom_template = (
+        "{{ __mediainfo__.title|replace(' ', '.') }}"
+        "/{{ __meta__.resource_pix }}"
+        "{% for part in ['A', 'B'] %}_{{ part }}{% endfor %}{{ fileExt }}"
+    )
+
+    with patch(
+        "app.modules.filemanager.transhandler.eventmanager.send_event",
+        return_value=None,
+    ):
+        for template_str, ctx in (
+            (defaults.MOVIE_RENAME_FORMAT, movie_ctx),
+            (defaults.TV_RENAME_FORMAT, tv_ctx),
+            (defaults.MUSIC_RENAME_FORMAT, music_ctx),
+            (custom_template, movie_ctx),
+        ):
+            rendered = TransHandler.get_rename_path(
+                template_string=template_str,
+                rename_dict=ctx,
+            )
+            assert rendered == Path(Template(template_str).render(ctx))
