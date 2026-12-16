@@ -185,6 +185,7 @@ def prepare_notification_messages(
             "message": message.model_dump(mode="json"),
             "scope": message.notification_route_scope,
             "owner": message.notification_owner_identity,
+            "include_user": message.notification_includes_user,
         } for message in prepared))
     return prepared
 
@@ -197,7 +198,7 @@ def _restore_notification_message(original: Message, snapshot: dict[str, JsonDat
     message = original.model_copy(update={name: getattr(restored, name) for name in Message.model_fields})
     scope, owner = snapshot.get("scope"), snapshot.get("owner")
     if isinstance(scope, str):
-        message.set_notification_route_scope(scope)
+        message.set_notification_route_scope(scope, include_user=snapshot.get("include_user") is True)
     if isinstance(owner, str):
         message.set_notification_owner_identity(owner)
     return message
