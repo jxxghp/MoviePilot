@@ -410,26 +410,6 @@ class MessageProcessingMixin:
         )
         return dispatch_message
 
-    def _owner_notification_resolution(self, owner_identity: str) -> _OwnerNotificationResolution:
-        """
-        读取订阅主人的通知地址，并判断该账号是否为配置管理员。
-        """
-        username = self.user_repository.get_owner_username(owner_identity)
-        return _OwnerNotificationResolution(
-            targets=self.user_repository.get_owner_notification_settings(owner_identity),
-            is_configured_admin=bool(username) and username == self.runtime_config.superuser,
-        )
-
-    async def _async_owner_notification_resolution(self, owner_identity: str) -> _OwnerNotificationResolution:
-        """
-        异步读取订阅主人的通知地址，并判断该账号是否为配置管理员。
-        """
-        username = await self.user_repository.async_get_owner_username(owner_identity)
-        return _OwnerNotificationResolution(
-            targets=await self.user_repository.async_get_owner_notification_settings(owner_identity),
-            is_configured_admin=bool(username) and username == self.runtime_config.superuser,
-        )
-
     @staticmethod
     def _build_notice_message_data(message: Message) -> dict[str, Any]:
         """
@@ -453,6 +433,26 @@ class NotificationMixin:
     run_module_strict: Callable[..., Any]
     _normalize_notification_for_dispatch: Callable[[Message], Message]
     _build_notice_message_data: Callable[[Message], dict[str, Any]]
+
+    def _owner_notification_resolution(self, owner_identity: str) -> _OwnerNotificationResolution:
+        """
+        读取订阅主人的通知地址，并判断该账号是否为配置管理员。
+        """
+        username = self.user_repository.get_owner_username(owner_identity)
+        return _OwnerNotificationResolution(
+            targets=self.user_repository.get_owner_notification_settings(owner_identity),
+            is_configured_admin=bool(username) and username == self.runtime_config.superuser,
+        )
+
+    async def _async_owner_notification_resolution(self, owner_identity: str) -> _OwnerNotificationResolution:
+        """
+        异步读取订阅主人的通知地址，并判断该账号是否为配置管理员。
+        """
+        username = await self.user_repository.async_get_owner_username(owner_identity)
+        return _OwnerNotificationResolution(
+            targets=await self.user_repository.async_get_owner_notification_settings(owner_identity),
+            is_configured_admin=bool(username) and username == self.runtime_config.superuser,
+        )
 
     def post_message(
             self,
