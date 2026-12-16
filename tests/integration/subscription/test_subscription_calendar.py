@@ -16,6 +16,7 @@ from app.api.dependencies.auth import get_current_active_user_async
 from app.api.dependencies.subscription import get_subscription_query_service
 from app.api.endpoints import subscribe as endpoint
 from app.chain.subscribe.calendar import SubscribeCalendarChain
+from app.domain.context import MediaInfo
 from app.runtime.cache import AsyncCacheControls
 from app.schemas.calendar import CalendarDate, SubscribeCalendarPage
 from app.schemas.subscribe import Subscribe
@@ -58,17 +59,52 @@ async def test_calendar_schedule_projects_and_reuses_episode_dates() -> None:
 
 
 @pytest.mark.asyncio
+async def test_calendar_places_movie_in_earliest_digital_release_window() -> None:
+    """
+    电影只出现在最早数字发行日所在的窗口，日期保留到日。
+    """
+    controls = cast(AsyncCacheControls, SubscribeCalendarChain._schedule)
+    await controls.cache_clear()
+    media = MediaInfo(
+        release_date="2026-09-20",
+        runtime=120,
+        release_dates=[
+            {"type": 4, "date": "2026-11-10T00:00:00.000Z", "iso_code": "JP"},
+            {"type": 4, "date": "2026-09-31T00:00:00.000Z"},
+            {"type": 3, "date": "2026-09-20T00:00:00.000Z"},
+            {"type": 5, "date": "2026-09-25T00:00:00.000Z"},
+            {"type": 4, "date": "2026-10-01T00:00:00.000Z", "iso_code": "US"},
+        ],
+    )
+    movie = Subscribe(id=1, type="电影", media_source=MediaSource.TMDB, media_id="874")
+    recognize = AsyncMock(return_value=media)
+    calendar = SubscribeCalendarChain()
+    try:
+        with patch("app.chain.subscribe.calendar.MediaChain", return_value=Mock(async_recognize_media=recognize)):
+            released = await calendar.window([movie], date(2026, 10, 1), date(2026, 11, 1), 1, 10)
+            theatrical = await calendar.window([movie], date(2026, 9, 1), date(2026, 10, 1), 1, 10)
+        assert theatrical.total == 0
+        assert released.total == 1
+        assert released.items[0].date == "2026-10-01"
+        assert released.items[0].runtime == 120
+        assert released.items[0].episodes == []
+        recognize.assert_awaited_once()
+    finally:
+        await controls.cache_clear()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mtype", [MediaType.MOVIE, MediaType.TV])
 async def test_calendar_recognizes_movie_dates_and_converts_external_tv_identity(mtype) -> None:
     """
-    电影使用上映日期，非 TMDB 剧集先转换媒体身份后查询订阅季，均不透传完整媒体详情。
+    缺少数字发行记录的电影沿用上映日期，非 TMDB 剧集转换媒体身份后查询订阅季。
     """
     loader = SubscribeCalendarChain._schedule
     controls = cast(AsyncCacheControls, loader)
     await controls.cache_clear()
     media = Mock()
     media.async_recognize_media = AsyncMock(
-        return_value=SimpleNamespace(tmdb_id=874, release_date="2026-10-27", runtime=120)
+        return_value=MediaInfo(tmdb_id=874, release_date="2026-10-27", runtime=120)
     )
     tmdb = Mock()
     tmdb.async_tmdb_episodes = AsyncMock(

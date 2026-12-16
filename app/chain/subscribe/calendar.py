@@ -1,10 +1,10 @@
 """
-复用媒体缓存，将订阅投影为按播出日期查询的日历窗口。
+复用媒体缓存，将订阅投影为按发行或播出日期查询的日历窗口。
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable
-from datetime import date
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from datetime import date, datetime
 from typing import Optional
 
 from app.chain.media import MediaChain
@@ -23,11 +23,31 @@ from app.schemas.subscribe import Subscribe
 from app.schemas.types import MediaSource, MediaType
 
 CALENDAR_DETAIL_CONCURRENCY = 4
+_TMDB_DIGITAL_RELEASE_TYPE = 4
+
+
+def _earliest_digital_release_date(release_dates: Iterable[Mapping[str, object]]) -> Optional[str]:
+    """
+    选取各地区最早的数字发行日，保留发行时间戳中的日期且不做时区换算。
+
+    :param release_dates: 已识别的电影发行记录
+    :return: 数字发行日，缺少有效记录时为 None
+    """
+    digital_dates: list[date] = []
+    for release in release_dates:
+        release_date = release.get("date")
+        if release.get("type") != _TMDB_DIGITAL_RELEASE_TYPE or not isinstance(release_date, str):
+            continue
+        try:
+            digital_dates.append(datetime.fromisoformat(release_date).date())
+        except ValueError:
+            continue
+    return min(digital_dates).isoformat() if digital_dates else None
 
 
 class SubscribeCalendarChain:
     """
-    有界查询真实播出日期，先筛选日期窗口再分页并返回精简内容。
+    有界查询真实发行和播出日期，先筛选日期窗口再分页并返回精简内容。
     """
 
     @staticmethod
@@ -40,14 +60,14 @@ class SubscribeCalendarChain:
         episode_group: Optional[str],
     ) -> list[CalendarDate]:
         """
-        读取一个媒体身份的播出日期，复用现有预缓存并短期保存精简投影。
+        读取一个媒体身份的发行或播出日期，复用现有预缓存并短期保存精简投影。
 
         :param media_source: 主媒体来源
         :param media_id: 主来源媒体标识
         :param mtype: 影视媒体类型
         :param season: 订阅季号
         :param episode_group: 可选剧集组
-        :return: 按日期聚合的电影上映或电视剧分集摘要
+        :return: 电影发行日或按播出日期聚合的电视剧分集摘要
         """
         tmdb_id = int(media_id) if media_source == MediaSource.TMDB and media_id.isdecimal() else None
         if mtype == MediaType.MOVIE or not tmdb_id:
@@ -60,7 +80,8 @@ class SubscribeCalendarChain:
             if not media:
                 return []
             if mtype == MediaType.MOVIE:
-                return [CalendarDate(date=media.release_date, runtime=media.runtime)] if media.release_date else []
+                movie_date = _earliest_digital_release_date(media.release_dates) or media.release_date
+                return [CalendarDate(date=movie_date, runtime=media.runtime)] if movie_date else []
             tmdb_id = media.tmdb_id
         if not tmdb_id or season is None:
             return []
@@ -89,7 +110,7 @@ class SubscribeCalendarChain:
         is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> SubscribeCalendarPage:
         """
-        查询左闭右开的真实播出日期窗口，详情最多四路并发，返回日期排序后的当前页。
+        查询左闭右开的发行和播出日期窗口，详情最多四路并发，返回日期排序后的当前页。
 
         :param subscribes: 已按当前用户权限筛选的订阅
         :param start: 包含在窗口内的开始日期
