@@ -361,6 +361,11 @@ class ClassificationCategoryResolver:
     ) -> ClassificationCategoryResolution:
         """
         优先解析稳定 ID；失败时仅使用通过安全校验的路径快照。
+
+        :param category_id: 稳定分类 ID
+        :param path_snapshot: 历史或显式配置中的分类相对路径
+        :param media_type: 分类所属的媒体类型，None 表示未限定
+        :return: 当前分类、可用的兼容路径或失败原因
         """
         normalized_id = str(category_id or "").strip() or None
         snapshot, snapshot_error = _path_snapshot(path_snapshot)
@@ -385,62 +390,88 @@ class ClassificationCategoryResolver:
                 state="missing",
             )
 
-        policy = self._active_policy()
+        return self._resolve_category_id(
+            self._active_policy(),
+            category_id=normalized_id,
+            media_type=normalized_type,
+            snapshot=snapshot,
+            snapshot_error=snapshot_error,
+        )
+
+    def _resolve_category_id(
+        self,
+        policy: ClassificationPolicy | None,
+        *,
+        category_id: str,
+        media_type: ClassificationMediaType | None,
+        snapshot: tuple[str, ...] = (),
+        snapshot_error: str | None = None,
+    ) -> ClassificationCategoryResolution:
+        """
+        在已读取的策略快照中校验稳定引用，允许调用方携带历史路径。
+
+        :param policy: 本次解析使用的活动策略
+        :param category_id: 已规范化的稳定分类 ID
+        :param media_type: 分类必须匹配的规范媒体类型
+        :param snapshot: 已校验的兼容分类路径
+        :param snapshot_error: 兼容路径未通过校验时的原因
+        :return: 当前分类引用或带有明确失败原因的兼容结果
+        """
         if policy is None:
             return self._downgrade(
-                category_id=normalized_id,
+                category_id=category_id,
                 snapshot=snapshot,
                 snapshot_error=snapshot_error,
                 state="policy_unavailable",
                 message="分类策略不可用，已降级为兼容路径快照",
             )
         category = next(
-            (item for item in policy.categories if item.id == normalized_id),
+            (item for item in policy.categories if item.id == category_id),
             None,
         )
         if category is None:
             return self._downgrade(
-                category_id=normalized_id,
+                category_id=category_id,
                 snapshot=snapshot,
                 snapshot_error=snapshot_error,
                 state="category_missing",
                 policy_revision=policy.revision,
-                message=f"分类 {normalized_id} 已删除或不存在，已降级为兼容路径快照",
+                message=f"分类 {category_id} 已删除或不存在，已降级为兼容路径快照",
             )
         if not category.enabled:
             return self._downgrade(
-                category_id=normalized_id,
+                category_id=category_id,
                 snapshot=snapshot,
                 snapshot_error=snapshot_error,
                 state="category_disabled",
                 policy_revision=policy.revision,
-                message=f"分类 {normalized_id} 已禁用，已降级为兼容路径快照",
+                message=f"分类 {category_id} 已禁用，已降级为兼容路径快照",
             )
-        if normalized_type and category.media_type != normalized_type:
+        if media_type and category.media_type != media_type:
             return self._downgrade(
-                category_id=normalized_id,
+                category_id=category_id,
                 snapshot=snapshot,
                 snapshot_error=snapshot_error,
                 state="media_type_mismatch",
                 policy_revision=policy.revision,
                 message=(
-                    f"分类 {normalized_id} 属于 {category.media_type}，"
-                    f"与 {normalized_type} 不一致，已降级为兼容路径快照"
+                    f"分类 {category_id} 属于 {category.media_type}，"
+                    f"与 {media_type} 不一致，已降级为兼容路径快照"
                 ),
             )
         try:
             path = validate_classification_category_path(category.path)
         except ValueError as error:
             return self._downgrade(
-                category_id=normalized_id,
+                category_id=category_id,
                 snapshot=snapshot,
                 snapshot_error=snapshot_error,
                 state="invalid_path",
                 policy_revision=policy.revision,
-                message=f"分类 {normalized_id} 的当前路径无效：{error}",
+                message=f"分类 {category_id} 的当前路径无效：{error}",
             )
         return ClassificationCategoryResolution(
-            category_id=normalized_id,
+            category_id=category_id,
             path=path,
             state="resolved",
             policy_revision=policy.revision,
@@ -448,10 +479,17 @@ class ClassificationCategoryResolver:
 
     def resolve_media(self, media: object | None) -> ClassificationCategoryResolution:
         """
-        从媒体生效分类读取稳定 ID，缺失时兼容 library_category。
+        解析媒体生效分类和兼容路径，未分类音乐使用策略中的默认目录。
+
+        从种子标题或旧下载记录恢复的音乐可能缺少执行分类所需的在线身份。
+        目录选择仍可使用当前策略为音乐配置的默认分类。
+
+        :param media: 用于目录匹配的媒体信息
+        :return: 保留已有的分类引用，或返回当前音乐默认分类的解析结果
         """
         if media is None:
             return ClassificationCategoryResolution(None, (), "missing")
+        media_type = getattr(media, "type", None)
         classification = getattr(media, "classification", None)
         selection: ClassificationSelection | None = None
         if classification is not None:
@@ -460,14 +498,32 @@ class ClassificationCategoryResolver:
             return self.resolve(
                 category_id=selection.category_id,
                 path_snapshot=selection.category_path,
-                media_type=getattr(media, "type", None),
+                media_type=media_type,
             )
         path_snapshot = getattr(media, "library_category", None)
         if not path_snapshot:
             path_snapshot = getattr(media, "category", None)
-        return self.resolve(
+        resolution = self.resolve(
             path_snapshot=path_snapshot,
-            media_type=getattr(media, "type", None),
+            media_type=media_type,
+        )
+        if resolution.state == "missing" and classification_media_type(media_type) == "音乐":
+            return self._resolve_music_default()
+        return resolution
+
+    def _resolve_music_default(self) -> ClassificationCategoryResolution:
+        """
+        在同一策略快照中查找并校验音乐默认分类。
+
+        :return: 启用的默认分类引用，或缺失和校验失败原因
+        """
+        policy = self._active_policy()
+        if policy is None or not (category_id := policy.fallbacks.get("音乐")):
+            return ClassificationCategoryResolution(None, (), "missing")
+        return self._resolve_category_id(
+            policy,
+            category_id=category_id,
+            media_type="音乐",
         )
 
     def category_paths(
