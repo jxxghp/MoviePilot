@@ -272,6 +272,12 @@ Docker 镜像直接基于官方基础镜像构建，只安装应用运行所需�
 `v3` 分支自动发布仅在 `version.py` 的 `APP_VERSION` 或 `FRONTEND_VERSION` 值发生变化时运行；
 只修改该文件的说明文字不会重建正式镜像。维护者仍可通过手动触发正式发布工作流重建当前版本。
 
+### 5.1 工作流 Action 锁文件
+
+`.github/workflows/actions.lock` 记录每个 Action 解析到的 commit，由 GitHub CLI 扩展 [`gh actions-lock`](https://docs.github.com/en/actions/how-tos/secure-your-work/lock-workflow-dependencies) 生成，不要手工编辑。首次使用先安装：`gh extension install github/gh-actions-lock`。
+修改工作流的 `uses:` 行后，在仓库根目录运行 `gh actions-lock --no-narrow` 并与改动一同提交，`uses:` 写法仍与 `tests/contracts/architecture/test_release_supply_chain.py` 的批准引用保持一致。
+需要跟进 `v7` 等主版本标签的新提交时运行 `gh actions-lock --relock`。容器镜像不在锁文件范围内，继续按 digest 固定。
+
 ### 6. Contributor 提交准备
 
 公共提交准备按 [AGENTS.md](../AGENTS.md) 的 contributor default 执行；已确认的维护者可以
