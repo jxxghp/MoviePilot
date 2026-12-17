@@ -25,7 +25,7 @@ from app.api.dependencies.auth import (
     get_current_active_superuser,
     get_current_user,
 )
-from app.api.endpoints import mcp
+from app.api.endpoints import mcp, mcpkey
 from app.application.security import auth as security_auth
 from app.application.security import mcpaudit
 from app.application.security.mcpaudit import (
@@ -170,6 +170,7 @@ def audit_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     audit_store = McpAuditStore(log_path=tmp_path / "mcp_audit.jsonl")
     monkeypatch.setattr(mcp, "DEFAULT_MCP_SESSION_STORE", session_store)
     monkeypatch.setattr(mcp, "DEFAULT_MCP_AUDIT_STORE", audit_store)
+    monkeypatch.setattr(mcpaudit, "DEFAULT_MCP_AUDIT_STORE", audit_store)
     token = "global-test-token-1234567890"
     monkeypatch.setattr(
         access,
@@ -828,6 +829,7 @@ def test_mcp_audit_http_endpoint_filters_and_superuser_only_authorization(audit_
         )
 
     app = FastAPI()
+    app.include_router(mcpkey.audit_router, prefix="/api/v1/mcp")
     app.include_router(mcp.router, prefix="/api/v1/mcp")
     app.dependency_overrides[get_sync_session] = lambda: None
     app.dependency_overrides[get_host_runtime] = lambda: SimpleNamespace(

@@ -15,25 +15,21 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Annotated, Any, Dict, List, Literal, Optional, Union, cast
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
-from fastapi import Depends, HTTPException, Query, Request
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
 from app.agent.policy.api import resolve_api_operation
 from app.agent.policy.contracts import ActionEffect
 from app.agent.policy.registry import DEFAULT_TOOL_POLICY_REGISTRY, requests_system_setting_secrets
 from app.agent.policy.sanitizer import summarize_input
-from app.agent.tools.base import run_agent_blocking
 from app.agent.tools.manager import ToolDefinition, moviepilot_tool_manager
 from app.agent.tools.projection import filter_api_schema_for_user, project_tool_schema
-from app.api.dependencies.auth import get_current_active_superuser
 from app.api.dependencies.mcpkey import (
-    MCP_KEY_CACHE_HEADERS,
     McpAccessPrincipal,
     verify_mcp_access,
 )
-from app.api.principal import ApiPrincipal
 from app.api.response import (
     RAW_RESPONSE_OPENAPI_KEY,
     CompatibleCountParam,
@@ -43,8 +39,6 @@ from app.api.response import (
 from app.application.security.mcpaudit import (
     DEFAULT_MCP_AUDIT_STORE,
     DEFAULT_MCP_SESSION_STORE,
-    MCP_AUDIT_DEFAULT_QUERY_LIMIT,
-    MCP_AUDIT_MAX_QUERY_LIMIT,
     MCP_SESSION_ID_HEADER,
     McpAuditEntry,
     McpSessionRecord,
@@ -59,8 +53,6 @@ from app.domain.authorization import authorize_web_operation
 from app.runtime.log import logger
 from app.runtime.version import get_app_version
 from app.schemas.mcp import MCP_JSONRPC_REQUEST_SCHEMA as _SchemaMCP_JSONRPC_REQUEST_SCHEMA
-from app.schemas.mcp import McpAuditListData as _SchemaMcpAuditListData
-from app.schemas.mcp import McpAuditRecord as _SchemaMcpAuditRecord
 from app.schemas.mcp import McpJsonRpcError as _SchemaMcpJsonRpcError
 from app.schemas.mcp import McpJsonRpcResponse as _SchemaMcpJsonRpcResponse
 from app.schemas.mcp import McpJsonSchema as _SchemaMcpJsonSchema
@@ -147,32 +139,6 @@ class _ResolvedMcpCaller:
     client_ip: Optional[str]
     user_agent: Optional[str]
     read_only: bool
-
-
-def _require_local_web_superuser(
-    request: Request,
-    current_user: Any = Depends(get_current_active_superuser),
-) -> ApiPrincipal:
-    """
-    仅允许本地登录超级管理员检索 MCP 审计日志，拒绝全局 ``API_TOKEN``、个人 MCP 密钥与渠道令牌。
-
-    :param request: 当前 HTTP 请求对象，用于拒绝通过 ``API_TOKEN`` 凭据访问审计查询
-    :param current_user: 主认证依赖解析的当前激活超级管理员
-    :return: 通过校验的本地超级管理员主体
-    :raises HTTPException: 非本地网页登录管理员或使用 ``API_TOKEN`` 凭据时返回 403
-    """
-    if (
-        request.headers.get("x-api-key")
-        or request.query_params.get("apikey")
-        or request.query_params.get("token")
-    ):
-        raise HTTPException(
-            status_code=403,
-            detail="请使用 MoviePilot 系统管理员网页登录会话查看 MCP 审计日志，不支持 API_TOKEN 访问",
-        )
-    if getattr(current_user, "authorization_id", None) or getattr(current_user, "account_type", "local") != "local":
-        raise HTTPException(status_code=403, detail="请使用 MoviePilot 系统管理员网页账号查看 MCP 审计日志")
-    return cast(ApiPrincipal, current_user)
 
 
 def _is_restricted_user_principal(principal: Optional[McpAccessPrincipal]) -> bool:
@@ -571,6 +537,8 @@ async def _record_mcp_audit(
             f"invocation_id={invocation_id}, input={input_summary}"
         )
     try:
+        from app.agent.tools.base import run_agent_blocking
+
         await run_agent_blocking("default", DEFAULT_MCP_AUDIT_STORE.append, entry)
     except Exception as error:
         logger.warning(f"异步保存 MCP 审计记录失败: error={type(error).__name__}")
@@ -1061,93 +1029,6 @@ async def delete_mcp_session(
             principal_binding=principal.principal_binding,
         )
     return Response(status_code=204)
-
-
-@router.get(
-    "/audit",
-    summary="检索 MCP 调用审计日志",
-    response_model=_SchemaResponse[_SchemaMcpAuditListData],
-)
-def list_mcp_audit_logs(
-    response: Response,
-    _current_user: ApiPrincipal = Depends(_require_local_web_superuser),
-    only_writes: bool = Query(default=False, description="是否仅返回写操作或非只读调用记录"),
-    auth_mode: Optional[Literal["admin_integration", "user_key"]] = Query(
-        default=None,
-        description="按认证模式筛选：admin_integration 或 user_key",
-    ),
-    tool_name: Optional[str] = Query(default=None, max_length=128, description="按工具名称精确筛选"),
-    operation_id: Optional[str] = Query(
-        default=None,
-        max_length=128,
-        description="按 moviepilot_api 的 operation_id 精确筛选",
-    ),
-    client_id: Optional[str] = Query(
-        default=None,
-        max_length=64,
-        description="按 X-MCP-Client-Id 精确筛选",
-    ),
-    session_id: Optional[str] = Query(
-        default=None,
-        max_length=128,
-        description="按服务端稳定会话标识精确筛选",
-    ),
-    outcome: Optional[str] = Query(
-        default=None,
-        max_length=64,
-        description="按执行结果状态筛选，如 executed、denied_read_only、denied_permission、failed",
-    ),
-    since: Optional[str] = Query(
-        default=None,
-        max_length=64,
-        description="起始时间下界（ISO-8601，含边界）",
-    ),
-    limit: int = Query(
-        default=MCP_AUDIT_DEFAULT_QUERY_LIMIT,
-        ge=1,
-        le=MCP_AUDIT_MAX_QUERY_LIMIT,
-        description="最多返回的审计记录条数（1-200）",
-    ),
-) -> _SchemaResponse[_SchemaMcpAuditListData]:
-    """
-    按时间倒序检索 MCP 脱敏审计日志（仅本地登录系统管理员可访问）。
-
-    :param response: 附加禁止缓存响应头
-    :param _current_user: 通过校验的本地超级管理员
-    :param only_writes: True 时仅返回写操作或非只读工具记录
-    :param auth_mode: 可选认证模式筛选
-    :param tool_name: 可选工具名称筛选
-    :param operation_id: 可选业务操作标识筛选
-    :param client_id: 可选客户端标识筛选
-    :param session_id: 可选服务端会话标识筛选
-    :param outcome: 可选结果状态筛选
-    :param since: 可选 ISO-8601 起始时间下界
-    :param limit: 返回条数上限
-    :return: 按时间倒序排列的审计记录列表及是否存在更早记录
-    :raises HTTPException: ``since`` 时间格式无效时返回 422
-    """
-    response.headers.update(MCP_KEY_CACHE_HEADERS)
-    try:
-        entries, has_more = DEFAULT_MCP_AUDIT_STORE.query(
-            only_writes=only_writes,
-            auth_mode=auth_mode,
-            tool_name=tool_name,
-            operation_id=operation_id,
-            client_id=client_id,
-            session_id=session_id,
-            outcome=outcome,
-            since=since,
-            limit=limit,
-        )
-    except ValueError as error:
-        raise HTTPException(status_code=422, detail="since 必须是有效的 ISO-8601 时间戳") from error
-    return _SchemaResponse(
-        success=True,
-        data=_SchemaMcpAuditListData(
-            items=[_SchemaMcpAuditRecord(**entry.to_dict()) for entry in entries],
-            has_more=has_more,
-        ),
-    )
 
 
 # HTTP 工具管理端点
