@@ -45,11 +45,13 @@ from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.schemas.dashboard import Statistic as _SchemaStatistic
 from app.schemas.mediaserver import (
+    MediaServerBrowseIndexQuery as _SchemaMediaServerBrowseIndexQuery,
+)
+from app.schemas.mediaserver import (
     MediaServerBrowseItem as _SchemaMediaServerBrowseItem,
 )
 from app.schemas.mediaserver import (
     MediaServerBrowsePage as _SchemaMediaServerBrowsePage,
-    MediaServerBrowseIndexQuery as _SchemaMediaServerBrowseIndexQuery,
 )
 from app.schemas.mediaserver import MediaServerField, MediaServerItem, MediaServerQueryOptions
 from app.schemas.mediaserver import (

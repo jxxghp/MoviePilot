@@ -19,7 +19,10 @@ from app.runtime.features import music_enabled
 from app.runtime.log import logger
 from app.schemas.media import normalize_media_source, resolve_media_identity
 from app.schemas.mediaserver import (
-    MediaServerBrowseIndex, MediaServerBrowseIndexEntry, MediaServerField, MediaServerQueryOptions,
+    MediaServerBrowseIndex,
+    MediaServerBrowseIndexEntry,
+    MediaServerField,
+    MediaServerQueryOptions,
 )
 from app.schemas.mediaserver import MediaServerItem as _SchemaMediaServerItem
 from app.schemas.mediaserver import MediaServerItemUserState as _SchemaMediaServerItemUserState

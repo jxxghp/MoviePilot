@@ -78,9 +78,9 @@ from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.media import build_media_key, resolve_media_identity
 from app.schemas.mediaserver import MediaServerAccountBinding as _SchemaMediaServerAccountBinding
 from app.schemas.mediaserver import MediaServerAccountBindRequest as _SchemaMediaServerAccountBindRequest
-from app.schemas.mediaserver import MediaServerBrowseItem as _SchemaMediaServerBrowseItem
 from app.schemas.mediaserver import MediaServerBrowseIndex as _SchemaMediaServerBrowseIndex
 from app.schemas.mediaserver import MediaServerBrowseIndexQuery as _SchemaMediaServerBrowseIndexQuery
+from app.schemas.mediaserver import MediaServerBrowseItem as _SchemaMediaServerBrowseItem
 from app.schemas.mediaserver import MediaServerBrowsePage as _SchemaMediaServerBrowsePage
 from app.schemas.mediaserver import MediaServerExistingEpisodes as _SchemaMediaServerExistingEpisodes
 from app.schemas.mediaserver import MediaServerExistsData as _SchemaMediaServerExistsData

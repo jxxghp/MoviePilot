@@ -13,13 +13,17 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 from app.adapters.network.http import RequestUtils
-from app.application.mediaserver import MediaServerBrowseIndexUnavailable, MediaServerBrowseName, MediaServerIdentityHelper
+from app.application.mediaserver import (
+    MediaServerBrowseIndexUnavailable,
+    MediaServerBrowseName,
+    MediaServerIdentityHelper,
+)
 from app.application.playback import sanitize_client_header_value
 from app.modules._base.mediaserver import emby_bound_user_id, emby_latest_watch_state, iter_emby_items
 from app.runtime.log import logger
 from app.schemas.mediaserver import (
-    MediaServerBrowseItem,
     MediaServerBrowseIndexQuery,
+    MediaServerBrowseItem,
     MediaServerBrowsePage,
     MediaServerChapter,
     MediaServerFilterOptions,
