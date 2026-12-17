@@ -119,6 +119,10 @@ class TransferHistorySnapshot:
     :param date: 历史记录的时间文本
     :param files: 本次整理关联文件清单的冻结 JSON 快照
     :param episode_group: 当前媒体使用的剧集组标识
+    :param episode_format: 手动整理使用的集数定位模板
+    :param episode_detail: 手动整理指定的集数
+    :param episode_offset: 手动整理使用的集数偏移表达式
+    :param episode_part: 手动整理指定的分段标识
     """
 
     id: int
@@ -167,6 +171,10 @@ class TransferHistorySnapshot:
     date: Optional[str] = None
     files: Optional[JsonData] = None
     episode_group: Optional[str] = None
+    episode_format: Optional[str] = None
+    episode_detail: Optional[str] = None
+    episode_offset: Optional[str] = None
+    episode_part: Optional[str] = None
 
     def __post_init__(self) -> None:
         """
@@ -222,6 +230,10 @@ class TransferHistoryWrite:
     :param cleanup_error: 下载器清理失败的错误说明
     :param files: 本次整理关联文件清单的JSON 快照
     :param episode_group: 当前媒体使用的剧集组标识
+    :param episode_format: 手动整理使用的集数定位模板
+    :param episode_detail: 手动整理指定的集数
+    :param episode_offset: 手动整理使用的集数偏移表达式
+    :param episode_part: 手动整理指定的分段标识
     """
 
     src: str
@@ -263,6 +275,10 @@ class TransferHistoryWrite:
     cleanup_error: Optional[str] = None
     files: Optional[JsonData] = None
     episode_group: Optional[str] = None
+    episode_format: Optional[str] = None
+    episode_detail: Optional[str] = None
+    episode_offset: Optional[str] = None
+    episode_part: Optional[str] = None
 
     def to_payload(self) -> dict[str, object]:
         """

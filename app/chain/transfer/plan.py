@@ -97,6 +97,14 @@ class TransferPlanningOwner(_TransferOwnerBase):
         }
         if isinstance(task.meta, MetaMusic):
             options["music_cue_enable"] = music_cue_enabled()
+        episode_rules = {
+            "episode_format": task.episode_format,
+            "episode_detail": task.episode_detail,
+            "episode_offset": task.episode_offset,
+            "episode_part": task.episode_part,
+        }
+        if any(value is not None for value in episode_rules.values()):
+            options.update(episode_rules)
         if task.storage_snapshot is not None and task.storage_snapshot.has_remote_instances:
             options["_storage_identity"] = task.storage_snapshot.to_payload()
         return TransferPlanningInput(

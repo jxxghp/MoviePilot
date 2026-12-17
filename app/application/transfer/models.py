@@ -820,6 +820,10 @@ class TransferTask(OptionalMediaIdentityMixin, _ApplicationModel):
     media_source: Optional[MediaSource] = Field(default=None, description='显式指定的媒体来源；None 表示自动选择')
     media_id: Optional[str] = Field(default=None, description='指定来源中的原生媒体标识；None 表示自动识别')
     mtype: Optional[MediaType] = Field(default=None, description='限定的媒体类型；None 表示未限定')
+    episode_format: Optional[str] = Field(default=None, description='手动整理指定的集数定位模板；未指定时为 None')
+    episode_detail: Optional[str] = Field(default=None, description='手动整理指定的集数；未指定时为 None')
+    episode_offset: Optional[str] = Field(default=None, description='手动整理指定的集数偏移表达式；未指定时为 None')
+    episode_part: Optional[str] = Field(default=None, description='手动整理指定的分段标识；未指定时为 None')
     target_directory: Optional[TransferDirectoryConf] = Field(default=None, description='指定的目标资源目录配置；None 使用目录匹配规则')
     target_storage: Optional[str] = Field(default=None, description='指定的目标存储标识；None 使用选定目录的存储')
     target_path: Optional[Path] = Field(default=None, description='指定的目标路径；None 按规划规则生成')
@@ -1033,6 +1037,8 @@ class TransferTask(OptionalMediaIdentityMixin, _ApplicationModel):
         dicts["meta"] = _domain_to_dict(self.meta) if self.meta else None
         dicts["mediainfo"] = _domain_to_dict(self.mediainfo) if self.mediainfo else None
         dicts["target_directory"] = self.target_directory.model_dump() if self.target_directory else None
+        for key in ("episode_format", "episode_detail", "episode_offset", "episode_part"):
+            dicts.pop(key, None)
         return dicts
 
 

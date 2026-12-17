@@ -130,6 +130,14 @@ class TransferHistory(Base):
     files: Mapped[Optional[Any]] = mapped_column(JSON, default=list)
     # 剧集组
     episode_group: Mapped[Optional[str]] = mapped_column(String)
+    # 手动整理使用的集数定位模板
+    episode_format: Mapped[Optional[str]] = mapped_column(String)
+    # 手动整理指定的集数
+    episode_detail: Mapped[Optional[str]] = mapped_column(String)
+    # 手动整理使用的集数偏移表达式
+    episode_offset: Mapped[Optional[str]] = mapped_column(String)
+    # 手动整理指定的分段标识
+    episode_part: Mapped[Optional[str]] = mapped_column(String)
 
     __table_args__ = (
         media_identity_constraint("transferhistory"),
