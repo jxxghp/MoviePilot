@@ -254,6 +254,8 @@ SCHEMA_EXPORTS = {
     'ManualTransferSubmissionData': ('app.schemas.transfer', 'ManualTransferSubmissionData'),
     'ManualTransferSubmissionItem': ('app.schemas.transfer', 'ManualTransferSubmissionItem'),
     'ManualTransferTargetPath': ('app.schemas.transfer', 'ManualTransferTargetPath'),
+    'McpAuditListData': ('app.schemas.mcp', 'McpAuditListData'),
+    'McpAuditRecord': ('app.schemas.mcp', 'McpAuditRecord'),
     'McpJsonRpcCapabilities': ('app.schemas.mcp', 'McpJsonRpcCapabilities'),
     'McpJsonRpcClientInfo': ('app.schemas.mcp', 'McpJsonRpcClientInfo'),
     'McpJsonRpcEmptyResult': ('app.schemas.mcp', 'McpJsonRpcEmptyResult'),

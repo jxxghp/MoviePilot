@@ -56,6 +56,54 @@ class ToolCallData(BaseModel):
     result: str = Field(description="工具执行结果")
 
 
+class McpAuditRecord(BaseModel):
+    """
+    单条脱敏的 MCP 工具调用审计记录。
+    """
+
+    timestamp: str = Field(description="UTC ISO-8601 审计记录时间戳")
+    invocation_id: str = Field(description="工具调用唯一标识，可与写回执对账")
+    auth_mode: Literal["admin_integration", "user_key"] = Field(
+        description="认证模式：admin_integration 表示全局 API_TOKEN，user_key 表示个人 MCP 密钥"
+    )
+    token_label: Optional[str] = Field(default=None, description="全局 API_TOKEN_LABEL 命名标签")
+    key_id: Optional[str] = Field(default=None, description="个人 MCP 密钥 UUID")
+    key_name: Optional[str] = Field(default=None, description="个人 MCP 密钥名称")
+    user_id: Optional[int] = Field(default=None, description="个人密钥关联的本地用户主键")
+    username: Optional[str] = Field(default=None, description="个人密钥关联的本地用户名")
+    session_id: str = Field(description="服务端推导的稳定调用会话标识")
+    mcp_session_id: Optional[str] = Field(default=None, description="Streamable HTTP 会话标识")
+    client_id: Optional[str] = Field(default=None, description="客户端通过 X-MCP-Client-Id 声明的标识")
+    client_name: Optional[str] = Field(default=None, description="initialize 握手声明的客户端名称")
+    client_version: Optional[str] = Field(default=None, description="initialize 握手声明的客户端版本")
+    client_ip: Optional[str] = Field(default=None, description="直连客户端来源 IP")
+    user_agent: Optional[str] = Field(default=None, description="清洗后的客户端 User-Agent")
+    transport: Literal["jsonrpc", "rest"] = Field(description="调用入口传输形态：jsonrpc 或 rest")
+    tool_name: str = Field(description="被调用的 MCP 工具名称")
+    operation_id: Optional[str] = Field(default=None, description="moviepilot_api 对应的业务操作标识")
+    effect: str = Field(description="宿主策略解析的操作副作用类别")
+    is_write: bool = Field(description="是否属于写操作或非只读副作用调用")
+    read_only: bool = Field(description="本次调用主体是否受只读约束")
+    outcome: str = Field(description="调用结果状态")
+    duration_ms: int = Field(description="本次工具执行耗时（毫秒）")
+    input_summary: str = Field(description="经宿主脱敏器生成的有界参数摘要")
+
+
+class McpAuditListData(BaseModel):
+    """
+    MCP 审计日志倒序检索结果。
+    """
+
+    items: list[McpAuditRecord] = Field(
+        default_factory=list,
+        description="按时间倒序排列的脱敏 MCP 调用审计记录",
+    )
+    has_more: bool = Field(
+        default=False,
+        description="是否存在早于当前返回窗口的更多审计记录",
+    )
+
+
 class McpJsonRpcClientInfo(BaseModel):
     """
     MCP JSON-RPC 客户端信息。

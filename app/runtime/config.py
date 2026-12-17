@@ -281,6 +281,14 @@ class ConfigModel(BaseModel):
         Optional[str],
         SettingPolicy(converter=_normalize_api_token, sensitive=True),
     ] = Field(default=None, description='API密钥，需要更换')
+    API_TOKEN_LABEL: str = Field(
+        default="",
+        description='全局 API_TOKEN 的可选命名标签，用于 MCP 调用方归因与审计日志',
+    )
+    MCP_API_TOKEN_WRITE_ENABLE: bool = Field(
+        default=True,
+        description='是否允许全局 API_TOKEN 通过 MCP 入口执行写操作和敏感读取；关闭后全局令牌在 MCP 侧仅允许安全只读',
+    )
     AUTH_SITE: str = Field(default="", description='用户认证站点')
 
     # 数据库配置

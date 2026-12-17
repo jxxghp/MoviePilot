@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import re
 import threading
 import uuid
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 from app.agent.terminal.ownership import (
     TerminalScope,
@@ -20,10 +22,85 @@ from app.agent.terminal.ownership import (
 from app.runtime.log import logger
 
 if TYPE_CHECKING:
-    from app.agent.policy.contracts import ToolPolicyContext
+    from app.agent.policy.contracts import (
+        ActionEffect,
+        ExecutionOutcome,
+        PolicyObservation,
+        ToolPolicyContext,
+    )
     from app.agent.policy.orchestrator import AgentToolPolicyOrchestrator
     from app.agent.tools.catalog import ToolCatalogSnapshot
     from app.application.agent import AgentDataContext
+    from app.application.invocation import InvocationClaim, InvocationFinalStatus
+
+_INVOCATION_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_KNOWN_READ_ONLY_TOOLS = frozenset({"read_log", "query_doctor_report", "knowledge_search", "knowledge_read"})
+
+
+def _resolve_invocation_tool_name(tool_name: str, arguments: Mapping[str, Any]) -> str:
+    """
+    为持久化写调用回执生成满足 ``agentinvocation`` 约束的稳定工具名称。
+
+    对 ``moviepilot_api`` 自动附加 ``operation_id``（如 ``moviepilot_api:subscription.add``），
+    便于直接从 ``agentinvocation`` 区分具体业务写入操作。
+
+    :param tool_name: 工具目录中的原始工具名
+    :param arguments: 规范化后的调用参数
+    :return: 满足字符集与长度上限的工具名
+    """
+    candidate = tool_name
+    if tool_name == "moviepilot_api":
+        operation_id = str(arguments.get("operation_id") or "").strip()
+        if operation_id:
+            detailed = f"{tool_name}:{operation_id}"
+            if _INVOCATION_TOOL_NAME_RE.fullmatch(detailed):
+                return detailed
+    if _INVOCATION_TOOL_NAME_RE.fullmatch(candidate):
+        return candidate
+    cleaned = re.sub(r"[^A-Za-z0-9_.:-]+", "_", candidate).strip("_")[:128]
+    return cleaned or "unknown_tool"
+
+
+def _arguments_digest(arguments: Mapping[str, Any]) -> str:
+    """
+    计算规范化参数的稳定 SHA-256 指纹，不将原始参数明文写入持久回执表。
+
+    :param arguments: 规范化后的调用参数
+    :return: 64 位小写十六进制 SHA-256 摘要
+    """
+    encoded = json.dumps(dict(arguments), ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _is_write_effect(tool_name: str, effect: ActionEffect) -> bool:
+    """
+    判断当前工具与策略副作用是否属于需要落库回执的写操作或非只读调用。
+
+    :param tool_name: 工具名称
+    :param effect: 策略注册表解析出的操作副作用类别
+    :return: 非只读调用返回 True
+    """
+    if tool_name in _KNOWN_READ_ONLY_TOOLS:
+        return False
+    return effect.value not in {"safe_read", "sensitive_read"}
+
+
+def _to_invocation_final_status(outcome: Optional[ExecutionOutcome]) -> InvocationFinalStatus:
+    """
+    把策略执行结果枚举映射为 ``agentinvocation`` 允许的终态字面量。
+
+    :param outcome: 策略回执计算出的执行结果枚举
+    :return: ``succeeded``、``pending``、``unknown`` 或 ``failed``
+    """
+    if outcome is None:
+        return "failed"
+    if outcome.value == "succeeded":
+        return "succeeded"
+    if outcome.value == "pending":
+        return "pending"
+    if outcome.value == "unknown":
+        return "unknown"
+    return "failed"
 
 
 class ToolDefinition:
@@ -414,6 +491,86 @@ class MoviePilotToolsManager:
             return "抱歉，您没有执行此工具的权限。只有系统管理员才能执行工具操作。"
         return None
 
+    async def _claim_write_invocation(
+        self,
+        *,
+        observation: Optional[PolicyObservation],
+        policy_context: ToolPolicyContext,
+        tool_name: str,
+        normalized_arguments: Mapping[str, Any],
+    ) -> Optional[InvocationClaim]:
+        """
+        为通过直连工具管理器触发的写操作持久化认领一条 ``agentinvocation`` 回执。
+
+        落库故障按 fail-open 记录告警并返回 None，不阻断工具执行也不掩盖业务错误。
+
+        :param observation: 当前工具调用的策略观测对象
+        :param policy_context: 本次请求对应的策略上下文
+        :param tool_name: 工具名称
+        :param normalized_arguments: 规范化后的调用参数
+        :return: 认领成功返回 ``InvocationClaim``，非写操作、未装配仓库或失败时返回 None
+        """
+        invocations = getattr(self._data, "invocations", None)
+        if (
+            observation is None
+            or invocations is None
+            or not _is_write_effect(tool_name, observation.policy.effect)
+        ):
+            return None
+
+        from app.agent.tools.base import run_agent_blocking
+        from app.application.invocation import InvocationIdentity
+
+        identity = InvocationIdentity(
+            principal_id=str(policy_context.user_id or self.user_id or "api_user")[:255],
+            session_id=str(policy_context.session_id or self.session_id)[:255],
+            invocation_id=str(observation.invocation.invocation_id)[:255],
+        )
+        recorded_tool_name = _resolve_invocation_tool_name(tool_name, normalized_arguments)
+        digest = _arguments_digest(normalized_arguments)
+        try:
+            return cast(
+                "InvocationClaim",
+                await run_agent_blocking(
+                    "db",
+                    invocations.claim,
+                    identity,
+                    tool_name=recorded_tool_name,
+                    arguments_digest=digest,
+                ),
+            )
+        except Exception as error:
+            logger.warning(f"MCP 写调用认领回执失败: tool={recorded_tool_name}, error={type(error).__name__}")
+            return None
+
+    async def _finish_write_invocation(
+        self,
+        claim: Optional[InvocationClaim],
+        status: InvocationFinalStatus,
+    ) -> None:
+        """
+        收口此前认领的 ``agentinvocation`` 写操作持久回执。
+
+        :param claim: 此前取得的调用认领快照；为空时直接跳过
+        :param status: 终态（``succeeded``、``failed``、``pending`` 或 ``unknown``）
+        """
+        invocations = getattr(self._data, "invocations", None)
+        if claim is None or invocations is None:
+            return
+
+        from app.agent.tools.base import run_agent_blocking
+
+        try:
+            await run_agent_blocking(
+                "db",
+                invocations.finish,
+                claim.record.identity,
+                claim_token=claim.record.claim_token,
+                status=status,
+            )
+        except Exception as error:
+            logger.warning(f"MCP 写调用收口回执失败: tool={claim.record.tool_name}, error={type(error).__name__}")
+
     async def _run_tool_under_policy(
         self,
         *,
@@ -423,9 +580,11 @@ class MoviePilotToolsManager:
         policy_orchestrator: AgentToolPolicyOrchestrator,
         policy_context: ToolPolicyContext,
         bind_scope: bool,
+        invocation_id: Optional[str] = None,
+        record_invocation: bool = False,
     ) -> str:
         """
-        在宿主策略观测、超时保护与统一结果格式化约束下执行单个工具实例。
+        在宿主策略观测、超时保护、可选写回执持久化与统一结果格式化约束下执行单个工具实例。
         """
         from app.agent.policy.orchestrator import call_policy_hook
         from app.agent.tools.base import (
@@ -434,6 +593,7 @@ class MoviePilotToolsManager:
         )
 
         observation = None
+        write_claim: Optional[InvocationClaim] = None
         try:
             normalized_arguments = self._normalize_arguments(tool_instance, arguments)
             observation = call_policy_hook(
@@ -442,7 +602,15 @@ class MoviePilotToolsManager:
                 context=policy_context,
                 tool=tool_instance,
                 arguments=normalized_arguments,
+                invocation_id=invocation_id,
             )
+            if record_invocation:
+                write_claim = await self._claim_write_invocation(
+                    observation=observation,
+                    policy_context=policy_context,
+                    tool_name=tool_name,
+                    normalized_arguments=normalized_arguments,
+                )
             if bind_scope:
                 # 嵌套宿主调用保留任务身份；独立内部入口使用该管理器的专属作用域。
                 with bind_terminal_scope(current_terminal_scope() or self._terminal_scope):
@@ -455,11 +623,22 @@ class MoviePilotToolsManager:
                 max_chars=getattr(tool_instance, "result_max_chars", None),
             )
         except asyncio.CancelledError as e:
-            if observation is not None:
-                call_policy_hook("cancel", policy_orchestrator.fail, observation, e)
+            receipt = call_policy_hook("cancel", policy_orchestrator.fail, observation, e) if observation else None
+            if write_claim is not None:
+                cancel_status: InvocationFinalStatus = (
+                    "unknown" if receipt is not None and receipt.external_may_continue else "failed"
+                )
+                try:
+                    await self._finish_write_invocation(write_claim, cancel_status)
+                except BaseException:
+                    pass
             raise
         except ToolExecutionTimeoutError as e:
             receipt = call_policy_hook("fail", policy_orchestrator.fail, observation, e) if observation else None
+            timeout_status: InvocationFinalStatus = (
+                "unknown" if receipt is not None and receipt.external_may_continue else "failed"
+            )
+            await self._finish_write_invocation(write_claim, timeout_status)
             error_summary = self._summarize_error(e)
             logger.warning(error_summary)
             return format_tool_result_for_agent(
@@ -474,6 +653,7 @@ class MoviePilotToolsManager:
         except Exception as e:
             if observation is not None:
                 call_policy_hook("fail", policy_orchestrator.fail, observation, e)
+            await self._finish_write_invocation(write_claim, "failed")
             error_summary = self._summarize_error(e)
             logger.error(f"调用工具 {tool_name} 时发生错误: {error_summary}")
             return json.dumps(
@@ -484,16 +664,39 @@ class MoviePilotToolsManager:
                 },
                 ensure_ascii=False,
             )
-        if observation is not None:
-            call_policy_hook("finish", policy_orchestrator.finish, observation, result)
+        receipt = call_policy_hook("finish", policy_orchestrator.finish, observation, result) if observation else None
+        if write_claim is not None:
+            final_status = _to_invocation_final_status(receipt.outcome if receipt is not None else None)
+            await self._finish_write_invocation(write_claim, final_status)
         return str_result
 
-    async def call_tool(self, tool_name: str, arguments: Dict[str, Any]) -> str:
+    async def call_tool(
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        *,
+        session_id: Optional[str] = None,
+        user_id: Optional[str] = None,
+        source: Optional[str] = None,
+        invocation_id: Optional[str] = None,
+        caller_metadata: Optional[Mapping[str, Any]] = None,
+        record_invocation: bool = False,
+    ) -> str:
         """
         在权限、策略和终端所有权约束下异步执行指定工具。
 
+        当传入请求级 ``session_id`` / ``user_id`` / ``source`` / ``caller_metadata`` 时，
+        构造请求隔离的策略上下文（及请求级 ``MoviePilotApiTool`` 实例），绝不在并发请求间
+        就地改写共享单例状态。
+
         :param tool_name: 当前工具目录中的精确名称
         :param arguments: 待规范化和验证的调用参数
+        :param session_id: 可选请求级稳定会话标识（如 ``mcp-api:<client_id>``）
+        :param user_id: 可选请求级调用者标识（如 ``api_token:<label>``）
+        :param source: 可选请求级来源标识；默认沿用管理器基础来源（``api``）
+        :param invocation_id: 可选调用唯一标识，供策略回执与外部审计关联
+        :param caller_metadata: 可选脱敏调用方元数据，注入请求级 ``agent_context``
+        :param record_invocation: True 时把写操作持久记入 ``agentinvocation``
         :return: 格式化的执行结果；工具不存在或执行失败时包含可供修正调用的错误信息
         """
         tool_instance = self.get_strict_tool(tool_name)
@@ -513,15 +716,59 @@ class MoviePilotToolsManager:
                 "recovery": "当前身份无权执行该工具；改用允许的只读工具或请求具备权限的用户确认。",
             }, ensure_ascii=False)
 
-        policy_orchestrator, policy_context = self._ensure_policy_runtime()
-        policy_context.agent_context["is_admin"] = self.is_admin
+        policy_orchestrator, base_context = self._ensure_policy_runtime()
+        has_request_override = any(
+            value is not None for value in (session_id, user_id, source, caller_metadata)
+        )
+        active_tool = tool_instance
+        if has_request_override:
+            from app.agent.policy.contracts import ToolPolicyContext
+            from app.agent.tools.impl.api import MoviePilotApiTool
+
+            request_session_id = session_id or base_context.session_id
+            request_user_id = user_id or base_context.user_id
+            request_source = source or base_context.source
+            request_agent_context: Dict[str, Any] = {
+                "is_admin": self.is_admin,
+                **(dict(caller_metadata) if caller_metadata else {}),
+            }
+            policy_context = ToolPolicyContext(
+                session_id=request_session_id,
+                user_id=request_user_id,
+                origin=base_context.origin,
+                principal_type=base_context.principal_type,
+                auth_source=base_context.auth_source,
+                channel=base_context.channel,
+                source=request_source,
+                agent_context=request_agent_context,
+            )
+            if type(tool_instance) is MoviePilotApiTool:
+                scoped_tool = MoviePilotApiTool(
+                    session_id=request_session_id,
+                    user_id=request_user_id,
+                    executor=getattr(tool_instance, "_executor", None),
+                    data=getattr(tool_instance, "_data", None) or self._data,
+                )
+                scoped_tool.set_message_attr(
+                    channel=getattr(tool_instance, "_channel", None),
+                    source=request_source,
+                    username=getattr(tool_instance, "_username", None),
+                )
+                scoped_tool.set_agent_context(dict(request_agent_context))
+                active_tool = scoped_tool
+        else:
+            base_context.agent_context["is_admin"] = self.is_admin
+            policy_context = base_context
+
         return await self._run_tool_under_policy(
-            tool_instance=tool_instance,
+            tool_instance=active_tool,
             tool_name=tool_name,
             arguments=arguments,
             policy_orchestrator=policy_orchestrator,
             policy_context=policy_context,
             bind_scope=True,
+            invocation_id=invocation_id,
+            record_invocation=record_invocation,
         )
 
     async def call_user_api_tool(
@@ -536,6 +783,9 @@ class MoviePilotToolsManager:
         arguments: Dict[str, Any],
         read_only: bool = False,
         scopes: tuple[str, ...] | None = None,
+        invocation_id: Optional[str] = None,
+        caller_metadata: Optional[Mapping[str, Any]] = None,
+        record_invocation: bool = False,
     ) -> str:
         """
         使用个人 MCP API 密钥对应的真实用户身份与实时权限执行 ``moviepilot_api``。
@@ -549,6 +799,9 @@ class MoviePilotToolsManager:
         :param arguments: 待规范化和执行的 ``moviepilot_api`` 参数
         :param read_only: 该密钥是否限制为只读模式
         :param scopes: 该密钥声明的可选权限分类子集
+        :param invocation_id: 可选调用唯一标识，供策略回执与审计关联
+        :param caller_metadata: 可选脱敏调用方元数据
+        :param record_invocation: True 时把写操作持久记入 ``agentinvocation``
         :return: 格式化后的工具执行结果文本
         """
         from app.agent.policy.contracts import (
@@ -569,6 +822,7 @@ class MoviePilotToolsManager:
             "execution_user_identity": owner,
             "mcp_key_read_only": read_only,
             "mcp_key_scopes": scopes,
+            **(dict(caller_metadata) if caller_metadata else {}),
         }
         tool_instance = MoviePilotApiTool(
             session_id=session_id,
@@ -595,6 +849,8 @@ class MoviePilotToolsManager:
             policy_orchestrator=policy_orchestrator,
             policy_context=policy_context,
             bind_scope=False,
+            invocation_id=invocation_id,
+            record_invocation=record_invocation,
         )
 
     async def close(self) -> bool:
