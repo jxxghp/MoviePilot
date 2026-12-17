@@ -16,6 +16,16 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.adapters.web.security.access import api_key_header, api_key_query, verify_apikey
 from app.api.context import get_host_runtime
+from app.application.security.mcpaudit import (
+    MCP_CLIENT_ID_HEADER,
+    MCP_SESSION_ID_HEADER,
+    get_api_token_label,
+    is_mcp_api_token_write_enabled,
+    sanitize_client_ip,
+    sanitize_mcp_client_id,
+    sanitize_mcp_session_id,
+    sanitize_user_agent,
+)
 from app.application.security.mcpkey import (
     DEFAULT_MCP_KEY_RATE_LIMITER,
     McpKeyAccessError,
@@ -111,6 +121,23 @@ def validate_mcp_origin(request: Request) -> None:
         raise HTTPException(403, "MCP 请求来源不受信任", headers=MCP_KEY_CACHE_HEADERS)
 
 
+def _extract_caller_context(
+    request: Request,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """
+    从当前 HTTP 请求提取并清洗 MCP 调用方元数据，仅使用直连对端 IP，不信任可伪造的代理转发头。
+
+    :param request: 当前进入 MCP 端点的 HTTP 请求
+    :return: ``(client_ip, user_agent, client_id, mcp_session_id)`` 四元组
+    """
+    client_host = request.client.host if request.client else None
+    client_ip = sanitize_client_ip(client_host)
+    user_agent = sanitize_user_agent(request.headers.get("user-agent"))
+    client_id = sanitize_mcp_client_id(request.headers.get(MCP_CLIENT_ID_HEADER))
+    mcp_session_id = sanitize_mcp_session_id(request.headers.get(MCP_SESSION_ID_HEADER))
+    return client_ip, user_agent, client_id, mcp_session_id
+
+
 @dataclass(frozen=True, slots=True)
 class McpAccessPrincipal:
     """
@@ -119,8 +146,14 @@ class McpAccessPrincipal:
     :param mode: 认证模式，``admin_integration`` 表示全局 API_TOKEN，``user_key`` 表示个人 MCP 密钥
     :param user: 个人密钥对应的实时激活用户快照；全局管理员集成模式下为 None
     :param key_id: 本次认证使用的个人密钥 UUID；全局管理员集成模式下为 None
-    :param read_only: 个人密钥是否限制为只读模式
+    :param read_only: 主体是否被显式标记为只读模式
     :param scopes: 个人密钥声明的可选权限分类子集；为空表示按账号实时权限生效
+    :param key_name: 个人密钥显示名称；全局管理员集成模式下为 None
+    :param token_label: 全局 ``API_TOKEN_LABEL`` 标签；个人密钥模式下为 None
+    :param client_ip: 直连客户端来源 IP；单元测试未构造请求连接时可为 None
+    :param user_agent: 清洗后的客户端 ``User-Agent``
+    :param client_id: 客户端通过 ``X-MCP-Client-Id`` 声明的稳定标识
+    :param mcp_session_id: 客户端通过 ``Mcp-Session-Id`` 携带的会话标识
     """
 
     mode: Literal["admin_integration", "user_key"]
@@ -128,6 +161,34 @@ class McpAccessPrincipal:
     key_id: str | None = None
     read_only: bool = False
     scopes: tuple[McpKeyScope, ...] | None = None
+    key_name: str | None = None
+    token_label: str | None = None
+    client_ip: str | None = None
+    user_agent: str | None = None
+    client_id: str | None = None
+    mcp_session_id: str | None = None
+
+    @property
+    def effective_read_only(self) -> bool:
+        """
+        返回结合密钥声明与全局 ``MCP_API_TOKEN_WRITE_ENABLE`` 开关后的实时只读状态。
+
+        :return: 个人只读密钥，或关闭写权限开关后的全局 ``API_TOKEN`` 主体返回 True
+        """
+        if self.mode == "user_key":
+            return self.read_only
+        return self.read_only or not is_mcp_api_token_write_enabled()
+
+    @property
+    def principal_binding(self) -> str:
+        """
+        返回用于隔离 Streamable HTTP ``Mcp-Session-Id`` 的主体绑定键。
+
+        :return: 全局集成返回 ``admin_integration``，个人密钥返回 ``user_key:<key_id>``
+        """
+        if self.mode == "user_key":
+            return f"user_key:{self.key_id or ''}"
+        return "admin_integration"
 
     @property
     def is_admin(self) -> bool:
@@ -212,12 +273,37 @@ def _authenticate_personal_key(request: Request, token: str) -> McpAccessPrincip
             "个人 MCP API 密钥请求过于频繁，请稍后重试",
             headers={**MCP_KEY_CACHE_HEADERS, "Retry-After": str(retry_after)},
         )
+    client_ip, user_agent, client_id, mcp_session_id = _extract_caller_context(request)
     return McpAccessPrincipal(
         mode="user_key",
         user=grant.user,
         key_id=grant.record.key_id,
         read_only=grant.record.read_only,
         scopes=grant.record.scopes,
+        key_name=grant.record.name,
+        client_ip=client_ip,
+        user_agent=user_agent,
+        client_id=client_id,
+        mcp_session_id=mcp_session_id,
+    )
+
+
+def _build_admin_principal(request: Request) -> McpAccessPrincipal:
+    """
+    为通过全局 ``API_TOKEN`` 认证的请求构建携带调用方归因与实时写开关状态的主体。
+
+    :param request: 当前 HTTP 请求对象
+    :return: 全局管理员集成调用主体
+    """
+    client_ip, user_agent, client_id, mcp_session_id = _extract_caller_context(request)
+    return McpAccessPrincipal(
+        mode="admin_integration",
+        read_only=not is_mcp_api_token_write_enabled(),
+        token_label=get_api_token_label(),
+        client_ip=client_ip,
+        user_agent=user_agent,
+        client_id=client_id,
+        mcp_session_id=mcp_session_id,
     )
 
 
@@ -250,7 +336,7 @@ def verify_mcp_access(
         if is_personal_mcp_key(header_key):
             return _authenticate_personal_key(request, header_key)
         verify_apikey(apikey=header_key)
-        return McpAccessPrincipal(mode="admin_integration")
+        return _build_admin_principal(request)
 
     bearer_token = bearer_credential.credentials if bearer_credential else None
     if bearer_token:
@@ -270,7 +356,7 @@ def verify_mcp_access(
                 headers={**MCP_KEY_CACHE_HEADERS, "WWW-Authenticate": "Bearer"},
             )
         verify_apikey(apikey=query_key)
-        return McpAccessPrincipal(mode="admin_integration")
+        return _build_admin_principal(request)
 
     verify_apikey(apikey=None)
-    return McpAccessPrincipal(mode="admin_integration")
+    return _build_admin_principal(request)

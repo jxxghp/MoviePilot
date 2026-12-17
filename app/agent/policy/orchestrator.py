@@ -163,6 +163,7 @@ class AgentToolPolicyOrchestrator:
         )
         logger.debug(
             f"Agent工具策略: tool={tool_name}, origin={context.origin.value}, "
+            f"session_id={context.session_id}, user_id={context.user_id}, "
             f"decision={decision.reason_code}, input={input_summary}"
         )
         return observation
@@ -194,7 +195,8 @@ class AgentToolPolicyOrchestrator:
         )
         logger.info(
             f"Agent工具执行结果: tool={receipt.tool_name}, "
-            f"origin={receipt.origin.value}, shadow={receipt.decision.shadow}, "
+            f"origin={receipt.origin.value}, session_id={observation.invocation.session_id}, "
+            f"principal={observation.invocation.principal.principal_id}, shadow={receipt.decision.shadow}, "
             f"duration_ms={receipt.duration_ms}, outcome={outcome.value}, result={result_summary}"
         )
         return receipt
@@ -246,7 +248,8 @@ class AgentToolPolicyOrchestrator:
         )
         logger.error(
             f"Agent工具执行失败: tool={receipt.tool_name}, "
-            f"origin={receipt.origin.value}, shadow={receipt.decision.shadow}, "
+            f"origin={receipt.origin.value}, session_id={observation.invocation.session_id}, "
+            f"principal={observation.invocation.principal.principal_id}, shadow={receipt.decision.shadow}, "
             f"duration_ms={receipt.duration_ms}, error={error_summary}, "
             f"external_may_continue={receipt.external_may_continue}, "
             f"needs_reconcile={receipt.needs_reconcile}"

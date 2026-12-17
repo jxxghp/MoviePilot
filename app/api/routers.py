@@ -113,6 +113,7 @@ API_V1_ROUTER_SPECS: tuple[RouterSpec, ...] = (
     RouterSpec(workflow.router, "/workflow", ("workflow",)),
     RouterSpec(torrent.router, "/torrent", ("torrent",)),
     RouterSpec(mcpkey.router, "/mcp/keys", ("mcp",)),
+    RouterSpec(mcpkey.audit_router, "/mcp", ("mcp",)),
     RouterSpec(mcp.router, "/mcp", ("mcp",)),
     RouterSpec(openai.router, "/openai/v1", ("openai",)),
     RouterSpec(anthropic.router, "/anthropic/v1", ("anthropic",)),
