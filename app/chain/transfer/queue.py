@@ -1274,10 +1274,10 @@ class TransferQueueOwner(_TransferOwnerBase):
             "downloader": options.get("downloader"),
             "download_hash": options.get("download_hash"),
             "epformat": EpisodeFormat(
-                format=options.get("episode_format"),
-                detail=options.get("episode_detail"),
-                part=options.get("episode_part"),
-                offset=options.get("episode_offset"),
+                format=cast(Optional[str], options.get("episode_format")),
+                detail=cast(Optional[str], options.get("episode_detail")),
+                part=cast(Optional[str], options.get("episode_part")),
+                offset=cast(Optional[str], options.get("episode_offset")),
             ) if any(
                 options.get(key)
                 for key in ("episode_format", "episode_detail", "episode_offset", "episode_part")

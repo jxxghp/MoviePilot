@@ -1037,6 +1037,8 @@ class TransferTask(OptionalMediaIdentityMixin, _ApplicationModel):
         dicts["meta"] = _domain_to_dict(self.meta) if self.meta else None
         dicts["mediainfo"] = _domain_to_dict(self.mediainfo) if self.mediainfo else None
         dicts["target_directory"] = self.target_directory.model_dump() if self.target_directory else None
+        for key in ("episode_format", "episode_detail", "episode_offset", "episode_part"):
+            dicts.pop(key, None)
         return dicts
 
 
