@@ -484,6 +484,8 @@ class MediaInteractionChain(ChainBase):
             allowed_scopes: Optional[Mapping[str, Any]] = None,
             owner_username: Optional[str] = None,
             original_chat_id: Optional[str] = None,
+            *,
+            allow_implicit_search: bool = True,
     ) -> bool:
         """
         处理文本式交互。
@@ -497,6 +499,8 @@ class MediaInteractionChain(ChainBase):
         :param text: 用户输入的文本内容
         :param allowed_scopes: 受控普通成员的实时权限映射，None 表示不限制
         :param owner_username: 统一渠道授权确定的业务归属用户名，None 时保留既有解析规则
+        :param original_chat_id: 用来定位当前媒体交互的会话地址
+        :param allow_implicit_search: 是否将未指定操作的文本当作媒体标题搜索
         :return: 已消费该文本时返回 True
         """
         request = media_interaction_manager.get_by_user(userid, channel, source, original_chat_id)
@@ -634,7 +638,7 @@ class MediaInteractionChain(ChainBase):
             return True
 
         action, content = self._resolve_action(normalized)
-        if not action:
+        if not action or (action == "Search" and not allow_implicit_search):
             return False
 
         self._start_media_interaction(

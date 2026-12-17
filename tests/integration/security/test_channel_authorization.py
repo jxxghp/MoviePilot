@@ -476,6 +476,81 @@ def test_channel_member_text_cannot_reenter_legacy_admin_sessions(channel_author
         assert "管理员" in post.call_args.args[0].title
 
 
+@pytest.mark.parametrize(
+    ("status", "ai_enabled", "ai_global", "text", "callback_data", "routes_to_agent", "media_action"),
+    [
+        (None, True, True, "2025年有什么好看的电影", None, True, None),
+        ("pending", True, True, "2025年有什么好看的电影", None, True, None),
+        (None, True, False, "/ai 2025年有什么好看的电影", None, True, None),
+        (None, True, False, "流浪地球", None, False, "Search"),
+        (None, False, True, "流浪地球", None, False, "Search"),
+        (None, True, True, "搜索 流浪地球", None, False, "ReSearch"),
+        (None, True, True, "订阅 流浪地球", None, False, "Subscribe"),
+        (None, True, True, "/noai 流浪地球", None, False, "Search"),
+        ("rejected", True, True, "2025年有什么好看的电影", None, False, None),
+        ("disabled", True, True, "2025年有什么好看的电影", None, False, None),
+        (None, True, True, "/restart", None, False, None),
+        (None, True, True, "", "system:restart", False, None),
+    ],
+)
+def test_open_admission_routes_public_agent_messages(
+    channel_authorization, monkeypatch, status, ai_enabled, ai_global, text, callback_data, routes_to_agent, media_action,
+):
+    """
+    无需审批的成员按智能助手开关进入公共对话，显式媒体操作按传统交互处理。
+    """
+    from dataclasses import replace
+
+    from app.chain.interaction import MediaInteractionChain
+
+    service, configs, _ = channel_authorization
+    configs[0].interaction_policy = InteractionPolicy(
+        connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=1, admission="open",
+    )
+    if status:
+        member = service.request("Telegram", "机器人A", "42", "成员")
+        if status != "pending":
+            service.update(member.id, status=status, role="member", scopes=(), reviewer_id=1)
+
+    chain = MessageChain()
+    monkeypatch.setattr(
+        chain, "runtime_config", replace(chain.runtime_config, ai_agent_enable=ai_enabled, ai_agent_global=ai_global),
+    )
+    agent = Mock(return_value=True)
+    post = Mock()
+    monkeypatch.setattr(chain, "_handle_ai_message", agent)
+    monkeypatch.setattr(chain, "post_message", post)
+    start_media = Mock()
+    monkeypatch.setattr(MediaInteractionChain, "_start_media_interaction", start_media)
+    command = Mock()
+    monkeypatch.setattr(chain.eventmanager, "send_event", command)
+
+    chain.handle_message(
+        NotificationChannel.Telegram, "机器人A", "42", "成员", text,
+        is_channel_admin=True, callback_data=callback_data, original_chat_id="-100",
+    )
+
+    command.assert_not_called()
+    if routes_to_agent:
+        agent.assert_called_once()
+        assert agent.call_args.kwargs["text"] == text
+        assert agent.call_args.kwargs["is_channel_admin"] is False
+        assert agent.call_args.kwargs["original_chat_id"] == "-100"
+        post.assert_not_called()
+        assert service.rule_task_principal("Telegram", "机器人A", "42") is None
+    else:
+        agent.assert_not_called()
+    if media_action:
+        start_media.assert_called_once()
+        assert start_media.call_args.kwargs["action"] == media_action
+        assert start_media.call_args.kwargs["content"] == "流浪地球"
+        post.assert_not_called()
+    else:
+        start_media.assert_not_called()
+    if not routes_to_agent and not media_action:
+        post.assert_called_once()
+
+
 @pytest.mark.parametrize("text", ["#123456", "?930441", "+930441", "$930441", " \n#930441"])
 @pytest.mark.parametrize(("ai_enabled", "ai_global"), [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("member_status", ["missing", "pending", "member", "admin", "unmanaged"])
@@ -1713,7 +1788,10 @@ def test_channel_connection_probe_reports_first_unready_instance(monkeypatch):
     ("tool_name", "operation", "allowed"),
     [
         ("moviepilot_api", "media.search", True),
+        ("moviepilot_api", "recommendation.list", True),
         ("moviepilot_api", "site.list", False),
+        ("moviepilot_api", "subscription.add", False),
+        ("agent_task", None, False),
         ("send_message", None, True),
         ("send_voice_message", None, True),
         ("memory_read", None, False),
