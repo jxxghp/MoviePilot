@@ -33,7 +33,7 @@ ALLOWED_ACTION_REFS = {
     "docker/login-action@v4",
     "actions/upload-artifact@v7",
     "actions/download-artifact@v8",
-    "docker://ghcr.io/infinitypacer/pr-review-runner:latest",
+    "docker://ghcr.io/infinitypacer/pr-review-runner@sha256:6ad1ce3fffd22239a9fa1526a970e9e8bee445edc6406018760ae386cc9e36f4",
 }
 
 

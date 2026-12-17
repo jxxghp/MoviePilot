@@ -28,7 +28,8 @@ jobs:
 
     steps:
       - name: Run PR Review
-        uses: docker://ghcr.io/infinitypacer/pr-review-runner:latest
+        # latest 于 2026-08-12 构建的镜像；更新时替换为新的 digest。
+        uses: docker://ghcr.io/infinitypacer/pr-review-runner@sha256:6ad1ce3fffd22239a9fa1526a970e9e8bee445edc6406018760ae386cc9e36f4
         env:
           GITHUB_TOKEN: ${{ github.token }}
           OPENAI_KEY: ${{ secrets.OPENAI_KEY }}
