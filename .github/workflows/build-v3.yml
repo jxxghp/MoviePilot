@@ -8,8 +8,7 @@ on:
       - 'version.py'
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   release-gate:
@@ -21,6 +20,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Detect version change
         id: detect
@@ -57,6 +57,10 @@ jobs:
     if: needs.release-gate.outputs.publish == 'true'
     runs-on: ubuntu-latest
     name: Build Docker Image
+    # 只有发布任务需要写权限：推送发布标签、创建 Release 和推送 ghcr.io 镜像。
+    permissions:
+      contents: write
+      packages: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
