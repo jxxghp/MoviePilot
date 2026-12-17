@@ -92,7 +92,11 @@ def test_delivery_receipt_is_immutable_and_roundtrips_extended_result():
             DeliveryResult.model_validate({**receipt.model_dump(), **patch})
 
 
-@pytest.mark.parametrize("mode,scopes", [("manual", frozenset()), ("open", frozenset({"search", "subscribe", "download"})), ("rules", frozenset())])
+@pytest.mark.parametrize("mode,scopes", [
+    ("manual", frozenset()),
+    ("open", frozenset({"search", "subscribe", "download", "agent_chat"})),
+    ("rules", frozenset()),
+])
 def test_policy_modes_do_not_implicitly_grant_scheduled_tasks(mode, scopes):
     """
     无可信事实时规则不产生权限，开放策略仍不隐含定时任务或管理员能力。

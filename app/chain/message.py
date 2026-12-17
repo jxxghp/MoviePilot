@@ -1015,23 +1015,26 @@ class MessageChain(ChainBase):
         original_chat_id: Optional[str], *, pending: bool, admission: str,
     ) -> bool:
         """
-        为尚未批准的成员执行规则或开放准入，拒绝与停用状态仍不获得临时权限。
+        为尚未批准的成员执行规则或开放准入。
+
+        开放准入允许公共 Agent 对话。已具备定时任务权限的规则继续提供 Agent 入口。
         """
         config = service.notification(channel.value, source)
         if pending:
+            can_use_agent = self._can_offer_public_agent_reply(text, callback_data) and bool(
+                service.context_scopes(config, str(userid)) & {"agent_chat", "schedule"}
+            )
             if self._handle_contextual_media(
                 service, channel, source, userid, username, text, value, bool(callback_data), original_chat_id,
+                allow_implicit_search=not can_use_agent,
             ):
                 return True
-            if (
-                self._can_offer_public_agent_reply(text, callback_data)
-                and "schedule" in service.context_scopes(config, str(userid))
-            ):
+            if can_use_agent:
                 return False
         self.post_message(Message(
             channel=channel, source=source, userid=userid, original_chat_id=original_chat_id,
             title=("此操作需要符合当前连接的审批规则。" if admission == "rules"
-                   else "此连接开放搜索、订阅和下载，其他操作需要相应授权。"),
+                   else "此连接开放公共 AI 对话、搜索、订阅和下载，其他操作需要相应授权。"),
             save_history=False,
         ))
         return True
@@ -1051,10 +1054,12 @@ class MessageChain(ChainBase):
     def _handle_contextual_media(
         self, service: ChannelAuthorizationService, channel: NotificationChannel, source: str,
         userid: Union[str, int], username: str, text: str, value: str, is_callback: bool,
-        chat_id: Optional[str],
+        chat_id: Optional[str], *, allow_implicit_search: bool = True,
     ) -> bool:
         """
-        有平台来源证明的普通成员可在当前会话执行有限业务操作。
+        按当前连接的准入范围处理传统媒体交互。
+
+        :param allow_implicit_search: 是否将普通文本交给媒体标题搜索，Agent 接管时关闭
         """
         config = service.notification(channel.value, source)
         if not service.context_scopes(config, str(userid)):
@@ -1067,7 +1072,10 @@ class MessageChain(ChainBase):
         _, plain = self._strip_no_ai_prefix(text)
         if plain.startswith("/"):
             return False
-        return media.handle_text_interaction(channel, source, userid, username, plain, original_chat_id=chat_id)
+        return media.handle_text_interaction(
+            channel, source, userid, username, plain, original_chat_id=chat_id,
+            allow_implicit_search=allow_implicit_search,
+        )
 
     def _handle_secret_confirmation_control(
             self,

@@ -6,7 +6,8 @@ from dataclasses import dataclass
 
 from app.schemas.channel import InteractionMatch, InteractionPolicy
 
-_OPEN_SCOPES = frozenset({"search", "subscribe", "download"})
+# 开放准入包含公共 Agent 对话，定时任务由单独的授权路径处理。
+_OPEN_SCOPES = frozenset({"search", "subscribe", "download", "agent_chat"})
 
 
 @dataclass(frozen=True, slots=True)
