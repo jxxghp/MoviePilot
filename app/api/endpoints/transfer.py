@@ -16,10 +16,7 @@ from app.api.dependencies.auth import (
     require_web_operation_async,
 )
 from app.api.dependencies.history import get_transfer_execution_repository, get_transfer_history_lookup_service
-from app.api.endpoints.transferhistory import (
-    restore_manual_transfer_history_batch,
-    restore_manual_transfer_history_metadata,
-)
+from app.api.endpoints.transferhistory import restore_manual_transfer_history_metadata
 from app.api.response import (
     COLLECTION_MAX_PAGE_SIZE,
     CompatibleCountParam,
@@ -28,7 +25,7 @@ from app.api.response import (
 )
 from app.application.configuration import get_api_runtime_config_snapshot
 from app.application.directory import DirectoryHelper, build_media_library_path
-from app.application.history import TransferHistoryLookupService
+from app.application.history import ManualTransferHistory, TransferHistoryLookupService
 from app.application.transfer.execution import (
     TransferExecutionCommand,
     TransferExecutionConflictError,
@@ -1184,6 +1181,192 @@ def manual_transfer(
     )
 
 
+def _manual_transfer_history_group_key(
+    context_item: ManualTransferItem,
+    force: bool,
+    downloader: Optional[str],
+    download_hash: Optional[str],
+) -> tuple[Any, ...]:
+    """
+    生成历史复用上下文的分组键，同一上下文的记录仍作为一个批次提交。
+    """
+    return (
+        context_item.type_name,
+        context_item.media_source,
+        context_item.media_id,
+        context_item.music_type,
+        context_item.season,
+        context_item.episode_group,
+        context_item.episode_format,
+        context_item.episode_detail,
+        context_item.episode_part,
+        context_item.episode_offset,
+        force,
+        downloader,
+        download_hash,
+    )
+
+
+def _merge_manual_transfer_preview_responses(
+    results: list[tuple[list[FileItem], Any]],
+) -> Any:
+    """
+    合并多组历史重整的预览结果，保持原有去重与汇总口径。
+    """
+    preview_items: list[dict[str, Any]] = []
+    error_messages: list[str] = []
+    for fileitems, response in results:
+        data = response.data
+        if hasattr(data, "model_dump"):
+            data = data.model_dump()
+        if isinstance(data, dict):
+            raw_items = data.get("items")
+            if isinstance(raw_items, list):
+                for raw_item in raw_items:
+                    item = raw_item.model_dump() if hasattr(raw_item, "model_dump") else raw_item
+                    if isinstance(item, dict):
+                        preview_items.append(_public_transfer_result(item))
+            message = data.get("message") or response.message
+            if message:
+                error_messages.append(str(message))
+            continue
+        message = response.message or (data if isinstance(data, str) else "")
+        if message:
+            error_messages.append(str(message))
+        for fileitem in fileitems:
+            preview_items.append(_build_failure_preview_item(fileitem, message or None))
+
+    merged_preview_items: list[dict[str, Any]] = []
+    seen_sources: set[tuple[Any, Any]] = set()
+    for preview_item in preview_items:
+        source_key = (preview_item.get("source_storage"), preview_item.get("source"))
+        if source_key in seen_sources:
+            continue
+        seen_sources.add(source_key)
+        merged_preview_items.append(preview_item)
+
+    merged_message = _merge_transfer_messages(error_messages)
+    success_count = len([item for item in merged_preview_items if item.get("success")])
+    preview_data = {
+        "summary": {
+            "total": len(merged_preview_items),
+            "success": success_count,
+            "failed": len(merged_preview_items) - success_count,
+        },
+        "items": merged_preview_items,
+        "message": merged_message,
+    }
+    return _SchemaResponse(
+        success=True,
+        message=merged_message or "",
+        data=preview_data,
+    )
+
+
+def _merge_manual_transfer_submission_responses(
+    results: list[tuple[list[FileItem], Any]],
+    target_path: Optional[Path],
+) -> Any:
+    """
+    合并多组历史重整的提交回执，保留部分成功与失败文件明细。
+    """
+    all_success = True
+    submission_items: list[_SchemaManualTransferSubmissionItem] = []
+    for fileitems, response in results:
+        data = response.data
+        group_items: list[_SchemaManualTransferSubmissionItem] = []
+        if isinstance(data, _SchemaManualTransferSubmissionData):
+            group_items = list(data.items)
+        elif hasattr(data, "model_dump"):
+            data = data.model_dump()
+            raw_items = data.get("items") if isinstance(data, dict) else None
+            if isinstance(raw_items, list):
+                group_items = [
+                    _SchemaManualTransferSubmissionItem.model_validate(item)
+                    for item in raw_items
+                ]
+        elif isinstance(data, dict):
+            raw_items = data.get("items")
+            if isinstance(raw_items, list):
+                group_items = [
+                    _SchemaManualTransferSubmissionItem.model_validate(item)
+                    for item in raw_items
+                ]
+        if not group_items and not response.success:
+            for fileitem in fileitems:
+                group_items.extend(
+                    _manual_submission_items(fileitem, False, response.message, target_path)
+                )
+        all_success = all_success and bool(response.success)
+        submission_items.extend(group_items)
+    return _manual_submission_response(all_success, submission_items)
+
+
+def _resolve_manual_transfer_history_records(
+    transer_item: ManualTransferItem,
+    history_query: TransferHistoryLookupService,
+) -> tuple[list[tuple[ManualTransferHistory, FileItem]], Optional[str]]:
+    """
+    逐条读取并校验历史来源文件，按源文件去重后返回。
+    """
+    records: list[tuple[ManualTransferHistory, FileItem]] = []
+    seen_sources: set[tuple[str, str]] = set()
+    for logid in transer_item.logids or []:
+        history = history_query.get(logid)
+        if not history:
+            return [], f"整理记录不存在，ID：{logid}"
+        mode = getattr(history, "mode", None)
+        source_payload = (
+            getattr(history, "dest_fileitem", None)
+            if history.status and mode and "move" in mode
+            else getattr(history, "src_fileitem", None)
+        )
+        fileitem = _restore_history_fileitem(source_payload)
+        if fileitem is None:
+            return [], f"整理记录缺少文件信息，ID：{logid}"
+        if not fileitem.path:
+            continue
+        source_key = (fileitem.storage or "local", fileitem.path)
+        if source_key in seen_sources:
+            continue
+        seen_sources.add(source_key)
+        records.append((history, fileitem))
+    return records, None
+
+
+def _group_manual_transfer_history_records(
+    transer_item: ManualTransferItem,
+    records: list[tuple[ManualTransferHistory, FileItem]],
+) -> list[tuple[list[FileItem], ManualTransferItem, bool, Optional[str], Optional[str]]]:
+    """
+    按逐条历史还原后的上下文分组，同一上下文继续作为一个批次提交。
+    """
+    groups: dict[tuple[Any, ...], list[tuple[FileItem, ManualTransferItem, bool, Optional[str], Optional[str]]]] = {}
+    for history, fileitem in records:
+        context_item = transer_item.model_copy(deep=True)
+        context_item.logid = None
+        context_item.logids = None
+        context_item.fileitem = None
+        context_item.fileitems = None
+        if transer_item.from_history:
+            restore_manual_transfer_history_metadata(context_item, history)
+        force = bool(history.status)
+        downloader = getattr(history, "downloader", None) if transer_item.from_history else None
+        download_hash = getattr(history, "download_hash", None) if transer_item.from_history else None
+        key = _manual_transfer_history_group_key(context_item, force, downloader, download_hash)
+        groups.setdefault(key, []).append((fileitem, context_item, force, downloader, download_hash))
+    return [
+        (
+            [entry[0] for entry in entries],
+            entries[0][1],
+            entries[0][2],
+            entries[0][3],
+            entries[0][4],
+        )
+        for entries in groups.values()
+    ]
+
+
 def _route_manual_transfer(
     transer_item: ManualTransferItem,
     background: Optional[bool],
@@ -1199,31 +1382,35 @@ def _route_manual_transfer(
             history_query=history_query,
         )
 
-    (
-        src_fileitems,
-        force,
-        downloader,
-        download_hash,
-        history_error,
-    ) = restore_manual_transfer_history_batch(
+    records, history_error = _resolve_manual_transfer_history_records(
         transer_item=transer_item,
         history_query=history_query,
     )
-    if history_error or not src_fileitems:
+    if history_error or not records:
         return _SchemaResponse(
             success=False,
             message=history_error or "缺少参数",
         )
-    transer_item.fileitems = src_fileitems
-    transer_item.logids = None
-    return _execute_manual_transfer(
-        transer_item=transer_item,
-        background=background,
-        history_query=history_query,
-        force=force,
-        downloader=downloader,
-        download_hash=download_hash,
-    )
+
+    grouped_records = _group_manual_transfer_history_records(transer_item, records)
+    results: list[tuple[list[FileItem], Any]] = []
+    for fileitems, context_item, force, downloader, download_hash in grouped_records:
+        context_item.fileitems = fileitems
+        response = _execute_manual_transfer(
+            transer_item=context_item,
+            background=background,
+            history_query=history_query,
+            force=force,
+            downloader=downloader,
+            download_hash=download_hash,
+        )
+        results.append((fileitems, response))
+    if len(results) == 1:
+        return results[0][1]
+    if transer_item.preview:
+        return _merge_manual_transfer_preview_responses(results)
+    target_path = Path(transer_item.target_path) if transer_item.target_path else None
+    return _merge_manual_transfer_submission_responses(results, target_path)
 
 
 def _manual_music_transfer_options(item: ManualTransferItem) -> dict[str, Any]:
