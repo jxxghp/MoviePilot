@@ -118,7 +118,10 @@ class NexusPhpSiteUserInfo(SiteParserBase):
         if isinstance(html_text, dict):
             raise TypeError("expected string or bytes-like object, got 'dict'")
         # 合并解析，减少额外请求调用
-        self._parse_user_traffic_info(html_text)
+        if self._site_domain.lower().removeprefix("www.") == "tjupt.org":
+            self._parse_tjupt_user_traffic(html_text)
+        else:
+            self._parse_user_traffic_info(html_text)
         self._user_traffic_page = None
 
         self._parse_message_unread(html_text)
@@ -223,6 +226,37 @@ class NexusPhpSiteUserInfo(SiteParserBase):
         finally:
             if html is not None:
                 del html
+
+    def _parse_tjupt_user_traffic(self, html_text: str) -> None:
+        """
+        从北洋园当前账号栏读取上传、魔力和活动数，本站不统计下载量与分享率。
+
+        :param html_text: 已登录的种子页或个人资料页
+        """
+        root = etree.HTML(html_text)
+        if root is None:
+            return
+        blocks = root.xpath('//*[@id="info_block"]')
+        if not blocks:
+            return
+        block = blocks[0]
+        text = " ".join(block.xpath('.//text()'))
+        match = re.search(r"上传量\s*[:：]\s*([\d,.]+\s*[KMGTPI]?i?B)", text, re.I)
+        if match:
+            self.upload = self.num_filesize(match.group(1))
+        self.download = 0
+        self.ratio = 0.0
+        bonus = block.xpath('.//a[contains(@href,"bonus.php?show=log")]/text()')
+        if bonus:
+            self.bonus = float(bonus[0].replace(",", "").strip())
+        levels = block.xpath('.//a[contains(@href,"classes.php")]')
+        if levels:
+            self.user_level = levels[0].xpath('string(.)').strip()
+        for css_class, attribute in (("arrowup", "seeding"), ("arrowdown", "leeching")):
+            values = block.xpath(f'.//img[@class="{css_class}"]/following-sibling::text()[1]')
+            match = re.match(r"\s*([\d,]+)", values[0]) if values else None
+            if match:
+                setattr(self, attribute, int(match.group(1).replace(",", "")))
 
     @staticmethod
     def _traffic_metric_values(html: Any) -> dict[str, str]:
