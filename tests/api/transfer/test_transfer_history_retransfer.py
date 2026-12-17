@@ -289,6 +289,168 @@ def test_manual_transfer_without_history_recognition_ignores_old_hash(monkeypatc
     assert captured["episode_group"] is None
 
 
+def _batch_history(
+    logid,
+    path,
+    media_id,
+    episode_group=None,
+    seasons="S01",
+    episodes="E01",
+    *,
+    status=True,
+    downloader=None,
+    download_hash=None,
+    episode_format=None,
+    episode_detail=None,
+    episode_offset=None,
+    episode_part=None,
+):
+    """
+    构造批量历史还原使用的单条历史投影。
+    """
+    return SimpleNamespace(
+        id=logid,
+        status=status,
+        mode="copy",
+        src_fileitem={
+            "storage": "local",
+            "path": path,
+            "name": path.rsplit("/", 1)[-1],
+            "type": "file",
+        },
+        dest_fileitem=None,
+        downloader=downloader,
+        download_hash=download_hash,
+        type="电视剧",
+        media_source="themoviedb",
+        media_id=media_id,
+        music_type=None,
+        seasons=seasons,
+        episodes=episodes,
+        episode_group=episode_group,
+        episode_format=episode_format,
+        episode_detail=episode_detail,
+        episode_offset=episode_offset,
+        episode_part=episode_part,
+    )
+
+
+def test_manual_transfer_history_batch_restores_each_record_context(monkeypatch):
+    """
+    多选不同电视剧的历史时，每条记录独立复用自身的媒体身份、剧集组与集数规则。
+    """
+    histories = {
+        1: _batch_history(
+            1, "/downloads/A.Show.S01E01.mkv", "100",
+            downloader="qb-a", download_hash="hash-a",
+        ),
+        2: _batch_history(
+            2, "/downloads/B.Show.S02E03.mkv", "200",
+            episode_group="group-b", seasons="S02", episodes="E03",
+            status=False, downloader="qb-b", download_hash="hash-b",
+            episode_format="B.S{season}E{episode}", episode_detail="3",
+            episode_offset="+1", episode_part="PARTB",
+        ),
+    }
+    captured = []
+
+    class FakeTransferChain:
+        """
+        记录批量历史重整的逐条调用参数。
+        """
+        def manual_transfer(self, **kwargs):
+            """
+            保存整理参数并模拟成功。
+            """
+            captured.append(kwargs)
+            return True, ""
+
+    monkeypatch.setattr("app.api.endpoints.transfer.TransferChain", FakeTransferChain)
+
+    response = manual_transfer(
+        transer_item=ManualTransferItem(logids=[1, 2], from_history=True),
+        background=False,
+        history_query=SimpleNamespace(get=histories.get),
+        _="token",
+    )
+
+    assert response.success is True
+    assert len(captured) == 2
+    calls = {call["fileitem"].path: call for call in captured}
+    call_a = calls["/downloads/A.Show.S01E01.mkv"]
+    assert call_a["media_source"] == "themoviedb"
+    assert call_a["media_id"] == "100"
+    assert call_a["episode_group"] is None
+    assert call_a["season"] == 1
+    assert call_a["epformat"].detail == "01"
+    assert call_a["downloader"] == "qb-a"
+    assert call_a["download_hash"] == "hash-a"
+    assert call_a["force"] is True
+    call_b = calls["/downloads/B.Show.S02E03.mkv"]
+    assert call_b["media_source"] == "themoviedb"
+    assert call_b["media_id"] == "200"
+    assert call_b["episode_group"] == "group-b"
+    assert call_b["season"] == 2
+    assert call_b["epformat"].format == "B.S{season}E{episode}"
+    assert call_b["epformat"].detail == "3"
+    assert call_b["epformat"].offset == "+1"
+    assert call_b["epformat"].part == "PARTB"
+    assert call_b["downloader"] == "qb-b"
+    assert call_b["download_hash"] == "hash-b"
+    assert call_b["force"] is False
+
+
+def test_manual_transfer_history_batch_preview_merges_each_record(monkeypatch):
+    """
+    多选历史预览按每条记录的媒体身份独立识别，并合并为同一批预览结果。
+    """
+    histories = {
+        1: _batch_history(1, "/downloads/A.Show.S01E01.mkv", "100"),
+        2: _batch_history(2, "/downloads/B.Show.S01E01.mkv", "200", episode_group="group-b"),
+    }
+    captured = []
+
+    class FakeTransferChain:
+        """
+        为每条历史返回对应文件的预览条目。
+        """
+        def manual_transfer(self, **kwargs):
+            """
+            保存整理参数并生成单文件预览结果。
+            """
+            captured.append(kwargs)
+            path = kwargs["fileitem"].path
+            return True, {
+                "summary": {"total": 1, "success": 1, "failed": 0},
+                "items": [{
+                    "source": path,
+                    "source_storage": "local",
+                    "success": True,
+                    "message": "",
+                }],
+                "message": "",
+            }
+
+    monkeypatch.setattr("app.api.endpoints.transfer.TransferChain", FakeTransferChain)
+
+    response = manual_transfer(
+        transer_item=ManualTransferItem(logids=[1, 2], from_history=True, preview=True),
+        background=False,
+        history_query=SimpleNamespace(get=histories.get),
+        _="token",
+    )
+
+    assert response.success is True
+    assert len(captured) == 2
+    assert [call["episode_group"] for call in captured] == [None, "group-b"]
+    data = response.model_dump()["data"]
+    assert data["summary"] == {"total": 2, "success": 2, "failed": 0}
+    assert [item["source"] for item in data["items"]] == [
+        "/downloads/A.Show.S01E01.mkv",
+        "/downloads/B.Show.S01E01.mkv",
+    ]
+
+
 def test_manual_transfer_from_history_passes_old_dest_cleanup_to_chain(monkeypatch):
     """
     历史重新整理将旧目标清理请求交给整理链统一处理。

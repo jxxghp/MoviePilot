@@ -13,7 +13,6 @@ from unittest.mock import Mock
 import pytest
 
 from app.adapters.network.http import RequestUtils
-from app.api.endpoints.transferhistory import restore_manual_transfer_history_batch
 from app.application.transfer.execution import TransferExecutionConflictError, TransferExecutionState
 from app.application.transfer.history import success_fields
 from app.application.transfer.models import TransferPlanCheckpoint, TransferPlanItem, TransferPlanningInput
@@ -26,7 +25,7 @@ from app.modules.filemanager.storages.alist import Alist
 from app.modules.filemanager.storages.local import LocalStorage
 from app.modules.filemanager.transhandler import TransHandler
 from app.schemas.file import FileItem
-from app.schemas.transfer import ManualTransferItem, TransferInfo
+from app.schemas.transfer import TransferInfo
 from app.schemas.types import MediaType
 from tests.support.transfer.overwrite import _checkpoint, _durable_runner, _execute
 from tests.support.transfer.overwrite import repository_factory as _repository_factory
@@ -47,49 +46,6 @@ def test_success_history_preserves_episode_group():
     media = MediaInfo(type=MediaType.TV, title="Show", episode_group="group")
     result = success_fields(FileItem(path="/source"), "copy", MetaVideo("Show.S01E01"), media, TransferInfo())
     assert result["episode_group"] == "group"
-
-
-@pytest.mark.parametrize("groups, expected", [(["group", "group"], "group"), (["a", "b"], None)])
-def test_batch_retransfer_restores_only_common_episode_group(groups, expected):
-    """
-    批量重整只复用共同剧集组，混合批次不误用单条记录。
-    """
-    histories = [SimpleNamespace(status=True, mode="copy", src_fileitem={"path": f"/{index}"},
-                                 type="电视剧", media_source="themoviedb", media_id="123",
-                                 music_type=None, downloader=None, download_hash=None, episode_group=group)
-                 for index, group in enumerate(groups)]
-    request = ManualTransferItem(logids=list(range(len(groups))), from_history=True)
-    result = restore_manual_transfer_history_batch(request, SimpleNamespace(get=lambda identifier: histories[identifier]))
-    assert result[-1] is None
-    assert request.episode_group == expected
-
-
-@pytest.mark.parametrize(
-    "seasons, episodes, expected_season, expected_detail",
-    [
-        (["S02", "S02"], ["E12", "E12"], 2, "12"),
-        (["S02", "S02"], ["E01-E03", "E01-E03"], 2, "1,2,3"),
-        (["S01", "S02"], ["E01", "E02"], None, None),
-    ],
-)
-def test_batch_retransfer_restores_common_seasons_and_episodes(
-    seasons, episodes, expected_season, expected_detail
-):
-    """
-    批量重整应恢复整批一致的季号与集数，混合批次保持请求原值。
-    """
-    histories = [
-        SimpleNamespace(status=True, mode="copy", src_fileitem={"path": f"/{index}"},
-                        type="电视剧", media_source="themoviedb", media_id="123",
-                        music_type=None, downloader=None, download_hash=None,
-                        episode_group=None, seasons=season, episodes=episode)
-        for index, (season, episode) in enumerate(zip(seasons, episodes))
-    ]
-    request = ManualTransferItem(logids=list(range(len(histories))), from_history=True)
-    result = restore_manual_transfer_history_batch(request, SimpleNamespace(get=lambda identifier: histories[identifier]))
-    assert result[-1] is None
-    assert request.season == expected_season
-    assert request.episode_detail == expected_detail
 
 
 def test_episode_scraping_preserves_explicit_source(monkeypatch):
