@@ -317,6 +317,10 @@ class TransferSettlementOwner(_TransferOwnerBase):
                     meta=cast(MetaBase, task.meta),
                     mediainfo=cast(Union[MediaInfo, MusicInfo], task.mediainfo),
                     transferinfo=transferinfo,
+                    episode_format=task.episode_format,
+                    episode_detail=task.episode_detail,
+                    episode_offset=task.episode_offset,
+                    episode_part=task.episode_part,
                     transfer_history_oper=staging,
                 )
             return add_transfer_fail(
@@ -327,6 +331,10 @@ class TransferSettlementOwner(_TransferOwnerBase):
                 meta=cast(MetaBase, task.meta),
                 mediainfo=task.mediainfo,
                 transferinfo=transferinfo,
+                episode_format=task.episode_format,
+                episode_detail=task.episode_detail,
+                episode_offset=task.episode_offset,
+                episode_part=task.episode_part,
                 transfer_history_oper=staging,
             )
 
@@ -522,6 +530,10 @@ class TransferSettlementOwner(_TransferOwnerBase):
                         transferinfo=transferinfo,
                         retry_count=failure_count,
                         auto_paused=failure_count >= max_failed_retries(),
+                        episode_format=task.episode_format,
+                        episode_detail=task.episode_detail,
+                        episode_offset=task.episode_offset,
+                        episode_part=task.episode_part,
                         transfer_history_oper=writer,
                     ),
                     event_payload=event_payload,
@@ -582,6 +594,10 @@ class TransferSettlementOwner(_TransferOwnerBase):
                     meta=meta,
                     mediainfo=mediainfo,
                     transferinfo=transferinfo,
+                    episode_format=task.episode_format,
+                    episode_detail=task.episode_detail,
+                    episode_offset=task.episode_offset,
+                    episode_part=task.episode_part,
                     transfer_history_oper=writer,
                 ),
                 event_payload=event_payload,

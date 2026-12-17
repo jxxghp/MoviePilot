@@ -10,6 +10,8 @@ from app.runtime.log import logger
 from app.schemas.file import FileItem
 from app.schemas.transfer import ManualTransferItem
 
+_EPISODE_RULE_ATTRS = ("episode_format", "episode_detail", "episode_offset", "episode_part")
+
 
 def _common_history_value(
     histories: Sequence[ManualTransferHistory], attribute: str,
@@ -113,11 +115,21 @@ def restore_manual_transfer_history_batch(
         season = _parse_history_season(_common_history_value(histories, "seasons"))
         if season is not None:
             transer_item.season = season
-        episode_detail = _parse_history_episodes(
-            _common_history_value(histories, "episodes")
-        )
-        if episode_detail is not None:
-            transer_item.episode_detail = episode_detail
+        if any(
+            getattr(history, attr, None)
+            for history in histories
+            for attr in _EPISODE_RULE_ATTRS
+        ):
+            for attr in _EPISODE_RULE_ATTRS:
+                value = _common_history_value(histories, attr)
+                if value:
+                    setattr(transer_item, attr, value)
+        else:
+            episode_detail = _parse_history_episodes(
+                _common_history_value(histories, "episodes")
+            )
+            if episode_detail is not None:
+                transer_item.episode_detail = episode_detail
         downloader = _common_history_value(histories, "downloader")
         download_hash = _common_history_value(histories, "download_hash")
     logger.info("手动整理历史批次还原 %s 个源文件", len(src_fileitems))
@@ -148,6 +160,12 @@ def restore_manual_transfer_history_metadata(
     transer_item.episode_group = (
         history.episode_group or transer_item.episode_group
     )
-    episode_detail = _parse_history_episodes(history.episodes)
-    if episode_detail is not None:
-        transer_item.episode_detail = episode_detail
+    if any(getattr(history, attr, None) for attr in _EPISODE_RULE_ATTRS):
+        for attr in _EPISODE_RULE_ATTRS:
+            value = getattr(history, attr, None)
+            if value:
+                setattr(transer_item, attr, value)
+    else:
+        episode_detail = _parse_history_episodes(history.episodes)
+        if episode_detail is not None:
+            transer_item.episode_detail = episode_detail

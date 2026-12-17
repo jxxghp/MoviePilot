@@ -154,6 +154,10 @@ def project_transfer_history(record: object) -> TransferHistorySnapshot:
         date=getattr(record, "date", None),
         files=deepcopy(getattr(record, "files", None)),
         episode_group=getattr(record, "episode_group", None),
+        episode_format=getattr(record, "episode_format", None),
+        episode_detail=getattr(record, "episode_detail", None),
+        episode_offset=getattr(record, "episode_offset", None),
+        episode_part=getattr(record, "episode_part", None),
     )
 
 
