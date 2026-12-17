@@ -8,7 +8,7 @@
 import inspect
 from typing import TYPE_CHECKING, Any, Generator, Iterable, Mapping, Optional, Tuple, Union, cast
 
-from app.application.mediaserver import MediaServerQueryError, MusicMediaServerHelper
+from app.application.mediaserver import MediaServerBrowseName, MediaServerQueryError, MusicMediaServerHelper
 from app.domain.context import MediaInfo, MusicInfo
 from app.modules import TService, _MediaServerBase, _ModuleBase
 from app.runtime.events import eventmanager
@@ -16,6 +16,7 @@ from app.runtime.log import logger
 from app.schemas.event import AuthCredentials as _SchemaAuthCredentials
 from app.schemas.event import AuthInterceptCredentials as _SchemaAuthInterceptCredentials
 from app.schemas.mediaserver import ExistMediaInfo as _SchemaExistMediaInfo
+from app.schemas.mediaserver import MediaServerBrowseIndexQuery
 from app.schemas.mediaserver import MediaServerBrowseItem as _SchemaMediaServerBrowseItem
 from app.schemas.mediaserver import MediaServerBrowsePage as _SchemaMediaServerBrowsePage
 from app.schemas.mediaserver import MediaServerField, MediaServerQueryOptions
@@ -497,6 +498,31 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
             for item in page.items:
                 item.server = server
         return page
+
+    def mediaserver_browse_names(
+        self,
+        server: str,
+        query: MediaServerBrowseIndexQuery,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
+    ) -> Optional[Iterable[list[MediaServerBrowseName]]]:
+        """
+        以和海报分页相同的浏览身份请求轻量名称页。
+
+        :param server: 媒体服务器配置名称
+        :param query: 媒体库筛选和排序方向
+        :param username: 浏览账号名称
+        :param user_token: 已绑定的账号凭据
+        :param remote_user_id: 已绑定的媒体服务器账号标识
+        :return: 支持轻量投影时返回名称页迭代器
+        """
+        browser = getattr(self.get_instance(server), "browse_names", None)
+        if not callable(browser):
+            return None
+        return cast(Optional[Iterable[list[MediaServerBrowseName]]], browser(
+            query, username=username, user_token=user_token, remote_user_id=remote_user_id,
+        ))
 
     def mediaserver_filter_options(
         self,

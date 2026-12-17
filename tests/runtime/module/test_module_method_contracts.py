@@ -83,6 +83,7 @@ def test_contract_v2_freezes_every_observed_host_method() -> None:
                              "is_expiring_download_url", "is_torrent_download_confirmation", "parse_torrent_download_confirmation",
                              "mediaserver_stream_url", "mediaserver_playback_session", "mediaserver_subtitle_url", "mediaserver_report_progress",
                              "mediaserver_set_played", "mediaserver_chapter_image_url", "mediaserver_refresh_items",
+                             "mediaserver_browse_names",
                              "get_site_rss_recipe", "is_site_rss_expired", "has_site_subtitle_api", "encrypt_site_payload"}
     for method_name, contract in contracts.items():
         assert contract.version == 1

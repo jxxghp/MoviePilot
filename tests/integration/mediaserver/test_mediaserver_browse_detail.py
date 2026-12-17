@@ -11,10 +11,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.endpoints import mediaserver
+from app.application.mediaserver import build_media_server_browse_index
 from app.chain.mediaserver import MediaServerChain
 from app.modules._base.embybrowse import (
     EmbyBrowseConfig,
     emby_browse_items,
+    emby_browse_names,
     emby_filter_options,
     emby_item_detail,
     emby_report_progress,
@@ -36,6 +38,8 @@ from app.modules._base.plexbrowse import (
     plex_subtitle_url,
 )
 from app.schemas.mediaserver import (
+    MediaServerBrowseIndex,
+    MediaServerBrowseIndexQuery,
     MediaServerBrowseItem,
     MediaServerBrowsePage,
     MediaServerChapter,
@@ -74,6 +78,92 @@ def _emby_config(http_mock: Mock) -> EmbyBrowseConfig:
         request_factory=lambda: http_mock,
         play_url_builder=lambda item_id: f"http://emby.test/web/index.html#!/item?id={item_id}",
     )
+
+
+@pytest.mark.parametrize("server_type,api_prefix", [("emby", "emby/"), ("jellyfin", "")])
+def test_browse_names_covers_all_pages_with_matching_filters(server_type: str, api_prefix: str) -> None:
+    """
+    使用当前浏览账号读取全库名称，简繁和中英混排名按拼音定位。
+
+    :param server_type: Emby 系协议实现
+    :param api_prefix: 对应媒体服务器的请求路径前缀
+    """
+    http = Mock()
+    cfg = EmbyBrowseConfig(
+        host="http://media.test/", api_key="viewer", user_id="bound-1", server_type=server_type,
+        api_prefix=api_prefix, request_factory=lambda: http,
+    )
+    rows = [
+        {"Id": "007", "Name": "００７", "Type": "BoxSet"},
+        {"Id": "ba", "Name": "《霸王别姬》", "Type": "BoxSet"},
+        *({"Id": f"movie-{n}", "Name": f"Movie {n}", "Type": "BoxSet"} for n in range(198)),
+        {"Id": "cq", "Name": "重慶森林", "Type": "BoxSet"},
+        {"Id": "ca", "Name": "長安十二時辰", "Type": "BoxSet"},
+        {"Id": "star", "Name": "星際迷航 Star Trek", "Type": "BoxSet"},
+        {"Id": "translated", "Name": "Été", "Type": "BoxSet"},
+    ]
+    http.get_res.side_effect = [
+        _mock_response({"Items": rows[:200], "TotalRecordCount": len(rows)}),
+        _mock_response({"Items": rows[200:], "TotalRecordCount": len(rows)}),
+    ]
+    query = MediaServerBrowseIndexQuery(
+        server="Home", library_id="collections", item_type="BoxSet",
+        genre="科幻", played_filter="played", year=1999, keyword="片名",
+    )
+    read_cache = Mock(return_value={"cq": ("旧片名", "J"), "star": ("星際迷航 Star Trek", "X")})
+    result = build_media_server_browse_index(emby_browse_names(cfg, query), read_cache)
+    assert {row.letter: (row.offset, row.item_id) for row in result.entries} == {
+        "#": (0, "007"), "B": (1, "ba"), "C": (200, "cq"),
+        "E": (203, "translated"), "M": (2, "movie-0"), "X": (202, "star"),
+    }
+    assert read_cache.call_count == 2
+    assert [call.args[1]["StartIndex"] for call in http.get_res.call_args_list] == [0, 200]
+    for call in http.get_res.call_args_list:
+        assert call.args[0] == f"http://media.test/{api_prefix}Users/bound-1/Items"
+        params = call.args[1]
+        assert params["EnableImages"] == params["EnableUserData"] == "false"
+        assert params["IncludeItemTypes"] == "BoxSet"
+        assert params["Genres"] == "科幻"
+        assert params["Years"] == "1999"
+        assert params["SearchTerm"] == "片名"
+        assert params["Filters"] == "IsPlayed"
+        assert params["SortBy"] == "SortName"
+        assert "Fields" not in params
+
+
+def test_browse_index_route_uses_current_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    全库索引复用海报 API 的当前用户绑定规则，刷新选项与筛选作为查询参数传入。
+
+    :param monkeypatch: 替换业务链和账号凭据读取
+    """
+    chain = Mock()
+    chain.browse_index.return_value = MediaServerBrowseIndex(entries=[
+        {"letter": "C", "offset": 200, "item_id": "collection-1"},
+    ])
+    mock_cred = Mock(return_value=SimpleNamespace(
+        invalid=False, token="synthetic", remote_username="viewer", remote_user_id="remote-user",
+    ))
+    monkeypatch.setattr(mediaserver, "MediaServerChain", lambda: chain)
+    monkeypatch.setattr(mediaserver, "get_user_mediaserver_credential", mock_cred)
+    app = FastAPI()
+    app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
+    app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=3, username="local-viewer")
+    with TestClient(app) as client:
+        resp = client.get("/api/v1/mediaserver/browse/index", params={
+            "server": "Home", "library_id": "collections", "item_type": "BoxSet", "refresh": "true",
+        })
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "private, no-store"
+        assert resp.json()["data"]["entries"] == [{"letter": "C", "offset": 200, "item_id": "collection-1"}]
+        mock_cred.assert_called_once_with("local-viewer", "Home", include_invalid=True)
+        chain.browse_index.assert_called_once_with(
+            MediaServerBrowseIndexQuery(server="Home", library_id="collections", item_type="BoxSet", refresh=True),
+            account=3, username="viewer", user_token="synthetic", remote_user_id="remote-user",
+        )
+        mock_cred.return_value.invalid = True
+        assert client.get("/api/v1/mediaserver/browse/index", params={"server": "Home"}).status_code == 403
+        assert chain.browse_index.call_count == 1
 
 
 @pytest.mark.parametrize("server_type,api_prefix", [("emby", "emby/"), ("jellyfin", ""), ("zspace", "emby/"), ("ugreen", "")])

@@ -104,6 +104,27 @@ def test_get_item_id_returns_scalar_after_short_session_closes(session_factory) 
     assert item_id == "item-1"
 
 
+def test_browse_initials_follow_synced_titles(session_factory: sessionmaker) -> None:
+    """
+    同步的拼音首字母随标题更新，缓存仅命中指定服务器及条目。
+
+    :param session_factory: 隔离媒体服务器缓存的数据库会话工厂
+    """
+    repository = TransactionalMediaServerRepository(session_factory)
+    source = MediaServerItemSchema(server="jellyfin", item_id="movie-1", title="重慶森林")
+    repository.upsert(MediaServerSyncItem.from_item(
+        source, item_type="电影", seasoninfo={}, sync_time="2026-12-17 10:00:00",
+    ))
+    assert repository.get_browse_initials("jellyfin", ["movie-1", "private-id"]) == {"movie-1": ("重慶森林", "C")}
+    assert repository.get_browse_initials("another-server", ["movie-1"]) == {}
+
+    source.title = "霸王别姬"
+    repository.upsert(MediaServerSyncItem.from_item(
+        source, item_type="电影", seasoninfo={}, sync_time="2026-12-17 11:00:00",
+    ))
+    assert repository.get_browse_initials("jellyfin", ["movie-1"]) == {"movie-1": ("霸王别姬", "B")}
+
+
 def test_sync_item_deeply_detaches_mutable_remote_values() -> None:
     """
     冻结 DTO 必须规范化季集并断开与远端 note 的可变引用。
