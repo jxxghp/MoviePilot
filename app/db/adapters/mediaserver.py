@@ -8,9 +8,11 @@ import json
 from collections.abc import Callable
 from typing import Optional, TypeVar, Union
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.application.mediaserver import MediaServerSyncItem
+from app.db.models.mediaserver import MediaServerItem
 from app.db.oper.mediaserver import MediaServerOper
 from app.db.uow import SqlAlchemyUnitOfWork
 from app.schemas.types import MediaSource
@@ -87,6 +89,7 @@ class TransactionalMediaServerRepository:
             "item_id": item.item_id,
             "item_type": item.item_type,
             "title": item.title,
+            "title_initial": item.title_initial,
             "original_title": item.original_title,
             "year": item.year,
             "media_source": item.media_source,
@@ -119,6 +122,24 @@ class TransactionalMediaServerRepository:
             ),
         )
         return deleted
+
+    def get_browse_initials(self, server: str, item_ids: list[str]) -> dict[str, tuple[str, str]]:
+        """
+        复用服务器和条目标识联合索引，批量读取已同步的标题和拼音首字母。
+
+        :param server: 媒体服务器配置名称
+        :param item_ids: 当前用户查询已返回的上游条目标识
+        :return: 对应标题及首字母，旧记录或未同步条目不返回
+        """
+        with self._session_factory() as session:
+            rows = session.execute(
+                select(MediaServerItem.item_id, MediaServerItem.title, MediaServerItem.title_initial).where(
+                    MediaServerItem.server == server,
+                    MediaServerItem.item_id.in_(item_ids),
+                    MediaServerItem.title_initial.is_not(None),
+                )
+            )
+            return {item_id: (title.strip(), initial) for item_id, title, initial in rows if item_id and title and initial}
 
     def delete_excluded_servers(self, servers: list[str]) -> int:
         """

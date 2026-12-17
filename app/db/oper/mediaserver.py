@@ -33,10 +33,13 @@ class MediaServerOper(DbOper):
         """
         过滤数据库模型不存在或不应由远端覆盖的字段
         """
-        return {
+        payload = {
             k: v for k, v in kwargs.items()
             if hasattr(MediaServerItem, k) and k != "id"
         }
+        if "title" in payload:
+            payload.setdefault("title_initial", None)
+        return payload
 
     @staticmethod
     def _contains_season(item: MediaServerItem, season: int) -> bool:

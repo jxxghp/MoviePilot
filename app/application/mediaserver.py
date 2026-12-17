@@ -4,16 +4,26 @@
 
 import json
 import re
-from collections.abc import Iterable, Mapping
+import threading
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Optional, Protocol, Union
 
+from cachetools import TTLCache, cached
+
 from app.application.service import ServiceBaseHelper
 from app.domain.context import MusicInfo
+from app.domain.title import media_title_initial
+from app.runtime.features import music_enabled
 from app.runtime.log import logger
 from app.schemas.media import normalize_media_source, resolve_media_identity
-from app.schemas.mediaserver import MediaServerField, MediaServerQueryOptions
+from app.schemas.mediaserver import (
+    MediaServerBrowseIndex,
+    MediaServerBrowseIndexEntry,
+    MediaServerField,
+    MediaServerQueryOptions,
+)
 from app.schemas.mediaserver import MediaServerItem as _SchemaMediaServerItem
 from app.schemas.mediaserver import MediaServerItemUserState as _SchemaMediaServerItemUserState
 from app.schemas.system import MediaServerConf, ServiceInfo
@@ -28,6 +38,97 @@ from app.schemas.types import (
 MEDIA_SERVER_EXISTENCE_QUERY = MediaServerQueryOptions(fields=frozenset({
     MediaServerField.IDENTITY, MediaServerField.YEAR,
 }))
+
+_BROWSE_INDEX_CACHE: TTLCache[tuple[object, ...], MediaServerBrowseIndex] = TTLCache(maxsize=128, ttl=60)
+_BROWSE_INDEX_CONDITION = threading.Condition()
+_BROWSE_MUSIC_TYPES = {"music", "音乐", "musicalbum", "audio", "song", "album", "track", "artist"}
+
+
+class MediaServerBrowseIndexUnavailable(RuntimeError):
+    """
+    媒体服务器索引快照未能完整生成。
+    """
+
+
+def cached_media_server_browse_index(
+    scope: tuple[object, ...],
+    load: Callable[[], MediaServerBrowseIndex],
+    *,
+    refresh: bool = False,
+) -> MediaServerBrowseIndex:
+    """
+    同账号、媒体库及筛选条件的并发索引请求共享一次构建。失败可重新请求。
+
+    :param scope: 包含当前身份和查询条件的不可变缓存键
+    :param load: 从当前用户可见条目中读取完整索引的函数
+    :param refresh: 丢弃过期位置后重新读取
+    :return: 索引快照
+    """
+    if refresh:
+        with _BROWSE_INDEX_CONDITION:
+            _BROWSE_INDEX_CACHE.pop(scope, None)
+    return _read_browse_index(scope, load)
+
+
+@cached(_BROWSE_INDEX_CACHE, key=lambda scope, _load: scope, condition=_BROWSE_INDEX_CONDITION)
+def _read_browse_index(
+    scope: tuple[object, ...],  # pylint: disable=unused-argument
+    load: Callable[[], MediaServerBrowseIndex],
+) -> MediaServerBrowseIndex:
+    """
+    使用范围键合并同一索引的并发读，构建失败时不缓存。
+    """
+    return load()
+
+
+@dataclass(frozen=True, slots=True)
+class MediaServerBrowseName:
+    """
+    媒体库轻量名称投影。
+
+    :param offset: 上游名称排序列表的零基位置
+    :param item_id: 媒体服务器分配的条目标识
+    :param title: 条目的原始展示标题
+    :param item_type: 上游条目类型，用于应用音乐开关
+    """
+
+    offset: int
+    item_id: str
+    title: str
+    item_type: str
+
+
+def build_media_server_browse_index(
+    pages: Iterable[list[MediaServerBrowseName]],
+    read_initials: Callable[[list[str]], dict[str, tuple[str, str]]],
+) -> MediaServerBrowseIndex:
+    """
+    按名称排序的原始位置收集各首字母第一次出现的位置。
+
+    :param pages: 保留名称排序及原始位置的媒体服务器分页
+    :param read_initials: 读取同步保存的（原始标题、拼音首字母）
+    :return: 最多 27 个已命中字母的索引，顺序为 #、A–Z
+    """
+    entries: dict[str, MediaServerBrowseIndexEntry] = {}
+    include_music = music_enabled()
+    for page in pages:
+        visible = [
+            row for row in page
+            if row.item_id and row.title and (include_music or row.item_type.casefold() not in _BROWSE_MUSIC_TYPES)
+        ]
+        if not visible:
+            continue
+        cached = read_initials([row.item_id for row in visible])
+        for row in visible:
+            known = cached.get(row.item_id)
+            letter = known[1] if known is not None and known[0] == row.title else media_title_initial(row.title)
+            if letter not in entries:
+                entries[letter] = MediaServerBrowseIndexEntry(
+                    letter=letter, offset=row.offset, item_id=row.item_id,
+                )
+        if len(entries) == 27:
+            break
+    return MediaServerBrowseIndex(entries=[entries[letter] for letter in sorted(entries)])
 
 
 class MediaServerQueryError(RuntimeError):
@@ -58,6 +159,7 @@ class MediaServerSyncItem:
     :param seasoninfo: 按季冻结的已入库集数，每项包含季号及集数元组
     :param note_json: 条目附加信息的 JSON 文本，无附加信息时为 None
     :param lst_mod_date: 本轮同步时间字符串，用于识别未被更新的陈旧缓存
+    :param title_initial: 同步时预先计算的标题首字母
     """
 
     server: str
@@ -73,6 +175,7 @@ class MediaServerSyncItem:
     seasoninfo: tuple[tuple[int, tuple[int, ...]], ...]
     note_json: Optional[str]
     lst_mod_date: str
+    title_initial: Optional[str] = None
 
     @classmethod
     def from_item(
@@ -111,6 +214,7 @@ class MediaServerSyncItem:
                 else None
             ),
             lst_mod_date=sync_time,
+            title_initial=media_title_initial(item.title) if item.title else None,
         )
 
 
@@ -165,6 +269,16 @@ class MediaServerRepository(Protocol):
 
         :param item: 本轮同步得到的冻结媒体条目，服务器名称与条目标识共同定位记录
         :return: 新增记录时为 True；更新既有记录或缺少服务器、条目标识时为 False
+        """
+        ...
+
+    def get_browse_initials(self, server: str, item_ids: list[str]) -> dict[str, tuple[str, str]]:
+        """
+        批量读取本地同步生成的片名索引缓存。
+
+        :param server: 媒体服务器配置名称
+        :param item_ids: 上游已授权返回的条目标识
+        :return: 条目标识到（原始标题、首字母）的映射
         """
         ...
 

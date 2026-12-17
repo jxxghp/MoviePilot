@@ -11,10 +11,16 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.endpoints import mediaserver
+from app.application.mediaserver import (
+    MediaServerBrowseIndexUnavailable,
+    MediaServerBrowseName,
+    build_media_server_browse_index,
+)
 from app.chain.mediaserver import MediaServerChain
 from app.modules._base.embybrowse import (
     EmbyBrowseConfig,
     emby_browse_items,
+    emby_browse_names,
     emby_filter_options,
     emby_item_detail,
     emby_report_progress,
@@ -36,6 +42,8 @@ from app.modules._base.plexbrowse import (
     plex_subtitle_url,
 )
 from app.schemas.mediaserver import (
+    MediaServerBrowseIndex,
+    MediaServerBrowseIndexQuery,
     MediaServerBrowseItem,
     MediaServerBrowsePage,
     MediaServerChapter,
@@ -46,6 +54,7 @@ from app.schemas.mediaserver import (
     MediaServerMediaStream,
     MediaServerPerson,
 )
+from app.schemas.system import MediaServerConf
 from app.schemas.token import TokenPayload
 from app.schemas.types import MediaSource, MediaType
 
@@ -74,6 +83,194 @@ def _emby_config(http_mock: Mock) -> EmbyBrowseConfig:
         request_factory=lambda: http_mock,
         play_url_builder=lambda item_id: f"http://emby.test/web/index.html#!/item?id={item_id}",
     )
+
+
+@pytest.mark.parametrize("server_type,api_prefix", [("emby", "emby/"), ("jellyfin", "")])
+def test_browse_names_covers_all_pages_with_matching_filters(server_type: str, api_prefix: str) -> None:
+    """
+    使用当前浏览账号读取全库名称，简繁和中英混排名按拼音定位。
+
+    :param server_type: Emby 系协议实现
+    :param api_prefix: 对应媒体服务器的请求路径前缀
+    """
+    http = Mock()
+    cfg = EmbyBrowseConfig(
+        host="http://media.test/", api_key="viewer", user_id="bound-1", server_type=server_type,
+        api_prefix=api_prefix, request_factory=lambda: http,
+    )
+    rows = [
+        {"Id": "007", "Name": "００７", "Type": "BoxSet"},
+        {"Id": "ba", "Name": "《霸王别姬》", "Type": "BoxSet"},
+        *({"Id": f"movie-{n}", "Name": f"Movie {n}", "Type": "BoxSet"} for n in range(198)),
+        {"Id": "cq", "Name": "重慶森林", "Type": "BoxSet"},
+        {"Id": "ca", "Name": "長安十二時辰", "Type": "BoxSet"},
+        {"Id": "star", "Name": "星際迷航 Star Trek", "Type": "BoxSet"},
+        {"Id": "translated", "Name": "Été", "Type": "BoxSet"},
+    ]
+    http.get_res.side_effect = [
+        _mock_response({"Items": rows[:200], "TotalRecordCount": len(rows)}),
+        _mock_response({"Items": rows[200:], "TotalRecordCount": len(rows)}),
+    ]
+    query = MediaServerBrowseIndexQuery(
+        server="Home", library_id="collections", item_type="BoxSet",
+        genre="科幻", played_filter="played", year=1999, keyword="片名",
+    )
+    read_cache = Mock(return_value={"cq": ("旧片名", "J"), "star": ("星際迷航 Star Trek", "X")})
+    result = build_media_server_browse_index(emby_browse_names(cfg, query), read_cache)
+    assert {row.letter: (row.offset, row.item_id) for row in result.entries} == {
+        "#": (0, "007"), "B": (1, "ba"), "C": (200, "cq"),
+        "E": (203, "translated"), "M": (2, "movie-0"), "X": (202, "star"),
+    }
+    assert read_cache.call_count == 2
+    assert [call.args[1]["StartIndex"] for call in http.get_res.call_args_list] == [0, 200]
+    for call in http.get_res.call_args_list:
+        assert call.args[0] == f"http://media.test/{api_prefix}Users/bound-1/Items"
+        params = call.args[1]
+        assert params["EnableImages"] == params["EnableUserData"] == "false"
+        assert params["IncludeItemTypes"] == "BoxSet"
+        assert params["Genres"] == "科幻"
+        assert params["Years"] == "1999"
+        assert params["SearchTerm"] == "片名"
+        assert params["Filters"] == "IsPlayed"
+        assert params["SortBy"] == "SortName"
+        assert "Fields" not in params
+
+
+def test_browse_index_route_uses_current_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    全库索引复用海报 API 的当前用户绑定规则，刷新选项与筛选作为查询参数传入。
+
+    :param monkeypatch: 替换业务链和账号凭据读取
+    """
+    chain = Mock()
+    chain.browse_index.return_value = MediaServerBrowseIndex(entries=[
+        {"letter": "C", "offset": 200, "item_id": "collection-1"},
+    ])
+    mock_cred = Mock(return_value=SimpleNamespace(
+        invalid=False, token="synthetic", remote_username="viewer", remote_user_id="remote-user",
+    ))
+    monkeypatch.setattr(mediaserver, "MediaServerChain", lambda: chain)
+    monkeypatch.setattr(mediaserver, "get_user_mediaserver_credential", mock_cred)
+    app = FastAPI()
+    app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
+    app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=3, username="local-viewer")
+    with TestClient(app) as client:
+        resp = client.get("/api/v1/mediaserver/browse/index", params={
+            "server": "Home", "library_id": "collections", "item_type": "BoxSet", "refresh": "true",
+        })
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "private, no-store"
+        assert resp.json()["data"]["entries"] == [{"letter": "C", "offset": 200, "item_id": "collection-1"}]
+        mock_cred.assert_called_once_with("local-viewer", "Home", include_invalid=True)
+        chain.browse_index.assert_called_once_with(
+            MediaServerBrowseIndexQuery(server="Home", library_id="collections", item_type="BoxSet", refresh=True),
+            account=3, username="viewer", user_token="synthetic", remote_user_id="remote-user",
+        )
+        mock_cred.return_value.invalid = True
+        assert client.get("/api/v1/mediaserver/browse/index", params={"server": "Home"}).status_code == 403
+        assert chain.browse_index.call_count == 1
+
+
+@pytest.fixture
+def browse_index_chain(monkeypatch: pytest.MonkeyPatch) -> MediaServerChain:
+    """
+    配置媒体库索引的模块调用边界和可控同步缓存。
+    """
+    monkeypatch.setattr("app.chain.mediaserver.get_mediaserver_configs", lambda: [
+        MediaServerConf(name="Index test", type="jellyfin", enabled=True),
+    ])
+    chain = object.__new__(MediaServerChain)
+    monkeypatch.setattr(chain, "run_module", Mock())
+    monkeypatch.setattr(chain, "media_server_repository", Mock(), raising=False)
+    return chain
+
+
+def test_chain_browse_index_caches_only_the_current_binding_and_filters(
+    browse_index_chain: MediaServerChain,
+) -> None:
+    """
+    同一筛选和绑定复用索引，登录身份、绑定或筛选变化后重新读取授权名称。
+    """
+    chain = browse_index_chain
+    module = chain.run_module
+    module.return_value = [
+        [MediaServerBrowseName(0, "one", "００７", "BoxSet")],
+        [MediaServerBrowseName(207, "two", "重慶森林", "BoxSet")],
+    ]
+    read_initials = chain.media_server_repository.get_browse_initials
+    read_initials.return_value = {"two": ("过期片名", "G")}
+    query = MediaServerBrowseIndexQuery(server="Index test", library_id="boxes", genre="科幻", sort_order="desc")
+    binding = {"username": "viewer", "user_token": "bound", "remote_user_id": "remote-user"}
+    result = chain.browse_index(query, account=301, **binding)
+    assert result is not None
+    assert [(row.letter, row.offset, row.item_id) for row in result.entries] == [
+        ("#", 0, "one"), ("C", 207, "two"),
+    ]
+    assert [call.args for call in read_initials.call_args_list] == [
+        ("Index test", ["one"]), ("Index test", ["two"]),
+    ]
+    assert chain.browse_index(query, account=301, **binding) == result
+    module.assert_called_once_with("mediaserver_browse_names", server="Index test", query=query, **binding)
+
+    chain.browse_index(query, account=302, **binding)
+    chain.browse_index(query, account=301, **(binding | {"user_token": "renewed-bound"}))
+    chain.browse_index(query.model_copy(update={"genre": "剧情"}), account=301, **binding)
+    refreshed = query.model_copy(update={"refresh": True})
+    chain.browse_index(refreshed, account=301, **binding)
+    assert module.call_count == 5
+    assert chain.browse_index(query, account=301, **binding) == result
+    assert chain.browse_index(query.model_copy(update={"server": "Unknown"}), account=301, **binding) is None
+    assert module.call_count == 5
+
+
+def test_chain_browse_index_passes_raw_offsets_to_legacy_adapter(browse_index_chain: MediaServerChain) -> None:
+    """
+    无名称投影的适配器沿用可见卡片的分页，优先用服务端原始起点。
+    """
+    chain = browse_index_chain
+    module = chain.run_module
+    module.side_effect = [
+        None,
+        MediaServerBrowsePage(items=[MediaServerBrowseItem(item_id="one", title="長安")],
+                              has_more=True, next_start_index=24),
+        MediaServerBrowsePage(items=[MediaServerBrowseItem(item_id="two", title="霸王别姬")], has_more=True),
+        MediaServerBrowsePage(items=[MediaServerBrowseItem(item_id="three", title="星際迷航")]),
+    ]
+    chain.media_server_repository.get_browse_initials.return_value = {}
+    query = MediaServerBrowseIndexQuery(server="Index test", library_id="fallback", year=1999)
+    result = chain.browse_index(query, account=310, username="viewer", user_token="legacy", remote_user_id="remote")
+    assert result is not None
+    assert [(row.letter, row.offset) for row in result.entries] == [("B", 24), ("C", 0), ("X", 25)]
+    page_calls = module.call_args_list[1:]
+    assert [call.kwargs["start_index"] for call in page_calls] == [0, 24, 25]
+    for call in page_calls:
+        assert call.args == ("mediaserver_browse_items",)
+        assert call.kwargs["sort_by"] == "name"
+        assert call.kwargs["year"] == 1999
+        assert call.kwargs["user_token"] == "legacy"
+        assert call.kwargs["remote_user_id"] == "remote"
+
+
+@pytest.mark.parametrize(("library_id", "failed_page"), [
+    ("unavailable", None),
+    ("stalled", MediaServerBrowsePage(has_more=True, next_start_index=0)),
+])
+def test_chain_browse_index_does_not_cache_failed_pagination(
+    browse_index_chain: MediaServerChain, library_id: str, failed_page: MediaServerBrowsePage | None,
+) -> None:
+    """
+    识别上游响应丢失或分页停滞，重试能重新生成索引。
+    """
+    chain = browse_index_chain
+    module = chain.run_module
+    module.side_effect = [None, failed_page, [[MediaServerBrowseName(0, "retry", "长安", "Movie")]]]
+    chain.media_server_repository.get_browse_initials.return_value = {}
+    query = MediaServerBrowseIndexQuery(server="Index test", library_id=library_id)
+    with pytest.raises(MediaServerBrowseIndexUnavailable):
+        chain.browse_index(query, account=320)
+    result = chain.browse_index(query, account=320)
+    assert result is not None
+    assert [row.item_id for row in result.entries] == ["retry"]
 
 
 @pytest.mark.parametrize("server_type,api_prefix", [("emby", "emby/"), ("jellyfin", ""), ("zspace", "emby/"), ("ugreen", "")])

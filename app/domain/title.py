@@ -4,10 +4,11 @@
 
 import re
 from typing import Optional, Tuple
+from unicodedata import normalize
 
 import cn2an
 
-from app.foundation.text import count_words
+from app.foundation.text import convert, count_words
 from app.schemas.types import MediaType
 
 _MAX_TITLE_WORDS = 10
@@ -21,6 +22,29 @@ _MEDIA_FEATURE_PATTERN = re.compile(
 _MEDIA_SEPARATOR_PATTERN = re.compile(r"[\s\-_.:：·'\"()\[\]【】]+")
 _SENTENCE_PUNCTUATION_PATTERN = re.compile(r"[，。！？!?,；;]")
 _TITLE_CHARACTER_PATTERN = re.compile(r"[\u4e00-\u9fffA-Za-z]")
+
+
+def media_title_initial(title: str) -> str:
+    """
+    为媒体库索引取标题的拉丁字母或普通话拼音首字母。
+
+    :param title: 原始展示标题，忽略开头空白和标点并兼容全角字母
+    :return: A–Z 或 #，数字和未能转写的文字归入 #
+    """
+    normalized = normalize("NFKD", title)
+    first = next((offset for offset, char in enumerate(normalized) if char.isalnum()), None)
+    if first is None:
+        return "#"
+    leading = normalized[first]
+    if leading.isascii() or not leading.isalpha():
+        return leading.upper() if leading.isascii() and leading.isalpha() else "#"
+
+    # 拼音词典按需初始化，先归一繁简以复用多音词读音。
+    from pypinyin import Style, lazy_pinyin  # pylint: disable=import-outside-toplevel
+
+    syllables = lazy_pinyin(convert(normalized[first:], "zh-hans"), style=Style.FIRST_LETTER)
+    initial = syllables[0][:1].upper() if syllables else ""
+    return initial if len(initial) == 1 and "A" <= initial <= "Z" else "#"
 
 
 def is_media_title_like(value: str) -> bool:

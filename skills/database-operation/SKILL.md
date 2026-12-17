@@ -256,7 +256,7 @@ and pass the flag only for an explicitly authorized repair.
 - Purpose: Stores the local index and canonical media identity projected from media-server libraries.
 - Useful queries: Checking library presence, server/library/path placement, and season information.
 - Write boundary: This is a rebuildable projection; writes and cleanup belong to media-server synchronization.
-- Columns: `id`, `server`, `library`, `item_id`, `item_type`, `title`, `original_title`, `year`, `media_source`, `media_id`, `path`, `seasoninfo`, `note`, `lst_mod_date`
+- Columns: `id`, `server`, `library`, `item_id`, `item_type`, `title`, `title_initial`, `original_title`, `year`, `media_source`, `media_id`, `path`, `seasoninfo`, `note`, `lst_mod_date`
 
 ### `message`
 - Purpose: Stores inbound and outbound messages, channels, content, attachments, users, and timestamps.

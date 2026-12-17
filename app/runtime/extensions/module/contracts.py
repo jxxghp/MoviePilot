@@ -293,6 +293,15 @@ _METHOD_CONTRACTS = {
             "remote_user_id",
         ),
     ),
+    "mediaserver_browse_names": ModuleMethodContract(
+        family="media-server",
+        input_contract="MediaServerBrowseIndexQuery",
+        result_contract="Iterable[list[MediaServerBrowseName]] | None",
+        aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
+        required_parameters=("server", "query"),
+        optional_parameters=("username", "user_token", "remote_user_id"),
+        public_to_plugins=False,
+    ),
     "mediaserver_filter_options": ModuleMethodContract(
         family="media-server",
         input_contract="MediaServerFilterOptionsRequest",

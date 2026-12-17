@@ -516,6 +516,59 @@ class MediaServerBrowsePage(BaseModel):
     start_index: int = Field(default=0, description="当前页零基起始偏移")
     limit: int = Field(default=30, description="当前页请求上限")
     has_more: bool = Field(default=False, description="是否存在下一页数据")
+    next_start_index: Optional[int] = Field(default=None, description="下一页原始偏移")
+
+
+class MediaServerBrowseIndexQuery(BaseModel):
+    """
+    名称索引与海报分页共用的媒体库查询条件。
+
+    :ivar server: 媒体服务器配置名称
+    :ivar library_id: 可选媒体库标识
+    :ivar item_type: 可选条目类型过滤
+    :ivar genre: 可选风格过滤
+    :ivar year: 可选年份过滤
+    :ivar played_filter: 可选观看状态过滤
+    :ivar keyword: 可选库内搜索词
+    :ivar sort_order: 名称排序方向
+    :ivar refresh: 重新计算可能已过期的位置
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    server: str = Field(description="媒体服务器配置名称")
+    library_id: Optional[str] = Field(default=None, description="媒体库标识")
+    item_type: Optional[str] = Field(default=None, description="条目类型过滤")
+    genre: Optional[str] = Field(default=None, description="风格过滤")
+    year: Optional[int] = Field(default=None, description="年份过滤")
+    played_filter: Optional[str] = Field(default=None, description="已看或未看过滤")
+    keyword: Optional[str] = Field(default=None, description="库内搜索词")
+    sort_order: Literal["asc", "desc"] = Field(default="asc", description="名称排序方向")
+    refresh: bool = Field(default=False, description="重新计算索引位置", exclude=True)
+
+
+class MediaServerBrowseIndexEntry(BaseModel):
+    """
+    一个索引字母在名称排序结果中的首个条目。
+
+    :ivar letter: 拼音或拉丁文字首字母，数字及其他归入 #
+    :ivar offset: 与海报分页一致的零基位置
+    :ivar item_id: 跳转时用于复核位置的媒体条目标识
+    """
+
+    letter: str = Field(description="拼音或拉丁文字首字母，数字及其他归入 #")
+    offset: int = Field(ge=0, description="与海报分页一致的零基位置")
+    item_id: str = Field(description="跳转目标的条目标识")
+
+
+class MediaServerBrowseIndex(BaseModel):
+    """
+    当前媒体库整组查询结果中的可跳转索引。
+
+    :ivar entries: 按 #、A–Z 排列，每个分组最多保存一个位置
+    """
+
+    entries: list[MediaServerBrowseIndexEntry] = Field(default_factory=list, description="可跳转的索引字母")
 
 
 class MediaServerFilterOptions(BaseModel):

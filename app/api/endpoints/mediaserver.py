@@ -3,9 +3,9 @@
 """
 
 from pathlib import Path
-from typing import Any, List, Literal, Optional
+from typing import Annotated, Any, List, Literal, Optional
 
-from fastapi import Depends, HTTPException, Query, Request, status
+from fastapi import Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 
 from app.adapters.mediastream import (
@@ -48,6 +48,7 @@ from app.application.configuration import get_configured_system_config
 from app.application.danmaku import is_danmaku_enabled
 from app.application.mediaserver import (
     MEDIA_SERVER_EXISTENCE_QUERY,
+    MediaServerBrowseIndexUnavailable,
     MediaServerQueryService,
     get_mediaserver_configs,
 )
@@ -77,6 +78,8 @@ from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.media import build_media_key, resolve_media_identity
 from app.schemas.mediaserver import MediaServerAccountBinding as _SchemaMediaServerAccountBinding
 from app.schemas.mediaserver import MediaServerAccountBindRequest as _SchemaMediaServerAccountBindRequest
+from app.schemas.mediaserver import MediaServerBrowseIndex as _SchemaMediaServerBrowseIndex
+from app.schemas.mediaserver import MediaServerBrowseIndexQuery as _SchemaMediaServerBrowseIndexQuery
 from app.schemas.mediaserver import MediaServerBrowseItem as _SchemaMediaServerBrowseItem
 from app.schemas.mediaserver import MediaServerBrowsePage as _SchemaMediaServerBrowsePage
 from app.schemas.mediaserver import MediaServerExistingEpisodes as _SchemaMediaServerExistingEpisodes
@@ -1671,6 +1674,37 @@ def browse_library(
     if page is None:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="媒体服务器浏览请求失败")
     return _SchemaResponse(success=True, data=page)
+
+
+@router.get(
+    "/browse/index",
+    summary="查询按名称排序的媒体库首字母索引",
+    response_model=_SchemaResponse[_SchemaMediaServerBrowseIndex],
+)
+def browse_library_index(
+    query: Annotated[_SchemaMediaServerBrowseIndexQuery, Query()],
+    response: Response,
+    userinfo: _SchemaTokenPayload = Depends(verify_token),
+) -> _SchemaResponse[_SchemaMediaServerBrowseIndex]:
+    """
+    返回当前账号在全库筛选结果中可见的字母和跳转位置。
+
+    :param query: 与媒体库分页相同的范围及筛选条件
+    :param response: 响应对象，用于禁止跨账号 HTTP 缓存
+    :param userinfo: 已验证的当前账号
+    :return: 媒体库名称索引
+    """
+    try:
+        index = MediaServerChain().browse_index(
+            query, account=userinfo.sub or userinfo.username or "",
+            **_browse_user_options(userinfo.username, query.server),
+        )
+    except MediaServerBrowseIndexUnavailable as err:
+        raise HTTPException(status_code=502, detail="媒体服务器索引请求失败") from err
+    if index is None:
+        raise HTTPException(status_code=404, detail="媒体服务器未提供名称索引")
+    response.headers["Cache-Control"] = "private, no-store"
+    return _SchemaResponse(success=True, data=index)
 
 
 @router.get(

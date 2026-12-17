@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11544,
-  "edge_sha256": "b09424789b943a835eace9601ab63c2897b11e5182d81bc58dac73ec05c9c0eb",
+  "edge_count": 11548,
+  "edge_sha256": "9a327d949b81189212a51680618b4eb0b92cba105cead061671200389eb7b1b0",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4147,7 +4147,9 @@
     "app.application.mediaserver -> app.application.service",
     "app.application.mediaserver -> app.domain",
     "app.application.mediaserver -> app.domain.context",
+    "app.application.mediaserver -> app.domain.title",
     "app.application.mediaserver -> app.runtime",
+    "app.application.mediaserver -> app.runtime.features",
     "app.application.mediaserver -> app.runtime.log",
     "app.application.mediaserver -> app.schemas",
     "app.application.mediaserver -> app.schemas.media",
@@ -7346,6 +7348,8 @@
     "app.db.adapters.mediaserver -> app.application",
     "app.db.adapters.mediaserver -> app.application.mediaserver",
     "app.db.adapters.mediaserver -> app.db",
+    "app.db.adapters.mediaserver -> app.db.models",
+    "app.db.adapters.mediaserver -> app.db.models.mediaserver",
     "app.db.adapters.mediaserver -> app.db.oper",
     "app.db.adapters.mediaserver -> app.db.oper.mediaserver",
     "app.db.adapters.mediaserver -> app.db.uow",

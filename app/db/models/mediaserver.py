@@ -31,6 +31,8 @@ class MediaServerItem(Base):
     item_type: Mapped[Optional[str]] = mapped_column(String)
     # 标题
     title: Mapped[Optional[str]] = mapped_column(String, index=True)
+    # 同步时预生成的浏览首字母，旧记录可在浏览时补算。
+    title_initial: Mapped[Optional[str]] = mapped_column(String(1))
     # 原标题
     original_title: Mapped[Optional[str]] = mapped_column(String)
     # 年份

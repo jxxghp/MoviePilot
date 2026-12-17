@@ -2,13 +2,18 @@
 媒体服务器目录、条目、播放状态、图片访问与本地数据同步。
 """
 
+import hashlib
 import threading
 from datetime import datetime
-from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, Union, cast
+from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple, Union, cast
 
 from app.application.mediaserver import (
+    MediaServerBrowseIndexUnavailable,
+    MediaServerBrowseName,
     MediaServerRepository,
     MediaServerSyncItem,
+    build_media_server_browse_index,
+    cached_media_server_browse_index,
     get_mediaserver_configs,
 )
 from app.application.security.url import SecurityUtils
@@ -18,6 +23,8 @@ from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.schemas.event import AuthCredentials
 from app.schemas.mediaserver import (
+    MediaServerBrowseIndex,
+    MediaServerBrowseIndexQuery,
     MediaServerBrowseItem,
     MediaServerBrowsePage,
     MediaServerField,
@@ -386,6 +393,92 @@ class MediaServerChain(ChainBase):
                     item.server = server
                 self._sign_browse_item_images(item)
         return page
+
+    def browse_index(
+        self,
+        query: MediaServerBrowseIndexQuery,
+        *,
+        account: int | str,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
+    ) -> Optional[MediaServerBrowseIndex]:
+        """
+        在现有媒体库浏览鉴权范围内获取全库名称索引。
+
+        :param query: 媒体库范围、筛选和名称排序
+        :param account: 已认证 MoviePilot 账号，用于隔离索引缓存
+        :param username: 当前浏览的媒体服务器用户
+        :param user_token: 严格限定到绑定用户的可选令牌
+        :param remote_user_id: 持久化绑定的媒体服务器账号标识
+        :return: 索引快照，找不到服务器时为 None
+        :raises MediaServerBrowseIndexUnavailable: 当前媒体服务器查询失败
+        """
+        config = next((entry for entry in get_mediaserver_configs() if entry.name == query.server), None)
+        if config is None:
+            return None
+        config_digest = hashlib.sha256(config.model_dump_json().encode()).digest()
+        token_digest = hashlib.sha256(user_token.encode()).digest() if user_token else b""
+        scope = (
+            tuple(query.model_dump().items()), account, username, remote_user_id,
+            token_digest, config_digest, music_enabled(),
+        )
+
+        # 名称页的权限由上游查询决定。本地同步缓存仅补充上游已返回条目的拼音。
+        def load() -> MediaServerBrowseIndex:
+            """
+            读取轻量名称页并结合已同步的拼音首字母。
+            """
+            pages = cast(Optional[Iterable[list[MediaServerBrowseName]]], self.run_module(
+                "mediaserver_browse_names",
+                server=query.server,
+                query=query,
+                username=username,
+                user_token=user_token,
+                remote_user_id=remote_user_id,
+            ))
+            return build_media_server_browse_index(
+                pages if pages is not None else self._iter_browse_names(query, username, user_token, remote_user_id),
+                lambda item_ids: self.media_server_repository.get_browse_initials(query.server, item_ids),
+            )
+
+        return cached_media_server_browse_index(scope, load, refresh=query.refresh)
+
+    def _iter_browse_names(
+        self,
+        query: MediaServerBrowseIndexQuery,
+        username: Optional[str],
+        user_token: Optional[str],
+        remote_user_id: Optional[str],
+    ) -> Generator[list[MediaServerBrowseName], None, None]:
+        """
+        为没有轻量名称查询的适配器逐页提取现有浏览结果。
+
+        :param query: 浏览范围、筛选条件及名称排序
+        :param username: 当前媒体服务器用户名
+        :param user_token: 当前账号绑定令牌
+        :param remote_user_id: 当前绑定远端标识
+        :yields: 保留上游位置的名称页
+        :raises MediaServerBrowseIndexUnavailable: 上游中断或分页偏移无法推进
+        """
+        start = 0
+        while True:
+            page = cast(Optional[MediaServerBrowsePage], self.run_module(
+                "mediaserver_browse_items", **query.model_dump(), sort_by="name", start_index=start, limit=100,
+                username=username, user_token=user_token, remote_user_id=remote_user_id,
+            ))
+            if not isinstance(page, MediaServerBrowsePage):
+                raise MediaServerBrowseIndexUnavailable("媒体服务器未返回浏览内容")
+            yield [
+                MediaServerBrowseName(start + offset, item.item_id, item.title, item.item_type)
+                for offset, item in enumerate(page.items)
+            ]
+            if not page.has_more:
+                return
+            next_start = page.next_start_index if page.next_start_index is not None else start + len(page.items)
+            if next_start <= start:
+                raise MediaServerBrowseIndexUnavailable("媒体服务器分页偏移未推进")
+            start = next_start
 
     def filter_options(
         self,

@@ -6,17 +6,19 @@ import hashlib
 import json
 import re
 import traceback
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple, Union
 
 from requests import Response
 
 from app.adapters.network.http import RequestUtils
-from app.application.mediaserver import MediaServerIdentityHelper, format_emby_family_item
+from app.application.mediaserver import MediaServerBrowseName, MediaServerIdentityHelper, format_emby_family_item
 from app.foundation.url import UrlUtils
 from app.modules._base.embybrowse import (
     EmbyBrowseConfig,
     emby_browse_items,
+    emby_browse_names,
     emby_build_auth_headers,
     emby_chapter_image_url,
     emby_filter_options,
@@ -41,6 +43,9 @@ from app.modules._base.mediaserver import (
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.schemas.dashboard import Statistic as _SchemaStatistic
+from app.schemas.mediaserver import (
+    MediaServerBrowseIndexQuery as _SchemaMediaServerBrowseIndexQuery,
+)
 from app.schemas.mediaserver import (
     MediaServerBrowseItem as _SchemaMediaServerBrowseItem,
 )
@@ -777,6 +782,26 @@ class Emby:
             start_index=start_index,
             limit=limit,
         )
+
+    def browse_names(
+        self,
+        query: _SchemaMediaServerBrowseIndexQuery,
+        *,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
+    ) -> Optional[Iterable[list[MediaServerBrowseName]]]:
+        """
+        在当前 Emby 用户范围内读取轻量名称索引。
+
+        :param query: 与媒体库浏览一致的查询范围
+        :param username: 可选用户名
+        :param user_token: 可选绑定令牌
+        :param remote_user_id: 持久化绑定的远端账号标识
+        :return: 按名称排序的轻量页，无法建立会话时为 None
+        """
+        cfg = self._browse_config(username, user_token=user_token, remote_user_id=remote_user_id)
+        return emby_browse_names(cfg, query) if cfg else None
 
     def get_filter_options(
         self,

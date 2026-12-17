@@ -6922,6 +6922,30 @@
       "timeout_policy": "caller_budget",
       "version": 1
     },
+    "mediaserver_browse_names": {
+      "aggregation": "first_non_empty",
+      "error_policy": "isolate_provider",
+      "execution": "sync_or_async",
+      "family": "media-server",
+      "input_contract": "MediaServerBrowseIndexQuery",
+      "optional_parameters": [
+        "remote_user_id",
+        "user_token",
+        "username"
+      ],
+      "plugin_short_circuit": true,
+      "public_to_plugins": false,
+      "required_parameters": [
+        "query",
+        "server"
+      ],
+      "result_contract": "Iterable[list[MediaServerBrowseName]] | None",
+      "result_shape": "any",
+      "supports_async": true,
+      "supports_sync": true,
+      "timeout_policy": "caller_budget",
+      "version": 1
+    },
     "mediaserver_chapter_image_url": {
       "aggregation": "first_non_empty",
       "error_policy": "isolate_provider",
@@ -9227,7 +9251,7 @@
     }
   },
   "run_module": {
-    "call_count": 271,
+    "call_count": 273,
     "dynamic_call_count": 1,
     "dynamic_calls": [
       {
@@ -9236,7 +9260,7 @@
         "mode": "sync"
       }
     ],
-    "method_count": 228,
+    "method_count": 229,
     "methods": {
       "anilist_credits": [
         {
@@ -10202,6 +10226,13 @@
         }
       ],
       "mediaserver_browse_items": [
+        {
+          "caller": "app.chain.mediaserver",
+          "count": 2,
+          "mode": "sync"
+        }
+      ],
+      "mediaserver_browse_names": [
         {
           "caller": "app.chain.mediaserver",
           "count": 1,
