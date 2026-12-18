@@ -151,6 +151,9 @@ def test_full_gc_releases_allocator_after_collect(monkeypatch):
     完整回收必须先归还 Python 对象，再归还分配器空闲页。
     """
     order: list[str] = []
+    monkeypatch.setattr(
+        "app.scheduler.maintenance.MemoryBackend.expire_regions", lambda: order.append("expired") or 2
+    )
     monkeypatch.setattr("app.scheduler.maintenance.gc.collect", lambda: order.append("collect") or 3)
     monkeypatch.setattr(
         "app.scheduler.maintenance.release_allocator_memory", lambda: order.append("release") or "jemalloc"
@@ -159,7 +162,7 @@ def test_full_gc_releases_allocator_after_collect(monkeypatch):
 
     SchedulerMaintenanceOwner.full_gc()
 
-    assert order == ["collect", "release"]
+    assert order == ["expired", "collect", "release"]
 
 
 def test_thread_cache_flush_uses_jemalloc(linux, monkeypatch):

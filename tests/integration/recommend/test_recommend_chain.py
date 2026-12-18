@@ -4,6 +4,8 @@
 
 import asyncio
 import inspect
+import weakref
+from dataclasses import replace
 from typing import Generator
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -12,6 +14,7 @@ import pytest
 from app.chain.recommend import RecommendChain
 from app.domain.context import MusicInfo
 from app.runtime.cache import TTLCache
+from app.runtime.stop import ProcessStopState
 from app.schemas.types import MUSIC_ENTITY_ALBUM
 
 SYNC_EMPTY_CACHE_CASES = [
@@ -62,6 +65,60 @@ def isolated_recommend_cache() -> Generator[None, None, None]:
     clear_recommend_cache()
     yield
     clear_recommend_cache()
+
+
+def test_recommend_refresh_releases_pages_before_prefetching_posters(monkeypatch):
+    """
+    推荐预取只保留海报地址，释放缓存后端未持有的媒体对象。
+    """
+
+    class MediaItem(dict):
+        """
+        可弱引用的推荐条目，模拟写入外部缓存后应释放的反序列化对象。
+        """
+
+    def fetch_empty_page(*, page):
+        """
+        其余来源为空，供推荐任务按原顺序遍历。
+        """
+        assert page == 1
+        return []
+
+    def fetch_poster_page(*, page):
+        """
+        返回带海报与缺少海报的条目，并记录其弱引用。
+        """
+        assert page == 1
+        items = [MediaItem(poster_path="https://image.test/original/poster.jpg"), MediaItem(title="无海报")]
+        references.extend(weakref.ref(item) for item in items)
+        return items
+
+    def fetch_poster(url):
+        """
+        海报下载开始时，任务已释放对应媒体对象。
+        """
+        assert all(reference() is None for reference in references)
+        urls.append(url)
+
+    references = []
+    urls = []
+    progress = Mock()
+    chain = RecommendChain()
+    monkeypatch.setattr(chain, "cache_max_pages", 1)
+    monkeypatch.setattr("app.runtime.config.settings.MUSIC_ENABLE", False)
+    monkeypatch.setattr("app.chain.recommend.runtime_stop_state", ProcessStopState())
+    runtime_config = replace(chain.runtime_config, global_image_cache=True)
+    monkeypatch.setattr(chain, "_runtime_config_provider", lambda: runtime_config)
+    for name, _, _ in SYNC_EMPTY_CACHE_CASES:
+        monkeypatch.setattr(chain, name, fetch_empty_page)
+    monkeypatch.setattr(chain, "douban_tv_hot", fetch_poster_page)
+    monkeypatch.setattr(chain, "_RecommendChain__fetch_and_save_image", fetch_poster)
+
+    chain.refresh_recommend(progress_callback=progress)
+
+    assert urls == ["https://image.test/w500/poster.jpg"]
+    assert progress.call_args_list[-2].kwargs["data"] == {"poster_total": 2, "poster_finished": 2}
+    assert progress.call_args.kwargs["value"] == 100
 
 
 @pytest.mark.parametrize(("method", "kwargs"), [

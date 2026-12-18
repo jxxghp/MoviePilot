@@ -15,8 +15,6 @@ from pathlib import Path
 from typing import Any, Callable, List, Optional, Protocol, TypeVar, cast
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
-from PIL import Image
-
 from app.application.configuration import get_chain_runtime_config_snapshot
 from app.application.security.url import SecurityUtils
 from app.foundation.singleton import Singleton
@@ -627,6 +625,10 @@ class ImageHelper(metaclass=Singleton):
         if not content:
             return None
         try:
+            # 与图片内容校验一起加载，确保精简构建也能处理 AVIF。
+            import pillow_avif  # noqa: F401  # pylint: disable=unused-import
+            from PIL import Image
+
             with Image.open(io.BytesIO(content)) as image:
                 image_format = (image.format or "").upper()
                 if verify:

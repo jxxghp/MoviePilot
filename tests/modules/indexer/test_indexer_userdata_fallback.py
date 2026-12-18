@@ -3,10 +3,12 @@
 验证站点用户数据读取失败时的回退策略。
 """
 
+from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import app.modules.indexer as indexer_module
+from app.foundation import reflection
 from app.modules.indexer import IndexerModule
 from app.modules.indexer.parser import SiteSchema
 
@@ -131,3 +133,31 @@ def test_refresh_userdata_uses_declared_page_and_runtime_user_agent(monkeypatch)
     assert result.userid == "123"
     assert captured["url"] == "https://www.musopia.vip/index.php"
     assert captured["ua"] == "MoviePilot-Test-UA"
+
+
+def test_indexer_loads_userdata_parser_catalog_on_first_use(monkeypatch):
+    """
+    首次资料读取发现真实解析器并保留专用模型，后续调用复用目录。
+    """
+    # 发现仍会导入各解析器，避免重载影响其他用例已保留的类对象。
+    monkeypatch.setattr(
+        reflection, "importlib", SimpleNamespace(import_module=import_module, reload=lambda module: module)
+    )
+    load = Mock(wraps=reflection.ModuleHelper.load)
+    monkeypatch.setattr(indexer_module, "ModuleHelper", SimpleNamespace(load=load))
+    indexer = IndexerModule()
+    indexer.init_module()
+    load.assert_not_called()
+
+    assert indexer.refresh_userdata({"name": "public", "public": True}) is None
+    assert indexer.refresh_userdata({"name": "public", "public": True}) is None
+    assert {parser.schema for parser in indexer._get_site_schemas()} >= {
+        SiteSchema.FileList,
+        SiteSchema.Ipt,
+        SiteSchema.NexusHhanclub,
+        SiteSchema.NexusProject,
+        SiteSchema.NexusRabbit,
+        SiteSchema.SmallHorse,
+    }
+    assert load.call_count == 1
+    assert load.call_args.args == ("app.modules.indexer.parser",)

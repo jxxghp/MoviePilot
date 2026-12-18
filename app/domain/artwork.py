@@ -6,8 +6,6 @@ import re
 from io import BytesIO
 from xml.etree import ElementTree
 
-from PIL import Image
-
 
 def normalize_artwork(content: bytes) -> tuple[bytes, str]:
     """
@@ -38,6 +36,8 @@ def normalize_artwork(content: bytes) -> tuple[bytes, str]:
                 and (not separator or namespace == "{http://www.w3.org/2000/svg")
             ):
                 return content, ".svg"
+
+    from PIL import Image
 
     try:
         with Image.open(BytesIO(content)) as image:

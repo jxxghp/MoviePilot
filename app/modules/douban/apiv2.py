@@ -14,8 +14,6 @@ from random import choice
 from typing import Any, Callable, Optional, ParamSpec, Protocol, TypeVar, Union, cast
 from urllib import parse
 
-from bs4 import BeautifulSoup
-
 from app.adapters.network.http import AsyncRequestUtils, RequestUtils
 from app.application.music.observation import music_request_timeout, report_music_recognition
 from app.foundation.singleton import WeakSingleton
@@ -1102,6 +1100,8 @@ class DoubanApi(metaclass=WeakSingleton):
         """
         if not content:
             return []
+        from bs4 import BeautifulSoup
+
         soup = BeautifulSoup(content, "html.parser")
         items: list[dict[str, Any]] = []
         for row in soup.select("tr.item[id]"):
@@ -1144,6 +1144,8 @@ class DoubanApi(metaclass=WeakSingleton):
         """
         if not content:
             return []
+        from bs4 import BeautifulSoup
+
         soup = BeautifulSoup(content, "html.parser")
         heading = next(
             (node for node in soup.select("h2") if "豆瓣新碟榜" in node.get_text()),

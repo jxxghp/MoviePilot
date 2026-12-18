@@ -2,6 +2,9 @@
 自由文本日期解析的语言范围与结果契约。
 """
 
+import subprocess
+import sys
+
 import pytest
 from dateparser.languages.loader import LocaleDataLoader
 
@@ -42,3 +45,28 @@ def test_unparseable_text_loads_only_candidate_languages(text, monkeypatch):
     assert temporal.normalize_datetime(text) == text
     assert temporal.parse_timestamp(text) == 0
     assert len(LocaleDataLoader._loaded_locales) <= len(temporal._DATE_TEXT_LANGUAGES)
+
+
+def test_standard_timestamps_do_not_load_relative_date_parser():
+    """
+    标准站点时间及秒以下精度由标准库处理；相对日期在首用时加载语言数据。
+    """
+    subprocess.run(
+        [sys.executable, "-c", """
+import datetime
+import sys
+from app.foundation.temporal import normalize_datetime, parse_timestamp
+
+sample = "2026-09-30T12:31:15.123456789+08:00"
+assert normalize_datetime(sample) == "2026-09-30 12:31:15"
+assert parse_timestamp(sample) == datetime.datetime.fromisoformat(sample).timestamp()
+assert normalize_datetime("2026-09-30") == "2026-09-30 00:00:00"
+assert "dateparser" not in sys.modules
+assert parse_timestamp("2 hours ago") > 0
+assert "dateparser" in sys.modules
+assert parse_timestamp("2026-01-02T03:04:05-00:30") == 0
+"""],
+        check=True,
+        capture_output=True,
+        text=True,
+    )

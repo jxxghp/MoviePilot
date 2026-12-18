@@ -2,11 +2,14 @@
 MoviePilot Uvicorn factory、reload 与生产服务器入口测试。
 """
 
+import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from PIL import Image
 from uvicorn import Config
 from uvicorn.supervisors.watchfilesreload import FileFilter
 
@@ -169,6 +172,30 @@ def test_production_server_preserves_shutdown_requested_before_creation(
     server = main.create_server()
 
     assert server.should_exit is True
+
+
+def test_windows_tray_loads_packaged_icon_when_started(monkeypatch, tmp_path):
+    """
+    模拟打包的 Windows 入口，验证托盘实际读取 ICO 并启动图标线程。
+    """
+    with Image.new("RGBA", (32, 32), "blue") as image:
+        image.save(tmp_path / "app.ico")
+    monkeypatch.setattr(main.SystemUtils, "is_frozen", lambda: True)
+    monkeypatch.setattr(main.SystemUtils, "is_windows", lambda: True)
+    monkeypatch.setattr(main, "get_runtime_setting", {"ROOT_PATH": tmp_path, "PROJECT_NAME": "MoviePilot"}.__getitem__)
+    pystray = SimpleNamespace(Icon=MagicMock(), Menu=MagicMock(), MenuItem=MagicMock())
+    monkeypatch.setitem(sys.modules, "pystray", pystray)
+    thread = MagicMock()
+    monkeypatch.setattr(main, "threading", SimpleNamespace(Thread=thread))
+
+    main.start_tray()
+
+    assert pystray.Icon.call_args.args == ("MoviePilot",)
+    with pystray.Icon.call_args.kwargs["icon"] as icon:
+        assert icon.format == "ICO"
+        assert icon.size == (32, 32)
+    thread.assert_called_once_with(target=pystray.Icon.return_value.run, daemon=True)
+    thread.return_value.start.assert_called_once_with()
 
 
 def test_local_launcher_keeps_module_entrypoint():

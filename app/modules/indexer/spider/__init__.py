@@ -9,7 +9,6 @@ from typing import Any, List, Optional, cast
 from urllib.parse import parse_qs, quote, urlparse
 
 from jinja2 import Template
-from pyquery import PyQuery
 
 from app.adapters.network.http import AsyncRequestUtils, RequestUtils
 from app.adapters.system import rust as rust_accel
@@ -1205,6 +1204,8 @@ class SiteSpider:
         """
         if not self._result_offset:
             return html_text
+        from pyquery import PyQuery
+
         rows = html_doc(self.list.get('selector', ''))
         PyQuery(rows[:self._result_offset]).remove()
         PyQuery(rows[self._result_offset + self.result_num:]).remove()
@@ -1222,6 +1223,8 @@ class SiteSpider:
         if not html_text:
             self.is_error = True
             return []
+
+        from pyquery import PyQuery
 
         # 响应已经解码，XML 编码声明会让 lxml 拒绝 Unicode；标签大小写与 Rust HTML 解析保持一致。
         html_text = re.sub(r"^[\s\ufeff]*<\?xml\b[^>]*\?>", "", html_text, count=1)

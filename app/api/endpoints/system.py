@@ -12,9 +12,6 @@ from typing import Annotated, Any, Literal, Optional
 from urllib.parse import urlsplit
 
 import anyio
-
-# 导入时注册 AVIF 解码器，因此保留未直接引用的依赖。
-import pillow_avif  # noqa: F401  # pylint: disable=unused-import
 from fastapi import Body, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 

@@ -4,6 +4,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime
+from threading import Lock
 from types import MappingProxyType
 from typing import Any, Callable, List, Mapping, Optional, Protocol, Tuple, Union, cast
 from urllib.parse import urljoin, urlsplit
@@ -328,16 +329,27 @@ class IndexerModule(_ModuleBase):
     提供站点种子、字幕搜索及用户数据刷新，按站点类型选择对应解析器。
     """
 
-    _site_schemas: list[type[SiteParserBase]] = []
+    _site_schemas: list[type[SiteParserBase]] | None = None
+    _site_schemas_lock = Lock()
 
     def init_module(self) -> None:
         """
-        加载站点用户数据解析器。
+        为当前模块代际重置资料解析器目录。
         """
-        self._site_schemas = ModuleHelper.load(
-            'app.modules.indexer.parser',
-            filter_func=lambda _, obj: hasattr(obj, 'schema') and getattr(obj, 'schema') is not None)
-        pass
+        with self._site_schemas_lock:
+            self._site_schemas = None
+
+    def _get_site_schemas(self) -> list[type[SiteParserBase]]:
+        """
+        首次刷新用户资料时发现解析器，并让并发刷新共用同一份目录。
+        """
+        with self._site_schemas_lock:
+            if self._site_schemas is None:
+                self._site_schemas = ModuleHelper.load(
+                    'app.modules.indexer.parser',
+                    filter_func=lambda _, obj: getattr(obj, 'schema', None) is not None,
+                )
+            return self._site_schemas
 
     @staticmethod
     def get_name() -> str:
@@ -1310,6 +1322,7 @@ class IndexerModule(_ModuleBase):
         :param site: 站点
         :return: 用户数据
         """
+        site_schemas = self._get_site_schemas()
 
         def __get_site_obj(schema_value: Optional[str] = None) -> Optional[SiteParserBase]:
             """
@@ -1318,7 +1331,7 @@ class IndexerModule(_ModuleBase):
             :param schema_value: 指定 schema, 默认取站点声明的 schema
             """
             schema_value = schema_value or site.get("schema")
-            for site_schema in self._site_schemas:
+            for site_schema in site_schemas:
                 if site_schema.schema and site_schema.schema.value == schema_value:
                     site_url = cast(str, site.get("url"))
                     userdata_path = str(site.get("userdata_path") or "").strip()
@@ -1357,7 +1370,7 @@ class IndexerModule(_ModuleBase):
             # 兼容资源文件 schema 标注错误/变种站点的场景
             if not site_obj.userid and not site.get("public") and getattr(site_obj, "allow_schema_fallback", True):
                 tried = {site.get("schema")}
-                for site_schema in self._site_schemas:
+                for site_schema in site_schemas:
                     if (
                         not site_schema.schema
                         or site_schema.schema.value in tried

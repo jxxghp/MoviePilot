@@ -4,8 +4,6 @@
 
 import os
 
-from pyquery import PyQuery
-
 from app.runtime.log import logger
 
 CHALLENGE_TITLES = [
@@ -38,13 +36,15 @@ def under_challenge(html_text: str) -> bool:
     """
     if not html_text:
         return False
-    page_title = PyQuery(html_text)('title').text()
+    from pyquery import PyQuery
+
+    html_doc = PyQuery(html_text)
+    page_title = html_doc('title').text()
     logger.debug("under_challenge page_title=" + page_title)
     for title in CHALLENGE_TITLES:
         if page_title.lower() == title.lower():
             return True
     for selector in CHALLENGE_SELECTORS:
-        html_doc = PyQuery(html_text)
         if html_doc(selector):
             return True
     return False

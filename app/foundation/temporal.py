@@ -4,15 +4,18 @@
 
 import bisect
 import datetime
+import re
 from typing import Any, Optional, Union, overload
-
-import dateparser
-import dateutil.parser
 
 # dateparser 自由文本解析的候选语言，覆盖站点与存储返回的简繁中文、日文和英文日期。
 # 不传 languages 时，无法识别的文本会让 dateparser 逐个尝试并常驻全部 205 种语言数据，
 # 进程多占约 35MB；限定后约 4MB。其他语言的日期文本不再被识别，按无法解析处理。
 _DATE_TEXT_LANGUAGES = ["zh", "zh-Hant", "ja", "en"]
+# 限定为来源常见的本地时间、UTC 和东八区写法，其他偏移沿用原解析器的支持范围。
+_ISO_DATE_TEXT = re.compile(
+    r"[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,9})?(?:Z|\+00:00|\+08:00)?)?"
+)
 
 
 def format_approx_duration(seconds: Union[str, int, float]) -> str:
@@ -54,10 +57,29 @@ def parse_datetime(value: Any) -> Optional[datetime.datetime]:
     """
     将常见日期表达解析为 datetime，无法解析时返回 None。
     """
+    import dateutil.parser
+
     try:
         return dateutil.parser.parse(value)
     except (TypeError, ValueError, dateutil.parser.ParserError):
         return None
+
+
+def _parse_date_text(value: str) -> datetime.datetime | None:
+    """
+    用标准库解析完整 ISO 日期，其他写法按原语言范围解析。
+
+    :param value: 站点、存储或用户返回的日期文本
+    :return: 日期对象，无法识别时由解析器返回 None
+    """
+    if _ISO_DATE_TEXT.fullmatch(value):
+        try:
+            return datetime.datetime.fromisoformat(value)
+        except ValueError:
+            pass
+    import dateparser
+
+    return dateparser.parse(value, languages=_DATE_TEXT_LANGUAGES)
 
 
 @overload
@@ -80,7 +102,7 @@ def normalize_datetime(value: Optional[str]) -> Optional[str]:
     if not value:
         return value
     try:
-        parsed = dateparser.parse(value, languages=_DATE_TEXT_LANGUAGES)
+        parsed = _parse_date_text(value)
         return parsed.strftime("%Y-%m-%d %H:%M:%S") if parsed else value
     except (TypeError, ValueError, OverflowError):
         return value
@@ -134,7 +156,7 @@ def parse_timestamp(value: str) -> float:
     if not value:
         return 0
     try:
-        parsed = dateparser.parse(value, languages=_DATE_TEXT_LANGUAGES)
+        parsed = _parse_date_text(value)
         return parsed.timestamp() if parsed else 0
     except (TypeError, ValueError, OverflowError):
         return 0
