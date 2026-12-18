@@ -249,7 +249,7 @@ async def test_channel_task_delivery_rejection_is_logged(monkeypatch) -> None:
     )
     message = object()
     prepare_result = AsyncMock(return_value=message)
-    monkeypatch.setattr("app.agent.tasks.run_agent_blocking", prepare_result)
+    monkeypatch.setattr("app.agent.tools.base.run_agent_blocking", prepare_result)
     error = NotificationDeliveryError("平台拒绝投递")
     post_message = AsyncMock(side_effect=error)
     monkeypatch.setattr(

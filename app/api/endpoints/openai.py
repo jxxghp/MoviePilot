@@ -35,6 +35,7 @@ from app.application.agent import get_running_agent_manager
 from app.application.configuration import get_api_runtime_config_snapshot
 from app.runtime.execution import run_in_threadpool
 from app.runtime.tasks import TaskRegistry
+from app.runtime.thread import ThreadHelper
 from app.schemas.openai import OpenAIChatCompletionResponse as _SchemaOpenAIChatCompletionResponse
 from app.schemas.openai import OpenAIChatCompletionsRequest as _SchemaOpenAIChatCompletionsRequest
 from app.schemas.openai import OpenAIErrorDetail as _SchemaOpenAIErrorDetail
@@ -512,7 +513,7 @@ async def _run_managed_agent(
             username=username,
             reply_mode=ReplyMode.CAPTURE_ONLY,
             allow_message_tools=True,
-            agent_factory=_get_collecting_agent_type(),
+            agent_factory=await ThreadHelper().run(_get_collecting_agent_type),
             agent_setup=configure_agent,
             wait_for_completion=True,
         )

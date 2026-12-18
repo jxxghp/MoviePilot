@@ -6,7 +6,6 @@ Agent 渠道绑定与自主任务执行账号的解析。
 
 from typing import cast
 
-from app.agent.tools.base import run_agent_blocking
 from app.application.security.user import ChainUserRepository, UserSnapshot
 from app.schemas.types import NotificationChannel
 
@@ -43,6 +42,8 @@ async def resolve_channel_user(
     }.get(channel or "")
     if not keys or not user_id:
         return None
+    from app.agent.tools.base import run_agent_blocking
+
     username = await run_agent_blocking(
         "db", users.find_name_by_bindings,
         {key: user_id for key in keys}, match_any=True,
@@ -69,6 +70,7 @@ async def require_execution_user(
     :raises AgentIdentityError: 身份缺失、账号删除或停用
     """
     if authorization_id:
+        from app.agent.tools.base import run_agent_blocking
         from app.application.security.authorization import get_channel_authorization
 
         service = get_channel_authorization()
@@ -128,6 +130,7 @@ async def resolve_task_user(
     if execution_user_id is not None:
         return await require_execution_user(users, execution_user_id, execution_user_identity, authorization_id, "schedule")
     if channel and source and channel not in {NotificationChannel.Web.value, NotificationChannel.WebAgent.value}:
+        from app.agent.tools.base import run_agent_blocking
         from app.application.security.authorization import get_channel_authorization
 
         service = get_channel_authorization()
@@ -143,6 +146,7 @@ async def resolve_task_user(
     if integration:
         if not is_admin:
             raise AgentIdentityError("API 集成未通过管理员身份验证，无法创建计划任务。")
+        from app.agent.tools.base import run_agent_blocking
         from app.application.security.auth import build_superuser_token_payload
 
         payload = await run_agent_blocking("db", build_superuser_token_payload)

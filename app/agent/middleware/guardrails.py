@@ -16,6 +16,7 @@ from langgraph.graph.message import add_messages
 from langgraph.types import Command
 
 from app.agent.code.authority import RPC_RESULT_KEY
+from app.agent.contracts import GUARDRAIL_REPLY_PREFIX
 from app.agent.guardrails.completion import (
     CONTINUATION_NUDGE,
     FRAGMENT_NUDGE,
@@ -37,7 +38,6 @@ from app.agent.tools.result import EXECUTION_OUTCOME_KEY, TOOL_OBSERVATION_MARKE
 
 TURN_STATUS_KEY = 'moviepilot_turn_status'
 GUARDRAIL_KEY = 'moviepilot_guardrail'
-GUARDRAIL_REPLY_PREFIX = '本轮未完成：'
 _TOOL_ALIASES = {'task': 'delegate_task', 'update_plan': 'todo_list', 'get_tool_execution': 'process_manage',
                  'edit_file': 'patch', 'apply_patch': 'patch', 'search_web': 'web_search',
                  'send_local_file': 'send_message', 'send_voice_message': 'send_message'}

@@ -2,15 +2,16 @@
 Agent 会话队列、worker 与资源状态的唯一 owner。
 """
 
+from __future__ import annotations
+
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Awaitable, Callable, Dict, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, cast
 
-from app.agent.contracts import ReplyMode
-from app.agent.evidence.scope import conversation_reference_scope
+from app.agent.contracts import ReplyMode, SessionUsageSnapshot
+from app.agent.loader import get_moviepilot_agent_type
 from app.agent.memory import MemoryManager, memory_manager
-from app.agent.orchestrator import MoviePilotAgent, _SessionUsageSnapshot
 from app.agent.steering import SteeringInbox, SteeringMessage, SteeringStatusCallback
 from app.agent.terminal.ownership import TerminalScope, close_terminal_scope
 from app.application.agent import AgentDataContext
@@ -20,7 +21,11 @@ from app.runtime.execution import run_in_threadpool
 from app.runtime.log import logger
 from app.runtime.observability import record_metric
 from app.runtime.settings import get_runtime_setting
+from app.runtime.thread import ThreadHelper
 from app.schemas.types import NotificationChannel
+
+if TYPE_CHECKING:
+    from app.agent.orchestrator import MoviePilotAgent
 
 
 def _agent_task_metric_type(source: object, channel: object = None) -> str:
@@ -272,7 +277,7 @@ class AgentSessionOwner:
         if agent:
             status = agent.get_session_status()
         else:
-            status = _SessionUsageSnapshot(
+            status = SessionUsageSnapshot(
                 model=get_runtime_setting('LLM_MODEL'),
                 context_window_tokens=(
                     get_runtime_setting('LLM_MAX_CONTEXT_TOKENS') * 1000
@@ -769,6 +774,8 @@ class AgentSessionOwner:
         :param terminal_scope: 本轮绑定的独立终端作用域，没有时为 None
         :return: Agent 处理该补充消息后的结果文本
         """
+        from app.agent.evidence.scope import conversation_reference_scope
+
         with conversation_reference_scope(message.conversation_context):
             return cast(
                 str,
@@ -812,8 +819,10 @@ class AgentSessionOwner:
             logger.info(
                 f"创建新的AI智能体实例，session_id: {session_id}, user_id: {task.user_id}"
             )
+            agent: MoviePilotAgent
             if task.agent_factory is None:
-                agent = MoviePilotAgent(
+                agent_type = await ThreadHelper().run(get_moviepilot_agent_type)
+                agent = agent_type(
                     session_id=session_id,
                     user_id=task.user_id,
                     channel=task.channel,
@@ -906,6 +915,8 @@ class AgentSessionOwner:
         steering_status_callback = self._build_steering_status_callback(task)
         await inbox.begin_run(steering_status_callback)
         try:
+            from app.agent.evidence.scope import conversation_reference_scope
+
             with conversation_reference_scope(task.conversation_context):
                 result = await agent.process(task.message, **process_kwargs)
             # 模型最终回合返回后仍可能有已入 inbox 的补充消息；按 FIFO 逐条取出

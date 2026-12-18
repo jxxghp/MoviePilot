@@ -2,6 +2,7 @@
 受控线程池提交与关闭，保留任务上下文并回收线程执行资源。
 """
 
+import asyncio
 import threading
 import time
 from concurrent.futures import Future
@@ -76,6 +77,19 @@ class ThreadHelper(metaclass=Singleton):
                     context.run, func, *args, **kwargs
                 ),
             )
+
+    async def run(
+            self, func: Callable[..., _Result], *args: Any, **kwargs: Any,
+    ) -> _Result:
+        """
+        在宿主已有线程池执行同步调用并等待结果。
+
+        :param func: 由线程池执行的同步函数
+        :param args: 同步函数的位置参数
+        :param kwargs: 同步函数的关键字参数
+        :return: 同步函数返回的结果
+        """
+        return await asyncio.wrap_future(self.submit(func, *args, **kwargs))
 
     def reopen(self) -> bool:
         """
