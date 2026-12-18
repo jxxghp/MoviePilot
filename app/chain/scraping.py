@@ -7,6 +7,7 @@ import re
 import shutil
 import threading
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -18,6 +19,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
 from typing import Any, Iterable, List, Optional, Protocol, Self, Tuple, Union, cast
 from urllib.parse import urlsplit
+from xml.sax.saxutils import escape
 
 from app.application.audio import AudioMetadataHelper, music_cue_enabled
 from app.application.configuration import (
@@ -206,6 +208,18 @@ def _scraping_http_snapshot() -> ScrapingHttpPort:
 
 
 scraping_lock = Lock()
+
+
+_NFO_MERGE_FIELDS = {
+    "movie": ("title", "originaltitle", "plot", "outline"),
+    "tvshow": ("title", "originaltitle", "plot", "outline"),
+    "season": ("title", "plot", "outline"),
+    "episodedetails": ("title", "plot", "outline"),
+}
+_NFO_GENERIC_TITLE = re.compile(
+    r"(?:第\s*\d+\s*[集话期]|季\s*\d+|(?:episode|ep|e|s\d+e)?\s*\d+)",
+    flags=re.IGNORECASE,
+)
 
 current_umask = os.umask(0)
 os.umask(current_umask)
@@ -522,6 +536,188 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 f"{scraping_option.type.value} {scraping_option.metadata.value} 文件已存在，跳过"
             )
             return False
+
+    @staticmethod
+    def _is_generic_nfo_title(value: str, item_type: ScrapingTarget) -> bool:
+        """
+        判断标题是否是空值或纯季集编号占位符。
+        """
+        if not value:
+            return True
+        if item_type not in {ScrapingTarget.EPISODE, ScrapingTarget.SEASON}:
+            return False
+        return bool(_NFO_GENERIC_TITLE.fullmatch(value.strip()))
+
+    @staticmethod
+    def _nfo_missing_fields(root: ET.Element, item_type: ScrapingTarget) -> tuple[str, ...]:
+        """
+        返回已有 NFO 中需要补缺的白名单字段。
+        """
+        fields = _NFO_MERGE_FIELDS.get(root.tag)
+        if not fields:
+            return ()
+        missing = []
+        for tag in fields:
+            value = (root.findtext(tag) or "").strip()
+            if tag == "title":
+                if ScrapingChain._is_generic_nfo_title(value, item_type):
+                    missing.append(tag)
+            elif not value:
+                missing.append(tag)
+        return tuple(missing)
+
+    def _read_nfo_bytes(self, fileitem: _SchemaFileItem) -> Optional[bytes]:
+        """
+        读取已有 NFO 内容，远端文件下载到临时目录后读取。
+        """
+        try:
+            with TemporaryDirectory() as directory:
+                downloaded = self.storagechain.download_file(
+                    fileitem, path=Path(directory)
+                )
+                if not downloaded:
+                    return None
+                return Path(downloaded).read_bytes()
+        except Exception as err:
+            logger.warn(f"读取 NFO 失败：{fileitem.path} - {err}")
+            return None
+
+    @staticmethod
+    def _merge_nfo_content(
+            existing: bytes,
+            candidate: str,
+            item_type: ScrapingTarget,
+            missing_fields: tuple[str, ...],
+    ) -> Optional[str]:
+        """
+        仅替换缺失字段，保留已有 NFO 的其余内容与格式。
+        """
+        try:
+            existing_root = ET.fromstring(existing)
+            candidate_root = ET.fromstring(candidate.encode("utf-8"))
+        except ET.ParseError as err:
+            logger.warn(f"NFO 解析失败，跳过字段补缺：{err}")
+            return None
+        if existing_root.tag != candidate_root.tag:
+            logger.warn("NFO 根节点不一致，跳过字段补缺")
+            return None
+        updates = {}
+        for tag in missing_fields:
+            value = (candidate_root.findtext(tag) or "").strip()
+            if not value:
+                continue
+            if tag == "title" and ScrapingChain._is_generic_nfo_title(value, item_type):
+                continue
+            updates[tag] = value
+        if not updates:
+            return None
+        try:
+            text = existing.decode("utf-8-sig")
+        except UnicodeDecodeError as err:
+            logger.warn(f"NFO 编码无法识别，跳过字段补缺：{err}")
+            return None
+        for tag, value in updates.items():
+            escaped = escape(value)
+            pattern = rf"<{tag}(?:\s[^>]*)?/>|<{tag}(?:\s[^>]*)?>.*?</{tag}>"
+            text, count = re.subn(
+                pattern,
+                lambda _: f"<{tag}>{escaped}</{tag}>",
+                text,
+                flags=re.S,
+            )
+            if count > 1:
+                raise ValueError(f"NFO 字段重复：{tag}")
+            if count == 0:
+                text = re.sub(
+                    rf"</{re.escape(existing_root.tag)}>\s*$",
+                    lambda match: f"  <{tag}>{escaped}</{tag}>\n{match.group(0)}",
+                    text,
+                    count=1,
+                    flags=re.S,
+                )
+        patched_root = ET.fromstring(text.encode("utf-8"))
+        if any((patched_root.findtext(tag) or "") != value for tag, value in updates.items()):
+            raise ValueError("NFO 字段补全校验失败")
+        return text
+
+    def _fill_missing_nfo_fields(
+            self,
+            fileitem: _SchemaFileItem,
+            base_item: _SchemaFileItem,
+            nfo_path: Path,
+            meta: MetaBase,
+            mediainfo: MediaInfo,
+            current_fileitem: _SchemaFileItem,
+            item_type: ScrapingTarget,
+            season_number: Optional[int],
+            episode_number: Optional[int],
+    ) -> None:
+        """
+        仅缺失模式下为已有 NFO 补全空字段，有变化时保存并记录刷新。
+        """
+        raw = self._read_nfo_bytes(fileitem)
+        if raw is None:
+            return
+        if not raw.strip():
+            nfo_content = self.metadata_nfo(
+                meta=meta,
+                mediainfo=mediainfo,
+                season=season_number,
+                episode=episode_number,
+            )
+            if nfo_content:
+                self._save_file(fileitem=base_item, path=nfo_path, content=nfo_content)
+                self._record_nfo_refresh(
+                    current_fileitem,
+                    mediainfo,
+                    item_type,
+                    season=season_number,
+                    episode=episode_number,
+                )
+            return
+        try:
+            existing_root = ET.fromstring(raw)
+        except ET.ParseError as err:
+            logger.warn(f"{nfo_path.name} 解析失败，跳过字段补缺：{err}")
+            return
+        if (
+            (existing_root.findtext("lockdata", "false") or "").strip().lower() == "true"
+            or (existing_root.findtext("lockedfields") or "").strip()
+        ):
+            logger.info(f"{nfo_path.name} 已锁定，跳过字段补缺")
+            return
+        missing_fields = self._nfo_missing_fields(existing_root, item_type)
+        if not missing_fields:
+            return
+        nfo_content = self.metadata_nfo(
+            meta=meta,
+            mediainfo=mediainfo,
+            season=season_number,
+            episode=episode_number,
+        )
+        if not nfo_content:
+            logger.warn(f"{nfo_path.name} NFO 文件生成失败！")
+            return
+        try:
+            merged = self._merge_nfo_content(
+                raw, nfo_content, item_type, missing_fields
+            )
+        except ValueError as err:
+            logger.warn(f"{nfo_path.name} 字段补缺失败：{err}")
+            return
+        if not merged:
+            return
+        if self._read_nfo_bytes(fileitem) != raw:
+            logger.warn(f"{nfo_path.name} 文件已变化，跳过字段补缺")
+            return
+        self._save_file(fileitem=base_item, path=nfo_path, content=merged)
+        self._record_nfo_refresh(
+            current_fileitem,
+            mediainfo,
+            item_type,
+            season=season_number,
+            episode=episode_number,
+        )
 
     @contextmanager
     def _nfo_refresh_batch(self) -> Iterator[None]:
@@ -1409,7 +1605,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             episode_number: Optional[int] = None,
     ) -> None:
         """
-        NFO 刮削
+        NFO 刮削；仅缺失策略在文件已存在时按字段补缺。
         """
         nfo_option = self.scraping_policies.option(item_type, ScrapingMetadata.NFO)
 
@@ -1429,11 +1625,29 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         if not nfo_path or not base_item.storage:
             return
 
-        file_exists = self.storagechain.get_file_item(
+        file_item = self.storagechain.get_file_item(
             storage=base_item.storage, path=nfo_path
         )
 
-        if self._should_scrape(nfo_option, bool(file_exists), overwrite):
+        if (
+            file_item
+            and nfo_option.policy == ScrapingPolicy.MISSINGONLY
+            and not overwrite
+        ):
+            self._fill_missing_nfo_fields(
+                fileitem=file_item,
+                base_item=base_item,
+                nfo_path=nfo_path,
+                meta=meta,
+                mediainfo=mediainfo,
+                current_fileitem=current_fileitem,
+                item_type=item_type,
+                season_number=season_number,
+                episode_number=episode_number,
+            )
+            return
+
+        if self._should_scrape(nfo_option, bool(file_item), overwrite):
             nfo_content = self.metadata_nfo(
                 meta=meta,
                 mediainfo=mediainfo,
