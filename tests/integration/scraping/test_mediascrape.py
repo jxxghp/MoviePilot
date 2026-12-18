@@ -7,6 +7,7 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from xml.etree import ElementTree as ET
 
 import pytest
 from PIL import Image
@@ -348,34 +349,60 @@ def test_scrape_nfo_off(nfo_context) -> None:
     nfo_context.media_chain._save_file.assert_not_called()
 
 
-def test_scrape_nfo_missing_only_empty_shell_regenerates(nfo_context, tmp_path) -> None:
+def test_scrape_nfo_missing_only_fills_missing_fields(nfo_context, tmp_path) -> None:
     """
-    仅补缺策略重新生成空壳 NFO 的完整内容。
+    仅缺失策略只补空缺或占位字段，并保留已有字段、注释和自定义标签。
     """
     chain = nfo_context.media_chain
     chain.scraping_policies.option.return_value = ScrapingOption(
         "movie", "nfo", ScrapingPolicy.MISSINGONLY
     )
     nfo_file = tmp_path / "Avatar (2009).nfo"
-    nfo_file.write_text("<movie><title /><plot /></movie>", encoding="utf-8")
+    nfo_file.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        "<!-- keep -->\n"
+        "<movie>\n"
+        "  <title>已有标题</title>\n"
+        '  <plot lang="zh" />\n'
+        '  <uniqueid type="tmdb">19995</uniqueid>\n'
+        "  <custom><![CDATA[keep]]></custom>\n"
+        "</movie>",
+        encoding="utf-8",
+    )
     chain.storagechain.get_file_item.return_value = FileItem(
         path=str(nfo_file), name=nfo_file.name, type="file", storage="local"
     )
     chain.storagechain.download_file.return_value = nfo_file
-    candidate = "<movie><title>Avatar</title><plot>新简介</plot></movie>"
-    chain.metadata_nfo.return_value = candidate
+    chain._record_nfo_refresh = MagicMock()
+    chain.metadata_nfo.return_value = (
+        "<movie><title>新标题</title><originaltitle>Avatar</originaltitle>"
+        "<plot>新简介</plot><outline>新简介</outline>"
+        "<premiered>2009-12-18</premiered><year>2009</year>"
+        "<tmdbid>19995</tmdbid></movie>"
+    )
 
     chain._scrape_nfo_generic(
         nfo_context.fileitem, nfo_context.meta, nfo_context.mediainfo, ScrapingTarget.MOVIE
     )
     chain.metadata_nfo.assert_called_once()
     chain._save_file.assert_called_once()
-    assert chain._save_file.call_args.kwargs["content"] == candidate
+    saved = chain._save_file.call_args.kwargs["content"]
+    assert "<!-- keep -->" in saved
+    assert "<title>已有标题</title>" in saved
+    assert '<plot lang="zh">新简介</plot>' in saved
+    assert "<originaltitle>Avatar</originaltitle>" in saved
+    assert "<outline>新简介</outline>" in saved
+    assert "<premiered>2009-12-18</premiered>" in saved
+    assert "<year>2009</year>" in saved
+    assert '<uniqueid type="tmdb">19995</uniqueid>' in saved
+    assert "<custom><![CDATA[keep]]></custom>" in saved
+    assert "<tmdbid>" not in saved
+    chain._record_nfo_refresh.assert_called_once()
 
 
 def test_scrape_nfo_missing_only_empty_file_regenerates(nfo_context, tmp_path) -> None:
     """
-    已有空 NFO 文件时重新生成完整内容。
+    已有空 NFO 文件时生成完整内容。
     """
     chain = nfo_context.media_chain
     chain.scraping_policies.option.return_value = ScrapingOption(
@@ -397,11 +424,11 @@ def test_scrape_nfo_missing_only_empty_file_regenerates(nfo_context, tmp_path) -
     assert chain._save_file.call_args.kwargs["content"] == candidate
 
 
-def test_scrape_episode_nfo_missing_only_placeholder_regenerates(
+def test_scrape_episode_nfo_missing_only_placeholder_fields_filled(
     nfo_context, tmp_path
 ) -> None:
     """
-    分集占位标题和占位简介视为空壳并重新生成。
+    分集的占位标题与占位简介会被补全，季集字段保持原样。
     """
     chain = nfo_context.media_chain
     chain.scraping_policies.option.return_value = ScrapingOption(
@@ -419,11 +446,11 @@ def test_scrape_episode_nfo_missing_only_placeholder_regenerates(
         path=str(nfo_file), name=nfo_file.name, type="file", storage="local"
     )
     chain.storagechain.download_file.return_value = nfo_file
-    candidate = (
-        "<episodedetails><season>1</season><episode>1</episode>"
-        "<title>真正的标题</title><plot>分集简介</plot></episodedetails>"
+    chain.metadata_nfo.return_value = (
+        "<episodedetails><season>2</season><episode>2</episode>"
+        "<title>真正的标题</title><plot>分集简介</plot>"
+        "<aired>2020-01-01</aired><year>2020</year></episodedetails>"
     )
-    chain.metadata_nfo.return_value = candidate
     fileitem = FileItem(
         path=str(season_dir / "S01E01.mkv"),
         name="S01E01.mkv",
@@ -443,21 +470,82 @@ def test_scrape_episode_nfo_missing_only_placeholder_regenerates(
         season_number=1,
         episode_number=1,
     )
-    assert chain._save_file.call_args.kwargs["content"] == candidate
+    saved = chain._save_file.call_args.kwargs["content"]
+    assert "<season>1</season><episode>1</episode>" in saved
+    assert "<title>真正的标题</title>" in saved
+    assert "<plot>分集简介</plot>" in saved
+    assert "<aired>2020-01-01</aired>" in saved
+    assert "<year>2020</year>" in saved
+
+
+@pytest.mark.parametrize(
+    ("root_tag", "item_type", "existing", "candidate", "expected_title"),
+    [
+        (
+            "movie",
+            ScrapingTarget.MOVIE,
+            "<movie><title /><plot /></movie>",
+            "<movie><title>Avatar</title><plot>简介</plot></movie>",
+            "Avatar",
+        ),
+        (
+            "tvshow",
+            ScrapingTarget.TV,
+            "<tvshow><title /><plot /></tvshow>",
+            "<tvshow><title>Show</title><plot>简介</plot></tvshow>",
+            "Show",
+        ),
+        (
+            "season",
+            ScrapingTarget.SEASON,
+            "<season><title /><plot /></season>",
+            "<season><title>Season 1</title><plot>简介</plot></season>",
+            "Season 1",
+        ),
+        (
+            "episodedetails",
+            ScrapingTarget.EPISODE,
+            "<episodedetails><title>第 1 集</title><plot /></episodedetails>",
+            "<episodedetails><title>真正的标题</title><plot>简介</plot></episodedetails>",
+            "真正的标题",
+        ),
+    ],
+)
+def test_nfo_merge_content_supports_content_roots(
+    root_tag, item_type, existing, candidate, expected_title
+) -> None:
+    """
+    合并逻辑覆盖电影、剧集、季和分集四类 NFO 根节点。
+    """
+    raw = existing.encode("utf-8")
+    root = ScrapingChain._nfo_parse_root(raw)
+    merged, reason = ScrapingChain._nfo_merge_content(
+        raw, root, candidate, item_type
+    )
+    assert reason is None
+    assert merged is not None
+    merged_root = ET.fromstring(merged)
+    assert merged_root.tag == root_tag
+    assert merged_root.findtext("plot") == "简介"
+    assert merged_root.findtext("title") == expected_title
 
 
 @pytest.mark.parametrize(
     "content",
     [
-        "<movie><title>Avatar</title><plot>有效的剧情简介</plot></movie>",
-        "<movie><title /><plot>有效的剧情简介</plot></movie>",
+        (
+            "<movie><title>Avatar</title><originaltitle>Avatar</originaltitle>"
+            "<plot>有效的剧情简介</plot><outline>有效的剧情简介</outline>"
+            "<premiered>2009-12-18</premiered><year>2009</year></movie>"
+        ),
+        "<custom><title /></custom>",
     ],
 )
-def test_scrape_nfo_missing_only_valid_skips(
+def test_scrape_nfo_missing_only_complete_or_unknown_skips(
     nfo_context, tmp_path, content
 ) -> None:
     """
-    已有有效标题或简介的 NFO 保持不变。
+    已有字段完整或根节点不受支持时不生成候选内容。
     """
     chain = nfo_context.media_chain
     chain.scraping_policies.option.return_value = ScrapingOption(
@@ -477,16 +565,25 @@ def test_scrape_nfo_missing_only_valid_skips(
     chain._save_file.assert_not_called()
 
 
-def test_scrape_nfo_missing_only_invalid_xml_skips(nfo_context, tmp_path) -> None:
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<movie><title>",
+        "<movie><title>A</title><title>B</title><plot /></movie>",
+    ],
+)
+def test_scrape_nfo_missing_only_invalid_or_duplicate_skips(
+    nfo_context, tmp_path, content
+) -> None:
     """
-    无法解析的已有 NFO 不覆盖。
+    XML 无法解析或目标字段重复时跳过，不覆盖原文件。
     """
     chain = nfo_context.media_chain
     chain.scraping_policies.option.return_value = ScrapingOption(
         "movie", "nfo", ScrapingPolicy.MISSINGONLY
     )
     nfo_file = tmp_path / "Avatar (2009).nfo"
-    nfo_file.write_text("<movie><title>", encoding="utf-8")
+    nfo_file.write_text(content, encoding="utf-8")
     chain.storagechain.get_file_item.return_value = FileItem(
         path=str(nfo_file), name=nfo_file.name, type="file", storage="local"
     )
@@ -506,7 +603,7 @@ def test_scrape_nfo_missing_only_locked_skips(
     nfo_context, tmp_path, locked_element
 ) -> None:
     """
-    已有 NFO 带有锁定标记时跳过重新生成。
+    已有 NFO 带有锁定标记时跳过字段补缺。
     """
     chain = nfo_context.media_chain
     chain.scraping_policies.option.return_value = ScrapingOption(
@@ -558,7 +655,7 @@ def test_scrape_nfo_missing_only_read_failure_skips(
 
 def test_scrape_nfo_missing_only_candidate_empty_skips(nfo_context, tmp_path) -> None:
     """
-    空壳 NFO 重新生成失败时保持原文件。
+    候选 NFO 为空时保持原文件。
     """
     chain = nfo_context.media_chain
     chain.scraping_policies.option.return_value = ScrapingOption(
@@ -579,25 +676,63 @@ def test_scrape_nfo_missing_only_candidate_empty_skips(nfo_context, tmp_path) ->
     chain._save_file.assert_not_called()
 
 
-def test_scrape_nfo_missing_only_unknown_root_skips(nfo_context, tmp_path) -> None:
+def test_scrape_nfo_missing_only_no_fillable_candidate_skips(
+    nfo_context, tmp_path
+) -> None:
     """
-    非白名单根节点的 NFO 不处理。
+    候选 NFO 也未提供缺失字段时不写入、不刷新。
     """
     chain = nfo_context.media_chain
     chain.scraping_policies.option.return_value = ScrapingOption(
         "movie", "nfo", ScrapingPolicy.MISSINGONLY
     )
     nfo_file = tmp_path / "Avatar (2009).nfo"
-    nfo_file.write_text("<custom><title /></custom>", encoding="utf-8")
+    nfo_file.write_text(
+        "<movie><title>Avatar</title><plot /></movie>", encoding="utf-8"
+    )
     chain.storagechain.get_file_item.return_value = FileItem(
         path=str(nfo_file), name=nfo_file.name, type="file", storage="local"
     )
     chain.storagechain.download_file.return_value = nfo_file
+    chain._record_nfo_refresh = MagicMock()
+    chain.metadata_nfo.return_value = (
+        "<movie><title>Avatar</title><plot /></movie>"
+    )
 
     chain._scrape_nfo_generic(
         nfo_context.fileitem, nfo_context.meta, nfo_context.mediainfo, ScrapingTarget.MOVIE
     )
-    chain.metadata_nfo.assert_not_called()
+    chain.metadata_nfo.assert_called_once()
+    chain._save_file.assert_not_called()
+    chain._record_nfo_refresh.assert_not_called()
+
+
+def test_scrape_nfo_missing_only_concurrent_change_skips(nfo_context, tmp_path) -> None:
+    """
+    写入前文件内容发生变化时放弃补缺。
+    """
+    chain = nfo_context.media_chain
+    chain.scraping_policies.option.return_value = ScrapingOption(
+        "movie", "nfo", ScrapingPolicy.MISSINGONLY
+    )
+    first = tmp_path / "first.nfo"
+    first.write_text("<movie><plot /></movie>", encoding="utf-8")
+    second = tmp_path / "second.nfo"
+    second.write_text(
+        "<movie><title>另一标题</title><plot /></movie>", encoding="utf-8"
+    )
+    chain.storagechain.get_file_item.return_value = FileItem(
+        path=str(first), name=first.name, type="file", storage="local"
+    )
+    chain.storagechain.download_file.side_effect = [first, second]
+    chain.metadata_nfo.return_value = (
+        "<movie><title>Avatar</title><plot>简介</plot></movie>"
+    )
+
+    chain._scrape_nfo_generic(
+        nfo_context.fileitem, nfo_context.meta, nfo_context.mediainfo, ScrapingTarget.MOVIE
+    )
+    chain.metadata_nfo.assert_called_once()
     chain._save_file.assert_not_called()
 
 
