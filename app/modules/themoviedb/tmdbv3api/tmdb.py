@@ -141,6 +141,7 @@ def _cache_request(function: _RequestFunction) -> _RequestFunction:
         skip_if=_is_business_failure_snapshot,
         empty_ttl=get_runtime_setting('EMPTY_RESULT_CACHE_TTL'),
         empty_if=_is_empty_result_snapshot,
+        compress_memory_min_bytes=2048,
     )(function)
 
 

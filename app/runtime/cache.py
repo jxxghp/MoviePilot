@@ -6,10 +6,12 @@ import asyncio
 import contextvars
 import inspect
 import logging
+import pickle
 import threading
+import zlib
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager, contextmanager
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from typing import (
     Any,
@@ -39,6 +41,8 @@ DEFAULT_CACHE_REGION = "DEFAULT"
 DEFAULT_CACHE_SIZE = 1024
 # 默认缓存有效期，单位为秒，按 365 天设置
 DEFAULT_CACHE_TTL = 365 * 24 * 60 * 60
+# 小返回值压缩收益很低，继续直接从内存返回。
+_MIN_CACHE_COMPRESSION_BYTES = 2048
 logger = logging.getLogger(__name__)
 
 _backend_type_provider: Callable[[], str] = lambda: "memory"
@@ -534,6 +538,59 @@ class AsyncCacheBackend(CacheBackend):
         pass
 
 
+def _memory_value_codec() -> tuple[Callable[[bytes], bytes], Callable[[bytes], bytes]]:
+    """
+    选择进程内快照使用的快速压缩器，兼容未编入可选 libzstd 的 Python。
+    """
+    try:
+        from compression import zstd
+    except ImportError:
+        return partial(zlib.compress, level=1), zlib.decompress
+    return partial(zstd.compress, level=1), zstd.decompress
+
+
+_compress_memory_value, _decompress_memory_value = _memory_value_codec()
+
+
+class _CompressedMemoryValue(bytes):
+    """
+    仅交由进程内缓存保管的压缩快照。此类型区分快照与业务原本的 bytes。
+    """
+
+    @classmethod
+    def pack(cls, value: Any, min_bytes: int = _MIN_CACHE_COMPRESSION_BYTES) -> Any:
+        """
+        对显式启用压缩的大容器保存结构快照，保留小对象及不可序列化的值。
+
+        :param value: 需要缓存的业务结果
+        :param min_bytes: 达到此序列化大小后才尝试压缩
+        :return: 压缩快照或仍适合直接保存的原值
+        """
+        if not isinstance(value, (dict, list)) or not value:
+            return value
+        try:
+            serialized = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+        except (pickle.PickleError, AttributeError, TypeError, RecursionError):
+            return value
+        if len(serialized) < min_bytes:
+            return value
+        compressed = _compress_memory_value(serialized)
+        return cls(compressed) if len(compressed) < len(serialized) else value
+
+    def unpack(self) -> Any:
+        """
+        解码由本进程 ``pack`` 生成的快照，返回可独立修改的结果。
+        """
+        return pickle.loads(_decompress_memory_value(self))
+
+
+def _unpack_memory_value(value: Any) -> Any:
+    """
+    在读取边界还原压缩快照，其余类型保留原有取值语义。
+    """
+    return value.unpack() if isinstance(value, _CompressedMemoryValue) else value
+
+
 class _MemoryTLRUCache(MemoryTLRUCache[str, Any]):
     """
     支持为每个 key 设置独立 TTL 的内存缓存。
@@ -629,6 +686,9 @@ class MemoryBackend(AtomicCacheBackend):
         ttl = self.ttl if ttl is None else ttl
         # maxsize 按公开写入契约传入整数容量，保留原有真值回退。
         maxsize = cast(Optional[int], kwargs.get("maxsize")) or self.maxsize
+        min_bytes = cast(Optional[int], kwargs.get("compress_memory_min_bytes"))
+        if min_bytes is not None and ttl > 0:
+            value = _CompressedMemoryValue.pack(value, min_bytes)
         region = self.get_region(region)
         with self._lock:
             region_cache = self._region_caches.get(region)
@@ -673,9 +733,10 @@ class MemoryBackend(AtomicCacheBackend):
             if region_cache is None:
                 return None
             try:
-                return region_cache.pop(key)
+                value = region_cache.pop(key)
             except KeyError:
                 return None
+        return _unpack_memory_value(value)
 
     def exists(self, key: str, region: Optional[str] = DEFAULT_CACHE_REGION) -> bool:
         """
@@ -703,7 +764,8 @@ class MemoryBackend(AtomicCacheBackend):
         if region_cache is None:
             return None
         with self._lock:
-            return region_cache.get(key)
+            value = region_cache.get(key)
+        return _unpack_memory_value(value)
 
     def delete(self, key: str, region: Optional[str] = DEFAULT_CACHE_REGION) -> None:
         """
@@ -751,8 +813,8 @@ class MemoryBackend(AtomicCacheBackend):
         with self._lock:
             # 创建快照避免并发修改问题
             items_snapshot = list(region_cache.items())
-        for item in items_snapshot:
-            yield item
+        for key, value in items_snapshot:
+            yield key, _unpack_memory_value(value)
 
     def close(self) -> None:
         """
@@ -1048,7 +1110,8 @@ def cached(region: Optional[str] = None, maxsize: Optional[int] = 1024, ttl: Opt
            skip_none: Optional[bool] = True, skip_empty: Optional[bool] = False, shared_key: Optional[str] = None,
            skip_if: Optional[Callable[[Any], bool]] = None,
            empty_ttl: Optional[int] = None, empty_if: Optional[Callable[[Any], bool]] = None,
-           local_only: bool = False) -> Callable[[_CachedFunction], _CachedFunction]:
+           local_only: bool = False,
+           compress_memory_min_bytes: Optional[int] = None) -> Callable[[_CachedFunction], _CachedFunction]:
     """
     自定义缓存装饰器，支持配置缓存区域的 maxsize 和每个 key 的 ttl。
 
@@ -1071,6 +1134,7 @@ def cached(region: Optional[str] = None, maxsize: Optional[int] = 1024, ttl: Opt
         内容为空」的返回值（如 TMDB 搜索结果快照中 results 为空列表）
     :param local_only: 为真时始终使用进程内有界内存缓存，忽略 Redis 配置；
         返回值包含图片等二进制内容时必须设置，否则 Redis 模式下 maxsize 失效
+    :param compress_memory_min_bytes: 可压缩的最小序列化字节数，仅作用于独立读取的内存缓存响应；None 表示禁用
     :return: 装饰器函数
     """
 
@@ -1197,6 +1261,11 @@ def cached(region: Optional[str] = None, maxsize: Optional[int] = 1024, ttl: Opt
                 ttl=ttl if ttl is not None else 1,
                 local_only=local_only,
             )
+            write_options = (
+                {"compress_memory_min_bytes": compress_memory_min_bytes}
+                if compress_memory_min_bytes is not None and isinstance(async_cache_backend, AsyncMemoryBackend)
+                else {}
+            )
 
             @wraps(func)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -1214,8 +1283,10 @@ def cached(region: Optional[str] = None, maxsize: Optional[int] = 1024, ttl: Opt
                 if not should_cache(result):
                     return result
                 # 设置缓存（如果有传入的 maxsize 和 ttl，则覆盖默认值；空结果使用独立的短 TTL）
-                await async_cache_backend.set(cache_key, result, ttl=get_cache_ttl(result), maxsize=maxsize,
-                                        region=cache_region)
+                await async_cache_backend.set(
+                    cache_key, result, ttl=get_cache_ttl(result), maxsize=maxsize, region=cache_region,
+                    **write_options,
+                )
                 return result
 
             async def async_cache_clear() -> None:
@@ -1254,6 +1325,11 @@ def cached(region: Optional[str] = None, maxsize: Optional[int] = 1024, ttl: Opt
                 ttl=ttl if ttl is not None else 1,
                 local_only=local_only,
             )
+            write_options = (
+                {"compress_memory_min_bytes": compress_memory_min_bytes}
+                if compress_memory_min_bytes is not None and isinstance(sync_cache_backend, MemoryBackend)
+                else {}
+            )
 
             @wraps(func)
             def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -1270,7 +1346,10 @@ def cached(region: Optional[str] = None, maxsize: Optional[int] = 1024, ttl: Opt
                 if not should_cache(result):
                     return result
                 # 设置缓存（如果有传入的 maxsize 和 ttl，则覆盖默认值；空结果使用独立的短 TTL）
-                sync_cache_backend.set(cache_key, result, ttl=get_cache_ttl(result), maxsize=maxsize, region=cache_region)
+                sync_cache_backend.set(
+                    cache_key, result, ttl=get_cache_ttl(result), maxsize=maxsize, region=cache_region,
+                    **write_options,
+                )
                 return result
 
             def cache_clear() -> None:

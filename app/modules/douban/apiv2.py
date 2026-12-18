@@ -86,7 +86,7 @@ def _cached_api_request(
         """
         return cached(
             maxsize=get_runtime_setting('CONF').douban, ttl=get_runtime_setting('CONF').meta,
-            skip_none=True, shared_key=shared_key,
+            skip_none=True, shared_key=shared_key, compress_memory_min_bytes=2048,
         )(function)
 
     return decorate
