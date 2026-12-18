@@ -39,6 +39,7 @@ from app.modules.indexer.spider.milkie import MilkieSpider
 from app.modules.indexer.spider.mtorrent import MTorrentSpider
 from app.modules.indexer.spider.piggo import PiggoSpider, media_search_params
 from app.modules.indexer.spider.rousi import RousiSpider
+from app.modules.indexer.spider.stageabove import StageAboveSpider
 from app.modules.indexer.spider.sunnypt import SunnyPTSpider
 from app.modules.indexer.spider.tnode import TNodeSpider
 from app.modules.indexer.spider.torrentleech import TorrentLeech
@@ -212,6 +213,7 @@ SPIDER_PARSER_CLASSES: dict[str, type[_PagedSpider]] = {
     "Piggo": PiggoSpider,
     "Milkie": MilkieSpider,
     "FluxTorrent": FluxTorrentSpider,
+    "StageAbove": StageAboveSpider,
 }
 
 # 旧资源的资料协议与搜索协议命名不同，别名只能在索引模块解释。
@@ -224,7 +226,7 @@ _DOMAIN_CONNECTION_PARSERS = {
 _DOMAIN_CONNECTION_SETTINGS = {"yemapt.org": {"legacy_cookie_test": True}}
 _CONNECTION_PROTOCOL_NAMES = frozenset(_DOMAIN_CONNECTION_PARSERS.values())
 _SPECIAL_SITE_DOMAINS = ("u2.dmhy.org", "pt.ecust.pp.ua", "pt.gtkpw.xyz", "pt.gtk.pw")
-_TORRENT_PATH_ADAPTERS = (MTorrentSpider, TTGDownloadAdapter, ColaPTSpider)
+_TORRENT_PATH_ADAPTERS = (MTorrentSpider, TTGDownloadAdapter, ColaPTSpider, StageAboveSpider)
 
 # 仅传递各专站搜索入口支持的参数，避免同步与异步调用契约分叉。
 _SPECIALIZED_SEARCH_ARGUMENTS = {
@@ -242,6 +244,7 @@ _SPECIALIZED_SEARCH_ARGUMENTS = {
     "RousiPro": ("keyword", "mtype", "cat", "page"),
     "Milkie": ("keyword", "mtype", "page"),
     "FluxTorrent": ("keyword", "page"),
+    "StageAbove": ("keyword", "mtype", "cat", "page"),
 }
 
 # 专站字幕入口支持的参数顺序，其余站点使用通用页面解析。
