@@ -61,6 +61,8 @@ PluginIndexTaskResult = tuple[Optional[PluginIndex], Optional[Exception]]
 PluginReleaseTask = asyncio.Task[Optional[PluginReleaseList]]
 
 PLUGIN_INDEX_MAX_BYTES = 1024 * 1024
+# 市场页会读取多个仓库索引；保留小索引，降低批量解压的累积开销。
+_PLUGIN_INDEX_CACHE_COMPRESSION_MIN_BYTES = 8 * 1024
 PLUGIN_INDEX_MAX_ENTRIES = 4096
 PLUGIN_INDEX_MAX_HISTORY_ENTRIES = 512
 PLUGIN_INDEX_MAX_NESTING = 64
@@ -1581,6 +1583,7 @@ class PluginMarketTransport(metaclass=WeakSingleton):
     @cached(
         maxsize=1024, ttl=1800, skip_none=False,
         empty_ttl=PLUGIN_INDEX_FAILURE_TTL, empty_if=lambda value: value is None,
+        compress_memory_min_bytes=_PLUGIN_INDEX_CACHE_COMPRESSION_MIN_BYTES,
     )
     def get_plugin_index_result(
             self,
@@ -2056,6 +2059,7 @@ class PluginMarketTransport(metaclass=WeakSingleton):
     @cached(
         maxsize=1024, ttl=1800, skip_none=False,
         empty_ttl=PLUGIN_INDEX_FAILURE_TTL, empty_if=lambda value: value is None,
+        compress_memory_min_bytes=_PLUGIN_INDEX_CACHE_COMPRESSION_MIN_BYTES,
     )
     async def async_get_plugin_index_result(
             self,

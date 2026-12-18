@@ -68,7 +68,7 @@ def _cached_recommendation(ttl: int, region: str) -> Callable[[_RecommendationFu
         应用同步或异步缓存，保留原始函数身份与返回载荷。
         """
         return cached(
-            ttl=ttl, region=region, skip_empty=True,
+            ttl=ttl, region=region, skip_empty=True, compress_memory_min_bytes=2048,
         )(function)
 
     return decorate
