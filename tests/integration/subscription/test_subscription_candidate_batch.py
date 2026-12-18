@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from app.application.subscription import candidates as candidates_module
-from app.application.subscription.candidates import CandidateIndex
+from app.application.subscription.candidates import CandidateIndex, PackedMatchCandidate
 from app.application.subscription.contract import SubscriptionSnapshot
 from app.application.subscription.facts import FreshFactLease
 from app.chain.subscribe import match as subscribe_match
@@ -229,6 +229,43 @@ def test_candidate_index_custom_words_preserve_complete_candidate_set():
     )
 
     assert routed == candidates
+
+
+@pytest.mark.parametrize("custom_words", [None, "旧标题 => 新标题"])
+def test_packed_match_preserves_candidate_routes_and_delays_decoding(custom_words, monkeypatch):
+    """
+    保守路由顺序不变，只在常规匹配的目标重新识别后排除已知冲突身份。
+    """
+    candidates = {
+        "example.com": [
+            _context("目标剧集 S01E01", media_id="100"),
+            _context("识别到其他剧集 S01E01", media_id="200"),
+            _context("未知身份 S01E01", meta_media_id="300"),
+            _context("错季 S02E01", media_id="100", season=2),
+        ],
+        "ignored.example": [_context("目标剧集 S01E01", media_id="100")],
+    }
+    subscribe = _subscribe(custom_words=custom_words)
+    scope = {"example.com"}
+    packed = {domain: [PackedMatchCandidate.from_context(row) for row in rows]
+              for domain, rows in candidates.items()}
+    parts = CandidateIndex(packed).route_for_match(subscribe, domains=scope)
+    legacy = CandidateIndex(candidates).route_for_match(subscribe, domains=scope)
+
+    assert list(parts) == list(legacy)
+    assert [row.unpack().torrent_info.title for row in parts["example.com"]] == [
+        row.torrent_info.title for row in legacy["example.com"]
+    ]
+    restore = Mock(wraps=PackedMatchCandidate.unpack)
+    monkeypatch.setattr(PackedMatchCandidate, "unpack", lambda record: restore(record))
+    target = candidates["example.com"][0].media_info
+    result = list(subscribe_match._restore_match_contexts(
+        parts["example.com"], target, use_custom_words=bool(custom_words),
+    ))
+
+    expected = legacy["example.com"] if custom_words else [legacy["example.com"][0], legacy["example.com"][2]]
+    assert [row.torrent_info.title for row in result] == [row.torrent_info.title for row in expected]
+    assert restore.call_count == len(expected)
 
 
 def test_candidate_index_target_scale_avoids_subscription_candidate_product():

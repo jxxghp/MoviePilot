@@ -2,9 +2,15 @@
 订阅候选的无损路由合同。
 """
 
+from __future__ import annotations
+
 import copy
-from collections.abc import Iterable
-from typing import Any, Dict, List, Optional, cast
+import pickle
+import zlib
+from collections.abc import Callable, Iterable, Mapping
+from functools import partial
+from types import SimpleNamespace
+from typing import Any, List, NamedTuple, Optional, cast
 
 from app.application.subscription.contract import SubscriptionSnapshot
 from app.domain.context import Context, MediaInfo
@@ -12,7 +18,90 @@ from app.foundation import text as text_tools
 from app.schemas.media import resolve_media_identity
 from app.schemas.types import MediaSource, MediaType
 
-CandidateGroups = Dict[str, List[Context]]
+
+def _candidate_codec() -> tuple[Callable[[bytes], bytes], Callable[[bytes], bytes]]:
+    """
+    为本轮的临时候选选择可用的快速压缩器。
+    """
+    try:
+        # 自编译 Python 可以省略可选的 libzstd，临时数据仍可使用已有的 zlib。
+        from compression import zstd  # pylint: disable=import-outside-toplevel
+    except ImportError:
+        return partial(zlib.compress, level=1), zlib.decompress
+    return partial(zstd.compress, level=1), zstd.decompress
+
+
+_compress_candidate, _decompress_candidate = _candidate_codec()
+
+
+class _MediaRoute(NamedTuple):
+    """
+    已识别媒体的候选路由字段。
+
+    :ivar media_source: 当前识别结果的来源
+    :ivar media_id: 当前识别结果的媒体 ID
+    :ivar type: 当前识别结果的媒体类型
+    :ivar season: 当前识别结果的季号
+    """
+
+    media_source: MediaSource | None
+    media_id: str | None
+    type: MediaType | None
+    season: int | None
+
+
+class _TorrentRoute(NamedTuple):
+    """
+    候选的站点范围和音乐分类。
+
+    :ivar site: 种子所属站点编号
+    :ivar category: 种子分类，用于选择音乐候选
+    """
+
+    site: int | None
+    category: str | None
+
+
+class PackedMatchCandidate(NamedTuple):
+    """
+    订阅匹配期间使用的单条候选。
+
+    :ivar meta_info: 标题身份、类型和季范围，仅用于保守路由
+    :ivar media_info: 已识别结果的身份、类型及季号
+    :ivar torrent_info: 原始种子的站点编号及分类
+    :ivar payload: 由本进程保存的候选字节，进入实际匹配时按条恢复
+    """
+
+    meta_info: SimpleNamespace | None
+    media_info: _MediaRoute | None
+    torrent_info: _TorrentRoute | None
+    payload: bytes
+
+    @classmethod
+    def from_context(cls, context: Context) -> PackedMatchCandidate:
+        """
+        只保留路由所需的字段和可按条恢复的原始候选。
+        """
+        meta, media, torrent = context.meta_info, context.media_info, context.torrent_info
+        meta_source, meta_id = resolve_media_identity(media=meta)
+        media_source, media_id = resolve_media_identity(media=media)
+        return cls(
+            meta_info=SimpleNamespace(
+                media_source=meta_source, media_id=meta_id, type=meta.type,
+                season_list=tuple(CandidateIndex.meta_seasons(meta)),
+            ) if meta is not None else None,
+            media_info=_MediaRoute(
+                media_source, media_id, media.type, getattr(media, "season", None),
+            ) if media is not None else None,
+            torrent_info=_TorrentRoute(torrent.site, torrent.category) if torrent else None,
+            payload=_compress_candidate(pickle.dumps(context, protocol=pickle.HIGHEST_PROTOCOL)),
+        )
+
+    def unpack(self) -> Context:
+        """
+        恢复本进程保存的候选，让每次真正匹配使用独立的上下文。
+        """
+        return cast(Context, pickle.loads(_decompress_candidate(self.payload)))
 
 
 class CacheCandidateIndex:
@@ -50,20 +139,19 @@ class CacheCandidateIndex:
         return sorted(known + fallback)
 
 
-class CandidateIndex:
+class CandidateIndex[CandidateT = Context]:
     """
     一次构建并保持原顺序的订阅候选身份索引。
     """
 
-    def __init__(self, candidates: CandidateGroups) -> None:
+    def __init__(self, candidates: Mapping[str, Iterable[CandidateT]]) -> None:
         """
         记录候选顺序、明确身份和必须保守处理的候选集合。
         """
-        self._ordered: list[tuple[str, Context]] = []
+        self._ordered: list[tuple[str, CandidateT]] = []
         self._by_identity: dict[tuple[str, str], set[int]] = {}
         self._unknown: set[int] = set()
         self._reconcilable: set[int] = set()
-        self._explicit_identity: dict[int, tuple[str, str]] = {}
         self.last_examined_count = 0
         for domain, contexts in candidates.items():
             for context in contexts:
@@ -77,14 +165,12 @@ class CandidateIndex:
                 if not media_identity:
                     # 主识别失败时 canonical Match 仍允许标题兜底，不能因标题标签 ID 提前排除。
                     self._unknown.add(position)
-                elif meta_identity:
-                    self._explicit_identity[position] = meta_identity
-                else:
+                elif not meta_identity:
                     # 无显式标题 ID 的候选保守路由，最终匹配仍须严格核对识别身份。
                     self._reconcilable.add(position)
 
     def select_cache_candidates(
-        self,
+        self: CandidateIndex[Context],
         subscribe: SubscriptionSnapshot,
         *,
         allow_title_match: bool = False,
@@ -124,7 +210,7 @@ class CandidateIndex:
         *,
         domains: Optional[set[str]] = None,
         site_ids: Optional[set[int]] = None,
-    ) -> CandidateGroups:
+    ) -> dict[str, list[CandidateT]]:
         """
         保守路由可能命中的候选，并在外部事实查询前应用站点范围。
 
@@ -139,13 +225,8 @@ class CandidateIndex:
             positions.update(self._reconcilable)
             if target_identity:
                 positions.update(self._by_identity.get(target_identity, set()))
-                positions.update(
-                    position
-                    for position, explicit_identity in self._explicit_identity.items()
-                    if explicit_identity == target_identity
-                )
 
-        routed: CandidateGroups = {}
+        routed: dict[str, list[CandidateT]] = {}
         self.last_examined_count = 0
         for position in sorted(positions):
             domain, context = self._ordered[position]
@@ -223,7 +304,7 @@ class CandidateIndex:
     @classmethod
     def media_type_matches(
         cls,
-        context: Context,
+        context: object,
         subscribe: SubscriptionSnapshot,
         *,
         include_recognized: bool = True,
@@ -249,7 +330,7 @@ class CandidateIndex:
         )
 
     @classmethod
-    def season_matches(cls, context: Context, subscribe: SubscriptionSnapshot) -> bool:
+    def season_matches(cls, context: object, subscribe: SubscriptionSnapshot) -> bool:
         """
         仅在资源季信息明确排除目标季时拒绝。
         """

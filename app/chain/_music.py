@@ -3,7 +3,7 @@
 """
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, cast
 
 from app.application.classification.reference import (
@@ -464,7 +464,7 @@ class MusicSubscribeMixin:
             self,
             subscribe: SubscriptionSnapshot,
             mediainfo: MusicInfo,
-            contexts: List[Context],
+            contexts: Iterable[Context],
     ) -> List[Context]:
         """
         按站点、音乐实体、订阅参数和优先级规则筛选并绑定下载上下文。
@@ -651,7 +651,7 @@ class MusicSubscribeMixin:
     def _match_music_subscribe(
             self,
             subscribe: SubscriptionSnapshot,
-            contexts: List[Context],
+            contexts: Iterable[Context],
             execution_context: Optional[SubscriptionExecutionContext] = None,
     ) -> None:
         """

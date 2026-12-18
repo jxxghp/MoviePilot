@@ -57,7 +57,7 @@ def _isolate(monkeypatch, pool, refresh_site):
     """
     clock = SimpleNamespace(now=NOW)
     torrents = SimpleNamespace(refresh_indexers=lambda _sites: SITES, refresh_site=refresh_site,
-                               get_torrents=lambda: {"site1.example": [], "site2.example": []})
+                               iter_cached_sites=lambda *, domains: ((domain, []) for domain in sorted(domains)))
     monkeypatch.setattr(poll_module, "TorrentsChain", lambda: torrents)
     monkeypatch.setattr(poll_module, "ThreadHelper", lambda: pool)
     monkeypatch.setattr(poll_module, "datetime", SimpleNamespace(now=lambda _tz: clock.now))
@@ -233,8 +233,10 @@ def test_only_scheduled_spider_uses_due_plan(monkeypatch, scheduled, mode, uses_
     monkeypatch.setattr(refresh_module, "get_scheduler_runtime_config", lambda: SimpleNamespace(timezone="Asia/Shanghai"))
     owner.refresh(scheduled=scheduled)
     assert poll.return_value.run.called is uses_plan
-    assert torrents.refresh.called is not uses_plan
+    assert torrents.refresh_for_match.called is not uses_plan
     assert owner.match.called is not uses_plan
+    if not uses_plan:
+        assert owner.match.call_args.args[0] is torrents.refresh_for_match.return_value
 
 
 def test_failed_match_is_recovered_from_cache_without_refetching(monkeypatch):

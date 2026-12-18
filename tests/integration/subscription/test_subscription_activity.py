@@ -390,7 +390,7 @@ def test_refresh_failure_is_visible_without_claiming_a_match(monkeypatch):
         """
         raise RuntimeError("offline source failed")
 
-    monkeypatch.setattr("app.chain.subscribe.refresh.TorrentsChain", lambda: SimpleNamespace(refresh=fail_refresh))
+    monkeypatch.setattr("app.chain.subscribe.refresh.TorrentsChain", lambda: SimpleNamespace(refresh_for_match=fail_refresh))
     with pytest.raises(RuntimeError, match="offline source"):
         owner.refresh(mtype="电视剧", source="manual")
     assert len(saved) == 2 and saved[-1].source == "manual"

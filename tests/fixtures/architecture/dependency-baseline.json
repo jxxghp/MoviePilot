@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11558,
-  "edge_sha256": "9d04ed5720e7108090882a794728667943a5dbdbdc31f1eaaee80ab6b92a953b",
+  "edge_count": 11563,
+  "edge_sha256": "fa21c5048bbebd526b71f385ddc0a34a0bfca51e61a31e5d5f6d84c668ec2b3c",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1271,6 +1271,9 @@
     "app.adapters.web.health -> app.runtime.health",
     "app.adapters.web.metrics -> app.runtime",
     "app.adapters.web.metrics -> app.runtime.observability",
+    "app.adapters.web.plugin.routes -> app.adapters",
+    "app.adapters.web.plugin.routes -> app.adapters.web",
+    "app.adapters.web.plugin.routes -> app.adapters.web.docs",
     "app.adapters.web.priority -> app.runtime",
     "app.adapters.web.priority -> app.runtime.priority",
     "app.adapters.web.security.access -> app.runtime",
@@ -6737,6 +6740,7 @@
     "app.chain.torrents -> app.application.subscription.contract",
     "app.chain.torrents -> app.application.subscription.refresh",
     "app.chain.torrents -> app.application.torrent",
+    "app.chain.torrents -> app.application.torrent.cache",
     "app.chain.torrents -> app.application.torrent.download",
     "app.chain.torrents -> app.chain",
     "app.chain.torrents -> app.chain.base",
@@ -12214,6 +12218,7 @@
     "app.startup.initializers.resources -> app.startup.composition",
     "app.startup.initializers.resources -> app.startup.composition.resource",
     "app.startup.initializers.routers -> app.api",
+    "app.startup.initializers.routers -> app.api.response",
     "app.startup.initializers.routers -> app.api.routers",
     "app.startup.initializers.routers -> app.api.servarr",
     "app.startup.initializers.routers -> app.api.servcookie",
