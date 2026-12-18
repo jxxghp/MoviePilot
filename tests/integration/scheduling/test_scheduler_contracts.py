@@ -217,3 +217,20 @@ def test_job_error_falls_back_to_exception_text() -> None:
 
     assert "站点无响应" in error_log.call_args.args[0]
     assert helper.put.call_args.kwargs["message"] == "站点无响应"
+
+
+def test_job_removal_is_noop_after_scheduler_reset() -> None:
+    """
+    关停时定时器先于插件重置，插件 stop_service 中的任务清理不应抛出未初始化错误。
+    """
+    from app.application import scheduling
+
+    previous = scheduling.register_scheduler_class(None)
+    try:
+        scheduling.remove_plugin_job("DemoPlugin")
+        scheduling.remove_plugin_once_job("DemoPlugin", "once")
+        scheduling.remove_agent_task_job(1)
+        with pytest.raises(RuntimeError, match="调度器服务未初始化"):
+            scheduling.list_scheduler_jobs()
+    finally:
+        scheduling.register_scheduler_class(previous)

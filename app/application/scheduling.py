@@ -222,6 +222,9 @@ def remove_plugin_job(plugin_id: str) -> None:
     """
     移除插件的定时任务。
     """
+    if _scheduler_class is None:
+        # 关停时定时器先于插件重置，此时已无可移除的任务
+        return
     get_scheduler().remove_plugin_job(plugin_id)
 
 
@@ -256,6 +259,9 @@ def remove_plugin_once_job(plugin_id: str, job_id: str) -> None:
     """
     取消插件尚未执行的一次性任务。
     """
+    if _scheduler_class is None:
+        # 关停时定时器先于插件重置，此时已无可移除的任务
+        return
     get_scheduler().remove_plugin_once_job(plugin_id, job_id)
 
 
@@ -284,4 +290,7 @@ def remove_agent_task_job(task_id: int) -> None:
     """
     移除 Agent 自主定时任务的注册信息。
     """
+    if _scheduler_class is None:
+        # 关停时定时器先于插件重置，此时已无可移除的任务
+        return
     get_scheduler().remove_agent_task_job(task_id)
