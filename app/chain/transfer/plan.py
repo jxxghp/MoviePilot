@@ -23,6 +23,7 @@ from app.application.transfer.execution import (
     TransferPlanningRejectedError,
     TransferStepResult,
 )
+from app.application.transfer.feedback import TransferFailureStage
 from app.application.transfer.storage import TransferStorageCallPolicy
 from app.application.transfer.workflow import (
     TransferLeaseLostError,
@@ -53,8 +54,35 @@ from app.schemas.types import (
 )
 
 from .checkpoint import build_planning_rejection_checkpoint, restore_planned_task
-from .execution import _DurableTransferStepRunner, _TransferRetryExhausted
+from .execution import (
+    _DurableTransferStepRunner,
+    _TransferManualReviewRequired,
+    _TransferRetryDeferred,
+    _TransferRetryExhausted,
+)
 from .music import music_planning_input
+
+# 旧同步 ABI 兼容壳在控制流异常下返回的非终态说明。
+_LEGACY_RETRY_DEFERRED_MESSAGE = "整理步骤暂时失败，已转入后台自动重试"
+_LEGACY_MANUAL_REVIEW_MESSAGE = "整理任务已转入人工复核，请打开整理队列查看详情"
+_LEGACY_GENERIC_FAILURE_MESSAGE = "整理失败，请稍后重试"
+
+
+def _legacy_compat_failure_message(error: Exception) -> str:
+    """
+    把 durable 执行控制流异常翻译为旧同步 ABI 的面向调用方说明。
+
+    延迟重试与人工复核不是确定性失败：持久调度器已经登记退避或复核状态，
+    后台恢复会继续收敛，不能用通用“整理失败，请稍后重试”误导旧插件据此推送失败通知。
+
+    :param error: 兼容壳捕获到的执行异常
+    :return: 可直接写入 ``TransferInfo.message`` 的说明文案
+    """
+    if isinstance(error, _TransferManualReviewRequired):
+        return _LEGACY_MANUAL_REVIEW_MESSAGE
+    if isinstance(error, _TransferRetryDeferred):
+        return _LEGACY_RETRY_DEFERRED_MESSAGE
+    return _LEGACY_GENERIC_FAILURE_MESSAGE
 
 
 class TransferPlanningOwner(_TransferOwnerBase):
@@ -1001,11 +1029,28 @@ class TransferPlanningOwner(_TransferOwnerBase):
                 target_oper=target_oper,
             )
         except Exception as error:
-            logger.error(f"旧整理兼容命令执行失败：{error}")
+            message = _legacy_compat_failure_message(error)
+            if isinstance(
+                error,
+                (_TransferRetryDeferred, _TransferManualReviewRequired),
+            ):
+                # 非终态控制流：持久调度器已登记重试/复核，释放租约后由后台恢复收敛，
+                # 不能记录为确定性执行错误，也不能返回通用失败文案让旧插件误报。
+                logger.warning(f"旧整理兼容命令转入持久调度：{error}")
+            else:
+                logger.error(f"旧整理兼容命令执行失败：{error}")
             self._TransferChain__release_task_claim(task, error=str(error))
             return TransferInfo(
                 success=False,
-                message="整理失败，请稍后重试",
+                message=message,
+                failure_stage=(
+                    TransferFailureStage.EXECUTION.value
+                    if isinstance(
+                        error,
+                        (_TransferRetryDeferred, _TransferManualReviewRequired),
+                    )
+                    else None
+                ),
                 fileitem=fileitem,
                 fail_list=[path for path in [fileitem.path] if path],
                 transfer_type=transfer_type,

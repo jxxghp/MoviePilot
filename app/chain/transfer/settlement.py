@@ -769,7 +769,17 @@ class TransferSettlementOwner(_TransferOwnerBase):
                         mounted_filesystem_cache,
                     )
             ):
-                StorageChain().delete_media_file(t.fileitem, delete_self=False)
+                try:
+                    StorageChain().delete_media_file(t.fileitem, delete_self=False)
+                except Exception as cleanup_error:
+                    # 空源目录清理发生在成功结算与成功通知之后，失败只能记录，
+                    # 不能中断回调尾部的 AI 接管登记等收尾，也不能把已入库结果改判失败。
+                    logger.error(
+                        "清理整理后的空源目录失败：%s - %s",
+                        getattr(t.fileitem, "path", None),
+                        cleanup_error,
+                        exc_info=True,
+                    )
 
     def queue_failed_transfer_notification(
             self,

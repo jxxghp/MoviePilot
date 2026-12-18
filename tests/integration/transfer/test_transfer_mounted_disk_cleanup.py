@@ -4,11 +4,12 @@
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app.adapters.system.host import SystemUtils
 from app.application.transfer.workflow import TransferTask
 from app.chain.transfer.facade import TransferChain
+from app.domain.meta.metabase import MetaBase
 from app.schemas.file import FileItem
 from app.schemas.system import TransferDirectoryConf
 
@@ -180,3 +181,41 @@ def test_cleanup_detection_includes_local_fuse_mounts():
         assert SystemUtils.is_network_filesystem(
             Path("/mnt/user"), include_local_fuse=True
         ) is True
+
+
+def test_empty_source_dir_cleanup_failure_is_isolated():
+    """
+    成功结算后的空源目录删除失败只记录，不得中断回调尾部或改判入库结果。
+    """
+    chain = object.__new__(TransferChain)
+    fileitem = FileItem(
+        storage="local",
+        path="/downloads/empty-dir",
+        type="dir",
+        name="empty-dir",
+    )
+    task = _make_task()
+    task.meta = MetaBase("Test.Show.S01E01.mkv")
+    cleanup_task = SimpleNamespace(download_hash=None, fileitem=fileitem)
+    chain.jobview = SimpleNamespace(
+        success_tasks=lambda _mediainfo, _season: [cleanup_task]
+    )
+    chain._should_delete_empty_source_directories = lambda *_args, **_kwargs: True
+
+    storage_chain = Mock()
+    storage_chain.delete_media_file.side_effect = OSError("permission denied")
+    config = SimpleNamespace(get=lambda _key: None)
+
+    with patch(
+        "app.chain.transfer.settlement.get_configured_system_config",
+        return_value=config,
+    ), patch(
+        "app.chain.transfer.settlement.StorageChain",
+        return_value=storage_chain,
+    ):
+        # 不应抛出异常：清理失败被隔离在成功结算之后。
+        chain._cleanup_successful_transfer(task, Mock(), Mock())
+
+    storage_chain.delete_media_file.assert_called_once_with(
+        fileitem, delete_self=False
+    )

@@ -12,6 +12,10 @@ from app.application.transfer.execution import (
     TransferSettlementResult,
 )
 from app.application.transfer.workflow import TransferPlanningInput
+from app.chain.transfer.execution import (
+    _TransferManualReviewRequired,
+    _TransferRetryDeferred,
+)
 from app.chain.transfer.facade import TransferChain
 from app.domain.context import MediaInfo
 from app.domain.meta.metabase import MetaBase
@@ -400,3 +404,57 @@ def test_legacy_same_path_changed_version_still_executes_new_task() -> None:
     assert first.success is True
     assert second.success is True
     assert executed == ["source-v1", "source-v2"]
+
+
+def _raising_compat_chain(error: Exception) -> TransferChain:
+    """
+    构造执行入口直接抛出指定异常的旧同步命令骨架，并隔离租约释放副作用。
+    """
+    chain = object.__new__(TransferChain)
+    chain._plan_checkpoint_and_execute = Mock(side_effect=error)
+    chain._TransferChain__release_task_claim = Mock(return_value=True)
+    return chain
+
+
+def test_legacy_deferred_control_flow_returns_retry_message_instead_of_generic() -> None:
+    """
+    步骤延迟重试不是终态失败：旧 ABI 不得返回逐字通用“整理失败，请稍后重试”。
+    """
+    chain = _raising_compat_chain(_TransferRetryDeferred("delete_move_source NOT_APPLIED"))
+
+    returned = _invoke(chain, _fileitem())
+
+    assert returned.success is False
+    assert returned.message == "整理步骤暂时失败，已转入后台自动重试"
+    assert returned.message != "整理失败，请稍后重试"
+    assert returned.failure_stage == "execution"
+    chain._TransferChain__release_task_claim.assert_called_once()
+
+
+def test_legacy_manual_review_control_flow_returns_review_message() -> None:
+    """
+    人工复核是持久化的非终态：旧 ABI 必须引导用户查看整理队列而非报通用失败。
+    """
+    chain = _raising_compat_chain(_TransferManualReviewRequired("外部结果不确定"))
+
+    returned = _invoke(chain, _fileitem())
+
+    assert returned.success is False
+    assert returned.message == "整理任务已转入人工复核，请打开整理队列查看详情"
+    assert returned.message != "整理失败，请稍后重试"
+    assert returned.failure_stage == "execution"
+    chain._TransferChain__release_task_claim.assert_called_once()
+
+
+def test_legacy_unexpected_error_keeps_generic_failure_message() -> None:
+    """
+    真正未分类的执行异常仍沿用通用失败文案，保持旧插件契约不变。
+    """
+    chain = _raising_compat_chain(RuntimeError("unexpected boom"))
+
+    returned = _invoke(chain, _fileitem())
+
+    assert returned.success is False
+    assert returned.message == "整理失败，请稍后重试"
+    assert returned.failure_stage is None
+    chain._TransferChain__release_task_claim.assert_called_once()
