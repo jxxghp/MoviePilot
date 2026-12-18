@@ -17,7 +17,7 @@ from app.api.response import (
     resolve_compatible_pagination,
 )
 from app.application.configuration import get_api_runtime_config_snapshot
-from app.application.torrent.cache import TorrentCacheRecognitionService
+from app.application.torrent.cache import TorrentCacheRecognitionService, collect_torrent_cache_window
 from app.chain.download import DownloadChain
 from app.chain.media import MediaChain
 from app.chain.torrents import TorrentsChain
@@ -39,7 +39,7 @@ router = ResponseAPIRouter()
     summary="获取种子缓存",
     response_model=_SchemaResponse[_SchemaTorrentCacheData],
 )
-async def torrents_cache(
+def torrents_cache(
     _: object = Depends(get_current_active_superuser_async),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
@@ -48,7 +48,7 @@ async def torrents_cache(
     brief: Annotated[bool, Query(description="描述最多返回 200 字符，缓存 hash 仍基于完整原文")] = False,
 ) -> _SchemaResponse[dict[str, Any]]:
     """
-    获取种子缓存统计，并在显式窗口内构造明细与摘要键。
+    在框架的同步端点线程中读取并统计缓存，只构造当前窗口的明细和摘要键。
 
     :param page: 从 1 开始的可选页码；与 count 均省略时保留全量合同
     :param count: 每页条数
@@ -59,42 +59,19 @@ async def torrents_cache(
     """
     torrents_chain = TorrentsChain()
 
-    # 获取spider和rss两种缓存
-    if get_api_runtime_config_snapshot().subscribe_mode == "rss":
-        cache_info = await torrents_chain.async_get_torrents("rss")
-    else:
-        cache_info = await torrents_chain.async_get_torrents("spider")
-
-    # 统计信息
-    torrent_count = sum(len(torrents) for torrents in cache_info.values())
+    stype = "rss" if get_api_runtime_config_snapshot().subscribe_mode == "rss" else "spider"
     page, count = resolve_compatible_pagination(page, count)
-    entries = [
-        (domain, context)
-        for domain, contexts in cache_info.items()
-        for context in contexts
-        if context.torrent_info is not None
-    ]
-    site_names = sorted(
-        {
-            context.torrent_info.site_name
-            for _, context in entries
-            if context.torrent_info and context.torrent_info.site_name
-        }
-    )
-    matched = [
-        (domain, context)
-        for domain, context in entries
-        if context.torrent_info
-        and (not title or title.casefold() in (context.torrent_info.title or "").casefold())
-        and (not site or context.torrent_info.site_name == site)
-    ]
-    total = len(matched)
     if page is not None and count is not None:
-        matched = matched[(page - 1) * count : page * count]
+        window = torrents_chain.get_torrent_cache_page(
+            stype, page=page, count=count, title=title, site=site,
+        )
+    else:
+        cache = torrents_chain.get_torrents(stype)
+        window = collect_torrent_cache_window(cache.items(), title=title, site=site)
 
     # 转换为前端需要的格式
     torrent_data = []
-    for domain, context in matched:
+    for domain, context in window.entries:
         torrent_info = context.torrent_info
         if torrent_info is None:
             continue
@@ -127,11 +104,11 @@ async def torrents_cache(
     return _SchemaResponse(
         success=True,
         data={
-            "count": torrent_count,
-            "sites": len(cache_info),
+            "count": window.candidate_count,
+            "sites": window.sites,
             "data": torrent_data,
-            "total": total,
-            "site_names": site_names,
+            "total": window.total,
+            "site_names": window.site_names,
         },
     )
 

@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.api.dependencies.auth import get_current_active_superuser_async
 from app.api.endpoints import site, torrent
+from app.chain.torrents import TorrentsChain
 from app.domain.context import Context, TorrentInfo
 from app.foundation.crypto import HashUtils
 from app.schemas.site import SiteUserData
@@ -39,6 +40,19 @@ def test_site_history_keeps_only_latest_seeding_without_mutating_records():
     assert complete.data == records
 
 
+def _seed_torrent_cache(contexts: list[Context]) -> TorrentsChain:
+    """
+    让真实种子链从内存缓存后端读取分站格式的测试数据。
+    """
+    chain = object.__new__(TorrentsChain)
+    stored = {}
+    for mode in ("rss", "spider"):
+        filename, _ = chain.cache_files(mode)
+        stored[filename] = chain._encode_cache(filename, {"example.test": contexts})
+    chain.filecache = Mock(get=Mock(side_effect=stored.get))
+    return chain
+
+
 def test_cache_window_limits_hashing_and_preserves_full_description_identity():
     """
     大缓存只为当前页计算摘要，短描述不改变删除和重识别使用的身份。
@@ -47,8 +61,7 @@ def test_cache_window_limits_hashing_and_preserves_full_description_identity():
         Context(torrent_info=TorrentInfo(title=f"Movie {index}", description="长描述" * 1000, site_name="站点甲"))
         for index in range(1000)
     ]
-    chain = Mock()
-    chain.async_get_torrents = AsyncMock(return_value={"example.test": contexts})
+    chain = _seed_torrent_cache(contexts)
     original_md5 = HashUtils.md5
     with (
         patch.object(torrent, "TorrentsChain", return_value=chain),
@@ -58,7 +71,7 @@ def test_cache_window_limits_hashing_and_preserves_full_description_identity():
             wraps=original_md5,
         ) as md5,
     ):
-        result = asyncio.run(torrent.torrents_cache(page=2, count=2, brief=True))
+        result = torrent.torrents_cache(page=2, count=2, brief=True)
 
     assert md5.call_count == 2
     assert result.data["count"] == result.data["total"] == 1000
@@ -76,12 +89,11 @@ def test_cache_filters_before_pagination_and_preserves_unpaged_contract():
         Context(torrent_info=TorrentInfo(title=title, description="完整描述", site_name=name))
         for title, name in [("Movie A", "甲"), ("Other", "乙"), ("MOVIE B", "乙")]
     ]
-    chain = Mock()
-    chain.async_get_torrents = AsyncMock(return_value={"example.test": contexts})
+    chain = _seed_torrent_cache(contexts)
     with patch.object(torrent, "TorrentsChain", return_value=chain):
-        result = asyncio.run(torrent.torrents_cache(page=1, count=1, title="movie", site="乙"))
-        complete = asyncio.run(torrent.torrents_cache())
-        empty = asyncio.run(torrent.torrents_cache(page=5, count=1))
+        result = torrent.torrents_cache(page=1, count=1, title="movie", site="乙")
+        complete = torrent.torrents_cache()
+        empty = torrent.torrents_cache(page=5, count=1)
 
     assert result.data["site_names"] == ["乙", "甲"]
     assert result.data["total"] == 1
@@ -99,8 +111,9 @@ def test_cache_http_contract_rejects_invalid_windows_and_serializes_totals():
     app = FastAPI()
     app.include_router(torrent.router, prefix="/torrent")
     app.dependency_overrides[get_current_active_superuser_async] = lambda: Mock()
-    chain = Mock()
-    chain.async_get_torrents = AsyncMock(return_value={})
+    chain = _seed_torrent_cache([])
+    chain.filecache.get.side_effect = None
+    chain.filecache.get.return_value = None
     with patch.object(torrent, "TorrentsChain", return_value=chain), TestClient(app) as client:
         assert client.get("/torrent/cache?page=0&count=100").status_code == 422
         assert client.get("/torrent/cache?page=1&count=201").status_code == 422

@@ -3,8 +3,8 @@
 """
 
 import copy
-from collections.abc import Awaitable, Callable
-from typing import Any, Optional
+from collections.abc import Awaitable, Callable, Iterable
+from typing import Any, NamedTuple, Optional
 
 from app.domain.context import Context, MediaInfo, MusicInfo
 from app.domain.media import is_music_media_source, normalize_music_type
@@ -15,6 +15,65 @@ from app.runtime.cache import async_cache_mutation
 from app.runtime.log import logger
 from app.schemas.media import resolve_media_identity
 from app.schemas.types import MUSIC_ENTITY_RECORDING, MediaSource, MediaType, MusicTargetEntityType
+
+
+class TorrentCacheWindow(NamedTuple):
+    """
+    种子缓存列表的统计及所选明细。
+
+    :ivar candidate_count: 缓存候选总数，包含缺少种子详情的旧条目
+    :ivar sites: 有缓存的站点数，包含影视缓存中的空站
+    :ivar total: 当前筛选条件命中的种子总数
+    :ivar site_names: 未过滤的站点名称，按名称去重排序
+    :ivar entries: 保持原站点和种子顺序的当前窗口明细
+    """
+
+    candidate_count: int
+    sites: int
+    total: int
+    site_names: list[str]
+    entries: list[tuple[str, Context]]
+
+
+def collect_torrent_cache_window(
+    sites: Iterable[tuple[str, list[Context]]],
+    *,
+    title: str | None,
+    site: str | None,
+    start: int = 0,
+    stop: int | None = None,
+) -> TorrentCacheWindow:
+    """
+    逐站计算种子缓存统计，只持有属于当前窗口的候选。
+
+    :param sites: 按既有缓存顺序提供各站的候选
+    :param title: 可选的大小写无关标题子串
+    :param site: 可选的精确站点名称
+    :param start: 从零开始的命中位置
+    :param stop: 窗口结束位置，None 表示保留余下全部命中
+    :return: 全局统计及分页窗口
+    """
+    title_filter = title.casefold() if title else ""
+    entries: list[tuple[str, Context]] = []
+    site_names: set[str] = set()
+    count = sites_count = total = 0
+    for domain, contexts in sites:
+        sites_count += 1
+        count += len(contexts)
+        for context in contexts:
+            torrent = context.torrent_info
+            if torrent is None:
+                continue
+            if torrent.site_name:
+                site_names.add(torrent.site_name)
+            if site and torrent.site_name != site:
+                continue
+            if title_filter and title_filter not in (torrent.title or "").casefold():
+                continue
+            if total >= start and (stop is None or total < stop):
+                entries.append((domain, context))
+            total += 1
+    return TorrentCacheWindow(count, sites_count, total, sorted(site_names), entries)
 
 
 class TorrentCacheRecognitionService:

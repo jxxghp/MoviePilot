@@ -3,12 +3,13 @@
 """
 
 import copy
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Literal, Optional, cast
 
 from app.application.configuration import get_configured_system_config
 from app.application.subscription.activity import current_activity_run, subscription_activity_scope
-from app.application.subscription.candidates import CandidateIndex
+from app.application.subscription.candidates import CandidateIndex, PackedMatchCandidate
 from app.application.subscription.contract import (
     SubscriptionSnapshot,
     build_subscribe_meta,
@@ -45,6 +46,9 @@ from app.schemas.types import (
 )
 
 _MatchOutcome = Literal["completed", "skipped", "failed"]
+_MatchCandidate = Context | PackedMatchCandidate
+_MatchSites = Iterable[tuple[str, list[Context]]]
+_MatchGroups = Mapping[str, Sequence[_MatchCandidate]]
 
 
 def _record_match_resource(context: Context, decision: str, reason: Optional[str] = None) -> None:
@@ -260,10 +264,10 @@ def _reconcile_candidate_media(
 def _prepare_subscription_match(
     owner: Any,
     subscribe: SubscriptionSnapshot,
-    candidate_index: CandidateIndex,
+    candidate_index: CandidateIndex[_MatchCandidate],
     fresh_fact_lease: FreshFactLease,
 ) -> Optional[
-    tuple[MetaBase, MediaInfo, Dict[str, List[Context]], List[str], List[int]]
+    tuple[MetaBase, MediaInfo, dict[str, list[_MatchCandidate]], List[str], List[int]]
 ]:
     """
     为单个订阅路由候选，并在本轮新鲜事实租约中加载媒体信息。
@@ -403,6 +407,40 @@ def _prepare_match_torrents(
     return processed_torrents
 
 
+def _restore_match_contexts(
+    candidates: Iterable[_MatchCandidate], target: MediaInfo, *, use_custom_words: bool,
+) -> Iterator[Context]:
+    """
+    按序恢复真实匹配需要的上下文。
+
+    目标在本轮已重新识别。常规候选有明确的冲突身份时，完整匹配也会在类型、
+    身份复核处跳过。自定义识别词可能改写身份，仍交给原有复核流程。
+    """
+    target_identity = resolve_media_identity(media=target)
+    for candidate in candidates:
+        if not isinstance(candidate, PackedMatchCandidate):
+            yield candidate
+            continue
+        media = candidate.media_info
+        if not use_custom_words and media and media.media_id and (
+            media.type != target.type or (media.media_source, media.media_id) != target_identity
+        ):
+            continue
+        yield candidate.unpack()
+
+
+def _music_match_contexts(candidates: _MatchGroups) -> Iterator[Context]:
+    """
+    逐条恢复音乐候选，保留音乐筛选入口对旧字典调用的处理方式。
+    """
+    for contexts in candidates.values():
+        for candidate in contexts:
+            if not isinstance(candidate, PackedMatchCandidate):
+                yield candidate
+            elif candidate.torrent_info and candidate.torrent_info.category in (MediaType.MUSIC, MediaType.MUSIC.value):
+                yield candidate.unpack()
+
+
 class SubscribeMatchOwner(_SubscribeOwnerBase):
     """
     订阅候选准备、身份复核与资源匹配组件。
@@ -417,21 +455,86 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
         """
         changed: List[Context] = []
         processed = _prepare_match_torrents(torrents, changed)
-        if changed:
-            # 延迟导入：资源链依赖站点模块，模块级导入会改变订阅链的初始化顺序
-            from app.chain.torrents import TorrentsChain  # pylint: disable=import-outside-toplevel
-
-            try:
-                saved = TorrentsChain().persist_recognition_state(changed)
-                logger.debug(f"订阅匹配重识别状态已回写资源缓存：{saved}/{len(changed)} 条")
-            except Exception as err:  # pylint: disable=broad-exception-caught
-                # 回写失败只影响下一轮的跳过判断，不能中断本轮订阅匹配
-                logger.warning(f"订阅匹配重识别状态回写资源缓存失败：{err}")
+        self._persist_match_recognitions(changed, len(changed))
         return processed
+
+    @staticmethod
+    def _persist_match_recognitions(changed: Iterable[Context], count: int) -> None:
+        """
+        将本轮新增识别状态一次写回，失败时仍保留本轮已经得到的候选。
+        """
+        if not count:
+            return
+        # 资源链依赖站点模块，保留原来的延迟导入顺序。
+        from app.chain.torrents import TorrentsChain  # pylint: disable=import-outside-toplevel
+
+        try:
+            saved = TorrentsChain().persist_recognition_state(changed)
+            logger.debug(f"订阅匹配重识别状态已回写资源缓存：{saved}/{count} 条")
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            logger.warning(f"订阅匹配重识别状态回写资源缓存失败：{err}")
+
+    def _prepare_match_sites(
+        self, sites: _MatchSites, subscribes: list[SubscriptionSnapshot], summary: MatchExecutionSummary,
+    ) -> dict[str, list[PackedMatchCandidate]]:
+        """
+        逐站完成预识别和打包，进入下一站前放弃完整资源的长期引用。
+
+        :param sites: 本轮固定来源的单站候选
+        :param subscribes: 本轮活跃订阅
+        :param summary: 保存原始站点和候选计数
+        :return: 本轮路由所需的字段及可按条读取的候选
+        """
+        packed: dict[str, list[PackedMatchCandidate]] = {}
+        updates: list[PackedMatchCandidate] = []
+        if not subscribes:
+            return packed
+        for domain, contexts in sites:
+            summary.site_count += 1
+            summary.candidate_count += len(contexts)
+            changed: list[Context] = []
+            selected = _recognition_candidates({domain: contexts}, subscribes)
+            prepared = _prepare_match_torrents(selected, changed)
+            changed_ids = {id(context) for context in changed}
+            records: list[PackedMatchCandidate] = []
+            for context in prepared.get(domain, ()):
+                record = PackedMatchCandidate.from_context(context)
+                records.append(record)
+                if id(context) in changed_ids:
+                    updates.append(record)
+            packed[domain] = records
+            del selected, prepared, changed
+            if runtime_stop_state.is_system_stopped:
+                break
+        self._persist_match_recognitions((row.unpack() for row in updates), len(updates))
+        return packed
+
+    def _record_empty_match(
+        self,
+        progress_callback: Optional[Callable[..., None]],
+        mtype: Optional[str],
+        site_facts: tuple[dict[str, object], ...],
+        source: str,
+    ) -> None:
+        """
+        为没有候选站点的检查保留活动记录和完成进度。
+        """
+        for subscribe in self.subscription_repository.list():
+            if not media_enabled(subscribe.type):
+                continue
+            if subscribe.state not in {"R", "P"} or (mtype and subscribe.type != mtype):
+                continue
+            with subscription_activity_scope(getattr(self, "subscription_activity", None), subscribe, "refresh", source) as activity:
+                activity.counts["sites"] = len(site_facts)
+                activity.details["sites"] = cast(Any, list(site_facts))
+                activity.details["reason"] = "本轮没有可供此订阅匹配的共享候选"
+        logger.warn("当前没有可检查的订阅资源")
+        if progress_callback:
+            progress_callback(value=100, text="当前没有可检查的订阅资源")
 
     def match(
         self,
-        torrents: Dict[str, List[Context]],
+        torrents: Dict[str, List[Context]] | _MatchSites,
         progress_callback: Optional[Callable[..., None]] = None,
         *,
         mtype: Optional[str] = None,
@@ -443,25 +546,13 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
 
         该入口保持订阅刷新、定时任务和插件调用的稳定签名，具体匹配流程由内部阶段执行。
 
+        :param torrents: 旧插件可传入现成字典；宿主传入惰性的单站候选
         :param mtype: 可选媒体类型，省略时匹配所有类型
         :param site_facts: 本轮实际检查的站点摘要，插件直接匹配时可以省略
         """
-        if not torrents:
-            for subscribe in self.subscription_repository.list():
-                if not media_enabled(subscribe.type):
-                    continue
-                if subscribe.state not in {"R", "P"} or (mtype and subscribe.type != mtype):
-                    continue
-                with subscription_activity_scope(getattr(self, "subscription_activity", None), subscribe, "refresh", source) as activity:
-                    activity.counts["sites"] = len(site_facts)
-                    activity.details["sites"] = cast(Any, list(site_facts))
-                    activity.details["reason"] = "本轮没有可供此订阅匹配的共享候选"
-            logger.warn("当前没有可检查的订阅资源")
-            if progress_callback:
-                progress_callback(value=100, text="当前没有可检查的订阅资源")
+        if isinstance(torrents, dict) and not torrents:
+            self._record_empty_match(progress_callback, mtype, site_facts, source)
             return
-        if progress_callback:
-            progress_callback(value=0, text="正在整理订阅资源 ...")
         return self._run_match(
             torrents=torrents,
             progress_callback=progress_callback,
@@ -472,7 +563,7 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
 
     def _run_match(
         self,
-        torrents: Dict[str, List[Context]],
+        torrents: Dict[str, List[Context]] | _MatchSites,
         progress_callback: Optional[Callable[..., None]] = None,
         *,
         mtype: Optional[str] = None,
@@ -486,17 +577,11 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
         :param progress_callback: 订阅匹配进度更新回调
         :param mtype: 可选媒体类型，省略时匹配所有类型
         """
-        if not torrents:
-            logger.warn("当前没有可检查的订阅资源")
-            if progress_callback:
-                progress_callback(value=100, text="当前没有可检查的订阅资源")
-            return
-
         if progress_callback:
             progress_callback(value=0, text="正在整理订阅资源 ...")
 
         lock_acquired = False
-        summary = MatchExecutionSummary.from_candidates(torrents)
+        summary = MatchExecutionSummary.from_candidates(torrents) if isinstance(torrents, dict) else MatchExecutionSummary()
         summary_started = False
         try:
             lock_acquired = self._acquire_run_lock("match", progress_callback)
@@ -507,8 +592,18 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
                           if media_enabled(item.type)]
             if mtype is not None:
                 subscribes = [subscribe for subscribe in subscribes if subscribe.type == mtype]
-            processed_torrents = self._prepare_match_torrents(_recognition_candidates(torrents, subscribes))
-            candidate_index, fresh_fact_lease = CandidateIndex(processed_torrents), FreshFactLease()
+            processed_torrents: dict[str, list[Context]] | dict[str, list[PackedMatchCandidate]]
+            if isinstance(torrents, dict):
+                processed_torrents = self._prepare_match_torrents(_recognition_candidates(torrents, subscribes))
+            elif subscribes:
+                processed_torrents = self._prepare_match_sites(torrents, subscribes, summary)
+                if not summary.site_count:
+                    self._record_empty_match(progress_callback, mtype, site_facts, source)
+                    return
+            else:
+                processed_torrents = {}
+            candidate_index: CandidateIndex[_MatchCandidate] = CandidateIndex(processed_torrents)
+            fresh_fact_lease = FreshFactLease()
             total_num = len(subscribes)
             summary.total = total_num
             logger.info(summary.start_log())
@@ -538,7 +633,7 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
                     )
             finally:
                 processed_torrents.clear()
-                del processed_torrents
+                del candidate_index, processed_torrents
                 subscribes.clear()
                 del subscribes
                 _report_match_finished(progress_callback, summary)
@@ -552,8 +647,8 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
     def _check_match_subscription(
         self,
         listed_subscribe: SubscriptionSnapshot,
-        processed_torrents: Dict[str, List[Context]],
-        candidate_index: CandidateIndex,
+        processed_torrents: _MatchGroups,
+        candidate_index: CandidateIndex[_MatchCandidate],
         fresh_fact_lease: FreshFactLease,
         summary: MatchExecutionSummary,
         progress_callback: Optional[Callable[..., None]],
@@ -647,8 +742,8 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
         self,
         *,
         subscribe: SubscriptionSnapshot,
-        processed_torrents: Dict[str, List[Context]],
-        candidate_index: CandidateIndex,
+        processed_torrents: _MatchGroups,
+        candidate_index: CandidateIndex[_MatchCandidate],
         fresh_fact_lease: FreshFactLease,
         execution_context: SubscriptionExecutionContext,
     ) -> _MatchOutcome:
@@ -676,8 +771,8 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
         self,
         *,
         subscribe: SubscriptionSnapshot,
-        processed_torrents: Dict[str, List[Context]],
-        candidate_index: CandidateIndex,
+        processed_torrents: _MatchGroups,
+        candidate_index: CandidateIndex[_MatchCandidate],
         fresh_fact_lease: FreshFactLease,
         execution_context: SubscriptionExecutionContext,
     ) -> _MatchOutcome:
@@ -690,12 +785,11 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
             return "skipped"
         logger.debug(f"开始匹配订阅，标题：{subscribe.name} ...")
         if subscribe.type == MediaType.MUSIC.value:
-            music_contexts = [context for contexts in processed_torrents.values() for context in contexts]
             execution_context.report_phase("matching")
             if not execution_context.should_stop():
                 self._match_music_subscribe(
                     subscribe,
-                    music_contexts,
+                    _music_match_contexts(processed_torrents),
                     execution_context=execution_context,
                 )
                 return "completed"
@@ -739,7 +833,7 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
             if domains and domain not in domains:
                 continue
             logger.debug(f"开始匹配站点：{domain}，共缓存了 {len(contexts)} 个种子...")
-            for context in contexts:
+            for context in _restore_match_contexts(contexts, mediainfo, use_custom_words=bool(custom_words_list)):
                 if runtime_stop_state.is_system_stopped or execution_context.should_stop():
                     break
                 _context = copy.copy(context)

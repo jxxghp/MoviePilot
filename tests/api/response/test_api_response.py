@@ -1010,11 +1010,17 @@ class _PerRouteErrorResponseRoute(ResponseAPIRoute):
 
     @staticmethod
     def _merge_error_responses(responses):
+        """
+        保留默认和自定义模型，供 FastAPI 逐路由构造字段。
+        """
         merged = dict(ERROR_RESPONSES)
         merged.update(responses or {})
         return merged
 
     def _attach_shared_error_response_fields(self) -> None:
+        """
+        保留对照组逐路由构造的错误字段。
+        """
         pass
 
 
@@ -1052,6 +1058,49 @@ def test_shared_error_response_fields_keep_openapi_identical():
     assert shared == per_route
     not_found = shared["paths"]["/v1/items/{item_id}"]["get"]["responses"]["404"]
     assert not_found["content"]["application/json"]["schema"]["$ref"].endswith("/Item")
+
+
+def test_included_routes_share_only_host_error_fields(monkeypatch):
+    """
+    FastAPI 延迟物化挂载路由时复用默认错误字段，OpenAPI 及自定义模型不变。
+    """
+    from fastapi import routing
+
+    from app.api.response import share_effective_error_response_fields
+
+    existing = routing._populate_api_route_state
+    original = getattr(existing, "__wrapped__", existing)
+    monkeypatch.setattr(routing, "_populate_api_route_state", original)
+    baseline = _error_response_openapi(ResponseAPIRoute)
+
+    share_effective_error_response_fields()
+    shared = routing._populate_api_route_state
+    share_effective_error_response_fields()
+    assert routing._populate_api_route_state is shared
+    assert _error_response_openapi(ResponseAPIRoute) == baseline
+
+    app = FastAPI()
+    router = APIRouter(route_class=ResponseAPIRoute)
+
+    @router.get("/items", response_model=list[Item])
+    def list_items() -> list[Item]:
+        """
+        返回采用宿主错误模型的列表响应。
+        """
+        return []
+
+    @router.get("/other", response_model=Item, responses={404: {"model": Item}})
+    def other_item() -> Item:
+        """
+        使用单独声明的缺失响应模型。
+        """
+        return Item(id=1)
+
+    app.include_router(router, prefix="/v1")
+    first, second = app.router.routes[-1].effective_candidates()
+    assert first.response_fields[400] is second.response_fields[400] is router.routes[0].response_fields[400]
+    assert first.response_fields[404] is router.routes[0].response_fields[404]
+    assert second.response_fields[404].field_info.annotation is Item
 
 
 def test_openapi_success_models_have_no_implicit_empty_nested_schemas():

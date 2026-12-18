@@ -7,7 +7,7 @@ import json
 from functools import wraps
 from typing import Annotated, Any, Callable, Coroutine, Optional, cast, get_args, get_origin
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Query, Request, routing
 from fastapi._compat import ModelField
 from fastapi.datastructures import DefaultPlaceholder
 from fastapi.dependencies.utils import get_typed_return_annotation
@@ -44,6 +44,39 @@ _SHARED_ERROR_RESPONSE_FIELDS: dict[int | str, ModelField] = {
     )
     for status, spec in ERROR_RESPONSES.items()
 }
+
+
+def share_effective_error_response_fields() -> None:
+    """
+    让 FastAPI 0.141 的挂载路由也复用宿主默认错误字段。
+
+    该版本在 include_router 后直接构造有效路由，绕过 ResponseAPIRoute 的构造器。
+    只处理宿主默认声明的同一对象，插件和端点自定义模型仍由 FastAPI 原样构造。
+    """
+    populate = getattr(routing, "_populate_api_route_state", None)
+    if not callable(populate) or getattr(populate, "_moviepilot_shared_error_fields", False):
+        return
+
+    @wraps(populate)
+    def populate_shared(route: Any, *args: Any, **kwargs: Any) -> None:
+        """
+        构造有效路由并挂回可复用的文档错误字段。
+        """
+        responses = kwargs.get("responses") or {}
+        statuses = [status for status, spec in ERROR_RESPONSES.items() if responses.get(status) is spec]
+        if statuses:
+            kwargs["responses"] = {**responses, **{
+                status: _ERROR_RESPONSES_WITHOUT_MODEL[status] for status in statuses
+            }}
+        populate(route, *args, **kwargs)
+        for status in statuses:
+            route.responses[status] = ERROR_RESPONSES[status]
+            route.response_fields[status] = _SHARED_ERROR_RESPONSE_FIELDS[status]
+
+    setattr(populate_shared, "_moviepilot_shared_error_fields", True)
+    setattr(routing, "_populate_api_route_state", populate_shared)
+
+
 RAW_RESPONSE_OPENAPI_KEY = "x-moviepilot-raw-response"
 COLLECTION_PAGINATION_OPENAPI_KEY = "x-moviepilot-compatible-pagination"
 COLLECTION_TOTAL_OPENAPI_KEY = "x-moviepilot-exact-total"

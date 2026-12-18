@@ -7,7 +7,8 @@ import pickle
 import threading
 import time
 import zlib
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Union, cast
+from collections.abc import Iterable, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple, Optional, Union, cast
 
 from app.application.configuration import (
     get_chain_runtime_config_snapshot,
@@ -46,6 +47,9 @@ from app.runtime.thread import ThreadHelper
 from app.schemas.media import resolve_media_identity
 from app.schemas.message import Message
 from app.schemas.types import MediaType, MessageType, NotificationChannel, SystemConfigKey
+
+if TYPE_CHECKING:
+    from app.application.torrent.cache import TorrentCacheWindow
 
 # 标记带版本号；旧程序会把此派生缓存视为不可读取并重新生成。
 _SITE_CACHE_MAGIC = b"\x00MP-TORRENTS\x01"
@@ -90,6 +94,28 @@ class _CandidateSnapshot(NamedTuple):
 
     snapshot: _CacheSnapshot
     indexes: dict[str, CacheCandidateIndex]
+
+
+class _RecognitionUpdate(NamedTuple):
+    """
+    回写识别失败次数及身份所需的最小变更。
+
+    :ivar title: 识别时的种子标题，用于验证刷新后仍是同一内容
+    :ivar description: 识别时的副标题
+    :ivar media_info: 更新后的识别结果
+    :ivar match_source: 身份匹配依据
+    :ivar candidate_recognized: 候选自身身份是否已知
+    :ivar media_info_is_target: 媒体信息是否来自订阅目标
+    :ivar fail_count: 累计重识别失败次数
+    """
+
+    title: str | None
+    description: str | None
+    media_info: MediaInfo | MusicInfo | None
+    match_source: str
+    candidate_recognized: bool
+    media_info_is_target: bool
+    fail_count: int
 
 
 class TorrentsChain(ChainBase):
@@ -332,6 +358,90 @@ class TorrentsChain(ChainBase):
 
         # 合并音乐独立缓存，供订阅匹配等消费方按站点读取完整候选
         return self._merge_torrent_caches(torrents_cache, music_cache)
+
+    def get_torrent_cache_page(
+        self, stype: str, *, page: int, count: int, title: str | None, site: str | None,
+    ) -> "TorrentCacheWindow":
+        """
+        逐站读取分站快照并计算当前种子页。
+
+        :param stype: 订阅模式，决定读取 RSS 或站点首页缓存
+        :param page: 从一开始的页码
+        :param count: 当前页上限
+        :param title: 可选的标题子串
+        :param site: 可选的站点名称
+        :return: 与完整缓存同序的分页及统计
+        """
+        # 分页用例随 API 加载，订阅链和安全模式的启动无需导入。
+        from app.application.torrent.cache import (
+            collect_torrent_cache_window,  # pylint: disable=import-outside-toplevel
+        )
+
+        video_file, music_file = self._cache_file_pair(stype)
+        video = self.filecache.get(video_file)
+        music = self.filecache.get(music_file) if music_enabled() else None
+        sites = self._iter_site_contexts(
+            video_file, self._read_site_directory(video_file, video),
+            music_file, self._read_site_directory(music_file, music),
+        )
+        return collect_torrent_cache_window(
+            sites, title=title, site=site, start=(page - 1) * count, stop=page * count,
+        )
+
+    def _read_site_directory(self, filename: str, content: bytes | None) -> dict[str, _SiteCacheEntry]:
+        """
+        读取分站或旧版目录。整份缓存损坏时记录日志并当作缺失处理。
+        """
+        if not content:
+            return {}
+        try:
+            return self._decode_site_directory(content)
+        except Exception as err:
+            logger.error(f"加载缓存 {filename} 出错：{err}")
+            return {}
+
+    def _iter_site_contexts(
+        self, video_file: str, video: dict[str, _SiteCacheEntry],
+        music_file: str, music: dict[str, _SiteCacheEntry],
+        domains: set[str] | None = None,
+    ) -> Iterator[tuple[str, list[Context]]]:
+        """
+        按全量缓存的顺序逐站读取。影视目录保留空站，音乐仅追加非空条目。
+
+        :param video_file: 日志使用的影视缓存键
+        :param video: 本次读取固定的影视目录
+        :param music_file: 日志使用的音乐缓存键
+        :param music: 本次读取固定的音乐目录
+        :param domains: 可选站点范围，空集合表示无站点
+        :yields: 当前站点及按影视、音乐顺序合并的候选
+        """
+        for domain in dict.fromkeys((*video, *music)):
+            if domains is not None and domain not in domains:
+                continue
+            video_entry, music_entry = video.get(domain), music.get(domain)
+            contexts = self._decode_site(video_file, domain, video_entry) if video_entry is not None else None
+            music_contexts = self._decode_site(music_file, domain, music_entry) if music_entry is not None else None
+            if domain in video or music_contexts:
+                yield domain, (contexts or []) + (music_contexts or [])
+
+    def iter_cached_sites(
+        self, stype: str | None = None, *, domains: set[str] | None = None,
+    ) -> Iterator[tuple[str, list[Context]]]:
+        """
+        在同一个缓存读窗口取得影视和音乐目录，再按站展开本轮候选。
+
+        :param stype: 指定缓存模式，缺省使用当前订阅模式
+        :param domains: 可选的站点范围，空集合表示无站点
+        :yields: 已补齐旧字段的单站候选
+        """
+        stype = self._cache_type(stype)
+        video_file, music_file = self._cache_file_pair(stype)
+        with cache_mutation("torrent-snapshots"):
+            video = self._load_snapshot(video_file).cache
+            music = self._load_snapshot(music_file).cache if music_enabled() else {}
+        for domain, contexts in self._iter_site_contexts(video_file, video, music_file, music, domains):
+            self._ensure_context_compatibility({domain: contexts}, stype=stype)
+            yield domain, contexts
 
     def get_subscribe_cache_candidates(
             self,
@@ -766,11 +876,7 @@ class TorrentsChain(ChainBase):
         digest = hashlib.blake2b(content, digest_size=16).digest()
         if previous is not None and previous.digest == digest:
             return previous
-        try:
-            cache = self._decode_site_directory(content)
-        except Exception as err:
-            logger.error(f"加载缓存 {filename} 出错：{str(err)}")
-            return _CacheSnapshot({}, None)
+        cache = self._read_site_directory(filename, content)
         if not cache:
             return _CacheSnapshot({}, None)
         return _CacheSnapshot(cache, digest)
@@ -914,7 +1020,7 @@ class TorrentsChain(ChainBase):
             with self._refresh_sites_lock:
                 self._refreshing_sites.remove(site_id)
 
-    def persist_recognition_state(self, contexts: List[Context], stype: Optional[str] = None) -> int:
+    def persist_recognition_state(self, contexts: Iterable[Context], stype: Optional[str] = None) -> int:
         """
         把订阅匹配阶段的重识别结果写回最新影视快照，使识别失败次数跨轮次累计。
 
@@ -925,11 +1031,14 @@ class TorrentsChain(ChainBase):
         :param stype: 强制指定缓存类型，缺省使用当前订阅模式
         :return: 实际写回的条目数量
         """
-        updates: dict[tuple[object, ...], Context] = {}
+        updates: dict[tuple[object, ...], _RecognitionUpdate] = {}
         for context in contexts:
             torrent = context.torrent_info
             if torrent is not None and torrent.category not in (MediaType.MUSIC, MediaType.MUSIC.value):
-                updates[self._torrent_cache_key(torrent)] = context
+                updates[self._torrent_cache_key(torrent)] = _RecognitionUpdate(
+                    torrent.title, torrent.description, context.media_info, context.match_source,
+                    context.candidate_recognized, context.media_info_is_target, context.media_recognize_fail_count,
+                )
         if not updates:
             return 0
         stype = self._cache_type(stype)
@@ -950,7 +1059,7 @@ class TorrentsChain(ChainBase):
                 self.save_cache(cache, video_file, strict=True)
         return changed
 
-    def _apply_recognition_updates(self, items: List[Context], updates: dict[tuple[object, ...], Context]) -> int:
+    def _apply_recognition_updates(self, items: List[Context], updates: dict[tuple[object, ...], _RecognitionUpdate]) -> int:
         """
         更新站点候选的识别状态，保留刷新后的原始种子数据。
 
@@ -964,12 +1073,12 @@ class TorrentsChain(ChainBase):
             if torrent is None:
                 continue
             source = updates.get(self._torrent_cache_key(torrent))
-            if source is None or source.torrent_info is None or (
-                source.torrent_info.title, source.torrent_info.description,
+            if source is None or (
+                source.title, source.description,
             ) != (torrent.title, torrent.description):
                 continue
             if (
-                current.media_recognize_fail_count == source.media_recognize_fail_count
+                current.media_recognize_fail_count == source.fail_count
                 and current.candidate_recognized == source.candidate_recognized
                 and current.media_info == source.media_info
             ):
@@ -978,7 +1087,7 @@ class TorrentsChain(ChainBase):
             current.match_source = source.match_source
             current.candidate_recognized = source.candidate_recognized
             current.media_info_is_target = source.media_info_is_target
-            current.media_recognize_fail_count = source.media_recognize_fail_count
+            current.media_recognize_fail_count = source.fail_count
             changed += 1
         return changed
 
@@ -1092,9 +1201,50 @@ class TorrentsChain(ChainBase):
         :param music_sites: 只在指定站点追加音乐入口，旧调用未指定时沿用 include_music
         :return: 本次所选站点的最新共享候选
         """
-        stype = self._cache_type(stype)
+        return self._refresh_sites(
+            self._cache_type(stype), sites, progress_callback, include_music, site_observer, music_sites,
+            lambda contexts: contexts,
+        )
+
+    def refresh_for_match(
+        self,
+        *,
+        sites: list[int] | None,
+        progress_callback: Callable[..., None] | None = None,
+        music_sites: set[int] | None = None,
+        site_observer: Callable[[dict[str, object]], None] | None = None,
+    ) -> Iterator[tuple[str, list[Context]]]:
+        """
+        刷新站点后提供惰性的本轮候选，抓取阶段只保留已完成站点的压缩结果。
+
+        :param sites: 本轮要刷新的站点，空列表沿用刷新入口的默认范围
+        :param progress_callback: 同步汇报站点进度
+        :param music_sites: 本轮需要追加音乐入口的站点
+        :param site_observer: 接收实际访问和候选计数
+        :return: 与同步刷新一致的站点次序和候选
+        """
+        stype = self._cache_type(None)
+        groups = self._refresh_sites(
+            stype, sites, progress_callback, bool(music_sites), site_observer, music_sites, self._encode_site,
+        )
+        filename, _ = self._cache_file_pair(stype)
+        return ((domain, self._decode_site(filename, domain, entry) or []) for domain, entry in groups.items())
+
+    def _refresh_sites[ResultT](
+        self,
+        stype: str,
+        sites: list[int] | None,
+        progress_callback: Callable[..., None] | None,
+        include_music: bool,
+        site_observer: Callable[[dict[str, object]], None] | None,
+        music_sites: set[int] | None,
+        collect_site: Callable[[list[Context]], ResultT],
+    ) -> dict[str, ResultT]:
+        """
+        按既有并发和站点顺序收集刷新结果，由调用方决定结果的保存形式。
+        """
         indexers = self.refresh_indexers(sites)
-        results: dict[int, tuple[str, List[Context]]] = {}
+        results: dict[int, tuple[str, ResultT]] = {}
         state = {"next": 0, "finished": 0}
         state_lock = threading.Lock()
 
@@ -1124,8 +1274,9 @@ class TorrentsChain(ChainBase):
                 position, indexer = claimed
                 fetch_music = include_music and (music_sites is None or indexer.get("id") in music_sites)
                 domain, contexts, fact = self.refresh_site(indexer, stype, fetch_music)
+                result = collect_site(contexts)
                 with state_lock:
-                    results[position] = (domain, contexts)
+                    results[position] = (domain, result)
                     state["finished"] += 1
                     if site_observer:
                         site_observer(fact)
@@ -1139,7 +1290,7 @@ class TorrentsChain(ChainBase):
         finally:
             for future in futures:
                 future.result()
-        candidates: Dict[str, List[Context]] = {}
+        candidates: dict[str, ResultT] = {}
         for position in sorted(results):
             domain, contexts = results[position]
             candidates[domain] = contexts

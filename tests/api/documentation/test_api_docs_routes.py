@@ -2,6 +2,8 @@
 API 文档运行时开关的路由契约测试。
 """
 
+from unittest.mock import Mock
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -33,10 +35,15 @@ def test_api_docs_follow_runtime_toggle_without_restart(monkeypatch: pytest.Monk
     client = TestClient(app)
     monkeypatch.setattr(settings, "API_DOCS_ENABLE", True)
 
+    generate = Mock(wraps=app.openapi)
+    monkeypatch.setattr(app, "openapi", generate)
+
     openapi = client.get("/api/v1/openapi.json")
     assert openapi.status_code == 200
     assert openapi.json()["openapi"].startswith("3.")
-    assert app.openapi_schema is not None
+    assert app.openapi_schema is None
+    assert client.get("/api/v1/openapi.json").content == openapi.content
+    generate.assert_called_once_with()
     swagger = client.get("/docs")
     assert swagger.status_code == 200
     assert "/api/v1/openapi.json" in swagger.text
@@ -49,6 +56,10 @@ def test_api_docs_follow_runtime_toggle_without_restart(monkeypatch: pytest.Monk
     monkeypatch.setattr(settings, "API_DOCS_ENABLE", False)
     assert client.get("/api/v1/openapi.json").status_code == 404
     assert app.openapi_schema is None
+
+    monkeypatch.setattr(settings, "API_DOCS_ENABLE", True)
+    assert client.get("/api/v1/openapi.json").content == openapi.content
+    assert generate.call_count == 2
 
 
 def test_api_docs_survive_plugin_route_updates(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -68,9 +79,13 @@ def test_api_docs_survive_plugin_route_updates(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(settings, "API_DOCS_ENABLE", True)
     client = TestClient(app)
 
+    path = "/api/v1/plugin/DemoPlugin/health"
+    assert path not in client.get("/api/v1/openapi.json").json()["paths"]
     registry.update("DemoPlugin", "add")
-    assert client.get("/api/v1/plugin/DemoPlugin/health").json() == {"ok": True}
+    assert client.get(path).json() == {"ok": True}
+    assert path in client.get("/api/v1/openapi.json").json()["paths"]
     registry.update("DemoPlugin", "remove")
+    assert path not in client.get("/api/v1/openapi.json").json()["paths"]
 
     for path in DOC_PATHS:
         assert client.get(path).status_code == 200, path

@@ -12,6 +12,8 @@ from fastapi import Depends, FastAPI
 from fastapi.dependencies import models as fastapi_dependency_models
 from fastapi.routing import APIRoute
 
+from app.adapters.web.docs import invalidate_openapi
+
 
 def _clear_fastapi_callable_caches() -> None:
     """
@@ -173,7 +175,7 @@ class FastAPIDynamicRouteRegistry:
                     )
         if modified:
             # 文档路由由 app.adapters.web.docs 一次性注册，这里只让已缓存的文档按新路由表重建。
-            self._app.openapi_schema = None
+            invalidate_openapi(self._app)
         if removed:
             # 旧路由已不在路由表中，此后不会再有请求把旧端点写回缓存
             _clear_fastapi_callable_caches()

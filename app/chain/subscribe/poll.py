@@ -95,8 +95,7 @@ class SubscriptionRefreshPoll:
         复用全部有效站点的共享候选排序；匹配异常时保留意图供下一轮恢复。
         """
         domains = {site_domain(indexer.get("domain")) for indexer in indexers}
-        candidates = {domain: contexts for domain, contexts in self.torrents.get_torrents().items()
-                      if domain in domains}
+        candidates = self.torrents.iter_cached_sites(domains=domains)
         names = {indexer["id"]: indexer.get("name") for indexer in indexers}
         facts = tuple({**fact, "name": names[site_id]} for site_id, fact in self.facts.items() if site_id in names)
         self.owner.match(candidates, mtype=None, site_facts=facts, source="automatic")

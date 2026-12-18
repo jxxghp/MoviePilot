@@ -1604,16 +1604,16 @@ def test_refresh_enables_music_entry_fetch_when_music_subscribe_exists():
     subscribe_oper.list.side_effect = lambda state=None: [_subscribe(state="R")]
     chain.subscription_repository = subscribe_oper
     torrents_chain = Mock()
-    torrents_chain.refresh.return_value = {}
+    torrents_chain.refresh_for_match.return_value = iter(())
 
     with patch("app.chain.subscribe.query.get_configured_system_config") as system_config, \
             patch("app.chain.subscribe.refresh.TorrentsChain", return_value=torrents_chain):
         system_config.return_value.get.return_value = []
         chain.refresh()
 
-    assert torrents_chain.refresh.call_args.kwargs["include_music"] is True
-    assert torrents_chain.refresh.call_args.kwargs["sites"] == [1, 3]
-    assert torrents_chain.refresh.call_args.kwargs["music_sites"] == {1, 3}
+    torrents_chain.refresh_for_match.assert_called_once()
+    assert torrents_chain.refresh_for_match.call_args.kwargs["sites"] == [1, 3]
+    assert torrents_chain.refresh_for_match.call_args.kwargs["music_sites"] == {1, 3}
 
 
 def test_disabled_music_subscriptions_do_not_refresh_or_create(monkeypatch):
