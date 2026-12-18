@@ -154,6 +154,93 @@ async def test_direct_routes_honor_application_dependency_overrides():
 
     assert response.status_code == 200, response.text
     assert response.json() == {"success": True, "message": "", "data": None}
+    loaded = {
+        route.include_context.prefix
+        for route in app.routes
+        if getattr(route, "_effective_candidates", None)
+    }
+    assert loaded == {f"{settings.API_V1_STR}/system"}
+
+
+@pytest.mark.anyio
+async def test_prefixed_router_matching_and_reverse_lookup_stay_lazy():
+    """
+    重叠前缀、反向代理路径、方法错误和 URL 查找仅装配相关 API 路由组。
+    """
+    from app.startup.initializers.routers import _include_prefixed_router
+
+    app = FastAPI()
+    first = APIRouter()
+    second = APIRouter()
+
+    @first.get("", name="first_root")
+    def first_root():
+        """
+        模拟恰好等于路由组前缀的接口。
+        """
+        return {"group": "first"}
+
+    @second.get("/{item}", name="second_item")
+    def second_item(item: str):
+        """
+        模拟拥有相近前缀和动态路径的接口。
+        """
+        return {"item": item}
+
+    _include_prefixed_router(app, first, "/api/group")
+    _include_prefixed_router(app, second, "/api/groups")
+    first_mount, second_mount = app.routes[-2:]
+
+    assert app.url_path_for("second_item", item="value") == "/api/groups/value"
+    assert not first_mount._effective_candidates
+    assert second_mount._effective_candidates
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, root_path="/proxy"),
+        base_url="http://testserver",
+        follow_redirects=False,
+    ) as client:
+        response = await client.get("/proxy/api/groups/value")
+        assert response.json() == {"item": "value"}
+        assert not first_mount._effective_candidates
+        assert (await client.post("/proxy/api/groups/value")).status_code == 405
+        assert (await client.get("/proxy/api/group-other")).status_code == 404
+        assert not first_mount._effective_candidates
+        redirected = await client.get("/proxy/api/group/")
+        assert redirected.status_code == 307
+        assert redirected.headers["location"].endswith("/proxy/api/group")
+        assert (await client.get("/proxy/api/group")).json() == {"group": "first"}
+
+
+def test_prefixed_router_reverse_lookup_preserves_nested_and_new_routes():
+    """
+    反向查找应保留嵌套节点并动态读取路由变更，避免把后续注册的名称误判为不存在。
+    """
+    from app.startup.initializers.routers import _include_prefixed_router
+
+    app = FastAPI()
+    root = APIRouter()
+    child = APIRouter()
+
+    @child.get("/item", name="nested_item")
+    def nested_item():
+        """
+        模拟嵌套路由中的普通接口。
+        """
+        return None
+
+    root.include_router(child, prefix="/child")
+    _include_prefixed_router(app, root, "/root")
+    assert app.url_path_for("nested_item") == "/root/child/item"
+
+    @child.get("/new", name="new_item")
+    def new_item():
+        """
+        模拟挂载后增加的接口。
+        """
+        return None
+
+    assert app.url_path_for("new_item") == "/root/child/new"
 
 
 def test_compatibility_api_router_keeps_public_contract():
