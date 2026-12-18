@@ -760,6 +760,25 @@ class MemoryBackend(AtomicCacheBackend):
         """
         pass
 
+    @classmethod
+    def expire_regions(cls) -> int:
+        """
+        清理进程共享 TTL 区域中已过期的条目，使闲置区域也能释放对象。
+
+        :return: 本次移除的过期缓存条目数
+        """
+        with cls._lock:
+            regions = tuple(cls._region_caches.values())
+        count = 0
+        for cache in regions:
+            if not isinstance(cache, _MemoryTLRUCache):
+                continue
+            with cls._lock:
+                expired = cache.expire()
+            count += len(expired)
+            del expired
+        return count
+
 
 class AsyncMemoryBackend(AsyncCacheBackend):
     """

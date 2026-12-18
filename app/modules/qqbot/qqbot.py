@@ -13,7 +13,6 @@ from time import monotonic
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from cachetools import LRUCache
-from PIL import Image
 
 from app.adapters.network.http import RequestUtils
 from app.application.messaging.ingress import submit_bound_payload as _submit_bound_payload
@@ -378,6 +377,10 @@ class QQBot:
             )
             if not resp or not resp.content:
                 return None
+
+            import pillow_avif  # noqa: F401  # pylint: disable=unused-import
+            from PIL import Image
+
             data = resp.content[:65536] if len(resp.content) > 65536 else resp.content
             with Image.open(io.BytesIO(data)) as img:
                 return img.width, img.height

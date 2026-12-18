@@ -209,7 +209,11 @@ class SchedulerExecutionOwner(_SchedulerOwnerBase):
                     coro_factory(),
                     timeout_seconds=job.get("timeout_seconds"),
                 )
-            error = self._get_result_error(result)
+            try:
+                error = self._get_result_error(result)
+            finally:
+                # 收尾可能仍要等待进度写入，不持有已经消费的业务结果。
+                del result
             success = error is None
         except asyncio.TimeoutError as err:
             success = False
@@ -355,8 +359,9 @@ class SchedulerExecutionOwner(_SchedulerOwnerBase):
                 p.join()
             else:
                 # 普通函数
-                result = invoke_background(job, self._accepting_submissions, func, *args, **kwargs)
-                error = self._get_result_error(result)
+                error = self._get_result_error(
+                    invoke_background(job, self._accepting_submissions, func, *args, **kwargs)
+                )
                 success = error is None
         except Exception as e:
             success = False

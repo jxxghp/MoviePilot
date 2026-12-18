@@ -6,9 +6,6 @@ import inspect
 from functools import wraps
 from typing import Any, Callable, List, Optional, Protocol, Sequence, TypeVar, cast
 
-# 导入时为 Pillow 注册 AVIF 解码能力，因此需要保留未直接引用的模块。
-import pillow_avif  # noqa: F401  # pylint: disable=unused-import
-
 from app.application.image import ImageHelper
 from app.chain.bangumi import BangumiChain
 from app.chain.base import ChainBase
@@ -399,7 +396,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
             *([self.music_weekly, self.music_douban] if music_enabled() else []),
         ]
 
-        recommends = []
+        poster_paths: list[str | None] = []
         methods_finished = set()
         total_requests = len(recommend_methods) * self.cache_max_pages
         finished_requests = 0
@@ -439,37 +436,38 @@ class RecommendChain(ChainBase, metaclass=Singleton):
                     logger.debug("All recommendation methods have finished fetching data. Ending pagination early.")
                     methods_finished.add(method)
                     continue
-                recommends.extend(data)
+                # 后续只用海报地址，媒体页的生命周期由推荐缓存负责。
+                poster_paths.extend(item.get("poster_path") for item in data)
+                del data
             # 如果所有方法都已经完成，提前结束循环
             if len(methods_finished) == len(recommend_methods):
                 break
 
         if progress_callback:
             progress_callback(value=90, text="推荐数据刷新完成，正在缓存海报 ...")
-        self.__cache_posters(recommends, progress_callback=progress_callback)
+        self.__cache_posters(poster_paths, progress_callback=progress_callback)
         logger.debug("Recommend data refresh completed.")
         if progress_callback:
             progress_callback(value=100, text="推荐缓存刷新完成")
 
     def __cache_posters(
             self,
-            datas: List[dict[str, Any]],
+            poster_paths: list[str | None],
             progress_callback: Optional[Callable[..., None]] = None,
     ) -> None:
         """
-        提取 poster_path 并缓存图片
+        按推荐列表原顺序缓存可用的海报。
 
-        :param datas: 数据列表
+        :param poster_paths: 与推荐条目对应的海报地址，缺失时为空
         :param progress_callback: 定时服务进度更新回调
         """
         if not self.runtime_config.global_image_cache:
             return
 
-        total_num = len(datas)
-        for index, data in enumerate(datas, start=1):
+        total_num = len(poster_paths)
+        for index, poster_path in enumerate(poster_paths, start=1):
             if runtime_stop_state.is_system_stopped:
                 return
-            poster_path = data.get("poster_path")
             if poster_path:
                 poster_url = poster_path.replace("original", "w500")
                 self.__fetch_and_save_image(poster_url)

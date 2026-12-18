@@ -47,7 +47,6 @@ from typing import Optional
 
 import setproctitle
 import uvicorn as uvicorn
-from PIL import Image
 from uvicorn import Config
 
 from app.adapters.system.host import SystemUtils
@@ -188,6 +187,7 @@ def start_tray() -> None:
         TrayIcon.stop()
 
     import pystray
+    from PIL import Image
 
     TrayIcon = pystray.Icon(
         get_runtime_setting('PROJECT_NAME'),

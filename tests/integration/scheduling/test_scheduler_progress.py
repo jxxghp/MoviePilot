@@ -4,6 +4,7 @@
 
 import asyncio
 import threading
+import weakref
 from collections.abc import Generator
 from uuid import uuid4
 
@@ -203,6 +204,45 @@ def test_scheduler_runs_async_job_from_current_event_loop(monkeypatch):
     assert progress.enable is False
     assert progress.value == 100
     assert progress.status == "success"
+
+
+@pytest.mark.asyncio
+async def test_scheduler_releases_job_result_before_progress_flush(monkeypatch):
+    """
+    协程任务产物在进入可能等待 I/O 的进度收尾前释放。
+    """
+
+    class Payload:
+        """
+        模拟一次任务创建的、无需由调度器保存的对象。
+        """
+
+    ref = None
+
+    async def run():
+        """
+        返回仅由调度结果持有的临时对象。
+        """
+        nonlocal ref
+        payload = Payload()
+        ref = weakref.ref(payload)
+        return payload
+
+    job_id = f"test-release-{uuid4()}"
+    scheduler = _build_scheduler(job_id, run)
+    finish = scheduler._finish_job
+
+    async def finish_after_release(**kwargs):
+        """
+        进入异步收尾时验证大结果已离开调度器栈帧。
+        """
+        assert ref is not None and ref() is None
+        await finish(**kwargs)
+
+    monkeypatch.setattr(scheduler, "_finish_job", finish_after_release)
+    job = scheduler._prepare_job(job_id)
+    await scheduler._run_coro_job(run, job_id, job)
+    assert scheduler.get_progress(job_id).status == "success"
 
 
 def test_scheduler_records_cancelled_async_job_as_failed():

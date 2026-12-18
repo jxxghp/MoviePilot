@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11566,
-  "edge_sha256": "5b0e80a0368d8672684639a17cb61d68ff5cdb272198bfeb29ae3c2af6a5ce1c",
+  "edge_count": 11567,
+  "edge_sha256": "a23cbebac5cf702afb330e8e0d5ac1f8076d725c84466915a68f129e740700f7",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -10998,6 +10998,7 @@
     "app.scheduler.maintenance -> app.application.backup",
     "app.scheduler.maintenance -> app.application.database",
     "app.scheduler.maintenance -> app.runtime",
+    "app.scheduler.maintenance -> app.runtime.cache",
     "app.scheduler.maintenance -> app.runtime.gc",
     "app.scheduler.maintenance -> app.runtime.log",
     "app.scheduler.maintenance -> app.scheduler",

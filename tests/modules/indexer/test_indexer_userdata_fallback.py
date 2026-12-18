@@ -131,3 +131,28 @@ def test_refresh_userdata_uses_declared_page_and_runtime_user_agent(monkeypatch)
     assert result.userid == "123"
     assert captured["url"] == "https://www.musopia.vip/index.php"
     assert captured["ua"] == "MoviePilot-Test-UA"
+
+
+
+def test_indexer_loads_userdata_parser_catalog_on_first_use(monkeypatch):
+    """
+    站点索引模块启动不导入资料解析器，资料读取复用首次发现结果。
+    """
+    from app.modules.indexer import ModuleHelper
+
+    calls = []
+
+    def load(path, **_kwargs):
+        """
+        记录一次资料解析器目录发现。
+        """
+        calls.append(path)
+        return []
+
+    monkeypatch.setattr(ModuleHelper, "load", load)
+    indexer = IndexerModule()
+    indexer.init_module()
+    assert calls == []
+    assert indexer.refresh_userdata({"name": "public", "public": True}) is None
+    assert indexer.refresh_userdata({"name": "public", "public": True}) is None
+    assert calls == ["app.modules.indexer.parser"]

@@ -783,6 +783,7 @@ def test_fetch_image_passes_mediaserver_trusted_hosts() -> None:
         ("JPEG", "image/jpeg"),
         ("GIF", "image/gif"),
         ("WEBP", "image/webp"),
+        ("AVIF", "image/avif"),
         ("PCX", "image/x-pcx"),
         ("PPM", "image/x-portable-anymap"),
     ],

@@ -6,6 +6,7 @@ import asyncio
 import os
 import threading
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, MagicMock
 
@@ -30,6 +31,40 @@ from app.runtime.cache import (
     cached,
 )
 from app.runtime.config import ConfigModel, settings
+
+
+def test_expire_regions_releases_unread_expired_values(monkeypatch):
+    """
+    即使冷区域只有读取，主动维护仍释放过期对象并保留可命中数据。
+    """
+
+    class Payload:
+        """
+        支持弱引用的缓存载荷，用于观察是否仍被缓存引用。
+        """
+
+    monkeypatch.setattr(MemoryBackend, "_region_caches", {})
+    ttl = MemoryBackend()
+    lru = MemoryBackend(cache_type="lru")
+    old = Payload()
+    old_ref = weakref.ref(old)
+    unexpired = Payload()
+    ttl.set("expired", old, ttl=1, region="cold-test")
+    ttl.set("current", unexpired, ttl=60, region="cold-test")
+    lru.set("current", unexpired, region="lru-test")
+    del old
+
+    region = MemoryBackend._region_caches[ttl.get_region("cold-test")]
+    future = region.timer() + 10
+    monkeypatch.setattr(region.timer, "_Timer__timer", lambda: future)
+
+    assert ttl.get("expired", region="cold-test") is None
+    assert old_ref() is not None
+    assert MemoryBackend.expire_regions() == 1
+    assert old_ref() is None
+    assert ttl.get("current", region="cold-test") is unexpired
+    assert lru.get("current", region="lru-test") is unexpired
+    assert MemoryBackend.expire_regions() == 0
 
 
 def test_file_backend_items_keep_relative_keys_and_bytes(tmp_path):
