@@ -2,6 +2,7 @@
 媒体标题候选判断和搜索关键字解析规则。
 """
 
+import os
 import re
 from typing import Optional, Tuple
 from unicodedata import normalize
@@ -40,6 +41,8 @@ def media_title_initial(title: str) -> str:
         return leading.upper() if leading.isascii() and leading.isalpha() else "#"
 
     # 拼音词典按需初始化，先归一繁简以复用多音词读音。
+    # pypinyin 默认复制整套字典，宿主只读这些词典，避免复制一份常驻堆。
+    os.environ.setdefault("PYPINYIN_NO_DICT_COPY", "1")
     from pypinyin import Style, lazy_pinyin  # pylint: disable=import-outside-toplevel
 
     syllables = lazy_pinyin(convert(normalized[first:], "zh-hans"), style=Style.FIRST_LETTER)

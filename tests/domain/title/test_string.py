@@ -2,7 +2,17 @@
 媒体标题候选规则的有效和无效输入合同。
 """
 
-from app.domain.title import is_media_title_like
+from app.domain.title import is_media_title_like, media_title_initial
+
+
+def test_media_title_initial_uses_stable_latin_initials():
+    """
+    中文标题使用拼音首字母，拉丁标题和数字保留既有首字符合同。
+    """
+    assert media_title_initial("重庆森林") == "C"
+    assert media_title_initial("霸王别姬") == "B"
+    assert media_title_initial("The Last of Us") == "T"
+    assert media_title_initial("123") == "#"
 
 
 def test_is_media_title_like_true():
