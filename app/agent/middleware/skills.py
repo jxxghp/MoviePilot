@@ -2,6 +2,7 @@
 加载和筛选技能目录，并提供受控的技能文档读取工具。
 """
 
+import hashlib
 import json
 import re
 import shutil
@@ -224,14 +225,78 @@ def _extract_version(skill_md: Path) -> int:
         return 0
 
 
+# 内容指纹计算时忽略的运行期缓存文件，避免字节码/缓存差异造成伪漂移。
+_SKILL_FINGERPRINT_IGNORE_DIRS = {"__pycache__"}
+_SKILL_FINGERPRINT_IGNORE_SUFFIXES = {".pyc", ".pyo"}
+
+
+def _skill_tracked_relative_paths(skill_dir: Path) -> list[str]:
+    """
+    列出技能目录中纳入内容指纹的相对路径（POSIX 风格、排序后返回）。
+
+    忽略 ``__pycache__`` 与字节码等运行期产物，避免其造成伪漂移。
+
+    :param skill_dir: 单个技能目录
+    :return: 排序后的相对路径列表
+    """
+    relative_paths: list[str] = []
+    for path in skill_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(skill_dir)
+        if any(part in _SKILL_FINGERPRINT_IGNORE_DIRS for part in relative.parts):
+            continue
+        if path.suffix.lower() in _SKILL_FINGERPRINT_IGNORE_SUFFIXES:
+            continue
+        relative_paths.append(relative.as_posix())
+    return sorted(relative_paths)
+
+
+def _skill_content_fingerprint(
+        skill_dir: Path,
+        relative_paths: Optional[list[str]] = None,
+) -> str:
+    """
+    计算技能目录受管文件的确定性内容指纹。
+
+    按相对路径排序后，把“相对路径 + 文件字节”依次写入同一个 sha256，
+    使文件增删、改名或内容变化都能改变指纹；忽略 ``__pycache__`` 与字节码，
+    避免运行期产物导致内置副本与源目录误判为不一致。
+
+    :param skill_dir: 单个技能目录
+    :param relative_paths: 仅核对这些相对路径；为 None 时遍历目录全部受管文件。
+        比较内置与用户副本时传入内置文件集，使用户额外添加的文件不被计入漂移。
+    :return: 十六进制 sha256 指纹；目录为空或文件均不可读时仍返回稳定摘要
+    """
+    digest = hashlib.sha256()
+    if relative_paths is None:
+        relative_paths = _skill_tracked_relative_paths(skill_dir)
+
+    for relative_path in sorted(relative_paths):
+        path = skill_dir / relative_path
+        digest.update(relative_path.encode("utf-8"))
+        digest.update(b"\0")
+        try:
+            digest.update(path.read_bytes())
+        except OSError as err:
+            # 单个文件缺失/不可读不应让整次指纹计算崩溃；写入稳定占位，
+            # 使“读不到”与“读到其它内容”可区分。
+            logger.debug(f"计算技能内容指纹时读取文件失败 {path}: {summarize_error(err)}")
+            digest.update(b"<unreadable>")
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def _sync_bundled_skills(bundled_dir: Path, target_dir: Path) -> None:
     """
     将项目自带的技能同步到用户目录。
 
     - 目标目录中不存在对应技能子目录时，直接复制。
-    - 目标目录中已存在时，比较内置与用户目录中 SKILL.md 的 version 字段：
+    - 目标目录中已存在时，先比较 SKILL.md 的 version 字段：
       - 内置版本更高时，直接覆盖用户目录中的旧版本。
-      - 版本相同或用户版本更高时，跳过。
+      - 用户版本更高时，跳过以保留用户的显式升级/定制。
+      - 版本相同时再比较整目录内容指纹：内容一致则跳过；内容漂移
+        （发布时改了技能内容却未 bump version）时仍覆盖，避免副本永久过期。
     - 内置 SKILL.md 无 version 字段（视为 0）时，不覆盖。
 
     Parameters
@@ -277,20 +342,55 @@ def _sync_bundled_skills(bundled_dir: Path, target_dir: Path) -> None:
         user_skill_md = skill_dst / "SKILL.md"
         user_version = _extract_version(user_skill_md) if user_skill_md.is_file() else 0
 
-        if bundled_version <= user_version:
-            # 用户版本 >= 内置版本，跳过
+        update_reason: Optional[str] = None
+        if bundled_version > user_version:
+            # 内置版本更高，按版本升级覆盖
+            update_reason = "version"
+        elif bundled_version == user_version:
+            # 版本号相同不代表内容相同：发布可能改了 SKILL.md/脚本却忘记 bump version。
+            # 用内容指纹兜底，内容漂移时仍覆盖，避免 Agent 长期使用过期合同。
+            # 只以内置技能的文件集为准核对副本，用户额外添加的文件不计入漂移。
+            try:
+                bundled_paths = _skill_tracked_relative_paths(skill_src)
+                content_changed = _skill_content_fingerprint(
+                    skill_src, bundled_paths
+                ) != _skill_content_fingerprint(skill_dst, bundled_paths)
+            except Exception as err:
+                logger.debug(
+                    "计算内置技能 '%s' 内容指纹失败，按版本一致跳过: %s",
+                    skill_src.name,
+                    summarize_error(err),
+                )
+                continue
+            if content_changed:
+                update_reason = "content"
+            else:
+                logger.debug(
+                    "内置技能 '%s' 版本与内容均一致，跳过同步",
+                    skill_src.name,
+                )
+                continue
+        else:
+            # 用户版本高于内置版本，保留用户副本
             continue
 
-        # 内置版本更高，删除旧版本后覆盖
+        # 需要更新：删除旧版本后整体覆盖
         try:
             shutil.rmtree(str(skill_dst))
             shutil.copytree(str(skill_src), str(skill_dst))
-            logger.info(
-                "已更新内置技能 '%s' (v%d -> v%d)",
-                skill_src.name,
-                user_version,
-                bundled_version,
-            )
+            if update_reason == "content":
+                logger.info(
+                    "内置技能 '%s' 内容已更新但版本号仍为 v%d，已同步到用户副本",
+                    skill_src.name,
+                    bundled_version,
+                )
+            else:
+                logger.info(
+                    "已更新内置技能 '%s' (v%d -> v%d)",
+                    skill_src.name,
+                    user_version,
+                    bundled_version,
+                )
         except Exception as e:
             logger.warning(
                 "更新内置技能 '%s' 失败: %s",

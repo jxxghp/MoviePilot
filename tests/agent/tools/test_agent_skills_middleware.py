@@ -18,6 +18,8 @@ from app.agent.middleware.skills import (
     SKILL_TOOL_NAME,
     SkillsMiddleware,
     _alist_skills,
+    _skill_content_fingerprint,
+    _sync_bundled_skills,
 )
 from app.agent.tools.base import DEFAULT_TOOL_RESULT_MAX_CHARS
 from app.agent.tools.tags import ToolTag
@@ -493,3 +495,137 @@ async def test_skill_provider_error_does_not_echo_secret(tmp_path):
     assert secret_marker not in str(mock_logger.method_calls)
     assert "***" in result
     assert "***" in str(mock_logger.method_calls)
+
+
+def _write_versioned_skill(root: Path, skill_id: str, version: int, body: str) -> Path:
+    """
+    在指定根目录写入带 version frontmatter 的技能，返回技能目录。
+    """
+    skill_dir = root / skill_id
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    (skill_dir / "SKILL.md").write_text(
+        f"---\nname: {skill_id}\nversion: {version}\n---\n{body}\n",
+        encoding="utf-8",
+    )
+    return skill_dir
+
+
+def test_sync_copies_missing_bundled_skill(tmp_path: Path) -> None:
+    """
+    用户目录缺少技能时直接复制内置技能。
+    """
+    bundled = tmp_path / "bundled"
+    target = tmp_path / "target"
+    _write_versioned_skill(bundled, "demo", 1, "upstream")
+
+    _sync_bundled_skills(bundled, target)
+
+    copied = target / "demo" / "SKILL.md"
+    assert copied.is_file()
+    assert "upstream" in copied.read_text(encoding="utf-8")
+
+
+def test_sync_overwrites_same_version_content_drift(tmp_path: Path) -> None:
+    """
+    #7976：版本号相同但内置内容已更新（忘记 bump version）时必须覆盖过期副本。
+    """
+    bundled = tmp_path / "bundled"
+    target = tmp_path / "target"
+    upstream = _write_versioned_skill(bundled, "demo", 7, "new contract")
+    (upstream / "scripts").mkdir()
+    (upstream / "scripts" / "mp_demo.py").write_text("print('new')\n", encoding="utf-8")
+
+    user_copy = _write_versioned_skill(target, "demo", 7, "stale contract")
+    (user_copy / "scripts").mkdir()
+    (user_copy / "scripts" / "mp_demo.py").write_text("print('old')\n", encoding="utf-8")
+
+    _sync_bundled_skills(bundled, target)
+
+    synced_md = (target / "demo" / "SKILL.md").read_text(encoding="utf-8")
+    synced_script = (target / "demo" / "scripts" / "mp_demo.py").read_text(encoding="utf-8")
+    assert "new contract" in synced_md
+    assert "stale contract" not in synced_md
+    assert synced_script.strip() == "print('new')"
+
+
+def test_sync_skips_identical_same_version_and_keeps_extra_files(tmp_path: Path) -> None:
+    """
+    版本与内容指纹都一致时跳过，不得删除用户副本里的额外文件。
+    """
+    bundled = tmp_path / "bundled"
+    target = tmp_path / "target"
+    _write_versioned_skill(bundled, "demo", 3, "same body")
+    user_copy = _write_versioned_skill(target, "demo", 3, "same body")
+    extra = user_copy / "user-note.txt"
+    extra.write_text("keep me", encoding="utf-8")
+
+    _sync_bundled_skills(bundled, target)
+
+    assert extra.read_text(encoding="utf-8") == "keep me"
+    assert "same body" in (user_copy / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_sync_upgrades_lower_user_version(tmp_path: Path) -> None:
+    """
+    内置版本高于副本版本时按版本升级覆盖。
+    """
+    bundled = tmp_path / "bundled"
+    target = tmp_path / "target"
+    _write_versioned_skill(bundled, "demo", 9, "v9")
+    _write_versioned_skill(target, "demo", 2, "v2")
+
+    _sync_bundled_skills(bundled, target)
+
+    assert "v9" in (target / "demo" / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_sync_preserves_higher_user_version(tmp_path: Path) -> None:
+    """
+    用户副本版本高于内置版本时保留用户定制，不因内容差异覆盖。
+    """
+    bundled = tmp_path / "bundled"
+    target = tmp_path / "target"
+    _write_versioned_skill(bundled, "demo", 4, "upstream")
+    user_copy = _write_versioned_skill(target, "demo", 12, "user custom")
+
+    _sync_bundled_skills(bundled, target)
+
+    assert "user custom" in (user_copy / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_sync_never_overwrites_unversioned_bundled_skill(tmp_path: Path) -> None:
+    """
+    内置技能没有 version 字段时维持旧契约，不覆盖已有副本。
+    """
+    bundled = tmp_path / "bundled"
+    target = tmp_path / "target"
+    upstream = bundled / "demo"
+    upstream.mkdir(parents=True)
+    (upstream / "SKILL.md").write_text("# no version\nupstream\n", encoding="utf-8")
+    user_copy = target / "demo"
+    user_copy.mkdir(parents=True)
+    (user_copy / "SKILL.md").write_text("user content\n", encoding="utf-8")
+
+    _sync_bundled_skills(bundled, target)
+
+    assert (user_copy / "SKILL.md").read_text(encoding="utf-8") == "user content\n"
+
+
+def test_skill_content_fingerprint_ignores_pycache_and_is_stable(tmp_path: Path) -> None:
+    """
+    指纹忽略 __pycache__/字节码，且对相同内容稳定、对内容变化敏感。
+    """
+    skill_dir = tmp_path / "demo"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text("version: 1\n", encoding="utf-8")
+    cache_dir = skill_dir / "__pycache__"
+    cache_dir.mkdir()
+    (cache_dir / "demo.cpython-314.pyc").write_bytes(b"bytecode")
+
+    first = _skill_content_fingerprint(skill_dir)
+    second = _skill_content_fingerprint(skill_dir)
+    assert first == second
+    assert len(first) == 64
+
+    (skill_dir / "SKILL.md").write_text("version: 2\n", encoding="utf-8")
+    assert _skill_content_fingerprint(skill_dir) != first
