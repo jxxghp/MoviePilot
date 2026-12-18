@@ -16,6 +16,7 @@ from app.application import agent as agent_application
 from app.application.messaging.interaction.agent import agent_interaction_manager
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
+from app.runtime.thread import ThreadHelper
 from app.schemas.message import Message
 from app.schemas.types import NotificationChannel, ReplyMode
 
@@ -347,14 +348,16 @@ def _finish_web_agent_display_messages(
             apply_display_event({"type": "done"}, message)
 
 
-def _prepare_web_agent_run(command: Any, current_user: Any, session_id: str) -> tuple[Any, Any, bool]:
+async def _prepare_web_agent_run(command: Any, current_user: Any, session_id: str) -> tuple[Any, Any, bool]:
     """
     确认执行服务和 Agent 工厂就绪后，才领取本次选择。
     """
     manager = agent_application.get_running_agent_manager()
     if manager is None:
         raise RuntimeError("智能助手服务尚未就绪，请稍后重试。")
-    agent_factory = agent_application.get_web_agent_type()
+    agent_factory = await ThreadHelper().run(agent_application.get_web_agent_type)
+    if agent_application.get_running_agent_manager() is not manager:
+        raise RuntimeError("智能助手服务尚未就绪，请稍后重试。")
     choice_id = str((command.choice_selection or {}).get("choice_id") or "")
     if choice_id and agent_interaction_manager.claim_web_choice(choice_id, str(current_user.id), session_id) is None:
         raise RuntimeError("该选择已领取执行")
@@ -482,7 +485,7 @@ def _build_web_agent_event_generator(
         choice_id = str((command.choice_selection or {}).get("choice_id") or "")
         choice_claimed = False
         try:
-            runtime_manager, agent_factory, choice_claimed = _prepare_web_agent_run(command, current_user, session_id)
+            runtime_manager, agent_factory, choice_claimed = await _prepare_web_agent_run(command, current_user, session_id)
             await runtime_manager.process_message(
                 session_id=session_id,
                 user_id=str(current_user.id),

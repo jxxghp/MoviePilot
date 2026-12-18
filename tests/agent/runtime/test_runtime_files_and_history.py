@@ -702,7 +702,8 @@ async def test_webagent_background_turns_preserve_display_history(tmp_path, monk
         save_display_snapshot=application.save_web_agent_display_snapshot,
         split_output=application.split_web_agent_output, create_background_task=create_task,
         source="web-agent", heartbeat_seconds=1)
-    monkeypatch.setattr(application.agent_application, "get_running_agent_manager", lambda: SimpleNamespace(process_message=process))
+    manager = SimpleNamespace(process_message=process)
+    monkeypatch.setattr(application.agent_application, "get_running_agent_manager", lambda: manager)
     monkeypatch.setattr(application.agent_application, "get_web_agent_type", lambda: object)
     user = SimpleNamespace(id=1, name="review", is_superuser=True)
     try:

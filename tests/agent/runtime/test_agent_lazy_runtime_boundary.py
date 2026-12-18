@@ -143,6 +143,63 @@ print(json.dumps({
     assert result == {"loaded": [], "tools": [], "catalog": None}
 
 
+def test_running_manager_keeps_model_runtime_cold_until_needed(tmp_path) -> None:
+    """
+    启动、查询空会话和空心跳只使用轻量管理层；实际编排仍能首用加载。
+    """
+    jobs_path = str(tmp_path / "legacy_jobs")
+    result = _run_isolated(
+        f"""
+import asyncio
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from app.testing.bootstrap import ensure_sites_stub
+
+ensure_sites_stub()
+from app.agent import tasks
+from app.agent.loader import get_agent_manager, get_moviepilot_agent_type
+from app.runtime.thread import ThreadHelper
+
+tasks.agent_runtime_manager = SimpleNamespace(jobs_dir=Path({jobs_path!r}))
+
+async def scenario():
+    manager = get_agent_manager()
+    await manager.initialize()
+    try:
+        await manager.heartbeat_check_jobs()
+        snapshot = manager.get_session_status("cold-session")
+        cold_modules = ("app.agent.orchestrator", "langchain", "langchain_core", "langgraph")
+        cold = [name for name in cold_modules if name not in sys.modules]
+        agent_type = await ThreadHelper().run(get_moviepilot_agent_type)
+        from app.agent.memory import ConversationMemory
+        from app.agent.memory.model import ConversationMemory as CanonicalConversationMemory
+        return {{
+            "cold": cold,
+            "session": snapshot["session_id"],
+            "agent": agent_type.__name__,
+            "same_memory_model": ConversationMemory is CanonicalConversationMemory,
+            "serialized_memory": bool(ConversationMemory(session_id="cold-session").model_dump(mode="json")["updated_at"]),
+        }}
+    finally:
+        await manager.close()
+        ThreadHelper().shutdown()
+
+print(json.dumps(asyncio.run(scenario())))
+"""
+    )
+
+    assert result == {
+        "cold": ["app.agent.orchestrator", "langchain", "langchain_core", "langgraph"],
+        "session": "cold-session",
+        "agent": "MoviePilotAgent",
+        "same_memory_model": True,
+        "serialized_memory": True,
+    }
+
+
 def test_tool_catalog_materialization_does_not_load_streaming_callback() -> None:
     """
     工具目录和 schema 首用不应加载仅在真实编排中需要的回调实现。

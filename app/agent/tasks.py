@@ -6,15 +6,16 @@ import asyncio
 import uuid
 from typing import Callable, Optional
 
-from app.agent.contracts import ReplyMode
+from app.agent.contracts import (
+    AGENT_EXECUTION_ERROR_PREFIX,
+    GUARDRAIL_REPLY_PREFIX,
+    HEARTBEAT_SESSION_PREFIX,
+    ReplyMode,
+)
 from app.agent.identity import AgentIdentityError, require_execution_user
+from app.agent.jobs import filter_active_jobs, load_jobs_metadata
 from app.agent.lifecycle import AgentLifecycleOwner
-from app.agent.middleware.guardrails import GUARDRAIL_REPLY_PREFIX
-from app.agent.middleware.jobs import filter_active_jobs, load_jobs_metadata
-from app.agent.orchestrator import AGENT_EXECUTION_ERROR_PREFIX, HEARTBEAT_SESSION_PREFIX
-from app.agent.prompt import prompt_manager
 from app.agent.runtime import agent_runtime_manager
-from app.agent.tools.base import run_agent_blocking
 from app.application.agenttask import AgentTaskRunSnapshot, get_agent_task_execution_service
 from app.application.messaging.channel.catalog import is_managed_interaction_channel
 from app.chain.agent import AgentChain
@@ -118,6 +119,8 @@ class AgentTaskOwner(AgentLifecycleOwner):
         try:
             if run.execution_authorization_id:
                 if authorization:
+                    from app.agent.tools.base import run_agent_blocking
+
                     delivery = await run_agent_blocking("db", authorization.delivery, run.execution_authorization_id)
                     if delivery:
                         sender_id = delivery[2]
@@ -205,6 +208,8 @@ class AgentTaskOwner(AgentLifecycleOwner):
         service = get_channel_authorization()
         if service is None or not run.execution_authorization_id:
             return
+        from app.agent.tools.base import run_agent_blocking
+
         try:
             message = await run_agent_blocking(
                 "db", service.prepare_task_result,
@@ -224,6 +229,8 @@ class AgentTaskOwner(AgentLifecycleOwner):
         """
         使用程序内置 System Tasks 定义构建心跳任务提示词。
         """
+        from app.agent.prompt import prompt_manager
+
         return prompt_manager.render_system_task_message("heartbeat")
 
     async def heartbeat_check_jobs(self) -> None:

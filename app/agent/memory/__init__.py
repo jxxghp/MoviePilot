@@ -2,21 +2,14 @@
 对话记忆管理器
 """
 
+from __future__ import annotations
+
 import asyncio
 import threading
 from collections import OrderedDict
 from datetime import datetime
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
-from langchain_core.messages import BaseMessage, ToolMessage, messages_from_dict, messages_to_dict
-from pydantic import BaseModel, ConfigDict, Field, field_serializer
-
-from app.agent.history.message import legacy_identity
-from app.agent.tools.result import (
-    is_image_content_block,
-    messages_for_persistence,
-    sanitize_tool_image_message,
-)
 from app.application.messaging.chat import (
     AgentChatPersistenceService,
     AgentChatRecord,
@@ -26,6 +19,11 @@ from app.application.messaging.chat import (
 )
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
+
+if TYPE_CHECKING:
+    from langchain_core.messages import BaseMessage
+
+    from app.agent.memory.model import ConversationMemory
 
 # 内存缓存最多保留的会话数，超出时按最近更新时间淘汰，被淘汰会话下次从数据库恢复
 MEMORY_CACHE_MAX_SESSIONS = 128
@@ -65,6 +63,8 @@ def estimate_message_bytes(message: BaseMessage) -> int:
     :param message: LangChain 消息
     :return: 近似字节数
     """
+    from langchain_core.messages import ToolMessage
+
     size = _MESSAGE_OVERHEAD_BYTES + _estimate_payload_bytes(message.content)
     size += _estimate_payload_bytes(message.additional_kwargs)
     if isinstance(message, ToolMessage):
@@ -79,6 +79,10 @@ def _tool_image_bytes(message: BaseMessage) -> int:
     :param message: LangChain 消息
     :return: 工具图像近似字节数；不含工具图像时为 0
     """
+    from langchain_core.messages import ToolMessage
+
+    from app.agent.tools.result import is_image_content_block
+
     if not isinstance(message, ToolMessage) or not isinstance(message.content, list):
         return 0
     images = [block for block in message.content if is_image_content_block(block)]
@@ -97,6 +101,8 @@ def bound_tool_images(messages: List[BaseMessage], max_bytes: int) -> List[BaseM
     :param max_bytes: 单会话工具图像近似字节上限
     :return: 未超限时返回原列表，否则返回新列表
     """
+    from app.agent.tools.result import sanitize_tool_image_message
+
     kept = 0
     bounded: Optional[List[BaseMessage]] = None
     for index in range(len(messages) - 1, -1, -1):
@@ -110,30 +116,6 @@ def bound_tool_images(messages: List[BaseMessage], max_bytes: int) -> List[BaseM
             bounded = list(messages)
         bounded[index] = sanitize_tool_image_message(messages[index])
     return messages if bounded is None else bounded
-
-
-class ConversationMemory(BaseModel):
-    """
-    对话记忆模型
-
-    消息字段依赖 langchain_core，因此模型归属智能体记忆模块；普通 schema 导入不加载 LangChain。
-    """
-
-    session_id: str = Field(description="会话ID")
-    user_id: Optional[str] = Field(default=None, description="用户ID")
-    owner_user_id: Optional[str] = Field(default=None, description="持久化会话原始归属，缓存复用时再次校验")
-    owner_username: Optional[str] = Field(default=None, description="无 ID 旧记录的用户名归属")
-    messages: List[BaseMessage] = Field(default_factory=list, description="消息列表")
-    updated_at: datetime = Field(default_factory=datetime.now, description="更新时间")
-
-    model_config = ConfigDict()
-
-    @field_serializer("updated_at", when_used="json")
-    def serialize_datetime(self, value: datetime) -> str:
-        """
-        把记忆更新时间序列化为标准日期字符串。
-        """
-        return value.isoformat()
 
 
 class MemoryManager:
@@ -276,6 +258,12 @@ class MemoryManager:
         )
         if foreign_owner and not allow_cross_owner:
             return []
+        from langchain_core.messages import messages_from_dict
+
+        from app.agent.history.message import legacy_identity
+        from app.agent.memory.model import ConversationMemory
+        from app.agent.tools.result import messages_for_persistence
+
         try:
             messages = messages_for_persistence(messages_from_dict(chat.agent_messages))
             for position, message in enumerate(messages):
@@ -382,6 +370,8 @@ class MemoryManager:
         """
         memory = self.get_memory(session_id, user_id)
         if not memory:
+            from app.agent.memory.model import ConversationMemory
+
             memory = ConversationMemory(session_id=session_id, user_id=user_id)
         memory.messages = bound_tool_images(messages, self._max_session_tool_image_bytes)
         memory.updated_at = datetime.now()
@@ -393,6 +383,10 @@ class MemoryManager:
         """
         缓存保留最近的工具原图，持久化副本只保存工具图片的失效说明。
         """
+        from langchain_core.messages import messages_to_dict
+
+        from app.agent.tools.result import messages_for_persistence
+
         self._update_agent_messages(
             session_id=session_id,
             user_id=user_id,
@@ -413,6 +407,10 @@ class MemoryManager:
         """
         缓存保留最近的工具原图，去除工具图片的副本经有界数据库 worker 持久化。
         """
+        from langchain_core.messages import messages_to_dict
+
+        from app.agent.tools.result import messages_for_persistence
+
         self._update_agent_messages(
             session_id=session_id,
             user_id=user_id,
@@ -515,6 +513,18 @@ class MemoryManager:
                 break
             except Exception as e:
                 logger.error(f"清理记忆时发生错误: {e}")
+
+
+
+def __getattr__(name: str) -> Any:
+    """
+    首次访问旧包级模型入口时，按需加载带消息类型的模型。
+    """
+    if name == "ConversationMemory":
+        from app.agent.memory.model import ConversationMemory
+
+        return ConversationMemory
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 memory_manager = MemoryManager()
