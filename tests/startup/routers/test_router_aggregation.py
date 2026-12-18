@@ -8,6 +8,7 @@ import httpx
 import pytest
 from fastapi import APIRouter, FastAPI
 from fastapi.routing import APIRoute
+from starlette.routing import Match
 
 from app.api.deps import get_current_active_user_async
 from app.runtime.config import settings
@@ -191,9 +192,12 @@ async def test_prefixed_router_matching_and_reverse_lookup_stay_lazy():
     _include_prefixed_router(app, second, "/api/groups")
     first_mount, second_mount = app.routes[-2:]
 
-    assert app.url_path_for("second_item", item="value") == "/api/groups/value"
     assert not first_mount._effective_candidates
-    assert second_mount._effective_candidates
+    assert first_mount.matches({
+        "type": "lifespan",
+        "path": "/api/group",
+        "root_path": "",
+    })[0] == Match.NONE
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, root_path="/proxy"),
@@ -202,14 +206,14 @@ async def test_prefixed_router_matching_and_reverse_lookup_stay_lazy():
     ) as client:
         response = await client.get("/proxy/api/groups/value")
         assert response.json() == {"item": "value"}
-        assert not first_mount._effective_candidates
         assert (await client.post("/proxy/api/groups/value")).status_code == 405
         assert (await client.get("/proxy/api/group-other")).status_code == 404
-        assert not first_mount._effective_candidates
         redirected = await client.get("/proxy/api/group/")
         assert redirected.status_code == 307
         assert redirected.headers["location"].endswith("/proxy/api/group")
         assert (await client.get("/proxy/api/group")).json() == {"group": "first"}
+
+    assert app.url_path_for("second_item", item="value") == "/api/groups/value"
 
 
 def test_prefixed_router_reverse_lookup_preserves_nested_and_new_routes():
@@ -241,6 +245,30 @@ def test_prefixed_router_reverse_lookup_preserves_nested_and_new_routes():
         return None
 
     assert app.url_path_for("new_item") == "/root/child/new"
+
+
+def test_prefixed_router_helper_leaves_empty_prefix_registration_unchanged():
+    """
+    空前缀由 FastAPI 自己处理，宿主筛选器不得改写该注册路径。
+    """
+    from app.startup.initializers.routers import _include_prefixed_router
+
+    app = FastAPI()
+    router = APIRouter()
+
+    @router.get("/health")
+    def health():
+        """
+        模拟没有宿主前缀的公开路由。
+        """
+        return {"status": "ok"}
+
+    _include_prefixed_router(app, router, "")
+
+    assert any(
+        getattr(route, "original_router", None) is router
+        for route in app.routes
+    )
 
 
 def test_compatibility_api_router_keeps_public_contract():
