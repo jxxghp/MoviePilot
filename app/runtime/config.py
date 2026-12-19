@@ -76,9 +76,13 @@ _CGROUP_MEMORY_LIMIT_PATHS = (
 @functools.cache
 def _cgroup_memory_limit_bytes() -> Optional[int]:
     """
-    读取当前进程可用的 cgroup 内存上限。
+    读取当前进程可用的 cgroup 或虚拟机物理内存上限。
 
-    :return: 内存上限，无法读取或未限制时返回 None
+    Docker Desktop、Colima 等运行时可能只限制虚拟机内存，不为容器写入
+    ``memory.max``。此时回退到当前环境可见的物理内存，避免大内存配置在小型
+    虚拟机中失去保护。
+
+    :return: 内存上限，无法读取时返回 None
     """
     for path in _CGROUP_MEMORY_LIMIT_PATHS:
         try:
@@ -93,7 +97,13 @@ def _cgroup_memory_limit_bytes() -> Optional[int]:
             continue
         if 0 < limit < 1 << 60:
             return limit
-    return None
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        page_count = int(os.sysconf("SC_PHYS_PAGES"))
+    except (OSError, ValueError, TypeError):
+        return None
+    physical_memory = page_size * page_count
+    return physical_memory if 0 < physical_memory < 1 << 60 else None
 
 
 @functools.cache
