@@ -2,6 +2,7 @@
 提供豆瓣媒体搜索、详情和关联内容查询接口。
 """
 
+import asyncio
 from typing import Any, List, Optional, Sequence
 
 from fastapi import Depends, HTTPException
@@ -13,13 +14,16 @@ from app.api.response import (
     ResponseAPIRouter,
 )
 from app.chain.douban import DoubanChain
+from app.chain.media import MediaChain
 from app.domain.context import MediaInfo
+from app.runtime.log import logger
 from app.schemas.comment import MediaCommentPage as _SchemaMediaCommentPage
+from app.schemas.comment import MediaCommentTarget as _SchemaMediaCommentTarget
 from app.schemas.comment import MediaReviewPage as _SchemaMediaReviewPage
 from app.schemas.context import MediaInfo as _SchemaMediaInfo
 from app.schemas.context import MediaPerson as _SchemaMediaPerson
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
-from app.schemas.types import MediaType
+from app.schemas.types import MediaSource, MediaType
 
 router = ResponseAPIRouter()
 
@@ -45,6 +49,10 @@ def _resolve_media_type(type_name: str) -> Optional[MediaType]:
         return MediaType(type_name)
     except ValueError as error:
         raise HTTPException(status_code=400, detail="不支持的媒体类型") from error
+
+
+# TMDB 反查豆瓣的最长等待时间；超时即静默降级，避免阻塞详情页
+_TMDB_TO_DOUBAN_TIMEOUT_SECONDS = 5.0
 
 
 @router.get(
@@ -170,6 +178,47 @@ async def douban_reviews(
     elif mediatype == MediaType.TV:
         return await DoubanChain().async_tv_reviews(doubanid=doubanid, start=start, count=count)
     return _SchemaMediaReviewPage()
+
+
+@router.get(
+    "/match/{tmdbid}/{type_name}",
+    summary="按 TMDB ID 匹配豆瓣 ID",
+    response_model=_SchemaMediaCommentTarget,
+)
+async def douban_match_by_tmdb(
+    tmdbid: str,
+    type_name: str,
+    _: _SchemaTokenPayload = Depends(verify_token),
+) -> Any:
+    """
+    根据 TMDB 影视 ID 反查对应的豆瓣条目 ID。
+
+    详情页的 TMDB 来源只带 tmdb_id，缺 douban_id 时无法展示豆瓣评论。
+    这里复用订阅链的 TMDB→豆瓣身份转换：优先用 IMDb 标识精确匹配，未命中再退回名称筛选。
+    超时或未命中都返回空结果，由页面静默降级为不展示评论区。
+
+    :param tmdbid: TMDB 原生影视 ID
+    :param type_name: 媒体类型，支持中文类型名与 Agent 类型名
+    :return: 对应的豆瓣条目；无对应条目时 douban_id 为空
+    """
+    mediatype = _resolve_media_type(type_name)
+    if mediatype not in (MediaType.MOVIE, MediaType.TV):
+        return _SchemaMediaCommentTarget()
+    try:
+        info = await asyncio.wait_for(
+            MediaChain().async_convert_media_identity(
+                target_source=MediaSource.Douban,
+                media_source=MediaSource.TMDB,
+                media_id=str(tmdbid),
+                mtype=mediatype,
+            ),
+            timeout=_TMDB_TO_DOUBAN_TIMEOUT_SECONDS,
+        )
+    except Exception as error:  # noqa: BLE001
+        logger.warning(f"TMDB {tmdbid} 反查豆瓣失败：{error}")
+        return _SchemaMediaCommentTarget()
+    douban_id = (info or {}).get("id")
+    return _SchemaMediaCommentTarget(douban_id=str(douban_id) if douban_id else None)
 
 
 @router.get("/{doubanid}", summary="查询豆瓣详情", response_model=_SchemaMediaInfo)

@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.api.endpoints import douban as endpoint
-from app.schemas.comment import MediaCommentPage, MediaReviewPage
+from app.schemas.comment import MediaCommentPage, MediaCommentTarget, MediaReviewPage
+from app.schemas.types import MediaSource, MediaType
 
 
 @pytest.mark.asyncio
@@ -44,3 +45,63 @@ async def test_comment_endpoints_return_empty_page_for_unknown_type() -> None:
     """
     assert await endpoint.douban_interests("1", "music", _=None) == MediaCommentPage()
     assert await endpoint.douban_reviews("1", "music", _=None) == MediaReviewPage()
+
+
+@pytest.mark.asyncio
+async def test_match_by_tmdb_delegates_to_identity_conversion(monkeypatch) -> None:
+    """
+    TMDB 反查端点应把身份转换结果投影为豆瓣 ID 标的。
+    """
+    chain = SimpleNamespace(
+        async_convert_media_identity=AsyncMock(return_value={"id": "3001114"})
+    )
+    monkeypatch.setattr(endpoint, "MediaChain", lambda: chain)
+
+    result = await endpoint.douban_match_by_tmdb("438631", "movie", _=None)
+
+    assert result == MediaCommentTarget(douban_id="3001114")
+    chain.async_convert_media_identity.assert_awaited_once_with(
+        target_source=MediaSource.Douban,
+        media_source=MediaSource.TMDB,
+        media_id="438631",
+        mtype=MediaType.MOVIE,
+    )
+
+
+@pytest.mark.asyncio
+async def test_match_by_tmdb_returns_empty_target_when_not_found(monkeypatch) -> None:
+    """
+    未匹配到豆瓣条目时应返回空标的，让页面静默降级为不展示评论区。
+    """
+    chain = SimpleNamespace(async_convert_media_identity=AsyncMock(return_value=None))
+    monkeypatch.setattr(endpoint, "MediaChain", lambda: chain)
+
+    assert await endpoint.douban_match_by_tmdb("438631", "movie", _=None) == MediaCommentTarget()
+    assert await endpoint.douban_match_by_tmdb("438631", "tv", _=None) == MediaCommentTarget()
+
+
+@pytest.mark.asyncio
+async def test_match_by_tmdb_returns_empty_target_on_conversion_error(monkeypatch) -> None:
+    """
+    身份转换异常时应吞掉错误并返回空标的，避免中断详情页。
+    """
+    chain = SimpleNamespace(
+        async_convert_media_identity=AsyncMock(side_effect=RuntimeError("boom"))
+    )
+    monkeypatch.setattr(endpoint, "MediaChain", lambda: chain)
+
+    assert await endpoint.douban_match_by_tmdb("438631", "movie", _=None) == MediaCommentTarget()
+
+
+@pytest.mark.asyncio
+async def test_match_by_tmdb_skips_non_video_type(monkeypatch) -> None:
+    """
+    音乐等非影视类型不参与 TMDB 到豆瓣的反查。
+    """
+    chain = SimpleNamespace(
+        async_convert_media_identity=AsyncMock(return_value={"id": "1"})
+    )
+    monkeypatch.setattr(endpoint, "MediaChain", lambda: chain)
+
+    assert await endpoint.douban_match_by_tmdb("1", "music", _=None) == MediaCommentTarget()
+    chain.async_convert_media_identity.assert_not_awaited()

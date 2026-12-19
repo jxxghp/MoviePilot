@@ -48,6 +48,17 @@ class MediaReview(BaseModel):
     url: Optional[str] = Field(default=None, description="影评地址")
 
 
+class MediaCommentTarget(BaseModel):
+    """
+    TMDB 来源反查得到的豆瓣评论标的。
+
+    详情页的 TMDB 媒体只带 tmdb_id，缺 douban_id 时无法直接取豆瓣评论；
+    这里返回反查结果，未命中或超时时 douban_id 为空，由调用方静默降级。
+    """
+
+    douban_id: Optional[str] = Field(default=None, description="豆瓣条目 ID")
+
+
 class MediaCommentPage(BaseModel):
     """
     短评分页结果，total 为豆瓣侧的总条目数。

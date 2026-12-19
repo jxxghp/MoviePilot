@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11606,
-  "edge_sha256": "eb79bba6d793db183608ecf51213242a3b220382e965fd472cc6c143eaf43226",
+  "edge_count": 11609,
+  "edge_sha256": "e9f4ddd2d43b42d6adf6d54e961ad284462ec2f8cbb5336cb1978b09ccfab2e6",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -2754,8 +2754,11 @@
     "app.api.endpoints.douban -> app.api.response",
     "app.api.endpoints.douban -> app.chain",
     "app.api.endpoints.douban -> app.chain.douban",
+    "app.api.endpoints.douban -> app.chain.media",
     "app.api.endpoints.douban -> app.domain",
     "app.api.endpoints.douban -> app.domain.context",
+    "app.api.endpoints.douban -> app.runtime",
+    "app.api.endpoints.douban -> app.runtime.log",
     "app.api.endpoints.douban -> app.schemas",
     "app.api.endpoints.douban -> app.schemas.comment",
     "app.api.endpoints.douban -> app.schemas.context",
