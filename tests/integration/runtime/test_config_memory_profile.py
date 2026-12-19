@@ -46,3 +46,13 @@ def test_standard_memory_mode_remains_standard_without_cgroup_probe(monkeypatch)
 
     assert config.CONF.torrents == 100
     assert config.CONF.threadpool == 50
+
+
+def test_memory_probe_falls_back_to_visible_physical_memory(monkeypatch):
+    """运行时未提供 cgroup 上限时使用虚拟机可见物理内存。"""
+    monkeypatch.setattr(runtime_config, "_CGROUP_MEMORY_LIMIT_PATHS", ())
+    values = {"SC_PAGE_SIZE": 4096, "SC_PHYS_PAGES": 512 * 1024}
+    monkeypatch.setattr(runtime_config.os, "sysconf", lambda key: values[key])
+    _reset_memory_mode_cache()
+
+    assert runtime_config._cgroup_memory_limit_bytes() == 2 * 1024**3
