@@ -123,8 +123,36 @@ def test_feishu_uses_card_markdown_and_keeps_original(rich):
         client.send_notification(message)
     assert send.call_args.args[0] == "interactive"
     elements = send.call_args.args[1]["body"]["elements"]
-    assert elements[1]["content"] == ("**完成**" if rich else "原有完整正文")
+    assert elements[1]["content"] == ("### 完成" if rich else "原有完整正文")
     assert message.text == "原有完整正文"
+
+
+def test_feishu_sends_structured_fields_as_card_table_without_date_entities():
+    """
+    飞书交互卡片最终正文保留字段表格和日期原文，二次卡片转义不引入数字实体。
+    """
+    from app.schemas.message import NotificationField
+
+    client = object.__new__(Feishu)
+    client._user_chat_mapping = {}
+    client._default_chat_id = "chat"
+    message = Message(
+        title="站点自动签到",
+        text="旧版完整正文",
+        rich_content=NotificationContent(
+            fields=[NotificationField("日期", "2026-12-19"), NotificationField("方式", "自动签到")],
+            blocks=[NotificationBlock(title="确认签到成功 · 6", text="签到成功：示例站A", collapsed=True)],
+            footer="仅登录不计入签到成功。",
+        ),
+    )
+    with (patch.object(client, "_upload_remote_image", return_value=None),
+          patch.object(client, "_send_with_fallback_broadcast", return_value={"success": True}) as send):
+        client.send_notification(message)
+    content = send.call_args.args[1]["body"]["elements"][1]["content"]
+    assert "| 日期 | 2026-12-19 | 方式 | 自动签到 |" in content
+    assert "### 确认签到成功 · 6\n签到成功：示例站A" in content
+    assert "&#" not in content
+    assert message.text == "旧版完整正文"
 
 
 def test_slack_block_kit_preserves_accessibility_fallback_and_detail_link():
@@ -464,7 +492,10 @@ def test_host_renders_raw_data_safely_for_every_declared_format():
         assert "<!channel>" not in text
         assert "\n# " not in text
     assert "*站＊点＿*" in content.render(NotificationTextFormat.MRKDWN)
-    assert "&#42;" in content.render(NotificationTextFormat.CARD_MARKDOWN)
+    card_markdown = content.render(NotificationTextFormat.CARD_MARKDOWN)
+    assert "### 站＊点＿" in card_markdown
+    assert "＜!channel＞ ［链接］(https://bad.example) ＊＊成功＊＊" in card_markdown
+    assert "&#" not in card_markdown
 
 
 def test_host_telegram_html_preserves_literal_content():
@@ -527,6 +558,133 @@ def test_structured_fields_without_pairs_use_two_columns():
         NotificationTextFormat.RICH_HTML)
     assert "<tr><td>原因</td><td>缺资源</td></tr>" in html
     assert "colspan" not in html
+
+
+def test_feishu_card_markdown_renders_fields_as_table_groups_and_date_without_entities():
+    """
+    飞书卡片将签到统计字段排成表格，分组标题与正文保留层次，日期连字符不变成数字实体。
+    """
+    from app.schemas.message import NotificationField
+    from app.schemas.notification import NotificationTextFormat
+
+    content = NotificationContent(
+        title="站点自动签到",
+        fields=[
+            NotificationField("日期", "2026-12-19"),
+            NotificationField("方式", "自动签到"),
+            NotificationField("已选", "8 个"),
+            NotificationField("本次", "8 个"),
+            NotificationField("确认签到", "6 个"),
+            NotificationField("仅登录", "1 个"),
+            NotificationField("失败", "1 个"),
+            NotificationField("下次执行", "1 个"),
+        ],
+        blocks=[
+            NotificationBlock(title="登录或访问失败 · 1", text="Cookie / Token / 登录状态异常：示例站B"),
+            NotificationBlock(title="仅确认登录 · 1", text="登录成功，签到未确认：示例站A", collapsed=True),
+            NotificationBlock(title="确认签到成功 · 6", text="签到成功：示例站A、示例站B", collapsed=True),
+        ],
+        footer="仅登录不计入签到成功。",
+    )
+    text = content.render(NotificationTextFormat.CARD_MARKDOWN)
+    assert "2026-12-19" in text
+    assert "&#45;" not in text and "&#" not in text
+    assert "**日期**：" not in text
+    assert "| 字段 | 值 | 字段 | 值 |" in text
+    assert "| 日期 | 2026-12-19 | 方式 | 自动签到 |" in text
+    assert "| 确认签到 | 6 个 | 仅登录 | 1 个 |" in text
+    assert "### 登录或访问失败 · 1\nCookie / Token / 登录状态异常：示例站B" in text
+    assert "### 仅确认登录 · 1\n登录成功，签到未确认：示例站A" in text
+    assert "### 确认签到成功 · 6\n签到成功：示例站A、示例站B" in text
+    assert text.endswith("仅登录不计入签到成功。")
+    assert "站点自动签到" not in text
+
+
+def test_feishu_card_markdown_renders_full_width_fields_links_and_collapsed_text():
+    """
+    飞书卡片处理整行字段、链接和折叠段落原文，字段表格不输出数字实体。
+    """
+    from app.schemas.notification import NotificationTextFormat
+
+    text = _card_content().render(NotificationTextFormat.CARD_MARKDOWN)
+    assert text.startswith("| 字段 | 值 | 字段 | 值 |\n| --- | --- | --- | --- |")
+    assert "| 类型 | 电视剧 | 季号 | S01 |" in text
+    assert "| 用户 | admin |  |  |" in text
+    assert "| 原因 | ＜b＞注入＜/b＞ ［x］(https://bad.example) |  |  |" in text
+    assert "[TMDB](https://www.themoviedb.org/tv/1?q=%28a%29|b%3Ec)" in text
+    assert "### 剧情简介\n第一行\n第二行" in text
+    assert text.endswith("来源：测试插件")
+    assert "&#" not in text
+
+
+def test_feishu_card_markdown_full_width_only_fields_use_two_column_table():
+    """
+    只有整行字段时使用两列表格，不生成空的并排字段列。
+    """
+    from app.schemas.message import NotificationField
+    from app.schemas.notification import NotificationTextFormat
+
+    text = NotificationContent(fields=[NotificationField("原因", "缺资源", full_width=True)]).render(
+        NotificationTextFormat.CARD_MARKDOWN)
+    assert text == "| 字段 | 值 |\n| --- | --- |\n| 原因 | 缺资源 |"
+
+
+def test_feishu_card_markdown_groups_section_entries_as_list_items():
+    """
+    单独标题开启分节，节内标题正文对以列表项归入对应分节。
+    """
+    from app.schemas.notification import NotificationTextFormat
+
+    content = NotificationContent(blocks=[
+        NotificationBlock(title="统计", text="本次 47"),
+        NotificationBlock(title="失败 · 9"),
+        NotificationBlock(title="Cookie已失效", text="站点一\n站点二"),
+        NotificationBlock(title="网络失败", text="站点三"),
+    ])
+    text = content.render(NotificationTextFormat.CARD_MARKDOWN)
+    assert "### 统计\n本次 47" in text
+    assert "### 失败 · 9" in text
+    assert "- **Cookie已失效**\n  站点一\n  站点二" in text
+    assert "- **网络失败**\n  站点三" in text
+
+
+def test_feishu_card_markdown_blocks_injection_without_numeric_entities():
+    """
+    卡片格式阻断 Markdown、HTML、表格、列表和提醒注入，同时保留普通日期与标点。
+    """
+    from app.schemas.message import NotificationField
+    from app.schemas.notification import NotificationTextFormat
+
+    content = NotificationContent(fields=[NotificationField("日期", "2026-12-19")], blocks=[
+        NotificationBlock(title="站*点_", text=(
+            "@all <at id=all></at> [x](https://bad.example) **粗体** | a | b |\n"
+            "# 标题\n- 列表\n1. 编号\n---"
+        )),
+    ])
+    text = content.render(NotificationTextFormat.CARD_MARKDOWN)
+    assert "2026-12-19" in text
+    assert "&#" not in text
+    assert "<at" not in text and "**粗体**" not in text and "[x]" not in text
+    assert "| a | b |" not in text
+    assert "\n# " not in text and "\n- 列表" not in text and "\n1. 编号" not in text and "\n---" not in text
+    assert "@\u200ball" in text
+    assert "＃ 标题" in text and "－ 列表" in text and "1． 编号" in text
+
+
+def test_feishu_card_field_tables_obey_platform_row_and_table_limits():
+    """
+    超过飞书单个组件表格与行数限制的字段继续以文本行保留，内容不丢失。
+    """
+    from app.schemas.message import NotificationField
+    from app.schemas.notification import NotificationTextFormat
+
+    fields = [NotificationField(f"字段{index}", f"值{index}") for index in range(42)]
+    text = NotificationContent(fields=fields).render(NotificationTextFormat.CARD_MARKDOWN)
+    tables = [paragraph for paragraph in text.split("\n\n") if paragraph.startswith("| 字段 |")]
+    assert len(tables) == 4
+    assert all(len(table.splitlines()) <= 7 for table in tables)
+    assert "- **字段40**：值40" in text
+    assert "- **字段41**：值41" in text
 
 
 def test_structured_links_escape_link_syntax_for_markdown_channels():
