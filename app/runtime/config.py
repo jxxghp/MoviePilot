@@ -3,6 +3,7 @@
 """
 
 import copy
+import functools
 import json
 import os
 import platform
@@ -64,6 +65,58 @@ SettingConverter = Callable[[Any, Any], Tuple[Any, bool]]
 SettingMigration = Callable[[Dict[str, Any]], Dict[str, Tuple[Any, Any]]]
 SettingValidator = Callable[[Any], Optional[str]]
 SettingSerializer = Callable[[Any], str]
+
+_BIG_MEMORY_MODE_MIN_BYTES = 4 * 1024**3
+_CGROUP_MEMORY_LIMIT_PATHS = (
+    Path("/sys/fs/cgroup/memory.max"),
+    Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+)
+
+
+@functools.cache
+def _cgroup_memory_limit_bytes() -> Optional[int]:
+    """
+    读取当前进程可用的 cgroup 内存上限。
+
+    :return: 内存上限，无法读取或未限制时返回 None
+    """
+    for path in _CGROUP_MEMORY_LIMIT_PATHS:
+        try:
+            raw_value = path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            continue
+        if not raw_value or raw_value == "max":
+            continue
+        try:
+            limit = int(raw_value)
+        except ValueError:
+            continue
+        if 0 < limit < 1 << 60:
+            return limit
+    return None
+
+
+@functools.cache
+def _allow_big_memory_mode(configured: bool) -> bool:
+    """
+    判断大内存模式是否适合当前进程的资源上限。
+
+    受限容器仍保留大内存模式配置项和业务开关，但使用标准缓存与线程池额度，
+    避免显式配置沿用到小于 4 GiB 的容器后把内存预算耗尽。
+
+    :param configured: 部署是否显式开启大内存模式
+    :return: 是否采用大内存资源配置
+    """
+    if not configured:
+        return False
+    limit = _cgroup_memory_limit_bytes()
+    if limit is not None and limit < _BIG_MEMORY_MODE_MIN_BYTES:
+        logger.warning(
+            "检测到 cgroup 内存上限为 %.2f GiB，自动使用标准内存配置以避免大内存模式耗尽容器预算",
+            limit / 1024**3,
+        )
+        return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -794,7 +847,7 @@ class ConfigModel(BaseModel):
     FEISHU_ENCRYPT_KEY: Optional[str] = Field(default=None, description='飞书事件加密 Key')
 
     # 性能配置
-    BIG_MEMORY_MODE: bool = Field(default=False, description='大内存模式')
+    BIG_MEMORY_MODE: bool = Field(default=False, description='大内存模式（受限容器内自动使用标准内存配置）')
     RUST_ACCEL: Annotated[bool, SettingPolicy(validate=_validate_rust_accel)] = Field(
         default=True,
         description='Rust 加速总开关，free-threaded 运行时固定启用',
@@ -1470,7 +1523,7 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
         """
         根据内存模式返回系统配置。
         """
-        if self.BIG_MEMORY_MODE:
+        if _allow_big_memory_mode(self.BIG_MEMORY_MODE):
             return SystemConfModel(
                 torrents=200,
                 refresh=100,

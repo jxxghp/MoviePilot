@@ -247,7 +247,7 @@
       "source_file": "app/runtime/log.py"
     },
     "BIG_MEMORY_MODE": {
-      "description": "大内存模式",
+      "description": "大内存模式（受限容器内自动使用标准内存配置）",
       "group": "performance",
       "source_file": "app/runtime/config.py"
     },
