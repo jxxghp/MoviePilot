@@ -284,6 +284,7 @@ SCHEMA_EXPORTS = {
     'MediaComment': ('app.schemas.comment', 'MediaComment'),
     'MediaCommentAuthor': ('app.schemas.comment', 'MediaCommentAuthor'),
     'MediaCommentPage': ('app.schemas.comment', 'MediaCommentPage'),
+    'MediaCommentTarget': ('app.schemas.comment', 'MediaCommentTarget'),
     'MediaCompany': ('app.schemas.context', 'MediaCompany'),
     'MediaCountry': ('app.schemas.context', 'MediaCountry'),
     'MediaCredit': ('app.schemas.context', 'MediaCredit'),
