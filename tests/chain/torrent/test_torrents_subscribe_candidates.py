@@ -335,7 +335,8 @@ def test_cache_candidates_reuse_unchanged_site_and_decode_only_possible_matches(
     sites["site-b"].append(_stored_ctx(3, "999"))
     storage[filename] = chain._encode_cache(filename, sites)
     assert len(chain.get_subscribe_cache_candidates(_subscribe(), stype="rss")) == 1
-    assert [call.args[1] for call in decode_site.call_args_list] == ["site-b", "site-a"]
+    # Rust 紧凑索引可直接复用变更站点的身份位置，只有实际命中的站点才展开候选。
+    assert [call.args[1] for call in decode_site.call_args_list] == ["site-a"]
 
 
 def test_cache_candidates_keep_combined_site_order_with_title_fallback(monkeypatch):
