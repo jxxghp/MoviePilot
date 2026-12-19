@@ -152,6 +152,7 @@ async def _get_image_proxy_allowed_domains() -> set[str]:
     allowed_domains.update(await site_image_domains.get(get_configured_site_query_service()))
     image_keys = [
         "TMDB_IMAGE_DOMAIN", "MUSIC_COVER_PROXY",
+        "FANART_IMAGE_DOMAIN",
         "WALLPAPER_IMAGE_URL", "CUSTOMIZE_WALLPAPER_API_URL",
     ]
     if runtime_settings.get("BANGUMI_PROXY_ENABLE"):
@@ -515,6 +516,7 @@ def get_global_setting(token: str) -> _SchemaResponse[dict[str, Any]]:
         include={
             "BANGUMI_PROXY_ENABLE",
             "BANGUMI_IMAGE_DOMAIN",
+            "FANART_IMAGE_DOMAIN",
             "TMDB_IMAGE_DOMAIN",
             "GLOBAL_IMAGE_CACHE",
             "WALLPAPER_ROTATION_INTERVAL",
@@ -555,6 +557,7 @@ async def get_user_global_setting(
             "AI_AGENT_PET",
             "BANGUMI_PROXY_ENABLE",
             "BANGUMI_IMAGE_DOMAIN",
+            "FANART_IMAGE_DOMAIN",
             "LLM_SUPPORT_AUDIO_INPUT",
             "LLM_SUPPORT_AUDIO_OUTPUT",
             "RECOGNIZE_SOURCE",

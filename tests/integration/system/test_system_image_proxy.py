@@ -677,7 +677,7 @@ def test_bangumi_image_proxy_domain_is_added_to_allowlist() -> None:
 
 
 @pytest.mark.parametrize("key", [
-    "TMDB_IMAGE_DOMAIN", "MUSIC_COVER_PROXY", "BANGUMI_IMAGE_DOMAIN",
+    "TMDB_IMAGE_DOMAIN", "MUSIC_COVER_PROXY", "BANGUMI_IMAGE_DOMAIN", "FANART_IMAGE_DOMAIN",
     "WALLPAPER_IMAGE_URL", "CUSTOMIZE_WALLPAPER_API_URL",
 ])
 @pytest.mark.parametrize("enabled", [False, True])

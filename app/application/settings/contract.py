@@ -608,6 +608,8 @@ def _runtime_dependencies(key: str) -> tuple[str, ...]:
         return ("DOH_ENABLE",)
     if key in {"BANGUMI_API_DOMAIN", "BANGUMI_IMAGE_DOMAIN"}:
         return ("BANGUMI_PROXY_ENABLE",)
+    if key == "FANART_IMAGE_DOMAIN":
+        return ("FANART_ENABLE",)
     if key in {"WALLPAPER_IMAGE_URL", "CUSTOMIZE_WALLPAPER_API_URL"}:
         return ("WALLPAPER",)
     return ()

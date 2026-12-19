@@ -465,6 +465,14 @@ def _build_configured_module_rules(settings: SettingsReader) -> list[NetworkTest
             "Bangumi 图片代理",
         ),
         (
+            "fanart_image_proxy",
+            "FANART_IMAGE_DOMAIN",
+            "fanart",
+            ("FanartModule",),
+            "",
+            "Fanart 图片代理",
+        ),
+        (
             "music_cover_proxy",
             "MUSIC_COVER_PROXY",
             "site",

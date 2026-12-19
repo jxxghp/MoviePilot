@@ -5,9 +5,10 @@ Fanart 图片查询、语言选择和媒体刮削清单生成。
 import asyncio
 import hashlib
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Tuple, Union, cast
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from cachetools import TTLCache
 
@@ -19,6 +20,19 @@ from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.runtime.tasks import get_task_registry
 from app.schemas.types import MediaType, ModuleType, OtherModulesType
+
+
+@dataclass(frozen=True, slots=True)
+class _FanartImageProxy:
+    """
+    Fanart 图片代理地址与拼接方式。
+
+    :param mode: host 替换主机、query 按查询参数拼接、path 按路径拼接
+    :param prefix: 已归一化的代理地址前缀
+    """
+
+    mode: str
+    prefix: str
 
 
 class FanartModule(_ModuleBase):
@@ -36,6 +50,8 @@ class FanartModule(_ModuleBase):
         maxsize=max(get_runtime_setting("CONF").fanart, 1),
         ttl=max(get_runtime_setting("CONF").meta, 1),
     )
+    # 仅改写官方图片主机 assets.fanart.tv，仿冒域名保持原样。
+    _image_hosts = frozenset({"assets.fanart.tv"})
 
     def init_module(self) -> None:
         """
@@ -357,6 +373,7 @@ class FanartModule(_ModuleBase):
         self.__clear_missing_warning(warning_key)
 
         ret: dict[str, Any] = {}
+        image_proxy = self.__image_proxy()
         for name, images in result.items():
             if not images:
                 continue
@@ -385,8 +402,10 @@ class FanartModule(_ModuleBase):
                                 f"season{str(image_season).rjust(2, '0')}-{image_type}"
                             )
                         if image_url := image_obj.get("url"):
+                            filename = f"{season_image}{self.__image_suffix(image_url)}"
                             ret.setdefault(
-                                f"{season_image}{self.__image_suffix(image_url)}", image_url
+                                filename,
+                                self.__normalize_image_url(image_url, image_proxy),
                             )
             else:
                 if season is not None:
@@ -394,10 +413,68 @@ class FanartModule(_ModuleBase):
                 image_obj = self.__pick_best_image(images)
                 if image_url := image_obj.get("url"):
                     filename = f"{image_name}{self.__image_suffix(image_url)}"
-                    ret[filename] = image_url
+                    ret[filename] = self.__normalize_image_url(image_url, image_proxy)
                     self.__record_image_language(image_languages, filename, image_obj)
 
         return ret or None
+
+    @staticmethod
+    def __image_proxy() -> Optional[_FanartImageProxy]:
+        """
+        归一化 Fanart 图片代理地址，区分主机、查询参数和路径三种拼接方式。
+
+        :return: 拼接方式与代理前缀；空值或无效地址返回 None
+        """
+        raw_value = str(get_runtime_setting("FANART_IMAGE_DOMAIN") or "").strip()
+        if not raw_value:
+            return None
+        candidate = raw_value if "://" in raw_value else f"https://{raw_value}"
+        try:
+            parsed = urlsplit(candidate)
+        except ValueError:
+            return None
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+        ):
+            return None
+        if parsed.query:
+            return _FanartImageProxy(mode="query", prefix=candidate)
+        mode = "host" if raw_value.endswith("/") else "path"
+        return _FanartImageProxy(mode=mode, prefix=candidate.rstrip("/"))
+
+    @classmethod
+    def __normalize_image_url(
+        cls, url: str, image_proxy: Optional[_FanartImageProxy]
+    ) -> str:
+        """
+        将 assets.fanart.tv 的图片地址改写为配置的图片代理地址。
+
+        :param url: Fanart 响应中的图片地址
+        :param image_proxy: 已归一化的代理配置；None 时保持原地址
+        :return: 改写后的地址；非 assets.fanart.tv 主机或无法解析的地址保持原样
+        """
+        if image_proxy is None:
+            return url
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return url
+        if (parsed.hostname or "").lower() not in cls._image_hosts:
+            return url
+        if image_proxy.mode == "query":
+            encoded = quote(url, safe="!'()*-._~")
+            return f"{image_proxy.prefix}{encoded}"
+        if image_proxy.mode == "path":
+            return f"{image_proxy.prefix}/{url}"
+        proxy_host = urlsplit(image_proxy.prefix).hostname or ""
+        if (parsed.hostname or "").lower() == proxy_host.lower():
+            return url
+        query = f"?{parsed.query}" if parsed.query else ""
+        return f"{image_proxy.prefix}{parsed.path}{query}"
 
     @staticmethod
     def __record_image_language(
