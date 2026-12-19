@@ -37,6 +37,17 @@ _HNR_APPEAL_TITLES = {
 }
 
 
+def _notification_field(item: dict[str, Any], key: str) -> str:
+    """
+    读取通知条目中的文本字段。
+
+    :param item: 通知条目
+    :param key: 字段名
+    :return: 字段文本；缺失或为空时返回空字符串
+    """
+    return str(item.get(key) or "")
+
+
 def _amount_notification_title(item: dict[str, Any], kind: str) -> str:
     """
     生成魔力值打赏或赠送通知标题。
@@ -320,10 +331,10 @@ class RousiSiteUserInfo(SiteParserBase):
         :param item: 通知条目
         :return: 可读标题；缺少类型时返回 None
         """
-        kind = str(item.get("kind") or "").strip()
+        kind = _notification_field(item, "kind").strip()
         if not kind:
             return None
-        torrent_title = str(item.get("torrent_title") or "种子")
+        torrent_title = _notification_field(item, "torrent_title") or "种子"
         templates = {
             "torrent_reseed_requested": "有人请求补种「{torrent_title}」",
             "torrent_reseed_restored": "「{torrent_title}」已恢复做种",
@@ -336,15 +347,17 @@ class RousiSiteUserInfo(SiteParserBase):
             return _amount_notification_title(item, kind)
         if kind == "workgroup_contribution":
             workgroup = item.get("workgroup_kind") or "工作组"
-            suffix = _WORKGROUP_TITLE_SUFFIXES.get(item.get("workgroup_disciplinary_action"), "贡献进度提醒")
+            suffix = _WORKGROUP_TITLE_SUFFIXES.get(
+                _notification_field(item, "workgroup_disciplinary_action"), "贡献进度提醒"
+            )
             return f"{workgroup}{suffix}"
         if kind == "ratio_watch":
-            return _RATIO_WATCH_TITLES.get(item.get("ratio_watch_status"), "分享率观察状态更新")
+            return _RATIO_WATCH_TITLES.get(_notification_field(item, "ratio_watch_status"), "分享率观察状态更新")
         if kind == "hnr":
-            status_title = _HNR_STATUS_TITLES.get(item.get("hnr_status"), "H&R 状态更新")
+            status_title = _HNR_STATUS_TITLES.get(_notification_field(item, "hnr_status"), "H&R 状态更新")
             return f"{status_title}：{torrent_title}"
         if kind == "hnr_appeal":
-            status_title = _HNR_APPEAL_TITLES.get(item.get("hnr_status"), "H&R 申诉处理结果")
+            status_title = _HNR_APPEAL_TITLES.get(_notification_field(item, "hnr_status"), "H&R 申诉处理结果")
             return f"{status_title}：{torrent_title}"
 
         outcome = "审核通过" if item.get("outcome") == "published" else "需要修改"
