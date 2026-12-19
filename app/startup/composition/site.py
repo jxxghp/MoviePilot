@@ -46,6 +46,10 @@ from app.application.site.protocol import (
     reset_site_protocol_port,
     site_domain,
 )
+from app.application.subscription.candidates import (
+    configure_candidate_index_accelerator,
+    reset_candidate_index_accelerator,
+)
 from app.application.torrent.download import (
     TorrentHttpPort,
     TorrentRequestError,
@@ -607,6 +611,7 @@ def configure_site_access_composition() -> None:
             browser=cast(RssBrowserPort, _RssBrowserAdapter()),
             parser=cast(RssParserPort, _RssParserAdapter()),
         )
+        configure_candidate_index_accelerator(rust_accel)
         configure_cookie_ports(
             browser=cast(CookieBrowserPort, _CookieBrowserAdapter()),
             http=cast(CaptchaHttpPort, _CaptchaHttpAdapter()),
@@ -635,4 +640,5 @@ def reset_site_access_composition() -> None:
     reset_torrent_port()
     reset_cookie_ports()
     reset_rss_ports()
+    reset_candidate_index_accelerator()
     reset_site_protocol_composition()
