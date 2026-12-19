@@ -5,12 +5,28 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from app.adapters.system import rust as rust_accel
-from app.application.subscription.candidates import CacheCandidateIndex
+from app.application.subscription.candidates import (
+    CacheCandidateIndex,
+    configure_candidate_index_accelerator,
+    reset_candidate_index_accelerator,
+)
 from app.chain.torrents import TorrentsChain
 from app.domain.context import Context, TorrentInfo
 from app.runtime.config import settings
 from app.schemas.types import MediaSource
+
+
+@pytest.fixture(autouse=True)
+def _candidate_index_port():
+    """
+    为每个用例装配统一 Rust 端口，并在结束时撤销全局状态。
+    """
+    configure_candidate_index_accelerator(rust_accel)
+    yield
+    reset_candidate_index_accelerator()
 
 
 class _FakeRustIndex:

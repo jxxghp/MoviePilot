@@ -10,7 +10,7 @@ import zlib
 from collections.abc import Callable, Iterable, Mapping
 from functools import partial
 from types import SimpleNamespace
-from typing import Any, List, NamedTuple, Optional, cast
+from typing import Any, List, NamedTuple, Optional, Protocol, cast
 
 from app.application.subscription.contract import SubscriptionSnapshot
 from app.domain.context import Context, MediaInfo
@@ -32,6 +32,66 @@ def _candidate_codec() -> tuple[Callable[[bytes], bytes], Callable[[bytes], byte
 
 
 _compress_candidate, _decompress_candidate = _candidate_codec()
+
+
+class CandidateIndexAccelerator(Protocol):
+    """
+    声明订阅候选索引所需的可选原生加速端口。
+
+    应用层只依赖这组窄接口，具体的 Rust 开关、扩展版本和异常回退由启动组合根注入。
+    """
+
+    def is_enabled(self) -> bool:
+        """
+        返回当前进程是否实际启用候选索引加速。
+        """
+
+    def build_cache_candidate_index(
+        self,
+        rows: list[tuple[list[tuple[str, str]], list[str]]],
+    ) -> Optional[Any]:
+        """
+        从候选身份与标题行构建紧凑索引。
+
+        :param rows: 每条候选的身份键和规范化标题
+        :return: 原生索引句柄；不可用时返回 None
+        """
+
+    def load_cache_candidate_index(self, payload: bytes) -> Optional[Any]:
+        """
+        从持久化字节串恢复紧凑索引。
+
+        :param payload: 缓存中的索引字节串
+        :return: 原生索引句柄；不可用或损坏时返回 None
+        """
+
+
+_candidate_index_accelerator: Optional[CandidateIndexAccelerator] = None
+
+
+def configure_candidate_index_accelerator(port: CandidateIndexAccelerator) -> None:
+    """
+    注入订阅候选索引的可选原生加速端口。
+
+    :param port: 由启动组合根装配的候选索引端口
+    """
+    global _candidate_index_accelerator
+    _candidate_index_accelerator = port
+
+
+def reset_candidate_index_accelerator() -> None:
+    """
+    清除候选索引加速端口，供生命周期退出和隔离测试使用。
+    """
+    global _candidate_index_accelerator
+    _candidate_index_accelerator = None
+
+
+def _get_candidate_index_accelerator() -> Optional[CandidateIndexAccelerator]:
+    """
+    返回当前已装配的候选索引加速端口。
+    """
+    return _candidate_index_accelerator
 
 
 class _MediaRoute(NamedTuple):
@@ -138,10 +198,11 @@ class CacheCandidateIndex:
         :param payload: 缓存中保存的身份与标题索引字节串
         :return: 可查询的索引实例；扩展缺失或数据损坏时返回 None
         """
+        accelerator = _get_candidate_index_accelerator()
+        if accelerator is None or not accelerator.is_enabled():
+            return None
         try:
-            from app.adapters.system import rust as rust_accel
-
-            rust_index = rust_accel.load_cache_candidate_index(payload)
+            rust_index = accelerator.load_cache_candidate_index(payload)
             if rust_index is None:
                 return None
             instance = cls.__new__(cls)
@@ -160,11 +221,10 @@ class CacheCandidateIndex:
         """
         if self._rust_index is None:
             return None
+        accelerator = _get_candidate_index_accelerator()
+        if accelerator is None or not accelerator.is_enabled():
+            return None
         try:
-            from app.adapters.system import rust as rust_accel
-
-            if not rust_accel.is_enabled():
-                return None
             payload = self._rust_index.to_bytes()
             return bytes(payload)
         except Exception:  # pylint: disable=broad-exception-caught
@@ -179,8 +239,6 @@ class CacheCandidateIndex:
         :return: Rust 索引句柄或 None
         """
         try:
-            from app.adapters.system import rust as rust_accel
-
             rows: list[tuple[list[tuple[str, str]], list[str]]] = []
             for context in candidates:
                 if not context:
@@ -192,7 +250,10 @@ class CacheCandidateIndex:
                 ]
                 titles = list(CandidateIndex.cache_titles(context)) if not identities else []
                 rows.append((identities, titles))
-            return rust_accel.build_cache_candidate_index(rows)
+            accelerator = _get_candidate_index_accelerator()
+            if accelerator is None or not accelerator.is_enabled():
+                return None
+            return accelerator.build_cache_candidate_index(rows)
         except Exception:  # pylint: disable=broad-exception-caught
             return None
 
