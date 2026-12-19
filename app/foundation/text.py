@@ -16,11 +16,17 @@ from app.foundation.url import is_safe_http_url
 def _escape_notification_text(value: str, text_format: str) -> str:
     """
     把外部文本转为指定语法的数据，避免注入格式、链接或群体提醒。
+
+    :param value: 外部原始文本
+    :param text_format: 目标文本格式：markdown、card_markdown、mrkdwn 或其他兼容格式
+    :return: 已按目标格式转义的文本
     """
     value = value.replace("@", "@\u200b")
     if text_format == "markdown":
         value = value.replace("<", "＜").replace(">", "＞")
         return re.sub(r"[\\`*_{}\[\]()#+.!|~-]", lambda match: "\\" + match[0], value)
+    if text_format == "card_markdown":
+        return _escape_card_markdown_text(value)
     value = html.escape(value, quote=False)
     if text_format == "mrkdwn":
         return value.translate({ord("*"): "＊", ord("_"): "＿", ord("~"): "～", ord("`"): "ˋ"})
@@ -30,6 +36,23 @@ def _escape_notification_text(value: str, text_format: str) -> str:
 # Telegram 折叠引用是不可拆分的原子块，单段超过该字节数时降级为可分段的普通段落。
 _COLLAPSED_BLOCK_BYTES = 16384
 _LINK_ROW_LABEL = "链接"
+# 飞书卡片 Markdown 单个组件最多四个表格，每个表格最多五行数据。
+_CARD_FIELD_TABLE_ROWS = 5
+_CARD_FIELD_TABLE_LIMIT = 4
+# 用全角近形字符阻断格式、HTML、链接和表格注入，普通标点保持原样展示。
+_CARD_MARKDOWN_TRANSLATION = str.maketrans({
+    "\\": "＼",
+    "<": "＜",
+    ">": "＞",
+    "`": "｀",
+    "*": "＊",
+    "_": "＿",
+    "~": "～",
+    "[": "［",
+    "]": "］",
+    "|": "｜",
+    "#": "＃",
+})
 
 
 def render_notification(
@@ -63,13 +86,162 @@ def render_notification(
     return _render_notification_markdown(blocks, text_format, safe_fields, safe_links, safe_footer)
 
 
+def _escape_card_markdown_text(value: str) -> str:
+    """
+    转义飞书卡片 Markdown 的控制字符，避免普通标点变成 HTML 数字实体。
+
+    卡片会把 ``&#45;`` 等实体原样展示，因此用全角近形字符阻断格式、链接、表格和
+    HTML 标签，日期连字符、小数点等普通文本保持原样。
+
+    :param value: 外部原始文本
+    :return: 保留普通标点并阻断卡片 Markdown 结构的文本
+    """
+    escaped = value.translate(_CARD_MARKDOWN_TRANSLATION)
+    return "\n".join(_protect_card_markdown_line(line) for line in escaped.split("\n"))
+
+
+def _protect_card_markdown_line(line: str) -> str:
+    """
+    改写行首列表和分隔线标记，避免普通多行正文被解析为块级结构。
+
+    :param line: 已按字符表转义的单行文本
+    :return: 不会被解析为无序列表、有序列表或分隔线的单行文本
+    """
+    unordered = re.match(r"^(\s*)([+-])(?=\s)", line)
+    if unordered:
+        marker = "－" if unordered.group(2) == "-" else "＋"
+        line = f"{unordered.group(1)}{marker}{line[unordered.end():]}"
+    ordered = re.match(r"^(\s*)(\d+)([.)])(?=\s)", line)
+    if ordered:
+        marker = "．" if ordered.group(3) == "." else "）"
+        line = f"{ordered.group(1)}{ordered.group(2)}{marker}{line[ordered.end():]}"
+    if re.fullmatch(r"\s*-{3,}\s*", line):
+        line = line.replace("-", "－", 1)
+    return line
+
+
+def _card_inline_text(value: Any) -> str:
+    """
+    转义表格单元格和标题中的单行文本，压平换行避免破坏卡片结构。
+
+    :param value: 原始字段或标题内容
+    :return: 不含换行的安全文本
+    """
+    text = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    return _escape_notification_text(text, "card_markdown").strip()
+
+
+def _render_card_fields(fields: List[Dict[str, Any]]) -> List[str]:
+    """
+    将字段按两两并排的行分块渲染为飞书卡片 Markdown 表格。
+
+    单个 Markdown 组件最多四个表格，每个表格除表头外最多五行数据；超出表格
+    限制的字段退回为带标签的文本行，保证内容不丢失。
+
+    :param fields: 已过滤空字段的通知字段列表
+    :return: 字段表格段落及超出表格限制时的字段文本段落
+    """
+    rows: List[List[Dict[str, Any]]] = []
+    for field in fields:
+        if (not field.get("full_width") and rows and len(rows[-1]) == 1
+                and not rows[-1][0].get("full_width")):
+            rows[-1].append(field)
+        else:
+            rows.append([field])
+    paired = any(len(row) == 2 for row in rows)
+    row_limit = _CARD_FIELD_TABLE_ROWS * _CARD_FIELD_TABLE_LIMIT
+    table_rows = rows[:row_limit]
+    paragraphs: List[str] = []
+    for start in range(0, len(table_rows), _CARD_FIELD_TABLE_ROWS):
+        chunk = table_rows[start:start + _CARD_FIELD_TABLE_ROWS]
+        header = "| 字段 | 值 | 字段 | 值 |" if paired else "| 字段 | 值 |"
+        separator = "| --- | --- | --- | --- |" if paired else "| --- | --- |"
+        lines = [header, separator]
+        for row in chunk:
+            cells: List[str] = []
+            for item in row:
+                cells.append(_card_inline_text(item.get("label") or ""))
+                cells.append(_card_inline_text(item.get("value") or ""))
+            if paired:
+                cells.extend([""] * (4 - len(cells)))
+            lines.append("| " + " | ".join(cells) + " |")
+        paragraphs.append("\n".join(lines))
+    overflow_lines: List[str] = []
+    for row in rows[row_limit:]:
+        for item in row:
+            label = _card_inline_text(item.get("label") or "")
+            value = _card_inline_text(item.get("value") or "")
+            if label and value:
+                overflow_lines.append(f"- **{label}**：{value}")
+            elif label or value:
+                overflow_lines.append(f"- {label or value}")
+    if overflow_lines:
+        paragraphs.append("\n".join(overflow_lines))
+    return paragraphs
+
+
+def _render_notification_card_markdown(
+    blocks: List[Dict[str, Any]], fields: List[Dict[str, Any]], links: List[Dict[str, Any]],
+    footer: str = "",
+) -> str:
+    """
+    生成飞书卡片 Markdown：字段为表格，链接独立成段，段落标题分组并保留层级。
+
+    :param blocks: 含标题和正文的通知段落，按原顺序输出
+    :param fields: 通知字段列表，按整行标记两两并排并拆分为容量受限的表格
+    :param links: 已校验的安全链接，以 Markdown 链接连接为一段
+    :param footer: 通知页脚，不附加额外标记
+    :return: 可直接交给卡片 Markdown 组件渲染的正文
+    """
+    paragraphs = _render_card_fields(fields)
+    if links:
+        paragraphs.append(" · ".join(_format_markdown_link(link, "card_markdown") for link in links))
+    items: List[str] = []
+    in_section = False
+    for block in blocks:
+        block_title, block_text = block.get("title"), block.get("text")
+        if not block_title and not block_text:
+            continue
+        if block_title and not block_text:
+            if items:
+                paragraphs.append("\n".join(items))
+                items = []
+            paragraphs.append(f"### {_card_inline_text(block_title)}")
+            in_section = True
+            continue
+        if block_title and in_section:
+            title = _card_inline_text(block_title)
+            body = _escape_notification_text(str(block_text or ""), "card_markdown")
+            body = body.replace("\n", "\n  ")
+            items.append(f"- **{title}**\n  {body}")
+            continue
+        if items:
+            paragraphs.append("\n".join(items))
+            items = []
+        lines = []
+        if block_title:
+            lines.append(f"### {_card_inline_text(block_title)}")
+        if block_text:
+            lines.append(_escape_notification_text(str(block_text), "card_markdown"))
+        if lines:
+            paragraphs.append("\n".join(lines))
+    if items:
+        paragraphs.append("\n".join(items))
+    if footer:
+        paragraphs.append(_escape_notification_text(footer, "card_markdown"))
+    return "\n\n".join(paragraphs)
+
+
 def _render_notification_markdown(
     blocks: List[Dict[str, Any]], text_format: str, fields: List[Dict[str, Any]], links: List[Dict[str, Any]],
     footer: str = "",
 ) -> str:
     """
-    生成 markdown、card_markdown 或 mrkdwn 正文，字段逐行输出，折叠段落按普通段落处理。
+    生成 markdown、card_markdown 或 mrkdwn 正文；飞书卡片使用字段表格和分组标题，
+    其余格式字段逐行输出，折叠段落按普通段落处理。
     """
+    if text_format == "card_markdown":
+        return _render_notification_card_markdown(blocks, fields, links, footer)
     bold = "*" if text_format == "mrkdwn" else "**"
     paragraphs = []
     if fields:
