@@ -641,6 +641,11 @@
       "group": "fanart",
       "source_file": "app/runtime/config.py"
     },
+    "FANART_IMAGE_DOMAIN": {
+      "description": "Fanart图片代理地址，非空时替换响应中 assets.fanart.tv 图片地址的域名，留空使用官方地址",
+      "group": "fanart",
+      "source_file": "app/runtime/config.py"
+    },
     "FANART_LANG": {
       "description": "Fanart语言",
       "group": "fanart",

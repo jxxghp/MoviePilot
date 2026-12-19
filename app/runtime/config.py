@@ -558,6 +558,7 @@ class ConfigModel(BaseModel):
     # Fanart配置
     FANART_ENABLE: bool = Field(default=True, description='Fanart开关')
     FANART_LANG: str = Field(default="zh,en", description='Fanart语言')
+    FANART_IMAGE_DOMAIN: str = Field(default="", description='Fanart图片代理地址，非空时替换响应中 assets.fanart.tv 图片地址的域名，留空使用官方地址')
     FANART_API_KEY: str = Field(default="d2d31f9ecabea050fc7d68aa3146015f", description='Fanart 接口访问密钥')
 
     # 云盘配置

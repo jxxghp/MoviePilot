@@ -614,3 +614,156 @@ def test_fanart_non_tv_with_only_tmdb_id_does_not_fallback_to_tv_endpoint(
         info_log.assert_called_once()
     finally:
         module.clear_cache()
+
+
+def test_fanart_image_proxy_distinguishes_three_modes(monkeypatch) -> None:
+    """
+    图片代理地址按尾部斜杠与查询串区分替换主机、查询拼接和路径拼接。
+    """
+    normalize = FanartModule._FanartModule__image_proxy
+
+    monkeypatch.setattr(settings, "FANART_IMAGE_DOMAIN", "fanart-proxy.example/")
+    assert (normalize().mode, normalize().prefix) == ("host", "https://fanart-proxy.example")
+    monkeypatch.setattr(settings, "FANART_IMAGE_DOMAIN", "https://fanart-proxy.example")
+    assert (normalize().mode, normalize().prefix) == ("path", "https://fanart-proxy.example")
+    monkeypatch.setattr(settings, "FANART_IMAGE_DOMAIN", "https://worker.example/?url=")
+    assert (normalize().mode, normalize().prefix) == ("query", "https://worker.example/?url=")
+    monkeypatch.setattr(settings, "FANART_IMAGE_DOMAIN", "HTTP://CDN.Example:8080/mirror/")
+    assert (normalize().mode, normalize().prefix) == ("host", "HTTP://CDN.Example:8080/mirror")
+
+    for raw_value in (
+        "",
+        "https://user:pw@fanart-proxy.example",
+        "ftp://fanart-proxy.example",
+        "//fanart-proxy.example",
+        "http://[bad",
+        "https://fanart-proxy.example/#frag",
+    ):
+        monkeypatch.setattr(settings, "FANART_IMAGE_DOMAIN", raw_value)
+        assert normalize() is None
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [
+        ("", "https://assets.fanart.tv/fanart/poster.png"),
+        ("https://fanart-proxy.example/", "https://fanart-proxy.example/fanart/poster.png"),
+        ("https://assets.fanart.tv/", "https://assets.fanart.tv/fanart/poster.png"),
+        (
+            "https://worker.example/?url=",
+            "https://worker.example/?url=https%3A%2F%2Fassets.fanart.tv%2Ffanart%2Fposter.png",
+        ),
+        (
+            "https://fanart-proxy.example/mirror",
+            "https://fanart-proxy.example/mirror/https://assets.fanart.tv/fanart/poster.png",
+        ),
+        ("ftp://fanart-proxy.example/", "https://assets.fanart.tv/fanart/poster.png"),
+        ("https://user:pw@fanart-proxy.example/", "https://assets.fanart.tv/fanart/poster.png"),
+    ],
+)
+def test_fanart_image_proxy_modes_and_invalid_fallback(
+    monkeypatch, configured: str, expected: str
+) -> None:
+    """
+    图片代理按配置形态拼接官方图片地址，空值或无效地址保持原样。
+    """
+    monkeypatch.setattr(settings, "FANART_IMAGE_DOMAIN", configured)
+    images = FanartModule()._FanartModule__extract_images(
+        MediaInfo(),
+        {
+            "movieposter": [
+                {"url": "https://assets.fanart.tv/fanart/poster.png", "lang": "zh", "likes": "1"}
+            ]
+        },
+    )
+
+    assert images == {"poster.png": expected}
+
+
+def test_fanart_image_proxy_only_rewrites_official_image_hosts(monkeypatch) -> None:
+    """
+    图片代理只改写 assets.fanart.tv 的图片地址，其它主机保持原样。
+    """
+    monkeypatch.setattr(settings, "FANART_IMAGE_DOMAIN", "https://fanart-proxy.example/")
+    images = FanartModule()._FanartModule__extract_images(
+        MediaInfo(),
+        {
+            "movieposter": [
+                {"url": "https://assets.fanart.tv/fanart/poster.png", "lang": "zh", "likes": "3"}
+            ],
+            "clearlogo": [
+                {"url": "https://images.fanart.tv/fanart/logo.png?v=2", "lang": "en"}
+            ],
+            "moviebackground": [
+                {"url": "https://assets.fanart.tv.evil/fanart/background.jpg", "lang": "en"}
+            ],
+            "seasonposter": [
+                {"url": "https://assets.fanart.tv/fanart/s1.jpg?v=2", "season": "1"}
+            ],
+        },
+    )
+
+    assert images == {
+        "poster.png": "https://fanart-proxy.example/fanart/poster.png",
+        "logo.png": "https://images.fanart.tv/fanart/logo.png?v=2",
+        "fanart.jpg": "https://assets.fanart.tv.evil/fanart/background.jpg",
+        "season01-poster.jpg": "https://fanart-proxy.example/fanart/s1.jpg?v=2",
+    }
+
+
+def test_fanart_image_proxy_change_reuses_cached_payload(monkeypatch) -> None:
+    """
+    图片代理配置在提取阶段生效，切换代理复用原始响应缓存而不重复请求 Fanart。
+    """
+    from app.schemas.types import MediaType
+
+    requested_urls: list[str] = []
+
+    class _ProxyRequestUtils:
+        """
+        返回官方图片载荷的同步 HTTP 替身。
+        """
+
+        def __init__(self, **_kwargs) -> None:
+            """
+            接受与真实客户端相同的配置关键字，不创建网络资源。
+            """
+
+        def get_res(self, url: str, **_kwargs) -> SimpleNamespace:
+            """
+            记录请求地址并返回官方图片载荷。
+            """
+            requested_urls.append(url)
+            return SimpleNamespace(
+                json=lambda: {
+                    "movieposter": [
+                        {
+                            "url": "https://assets.fanart.tv/fanart/poster.png",
+                            "lang": "zh",
+                            "likes": "1",
+                        }
+                    ]
+                }
+            )
+
+    monkeypatch.setattr("app.modules.fanart.RequestUtils", _ProxyRequestUtils)
+    monkeypatch.setattr(settings, "FANART_ENABLE", True)
+    monkeypatch.setattr(settings, "FANART_API_KEY", "proxy-cache-key")
+    module = FanartModule()
+    module.clear_cache()
+    mediainfo = MediaInfo(
+        type=MediaType.MOVIE, tmdb_id=987654323, title="Fanart Proxy Cache"
+    )
+
+    try:
+        monkeypatch.setattr(settings, "FANART_IMAGE_DOMAIN", "https://fanart-proxy.example/")
+        assert module._FanartModule__obtain_fanart_images(mediainfo=mediainfo) == {
+            "poster.png": "https://fanart-proxy.example/fanart/poster.png"
+        }
+        monkeypatch.setattr(settings, "FANART_IMAGE_DOMAIN", "https://worker.example/?url=")
+        assert module._FanartModule__obtain_fanart_images(mediainfo=mediainfo) == {
+            "poster.png": "https://worker.example/?url=https%3A%2F%2Fassets.fanart.tv%2Ffanart%2Fposter.png"
+        }
+        assert len(requested_urls) == 1
+    finally:
+        module.clear_cache()
