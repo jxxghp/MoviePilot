@@ -14,6 +14,57 @@ from app.modules.indexer.parser import SitePage, SiteParserBase, SiteSchema
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 
+_WORKGROUP_TITLE_SUFFIXES = {
+    "membership_ended": "资格已结束",
+    "marked": "月度未达标标记",
+}
+_RATIO_WATCH_TITLES = {
+    "watching": "分享率观察中",
+    "grace_started": "分享率观察期已开始",
+    "warning": "分享率预警",
+    "download_restricted": "分享率不达标，下载已受限",
+    "satisfied": "分享率观察已达标",
+    "manually_cleared": "分享率观察已手动解除",
+}
+_HNR_STATUS_TITLES = {
+    "grace_started": "H&R 宽限期已开始",
+    "download_restricted": "H&R 下载已受限",
+    "satisfied": "H&R 已达标",
+}
+_HNR_APPEAL_TITLES = {
+    "appeal_approved": "H&R 申诉已批准",
+    "appeal_rejected": "H&R 申诉已驳回",
+}
+
+
+def _notification_field(item: dict[str, Any], key: str) -> str:
+    """
+    读取通知条目中的文本字段。
+
+    :param item: 通知条目
+    :param key: 字段名
+    :return: 字段文本；缺失或为空时返回空字符串
+    """
+    return str(item.get(key) or "")
+
+
+def _amount_notification_title(item: dict[str, Any], kind: str) -> str:
+    """
+    生成魔力值打赏或赠送通知标题。
+
+    :param item: 通知条目
+    :param kind: 通知类型，content_tip 或 member_gift
+    :return: 可读标题
+    """
+    if kind == "content_tip":
+        prefix, action = "content_tip", "打赏"
+    else:
+        prefix, action = "member_gift", "赠送"
+    sender = item.get(f"{prefix}_sender_display_name") or item.get(f"{prefix}_sender_username") or "站点成员"
+    amount = item.get(f"{prefix}_net_amount")
+    amount_text = str(amount) if amount is not None else ""
+    return f"收到 {sender} {action}的 {amount_text} 魔力值"
+
 
 class RousiSiteUserInfo(SiteParserBase):
     """
@@ -21,6 +72,7 @@ class RousiSiteUserInfo(SiteParserBase):
 
     使用具有 profile:read 权限的个人 API Key 访问兼容资料接口。
     """
+
     schema = SiteSchema.RousiPro
     request_mode = "apikey"
 
@@ -35,7 +87,7 @@ class RousiSiteUserInfo(SiteParserBase):
         self._user_basic_headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "Authorization": f"Bearer {self.apikey}"
+            "Authorization": f"Bearer {self.apikey}",
         }
 
         # Rousi.pro API v1 在单个接口返回所有信息，无需额外页面
@@ -111,11 +163,7 @@ class RousiSiteUserInfo(SiteParserBase):
 
         # 注册时间：统一格式为 YYYY-MM-DD HH:MM:SS
         registered_at = user_info.get("registered_at")
-        join_at = (
-            time_tools.normalize_datetime(registered_at)
-            if isinstance(registered_at, str)
-            else None
-        )
+        join_at = time_tools.normalize_datetime(registered_at) if isinstance(registered_at, str) else None
         if join_at:
             # 确保格式为 YYYY-MM-DD HH:MM:SS (19位)
             if len(join_at) >= 19:
@@ -177,7 +225,7 @@ class RousiSiteUserInfo(SiteParserBase):
     def _parse_message_content(self, html_text: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
         """
         解析消息内容。
-        Rousi.pro API v1 暂未提供消息相关接口
+        Rousi.pro 通知正文已由 _pase_unread_msgs 读取通知接口时生成。
 
         :param html_text: 页面内容
         :return: (标题, 日期, 内容)
@@ -186,69 +234,175 @@ class RousiSiteUserInfo(SiteParserBase):
 
     def _pase_unread_msgs(self) -> None:
         """
-        解析所有未读消息标题和内容。
-        Rousi.pro API v1 暂未提供消息相关接口，暂时以网页接口实现
+        读取 Rousi.pro 站内未读通知。
+
+        通知接口使用站点登录会话 Cookie 鉴权，个人 API Key 无法读取消息；
+        未配置 Cookie 时跳过消息解析，不影响 API 用户资料刷新。
         """
-        if not self.token:
-            logger.warn(f"{self._site_name} 站点未配置 Authorization 请求头，跳过消息解析")
+        cookie = str(self._site_cookie or "").strip()
+        if not cookie:
+            logger.debug(f"{self._site_name} 未配置站点 Cookie，跳过站内消息解析")
             return
+        notification_items, unread_count = self.__fetch_unread_notifications(cookie)
+        self.message_unread = unread_count if unread_count is not None else len(notification_items)
+        self.__append_notification_messages(notification_items)
 
-        headers = {
-            "User-Agent": self._ua,
-            "Accept": "application/json, text/plain, */*",
-            "Authorization": self.token if self.token.startswith("Bearer ") else f"Bearer {self.token}"
-        }
+    def __get_notification_page(self, cookie: str, offset: int) -> Optional[dict[str, Any]]:
+        """
+        读取指定偏移的未读通知分页响应。
 
-        def __get_message_list(page: int) -> dict[str, Any]:
-            """
-            读取指定页未读消息，保留接口的分页数据结构。
-            """
-            params = {
-                "page": page,
-                "page_size": 100,
-                "unread_only": "true"
-            }
-            res = RequestUtils(
-                headers=headers,
-                timeout=60,
-                proxies=get_runtime_setting('PROXY') if self._proxy else None
-            ).get_res(
-                url=urljoin(self._base_url, "api/messages"),
-                params=params
-            )
-            if not res or res.status_code != 200 or res.json().get("code", -1) != 0:
-                logger.warn(f"{self._site_name} 站点解析消息失败，状态码: {res.status_code if res else '无响应'}")
-                return {
-                    "messages": [],
-                    "total_pages": 0
-                }
-            data = res.json().get("data")
-            return data if isinstance(data, dict) else {"messages": [], "total_pages": 0}
-
-        # 分页获取所有未读消息
-        page = 0
-        res = __get_message_list(page)
-        page += 1
-        messages = res.get("messages", [])
-        total_pages = res.get("total_pages", 0)
-        while page < total_pages:
-            res = __get_message_list(page)
-            messages.extend(res.get("messages", []))
-            page += 1
-
-        self.message_unread = len(messages)
-        for messsage in messages:
-            head = messsage.get("title")
-            date = time_tools.normalize_datetime(messsage.get("created_at"))
-            content = messsage.get("content")
-            logger.debug(f"{self._site_name} 标题 {head} 时间 {date} 内容 {content}")
-            self.message_unread_contents.append((head, date, content))
-
-        # 更新消息为已读
-        RequestUtils(
+        :param cookie: 站点会话 Cookie
+        :param offset: 分页偏移量
+        :return: 成功时返回响应 JSON 对象，失败时返回 None
+        """
+        headers = {"Accept": "application/json, text/plain, */*"}
+        if self._ua:
+            headers["User-Agent"] = self._ua
+        res = RequestUtils(
             headers=headers,
             timeout=60,
-            proxies=get_runtime_setting('PROXY') if self._proxy else None
-        ).post_res(
-            url=urljoin(self._base_url, "api/messages/read-all")
+            proxies=get_runtime_setting("PROXY") if self._proxy else None,
+        ).get_res(
+            url=urljoin(self._base_url, "api/v1/me/notifications"),
+            params={"limit": 50, "offset": offset, "unread_only": "true"},
+            cookies=cookie,
         )
+        if not res or res.status_code != 200:
+            logger.warning(f"{self._site_name} 站点解析消息失败，状态码: {res.status_code if res else '无响应'}")
+            return None
+        try:
+            payload = res.json()
+        except TypeError, ValueError:
+            logger.warning(f"{self._site_name} 站点消息响应不是有效 JSON")
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def __fetch_unread_notifications(self, cookie: str) -> tuple[list[dict[str, Any]], Optional[int]]:
+        """
+        分页读取站点未读通知。
+
+        :param cookie: 站点会话 Cookie
+        :return: 通知条目列表与接口返回的未读数；第一页失败时返回空列表和 None
+        """
+        offset = 0
+        notification_items: list[dict[str, Any]] = []
+        unread_count: Optional[int] = None
+        while True:
+            payload = self.__get_notification_page(cookie, offset)
+            if payload is None:
+                return (notification_items, unread_count) if unread_count is not None else ([], None)
+            if unread_count is None:
+                unread_count = int(payload.get("unread_count") or 0)
+            page_items = payload.get("items")
+            if not isinstance(page_items, list) or not page_items:
+                break
+            notification_items.extend(item for item in page_items if isinstance(item, dict))
+            offset += len(page_items)
+            if offset >= int(payload.get("total") or 0):
+                break
+        return notification_items, unread_count
+
+    def __append_notification_messages(self, notification_items: list[dict[str, Any]]) -> None:
+        """
+        将未读通知条目转换为待通知消息，并保留去重来源。
+
+        :param notification_items: 通知条目列表
+        """
+        for item in notification_items:
+            if item.get("read_at"):
+                continue
+            head = self.__format_notification_title(item)
+            date = time_tools.normalize_datetime(item.get("created_at"))
+            content = self.__format_notification_content(item)
+            if not head or not date:
+                continue
+            logger.debug(f"{self._site_name} 标题 {head} 时间 {date} 内容 {content}")
+            notification_id = item.get("id")
+            if notification_id is not None:
+                self.message_unread_contents.append((head, date, content, f"rousi-notification:{notification_id}"))
+            else:
+                self.message_unread_contents.append((head, date, content))
+
+    @staticmethod
+    def __format_notification_title(item: dict[str, Any]) -> Optional[str]:
+        """
+        根据通知类型和字段拼接可读标题。
+
+        :param item: 通知条目
+        :return: 可读标题；缺少类型时返回 None
+        """
+        kind = _notification_field(item, "kind").strip()
+        if not kind:
+            return None
+        torrent_title = _notification_field(item, "torrent_title") or "种子"
+        templates = {
+            "torrent_reseed_requested": "有人请求补种「{torrent_title}」",
+            "torrent_reseed_restored": "「{torrent_title}」已恢复做种",
+            "torrent_reseed_rewarded": "「{torrent_title}」复活奖励已到账",
+            "ratio_appeal": "分享率申诉处理结果",
+        }
+        if kind in templates:
+            return templates[kind].format(torrent_title=torrent_title)
+        if kind in ("content_tip", "member_gift"):
+            return _amount_notification_title(item, kind)
+        if kind == "workgroup_contribution":
+            workgroup = item.get("workgroup_kind") or "工作组"
+            suffix = _WORKGROUP_TITLE_SUFFIXES.get(
+                _notification_field(item, "workgroup_disciplinary_action"), "贡献进度提醒"
+            )
+            return f"{workgroup}{suffix}"
+        if kind == "ratio_watch":
+            return _RATIO_WATCH_TITLES.get(_notification_field(item, "ratio_watch_status"), "分享率观察状态更新")
+        if kind == "hnr":
+            status_title = _HNR_STATUS_TITLES.get(_notification_field(item, "hnr_status"), "H&R 状态更新")
+            return f"{status_title}：{torrent_title}"
+        if kind == "hnr_appeal":
+            status_title = _HNR_APPEAL_TITLES.get(_notification_field(item, "hnr_status"), "H&R 申诉处理结果")
+            return f"{status_title}：{torrent_title}"
+
+        outcome = "审核通过" if item.get("outcome") == "published" else "需要修改"
+        return f"{outcome}：{torrent_title}"
+
+    @staticmethod
+    def __format_notification_content(item: dict[str, Any]) -> str:
+        """
+        根据通知条目生成可读正文，未知类型回退为移除内部字段后的 JSON。
+
+        :param item: 通知条目
+        :return: 通知正文
+        """
+        kind = str(item.get("kind") or "").strip()
+        if kind == "torrent_reseed_requested":
+            return "有成员请求补种。如果你仍保留完整文件，可以重新打开原来的种子任务继续做种。"
+        if kind == "torrent_reseed_restored":
+            return "Tracker 已观测到该种子重新有人做种。你可以在客户端继续下载。"
+        if kind == "torrent_reseed_rewarded":
+            return "你为该种子的有效做种时长已达标，奖励已记入魔力明细。"
+        if kind == "content_tip":
+            sender = (
+                item.get("content_tip_sender_display_name") or item.get("content_tip_sender_username") or "站点成员"
+            )
+            amount = item.get("content_tip_net_amount")
+            target = item.get("content_tip_target_title")
+            content = f"{sender} 打赏了 {amount if amount is not None else ''} 魔力值"
+            return f"{content}，目标：{target}" if target else content
+        if kind == "member_gift":
+            sender = (
+                item.get("member_gift_sender_display_name") or item.get("member_gift_sender_username") or "站点成员"
+            )
+            amount = item.get("member_gift_net_amount")
+            return f"{sender} 赠送了 {amount if amount is not None else ''} 魔力值"
+
+        for field in (
+            "reason",
+            "workgroup_reason",
+            "ratio_appeal_response",
+            "hnr_appeal_response",
+            "member_gift_message",
+        ):
+            value = item.get(field)
+            if value:
+                return str(value)
+
+        detail = {key: value for key, value in item.items() if key not in ("id", "read_at", "created_at")}
+        return json.dumps(detail, ensure_ascii=False)
