@@ -139,13 +139,13 @@ class CacheCandidateIndex:
         :return: 可查询的索引实例；扩展缺失或数据损坏时返回 None
         """
         try:
-            import moviepilot_rust
+            from app.adapters.system import rust as rust_accel
 
-            loader = getattr(moviepilot_rust, "load_cache_candidate_index", None)
-            if not callable(loader):
+            rust_index = rust_accel.load_cache_candidate_index(payload)
+            if rust_index is None:
                 return None
             instance = cls.__new__(cls)
-            instance._rust_index = loader(payload)
+            instance._rust_index = rust_index
             instance._identities = {}
             instance._titles = {}
             return instance
@@ -161,6 +161,10 @@ class CacheCandidateIndex:
         if self._rust_index is None:
             return None
         try:
+            from app.adapters.system import rust as rust_accel
+
+            if not rust_accel.is_enabled():
+                return None
             payload = self._rust_index.to_bytes()
             return bytes(payload)
         except Exception:  # pylint: disable=broad-exception-caught
@@ -175,11 +179,8 @@ class CacheCandidateIndex:
         :return: Rust 索引句柄或 None
         """
         try:
-            import moviepilot_rust
+            from app.adapters.system import rust as rust_accel
 
-            builder = getattr(moviepilot_rust, "build_cache_candidate_index", None)
-            if not callable(builder):
-                return None
             rows: list[tuple[list[tuple[str, str]], list[str]]] = []
             for context in candidates:
                 if not context:
@@ -191,7 +192,7 @@ class CacheCandidateIndex:
                 ]
                 titles = list(CandidateIndex.cache_titles(context)) if not identities else []
                 rows.append((identities, titles))
-            return builder(rows)
+            return rust_accel.build_cache_candidate_index(rows)
         except Exception:  # pylint: disable=broad-exception-caught
             return None
 

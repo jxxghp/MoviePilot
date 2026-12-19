@@ -2,13 +2,14 @@
 验证 Rust 候选索引的可选接入和站点缓存恢复路径。
 """
 
-import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from app.adapters.system import rust as rust_accel
 from app.application.subscription.candidates import CacheCandidateIndex
 from app.chain.torrents import TorrentsChain
 from app.domain.context import Context, TorrentInfo
+from app.runtime.config import settings
 from app.schemas.types import MediaSource
 
 
@@ -60,6 +61,13 @@ class _FakeRustModule:
     """
 
     @staticmethod
+    def is_available() -> bool:
+        """
+        声明测试扩展可用。
+        """
+        return True
+
+    @staticmethod
     def build_cache_candidate_index(rows: list[tuple[list[tuple[str, str]], list[str]]]) -> _FakeRustIndex:
         """
         构造测试索引。
@@ -98,6 +106,13 @@ class _BrokenRustModule:
     """
 
     @staticmethod
+    def is_available() -> bool:
+        """
+        声明测试扩展可用以进入异常路径。
+        """
+        return True
+
+    @staticmethod
     def build_cache_candidate_index(_rows: object) -> _BrokenRustIndex:
         """
         构造会失败的测试句柄。
@@ -127,7 +142,9 @@ def test_cache_candidate_index_uses_optional_rust_index(monkeypatch):
     """
     Rust 扩展可用时，索引查询和序列化都走紧凑句柄。
     """
-    monkeypatch.setitem(sys.modules, "moviepilot_rust", _FakeRustModule())
+    monkeypatch.setattr(settings, "RUST_ACCEL", True)
+    monkeypatch.setattr(rust_accel, "is_enabled", lambda: True)
+    monkeypatch.setattr(rust_accel, "_moviepilot_rust", _FakeRustModule())
 
     index = CacheCandidateIndex([_context()])
 
@@ -140,7 +157,9 @@ def test_candidate_snapshot_restores_serialized_index_without_site_decode(monkey
     """
     已持久化 Rust 索引的站点目录读取时不再反序列化完整候选列表。
     """
-    monkeypatch.setitem(sys.modules, "moviepilot_rust", _FakeRustModule())
+    monkeypatch.setattr(settings, "RUST_ACCEL", True)
+    monkeypatch.setattr(rust_accel, "is_enabled", lambda: True)
+    monkeypatch.setattr(rust_accel, "_moviepilot_rust", _FakeRustModule())
     chain = object.__new__(TorrentsChain)
     chain.filecache = SimpleNamespace(get=lambda filename: storage.get(filename))
     storage: dict[str, bytes] = {}
@@ -162,7 +181,8 @@ def test_cache_candidate_index_keeps_python_fallback_when_rust_is_missing_or_fai
     Rust 能力缺失或异常时沿用 Python 索引，查询错误不污染订阅主流程。
     """
     no_rust = SimpleNamespace()
-    monkeypatch.setitem(sys.modules, "moviepilot_rust", no_rust)
+    monkeypatch.setattr(rust_accel, "is_enabled", lambda: False)
+    monkeypatch.setattr(rust_accel, "_moviepilot_rust", no_rust)
     title_context = _context()
     title_context.media_info = None
     fallback = CacheCandidateIndex([title_context])
@@ -171,7 +191,8 @@ def test_cache_candidate_index_keeps_python_fallback_when_rust_is_missing_or_fai
     assert CacheCandidateIndex.from_serialized(b"missing") is None
 
     broken = _BrokenRustModule()
-    monkeypatch.setitem(sys.modules, "moviepilot_rust", broken)
+    monkeypatch.setattr(rust_accel, "is_enabled", lambda: True)
+    monkeypatch.setattr(rust_accel, "_moviepilot_rust", broken)
     failed_build = CacheCandidateIndex([_context()])
     assert failed_build.positions(("themoviedb", "100"), "") == [0]
     assert CacheCandidateIndex.from_serialized(b"broken") is None
@@ -183,3 +204,20 @@ def test_cache_candidate_index_keeps_python_fallback_when_rust_is_missing_or_fai
     failed_query._titles = {}
     assert failed_query.positions(("themoviedb", "100"), "") == []
     assert failed_query.serialize() is None
+
+
+def test_cache_candidate_index_respects_rust_accel_global_toggle(monkeypatch):
+    """
+    关闭 RUST_ACCEL 后，候选索引不调用扩展并保留 Python 查询路径。
+    """
+    monkeypatch.setattr(settings, "RUST_ACCEL", False)
+    monkeypatch.setattr(rust_accel, "is_enabled", lambda: False)
+    monkeypatch.setattr(rust_accel, "_moviepilot_rust", _FakeRustModule())
+    title_context = _context()
+    title_context.media_info = None
+
+    index = CacheCandidateIndex([title_context])
+
+    assert index._rust_index is None
+    assert index.positions(None, "测试剧") == [0]
+    assert index.serialize() is None
