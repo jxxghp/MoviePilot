@@ -8,7 +8,6 @@ import re
 import threading
 import time
 import traceback
-from collections import defaultdict, deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -231,7 +230,6 @@ def _require_rss_ports() -> Tuple[RssHttpPort, RssBrowserPort, RssParserPort]:
 _RSS_MAX_SUBTITLE_LENGTH = 200
 _RSS_MAX_LABEL_LENGTH = 24
 _RSS_MAX_SUBTITLE_LINES = 3
-_RSS_EXTRA_XML_HINTS = ("<tag", "<label", "<subtitle", "<small_descr", ":attr", "<attr")
 _RSS_ATTR_LABEL_NAMES = frozenset({"tag", "tags", "label", "labels"})
 _RSS_RICH_DESC_MARKERS = (
     "<img", "<table", "<fieldset", "<iframe", "<script", "<style",
@@ -377,73 +375,6 @@ def _attach_xml_item_extras(target: dict[str, Any], item: Any) -> None:
         target["labels"] = labels
 
 
-def _xml_item_identity(node: Any) -> Optional[tuple[str, str]]:
-    """
-    提取单条 XML 条目的标题与资源链接键，用于与 Rust 解析结果精准对齐。
-    """
-    title_nodes = node.xpath(".//title")
-    title = title_nodes[0].text if title_nodes and title_nodes[0].text else ""
-    if not title:
-        return None
-    link_nodes = node.xpath(".//link")
-    link = (
-        link_nodes[0].text
-        if link_nodes and hasattr(link_nodes[0], "text") and link_nodes[0].text
-        else (link_nodes[0].get("href", "") if link_nodes else "")
-    )
-    enclosure_nodes = node.xpath(".//enclosure")
-    enclosure = enclosure_nodes[0].get("url", "") if enclosure_nodes else ""
-    resource = enclosure or link
-    if not resource:
-        return None
-    return title.strip(), resource.strip()
-
-
-def _enrich_rust_rss_items(ret_xml: str, items: list[dict[str, Any]], max_items: int) -> list[dict[str, Any]]:
-    """
-    为 Rust 快速路径返回的 RSS 条目补齐显式 XML 标签与副标题字段。
-
-    仅当原文包含相关扩展元素标记时才触发 XML 补扫，普通 RSS 保持零额外解析开销。
-
-    :param ret_xml: 解码后的 RSS 文档正文
-    :param items: Rust 解析器返回的条目字典列表
-    :param max_items: 允许处理的最大条目数
-    :return: 补充后的条目列表
-    """
-    lowered_xml = ret_xml.casefold()
-    if not items or not any(hint in lowered_xml for hint in _RSS_EXTRA_XML_HINTS):
-        return items
-    root = _parse_xml_root(ret_xml)
-    if root is None:
-        return items
-    try:
-        extras_by_key: dict[tuple[str, str], deque[tuple[Optional[str], list[str]]]] = defaultdict(deque)
-        for node in root.xpath(".//item | .//entry")[:max_items]:
-            identity = _xml_item_identity(node)
-            if identity is None:
-                continue
-            extras = _extract_xml_item_extras(node)
-            if extras[0] or extras[1]:
-                extras_by_key[identity].append(extras)
-
-        for entry in items:
-            key = (
-                str(entry.get("title") or "").strip(),
-                str(entry.get("enclosure") or entry.get("link") or "").strip(),
-            )
-            queue = extras_by_key.get(key)
-            if not queue:
-                continue
-            subtitle, labels = queue.popleft()
-            if subtitle and not entry.get("subtitle"):
-                entry["subtitle"] = subtitle
-            if labels and not entry.get("labels"):
-                entry["labels"] = labels
-    finally:
-        del root
-    return items
-
-
 def _is_rich_rss_description(raw_text: str) -> bool:
     """
     判断 RSS 描述是否属于包含图片、表格、MediaInfo 或多段详情的正文而非单行副标题。
@@ -567,7 +498,7 @@ class RssHelper:
             return None
         if len(rust_items) > self.MAX_RSS_ITEMS:
             logger.warning(f"RSS条目过多: 超过{self.MAX_RSS_ITEMS}，仅处理前{self.MAX_RSS_ITEMS}个")
-        return _enrich_rust_rss_items(ret_xml, rust_items[:self.MAX_RSS_ITEMS], self.MAX_RSS_ITEMS)
+        return rust_items[:self.MAX_RSS_ITEMS]
 
     def parse(self, url: str, proxy: bool = False,
               timeout: Optional[int] = 15, headers: Optional[dict[str, str]] = None, ua: Optional[str] = None) -> Union[List[dict[str, Any]], None, bool]:

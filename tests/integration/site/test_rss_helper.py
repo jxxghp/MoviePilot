@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
+import app.application.rss as rss_module
 import app.chain.torrents as torrents_module
 from app.adapters.network.http import RequestUtils
 from app.adapters.system import rust as rust_accel
@@ -231,6 +232,73 @@ def test_rss_helper_extracts_labels_and_subtitle_in_both_parsers(engine):
     assert "labels" not in items[3]
     assert "subtitle" not in items[4]
     assert "labels" not in items[4]
+
+
+def test_rust_rss_path_does_not_build_a_second_lxml_tree(monkeypatch):
+    """
+    Rust 已返回显式副标题和标签时，RSS 快速路径不再重复创建 lxml XML 树。
+    """
+    xml = """<rss xmlns:torznab="http://torznab.com/schemas/2015/feed">
+      <channel><item>
+        <title>Clayface 2026</title>
+        <subtitle>泥面人 2026</subtitle>
+        <tags>官方,中字</tags>
+        <torznab:attr name="tag" value="特效" />
+        <link>https://example.com/1</link>
+      </item></channel>
+    </rss>"""
+
+    class FakeHttpPort:
+        """返回固定 RSS 文本的测试 HTTP 端口。"""
+
+        @staticmethod
+        def get(**_kwargs):
+            """返回成功的 RSS 响应。"""
+            return SimpleNamespace(
+                status_code=200,
+                content=xml.encode("utf-8"),
+                text=xml,
+                reason="OK",
+            )
+
+        @staticmethod
+        def decode_xml(response, **_kwargs):
+            """返回响应中的已解码 XML。"""
+            return response.text
+
+    class FakeBrowserPort:
+        """禁止该用例意外触发浏览器回退。"""
+
+        @staticmethod
+        def render(**_kwargs):
+            """报告不应发生的浏览器调用。"""
+            raise AssertionError("不应访问浏览器")
+
+    class RustParserPort:
+        """通过 Rust 适配器执行流式 RSS 解析。"""
+
+        @staticmethod
+        def parse(content, max_items):
+            """返回带显式扩展字段的 Rust 结果。"""
+            return rust_accel.parse_rss_items(content, max_items)
+
+    monkeypatch.setattr(
+        rss_module,
+        "_parse_xml_root",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("Rust RSS 快速路径不应二次解析 XML")
+        ),
+    )
+    configure_rss_ports(
+        http=FakeHttpPort(), browser=FakeBrowserPort(), parser=RustParserPort()
+    )
+    try:
+        items = RssHelper().parse("https://example.com/rss")
+    finally:
+        reset_rss_ports()
+
+    assert items[0]["subtitle"] == "泥面人 2026"
+    assert items[0]["labels"] == ["官方", "中字", "特效"]
 
 
 def test_extract_rss_torrent_metadata_handles_plain_and_rich_html_descriptions():
