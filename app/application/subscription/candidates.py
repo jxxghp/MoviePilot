@@ -116,8 +116,11 @@ class CacheCandidateIndex:
         """
         用候选在原快照中的位置建索引，允许旧数据夹有空条目。
         """
+        self._rust_index: Any = self._build_rust_index(candidates)
         self._identities: dict[tuple[str, str], list[int]] = {}
         self._titles: dict[int, tuple[str, ...]] = {}
+        if self._rust_index is not None:
+            return
         for position, context in enumerate(candidates):
             if not context:
                 continue
@@ -127,10 +130,81 @@ class CacheCandidateIndex:
             if not identities:
                 self._titles[position] = CandidateIndex.cache_titles(context)
 
+    @classmethod
+    def from_serialized(cls, payload: bytes) -> Optional["CacheCandidateIndex"]:
+        """
+        从 Rust 生成的紧凑字节串恢复索引，扩展不支持时返回空值。
+
+        :param payload: 缓存中保存的身份与标题索引字节串
+        :return: 可查询的索引实例；扩展缺失或数据损坏时返回 None
+        """
+        try:
+            import moviepilot_rust
+
+            loader = getattr(moviepilot_rust, "load_cache_candidate_index", None)
+            if not callable(loader):
+                return None
+            instance = cls.__new__(cls)
+            instance._rust_index = loader(payload)
+            instance._identities = {}
+            instance._titles = {}
+            return instance
+        except Exception:  # pylint: disable=broad-exception-caught
+            return None
+
+    def serialize(self) -> Optional[bytes]:
+        """
+        导出 Rust 紧凑索引，用于随站点压缩缓存一同持久化。
+
+        :return: 紧凑索引字节串；当前运行时不支持 Rust 索引时返回 None
+        """
+        if self._rust_index is None:
+            return None
+        try:
+            payload = self._rust_index.to_bytes()
+            return bytes(payload)
+        except Exception:  # pylint: disable=broad-exception-caught
+            return None
+
+    @staticmethod
+    def _build_rust_index(candidates: List[Context]) -> Any:
+        """
+        将单站候选的轻量身份和标题交给 Rust 保存，失败时保持 Python 兜底。
+
+        :param candidates: 当前站点的候选上下文
+        :return: Rust 索引句柄或 None
+        """
+        try:
+            import moviepilot_rust
+
+            builder = getattr(moviepilot_rust, "build_cache_candidate_index", None)
+            if not callable(builder):
+                return None
+            rows: list[tuple[list[tuple[str, str]], list[str]]] = []
+            for context in candidates:
+                if not context:
+                    rows.append(([], []))
+                    continue
+                identities = [
+                    (source, media_id)
+                    for source, media_id in CandidateIndex.context_identities(context)
+                ]
+                titles = list(CandidateIndex.cache_titles(context)) if not identities else []
+                rows.append((identities, titles))
+            return builder(rows)
+        except Exception:  # pylint: disable=broad-exception-caught
+            return None
+
     def positions(self, identity: Optional[tuple[str, str]], title: str) -> list[int]:
         """
         按原顺序返回身份命中或标题可能命中的候选位置。
         """
+        if self._rust_index is not None:
+            source, media_id = identity if identity is not None else (None, None)
+            try:
+                return list(self._rust_index.positions(source, media_id, title))
+            except Exception:  # pylint: disable=broad-exception-caught
+                return []
         known = self._identities.get(identity, []) if identity is not None else []
         if not title:
             return known

@@ -104,7 +104,14 @@ def test_video_refresh_migrates_legacy_snapshot_and_skips_unchanged_music(chain,
     chain.rss = Mock(return_value=[_torrent(1, seeders=5), _torrent(2)])
     _, contexts, fact = chain.refresh_site(_site(), stype="rss")
     assert _saved_files(chain) == [VIDEO_FILE]
-    assert all(isinstance(value, bytes) for value in chain._load_snapshot(VIDEO_FILE).cache.values())
+    assert all(
+        isinstance(value, bytes) or (
+            isinstance(value, tuple)
+            and len(value) == 2
+            and all(isinstance(item, bytes) for item in value)
+        )
+        for value in chain._load_snapshot(VIDEO_FILE).cache.values()
+    )
     assert chain.load_cache(VIDEO_FILE)["site2.example"] == [other]
     assert storage[MUSIC_FILE] is music_bytes
     assert _titles(contexts) == ["Resource 1-1", "Resource 1-2", "Resource 1-9"]

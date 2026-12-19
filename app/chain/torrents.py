@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 _SITE_CACHE_MAGIC = b"\x00MP-TORRENTS\x01"
 # 每个站点分别压缩，使用快速级别以减少缓存读写量。
 _SITE_COMPRESSION_LEVEL = 1
-_SiteCacheEntry = Union[bytes, List[Context]]
+_SiteCacheEntry = Union[bytes, tuple[bytes, bytes], List[Context]]
 
 
 class _CacheSnapshot(NamedTuple):
@@ -161,7 +161,7 @@ class TorrentsChain(ChainBase):
         if not self._is_torrent_cache(filename) or not isinstance(cache, dict):
             return super()._encode_cache(filename, cache)
         directory = {
-            domain: self._encode_site(entry) if isinstance(entry, list) else entry
+            domain: self._encode_site_entry(entry) if isinstance(entry, list) else entry
             for domain, entry in cache.items()
         }
         return _SITE_CACHE_MAGIC + pickle.dumps(directory)
@@ -206,6 +206,18 @@ class TorrentsChain(ChainBase):
         """
         return zlib.compress(pickle.dumps(candidates), level=_SITE_COMPRESSION_LEVEL)
 
+    @classmethod
+    def _encode_site_entry(cls, candidates: List[Context]) -> _SiteCacheEntry:
+        """
+        编码单站候选，并在 Rust 扩展支持时附带无需反序列化候选的紧凑索引。
+
+        :param candidates: 本站候选列表，保持原顺序
+        :return: 压缩候选字节，或压缩候选与 Rust 索引的二元组
+        """
+        payload = cls._encode_site(candidates)
+        index = CacheCandidateIndex(candidates).serialize()
+        return (payload, index) if index else payload
+
     @staticmethod
     def _decode_site(filename: str, domain: str, entry: _SiteCacheEntry) -> Optional[List[Context]]:
         """
@@ -218,8 +230,9 @@ class TorrentsChain(ChainBase):
         """
         if isinstance(entry, list):
             return entry
+        payload = entry[0] if isinstance(entry, tuple) else entry
         try:
-            candidates = pickle.loads(zlib.decompress(entry))
+            candidates = pickle.loads(zlib.decompress(payload))
             if not isinstance(candidates, list):
                 raise ValueError("站点候选必须是列表")
             return candidates
@@ -506,8 +519,14 @@ class TorrentsChain(ChainBase):
                 directory[domain] = previous.snapshot.cache[domain]
                 indexes[domain] = previous.indexes[domain]
                 continue
+            if isinstance(entry, tuple) and len(entry) == 2:
+                index = CacheCandidateIndex.from_serialized(entry[1])
+                if index is not None:
+                    directory[domain] = entry
+                    indexes[domain] = index
+                    continue
             contexts = self._decode_site(filename, domain, entry) or []
-            directory[domain] = entry if isinstance(entry, bytes) else self._encode_site(contexts)
+            directory[domain] = entry if isinstance(entry, bytes) else self._encode_site_entry(contexts)
             indexes[domain] = CacheCandidateIndex(contexts)
         return _CandidateSnapshot(_CacheSnapshot(directory, snapshot.digest), indexes)
 
@@ -1054,7 +1073,7 @@ class TorrentsChain(ChainBase):
                 updated = self._apply_recognition_updates(items, updates)
                 if updated:
                     changed += updated
-                    cache[domain] = self._encode_site(items)
+                    cache[domain] = self._encode_site_entry(items)
             if changed:
                 self.save_cache(cache, video_file, strict=True)
         return changed
