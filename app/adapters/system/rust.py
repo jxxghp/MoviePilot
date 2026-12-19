@@ -188,12 +188,15 @@ def parse_indexer_subtitles(
 
 def parse_rss_items(xml_text: str, max_items: int = 1000) -> Optional[List[dict[str, Any]]]:
     """
-    使用 Rust 解析 RSS/Atom 条目，不可用或异常时返回 None。
+    使用带显式副标题和标签提取的 Rust RSS 解析器，不可用时返回 None。
     """
     if not is_enabled():
         return None
+    parser = getattr(_moviepilot_rust, "parse_rss_items_with_extras_fast", None)
+    if not callable(parser):
+        return None
     try:
-        return cast(Optional[List[dict[str, Any]]], _moviepilot_rust.parse_rss_items_fast(xml_text, max_items))
+        return cast(Optional[List[dict[str, Any]]], parser(xml_text, max_items))
     except BaseException as err:
         _raise_non_rust_panic(err)
         logger.debug(f"Rust RSS解析失败，使用 Python 解析兜底：{err}")
