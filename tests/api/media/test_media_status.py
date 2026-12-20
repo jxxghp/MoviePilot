@@ -185,6 +185,61 @@ async def test_batch_status_mapping_uses_target_type_and_season(
 
 
 @pytest.mark.asyncio
+async def test_batch_status_whole_show_mapping_matches_specific_season(db, mapping_port):
+    """
+    来源季为 None 的整剧级关系按契约对任意具体季生效，季卡片应命中目标季入库与订阅。
+    """
+    db.add(MediaServerItem(
+        server="Emby-映射", item_id="mapped-s2", media_source=MediaSource.TMDB, media_id="230050",
+        item_type=MediaType.TV.value, seasoninfo={"2": [1]},
+    ))
+    db.add(Subscribe(
+        name="归还者的魔法要特别", type="电视剧", username="alice", season=2,
+        media_source=MediaSource.TMDB, media_id="230050", best_version=1,
+    ))
+    mapping_port.cached_mappings.return_value = (MediaMapping(
+        media_source=MediaSource.Bangumi, media_id="471844", type="tv", season=None,
+        tmdb_id=230050, tmdb_type="tv", tmdb_season=2,
+    ),)
+    result = await _read([
+        MediaStatusQuery(media_source=MediaSource.Bangumi, media_id="471844",
+                         title="归还者的魔法要特别 第二季", year="2026",
+                         mtype=MediaType.TV, season=2),
+    ])
+    assert result[0].item_id == "mapped-s2" and result[0].server == "Emby-映射"
+    assert result[0].subscribed is True and result[0].seasons == {2: "best_version"}
+    mapping_port.cached_mappings.assert_called_once_with({("bangumi", "471844")})
+    mapping_port.async_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_batch_status_exact_season_mapping_takes_precedence_over_wildcard(db, mapping_port):
+    """
+    同一来源同时存在具体季关系与整剧级关系时，具体季关系优先，不被通配行覆盖。
+    """
+    db.add(MediaServerItem(
+        server="Emby-映射", item_id="wildcard-target", media_source=MediaSource.TMDB, media_id="230050",
+        item_type=MediaType.TV.value, seasoninfo={"2": [1]},
+    ))
+    mapping_port.cached_mappings.return_value = (
+        MediaMapping(
+            media_source=MediaSource.Bangumi, media_id="471844", type="tv", season=2,
+            tmdb_id=999999, tmdb_type="tv", tmdb_season=2,
+        ),
+        MediaMapping(
+            media_source=MediaSource.Bangumi, media_id="471844", type="tv", season=None,
+            tmdb_id=230050, tmdb_type="tv", tmdb_season=2,
+        ),
+    )
+    result = await _read([
+        MediaStatusQuery(media_source=MediaSource.Bangumi, media_id="471844",
+                         title="来源名称", year="2026", mtype=MediaType.TV, season=2),
+    ])
+    # 精确季关系指向 999999 且本地无该条目，不应回退到通配行的 230050。
+    assert result[0].item_id is None and result[0].server is None
+
+
+@pytest.mark.asyncio
 async def test_batch_status_does_not_borrow_another_tmdb_season(db, mapping_port):
     """
     第二季映射不能借用仅有第一季的本地条目，也不能借用同名但不同 TMDB 身份的第二季。

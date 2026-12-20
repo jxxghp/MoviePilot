@@ -158,7 +158,11 @@ class _Mappings:
         if source == MediaSource.TMDB:
             return _Target(media_id, mtype, season)
         kind = "movie" if mtype == MediaType.MOVIE.value else "tv"
-        row = self._relations.get((source, media_id, kind, None if kind == "movie" else season))
+        relation_season = None if kind == "movie" else season
+        row = self._relations.get((source, media_id, kind, relation_season))
+        if row is None and kind == "tv" and season is not None:
+            # 整剧级关系的来源季为 None，按映射契约对任意具体季生效，具体季关系优先。
+            row = self._relations.get((source, media_id, kind, None))
         if row is None:
             return None
         if row.tmdb_type == "movie":
