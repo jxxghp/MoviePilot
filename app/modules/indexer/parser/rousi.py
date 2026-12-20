@@ -35,6 +35,42 @@ _HNR_APPEAL_TITLES = {
     "appeal_approved": "H&R 申诉已批准",
     "appeal_rejected": "H&R 申诉已驳回",
 }
+_NOTIFICATION_PAGE_LIMIT = 50
+
+
+def _coerce_notification_count(value: Any) -> Optional[int]:
+    """
+    安全转换通知接口的计数字段，兼容整数、数字字符串与异常响应信封。
+
+    网关异常或上游字段类型变化时，``unread_count``/``total`` 可能返回
+    ``"abc"``、``"3.0"``、对象或数组；直接 ``int()`` 会抛异常并击穿整站
+    用户资料刷新。无法可靠转换时返回 None，由调用方按实际条目数降级。
+
+    :param value: 接口返回的计数字段原始值
+    :return: 非负整数；无法可靠转换或为负数时返回 None
+    """
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return int(value) if value.is_integer() and value >= 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = int(text)
+        except ValueError:
+            try:
+                number = float(text)
+            except ValueError:
+                return None
+            if not number.is_integer() or number < 0:
+                return None
+            return int(number)
+        return parsed if parsed >= 0 else None
+    return None
 
 
 def _notification_field(item: dict[str, Any], key: str) -> str:
@@ -264,7 +300,7 @@ class RousiSiteUserInfo(SiteParserBase):
             proxies=get_runtime_setting("PROXY") if self._proxy else None,
         ).get_res(
             url=urljoin(self._base_url, "api/v1/me/notifications"),
-            params={"limit": 50, "offset": offset, "unread_only": "true"},
+            params={"limit": _NOTIFICATION_PAGE_LIMIT, "offset": offset, "unread_only": "true"},
             cookies=cookie,
         )
         if not res or res.status_code != 200:
@@ -287,18 +323,31 @@ class RousiSiteUserInfo(SiteParserBase):
         offset = 0
         notification_items: list[dict[str, Any]] = []
         unread_count: Optional[int] = None
+        count_warning_logged = False
         while True:
             payload = self.__get_notification_page(cookie, offset)
             if payload is None:
-                return (notification_items, unread_count) if unread_count is not None else ([], None)
+                # 首页失败保持空结果契约；后续页失败则保留已取条目。
+                return ([], None) if offset == 0 else (notification_items, unread_count)
             if unread_count is None:
-                unread_count = int(payload.get("unread_count") or 0)
+                unread_count = _coerce_notification_count(payload.get("unread_count"))
+                if unread_count is None and not count_warning_logged:
+                    logger.warning(
+                        "%s 通知 unread_count 字段无法解析，未读数按实际条目数降级",
+                        self._site_name,
+                    )
+                    count_warning_logged = True
             page_items = payload.get("items")
             if not isinstance(page_items, list) or not page_items:
                 break
             notification_items.extend(item for item in page_items if isinstance(item, dict))
             offset += len(page_items)
-            if offset >= int(payload.get("total") or 0):
+            total = _coerce_notification_count(payload.get("total"))
+            if total is not None and total > 0:
+                if offset >= total:
+                    break
+            elif len(page_items) < _NOTIFICATION_PAGE_LIMIT:
+                # total 缺失或非法时按本页是否取满判断末页，避免超过一页的未读被截断。
                 break
         return notification_items, unread_count
 
