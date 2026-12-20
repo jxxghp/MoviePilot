@@ -551,6 +551,42 @@ def test_open_admission_routes_public_agent_messages(
         post.assert_called_once()
 
 
+@pytest.mark.parametrize("status", [None, "pending"])
+@pytest.mark.parametrize("text", ["你好，介绍一下电影", "/ai 介绍一下电影"])
+def test_manual_admission_blocks_unauthorized_public_agent_messages(
+    channel_authorization, monkeypatch, status, text,
+):
+    """
+    人工审批模式下，未授权或待审批成员发送普通文本或 /ai 不得触发 Agent 推理。
+    """
+    from dataclasses import replace
+
+    service, configs, _ = channel_authorization
+    configs[0].interaction_policy = InteractionPolicy(
+        connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=1, admission="manual",
+    )
+    if status == "pending":
+        service.request("Telegram", "机器人A", "42", "成员")
+
+    chain = MessageChain()
+    monkeypatch.setattr(
+        chain, "runtime_config", replace(chain.runtime_config, ai_agent_enable=True, ai_agent_global=True),
+    )
+    agent = Mock(return_value=True)
+    post = Mock()
+    monkeypatch.setattr(chain, "_handle_ai_message", agent)
+    monkeypatch.setattr(chain, "post_message", post)
+
+    chain.handle_message(
+        NotificationChannel.Telegram, "机器人A", "42", "成员", text,
+        is_channel_admin=False, original_chat_id="42",
+    )
+
+    agent.assert_not_called()
+    post.assert_called_once()
+    assert "管理员授权" in post.call_args.args[0].title
+
+
 @pytest.mark.parametrize("text", ["#123456", "?930441", "+930441", "$930441", " \n#930441"])
 @pytest.mark.parametrize(("ai_enabled", "ai_global"), [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("member_status", ["missing", "pending", "member", "admin", "unmanaged"])
