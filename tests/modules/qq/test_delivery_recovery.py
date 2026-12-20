@@ -11,9 +11,11 @@ import pytest
 
 from app.application.messaging.delivery import (
     claim_notification_part,
+    collect_notification_preflight,
     freeze_notification_parts,
     merge_notification_progress,
     observe_notification_progress,
+    seal_notification_plan,
 )
 from app.modules.qqbot.module import QQBotModule
 from app.modules.qqbot.qqbot import QQBot
@@ -185,6 +187,85 @@ def test_qq_recovers_known_parts_and_only_falls_back_on_explicit_rejection(monke
             "first_timeout": ["第一段"],
         }
         assert [item["markdown"]["content"] for item in payloads] == expected[scenario]
+
+
+def test_qq_image_size_lookup_does_not_change_part_digest(monkeypatch):
+    """
+    预检和首次发送读取图片尺寸失败、重试时读取成功，分段摘要保持一致，重试按实际尺寸送达。
+    """
+    client = QQBot.__new__(QQBot)
+    client._ready = True
+    client._app_id = "fixture-app"
+    client._app_secret = "fixture-secret"
+    acknowledged = Mock(status_code=200, **{"json.return_value": {"id": "fixture-message"}})
+    limited = Mock(status_code=429, **{"json.return_value": {"code": 1}})
+    post = Mock(side_effect=[acknowledged, limited, acknowledged])
+    monkeypatch.setattr("app.modules.qqbot.api.RequestUtils", Mock(**{"return_value.post_res": post}))
+    monkeypatch.setattr("app.modules.qqbot.qqbot.get_access_token", lambda *_: "fixture-token")
+    image_size = Mock(return_value=None)
+    monkeypatch.setattr(QQBot, "_get_image_size", image_size)
+    config = NotificationConf(id="qq", name="qq", type="qqbot", enabled=True, identity_namespace="binding")
+    module = QQBotModule()
+    module._channel = NotificationChannel.QQ
+    monkeypatch.setattr(module, "get_configs", lambda: {"qq": config})
+    monkeypatch.setattr(module, "get_config", lambda _: config)
+    monkeypatch.setattr(module, "get_instance", lambda _: client)
+    monkeypatch.setattr(Message, "channel_text_chunks", lambda *_: ["第一段", "第二段"])
+    progress = {}
+    initial = True
+    planned_only = False
+
+    def observe(results):
+        """
+        保存当前认领取得的各分段结果。
+        """
+        nonlocal progress
+        progress = merge_notification_progress(progress, results)
+
+    def reserve(part, should_submit):
+        """
+        使用真实认领规则校验分段摘要。
+        """
+        nonlocal progress
+        result, progress = claim_notification_part(
+            progress, part, initial_attempt=initial, should_submit=should_submit, planned_only=planned_only,
+        )
+        return result
+
+    def freeze(parts):
+        """
+        预检结束后冻结完整分段清单。
+        """
+        nonlocal progress, planned_only
+        progress = seal_notification_plan(progress, parts)
+        planned_only = True
+
+    def deliver(*, preflight=False):
+        """
+        以 Outbox 的进度栅栏运行一次预检或实际派发。
+        """
+        message = Message(
+            channel=NotificationChannel.QQ, userid="group:room", title="下载", text="完整正文",
+            image="https://example.com/poster.jpg",
+        )
+        results = message.collect_delivery_results()
+        with observe_notification_progress(observe, reserve=reserve, freeze=freeze):
+            with collect_notification_preflight() if preflight else nullcontext():
+                module.post_message(message)
+        return [(item.status, item.code) for item in results]
+
+    deliver(preflight=True)
+    planned = {key: entry["content_digest"] for key, entry in progress.items() if isinstance(entry, dict)}
+    assert len(planned) == 2
+    assert deliver() == [("confirmed", None), ("retryable_failure", "qq_request_rejected")]
+    image_size.return_value = (1000, 1500)
+    initial = False
+    assert deliver() == [("confirmed", None), ("confirmed", None)]
+    assert {key: progress[key]["content_digest"] for key in planned} == planned
+    contents = [call.kwargs["json"]["markdown"]["content"] for call in post.call_args_list]
+    assert [content.split("\n\n")[1] for content in contents] == ["第一段", "第二段", "第二段"]
+    assert "![image #208px #320px](https://example.com/poster.jpg)" in contents[1]
+    assert "![image #341px #512px](https://example.com/poster.jpg)" in contents[2]
 
 
 @pytest.mark.parametrize(
