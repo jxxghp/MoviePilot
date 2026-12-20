@@ -12,6 +12,15 @@ class MediaMappingPort(Protocol):
     中心服务的可降级查询与共享能力，不向调用方暴露传输实现。
     """
 
+    def cached_mappings(self, identities: set[tuple[str, str]]) -> tuple[MediaMapping, ...]:
+        """
+        只读本机有效关系，包含指向共同 TMDB 身份的其它来源。不等待在途查询，也不补查中心。
+
+        :param identities: 当前批次影视条目的（来源，原生标识）集合
+        :return: 已确认的本地关系副本，调用方仍须核对类型与季号
+        """
+        ...
+
     def query(self, query: MediaMappingQuery) -> MediaMapping | None:
         """
         同步查询本地缓存或中心服务。

@@ -65,6 +65,8 @@ class SubscriptionQueryService:
         self._history_repository = history_repository
         self._identity_lookup = identity_lookup
         self._projection_records: Optional[list[SubscriptionSnapshot]] = None
+        self._media_identity_records: dict[tuple[MediaSource, str, Optional[str]], list[SubscribeView]] = {}
+        self._video_metadata_records: dict[tuple[str, Optional[int]], list[SubscriptionSnapshot]] = {}
 
     @staticmethod
     def _to_public_view(record: Any) -> SubscribeView:
@@ -174,16 +176,22 @@ class SubscriptionQueryService:
         """
         if self._async_repository is None:
             raise RuntimeError("异步订阅查询端口未注册")
+        cache_key = (media_source, str(media_id).strip(), music_type)
+        cached = self._media_identity_records.get(cache_key)
+        if cached is not None:
+            return list(cached)
         records = await self._async_repository.async_list_by_media_identity(
             media_source=media_source,
             media_id=media_id,
             music_type=music_type,
         )
-        return [
+        result = [
             self._to_public_view(record)
             for record in records
             if self._matches_music_type(record, music_type)
         ]
+        self._media_identity_records[cache_key] = result
+        return list(result)
 
     async def list_by_projected_identity(
         self,
@@ -219,10 +227,16 @@ class SubscriptionQueryService:
             raise RuntimeError("异步订阅查询端口未注册")
         if media_type not in (MediaType.MOVIE, MediaType.TV):
             return []
-        records = await self._async_repository.async_list_by_title(
-            title=title,
-            season=season,
-        )
+        cache_key = (title, season)
+        cached = self._video_metadata_records.get(cache_key)
+        if cached is None:
+            records = await self._async_repository.async_list_by_title(
+                title=title,
+                season=season,
+            )
+            self._video_metadata_records[cache_key] = records
+        else:
+            records = cached
         expected_year = str(year or "").strip()
         matching_type = [record for record in records if record.type == media_type.value]
         exact_year = [

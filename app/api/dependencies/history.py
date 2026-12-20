@@ -28,6 +28,7 @@ from app.application.mediaserver import (
     AsyncMediaServerQueryRepository,
     MediaServerQueryService,
 )
+from app.application.subscription.cards import CardLibraryPort, CardSubscriptionPort, MediaStatusService
 from app.application.transfer.execution import TransferExecutionRepository
 from app.chain.storage import StorageChain
 from app.runtime.events import eventmanager
@@ -48,6 +49,19 @@ def get_mediaserver_query_service(
             AsyncMediaServerQueryRepository,
             runtime.history.media_server_repository(db),
         )
+    )
+
+
+def get_media_status_service(
+    db: AsyncSession = Depends(get_async_session),
+    runtime: HostRuntime = Depends(get_host_runtime),
+) -> MediaStatusService:
+    """
+    卡片只绑定两个本地批量读取端口，不装配用于查询完整订阅的跨来源转换链。
+    """
+    return MediaStatusService(
+        library=cast(CardLibraryPort, runtime.history.media_server_repository(db)),
+        subscriptions=cast(CardSubscriptionPort, runtime.subscription.repository(db)),
     )
 
 

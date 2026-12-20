@@ -237,3 +237,62 @@ async def test_public_subscription_history_does_not_invent_album_progress() -> N
     [result] = await service.list_history(MediaType.MUSIC.value)
 
     assert result.completed_tracks is None
+
+
+@pytest.mark.asyncio
+async def test_media_identity_queries_are_cached_within_one_request() -> None:
+    """
+    同一批量状态请求中的媒体身份重复查询只访问一次仓储。
+    """
+    record = SubscriptionSnapshot(
+        id=41,
+        name="缓存电影",
+        type=MediaType.MOVIE.value,
+        media_source=MediaSource.TMDB,
+        media_id="41",
+    )
+    repository = Mock()
+    repository.async_list_by_media_identity = AsyncMock(return_value=[record])
+    service = SubscriptionQueryService(repository, async_repository=repository)
+
+    first = await service.list_by_media_identity(MediaSource.TMDB, "41")
+    second = await service.list_by_media_identity(MediaSource.TMDB, " 41 ")
+
+    assert [item.id for item in first] == [41]
+    assert [item.id for item in second] == [41]
+    repository.async_list_by_media_identity.assert_awaited_once_with(
+        media_source=MediaSource.TMDB,
+        media_id="41",
+        music_type=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_video_metadata_cache_keeps_year_and_type_filters_independent() -> None:
+    """
+    标题仓储结果可复用，但不同媒体类型和年份仍按调用参数独立筛选。
+    """
+    repository = Mock()
+    repository.async_list_by_title = AsyncMock(
+        return_value=[
+            SubscriptionSnapshot(id=51, name="同名", year="2024", type=MediaType.MOVIE.value),
+            SubscriptionSnapshot(id=52, name="同名", year="2024", type=MediaType.TV.value, season=1),
+            SubscriptionSnapshot(id=53, name="同名", year=None, type=MediaType.MOVIE.value),
+        ],
+    )
+    service = SubscriptionQueryService(repository, async_repository=repository)
+
+    movies_2024 = await service.list_by_video_metadata(
+        title="同名", year="2024", media_type=MediaType.MOVIE,
+    )
+    movies_2025 = await service.list_by_video_metadata(
+        title="同名", year="2025", media_type=MediaType.MOVIE,
+    )
+    tv_2024 = await service.list_by_video_metadata(
+        title="同名", year="2024", media_type=MediaType.TV,
+    )
+
+    assert [item.id for item in movies_2024] == [51, 53]
+    assert [item.id for item in movies_2025] == [53]
+    assert [item.id for item in tv_2024] == [52]
+    repository.async_list_by_title.assert_awaited_once_with(title="同名", season=None)

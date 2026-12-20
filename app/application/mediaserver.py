@@ -367,6 +367,7 @@ class MediaServerQueryService:
         使用显式媒体服务器查询端口初始化服务。
         """
         self._repository = repository
+        self._item_cache: dict[tuple[object, ...], Optional[MediaServerItemRef]] = {}
 
     async def find_item_id(
             self,
@@ -422,6 +423,9 @@ class MediaServerQueryService:
         :param season: 要求本地缓存包含的季号，None 表示不限定季
         :return: 取自同一条缓存记录的服务器名称与条目标识；未命中时为 None
         """
+        cache_key = (title, str(year) if year is not None else None, mtype, media_source, media_id, season)
+        if cache_key in self._item_cache:
+            return self._item_cache[cache_key]
         found = await self._repository.async_get_item_ref(
             title=title,
             year=year,
@@ -431,9 +435,12 @@ class MediaServerQueryService:
             season=season,
         )
         if found is None:
+            self._item_cache[cache_key] = None
             return None
         server, item_id = found
-        return MediaServerItemRef(server=server, item_id=item_id)
+        result = MediaServerItemRef(server=server, item_id=item_id)
+        self._item_cache[cache_key] = result
+        return result
 
 
 class MediaServerIdentityHelper:
