@@ -954,7 +954,15 @@ class MessageChain(ChainBase):
                 ):
                     return True
                 if member is None or member.status == "pending":
-                    if self._can_offer_public_agent_reply(text, callback_data):
+                    # manual / manual_rules connections must not route unauthorized users into
+                    # public Agent inference unless a rule grants agent_chat or schedule.
+                    if self._can_offer_public_agent_reply(text, callback_data) and (
+                        policy is None
+                        or bool(
+                            service.context_scopes(config, str(userid))
+                            & {"agent_chat", "schedule"}
+                        )
+                    ):
                         # 公共资料继续允许查询，业务 API 仍在执行边界要求已批准授权。
                         return False
                 self.post_message(Message(
