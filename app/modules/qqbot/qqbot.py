@@ -10,7 +10,7 @@ import threading
 from collections import deque
 from functools import partial
 from time import monotonic
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from cachetools import LRUCache
 
@@ -406,6 +406,23 @@ class QQBot:
         return display_width, display_height
 
     @staticmethod
+    def _image_display_size(image: Optional[str]) -> Tuple[int, int]:
+        """
+        读取 HTTP(S) 图片像素并换算为 QQ Markdown 展示尺寸。
+
+        :param image: 图片地址
+        :return: 展示宽高；非 HTTP(S) 地址或读取失败时返回默认尺寸
+        """
+        img_url = (image or "").strip()
+        if not img_url.startswith(("http://", "https://")):
+            return _DEFAULT_IMAGE_SIZE
+        size = QQBot._get_image_size(img_url)
+        w, h = QQBot._fit_image_size(size)
+        if size:
+            logger.debug(f"QQ Bot 图片尺寸: {size[0]}x{size[1]} -> {w}x{h} - {img_url[:60]}...")
+        return w, h
+
+    @staticmethod
     def _escape_markdown(text: str) -> str:
         """
         转义 Markdown 特殊字符；保留圆括号，避免 QQ 误解析转义后的括号。
@@ -424,6 +441,7 @@ class QQBot:
             image: Optional[str] = None,
             link: Optional[str] = None,
             formatted_text: Optional[str] = None,
+            image_size: Optional[Tuple[int, int]] = None,
     ) -> tuple[str, bool]:
         """
         将通知标题、正文、图片和链接拼接为 QQ Markdown。
@@ -433,6 +451,7 @@ class QQBot:
         :param image: 图片地址；HTTP(S) 图片会附带受限展示尺寸
         :param link: 可选详情链接
         :param formatted_text: 已格式化正文，非空时优先于 text 且不再转义
+        :param image_size: 已确定的图片展示尺寸；为空时实时读取图片计算
         :return: 正文及是否包含非空内容的二元组
         """
         parts = []
@@ -450,10 +469,7 @@ class QQBot:
             # 这里使用展示尺寸而非原图尺寸，避免竖版海报被 QQ 客户端塞进固定区域时变形。
             img_url = (image or "").strip()
             if img_url and (img_url.startswith("http://") or img_url.startswith("https://")):
-                size = QQBot._get_image_size(img_url)
-                w, h = QQBot._fit_image_size(size)
-                if size:
-                    logger.debug(f"QQ Bot 图片尺寸: {size[0]}x{size[1]} -> {w}x{h} - {img_url[:60]}...")
+                w, h = image_size or QQBot._image_display_size(img_url)
                 parts.append(f"![image #{w}px #{h}px]({img_url})")
             elif img_url:
                 parts.append(img_url)
@@ -573,8 +589,9 @@ class QQBot:
             return False
         address = f"group:{target}" if is_group else f"user:{target}"
         texts: Sequence[str | None] = formatted_texts if formatted_texts else (None,)
+        # 分段摘要固定按默认图片尺寸渲染，实际尺寸在提交时读取，避免预检和重试的读图结果改变摘要。
         bodies = [
-            self._format_message_markdown(title, text, image, link, formatted_text)[0]
+            self._format_message_markdown(title, text, image, link, formatted_text, image_size=_DEFAULT_IMAGE_SIZE)[0]
             for formatted_text in texts
         ]
         if not all(bodies):
@@ -584,12 +601,25 @@ class QQBot:
         parts = tuple((address, i, json.dumps([body, plain if i == 0 else ""], ensure_ascii=False))
                       for i, body in enumerate(bodies))
         plan(parts)
+        display_size: list[Tuple[int, int]] = []
+
+        def render(formatted_text: str | None) -> str:
+            """
+            真正提交前才读取图片尺寸，同一轮的各分段复用首次读取结果。
+            """
+            if not display_size:
+                display_size.append(self._image_display_size(image))
+            return self._format_message_markdown(
+                title, text, image, link, formatted_text, image_size=display_size[0],
+            )[0]
+
         confirmed = True
         covered = False
-        for (_, index, signature), body in zip(parts, bodies):
+        for (_, index, signature), formatted_text in zip(parts, texts):
             outcome, code = part_sender(
                 address, index, signature, confirmed,
-                partial(self._submit_tracked_part, target, is_group, body, plain if index == 0 else "", covered),
+                partial(self._submit_tracked_part, target, is_group, partial(render, formatted_text),
+                        plain if index == 0 else "", covered),
             )
             receipt(address, index, outcome, code)
             confirmed = confirmed and outcome == "confirmed"
@@ -597,10 +627,10 @@ class QQBot:
         return confirmed
 
     def _submit_tracked_part(
-        self, target: str, is_group: bool, body: str, plain: str, covered: bool,
+        self, target: str, is_group: bool, render: Callable[[], str], plain: str, covered: bool,
     ) -> DeliveryPartOutcome:
         """
-        提交单个分段。第一段的完整纯文本回退成功后，余下分段无需再发。
+        提交单个分段，Markdown 正文在提交时才渲染。第一段的完整纯文本回退成功后，余下分段无需再发。
         """
         if covered:
             return "confirmed", "plain_fallback_covered"
@@ -608,7 +638,7 @@ class QQBot:
             token = get_access_token(self._app_id, self._app_secret)
         except Exception:
             return "retryable_failure", "qq_token_unavailable"
-        result = proactive_message_outcome(token, target, is_group, body, None, False)
+        result = proactive_message_outcome(token, target, is_group, render(), None, False)
         if plain and result[1] == "markdown_denied":
             return proactive_message_outcome(token, target, is_group, plain, None, True)
         return result
