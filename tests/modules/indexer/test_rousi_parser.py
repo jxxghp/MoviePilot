@@ -151,3 +151,85 @@ def test_notification_request_failure_does_not_raise(parser, monkeypatch):
 
     assert parser.message_unread == 0
     assert parser.message_unread_contents == []
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (3, 3),
+        (0, 0),
+        (True, 1),
+        (5.0, 5),
+        ("5", 5),
+        (" 7 ", 7),
+        ("3.0", 3),
+        ("", None),
+        (None, None),
+        ("abc", None),
+        ({}, None),
+        ([1], None),
+        (-1, None),
+        (-2, None),
+    ],
+)
+def test_coerce_notification_count(value, expected):
+    """
+    计数字段安全转换：整数/数字字符串可用，畸形值降级为 None 而非抛异常。
+    """
+    assert rousi._coerce_notification_count(value) == expected
+
+
+def test_malformed_counts_do_not_raise_and_fallback_to_items(parser, monkeypatch):
+    """
+    unread_count/total 为畸形值时不得击穿通知解析，未读数按实际条目数降级。
+    """
+    item = {
+        "id": "n-bad-count",
+        "kind": "torrent_reseed_requested",
+        "torrent_title": "示例电影",
+        "created_at": "2026-12-18T12:00:00Z",
+        "read_at": None,
+    }
+    client = Mock()
+    client.get_res.return_value = _response({
+        "items": [item],
+        "total": "abc",
+        "unread_count": {"unexpected": True},
+    })
+    monkeypatch.setattr(rousi, "RequestUtils", Mock(return_value=client))
+
+    parser._pase_unread_msgs()
+
+    assert parser.message_unread == 1
+    assert len(parser.message_unread_contents) == 1
+    assert parser.message_unread_contents[0][3] == "rousi-notification:n-bad-count"
+
+
+def test_missing_total_paginates_until_short_page(parser, monkeypatch):
+    """
+    total 缺失时按页大小判断末页，超过一页的未读通知不得只取首页。
+    """
+    def _items(start, count):
+        return [
+            {
+                "id": f"n-{start + index}",
+                "kind": "ratio_watch",
+                "ratio_watch_status": "warning",
+                "created_at": "2026-12-18T10:00:00Z",
+                "read_at": None,
+            }
+            for index in range(count)
+        ]
+
+    client = Mock()
+    client.get_res.side_effect = [
+        _response({"items": _items(0, 50)}),
+        _response({"items": _items(50, 2)}),
+    ]
+    monkeypatch.setattr(rousi, "RequestUtils", Mock(return_value=client))
+
+    parser._pase_unread_msgs()
+
+    assert client.get_res.call_count == 2
+    assert parser.message_unread == 52
+    assert len(parser.message_unread_contents) == 52
