@@ -550,7 +550,9 @@ Call the gateway with this shape:
 Disabled recommendations return `disabled` immediately. `force=true` takes precedence over
 the read-only flag and loads candidates to start a new task.
 The browser endpoints `/media/status` and `/subscribe/calendar` are outside the Agent
-operation catalog; do not invent gateway calls for them.
+operation catalog. Do not invent gateway calls for them. Card status uses only local
+library records, visible subscriptions and locally cached mappings. A missing card match
+does not rule out a cross-source match in an explicit subscription lookup.
 
 Select the operation for the task first, then send only fields declared by that operation. Common verification contracts are:
 

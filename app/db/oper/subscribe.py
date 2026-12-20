@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, List, Optional, Tuple, cast
 
 from sqlalchemy import delete as sqlalchemy_delete
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.dml import Insert
 
+from app.application.subscription.cards import SubscriptionCandidate
 from app.application.subscription.contract import SubscribeDeletionCandidate, SubscriptionIdentityConflictError
 from app.db.base import DbOper
 from app.db.models.subscribe import Subscribe, subscription_identity_key
@@ -551,6 +552,36 @@ class SubscribeOper(DbOper):
         获取订阅
         """
         return await self._execute_async_query(lambda session: Subscribe.async_get(session, sid))
+
+    async def async_card_subscriptions(
+        self, media_ids: set[str], titles: set[str], *, username: Optional[str], owner_identity: Optional[str],
+    ) -> list[SubscriptionCandidate]:
+        """
+        将可见范围下推到数据库，避免装载所有活动订阅及不参与匹配的配置、进度。
+
+        :param media_ids: 当前批次的原生标识和本地跨源别名
+        :param titles: 可用于影视回退的标题
+        :param username: 无稳定身份时兼容旧主体，管理员传 None
+        :param owner_identity: 已认证主体的稳定身份，空字符串拒绝查询
+        :return: 仅当前用户可见的轻量候选
+        """
+        if not media_ids and not titles:
+            return []
+        row = Subscribe
+        statement = select(
+            row.media_source, row.media_id, row.name, row.year, row.type, row.season,
+            row.music_type, row.episode_group, row.best_version, row.best_version_full,
+        ).where(or_(row.media_id.in_(media_ids), row.name.in_(titles))).order_by(row.id)
+        if owner_identity is not None:
+            if not owner_identity:
+                return []
+            statement = statement.where(row.owner_identity == owner_identity)
+        elif username is not None:
+            if not username:
+                return []
+            statement = statement.where(row.owner_identity.is_(None), row.username == username)
+        rows = await self._execute_async_query(lambda session: session.execute(statement))
+        return [SubscriptionCandidate(*candidate) for candidate in rows]
 
     async def async_list_by_media_identity(
         self,

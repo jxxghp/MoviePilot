@@ -25,6 +25,7 @@ from app.application.outbox import (
     OutboxLeaseLostError,
 )
 from app.application.subscription.activity import lifecycle_activity
+from app.application.subscription.cards import SubscriptionCandidate
 from app.application.subscription.contract import (
     AfterCommitEffect as TypedAfterCommitEffect,
 )
@@ -959,6 +960,22 @@ class SessionSubscriptionRepository:
             state=state,
             username=username,
             mtype=mtype, owner_identity=owner_identity,
+        )
+
+    async def async_card_subscriptions(
+        self, media_ids: set[str], titles: set[str], *, username: Optional[str], owner_identity: Optional[str],
+    ) -> builtins.list[SubscriptionCandidate]:
+        """
+        复用请求会话一次读取当前用户可见的卡片候选，不投影完整订阅快照。
+
+        :param media_ids: 批内媒体和已知别名标识
+        :param titles: 影视提示回退标题
+        :param username: 旧主体的用户名，管理员传 None
+        :param owner_identity: 已认证主体的稳定身份
+        :return: 已过滤归属的轻量候选
+        """
+        return await self._async_repository().async_card_subscriptions(
+            media_ids, titles, username=username, owner_identity=owner_identity,
         )
 
     async def async_list_by_media_identity(

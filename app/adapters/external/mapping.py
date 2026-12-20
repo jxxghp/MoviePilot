@@ -14,6 +14,7 @@ from app.runtime.loop import main_loop_registry
 from app.runtime.settings import get_runtime_setting
 from app.runtime.tasks import get_task_registry
 from app.schemas.mapping import MediaMapping, MediaMappingQuery
+from app.schemas.types import MediaSource
 
 # 查询总预算包含 DNS、重定向、连接、读取和传输层重试。
 QUERY_TIMEOUT = 0.8
@@ -73,6 +74,27 @@ class MediaMappingClient:
         self._cache.move_to_end(key)
         while len(self._cache) > CACHE_LIMIT:
             self._cache.popitem(last=False)
+
+    def cached_mappings(self, identities: set[tuple[str, str]]) -> tuple[MediaMapping, ...]:
+        """
+        从当前中心的有界缓存取出已知关系，不等待网络、刷新缓存或触发上报。
+
+        :param identities: 卡片来源与标识对，允许 TMDB 作为反查起点
+        :return: 卡片以及同一 TMDB 目标的其它来源关系，排除负缓存和过期值
+        """
+        url = self._url()
+        if not url or not identities:
+            return ()
+        prefix = url + ":"
+        with self._lock:
+            now = time.monotonic()
+            cached = [
+                value for key, (expires, value) in self._cache.items()
+                if value is not None and expires > now and key.startswith(prefix)
+            ]
+        targets = {media_id for source, media_id in identities if source == MediaSource.TMDB}
+        targets.update(str(item.tmdb_id) for item in cached if (item.media_source, item.media_id) in identities)
+        return tuple(item.model_copy() for item in cached if str(item.tmdb_id) in targets)
 
     async def _request(self, url: str, payload: dict[str, Any], *, report: bool = False) -> MediaMapping | None:
         """

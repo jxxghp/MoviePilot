@@ -7,7 +7,7 @@ from typing import Annotated, Any, List, Optional, Union, cast
 from uuid import UUID
 
 from fastapi import Body, Depends, HTTPException, Query
-from pydantic import BeforeValidator, ValidationError
+from pydantic import BeforeValidator
 
 from app.adapters.web.security.access import verify_apitoken, verify_token
 from app.api.context import get_classification_runtime
@@ -16,8 +16,7 @@ from app.api.dependencies.auth import (
     get_current_active_user_async,
     require_web_operation,
 )
-from app.api.dependencies.history import get_mediaserver_query_service
-from app.api.dependencies.subscription import get_subscription_query_service
+from app.api.dependencies.history import get_media_status_service
 from app.api.principal import ApiPrincipal
 from app.api.response import (
     CompatibleCountParam,
@@ -26,7 +25,6 @@ from app.api.response import (
 )
 from app.application.classification.runtime import ClassificationRuntime
 from app.application.configuration import get_api_runtime_config_snapshot
-from app.application.mediaserver import MediaServerItemRef, MediaServerQueryService
 from app.application.module import get_module_manager
 from app.application.server.lookup import (
     MediaMappingLookupBusy,
@@ -35,8 +33,7 @@ from app.application.server.lookup import (
     get_media_mapping_lookup,
 )
 from app.application.server.mapping import get_media_mapping_port
-from app.application.subscription.contract import SubscriptionIdentity
-from app.application.subscription.query import SubscriptionQueryService
+from app.application.subscription.cards import MediaStatusService
 from app.chain.media import MediaChain
 from app.chain.scraping import ScrapingChain
 from app.chain.tmdb import TmdbChain
@@ -123,128 +120,23 @@ async def match_media_mapping(
 @router.post("/status", summary="批量查询本地入库与订阅状态", response_model=list[MediaStatusResult])
 async def media_status(
     items: Annotated[list[MediaStatusQuery], Body(min_length=1, max_length=50, description="按展示顺序提交的媒体，最多 50 项")],
-    library: MediaServerQueryService = Depends(get_mediaserver_query_service),
-    subscriptions: SubscriptionQueryService = Depends(get_subscription_query_service),
+    service: MediaStatusService = Depends(get_media_status_service),
     current_user: ApiPrincipal = Depends(get_current_active_user_async),
 ) -> list[MediaStatusResult]:
     """
-    在单次请求内查询卡片状态，顺序复用请求级数据库会话，不访问外部媒体服务器。
+    批量读取本地媒体库、当前用户可见订阅和本机已有关系，不请求外部服务。
 
     :param items: 当前可见卡片的身份与匹配元数据，最多 50 项
-    :param library: 本地媒体库查询服务
-    :param subscriptions: 订阅查询服务
-    :param current_user: 当前用户，普通用户只能看到自己的订阅
-    :return: 与输入同序的入库标识、所属服务器、订阅状态及各季模式，不返回完整订阅
+    :param service: 共享当前请求会话的本地批量查询服务
+    :param current_user: 已认证主体，仅管理员可查看全部用户的状态
+    :return: 与输入同序的入库标识、所属服务器、订阅状态及各季模式
     """
-    return [await _query_media_status(item, library, subscriptions, current_user) for item in items]
-
-
-async def _find_mapped_library_item(
-    item: MediaStatusQuery,
-    library: MediaServerQueryService,
-    season: Optional[int],
-) -> Optional[MediaServerItemRef]:
-    """
-    原来源未入库时，用已有 TMDB 关系再次查询本地媒体库，不执行名称匹配或读取媒体详情。
-
-    目标类型与季号以映射为准；目标季未知时保留请求季约束，第零季也是有效季号。
-    来源标题和年份不属于 TMDB 身份，不能带入回退查询。
-
-    :param item: 未命中的卡片身份及影视类型
-    :param library: 只访问本地缓存的媒体库查询服务
-    :param season: 请求显式指定或从标题解析的来源季号
-    :return: 映射目标在本地缓存中的条目；无有效关系或目标未入库时为 None
-    """
-    if (item.media_source is None or item.media_source == MediaSource.TMDB or not item.media_id
-            or item.mtype not in (MediaType.MOVIE, MediaType.TV)):
-        return None
     port = get_media_mapping_port()
-    if port is None:
-        return None
-    try:
-        query = MediaMappingQuery(
-            media_source=item.media_source, media_id=item.media_id,
-            type="movie" if item.mtype == MediaType.MOVIE else "tv",
-            season=season if item.mtype == MediaType.TV else None,
-        )
-    except ValidationError:
-        # 卡片身份协议更宽，不能因共享关系不支持其 ID 或季号而使整个批次失败。
-        return None
-    mapping = await port.async_query(query)
-    if mapping is None:
-        return None
-    target_type = MediaType.MOVIE if mapping.tmdb_type == "movie" else MediaType.TV
-    target_season = mapping.tmdb_season if mapping.tmdb_season is not None else season
-    return await library.find_item(
-        media_source=MediaSource.TMDB, media_id=str(mapping.tmdb_id), mtype=target_type.value,
-        season=target_season if target_type == MediaType.TV else None,
-    )
-
-
-async def _query_media_status(
-    item: MediaStatusQuery,
-    library: MediaServerQueryService,
-    subscriptions: SubscriptionQueryService,
-    current_user: ApiPrincipal,
-) -> MediaStatusResult:
-    """
-    入库未命中时复用已有 TMDB 关系，保留标题、年份回退与订阅 owner 限制。
-
-    :param item: 单个媒体的稳定身份与回退元数据
-    :param library: 只访问本地数据库的媒体库查询服务
-    :param subscriptions: 订阅查询服务
-    :param current_user: 决定订阅 owner 范围的当前主体
-    :return: 单个媒体的轻量状态；条目标识和服务器名来自同一缓存记录
-    """
-    metadata = MetaInfo(item.title) if item.title else None
-    title = metadata.name if metadata else None
-    season = item.season if item.season is not None else metadata.begin_season if metadata else None
-    media_item = None
-    if item.mtype != MediaType.MUSIC:
-        media_item = await library.find_item(
-            title=title, year=item.year, mtype=item.mtype.value if item.mtype else None,
-            media_source=item.media_source, media_id=item.media_id, season=season,
-        )
-        if media_item is None:
-            media_item = await _find_mapped_library_item(item, library, season)
-    candidates = []
-    if item.media_source and item.media_id:
-        candidates = await subscriptions.list_by_media_identity(item.media_source, item.media_id, item.music_type)
-    accessible = [
-        record for record in candidates
-        if current_user.is_superuser or (bool(record.username) and record.username == current_user.name)
-    ]
-    if item.mtype is not None:
-        accessible = [record for record in accessible if record.type == item.mtype.value]
-    matched = [record for record in accessible if season is None or record.season == season]
-    if (not matched and item.media_source and item.media_id
-            and item.mtype is not None and item.mtype in (MediaType.MOVIE, MediaType.TV)):
-        projected = await subscriptions.list_by_projected_identity(
-            SubscriptionIdentity(
-                media_source=item.media_source, media_id=item.media_id, type=item.mtype.value,
-                season=season,
-            ),
-            username=None if current_user.is_superuser else current_user.name,
-        )
-        accessible.extend(projected)
-        matched = [record for record in accessible if season is None or record.season == season]
-    if not matched and title and item.mtype in (MediaType.MOVIE, MediaType.TV):
-        fallback = await subscriptions.list_by_video_metadata(
-            title=title, year=item.year, media_type=item.mtype, season=season,
-        )
-        matched = [
-            record for record in fallback
-            if current_user.is_superuser or (bool(record.username) and record.username == current_user.name)
-        ]
-    return MediaStatusResult(
-        item_id=media_item.item_id if media_item else None,
-        server=media_item.server if media_item else None,
-        subscribed=bool(matched),
-        seasons={
-            record.season: "normal" if not record.best_version else "best_version_full" if record.best_version_full else "best_version"
-            for record in accessible
-            if record.type == MediaType.TV.value and record.season is not None
-        },
+    return await service.query(
+        items,
+        username=None if current_user.is_superuser else current_user.name,
+        owner_identity=None if current_user.is_superuser else getattr(current_user, "notification_identity", None),
+        cached_mappings=port.cached_mappings if port is not None else None,
     )
 
 

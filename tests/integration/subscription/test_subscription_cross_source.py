@@ -8,8 +8,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.api.endpoints.media import media_status
+from app.api.endpoints import media
 from app.api.endpoints.subscribe import subscribe_media_identity
+from app.application.subscription.cards import MediaStatusService, SubscriptionCandidate
 from app.application.subscription.contract import SubscriptionIdentity, SubscriptionSnapshot
 from app.application.subscription.lookup import SubscriptionIdentityLookup
 from app.application.subscription.query import SubscriptionQueryService
@@ -25,6 +26,7 @@ from app.db.session import SessionFactory, async_session_scope
 from app.db.uow import SqlAlchemyAsyncUnitOfWork
 from app.domain.context import MediaInfo
 from app.domain.metainfo import MetaInfo
+from app.schemas.mapping import MediaMapping
 from app.schemas.media import MediaStatusQuery
 from app.schemas.types import MediaSource, MediaType
 
@@ -288,7 +290,7 @@ async def test_batch_skips_duplicate_season_and_creates_remaining_season(db, pro
 
 
 @pytest.mark.asyncio
-async def test_detail_and_card_status_use_projection_before_title_fallback(projection):
+async def test_detail_and_card_status_use_projection_before_title_fallback(projection, monkeypatch):
     """
     详情与卡片在标题不同、未提供年份时也能显示已订阅，并保留当前用户及季模式。
     """
@@ -302,10 +304,26 @@ async def test_detail_and_card_status_use_projection_before_title_fallback(proje
     result = await subscribe_media_identity("259140", MediaSource.TMDB, season=2, title="新來源標題",
                                             mtype=MediaType.TV, query=query, current_user=actor)
     assert result.id == 73
-    statuses = await media_status([
+    # 完整详情允许转换，卡片只读已确认关系，不能再次拉取详情。
+    _, asynchronous, _ = projection
+    asynchronous.assert_awaited_once()
+    local = MediaMapping(media_source=MediaSource.Bangumi, media_id="637802",
+                         type="tv", season=2, tmdb_id=259140, tmdb_type="tv", tmdb_season=2)
+    cached = Mock(return_value=(local,))
+    monkeypatch.setattr(media, "get_media_mapping_port", lambda: SimpleNamespace(cached_mappings=cached))
+    candidate = SubscriptionCandidate(
+        "bangumi", "637802", record.name, record.year, record.type, 2, None, None, 0, 0,
+    )
+    subscriptions = SimpleNamespace(async_card_subscriptions=AsyncMock(return_value=[candidate]))
+    service = MediaStatusService(SimpleNamespace(async_card_items=AsyncMock(return_value=[])), subscriptions)
+    statuses = await media.media_status([
         MediaStatusQuery(media_source=MediaSource.TMDB, media_id="259140", season=2, mtype=MediaType.TV),
-    ], SimpleNamespace(find_item=AsyncMock(return_value=None)), query, actor)
+    ], service, actor)
     assert statuses[0].subscribed is True and statuses[0].seasons == {2: "normal"}
+    subscriptions.async_card_subscriptions.assert_awaited_once_with(
+        {"259140", "637802"}, set(), username="alice", owner_identity=None,
+    )
+    asynchronous.assert_awaited_once()
     repository.async_list_by_title.assert_not_awaited()
     repository.async_list.assert_awaited_once()
 

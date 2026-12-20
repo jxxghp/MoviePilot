@@ -4,9 +4,11 @@
 
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
 
+from sqlalchemy import literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
+from app.application.subscription.cards import LibraryCandidate
 from app.db.base import DbOper
 from app.db.models.mediaserver import MediaServerItem
 
@@ -259,6 +261,32 @@ class MediaServerOper(DbOper):
         if not item:
             return None
         return str(item.item_id)
+
+    async def async_card_items(
+        self, media_ids: set[str], titles: set[str], include_seasons: bool,
+    ) -> list[LibraryCandidate]:
+        """
+        用标识和标题索引一次读取候选集。无需选季时跳过可能很大的季集 JSON。
+
+        :param media_ids: 卡片标识与本机已知的 TMDB 目标标识
+        :param titles: 需要回退的标题集合
+        :param include_seasons: 本批是否需检查季号
+        :return: 按主键排序的轻量媒体库候选
+        """
+        if not media_ids and not titles:
+            return []
+        item = MediaServerItem
+        statement = select(
+            item.media_source, item.media_id, item.title, item.year, item.item_type, item.server, item.item_id,
+            item.seasoninfo if include_seasons else literal(None),
+        ).where(or_(item.media_id.in_(media_ids), item.title.in_(titles))).order_by(item.id)
+        rows = await self._execute_async_query(lambda session: session.execute(statement))
+        return [
+            LibraryCandidate(source, media_id, title, year, mtype, server or "", item_id,
+                             frozenset(str(key) for key in seasons or ()))
+            for source, media_id, title, year, mtype, server, item_id, seasons in rows
+            if item_id
+        ]
 
     async def async_get_item_id(self, **kwargs: Any) -> Optional[str]:
         """

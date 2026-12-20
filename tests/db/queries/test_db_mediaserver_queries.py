@@ -432,6 +432,22 @@ def test_oper_season_lookup_accepts_json_string_keys(db):
     asyncio.run(check())
 
 
+def test_async_card_items_skips_query_when_identities_and_titles_are_empty(db, monkeypatch):
+    """
+    标识和标题都为空时卡片候选查询直接返回，不执行无意义的全表条件查询。
+    """
+    async def fail_query(_self, _operation):
+        """
+        空集合不应进入数据库查询路径。
+        """
+        raise AssertionError("空集合不应查询媒体库")
+
+    monkeypatch.setattr(MediaServerOper, "_execute_async_query", fail_query)
+    assert db.run_async_session(
+        lambda session: MediaServerOper(session).async_card_items(set(), set(), True)
+    ) == []
+
+
 def test_item_ref_reads_server_from_the_matched_row(db):
     """
     两台服务器条目标识重号时，返回的服务器名称必须来自命中的那一行。

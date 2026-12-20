@@ -315,3 +315,30 @@ def test_incomplete_plugin_result_is_returned_without_polluting_shared_relations
                                                media_source=MediaSource.AniList, media_id="123")
     assert actual == result
     port.share.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_card_snapshot_is_local_scoped_and_keeps_reverse_aliases(client, monkeypatch):
+    """
+    本地关系同时支持正查和共同目标反查，忽略过期、负缓存及其他中心，读取本身绝不发包。
+    """
+    clock = [100.0]
+    monkeypatch.setattr(transport.time, "monotonic", lambda: clock[0])
+    other = relation(media_source=MediaSource.Bangumi, media_id="789")
+    request = AsyncMock(side_effect=[relation(), other, None])
+    monkeypatch.setattr(client, "_request", request)
+    assert client.cached_mappings({("anilist", "123")}) == ()
+    await client.async_query(query())
+    await client.async_query(MediaMappingQuery(media_source=other.media_source, media_id=other.media_id, type="tv"))
+    await client.async_query(query(season=3))
+    snapshot = client.cached_mappings({("anilist", "123")})
+    assert snapshot == (relation(), other)
+    snapshot[0].tmdb_id = 1
+    assert client.cached_mappings({("themoviedb", "456")}) == (relation(), other)
+    assert client.cached_mappings({("themoviedb", "123")}) == ()
+    with monkeypatch.context() as scoped:
+        scoped.setattr(client, "_url", lambda: "https://different.example")
+        assert client.cached_mappings({("anilist", "123")}) == ()
+    clock[0] += transport.POSITIVE_TTL + 1
+    assert client.cached_mappings({("anilist", "123")}) == ()
+    assert request.await_count == 3
