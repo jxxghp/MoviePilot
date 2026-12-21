@@ -290,6 +290,40 @@ def test_torrent_title_match_ignores_question_mark_variants():
     )
 
 
+@pytest.mark.parametrize("season_years", [{}, {1: "2021"}])
+def test_tv_year_falls_back_to_series_premiere_year(season_years):
+    """
+    剧集 season_years 为空或与种子年份不一致时，应回退用整剧首播年比较，
+    而不是误拒带年份的剧集种子。
+    """
+    mediainfo = SimpleNamespace(
+        title="某部剧",
+        original_title="Some Show",
+        names=["SomeShow"],
+        type=MediaType.TV,
+        year="2020",
+        tmdb_id=None,
+        douban_id=None,
+        imdb_id=None,
+        season_years=season_years,
+    )
+    torrent_meta = SimpleNamespace(
+        cn_name=None,
+        en_name="SomeShow",
+        type=MediaType.TV,
+        year="2020",
+        org_string="SomeShow S01 2020 1080p",
+    )
+    torrent = SimpleNamespace(
+        site_name="测试站点",
+        title="SomeShow S01 2020 1080p",
+        category=MediaType.TV.value,
+        description=None,
+    )
+
+    assert TorrentHelper.match_torrent(mediainfo, torrent_meta, torrent)
+
+
 def test_torrent_title_match_rejects_season_absent_from_target_series():
     """
     无年份同名剧的资源季超出目标剧季范围时应拒绝。

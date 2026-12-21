@@ -865,8 +865,7 @@ class TorrentHelper:
         if mediainfo.year:
             if mediainfo.type == MediaType.TV:
                 # 剧集年份，每季的年份可能不同，没年份时不比较年份（很多剧集种子不带年份）
-                if torrent_meta.year and torrent_meta.year not in [year for year in
-                                                                   mediainfo.season_years.values()]:
+                if torrent_meta.year and not TorrentHelper._match_tv_year(mediainfo, torrent_meta):
                     logger.debug(f'{torrent.site_name} - {torrent.title} 年份不匹配 {mediainfo.season_years}')
                     return False
             else:
@@ -1045,6 +1044,23 @@ class TorrentHelper:
         return bool(meta_names.intersection(media_names)) and not bool(
             meta_names.intersection(media_titles)
         )
+
+    @staticmethod
+    def _match_tv_year(mediainfo: MediaInfo, torrent_meta: MetaBase) -> bool:
+        """
+        判断种子标注年份是否匹配剧集任一季首播年或整剧首播年。
+
+        季年份为空或均不命中时回退整剧首播年，避免空季年份误拒带年份的剧集种子。
+
+        :param mediainfo: 目标剧集信息
+        :param torrent_meta: 资源自身解析出的年份与季集
+        :return: 种子年份命中任一季首播年或整剧首播年时为 True
+        """
+        torrent_year = str(torrent_meta.year or "")[:4]
+        season_years = {
+            str(year)[:4] for year in (mediainfo.season_years or {}).values()
+        }
+        return torrent_year in season_years or torrent_year == str(mediainfo.year or "")[:4]
 
     @staticmethod
     def _matches_torrent_year(mediainfo: MediaInfo, torrent_meta: MetaBase) -> bool:
