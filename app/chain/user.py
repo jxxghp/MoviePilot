@@ -7,7 +7,11 @@ from dataclasses import dataclass
 from typing import Literal, Optional, Tuple, Union
 
 from app.application.mediaserver import get_mediaserver_configs
-from app.application.playback import BINDABLE_MEDIA_SERVER_TYPES, save_user_mediaserver_credential
+from app.application.playback import (
+    BINDABLE_MEDIA_SERVER_TYPES,
+    get_user_mediaserver_credential,
+    save_user_mediaserver_credential,
+)
 from app.application.security.otp import OtpUtils
 from app.application.security.token import get_password_hash, verify_password
 from app.application.security.user import AuxiliaryUserCreate, UserAuthSnapshot
@@ -190,11 +194,42 @@ class UserChain(ChainBase):
             logger.info(f"用户 {credentials.username} 辅助认证通过")
             user = useroper.get_auth_by_name(resolved_username)
             if user is not None:
+                if user.is_superuser and not self._has_explicit_remote_binding(
+                    username=resolved_username,
+                    credentials=credentials,
+                ):
+                    logger.warning(
+                        f"辅助认证命中本地超级管理员 {resolved_username}，"
+                        f"但外部账号 {credentials.remote_user_id or credentials.username} "
+                        f"缺少显式 remote_user_id 绑定，拒绝继承超级管理员权限"
+                    )
+                    return False, PASSWORD_INVALID_CREDENTIALS_MESSAGE
                 return True, user
             return False, PASSWORD_INVALID_CREDENTIALS_MESSAGE
         else:
             logger.warning(f"用户 {credentials.username} 辅助认证未通过")
             return False, PASSWORD_INVALID_CREDENTIALS_MESSAGE
+
+    @staticmethod
+    def _has_explicit_remote_binding(username: str, credentials: AuthCredentials) -> bool:
+        """
+        判断媒体服务器返回的账号是否与本地上级管理员存在显式 remote_user_id 绑定。
+
+        只有已持久化的媒体服务器凭据中记录了与本次认证一致的远端用户标识时，
+        才允许辅助认证继承本地超级管理员身份，防止攻击者用同名媒体服务器账号冒充超管。
+
+        :param username: 待匹配的本地用户名
+        :param credentials: 辅助认证成功返回的凭据快照
+        :return: 存在显式绑定并匹配远端用户标识时为 True，否则为 False
+        """
+        remote_user_id = (credentials.remote_user_id or "").strip()
+        service = (credentials.service or "").strip()
+        if not remote_user_id or not service:
+            return False
+        credential = get_user_mediaserver_credential(username, service)
+        if credential is None or not credential.remote_user_id:
+            return False
+        return credential.remote_user_id == remote_user_id
 
     @staticmethod
     def _verify_mfa(
