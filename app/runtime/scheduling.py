@@ -161,11 +161,13 @@ class TimerUtils:
         :param begin_hour: 计划范围开始的小时数
         :param end_hour: 计划范围结束的小时数
         """
-        trigger_times = []
+        trigger_times: List[datetime.datetime] = []
         start_time = datetime.datetime.now().replace(hour=begin_hour, minute=0, second=0, microsecond=0)
         end_time = datetime.datetime.now().replace(hour=end_hour, minute=0, second=0, microsecond=0)
 
         total_minutes = int((end_time - start_time).total_seconds() / 60)
+        if num_executions <= 0:
+            return trigger_times
         segment_length = total_minutes // num_executions
 
         for i in range(num_executions):
