@@ -369,7 +369,7 @@ async def test_agent_execution_failure_closes_cached_subagent_middleware() -> No
 
     result, _ = await agent._execute_agent([])
 
-    assert result == "智能助手执行失败，请稍后重试"
+    assert result == "failed"
     middleware.close.assert_awaited_once()
     assert agent._graphs.current is None
     assert bundle.resources.empty

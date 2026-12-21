@@ -116,7 +116,7 @@ class _FakeStreamingAgent(_FakeAgent):
             yield None
 
 
-class StreamChunkTimeoutError(RuntimeError):
+class StreamChunkTimeoutError(TimeoutError):
     """
     模拟 langchain_openai 的流式分块超时异常。
     """
@@ -289,7 +289,7 @@ class TestAgentBackgroundOutput:
 
         result, _ = await agent._execute_agent([HumanMessage(content="测试超时")])
 
-        expected = "智能助手执行失败，请稍后重试"
+        expected = "本次请求执行超时，请稍后重试。已开始的后台操作可能仍在收尾，请先确认状态，避免重复执行。"
         assert result == expected
         agent.send_agent_message.assert_awaited_once_with(expected, title="")
         sent_message = agent.send_agent_message.await_args.args[0]
