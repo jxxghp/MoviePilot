@@ -11,6 +11,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List
+from urllib.parse import urlparse
 
 import aiofiles
 from anyio import Path as AsyncPath
@@ -224,28 +225,114 @@ class _PluginMarketAdapter(PluginMarketPort):
 
     def __init__(self, settings: RuntimeSettingsService) -> None:
         """
-        保存代理与 User-Agent 设置提供器。
+        保存代理、GitHub 镜像与请求头设置提供器。
         """
         self._settings = settings
 
     async def fetch(self, url: str) -> MarketFetchResult:
         """
-        读取 Wiki 文本并把解析异常收敛为空仓库列表。
+        按镜像站、Contents API 与原始地址顺序读取 Wiki 文本。
+
+        镜像返回验证页或空清单时继续降级，全部失败后仍保留原有状态码合同。
         """
-        response = await AsyncRequestUtils(
-            ua=self._settings.get("USER_AGENT"),
-            proxies=self._settings.get("PROXY"),
-            timeout=30,
-            accept_type="text/plain,*/*",
-        ).get_res(url)
-        if response is None:
+        proxies = self._settings.get("PROXY")
+        last_response = None
+        for target_url, headers, bypass_proxy in self._wiki_routes(url):
+            request = self._wiki_request(
+                headers=headers,
+                proxies=proxies,
+                bypass_proxy=bypass_proxy,
+            )
+            try:
+                response = await request.get_res(target_url, raise_exception=True)
+            except Exception:  # noqa: BLE001
+                continue
+            if response is None:
+                continue
+            last_response = response
+            if response.status_code == 200:
+                repos = extract_plugin_market_repos_from_wiki(response.text)
+                if repos:
+                    return MarketFetchResult(status_code=200, repos=repos)
+        if last_response is None:
             return MarketFetchResult(status_code=None, repos=[])
         repos = (
-            extract_plugin_market_repos_from_wiki(response.text)
-            if response.status_code == 200
+            extract_plugin_market_repos_from_wiki(last_response.text)
+            if last_response.status_code == 200
             else []
         )
-        return MarketFetchResult(status_code=response.status_code, repos=repos)
+        return MarketFetchResult(status_code=last_response.status_code, repos=repos)
+
+    def _wiki_routes(self, url: str) -> list[tuple[str, dict[str, str], bool]]:
+        """
+        返回 Wiki 清单的出口顺序：镜像站、Contents API、原始地址。
+
+        :param url: 已通过来源校验的 Wiki raw 地址
+        :return: 请求地址、附加请求头与是否绕过部署代理
+        """
+        routes: list[tuple[str, dict[str, str], bool]] = []
+        mirror = str(self._settings.get("GITHUB_PROXY") or "").strip()
+        if mirror:
+            if not mirror.endswith("/"):
+                mirror += "/"
+            if not mirror.startswith(("http://", "https://")):
+                mirror = f"http://{mirror}"
+            routes.append((f"{mirror}{url}", {}, True))
+        api_url = self._wiki_api_url(url)
+        github_headers = self._settings.get("GITHUB_HEADERS")
+        if api_url and isinstance(github_headers, dict) and github_headers.get("Authorization"):
+            routes.append(
+                (
+                    api_url,
+                    {**github_headers, "Accept": "application/vnd.github.raw"},
+                    False,
+                )
+            )
+        routes.append((url, {}, False))
+        return routes
+
+    @staticmethod
+    def _wiki_api_url(url: str) -> str | None:
+        """
+        将 raw.githubusercontent.com 的 Wiki 文件地址转换为 Contents API 地址。
+
+        :param url: 待转换的原始文件地址
+        :return: 可用的 Contents API 原文地址；无法推导时为 None
+        """
+        parsed = urlparse(url)
+        parts = [part for part in parsed.path.split("/") if part]
+        if (
+            parsed.scheme != "https"
+            or (parsed.hostname or "").lower() != "raw.githubusercontent.com"
+            or len(parts) < 4
+        ):
+            return None
+        owner, repo, branch, *path_parts = parts
+        path = "/".join(path_parts)
+        return f"https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={branch}"
+
+    def _wiki_request(
+        self,
+        *,
+        headers: dict[str, str],
+        proxies: Any,
+        bypass_proxy: bool,
+    ) -> AsyncRequestUtils:
+        """
+        构造单个出口的 Wiki 请求客户端。
+
+        :param headers: 非空时使用的完整请求头，供 Contents API 携带认证
+        :param proxies: 部署代理设置
+        :param bypass_proxy: 是否跳过部署代理，供镜像站出口使用
+        """
+        if headers:
+            return AsyncRequestUtils(headers=headers, proxies=proxies, timeout=30)
+        return AsyncRequestUtils(
+            ua=self._settings.get("USER_AGENT"),
+            proxies=None if bypass_proxy else proxies,
+            timeout=30,
+            accept_type="text/plain,*/*",
+        )
 
 
 class _ConfigurationEventAdapter(ConfigurationEventPort):

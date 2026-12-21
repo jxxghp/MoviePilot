@@ -364,7 +364,7 @@ async def test_plugin_index_fallback_checks_response_before_accepting_it(
     expected_error: str | None,
 ) -> None:
     """
-    只有可解析索引或原始出口的 404 可以结束降级；镜像失败后仍保留原始出口的结果。
+    只有可解析索引或非镜像出口的 404 可以结束降级；镜像失败后仍保留原始出口的结果。
     """
     debug, warning, error = Mock(), Mock(), Mock()
     monkeypatch.setattr(plugin_client_module.logger, "debug", debug)
@@ -444,7 +444,7 @@ async def test_plugin_index_fallback_checks_response_before_accepting_it(
         assert calls == [mirror_url]
     else:
         assert calls == [mirror_url, index_url]
-        assert any("将使用原始出口" in call.args[0] for call in debug.call_args_list)
+        assert any("将使用下一出口" in call.args[0] for call in debug.call_args_list)
     if origin_status is None:
         assert any("直连超时" in call.args[0] for call in debug.call_args_list)
     warning.assert_not_called()
@@ -990,7 +990,7 @@ def test_plugin_index_read_failure_logs_requested_url(monkeypatch) -> None:
     monkeypatch.setattr(
         PluginMarketTransport,
         "_build_github_request_strategies",
-        staticmethod(lambda url, headers=None, timeout=None: [("直连", url, {})]),
+        staticmethod(lambda url, headers=None, timeout=None, api_url=None: [("直连", url, {})]),
     )
     monkeypatch.setattr(
         PluginMarketTransport,
@@ -1568,3 +1568,218 @@ def test_sync_single_repo_index_read_bypasses_saturated_scan_gate(monkeypatch) -
         scan_gate.release()
 
     assert result == {"SyncTarget": {"version": "1.5.0"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("mirror", "api", "origin", "expected", "expected_calls"),
+    [
+        pytest.param(
+            (503, b"unavailable"),
+            (200, b'{"DemoPlugin": {"version": "1.0.0"}}'),
+            (200, b"{}"),
+            {"DemoPlugin": {"version": "1.0.0"}},
+            [0, 1],
+            id="api-recovers-after-mirror",
+        ),
+        pytest.param(
+            (200, b"<html>anti-bot page</html>"),
+            (404, b"not found"),
+            (200, b'{"DemoPlugin": {"version": "1.0.0"}}'),
+            None,
+            [0, 1],
+            id="api-404-authoritative",
+        ),
+        pytest.param(
+            (503, b"unavailable"),
+            (403, b"rate limited"),
+            (200, b'{"DemoPlugin": {"version": "1.0.0"}}'),
+            {"DemoPlugin": {"version": "1.0.0"}},
+            [0, 1, 2],
+            id="api-soft-failure",
+        ),
+        pytest.param(
+            (503, b"unavailable"),
+            (200, b"x" * (PLUGIN_INDEX_MAX_BYTES + 1)),
+            (200, b'{"DemoPlugin": {"version": "1.0.0"}}'),
+            {"DemoPlugin": {"version": "1.0.0"}},
+            [0, 1, 2],
+            id="api-oversize",
+        ),
+        pytest.param(
+            (200, b"{}"),
+            (200, b'{"DemoPlugin": {"version": "9.0.0"}}'),
+            (200, b"{}"),
+            {},
+            [0],
+            id="mirror-hit-skips-api",
+        ),
+    ],
+)
+async def test_plugin_index_api_fallback_policy(
+    monkeypatch,
+    mode: str,
+    mirror: tuple[int, bytes],
+    api: tuple[int, bytes],
+    origin: tuple[int, bytes],
+    expected,
+    expected_calls: list[int],
+) -> None:
+    """
+    镜像成功时跳过 Contents API；镜像失败后走 API，权威 404 结束降级，其他故障继续回落到原始出口。
+    """
+    settings = {
+        "GITHUB_PROXY": "https://mirror.example",
+        "PROXY_HOST": None,
+        "PROXY": None,
+    }
+    monkeypatch.setattr(
+        plugin_client_module,
+        "get_runtime_setting",
+        lambda key, default=None: settings.get(key, default),
+    )
+    index_url = "https://raw.githubusercontent.com/example/repo/main/package.v3.json"
+    api_url = "https://api.github.com/repos/example/repo/contents/package.v3.json?ref=main"
+    targets = [f"https://mirror.example/{index_url}", api_url, index_url]
+    responses = [mirror, api, origin]
+    calls: list[int] = []
+
+    def resolve(url: str) -> tuple[int, bytes]:
+        """
+        记录实际命中的出口并按预设顺序返回离线响应。
+        """
+        index = targets.index(url)
+        calls.append(index)
+        return responses[index]
+
+    @contextmanager
+    def sync_stream(*, url: str, raise_exception: bool):
+        """
+        用离线流响应替换同步请求。
+        """
+        assert raise_exception is True
+        status, content = resolve(url)
+        yield _SyncStreamResponse(content, status_code=status)
+
+    @asynccontextmanager
+    async def async_stream(*, url: str, raise_exception: bool):
+        """
+        用离线流响应替换异步请求。
+        """
+        assert raise_exception is True
+        status, content = resolve(url)
+        yield _AsyncStreamResponse(content, status_code=status)
+
+    monkeypatch.setattr(
+        plugin_client_module,
+        "RequestUtils",
+        Mock(return_value=SimpleNamespace(get_stream=sync_stream)),
+    )
+    monkeypatch.setattr(
+        plugin_client_module,
+        "AsyncRequestUtils",
+        Mock(return_value=SimpleNamespace(get_stream=async_stream)),
+    )
+    transport = PluginMarketTransport()
+    headers = {"Authorization": "Bearer token"}
+
+    if mode == "sync":
+        result = transport._fetch_plugin_index_sync(index_url, headers)
+    else:
+        result = await transport._fetch_plugin_index_async(index_url, headers)
+
+    assert result == expected
+    assert calls == expected_calls
+
+
+@pytest.mark.asyncio
+async def test_plugin_readme_uses_api_after_mirror_rejects_html(monkeypatch) -> None:
+    """
+    README 探测跳过镜像验证页后通过 Contents API 确认存在。
+    """
+    settings = {
+        "GITHUB_PROXY": "https://mirror.example",
+        "PROXY_HOST": None,
+        "PROXY": None,
+    }
+
+    def runtime_setting(key: str, default=None):
+        """
+        为索引读取提供鉴权请求头，并继续返回通用测试设置。
+        """
+        if key == "REPO_GITHUB_HEADERS":
+            return lambda repo: {"Authorization": "Bearer token"}
+        return settings.get(key, default)
+
+    monkeypatch.setattr(
+        plugin_client_module,
+        "get_runtime_setting",
+        runtime_setting,
+    )
+    calls: list[tuple[dict, str]] = []
+
+    class FakeResponse:
+        """
+        提供 README 探测所需的响应头与正文占位。
+        """
+
+        def __init__(self, status_code: int, content_type: str) -> None:
+            self.status_code = status_code
+            self.headers = {"content-type": content_type}
+            self.text = "# Demo"
+
+    class FakeStream:
+        """
+        提供异步上下文响应，避免真实网络访问。
+        """
+
+        def __init__(self, response: FakeResponse) -> None:
+            self._response = response
+
+        async def __aenter__(self) -> FakeResponse:
+            """
+            返回预设响应。
+            """
+            return self._response
+
+        async def __aexit__(self, *_args) -> bool:
+            """
+            保持上下文异常原样传播。
+            """
+            return False
+
+    class FakeRequestUtils:
+        """
+        记录 README 探测请求并拒绝走原始出口。
+        """
+
+        def __init__(self, **kwargs) -> None:
+            self._kwargs = kwargs
+
+        def get_stream(self, *, url: str, raise_exception: bool):
+            """
+            按出口顺序返回镜像 HTML 与 API 文本响应。
+            """
+            assert raise_exception is True
+            calls.append((self._kwargs, url))
+            if url.startswith("https://mirror.example/"):
+                return FakeStream(FakeResponse(200, "text/html"))
+            if url.startswith("https://api.github.com/"):
+                return FakeStream(FakeResponse(200, "text/plain; charset=utf-8"))
+            raise AssertionError(f"unexpected README url: {url}")
+
+    monkeypatch.setattr(plugin_client_module, "AsyncRequestUtils", FakeRequestUtils)
+    readme_url = await PluginMarketTransport().async_get_plugin_readme_url(
+        "DemoPlugin",
+        "https://github.com/example/repo",
+        "v3",
+    )
+
+    assert readme_url == "https://github.com/example/repo/blob/main/plugins.v3/demoplugin/README.md"
+    assert [url for _kwargs, url in calls] == [
+        "https://mirror.example/https://raw.githubusercontent.com/example/repo/main/plugins.v3/demoplugin/README.md",
+        "https://api.github.com/repos/example/repo/contents/plugins.v3/demoplugin/README.md?ref=main",
+    ]
+    assert calls[1][0]["headers"]["Accept"] == "application/vnd.github.raw"
+    assert calls[1][0]["headers"]["Authorization"] == "Bearer token"

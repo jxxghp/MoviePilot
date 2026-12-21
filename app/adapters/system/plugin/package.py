@@ -246,6 +246,7 @@ class PluginPackageSourcePort(Protocol):
         timeout: Optional[int] = 60,
         is_api: bool = False,
         mirror_url: Optional[str] = None,
+        api_url: Optional[str] = None,
     ) -> Any:
         """
         同步读取 GitHub 元数据或制品。
@@ -255,6 +256,7 @@ class PluginPackageSourcePort(Protocol):
         :param timeout: 每次请求超时，单位为秒，默认 60；None 沿用传输实现约定
         :param is_api: 是否为 API 请求；True 且未提供公开资产地址时跳过镜像
         :param mirror_url: 可选的公开 Release 资产地址，镜像匿名下载失败后回退原始地址
+        :param api_url: 可选 Contents API 原文地址，配置认证请求头时加入镜像与原始出口之间
         :return: 已读取内容的响应；所有传输策略均失败时返回 None
         """
 
@@ -266,6 +268,7 @@ class PluginPackageSourcePort(Protocol):
         timeout: Optional[int] = 60,
         is_api: bool = False,
         mirror_url: Optional[str] = None,
+        api_url: Optional[str] = None,
     ) -> Any:
         """
         异步读取 GitHub 元数据或制品。
@@ -275,6 +278,7 @@ class PluginPackageSourcePort(Protocol):
         :param timeout: 每次请求超时，单位为秒，默认 60；None 沿用传输实现约定
         :param is_api: 是否为 API 请求；True 且未提供公开资产地址时跳过镜像
         :param mirror_url: 可选的公开 Release 资产地址，镜像匿名下载失败后回退原始地址
+        :param api_url: 可选 Contents API 原文地址，配置认证请求头时加入镜像与原始出口之间
         :return: 已读取内容的响应；所有传输策略均失败时返回 None
         """
 
@@ -1055,14 +1059,21 @@ class PluginPackageManager:
         timeout: Optional[int] = 60,
         is_api: bool = False,
         mirror_url: Optional[str] = None,
+        api_url: Optional[str] = None,
     ) -> Any:
         """
         通过外部来源客户端同步读取远端内容。
 
         :param mirror_url: 可选的公开 Release 资产地址，由来源客户端隔离镜像凭据
+        :param api_url: 可选 Contents API 原文地址，由来源客户端按认证状态加入降级
         """
         return self._require_source().request(
-            url, headers=headers, timeout=timeout, is_api=is_api, mirror_url=mirror_url
+            url,
+            headers=headers,
+            timeout=timeout,
+            is_api=is_api,
+            mirror_url=mirror_url,
+            api_url=api_url,
         )
 
     async def __async_request_with_fallback(
@@ -1072,14 +1083,21 @@ class PluginPackageManager:
         timeout: Optional[int] = 60,
         is_api: bool = False,
         mirror_url: Optional[str] = None,
+        api_url: Optional[str] = None,
     ) -> Any:
         """
         通过外部来源客户端异步读取远端内容。
 
         :param mirror_url: 可选的公开 Release 资产地址，由来源客户端隔离镜像凭据
+        :param api_url: 可选 Contents API 原文地址，由来源客户端按认证状态加入降级
         """
         return await self._require_source().async_request(
-            url, headers=headers, timeout=timeout, is_api=is_api, mirror_url=mirror_url
+            url,
+            headers=headers,
+            timeout=timeout,
+            is_api=is_api,
+            mirror_url=mirror_url,
+            api_url=api_url,
         )
 
     @staticmethod
@@ -1620,8 +1638,12 @@ class PluginPackageManager:
                     except ValueError as error:
                         return False, str(error)
                     logger.debug(f"正在下载文件：{item.get('path')}")
-                    res = self.__request_with_fallback(download_url,
-                                                       headers=get_runtime_setting('REPO_GITHUB_HEADERS')(repo=user_repo))
+                    api_url = item.get("url")
+                    res = self.__request_with_fallback(
+                        download_url,
+                        headers=get_runtime_setting('REPO_GITHUB_HEADERS')(repo=user_repo),
+                        api_url=api_url if isinstance(api_url, str) else None,
+                    )
                     if not res:
                         return False, f"文件 {item.get('path')} 下载失败！"
                     elif res.status_code != 200:
@@ -2312,8 +2334,12 @@ class PluginPackageManager:
                     except ValueError as error:
                         return False, str(error)
                     logger.debug(f"正在下载文件：{item.get('path')}")
-                    res = await self.__async_request_with_fallback(download_url,
-                                                                   headers=get_runtime_setting('REPO_GITHUB_HEADERS')(repo=user_repo))
+                    api_url = item.get("url")
+                    res = await self.__async_request_with_fallback(
+                        download_url,
+                        headers=get_runtime_setting('REPO_GITHUB_HEADERS')(repo=user_repo),
+                        api_url=api_url if isinstance(api_url, str) else None,
+                    )
                     if not res:
                         return False, f"文件 {item.get('path')} 下载失败！"
                     elif res.status_code != 200:
