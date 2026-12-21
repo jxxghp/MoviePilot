@@ -65,3 +65,34 @@ def test_shared_tv_nfo_returns_text_for_each_shape(
     document = ET.fromstring(nfo)
     assert document.tag == expected_root
     assert document.findtext("title") == "测试剧集"
+
+
+@pytest.mark.parametrize(
+    ("avatar", "expected_thumb"),
+    (
+        (None, None),
+        ("https://example.com/avatar.jpg", None),
+        ({"normal": "https://example.com/thumb.jpg"}, "https://example.com/thumb.jpg"),
+    ),
+)
+def test_douban_nfo_tolerates_non_dict_actor_avatar(avatar: object, expected_thumb: Optional[str]) -> None:
+    """
+    演员头像为 null、字符串或字典时，豆瓣 NFO 都应正常生成，异常形态不抛错。
+    """
+    mediainfo = MediaInfo(
+        type=MediaType.MOVIE,
+        title="测试电影",
+        actors=[{"name": "演员", "avatar": avatar}],
+    )
+    nfo = DoubanScraper().get_metadata_nfo(mediainfo=mediainfo)
+
+    assert isinstance(nfo, str)
+    document = ET.fromstring(nfo)
+    actors = document.findall("actor")
+    assert len(actors) == 1
+    assert actors[0].findtext("name") == "演员"
+    thumb = actors[0].find("thumb")
+    if expected_thumb is None:
+        assert thumb is None or not (thumb.text or "").strip()
+    else:
+        assert thumb is not None and thumb.text == expected_thumb

@@ -76,7 +76,9 @@ class DoubanScraper:
             DomUtils.add_node(doc, xactor, "name", actor.get("name") or "")
             DomUtils.add_node(doc, xactor, "type", "Actor")
             DomUtils.add_node(doc, xactor, "role", actor.get("character") or actor.get("role") or "")
-            DomUtils.add_node(doc, xactor, "thumb", actor.get('avatar', {}).get('normal'))
+            avatar = actor.get("avatar") or {}
+            if isinstance(avatar, dict):
+                DomUtils.add_node(doc, xactor, "thumb", avatar.get("normal") or "")
             DomUtils.add_node(doc, xactor, "profile", actor.get('url'))
         DomUtils.add_node(doc, root, "rating", mediainfo.vote_average or "0")
 
