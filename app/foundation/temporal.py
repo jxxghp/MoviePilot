@@ -185,6 +185,8 @@ def format_remaining(value: str) -> str:
     except ValueError:
         return value
     difference = target - datetime.datetime.now()
+    if difference.total_seconds() <= 0:
+        return "已过期"
     seconds = difference.seconds
     days = difference.days
     hours = seconds // 3600

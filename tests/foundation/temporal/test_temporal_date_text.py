@@ -70,3 +70,14 @@ assert parse_timestamp("2026-01-02T03:04:05-00:30") == 0
         capture_output=True,
         text=True,
     )
+
+
+def test_format_remaining_reports_expired_for_past_time():
+    """
+    目标时间已过时返回「已过期」，而不是约 24 小时的伪剩余时长。
+    """
+    from app.foundation.temporal import format_remaining
+    import datetime
+
+    past = (datetime.datetime.now() - datetime.timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+    assert format_remaining(past) == "已过期"
