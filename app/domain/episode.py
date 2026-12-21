@@ -9,6 +9,8 @@ def compact_numbers(numbers: List[int]) -> str:
     """
     把连续剧集编号压缩为逗号分隔的数字区间。
     """
+    if not numbers:
+        return ""
     numbers.sort()
     result = []
     start = numbers[0]
