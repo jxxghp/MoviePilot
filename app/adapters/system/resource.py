@@ -276,8 +276,8 @@ class ResourceHelper:
 
         logger.info(
             "发现站点资源更新：认证=%s，索引=%s",
-            selected.get(needed_files[-1], {}).get("version"),
             selected.get(needed_files[0], {}).get("version"),
+            selected.get(needed_files[-1], {}).get("version"),
         )
         auth_target = next(
             (item["version"] for item in selected.values() if item["type"] == "auth"),
