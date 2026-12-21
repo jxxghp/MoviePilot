@@ -78,7 +78,9 @@ class FetchTorrentsAction(BaseAction):
                 meta_info = torrent.meta_info
                 if action_params.year and (not meta_info or meta_info.year != action_params.year):
                     continue
-                if action_params.type and torrent.media_info and torrent.media_info.type != MediaType(action_params.type):
+                if action_params.type and (
+                    not torrent.media_info or torrent.media_info.type != MediaType(action_params.type)
+                ):
                     continue
                 if action_params.season is not None and (
                     not meta_info or meta_info.begin_season != action_params.season
