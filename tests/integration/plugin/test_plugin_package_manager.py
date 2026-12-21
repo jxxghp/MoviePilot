@@ -273,6 +273,49 @@ async def test_file_list_download_preserves_binary_payload_in_injected_plugin_ro
     assert (plugin_root / "demoplugin" / "nested" / "file.py").read_bytes() == payload
 
 
+@pytest.mark.asyncio
+async def test_file_list_download_passes_contents_api_url(monkeypatch, tmp_path):
+    """
+    文件下载应把 Contents API 地址交给传输层作为镜像失败后的降级出口。
+    """
+    plugin_root = tmp_path / "plugins"
+    response = SimpleNamespace(status_code=200, content=b"payload", text="")
+    manager = PluginPackageManager(source=Mock(), plugin_root=plugin_root)
+    sync_request = Mock(return_value=response)
+    async_request = AsyncMock(return_value=response)
+    monkeypatch.setattr(
+        manager,
+        "_PluginPackageManager__request_with_fallback",
+        sync_request,
+    )
+    monkeypatch.setattr(
+        manager,
+        "_PluginPackageManager__async_request_with_fallback",
+        async_request,
+    )
+    api_url = (
+        "https://api.github.com/repos/owner/repo/contents/plugins.v2/demoplugin/file.py"
+        "?ref=main"
+    )
+    item = {
+        "path": "plugins.v2/demoplugin/file.py",
+        "download_url": (
+            "https://raw.githubusercontent.com/owner/repo/main/plugins.v2/demoplugin/file.py"
+        ),
+        "url": api_url,
+    }
+
+    assert manager._PluginPackageManager__download_files(
+        "DemoPlugin", [item], "owner/repo", "v2"
+    ) == (True, "")
+    assert await manager._PluginPackageManager__async_download_files(
+        "DemoPlugin", [item], "owner/repo", "v2"
+    ) == (True, "")
+
+    assert sync_request.call_args.kwargs["api_url"] == api_url
+    assert async_request.await_args.kwargs["api_url"] == api_url
+
+
 def test_checkpoint_does_not_scan_native_dependencies(monkeypatch, tmp_path):
     """
     普通插件文件快照不应枚举宿主全部原生发行包。
