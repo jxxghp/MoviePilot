@@ -248,7 +248,8 @@ def host_label(url: str) -> str:
     _scheme, netloc = split_netloc(url)
     if not netloc:
         return ""
-    return netloc.split(".")[-2]
+    labels = netloc.split(":")[0].split(".")
+    return labels[-2] if len(labels) >= 2 else labels[0]
 
 
 def base_url(url: str) -> str:

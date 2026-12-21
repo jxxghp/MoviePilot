@@ -4,7 +4,7 @@
 
 import pytest
 
-from app.foundation.url import UrlUtils, mask_url_credentials, url_matches_trusted_hosts, url_origin_for_log
+from app.foundation.url import UrlUtils, host_label, mask_url_credentials, url_matches_trusted_hosts, url_origin_for_log
 
 
 @pytest.mark.parametrize(
@@ -144,3 +144,17 @@ def test_url_origin_for_log_drops_path_query_and_userinfo(url, expected):
     日志地址只保留协议、主机与端口，路径、查询参数和 userinfo 中的凭据都不保留。
     """
     assert url_origin_for_log(url) == expected
+
+
+@pytest.mark.parametrize("url,expected", [
+    ("https://a.b.com/path", "b"),
+    ("https://a.b.com:8443/path", "b"),
+    ("localhost", "localhost"),
+    ("localhost:8080", "localhost"),
+    ("", ""),
+])
+def test_host_label_handles_single_label_host(url, expected):
+    """
+    一级主机标签在无点号主机上返回整个主机名而不是越界。
+    """
+    assert host_label(url) == expected
