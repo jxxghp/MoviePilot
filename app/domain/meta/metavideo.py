@@ -814,7 +814,7 @@ class MetaVideo(MetaBase):
         if 0 <= prev_idx < len(tokens.tokens):
             prev_token = tokens.tokens[prev_idx]
 
-        next_token = tokens.peek()
+        next_token = tokens.cur()
 
         if streaming_platforms.is_streaming_platform(token):
             platform_name = streaming_platforms.get_streaming_platform_name(token)

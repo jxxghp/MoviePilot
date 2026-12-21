@@ -94,3 +94,19 @@ def test_explicit_season_episode_overrides_prior_bare_digit_guess(
     assert meta.begin_season == expected_season
     assert meta.begin_episode == expected_ep
     assert meta.end_episode == expected_end
+
+
+@pytest.mark.parametrize(
+    ("title", "expected_source"),
+    [
+        ("Movie.Name.Foxtel.Now.WEBRip", "Foxtel Now"),
+        ("Movie.Name.Lionsgate.Play.WEBRip", "Lionsgate Play"),
+    ],
+)
+def test_two_word_streaming_platform_name_recognized(title, expected_source):
+    """
+    两词流媒体平台名（第二个词也是独立平台码）应整体识别，不被第二个词抢先匹配。
+    """
+    meta = MetaVideo(title)
+    assert meta.web_source == expected_source
+
