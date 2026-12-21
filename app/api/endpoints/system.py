@@ -52,7 +52,7 @@ from app.application.rules import RuleHelper
 from app.application.scheduling import get_scheduler
 from app.application.security.image import normalize_image_domain, site_image_domains
 from app.application.security.url import SecurityUtils
-from app.application.settings.service import build_setting_revision
+from app.application.settings.service import build_setting_revision, redact_secret_value
 from app.application.site.query import get_configured_site_query_service
 
 # 站点目录由外部资源加载，静态检查无法解析其动态导出。
@@ -696,9 +696,6 @@ async def get_env_setting(
     info = get_runtime_settings().snapshot(
         exclude={"SECRET_KEY", "RESOURCE_SECRET_KEY", "VAPID_PRIVATE_KEY"}
     )
-    # GitHub Token 只通过专用授权状态接口返回脱敏摘要，不能随系统设置快照进入浏览器。
-    if "GITHUB_TOKEN" in info:
-        info["GITHUB_TOKEN"] = None
     info.update(
         {
             "VERSION": get_app_version(),
@@ -710,6 +707,13 @@ async def get_env_setting(
         }
     )
     info.update(runtime.system.runtime_features())
+    # 敏感字段（如 API_TOKEN、LLM_API_KEY、DB_POSTGRESQL_PASSWORD）需递归脱敏，
+    # 不能随系统设置快照进入浏览器；非敏感字段仍原样返回。
+    info = redact_secret_value(info)
+    # GitHub Token 只通过专用授权状态接口返回脱敏摘要，随系统设置快照统一置空，
+    # 放在脱敏之后以保持原有的 None 语义而非脱敏占位符。
+    if "GITHUB_TOKEN" in info:
+        info["GITHUB_TOKEN"] = None
     return _SchemaResponse(success=True, data=info)
 
 

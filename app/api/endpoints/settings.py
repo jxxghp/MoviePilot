@@ -15,9 +15,11 @@ from app.application.configuration import (
     get_runtime_settings,
 )
 from app.application.messaging.channel.settings import ChannelSettingsConflict, ChannelSettingsService
+from app.application.security.secrets import is_secret_setting_key
 from app.application.settings.service import (
     SystemSettingConflictError,
     SystemSettingsService,
+    redact_secret_value,
 )
 from app.schemas.common import JsonObject as _SchemaJsonObject
 from app.schemas.common import ValueData as _SchemaValueData
@@ -64,6 +66,8 @@ async def get_setting(
         value = runtime_settings.get(key)
     else:
         value = get_configured_system_config().get(key)
+    # 敏感设置键（如 API_TOKEN、LLM_API_KEY）必须脱敏后才能返回，禁止泄露明文凭据。
+    value = redact_secret_value(value, redact_scalar=is_secret_setting_key(key))
     return _SchemaResponse(success=True, data={"value": value})
 
 
