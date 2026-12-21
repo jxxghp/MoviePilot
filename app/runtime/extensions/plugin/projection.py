@@ -587,9 +587,9 @@ class PluginProjection:
         """
         catalog: dict[str, PluginNotificationCatalogEntry] = {}
         # 本体先于分身处理，分身的展示名不覆盖源插件。
-        items = sorted(self._items(None), key=lambda pair: (bool(pair[1].plugin_source_id), pair[0]))
+        items = sorted(self._items(None), key=lambda pair: (bool(getattr(pair[1], "plugin_source_id", None)), pair[0]))
         for plugin_id, plugin in items:
-            source_id = plugin.plugin_source_id or plugin_id
+            source_id = getattr(plugin, "plugin_source_id", None) or plugin_id
             if source_id in catalog or not supports_plugin_hook(plugin, "get_notification_types"):
                 continue
             try:
