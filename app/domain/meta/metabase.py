@@ -801,7 +801,7 @@ class MetaBase(object):
             else:
                 meta_season = [begin_season]
 
-            return set(meta_season).issuperset(set(season))
+            return set(meta_season).issuperset({int(item) for item in season})
         else:
             if self.end_season is not None:
                 return begin_season <= int(season) <= self.end_season
@@ -822,7 +822,7 @@ class MetaBase(object):
                 meta_episode = list(range(begin_episode, self.end_episode + 1))
             else:
                 meta_episode = [begin_episode]
-            return set(meta_episode).issuperset(set(episode))
+            return set(meta_episode).issuperset({int(item) for item in episode})
         else:
             if self.end_episode is not None:
                 return begin_episode <= int(episode) <= self.end_episode
