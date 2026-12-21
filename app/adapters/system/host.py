@@ -1135,7 +1135,7 @@ class SystemUtils:
                     if mem_info is not None:
                         mem_mb = round(mem_info.rss / (1024 * 1024), 1)
                         processes.append(_SchemaProcessInfo(
-                            pid=proc.pid, name=proc.name(), run_time=runtime.seconds, memory=mem_mb
+                            pid=proc.pid, name=proc.name(), run_time=int(runtime.total_seconds()), memory=mem_mb
                         ))
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 pass
