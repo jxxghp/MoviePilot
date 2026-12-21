@@ -238,7 +238,7 @@ def test_execute_agent_broadcasts_usage_on_failure() -> None:
     ):
         result, _ = asyncio.run(agent._execute_agent([]))
 
-    assert "智能助手执行失败" in result
+    assert "llm failed" in result
     send_event.assert_called_once()
     assert send_event.call_args.args[0] == EventType.AgentTokensUsage
     usage = send_event.call_args.args[1]

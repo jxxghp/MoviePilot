@@ -119,7 +119,7 @@ async def test_failure_preserves_completed_receipts_and_marks_unknown_outcomes(r
 
     result, _ = await agent._execute_agent(original[:1])
 
-    assert result == "智能助手执行失败，请稍后重试"
+    assert result == "model request failed"
     assert agent._graphs.current is None
     recovered = await agent._memory.async_get_agent_messages(agent.session_id, agent.user_id)
     receipts = [message for message in recovered if isinstance(message, ToolMessage)]
@@ -197,8 +197,16 @@ async def test_recovery_sanitizes_checkpoint_without_mutating_live_messages(reco
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["checkpoint", "persistence", "creation", "configuration"])
-async def test_snapshot_failure_does_not_replace_original_error(recovery_agent, failure):
+@pytest.mark.parametrize(
+    ("failure", "expected_error"),
+    [
+        ("checkpoint", "model request failed"),
+        ("persistence", "model request failed"),
+        ("creation", "creation failed"),
+        ("configuration", "invalid literal for int() with base 10: 'invalid configuration'"),
+    ],
+)
+async def test_snapshot_failure_does_not_replace_original_error(recovery_agent, failure, expected_error):
     """
     读取或保存恢复快照失败时，仍按原来的执行错误收尾。
     """
@@ -215,7 +223,7 @@ async def test_snapshot_failure_does_not_replace_original_error(recovery_agent, 
 
     result, _ = await agent._execute_agent(graph.messages[:1])
 
-    assert result == "智能助手执行失败，请稍后重试"
+    assert result == expected_error
     assert agent._graphs.current is None
     agent.stream_handler.stop_streaming.assert_awaited_once()
 
