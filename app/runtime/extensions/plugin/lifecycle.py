@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import traceback
 from collections.abc import Callable
@@ -24,6 +25,10 @@ from app.schemas.plugin import PluginLifecycleActivity, PluginRuntimeStatus
 
 P = ParamSpec("P")
 R = TypeVar("R")
+
+# 旧 ABI 停机钩子（close/stop_service）的单次执行预算：超出即视为未收敛，
+# 释放生命周期执行权，避免单个插件阻塞永久连坐所有插件的配置保存。
+PLUGIN_HOOK_TIMEOUT_SECONDS = 30.0
 
 
 def observe_plugin_lifecycle(operation: str) -> Callable[[Callable[P, R]], Callable[P, R]]:
@@ -126,6 +131,8 @@ class PluginLifecycle:
         )
         self._gate = PluginLifecycleGate()
         self._quiesced_hooks: dict[str, set[str]] = {}
+        # 超时未收敛的停机钩子（f"{runtime_id}:{hook_name}"），避免重复执行僵尸钩子。
+        self._stuck_hooks: set[str] = set()
 
     def activity(self) -> Optional[PluginLifecycleActivity]:
         """
@@ -206,6 +213,7 @@ class PluginLifecycle:
                     else:
                         self._remove_classification(current_id)
                     self._quiesced_hooks.pop(current_id, None)
+                    self._forget_stuck_hooks(current_id)
                     self._running[current_id] = instance
                     self._logger.info(
                         f"加载插件：{current_id} 版本：{instance.plugin_version}"
@@ -261,6 +269,7 @@ class PluginLifecycle:
                 return
             self._running.pop(plugin_id, None)
             self._quiesced_hooks.pop(plugin_id, None)
+            self._forget_stuck_hooks(plugin_id)
         self._release_databases((plugin_id,))
 
     @staticmethod
@@ -433,6 +442,46 @@ class PluginLifecycle:
             completed.add(self._EVENT_HANDLERS_QUIESCED)
         return all_converged
 
+    def _run_hook_bounded(self, hook: Callable[[], Any]) -> tuple[bool, Any]:
+        """
+        在独立守护线程执行停机钩子，超出预算时返回未收敛。
+
+        钩子可能在插件侧永久阻塞，直接同步调用会长期占用生命周期执行权并连坐
+        其它插件；改为守护线程执行并限时等待，超时后本方法返回、执行权随之释放，
+        残留的守护线程随进程退出回收。
+
+        :param hook: 旧 ABI 停机钩子（close / stop_service）
+        :return: (是否在预算内返回, 钩子返回值)；超时返回 (False, None)
+        """
+        outcome: dict[str, Any] = {}
+
+        def runner() -> None:
+            """
+            记录钩子返回值或异常，供限时等待完成后回传。
+            """
+            try:
+                outcome["result"] = hook()
+            except Exception as error:  # noqa: BLE001
+                outcome["error"] = error
+
+        thread = threading.Thread(target=runner, daemon=True, name="plugin-quiesce-hook")
+        thread.start()
+        thread.join(timeout=PLUGIN_HOOK_TIMEOUT_SECONDS)
+        if thread.is_alive():
+            return False, None
+        if "error" in outcome:
+            raise outcome["error"]
+        return True, outcome.get("result")
+
+    def _forget_stuck_hooks(self, plugin_id: str) -> None:
+        """
+        清除指定插件的卡住钩子标记。
+        """
+        prefix = f"{plugin_id}:"
+        for key in tuple(self._stuck_hooks):
+            if key.startswith(prefix):
+                self._stuck_hooks.discard(key)
+
     def _quiesce_hooks(self, plugins: dict[str, Any]) -> bool:
         """
         执行旧 ABI hooks，并只重试尚未成功的步骤。
@@ -441,7 +490,11 @@ class PluginLifecycle:
         for current_id, plugin in plugins.items():
             completed = self._quiesced_hooks.setdefault(current_id, set())
             for hook_name in ("close", "stop_service"):
+                stuck_key = f"{current_id}:{hook_name}"
                 if hook_name in completed:
+                    continue
+                if stuck_key in self._stuck_hooks:
+                    all_converged = False
                     continue
                 hook = getattr(plugin, hook_name, None)
                 if not callable(hook):
@@ -449,12 +502,20 @@ class PluginLifecycle:
                     continue
                 try:
                     with self._gate.hold("quiesce_services", current_id, hook_name):
-                        result = hook()
+                        converged, result = self._run_hook_bounded(hook)
                 # 插件边界必须隔离
                 except Exception as error:  # noqa: BLE001
                     all_converged = False
                     self._logger.warning(
                         f"停止插件 {current_id} 的 {hook_name} 时发生错误: {error}"
+                    )
+                    continue
+                if not converged:
+                    all_converged = False
+                    self._stuck_hooks.add(stuck_key)
+                    self._logger.warning(
+                        f"停止插件 {current_id} 的 {hook_name} 超过 "
+                        f"{PLUGIN_HOOK_TIMEOUT_SECONDS:g} 秒未收敛，已放弃等待并释放执行权"
                     )
                     continue
                 if result is False:
@@ -514,6 +575,7 @@ class PluginLifecycle:
                 self._classes.pop(runtime_id, None)
                 self._running.pop(runtime_id, None)
                 self._quiesced_hooks.pop(runtime_id, None)
+                self._forget_stuck_hooks(runtime_id)
                 self._release_databases((runtime_id,))
             else:
                 # 启动中途失败的插件只登记在 _classes 里，漏掉它就漏掉它的连接池
@@ -521,6 +583,7 @@ class PluginLifecycle:
                 self._classes.clear()
                 self._running.clear()
                 self._quiesced_hooks.clear()
+                self._stuck_hooks.clear()
                 self._release_databases(released_ids)
             self._logger.info("插件停止完成")
             return True

@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import app.runtime.extensions.plugin.lifecycle as lifecycle_module
 from app.runtime.extensions.plugin.admission import PluginMutationAdmission
 from app.runtime.extensions.plugin.lifecycle import PluginLifecycle
 from app.runtime.extensions.plugin.manager import PluginManager
@@ -237,3 +238,67 @@ async def test_runtime_summary_exposes_real_hook_and_does_not_report_ready(
     summary = await endpoint.runtime_status(None)
     assert summary.ready is True
     assert summary.active_operation is None
+
+
+def _stuck_service_lifecycle(monkeypatch, timeout: float):
+    """
+    构造一个 stop_service 永久阻塞的插件与隔离生命周期。
+    """
+    monkeypatch.setattr(lifecycle_module, "PLUGIN_HOOK_TIMEOUT_SECONDS", timeout)
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    class StuckServicePlugin:
+        """
+        以事件控制的永久阻塞 stop_service。
+        """
+
+        def stop_service(self) -> None:
+            """
+            进入后持续占用线程，直到测试显式释放。
+            """
+            entered.set()
+            calls.append("stop_service")
+            while not release.is_set():
+                time.sleep(0.01)
+
+    instance = StuckServicePlugin()
+    running = {"StuckServicePlugin": instance}
+    lifecycle = PluginLifecycle(
+        classes={"StuckServicePlugin": StuckServicePlugin}, running=running,
+        load_plugins=lambda *_args: [], loadable_plugins=lambda: [],
+        plugin_config=lambda _pid: {}, auth_checker=lambda _plugin: True,
+        clear_modules=MagicMock(), clear_tools=MagicMock(),
+        enable_events=MagicMock(), disable_events=MagicMock(),
+        runtime_status_writer=MagicMock(), runtime_compatible=lambda _pid: True,
+        database=lambda: MagicMock(), log=MagicMock(), event_sender=MagicMock(),
+    )
+    return SimpleNamespace(
+        lifecycle=lifecycle, entered=entered, release=release, calls=calls,
+    )
+
+
+def test_stuck_service_hook_releases_gate_after_timeout(monkeypatch):
+    """
+    stop_service 超时后必须释放执行权，其他插件可继续操作且不重复执行僵尸钩子。
+    """
+    ctx = _stuck_service_lifecycle(monkeypatch, timeout=0.2)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            stop_future = executor.submit(ctx.lifecycle.stop, "StuckServicePlugin")
+            assert ctx.entered.wait(timeout=1)
+            # 超时后 stop 返回未收敛，执行权已释放
+            assert stop_future.result(timeout=2) is False
+            assert ctx.calls == ["stop_service"]
+            assert ctx.lifecycle.activity() is None
+            # 其他插件不再被连坐拒绝
+            ctx.lifecycle.start("OtherPlugin")
+            # 再次停止不重复执行僵尸钩子
+            assert executor.submit(
+                ctx.lifecycle.stop, "StuckServicePlugin"
+            ).result(timeout=2) is False
+            assert ctx.calls == ["stop_service"]
+    finally:
+        ctx.release.set()
