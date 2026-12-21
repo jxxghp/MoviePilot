@@ -13,6 +13,7 @@ import pytest
 from anyio.to_thread import current_default_thread_limiter, run_sync
 
 from app.adapters.web.priority import ExecutionPriorityMiddleware
+from app.agent import orchestrator as orchestrator_module
 from app.agent.api import executor as api_module
 from app.agent.api.executor import ApiExecutionContext, MoviePilotApiExecutor
 from app.agent.middleware.config import RuntimeConfigMiddleware
@@ -365,6 +366,15 @@ def test_timeout_notice_requires_checking_existing_write_status() -> None:
     message = MoviePilotAgent._friendly_execution_error_message(TimeoutError())
     assert "超时" in message
     assert "先确认状态" in message
+
+
+def test_friendly_execution_error_returns_sanitized_primary_message(monkeypatch) -> None:
+    """
+    普通异常应返回脱敏后的主错误信息，而不是吞掉真实原因回退到通用提示。
+    """
+    monkeypatch.setattr(orchestrator_module, "get_runtime_setting", lambda _key: None)
+    message = MoviePilotAgent._friendly_execution_error_message(RuntimeError("真实失败原因"))
+    assert message == "真实失败原因"
 
 
 @pytest.mark.asyncio

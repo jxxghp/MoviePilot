@@ -1689,9 +1689,7 @@ class MoviePilotAgent:
         if LLMHelper.is_unsupported_image_url_format_error(error):
             return INVALID_IMAGE_URL_MESSAGE
         message = cls._primary_exception_message(error)
-        if not message:
-            return AGENT_EXECUTION_ERROR_MESSAGE
-        return AGENT_EXECUTION_ERROR_MESSAGE
+        return message or AGENT_EXECUTION_ERROR_MESSAGE
 
     def _report_execution_error(self, error: Exception, messages: List[BaseMessage]) -> tuple[str, str]:
         """
