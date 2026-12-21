@@ -351,6 +351,7 @@ class FileSystemProxy:
         info = os.stat(path)
         return {
             "size": info.st_size, "mtime": info.st_mtime,
+            "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns,
             "dev": info.st_dev, "ino": info.st_ino,
             "is_dir": os.path.isdir(path), "is_file": os.path.isfile(path),
         }
