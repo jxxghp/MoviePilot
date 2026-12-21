@@ -671,9 +671,12 @@ async def seerr_subscribe(
     if notification_type not in ["MEDIA_APPROVED", "MEDIA_AUTO_APPROVED"]:
         return _SchemaResponse(success=False, message="不支持的通知类型")
     subject = req_json.get("subject")
-    media_type = MediaType.MOVIE if req_json.get("media", {}).get("media_type") == "movie" else MediaType.TV
-    tmdbId = req_json.get("media", {}).get("tmdbId")
-    if not media_type or not tmdbId or not subject:
+    media = req_json.get("media")
+    if not isinstance(media, dict):
+        return _SchemaResponse(success=False, message="请求参数不正确")
+    media_type = MediaType.MOVIE if media.get("media_type") == "movie" else MediaType.TV
+    tmdbId = media.get("tmdbId")
+    if not tmdbId or not subject:
         return _SchemaResponse(success=False, message="请求参数不正确")
     user_name = req_json.get("request", {}).get("requestedBy_username")
     # 添加订阅
@@ -692,10 +695,19 @@ async def seerr_subscribe(
         )
     else:
         seasons = []
-        for extra in req_json.get("extra", []):
-            if extra.get("name") == "Requested Seasons":
-                seasons = [int(str(sea).strip()) for sea in extra.get("value").split(", ") if str(sea).isdigit()]
-                break
+        extras = req_json.get("extra", [])
+        if not isinstance(extras, list):
+            return _SchemaResponse(success=False, message="请求参数不正确")
+        for extra in extras:
+            if not isinstance(extra, dict):
+                continue
+            if extra.get("name") != "Requested Seasons":
+                continue
+            value = extra.get("value")
+            if not isinstance(value, str):
+                return _SchemaResponse(success=False, message="请求参数不正确")
+            seasons = [int(str(sea).strip()) for sea in value.split(", ") if str(sea).isdigit()]
+            break
         for season in seasons:
             resolve_background_task_registry(task_registry).create_sync(
                 start_subscribe_add,

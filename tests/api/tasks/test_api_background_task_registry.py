@@ -6,6 +6,8 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from app.api.dependencies import subscription as subscription_dependencies
 from app.api.endpoints import anthropic, history, message, openai, site, subscribe, webhook
 from app.application.subscription.search import SubscribeSearchActor
@@ -187,6 +189,26 @@ class _SeerrRequest:
         }
 
 
+class _MalformedSeerrRequest:
+    """
+    提供畸形 Seerr webhook 报文，验证端点优雅拒绝而非抛出 500。
+    """
+
+    def __init__(self, payload: dict) -> None:
+        """
+        保存待返回的畸形报文。
+
+        :param payload: 模拟 Seerr 发来的 JSON 报文
+        """
+        self._payload = payload
+
+    async def json(self) -> dict:
+        """
+        返回构造的畸形报文。
+        """
+        return self._payload
+
+
 def test_webhook_post_uses_task_registry() -> None:
     """
     POST webhook 应登记解析任务，响应仍只表示宿主已接受。
@@ -284,6 +306,52 @@ def test_seerr_subscribe_uses_task_registry(monkeypatch) -> None:
         "username": "tester",
     }
     assert owner == "api.subscribe.seerr"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {
+            # media 为 null
+            "notification_type": "MEDIA_APPROVED",
+            "subject": "测试电影",
+            "media": None,
+            "request": {"requestedBy_username": "tester"},
+        },
+        {
+            # extra 为 null（TV 分支）
+            "notification_type": "MEDIA_APPROVED",
+            "subject": "测试剧集",
+            "media": {"media_type": "tv", "tmdbId": 123},
+            "extra": None,
+        },
+        {
+            # value 非字符串（TV 分支）
+            "notification_type": "MEDIA_APPROVED",
+            "subject": "测试剧集",
+            "media": {"media_type": "tv", "tmdbId": 123},
+            "extra": [{"name": "Requested Seasons", "value": 123}],
+        },
+    ],
+)
+def test_seerr_subscribe_rejects_malformed_payload(monkeypatch, payload) -> None:
+    """
+    Seerr 畸形报文应返回参数错误而非抛出异常，且不登记任何订阅任务。
+    """
+    registry = _TaskRegistry()
+    monkeypatch.setattr(
+        subscribe,
+        "get_api_runtime_config_snapshot",
+        lambda: SimpleNamespace(api_token="token"),
+    )
+    monkeypatch.setattr(subscribe, "validate_api_credential_identity", lambda: None)
+
+    response = asyncio.run(
+        subscribe.seerr_subscribe(_MalformedSeerrRequest(payload), registry, "token")
+    )
+
+    assert response.success is False
+    assert registry.calls == []
 
 
 def test_manual_subscription_search_uses_task_registry() -> None:
