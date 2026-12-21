@@ -4,10 +4,10 @@
 
 from __future__ import annotations
 
-import threading
 import time
 import traceback
 from collections.abc import Callable
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from functools import wraps
 from pathlib import Path
 from typing import Any, Optional, ParamSpec, TypeVar, cast
@@ -21,6 +21,7 @@ from app.runtime.extensions.plugin.gil import (
 )
 from app.runtime.log import bind_plugin_instance
 from app.runtime.observability import record_metric
+from app.runtime.thread import ThreadHelper
 from app.schemas.plugin import PluginLifecycleActivity, PluginRuntimeStatus
 
 P = ParamSpec("P")
@@ -444,11 +445,11 @@ class PluginLifecycle:
 
     def _run_hook_bounded(self, hook: Callable[[], Any]) -> tuple[bool, Any]:
         """
-        在独立守护线程执行停机钩子，超出预算时返回未收敛。
+        在线程池执行停机钩子并限时等待，超出预算时返回未收敛。
 
         钩子可能在插件侧永久阻塞，直接同步调用会长期占用生命周期执行权并连坐
-        其它插件；改为守护线程执行并限时等待，超时后本方法返回、执行权随之释放，
-        残留的守护线程随进程退出回收。
+        其它插件；改为提交到宿主线程池并限时等待，超时后本方法返回、执行权随之
+        释放，仍在执行的钩子由线程池 worker 持有，不阻塞其它插件。
 
         :param hook: 旧 ABI 停机钩子（close / stop_service）
         :return: (是否在预算内返回, 钩子返回值)；超时返回 (False, None)
@@ -464,10 +465,10 @@ class PluginLifecycle:
             except Exception as error:  # noqa: BLE001
                 outcome["error"] = error
 
-        thread = threading.Thread(target=runner, daemon=True, name="plugin-quiesce-hook")
-        thread.start()
-        thread.join(timeout=PLUGIN_HOOK_TIMEOUT_SECONDS)
-        if thread.is_alive():
+        future = ThreadHelper().submit(runner)
+        try:
+            future.result(timeout=PLUGIN_HOOK_TIMEOUT_SECONDS)
+        except FutureTimeoutError:
             return False, None
         if "error" in outcome:
             raise outcome["error"]

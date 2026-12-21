@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11620,
-  "edge_sha256": "a69d2647eac976670dea46e18eec363d46b71fff0fdd79dd3d24378c23024190",
+  "edge_count": 11621,
+  "edge_sha256": "355ce999bf46d5b1d51001efdd0731d161e06332d2e3b20295bd317b4d6c753f",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -10796,6 +10796,7 @@
     "app.runtime.extensions.plugin.lifecycle -> app.runtime.extensions.plugin.gil",
     "app.runtime.extensions.plugin.lifecycle -> app.runtime.log",
     "app.runtime.extensions.plugin.lifecycle -> app.runtime.observability",
+    "app.runtime.extensions.plugin.lifecycle -> app.runtime.thread",
     "app.runtime.extensions.plugin.lifecycle -> app.schemas",
     "app.runtime.extensions.plugin.lifecycle -> app.schemas.plugin",
     "app.runtime.extensions.plugin.loader -> app.domain",
