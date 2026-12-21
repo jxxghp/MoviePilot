@@ -125,7 +125,7 @@ class CookieCloudHelper:
             # 只有cf的cookie过滤掉
             cloudflare_cookie = True
             for content in content_list:
-                if content["name"] != "cf_clearance":
+                if content.get("name") != "cf_clearance":
                     cloudflare_cookie = False
                     break
             if cloudflare_cookie:
