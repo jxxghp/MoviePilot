@@ -256,7 +256,7 @@ class PluginPackageSourcePort(Protocol):
         :param timeout: 每次请求超时，单位为秒，默认 60；None 沿用传输实现约定
         :param is_api: 是否为 API 请求；True 且未提供公开资产地址时跳过镜像
         :param mirror_url: 可选的公开 Release 资产地址，镜像匿名下载失败后回退原始地址
-        :param api_url: 可选 Contents API 原文地址，配置认证请求头时作为第二出口
+        :param api_url: 可选 Contents API 原文地址，配置认证请求头时加入镜像与原始出口之间
         :return: 已读取内容的响应；所有传输策略均失败时返回 None
         """
 
@@ -278,7 +278,7 @@ class PluginPackageSourcePort(Protocol):
         :param timeout: 每次请求超时，单位为秒，默认 60；None 沿用传输实现约定
         :param is_api: 是否为 API 请求；True 且未提供公开资产地址时跳过镜像
         :param mirror_url: 可选的公开 Release 资产地址，镜像匿名下载失败后回退原始地址
-        :param api_url: 可选 Contents API 原文地址，配置认证请求头时作为第二出口
+        :param api_url: 可选 Contents API 原文地址，配置认证请求头时加入镜像与原始出口之间
         :return: 已读取内容的响应；所有传输策略均失败时返回 None
         """
 
@@ -1065,6 +1065,7 @@ class PluginPackageManager:
         通过外部来源客户端同步读取远端内容。
 
         :param mirror_url: 可选的公开 Release 资产地址，由来源客户端隔离镜像凭据
+        :param api_url: 可选 Contents API 原文地址，由来源客户端按认证状态加入降级
         """
         return self._require_source().request(
             url,
@@ -1088,6 +1089,7 @@ class PluginPackageManager:
         通过外部来源客户端异步读取远端内容。
 
         :param mirror_url: 可选的公开 Release 资产地址，由来源客户端隔离镜像凭据
+        :param api_url: 可选 Contents API 原文地址，由来源客户端按认证状态加入降级
         """
         return await self._require_source().async_request(
             url,

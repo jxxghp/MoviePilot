@@ -18,7 +18,7 @@ async def test_sync_and_async_github_requests_share_fallback_policy(
     monkeypatch,
 ) -> None:
     """
-    同步与异步请求必须使用相同镜像和单一出口顺序及参数。
+    同步与异步请求必须使用相同镜像与代理回退顺序及参数。
     """
     proxy = {"all": "http://proxy.example:7890"}
     runtime_settings = SimpleNamespace(

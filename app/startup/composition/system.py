@@ -225,7 +225,7 @@ class _PluginMarketAdapter(PluginMarketPort):
 
     def __init__(self, settings: RuntimeSettingsService) -> None:
         """
-        保存代理与 User-Agent 设置提供器。
+        保存代理、GitHub 镜像与请求头设置提供器。
         """
         self._settings = settings
 
@@ -279,8 +279,8 @@ class _PluginMarketAdapter(PluginMarketPort):
                 mirror = f"http://{mirror}"
             routes.append((f"{mirror}{url}", {}, True))
         api_url = self._wiki_api_url(url)
-        github_headers = self._settings.get("GITHUB_HEADERS") or {}
-        if api_url and github_headers.get("Authorization"):
+        github_headers = self._settings.get("GITHUB_HEADERS")
+        if api_url and isinstance(github_headers, dict) and github_headers.get("Authorization"):
             routes.append(
                 (
                     api_url,

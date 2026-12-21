@@ -364,7 +364,7 @@ async def test_plugin_index_fallback_checks_response_before_accepting_it(
     expected_error: str | None,
 ) -> None:
     """
-    只有可解析索引或原始出口的 404 可以结束降级；镜像失败后仍保留原始出口的结果。
+    只有可解析索引或非镜像出口的 404 可以结束降级；镜像失败后仍保留原始出口的结果。
     """
     debug, warning, error = Mock(), Mock(), Mock()
     monkeypatch.setattr(plugin_client_module.logger, "debug", debug)
@@ -1627,7 +1627,7 @@ async def test_plugin_index_api_fallback_policy(
     expected_calls: list[int],
 ) -> None:
     """
-    Contents API 仅在镜像失败后使用，权威 404 结束降级，其他故障继续回落到原始出口。
+    镜像成功时跳过 Contents API；镜像失败后走 API，权威 404 结束降级，其他故障继续回落到原始出口。
     """
     settings = {
         "GITHUB_PROXY": "https://mirror.example",

@@ -243,6 +243,7 @@ async def test_readme_probe_uses_proxy_stream_and_caches_result(
             f"https://raw.githubusercontent.com/example/plugins/main/{directory}/demo/README.md",
             headers={"X-Test": "header"},
             timeout=5,
+            api_url=f"https://api.github.com/repos/example/plugins/contents/{directory}/demo/README.md?ref=main",
         )
     finally:
         await transport.async_get_plugin_readme_url.cache_clear()
@@ -269,6 +270,11 @@ async def test_unavailable_readme_is_negative_cached(
         yield SimpleNamespace(status_code=status, headers={"content-type": content_type}) if status else None
 
     monkeypatch.setattr(client_module, "AsyncRequestUtils", Mock(return_value=SimpleNamespace(get_stream=stream)))
+    monkeypatch.setattr(
+        client_module,
+        "get_runtime_setting",
+        lambda key, default=None: (lambda **_kwargs: {}) if key == "REPO_GITHUB_HEADERS" else default,
+    )
     transport = PluginMarketTransport()
     await transport.async_get_plugin_readme_url.cache_clear()
     try:
@@ -295,6 +301,7 @@ async def test_readme_probe_has_total_timeout(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(client_module, "AsyncRequestUtils", Mock(return_value=SimpleNamespace(get_stream=stream)))
     monkeypatch.setattr(client_module, "PLUGIN_README_REQUEST_TIMEOUT", 0.01)
+    monkeypatch.setattr(client_module, "PLUGIN_README_TOTAL_TIMEOUT", 0.01)
     transport = PluginMarketTransport()
     await transport.async_get_plugin_readme_url.cache_clear()
     try:

@@ -1164,7 +1164,7 @@ class PluginMarketTransport(metaclass=WeakSingleton):
         :param url: GitHub 原始索引地址
         :param headers: 仓库请求头
         :param timeout: 单出口请求超时秒数
-        :return: 有效索引，或以 None 表示原始出口确认索引不存在
+        :return: 有效索引，或以 None 表示非镜像出口确认索引不存在
         :raises _PluginIndexReadError: 所有出口均未返回可判定结果
         """
         strategies = cls._build_github_request_strategies(
@@ -1223,7 +1223,7 @@ class PluginMarketTransport(metaclass=WeakSingleton):
         :param url: GitHub 原始索引地址
         :param headers: 仓库请求头
         :param timeout: 单出口请求超时秒数
-        :return: 有效索引，或以 None 表示原始出口确认索引不存在
+        :return: 有效索引，或以 None 表示非镜像出口确认索引不存在
         :raises _PluginIndexReadError: 所有出口均未返回可判定结果
         """
         strategies = cls._build_github_request_strategies(
@@ -1836,7 +1836,7 @@ class PluginMarketTransport(metaclass=WeakSingleton):
                                 mirror_url: Optional[str] = None,
                                 api_url: Optional[str] = None) -> Optional[Response]:
         """
-        使用自动降级策略，请求资源：可选镜像站后只使用一个出口；
+        使用自动降级策略，依次尝试可选镜像站、Contents API 与代理或直连出口；
         显式配置代理时不再追加无效直连。
 
         :param url: 目标URL
@@ -1890,6 +1890,7 @@ class PluginMarketTransport(metaclass=WeakSingleton):
         向包来源客户端公开既有同步 GitHub 降级传输。
 
         :param mirror_url: 可选的公开 Release 资产地址，失败后保留原 API 出口
+        :param api_url: 可选 Contents API 原文地址，仅在带认证请求头时参与降级
         """
         return PluginMarketTransport.__request_with_fallback(
             url,
@@ -1985,7 +1986,7 @@ class PluginMarketTransport(metaclass=WeakSingleton):
                                             mirror_url: Optional[str] = None,
                                             api_url: Optional[str] = None) -> Optional[httpx2.Response]:
         """
-        使用自动降级策略，异步请求资源：可选镜像站后只使用一个出口；
+        使用自动降级策略，异步请求依次尝试可选镜像站、Contents API 与代理或直连出口；
         显式配置代理时不再追加无效直连。
 
         :param url: 目标URL
@@ -2039,6 +2040,7 @@ class PluginMarketTransport(metaclass=WeakSingleton):
         向包来源客户端公开既有异步 GitHub 降级传输。
 
         :param mirror_url: 可选的公开 Release 资产地址，失败后保留原 API 出口
+        :param api_url: 可选 Contents API 原文地址，仅在带认证请求头时参与降级
         """
         return await PluginMarketTransport.__async_request_with_fallback(
             url,
@@ -2094,7 +2096,7 @@ class PluginMarketTransport(metaclass=WeakSingleton):
         """
         流式检查 README 响应头，拒绝镜像验证页，不下载文档正文。
 
-        :param url: GitHub 原始文件地址或既有配置中的镜像地址
+        :param url: GitHub 原始文件地址、镜像地址或 Contents API 地址
         :param options: 代理策略提供的鉴权、出口和短超时参数
         :return: 响应成功且不是 HTML 时为 True；传输异常交由外层降级处理
         """
@@ -2727,6 +2729,7 @@ class PluginPackageSourceClient:
         同步读取 GitHub 元数据或制品。
 
         :param mirror_url: 可选的公开 Release 资产地址，镜像使用匿名请求
+        :param api_url: 可选 Contents API 原文地址，仅在带认证请求头时参与降级
         """
         return self._transport.request_with_fallback(
             url,
@@ -2751,6 +2754,7 @@ class PluginPackageSourceClient:
         异步读取 GitHub 元数据或制品。
 
         :param mirror_url: 可选的公开 Release 资产地址，镜像使用匿名请求
+        :param api_url: 可选 Contents API 原文地址，仅在带认证请求头时参与降级
         """
         return await self._transport.async_request_with_fallback(
             url,
