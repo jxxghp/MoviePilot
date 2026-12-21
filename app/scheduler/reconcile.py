@@ -487,7 +487,7 @@ class SchedulerReconcileOwner(_SchedulerOwnerBase):
             return
         # 最大重试次数
         __max_try__ = 30
-        if self._auth_count > __max_try__:
+        if self._auth_count >= __max_try__:
             if not self._auth_message:
                 self._scheduler_services().put_message(
                     title="用户认证失败",
