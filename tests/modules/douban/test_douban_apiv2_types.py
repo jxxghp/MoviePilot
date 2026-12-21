@@ -64,3 +64,37 @@ def test_get_signing_preserves_pagination_and_timestamp() -> None:
     assert params["start"] is None
     assert params["count"] == 20
     assert params["_sig"] == "8yExvTiaclGFwomN18sCsMQJt2c="
+
+
+def test_ts_default_is_evaluated_at_call_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    ts 缺省时应在调用瞬间取当前日期，而不是复用模块导入时冻结的日期。
+    """
+    from datetime import datetime as _datetime
+
+    class _FakeClock:
+        """
+        固定返回 2026-12-21 的时钟，用于区分调用时求值与导入时冻结。
+        """
+
+        @staticmethod
+        def now() -> _datetime:
+            return _datetime(2026, 12, 21, 10, 0, 0)
+
+        @staticmethod
+        def strftime(value: _datetime, fmt: str) -> str:
+            return _datetime.strftime(value, fmt)
+
+    monkeypatch.setattr("app.modules.douban.apiv2.datetime", _FakeClock)
+
+    api = object.__new__(DoubanApi)
+    payload = {"subjects": []}
+    response = Mock(status_code=200, json=Mock(return_value=payload))
+    api._request = Mock(get_res=Mock(return_value=response))
+    api.clear_cache()
+    try:
+        assert api.search("离线测试") == payload
+        params = api._request.get_res.call_args.kwargs["params"]
+        assert params["_ts"] == "20261221"
+    finally:
+        api.clear_cache()
