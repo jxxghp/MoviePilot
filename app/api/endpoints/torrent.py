@@ -141,19 +141,29 @@ async def delete_cache(
             return _SchemaResponse(success=False, message=f"站点 {domain} 缓存不存在")
 
         # 查找并删除指定种子
-        original_count = len(cache_data[domain])
+        original_contexts = cache_data[domain]
+        matched = [
+            context
+            for context in original_contexts
+            if context.torrent_info is not None
+            and HashUtils.md5(
+                f"{context.torrent_info.title}{context.torrent_info.description}"
+            )
+            == torrent_hash
+        ]
+        if not matched:
+            return _SchemaResponse(success=False, message="未找到指定的种子")
+
+        # 仅删除命中的种子，保留 torrent_info 为 None 的无关缓存项
         cache_data[domain] = [
             context
-            for context in cache_data[domain]
-            if context.torrent_info is not None
-            if HashUtils.md5(
+            for context in original_contexts
+            if context.torrent_info is None
+            or HashUtils.md5(
                 f"{context.torrent_info.title}{context.torrent_info.description}"
             )
             != torrent_hash
         ]
-
-        if len(cache_data[domain]) == original_count:
-            return _SchemaResponse(success=False, message="未找到指定的种子")
 
         # 保存更新后的缓存：影视与音乐分别回写各自存储文件
         video_cache, music_cache = torrents_chain.split_cache_contexts(cache_data)
