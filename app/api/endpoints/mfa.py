@@ -133,6 +133,10 @@ class OtpVerifyRequest(_SchemaBaseModel):
 
     uri: str = _Field(description="待绑定的 OTP 密钥 URI，包含用于本次校验和保存的密钥")
     otpPassword: str = _Field(description="用户输入的动态验证码")
+    password: Optional[str] = _Field(
+        default=None,
+        description="已启用 OTP 时覆盖密钥所需的当前登录密码，首次绑定无需提供",
+    )
 
 
 class OtpDisableRequest(_SchemaBaseModel):
@@ -177,6 +181,10 @@ async def otp_verify(
     """
     验证用户输入的 OTP 码，验证通过后正式开启 OTP 验证
     """
+    # 已启用 OTP 的用户覆盖密钥属于敏感操作，需要再次校验当前登录密码
+    if getattr(current_user, "is_otp", False):
+        if not data.password or not await service.verify_password(current_user.id, data.password):
+            return _SchemaResponse(success=False, message="密码错误")
     if not OtpUtils.is_legal(data.uri, data.otpPassword):
         return _SchemaResponse(success=False, message="验证码错误")
     await service.update_otp(
@@ -214,6 +222,7 @@ class PassKeyRegistrationStart(_SchemaBaseModel):
     """
 
     name: str = _Field(default="通行密钥", description="待注册通行密钥的显示名称，默认通行密钥")
+    password: str = _Field(description="当前用户的登录密码，用于确认新增敏感凭据")
 
 
 class PassKeyRegistrationFinish(_SchemaBaseModel):
@@ -251,6 +260,7 @@ class NativePasskeyRegistrationStart(_SchemaBaseModel):
     name: str = _Field(default="通行密钥", max_length=100, description="注册后显示的通行密钥名称")
     platform: NativePasskeyPlatform = _Field(description="原生客户端平台标识")
     instance_url: str = _Field(min_length=1, max_length=2048, description="App 当前选择的实例入口，必须已由管理员声明")
+    password: str = _Field(description="当前用户的登录密码，用于确认新增敏感凭据")
 
 
 class NativePasskeyRegistrationFinish(_SchemaBaseModel):
@@ -300,13 +310,20 @@ def _legacy_credentials(passkeys: list[Any]) -> list[Any]:
     summary="开始注册 PassKey",
     response_model=_SchemaResponse[_SchemaPasskeyStartData],
 )
-def passkey_register_start(
-    current_user: Annotated[ApiPrincipal, Depends(get_current_active_user)],
+async def passkey_register_start(
+    passkey_req: PassKeyRegistrationStart,
+    current_user: Annotated[ApiPrincipal, Depends(get_current_active_user_async)],
     service: PasskeyService = Depends(get_passkey_service),
+    user_service: UserService = Depends(get_user_service),
 ) -> Any:
     """
     开始注册 PassKey - 生成注册选项
+
+    新增敏感凭据前校验当前登录密码，防止仅凭会话令牌注册通行密钥。
     """
+    # 验证密码
+    if not await user_service.verify_password(current_user.id, passkey_req.password):
+        return _SchemaResponse(success=False, message="密码错误")
     try:
         # 获取用户已有的PassKey
         existing_passkeys = _legacy_credentials(service.list_by_user_id(current_user.id))
@@ -595,14 +612,20 @@ def confirm_native_passkey_instance(
     summary="开始注册原生通行密钥",
     response_model=_SchemaResponse[_SchemaPasskeyStartData],
 )
-def native_passkey_register_start(
+async def native_passkey_register_start(
     passkey_req: NativePasskeyRegistrationStart,
-    current_user: Annotated[ApiPrincipal, Depends(get_current_active_user)],
+    current_user: Annotated[ApiPrincipal, Depends(get_current_active_user_async)],
     service: PasskeyService = Depends(get_passkey_service),
+    user_service: UserService = Depends(get_user_service),
 ) -> Any:
     """
     为当前已登录用户生成绑定官方 RP 与受信任平台 Origin 的注册挑战。
+
+    新增敏感凭据前校验当前登录密码，防止仅凭会话令牌注册通行密钥。
     """
+    # 验证密码
+    if not await user_service.verify_password(current_user.id, passkey_req.password):
+        return _SchemaResponse(success=False, message="密码错误")
     try:
         expected_origins = PassKeyHelper.get_native_origins(passkey_req.platform)
         if not expected_origins:

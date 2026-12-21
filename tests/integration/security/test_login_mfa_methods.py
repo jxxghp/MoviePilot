@@ -4,6 +4,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -177,7 +178,8 @@ def test_passkey_authentication_start_returns_object_options(monkeypatch):
     assert payload.transaction_token == "authentication-transaction"
 
 
-def test_passkey_registration_start_returns_object_options(monkeypatch):
+@pytest.mark.asyncio
+async def test_passkey_registration_start_returns_object_options(monkeypatch):
     """
     Passkey 注册选项应作为对象返回，避免统一响应模型校验失败。
     """
@@ -194,10 +196,13 @@ def test_passkey_registration_start_returns_object_options(monkeypatch):
         staticmethod(lambda **_: "registration-transaction"),
     )
     user = SimpleNamespace(id=1, name="user", settings={})
+    user_service = SimpleNamespace(verify_password=AsyncMock(return_value=True))
 
-    response = mfa_endpoint.passkey_register_start(
+    response = await mfa_endpoint.passkey_register_start(
+        passkey_req=mfa_endpoint.PassKeyRegistrationStart(password="password"),
         current_user=user,
         service=SimpleNamespace(list_by_user_id=lambda user_id: []),
+        user_service=user_service,
     )
     payload = schemas.PasskeyStartData.model_validate(response.data)
 

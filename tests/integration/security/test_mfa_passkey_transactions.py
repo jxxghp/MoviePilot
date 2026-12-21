@@ -379,3 +379,110 @@ async def test_passkey_delete_rejects_invalid_password_before_deletion():
     assert result.success is False
     assert result.message == "密码错误"
     passkey_service.delete_by_id.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_otp_verify_requires_password_when_otp_already_enabled():
+    """
+    已启用 OTP 的用户覆盖密钥必须再次校验登录密码，不能仅凭会话完成。
+    """
+    data = mfa_endpoint.OtpVerifyRequest(
+        uri="otpauth://totp/test?secret=TEST",
+        otpPassword="123456",
+        password="wrong",
+    )
+    current_user = SimpleNamespace(id=7, name="user", is_otp=True)
+    user_service = SimpleNamespace(
+        verify_password=AsyncMock(return_value=False),
+        update_otp=AsyncMock(),
+    )
+
+    with patch.object(mfa_endpoint.OtpUtils, "is_legal", return_value=True):
+        result = await mfa_endpoint.otp_verify(
+            data=data,
+            service=user_service,
+            current_user=current_user,
+        )
+
+    assert result.success is False
+    assert result.message == "密码错误"
+    user_service.verify_password.assert_awaited_once_with(7, "wrong")
+    user_service.update_otp.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_otp_verify_rejects_missing_password_when_otp_enabled():
+    """
+    已启用 OTP 时未提供登录密码应直接拒绝，且不得校验验证码或覆盖密钥。
+    """
+    data = mfa_endpoint.OtpVerifyRequest(
+        uri="otpauth://totp/test?secret=TEST",
+        otpPassword="123456",
+    )
+    current_user = SimpleNamespace(id=7, name="user", is_otp=True)
+    user_service = SimpleNamespace(
+        verify_password=AsyncMock(return_value=True),
+        update_otp=AsyncMock(),
+    )
+
+    with patch.object(mfa_endpoint.OtpUtils, "is_legal", return_value=True) as is_legal:
+        result = await mfa_endpoint.otp_verify(
+            data=data,
+            service=user_service,
+            current_user=current_user,
+        )
+
+    assert result.success is False
+    assert result.message == "密码错误"
+    user_service.verify_password.assert_not_awaited()
+    is_legal.assert_not_called()
+    user_service.update_otp.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_otp_verify_first_binding_does_not_require_password():
+    """
+    首次绑定 OTP 时用户尚未启用 OTP，不应强制要求登录密码。
+    """
+    data = mfa_endpoint.OtpVerifyRequest(
+        uri="otpauth://totp/test?secret=TEST",
+        otpPassword="123456",
+    )
+    current_user = SimpleNamespace(id=7, name="user", is_otp=False)
+    user_service = SimpleNamespace(
+        verify_password=AsyncMock(),
+        update_otp=AsyncMock(),
+    )
+
+    with patch.object(mfa_endpoint.OtpUtils, "is_legal", return_value=True):
+        result = await mfa_endpoint.otp_verify(
+            data=data,
+            service=user_service,
+            current_user=current_user,
+        )
+
+    assert result.success is True
+    user_service.verify_password.assert_not_awaited()
+    user_service.update_otp.assert_awaited_once_with("user", True, "TEST")
+
+
+@pytest.mark.asyncio
+async def test_passkey_register_start_requires_password():
+    """
+    注册通行密钥前必须校验登录密码，密码错误时不得签发注册挑战。
+    """
+    current_user = SimpleNamespace(id=7, name="user", settings={})
+    passkey_service = SimpleNamespace(list_by_user_id=Mock(return_value=[]))
+    user_service = SimpleNamespace(verify_password=AsyncMock(return_value=False))
+
+    result = await mfa_endpoint.passkey_register_start(
+        passkey_req=mfa_endpoint.PassKeyRegistrationStart(password="wrong"),
+        current_user=current_user,
+        service=passkey_service,
+        user_service=user_service,
+    )
+
+    assert result.success is False
+    assert result.message == "密码错误"
+    user_service.verify_password.assert_awaited_once_with(7, "wrong")
+    passkey_service.list_by_user_id.assert_not_called()

@@ -22,7 +22,7 @@
 |---|---|---|
 | `GET /native/status?platform=...&instance_url=...` | 匿名 | 标准包装 `data={available,enabled,reason}`；`instance_url` 可选，传入时会核验该地址是否已声明；`available` 表示配置具备签发条件，`enabled` 还要求本实例已有原生凭据，`reason` 在不可用时返回 `platform_not_configured`、`instance_url_not_configured` 或 `instance_url_mismatch` |
 | `POST /native/instance` | 活跃管理员 | `{platform,instance_url}`；明确确认后幂等、原子追加允许入口，返回与 status 相同的数据；普通用户 403，非法入口/禁用平台 400 |
-| `POST /native/register/start` | 当前活跃用户 | `{platform,instance_url,name?}`；标准包装 `data={options,transaction_token}` |
+| `POST /native/register/start` | 当前活跃用户 | `{platform,instance_url,name?,password}`；`password` 为当前登录密码，用于确认新增敏感凭据；标准包装 `data={options,transaction_token}` |
 | `POST /native/register/finish` | 同一用户 | `{credential,transaction_token}`；标准成功/失败包装 |
 | `POST /native/authenticate/start` | 匿名 | `{platform,instance_url,username?}`；标准包装 `data={options,transaction_token}` |
 | `POST /native/authenticate/finish` | 匿名 | `{credential,transaction_token}`；成功返回既有 Token 原始合同，失败为 HTTP 401 |

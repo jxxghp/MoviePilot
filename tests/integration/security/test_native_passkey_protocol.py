@@ -2,12 +2,13 @@
 以真实 WebAuthn 编解码和签名验证固定 RP 的注册、登录与隔离边界。
 """
 
+import asyncio
 import base64
 import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import cbor2
 import pytest
@@ -86,9 +87,11 @@ def register(account, origin=ORIGIN, rp_id=NATIVE_PASSKEY_RP_ID, flags=0x45):
     构造 none attestation 并通过真实注册验证保存凭据，不替换密码学边界。
     """
     user, service, _, key = account
-    start = endpoint.native_passkey_register_start(
-        endpoint.NativePasskeyRegistrationStart(platform="ios", instance_url=INSTANCE, name="手机"), user, service,
-    )
+    user_service = SimpleNamespace(verify_password=AsyncMock(return_value=True))
+    start = asyncio.run(endpoint.native_passkey_register_start(
+        endpoint.NativePasskeyRegistrationStart(platform="ios", instance_url=INSTANCE, name="手机", password="password"),
+        user, service, user_service,
+    ))
     assert start.success
     options = start.data["options"]
     numbers = key.public_key().public_numbers()
@@ -200,10 +203,31 @@ def test_unknown_instance_cannot_request_relayable_challenge(account):
     """
     with pytest.raises(ValueError):
         PassKeyHelper.native_challenge("https://evil.example")
-    result = endpoint.native_passkey_register_start(endpoint.NativePasskeyRegistrationStart(
-        platform="ios", instance_url="https://evil.example"), account[0], account[1])
+    user_service = SimpleNamespace(verify_password=AsyncMock(return_value=True))
+    result = asyncio.run(endpoint.native_passkey_register_start(endpoint.NativePasskeyRegistrationStart(
+        platform="ios", instance_url="https://evil.example", password="password"), account[0], account[1], user_service))
     assert not result.success
     account[1].create.assert_not_called()
+
+
+def test_native_register_start_requires_password(account):
+    """
+    原生通行密钥注册前必须校验登录密码，密码错误时不得签发注册挑战。
+    """
+    user, service, records, _ = account
+    user_service = SimpleNamespace(verify_password=AsyncMock(return_value=False))
+
+    result = asyncio.run(endpoint.native_passkey_register_start(
+        endpoint.NativePasskeyRegistrationStart(
+            platform="ios", instance_url=INSTANCE, name="手机", password="wrong",
+        ),
+        user, service, user_service,
+    ))
+
+    assert not result.success
+    assert result.message == "密码错误"
+    user_service.verify_password.assert_awaited_once_with(user.id, "wrong")
+    assert records == []
 
 
 def test_random_handles_isolate_instances_even_when_username_and_domain_match():
