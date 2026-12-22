@@ -165,7 +165,7 @@ class Ugreen:
     _playhost: Optional[str] = None
 
     _libraries: dict[str, dict[str, Any]] = {}
-    _library_paths: dict[str, str] = {}
+    _library_paths: dict[str, list[str]] = {}
     _sync_libraries: List[str] = []
     _scan_type: int = 2
     _verify_ssl: bool = True
@@ -1109,16 +1109,18 @@ class Ugreen:
             op_type=2,
         )
 
-    def __load_library_paths(self) -> dict[str, str]:
+    def __load_library_paths(self) -> dict[str, list[str]]:
         """
         分页收集内部接口的媒体库目录，限制最多 200 页。
 
-        :return: 媒体库标识到路径的映射；接口失败保留此前结果，达到页数上限时记录警告并停止
+        一个媒体库集合可能挂载多个目录（本地盘、网盘、CIFS），按集合 ID 聚合为路径列表。
+
+        :return: 媒体库标识到路径列表的映射；接口失败保留此前结果，达到页数上限时记录警告并停止
         """
         if not self._api:
             return {}
 
-        paths: dict[str, str] = {}
+        paths: dict[str, list[str]] = {}
         page = 1
         while page <= self.LIBRARY_PATH_PAGE_LIMIT:
             data = self._api.poster_wall_get_folder(page=page, page_size=100)
@@ -1129,7 +1131,11 @@ class Ugreen:
                 lib_id = folder.get("media_lib_set_id")
                 lib_path = folder.get("path")
                 if lib_id is not None and lib_path:
-                    paths[str(lib_id)] = str(lib_path)
+                    key = str(lib_id)
+                    value = str(lib_path)
+                    bucket = paths.setdefault(key, [])
+                    if value not in bucket:
+                        bucket.append(value)
 
             if data.get("is_last_page"):
                 break
@@ -1168,7 +1174,8 @@ class Ugreen:
                 continue
 
             lib_name = lib.get("media_name") or ""
-            lib_path = self._library_paths.get(lib_id)
+            lib_paths = self._library_paths.get(lib_id) or []
+            lib_path = lib_paths[0] if lib_paths else None
             library_type = self.__infer_library_type(lib_name, lib_path)
 
             poster_paths = lib.get("poster_paths") or []
@@ -1807,8 +1814,8 @@ class Ugreen:
         if not self._library_paths:
             self.get_librarys()
 
-        for lib_id, lib_path in self._library_paths.items():
-            if self.__is_subpath(path_str, lib_path):
+        for lib_id, lib_paths in self._library_paths.items():
+            if any(self.__is_subpath(path_str, lib_path) for lib_path in lib_paths):
                 return lib_id
         return None
 
@@ -2243,23 +2250,25 @@ class Ugreen:
         return results
 
     def _iter_library_videos(
-        self, root_path: str, page_size: int = 100,
+        self, root_paths: Union[str, list[str]], page_size: int = 100,
     ) -> Generator[dict[str, Any], None, None]:
         """
         广度优先分页遍历海报墙目录，最多访问 20000 个不同路径。
 
         重复路径只访问一次。任意目录或分页失败都中止，不能将部分结果视为完整媒体库。
         无视频或子目录时，接口列表字段可为 null，按空列表继续遍历。
+        一个媒体库集合可能挂载多个目录，传入多个起始目录时依次全部遍历。
 
-        :param root_path: 遍历起始目录
+        :param root_paths: 遍历起始目录，单个目录或目录列表
         :param page_size: 每个目录的分页大小，默认 100
         :yields: 服务端 video_arr 中的有效视频字典
         :raises ConnectionError: 目录读取失败或超过完整遍历的路径数量上限
         """
-        if not self._api or not root_path:
+        if not self._api or not root_paths:
             raise ConnectionError("绿联内部服务尚未连接或媒体库路径为空")
 
-        queue = deque([root_path])
+        roots = [root_paths] if isinstance(root_paths, str) else list(root_paths)
+        queue = deque(roots)
         visited: set[str] = set()
         max_paths = 20000
 
@@ -2433,11 +2442,11 @@ class Ugreen:
         if not self._library_paths:
             self.get_librarys()
 
-        root_path = self._library_paths.get(library_id)
-        if not root_path and library_id not in self._libraries:
+        root_paths = self._library_paths.get(library_id) or []
+        if not root_paths and library_id not in self._libraries:
             self.get_librarys()
-            root_path = self._library_paths.get(library_id)
-        if not root_path:
+            root_paths = self._library_paths.get(library_id) or []
+        if not root_paths:
             # 绿联海报墙目录列表不包含空媒体库，已确认条目数为 0 时按空库正常结束遍历。
             library = self._libraries.get(library_id)
             if library is not None and int(library.get("video_count") or 0) == 0:
@@ -2447,7 +2456,7 @@ class Ugreen:
         skip = max(0, start_index or 0)
         remain = -1 if limit is None or limit == -1 else max(0, limit)
 
-        for video in self._iter_library_videos(root_path=root_path):
+        for video in self._iter_library_videos(root_paths=root_paths):
             video_type = video.get("type")
             if video_type not in [1, 2]:
                 continue
