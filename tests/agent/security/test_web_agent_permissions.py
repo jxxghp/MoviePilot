@@ -586,7 +586,7 @@ def test_agent_access_gate_follows_admin_only_and_channel_scope(monkeypatch) -> 
     """
     AI 助手访问校验：超管与具备 agent_chat 的渠道成员放行，普通网页用户受管理员开关控制。
     """
-    from app.api.dependencies.auth import agent_access_allowed, ensure_agent_access
+    from app.api.dependencies.auth import agent_access_allowed, ensure_agent_access, require_agent_access_async
 
     regular = SimpleNamespace(is_superuser=False, is_active=True)
     channel_member = SimpleNamespace(
@@ -599,10 +599,60 @@ def test_agent_access_gate_follows_admin_only_and_channel_scope(monkeypatch) -> 
     with pytest.raises(HTTPException) as error:
         ensure_agent_access(regular)
     assert error.value.status_code == 403 and "仅管理员" in error.value.detail
+    with pytest.raises(HTTPException) as error:
+        ensure_agent_access(channel_member)
+    assert error.value.status_code == 403 and "渠道成员" in error.value.detail
+    with pytest.raises(HTTPException):
+        asyncio.run(require_agent_access_async(regular))
     channel_member.permissions["agent_chat"] = True
     assert agent_access_allowed(channel_member) is True
     monkeypatch.setattr("app.api.dependencies.auth.get_runtime_setting", lambda key, default=None: False)
     assert agent_access_allowed(regular) is True
+    assert asyncio.run(require_agent_access_async(regular)) is regular
+
+
+def test_agent_resource_access_gate(monkeypatch) -> None:
+    """
+    助手资源令牌按实时渠道授权或网页账号权限复核，失效主体返回 401 或 403。
+    """
+    from app.api.dependencies.auth import require_agent_resource_access
+
+    token = SimpleNamespace(agent_authorization_id="member-1", sub=7)
+    auth = SimpleNamespace(
+        get_user_by_id=lambda user_id: SimpleNamespace(is_superuser=True, is_active=True, authorization_id=None)
+    )
+    monkeypatch.setattr("app.api.dependencies.auth.get_channel_authorization", lambda: None)
+    with pytest.raises(HTTPException) as error:
+        require_agent_resource_access(token, auth)
+    assert error.value.status_code == 401
+
+    denied = SimpleNamespace(principal=MagicMock(side_effect=PermissionError("当前渠道成员未获授权使用 AI 助手")))
+    monkeypatch.setattr("app.api.dependencies.auth.get_channel_authorization", lambda: denied)
+    with pytest.raises(HTTPException) as error:
+        require_agent_resource_access(token, auth)
+    assert error.value.status_code == 403
+
+    allowed = SimpleNamespace(principal=MagicMock())
+    monkeypatch.setattr("app.api.dependencies.auth.get_channel_authorization", lambda: allowed)
+    assert require_agent_resource_access(token, auth) is token
+    allowed.principal.assert_called_once_with("member-1", capability="agent_chat")
+
+    web_token = SimpleNamespace(agent_authorization_id=None, sub=7)
+    regular = SimpleNamespace(is_superuser=False, is_active=True, authorization_id=None)
+    with pytest.raises(HTTPException) as error:
+        require_agent_resource_access(web_token, SimpleNamespace(get_user_by_id=lambda user_id: None))
+    assert error.value.status_code == 401
+    with pytest.raises(HTTPException) as error:
+        require_agent_resource_access(
+            web_token, SimpleNamespace(get_user_by_id=lambda user_id: SimpleNamespace(is_superuser=False, is_active=False))
+        )
+    assert error.value.status_code == 401
+    monkeypatch.setattr("app.api.dependencies.auth.get_runtime_setting", lambda key, default=None: True)
+    with pytest.raises(HTTPException) as error:
+        require_agent_resource_access(web_token, SimpleNamespace(get_user_by_id=lambda user_id: regular))
+    assert error.value.status_code == 403
+    monkeypatch.setattr("app.api.dependencies.auth.get_runtime_setting", lambda key, default=None: False)
+    assert require_agent_resource_access(web_token, SimpleNamespace(get_user_by_id=lambda user_id: regular)) is web_token
 
 
 def test_web_execution_user_requires_superuser_when_admin_only(monkeypatch) -> None:
