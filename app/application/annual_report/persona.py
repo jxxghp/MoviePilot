@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import TypeVar
 
-from app.schemas.annual_report import (
+from app.schemas.annualreport import (
     AnnualReportEcosystem,
     AnnualReportNightGuard,
     AnnualReportOverview,

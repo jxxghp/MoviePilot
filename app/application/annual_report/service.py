@@ -21,7 +21,7 @@ from app.application.annual_report.contracts import (
     TransferFact,
 )
 from app.application.annual_report.persona import derive_persona
-from app.schemas.annual_report import (
+from app.schemas.annualreport import (
     AnnualReportAgentSummary,
     AnnualReportAgentTool,
     AnnualReportCampaign,
