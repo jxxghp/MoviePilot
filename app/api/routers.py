@@ -9,6 +9,7 @@ from fastapi import APIRouter
 from app.api.endpoints import (
     agent,
     anilist,
+    annual_report,
     anthropic,
     auth,
     authorization,
@@ -90,6 +91,7 @@ API_V1_ROUTER_SPECS: tuple[RouterSpec, ...] = (
     RouterSpec(history.router, "/history", ("history",)),
     RouterSpec(rule.router, "/rule", ("rule",)),
     RouterSpec(system.router, "/system", ("system",)),
+    RouterSpec(annual_report.router, "/annual-report", ("annual-report",)),
     RouterSpec(github.router, "/github", ("github",)),
     RouterSpec(github.initialization_router, "/login/github-auth", ("login",)),
     RouterSpec(notification.router, "/notification", ("notification",)),
