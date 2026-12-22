@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11671,
-  "edge_sha256": "113d6d2c1b26c4ac95126ef380878fb74ad77d1e0b1d778fcb5e799038bbdf9c",
+  "edge_count": 11676,
+  "edge_sha256": "ead49e276fc013c2ed1148ad6e689c3e69e95c830003f9a247ab435ea41a866c",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -2362,6 +2362,8 @@
     "app.api.dependencies.annualreport -> app.application.annual_report",
     "app.api.dependencies.annualreport -> app.application.annual_report.contracts",
     "app.api.dependencies.annualreport -> app.application.annual_report.service",
+    "app.api.dependencies.annualreport -> app.application.plugin",
+    "app.api.dependencies.annualreport -> app.application.plugin.runtime",
     "app.api.dependencies.annualreport -> app.startup",
     "app.api.dependencies.annualreport -> app.startup.composition",
     "app.api.dependencies.annualreport -> app.startup.composition.context",
@@ -7291,8 +7293,11 @@
     "app.db.adapters.annualreport -> app.db.models.siteuserdata",
     "app.db.adapters.annualreport -> app.db.models.subscribe",
     "app.db.adapters.annualreport -> app.db.models.subscribehistory",
+    "app.db.adapters.annualreport -> app.db.models.systemconfig",
     "app.db.adapters.annualreport -> app.db.models.transferhistory",
     "app.db.adapters.annualreport -> app.db.models.workflow",
+    "app.db.adapters.annualreport -> app.schemas",
+    "app.db.adapters.annualreport -> app.schemas.types",
     "app.db.adapters.authorization -> app.application",
     "app.db.adapters.authorization -> app.application.outbox",
     "app.db.adapters.authorization -> app.application.security",
