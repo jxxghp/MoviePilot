@@ -28,7 +28,8 @@ from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.runtime.thread import ThreadHelper
 from app.schemas.delivery import DeliveryPartOutcome, DeliveryPartPlanner, DeliveryPartSender, DeliveryReceipt
-from app.schemas.message import IncomingMessage, Message
+from app.schemas.message import IncomingMessage, Message, NotificationContent, NotificationField
+from app.schemas.notification import NotificationTextFormat
 from app.schemas.types import MessageType, NotificationChannel
 
 type _NotificationPart = tuple[str, Callable[[str], DeliveryPartOutcome]]
@@ -54,6 +55,9 @@ class Feishu:
     _STREAM_RETRY_MAX_SECONDS = 60
     # 报告卡片 JSON 的目标字节预算，为平台上限预留余量
     _NOTIFICATION_CARD_BYTES = 24000
+    # 飞书原生表格单个组件最多展示十行数据，每张卡片最多容纳五个表格组件
+    _CARD_TABLE_PAGE_SIZE = 10
+    _CARD_TABLE_LIMIT = 5
     IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tiff", ".heic"}
     MARKDOWN_IMAGE_PATTERN = re.compile(r"!\[(?P<alt>[^\]\n]*)]\((?P<target>[^)\n]*)\)")
 
@@ -1145,9 +1149,18 @@ class Feishu:
             link: Optional[str],
             buttons: Optional[List[List[JsonDict]]],
             image_key: Optional[str] = None,
+            content_elements: Optional[List[JsonDict]] = None,
     ) -> Dict[str, Any]:
         """
         构建飞书交互卡片结构。
+
+        :param title: 卡片标题
+        :param text: Markdown 正文
+        :param link: 正文末尾的详情链接
+        :param buttons: 交互按钮布局
+        :param image_key: 已上传的封面图片标识
+        :param content_elements: 位于标题与正文之间的原生组件，例如字段表格
+        :return: 飞书卡片 JSON 2.0 结构
         """
         elements: List[JsonDict] = []
         if image_key:
@@ -1174,6 +1187,14 @@ class Feishu:
         )
         if title_section:
             elements.append(title_section)
+        if content_elements:
+            # 封面图片卡片使用零内边距，原生组件补齐与正文一致的左右留白。
+            content_margin = "4px 12px 0px 12px" if image_key else None
+            for element in content_elements:
+                if content_margin and not element.get("margin"):
+                    elements.append({**element, "margin": content_margin})
+                else:
+                    elements.append(element)
         if body_section:
             elements.append(body_section)
         elements.extend(self._card_actions(buttons, margin=action_margin))
@@ -2137,6 +2158,210 @@ class Feishu:
             return "permanent_failure", "platform_rejected"
         return "unknown", "response_unconfirmed"
 
+    @staticmethod
+    def _card_table_cell(value: Any) -> str:
+        """
+        将字段文本压平为飞书原生表格单元格可展示的单行纯文本。
+
+        :param value: 字段名称或字段值
+        :return: 保留普通标点、阻断提醒且不含换行的文本
+        """
+        text = str(value or "").replace("@", "@\u200b")
+        return text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
+
+    @classmethod
+    def _field_table_rows(
+            cls, fields: List[NotificationField],
+    ) -> Tuple[List[JsonDict], List[Dict[str, str]]]:
+        """
+        按通知模板预览规则生成飞书原生表格的列与行配置。
+
+        相邻的非整行字段两两并排为四列表格；不存在并排字段时使用两列表格。
+
+        :param fields: 结构化通知字段列表
+        :return: 飞书 table 组件的 columns 与 rows 配置
+        """
+        grouped: List[List[NotificationField]] = []
+        for field in fields:
+            if not field.label and not field.value:
+                continue
+            if (not field.full_width and grouped and len(grouped[-1]) == 1
+                    and not grouped[-1][0].full_width):
+                grouped[-1].append(field)
+            else:
+                grouped.append([field])
+        paired = any(len(row) == 2 for row in grouped)
+        if not paired:
+            columns = [
+                {"name": "label", "display_name": "字段", "data_type": "text", "width": "25%"},
+                {"name": "value", "display_name": "值", "data_type": "text", "width": "75%"},
+            ]
+            plain_rows = [
+                {"label": cls._card_table_cell(field.label), "value": cls._card_table_cell(field.value)}
+                for row in grouped for field in row
+            ]
+            return columns, plain_rows
+        columns = [
+            {"name": "label_1", "display_name": "字段", "data_type": "text", "width": "20%"},
+            {"name": "value_1", "display_name": "值", "data_type": "text", "width": "30%"},
+            {"name": "label_2", "display_name": "字段", "data_type": "text", "width": "20%"},
+            {"name": "value_2", "display_name": "值", "data_type": "text", "width": "30%"},
+        ]
+        rows: List[Dict[str, str]] = []
+        for row in grouped:
+            cells = {
+                "label_1": cls._card_table_cell(row[0].label),
+                "value_1": cls._card_table_cell(row[0].value),
+                "label_2": cls._card_table_cell(row[1].label) if len(row) == 2 else "",
+                "value_2": cls._card_table_cell(row[1].value) if len(row) == 2 else "",
+            }
+            rows.append(cells)
+        return columns, rows
+
+    @staticmethod
+    def _build_field_table(columns: List[JsonDict], rows: List[Dict[str, str]]) -> JsonDict:
+        """
+        构建单个飞书 JSON 2.0 原生表格组件。
+
+        :param columns: 字段表格的列定义
+        :param rows: 字段表格的行数据
+        :return: 飞书 table 组件配置
+        """
+        return {
+            "tag": "table",
+            "page_size": len(rows),
+            "row_height": "auto",
+            "header_style": {
+                "text_align": "left",
+                "text_size": "normal",
+                "background_style": "grey",
+                "text_color": "default",
+                "bold": True,
+                "lines": 1,
+            },
+            "columns": columns,
+            "rows": rows,
+        }
+
+    def _field_tables(
+            self,
+            columns: List[JsonDict],
+            rows: List[Dict[str, str]],
+            fits: Callable[[List[JsonDict], Optional[str]], bool],
+    ) -> Optional[List[JsonDict]]:
+        """
+        将字段行按单表行数与卡片预算拆分为原生表格组件。
+
+        :param columns: 字段表格的列定义
+        :param rows: 字段表格的行数据
+        :param fits: 判断组件与正文是否满足卡片字节预算
+        :return: 表格组件列表；单行字段超限时返回 None
+        """
+        tables: List[JsonDict] = []
+        current_rows: List[Dict[str, str]] = []
+        for row in rows:
+            candidate_rows = [*current_rows, row]
+            if len(candidate_rows) <= self._CARD_TABLE_PAGE_SIZE:
+                candidate = self._build_field_table(columns, candidate_rows)
+                if fits([candidate], None):
+                    current_rows = candidate_rows
+                    continue
+            single = self._build_field_table(columns, [row])
+            if not fits([single], None):
+                return None
+            if current_rows:
+                tables.append(self._build_field_table(columns, current_rows))
+            current_rows = [row]
+        if current_rows:
+            tables.append(self._build_field_table(columns, current_rows))
+        return tables
+
+    def _field_card_specs(
+            self,
+            tables: List[JsonDict],
+            text_chunks: List[str],
+            fits: Callable[[List[JsonDict], Optional[str]], bool],
+    ) -> Optional[List[Tuple[List[JsonDict], List[str]]]]:
+        """
+        按单卡表格上限与字节预算组合表格和正文分页。
+
+        :param tables: 字段表格组件列表
+        :param text_chunks: 正文分段列表
+        :param fits: 判断卡片内容是否满足字节预算
+        :return: 每张卡片的表格与正文配置；无法容纳时返回 None
+        """
+        units: List[Tuple[str, Any]] = [("table", table) for table in tables]
+        units.extend(("text", chunk) for chunk in text_chunks)
+        card_specs: List[Tuple[List[JsonDict], List[str]]] = []
+        current_tables: List[JsonDict] = []
+        current_texts: List[str] = []
+        for kind, unit in units:
+            candidate_tables = [*current_tables, unit] if kind == "table" else current_tables
+            candidate_texts = [*current_texts, unit] if kind == "text" else current_texts
+            candidate_text = "\n\n".join(candidate_texts) if candidate_texts else None
+            if (len(candidate_tables) <= self._CARD_TABLE_LIMIT
+                    and fits(candidate_tables, candidate_text)):
+                current_tables, current_texts = candidate_tables, candidate_texts
+                continue
+            if current_tables or current_texts:
+                card_specs.append((current_tables, current_texts))
+            if kind == "table":
+                current_tables, current_texts = [unit], []
+            else:
+                current_tables, current_texts = [], [unit]
+            if not fits(current_tables, "\n\n".join(current_texts) if current_texts else None):
+                return None
+        if current_tables or current_texts:
+            card_specs.append((current_tables, current_texts))
+        return card_specs
+
+    def _build_rich_field_cards(
+            self, message: Message, image_key: Optional[str],
+    ) -> Optional[List[JsonDict]]:
+        """
+        将结构化通知字段渲染为飞书卡片原生表格组件，并按字节预算分组卡片。
+
+        :param message: 含结构化通知字段的消息
+        :param image_key: 已上传的封面标识
+        :return: 使用原生表格的卡片列表；无字段或单行字段超限时返回 None 以回退到 Markdown 正文
+        """
+        content = message.rich_content
+        if content is None or not any(field.label or field.value for field in content.fields):
+            return None
+        columns, rows = self._field_table_rows(content.fields)
+        if not rows:
+            return None
+        body_content = NotificationContent(blocks=content.blocks, links=content.links, footer=content.footer)
+        body = body_content.render(NotificationTextFormat.CARD_MARKDOWN)
+        heading = message.title or "MoviePilot"
+        digits = "9" * max(1, len(str(len(body) + len(rows))))
+
+        def fits(tables: List[JsonDict], text: Optional[str]) -> bool:
+            """
+            按含分页标题、图片、链接和按钮的实际 JSON 测量卡片容量。
+            """
+            card = self._build_card(
+                f"{heading}（{digits}/{digits}）", text, message.link, message.buttons, image_key, tables,
+            )
+            return len(json.dumps(card, ensure_ascii=False).encode("utf-8")) <= self._NOTIFICATION_CARD_BYTES
+
+        tables = self._field_tables(columns, rows, fits)
+        if tables is None:
+            return None
+        text_chunks = self._notification_card_texts(body, lambda text: fits([], text)) if body else []
+        card_specs = self._field_card_specs(tables, text_chunks, fits)
+        if card_specs is None:
+            return None
+        total = len(card_specs)
+        return [self._build_card(
+            title=f"{heading}（{index + 1}/{total}）" if total > 1 else message.title,
+            text="\n\n".join(texts) if texts else None,
+            link=message.link,
+            buttons=message.buttons,
+            image_key=image_key,
+            content_elements=card_tables or None,
+        ) for index, (card_tables, texts) in enumerate(card_specs)]
+
     def _build_notification_cards(self, message: Message, image_key: Optional[str]) -> List[JsonDict]:
         """
         按实际卡片字节拆分通知，优先保持段落完整并为分页标题留出空间。
@@ -2145,6 +2370,9 @@ class Feishu:
         :param image_key: 已上传的封面标识
         :return: 保留标题、链接和按钮的卡片列表
         """
+        field_cards = self._build_rich_field_cards(message, image_key)
+        if field_cards is not None:
+            return field_cards
         body = message.channel_text(NotificationChannel.Feishu) or message.text
         original = self._build_card(message.title, body, message.link, message.buttons, image_key)
         if not body or len(json.dumps(original, ensure_ascii=False).encode("utf-8")) <= self._NOTIFICATION_CARD_BYTES:

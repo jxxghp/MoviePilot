@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11620,
-  "edge_sha256": "a69d2647eac976670dea46e18eec363d46b71fff0fdd79dd3d24378c23024190",
+  "edge_count": 11621,
+  "edge_sha256": "9d95720ec9f3bab40ae744eb719e6c32767e677603b49b3db9de8522b97aa146",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -8653,6 +8653,7 @@
     "app.modules.feishu.feishu -> app.schemas",
     "app.modules.feishu.feishu -> app.schemas.delivery",
     "app.modules.feishu.feishu -> app.schemas.message",
+    "app.modules.feishu.feishu -> app.schemas.notification",
     "app.modules.feishu.feishu -> app.schemas.types",
     "app.modules.feishu.module -> app.application",
     "app.modules.feishu.module -> app.application.messaging",
