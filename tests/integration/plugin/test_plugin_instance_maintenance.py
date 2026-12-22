@@ -136,7 +136,7 @@ def test_http_purge_routes_invalid_empty_host_to_database_only(sessions, monkeyp
     manager._plugin_instance_store = PluginInstanceStore(
         storage=PluginStorage, directory=lambda: directory,
     )
-    manager.mutation = lambda _operation: nullcontext()
+    manager.mutation = lambda *_: nullcontext()
     stop = MagicMock(side_effect=AssertionError("不得停止历史无效实例"))
     manager.stop = stop
     monkeypatch.setattr(plugin_dependencies, "get_plugin_manager", lambda: manager)

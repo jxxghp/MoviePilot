@@ -106,7 +106,7 @@ def _purge_command(calls: list[tuple]) -> PluginConfigCommand:
         reload_runtime=lambda *a: None,
         publish_reset=lambda *a: None,
         refresh_registrations=lambda *a: None,
-        mutation=lambda _operation: _NullMutation(),
+        mutation=lambda *_: _NullMutation(),
         delete_plugin_data_rows=lambda plugin_id: calls.append(("rows", plugin_id)),
         destroy_own_database=lambda plugin_id: calls.append(("own_db", plugin_id)),
         delete_data_directory=remove_plugin_data_directory,

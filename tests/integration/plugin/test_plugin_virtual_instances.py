@@ -997,7 +997,7 @@ def _tree_manager(reloaded: list[str]) -> MagicMock:
         directory=lambda: directory,
     )
     manager._plugin_quiesce_lock = threading.RLock()
-    manager.mutation.side_effect = lambda _operation: nullcontext()
+    manager.mutation.side_effect = lambda *_: nullcontext()
     manager.reload_plugin.side_effect = lambda plugin_id: (
         reloaded.append(plugin_id) or PluginRuntimeStatus.ACTIVE
     )

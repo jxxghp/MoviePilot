@@ -133,6 +133,22 @@ class PluginLifecycle:
         """
         return self._gate.activity()
 
+    def admit_guest(
+        self, plugin_id: str, owners: int,
+    ) -> Optional[Callable[[], None]]:
+        """
+        现有事务全部卡在停机钩子时，为其它插件的变更事务放行。
+        """
+        release = self._gate.admit_guest(plugin_id, owners)
+        activity = self.activity()
+        if release is not None and activity is not None:
+            self._logger.warning(
+                f"插件 {activity.plugin_id} 的 {activity.hook} 已执行 "
+                f"{activity.hook_elapsed_seconds:.2f} 秒仍未返回，仅隔离该插件，"
+                f"放行插件 {plugin_id} 的变更"
+            )
+        return release
+
     @observe_plugin_lifecycle("start")
     def start(
         self,
@@ -464,6 +480,13 @@ class PluginLifecycle:
                     )
                     continue
                 completed.add(hook_name)
+                if self._gate.overtaken():
+                    all_converged = False
+                    self._logger.warning(
+                        f"插件 {current_id} 的 {hook_name} 返回时其它插件正在变更，"
+                        "本次不再继续卸载或加载，请稍后重新重载该插件"
+                    )
+                    break
         return all_converged
 
     @observe_plugin_lifecycle("finalize")

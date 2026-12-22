@@ -1434,7 +1434,7 @@ def test_reset_plugin_sends_pre_reset_chain_event_before_deleting_data():
         reload_runtime=plugin_manager.reload_plugin,
         publish_reset=publish_reset,
         refresh_registrations=lambda _plugin_id: None,
-        mutation=lambda _operation: nullcontext(),
+        mutation=lambda *_: nullcontext(),
         delete_plugin_data_rows=plugin_manager.delete_plugin_data_rows,
         destroy_own_database=plugin_manager.destroy_plugin_own_database,
         delete_data_directory=plugin_manager.delete_plugin_data_directory,

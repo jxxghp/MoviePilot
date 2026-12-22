@@ -1063,7 +1063,7 @@ def uninstall_plugin(plugin_id: str, _: ApiPrincipal = Depends(get_current_activ
     """
     plugin_manager = get_plugin_manager()
     try:
-        with plugin_manager.mutation(f"卸载插件 {plugin_id}"):
+        with plugin_manager.mutation(f"卸载插件 {plugin_id}", plugin_id):
             virtual_instance = plugin_manager.get_plugin_instance(plugin_id)
             source_instances = plugin_manager.get_plugin_source_instances(plugin_id)
             if not virtual_instance and source_instances:

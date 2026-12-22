@@ -44,7 +44,7 @@ def _command(
         refresh_registrations=lambda plugin_id: calls.append(
             ("registrations", plugin_id)
         ),
-        mutation=mutation or (lambda _operation: nullcontext()),
+        mutation=mutation or (lambda *_: nullcontext()),
         delete_plugin_data_rows=lambda plugin_id: calls.append(("data_rows", plugin_id)),
         destroy_own_database=lambda plugin_id: calls.append(("own_db", plugin_id)),
         delete_data_directory=lambda plugin_id: (

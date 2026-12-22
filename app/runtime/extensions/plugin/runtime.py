@@ -525,7 +525,10 @@ def build_plugin_runtime(
             runner=host._run_file_watcher,
             log=environment.logger,
         ),
-        admission=PluginMutationAdmission(activity=lifecycle.activity),
+        admission=PluginMutationAdmission(
+            activity=lifecycle.activity,
+            admit_guest=lifecycle.admit_guest,
+        ),
         dependencies=dependencies,
         loader=loader,
         tools=tools,

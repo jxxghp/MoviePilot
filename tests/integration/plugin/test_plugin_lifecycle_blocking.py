@@ -237,3 +237,98 @@ async def test_runtime_summary_exposes_real_hook_and_does_not_report_ready(
     summary = await endpoint.runtime_status(None)
     assert summary.ready is True
     assert summary.active_operation is None
+
+
+@contextmanager
+def _stuck_stop_hook(
+    monkeypatch: pytest.MonkeyPatch, *, isolation_seconds: float = 0,
+) -> Iterator[SimpleNamespace]:
+    """
+    让 SlowPlugin 的事务停在 close 钩子，并缩短隔离阈值、接入生产准入组合。
+    """
+    monkeypatch.setattr(
+        "app.runtime.extensions.plugin.gate.STOP_HOOK_ISOLATION_SECONDS",
+        isolation_seconds,
+    )
+    manager = _manager()
+    with _blocked_plugin(manager, start=False) as blocked:
+        manager._plugin_mutation_admission = PluginMutationAdmission(
+            activity=blocked.lifecycle.activity,
+            admit_guest=blocked.lifecycle.admit_guest,
+        )
+        future = blocked.executor.submit(manager.stop, "SlowPlugin")
+        try:
+            assert blocked.entered.wait(timeout=1)
+            yield SimpleNamespace(manager=manager, stop=future, **vars(blocked))
+        finally:
+            blocked.release.set()
+            future.result(timeout=1)
+
+
+def test_stuck_stop_hook_only_quarantines_its_own_plugin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    钩子卡住后其它插件可逐个变更，本插件和全局操作仍被拒绝。
+    """
+    with _stuck_stop_hook(monkeypatch) as stuck:
+        with stuck.manager.mutation("保存配置", "OtherPlugin"):
+            stuck.lifecycle.initialize("OtherPlugin", {})
+            stuck.lifecycle.start("OtherPlugin")
+            # 访客之间仍然串行
+            contender = stuck.executor.submit(
+                lambda: stuck.manager.mutation("保存配置", "ThirdPlugin").__enter__()
+            )
+            with pytest.raises(PluginMutationRejectedError):
+                contender.result(timeout=1)
+        for plugin_id in ("slowplugin", None):
+            with pytest.raises(PluginMutationRejectedError, match="SlowPlugin.*close"):
+                with stuck.manager.mutation("变更插件", plugin_id):
+                    pytest.fail("被隔离插件和全局操作不能进入")
+        assert stuck.manager.get_plugin_lifecycle_activity().plugin_id == "SlowPlugin"
+        assert stuck.running["SlowPlugin"] is stuck.instance
+        stuck.database.release.assert_not_called()
+
+
+def test_stop_hook_within_threshold_still_rejects_other_plugins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    未超过阈值的停机钩子保持原有串行约束。
+    """
+    with _stuck_stop_hook(monkeypatch, isolation_seconds=60) as stuck:
+        with pytest.raises(PluginMutationRejectedError, match="SlowPlugin.*close"):
+            with stuck.manager.mutation("保存配置", "OtherPlugin"):
+                pytest.fail("阈值内不能进入")
+
+
+def test_late_stop_hook_abandons_unload_while_guest_is_active(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    钩子返回时访客仍在变更，原事务保留实例；访客结束后可重试卸载。
+    """
+    with _stuck_stop_hook(monkeypatch) as stuck:
+        with stuck.manager.mutation("保存配置", "OtherPlugin"):
+            stuck.release.set()
+            assert stuck.stop.result(timeout=1) is False
+            assert stuck.running["SlowPlugin"] is stuck.instance
+            stuck.database.release.assert_not_called()
+        assert stuck.manager.stop("SlowPlugin") is None
+        assert stuck.calls == ["close"]
+        assert stuck.running == {}
+
+
+def test_late_stop_hook_completes_when_guest_already_finished(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    访客已经结束时，迟到返回的事务照常完成卸载。
+    """
+    with _stuck_stop_hook(monkeypatch) as stuck:
+        with stuck.manager.mutation("保存配置", "OtherPlugin"):
+            stuck.lifecycle.initialize("OtherPlugin", {})
+        stuck.release.set()
+        assert stuck.stop.result(timeout=1) is None
+        assert stuck.running == {}
+        assert stuck.manager.get_plugin_lifecycle_activity() is None

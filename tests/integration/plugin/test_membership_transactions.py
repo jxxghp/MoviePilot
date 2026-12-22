@@ -89,7 +89,7 @@ def test_concurrent_uninstalls_preserve_other_members_and_install_update(paths, 
     config = SystemConfigService(reader=store, writer=store, async_executor=_ThreadExecutor())
     manager = Mock()
     manager.plugins = {}
-    manager.mutation.side_effect = lambda _: nullcontext()
+    manager.mutation.side_effect = lambda *_: nullcontext()
     manager.get_plugin_instance.return_value = None
     manager.get_plugin_source_instances.return_value = []
     manager.stop.return_value = None

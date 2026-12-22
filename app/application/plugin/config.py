@@ -88,7 +88,7 @@ class PluginConfigCommand:
         reload_runtime: Callable[[str], Any],
         publish_reset: Callable[[str], Any],
         refresh_registrations: Callable[[str], Any],
-        mutation: Callable[[str], ContextManager[None]],
+        mutation: Callable[[str, str], ContextManager[None]],
         delete_plugin_data_rows: Callable[[str], Any],
         destroy_own_database: Callable[[str], Any],
         delete_data_directory: Callable[[str], bool],
@@ -130,7 +130,7 @@ class PluginConfigCommand:
         :return: 保存结果；拒绝空覆盖时不触发初始化或注册刷新
         """
         try:
-            with self._mutation(f"更新插件 {plugin_id} 配置"):
+            with self._mutation(f"更新插件 {plugin_id} 配置", plugin_id):
                 if not config and self._read_config(plugin_id):
                     return PluginConfigResult(False, "不能用空对象覆盖已有插件配置，请提交完整配置")
                 if not self._save_config(plugin_id, config, False):
@@ -179,7 +179,7 @@ class PluginConfigCommand:
         except ValueError as error:
             return self._purge_invalid_host(instance_id, scope, str(error))
         try:
-            with self._mutation(f"彻底清理插件实例 {instance_id}"):
+            with self._mutation(f"彻底清理插件实例 {instance_id}", instance_id):
                 self._stop(instance_id)
                 purged: list[str] = []
                 if scope.config:
@@ -216,7 +216,7 @@ class PluginConfigCommand:
         if scope != PluginPurgeScope(config=True) or self._purge_invalid_empty_host is None:
             return PluginPurgeResult(False, f"实例 ID 非法：{validation_error}")
         try:
-            with self._mutation(f"清理历史无效插件实例 {instance_id}"):
+            with self._mutation(f"清理历史无效插件实例 {instance_id}", instance_id):
                 if not self._purge_invalid_empty_host(instance_id):
                     return PluginPurgeResult(False, "历史无效实例不存在或不是可清理的空本体行")
                 return PluginPurgeResult(True, purged=("config",), instance_removed=True)
@@ -228,7 +228,7 @@ class PluginConfigCommand:
         通知插件补偿后停止实例、删除配置数据并重建运行态。
         """
         try:
-            with self._mutation(f"重置插件 {plugin_id} 配置和数据"):
+            with self._mutation(f"重置插件 {plugin_id} 配置和数据", plugin_id):
                 self._publish_reset(plugin_id)
                 self._stop(plugin_id)
                 self._delete_config(plugin_id, True)
