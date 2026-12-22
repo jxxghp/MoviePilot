@@ -16,6 +16,7 @@ from starlette.responses import Response
 
 from app.adapters.web.security.access import verify_resource_token, verify_token
 from app.api.dependencies import auth
+from app.api.dependencies.auth import require_agent_resource_access
 from app.api.deps import (
     get_current_active_manage_user_async,
     get_current_active_superuser,
@@ -216,7 +217,7 @@ def test_global_mutations_and_agent_file_access_keep_privilege_boundaries():
     assert _dependency_of(subscribe_endpoint.follow_subscriber, "_") is get_current_active_manage_user_async
     assert _dependency_of(subscribe_endpoint.unfollow_subscriber, "_") is get_current_active_manage_user_async
     assert _dependency_of(message_endpoint.clear_notification_message, "_") is get_current_active_superuser
-    assert _dependency_of(agent_endpoint.download_web_agent_file, "token_payload") is verify_resource_token
+    assert _dependency_of(agent_endpoint.download_web_agent_file, "token_payload") is require_agent_resource_access
 
 
 @pytest.mark.parametrize(("feature", "endpoints"), [

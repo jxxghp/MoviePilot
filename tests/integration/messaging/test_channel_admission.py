@@ -286,7 +286,7 @@ def test_explicit_application_and_binding_take_precedence_over_admission(monkeyp
 
 def test_disabled_rules_and_open_admission_scope(policy, proof):
     """
-    停用规则停止授权和自动下载，开放准入提供普通业务操作和公共对话。
+    停用规则停止授权和自动下载，开放准入仅提供普通业务操作。
     """
     from app.domain.admission import allowed_context_scopes, matches_auto_download
 
@@ -298,4 +298,4 @@ def test_disabled_rules_and_open_admission_scope(policy, proof):
     assert not allowed_context_scopes(disabled, proof, "alice", 1000)
     assert not matches_auto_download(disabled, proof, "alice", 1000)
     open_policy = policy.model_copy(update={"admission": "open"})
-    assert allowed_context_scopes(open_policy, None, "anyone", 1000) == {"search", "subscribe", "download", "agent_chat"}
+    assert allowed_context_scopes(open_policy, None, "anyone", 1000) == {"search", "subscribe", "download"}

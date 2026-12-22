@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11621,
-  "edge_sha256": "9d95720ec9f3bab40ae744eb719e6c32767e677603b49b3db9de8522b97aa146",
+  "edge_count": 11624,
+  "edge_sha256": "4d2bbb89602580250b2fecba666a6116d90fb17c3fc1aad3fc47be82d18dd052",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1423,6 +1423,8 @@
     "app.agent.identity -> app.application.security.auth",
     "app.agent.identity -> app.application.security.authorization",
     "app.agent.identity -> app.application.security.user",
+    "app.agent.identity -> app.runtime",
+    "app.agent.identity -> app.runtime.settings",
     "app.agent.identity -> app.schemas",
     "app.agent.identity -> app.schemas.types",
     "app.agent.jobs -> app.runtime",
@@ -2373,6 +2375,7 @@
     "app.api.dependencies.auth -> app.domain.authorization",
     "app.api.dependencies.auth -> app.runtime",
     "app.api.dependencies.auth -> app.runtime.execution",
+    "app.api.dependencies.auth -> app.runtime.settings",
     "app.api.dependencies.auth -> app.schemas",
     "app.api.dependencies.auth -> app.schemas.token",
     "app.api.dependencies.auth -> app.startup",

@@ -131,6 +131,7 @@ class AgentTaskOwner(AgentLifecycleOwner):
                 run.execution_user_identity or "",
                 run.execution_authorization_id,
                 "schedule",
+                run.channel,
             )
             if run.execution_authorization_id and delivery is None:
                 raise AgentIdentityError("定时任务的原渠道连接已不可用。")

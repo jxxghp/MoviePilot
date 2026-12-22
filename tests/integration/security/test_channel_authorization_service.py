@@ -289,7 +289,7 @@ def test_rule_task_grant_and_private_result_stop_after_policy_or_member_revocati
     from app.schemas.message import Message
 
     service, configs, _ = channel_authorization
-    policy = InteractionPolicy(connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=5, admission="rules", admission_rules=(AdmissionRule(kind="group", target="-100", scopes=("search", "schedule")),))
+    policy = InteractionPolicy(connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=5, admission="rules", admission_rules=(AdmissionRule(kind="group", target="-100", scopes=("search", "schedule", "agent_chat")),))
     configs[0].interaction_policy = policy
     assert service.rule_task_principal("Telegram", "机器人A", "42") is None
     with scoped_admission(AdmissionProof("telegram-a", 5, "42", "-200", time.time() + 60)):

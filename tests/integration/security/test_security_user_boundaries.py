@@ -19,7 +19,12 @@ from app.agent.memory import MemoryManager
 from app.agent.orchestrator import MoviePilotAgent
 from app.agent.web import _get_web_agent_type
 from app.api.dependencies.agent import get_agent_chat_service
-from app.api.dependencies.auth import get_current_active_user, get_current_active_user_async
+from app.api.dependencies.auth import (
+    get_current_active_user,
+    get_current_active_user_async,
+    require_agent_access,
+    require_agent_resource_access,
+)
 from app.api.endpoints import agent as agent_endpoint
 from app.api.endpoints import download as download_endpoint
 from app.application.messaging import agent as web_agent
@@ -242,6 +247,7 @@ def test_upload_denies_foreign_session_without_saving_file(monkeypatch):
     app = FastAPI()
     app.include_router(agent_endpoint.router, prefix="/agent")
     app.dependency_overrides[get_current_active_user] = lambda: principal
+    app.dependency_overrides[require_agent_access] = lambda: principal
     app.dependency_overrides[get_agent_chat_service] = lambda: service
     with TestClient(app) as client:
         response = client.post("/agent/upload", data={"session_id": "web-agent:victim"},
@@ -323,6 +329,7 @@ def test_web_agent_upload_response_includes_complete_sha256(tmp_path, monkeypatc
     app = FastAPI()
     app.include_router(agent_endpoint.router, prefix="/agent")
     app.dependency_overrides[get_current_active_user] = lambda: principal
+    app.dependency_overrides[require_agent_access] = lambda: principal
     app.dependency_overrides[get_agent_chat_service] = lambda: service
     with TestClient(app) as client:
         response = client.post(
@@ -351,17 +358,17 @@ def test_web_agent_file_download_is_scoped_to_owner(tmp_path, monkeypatch):
 
     app = FastAPI()
     app.include_router(agent_endpoint.router, prefix="/agent")
-    app.dependency_overrides[agent_endpoint.verify_resource_token] = lambda: SimpleNamespace(sub=1)
+    app.dependency_overrides[require_agent_resource_access] = lambda: SimpleNamespace(sub=1)
     with TestClient(app) as client:
         own_response = client.get(f"/agent/file/{file_id}")
-        app.dependency_overrides[agent_endpoint.verify_resource_token] = lambda: SimpleNamespace(sub=2)
+        app.dependency_overrides[require_agent_resource_access] = lambda: SimpleNamespace(sub=2)
         foreign_response = client.get(f"/agent/file/{file_id}")
 
         cache = FileCache(base=cache_root, local_only=True)
         entry = json.loads(cache.get(file_id, region=region))
         entry.pop("owner_id")
         cache.set(file_id, json.dumps(entry).encode("utf-8"), region=region)
-        app.dependency_overrides[agent_endpoint.verify_resource_token] = lambda: SimpleNamespace(sub=1)
+        app.dependency_overrides[require_agent_resource_access] = lambda: SimpleNamespace(sub=1)
         legacy_response = client.get(f"/agent/file/{file_id}")
 
     assert own_response.status_code == 200
@@ -389,6 +396,7 @@ def test_session_endpoints_deny_foreign_session_without_server_error(monkeypatch
     app = FastAPI()
     app.include_router(agent_endpoint.router, prefix="/agent")
     app.dependency_overrides[get_current_active_user] = lambda: principal
+    app.dependency_overrides[require_agent_access] = lambda: principal
     app.dependency_overrides[get_agent_chat_service] = lambda: service
     persistence = Mock(spec=(), side_effect=AssertionError("旧版会话拒绝不应调用版本历史端口"))
     app.dependency_overrides[agent_endpoint.get_agent_chat_persistence] = lambda: persistence

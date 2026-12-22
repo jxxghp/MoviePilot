@@ -541,7 +541,7 @@ def get_global_setting(token: str) -> _SchemaResponse[dict[str, Any]]:
     response_model=_SchemaResponse[_SchemaJsonObject],
 )
 async def get_user_global_setting(
-    _: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(get_current_active_user_async),
     runtime: HostRuntime = Depends(get_host_runtime),
 ) -> _SchemaResponse[dict[str, Any]]:
     """
@@ -570,8 +570,18 @@ async def get_user_global_setting(
             "AI_RECOMMEND_ENABLED",
         }
     )
-    # 智能助手总开关未开启，智能推荐状态强制返回False
-    if not runtime_settings.get("AI_AGENT_ENABLE"):
+    agent_enabled = bool(runtime_settings.get("AI_AGENT_ENABLE"))
+    if agent_enabled and runtime_settings.get("AI_AGENT_ADMIN_ONLY", True):
+        agent_enabled = bool(
+            current_user.is_superuser
+            or (
+                getattr(current_user, "authorization_id", None)
+                and (getattr(current_user, "permissions", None) or {}).get("agent_chat") is True
+            )
+        )
+    info["AI_AGENT_ENABLE"] = agent_enabled
+    # 智能助手不可用时，智能推荐及语音能力强制返回False
+    if not agent_enabled:
         info["AI_RECOMMEND_ENABLED"] = False
         info["LLM_SUPPORT_AUDIO_INPUT"] = False
         info["LLM_SUPPORT_AUDIO_OUTPUT"] = False

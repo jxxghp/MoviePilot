@@ -16,7 +16,7 @@ CHANNEL_EXTENSION_API_VERSION: Final[int] = 1
 type AdmissionMode = Literal["manual", "manual_rules", "rules", "open"]
 type AutoDownloadMode = Literal["off", "specified", "all"]
 type RuleKind = Literal["user", "group", "private"]
-type InteractionScope = Literal["search", "subscribe", "download", "schedule"]
+type InteractionScope = Literal["search", "subscribe", "download", "schedule", "agent_chat"]
 type ChannelMode = Literal["standard", "app", "bot"]
 type ChannelText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 type ChannelRevision = Annotated[int, Field(ge=1)]
@@ -224,7 +224,7 @@ class AdmissionRule(InteractionMatch):
     匹配后授予当前事件的业务权限。
     """
 
-    scopes: tuple[InteractionScope, ...] = Field(min_length=1, max_length=4, description="命中此规则时授予当前事件的业务权限")
+    scopes: tuple[InteractionScope, ...] = Field(min_length=1, max_length=5, description="命中此规则时授予当前事件的业务权限")
 
 
 class InteractionPolicy(BaseModel):

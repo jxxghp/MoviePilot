@@ -9,10 +9,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-# 新成员默认拥有的业务能力；定时任务和管理员能力必须单独授予。
+# 新成员默认拥有的业务能力；助手对话、定时任务和管理员能力必须单独授予。
 DEFAULT_MEMBER_SCOPES = ("search", "subscribe", "download")
 # 授权系统接受的完整能力集合，管理员拥有全部能力。
-AUTHORIZATION_SCOPES = (*DEFAULT_MEMBER_SCOPES, "schedule")
+AUTHORIZATION_SCOPES = (*DEFAULT_MEMBER_SCOPES, "schedule", "agent_chat")
 
 @dataclass(frozen=True, slots=True)
 class ChannelActor:

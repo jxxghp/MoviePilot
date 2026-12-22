@@ -26,6 +26,11 @@
       "group": "ai_agent",
       "source_file": "app/runtime/config.py"
     },
+    "AI_AGENT_ADMIN_ONLY": {
+      "description": "AI智能助手默认仅管理员可用；关闭后允许普通网页用户使用，渠道成员仍按 agent_chat 授权",
+      "group": "ai_agent",
+      "source_file": "app/runtime/config.py"
+    },
     "AI_AGENT_ENABLE": {
       "description": "AI智能体开关",
       "group": "ai_agent",

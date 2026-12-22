@@ -308,6 +308,7 @@ def build_chain_runtime_config(settings: Settings) -> ChainRuntimeConfig:
         ),
         recognize_plugin_first=settings.RECOGNIZE_PLUGIN_FIRST,
         ai_agent_enable=settings.AI_AGENT_ENABLE,
+        ai_agent_admin_only=settings.AI_AGENT_ADMIN_ONLY,
         ai_agent_global=settings.AI_AGENT_GLOBAL,
         ai_agent_retry_transfer=settings.AI_AGENT_RETRY_TRANSFER,
         llm_provider=settings.LLM_PROVIDER,
