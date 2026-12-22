@@ -395,6 +395,7 @@ class HistoryRuntime:
     :param transfer_execution_repository: 整理执行状态仓储
     :param registration_scope: 外部登记的独立短事务工厂
     :param registration_local_entry: 外部登记的本地非跟随文件证明
+    :param annual_report_repository: 构造年度报告异步只读仓储的工厂
     """
 
     download_repository: RepositoryFactory
@@ -404,6 +405,7 @@ class HistoryRuntime:
     transfer_execution_repository: TransferExecutionRepository
     registration_scope: RegistrationScopeFactory
     registration_local_entry: LocalEntryProbe
+    annual_report_repository: RepositoryFactory | None = None
 
 
 @dataclass(frozen=True, slots=True)
