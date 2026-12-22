@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import nullcontext
-from typing import Any, ContextManager, Protocol
+from typing import Any, ContextManager, Optional, Protocol
 
 from app.schemas.types import SystemConfigKey
 
@@ -24,7 +24,9 @@ class PluginRuntime(Protocol):
     声明入口层消费的插件宿主能力。
     """
 
-    def mutation(self, operation: str) -> ContextManager[None]:
+    def mutation(
+        self, operation: str, plugin_id: Optional[str] = None,
+    ) -> ContextManager[None]:
         """
         为完整插件可变事务取得停机准入租约。
 

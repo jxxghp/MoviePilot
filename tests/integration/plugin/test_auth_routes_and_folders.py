@@ -214,7 +214,7 @@ async def test_folder_endpoint_persists_objects_and_legacy_lists_as_json(tmp_pat
 
     service = PluginFolderService(
         read=dict, write=write, write_sync=lambda _: None,
-        mutation=lambda _: nullcontext(),
+        mutation=lambda *_: nullcontext(),
     )
     monkeypatch.setattr(pluginfolder, "get_plugin_folder_service", lambda: service)
     payload = PluginFoldersData.model_validate({

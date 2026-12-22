@@ -56,7 +56,7 @@ def reload_plugin_runtime(plugin_id: str) -> PluginRuntimeStatus:
     那条重载路径本来就是按实例树走的，手工重载必须与它一致。
     """
     plugin_manager = get_plugin_manager()
-    with plugin_manager.mutation(f"重载插件 {plugin_id}"):
+    with plugin_manager.mutation(f"重载插件 {plugin_id}", plugin_id):
         runtime_status = plugin_manager.reload_plugin_tree(plugin_id)
         for reload_target in plugin_manager.get_plugin_reload_targets(plugin_id):
             refresh_plugin_registrations(reload_target)
@@ -327,7 +327,7 @@ async def uninstall_plugin_runtime(plugin_id: str) -> dict[str, Any]:
     from app.application.scheduling import remove_plugin_job
 
     plugin_manager = get_plugin_manager()
-    with plugin_manager.mutation(f"卸载插件 {plugin_id}"):
+    with plugin_manager.mutation(f"卸载插件 {plugin_id}", plugin_id):
         virtual_instance = plugin_manager.get_plugin_instance(plugin_id)
         source_instances = plugin_manager.get_plugin_source_instances(plugin_id)
         if not virtual_instance and source_instances:

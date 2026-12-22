@@ -327,7 +327,7 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         """
 
         try:
-            with self.mutation("启动插件"):
+            with self.mutation("启动插件", pid):
                 _legacy_diagnostics_configurator(
                     enabled=get_runtime_setting('DEBUG'),
                     emitter=logger.warning,
@@ -355,7 +355,7 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         :param conf: 插件配置
         """
         try:
-            with self.mutation("初始化插件配置"):
+            with self.mutation("初始化插件配置", plugin_id):
                 self._plugin_lifecycle.initialize(plugin_id, conf)
         except PluginMutationRejectedError as error:
             logger.warning(str(error))
@@ -386,7 +386,7 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         :param pid: 插件ID，为空停止所有插件
         """
         try:
-            with self.mutation("停止插件"):
+            with self.mutation("停止插件", pid):
                 if self._plugin_lifecycle.stop(pid) is False:
                     return False
         except PluginMutationRejectedError as error:
@@ -394,11 +394,16 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
             return False
         return None
 
-    def mutation(self, operation: str) -> ContextManager[None]:
+    def mutation(
+        self, operation: str, plugin_id: Optional[str] = None,
+    ) -> ContextManager[None]:
         """
         为一个完整插件可变事务取得可跨异步边界传播的准入 lease。
+
+        :param operation: 事务的操作说明
+        :param plugin_id: 事务唯一操作的插件 ID；影响全部插件时为空
         """
-        return self._plugin_mutation_admission.hold(operation)
+        return self._plugin_mutation_admission.hold(operation, plugin_id)
 
     def get_plugin_lifecycle_activity(self) -> Optional[PluginLifecycleActivity]:
         """
@@ -732,7 +737,7 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         :param plugin_id: 插件ID
         """
         try:
-            with self.mutation("移除插件实例"):
+            with self.mutation("移除插件实例", plugin_id):
                 if self._plugin_lifecycle.stop(plugin_id) is False:
                     return False
                 self._plugin_registry.remove(plugin_id)
@@ -754,7 +759,7 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         :param plugin_id: 插件ID
         """
         try:
-            with self.mutation("重新加载插件"):
+            with self.mutation("重新加载插件", plugin_id):
                 gil_enabled_before = is_gil_enabled()
                 try:
                     return self._plugin_lifecycle.reload(
@@ -776,7 +781,7 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         重载源码插件，并同步刷新所有引用该源码的虚拟实例。
         """
         try:
-            with self.mutation("重载插件实例树"):
+            with self.mutation("重载插件实例树", plugin_id):
                 source_plugin_id = self.get_plugin_source_id(plugin_id)
                 status = self.reload_plugin(source_plugin_id)
                 for instance in self._plugin_instance_store.for_source(source_plugin_id):
@@ -1021,7 +1026,7 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         :param force: 强制保存
         """
         try:
-            with self.mutation("保存插件配置"):
+            with self.mutation("保存插件配置", pid):
                 return self._plugin_config_store.write(pid, conf, force)
         except PluginMutationRejectedError as error:
             logger.warning(str(error))
@@ -1038,7 +1043,7 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         :param force: 强制保存
         """
         try:
-            with self.mutation("保存插件配置"):
+            with self.mutation("保存插件配置", pid):
                 return await self._plugin_config_store.async_write(pid, conf, force)
         except PluginMutationRejectedError as error:
             logger.warning(str(error))
@@ -1684,7 +1689,9 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         """
         store = self._plugin_instance_store
         is_clone = store.get(instance_id) is not None
-        with self.mutation(f"{'启用' if enabled else '停用'}插件实例 {instance_id}"):
+        with self.mutation(
+            f"{'启用' if enabled else '停用'}插件实例 {instance_id}", instance_id,
+        ):
             if is_clone:
                 changed = store.enable(instance_id) if enabled else store.disable(instance_id)
             elif enabled:

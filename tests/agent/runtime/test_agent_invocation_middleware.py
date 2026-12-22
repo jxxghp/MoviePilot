@@ -805,7 +805,7 @@ async def test_real_agent_to_plugin_endpoint_preserves_configuration_and_service
         reload_runtime=lambda _plugin_id: None,
         publish_reset=lambda _plugin_id: None,
         refresh_registrations=refresh,
-        mutation=lambda _operation: nullcontext(),
+        mutation=lambda *_: nullcontext(),
         delete_plugin_data_rows=lambda _plugin_id: None,
         destroy_own_database=lambda _plugin_id: None,
         delete_data_directory=lambda _plugin_id: True,

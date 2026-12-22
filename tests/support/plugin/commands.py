@@ -308,7 +308,7 @@ def _command(
         or AsyncMock(return_value=PluginRuntimeStatus.ACTIVE),
         rollback_reloader=rollback_reloader or AsyncMock(return_value=PluginRuntimeStatus.ACTIVE),
         registration_refresher=registration_refresher or AsyncMock(),
-        mutation=mutation or (lambda _operation: nullcontext()),
+        mutation=mutation or (lambda *_: nullcontext()),
         package_write_guard=package_write_guard
         or (lambda _plugin_id: nullcontext()),
         restart_required_recorder=restart_required_recorder or Mock(),

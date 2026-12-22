@@ -18,7 +18,7 @@ async def test_async_uninstall_preserves_membership_and_data_when_stop_is_refuse
     异步卸载遇到真实停止失败回执时保留成员、配置、实例和数据，允许稍后重试。
     """
     manager = Mock()
-    manager.mutation.side_effect = lambda _operation: nullcontext()
+    manager.mutation.side_effect = lambda *_: nullcontext()
     manager.get_plugin_instance.return_value = SimpleNamespace(instance_id="ReviewClone")
     manager.get_plugin_source_instances.return_value = []
     manager.plugins = {}
@@ -49,7 +49,7 @@ async def test_legacy_clone_uninstall_reports_actual_package_cleanup(monkeypatch
     旧版磁盘分身清理按真实结果回执，拒绝或异常不能误报文件已删除。
     """
     manager = Mock()
-    manager.mutation.side_effect = lambda _operation: nullcontext()
+    manager.mutation.side_effect = lambda *_: nullcontext()
     manager.get_plugin_instance.return_value = None
     manager.get_plugin_source_instances.return_value = []
     manager.plugins = {"LegacyClone": SimpleNamespace(is_clone=True)}

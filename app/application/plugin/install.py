@@ -33,7 +33,7 @@ PluginIdsProvider = Callable[[], list[str]]
 InstallReporter = Callable[[str, str | None], Awaitable[object]]
 PluginReloader = Callable[[str], Awaitable[PluginRuntimeStatus]]
 PluginRegistrationRefresher = Callable[[str], Awaitable[object]]
-PluginMutationAdmission = Callable[[str], ContextManager[None]]
+PluginMutationAdmission = Callable[[str, str], ContextManager[None]]
 PluginPackageWriteGuard = Callable[[str], ContextManager[None]]
 RestartRequiredRecorder = Callable[[str, tuple[str, ...]], None]
 LoadableMarker = Callable[[str], None]
@@ -322,7 +322,7 @@ class PluginInstallCommand:
         plugin_id = admission.candidate.plugin_id
         state = _InstallState(transaction_id=self.__transaction_id_factory())
         try:
-            with self.__mutation(f"安装插件 {plugin_id}"):
+            with self.__mutation(f"安装插件 {plugin_id}", plugin_id):
                 with self.__package_write_guard(plugin_id):
                     try:
                         return await self.__execute_locked(

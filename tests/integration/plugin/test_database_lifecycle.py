@@ -793,7 +793,7 @@ def test_manager_remove_keeps_registry_when_lifecycle_stop_fails():
     """
     manager = object.__new__(PluginManager)
     from contextlib import nullcontext
-    manager.mutation = lambda _: nullcontext()
+    manager.mutation = lambda *_: nullcontext()
     manager._plugin_quiesce_lock = threading.RLock()
     manager._plugin_lifecycle = Mock()
     manager._plugin_lifecycle.stop.return_value = False
