@@ -496,17 +496,17 @@ def test_resolve_plugin_name_checks_running_attr_then_loaded_class_then_source(
     from app.api.dependencies import annualreport as annualreport_deps
 
     plugins_dir = Path(str(tmp_path))
-    source_dir = plugins_dir / "customhosts"
+    source_dir = plugins_dir / "syntheticlocalplugin"
     source_dir.mkdir(parents=True)
     (source_dir / "__init__.py").write_text(
-        'class CustomHosts(_PluginBase):\n    plugin_name = "自定义Hosts"\n',
+        'class SyntheticLocalPlugin(_PluginBase):\n    plugin_name = "本地静态插件"\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(annualreport_deps, "_PLUGINS_ROOT", plugins_dir)
 
     # 运行时尚未物化时，仍可从本地插件源码静态解析中文名；不存在或非法标识返回 None。
     monkeypatch.setattr(annualreport_deps, "get_existing_plugin_manager", lambda: None)
-    assert annualreport_deps._resolve_plugin_name("CustomHosts") == "自定义Hosts"
+    assert annualreport_deps._resolve_plugin_name("SyntheticLocalPlugin") == "本地静态插件"
     assert annualreport_deps._resolve_plugin_name("MissingPlugin") is None
     assert annualreport_deps._resolve_plugin_name("../escape") is None
 

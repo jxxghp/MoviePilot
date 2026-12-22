@@ -40,17 +40,18 @@ def _extract_class_plugin_name(class_node: ast.ClassDef) -> str | None:
     return None
 
 
-def _read_local_plugin_name(plugin_id: str, *, plugins_root: Path = _PLUGINS_ROOT) -> str | None:
+def _read_local_plugin_name(plugin_id: str, *, plugins_root: Path | None = None) -> str | None:
     """
     从本地插件源码包 ``__init__.py`` 静态解析 ``plugin_name``，不触发插件导入或网络请求。
 
     :param plugin_id: 插件源标识
-    :param plugins_root: 本地插件源码根目录
+    :param plugins_root: 可选本地插件源码根目录，未指定时使用模块级默认目录
     :return: 静态解析到的中文展示名，文件不存在或无法解析时返回 None
     """
     if not plugin_id or not plugin_id.isidentifier():
         return None
-    init_file = plugins_root / plugin_id.lower() / "__init__.py"
+    root = plugins_root if plugins_root is not None else _PLUGINS_ROOT
+    init_file = root / plugin_id.lower() / "__init__.py"
     if not init_file.is_file():
         return None
     try:
