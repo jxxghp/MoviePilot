@@ -2,6 +2,7 @@
 验证绿联媒体服务器的目录查询、登录和会话管理。
 """
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -670,7 +671,7 @@ def test_load_library_paths_stops_at_last_page():
     paths = ugreen._Ugreen__load_library_paths()
 
     assert ugreen._api.pages == [1, 2, 3]
-    assert paths["3"] == "/library/3"
+    assert paths["3"] == ["/library/3"]
 
 
 def test_load_library_paths_respects_page_limit():
@@ -686,6 +687,67 @@ def test_load_library_paths_respects_page_limit():
     assert ugreen._api.calls == Ugreen.LIBRARY_PATH_PAGE_LIMIT
     assert len(paths) == Ugreen.LIBRARY_PATH_PAGE_LIMIT
     assert str(Ugreen.LIBRARY_PATH_PAGE_LIMIT) in paths
+
+
+class _MultiPathFolderApi:
+    """
+    模拟同一媒体库集合 ID 下挂载多个目录（本地盘、CIFS、115 网盘）的绿联接口。
+    """
+
+    @staticmethod
+    def poster_wall_get_folder(page: int, page_size: int = 100):
+        """
+        返回单页多目录数据，同一集合 ID 出现多条路径。
+        """
+        return {
+            "folder_arr": [
+                {"media_lib_set_id": 1, "path": "/volume2/xxx/电视剧"},
+                {"media_lib_set_id": 1, "path": "/volume4/3t/影视/mp/电视剧"},
+                {"media_lib_set_id": 1, "path": "/mnt/@remote/cifs/百度同步/电视剧"},
+                {"media_lib_set_id": 4, "path": "/mnt/@remote/open115/User2/电视剧"},
+                {"media_lib_set_id": 2, "path": "/volume2/xxx/电影"},
+                {"media_lib_set_id": 2, "path": "/volume4/3t/影视/mp/电影"},
+                {"media_lib_set_id": 2, "path": "/mnt/@remote/cifs/百度同步/电影"},
+            ],
+            "is_last_page": True,
+        }
+
+
+def test_load_library_paths_aggregates_multiple_paths_per_library():
+    """
+    同一媒体库集合的多目录按 ID 聚合为路径列表，不再互相覆盖。
+    """
+    ugreen = Ugreen.__new__(Ugreen)
+    ugreen._username = "tester"
+    ugreen._api = _MultiPathFolderApi()
+
+    paths = ugreen._Ugreen__load_library_paths()
+
+    assert paths["1"] == [
+        "/volume2/xxx/电视剧",
+        "/volume4/3t/影视/mp/电视剧",
+        "/mnt/@remote/cifs/百度同步/电视剧",
+    ]
+    assert paths["2"] == [
+        "/volume2/xxx/电影",
+        "/volume4/3t/影视/mp/电影",
+        "/mnt/@remote/cifs/百度同步/电影",
+    ]
+    assert paths["4"] == ["/mnt/@remote/open115/User2/电视剧"]
+
+
+def test_match_library_id_by_path_hits_local_path_of_multi_mount_library():
+    """
+    本地整理路径应命中多挂载库的本地目录，远程目录也能命中，未知路径不命中。
+    """
+    ugreen = Ugreen.__new__(Ugreen)
+    ugreen._username = "tester"
+    ugreen._api = _MultiPathFolderApi()
+    ugreen._library_paths = ugreen._Ugreen__load_library_paths()
+
+    assert ugreen._Ugreen__match_library_id_by_path(Path("/volume4/3t/影视/mp/电视剧")) == "1"
+    assert ugreen._Ugreen__match_library_id_by_path(Path("/mnt/@remote/open115/User2/电视剧")) == "4"
+    assert ugreen._Ugreen__match_library_id_by_path(Path("/other/unknown")) is None
 
 
 class _DashboardRepository:
