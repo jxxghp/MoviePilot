@@ -773,6 +773,6 @@ def test_manual_dialog_receives_global_cue_default(monkeypatch, enabled):
 
     monkeypatch.setattr(settings, "MUSIC_CUE_ENABLE", enabled)
     runtime = SimpleNamespace(system=SimpleNamespace(user_global=AsyncMock(return_value={})))
-    response = asyncio.run(get_user_global_setting(_=None, runtime=runtime))
+    response = asyncio.run(get_user_global_setting(current_user=SimpleNamespace(is_superuser=True), runtime=runtime))
     assert response.success is True
     assert response.data["MUSIC_CUE_ENABLE"] is enabled

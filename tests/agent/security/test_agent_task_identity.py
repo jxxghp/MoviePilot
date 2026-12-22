@@ -273,6 +273,10 @@ async def test_supported_task_entrypoints_pin_real_account(identity_case, entry,
         monkeypatch.setattr("app.application.security.auth.build_superuser_token_payload", lambda: SimpleNamespace(sub=case.account.id))
     if entry == "nested":
         arguments.update(execution_user_id=case.account.id, execution_user_identity=case.account.notification_identity)
+    if entry == "web":
+        with pytest.raises(AgentIdentityError, match="仅管理员可用"):
+            await resolve_task_user(case.users, **arguments)
+        monkeypatch.setattr(settings, "AI_AGENT_ADMIN_ONLY", False)
     assert (await resolve_task_user(case.users, **arguments)).id == case.account.id
 
 

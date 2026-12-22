@@ -216,7 +216,7 @@ class TestNettestSecurity:
         ):
             resp = asyncio.run(
                 system_endpoint.get_user_global_setting(
-                    _="token", runtime=runtime
+                    current_user=SimpleNamespace(is_superuser=True), runtime=runtime
                 )
             )
 

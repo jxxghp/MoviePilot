@@ -333,7 +333,7 @@ def test_default_agent_pet_setting_is_declared_and_exposed_to_logged_in_users(mo
 
     monkeypatch.setattr(settings, "AI_AGENT_PET", "PetDemo:chibi")
     runtime = SimpleNamespace(system=SimpleNamespace(user_global=AsyncMock(return_value={})))
-    response = asyncio.run(get_user_global_setting(_=None, runtime=runtime))
+    response = asyncio.run(get_user_global_setting(current_user=SimpleNamespace(is_superuser=True), runtime=runtime))
 
     assert response.data["AI_AGENT_PET"] == "PetDemo:chibi"
 

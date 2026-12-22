@@ -149,7 +149,7 @@ def test_history_endpoint_reads_legacy_receipt_and_survives_old_snapshot_save(
     app.dependency_overrides[agent_endpoint.get_agent_chat_service] = get_configured_agent_chat_service
     persistence = Mock(spec=(), side_effect=AssertionError("旧版详情读取不应调用版本历史端口"))
     app.dependency_overrides[agent_endpoint.get_agent_chat_persistence] = lambda: persistence
-    app.dependency_overrides[agent_endpoint.get_current_active_user] = lambda: SimpleNamespace(
+    app.dependency_overrides[agent_endpoint.require_agent_access] = lambda: SimpleNamespace(
         id=501, name="alice", is_superuser=False,
     )
     with TestClient(app) as client:

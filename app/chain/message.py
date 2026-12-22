@@ -730,6 +730,44 @@ class MessageChain(ChainBase):
         except (PermissionError, ValueError):
             return False
 
+    def _ensure_agent_chat_available(
+        self,
+        channel: NotificationChannel,
+        source: str,
+        userid: Union[str, int],
+        username: str,
+        original_chat_id: Optional[str],
+        is_channel_admin: Optional[bool] = None,
+    ) -> bool:
+        """
+        校验助手总开关与当前说话人访问权限，不可用时直接回复原因。
+        """
+        if not self.runtime_config.ai_agent_enable:
+            self.post_message(
+                Message(
+                    channel=channel,
+                    source=source,
+                    userid=userid,
+                    username=username,
+                    title="MoviePilot智能助手未启用，请在系统设置中启用",
+                    save_history=False, original_chat_id=original_chat_id,
+                )
+            )
+            return False
+        if not self._agent_chat_allowed(channel, source, userid, is_channel_admin):
+            self.post_message(
+                Message(
+                    channel=channel,
+                    source=source,
+                    userid=userid,
+                    username=username,
+                    title=self._agent_access_denied,
+                    save_history=False, original_chat_id=original_chat_id,
+                )
+            )
+            return False
+        return True
+
     def _dispatch_member_media_text(
         self, context: InteractionContext, text: str, principal: "UserSnapshot",
     ) -> bool:
@@ -2168,30 +2206,9 @@ class MessageChain(ChainBase):
         :param conversation_context: 同一来源和群组的临时参考文本
         """
         try:
-            if not self.runtime_config.ai_agent_enable:
-                self.post_message(
-                    Message(
-                        channel=channel,
-                        source=source,
-                        userid=userid,
-                        username=username,
-                        title="MoviePilot智能助手未启用，请在系统设置中启用",
-                        save_history=False, original_chat_id=original_chat_id,
-                    )
-                )
-                return False
-
-            if not self._agent_chat_allowed(channel, source, userid, is_channel_admin):
-                self.post_message(
-                    Message(
-                        channel=channel,
-                        source=source,
-                        userid=userid,
-                        username=username,
-                        title=self._agent_access_denied,
-                        save_history=False, original_chat_id=original_chat_id,
-                    )
-                )
+            if not self._ensure_agent_chat_available(
+                channel, source, userid, username, original_chat_id, is_channel_admin,
+            ):
                 return False
 
             manager = get_running_agent_manager()
