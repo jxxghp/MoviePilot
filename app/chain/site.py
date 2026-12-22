@@ -329,6 +329,12 @@ class SiteChain(InteractionChainMixin, ChainBase):
                 str(site.get("domain") or site.get("url") or "")
             )
             name = str(site.get("name") or domain)
+            # 站点只返回未读数量时无法按消息去重，须在本次写库前与上次落库值比较
+            unread_unchanged = bool(userdata.message_unread) and not userdata.message_unread_contents and next((
+                # 同一天可能有多条记录且按采集时间倒序返回，只认最近一条成功记录
+                item.message_unread for item in self.site_repository.get_userdata_latest()
+                if item.domain == domain and not item.err_msg
+            ), None) == userdata.message_unread
             self.site_repository.update_userdata(
                 domain=domain,
                 name=name,
@@ -337,7 +343,8 @@ class SiteChain(InteractionChainMixin, ChainBase):
             self.eventmanager.send_event(EventType.SiteRefreshed, {
                 "site_id": site.get("id")
             })
-            self._post_site_messages(site=site, userdata=userdata)
+            if not unread_unchanged:
+                self._post_site_messages(site=site, userdata=userdata)
             # 低分享率警告
             if userdata.ratio and float(userdata.ratio) < 1 and not bool(
                     re.search(r"(贵宾|VIP?)", userdata.user_level or "", re.IGNORECASE)):
