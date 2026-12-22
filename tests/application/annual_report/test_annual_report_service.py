@@ -460,7 +460,7 @@ def test_persona_and_easter_egg_prioritize_distinct_habits_over_baselines() -> N
     """
     from app.application.annual_report.persona import derive_persona, pick_taste_prefix
     from app.application.annual_report.service import _pick_easter_egg
-    from app.schemas.annual_report import (
+    from app.schemas.annualreport import (
         AnnualReportAgentSummary,
         AnnualReportCompanion,
         AnnualReportEcosystem,

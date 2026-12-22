@@ -15,16 +15,16 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.api.dependencies.annual_report import get_annual_report_service
+from app.api.dependencies.annualreport import get_annual_report_service
 from app.api.dependencies.auth import get_current_active_superuser_async
-from app.api.endpoints.annual_report import router as annual_report_router
+from app.api.endpoints.annualreport import router as annual_report_router
 from app.application.annual_report.contracts import (
     AnnualReportSummarySnapshot,
     DownloadFact,
     TransferFact,
 )
 from app.application.annual_report.service import AnnualReportService
-from app.db.adapters.annual_report import SessionAnnualReportRepository
+from app.db.adapters.annualreport import SessionAnnualReportRepository
 from app.db.base import Base
 from app.db.models.agentchat import AgentChat
 from app.db.models.agentinvocation import AgentInvocation

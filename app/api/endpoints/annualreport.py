@@ -4,7 +4,7 @@ MoviePilot 2026 年度报告只读 API 端点。
 
 from fastapi import Depends, HTTPException, Query
 
-from app.api.dependencies.annual_report import get_annual_report_service
+from app.api.dependencies.annualreport import get_annual_report_service
 from app.api.dependencies.auth import get_current_active_superuser_async
 from app.api.principal import ApiPrincipal
 from app.api.response import ResponseAPIRouter
@@ -13,7 +13,7 @@ from app.application.annual_report.service import (
     AnnualReportService,
     AnnualReportYearError,
 )
-from app.schemas.annual_report import AnnualReportData
+from app.schemas.annualreport import AnnualReportData
 from app.schemas.response import Response as _SchemaResponse
 
 router = ResponseAPIRouter()

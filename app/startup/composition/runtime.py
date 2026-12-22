@@ -191,7 +191,7 @@ def compose_runtime(inputs: RuntimeInputs) -> RuntimeComposition:
     """
     # 领域 Runtime 的具体持久化投影只在组合阶段解析，保持模块冷导入合同。
     from app.adapters.system.registration import probe_local_entry
-    from app.db.adapters.annual_report import SessionAnnualReportRepository
+    from app.db.adapters.annualreport import SessionAnnualReportRepository
     from app.db.adapters.history.download import SessionDownloadHistoryRepository
     from app.db.adapters.history.registration import TransferRegistrationScopeFactory
     from app.db.adapters.history.transfer import SessionTransferHistoryRepository
