@@ -298,6 +298,64 @@ def test_timer_utils_validates_date_and_cron_triggers() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("weekday", "expected"),
+    [
+        ("0", {"Sun"}),
+        ("7", {"Sun"}),
+        ("1", {"Mon"}),
+        ("6", {"Sat"}),
+        ("1,3", {"Mon", "Wed"}),
+        ("1-5", {"Mon", "Tue", "Wed", "Thu", "Fri"}),
+        ("0-2", {"Sun", "Mon", "Tue"}),
+        ("5-7", {"Fri", "Sat", "Sun"}),
+        ("*/2", {"Sun", "Tue", "Thu", "Sat"}),
+        ("1-5/2", {"Mon", "Wed", "Fri"}),
+        ("mon", {"Mon"}),
+        ("SUN", {"Sun"}),
+        ("fri-sun", {"Fri", "Sat", "Sun"}),
+        ("mon,3", {"Mon", "Wed"}),
+        ("*", {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}),
+    ],
+)
+def test_timer_utils_uses_standard_crontab_weekdays(weekday: str, expected: set[str]) -> None:
+    """
+    cron 星期段应遵循标准 crontab：0 和 7 为周日，1 为周一。
+
+    :param weekday: cron 表达式的星期段
+    :param expected: 一周内应触发的星期
+    """
+    timezone = pytz.timezone("Asia/Shanghai")
+    now = timezone.localize(datetime(2026, 12, 22, 12, 0))
+    trigger = TimerUtils.build_schedule_trigger("cron", f"0 9 * * {weekday}", "Asia/Shanghai")
+
+    fired = set()
+    next_run = trigger.get_next_fire_time(None, now)
+    while next_run and next_run < now + timedelta(days=7):
+        fired.add(next_run.strftime("%a"))
+        next_run = trigger.get_next_fire_time(next_run, next_run)
+
+    assert fired == expected
+
+
+@pytest.mark.parametrize("weekday", ["8", "5-1", "abc", "1-", "*/0", "*-3", "1,,2"])
+def test_timer_utils_rejects_invalid_cron_weekdays(weekday: str) -> None:
+    """
+    无效的星期段应在保存前被拒绝。
+
+    :param weekday: 无效的 cron 星期段
+    """
+    with pytest.raises(ValueError):
+        TimerUtils.normalize_schedule_trigger("cron", f"0 9 * * {weekday}", "Asia/Shanghai")
+
+
+def test_timer_utils_keeps_the_entered_cron_expression() -> None:
+    """
+    规范化结果应保留用户输入的数字星期，便于回显和编辑。
+    """
+    assert TimerUtils.normalize_schedule_trigger("cron", "0 9 * * 1", "Asia/Shanghai") == ("cron", "0 9 * * 1")
+
+
 def test_agent_task_tool_is_registered_with_action_schema() -> None:
     """
     工具工厂应只公开一个带动作和相对分钟参数的任务工具。

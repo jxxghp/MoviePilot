@@ -4,6 +4,7 @@
 
 import datetime
 import random
+import re
 from typing import List, Optional, Tuple, Union
 
 import pytz
@@ -17,6 +18,53 @@ class TimerUtils:
     """
 
     SCHEDULE_TRIGGER_TYPES = ("date", "cron")
+    CRON_WEEKDAYS = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+
+    @staticmethod
+    def _normalize_cron_weekday(field: str) -> str:
+        """
+        将标准 crontab 的星期段转换为 APScheduler 可识别的英文缩写列表。
+
+        :param field: crontab 第五段，0 和 7 均表示周日
+        :return: 英文缩写列表；不限星期时返回原值
+        """
+        if field == "*":
+            return field
+        names = TimerUtils.CRON_WEEKDAYS
+        weekdays: set[int] = set()
+        for part in field.lower().split(","):
+            matched = re.fullmatch(r"(\*|[0-7]|[a-z]{3})(?:-([0-7]|[a-z]{3}))?(?:/([1-9]\d*))?", part)
+            if not matched:
+                raise ValueError(f"cron 星期段无效：{field}")
+            first, last, step = matched.groups()
+            if any(value and value.isalpha() and value not in names for value in (first, last)):
+                raise ValueError(f"cron 星期段无效：{field}")
+            if first == "*":
+                if last:
+                    raise ValueError(f"cron 星期段无效：{field}")
+                start, end = 0, 6
+            else:
+                start = names.index(first) if first in names else int(first)
+                end = names.index(last) if last in names else int(last or (6 if step else start))
+                if last == "sun" and start > 0:
+                    end = 7
+            if start > end:
+                raise ValueError(f"cron 星期段无效：{field}")
+            weekdays.update(day % 7 for day in range(start, end + 1, int(step or 1)))
+        return ",".join(names[day] for day in sorted(weekdays))
+
+    @staticmethod
+    def _build_cron_trigger(cron: str, timezone: datetime.tzinfo) -> CronTrigger:
+        """
+        按标准 crontab 的星期语义构建 APScheduler 触发器。
+
+        :param cron: 五段 cron 表达式
+        :param timezone: 调度器使用的时区
+        :return: APScheduler cron 触发器
+        """
+        *fields, weekday = cron.split()
+        weekday = TimerUtils._normalize_cron_weekday(weekday)
+        return CronTrigger.from_crontab(" ".join([*fields, weekday]), timezone=timezone)
 
     @staticmethod
     def normalize_schedule_trigger(
@@ -46,7 +94,7 @@ class TimerUtils:
             normalized_value = " ".join(normalized_value.split())
             if len(normalized_value.split()) != 5:
                 raise ValueError("cron 必须是标准五段表达式：分 时 日 月 周")
-            CronTrigger.from_crontab(normalized_value, timezone=timezone)
+            TimerUtils._build_cron_trigger(normalized_value, timezone)
             return normalized_type, normalized_value
 
         try:
@@ -84,7 +132,7 @@ class TimerUtils:
         )
         timezone = pytz.timezone(timezone_name)
         if normalized_type == "cron":
-            return CronTrigger.from_crontab(normalized_value, timezone=timezone)
+            return TimerUtils._build_cron_trigger(normalized_value, timezone)
         return DateTrigger(
             run_date=datetime.datetime.fromisoformat(normalized_value),
             timezone=timezone,
