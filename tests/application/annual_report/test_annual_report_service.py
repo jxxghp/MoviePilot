@@ -643,3 +643,157 @@ def test_persona_and_easter_egg_prioritize_distinct_habits_over_baselines() -> N
     )
     assert steady_egg is not None
     assert steady_egg.key == "steady_autopilot"
+
+
+@pytest.mark.asyncio
+async def test_oldest_plugin_resolves_localized_name_and_falls_back_to_id() -> None:
+    """
+    验证元老插件优先保留实例覆盖名，缺失时通过运行时解析中文名，仍不可得时才回退插件标识。
+    """
+    resolved_map = {
+        "CustomHosts": "自定义Hosts",
+        "CategoryEditor": "自定义分类",
+    }
+
+    # 1. 实例行无 plugin_name（本体常见情况）→ 经解析器拿到中文名。
+    repo_resolved = _FakeAnnualReportRepository(
+        AnnualReportSummarySnapshot(
+            enabled_plugins=(
+                PluginFact(
+                    plugin_id="CustomHosts",
+                    plugin_name=None,
+                    created_at="2026-09-27T19:16:16+00:00",
+                    instance_id="CustomHosts",
+                ),
+            )
+        )
+    )
+    report_resolved = await AnnualReportService(
+        repository=repo_resolved,
+        now_provider=lambda: datetime(2026, 12, 22, 15, 0, 0, tzinfo=_CST),
+        plugin_name_resolver=resolved_map.get,
+    ).build_report(year=2026)
+    assert report_resolved.ecosystem.oldest_plugin is not None
+    assert report_resolved.ecosystem.oldest_plugin.id == "CustomHosts"
+    assert report_resolved.ecosystem.oldest_plugin.name == "自定义Hosts"
+
+    # 2. 分身实例未自定义名称 → 先查 instance_id 未命中后再按源 plugin_id 解析中文名。
+    repo_clone = _FakeAnnualReportRepository(
+        AnnualReportSummarySnapshot(
+            enabled_plugins=(
+                PluginFact(
+                    plugin_id="CategoryEditor",
+                    plugin_name=None,
+                    created_at="2026-09-27T19:16:16+00:00",
+                    instance_id="CategoryEditor_clone_1",
+                ),
+            )
+        )
+    )
+    report_clone = await AnnualReportService(
+        repository=repo_clone,
+        now_provider=lambda: datetime(2026, 12, 22, 15, 0, 0, tzinfo=_CST),
+        plugin_name_resolver=resolved_map.get,
+    ).build_report(year=2026)
+    assert report_clone.ecosystem.oldest_plugin is not None
+    assert report_clone.ecosystem.oldest_plugin.name == "自定义分类"
+
+    # 3. 实例行自带自定义名称 → 直接使用，不被运行时默认名覆盖。
+    repo_custom = _FakeAnnualReportRepository(
+        AnnualReportSummarySnapshot(
+            enabled_plugins=(
+                PluginFact(
+                    plugin_id="CustomHosts",
+                    plugin_name="内网 Hosts 分身",
+                    created_at="2026-09-27T19:16:16+00:00",
+                    instance_id="CustomHosts_lan",
+                ),
+            )
+        )
+    )
+    report_custom = await AnnualReportService(
+        repository=repo_custom,
+        now_provider=lambda: datetime(2026, 12, 22, 15, 0, 0, tzinfo=_CST),
+        plugin_name_resolver=resolved_map.get,
+    ).build_report(year=2026)
+    assert report_custom.ecosystem.oldest_plugin is not None
+    assert report_custom.ecosystem.oldest_plugin.name == "内网 Hosts 分身"
+
+    # 4. 运行时解析不到 → 回退为插件标识。
+    repo_fallback = _FakeAnnualReportRepository(
+        AnnualReportSummarySnapshot(
+            enabled_plugins=(
+                PluginFact(
+                    plugin_id="LegacyPlugin",
+                    plugin_name=None,
+                    created_at="2026-09-27T19:16:16+00:00",
+                    instance_id="LegacyPlugin",
+                ),
+            )
+        )
+    )
+    report_fallback = await AnnualReportService(
+        repository=repo_fallback,
+        now_provider=lambda: datetime(2026, 12, 22, 15, 0, 0, tzinfo=_CST),
+        plugin_name_resolver=resolved_map.get,
+    ).build_report(year=2026)
+    assert report_fallback.ecosystem.oldest_plugin is not None
+    assert report_fallback.ecosystem.oldest_plugin.name == "LegacyPlugin"
+
+
+@pytest.mark.asyncio
+async def test_plugins_only_count_active_enabled_instances() -> None:
+    """
+    验证已安装但业务未启用的插件（运行态 get_state=False 或配置 enabled=False）不计入启用数与元老插件。
+    """
+    repo = _FakeAnnualReportRepository(
+        AnnualReportSummarySnapshot(
+            enabled_plugins=(
+                PluginFact(
+                    plugin_id="PlexEdition",
+                    plugin_name=None,
+                    created_at="2025-01-01 00:00:00",
+                    instance_id="PlexEdition",
+                    config_enabled=False,
+                ),
+                PluginFact(
+                    plugin_id="PlexRefreshRecent",
+                    plugin_name=None,
+                    created_at="2025-06-01 00:00:00",
+                    instance_id="PlexRefreshRecent",
+                    config_enabled=True,
+                ),
+                PluginFact(
+                    plugin_id="AgentPets",
+                    plugin_name=None,
+                    created_at="2026-02-01 00:00:00",
+                    instance_id="AgentPets",
+                    config_enabled=True,
+                ),
+            )
+        )
+    )
+    runtime_states = {
+        "PlexEdition": False,
+        "PlexRefreshRecent": True,
+        "AgentPets": False,
+    }
+    report = await AnnualReportService(
+        repository=repo,
+        now_provider=lambda: datetime(2026, 12, 22, 15, 0, 0, tzinfo=_CST),
+        plugin_name_resolver={"PlexRefreshRecent": "Plex元数据刷新"}.get,
+        plugin_state_resolver=runtime_states.get,
+    ).build_report(year=2026)
+    assert report.ecosystem.plugins_enabled == 1
+    assert report.ecosystem.oldest_plugin is not None
+    assert report.ecosystem.oldest_plugin.id == "PlexRefreshRecent"
+    assert report.ecosystem.oldest_plugin.name == "Plex元数据刷新"
+
+    # 无运行态解析器时回退持久化配置 enabled 位：排除 config_enabled=False，保留 True。
+    report_no_runtime = await AnnualReportService(
+        repository=repo,
+        now_provider=lambda: datetime(2026, 12, 22, 15, 0, 0, tzinfo=_CST),
+    ).build_report(year=2026)
+    assert report_no_runtime.ecosystem.plugins_enabled == 2
+    assert report_no_runtime.ecosystem.oldest_plugin is not None
+    assert report_no_runtime.ecosystem.oldest_plugin.id == "PlexRefreshRecent"

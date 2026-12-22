@@ -37,9 +37,11 @@ from app.db.models.plugininstance import PluginInstance
 from app.db.models.site import Site
 from app.db.models.siteuserdata import SiteUserData
 from app.db.models.subscribehistory import SubscribeHistory
+from app.db.models.systemconfig import SystemConfig
 from app.db.models.transferhistory import TransferHistory
 from app.db.models.user import User
 from app.db.models.workflow import Workflow
+from app.schemas.types import SystemConfigKey
 from app.startup.composition.context import HostRuntime
 
 _CST = timezone(timedelta(hours=8))
@@ -275,13 +277,40 @@ async def test_repository_streams_keyset_batches_and_enforces_redaction() -> Non
                     title="未来消息",
                     reg_time="2026-12-28 02:31:00",
                 ),
+                SystemConfig(
+                    key=SystemConfigKey.UserInstalledPlugins.value,
+                    value=["DoubanSync", "DisabledInstalled"],
+                ),
                 PluginInstance(
-                    instance_id="p-1",
+                    instance_id="DoubanSync",
                     source_plugin_id="DoubanSync",
                     plugin_name="豆瓣同步",
                     is_default_target=True,
                     is_enabled=True,
+                    config_data={"enabled": True},
                     created_at="2025-01-15 00:00:00",
+                    updated_at="2026-01-01 00:00:00",
+                ),
+                # 已在安装清单但业务开关关闭，不应计入已启用插件。
+                PluginInstance(
+                    instance_id="DisabledInstalled",
+                    source_plugin_id="DisabledInstalled",
+                    plugin_name="已停用插件",
+                    is_default_target=False,
+                    is_enabled=True,
+                    config_data={"enabled": False},
+                    created_at="2024-05-01 00:00:00",
+                    updated_at="2026-01-01 00:00:00",
+                ),
+                # 不在 UserInstalledPlugins 中的历史残留行，不应计入已启用插件。
+                PluginInstance(
+                    instance_id="UninstalledLegacy",
+                    source_plugin_id="UninstalledLegacy",
+                    plugin_name="未安装残留",
+                    is_default_target=False,
+                    is_enabled=True,
+                    config_data={"enabled": True},
+                    created_at="2024-01-01 00:00:00",
                     updated_at="2026-01-01 00:00:00",
                 ),
                 Workflow(
@@ -363,6 +392,10 @@ async def test_repository_streams_keyset_batches_and_enforces_redaction() -> Non
     assert report.ecosystem.agent.invocations_succeeded == 1
     assert report.ecosystem.agent.top_tools[0].label == "添加订阅"
     assert report.ecosystem.messages_sent == 1
+    assert report.ecosystem.plugins_enabled == 1
+    assert report.ecosystem.oldest_plugin is not None
+    assert report.ecosystem.oldest_plugin.id == "DoubanSync"
+    assert report.ecosystem.oldest_plugin.name == "豆瓣同步"
     assert report.ecosystem.mcp_active_clients == 1
 
     highlight_map = {item.key: item.value for item in report.verdict.highlights}
@@ -449,3 +482,58 @@ def test_annual_report_endpoint_enforces_superuser_and_year_validation() -> None
 
     bad = client.get("/api/v1/annual-report?year=2025")
     assert bad.status_code == 400
+
+
+def test_resolve_plugin_name_checks_running_attr_then_loaded_class_then_source(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: object,
+) -> None:
+    """
+    验证插件展示名解析依次读取运行实例、已加载插件类与本地源码静态定义，无法解析时返回 None。
+    """
+    from pathlib import Path
+
+    from app.api.dependencies import annualreport as annualreport_deps
+
+    plugins_dir = Path(str(tmp_path))
+    source_dir = plugins_dir / "customhosts"
+    source_dir.mkdir(parents=True)
+    (source_dir / "__init__.py").write_text(
+        'class CustomHosts(_PluginBase):\n    plugin_name = "自定义Hosts"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(annualreport_deps, "_PLUGINS_ROOT", plugins_dir)
+
+    # 运行时尚未物化时，仍可从本地插件源码静态解析中文名；不存在或非法标识返回 None。
+    monkeypatch.setattr(annualreport_deps, "get_existing_plugin_manager", lambda: None)
+    assert annualreport_deps._resolve_plugin_name("CustomHosts") == "自定义Hosts"
+    assert annualreport_deps._resolve_plugin_name("MissingPlugin") is None
+    assert annualreport_deps._resolve_plugin_name("../escape") is None
+
+    class _ClassOnlyPlugin:
+        """
+        仅登记插件类而未实例化的测试替身。
+        """
+
+        plugin_name = "分类编辑"
+
+    fake_manager = SimpleNamespace(
+        get_plugin_attr=lambda pid, attr: (
+            "运行态名称" if pid == "CustomHosts" and attr == "plugin_name" else None
+        ),
+        plugins={"CategoryEditor": _ClassOnlyPlugin},
+        running_plugins={"CustomHosts": object(), "BrokenPlugin": object()},
+        get_plugin_state=lambda pid: (
+            True
+            if pid == "CustomHosts"
+            else (_ for _ in ()).throw(RuntimeError("boom"))
+        ),
+    )
+    monkeypatch.setattr(annualreport_deps, "get_existing_plugin_manager", lambda: fake_manager)
+
+    assert annualreport_deps._resolve_plugin_name("CustomHosts") == "运行态名称"
+    assert annualreport_deps._resolve_plugin_name("CategoryEditor") == "分类编辑"
+    assert annualreport_deps._resolve_plugin_name("MissingPlugin") is None
+    assert annualreport_deps._resolve_plugin_state("CustomHosts") is True
+    assert annualreport_deps._resolve_plugin_state("BrokenPlugin") is False
+    assert annualreport_deps._resolve_plugin_state("CategoryEditor") is None
