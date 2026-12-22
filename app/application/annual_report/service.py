@@ -771,15 +771,21 @@ class AnnualReportService:
         repository: AsyncAnnualReportRepository,
         *,
         now_provider: Callable[[], datetime] = _local_now,
+        plugin_name_resolver: Callable[[str], str | None] | None = None,
+        plugin_state_resolver: Callable[[str], bool | None] | None = None,
     ) -> None:
         """
-        注入只读年度数据仓储与时间提供器。
+        注入只读年度数据仓储、时间提供器与可选插件运行时解析回调。
 
         :param repository: 年度统计事实只读仓储
         :param now_provider: 返回当前本地时间的无参函数
+        :param plugin_name_resolver: 按插件标识解析本地中文展示名的回调，缺失时回退为插件标识
+        :param plugin_state_resolver: 按插件标识查询业务启用状态的回调，未物化时回退配置启用位
         """
         self._repository = repository
         self._now_provider = now_provider
+        self._plugin_name_resolver = plugin_name_resolver
+        self._plugin_state_resolver = plugin_state_resolver
 
     async def build_report(self, *, year: int = ANNUAL_REPORT_YEAR) -> AnnualReportData:
         """
@@ -852,6 +858,8 @@ class AnnualReportService:
             window_start=window_start,
             window_end=window_end,
             target_tz=target_tz,
+            plugin_name_resolver=self._plugin_name_resolver,
+            plugin_state_resolver=self._plugin_state_resolver,
         )
         verdict = self._build_verdict(
             companion=companion,
@@ -945,6 +953,8 @@ class AnnualReportService:
         window_start: datetime,
         window_end: datetime,
         target_tz: tzinfo | None,
+        plugin_name_resolver: Callable[[str], str | None] | None = None,
+        plugin_state_resolver: Callable[[str], bool | None] | None = None,
     ) -> AnnualReportEcosystem:
         """
         汇总 AI 助手搭档、主力下载器、下单渠道、消息汇报、MCP 接入与插件生态。
@@ -955,6 +965,8 @@ class AnnualReportService:
         :param window_start: 窗口起点（含）
         :param window_end: 窗口终点（不含）
         :param target_tz: 目标本地时区
+        :param plugin_name_resolver: 可选插件展示名解析回调
+        :param plugin_state_resolver: 可选插件业务启用状态解析回调
         :return: 生态统计对象
         """
         agent = _build_agent_summary(
@@ -968,7 +980,16 @@ class AnnualReportService:
 
         top_downloaders = _top_share_items(download_acc.downloaders, limit=1)
         top_channels = _top_share_items(download_acc.channels, limit=1)
-        oldest_plugin = _pick_oldest_plugin(summary.enabled_plugins, target_tz)
+        active_plugins = tuple(
+            plugin
+            for plugin in summary.enabled_plugins
+            if _is_plugin_active(plugin, plugin_state_resolver=plugin_state_resolver)
+        )
+        oldest_plugin = _pick_oldest_plugin(
+            active_plugins,
+            target_tz,
+            plugin_name_resolver=plugin_name_resolver,
+        )
 
         return AnnualReportEcosystem(
             agent=agent,
@@ -976,7 +997,7 @@ class AnnualReportService:
             top_channel=top_channels[0] if top_channels else None,
             messages_sent=max(0, summary.messages.sent_count),
             messages_received=max(0, summary.messages.received_count),
-            plugins_enabled=len(summary.enabled_plugins),
+            plugins_enabled=len(active_plugins),
             oldest_plugin=oldest_plugin,
             mcp_active_clients=max(0, summary.mcp_active_clients),
         )
@@ -1247,15 +1268,44 @@ def _build_agent_summary(
     )
 
 
+def _is_plugin_active(
+    plugin: PluginFact,
+    *,
+    plugin_state_resolver: Callable[[str], bool | None] | None = None,
+) -> bool:
+    """
+    判断位于安装清单中的插件实例是否真正处于业务启用态。
+
+    优先采用运行期 ``get_state()`` 结果；运行时尚未物化或未实例化时回退至持久化配置中的 ``enabled`` 位。
+
+    :param plugin: 单条插件实例事实
+    :param plugin_state_resolver: 可选运行态启用检查回调
+    :return: 该插件是否应计入已启用统计
+    """
+    if plugin_state_resolver is not None:
+        target_id = (plugin.instance_id or "").strip() or plugin.plugin_id
+        runtime_state = plugin_state_resolver(target_id)
+        if runtime_state is not None:
+            return bool(runtime_state)
+    if plugin.config_enabled is not None:
+        return plugin.config_enabled
+    return True
+
+
 def _pick_oldest_plugin(
     plugins: tuple[PluginFact, ...],
     target_tz: tzinfo | None,
+    *,
+    plugin_name_resolver: Callable[[str], str | None] | None = None,
 ) -> AnnualReportOldestPlugin | None:
     """
     从已启用插件中挑选陪伴时间最早的一枚。
 
+    展示名按「实例覆盖名 → 运行时插件中文名 → 源插件标识」顺序解析，仅在无法拿到展示名时回退标识。
+
     :param plugins: 已启用插件事实列表
     :param target_tz: 目标本地时区
+    :param plugin_name_resolver: 可选插件展示名解析回调
     :return: 元老插件摘要或 None
     """
     candidates: list[tuple[datetime, PluginFact]] = []
@@ -1266,7 +1316,20 @@ def _pick_oldest_plugin(
     if not candidates:
         return None
     earliest_dt, plugin = min(candidates, key=lambda item: item[0])
-    display_name = (plugin.plugin_name or "").strip() or plugin.plugin_id
+    display_name = (plugin.plugin_name or "").strip()
+    if not display_name and plugin_name_resolver is not None:
+        lookup_ids: list[str] = []
+        if plugin.instance_id and plugin.instance_id.strip():
+            lookup_ids.append(plugin.instance_id.strip())
+        if plugin.plugin_id and plugin.plugin_id.strip() not in lookup_ids:
+            lookup_ids.append(plugin.plugin_id.strip())
+        for lookup_id in lookup_ids:
+            resolved = plugin_name_resolver(lookup_id)
+            if isinstance(resolved, str) and resolved.strip():
+                display_name = resolved.strip()
+                break
+    if not display_name:
+        display_name = plugin.plugin_id
     return AnnualReportOldestPlugin(
         id=plugin.plugin_id,
         name=display_name,

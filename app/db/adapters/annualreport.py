@@ -35,13 +35,30 @@ from app.db.models.site import Site
 from app.db.models.siteuserdata import SiteUserData
 from app.db.models.subscribe import Subscribe
 from app.db.models.subscribehistory import SubscribeHistory
+from app.db.models.systemconfig import SystemConfig
 from app.db.models.transferhistory import TransferHistory
 from app.db.models.workflow import Workflow
+from app.schemas.types import SystemConfigKey
 
 # MoviePilot 首个公开版本晚于 2022 年，用于排除空串或 1970 纪元脏日期，同时保持各表日期索引命中。
 _EARLIEST_VALID_DATE = "2022-01-01"
 _SERIES_ITEM_TYPES_LOWER = ("tv", "series", "show", "电视剧")
 DEFAULT_STREAM_BATCH_SIZE = 1000
+
+
+def _extract_config_enabled(config_data: Any) -> bool | None:
+    """
+    从插件实例配置字典中提取业务启用开关 ``enabled``。
+
+    :param config_data: 实例持久化配置
+    :return: 布尔启用状态；配置未声明该字段时返回 None
+    """
+    if not isinstance(config_data, dict) or "enabled" not in config_data:
+        return None
+    raw = config_data.get("enabled")
+    if isinstance(raw, bool):
+        return raw
+    return bool(raw) if raw is not None else None
 
 
 def _extract_size_bytes(fileitem: Any) -> int:
@@ -469,21 +486,47 @@ class SessionAnnualReportRepository:
 
     async def _load_enabled_plugins(self) -> tuple[PluginFact, ...]:
         """
-        读取当前已启用的插件实例摘要。
+        读取当前位于用户安装清单（``UserInstalledPlugins``）且实例行启用的插件摘要。
 
-        :return: 已启用插件事实元组
+        卸载后残留的历史实例行或不在安装清单中的插件一律不计入年度统计。
+
+        :return: 已安装且装载启用的插件事实元组
         """
+        raw_installed = await self._session.scalar(
+            select(SystemConfig.value).where(
+                SystemConfig.key == SystemConfigKey.UserInstalledPlugins.value
+            )
+        )
+        installed_ids = (
+            {
+                item.strip()
+                for item in raw_installed
+                if isinstance(item, str) and item.strip()
+            }
+            if isinstance(raw_installed, list)
+            else set()
+        )
+        if not installed_ids:
+            return ()
+
         stmt = select(
+            PluginInstance.instance_id,
             PluginInstance.source_plugin_id,
             PluginInstance.plugin_name,
             PluginInstance.created_at,
-        ).where(PluginInstance.is_enabled.is_(True))
+            PluginInstance.config_data,
+        ).where(
+            PluginInstance.is_enabled.is_(True),
+            PluginInstance.source_plugin_id.in_(installed_ids),
+        )
         rows = (await self._session.execute(stmt)).all()
         return tuple(
             PluginFact(
                 plugin_id=row.source_plugin_id,
                 plugin_name=row.plugin_name,
                 created_at=row.created_at,
+                instance_id=row.instance_id,
+                config_enabled=_extract_config_enabled(row.config_data),
             )
             for row in rows
         )
