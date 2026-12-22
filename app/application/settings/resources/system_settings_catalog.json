@@ -136,6 +136,11 @@
       "group": "database",
       "source_file": "app/runtime/config.py"
     },
+    "APP_AGENT_ENABLE": {
+      "description": "APP 是否开启智能助手入口及相关设置；关闭后三端客户端隐藏智能助手入口与设置项",
+      "group": "ai_agent",
+      "source_file": "app/runtime/config.py"
+    },
     "APP_DOMAIN": {
       "description": "域名 格式；https://movie-pilot.org",
       "group": "application",

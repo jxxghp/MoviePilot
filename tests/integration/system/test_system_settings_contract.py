@@ -377,3 +377,28 @@ async def test_app_resource_search_enable_default_and_user_global_exposure(
         response = await get_user_global_setting(_=MagicMock(), runtime=runtime)
         assert response.success is True
         assert response.data["APP_RESOURCE_SEARCH_ENABLE"] is enabled
+
+
+@pytest.mark.asyncio
+async def test_app_agent_enable_setting_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    APP 智能助手开关默认开启、立即生效，并通过 `/system/global/user` 下发给三端客户端。
+    """
+    from app.api.endpoints.system import get_user_global_setting
+    from app.runtime.config import settings
+
+    assert Settings.model_fields["APP_AGENT_ENABLE"].default is True
+    spec = CORE_SETTING_SPECS["APP_AGENT_ENABLE"]
+    assert spec.group == "ai_agent"
+    assert spec.apply_mode == "immediate"
+
+    runtime = MagicMock()
+    runtime.system.user_global = AsyncMock(return_value={})
+
+    for enabled in (True, False):
+        monkeypatch.setattr(settings, "APP_AGENT_ENABLE", enabled)
+        response = await get_user_global_setting(_=MagicMock(), runtime=runtime)
+        assert response.success is True
+        assert response.data["APP_AGENT_ENABLE"] is enabled
