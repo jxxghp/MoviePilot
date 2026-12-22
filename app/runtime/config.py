@@ -954,7 +954,7 @@ class ConfigModel(BaseModel):
 
     # AI智能体配置
     AI_AGENT_ENABLE: bool = Field(default=False, description='AI智能体开关')
-    AI_AGENT_ADMIN_ONLY: bool = Field(default=True, description='AI智能助手默认仅管理员可用；关闭后允许普通网页用户使用，渠道成员仍按 agent_chat 授权')
+    AI_AGENT_ADMIN_ONLY: bool = Field(default=True, description='AI智能助手仅管理员可用；仅控制网页端普通账号，关闭后普通网页用户也可用，消息渠道成员不受开关影响，始终按渠道授权中的助手对话能力放行')
     AI_AGENT_KNOWLEDGE_ENABLE: bool = Field(default=True, description='是否允许 Agent 使用 MoviePilot Server 的中心知识工具')
     AGENT_INTERACTIVE_PRIORITY: bool = Field(default=True, description='为交互式智能助手隔离执行容量，并让新启动的非关键后台服务有限避让')
     AGENT_BACKGROUND_DEFER_SECONDS: int = Field(default=30, ge=0, description='交互活跃时非关键后台服务最多避让的秒数，0为不避让；不暂停已开始的任务')
