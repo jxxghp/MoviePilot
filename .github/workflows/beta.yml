@@ -22,13 +22,17 @@ jobs:
 
       - name: Audit locked Python dependencies
         run: |
+          # CVE-2026-137940 仅影响 ImageMath 整数除模，项目未使用该接口且上游尚无修复版本，见 docs/development-setup.md。
+          audit_ignore=(--ignore-vuln CVE-2026-137940)
           uv export --quiet --locked --no-default-groups --group runtime-standard \
             --no-emit-project --output-file /tmp/moviepilot-audit-standard.txt
           uvx --from pip-audit pip-audit \
+            "${audit_ignore[@]}" \
             --require-hashes --disable-pip --strict --progress-spinner off \
             --requirement /tmp/moviepilot-audit-standard.txt
           # PyPI 服务校验哈希但公告覆盖不全（曾漏报 Mako PYSEC-2026-4243），再用 OSV 补查一遍。
           uvx --from pip-audit pip-audit \
+            "${audit_ignore[@]}" \
             --vulnerability-service osv --require-hashes --disable-pip --strict --progress-spinner off \
             --requirement /tmp/moviepilot-audit-standard.txt
 
@@ -40,9 +44,11 @@ jobs:
             --input /tmp/moviepilot-audit-free-threaded.txt \
             --output /tmp/moviepilot-audit-free-threaded-normalized.txt
           uvx --from pip-audit pip-audit \
+            "${audit_ignore[@]}" \
             --no-deps --disable-pip --strict --progress-spinner off \
             --requirement /tmp/moviepilot-audit-free-threaded-normalized.txt
           uvx --from pip-audit pip-audit \
+            "${audit_ignore[@]}" \
             --vulnerability-service osv --no-deps --disable-pip --strict --progress-spinner off \
             --requirement /tmp/moviepilot-audit-free-threaded-normalized.txt
 

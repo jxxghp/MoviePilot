@@ -258,6 +258,14 @@ uvx --from pip-audit pip-audit \
 
 导出文件由 `uv.lock` 生成且保留哈希，不作为项目依赖清单提交。
 
+锁定依赖审计当前对 `CVE-2026-137940`（Pillow 13.0.0）保留临时例外，修复版本发布或升级 Pillow 后应移除：
+
+- 上游公告说明该问题只在 `ImageMath` 对模式 `I` 图像执行除以或取模 `-1` 时触发
+  `INT32_MIN` 溢出异常；项目代码与内置插件均未导入或调用 `ImageMath`，仅使用常规图片打开、
+  缩放和格式转换接口，当前依赖路径无法触发该条件。
+- 核查时 PyPI 最新版仍为受影响的 Pillow 13.0.0，上游修复已进入主分支并计划随 13.1.0 发布。
+- 例外只忽略该公告编号并同时应用于正式与 Beta 审计，修复版本发布后应移除。
+
 JSON 原生实现暂用 Trail of Bits 的 [`meteorjson[orjson]==3.13.0`](https://github.com/trailofbits/meteorjson)，
 修复上游 `orjson` 尚未修复的 `PYSEC-2026-4403` 至 `PYSEC-2026-4406`。
 兼容 extra 保留 `import orjson`，并通过根项目的
