@@ -252,11 +252,20 @@ def test_confirm_pending_download_selects_episodes_when_paused_tv_task_appears()
         [{"hash": expected_hash, "state": "pausedDL", "tags": "MOVIEPILOT"}],
         False,
     )
-    server.get_files.side_effect = lambda *_a, **_kw: [
+    files = [
         {"id": 0, "name": "Show.S01/Show.S01E01.mkv", "priority": 1, "progress": 0, "size": 1024},
         {"id": 1, "name": "Show.S01/Show.S01E02.mkv", "priority": 1, "progress": 0, "size": 1024},
     ]
-    server.set_files.return_value = True
+
+    def _apply_set_files(**kwargs):
+        target_ids = set(kwargs.get("file_ids") or ())
+        for item in files:
+            if item["id"] in target_ids:
+                item["priority"] = kwargs.get("priority")
+        return True
+
+    server.get_files.side_effect = lambda *_a, **_kw: [dict(item) for item in files]
+    server.set_files.side_effect = _apply_set_files
     server.start_torrents.return_value = True
     server.get_content_layout.return_value = "Original"
     server.is_force_resume.return_value = False
@@ -271,15 +280,12 @@ def test_confirm_pending_download_selects_episodes_when_paused_tv_task_appears()
     assert result is not None
     assert result.status is PendingDownloadCheckStatus.CONFIRMED
     assert result.download_hash == expected_hash
+    # 文件 0 初始优先级已为 1，确认文件 1 变为 0 后不再重复触发竞争性的第二次 set_files。
+    assert server.set_files.call_count == 1
     assert server.set_files.call_args_list[0].kwargs == {
         "torrent_hash": expected_hash,
         "file_ids": [1],
         "priority": 0,
-    }
-    assert server.set_files.call_args_list[1].kwargs == {
-        "torrent_hash": expected_hash,
-        "file_ids": [0],
-        "priority": 1,
     }
     server.start_torrents.assert_called_once_with(expected_hash)
 
