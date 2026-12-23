@@ -6,8 +6,8 @@ from dataclasses import dataclass
 
 from app.schemas.channel import InteractionMatch, InteractionPolicy
 
-# 开放准入包含公共 Agent 对话，定时任务由单独的授权路径处理。
-_OPEN_SCOPES = frozenset({"search", "subscribe", "download", "agent_chat"})
+# 开放准入默认仅包含公共媒体业务；存量或管理员开启后额外提供公共助手对话。
+_OPEN_SCOPES = frozenset({"search", "subscribe", "download"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +66,7 @@ def allowed_context_scopes(
     if not policy or not policy.enabled or policy.admission == "manual":
         return frozenset()
     if policy.admission == "open":
-        return _OPEN_SCOPES
+        return _OPEN_SCOPES | ({"agent_chat"} if policy.allow_public_agent else set())
     if proof is None or not _current_proof(policy, proof, actor, now):
         return frozenset()
     return frozenset(scope for rule in policy.admission_rules if rule.enabled and proof.matches(rule) for scope in rule.scopes)

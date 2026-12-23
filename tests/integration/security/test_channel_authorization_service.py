@@ -179,7 +179,7 @@ def test_batch_authorization_uses_selected_versions_and_explicit_member_scopes(c
     assert {member.status for member in changed} == {result}
     for member in changed:
         assert member.role == ("admin" if action == "disable" else "member")
-        assert set(member.scopes) == ({"search", "schedule"} if action == "approve" else {"search"} if action == "disable" else {"search", "subscribe", "download"})
+        assert set(member.scopes) == ({"search", "schedule", "agent_chat"} if action == "approve" else {"search"} if action == "disable" else {"search", "subscribe", "download"})
     assert service.find("Telegram", "机器人A", "batch-2").status == status
 
 
@@ -289,7 +289,7 @@ def test_rule_task_grant_and_private_result_stop_after_policy_or_member_revocati
     from app.schemas.message import Message
 
     service, configs, _ = channel_authorization
-    policy = InteractionPolicy(connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=5, admission="rules", admission_rules=(AdmissionRule(kind="group", target="-100", scopes=("search", "schedule")),))
+    policy = InteractionPolicy(connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=5, admission="rules", admission_rules=(AdmissionRule(kind="group", target="-100", scopes=("search", "schedule", "agent_chat")),))
     configs[0].interaction_policy = policy
     assert service.rule_task_principal("Telegram", "机器人A", "42") is None
     with scoped_admission(AdmissionProof("telegram-a", 5, "42", "-200", time.time() + 60)):
@@ -313,6 +313,36 @@ def test_rule_task_grant_and_private_result_stop_after_policy_or_member_revocati
     service.update(member.id, status="disabled", role="member", scopes=(), reviewer_id=1)
     with pytest.raises(PermissionError):
         service.principal(user.authorization_id, capability="schedule")
+
+
+def test_legacy_rule_task_grant_resumes_only_after_migration_adds_agent_chat(channel_authorization):
+    """
+    旧规则任务快照补齐助手能力前被拒绝，迁移补齐后原任务主体继续执行。
+    """
+    from app.schemas.channel import AdmissionRule, InteractionPolicy
+
+    service, configs, _ = channel_authorization
+    policy = InteractionPolicy(
+        connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=5,
+        admission="rules", admission_rules=(
+            AdmissionRule(kind="group", target="-100", scopes=("search", "schedule", "agent_chat")),
+        ),
+    )
+    configs[0].interaction_policy = policy
+    member = service.request("Telegram", "机器人A", "legacy-task", "旧任务成员")
+    with SessionFactory() as session:
+        session.add(ChannelRuleTaskGrant(
+            id="glegacy", member_id=member.id, member_version=member.updated_at,
+            policy_revision=5, scopes=["search", "schedule"],
+        ))
+        session.commit()
+    with pytest.raises(PermissionError, match="渠道规则或成员授权已变更"):
+        service.principal("glegacy", capability="schedule")
+    with SessionFactory() as session:
+        session.get(ChannelRuleTaskGrant, "glegacy").scopes = ["search", "schedule", "agent_chat"]
+        session.commit()
+    user = service.principal("glegacy", capability="schedule")
+    assert user.permissions["schedule"] is True and user.permissions["agent_chat"] is True
 
 
 def test_receipt_resolves_only_current_approval_and_original_connection_namespace(channel_authorization):

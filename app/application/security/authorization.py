@@ -27,6 +27,7 @@ from app.domain.authorization import (
     AUTHORIZATION_SCOPES,
     CHANNEL_OPERATION_SCOPES,
     CHANNEL_PUBLIC_OPERATIONS,
+    normalize_authorization_scopes,
 )
 from app.schemas.channel import InteractionPolicy
 from app.schemas.message import Message
@@ -522,7 +523,7 @@ class ChannelAuthorizationService:
                 unique = transaction.find(current.notification_id, self._member_actor_ids(current, sender_id))
                 if unique is None or unique.id != member_id:
                     raise ValueError("同一发送者存在冲突授权，请联系管理员核对")
-            normalized = tuple(sorted(set(scopes)))
+            normalized = normalize_authorization_scopes(scopes)
             if queue_receipt and (current.status, current.role, current.scopes) == (status, role, normalized):
                 return current
             member = transaction.update(
@@ -555,6 +556,7 @@ class ChannelAuthorizationService:
             raise ValueError("请选择一至一百个不重复成员")
         if not set(scopes).issubset(AUTHORIZATION_SCOPES):
             raise ValueError("包含未知的授权能力")
+        normalized_scopes = normalize_authorization_scopes(scopes) if action == "approve" else ()
         with self._scope() as transaction:
             selected = []
             for member_id, version in sorted(targets):
@@ -581,7 +583,7 @@ class ChannelAuthorizationService:
                 updated = transaction.update(
                     member.id, status={"approve": "approved", "reject": "rejected", "disable": "disabled"}[action],
                     role="member" if action == "approve" else member.role,
-                    scopes=tuple(sorted(set(scopes))) if action == "approve" else member.scopes,
+                    scopes=normalized_scopes if action == "approve" else member.scopes,
                     reviewer_id=reviewer_id, expected_updated_at=member.updated_at,
                 )
                 self._stage_review_receipt(transaction, updated)
@@ -657,7 +659,8 @@ class ChannelAuthorizationService:
         if (
             member.status != "pending" or member.updated_at != grant.member_version
             or policy is None or not policy.enabled or policy.admission not in {"manual_rules", "rules"}
-            or policy.revision != grant.policy_revision or "schedule" not in grant.scopes
+            or policy.revision != grant.policy_revision
+            or not {"schedule", "agent_chat"}.issubset(grant.scopes)
         ):
             raise PermissionError("渠道规则或成员授权已变更，请从符合规则的会话重新创建定时任务")
 
@@ -671,7 +674,7 @@ class ChannelAuthorizationService:
         config = self.notification(channel, source)
         policy = config.interaction_policy
         scopes = self.context_scopes(config, sender_id)
-        if policy is None or "schedule" not in scopes:
+        if policy is None or not {"schedule", "agent_chat"}.issubset(scopes):
             return None
         sender_id = channel_platform.resolve_actor_ids(channel, sender_id, provider=config.type)[0]
         with self._scope() as transaction:
@@ -733,13 +736,15 @@ class ChannelAuthorizationService:
                 scopes = {
                     scope
                     for scope in scopes
-                    if linked.permissions.get(
+                    if scope == "agent_chat" or linked.permissions.get(
                         "subscribe" if scope == "schedule" else "manage" if scope == "download" else scope
                     )
                     is True
                 }
             if grant is not None and "schedule" not in scopes:
                 raise PermissionError("关联账号没有定时任务权限")
+            if capability == "schedule" and not admin and "agent_chat" not in scopes:
+                raise PermissionError("当前渠道成员未获授权使用 AI 助手")
             if capability and not admin and capability not in scopes:
                 raise PermissionError(f"当前渠道成员未获授权使用此能力：{capability}")
             permissions: dict[str, Any] = {scope: scope in scopes for scope in AUTHORIZATION_SCOPES}

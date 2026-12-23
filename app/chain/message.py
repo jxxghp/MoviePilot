@@ -62,6 +62,7 @@ from app.chain.subscribe.facade import SubscribeChain
 from app.chain.system import SystemChain
 from app.chain.transfer.facade import TransferChain
 from app.domain.admission import AdmissionProof
+from app.domain.authorization import has_web_agent_permission
 from app.runtime.log import logger
 from app.runtime.loop import main_loop_registry
 from app.runtime.tasks import get_task_registry
@@ -71,6 +72,7 @@ from app.schemas.types import EventType, MessageType, NotificationChannel
 
 if TYPE_CHECKING:
     from app.application.security.user import UserSnapshot
+    from app.schemas.system import NotificationConf
 
 
 def _agent_interaction_parameters(
@@ -178,6 +180,7 @@ class MessageChain(ChainBase):
 
     _ai_prefix = "/ai"
     _no_ai_prefix = "/noai"
+    _agent_access_denied = "当前账号未授权使用 AI 助手，请联系管理员。"
     # 用户会话信息按渠道、接入源与用户组合键隔离，旧直接调用保留原始键。
     _user_sessions: Dict[Union[str, int], tuple[str, datetime]] = {}
     # 会话超时时间（分钟）
@@ -694,6 +697,86 @@ class MessageChain(ChainBase):
             ))
             return False, None
 
+    def _agent_chat_allowed(
+        self,
+        channel: NotificationChannel,
+        source: Optional[str],
+        userid: Union[str, int],
+        is_channel_admin: Optional[bool] = None,
+        principal: Optional["UserSnapshot"] = None,
+    ) -> bool:
+        """
+        判断当前说话人是否允许使用 AI 助手。
+
+        渠道管理员与具备 agent_chat 的成员可用；普通网页用户需具备独立的智能助手权限。
+        """
+        if is_channel_admin is True:
+            return True
+        if channel in {NotificationChannel.Web, NotificationChannel.WebAgent}:
+            try:
+                user = self.user_repository.get_by_id(int(userid))
+            except (TypeError, ValueError):
+                return False
+            return bool(
+                user and user.is_active
+                and (user.is_superuser or has_web_agent_permission(getattr(user, "permissions", None)))
+            )
+        if principal is not None:
+            return bool(principal.is_superuser or principal.permissions.get("agent_chat") is True)
+        authorization = get_channel_authorization()
+        if authorization is None:
+            return False
+        try:
+            source = source or ""
+            member = authorization.find(channel.value, source, str(userid))
+            if member is not None and member.status != "pending":
+                if member.status != "approved":
+                    return False
+                user = authorization.principal(member.id)
+                return bool(user.is_superuser or user.permissions.get("agent_chat") is True)
+            config = authorization.notification(channel.value, source)
+            return "agent_chat" in authorization.context_scopes(config, str(userid))
+        except (PermissionError, ValueError):
+            return False
+
+    def _ensure_agent_chat_available(
+        self,
+        channel: NotificationChannel,
+        source: str,
+        userid: Union[str, int],
+        username: str,
+        original_chat_id: Optional[str],
+        is_channel_admin: Optional[bool] = None,
+    ) -> bool:
+        """
+        校验助手总开关与当前说话人访问权限，不可用时直接回复原因。
+        """
+        if not self.runtime_config.ai_agent_enable:
+            self.post_message(
+                Message(
+                    channel=channel,
+                    source=source,
+                    userid=userid,
+                    username=username,
+                    title="MoviePilot智能助手未启用，请在系统设置中启用",
+                    save_history=False, original_chat_id=original_chat_id,
+                )
+            )
+            return False
+        if not self._agent_chat_allowed(channel, source, userid, is_channel_admin):
+            self.post_message(
+                Message(
+                    channel=channel,
+                    source=source,
+                    userid=userid,
+                    username=username,
+                    title=self._agent_access_denied,
+                    save_history=False, original_chat_id=original_chat_id,
+                )
+            )
+            return False
+        return True
+
     def _dispatch_member_media_text(
         self, context: InteractionContext, text: str, principal: "UserSnapshot",
     ) -> bool:
@@ -782,6 +865,9 @@ class MessageChain(ChainBase):
         :param has_audio_input: 是否已有语音输入
         :return: 是否延后结束处理中状态
         """
+        agent_chat_allowed = self._agent_chat_allowed(
+            context.channel, context.source, context.user_id, False, principal,
+        )
         no_ai_requested, no_ai_text = self._strip_no_ai_prefix(text)
         if no_ai_requested:
             if not no_ai_text:
@@ -800,6 +886,12 @@ class MessageChain(ChainBase):
                     title="AI Agent 未启用，请联系管理员。", save_history=False,
                 ))
                 return False
+            if not agent_chat_allowed:
+                self.post_message(Message(
+                    channel=context.channel, source=context.source, userid=context.user_id,
+                    title=self._agent_access_denied, save_history=False,
+                ))
+                return False
             return self._handle_ai_message(
                 text=text, channel=context.channel, source=context.source or "", userid=context.user_id,
                 username=context.username or "", is_channel_admin=False,
@@ -816,7 +908,7 @@ class MessageChain(ChainBase):
             if self._dispatch_member_media_text(context, text, principal):
                 return False
 
-        if self.runtime_config.ai_agent_enable and (
+        if self.runtime_config.ai_agent_enable and agent_chat_allowed and (
             self.runtime_config.ai_agent_global or images or files or has_audio_input
         ):
             return self._handle_ai_message(
@@ -827,13 +919,25 @@ class MessageChain(ChainBase):
                 conversation_context=context.conversation_context,
             )
 
+        if (
+            self.runtime_config.ai_agent_enable
+            and not agent_chat_allowed
+            and (images or files or has_audio_input)
+        ):
+            self.post_message(Message(
+                channel=context.channel, source=context.source, userid=context.user_id,
+                title=self._agent_access_denied, save_history=False,
+            ))
+            return False
+
         if text and not media_attempted and self._dispatch_member_media_text(context, text, principal):
             return False
 
         if self.runtime_config.ai_agent_enable:
             self.post_message(Message(
                 channel=context.channel, source=context.source, userid=context.user_id,
-                title="请使用 /ai 加上要执行的操作。", save_history=False,
+                title="请使用 /ai 加上要执行的操作。" if agent_chat_allowed else self._agent_access_denied,
+                save_history=False,
             ))
         elif images or files or has_audio_input:
             self.post_message(Message(
@@ -862,6 +966,14 @@ class MessageChain(ChainBase):
             return None
         if callback_data is not None:
             if parse_agent_choice_callback(callback_data) is not None:
+                if not self._agent_chat_allowed(
+                    context.channel, context.source, context.user_id, context.is_channel_admin,
+                ):
+                    self.post_message(Message(
+                        channel=context.channel, source=context.source, userid=context.user_id,
+                        title=self._agent_access_denied, save_history=False,
+                    ))
+                    return False
                 return None
             if _MediaInteractionChain.parse_callback(callback_data) is None:
                 self.post_message(Message(
@@ -949,22 +1061,18 @@ class MessageChain(ChainBase):
             ) and allow_plugin_input:
                 return False
             if member is None or member.status != "approved":
-                if (member is None or member.status == "pending") and self._handle_contextual_media(
+                pending = member is None or member.status == "pending"
+                can_use_agent = pending and self._rule_agent_allowed(
+                    service, config, str(userid), text, value, callback_data,
+                )
+                if pending and self._handle_contextual_media(
                     service, channel, source, userid, username, text, value, bool(callback_data), original_chat_id,
+                    allow_implicit_search=not can_use_agent,
                 ):
                     return True
-                if member is None or member.status == "pending":
-                    # manual / manual_rules connections must not route unauthorized users into
-                    # public Agent inference unless a rule grants agent_chat or schedule.
-                    if self._can_offer_public_agent_reply(text, callback_data) and (
-                        policy is None
-                        or bool(
-                            service.context_scopes(config, str(userid))
-                            & {"agent_chat", "schedule"}
-                        )
-                    ):
-                        # 公共资料继续允许查询，业务 API 仍在执行边界要求已批准授权。
-                        return False
+                if can_use_agent:
+                    # 公共资料继续允许查询，业务 API 仍在执行边界要求已批准授权。
+                    return False
                 self.post_message(Message(
                     channel=channel, source=source, userid=userid, original_chat_id=original_chat_id, title="此操作需要管理员授权",
                     text="点击申请使用，或发送“申请使用”。批准后重新发送要执行的操作。",
@@ -1025,12 +1133,12 @@ class MessageChain(ChainBase):
         """
         为尚未批准的成员执行规则或开放准入。
 
-        开放准入允许公共 Agent 对话。已具备定时任务权限的规则继续提供 Agent 入口。
+        开放准入默认开放公共搜索、订阅和下载；公共助手对话由连接开关或规则授予。
         """
         config = service.notification(channel.value, source)
         if pending:
-            can_use_agent = self._can_offer_public_agent_reply(text, callback_data) and bool(
-                service.context_scopes(config, str(userid)) & {"agent_chat", "schedule"}
+            can_use_agent = self._rule_agent_allowed(
+                service, config, str(userid), text, value, callback_data,
             )
             if self._handle_contextual_media(
                 service, channel, source, userid, username, text, value, bool(callback_data), original_chat_id,
@@ -1042,10 +1150,27 @@ class MessageChain(ChainBase):
         self.post_message(Message(
             channel=channel, source=source, userid=userid, original_chat_id=original_chat_id,
             title=("此操作需要符合当前连接的审批规则。" if admission == "rules"
-                   else "此连接开放公共 AI 对话、搜索、订阅和下载，其他操作需要相应授权。"),
+                   else "此连接开放公共搜索、订阅和下载，其他操作或 AI 助手需要相应授权。"),
             save_history=False,
         ))
         return True
+
+    def _rule_agent_allowed(
+        self,
+        service: ChannelAuthorizationService,
+        config: "NotificationConf",
+        userid: str,
+        text: str,
+        value: str,
+        callback_data: Optional[str],
+    ) -> bool:
+        """判断规则已授予助手能力时是否将当前文本或回调交给 Agent。"""
+        is_agent_callback = bool(callback_data or text.startswith("CALLBACK:")) and (
+            parse_agent_choice_callback(value) is not None
+        )
+        return "agent_chat" in service.context_scopes(config, userid) and (
+            is_agent_callback or self._can_offer_public_agent_reply(text, callback_data)
+        )
 
     def _can_offer_public_agent_reply(self, text: str, callback_data: str | None) -> bool:
         """
@@ -1641,17 +1766,15 @@ class MessageChain(ChainBase):
         if not callback:
             return False
 
-        authorization = get_channel_authorization()
-        if authorization is not None and context.channel not in {NotificationChannel.Web, NotificationChannel.WebAgent}:
-            try:
-                authorization.resolve(context.channel.value, context.source or "", str(context.user_id))
-            except (PermissionError, ValueError):
-                self.post_message(Message(
-                    channel=context.channel, source=context.source, userid=context.user_id,
-                    original_chat_id=context.original_chat_id, title="当前渠道权限已变化，请重新发起操作",
-                    save_history=False,
-                ))
-                return False
+        if not self._agent_chat_allowed(
+            context.channel, context.source, context.user_id, context.is_channel_admin,
+        ):
+            self.post_message(Message(
+                channel=context.channel, source=context.source, userid=context.user_id,
+                original_chat_id=context.original_chat_id, title=self._agent_access_denied,
+                save_history=False,
+            ))
+            return False
 
         request_id, option_index = callback
         resolved = agent_interaction_manager.resolve(
@@ -2106,17 +2229,9 @@ class MessageChain(ChainBase):
         :param conversation_context: 同一来源和群组的临时参考文本
         """
         try:
-            if not self.runtime_config.ai_agent_enable:
-                self.post_message(
-                    Message(
-                        channel=channel,
-                        source=source,
-                        userid=userid,
-                        username=username,
-                        title="MoviePilot智能助手未启用，请在系统设置中启用",
-                        save_history=False, original_chat_id=original_chat_id,
-                    )
-                )
+            if not self._ensure_agent_chat_available(
+                channel, source, userid, username, original_chat_id, is_channel_admin,
+            ):
                 return False
 
             manager = get_running_agent_manager()

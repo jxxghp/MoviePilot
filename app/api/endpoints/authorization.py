@@ -18,6 +18,7 @@ from app.application.security.authorization import (
     ChannelMember,
     get_channel_authorization,
 )
+from app.domain.authorization import AUTHORIZATION_SCOPES
 from app.schemas.authorization import (
     AuthorizationChannel as _SchemaAuthorizationChannel,
 )
@@ -123,7 +124,9 @@ def list_authorizations(_: Any = Depends(_administrator)) -> _SchemaResponse[_Sc
     return _SchemaResponse(
         success=True,
         data=_SchemaAuthorizationData(
-            members=[_project(member) for member in _service().list_members()], channels=channels
+            members=[_project(member) for member in _service().list_members()],
+            channels=channels,
+            scopes=list(AUTHORIZATION_SCOPES),
         ),
     )
 
