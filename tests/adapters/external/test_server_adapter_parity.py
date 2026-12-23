@@ -156,6 +156,26 @@ async def test_user_permissions_sync_async_map_transport_failure_identically(
     assert await MoviePilotServerHelper.async_get_user_permissions() == {}
 
 
+@pytest.mark.parametrize(
+    ("frontend", "reported"),
+    [("v3.3.9-1", "lite-v3.3.9-1"), ("lite-v3.3.9", "lite-v3.3.9"), (None, None)],
+)
+def test_usage_versions_distinguish_lite_installations(monkeypatch, frontend, reported) -> None:
+    """
+    同版本的 Lite 与完整版独立统计，前端独立升级或缺失时不套用后端版本。
+    """
+    _settings(monkeypatch, VERSION_FLAG="dev")
+    monkeypatch.setattr(MoviePilotServerHelper, "get_user_uid", lambda: "test-install")
+    monkeypatch.setattr(server_module, "get_app_version", lambda: "v3.3.9")
+    monkeypatch.setattr(server_module, "get_frontend_version", lambda: frontend)
+
+    payload = MoviePilotServerHelper.build_usage_payload()
+
+    assert payload["backend_version"] == "lite-v3.3.9"
+    assert payload["frontend_version"] == reported
+    assert payload["version_flag"] == "dev"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("enabled", "user_uid", "status_code", "expected"),

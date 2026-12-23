@@ -42,7 +42,7 @@ from app.runtime.loop import main_loop_registry
 from app.runtime.observability import observe_compat_facade
 from app.runtime.settings import get_runtime_setting
 from app.runtime.tasks import get_task_registry
-from app.runtime.version import get_app_version, get_frontend_version
+from app.runtime.version import APP_EDITION, get_app_version, get_frontend_version
 from app.schemas.media import resolve_media_identity
 from app.schemas.types import (
     MUSIC_ENTITY_RECORDING,
@@ -560,12 +560,14 @@ class MoviePilotServerHelper:
     @classmethod
     def build_usage_payload(cls) -> Dict[str, Any]:
         """
-        构建安装版本统计上报载荷。
+        仅为安装统计添加发行版前缀，保留更新和插件兼容性检查使用的原始版本号。
         """
+        prefix = f"{APP_EDITION}-"
+        frontend = get_frontend_version()
         return {
             "user_uid": cls.get_user_uid(),
-            "backend_version": get_app_version(),
-            "frontend_version": get_frontend_version(),
+            "backend_version": prefix + get_app_version().removeprefix(prefix),
+            "frontend_version": prefix + frontend.removeprefix(prefix) if frontend else frontend,
             "version_flag": get_runtime_setting('VERSION_FLAG'),
             "platform": f"{platform.system()} {platform.release()}".strip(),
             "arch": SystemUtils.cpu_arch(),
