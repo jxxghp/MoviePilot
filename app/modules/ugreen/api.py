@@ -205,13 +205,13 @@ class Api:
         """
         按响应头、顶层负载和 data 的顺序提取登录公钥令牌。
 
-        :param resp_json: 登录预检接口解析后的响应字典
+        :param resp_json: 登录预检响应字典，仅通过响应头下发公钥时传入空字典
         :param headers: HTTP 响应头
         :return: 首个可用的 RSA 令牌文本；不存在时返回 None
         """
-        token = headers.get("x-rsa-token") or headers.get("X-Rsa-Token")
-        if isinstance(token, str) and token:
-            return token
+        for name, value in headers.items():
+            if name.lower() == "x-rsa-token" and value.strip():
+                return value.strip()
         token = resp_json.get("xRsaToken") or resp_json.get("x-rsa-token")
         if isinstance(token, str) and token:
             return token
@@ -300,22 +300,14 @@ class Api:
             raw=dict(payload),
         )
 
-    def login(self, username: str, password: str, keepalive: bool = True) -> Optional[str]:
+    def _request_login_public_key(self, username: str, headers: dict[str, str]) -> Optional[str]:
         """
-        执行公钥预检和账号登录，成功后更新实例的加密会话。
-
-        保存访问令牌、静态资源令牌、公钥和客户端标识；公钥损坏或加密库错误会向上传播。
+        请求登录公钥。预检允许仅通过响应头下发公钥，有正文时仍需通过业务状态校验。
 
         :param username: 绿联登录账号
-        :param password: 密码明文，发送前使用预检公钥进行 RSA 分块加密
-        :param keepalive: 是否请求服务端保持登录，默认启用
-        :return: 成功时返回会话令牌；凭据为空、预检或业务登录失败时返回 None
+        :param headers: 与后续登录请求共用的客户端标识和通用请求头
+        :return: 解码后的公钥文本，预检失败或公钥不可用时返回 None
         """
-        if not username or not password:
-            return None
-
-        headers = self._common_headers()
-
         try:
             check_resp = self._request_utils.post_res(
                 url=f"{self._host}/ugreen/v1/verify/check",
@@ -328,25 +320,52 @@ class Api:
             if check_resp is None:
                 logger.error("绿联获取登录公钥失败：未收到 HTTP 响应")
                 return None
-            check_json = check_resp.json()
+            if not 200 <= check_resp.status_code < 300:
+                logger.error(f"绿联获取登录公钥失败：HTTP {check_resp.status_code}")
+                return None
+
+            check_json: dict[str, Any] = {}
+            if check_resp.content.strip():
+                check_json = check_resp.json()
+                check_result = self._build_result(check_json)
+                if not check_result.success:
+                    logger.error(f"绿联获取登录公钥失败：{check_result.msg}")
+                    return None
         except Exception as err:
             logger.error(
                 f"绿联获取登录公钥失败：{_format_request_error(err, self._verify_ssl)}"
             )
             return None
 
-        check_result = self._build_result(check_json)
-        if not check_result.success:
-            logger.error(f"绿联获取登录公钥失败：{check_result.msg}")
-            return None
-
         rsa_token = self._extract_rsa_token(check_json, check_resp.headers)
         login_public_key = self._decode_public_key(rsa_token)
         if not login_public_key:
-            logger.error("绿联获取登录公钥失败：公钥为空")
+            logger.error("绿联获取登录公钥失败：公钥为空或无法解码")
+        return login_public_key
+
+    def login(self, username: str, password: str, keepalive: bool = True) -> Optional[str]:
+        """
+        执行公钥预检和账号登录，成功后更新实例的加密会话。
+
+        :param username: 绿联登录账号
+        :param password: 密码明文，发送前使用预检公钥进行 RSA 分块加密
+        :param keepalive: 是否请求服务端保持登录，默认启用
+        :return: 成功时返回会话令牌，凭据为空、预检、加密或业务登录失败时返回 None
+        """
+        if not username or not password:
             return None
 
-        encrypted_password = UgreenCrypto(public_key=login_public_key).rsa_encrypt_long(password)
+        headers = self._common_headers()
+        login_public_key = self._request_login_public_key(username, headers)
+        if not login_public_key:
+            return None
+
+        try:
+            encrypted_password = UgreenCrypto(public_key=login_public_key).rsa_encrypt_long(password)
+        except ValueError:
+            logger.error("绿联登录失败：无法使用预检公钥加密密码")
+            return None
+
         login_json = self._request_json(
             url=f"{self._host}/ugreen/v1/verify/login",
             method="POST",

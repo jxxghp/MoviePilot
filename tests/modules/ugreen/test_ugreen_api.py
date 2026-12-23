@@ -2,35 +2,49 @@
 验证绿联服务接口的认证、请求与响应处理。
 """
 
+import base64
+import json
 from types import SimpleNamespace
-from typing import Optional
+from typing import Optional, Union
 from unittest.mock import patch
+
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from app.modules.ugreen.api import Api, UgreenMediaApi
 
 
 class _FakeResponse:
+    """
+    回放绿联 HTTP 响应，保留空正文触发的 JSON 解析错误。
+    """
+
     def __init__(
         self,
-        payload: dict,
+        payload: Union[dict, bytes],
         headers: Optional[dict] = None,
         status_code: int = 200,
     ) -> None:
         """
-        初始化伪造 HTTP 响应
+        将字典编码为 JSON，原始字节按服务端返回内容保留。
         """
-        self._payload = payload
+        self.content = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
         self.headers = headers or {}
         self.status_code = status_code
 
     def json(self) -> dict:
         """
-        返回伪造 JSON 响应体
+        按真实客户端的行为解析响应正文。
         """
-        return self._payload
+        return json.loads(self.content)
 
 
 class _FakeSession:
+    """
+    按请求顺序回放预置响应并记录实际发送的参数。
+    """
+
     def __init__(
         self,
         get_responses: Optional[list[_FakeResponse]] = None,
@@ -98,6 +112,10 @@ class _FakeSession:
 
 
 class _FakeCrypto:
+    """
+    用可断言的固定结果隔离会话协议和加密算法。
+    """
+
     def __init__(self, *args: object, **kwargs: object) -> None:
         """
         初始化伪造加密工具
@@ -205,6 +223,101 @@ def test_login_logout_requests_follow_client_configuration() -> None:
     assert login_headers["UG-Client-Id"] == check_headers["UG-Client-Id"]
 
 
+@pytest.mark.parametrize("login_code", [200, 1003])
+def test_login_encrypts_password_with_header_only_public_key(login_code: int) -> None:
+    """
+    预检正文为空时用响应头公钥加密密码，登录被拒绝时不重试或写入会话。
+    """
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_key = private_key.public_key().public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.PKCS1)
+    session = _FakeSession(
+        post_responses=[
+            _FakeResponse(b"", headers={"x-rsa-token": base64.b64encode(public_key).decode()}),
+            _FakeResponse({"code": login_code, "data": {"token_id": "session-id"}}),
+        ]
+    )
+    api = Api(host="https://nas.example:9443")
+    api._request_utils = session
+
+    expected_token = "session-id" if login_code == 200 else None
+    assert api.login("tester", "测试密码") == expected_token
+    assert api.token == expected_token
+    assert api.public_key == (public_key.decode() if login_code == 200 else None)
+    check, login = session.calls
+    assert check[1]["json"] == {"username": "tester"}
+    assert login[1]["url"].endswith("/ugreen/v1/verify/login")
+    ciphertext = base64.b64decode(login[1]["json"]["password"], validate=True)
+    assert private_key.decrypt(ciphertext, padding.PKCS1v15()).decode() == "测试密码"
+
+
+@pytest.mark.parametrize(
+    "payload,headers,expected_key",
+    [
+        (b" \r\n", {"X-RSA-Token": "BEGIN HEADER"}, "BEGIN HEADER"),
+        ({"code": 200, "xRsaToken": "BEGIN BODY"}, {"x-rsa-token": "BEGIN HEADER"}, "BEGIN HEADER"),
+        ({"code": 200, "xRsaToken": "BEGIN BODY"}, {}, "BEGIN BODY"),
+        ({"code": "200", "data": {"x-rsa-token": "BEGIN DATA"}}, {}, "BEGIN DATA"),
+    ],
+)
+def test_login_prefers_header_and_supports_json_keys(
+    payload: Union[dict, bytes], headers: dict[str, str], expected_key: str,
+) -> None:
+    """
+    预检公钥优先取响应头，并兼容旧版顶层和 data 中的令牌。
+    """
+    api = Api(host="https://nas.example")
+    api._request_utils = _FakeSession(
+        post_responses=[
+            _FakeResponse(payload, headers=headers),
+            _FakeResponse({"code": 200, "data": {"token": "session-id"}}),
+        ]
+    )
+    with patch("app.modules.ugreen.api.UgreenCrypto", _FakeCrypto):
+        assert api.login("tester", "pwd") == "session-id"
+    assert api.public_key == expected_key
+
+
+@pytest.mark.parametrize(
+    "status,payload,token",
+    [
+        (403, {"code": 200}, "BEGIN HEADER"),
+        (200, {"code": 1003, "msg": "预检被拒绝"}, "BEGIN HEADER"),
+        (200, b"", ""),
+        (200, b"", "invalid-key"),
+        (200, b"<html>NAS</html>", "BEGIN HEADER"),
+    ],
+)
+def test_login_stops_on_failed_check(status: int, payload: Union[dict, bytes], token: str) -> None:
+    """
+    HTTP 或业务预检失败、未取得可用公钥时不得发送登录请求。
+    """
+    api = Api(host="https://nas.example")
+    session = _FakeSession(
+        post_responses=[_FakeResponse(payload, headers={"x-rsa-token": token}, status_code=status)]
+    )
+    api._request_utils = session
+    with patch("app.modules.ugreen.api.UgreenCrypto", _FakeCrypto):
+        assert api.login("tester", "pwd") is None
+    assert len(session.calls) == 1
+    assert api.token is None
+
+
+def test_login_rejects_malformed_header_key() -> None:
+    """
+    响应头可解码但内容不是合法公钥时，终止登录且不记录密钥内容。
+    """
+    token = base64.b64encode(b"malformed-public-key").decode()
+    api = Api(host="https://nas.example")
+    session = _FakeSession(post_responses=[_FakeResponse(b"", headers={"x-rsa-token": token})])
+    api._request_utils = session
+    with patch("app.modules.ugreen.api.logger.error") as error:
+        assert api.login("tester", "pwd") is None
+    assert len(session.calls) == 1
+    error.assert_called_once()
+    assert token not in error.call_args.args[0]
+    assert "malformed-public-key" not in error.call_args.args[0]
+
+
 def test_login_accepts_token_id_and_reuses_check_public_key() -> None:
     """
     登录响应只有 token_id 时应复用检查接口公钥完成会话初始化
@@ -309,6 +422,9 @@ def test_media_api_tracks_status_code_and_formats_ssl_hint() -> None:
     mocked_error.assert_not_called()
 
     def _raise_ssl(*_args: object, **_kwargs: object) -> None:
+        """
+        模拟自签证书校验失败。
+        """
         raise OSError("SSL: CERTIFICATE_VERIFY_FAILED self-signed certificate")
 
     api._request_utils = SimpleNamespace(post_res=_raise_ssl, close=lambda: None)
