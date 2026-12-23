@@ -144,6 +144,7 @@ def test_frontend_dependency_failure_preserves_existing_installation(tmp_path, m
     (public / "node_modules/old").write_text("old dependency")
     archive = tmp_path / "dist.zip"
     with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("dist/edition.txt", "lite")
         bundle.writestr("dist/version.txt", "v9.9.9")
         bundle.writestr("dist/index.html", "new page")
     npm = tmp_path / "npm"
@@ -294,7 +295,7 @@ def test_pending_release_install_is_reachable_before_workers(tmp_path, initial):
     不论自动更新是否已经完成，持久化 Release 安装清单都进入启动前恢复。
     """
     config = tmp_path / "config"
-    manifest = config / "temp/moviepilot-update/install.json"
+    manifest = config / "temp/moviepilot-lite-update/install.json"
     manifest.parent.mkdir(parents=True)
     manifest.write_text("{}")
     control = tmp_path / "control"

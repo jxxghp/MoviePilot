@@ -122,18 +122,18 @@ def moved_tag_repository(tmp_path):
             text=True,
         ).strip()
 
-    git(remote, "init", "-b", "v3")
+    git(remote, "init", "-b", "lite")
     git(remote, "commit", "--allow-empty", "-m", "initial")
-    git(remote, "tag", "v3.1.0")
+    git(remote, "tag", "lite-v3.1.0")
     old_sha = git(remote, "rev-parse", "HEAD")
     git(tmp_path, "clone", str(remote), str(checkout))
     git(checkout, "tag", "local-only")
     git(remote, "commit", "--allow-empty", "-m", "rebuild")
-    git(remote, "tag", "--force", "v3.1.0")
+    git(remote, "tag", "--force", "lite-v3.1.0")
     return checkout, git, old_sha, git(remote, "rev-parse", "HEAD")
 
 
-@pytest.mark.parametrize("ref", ["latest", "v3", "v3.1.0"])
+@pytest.mark.parametrize("ref", ["latest", "lite", "lite-v3.1.0"])
 def test_update_overwrites_moved_remote_tag(monkeypatch, moved_tag_repository, ref):
     """
     同名标签随远端更新，同时保留远端没有的本地标签。
@@ -142,9 +142,9 @@ def test_update_overwrites_moved_remote_tag(monkeypatch, moved_tag_repository, r
     module = load_local_setup_module()
     monkeypatch.setattr(module, "ROOT", checkout)
 
-    assert module._update_backend_ref(ref) == ("v3" if ref == "latest" else ref)
+    assert module._update_backend_ref(ref) == ("lite" if ref == "latest" else ref)
 
-    assert git(checkout, "rev-parse", "v3.1.0") == new_sha
+    assert git(checkout, "rev-parse", "lite-v3.1.0") == new_sha
     assert git(checkout, "rev-parse", "HEAD") == new_sha
     assert git(checkout, "rev-parse", "local-only") == old_sha
 
@@ -163,7 +163,7 @@ def test_update_moved_tag_does_not_reset_diverged_branch(monkeypatch, moved_tag_
         module._update_backend_ref("latest")
 
     assert git(checkout, "rev-parse", "HEAD") == local_sha
-    assert git(checkout, "rev-parse", "v3.1.0") == new_sha
+    assert git(checkout, "rev-parse", "lite-v3.1.0") == new_sha
 
 
 def test_offline_update_preserves_local_tag(monkeypatch, moved_tag_repository):
@@ -175,6 +175,6 @@ def test_offline_update_preserves_local_tag(monkeypatch, moved_tag_repository):
     module = load_local_setup_module()
     monkeypatch.setattr(module, "ROOT", checkout)
 
-    assert module._update_backend_ref("v3.1.0", fetch=False) == "v3.1.0"
+    assert module._update_backend_ref("lite-v3.1.0", fetch=False) == "lite-v3.1.0"
 
     assert git(checkout, "rev-parse", "HEAD") == old_sha

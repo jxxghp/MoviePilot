@@ -39,7 +39,7 @@ def _release(version, *, next_page=False):
     构造带分页信息的 GitHub 正式版本响应。
     """
     return SimpleNamespace(
-        status_code=200, json=lambda: [{"tag_name": version}],
+        status_code=200, json=lambda: [{"tag_name": f"lite-{version}"}],
         links={"next": {"url": "ignored"}} if next_page else {},
     )
 
@@ -98,9 +98,9 @@ def test_check_selects_highest_stable_version_across_pages(monkeypatch, manager)
     """
     responses = [
         SimpleNamespace(status_code=200, links={"next": {}}, json=lambda: [
-            {"tag_name": "v3.0.10-1"}, {"tag_name": "v3.1.5"},
-            {"tag_name": "v3.9.0", "draft": True}, {"tag_name": "site-adapter-collector-v1.9.0"},
-            {"tag_name": "v3.2.0-beta", "prerelease": True},
+            {"tag_name": "v3.99.99"}, {"tag_name": "lite-v3.0.10-1"}, {"tag_name": "lite-v3.1.5"},
+            {"tag_name": "lite-v3.9.0", "draft": True}, {"tag_name": "site-adapter-collector-v1.9.0"},
+            {"tag_name": "lite-v3.2.0-beta", "prerelease": True},
         ]),
         _release("v3.1.7"),
     ]
@@ -370,13 +370,14 @@ def test_combined_docker_install_applies_all_payloads_in_one_transaction(monkeyp
     for name in ("pyproject.toml", "uv.lock"):
         (app / name).write_text("same")
     with zipfile.ZipFile(manager._backend_archive, "w") as archive:
-        archive.writestr("repo/version.py", "APP_VERSION = 'v3.1.7'\nFRONTEND_VERSION = 'v3.1.6'\n")
+        archive.writestr("repo/version.py", "APP_VERSION = 'v3.1.7'\nFRONTEND_VERSION = 'v3.1.6'\nEDITION = 'lite'\n")
         archive.writestr("repo/app/plugins/__init__.py", "new package")
         archive.writestr("repo/app/application/site/auth.py", "new source")
         for name in ("pyproject.toml", "uv.lock"):
             archive.writestr(f"repo/{name}", "same")
     with zipfile.ZipFile(manager._frontend_archive, "w") as archive:
         archive.writestr("dist/index.html", "new frontend")
+        archive.writestr("dist/edition.txt", "lite\n")
         archive.writestr("dist/version.txt", "v3.1.6")
     manager._merge_prepared_manifest({
         "backend_sha256": manager._sha256(manager._backend_archive),

@@ -11,7 +11,7 @@ export VENV_PATH CONFIG_DIR
 umask 022
 SUPERVISOR_CONFIG="/etc/supervisor/supervisord.conf"
 RESTART_REQUEST_FILE="${CONFIG_DIR}/temp/moviepilot.pending_supervisor_restart"
-INSTALL_MANIFEST="${CONFIG_DIR}/temp/moviepilot-update/install.json"
+INSTALL_MANIFEST="${CONFIG_DIR}/temp/moviepilot-lite-update/install.json"
 
 function INFO() {
     echo "[INFO] ${1}"

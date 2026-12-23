@@ -341,7 +341,7 @@ function run_pending_dev_update_after_supervisor_shutdown() {
 
 function apply_pending_release_update_at_startup() {
     # worker 尚未启动就发生容器重启时，由 root 入口兜底消费安装清单。
-    local install_manifest="${CONFIG_DIR}/temp/moviepilot-update/install.json"
+    local install_manifest="${CONFIG_DIR}/temp/moviepilot-lite-update/install.json"
     [ -f "${install_manifest}" ] || return 1
     INFO "检测到未完成的 Release 安装请求，启动前由 root 安装器恢复"
     if ! "${VENV_PATH}/bin/python3" -m app.cli apply-prepared-update; then
@@ -499,7 +499,7 @@ fi
 maybe_reexec_control_bundle
 cd /app || exit
 
-if [ -f "${CONFIG_DIR}/temp/moviepilot-update/install.json" ]; then
+if [ -f "${CONFIG_DIR}/temp/moviepilot-lite-update/install.json" ]; then
     if apply_pending_release_update_at_startup; then
         INFO "→ 未完成的 Release 更新已安装，重新执行入口加载新代码。"
         reexec_entrypoint

@@ -501,30 +501,24 @@ function install_backend_and_download_resources() {
         ERROR "更新包缺少 pyproject.toml 或 uv.lock，拒绝替换当前程序"
         return 1
     fi
-    
-    # 如果是"heads/v3.zip"，则查找v3开头的最新版本号
-    if [[ "${1}" == "heads/v3.zip" ]]; then
-        INFO "→ 正在获取前端最新版本号..."
-        releases=$(curl ${CURL_OPTIONS} "https://api.github.com/repos/jxxghp/MoviePilot-Frontend/releases" ${CURL_HEADERS} | jq -r '.[].tag_name' | grep "^v3\.")
-        if [ -z "$releases" ]; then
-            WARN "未找到任何v3前端版本，继续启动..."
-            return 1
-        else
-            frontend_version=$(echo "$releases" | sort -V | tail -n 1)
-        fi
-        INFO "前端最新版本号：${frontend_version}"
-    else
-        INFO "→ 正在获取前端版本号..."
-        # 从后端文件中读取前端版本号
-        frontend_version=$(sed -n "s/^FRONTEND_VERSION\s*=\s*'\([^']*\)'/\1/p" ${TMP_PATH}/App/version.py)
-        if [[ "${frontend_version}" != *v* ]]; then
-            WARN "前端版本号获取失败，继续启动..."
-            return 1
-        fi
-        INFO "前端版本号：${frontend_version}"
+
+    # Dev 和正式版都由目标 Lite 后端指定前端，不从共享仓库的 Latest 猜版本。
+    local frontend_version
+    if ! grep -Eq "^EDITION[[:space:]]*=[[:space:]]*'lite'[[:space:]]*$" "${TMP_PATH}/App/version.py"; then
+        WARN "后端更新包不是 Lite 版，保留当前程序"
+        return 1
     fi
-    if ! download_and_unzip "$(github_download_url "https://github.com/jxxghp/MoviePilot-Frontend/releases/download/${frontend_version}/dist.zip")" "dist"; then
-        WARN "前端程序下载失败，继续使用旧的程序来启动..."
+    frontend_version=$(sed -n "s/^FRONTEND_VERSION[[:space:]]*=[[:space:]]*'\([^']*\)'[[:space:]]*$/\1/p" "${TMP_PATH}/App/version.py")
+    if [[ ! "$frontend_version" =~ ^v3\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]; then
+        WARN "Lite 后端未声明有效的前端版本，保留当前程序"
+        return 1
+    fi
+    if ! download_and_unzip "$(github_download_url "https://github.com/jxxghp/MoviePilot-Frontend/releases/download/lite-${frontend_version}/dist-lite.zip")" "dist"; then
+        WARN "Lite 前端程序下载失败，保留当前程序"
+        return 1
+    fi
+    if [[ ! -s "${TMP_PATH}/dist/index.html" || "$(<"${TMP_PATH}/dist/edition.txt")" != lite || "$(<"${TMP_PATH}/dist/version.txt")" != "$frontend_version" ]]; then
+        WARN "前端更新包与 Lite 后端不匹配，保留当前程序"
         return 1
     fi
     INFO "前端程序包准备成功"
@@ -716,7 +710,7 @@ function run_moviepilot_update() {
             CURL_HEADERS=""
         fi
         INFO "Dev 更新模式"
-        if ! install_backend_and_download_resources "heads/v3.zip"; then
+        if ! install_backend_and_download_resources "heads/lite.zip"; then
             MOVIEPILOT_UPDATE_RESULT="failed"
         fi
         rm -rf "${TMP_PATH}"

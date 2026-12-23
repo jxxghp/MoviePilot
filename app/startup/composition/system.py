@@ -45,6 +45,7 @@ from app.domain.metainfo import clear_rust_parse_options_cache
 from app.runtime.events import eventmanager
 from app.runtime.state import SystemHelper
 from app.runtime.stop import runtime_stop_state
+from app.runtime.version import lite_releases
 from app.schemas.event import ConfigChangeEventData
 from app.schemas.system import SystemUpdateStatus, SystemUpdateTarget
 from app.schemas.types import EventType, SystemConfigKey
@@ -486,7 +487,7 @@ class _ReleaseCatalogAdapter(ReleaseCatalogPort):
                         payload = response.json()
                     except Exception:
                         return None
-                    return payload if isinstance(payload, list) else None
+                    return lite_releases(payload) if isinstance(payload, list) else None
                 if status_code != 429 and not (isinstance(status_code, int) and status_code >= 500):
                     return None
                 delay = max(delay, self._retry_after(response))

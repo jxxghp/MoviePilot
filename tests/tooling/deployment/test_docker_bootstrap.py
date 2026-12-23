@@ -92,6 +92,44 @@ def test_docker_healthcheck_bounds_curl_before_docker_timeout() -> None:
     assert "system/global?token=moviepilot" not in dockerfile
 
 
+def test_lite_startup_and_upgrade_only_self_repair_python_dependencies() -> None:
+    """
+    Lite 启动可修复锁定的 Python 环境，但运行时脚本不得安装浏览器内核或系统包。
+    """
+    entrypoint = (ROOT / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+    backend = (ROOT / "docker" / "backend.sh").read_text(encoding="utf-8")
+    launcher = LAUNCHER.read_text(encoding="utf-8")
+    updater = UPDATER.read_text(encoding="utf-8")
+    update_worker = UPDATE_WORKER.read_text(encoding="utf-8")
+    runtime_scripts = "\n".join((entrypoint, backend, launcher, updater, update_worker))
+
+    repair = entrypoint.split("function ensure_backend_runtime_dependencies() {", 1)[1].split(
+        "\n}", 1
+    )[0]
+    dependency_sync = updater.split("function sync_project_dependencies_for() {", 1)[1].split(
+        "\n}", 1
+    )[0]
+
+    assert '"app.doctor.dependencies"' in repair
+    assert 'sync_project_dependencies_for "/app"' in repair
+    assert '"${UV_BIN}" sync' in dependency_sync
+    assert "--locked" in dependency_sync
+    assert "sync_project_dependencies_for" in runtime_scripts
+
+    forbidden_runtime_installs = (
+        "playwright install",
+        "apt-get install",
+        "apt install",
+        "apk add",
+        "dnf install",
+        "yum install",
+        "pip install cloakbrowser",
+        "uv pip install cloakbrowser",
+    )
+    lowered_scripts = runtime_scripts.lower()
+    assert not [command for command in forbidden_runtime_installs if command in lowered_scripts]
+
+
 def test_update_sync_selects_target_interpreter_runtime_group(tmp_path: Path) -> None:
     """
     依赖同步根据目标解释器选择自由线程运行依赖组。
@@ -456,7 +494,7 @@ def test_update_worker_preserves_trusted_payload_permissions(
             archive.write(path, f"MoviePilot-probe/docker/{path.name}")
 
     config = tmp_path / "config"
-    install_manifest = config / "temp" / "moviepilot-update" / "install.json"
+    install_manifest = config / "temp" / "moviepilot-lite-update" / "install.json"
     install_manifest.parent.mkdir(parents=True)
     install_manifest.write_text("{}\n", encoding="utf-8")
     destination = tmp_path / "unpacked"
@@ -1249,6 +1287,7 @@ def test_updater_exposes_explicit_result(
         test_connectivity_package() {{ PACKAGE_LOG=test; return 0; }}
         test_connectivity_github() {{ GITHUB_LOG=test; return 0; }}
         install_backend_and_download_resources() {{
+            [ "$1" = heads/lite.zip ] || return 1
             if [ "${{INSTALL_RESULT}}" = success ]; then
                 MOVIEPILOT_UPDATE_RESULT=updated
                 return 0
@@ -1730,7 +1769,7 @@ def test_dependency_update_requires_complete_uv_manifests(
         download_and_unzip() {{ return 0; }}
         configure_package_route() {{ touch "${{ROUTE_MARKER}}"; }}
         cp() {{ touch "${{COPY_MARKER}}"; }}
-        ! install_backend_and_download_resources tags/v3.0.1.zip
+        ! install_backend_and_download_resources heads/lite.zip
         """
     )
 
@@ -1798,8 +1837,10 @@ def test_failed_dependency_sync_does_not_replace_program_files(tmp_path: Path) -
     )
     (update_tree / "pyproject.toml").write_text("[project]\n", encoding="utf-8")
     (update_tree / "uv.lock").write_text("version = 1\n", encoding="utf-8")
-    (update_tree / "version.py").write_text("FRONTEND_VERSION = 'v3.0.1'\n", encoding="utf-8")
+    (update_tree / "version.py").write_text("EDITION = 'lite'\nFRONTEND_VERSION = 'v3.0.1'\n", encoding="utf-8")
     (tmp_path / "update" / "dist").mkdir()
+    (tmp_path / "update" / "dist" / "version.txt").write_text("v3.0.1", encoding="utf-8")
+    (tmp_path / "update" / "dist" / "edition.txt").write_text("lite", encoding="utf-8")
     (tmp_path / "update" / "dist" / "index.html").write_text("new-front", encoding="utf-8")
     uv_log = tmp_path / "uv.log"
     script = textwrap.dedent(
@@ -1833,11 +1874,8 @@ def test_failed_dependency_sync_does_not_replace_program_files(tmp_path: Path) -
             printf 'resource\n' > "${{output}}"
         }}
         cmp() {{ return 1; }}
-        sed() {{
-            if [[ "$*" == *version.py* ]]; then printf 'v3.0.1\\n'; else command sed "$@"; fi
-        }}
         configure_package_route() {{ PACKAGE_LOG=test; PACKAGE_ENV=(); UV_OPTIONS=(); }}
-        install_backend_and_download_resources tags/v3.0.1.zip
+        install_backend_and_download_resources heads/lite.zip
         """
     )
 

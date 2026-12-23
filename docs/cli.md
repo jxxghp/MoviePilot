@@ -14,7 +14,7 @@ curl -fsSL https://raw.githubusercontent.com/jxxghp/MoviePilot/v3/scripts/bootst
 - 自动检查并尽量安装 `git`、`curl`、`uv 0.12.5+` 和 `Python 3.14+`
 - 克隆 `MoviePilot`
 - 安装后端依赖
-- 按当前仓库 `version.py` 中的 `FRONTEND_VERSION` 下载对应前端 release 的 `dist.zip`
+- 按当前仓库 `version.py` 中的 `FRONTEND_VERSION` 下载对应 Lite 前端 Release 的 `dist-lite.zip`
 - 下载 `MoviePilot-Resources` 主分支资源
 - 将 `resources.v3/*` 同步到后端 `app/application/site/`
 - 下载本地 Node 运行时并安装前端运行依赖
@@ -170,8 +170,8 @@ moviepilot install frontend --config-dir /path/to/moviepilot-config
 
 说明：
 
-- 默认按当前仓库 `version.py` 中的 `FRONTEND_VERSION` 下载对应前端 release 的 `dist.zip`
-- 如需覆盖默认行为，仍可显式传入 `--version latest` 或指定具体 tag
+- 默认按当前仓库 `version.py` 中的 `FRONTEND_VERSION` 下载对应 Lite 前端 Release 的 `dist-lite.zip`
+- `--version latest` 使用当前 Lite 后端声明的配套版本，也可显式指定 Lite 前端版本
 - 会自动安装本地 Node 运行时
 - 会自动安装 `service.js` 所需的运行依赖
 - 新版前端及其依赖全部准备成功后才替换当前版本；依赖安装失败时保留已有页面和依赖
@@ -308,8 +308,8 @@ moviepilot uninstall --config-dir /path/to/moviepilot-config
 ```shell
 moviepilot update backend
 moviepilot update backend --ref latest
-moviepilot update backend --ref v3
-moviepilot update backend --ref v3.0.0
+moviepilot update backend --ref lite
+moviepilot update backend --ref lite-v3.3.8
 ```
 
 更新前端：
@@ -333,10 +333,10 @@ moviepilot update all --skip-resources
 说明：
 
 - `update backend` 会更新 Git 仓库并重新安装后端依赖，包括 `moviepilot-rust` 加速扩展
-- 在线更新后端时会强制同步 `origin` 的全部标签，覆盖同名本地标签，以支持 Release 重建；仅存在于本地的标签会保留。分支仍仅允许快进更新，离线更新不同步标签
+- 在线更新后端时会强制同步 `origin` 的 `lite-v3.*` 标签，覆盖同名本地标签，以支持 Release 重建；仅存在于本地的标签会保留。分支仍仅允许快进更新，离线更新不同步标签
 - 后端更新前如果检测到已跟踪源码改动，CLI 会列出部分文件并询问是否清空；确认后执行清理并继续更新，拒绝或非交互模式会取消更新
 - `MOVIEPILOT_UPDATE_DEV=true` 时，`moviepilot update` 默认使用 DEV 模式；`--dev` / `--no-dev` 可临时覆盖，省略目标时更新全部组件。进程环境变量优先于配置目录中的 `app.env`
-- DEV 模式后端跟踪当前开发分支，处于 Release 的 detached HEAD 时回到 `v3`；前端下载最新 Release 的 `dist.zip`。显式 `--ref` / `--frontend-version` 优先于默认选择
+- DEV 模式后端跟踪 `lite` 分支；前端按更新后的 `FRONTEND_VERSION` 选择 `lite-v3.x.y` 标签的 `dist-lite.zip`。显式 `--ref` 仅接受 `lite`、`latest` 或 Lite 正式标签，`--frontend-version latest` 仍按后端指定版本安装。
 - DEV 模式每次更新前端都会重新下载并替换发布包，即使版本号相同或显式指定了 `--frontend-version`，以获取同版本重新打包的内容
 - 非 DEV 模式下，`update frontend` 会按当前仓库 `version.py` 中的 `FRONTEND_VERSION` 下载并替换前端 release
 - `update all` 会先更新后端，再按所选模式更新前端，默认也会同步资源文件

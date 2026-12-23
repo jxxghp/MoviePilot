@@ -314,9 +314,9 @@ def test_check_exposes_new_stable_release(monkeypatch, tmp_path):
     logs = []
     releases = [
         {"tag_name": "site-adapter-collector-v1.0.1", "prerelease": False, "draft": False},
-        {"tag_name": "v3.2.0-beta", "prerelease": True, "draft": False},
+        {"tag_name": "lite-v3.2.0-beta", "prerelease": True, "draft": False},
         {
-            "tag_name": "v3.1.0",
+            "tag_name": "lite-v3.1.0",
             "name": "MoviePilot v3.1.0",
             "body": "changes",
             "published_at": "2026-08-24T00:00:00Z",
@@ -345,7 +345,7 @@ def test_check_logs_when_application_is_current(monkeypatch, tmp_path):
     logs = []
     releases = [
         {
-            "tag_name": "v3.0.0",
+            "tag_name": "lite-v3.0.0",
             "name": "MoviePilot v3.0.0",
             "prerelease": False,
             "draft": False,
@@ -650,17 +650,25 @@ def test_download_prepares_matching_backend_and_frontend_archives(monkeypatch, t
     with zipfile.ZipFile(backend_fixture, "w") as archive:
         archive.writestr(
             "MoviePilot-v3.1.0/version.py",
-            "APP_VERSION = 'v3.1.0'\nFRONTEND_VERSION = 'v3.1.0'\n",
+            "APP_VERSION = 'v3.1.0'\nFRONTEND_VERSION = 'v3.1.0'\nEDITION = 'lite'\n",
         )
         archive.writestr("MoviePilot-v3.1.0/pyproject.toml", "[project]\n")
         archive.writestr("MoviePilot-v3.1.0/uv.lock", "version = 1\n")
     with zipfile.ZipFile(frontend_fixture, "w") as archive:
         archive.writestr("dist/index.html", "ok")
+        archive.writestr("dist/edition.txt", "lite\n")
         archive.writestr("dist/version.txt", "v3.1.0\n")
 
     fixtures = iter((backend_fixture, frontend_fixture))
 
-    def download(_url, destination, downloaded_before, _total_hint):
+    def download(url, destination, downloaded_before, _total_hint):
+        """
+        只允许下载 Lite 后端标签和其声明的前端资产。
+        """
+        if destination == manager._backend_archive:
+            assert url.endswith("/refs/tags/lite-v3.1.0.zip")
+        else:
+            assert url.endswith("/dist-lite.zip")
         source = next(fixtures)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(source.read_bytes())
@@ -669,25 +677,29 @@ def test_download_prepares_matching_backend_and_frontend_archives(monkeypatch, t
 
     monkeypatch.setattr(manager, "_download_file", download)
     monkeypatch.setattr(update_module, "is_docker", lambda: True)
-    monkeypatch.setattr(
-        manager,
-        "_fetch_frontend_release",
-        lambda _version: {
+    request = Mock()
+    request.get_res.return_value = _response(
+        {
+            "tag_name": "lite-v3.1.0",
             "assets": [
                 {
-                    "name": "dist.zip",
+                    "name": "dist-lite.zip",
                     "size": frontend_fixture.stat().st_size,
-                    "browser_download_url": "https://example.invalid/dist.zip",
+                    "browser_download_url": "https://example.invalid/dist-lite.zip",
                     "digest": f"sha256:{manager._sha256(frontend_fixture)}",
                 }
             ]
         },
     )
 
+    monkeypatch.setattr(manager, "_request", lambda: request)
     manager._write_state(state="downloading", version="v3.1.0")
     manager._active_target = "application"
     manager._download_update("application")
 
+    request.get_res.assert_called_once_with(
+        "https://api.github.com/repos/jxxghp/MoviePilot-Frontend/releases/tags/lite-v3.1.0"
+    )
     status = manager.get_status()
     prepared = json.loads((manager._root / "prepared.json").read_text(encoding="utf-8"))
     assert status.state == "ready"
@@ -695,6 +707,25 @@ def test_download_prepares_matching_backend_and_frontend_archives(monkeypatch, t
     assert status.frontend_version == "v3.1.0"
     assert prepared["backend_sha256"] == manager._sha256(manager._backend_archive)
     assert prepared["frontend_sha256"] == manager._sha256(manager._frontend_archive)
+
+
+def test_matching_full_edition_archives_are_rejected(monkeypatch, tmp_path):
+    """
+    即使版本号完全相同，完整版前端或后端也不得覆盖 Lite。
+    """
+    manager = _manager(monkeypatch, tmp_path)
+    manager._root.mkdir(parents=True)
+    with zipfile.ZipFile(manager._backend_archive, "w") as archive:
+        archive.writestr("repo/version.py", "APP_VERSION = 'v3.1.0'\nFRONTEND_VERSION = 'v3.1.0'\n")
+        archive.writestr("repo/pyproject.toml", "[project]")
+        archive.writestr("repo/uv.lock", "version = 1")
+    with pytest.raises(RuntimeError, match="不是 Lite"):
+        manager._validate_backend_archive("v3.1.0")
+    with zipfile.ZipFile(manager._frontend_archive, "w") as archive:
+        archive.writestr("dist/index.html", "ok")
+        archive.writestr("dist/version.txt", "v3.1.0")
+    with pytest.raises(RuntimeError, match="不是 Lite"):
+        manager._validate_frontend_archive("v3.1.0")
 
 
 def test_application_download_keeps_prepared_resource_package(monkeypatch, tmp_path):
@@ -725,17 +756,21 @@ def test_application_download_keeps_prepared_resource_package(monkeypatch, tmp_p
     with zipfile.ZipFile(backend_fixture, "w") as archive:
         archive.writestr(
             "MoviePilot-v3.1.0/version.py",
-            "APP_VERSION = 'v3.1.0'\nFRONTEND_VERSION = 'v3.1.0'\n",
+            "APP_VERSION = 'v3.1.0'\nFRONTEND_VERSION = 'v3.1.0'\nEDITION = 'lite'\n",
         )
         archive.writestr("MoviePilot-v3.1.0/pyproject.toml", "[project]\n")
         archive.writestr("MoviePilot-v3.1.0/uv.lock", "version = 1\n")
     with zipfile.ZipFile(frontend_fixture, "w") as archive:
         archive.writestr("dist/index.html", "ok")
+        archive.writestr("dist/edition.txt", "lite\n")
         archive.writestr("dist/version.txt", "v3.1.0\n")
 
     fixtures = iter((backend_fixture, frontend_fixture))
 
     def download(_url, destination, downloaded_before, _total_hint):
+        """
+        按下载顺序提供后端程序包和前端静态文件。
+        """
         source = next(fixtures)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(source.read_bytes())
@@ -750,9 +785,10 @@ def test_application_download_keeps_prepared_resource_package(monkeypatch, tmp_p
         lambda _version: {
             "assets": [
                 {
-                    "name": "dist.zip",
+                    "name": "dist-lite.zip",
                     "size": frontend_fixture.stat().st_size,
-                    "browser_download_url": "https://example.invalid/dist.zip",
+                    "browser_download_url": "https://example.invalid/dist-lite.zip",
+                    "digest": f"sha256:{manager._sha256(frontend_fixture)}",
                 }
             ]
         },
@@ -882,7 +918,7 @@ def test_apply_prepared_application_replaces_docker_payload_and_preserves_plugin
     with zipfile.ZipFile(manager._backend_archive, "w") as archive:
         archive.writestr(
             "MoviePilot-v3.1.0/version.py",
-            "APP_VERSION = 'v3.1.0'\nFRONTEND_VERSION = 'v3.1.0'\n",
+            "APP_VERSION = 'v3.1.0'\nFRONTEND_VERSION = 'v3.1.0'\nEDITION = 'lite'\n",
         )
         archive.writestr("MoviePilot-v3.1.0/pyproject.toml", "[project]\n")
         archive.writestr("MoviePilot-v3.1.0/uv.lock", "version = 1\n")
@@ -901,6 +937,7 @@ def test_apply_prepared_application_replaces_docker_payload_and_preserves_plugin
         )
     with zipfile.ZipFile(manager._frontend_archive, "w") as archive:
         archive.writestr("dist/index.html", "new-front\n")
+        archive.writestr("dist/edition.txt", "lite\n")
         archive.writestr("dist/version.txt", "v3.1.0\n")
 
     prepared = {
@@ -1076,9 +1113,9 @@ def test_check_accepts_hotfix_release_suffix(monkeypatch, tmp_path, current, exp
     """
     manager = _manager(monkeypatch, tmp_path)
     releases = [
-        {"tag_name": "v3.0.11-beta", "prerelease": True, "draft": False},
-        {"tag_name": "v3.0.10-1", "name": "v3.0.10-1", "prerelease": False, "draft": False},
-        {"tag_name": "v3.0.10", "name": "v3.0.10", "prerelease": False, "draft": False},
+        {"tag_name": "lite-v3.0.11-beta", "prerelease": True, "draft": False},
+        {"tag_name": "lite-v3.0.10-1", "name": "v3.0.10-1", "prerelease": False, "draft": False},
+        {"tag_name": "lite-v3.0.10", "name": "v3.0.10", "prerelease": False, "draft": False},
     ]
     monkeypatch.setattr(manager, "_request", lambda: SimpleNamespace(get_res=lambda _url: _response(releases)))
     monkeypatch.setattr(update_module, "get_app_version", lambda: current)

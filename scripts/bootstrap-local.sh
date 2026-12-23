@@ -3,7 +3,7 @@
 set -euo pipefail
 
 REPO_URL="https://github.com/jxxghp/MoviePilot.git"
-REPO_REF="v3"
+REPO_REF="lite"
 WORKDIR="$PWD"
 APP_DIR_NAME="MoviePilot"
 LINK_CLI="true"

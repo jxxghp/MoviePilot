@@ -90,10 +90,10 @@ async def test_release_catalog_retries_transient_failures_then_succeeds(monkeypa
     sleeps = _install_sleep(monkeypatch)
     calls = _install_request_utils(
         monkeypatch,
-        [None, _FakeResponse(500), _FakeResponse(200, [{"tag_name": "v1"}])],
+        [None, _FakeResponse(500), _FakeResponse(200, [{"tag_name": "v3.9.0"}, {"tag_name": "lite-v3.0.1"}])],
     )
 
-    assert await _adapter().list() == [{"tag_name": "v1"}]
+    assert await _adapter().list() == [{"tag_name": "v3.0.1"}]
     assert len(calls) == 3
     assert sleeps == [0.5, 1.0]
 
@@ -133,17 +133,20 @@ async def test_release_catalog_caches_success_for_ttl(monkeypatch):
     clock = _install_clock(monkeypatch)
     calls = _install_request_utils(
         monkeypatch,
-        [_FakeResponse(200, [{"tag_name": "v1"}]), _FakeResponse(200, [{"tag_name": "v2"}])],
+        [
+            _FakeResponse(200, [{"tag_name": "lite-v3.0.1"}]),
+            _FakeResponse(200, [{"tag_name": "lite-v3.0.2"}]),
+        ],
     )
     adapter = _adapter()
 
-    assert await adapter.list() == [{"tag_name": "v1"}]
+    assert await adapter.list() == [{"tag_name": "v3.0.1"}]
     clock.now = 299.0
-    assert await adapter.list() == [{"tag_name": "v1"}]
+    assert await adapter.list() == [{"tag_name": "v3.0.1"}]
     assert len(calls) == 1
 
     clock.now = 301.0
-    assert await adapter.list() == [{"tag_name": "v2"}]
+    assert await adapter.list() == [{"tag_name": "v3.0.2"}]
     assert len(calls) == 2
 
 
@@ -156,13 +159,13 @@ async def test_release_catalog_returns_stale_cache_within_an_hour(monkeypatch):
     clock = _install_clock(monkeypatch)
     _install_request_utils(
         monkeypatch,
-        [_FakeResponse(200, [{"tag_name": "v1"}])] + [None, None, None],
+        [_FakeResponse(200, [{"tag_name": "v3.9.0"}, {"tag_name": "lite-v3.0.1"}])] + [None, None, None],
     )
     adapter = _adapter()
 
-    assert await adapter.list() == [{"tag_name": "v1"}]
+    assert await adapter.list() == [{"tag_name": "v3.0.1"}]
     clock.now = 301.0
-    assert await adapter.list() == [{"tag_name": "v1"}]
+    assert await adapter.list() == [{"tag_name": "v3.0.1"}]
     assert len(sleeps) == 2
 
     clock.now = 3601.0
@@ -222,10 +225,10 @@ async def test_versions_endpoint_returns_releases():
     from app.api.endpoints import system as system_endpoint
 
     async def _releases():
-        return [{"tag_name": "v1"}]
+        return [{"tag_name": "v3.0.1"}]
 
     runtime = SimpleNamespace(system=SimpleNamespace(releases=_releases))
     result = await system_endpoint.latest_version(_=None, runtime=runtime)
 
     assert result.success is True
-    assert result.data == [{"tag_name": "v1"}]
+    assert result.data == [{"tag_name": "v3.0.1"}]

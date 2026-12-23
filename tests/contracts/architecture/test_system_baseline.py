@@ -107,7 +107,7 @@ def _prepare_download(monkeypatch, tmp_path: Path, manager, min_baseline: str | 
     """
     准备离线的后端与前端归档，返回实际发起的下载记录。
     """
-    version_source = "APP_VERSION = 'v3.1.0'\nFRONTEND_VERSION = 'v3.1.0'\n"
+    version_source = "APP_VERSION = 'v3.1.0'\nFRONTEND_VERSION = 'v3.1.0'\nEDITION = 'lite'\n"
     if min_baseline is not None:
         version_source += f"MIN_SYSTEM_BASELINE = '{min_baseline}'\n"
     backend_fixture = tmp_path / "source-backend.zip"
@@ -118,6 +118,7 @@ def _prepare_download(monkeypatch, tmp_path: Path, manager, min_baseline: str | 
         archive.writestr("MoviePilot-v3.1.0/uv.lock", "version = 1\n")
     with zipfile.ZipFile(frontend_fixture, "w") as archive:
         archive.writestr("dist/index.html", "ok")
+        archive.writestr("dist/edition.txt", "lite\n")
         archive.writestr("dist/version.txt", "v3.1.0\n")
 
     fixtures = iter((backend_fixture, frontend_fixture))
@@ -139,9 +140,9 @@ def _prepare_download(monkeypatch, tmp_path: Path, manager, min_baseline: str | 
         lambda _version: {
             "assets": [
                 {
-                    "name": "dist.zip",
+                    "name": "dist-lite.zip",
                     "size": frontend_fixture.stat().st_size,
-                    "browser_download_url": "https://example.invalid/dist.zip",
+                    "browser_download_url": "https://example.invalid/dist-lite.zip",
                     "digest": f"sha256:{manager._sha256(frontend_fixture)}",
                 }
             ]

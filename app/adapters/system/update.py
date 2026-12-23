@@ -29,7 +29,7 @@ from app.runtime.dependencies.profile import runtime_sync_arguments
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.runtime.thread import ThreadHelper
-from app.runtime.version import get_app_version
+from app.runtime.version import get_app_version, lite_releases
 from app.schemas.system import SystemUpdateStatus, SystemUpdateTarget, SystemUpdateType
 
 _APPLICATION: SystemUpdateType = "application"
@@ -89,12 +89,11 @@ class SystemUpdateManager(metaclass=SingletonClass):
 
     _BACKEND_RELEASES_API = "https://api.github.com/repos/jxxghp/MoviePilot/releases"
     _FRONTEND_RELEASE_API = (
-        "https://api.github.com/repos/jxxghp/MoviePilot-Frontend/releases/tags/{tag}"
+        "https://api.github.com/repos/jxxghp/MoviePilot-Frontend/releases/tags/lite-{tag}"
     )
     _BACKEND_ARCHIVE_URL = (
-        "https://github.com/jxxghp/MoviePilot/archive/refs/tags/{tag}.zip"
+        "https://github.com/jxxghp/MoviePilot/archive/refs/tags/lite-{tag}.zip"
     )
-    _VERSION_PATTERN = re.compile(r"^v3\.\d+\.\d+(?:[-.](?:alpha|beta|rc)\d*)?$", re.I)
     # 镜像构建时写入的系统基线（ISO 日期），记录镜像系统软件包刷新到的安全基线。
     _SYSTEM_BASELINE_FILE = Path("/etc/moviepilot/system-baseline")
     # 基线机制引入前的下限：没有基线文件的旧镜像按此值比较，因此只有目标版本把
@@ -118,7 +117,7 @@ class SystemUpdateManager(metaclass=SingletonClass):
         """
         返回跨重启保留更新制品的暂存根目录。
         """
-        return Path(get_runtime_setting("TEMP_PATH")) / "moviepilot-update"
+        return Path(get_runtime_setting("TEMP_PATH")) / "moviepilot-lite-update"
 
     @property
     def _state_file(self) -> Path:
@@ -564,7 +563,7 @@ class SystemUpdateManager(metaclass=SingletonClass):
 
     def _latest_application_release(self) -> dict[str, Any] | None:
         """
-        分页读取正式 V3 发布并按版本号选取最高版本，不依赖发布时间排序。
+        分页读取正式 Lite 发布并按版本号选取最高版本，不依赖发布时间排序。
         """
         release: dict[str, Any] | None = None
         page = 1
@@ -575,14 +574,8 @@ class SystemUpdateManager(metaclass=SingletonClass):
             releases = response.json()
             if not isinstance(releases, list):
                 raise RuntimeError("GitHub Release 列表格式无效")
-            for item in releases:
-                if (
-                    isinstance(item, dict)
-                    and not item.get("draft")
-                    and not item.get("prerelease")
-                    and self._STABLE_VERSION_PATTERN.fullmatch(str(item.get("tag_name") or ""))
-                    and (release is None or compare_version(item["tag_name"], ">", release["tag_name"]) is True)
-                ):
+            for item in lite_releases(releases):
+                if release is None or compare_version(item["tag_name"], ">", release["tag_name"]) is True:
                     release = item
             if not getattr(response, "links", {}).get("next"):
                 return release
@@ -594,7 +587,7 @@ class SystemUpdateManager(metaclass=SingletonClass):
         """
         release = self._latest_application_release()
         if not release:
-            raise RuntimeError("未找到可用的 v3 稳定版本")
+            raise RuntimeError("未找到可用的 Lite 稳定版本")
         version = str(release["tag_name"])
         current_version = get_app_version()
         has_update = compare_version(version, "gt", current_version) is True
@@ -1079,7 +1072,7 @@ class SystemUpdateManager(metaclass=SingletonClass):
 
     def _extract_frontend_archive(self, archive_path: Path, destination: Path) -> Path:
         """
-        安全解压前端 dist.zip，并返回静态文件目录。
+        安全解压前端 dist-lite.zip，并返回静态文件目录。
         """
         with zipfile.ZipFile(archive_path) as archive:
             self._validate_zip_members(archive)
@@ -1491,7 +1484,7 @@ class SystemUpdateManager(metaclass=SingletonClass):
 
     def _download_application(self) -> None:
         """
-        下载后端 Release 和其 version.py 声明的前端 dist.zip。
+        下载后端 Release 和其 version.py 声明的前端 dist-lite.zip。
         """
         target = self._get_item(self._read_state(), _APPLICATION)
         version = str(target.get("version") or "")
@@ -1511,12 +1504,12 @@ class SystemUpdateManager(metaclass=SingletonClass):
             (
                 item
                 for item in frontend_release.get("assets") or []
-                if item.get("name") == "dist.zip" and item.get("browser_download_url")
+                if item.get("name") == "dist-lite.zip" and item.get("browser_download_url")
             ),
             None,
         )
         if not frontend_asset:
-            raise RuntimeError(f"前端 {frontend_version} 缺少 dist.zip 发布资产")
+            raise RuntimeError(f"前端 {frontend_version} 缺少 dist-lite.zip 发布资产")
         frontend_total = int(frontend_asset.get("size") or 0)
         total = backend_total + frontend_total
         self._write_item(
@@ -1534,10 +1527,10 @@ class SystemUpdateManager(metaclass=SingletonClass):
         self._validate_frontend_archive(frontend_version)
         expected_digest = str(frontend_asset.get("digest") or "")
         frontend_sha256 = self._sha256(self._frontend_archive)
-        if expected_digest.startswith("sha256:") and frontend_sha256 != expected_digest.removeprefix("sha256:"):
+        if expected_digest != f"sha256:{frontend_sha256}":
             raise RuntimeError("前端更新包与 GitHub Release 摘要不一致")
         if not is_docker():
-            self._prepare_local_backend_ref(version)
+            self._prepare_local_backend_ref(f"lite-{version}")
 
         self._merge_prepared_manifest(
             {
@@ -1807,8 +1800,8 @@ class SystemUpdateManager(metaclass=SingletonClass):
         if response is None or response.status_code != 200:
             raise RuntimeError(f"无法获取前端 {version} Release")
         payload = response.json()
-        if not isinstance(payload, dict):
-            raise RuntimeError("前端 Release 返回格式异常")
+        if not isinstance(payload, dict) or payload.get("tag_name") != f"lite-{version}":
+            raise RuntimeError("前端 Release 与指定 Lite 版本不匹配")
         return payload
 
     def _validate_backend_archive(self, version: str) -> str:
@@ -1828,11 +1821,13 @@ class SystemUpdateManager(metaclass=SingletonClass):
             if not version_name:
                 raise RuntimeError("后端更新包缺少 version.py")
             version_source = archive.read(version_name).decode("utf-8")
+            if "EDITION = 'lite'" not in version_source.splitlines():
+                raise RuntimeError("后端更新包不是 Lite 版")
             app_match = re.search(r"^APP_VERSION\s*=\s*['\"]([^'\"]+)", version_source, re.M)
             frontend_match = re.search(r"^FRONTEND_VERSION\s*=\s*['\"]([^'\"]+)", version_source, re.M)
             if not app_match or app_match.group(1) != version:
                 raise RuntimeError("后端更新包版本与目标 Release 不一致")
-            if not frontend_match or not self._VERSION_PATTERN.fullmatch(frontend_match.group(1)):
+            if not frontend_match or not self._STABLE_VERSION_PATTERN.fullmatch(frontend_match.group(1)):
                 raise RuntimeError("后端更新包声明的前端版本无效")
             required = ("pyproject.toml", "uv.lock")
             names = archive.namelist()
@@ -1926,6 +1921,8 @@ class SystemUpdateManager(metaclass=SingletonClass):
             names = set(archive.namelist())
             if "dist/index.html" not in names or "dist/version.txt" not in names:
                 raise RuntimeError("前端更新包结构无效")
+            if "dist/edition.txt" not in names or archive.read("dist/edition.txt").strip() != b"lite":
+                raise RuntimeError("前端更新包不是 Lite 版")
             archived_version = archive.read("dist/version.txt").decode("utf-8").strip()
             if archived_version != version:
                 raise RuntimeError("前端更新包版本与后端声明不一致")

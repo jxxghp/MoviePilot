@@ -56,7 +56,7 @@ def test_check_cannot_overwrite_concurrent_download_or_install(
             return {"package_version": "21", "indexer_version": "3.0.21"} if result == "update" else None
         return SimpleNamespace(
             status_code=200,
-            json=lambda: [{"tag_name": "v3.1.6" if result == "update" else "v3.1.4"}],
+            json=lambda: [{"tag_name": "lite-v3.1.6" if result == "update" else "lite-v3.1.4"}],
         )
 
     if target == "resources":

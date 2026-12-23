@@ -106,11 +106,10 @@ def load_cli_module():
 
 def test_resolve_dev_update_target_keeps_dev_branch_tracking():
     """
-    确认的 DEV 更新继续跟踪当前开发分支。
+    确认的 DEV 更新始终跟踪 Lite 分支。
     """
     module = load_cli_module()
-    with patch.object(module, "_git_current_branch", return_value="v3"):
-        assert module._resolve_dev_update_target("dev") == "latest"
+    assert module._resolve_dev_update_target("dev") == "lite"
     assert module._resolve_dev_update_target("release") is None
 
 
@@ -182,6 +181,7 @@ def test_prepared_release_uses_downloaded_package_before_dev_mode():
         module._apply_requested_update()
 
     command = run_mock.call_args.args[0]
+    assert command[command.index("--ref") + 1] == "lite-v3.1.0"
     assert "--offline-backend" in command
     assert command[command.index("--frontend-archive") + 1] == str(frontend)
     assert not module.PREPARED_UPDATE_MANIFEST.exists()

@@ -15,6 +15,7 @@ import app.application.settings as settings_module
 from app.application.configuration import SystemConfigWriteResult
 from app.application.download.tasks import DownloadTaskMutationService, DownloadTaskService
 from app.application.plugin.data import (
+    PluginDataQueryService,
     PluginDataSummaryService,
     plugin_data_serialized_chars,
     plugin_data_value_type,
@@ -595,6 +596,31 @@ def test_installed_plugin_snapshot_and_search(monkeypatch):
     assert plugin_management.search_plugin_candidates("no-match", [plugin]) == []
     assert plugin_management.is_exact_plugin_match(plugin, "demo plugin")
     assert plugin_management.search_plugin_candidates("demo", [plugin])[0]["exact"] is True
+
+
+@pytest.mark.asyncio
+async def test_plugin_data_preview_distinguishes_missing_keys_and_bounds_large_values():
+    """
+    管理员预览区分不存在、空值和大数据；截断后不再附带原值或超出上限的键名清单。
+    """
+    repo = AsyncMock()
+    service = PluginDataQueryService(repo, lambda name: {"plugin_id": name} if name == "Demo" else None)
+    with pytest.raises(ValueError, match="不存在"):
+        await service.query("Missing")
+    repo.list.assert_not_awaited()
+    repo.get.side_effect = [None, False, "长" * 600]
+    assert not (await service.query("Demo", key="missing"))["found"]
+    assert (await service.query("Demo", key="flag"))["value"] is False
+    item = await service.query("Demo", key="description", max_chars=10)
+    assert item["truncated"] and "value" not in item
+    assert item["value_preview"].splitlines()[0] == '"' + "长" * 511
+    assert item["returned_chars"] == len(item["value_preview"]) < item["total_chars"]
+    repo.list.return_value = {str(i): "数据" * 100 for i in range(51)}
+    result = await service.query("Demo", max_chars=512)
+    assert result["count"] == 51 and result["keys_truncated"] and len(result["keys"]) == 50
+    assert "data" not in result and result["data_preview"].endswith("已截断)")
+    repo.list.return_value = {"enabled": False}
+    assert (await service.query("Demo"))["data"] == {"enabled": False}
 
 
 @pytest.mark.asyncio

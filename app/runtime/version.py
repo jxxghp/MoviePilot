@@ -2,13 +2,32 @@
 当前 MoviePilot 部署的产品版本读取入口。
 """
 
+import re
 from pathlib import Path
+from typing import Any
 
 from app.foundation.environment import is_frozen, is_windows
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from version import APP_VERSION as _APP_VERSION
 from version import FRONTEND_VERSION as _FRONTEND_VERSION
+
+
+def lite_releases(payload: list[Any]) -> list[dict[str, Any]]:
+    """
+    从两个仓库共用的发布列表中筛出 Lite 正式版，向版本比较与界面提供原有数字格式。
+
+    :param payload: GitHub Releases 的一页数据
+    :return: 去掉 lite- 前缀后的独立记录，保留原始下载地址与发布说明
+    """
+    return [
+        {**item, "tag_name": item["tag_name"].removeprefix("lite-")}
+        for item in payload
+        if isinstance(item, dict)
+        and not item.get("draft")
+        and not item.get("prerelease")
+        and re.fullmatch(r"lite-v3\.\d+\.\d+(?:-\d+)?", str(item.get("tag_name") or ""))
+    ]
 
 
 def get_app_version() -> str:

@@ -17,7 +17,6 @@ from app.application.music.observation import (
     music_recognition_is_blocked,
     report_music_fingerprints,
 )
-from app.chain.acoustid import AcoustIdChain
 from app.chain.media.contract import _MediaOwnerBase
 from app.domain.context import (
     Context,
@@ -567,6 +566,9 @@ def _recognize_fingerprints(
     """
     在一次有界调用中逐个核验原生候选，保留旧指纹插件的调用顺序。
     """
+    # 只有音乐指纹回退时才需要可选的 AcoustID 链路。
+    from app.chain.acoustid import AcoustIdChain
+
     with capture_music_recognition(seconds=90, request_limit=16) as observation:
         report_music_fingerprints([])
         recording_id = AcoustIdChain().identify_music_by_fingerprint(path)
@@ -587,6 +589,9 @@ async def _async_recognize_fingerprints(
     """
     异步路径使用相同候选集合、预算和最终歧义判断。
     """
+    # 只有音乐指纹回退时才需要可选的 AcoustID 链路。
+    from app.chain.acoustid import AcoustIdChain
+
     with capture_music_recognition(seconds=90, request_limit=16) as observation:
         report_music_fingerprints([])
         recording_id = await AcoustIdChain().async_identify_music_by_fingerprint(path)

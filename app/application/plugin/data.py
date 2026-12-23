@@ -14,7 +14,7 @@ from app.schemas.common import JsonData
 
 class PluginDataQueryRepository(Protocol):
     """
-    Agent 插件数据查询所需的类型化异步端口。
+    管理员插件数据查询所需的类型化异步端口。
     """
 
     async def get(self, plugin_id: str, key: str) -> JsonData:

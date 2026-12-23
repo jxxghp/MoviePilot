@@ -43,7 +43,7 @@ class SystemHelper(ConfigReloadMixin):
         get_runtime_setting('TEMP_PATH') / "moviepilot.pending_dev_update"
     )
     __prepared_update_manifest = (
-        get_runtime_setting('TEMP_PATH') / "moviepilot-update/install.json"
+        get_runtime_setting('TEMP_PATH') / "moviepilot-lite-update/install.json"
     )
     __supervisor_config = Path("/etc/supervisor/supervisord.conf")
     __supervisorctl = Path("/usr/bin/supervisorctl")

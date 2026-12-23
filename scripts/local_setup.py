@@ -55,9 +55,6 @@ COOKIE_DIR = CONFIG_DIR / "cookies"
 ENV_FILE = CONFIG_DIR / "app.env"
 
 DEFAULT_NODE_VERSION = "20.12.1"
-FRONTEND_LATEST_API = (
-    "https://api.github.com/repos/jxxghp/MoviePilot-Frontend/releases/latest"
-)
 FRONTEND_TAG_API = (
     "https://api.github.com/repos/jxxghp/MoviePilot-Frontend/releases/tags/{tag}"
 )
@@ -925,20 +922,22 @@ def _resolve_frontend_release(frontend_version: str) -> tuple[str, str]:
     """
     解析指定或配套的前端版本，返回发行标签及资源下载地址。
     """
-    frontend_version = (frontend_version or "").strip() or _repo_frontend_version()
-    if frontend_version == "latest":
-        release = fetch_json(FRONTEND_LATEST_API)
-    else:
-        release = fetch_json(FRONTEND_TAG_API.format(tag=frontend_version))
-
-    tag_name = str(release.get("tag_name") or "").strip()
-    if not tag_name:
-        raise RuntimeError("未能获取前端版本号")
+    frontend_version = (frontend_version or "").strip()
+    if not frontend_version or frontend_version == "latest":
+        # 在后端更新完成后再读取配套版本，绝不使用共享仓库的 releases/latest。
+        frontend_version = _repo_frontend_version()
+    version = frontend_version.removeprefix("lite-")
+    if not re.fullmatch(r"v3\.\d+\.\d+(?:-\d+)?", version):
+        raise RuntimeError("Lite 前端版本格式无效")
+    tag_name = f"lite-{version}"
+    release = fetch_json(FRONTEND_TAG_API.format(tag=tag_name))
+    if release.get("tag_name") != tag_name:
+        raise RuntimeError("前端 Release 与指定 Lite 版本不匹配")
 
     for asset in release.get("assets") or []:
-        if asset.get("name") == "dist.zip" and asset.get("browser_download_url"):
-            return tag_name, str(asset["browser_download_url"])
-    raise RuntimeError(f"前端版本 {tag_name} 未找到 dist.zip 发布资产")
+        if asset.get("name") == "dist-lite.zip" and asset.get("browser_download_url"):
+            return version, str(asset["browser_download_url"])
+    raise RuntimeError(f"前端版本 {tag_name} 未找到 dist-lite.zip 发布资产")
 
 
 def _frontend_runtime_ready(frontend_version: str) -> bool:
@@ -951,7 +950,10 @@ def _frontend_runtime_ready(frontend_version: str) -> bool:
     if not (PUBLIC_DIR / "node_modules" / "express").exists():
         return False
     try:
-        return version_file.read_text(encoding="utf-8").strip() == frontend_version
+        return (
+            version_file.read_text(encoding="utf-8").strip() == frontend_version
+            and (PUBLIC_DIR / "edition.txt").read_text(encoding="utf-8").strip() == "lite"
+        )
     except OSError:
         return False
 
@@ -1083,7 +1085,7 @@ def install_frontend(
     PUBLIC_DIR.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".frontend-install-", dir=PUBLIC_DIR.parent) as temp_dir:
         temp_path = Path(temp_dir)
-        archive_path = temp_path / "dist.zip"
+        archive_path = temp_path / "dist-lite.zip"
         extract_dir = temp_path / "extract"
         if archive:
             shutil.copy2(archive, archive_path)
@@ -1093,7 +1095,10 @@ def install_frontend(
         dist_dir = extract_dir / "dist"
         if not dist_dir.exists():
             raise RuntimeError("前端发布包中未找到 dist 目录")
-        packaged_version = (dist_dir / "version.txt")
+        edition = dist_dir / "edition.txt"
+        if not edition.is_file() or edition.read_text(encoding="utf-8").strip() != "lite":
+            raise RuntimeError("前端更新包不是 Lite 版")
+        packaged_version = dist_dir / "version.txt"
         if (
             not packaged_version.is_file()
             or packaged_version.read_text(encoding="utf-8").strip() != version_tag
@@ -3784,28 +3789,22 @@ def _update_backend_ref(ref: str, *, fetch: bool = True) -> str:
     if not (ROOT / ".git").exists():
         raise RuntimeError("当前目录不是 Git 仓库，无法更新后端代码。")
 
+    if ref == "latest":
+        ref = "lite"
+    if ref != "lite" and not re.fullmatch(r"lite-v3\.\d+\.\d+(?:-\d+)?", ref):
+        raise RuntimeError("Lite 后端仅接受 lite 分支或 lite-v3 正式标签")
     _ensure_git_clean()
     if fetch:
         print_step("获取远端更新")
         run(["git", "fetch", "--no-tags", "origin"], cwd=ROOT)
         # Release 重建可能移动同名标签；强制覆盖仅用于标签引用。
-        run(["git", "fetch", "--no-tags", "origin", "+refs/tags/*:refs/tags/*"], cwd=ROOT)
+        run(["git", "fetch", "--no-tags", "origin", "+refs/tags/lite-v3.*:refs/tags/lite-v3.*"], cwd=ROOT)
     else:
         # Release 下载阶段已获取并验证标签，重启安装不得再次依赖网络。
         run(
             ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
             cwd=ROOT,
         )
-
-    current_branch = _git_output("rev-parse", "--abbrev-ref", "HEAD")
-    if ref == "latest":
-        if current_branch == "HEAD":
-            raise RuntimeError(
-                "当前仓库处于 detached HEAD 状态，请使用 `moviepilot update backend --ref <tag|branch>` 指定版本。"
-            )
-        print_step(f"更新后端代码到当前分支最新版本：{current_branch}")
-        run(["git", "pull", "--ff-only", "origin", current_branch], cwd=ROOT)
-        return current_branch
 
     print_step(f"切换后端代码到指定版本：{ref}")
     run(["git", "checkout", ref], cwd=ROOT)
@@ -3832,11 +3831,7 @@ def _resolve_update_versions(args: argparse.Namespace) -> tuple[str, Optional[st
     更新命令读取 Dev 偏好；显式版本优先，离线安装始终使用已确认制品。
     """
     dev = _dev_update_enabled(args)
-    ref = args.ref
-    if not ref:
-        ref = "latest"
-        if dev and args.target in {"backend", "all"} and _git_output("rev-parse", "--abbrev-ref", "HEAD") == "HEAD":
-            ref = RESOURCE_VERSION_FLAG
+    ref = args.ref or ("lite" if dev else "latest")
     frontend_version = args.frontend_version or ("latest" if dev else None)
     return ref, frontend_version
 
@@ -4030,18 +4025,18 @@ def build_parser() -> argparse.ArgumentParser:
         "target", nargs="?", default="all", choices=["backend", "frontend", "all"], help="更新目标，默认 all"
     )
     update_parser.add_argument(
-        "--ref", help="后端 Git 版本，默认跟踪当前分支；DEV 模式下 detached HEAD 回到 v3"
+        "--ref", help="后端 Git 版本，默认跟踪 lite 分支，正式标签格式 lite-v3.x.y"
     )
     update_parser.add_argument(
         "--dev", action=argparse.BooleanOptionalAction, default=None,
         help="使用 DEV 更新模式，默认读取 MOVIEPILOT_UPDATE_DEV；--no-dev 关闭"
     )
     update_parser.add_argument(
-        "--frontend-version", help="前端版本，DEV 默认 latest，否则使用 version.py 中的 FRONTEND_VERSION"
+        "--frontend-version", help="前端版本，默认或 latest 使用 Lite 后端指定的 FRONTEND_VERSION"
     )
     update_parser.add_argument(
         "--frontend-archive",
-        help="使用已经下载的前端 dist.zip，避免重启安装阶段再次联网",
+        help="使用已经下载的前端 dist-lite.zip，避免重启安装阶段再次联网",
     )
     update_parser.add_argument(
         "--offline-backend",

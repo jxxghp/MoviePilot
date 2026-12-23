@@ -82,15 +82,15 @@ def release_http(monkeypatch):
 @pytest.mark.parametrize(
     ("tags", "expected"),
     [
-        (["v2.15.6", "v3.0.9", "v3.1.0", "v3.0.10", "v4.0.0"], "v3.1.0"),
-        (["v3.0.9", "v3.0.10", "v3.0.10-1"], "v3.0.10-1"),
+        (["v3.9.9", "lite-v3.0.9", "lite-v3.1.0", "lite-v3.0.10", "v4.0.0"], "v3.1.0"),
+        (["lite-v3.0.9", "lite-v3.0.10", "lite-v3.0.10-1"], "v3.0.10-1"),
         (["v2.15.6", "v30.1.0", "v4.0.0"], None),
         ([], None),
     ],
 )
 def test_remote_version_selects_v3(release_http, getter, repository, tags, expected):
     """
-    前后端只比较 V3 标签的数值版本，缺少 V3 时不回退到其他代际。
+    前后端只比较 Lite 标签的数值版本，缺少 Lite 时不回退到其他代际。
     """
     response = release_http.get.return_value
     response.json.return_value = [{"tag_name": tag} for tag in tags]
@@ -121,7 +121,7 @@ def test_version_command_reports_current_v3(release_http, monkeypatch):
     """
     release_http.get.return_value.json.return_value = [
         {"tag_name": "v2.15.6"},
-        {"tag_name": "v3.1.0"},
+        {"tag_name": "lite-v3.1.0"},
     ]
     monkeypatch.setattr(runtime_version, "get_app_version", lambda: "v3.1.0")
     monkeypatch.setattr(runtime_version, "get_frontend_version", lambda: "v3.1.0")

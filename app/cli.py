@@ -5,7 +5,6 @@
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -54,7 +53,7 @@ MASKED_FIELDS = {
 }
 MASKED_SUFFIXES = ("_TOKEN", "_PASSWORD", "_SECRET", "_API_KEY", "_PRIVATE_KEY")
 CONTEXT_SETTINGS = {"help_option_names": ["-h", "--help"]}
-PREPARED_UPDATE_ROOT = get_runtime_setting("TEMP_PATH") / "moviepilot-update"
+PREPARED_UPDATE_ROOT = get_runtime_setting("TEMP_PATH") / "moviepilot-lite-update"
 PREPARED_UPDATE_MANIFEST = PREPARED_UPDATE_ROOT / "install.json"
 PREPARED_DOWNLOAD_MANIFEST = PREPARED_UPDATE_ROOT / "prepared.json"
 PREPARED_UPDATE_STATE = PREPARED_UPDATE_ROOT / "state.json"
@@ -275,29 +274,6 @@ def _warn(message: str) -> None:
     click.secho(message, fg="yellow")
 
 
-def _release_prefix(version: Optional[str]) -> str:
-    """
-    从版本号中提取主版本前缀，用于把本地自动更新限制在当前主版本线上。
-    """
-    matched = re.match(r"^(v\d+)", str(version or "").strip())
-    return matched.group(1) if matched else "v2"
-
-
-def _git_current_branch() -> Optional[str]:
-    """
-    读取仓库当前分支，读取失败时返回空值。
-    """
-    try:
-        branch = subprocess.check_output(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            cwd=str(_repo_root()),
-            text=True,
-        ).strip()
-    except (OSError, subprocess.CalledProcessError):
-        return None
-    return branch or None
-
-
 def _requested_update_mode() -> str:
     """
     仅消费用户明确发起的一次性 Dev 更新请求。
@@ -484,7 +460,7 @@ def _apply_prepared_release_update() -> bool:
                 "update",
                 "all",
                 "--ref",
-                version,
+                f"lite-{version}",
                 "--offline-backend",
                 "--frontend-version",
                 frontend_version,
@@ -554,17 +530,9 @@ def _apply_prepared_release_update() -> bool:
 
 def _resolve_dev_update_target(mode: str) -> Optional[str]:
     """
-    跟踪当前开发分支，并为 Release 检出的 detached HEAD 选择主版本分支。
+    Dev 请求始终跟踪 Lite 分支，包括从正式标签检出后切回的情况。
     """
-    if mode != "dev":
-        return None
-    backend_prefix = _release_prefix(get_app_version())
-    current_branch = _git_current_branch()
-    backend_ref = "latest"
-    if not current_branch or current_branch == "HEAD":
-        # 从 release 模式切回 dev 时，detached HEAD 需要一个明确分支。
-        backend_ref = backend_prefix
-    return backend_ref
+    return "lite" if mode == "dev" else None
 
 
 def _apply_requested_update() -> None:
