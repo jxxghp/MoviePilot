@@ -147,7 +147,7 @@ class GithubAuthService:
 
     async def start_device_auth(self) -> GithubDeviceAuthStartResult:
         """
-        申请 Issue、PR 和 GitHub 工作流操作所需的设备码授权会话。
+        申请用于用户身份与公开资源访问的设备码授权会话。
         """
         try:
             device = await self._transport.request_device_code(

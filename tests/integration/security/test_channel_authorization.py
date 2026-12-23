@@ -931,10 +931,13 @@ def test_approval_api_enforces_administrator_and_returns_sanitized_contract(chan
             == 200
         )
         assert service.principal(member.id).permissions["subscribe"] is True
-        assert (
-            client.put(f"/authorization/{member.id}", json={"status": "approved", "scopes": ["unknown"]}).status_code
-            == 422
-        )
+        with SessionFactory() as session, session.begin():
+            session.get(ChannelAuthorization, member.id).scopes = ["search", "schedule"]
+        projected = client.get("/authorization/").json()["data"]["members"][0]
+        assert projected["scopes"] == ["search"]
+        for removed in ("unknown", "schedule"):
+            response = client.put(f"/authorization/{member.id}", json={"status": "approved", "scopes": [removed]})
+            assert response.status_code == 422
         assert client.put(f"/authorization/{member.id}", json={"status": "disabled", "scopes": []}).status_code == 200
         with pytest.raises(PermissionError):
             service.principal(member.id)

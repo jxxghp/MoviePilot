@@ -19,6 +19,7 @@ from app.db.adapters.outbox import SqlAlchemyOutboxStager
 from app.db.adapters.user import SqlAlchemyUserRepository
 from app.db.models.authorization import ChannelAuthorization, ChannelInboundReceipt
 from app.db.oper.authorization import ChannelAuthorizationOper
+from app.domain.authorization import AUTHORIZATION_SCOPES
 
 
 def claim_inbound_event(
@@ -47,7 +48,7 @@ def claim_inbound_event(
 
 def _snapshot(row: ChannelAuthorization) -> ChannelMember:
     """
-    在 Session 关闭前复制成员身份、状态和能力。
+    读取成员身份、状态和当前支持的权限，避免旧权限出现在审批表单中。
     """
     return ChannelMember(
         id=row.id,
@@ -57,7 +58,7 @@ def _snapshot(row: ChannelAuthorization) -> ChannelMember:
         display_name=row.display_name,
         status=row.status,
         role=row.role,
-        scopes=tuple(row.scopes),
+        scopes=tuple(scope for scope in row.scopes if scope in AUTHORIZATION_SCOPES),
         user_id=row.user_id,
         user_identity=row.user_identity,
         linked_user_id=row.linked_user_id,

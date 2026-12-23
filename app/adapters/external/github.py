@@ -21,7 +21,7 @@ from app.domain.github import (
 from app.foundation.url import UrlUtils
 from app.runtime.settings import get_runtime_setting
 
-# Device Flow 的 client_id 本身不是秘密；沿用当前内置 Copilot 登录使用的公开应用标识，
+# Device Flow 的 client_id 本身不是秘密；沿用现有公开应用标识，
 # 后续如果注册专用 OAuth App，只需在组合根替换这一常量，不会影响授权协议和存储合同。
 GITHUB_DEVICE_CLIENT_ID = "Ov23li8tweQw6odWQebz"
 
@@ -67,7 +67,7 @@ class GithubAuthClient(GithubAuthPort):
         scope: str = "read:user",
     ) -> GithubDeviceCode:
         """
-        按调用方 scope 请求设备码，默认保留 Copilot 登录的只读用户权限。
+        按调用方 scope 请求设备码，默认仅读取用户资料。
 
         :param client_id: GitHub OAuth 应用的公开客户端标识
         :param scope: 请求的 OAuth 权限范围，默认为只读用户信息

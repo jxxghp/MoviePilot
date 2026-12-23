@@ -88,7 +88,7 @@ class _FakeTransport:
         返回固定的设备码。
         """
         assert client_id == "client-id"
-        assert scope == "read:user repo workflow"
+        assert scope == "read:user"
         return GithubDeviceCode("device", "ABCD-EFGH", "https://github.com/login/device", 900, 5)
 
     async def exchange_device_code(self, client_id: str, device_code: str) -> GithubTokenExchange:
@@ -129,7 +129,7 @@ def _build_service(clock) -> tuple[GithubAuthService, _FakeSettings, _FakeSystem
                 access_token="gho_access_token",
                 refresh_token="refresh-old",
                 expires_in=3600,
-                scope="read:user repo workflow",
+                scope="read:user",
             ),
         ]
     )
@@ -165,6 +165,7 @@ async def test_device_flow_persists_only_server_side_token_state() -> None:
     assert authorized.status is not None
     assert authorized.status.masked_token == "gho_…oken"
     assert authorized.status.source == "oauth"
+    assert authorized.status.needs_reauthorization is False
     metadata = system_config.values[SystemConfigKey.GithubAuth]
     assert metadata["refresh_token"] == "refresh-old"
     assert "access_token" not in metadata

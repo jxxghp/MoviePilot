@@ -806,8 +806,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10035,
-  "edge_sha256": "af451a107200c24c5bb4560cd71679973549b5f8e37a38e9bd37eec7ad029231",
+  "edge_count": 10037,
+  "edge_sha256": "8c0778073b6484caebc7b2181ca708246a46f865295ce0d28fcc0c7f369a284a",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -5740,6 +5740,8 @@
     "app.db.adapters.authorization -> app.db.models.authorization",
     "app.db.adapters.authorization -> app.db.oper",
     "app.db.adapters.authorization -> app.db.oper.authorization",
+    "app.db.adapters.authorization -> app.domain",
+    "app.db.adapters.authorization -> app.domain.authorization",
     "app.db.adapters.chain -> app.application",
     "app.db.adapters.chain -> app.application.chain",
     "app.db.adapters.chain -> app.application.chain.events",

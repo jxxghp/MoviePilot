@@ -7,8 +7,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-# PR Skill 需要读写仓库并推送工作流文件，反馈 Skill 需要创建 Issue。
-GITHUB_DEVICE_AUTH_SCOPES = ("read:user", "repo", "workflow")
+# Lite 通过用户信息匹配社区勋章，访问公开资源无需申请仓库和工作流写权限。
+GITHUB_DEVICE_AUTH_SCOPES = ("read:user",)
 
 
 class GithubAuthTransportError(RuntimeError):
@@ -161,7 +161,7 @@ class GithubAuthPort(Protocol):
         scope: str = "read:user",
     ) -> GithubDeviceCode:
         """
-        按调用方 scope 申请设备码，默认保留 Copilot 登录的只读用户权限。
+        按调用方 scope 申请设备码，默认仅读取用户资料。
 
         :param client_id: GitHub OAuth 应用的客户端标识
         :param scope: 空格分隔的权限范围，默认仅申请 read:user
