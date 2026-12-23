@@ -24,7 +24,7 @@ Release channel: https://t.me/moviepilot_channel
 
 ## Installation and Usage
 
-Use `jxxghp/moviepilot-lite:latest` or `ghcr.io/jxxghp/moviepilot-lite:latest` (Linux amd64/arm64). Start with a separate configuration directory and database. [Installation and updates](https://wiki.movie-pilot.org/zh/lite).
+Use `jxxghp/moviepilot-lite:latest` or `ghcr.io/jxxghp/moviepilot-lite:latest` (Linux amd64/arm64). Start with a separate configuration directory and database. [Installation](https://wiki.movie-pilot.org/zh/install).
 
 Lite retains music, A–Z/# indexing, SMB, 115, Aliyun Drive, OpenList, AList, workflows and optional plugins. It omits Agent/LLM/MCP, embedded browsers, FFmpeg, Rclone, the glass theme and 3D logo. Web updates download the matching Lite backend and frontend before prompting for a restart. Dev updates track `lite`. Recreate the container to update system libraries.
 

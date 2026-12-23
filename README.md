@@ -24,7 +24,7 @@
 
 ## 安装使用
 
-使用 `jxxghp/moviepilot-lite:latest` 或 `ghcr.io/jxxghp/moviepilot-lite:latest`，支持 Linux amd64 和 arm64。首次部署请使用独立的配置目录和数据库。参见 [Lite 安装、升级与回退](https://wiki.movie-pilot.org/zh/lite)。
+使用 `jxxghp/moviepilot-lite:latest` 或 `ghcr.io/jxxghp/moviepilot-lite:latest`，支持 Linux amd64 和 arm64。首次部署请使用独立的配置目录和数据库。参见 [安装指引](https://wiki.movie-pilot.org/zh/install)。
 
 保留电影、剧集、音乐、A–Z/# 索引、社区勋章、工作流、插件、本地、SMB、115、阿里云盘、OpenList 和 AList。移除 Agent、LLM、MCP、内置浏览器、FFmpeg、Rclone、玻璃主题与 3D Logo。插件可按需安装，额外依赖不计入出厂镜像。
 
