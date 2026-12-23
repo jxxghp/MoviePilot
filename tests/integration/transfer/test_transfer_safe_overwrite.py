@@ -268,7 +268,7 @@ def test_u115_partial_native_copy_is_isolated_instead_of_repeated(
 
 @pytest.mark.parametrize("filename", ["美人余.S01E23.mkv", "Movie.MP4", "archive.tar.gz", "Movie"])
 @pytest.mark.parametrize(
-    "storage", ["u115", "115网盘Plus", "plugin-storage", "local", "alist", "alipan", "smb", "rclone"],
+    "storage", ["u115", "115网盘Plus", "plugin-storage", "local", "alist", "alipan", "smb"],
 )
 def test_overwrite_paths_preserve_storage_filename_contract(filename: str, storage: str) -> None:
     """

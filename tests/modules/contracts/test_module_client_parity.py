@@ -9,6 +9,7 @@ import pytest
 
 from app.domain.context import MusicInfo
 from app.domain.meta.metamusic import MetaMusic
+from app.modules.acoustid import AcoustIdModule
 from app.modules.anilist.anilist import AniListApi
 from app.modules.bangumi.bangumi import BangumiApi
 from app.modules.musicbrainz import MusicBrainzModule
@@ -153,3 +154,28 @@ def test_theaudiodb_sync_async_share_request_plan_and_response(
     assert plan is not None
     assert plan.url.endswith("/client-key/track.php")
     assert plan.params == {"h": "32793500"}
+
+
+def test_acoustid_lookup_plan_and_response_projection_are_transport_neutral() -> None:
+    """
+    AcoustID 请求载荷和响应筛选不得依赖同步或异步传输实现。
+    """
+    recording_id = "38035858-f990-4fbb-b3b2-f2f8b958eeba"
+    plan = AcoustIdModule._lookup_plan(" client-key ", 243, "AQADtM...")
+    payload = {
+        "status": "ok",
+        "results": [
+            {"score": 0.98, "recordings": [{"id": recording_id}]}
+        ],
+    }
+
+    assert plan is not None
+    assert plan.data == {
+        "client": "client-key",
+        "duration": 243,
+        "fingerprint": "AQADtM...",
+        "meta": "recordingids",
+        "format": "json",
+    }
+    assert AcoustIdModule._project_lookup_response(200, payload) == recording_id
+    assert AcoustIdModule._project_lookup_response(503, payload) is None

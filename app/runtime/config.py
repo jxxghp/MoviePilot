@@ -505,6 +505,7 @@ class ConfigModel(BaseModel):
         default="cover.jpg,cover.jpeg,cover.png,folder.jpg,folder.jpeg,folder.png,front.jpg,front.jpeg,front.png,*.png",
         description='同目录音乐封面匹配规则，按顺序选择，逗号分隔、大小写不敏感；留空禁用本地封面',
     )
+    ACOUSTID_API_KEY: str = Field(default="b1auxfOzAg", description='AcoustID 应用 API Key，用于查询本地音频的 Chromaprint 指纹')
     MUSIC_METADATA_TO_SIMPLIFIED: bool = Field(default=True, description='是否将识别到的音乐标题、艺术家、专辑等标准元数据转换为简体中文')
     MUSIC_ARTIST_CANONICAL_NAME: bool = Field(default=False, description='是否在音乐整理前按 MusicBrainz 规范艺名统一艺术家和专辑艺术家')
     MUSIC_ARTIST_NAME_FALLBACK: Literal["none", "zh_then_latin", "latin_then_zh"] = Field(
@@ -904,7 +905,6 @@ class ConfigModel(BaseModel):
     WORKFLOW_STATISTIC_SHARE: bool = Field(default=True, description='工作流数据共享')
 
     # 存储配置
-    RCLONE_SNAPSHOT_CHECK_FOLDER_MODTIME: bool = Field(default=True, description='对rclone进行快照对比时，是否检查文件夹的修改时间')
     OPENLIST_SNAPSHOT_CHECK_FOLDER_MODTIME: bool = Field(default=True, description='对OpenList进行快照对比时，是否检查文件夹的修改时间')
     ALIPAN_SNAPSHOT_CHECK_FOLDER_MODTIME: bool = Field(
         default=False,

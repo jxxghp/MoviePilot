@@ -6,9 +6,6 @@ ARG MOVIEPILOT_PYTHON_VERSION="3.14.7"
 FROM ghcr.io/astral-sh/uv:latest AS uv
 
 
-FROM rclone/rclone:latest AS rclone
-
-
 FROM python:${MOVIEPILOT_PYTHON_VERSION}-slim-trixie AS base
 
 
@@ -271,7 +268,6 @@ ENV LD_PRELOAD="/usr/local/lib/libjemalloc.so" \
     MALLOC_CONF="narenas:8,dirty_decay_ms:5000,muzzy_decay_ms:0" \
     MOVIEPILOT_DOCKER_SUPERVISOR="true"
 
-COPY --from=rclone /usr/local/bin/rclone /usr/bin/rclone
 
 # Python 运行环境
 COPY --from=prepare_venv --chmod=777 ${VENV_PATH} ${VENV_PATH}

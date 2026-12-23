@@ -101,7 +101,7 @@ def build_network_rules(
     rules = _build_network_proxy_rules(settings, github_proxy, pip_proxy)
     rules.extend(_build_metadata_module_rules(settings))
     rules.extend(_build_notification_module_rules())
-    rules.extend(_build_external_media_rules())
+    rules.extend(_build_external_media_rules(settings))
     rules.extend(_build_music_service_rules(settings))
     rules.extend(_build_configured_module_rules(settings))
     rules.extend(_build_fixed_service_rules(settings, github_proxy))
@@ -329,11 +329,21 @@ def _build_notification_module_rules() -> list[NetworkTestRule]:
     ]
 
 
-def _build_external_media_rules() -> list[NetworkTestRule]:
+def _build_external_media_rules(settings: SettingsReader) -> list[NetworkTestRule]:
     """
-    构建 AniList、IMDb 等外部媒体来源探测目标。
+    构建 AniList、IMDb 与 AcoustID 等外部媒体来源探测目标。
     """
     return [
+        NetworkTestRule(
+            id="acoustid_api",
+            name="AcoustID 音频识别",
+            icon="acoustid",
+            url=(f"https://api.acoustid.org/v2/lookup?client={settings('ACOUSTID_API_KEY', '')}&format=json"),
+            proxy=True,
+            allowed_redirect_prefixes=("https://api.acoustid.org/",),
+            module_ids=("AcoustIdModule",),
+            success_status_codes=(200, 400),
+        ),
         NetworkTestRule(
             id="anilist_api",
             name="AniList 番剧元数据",

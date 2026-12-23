@@ -139,14 +139,6 @@ def test_base_image_uses_refreshable_tag_and_upgrades_only_in_refresh_layer() ->
     assert "playwright" not in dockerfile.lower() and "chromium" not in dockerfile.lower()
 
 
-def test_rclone_image_uses_official_stable_channel() -> None:
-    """
-    rclone 使用官方稳定镜像，不固定用于应对扫描的临时 Beta。
-    """
-    dockerfile = DOCKERFILE.read_text(encoding="utf-8")
-    assert "FROM rclone/rclone:latest AS rclone" in dockerfile
-
-
 def test_release_audits_locked_runtime_dependencies_before_building() -> None:
     """
     正式版和 Beta 构建前必须分别审计两套锁定运行依赖。

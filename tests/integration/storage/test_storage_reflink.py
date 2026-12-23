@@ -12,7 +12,6 @@ from app.adapters.system.host import SystemUtils
 from app.modules.filemanager.module import FileManagerModule
 from app.modules.filemanager.storages import StorageBase
 from app.modules.filemanager.storages.local import LocalStorage
-from app.modules.filemanager.storages.rclone import Rclone
 from app.modules.filemanager.storages.smb import SMB as SmbStorage
 from app.schemas.file import FileItem
 
@@ -44,13 +43,10 @@ def test_local_storage_is_support_transtype_reflink() -> None:
 
 def test_remote_storages_do_not_support_reflink() -> None:
     """
-    测试非本地存储（如 SmbStorage 和 Rclone）的 is_support_transtype("reflink") 返回 False。
+    测试非本地存储（SmbStorage）的 is_support_transtype("reflink") 返回 False。
     """
     smb_storage = object.__new__(SmbStorage)
     assert smb_storage.is_support_transtype("reflink") is False
-
-    rclone_storage = object.__new__(Rclone)
-    assert rclone_storage.is_support_transtype("reflink") is False
 
 
 def test_storage_base_reflink_defaults_to_false(tmp_path: Path) -> None:

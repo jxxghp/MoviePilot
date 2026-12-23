@@ -215,7 +215,8 @@ def test_path_tiers_preserve_unresolved_diagnostics(monkeypatch, state):
     monkeypatch.setattr(chain, "recognize_media", Mock(return_value=pending))
     assert chain._recognize_music_meta_tier(meta, None, "标签") is pending
     plan = _music_path_plan(meta, MetaMusic(title="filename"), None)
-    assert next(plan).meta is meta
+    next(plan)
+    plan.send(None)
     with pytest.raises(StopIteration) as finished:
         plan.send(pending)
     assert finished.value.value is pending

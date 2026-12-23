@@ -27,6 +27,13 @@ class TransactionalPluginDataRepository:
         """
         self._async_session = async_session
 
+    async def get(self, plugin_id: str, key: str) -> JsonData:
+        """
+        在短事务内读取单个键并复制 JSON 值。
+        """
+        async with self._async_session() as session:
+            value = await PluginDataOper(session).async_get_data(plugin_id, key)
+            return cast(JsonData, deepcopy(value))
 
     async def list(self, plugin_id: str) -> dict[str, JsonData]:
         """

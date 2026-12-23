@@ -845,9 +845,10 @@ def test_save_subtitle_response_creates_missing_temp_directory(monkeypatch, tmp_
     assert storage_chain.uploaded_files
 
 
-def test_save_subtitle_response_accepts_zip_filename_from_header(monkeypatch, tmp_path):
+@pytest.mark.parametrize("archive_kind", ["zip", "rar"])
+def test_save_subtitle_response_uses_archive_filename_from_header(monkeypatch, tmp_path, archive_kind):
     """
-    PHP 下载链接应按响应头文件名识别 ZIP 字幕压缩包，而不是按 URL 后缀误拒绝。
+    PHP 下载链接按响应头识别 ZIP 或 RAR；RAR 解包使用用户提供的工具。
     """
     storage_chain = _FakeSubtitleStorageChain()
     temp_path = tmp_path / "temp"
@@ -855,10 +856,10 @@ def test_save_subtitle_response_accepts_zip_filename_from_header(monkeypatch, tm
 
     def fake_unpack_archive(archive_file, extract_dir, archive_format=None):
         """
-        按真实端口传入的独占目录构造ZIP解压结果。
+        按真实端口传入的独占目录构造归档解压结果。
         """
-        assert archive_format == "zip"
-        assert archive_file.suffix == ".zip"
+        assert archive_format == archive_kind
+        assert archive_file.suffix == f".{archive_kind}"
         assert extract_dir.is_relative_to(temp_path)
         extract_dir.mkdir(parents=True, exist_ok=True)
         extracted_subtitle = extract_dir / "Hypnosis_AKA_Saimin_(1999).srt"
@@ -881,9 +882,11 @@ def test_save_subtitle_response_accepts_zip_filename_from_header(monkeypatch, tm
         enclosure="https://audiences.me/downloadsubs.php?torrentid=666519&subid=2195",
     )
 
+    response = _FakeSubtitleResponseWithHeader()
+    response.headers = {"content-disposition": response.headers["content-disposition"].replace(".zip", f".{archive_kind}")}
     success, message, saved_files = chain._save_subtitle_response(
         subtitle=subtitle,
-        response=_FakeSubtitleResponseWithHeader(),
+        response=response,
         storage="local",
         target_dir=Path("/downloads"),
     )
@@ -895,7 +898,7 @@ def test_save_subtitle_response_accepts_zip_filename_from_header(monkeypatch, tm
     assert not list(temp_path.iterdir())
 
 
-@pytest.mark.parametrize("filename", ["error.html", "subtitle.rar", "subtitle.7z"])
+@pytest.mark.parametrize("filename", ["error.html", "subtitle.7z"])
 def test_save_subtitle_response_rejects_unsupported_filename_from_header(monkeypatch, tmp_path, filename):
     """
     响应头文件名不是字幕或支持的压缩包时，应继续拒绝保存。

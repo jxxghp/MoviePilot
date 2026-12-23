@@ -8,14 +8,12 @@ import pytest
 
 from app.modules.filemanager.storages.alipan import AliPan
 from app.modules.filemanager.storages.alist import Alist
-from app.modules.filemanager.storages.rclone import Rclone
 
 
 @pytest.mark.parametrize(
     ("storage_type", "setting_key"),
     [
         (Alist, "OPENLIST_SNAPSHOT_CHECK_FOLDER_MODTIME"),
-        (Rclone, "RCLONE_SNAPSHOT_CHECK_FOLDER_MODTIME"),
         (AliPan, "ALIPAN_SNAPSHOT_CHECK_FOLDER_MODTIME"),
     ],
 )

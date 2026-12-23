@@ -24,7 +24,7 @@ def _download_dirs() -> list[TransferDirectoryConf]:
     return [
         TransferDirectoryConf(name="Movies", priority=0, storage="local", download_path="/downloads/en"),
         TransferDirectoryConf(name="可心影视库", priority=1, storage="local", download_path="/downloads/movies"),
-        TransferDirectoryConf(name="动漫远程库", priority=2, storage="rclone", download_path="/media/anime"),
+        TransferDirectoryConf(name="动漫远程库", priority=2, storage="plugin-drive", download_path="/media/anime"),
         TransferDirectoryConf(name="/downloads/movies", priority=3, storage="local", download_path="/downloads/other"),
         TransferDirectoryConf(name="/legacy/movies", priority=4, storage="local", download_path="/downloads/legacy"),
         TransferDirectoryConf(name="重名目录", priority=5, storage="local", download_path="/downloads/dup-a"),
@@ -56,7 +56,7 @@ def test_alias_resolves_to_remote_root_uri():
     """
     远端目录别名解析为带存储前缀的根 URI，与 /download/paths 的 save_path 一致。
     """
-    assert validate_download_save_path("动漫远程库") == "rclone:/media/anime"
+    assert validate_download_save_path("动漫远程库") == "plugin-drive:/media/anime"
 
 
 @pytest.mark.usefixtures("download_dirs")
@@ -132,8 +132,8 @@ def test_blank_value_keeps_empty_path_error(value):
         ("foo/bar", "保存路径必须是绝对路径"),
         ("/downloads/../etc", "保存路径不能包含上级目录"),
         ("/not/configured", "保存路径不在允许的下载目录范围内"),
-        ("rclone:/nowhere", "保存路径不在允许的下载目录范围内"),
-        ("rclone:anime", "保存路径必须是绝对路径"),
+        ("plugin-drive:/nowhere", "保存路径不在允许的下载目录范围内"),
+        ("plugin-drive:anime", "保存路径必须是绝对路径"),
         ("C:Movies", "保存路径必须是 Windows 绝对路径"),
     ],
 )
@@ -183,7 +183,7 @@ def test_windows_save_path_keeps_configured_directory_boundary(value):
     ("storage", "root", "expected_storage"),
     [
         ("local", "/downloads/tv", "local"),
-        ("rclone", "/media/tv", "rclone"),
+        ("plugin-drive", "/media/tv", "plugin-drive"),
         ("local", "D:/Downloads", "local"),
         ("local", r"D:\Downloads", "local"),
     ],

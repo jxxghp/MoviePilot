@@ -494,3 +494,62 @@ def test_storage_normalizer_and_event_share_exact_saved_value(storage_service, c
     normalizer.assert_called_once()
     assert result.normalized_value == configuration.value
     assert all(item["normalized"] for item in configuration.value)
+
+
+def test_lite_retains_inactive_records_without_exposing_or_rebinding_them(
+    configuration, storage_service, monkeypatch,
+):
+    """
+    旧账号不进入设置、插件调用和事件；普通保存或事务修改后仍能用原身份恢复。
+    """
+    monkeypatch.setattr(storage_module, "get_configured_system_config", lambda: storage_service)
+    legacy = "rclone"
+    old = {"type": legacy, "id": "old-account", "config": {"token": "fixture"}, "extra": True}
+    configuration.value.insert(0, deepcopy(old))
+    key = SystemConfigKey.Storages
+    active = storage_service.get(key)
+    assert active == storage_service.get()[key.value]
+    assert [item["type"] for item in active] == ["smb", "smb", "local"]
+    assert not configuration.writes
+    assert not StorageModuleCallPolicy(legacy).is_valid
+    assert not StorageModuleCallPolicy("old-account").is_valid
+    assert not StorageHelper().get_storage(legacy).config
+    assert StorageModuleCallPolicy("plugin-drive").is_valid
+    result = storage_service.set_with_normalized_value(key, active)
+    assert result.normalized_value == active
+    assert old in configuration.value
+    previous, saved = storage_service.update_atomically_with_normalized_value(key, lambda items: (items, items[1:]))
+    assert previous == active and saved == active[1:]
+    assert old in configuration.value
+    with pytest.raises(ValueError, match="Lite"):
+        storage_service.set(key, [{"type": legacy}])
+    with pytest.raises(ValueError):
+        storage_service.set(key, [{"type": "smb", "id": "old-account"}])
+    assert old in configuration.value
+    storage_service.set(key, None)
+    assert configuration.value == [old]
+
+
+def test_lite_excludes_inactive_directory_sources_targets_and_modes(monkeypatch):
+    """
+    旧类型、稳定账号 ID、内嵌 URI 及已退役的整理方式不能成为下载、监控或整理目标。
+    """
+    from app.application.directory import DirectoryHelper, validate_download_save_path
+
+    records = [TransferDirectoryConf(download_path="/video", library_path="/media", **fields) for fields in (
+        {"storage": "rclone"}, {"storage": "old-account"}, {"library_storage": "old-account"},
+        {"transfer_type": "rclone_move"}, {"storage": "smb"}, {"storage": "plugin-drive"},
+        {"storage": "u115"}, {"storage": "alist"}, {"storage": "alistgo"}, {"storage": "alipan"},
+    )]
+    records.append(TransferDirectoryConf(download_path="rclone:/video", library_path="/media"))
+    monkeypatch.setattr(DirectoryHelper, "get_dirs", staticmethod(lambda: records))
+    monkeypatch.setattr(StorageHelper, "get_storagies", staticmethod(lambda: [
+        StorageConf(id="old-account", type="rclone"),
+    ]))
+    helper = DirectoryHelper()
+    assert helper.get_download_dirs() == helper.get_library_dirs() == records[4:-1]
+    assert len(helper.get_dirs()) == 11
+    with pytest.raises(ValueError, match="Lite"):
+        validate_download_save_path("rclone:/video")
+    with pytest.raises(ValueError):
+        validate_download_save_path("old-account:/video")

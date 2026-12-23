@@ -204,7 +204,7 @@ def _load_cue_text(path: Path) -> str:
 
 def _cue_mentions_audio(text: str, path: Path) -> bool:
     """
-    即使索引结构损坏，也保留 FILE 对当前音频的明确关联，避免误作单曲识别。
+    即使索引结构损坏，也保留 FILE 对当前音频的明确关联，避免错误回退指纹。
     """
     for line in text.splitlines():
         match = re.match(r'\s*FILE\s+(?:"([^"\r\n]+)"|(\S+))', line, re.IGNORECASE)
@@ -300,7 +300,7 @@ def _cue_reference_name(name: str) -> str:
 
 def _find_audio_cue(path: Path) -> Optional[tuple[Path, MusicCueSheet]]:
     """
-    以 FILE 引用定位关联 CUE，冲突或整轨损坏索引不能退回单曲识别。
+    以 FILE 引用定位关联 CUE，冲突或整轨损坏索引不能退回首曲指纹识别。
     """
     matches: list[tuple[Path, MusicCueSheet]] = []
     for candidate in _cue_candidates(path):

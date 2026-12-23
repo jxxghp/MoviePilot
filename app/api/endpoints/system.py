@@ -134,12 +134,12 @@ def _project_public_storages(value: Any) -> list[dict[str, Any]]:
     """
     if not isinstance(value, list):
         return []
-    from app.application.storage import normalize_storage_configurations
+    from app.application.storage import is_retired_storage, normalize_storage_configurations
 
     return [
         {"id": item["id"], "name": item.get("name") or item["type"], "type": item["type"]}
         for item in normalize_storage_configurations(value) or []
-        if isinstance(item, dict) and item.get("type")
+        if isinstance(item, dict) and item.get("type") and not is_retired_storage(item["type"])
     ]
 
 

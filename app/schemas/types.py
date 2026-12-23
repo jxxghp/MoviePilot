@@ -780,8 +780,6 @@ class StorageSchema(Enum):
     Alipan = "alipan"
     # 115 网盘
     U115 = "u115"
-    # Rclone 存储
-    Rclone = "rclone"
     # Alist 聚合存储
     Alist = "alist"
     # AlistGo 聚合存储
@@ -835,6 +833,8 @@ class OtherModulesType(Enum):
     Lrclib = "LRCLIB"
     # AMLL TTML 歌词
     Amll = "AMLL TTML"
+    # AcoustID 音频指纹
+    AcoustId = "AcoustID"
 
 
 class NameValueEnum(Enum):

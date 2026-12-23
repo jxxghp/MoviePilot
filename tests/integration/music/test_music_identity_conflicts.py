@@ -12,7 +12,9 @@ import pytest
 from mutagen.flac import FLAC
 
 from app.application.audio import AudioMetadataHelper
+from app.chain.acoustid import AcoustIdChain
 from app.chain.media import MediaChain
+from app.chain.media.path import _fingerprint_info_matches_evidence
 from app.chain.musicbrainz import MusicBrainzChain
 from app.domain.context import MusicInfo
 from app.domain.meta.metamusic import MetaMusic
@@ -185,6 +187,8 @@ def test_real_tags_keep_isrc_constraint_through_filename_fallback(tmp_path, monk
     chain = object.__new__(MediaChain)
     lookup = AsyncMock(side_effect=lambda **_kwargs: deepcopy(_recording())) if asynchronous else Mock(side_effect=lambda **_kwargs: deepcopy(_recording()))
     monkeypatch.setattr(chain, "async_recognize_media" if asynchronous else "recognize_media", lookup)
+    monkeypatch.setattr(AcoustIdChain, "async_identify_music_by_fingerprint" if asynchronous else "identify_music_by_fingerprint",
+                        AsyncMock(return_value=None) if asynchronous else Mock(return_value=None))
     monkeypatch.setattr(chain, "_async_music_album_dir_fallback" if asynchronous else "_music_album_dir_fallback",
                         AsyncMock(return_value=None) if asynchronous else Mock(return_value=None))
     monkeypatch.setattr(chain, "_async_finalize_recognition_result" if asynchronous else "_finalize_recognition_result",
@@ -193,3 +197,13 @@ def test_real_tags_keep_isrc_constraint_through_filename_fallback(tmp_path, monk
     assert info.media_id is None
     assert lookup.call_count == 2
     assert all(call.kwargs["meta"].isrc == ISRC for call in lookup.call_args_list)
+
+
+@pytest.mark.parametrize("title", ["Song", "Track 01"])
+def test_high_fingerprint_score_cannot_hide_isrc_conflict(title):
+    """
+    强指纹也须与实际标签的明确录音身份相容，占位曲名不能使ISRC被忽略。
+    """
+    tags = MetaMusic(title=title, artists=["Artist"], isrc=ISRC, duration=180)
+    info = _recording(duration=180)
+    assert not _fingerprint_info_matches_evidence(info, tags, MetaMusic(title="Song"), fingerprint_score=.99)

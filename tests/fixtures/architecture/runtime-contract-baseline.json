@@ -4383,6 +4383,25 @@
       "timeout_policy": "caller_budget",
       "version": 1
     },
+    "async_identify_music_by_fingerprint": {
+      "aggregation": "first_non_empty",
+      "error_policy": "isolate_provider",
+      "execution": "sync_or_async",
+      "family": "music",
+      "input_contract": "MusicFingerprintRequest",
+      "optional_parameters": [],
+      "plugin_short_circuit": true,
+      "public_to_plugins": true,
+      "required_parameters": [
+        "path"
+      ],
+      "result_contract": "str | None",
+      "result_shape": "string",
+      "supports_async": true,
+      "supports_sync": true,
+      "timeout_policy": "caller_budget",
+      "version": 1
+    },
     "async_match_doubaninfo": {
       "aggregation": "first_non_empty",
       "error_policy": "isolate_provider",
@@ -6249,6 +6268,25 @@
       "result_contract": "bool",
       "result_shape": "boolean",
       "supports_async": false,
+      "supports_sync": true,
+      "timeout_policy": "caller_budget",
+      "version": 1
+    },
+    "identify_music_by_fingerprint": {
+      "aggregation": "first_non_empty",
+      "error_policy": "isolate_provider",
+      "execution": "sync_or_async",
+      "family": "music",
+      "input_contract": "MusicFingerprintRequest",
+      "optional_parameters": [],
+      "plugin_short_circuit": true,
+      "public_to_plugins": true,
+      "required_parameters": [
+        "path"
+      ],
+      "result_contract": "str | None",
+      "result_shape": "string",
+      "supports_async": true,
       "supports_sync": true,
       "timeout_policy": "caller_budget",
       "version": 1
@@ -8914,10 +8952,10 @@
     }
   },
   "run_module": {
-    "call_count": 270,
+    "call_count": 272,
     "dynamic_call_count": 0,
     "dynamic_calls": [],
-    "method_count": 226,
+    "method_count": 228,
     "methods": {
       "anilist_credits": [
         {
@@ -9199,6 +9237,13 @@
       "async_get_media_auxiliary_info": [
         {
           "caller": "app.chain.media.auxiliary",
+          "count": 1,
+          "mode": "async"
+        }
+      ],
+      "async_identify_music_by_fingerprint": [
+        {
+          "caller": "app.chain.acoustid",
           "count": 1,
           "mode": "async"
         }
@@ -9775,6 +9820,13 @@
       "get_torrent_trackers": [
         {
           "caller": "app.chain.base",
+          "count": 1,
+          "mode": "sync"
+        }
+      ],
+      "identify_music_by_fingerprint": [
+        {
+          "caller": "app.chain.acoustid",
           "count": 1,
           "mode": "sync"
         }

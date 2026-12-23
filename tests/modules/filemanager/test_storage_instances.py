@@ -4,7 +4,6 @@
 
 import gc
 import importlib
-import io
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
@@ -15,11 +14,10 @@ from unittest.mock import Mock
 import pytest
 import smbclient
 
-from app.application.storage import StorageHelper, StorageModuleCallPolicy, normalize_storage_configurations
+from app.application.storage import StorageHelper, StorageModuleCallPolicy
 from app.foundation.singleton import Singleton
 from app.modules.filemanager.module import FileManagerModule
 from app.modules.filemanager.storages import alist as alist_module
-from app.modules.filemanager.storages import rclone as rclone_module
 from app.modules.filemanager.storages import smb as smb_module
 from app.modules.filemanager.storages.session import get_storage_session
 from app.runtime.events import Event
@@ -203,55 +201,6 @@ def test_smb_same_server_accounts_use_private_sdk_pools_and_close_independently(
     assert second._connected is True
     assert second.close() is True
     global_reset.assert_not_called()
-
-
-def test_rclone_instances_pin_config_in_commands_and_range_process(configurations, monkeypatch, tmp_path):
-    """
-    普通 CLI 和渐进读取都使用实例配置文件，新账号缺配置时不能回落到默认 MP。
-    """
-    configurations.extend([
-        StorageConf(id=f"storage-rclone-{suffix}", type="rclone", config={"filepath": str(tmp_path / f"{suffix}.conf")})
-        for suffix in ("a", "b")
-    ])
-    first, second = (rclone_module.Rclone(item.id) for item in configurations)
-    assert first._command_prefix() != second._command_prefix()
-    process = Mock(stdout=io.BytesIO(b"data"))
-    process.poll.return_value = 0
-    popen = Mock(return_value=process)
-    monkeypatch.setattr(rclone_module.subprocess, "Popen", popen)
-    stream = rclone_module._RcloneRangeStream("/movie", 4, command_prefix=second._command_prefix())
-    assert stream.read(4) == b"data"
-    assert popen.call_args.args[0][:3] == ["rclone", "--config", configurations[1].config["filepath"]]
-    with pytest.raises(ValueError, match="不能共用配置文件"):
-        second.set_config({"filepath": configurations[0].config["filepath"], "content": "must not write"})
-    assert not Path(configurations[0].config["filepath"]).exists()
-    configurations[1].config = {}
-    with pytest.raises(ValueError, match="未配置独立"):
-        second._command_prefix()
-
-
-@pytest.mark.parametrize("original_config", [None, {}, {"retained": "plugin metadata"}])
-def test_rclone_original_default_file_belongs_to_old_identity_after_reorder(configurations, original_config):
-    """
-    无 filepath 的原账号通过新宿主路由后仍使用默认文件，改序不把默认文件交给新实例。
-    """
-    original = [{"type": "rclone", "name": "existing", "config": original_config, "extra": {"keep": True}}]
-    before = deepcopy(original)
-    legacy = StorageConf(**normalize_storage_configurations(original)[0])
-    configurations.extend([legacy, StorageConf(id="storage-rclone-new", type="rclone")])
-    module = object.__new__(FileManagerModule)
-    module._storage_schemas = [rclone_module.Rclone]
-    select = module._FileManagerModule__get_storage_oper
-    assert select("rclone").storage == legacy.id
-    assert select("rclone")._command_prefix() == ["rclone"]
-    configurations.reverse()
-    assert select(legacy.id)._command_prefix() == ["rclone"]
-    with pytest.raises(ValueError, match="未配置独立"):
-        select("rclone")._command_prefix()
-    configurations.remove(legacy)
-    with pytest.raises(ValueError, match="未配置独立"):
-        rclone_module.Rclone(legacy.id)._command_prefix()
-    assert original == before
 
 
 def test_module_routes_exact_identity_and_retries_all_unconverged_owners(configurations, monkeypatch):

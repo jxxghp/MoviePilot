@@ -28,6 +28,17 @@ from app.schemas.types import StorageSchema, SystemConfigKey
 # ID 也用于 URI、监控和持久化任务，禁止路径或协议分隔符，并限制公开身份长度。
 _INSTANCE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}\Z")
 _GENERATED_ID_PREFIX = "storage-"
+# 完整版遗留的内置类型仅用于识别旧数据，避免旧路径交给其他账号或本地文件系统。
+_RETIRED_STORAGE_TYPES = frozenset({"rclone"})
+
+
+def is_retired_storage(storage_type: Optional[str]) -> bool:
+    """
+    判断是否为完整版本的内置存储标识，不限制其他插件自定义类型。
+    """
+    return (storage_type or "").casefold() in _RETIRED_STORAGE_TYPES
+
+
 _T = TypeVar("_T")
 _P = ParamSpec("_P")
 # 请求上下文只持有身份及类型；凭据始终从最新配置精确读取。
@@ -107,7 +118,7 @@ def normalize_storage_configurations(
     records = [_storage_record(item) for item in value]
     old = (normalize_storage_configurations(previous) or []) if previous is not None else []
     old_by_id = {item["id"]: item for item in old}
-    storage_types = {item.value for item in StorageSchema} | {
+    storage_types = set(_RETIRED_STORAGE_TYPES) | {item.value for item in StorageSchema} | {
         str(item["type"]) for item in records if item.get("type")
     }
     ordinals: dict[Optional[str], int] = defaultdict(int)
@@ -150,6 +161,26 @@ def _find_storage_record(
     )
 
 
+def _active_storages(value: Any) -> Optional[list[dict[str, Any]]]:
+    """
+    对读接口和配置事件仅提供可用实例，保持未配置与显式空列表的差异。
+    """
+    records = normalize_storage_configurations(value)
+    return None if records is None else [item for item in records if not is_retired_storage(item.get("type"))]
+
+
+def _restore_inactive_storages(value: Any, current: Any) -> Any:
+    """
+    在写锁内保留旧实例及凭据，禁止新配置覆盖其身份或重新启用退役类型。
+    """
+    if any(is_retired_storage(item.get("type")) for item in value or []):
+        raise ValueError("Lite 不支持该内置存储类型，请改用其他存储或本地挂载")
+    inactive = [item for item in current or [] if is_retired_storage(item.get("type"))]
+    if not inactive:
+        return value
+    return normalize_storage_configurations([*(value or []), *inactive])
+
+
 class StorageAwareSystemConfigService(SystemConfigService):
     """
     为通用配置端口补充存储身份读视图和事务内的旧客户端写入兼容。
@@ -161,12 +192,18 @@ class StorageAwareSystemConfigService(SystemConfigService):
         """
         value = super().get(key)
         if key == SystemConfigKey.Storages or key == SystemConfigKey.Storages.value:
-            return normalize_storage_configurations(value)
+            return _active_storages(value)
         if key is None and isinstance(value, dict) and SystemConfigKey.Storages.value in value:
-            return {**value, SystemConfigKey.Storages.value: normalize_storage_configurations(
-                value[SystemConfigKey.Storages.value],
-            )}
+            return {**value, SystemConfigKey.Storages.value: _active_storages(value[SystemConfigKey.Storages.value])}
         return value
+
+    def storage_identities(self) -> list[StorageConf]:
+        """
+        仅为旧任务解析保留退役实例的 ID 和类型，永不向调用方提供其连接配置。
+        """
+        records = normalize_storage_configurations(super().get(SystemConfigKey.Storages))
+        return [StorageConf(id=item["id"], type=item.get("type")) if is_retired_storage(item.get("type"))
+                else StorageConf(**item) for item in records or []]
 
     def normalize_value(self, key: Any, value: Any) -> Any:
         """
@@ -194,10 +231,12 @@ class StorageAwareSystemConfigService(SystemConfigService):
             """
             在锁内投影旧身份，并在提交前保留调用方省略的配置和扩展字段。
             """
-            result, value = mutation(normalize_storage_configurations(current))
-            return result, normalize_storage_configurations(value, previous=current)
+            result, value = mutation(_active_storages(current))
+            normalized = normalize_storage_configurations(value, previous=current)
+            return result, _restore_inactive_storages(normalized, current)
 
-        return super().update_atomically_with_normalized_value(key, reconcile)
+        result, stored = super().update_atomically_with_normalized_value(key, reconcile)
+        return result, _active_storages(stored)
 
     def _storage_mutation(
         self, key: Any, value: Any,
@@ -210,11 +249,12 @@ class StorageAwareSystemConfigService(SystemConfigService):
             返回实际保存的配置和变更状态，避免异步通知使用旧客户端的原始值。
             """
             normalized = self.normalize_value(key, normalize_storage_configurations(value, previous=current))
+            stored = _restore_inactive_storages(normalized, current)
             result = SystemConfigWriteResult(
-                changed=True if normalized != current else None,
+                changed=True if stored != current else None,
                 normalized_value=normalized,
             )
-            return result, normalized
+            return result, stored
 
         return mutate
 
@@ -484,7 +524,10 @@ class StorageHelper:
 
         旧数据的确定性 ID 仅存在于返回视图，读取不会迁移或重写数据库。
         """
-        value = get_configured_system_config().get(SystemConfigKey.Storages)
+        service = get_configured_system_config()
+        if isinstance(service, StorageAwareSystemConfigService):
+            return service.storage_identities()
+        value = service.get(SystemConfigKey.Storages)
         return [StorageConf(**item) for item in normalize_storage_configurations(value) or []]
 
     def get_storage(self, storage: str) -> Optional[StorageConf]:
@@ -658,6 +701,8 @@ class StorageModuleCallPolicy:
         """
         返回请求身份是否仍可选择提供方，已删除的绑定账号不得触发旧插件选择事件。
         """
+        if is_retired_storage(self.storage_type):
+            return False
         return self._valid and (not self._configured or any(
             item.id == self.storage_id and (item.type or item.id) == self.storage_type
             for item in StorageHelper.get_storagies()

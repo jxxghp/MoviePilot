@@ -53,4 +53,4 @@ print(json.dumps({{"loaded": loaded, "schemas": sorted(s.schema.value for s in s
 
     assert result["loaded"] == []
     # 按需导入不影响存储发现
-    assert {"smb", "u115"} <= set(result["schemas"])
+    assert set(result["schemas"]) == {"local", "smb", "u115", "alipan", "alist", "alistgo"}

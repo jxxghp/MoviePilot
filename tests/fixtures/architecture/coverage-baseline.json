@@ -3750,11 +3750,6 @@
       "percent": 70.04,
       "statements": 247
     },
-    "app/modules/filemanager/storages/rclone.py": {
-      "covered_lines": 118,
-      "percent": 34.6,
-      "statements": 341
-    },
     "app/modules/filemanager/storages/smb.py": {
       "covered_lines": 318,
       "percent": 62.85,

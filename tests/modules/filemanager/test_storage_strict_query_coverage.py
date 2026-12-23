@@ -12,7 +12,7 @@ from app.modules.filemanager.storages import StorageBase
 from app.schemas.exception import StorageQueryError
 
 # 在树存储模块，全部必须实现严格查询
-BUILTIN_STORAGE_MODULES = ["alipan", "alist", "local", "rclone", "smb", "u115"]
+BUILTIN_STORAGE_MODULES = ["alipan", "alist", "local", "smb", "u115"]
 
 
 def test_base_get_item_strict_fails_conservatively():

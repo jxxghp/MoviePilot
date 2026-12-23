@@ -538,7 +538,7 @@ def add(
     music_type: Annotated[MusicTargetEntityType | None, Body()] = None,
     allow_unrecognized: Annotated[bool, Body()] = False,
     downloader: Annotated[str | None, Body()] = None,
-    # 保存路径, 支持<storage>:<path>（如rclone:/MP, smb:/server/share/Movies）或已配置下载目录的名称（别名）
+    # 保存路径, 支持<storage>:<path>（如smb:/server/share/Movies）或已配置下载目录的名称（别名）
     save_path: Annotated[str | None, Body()] = None,
     current_user: ApiPrincipal = Depends(require_web_operation("download.add")),
 ) -> Any:

@@ -67,6 +67,7 @@ COMMON_ASSESSED_RULES = frozenset(
 # 但不再使用无法区分“未审查”和“已审查有缺口”的 legacy 状态。
 BASELINE_ASSESSED_MODULES = frozenset(
     {
+        "acoustid",
         "amll",
         "anilist",
         "discord",

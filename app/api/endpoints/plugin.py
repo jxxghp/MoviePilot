@@ -45,7 +45,7 @@ from app.application.plugin.catalog import (
     get_plugin_catalog_query,
 )
 from app.application.plugin.config import PluginConfigCommand
-from app.application.plugin.data import PluginDataSummaryService
+from app.application.plugin.data import PluginDataQueryService, PluginDataSummaryService
 from app.application.plugin.folders import remove_plugin_from_folders
 from app.application.plugin.gateway import get_plugin_install_service
 from app.application.plugin.management import (
@@ -965,6 +965,31 @@ async def plugin_capabilities(
             services=services,
         ),
     )
+
+
+@router.get(
+    "/runtime/{plugin_id}/data",
+    summary="查询插件持久化数据",
+    response_model=_SchemaResponse[_SchemaJsonObject],
+)
+async def plugin_data(
+    plugin_id: str,
+    key: Optional[str] = None,
+    max_chars: Optional[int] = None,
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    runtime: HostRuntime = Depends(get_host_runtime),
+) -> _SchemaResponse[Any]:
+    """
+    读取插件单键或全部持久化数据，并对大结果进行裁剪。
+    """
+    try:
+        data = await PluginDataQueryService(
+            runtime.plugin_data,
+            get_plugin_snapshot,
+        ).query(plugin_id, key=key, max_chars=max_chars)
+    except ValueError as error:
+        return _SchemaResponse(success=False, message=str(error))
+    return _SchemaResponse(success=True, data=data)
 
 
 @router.get(

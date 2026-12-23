@@ -10,7 +10,6 @@ import pytest
 
 from app import schemas
 from app.modules.filemanager.storages.alipan import AliPan
-from app.modules.filemanager.storages.rclone import Rclone
 from app.modules.filemanager.storages.u115 import U115Pan
 
 PAYLOAD = b"safe-download\n"
@@ -126,20 +125,6 @@ class _FakeU115RequestUtils:
         return _FakeU115Stream(self._payload)
 
 
-class _FakeRcloneProcess:
-    """
-    模拟 rclone 子进程。
-    """
-
-    stdout: list[str] = []
-
-    def wait(self) -> int:
-        """
-        返回成功退出码。
-        """
-        return 0
-
-
 @pytest.mark.parametrize(
     ("name", "expected"),
     [
@@ -154,7 +139,7 @@ def test_build_download_path_strips_remote_directory_segments(
     """
     本地下载路径应剥离远端文件名中的目录片段。
     """
-    storage = Rclone()
+    storage = object.__new__(AliPan)
     fileitem = schemas.FileItem(path=f"/remote/{expected}", name=name)
 
     local_path = storage._build_download_path(fileitem, tmp_path)
@@ -170,7 +155,7 @@ def test_build_download_path_rejects_unsafe_filename(
     """
     本地下载路径应拒绝无法安全落盘的文件名。
     """
-    storage = Rclone()
+    storage = object.__new__(AliPan)
     fileitem = schemas.FileItem(path="/remote/proof.txt", name=name)
 
     assert storage._build_download_path(fileitem, tmp_path) is None
@@ -260,39 +245,3 @@ def test_u115_download_writes_sanitized_filename(tmp_path: Path) -> None:
     assert request_utils.requests == [
         ("https://example.invalid/proof.txt", True),
     ]
-
-
-def test_rclone_download_uses_sanitized_target_path(tmp_path: Path) -> None:
-    """
-    rclone 下载应把清洗后的本地路径传给 copyto。
-    """
-    storage = Rclone()
-    fileitem = schemas.FileItem(
-        storage="rclone",
-        type="file",
-        path="/remote/proof.txt",
-        name="../proof.txt",
-        size=len(PAYLOAD),
-    )
-    captured_cmd: dict[str, list[str]] = {}
-
-    def fake_popen(cmd: list[str], *args: object, **kwargs: object) -> _FakeRcloneProcess:
-        """
-        记录规范化后的 Rclone 下载命令并返回内存进程替身。
-        """
-        captured_cmd["cmd"] = cmd
-        return _FakeRcloneProcess()
-
-    with (
-        patch(
-            "app.modules.filemanager.storages.rclone.transfer_process",
-            return_value=_noop_progress,
-        ),
-        patch("app.modules.filemanager.storages.rclone.subprocess.Popen", side_effect=fake_popen),
-    ):
-        result = storage.download(fileitem, path=tmp_path)
-
-    expected_path = tmp_path / "proof.txt"
-    assert result == expected_path
-    assert captured_cmd["cmd"][-1] == str(expected_path)
-    assert expected_path.resolve().relative_to(tmp_path.resolve()) == Path("proof.txt")

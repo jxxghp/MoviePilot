@@ -138,7 +138,7 @@ class StorageConf(BaseModel):
     model_config = _ConfigDict(extra="allow")
 
     id: Optional[str] = Field(default=None, description="不可变存储实例 ID；旧配置允许缺省，本地固定为 local")
-    type: Optional[str] = Field(default=None, description="存储提供方类型，如 local/alipan/u115/rclone/alist/alistgo/smb 或插件类型")
+    type: Optional[str] = Field(default=None, description="存储提供方类型，如 local/alipan/u115/alist/alistgo/smb 或插件类型")
     name: Optional[str] = Field(default=None, description="名称")
     config: Optional[dict[str, Any]] = Field(default_factory=dict, description="配置")
 

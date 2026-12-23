@@ -246,7 +246,7 @@ def test_concurrent_actions_do_not_share_alias_scope(accounts, monkeypatch):
 
 def test_remote_music_workflow_does_not_read_local_same_named_path(accounts, monkeypatch, tmp_path):
     """
-    远端音频仅以远端名称识别，不能读取本机同路径文件的标签。
+    远端音频仅以远端名称识别，不能读取本机同路径文件的标签或指纹。
     """
     path = tmp_path / "Remote Artist - Remote Song.flac"
     path.write_bytes(b"unrelated local file")

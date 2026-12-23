@@ -29,7 +29,7 @@ from app.application.configuration import (
     get_configured_system_config,
 )
 from app.application.database import AsyncDatabaseExecutor
-from app.application.storage import StorageAwareSystemConfigService, StorageHelper, StorageSnapshot
+from app.application.storage import StorageAwareSystemConfigService, StorageHelper, StorageSnapshot, is_retired_storage
 from app.domain.context import MediaInfo, MusicInfo
 from app.runtime.log import logger
 from app.schemas.category import ClassificationPolicy
@@ -444,11 +444,34 @@ class DirectoryHelper:
             return []
         return [_SchemaTransferDirectoryConf(**d) for d in dir_confs]
 
+    def get_active_dirs(self) -> List[_SchemaTransferDirectoryConf]:
+        """
+        仅向任务、监控和路径选择提供可用目录；管理界面仍可读取旧目录并手工改配。
+        """
+        active = []
+        snapshot = self._storage_snapshot
+        for directory in self.get_dirs():
+            references = {
+                directory.storage or "local", directory.library_storage or "local",
+                _SchemaFileURI.split_uri(directory.download_path or "")[0],
+                _SchemaFileURI.split_uri(directory.library_path or "")[0],
+            } - {"local", "smb"}
+            if references:
+                snapshot = snapshot or StorageSnapshot.capture()
+                if any(is_retired_storage(snapshot.get_type(ref)) for ref in references):
+                    logger.warn(f"Lite 已停用 Rclone 目录：{directory.name or directory.download_path}，请重新配置存储")
+                    continue
+            if (directory.transfer_type or "").startswith("rclone_"):
+                logger.warn(f"Lite 已停用旧整理方式：{directory.transfer_type}，请重新配置目录")
+                continue
+            active.append(directory)
+        return active
+
     def get_download_dirs(self) -> List[_SchemaTransferDirectoryConf]:
         """
         获取所有下载目录
         """
-        return sorted([d for d in self.get_dirs() if d.download_path], key=lambda x: x.priority or 0)
+        return sorted([d for d in self.get_active_dirs() if d.download_path], key=lambda x: x.priority or 0)
 
     def get_download_dir(self, media: Optional[DirectoryMedia]) -> Optional[_SchemaTransferDirectoryConf]:
         """
@@ -553,7 +576,7 @@ class DirectoryHelper:
         """
         获取所有媒体库目录
         """
-        return sorted([d for d in self.get_dirs() if d.library_path], key=lambda x: x.priority or 0)
+        return sorted([d for d in self.get_active_dirs() if d.library_path], key=lambda x: x.priority or 0)
 
     def get_local_library_dirs(self) -> List[_SchemaTransferDirectoryConf]:
         """
@@ -638,7 +661,7 @@ class DirectoryHelper:
         :param src_path: 源目录，有值时直接匹配
         :param dest_path: 目标目录，有值时直接匹配
         """
-        dirs = self.get_dirs()
+        dirs = self.get_active_dirs()
         if self._storage_snapshot is not None:
             dirs = [self._storage_snapshot.bind_directory(directory) for directory in dirs]
             references = self._storage_snapshot.references
@@ -1102,6 +1125,8 @@ def validate_download_save_path(save_path: str) -> str:
     :return: 可直接传给下载接口的规范化保存目录
     """
     value = str(save_path or "").strip()
+    if is_retired_storage(_split_file_uri(value)[0]):
+        raise ValueError("Lite 不支持该存储，请重新选择下载目录")
     download_dirs = DirectoryHelper().get_download_dirs()
     try:
         return _validate_download_save_path_value(value, download_dirs)

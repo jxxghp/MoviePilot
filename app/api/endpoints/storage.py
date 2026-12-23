@@ -27,7 +27,7 @@ from app.api.response import (
 )
 from app.application.configuration import get_api_runtime_config_snapshot, get_configured_system_config
 from app.application.directory import DirectoryHelper
-from app.application.storage import StorageHelper
+from app.application.storage import StorageHelper, is_retired_storage
 from app.chain.media import MediaChain
 from app.chain.storage import StorageChain
 from app.chain.transfer.facade import TransferChain
@@ -50,7 +50,6 @@ _STORAGE_CATALOG_META = {
     StorageSchema.Local.value: ("本地", "mdi-folder-multiple-outline", False),
     StorageSchema.Alipan.value: ("阿里云盘", "mdi-cloud-outline", True),
     StorageSchema.U115.value: ("115网盘", "mdi-cloud-outline", True),
-    StorageSchema.Rclone.value: ("RClone", "mdi-server-network-outline", True),
     StorageSchema.Alist.value: ("OpenList", "mdi-server-network-outline", True),
     StorageSchema.AlistGo.value: ("AList", "mdi-server-network-outline", True),
     StorageSchema.SMB.value: ("SMB网络共享", "mdi-folder-network-outline", True),
@@ -139,7 +138,7 @@ def storage_options(
     return [
         _SchemaStorageOption(id=storage.id, name=storage.name or storage.type or "", type=storage.type or "")
         for storage in StorageHelper.get_storagies()
-        if storage.type
+        if storage.type and not is_retired_storage(storage.type)
     ]
 
 
@@ -182,7 +181,7 @@ def storage_catalog(
     """
     catalog = dict(_STORAGE_CATALOG_META)
     for storage in StorageHelper.get_storagies():
-        if storage.type and storage.type not in catalog:
+        if storage.type and not is_retired_storage(storage.type) and storage.type not in catalog:
             catalog[storage.type] = (storage.type, "mdi-cloud-outline", True)
     return [
         _SchemaStorageCatalogOption(

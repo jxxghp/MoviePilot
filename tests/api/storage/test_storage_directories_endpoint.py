@@ -54,7 +54,8 @@ def test_storage_options_excludes_connection_configuration() -> None:
     """
     storages = [
         StorageConf(id="local", type="local", name="本地", config={"path": "/secret"}),
-        StorageConf(id="storage-rclone-a", type="rclone", name="网盘", config={"password": "secret"}),
+        StorageConf(id="storage-rclone-a", type="rclone", name="旧实例"),
+        StorageConf(id="storage-alipan-a", type="alipan", name="网盘", config={"password": "secret"}),
     ]
 
     with patch(
@@ -65,7 +66,7 @@ def test_storage_options_excludes_connection_configuration() -> None:
 
     assert [item.model_dump() for item in response] == [
         {"id": "local", "name": "本地", "type": "local"},
-        {"id": "storage-rclone-a", "name": "网盘", "type": "rclone"},
+        {"id": "storage-alipan-a", "name": "网盘", "type": "alipan"},
     ]
 
 

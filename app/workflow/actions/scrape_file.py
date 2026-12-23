@@ -81,7 +81,7 @@ class ScrapeFileAction(BaseAction):
             mediachain = MediaChain()
             media_context: Context | None
             if fileitem.storage != "local" and mediachain.is_audio_path(fileitem.path):
-                # 远端同名路径不能读取本机音频标签。
+                # 远端同名路径不能读取本机音频标签或指纹。
                 meta = mediachain.read_path_meta(fileitem.path, storage=fileitem.storage)
                 media_context = Context(meta_info=meta, media_info=mediachain.recognize_by_meta(meta, obtain_images=True))
             else:

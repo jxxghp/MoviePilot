@@ -155,8 +155,10 @@ registered = {f"/api/v1{spec.prefix}{route.path}" for spec in API_V1_ROUTER_SPEC
 registered.update(route.path for route in app.routes if hasattr(route, "path"))
 assert {"/api/v1/dashboard/schedule2", "/api/v1/github/community"} <= registered
 assert "COMMUNITY_MEDALS_ENABLE" in Settings.model_fields
-paths = sorted(path for path in registered if path == "/api/v1/plugin/runtime/{plugin_id}/data" or
-               any(path == prefix or path.startswith(prefix + "/") for prefix in retired))
+assert "/api/v1/plugin/runtime/{plugin_id}/data" in registered
+paths = sorted(path for path in registered if any(
+    path == prefix or path.startswith(prefix + "/") for prefix in retired
+))
 fields = sorted(name for name in Settings.model_fields if name.startswith(("AI_AGENT_", "APP_AGENT_", "AI_RECOMMEND", "LLM_", "MCP_")))
 keys = sorted(item.name for item in SystemConfigKey if item.name.lower().startswith(("aiagent", "agent", "llm", "mcp")))
 print(json.dumps({"paths": paths, "fields": fields, "keys": keys,
