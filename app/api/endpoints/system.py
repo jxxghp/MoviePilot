@@ -18,6 +18,7 @@ from fastapi.responses import StreamingResponse
 from app.adapters.web.security.access import verify_apitoken, verify_resource_token, verify_token
 from app.api.context import get_host_runtime
 from app.api.dependencies.auth import (
+    agent_access_allowed,
     get_current_active_superuser,
     get_current_active_superuser_async,
     get_current_active_user_async,
@@ -571,14 +572,10 @@ async def get_user_global_setting(
         }
     )
     agent_enabled = bool(runtime_settings.get("AI_AGENT_ENABLE"))
-    if agent_enabled and runtime_settings.get("AI_AGENT_ADMIN_ONLY", True):
-        agent_enabled = bool(
-            current_user.is_superuser
-            or (
-                getattr(current_user, "authorization_id", None)
-                and (getattr(current_user, "permissions", None) or {}).get("agent_chat") is True
-            )
-        )
+    if agent_enabled and not agent_access_allowed(
+        current_user, admin_only=bool(runtime_settings.get("AI_AGENT_ADMIN_ONLY", True))
+    ):
+        agent_enabled = False
     info["AI_AGENT_ENABLE"] = agent_enabled
     # 智能助手不可用时，智能推荐及语音能力强制返回False
     if not agent_enabled:

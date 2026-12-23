@@ -409,7 +409,7 @@ class _AgentRuntimeSettings:
 @pytest.mark.asyncio
 async def test_agent_admin_only_gates_user_global_agent_flags(monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    AI_AGENT_ADMIN_ONLY 开启时普通网页用户拿不到助手与相关能力，超管和渠道 agent_chat 成员可用。
+    AI_AGENT_ADMIN_ONLY 开启时无权限网页用户拿不到助手，超管、管理权限中的智能助手用户和渠道 agent_chat 成员可用。
     """
     from types import SimpleNamespace
 
@@ -431,6 +431,9 @@ async def test_agent_admin_only_gates_user_global_agent_flags(monkeypatch: pytes
         SimpleNamespace(is_superuser=True, is_active=True),
         SimpleNamespace(
             is_superuser=False, is_active=True, authorization_id="member-1", permissions={"agent_chat": True}
+        ),
+        SimpleNamespace(
+            is_superuser=False, is_active=True, permissions={"manage": True, "features": {"manage.agent": True}}
         ),
     ):
         response = await get_user_global_setting(current_user=current_user, runtime=runtime)

@@ -27,6 +27,7 @@ from app.domain.authorization import (
     AUTHORIZATION_SCOPES,
     CHANNEL_OPERATION_SCOPES,
     CHANNEL_PUBLIC_OPERATIONS,
+    has_web_permission,
 )
 from app.schemas.channel import InteractionPolicy
 from app.schemas.message import Message
@@ -41,6 +42,13 @@ class ChannelAuthorizationConflict(ValueError):
     """
     界面版本或选中成员状态发生变化，整批操作需要重新读取后确认。
     """
+
+
+def has_web_agent_permission(permissions: Any) -> bool:
+    """
+    判断普通网页用户是否具备管理权限中的智能助手功能。
+    """
+    return has_web_permission(False, permissions, "manage", "manage.agent")
 
 
 @dataclass(frozen=True, slots=True)

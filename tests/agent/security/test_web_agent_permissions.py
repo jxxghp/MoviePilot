@@ -584,21 +584,33 @@ def test_channel_download_history_uses_current_owner_after_web_permission_merge(
 
 def test_agent_access_gate_follows_admin_only_and_channel_scope(monkeypatch) -> None:
     """
-    AI 助手访问校验：超管与具备 agent_chat 的渠道成员放行，普通网页用户受管理员开关控制。
+    AI 助手访问校验：超管与具备 agent_chat 的渠道成员放行，普通网页用户受管理员开关和智能助手权限控制。
     """
     from app.api.dependencies.auth import agent_access_allowed, ensure_agent_access, require_agent_access_async
 
     regular = SimpleNamespace(is_superuser=False, is_active=True)
+    web_manager = SimpleNamespace(
+        is_superuser=False,
+        is_active=True,
+        permissions={"manage": True, "features": {"manage.agent": True}},
+    )
+    web_manager_blocked = SimpleNamespace(
+        is_superuser=False,
+        is_active=True,
+        permissions={"manage": True, "features": {"manage.agent": False}},
+    )
     channel_member = SimpleNamespace(
         is_superuser=False, is_active=True, authorization_id="member-1", permissions={"agent_chat": False}
     )
     monkeypatch.setattr("app.api.dependencies.auth.get_runtime_setting", lambda key, default=None: True)
     assert agent_access_allowed(SimpleNamespace(is_superuser=True)) is True
     assert agent_access_allowed(regular) is False
+    assert agent_access_allowed(web_manager) is True
+    assert agent_access_allowed(web_manager_blocked) is False
     assert agent_access_allowed(channel_member) is False
     with pytest.raises(HTTPException) as error:
         ensure_agent_access(regular)
-    assert error.value.status_code == 403 and "仅管理员" in error.value.detail
+    assert error.value.status_code == 403 and "未获授权" in error.value.detail
     with pytest.raises(HTTPException) as error:
         ensure_agent_access(channel_member)
     assert error.value.status_code == 403 and "渠道成员" in error.value.detail
@@ -657,15 +669,18 @@ def test_agent_resource_access_gate(monkeypatch) -> None:
 
 def test_web_execution_user_requires_superuser_when_admin_only(monkeypatch) -> None:
     """
-    网页渠道的任务执行账号在管理员开关开启时必须为超管，其他渠道不受该开关影响。
+    网页渠道的任务执行账号在管理员开关开启时需为超管或具备智能助手权限，其他渠道不受该开关影响。
     """
     from app.agent.identity import AgentIdentityError, require_execution_user
 
     user = SimpleNamespace(id=7, is_active=True, is_superuser=False, notification_identity="alice-identity")
     users = SimpleNamespace(async_get_by_id=AsyncMock(return_value=user))
     monkeypatch.setattr("app.agent.identity.get_runtime_setting", lambda key, default=None: True)
-    with pytest.raises(AgentIdentityError, match="仅管理员可用"):
+    with pytest.raises(AgentIdentityError, match="未获授权"):
         asyncio.run(require_execution_user(users, 7, "alice-identity", channel="WebAgent"))
+    user.permissions = {"manage": True, "features": {"manage.agent": True}}
+    assert asyncio.run(require_execution_user(users, 7, "alice-identity", channel="WebAgent")).id == 7
+    user.permissions = None
     assert asyncio.run(require_execution_user(users, 7, "alice-identity", channel="Telegram")).id == 7
     monkeypatch.setattr("app.agent.identity.get_runtime_setting", lambda key, default=None: False)
     assert asyncio.run(require_execution_user(users, 7, "alice-identity", channel="WebAgent")).id == 7

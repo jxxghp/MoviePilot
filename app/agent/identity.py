@@ -6,6 +6,7 @@ Agent 渠道绑定与自主任务执行账号的解析。
 
 from typing import cast
 
+from app.application.security.authorization import has_web_agent_permission
 from app.application.security.user import ChainUserRepository, UserSnapshot
 from app.runtime.settings import get_runtime_setting
 from app.schemas.types import NotificationChannel
@@ -105,9 +106,11 @@ async def require_execution_user(
     if not user.is_active:
         raise AgentIdentityError("任务执行账号已停用，请联系管理员启用后重试。")
     if channel in {NotificationChannel.Web.value, NotificationChannel.WebAgent.value} and (
-        get_runtime_setting("AI_AGENT_ADMIN_ONLY", True) and not user.is_superuser
+        get_runtime_setting("AI_AGENT_ADMIN_ONLY", True)
+        and not user.is_superuser
+        and not has_web_agent_permission(getattr(user, "permissions", None))
     ):
-        raise AgentIdentityError("AI 助手当前仅管理员可用，请联系管理员")
+        raise AgentIdentityError("当前账号未获授权使用 AI 助手，请联系管理员")
     return user
 
 

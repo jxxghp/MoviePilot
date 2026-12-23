@@ -124,6 +124,7 @@ WEB_PERMISSION_FEATURE_LABELS = {
     "manage.history": "历史记录",
     "manage.filemanager": "文件管理",
     "manage.site": "站点管理",
+    "manage.agent": "智能助手",
 }
 
 # 订阅媒体类型与功能级权限键的映射。
