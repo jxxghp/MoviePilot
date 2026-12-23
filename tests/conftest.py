@@ -362,9 +362,6 @@ def configure_plugin_system_services():
                 catalog_factory=lambda mapper: (
                     plugin_manager_module._plugin_catalog_factory(mapper)
                 ),
-                import_preparer=lambda **kwargs: (
-                    plugin_manager_module._legacy_plugin_import_preparer(**kwargs)
-                ),
                 import_scanner=lambda **kwargs: (
                     plugin_manager_module._legacy_import_scanner(**kwargs)
                 ),

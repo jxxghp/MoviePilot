@@ -474,6 +474,35 @@ def test_bootstrap_is_retried_after_a_transient_persistence_failure():
     assert len(reads) == reads_after_success
 
 
+def test_failed_clone_import_releases_modules_and_preserves_source(tmp_path, monkeypatch):
+    """
+    分身缺少可选依赖时，清除半加载的包和子模块，并恢复源插件的导入身份。
+    """
+    import app.plugins as plugin_package
+
+    source_dir = tmp_path / "optionalplugin"
+    source_dir.mkdir()
+    (source_dir / "state.py").write_text("ready = True\n", encoding="utf-8")
+    (source_dir / "__init__.py").write_text(
+        "from . import state\nimport missing_lite_plugin_dependency\n", encoding="utf-8",
+    )
+    source = ModuleType("app.plugins.optionalplugin")
+    monkeypatch.setitem(sys.modules, source.__name__, source)
+    monkeypatch.setattr(plugin_package, "optionalplugin", source, raising=False)
+    monkeypatch.setitem(sys.modules, "missing_lite_plugin_dependency", None)
+    log = MagicMock()
+    loader = PluginLoader(plugins_root=tmp_path, import_scanner=MagicMock(), log=log)
+    instance = PluginInstance(instance_id="OptionalPluginWork", source_plugin_id="OptionalPlugin")
+    validator = MagicMock()
+
+    assert loader.load_instance(instance, validator) == []
+    validator.assert_not_called()
+    assert "missing_lite_plugin_dependency" in log.error.call_args.args[0]
+    assert sys.modules[source.__name__] is plugin_package.optionalplugin is source
+    assert "app.plugins.optionalpluginwork" not in sys.modules
+    assert "app.plugins.optionalpluginwork.state" not in sys.modules
+
+
 def test_loader_executes_each_instance_in_an_isolated_module_namespace(
     tmp_path,
     monkeypatch,
@@ -497,7 +526,6 @@ def test_loader_executes_each_instance_in_an_isolated_module_namespace(
     )
     loader = PluginLoader(
         plugins_root=tmp_path,
-        import_preparer=lambda **_kwargs: None,
         import_scanner=lambda **_kwargs: None,
         log=_logger(),
     )
@@ -575,7 +603,6 @@ def test_loader_keeps_instance_package_for_delayed_relative_imports(
     )
     loader = PluginLoader(
         plugins_root=tmp_path,
-        import_preparer=lambda **_kwargs: None,
         import_scanner=lambda **_kwargs: None,
         log=_logger(),
     )
@@ -700,7 +727,6 @@ def test_loader_gives_submodule_handlers_of_each_instance_distinct_registry_keys
 
     loader = PluginLoader(
         plugins_root=tmp_path,
-        import_preparer=lambda **_kwargs: None,
         import_scanner=lambda **_kwargs: None,
         log=_logger(),
     )
@@ -773,7 +799,6 @@ def test_loader_runtime_gate_only_rejects_explicit_incompatible_declarations(
     }
     loader = PluginLoader(
         plugins_root=tmp_path,
-        import_preparer=lambda **_kwargs: None,
         import_scanner=lambda **_kwargs: None,
         runtime_declaration=lambda plugin_id: declarations.get(plugin_id, {}),
         log=_logger(),
@@ -821,7 +846,6 @@ def test_loader_marks_incompatible_runtime_status_when_skipping(
     statuses: dict[str, PluginRuntimeStatus] = {}
     loader = PluginLoader(
         plugins_root=tmp_path,
-        import_preparer=lambda **_kwargs: None,
         import_scanner=lambda **_kwargs: None,
         runtime_status_writer=statuses.__setitem__,
         runtime_declaration=lambda plugin_id: (

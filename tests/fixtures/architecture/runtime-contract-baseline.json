@@ -288,26 +288,12 @@
         "replacement": "app.application.audio",
         "target": "app.application.audio"
       },
-      "app.helper.browser": {
-        "introduced": "v3.0.0",
-        "is_package": false,
-        "owner": "adapters",
-        "replacement": "app.adapters.network.browser",
-        "target": "app.adapters.network.browser"
-      },
       "app.helper.cloudflare": {
         "introduced": "v3.0.0",
         "is_package": false,
         "owner": "adapters",
         "replacement": "app.adapters.network.cloudflare",
         "target": "app.adapters.network.cloudflare"
-      },
-      "app.helper.cookie": {
-        "introduced": "v3.0.0",
-        "is_package": false,
-        "owner": "application",
-        "replacement": "app.application.security.cookie",
-        "target": "app.application.security.cookie"
       },
       "app.helper.cookiecloud": {
         "introduced": "v3.0.0",
@@ -322,13 +308,6 @@
         "owner": "application",
         "replacement": "app.application.directory",
         "target": "app.application.directory"
-      },
-      "app.helper.display": {
-        "introduced": "v3.0.0",
-        "is_package": false,
-        "owner": "adapters",
-        "replacement": "app.adapters.system.display",
-        "target": "app.adapters.system.display"
       },
       "app.helper.doh": {
         "introduced": "v3.0.0",
@@ -10778,53 +10757,6 @@
   },
   "sdk_exports": {
     "app.sdk": [],
-    "app.sdk.browser": [
-      {
-        "kind": "import",
-        "name": "BrowserOperationTimeoutError",
-        "target": "app.runtime.browser.BrowserOperationTimeoutError"
-      },
-      {
-        "kind": "import",
-        "name": "BrowserQueueCancelledError",
-        "target": "app.runtime.browser.BrowserQueueCancelledError"
-      },
-      {
-        "kind": "import",
-        "name": "BrowserQueueStatus",
-        "target": "app.runtime.browser.BrowserQueueStatus"
-      },
-      {
-        "kind": "FunctionDef",
-        "name": "browser_context",
-        "target": ""
-      },
-      {
-        "kind": "AsyncFunctionDef",
-        "name": "browser_context_async",
-        "target": ""
-      },
-      {
-        "kind": "import",
-        "name": "browser_request",
-        "target": "app.runtime.browser.browser_request"
-      },
-      {
-        "kind": "import",
-        "name": "get_browser_queue_status",
-        "target": "app.runtime.browser.get_browser_queue_status"
-      },
-      {
-        "kind": "FunctionDef",
-        "name": "launch_browser_context",
-        "target": ""
-      },
-      {
-        "kind": "AsyncFunctionDef",
-        "name": "launch_browser_context_async",
-        "target": ""
-      }
-    ],
     "app.sdk.cache": [
       {
         "kind": "import",

@@ -252,7 +252,6 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     "site.userdata": (("manage", "manage.site"),),
     "site.userdata.refresh": (("manage", "manage.site"),),
     "site.userdata.latest": (("manage", "manage.site"),),
-    "site.cookie.update": (("manage", "manage.site"),),
     "site.cookie.set": (("manage", "manage.site"),),
     "site.priorities.update": (("manage", "manage.site"),),
     "site.category": (("manage", "manage.site"),),

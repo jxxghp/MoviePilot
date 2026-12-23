@@ -47,7 +47,7 @@ def boundary(monkeypatch):
     request = Mock(get_res=Mock(return_value=_response(PROFILE)))
     parser = hdarea.HDAreaSiteUserInfo(
         site_name="高清视界", url="https://hdarea.club/", site_cookie="unused-cookie", apikey=" synthetic-key ",
-        token="unused-token", request_utils=request, ua="HDArea-Test", proxy=True, emulate=True,
+        token="unused-token", request_utils=request, ua="HDArea-Test", proxy=True,
     )
     return parser, request
 
@@ -72,7 +72,7 @@ def test_profile_uses_one_key_only_get_and_maps_aggregate_fields(boundary):
     )
     request.close.assert_called_once()
     request.get_res.return_value.close.assert_called_once()
-    assert parser._emulate is False and parser._site_cookie is None
+    assert parser._site_cookie is None
 
 
 def test_profile_honors_configured_api_and_disables_legacy_pages(boundary):

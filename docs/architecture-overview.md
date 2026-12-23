@@ -187,7 +187,7 @@ Chain 的持久化能力由 `startup` 构造 `ChainRuntimeContext` 并在 `Chain
 | `app/runtime/` | 进程级运行机制：配置、进程拓扑、事件、完整日志、缓存契约与内存后端、运行依赖 profile 与原生载荷激活检测、任务所有权、执行/关联上下文、并发、调度、限流、本地化、GC、重启状态 | `config.py`、`events.py`、`event/`、`dependencies/`、`tasks.py`、`execution.py`、`correlation.py`、`log.py`、`cache.py` |
 | `app/runtime/extensions/` | 模块 / 插件 / 配置化服务 / 托管资源的发现、注册与生命周期适配；管理器归入对应主题包，旧插件路径只由 Compat 精确映射 | `module/manager.py`、`plugin/manager.py`、`service.py` |
 | `app/runtime/compat/` | 仅标准库的精确旧模块、包与符号导入路由；不是业务实现，也不是通用 re-export 层 | `manifest.py`、`imports.py` |
-| `app/adapters/network/` | 通用 HTTP、浏览器、DNS、Cloudflare、IP 传输机制 | `http.py`、`browser.py` |
+| `app/adapters/network/` | 通用 HTTP、DNS、Cloudflare、IP 传输机制 | `http.py` |
 | `app/adapters/cache/` | Redis 与文件缓存的具体实现 | `backends.py`、`redis.py` |
 | `app/adapters/system/` | OS/文件/进程/stdio/显示/包安装/Rust 加速适配 | `host.py`、`resource.py`、`fsproxy.py` |
 | `app/adapters/external/` | 命名外部生态：插件市场、CookieCloud、OCR、IP 归属、MP Server、微信加密 | `market.py`、`server.py`、`wechat.py` |
@@ -198,14 +198,14 @@ Chain 的持久化能力由 `startup` 构造 `ChainRuntimeContext` 并在 `Chain
 | `app/application/subscription/` | 订阅深度冻结 DTO、typed query/write/staging Repository，以及新增、查询、变更、删除、媒体身份与搜索用例 | `contract.py`、`write.py`、`mutation.py`、`delete.py`、`identity.py`、`search.py` |
 | `app/application/plugin/` | 插件市场、安装、运行时端口、文件夹操作和动态路由用例；具体 FastAPI 路由适配器在 adapters 层 | `catalog.py`、`install.py`、`runtime.py`、`folders.py`、`routes.py` |
 | `app/application/messaging/` | 渠道回环入口、消息渲染/路由、命令交互会话、插件按钮回调 | `ingress.py`、`message.py`、`router.py` |
-| `app/application/security/` | 认证、授权、Cookie、Passkey、OTP/二次认证、SSRF 与 URL/路径安全 | `auth.py`、`url.py`、`twofactor.py` |
+| `app/application/security/` | 认证、授权、Passkey、OTP/二次认证、SSRF 与 URL/路径安全 | `auth.py`、`url.py`、`twofactor.py` |
 | `app/chain/` | 跨入口复用的用例编排：订阅、搜索、下载、整理、媒体、消息等 Chain | `subscribe/`、`search/`、`download/`、`transfer/` |
 | `app/modules/` | 可插拔后端：下载器、媒体服务器、元数据源、消息渠道、索引器、存储 | `qbittorrent/`、`emby/`、`telegram/`、`themoviedb/` |
 | `app/db/` | SQLAlchemy 模型、表级 Oper、会话/UoW 与 Application 持久化适配器；Model 只接受显式 Session，不拥有事务提交 | `models/`、`oper/`、`adapters/`、`uow.py` |
 | `app/schemas/` | Pydantic 传输模型、枚举（`ModuleType`、`EventType`、`SystemConfigKey` 等） | `types.py`、`context.py` |
 | `app/api/` | FastAPI 主端点、鉴权依赖、统一 `Response` 响应封装；动态插件端点不走此统一包装 | `apiv1.py`、`endpoints/`、`response.py` |
 | `app/startup/` | 唯一组合根：跨层装配、领域初始化、声明式生命周期排序与重启策略 | `composition/`、`initializers/`、`lifecycle/` |
-| `app/sdk/` | 面向新插件的稳定导入面（网络、缓存、日志、浏览器等）；`_legacy/` 只承载旧插件行为适配薄门面 | `network.py`、`browser.py`、`cache.py`、`_legacy/` |
+| `app/sdk/` | 面向新插件的稳定导入面（网络、缓存、日志等）；`_legacy/` 只承载旧插件行为适配薄门面 | `network.py`、`cache.py`、`_legacy/` |
 | `app/monitor/` | 源目录监控 → 触发整理 | `watcher.py`、`dispatcher.py` |
 | `app/workflow/` | 工作流执行引擎、动作与运行状态；跨入口消费者通过 Application 门面访问 | `__init__.py`、`actions/` |
 | `app/scheduler/` | 定时任务目录、动态协调、执行和生命周期；业务 callable 由启动组合根注入 | `catalog.py`、`registry.py`、`execution.py`、`lifecycle.py` |
@@ -499,7 +499,7 @@ flowchart LR
 |---|---|
 | **Config Reload** | 继承 `ConfigReloadMixin` 并声明 `CONFIG_WATCH`，配置变更时自动重建长生命周期对象（如下载器客户端重连） |
 | **Singleton** | `EventManager`、`ModuleManager`、`PluginManager` 等全局共享管理器继承 `foundation/singleton.py` 的 `Singleton` |
-| **Managed Resource** | 可选进程级技术资源（浏览器、虚拟显示等）以 data-only `capability.toml` 声明，`runtime/extensions` 解释生命周期，`startup` 构建 Runtime，消费者经 `runtime/resources.py` 显式获取；插件使用浏览器走 `app.sdk.browser` |
+| **Managed Resource** | 可选进程级技术资源以 data-only `capability.toml` 声明，`runtime/extensions` 解释生命周期，`startup` 构建 Runtime，消费者经 `runtime/resources.py` 显式获取；Lite 没有内置托管资源，默认使用空注册表 |
 | **Observability** | `runtime/observability` 定义低基数指标和默认 no-op 端口，Startup 可选装配 OTel；HTTP、DB、Event、Module、Scheduler、插件生命周期只提交白名单标签 |
 
 ---
@@ -617,7 +617,7 @@ flowchart LR
   `ModuleInvocationDispatcher` 注入实现。专站 RSS 页面、表单和过期响应归 `modules/indexer/rss.py`，
   新旧换票配方、首次下载确认及旧站点加密包装归索引 Module；公共用例保留传输、限流、重试和来源安全策略。
 - **RSS 补全和续期**：`application/rss.py` 的 `ensure_site_rss` 统一服务站点更新事件、
-  CookieCloud、登录更新和订阅抓取。只为启用的私有站点补全空地址；已有手工地址保留，
+  CookieCloud 和订阅抓取。只为启用的私有站点补全空地址；已有手工地址保留，
   只有完整的明确过期响应才续期，HTTP 错误、登录页和普通网络失败不会触发换票。
   `domain/site.py` 合并生成地址与原筛选，整体替换认证值及生成页更新的有效期，支持相对链接。
   候选经过真实 RSS 解析后，仓储以原主键、认证、访问配置和原 RSS 做单条条件更新，
@@ -647,7 +647,7 @@ flowchart TB
     end
 
     subgraph 宿主边界
-        SDK["app/sdk<br/>新插件稳定导入面<br/>network / cache / logging / browser ..."]
+        SDK["app/sdk<br/>新插件稳定导入面<br/>network / cache / logging ..."]
         Compat["app/runtime/compat<br/>manifest 精确模块/符号映射<br/>app.core / app.helper / app.utils / app.log 及已删除旧路径"]
         PM["PluginManager<br/>发现 / 生命周期 / 事件桥接"]
     end
@@ -704,7 +704,6 @@ flowchart LR
     subgraph adapters["app/adapters（具体 I/O）"]
         AC["cache/backends.py<br/>Redis / 文件缓存"]
         AN["network/http.py<br/>同步 + 异步 HTTP 客户端"]
-        AB["network/browser.py<br/>浏览器会话"]
         AS["system/*<br/>OS / 文件 / 进程 / Rust"]
         AE["external/*<br/>市场 / OCR / MP Server"]
     end
@@ -715,9 +714,8 @@ flowchart LR
 
     Caller["Application / Chain"] -->|装饰器/协议| RCA
     RCA -.运行时调用注入后端.-> AC
-    Caller --> Port["注入的网络 / 浏览器 Port"]
+    Caller --> Port["注入的网络 Port"]
     Port -.运行时调用.-> AN
-    Port -.运行时调用.-> AB
     Startup -->|构造并注入| Port
 ```
 
@@ -779,11 +777,11 @@ flowchart LR
 
 | 指标 | 当前值 |
 |---|---:|
-| Python 模块 | 1,089 |
-| 内部导入边 | 10,037 |
+| Python 模块 | 1,082 |
+| 内部导入边 | 9,984 |
 | 非平凡 SCC | 1（29 个模块的 TMDB vendor 精确 containment） |
 | Application / Chain 具体 Adapter 直连 | 0 / 0 |
-| Direct egress | 40（精确 policy 准入，Application / Chain 均为 0） |
+| Direct egress | 39（精确 policy 准入，Application / Chain 均为 0） |
 | Module Contract V2 spec | 255（其中 228 个方法进入 `run_module` 观察面） |
 | Event Contract | 53 |
 | Event producer / consumer | 77（75 静态、2 动态）/ 18（17 静态、1 动态） |

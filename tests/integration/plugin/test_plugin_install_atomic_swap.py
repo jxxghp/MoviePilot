@@ -513,7 +513,6 @@ def test_plugin_loader_waits_for_overlayfs_package_replacement(
     )
     loader = PluginLoader(
         plugins_root=plugin_root,
-        import_preparer=Mock(),
         import_scanner=Mock(),
         log=Mock(),
         runtime_declaration=lambda _plugin_id: {},

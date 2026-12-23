@@ -99,9 +99,9 @@ def test_supported_python_rejects_versions_below_3_14() -> None:
             module.ensure_supported_python("python3.13")
 
 
-def test_install_deps_installs_browser_runtime() -> None:
+def test_install_deps_only_syncs_locked_runtime() -> None:
     """
-    安装依赖流程同时安装所需浏览器运行时。
+    安装依赖只同步锁定的运行环境，不触发额外下载。
     """
     module = load_local_setup_module()
 
@@ -116,7 +116,6 @@ def test_install_deps_installs_browser_runtime() -> None:
             patch.object(module, "require_uv", return_value=uv_bin),
             patch.object(module, "expose_uv_to_venv") as expose_uv,
             patch.object(module, "run") as run_mock,
-            patch.object(module, "install_browser_runtime") as install_browser,
         ):
             result = module.install_deps(
                 python_bin="python3",
@@ -125,6 +124,7 @@ def test_install_deps_installs_browser_runtime() -> None:
             )
 
     assert result == venv_python
+    run_mock.assert_called_once()
     command = run_mock.call_args.args[0]
     assert command == [
         str(uv_bin),
@@ -139,7 +139,6 @@ def test_install_deps_installs_browser_runtime() -> None:
     ]
     assert run_mock.call_args.kwargs["env"]["UV_PROJECT_ENVIRONMENT"] == str(venv_dir)
     expose_uv.assert_called_once_with(uv_bin, venv_dir)
-    install_browser.assert_called_once_with(venv_python)
 
 
 def test_package_install_env_maps_proxy_cache_and_index() -> None:
@@ -369,7 +368,6 @@ def test_recreate_preserves_uv_located_inside_old_venv() -> None:
         with (
             patch.object(module, "ensure_supported_python"),
             patch.object(module, "require_uv", return_value=uv_bin),
-            patch.object(module, "install_browser_runtime"),
             patch.object(module, "run", side_effect=fake_run),
         ):
             module.install_deps(
@@ -488,7 +486,6 @@ def test_windows_install_deps_uses_uv_without_pip_bootstrap() -> None:
             patch.object(module, "ensure_supported_python"),
             patch.object(module, "require_uv", return_value=uv_bin),
             patch.object(module, "expose_uv_to_venv"),
-            patch.object(module, "install_browser_runtime"),
             patch.object(module, "run", side_effect=fake_run),
         ):
             module.install_deps(python_bin="python", venv_dir=venv_dir, recreate=False)
@@ -535,7 +532,6 @@ def test_install_deps_uses_package_env_for_project_lock() -> None:
             patch.object(module, "ensure_supported_python"),
             patch.object(module, "require_uv", return_value=uv_bin),
             patch.object(module, "expose_uv_to_venv"),
-            patch.object(module, "install_browser_runtime"),
             patch.object(module, "run", side_effect=fake_run),
         ):
             module.install_deps(python_bin="python3", venv_dir=venv_dir, recreate=False)

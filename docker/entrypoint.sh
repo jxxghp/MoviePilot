@@ -71,7 +71,6 @@ function load_config_from_app_env() {
         ["MOVIEPILOT_UPDATE_DEV"]=""
         ["MOVIEPILOT_FORCE_CHOWN"]="false"
         ["MOVIEPILOT_SAFE_MODE"]="false"
-        ["BROWSER_EMULATION"]="cloakbrowser"
 
         # 证书与 Web 服务参数
         ["ENABLE_SSL"]="false"
@@ -358,17 +357,10 @@ function correct_home_permissions() {
     [ -e "${HOME}" ] || return 0
 
     chown moviepilot:moviepilot "${HOME}"
-    [ -e "${HOME}/.cloakbrowser" ] && chown -h moviepilot:moviepilot "${HOME}/.cloakbrowser"
-
-    if is_truthy_value "${MOVIEPILOT_FORCE_CHOWN:-false}"; then
-        [ -e "${HOME}/.cloakbrowser" ] && chown -R moviepilot:moviepilot "${HOME}/.cloakbrowser"
-    elif [ -e "${HOME}/.cloakbrowser" ]; then
-        INFO "→ 默认跳过 ${HOME}/.cloakbrowser 递归权限校正，如遇浏览器缓存权限错误可设置 MOVIEPILOT_FORCE_CHOWN=true 后重启一次。"
-    fi
 
     while IFS= read -r -d '' child; do
         [ "${child}" = "${HOME}/.cloakbrowser" ] && continue
-        chown_path_excluding_browser_cache "${child}"
+        chown -R moviepilot:moviepilot "${child}"
     done < <(find "${HOME}" -mindepth 1 -maxdepth 1 -print0)
 }
 
@@ -380,7 +372,7 @@ function correct_config_permissions() {
     chown moviepilot:moviepilot "${CONFIG_DIR}"
     while IFS= read -r -d '' child; do
         [ "${child}" = "${CONFIG_DIR}/.browser" ] && continue
-        chown_path_excluding_browser_cache "${child}"
+        chown -R moviepilot:moviepilot "${child}"
     done < <(find "${CONFIG_DIR}" -mindepth 1 -maxdepth 1 -print0)
 }
 
@@ -514,8 +506,6 @@ if [ -f "${CONFIG_DIR}/temp/moviepilot-update/install.json" ]; then
     fi
 fi
 
-source "${MP_CONTROL_DIR:-/usr/local/lib/moviepilot/control}/browser.sh"
-
 # 按部署配置调整 moviepilot 用户与组标识
 groupmod -o -g "${PGID}" moviepilot
 usermod -o -u "${PUID}" moviepilot
@@ -532,18 +522,7 @@ if [ "${UPDATE_RECOVERY_BLOCKED:-false}" = "true" ]; then
     fi
 fi
 
-# 缓存路径解析必须晚于依赖自愈，确保有效性探针使用当前运行版本。
-if ! resolve_browser_cache_dir; then
-    exit 1
-fi
-
-# 权限校正需要避开选中的浏览器缓存子树，避免启动时递归扫描内核文件。
 correct_file_permissions
-
-if ! prepare_browser_cache_dir; then
-    exit 1
-fi
-ensure_browser_kernel
 
 # 证书管理
 source "${MP_CONTROL_DIR:-/usr/local/lib/moviepilot/control}/cert.sh"

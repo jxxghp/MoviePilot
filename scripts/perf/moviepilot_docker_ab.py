@@ -29,16 +29,7 @@ except ImportError:  # pragma: no cover
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parents[1]
 INSTRUMENT_DIR = SCRIPT_DIR / "instrument"
-# 以不可变摘要固定运行时基础镜像，使对照只替换源码。
-DEFAULT_SUBSTRATE = (
-    "jxxghp/moviepilot-v3@"
-    "sha256:925de1fdf1bb0312144bc818bc8ebaa999a9a159c6d14f1b48b0ff05edb7f720"
-)
-DEFAULT_BROWSER_SOURCE_VOLUME = "mp-perf-v3-browser-seed"
 DEFAULT_SCENARIO = "idle-default"
-BROWSER_SCENARIOS = ("browser-headless", "browser-headed")
-AGENT_SCENARIOS = ("agent-disabled-router", "agent-tool-catalog")
-SCENARIOS = (DEFAULT_SCENARIO, *BROWSER_SCENARIOS, *AGENT_SCENARIOS)
 CAMPAIGN_LABEL = "org.moviepilot.perf.campaign"
 ROLE_LABEL = "org.moviepilot.perf.role"
 SOURCE_LABEL = "org.moviepilot.perf.source-commit"
@@ -51,36 +42,6 @@ CRITICAL_SUBSTRATE_PATHS = (
 )
 # 数据库迁移变动会影响已生成 SQLite 种子卷的可复用性。
 SEED_COMPATIBILITY_PATHS = ("database/versions",)
-AGENT_HEAVY_MODULE_PREFIXES = (
-    "app.agent.orchestrator",
-    "app.agent.callback",
-    "app.agent.llm.helper",
-    "app.agent.tools.base",
-    "app.agent.tools.catalog",
-    "app.agent.tools.factory",
-    "app.agent.tools.impl",
-    "langgraph",
-    "langchain",
-    "langchain_core",
-    "openai",
-    "anthropic",
-    "google.genai",
-    "boto3",
-    "botocore",
-)
-# 基础 Schema 已允许加载的依赖不计入智能体业务能力延迟加载门禁。
-AGENT_SCHEMA_BASELINE_PREFIXES = ("langchain", "langchain_core")
-AGENT_NONMATERIALIZATION_PREFIXES = tuple(
-    prefix
-    for prefix in AGENT_HEAVY_MODULE_PREFIXES
-    if prefix not in AGENT_SCHEMA_BASELINE_PREFIXES
-)
-AGENT_TOOL_CATALOG_PREFIXES = (
-    "app.agent.tools.base",
-    "app.agent.tools.catalog",
-    "app.agent.tools.factory",
-    "app.agent.tools.impl",
-)
 MODULE_PREFIXES = (
     "lark_oapi",
     "slack_bolt",
@@ -88,10 +49,7 @@ MODULE_PREFIXES = (
     "discord",
     "plexapi",
     "telebot",
-    "app.agent",
-    "app.agent.tools",
     "app.modules",
-    *AGENT_HEAVY_MODULE_PREFIXES,
 )
 # 三轮前后版本交替顺序，用于减轻运行先后偏差。
 BALANCED_RUN_ORDER = (
@@ -201,29 +159,6 @@ print(json.dumps({
     ),
 }, sort_keys=True))
 '''
-
-
-VOLUME_FINGERPRINT_SCRIPT = r"""
-import hashlib
-import json
-from pathlib import Path
-
-root = Path("/volume")
-digest = hashlib.sha256()
-count = 0
-total = 0
-if root.exists():
-    for path in sorted(item for item in root.rglob("*") if item.is_file()):
-        relative = path.relative_to(root).as_posix()
-        size = path.stat().st_size
-        count += 1
-        total += size
-        digest.update(relative.encode("utf-8", errors="surrogateescape"))
-        digest.update(b"\0")
-        digest.update(str(size).encode("ascii"))
-        digest.update(b"\n")
-print(json.dumps({"files": count, "bytes": total, "layout_sha256": digest.hexdigest()}))
-"""
 
 
 class HarnessError(RuntimeError):
@@ -548,6 +483,8 @@ def command_build(args: argparse.Namespace) -> dict[str, Any]:
 
     campaign_dir = campaign_directory(args)
     campaign_dir.mkdir(parents=True, exist_ok=True)
+    if not args.substrate:
+        raise HarnessError("请用 --substrate 指定与源码匹配的 Lite 镜像摘要")
     substrate = ensure_substrate(client, args, args.pull_substrate)
     substrate_labels = substrate.attrs.get("Config", {}).get("Labels") or {}
     substrate_revision = substrate_labels.get("org.opencontainers.image.revision")
@@ -633,7 +570,7 @@ def load_build_manifest(args: argparse.Namespace) -> dict[str, Any]:
     return payload
 
 
-def fixed_environment(args: argparse.Namespace, instrument: bool) -> dict[str, str]:
+def fixed_environment(instrument: bool) -> dict[str, str]:
     """
     返回不依赖用户 app.env、外部服务或真实凭据的固定空载配置。
     """
@@ -647,7 +584,6 @@ def fixed_environment(args: argparse.Namespace, instrument: bool) -> dict[str, s
         "API_WORKERS": "1",
         "DB_TYPE": "sqlite",
         "CACHE_BACKEND_TYPE": "cachetools",
-        "AI_AGENT_ENABLE": "false",
         "DEV": "false",
         "DEBUG": "false",
         "MOVIEPILOT_SAFE_MODE": "false",
@@ -665,8 +601,6 @@ def fixed_environment(args: argparse.Namespace, instrument: bool) -> dict[str, s
         "GITHUB_TOKEN": "",
         "REPO_GITHUB_TOKEN": "",
         "AUTH_SITE": "",
-        "SKILL_MARKET": "",
-        "BROWSER_EMULATION": "cloakbrowser",
         "FANART_ENABLE": "false",
         "API_TOKEN": LAB_API_TOKEN,
         "SUPERUSER": "admin",
@@ -680,11 +614,6 @@ def fixed_environment(args: argparse.Namespace, instrument: bool) -> dict[str, s
             {
                 "PYTHONPATH": "/opt/moviepilot-perf/instrument",
                 "MP_PERF_OUTPUT_DIR": "/opt/moviepilot-perf/out/modules",
-                "MP_PERF_SCENARIO": getattr(args, "scenario", DEFAULT_SCENARIO),
-                "MP_PERF_ACTIVATION_TIMEOUT": str(
-                    getattr(args, "activation_timeout", 180)
-                ),
-                "MP_PERF_AGENT_MODULE_PREFIXES": ",".join(AGENT_HEAVY_MODULE_PREFIXES),
             }
         )
     return environment
@@ -749,24 +678,6 @@ def clone_volume(client, image: str, source: str, target: str) -> None:
         raise HarnessError(f"复制 volume {source} → {target} 失败：{error}") from error
 
 
-def volume_fingerprint(client, image: str, volume_name: str) -> dict[str, Any]:
-    """
-    记录卷内文件数量、总大小和路径布局哈希，不读取配置内容。
-    """
-    try:
-        output = client.containers.run(
-            image,
-            command=["-c", VOLUME_FINGERPRINT_SCRIPT],
-            entrypoint="python3",
-            network_disabled=True,
-            remove=True,
-            volumes={volume_name: {"bind": "/volume", "mode": "ro"}},
-        )
-        return json.loads(output.decode("utf-8"))
-    except Exception as error:
-        raise HarnessError(f"无法计算 volume {volume_name} 指纹：{error}") from error
-
-
 def ensure_internal_network(client, args: argparse.Namespace):
     """
     创建或复用当前实验的无外网 Docker 网络。
@@ -807,7 +718,6 @@ def create_app_container(
     name: str,
     role: str,
     config_volume: str,
-    browser_volume: str,
     network_name: str,
     output_dir: Optional[Path],
 ):
@@ -817,7 +727,6 @@ def create_app_container(
     remove_owned_container(client, args, name)
     volume_mounts: dict[str, dict[str, str]] = {
         config_volume: {"bind": "/config", "mode": "rw"},
-        browser_volume: {"bind": "/moviepilot/.cloakbrowser", "mode": "rw"},
     }
     instrument = output_dir is not None
     if output_dir:
@@ -834,7 +743,7 @@ def create_app_container(
         image,
         name=name,
         detach=True,
-        environment=fixed_environment(args, instrument=instrument),
+        environment=fixed_environment(instrument=instrument),
         volumes=volume_mounts,
         network=network_name,
         nano_cpus=int(args.cpus * 1_000_000_000),
@@ -974,11 +883,6 @@ def capture_processes(container) -> dict[str, Any]:
         if "python" in Path(process["executable"]).name.lower()
     ]
     main_python = max(python_processes, key=lambda item: item["pss_kib"], default=None)
-    xvfb_processes = [
-        process
-        for process in processes
-        if "xvfb" in f"{process['comm']} {process['cmdline']}".lower()
-    ]
     return {
         "items": sorted(processes, key=lambda item: item["pid"]),
         "totals": {
@@ -988,10 +892,6 @@ def capture_processes(container) -> dict[str, Any]:
             "threads": sum(item["threads"] for item in processes),
         },
         "main_python": main_python,
-        "xvfb": {
-            "count": len(xvfb_processes),
-            "pss_kib": sum(item["pss_kib"] for item in xvfb_processes),
-        },
     }
 
 
@@ -1113,50 +1013,26 @@ def stop_and_remove_container(container, timeout: int) -> dict[str, Any]:
     return outcome
 
 
-def seed_volume_names(args: argparse.Namespace) -> tuple[str, str]:
+def seed_volume_name(args: argparse.Namespace) -> str:
     """
-    返回迁移后 SQLite 和预热浏览器两个种子卷名称。
+    返回迁移后 SQLite 种子卷名称。
     """
     prefix = resource_prefix(args)
-    return f"{prefix}-config-seed", f"{prefix}-browser-seed"
+    return f"{prefix}-config-seed"
 
 
 def command_seed(args: argparse.Namespace) -> dict[str, Any]:
     """
-    生成不含 app.env 的迁移后 SQLite 和预热浏览器种子卷。
+    生成不含 app.env 的迁移后 SQLite种子卷。
     """
     client = require_docker_client()
     build = load_build_manifest(args)
     before_image = build["images"]["before"]["tag"]
-    config_seed_name, browser_seed_name = seed_volume_names(args)
-    if not args.browser_source_volume and not args.allow_browser_download:
-        raise HarnessError(
-            "seed 需要 --browser-source-volume，或显式 --allow-browser-download 执行一次预热"
-        )
-    if args.browser_source_volume:
-        if get_volume(client, args.browser_source_volume) is None:
-            raise HarnessError(
-                f"浏览器来源 volume 不存在：{args.browser_source_volume}"
-            )
+    config_seed_name = seed_volume_name(args)
     config_seed = prepare_volume(
         client, args, config_seed_name, "config-seed", args.replace
     )
-    browser_seed = prepare_volume(
-        client, args, browser_seed_name, "browser-seed", args.replace
-    )
-    if args.browser_source_volume:
-        clone_volume(
-            client,
-            before_image,
-            args.browser_source_volume,
-            browser_seed.name,
-        )
-    before_browser = volume_fingerprint(client, before_image, browser_seed.name)
-    if before_browser["files"] == 0 and not args.allow_browser_download:
-        raise HarnessError("浏览器 seed 为空，且未允许一次性下载")
-
     network = ensure_internal_network(client, args)
-    network_name = "bridge" if args.allow_browser_download else network.name
     container_name = f"{resource_prefix(args)}-seed"
     seed_dir = campaign_directory(args) / "seed"
     seed_dir.mkdir(parents=True, exist_ok=True)
@@ -1167,8 +1043,7 @@ def command_seed(args: argparse.Namespace) -> dict[str, Any]:
         name=container_name,
         role="seed",
         config_volume=config_seed.name,
-        browser_volume=browser_seed.name,
-        network_name=network_name,
+        network_name=network.name,
         output_dir=None,
     )
     started_at = time.monotonic()
@@ -1177,10 +1052,6 @@ def command_seed(args: argparse.Namespace) -> dict[str, Any]:
         "campaign": args.campaign,
         "generated_at": utc_now(),
         "image": before_image,
-        "browser_source": (
-            "named-volume" if args.browser_source_volume else "one-time-download"
-        ),
-        "browser_before": before_browser,
     }
     success = False
     try:
@@ -1207,24 +1078,19 @@ def command_seed(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         save_container_logs(container, seed_dir / "container.log")
         result["shutdown"] = stop_and_remove_container(container, args.stop_timeout)
-        if success:
-            result["browser_after"] = volume_fingerprint(
-                client, before_image, browser_seed.name
-            )
         atomic_write_json(campaign_directory(args) / "seed.json", result)
         if not success:
-            for volume in (config_seed, browser_seed):
-                try:
-                    volume.remove(force=True)
-                except Exception:
-                    pass
+            try:
+                config_seed.remove(force=True)
+            except Exception:
+                pass
     print(f"Seed manifest: {campaign_directory(args) / 'seed.json'}")
     return result
 
 
-def require_seed_volumes(client, args: argparse.Namespace) -> tuple[str, str]:
+def require_seed_volume(client, args: argparse.Namespace) -> str:
     """
-    确认种子卷已完成且两个命名卷仍然存在。
+    确认种子卷已完成且命名卷仍然存在。
     """
     seed_path = campaign_directory(args) / "seed.json"
     if not seed_path.exists():
@@ -1232,27 +1098,24 @@ def require_seed_volumes(client, args: argparse.Namespace) -> tuple[str, str]:
     seed = json.loads(seed_path.read_text(encoding="utf-8"))
     if seed.get("error"):
         raise HarnessError("seed.json 记录了失败，必须重新生成 seed")
-    names = seed_volume_names(args)
-    for name in names:
-        volume = get_volume(client, name)
-        if volume is None:
-            raise HarnessError(f"seed volume 不存在：{name}")
-        assert_owned(volume, args, "seed volume")
-    return names
+    name = seed_volume_name(args)
+    volume = get_volume(client, name)
+    if volume is None:
+        raise HarnessError(f"seed volume 不存在：{name}")
+    assert_owned(volume, args, "seed volume")
+    return name
 
 
-def sample_volume_names(
+def sample_volume_name(
     args: argparse.Namespace,
     variant: str,
     index: int,
-) -> tuple[str, str]:
+) -> str:
     """
-    返回单个样本的隔离配置和浏览器卷名称。
+    返回单个样本的隔离配置卷名称。
     """
-    scenario = getattr(args, "scenario", DEFAULT_SCENARIO)
-    scenario_segment = "" if scenario == DEFAULT_SCENARIO else f"-{scenario}"
-    prefix = f"{resource_prefix(args)}{scenario_segment}-{variant}-{index}"
-    return f"{prefix}-config", f"{prefix}-browser"
+    prefix = f"{resource_prefix(args)}-{variant}-{index}"
+    return f"{prefix}-config"
 
 
 def sample_result_directory(
@@ -1263,385 +1126,18 @@ def sample_result_directory(
     """
     返回单个样本的原始结果目录。
     """
-    scenario = getattr(args, "scenario", DEFAULT_SCENARIO)
     sample_root = campaign_directory(args) / "samples"
-    if scenario == DEFAULT_SCENARIO:
-        return sample_root / f"{variant}-{index}"
-    return sample_root / scenario / f"{variant}-{index}"
-
-
-def capture_activation_snapshot(
-    container,
-    output_dir: Path,
-    phase: str,
-) -> dict[str, Any]:
-    """
-    采集场景动作边界的引擎、进程和进程内导入状态。
-    """
-    engine = capture_engine_stats(container)
-    processes = capture_processes(container)
-    modules = capture_modules(container, output_dir, processes["main_python"])
-    return {
-        "phase": phase,
-        "captured_at": utc_now(),
-        "engine": engine,
-        "processes": processes,
-        "modules": modules,
-    }
-
-
-def evaluate_browser_activation(
-    scenario: str,
-    pre: dict[str, Any],
-    post: dict[str, Any],
-    marker: dict[str, Any],
-    expected_pid: Optional[int] = None,
-) -> dict[str, Any]:
-    """
-    按场景不变量判断浏览器与显示资源的真实激活是否有效。
-    """
-    pre_xvfb = pre["processes"]["xvfb"]
-    post_xvfb = post["processes"]["xvfb"]
-    browser = marker.get("browser") or {}
-    managed_resource = browser.get("managed_resource") or {}
-    managed_before = managed_resource.get("before") or {}
-    managed_after = managed_resource.get("after") or {}
-    before_observations = managed_before.get("observations") or []
-    after_observations = managed_after.get("observations") or []
-    observation_prefix_matches = (
-        after_observations[: len(before_observations)] == before_observations
-    )
-    new_observations = (
-        after_observations[len(before_observations) :]
-        if observation_prefix_matches
-        else after_observations
-    )
-    display_starts = [
-        item
-        for item in new_observations
-        if item.get("operation") == "activate" and item.get("outcome") == "started"
-    ]
-    display_successes = [
-        item
-        for item in new_observations
-        if item.get("operation") == "activate" and item.get("outcome") == "succeeded"
-    ]
-    display_start_reasons = [item.get("reason") for item in display_starts]
-    before_generation = (managed_before.get("snapshot") or {}).get("generation")
-    after_generation = (managed_after.get("snapshot") or {}).get("generation")
-    errors: list[str] = []
-    if marker.get("scenario") != scenario:
-        errors.append("进程内 marker 的场景与采集请求不一致")
-    if expected_pid is not None and marker.get("pid") != expected_pid:
-        errors.append("进程内 marker 不是目标 MoviePilot Python 进程写出")
-    if not marker.get("success") or not browser.get("success"):
-        errors.append("主 MoviePilot Python 进程未完成浏览器激活")
-    if browser.get("retained_contexts") != 1:
-        errors.append("激活后必须保留一个浏览器上下文供 post activation 采样")
-    if not managed_before.get("available") or not managed_after.get("available"):
-        errors.append("主进程未提供 host.display managed resource 观测")
-    process_single_flight = browser.get("single_flight_probe") or {}
-
-    single_flight = {
-        "requested": scenario == "browser-headed",
-        "concurrent_callers": int(process_single_flight.get("concurrent_callers") or 0),
-        "successful_callers": int(process_single_flight.get("successful_callers") or 0),
-        "xvfb_process_delta": int(post_xvfb["count"]) - int(pre_xvfb["count"]),
-        "generation_before": before_generation,
-        "generation_after": after_generation,
-        "activation_start_count": len(display_starts),
-        "activation_success_count": len(display_successes),
-        "activation_start_reasons": display_start_reasons,
-        "observation_prefix_matches": observation_prefix_matches,
-        "passed": None,
-    }
-    if scenario == "browser-headless":
-        if pre_xvfb["count"] != 0 or post_xvfb["count"] != 0:
-            errors.append("headless 激活前后都不得存在 Xvfb")
-        if display_starts or before_generation != after_generation:
-            errors.append("headless 激活不得申请 host.display")
-    elif scenario == "browser-headed":
-        if pre_xvfb["count"] != 0:
-            errors.append("headed 冷激活前必须没有 Xvfb")
-        if post_xvfb["count"] != 1:
-            errors.append("headed 并发激活后必须恰好存在一个 Xvfb")
-        single_flight["passed"] = (
-            single_flight["concurrent_callers"] == 2
-            and single_flight["successful_callers"] == 2
-            and single_flight["xvfb_process_delta"] == 1
-            and single_flight["activation_start_count"] == 1
-            and single_flight["activation_success_count"] == 1
-            and single_flight["activation_start_reasons"] == ["headed_browser_launch"]
-            and before_generation is not None
-            and after_generation == before_generation + 1
-        )
-        if not single_flight["passed"]:
-            errors.append("headed 并发请求未证明 display single-flight")
-    else:
-        errors.append(f"未知浏览器场景：{scenario}")
-
-    return {
-        "passed": not errors,
-        "errors": errors,
-        "expected": ("Xvfb 0→0" if scenario == "browser-headless" else "Xvfb 0→1"),
-        "observed": {
-            "pre_xvfb_count": pre_xvfb["count"],
-            "pre_xvfb_pss_kib": pre_xvfb["pss_kib"],
-            "post_xvfb_count": post_xvfb["count"],
-            "post_xvfb_pss_kib": post_xvfb["pss_kib"],
-        },
-        "single_flight": single_flight,
-    }
-
-
-def _agent_prefix_counts(snapshot: dict[str, Any]) -> dict[str, int]:
-    """
-    从模块快照提取 PERF-003 Agent 重模块哨兵。
-    """
-    counts = snapshot["modules"].get("prefix_counts") or {}
-    return {
-        prefix: int(counts.get(prefix) or 0) for prefix in AGENT_HEAVY_MODULE_PREFIXES
-    }
-
-
-def evaluate_agent_activation(
-    scenario: str,
-    pre: dict[str, Any],
-    post: dict[str, Any],
-    marker: dict[str, Any],
-    expected_pid: Optional[int] = None,
-) -> dict[str, Any]:
-    """
-    验证禁用态路由与首次工具目录的惰性物化不变量。
-    """
-    agent = marker.get("agent") or {}
-    observations = agent.get("observations") or {}
-    runtime_before = observations.get("before") or {}
-    runtime_after = observations.get("after") or {}
-    prefix_before = _agent_prefix_counts(pre)
-    prefix_after = _agent_prefix_counts(post)
-    forbidden_before = {
-        prefix: prefix_before[prefix]
-        for prefix in AGENT_NONMATERIALIZATION_PREFIXES
-        if prefix_before[prefix]
-    }
-    pre_xvfb = pre["processes"]["xvfb"]
-    post_xvfb = post["processes"]["xvfb"]
-    network_delta = {
-        "rx_bytes": int(post["engine"]["network_rx_bytes"])
-        - int(pre["engine"]["network_rx_bytes"]),
-        "tx_bytes": int(post["engine"]["network_tx_bytes"])
-        - int(pre["engine"]["network_tx_bytes"]),
-    }
-    errors: list[str] = []
-
-    if marker.get("scenario") != scenario:
-        errors.append("进程内 marker 的场景与采集请求不一致")
-    if expected_pid is not None and marker.get("pid") != expected_pid:
-        errors.append("进程内 marker 不是目标 MoviePilot Python 进程写出")
-    if not marker.get("success") or not agent.get("success"):
-        errors.append("主 MoviePilot Python 进程未完成 Agent 场景动作")
-    if forbidden_before:
-        errors.append("Agent 场景动作前已经加载必须延迟物化的模块")
-    if pre_xvfb["count"] != 0 or post_xvfb["count"] != 0:
-        errors.append("Agent 场景不得物化 Xvfb")
-    if not runtime_before.get("available") or not runtime_after.get("available"):
-        errors.append("主进程未提供轻量 Agent runtime 只读观测")
-    if runtime_before.get("tool_factory_materialized") is not False:
-        errors.append("Agent 场景动作前工具工厂必须未物化")
-    if any(network_delta.values()):
-        errors.append("Agent 场景动作产生了容器网络收发")
-
-    revision = {"plugin": None, "factory": None}
-    action_summary: dict[str, Any]
-    if scenario == "agent-disabled-router":
-        router = agent.get("router_openapi") or {}
-        if router.get("ai_agent_enable") is not False:
-            errors.append("router/OpenAPI 场景必须运行在 AI_AGENT_ENABLE=false")
-        if router.get("missing_routes") or router.get("missing_openapi_paths"):
-            errors.append("禁用态缺少 Agent 相关 router 或 OpenAPI path")
-        forbidden_after = {
-            prefix: prefix_after[prefix]
-            for prefix in AGENT_NONMATERIALIZATION_PREFIXES
-            if prefix_after[prefix]
-        }
-        if forbidden_after:
-            errors.append("生成完整 OpenAPI 后加载了必须延迟物化的模块")
-        if runtime_after.get("tool_factory_materialized") is not False:
-            errors.append("生成完整 OpenAPI 不得物化工具工厂")
-        action_summary = {
-            "route_count": router.get("route_count"),
-            "openapi_path_count": router.get("openapi_path_count"),
-            "openapi_sha256": router.get("openapi_sha256"),
-        }
-    elif scenario == "agent-tool-catalog":
-        catalog = agent.get("tool_catalog") or {}
-        if prefix_after["app.agent.tools.factory"] < 1:
-            errors.append("首次工具目录动作后未加载工具工厂")
-        if prefix_after["app.agent.tools.impl"] < 1:
-            errors.append("首次工具目录动作后未加载工具实现")
-        allowed_prefixes = {
-            *AGENT_TOOL_CATALOG_PREFIXES,
-            *AGENT_SCHEMA_BASELINE_PREFIXES,
-        }
-        unexpected_prefixes = {
-            prefix: count
-            for prefix, count in prefix_after.items()
-            if prefix not in allowed_prefixes and count
-        }
-        if unexpected_prefixes:
-            errors.append("首次工具目录动作加载了非目录所需的 Agent/provider 重模块")
-        if runtime_after.get("tool_factory_materialized") is not True:
-            errors.append("首次工具目录动作后工具工厂未标记为已物化")
-        if (
-            not catalog.get("success")
-            or not catalog.get("tool_count")
-            or catalog.get("schema_count") != catalog.get("tool_count")
-            or catalog.get("catalog_entry_count") != catalog.get("tool_count")
-            or catalog.get("collision_names")
-            or not catalog.get("schema_digests_complete")
-            or not catalog.get("repeat_stable")
-            or catalog.get("repeat_tool_count") != catalog.get("tool_count")
-        ):
-            errors.append("工具目录、JSON Schema 或重复读取稳定性不满足合同")
-        if catalog.get("plugin_revision") is None or not catalog.get(
-            "factory_revision"
-        ):
-            errors.append("工具目录缺少 plugin/factory revision")
-        revision = {
-            "plugin": catalog.get("plugin_revision"),
-            "factory": catalog.get("factory_revision"),
-        }
-        action_summary = {
-            "tool_count": catalog.get("tool_count"),
-            "schema_count": catalog.get("schema_count"),
-            "schemas_sha256": catalog.get("schemas_sha256"),
-            "collision_names": catalog.get("collision_names") or [],
-            "repeat_stable": catalog.get("repeat_stable"),
-        }
-    else:
-        errors.append(f"未知 Agent 场景：{scenario}")
-        action_summary = {}
-
-    return {
-        "passed": not errors,
-        "errors": errors,
-        "expected": (
-            "router/OpenAPI 完整且必须延迟物化的模块保持 0"
-            if scenario == "agent-disabled-router"
-            else "首次工具目录后仅物化工具域及 Schema 基线"
-        ),
-        "observed": {
-            "pre_xvfb_count": pre_xvfb["count"],
-            "post_xvfb_count": post_xvfb["count"],
-            "prefix_before": prefix_before,
-            "prefix_after": prefix_after,
-            "network_delta": network_delta,
-            "tool_factory_materialized_before": runtime_before.get(
-                "tool_factory_materialized"
-            ),
-            "tool_factory_materialized_after": runtime_after.get(
-                "tool_factory_materialized"
-            ),
-        },
-        "action": action_summary,
-        "revision": revision,
-    }
-
-
-def evaluate_scenario_activation(
-    scenario: str,
-    pre: dict[str, Any],
-    post: dict[str, Any],
-    marker: dict[str, Any],
-    expected_pid: Optional[int] = None,
-) -> dict[str, Any]:
-    """
-    按场景族分派外部采样验收。
-    """
-    if scenario in BROWSER_SCENARIOS:
-        return evaluate_browser_activation(
-            scenario,
-            pre,
-            post,
-            marker,
-            expected_pid=expected_pid,
-        )
-    if scenario in AGENT_SCENARIOS:
-        return evaluate_agent_activation(
-            scenario,
-            pre,
-            post,
-            marker,
-            expected_pid=expected_pid,
-        )
-    raise HarnessError(f"未知激活场景：{scenario}")
-
-
-def activate_sample_scenario(
-    container,
-    output_dir: Path,
-    scenario: str,
-    timeout: float,
-) -> dict[str, Any]:
-    """
-    通过 SIGUSR2 让目标 MoviePilot 解释器执行动作并读取完成标记。
-    """
-    pre = capture_activation_snapshot(container, output_dir, "pre-activation")
-    main_python = pre["processes"]["main_python"]
-    if not main_python:
-        raise HarnessError("未找到主 Python 进程，无法触发测量场景")
-    marker_path = output_dir / "modules" / f"activation-{main_python['pid']}.json"
-    marker_path.unlink(missing_ok=True)
-
-    requested_at = time.monotonic()
-    result = container.exec_run(["kill", "-USR2", str(main_python["pid"])])
-    if result.exit_code != 0:
-        raise HarnessError("向主 Python 进程发送场景激活信号失败")
-    deadline = requested_at + timeout
-    while time.monotonic() < deadline:
-        if marker_path.exists():
-            break
-        if not container_running(container):
-            raise HarnessError("等待场景激活 marker 时容器提前退出")
-        time.sleep(0.05)
-    if not marker_path.exists():
-        raise HarnessError(f"测量场景动作在 {timeout:.0f}s 内未完成")
-
-    marker_received_at = time.monotonic()
-    marker = json.loads(marker_path.read_text(encoding="utf-8"))
-    post = capture_activation_snapshot(container, output_dir, "post-activation")
-    validation = evaluate_scenario_activation(
-        scenario,
-        pre,
-        post,
-        marker,
-        expected_pid=main_python["pid"],
-    )
-    return {
-        "scenario": scenario,
-        "trigger": "SIGUSR2-to-main-python",
-        "main_python_pid": main_python["pid"],
-        "orchestrator_elapsed_seconds": marker_received_at - requested_at,
-        "post_capture_elapsed_seconds": time.monotonic() - marker_received_at,
-        "worker_elapsed_seconds": marker.get("elapsed_seconds"),
-        "pre": pre,
-        "post": post,
-        "marker": marker,
-        "validation": validation,
-    }
+    return sample_root / f"{variant}-{index}"
 
 
 def command_sample(args: argparse.Namespace) -> dict[str, Any]:
     """
     执行一个隔离样本并在约定时间点采集完整指标。
     """
-    scenario = getattr(args, "scenario", DEFAULT_SCENARIO)
-    if scenario != DEFAULT_SCENARIO and args.variant != "after":
-        raise HarnessError("非默认场景只用于验证包含候选公共 API 的 After 版本")
+    scenario = DEFAULT_SCENARIO
     client = require_docker_client()
     build = load_build_manifest(args)
-    config_seed, browser_seed = require_seed_volumes(client, args)
+    config_seed = require_seed_volume(client, args)
     image = build["images"][args.variant]["tag"]
     output_dir = sample_result_directory(args, args.variant, args.index)
     if output_dir.exists():
@@ -1652,28 +1148,18 @@ def command_sample(args: argparse.Namespace) -> dict[str, Any]:
         shutil.rmtree(output_dir)
     output_dir.mkdir(parents=True)
 
-    config_volume_name, browser_volume_name = sample_volume_names(
+    config_volume_name = sample_volume_name(
         args, args.variant, args.index
     )
     config_volume = prepare_volume(
         client, args, config_volume_name, "sample-config", replace=True
     )
-    browser_volume = prepare_volume(
-        client, args, browser_volume_name, "sample-browser", replace=True
-    )
     clone_volume(client, image, config_seed, config_volume.name)
-    clone_volume(client, image, browser_seed, browser_volume.name)
-    browser_before = volume_fingerprint(client, image, browser_volume.name)
     network = ensure_internal_network(client, args)
-    scenario_segment = "" if scenario == DEFAULT_SCENARIO else f"-{scenario}"
     container_name = (
-        f"{resource_prefix(args)}{scenario_segment}-{args.variant}-{args.index}"
+        f"{resource_prefix(args)}-{args.variant}-{args.index}"
     )
-    role = (
-        f"sample-{args.variant}-{args.index}"
-        if scenario == DEFAULT_SCENARIO
-        else f"sample-{scenario}-{args.variant}-{args.index}"
-    )
+    role = f"sample-{args.variant}-{args.index}"
     container = create_app_container(
         client,
         args,
@@ -1681,7 +1167,6 @@ def command_sample(args: argparse.Namespace) -> dict[str, Any]:
         name=container_name,
         role=role,
         config_volume=config_volume.name,
-        browser_volume=browser_volume.name,
         network_name=network.name,
         output_dir=output_dir,
     )
@@ -1700,10 +1185,8 @@ def command_sample(args: argparse.Namespace) -> dict[str, Any]:
             "memory": args.memory,
             "network": "internal",
             "database": "sqlite-seed-clone",
-            "browser": "prewarmed-seed-clone",
             "scenario": scenario,
         },
-        "browser_before": browser_before,
         "measurements": [],
     }
     started_at = time.monotonic()
@@ -1724,22 +1207,7 @@ def command_sample(args: argparse.Namespace) -> dict[str, Any]:
         result["settled_wait_seconds_after_ready"] = settled_at - ready_at
         measurement_origin_at = settled_at
 
-        if scenario != DEFAULT_SCENARIO:
-            activation = activate_sample_scenario(
-                container,
-                output_dir,
-                scenario,
-                args.activation_timeout,
-            )
-            result["activation"] = activation
-            atomic_write_json(output_dir / "result.partial.json", result)
-            if not activation["validation"]["passed"]:
-                details = "; ".join(activation["validation"]["errors"])
-                raise HarnessError(f"{scenario} 场景激活不满足验收条件：{details}")
-            measurement_origin_at = time.monotonic()
-            result["measurement_origin"] = "post-activation"
-        else:
-            result["measurement_origin"] = "settled"
+        result["measurement_origin"] = "settled"
 
         for point in args.points:
             deadline = measurement_origin_at + point * 60
@@ -1765,21 +1233,14 @@ def command_sample(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         save_container_logs(container, output_dir / "container.log")
         result["shutdown"] = stop_and_remove_container(container, args.stop_timeout)
-        try:
-            result["browser_after"] = volume_fingerprint(
-                client, image, browser_volume.name
-            )
-        except Exception as error:
-            result["browser_after_error"] = str(error)
         result["completed_at"] = utc_now()
         atomic_write_json(output_dir / "result.json", result)
         partial = output_dir / "result.partial.json"
         partial.unlink(missing_ok=True)
-        for volume in (config_volume, browser_volume):
-            try:
-                volume.remove(force=True)
-            except Exception:
-                pass
+        try:
+            config_volume.remove(force=True)
+        except Exception:
+            pass
         update_aggregate_results(args)
     return result
 
@@ -1870,7 +1331,7 @@ def build_markdown_report(
         f"- After：`{build['after_commit']}`",
         f"- Substrate：`{build['substrate']['reference']}`",
         "- working set：`memory.current - inactive_file`",
-        "- 配置：迁移后 SQLite seed、空插件配置、Agent 关闭、浏览器缓存预热、internal network",
+        "- 配置：迁移后 SQLite seed、空插件配置、internal network",
         "",
     ]
     if seed:
@@ -1878,9 +1339,7 @@ def build_markdown_report(
             [
                 "## Seed",
                 "",
-                f"- 浏览器来源：`{seed.get('browser_source', 'unknown')}`",
                 f"- HTTP ready：{seed.get('http_ready_seconds', 0):.2f}s",
-                f"- 浏览器文件数：{seed.get('browser_after', {}).get('files', 0)}",
                 "",
             ]
         )
@@ -1893,7 +1352,6 @@ def build_markdown_report(
             "末次 Python PSS(MiB)",
             "末次 Python USS(MiB)",
             "Python Threads",
-            "末次 Xvfb PSS(MiB)",
             "RX(KiB)",
             "TX(KiB)",
             "sys.modules",
@@ -1941,15 +1399,11 @@ def build_markdown_report(
             if final and final.get("processes", {}).get("main_python")
             else None
         )
-        xvfb_pss = (
-            final.get("processes", {}).get("xvfb", {}).get("pss_kib") if final else None
-        )
         row.extend(
             [
                 format_kib_as_mib(python_pss),
                 format_kib_as_mib(python_uss),
                 str(python_threads) if python_threads is not None else "—",
-                format_kib_as_mib(xvfb_pss),
                 format_bytes_as_kib(
                     final.get("engine", {}).get("network_rx_bytes") if final else None
                 ),
@@ -1961,229 +1415,6 @@ def build_markdown_report(
             ]
         )
         lines.append("| " + " | ".join(row) + " |")
-
-    browser_activated_samples = [
-        sample
-        for sample in samples
-        if sample.get("activation")
-        and sample.get("scenario", DEFAULT_SCENARIO) in BROWSER_SCENARIOS
-    ]
-    if browser_activated_samples:
-        activation_headers = [
-            "场景",
-            "版本",
-            "样本",
-            "激活(s)",
-            "Pre WS(MiB)",
-            "Post WS(MiB)",
-            "Pre Python PSS(MiB)",
-            "Post Python PSS(MiB)",
-            "Pre Xvfb",
-            "Post Xvfb",
-            "Post Xvfb PSS(MiB)",
-            "Activation RX Δ(KiB)",
-            "Activation TX Δ(KiB)",
-            "Browser",
-            "Single-flight generation/start",
-            "验收",
-        ]
-        lines.extend(
-            [
-                "",
-                "## 场景激活",
-                "",
-                "| " + " | ".join(activation_headers) + " |",
-                "| " + " | ".join(["---"] * len(activation_headers)) + " |",
-            ]
-        )
-        for sample in sorted(
-            browser_activated_samples,
-            key=lambda item: (
-                item.get("scenario", DEFAULT_SCENARIO),
-                variant_order.get(item["variant"], 99),
-                item["sample_index"],
-            ),
-        ):
-            activation = sample["activation"]
-            pre = activation["pre"]
-            post = activation["post"]
-            marker = activation["marker"]
-            validation = activation["validation"]
-            pre_python = pre["processes"].get("main_python") or {}
-            post_python = post["processes"].get("main_python") or {}
-            single_flight = validation["single_flight"]
-            activation_row = [
-                sample.get("scenario", DEFAULT_SCENARIO),
-                sample["variant"],
-                str(sample["sample_index"]),
-                f"{float(activation.get('worker_elapsed_seconds') or 0):.2f}",
-                format_mib(pre["engine"]["working_set_bytes"]),
-                format_mib(post["engine"]["working_set_bytes"]),
-                format_kib_as_mib(pre_python.get("pss_kib")),
-                format_kib_as_mib(post_python.get("pss_kib")),
-                str(pre["processes"]["xvfb"]["count"]),
-                str(post["processes"]["xvfb"]["count"]),
-                format_kib_as_mib(post["processes"]["xvfb"]["pss_kib"]),
-                format_bytes_as_kib(
-                    post["engine"]["network_rx_bytes"]
-                    - pre["engine"]["network_rx_bytes"]
-                ),
-                format_bytes_as_kib(
-                    post["engine"]["network_tx_bytes"]
-                    - pre["engine"]["network_tx_bytes"]
-                ),
-                "成功" if marker.get("success") else "失败",
-                (
-                    f"{single_flight.get('generation_after')}/"
-                    f"{single_flight.get('activation_start_count')}"
-                    if single_flight.get("passed") is True
-                    else "不适用"
-                    if single_flight.get("passed") is None
-                    else "失败"
-                ),
-                "通过" if validation["passed"] else "失败",
-            ]
-            lines.append("| " + " | ".join(activation_row) + " |")
-
-    agent_activated_samples = [
-        sample
-        for sample in samples
-        if sample.get("activation")
-        and sample.get("scenario", DEFAULT_SCENARIO) in AGENT_SCENARIOS
-    ]
-    if agent_activated_samples:
-        agent_headers = [
-            "场景",
-            "样本",
-            "动作(s)",
-            "Pre/Post WS(MiB)",
-            "Pre/Post Python PSS(MiB)",
-            "Pre/Post sys.modules",
-            "Factory observation",
-            "模块哨兵 Pre",
-            "模块哨兵 Post",
-            "Router/OpenAPI 或 Tools/Schemas",
-            "Plugin/Factory revision",
-            "Action RX/TX Δ(KiB)",
-            "验收",
-        ]
-        lines.extend(
-            [
-                "",
-                "## Agent 场景动作",
-                "",
-                "| " + " | ".join(agent_headers) + " |",
-                "| " + " | ".join(["---"] * len(agent_headers)) + " |",
-            ]
-        )
-
-        def format_prefix_counts(counts: dict[str, int]) -> str:
-            """
-            仅展开已加载前缀，全部未加载时输出明确零状态。
-            """
-            loaded = [f"{prefix}={count}" for prefix, count in counts.items() if count]
-            return ", ".join(loaded) if loaded else "全部 0"
-
-        for sample in sorted(
-            agent_activated_samples,
-            key=lambda item: (
-                item.get("scenario", DEFAULT_SCENARIO),
-                item["sample_index"],
-            ),
-        ):
-            activation = sample["activation"]
-            pre = activation["pre"]
-            post = activation["post"]
-            validation = activation["validation"]
-            observed = validation["observed"]
-            action = validation["action"]
-            revision = validation["revision"]
-            pre_python = pre["processes"].get("main_python") or {}
-            post_python = post["processes"].get("main_python") or {}
-            if sample.get("scenario") == "agent-disabled-router":
-                action_result = (
-                    f"{action.get('route_count')}/{action.get('openapi_path_count')}"
-                )
-            else:
-                action_result = (
-                    f"{action.get('tool_count')}/{action.get('schema_count')}; "
-                    f"repeat={'Y' if action.get('repeat_stable') else 'N'}; "
-                    f"collision={len(action.get('collision_names') or [])}"
-                )
-            factory_revision = str(revision.get("factory") or "")
-            revision_result = (
-                f"{revision.get('plugin')}/{factory_revision[:12]}"
-                if factory_revision
-                else "不适用"
-            )
-            agent_row = [
-                sample.get("scenario", DEFAULT_SCENARIO),
-                str(sample["sample_index"]),
-                f"{float(activation.get('worker_elapsed_seconds') or 0):.2f}",
-                f"{format_mib(pre['engine']['working_set_bytes'])}/"
-                f"{format_mib(post['engine']['working_set_bytes'])}",
-                f"{format_kib_as_mib(pre_python.get('pss_kib'))}/"
-                f"{format_kib_as_mib(post_python.get('pss_kib'))}",
-                f"{pre['modules'].get('count')}/{post['modules'].get('count')}",
-                (
-                    f"{observed.get('tool_factory_materialized_before')}→"
-                    f"{observed.get('tool_factory_materialized_after')}"
-                ),
-                format_prefix_counts(observed.get("prefix_before") or {}),
-                format_prefix_counts(observed.get("prefix_after") or {}),
-                action_result,
-                revision_result,
-                (
-                    f"{format_bytes_as_kib(post['engine']['network_rx_bytes'] - pre['engine']['network_rx_bytes'])}/"
-                    f"{format_bytes_as_kib(post['engine']['network_tx_bytes'] - pre['engine']['network_tx_bytes'])}"
-                ),
-                "通过" if validation["passed"] else "失败",
-            ]
-            lines.append("| " + " | ".join(agent_row) + " |")
-
-    sentinel_samples = [sample for sample in samples if sample.get("measurements")]
-    if sentinel_samples:
-        lines.extend(
-            [
-                "",
-                "## Agent 模块哨兵",
-                "",
-                "每行记录该样本所有定时采样点的最大模块数；精确时间点数据保留在 JSON。",
-                "`langchain` 与 `langchain_core` 只记录 Schema 基线，不参与归零门禁。",
-                "",
-                "| 场景 | 版本 | 样本 | 重模块峰值 |",
-                "| --- | --- | --- | --- |",
-            ]
-        )
-        for sample in sorted(
-            sentinel_samples,
-            key=lambda item: (
-                item.get("scenario", DEFAULT_SCENARIO),
-                variant_order.get(item["variant"], 99),
-                item["sample_index"],
-            ),
-        ):
-            peaks = {
-                prefix: max(
-                    int(
-                        measurement.get("modules", {})
-                        .get("prefix_counts", {})
-                        .get(prefix, 0)
-                    )
-                    for measurement in sample["measurements"]
-                )
-                for prefix in AGENT_HEAVY_MODULE_PREFIXES
-            }
-            peak_text = (
-                ", ".join(
-                    f"{prefix}={count}" for prefix, count in peaks.items() if count
-                )
-                or "全部 0"
-            )
-            lines.append(
-                f"| {sample.get('scenario', DEFAULT_SCENARIO)} | "
-                f"{sample['variant']} | {sample['sample_index']} | {peak_text} |"
-            )
 
     lines.extend(["", "## 中位数对照", ""])
     for scenario in scenarios:
@@ -2387,21 +1618,8 @@ def add_common_build_arguments(parser: argparse.ArgumentParser) -> None:
 
 def add_seed_arguments(parser: argparse.ArgumentParser) -> None:
     """
-    添加种子卷生成与完整运行共用的浏览器缓存参数。
+    添加种子卷生成与完整运行共用的替换参数。
     """
-    browser_group = parser.add_mutually_exclusive_group(required=False)
-    browser_group.add_argument(
-        "--browser-source-volume",
-        help=(
-            "从已有命名 volume 复制 CloakBrowser 缓存，不访问外网；"
-            f"默认 {DEFAULT_BROWSER_SOURCE_VOLUME}"
-        ),
-    )
-    browser_group.add_argument(
-        "--allow-browser-download",
-        action="store_true",
-        help="允许 seed 阶段一次性联网下载 CloakBrowser；样本仍使用 internal network",
-    )
     parser.add_argument(
         "--replace",
         action="store_true",
@@ -2414,7 +1632,7 @@ def build_parser() -> argparse.ArgumentParser:
     构建命令行解析器。
     """
     parser = argparse.ArgumentParser(
-        description="MoviePilot V3 reproducible Docker A/B measurement harness"
+        description="MoviePilot Lite reproducible Docker A/B measurement harness"
     )
     parser.add_argument("--campaign", type=normalize_campaign, required=True)
     parser.add_argument("--repo", type=Path, default=PROJECT_ROOT)
@@ -2424,7 +1642,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path(tempfile.gettempdir()) / "moviepilot-perf-results",
         help="结果根目录，默认位于系统临时目录",
     )
-    parser.add_argument("--substrate", default=DEFAULT_SUBSTRATE)
+    parser.add_argument("--substrate", help="Lite 镜像引用（build/run 必填）")
     parser.add_argument(
         "--platform",
         default="auto",
@@ -2434,12 +1652,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--memory", default="2g")
     parser.add_argument("--ready-timeout", type=int, default=300)
     parser.add_argument("--settle-timeout", type=int, default=300)
-    parser.add_argument(
-        "--activation-timeout",
-        type=int,
-        default=180,
-        help="进程内场景激活完成 marker 的等待秒数",
-    )
     parser.add_argument("--stop-timeout", type=int, default=120)
 
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -2449,7 +1661,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_common_build_arguments(build)
 
     seed = subparsers.add_parser(
-        "seed", help="创建迁移后 SQLite 和预热浏览器 seed volume"
+        "seed", help="创建迁移后 SQLite seed volume"
     )
     add_seed_arguments(seed)
 
@@ -2458,12 +1670,6 @@ def build_parser() -> argparse.ArgumentParser:
     sample.add_argument("--index", type=int, choices=(1, 2, 3), required=True)
     sample.add_argument(
         "--points", type=parse_points, default=parse_points("1,5,10,30")
-    )
-    sample.add_argument(
-        "--scenario",
-        choices=SCENARIOS,
-        default=DEFAULT_SCENARIO,
-        help="样本场景；默认保持 PERF-001 idle-default 行为",
     )
     sample.add_argument("--replace", action="store_true")
 
@@ -2490,15 +1696,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     """
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command in {"seed", "run"}:
-        if not args.browser_source_volume and not args.allow_browser_download:
-            args.browser_source_volume = DEFAULT_BROWSER_SOURCE_VOLUME
     if args.cpus <= 0:
         parser.error("--cpus 必须大于 0")
     if (
         args.ready_timeout <= 0
         or args.settle_timeout <= 0
-        or args.activation_timeout <= 0
         or args.stop_timeout <= 0
     ):
         parser.error("timeout 必须大于 0")

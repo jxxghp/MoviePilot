@@ -75,7 +75,7 @@
     "I001": 1
   },
   "tests/integration/plugin/test_plugin_sdk.py": {
-    "I001": 3
+    "I001": 2
   },
   "tests/integration/plugin/test_plugin_virtual_instances.py": {
     "E731": 1

@@ -62,15 +62,8 @@ def configure_module_probe(block_seconds: float) -> None:
     modules_initializer.RedisHelper = lambda: SimpleNamespace(close=_noop_sync)
     modules_initializer.AsyncRedisHelper = lambda: SimpleNamespace(close=_noop_async)
     modules_initializer.close_image_proxy_block_log_coalescer = _noop_async
-    modules_initializer.close_browser_sessions = _noop_sync
     modules_initializer.stop_managed_resources = _noop_async
     modules_initializer.stop_message = _noop_sync
-    modules_initializer.shutdown_web_agent_background_tasks = _noop_async
-    modules_initializer.wait_web_agent_background_tasks = _noop_async
-    modules_initializer.get_configured_agent_chat_persistence = lambda: SimpleNamespace(
-        begin_shutdown=_noop_sync,
-        shutdown=_noop_async,
-    )
 
     async def stop_database_worker() -> None:
         """

@@ -432,7 +432,6 @@ SCHEMA_EXPORTS = {
     'SiteAuth': ('app.schemas.site', 'SiteAuth'),
     'SiteCategory': ('app.schemas.site', 'SiteCategory'),
     'SiteCookieSet': ('app.schemas.site', 'SiteCookieSet'),
-    'SiteCookieUpdate': ('app.schemas.site', 'SiteCookieUpdate'),
     'SiteEventData': ('app.schemas.event', 'SiteEventData'),
     'SiteIconData': ('app.schemas.site', 'SiteIconData'),
     'SiteMappingData': ('app.schemas.site', 'SiteMappingData'),

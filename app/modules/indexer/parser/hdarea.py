@@ -27,9 +27,9 @@ class HDAreaSiteUserInfo(SiteParserBase):
 
     def __init__(self, site_name: Optional[str], url: str, site_cookie: Optional[str], apikey: Optional[str],
                  token: Optional[str], request_utils: Optional[RequestUtils] = None, ua: Optional[str] = None,
-                 emulate: bool = False, proxy: Optional[bool] = None, api_url: Optional[str] = None) -> None:
+                 proxy: Optional[bool] = None, api_url: Optional[str] = None) -> None:
         """
-        保留解析器构造合同，但禁用网页 Cookie、会话与浏览器仿真。
+        保留解析器构造合同，但禁用网页 Cookie 与会话。
 
         :param site_name: 站点展示名称
         :param url: 网页地址，用于站点流控和默认 API 地址
@@ -38,12 +38,11 @@ class HDAreaSiteUserInfo(SiteParserBase):
         :param token: 保留旧合同，不替代 API Key
         :param request_utils: 可注入的 HTTP 客户端
         :param ua: 请求 User-Agent
-        :param emulate: 保留旧合同，不启动浏览器
         :param proxy: 是否使用站点代理
         :param api_url: 资源声明的 API 基础地址
         """
         super().__init__(site_name=site_name, url=url, site_cookie=None, apikey=apikey, token=token,
-                         request_utils=request_utils or RequestUtils(), ua=ua, emulate=False, proxy=proxy,
+                         request_utils=request_utils or RequestUtils(), ua=ua, proxy=proxy,
                          api_url=api_url)
 
     def parse(self) -> None:

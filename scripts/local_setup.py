@@ -2766,7 +2766,7 @@ def init_local(
 
 def install_deps(*, python_bin: str, venv_dir: Path, recreate: bool) -> Path:
     """
-    创建或复用本地虚拟环境，并安装后端依赖和浏览器运行时。
+    创建或复用本地虚拟环境，并安装后端依赖。
     """
     ensure_supported_python(python_bin)
     venv_dir = venv_dir.expanduser().resolve()
@@ -2821,19 +2821,10 @@ def install_deps(*, python_bin: str, venv_dir: Path, recreate: bool) -> Path:
             shutil.copy2(uv_bin, runtime_uv)
         else:
             expose_uv_to_venv(uv_bin, venv_dir)
-        install_browser_runtime(venv_python)
         return venv_python
     finally:
         if temporary_uv_dir is not None:
             temporary_uv_dir.cleanup()
-
-
-def install_browser_runtime(venv_python: Path) -> None:
-    """
-    预下载 CloakBrowser 浏览器内核，避免首次仿真登录时才拉取大文件。
-    """
-    print_step("安装 CloakBrowser 浏览器内核")
-    run([str(venv_python), "-m", "cloakbrowser", "install"])
 
 
 def _startup_platform_name() -> str:

@@ -83,27 +83,7 @@ UV_PROJECT_ENVIRONMENT="${MOVIEPILOT_WORKSPACE}/.venv-test" \
 4.x 的选择器将 `template` 内容作为独立作用域，查询其内容需在对应节点上执行。
 `iframe` 内容沿用所属文档作用域。来源 HTML 解析升级时需同时核对这些边界。[上游变更说明](https://github.com/facelessuser/soupsieve/releases/tag/4.0)
 
-#### CloakBrowser 内核、授权与排队
-
-项目固定使用 `cloakbrowser==0.6.5`，这是上游从 `0.7.0` 开始要求授权 key 之前的最后一个版本。
-未配置 key 时，SDK 会使用旧版免费内核；配置 `CLOAKBROWSER_LICENSE_KEY` 或显式传入 key
-时，仍可按上游规则选择最新或 Pro 内核。key 不应提交到仓库或写入公开日志。
-
-站点浏览器仿真、`app.sdk.browser` 与宿主加载的旧 CloakBrowser 插件共用实例队列：
-
-- `CLOAKBROWSER_MAX_CONCURRENCY` 默认 `3`，表示同时存活的独立浏览器实例数；多个独立进程仍需自行协调。
-- `CLOAKBROWSER_QUEUE_TIMEOUT` 默认 `60` 秒，超过等待上限会返回明确错误，不会终止其它任务。
-- `CLOAKBROWSER_OPERATION_TIMEOUT` 默认 `120` 秒，限制启动和单次原生浏览器操作；`CLOAKBROWSER_CLOSE_TIMEOUT` 默认 `5` 秒，限制关闭宽限。
-- 插件使用完成后必须在 `finally` 中关闭返回对象，或直接使用 `app.sdk.browser` 提供的 `browser_context` / `browser_context_async`
-  上下文管理器自动关闭并归还名额。关闭成功或底层 Browser 断开后归还名额；
-  关闭失败继续保留真实占用。
-- 插件可通过 `app.sdk.browser` 的 `get_browser_queue_status()` 只读查看当前队列活跃数、排队深度与并发上限，
-  并通过 `browser_request(cancelled=..., queue_timeout=...)` 或 `browser_context` / `browser_context_async` 的
-  `cancelled` 与 `queue_timeout` 参数主动取消排队中的请求或收紧单次等待上限（取消时抛出 `BrowserQueueCancelledError`）。
-- 原生操作或关闭无响应时，owner 监控线程只回收本次 Playwright 驱动及带有本次唯一标记的后代进程；
-  确认进程树退出后才归还名额。点击、提交或脚本在超时前可能已经执行时，工具返回 `execution_outcome=unknown`，应先核验页面再决定是否继续。
-- 队列协调当前宿主进程内的调用。多个独立 MoviePilot 进程或外部程序共用同一个 key 时，
-  各进程队列不能合并计算授权额度，应另行协调浏览器服务和授权容量。
+Lite 不安装浏览器内核。站点支持 HTTP、API、手工填写 Cookie 和 CookieCloud 同步；需要动态页面生成的 RSS 请直接填写链接。插件需要的额外依赖由用户按需安装。
 
 ### 2.1 本地启动脚本
 
@@ -213,7 +193,7 @@ dependencies = ["example-package>=1,<2"]
 入口 `app.utils.http.AsyncRequestUtils` 共享同一实现。未显式传入客户端时，返回的响应与抛出的
 请求异常均来自 `httpx2`；直接依赖响应类型或异常类型的 V3 代码应导入 `httpx2`。
 
-OpenAI、Anthropic、Google GenAI、LangChain、CloakBrowser 等第三方 SDK 继续使用它们声明的
+第三方 SDK 继续使用它们声明的
 HTTPX 版本。不得调用 `httpx2.alias_httpx()` 在进程内替换 `httpx`，否则会同时改变第三方 SDK、
 测试工具和插件的导入结果。确需复用调用方自管客户端时，向 `AsyncRequestUtils` 传入
 `httpx2.AsyncClient`。

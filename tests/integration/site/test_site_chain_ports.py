@@ -15,7 +15,6 @@ import pytest
 import app.application.torrent.download as torrent_module
 from app.adapters.external import cookiecloud as cookiecloud_module
 from app.application import rss as rss_module
-from app.application.security import cookie as cookie_module
 from app.application.site.contract import SiteSnapshot
 from app.chain import site as site_module
 from app.chain.site import SiteChain, configure_site_ports, reset_site_ports
@@ -86,26 +85,6 @@ class _FakeHttpPort:
             self.closed += 1
 
 
-class _FakeBrowserPort:
-    """
-    回放浏览器页面源码。
-    """
-
-    def __init__(self, source: Optional[str] = None) -> None:
-        """
-        保存渲染结果。
-        """
-        self.source = source
-        self.calls: list[dict] = []
-
-    def render(self, **kwargs) -> Optional[str]:
-        """
-        记录调用并返回页面源码。
-        """
-        self.calls.append(kwargs)
-        return self.source
-
-
 class _FakeChallengePort:
     """
     回放页面挑战识别结果。
@@ -159,7 +138,6 @@ def clean_site_ports():
 def _configure(
     http: _FakeHttpPort,
     *,
-    browser: Optional[_FakeBrowserPort] = None,
     challenge: Optional[_FakeChallengePort] = None,
     cookiecloud: Optional[_FakeCookieCloudPort] = None,
 ) -> None:
@@ -168,7 +146,6 @@ def _configure(
     """
     configure_site_ports(
         http=http,
-        browser=browser or _FakeBrowserPort(),
         challenge=challenge or _FakeChallengePort(),
         cookiecloud=cookiecloud or _FakeCookieCloudPort(),
     )
@@ -188,7 +165,7 @@ def _chain() -> SiteChain:
     return chain
 
 
-def _public_site(*, render: bool = False) -> SiteSnapshot:
+def _public_site() -> SiteSnapshot:
     """
     构造无需登录标志判断的站点快照。
     """
@@ -198,7 +175,6 @@ def _public_site(*, render: bool = False) -> SiteSnapshot:
         domain="port.test",
         url="https://port.test/",
         public=True,
-        render=render,
     )
 
 
@@ -235,27 +211,27 @@ def test_http_port_preserves_failure_tristate_and_closes_response(
     assert http.calls[0]["timeout"] == 60
 
 
-def test_browser_and_challenge_ports_keep_render_failure_semantics() -> None:
+@pytest.mark.parametrize("public", [True, False])
+def test_challenge_page_is_not_a_valid_connection(public: bool) -> None:
     """
-    浏览器页面命中挑战时保留原 Cloudflare 失败提示。
+    公开和私有站点遇到验证页面时均提示能力限制，不误判为成功或 Cookie 过期。
     """
-    browser = _FakeBrowserPort("<title>Just a moment...</title>")
+    http = _FakeHttpPort(_FakeResponse(200, text="<title>Just a moment...</title>"))
     challenge = _FakeChallengePort(True)
-    _configure(_FakeHttpPort(), browser=browser, challenge=challenge)
+    _configure(http, challenge=challenge)
     site = SiteSnapshot(
         id=2,
         name="Protected",
         domain="protected.test",
         url="https://protected.test/",
-        public=False,
-        render=True,
+        public=public,
     )
 
     result = _chain()._SiteChain__test(site)
 
-    assert result == (False, "无法通过Cloudflare！")
+    assert result == (False, "站点需要浏览器验证，Lite 不支持自动验证！")
     assert challenge.calls == ["<title>Just a moment...</title>"]
-    assert browser.calls[0]["url"] == "https://protected.test/"
+    assert http.calls[0]["url"] == "https://protected.test/"
 
 
 @pytest.mark.parametrize("status_code", [403, 500])
@@ -280,20 +256,9 @@ def test_falsey_http_403_response_keeps_cloudflare_diagnosis() -> None:
     _configure(http, challenge=challenge)
     site = SiteSnapshot(id=2, name="测试站点", domain="port.test", url="https://port.test/")
 
-    assert _chain()._SiteChain__test(site) == (False, "站点被Cloudflare防护，请打开站点浏览器仿真！")
+    assert _chain()._SiteChain__test(site) == (False, "站点需要浏览器验证，Lite 不支持自动验证！")
     assert challenge.calls == ["challenge"]
     assert http.closed == 1
-
-
-@pytest.mark.parametrize("source", [None, ""])
-def test_empty_browser_result_cannot_pass_for_a_public_site(source: Optional[str]) -> None:
-    """
-    公开站点未取得浏览器页面时应失败，不能跳过登录判断后直接报成功。
-    """
-    browser = _FakeBrowserPort(source)
-    _configure(_FakeHttpPort(), browser=browser)
-
-    assert _chain()._SiteChain__test(_public_site(render=True)) == (False, "无法打开网站！")
 
 
 def test_cookiecloud_failure_uses_fake_port_without_network() -> None:
@@ -354,8 +319,6 @@ def test_initializer_rolls_back_all_ports_when_site_chain_publish_fails(
 
     with pytest.raises(RuntimeError):
         rss_module._require_rss_ports()
-    with pytest.raises(RuntimeError):
-        cookie_module._require_cookie_ports()
     with pytest.raises(RuntimeError):
         torrent_module._require_torrent_port()
     with pytest.raises(RuntimeError):

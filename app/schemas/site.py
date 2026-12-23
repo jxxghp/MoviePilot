@@ -31,7 +31,6 @@ class Site(BaseModel):
     token: Optional[str] = Field(default=None, description="认证令牌")
     proxy: Optional[int] = Field(default=0, description="是否使用代理")
     filter: Optional[str] = Field(default=None, description="过滤规则")
-    render: Optional[int] = Field(default=0, description="是否使用浏览器渲染站点页面，0 表示关闭")
     public: Optional[int] = Field(default=0, description="是否公开站点")
     note: Optional[JsonData] = Field(default=None, description="备注")
     timeout: Optional[int] = Field(default=15, description="单次站点请求的超时秒数，默认 15 秒")
@@ -118,15 +117,6 @@ class SiteAuth(BaseModel):
 
     site: Optional[str] = Field(default=None, description="站点ID")
     params: Optional[Dict[str, Union[int, str]]] = Field(default_factory=dict, description="请求参数")
-
-
-class SiteCookieUpdate(BaseModel):
-    """
-    站点 Cookie 与 UA 更新请求。
-    """
-    username: str = Field(..., description="站点登录用户名")
-    password: str = Field(..., description="站点登录密码")
-    code: Optional[str] = Field(None, description="二步验证码或密钥")
 
 
 class SiteCookieSet(BaseModel):

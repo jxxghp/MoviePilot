@@ -193,7 +193,6 @@ class HDDolbySiteUserInfo(SiteParserBase):
             token=self.token,
             request_utils=self._request_utils,
             ua=self._ua,
-            emulate=self._emulate,
             proxy=self._proxy,
         )
         nexus.message_unread = self.message_unread

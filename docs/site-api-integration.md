@@ -450,7 +450,7 @@ MP 已有 API Key 搜索及临时下载地址的实现案例，但不会自动�
 在网页「控制面板 → 安全设定 → API Key 存取令牌管理」获取 API Key，填入 MoviePilot 站点 **API Key**。
 读取和搜索需 `read` 权限，下载需 `download` 权限，自动签到需额外的 `user` 权限；有 IP 白名单时须允许实例出口 IP。
 
-- 连接检测和用户统计使用 `GET /user/profile`，不使用 Cookie、网页会话或浏览器仿真。
+- 连接检测和用户统计使用 `GET /user/profile`，不使用 Cookie 或网页会话。
   用户等级取 `class_name`，流量取字节字段 `uploaded` / `downloaded`，分享率取 `share_ratio`，魔力取 `seedbonus`，
   做种汇总取 `seeding_count` / `seeding_size`，未读数量取 `unread_messages_count`；不自动读取或标记私人消息。
 - 搜索和最新列表使用 `GET /torrents`，页码从 0 开始，每页 100 条，按 `added` 降序排列。
@@ -477,7 +477,7 @@ MP 已有 API Key 搜索及临时下载地址的实现案例，但不会自动�
 每把 Key 读取类请求 60 次/分钟、下载类 120 次/分钟，带关键词的搜索另有 30 次/分钟上限；超出返回 HTTP 429 与 `Retry-After`。
 建议在站点设置中配置至少两秒访问间隔，避免订阅集中搜索触发远端限流后进入共享冷却。
 
-- 连接检测和用户统计使用 `GET /me/stats`，不使用 Cookie、网页会话或浏览器仿真。
+- 连接检测和用户统计使用 `GET /me/stats`，不使用 Cookie 或网页会话。
   用户 ID、用户名取 `user.id` / `user.username`，注册时间取 `joined_at`；流量取计费口径的十进制字节字符串
   `billed_uploaded_bytes` / `billed_downloaded_bytes`，分享率取 4 位小数字符串 `ratio`（无计费下载量时为 null，保持为空），
   瓶盖取 `points_balance`，等级取 `class_name`，做种汇总取 `seeding` / `seeding_bytes`，未读数量取 `unread_messages`；

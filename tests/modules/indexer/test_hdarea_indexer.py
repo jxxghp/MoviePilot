@@ -358,14 +358,13 @@ def test_checkpoint_restoration_rebuilds_recipe_with_current_key(boundary):
 
 @pytest.mark.parametrize("domain,resource_key", [("hdarea.club", "schema"), ("mirror.test", "schema"),
                                                 ("mirror.test", "parser")])
-@pytest.mark.parametrize("render", [0, 1])
-def test_connectivity_uses_profile_by_domain_or_protocol(monkeypatch, domain, resource_key, render):
+def test_connectivity_uses_profile_by_domain_or_protocol(monkeypatch, domain, resource_key):
     """
     域名和 schema/parser 路由均使用相同 API，浏览器开关不改变认证方式。
     """
     chain = SiteChain()
     site = SiteSnapshot(id=7370, name="高清视界", domain=domain, url=f"https://{domain}/",
-                        apikey="synthetic-key", cookie="unused-cookie", ua="HDArea-Test", render=render,
+                        apikey="synthetic-key", cookie="unused-cookie", ua="HDArea-Test",
                         proxy=1, timeout=25)
     chain.site_repository = Mock(get_by_domain=Mock(return_value=site))
     monkeypatch.setattr(site_chain, "SitesHelper", Mock(return_value=Mock(get_indexer=Mock(return_value={

@@ -49,7 +49,7 @@ def boundary(monkeypatch):
     request = Mock(get_res=Mock(return_value=_response(STATS)))
     parser = colapt.ColaPTSiteUserInfo(
         site_name="可乐", url="https://www.colapt.com/", site_cookie="unused-cookie", apikey=" synthetic-key ",
-        token="unused-token", request_utils=request, ua="ColaPT-Test", proxy=True, emulate=True,
+        token="unused-token", request_utils=request, ua="ColaPT-Test", proxy=True,
     )
     return parser, request
 
@@ -75,7 +75,7 @@ def test_stats_use_one_key_only_get_and_map_billed_fields(boundary):
     )
     request.close.assert_called_once()
     request.get_res.return_value.close.assert_called_once()
-    assert parser._emulate is False and parser._site_cookie is None
+    assert parser._site_cookie is None
 
 
 def test_stats_honor_configured_api_and_disable_legacy_pages(boundary):

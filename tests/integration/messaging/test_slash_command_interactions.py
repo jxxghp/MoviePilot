@@ -246,7 +246,6 @@ def test_sites_renders_markdown_table_when_channel_supports_markdown() -> None:
             name="M-Team",
             is_active=True,
             cookie="cookie=value",
-            render=1,
             domain="m-team.io",
             url="https://m-team.io/",
         )
@@ -257,8 +256,8 @@ def test_sites_renders_markdown_table_when_channel_supports_markdown() -> None:
         chain.remote_list(channel=NotificationChannel.Web, userid="u1", source="web")
 
     notification = post_message.call_args[0][0]
-    assert "| ID | 站点 | 状态 | Cookie | 渲染 | 域名 |" in notification.text
-    assert "| 1 | M-Team | 启用 | 已配置 | 是 | m-team.io |" in notification.text
+    assert "| ID | 站点 | 状态 | Cookie | 域名 |" in notification.text
+    assert "| 1 | M-Team | 启用 | 已配置 | m-team.io |" in notification.text
 
 
 @pytest.mark.usefixtures("_clear_slash_interactions")

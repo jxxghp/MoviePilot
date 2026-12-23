@@ -5,7 +5,6 @@
 import asyncio
 import importlib
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from threading import Barrier
 
 import pytest
@@ -17,7 +16,6 @@ from sqlalchemy.orm import Session
 
 from app.db.models.plugindata import PluginData
 from app.db.oper.plugindata import PluginDataOper
-from app.runtime.compat.resources import scan_plugin_resource_imports
 from app.sdk.cache import AsyncFileBackend, FileBackend
 
 
@@ -163,24 +161,6 @@ def test_sync_upsert_refreshes_loaded_model_without_committing(tmp_path):
             assert PluginDataOper(session).get_data("Demo", "key") == "original"
     finally:
         engine.dispose()
-
-
-def test_resource_scan_observes_equal_size_change_with_identical_stat(tmp_path, monkeypatch):
-    """
-    热更新在相同时间粒度内等长改写时，缓存必须按实际内容失效，无需sleep。
-    """
-    plugin = tmp_path / "Demo"
-    plugin.mkdir()
-    source = plugin / "__init__.py"
-    source.write_text("import cloakbrowsex\n", encoding="utf-8")
-    initial = source.stat()
-    real_stat = Path.stat
-    monkeypatch.setattr(Path, "stat", lambda path, *args, **kwargs: initial if path == source else real_stat(path, *args, **kwargs))
-    assert scan_plugin_resource_imports("Demo", plugin) == ()
-    source.write_text("import cloakbrowser\n", encoding="utf-8")
-    assert scan_plugin_resource_imports("Demo", plugin) == ("host.display",)
-    source.write_text("import cloakbrowsex\n", encoding="utf-8")
-    assert scan_plugin_resource_imports("Demo", plugin) == ()
 
 
 def test_sdk_file_cache_preserves_third_positional_region(tmp_path):

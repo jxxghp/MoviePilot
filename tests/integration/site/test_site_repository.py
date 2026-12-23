@@ -319,7 +319,7 @@ def test_rss_compare_update_commits_with_nullable_fields(db, previous) -> None:
 @pytest.mark.parametrize("mutation", [
     {"rss": "https://rss-race.example/manual"}, {"cookie": "FAKENEWCOOKIE"},
     {"url": "https://new-rss-race.example/"}, {"ua": "New UA"}, {"apikey": "FAKEAPI"},
-    {"token": "FAKETOKEN"}, {"proxy": 1}, {"timeout": 60}, {"render": 1},
+    {"token": "FAKETOKEN"}, {"proxy": 1}, {"timeout": 60},
     {"public": 1}, {"is_active": False},
 ])
 def test_rss_compare_update_rejects_changed_configuration(db, mutation) -> None:

@@ -55,23 +55,12 @@ def test_release_declares_valid_min_system_baseline() -> None:
     )
 
 
-def test_dockerfile_keeps_system_refresh_and_browser_deps_cache_boundaries() -> None:
+def test_dockerfile_keeps_system_refresh_and_payload_cache_boundaries() -> None:
     """
-    系统刷新层位于虚拟环境之后、--link 载荷之前；浏览器依赖层不再依赖虚拟环境内容。
+    系统刷新层位于虚拟环境之后、--link 载荷之前。
     """
     dockerfile = (ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
-    final_stage = dockerfile[dockerfile.index("FROM prepare_browser_deps AS final") :]
-    browser_stage = dockerfile[
-        dockerfile.index("FROM prepare_package AS prepare_browser_deps") : dockerfile.index(
-            "# 准备 Python 环境的公共输入"
-        )
-    ]
-
-    assert "playwright install-deps chromium" in browser_stage
-    assert "${VENV_PATH}" not in browser_stage
-    assert "COPY --from=prepare_playwright_requirement" in browser_stage
-    assert "--require-hashes" in browser_stage
-    assert "playwright install-deps" not in final_stage
+    final_stage = dockerfile[dockerfile.index("FROM prepare_package AS final") :]
 
     venv_copy = final_stage.index("COPY --from=prepare_venv --chmod=777 ${VENV_PATH} ${VENV_PATH}")
     refresh_arg = final_stage.index('ARG MOVIEPILOT_SYSTEM_REFRESH_ID=""')

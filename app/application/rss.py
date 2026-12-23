@@ -85,25 +85,6 @@ class RssHttpPort(Protocol):
         """
 
 
-class RssBrowserPort(Protocol):
-    """
-    声明 RSS 链接页面渲染能力。
-    """
-
-    def render(self, *, url: str, cookie: str, ua: str,
-               proxies: Optional[dict[str, Any]], timeout: int) -> Optional[str]:
-        """
-        渲染页面并返回源码。
-
-        :param url: 需要浏览器执行并渲染的站点页面 URL
-        :param cookie: 站点认证 Cookie 文本
-        :param ua: 浏览器请求使用的 User-Agent
-        :param proxies: 浏览器代理连接参数，None 表示不指定代理
-        :param timeout: 浏览器页面获取的超时时间，单位为秒
-        :return: 渲染后的页面源码，获取失败时为 None
-        """
-
-
 class RssParserPort(Protocol):
     """
     声明可选原生 RSS 解析加速能力。
@@ -127,15 +108,13 @@ class RssLinkRecipe:
     :param url: RSS 配置页面的完整地址
     :param xpath: 获取生成链接的页面选择器
     :param params: 获取链接时提交的表单字段
-    :param render: 是否使用已注入的浏览器端口
-    :param method: 页面读取方法；默认 POST 保持通用生成表单的既有行为
+    :param method: 页面读取方法；仅支持动态页面的站点需手工填写地址
     """
 
     url: str
     xpath: str
     params: dict[str, Any]
-    render: bool = False
-    method: Literal["get", "post"] = "post"
+    method: Literal["get", "post", "manual"] = "post"
 
 
 class RssSitePort(Protocol):
@@ -163,7 +142,6 @@ class RssSitePort(Protocol):
 
 
 _rss_http_port: Optional[RssHttpPort] = None
-_rss_browser_port: Optional[RssBrowserPort] = None
 _rss_parser_port: Optional[RssParserPort] = None
 _rss_site_port: Optional[RssSitePort] = None
 
@@ -195,14 +173,12 @@ def _require_rss_site_port() -> RssSitePort:
     return _rss_site_port
 
 
-def configure_rss_ports(*, http: RssHttpPort, browser: RssBrowserPort,
-                        parser: RssParserPort) -> None:
+def configure_rss_ports(*, http: RssHttpPort, parser: RssParserPort) -> None:
     """
     由组合根装配 RSS 用例依赖的技术端口。
     """
-    global _rss_http_port, _rss_browser_port, _rss_parser_port
+    global _rss_http_port, _rss_parser_port
     _rss_http_port = http
-    _rss_browser_port = browser
     _rss_parser_port = parser
 
 
@@ -210,20 +186,19 @@ def reset_rss_ports() -> None:
     """
     清除 RSS 端口，供生命周期退出与隔离测试使用。
     """
-    global _rss_http_port, _rss_browser_port, _rss_parser_port
+    global _rss_http_port, _rss_parser_port
     _rss_http_port = None
-    _rss_browser_port = None
     _rss_parser_port = None
     _rss_link_recovery.reset()
 
 
-def _require_rss_ports() -> Tuple[RssHttpPort, RssBrowserPort, RssParserPort]:
+def _require_rss_ports() -> Tuple[RssHttpPort, RssParserPort]:
     """
     返回已装配端口，缺失时明确拒绝隐式构造 Adapter。
     """
-    if _rss_http_port is None or _rss_browser_port is None or _rss_parser_port is None:
+    if _rss_http_port is None or _rss_parser_port is None:
         raise RuntimeError("RSS 访问端口尚未由启动组合根装配")
-    return _rss_http_port, _rss_browser_port, _rss_parser_port
+    return _rss_http_port, _rss_parser_port
 
 
 # RSS 副标题与标签提取的字符上限及解析模式，防止整页 HTML 详情污染副标题与缓存体积。
@@ -492,7 +467,7 @@ class RssHelper:
         ret_xml_stripped = ret_xml.strip()
         if not ret_xml_stripped.startswith('<'):
             return None
-        _, _, parser_port = _require_rss_ports()
+        _, parser_port = _require_rss_ports()
         rust_items = parser_port.parse(ret_xml, self.MAX_RSS_ITEMS + 1)
         if rust_items is None:
             return None
@@ -523,7 +498,7 @@ class RssHelper:
         :return: 种子信息列表，如为None代表Rss过期，如果为False则为错误
         """
         ret_array: list[dict[str, Any]] = []
-        http_port, _, _ = _require_rss_ports()
+        http_port, _ = _require_rss_ports()
 
         try:
             ret = http_port.get(
@@ -684,7 +659,7 @@ class RssHelper:
             del html
 
     def get_rss_link(self, url: str, cookie: str, ua: str, proxy: bool = False,
-                     timeout: Optional[int] = None, render: bool = False) -> Tuple[str, str]:
+                     timeout: Optional[int] = None) -> Tuple[str, str]:
         """
         获取站点rss地址
         :param url: 站点地址
@@ -692,44 +667,36 @@ class RssHelper:
         :param ua: 站点ua
         :param proxy: 是否使用代理
         :param timeout: 请求超时时间
-        :param render: 是否按站点配置使用浏览器生成，专站配方也可强制启用
         :return: rss地址、错误信息
         """
         try:
-            http_port, browser_port, _ = _require_rss_ports()
+            http_port, _ = _require_rss_ports()
             recipe = _require_rss_site_port().get_site_rss_recipe(url)
-            if recipe.render or render:
-                html_text = browser_port.render(
+            if recipe.method == "manual":
+                return "", "该站点需要浏览器生成 RSS，请在站点设置中手工填写 RSS 地址"
+            if recipe.method == "get":
+                res = http_port.get(
                     url=recipe.url,
-                    cookie=cookie,
                     ua=ua,
-                    proxies=get_chain_runtime_config_snapshot().proxy_server if proxy else None,
-                    timeout=timeout or 60
+                    headers={"Cookie": cookie},
+                    proxies=get_chain_runtime_config_snapshot().proxy if proxy else None,
+                    timeout=timeout or 30,
                 )
             else:
-                if recipe.method == "get":
-                    res = http_port.get(
-                        url=recipe.url,
-                        ua=ua,
-                        headers={"Cookie": cookie},
-                        proxies=get_chain_runtime_config_snapshot().proxy if proxy else None,
-                        timeout=timeout or 30,
-                    )
-                else:
-                    res = http_port.post(
-                        url=recipe.url,
-                        data=recipe.params,
-                        cookie=cookie,
-                        ua=ua,
-                        proxies=get_chain_runtime_config_snapshot().proxy if proxy else None,
-                        timeout=timeout or 30,
-                    )
-                if res is not None and res.status_code == 200:
-                    html_text = res.text
-                elif res is not None:
-                    return "", f"获取 {url} RSS链接失败，错误码：{res.status_code}，错误原因：{res.reason}"
-                else:
-                    return "", f"获取RSS链接失败：无法连接 {url} "
+                res = http_port.post(
+                    url=recipe.url,
+                    data=recipe.params,
+                    cookie=cookie,
+                    ua=ua,
+                    proxies=get_chain_runtime_config_snapshot().proxy if proxy else None,
+                    timeout=timeout or 30,
+                )
+            if res is not None and res.status_code == 200:
+                html_text = res.text
+            elif res is not None:
+                return "", f"获取 {url} RSS链接失败，错误码：{res.status_code}，错误原因：{res.reason}"
+            else:
+                return "", f"获取RSS链接失败：无法连接 {url} "
 
             if html_text:
                 rss_link = self._extract_rss_link(html_text, recipe)
@@ -810,7 +777,7 @@ class _RssLinkRecovery:
         values = (
             site.id, site.url, site.rss, site.cookie, site.ua,
             getattr(get_chain_runtime_config_snapshot(), "site_user_agent", None),
-            site.apikey, site.token, site.proxy, site.timeout, site.render,
+            site.apikey, site.token, site.proxy, site.timeout,
         )
         return hashlib.sha256(repr(values).encode("utf-8")).hexdigest()
 
@@ -859,7 +826,7 @@ class _RssLinkRecovery:
         )
         generated, message = helper.get_rss_link(
             url=site.url, cookie=site.cookie, ua=ua, proxy=bool(site.proxy),
-            timeout=site.timeout, render=bool(site.render),
+            timeout=site.timeout,
         )
         normalized = site_rules.normalize_rss_link(generated, site.url)
         if normalized is None:

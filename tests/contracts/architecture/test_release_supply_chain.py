@@ -136,9 +136,7 @@ def test_base_image_uses_refreshable_tag_and_upgrades_only_in_refresh_layer() ->
     assert "apt-get install" not in refresh_layer
     assert "pip uninstall" not in dockerfile
     assert "break-system-packages" not in dockerfile
-    browser_install = dockerfile.split("python -m playwright install-deps chromium", maxsplit=1)[1]
-    browser_install = browser_install.split("\nFROM ", maxsplit=1)[0]
-    assert "apt-get install" not in browser_install
+    assert "playwright" not in dockerfile.lower() and "chromium" not in dockerfile.lower()
 
 
 def test_rclone_image_uses_official_stable_channel() -> None:

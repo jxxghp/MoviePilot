@@ -60,7 +60,6 @@ from app.schemas.types import EventType
 
 LegacyDiagnosticsConfigurator = Callable[..., None]
 LegacyImportScanner = Callable[..., None]
-LegacyPluginImportPreparer = Callable[..., None]
 SiteAuthLevelProvider = Callable[[], int]
 PluginCatalogFactory = Callable[[Callable[..., Any]], Any]
 PluginRuntimeFactory = Callable[["PluginManager"], PluginRuntime]
@@ -70,12 +69,6 @@ PluginRouteRefresher = Callable[[str], None]
 def _ignore_legacy_diagnostics(**_kwargs: object) -> None:
     """
     在启动组合根尚未注入兼容服务时保持插件加载可用。
-    """
-
-
-def _ignore_plugin_resource_imports(**_kwargs: object) -> None:
-    """
-    未进入应用启动组合时不主动创建进程级宿主资源。
     """
 
 
@@ -137,9 +130,6 @@ _legacy_diagnostics_configurator: LegacyDiagnosticsConfigurator = (
     _ignore_legacy_diagnostics
 )
 _legacy_import_scanner: LegacyImportScanner = _ignore_legacy_diagnostics
-_legacy_plugin_import_preparer: LegacyPluginImportPreparer = (
-    _ignore_plugin_resource_imports
-)
 _site_auth_level_provider: SiteAuthLevelProvider = _unavailable_site_auth_level
 _plugin_catalog_factory: PluginCatalogFactory = _unavailable_plugin_catalog_factory
 _plugin_runtime_factory: PluginRuntimeFactory = _unavailable_plugin_runtime_factory
@@ -157,16 +147,6 @@ def configure_plugin_legacy_import_services(
     global _legacy_diagnostics_configurator, _legacy_import_scanner
     _legacy_diagnostics_configurator = diagnostics_configurator
     _legacy_import_scanner = import_scanner
-
-
-def configure_plugin_resource_import_preparer(
-    preparer: LegacyPluginImportPreparer,
-) -> None:
-    """
-    注入旧插件导入前的宿主资源准备器。
-    """
-    global _legacy_plugin_import_preparer
-    _legacy_plugin_import_preparer = preparer
 
 
 def configure_site_auth_level_provider(provider: SiteAuthLevelProvider) -> None:
@@ -356,7 +336,6 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
                 self._plugin_lifecycle.initialize(plugin_id, conf)
         except PluginMutationRejectedError as error:
             logger.warning(str(error))
-
 
     def stop(self, pid: Optional[str] = None) -> Optional[bool]:
         """
@@ -1156,7 +1135,6 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         """
         return self._plugin_projection().actions(pid)
 
-
     @staticmethod
     def get_plugin_remote_entry(plugin_id: str, dist_path: str) -> str:
         """
@@ -1197,7 +1175,6 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         聚合所有已启用 Vue 插件的侧栏导航项（get_sidebar_nav）。
         """
         return self._plugin_projection().sidebar()
-
 
     def get_plugin_notification_types(self) -> List[PluginNotificationCatalogEntry]:
         """

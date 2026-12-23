@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[3]
 LAUNCHER = ROOT / "docker" / "launcher.sh"
 UPDATER = ROOT / "docker" / "update.sh"
 UPDATE_WORKER = ROOT / "docker" / "update-worker.sh"
-BASE_CONTROL_FILES = ("entrypoint.sh", "update.sh", "browser.sh", "cert.sh")
+BASE_CONTROL_FILES = ("entrypoint.sh", "update.sh", "cert.sh")
 
 
 def _write_bundle(path: Path, label: str, *, extra_files: tuple[str, ...] = ()) -> None:
@@ -635,7 +635,7 @@ def test_launcher_isolates_control_generation_during_pending_recovery(
     _write_bundle(image, "image")
     _write_bundle(previous / "docker", "old")
     if previous_bundle_state == "incomplete":
-        (previous / "docker" / "browser.sh").unlink()
+        (previous / "docker" / "cert.sh").unlink()
     (config / "temp").mkdir(parents=True)
     (config / "temp" / "__update_pending__").write_text("prepared\n", encoding="utf-8")
     script = textwrap.dedent(
@@ -757,7 +757,7 @@ def test_direct_fallback_never_bypasses_invalid_image_bundle(tmp_path: Path) -> 
     _write_bundle(source, "source")
     _write_bundle(image, "unused")
     (source / "future.sh").write_text("if then\n", encoding="utf-8")
-    (image / "browser.sh").write_text("if then\n", encoding="utf-8")
+    (image / "cert.sh").write_text("if then\n", encoding="utf-8")
     (image / "entrypoint.sh").write_text(
         f"#!/bin/bash\ntouch {marker!s}\n",
         encoding="utf-8",
@@ -879,7 +879,7 @@ def test_future_control_script_symlink_forces_bundle_fallback(tmp_path: Path) ->
     image = tmp_path / "image"
     _write_bundle(source, "source")
     _write_bundle(image, "image")
-    (source / "future.sh").symlink_to(source / "browser.sh")
+    (source / "future.sh").symlink_to(source / "cert.sh")
 
     result = _run_launcher(tmp_path, source, image)
 

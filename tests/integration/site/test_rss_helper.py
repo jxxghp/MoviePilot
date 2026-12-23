@@ -72,18 +72,6 @@ def test_rss_helper_decodes_utf8_xml_before_python_parser():
             """
             return RequestUtils.get_decoded_xml_content(response, **kwargs)
 
-    class FakeBrowserPort:
-        """
-        占位浏览器 Port，本用例不会触达。
-        """
-
-        @staticmethod
-        def render(**_kwargs):
-            """
-            拒绝意外浏览器访问。
-            """
-            raise AssertionError("不应访问浏览器")
-
     class FakeParserPort:
         """
         关闭原生解析以验证 Python 解析兜底。
@@ -97,7 +85,7 @@ def test_rss_helper_decodes_utf8_xml_before_python_parser():
             return None
 
     configure_rss_ports(
-        http=FakeHttpPort(), browser=FakeBrowserPort(), parser=FakeParserPort()
+        http=FakeHttpPort(), parser=FakeParserPort()
     )
 
     try:
@@ -187,18 +175,6 @@ def test_rss_helper_extracts_labels_and_subtitle_in_both_parsers(engine):
             """
             return response.text
 
-    class FakeBrowserPort:
-        """
-        占位浏览器端口。
-        """
-
-        @staticmethod
-        def render(**_kwargs):
-            """
-            禁止触发浏览器渲染。
-            """
-            raise AssertionError("不应访问浏览器")
-
     class SelectableParserPort:
         """
         按测试参数切换 Rust 原生解析或 Python 回退路径。
@@ -214,7 +190,7 @@ def test_rss_helper_extracts_labels_and_subtitle_in_both_parsers(engine):
             return rust_accel.parse_rss_items(content, max_items)
 
     configure_rss_ports(
-        http=FakeHttpPort(), browser=FakeBrowserPort(), parser=SelectableParserPort()
+        http=FakeHttpPort(), parser=SelectableParserPort()
     )
     try:
         items = RssHelper().parse("https://example.com/rss")
@@ -266,14 +242,6 @@ def test_rust_rss_path_does_not_build_a_second_lxml_tree(monkeypatch):
             """返回响应中的已解码 XML。"""
             return response.text
 
-    class FakeBrowserPort:
-        """禁止该用例意外触发浏览器回退。"""
-
-        @staticmethod
-        def render(**_kwargs):
-            """报告不应发生的浏览器调用。"""
-            raise AssertionError("不应访问浏览器")
-
     class RustParserPort:
         """通过 Rust 适配器执行流式 RSS 解析。"""
 
@@ -290,7 +258,7 @@ def test_rust_rss_path_does_not_build_a_second_lxml_tree(monkeypatch):
         ),
     )
     configure_rss_ports(
-        http=FakeHttpPort(), browser=FakeBrowserPort(), parser=RustParserPort()
+        http=FakeHttpPort(), parser=RustParserPort()
     )
     try:
         items = RssHelper().parse("https://example.com/rss")

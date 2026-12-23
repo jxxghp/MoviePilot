@@ -25,7 +25,6 @@ from app.runtime.extensions.plugin.gil import (
 from app.runtime.settings import get_runtime_setting
 from app.schemas.plugin import PluginInstance, PluginRuntimeStatus
 
-PluginImportPreparer = Callable[..., None]
 PluginImportScanner = Callable[..., None]
 PluginValidator = Callable[[Any], bool]
 # 按物理插件 ID 读取安装时提交的运行时声明；未建立声明的存量安装返回空映射
@@ -136,7 +135,6 @@ class PluginLoader:
         self,
         *,
         plugins_root: Path,
-        import_preparer: PluginImportPreparer,
         import_scanner: PluginImportScanner,
         log: Any,
         runtime_status_writer: Optional[PluginRuntimeStatusWriter] = None,
@@ -147,7 +145,6 @@ class PluginLoader:
         保存插件目录、导入前置能力、状态回写端口、声明读取端口、GIL 归因端口和日志端口。
         """
         self._plugins_root = plugins_root
-        self._import_preparer = import_preparer
         self._import_scanner = import_scanner
         self._runtime_status_writer = runtime_status_writer
         self._runtime_declaration = runtime_declaration
@@ -232,10 +229,6 @@ class PluginLoader:
         try:
             module_name = f"app.plugins.{plugin_dir.name}"
             self._logger.debug(f"正在导入插件模块：{module_name}")
-            self._import_preparer(
-                plugin_id=plugin_dir.name,
-                plugin_dir=plugin_dir,
-            )
             self._import_scanner(
                 plugin_id=plugin_dir.name,
                 plugin_dir=plugin_dir,
@@ -298,10 +291,6 @@ class PluginLoader:
         module_name = f"app.plugins.{instance.instance_id.lower()}"
         self.clear_modules(instance.instance_id)
         try:
-            self._import_preparer(
-                plugin_id=instance.source_plugin_id.lower(),
-                plugin_dir=source_dir,
-            )
             self._import_scanner(
                 plugin_id=instance.source_plugin_id.lower(),
                 plugin_dir=source_dir,

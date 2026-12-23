@@ -67,11 +67,9 @@ def test_rss_link_without_site_module_is_a_readable_error(monkeypatch):
     helper = RssHelper()
     monkeypatch.setattr("app.startup.composition.site._SiteModuleCatalog.get_running_modules", staticmethod(lambda _method: []))
     http = Mock()
-    browser = Mock()
-    monkeypatch.setattr("app.application.rss._require_rss_ports", Mock(return_value=(http, browser, Mock())))
+    monkeypatch.setattr("app.application.rss._require_rss_ports", Mock(return_value=(http, Mock())))
     assert helper.get_rss_link("https://site.test", "cookie", "ua") == ("", "获取 https://site.test RSS链接失败：RSS 站点协议 Module 不可用")
     assert http.mock_calls == []
-    assert browser.mock_calls == []
 
 
 def test_tmdb_cache_without_file_backend_does_not_persist():

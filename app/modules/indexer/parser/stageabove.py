@@ -28,7 +28,7 @@ class StageAboveSiteUserInfo(SiteParserBase):
 
     def __init__(self, site_name: Optional[str], url: str, site_cookie: Optional[str], apikey: Optional[str],
                  token: Optional[str], request_utils: Optional[RequestUtils] = None, ua: Optional[str] = None,
-                 emulate: bool = False, proxy: Optional[bool] = None, api_url: Optional[str] = None) -> None:
+                 proxy: Optional[bool] = None, api_url: Optional[str] = None) -> None:
         """
         保留用户数据构造合同，API 使用无网页 Cookie 的独立客户端。
 
@@ -39,12 +39,11 @@ class StageAboveSiteUserInfo(SiteParserBase):
         :param token: API Key 为空时使用的 API Token
         :param request_utils: 可注入的统一传输客户端
         :param ua: 请求 User-Agent
-        :param emulate: 保留旧合同，不启动浏览器仿真
         :param proxy: 是否使用站点代理
         :param api_url: 保留统一解析器构造合同的接口地址
         """
         super().__init__(site_name=site_name, url=url, site_cookie=None, apikey=apikey, token=token,
-                         request_utils=request_utils or RequestUtils(), ua=ua, emulate=False, proxy=proxy,
+                         request_utils=request_utils or RequestUtils(), ua=ua, proxy=proxy,
                          api_url=api_url)
 
     def parse(self) -> None:

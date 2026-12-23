@@ -113,7 +113,6 @@ from app.runtime.compat.imports import (
     detect_plugins_package_root_shadowing,
     restore_plugins_package_root,
 )
-from app.runtime.compat.resources import scan_plugin_resource_imports
 from app.runtime.execution import run_in_threadpool_to_completion
 from app.runtime.extensions.plugin.database import (
     PluginDatabase,
@@ -125,7 +124,6 @@ from app.runtime.extensions.plugin.manager import (
     PluginManager,
     configure_plugin_catalog_factory,
     configure_plugin_legacy_import_services,
-    configure_plugin_resource_import_preparer,
     configure_plugin_route_refresher,
     configure_plugin_runtime_factory,
     configure_site_auth_level_provider,
@@ -152,7 +150,6 @@ from app.runtime.extensions.plugin.system import (
 )
 from app.runtime.log import logger, normalize_log_expiry, set_plugin_instance_log_level
 from app.runtime.loop import main_loop_registry
-from app.runtime.resources import acquire_managed_resource
 from app.runtime.settings import get_runtime_setting
 from app.schemas.exception import PluginMutationRejectedError
 from app.schemas.plugin import PluginInstance, PluginRuntimeStatus
@@ -462,22 +459,6 @@ def _build_plugin_database() -> PluginDatabase:
     )
 
 
-def _prepare_legacy_plugin_import(*, plugin_id: str, plugin_dir: Path) -> None:
-    """
-    在执行旧插件顶层代码前准备其静态导入所需的宿主资源。
-    """
-    capabilities = scan_plugin_resource_imports(plugin_id, plugin_dir)
-    if "host.display" in capabilities:
-        from app.adapters.network.browser import configure_browser_queue
-
-        configure_browser_queue()
-    for capability_id in capabilities:
-        acquire_managed_resource(
-            capability_id,
-            reason="legacy_plugin_import",
-        )
-
-
 def build_plugin_runtime_graph(host: PluginRuntimeHost) -> PluginRuntime:
     """
     在启动组合根构造插件 Runtime 的完整依赖图。
@@ -491,7 +472,6 @@ def build_plugin_runtime_graph(host: PluginRuntimeHost) -> PluginRuntime:
             system=lambda: get_plugin_system(),
             database=lambda: get_plugin_database(),
             catalog_factory=lambda mapper: _build_plugin_catalog(mapper),
-            import_preparer=_prepare_legacy_plugin_import,
             import_scanner=scan_plugin_legacy_imports,
             auth_level=lambda: SitesHelper().auth_level,
             remote_entry=host.get_plugin_remote_entry,
@@ -812,7 +792,6 @@ def configure_plugin_services() -> None:
         diagnostics_configurator=configure_legacy_import_diagnostics,
         import_scanner=scan_plugin_legacy_imports,
     )
-    configure_plugin_resource_import_preparer(_prepare_legacy_plugin_import)
     configure_site_auth_level_provider(lambda: SitesHelper().auth_level)
     configure_installed_plugins_provider(
         lambda: get_configured_system_config().get(SystemConfigKey.UserInstalledPlugins) or []

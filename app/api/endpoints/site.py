@@ -43,7 +43,6 @@ from app.application.site.sites import SitesHelper  # pylint: disable=import-err
 from app.chain.site import SiteChain
 from app.chain.torrents import TorrentsChain
 from app.domain.site import indexer_supports_media_type, music_subscription_sites
-from app.runtime.log import logger
 from app.runtime.tasks import TaskRegistry
 from app.schemas.common import JsonData
 from app.schemas.common import JsonObject as _SchemaJsonObject
@@ -53,7 +52,6 @@ from app.schemas.site import Site as _SchemaSite
 from app.schemas.site import SiteAuth as _SchemaSiteAuth
 from app.schemas.site import SiteCategory as _SchemaSiteCategory
 from app.schemas.site import SiteCookieSet as _SchemaSiteCookieSet
-from app.schemas.site import SiteCookieUpdate as _SchemaSiteCookieUpdate
 from app.schemas.site import SiteIconData as _SchemaSiteIconData
 from app.schemas.site import SiteMappingData as _SchemaSiteMappingData
 from app.schemas.site import SiteOption as _SchemaSiteOption
@@ -80,7 +78,6 @@ def _project_site(site: Any, *, include_secrets: bool) -> dict[str, JsonData]:
         "ua": site.ua,
         "proxy": site.proxy,
         "filter": site.filter,
-        "render": site.render,
         "public": site.public,
         "note": site.note,
         "limit_interval": site.limit_interval,
@@ -341,61 +338,6 @@ async def update_sites_priority(
     return _SchemaResponse(success=result.success, message=result.message)
 
 
-def _update_site_cookie(
-    site_id: int,
-    username: str,
-    password: str,
-    code: Optional[str],
-    query: SiteQueryService,
-) -> _SchemaResponse[None]:
-    """
-    执行站点 Cookie 与 UA 更新。
-
-    :param site_id: 站点编号
-    :param username: 站点登录用户名
-    :param password: 站点登录密码
-    :param code: 二步验证码或密钥
-    :param query: 站点查询服务
-    :return: 更新结果
-    """
-    site_info = query.get_sync(site_id)
-    if not site_info:
-        raise HTTPException(
-            status_code=404,
-            detail=f"站点 {site_id} 不存在！",
-        )
-    logger.info(f"开始更新站点【{site_info.name}】Cookie&UA")
-    state, message = SiteChain().update_cookie(
-        site_info=site_info, username=username, password=password, two_step_code=code
-    )
-    if state:
-        logger.info(f"站点【{site_info.name}】Cookie&UA更新成功")
-    else:
-        logger.error(f"站点【{site_info.name}】Cookie&UA更新失败：{message}")
-    return _SchemaResponse(success=state, message=message)
-
-
-@router.post(
-    "/cookie/{site_id}", summary="更新站点Cookie&UA", response_model=_SchemaResponse[None]
-)
-def update_cookie_by_body(
-    site_id: int,
-    site_cookie_update: _SchemaSiteCookieUpdate,
-    query: SiteQueryService = Depends(get_site_sync_query_service),
-    _: ApiPrincipal = Depends(require_web_operation("site.cookie.update")),
-) -> Any:
-    """
-    使用请求体中的用户密码更新站点Cookie
-    """
-    return _update_site_cookie(
-        site_id=site_id,
-        username=site_cookie_update.username,
-        password=site_cookie_update.password,
-        code=site_cookie_update.code,
-        query=query,
-    )
-
-
 @router.post(
     "/cookie/{site_id}/set",
     summary="直接保存站点Cookie&UA",
@@ -416,29 +358,6 @@ async def set_cookie_by_body(
         ua=site_cookie_set.ua,
     )
     return _SchemaResponse(success=result.success, message=result.message)
-
-
-@router.get(
-    "/cookie/{site_id}", summary="更新站点Cookie&UA", response_model=_SchemaResponse[None]
-)
-def update_cookie(
-    site_id: int,
-    username: str,
-    password: str,
-    code: Optional[str] = None,
-    query: SiteQueryService = Depends(get_site_sync_query_service),
-    _: ApiPrincipal = Depends(require_web_operation("site.cookie.update")),
-) -> Any:
-    """
-    使用用户密码更新站点Cookie
-    """
-    return _update_site_cookie(
-        site_id=site_id,
-        username=username,
-        password=password,
-        code=code,
-        query=query,
-    )
 
 
 @router.post(

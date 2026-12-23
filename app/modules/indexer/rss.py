@@ -1,7 +1,7 @@
 """
 索引模块拥有的 RSS 生成页面、表单参数及过期响应协议。
 
-这里只选择和解释站点配方，HTTP、浏览器和 XML 解析仍由公共用例执行。
+这里只选择和解释站点配方，HTTP 和 XML 解析仍由公共用例执行。
 """
 
 import re
@@ -39,7 +39,7 @@ _SITE_RECIPES: dict[str, dict[str, Any]] = {
                "&c58=58&c103=103&c101=101&c60=60",
     },
     "monikadesign.uk": {"xpath": "//a/@href", "url": "rss"},
-    "zhuque.in": {"xpath": "//a/@href", "url": "user/rss", "render": True},
+    "zhuque.in": {"xpath": "//a/@href", "url": "user/rss", "method": "manual"},
     "hdwing.org": {"params": {**_DEFAULT_PARAMS, "rsscart": 0}},
     "audiences.me": {"params": {**_DEFAULT_PARAMS, "torrent_type": 1, "exp": 180}},
     "shadowflow.org": {
@@ -75,7 +75,6 @@ def get_rss_recipe(url: str) -> RssLinkRecipe:
         url=urljoin(url, conf.get("url") or "getrss.php"),
         xpath=conf.get("xpath") or _DEFAULT_XPATH,
         params=dict(conf.get("params", _DEFAULT_PARAMS)),
-        render=bool(conf.get("render")),
         method=conf.get("method", "post"),
     )
 

@@ -226,8 +226,8 @@ def test_global_mutations_keep_privilege_boundaries():
     ("manage.site", [
         site_endpoint.read_sites, site_endpoint.read_sites_by_media_type, site_endpoint.read_site,
         site_endpoint.read_site_by_domain, site_endpoint.add_site, site_endpoint.update_site,
-        site_endpoint.delete_site, site_endpoint.update_sites_priority, site_endpoint.update_cookie_by_body,
-        site_endpoint.update_cookie, site_endpoint.set_cookie_by_body, site_endpoint.refresh_userdata,
+        site_endpoint.delete_site, site_endpoint.update_sites_priority,
+        site_endpoint.set_cookie_by_body, site_endpoint.refresh_userdata,
         site_endpoint.read_userdata_latest, site_endpoint.read_userdata, site_endpoint.site_resource,
         site_endpoint.test_site, site_endpoint.site_category, site_endpoint.read_statistics,
         site_endpoint.read_statistic_by_domain,

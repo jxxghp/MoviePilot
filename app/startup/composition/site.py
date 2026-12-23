@@ -7,8 +7,6 @@ from typing import Any, Callable, Iterator, Mapping, Optional, cast
 from urllib.parse import urljoin, urlsplit
 
 from app.adapters.external.cookiecloud import CookieCloudHelper
-from app.adapters.external.ocr import OcrHelper
-from app.adapters.network.browser import PlaywrightHelper
 from app.adapters.network.cloudflare import under_challenge
 from app.adapters.network.http import (
     HttpConnectionError,
@@ -21,7 +19,6 @@ from app.adapters.network.http import (
 from app.adapters.system import rust as rust_accel
 from app.application.module import get_module_manager
 from app.application.rss import (
-    RssBrowserPort,
     RssHttpPort,
     RssLinkRecipe,
     RssParserPort,
@@ -31,14 +28,6 @@ from app.application.rss import (
     configure_rss_site_port,
     reset_rss_ports,
     reset_rss_site_port,
-)
-from app.application.security.cookie import (
-    CaptchaHttpPort,
-    CaptchaOcrPort,
-    CookieBrowserPort,
-    CookieResult,
-    configure_cookie_ports,
-    reset_cookie_ports,
 )
 from app.application.site.protocol import (
     SiteProtocolPort,
@@ -58,7 +47,6 @@ from app.application.torrent.download import (
     reset_torrent_port,
 )
 from app.chain.site import (
-    SiteBrowserPort,
     SiteChallengePort,
     SiteCookieCloudPort,
     SiteHttpPort,
@@ -356,22 +344,6 @@ class _RssHttpAdapter:
         return decoded
 
 
-class _RssBrowserAdapter:
-    """
-    用 PlaywrightHelper 实现 RSS 页面渲染窄端口。
-    """
-
-    def render(self, *, url: str, cookie: str, ua: str,
-               proxies: Optional[dict[str, Any]], timeout: int) -> Optional[str]:
-        """
-        渲染站点 RSS 配置页面并返回源码。
-        """
-        source: Optional[str] = PlaywrightHelper().get_page_source(
-            url=url, cookies=cookie, ua=ua, proxies=proxies, timeout=timeout
-        )
-        return source
-
-
 class _RssParserAdapter:
     """
     用可选 Rust 加速器实现 RSS 解析窄端口。
@@ -382,50 +354,6 @@ class _RssParserAdapter:
         调用原生解析器，不可用时保留 None 兜底语义。
         """
         return rust_accel.parse_rss_items(content, max_items)
-
-
-class _CookieBrowserAdapter:
-    """
-    用 PlaywrightHelper 实现站点登录浏览器窄端口。
-    """
-
-    def action(self, *, url: str, callback: Callable[[Any], CookieResult],
-               proxies: Optional[dict[str, Any]], timeout: Optional[int]) -> CookieResult:
-        """
-        在浏览器受控会话中执行 Application 登录回调。
-        """
-        return cast(
-            CookieResult,
-            PlaywrightHelper().action(
-                url=url, callback=callback, proxies=proxies, timeout=timeout
-            ),
-        )
-
-
-class _CaptchaHttpAdapter:
-    """
-    用 RequestUtils 实现验证码图片下载窄端口。
-    """
-
-    def fetch(self, *, url: str, cookie: str, ua: str) -> Optional[bytes]:
-        """
-        下载验证码图片，仅向 Application 返回图片字节。
-        """
-        response = RequestUtils(ua=ua, cookies=cookie).get_res(url)
-        return response.content if response and response.content else None
-
-
-class _CaptchaOcrAdapter:
-    """
-    用 OcrHelper 实现验证码识别窄端口。
-    """
-
-    def recognize(self, image_data: bytes) -> str:
-        """
-        把原始验证码图片字节交给 OCR 服务识别。
-        """
-        text: str = OcrHelper().get_captcha_text(image_data=image_data)
-        return text
 
 
 class _TorrentHttpAdapter:
@@ -544,33 +472,6 @@ class _SiteHttpAdapter:
         yield None
 
 
-class _SiteBrowserAdapter:
-    """
-    用 PlaywrightHelper 实现站点链浏览器渲染端口。
-    """
-
-    def render(
-        self,
-        *,
-        url: str,
-        cookies: str,
-        ua: str,
-        proxies: Optional[Mapping[str, Any]],
-        timeout: int,
-    ) -> Optional[str]:
-        """
-        渲染页面；浏览器 helper 在返回前关闭页面与上下文。
-        """
-        source: Optional[str] = PlaywrightHelper().get_page_source(
-            url=url,
-            cookies=cookies,
-            ua=ua,
-            proxies=dict(proxies) if proxies else None,
-            timeout=timeout,
-        )
-        return source
-
-
 class _SiteChallengeAdapter:
     """
     用统一 Cloudflare 规则实现页面挑战识别端口。
@@ -597,7 +498,7 @@ class _SiteCookieCloudAdapter:
 
 def configure_site_access_composition() -> None:
     """
-    统一装配 RSS、登录、种子下载与站点链技术边。
+    统一装配 RSS、种子下载与站点链技术边。
     """
     reset_site_access_composition()
     try:
@@ -608,19 +509,12 @@ def configure_site_access_composition() -> None:
         configure_site_protocol_composition()
         configure_rss_ports(
             http=cast(RssHttpPort, _RssHttpAdapter()),
-            browser=cast(RssBrowserPort, _RssBrowserAdapter()),
             parser=cast(RssParserPort, _RssParserAdapter()),
         )
         configure_candidate_index_accelerator(rust_accel)
-        configure_cookie_ports(
-            browser=cast(CookieBrowserPort, _CookieBrowserAdapter()),
-            http=cast(CaptchaHttpPort, _CaptchaHttpAdapter()),
-            ocr=cast(CaptchaOcrPort, _CaptchaOcrAdapter()),
-        )
         configure_torrent_port(cast(TorrentHttpPort, _TorrentHttpAdapter()))
         configure_site_ports(
             http=cast(SiteHttpPort, _SiteHttpAdapter()),
-            browser=cast(SiteBrowserPort, _SiteBrowserAdapter()),
             challenge=cast(SiteChallengePort, _SiteChallengeAdapter()),
             cookiecloud=cast(SiteCookieCloudPort, _SiteCookieCloudAdapter()),
         )
@@ -638,7 +532,6 @@ def reset_site_access_composition() -> None:
     configure_site_access_policy(None)
     reset_site_ports()
     reset_torrent_port()
-    reset_cookie_ports()
     reset_rss_ports()
     reset_candidate_index_accelerator()
     reset_site_protocol_composition()

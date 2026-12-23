@@ -652,25 +652,6 @@ class ConfigModel(BaseModel):
     SITE_MESSAGE: bool = Field(default=True, description='读取和发送站点消息')
     NO_CACHE_SITE_KEY: str = Field(default="", description='不缓存站点资源的域名关键字，多个使用,分隔；留空时所有站点使用缓存')
     OCR_HOST: str = Field(default="https://movie-pilot.org", description='OCR服务器地址，用于识别站点验证码')
-    BROWSER_EMULATION: str = Field(
-        default="cloakbrowser",
-        description='仿真类型：cloakbrowser 或 flaresolverr，其他值按 cloakbrowser 处理',
-    )
-    CLOAKBROWSER_HUMANIZE: bool = Field(default=True, description='CloakBrowser 是否启用拟人化输入')
-    CLOAKBROWSER_HUMAN_PRESET: str = Field(default="default", description='CloakBrowser 拟人化输入预设：default 或 careful')
-    CLOAKBROWSER_MAX_CONCURRENCY: int = Field(
-        default=3, ge=1, description="同时存活的 CloakBrowser 实例上限，默认 3；提高前需确认授权并发额度",
-    )
-    CLOAKBROWSER_QUEUE_TIMEOUT: int = Field(
-        default=60, ge=1, description="等待 CloakBrowser 实例名额的最长秒数，默认 60 秒",
-    )
-    CLOAKBROWSER_OPERATION_TIMEOUT: int = Field(
-        default=120, ge=1, description="CloakBrowser 启动及单次原生操作的最长秒数，超时回收实例，默认 120 秒",
-    )
-    CLOAKBROWSER_CLOSE_TIMEOUT: int = Field(
-        default=5, ge=1, description="CloakBrowser 关闭宽限秒数，超时强制回收本次进程树，默认 5 秒",
-    )
-    FLARESOLVERR_URL: Optional[str] = Field(default=None, description='FlareSolverr 服务地址，例如 http://127.0.0.1:8191')
     SITE_USER_AGENT: Annotated[
         Optional[str],
         SettingPolicy(validate=_validate_site_user_agent),
@@ -929,11 +910,6 @@ class ConfigModel(BaseModel):
     ALIPAN_SNAPSHOT_CHECK_FOLDER_MODTIME: bool = Field(
         default=False,
         description='对阿里云盘进行快照对比时，是否检查文件夹的修改时间（默认关闭，因为阿里云盘目录时间不随子文件变更而更新）',
-    )
-
-    PLAYWRIGHT_BROWSER_TYPE: str = Field(
-        default="chromium",
-        description='Playwright浏览器类型，供插件直接使用 Playwright 时读取',
     )
 
     # =================== 调度配置 ===================

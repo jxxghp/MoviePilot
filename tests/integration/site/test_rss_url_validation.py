@@ -21,7 +21,7 @@ def rss_ports():
     http_port = Mock()
     parser_port = Mock()
     parser_port.parse.return_value = None
-    configure_rss_ports(http=http_port, browser=Mock(), parser=parser_port)
+    configure_rss_ports(http=http_port, parser=parser_port)
     yield http_port
     reset_rss_ports()
 

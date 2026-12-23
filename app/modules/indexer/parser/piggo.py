@@ -31,7 +31,7 @@ class PiggoSiteUserInfo(SiteParserBase):
 
     def __init__(self, site_name: Optional[str], url: str, site_cookie: Optional[str], apikey: Optional[str],
                  token: Optional[str], request_utils: Optional[RequestUtils] = None, ua: Optional[str] = None,
-                 emulate: bool = False, proxy: Optional[bool] = None, api_url: Optional[str] = None) -> None:
+                 proxy: Optional[bool] = None, api_url: Optional[str] = None) -> None:
         """
         使用无网页会话的客户端读取资料，避免自动复用 Cookie。
 
@@ -42,12 +42,11 @@ class PiggoSiteUserInfo(SiteParserBase):
         :param token: API Key 为空时使用的长期存取令牌
         :param request_utils: 可注入的无网页会话传输客户端
         :param ua: 请求 User-Agent
-        :param emulate: 保留基类签名，不启动浏览器
         :param proxy: 是否使用系统代理
         :param api_url: 资源声明的独立 API 地址
         """
         super().__init__(site_name=site_name, url=url, site_cookie=None, apikey=apikey, token=token,
-                         request_utils=request_utils or RequestUtils(), ua=ua, emulate=False, proxy=proxy, api_url=api_url)
+                         request_utils=request_utils or RequestUtils(), ua=ua, proxy=proxy, api_url=api_url)
 
     def parse(self) -> None:
         """
@@ -69,7 +68,7 @@ class PiggoSiteUserInfo(SiteParserBase):
 
     def _parse_site_page(self, html_text: SitePage) -> None:
         """
-        配置独立 API 和共享流控，Cookie、浏览器仿真及旧页面参数不参与请求。
+        配置独立 API 和共享流控，Cookie 及旧页面参数不参与请求。
 
         :param html_text: 保留基类签名，不读取 HTML
         """

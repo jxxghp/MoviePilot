@@ -22,7 +22,6 @@ from app.runtime.resources import (
     MANAGED_RESOURCE_SYNC_KIND,
 )
 
-_DEFAULT_RESOURCE_ROOT = Path(__file__).resolve().parents[2] / "adapters"
 _RESOURCE_KINDS = {MANAGED_RESOURCE_SYNC_KIND, MANAGED_RESOURCE_ASYNC_KIND}
 
 
@@ -220,8 +219,11 @@ def build_managed_resource_registry(
     """
     从 data-only manifest 构建不导入资源实现的注册表。
     """
+    # Lite 无内置托管资源；显式提供的声明根仍须通过完整校验。
+    if roots is None:
+        return CapabilityRegistry({}, kinds=_RESOURCE_KINDS, selector_schemas={})
     registry = CapabilityRegistry.discover(
-        tuple(roots) if roots is not None else (_DEFAULT_RESOURCE_ROOT,),
+        tuple(roots),
         kinds=_RESOURCE_KINDS,
         selector_schemas={},
     )

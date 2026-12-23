@@ -151,8 +151,7 @@ def configure_allocator_background_thread(max_threads: int = 1) -> bool:
     """
     让 jemalloc 后台回收线程只在主进程运行，并从子进程将继承的 ``MALLOC_CONF`` 中移除相关项。
 
-    后台线程按衰减时间把空闲脏页归还系统，但 ``MALLOC_CONF`` 与 ``LD_PRELOAD`` 会被所有子进程
-    继承，Chromium 的 GPU 进程在后台线程开启时无法启动，浏览器仿真整体 abort。
+    后台线程按衰减时间把空闲脏页归还系统，但 ``MALLOC_CONF`` 与 ``LD_PRELOAD`` 会被所有子进程继承，因此只在主进程动态启用。
 
     :param max_threads: 后台线程上限
     :return: 是否在运行时实际开启了后台线程

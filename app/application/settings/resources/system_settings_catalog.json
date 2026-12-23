@@ -116,11 +116,6 @@
       "group": "performance",
       "source_file": "app/runtime/config.py"
     },
-    "BROWSER_EMULATION": {
-      "description": "仿真类型：cloakbrowser 或 flaresolverr，其他值按 cloakbrowser 处理",
-      "group": "sites",
-      "source_file": "app/runtime/config.py"
-    },
     "BTRFS_FSID_DEDUP": {
       "description": "是否启用 Btrfs FSID 子卷容量去重（仅 Linux amd64/arm64）",
       "group": "application",
@@ -149,36 +144,6 @@
     "CACHE_REDIS_POOL_TIMEOUT": {
       "description": "Redis 连接池耗尽时等待可用连接的时间（秒）",
       "group": "cache",
-      "source_file": "app/runtime/config.py"
-    },
-    "CLOAKBROWSER_CLOSE_TIMEOUT": {
-      "description": "CloakBrowser 关闭宽限秒数，超时强制回收本次进程树，默认 5 秒",
-      "group": "sites",
-      "source_file": "app/runtime/config.py"
-    },
-    "CLOAKBROWSER_HUMANIZE": {
-      "description": "CloakBrowser 是否启用拟人化输入",
-      "group": "sites",
-      "source_file": "app/runtime/config.py"
-    },
-    "CLOAKBROWSER_HUMAN_PRESET": {
-      "description": "CloakBrowser 拟人化输入预设：default 或 careful",
-      "group": "sites",
-      "source_file": "app/runtime/config.py"
-    },
-    "CLOAKBROWSER_MAX_CONCURRENCY": {
-      "description": "同时存活的 CloakBrowser 实例上限，默认 3；提高前需确认授权并发额度",
-      "group": "sites",
-      "source_file": "app/runtime/config.py"
-    },
-    "CLOAKBROWSER_OPERATION_TIMEOUT": {
-      "description": "CloakBrowser 启动及单次原生操作的最长秒数，超时回收实例，默认 120 秒",
-      "group": "sites",
-      "source_file": "app/runtime/config.py"
-    },
-    "CLOAKBROWSER_QUEUE_TIMEOUT": {
-      "description": "等待 CloakBrowser 实例名额的最长秒数，默认 60 秒",
-      "group": "sites",
       "source_file": "app/runtime/config.py"
     },
     "COMMUNITY_MEDALS_ENABLE": {
@@ -541,11 +506,6 @@
       "group": "feishu",
       "source_file": "app/runtime/config.py"
     },
-    "FLARESOLVERR_URL": {
-      "description": "FlareSolverr 服务地址，例如 http://127.0.0.1:8191",
-      "group": "sites",
-      "source_file": "app/runtime/config.py"
-    },
     "FRONTEND_PATH": {
       "description": "前端资源路径",
       "group": "application",
@@ -844,11 +804,6 @@
     "PIP_PROXY": {
       "description": "pip镜像站点，格式：https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple",
       "group": "dependencies",
-      "source_file": "app/runtime/config.py"
-    },
-    "PLAYWRIGHT_BROWSER_TYPE": {
-      "description": "Playwright浏览器类型，供插件直接使用 Playwright 时读取",
-      "group": "storage",
       "source_file": "app/runtime/config.py"
     },
     "PLUGIN_AUTO_RELOAD": {

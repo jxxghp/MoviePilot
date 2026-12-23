@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 
@@ -154,33 +154,6 @@ for name in (
     assert result.returncode == 0, result.stderr
 
 
-def test_browser_sdk_import_is_provider_free():
-    """
-    仅导入浏览器 SDK 不得加载浏览器或虚拟显示实现。
-    """
-    script = """
-import sys
-import app.sdk.browser
-
-for name in (
-    "cloakbrowser",
-    "pyvirtualdisplay",
-    "app.adapters.network.browser",
-    "app.adapters.system.display.resource",
-):
-    assert name not in sys.modules, name
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=PROJECT_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert result.returncode == 0, result.stderr
-
-
 def test_feishu_sdk_exports_host_long_connection():
     """
     飞书 SDK 复用宿主传输实现，插件与宿主飞书模块是同一个类。
@@ -191,132 +164,6 @@ def test_feishu_sdk_exports_host_long_connection():
     assert feishu_sdk.FeishuLongConnection is feishu_adapter.FeishuLongConnection
     assert feishu_sdk.FatalConnectionError is feishu_adapter.FatalConnectionError
     assert feishu_sdk.FEISHU_DOMAIN == "https://open.feishu.cn"
-
-
-def test_browser_sdk_exports_queue_status_and_cancellation_contracts():
-    """
-    浏览器 SDK 应复用 canonical 队列状态、取消边界与异常类型，不复制运行时状态。
-    """
-    from app.runtime import browser as runtime_browser
-    from app.sdk import browser as browser_sdk
-
-    assert browser_sdk.BrowserQueueStatus is runtime_browser.BrowserQueueStatus
-    assert (
-        browser_sdk.BrowserQueueCancelledError
-        is runtime_browser.BrowserQueueCancelledError
-    )
-    assert (
-        browser_sdk.BrowserOperationTimeoutError
-        is runtime_browser.BrowserOperationTimeoutError
-    )
-    assert browser_sdk.browser_request is runtime_browser.browser_request
-    assert (
-        browser_sdk.get_browser_queue_status
-        is runtime_browser.get_browser_queue_status
-    )
-
-
-def test_browser_sdk_delegates_sync_and_async_launch(monkeypatch):
-    """
-    SDK 只转发浏览器参数，不复制宿主生命周期实现。
-    """
-    from app.sdk import browser as browser_sdk
-    from app.adapters.network import browser as browser_adapter
-
-    sync_context = object()
-    async_context = object()
-    sync_launch = MagicMock(return_value=sync_context)
-    async_launch = AsyncMock(return_value=async_context)
-    monkeypatch.setattr(browser_adapter, "launch_browser_context", sync_launch)
-    monkeypatch.setattr(browser_adapter, "launch_browser_context_async", async_launch)
-
-    assert browser_sdk.launch_browser_context(headless=False, locale="zh-CN") is sync_context
-
-    async def run_async():
-        return await browser_sdk.launch_browser_context_async(
-            headless=True,
-            timezone="Asia/Shanghai",
-        )
-
-    import asyncio
-
-    assert asyncio.run(run_async()) is async_context
-    sync_launch.assert_called_once_with(headless=False, locale="zh-CN")
-    async_launch.assert_awaited_once_with(
-        headless=True,
-        timezone="Asia/Shanghai",
-    )
-
-
-def test_browser_sdk_delegates_sync_and_async_context(monkeypatch):
-    """
-    SDK 浏览器任务上下文应转发取消条件、排队超时与其余参数，不复制生命周期逻辑。
-    """
-    import asyncio
-    from contextlib import asynccontextmanager, contextmanager
-
-    from app.adapters.network import browser as browser_adapter
-    from app.sdk import browser as browser_sdk
-
-    sync_context = object()
-    async_context = object()
-    sync_calls: list[dict] = []
-    async_calls: list[dict] = []
-
-    @contextmanager
-    def fake_browser_context(**kwargs):
-        sync_calls.append(kwargs)
-        yield sync_context
-
-    @asynccontextmanager
-    async def fake_browser_context_async(**kwargs):
-        async_calls.append(kwargs)
-        yield async_context
-
-    def cancel_check() -> bool:
-        return False
-
-    monkeypatch.setattr(browser_adapter, "browser_context", fake_browser_context)
-    monkeypatch.setattr(
-        browser_adapter,
-        "browser_context_async",
-        fake_browser_context_async,
-    )
-
-    with browser_sdk.browser_context(
-        headless=False,
-        cancelled=cancel_check,
-        queue_timeout=12.5,
-        locale="zh-CN",
-    ) as entered_sync:
-        assert entered_sync is sync_context
-
-    async def run_async():
-        async with browser_sdk.browser_context_async(
-            headless=True,
-            cancelled=cancel_check,
-            queue_timeout=8.0,
-            timezone="Asia/Shanghai",
-        ) as entered_async:
-            assert entered_async is async_context
-
-    asyncio.run(run_async())
-    assert sync_calls == [
-        {
-            "headless": False,
-            "cancelled": cancel_check,
-            "queue_timeout": 12.5,
-            "locale": "zh-CN",
-        }
-    ]
-    assert async_calls == [
-        {
-            "headless": True,
-            "cancelled": cancel_check,
-            "queue_timeout": 8.0,
-            "timezone": "Asia/Shanghai",
-        }
-    ]
 
 
 @pytest.mark.parametrize(("plugin_icon", "override", "expected"), [

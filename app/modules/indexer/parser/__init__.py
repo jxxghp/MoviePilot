@@ -102,7 +102,6 @@ class SiteParserBase(metaclass=ABCMeta):
                  token: Optional[str],
                  request_utils: Optional[RequestUtils] = None,
                  ua: Optional[str] = None,
-                 emulate: bool = False,
                  proxy: Optional[bool] = None,
                  api_url: Optional[str] = None) -> None:
         """
@@ -115,7 +114,6 @@ class SiteParserBase(metaclass=ABCMeta):
         :param token: 站点 Token
         :param request_utils: 可复用的统一 HTTP 请求客户端
         :param ua: 请求 User-Agent
-        :param emulate: 是否使用浏览器仿真
         :param proxy: 是否使用系统代理
         :param api_url: 站点独立 API 基础地址
         """
@@ -133,7 +131,6 @@ class SiteParserBase(metaclass=ABCMeta):
         self._api_url = api_url
         self._request_utils = request_utils or RequestUtils(use_session=True)
         self._ua = ua.strip() if isinstance(ua, str) else ua
-        self._emulate = emulate
         self._proxy = proxy
         self._index_html: SitePage = ""
         # 用户信息

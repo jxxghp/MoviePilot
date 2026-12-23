@@ -193,7 +193,6 @@ def _build_world(
         system=lambda: SimpleNamespace(),
         database=lambda: SimpleNamespace(),
         catalog_factory=lambda _mapper: SimpleNamespace(),
-        import_preparer=lambda **_kwargs: None,
         import_scanner=lambda **_kwargs: None,
         auth_level=lambda: 0,
         remote_entry=lambda _plugin_id, _page: "",

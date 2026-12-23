@@ -22,7 +22,7 @@
     "mypy-jinja2.*,starlette.*": {
       "follow_imports": "silent"
     },
-    "mypy-lxml.*,anitopy.*,apscheduler.*,cloakbrowser.*,cn2an.*,http_ece.*,moviepilot_rust.*,oss2.*,pillow_avif.*,py_vapid.*,pyquery.*,pystray.*,smbclient.*,smbprotocol.*,telegramify_markdown.*,torrentool.*": {
+    "mypy-lxml.*,anitopy.*,apscheduler.*,cn2an.*,http_ece.*,moviepilot_rust.*,oss2.*,pillow_avif.*,py_vapid.*,pyquery.*,pystray.*,smbclient.*,smbprotocol.*,telegramify_markdown.*,torrentool.*": {
       "ignore_missing_imports": "True"
     },
     "mypy-pydantic.*,pydantic_settings.*,typing_extensions.*,uvicorn.*,pytest.*,_pytest.*": {

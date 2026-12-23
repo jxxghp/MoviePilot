@@ -175,18 +175,6 @@ def test_rss_helper_parse_uses_rust_parser():
             """
             return RequestUtils.get_decoded_xml_content(response, **kwargs)
 
-    class FakeBrowserPort:
-        """
-        占位浏览器 Port，本用例不会触达。
-        """
-
-        @staticmethod
-        def render(**_kwargs):
-            """
-            拒绝意外浏览器访问。
-            """
-            raise AssertionError("不应访问浏览器")
-
     class RustParserPort:
         """
         通过 Application Port 调用真实 Rust 解析入口。
@@ -200,7 +188,7 @@ def test_rss_helper_parse_uses_rust_parser():
             return rust_accel.parse_rss_items(content, max_items)
 
     configure_rss_ports(
-        http=FakeHttpPort(), browser=FakeBrowserPort(), parser=RustParserPort()
+        http=FakeHttpPort(), parser=RustParserPort()
     )
 
     try:

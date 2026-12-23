@@ -256,7 +256,7 @@ def test_f047_expired_rss_preserves_renewal_signal(monkeypatch, message):
     站点过期纯文本保留None合同以进入续期路径。
     """
     response = SimpleNamespace(status_code=200, content=message.encode(), text=message)
-    ports = (SimpleNamespace(get=lambda **kwargs: response, decode_xml=lambda response, **kwargs: response.text), None, None)
+    ports = (SimpleNamespace(get=lambda **kwargs: response, decode_xml=lambda response, **kwargs: response.text), None)
     monkeypatch.setattr(rss, '_require_rss_ports', lambda: ports)
     monkeypatch.setattr(rss.RssHelper, '_RssHelper__parse_with_rust', lambda self, value: None)
     assert rss.RssHelper().parse('https://site.invalid/rss') is None

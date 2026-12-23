@@ -53,7 +53,7 @@ def boundary(monkeypatch):
     request.post_res.side_effect = [_response(PROFILE), _response(_page("seeding")), _response(_page("leeching"))]
     parser = piggo.PiggoSiteUserInfo(
         site_name="猪猪", url="https://piggo.me/", site_cookie="unused-cookie", apikey=" synthetic-key ",
-        token="unused-token", request_utils=request, ua="Piggo-Test", proxy=True, emulate=True,
+        token="unused-token", request_utils=request, ua="Piggo-Test", proxy=True,
     )
     return parser, request
 

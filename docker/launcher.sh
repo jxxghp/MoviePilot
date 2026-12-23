@@ -16,7 +16,7 @@ RUNTIME_ROOT="${MOVIEPILOT_RUNTIME_CONTROL_ROOT:-/run/moviepilot/control}"
 UPDATE_PENDING_FILE="${MOVIEPILOT_UPDATE_PENDING_FILE:-/var/lib/moviepilot/update/__update_pending__}"
 UPDATE_PREVIOUS_APP="/app.__update_previous__"
 CONTROL_FILES=()
-CONTROL_REQUIRED_FILES=(entrypoint.sh update.sh browser.sh cert.sh)
+CONTROL_REQUIRED_FILES=(entrypoint.sh update.sh cert.sh)
 
 function collect_control_files() {
     local control_dir="$1"

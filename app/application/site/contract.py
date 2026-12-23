@@ -23,7 +23,6 @@ _SITE_MUTATION_FIELDS = frozenset(
         "token",
         "proxy",
         "filter",
-        "render",
         "public",
         "note",
         "limit_interval",
@@ -63,40 +62,6 @@ _SITE_USERDATA_MUTATION_FIELDS = frozenset(
         "updated_time",
     }
 )
-
-
-class SiteCookieLoginSource(Protocol):
-    """
-    Cookie 登录消费的只读站点字段，兼容持久化快照和 API 查询 DTO。
-    """
-
-    @property
-    def id(self) -> Optional[int]:
-        """
-        返回站点主键，未保存的配置可为空。
-        """
-        ...
-
-    @property
-    def url(self) -> Optional[str]:
-        """
-        返回站点登录入口。
-        """
-        ...
-
-    @property
-    def proxy(self) -> Optional[int]:
-        """
-        返回是否使用宿主代理的配置。
-        """
-        ...
-
-    @property
-    def timeout(self) -> Optional[int]:
-        """
-        返回登录请求的超时秒数。
-        """
-        ...
 
 
 class _FrozenJsonDict(dict[str, JsonData]):
@@ -187,7 +152,6 @@ class SiteSnapshot:
     :param token: 站点接口认证令牌
     :param proxy: 是否启用站点请求代理，1 表示启用，0 表示关闭
     :param filter: 站点专用资源过滤规则
-    :param render: 是否使用浏览器渲染，1 表示启用，0 表示关闭
     :param public: 是否为无需私有账户的公开站点，1 表示公开
     :param note: 站点附加配置的冻结 JSON 快照
     :param limit_interval: 请求流控统计窗口长度，单位为秒
@@ -211,7 +175,6 @@ class SiteSnapshot:
     token: Optional[str] = None
     proxy: Optional[int] = None
     filter: Optional[str] = None
-    render: Optional[int] = None
     public: Optional[int] = None
     note: Optional[JsonData] = None
     limit_interval: Optional[int] = None

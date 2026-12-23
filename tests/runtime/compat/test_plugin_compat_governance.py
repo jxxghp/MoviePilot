@@ -159,7 +159,7 @@ def _is_curated_lazy_facade(tree: ast.Module) -> bool:
 
 def test_official_plugin_legacy_imports_are_exactly_routed_or_retired() -> None:
     """
-    官方插件旧导入必须有精确 Compat 路由，或保持一条已审查的可选退役路径。
+    官方插件旧导入必须有精确 Compat 路由，或属于已审查的退役路径。
     """
     baseline = json.loads(OFFICIAL_PLUGIN_BASELINE.read_text(encoding="utf-8"))
     legacy_imports = {
@@ -171,7 +171,7 @@ def test_official_plugin_legacy_imports_are_exactly_routed_or_retired() -> None:
     routed = set(MODULE_ALIASES) | set(PACKAGE_ALIASES)
 
     # app.helper.subscribe 已由宿主删除，不应恢复源码或猜测映射。
-    assert legacy_imports - routed == {"app.helper.llm"}
+    assert legacy_imports - routed == {"app.helper.llm", "app.helper.browser"}
     assert "app.helper.subscribe" not in routed
 
 

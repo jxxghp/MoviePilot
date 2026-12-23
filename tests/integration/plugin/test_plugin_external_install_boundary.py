@@ -805,7 +805,6 @@ def test_startup_composition_configures_external_helper_gateway(monkeypatch) -> 
     )
     for name in (
         "configure_plugin_legacy_import_services",
-        "configure_plugin_resource_import_preparer",
         "configure_site_auth_level_provider",
         "configure_installed_plugins_provider",
         "configure_plugin_catalog_factory",

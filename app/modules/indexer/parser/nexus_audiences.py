@@ -28,13 +28,13 @@ class NexusAudiencesSiteUserInfo(NexusPhpSiteUserInfo):
 
     def __init__(self, site_name: str, url: str, site_cookie: Optional[str], apikey: Optional[str],
                  token: Optional[str], request_utils: Optional[RequestUtils] = None,
-                 ua: Optional[str] = None, emulate: bool = False,
+                 ua: Optional[str] = None,
                  proxy: Optional[bool] = None, api_url: Optional[str] = None) -> None:
         """
         初始化 Audiences 未读私信列表地址，第一页不能携带 page 参数。
         """
         super().__init__(site_name, url, site_cookie, apikey, token, request_utils,
-                         ua, emulate, proxy, api_url)
+                         ua, proxy, api_url)
         self._user_mail_unread_page = self.__build_unread_mailbox_page(box=1)
         self._sys_mail_unread_page = None
         self.__next_mail_page = 1

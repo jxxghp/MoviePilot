@@ -88,7 +88,7 @@ def test_connection_uses_adapter_capability_and_current_site_config(monkeypatch,
     """
     chain = SiteChain()
     site = SiteSnapshot(id=42, name="更改后的名称", url="https://mirror.example/", domain="mirror.example",
-                        apikey="current-synthetic-key", render=1, note={"frozen": {"setting": True}})
+                        apikey="current-synthetic-key", note={"frozen": {"setting": True}})
     chain.site_repository = Mock(get_by_domain=Mock(return_value=site))
     resource = {resource_key: capability["parser"], "apikey": "stale-synthetic-key", "test_result": result}
     monkeypatch.setattr("app.chain.site.SitesHelper", Mock(return_value=Mock(get_indexer=Mock(return_value=resource))))

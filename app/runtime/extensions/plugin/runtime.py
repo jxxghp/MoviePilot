@@ -104,7 +104,6 @@ class PluginRuntimeEnvironment:
     :param system: 取得已注入系统服务的工厂
     :param database: 取得插件持久化服务的工厂
     :param catalog_factory: 按运行环境创建插件目录的工厂
-    :param import_preparer: 导入插件前准备依赖资源的回调
     :param import_scanner: 扫描插件导入依赖的回调
     :param auth_level: 读取当前授权级别的回调
     :param remote_entry: 构造插件远程页面入口的回调
@@ -122,7 +121,6 @@ class PluginRuntimeEnvironment:
     system: Callable[[], PluginSystemServices]
     database: Callable[[], PluginDatabase]
     catalog_factory: PluginCatalogFactory
-    import_preparer: PluginImportService
     import_scanner: PluginImportService
     auth_level: Callable[[], int]
     remote_entry: PluginRemoteEntryBuilder
@@ -212,7 +210,6 @@ def build_plugin_runtime(
     )
     loader = PluginLoader(
         plugins_root=environment.plugins_root,
-        import_preparer=environment.import_preparer,
         import_scanner=environment.import_scanner,
         # 运行时不兼容的插件不进入 lifecycle 遍历，状态只能由加载器自己落记，
         # 否则启动期全量加载会把它们跳过得无声无息

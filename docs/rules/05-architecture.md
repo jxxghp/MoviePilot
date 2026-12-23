@@ -26,7 +26,7 @@ Entrypoints (app/api, app/command, app/monitor, app/scheduler, app/workflow, app
 - `app/chain` coordinates cross-module workflows shared across API, scheduler,
   CLI and events, reaching pluggable modules exclusively via
   `run_module` method-name dispatch.
-- `app/adapters` implements concrete cache, HTTP, browser, web routing/middleware,
+- `app/adapters` implements concrete cache, HTTP, web routing/middleware,
   observability, OS/process, filesystem, Rust acceleration and third-party
   vendor protocols.
 - `app/db` owns SQLAlchemy models, entity `Oper` classes and short-session
@@ -49,7 +49,7 @@ Entrypoints (app/api, app/command, app/monitor, app/scheduler, app/workflow, app
 | `app/application/` | Typed use-case services, deeply frozen snapshots and port `Protocol` definitions (`subscription/`, `history/`, `transfer/`, `download/`, `search/`, `site/`, `plugin/`, `security/`, `server/`, `chain/`, `outbox.py`, `workflow.py`, `scheduling.py`, `commands.py`, `system.py`, `network.py`, `notification.py`, `mediaserver.py`, `rss.py`, `rules.py`) |
 | `app/chain/` | Shared workflow orchestrators (`subscribe/`, `download/`, `transfer/`, `search/`, `media/` same-named packages plus focused chains and `_recognition.py`, `_messaging.py`, `_interaction.py`, `_music.py` mixins) |
 | `app/modules/` | Pluggable downloaders, media servers, metadata/lyrics sources, indexers, notifications and `filemanager` storages (shared boilerplate templates live in `app/modules/_base/`) |
-| `app/adapters/` | Technical I/O boundaries — `cache/backends.py` (Redis/file), `network/` (HTTP, browser, WebPush), `web/` (dynamic plugin route registry, correlation, priority, security and monitoring middleware/endpoints), `observability/` (telemetry exporters), `system/` (plugin package/dependency/health managers, resource installer, `rust.py` `moviepilot_rust` bridge, `code/`, display, timeout-guarded `fsproxy.py`) and `external/` (market transport, WeChat crypto and vendor clients) |
+| `app/adapters/` | Technical I/O boundaries — `cache/backends.py` (Redis/file), `network/` (HTTP, WebPush), `web/` (dynamic plugin route registry, correlation, priority, security and monitoring middleware/endpoints), `observability/` (telemetry exporters), `system/` (plugin package/dependency/health managers, resource installer, `rust.py` `moviepilot_rust` bridge, `code/`, timeout-guarded `fsproxy.py`) and `external/` (market transport, WeChat crypto and vendor clients) |
 | `app/db/` | `models/` (SQLAlchemy entities, `load_all_models()` explicit registration and `_identity.py` mapper normalization), `oper/` (entity data access), and `adapters/` (short-UoW repository, staging, `chain.py` settlement and Outbox implementations) |
 | `app/runtime/` | `config.py` / `settings.py`, `log.py` (dependency leaf), `cache.py`, `stop.py` (`StopState`), `tasks.py` (`TaskRegistry`), `execution.py` (`OwnedThreadPoolExecutor`), `correlation.py`, `topology.py`, `event/` bus owners, `extensions/` (`module/`, `plugin/`, `resource.py`) and `compat/` |
 | `app/startup/` | `composition/` (`HostRuntime` wiring where `startup/composition/server.py` owns MoviePilot Server report/share composition, `startup/composition/chain.py` owns `ChainRuntimeContext`, wallpaper and legacy transfer-command composition, and `app/startup/composition/outbox.py` owns replay handlers) and `initializers/` (ordered normal/safe-mode startup and bounded shutdown hooks) |
@@ -63,7 +63,7 @@ Entrypoints (app/api, app/command, app/monitor, app/scheduler, app/workflow, app
 4. Focused application use case or port definition -> `app/application` (`messaging/` for message rendering, routing and interaction, and `site/` as the sole home for site resources)
 5. Multi-module workflow shared across entrypoints -> `app/chain`
 6. Process-wide config, events, logging, cache policy, bounded executors, task registry or stop state -> `app/runtime` (`extensions/` for module, plugin and managed-resource runtimes)
-7. Concrete cache, network, browser, web transport, observability, OS/process, filesystem or Rust bridge I/O -> matching technical package under `app/adapters` (`external/` for named third-party ecosystems)
+7. Concrete cache, network, web transport, observability, OS/process, filesystem or Rust bridge I/O -> matching technical package under `app/adapters` (`external/` for named third-party ecosystems)
 8. Public plugin contract or legacy import preservation -> curate in `app/sdk` or map lazily in `app/runtime/compat/manifest.py`
 
 Browser subscription ownership belongs to `app/application/webpush.py`, with

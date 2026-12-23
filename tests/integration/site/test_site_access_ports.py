@@ -9,8 +9,6 @@ import pytest
 import app.application.torrent.download as torrent_module
 from app.application import rss as rss_module
 from app.application.rss import RssHelper, configure_rss_ports
-from app.application.security import cookie as cookie_module
-from app.application.security.cookie import CookieHelper, configure_cookie_ports
 from app.application.site.protocol import get_site_protocol_port
 from app.application.torrent.download import (
     TorrentHelper,
@@ -87,15 +85,15 @@ def test_rss_fake_ports_preserve_http_failure_tristate() -> None:
             """
             return SimpleNamespace(status_code=429, content=b"", text="", reason="rate")
 
-    configure_rss_ports(http=HttpPort(), browser=_UnusedPort(), parser=_UnusedPort())
+    configure_rss_ports(http=HttpPort(), parser=_UnusedPort())
 
     assert RssHelper().parse("https://example.test/rss") is False
 
 
-@pytest.mark.parametrize("render", [False, True])
-def test_rss_link_uses_selected_fake_access_port(render: bool) -> None:
+@pytest.mark.parametrize("manual", [False, True])
+def test_rss_discovery_skips_requests_for_manual_sites(manual: bool) -> None:
     """
-    RSS 链接发现应按站点配置选择 HTTP 或浏览器窄端口。
+    普通站点通过 HTTP 获取地址，需要手工填写的站点不应发送表单。
     """
     calls: list[str] = []
 
@@ -117,29 +115,19 @@ def test_rss_link_uses_selected_fake_access_port(render: bool) -> None:
                 reason="",
             )
 
-    class BrowserPort:
-        """
-        返回包含 RSS 地址的渲染页面。
-        """
-
-        @staticmethod
-        def render(**_kwargs):
-            """
-            记录浏览器渲染并返回页面。
-            """
-            calls.append("browser")
-            return '<a href="https://feed.test/rss">rss</a>'
-
     configure_rss_ports(
-        http=HttpPort(), browser=BrowserPort(), parser=_UnusedPort()
+        http=HttpPort(), parser=_UnusedPort()
     )
-    url = "https://zhuque.in/" if render else "https://example.test/"
+    url = "https://zhuque.in/" if manual else "https://example.test/"
 
     link, message = RssHelper().get_rss_link(url, "cookie", "ua")
 
+    if manual:
+        assert not calls and not link and "手工填写" in message
+        return
     assert link == "https://feed.test/rss"
     assert message == ""
-    assert calls == ["browser" if render else "http"]
+    assert calls == ["http"]
 
 
 def test_torrent_fake_port_preserves_rate_limit_message(monkeypatch) -> None:
@@ -266,60 +254,6 @@ def test_torrent_invalid_http_200_body_is_rejected_before_downloader(monkeypatch
     assert result[1:] == (None, "", [], "种子数据有误，请确认链接是否正确")
 
 
-def test_cookie_invalid_parameters_keep_legacy_result_without_ports() -> None:
-    """
-    参数错误属于 Application 语义，不应依赖浏览器端口已装配。
-    """
-    assert CookieHelper().get_site_cookie_ua("", "", "") == (
-        None,
-        None,
-        "参数错误",
-    )
-
-
-def test_cookie_captcha_uses_http_and_ocr_fake_ports() -> None:
-    """
-    验证码下载与识别只通过各自窄端口传递图片内容。
-    """
-    received: list[bytes] = []
-
-    class HttpPort:
-        """
-        返回固定验证码图片。
-        """
-
-        @staticmethod
-        def fetch(**_kwargs):
-            """
-            提供验证码图片字节。
-            """
-            return b"captcha-image"
-
-    class OcrPort:
-        """
-        记录 OCR 收到的原始图片字节。
-        """
-
-        @staticmethod
-        def recognize(image_data: bytes) -> str:
-            """
-            记录输入并返回识别结果。
-            """
-            received.append(image_data)
-            return "A1B2"
-
-    configure_cookie_ports(
-        browser=_UnusedPort(), http=HttpPort(), ocr=OcrPort()
-    )
-
-    result = CookieHelper._CookieHelper__get_captcha_text(
-        cookie="sid=1", ua="ua", code_url="https://example.test/captcha"
-    )
-
-    assert result == "A1B2"
-    assert received == [b"captcha-image"]
-
-
 def test_reset_ports_make_real_access_fail_explicitly(monkeypatch) -> None:
     """
     reset 后真实访问必须明确失败，不得在 Application 隐式回建 Adapter。
@@ -328,10 +262,6 @@ def test_reset_ports_make_real_access_fail_explicitly(monkeypatch) -> None:
 
     with pytest.raises(RuntimeError, match="RSS 访问端口"):
         RssHelper().parse("https://example.test/rss")
-    with pytest.raises(RuntimeError, match="站点登录端口"):
-        CookieHelper().get_site_cookie_ua(
-            "https://example.test", "user", "password"
-        )
     with pytest.raises(RuntimeError, match="种子下载端口"):
         TorrentHelper().download_torrent("https://example.test/download/2")
 
@@ -341,14 +271,14 @@ def test_initializer_rolls_back_partial_ports_on_failure(monkeypatch) -> None:
     中途装配失败时必须清除先前成功的 RSS Port。
     """
 
-    def fail_cookie_configuration(**_kwargs) -> None:
+    def fail_torrent_configuration(_port) -> None:
         """
         模拟第二组端口装配失败。
         """
         raise RuntimeError("injected failure")
 
     monkeypatch.setattr(
-        site_composition, "configure_cookie_ports", fail_cookie_configuration
+        site_composition, "configure_torrent_port", fail_torrent_configuration
     )
 
     with pytest.raises(RuntimeError, match="injected failure"):
@@ -367,7 +297,6 @@ def test_initializer_configures_and_reset_releases_all_ports() -> None:
     site_initializer.init_site_access_ports()
 
     assert rss_module._require_rss_ports()
-    assert cookie_module._require_cookie_ports()
     assert torrent_module._require_torrent_port()
     assert site_module._site_ports_snapshot()
     assert get_site_protocol_port()
@@ -377,8 +306,6 @@ def test_initializer_configures_and_reset_releases_all_ports() -> None:
 
     with pytest.raises(RuntimeError):
         rss_module._require_rss_ports()
-    with pytest.raises(RuntimeError):
-        cookie_module._require_cookie_ports()
     with pytest.raises(RuntimeError):
         torrent_module._require_torrent_port()
     with pytest.raises(RuntimeError):

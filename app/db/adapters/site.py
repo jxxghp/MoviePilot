@@ -51,7 +51,6 @@ def _project_site(record: Site) -> SiteSnapshot:
         token=record.token,
         proxy=record.proxy,
         filter=record.filter,
-        render=record.render,
         public=record.public,
         note=cast(Optional[JsonData], record.note),
         limit_interval=record.limit_interval,
@@ -582,7 +581,7 @@ class TransactionalSiteRepository:
         """
         expected = {key: getattr(site, key) for key in (
             "domain", "url", "rss", "cookie", "ua", "apikey", "token", "proxy",
-            "timeout", "render", "public", "is_active",
+            "timeout", "public", "is_active",
         )}
         return self._write(lambda repository: SiteWriteResult(*repository.update_rss_if_unchanged(
             site.id, rss, expected,

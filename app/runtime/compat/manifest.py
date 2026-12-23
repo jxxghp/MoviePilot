@@ -468,17 +468,9 @@ MODULE_ALIASES: Dict[str, ModuleAlias] = {
         target="app.application.audio", replacement="app.application.audio",
         introduced="v3.0.0", owner="application",
     ),
-    "app.helper.browser": ModuleAlias(
-        target="app.adapters.network.browser", replacement="app.adapters.network.browser",
-        introduced="v3.0.0", owner="adapters",
-    ),
     "app.helper.cloudflare": ModuleAlias(
         target="app.adapters.network.cloudflare", replacement="app.adapters.network.cloudflare",
         introduced="v3.0.0", owner="adapters",
-    ),
-    "app.helper.cookie": ModuleAlias(
-        target="app.application.security.cookie", replacement="app.application.security.cookie",
-        introduced="v3.0.0", owner="application",
     ),
     "app.helper.cookiecloud": ModuleAlias(
         target="app.sdk._legacy.cookiecloud", replacement="app.sdk._legacy.cookiecloud",
@@ -487,10 +479,6 @@ MODULE_ALIASES: Dict[str, ModuleAlias] = {
     "app.helper.directory": ModuleAlias(
         target="app.application.directory", replacement="app.application.directory",
         introduced="v3.0.0", owner="application",
-    ),
-    "app.helper.display": ModuleAlias(
-        target="app.adapters.system.display", replacement="app.adapters.system.display",
-        introduced="v3.0.0", owner="adapters",
     ),
     "app.helper.doh": ModuleAlias(
         target="app.adapters.network.doh", replacement="app.adapters.network.doh",

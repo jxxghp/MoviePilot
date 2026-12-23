@@ -129,7 +129,6 @@ def test_loader_attributes_module_import_to_installed_plugin_id(tmp_path, monkey
     recorded: list[str] = []
     loader = PluginLoader(
         plugins_root=tmp_path,
-        import_preparer=lambda **_kwargs: None,
         import_scanner=lambda **_kwargs: None,
         log=MagicMock(),
         gil_fallback_recorder=recorded.append,

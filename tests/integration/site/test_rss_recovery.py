@@ -15,7 +15,6 @@ from requests import Response
 from app.application import rss as rss_module
 from app.application.rss import RssHelper, ensure_site_rss
 from app.application.site.contract import SiteRepository, SiteSnapshot, SiteWriteResult
-from app.chain import site as site_module
 from app.chain import torrents as torrents_module
 from app.chain.site import SiteChain
 from app.chain.torrents import TorrentsChain
@@ -80,7 +79,6 @@ def rss_access(monkeypatch):
     parser = Mock(spec=rss_module.RssParserPort)
     parser.parse.return_value = None
     monkeypatch.setattr(rss_module, "_rss_http_port", http)
-    monkeypatch.setattr(rss_module, "_rss_browser_port", Mock(spec=rss_module.RssBrowserPort))
     monkeypatch.setattr(rss_module, "_rss_parser_port", parser)
     monkeypatch.setattr(rss_module, "_rss_site_port", SimpleNamespace(
         get_site_rss_recipe=get_rss_recipe, is_site_rss_expired=is_rss_expired,
@@ -267,19 +265,6 @@ def test_generation_exception_redacts_cookie_and_query_credentials(rss_access):
     link, message = RssHelper().get_rss_link("https://rss.example/", "FAKECOOKIE", "audit")
     assert not link
     assert all(secret not in message for secret in ("FAKECOOKIE", "FAKESECRET", "FAKESIGN"))
-
-
-def test_generation_respects_browser_configuration_and_timeout(rss_access):
-    """
-    启用渲染时通过已注入的浏览器入口生成，并沿用站点 Cookie、UA 和超时。
-    """
-    browser = rss_module._rss_browser_port
-    browser.render.return_value = '<a class="faqlink" href="/rss?passkey=FAKE">RSS</a>'
-    link, _message = RssHelper().get_rss_link("https://rss.example/", "FAKECOOKIE", "audit", timeout=27, render=True)
-    assert link == "https://rss.example/rss?passkey=FAKE"
-    assert browser.render.call_args.kwargs == dict(url="https://rss.example/getrss.php", cookie="FAKECOOKIE",
-                                                  ua="audit", proxies=None, timeout=27)
-    rss_access.post.assert_not_called()
 
 
 def test_recovery_validates_before_save_and_returns_same_round_items(recovery):
@@ -639,38 +624,3 @@ def test_site_updated_completes_missing_but_preserves_manual_rss(recovery, monke
     chain.complete_site_rss(event)
     assert storage.current[0].rss == OLD_URL
     storage.helper.get_rss_link.assert_called_once()
-
-
-@pytest.mark.parametrize("saved", [True, False])
-def test_cookie_login_completes_rss_after_new_cookie_commit(recovery, monkeypatch, saved):
-    """
-    用户名密码登录拿到 Cookie 后，同一请求补全 RSS，并使用已提交的新 Cookie。
-    """
-    storage = _storage(_site(rss=None))
-    chain = object.__new__(SiteChain)
-    chain.site_repository = storage.repository
-    chain.runtime_config = SimpleNamespace(proxy_server=None)
-    login = Mock()
-    login.get_site_cookie_ua.return_value = ("FAKE-LOGIN", "New UA", "登录成功")
-    monkeypatch.setattr(site_module, "CookieHelper", lambda: login)
-    monkeypatch.setattr(RssHelper, "get_rss_link", storage.helper.get_rss_link)
-    monkeypatch.setattr(RssHelper, "parse", storage.helper.parse)
-
-    def commit_cookie(_site_id, mutation):
-        """
-        先保存 Cookie，再返回提交后的快照。
-        """
-        if not saved:
-            return None
-        storage.current[0] = replace(storage.current[0], **mutation.to_payload())
-        return storage.current[0]
-
-    storage.repository.update.side_effect = commit_cookie
-    assert chain.update_cookie(storage.current[0], "user", "FAKEPASSWORD") == (
-        (True, "登录成功") if saved else (False, "站点已删除，Cookie未保存")
-    )
-    if saved:
-        assert storage.current[0].rss
-        assert storage.helper.get_rss_link.call_args.kwargs["cookie"] == "FAKE-LOGIN"
-    else:
-        storage.helper.get_rss_link.assert_not_called()

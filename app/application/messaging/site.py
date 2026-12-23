@@ -3,7 +3,7 @@
 """
 
 import re
-from typing import Callable, Optional, Tuple, Union
+from typing import Optional, Tuple, Union
 
 from app.application.messaging.interaction import (
     MessageGateway,
@@ -22,7 +22,6 @@ from app.application.site.contract import (
     SiteSnapshot,
 )
 from app.application.site.protocol import site_domain
-from app.runtime.log import logger
 from app.schemas.message import Message
 from app.schemas.types import NotificationChannel
 
@@ -40,14 +39,12 @@ class SiteInteractionHandler:
     def __init__(
             self,
             messenger: MessageGateway,
-            cookie_updater: Callable[..., Tuple[bool, str]],
             repository: SiteRepository,
     ) -> None:
         """
-        注入消息投递接口和站点 Cookie 更新动作。
+        注入消息投递接口和站点仓储。
         """
         self._messenger = messenger
-        self._cookie_updater = cookie_updater
         self._repository = repository
 
     def remote_list(
@@ -150,7 +147,7 @@ class SiteInteractionHandler:
         elif action == "page-next":
             request.page += 1
             request.awaiting_input = None
-        elif action in {"cookie", "enable", "disable"}:
+        elif action in {"enable", "disable"}:
             request.awaiting_input = action
         elif action == "refresh":
             request.awaiting_input = None
@@ -259,36 +256,10 @@ class SiteInteractionHandler:
             )
             return True
 
-        cookie_match = re.match(
-            r"^(?:cookie|更新cookie|更新\s*cookie)\s+(.+)$",
-            normalized,
-            re.IGNORECASE,
-        )
         enable_match = re.match(r"^(?:启用|enable)\s+(.+)$", normalized, re.IGNORECASE)
         disable_match = re.match(
             r"^(?:禁用|disable)\s+(.+)$", normalized, re.IGNORECASE
         )
-
-        if request.awaiting_input == "cookie":
-            success, message = self._update_site_cookie_from_input(normalized)
-            request.awaiting_input = None
-            self._messenger.post_message(
-                Message(
-                    channel=channel,
-                    source=source,
-                    userid=userid,
-                    username=username,
-                    title=message,
-                )
-            )
-            self._render_site_interaction(
-                request=request,
-                channel=channel,
-                source=source,
-                userid=userid,
-                username=username,
-            )
-            return True
 
         if request.awaiting_input == "enable":
             success, message = self._set_sites_enabled(normalized, enabled=True)
@@ -314,26 +285,6 @@ class SiteInteractionHandler:
         if request.awaiting_input == "disable":
             success, message = self._set_sites_enabled(normalized, enabled=False)
             request.awaiting_input = None
-            self._messenger.post_message(
-                Message(
-                    channel=channel,
-                    source=source,
-                    userid=userid,
-                    username=username,
-                    title=message,
-                )
-            )
-            self._render_site_interaction(
-                request=request,
-                channel=channel,
-                source=source,
-                userid=userid,
-                username=username,
-            )
-            return True
-
-        if cookie_match:
-            success, message = self._update_site_cookie_from_input(cookie_match.group(1))
             self._messenger.post_message(
                 Message(
                     channel=channel,
@@ -441,10 +392,6 @@ class SiteInteractionHandler:
                 [
                     [
                         {
-                            "text": "更新 Cookie",
-                            "callback_data": f"sites:{request.request_id}:cookie",
-                        },
-                        {
                             "text": "禁用站点",
                             "callback_data": f"sites:{request.request_id}:disable",
                         },
@@ -494,13 +441,12 @@ class SiteInteractionHandler:
                     site.name,
                     "启用" if site.is_active else "禁用",
                     "已配置" if site.cookie else "未配置",
-                    "是" if site.render else "否",
                     site.domain or site_domain(site.url or ""),
                 ]
                 for site in site_list
             ]
             return format_markdown_table(
-                headers=["ID", "站点", "状态", "Cookie", "渲染", "域名"],
+                headers=["ID", "站点", "状态", "Cookie", "域名"],
                 rows=rows,
             )
 
@@ -509,7 +455,6 @@ class SiteInteractionHandler:
             lines.append(
                 f"{site.id}. {site.name} | 状态：{'启用' if site.is_active else '禁用'}"
                 f" | Cookie：{'已配置' if site.cookie else '未配置'}"
-                f" | 渲染：{'是' if site.render else '否'}"
                 f" | 域名：{site.domain or site_domain(site.url or '')}"
             )
         return "\n".join(lines)
@@ -519,8 +464,6 @@ class SiteInteractionHandler:
         """
         返回当前输入模式提示。
         """
-        if awaiting_input == "cookie":
-            return "当前操作：更新站点 Cookie，请输入：<id> <username> <password> [2fa_code/secret]"
         if awaiting_input == "enable":
             return "当前操作：启用站点，请输入站点 ID，多个 ID 用空格分隔。"
         if awaiting_input == "disable":
@@ -532,12 +475,10 @@ class SiteInteractionHandler:
         """
         返回 /sites 的文本操作提示。
         """
-        if awaiting_input == "cookie":
-            return "输入站点 ID、用户名、密码和可选 2FA；输入 `取消` 返回列表，输入 `退出` 结束交互。"
         if awaiting_input in {"enable", "disable"}:
             return "输入一个或多个站点 ID；输入 `取消` 返回列表，输入 `退出` 结束交互。"
         return (
-            "可输入：`cookie <id> <username> <password> [2fa]`、`启用 <id...>`、`禁用 <id...>`、"
+            "可输入：`启用 <id...>`、`禁用 <id...>`、"
             "`n`、`p`、`刷新`、`退出`。"
         )
 
@@ -579,30 +520,3 @@ class SiteInteractionHandler:
         if missing:
             message += f"；未找到：{', '.join(missing)}"
         return True, message
-
-    def _update_site_cookie_from_input(self, arg_str: str) -> Tuple[bool, str]:
-        """
-        根据输入更新单个站点 Cookie。
-        """
-        args = str(arg_str or "").split()
-        if len(args) not in {3, 4} or not args[0].isdigit():
-            return (
-                False,
-                "格式错误，请输入：cookie <id> <username> <password> [2fa_code/secret]",
-            )
-
-        site_id = int(args[0])
-        site_info = self._repository.get(site_id)
-        if not site_info:
-            return False, f"站点编号 {site_id} 不存在"
-
-        status, msg = self._cookie_updater(
-            site_info=site_info,
-            username=args[1],
-            password=args[2],
-            two_step_code=args[3] if len(args) == 4 else None,
-        )
-        if not status:
-            logger.error(msg)
-            return False, f"【{site_info.name}】Cookie&UA 更新失败：{msg}"
-        return True, f"【{site_info.name}】Cookie&UA 更新成功"

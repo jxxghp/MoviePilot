@@ -379,7 +379,7 @@ def test_connectivity_registration_uses_resource_adapter(monkeypatch, domain, re
     """
     chain = SiteChain()
     site = SiteSnapshot(id=7274, name="猪猪", domain=domain, url=f"https://{domain}/", apikey="  ",
-                        token=" synthetic-token ", cookie="unused-cookie", render=1, ua="Piggo-Test", timeout=25, proxy=1)
+                        token=" synthetic-token ", cookie="unused-cookie", ua="Piggo-Test", timeout=25, proxy=1)
     chain.site_repository = Mock(get_by_domain=Mock(return_value=site))
     monkeypatch.setattr(site_chain, "SitesHelper", Mock(return_value=Mock(get_indexer=Mock(return_value={
         resource_key: "Piggo", "api_url": "https://api.custom.test/v1/api/",

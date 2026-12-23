@@ -2732,7 +2732,7 @@ def test_site_initializer_delegates_construction_to_composition():
         node.module for node in ast.walk(composition_tree) if isinstance(node, ast.ImportFrom) and node.module
     }
     assert "app.adapters.external.cookiecloud" in composition_imports
-    assert "app.adapters.network.browser" in composition_imports
+    assert "app.adapters.network.http" in composition_imports
     assert "app.application.rss" in composition_imports
 
 

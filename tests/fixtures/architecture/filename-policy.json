@@ -7,11 +7,6 @@
     },
     {
       "mode": "public_facade",
-      "path": "app/adapters/system/display/__init__.py",
-      "reason": "DisplayHelper 是已验证插件 ABI，包根只保留延迟托管资源门面。"
-    },
-    {
-      "mode": "public_facade",
       "path": "app/db/__init__.py",
       "reason": "数据库包根保留 Engine 特殊解析和生成的历史兼容导出表，宿主直接导入 owner 子模块。"
     },

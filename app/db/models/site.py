@@ -41,8 +41,6 @@ class Site(Base):
     proxy: Mapped[Optional[int]] = mapped_column(Integer)
     # 过滤规则
     filter: Mapped[Optional[str]] = mapped_column(String)
-    # 是否渲染
-    render: Mapped[Optional[int]] = mapped_column(Integer)
     # 是否公开站点
     public: Mapped[Optional[int]] = mapped_column(Integer)
     # 附加信息

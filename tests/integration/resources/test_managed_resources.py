@@ -454,25 +454,21 @@ def test_shutdown_does_not_materialize_unused_resource(
     asyncio.run(shutdown_managed_resource_runtime(reason="test_shutdown"))
 
 
-def test_startup_initializer_discovers_manifest_without_importing_resource() -> None:
+def test_startup_initializes_and_stops_without_bundled_resources() -> None:
     """
-    启动装配只能读取声明，不得提前导入或构造虚拟显示实现。
+    无内置托管资源时，宿主必须仍能完成初始化和关闭。
     """
     script = """
 import asyncio
-import sys
 from app.startup.initializers.resources import (
     init_managed_resources,
     stop_managed_resources,
 )
 
 runtime = init_managed_resources()
-assert runtime.get_running("host.display") is None
-assert "app.adapters.system.display.resource" not in sys.modules
-assert "pyvirtualdisplay" not in sys.modules
-asyncio.run(stop_managed_resources())
-assert "app.adapters.system.display.resource" not in sys.modules
-assert "pyvirtualdisplay" not in sys.modules
+assert runtime.list_specs() == ()
+assert asyncio.run(stop_managed_resources())
+assert runtime.is_shutdown
 """
     result = subprocess.run(
         [sys.executable, "-c", script],

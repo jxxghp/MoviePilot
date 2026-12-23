@@ -57,7 +57,6 @@ def adapter_http_boundary(monkeypatch):
         monkeypatch.setattr(f"app.modules.indexer.spider.{name}.RequestUtils", ProbeRequest)
 
 
-@pytest.mark.parametrize("render", [0, 1])
 @pytest.mark.parametrize(
     ("status_code", "payload", "expected"),
     [
@@ -69,7 +68,7 @@ def adapter_http_boundary(monkeypatch):
     ],
 )
 def test_mtorrent_schema_uses_profile_api(
-    monkeypatch, render, status_code, payload, expected,
+    monkeypatch, status_code, payload, expected,
 ):
     """
     MTorrent 兼容站只请求认证 API，并记录真实结果、关闭响应上下文。
@@ -84,7 +83,6 @@ def test_mtorrent_schema_uses_profile_api(
         ua="Connectivity-Test",
         proxy=1,
         timeout=25,
-        render=render,
     )
     chain = SiteChain()
     repository = Mock()
@@ -148,15 +146,14 @@ def test_domain_binding_precedes_conflicting_resource_protocol(monkeypatch, doma
 
 
 @pytest.mark.parametrize("schema", [None, "NexusPhp"])
-@pytest.mark.parametrize("render", [0, 1])
-def test_other_schemas_keep_generic_connectivity_path(monkeypatch, schema, render):
+def test_other_schemas_keep_generic_connectivity_path(monkeypatch, schema):
     """
     普通站点仍使用 Cookie 或浏览器检测，并保留资源声明的登录页。
     """
     chain = SiteChain()
     site = SiteSnapshot(
         id=1, name="普通站点", domain="generic.test", url="https://generic.test/",
-        cookie="test-cookie", apikey="unrelated-key", render=render,
+        cookie="test-cookie", apikey="unrelated-key",
     )
     chain.site_repository = Mock()
     chain.site_repository.get_by_domain.return_value = site
@@ -172,7 +169,6 @@ def test_other_schemas_keep_generic_connectivity_path(monkeypatch, schema, rende
     tested_site = generic_test.call_args.args[0]
     assert tested_site.url == "https://generic.test/login.php"
     assert tested_site.cookie == site.cookie
-    assert tested_site.render == render
     assert site.url == "https://generic.test/"
     api_test.assert_not_called()
 
@@ -218,7 +214,7 @@ def test_api_protocols_use_their_own_authentication(
     chain = SiteChain()
     site = SiteSnapshot(
         id=1, name="协议兼容站", domain="protocol.test", url="https://www.protocol.test/",
-        apikey="test-key", cookie="unused-cookie", render=1,
+        apikey="test-key", cookie="unused-cookie",
     )
     chain.site_repository = Mock()
     chain.site_repository.get_by_domain.return_value = site
@@ -297,7 +293,7 @@ def test_api_probe_failures_do_not_fall_back_to_page_or_cookie(
     domain = "yemapt.org" if protocol == "Yema" else "protocol.test"
     site = SiteSnapshot(
         id=1, name="协议失败测试", domain=domain, url=f"https://www.{domain}/",
-        apikey="synthetic-key", cookie="session=still-present", render=1,
+        apikey="synthetic-key", cookie="session=still-present",
     )
     chain = SiteChain()
     chain.site_repository = Mock(get_by_domain=Mock(return_value=site))

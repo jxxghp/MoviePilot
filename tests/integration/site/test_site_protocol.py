@@ -54,7 +54,7 @@ def protocol_boundary(monkeypatch):
     plugins = Mock(side_effect=AssertionError("站点内部能力不能访问插件目录"))
     monkeypatch.setattr(composition._SiteModuleCatalog, "get_plugin_modules", plugins)
     composition.configure_site_protocol_composition()
-    for name in ("_rss_http_port", "_rss_browser_port", "_rss_parser_port"):
+    for name in ("_rss_http_port", "_rss_parser_port"):
         monkeypatch.setattr(rss_module, name, getattr(rss_module, name))
     return SimpleNamespace(module=module, calls=calls, plugins=plugins)
 
@@ -221,7 +221,7 @@ def test_all_rss_site_recipes_are_dispatched_and_isolated(protocol_boundary, dom
     assert recipe.url.startswith(f"https://{domain}/{path}")
     assert recipe.xpath == (xpath or "//a[@class='faqlink']/@href")
     assert all(recipe.params[key] == value for key, value in params.items())
-    assert recipe.render is (domain == "zhuque.in")
+    assert (recipe.method == "manual") is (domain == "zhuque.in")
     recipe.params["local-change"] = "not-shared"
     assert "local-change" not in port.get_site_rss_recipe(f"https://{domain}/").params
     assert protocol_boundary.calls == ["get_site_rss_recipe", "get_site_rss_recipe"]
@@ -238,7 +238,7 @@ def test_rss_expiration_is_interpreted_by_module(protocol_boundary, text, expect
     Application 只消费 Module 的过期事实，普通内容错误不触发 RSS 续期。
     """
     http = Mock(get=Mock(return_value=SimpleNamespace(status_code=200, text=text, content=b"")))
-    configure_rss_ports(http=http, browser=Mock(), parser=Mock())
+    configure_rss_ports(http=http, parser=Mock())
     assert RssHelper().parse("https://tracker.example/rss") is expected
     assert "is_site_rss_expired" in protocol_boundary.calls
 

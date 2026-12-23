@@ -40,7 +40,7 @@ Doctor 默认执行只读检查：
 - 进程拓扑：全功能模式必须使用 `API_WORKERS=1`，避免插件、调度器、监控器和工作流重复启动
 - 进程与端口：后端、前端端口监听状态，runtime 文件是否过期
 - 日志线索：后端日志、启动日志、前端日志和插件日志最近 24 小时内的错误
-- 核心依赖：FastAPI、Pydantic、SQLAlchemy、Uvicorn、CloakBrowser 等是否可导入
+- 核心依赖：FastAPI、Pydantic、SQLAlchemy、Uvicorn 等是否可导入
 - 数据库：SQLite 只读打开和完整性检查；PostgreSQL 默认做配置检查
 - 前端资源：`version.txt`、`service.js` 或核心静态文件是否存在
 - Docker：`/config`、虚拟环境和容器内 `moviepilot` 命令是否可用

@@ -142,6 +142,9 @@ def test_site_chain_connectivity_and_icon_use_priority_user_agent(
         return context
 
     monkeypatch.setattr("app.chain.site._open_site_response", fake_open_response)
+    ports = Mock()
+    ports.challenge.detected.return_value = False
+    monkeypatch.setattr("app.chain.site._site_ports_snapshot", lambda: ports)
     runtime_cfg = ChainRuntimeConfig(
         media_extensions=(".mkv",),
         user_agent="Default-MP-UA/3.0",
@@ -161,7 +164,6 @@ def test_site_chain_connectivity_and_icon_use_priority_user_agent(
         cookie="uid=1",
         ua=site_ua,
         public=0,
-        render=0,
     )
     chain = SiteChain()
     repository = Mock()

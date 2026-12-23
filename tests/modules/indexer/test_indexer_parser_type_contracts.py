@@ -102,12 +102,12 @@ def test_audiences_constructor_preserves_base_arguments(use_keywords):
     arguments = {
         "site_name": "test", "url": "https://example.com/", "site_cookie": None,
         "apikey": None, "token": None, "request_utils": client, "ua": "agent",
-        "emulate": True, "proxy": None, "api_url": "https://api.example.com/",
+        "proxy": None, "api_url": "https://api.example.com/",
     }
     parser = (NexusAudiencesSiteUserInfo(**arguments) if use_keywords
               else NexusAudiencesSiteUserInfo(*arguments.values()))
     assert parser._request_utils is client
-    assert parser._ua == "agent" and parser._emulate is True and parser._proxy is None
+    assert parser._ua == "agent" and parser._proxy is None
     assert parser._api_url == arguments["api_url"]
     assert parser._user_mail_unread_page == "messages.php?action=viewmailbox&box=1&unread=yes"
     assert parser._sys_mail_unread_page is None

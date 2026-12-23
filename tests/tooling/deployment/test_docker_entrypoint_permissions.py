@@ -11,13 +11,13 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def _write_entrypoint_functions(tmp_path: Path) -> Path:
+    """提取入口脚本中的函数，避免测试触发真实服务启动。"""
     content = (ROOT / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
-    browser = (ROOT / "docker" / "browser.sh").read_text(encoding="utf-8")
     marker = "# 使用env配置"
     assert marker in content
     functions = tmp_path / "entrypoint-functions.sh"
     entrypoint_functions = content.split(marker, 1)[0]
-    functions.write_text(f"{entrypoint_functions}\n{browser}", encoding="utf-8")
+    functions.write_text(entrypoint_functions, encoding="utf-8")
     return functions
 
 
@@ -128,250 +128,6 @@ def _run_entrypoint_case(tmp_path: Path, body: str, env: dict[str, str] | None =
     return result.stdout
 
 
-def _resolve_browser_cache_case(
-    tmp_path: Path,
-    *,
-    explicit: Path | None = None,
-    canonical_ready: bool = False,
-    legacy_ready: bool = False,
-    legacy_mounted: bool = False,
-) -> str:
-    """
-    在隔离目录中执行浏览器缓存路径选择合同。
-    """
-    config_dir = tmp_path / "config"
-    home_dir = tmp_path / "moviepilot"
-    canonical = config_dir / ".browser" / "cloakbrowser"
-    legacy = home_dir / ".cloakbrowser"
-    canonical.mkdir(parents=True)
-    legacy.mkdir(parents=True)
-    if canonical_ready:
-        (canonical / ".ready").touch()
-    if legacy_ready:
-        (legacy / ".ready").touch()
-
-    return _run_entrypoint_case(
-        tmp_path,
-        """
-        INFO() { :; }
-        is_cloakbrowser_cache_ready() { [ -f "$1/.ready" ]; }
-        is_path_mountpoint() { [ "${LEGACY_MOUNTED}" = "true" ] && [ "$1" = "${HOME}/.cloakbrowser" ]; }
-        resolve_browser_cache_dir
-        printf '%s\n' "${CLOAKBROWSER_CACHE_DIR}"
-        """,
-        env={
-            "CONFIG_DIR": str(config_dir),
-            "HOME": str(home_dir),
-            "CLOAKBROWSER_CACHE_DIR": str(explicit) if explicit else "",
-            "LEGACY_MOUNTED": "true" if legacy_mounted else "false",
-        },
-    ).strip()
-
-
-def test_browser_cache_explicit_directory_has_highest_priority(tmp_path: Path) -> None:
-    """
-    显式指定的浏览器缓存目录具有最高选择优先级。
-    """
-    explicit = tmp_path / "custom-cache"
-
-    selected = _resolve_browser_cache_case(
-        tmp_path,
-        explicit=explicit,
-        canonical_ready=True,
-        legacy_ready=True,
-    )
-
-    assert selected == str(explicit)
-
-
-def test_browser_cache_rejects_relative_explicit_directory(tmp_path: Path) -> None:
-    """
-    显式浏览器缓存目录必须是独立的绝对路径。
-    """
-    output = _run_entrypoint_case(
-        tmp_path,
-        """
-        ERROR() { printf '%s\\n' "$1"; }
-        CONFIG_DIR=/config HOME=/moviepilot CLOAKBROWSER_CACHE_DIR=relative-cache \
-          resolve_browser_cache_dir || printf 'rejected\\n'
-        """,
-    )
-
-    assert "CLOAKBROWSER_CACHE_DIR 必须是独立的绝对目录" in output
-    assert output.endswith("rejected\n")
-
-
-def test_browser_cache_normalizes_explicit_directory(tmp_path: Path) -> None:
-    """
-    显式浏览器缓存目录在使用前进行路径规范化。
-    """
-    explicit = tmp_path / "cache" / ".." / "browser-cache"
-
-    selected = _resolve_browser_cache_case(tmp_path, explicit=explicit)
-
-    assert selected == str(tmp_path / "browser-cache")
-
-
-def test_browser_cache_rejects_managed_root_directory(tmp_path: Path) -> None:
-    """
-    显式浏览器缓存不得占用程序受管根目录。
-    """
-    config_dir = tmp_path / "config"
-    output = _run_entrypoint_case(
-        tmp_path,
-        """
-        ERROR() { printf '%s\\n' "$1"; }
-        CONFIG_DIR="${CASE_CONFIG_DIR}" HOME=/moviepilot \
-          CLOAKBROWSER_CACHE_DIR="${CASE_CONFIG_DIR}" \
-          resolve_browser_cache_dir || printf 'rejected\\n'
-        """,
-        env={"CASE_CONFIG_DIR": str(config_dir)},
-    )
-
-    assert "CLOAKBROWSER_CACHE_DIR 不能占用受管根目录" in output
-    assert output.endswith("rejected\n")
-
-
-def test_browser_cache_prefers_valid_config_cache(tmp_path: Path) -> None:
-    """
-    已有有效配置目录缓存时优先复用该缓存。
-    """
-    selected = _resolve_browser_cache_case(
-        tmp_path,
-        canonical_ready=True,
-        legacy_ready=True,
-    )
-
-    assert selected == str(tmp_path / "config" / ".browser" / "cloakbrowser")
-
-
-def test_browser_cache_reuses_valid_prerelease_v3_cache(tmp_path: Path) -> None:
-    """
-    已有有效的 v3 预发行版浏览器缓存时继续复用。
-    """
-    selected = _resolve_browser_cache_case(tmp_path, legacy_ready=True)
-
-    assert selected == str(tmp_path / "moviepilot" / ".cloakbrowser")
-
-
-def test_browser_cache_reuses_empty_prerelease_v3_mount(tmp_path: Path) -> None:
-    """
-    预发行版缓存挂载目录为空时仍保留该挂载位置。
-    """
-    selected = _resolve_browser_cache_case(tmp_path, legacy_mounted=True)
-
-    assert selected == str(tmp_path / "moviepilot" / ".cloakbrowser")
-
-
-def test_browser_cache_new_install_uses_config_cache(tmp_path: Path) -> None:
-    """
-    全新安装默认将浏览器缓存放在配置目录内。
-    """
-    selected = _resolve_browser_cache_case(tmp_path)
-
-    assert selected == str(tmp_path / "config" / ".browser" / "cloakbrowser")
-
-
-def test_browser_install_preserves_upstream_auto_update_default(tmp_path: Path) -> None:
-    """
-    浏览器安装不覆盖上游自动更新默认设置，并使用指定缓存目录。
-    """
-    selected = tmp_path / "cache"
-    output = _run_entrypoint_case(
-        tmp_path,
-        """
-        INFO() { :; }
-        gosu() {
-          printf '%s|%s|%s\n' "${CLOAKBROWSER_AUTO_UPDATE-unset}" "${CLOAKBROWSER_CACHE_DIR}" "$*"
-        }
-        unset CLOAKBROWSER_AUTO_UPDATE
-        CLOAKBROWSER_CACHE_DIR="${SELECTED_CACHE}"
-        VENV_PATH=/runtime install_browser_kernel
-        """,
-        env={"SELECTED_CACHE": str(selected)},
-    ).strip()
-
-    assert output == (
-        f"unset|{selected}|moviepilot:moviepilot "
-        "/runtime/bin/python3 -m cloakbrowser install"
-    )
-
-
-def test_browser_install_failure_does_not_block_startup(tmp_path: Path) -> None:
-    """
-    浏览器内核安装失败只记录重试提示，不阻止主程序启动。
-    """
-    output = _run_entrypoint_case(
-        tmp_path,
-        """
-        WARN() { printf '%s\n' "$1"; }
-        is_cloakbrowser_cache_ready() { return 1; }
-        install_browser_kernel() { return 1; }
-        ensure_browser_kernel
-        printf 'continued\n'
-        """,
-    )
-
-    assert "浏览器内核安装失败，首次使用时将重试" in output
-    assert output.endswith("continued\n")
-
-
-def test_ready_browser_cache_skips_startup_install(tmp_path: Path) -> None:
-    """
-    浏览器缓存已就绪时跳过启动安装。
-    """
-    output = _run_entrypoint_case(
-        tmp_path,
-        """
-        INFO() { printf '%s\n' "$1"; }
-        is_cloakbrowser_cache_ready() { return 0; }
-        install_browser_kernel() { printf 'unexpected-install\n'; }
-        CLOAKBROWSER_CACHE_DIR=/config/.browser/cloakbrowser
-        ensure_browser_kernel
-        """,
-    )
-
-    assert output == "CloakBrowser 浏览器内核已就绪\n"
-
-
-def test_missing_browser_cache_runs_startup_install(tmp_path: Path) -> None:
-    """
-    浏览器缓存缺失时执行启动安装。
-    """
-    output = _run_entrypoint_case(
-        tmp_path,
-        """
-        is_cloakbrowser_cache_ready() { return 1; }
-        install_browser_kernel() { printf 'installed\n'; }
-        CLOAKBROWSER_CACHE_DIR=/config/.browser/cloakbrowser
-        ensure_browser_kernel
-        """,
-    )
-
-    assert output == "installed\n"
-
-
-def test_browser_install_is_centralized_in_startup() -> None:
-    """
-    浏览器安装集中在启动流程，并在更新流程之后执行。
-    """
-    entrypoint = (ROOT / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
-    browser = (ROOT / "docker" / "browser.sh").read_text(encoding="utf-8")
-    updater = (ROOT / "docker" / "update.sh").read_text(encoding="utf-8")
-    startup = entrypoint.split("# 使用env配置", 1)[1]
-    updater_source = 'source "${MP_CONTROL_DIR:-/usr/local/lib/moviepilot/control}/update.sh"'
-
-    assert "-m cloakbrowser install" not in entrypoint
-    assert browser.count("-m cloakbrowser install") == 2
-    assert "-m cloakbrowser install" not in updater
-    assert startup.count(updater_source) == 1
-    assert startup.index(updater_source) < startup.index(
-        'if [ "${MOVIEPILOT_BOOTSTRAP_UPDATE_DONE:-0}" != "1" ]'
-    ) < startup.index(
-        'source "${MP_CONTROL_DIR:-/usr/local/lib/moviepilot/control}/browser.sh"'
-    ) < startup.index("resolve_browser_cache_dir") < startup.index("ensure_browser_kernel")
-
-
 def test_image_paths_are_not_chowned_by_default_regardless_of_owner(tmp_path: Path) -> None:
     """
     默认不递归修改镜像程序与前端目录的所有者。
@@ -463,34 +219,6 @@ def test_plugin_directory_chowns_only_root_directory_when_owner_mismatches(tmp_p
     assert log == f"-h moviepilot:moviepilot {tmp_path}/app/app/plugins\n"
 
 
-def test_home_permissions_skip_cloakbrowser_cache_by_default(tmp_path: Path) -> None:
-    """
-    默认只调整用户目录下浏览器缓存根目录，不递归扫描缓存。
-    """
-    log = _run_permission_case(
-        tmp_path,
-        'HOME="${HOME_DIR}" correct_home_permissions',
-    )
-
-    lines = log.splitlines()
-    assert f"moviepilot:moviepilot {tmp_path}/home" in lines
-    assert f"-h moviepilot:moviepilot {tmp_path}/home/.cloakbrowser" in lines
-    assert f"-R moviepilot:moviepilot {tmp_path}/home/runtime" in lines
-    assert not any(line.startswith("-R ") and ".cloakbrowser" in line for line in lines)
-
-
-def test_home_permissions_force_chown_repairs_cloakbrowser_cache(tmp_path: Path) -> None:
-    """
-    显式强制修复时递归处理用户目录下的浏览器缓存。
-    """
-    log = _run_permission_case(
-        tmp_path,
-        'MOVIEPILOT_FORCE_CHOWN=yes HOME="${HOME_DIR}" correct_home_permissions',
-    )
-
-    assert f"-R moviepilot:moviepilot {tmp_path}/home/.cloakbrowser" in log
-
-
 def test_runtime_writable_paths_are_still_corrected(tmp_path: Path) -> None:
     """
     运行时必须可写的目录仍修复权限，同时保留浏览器缓存排除规则。
@@ -503,7 +231,6 @@ def test_runtime_writable_paths_are_still_corrected(tmp_path: Path) -> None:
 
     lines = log.splitlines()
     assert f"moviepilot:moviepilot {tmp_path}/home" in lines
-    assert f"-h moviepilot:moviepilot {tmp_path}/home/.cloakbrowser" in lines
     assert f"-R moviepilot:moviepilot {tmp_path}/home/runtime" in lines
     assert f"moviepilot:moviepilot {tmp_path}/config" in lines
     assert f"-R moviepilot:moviepilot {tmp_path}/config/runtime" in lines
@@ -566,49 +293,6 @@ def test_external_package_cache_write_probe_failure_is_fatal(tmp_path: Path) -> 
 
     assert "uv 缓存目录不可写" in output
     assert output.endswith("rejected\n")
-
-
-def test_explicit_browser_cache_subtree_is_not_scanned_by_permission_repair(
-    tmp_path: Path,
-) -> None:
-    """
-    权限修复排除显式浏览器缓存子树，同时处理其他运行时目录。
-    """
-    explicit_cache = tmp_path / "config" / "runtime" / "browser-cache"
-    explicit_cache.mkdir(parents=True)
-    (explicit_cache / "chromium").write_text("payload\n", encoding="utf-8")
-    log = _run_permission_case(
-        tmp_path,
-        'CLOAKBROWSER_CACHE_DIR="${EXPLICIT_CACHE}" HOME="${HOME_DIR}" correct_file_permissions',
-        env={"EXPLICIT_CACHE": str(explicit_cache)},
-    )
-
-    lines = log.splitlines()
-    assert f"-R moviepilot:moviepilot {tmp_path}/config/runtime" not in lines
-    assert any(f"{tmp_path}/config/runtime/state" in line for line in lines)
-    assert not any("browser-cache" in line for line in lines)
-    assert f"-R moviepilot:moviepilot {tmp_path}/home/runtime" in lines
-
-
-def test_explicit_top_level_browser_cache_is_not_scanned_by_permission_repair(
-    tmp_path: Path,
-) -> None:
-    """
-    显式顶层浏览器缓存仅修复目录自身，不递归扫描。
-    """
-    explicit_cache = tmp_path / "config" / "browser-cache"
-    log = _run_permission_case(
-        tmp_path,
-        """
-        mkdir -p "${EXPLICIT_CACHE}/chromium"
-        CLOAKBROWSER_CACHE_DIR="${EXPLICIT_CACHE}" HOME="${HOME_DIR}" correct_file_permissions
-        """,
-        env={"EXPLICIT_CACHE": str(explicit_cache)},
-    )
-
-    lines = log.splitlines()
-    assert f"-h moviepilot:moviepilot {explicit_cache}" in lines
-    assert not any(line.startswith("-R ") and str(explicit_cache) in line for line in lines)
 
 
 def test_site_resource_permissions_are_repaired_even_when_owner_matches(tmp_path: Path) -> None:

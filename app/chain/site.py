@@ -17,10 +17,8 @@ from lxml import etree
 from app.application.configuration import get_configured_system_config
 from app.application.messaging.site import SiteInteractionHandler
 from app.application.rss import RssHelper, ensure_site_rss
-from app.application.security.cookie import CookieHelper
 from app.application.site.access import site_access_allowed, site_url_access_allowed
 from app.application.site.contract import (
-    SiteCookieLoginSource,
     SiteMutation,
     SiteRepository,
     SiteSnapshot,
@@ -138,33 +136,6 @@ class SiteHttpPort(Protocol):
         ...
 
 
-class SiteBrowserPort(Protocol):
-    """
-    声明站点连通性测试所需的浏览器渲染能力。
-    """
-
-    def render(
-        self,
-        *,
-        url: str,
-        cookies: str,
-        ua: str,
-        proxies: Optional[Mapping[str, Any]],
-        timeout: int,
-    ) -> Optional[str]:
-        """
-        在受控浏览器会话内渲染页面并返回源码。
-
-        :param url: 需要浏览器渲染的完整站点地址
-        :param cookies: 站点认证 Cookie 文本
-        :param ua: 浏览器请求使用的 User-Agent
-        :param proxies: 协议到代理地址的映射，None 表示未指定代理
-        :param timeout: 浏览器页面访问超时秒数
-        :return: 渲染后的页面源码，未取得页面时为 None
-        """
-        ...
-
-
 class SiteChallengePort(Protocol):
     """
     声明站点页面挑战识别能力。
@@ -201,13 +172,11 @@ class _SiteAccessPorts:
     保存一次原子发布的站点链技术端口。
 
     :param http: 有界 HTTP 响应访问端口
-    :param browser: 站点页面浏览器渲染端口
     :param challenge: 站点页面挑战特征检测端口
     :param cookiecloud: CookieCloud 下载和解密端口
     """
 
     http: SiteHttpPort
-    browser: SiteBrowserPort
     challenge: SiteChallengePort
     cookiecloud: SiteCookieCloudPort
 
@@ -232,7 +201,6 @@ _site_ports: Optional[_SiteAccessPorts] = None
 def configure_site_ports(
     *,
     http: SiteHttpPort,
-    browser: SiteBrowserPort,
     challenge: SiteChallengePort,
     cookiecloud: SiteCookieCloudPort,
 ) -> None:
@@ -242,7 +210,6 @@ def configure_site_ports(
     global _site_ports
     ports = _SiteAccessPorts(
         http=http,
-        browser=browser,
         challenge=challenge,
         cookiecloud=cookiecloud,
     )
@@ -906,7 +873,7 @@ class SiteChain(InteractionChainMixin, ChainBase):
         """
         通用站点连通性测试。
 
-        按站点配置以直接请求或浏览器仿真访问页面，并对非公开站点校验 Cookie 登录状态。
+        通过 HTTP 访问页面，并对非公开站点校验 Cookie 登录状态。
 
         :param site_info: 待检测站点的只读配置快照
         :return: 是否连通及连接成功提示或失败原因
@@ -923,61 +890,31 @@ class SiteChain(InteractionChainMixin, ChainBase):
                 f"站点【{site_info.name}】请求头 User-Agent 包含非法字符，无法发起连通性测试"
             )
             return False, "站点浏览器标识(UA)包含非法字符，请检查配置！"
-        render = site_info.render
         public = site_info.public
         proxies = (self.runtime_config.proxy or {}) if site_info.proxy else {}
-        proxy_server = self.runtime_config.proxy_server if site_info.proxy else None
         timeout = site_info.timeout or 60
 
-        if render:
-            ports = _site_ports_snapshot()
-            page_source = ports.browser.render(
-                url=site_url,
-                cookies=site_cookie,
-                ua=ua,
-                proxies=proxy_server,
-                timeout=timeout,
-            ) or ""
-            if not page_source:
+        with _open_site_response(
+            method="GET", url=site_url, cookie=site_cookie, ua=ua, proxies=proxies, timeout=timeout,
+        ) as res:
+            if res is None:
                 return False, "无法打开网站！"
-            if not public and not SiteUtils.is_logged_in(page_source):
-                if ports.challenge.detected(page_source):
-                    return False, "无法通过Cloudflare！"
-                return False, "仿真登录失败，Cookie已失效！"
-        else:
-            with _open_site_response(
-                method="GET",
-                url=site_url,
-                cookie=site_cookie,
-                ua=ua,
-                proxies=proxies,
-                timeout=timeout,
-            ) as res:
-                if res is not None and res.status_code in [200, 500, 403]:
-                    content = res.text
-                    if not public and not SiteUtils.is_logged_in(content):
-                        if _site_ports_snapshot().challenge.detected(content):
-                            msg = "站点被Cloudflare防护，请打开站点浏览器仿真"
-                        elif res.status_code == 200:
-                            msg = "Cookie已失效"
-                        else:
-                            msg = f"错误：{res.status_code} {res.reason}"
-                        return False, f"{msg}！"
-                    if res.status_code != 200:
-                        return False, f"错误：{res.status_code} {res.reason}！"
-                elif res is not None:
-                    return False, f"错误：{res.status_code} {res.reason}！"
-                else:
-                    return False, "无法打开网站！"
+            if res.status_code in (200, 403, 500):
+                content = res.text
+                if _site_ports_snapshot().challenge.detected(content):
+                    return False, "站点需要浏览器验证，Lite 不支持自动验证！"
+                if res.status_code == 200 and not public and not SiteUtils.is_logged_in(content):
+                    return False, "Cookie已失效！"
+            if res.status_code != 200:
+                return False, f"错误：{res.status_code} {res.reason}！"
         return True, "连接成功"
 
     def _interaction_handler(self) -> "SiteInteractionHandler":
         """
-        构造 /sites 交互处理器，Cookie 更新动作由本链提供。
+        构造 /sites 交互处理器，提供站点列表和启停操作。
         """
         return SiteInteractionHandler(
             messenger=self,
-            cookie_updater=self.update_cookie,
             repository=self.site_repository,
         )
 
@@ -1040,126 +977,6 @@ class SiteChain(InteractionChainMixin, ChainBase):
                 return
             repository.update(site_id, SiteMutation({"is_active": True}))
         self.remote_list(channel=channel, userid=userid, source=source)
-
-    def update_cookie(self, site_info: SiteCookieLoginSource,
-                      username: str, password: str, two_step_code: Optional[str] = None) -> Tuple[bool, str]:
-        """
-        根据用户名密码更新站点Cookie
-
-        :param site_info: 站点信息
-        :param username: 用户名
-        :param password: 密码
-        :param two_step_code: 二步验证码或密钥
-        :return: (是否成功, 错误信息)
-        """
-        site_id = site_info.id
-        site_url = site_info.url
-        if site_id is None or not site_url:
-            return False, "站点配置不完整"
-        result = CookieHelper().get_site_cookie_ua(
-            url=site_url,
-            username=username,
-            password=password,
-            two_step_code=two_step_code,
-            proxies=self.runtime_config.proxy_server if site_info.proxy else None,
-            timeout=site_info.timeout or 60
-        )
-        if result:
-            cookie, ua, msg = result
-            if not cookie:
-                return False, msg
-            updated = self.site_repository.update(site_id, SiteMutation({
-                "cookie": cookie,
-                "ua": ua
-            }))
-            if updated is None:
-                return False, "站点已删除，Cookie未保存"
-            if updated.domain:
-                ensure_site_rss(updated.domain, self.site_repository)
-            return True, msg
-        return False, "未知错误"
-
-    def remote_cookie(self, arg_str: str, channel: NotificationChannel,
-                      userid: Optional[Union[str, int]] = None, source: Optional[str] = None) -> None:
-        """
-        从远程命令读取凭据并更新站点 Cookie。
-
-        :param arg_str: 站点编号、用户名、密码及可选二次验证码
-        :param channel: 回复消息的渠道
-        :param userid: 渠道用户标识，未提供时由渠道决定接收者
-        :param source: 消息来源标识
-        :return: 无返回值
-        """
-        err_title = "请输入正确的命令格式：/site_cookie [id] [username] [password] [2fa_code/secret]，" \
-                    "[id]为站点编号，[uername]为站点用户名，[password]为站点密码，[2fa_code/secret]为站点二步验证码或密钥"
-        if not arg_str:
-            self.post_message(Message(
-                channel=channel,
-                source=source,
-                title=err_title,
-                userid=userid,
-                save_history=False))
-            return
-        arg_str = str(arg_str).strip()
-        args = arg_str.split()
-        two_step_code = None
-        if len(args) == 4:
-            two_step_code = args[3]
-        elif len(args) != 3:
-            self.post_message(Message(
-                channel=channel,
-                source=source,
-                title=err_title,
-                userid=userid,
-                save_history=False))
-            return
-        raw_site_id = args[0]
-        if not raw_site_id.isdigit():
-            self.post_message(Message(
-                channel=channel,
-                source=source,
-                title=err_title,
-                userid=userid,
-                save_history=False))
-            return
-        site_id = int(raw_site_id)
-        site_info = self.site_repository.get(site_id)
-        if not site_info:
-            self.post_message(Message(
-                channel=channel,
-                source=source,
-                title=f"站点编号 {site_id} 不存在！",
-                userid=userid,
-                save_history=False))
-            return
-        self.post_message(Message(
-            channel=channel,
-            source=source,
-            title=f"开始更新【{site_info.name}】Cookie&UA ...",
-            userid=userid,
-            save_history=False))
-        username = args[1]
-        password = args[2]
-        status, msg = self.update_cookie(site_info=site_info,
-                                         username=username,
-                                         password=password,
-                                         two_step_code=two_step_code)
-        if not status:
-            logger.error(msg)
-            self.post_message(Message(
-                channel=channel,
-                source=source,
-                title=f"【{site_info.name}】 Cookie&UA更新失败！",
-                text=f"错误原因：{msg}",
-                userid=userid,
-                save_history=False))
-        else:
-            self.post_message(Message(
-                channel=channel,
-                source=source,
-                title=f"【{site_info.name}】 Cookie&UA更新成功",
-                userid=userid,
-                save_history=False))
 
     def remote_refresh_userdatas(self, channel: NotificationChannel,
                                  userid: Optional[Union[str, int]] = None, source: Optional[str] = None) -> None:

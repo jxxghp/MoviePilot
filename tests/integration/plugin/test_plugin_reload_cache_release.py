@@ -103,7 +103,6 @@ def test_clear_modules_releases_plugin_classes_from_type_caches(tmp_path: Path) 
     payload_ref = weakref.ref(module.Payload)
     loader = PluginLoader(
         plugins_root=tmp_path,
-        import_preparer=lambda *_args, **_kwargs: None,
         import_scanner=lambda *_args, **_kwargs: None,
         log=_SILENT_LOG,
     )
@@ -125,7 +124,6 @@ def test_clear_modules_without_matching_modules_keeps_type_caches(tmp_path: Path
     cached = typing.Optional[int]
     loader = PluginLoader(
         plugins_root=tmp_path,
-        import_preparer=lambda *_args, **_kwargs: None,
         import_scanner=lambda *_args, **_kwargs: None,
         log=_SILENT_LOG,
     )

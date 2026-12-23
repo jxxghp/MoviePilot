@@ -18,7 +18,6 @@ if os.name == "nt":
 
 CORE_MODULES = (
     "alembic",
-    "cloakbrowser",
     "fastapi",
     "pydantic",
     "pydantic_core",

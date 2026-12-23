@@ -302,7 +302,7 @@ def test_pending_release_install_is_reachable_before_workers(tmp_path, initial):
     (control / "update.sh").write_text("recover_pending_update() { return 0; }\nrun_moviepilot_update() { :; }\n")
     source = (ROOT / "docker/entrypoint.sh").read_text()
     begin = source.index('source "${MP_CONTROL_DIR:-/usr/local/lib/moviepilot/control}/update.sh"')
-    end = source.index('source "${MP_CONTROL_DIR:-/usr/local/lib/moviepilot/control}/browser.sh"', begin)
+    end = source.index('# 按部署配置调整 moviepilot 用户与组标识', begin)
     script = '''
 INFO() { :; }
 ERROR() { echo "$*" >&2; }

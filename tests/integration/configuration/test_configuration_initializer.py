@@ -93,7 +93,6 @@ def _isolate_startup_failure_cleanup(monkeypatch) -> None:
         "close_image_proxy_block_log_coalescer",
         AsyncMock(return_value=True),
     )
-    monkeypatch.setattr(modules_initializer, "close_browser_sessions", MagicMock())
     monkeypatch.setattr(
         modules_initializer,
         "stop_managed_resources",
