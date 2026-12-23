@@ -5658,9 +5658,9 @@
       "statements": 984
     },
     "modules": {
-      "covered_lines": 22551,
-      "percent": 60.46,
-      "statements": 37298
+      "covered_lines": 22433,
+      "percent": 60.7,
+      "statements": 36957
     },
     "monitor": {
       "covered_lines": 1241,
@@ -5711,8 +5711,8 @@
     "root": "app"
   },
   "total": {
-    "covered_lines": 126903,
-    "percent": 77.67,
-    "statements": 163378
+    "covered_lines": 126785,
+    "percent": 77.76,
+    "statements": 163037
   }
 }

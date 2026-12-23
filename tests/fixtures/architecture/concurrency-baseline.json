@@ -252,6 +252,12 @@
     },
     "target": "threading.Thread"
   },
+  "app/modules/acoustid/__init__.py:app.runtime.execution.run_in_threadpool": {
+    "owners": {
+      "AcoustIdModule.async_identify_music_by_fingerprint": 1
+    },
+    "target": "app.runtime.execution.run_in_threadpool"
+  },
   "app/modules/discord/discord.py:app.runtime.execution.run_in_threadpool": {
     "owners": {
       "_is_regular_file_async": 1
