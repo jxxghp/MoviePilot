@@ -18,10 +18,8 @@ AUTHORIZATION_SCOPES: tuple[AuthorizationScope, ...] = (*DEFAULT_MEMBER_SCOPES, 
 
 
 def normalize_authorization_scopes(scopes: Iterable[str]) -> tuple[AuthorizationScope, ...]:
-    """规范化渠道能力并补齐定时任务依赖的助手对话能力。"""
+    """规范化渠道能力，仅保留授权系统接受的能力。"""
     normalized = set(scopes)
-    if "schedule" in normalized:
-        normalized.add("agent_chat")
     return tuple(scope for scope in AUTHORIZATION_SCOPES if scope in normalized)
 
 @dataclass(frozen=True, slots=True)

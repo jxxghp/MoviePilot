@@ -85,10 +85,6 @@ async def require_execution_user(
             raise AgentIdentityError(str(error)) from error
         if user.id != execution_user_id or (expected_identity is not None and user.notification_identity != expected_identity):
             raise AgentIdentityError("任务执行主体已改变，请从原会话重新创建任务")
-        if capability == "schedule" and not user.is_superuser and (
-            (getattr(user, "permissions", None) or {}).get("agent_chat") is not True
-        ):
-            raise AgentIdentityError("当前渠道成员未获授权使用 AI 助手")
         return cast(UserSnapshot, user)
     if execution_user_id is None:
         raise AgentIdentityError(
@@ -156,8 +152,6 @@ async def resolve_task_user(
                 )
             except PermissionError as error:
                 raise AgentIdentityError(str(error)) from error
-            if not resolved.is_superuser and (resolved.permissions or {}).get("agent_chat") is not True:
-                raise AgentIdentityError("当前渠道成员未获授权使用 AI 助手")
             return resolved
     integration = source == "api" or (
         channel == NotificationChannel.Web.value

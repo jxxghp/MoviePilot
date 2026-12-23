@@ -12,7 +12,6 @@ from pydantic import (
     SecretStr,
     SerializeAsAny,
     StringConstraints,
-    field_validator,
     model_validator,
 )
 from pydantic_core import PydanticCustomError
@@ -234,17 +233,6 @@ class AdmissionRule(InteractionMatch):
     """
 
     scopes: tuple[InteractionScope, ...] = Field(min_length=1, max_length=5, description="命中此规则时授予当前事件的业务权限")
-
-    @field_validator("scopes", mode="before")
-    @classmethod
-    def validate_schedule_agent_dependency(cls, value: object) -> object:
-        """定时任务依赖助手对话，兼容旧客户端只提交 schedule。"""
-        if isinstance(value, (list, tuple)):
-            scopes = list(value)
-            if "schedule" in scopes and "agent_chat" not in scopes:
-                scopes.append("agent_chat")
-            return tuple(scopes)
-        return value
 
 
 class InteractionPolicy(BaseModel):

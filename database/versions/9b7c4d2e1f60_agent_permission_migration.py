@@ -17,7 +17,6 @@ branch_labels = None
 depends_on = None
 
 _MARKER_KEY = "AgentPermissionMigration"
-_SCHEDULE = "schedule"
 _AGENT_CHAT = "agent_chat"
 _LEGACY_SCOPE_KEY = "agent_chat"
 
@@ -33,7 +32,7 @@ def _parse_json(value: Any) -> Any:
 
 
 def _normalize_policy(raw: Any) -> tuple[Any, bool]:
-    """为存量开放连接保留公共助手，并补齐规则中的定时任务依赖。"""
+    """为存量开放连接保留公共助手。"""
     policy = _parse_json(raw)
     if not isinstance(policy, dict):
         return raw, False
@@ -42,29 +41,13 @@ def _normalize_policy(raw: Any) -> tuple[Any, bool]:
     if updated.get("admission") == "open" and "allow_public_agent" not in updated:
         updated["allow_public_agent"] = True
         changed = True
-    rules = updated.get("admission_rules")
-    if isinstance(rules, list):
-        normalized_rules = []
-        for item in rules:
-            if not isinstance(item, dict):
-                normalized_rules.append(item)
-                continue
-            rule = dict(item)
-            scopes = rule.get("scopes")
-            if isinstance(scopes, list) and _SCHEDULE in scopes and _AGENT_CHAT not in scopes:
-                rule["scopes"] = [*scopes, _AGENT_CHAT]
-                changed = True
-            normalized_rules.append(rule)
-        updated["admission_rules"] = normalized_rules
     return (updated if changed else raw), changed
 
 
-def _add_agent_chat(scopes: Any, *, require_schedule: bool = False) -> tuple[Any, bool]:
+def _add_agent_chat(scopes: Any) -> tuple[Any, bool]:
     """在能力列表缺失助手对话时追加，不改变已有其他能力顺序。"""
     values = _parse_json(scopes)
     if not isinstance(values, list) or _AGENT_CHAT in values:
-        return scopes, False
-    if require_schedule and _SCHEDULE not in values:
         return scopes, False
     return [*values, _AGENT_CHAT], True
 
@@ -108,18 +91,6 @@ def _migrate_members(connection: sa.Connection) -> None:
         scopes, changed = _add_agent_chat(row.scopes)
         if changed:
             connection.execute(members.update().where(members.c.id == row.id).values(scopes=scopes))
-
-
-def _migrate_rule_task_grants(connection: sa.Connection) -> None:
-    """旧规则任务快照补齐助手能力，避免升级后被运行时复核拒绝。"""
-    if "channelruletaskgrant" not in sa.inspect(connection).get_table_names():
-        return
-    grants = sa.Table("channelruletaskgrant", sa.MetaData(), autoload_with=connection)
-    rows = connection.execute(sa.select(grants.c.id, grants.c.scopes)).all()
-    for row in rows:
-        scopes, changed = _add_agent_chat(row.scopes, require_schedule=True)
-        if changed:
-            connection.execute(grants.update().where(grants.c.id == row.id).values(scopes=scopes))
 
 
 def _migrate_system_config(connection: sa.Connection) -> None:
@@ -178,7 +149,6 @@ def upgrade() -> None:
             return
     _migrate_users(connection)
     _migrate_members(connection)
-    _migrate_rule_task_grants(connection)
     _migrate_system_config(connection)
     if "systemconfig" in sa.inspect(connection).get_table_names():
         table = sa.Table("systemconfig", sa.MetaData(), autoload_with=connection)

@@ -4,7 +4,7 @@
 
 from typing import Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ChannelMember(BaseModel):
@@ -41,17 +41,6 @@ class ChannelMemberUpdate(BaseModel):
         ),
         description="普通成员可用能力",
     )
-
-    @field_validator("scopes", mode="before")
-    @classmethod
-    def _schedule_requires_agent_chat(cls, value: object) -> object:
-        """定时任务依赖助手对话，兼容旧客户端省略 agent_chat。"""
-        if isinstance(value, (list, tuple)):
-            scopes = list(value)
-            if "schedule" in scopes and "agent_chat" not in scopes:
-                scopes.append("agent_chat")
-            return scopes
-        return value
 
 
 class ChannelMemberCreate(ChannelMemberUpdate):
@@ -137,17 +126,6 @@ class ChannelMemberBatch(BaseModel):
         ), min_length=1, description="批量审批明确授予的普通成员权限",
     )
     confirm_approved: bool = Field(default=False, description="是否再次确认删除所选已授权成员")
-
-    @field_validator("scopes", mode="before")
-    @classmethod
-    def _schedule_requires_agent_chat(cls, value: object) -> object:
-        """定时任务依赖助手对话，兼容旧客户端省略 agent_chat。"""
-        if isinstance(value, (list, tuple)):
-            scopes = list(value)
-            if "schedule" in scopes and "agent_chat" not in scopes:
-                scopes.append("agent_chat")
-            return scopes
-        return value
 
     @model_validator(mode="after")
     def validate_unique_members(self) -> "ChannelMemberBatch":

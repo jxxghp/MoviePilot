@@ -364,9 +364,9 @@ def test_scheduled_tasks_preserve_authorization_and_recheck_schedule_permission(
     service.update(member.id, status="approved", role="member", scopes=("search", "agent_chat"), reviewer_id=1)
     with pytest.raises(AgentIdentityError, match="schedule"):
         asyncio.run(require_execution_user(users, user.id, user.notification_identity, member.id, "schedule"))
-    # 单独授予定时任务时后端补齐助手对话，保存条件与执行条件一致。
+    # 定时任务与助手对话相互独立，单独授予定时任务即可执行。
     restored = service.update(member.id, status="approved", role="member", scopes=("search", "schedule"), reviewer_id=1)
-    assert "agent_chat" in restored.scopes
+    assert "agent_chat" not in restored.scopes
     assert (
         asyncio.run(require_execution_user(users, user.id, user.notification_identity, member.id, "schedule")).id
         == user.id
@@ -2330,20 +2330,15 @@ async def test_scheduled_tool_delivery_preserves_strict_confirmation_and_revocat
     notify.assert_not_awaited()
 
 
-def test_schedule_capability_requires_agent_chat_scope(channel_authorization):
+def test_schedule_capability_without_agent_chat(channel_authorization):
     """
-    渠道成员写入定时任务时补齐助手对话；存量仅含 schedule 的记录仍被复核拒绝。
+    定时任务与助手对话相互独立：仅授予 schedule 也能执行，且不会补齐 agent_chat。
     """
     service, _, _ = channel_authorization
     member = _approve(service, scopes=("search", "schedule"))
-    assert set(member.scopes) == {"search", "schedule", "agent_chat"}
+    assert set(member.scopes) == {"search", "schedule"}
     user = service.principal(member.id, capability="schedule")
-    assert user.permissions["schedule"] is True and user.permissions["agent_chat"] is True
-    with SessionFactory() as session:
-        session.get(ChannelAuthorization, member.id).scopes = ["search", "schedule"]
-        session.commit()
-    with pytest.raises(PermissionError, match="AI 助手"):
-        service.principal(member.id, capability="schedule")
+    assert user.permissions["schedule"] is True and user.permissions["agent_chat"] is False
 
 
 @pytest.mark.parametrize(("scopes", "denied"), [(("search",), True), (("search", "agent_chat"), False)])
@@ -2391,7 +2386,7 @@ def test_admission_rule_scopes_accept_agent_chat_up_to_five():
     )
     assert rule.scopes[-1] == "agent_chat"
     scheduled = AdmissionRule(kind="group", target="-100", scopes=("search", "schedule"))
-    assert scheduled.scopes == ("search", "schedule", "agent_chat")
+    assert scheduled.scopes == ("search", "schedule")
     with pytest.raises(ValueError):
         AdmissionRule(
             kind="user", target="person-alice",

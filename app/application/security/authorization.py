@@ -660,7 +660,7 @@ class ChannelAuthorizationService:
             member.status != "pending" or member.updated_at != grant.member_version
             or policy is None or not policy.enabled or policy.admission not in {"manual_rules", "rules"}
             or policy.revision != grant.policy_revision
-            or not {"schedule", "agent_chat"}.issubset(grant.scopes)
+            or "schedule" not in grant.scopes
         ):
             raise PermissionError("渠道规则或成员授权已变更，请从符合规则的会话重新创建定时任务")
 
@@ -674,7 +674,7 @@ class ChannelAuthorizationService:
         config = self.notification(channel, source)
         policy = config.interaction_policy
         scopes = self.context_scopes(config, sender_id)
-        if policy is None or not {"schedule", "agent_chat"}.issubset(scopes):
+        if policy is None or "schedule" not in scopes:
             return None
         sender_id = channel_platform.resolve_actor_ids(channel, sender_id, provider=config.type)[0]
         with self._scope() as transaction:
@@ -743,8 +743,6 @@ class ChannelAuthorizationService:
                 }
             if grant is not None and "schedule" not in scopes:
                 raise PermissionError("关联账号没有定时任务权限")
-            if capability == "schedule" and not admin and "agent_chat" not in scopes:
-                raise PermissionError("当前渠道成员未获授权使用 AI 助手")
             if capability and not admin and capability not in scopes:
                 raise PermissionError(f"当前渠道成员未获授权使用此能力：{capability}")
             permissions: dict[str, Any] = {scope: scope in scopes for scope in AUTHORIZATION_SCOPES}

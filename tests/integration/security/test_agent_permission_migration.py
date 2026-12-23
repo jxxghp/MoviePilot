@@ -64,7 +64,7 @@ def _run_upgrade(connection: sa.Connection, migration) -> None:
 
 def test_migration_grants_legacy_access_and_preserves_explicit_revocation():
     """
-    存量账号、成员、规则任务和开放连接升级后保留助手访问；一次标记阻止重复授予。
+    存量账号、成员和开放连接升级后保留助手访问；一次标记阻止重复授予。
     """
     migration = _load_migration()
     engine = sa.create_engine("sqlite://")
@@ -139,7 +139,7 @@ def test_migration_grants_legacy_access_and_preserves_explicit_revocation():
             "rejected": ["search"],
         }
         assert dict(connection.execute(sa.select(grants.c.id, grants.c.scopes)).all()) == {
-            "g-schedule": ["search", "schedule", "agent_chat"],
+            "g-schedule": ["search", "schedule"],
             "g-search": ["search", "subscribe"],
             "g-agent": ["search", "schedule", "agent_chat"],
         }
@@ -149,7 +149,7 @@ def test_migration_grants_legacy_access_and_preserves_explicit_revocation():
         assert interactions["open-off"]["allow_public_agent"] is False
         assert interactions["manual-old"] == {"admission": "manual", "revision": 1}
         assert interactions["rules-old"]["admission_rules"] == [
-            {"kind": "group", "target": "-100", "scopes": ["search", "schedule", "agent_chat"]},
+            {"kind": "group", "target": "-100", "scopes": ["search", "schedule"]},
             {"kind": "user", "target": "alice", "scopes": ["search"]},
             {"kind": "user", "target": "bob", "scopes": ["search", "agent_chat"]},
         ]
@@ -157,7 +157,6 @@ def test_migration_grants_legacy_access_and_preserves_explicit_revocation():
         assert by_id["old-open"]["interaction_policy"]["allow_public_agent"] is True
         assert by_id["old-rules"]["interaction_policy"]["admission_rules"][0]["scopes"] == [
             "schedule",
-            "agent_chat",
         ]
         assert by_id["no-policy"] == {"id": "no-policy"}
         assert migrated["AgentPermissionMigration"] == {"version": 1}

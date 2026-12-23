@@ -122,7 +122,7 @@ def test_formal_database_upgrades_directly_to_final_resources(tmp_path, monkeypa
         qq = settings.interactions["qq"]
         assert qq.admission == "manual_rules"
         assert [(rule.kind, rule.target, rule.scopes) for rule in qq.admission_rules] == [
-            ("group", "room", ("schedule", "agent_chat")),
+            ("group", "room", ("schedule",)),
         ]
         voce = settings.interactions["voce"]
         assert [(rule.kind, rule.target, rule.scopes) for rule in voce.admission_rules] == [
