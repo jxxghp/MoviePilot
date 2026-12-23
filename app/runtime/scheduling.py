@@ -29,6 +29,49 @@ def _parse_cron_weekday_endpoint(value: str) -> Optional[int]:
     return _CRON_WEEKDAY_NAME_INDEX.get(token)
 
 
+def _expand_cron_weekday_token(token: str) -> Optional[List[int]]:
+    """
+    展开星期字段中的单个逗号分隔项为标准 crontab 序号列表（保留 7=周日别名）。
+
+    支持 ``*``、``a``、``a-b`` 及 ``/step`` 步长，兼容 ``mon-sun`` 回绕范围；
+    无法解析时返回 None，由调用方保留原表达式交给 CronTrigger 校验。
+
+    :param token: 单个星期项，如 ``1``、``1-5``、``*/2``、``mon-fri``
+    :return: 0-7 的序号列表；非法写法返回 None
+    """
+    step = 1
+    range_part = token
+    if "/" in token:
+        range_part, step_text = token.split("/", 1)
+        if not step_text.isdigit() or int(step_text) <= 0:
+            return None
+        step = int(step_text)
+
+    low: Optional[int]
+    high: Optional[int]
+    if range_part == "*":
+        low, high = 0, 7
+    elif "-" in range_part:
+        left, right = range_part.split("-", 1)
+        low = _parse_cron_weekday_endpoint(left)
+        high = _parse_cron_weekday_endpoint(right)
+        if low is None or high is None:
+            return None
+    else:
+        endpoint = _parse_cron_weekday_endpoint(range_part)
+        if endpoint is None:
+            return None
+        # 裸值加步长（如 1/2）按该端点到周日的范围处理。
+        low, high = endpoint, 7 if "/" in token else endpoint
+
+    if low is None or high is None:
+        return None
+    if low <= high:
+        return list(range(low, high + 1, step))
+    # 兼容 mon-sun 这类回绕范围。
+    return [*range(low, 8, step), *range(0, high + 1, step)]
+
+
 def _standard_cron_weekday_to_apscheduler(expression: str) -> str:
     """
     将标准五段 cron 的星期段转换为 APScheduler 可正确解析的英文缩写集合。
@@ -43,52 +86,19 @@ def _standard_cron_weekday_to_apscheduler(expression: str) -> str:
     :return: 仅星期段被替换为英文缩写的 cron 表达式
     """
     fields = expression.split()
-    if len(fields) != 5:
-        return expression
-    weekday_field = fields[4]
-    if weekday_field == "*":
+    if len(fields) != 5 or fields[4] == "*":
         return expression
 
     weekdays: Set[int] = set()
     try:
-        for token in weekday_field.split(","):
+        for token in fields[4].split(","):
             token = token.strip()
             if not token:
                 return expression
-            step = 1
-            range_part = token
-            if "/" in token:
-                range_part, step_text = token.split("/", 1)
-                if not step_text.isdigit() or int(step_text) <= 0:
-                    return expression
-                step = int(step_text)
-
-            low: Optional[int]
-            high: Optional[int]
-            if range_part == "*":
-                low, high = 0, 7
-            elif "-" in range_part:
-                left, right = range_part.split("-", 1)
-                low = _parse_cron_weekday_endpoint(left)
-                high = _parse_cron_weekday_endpoint(right)
-                if low is None or high is None:
-                    return expression
-            else:
-                endpoint = _parse_cron_weekday_endpoint(range_part)
-                if endpoint is None:
-                    return expression
-                # 裸值加步长（如 1/2）按该端点到周日的范围处理。
-                low, high = endpoint, 7 if "/" in token else endpoint
-
-            if low is None or high is None:
+            days = _expand_cron_weekday_token(token)
+            if days is None:
                 return expression
-            if low <= high:
-                candidates = list(range(low, high + 1, step))
-            else:
-                # 兼容 mon-sun 这类回绕范围。
-                candidates = [*range(low, 8, step), *range(0, high + 1, step)]
-            for raw_day in candidates:
-                weekdays.add(raw_day % 7)
+            weekdays.update(day % 7 for day in days)
     except (ValueError, TypeError):
         return expression
 
