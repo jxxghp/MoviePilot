@@ -315,22 +315,19 @@ def test_native_dependency_update_probe_has_narrow_automatic_triggers():
 
 def test_dependency_compatibility_covers_supported_native_profiles():
     """
-    依赖门禁覆盖用户支持的平台，并在发布目标 Linux 上检查 free-threaded 镜像。
+    依赖门禁覆盖用户支持的平台，并在两个发布目标上检查标准 Lite 镜像。
     """
     workflow = _load_workflow("dependency-compat.yml")
     matrix = workflow["jobs"]["install"]["strategy"]["matrix"]["include"]
     assert {item["name"] for item in matrix} == {
-        "Linux x64", "Linux ARM64", "macOS Intel", "macOS ARM", "Windows x64",
+        "Linux x64", "Linux ARM64", "macOS Intel", "macOS ARM",
     }
     assert all(item["expected-profile"] == "standard" for item in matrix)
 
     docker_matrix = workflow["jobs"]["docker-dependencies"]["strategy"]["matrix"]["include"]
-    free_threaded_targets = {
-        (item["platform"], item["python-variant"])
-        for item in docker_matrix
-        if item["python-variant"] == "free-threaded"
+    assert {(item["platform"], item["python-variant"]) for item in docker_matrix} == {
+        ("linux/amd64", "standard"), ("linux/arm64", "standard"),
     }
-    assert free_threaded_targets == {("linux/amd64", "free-threaded"), ("linux/arm64", "free-threaded")}
     install = _step_commands(workflow, "install")
     assert "--group ${{ matrix.runtime-group }}" in install
     assert "python -m scripts.verify_runtime_profile" in install

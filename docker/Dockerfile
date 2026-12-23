@@ -1,240 +1,84 @@
-# syntax=docker/dockerfile:1
+# Lite 仅发布标准 CPython，固定两种架构共用的镜像索引。
+ARG PYTHON_BASE=python:3.14.7-alpine3.24@sha256:9e9fde4d32eedce0b661d9ab91e826b62dddf28e928c230ec55f1866cac66b01
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
+FROM ${PYTHON_BASE} AS base
 
-ARG MOVIEPILOT_PYTHON_VARIANT="standard"
-ARG MOVIEPILOT_PYTHON_VERSION="3.14.7"
-
-FROM ghcr.io/astral-sh/uv:latest AS uv
-
-
-FROM python:${MOVIEPILOT_PYTHON_VERSION}-slim-trixie AS base
-
-
-FROM rust:slim-trixie AS rust_toolchain
-
-
-# 准备外部制品所需的最小工具集
-FROM base AS prepare_payload
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends bash busybox ca-certificates curl jq \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
-
-
-# 准备软件包
-FROM base AS prepare_package
-
-ENV LANG="C.UTF-8" \
-    TZ="Asia/Shanghai" \
-    HOME="/moviepilot" \
-    CONFIG_DIR="/config" \
-    TERM="xterm" \
-    PUID=0 \
-    PGID=0 \
-    UMASK=000 \
-    PYTHON_THREAD_INHERIT_CONTEXT=0 \
-    VENV_PATH="/opt/venv"
-
-ENV PATH="${VENV_PATH}/bin:${PATH}"
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && install -d -m 0755 /usr/share/postgresql-common/pgdg \
-    && curl -fsSL \
-    --connect-timeout 10 \
-    --max-time 30 \
-    --retry 3 \
-    --retry-all-errors \
-    --retry-delay 2 \
-    --retry-max-time 90 \
-    "https://www.postgresql.org/media/keys/ACCC4CF8.asc" \
-    -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
-    && chmod 0644 /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
-    && printf '%s\n' \
-    'deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt trixie-pgdg main' \
-    > /etc/apt/sources.list.d/pgdg.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends \
-    nginx \
-    gettext-base \
-    locales \
-    procps \
-    gosu \
-    bash \
-    busybox \
-    tini \
-    cron \
-    jq \
-    supervisor \
-    postgresql-client-16 \
-    postgresql-client-18 \
-    libjemalloc2 \
-    && dpkg-reconfigure --frontend noninteractive tzdata \
-    && ln -s /usr/lib/*-linux-gnu/libjemalloc.so.2 /usr/local/lib/libjemalloc.so \
-    && apt-get autoremove -y \
-    && apt-get clean \
-    && rm -rf \
-    /tmp/* \
-    /var/lib/apt/lists/* \
-    /var/tmp/*
-
-
-# 准备 Python 环境的公共输入
-FROM base AS prepare_venv_common
-
-# 设置环境变量
-ENV LANG="C.UTF-8" \
-    TZ="Asia/Shanghai" \
-    VENV_PATH="/opt/venv"
-
-ENV PATH="${VENV_PATH}/bin:${PATH}"
-
-# 安装系统构建依赖
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    curl \
-    busybox \
-    jq \
-    wget
-
-WORKDIR /app
+# 构建工具仅用于生成运行环境，不在启动时安装系统包。
+FROM base AS prepare_venv
+RUN apk add --no-cache build-base linux-headers libffi-dev openssl-dev
 COPY --from=uv /uv /usr/local/bin/uv
+WORKDIR /input
 COPY pyproject.toml uv.lock ./
+ENV VENV_PATH=/opt/venv UV_NO_MANAGED_PYTHON=1 UV_LINK_MODE=copy UV_NO_CACHE=1
+RUN python3 -m venv --without-pip ${VENV_PATH} \
+    && UV_PROJECT_ENVIRONMENT=${VENV_PATH} uv sync --locked --no-default-groups --group runtime-standard --no-install-project \
+    && find /opt/venv -type f \( -name '*.so' -o -name '*.so.*' \) -exec strip --strip-unneeded {} + \
+    && site_packages="$(${VENV_PATH}/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
+    && echo '/app/' > "${site_packages}/app.pth" \
+    && chmod -R a+rX /opt/venv
+COPY app/doctor/dependencies.py /checks/dependencies.py
+RUN /opt/venv/bin/python -B /checks/dependencies.py --full
 
+# 旧数据库的还原需要 16 版客户端；仅保留两组备份命令。
+FROM base AS prepare_postgres
+RUN apk add --no-cache postgresql16-client postgresql18-client \
+    && for major in 16 18; do \
+        dest="/tools/usr/lib/postgresql/$major/bin"; mkdir -p "$dest"; \
+        cp /usr/libexec/postgresql$major/pg_dump /usr/libexec/postgresql$major/pg_restore "$dest/" || exit 1; \
+    done
 
-# 准备标准 Python 运行环境
-FROM prepare_venv_common AS prepare_venv_standard
+FROM base AS prepare_package
+ENV LANG=C.UTF-8 TZ=Asia/Shanghai HOME=/moviepilot CONFIG_DIR=/config TERM=xterm \
+    PUID=0 PGID=0 UMASK=000 PYTHON_THREAD_INHERIT_CONTEXT=0 PYTHONDONTWRITEBYTECODE=1 \
+    VENV_PATH=/opt/venv UV_NO_MANAGED_PYTHON=1
+ENV PATH="${VENV_PATH}/bin:/usr/lib/postgresql/18/bin:${PATH}"
+COPY --from=prepare_postgres /tools/ /
+RUN apk add --no-cache nginx gettext-envsubst shadow su-exec tini bash curl jemalloc libpq lz4-libs zstd-libs libstdc++ ca-certificates tzdata openssl \
+    && ln -s /sbin/su-exec /usr/bin/gosu \
+    && python -m pip install --no-cache-dir --no-compile --disable-pip-version-check supervisor==4.3.0 \
+    && ln -s /usr/local/bin/supervisord /usr/bin/supervisord \
+    && ln -s /usr/local/bin/supervisorctl /usr/bin/supervisorctl \
+    && supervisord --version && supervisorctl --help >/dev/null \
+    && for tool in /usr/lib/postgresql/*/bin/pg_*; do "$tool" --version || exit 1; done \
+    && mkdir -p "$HOME" /var/lib/nginx /var/log/nginx \
+    && groupadd -r moviepilot -g 918 \
+    && useradd -r moviepilot -g moviepilot -d "$HOME" -s /bin/bash -u 918
 
-RUN mkdir -p /opt/python \
-    && python3 -m venv --without-pip ${VENV_PATH} \
-    && UV_PROJECT_ENVIRONMENT=${VENV_PATH} uv sync \
-        --locked \
-        --no-default-groups \
-        --group runtime-standard \
-        --no-install-project
-
-
-# 自由线程版 Python 的原生依赖需要 Rust 和 C 构建工具链。
-FROM prepare_venv_common AS prepare_venv_free-threaded
-
-ARG MOVIEPILOT_PYTHON_VERSION
-
-ENV CARGO_HOME="/usr/local/cargo" \
-    RUSTUP_HOME="/usr/local/rustup" \
-    UV_PYTHON_INSTALL_DIR="/opt/python"
-
-ENV PATH="${CARGO_HOME}/bin:${VENV_PATH}/bin:${PATH}"
-
-COPY --from=rust_toolchain /usr/local/cargo /usr/local/cargo
-COPY --from=rust_toolchain /usr/local/rustup /usr/local/rustup
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends libpq-dev \
-    && rm -rf /var/lib/apt/lists/* \
-    && uv python install --no-bin "${MOVIEPILOT_PYTHON_VERSION}t" \
-    && python_bin="$(uv python find --managed-python "${MOVIEPILOT_PYTHON_VERSION}t")" \
-    && "${python_bin}" -m venv --without-pip ${VENV_PATH} \
-    && UV_PROJECT_ENVIRONMENT=${VENV_PATH} uv sync \
-        --locked \
-        --no-default-groups \
-        --group runtime-free-threaded \
-        --no-install-project \
-        --python "${python_bin}"
-
-
-FROM prepare_venv_standard AS verify_venv_standard
-
-COPY app/doctor/dependencies.py /tmp/moviepilot-runtime-dependencies.py
-RUN "${VENV_PATH}/bin/python" /tmp/moviepilot-runtime-dependencies.py --full
-
-
-FROM prepare_venv_free-threaded AS verify_venv_free-threaded
-
-COPY app/doctor/dependencies.py /tmp/moviepilot-runtime-dependencies.py
-RUN "${VENV_PATH}/bin/python" /tmp/moviepilot-runtime-dependencies.py --full
-
-
-ARG MOVIEPILOT_PYTHON_VARIANT
-FROM verify_venv_${MOVIEPILOT_PYTHON_VARIANT} AS prepare_venv
-
-
-
-# 准备后端源码
 FROM base AS prepare_backend
-
 WORKDIR /app
+COPY app/ app/
+COPY database/ database/
+COPY docker/ docker/
+COPY config/category.yaml config/category.yaml
+COPY version.py pyproject.toml uv.lock ./
+RUN chmod -R a+rX /app && chmod go-w /app /app/docker /app/docker/*.sh
 
-COPY . .
-RUN rm -rf /app/frontend-dist
-
-
-# 准备前端制品
-FROM prepare_payload AS prepare_frontend
-
-ARG MOVIEPILOT_FRONTEND_VERSION=""
-ARG MOVIEPILOT_FRONTEND_SHA256=""
-
-COPY version.py /tmp/moviepilot-version.py
-COPY frontend-dist/ /tmp/frontend-dist/
-
+# 发布任务将两个已固定提交的载荷作为独立的 BuildKit 输入。
+FROM base AS prepare_frontend
+ARG MOVIEPILOT_FRONTEND_SHA256
+ARG MOVIEPILOT_FRONTEND_REVISION
+COPY version.py /input/version.py
+COPY --from=lite_frontend /dist-lite.zip /input/dist-lite.zip
+WORKDIR /input
 RUN set -eu; \
-    mkdir -p /public; \
-    if find /tmp/frontend-dist -mindepth 1 -type f ! -name '.gitkeep' -print -quit | grep -q .; then \
-        rm -f /tmp/frontend-dist/.gitkeep; \
-        cp -a /tmp/frontend-dist/. /public/; \
-    else \
-        frontend_version="${MOVIEPILOT_FRONTEND_VERSION:-$(sed -n "s/^FRONTEND_VERSION[[:space:]]*=[[:space:]]*'\([^']*\)'/\1/p" /tmp/moviepilot-version.py)}"; \
-        test -n "${frontend_version}"; \
-        curl -fsSL "https://github.com/jxxghp/MoviePilot-Frontend/releases/download/${frontend_version}/dist.zip" -o /tmp/frontend.zip; \
-        if [ -n "${MOVIEPILOT_FRONTEND_SHA256}" ]; then \
-            printf '%s  %s\n' "${MOVIEPILOT_FRONTEND_SHA256}" /tmp/frontend.zip | sha256sum -c -; \
-        fi; \
-        busybox unzip -q /tmp/frontend.zip -d /tmp/frontend-release; \
-        cp -a /tmp/frontend-release/dist/. /public/; \
-    fi; \
-    test -f /public/index.html
+    echo "${MOVIEPILOT_FRONTEND_SHA256}  dist-lite.zip" | sha256sum -c -; \
+    python -m zipfile -e dist-lite.zip .; \
+    test -s dist/index.html; \
+    test "$(cat dist/edition.txt)" = lite; \
+    test "$(cat dist/revision.txt)" = "${MOVIEPILOT_FRONTEND_REVISION}"; \
+    test "$(cat dist/version.txt)" = "$(python -c 'import version; print(version.FRONTEND_VERSION)')"; \
+    mv dist /public; chmod -R a+rX /public
 
-
-# 准备镜像内置插件
-FROM prepare_payload AS prepare_plugins
-
-ARG MOVIEPILOT_PLUGINS_REF="main"
-
+FROM base AS prepare_resources
+COPY --from=lite_resources /resources.v3/user.sites.v3.bin /resources/user.sites.v3.bin
+COPY --from=lite_resources /resources.v3/sites.cpython-314-*-linux-musl.so /input/
 RUN set -eu; \
-    test -n "${MOVIEPILOT_PLUGINS_REF}"; \
-    curl -fsSL "https://github.com/jxxghp/MoviePilot-Plugins/archive/${MOVIEPILOT_PLUGINS_REF}.zip" -o /tmp/plugins.zip; \
-    busybox unzip -q /tmp/plugins.zip -d /tmp/plugins-src; \
-    plugin_root="$(find /tmp/plugins-src -mindepth 1 -maxdepth 1 -type d -print -quit)"; \
-    test -n "${plugin_root}"; \
-    mkdir -p /plugins; \
-    cp -a "${plugin_root}/plugins.v3/." /plugins/
+    sites="sites$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')"; \
+    test -s /resources/user.sites.v3.bin; test -s "/input/$sites"; \
+    cp "/input/$sites" /resources/; chmod 644 /resources/*
 
-
-# 准备站点资源
-FROM prepare_payload AS prepare_resources
-
-ARG TARGETARCH
-ARG MOVIEPILOT_RESOURCES_REF="main"
-ARG MOVIEPILOT_PYTHON_VARIANT="standard"
-
-RUN set -eu; \
-    test -n "${MOVIEPILOT_RESOURCES_REF}"; \
-    case "${MOVIEPILOT_PYTHON_VARIANT}" in \
-        standard) python_ver="$(python3 -c 'import sys; print(f"cpython-{sys.version_info.major}{sys.version_info.minor}")')" ;; \
-        free-threaded) python_ver="cpython-314t" ;; \
-        *) printf 'Unsupported Python variant: %s\n' "${MOVIEPILOT_PYTHON_VARIANT}" >&2; exit 1 ;; \
-    esac; \
-    target_arch="${TARGETARCH:-$(uname -m)}"; \
-    case "${target_arch}" in \
-        arm64|aarch64) suffix="aarch64-linux-gnu" ;; \
-        amd64|x86_64) suffix="x86_64-linux-gnu" ;; \
-        *) printf 'Unsupported architecture: %s\n' "${target_arch}" >&2; exit 1 ;; \
-    esac; \
-    mkdir -p /resources; \
-    curl -fsSL "https://raw.githubusercontent.com/jxxghp/MoviePilot-Resources/${MOVIEPILOT_RESOURCES_REF}/resources.v3/user.sites.v3.bin" -o /resources/user.sites.v3.bin; \
-    curl -fsSL "https://raw.githubusercontent.com/jxxghp/MoviePilot-Resources/${MOVIEPILOT_RESOURCES_REF}/resources.v3/sites.${python_ver}-${suffix}.so" -o "/resources/sites.${python_ver}-${suffix}.so"
-
-
+FROM base AS prepare_payload
+RUN apk add --no-cache bash
 # 准备容器控制面
 FROM prepare_payload AS prepare_control
 
@@ -246,7 +90,7 @@ RUN mkdir -p \
     /bundle/rootfs/usr/local/bin \
     /bundle/rootfs/usr/local/lib/moviepilot/control \
     && find . -maxdepth 1 -type f -name '*.sh' ! -name 'launcher.sh' \
-    -exec cp -f -t /bundle/rootfs/usr/local/lib/moviepilot/control {} + \
+    -exec cp -f {} /bundle/rootfs/usr/local/lib/moviepilot/control/ \; \
     && cp -f launcher.sh /bundle/rootfs/entrypoint.sh \
     && cp -f nginx.common.conf /bundle/rootfs/etc/nginx/common.conf \
     && cp -f nginx.template.conf /bundle/rootfs/etc/nginx/nginx.template.conf \
@@ -255,60 +99,28 @@ RUN mkdir -p \
     && printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' 'cd /app' 'exec "${VENV_PATH:-/opt/venv}/bin/python3" -m app.cli "$@"' > /bundle/rootfs/usr/local/bin/moviepilot \
     && bash -n /bundle/rootfs/entrypoint.sh \
     && for control_script in /bundle/rootfs/usr/local/lib/moviepilot/control/*.sh; do bash -n "${control_script}" || exit 1; done \
+    && chmod 644 /bundle/rootfs/etc/nginx/*.conf /bundle/rootfs/etc/supervisor/*.conf \
     && chmod 755 /bundle/rootfs/entrypoint.sh /bundle/rootfs/usr/local/bin/moviepilot \
     && chmod 500 /bundle/rootfs/usr/local/lib/moviepilot/control/*.sh
 
-# final 阶段安装运行时依赖并配置最终镜像
 FROM prepare_package AS final
-
-# jemalloc 默认按 CPU 数×4 建 arena，空闲 arena 的脏页会长期计入 RSS。脏页按 5 秒衰减归还
-# （muzzy 直接归还，避免 MADV_FREE 页继续计入 RSS）；arena 限制为 8 个，带 GIL 的 Python 大块分配竞争很小。
-# 用户可在 compose 中覆盖 MALLOC_CONF。
-ENV LD_PRELOAD="/usr/local/lib/libjemalloc.so" \
+ENV LD_PRELOAD="/usr/lib/libjemalloc.so.2" \
     MALLOC_CONF="narenas:8,dirty_decay_ms:5000,muzzy_decay_ms:0" \
     MOVIEPILOT_DOCKER_SUPERVISOR="true"
-
-
-# Python 运行环境
-COPY --from=prepare_venv --chmod=777 ${VENV_PATH} ${VENV_PATH}
-COPY --from=prepare_venv /opt/python /opt/python
+COPY --from=prepare_venv ${VENV_PATH} ${VENV_PATH}
 COPY --from=uv /uv /usr/local/bin/uv
-
-# 准备容器控制面和运行目录
 COPY --link --from=prepare_control /bundle/rootfs/ /
 
-RUN mkdir -p ${HOME} \
-    && groupadd -r moviepilot -g 918 \
-    && useradd -r moviepilot -g moviepilot -d ${HOME} -s /bin/bash -u 918 \
-    && site_packages="$(${VENV_PATH}/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" \
-    && echo "/app/" > "${site_packages}/app.pth" \
-    && echo 'fs.inotify.max_user_watches=5242880' >> /etc/sysctl.conf \
-    && echo 'fs.inotify.max_user_instances=5242880' >> /etc/sysctl.conf \
-    && echo "zh_CN.UTF-8 UTF-8" >> /etc/locale.gen \
-    && locale-gen zh_CN.UTF-8
-
-# 系统安全更新层：放在所有大层之后、--link 载荷层之前，刷新时只重建这一小层。
-# CI 传入 "<ISO 年-周>-<系统基线>" 作为刷新键，每周最多重建一次；docker/system-baseline
-# 变化时 COPY 内容变化，同样立即重建。未传键的本地构建按普通缓存规则复用。
-# 基线文件写入镜像，供应用内更新判断当前镜像是否满足目标版本的 MIN_SYSTEM_BASELINE。
+# 系统包只在构建阶段刷新。保留更新基线，让旧容器拒绝不兼容的应用更新。
 ARG MOVIEPILOT_SYSTEM_REFRESH_ID=""
 COPY docker/system-baseline /etc/moviepilot/system-baseline
 RUN set -eu; \
-    printf 'System refresh key: %s, baseline: %s\n' \
-        "${MOVIEPILOT_SYSTEM_REFRESH_ID:-unset}" "$(cat /etc/moviepilot/system-baseline)"; \
-    apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends \
-        -o Dpkg::Options::=--force-confdef \
-        -o Dpkg::Options::=--force-confold \
-        upgrade; \
-    apt-get clean; \
-    rm -rf /var/lib/apt/lists/* /var/tmp/*
+    echo "System refresh: ${MOVIEPILOT_SYSTEM_REFRESH_ID:-unset}"; \
+    apk --no-cache upgrade; \
+    uv --version
 
-# 载荷按独立更新频率写入镜像，后端源码保持在最后一层。
 WORKDIR /app
-
 COPY --link --from=prepare_frontend /public /public
-COPY --link --from=prepare_plugins /plugins /app/app/plugins
 COPY --link --from=prepare_resources /resources /app/app/application/site
 COPY --link --from=prepare_backend /app /app
 
@@ -316,4 +128,4 @@ EXPOSE 3000
 VOLUME [ "${CONFIG_DIR}" ]
 # 让 curl 在 Docker 超时前自行退出，使用 exec 避免强制终止 shell 后留下子进程。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD exec /usr/bin/curl -fsS --connect-timeout 2 --max-time 3 "http://127.0.0.1:${PORT:-3001}/health/ready" >/dev/null
-ENTRYPOINT [ "/usr/bin/tini", "-g", "--", "/entrypoint.sh" ]
+ENTRYPOINT [ "/sbin/tini", "-g", "--", "/entrypoint.sh" ]

@@ -45,6 +45,16 @@ def test_changelog_preserves_subjects_and_distinct_commits() -> None:
     assert "详细正文" not in body
 
 
+def test_lite_compares_only_earlier_lite_releases(monkeypatch) -> None:
+    """
+    同仓库的完整版标签和测试标签不能参与 Lite 变更对比。
+    """
+    tags = "v3.3.8\nlite-v3.3.7\nlite-v3.3.8-beta\nlite-v3.3.9\n"
+    monkeypatch.setattr(release_notes, "command", lambda *_: tags)
+    assert release_notes.previous_tag("lite-v3.3.9") == "lite-v3.3.7"
+    assert release_notes.previous_tag("lite-v3.3.7") is None
+
+
 def test_previous_tag_excludes_current_future_and_other_major(monkeypatch) -> None:
     """
     同版本重打包仍从上一正式版计算，不受较高版本或预发布标签影响。

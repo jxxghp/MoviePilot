@@ -135,7 +135,9 @@ class ResourceHelper:
         machine = cls._get_machine_tag()
         files = [f"user.sites.{cls._version_flag}.bin"]
         if system == "linux":
-            files.append(f"sites.cpython-{python_ver}-{machine}-linux-gnu.so")
+            # Alpine 与 glibc 的扩展不可互换，以执行安装的解释器 ABI 为准。
+            libc = "musl" if "-linux-musl" in (sysconfig.get_config_var("EXT_SUFFIX") or "") else "gnu"
+            files.append(f"sites.cpython-{python_ver}-{machine}-linux-{libc}.so")
         elif system == "darwin":
             files.append(f"sites.cpython-{python_ver}-darwin.so")
         elif system == "windows":

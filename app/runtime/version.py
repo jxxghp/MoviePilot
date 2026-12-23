@@ -10,7 +10,11 @@ from app.foundation.environment import is_frozen, is_windows
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from version import APP_VERSION as _APP_VERSION
+from version import EDITION as _EDITION
 from version import FRONTEND_VERSION as _FRONTEND_VERSION
+
+
+APP_EDITION = _EDITION
 
 
 def lite_releases(payload: list[Any]) -> list[dict[str, Any]]:

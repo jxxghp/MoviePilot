@@ -70,7 +70,7 @@ from app.runtime.localization import LocaleHelper
 from app.runtime.log import logger
 from app.runtime.progress import AsyncProgressHelper
 from app.runtime.stop import runtime_stop_state
-from app.runtime.version import get_app_version, get_frontend_version
+from app.runtime.version import APP_EDITION, get_app_version, get_frontend_version
 from app.schemas.common import JsonObject as _SchemaJsonObject
 from app.schemas.common import JsonObjectList as _SchemaJsonObjectList
 from app.schemas.common import TimeData as _SchemaTimeData
@@ -527,6 +527,7 @@ def get_global_setting(token: str) -> _SchemaResponse[dict[str, Any]]:
         {
             "FRONTEND_VERSION": get_frontend_version(),
             "BACKEND_VERSION": get_app_version(),
+            "APP_EDITION": APP_EDITION,
         }
     )
     # 仅在后端开发模式下返回该标记，避免生产环境暴露无意义运行态信息
@@ -572,6 +573,7 @@ async def get_user_global_setting(
         }
     )
     info.update(await runtime.system.user_global())
+    info["APP_EDITION"] = APP_EDITION
     return _SchemaResponse(success=True, data=info)
 
 
@@ -691,6 +693,7 @@ async def get_env_setting(
     info.update(
         {
             "VERSION": get_app_version(),
+            "APP_EDITION": APP_EDITION,
             "AUTH_VERSION": SitesHelper().auth_version,
             "INDEXER_VERSION": SitesHelper().indexer_version,
             "FRONTEND_VERSION": get_frontend_version(),
@@ -1178,7 +1181,7 @@ def check_system_update(
     runtime: HostRuntime = Depends(get_host_runtime),
 ) -> _SchemaResponse[_SchemaSystemUpdateStatus]:
     """
-    查询最高正式 V3 版本和站点资源，可刷新旧待安装目标（仅管理员）。
+    查询最高正式 Lite 版本和站点资源，可刷新旧待安装目标（仅管理员）。
     """
     return _SchemaResponse(success=True, data=runtime.system.check_update())
 

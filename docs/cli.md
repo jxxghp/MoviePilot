@@ -5,13 +5,13 @@
 ## 一键安装
 
 ```shell
-curl -fsSL https://raw.githubusercontent.com/jxxghp/MoviePilot/v3/scripts/bootstrap-local.sh | bash
+curl -fsSL https://raw.githubusercontent.com/jxxghp/MoviePilot/lite/scripts/bootstrap-local.sh | bash
 ```
 
 脚本会自动：
 
 - 检测操作系统
-- 自动检查并尽量安装 `git`、`curl`、`uv 0.12.5+` 和 `Python 3.14+`
+- 请先手动安装 `git`、`curl`。脚本按需安装 `uv 0.12.5+` 和 `Python 3.14+`
 - 克隆 `MoviePilot`
 - 安装后端依赖
 - 按当前仓库 `version.py` 中的 `FRONTEND_VERSION` 下载对应 Lite 前端 Release 的 `dist-lite.zip`
@@ -163,7 +163,7 @@ moviepilot install deps --config-dir /path/to/moviepilot-config
 ```shell
 moviepilot install frontend
 moviepilot install frontend --version latest
-moviepilot install frontend --version v3.0.0
+moviepilot install frontend --version v3.3.9
 moviepilot install frontend --node-version 20.12.1
 moviepilot install frontend --config-dir /path/to/moviepilot-config
 ```
@@ -251,7 +251,7 @@ moviepilot setup --config-dir /path/to/moviepilot-config
 如果希望在自动化安装时直接预设超级管理员，也可以在一键安装脚本中透传：
 
 ```shell
-curl -fsSL https://raw.githubusercontent.com/jxxghp/MoviePilot/v3/scripts/bootstrap-local.sh | \
+curl -fsSL https://raw.githubusercontent.com/jxxghp/MoviePilot/lite/scripts/bootstrap-local.sh | \
   bash -s -- --superuser admin --superuser-password 'ChangeMe123!'
 ```
 
@@ -278,7 +278,6 @@ moviepilot startup enable --config-dir /path/to/moviepilot-config
 
 - macOS 使用 `LaunchAgent`
 - Linux 优先使用 `systemd --user`，当前环境不可用时自动回退到 `XDG autostart`
-- Windows 使用当前用户的 Startup 启动目录
 - 注册的启动项会调用本地 CLI 的统一启动入口，因此会同时拉起后端与前端
 
 ## 卸载命令
@@ -317,7 +316,7 @@ moviepilot update backend --ref lite-v3.3.8
 ```shell
 moviepilot update frontend
 moviepilot update frontend --frontend-version latest
-moviepilot update frontend --frontend-version v3.0.0
+moviepilot update frontend --frontend-version v3.3.9
 ```
 
 整体更新：
@@ -367,7 +366,7 @@ moviepilot version
 - `start --safe` 会以安全模式启动后端，本次启动跳过插件、调度器、监控、命令和工作流等后台扩展能力，不修改用户配置
 - `MOVIEPILOT_AUTO_UPDATE` 为布尔开关，默认 `false`；只有 `true` 启用后台 Release 检查和版本提醒，保存后定时服务热更新。`AUTO_UPDATE_RESOURCE` 独立控制站点资源检查和提醒；任一开关开启即启用检测服务，且只检查对应目标，两者均关闭才移除服务。`MOVIEPILOT_UPDATE_DEV` 为独立布尔开关，默认 `false`；设为 `true` 时手动 `moviepilot update` 默认使用 DEV 更新模式。旧 `dev/release` 值统一转换为 `MOVIEPILOT_AUTO_UPDATE=true`；旧 `dev` 在未显式配置新开关时迁移为 `MOVIEPILOT_UPDATE_DEV=true`
 - Release 更新由后台每 6 小时检查 GitHub Release；管理员确认后先静默下载安装包并显示进度，下载完成后再次确认重启，通过专门的内部更新入口安装已下载且通过 SHA-256 校验的包后再启动服务
-- Web 更新提示沿用“升级 / 立即重启”入口：同时发现主程序和站点资源更新时，依次准备主程序、后端声明的配套前端和最新站点资源，全部就绪后只重启一次；只有一类更新时保持对应卡片，底部只显示一个升级或重启按钮。重启前主动检查最新版本，可将旧待安装目标替换为更高版本并继续下载；API 仍支持指定单类更新。定时检查、检查失败及无更高版本时仍保留已下载包，下载和安装中不会更换目标。正式 V3 更新按版本号选择最高版本，支持跨多个 V3 小版本直接安装完整包；V2 到 V3 不属于此流程。站点原生扩展随重启加载，普通启动/重启不会检查或下载更新。
+- Web 更新提示沿用“升级 / 立即重启”入口：同时发现主程序和站点资源更新时，依次准备主程序、后端声明的配套前端和最新站点资源，全部就绪后只重启一次；只有一类更新时保持对应卡片，底部只显示一个升级或重启按钮。重启前主动检查最新版本，可将旧待安装目标替换为更高版本并继续下载；API 仍支持指定单类更新。定时检查、检查失败及无更高版本时仍保留已下载包，下载和安装中不会更换目标。正式 Lite 更新仅从 lite-v3.* 标签中按版本号选择最高版本，支持跨多个 V3 小版本直接安装完整包；V2 到 V3 不属于此流程。站点原生扩展随重启加载，普通启动/重启不会检查或下载更新。
 - `GITHUB_PROXY` 镜像前缀可省略尾斜杠，允许带路径；修改配置仍遵循设置项的重启提示。站点资源清单、目录和文件遇到连接失败、超时或暂时性 HTTP 错误时最多尝试三次，间隔一秒、两秒；文件重试从头下载，失败内容不会进入安装清单。下载动作刷新一次清单并在后台复用，避免重复请求或沿用旧检查结果。错误摘要包含检查或下载阶段及具体网络原因；`state=failed` 表示操作失败，`can_update=true` 表示允许重试，只有 `can_install=true` 才能安装。
 - 页面中的“稍后”会在当前浏览器暂停提醒 24 小时，“忽略此版本”只屏蔽当前版本；出现更高版本时会重新提示
 - 通过系统内置的重启入口触发重启时，本地 CLI 安装模式也会复用同一套前后端进程管理完成重启
@@ -389,7 +388,7 @@ moviepilot doctor --deep
 说明：
 
 - `doctor` 不依赖后端服务已经启动，会直接读取配置目录、运行时文件、日志、进程、端口、依赖、数据库和前端资源
-- `--json` 输出稳定 JSON，可供 Agent、脚本或 Issue 流程收集
+- `--json` 输出稳定 JSON，可供脚本或 Issue 流程收集
 - `--fix` 只执行白名单安全修复，例如清理过期 runtime 文件或补齐不合法的 `API_TOKEN`
 - `--deep` 执行可能较慢的深度探测，例如 PostgreSQL TCP 连通性检查
 - Doctor 只分析最近 24 小时日志，并跨主日志、控制台镜像和插件独立日志聚合相同错误

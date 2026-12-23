@@ -10,7 +10,6 @@ ROOT = Path(__file__).resolve().parents[3]
 DOCKERFILE = ROOT / "docker" / "Dockerfile"
 UPDATER = ROOT / "docker" / "update.sh"
 RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "build-v3.yml"
-BETA_WORKFLOW = ROOT / ".github" / "workflows" / "beta.yml"
 
 
 def _read(path: Path) -> str:
@@ -66,7 +65,6 @@ def test_dockerfile_assigns_each_payload_to_an_independent_stage() -> None:
     for stage in (
         "prepare_backend",
         "prepare_frontend",
-        "prepare_plugins",
         "prepare_resources",
         "prepare_control",
     ):
@@ -76,7 +74,6 @@ def test_dockerfile_assigns_each_payload_to_an_independent_stage() -> None:
     final = dockerfile[final_start:]
     copies = (
         "COPY --link --from=prepare_frontend /public /public",
-        "COPY --link --from=prepare_plugins /plugins /app/app/plugins",
         "COPY --link --from=prepare_resources /resources /app/app/application/site",
         "COPY --link --from=prepare_backend /app /app",
     )
@@ -88,14 +85,11 @@ def test_dockerfile_assigns_each_payload_to_an_independent_stage() -> None:
     assert "COPY --link --from=prepare_control /bundle/rootfs/ /" in final
     assert final.count("--from=prepare_control ") == 1
     assert not any(name in dockerfile.lower() for name in ("ffmpeg", "ffprobe", "chromaprint", "fpcalc"))
-    assert "RUN rm -rf /app/frontend-dist" in dockerfile
-
-    plugin_stage_start = dockerfile.index("FROM prepare_payload AS prepare_plugins")
-    plugin_stage_end = dockerfile.index("# 准备站点资源", plugin_stage_start)
-    plugin_stage = dockerfile[plugin_stage_start:plugin_stage_end]
-    assert 'cp -a "${plugin_root}/plugins.v3/." /plugins/' in plugin_stage
-    assert "plugins.v2" not in plugin_stage
-    assert '"${plugin_root}/package.json"' not in plugin_stage
+    assert "prepare_plugins" not in dockerfile and "MoviePilot-Plugins" not in dockerfile
+    assert "COPY . ." not in dockerfile
+    assert "COPY app/ app/" in dockerfile
+    assert "COPY --from=lite_resources /resources.v3/sites.cpython-314-*-linux-musl.so" in dockerfile
+    assert 'sysconfig.get_config_var("EXT_SUFFIX")' in dockerfile
 
 
 def test_plugin_runtime_updates_preserve_host_entrypoint() -> None:
@@ -159,7 +153,7 @@ def test_update_script_keeps_new_host_entrypoint_during_runtime_migration(
     (temp_dir / "dist" / "index.html").write_text("ok\n", encoding="utf-8")
     python_bin = venv_dir / "bin" / "python3"
     python_bin.parent.mkdir(parents=True)
-    python_bin.write_text("#!/bin/sh\nprintf '%s\\n' cpython-314\n", encoding="utf-8")
+    python_bin.write_text("#!/bin/sh\nprintf '%s\\n' sites.cpython-314-aarch64-linux-musl.so\n", encoding="utf-8")
     python_bin.chmod(0o755)
 
     script = f"""
@@ -170,8 +164,9 @@ GITHUB_PROXY=""
 source {shlex.quote(str(UPDATER))}
 APP_DIR={shlex.quote(str(app_dir))}
 TMP_PATH={shlex.quote(str(temp_dir))}
-download_staged_resource() {{ return 0; }}
+download_staged_resource() {{ echo "$1" >> "$TMP_PATH/requests"; }}
 stage_runtime_payload
+grep -q '/sites.cpython-314-aarch64-linux-musl.so$' "$TMP_PATH/requests"
 test "$(cat {shlex.quote(str(stage_plugins / '__init__.py'))})" = "new host"
 test -f {shlex.quote(str(stage_plugins / 'demoplugin' / '__init__.py'))}
 test ! -e {shlex.quote(str(stage_plugins / 'stale'))}
@@ -180,67 +175,34 @@ test ! -e {shlex.quote(str(stage_plugins / 'stale'))}
     subprocess.run(["bash", "-c", script], check=True)
 
 
-def test_release_workflows_pin_and_record_external_payload_identities() -> None:
+def test_release_pins_and_records_external_payload_identities() -> None:
     """
-    正式与 Beta 构建都必须以真实制品身份驱动缓存并写入镜像标签。
+    资源固定提交，前端同时检查标签、摘要和提交；用户插件不进入镜像。
     """
-    for workflow_path in (RELEASE_WORKFLOW, BETA_WORKFLOW):
-        workflow = _read(workflow_path)
-
-        for build_arg in (
-            "MOVIEPILOT_FRONTEND_VERSION=",
-            "MOVIEPILOT_FRONTEND_SHA256=",
-            "MOVIEPILOT_PLUGINS_REF=",
-            "MOVIEPILOT_RESOURCES_REF=",
-        ):
-            assert build_arg in workflow
-
-        for label in (
-            "org.moviepilot.source-revision=",
-            "org.moviepilot.frontend-version=",
-            "org.moviepilot.frontend-digest=",
-            "org.moviepilot.plugins-revision=",
-            "org.moviepilot.resources-revision=",
-            "org.moviepilot.plugin-market-wiki-revision=",
-        ):
-            assert label in workflow
-        assert "models.dev" not in workflow
-        assert "models-catalog-digest" not in workflow
-
-        assert "git ls-remote https://github.com/jxxghp/MoviePilot-Plugins.git" in workflow
-        assert "git ls-remote https://github.com/jxxghp/MoviePilot-Resources.git" in workflow
-        assert "sha256:*) frontend_sha256=" in workflow
-        assert "^[0-9a-f]{40}$" in workflow
-        assert "^[0-9a-f]{64}$" in workflow
+    workflow = _read(RELEASE_WORKFLOW)
+    for marker in ("source-revision", "frontend-version", "frontend-digest", "frontend-revision",
+                   "resources-revision", "plugin-market-wiki-revision", "lock-digest", "edition"):
+        assert f"org.moviepilot.{marker}=" in workflow
+    assert "MOVIEPILOT_FRONTEND_SHA256=${{ steps.payloads.outputs.frontend_sha256 }}" in workflow
+    assert "MOVIEPILOT_FRONTEND_REVISION=${{ steps.payloads.outputs.frontend_revision }}" in workflow
+    assert "ref: ${{ steps.payloads.outputs.resources_revision }}" in workflow
+    assert "MoviePilot-Plugins" not in workflow and "models.dev" not in workflow
+    assert "git ls-remote https://github.com/jxxghp/MoviePilot-Resources.git" in workflow
+    assert 'frontend_tag="lite-${FRONTEND_VERSION}"' in workflow
+    assert "^sha256:[0-9a-f]{64}$" in workflow
+    assert "^[0-9a-f]{40}$" in workflow
+    assert "SOURCE_COMMIT=$(git rev-parse HEAD)" in workflow
+    assert "org.moviepilot.source-revision=${{ env.SOURCE_COMMIT }}" in workflow
+    assert "org.moviepilot.release-snapshot-revision=${{ steps.release_snapshot.outputs.release_commit }}" in workflow
 
 
-def test_same_version_rebuild_identity_is_not_derived_from_image_tag() -> None:
+def test_frontend_input_is_independent_of_local_untracked_files() -> None:
     """
-    重复发布同一版本时，缓存身份必须来自源码和制品而不是镜像 Tag。
+    只接受独立构建上下文的 Lite 包，源码目录的旧 dist 不能覆盖已校验的发布包。
     """
-    release_workflow = _read(RELEASE_WORKFLOW)
-
-    assert "SOURCE_COMMIT=$(git rev-parse HEAD)" in release_workflow
-    assert "org.moviepilot.source-revision=${{ env.SOURCE_COMMIT }}" in release_workflow
-    assert (
-        "org.moviepilot.release-snapshot-revision="
-        "${{ steps.release_snapshot.outputs.release_commit }}" in release_workflow
-    )
-    assert "type=raw,value=${{ env.app_version }}" in release_workflow
-    assert "MOVIEPILOT_PLUGINS_REF=${{ steps.payloads.outputs.plugins_revision }}" in release_workflow
-    assert "MOVIEPILOT_RESOURCES_REF=${{ steps.payloads.outputs.resources_revision }}" in release_workflow
-
-
-def test_custom_frontend_directory_is_stable_but_artifacts_remain_untracked() -> None:
-    """
-    干净 checkout 可直接构建，自定义前端产物仍保持本地状态。
-    """
-    gitignore = _read(ROOT / ".gitignore")
     dockerfile = _read(DOCKERFILE)
-
-    assert (ROOT / "frontend-dist" / ".gitkeep").is_file()
-    assert "frontend-dist/*" in gitignore
-    assert "!frontend-dist/.gitkeep" in gitignore
-    assert ".artifacts/" in gitignore
-    assert "COPY frontend-dist/ /tmp/frontend-dist/" in dockerfile
-    assert "! -name '.gitkeep'" in dockerfile
+    assert "COPY --from=lite_frontend /dist-lite.zip" in dockerfile
+    assert "COPY frontend-dist/" not in dockerfile
+    assert dockerfile.index("sha256sum -c -") < dockerfile.index("python -m zipfile -e")
+    for marker in ("edition.txt", "version.txt", "revision.txt"):
+        assert f"dist/{marker}" in dockerfile

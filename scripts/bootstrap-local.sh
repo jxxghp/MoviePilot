@@ -17,9 +17,6 @@ SUPERUSER_PASSWORD=""
 OS_NAME="Unknown"
 PYTHON_BIN=""
 MIN_UV_VERSION="0.12.5"
-BREW_BIN=""
-PACKAGE_MANAGER=""
-PACKAGE_INDEX_UPDATED="false"
 PROMPT_INPUT="/dev/stdin"
 PROMPT_OUTPUT="/dev/stdout"
 HAS_TTY="false"
@@ -158,34 +155,6 @@ detect_os() {
   fi
 }
 
-detect_package_manager() {
-  case "$OS_NAME" in
-    macOS)
-      PACKAGE_MANAGER="brew"
-      ;;
-    Linux*)
-      if command -v apt-get >/dev/null 2>&1; then
-        PACKAGE_MANAGER="apt-get"
-      elif command -v dnf >/dev/null 2>&1; then
-        PACKAGE_MANAGER="dnf"
-      elif command -v yum >/dev/null 2>&1; then
-        PACKAGE_MANAGER="yum"
-      elif command -v zypper >/dev/null 2>&1; then
-        PACKAGE_MANAGER="zypper"
-      elif command -v pacman >/dev/null 2>&1; then
-        PACKAGE_MANAGER="pacman"
-      elif command -v apk >/dev/null 2>&1; then
-        PACKAGE_MANAGER="apk"
-      else
-        PACKAGE_MANAGER=""
-      fi
-      ;;
-    *)
-      PACKAGE_MANAGER=""
-      ;;
-  esac
-}
-
 python_version_ok() {
   local python_bin="$1"
   "$python_bin" - <<'PY' >/dev/null 2>&1
@@ -237,161 +206,13 @@ find_uv_python() {
   return 1
 }
 
-python_install_hint() {
-  case "$OS_NAME" in
-    macOS)
-      echo "脚本已尝试自动安装 Git、curl 和 Python 3.14+。" >&2
-      echo "如果自动安装失败，请先安装 Homebrew，或手动执行：brew install git curl python@3.14" >&2
-      ;;
-    Linux*)
-      echo "脚本已尝试自动安装 Git、curl 和 Python 3.14+。" >&2
-      echo "如果自动安装失败，请先安装 Git、curl、Python 3.14+。" >&2
-      echo "例如 Debian/Ubuntu: sudo apt install git curl python3.14" >&2
-      echo "例如 Fedora/RHEL:  sudo dnf install git curl python3.14" >&2
-      ;;
-    Windows)
-      echo "推荐在 WSL、Linux 或 macOS 终端中运行此脚本。" >&2
-      ;;
-    *)
-      echo "请先安装 Git、curl、Python 3.14+。" >&2
-      ;;
-  esac
-}
-
-setup_brew_env() {
-  local candidate=""
-  for candidate in "$BREW_BIN" "$(command -v brew 2>/dev/null || true)" /opt/homebrew/bin/brew /usr/local/bin/brew /home/linuxbrew/.linuxbrew/bin/brew "$HOME/.linuxbrew/bin/brew"; do
-    if [[ -n "$candidate" && -x "$candidate" ]]; then
-      BREW_BIN="$candidate"
-      eval "$("$BREW_BIN" shellenv)"
-      return 0
-    fi
-  done
-  return 1
-}
-
-ensure_brew() {
-  if setup_brew_env; then
-    return 0
-  fi
-
-  echo "==> 未找到 Homebrew，开始自动安装"
-  NONINTERACTIVE=1 CI=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-  if ! setup_brew_env; then
-    echo "自动安装 Homebrew 失败。" >&2
-    return 1
-  fi
-}
-
-run_privileged() {
-  if [[ "$(id -u)" -eq 0 ]]; then
-    "$@"
-    return
-  fi
-
-  if ! command -v sudo >/dev/null 2>&1; then
-    echo "当前步骤需要 sudo 权限，但系统中未找到 sudo。" >&2
-    return 1
-  fi
-
-  if [[ "$HAS_TTY" == "true" ]]; then
-    sudo "$@"
-    return
-  fi
-
-  if sudo -n true >/dev/null 2>&1; then
-    sudo -n "$@"
-    return
-  fi
-
-  echo "当前步骤需要 sudo 权限，请在可交互终端中重新运行脚本。" >&2
-  return 1
-}
-
-refresh_package_index() {
-  if [[ "$PACKAGE_INDEX_UPDATED" == "true" ]]; then
-    return
-  fi
-
-  case "$PACKAGE_MANAGER" in
-    apt-get)
-      run_privileged apt-get update
-      ;;
-    pacman)
-      run_privileged pacman -Sy --noconfirm
-      ;;
-    zypper)
-      run_privileged zypper --gpg-auto-import-keys refresh
-      ;;
-    apk)
-      run_privileged apk update
-      ;;
-  esac
-
-  PACKAGE_INDEX_UPDATED="true"
-}
-
-install_system_packages() {
-  local packages=("$@")
-  if [[ "${#packages[@]}" -eq 0 ]]; then
-    return 0
-  fi
-
-  case "$PACKAGE_MANAGER" in
-    brew)
-      ensure_brew
-      "$BREW_BIN" install "${packages[@]}"
-      ;;
-    apt-get)
-      refresh_package_index
-      run_privileged apt-get install -y "${packages[@]}"
-      ;;
-    dnf)
-      run_privileged dnf install -y "${packages[@]}"
-      ;;
-    yum)
-      run_privileged yum install -y "${packages[@]}"
-      ;;
-    zypper)
-      refresh_package_index
-      run_privileged zypper install -y "${packages[@]}"
-      ;;
-    pacman)
-      refresh_package_index
-      run_privileged pacman -S --noconfirm --needed "${packages[@]}"
-      ;;
-    apk)
-      refresh_package_index
-      run_privileged apk add --no-cache "${packages[@]}"
-      ;;
-    *)
-      echo "当前系统暂不支持自动安装依赖，请手动安装：${packages[*]}" >&2
-      return 1
-      ;;
-  esac
-}
-
+# Lite 不接管系统包管理器，缺少源码安装所需工具时给出可操作的提示。
 ensure_base_tools() {
   local missing=()
-
-  if ! command -v git >/dev/null 2>&1; then
-    missing+=("git")
-  fi
-
-  if ! command -v curl >/dev/null 2>&1; then
-    missing+=("curl")
-  fi
-
-  if [[ "${#missing[@]}" -eq 0 ]]; then
-    return 0
-  fi
-
-  echo "==> 自动安装基础依赖: ${missing[*]}"
-  install_system_packages "${missing[@]}"
-  hash -r
-
-  if ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
-    echo "基础依赖安装失败，请确认 git 和 curl 可用后重试。" >&2
+  command -v git >/dev/null 2>&1 || missing+=("git")
+  command -v curl >/dev/null 2>&1 || missing+=("curl")
+  if [[ "${#missing[@]}" -gt 0 ]]; then
+    echo "请先手动安装 ${missing[*]}，再运行 Lite 安装脚本。" >&2
     return 1
   fi
 }
@@ -466,7 +287,6 @@ ensure_prereqs() {
   fi
 
   if ! ensure_base_tools || ! ensure_python || ! ensure_uv; then
-    python_install_hint
     exit 1
   fi
 
@@ -657,7 +477,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 detect_os
-detect_package_manager
 setup_prompt_io
 ensure_prereqs
 ensure_link_path

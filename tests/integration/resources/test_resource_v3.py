@@ -58,6 +58,21 @@ def test_resource_helper_selects_runtime_abi(
     assert ResourceHelper._get_needed_files()[-1] == expected
 
 
+@pytest.mark.parametrize("machine", ["aarch64", "x86_64"])
+def test_resource_helper_selects_alpine_extension(monkeypatch, machine):
+    """
+    Alpine 在线更新必须匹配实际 CPython 扩展后缀，不能回退到同架构的 GNU 文件。
+    """
+    suffix = f".cpython-314-{machine}-linux-musl.so"
+    monkeypatch.setattr("app.adapters.system.resource.platform.system", lambda: "Linux")
+    monkeypatch.setattr("app.adapters.system.resource.platform.machine", lambda: machine)
+    monkeypatch.setattr(
+        "app.adapters.system.resource.sysconfig.get_config_var",
+        lambda name: suffix if name == "EXT_SUFFIX" else None,
+    )
+    assert ResourceHelper._get_needed_files() == ["user.sites.v3.bin", f"sites{suffix}"]
+
+
 def test_resource_helper_preserves_no_argument_check_contract(monkeypatch):
     """
     旧插件无参数调用 check 时应使用启动层注入版本，不反向导入站点应用。
@@ -135,24 +150,16 @@ def test_docker_entrypoint_does_not_sync_updater_as_a_special_case():
     assert 'source "${MP_CONTROL_DIR:-/usr/local/lib/moviepilot/control}/update.sh"' in content
 
 
-def test_v3_release_workflows_use_main_wiki_and_isolated_images():
+def test_lite_workflow_uses_main_wiki_and_isolated_images():
     """
-    V3 正式版和 Beta 构建应读取主 Wiki 分支并保持镜像仓库隔离。
+    Lite 仅使用独立镜像仓库，插件市场来源仍为主 Wiki。
     """
-    build_workflow = (ROOT_DIR / ".github" / "workflows" / "build-v3.yml").read_text(encoding="utf-8")
-    beta_workflow = (ROOT_DIR / ".github" / "workflows" / "beta.yml").read_text(encoding="utf-8")
-
-    assert "name: MoviePilot Builder v3" in build_workflow
-    assert "      - v3" in build_workflow
-    assert "          repository: jxxghp/MoviePilot-Wiki\n          ref: main" in build_workflow
-    assert "${{ secrets.DOCKER_USERNAME }}/moviepilot\n" in build_workflow
-    assert "${{ secrets.DOCKER_USERNAME }}/moviepilot-v3" in build_workflow
-    assert "ghcr.io/${{ github.repository }}-v3" in build_workflow
-    assert "${{ secrets.DOCKER_USERNAME }}/moviepilot-v2" not in build_workflow
-    assert "python3 scripts/release_notes.py" in build_workflow
-    assert '--source "$SOURCE_COMMIT"' in build_workflow
-
-    assert "          repository: jxxghp/MoviePilot-Wiki\n          ref: main" in beta_workflow
-    assert "${{ secrets.DOCKER_USERNAME }}/moviepilot-v3" in beta_workflow
-    assert "ghcr.io/${{ github.repository }}-v3" in beta_workflow
-    assert "${{ secrets.DOCKER_USERNAME }}/moviepilot-v2" not in beta_workflow
+    root = ROOT_DIR / ".github" / "workflows"
+    workflow = (root / "build-v3.yml").read_text(encoding="utf-8")
+    assert not (root / "beta.yml").exists()
+    assert "name: MoviePilot Builder Lite" in workflow
+    assert "repository: jxxghp/MoviePilot-Wiki\n          ref: main" in workflow
+    assert 'repos=("docker.io/$HUB_USER/moviepilot-lite" ghcr.io/jxxghp/moviepilot-lite)' in workflow
+    assert "moviepilot-v3" not in workflow
+    assert "python3 scripts/release_notes.py" in workflow
+    assert '--source "$SOURCE_COMMIT"' in workflow

@@ -1266,7 +1266,9 @@ def _get_runtime_resource_filenames(
     elif platform_tag == "darwin":
         native_filename = f"sites.cpython-{python_tag}-darwin.so"
     elif platform_tag == "linux":
-        native_filename = f"sites.cpython-{python_tag}-{machine}-linux-gnu.so"
+        # Alpine 与 glibc 的扩展不可互换，以执行安装的解释器 ABI 为准。
+        libc = "musl" if "-linux-musl" in (sysconfig.get_config_var("EXT_SUFFIX") or "") else "gnu"
+        native_filename = f"sites.cpython-{python_tag}-{machine}-linux-{libc}.so"
     else:
         raise RuntimeError(f"不支持的平台标签：{platform_tag}")
     return data_filename, native_filename

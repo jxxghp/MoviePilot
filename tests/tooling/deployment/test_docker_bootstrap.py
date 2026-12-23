@@ -44,7 +44,7 @@ def test_dockerfile_control_bundle_build_checks_fail_closed() -> None:
     """
     dockerfile = (ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
 
-    assert "FROM ghcr.io/astral-sh/uv:latest AS uv" in dockerfile
+    assert "FROM ghcr.io/astral-sh/uv:0.14.0@sha256:" in dockerfile
     assert "COPY --from=uv /uv /usr/local/bin/uv" in dockerfile
     assert "COPY pyproject.toml uv.lock ./" in dockerfile
     assert "python3 -m venv --without-pip ${VENV_PATH}" in dockerfile
@@ -58,14 +58,14 @@ def test_dockerfile_control_bundle_build_checks_fail_closed() -> None:
     assert "${VENV_PATH}/bin/pip" not in dockerfile
     assert "FROM prepare_payload AS prepare_control" in dockerfile
     assert (
-        "-exec cp -f -t /bundle/rootfs/usr/local/lib/moviepilot/control {} +"
+        "-exec cp -f {} /bundle/rootfs/usr/local/lib/moviepilot/control/"
         in dockerfile
     )
     assert "bash -n /bundle/rootfs/entrypoint.sh" in dockerfile
     assert (
         "COPY --link --from=prepare_control /bundle/rootfs/ /" in dockerfile
     )
-    assert 'ENTRYPOINT [ "/usr/bin/tini", "-g", "--", "/entrypoint.sh" ]' in dockerfile
+    assert 'ENTRYPOINT [ "/sbin/tini", "-g", "--", "/entrypoint.sh" ]' in dockerfile
     assert (
         "for control_script in "
         '/bundle/rootfs/usr/local/lib/moviepilot/control/*.sh; do '
@@ -588,13 +588,13 @@ def test_update_worker_preserves_trusted_payload_permissions(
 
 def test_build_profiles_use_full_runtime_capability_probe() -> None:
     """
-    两套依赖 profile 必须经过统一的完整运行能力验证。
+    Lite 只构建标准解释器，裁剪后必须运行完整能力验证。
     """
     dockerfile = (ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
 
-    assert dockerfile.count(
-        'RUN "${VENV_PATH}/bin/python" /tmp/moviepilot-runtime-dependencies.py --full'
-    ) == 2
+    assert "--group runtime-standard" in dockerfile
+    assert "--group runtime-free-threaded" not in dockerfile
+    assert dockerfile.index("strip --strip-unneeded") < dockerfile.index("/checks/dependencies.py --full")
     assert "moviepilot_rust.jieba_cut" not in dockerfile
     assert "moviepilot_rust.zhconv_fast" not in dockerfile
 

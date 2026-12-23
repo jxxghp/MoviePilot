@@ -3,7 +3,7 @@ name: Dependency Compatibility
 on:
   pull_request:
     branches:
-      - v3
+      - lite
     paths:
       - 'pyproject.toml'
       - 'uv.lock'
@@ -17,7 +17,7 @@ on:
       - '.github/workflows/dependency-compat.yml'
   push:
     branches:
-      - v3
+      - lite
     paths:
       - 'pyproject.toml'
       - 'uv.lock'
@@ -35,7 +35,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: dependency-compat-${{ github.event.pull_request.number || github.ref }}
+  group: lite-dependency-compat-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -47,7 +47,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Free-threaded runtimes are published as Linux images; meteorjson has no Windows free-threaded wheel.
           - name: Linux x64
             runner: ubuntu-24.04
             python-version: '3.14'
@@ -76,13 +75,6 @@ jobs:
             expected-profile: standard
             expected-system: Darwin
             expected-machine: arm64
-          - name: Windows x64
-            runner: windows-2025
-            python-version: '3.14'
-            runtime-group: runtime-standard
-            expected-profile: standard
-            expected-system: Windows
-            expected-machine: AMD64
 
     steps:
       - name: Checkout code
@@ -96,15 +88,6 @@ jobs:
           cache-dependency-glob: |
             pyproject.toml
             uv.lock
-
-      - name: Expose PostgreSQL build tools
-        if: matrix.expected-profile == 'free-threaded'
-        shell: pwsh
-        run: |
-          if (-not $env:PGBIN -or -not (Test-Path -LiteralPath $env:PGBIN -PathType Container)) {
-            throw 'Windows free-threaded profile requires a valid PGBIN directory'
-          }
-          "$env:PGBIN" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Install locked runtime dependencies
         run: >-
@@ -153,18 +136,6 @@ jobs:
             cache-scope: linux-arm64-standard
             image-tag: moviepilot-dependency-gate:linux-arm64-standard
             expected-machine: aarch64
-          - runner: ubuntu-24.04
-            platform: linux/amd64
-            python-variant: free-threaded
-            cache-scope: linux-amd64-free-threaded
-            image-tag: moviepilot-dependency-gate:linux-amd64-free-threaded
-            expected-machine: x86_64
-          - runner: ubuntu-24.04-arm
-            platform: linux/arm64
-            python-variant: free-threaded
-            cache-scope: linux-arm64-free-threaded
-            image-tag: moviepilot-dependency-gate:linux-arm64-free-threaded
-            expected-machine: aarch64
 
     steps:
       - name: Checkout code
@@ -180,13 +151,11 @@ jobs:
           file: docker/Dockerfile
           target: prepare_venv
           platforms: ${{ matrix.platform }}
-          build-args: |
-            MOVIEPILOT_PYTHON_VARIANT=${{ matrix.python-variant }}
           load: true
           push: false
           tags: ${{ matrix.image-tag }}
-          cache-from: type=gha,scope=dependency-compat-${{ matrix.cache-scope }}
-          cache-to: type=gha,scope=dependency-compat-${{ matrix.cache-scope }},mode=max
+          cache-from: type=gha,scope=lite-dependency-compat-${{ matrix.cache-scope }}
+          cache-to: type=gha,scope=lite-dependency-compat-${{ matrix.cache-scope }},mode=max
 
       - name: Verify dependency image
         env:

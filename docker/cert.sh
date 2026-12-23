@@ -69,33 +69,15 @@ function link_latest_cert_dir() {
 
 # 配置证书自动续期；续期任务失败不应阻断已有证书启动。
 function configure_cert_renewal() {
-    if ! command -v cron >/dev/null 2>&1; then
-        WARN "未安装 cron，跳过证书自动续期任务配置"
+    # BusyBox 以用户名作为文件名，使用独立目录避免覆盖系统定时任务。
+    local jobs=/run/moviepilot-acme
+    if ! install -d -m 0700 "$jobs" || ! printf '0 3 * * * LE_WORKING_DIR=%q LE_CONFIG_HOME=%q LE_CERT_HOME=%q %q --cron --home %q\n' \
+        "$ACME_HOME" "$ACME_DATA_DIR" "$CERT_DIR" "$ACME_HOME/acme.sh" "$ACME_HOME" > "$jobs/root"; then
+        WARN "无法写入证书自动续期任务"
         return 0
     fi
-
-    if ! mkdir -p /etc/cron.d 2>/dev/null; then
-        WARN "无法创建 /etc/cron.d，跳过证书自动续期任务配置"
-        return 0
-    fi
-
-    if ! printf "0 3 * * * root LE_WORKING_DIR=%q LE_CONFIG_HOME=%q LE_CERT_HOME=%q %q --cron --home %q\n" \
-        "${ACME_HOME}" \
-        "${ACME_DATA_DIR}" \
-        "${CERT_DIR}" \
-        "${ACME_HOME}/acme.sh" \
-        "${ACME_HOME}" > /etc/cron.d/acme 2>/dev/null; then
-        WARN "无法写入 /etc/cron.d/acme，跳过证书自动续期任务配置"
-        return 0
-    fi
-
-    if ! chmod 644 /etc/cron.d/acme 2>/dev/null; then
-        WARN "无法设置 /etc/cron.d/acme 权限，证书自动续期任务可能不会生效"
-        return 0
-    fi
-
-    if ! pgrep -x cron >/dev/null 2>&1 && ! cron 2>/dev/null; then
-        WARN "cron 启动失败，证书自动续期任务可能不会生效"
+    if ! crond -b -c "$jobs"; then
+        WARN "crond 启动失败，证书自动续期任务可能不会生效"
     fi
 }
 
@@ -115,7 +97,7 @@ if [ "${ENABLE_SSL}" = "true" ] && \
         # 安装命令失败时退出签发流程，避免继续调用不存在的 acme.sh。
         INFO "正在下载并安装 acme.sh..."
         
-        install_args=("--install-online")
+        install_args=("--install-online" "--nocron")
         if [ -n "${SSL_EMAIL}" ]; then
             install_args+=("--accountemail" "${SSL_EMAIL}")
         else

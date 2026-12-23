@@ -325,7 +325,7 @@ class SystemHelper(ConfigReloadMixin):
     @staticmethod
     def upgrade_dev() -> Tuple[bool, str]:
         """
-        保留原 Dev 模式：重启后跟踪当前 v3 开发分支。
+        保留原 Dev 模式：重启后跟踪当前 lite 开发分支。
         """
         queued, message = SystemHelper.queue_one_shot_dev_update()
         if not queued:

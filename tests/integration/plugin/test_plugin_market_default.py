@@ -178,20 +178,14 @@ def test_generate_plugin_market_default_runs_without_project_dependencies(
 
 def test_release_workflows_use_canonical_config_path() -> None:
     """
-    正式版和 Beta 发版流程必须修改并暂存 canonical 配置文件。
+    Lite 发版流程必须修改并暂存 canonical 配置文件。
     """
     build_workflow = (
         ROOT_DIR / ".github" / "workflows" / "build-v3.yml"
     ).read_text(encoding="utf-8")
-    beta_workflow = (
-        ROOT_DIR / ".github" / "workflows" / "beta.yml"
-    ).read_text(encoding="utf-8")
-
     assert "--config-file app/runtime/config.py" in build_workflow
     assert "git add app/runtime/config.py" in build_workflow
-    assert "--config-file app/runtime/config.py" in beta_workflow
     assert "app/core/config.py" not in build_workflow
-    assert "app/core/config.py" not in beta_workflow
 
 
 def test_generate_plugin_market_default_preserves_field_description_and_settings_contract(

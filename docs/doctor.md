@@ -1,6 +1,6 @@
 # MoviePilot Doctor 诊断与自救
 
-`moviepilot doctor` 是离线诊断入口，适合 WebUI、后端 API、Agent 或插件都不可用时使用。它不调用 MoviePilot 后端 API，而是直接检查本地配置、运行时文件、进程、端口、日志、依赖、数据库、前端资源和 Docker 环境。
+`moviepilot doctor` 是离线诊断入口，适合 WebUI、后端 API或插件都不可用时使用。它不调用 MoviePilot 后端 API，而是直接检查本地配置、运行时文件、进程、端口、日志、依赖、数据库、前端资源和 Docker 环境。
 
 ## 快速使用
 
@@ -65,12 +65,12 @@ Doctor 不会自动删除数据库、修改 Docker Compose、回滚迁移、禁�
 `moviepilot start --safe` 或 `MOVIEPILOT_SAFE_MODE=true` 会在本次启动中跳过：
 
 - 第三方插件加载与插件同步
-- 调度器和 Agent 定时任务
+- 调度器
 - 目录监控
 - 命令注册
 - 工作流后台服务
 
-安全模式不修改用户配置，适合插件、调度任务或 Agent 导致后端无法启动时先恢复后台入口。修复问题后移除环境变量或使用普通 `moviepilot start` 重启即可恢复完整能力。
+安全模式不修改用户配置，适合插件或调度任务 导致后端无法启动时先恢复后台入口。修复问题后移除环境变量或使用普通 `moviepilot start` 重启即可恢复完整能力。
 
 MoviePilot V3 的全功能模式只支持 `API_WORKERS=1`。配置更大的值时，主入口和外部 ASGI
 lifespan 都会在数据库迁移及后台任务启动前拒绝运行，Doctor 同时给出失败项。安全模式因跳过
@@ -94,7 +94,7 @@ Docker restart policy 只影响整个容器的恢复。
 `/health/ready` 只有在数据库迁移、Alembic head 校验和生命周期启动完成后才返回 200。
 启动失败或关停时返回 503。如需单独确认进程和事件循环能否响应，可访问 `/health/live`。
 这两个探针无需 token，响应只包含最小状态，不提供
-数据库路径、revision、插件名称或异常栈；详细原因应通过本地 `moviepilot doctor`、受控 Agent
+数据库路径、revision、插件名称或异常栈；详细原因应通过本地 `moviepilot doctor`
 诊断或管理员渠道查看。
 
 如需限制进程异常增长对宿主机的影响，可在 Compose 的 MoviePilot 服务下设置 `pids_limit`。

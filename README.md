@@ -1,4 +1,4 @@
-# MoviePilot
+# MoviePilot Lite
 
 简体中文 | [English](README_EN.md)
 
@@ -7,10 +7,7 @@
 ![GitHub contributors](https://img.shields.io/github/contributors/jxxghp/MoviePilot?style=for-the-badge)
 ![GitHub repo size](https://img.shields.io/github/repo-size/jxxghp/MoviePilot?style=for-the-badge)
 ![GitHub issues](https://img.shields.io/github/issues/jxxghp/MoviePilot?style=for-the-badge)
-![Docker Pulls](https://img.shields.io/docker/pulls/jxxghp/moviepilot?style=for-the-badge)
-![Docker Pulls V2](https://img.shields.io/docker/pulls/jxxghp/moviepilot-v2?style=for-the-badge)
-![Docker Pulls V3](https://img.shields.io/docker/pulls/jxxghp/moviepilot-v3?style=for-the-badge)
-![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Synology-blue?style=for-the-badge)
+![Docker Pulls Lite](https://img.shields.io/docker/pulls/jxxghp/moviepilot-lite?style=for-the-badge)
 
 基于 [NAStool](https://github.com/NAStool/nas-tools) 部分代码重新设计，聚焦自动化核心需求，减少问题同时更易于扩展和维护。
 
@@ -27,16 +24,18 @@
 
 ## 安装使用
 
-推荐优先使用 Docker 部署。V3 使用独立镜像 `jxxghp/moviepilot-v3`，V2 和旧版镜像保持原命名。Compose 示例、环境变量、目录映射和升级方式以官方 Wiki 为准：
+使用 `jxxghp/moviepilot-lite:latest` 或 `ghcr.io/jxxghp/moviepilot-lite:latest`，支持 Linux amd64 和 arm64。首次部署请使用独立的配置目录和数据库。参见 [Lite 安装、升级与回退](https://wiki.movie-pilot.org/zh/lite)。
 
-- 官方 Wiki：https://wiki.movie-pilot.org
-- V2 到 V3 版本变化总览：[docs/v2-to-v3-overview.md](docs/v2-to-v3-overview.md)
+保留电影、剧集、音乐、A–Z/# 索引、社区勋章、工作流、插件、本地、SMB、115、阿里云盘、OpenList 和 AList。移除 Agent、LLM、MCP、内置浏览器、FFmpeg、Rclone、玻璃主题与 3D Logo。插件可按需安装，额外依赖不计入出厂镜像。
+
+Web 升级先下载 `lite-v…` 后端和配套的 `dist-lite.zip`，确认重启后再替换。Dev 更新跟踪 `lite`。系统包随镜像更新，需拉取新镜像并重建容器。
+
 - PostgreSQL 部署说明：[docs/postgresql-setup.md](docs/postgresql-setup.md)
 
 也可以使用本地 CLI 以源码模式安装和管理 MoviePilot：
 
 ```shell
-curl -fsSL https://raw.githubusercontent.com/jxxghp/MoviePilot/v3/scripts/bootstrap-local.sh | bash
+curl -fsSL https://raw.githubusercontent.com/jxxghp/MoviePilot/lite/scripts/bootstrap-local.sh | bash
 ```
 
 安装完成后使用 `moviepilot` 命令完成初始化、启动、停止、更新和配置查看。完整命令见 [docs/cli.md](docs/cli.md)。

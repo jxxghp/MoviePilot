@@ -278,3 +278,18 @@ def test_local_resource_status_requires_current_native_artifact(
     (tmp_path / "sites.cpython-314t-darwin.so").write_bytes(b"free-threaded")
 
     assert module.local_resource_status() is True
+
+
+@pytest.mark.parametrize("machine", ["aarch64", "x86_64"])
+def test_alpine_resource_filter_ignores_gnu_extension(monkeypatch, tmp_path, machine):
+    """
+    本地安装从混合资源目录只挑选匹配 Alpine 的解释器扩展和共享索引。
+    """
+    module = load_local_setup_module()
+    prefix = f".cpython-314-{machine}-linux-"
+    suffix = prefix + "musl.so"
+    monkeypatch.setattr(module.sysconfig, "get_config_var", lambda key: suffix if key == "EXT_SUFFIX" else None)
+    for name in ("user.sites.v3.bin", "sites" + suffix, "sites" + prefix + "gnu.so"):
+        (tmp_path / name).write_bytes(b"resource")
+    files = module._filter_resources_files(tmp_path, "linux", machine, "cp314")
+    assert {path.name for path in files} == {"user.sites.v3.bin", "sites" + suffix}

@@ -15,7 +15,6 @@ from scripts.normalize_audit_requirements import normalize_requirements
 ROOT = Path(__file__).resolve().parents[3]
 DOCKERFILE = ROOT / "docker" / "Dockerfile"
 RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "build-v3.yml"
-BETA_WORKFLOW = ROOT / ".github" / "workflows" / "beta.yml"
 PR_AGENT_WORKFLOW = ROOT / ".github" / "workflows" / "pr-agent.yml"
 CODEX_EVENT_WORKFLOW = ROOT / ".github" / "workflows" / "moviepilot-codex-events.yml"
 WORKFLOW_ROOT = ROOT / ".github" / "workflows"
@@ -125,10 +124,10 @@ def test_base_image_uses_refreshable_tag_and_upgrades_only_in_refresh_layer() ->
     系统包只在 final 末尾由刷新键控制的系统安全更新层统一升级。
     """
     dockerfile = DOCKERFILE.read_text(encoding="utf-8")
-    assert 'ARG MOVIEPILOT_PYTHON_VERSION="3.14.7"' in dockerfile
-    assert "FROM python:${MOVIEPILOT_PYTHON_VERSION}-slim-trixie AS base" in dockerfile
-    assert 'uv python install --no-bin "${MOVIEPILOT_PYTHON_VERSION}t"' in dockerfile
-    assert "apt-get upgrade" not in dockerfile
+    assert "python:3.14.7-alpine3.24@sha256:" in dockerfile
+    assert "uv python install" not in dockerfile
+    assert "apt-get" not in dockerfile
+    assert "apk --no-cache upgrade;" in dockerfile
     assert dockerfile.count("upgrade;") == 1
     assert "dist-upgrade" not in dockerfile
     refresh_layer = dockerfile.split('ARG MOVIEPILOT_SYSTEM_REFRESH_ID=""', maxsplit=1)[1]
@@ -141,25 +140,15 @@ def test_base_image_uses_refreshable_tag_and_upgrades_only_in_refresh_layer() ->
 
 def test_release_audits_locked_runtime_dependencies_before_building() -> None:
     """
-    正式版和 Beta 构建前必须分别审计两套锁定运行依赖。
+    Lite 只发布标准 Python 包，同时检查 PyPI、OSV 和锁定包摘要。
     """
-    for workflow_path in (RELEASE_WORKFLOW, BETA_WORKFLOW):
-        workflow = _load_workflow(workflow_path)
-        steps = workflow["jobs"]["Docker-build"]["steps"]
-        names = [step.get("name") for step in steps]
-        audit = _steps_by_name(workflow)["Audit locked Python dependencies"]["run"]
-
-        first_publish = next(name for name in names if name and name.startswith("Publish "))
-        assert names.index("Audit locked Python dependencies") < names.index(first_publish)
-        assert "--group runtime-standard" in audit
-        assert "--group runtime-free-threaded" in audit
-        assert "scripts/normalize_audit_requirements.py" in audit
-        assert "uvx --from pip-audit pip-audit" in audit
-        assert "pip-audit==" not in audit
-        for option in ("--require-hashes", "--no-deps", "--disable-pip", "--strict"):
-            assert option in audit
-        # 两个运行时组都要再经 OSV 补查，PyPI 服务单独使用会漏报部分公告。
-        assert audit.count("--vulnerability-service osv") == 2
+    indexed = _steps_by_name(_load_workflow())
+    audit = indexed["Audit locked Python dependencies"]["run"]
+    assert list(indexed).index("Audit locked Python dependencies") < list(indexed).index("Build amd64 candidate")
+    assert "--group runtime-standard" in audit and "runtime-free-threaded" not in audit
+    assert "--vulnerability-service osv" in audit
+    for option in ("uvx --from pip-audit pip-audit", "--require-hashes", "--disable-pip", "--strict"):
+        assert audit.count(option) == 2
 
 
 def test_direct_url_audit_requirement_uses_version_from_matching_lock_source(tmp_path: Path) -> None:
@@ -220,22 +209,29 @@ def test_direct_url_audit_requirement_rejects_unlocked_source(tmp_path: Path) ->
         normalize_requirements("demo @ https://example.com/demo.tar.gz\n", lock_file)
 
 
-@pytest.mark.parametrize("path", (RELEASE_WORKFLOW, BETA_WORKFLOW))
-def test_release_builds_publish_both_architectures_directly(path: Path) -> None:
+def test_release_verifies_both_archives_before_publishing() -> None:
     """
-    正式版和 Beta 直接构建发布双架构产物，删除扫描专用候选流程。
+    只有双架构的同一批归档通过大小与运行验证后，才可按摘要发布。
     """
-    workflow = _load_workflow(path)
-    steps = workflow["jobs"]["Docker-build"]["steps"]
-    builds = [step for step in steps if step.get("uses") == "docker/build-push-action@v7"]
-    assert len(builds) == 2
-    for step in builds:
-        config = step["with"]
-        assert config["push"] is True
-        assert config["pull"] is True
-        assert set(config["platforms"].split()) == {"linux/amd64", "linux/arm64/v8"}
-        assert "cache-to" in config
-    assert all("trivy" not in step.get("uses", "") for step in steps)
+    indexed = _steps_by_name(_load_workflow())
+    names = list(indexed)
+    assert names.index("Require passing checks for Lite source") < names.index("Build amd64 candidate")
+    for arch in ("amd64", "arm64"):
+        build = indexed[f"Build {arch} candidate"]["with"]
+        assert build["push"] is False and build["pull"] is True
+        assert build["platforms"] == f"linux/{arch}"
+        assert f"/{arch}.tar" in build["outputs"]
+        assert f"scope=moviepilot-lite-{arch}" in build["cache-to"]
+        verify = indexed[f"Verify {arch} candidate"]["run"]
+        assert f'archive="$RUNNER_TEMP/{arch}.tar"' in verify
+        assert f'verify_lite_image.py "$archive" {arch}' in verify
+        assert f"smoke_lite_image.sh moviepilot-lite-check:{arch} {arch}" in verify
+        assert names.index(f"Verify {arch} candidate") < names.index("Login DockerHub")
+    publish = indexed["Publish verified Lite images"]["run"]
+    assert "--preserve-digests" in publish
+    assert publish.index('"$repo:$app_version"') < publish.index('"$repo:latest"')
+    assert '.digest == $digest' in publish
+    assert names.index("Publish verified Lite images") < names.index("Publish Release Tag")
 
 
 def test_workflows_follow_maintained_action_channels() -> None:
@@ -299,8 +295,8 @@ def test_release_uses_github_cli_for_tag_and_release_lifecycle() -> None:
     assert 'if [ "$status_code" = "404" ]' in release_query
     assert "cat \"$error_file\" >&2\n    exit 1" in release_query
     assert "gh release delete" not in serialized
-    assert 'git tag -f "$tag_name" "$RELEASE_COMMIT"' in indexed["Publish Release Tag"]["run"]
-    assert 'git push --force origin "refs/tags/${tag_name}"' in indexed["Publish Release Tag"]["run"]
+    assert 'git tag "$tag_name" "$RELEASE_COMMIT"' in indexed["Publish Release Tag"]["run"]
+    assert 'git push origin "refs/tags/${tag_name}"' in indexed["Publish Release Tag"]["run"]
     publish_release = indexed["Publish Release"]["run"]
     assert 'if [ "$RELEASE_EXISTS" = "true" ]' in publish_release
     assert "gh release edit" in publish_release
@@ -308,7 +304,9 @@ def test_release_uses_github_cli_for_tag_and_release_lifecycle() -> None:
     assert '--notes-file "$notes_file"' in publish_release
     assert "--draft=false" in publish_release
     assert "--prerelease=false" in publish_release
-    assert "--latest" in publish_release
+    assert publish_release.count("--latest=false") == 2
+    assert 'tag_name="lite-v${{ env.app_version }}"' in publish_release
+    assert "--force" not in indexed["Publish Release Tag"]["run"]
     names = [step.get("name") for step in workflow["jobs"]["Docker-build"]["steps"]]
     assert names.index("Get existing release body") < names.index("Publish Release Tag")
     assert names.index("Publish Release Tag") < names.index("Publish Release")
@@ -410,18 +408,6 @@ def test_dependency_compat_checks_minimum_uv_version() -> None:
     assert "assert" in command
 
 
-def test_publish_refreshes_base_and_preserves_build_cache() -> None:
-    """
-    直接发布时拉取基础镜像，同时读写双架构构建缓存。
-    """
-    workflow = _load_workflow()
-    publish = _steps_by_name(workflow)["Publish multi-architecture image"]["with"]
-    assert workflow["on"]["workflow_dispatch"] is None
-    assert publish["push"] is True
-    assert publish["pull"] is True
-    assert "scope=moviepilot-v3-standard-docker," in publish["cache-to"]
-
-
 def test_release_gate_only_publishes_changed_versions(tmp_path: Path) -> None:
     """
     自动发布只接受版本值变化，手动重建保留入口。
@@ -468,67 +454,12 @@ def test_release_gate_only_publishes_changed_versions(tmp_path: Path) -> None:
     assert detect("workflow_dispatch", "APP_VERSION = 'v3.1.6'\nFRONTEND_VERSION = 'v3.1.6'\n") == "publish=true"
 
 
-def test_release_publishes_free_threaded_image_with_separate_metadata_and_cache() -> None:
+def test_release_only_accepts_lite_branch_and_fresh_tags() -> None:
     """
-    free-threaded 发布必须使用 v3t 命名、参数和独立缓存。
-    """
-    workflow = _load_workflow()
-    indexed = _steps_by_name(workflow)
-
-    metadata = indexed["Docker Meta free-threaded"]
-    publish = indexed["Publish free-threaded multi-architecture image"]
-
-    assert "moviepilot-v3t" in metadata["with"]["images"]
-    assert "MOVIEPILOT_PYTHON_VARIANT=free-threaded" in publish["with"]["build-args"]
-    assert "scope=moviepilot-v3t-docker-amd64" in publish["with"]["cache-from"]
-    assert "scope=moviepilot-v3t-docker-arm64" in publish["with"]["cache-from"]
-
-
-def test_release_publishes_version_and_latest_tags_for_both_image_variants() -> None:
-    """
-    正式版元数据同时发布版本号与 latest，两个变体直接复用各自发布结果。
+    分支和发布名共同隔离，禁止手工执行时改写完整版或旧版 Lite。
     """
     workflow = _load_workflow()
-    steps = workflow["jobs"]["Docker-build"]["steps"]
-    names = [step.get("name") for step in steps]
-    indexed = _steps_by_name(workflow)
-
-    for name in ("Docker Meta", "Docker Meta free-threaded"):
-        tags = indexed[name]["with"]["tags"]
-        assert "type=raw,value=${{ env.app_version }}" in tags
-        assert "type=raw,value=latest" in tags
-
-    assert "Promote latest image pair" not in names
-    assert names.index("Docker Meta") < names.index("Publish multi-architecture image")
-    assert names.index("Docker Meta free-threaded") < names.index(
-        "Publish free-threaded multi-architecture image"
-    )
-
-    standard_images = indexed["Docker Meta"]["with"]["images"]
-    assert "${{ secrets.DOCKER_USERNAME }}/moviepilot" in standard_images
-    assert "${{ secrets.DOCKER_USERNAME }}/moviepilot-v3" in standard_images
-    assert "ghcr.io/${{ github.repository }}" in standard_images
-
-
-def test_beta_applies_the_same_variant_publish_contract() -> None:
-    """
-    Beta 保持两个变体的发布参数、标签和缓存隔离。
-    """
-    workflow = _load_workflow(BETA_WORKFLOW)
-    steps = workflow["jobs"]["Docker-build"]["steps"]
-    names = [step.get("name") for step in steps]
-    indexed = _steps_by_name(workflow)
+    assert workflow["on"]["push"]["branches"] == ["lite"]
     assert workflow["on"]["workflow_dispatch"] is None
-    publish_names = (
-        "Publish standard multi-architecture image",
-        "Publish free-threaded multi-architecture image",
-    )
-    assert "MOVIEPILOT_PYTHON_VARIANT=standard" in indexed[publish_names[0]]["with"]["build-args"]
-    assert "MOVIEPILOT_PYTHON_VARIANT=free-threaded" in indexed[publish_names[1]]["with"]["build-args"]
-    assert "scope=moviepilot-v3-standard-docker-amd64" in indexed[publish_names[0]]["with"]["cache-from"]
-    assert "scope=moviepilot-v3t-docker-amd64" in indexed[publish_names[1]]["with"]["cache-from"]
-    assert "value=beta" in indexed["Docker Meta"]["with"]["tags"]
-    assert "value=beta" in indexed["Docker Meta free-threaded"]["with"]["tags"]
-    assert "github.run_id" not in indexed["Docker Meta"]["with"]["tags"]
-    assert "github.run_id" not in indexed["Docker Meta free-threaded"]["with"]["tags"]
-    assert "Promote beta image pair" not in names
+    assert "github.ref == 'refs/heads/lite'" in workflow["jobs"]["release-gate"]["if"]
+    assert '"refs/tags/lite-v$app_version"' in _steps_by_name(workflow)["Release version"]["run"]

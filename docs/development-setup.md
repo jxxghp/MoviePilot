@@ -78,7 +78,7 @@ UV_PROJECT_ENVIRONMENT="${MOVIEPILOT_WORKSPACE}/.venv-test" \
 
 锁文件将 Soup Sieve 更新到 4.0.1，覆盖 `CVE-2026-126192` 与 `CVE-2026-126190` 的修复。[兄弟选择器公告](https://github.com/facelessuser/soupsieve/security/advisories/GHSA-4j63-6c4x-wfg4)、[后代选择器公告](https://github.com/facelessuser/soupsieve/security/advisories/GHSA-mmhr-3c5m-f64f)
 
-更新时按锁文件同步环境，并运行完整解析回归及标准、free-threaded 两套依赖审计。
+更新时按锁文件同步环境，并运行完整解析回归及标准镜像的依赖审计。
 4.x 的选择器将 `template` 内容作为独立作用域，查询其内容需在对应节点上执行。
 `iframe` 内容沿用所属文档作用域。来源 HTML 解析升级时需同时核对这些边界。[上游变更说明](https://github.com/facelessuser/soupsieve/releases/tag/4.0)
 
@@ -208,13 +208,13 @@ HTTPX 版本。不得调用 `httpx2.alias_httpx()` 在进程内替换 `httpx`，
 
 ### 4.1 GitHub 发版时生成插件市场默认值
 
-源码分支中的 `ConfigModel.PLUGIN_MARKET` 只保留官方插件仓库作为离线兜底。GitHub 的 V3 正式版与 Beta 镜像构建会检出 `MoviePilot-Wiki` 的 `main` 分支，并由 `scripts/generate_plugin_market_default.py` 读取 `plugin.md` 中 `plugin-market-repos:start/end` 标记区域，将规范化、去重后的公开仓库清单写入构建工作区。
+源码分支中的 `ConfigModel.PLUGIN_MARKET` 只保留官方插件仓库作为离线兜底。GitHub 的 Lite 镜像构建会检出 `MoviePilot-Wiki` 的 `main` 分支，并由 `scripts/generate_plugin_market_default.py` 读取 `plugin.md` 中 `plugin-market-repos:start/end` 标记区域，将规范化、去重后的公开仓库清单写入构建工作区。
 
 生成过程遵循以下约束：
 
 - 标记必须唯一、顺序正确，清单不能为空且必须包含 `jxxghp/MoviePilot-Plugins`；不满足时直接终止构建。
 - 生成脚本只替换 `ConfigModel` 中的 `PLUGIN_MARKET` 默认值，不写入运行时环境变量，因此用户仍可通过系统环境变量或 `/config/app.env` 覆盖。
-- 正式版工作流会创建仅由 Release Tag 引用的本地快照提交，Docker 镜像和 Tag 源码归档均来自该快照；Actions 不会将生成结果回写到 `v3` 分支。
+- 正式版工作流会创建仅由 Release Tag 引用的本地快照提交，Docker 镜像和 Tag 源码归档均来自该快照；Actions 不会将生成结果回写到 `lite` 分支。
 - Release Tag 快照提交信息和镜像标签会记录本次使用的 MoviePilot Wiki Commit，便于追溯清单来源。
 
 本地验证生成结果时，先激活项目虚拟环境，再执行：
@@ -246,21 +246,28 @@ uvx --from pip-audit pip-audit \
   `INT32_MIN` 溢出异常；项目代码与内置插件均未导入或调用 `ImageMath`，仅使用常规图片打开、
   缩放和格式转换接口，当前依赖路径无法触发该条件。
 - 核查时 PyPI 最新版仍为受影响的 Pillow 13.0.0，上游修复已进入主分支并计划随 13.1.0 发布。
-- 例外只忽略该公告编号并同时应用于正式与 Beta 审计，修复版本发布后应移除。
+- 例外只忽略该公告编号并应用于 Lite 运行依赖审计，修复版本发布后应移除。
 
 JSON 原生实现暂用 Trail of Bits 的 [`meteorjson[orjson]==3.13.0`](https://github.com/trailofbits/meteorjson)，
 修复上游 `orjson` 尚未修复的 `PYSEC-2026-4403` 至 `PYSEC-2026-4406`。
-兼容 extra 保留 `import orjson`，并通过根项目的
-`exclude-dependencies` 排除 LangSmith、LangGraph SDK 的上游 `orjson` 发行包依赖，
-保留现有 SDK 版本与插件兼容导入。
-free-threaded 构建使用 `METEORJSON_BUILD_FREETHREADED=1`。该分支维护窗口到
-2027-05-31，届时需重新评估上游安全版本；不得仅取消审计或移除兼容层来通过发布。
+Lite 使用标准 CPython 3.14 Alpine 镜像；构建工具和系统包安装仅出现在镜像构建阶段。运行时使用 uv 按锁文件同步 Python 依赖。变更底层库须重建容器。
 
-Docker 镜像直接基于官方基础镜像构建，只安装应用运行所需的系统依赖；不运行镜像漏洞扫描，
-也不为扫描结果刷新系统包、删除基础镜像自带工具或维护漏洞忽略清单。正式版和 Beta 均直接构建
-并发布标准版与 free-threaded 版的双架构镜像。应用锁定依赖仍按上述流程审计。
-`v3` 分支自动发布仅在 `version.py` 的 `APP_VERSION` 或 `FRONTEND_VERSION` 值发生变化时运行；
-只修改该文件的说明文字不会重建正式镜像。维护者仍可通过手动触发正式发布工作流重建当前版本。
+### 5.1 Lite 镜像发布
+
+前后端分别维护 lite 分支。先在前端发布新的 lite-v… 标签，后端 version.py 的 FRONTEND_VERSION 填不带 lite- 的数字版本（如 v3.3.9）。后端每次正式发布必须使用新的 APP_VERSION。修改版本值会触发发布，也可在 lite 上手动运行 MoviePilot Builder Lite。发布前会验证当前提交的测试、静态检查和前端归档身份。
+
+本地从后端仓库根目录构建示例（已检出资源仓，已下载对应的 dist-lite.zip 到独立目录，摘要从前端 Release 读取，提交取前端标签对应的 SHA）：
+
+~~~bash
+docker buildx build --platform linux/amd64 --provenance=false --load \
+  --build-context lite_frontend="$FRONTEND_DIR" --build-context lite_resources="$RESOURCES_DIR" \
+  --build-arg MOVIEPILOT_FRONTEND_REVISION="$FRONTEND_SHA" \
+  --build-arg MOVIEPILOT_FRONTEND_SHA256="$FRONTEND_SHA256" \
+  -f docker/Dockerfile -t moviepilot-lite-check:amd64 .
+bash scripts/smoke_lite_image.sh moviepilot-lite-check:amd64 amd64
+~~~
+
+正式流程按平台导出 OCI gzip 归档，用 scripts/verify_lite_image.py 逐层计算压缩内容与解包总量，两者之和必须小于 500,000,000 字节。amd64 和 arm64 均通过断网启动、重启与依赖探针后才发布两个仓库的版本标签，核对清单后按摘要提升 latest。GitHub 标题和标签使用 lite-v…，不改变主仓 Latest。
 
 ### 6. Contributor 提交准备
 

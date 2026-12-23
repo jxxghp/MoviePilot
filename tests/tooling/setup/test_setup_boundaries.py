@@ -241,6 +241,19 @@ def test_duplicate_config_migration_never_logs_secret_values(tmp_path, monkeypat
         engine.dispose()
 
 
+def test_lite_bootstrap_only_reports_missing_system_tools():
+    """
+    缺少 Git 和 curl 时提示用户并停止，不启动系统包管理器。
+    """
+    source = (ROOT / "scripts/bootstrap-local.sh").read_text()
+    prefix = source.split("\ndetect_os\n", 1)[0]
+    result = subprocess.run(["bash", "-c", prefix + "\nPATH=/missing\nensure_base_tools"],
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == 1
+    assert "手动安装 git curl" in result.stderr
+    assert "install_system_packages" not in source
+
+
 def test_bootstrap_explicit_link_path_survives_os_detection(tmp_path):
     """
     正式参数解析和系统检测保留用户显式指定的命令路径。

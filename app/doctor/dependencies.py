@@ -38,7 +38,7 @@ NATIVE_MODULES = (
     ("orjson-compat", "orjson"),
     ("oss2", "oss2"),
     ("pillow", "PIL._imaging"),
-    ("pillow-avif-plugin", "pillow_avif"),
+    ("pillow-avif", "PIL._avif"),
     ("pydantic-core", "pydantic_core._pydantic_core"),
 )
 

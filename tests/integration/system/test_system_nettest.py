@@ -4,23 +4,12 @@
 
 import asyncio
 import ipaddress
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+from app.api.endpoints import system as system_endpoint
+from app.application.network import NetworkTestService
 from app.runtime.config import settings as runtime_settings
-from app.testing import stub_modules
-from app.testing.stub import restore_modules, snapshot_modules
-
-
-def _stub(name: str, **attrs) -> tuple:
-    """
-    构造带指定属性的占位模块，返回 ``(模块名, 模块)`` 供 :func:`stub_modules` 使用。
-    """
-    module = ModuleType(name)
-    for key, value in attrs.items():
-        setattr(module, key, value)
-    return name, module
 
 
 class _Dummy:
@@ -39,78 +28,6 @@ class _Dummy:
         为未显式声明的属性返回无副作用调用桩。
         """
         return lambda *args, **kwargs: None
-
-
-class _DummyError(Exception):
-    """
-    模拟带耗时字段的 Agent 测试异常。
-    """
-
-    def __init__(self, message="", duration_ms=None):
-        """
-        保存异常消息和可选耗时。
-        """
-        super().__init__(message)
-        self.duration_ms = duration_ms
-
-
-# 被测模块会绑定 import 期的桩对象，退出后需同时还原这期间加载的 app 模块图。
-_STUB_MODULES = dict([
-    _stub("pillow_avif"),
-    _stub("aiofiles"),
-    _stub("psutil"),
-    _stub("app.application.site.sites", SitesHelper=_Dummy),
-    _stub("app.chain.media", MediaChain=_Dummy),
-    _stub("app.chain.mediaserver", MediaServerChain=_Dummy),
-    _stub("app.chain.search.facade", SearchChain=_Dummy),
-    _stub("app.chain.system", SystemChain=_Dummy),
-    _stub("app.runtime.events", eventmanager=_Dummy(), Event=_Dummy, EventManager=_Dummy),
-    _stub("app.domain.metainfo", MetaInfo=_Dummy),
-    _stub("app.runtime.extensions.module.manager", ModuleManager=_Dummy),
-    _stub("app.adapters.web.security.access", verify_apitoken=_Dummy, verify_resource_token=_Dummy, verify_token=_Dummy),
-    _stub("app.api.context", get_host_runtime=_Dummy),
-    _stub("app.startup.composition.context", HostRuntime=_Dummy),
-    _stub("app.db.models", User=_Dummy),
-    _stub("app.db.oper.systemconfig", SystemConfigOper=_Dummy),
-    _stub("app.api.dependencies.auth", get_current_active_superuser=_Dummy,
-          get_current_active_superuser_async=_Dummy, get_current_active_user_async=_Dummy),
-    _stub("app.agent.llm", LLMHelper=_Dummy, LLMTestError=_DummyError, LLMTestTimeout=_DummyError),
-    _stub("app.application.mediaserver", MediaServerHelper=_Dummy,
-          get_mediaserver_configs=lambda: []),
-    _stub("app.application.messaging.message", MessageHelper=_Dummy),
-    _stub("app.runtime.progress", ProgressHelper=_Dummy, AsyncProgressHelper=_Dummy),
-    _stub("app.application.rules", RuleHelper=_Dummy),
-    _stub("app.adapters.external.server", MoviePilotServerHelper=_Dummy),
-    _stub("app.runtime.state", SystemHelper=_Dummy),
-    _stub("app.application.image", ImageHelper=_Dummy),
-    _stub("app.scheduler", Scheduler=_Dummy),
-    _stub("app.runtime.log", logger=_Dummy(), log_settings=_Dummy(),
-          LogConfigModel=type("LogConfigModel", (), {})),
-    _stub("app.foundation.crypto", HashUtils=_Dummy),
-    _stub("app.adapters.network.http", RequestUtils=_Dummy, AsyncRequestUtils=_Dummy),
-    _stub("version", APP_VERSION="test", FRONTEND_VERSION="frontend-test"),
-])
-
-_APP_MODULES = snapshot_modules("app")
-_ENDPOINTS_PACKAGE = sys.modules.get("app.api.endpoints")
-_MISSING_SYSTEM_BINDING = object()
-_SYSTEM_BINDING = (
-    getattr(_ENDPOINTS_PACKAGE, "system", _MISSING_SYSTEM_BINDING)
-    if _ENDPOINTS_PACKAGE is not None
-    else _MISSING_SYSTEM_BINDING
-)
-try:
-    with stub_modules(_STUB_MODULES):
-        from app.api.endpoints import system as system_endpoint
-        from app.application.network import NetworkTestService
-finally:
-    restore_modules(_APP_MODULES, "app")
-    if _ENDPOINTS_PACKAGE is not None:
-        if _SYSTEM_BINDING is _MISSING_SYSTEM_BINDING:
-            if hasattr(_ENDPOINTS_PACKAGE, "system"):
-                delattr(_ENDPOINTS_PACKAGE, "system")
-        else:
-            setattr(_ENDPOINTS_PACKAGE, "system", _SYSTEM_BINDING)
 
 
 def _network_test_service(transport, **settings) -> NetworkTestService:
@@ -160,6 +77,7 @@ class TestNettestSecurity:
         assert resp.data["RUST_ACCEL_AVAILABLE"]
         assert not resp.data["RUST_ACCEL_ENABLED"]
         assert resp.data["RUST_ACCEL_REQUIRED"]
+        assert resp.data["APP_EDITION"] == "lite"
         assert resp.data["PYTHON_FREE_THREADED"]
         assert not resp.data["PYTHON_GIL_ENABLED"]
 
@@ -221,6 +139,7 @@ class TestNettestSecurity:
             )
 
         assert resp.success
+        assert resp.data["APP_EDITION"] == "lite"
         assert resp.data["PYTHON_FREE_THREADED"]
         assert not resp.data["PYTHON_GIL_ENABLED"]
 
