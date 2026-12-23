@@ -16,7 +16,7 @@ type AutoDownloadMode = Literal["off", "specified", "all"]
 
 type RuleKind = Literal["user", "group", "private"]
 
-type InteractionScope = Literal["search", "subscribe", "download", "schedule"]
+type InteractionScope = Literal["search", "subscribe", "download", "schedule", "agent_chat"]
 
 type ChannelMode = Literal["standard", "app", "bot"]
 
@@ -223,6 +223,10 @@ class InteractionPolicy(BaseModel):
     admission: AdmissionMode = Field(
         default="manual",
         description="机器人接入策略",
+    )
+    allow_public_agent: bool = Field(
+        default=False,
+        description="无需审批时是否向未授权用户开放公共 AI 对话",
     )
     admission_rules: tuple[AdmissionRule, ...] = Field(default=(), max_length=100)
     auto_download: AutoDownloadMode = Field(

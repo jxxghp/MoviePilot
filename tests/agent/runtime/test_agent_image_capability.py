@@ -155,6 +155,7 @@ def test_handle_ai_message_routes_images_by_catalog_capability(
             source="telegram-test",
             userid="10001",
             username="tester",
+            is_channel_admin=True,
             images=["tg://file_id/image-1"],
         )
 

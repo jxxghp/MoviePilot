@@ -94,12 +94,12 @@ def test_delivery_receipt_is_immutable_and_roundtrips_extended_result():
 
 @pytest.mark.parametrize("mode,scopes", [
     ("manual", frozenset()),
-    ("open", frozenset({"search", "subscribe", "download", "agent_chat"})),
+    ("open", frozenset({"search", "subscribe", "download"})),
     ("rules", frozenset()),
 ])
 def test_policy_modes_do_not_implicitly_grant_scheduled_tasks(mode, scopes):
     """
-    无可信事实时规则不产生权限，开放策略仍不隐含定时任务或管理员能力。
+    无可信事实时规则不产生权限，开放策略仍不隐含助手对话、定时任务或管理员能力。
     """
     policy = InteractionPolicy(connection_id="first", identity_namespace="space", enabled=True, revision=1, admission=mode)
     assert allowed_context_scopes(policy, None, "alice", 100) == scopes

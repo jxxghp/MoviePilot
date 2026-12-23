@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.adapters.web.security import access
 from app.agent.api.executor import ApiExecutionContext, MoviePilotApiExecutor
+from app.api.dependencies.auth import get_current_active_user
 from app.api.endpoints import agent as agent_endpoint
 from app.application import commands
 from app.application.security.token import create_access_token, decode_access_token
@@ -99,7 +100,7 @@ def test_agent_plugin_command_uses_real_telegram_target(
     monkeypatch.setattr(access, "_token_identity_validator", lambda _payload: None)
     app = FastAPI()
     app.include_router(agent_endpoint.router)
-    app.dependency_overrides[agent_endpoint.get_current_active_user] = lambda: SimpleNamespace(id=1, is_superuser=True)
+    app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(id=1, is_superuser=True)
     executor = MoviePilotApiExecutor(context=ApiExecutionContext(
         user_id="1", username="admin", is_admin=True,
         channel=channel.value if channel else None, channel_user_id=channel_user,
@@ -132,7 +133,7 @@ def test_http_command_rejects_forged_or_mismatched_channel_identity(monkeypatch,
     monkeypatch.setattr(agent_endpoint.web_agent_application, "dispatch_command", dispatch)
     app = FastAPI()
     app.include_router(agent_endpoint.router)
-    app.dependency_overrides[agent_endpoint.get_current_active_user] = lambda: SimpleNamespace(id=1, is_superuser=True)
+    app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(id=1, is_superuser=True)
     token = create_access_token(
         userid=1, username="admin", super_user=True,
         agent_channel=claim_channel, agent_channel_user=claim_user,

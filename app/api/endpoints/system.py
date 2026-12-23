@@ -18,6 +18,7 @@ from fastapi.responses import StreamingResponse
 from app.adapters.web.security.access import verify_apitoken, verify_resource_token, verify_token
 from app.api.context import get_host_runtime
 from app.api.dependencies.auth import (
+    agent_access_allowed,
     get_current_active_superuser,
     get_current_active_superuser_async,
     get_current_active_user_async,
@@ -541,7 +542,7 @@ def get_global_setting(token: str) -> _SchemaResponse[dict[str, Any]]:
     response_model=_SchemaResponse[_SchemaJsonObject],
 )
 async def get_user_global_setting(
-    _: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(get_current_active_user_async),
     runtime: HostRuntime = Depends(get_host_runtime),
 ) -> _SchemaResponse[dict[str, Any]]:
     """
@@ -570,8 +571,12 @@ async def get_user_global_setting(
             "AI_RECOMMEND_ENABLED",
         }
     )
-    # 智能助手总开关未开启，智能推荐状态强制返回False
-    if not runtime_settings.get("AI_AGENT_ENABLE"):
+    agent_enabled = bool(runtime_settings.get("AI_AGENT_ENABLE"))
+    if agent_enabled and not agent_access_allowed(current_user):
+        agent_enabled = False
+    info["AI_AGENT_ENABLE"] = agent_enabled
+    # 智能助手不可用时，智能推荐及语音能力强制返回False
+    if not agent_enabled:
         info["AI_RECOMMEND_ENABLED"] = False
         info["LLM_SUPPORT_AUDIO_INPUT"] = False
         info["LLM_SUPPORT_AUDIO_OUTPUT"] = False

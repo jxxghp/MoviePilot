@@ -562,6 +562,7 @@ def test_handle_ai_message_routes_images_to_files_when_image_input_disabled():
             source="telegram-test",
             userid="10001",
             username="tester",
+            is_channel_admin=True,
             images=["tg://file_id/image-1"],
         )
 
@@ -604,6 +605,7 @@ def test_handle_ai_message_forwards_voice_input_to_agent_manager():
             source="telegram-test",
             userid="10001",
             username="tester",
+            is_channel_admin=True,
             has_audio_input=True,
         )
 

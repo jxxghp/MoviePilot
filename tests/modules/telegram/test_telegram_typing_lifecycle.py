@@ -439,6 +439,7 @@ def test_async_agent_leaves_processing_status_to_worker():
             source="telegram-test",
             userid="10001",
             username="tester",
+            is_channel_admin=True,
             text="/ai 搜索电影",
             original_chat_id="-100",
         )

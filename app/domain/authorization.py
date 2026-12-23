@@ -7,15 +7,17 @@
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
+
+type AuthorizationScope = Literal["search", "subscribe", "download", "schedule", "agent_chat"]
 
 # 新成员默认拥有的业务能力；助手对话、定时任务和管理员能力必须单独授予。
-DEFAULT_MEMBER_SCOPES = ("search", "subscribe", "download")
+DEFAULT_MEMBER_SCOPES: tuple[AuthorizationScope, ...] = ("search", "subscribe", "download")
 # 授权系统接受的完整能力集合，管理员拥有全部能力。
-AUTHORIZATION_SCOPES = (*DEFAULT_MEMBER_SCOPES, "schedule", "agent_chat")
+AUTHORIZATION_SCOPES: tuple[AuthorizationScope, ...] = (*DEFAULT_MEMBER_SCOPES, "schedule", "agent_chat")
 
 
-def normalize_authorization_scopes(scopes: Iterable[str]) -> tuple[str, ...]:
+def normalize_authorization_scopes(scopes: Iterable[str]) -> tuple[AuthorizationScope, ...]:
     """规范化渠道能力并补齐定时任务依赖的助手对话能力。"""
     normalized = set(scopes)
     if "schedule" in normalized:

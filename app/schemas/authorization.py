@@ -83,7 +83,10 @@ class ChannelAuthorizationData(BaseModel):
     members: list[ChannelMember] = Field(description="成员与待审批记录")
     channels: list[AuthorizationChannel] = Field(description="可管理的通知实例")
     scopes: list[Literal["search", "subscribe", "download", "schedule", "agent_chat"]] = Field(
-        default_factory=lambda: ["search", "subscribe", "download", "schedule", "agent_chat"],
+        default_factory=lambda: cast(
+            list[Literal["search", "subscribe", "download", "schedule", "agent_chat"]],
+            ["search", "subscribe", "download", "schedule", "agent_chat"],
+        ),
         description="当前后端支持的渠道能力目录，供新旧前端协商兼容",
     )
 

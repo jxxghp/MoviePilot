@@ -23,6 +23,7 @@ from app.api.context import (
 )
 from app.api.dependencies.auth import (
     get_current_active_superuser,
+    require_agent_access_async,
     require_web_operation,
     require_web_operation_async,
 )
@@ -611,6 +612,7 @@ async def ai_redo_transfer_history(
     query: HistoryQueryService = Depends(get_history_query_service),
     runtime_config: ApiRuntimeConfig = Depends(get_api_runtime_config),
     _: object = Depends(require_web_operation_async("transfer.history.redo")),
+    _agent_access: object = Depends(require_agent_access_async),
     task_registry: TaskRegistry = Depends(get_background_task_registry),
     execution_repository: TransferExecutionRepository = Depends(get_transfer_execution_repository),
 ) -> Any:
@@ -655,6 +657,7 @@ async def batch_ai_redo_transfer_history(
     query: HistoryQueryService = Depends(get_history_query_service),
     runtime_config: ApiRuntimeConfig = Depends(get_api_runtime_config),
     _: object = Depends(require_web_operation_async("transfer.history.redo_batch")),
+    _agent_access: object = Depends(require_agent_access_async),
     task_registry: TaskRegistry = Depends(get_background_task_registry),
     execution_repository: TransferExecutionRepository = Depends(get_transfer_execution_repository),
 ) -> Any:
