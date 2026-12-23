@@ -9,7 +9,6 @@ from typing import Optional, Sequence, Union
 
 from app.domain.meta.customization import CustomizationMatcher
 from app.domain.meta.metabase import MetaBase, refine_subtitle_period_episode
-from app.domain.meta.pinyin import is_pinyin
 from app.domain.meta.releasegroup import ReleaseGroupsMatcher
 from app.domain.meta.runtime import get_media_extensions
 from app.domain.meta.streamingplatform import StreamingPlatforms
@@ -375,6 +374,9 @@ class MetaVideo(MetaBase):
         """
         判断是否拼音。
         """
+        # 拼音识别首次执行时才加载数据，普通启动不引入音节表。
+        from app.domain.meta.pinyin import is_pinyin
+
         if not name_str:
             return False
         for n in name_str.lower().split():

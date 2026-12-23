@@ -10,7 +10,6 @@ from threading import RLock
 from typing import Any, Callable, Optional
 
 from app.domain.meta.metabase import MetaBase
-from app.domain.meta.pinyin import is_pinyin, pinyin_character_states
 from app.domain.meta.runtime import get_metainfo_accelerator
 from app.schemas.media import resolve_media_identity
 from app.schemas.types import MUSIC_ENTITY_ALBUM, MediaSource, MediaType
@@ -1226,6 +1225,9 @@ class MetaMusic(MetaBase):
         """
         拼音主标题与副标题中文字音逐字一致时优先原文，保留普通外文名称。
         """
+        # 仅在实际校验副标题时装载音节数据，避免增加应用冷启动的常驻模块。
+        from app.domain.meta.pinyin import is_pinyin, pinyin_character_states
+
         if not title or not re.fullmatch(r"[A-Za-z ._-]+", title):
             return None
         syllables = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", title).lower()
