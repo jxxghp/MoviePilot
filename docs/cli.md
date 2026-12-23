@@ -308,7 +308,7 @@ moviepilot uninstall --config-dir /path/to/moviepilot-config
 moviepilot update backend
 moviepilot update backend --ref latest
 moviepilot update backend --ref lite
-moviepilot update backend --ref lite-v3.3.8
+moviepilot update backend --ref lite-v3.3.9
 ```
 
 更新前端：
