@@ -1,6 +1,13 @@
 {
   "compat_manifest": {
     "module_aliases": {
+      "app.adapters.network.browser": {
+        "introduced": "lite-v3.3.9",
+        "is_package": false,
+        "owner": "sdk",
+        "replacement": "app.sdk.browser",
+        "target": "app.sdk.browser"
+      },
       "app.application.chain.durable_events": {
         "introduced": "v3.0.0",
         "is_package": false,
@@ -288,6 +295,13 @@
         "replacement": "app.application.audio",
         "target": "app.application.audio"
       },
+      "app.helper.browser": {
+        "introduced": "lite-v3.3.9",
+        "is_package": false,
+        "owner": "sdk",
+        "replacement": "app.sdk.browser",
+        "target": "app.sdk.browser"
+      },
       "app.helper.cloudflare": {
         "introduced": "v3.0.0",
         "is_package": false,
@@ -546,6 +560,13 @@
         "owner": "sdk",
         "replacement": "app.sdk.logging",
         "target": "app.sdk.logging"
+      },
+      "app.runtime.browser": {
+        "introduced": "lite-v3.3.9",
+        "is_package": false,
+        "owner": "sdk",
+        "replacement": "app.sdk.browser",
+        "target": "app.sdk.browser"
       },
       "app.runtime.extensions.service_registry": {
         "introduced": "v3.0.0",
@@ -10757,6 +10778,63 @@
   },
   "sdk_exports": {
     "app.sdk": [],
+    "app.sdk.browser": [
+      {
+        "kind": "ClassDef",
+        "name": "BrowserOperationTimeoutError",
+        "target": ""
+      },
+      {
+        "kind": "ClassDef",
+        "name": "BrowserQueueCancelledError",
+        "target": ""
+      },
+      {
+        "kind": "ClassDef",
+        "name": "BrowserQueueStatus",
+        "target": ""
+      },
+      {
+        "kind": "ClassDef",
+        "name": "BrowserUnavailableError",
+        "target": ""
+      },
+      {
+        "kind": "ClassDef",
+        "name": "PlaywrightHelper",
+        "target": ""
+      },
+      {
+        "kind": "alias",
+        "name": "browser_context",
+        "target": "launch_browser_context"
+      },
+      {
+        "kind": "alias",
+        "name": "browser_context_async",
+        "target": "launch_browser_context"
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "browser_request",
+        "target": ""
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "get_browser_queue_status",
+        "target": ""
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "launch_browser_context",
+        "target": ""
+      },
+      {
+        "kind": "AsyncFunctionDef",
+        "name": "launch_browser_context_async",
+        "target": ""
+      }
+    ],
     "app.sdk.cache": [
       {
         "kind": "import",

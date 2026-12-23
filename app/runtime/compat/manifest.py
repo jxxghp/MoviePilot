@@ -42,6 +42,16 @@ class SymbolAlias:
 
 # 只登记已经删除旧物理源码、并完成 canonical 路径验证的模块。
 MODULE_ALIASES: Dict[str, ModuleAlias] = {
+    # Lite 仅兼容插件导入，不装配浏览器内核或请求队列。
+    "app.adapters.network.browser": ModuleAlias(
+        target="app.sdk.browser", replacement="app.sdk.browser", introduced="lite-v3.3.9", owner="sdk",
+    ),
+    "app.helper.browser": ModuleAlias(
+        target="app.sdk.browser", replacement="app.sdk.browser", introduced="lite-v3.3.9", owner="sdk",
+    ),
+    "app.runtime.browser": ModuleAlias(
+        target="app.sdk.browser", replacement="app.sdk.browser", introduced="lite-v3.3.9", owner="sdk",
+    ),
     "app.chain.media_interaction": ModuleAlias(
         target="app.chain.interaction",
         replacement="app.chain.interaction",

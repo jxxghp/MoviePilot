@@ -190,6 +190,36 @@ def test_plugin_scan_accepts_utf8_bom(compatibility_modules, tmp_path: Path):
     assert LEGACY_MODULE in messages[0]
 
 
+def test_browser_optional_plugins_can_import_and_skip_rendering() -> None:
+    """
+    签到插件可按原路径初始化，缺少渲染能力时不得执行页面回调或伪造成功。
+    """
+    sdk = importlib.import_module("app.sdk.browser")
+    for name in ("app.helper.browser", "app.adapters.network.browser", "app.runtime.browser"):
+        assert importlib.import_module(name) is sdk
+    helper = sdk.PlaywrightHelper(browser_type="chromium")
+    with sdk.browser_request(queue_timeout=1):
+        assert sdk.get_browser_queue_status().available == 0
+        assert helper.get_page_source(url="https://site.invalid", timeout=60) is None
+        assert helper.action("https://site.invalid", lambda _: pytest.fail("不应执行页面操作")) is None
+    with pytest.raises(sdk.BrowserUnavailableError, match="Lite"):
+        with sdk.browser_context(headless=True):
+            pytest.fail("不应进入浏览器上下文")
+
+
+@pytest.mark.asyncio
+async def test_async_browser_plugin_can_detect_unavailable_context() -> None:
+    """
+    异步插件可在实际启动时识别仿真不可用，避免拿到无效页面后才报属性错误。
+    """
+    sdk = importlib.import_module("app.sdk.browser")
+    with pytest.raises(sdk.BrowserUnavailableError):
+        await sdk.launch_browser_context_async(headless=True)
+    with pytest.raises(sdk.BrowserUnavailableError):
+        async with sdk.browser_context_async():
+            pytest.fail("不应进入异步浏览器上下文")
+
+
 def test_manifest_aliases_reuse_real_canonical_modules():
     """
     正式映射表中的旧路径应在隔离进程中复用全部 canonical 模块。

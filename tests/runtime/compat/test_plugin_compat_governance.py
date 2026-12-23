@@ -171,7 +171,8 @@ def test_official_plugin_legacy_imports_are_exactly_routed_or_retired() -> None:
     routed = set(MODULE_ALIASES) | set(PACKAGE_ALIASES)
 
     # app.helper.subscribe 已由宿主删除，不应恢复源码或猜测映射。
-    assert legacy_imports - routed == {"app.helper.llm", "app.helper.browser"}
+    assert legacy_imports - routed == {"app.helper.llm"}
+    assert MODULE_ALIASES["app.helper.browser"].target == "app.sdk.browser"
     assert "app.helper.subscribe" not in routed
 
 

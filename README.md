@@ -28,6 +28,8 @@
 
 保留电影、剧集、音乐、A–Z/# 索引、社区勋章、工作流、插件、本地、SMB、115、阿里云盘、OpenList 和 AList。移除 Agent、LLM、MCP、内置浏览器、FFmpeg、Rclone、玻璃主题与 3D Logo。插件可按需安装，额外依赖不计入出厂镜像。
 
+站点自动签到等插件仍可使用普通 HTTP 请求。Lite 兼容插件的浏览器接口导入，但不提供浏览器仿真；必须渲染网页的操作不可用。
+
 Web 升级先下载 `lite-v…` 后端和配套的 `dist-lite.zip`，确认重启后再替换。Dev 更新跟踪 `lite`。系统包随镜像更新，需拉取新镜像并重建容器。
 
 - PostgreSQL 部署说明：[docs/postgresql-setup.md](docs/postgresql-setup.md)
