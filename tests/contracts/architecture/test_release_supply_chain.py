@@ -306,7 +306,10 @@ def test_release_uses_github_cli_for_tag_and_release_lifecycle() -> None:
     assert "--prerelease=false" in publish_release
     assert publish_release.count("--latest=false") == 2
     assert 'tag_name="lite-v${{ env.app_version }}"' in publish_release
-    assert "--force" not in indexed["Publish Release Tag"]["run"]
+    publish_tag = indexed["Publish Release Tag"]["run"]
+    assert "--force " not in publish_tag
+    assert 'test "$GITHUB_EVENT_NAME" = workflow_dispatch' in publish_tag
+    assert 'git push --force-with-lease="$ref:$OLD_TAG_SHA" origin "$RELEASE_COMMIT:$ref"' in publish_tag
     names = [step.get("name") for step in workflow["jobs"]["Docker-build"]["steps"]]
     assert names.index("Get existing release body") < names.index("Publish Release Tag")
     assert names.index("Publish Release Tag") < names.index("Publish Release")
@@ -454,12 +457,19 @@ def test_release_gate_only_publishes_changed_versions(tmp_path: Path) -> None:
     assert detect("workflow_dispatch", "APP_VERSION = 'v3.1.6'\nFRONTEND_VERSION = 'v3.1.6'\n") == "publish=true"
 
 
-def test_release_only_accepts_lite_branch_and_fresh_tags() -> None:
+def test_release_only_rebuilds_existing_lite_tags_on_manual_dispatch() -> None:
     """
-    分支和发布名共同隔离，禁止手工执行时改写完整版或旧版 Lite。
+    自动发版拒绝同名标签，手动重打仅能更新校验过的 Lite 标签。
     """
     workflow = _load_workflow()
     assert workflow["on"]["push"]["branches"] == ["lite"]
     assert workflow["on"]["workflow_dispatch"] is None
     assert "github.ref == 'refs/heads/lite'" in workflow["jobs"]["release-gate"]["if"]
-    assert '"refs/tags/lite-v$app_version"' in _steps_by_name(workflow)["Release version"]["run"]
+    steps = _steps_by_name(workflow)
+    version = steps["Release version"]["run"]
+    assert '"refs/tags/lite-v$app_version"' in version
+    assert '"$GITHUB_EVENT_NAME" != workflow_dispatch' in version
+    assert 'OLD_TAG_SHA=$(git rev-parse' in version
+    publish = steps["Publish verified Lite images"]["run"]
+    assert 'test "$remote_tag" = "${OLD_TAG_SHA:-}"' in publish
+    assert publish.index('test "$remote_tag"') < publish.index("skopeo copy")

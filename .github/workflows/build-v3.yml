@@ -99,8 +99,11 @@ jobs:
           frontend_version=$(sed -ne "s/FRONTEND_VERSION\s*=\s*'\([^']*\)'/\1/gp" version.py)
           echo "app_version=$app_version" >> $GITHUB_ENV
           if git show-ref --verify --quiet "refs/tags/lite-v$app_version"; then
-            echo "Lite 版本已发布，请递增 APP_VERSION" >&2
-            exit 1
+            if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ]; then
+              echo "Lite 版本已发布，同版本重打包需手动运行构建" >&2
+              exit 1
+            fi
+            echo "OLD_TAG_SHA=$(git rev-parse "refs/tags/lite-v$app_version")" >> "$GITHUB_ENV"
           fi
           echo "SOURCE_COMMIT=$(git rev-parse HEAD)" >> $GITHUB_ENV
           echo "frontend_version=$frontend_version" >> "$GITHUB_OUTPUT"
@@ -376,9 +379,17 @@ jobs:
       - name: Publish verified Lite images
         env:
           HUB_USER: ${{ secrets.DOCKER_USERNAME }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FRONTEND_TAG: lite-${{ steps.release_version.outputs.frontend_version }}
+          FRONTEND_REVISION: ${{ steps.payloads.outputs.frontend_revision }}
         run: |
           set -euo pipefail
           [[ "$HUB_USER" == jxxghp ]]
+          # 双架构验证期间若源码、前端或目标标签已变更，停止发布过期镜像。
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/lite" --jq .sha)" = "$SOURCE_COMMIT"
+          test "$(gh api "repos/jxxghp/MoviePilot-Frontend/commits/$FRONTEND_TAG" --jq .sha)" = "$FRONTEND_REVISION"
+          remote_tag=$(git ls-remote origin "refs/tags/lite-v$app_version" | cut -f1)
+          test "$remote_tag" = "${OLD_TAG_SHA:-}"
           repos=("docker.io/$HUB_USER/moviepilot-lite" ghcr.io/jxxghp/moviepilot-lite)
           for repo in "${repos[@]}"; do
             sources=()
@@ -408,8 +419,14 @@ jobs:
           RELEASE_COMMIT: ${{ steps.release_snapshot.outputs.release_commit }}
         run: |
           tag_name="lite-v${{ env.app_version }}"
-          git tag "$tag_name" "$RELEASE_COMMIT"
-          git push origin "refs/tags/${tag_name}"
+          ref="refs/tags/$tag_name"
+          if [ -n "${OLD_TAG_SHA:-}" ]; then
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            git push --force-with-lease="$ref:$OLD_TAG_SHA" origin "$RELEASE_COMMIT:$ref"
+          else
+            git tag "$tag_name" "$RELEASE_COMMIT"
+            git push origin "refs/tags/${tag_name}"
+          fi
 
       - name: Publish Release
         env:
