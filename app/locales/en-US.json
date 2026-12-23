@@ -168,26 +168,9 @@
     }
   },
   "messages": {
-    "不支持的 Agent 历史协议版本": "Unsupported Agent history protocol version",
-    "Agent 历史协议版本 2 尚未启用": "Agent history protocol version 2 is not enabled",
-    "新增历史字段必须显式协商版本 2": "New history fields require explicit version 2 negotiation",
-    "版本 2 的按钮回调尚未接入": "Version 2 choice callbacks are not implemented yet",
-    "版本 2 需要严格按钮回调参数": "Version 2 requires a valid button callback request",
-    "版本 2 需要严格轮次与实例参数": "Version 2 requires valid turn and instance parameters",
-    "准备历史必须显式协商版本 2": "Preparing history requires explicit version 2 negotiation",
-    "会话不存在或无权操作": "The conversation does not exist or you do not have permission to modify it",
-    "会话历史已变化，请重新读取": "The conversation history has changed; read it again",
-    "输入回执查询必须显式协商版本 2": "Querying input receipts requires explicit version 2 negotiation",
-    "版本 2 需要精确展示版本前置条件": "Version 2 requires exact display version preconditions",
-    "会话实例已变化，请重新读取": "The conversation instance has changed; read it again",
-    "展示版本已变化，请重新读取": "The display version has changed; read it again",
-    "保存此会话需要实例及展示版本前置条件": "Saving this conversation requires instance and display version preconditions",
-    "输入身份已绑定另一组执行参数": "This input identity is already bound to different request parameters",
-    "版本 2 的业务发送尚未接入": "Version 2 business submission is not implemented yet",
     "音乐功能已关闭": "Music is disabled",
     "整理任务已清理": "The organization task has been cleared",
     "暂无到期订阅，无需搜索": "No subscriptions are due for search",
-    "调用工具失败": "Tool call failed",
     "无效的媒体来源": "Invalid media source",
     "该媒体来源不支持此音乐接口": "This media source is not supported by this music endpoint",
     "媒体来源和媒体 ID 必须同时提供": "Media source and media ID must be provided together",
@@ -233,8 +216,6 @@
     "通知配置保存失败": "Failed to save notification configuration",
     "通知配置已保存，但缓存同步失败，请重试": "Notification configuration was saved, but cache synchronization failed. Please try again",
     "该选择已失效，请重新发起选择": "This selection has expired. Please start the selection again",
-    "会话不存在或无权访问": "The conversation does not exist or you do not have access",
-    "会话保存失败": "Failed to save conversation",
     "后台服务不存在": "Background service does not exist",
     "当前管理用户缺少可审计身份": "The current administrator does not have an auditable identity",
     "人工复核任务不存在": "The manual review task does not exist",
@@ -277,15 +258,8 @@
     "数据库备份过期天数必须是大于等于 0 的整数": "Database backup retention days must be an integer greater than or equal to 0",
     "数据库备份最大保留份数必须是大于等于 0 的整数": "The maximum number of database backups must be an integer greater than or equal to 0",
     "记录不存在": "Record does not exist",
-    "MoviePilot智能助手未启用": "MoviePilot Assistant is not enabled",
     "整理记录不存在": "Organization record does not exist",
     "未提供有效的整理记录": "No valid organization record was provided",
-    "请配置LLM提供商和模型": "Please configure the LLM provider and model",
-    "请先配置 LLM 模型": "Please configure the LLM model first",
-    "请先启用智能助手": "Please enable Assistant first",
-    "请先配置 LLM API Key": "Please configure the LLM API Key first",
-    "模型响应为空": "Model response is empty",
-    "LLM 调用超时": "LLM call timed out",
     "刮削路径无效": "Scraping path is invalid",
     "指定媒体ID时必须同时指定媒体数据源": "The media source must be specified together with the media ID",
     "媒体ID格式无效": "Invalid media ID format",
@@ -297,8 +271,6 @@
     "刮削路径不存在": "Scraping path does not exist",
     "保存成功": "Saved successfully",
     "保存失败": "Failed to save",
-    "保存MCP配置成功": "MCP configuration saved successfully",
-    "保存MCP配置失败": "Failed to save MCP configuration",
     "参数错误": "Invalid parameters",
     "未配置媒体服务器": "Media server is not configured",
     "未找到播放地址": "Playback URL not found",
@@ -514,12 +486,10 @@
     "整理任务暂时无法重试，请稍后重试": "The organization task cannot be retried right now. Try again later",
     "订阅分类设置无效，请重新选择分类后重试": "The subscription classification is invalid. Select it again and try again",
     "订阅操作失败，请刷新后重试": "The subscription operation failed. Refresh and try again",
-    "智能助手执行失败，请稍后重试": "Assistant execution failed. Try again later",
     "消息处理失败，请稍后重试": "Message processing failed. Try again later",
     "消息验证失败，请稍后重试": "Message verification failed. Try again later",
     "附件读取失败，请稍后重试": "Attachment could not be read. Try again later",
     "搜索失败，请稍后重试": "Search failed. Try again later",
-    "MCP 服务测试失败，请检查服务配置后重试": "The MCP service test failed. Check the service configuration and try again",
     "没有可发送的浏览器通知": "No browser notification subscriptions are available",
     "未配置有效的 WebPush VAPID 公钥": "No valid WebPush VAPID public key is configured",
     "消息发送失败，请检查浏览器通知权限后重试": "Message delivery failed. Check browser notification permissions and try again",
@@ -562,7 +532,6 @@
     "字幕下载链接签名无效": "Subtitle download URL signature is invalid",
     "字幕站点信息不存在": "Subtitle site information does not exist",
     "附件不存在或已过期": "Attachment does not exist or has expired",
-    "附件超过 32MB，无法发送给智能助手": "The attachment exceeds 32MB and cannot be sent to the assistant",
     "认证票据无效或已过期": "Authentication ticket is invalid or has expired",
     "用户不存在或已禁用": "The user does not exist or has been disabled",
     "用户权限不足": "Insufficient user permissions",
@@ -573,9 +542,6 @@
     "授权失败": "Authorization failed",
     "报文内容为空": "Request payload is empty",
     "配置项不存在": "Configuration item does not exist",
-    "智能助手未启用，请先在系统设置中开启。": "The assistant is not enabled. Enable it in system settings first.",
-    "语音识别失败，请稍后重试。": "Speech recognition failed. Please try again later.",
-    "请输入要发送给智能助手的内容或选择附件。": "Enter content to send to the assistant or choose an attachment.",
     "微信 ClawBot 通知未启用或配置尚未保存，请先保存并启用当前渠道": "WeChat ClawBot notification is not enabled or the configuration has not been saved. Please save and enable this channel first",
     "请输入至少一个有效的站点 ID": "Enter at least one valid site ID",
     "所有订阅搜索完成": "All subscription searches are complete",
@@ -663,7 +629,6 @@
     "插件市场缓存": "Plugin Market Cache",
     "订阅日历缓存": "Subscription Calendar Cache",
     "主动内存回收": "Manual Memory Reclamation",
-    "智能体定时任务": "Agent Scheduled Task",
     "安装版本统计上报": "Installation Version Statistics Report",
     "开始清理数据表 ...": "Starting data table cleanup ...",
     "站点资源刷新完成": "Site resource refresh completed",
@@ -701,9 +666,7 @@
     "目录名不能包含路径分隔符": "Directory names cannot contain path separators",
     "名称不能包含路径分隔符": "Names cannot contain path separators",
     "管理用户只能操作已配置的存储目录": "Management users can only operate within configured storage directories",
-    "Agent 只能浏览已配置的存储目录": "Agents can only browse configured storage directories",
     "无法验证存储对象或对象不在允许范围内": "The storage object could not be verified or is outside the allowed scope",
-    "Agent 只能浏览已验证的存储目录": "Agents can only browse verified storage directories",
     "源文件路径为空": "Source file path is empty",
     "未识别到媒体类型": "Media type could not be identified",
     "站点域名未配置": "Site domain is not configured",
@@ -731,13 +694,7 @@
     "源文件与目标文件不能是同一地址": "The source and destination cannot have the same address.",
     "电影登记不能包含季集信息": "Movie registration cannot include season or episode information.",
     "请登录 MoviePilot 网页账号生成关联码": "Sign in to a MoviePilot web account to generate a linking code",
-    "请登录 MoviePilot 网页账号管理个人 MCP API 密钥": "Sign in to a MoviePilot web account to manage personal MCP API keys",
-    "请使用 MoviePilot 系统管理员账号管理用户 MCP API 密钥": "Use a MoviePilot system administrator account to manage user MCP API keys",
-    "请使用 MoviePilot 系统管理员网页登录会话查看 MCP 审计日志，不支持 API_TOKEN 访问": "Sign in with a MoviePilot system administrator web session to view MCP audit logs; API_TOKEN access is not supported",
-    "请使用 MoviePilot 系统管理员网页账号查看 MCP 审计日志": "Use a MoviePilot system administrator web account to view MCP audit logs",
     "since 必须是有效的 ISO-8601 时间戳": "since must be a valid ISO-8601 timestamp",
-    "MCP 请求来源不受信任": "Untrusted MCP request origin",
-    "个人 MCP API 密钥请求过于频繁，请稍后重试": "Personal MCP API key rate limit exceeded, please retry later",
     "渠道授权服务尚未就绪": "The channel authorization service is not ready",
     "请使用 MoviePilot 系统管理员账号管理渠道授权": "Use a MoviePilot system administrator account to manage channel authorization",
     "目标渠道不存在或尚未启用": "The target channel does not exist or is disabled",
@@ -819,10 +776,6 @@
       "target": "Record {history_id}: {reason}"
     },
     {
-      "source": "已提交 {count} 条旧历史给智能助手处理",
-      "target": "Submitted {count} legacy records to the Assistant"
-    },
-    {
       "source": "消息已发送到 {success_count} 个设备",
       "target": "Message sent to {success_count} devices"
     },
@@ -841,26 +794,6 @@
     {
       "source": "不支持的推荐来源: {source}",
       "target": "Unsupported recommendation source: {source}"
-    },
-    {
-      "source": "工具 '{tool}' 未找到",
-      "target": "Tool '{tool}' was not found"
-    },
-    {
-      "source": "获取工具列表失败: {reason}",
-      "target": "Failed to get tool list: {reason}"
-    },
-    {
-      "source": "获取工具信息失败: {reason}",
-      "target": "Failed to get tool information: {reason}"
-    },
-    {
-      "source": "获取工具Schema失败: {reason}",
-      "target": "Failed to get tool schema: {reason}"
-    },
-    {
-      "source": "测试MCP服务器失败: {reason}",
-      "target": "Failed to test MCP server: {reason}"
     },
     {
       "source": "插件 {plugin} 不存在或未安装",
@@ -893,10 +826,6 @@
     {
       "source": "{path} 不是文件",
       "target": "{path} is not a file"
-    },
-    {
-      "source": "智能助手执行失败: {reason}",
-      "target": "Assistant execution failed: {reason}"
     },
     {
       "source": "无法连接Qbittorrent下载器：{name}",
@@ -1837,10 +1766,6 @@
     {
       "source": "同步媒体服务器 - {name}",
       "target": "Sync Media Server - {name}"
-    },
-    {
-      "source": "调用工具失败: {error}",
-      "target": "Tool call failed: {error}"
     },
     {
       "source": "{name} 执行完成",

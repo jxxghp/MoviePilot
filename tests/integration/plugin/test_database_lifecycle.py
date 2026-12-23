@@ -10,15 +10,11 @@ import logging
 import threading
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
 import app.api.endpoints.plugin as plugin_endpoint
-import app.application.plugin.folders as plugin_folders
-import app.application.plugin.management as plugin_management
-import app.application.plugin.routes as plugin_routes
-import app.application.scheduling as scheduling_module
 import app.db.engine as engine_module
 import app.db.session as session_module
 import app.runtime.extensions.plugin.database as database_module
@@ -115,7 +111,6 @@ def _build_lifecycle(**overrides: Any) -> PluginLifecycle:
         plugin_config=lambda _plugin_id: {},
         auth_checker=lambda _plugin: True,
         clear_modules=lambda _plugin_id: None,
-        clear_tools=lambda: None,
         enable_events=lambda _plugin: None,
         disable_events=lambda _plugin: None,
         runtime_status_writer=lambda _plugin_id, _status: None,
@@ -575,30 +570,6 @@ def test_http_uninstall_stops_the_plugin_before_deleting_its_data(monkeypatch):
     _assert_stop_precedes_deletion(plugin_manager)
 
 
-def test_runtime_uninstall_stops_the_plugin_before_deleting_its_data(monkeypatch):
-    """
-    运行态卸载编排同样先停后删，两条卸载路径的数据删除时机保持一致。
-    """
-    plugin_manager = _uninstall_manager()
-    config = MagicMock()
-    config.get.return_value = ["DemoPluginwork"]
-    config.async_update_atomically = AsyncMock()
-    monkeypatch.setattr(plugin_management, "get_plugin_manager", lambda: plugin_manager)
-    monkeypatch.setattr(
-        plugin_management,
-        "get_configured_system_config",
-        lambda: config,
-    )
-    monkeypatch.setattr(plugin_routes, "remove_plugin_api", MagicMock())
-    monkeypatch.setattr(scheduling_module, "remove_plugin_job", MagicMock())
-    monkeypatch.setattr(plugin_folders, "remove_plugin_from_folders", MagicMock())
-
-    result = asyncio.run(plugin_management.uninstall_plugin_runtime("DemoPluginwork"))
-
-    assert result == {"was_clone": True, "clone_files_removed": True}
-    _assert_stop_precedes_deletion(plugin_manager)
-
-
 def test_uninstall_virtual_instance_also_stops_before_deleting(monkeypatch):
     """
     虚拟实例卸载同样先停后删，force 删除不受插件类注销影响。
@@ -702,7 +673,6 @@ def test_failed_candidate_closes_started_thread_before_releasing_database(stage)
         created[0].thread.join(5)
 
 
-
 def test_failed_candidate_retains_owner_and_blocks_duplicate_initialization():
     """
     候选关闭失败时保留所有权，重试启动不能覆盖旧实例，随后可再次停止。
@@ -752,7 +722,6 @@ def test_failed_candidate_retains_owner_and_blocks_duplicate_initialization():
     release.assert_called_once_with("Candidate")
 
 
-
 @pytest.mark.parametrize("hook", ["close", "stop_service"])
 def test_stop_and_reload_preserve_nonconverged_owner(hook):
     """
@@ -784,7 +753,6 @@ def test_stop_and_reload_preserve_nonconverged_owner(hook):
     assert lifecycle.stop("Demo") is not False
     assert not running
     release.assert_called_once_with("Demo")
-
 
 
 def test_manager_remove_keeps_registry_when_lifecycle_stop_fails():

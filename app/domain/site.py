@@ -34,7 +34,7 @@ def indexer_supports_media_type(indexer: dict[str, Any], media_type: MediaType) 
     if isinstance(declared_media_type, MediaType):
         site_media_type = declared_media_type
     elif isinstance(declared_media_type, str):
-        site_media_type = MediaType.from_agent(declared_media_type)
+        site_media_type = MediaType.from_key(declared_media_type)
     else:
         site_media_type = None
     if site_media_type:
@@ -44,14 +44,14 @@ def indexer_supports_media_type(indexer: dict[str, Any], media_type: MediaType) 
     if not isinstance(categories, dict):
         return media_type != MediaType.MUSIC
 
-    category_key = media_type.to_agent()
+    category_key = media_type.to_key()
     if media_type == MediaType.MUSIC:
         return bool(categories.get(category_key))
 
     declared_category_keys = {
-        item.to_agent()
+        item.to_key()
         for item in (MediaType.MOVIE, MediaType.TV, MediaType.MUSIC)
-        if categories.get(item.to_agent())
+        if categories.get(item.to_key())
     }
     if declared_category_keys:
         return category_key in declared_category_keys

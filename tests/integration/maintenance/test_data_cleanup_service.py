@@ -119,24 +119,6 @@ class FakeCleanupRepository:
         """
         return self._delete("subscribeactivity_empty" if empty else "subscribeactivity_terminal")
 
-    def delete_agent_chats(self, db, cutoff: str, limit: int) -> int:
-        """
-        模拟 Agent 会话删除。
-        """
-        return self._delete("agentchat")
-
-    def delete_agent_invocations(self, db, cutoff: str, limit: int) -> int:
-        """
-        模拟无会话已确认写工具回执的历史清理。
-        """
-        return self._delete("agentinvocation")
-
-    def delete_agent_task_runs(self, db, cutoff: str, limit: int) -> int:
-        """
-        模拟 Agent 运行历史删除。
-        """
-        return self._delete("agenttaskrun")
-
     def delete_subscription_search_tasks(self, db, cutoff: str, limit: int) -> int:
         """
         模拟过期订阅搜索子任务删除。
@@ -176,8 +158,6 @@ def _policy(**overrides) -> CleanupPolicy:
         "subscribe_history_days": 1,
         "subscribe_activity_empty_days": 14,
         "subscribe_activity_days": 90,
-        "agent_chat_days": 1,
-        "agent_task_run_days": 1,
         "outbox_completed_days": 1,
         "outbox_dead_days": 1,
     }
@@ -218,9 +198,6 @@ def test_cleanup_service_owns_batching_report_and_progress() -> None:
         "subscribeactivity_orphans",
         "subscribeactivity_empty",
         "subscribeactivity_terminal",
-        "agentchat",
-        "agentinvocation",
-        "agenttaskrun",
         "subscriptionsearchtask",
         "subscriptionsearchbatch",
         "outbox_completed",

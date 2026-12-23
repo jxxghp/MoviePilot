@@ -129,12 +129,6 @@ class DatabaseWorkerOverloadedError(PersistenceUnavailableError):
     """
 
 
-class AgentChatPersistenceUnavailableError(PersistenceUnavailableError):
-    """
-    AgentChat 持久化服务因关闭或自身容量限制拒绝新写入。
-    """
-
-
 class TMDbException(Exception):
     """
     用于表示TheMovieDB数据源请求失败的跨层异常契约。

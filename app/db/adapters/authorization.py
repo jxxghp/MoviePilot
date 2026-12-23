@@ -13,12 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.application.outbox import OutboxIntent
-from app.application.security.authorization import (
-    AuthorizationUnitOfWork,
-    ChannelAuthorizationConflict,
-    ChannelMember,
-    RuleTaskGrant,
-)
+from app.application.security.authorization import AuthorizationUnitOfWork, ChannelAuthorizationConflict, ChannelMember
 from app.application.security.user import UserSnapshot
 from app.db.adapters.outbox import SqlAlchemyOutboxStager
 from app.db.adapters.user import SqlAlchemyUserRepository
@@ -91,11 +86,11 @@ class SqlAlchemyAuthorizationUnitOfWork:
         """
         return [_snapshot(row) for row in self._members.list()]
 
-    def connection_reference_counts(self, connection_id: str) -> tuple[int, int]:
+    def connection_member_count(self, connection_id: str) -> int:
         """
-        在当前会话读取成员与任务引用数量。
+        在当前会话读取成员引用数量。
         """
-        return self._members.reference_counts(connection_id)
+        return self._members.reference_count(connection_id)
 
     def get(self, member_id: str) -> ChannelMember | None:
         """
@@ -104,22 +99,6 @@ class SqlAlchemyAuthorizationUnitOfWork:
         row = self._members.get(member_id)
         return _snapshot(row) if row else None
 
-    def get_rule_task_grant(self, grant_id: str) -> RuleTaskGrant | None:
-        """
-        按任务授权身份读取原规则权限。
-        """
-        row = self._members.get_rule_task_grant(grant_id)
-        if row is None:
-            return None
-        return RuleTaskGrant(row.id, row.member_id, row.member_version, row.policy_revision, tuple(row.scopes))
-
-    def stage_rule_task_grant(self, grant: RuleTaskGrant) -> None:
-        """
-        在当前事务中暂存推导出的任务授权。
-        """
-        self._members.stage_rule_task_grant(
-            grant.id, grant.member_id, grant.member_version, grant.policy_revision, grant.scopes,
-        )
 
     def find(self, notification_id: str, sender_id: str | tuple[str, ...]) -> ChannelMember | None:
         """

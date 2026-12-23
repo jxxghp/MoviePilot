@@ -75,7 +75,7 @@ class AnnualReportNightEvent(BaseModel):
 
     date: str = Field(..., description="发生日期（YYYY-MM-DD）")
     time: str = Field(..., description="发生时刻（HH:MM）")
-    kind: str = Field(..., description="事件类型（transfer/download/agent_task）")
+    kind: str = Field(..., description="事件类型（transfer/download）")
     title: Optional[str] = Field(default=None, description="关联作品标题（已脱敏，不含路径与种子名）")
     poster_url: Optional[str] = Field(default=None, description="关联作品海报地址")
 
@@ -93,7 +93,6 @@ class AnnualReportNightGuard(BaseModel):
     night_ratio: float = Field(default=0.0, ge=0.0, le=1.0, description="凌晨值守占比（0..1）")
     night_transfers: int = Field(default=0, ge=0, description="凌晨自动整理次数")
     night_downloads: int = Field(default=0, ge=0, description="凌晨自动下载次数")
-    night_agent_runs: int = Field(default=0, ge=0, description="凌晨 AI 定时任务执行次数")
     latest_event: Optional[AnnualReportNightEvent] = Field(default=None, description="凌晨最晚一次值守事件")
 
 
@@ -166,30 +165,6 @@ class AnnualReportTaste(BaseModel):
     library_inventory: Optional[AnnualReportLibraryInventory] = Field(default=None, description="媒体服务器在库总规模")
 
 
-class AnnualReportAgentTool(BaseModel):
-    """
-    AI 助手高频代办能力项。
-    """
-
-    name: str = Field(..., description="工具标识")
-    label: str = Field(..., description="中文能力标签")
-    count: int = Field(..., ge=1, description="成功调用次数")
-
-
-class AnnualReportAgentSummary(BaseModel):
-    """
-    AI 助手年度搭档统计。
-    """
-
-    enabled: bool = Field(default=False, description="年度是否存在 AI 助手活跃记录")
-    sessions: int = Field(default=0, ge=0, description="年度会话数")
-    messages: int = Field(default=0, ge=0, description="年度累计对话消息条数")
-    top_channel: Optional[str] = Field(default=None, description="最常对话渠道")
-    invocations_succeeded: int = Field(default=0, ge=0, description="成功执行的写工具调用次数")
-    top_tools: List[AnnualReportAgentTool] = Field(default_factory=list, description="最常代办能力 TOP 3")
-    task_runs_succeeded: int = Field(default=0, ge=0, description="自主定时任务成功执行次数")
-
-
 class AnnualReportOldestPlugin(BaseModel):
     """
     安装陪伴最久的已启用插件。
@@ -202,17 +177,15 @@ class AnnualReportOldestPlugin(BaseModel):
 
 class AnnualReportEcosystem(BaseModel):
     """
-    AI 助手、下载入口、通知、MCP 接入与插件生态统计。
+    下载入口、通知与插件生态统计。
     """
 
-    agent: AnnualReportAgentSummary = Field(default_factory=AnnualReportAgentSummary, description="AI 助手年度统计")
     top_downloader: Optional[AnnualReportShareItem] = Field(default=None, description="主力下载器")
     top_channel: Optional[AnnualReportShareItem] = Field(default=None, description="最常下单入口")
     messages_sent: int = Field(default=0, ge=0, description="年度向用户发送的通知条数")
     messages_received: int = Field(default=0, ge=0, description="年度接收的用户互动消息数")
     plugins_enabled: int = Field(default=0, ge=0, description="当前已启用插件数")
     oldest_plugin: Optional[AnnualReportOldestPlugin] = Field(default=None, description="陪伴最久的已启用插件")
-    mcp_active_clients: int = Field(default=0, ge=0, description="年度活跃的外部 MCP 接入密钥数（脱敏计数）")
 
 
 class AnnualReportHighlight(BaseModel):
@@ -261,5 +234,5 @@ class AnnualReportData(BaseModel):
     overview: AnnualReportOverview = Field(default_factory=AnnualReportOverview, description="年度自动化战绩总览")
     night_guard: AnnualReportNightGuard = Field(default_factory=AnnualReportNightGuard, description="24 小时与深夜值守统计")
     taste: AnnualReportTaste = Field(default_factory=AnnualReportTaste, description="媒体口味与整理流派")
-    ecosystem: AnnualReportEcosystem = Field(default_factory=AnnualReportEcosystem, description="AI 助手与生态搭配")
+    ecosystem: AnnualReportEcosystem = Field(default_factory=AnnualReportEcosystem, description="下载、消息与插件生态统计")
     verdict: AnnualReportVerdict = Field(..., description="年度画像与片尾演职员表")

@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -13,12 +12,10 @@ from fastapi import HTTPException
 
 from app.adapters.external import server as server_provider
 from app.adapters.web.security import access as access_provider
-from app.application import agenttask as task_provider
 from app.application import image as image_provider
 from app.application import network as network_provider
 from app.application import outbox as outbox_provider
 from app.application.chain import context as chain_provider
-from app.application.messaging import chat as chat_provider
 from app.application.messaging import ingress as ingress_provider
 from app.application.security import auth as auth_provider
 from app.application.security import passkey as passkey_provider
@@ -26,56 +23,11 @@ from app.application.security import user as user_provider
 from app.application.server import lookup as lookup_provider
 from app.application.server import mapping as mapping_provider
 from app.schemas.mapping import MediaMappingMatchQuery
-from app.startup.composition import agent as agent_composition
 from app.startup.composition import chain as chain_composition
 from app.startup.composition import network as network_composition
 from app.startup.composition import outbox as outbox_composition
 from app.startup.composition import security as security_composition
 from app.startup.composition import server as server_composition
-
-
-def test_agent_owner_reset_is_symmetric_and_idempotent(monkeypatch) -> None:
-    """
-    Agent owner 撤销数据上下文、任务执行与两类会话服务。
-    """
-    monkeypatch.setattr(chat_provider, "_configured_agent_chat_service", None)
-    monkeypatch.setattr(chat_provider, "_configured_agent_chat_persistence", None)
-    monkeypatch.setattr(task_provider, "_service", None)
-    data_state: dict[str, object] = {}
-    composition = SimpleNamespace(
-        data=SimpleNamespace(chat=object(), chat_persistence=object()),
-        execution=object(),
-    )
-
-    agent_composition.publish_agent_services(
-        composition,
-        data_context_registrar=lambda data: data_state.update(current=data),
-    )
-    assert chat_provider.get_configured_agent_chat_service() is composition.data.chat
-    assert (
-        chat_provider.get_configured_agent_chat_persistence()
-        is composition.data.chat_persistence
-    )
-    assert task_provider.get_agent_task_execution_service() is composition.execution
-    assert data_state["current"] is composition.data
-
-    def reset_data() -> None:
-        """
-        撤销测试中的 Agent 数据上下文。
-        """
-        data_state.pop("current", None)
-
-    agent_composition.reset_agent_services(data_context_resetter=reset_data)
-    agent_composition.reset_agent_services(data_context_resetter=reset_data)
-
-    assert data_state == {}
-    for getter in (
-        chat_provider.get_configured_agent_chat_service,
-        chat_provider.get_configured_agent_chat_persistence,
-        task_provider.get_agent_task_execution_service,
-    ):
-        with pytest.raises(RuntimeError):
-            getter()
 
 
 def test_security_owner_reset_is_symmetric_and_idempotent(monkeypatch) -> None:
@@ -264,14 +216,6 @@ def test_composition_owner_resets_run_in_reverse_publication_order(monkeypatch) 
 
     for module, names in (
         (
-            agent_composition,
-            (
-                "reset_agent_task_execution",
-                "reset_agent_chat_persistence",
-                "reset_agent_chat_service",
-            ),
-        ),
-        (
             security_composition,
             (
                 "reset_passkey_service",
@@ -303,18 +247,11 @@ def test_composition_owner_resets_run_in_reverse_publication_order(monkeypatch) 
                 lambda *args, _name=name, **kwargs: calls.append(_name),
             )
 
-    agent_composition.reset_agent_services(
-        data_context_resetter=lambda: calls.append("reset_agent_data_context"),
-    )
     security_composition.reset_security_services()
     network_composition.reset_application_network_ports()
     chain_composition.reset_chain_services()
 
     assert calls == [
-        "reset_agent_data_context",
-        "reset_agent_task_execution",
-        "reset_agent_chat_persistence",
-        "reset_agent_chat_service",
         "reset_passkey_service",
         "reset_passkey_challenge_cache",
         "reset_auth_service",

@@ -113,7 +113,6 @@ async def _save_app_notifications(value: object) -> _SchemaResponse[None]:
     return _SchemaResponse(success=True)
 
 
-
 @router.get(
     "/settings/catalog",
     summary='列出系统设置契约',
@@ -138,7 +137,7 @@ async def catalog_settings(
     runtime: HostRuntime = Depends(get_host_runtime),
 ) -> _SchemaResponse[Any]:
     """
-    分页返回轻量设置合同，供 Agent 建立可用设置索引。
+    分页返回轻量设置合同，供客户端建立可用设置索引。
     """
     try:
         data = _settings_service(runtime).catalog(
@@ -195,7 +194,7 @@ async def query_settings(
         Optional[str],
         Query(
             description=(
-                '精确设置键，接受 APP_DOMAIN 或 LLM_MODEL 等 Settings 字段名、Downloaders 或 MediaServers 等 Syst'
+                '精确设置键，接受 APP_DOMAIN 或 WALLPAPER 等 Settings 字段名、Downloaders 或 MediaServers 等 Syst'
                 'emConfigKey 值或枚举名，以及能唯一解析的别名；省略时按列表发现设置。'
             )
         ),

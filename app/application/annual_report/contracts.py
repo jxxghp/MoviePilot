@@ -83,45 +83,6 @@ class LibraryInventoryFact:
 
 
 @dataclass(frozen=True)
-class AgentChatFact:
-    """
-    单条 AI 助手会话索引的轻量统计事实，不包含任何消息正文。
-
-    :param channel: 对话渠道
-    :param message_count: 展示消息计数
-    :param updated_at: 最近更新时间文本
-    """
-
-    channel: str | None
-    message_count: int
-    updated_at: str | None
-
-
-@dataclass(frozen=True)
-class AgentInvocationFact:
-    """
-    单条 AI 助手成功写工具回执的轻量事实。
-
-    :param tool_name: 工具名称
-    :param updated_at: 更新时间文本
-    """
-
-    tool_name: str
-    updated_at: str | None
-
-
-@dataclass(frozen=True)
-class AgentTaskRunFact:
-    """
-    单条 AI 自主定时任务成功运行记录的轻量事实。
-
-    :param started_at: 开始执行时间文本
-    """
-
-    started_at: str | None
-
-
-@dataclass(frozen=True)
 class MessageFact:
     """
     年度通知与消息记录的方向聚合事实。
@@ -189,27 +150,19 @@ class AnnualReportSummarySnapshot:
     :param earliest_record_candidates: 跨多张持久化业务表采样到的最早候选日期文本列表
     :param subscribes_completed: 统计窗口内完结订阅计数
     :param library_inventory: 媒体服务器本地缓存汇总
-    :param agent_chats: 统计窗口内的 AI 助手会话事实列表
-    :param agent_invocations: 统计窗口内的 AI 助手成功写操作事实列表
-    :param agent_task_runs: 统计窗口内的 AI 定时任务成功运行事实列表
     :param messages: 统计窗口内的消息收发汇总
     :param enabled_plugins: 当前已启用插件实例列表
     :param workflow: 工作流运行汇总
     :param site_totals: 站点数据脱敏总量汇总
-    :param mcp_active_clients: 统计窗口内有真实调用记录的 MCP 密钥计数
     """
 
     earliest_record_candidates: tuple[str, ...] = ()
     subscribes_completed: int = 0
     library_inventory: LibraryInventoryFact = field(default_factory=LibraryInventoryFact)
-    agent_chats: tuple[AgentChatFact, ...] = ()
-    agent_invocations: tuple[AgentInvocationFact, ...] = ()
-    agent_task_runs: tuple[AgentTaskRunFact, ...] = ()
     messages: MessageFact = field(default_factory=MessageFact)
     enabled_plugins: tuple[PluginFact, ...] = ()
     workflow: WorkflowFact = field(default_factory=WorkflowFact)
     site_totals: SiteTotalsFact = field(default_factory=SiteTotalsFact)
-    mcp_active_clients: int = 0
 
 
 class AsyncAnnualReportRepository(Protocol):
@@ -223,10 +176,6 @@ class AsyncAnnualReportRepository(Protocol):
         start_text: str,
         end_text: str,
         exact_end_text: str,
-        invocation_start_text: str,
-        invocation_end_text: str,
-        window_start_ts: float,
-        window_end_ts: float,
     ) -> AnnualReportSummarySnapshot:
         """
         读取轻量汇总快照与预聚合计数。
@@ -234,10 +183,6 @@ class AsyncAnnualReportRepository(Protocol):
         :param start_text: 常规本地时间表窗口起点（含）
         :param end_text: 常规本地时间表窗口终点（不含）
         :param exact_end_text: 数据库侧直接 COUNT 聚合使用的精确上界（不含）
-        :param invocation_start_text: UTC 存放表放宽后的起点（含）
-        :param invocation_end_text: UTC 存放表放宽后的终点（不含）
-        :param window_start_ts: 统计窗口起点 Unix 秒（含）
-        :param window_end_ts: 统计窗口终点 Unix 秒（不含）
         :return: 轻量汇总快照
         """
         ...

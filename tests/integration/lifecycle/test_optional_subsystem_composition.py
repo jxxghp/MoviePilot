@@ -1,8 +1,8 @@
 """
 可选子系统按配置装配的合同测试。
 
-Redis 缓存只在启动时选用 Redis 后由缓存组合根接入，智能体对话记忆模型归属智能体模块；
-未使用这些功能的实例不得常驻 redis 客户端库或 langchain_core。
+Redis 缓存只在启动时选用 Redis 后由缓存组合根接入；
+Lite 在源码、配置和 HTTP 路由层面完整移除智能体及其依赖入口。
 """
 
 from __future__ import annotations
@@ -109,9 +109,9 @@ def test_redis_module_reports_restart_when_redis_not_composed(
     assert RedisModule().test() == (False, "缓存类型已改为Redis，重启后生效")
 
 
-def test_legacy_redis_backend_and_conversation_memory_paths_stay_compatible() -> None:
+def test_legacy_redis_backend_paths_stay_compatible() -> None:
     """
-    Redis 后端与对话记忆模型的旧导入路径惰性解析到同一个对象。
+    Redis 后端的旧导入路径惰性解析到同一个对象。
     """
     result = _run_isolated(
         """
@@ -121,14 +121,10 @@ import app.schemas
 import app.sdk.cache
 from app.adapters.cache.backends import RedisBackend as backends_redis
 from app.adapters.cache.redis import RedisBackend
-from app.agent.memory import ConversationMemory
-from app.schemas.agent import ConversationMemory as legacy_memory
 
 print(json.dumps({
     "sdk": app.sdk.cache.RedisBackend is RedisBackend,
     "backends": backends_redis is RedisBackend,
-    "schema_module": legacy_memory is ConversationMemory,
-    "schema_package": app.schemas.ConversationMemory is ConversationMemory,
 }))
 """
     )
@@ -136,6 +132,35 @@ print(json.dumps({
     assert result == {
         "sdk": True,
         "backends": True,
-        "schema_module": True,
-        "schema_package": True,
     }
+
+
+def test_lite_does_not_register_retired_apis_or_configuration() -> None:
+    """
+    Lite 宿主不能通过 REST、协议兼容接口或配置重新开启已经退役的智能体。
+    """
+    result = _run_isolated(
+        """
+import json
+from app.factory import app
+from app.startup.initializers.routers import init_routers
+from app.runtime.config import Settings
+from app.schemas.types import SystemConfigKey, NotificationChannel, MessageType
+
+init_routers(app)
+retired = ("/api/v1/llm", "/api/v1/agent", "/api/v1/message/agent", "/api/v1/mcp", "/api/v1/openai", "/api/v1/anthropic", "/mcp")
+from app.api.routers import API_V1_ROUTER_SPECS
+registered = {f"/api/v1{spec.prefix}{route.path}" for spec in API_V1_ROUTER_SPECS
+              for route in spec.router.routes if hasattr(route, "path")}
+registered.update(route.path for route in app.routes if hasattr(route, "path"))
+assert {"/api/v1/dashboard/schedule2", "/api/v1/github/community"} <= registered
+assert "COMMUNITY_MEDALS_ENABLE" in Settings.model_fields
+paths = sorted(path for path in registered if path == "/api/v1/plugin/runtime/{plugin_id}/data" or
+               any(path == prefix or path.startswith(prefix + "/") for prefix in retired))
+fields = sorted(name for name in Settings.model_fields if name.startswith(("AI_AGENT_", "APP_AGENT_", "AI_RECOMMEND", "LLM_", "MCP_")))
+keys = sorted(item.name for item in SystemConfigKey if item.name.lower().startswith(("aiagent", "agent", "llm", "mcp")))
+print(json.dumps({"paths": paths, "fields": fields, "keys": keys,
+                  "web_agent": hasattr(NotificationChannel, "WebAgent"), "agent_message": hasattr(MessageType, "Agent")}))
+"""
+    )
+    assert result == {"paths": [], "fields": [], "keys": [], "web_agent": False, "agent_message": False}

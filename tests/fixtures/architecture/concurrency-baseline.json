@@ -113,121 +113,6 @@
     },
     "target": "asyncio.to_thread"
   },
-  "app/agent/callback/__init__.py:app.runtime.execution.run_in_threadpool": {
-    "owners": {
-      "StreamingHandler._finalize_current_message": 1,
-      "StreamingHandler._flush": 3
-    },
-    "target": "app.runtime.execution.run_in_threadpool"
-  },
-  "app/agent/callback/__init__.py:asyncio.create_task": {
-    "owners": {
-      "StreamingHandler._start_streaming": 1
-    },
-    "target": "asyncio.create_task"
-  },
-  "app/agent/capabilities/adapter.py:asyncio.to_thread": {
-    "owners": {
-      "AgentServiceAdapter.materialize": 1
-    },
-    "target": "asyncio.to_thread"
-  },
-  "app/agent/lifecycle.py:asyncio.create_task": {
-    "owners": {
-      "AgentLifecycleOwner.close": 1,
-      "AgentLifecycleOwner.initialize": 1
-    },
-    "target": "asyncio.create_task"
-  },
-  "app/agent/llm/discovery.py:asyncio.to_thread": {
-    "owners": {
-      "_ProviderDiscovery._list_models_from_bedrock": 2,
-      "_ProviderDiscovery._load_models_dev_from_disk": 1,
-      "_ProviderDiscovery._write_models_dev_to_disk": 1
-    },
-    "target": "asyncio.to_thread"
-  },
-  "app/agent/mcp.py:asyncio.create_task": {
-    "owners": {
-      "_StdioMcpSession.__aenter__": 1
-    },
-    "target": "asyncio.create_task"
-  },
-  "app/agent/memory/__init__.py:asyncio.create_task": {
-    "owners": {
-      "MemoryManager.initialize": 1
-    },
-    "target": "asyncio.create_task"
-  },
-  "app/agent/middleware/subagents.py:asyncio.create_task": {
-    "owners": {
-      "SubAgentTaskControlMiddleware._run_pipeline": 1,
-      "SubAgentTaskControlMiddleware._start_tasks": 1,
-      "SubAgentTaskControlMiddleware._update_record": 1
-    },
-    "target": "asyncio.create_task"
-  },
-  "app/agent/orchestrator.py:app.runtime.execution.run_in_threadpool": {
-    "owners": {
-      "MoviePilotAgent._deliver_private_channel_message": 1
-    },
-    "target": "app.runtime.execution.run_in_threadpool"
-  },
-  "app/agent/session.py:app.runtime.execution.run_in_threadpool": {
-    "owners": {
-      "_async_finish_processing_status": 1,
-      "_async_start_processing_status": 1
-    },
-    "target": "app.runtime.execution.run_in_threadpool"
-  },
-  "app/agent/session.py:asyncio.create_task": {
-    "owners": {
-      "AgentSessionOwner._schedule_deferred_session_cleanup": 1,
-      "AgentSessionOwner._stop_current_task_locked": 1,
-      "AgentSessionOwner.process_message": 1
-    },
-    "target": "asyncio.create_task"
-  },
-  "app/agent/terminal/manager.py:asyncio.create_task": {
-    "owners": {
-      "_TerminalSessionManager._start_pipe_session": 3,
-      "_TerminalSessionManager._start_pty_session": 2,
-      "_TerminalSessionManager._wait_for_change": 1,
-      "_TerminalSessionManager.start": 2
-    },
-    "target": "asyncio.create_task"
-  },
-  "app/agent/terminal/manager.py:asyncio.to_thread": {
-    "owners": {
-      "_TerminalSessionManager._wait_pty_process": 1
-    },
-    "target": "asyncio.to_thread"
-  },
-  "app/agent/terminal/ownership.py:asyncio.to_thread": {
-    "owners": {
-      "close_terminal_scope": 1
-    },
-    "target": "asyncio.to_thread"
-  },
-  "app/agent/tools/impl/execute_command.py:asyncio.create_task": {
-    "owners": {
-      "ExecuteCommandTool._acquire_command_slot": 2,
-      "ExecuteCommandTool._run_once_with_scope": 4
-    },
-    "target": "asyncio.create_task"
-  },
-  "app/api/dependencies/auth.py:app.runtime.execution.run_in_threadpool": {
-    "owners": {
-      "get_current_user_async": 1
-    },
-    "target": "app.runtime.execution.run_in_threadpool"
-  },
-  "app/api/endpoints/anthropic.py:app.runtime.execution.run_in_threadpool": {
-    "owners": {
-      "_check_auth": 1
-    },
-    "target": "app.runtime.execution.run_in_threadpool"
-  },
   "app/api/endpoints/dashboard.py:app.runtime.execution.run_in_threadpool": {
     "owners": {
       "schedule": 1,
@@ -238,20 +123,6 @@
   "app/api/endpoints/history.py:app.runtime.execution.run_in_threadpool": {
     "owners": {
       "download_history": 1
-    },
-    "target": "app.runtime.execution.run_in_threadpool"
-  },
-  "app/api/endpoints/history.py:asyncio.to_thread": {
-    "owners": {
-      "_grant_manual_identity_authorization": 1,
-      "ai_redo_transfer_history": 1,
-      "batch_ai_redo_transfer_history": 1
-    },
-    "target": "asyncio.to_thread"
-  },
-  "app/api/endpoints/openai.py:app.runtime.execution.run_in_threadpool": {
-    "owners": {
-      "_check_auth": 1
     },
     "target": "app.runtime.execution.run_in_threadpool"
   },
@@ -281,36 +152,6 @@
       "widget_snapshot": 1
     },
     "target": "app.runtime.execution.run_in_threadpool"
-  },
-  "app/application/agenttask.py:asyncio.create_task": {
-    "owners": {
-      "AgentTaskExecutionService._finalize": 1,
-      "AgentTaskExecutionService.claim": 2
-    },
-    "target": "asyncio.create_task"
-  },
-  "app/application/messaging/agent.py:app.runtime.execution.run_in_threadpool": {
-    "owners": {
-      "collect_web_agent_traditional_events": 1,
-      "get_web_agent_upload_dir": 1,
-      "prepare_web_agent_audio_attachment_path_async": 4,
-      "prepare_web_agent_audio_attachment_path_async.cleanup_conversion_output": 1,
-      "save_web_agent_upload": 1
-    },
-    "target": "app.runtime.execution.run_in_threadpool"
-  },
-  "app/application/messaging/agent.py:asyncio.create_task": {
-    "owners": {
-      "WebAgentEventPublisher.__init__": 1
-    },
-    "target": "asyncio.create_task"
-  },
-  "app/application/messaging/agent.py:asyncio.to_thread": {
-    "owners": {
-      "collect_web_agent_traditional_events": 1,
-      "transcribe_web_agent_audio_input": 1
-    },
-    "target": "asyncio.to_thread"
   },
   "app/application/messaging/channel/settings.py:app.runtime.execution.run_in_threadpool_to_completion": {
     "owners": {
@@ -661,13 +502,6 @@
     },
     "target": "asyncio.to_thread"
   },
-  "app/startup/composition/cliagent.py:app.runtime.execution.run_in_threadpool_to_completion": {
-    "owners": {
-      "_close_cli_extensions": 3,
-      "run_cli_agent_request": 2
-    },
-    "target": "app.runtime.execution.run_in_threadpool_to_completion"
-  },
   "app/startup/composition/network.py:asyncio.to_thread": {
     "owners": {
       "_NetworkTestTransportAdapter.websocket": 1
@@ -687,12 +521,6 @@
       "_FileLogAdapter.collect": 1
     },
     "target": "asyncio.to_thread"
-  },
-  "app/startup/initializers/agent.py:app.runtime.execution.run_in_threadpool_to_completion": {
-    "owners": {
-      "AgentInitializer._bind_runtime_data": 1
-    },
-    "target": "app.runtime.execution.run_in_threadpool_to_completion"
   },
   "app/startup/initializers/modules.py:app.runtime.execution.run_in_threadpool_to_completion": {
     "owners": {

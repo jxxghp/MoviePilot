@@ -4,14 +4,12 @@
 
 import asyncio
 import threading
-import time
 from concurrent.futures import Future
 from contextvars import copy_context
 from typing import Any, Callable, TypeVar, cast
 
 from app.foundation.singleton import Singleton
 from app.runtime.execution import OwnedThreadPoolExecutor
-from app.runtime.priority import INTERACTIVE_THREAD_WORKERS, is_interactive
 from app.runtime.settings import get_runtime_setting
 
 _Result = TypeVar("_Result")
@@ -32,7 +30,6 @@ class ThreadHelper(metaclass=Singleton):
         """
         self._lifecycle_lock = threading.RLock()
         self.pool = self._new_pool()
-        self._interactive_pool = self._new_interactive_pool()
 
     @staticmethod
     def _new_pool() -> OwnedThreadPoolExecutor:
@@ -44,15 +41,6 @@ class ThreadHelper(metaclass=Singleton):
             thread_name_prefix="moviepilot-pool",
         )
 
-    @staticmethod
-    def _new_interactive_pool() -> OwnedThreadPoolExecutor:
-        """
-        构造交互保留容量的线程池 owner。
-        """
-        return OwnedThreadPoolExecutor(
-            max_workers=INTERACTIVE_THREAD_WORKERS,
-            thread_name_prefix="moviepilot-interactive",
-        )
 
     def submit(
             self,
@@ -73,7 +61,7 @@ class ThreadHelper(metaclass=Singleton):
             # mypy 严格检查跳过 execution 实现导入，需要在兼容门面恢复 Future 泛型。
             return cast(
                 Future[_Result],
-                (self._interactive_pool if is_interactive() else self.pool).submit(
+                self.pool.submit(
                     context.run, func, *args, **kwargs
                 ),
             )
@@ -99,14 +87,12 @@ class ThreadHelper(metaclass=Singleton):
         避免同一执行组跨 lifespan 同时保留新旧 worker。
         """
         with self._lifecycle_lock:
-            if self.pool.accepting and self._interactive_pool.accepting:
+            if self.pool.accepting:
                 return True
             normal_stopped = self.pool.shutdown_bounded(timeout=0.0)
-            interactive_stopped = self._interactive_pool.shutdown_bounded(timeout=0.0)
-            if not normal_stopped or not interactive_stopped:
+            if not normal_stopped:
                 return False
             self.pool = self._new_pool()
-            self._interactive_pool = self._new_interactive_pool()
             return True
 
     def shutdown(
@@ -120,10 +106,5 @@ class ThreadHelper(metaclass=Singleton):
         :return: 全部任务和 worker 均已终止时返回 True，否则返回 False
         """
         with self._lifecycle_lock:
-            deadline = time.monotonic() + max(0.0, timeout)
-            # 两组执行器先共同封口，再在同一个预算内等待，超时仍保留原 owner。
-            self.pool.shutdown_bounded(timeout=0.0)
-            self._interactive_pool.shutdown_bounded(timeout=0.0)
-            normal_stopped = self.pool.shutdown_bounded(timeout=max(0.0, deadline - time.monotonic()))
-            interactive_stopped = self._interactive_pool.shutdown_bounded(timeout=max(0.0, deadline - time.monotonic()))
-            return bool(normal_stopped and interactive_stopped)
+            stopped = self.pool.shutdown_bounded(timeout=max(0.0, timeout))
+            return bool(stopped)

@@ -47,16 +47,3 @@ class SchedulerMaintenanceOwner(_SchedulerOwnerBase):
             f"分配器归还: {allocator or '未执行'}，"
             f"释放内存: {memory_freed:.2f} MB"
         )
-
-    @staticmethod
-    async def agent_heartbeat() -> None:
-        """
-        智能体心跳唤醒：检查并执行待处理的定时任务
-        """
-        from app.application.agent import get_running_agent_manager
-
-        manager = get_running_agent_manager()
-        if manager is None:
-            logger.debug("智能助手服务未运行，跳过心跳任务")
-            return
-        await manager.heartbeat_check_jobs()

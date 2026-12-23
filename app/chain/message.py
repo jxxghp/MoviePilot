@@ -1,53 +1,25 @@
 """
-外部消息接入、会话管理、交互路由与智能体调用编排。
+外部消息接入、授权与普通命令和媒体交互路由。
 """
 
-import asyncio
-import base64
-import json
-import mimetypes
-import re
-import threading
 import time
 import unicodedata
-import uuid
-from collections.abc import Mapping
-from concurrent.futures import CancelledError as FutureCancelledError
-from concurrent.futures import Future
 from dataclasses import dataclass
-from datetime import datetime
-from functools import partial
 from hashlib import sha256
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol, Tuple, Union
-from urllib.parse import unquote, urlparse
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import app.application.messaging.channel as channel_platform
-from app.application.agent import (
-    get_running_agent_manager,
-    is_audio_input_available,
-    supports_image_input,
-    transcribe_audio,
-)
 from app.application.messaging import router as interaction_router
 from app.application.messaging.ingress import claim_verified_event
 from app.application.messaging.interaction import (
     InteractionContext,
     InteractionDispatch,
-    interaction_key,
     scoped_interaction,
-)
-from app.application.messaging.interaction.agent import (
-    agent_interaction_manager,
-    is_agent_learning_command,
-    parse_agent_choice_callback,
 )
 from app.application.messaging.media import media_interaction_manager
 from app.application.messaging.message import scoped_message_reply
 from app.application.messaging.plugin import PluginInputInteractionHandler
-from app.application.messaging.session import MessageSessionService
 from app.application.messaging.site import site_interaction_manager
-from app.application.messaging.skill import SkillInteractionHandler, skill_interaction_manager
 from app.application.messaging.subscribe import subscribe_interaction_manager
 from app.application.notification import channel_interaction_is_enabled, get_notification_configs
 from app.application.security.authorization import (
@@ -63,9 +35,7 @@ from app.chain.system import SystemChain
 from app.chain.transfer.facade import TransferChain
 from app.domain.admission import AdmissionProof
 from app.runtime.log import logger
-from app.runtime.loop import main_loop_registry
-from app.runtime.tasks import get_task_registry
-from app.schemas.message import IncomingMessage, Message, MessageAttachmentRead
+from app.schemas.message import IncomingMessage, Message
 from app.schemas.notification import ChannelCapabilityManager
 from app.schemas.types import EventType, MessageType, NotificationChannel
 
@@ -73,170 +43,14 @@ if TYPE_CHECKING:
     from app.application.security.user import UserSnapshot
 
 
-def _agent_interaction_parameters(
-        userid: Union[str, int], channel: NotificationChannel, source: str, chat_id: Optional[str],
-) -> dict[str, Any]:
-    """
-    将有明确会话的交互地址传给 Agent 队列，兼容没有会话地址的老入口。
-    """
-    address = interaction_key(userid, channel, source, chat_id)
-    return {"interaction_address": address} if address.conversation or address.thread else {}
-
-class MessageResponsePort(Protocol):
-    """
-    消息链读取附件所需的最小同步 HTTP 响应契约。
-
-    :ivar content: 远程附件的原始字节内容
-    :ivar headers: 附件响应头，用于判断媒体类型及编码
-    """
-
-    content: bytes
-    headers: Mapping[str, str]
-
-    def close(self) -> None:
-        """
-        释放响应与连接资源。
-        """
-        ...
-
-
-class MessageHttpPort(Protocol):
-    """
-    消息链读取远程附件所需的同步 GET 端口。
-    """
-
-    def get(self, url: str, *, timeout: int) -> Optional[MessageResponsePort]:
-        """
-        读取附件响应，并保留无响应与有响应两态。
-
-        :param url: 远程图片或音频附件的完整地址
-        :param timeout: 请求超时秒数
-        :return: 原始附件响应，未取得响应时为 None；调用方读取后负责关闭
-        """
-        ...
-
-
-_message_http_lock = threading.RLock()
-_message_http_port: Optional[MessageHttpPort] = None
-
-
-def configure_message_http_port(http: MessageHttpPort) -> Optional[MessageHttpPort]:
-    """
-    由启动组合根装配消息附件 HTTP 端口，并返回旧实现。
-    """
-    global _message_http_port
-    with _message_http_lock:
-        previous = _message_http_port
-        _message_http_port = http
-        return previous
-
-
-def reset_message_http_port(http: Optional[MessageHttpPort] = None) -> None:
-    """
-    恢复指定消息 HTTP 端口；省略参数时回到未装配状态。
-    """
-    global _message_http_port
-    with _message_http_lock:
-        _message_http_port = http
-
-
-def _message_http_snapshot() -> MessageHttpPort:
-    """
-    读取消息 HTTP 端口快照，未装配时稳定失败。
-    """
-    with _message_http_lock:
-        http = _message_http_port
-    if http is None:
-        raise RuntimeError("消息附件 HTTP 端口尚未由启动组合根装配")
-    return http
-
-
-def _read_message_http(
-    url: str,
-    *,
-    timeout: int = 30,
-) -> tuple[Optional[bytes], Mapping[str, str]]:
-    """
-    读取远程消息附件并在复制所需字段后立即释放响应。
-    """
-    response = _message_http_snapshot().get(url, timeout=timeout)
-    if response is None:
-        return None, {}
-    try:
-        return response.content or None, dict(response.headers)
-    finally:
-        try:
-            response.close()
-        except Exception as err:
-            logger.debug(f"释放消息附件响应失败：{str(err)}")
-
-
 class MessageChain(ChainBase):
     """
     外来消息处理链
     """
 
-    _ai_prefix = "/ai"
-    _no_ai_prefix = "/noai"
     # 用户会话信息按渠道、接入源与用户组合键隔离，旧直接调用保留原始键。
-    _user_sessions: Dict[Union[str, int], tuple[str, datetime]] = {}
     # 会话超时时间（分钟）
-    _session_timeout_minutes: int = 24 * 60
 
-    @staticmethod
-    def _schedule_agent_session_clear(session_id: str, userid: Union[str, int]) -> None:
-        """
-        异步调度 Agent 会话清理，避免同步消息链阻塞在模型资源释放上。
-        """
-        if not session_id:
-            return
-        manager = get_running_agent_manager()
-        if manager is None:
-            return
-        clear_task = None
-        try:
-            clear_task = manager.clear_session(
-                session_id=session_id, user_id=str(userid)
-            )
-            get_task_registry().submit_threadsafe(
-                clear_task,
-                loop=main_loop_registry.require(),
-                owner="chain.message.agent_session_clear",
-            )
-        except Exception as e:
-            if clear_task:
-                clear_task.close()
-            logger.warning(f"调度清理智能体会话失败: {e}")
-
-    def _cleanup_expired_user_sessions(self, current_time: datetime) -> None:
-        """
-        清理超过复用窗口的用户会话映射，并同步释放旧 Agent 实例。
-        """
-        self._message_session_service().cleanup(current_time)
-
-    def _message_session_service(self) -> MessageSessionService:
-        """
-        用类级兼容映射构建可测试的用户会话服务。
-        """
-        def expired(session_id: str, user_key: Union[str, int]) -> None:
-            """
-            映射键只隔离入口，会话回收仍使用真正的渠道用户身份。
-            """
-            user_id = user_key
-            if isinstance(user_key, str) and user_key.startswith("message:"):
-                try:
-                    identity = json.loads(user_key.removeprefix("message:"))
-                    if isinstance(identity, list) and len(identity) == 3 and isinstance(identity[2], str):
-                        user_id = identity[2]
-                except ValueError:
-                    pass
-            self._schedule_agent_session_clear(session_id, user_id)
-
-        return MessageSessionService(
-            sessions=self._user_sessions,
-            timeout_minutes=self._session_timeout_minutes,
-            expired_handler=expired,
-        )
 
     def _plugin_input_interaction_handler(self) -> PluginInputInteractionHandler:
         """
@@ -291,7 +105,7 @@ class MessageChain(ChainBase):
         args.pop("_authenticated_sdk", None)
         source = args.get("source")
         info = self._parse_http_message(source, body, form, args)
-        if not info or info.channel in {NotificationChannel.Web, NotificationChannel.WebAgent}:
+        if not info or info.channel in {NotificationChannel.Web}:
             logger.info(f"HTTP 渠道未产生有效外部消息：source={source}")
             return
         self.process_incoming(info, source)
@@ -416,7 +230,6 @@ class MessageChain(ChainBase):
         proof = getattr(info, "_admission_proof", None)
         if isinstance(proof, AdmissionProof) and not verified_event_claimed and not claim_verified_event(proof, original_message_id):
             return
-        conversation_context = info._conversation_context if verified_event_claimed else ()
         with scoped_admission(proof if isinstance(proof, AdmissionProof) else None):
             self.handle_message(
                 channel=channel,
@@ -433,7 +246,6 @@ class MessageChain(ChainBase):
                 files=files,
                 callback_data=callback_data,
                 conversation_type=getattr(info, "conversation_type", "unknown"),
-                conversation_context=conversation_context,
                 **({"thread_id": info.thread_id} if getattr(info, "thread_id", None) else {}),
             )
 
@@ -456,22 +268,20 @@ class MessageChain(ChainBase):
             callback_data: Optional[str] = None,
             conversation_type: str = "unknown",
             thread_id: Optional[str] = None,
-            conversation_context: tuple[str, ...] = (),
     ) -> None:
         """
         识别消息内容并执行对应操作。
 
         外部渠道中以 ASCII 标点或符号开头的纯文本优先交给插件，避免验证码等插件输入被
-        智能体拦截或写入普通消息历史；斜杠命令和 Web 聊天仍按原路由处理。
+        普通命令抢占或写入普通消息历史；斜杠命令和 Web 聊天仍按原路由处理。
 
-        :param conversation_context: 认证 SDK 消息的会话前文，只传给 Agent 路由
         """
         if not channel_interaction_is_enabled(channel, source):
             return
         text = text or ""
         images = IncomingMessage.MessageImage.normalize_list(images)
         is_special_plugin_text = (
-            channel not in {NotificationChannel.Web, NotificationChannel.WebAgent}
+            channel not in {NotificationChannel.Web}
             and not any((images, audio_refs, files, callback_data))
             and self._is_special_plugin_text(text)
         )
@@ -487,50 +297,12 @@ class MessageChain(ChainBase):
         processing_status = None
         processing_finish_deferred = False
         try:
-            # 语音输入只用于转写为文本，不默认改变回复形式。
+            # 保留附件存在标记，普通文本控制不消费附件消息。
             has_audio_input = bool(audio_refs)
-            if audio_refs:
-                transcript = self._transcribe_audio_refs(audio_refs, channel, source)
-                merged_parts = []
-                seen_parts = set()
-                for item in [text.strip() if text else "", transcript or ""]:
-                    normalized = item.strip()
-                    if not normalized or normalized in seen_parts:
-                        continue
-                    seen_parts.add(normalized)
-                    merged_parts.append(normalized)
-                text = "\n".join(merged_parts).strip()
-                if not text:
-                    self.post_message(
-                        Message(
-                            channel=channel,
-                            source=source,
-                            userid=userid,
-                            username=username,
-                            title="语音识别失败，请稍后重试",
-                            save_history=False, original_chat_id=original_chat_id,
-                        )
-                    )
-                    return
 
-            if self._handle_secret_confirmation_control(
-                    channel=channel,
-                    source=source,
-                    userid=userid,
-                    username=username,
-                    is_channel_admin=is_channel_admin,
-                    text=text,
-                    original_message_id=original_message_id,
-                    original_chat_id=original_chat_id,
-                    images=images,
-                    audio_refs=audio_refs,
-                    files=files,
-                    has_audio_input=has_audio_input,
-            ):
-                return
 
             authorization = get_channel_authorization()
-            channel_managed = authorization is not None and channel not in {NotificationChannel.Web, NotificationChannel.WebAgent}
+            channel_managed = authorization is not None and channel not in {NotificationChannel.Web}
             if channel_managed and authorization is not None:
                 is_channel_admin = authorization.is_admin(channel.value, source, str(userid))
 
@@ -542,16 +314,15 @@ class MessageChain(ChainBase):
                 original_message_id=original_message_id,
                 original_chat_id=original_chat_id,
                 is_channel_admin=is_channel_admin,
-                conversation_context=conversation_context,
             )
 
             is_non_admin_web = (
-                channel in {NotificationChannel.Web, NotificationChannel.WebAgent}
+                channel in {NotificationChannel.Web}
                 and is_channel_admin is False
             )
 
             if is_special_plugin_text and not is_non_admin_web:
-                # 插件验证码等专用输入不进入 Agent、普通历史或传统命令路由。
+                # 插件验证码等专用输入不进入普通历史或传统命令路由。
                 self._dispatch_plugin_text(interaction_context, text, reply_to_message_id)
                 return
 
@@ -573,17 +344,9 @@ class MessageChain(ChainBase):
             ):
                 return
 
-            is_agent_message = self._is_agent_message(
-                context=interaction_context,
-                text=text,
-                callback_data=normalized_callback,
-                images=images,
-                files=files,
-                has_audio_input=has_audio_input,
-            )
 
             # 回调消息不写入普通用户消息历史
-            if normalized_callback is None and not is_agent_message:
+            if normalized_callback is None:
                 self._record_user_message(
                     channel=channel,
                     source=source,
@@ -592,15 +355,10 @@ class MessageChain(ChainBase):
                     text=text,
                 )
 
-            if not is_agent_message:
-                processing_status = self._mark_message_processing_started(
-                    channel=channel,
-                    source=source,
-                    userid=userid,
-                    original_message_id=original_message_id,
-                    original_chat_id=original_chat_id,
-                    text=text,
-                )
+            processing_status = self._mark_message_processing_started(
+                channel=channel, source=source, userid=userid,
+                original_message_id=original_message_id, original_chat_id=original_chat_id, text=text,
+            )
 
             processing_finish_deferred = self._handle_message_core(
                 channel=channel,
@@ -618,7 +376,6 @@ class MessageChain(ChainBase):
                 has_audio_input=has_audio_input,
                 processing_status=processing_status,
                 callback_data=normalized_callback,
-                conversation_context=conversation_context,
                 **({"thread_id": thread_id} if thread_id else {}),
             ) is True
         finally:
@@ -701,7 +458,7 @@ class MessageChain(ChainBase):
         仅在传统媒体交互范围内处理已批准普通成员的文本输入，不进入旧管理会话。
 
         :param context: 本次渠道消息上下文
-        :param text: 去除 /noai 等控制前缀后的交互文本
+        :param text: 当前文本消息
         :param principal: 实时复核后的普通成员权限与归属快照
         :return: 已被传统媒体交互消费时返回 True
         """
@@ -766,81 +523,6 @@ class MessageChain(ChainBase):
             )
         return False
 
-    def _handle_approved_channel_member_text(
-        self, context: InteractionContext, text: str, principal: "UserSnapshot",
-        images: Optional[List[IncomingMessage.MessageImage]], files: Optional[List[IncomingMessage.MessageAttachment]],
-        has_audio_input: bool,
-    ) -> bool:
-        """
-        路由已批准普通成员的文本消息：优先按配置分流受控 Agent 与受控传统媒体交互。
-
-        :param context: 平台消息上下文
-        :param text: 转写后的用户输入文本
-        :param principal: 实时复核后的普通成员权限与归属快照
-        :param images: 归一化图片附件
-        :param files: 文件附件
-        :param has_audio_input: 是否已有语音输入
-        :return: 是否延后结束处理中状态
-        """
-        no_ai_requested, no_ai_text = self._strip_no_ai_prefix(text)
-        if no_ai_requested:
-            if not no_ai_text:
-                self.post_message(Message(
-                    channel=context.channel, source=context.source, userid=context.user_id,
-                    title="请输入要使用传统交互处理的内容", save_history=False,
-                ))
-                return False
-            self._dispatch_member_media_text(context, no_ai_text, principal)
-            return False
-
-        if self._has_ai_prefix(text) or is_agent_learning_command(text):
-            if not self.runtime_config.ai_agent_enable:
-                self.post_message(Message(
-                    channel=context.channel, source=context.source, userid=context.user_id,
-                    title="AI Agent 未启用，请联系管理员。", save_history=False,
-                ))
-                return False
-            return self._handle_ai_message(
-                text=text, channel=context.channel, source=context.source or "", userid=context.user_id,
-                username=context.username or "", is_channel_admin=False,
-                original_message_id=context.original_message_id, original_chat_id=context.original_chat_id,
-                images=images, files=files, has_audio_input=has_audio_input,
-                conversation_context=context.conversation_context,
-            )
-
-        media_attempted = False
-        if media_interaction_manager.get_by_user(
-            context.user_id, context.channel, context.source, context.original_chat_id,
-        ) is not None:
-            media_attempted = True
-            if self._dispatch_member_media_text(context, text, principal):
-                return False
-
-        if self.runtime_config.ai_agent_enable and (
-            self.runtime_config.ai_agent_global or images or files or has_audio_input
-        ):
-            return self._handle_ai_message(
-                text=text, channel=context.channel, source=context.source or "", userid=context.user_id,
-                username=context.username or "", is_channel_admin=False,
-                original_message_id=context.original_message_id, original_chat_id=context.original_chat_id,
-                images=images, files=files, has_audio_input=has_audio_input,
-                conversation_context=context.conversation_context,
-            )
-
-        if text and not media_attempted and self._dispatch_member_media_text(context, text, principal):
-            return False
-
-        if self.runtime_config.ai_agent_enable:
-            self.post_message(Message(
-                channel=context.channel, source=context.source, userid=context.user_id,
-                title="请使用 /ai 加上要执行的操作。", save_history=False,
-            ))
-        elif images or files or has_audio_input:
-            self.post_message(Message(
-                channel=context.channel, source=context.source, userid=context.user_id,
-                title="AI Agent 未启用，请联系管理员。", save_history=False,
-            ))
-        return False
 
     def _handle_channel_member_message(
         self, context: InteractionContext, text: str, callback_data: Optional[str],
@@ -848,11 +530,11 @@ class MessageChain(ChainBase):
         has_audio_input: bool,
     ) -> Optional[bool]:
         """
-        受控处理普通及待审批成员消息，隔离旧管理会话并按配置分流 Agent 与传统媒体交互。
+        受控处理普通及待审批成员消息，媒体回调始终按成员实时权限执行。
 
         :param context: 平台消息上下文及刚复核的管理员标记
         :param text: 转写后的本次输入
-        :param callback_data: 仅批准的 Agent 选项回调交给后续路由，媒体回调按成员能力执行
+        :param callback_data: 媒体交互的结构化回调载荷
         :param images: 归一化图片附件
         :param files: 文件附件
         :param has_audio_input: 是否已有语音输入
@@ -861,8 +543,6 @@ class MessageChain(ChainBase):
         if context.is_channel_admin:
             return None
         if callback_data is not None:
-            if parse_agent_choice_callback(callback_data) is not None:
-                return None
             if _MediaInteractionChain.parse_callback(callback_data) is None:
                 self.post_message(Message(
                     channel=context.channel, source=context.source, userid=context.user_id,
@@ -878,25 +558,8 @@ class MessageChain(ChainBase):
         if not ok:
             return False
         if principal is not None:
-            return self._handle_approved_channel_member_text(
-                context, text, principal, images, files, has_audio_input,
-            )
-
-        if not self.runtime_config.ai_agent_enable:
-            self.post_message(Message(channel=context.channel, source=context.source, userid=context.user_id,
-                                      title="AI Agent 未启用，请联系管理员。", save_history=False, original_chat_id=context.original_chat_id))
-            return False
-        if not (self.runtime_config.ai_agent_global or self._has_ai_prefix(text)
-                or is_agent_learning_command(text) or images or files or has_audio_input):
-            self.post_message(Message(channel=context.channel, source=context.source, userid=context.user_id,
-                                      title="请使用 /ai 加上要执行的操作。", save_history=False, original_chat_id=context.original_chat_id))
-            return False
-        return self._handle_ai_message(
-            text=text, channel=context.channel, source=context.source or "", userid=context.user_id,
-            username=context.username or "", is_channel_admin=False, original_message_id=context.original_message_id,
-            original_chat_id=context.original_chat_id, images=images, files=files, has_audio_input=has_audio_input,
-            conversation_context=context.conversation_context,
-        )
+            self._dispatch_member_media_text(context, text, principal)
+        return False
 
     def _handle_channel_authorization(
         self, channel: NotificationChannel, source: str, userid: Union[str, int],
@@ -906,7 +569,7 @@ class MessageChain(ChainBase):
         allow_plugin_input: bool = False,
     ) -> bool:
         """
-        在语音、传统交互和 Agent 执行前处理申请并统一检查渠道成员状态。
+        在命令和媒体交互前处理申请并统一检查渠道成员状态。
 
         缺失或待审批成员的 ASCII 标点/符号开头纯文本可继续交给插件消息入口；其它未授权消息
         仍只收到申请入口。已授权普通成员不能执行传统管理命令。
@@ -915,7 +578,7 @@ class MessageChain(ChainBase):
         :return: 已处理授权控制或拒绝本次消息时返回 True
         """
         service = get_channel_authorization()
-        if service is None or channel in {NotificationChannel.Web, NotificationChannel.WebAgent}:
+        if service is None or channel in {NotificationChannel.Web}:
             return False
         value = (callback_data or text).strip()
         if value.startswith("CALLBACK:"):
@@ -936,7 +599,7 @@ class MessageChain(ChainBase):
                 self.post_message(Message(channel=channel, source=source, userid=userid,
                                           title=labels[member.status], original_chat_id=original_chat_id, save_history=False))
                 if member.status == "pending" and first_request:
-                    self.post_message(Message(mtype=MessageType.Agent,
+                    self.post_message(Message(mtype=MessageType.Manual,
                                               title="有新的渠道授权申请", text=f"{username} · {source}\n请打开用户管理右下角的渠道授权处理。", save_history=False))
                 return True
             if policy and policy.admission in {"rules", "open"} and not (member and member.status == "approved"):
@@ -953,18 +616,6 @@ class MessageChain(ChainBase):
                     service, channel, source, userid, username, text, value, bool(callback_data), original_chat_id,
                 ):
                     return True
-                if member is None or member.status == "pending":
-                    # manual / manual_rules connections must not route unauthorized users into
-                    # public Agent inference unless a rule grants agent_chat or schedule.
-                    if self._can_offer_public_agent_reply(text, callback_data) and (
-                        policy is None
-                        or bool(
-                            service.context_scopes(config, str(userid))
-                            & {"agent_chat", "schedule"}
-                        )
-                    ):
-                        # 公共资料继续允许查询，业务 API 仍在执行边界要求已批准授权。
-                        return False
                 self.post_message(Message(
                     channel=channel, source=source, userid=userid, original_chat_id=original_chat_id, title="此操作需要管理员授权",
                     text="点击申请使用，或发送“申请使用”。批准后重新发送要执行的操作。",
@@ -972,16 +623,9 @@ class MessageChain(ChainBase):
                 ))
                 return True
             principal = service.principal(member.id)
-            no_ai_requested, _ = self._strip_no_ai_prefix(value)
-            traditional_command = (
-                value.startswith("/")
-                and not self._has_ai_prefix(value)
-                and not is_agent_learning_command(value)
-                and not no_ai_requested
-            )
+            traditional_command = value.startswith("/")
             traditional_callback = (
                 bool(callback_data or text.startswith("CALLBACK:"))
-                and parse_agent_choice_callback(value) is None
                 and _MediaInteractionChain.parse_callback(value) is None
             )
             if (traditional_command or traditional_callback) and not principal.is_superuser:
@@ -1025,39 +669,22 @@ class MessageChain(ChainBase):
         """
         为尚未批准的成员执行规则或开放准入。
 
-        开放准入允许公共 Agent 对话。已具备定时任务权限的规则继续提供 Agent 入口。
+        开放准入和规则准入继续使用各自的媒体能力范围。
         """
-        config = service.notification(channel.value, source)
+        service.notification(channel.value, source)
         if pending:
-            can_use_agent = self._can_offer_public_agent_reply(text, callback_data) and bool(
-                service.context_scopes(config, str(userid)) & {"agent_chat", "schedule"}
-            )
             if self._handle_contextual_media(
                 service, channel, source, userid, username, text, value, bool(callback_data), original_chat_id,
-                allow_implicit_search=not can_use_agent,
             ):
                 return True
-            if can_use_agent:
-                return False
         self.post_message(Message(
             channel=channel, source=source, userid=userid, original_chat_id=original_chat_id,
             title=("此操作需要符合当前连接的审批规则。" if admission == "rules"
-                   else "此连接开放公共 AI 对话、搜索、订阅和下载，其他操作需要相应授权。"),
+                   else "此连接开放搜索、订阅和下载，其他操作需要相应授权。"),
             save_history=False,
         ))
         return True
 
-    def _can_offer_public_agent_reply(self, text: str, callback_data: str | None) -> bool:
-        """
-        保留待审批成员可用的公共 Agent 查询入口，业务能力由 Agent 权限层检查。
-
-        :param text: 当前用户输入
-        :param callback_data: 平台结构化回调
-        :return: 当前输入是否可交给受控 Agent 路由
-        """
-        if not self.runtime_config.ai_agent_enable or callback_data or text.startswith("CALLBACK:"):
-            return False
-        return self._has_ai_prefix(text) or (self.runtime_config.ai_agent_global and not text.startswith("/"))
 
     def _handle_contextual_media(
         self, service: ChannelAuthorizationService, channel: NotificationChannel, source: str,
@@ -1067,7 +694,7 @@ class MessageChain(ChainBase):
         """
         按当前连接的准入范围处理传统媒体交互。
 
-        :param allow_implicit_search: 是否将普通文本交给媒体标题搜索，Agent 接管时关闭
+        :param allow_implicit_search: 是否将普通文本交给媒体标题搜索，未启用时只消费现有媒体会话
         """
         config = service.notification(channel.value, source)
         if not service.context_scopes(config, str(userid)):
@@ -1077,7 +704,7 @@ class MessageChain(ChainBase):
             return media.handle_callback_interaction(
                 value, channel, source, userid, username, original_chat_id=chat_id,
             ) if media.parse_callback(value) else False
-        _, plain = self._strip_no_ai_prefix(text)
+        plain = text
         if plain.startswith("/"):
             return False
         return media.handle_text_interaction(
@@ -1085,62 +712,6 @@ class MessageChain(ChainBase):
             allow_implicit_search=allow_implicit_search,
         )
 
-    def _handle_secret_confirmation_control(
-            self,
-            channel: NotificationChannel,
-            source: str,
-            userid: Union[str, int],
-            username: str,
-            text: Optional[str],
-            original_message_id: Optional[Union[str, int]] = None,
-            original_chat_id: Optional[str] = None,
-            images: Optional[List[IncomingMessage.MessageImage]] = None,
-            audio_refs: Optional[List[str]] = None,
-            files: Optional[List[IncomingMessage.MessageAttachment]] = None,
-            has_audio_input: bool = False,
-            is_channel_admin: Optional[bool] = None,
-    ) -> bool:
-        """
-        将模块支持的确认控制文本交回所属 Agent 会话。
-        """
-        try:
-            config = ChannelAuthorizationService.notification(channel.value, source)
-            supports_confirmation = channel_platform.platform_for_channel(channel.value, provider=config.type).text_confirmation
-        except (ValueError, PermissionError):
-            supports_confirmation = False
-        if not supports_confirmation:
-            return False
-        if str(text or "").strip() not in {"确认", "取消"}:
-            return False
-        if images or audio_refs or files or has_audio_input:
-            return False
-
-        session_info = self._user_sessions.get(self._session_user_key(userid, channel, source, original_chat_id))
-        if not session_info:
-            return False
-        session_id, _ = session_info
-        manager = get_running_agent_manager()
-        if manager is None or not manager.matches_secret_confirmation(
-            session_id,
-            str(userid),
-            channel=channel.value,
-            source=source,
-        ):
-            return False
-        return self._handle_ai_message(
-            text=str(text).strip(),
-            channel=channel,
-            source=source,
-            userid=userid,
-            username=username,
-            is_channel_admin=is_channel_admin,
-            original_message_id=original_message_id,
-            original_chat_id=original_chat_id,
-            images=images,
-            files=files,
-            session_id=session_id,
-            has_audio_input=has_audio_input,
-        )
 
     def _handle_message_core(
             self,
@@ -1160,10 +731,9 @@ class MessageChain(ChainBase):
             is_channel_admin: Optional[bool] = None,
             callback_data: Optional[str] = None,
             thread_id: Optional[str] = None,
-            conversation_context: tuple[str, ...] = (),
     ) -> bool:
         """
-        执行实际消息路由，群前文随自然语言 Agent 请求传递。
+        执行普通命令、媒体会话与插件消息路由。
         """
         text = text or ""
 
@@ -1192,7 +762,7 @@ class MessageChain(ChainBase):
             return False
 
         is_non_admin_web = (
-            channel in {NotificationChannel.Web, NotificationChannel.WebAgent}
+            channel in {NotificationChannel.Web}
             and is_channel_admin is False
         )
 
@@ -1207,23 +777,7 @@ class MessageChain(ChainBase):
         ):
             return False
 
-        no_ai_requested, no_ai_text = self._strip_no_ai_prefix(text)
-        if no_ai_requested:
-            text = no_ai_text
-            if not text:
-                self.post_message(
-                    Message(
-                        channel=channel,
-                        source=source,
-                        userid=userid,
-                        username=username,
-                        title="请输入要使用传统交互处理的内容",
-                        save_history=False, original_chat_id=original_chat_id,
-                    )
-                )
-                return False
-
-        if text.startswith("/") and not self._has_ai_prefix(text) and not is_agent_learning_command(text):
+        if text.startswith("/"):
             if is_non_admin_web:
                 self.post_message(
                     Message(
@@ -1252,51 +806,11 @@ class MessageChain(ChainBase):
             )
             return bool(processing_status)
 
-        if not no_ai_requested and (self._has_ai_prefix(text) or is_agent_learning_command(text)):
-            return self._handle_ai_message(
-                text=text,
-                channel=channel,
-                source=source,
-                userid=userid,
-                username=username,
-                is_channel_admin=is_channel_admin,
-                original_message_id=original_message_id,
-                original_chat_id=original_chat_id,
-                images=images,
-                files=files,
-                has_audio_input=has_audio_input,
-                conversation_context=conversation_context,
-            )
 
         # 最近活动的传统交互会话（按创建时间选择，避免旧会话抢占新输入）
         if self._interaction_router().dispatch_active_text(context, text):
             return False
 
-        if (
-                not no_ai_requested
-                and
-                self.runtime_config.ai_agent_enable
-                and (
-                    self.runtime_config.ai_agent_global
-                    or images
-                    or files
-                    or has_audio_input
-                )
-        ):
-            return self._handle_ai_message(
-                text=text,
-                channel=channel,
-                source=source,
-                userid=userid,
-                username=username,
-                is_channel_admin=is_channel_admin,
-                original_message_id=original_message_id,
-                original_chat_id=original_chat_id,
-                images=images,
-                files=files,
-                has_audio_input=has_audio_input,
-                conversation_context=conversation_context,
-            )
 
         if _MediaInteractionChain().handle_text_interaction(
                 channel=channel,
@@ -1311,24 +825,6 @@ class MessageChain(ChainBase):
         self._publish_user_message(context, text, reply_to_message_id)
         return False
 
-    @classmethod
-    def _strip_no_ai_prefix(cls, text: str) -> Tuple[bool, str]:
-        """
-        解析 /noai 前缀，显式要求本条消息绕过全局智能体。
-        """
-        normalized = (text or "").strip()
-        pattern = rf"^{re.escape(cls._no_ai_prefix)}(?:\s+|[:：]\s*|$)(.*)$"
-        match = re.match(pattern, normalized, re.IGNORECASE | re.DOTALL)
-        if not match:
-            return False, text
-        return True, match.group(1).strip()
-
-    @classmethod
-    def _has_ai_prefix(cls, text: str) -> bool:
-        """
-        判断消息是否使用显式 AI 前缀。
-        """
-        return (text or "").lower().startswith(cls._ai_prefix)
 
     @staticmethod
     def _normalize_callback_data(text: str, callback_data: str | None) -> str | None:
@@ -1361,37 +857,6 @@ class MessageChain(ChainBase):
             return False
         return unicodedata.category(normalized[0])[0] in {"P", "S"}
 
-    def _is_agent_message(
-            self,
-            text: str,
-            callback_data: Optional[str] = None,
-            images: Optional[List[IncomingMessage.MessageImage]] = None,
-            files: Optional[List[IncomingMessage.MessageAttachment]] = None,
-            has_audio_input: bool = False,
-            context: Optional[InteractionContext] = None,
-    ) -> bool:
-        """
-        判断本条消息是否会进入 Agent worker，由 Agent worker 管理 typing 生命周期。
-        """
-        if callback_data:
-            return parse_agent_choice_callback(callback_data) is not None
-        if self._has_ai_prefix(text) or is_agent_learning_command(text):
-            return True
-        if text.startswith("/"):
-            return False
-        if not (
-                self.runtime_config.ai_agent_enable
-                and (
-                    self.runtime_config.ai_agent_global
-                    or images
-                    or files
-                    or has_audio_input
-                )
-        ):
-            return False
-        if context is not None and self._interaction_router().has_pending(context):
-            return False
-        return True
 
     def _mark_message_processing_started(
             self,
@@ -1476,15 +941,6 @@ class MessageChain(ChainBase):
                 ),
             ),
             interaction_router.SessionRoute(
-                name="skills",
-                get_pending=lambda context: skill_interaction_manager.get_by_user(
-                    context.user_id, context.channel, context.source, context.original_chat_id,
-                ),
-                handle_text=interaction_router.adapt_session_text_handler(
-                    lambda **kw: SkillInteractionHandler(messenger=self).handle_text_interaction(**kw)
-                ),
-            ),
-            interaction_router.SessionRoute(
                 name="media",
                 get_pending=lambda context: media_interaction_manager.get_by_user(
                     context.user_id, context.channel, context.source, context.original_chat_id,
@@ -1503,15 +959,6 @@ class MessageChain(ChainBase):
             ),
         ]
 
-        def _dispatch_agent_choice(callback_data: str, context: InteractionContext) -> InteractionDispatch:
-            """
-            消费已匹配的选择回调，仅在 Agent 成功接续时延迟结束处理状态。
-            """
-            defer_processing_finish = self._handle_agent_choice_callback(
-                callback_data=callback_data,
-                context=context,
-            )
-            return InteractionDispatch(handled=True, defer_processing_finish=defer_processing_finish)
 
         def _dispatch_plugin_callback(callback_data: str, context: InteractionContext) -> InteractionDispatch:
             """
@@ -1550,13 +997,6 @@ class MessageChain(ChainBase):
                 ),
             ),
             interaction_router.CallbackRoute(
-                name="skill",
-                matches=lambda data: data.startswith("skills:"),
-                dispatch=interaction_router.adapt_callback_handler(
-                    lambda **kw: SkillInteractionHandler(messenger=self).handle_callback_interaction(**kw)
-                ),
-            ),
-            interaction_router.CallbackRoute(
                 name="site",
                 matches=lambda data: data.startswith("sites:"),
                 dispatch=interaction_router.adapt_callback_handler(
@@ -1583,11 +1023,6 @@ class MessageChain(ChainBase):
                 dispatch=interaction_router.adapt_callback_handler(lambda **kw: SystemChain().handle_update_callback_interaction(**kw)),
             ),
             interaction_router.CallbackRoute(
-                name="agent_choice",
-                matches=lambda data: parse_agent_choice_callback(data) is not None,
-                dispatch=_dispatch_agent_choice,
-            ),
-            interaction_router.CallbackRoute(
                 name="plugin",
                 matches=lambda data: data.startswith("[PLUGIN]"),
                 dispatch=_dispatch_plugin_callback,
@@ -1606,7 +1041,7 @@ class MessageChain(ChainBase):
         """
         处理按钮回调。
 
-        :return: 是否延迟结束处理中状态（Agent 选择回调会等待会话接续）
+        :return: 是否延迟结束处理中状态
         """
         logger.info(f"处理按钮回调：{callback_data}")
         result = self._interaction_router().dispatch_callback(context, callback_data)
@@ -1626,77 +1061,6 @@ class MessageChain(ChainBase):
         )
         return False
 
-    def _handle_agent_choice_callback(
-            self,
-            *,
-            callback_data: str,
-            context: InteractionContext,
-    ) -> bool:
-        """
-        将 Agent 按钮选择回传为同一会话中的下一条用户消息。
-
-        :return: 是否成功接续 Agent 会话；失效、撤权或服务不可用时不延迟结束处理状态
-        """
-        callback = parse_agent_choice_callback(callback_data)
-        if not callback:
-            return False
-
-        authorization = get_channel_authorization()
-        if authorization is not None and context.channel not in {NotificationChannel.Web, NotificationChannel.WebAgent}:
-            try:
-                authorization.resolve(context.channel.value, context.source or "", str(context.user_id))
-            except (PermissionError, ValueError):
-                self.post_message(Message(
-                    channel=context.channel, source=context.source, userid=context.user_id,
-                    original_chat_id=context.original_chat_id, title="当前渠道权限已变化，请重新发起操作",
-                    save_history=False,
-                ))
-                return False
-
-        request_id, option_index = callback
-        resolved = agent_interaction_manager.resolve(
-            request_id=request_id,
-            option_index=option_index,
-            user_id=str(context.user_id),
-            address=interaction_key(context.user_id, context.channel, context.source, context.original_chat_id),
-        )
-        if not resolved:
-            self.post_message(
-                Message(
-                    channel=context.channel,
-                    source=context.source,
-                    userid=context.user_id,
-                    username=context.username,
-                    title="该选择已失效，请重新发起选择",
-                    save_history=False, original_chat_id=context.original_chat_id,
-                )
-            )
-            return False
-
-        request, option = resolved
-        selected_text = option.value
-        self._update_interaction_message_feedback(
-            channel=context.channel,
-            source=context.source or "",
-            original_message_id=context.original_message_id,
-            original_chat_id=context.original_chat_id,
-            title=request.title,
-            prompt=request.prompt,
-            selected_label=option.label,
-        )
-        self._bind_session_id(self._session_user_key(
-            context.user_id, context.channel, context.source, context.original_chat_id,
-        ), request.session_id)
-        return self._handle_ai_message(
-            text=selected_text,
-            channel=context.channel,
-            source=context.source or "",
-            userid=context.user_id,
-            username=context.username or str(context.user_id),
-            is_channel_admin=context.is_channel_admin,
-            session_id=request.session_id,
-            original_chat_id=context.original_chat_id,
-        )
 
     def _update_interaction_message_feedback(
             self,
@@ -1727,56 +1091,6 @@ class MessageChain(ChainBase):
             text=feedback_text,
         )
 
-    @staticmethod
-    def _session_user_key(
-            userid: Union[str, int], channel: NotificationChannel, source: Optional[str],
-            original_chat_id: Optional[str] = None,
-    ) -> str:
-        """
-        以无歧义序列化生成渠道和接入源隔离的会话键，不回退读取旧裸用户绑定。
-
-        :param userid: 渠道内原始用户标识
-        :param channel: 接收消息的渠道
-        :param source: 该渠道的配置实例，未提供时使用空标识
-        :param original_chat_id: 显式原会话，消息入口的作用域同时提供线程
-        :return: 内部会话映射键，不作为发送消息的用户ID
-        """
-        if channel in {NotificationChannel.Web, NotificationChannel.WebAgent}:
-            parts = [channel.value, source or "", str(userid)]
-        else:
-            address = interaction_key(userid, channel, source, original_chat_id)
-            parts = [channel.value, address.instance, address.actor, address.conversation, address.thread]
-        return "message:" + json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
-
-    def _get_or_create_session_id(self, userid: Union[str, int]) -> str:
-        """
-        获取或创建会话ID
-        如果用户上次会话在15分钟内，则复用相同的会话ID；否则创建新的会话ID
-        """
-        resolution = self._message_session_service().resolve(userid)
-        if resolution.reused:
-            logger.info(
-                f"复用会话ID: {resolution.session_id}, 用户: {userid}, "
-                f"距离上次会话: {resolution.inactive_minutes:.1f}分钟"
-            )
-        else:
-            logger.info(f"创建新会话ID: {resolution.session_id}, 用户: {userid}")
-        return resolution.session_id
-
-    def _bind_session_id(self, userid: Union[str, int], session_id: str) -> None:
-        """
-        将用户会话绑定到指定的 session_id，并刷新最后活动时间。
-        """
-        self._message_session_service().bind(userid, session_id)
-
-    def bind_user_session(self, userid: Union[str, int], session_id: str) -> None:
-        """
-        绑定用户与指定智能体会话，供非传统入口复用远程命令状态查询。
-
-        :param userid: 用户 ID
-        :param session_id: 智能体会话 ID
-        """
-        self._bind_session_id(self._session_user_key(userid, NotificationChannel.WebAgent, "web-agent"), session_id)
 
     def _record_user_message(
             self,
@@ -1806,842 +1120,3 @@ class MessageChain(ChainBase):
             text=text,
             action=0,
         )
-
-    def clear_user_session(self, userid: Union[str, int]) -> bool:
-        """
-        清除指定用户的会话信息
-        返回是否成功清除
-        """
-        session_id = self._message_session_service().clear(userid)
-        if session_id:
-            logger.info(f"已清除用户 {userid} 的会话: {session_id}")
-            return True
-        return False
-
-    def remote_clear_session(
-            self,
-            channel: NotificationChannel,
-            userid: Union[str, int],
-            source: Optional[str] = None,
-    ) -> None:
-        """
-        清除用户会话（远程命令接口）
-        """
-        session_id = self._message_session_service().clear(self._session_user_key(userid, channel, source))
-        if session_id:
-            logger.info(f"已清除用户 {userid} 的会话: {session_id}")
-
-        # 如果有会话ID，同时清除智能体的会话记忆
-        if session_id:
-            self._schedule_agent_session_clear(session_id, userid)
-
-            self.post_message(
-                Message(
-                    channel=channel,
-                    source=source,
-                    title="智能体会话已清除，下次将创建新的会话",
-                    userid=userid,
-                    save_history=False,
-                )
-            )
-        else:
-            self.post_message(
-                Message(
-                    channel=channel,
-                    source=source,
-                    title="您当前没有活跃的智能体会话",
-                    userid=userid,
-                    save_history=False,
-                )
-            )
-
-    def remote_stop_agent(
-            self,
-            channel: NotificationChannel,
-            userid: Union[str, int],
-            source: Optional[str] = None,
-    ) -> None:
-        """
-        应急停止当前正在执行的Agent推理（远程命令接口）。
-        与 /clear_session 不同，此命令不会清除会话和记忆，
-        停止后用户仍可继续对话。
-        """
-        # 查找用户的会话ID（不弹出，保留会话）
-        session_info = self._message_session_service().get(self._session_user_key(userid, channel, source))
-        if session_info:
-            session_id, _ = session_info
-            manager = get_running_agent_manager()
-            try:
-                if manager is None:
-                    stopped = False
-                else:
-                    future = asyncio.run_coroutine_threadsafe(
-                        manager.stop_current_task(session_id=session_id),
-                        main_loop_registry.require(),
-                    )
-                    stopped = future.result(timeout=10)
-            except Exception as e:
-                logger.warning(f"停止Agent推理失败: {e}")
-                stopped = False
-
-            if stopped:
-                self.post_message(
-                    Message(
-                        channel=channel,
-                        source=source,
-                        title="智能体推理已应急停止，会话记忆已保留，您可以继续对话",
-                        userid=userid,
-                        save_history=False,
-                    )
-                )
-            else:
-                self.post_message(
-                    Message(
-                        channel=channel,
-                        source=source,
-                        title="当前没有正在执行的智能体任务",
-                        userid=userid,
-                        save_history=False,
-                    )
-                )
-        else:
-            self.post_message(
-                Message(
-                    channel=channel,
-                    source=source,
-                    title="您当前没有活跃的智能体会话",
-                    userid=userid,
-                    save_history=False,
-                )
-            )
-
-    @staticmethod
-    def _format_token_count(value: Optional[int]) -> str:
-        """
-        格式化 token 数量，未报告的用量显示为未知。
-        """
-        return f"{value:,}" if value is not None else "未知"
-
-    @classmethod
-    def _format_session_status_text(cls, status: Dict[str, Any]) -> str:
-        """
-        把会话上下文、模型调用和用量统计转换为用户可读状态。
-        """
-        context_window_tokens = status.get("context_window_tokens")
-        last_input_tokens = status.get("last_input_tokens")
-        if context_window_tokens and status.get("model_call_count"):
-            context_ratio = status.get("last_context_usage_ratio")
-            if (
-                context_ratio is None
-                and status.get("last_input_usage_available") is True
-                and last_input_tokens is not None
-            ):
-                context_ratio = last_input_tokens / context_window_tokens
-            context_usage_text = (
-                f"{cls._format_token_count(last_input_tokens)} / "
-                f"{cls._format_token_count(context_window_tokens)} "
-                f"({context_ratio * 100:.2f}%)"
-                if context_ratio is not None
-                else f"{cls._format_token_count(last_input_tokens)} / "
-                f"{cls._format_token_count(context_window_tokens)}"
-            )
-        else:
-            context_usage_text = "暂无模型调用数据"
-
-        lines = [
-            f"会话ID: {status.get('session_id') or '未知'}",
-            f"执行状态: {'运行中' if status.get('is_processing') else '空闲'}",
-            f"当前模型: {status.get('model') or '未知'}",
-            f"上下文窗口: {cls._format_token_count(context_window_tokens)} tokens",
-            f"最近一次上下文占用: {context_usage_text}",
-        ]
-        if status.get("last_request_estimate_available"):
-            estimated_tokens = status.get("last_estimated_input_tokens")
-            estimated_ratio = status.get("last_estimated_input_ratio")
-            estimate_text = (
-                f"{cls._format_token_count(estimated_tokens)} / "
-                f"{cls._format_token_count(context_window_tokens)}"
-            )
-            if estimated_ratio is not None:
-                estimate_text += f" ({estimated_ratio * 100:.2f}%)"
-            if status.get("last_estimated_over_input_limit"):
-                estimate_text += "，估算已超输入上限"
-            lines.extend(
-                [
-                    f"最终请求估算: {estimate_text}",
-                    "估算组成: "
-                    f"消息 {cls._format_token_count(status.get('last_estimated_message_tokens'))} / "
-                    f"系统 {cls._format_token_count(status.get('last_estimated_system_tokens'))} / "
-                    f"工具 {cls._format_token_count(status.get('last_estimated_tool_tokens'))} / "
-                    f"其中图片固定成本 {cls._format_token_count(status.get('last_estimated_multimodal_tokens'))}",
-                ]
-            )
-            actual_input_tokens = status.get("last_actual_input_tokens")
-            estimate_error_tokens = status.get("last_estimate_error_tokens")
-            if actual_input_tokens is not None and estimate_error_tokens is not None:
-                estimate_error_ratio = status.get("last_estimate_error_ratio")
-                error_text = (
-                    f"实际 {cls._format_token_count(actual_input_tokens)} / "
-                    f"误差 {estimate_error_tokens:+,}"
-                )
-                if estimate_error_ratio is not None:
-                    error_text += f" ({estimate_error_ratio:+.2%})"
-                lines.append(f"估算校准: {error_text}")
-        lines.append(
-            f"最近一次 tokens: 输入 {cls._format_token_count(status.get('last_input_tokens'))} / 输出 {cls._format_token_count(status.get('last_output_tokens'))} / 总计 {cls._format_token_count(status.get('last_total_tokens'))}"
-        )
-        if status.get("last_cache_usage_available"):
-            last_cache_ratio = status.get("last_cache_hit_ratio")
-            lines.append(
-                "最近一次缓存: "
-                f"命中 {cls._format_token_count(status.get('last_cache_read_input_tokens'))} / "
-                f"写入 {cls._format_token_count(status.get('last_cache_write_input_tokens'))} / "
-                f"未命中 {cls._format_token_count(status.get('last_uncached_input_tokens'))}"
-                + (
-                    f" ({last_cache_ratio * 100:.2f}%)"
-                    if last_cache_ratio is not None
-                    else ""
-                ),
-            )
-        if status.get("cache_usage_available"):
-            total_cache_ratio = status.get("total_cache_hit_ratio")
-            lines.append(
-                "当前会话累计缓存: "
-                f"命中 {cls._format_token_count(status.get('total_cache_read_input_tokens'))} / "
-                f"写入 {cls._format_token_count(status.get('total_cache_write_input_tokens'))} / "
-                f"未命中 {cls._format_token_count(status.get('total_uncached_input_tokens'))}"
-                + (
-                    f" ({total_cache_ratio * 100:.2f}%)"
-                    if total_cache_ratio is not None
-                    else ""
-                ),
-            )
-        pending_messages = status.get("pending_messages", 0)
-        queue_capacity = status.get("queue_capacity")
-        pending_text = (
-            f"{pending_messages} / {queue_capacity}"
-            if queue_capacity
-            else str(pending_messages)
-        )
-        lines.extend(
-            [
-                f"当前会话累计 tokens: 输入 {cls._format_token_count(status.get('total_input_tokens'))} / 输出 {cls._format_token_count(status.get('total_output_tokens'))} / 总计 {cls._format_token_count(status.get('total_tokens'))}",
-                f"模型调用次数: {status.get('model_call_count', 0)}",
-                f"排队消息数: {pending_text}",
-                f"最后更新: {status.get('last_updated_at') or '暂无'}",
-            ]
-        )
-        if status.get("queue_rejections"):
-            lines.append(f"排队拒绝次数: {status['queue_rejections']}")
-        if status.get("shutdown_pending"):
-            lines.append("会话状态: 正在停止")
-        return "\n".join(lines)
-
-    def remote_session_status(
-            self,
-            channel: NotificationChannel,
-            userid: Union[str, int],
-            source: Optional[str] = None,
-    ) -> None:
-        """
-        查询当前用户的智能体会话状态。
-        """
-        session_info = self._message_session_service().get(self._session_user_key(userid, channel, source))
-        if not session_info:
-            self.post_message(
-                Message(
-                    channel=channel,
-                    source=source,
-                    title="您当前没有活跃的智能体会话",
-                    userid=userid,
-                    save_history=False,
-                )
-            )
-            return
-
-        session_id, _ = session_info
-        manager = get_running_agent_manager()
-        if manager is None:
-            self.post_message(
-                Message(
-                    channel=channel,
-                    source=source,
-                    title="您当前没有活跃的智能体会话",
-                    userid=userid,
-                    save_history=False,
-                )
-            )
-            return
-        status = manager.get_session_status(session_id=session_id)
-        self.post_message(
-            Message(
-                channel=channel,
-                source=source,
-                title="当前智能体会话状态",
-                text=self._format_session_status_text(status),
-                userid=userid,
-                save_history=False,
-            )
-        )
-
-    def _handle_ai_message(
-            self,
-            text: str,
-            channel: NotificationChannel,
-            source: str,
-            userid: Union[str, int],
-            username: str,
-            original_message_id: Optional[Union[str, int]] = None,
-            original_chat_id: Optional[str] = None,
-            images: Optional[List[IncomingMessage.MessageImage]] = None,
-            files: Optional[List[IncomingMessage.MessageAttachment]] = None,
-            session_id: Optional[str] = None,
-            has_audio_input: bool = False,
-            is_channel_admin: Optional[bool] = None,
-            conversation_context: tuple[str, ...] = (),
-    ) -> bool:
-        """
-        提交智能体任务，保留当前说话人的原始指令与会话参考文本。
-
-        :param conversation_context: 同一来源和群组的临时参考文本
-        """
-        try:
-            if not self.runtime_config.ai_agent_enable:
-                self.post_message(
-                    Message(
-                        channel=channel,
-                        source=source,
-                        userid=userid,
-                        username=username,
-                        title="MoviePilot智能助手未启用，请在系统设置中启用",
-                        save_history=False, original_chat_id=original_chat_id,
-                    )
-                )
-                return False
-
-            manager = get_running_agent_manager()
-            if manager is None:
-                self.post_message(
-                    Message(
-                        channel=channel,
-                        source=source,
-                        userid=userid,
-                        username=username,
-                        title="MoviePilot智能助手服务尚未就绪，请稍后重试",
-                        save_history=False, original_chat_id=original_chat_id,
-                    )
-                )
-                return False
-
-            images = IncomingMessage.MessageImage.normalize_list(images)
-
-            if self._has_ai_prefix(text):
-                # 前缀匹配不区分大小写，但保留原始正文避免改变用户输入内容。
-                user_message = text[len(self._ai_prefix):].strip()
-            else:
-                user_message = text.strip()
-
-            if not user_message and not images and not files:
-                self.post_message(
-                    Message(
-                        channel=channel,
-                        source=source,
-                        userid=userid,
-                        username=username,
-                        title="请输入您的问题或需求",
-                        save_history=False, original_chat_id=original_chat_id,
-                    )
-                )
-                return False
-
-            session_key = self._session_user_key(userid, channel, source, original_chat_id)
-            session_id = session_id or self._get_or_create_session_id(session_key)
-            self._bind_session_id(session_key, session_id)
-
-            # 将可直接输入给 LLM 的附件统一转换为 data URL
-            original_images = images
-            image_data_urls: Optional[list[str]] = None
-            all_files = list(files or [])
-            if images and supports_image_input(
-                    provider=self.runtime_config.llm_provider,
-                    model=self.runtime_config.llm_model,
-            ):
-                image_data_urls = self._download_attachments_to_data_urls(
-                    images, channel, source
-                )
-                if original_images and not image_data_urls and not user_message and not files:
-                    self.post_message(
-                        Message(
-                            channel=channel,
-                            source=source,
-                            userid=userid,
-                            username=username,
-                            title="附件读取失败，请稍后重试",
-                            save_history=False, original_chat_id=original_chat_id,
-                        )
-                    )
-                    return False
-            elif images:
-                image_attachments = self._build_image_attachments(images)
-                if original_images and not image_attachments and not user_message and not files:
-                    self.post_message(
-                        Message(
-                            channel=channel,
-                            source=source,
-                            userid=userid,
-                            username=username,
-                            title="附件读取失败，请稍后重试",
-                            save_history=False, original_chat_id=original_chat_id,
-                        )
-                    )
-                    return False
-                all_files.extend(image_attachments)
-                images = None
-
-            prepared_files = self._prepare_agent_files(
-                session_id=session_id,
-                files=all_files,
-                channel=channel,
-                source=source,
-            )
-            if all_files and not prepared_files and not user_message and not image_data_urls:
-                self.post_message(
-                    Message(
-                        channel=channel,
-                        source=source,
-                        userid=userid,
-                        username=username,
-                        title="文件读取失败，请稍后重试",
-                        save_history=False, original_chat_id=original_chat_id,
-                    )
-                )
-                return False
-
-            process_kwargs: dict[str, Any] = {
-                "session_id": session_id,
-                "user_id": str(userid),
-                "message": user_message,
-                "images": image_data_urls,
-                "files": prepared_files,
-                "channel": channel.value if channel else None,
-                "source": source,
-                "username": username,
-                "is_channel_admin": is_channel_admin,
-                "conversation_context": conversation_context,
-                "original_message_id": str(original_message_id)
-                if original_message_id
-                else None,
-                "original_chat_id": original_chat_id,
-            }
-            if has_audio_input:
-                process_kwargs["has_audio_input"] = True
-            process_kwargs.update(_agent_interaction_parameters(userid, channel, source, original_chat_id))
-            authorization = get_channel_authorization()
-            if authorization is not None and channel not in {NotificationChannel.Web, NotificationChannel.WebAgent}:
-                task_user = authorization.rule_task_principal(channel.value, source, str(userid))
-                if task_user is not None:
-                    process_kwargs.update(
-                        authorization_id=task_user.authorization_id, execution_user_id=task_user.id,
-                        execution_user_identity=task_user.notification_identity, is_channel_admin=False,
-                    )
-            # 在事件循环中处理，并消费跨线程 Future 的失败，避免队列满时静默丢消息。
-            submission_future = asyncio.run_coroutine_threadsafe(
-                manager.process_message(**process_kwargs),
-                main_loop_registry.require(),
-            )
-
-            if submission_future is not None:
-                submission_future.add_done_callback(partial(
-                    self._report_agent_submission_failure, channel=channel, source=source,
-                    userid=userid, username=username, original_message_id=original_message_id,
-                    original_chat_id=original_chat_id,
-                ))
-            return True
-
-        except Exception as e:
-            logger.error(f"处理AI智能体消息失败: {e}", exc_info=True)
-            self.messagehelper.put("智能助手执行失败，请稍后重试", role="system", title="MoviePilot助手", level="error")
-            return False
-
-    def _report_agent_submission_failure(
-        self, completed: Future[Any], *, channel: NotificationChannel, source: str,
-        userid: Union[str, int], username: str, original_message_id: Optional[Union[str, int]],
-        original_chat_id: Optional[str],
-    ) -> None:
-        """
-        消费跨线程消息提交结果并反馈排队或服务错误。
-        """
-        try:
-            completed.result()
-        except BaseException as error:
-            if isinstance(
-                    error,
-                    (asyncio.CancelledError, FutureCancelledError),
-            ):
-                return
-            error_code = getattr(error, "code", None)
-            if error_code == "agent_manager_queue_full":
-                title = "智能助手当前排队已满，请稍后重试"
-            elif error_code == "agent_manager_unavailable":
-                title = "智能助手服务暂不可用，请稍后重试"
-            else:
-                title = "智能助手处理失败，请查看日志"
-            logger.warning(f"Agent 消息提交失败: {error}")
-            try:
-                self.post_message(
-                    Message(
-                        channel=channel,
-                        source=source,
-                        userid=userid,
-                        username=username,
-                        title=title,
-                        original_message_id=original_message_id,
-                        original_chat_id=original_chat_id,
-                        save_history=False,
-                    )
-                )
-            except Exception as report_error:
-                logger.error(f"发送 Agent 提交失败提示失败: {report_error}")
-
-    def _transcribe_audio_refs(
-            self, audio_refs: List[str], channel: NotificationChannel, source: str
-    ) -> Optional[str]:
-        """
-        下载并识别语音消息，仅处理当前已接入的渠道。
-        """
-        if not audio_refs:
-            return None
-        if not is_audio_input_available():
-            logger.warning("音频输入能力未配置或未启用，跳过语音识别")
-            return None
-
-        transcripts = []
-        for audio_ref in audio_refs:
-            try:
-                plan = self._attachment_read_plan("audio", audio_ref, channel, source=source)
-                content = self._execute_attachment_read(plan, source) if plan else None
-                filename = (plan.audio_filename if plan.exact_filename else self._guess_audio_filename(audio_ref, default=plan.audio_filename)) if plan else "input.ogg"
-                if not plan and audio_ref.startswith("http"):
-                    content, _ = _read_message_http(audio_ref)
-                    filename = self._guess_audio_filename(audio_ref)
-
-                if not isinstance(content, bytes) or not content:
-                    logger.warning(
-                        "语音下载失败，跳过识别: channel=%s, source=%s, ref=%s",
-                        channel.value if channel else None,
-                        source,
-                        audio_ref,
-                    )
-                    continue
-
-                transcript = transcribe_audio(
-                    content=content, filename=filename
-                )
-                if transcript:
-                    transcripts.append(transcript)
-                    logger.info(
-                        "语音识别成功: channel=%s, source=%s, ref=%s, text_len=%s",
-                        channel.value if channel else None,
-                        source,
-                        audio_ref,
-                        len(transcript),
-                    )
-            except Exception as err:
-                logger.error(f"语音识别失败: {err}")
-
-        return "\n".join(transcripts).strip() if transcripts else None
-
-    @staticmethod
-    def _guess_audio_filename(audio_ref: str, default: str = "input.ogg") -> str:
-        """
-        根据引用中的扩展名推测音频文件名，便于 STT 服务识别格式。
-        """
-        if not audio_ref:
-            return default
-        raw_ref = unquote(audio_ref).split("?", 1)[0].split("#", 1)[0]
-        match = re.search(
-            r"([^/]+\.(mp3|m4a|wav|ogg|oga|opus|aac|amr|flac|mpga|mpeg|webm))$",
-            raw_ref,
-            flags=re.IGNORECASE,
-        )
-        if match:
-            return match.group(1)
-        return default
-
-    def _download_attachments_to_data_urls(
-            self,
-            attachments: List[IncomingMessage.MessageImage],
-            channel: NotificationChannel,
-            source: str,
-    ) -> Optional[List[str]]:
-        """
-        下载可直接提供给 LLM 的附件内容，并统一转换为 data URL。
-        """
-        normalized_attachments = IncomingMessage.MessageImage.normalize_list(attachments) or []
-        if not normalized_attachments:
-            return None
-        data_urls: list[str] = []
-        for attachment in normalized_attachments:
-            attachment_ref = attachment.ref
-            try:
-                before_count = len(data_urls)
-                if attachment_ref.startswith("data:"):
-                    data_urls.append(attachment_ref)
-                else:
-                    plan = self._attachment_read_plan("image", attachment_ref, channel, source=source)
-                    value = self._execute_attachment_read(plan, source) if plan else None
-                    if isinstance(value, str) and value:
-                        data_urls.append(value)
-                    elif not plan and attachment_ref.startswith("http"):
-                        content, headers = _read_message_http(attachment_ref)
-                        if content:
-                            encoded = base64.b64encode(content).decode()
-                            data_urls.append(f"data:{headers.get('Content-Type', 'image/jpeg')};base64,{encoded}")
-
-                if len(data_urls) > before_count:
-                    logger.info(
-                        "附件读取成功并已转换为 data URL: channel=%s, source=%s, ref=%s, mime_type=%s",
-                        channel.value if channel else None,
-                        source,
-                        attachment_ref,
-                        attachment.mime_type,
-                    )
-            except Exception as err:
-                logger.error(
-                    "附件读取失败，无法转换为 data URL: channel=%s, source=%s, ref=%s, error=%s",
-                    channel.value if channel else None,
-                    source,
-                    attachment_ref,
-                    err,
-                )
-        return data_urls if data_urls else None
-
-    def _build_image_attachments(
-            self, images: List[IncomingMessage.MessageImage]
-    ) -> List[IncomingMessage.MessageAttachment]:
-        """
-        将图片引用转换为附件描述，以便按文件方式交给 Agent 处理。
-        """
-        images = IncomingMessage.MessageImage.normalize_list(images) or []
-        if not images:
-            return []
-
-        attachments = []
-        for index, image in enumerate(images, start=1):
-            image_ref = image.ref
-            if not image_ref:
-                continue
-            name = image.name or self._guess_image_attachment_name(image_ref, index)
-            mime_type = image.mime_type or self._guess_image_mime_type(image_ref, name)
-            attachments.append(
-                IncomingMessage.MessageAttachment(
-                    ref=image_ref,
-                    name=name,
-                    mime_type=mime_type,
-                    size=image.size,
-                )
-            )
-        return attachments
-
-    def _prepare_agent_files(
-            self,
-            session_id: str,
-            files: Optional[List[IncomingMessage.MessageAttachment]],
-            channel: NotificationChannel,
-            source: str,
-    ) -> Optional[List[dict[str, Any]]]:
-        """
-        下载用户上传的附件，落盘到临时目录，并生成 Agent 可消费的文件描述。
-        """
-        if not files:
-            return None
-
-        prepared_files = []
-        for attachment in files:
-            payload = {
-                "name": attachment.name,
-                "mime_type": attachment.mime_type,
-                "size": attachment.size,
-                "ref": attachment.ref,
-                "status": "download_failed",
-            }
-            try:
-                content = self._download_message_file_bytes(
-                    file_ref=attachment.ref,
-                    channel=channel,
-                    source=source,
-                )
-                if not content:
-                    prepared_files.append(payload)
-                    continue
-
-                local_path = self._save_agent_attachment(
-                    session_id=session_id,
-                    filename=attachment.name,
-                    content=content,
-                    mime_type=attachment.mime_type,
-                )
-                payload.update(
-                    {
-                        "local_path": str(local_path),
-                        "status": "ready",
-                    }
-                )
-            except Exception as err:
-                logger.error(f"准备附件上下文失败: {attachment.ref}, error: {err}", exc_info=True)
-                payload["error"] = "附件读取失败，请稍后重试"
-            prepared_files.append(payload)
-
-        return prepared_files or None
-
-    def _download_message_file_bytes(
-            self, file_ref: str, channel: NotificationChannel, source: str
-    ) -> Optional[bytes]:
-        """
-        下载消息附件的原始字节内容。
-        """
-        if not file_ref:
-            return None
-        if file_ref.startswith("data:"):
-            return self._decode_data_url_bytes(file_ref)
-        plan = self._attachment_read_plan("file", file_ref, channel, source=source)
-        if plan is not None:
-            value = self._execute_attachment_read(plan, source)
-            return self._decode_data_url_bytes(value) if isinstance(value, str) else value
-        if file_ref.startswith("http"):
-            content, _ = _read_message_http(file_ref)
-            return content
-        return None
-
-    @staticmethod
-    def _attachment_read_plan(kind: str, reference: str, channel: NotificationChannel, *, source: str | None = None) -> MessageAttachmentRead | None:
-        """
-        让当前平台解释附件协议，未知平台只保留通用 HTTP/data 路径。
-        """
-        # 显式 URI 由唯一声明该 scheme 的模块解释，保留旧混合附件/插件协议。
-        scheme = reference.partition(":")[0]
-        owners = [entry for entry in channel_platform.platform_catalog().providers() if scheme in entry.attachment_schemes]
-        if owners:
-            return owners[0].attachment_reference(kind, reference) if len(owners) == 1 else None
-        provider = None
-        if source:
-            try:
-                provider = ChannelAuthorizationService.notification(channel.value, source).type
-            except PermissionError:
-                pass
-        try:
-            platform = channel_platform.platform_for_channel(channel.value, provider=provider)
-        except ValueError:
-            return None
-        return platform.attachment_reference(kind, reference)
-
-    def _execute_attachment_read(self, plan: MessageAttachmentRead, source: str) -> bytes | str | None:
-        """
-        沿既有模块调度执行下载，不解释平台 URI 或读取其他连接凭据。
-        """
-        if plan.url is not None:
-            content, _ = _read_message_http(plan.url)
-            return content
-        if plan.method is None:
-            return None
-        value = self.run_module(plan.method, source=source, **plan.parameters)
-        if plan.encoding == "base64_jpeg" and isinstance(value, str) and value:
-            return f"data:image/jpeg;base64,{value}"
-        if isinstance(value, (bytes, str)):
-            return value
-        return None
-
-    def _save_agent_attachment(
-            self,
-            session_id: str,
-            filename: Optional[str],
-            content: bytes,
-            mime_type: Optional[str] = None,
-    ) -> Path:
-        """
-        将用户上传文件写入临时目录，并返回本地路径。
-        """
-        safe_name = self._sanitize_attachment_name(filename, mime_type)
-        base_dir = self.runtime_config.temporary_path / "agent_uploads" / session_id
-        base_dir.mkdir(parents=True, exist_ok=True)
-
-        file_id = uuid.uuid4().hex[:8]
-        local_path = base_dir / f"{file_id}_{safe_name}"
-        local_path.write_bytes(content or b"")
-        return local_path
-
-    @staticmethod
-    def _sanitize_attachment_name(
-            filename: Optional[str], mime_type: Optional[str] = None
-    ) -> str:
-        """
-        规范化附件文件名，避免路径穿越和非法字符。
-        """
-        name = Path(filename or "attachment").name
-        name = re.sub(r"[^\w.\-]+", "_", name, flags=re.ASCII).strip("._")
-        if not name:
-            name = "attachment"
-        if "." not in name:
-            mime = (mime_type or "").split(";", 1)[0].strip().lower()
-            default_ext = {
-                "image/jpeg": ".jpg",
-                "image/png": ".png",
-                "image/gif": ".gif",
-                "image/webp": ".webp",
-                "image/bmp": ".bmp",
-                "application/json": ".json",
-                "text/plain": ".txt",
-                "text/markdown": ".md",
-                "text/csv": ".csv",
-            }.get(mime)
-            if default_ext:
-                name = f"{name}{default_ext}"
-        return name
-
-    @staticmethod
-    def _guess_image_attachment_name(image_ref: str, index: int) -> str:
-        """
-        根据图片引用推测附件名。
-        """
-        if not image_ref:
-            return f"image_{index}.jpg"
-        if image_ref.startswith("data:"):
-            mime_part = image_ref[5:].split(";", 1)[0].strip().lower()
-            ext = mimetypes.guess_extension(mime_part) or ".jpg"
-            return f"image_{index}{ext}"
-
-        parsed = urlparse(unquote(image_ref))
-        name = Path(parsed.path).name if parsed.path else ""
-        if name and "." in name:
-            return name
-        return f"image_{index}.jpg"
-
-    @staticmethod
-    def _guess_image_mime_type(image_ref: str, filename: Optional[str]) -> str:
-        """
-        根据图片引用或文件名推测 MIME 类型。
-        """
-        if image_ref and image_ref.startswith("data:"):
-            mime = image_ref[5:].split(";", 1)[0].strip().lower()
-            return mime or "image/jpeg"
-        guessed, _ = mimetypes.guess_type(filename or "")
-        if guessed and guessed.startswith("image/"):
-            return guessed
-        return "image/jpeg"
-
-    @staticmethod
-    def _decode_data_url_bytes(data_url: Optional[str]) -> Optional[bytes]:
-        """
-        将 data URL 解码为原始字节。
-        """
-        if not data_url or not data_url.startswith("data:"):
-            return None
-        try:
-            _, payload = data_url.split(",", 1)
-        except ValueError:
-            return None
-        try:
-            return base64.b64decode(payload)
-        except Exception as e:
-            logger.error(e)
-            return None

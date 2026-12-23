@@ -28,7 +28,6 @@ class ChannelPlatform(Protocol):
     :ivar module_id: 既有模块清单的宿主实现 ID，用于固定解析 owner
     :ivar display_name: 既有模块清单的展示名称
     :ivar attachment_schemes: 由模块拥有的附件 URI scheme
-    :ivar text_confirmation: 是否支持既有确认文本入口
     :ivar cache_reconciliation: 是否有本模块缓存需要生命周期对账
     :ivar provider: 连接平台标识
     :ivar channel: 兼容通知渠道名称
@@ -44,7 +43,6 @@ class ChannelPlatform(Protocol):
     channel: str
     interaction: bool
     attachment_schemes: tuple[str, ...]
-    text_confirmation: bool
     cache_reconciliation: bool
     binding_fields: tuple[str, ...]
 

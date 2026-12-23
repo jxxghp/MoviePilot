@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-从配置源码注释生成 Agent 系统设置来源目录。
+从配置源码注释生成系统设置来源目录。
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ OUTPUT_PATH = (
 SECTION_PATTERN = re.compile(r"^#\s*=+\s*(.+?)\s*=+\s*$")
 SECTION_GROUPS = {
     "基础应用配置": "application",
+    "调度配置": "scheduler",
     "安全认证配置": "authentication",
     "数据库配置": "database",
     "数据库备份配置": "database_backup",
@@ -59,7 +60,6 @@ SECTION_GROUPS = {
     "服务地址配置": "services",
     "个性化": "personalization",
     "插件配置": "plugins",
-    "技能配置": "skills",
     "Github & PIP": "dependencies",
     "GitHub 与 Python 包索引配置": "dependencies",
     "飞书通知配置": "feishu",
@@ -67,7 +67,6 @@ SECTION_GROUPS = {
     "安全配置": "security",
     "工作流配置": "workflow",
     "存储配置": "storage",
-    "AI智能体配置": "ai_agent",
 }
 
 

@@ -24,7 +24,6 @@ def _identity():
     )
 
 
-
 @pytest.mark.parametrize("field,value", [
     ("provider", "discord"), ("identity_namespace", "rebuilt"), ("parser_owner", "OtherModule"),
     ("policy_revision", 3), ("connection_id", "other-connection"),
@@ -51,7 +50,6 @@ def test_processing_rechecks_the_bound_owner_before_parsing(monkeypatch, field, 
     parser.assert_not_called()
 
 
-
 def test_legacy_plugin_parser_cannot_inject_proof_or_reserved_web_identity(monkeypatch):
     """
     旧公开解析 Hook 保留基础消息适配，私有证明会被丢弃，网页身份只能走登录入口。
@@ -74,10 +72,9 @@ def test_legacy_plugin_parser_cannot_inject_proof_or_reserved_web_identity(monke
     process.assert_called_once()
     assert "_authenticated_sdk" not in chain.run_module.call_args.kwargs["args"]
     process.reset_mock()
-    incoming.channel = NotificationChannel.WebAgent
+    incoming.channel = NotificationChannel.Web
     chain.process(b"{}", None, {"source": "legacy"})
     process.assert_not_called()
-
 
 
 @pytest.mark.parametrize("entry", ["http", "sdk"])
@@ -97,7 +94,6 @@ def test_stopped_message_chain_does_not_parse_or_process(entry, monkeypatch):
     else:
         chain.process_platform_payload(body=b"{}", **_identity())
     parser.assert_not_called()
-
 
 
 def test_disabled_http_connection_does_not_fall_back_to_plugin_parser(monkeypatch):

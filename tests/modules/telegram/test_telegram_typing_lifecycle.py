@@ -2,24 +2,19 @@
 验证Telegram 输入状态的启动、续期和结束清理。
 """
 
-import asyncio
 import threading
 import time
-from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import pytest
 
-from app.agent.manager import AgentManager
-from app.agent.session import _async_start_processing_status, _MessageTask
 from app.chain.message import MessageChain
 from app.command import Command, _finish_command_processing_status
 
 # 此用例覆盖运行时惰性导出，静态检查无法解析该公开入口。
 from app.modules.telegram import TelegramModule  # pylint: disable=no-name-in-module
 from app.modules.telegram.telegram import Telegram
-from app.runtime.loop import main_loop_registry
 from app.schemas.types import NotificationChannel
 
 
@@ -408,140 +403,6 @@ def test_finish_command_processing_status_uses_module_interface():
     )
 
 
-def test_async_agent_leaves_processing_status_to_worker():
-    """
-    异步 Agent 消息把处理状态生命周期交给工作任务管理。
-    """
-    chain = MessageChain.__new__(MessageChain)
-    chain.eventmanager = Mock()
-    chain.runtime_config = replace(
-        chain.runtime_config,
-        ai_agent_enable=True,
-    )
-
-    loop = Mock(**{"is_running.return_value": True, "is_closed.return_value": False})
-    with patch.object(main_loop_registry, "require", return_value=loop), patch.object(
-            chain, "_record_user_message"
-    ), patch.object(
-            chain, "_mark_message_processing_started"
-    ) as start_status, patch(
-            "app.chain.message.get_running_agent_manager",
-    ) as get_running_manager, patch(
-            "app.chain.message.asyncio.run_coroutine_threadsafe",
-            side_effect=lambda coro, _loop: (coro.close(), Mock())[1],
-    ), patch.object(
-            chain, "_mark_message_processing_finished"
-    ) as finish_status:
-        process_message = AsyncMock()
-        get_running_manager.return_value.process_message = process_message
-        chain.handle_message(
-            channel=NotificationChannel.Telegram,
-            source="telegram-test",
-            userid="10001",
-            username="tester",
-            text="/ai 搜索电影",
-            original_chat_id="-100",
-        )
-
-    start_status.assert_not_called()
-    finish_status.assert_not_called()
-    process_message.assert_called_once()
-    assert "processing_status" not in process_message.call_args.kwargs
-    assert (
-        process_message.call_args.kwargs["channel"]
-        == NotificationChannel.Telegram.value
-    )
-    assert process_message.call_args.kwargs["source"] == "telegram-test"
-    assert process_message.call_args.kwargs["original_chat_id"] == "-100"
-
-
-def test_agent_manager_starts_processing_status_when_task_runs():
-    """
-    Agent 管理器在任务实际执行时启动处理状态，而非排队时启动。
-    """
-    async def _run():
-        manager = AgentManager()
-        task = _MessageTask(
-            session_id="session-1",
-            user_id="10001",
-            message="第一条",
-            channel=NotificationChannel.Telegram.value,
-            source="telegram-test",
-            original_chat_id="-100",
-        )
-        status = {
-            "channel": NotificationChannel.Telegram.value,
-            "source": "telegram-test",
-            "userid": "10001",
-            "chat_id": "-100",
-            "metadata": {"kind": "typing"},
-        }
-
-        with patch(
-                "app.agent.session._async_start_processing_status",
-                new_callable=AsyncMock,
-                return_value=status,
-        ) as start_status:
-            await manager._start_task_processing_status(task)
-
-        start_status.assert_awaited_once_with(task)
-        assert task.processing_status == status
-
-    asyncio.run(_run())
-
-
-def test_agent_start_processing_status_uses_chain_interface():
-    """
-    Agent 启动处理状态时通过链层接口传递原始消息与会话位置。
-    """
-    async def _run():
-        task = _MessageTask(
-            session_id="session-1",
-            user_id="10001",
-            message="第一条",
-            channel=NotificationChannel.Telegram.value,
-            source="telegram-test",
-            original_message_id="10",
-            original_chat_id="-100",
-        )
-        status = {
-            "channel": NotificationChannel.Telegram.value,
-            "source": "telegram-test",
-            "userid": "10001",
-            "message_id": "10",
-            "chat_id": "-100",
-            "metadata": {"kind": "typing"},
-        }
-        calls = []
-
-        class FakeAgentChain:
-            """
-            记录 processing status 请求的 Agent Chain 替身。
-            """
-
-            def start_message_processing_status(self, **kwargs):
-                """
-                记录请求并返回预设状态。
-                """
-                calls.append(kwargs)
-                return status
-
-        with patch("app.agent.session.AgentChain", FakeAgentChain):
-            result = await _async_start_processing_status(task)
-
-        assert calls == [{
-            "channel": NotificationChannel.Telegram,
-            "source": "telegram-test",
-            "userid": "10001",
-            "message_id": "10",
-            "chat_id": "-100",
-            "text": "第一条",
-        }]
-        assert result == status
-
-    asyncio.run(_run())
-
-
 def test_callback_stops_typing_when_message_handler_returns():
     """
     消息回调处理结束后停止输入反馈，避免保留已完成任务的状态。
@@ -610,99 +471,3 @@ def test_chain_finishes_processing_through_module_interface():
         message_id=None,
         chat_id="-100",
     )
-
-
-def test_agent_manager_finishes_processing_status_after_each_task():
-    """
-    Agent 管理器在每个任务结束后清理该任务的处理状态。
-    """
-    async def _run():
-        manager = AgentManager()
-        status = {
-            "channel": NotificationChannel.Telegram.value,
-            "source": "telegram-test",
-            "userid": "10001",
-            "chat_id": "-100",
-            "metadata": {"kind": "typing"},
-        }
-        task = _MessageTask(
-            session_id="session-1",
-            user_id="10001",
-            message="第一条",
-            processing_status=status,
-        )
-
-        with patch(
-                "app.agent.session._async_finish_processing_status",
-                new_callable=AsyncMock,
-        ) as finish_status:
-            await manager._finish_task_processing_status(task)
-
-        finish_status.assert_awaited_once_with(status, "10001")
-        assert task.processing_status is None
-
-    asyncio.run(_run())
-
-
-def test_agent_worker_starts_and_finishes_each_queued_task():
-    """
-    同一会话队列中的每个任务分别启动和结束处理状态。
-    """
-    async def _run():
-        manager = AgentManager()
-        manager._session_queues["session-1"] = asyncio.Queue()
-        first_status = {
-            "channel": NotificationChannel.Telegram.value,
-            "source": "telegram-test",
-            "userid": "10001",
-            "chat_id": "-100",
-            "metadata": {"kind": "typing", "seq": 1},
-        }
-        second_status = {
-            "channel": NotificationChannel.Telegram.value,
-            "source": "telegram-test",
-            "userid": "10001",
-            "chat_id": "-100",
-            "metadata": {"kind": "typing", "seq": 2},
-        }
-        await manager._session_queues["session-1"].put(_MessageTask(
-            session_id="session-1",
-            user_id="10001",
-            message="第一条",
-            channel=NotificationChannel.Telegram.value,
-            source="telegram-test",
-            original_chat_id="-100",
-        ))
-        await manager._session_queues["session-1"].put(_MessageTask(
-            session_id="session-1",
-            user_id="10001",
-            message="第二条",
-            channel=NotificationChannel.Telegram.value,
-            source="telegram-test",
-            original_chat_id="-100",
-        ))
-
-        with patch(
-                "app.agent.session._async_start_processing_status",
-                new_callable=AsyncMock,
-                side_effect=[first_status, second_status],
-        ) as start_status, patch.object(
-                manager,
-                "_process_message_internal",
-                new_callable=AsyncMock,
-        ), patch(
-                "app.agent.session._async_finish_processing_status",
-                new_callable=AsyncMock,
-        ) as finish_status:
-            manager._session_workers["session-1"] = asyncio.create_task(
-                manager._session_worker("session-1")
-            )
-            await manager._session_queues["session-1"].join()
-            manager._session_workers["session-1"].cancel()
-            await manager._session_workers["session-1"]
-
-        assert start_status.await_count == 2
-        assert finish_status.await_args_list[0].args == (first_status, "10001")
-        assert finish_status.await_args_list[1].args == (second_status, "10001")
-
-    asyncio.run(_run())

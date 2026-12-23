@@ -12,7 +12,6 @@ from alembic.script import ScriptDirectory
 
 from app.db.base import Base
 from app.db.models import load_all_models
-from app.schemas.channel import ChannelSettings
 
 
 def _config(path: Path) -> Config:
@@ -113,16 +112,17 @@ def test_formal_database_upgrades_directly_to_final_resources(tmp_path, monkeypa
         assert connection.exec_driver_sql("SELECT COUNT(*) FROM webpushsubscription").scalar_one() == 0
         table = sa.Table("systemconfig", sa.MetaData(), autoload_with=connection)
         raw = connection.execute(sa.select(table.c.value).where(table.c.key == "ChannelSettings")).scalar_one()
-        settings = ChannelSettings.model_validate(raw)
+        from app.application.messaging.channel.settings import read_channel_resources
+
+        settings = read_channel_resources(raw, None)
         assert settings.notifications["telegram"].rules[1].target == "-100123"
         assert settings.interactions["telegram"].admission == "manual"
         telegram = settings.interactions["telegram"]
         assert telegram.auto_download == "specified"
         assert [rule.target for rule in telegram.auto_download_rules] == ["42", "43"]
         qq = settings.interactions["qq"]
-        assert qq.admission == "manual_rules"
+        assert qq.admission == "manual"
         assert [(rule.kind, rule.target, rule.scopes) for rule in qq.admission_rules] == [
-            ("group", "room", ("schedule",)),
         ]
         voce = settings.interactions["voce"]
         assert [(rule.kind, rule.target, rule.scopes) for rule in voce.admission_rules] == [

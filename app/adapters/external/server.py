@@ -48,7 +48,7 @@ from app.schemas.types import (
     MUSIC_ENTITY_RECORDING,
     MediaType,
     SystemConfigKey,
-    media_type_to_agent,
+    media_type_to_key,
 )
 
 if TYPE_CHECKING:
@@ -2165,7 +2165,7 @@ class MoviePilotServerHelper:
             return None
 
         media_type = cls._normalize_media_type(item.get("type"))
-        mtype = MediaType.from_agent(media_type) if media_type else None
+        mtype = MediaType.from_key(media_type) if media_type else None
         media_source, media_id = resolve_media_identity(media=item)
         if not media_source or not media_id:
             return None
@@ -2201,9 +2201,9 @@ class MoviePilotServerHelper:
     @classmethod
     def _normalize_media_type(cls, media_type: Optional[object]) -> Optional[str]:
         """
-        统一媒体类型，兼容枚举、中文值和 agent 风格字符串。
+        统一媒体类型，兼容枚举、中文值和英文类型名。
         """
-        normalized = media_type_to_agent(media_type)
+        normalized = media_type_to_key(media_type)
         if normalized in {"movie", "tv", "music"}:
             return normalized
         if isinstance(media_type, str):
@@ -2242,9 +2242,9 @@ class MoviePilotServerHelper:
             return media_type
         shareable_types = {MediaType.MOVIE, MediaType.TV, MediaType.MUSIC}
         if mediainfo and mediainfo.type in shareable_types:
-            return mediainfo.type.to_agent()
+            return mediainfo.type.to_key()
         if meta and meta.type in shareable_types:
-            return meta.type.to_agent()
+            return meta.type.to_key()
         if meta and (meta.begin_season is not None or meta.begin_episode is not None):
             return "tv"
         return None

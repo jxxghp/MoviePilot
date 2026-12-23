@@ -83,9 +83,6 @@ GROUP_ALIASES = {
     "site_auth": "site_auth",
     "site_auth_params": "site_auth",
     "站点认证": "site_auth",
-    "ai_agent": "ai_agent",
-    "agent": "ai_agent",
-    "智能体": "ai_agent",
     "custom_identifiers": "recognition_words",
     "自定义识别词": "recognition_words",
     "filter_rules": "filter_rules",
@@ -339,7 +336,7 @@ def _catalog_item(spec: SettingSpec) -> dict[str, Any]:
 
 class SystemSettingsService:
     """
-    提供 Agent 与管理 API 共用的受控系统设置查询和更新。
+    提供 管理 API 的受控系统设置查询和更新。
     """
 
     def __init__(

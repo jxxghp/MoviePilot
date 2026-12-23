@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from fastapi import FastAPI, HTTPException
-from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from starlette.requests import Request
@@ -17,11 +16,9 @@ from starlette.responses import Response
 
 from app.adapters.web.security import access
 from app.api.dependencies import auth as auth_dependencies
-from app.api.endpoints import anthropic as anthropic_endpoint
 from app.api.endpoints import auth as auth_endpoint
 from app.api.endpoints import history as history_endpoint
 from app.api.endpoints import mfa as mfa_endpoint
-from app.api.endpoints import openai as openai_endpoint
 from app.api.endpoints import subscribe as subscribe_endpoint
 from app.api.endpoints import user as user_endpoint
 from app.application.security import auth as auth_service_module
@@ -439,43 +436,6 @@ def test_api_token_reader_prefers_header_and_preserves_query_compatibility():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("endpoint", "credential"),
-    [
-        (
-            openai_endpoint,
-            HTTPAuthorizationCredentials(scheme="Bearer", credentials="api-secret"),
-        ),
-        (anthropic_endpoint, "api-secret"),
-    ],
-)
-async def test_agent_protocol_api_credentials_revalidate_current_identity(
-    monkeypatch,
-    endpoint,
-    credential,
-):
-    """
-    Agent 兼容协议必须保留各自错误结构并拒绝停用账号的 API 凭据。
-    """
-    monkeypatch.setattr(
-        endpoint,
-        "get_api_runtime_config_snapshot",
-        lambda: SimpleNamespace(api_token="api-secret"),
-    )
-    monkeypatch.setattr(
-        endpoint,
-        "validate_api_credential_identity",
-        Mock(side_effect=HTTPException(status_code=401, detail="用户不存在或已禁用")),
-    )
-
-    response = await endpoint._check_auth(credential)
-
-    assert response is not None
-    assert response.status_code == 401
-    assert b'"type":"authentication_error"' in response.body
-
-
-@pytest.mark.asyncio
 async def test_seerr_api_credential_revalidates_before_reading_payload(monkeypatch):
     """
     Seerr 管理员级 Webhook 必须在处理报文前拒绝停用账号身份。
@@ -758,13 +718,6 @@ def test_auth_exchange_sets_resource_cookie():
         "super_user": user.is_superuser,
         "level": token.level,
         "purpose": "resource",
-        # 资源令牌不携带宿主 Agent 的渠道声明
-        "agent_channel": None,
-        "agent_channel_user": None,
-        "agent_authorization_id": None,
-        "agent_operation": None,
-        "agent_method": None,
-        "agent_path": None,
     }
 
 
@@ -843,24 +796,20 @@ def test_auth_providers_response_model_keeps_plugin_clone_source_id():
     assert plugin_provider["remote"]["source_plugin_id"] == "DemoPlugin"
 
 
-def test_access_token_round_trips_agent_channel_claims():
+@pytest.mark.parametrize("purpose", [None, "resource"])
+@pytest.mark.parametrize("claim", ["agent_channel", "agent_authorization_id", "agent_operation"])
+def test_lite_rejects_legacy_delegated_tokens(purpose, claim):
     """
-    宿主 Agent 令牌的渠道声明经签名往返保持不变；只给出其中一项时不写入，普通令牌不携带。
+    旧版委托令牌不能因为 Lite 移除专属字段而降格为普通登录或资源令牌。
     """
-    signed = decode_access_token(create_access_token(
-        userid=1, username="admin", super_user=True,
-        agent_channel="Telegram", agent_channel_user="123456789",
-    ))
-    partial = decode_access_token(create_access_token(
-        userid=1, username="admin", super_user=True, agent_channel="Telegram",
-    ))
-    plain = decode_access_token(create_access_token(userid=1, username="admin", super_user=True))
-    resource = decode_access_token(create_access_token(
-        userid=1, username="admin", super_user=True, purpose="resource",
-        agent_channel="Telegram", agent_channel_user="123456789",
-    ), purpose="resource")
+    import jwt
 
-    assert (signed.agent_channel, signed.agent_channel_user) == ("Telegram", "123456789")
-    assert (partial.agent_channel, partial.agent_channel_user) == (None, None)
-    assert (plain.agent_channel, plain.agent_channel_user) == (None, None)
-    assert (resource.agent_channel, resource.agent_channel_user) == (None, None)
+    from app.runtime.config import settings
+
+    secret = settings.RESOURCE_SECRET_KEY if purpose == "resource" else settings.SECRET_KEY
+    token = jwt.encode({"sub": "1", "username": "admin", "super_user": True,
+                        "purpose": purpose, claim: "legacy"}, secret, algorithm="HS256")
+    from app.application.security.token import TokenValidationError
+
+    with pytest.raises(TokenValidationError):
+        decode_access_token(token, purpose)

@@ -636,7 +636,7 @@ def subscription_added_notification_key(
 
 class SubscriptionQueryPort(Protocol):
     """
-    Chain、Workflow、Agent 和 Application 共用的订阅查询端口。
+    Chain、Workflow 和 Application 共用的订阅查询端口。
     """
 
     async def async_template_page(
@@ -1156,9 +1156,9 @@ def resolve_subscribe_media_type(raw_type: Optional[str]) -> Optional[MediaType]
     cleaned = str(raw_type).strip()
     if not cleaned:
         return None
-    agent_type = MediaType.from_agent(cleaned)
-    if agent_type is not None:
-        return agent_type
+    resolved_type = MediaType.from_key(cleaned)
+    if resolved_type is not None:
+        return resolved_type
     try:
         return MediaType(cleaned)
     except ValueError:

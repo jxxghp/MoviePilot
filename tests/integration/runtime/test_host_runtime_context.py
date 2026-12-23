@@ -9,15 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from fastapi import Depends, FastAPI
-from fastapi.testclient import TestClient
+from fastapi import FastAPI
 
-from app.api.context import (
-    get_agent_chat_repository,
-    get_agent_chat_transaction,
-)
-from app.api.dependencies.agent import get_agent_chat_persistence
-from app.application.agent import AgentDataContext
 from app.application.configuration import (
     ApiRuntimeConfig,
     ChainRuntimeConfig,
@@ -28,7 +21,6 @@ from app.application.configuration import (
 from app.runtime.tasks import TaskRegistry
 from app.startup import lifecycle
 from app.startup.composition.context import (
-    AgentChatRuntime,
     AuthenticationRuntime,
     HistoryRuntime,
     HostRuntime,
@@ -74,12 +66,6 @@ class _UnitOfWork:
         """
         模拟回滚。
         """
-
-
-class _AgentChatPersistence:
-    """
-    提供 AgentChat 运行时所需的最小写端口。
-    """
 
 
 class _SyncUnitOfWork:
@@ -188,28 +174,7 @@ def _runtime() -> HostRuntime:
             yield object()
 
     return HostRuntime(
-        agent=AgentDataContext(
-            chat=SimpleNamespace(),
-            chat_persistence=_AgentChatPersistence(),
-            tasks=SimpleNamespace(),
-            users=SimpleNamespace(),
-            sites=SimpleNamespace(),
-            subscriptions=SimpleNamespace(),
-            subscription_mutation_scope=SimpleNamespace(),
-            subscription_delete_scope=SimpleNamespace(),
-            async_rule_group_mutation_scope=SimpleNamespace(),
-            subscription_history=SimpleNamespace(),
-            transfer_history=SimpleNamespace(),
-            transfer_execution=SimpleNamespace(),
-            download_history=SimpleNamespace(),
-            plugin_data=SimpleNamespace(),
-        ),
-        agent_chat=AgentChatRuntime(
-            async_session=async_session,
-            repository=_Repository,
-            transaction=_UnitOfWork,
-            persistence=_AgentChatPersistence(),
-        ),
+        plugin_data=SimpleNamespace(),
         persistence=PersistenceRuntime(
             sync_session=sync_session,
             async_session=async_session,
@@ -242,6 +207,7 @@ def _runtime() -> HostRuntime:
             standalone=_Repository(object()),
         ),
         subscription=SubscriptionRuntime(
+            standalone=SimpleNamespace(),
             async_session=async_session,
             repository=_Repository,
             history_repository=_Repository,
@@ -304,35 +270,7 @@ def test_host_runtime_is_frozen_slotted_and_covers_all_api_domains() -> None:
     assert runtime.subscription.repository is _Repository
     assert runtime.workflow.repository is _Repository
     with pytest.raises(FrozenInstanceError):
-        runtime.agent_chat = runtime.agent_chat
-
-
-def test_fastapi_dependencies_use_fake_runtime_without_real_services() -> None:
-    """
-    请求依赖可只注入假 Runtime，且仓储与 UoW 共享同一请求会话。
-    """
-    app = FastAPI()
-    app.state.host_runtime = _runtime()
-
-    @app.get("/probe")
-    async def probe(
-        repository=Depends(get_agent_chat_repository),
-        unit_of_work=Depends(get_agent_chat_transaction),
-        persistence=Depends(get_agent_chat_persistence),
-    ) -> dict[str, bool]:
-        """
-        返回两个类型化能力是否绑定同一请求会话。
-        """
-        return {
-            "same_session": repository.session is unit_of_work.session,
-            "has_persistence": persistence is app.state.host_runtime.agent_chat.persistence,
-        }
-
-    with TestClient(app) as client:
-        response = client.get("/probe")
-
-    assert response.status_code == 200
-    assert response.json() == {"same_session": True, "has_persistence": True}
+        runtime.site = runtime.site
 
 
 def test_string_api_data_locator_is_confined_to_compatibility_boundary() -> None:

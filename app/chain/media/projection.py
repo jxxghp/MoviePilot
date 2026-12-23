@@ -521,7 +521,7 @@ def _extract_mapping(
         return None
     try:
         raw_type = result.get("media_type")
-        media_type = raw_type if isinstance(raw_type, MediaType) else MediaType.from_agent(str(raw_type or ""))
+        media_type = raw_type if isinstance(raw_type, MediaType) else MediaType.from_key(str(raw_type or ""))
         media_type = media_type or plan.media_type
         if media_type not in (MediaType.MOVIE, MediaType.TV):
             return None

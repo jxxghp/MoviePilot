@@ -10,9 +10,6 @@ from alembic.operations import Operations
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateTable
 
-from app.db.models.agenttask import AgentTask
-from app.db.models.agenttaskrun import AgentTaskRun
-
 MIGRATION = "database.versions.f4c8d2a7b1e6_3_0_6"
 
 
@@ -75,38 +72,6 @@ def test_agent_task_run_migration_upgrades_legacy_schema_and_downgrades(
         assert "last_run_id" not in {
             column["name"] for column in inspector.get_columns("agenttask")
         }
-
-
-def test_agent_task_run_migration_accepts_fresh_current_schema(monkeypatch) -> None:
-    """
-    create_all 已建立当前结构时，迁移重复升级不得创建冲突对象。
-    """
-    engine = sa.create_engine("sqlite://")
-    with engine.begin() as connection:
-        AgentTask.__table__.create(connection)
-        AgentTaskRun.__table__.create(connection)
-        migration = _bind_migration(monkeypatch, connection)
-
-        migration.upgrade()
-        migration.upgrade()
-
-        inspector = sa.inspect(connection)
-        assert "agenttaskrun" in inspector.get_table_names()
-        assert {
-            column["name"] for column in inspector.get_columns("agenttaskrun")
-        } == {column.name for column in AgentTaskRun.__table__.columns}
-        actual_indexes = {
-            index["name"]: (tuple(index["column_names"]), index["unique"])
-            for index in inspector.get_indexes("agenttaskrun")
-        }
-        expected_indexes = {
-            index.name: (
-                tuple(column.name for column in index.columns),
-                int(index.unique),
-            )
-            for index in AgentTaskRun.__table__.indexes
-        }
-        assert actual_indexes == expected_indexes
 
 
 def test_agent_task_run_migration_matches_postgresql_identity() -> None:

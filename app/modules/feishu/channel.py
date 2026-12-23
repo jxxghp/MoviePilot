@@ -21,7 +21,6 @@ class FeishuPlatform(ChannelPlatformBase):
     private_forbidden_suffixes = ("@chatroom",)
     private_pattern = '(?!oc_).*'
     interaction = True
-    text_confirmation = True
     binding_fields = ("feishu_userid", "feishu_openid")
     edit_fields = ("FEISHU_OPEN_ID", "FEISHU_CHAT_ID", "FEISHU_APP_SECRET")
     public_fields = frozenset({"FEISHU_APP_ID"})

@@ -307,16 +307,6 @@ class AuthService:
         """
         按当前持久化用户状态校验令牌身份与权限声明。
         """
-        if payload.agent_authorization_id:
-            from app.application.security.authorization import get_channel_authorization
-
-            service = get_channel_authorization()
-            if service is None or not payload.agent_operation:
-                raise PermissionError("渠道授权服务不可用")
-            channel_user = service.authorize_operation(payload.agent_authorization_id, payload.agent_operation)
-            if payload.sub != channel_user.id or payload.username != channel_user.name or payload.super_user != channel_user.is_superuser:
-                raise PermissionError("渠道授权身份或权限已改变，请重试")
-            return
         if payload.sub is None:
             raise PermissionError("用户不存在或已禁用")
         user = self._users.get_by_id(payload.sub)

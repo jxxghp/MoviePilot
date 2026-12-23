@@ -220,7 +220,7 @@ class OwnerNotificationSettings:
 
 class ChainUserRepository(Protocol):
     """
-    用户 Chain 和 Agent 共享的类型化查询与创建端口。
+    用户 Chain 使用的类型化查询与创建端口。
     """
 
     def get_auth_by_name(self, name: str) -> Optional[UserAuthSnapshot]:

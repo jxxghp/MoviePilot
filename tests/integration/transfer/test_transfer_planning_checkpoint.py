@@ -1646,8 +1646,6 @@ def test_pre_checkpoint_recognition_failure_records_retryable_error(monkeypatch)
     chain.jobview = Mock()
     chain.queue_failed_transfer_notification = Mock()
     chain.runtime_config = SimpleNamespace(
-        ai_agent_enable=True,
-        ai_agent_retry_transfer=True,
     )
     chain._TransferChain__mark_torrent_completed_if_done = Mock()
     chain._transfer_admissions.checkpoint_plan.side_effect = (
@@ -1698,8 +1696,6 @@ def test_recognition_rejection_without_writer_has_zero_terminal_side_effects(
     chain.queue_failed_transfer_notification = Mock()
     chain._TransferChain__mark_torrent_completed_if_done = Mock()
     chain.runtime_config = SimpleNamespace(
-        ai_agent_enable=True,
-        ai_agent_retry_transfer=True,
     )
     media_chain = Mock()
     media_chain.recognize_by_meta.return_value = None

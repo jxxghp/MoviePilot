@@ -41,7 +41,7 @@ def test_every_event_enum_has_complete_contract() -> None:
     expected = {*EventType, *ChainEventType}
 
     assert set(EVENT_CONTRACTS) == expected
-    assert len(EVENT_CONTRACTS) == 55
+    assert len(EVENT_CONTRACTS) == 53
     for contract in EVENT_CONTRACTS.values():
         assert contract.mode in {"broadcast", "chain"}
         assert contract.payload_contract
@@ -104,7 +104,6 @@ def test_invalid_typed_payload_is_diagnostic_only() -> None:
 
 @pytest.mark.parametrize("event_type,payload", [
     (ChainEventType.AuthVerification, {"username": 123, "password": "secret-password", "token": "secret-token"}),
-    (ChainEventType.AgentLLMProvider, {"provider": {"api_key": "secret-api-key"}, "api_key": "secret-api-key"}),
 ])
 def test_invalid_event_diagnostics_never_include_raw_credentials(event_type, payload) -> None:
     """

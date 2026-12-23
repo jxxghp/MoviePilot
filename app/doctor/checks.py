@@ -1219,7 +1219,7 @@ def _check_logs(runner: DoctorRunnerProtocol) -> None:
             recommendation=(
                 "可使用安全模式启动后检查插件配置。"
                 if component == "plugin"
-                else "结合前后的启动日志定位异常；必要时执行 `moviepilot doctor --json` 交给 Agent 或 Issue 流程。"
+                else "结合前后的启动日志定位异常；必要时执行 `moviepilot doctor --json` 并在 Issue 中附上诊断信息。"
             ),
             affects_report_status=component == "core",
             context={

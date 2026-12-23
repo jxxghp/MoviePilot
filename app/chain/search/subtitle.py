@@ -43,7 +43,6 @@ class SearchSubtitleOwner(_SearchOwnerBase):
         :param cache_local: 是否缓存到本地
         """
         if cache_local:
-            self.cancel_ai_recommend()
             await self.async_save_last_search_params(
                 keyword=title,
                 area="title",
@@ -70,7 +69,6 @@ class SearchSubtitleOwner(_SearchOwnerBase):
         根据标题渐进式搜索字幕，不识别不过滤，按站点完成顺序返回结果。
         """
         if cache_local:
-            self.cancel_ai_recommend()
             await self.async_save_last_search_params(
                 keyword=title,
                 area="title",
@@ -125,7 +123,6 @@ class SearchSubtitleOwner(_SearchOwnerBase):
         :param cache_local: 是否缓存到本地
         """
         if cache_local:
-            self.cancel_ai_recommend()
             await self.async_save_last_search_params(
                 media_source=media_source,
                 media_id=media_id,
@@ -170,7 +167,6 @@ class SearchSubtitleOwner(_SearchOwnerBase):
         根据数据源媒体 ID 渐进式精确搜索字幕，先返回站点候选，再返回标题和剧集匹配后的结果。
         """
         if cache_local:
-            self.cancel_ai_recommend()
             await self.async_save_last_search_params(
                 media_source=media_source,
                 media_id=media_id,

@@ -224,7 +224,6 @@ def test_message_runtime_bindings_cannot_survive_public_serialization():
     from app.schemas.delivery import DeliveryResult
 
     message = Message(title="完成", channel="platform:contract-fixture")
-    message.bind_task_recipient("member", 8, "account")
     message.bind_delivery_connection("connection", "namespace")
     message.set_notification_owner_identity("account")
     message.limit_delivery_connections(frozenset({("connection", "namespace")}))
@@ -235,7 +234,6 @@ def test_message_runtime_bindings_cannot_survive_public_serialization():
     assert results == []
     message.record_delivery_result(result)
     assert results == [result] and message.collect_delivery_results() is results
-    assert message.task_recipient == ("member", 8, "account")
     assert message.delivery_connection == ("connection", "namespace")
     assert message.notification_owner_identity == "account"
     assert message.accepts_delivery_connection("connection", "namespace")
@@ -243,7 +241,6 @@ def test_message_runtime_bindings_cannot_survive_public_serialization():
     assert not message.accepts_delivery_connection(None, None)
     assert message.attachment_part_offset == 8192 and not message.attachment_part_final
     restored = Message.model_validate_json(message.model_dump_json())
-    assert restored.task_recipient is None and restored.delivery_connection is None
     assert restored.notification_owner_identity is None
     assert restored.accepts_delivery_connection("new", "namespace")
     assert restored.attachment_part_offset == 0 and restored.attachment_part_final

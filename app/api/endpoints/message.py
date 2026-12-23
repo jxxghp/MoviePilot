@@ -14,8 +14,8 @@ from starlette.responses import PlainTextResponse
 from app.adapters.external.wechat import WXBizMsgCrypt
 from app.adapters.web.security.access import verify_apitoken, verify_token
 from app.api.context import get_background_task_registry, resolve_background_task_registry
-from app.api.dependencies.agent import get_message_query_service
 from app.api.dependencies.auth import get_current_active_superuser, get_current_active_user
+from app.api.dependencies.notification import get_message_query_service
 from app.api.principal import ApiPrincipal
 from app.api.response import (
     PositiveCountParam,

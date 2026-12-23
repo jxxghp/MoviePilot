@@ -8,8 +8,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import app.application.settings as settings_module
-from app.agent.policy.api import API_OPERATION_ROUTES
-from app.agent.tools.impl.api import MoviePilotApiTool
 from app.application.settings.contract import (
     ALL_SETTING_SPECS,
     CORE_SETTING_SPECS,
@@ -110,7 +108,7 @@ def test_settings_catalog_is_lightweight_and_value_free() -> None:
     system = MagicMock()
     service = settings_module.SystemSettingsService(runtime, system, AsyncMock())
 
-    result = service.catalog(group="ai_agent", limit=2)
+    result = service.catalog(group="subscriptions", limit=2)
 
     assert result["returned_count"] <= 2
     assert result["settings"]
@@ -130,9 +128,9 @@ def test_settings_describe_returns_schema_value_and_revision() -> None:
     system = MagicMock()
     service = settings_module.SystemSettingsService(runtime, system, AsyncMock())
 
-    result = service.describe(setting_key="LLM_MODEL")
+    result = service.describe(setting_key="WALLPAPER")
 
-    assert result["setting_key"] == "LLM_MODEL"
+    assert result["setting_key"] == "WALLPAPER"
     assert result["value"] == "gpt-test"
     assert result["revision"].startswith("sha256:")
     assert result["definition"]["value_schema"]["type"] == "string"
@@ -187,7 +185,7 @@ async def test_settings_update_rejects_managed_and_internal_generic_writes(monke
         )
     with pytest.raises(ValueError, match="内部状态"):
         await service.update(
-            setting_key=SystemConfigKey.AIAgentConfig.value,
+            setting_key=SystemConfigKey.NativePasskeyInstanceUrls.value,
             value={},
         )
     with pytest.raises(ValueError, match="系统设置项 .*不存在"):
@@ -223,12 +221,12 @@ async def test_runtime_settings_revision_is_optional_but_protects_conditional_wr
     monkeypatch.setattr(settings_module, "plugin_system_config_mutation", lambda _key: nullcontext())
     service = settings_module.SystemSettingsService(runtime, system, publish)
 
-    legacy = await service.update(setting_key="LLM_MODEL", value="legacy")
+    legacy = await service.update(setting_key="WALLPAPER", value="legacy")
     assert legacy["changed"] is True
     revision = legacy["revision"]
 
     success = await service.update(
-        setting_key="LLM_MODEL",
+        setting_key="WALLPAPER",
         value="next",
         expected_revision=revision,
     )
@@ -236,7 +234,7 @@ async def test_runtime_settings_revision_is_optional_but_protects_conditional_wr
 
     with pytest.raises(settings_module.SystemSettingConflictError, match="expected_revision"):
         await service.update(
-            setting_key="LLM_MODEL",
+            setting_key="WALLPAPER",
             value="stale",
             expected_revision=revision,
         )
@@ -288,27 +286,6 @@ def test_setting_key_resolution_accepts_enum_names_and_values() -> None:
     assert by_name is not None
     assert by_name == by_value
     assert by_name.systemconfig_key is SystemConfigKey.Downloaders
-
-
-def test_system_setting_operations_expose_the_three_stage_contract() -> None:
-    """
-    Agent 网关必须公开 list、describe、get 和 update 的固定路由与参数分支。
-    """
-    assert API_OPERATION_ROUTES["config.system.list"].method == "GET"
-    assert API_OPERATION_ROUTES["config.system.list"].path == "/api/v1/system/settings/catalog"
-    assert API_OPERATION_ROUTES["config.system.describe"].method == "GET"
-    assert API_OPERATION_ROUTES["config.system.describe"].path == "/api/v1/system/settings/describe/{setting_key}"
-
-    schema = MoviePilotApiTool(session_id="contract", user_id="1").get_mcp_input_schema()
-    branches = {
-        item["properties"]["operation_id"]["const"]: item
-        for item in schema["oneOf"]
-    }
-    assert branches["config.system.list"]["properties"]["query"]["properties"]["limit"]["maximum"] == 500
-    assert branches["config.system.describe"]["properties"]["path_params"]["required"] == ["setting_key"]
-    update_body_ref = branches["config.system.update"]["properties"]["body"]["$ref"]
-    update_body = schema["$defs"][update_body_ref.rsplit("/", 1)[-1]]
-    assert "expected_revision" in update_body["properties"]
 
 
 def test_system_settings_catalog_matches_source_declarations() -> None:
@@ -377,28 +354,3 @@ async def test_app_resource_search_enable_default_and_user_global_exposure(
         response = await get_user_global_setting(_=MagicMock(), runtime=runtime)
         assert response.success is True
         assert response.data["APP_RESOURCE_SEARCH_ENABLE"] is enabled
-
-
-@pytest.mark.asyncio
-async def test_app_agent_enable_setting_contract(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    APP 智能助手开关默认开启、立即生效，并通过 `/system/global/user` 下发给三端客户端。
-    """
-    from app.api.endpoints.system import get_user_global_setting
-    from app.runtime.config import settings
-
-    assert Settings.model_fields["APP_AGENT_ENABLE"].default is True
-    spec = CORE_SETTING_SPECS["APP_AGENT_ENABLE"]
-    assert spec.group == "ai_agent"
-    assert spec.apply_mode == "immediate"
-
-    runtime = MagicMock()
-    runtime.system.user_global = AsyncMock(return_value={})
-
-    for enabled in (True, False):
-        monkeypatch.setattr(settings, "APP_AGENT_ENABLE", enabled)
-        response = await get_user_global_setting(_=MagicMock(), runtime=runtime)
-        assert response.success is True
-        assert response.data["APP_AGENT_ENABLE"] is enabled

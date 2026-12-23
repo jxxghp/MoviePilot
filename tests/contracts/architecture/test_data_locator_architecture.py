@@ -131,10 +131,6 @@ def test_injected_data_contexts_use_owned_typed_ports() -> None:
         APP_ROOT / "application" / "chain" / "context.py",
         "ChainRuntimeContext",
     )
-    agent_fields = _class_fields(
-        APP_ROOT / "application" / "agent.py",
-        "AgentDataContext",
-    )
     expected_chain_fields = {
         "site_repository",
         "subscription_repository",
@@ -151,23 +147,6 @@ def test_injected_data_contexts_use_owned_typed_ports() -> None:
         "download_failure_repository",
         "user_repository",
     }
-    expected_agent_fields = {
-        "chat",
-        "chat_persistence",
-        "tasks",
-        "users",
-        "sites",
-        "subscriptions",
-        "subscription_mutation_scope",
-        "subscription_delete_scope",
-        "subscription_history",
-        "transfer_history",
-        "transfer_execution",
-        "download_history",
-        "plugin_data",
-    }
 
     assert expected_chain_fields <= chain_fields.keys()
-    assert expected_agent_fields <= agent_fields.keys()
     assert all("Any" not in chain_fields[name] for name in expected_chain_fields)
-    assert all("Any" not in agent_fields[name] for name in expected_agent_fields)

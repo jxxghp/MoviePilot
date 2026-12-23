@@ -45,7 +45,6 @@ def _lifecycle(*, plugins, running=None, enabled_state_recorder=None):
         plugin_config=lambda _pid: {},
         auth_checker=lambda _plugin: True,
         clear_modules=MagicMock(),
-        clear_tools=MagicMock(),
         enable_events=MagicMock(),
         disable_events=MagicMock(),
         runtime_status_writer=MagicMock(),
@@ -403,6 +402,10 @@ def test_lifecycle_initialize_records_enabled_state_change():
     recorded: list[str] = []
 
     class _Plugin:
+        """
+        通过配置切换开关的隔离插件。
+        """
+
         enabled = True
 
         def init_plugin(self, config: dict) -> None:

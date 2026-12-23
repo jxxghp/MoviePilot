@@ -2,21 +2,18 @@
 验证企业微信普通文件上传、通知路由和 Agent 按实例模式开放附件能力。
 """
 
-import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import pytest
 
-from app.agent.tools.impl.send_local_file import SendLocalFileTool
 from app.modules.wechat import WechatModule
 from app.modules.wechat import wechat as wechat_client
 from app.modules.wechat.wechat import WeChat
 from app.modules.wechat.wechatbot import WeChatBot
 from app.schemas.message import Message
-from app.schemas.notification import ChannelCapability, ChannelCapabilityManager
 from app.schemas.system import NotificationConf
 from app.schemas.types import NotificationChannel
 from app.sdk.plugin import base as plugin_base
@@ -246,41 +243,3 @@ def test_bot_receives_same_file_request_as_application(
         "file_path": str(attachment), "file_name": None, "title": "附件", "text": None, "userid": "member-1",
     }
     assert all(callable(kwargs[key]) for key in ("receipt", "part_sender", "plan"))
-
-
-@pytest.mark.parametrize("channel", [NotificationChannel.Wechat, NotificationChannel.Telegram,
-                                     NotificationChannel.Feishu, NotificationChannel.Slack, NotificationChannel.Discord])
-def test_agent_file_sending_uses_common_channel_capability(
-    attachment: Path, monkeypatch: pytest.MonkeyPatch, channel: NotificationChannel,
-) -> None:
-    """
-    Agent 只查询通用附件能力，具体模式及发送协议交给宿主渠道模块。
-    """
-    send = AsyncMock()
-    monkeypatch.setattr(SendLocalFileTool, "send_message", send)
-    tool = SendLocalFileTool(session_id="file-test", user_id="member-1")
-    tool.set_message_attr(channel=channel.value, source="source", username="member")
-
-    result = asyncio.run(tool.run(str(attachment), file_name="download.srt"))
-
-    assert ChannelCapabilityManager.supports_capability(channel, ChannelCapability.FILE_SENDING)
-    assert result == "本地附件已发送"
-    assert send.await_count == 1
-    assert send.await_args.args[0].file_path == str(attachment)
-    assert send.await_args.args[0].file_name == "download.srt"
-    assert send.await_args.args[0].userid == "member-1"
-
-
-def test_unsupported_file_channel_returns_reason_without_sending(
-    attachment: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    未声明文件能力时不伪造成功回执，明确返回原因。
-    """
-    send = AsyncMock()
-    monkeypatch.setattr(SendLocalFileTool, "send_message", send)
-    tool = SendLocalFileTool(session_id="file-test", user_id="member-1")
-    tool.set_message_attr(channel=NotificationChannel.DingTalk.value, source="dingtalk-test", username="member")
-
-    assert "暂不支持" in asyncio.run(tool.run(str(attachment)))
-    send.assert_not_awaited()

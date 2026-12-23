@@ -6,13 +6,10 @@ import time
 from typing import cast
 from uuid import uuid4
 
-from sqlalchemy import delete, func, or_, select, update
-from sqlalchemy.dialects.postgresql import insert as postgres_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
-from app.db.models.agenttask import AgentTask
-from app.db.models.authorization import ChannelAuthorization, ChannelBinding, ChannelRuleTaskGrant
+from app.db.models.authorization import ChannelAuthorization, ChannelBinding
 from app.db.models.systemconfig import SystemConfig
 from app.db.models.user import User
 from app.domain.authorization import DEFAULT_MEMBER_SCOPES
@@ -38,24 +35,16 @@ class ChannelAuthorizationOper:
             self._session.scalars(select(ChannelAuthorization).order_by(ChannelAuthorization.created_at.desc()))
         )
 
-    def reference_counts(self, connection_id: str) -> tuple[int, int]:
+    def reference_count(self, connection_id: str) -> int:
         """
-        在同一查询中统计成员与任务，任务按原成员授权 ID 关联。
+        统计关联指定渠道连接的成员数量。
 
         :param connection_id: 渠道稳定身份
-        :return: 该连接的成员和任务记录数量
+        :return: 该连接的成员记录数量
         """
-        members = select(func.count(ChannelAuthorization.id)).where(
-            ChannelAuthorization.notification_id == connection_id,
-        ).scalar_subquery()
-        connection_members = select(ChannelAuthorization.id).where(ChannelAuthorization.notification_id == connection_id)
-        grants = select(ChannelRuleTaskGrant.id).where(ChannelRuleTaskGrant.member_id.in_(connection_members))
-        tasks = select(func.count(AgentTask.id)).where(or_(
-            AgentTask.execution_authorization_id.in_(connection_members),
-            AgentTask.execution_authorization_id.in_(grants),
-        )).scalar_subquery()
-        member_count, task_count = self._session.execute(select(members, tasks)).one()
-        return int(member_count), int(task_count)
+        return int(self._session.scalar(
+            select(func.count(ChannelAuthorization.id)).where(ChannelAuthorization.notification_id == connection_id)
+        ) or 0)
 
     def get(self, member_id: str) -> ChannelAuthorization | None:
         """
@@ -63,24 +52,6 @@ class ChannelAuthorizationOper:
         """
         return cast(ChannelAuthorization | None, self._session.get(ChannelAuthorization, member_id))
 
-    def get_rule_task_grant(self, grant_id: str) -> ChannelRuleTaskGrant | None:
-        """
-        在当前会话查找冻结的规则任务权限。
-        """
-        return cast(ChannelRuleTaskGrant | None, self._session.get(ChannelRuleTaskGrant, grant_id))
-
-    def stage_rule_task_grant(
-        self, grant_id: str, member_id: str, member_version: float, policy_revision: int, scopes: tuple[str, ...],
-    ) -> None:
-        """
-        相同范围的并发请求复用同一个任务授权身份。
-        """
-        table = ChannelRuleTaskGrant
-        insert = postgres_insert if self._session.get_bind().dialect.name == "postgresql" else sqlite_insert
-        self._session.execute(insert(table).values(
-            id=grant_id, member_id=member_id, member_version=member_version,
-            policy_revision=policy_revision, scopes=list(scopes),
-        ).on_conflict_do_nothing(index_elements=[table.id]))
 
     def find(self, notification_id: str, sender_id: str | tuple[str, ...]) -> ChannelAuthorization | None:
         """
@@ -185,7 +156,6 @@ class ChannelAuthorizationOper:
         ).returning(ChannelAuthorization.id))
         if removed is None:
             return False
-        self._session.execute(delete(ChannelRuleTaskGrant).where(ChannelRuleTaskGrant.member_id == member_id))
         return True
 
     def stage_binding(self, code_hash: str, user_id: int, user_identity: str, expires_at: float) -> None:
@@ -239,7 +209,6 @@ class ChannelAuthorizationOper:
         """
         消费验证码并迁移本人订阅和下载归属；运行中的任务与归属冲突拒绝合并。
         """
-        from app.db.models.agenttask import AgentTask
         from app.db.models.downloadhistory import DownloadHistory
         from app.db.models.subscribe import Subscribe
         from app.db.models.subscribehistory import SubscribeHistory
@@ -255,16 +224,6 @@ class ChannelAuthorizationOper:
             raise ValueError("关联账号已失效，请重新登录后生成关联码")
         if member.linked_user_id is not None and member.linked_user_id != user.id:
             raise ValueError("此渠道身份已关联其它账号，请先联系管理员核对")
-        rule_grants = select(ChannelRuleTaskGrant.id).where(ChannelRuleTaskGrant.member_id == member.id)
-        if self._session.scalar(
-            select(AgentTask.id)
-            .where(
-                or_(AgentTask.execution_authorization_id == member.id, AgentTask.execution_authorization_id.in_(rule_grants)),
-                AgentTask.last_status == "running",
-            )
-            .limit(1)
-        ):
-            raise ValueError("此成员仍有执行中的任务，请等待任务结束后重新关联")
         previous = self._session.get(User, member.user_id)
         if previous is None or previous.notification_identity != member.user_identity:
             raise ValueError("原业务归属已失效，无法关联")
@@ -277,13 +236,6 @@ class ChannelAuthorizationOper:
                     record.owner_identity = user.notification_identity
                     record.username = user.name
             self._session.flush()
-            self._session.execute(
-                update(AgentTask)
-                .where(AgentTask.execution_authorization_id == member.id)
-                .values(
-                    username=user.name, execution_user_id=user.id, execution_user_identity=user.notification_identity
-                )
-            )
         member.user_id = user.id
         member.user_identity = user.notification_identity
         member.linked_user_id = user.id

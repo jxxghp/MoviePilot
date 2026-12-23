@@ -8,7 +8,6 @@ from unittest.mock import Mock
 import pytest
 
 import app.chain.download.ports as download_ports
-from app.chain import message as message_module
 from app.chain import scraping as scraping_module
 from app.chain import system as system_module
 from app.startup.composition import network as network_composition
@@ -21,7 +20,6 @@ def isolate_chain_network_ports():
     每个用例从未装配状态开始，并恢复全局测试运行时。
     """
     download_http, download_archive = download_ports._download_ports_snapshot()
-    message_http = message_module._message_http_snapshot()
     scraping_http = scraping_module._scraping_http_snapshot()
     system_http, system_environment = system_module._system_ports_snapshot()
     network_initializer.reset_chain_network_ports()
@@ -30,7 +28,6 @@ def isolate_chain_network_ports():
         http=download_http,
         archive=download_archive,
     )
-    message_module.configure_message_http_port(message_http)
     scraping_module.configure_scraping_http_port(scraping_http)
     system_module.configure_system_ports(
         http=system_http,
@@ -91,8 +88,6 @@ def test_reset_makes_all_chain_ports_fail_explicitly() -> None:
     """
     with pytest.raises(RuntimeError, match="下载链技术端口"):
         download_ports._download_ports_snapshot()
-    with pytest.raises(RuntimeError, match="消息附件 HTTP 端口"):
-        message_module._message_http_snapshot()
     with pytest.raises(RuntimeError, match="刮削 HTTP 端口"):
         scraping_module._scraping_http_snapshot()
     with pytest.raises(RuntimeError, match="系统链技术端口"):
@@ -106,14 +101,12 @@ def test_initializer_supports_repeated_init_and_reset() -> None:
     network_initializer.init_chain_network_ports()
     first = (
         download_ports._download_ports_snapshot(),
-        message_module._message_http_snapshot(),
         scraping_module._scraping_http_snapshot(),
         system_module._system_ports_snapshot(),
     )
     network_initializer.init_chain_network_ports()
     second = (
         download_ports._download_ports_snapshot(),
-        message_module._message_http_snapshot(),
         scraping_module._scraping_http_snapshot(),
         system_module._system_ports_snapshot(),
     )
@@ -121,8 +114,6 @@ def test_initializer_supports_repeated_init_and_reset() -> None:
 
     network_initializer.reset_chain_network_ports()
     network_initializer.reset_chain_network_ports()
-    with pytest.raises(RuntimeError):
-        message_module._message_http_snapshot()
 
 
 def test_initializer_rolls_back_partial_configuration(monkeypatch) -> None:
@@ -139,23 +130,7 @@ def test_initializer_rolls_back_partial_configuration(monkeypatch) -> None:
     with pytest.raises(RuntimeError):
         download_ports._download_ports_snapshot()
     with pytest.raises(RuntimeError):
-        message_module._message_http_snapshot()
-    with pytest.raises(RuntimeError):
         system_module._system_ports_snapshot()
-
-
-def test_message_http_response_is_closed_after_copy() -> None:
-    """
-    消息附件读取应复制字节与响应头后立即释放连接。
-    """
-    response = _FakeResponse(content=b"audio")
-    message_module.configure_message_http_port(_FakeHttp(response))
-
-    content, headers = message_module._read_message_http("https://example.test/a")
-
-    assert content == b"audio"
-    assert headers["Content-Type"] == "application/octet-stream"
-    assert response.closed == 1
 
 
 def test_system_release_response_is_closed_on_json_error(monkeypatch) -> None:

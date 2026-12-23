@@ -172,7 +172,7 @@ class SiteSpider:
         self.indexerid = indexer.get('id')
         self.indexername = indexer.get('name')
         media_type = indexer.get('media_type')
-        self.site_media_type = MediaType.from_agent(str(media_type)) if media_type else None
+        self.site_media_type = MediaType.from_key(str(media_type)) if media_type else None
         if self.search_type == "subtitles":
             subtitle_conf = indexer.get('subtitles') or {}
             self.search = subtitle_conf.get('search')

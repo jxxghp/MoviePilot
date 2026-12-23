@@ -10,9 +10,7 @@ from unittest.mock import Mock
 import pytest
 from lxml import etree
 
-from app.agent.skills.registry import SkillInfo
 from app.application.messaging.media import media_interaction_manager
-from app.application.messaging.skill import PendingSkillInteraction, SkillInteractionHandler, skill_interaction_manager
 from app.chain.interaction import MediaInteractionChain
 from app.domain.context import Context, MediaInfo, TorrentInfo
 from app.modules.qqbot import gateway
@@ -22,16 +20,11 @@ from app.modules.wechatclawbot.wechatclawbot import ILinkClient, WechatClawBot
 from app.schemas.types import NotificationChannel
 
 
-@pytest.mark.parametrize(("event", "receive_context"), [
-    ("C2C_MESSAGE_CREATE", False),
-    ("GROUP_AT_MESSAGE_CREATE", False),
-    ("GROUP_MESSAGE_CREATE", True),
-    ("GROUP_MESSAGE_CREATE", False),
-])
+@pytest.mark.parametrize("event", ["C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"])
 @pytest.mark.parametrize("text", ["", "Attached review"])
-def test_qq_gateway_preserves_attachments(monkeypatch, event, text, receive_context):
+def test_qq_gateway_preserves_attachments(monkeypatch, event, text):
     """
-    网关保留获准分发的消息字段，普通群消息按连接选项过滤。
+    网关保留获准分发的消息字段，普通群消息始终忽略。
     """
     stop = threading.Event()
     attachments = [{"url": "https://files.invalid/review.pdf", "content_type": "application/pdf"}]
@@ -54,9 +47,8 @@ def test_qq_gateway_preserves_attachments(monkeypatch, event, text, receive_cont
 
     monkeypatch.setattr(gateway.websocket, "WebSocketApp", websocket)
     gateway.run_gateway("id", "secret", "review", lambda *_args: "token",
-                        lambda _token: "wss://gateway.invalid", received.append, stop, [],
-                        receive_group_context=receive_context)
-    if event == "GROUP_MESSAGE_CREATE" and not receive_context:
+                        lambda _token: "wss://gateway.invalid", received.append, stop, [])
+    if event == "GROUP_MESSAGE_CREATE":
         assert received == []
         return
     assert received[0]["attachments"] == attachments
@@ -118,29 +110,6 @@ def test_telegram_long_html_remains_valid_and_complete(limit):
     assert "".join(texts) == ("😀&正文\n" * 1000)
 
 
-@pytest.mark.parametrize("market", [False, True])
-def test_skill_actions_bind_displayed_item_identity(monkeypatch, market):
-    """
-    列表显示后删除首项，再按原序号操作第二项，目标仍是展示时的技能。
-    """
-    skills = [SkillInfo(id=key, name=key, description="review", removable=True) for key in ("A", "B", "C")]
-    catalog = SimpleNamespace(list_local_skills=lambda: list(skills), list_market_skills=lambda **_kw: list(skills),
-        remove_local_skill=Mock(return_value=(True, "removed")), install_market_skill=Mock(return_value=(True, "installed")))
-    handler = SkillInteractionHandler(messenger=Mock(), skill_catalog=catalog)
-    request = PendingSkillInteraction("request", "U1", NotificationChannel.Telegram, "review", "user")
-    if market:
-        handler._build_market_view(request)
-    else:
-        handler._build_installed_view(request)
-    skills.pop(0)
-    if market:
-        assert handler._install_market_skill(request, 2)[0]
-        assert catalog.install_market_skill.call_args.args[0].id == "B"
-    else:
-        assert handler._remove_local_skill(request, 2)[0]
-        catalog.remove_local_skill.assert_called_once_with("B")
-
-
 def test_stale_media_button_cannot_select_torrent_as_media(monkeypatch):
     """
     已进入资源阶段的旧媒体按钮不得读取新列表或覆盖已选媒体身份。
@@ -176,23 +145,3 @@ def test_clawbot_declared_encryption_requires_supported_protocol(monkeypatch, en
     monkeypatch.setattr("app.modules.wechatclawbot.wechatclawbot.RequestUtils", lambda **_kw: SimpleNamespace(
         get_res=lambda _url: SimpleNamespace(content=ciphertext, headers={})))
     assert client._download_ref_bytes("wxclaw://file/review", "file") is None
-
-
-def test_skill_old_render_button_cannot_operate_new_page():
-    """
-    同一会话刷新列表后，旧按钮携带的展示标识必须过期。
-    """
-    catalog = SimpleNamespace(list_local_skills=lambda: [
-        SkillInfo(id="A", name="A", description="review", removable=True)], remove_local_skill=Mock())
-    handler = SkillInteractionHandler(messenger=Mock(), skill_catalog=catalog)
-    request = skill_interaction_manager.create_or_replace("U1", NotificationChannel.Telegram, "review", "user")
-    request.view = "installed"
-    try:
-        _, _, buttons = handler._build_installed_view(request)
-        callback = next(button["callback_data"] for row in buttons for button in row if button["text"] == "删除 1")
-        assert len(callback.encode()) <= 64
-        handler._build_installed_view(request)
-        assert handler.handle_callback_interaction(callback, NotificationChannel.Telegram, "review", "U1", "user")
-        catalog.remove_local_skill.assert_not_called()
-    finally:
-        skill_interaction_manager.clear()

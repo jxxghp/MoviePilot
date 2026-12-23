@@ -20,7 +20,7 @@ from app.db.models.transferexecutionstep import TransferExecutionStep
 from app.db.models.transferhistory import TransferHistory
 from app.db.models.transferpending import TransferPending
 from app.schemas.file import FileItem
-from app.schemas.types import MediaSource, MediaType, NotificationChannel
+from app.schemas.types import MediaSource, MediaType
 
 
 class _RetryCommand:
@@ -480,49 +480,6 @@ def test_manual_replan_without_settlement_revision_obeys_current_lease(
             assert session.scalar(select(TransferPending)) is None
             assert session.scalar(select(TransferExecutionStep)) is None
             assert session.get(TransferHistory, history.id) is None
-
-
-def test_disabled_ai_button_does_not_request_scheduler(monkeypatch):
-    """
-    AI 未启用时，持久化历史的按钮不会静默执行普通重试。
-    """
-    repository = _install_retry_port(monkeypatch)
-    history = SimpleNamespace(id=83, transfer_task_id="transfer-task-83")
-    monkeypatch.setattr(
-        "app.chain.transfer.retry.build_manual_redo_prompt",
-        lambda _history: (_ for _ in ()).throw(
-            AssertionError("durable 重试不得生成 Agent 破坏性提示词")
-        ),
-    )
-    monkeypatch.setattr(
-        "app.chain.transfer.retry.get_task_registry",
-        lambda: (_ for _ in ()).throw(
-            AssertionError("durable 重试不得提交 Agent 任务")
-        ),
-    )
-    messages = []
-    chain = object.__new__(TransferChain)
-    chain.transfer_execution_repository = repository
-    chain.transfer_history_repository = SimpleNamespace(
-        get=lambda history_id: history
-    )
-    chain.runtime_config = SimpleNamespace(
-        ai_agent_enable=False,
-        history_url="/history",
-    )
-    chain.post_message = messages.append
-
-    chain._take_over_transfer_history_by_ai(
-        history_id=83,
-        channel=NotificationChannel.Telegram,
-        source="telegram-test",
-        userid="10001",
-        username="tester",
-    )
-
-    assert len(messages) == 1
-    assert "智能助手未启用" in messages[0].title
-    assert _RetryCommand.calls == []
 
 
 def test_durable_manual_review_rejection_does_not_fall_back_to_legacy(monkeypatch):

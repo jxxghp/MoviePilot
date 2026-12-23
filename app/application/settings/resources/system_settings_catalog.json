@@ -11,81 +11,6 @@
       "group": "music",
       "source_file": "app/runtime/config.py"
     },
-    "AGENT_BACKGROUND_DEFER_SECONDS": {
-      "description": "交互活跃时非关键后台服务最多避让的秒数，0为不避让；不暂停已开始的任务",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AGENT_INTERACTIVE_PRIORITY": {
-      "description": "为交互式智能助手隔离执行容量，并让新启动的非关键后台服务有限避让",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AGENT_LLM_TIMEOUT": {
-      "description": "Agent单次模型请求的总超时秒数，包含供应商重试；0为不限制",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AI_AGENT_ENABLE": {
-      "description": "AI智能体开关",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AI_AGENT_GLOBAL": {
-      "description": "合局AI智能体",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AI_AGENT_HIDE_ENTRY": {
-      "description": "是否隐藏前端全局智能体入口",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AI_AGENT_JOB_INTERVAL": {
-      "description": "AI智能体定时任务检查间隔（小时），0为不启用，默认24小时",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AI_AGENT_KNOWLEDGE_ENABLE": {
-      "description": "是否允许 Agent 使用 MoviePilot Server 的中心知识工具",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AI_AGENT_OUTPUT_LANGUAGE": {
-      "description": "内置智能助手输出语言，默认使用简体中文",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AI_AGENT_PET": {
-      "description": "默认助手形象，格式为 插件ID:形象key，留空使用内置机器人；用户个人选择优先",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AI_AGENT_RETRY_TRANSFER": {
-      "description": "AI智能体自动重试整理失败记录开关",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AI_AGENT_VERBOSE": {
-      "description": "AI智能体啰嗦模式，开启后会回复工具调用过程",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AI_RECOMMEND_ENABLED": {
-      "description": "是否启用AI推荐",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AI_RECOMMEND_MAX_ITEMS": {
-      "description": "AI推荐条目数量限制",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AI_RECOMMEND_USER_PREFERENCE": {
-      "description": "AI推荐用户偏好",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
     "ALIPAN_APP_ID": {
       "description": "阿里云盘开放平台应用标识",
       "group": "cloud_storage",
@@ -121,11 +46,6 @@
       "group": "authentication",
       "source_file": "app/runtime/config.py"
     },
-    "API_TOKEN_LABEL": {
-      "description": "全局 API_TOKEN 的可选命名标签，用于 MCP 调用方归因与审计日志",
-      "group": "authentication",
-      "source_file": "app/runtime/config.py"
-    },
     "API_V1_STR": {
       "description": "API路径",
       "group": "application",
@@ -134,11 +54,6 @@
     "API_WORKERS": {
       "description": "API 服务的 worker 进程数。连接池是进程级的，每个 worker 各持一份，数据库连接额度校验按它换算总用量。注意：当前主程序以单进程方式启动（uvicorn.Config 的 workers 仅在多进程 supervisor 路径下生效），调大此项前需先解决调度器会在每个 worker 内重复执行的问题",
       "group": "database",
-      "source_file": "app/runtime/config.py"
-    },
-    "APP_AGENT_ENABLE": {
-      "description": "APP 是否开启智能助手入口及相关设置；关闭后三端客户端隐藏智能助手入口与设置项",
-      "group": "ai_agent",
       "source_file": "app/runtime/config.py"
     },
     "APP_DOMAIN": {
@@ -160,61 +75,6 @@
       "description": "保留历史配置解析兼容；协程环境文件日志已统一由单一有界队列 writer 执行。",
       "group": "logging",
       "source_file": "app/runtime/log.py"
-    },
-    "AUDIO_INPUT_API_KEY": {
-      "description": "音频输入 API 密钥",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AUDIO_INPUT_BASE_URL": {
-      "description": "音频输入基础URL",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AUDIO_INPUT_LANGUAGE": {
-      "description": "音频输入识别语言",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AUDIO_INPUT_MODEL": {
-      "description": "音频输入模型",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AUDIO_INPUT_PROVIDER": {
-      "description": "音频输入提供商：openai/openai_chat_audio/mimo/minimax",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AUDIO_OUTPUT_API_KEY": {
-      "description": "音频输出 API 密钥",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AUDIO_OUTPUT_BASE_URL": {
-      "description": "音频输出基础URL",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AUDIO_OUTPUT_INCLUDE_TEXT": {
-      "description": "回复语音时是否同时附带文字说明",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AUDIO_OUTPUT_MODEL": {
-      "description": "音频输出模型",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AUDIO_OUTPUT_PROVIDER": {
-      "description": "音频输出提供商：openai/openai_chat_audio/mimo/minimax",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "AUDIO_OUTPUT_VOICE": {
-      "description": "音频输出音色/发音人",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
     },
     "AUTH_SITE": {
       "description": "用户认证站点",
@@ -369,16 +229,6 @@
     "CUSTOMIZE_WALLPAPER_API_URL": {
       "description": "自定义壁纸api地址",
       "group": "personalization",
-      "source_file": "app/runtime/config.py"
-    },
-    "DATA_CLEANUP_AGENT_CHAT_DAYS": {
-      "description": "Agent 会话历史保留天数，0为不清理",
-      "group": "data_cleanup",
-      "source_file": "app/runtime/config.py"
-    },
-    "DATA_CLEANUP_AGENT_TASK_RUN_DAYS": {
-      "description": "Agent 定时任务运行历史保留天数，0为不清理",
-      "group": "data_cleanup",
       "source_file": "app/runtime/config.py"
     },
     "DATA_CLEANUP_DOWNLOAD_FAILURE_DAYS": {
@@ -722,7 +572,7 @@
       "source_file": "app/runtime/config.py"
     },
     "GITHUB_TOKEN": {
-      "description": "GitHub Token 供 Agent 提交 Issue/PR 和访问 API；原文只保留在服务端运行配置中",
+      "description": "GitHub Token 供社区功能和 API 访问使用；原文只保留在服务端运行配置中",
       "group": "dependencies",
       "source_file": "app/runtime/config.py"
     },
@@ -744,106 +594,6 @@
     "IMAGE_PROXY_ALLOWED_PRIVATE_RANGES": {
       "description": "图片代理允许访问的非公网 IP/CIDR，默认不放行任何非公网解析结果",
       "group": "security",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_API_KEY": {
-      "description": "LLM API密钥",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_API_PROTOCOL": {
-      "description": "OpenAI兼容接口API协议：auto（自动）/ chat_completions / responses",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_BASE_URL": {
-      "description": "LLM基础URL（用于自定义API端点）",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_BASE_URL_PRESET": {
-      "description": "LLM Base URL 预设标识，用于区分同一 Base URL 下的不同模型目录",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_MAX_CONTEXT_TOKENS": {
-      "description": "LLM最大上下文Token数量（K），用于目录缺失回退和未匹配兼容端点的用户上限",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_MAX_ITERATIONS": {
-      "description": "LLM最大迭代次数",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_MAX_TOOLS": {
-      "description": "LLM工具选择中间件最大工具数量，0为不启用工具选择中间件",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_MEMORY_RETENTION_DAYS": {
-      "description": "内存记忆保留天数",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_MODEL": {
-      "description": "LLM模型名称",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_PROVIDER": {
-      "description": "LLM提供商（支持内置主流厂商及通用 OpenAI / Anthropic 兼容入口）",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_SUPPORT_AUDIO_INPUT": {
-      "description": "是否启用音频输入，开启后用户语音会先转写为文本再进入 Agent",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_SUPPORT_AUDIO_OUTPUT": {
-      "description": "是否启用音频输出，开启后 Agent 可在支持渠道发送语音回复",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_SUPPORT_IMAGE_INPUT": {
-      "description": "LLM是否支持图片输入，开启后消息图片会按多模态输入发送给模型",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_TEMPERATURE": {
-      "description": "LLM温度参数，留空时不覆盖提供商默认值",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_THINKING_LEVEL": {
-      "description": "思考模式/深度配置：off/auto/minimal/low/medium/high/max/xhigh；OpenAI兼容接口保留max/xhigh，仅按已知模型能力降级",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_TOOL_TIMEOUT": {
-      "description": "LLM工具调用超时时间（秒）",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_USER_AGENT": {
-      "description": "LLM OpenAI兼容接口请求User-Agent",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_USE_PROXY": {
-      "description": "LLM调用是否使用系统代理",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_VERBOSE": {
-      "description": "是否启用详细日志",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
-    "LLM_WEB_SEARCH_MODE": {
-      "description": "联网搜索模式：local（本地）/ builtin（模型服务端）/ auto（自动）/ disabled（关闭）",
-      "group": "ai_agent",
       "source_file": "app/runtime/config.py"
     },
     "LOCAL_EXISTS_SEARCH": {
@@ -894,11 +644,6 @@
     "MAX_SEARCH_NAME_LIMIT": {
       "description": "最大搜索名称数量",
       "group": "search",
-      "source_file": "app/runtime/config.py"
-    },
-    "MCP_API_TOKEN_WRITE_ENABLE": {
-      "description": "是否允许全局 API_TOKEN 通过 MCP 入口执行写操作和敏感读取；关闭后全局令牌在 MCP 侧仅允许安全只读",
-      "group": "authentication",
       "source_file": "app/runtime/config.py"
     },
     "MEDIASERVER_SYNC_INTERVAL": {
@@ -1102,7 +847,7 @@
       "source_file": "app/runtime/config.py"
     },
     "PLAYWRIGHT_BROWSER_TYPE": {
-      "description": "Playwright浏览器类型，供智能体浏览器工具和插件直接使用 Playwright 时读取",
+      "description": "Playwright浏览器类型，供插件直接使用 Playwright 时读取",
       "group": "storage",
       "source_file": "app/runtime/config.py"
     },
@@ -1213,7 +958,7 @@
     },
     "SCHEDULER_JOB_TIMEOUT": {
       "description": "协程调度任务默认执行超时秒数，0为不限制；不强行终止同步线程",
-      "group": "ai_agent",
+      "group": "scheduler",
       "source_file": "app/runtime/config.py"
     },
     "SCRAP_4K_BACKGROUND": {
@@ -1284,11 +1029,6 @@
     "SITE_USER_AGENT": {
       "description": "站点默认User-Agent，站点未单独配置时使用；留空则使用全局默认User-Agent",
       "group": "sites",
-      "source_file": "app/runtime/config.py"
-    },
-    "SKILL_MARKET": {
-      "description": "技能市场仓库地址，多个地址使用,分隔",
-      "group": "skills",
       "source_file": "app/runtime/config.py"
     },
     "SUBSCRIBE_MODE": {
@@ -1373,7 +1113,7 @@
     },
     "TRANSFER_FAILURE_NOTIFICATION_AGGREGATION": {
       "description": "是否按媒体聚合整理失败通知，关闭时保持逐条发送",
-      "group": "ai_agent",
+      "group": "scheduler",
       "source_file": "app/runtime/config.py"
     },
     "TRANSFER_MAX_FAILED_RETRIES": {
@@ -1383,7 +1123,7 @@
     },
     "TRANSFER_SUCCESS_NOTIFICATION_AGGREGATION": {
       "description": "是否按批次聚合电影、电视剧和音乐的整理成功通知",
-      "group": "ai_agent",
+      "group": "scheduler",
       "source_file": "app/runtime/config.py"
     },
     "TRANSFER_TASK_TIMEOUT": {
@@ -1447,7 +1187,7 @@
       "source_file": "app/runtime/config.py"
     },
     "WALLPAPER": {
-      "description": "壁纸来源：默认 tmdb（用于登录页与深色玻璃主界面），空字符串表示无壁纸，另支持 bing/mediaserver/customize/static",
+      "description": "壁纸来源：默认 tmdb（用于登录页），空字符串表示无壁纸，另支持 bing/mediaserver/customize/static",
       "group": "personalization",
       "source_file": "app/runtime/config.py"
     },
@@ -1473,16 +1213,6 @@
     }
   },
   "systemconfig": {
-    "AIAgentConfig": {
-      "description": "AI智能体配置",
-      "enum_name": "AIAgentConfig",
-      "source_file": "app/schemas/types.py"
-    },
-    "AIAgentMcpServers": {
-      "description": "AI智能体外部MCP服务器配置",
-      "enum_name": "AIAgentMcpServers",
-      "source_file": "app/schemas/types.py"
-    },
     "AppPushCredentials": {
       "description": "App 中心推送自动接入的内部凭据状态；按服务地址隔离，不通过通知渠道配置下发",
       "enum_name": "AppPushCredentials",

@@ -248,7 +248,6 @@ class SearchTitleOwner(_SearchOwnerBase):
             except StopIteration as completed:
                 return cast(_TitleSearchResult, completed.value)
             if isinstance(request, _TitleSearchCacheRequest):
-                self.cancel_ai_recommend()
                 self.save_last_search_params(**request.params)
                 response = None
             elif isinstance(request, _TitleSearchProviderRequest):
@@ -274,7 +273,6 @@ class SearchTitleOwner(_SearchOwnerBase):
             except StopIteration as completed:
                 return cast(_TitleSearchResult, completed.value)
             if isinstance(request, _TitleSearchCacheRequest):
-                self.cancel_ai_recommend()
                 await self.async_save_last_search_params(**request.params)
                 response = None
             elif isinstance(request, _TitleSearchProviderRequest):
@@ -403,7 +401,6 @@ class SearchTitleOwner(_SearchOwnerBase):
             include_empty_type=True,
         )
         if cache_local:
-            self.cancel_ai_recommend()
             await self.async_save_last_search_params(**cache_params)
         if title:
             logger.info(f"开始渐进式搜索资源，关键词：{title} ...")

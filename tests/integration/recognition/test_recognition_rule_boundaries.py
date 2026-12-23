@@ -4,14 +4,13 @@
 
 import copy
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, PropertyMock
+from unittest.mock import Mock, PropertyMock
 from xml.dom import minidom
 
 import pytest
 from pyparsing import ParseBaseException
 
 from app.api.endpoints import media as media_endpoint
-from app.api.endpoints import recommend
 from app.application import rules
 from app.application.classification.configuration import build_default_classification_policy
 from app.chain.media import MediaChain
@@ -329,18 +328,3 @@ def test_filter_rule_parser_requires_complete_input(monkeypatch, expression) -> 
     monkeypatch.setattr(rules, "_filter_rule_parser", None)
     with pytest.raises(ParseBaseException):
         rules.RuleParser().parse(expression)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("requested,expected", [("movie", "movie"), ("tv", "tv")])
-async def test_recommendation_filters_mixed_source_media_types(monkeypatch, requested, expected) -> None:
-    """
-    混合来源在裁剪数量之前应用请求的媒体类型过滤。
-    """
-    chain = SimpleNamespace(async_tmdb_trending=AsyncMock(return_value=[
-        {"title": "TV", "type": "电视剧", "media_id": "1"},
-        {"title": "Movie", "type": "电影", "media_id": "2"}]))
-    monkeypatch.setattr(recommend, "RecommendChain", lambda: chain)
-    response = await recommend.agent_recommendations(source="tmdb_trending", media_type=requested)
-    assert response.success
-    assert [item["type"] for item in response.data] == [expected]

@@ -42,7 +42,7 @@ SourcePluginIdResolver = Callable[[str], str]
 @dataclass(frozen=True, slots=True)
 class PluginSourceInspection:
     """
-    前端与 Agent 选择来源所需的只读候选和当前身份快照。
+    前端选择来源所需的只读候选和当前身份快照。
 
     :param plugin_id: 物理插件标识，不使用分身实例标识
     :param inventory_complete: 所需市场与代际是否均已得到可靠读取结果

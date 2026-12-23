@@ -10,7 +10,7 @@ Verification preparation below is the contributor default. Confirmed maintainers
 # 至少运行与本次改动直接相关的测试
 uv run --locked --no-sync pytest tests/application/plugin -q
 
-# 改动影响公共模块、启动流程、CLI 或智能体运行行为时扩大测试范围
+# 改动影响公共模块、启动流程、CLI 运行行为时扩大测试范围
 uv run --locked --no-sync pytest
 ```
 
@@ -22,7 +22,6 @@ Use the following as likely shared-impact boundaries. Run the full test suite wh
 - `app/modules/__init__.py` — module base class
 - `app/main.py` — application startup
 - The CLI entrypoint (`moviepilot`)
-- Agent runtime (`app/agent/`)
 - Any shared schema in `app/schemas/types.py`
 
 ### Honest Reporting
@@ -75,7 +74,7 @@ uvx --from pip-audit pip-audit \
 
 ### API Authentication
 
-All REST and MCP API endpoints require authentication. The project supports two mechanisms:
+All REST API endpoints require authentication. The project supports two mechanisms:
 
 | Method | Format |
 |---|---|
@@ -145,7 +144,7 @@ Before contributor submission, check applicable items below. Maintainer executio
 - [ ] Changed-file pylint passes for the PR-base plus uncommitted union defined in `AGENTS.md`; use full `pylint app/` for broad Python changes
 - [ ] If dependencies changed: the package is in the correct `pyproject.toml` group, `uv.lock` is current, the locked project consistency check and runtime dependency audit pass
 - [ ] If CLI behavior changed: `docs/cli.md` and related tests are updated
-- [ ] If MCP/API behavior changed: `docs/mcp-api.md` and related skill files are updated
+- [ ] If API behavior changed: update the related documentation and tests
 - [ ] If database schema changed: a new Alembic migration exists under `database/versions/`
 - [ ] No secrets are included in code, logs, or committed files
 - [ ] Added and modified objects comply with [08 — Comments and Documentation Style](08-comment-styles.md): Chinese explanations, multiline triple-double-quoted docstrings, shared parameter/return field lists, and complete required module, class, function, and method documentation

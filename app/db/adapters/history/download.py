@@ -130,7 +130,7 @@ def _project_file(record: object) -> DownloadFileSnapshot:
 
 class TransactionalDownloadHistoryRepository:
     """
-    为 Chain 和 Agent 下载历史读写创建短生命周期 Session。
+    为 Chain 下载历史读写创建短生命周期 Session。
     """
 
     def __init__(

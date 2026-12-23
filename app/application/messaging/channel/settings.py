@@ -101,6 +101,33 @@ class CommittedChannelSettingsError(RuntimeError):
         self.data = data
 
 
+def _retire_interaction_scopes(value: Any) -> Any:
+    """
+    读取旧渠道策略时移除已退役能力；仅含退役权限的自动准入规则退回人工审批。
+
+    :param value: 尚未经过模型校验的持久策略，不原地修改
+    :return: 保留普通业务权限的策略；未知权限仍交给严格模型拒绝
+    """
+    if not isinstance(value, dict) or not isinstance(value.get("admission_rules"), (list, tuple)):
+        return value
+    rules = []
+    changed = False
+    for rule in value["admission_rules"]:
+        if not isinstance(rule, dict) or not isinstance(rule.get("scopes"), (list, tuple)):
+            rules.append(rule)
+            continue
+        scopes = [scope for scope in rule["scopes"] if scope not in ("agent_chat", "schedule")]
+        changed = changed or len(scopes) != len(rule["scopes"])
+        if scopes or not rule["scopes"]:
+            rules.append({**rule, "scopes": scopes})
+    if not changed:
+        return value
+    normalized = {**value, "admission_rules": rules}
+    if not rules and value.get("admission") in {"rules", "manual_rules"}:
+        normalized["admission"] = "manual"
+    return normalized
+
+
 def read_channel_resources(raw: Any, legacy_rows: Any) -> ChannelSettings:
     """
     在第一次专用保存前从旧数据生成只读视图，已有新事实源时使用该快照。
@@ -112,10 +139,13 @@ def read_channel_resources(raw: Any, legacy_rows: Any) -> ChannelSettings:
     if raw is not None:
         normalized = dict(raw)
         connections = raw.get("connections", {})
-        normalized["interactions"] = {
-            key: (platform.normalize_interaction(value) if (platform := channel_platform.platform_catalog().get(connections.get(key, {}).get("provider", ""))) else value)
-            for key, value in raw.get("interactions", {}).items()
-        }
+        interactions = {}
+        for key, value in raw.get("interactions", {}).items():
+            provider = connections.get(key, {}).get("provider", "")
+            platform = channel_platform.platform_catalog().get(provider)
+            policy_data = _retire_interaction_scopes(value)
+            interactions[key] = platform.normalize_interaction(policy_data) if platform else policy_data
+        normalized["interactions"] = interactions
         snapshot = ChannelSettings.model_validate(normalized)
         for key, policy in snapshot.interactions.items():
             snapshot.interactions[key] = channel_platform.normalize_policy_actors(snapshot.connections[key].provider, policy)

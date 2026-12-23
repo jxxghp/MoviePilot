@@ -917,7 +917,7 @@ def test_plugin_data_summary_endpoint_never_returns_persisted_values(monkeypatch
             "history": [{"id": 1}],
         }
     )
-    runtime = SimpleNamespace(agent=SimpleNamespace(plugin_data=repository))
+    runtime = SimpleNamespace(plugin_data=repository)
     monkeypatch.setattr(
         plugin_endpoint,
         "get_plugin_snapshot",

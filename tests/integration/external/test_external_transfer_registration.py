@@ -614,23 +614,6 @@ def test_history_route_passes_only_explicit_origin_to_query(origin):
     query.list_transfer.assert_awaited_once_with(**expected)
 
 
-def test_registration_mcp_route_is_admin_idempotent_private_write():
-    """
-    MCP 只提供登记业务入口，声明私人结果和可重试的管理员数据库写操作。
-    """
-    from app.agent.policy.api import API_OPERATION_ROUTES, API_OPERATION_SPECS
-    from app.agent.policy.contracts import ActionEffect, PrincipalRole, RecoveryMode
-
-    route = API_OPERATION_ROUTES.get("transfer.history.register")
-    assert route is not None
-    assert route.method == "POST"
-    assert route.path == "/api/v1/history/transfer"
-    spec = next(spec for spec in API_OPERATION_SPECS if spec.operation_id == "transfer.history.register")
-    assert spec.effect == ActionEffect.REVERSIBLE_WRITE
-    assert spec.recovery == RecoveryMode.IDEMPOTENT
-    assert spec.required_role == PrincipalRole.SYSTEM_ADMIN
-
-
 def test_registration_atomic_insert_rejects_unknown_dialect(monkeypatch, registration_store):
     """
     未明确支持的数据库不能退化为先查后插或替换写入。

@@ -99,16 +99,6 @@ def _isolate_startup_failure_cleanup(monkeypatch) -> None:
         "stop_managed_resources",
         AsyncMock(return_value=True),
     )
-    monkeypatch.setattr(
-        modules_initializer,
-        "shutdown_web_agent_background_tasks",
-        AsyncMock(return_value=True),
-    )
-    monkeypatch.setattr(
-        modules_initializer,
-        "get_configured_agent_chat_persistence",
-        lambda: None,
-    )
     monkeypatch.setattr(modules_initializer, "stop_frontend", MagicMock())
     monkeypatch.setattr(modules_initializer, "clear_temp", MagicMock())
 

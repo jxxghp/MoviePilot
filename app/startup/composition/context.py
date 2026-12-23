@@ -9,23 +9,18 @@ from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from app.application.agent import AgentDataContext
 from app.application.classification.execution import ClassificationExecutionPort
 from app.application.classification.runtime import ClassificationRuntime
 from app.application.configuration import RuntimeConfiguration, RuntimeSettingsService
+from app.application.database import AsyncUnitOfWork
 from app.application.history import (
     TransferHistoryMutationRepository,
     TransferHistoryRepository,
 )
 from app.application.history.registration import LocalEntryProbe, RegistrationScopeFactory
-from app.application.messaging.chat import (
-    AgentChatPersistenceService,
-    AsyncAgentChatRepository,
-    AsyncUnitOfWork,
-)
 from app.application.outbox import AsyncOutboxDispatchStore, AsyncOutboxStager
+from app.application.plugin.data import PluginDataQueryRepository
 from app.application.rules import AsyncRuleGroupMutationService, SyncRuleGroupMutationService
-from app.application.security.mcpkey import McpKeyScopeFactory
 from app.application.security.widget import WidgetScopeFactory
 from app.application.site.contract import SiteRepository
 from app.application.site.mutation import SyncSiteReferenceMutationService
@@ -33,6 +28,7 @@ from app.application.subscription.activity import SubscriptionActivityRepository
 from app.application.subscription.contract import (
     SessionSubscriptionPort,
     SubscriptionHistoryStagingPort,
+    SubscriptionRepository,
     SubscriptionSnapshot,
     SubscriptionStagingPort,
 )
@@ -52,21 +48,6 @@ from app.schemas.types import MediaSource
 
 if TYPE_CHECKING:
     from app.application.messaging.message import MessageHelper, MessageQueueManager
-
-
-class AgentChatRepositoryFactory(Protocol):
-    """
-    由请求会话构造 Agent 会话仓储的工厂端口。
-    """
-
-    def __call__(self, session: object) -> AsyncAgentChatRepository:
-        """
-        绑定请求会话并返回 Agent 会话仓储。
-
-        :param session: 当前请求持有的数据库会话
-        :return: 使用该会话读写聊天记录的仓储
-        """
-        ...
 
 
 class AsyncUnitOfWorkFactory(Protocol):
@@ -312,23 +293,6 @@ class SyncUnitOfWorkFactory(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
-class AgentChatRuntime:
-    """
-    Agent 会话 API 可见的最小数据运行时。
-
-    :param async_session: 请求级异步会话提供器
-    :param repository: 将当前会话绑定为 Agent 聊天仓储的工厂
-    :param transaction: 将当前会话绑定为异步事务端口的工厂
-    :param persistence: Agent 聊天消息持久化服务
-    """
-
-    async_session: AsyncSessionProvider
-    repository: AgentChatRepositoryFactory
-    transaction: AsyncUnitOfWorkFactory
-    persistence: AgentChatPersistenceService
-
-
-@dataclass(frozen=True, slots=True)
 class PersistenceRuntime:
     """
     全部 HTTP 业务领域共享的请求会话与事务工厂。
@@ -356,7 +320,6 @@ class AuthenticationRuntime:
     :param system_config: 构造独立系统配置访问端口的工厂
     :param passkey: 构造独立通行密钥访问端口的工厂
     :param widget_scope: 创建小组件授权的独占短事务；为空时不提供该能力
-    :param mcp_key_scope: 创建用户个人 MCP API 密钥授权的独占短事务；为空时不提供该能力
     """
 
     user_repository: RepositoryFactory
@@ -365,7 +328,6 @@ class AuthenticationRuntime:
     system_config: StandaloneRepositoryFactory
     passkey: StandaloneRepositoryFactory
     widget_scope: WidgetScopeFactory | None = None
-    mcp_key_scope: McpKeyScopeFactory | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -441,6 +403,7 @@ class SubscriptionRuntime:
     """
     订阅 API 可见的请求级写事务运行时。
 
+    :param standalone: 自行管理短会话的订阅查询仓储
     :param async_session: 一个请求独占的异步数据库会话提供器
     :param repository: 将当前会话绑定为订阅读写仓储的工厂
     :param history_repository: 将当前会话绑定为订阅历史暂存仓储的工厂
@@ -456,6 +419,7 @@ class SubscriptionRuntime:
     :param activity_repository: 可选的订阅活动仓储；None 表示未接入
     """
 
+    standalone: SubscriptionRepository
     async_session: AsyncSessionProvider
     repository: SubscriptionRepositoryFactory
     history_repository: SubscriptionHistoryRepositoryFactory
@@ -477,8 +441,7 @@ class HostRuntime:
     """
     宿主组合根构建且在一个 FastAPI lifespan 内共享的运行时对象。
 
-    :param agent_chat: 请求级 Agent 聊天持久化能力
-    :param agent: Agent 数据访问与行为上下文
+    :param plugin_data: 插件持久化数据的独立异步查询端口
     :param persistence: 请求级数据库会话和事务工厂
     :param authentication: 用户与通行密钥数据端口
     :param messaging: 消息历史和队列能力
@@ -494,8 +457,7 @@ class HostRuntime:
     :param tasks: 进程级后台任务登记器
     """
 
-    agent_chat: AgentChatRuntime
-    agent: AgentDataContext
+    plugin_data: PluginDataQueryRepository
     persistence: PersistenceRuntime
     authentication: AuthenticationRuntime
     messaging: MessagingRuntime

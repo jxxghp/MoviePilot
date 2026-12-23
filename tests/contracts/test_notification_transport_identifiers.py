@@ -28,7 +28,7 @@ def test_uncached_transport_preserves_enum_equality_hashing_and_builtin_identity
     assert {first: "owner"}[second] == "owner"
     assert len({first, second, different}) == 2
     assert first != first.value and first != object()
-    assert first not in {NotificationChannel.Web, NotificationChannel.WebAgent}
+    assert first not in {NotificationChannel.Web, NotificationChannel.Telegram}
     assert copy.copy(first) == first
     assert copy.deepcopy(first) == first
     assert pickle.loads(pickle.dumps(first)) == first

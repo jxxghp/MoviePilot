@@ -160,14 +160,13 @@ def test_owned_executor_preserves_standard_shutdown_contract():
     assert executor.accepting is False
 
 
-def test_thread_helper_names_normal_and_interactive_workers() -> None:
+def test_thread_helper_worker_names_remain_stable_after_reopen() -> None:
     """
     普通与交互线程池的 worker 使用各自的线程名前缀，重开后保持一致。
     """
     helper = _new_thread_helper()
     try:
         normal = helper.pool.submit(lambda: threading.current_thread().name).result(timeout=1)
-        interactive = helper._interactive_pool.submit(lambda: threading.current_thread().name).result(timeout=1)
         assert helper.shutdown(timeout=1) is True
         assert helper.reopen() is True
         reopened = helper.pool.submit(lambda: threading.current_thread().name).result(timeout=1)
@@ -175,5 +174,4 @@ def test_thread_helper_names_normal_and_interactive_workers() -> None:
         helper.shutdown(timeout=1)
 
     assert normal.startswith("moviepilot-pool_")
-    assert interactive.startswith("moviepilot-interactive_")
     assert reopened.startswith("moviepilot-pool_")

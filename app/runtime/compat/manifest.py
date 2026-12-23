@@ -92,18 +92,6 @@ MODULE_ALIASES: Dict[str, ModuleAlias] = {
         introduced="v3.0.0",
         owner="runtime",
     ),
-    "app.db.agentchat_oper": ModuleAlias(
-        target="app.db.oper.agentchat",
-        replacement="app.db.oper.agentchat",
-        introduced="v3.0.0",
-        owner="db",
-    ),
-    "app.db.agenttask_oper": ModuleAlias(
-        target="app.db.oper.agenttask",
-        replacement="app.db.oper.agenttask",
-        introduced="v3.0.0",
-        owner="db",
-    ),
     "app.db.downloadfailure_oper": ModuleAlias(
         target="app.db.oper.downloadfailure",
         replacement="app.db.oper.downloadfailure",
@@ -476,10 +464,6 @@ MODULE_ALIASES: Dict[str, ModuleAlias] = {
         introduced="v3.0.0",
         owner="sdk",
     ),
-    "app.helper.agent": ModuleAlias(
-        target="app.application.messaging.agent", replacement="app.application.messaging.agent",
-        introduced="v3.0.0", owner="application",
-    ),
     "app.helper.audio": ModuleAlias(
         target="app.application.audio", replacement="app.application.audio",
         introduced="v3.0.0", owner="application",
@@ -619,11 +603,6 @@ MODULE_ALIASES: Dict[str, ModuleAlias] = {
         target="app.application.site.sites", replacement="app.sdk.network",
         introduced="v3.0.0", owner="application",
     ),
-    "app.helper.skill": ModuleAlias(
-        target="app.agent.skills.registry",
-        replacement="app.agent.skills.registry",
-        introduced="v3.0.0", owner="agent",
-    ),
     "app.helper.storage": ModuleAlias(
         target="app.application.storage", replacement="app.sdk.services",
         introduced="v3.0.0", owner="application",
@@ -657,12 +636,6 @@ MODULE_ALIASES: Dict[str, ModuleAlias] = {
     "app.helper.wallpaper": ModuleAlias(
         target="app.application.image", replacement="app.application.image",
         introduced="v3.0.0", owner="application",
-    ),
-    "app.helper.llm": ModuleAlias(
-        target="app.agent.llm.helper",
-        replacement="app.agent.llm.helper",
-        introduced="v3.0.0",
-        owner="agent",
     ),
     "app.sdk.plugins": ModuleAlias(
         target="app.sdk.plugin.manager",
@@ -880,50 +853,6 @@ SYMBOL_ALIASES: Dict[str, Dict[str, SymbolAlias]] = {
     },
 
     "app.adapters.cache.backends": _REDIS_CACHE_BACKEND_SYMBOL_ALIASES,
-    "app.agent": {
-        "AgentChain": SymbolAlias(
-            target_module="app.chain.agent",
-            target_name="AgentChain",
-            replacement="app.chain.agent.AgentChain",
-        ),
-        "AgentManager": SymbolAlias(
-            target_module="app.agent.manager",
-            target_name="AgentManager",
-            replacement="app.agent.manager.AgentManager",
-        ),
-        "HEARTBEAT_SESSION_PREFIX": SymbolAlias(
-            target_module="app.agent.orchestrator",
-            target_name="HEARTBEAT_SESSION_PREFIX",
-            replacement="app.agent.orchestrator.HEARTBEAT_SESSION_PREFIX",
-        ),
-        "MoviePilotAgent": SymbolAlias(
-            target_module="app.agent.orchestrator",
-            target_name="MoviePilotAgent",
-            replacement="app.agent.orchestrator.MoviePilotAgent",
-        ),
-        "ReplyMode": SymbolAlias(
-            target_module="app.agent.contracts",
-            target_name="ReplyMode",
-            replacement="app.agent.contracts.ReplyMode",
-        ),
-        "UNSUPPORTED_IMAGE_INPUT_MESSAGE": SymbolAlias(
-            target_module="app.agent.orchestrator",
-            target_name="UNSUPPORTED_IMAGE_INPUT_MESSAGE",
-            replacement="app.agent.orchestrator.UNSUPPORTED_IMAGE_INPUT_MESSAGE",
-        ),
-        "agent_manager": SymbolAlias(
-            target_module="app.agent.manager",
-            target_name="agent_manager",
-            replacement="app.agent.manager.agent_manager",
-        ),
-    },
-    "app.agent.llm": {
-        "LLMHelper": SymbolAlias(
-            target_module="app.agent.llm.helper",
-            target_name="LLMHelper",
-            replacement="app.agent.llm.helper.LLMHelper",
-        ),
-    },
     "app.chain": {
         "ChainBase": SymbolAlias(
             target_module="app.sdk.chain",
@@ -975,63 +904,6 @@ SYMBOL_ALIASES: Dict[str, Dict[str, SymbolAlias]] = {
         )
         for name in ("TransferTask", "TransferQueue")
     },
-    "app.agent.orchestrator": {
-        "AGENT_SESSION_QUEUE_MAX_SIZE": SymbolAlias(
-            target_module="app.agent.session",
-            target_name="AGENT_SESSION_QUEUE_MAX_SIZE",
-            replacement="app.agent.session.AGENT_SESSION_QUEUE_MAX_SIZE",
-        ),
-        "AgentChain": SymbolAlias(
-            target_module="app.chain.agent",
-            target_name="AgentChain",
-            replacement="app.chain.agent.AgentChain",
-        ),
-        "AgentManager": SymbolAlias(
-            target_module="app.agent.manager",
-            target_name="AgentManager",
-            replacement="app.agent.manager.AgentManager",
-        ),
-        "AgentManagerQueueFullError": SymbolAlias(
-            target_module="app.agent.session",
-            target_name="AgentManagerQueueFullError",
-            replacement="app.agent.session.AgentManagerQueueFullError",
-        ),
-        "AgentManagerUnavailableError": SymbolAlias(
-            target_module="app.agent.session",
-            target_name="AgentManagerUnavailableError",
-            replacement="app.agent.session.AgentManagerUnavailableError",
-        ),
-        "ReplyMode": SymbolAlias(
-            target_module="app.schemas.types",
-            target_name="ReplyMode",
-            replacement="app.schemas.types.ReplyMode",
-        ),
-        "_MessageTask": SymbolAlias(
-            target_module="app.agent.session",
-            target_name="_MessageTask",
-            replacement="app.agent.session._MessageTask",
-        ),
-        "_async_finish_processing_status": SymbolAlias(
-            target_module="app.agent.session",
-            target_name="_async_finish_processing_status",
-            replacement="app.agent.session._async_finish_processing_status",
-        ),
-        "_async_start_processing_status": SymbolAlias(
-            target_module="app.agent.session",
-            target_name="_async_start_processing_status",
-            replacement="app.agent.session._async_start_processing_status",
-        ),
-        "_finish_processing_status": SymbolAlias(
-            target_module="app.agent.session",
-            target_name="_finish_processing_status",
-            replacement="app.agent.session._finish_processing_status",
-        ),
-        "agent_manager": SymbolAlias(
-            target_module="app.agent.manager",
-            target_name="agent_manager",
-            replacement="app.agent.manager.agent_manager",
-        ),
-    },
     # 刮削能力从 MediaChain 拆出为独立 ScrapingChain 后，
     # 原 app.chain.media 模块级公开的刮削选项与策略配置随迁到 app.chain.scraping
     "app.chain.media": {
@@ -1075,17 +947,6 @@ SYMBOL_ALIASES: Dict[str, Dict[str, SymbolAlias]] = {
             for name in ("TransferTask", "TransferQueue")
         },
         **_MESSAGE_NOTIFICATION_SYMBOL_ALIASES,
-        # 对话记忆模型迁到智能体记忆模块后不再进入 schema 导出清单，根包旧入口惰性解析。
-        "BaseMessage": SymbolAlias(
-            target_module="langchain_core.messages",
-            target_name="BaseMessage",
-            replacement="langchain_core.messages.BaseMessage",
-        ),
-        "ConversationMemory": SymbolAlias(
-            target_module="app.agent.memory",
-            target_name="ConversationMemory",
-            replacement="app.agent.memory.ConversationMemory",
-        ),
     },
     "app.schemas.transfer": {
         **{
@@ -1115,19 +976,6 @@ SYMBOL_ALIASES: Dict[str, Dict[str, SymbolAlias]] = {
             target_module="app.schemas.types",
             target_name="MediaType",
             replacement="app.schemas.types.MediaType",
-        ),
-    },
-    "app.schemas.agent": {
-        # 对话记忆模型依赖 langchain_core，归属智能体记忆模块；旧路径惰性解析。
-        "ConversationMemory": SymbolAlias(
-            target_module="app.agent.memory",
-            target_name="ConversationMemory",
-            replacement="app.agent.memory.ConversationMemory",
-        ),
-        "ReplyMode": SymbolAlias(
-            target_module="app.schemas.types",
-            target_name="ReplyMode",
-            replacement="app.schemas.types.ReplyMode",
         ),
     },
     "app.sdk.cache": _REDIS_CACHE_BACKEND_SYMBOL_ALIASES,

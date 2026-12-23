@@ -5,11 +5,9 @@
 import asyncio
 from typing import Awaitable, Callable, Optional
 
-from app.application.agenttask import AgentTaskRepository
 from app.application.image import WallpaperHelper
 from app.application.outbox import stop_outbox_recovery
 from app.application.scheduling import (
-    get_scheduler,
     register_scheduler_class,
     reset_scheduler_class,
 )
@@ -48,14 +46,6 @@ def reset_scheduler_bindings() -> None:
     if scheduler is not None:
         scheduler.reset_runtime_bindings()
     reset_scheduler_runtime()
-
-
-def configure_scheduler_agent_tasks(repository: AgentTaskRepository) -> None:
-    """
-    在调度器启动前注入自主任务仓储。
-    """
-    configure_scheduler_runtime()
-    get_scheduler().configure_agent_tasks(repository)
 
 
 def configure_scheduler_services() -> None:

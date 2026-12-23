@@ -30,21 +30,21 @@ def test_update_float_setting_accepts_json_integer(monkeypatch) -> None:
         )
         return True, ""
 
-    monkeypatch.setattr(settings, "LLM_TEMPERATURE", 0.3)
+    monkeypatch.setattr(settings, "ENCODING_DETECTION_MIN_CONFIDENCE", 0.3)
     monkeypatch.setattr(
         type(settings),
         "update_env_config",
         staticmethod(persist_setting),
     )
 
-    success, message = settings.update_setting("LLM_TEMPERATURE", 1)
+    success, message = settings.update_setting("ENCODING_DETECTION_MIN_CONFIDENCE", 1)
 
     assert success is True
     assert message == ""
-    assert settings.LLM_TEMPERATURE == 1.0
-    assert isinstance(settings.LLM_TEMPERATURE, float)
+    assert settings.ENCODING_DETECTION_MIN_CONFIDENCE == 1.0
+    assert isinstance(settings.ENCODING_DETECTION_MIN_CONFIDENCE, float)
     assert persisted == {
-        "field_name": "LLM_TEMPERATURE",
+        "field_name": "ENCODING_DETECTION_MIN_CONFIDENCE",
         "original_value": 1,
         "converted_value": 1.0,
     }
@@ -52,29 +52,26 @@ def test_update_float_setting_accepts_json_integer(monkeypatch) -> None:
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(None, None), ("", None), ("   ", None), (0, 0.0), (1, 1.0), ("0.3", 0.3)],
+    [(None, 0.8), ("", 0.8), ("   ", 0.8), (0, 0.0), (1, 1.0), ("0.3", 0.3)],
 )
-def test_llm_temperature_survives_save_and_reload(tmp_path, monkeypatch, value, expected) -> None:
+def test_encoding_confidence_survives_save_and_reload(tmp_path, monkeypatch, value, expected) -> None:
     """
-    清空温度后重启仍不发送，显式零和整数则保持数值语义。
+    清空编码阈值后恢复默认值，显式零和整数保存重载后保持浮点语义。
     """
     env_path = tmp_path / "app.env"
-    env_path.write_text("LLM_TEMPERATURE='0.7'\n", encoding="utf-8")
-    monkeypatch.delenv("LLM_TEMPERATURE", raising=False)
+    env_path.write_text("ENCODING_DETECTION_MIN_CONFIDENCE='0.7'\n", encoding="utf-8")
+    monkeypatch.delenv("ENCODING_DETECTION_MIN_CONFIDENCE", raising=False)
     monkeypatch.setattr("app.runtime.config.get_env_path", lambda: env_path)
     config = Settings(_env_file=env_path, CONFIG_DIR=str(tmp_path), API_TOKEN="0123456789abcdef")
 
-    success, _message = config.update_setting("LLM_TEMPERATURE", value)
+    success, _message = config.update_setting("ENCODING_DETECTION_MIN_CONFIDENCE", value)
 
     assert success is True
-    assert config.LLM_TEMPERATURE == expected
+    assert config.ENCODING_DETECTION_MIN_CONFIDENCE == expected
     reloaded = Settings(_env_file=env_path, CONFIG_DIR=str(tmp_path), API_TOKEN="0123456789abcdef")
-    assert reloaded.LLM_TEMPERATURE == expected
-    if expected is None:
-        assert "LLM_TEMPERATURE=" not in env_path.read_text(encoding="utf-8")
-    else:
-        assert isinstance(config.LLM_TEMPERATURE, float)
-        assert isinstance(reloaded.LLM_TEMPERATURE, float)
+    assert reloaded.ENCODING_DETECTION_MIN_CONFIDENCE == expected
+    assert isinstance(config.ENCODING_DETECTION_MIN_CONFIDENCE, float)
+    assert isinstance(reloaded.ENCODING_DETECTION_MIN_CONFIDENCE, float)
 
 
 def test_short_api_token_update_does_not_log_token(monkeypatch) -> None:

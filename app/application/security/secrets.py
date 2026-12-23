@@ -1,5 +1,5 @@
 """
-跨 API、Agent 和宿主回执使用的敏感字段身份判定。
+跨 API 和宿主回执使用的敏感字段身份判定。
 """
 
 import re
@@ -42,8 +42,6 @@ _SECRET_SETTING_NAMES = frozenset(
         "mediaserver_user_credentials",
         # 弹幕上游服务地址与加密凭据整体受保护，禁止在普通设置快照与日志中泄露。
         "danmaku_config",
-        # 中心知识的源地址与独立令牌整体受保护，Agent 不能通过设置读取凭据。
-        "ai_agent_knowledge",
     }
 )
 _SECRET_SETTING_ENDINGS = ("_encrypt_key",)

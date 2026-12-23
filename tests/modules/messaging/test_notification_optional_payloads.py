@@ -12,7 +12,6 @@ from slack_sdk.models.blocks import ImageElement
 from app.domain.context import Context, MediaInfo, TorrentInfo
 from app.modules.dingtalk import DingTalkModule
 from app.modules.discord import DiscordModule
-from app.modules.feishu.module import FeishuModule
 from app.modules.qqbot.module import QQBotModule
 from app.modules.qqbot.qqbot import QQBot
 from app.modules.slack.slack import Slack
@@ -23,8 +22,7 @@ from app.modules.wechat import WechatModule
 from app.modules.wechat.wechat import WeChat
 from app.modules.wechat.wechatbot import WeChatBot
 from app.modules.wechatclawbot import WechatClawBotModule
-from app.schemas.message import Message, MessageResponse
-from app.schemas.types import NotificationChannel
+from app.schemas.message import Message
 
 
 @pytest.mark.parametrize("client_class", [QQBot, SynologyChat, VoceChat, WeChatBot, Slack])
@@ -131,19 +129,6 @@ def test_notification_without_active_client_does_not_send(module_class, monkeypa
     monkeypatch.setattr(module, "get_instance", instance)
     module.post_medias_message(Message(title="媒体"), [MediaInfo(title="Demo")])
     assert instance.call_count == 1
-
-
-def test_feishu_invalid_stream_state_does_not_finalize_card(monkeypatch):
-    """
-    非字典流式卡片状态不能被当作可关闭的消息，避免发送错误的卡片 ID。
-    """
-    module = object.__new__(FeishuModule)
-    module._channel = NotificationChannel.Feishu
-    client = Mock()
-    monkeypatch.setattr(module, "get_instance", client)
-    response = MessageResponse(channel=NotificationChannel.Feishu, metadata={"feishu_streaming": ["invalid"]})
-    assert module.finalize_message(response) is False
-    client.assert_not_called()
 
 
 @pytest.mark.parametrize(("manifest", "expected"), [("{\"features\": {}}", {"features": {}}), ([], None)])

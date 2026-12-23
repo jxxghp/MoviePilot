@@ -13,7 +13,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
-from json import dumps
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -29,9 +28,7 @@ from app.domain.authorization import (
     CHANNEL_PUBLIC_OPERATIONS,
 )
 from app.schemas.channel import InteractionPolicy
-from app.schemas.message import Message
 from app.schemas.system import NotificationConf
-from app.schemas.types import NotificationChannel
 
 if TYPE_CHECKING:
     from app.application.database import AsyncDatabaseExecutor
@@ -82,25 +79,6 @@ class ChannelMember:
     reviewed_by: int | None
 
 
-@dataclass(frozen=True, slots=True)
-class RuleTaskGrant:
-    """
-    由一次已验证的规则命中派生的任务授权，保留发起范围与审批版本。
-
-    :param id: 规则任务授权的不可变标识
-    :param member_id: 创建任务时所对应的渠道成员
-    :param member_version: 创建任务时的成员更新时间，撤权或审批变更后失效
-    :param policy_revision: 命中规则所属的交互策略版本
-    :param scopes: 本次规则命中明确允许的操作范围
-    """
-
-    id: str
-    member_id: str
-    member_version: float
-    policy_revision: int
-    scopes: tuple[str, ...]
-
-
 class AuthorizationUnitOfWork(Protocol):
     """
     单次授权操作的独占事务端口，不向用例暴露 ORM。
@@ -114,12 +92,12 @@ class AuthorizationUnitOfWork(Protocol):
         """
         ...
 
-    def connection_reference_counts(self, connection_id: str) -> tuple[int, int]:
+    def connection_member_count(self, connection_id: str) -> int:
         """
-        读取此连接保留的成员和定时任务记录数量。
+        读取此连接保留的成员记录数量。
 
         :param connection_id: 不可变的连接 ID
-        :return: 成员记录、以成员授权为主体的任务记录数量
+        :return: 关联的成员记录数量
         """
         ...
 
@@ -132,17 +110,6 @@ class AuthorizationUnitOfWork(Protocol):
         """
         ...
 
-    def get_rule_task_grant(self, grant_id: str) -> RuleTaskGrant | None:
-        """
-        读取冻结的任务授权。
-        """
-        ...
-
-    def stage_rule_task_grant(self, grant: RuleTaskGrant) -> None:
-        """
-        幂等保存同一成员、规则版本和事件范围的授权。
-        """
-        ...
 
     def find(self, notification_id: str, sender_id: str | tuple[str, ...]) -> ChannelMember | None:
         """
@@ -351,12 +318,16 @@ class ChannelAuthorizationService:
             raise ValueError("成员的连接或平台已改变")
         return channel_platform.resolve_actor_ids(member.channel, value, provider=config.type)
 
-    def memory_owner(self, channel: str, source: str, sender_id: str) -> str:
+
+    def linked_username(self, member: ChannelMember) -> str | None:
         """
-        用稳定通知实例与平台发送者共同隔离记忆，不与网页登录或其它机器人串用。
+        返回已验证关联的当前网页账号名，删除或替换后不暴露新账号资料。
         """
-        notification = self.notification(channel, source)
-        return f"channel:{notification.id}:{sender_id}"
+        if member.linked_user_id is None:
+            return None
+        with self._scope() as transaction:
+            user = transaction.user(member.linked_user_id)
+            return user.name if user and user.notification_identity == member.user_identity else None
 
     def find(self, channel: str, source: str, sender_id: str) -> ChannelMember | None:
         """
@@ -370,86 +341,6 @@ class ChannelAuthorizationService:
                 channel_platform.resolve_actor_ids(channel, member.sender_id, provider=notification.type)
             return member
 
-    def delivery(self, member_id: str) -> tuple[str, str, str] | None:
-        """
-        按稳定配置身份解析当前私聊投递目标，不把任务结果广播到其它实例。
-        """
-        with self._scope() as transaction:
-            member, _ = self._task_member(transaction, member_id)
-            if member is None:
-                return None
-            config = next((item for item in get_notification_configs() if item.id == member.notification_id), None)
-            if config is None or interaction_channel(config.type) != member.channel:
-                return None
-            return member.channel, config.name or "", member.sender_id
-
-    def linked_username(self, member: ChannelMember) -> str | None:
-        """
-        返回已验证关联的当前网页账号名，删除或替换后不暴露新账号资料。
-        """
-        if member.linked_user_id is None:
-            return None
-        with self._scope() as transaction:
-            user = transaction.user(member.linked_user_id)
-            return user.name if user and user.notification_identity == member.user_identity else None
-
-    def prepare_task_result(
-        self, message: Message, member_id: str, user_id: int | None, user_identity: str | None,
-        *, origin_chat_id: str | None = None,
-    ) -> Message:
-        """
-        核对原执行者及定时权限后，按连接配置决定任务结果的投递位置。
-
-        :param message: 已生成的结果或工具消息
-        :param member_id: 任务冻结的渠道授权
-        :param user_id: 任务冻结的账号主键
-        :param user_identity: 任务冻结的不可变账号身份
-        :param origin_chat_id: 宿主从任务记录读取的会话地址，独立于消息载荷
-        :return: 已绑定原连接及目标的任务结果，默认私聊
-        :raises PermissionError: 执行账号失效、权限撤销或连接不可用
-        """
-        user = self.principal(member_id, capability="schedule")
-        if not user_identity or user.id != user_id or user.notification_identity != user_identity:
-            raise PermissionError("任务执行主体已改变，请从原会话重新创建任务")
-        with self._scope() as transaction:
-            member, grant = self._task_member(transaction, member_id)
-            config = self._receipt_connection(member) if member is not None else None
-            if (
-                member is None or member.user_identity != user_identity
-                or (member.status != "approved" and grant is None)
-                or config is None or config.interaction_enabled is False or not config.name
-            ):
-                raise PermissionError("定时任务的渠道身份或连接已停用")
-            if grant is not None:
-                self._validate_rule_task_grant(config, member, grant)
-            sender = member.sender_id
-        group_chat_id = None
-        if origin_chat_id and not message.private_delivery:
-            platform = channel_platform.platform_catalog().get(config.type or "")
-            resolve_group = getattr(platform, "task_result_group", None)
-            if callable(resolve_group):
-                group_chat_id = resolve_group(config.config or {}, origin_chat_id)
-        outgoing = message.model_copy(update={
-            "channel": NotificationChannel(member.channel), "source": config.name,
-            "userid": sender, "username": user.name, "targets": None,
-            "original_message_id": None, "original_chat_id": group_chat_id, "thread_id": None,
-            "force_reply": False, "private_delivery": group_chat_id is None, "delivery_kind": "task_result",
-        })
-        outgoing.bind_delivery_connection(config.id, config.identity_namespace or config.id)
-        outgoing.bind_task_recipient(member_id, user.id, user_identity, group_chat_id=group_chat_id)
-        return outgoing
-
-    def revalidate_task_result(self, message: Message) -> Message:
-        """
-        出队派发前复核当前授权和群投递配置，拒绝已失效的账号或连接绑定。
-        """
-        recipient = message.task_recipient
-        if recipient is None or message.delivery_connection is None:
-            raise PermissionError("任务结果缺少有效的执行主体或连接")
-        refreshed = self.prepare_task_result(message, *recipient, origin_chat_id=message.task_group_chat_id)
-        if refreshed.delivery_connection != message.delivery_connection or refreshed.userid != message.userid:
-            raise PermissionError("任务结果的连接或接收人已改变")
-        return refreshed
 
     def list_members(self) -> list[ChannelMember]:
         """
@@ -458,15 +349,15 @@ class ChannelAuthorizationService:
         with self._scope() as transaction:
             return transaction.list_members()
 
-    def connection_reference_counts(self, connection_id: str) -> tuple[int, int]:
+    def connection_member_count(self, connection_id: str) -> int:
         """
         使用只读授权事务取得指定连接的引用数量。
 
         :param connection_id: 要检查影响的连接 ID
-        :return: 成员记录及成员任务的数量
+        :return: 关联的成员记录数量
         """
         with self._scope() as transaction:
-            return transaction.connection_reference_counts(connection_id)
+            return transaction.connection_member_count(connection_id)
 
     def is_admin(self, channel: str, source: str, sender_id: str) -> bool:
         """
@@ -636,58 +527,6 @@ class ChannelAuthorizationService:
             self._member_actor_ids(member, member.sender_id)
             return member, config.name
 
-    @staticmethod
-    def _task_member(
-        transaction: AuthorizationUnitOfWork, authorization_id: str,
-    ) -> tuple[ChannelMember | None, RuleTaskGrant | None]:
-        """
-        任务引用真实成员或规则派生授权，后者不替代成员的审批记录。
-        """
-        if authorization_id.startswith("g"):
-            grant = transaction.get_rule_task_grant(authorization_id)
-            return (transaction.get(grant.member_id), grant) if grant else (None, None)
-        return transaction.get(authorization_id), None
-
-    @staticmethod
-    def _validate_rule_task_grant(config: NotificationConf, member: ChannelMember, grant: RuleTaskGrant) -> None:
-        """
-        策略变化、人工审查或成员归属变化后，旧规则授权停止执行。
-        """
-        policy = config.interaction_policy
-        if (
-            member.status != "pending" or member.updated_at != grant.member_version
-            or policy is None or not policy.enabled or policy.admission not in {"manual_rules", "rules"}
-            or policy.revision != grant.policy_revision or "schedule" not in grant.scopes
-        ):
-            raise PermissionError("渠道规则或成员授权已变更，请从符合规则的会话重新创建定时任务")
-
-    def rule_task_principal(self, channel: str, source: str, sender_id: str) -> UserSnapshot | None:
-        """
-        只为当前可信消息中明确获得定时任务权限的待审批成员建立受限身份。
-        """
-        proof = _admission_proof.get()
-        if proof is None:
-            return None
-        config = self.notification(channel, source)
-        policy = config.interaction_policy
-        scopes = self.context_scopes(config, sender_id)
-        if policy is None or "schedule" not in scopes:
-            return None
-        sender_id = channel_platform.resolve_actor_ids(channel, sender_id, provider=config.type)[0]
-        with self._scope() as transaction:
-            member = transaction.request(config.id, channel, sender_id, sender_id, actor_ids=channel_platform.resolve_actor_ids(channel, sender_id, provider=config.type), bindings=channel_platform.platform_for_channel(channel, provider=config.type).binding_fields)
-            if member.status != "pending":
-                return None
-            # 同规则版本和来源复用任务列表。群、私聊与不同平台发送者的入口互相隔离。
-            signature = dumps([
-                member.id, member.updated_at, proof.sender, proof.conversation, proof.private,
-                policy.revision, sorted(scopes),
-            ], ensure_ascii=True)
-            grant_id = "g" + hashlib.sha256(signature.encode()).hexdigest()[:31]
-            grant = RuleTaskGrant(grant_id, member.id, member.updated_at, policy.revision, tuple(sorted(scopes)))
-            transaction.stage_rule_task_grant(grant)
-            transaction.commit()
-        return self.principal(grant_id, capability="schedule")
 
     def principal(self, member_id: str, *, capability: str | None = None) -> UserSnapshot:
         """
@@ -699,8 +538,8 @@ class ChannelAuthorizationService:
         :raises PermissionError: 渠道被删停、成员失权或关联账号不可用
         """
         with self._scope() as transaction:
-            member, grant = self._task_member(transaction, member_id)
-            if member is None or (grant is None and member.status != "approved"):
+            member = transaction.get(member_id)
+            if member is None or member.status != "approved":
                 raise PermissionError("渠道成员尚未授权或已停用，请联系管理员")
             try:
                 sender_id = self._member_actor_ids(member, member.sender_id)[0]
@@ -716,8 +555,6 @@ class ChannelAuthorizationService:
                 or interaction_channel(config.type) != member.channel
             ):
                 raise PermissionError("通知渠道不存在、已停用或类型已改变")
-            if grant is not None:
-                self._validate_rule_task_grant(config, member, grant)
             user = transaction.user(member.user_id)
             linked = transaction.user(member.linked_user_id) if member.linked_user_id is not None else None
             if (
@@ -727,19 +564,17 @@ class ChannelAuthorizationService:
                 or (member.linked_user_id is not None and (linked is None or not linked.is_active))
             ):
                 raise PermissionError("渠道成员关联的账号不存在或已停用")
-            admin = grant is None and member.role == "admin" and (linked is None or linked.is_superuser)
-            scopes = set(grant.scopes if grant else AUTHORIZATION_SCOPES if admin else member.scopes)
+            admin = member.role == "admin" and (linked is None or linked.is_superuser)
+            scopes = set(AUTHORIZATION_SCOPES if admin else member.scopes)
             if linked is not None and not linked.is_superuser:
                 scopes = {
                     scope
                     for scope in scopes
                     if linked.permissions.get(
-                        "subscribe" if scope == "schedule" else "manage" if scope == "download" else scope
+                        "manage" if scope == "download" else scope
                     )
                     is True
                 }
-            if grant is not None and "schedule" not in scopes:
-                raise PermissionError("关联账号没有定时任务权限")
             if capability and not admin and capability not in scopes:
                 raise PermissionError(f"当前渠道成员未获授权使用此能力：{capability}")
             permissions: dict[str, Any] = {scope: scope in scopes for scope in AUTHORIZATION_SCOPES}

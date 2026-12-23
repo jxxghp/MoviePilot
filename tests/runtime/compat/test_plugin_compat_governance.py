@@ -8,8 +8,6 @@ import json
 import re
 from pathlib import Path
 
-import pytest
-
 from app.runtime.compat.manifest import MODULE_ALIASES, PACKAGE_ALIASES
 
 PROJECT_ROOT = Path(__file__).parents[3]
@@ -100,30 +98,8 @@ def _matches_filename_contract(path: Path, rule: dict[str, str]) -> bool:
     if not relative.startswith(f"{root}/"):
         return False
     kind = rule["kind"]
-    if kind == "agent_tool_private_helper":
-        return path.stem.startswith("_")
-
     tree = _parse(path)
     class_names = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
-    if kind == "agent_tool_contract":
-        expected_name = path.stem
-        for node in tree.body:
-            if not isinstance(node, ast.ClassDef):
-                continue
-            for statement in node.body:
-                if not isinstance(statement, ast.AnnAssign):
-                    continue
-                if not isinstance(statement.target, ast.Name) or statement.target.id != "name":
-                    continue
-                value = statement.value
-                if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "Field":
-                    value = next(
-                        (keyword.value for keyword in value.keywords if keyword.arg == "default"),
-                        value.args[0] if value.args else None,
-                    )
-                if isinstance(value, ast.Constant) and value.value == expected_name:
-                    return True
-        return False
     if kind == "workflow_action_contract":
         return any(
             name.endswith("Action")
@@ -195,7 +171,7 @@ def test_official_plugin_legacy_imports_are_exactly_routed_or_retired() -> None:
     routed = set(MODULE_ALIASES) | set(PACKAGE_ALIASES)
 
     # app.helper.subscribe 已由宿主删除，不应恢复源码或猜测映射。
-    assert legacy_imports - routed == set()
+    assert legacy_imports - routed == {"app.helper.llm"}
     assert "app.helper.subscribe" not in routed
 
 
@@ -338,31 +314,6 @@ def test_plugin_capability_package_roots_do_not_duplicate_exports() -> None:
     assert violations == []
 
 
-@pytest.mark.parametrize(
-    ("declaration", "expected"),
-    [
-        ('"tool_name"', True),
-        ('"other_name"', False),
-        ('Field("tool_name", description="工具名称")', True),
-        ('Field(default="tool_name", description="工具名称")', True),
-        ('Field(default="other_name", description="工具名称")', False),
-        ('Field(description="工具名称")', False),
-        ('unrelated("tool_name")', False),
-    ],
-)
-def test_agent_tool_filename_contract_reads_declared_default(tmp_path, monkeypatch, declaration, expected):
-    """
-    文件名契约读取常量或 Field 的默认值，不把描述或其他调用误当成工具名称。
-    """
-    monkeypatch.setattr(__name__ + ".PROJECT_ROOT", tmp_path)
-    path = tmp_path / "app" / "agent" / "tools" / "impl" / "tool_name.py"
-    path.parent.mkdir(parents=True)
-    path.write_text(f"class Tool:\n    name: str = {declaration}\n", encoding="utf-8")
-
-    assert _matches_filename_contract(
-        path,
-        {"root": "app/agent/tools/impl", "kind": "agent_tool_contract"},
-    ) is expected
 
 
 def test_new_host_production_modules_use_single_word_filenames() -> None:

@@ -15,16 +15,36 @@ from contextvars import Context, copy_context
 from functools import partial, wraps
 from typing import Any, Awaitable, Callable, ParamSpec, TypeVar, cast
 
-from anyio.to_thread import run_sync
+from anyio import CapacityLimiter
+from anyio.lowlevel import RunVar
+from anyio.to_thread import current_default_thread_limiter, run_sync
 
 from app.runtime.gc import flush_thread_allocator_cache
-from app.runtime.priority import background_thread_limiter, interactive_thread_limiter, is_interactive
 from app.schemas.exception import ImmediateException
 
 TaskResult = TypeVar("TaskResult")
 ExecutorResult = TypeVar("ExecutorResult")
 _Params = ParamSpec("_Params")
 _Result = TypeVar("_Result")
+
+_background_limiter: RunVar[CapacityLimiter] = RunVar("background_thread_limiter")
+
+
+def background_thread_limiter() -> CapacityLimiter:
+    """
+    隔离宿主后台同步调用，避免其耗尽 FastAPI 同步鉴权和端点的默认令牌。
+
+    普通容量跟随 anyio 默认配置；不修改框架 limiter 或第三方库的线程入口。
+    """
+    capacity = current_default_thread_limiter().total_tokens
+    limiter = _background_limiter.get(None)
+    if limiter is None:
+        limiter = CapacityLimiter(capacity)
+        _background_limiter.set(limiter)
+    else:
+        limiter.total_tokens = capacity
+    return limiter
+
 
 # 包目录替换在线程池中执行，导入在同步生命周期线程中执行；两者须共享进程锁。
 _plugin_package_locks: dict[str, Any] = {}
@@ -271,7 +291,7 @@ async def run_in_threadpool(
     """
     在线程中执行同步函数，保持 FastAPI 旧帮助函数的参数语义。
 
-    交互调用使用保留配额；普通宿主调用使用独立后台配额，避免耗尽框架同步入口的令牌。
+    宿主调用使用独立后台配额，避免耗尽框架同步入口的令牌。
 
     :param func: 在线程中执行的同步回调
     :param args: 回调的位置参数
@@ -288,7 +308,7 @@ async def run_in_threadpool(
         """
         return context.run(func, *args)
 
-    limiter = interactive_thread_limiter() if is_interactive() else background_thread_limiter()
+    limiter = background_thread_limiter()
     result: _Result = await run_sync(invoke, limiter=limiter)
     return result
 

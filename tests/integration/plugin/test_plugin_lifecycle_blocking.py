@@ -52,7 +52,7 @@ def _blocked_plugin(
         classes={"SlowPlugin": SlowPlugin}, running=running,
         load_plugins=lambda *_args: [], loadable_plugins=lambda: [],
         plugin_config=lambda _pid: {}, auth_checker=lambda _plugin: True,
-        clear_modules=MagicMock(), clear_tools=MagicMock(),
+        clear_modules=MagicMock(),
         enable_events=MagicMock(), disable_events=MagicMock(),
         runtime_status_writer=MagicMock(), runtime_compatible=lambda _pid: True,
         database=lambda: database, log=MagicMock(), event_sender=MagicMock(),

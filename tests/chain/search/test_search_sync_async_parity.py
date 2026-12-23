@@ -104,7 +104,6 @@ def test_id_search_sync_async_share_request_and_missing_plan(monkeypatch):
         """
 
     monkeypatch.setattr(media_module, "MediaChain", FakeMediaChain)
-    chain.cancel_ai_recommend = lambda: None
     chain.save_last_search_params = lambda **kwargs: saved_sync.append(kwargs)
     chain.async_save_last_search_params = async_save_params
     chain.process = process
@@ -493,13 +492,12 @@ def test_id_search_stream_failure_preserves_order_and_skips_result_cache(
         ]
 
     monkeypatch.setattr(media_module, "MediaChain", FakeMediaChain)
-    chain.cancel_ai_recommend = lambda: order.append("cancel")
     chain.async_save_last_search_params = save_params
     chain._async_save_results = save_results
 
     events = asyncio.run(collect_events())
 
-    assert order == ["cancel", "params", "recognize"]
+    assert order == ["params", "recognize"]
     assert events == [
         {"type": "error", "success": False, "message": "媒体信息识别失败"}
     ]
@@ -623,7 +621,6 @@ def test_title_search_sync_async_share_empty_result_decisions(monkeypatch):
     chain._build_title_search_meta = lambda torrent, _mtype: MetaInfo(
         title=torrent.title
     )
-    chain.cancel_ai_recommend = lambda: None
     chain.save_last_search_params = lambda **_kwargs: None
     chain.async_save_last_search_params = save_params
     chain._save_results = lambda contexts: saved_results.append(list(contexts))

@@ -182,7 +182,7 @@ def submit_platform_payload(
         return _reject_platform_payload("not_ready", source)
     if not all((source, connection_id, provider, identity_namespace, parser_owner)) or policy_revision is None:
         return _reject_platform_payload("identity_missing", source)
-    if channel in {NotificationChannel.Web, NotificationChannel.WebAgent}:
+    if channel in {NotificationChannel.Web}:
         return _reject_platform_payload("reserved_identity", source)
     try:
         body = dumps(dict(payload), sort_keys=True).encode()

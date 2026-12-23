@@ -1,5 +1,5 @@
 """
-验证同步和异步卸载在真实SQLite清单上的原子成员更新。
+验证并发卸载在真实SQLite清单上的原子成员更新。
 """
 
 import asyncio
@@ -9,14 +9,11 @@ from contextlib import nullcontext
 from copy import deepcopy
 from unittest.mock import Mock
 
-import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import sessionmaker
 
 from app.api.endpoints import plugin as endpoint
-from app.application import scheduling
 from app.application.configuration import SystemConfigService
-from app.application.plugin import folders, management, routes
 from app.db.models.systemconfig import SystemConfig
 from app.schemas.types import SystemConfigKey
 from tests.support.plugin.transactions import _AtomicSystemConfig
@@ -74,10 +71,9 @@ class _ThreadExecutor:
         return await asyncio.to_thread(operation)
 
 
-@pytest.mark.parametrize("paths", [("sync", "sync"), ("sync", "async"), ("async", "async")])
-def test_concurrent_uninstalls_preserve_other_members_and_install_update(paths, tmp_path, monkeypatch):
+def test_concurrent_uninstalls_preserve_other_members_and_install_update(tmp_path, monkeypatch):
     """
-    两条卸载入口删除不同插件时均保留另一请求及后续原子安装的变更。
+    两个并发请求删除不同插件时均保留另一请求及后续原子安装的变更。
     """
     engine = sa.create_engine(f"sqlite:///{tmp_path / 'membership.db'}", connect_args={"timeout": 5})
     SystemConfig.__table__.create(engine)
@@ -94,28 +90,19 @@ def test_concurrent_uninstalls_preserve_other_members_and_install_update(paths, 
     manager.get_plugin_source_instances.return_value = []
     manager.stop.return_value = None
     monkeypatch.setattr(endpoint, "get_plugin_manager", lambda: manager)
-    monkeypatch.setattr(management, "get_plugin_manager", lambda: manager)
     monkeypatch.setattr(endpoint, "get_configured_system_config", lambda: config)
-    monkeypatch.setattr(management, "get_configured_system_config", lambda: config)
-    for module, names in [(endpoint, ["remove_plugin_api", "remove_plugin_job", "remove_plugin_from_folders"]),
-                          (routes, ["remove_plugin_api"]), (scheduling, ["remove_plugin_job"]),
-                          (folders, ["remove_plugin_from_folders"])]:
-        for name in names:
-            monkeypatch.setattr(module, name, lambda _: None)
+    for name in ("remove_plugin_api", "remove_plugin_job", "remove_plugin_from_folders"):
+        monkeypatch.setattr(endpoint, name, lambda _: None)
 
-    def uninstall(arguments):
+    def uninstall(plugin_id):
         """
-        每个请求持有自己的调用线程及异步事件循环。
+        在独立线程执行 HTTP 卸载请求。
         """
-        path, plugin_id = arguments
-        if path == "sync":
-            assert endpoint.uninstall_plugin(plugin_id, None).success
-        else:
-            asyncio.run(management.uninstall_plugin_runtime(plugin_id))
+        assert endpoint.uninstall_plugin(plugin_id, None).success
 
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(uninstall, zip(paths, ["A", "B"])))
+            list(pool.map(uninstall, ["A", "B"]))
         with factory() as session:
             assert session.execute(sa.select(SystemConfig.value)).scalar_one() == ["Unrelated"]
         config.update_atomically(SystemConfigKey.UserInstalledPlugins,

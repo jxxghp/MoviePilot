@@ -11,7 +11,7 @@ from app.application.configuration import (
     ApiRuntimeConfig,
     get_api_runtime_config_snapshot,
 )
-from app.application.messaging.chat import AsyncAgentChatRepository, AsyncUnitOfWork
+from app.application.database import AsyncUnitOfWork
 from app.application.outbox import AsyncOutboxDispatchStore, AsyncOutboxStager
 from app.application.subscription.contract import (
     SubscriptionHistoryStagingPort,
@@ -19,11 +19,7 @@ from app.application.subscription.contract import (
     SubscriptionStagingPort,
 )
 from app.runtime.tasks import TaskRegistry, get_task_registry
-from app.startup.composition.context import (
-    AgentChatRuntime,
-    HostRuntime,
-    SubscriptionRuntime,
-)
+from app.startup.composition.context import HostRuntime, SubscriptionRuntime
 
 
 def get_host_runtime(request: Request) -> HostRuntime:
@@ -108,45 +104,6 @@ def resolve_api_runtime_config(value: object) -> ApiRuntimeConfig:
     if isinstance(value, ApiRuntimeConfig):
         return value
     return get_api_runtime_config_snapshot()
-
-
-def get_agent_chat_runtime(
-    runtime: HostRuntime = Depends(get_host_runtime),
-) -> AgentChatRuntime:
-    """
-    从完整宿主运行时收窄到 Agent 会话能力。
-    """
-    return runtime.agent_chat
-
-
-async def get_agent_chat_session(
-    runtime: AgentChatRuntime = Depends(get_agent_chat_runtime),
-) -> AsyncGenerator[object, None]:
-    """
-    从类型化 Agent 会话运行时生成请求独占会话。
-    """
-    async for session in runtime.async_session():
-        yield session
-
-
-def get_agent_chat_repository(
-    session: object = Depends(get_agent_chat_session),
-    runtime: AgentChatRuntime = Depends(get_agent_chat_runtime),
-) -> AsyncAgentChatRepository:
-    """
-    构造绑定当前请求会话的 Agent 会话仓储。
-    """
-    return runtime.repository(session)
-
-
-def get_agent_chat_transaction(
-    session: object = Depends(get_agent_chat_session),
-    runtime: AgentChatRuntime = Depends(get_agent_chat_runtime),
-) -> AsyncUnitOfWork:
-    """
-    构造绑定当前请求会话的 Agent 会话事务端口。
-    """
-    return runtime.transaction(session)
 
 
 def get_subscription_runtime(

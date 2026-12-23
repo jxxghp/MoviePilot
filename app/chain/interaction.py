@@ -239,7 +239,7 @@ class MediaInteractionChain(ChainBase):
         取得当前已授权的用户名及不可变账号身份。
         """
         service = get_channel_authorization()
-        if service is None or channel in {NotificationChannel.Web, NotificationChannel.WebAgent}:
+        if service is None or channel in {NotificationChannel.Web}:
             return username, None
         try:
             actor = service.resolve_operation(channel.value, source, str(userid), operation)

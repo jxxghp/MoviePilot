@@ -2,21 +2,18 @@
 验证交互状态的实例、会话、线程与发送者归属。
 """
 
-from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
-from app.application.messaging.interaction import SlashInteractionManager, interaction_key, scoped_interaction
-from app.application.messaging.interaction.agent import AgentInteractionManager, AgentInteractionOption
+from app.application.messaging.interaction import SlashInteractionManager, scoped_interaction
 from app.application.messaging.media import MediaInteractionManager
-from app.application.messaging.skill import SkillInteractionManager
 from app.application.security import authorization
 from app.schemas.types import NotificationChannel
 
 
-@pytest.mark.parametrize("kind", ["media", "sites", "subscribes", "skills", "update"])
+@pytest.mark.parametrize("kind", ["media", "sites", "subscribes", "update"])
 def test_traditional_state_cannot_cross_instance_chat_thread_or_actor(monkeypatch, kind):
     """
     每个类别的同一发送者可在多处独立交互，老按钮不能消费其他上下文的状态。
@@ -29,9 +26,6 @@ def test_traditional_state_cannot_cross_instance_chat_thread_or_actor(monkeypatc
     if kind == "media":
         store = MediaInteractionManager()
         arguments = {"action": "Search", "keyword": "测试"}
-    elif kind == "skills":
-        store = SkillInteractionManager()
-        arguments = {}
     else:
         store = SlashInteractionManager()
         arguments = {"command": "/" + kind}
@@ -63,67 +57,6 @@ def test_traditional_state_cannot_cross_instance_chat_thread_or_actor(monkeypatc
     assert enter(channel, "renamed", "42", "room", "topic-1", one.request_id) is one
     config["renamed"] = "replacement-instance"
     assert enter(channel, "renamed", "42", "room", "topic-1", one.request_id) is None
-
-
-def test_agent_choice_rejects_wrong_address_and_expires_without_consuming_other_requests(monkeypatch):
-    """
-    同一裸用户 ID 的其他按钮入口不能消费原请求，原上下文只能成功一次。
-    """
-    monkeypatch.setattr(authorization, "get_channel_authorization", lambda: None)
-    store = AgentInteractionManager()
-    channel = NotificationChannel.Telegram
-    home = interaction_key("42", channel, "bot", "room")
-    request = store.create_request(
-        "session", "42", channel.value, "bot", None, None, "请选择",
-        [AgentInteractionOption(label="确认", value="确认")], address=home,
-    )
-    assert store.resolve_web_choice(request.request_id, 1, "42") is None
-    assert store.resolve(request.request_id, 1, "42", address=interaction_key("42", channel, "bot", "other")) is None
-    assert store.resolve(request.request_id, 1, "42", address=home) is not None
-    assert store.resolve(request.request_id, 1, "42", address=home) is None
-
-    expired = store.create_request(
-        "session", "42", channel.value, "bot", None, None, "请选择",
-        [AgentInteractionOption(label="确认", value="确认")], address=home,
-    )
-    expired.created_at = datetime.now() - timedelta(hours=25)
-    assert store.resolve(expired.request_id, 1, "42", address=home) is None
-
-
-def test_revoked_agent_choice_does_not_consume_request(monkeypatch):
-    """
-    Agent 按钮在消费前重新读取当前授权，失败不更改选择或启动 Agent。
-    """
-    from app.application.messaging.interaction import InteractionContext
-    from app.chain.message import MessageChain
-
-    channel = NotificationChannel.Telegram
-    active = Mock()
-    active.notification.return_value = SimpleNamespace(id="instance")
-    active.resolve.side_effect = PermissionError("已停用")
-    monkeypatch.setattr(authorization, "get_channel_authorization", lambda: active)
-    monkeypatch.setattr("app.chain.message.get_channel_authorization", lambda: active)
-    from app.application.messaging.interaction.agent import agent_interaction_manager
-    request = agent_interaction_manager.create_request(
-        "session", "42", channel.value, "bot", None, None, "请选择",
-        [AgentInteractionOption(label="确认", value="确认")],
-        address=interaction_key("42", channel, "bot", "room"),
-    )
-    chain = MessageChain()
-    monkeypatch.setattr(chain, "post_message", Mock())
-    monkeypatch.setattr(chain, "_handle_ai_message", Mock())
-    context = InteractionContext(channel, "bot", "42", None, original_chat_id="room")
-    try:
-        assert not chain._handle_callback(
-            callback_data=f"agent_choice:{request.request_id}:1", context=context,
-        )
-        chain.post_message.assert_called_once()
-        assert chain.post_message.call_args.args[0].title == "当前渠道权限已变化，请重新发起操作"
-        chain._handle_ai_message.assert_not_called()
-        active.resolve.assert_called_once_with(channel.value, "bot", "42")
-        assert agent_interaction_manager.get_request(request.request_id, "42") is request
-    finally:
-        agent_interaction_manager.clear()
 
 
 @pytest.mark.parametrize(("choice", "phase", "intent", "operation", "handler"), [

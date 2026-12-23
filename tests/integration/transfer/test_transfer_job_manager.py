@@ -886,13 +886,8 @@ class TestTransferJobManager:
             bind_terminal_checkpoint(task, failed_transferinfo)
             failed_history_oper = SimpleNamespace(get_by_src=lambda *_args: None)
             chain.transfer_history_repository = failed_history_oper
-            with patch(
-                "app.chain.transfer.settlement.add_transfer_fail",
-                lambda **kwargs: SimpleNamespace(id=1),
-            ), patch(
-                "app.runtime.config.settings.AI_AGENT_ENABLE", False
-            ), patch(
-                "app.runtime.config.settings.AI_AGENT_RETRY_TRANSFER", False
+            with (
+                patch('app.chain.transfer.settlement.add_transfer_fail', lambda **kwargs: SimpleNamespace(id=1)),
             ):
                 state, _ = chain._TransferChain__default_callback(task, failed_transferinfo)
 
@@ -960,15 +955,9 @@ class TestTransferJobManager:
         transfer_history_oper = SimpleNamespace()
         chain.transfer_history_repository = transfer_history_oper
 
-        with patch(
-            "app.chain.transfer.settlement.add_transfer_fail",
-            lambda **kwargs: SimpleNamespace(id=1),
-        ), patch(
-            "app.chain.transfer.execution.MediaChain"
-        ) as media_chain_cls, patch(
-            "app.runtime.config.settings.AI_AGENT_ENABLE", False
-        ), patch(
-            "app.runtime.config.settings.AI_AGENT_RETRY_TRANSFER", False
+        with (
+            patch('app.chain.transfer.settlement.add_transfer_fail', lambda **kwargs: SimpleNamespace(id=1)),
+            patch('app.chain.transfer.execution.MediaChain') as media_chain_cls,
         ):
             media_chain_cls.return_value.recognize_by_meta.return_value = None
             state, errmsg = chain._TransferChain__handle_transfer(task)
@@ -1004,15 +993,9 @@ class TestTransferJobManager:
         assert (chain.jobview.add_task(task))
         chain.transfer_history_repository = SimpleNamespace()
 
-        with patch(
-            "app.chain.transfer.settlement.add_transfer_fail",
-            lambda **kwargs: None,
-        ), patch(
-            "app.chain.transfer.execution.MediaChain"
-        ) as media_chain_cls, patch(
-            "app.runtime.config.settings.AI_AGENT_ENABLE", False
-        ), patch(
-            "app.runtime.config.settings.AI_AGENT_RETRY_TRANSFER", False
+        with (
+            patch('app.chain.transfer.settlement.add_transfer_fail', lambda **kwargs: None),
+            patch('app.chain.transfer.execution.MediaChain') as media_chain_cls,
         ):
             media_chain_cls.return_value.recognize_by_meta.return_value = None
             state, errmsg = chain._TransferChain__handle_transfer(task)
@@ -1039,15 +1022,9 @@ class TestTransferJobManager:
         assert (chain.jobview.add_task(task))
         chain.transfer_history_repository = SimpleNamespace()
 
-        with patch(
-            "app.chain.transfer.settlement.add_transfer_fail",
-            lambda **kwargs: SimpleNamespace(id=77),
-        ), patch(
-            "app.chain.transfer.execution.MediaChain"
-        ) as media_chain_cls, patch(
-            "app.runtime.config.settings.AI_AGENT_ENABLE", False
-        ), patch(
-            "app.runtime.config.settings.AI_AGENT_RETRY_TRANSFER", False
+        with (
+            patch('app.chain.transfer.settlement.add_transfer_fail', lambda **kwargs: SimpleNamespace(id=77)),
+            patch('app.chain.transfer.execution.MediaChain') as media_chain_cls,
         ):
             media_chain_cls.return_value.recognize_by_meta.return_value = None
             chain._TransferChain__handle_transfer(task)

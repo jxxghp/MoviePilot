@@ -24,7 +24,6 @@ class TelegramPlatform(ChannelPlatformBase):
     private_forbidden_suffixes = ("@chatroom",)
     private_pattern = '[1-9][0-9]*'
     interaction = True
-    text_confirmation = True
     binding_fields = ("telegram_userid",)
     edit_fields = ("TELEGRAM_CHAT_ID", "TELEGRAM_TOPIC_ID")
     public_fields = frozenset({"API_URL"})

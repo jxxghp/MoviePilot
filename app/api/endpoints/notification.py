@@ -193,15 +193,15 @@ def read_channel_connection_references(
     _: ApiPrincipal = Depends(get_current_active_superuser),
 ) -> _SchemaResponse[ChannelConnectionReferences]:
     """
-    为管理员确认移除提供保留的成员及任务记录数量。
+    为管理员确认移除提供保留的成员记录数量。
     """
     if not any(item.id == connection_id for item in _channel_settings().read().connections):
         raise HTTPException(status_code=404, detail="连接不存在或已移除")
     authorization = get_channel_authorization()
     if authorization is None:
         raise HTTPException(status_code=503, detail="暂时无法读取连接引用")
-    members, tasks = authorization.connection_reference_counts(connection_id)
-    return _SchemaResponse(success=True, data=ChannelConnectionReferences(member_count=members, task_count=tasks))
+    members = authorization.connection_member_count(connection_id)
+    return _SchemaResponse(success=True, data=ChannelConnectionReferences(member_count=members))
 
 
 @router.delete("/channels/{connection_id}/connection", summary="删除共享连接", response_model=_SchemaResponse[ChannelConnectionInfo])

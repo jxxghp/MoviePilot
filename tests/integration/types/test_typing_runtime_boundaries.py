@@ -4,22 +4,14 @@
 
 import asyncio
 import json
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
 from app.adapters.network import doh
 from app.adapters.system.fsproxy import FileSystemProxy
-from app.agent.llm.capability import OpenAIChatAudioProvider
-from app.agent.llm.helper import LLMHelper
-from app.agent.mcp import _SseMcpSession
-from app.agent.tools.impl.apply_patch import ApplyPatchTool
-from app.agent.tools.impl.edit_file import EditFileTool
-from app.agent.tools.impl.write_file import WriteFileTool
 from app.chain.anilist import AniListChain
 from app.modules.bangumi import BangumiModule
-from app.schemas.agent import AgentMcpServerConfig
 
 
 @pytest.mark.parametrize(("answer", "expected"), [
@@ -69,94 +61,6 @@ def test_fsproxy_worker_without_pipe_is_closed(monkeypatch):
     with pytest.raises(BrokenPipeError, match="管道创建失败"):
         proxy._ensure_worker()
     assert shutdown.call_count == 2
-
-
-@pytest.mark.parametrize(("audio", "expected"), [
-    (None, None), ({"data": None}, None), ({"data": 123}, None), ({"data": "encoded-audio"}, "encoded-audio"),
-])
-def test_audio_extra_requires_string_payload(audio, expected):
-    """
-    供应方扩展字段中的音频仅接受编码字符串，避免非文本载荷流入文件解码。
-    """
-    message = SimpleNamespace(model_extra={"audio": audio})
-    assert OpenAIChatAudioProvider._extract_audio_data(message) == expected
-
-
-@pytest.mark.parametrize(("payload", "expected"), [
-    ({"type": "text", "text": 12}, ""),
-    ({"type": "text", "text": "正文"}, "正文"),
-    ({"text": "普通正文"}, "普通正文"),
-    ([{"type": "text", "text": 12}, {"type": "text", "text": "正文"}], "正文"),
-])
-def test_llm_text_projection_discards_non_text_content(payload, expected):
-    """
-    混合响应块中的非字符串 text 不会泄漏为正文或导致拼接失败。
-    """
-    assert LLMHelper.extract_text_content(payload) == expected
-
-
-def test_sse_mcp_uninitialized_stream_is_an_explicit_session_error(monkeypatch):
-    """
-    SSE 会话尚无事件流时不能发起初始化或请求，并保留明确可诊断的错误。
-    """
-    session = _SseMcpSession(AgentMcpServerConfig(id="sse", name="SSE", transport="sse", url="https://mcp.test"))
-    monkeypatch.setattr(session, "_post", AsyncMock())
-    with pytest.raises(RuntimeError, match="事件流未初始化"):
-        asyncio.run(session._read_endpoint())
-    with pytest.raises(RuntimeError, match="事件流未初始化"):
-        asyncio.run(session.request("tools/list"))
-
-
-@pytest.mark.parametrize(("server_url", "expected"), [(None, None), ("https://mcp.test/sse", "https://mcp.test/messages")])
-def test_sse_mcp_endpoint_requires_server_url(server_url, expected):
-    """
-    相对 SSE 投递地址必须绑定配置的服务 URL，缺失时拒绝生成错误地址。
-    """
-    session = _SseMcpSession(AgentMcpServerConfig(id="sse", name="SSE", transport="sse", url=server_url))
-
-    async def events():
-        """
-        提供服务端声明的相对消息投递地址。
-        """
-        yield {"event": "endpoint", "data": "/messages"}
-
-    session._event_iterator = events()
-    if expected is None:
-        with pytest.raises(RuntimeError, match="缺少 URL"):
-            asyncio.run(session._read_endpoint())
-    else:
-        assert asyncio.run(session._read_endpoint()) == expected
-
-
-@pytest.mark.parametrize("tool_class", [EditFileTool, WriteFileTool, ApplyPatchTool])
-def test_file_tools_reject_missing_resolved_path(tool_class, monkeypatch, tmp_path):
-    """
-    权限边界未解析出路径时拒绝编辑、写入及补丁，不能落到当前目录。
-    """
-    tool = tool_class(session_id="missing-path", user_id="admin")
-    tool.set_agent_context({"is_admin": True})
-    monkeypatch.setattr(tool_class, "_check_local_file_access", AsyncMock(return_value=(None, None)))
-    path = tmp_path / "safe.txt"
-    if tool_class is EditFileTool:
-        result = asyncio.run(tool.run(str(path), "before", "after"))
-    elif tool_class is WriteFileTool:
-        result = asyncio.run(tool.run(str(path), "after"))
-    else:
-        result = asyncio.run(tool.run(f"*** Begin Patch\n*** Add File: {path}\n+after\n*** End Patch"))
-    assert "无法解析" in result
-    assert not path.exists()
-
-
-def test_apply_patch_without_plan_never_writes(monkeypatch, tmp_path):
-    """
-    补丁规划未产生结果时整体失败，不尝试执行部分文件操作。
-    """
-    tool = ApplyPatchTool(session_id="missing-plan", user_id="admin")
-    monkeypatch.setattr(ApplyPatchTool, "_plan_operations", AsyncMock(return_value=(None, None)))
-    path = tmp_path / "safe.txt"
-    result = asyncio.run(tool.run(f"*** Begin Patch\n*** Add File: {path}\n+after\n*** End Patch"))
-    assert result == "错误：补丁规划失败"
-    assert not path.exists()
 
 
 @pytest.mark.parametrize("result", [None, [], {"id": 1}])

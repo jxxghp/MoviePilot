@@ -208,7 +208,6 @@ def test_unrecognized_audio_replay_settles_failure_once(store, tmp_path, monkeyp
     monkeypatch.setattr(owner, "_recognize_task_meta", Mock(return_value=None))
     monkeypatch.setattr(owner, "_publish_transfer_result", Mock())
     monkeypatch.setattr(owner, "queue_failed_transfer_notification", Mock())
-    monkeypatch.setattr(owner, "_schedule_automatic_ai_takeover", Mock())
     queue = Mock(return_value=True)
     monkeypatch.setattr(owner, "put_to_queue", queue)
     original = TransferTask(fileitem=LocalStorage().get_item(path), meta=MetaBase(title="unidentified"),

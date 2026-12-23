@@ -6,17 +6,12 @@
 """
 
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Sequence, Union
+from typing import Any, Callable, Optional, Sequence
 
 from app.application.messaging.interaction import (
     InteractionContext,
     InteractionDispatch,
 )
-from app.application.messaging.media import media_interaction_manager
-from app.application.messaging.site import site_interaction_manager
-from app.application.messaging.skill import skill_interaction_manager
-from app.application.messaging.subscribe import subscribe_interaction_manager
-from app.schemas.types import NotificationChannel
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,23 +180,3 @@ class InteractionRouter:
                 if result.handled:
                     return result
         return InteractionDispatch(handled=False)
-
-
-def has_pending_interaction(
-        user_id: Union[str, int], channel: NotificationChannel, source: str, chat_id: Optional[str] = None,
-) -> bool:
-    """
-    供 WebAgent 判断用户是否处于传统交互会话。
-    """
-    from app.application.messaging.update import update_interaction_manager
-
-    return any(
-        manager.get_by_user(user_id, channel, source, chat_id) is not None
-        for manager in (
-            site_interaction_manager,
-            subscribe_interaction_manager,
-            skill_interaction_manager,
-            media_interaction_manager,
-            update_interaction_manager,
-        )
-    )

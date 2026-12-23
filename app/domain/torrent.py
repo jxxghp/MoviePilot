@@ -534,7 +534,7 @@ def decide_existing_task(
     :param media_extensions: 视频后缀集合
     :param custom_words: 来源识别词，与新任务选集使用同一份
     :param episode_selection: 目标季与已确认的季集映射，与新任务选集使用同一份
-    :param user_specified: 用户明确指定了这个种子（Web、接口、智能助手、消息交互中选中具体资源）：
+    :param user_specified: 用户明确指定了这个种子（Web、接口、消息交互中选中具体资源）：
         这次的明确要求覆盖之前的取消与暂停，被取消的目标重新选中，暂停且目标未下完的任务恢复下载
     :return: 受理或拒绝决策
     """

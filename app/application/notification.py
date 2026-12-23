@@ -78,7 +78,7 @@ def channel_interaction_is_enabled(channel: NotificationChannel, source: str) ->
     """
     按有效连接配置检查机器人入站，兼容没有独立开关的旧入口。
     """
-    if channel in {NotificationChannel.Web, NotificationChannel.WebAgent}:
+    if channel in {NotificationChannel.Web}:
         return True
     config = NotificationHelper().get_configs(include_disabled=True).get(source)
     if config is None:

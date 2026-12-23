@@ -1085,7 +1085,7 @@ class _SystemUpdateRenderer:
         """
         if not source:
             return False
-        metadata = {"userid": userid} if channel == NotificationChannel.WebAgent else None
+        metadata = None
         return bool(
             self._messenger.edit_message(
                 channel=channel,

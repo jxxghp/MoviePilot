@@ -8,7 +8,7 @@ import time
 from typing import Any, AsyncGenerator, AsyncIterator, Coroutine, Iterator, List, Optional, cast
 from uuid import uuid4
 
-from fastapi import Body, Depends, HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from app.api.dependencies.auth import require_operation_token
@@ -29,7 +29,6 @@ from app.schemas.context import SubtitleInfo as _SchemaSubtitleInfo
 from app.schemas.media import resolve_media_identity
 from app.schemas.response import Response as _SchemaResponse
 from app.schemas.search import SearchLastContextData as _SchemaSearchLastContextData
-from app.schemas.search import SearchRecommendStatusData as _SchemaSearchRecommendStatusData
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.schemas.types import MediaSource, MediaType
 
@@ -99,11 +98,11 @@ def _parse_site_list(sites: Optional[str]) -> Optional[List[int]]:
 
 def _parse_media_type(mtype: Optional[str]) -> Optional[MediaType]:
     """
-    解析媒体类型，兼容前端和 Agent 使用的 movie/tv 取值。
+    解析媒体类型，兼容前端使用的 movie/tv 取值。
     """
     if not mtype:
         return None
-    mediatype = MediaType.from_agent(mtype)
+    mediatype = MediaType.from_key(mtype)
     if mediatype:
         return mediatype
     try:
@@ -895,73 +894,3 @@ async def search_subtitle_by_id(
     return _SchemaResponse(
         success=True, data=_serialize_signed_subtitle_results(subtitles)
     )
-
-
-@router.post(
-    "/recommend",
-    summary="AI推荐资源",
-    response_model=_SchemaResponse[_SchemaSearchRecommendStatusData],
-)
-async def recommend_search_results(
-    filtered_indices: Optional[List[int]] = Body(
-        None, embed=True, description="筛选后的索引列表"
-    ),
-    check_only: bool = Body(False, embed=True, description="仅检查状态，不启动新任务"),
-    force: bool = Body(False, embed=True, description="强制重新推荐，清除旧结果"),
-    _: _SchemaTokenPayload = Depends(require_operation_token("search.recommend")),
-) -> Any:
-    """
-    启动 AI 推荐或只读查询当前状态，禁用和只读状态无需读取搜索结果缓存。
-
-    :param filtered_indices: 可选资源索引，省略时推荐当前全部候选
-    :param check_only: 仅读取状态，不启动或取消任务，也不反序列化搜索缓存
-    :param force: 清除旧状态并启动新任务，优先于 check_only
-    :param _: 已验证的访问令牌
-    :return: 推荐状态与已完成结果索引；推荐失败在 message 中返回原因
-    """
-    recommend_chain = SearchChain()
-    # 禁用与只读轮询仅访问推荐状态，不反序列化可能很大的搜索结果缓存。
-    if not recommend_chain.is_ai_recommend_enabled:
-        return _SchemaResponse(success=True, data={"status": "disabled"})
-    if check_only and not force:
-        current_status = recommend_chain.get_current_recommend_status_only()
-        if current_status.get("status") == "error":
-            error_msg = current_status.pop("error", "未知错误")
-            return _SchemaResponse(success=False, message=error_msg, data=current_status)
-        return _SchemaResponse(success=True, data=current_status)
-
-    # 只有真正启动或检查推荐输入变化时才读取候选资源。
-    results = await recommend_chain.async_last_search_results() or []
-    if not results:
-        return _SchemaResponse(
-            success=False, message="没有可用的搜索结果", data={"status": "error"}
-        )
-
-    # 如果是强制模式，先取消并清除旧结果，然后直接启动新任务
-    if force:
-        logger.info("收到新推荐请求，清除旧结果并启动新任务")
-        recommend_chain.cancel_ai_recommend()
-        recommend_chain.start_recommend_task(filtered_indices, len(results), results)
-        # 直接返回运行中状态
-        return _SchemaResponse(success=True, data={"status": "running"})
-
-    # 获取当前状态（会检测请求是否变化）
-    status_data = recommend_chain.get_recommend_status(filtered_indices, len(results))
-
-    # 如果功能未启用，直接返回禁用状态
-    if status_data.get("status") == "disabled":
-        return _SchemaResponse(success=True, data=status_data)
-
-    # 如果是空闲状态，启动新任务
-    if status_data["status"] == "idle":
-        recommend_chain.start_recommend_task(filtered_indices, len(results), results)
-        # 立即返回运行中状态
-        return _SchemaResponse(success=True, data={"status": "running"})
-
-    # 如果有错误，将错误信息放到message中
-    if status_data.get("status") == "error":
-        error_msg = status_data.pop("error", "未知错误")
-        return _SchemaResponse(success=False, message=error_msg, data=status_data)
-
-    # 返回当前状态
-    return _SchemaResponse(success=True, data=status_data)

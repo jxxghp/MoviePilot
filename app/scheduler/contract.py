@@ -5,7 +5,6 @@ Scheduler 职责 owner 的静态组合宿主合同。
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
-    from app.application.agenttask import AgentTaskRepository
     from app.scheduler.registry import ExecutionRegistry, SchedulerHandle
     from app.scheduler.services import SchedulerServices
 
@@ -14,8 +13,6 @@ if TYPE_CHECKING:
         声明 Scheduler Facade 提供给各职责 owner 的共享状态与入口。
         """
 
-        _agent_task_interruptions_reconciled: bool
-        _agent_tasks: AgentTaskRepository | None
         _auth_count: int
         _auth_message: bool
         _auth_plugin_routes_pending: bool
@@ -52,24 +49,18 @@ if TYPE_CHECKING:
         _supports_progress_callback: Callable[..., bool]
         _submit_cross_thread: Callable[..., bool]
         _submit_to_loop: Callable[..., bool]
-        _reconcile_agent_task_interruptions: Callable[..., None]
         aget_progress: Callable[..., Any]
-        agent_heartbeat: Callable[..., Any]
         clear_cache: Callable[..., Any]
         database_backup: Callable[..., Any]
-        execute_agent_task: Callable[..., Any]
         full_gc: Callable[..., Any]
         get_progress: Callable[..., Any]
-        init_agent_task_jobs: Callable[..., None]
         init_plugin_jobs: Callable[..., None]
         init_workflow_jobs: Callable[..., None]
         list: Callable[..., Any]
-        remove_agent_task_job: Callable[..., None]
         remove_plugin_job: Callable[..., None]
         remove_workflow_job: Callable[..., None]
         start: Callable[..., bool]
         stop: Callable[..., None]
-        update_agent_task_job: Callable[..., Any]
         update_plugin_job: Callable[..., None]
         update_workflow_job: Callable[..., None]
         user_auth: Callable[..., Any]

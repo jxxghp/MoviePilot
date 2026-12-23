@@ -317,42 +317,6 @@
         "reason": "插件重载后由 Scheduler 对齐插件提供的定时任务。"
       },
       {
-        "caller": "app.startup.initializers.agent",
-        "qualname": "AgentInitializer.__init__",
-        "method": "add_event_listener",
-        "receiver_kind": "canonical_singleton",
-        "events": [
-          "EventType.ConfigChanged"
-        ],
-        "dynamic": false,
-        "invalid": false,
-        "handler": "_handle_agent_config_changed",
-        "registration_kind": "listener",
-        "priority": "<default>",
-        "fingerprint": "829bb1b5d09ee66c26f4f500a25e12a768f041a8bcc5dab8954453a186fe0909",
-        "classification": "approved_static_registration",
-        "owner": "app.startup.initializers.agent",
-        "reason": "Agent 初始化器监听配置变化并刷新 Agent 运行配置。"
-      },
-      {
-        "caller": "app.startup.initializers.modules",
-        "qualname": "_initialize_modules",
-        "method": "add_event_listener",
-        "receiver_kind": "constructed_manager",
-        "events": [
-          "EventType.NoticeMessage"
-        ],
-        "dynamic": false,
-        "invalid": false,
-        "handler": "dispatch_web_agent_message_event",
-        "registration_kind": "listener",
-        "priority": "<default>",
-        "fingerprint": "043b1451d0995070b782b4c0e78186cbb1c019c9cfd23500cd9c84c0d1992218",
-        "classification": "approved_static_registration",
-        "owner": "app.startup.initializers.modules",
-        "reason": "模块初始化阶段把通知消息桥接到 WebAgent 消息分发入口。"
-      },
-      {
         "caller": "app.workflow",
         "qualname": "WorkflowManager.register_workflow_event",
         "method": "add_event_listener",

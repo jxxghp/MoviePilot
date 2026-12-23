@@ -143,7 +143,7 @@ def test_token_failure_skips_request():
     http = FakeHttp([FakeResponse({"code": 10003, "msg": "invalid app_secret"})], [])
     client = _client(http)
 
-    response = client.create_card("{}")
+    response = client.patch_message("om1", "{}")
 
     assert not response.success()
     assert response.code == NETWORK_ERROR_CODE
@@ -185,28 +185,6 @@ def test_path_params_are_url_encoded():
 
     assert http.calls[0]["method"] == "DELETE"
     assert http.calls[0]["url"] == "https://open.feishu.cn/open-apis/im/v1/messages/om%2F1%3Fx/reactions/r%231"
-
-
-def test_cardkit_requests():
-    """
-    CardKit 创建、流式更新与设置更新使用各自的方法、路径和请求体。
-    """
-    http = FakeHttp([_token()], [_ok({"card_id": "c1"}), _ok(), _ok()])
-    client = _client(http)
-
-    assert client.create_card('{"schema": "2.0"}').data == {"card_id": "c1"}
-    client.update_card_element_content("c1", "body", "文本", 2, "u2")
-    client.update_card_settings("c1", '{"config": {}}', 3, "u3")
-
-    create, content, settings = http.calls
-    assert (create["method"], create["url"]) == ("POST", "https://open.feishu.cn/open-apis/cardkit/v1/cards")
-    assert create["json"] == {"type": "card_json", "data": '{"schema": "2.0"}'}
-    assert content["method"] == "PUT"
-    assert content["url"].endswith("/open-apis/cardkit/v1/cards/c1/elements/body/content")
-    assert content["json"] == {"uuid": "u2", "content": "文本", "sequence": 2}
-    assert settings["method"] == "PATCH"
-    assert settings["url"].endswith("/open-apis/cardkit/v1/cards/c1/settings")
-    assert settings["json"] == {"settings": '{"config": {}}', "uuid": "u3", "sequence": 3}
 
 
 def test_upload_image_and_file_use_multipart(tmp_path: Path):

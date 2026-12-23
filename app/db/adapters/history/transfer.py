@@ -163,7 +163,7 @@ def project_transfer_history(record: object) -> TransferHistorySnapshot:
 
 class TransactionalTransferHistoryRepository:
     """
-    为整理、Agent、工作流和历史接口创建短生命周期 Session。
+    为整理、工作流和历史接口创建短生命周期 Session。
     """
 
     async def async_template_page(

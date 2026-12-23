@@ -16,7 +16,6 @@ from app.adapters.system.resource import (
     configure_resource_version_provider,
     reset_resource_version_provider,
 )
-from app.agent.tools.manager import MoviePilotToolsManager
 from app.application.database import (
     configure_database_governance,
     get_database_governance,
@@ -101,68 +100,31 @@ def test_resource_version_provider_reset_contract() -> None:
         configure_resource_version_provider(previous)
 
 
-def test_tool_manager_data_context_reset_contract() -> None:
-    """
-    工具管理器 reset 应清除旧上下文和由它物化的工具目录。
-    """
-    manager = MoviePilotToolsManager()
-    first = object()
-    second = object()
-
-    # 注入只实现当前用例所需能力的替身，验证配置替换与重置。
-    manager.set_data_context(first)  # type: ignore[arg-type]
-    manager.tools = [object()]
-    # 用哨兵对象替换运行状态，确认重置会清除旧依赖。
-    manager.catalog = object()  # type: ignore[assignment]
-    manager._catalog_materialized = True
-    manager._catalog_managed_by_factory = True
-
-    manager.reset_data_context()
-    manager.reset_data_context()
-    assert manager._data is None
-    assert manager.tools == []
-    assert manager.catalog is None
-    assert manager._plugin_agent_tools_revision == -1
-    assert manager._catalog_materialized is False
-
-    # 注入只实现当前用例所需能力的替身，验证配置替换与重置。
-    manager.set_data_context(second)  # type: ignore[arg-type]
-    assert manager._data is second
-    assert manager._data is not first
-
-
 def test_scheduler_runtime_binding_reset_contract() -> None:
     """
     停止态 Scheduler reset 后拒绝旧仓储和服务，并允许下一代装配。
     """
     scheduler = object.__new__(Scheduler)
     Scheduler.__init__(scheduler)
-    first_tasks = object()
+    object()
     first_services = object()
-    second_tasks = object()
+    object()
     second_services = object()
 
     # 注入只实现当前用例所需能力的替身，验证配置替换与重置。
-    scheduler.configure_agent_tasks(first_tasks)  # type: ignore[arg-type]
     # 注入只实现当前用例所需能力的替身，验证配置替换与重置。
     scheduler.configure_services(first_services)  # type: ignore[arg-type]
-    assert scheduler._agent_task_repository() is first_tasks
     assert scheduler._scheduler_services() is first_services
 
     scheduler.reset_runtime_bindings()
     scheduler.reset_runtime_bindings()
-    with pytest.raises(RuntimeError, match="AgentTask 仓储尚未注入"):
-        scheduler._agent_task_repository()
     with pytest.raises(RuntimeError, match="业务能力尚未注入"):
         scheduler._scheduler_services()
 
     # 注入只实现当前用例所需能力的替身，验证配置替换与重置。
-    scheduler.configure_agent_tasks(second_tasks)  # type: ignore[arg-type]
     # 注入只实现当前用例所需能力的替身，验证配置替换与重置。
     scheduler.configure_services(second_services)  # type: ignore[arg-type]
-    assert scheduler._agent_task_repository() is second_tasks
     assert scheduler._scheduler_services() is second_services
-    assert scheduler._agent_task_repository() is not first_tasks
 
 
 def test_event_manager_host_binding_reset_contract() -> None:

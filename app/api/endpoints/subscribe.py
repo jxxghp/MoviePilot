@@ -339,7 +339,7 @@ async def create_subscribe(
     # 类型转换
     if subscribe_in.type and str(subscribe_in.type).strip():
         raw_type = str(subscribe_in.type).strip()
-        mtype = MediaType.from_agent(raw_type)
+        mtype = MediaType.from_key(raw_type)
         if mtype is None:
             try:
                 mtype = MediaType(raw_type)
@@ -440,7 +440,7 @@ def _sanitize_subscribe_core_fields(
         else:
             subscribe_dict.pop("type", None)
         return None
-    normalized_type = MediaType.from_agent(raw_type)
+    normalized_type = MediaType.from_key(raw_type)
     if normalized_type is None:
         try:
             normalized_type = MediaType(raw_type)
@@ -828,7 +828,7 @@ async def popular_subscribes(
             raw_type = sub.get("type")
             if not isinstance(raw_type, str):
                 continue
-            media.type = MediaType.from_agent(raw_type) or MediaType(raw_type)
+            media.type = MediaType.from_key(raw_type) or MediaType(raw_type)
             raw_source = sub.get("media_source")
             if isinstance(raw_source, str):
                 normalized_source = normalize_media_source(raw_source)
@@ -1080,7 +1080,6 @@ async def subscribe_share_statistics(
     返回每个分享人分享的媒体数量以及总的复用人次
     """
     return await MoviePilotServerHelper.async_get_subscribe_share_statistics()
-
 
 
 async def _subscription_ownership_admin(

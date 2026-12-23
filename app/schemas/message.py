@@ -195,7 +195,6 @@ class IncomingMessage(BaseModel):
 
     _admission_proof: object = _PrivateAttr(default=None)
     # 仅受信入站解析器登记本轮的会话参考，模型序列化不携带群聊原文。
-    _conversation_context: tuple[str, ...] = _PrivateAttr(default=())
 
     @field_validator("images", mode="before")
     @classmethod
@@ -519,7 +518,7 @@ class Message(BaseModel):
     original_message_id: Optional[Union[str, int]] = Field(default=None, description="原消息ID，用于编辑消息")
     original_chat_id: Optional[str] = Field(default=None, description="原消息的聊天ID，用于编辑消息")
     thread_id: Optional[str] = Field(default=None, description="原会话内的回复话题或线程 ID")
-    delivery_kind: Optional[_Literal["event_notification", "reply", "task_result", "authorization_receipt"]] = Field(
+    delivery_kind: Optional[_Literal["event_notification", "reply", "authorization_receipt"]] = Field(
         default=None, description="宿主的投递语义，决定使用通知开关还是交互开关",
     )
     private_delivery: bool = Field(default=False, description="是否必须按用户身份投递到私聊，禁止回退原会话或最近会话映射")
@@ -550,8 +549,6 @@ class Message(BaseModel):
     _delivery_results: Optional[list[_DeliveryResult]] = _PrivateAttr(default=None)
     _attachment_part: int = _PrivateAttr(default=0)
     _attachment_part_final: bool = _PrivateAttr(default=True)
-    _task_recipient: tuple[str, int, str] | None = _PrivateAttr(default=None)
-    _task_group_chat_id: str | None = _PrivateAttr(default=None)
 
     _notification_owner_identity: str | None = _PrivateAttr(default=None)
 
@@ -568,33 +565,6 @@ class Message(BaseModel):
         """
         self._notification_owner_identity = identity
 
-    def bind_task_recipient(
-        self, authorization_id: str, user_id: int, identity: str, *, group_chat_id: str | None = None,
-    ) -> None:
-        """
-        保留宿主签发的任务接收人供出队检查，序列化时不携带该授权。
-
-        :param authorization_id: 任务冻结的渠道成员 ID
-        :param user_id: 执行账号的主键
-        :param identity: 执行账号的不可变身份
-        :param group_chat_id: 已授权的原群地址；默认向个人投递
-        """
-        self._task_recipient = (authorization_id, user_id, identity)
-        self._task_group_chat_id = group_chat_id
-
-    @property
-    def task_recipient(self) -> tuple[str, int, str] | None:
-        """
-        返回当前进程内任务投递的授权和账号绑定。
-        """
-        return self._task_recipient
-
-    @property
-    def task_group_chat_id(self) -> str | None:
-        """
-        返回入队时已授权的原群地址，供派发前复核。
-        """
-        return self._task_group_chat_id
 
     def bind_delivery_connection(self, connection_id: str, identity_namespace: str) -> None:
         """
@@ -785,49 +755,6 @@ class SubscriptionMessage(BaseModel):
     icon: Optional[str] = Field(default=None, description="Vuetify 存储图标")
     url: Optional[str] = Field(default=None, description="访问地址")
     data: Optional[dict[str, JsonData]] = Field(default_factory=dict, description="返回的结构化数据")
-
-
-class AgentWebChatRequest(BaseModel):
-    """
-    Web 智能助手对话请求。
-    """
-
-    class AgentWebChatFile(BaseModel):
-        """
-        Web 智能助手输入附件。
-        """
-
-        ref: str = Field(..., min_length=1, description="附件的访问地址或渠道文件引用")
-        name: Optional[str] = Field(None, description="附件文件名")
-        mime_type: Optional[str] = Field(None, description="附件的 MIME 类型")
-        size: Optional[int] = Field(None, description="附件大小，单位为字节")
-        local_path: Optional[str] = Field(None, description="附件在服务端的本地路径")
-        status: Optional[str] = Field(None, description="附件处理状态")
-
-    text: str = Field(default="", description="用户本轮输入")
-    display_text: Optional[str] = Field(None, description="展示历史中记录的用户可读文本；为空时使用 text")
-    session_id: Optional[str] = Field(None, description="前端会话标识，相同标识复用同一段 Agent 记忆")
-    images: Optional[List[str]] = Field(default_factory=list, description="图片 URL 或 data URL 列表")
-    audio_refs: Optional[List[str]] = Field(default_factory=list, description="语音/音频引用列表")
-    files: Optional[List[AgentWebChatFile]] = Field(default_factory=list, description="文件附件列表")
-    choice_selection: Optional[Dict[str, JsonData]] = Field(default=None, description="用户通过按钮选择时的完整选择快照")
-    original_message_id: Optional[Union[str, int]] = Field(
-        default=None,
-        description="WebAgent 按钮回调关联的原消息 ID，用于传统交互原地编辑卡片",
-    )
-    original_chat_id: Optional[Union[str, int]] = Field(default=None, description="WebAgent 按钮回调关联的原聊天 ID，用于传统交互原地编辑卡片")
-    echo_user: bool = Field(default=True, description="是否在展示历史中记录本轮用户消息")
-
-
-class AgentWebChoiceRequest(BaseModel):
-    """
-    Web 智能助手按钮选择请求。
-    """
-
-    session_id: Optional[str] = Field(None, description="前端会话标识，用于保持与原对话窗口的关联")
-    callback_data: str = Field(..., min_length=1, description="Agent 工具生成的按钮回调数据")
-    original_message_id: Optional[Union[str, int]] = Field(default=None, description="WebAgent 原助手消息 ID，用于传统按钮回调原地编辑")
-    original_chat_id: Optional[Union[str, int]] = Field(default=None, description="WebAgent 原聊天 ID，用于传统按钮回调原地编辑")
 
 
 class MessageAttachmentRead(BaseModel):

@@ -1,5 +1,5 @@
 """
-Agent 系统设置的静态合同、Schema 和专用操作边界。
+系统设置的静态合同、Schema 和专用操作边界。
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from typing_extensions import TypedDict
 
 from app.application.security.secrets import is_secret_setting_key
 from app.runtime.config import Settings
-from app.schemas.agent import AgentMcpServerConfig
 from app.schemas.category import ClassificationPolicyState
 from app.schemas.channel import ChannelSettings
 from app.schemas.common import JsonData
@@ -122,7 +121,7 @@ ScrapingPolicyValue = Annotated[
 @dataclass(frozen=True, slots=True)
 class SettingSpec:
     """
-    描述一个可被 Agent 发现、读取或受控更新的设置项。
+    描述一个可被设置管理接口发现、读取或受控更新的设置项。
 
     :param key: 公开设置键，用于发现、读取和更新
     :param source: 配置来源，settings 为运行配置，systemconfig 为数据库配置
@@ -501,18 +500,8 @@ SYSTEMCONFIG_CONTRACTS: dict[SystemConfigKey, _SystemConfigContract] = {
         operations=("replace",),
         examples=({"start": "08:00", "end": "23:00"},),
     ),
-    SystemConfigKey.AIAgentConfig: _internal_contract(
-        "ai_agent", Optional[dict[str, JsonData]], sensitive=True
-    ),
     SystemConfigKey.GithubAuth: _internal_contract(
         "dependencies", Optional[dict[str, JsonData]], sensitive=True
-    ),
-    SystemConfigKey.AIAgentMcpServers: _contract(
-        "ai_agent",
-        Optional[list[AgentMcpServerConfig]],
-        operations=_LIST_OBJECT_OPERATIONS,
-        match_field="id",
-        sensitive=True,
     ),
     SystemConfigKey.NotificationTemplates: _contract(
         "notifications", dict[str, NotificationTemplate], operations=_OBJECT_OPERATIONS
@@ -566,7 +555,6 @@ _IMMEDIATE_SETTINGS_IN_RESTART_GROUPS = frozenset(
     {
         "API_DOCS_ENABLE",
         "API_TOKEN_LABEL",
-        "MCP_API_TOKEN_WRITE_ENABLE",
         "VAPID_PUBLIC_KEY",
         "VAPID_PRIVATE_KEY",
         "VAPID_SUBJECT",
@@ -584,7 +572,7 @@ def _load_source_catalog() -> dict[str, Any]:
 
 def _format_declared_type(annotation: Any) -> str:
     """
-    把字段注解转换为稳定且便于 Agent 阅读的类型文本。
+    把字段注解转换为稳定且便于客户端阅读的类型文本。
     """
     rendered = str(annotation).replace("typing.", "")
     return rendered.replace("<class '", "").replace("'>", "")
@@ -594,12 +582,6 @@ def _runtime_dependencies(key: str) -> tuple[str, ...]:
     """
     返回可由键名前缀可靠推导的运行时依赖项。
     """
-    if key.startswith("AUDIO_INPUT_"):
-        return ("AI_AGENT_ENABLE", "LLM_SUPPORT_AUDIO_INPUT")
-    if key.startswith("AUDIO_OUTPUT_"):
-        return ("AI_AGENT_ENABLE", "LLM_SUPPORT_AUDIO_OUTPUT")
-    if key.startswith(("LLM_", "AI_AGENT_", "AGENT_")):
-        return () if key == "AI_AGENT_ENABLE" else ("AI_AGENT_ENABLE",)
     if key.startswith("DB_POSTGRESQL_") or key.startswith("DB_SQLITE_"):
         return ("DB_TYPE",)
     if key.startswith("CACHE_REDIS_"):

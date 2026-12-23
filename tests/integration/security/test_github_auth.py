@@ -3,98 +3,12 @@ GitHub Token 设备授权应用服务的协议边界测试。
 """
 
 from dataclasses import dataclass
-from threading import RLock
-from unittest.mock import patch
 
 import pytest
 
-from app.agent.llm import auth as llm_auth
-from app.agent.llm.auth import _ProviderAuth
-from app.agent.llm.catalog import ProviderAuthMethod, ProviderSpec
-from app.agent.llm.session import _ProviderSession
 from app.application.github_auth import GithubAuthService
 from app.domain.github import GithubDeviceCode, GithubTokenExchange, GithubUser
 from app.schemas.types import SystemConfigKey
-
-
-class _CopilotAuthHarness(_ProviderAuth, _ProviderSession):
-    """
-    提供 Copilot 设备授权测试所需的最小 Provider 运行时。
-    """
-
-    def __init__(self) -> None:
-        """
-        初始化临时会话和保存结果。
-        """
-        self._lock = RLock()
-        self._pending_sessions = {}
-        self._oauth_state_index = {}
-        self.saved_auth: dict[str, dict] = {}
-
-    async def _get_provider_async(self, provider_id: str, **kwargs) -> ProviderSpec:
-        """
-        返回支持设备授权的 Copilot 测试 Provider。
-        """
-        assert provider_id == "github-copilot"
-        return ProviderSpec(
-            id=provider_id,
-            name="GitHub Copilot",
-            runtime="github_copilot",
-            oauth_methods=(
-                ProviderAuthMethod(
-                    id="device_code",
-                    type="device",
-                    label="GitHub 设备码授权",
-                ),
-            ),
-        )
-
-    async def save_auth(self, provider_id: str, auth_data: dict) -> None:
-        """
-        保存测试中的 Provider 授权结果。
-        """
-        self.saved_auth[provider_id] = auth_data
-
-
-class _FakeCopilotGithubClient:
-    """
-    模拟公共 GitHub 传输模块供 Copilot 授权测试复用。
-    """
-
-    polled = False
-
-    async def request_device_code(
-        self,
-        client_id: str,
-        scope: str = "read:user",
-    ) -> GithubDeviceCode:
-        """
-        返回公共模块规范化的设备码。
-        """
-        assert client_id == llm_auth.GITHUB_DEVICE_CLIENT_ID
-        assert scope == "read:user"
-        return GithubDeviceCode(
-            "copilot-device",
-            "COPI-LOT",
-            "https://github.com/login/device",
-            900,
-            5,
-        )
-
-    async def exchange_device_code(
-        self,
-        client_id: str,
-        device_code: str,
-    ) -> GithubTokenExchange:
-        """
-        返回先 pending 后成功的公共模块交换结果。
-        """
-        assert client_id == llm_auth.GITHUB_DEVICE_CLIENT_ID
-        assert device_code == "copilot-device"
-        if not type(self).polled:
-            type(self).polled = True
-            return GithubTokenExchange(error="authorization_pending")
-        return GithubTokenExchange(access_token="copilot-access")
 
 
 class _FakeSettings:
@@ -316,21 +230,3 @@ async def test_manual_token_clears_oauth_metadata() -> None:
     assert settings.values["GITHUB_TOKEN"] == "github_pat_manual"
     assert status.source == "manual"
     assert SystemConfigKey.GithubAuth not in system_config.values
-
-
-@pytest.mark.asyncio
-async def test_copilot_reuses_common_github_device_flow_client() -> None:
-    """
-    Copilot 设备授权应复用公共 GitHub 模块，而不是重复 HTTP 协议实现。
-    """
-    harness = _CopilotAuthHarness()
-
-    with patch.object(llm_auth, "GithubAuthClient", _FakeCopilotGithubClient):
-        started = await harness.start_auth("github-copilot", "device_code")
-        pending = await harness.poll_auth_session(started["session_id"])
-        authorized = await harness.poll_auth_session(started["session_id"])
-
-    assert started["user_code"] == "COPI-LOT"
-    assert pending["status"] == "pending"
-    assert authorized["status"] == "authorized"
-    assert harness.saved_auth["github-copilot"]["access_token"] == "copilot-access"

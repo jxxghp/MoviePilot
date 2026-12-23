@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import getpass
 import importlib.util
 import json
@@ -67,75 +66,6 @@ RESOURCES_MAIN_ZIP = (
 )
 RESOURCE_VERSION_FLAG = "v3"
 # 提供商目录不可用时仍能提供常用平台的初始化默认值，不代替运行时能力目录。
-LLM_PROVIDER_DEFAULTS = {
-    "deepseek": {
-        "model": "deepseek-v4-flash",
-        "base_url": "https://api.deepseek.com",
-    },
-    "openai": {
-        "model": "gpt-4o-mini",
-        "base_url": "https://api.openai.com/v1",
-    },
-    "google": {
-        "model": "gemini-3.8-flash",
-        "base_url": "",
-    },
-    "anthropic": {
-        "model": "claude-sonnet-4-6",
-        "base_url": "https://api.anthropic.com/v1",
-    },
-    "baidu-qianfan-coding-plan": {
-        "model": "",
-        "base_url": "https://qianfan.baidubce.com/v2",
-    },
-    "openrouter": {
-        "model": "openai/gpt-4.1-mini",
-        "base_url": "https://openrouter.ai/api/v1",
-    },
-    "groq": {
-        "model": "llama-3.3-70b-versatile",
-        "base_url": "https://api.groq.com/openai/v1",
-    },
-    "jdcloud": {
-        "model": "",
-        "base_url": "https://modelservice.jdcloud.com/v1",
-    },
-    "china-unicom": {
-        "model": "",
-        "base_url": "https://aigw-gzgy2.cucloud.cn:8443/v1",
-        "base_url_preset": "china-unicom-coding-openai",
-    },
-    "china-mobile": {
-        "model": "",
-        "base_url": "https://ecloud.10086.cn/api",
-        "base_url_preset": "china-mobile-moma",
-    },
-    "china-telecom": {
-        "model": "",
-        "base_url": "https://wishub-x6.ctyun.cn/v1",
-        "base_url_preset": "china-telecom-token-service",
-    },
-    "kuaishou-wanqing": {
-        "model": "",
-        "base_url": "https://wanqing.streamlakeapi.com/api/gateway/v1/endpoints",
-        "base_url_preset": "kuaishou-wanqing-usage",
-    },
-}
-LLM_PROVIDER_FALLBACK_CHOICES = {
-    "deepseek": "DeepSeek",
-    "openai": "OpenAI Compatible",
-    "anthropic-compatible": "Anthropic Compatible",
-    "google": "Google",
-    "anthropic": "Anthropic",
-    "baidu-qianfan-coding-plan": "百度千帆",
-    "openrouter": "OpenRouter",
-    "groq": "Groq",
-    "jdcloud": "京东云",
-    "china-unicom": "中国联通",
-    "china-mobile": "中国移动",
-    "china-telecom": "中国电信",
-    "kuaishou-wanqing": "快手万擎",
-}
 # 独立前端服务所需的最小 npm 包清单，用于本地静态页面和后端代理。
 RUNTIME_PACKAGE = {
     "name": "moviepilot-frontend-runtime",
@@ -1600,348 +1530,6 @@ def _prompt_choice(label: str, choices: dict[str, str], default: str) -> str:
         print("请输入列表中的可选值。")
 
 
-def _prompt_provider_choice(label: str, choices: dict[str, str], default: str) -> str:
-    """
-    展示常用提供商并接受合法的自定义标识，未输入时使用默认值。
-    """
-    labels = []
-    normalized_map: dict[str, str] = {}
-    for key, desc in choices.items():
-        labels.append(f"{key}({desc})")
-        normalized_map[_normalize_choice(key)] = key
-
-    preview_limit = 12
-    print("可用 LLM 提供商：")
-    for item in labels[:preview_limit]:
-        print(f"  {item}")
-    if len(labels) > preview_limit:
-        print(f"  ... 另有 {len(labels) - preview_limit} 个，可直接输入 provider id")
-
-    while True:
-        raw = input(f"{label} (默认 {default}，可直接输入 provider id): ").strip()
-        if not raw:
-            return default
-        normalized = _normalize_choice(raw)
-        if normalized in normalized_map:
-            return normalized_map[normalized]
-
-        provider_id = raw.strip().lower()
-        if re.fullmatch(r"[a-z0-9][a-z0-9._-]*", provider_id):
-            return provider_id
-        print("请输入列表中的可选值，或合法的 provider id（小写字母/数字/.-_）。")
-
-
-def _load_llm_provider_module():
-    """
-    确保本地安装脚本可按应用包路径加载 LLM provider。
-    """
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
-
-    provider_path = ROOT / "app" / "agent" / "llm" / "provider.py"
-    module_name = f"moviepilot_local_llm_provider_{uuid.uuid4().hex}"
-    spec = importlib.util.spec_from_file_location(module_name, provider_path)
-    if not spec or not spec.loader:
-        raise RuntimeError("无法加载 LLM provider 模块")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _load_llm_provider_definitions_inner() -> list[dict[str, Any]]:
-    """
-    从当前可加载的提供商管理器读取目录定义。
-    """
-    provider_module = _load_llm_provider_module()
-    providers = asyncio.run(provider_module.LLMProviderManager().list_providers_async())
-    return providers if isinstance(providers, list) else []
-
-
-def _load_llm_provider_definitions(
-    runtime_python: Optional[Path] = None,
-) -> list[dict[str, Any]]:
-    """
-    先在当前环境读取提供商目录，失败时尝试运行解释器，最终返回空列表供静态选项回退。
-    """
-    try:
-        return _load_llm_provider_definitions_inner()
-    except Exception as exc:
-        if runtime_python and not _current_python_matches(runtime_python):
-            try:
-                with TemporaryDirectory() as temp_dir:
-                    output_path = Path(temp_dir) / "llm-providers.json"
-                    subprocess.run(
-                        [
-                            str(runtime_python),
-                            str(Path(__file__).resolve()),
-                            "query-llm-providers",
-                            "--output-json-file",
-                            str(output_path),
-                        ],
-                        cwd=str(ROOT),
-                        check=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    data = json.loads(output_path.read_text(encoding="utf-8"))
-                    if isinstance(data, list):
-                        return data
-            except Exception as runtime_exc:
-                print_step(
-                    f"当前环境暂时无法读取 LLM 提供商目录，已回退到常用平台列表：{runtime_exc}"
-                )
-                return []
-
-        print_step(f"当前环境暂时无法读取 LLM 提供商目录，已回退到常用平台列表：{exc}")
-        return []
-
-
-def _llm_provider_choice_map(
-    provider_definitions: list[dict[str, Any]],
-) -> dict[str, str]:
-    """
-    筛选支持密钥认证的有效提供商；没有可用项时返回内置常用平台。
-    """
-    choices: dict[str, str] = {}
-    for item in provider_definitions:
-        if not isinstance(item, dict):
-            continue
-        if item.get("supports_api_key") is False:
-            continue
-        provider_id = str(item.get("id") or "").strip().lower()
-        name = str(item.get("name") or provider_id).strip()
-        if not provider_id or not name:
-            continue
-        choices[provider_id] = name
-    if choices:
-        return choices
-    return dict(LLM_PROVIDER_FALLBACK_CHOICES)
-
-
-def _llm_provider_defaults(
-    provider: str,
-    provider_definitions: list[dict[str, Any]],
-) -> dict[str, str]:
-    """
-    组合内置模型、提供商地址与预设信息，缺失项再沿用环境配置。
-    """
-    normalized_provider = str(provider or "").strip().lower()
-    defaults = dict(LLM_PROVIDER_DEFAULTS.get(normalized_provider) or {})
-    provider_meta = next(
-        (
-            item
-            for item in provider_definitions
-            if isinstance(item, dict)
-            and str(item.get("id") or "").strip().lower() == normalized_provider
-        ),
-        None,
-    )
-    if isinstance(provider_meta, dict):
-        default_base_url = str(provider_meta.get("default_base_url") or "").strip()
-        if default_base_url:
-            defaults["base_url"] = default_base_url
-        base_url_presets = provider_meta.get("base_url_presets") or []
-        if isinstance(base_url_presets, list) and base_url_presets:
-            preset_id = str((base_url_presets[0] or {}).get("id") or "").strip()
-            if preset_id:
-                defaults["base_url_preset"] = preset_id
-
-    defaults.setdefault("model", _env_default("LLM_MODEL", ""))
-    defaults.setdefault("base_url", _env_default("LLM_BASE_URL", ""))
-    defaults.setdefault("base_url_preset", _env_default("LLM_BASE_URL_PRESET", ""))
-    return defaults
-
-
-def _llm_provider_meta(
-    provider: str,
-    provider_definitions: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """
-    按规范化的提供商标识返回目录元数据副本，缺失时返回空映射。
-    """
-    normalized_provider = str(provider or "").strip().lower()
-    provider_meta = next(
-        (
-            item
-            for item in provider_definitions
-            if isinstance(item, dict)
-            and str(item.get("id") or "").strip().lower() == normalized_provider
-        ),
-        None,
-    )
-    return dict(provider_meta) if isinstance(provider_meta, dict) else {}
-
-
-def _load_llm_models_inner(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """
-    根据密钥、地址与预设调用提供商模型目录，沿用可用缓存。
-    """
-    provider = str(payload.get("provider") or "").strip().lower()
-    if not provider:
-        raise RuntimeError("缺少 LLM provider")
-
-    provider_module = _load_llm_provider_module()
-    api_key = str(payload.get("api_key") or "").strip() or None
-    base_url = str(payload.get("base_url") or "").strip() or None
-    base_url_preset = str(payload.get("base_url_preset") or "").strip() or None
-    models = asyncio.run(
-        provider_module.LLMProviderManager().list_models(
-            provider_id=provider,
-            api_key=api_key,
-            base_url=base_url,
-            base_url_preset_id=base_url_preset,
-            force_refresh=False,
-        )
-    )
-    return models if isinstance(models, list) else []
-
-
-def _load_llm_models(
-    *,
-    provider: str,
-    api_key: Optional[str],
-    base_url: Optional[str],
-    base_url_preset: Optional[str],
-    runtime_python: Optional[Path] = None,
-) -> list[dict[str, Any]]:
-    """
-    先在当前环境获取模型，失败时切换运行解释器；最终失败返回空列表以允许手动输入。
-    """
-    payload = {
-        "provider": str(provider or "").strip().lower(),
-        "api_key": str(api_key or "").strip(),
-        "base_url": str(base_url or "").strip(),
-        "base_url_preset": str(base_url_preset or "").strip(),
-    }
-    try:
-        return _load_llm_models_inner(payload)
-    except Exception as exc:
-        if runtime_python and not _current_python_matches(runtime_python):
-            try:
-                with TemporaryDirectory() as temp_dir:
-                    request_path = Path(temp_dir) / "llm-models-request.json"
-                    output_path = Path(temp_dir) / "llm-models.json"
-                    request_path.write_text(
-                        json.dumps(payload, ensure_ascii=False), encoding="utf-8"
-                    )
-                    subprocess.run(
-                        [
-                            str(runtime_python),
-                            str(Path(__file__).resolve()),
-                            "query-llm-models",
-                            "--request-json-file",
-                            str(request_path),
-                            "--output-json-file",
-                            str(output_path),
-                        ],
-                        cwd=str(ROOT),
-                        check=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    data = json.loads(output_path.read_text(encoding="utf-8"))
-                    if isinstance(data, list):
-                        return data
-            except Exception as runtime_exc:
-                print_step(
-                    f"当前环境暂时无法获取 {payload['provider']} 模型目录，已回退为手动输入模型名称：{runtime_exc}"
-                )
-                return []
-
-        print_step(
-            f"当前环境暂时无法获取 {payload['provider']} 模型目录，已回退为手动输入模型名称：{exc}"
-        )
-        return []
-
-
-def _print_llm_models(models: list[dict[str, Any]], limit: int = 20) -> None:
-    """
-    输出限量模型候选及上下文信息，超出展示数量时提示剩余项。
-    """
-    print("可用模型：")
-    for index, item in enumerate(models[:limit], start=1):
-        if not isinstance(item, dict):
-            continue
-        model_id = str(item.get("id") or "").strip()
-        if not model_id:
-            continue
-        model_name = str(item.get("name") or model_id).strip()
-        extras: list[str] = []
-        if item.get("context_tokens_k"):
-            extras.append(f"{item['context_tokens_k']}K")
-        if item.get("supports_reasoning"):
-            extras.append("reasoning")
-        if item.get("supports_tools"):
-            extras.append("tools")
-        if item.get("supports_image_input"):
-            extras.append("vision")
-        extra_text = f" [{' / '.join(extras)}]" if extras else ""
-        if model_name != model_id:
-            print(f"  {index}. {model_id} ({model_name}){extra_text}")
-        else:
-            print(f"  {index}. {model_id}{extra_text}")
-    if len(models) > limit:
-        print(f"  ... 共 {len(models)} 个模型，可输入编号或直接输入模型名称")
-
-
-def _prompt_model_choice(models: list[dict[str, Any]], default: Optional[str] = None) -> str:
-    """
-    允许按候选编号选择模型或直接输入模型名称，空输入沿用默认模型。
-    """
-    valid_models = [item for item in models if isinstance(item, dict) and item.get("id")]
-    if not valid_models:
-        return _prompt_text("LLM 模型名称", default=default)
-
-    indexed_models = {
-        str(index): str(item.get("id")).strip()
-        for index, item in enumerate(valid_models, start=1)
-    }
-    default_model = str(default or indexed_models.get("1") or "").strip()
-    _print_llm_models(valid_models)
-
-    while True:
-        raw = input(
-            f"LLM 模型名称/编号{' [' + default_model + ']' if default_model else ''}: "
-        ).strip()
-        if not raw and default_model:
-            return default_model
-        if raw in indexed_models:
-            return indexed_models[raw]
-        if raw:
-            return raw
-        print("请输入有效模型编号或模型名称。")
-
-
-def _env_llm_thinking_level_default() -> str:
-    """
-    归一历史思考级别别名，未知值回退为自动选择。
-    """
-    value = _normalize_choice(_env_default("LLM_THINKING_LEVEL", ""))
-    alias_map = {
-        "none": "off",
-        "disabled": "off",
-        "disable": "off",
-        "enabled": "auto",
-        "enable": "auto",
-        "default": "auto",
-        "dynamic": "auto",
-    }
-    normalized = alias_map.get(value, value)
-    if normalized in {
-        "off",
-        "auto",
-        "minimal",
-        "low",
-        "medium",
-        "high",
-        "max",
-        "xhigh",
-    }:
-        return normalized
-    return "auto"
-
-
 def _prompt_path(label: str, *, default: Path, allow_empty: bool = False) -> str:
     value = _prompt_text(label, default=str(default), allow_empty=allow_empty)
     if not value:
@@ -2373,160 +1961,6 @@ def _collect_notification_config() -> Optional[dict[str, Any]]:
     }
 
 
-def _collect_agent_config(
-    runtime_python: Optional[Path] = None,
-) -> dict[str, Any]:
-    """
-    交互选择智能体提供商、认证、模型与思考参数，并按能力限制候选。
-    """
-    print_step("AI Agent 配置")
-    enabled = _prompt_yes_no(
-        "是否启用 AI 智能体",
-        default=_env_bool("AI_AGENT_ENABLE", False),
-    )
-    if not enabled:
-        return {
-            "AI_AGENT_ENABLE": False,
-            "AI_AGENT_GLOBAL": False,
-        }
-
-    provider_definitions = _load_llm_provider_definitions(runtime_python=runtime_python)
-    provider_choices = _llm_provider_choice_map(provider_definitions)
-    current_provider = _env_default("LLM_PROVIDER", "deepseek").lower()
-    if current_provider not in provider_choices:
-        current_provider = "deepseek"
-
-    while True:
-        provider = _prompt_provider_choice(
-            "选择 LLM 提供商",
-            provider_choices,
-            default=current_provider,
-        )
-        provider_meta = _llm_provider_meta(provider, provider_definitions)
-        if provider_meta.get("supports_api_key") is False:
-            print_step(
-                f"{provider_meta.get('name') or provider} 当前仅支持交互式授权，安装向导暂不支持，请改选可填写 API Key 的 provider。"
-            )
-            current_provider = "deepseek"
-            continue
-        break
-
-    defaults = _llm_provider_defaults(provider, provider_definitions)
-    current_model = _env_default("LLM_MODEL", defaults["model"])
-    current_base_url = _env_default("LLM_BASE_URL", defaults["base_url"])
-    current_base_url_preset = _env_default(
-        "LLM_BASE_URL_PRESET", defaults.get("base_url_preset", "")
-    )
-    api_key_label = str(provider_meta.get("api_key_label") or "API Key").strip() or "API Key"
-    api_key_hint = str(provider_meta.get("api_key_hint") or "").strip()
-    requires_base_url = bool(provider_meta.get("requires_base_url"))
-    base_url_label = (
-        "自定义 Google API Base URL（可选）"
-        if provider == "google"
-        else "LLM Base URL（必填）"
-        if requires_base_url
-        else "LLM Base URL"
-    )
-    if api_key_hint:
-        print_step(api_key_hint)
-
-    config: dict[str, Any] = {
-        "AI_AGENT_ENABLE": True,
-        "AI_AGENT_GLOBAL": _prompt_yes_no(
-            "是否启用全局 AI 智能体",
-            default=_env_bool("AI_AGENT_GLOBAL", False),
-        ),
-        "LLM_PROVIDER": provider,
-        "LLM_API_KEY": _prompt_secret_text(
-            f"LLM {api_key_label}",
-            current_value=read_env_value("LLM_API_KEY"),
-            required=True,
-        ),
-        "LLM_THINKING_LEVEL": _prompt_choice(
-            "LLM 思考模式/深度",
-            choices={
-                "off": "关闭思考",
-                "auto": "自动",
-                "minimal": "最小",
-                "low": "低",
-                "medium": "中",
-                "high": "高",
-                "max": "极高",
-                "xhigh": "超高",
-            },
-            default=_env_llm_thinking_level_default(),
-        ),
-        "LLM_SUPPORT_IMAGE_INPUT": _prompt_yes_no(
-            "是否启用图片输入支持",
-            default=_env_bool("LLM_SUPPORT_IMAGE_INPUT", True),
-        ),
-        "LLM_BASE_URL_PRESET": current_base_url_preset,
-    }
-
-    base_url_presets = provider_meta.get("base_url_presets") or []
-    if isinstance(base_url_presets, list):
-        duplicate_value_presets = []
-        normalized_current_base_url = current_base_url.strip()
-        for item in base_url_presets:
-            if not isinstance(item, dict):
-                continue
-            preset_value = str(item.get("value") or "").strip()
-            preset_id = str(item.get("id") or "").strip()
-            if not preset_id or preset_value != normalized_current_base_url:
-                continue
-            duplicate_value_presets.append(item)
-
-        if len(duplicate_value_presets) > 1:
-            choices: dict[str, str] = {}
-            default_preset = current_base_url_preset
-            if not default_preset or default_preset not in {
-                str(item.get("id") or "").strip() for item in duplicate_value_presets
-            }:
-                default_preset = str((duplicate_value_presets[0] or {}).get("id") or "").strip()
-            for item in duplicate_value_presets:
-                preset_id = str(item.get("id") or "").strip()
-                preset_label = str(item.get("label") or preset_id).strip()
-                if preset_id:
-                    choices[preset_id] = preset_label
-            if choices:
-                config["LLM_BASE_URL_PRESET"] = _prompt_choice(
-                    "LLM Base URL 预设",
-                    choices=choices,
-                    default=default_preset,
-                )
-
-    config["LLM_BASE_URL"] = _prompt_text(
-        base_url_label,
-        default=current_base_url,
-        allow_empty=not requires_base_url,
-    )
-    models = _load_llm_models(
-        provider=provider,
-        api_key=config["LLM_API_KEY"],
-        base_url=config["LLM_BASE_URL"],
-        base_url_preset=config["LLM_BASE_URL_PRESET"],
-        runtime_python=runtime_python,
-    )
-    config["LLM_MODEL"] = _prompt_model_choice(models, default=current_model)
-    config["LLM_WEB_SEARCH_MODE"] = _prompt_choice(
-        "LLM 联网搜索模式",
-        choices={
-            "local": "MoviePilot 本地搜索",
-            "builtin": "模型服务端搜索",
-            "auto": "自动（服务端优先，不支持时回退本地）",
-            "disabled": "关闭联网搜索",
-        },
-        default=(
-            _env_default("LLM_WEB_SEARCH_MODE", "local")
-            if _env_default("LLM_WEB_SEARCH_MODE", "local")
-            in {"local", "builtin", "auto", "disabled"}
-            else "local"
-        ),
-    )
-
-    return config
-
-
 def _empty_site_auth_sync_query(_operation: Any) -> list[Any]:
     """
     向导尚未初始化数据库时，将已启用站点查询视为空集。
@@ -2794,7 +2228,6 @@ def run_setup_wizard(
                 preset_password=preset_superuser_password,
             ),
             **_collect_database_config(),
-            **_collect_agent_config(runtime_python=runtime_python),
         },
         "directories": [_collect_directory_config()],
         "downloader": _collect_downloader_config(),
@@ -3389,29 +2822,10 @@ def install_deps(*, python_bin: str, venv_dir: Path, recreate: bool) -> Path:
         else:
             expose_uv_to_venv(uv_bin, venv_dir)
         install_browser_runtime(venv_python)
-        install_cjk(venv_python, required=False)
         return venv_python
     finally:
         if temporary_uv_dir is not None:
             temporary_uv_dir.cleanup()
-
-
-def install_cjk(venv_python: Path, *, required: bool = True, check: bool = False) -> None:
-    """
-    由目标解释器安装和验收扩展；自动安装失败明确告警，单独补装失败返回错误。
-    """
-    command = [str(venv_python), str(ROOT / "native/fts5_cjk/install.py")]
-    if check:
-        command.append("--check")
-    try:
-        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=180, cwd=ROOT)
-        print_step(result.stdout.strip())
-    except (OSError, subprocess.SubprocessError) as error:
-        detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)
-        message = f"CJK 扩展安装/检查失败：{detail}"
-        if required:
-            raise RuntimeError(message) from error
-        print_step(f"{message}；历史检索暂用 trigram/LIKE 回退，可运行 moviepilot install cjk 重试")
 
 
 def install_browser_runtime(venv_python: Path) -> None:
@@ -4503,39 +3917,6 @@ def handle_startup_command(
     raise RuntimeError(f"未知的 startup 动作：{action}")
 
 
-def run_agent_request(
-    *, message: str, session_id: Optional[str], new_session: bool, user_id: str
-) -> dict[str, str]:
-    """
-    准备数据库并执行一次命令行智能体请求，收集最终流式文本。
-
-    :param message: 发给智能体的用户输入，执行前去除首尾空白
-    :param session_id: 可复用会话标识；为空时自动生成
-    :param new_session: 是否忽略传入标识并新建会话
-    :param user_id: 关联用户标识；为空时使用 cli
-    :return: 实际会话标识与汇总的结果文本
-    :raises RuntimeError: 运行依赖缺失或智能体未启用
-    """
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
-
-    try:
-        from app.runtime.config import settings
-        from app.startup.composition.cliagent import run_cli_agent_request
-    except ModuleNotFoundError as exc:
-        raise RuntimeError(
-            "当前环境尚未安装 MoviePilot 运行依赖，请先执行 moviepilot install deps 或 moviepilot setup"
-        ) from exc
-
-    session = (session_id or "").strip()
-    if new_session or not session:
-        session = f"cli-{uuid.uuid4().hex[:12]}"
-
-    return asyncio.run(run_cli_agent_request(
-        message=message.strip(), session_id=session, user_id=user_id or "cli", settings=settings,
-    ))
-
-
 def build_parser() -> argparse.ArgumentParser:
     """
     定义本地安装、显式更新和初始化命令的参数。
@@ -4561,9 +3942,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--config-dir", help="配置目录，默认使用程序目录外的系统配置目录"
     )
 
-    cjk_parser = subparsers.add_parser("install-cjk", help="补装并验证 Agent 中文全文索引扩展")
-    cjk_parser.add_argument("--venv", default=str(ROOT / "venv"), help="目标虚拟环境目录")
-    cjk_parser.add_argument("--check", action="store_true", help="只验证已安装扩展，不编译或修改文件")
 
     frontend_parser = subparsers.add_parser(
         "install-frontend", help="下载前端 release 并安装本地运行时"
@@ -4656,21 +4034,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--config-dir", help="配置目录，默认使用当前安装配置"
     )
 
-    agent_parser = subparsers.add_parser(
-        "agent", help="直接向 MoviePilot 智能体发送一次请求"
-    )
-    agent_parser.add_argument("message", nargs="+", help="发给智能体的文本请求")
-    agent_parser.add_argument("--session", help="会话 ID，默认自动生成")
-    agent_parser.add_argument(
-        "--new-session", action="store_true", help="忽略传入会话，强制创建新会话"
-    )
-    agent_parser.add_argument(
-        "--user-id", default="cli", help="智能体上下文中的用户 ID"
-    )
-    agent_parser.add_argument(
-        "--config-dir", help="配置目录，默认使用程序目录外的系统配置目录"
-    )
-
     update_parser = subparsers.add_parser("update", help="更新本地后端、前端或全部组件")
     update_parser.add_argument(
         "target", nargs="?", default="all", choices=["backend", "frontend", "all"], help="更新目标，默认 all"
@@ -4745,23 +4108,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-json-file", required=True, help=argparse.SUPPRESS
     )
 
-    query_llm_providers_parser = subparsers.add_parser(
-        "query-llm-providers", help=argparse.SUPPRESS
-    )
-    query_llm_providers_parser.add_argument(
-        "--output-json-file", required=True, help=argparse.SUPPRESS
-    )
-
-    query_llm_models_parser = subparsers.add_parser(
-        "query-llm-models", help=argparse.SUPPRESS
-    )
-    query_llm_models_parser.add_argument(
-        "--request-json-file", required=True, help=argparse.SUPPRESS
-    )
-    query_llm_models_parser.add_argument(
-        "--output-json-file", required=True, help=argparse.SUPPRESS
-    )
-
     return parser
 
 
@@ -4783,7 +4129,6 @@ def main() -> int:
         "install-resources",
         "init",
         "setup",
-        "agent",
         "update",
     }
     config_dir = configure_config_dir(
@@ -4793,9 +4138,6 @@ def main() -> int:
     )
 
     try:
-        if args.command == "install-cjk":
-            install_cjk(get_venv_python(Path(args.venv).expanduser().absolute()), check=args.check)
-            return 0
 
         if args.command == "install-deps":
             venv_python = install_deps(
@@ -4887,17 +4229,6 @@ def main() -> int:
             )
             return 0
 
-        if args.command == "agent":
-            result = run_agent_request(
-                message=" ".join(args.message),
-                session_id=args.session,
-                new_session=args.new_session,
-                user_id=args.user_id,
-            )
-            if result.get("session_id"):
-                print_step(f"智能体会话：{result['session_id']}")
-            print(result.get("result") or "")
-            return 0
 
         if args.command == "update":
             ref, frontend_version = _resolve_update_versions(args)
@@ -4959,24 +4290,7 @@ def main() -> int:
             )
             return 0
 
-        if args.command == "query-llm-providers":
-            payload = _load_llm_provider_definitions_inner()
-            Path(args.output_json_file).write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            return 0
 
-        if args.command == "query-llm-models":
-            payload = json.loads(Path(args.request_json_file).read_text(encoding="utf-8"))
-            if not isinstance(payload, dict):
-                raise RuntimeError("模型查询负载格式错误")
-            models = _load_llm_models_inner(payload)
-            Path(args.output_json_file).write_text(
-                json.dumps(models, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            return 0
     except subprocess.CalledProcessError as exc:
         print(f"命令执行失败，退出码：{exc.returncode}", file=sys.stderr)
         return exc.returncode

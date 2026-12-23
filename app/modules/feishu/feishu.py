@@ -1,12 +1,10 @@
 """
-飞书长连接事件处理、通知卡片、附件和流式消息生命周期。
+飞书长连接事件处理、通知卡片、附件与消息生命周期。
 """
 
 import json
-import re
 import tempfile
 import threading
-import time
 import uuid
 from functools import partial
 from hashlib import file_digest, sha256
@@ -23,14 +21,14 @@ from app.application.messaging.ingress import submit_bound_payload as _submit_bo
 from app.application.security.user import get_configured_user_channel_lookup
 from app.domain.context import Context, MediaInfo
 from app.foundation import size as size_tools
-from app.modules.feishu.openapi import FEISHU_DOMAIN, NETWORK_ERROR_CODE, FeishuOpenApi, FeishuResponse, JsonDict
+from app.modules.feishu.openapi import FEISHU_DOMAIN, NETWORK_ERROR_CODE, FeishuOpenApi, JsonDict
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.runtime.thread import ThreadHelper
 from app.schemas.delivery import DeliveryPartOutcome, DeliveryPartPlanner, DeliveryPartSender, DeliveryReceipt
 from app.schemas.message import IncomingMessage, Message, NotificationContent, NotificationField
 from app.schemas.notification import NotificationTextFormat
-from app.schemas.types import MessageType, NotificationChannel
+from app.schemas.types import NotificationChannel
 
 type _NotificationPart = tuple[str, Callable[[str], DeliveryPartOutcome]]
 _TRACKED_IMAGE_PLACEHOLDER = "img_v3_moviepilot_notification"
@@ -46,20 +44,14 @@ class Feishu:
     # 关闭长连接时等待接收线程退出的秒数
     _ws_join_timeout_seconds = 5
     # CardKit 后续更新依赖的固定组件标识
-    STREAM_CARD_TITLE_ELEMENT_ID = "mp_stream_title"
-    STREAM_CARD_BODY_ELEMENT_ID = "mp_stream_body"
     # 飞书报告流式模式已关闭的业务错误码，可触发一次重新开启
-    _STREAM_CLOSED_CODES = {200850, 300309}
     # 失败更新的退避秒数，从 2 秒倍增到最多 60 秒
-    _STREAM_RETRY_INITIAL_SECONDS = 2
-    _STREAM_RETRY_MAX_SECONDS = 60
     # 报告卡片 JSON 的目标字节预算，为平台上限预留余量
     _NOTIFICATION_CARD_BYTES = 24000
     # 飞书原生表格单个组件最多展示十行数据，每张卡片最多容纳五个表格组件
     _CARD_TABLE_PAGE_SIZE = 10
     _CARD_TABLE_LIMIT = 5
     IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tiff", ".heic"}
-    MARKDOWN_IMAGE_PATTERN = re.compile(r"!\[(?P<alt>[^\]\n]*)]\((?P<target>[^)\n]*)\)")
 
     def __init__(
             self,
@@ -838,66 +830,6 @@ class Feishu:
             escaped = escaped.replace(source, target)
         return escaped
 
-    @classmethod
-    def _strip_streaming_markdown_images(cls, text: Optional[str]) -> str:
-        """
-        从流式卡片文本中剥离 Markdown 图片语法，图片由独立消息发送。
-        """
-        if not text:
-            return ""
-
-        normalized_text = cls._strip_trailing_incomplete_markdown_image(str(text))
-        parts = []
-        last_end = 0
-        for match in cls.MARKDOWN_IMAGE_PATTERN.finditer(normalized_text):
-            parts.append(normalized_text[last_end:match.start()])
-            alt_text = (match.group("alt") or "").strip()
-            if alt_text:
-                parts.append(alt_text)
-            last_end = match.end()
-        parts.append(normalized_text[last_end:])
-        return "".join(parts)
-
-    @classmethod
-    def _strip_trailing_incomplete_markdown_image(cls, text: str) -> str:
-        """
-        隐藏末尾尚未闭合的 Markdown 图片片段，等流式累计完整后再处理。
-        """
-        if not text:
-            return ""
-
-        start = text.rfind("![")
-        if start < 0:
-            return text
-        fragment = text[start:]
-        if "\n" in fragment or "\r" in fragment or cls.MARKDOWN_IMAGE_PATTERN.fullmatch(fragment):
-            return text
-
-        if ")" not in fragment:
-            return text[:start].rstrip()
-        return text
-
-    @classmethod
-    def _extract_markdown_image_urls(cls, text: Optional[str]) -> List[str]:
-        """
-        提取 Markdown 图片中的外部 URL，供 Agent 流式回复单独发送图片。
-        """
-        if not text:
-            return []
-        urls = []
-        for match in cls.MARKDOWN_IMAGE_PATTERN.finditer(str(text)):
-            image_url = (match.group("target") or "").strip()
-            if image_url and cls._is_external_image_url(image_url):
-                urls.append(image_url)
-        return urls
-
-    @staticmethod
-    def _is_external_image_url(image_url: str) -> bool:
-        """
-        判断图片地址是否可以按远程图片下载上传。
-        """
-        normalized_url = (image_url or "").strip().lower()
-        return normalized_url.startswith(("http://", "https://", "feishu://image/"))
 
     @classmethod
     def _is_supported_remote_image_response(
@@ -935,20 +867,6 @@ class Feishu:
             return True
         return False
 
-    @staticmethod
-    def _dedupe_image_urls(image_urls: List[str]) -> List[str]:
-        """
-        按出现顺序去重图片 URL，避免 Agent 同一张图重复发送。
-        """
-        deduped = []
-        seen = set()
-        for image_url in image_urls:
-            normalized_url = (image_url or "").strip()
-            if not normalized_url or normalized_url in seen:
-                continue
-            seen.add(normalized_url)
-            deduped.append(normalized_url)
-        return deduped
 
     @classmethod
     def _build_markdown_section(
@@ -1216,244 +1134,6 @@ class Feishu:
             },
         }
 
-    def _build_streaming_card_payload(
-            self,
-            title: Optional[str],
-            text: Optional[str],
-    ) -> Dict[str, Any]:
-        """
-        构建支持 CardKit 流式更新的飞书卡片 JSON 2.0。
-        """
-        elements: List[JsonDict] = []
-        title_content = self._escape_card_text(title).strip() if title else ""
-        body_content = self._escape_card_text(
-            self._strip_streaming_markdown_images(text)
-        ).strip()
-        if title_content:
-            elements.append(
-                {
-                    "tag": "markdown",
-                    "element_id": self.STREAM_CARD_TITLE_ELEMENT_ID,
-                    "content": f"**{title_content}**",
-                }
-            )
-        elements.append(
-            {
-                "tag": "markdown",
-                "element_id": self.STREAM_CARD_BODY_ELEMENT_ID,
-                "content": body_content or " ",
-            }
-        )
-        return {
-            "schema": "2.0",
-            "config": {
-                "wide_screen_mode": True,
-                "enable_forward": True,
-                "update_multi": True,
-                "streaming_mode": True,
-                "summary": {
-                    "content": title or "MoviePilot助手",
-                },
-                "streaming_config": {
-                    "print_frequency_ms": {"default": 70},
-                    "print_step": {"default": 1},
-                    "print_strategy": "fast",
-                },
-            },
-            "body": {
-                "direction": "vertical",
-                "padding": "12px 12px 12px 12px",
-                "elements": elements,
-            },
-        }
-
-    def _create_streaming_card(self, title: Optional[str], text: Optional[str]) -> Optional[str]:
-        """
-        创建支持后续增量编辑的飞书卡片并返回卡片标识。
-        """
-        if not self._api_client:
-            return None
-        response = self._api_client.create_card(
-            json.dumps(self._build_streaming_card_payload(title=title, text=text), ensure_ascii=False)
-        )
-        if response.success():
-            return response.data.get("card_id")
-        logger.warn(
-            "飞书流式卡片创建失败：code=%s, msg=%s, log_id=%s",
-            response.code,
-            response.msg,
-            response.log_id,
-        )
-        return None
-
-    def _send_streaming_card_message(
-            self,
-            title: Optional[str],
-            text: Optional[str],
-            userid: Optional[Union[str, int]] = None,
-            chat_id: Optional[str] = None,
-            receive_id_type: Optional[str] = None,
-            original_message_id: Optional[str] = None,
-    ) -> Optional[JsonDict]:
-        """
-        发送或回复流式卡片，并记录后续更新需要的卡片标识与序号。
-        """
-        card_id = self._create_streaming_card(title=title, text=text)
-        if not card_id:
-            return None
-        if original_message_id:
-            result = self._reply_message(
-                message_id=original_message_id,
-                msg_type="interactive",
-                content={"type": "card", "data": {"card_id": card_id}},
-            )
-        else:
-            result = self._send_with_fallback_broadcast(
-                "interactive",
-                {"type": "card", "data": {"card_id": card_id}},
-                userid=userid,
-                chat_id=chat_id,
-                receive_id_type=receive_id_type,
-            )
-        if not result:
-            return None
-        result["metadata"] = {
-            "feishu_streaming": {
-                "card_id": card_id,
-                "element_id": self.STREAM_CARD_BODY_ELEMENT_ID,
-                # CardKit 的后续 PATCH/设置调用都依赖单调递增 sequence，
-                # 首次建卡后尚未发生内容更新，因此从 0 开始记录。
-                "sequence": 0,
-            }
-        }
-        return result
-
-    def _send_agent_streaming_images(
-            self,
-            image_urls: List[str],
-            userid: Optional[Union[str, int]] = None,
-            chat_id: Optional[str] = None,
-            receive_id_type: Optional[str] = None,
-            sent_image_urls: Optional[List[str]] = None,
-    ) -> List[str]:
-        """
-        将 Agent 流式回复中的图片作为独立图片卡片发送，避免污染流式文本组件。
-        """
-        sent_images = list(sent_image_urls or [])
-        pending_image_urls = [
-            image_url
-            for image_url in self._dedupe_image_urls(image_urls)
-            if image_url not in sent_images
-        ]
-        for image_url in pending_image_urls:
-            image_key = self._upload_remote_image(image_url)
-            if not image_key:
-                continue
-            payload = self._build_card(
-                title=None,
-                text=None,
-                link=None,
-                buttons=None,
-                image_key=image_key,
-            )
-            try:
-                self._send_with_fallback_broadcast(
-                    "interactive",
-                    payload,
-                    userid=userid,
-                    chat_id=chat_id,
-                    receive_id_type=receive_id_type,
-                )
-                sent_images.append(image_url)
-            except Exception as err:
-                logger.error(f"飞书 Agent 图片消息发送失败：{err}")
-        return sent_images
-
-    def _update_streaming_card_content(
-            self,
-            card_id: str,
-            element_id: str,
-            content: str,
-            stream_meta: dict[str, Any],
-    ) -> bool:
-        """
-        流式模式超时关闭时重开一次；失败退避，避免 Agent 定时刷新刷屏。
-        """
-        if not self._api_client:
-            return False
-        if time.monotonic() < stream_meta.get("retry_at", 0):
-            return False
-        delay = stream_meta.get("retry_delay", self._STREAM_RETRY_INITIAL_SECONDS)
-        # 请求异常也须进入冷却；冷却期间返回失败，保留调用方尚未发送的文本。
-        stream_meta["retry_at"] = time.monotonic() + delay
-        stream_meta["retry_delay"] = min(delay * 2, self._STREAM_RETRY_MAX_SECONDS)
-        response = self._request_streaming_card_content(card_id, element_id, content, stream_meta)
-        if response.code in self._STREAM_CLOSED_CODES:
-            # 飞书会在开启流式十分钟后自动关闭。设置与文本更新共用递增序号。
-            stream_meta["sequence"] += 1
-            response = self._api_client.update_card_settings(
-                card_id=card_id,
-                settings=json.dumps({"config": {"streaming_mode": True}}, ensure_ascii=False),
-                sequence=stream_meta["sequence"],
-                uuid=str(uuid.uuid4()),
-            )
-            if response.success():
-                response = self._request_streaming_card_content(card_id, element_id, content, stream_meta)
-        if response.success():
-            stream_meta.pop("retry_at", None)
-            stream_meta.pop("retry_delay", None)
-            return True
-        stream_meta["retry_at"] = time.monotonic() + delay
-        logger.warning(
-            f"飞书流式卡片更新失败，{delay} 秒后重试：card_id={card_id}, "
-            f"sequence={stream_meta['sequence']}, code={response.code}, "
-            f"msg={response.msg}, log_id={response.log_id}"
-        )
-        return False
-
-    def _request_streaming_card_content(
-            self, card_id: str, element_id: str, content: str, stream_meta: dict[str, Any],
-    ) -> FeishuResponse:
-        """
-        请求前消耗序号，确保远端已处理但本地超时后仍可继续更新和收尾。
-        """
-        assert self._api_client is not None
-        stream_meta["sequence"] = int(stream_meta.get("sequence") or 0) + 1
-        return self._api_client.update_card_element_content(
-            card_id=card_id,
-            element_id=element_id,
-            content=content or " ",
-            sequence=stream_meta["sequence"],
-            uuid=str(uuid.uuid4()),
-        )
-
-    def close_streaming_card(self, card_id: str, sequence: int) -> bool:
-        """
-        关闭卡片流式展示，保留已发送正文。
-
-        :param card_id: 卡片实体标识
-        :param sequence: 高于本卡片此前更新序号的新序号，由调用方递增
-        :return: 接口接受关闭时返回 True；客户端或卡片缺失及业务失败返回 False
-        """
-        if not self._api_client or not card_id:
-            return False
-        response = self._api_client.update_card_settings(
-            card_id=card_id,
-            settings=json.dumps({"config": {"streaming_mode": False}}, ensure_ascii=False),
-            sequence=sequence,
-            uuid=str(uuid.uuid4()),
-        )
-        if response.success():
-            return True
-        logger.warn(
-            "飞书关闭流式卡片失败：card_id=%s, sequence=%s, code=%s, msg=%s, log_id=%s",
-            card_id,
-            sequence,
-            response.code,
-            response.msg,
-            response.log_id,
-        )
-        return False
 
     def _send_message(self, receive_id: str, receive_id_type: str, msg_type: str, content: JsonDict) -> Optional[JsonDict]:
         """
@@ -1878,56 +1558,17 @@ class Feishu:
             original_message_id: Optional[str] = None,
     ) -> Optional[JsonDict]:
         """
-        发送通知卡片，符合条件的 Agent 正文使用流式卡片。
+        发送通知卡片。
 
         普通报告可按段落拆成多个卡片，返回最后一个卡片的投递结果；每次广播至少一个会话成功即保留成功结果。
 
-        :param message: 通知内容；Agent 消息无按钮和链接时使用流式卡片，图片另发
+        :param message: 通知内容，按平台预算拆分卡片与附件
         :param userid: 显式用户标识；未提供用户和会话时回退到默认配置或已互动会话
         :param chat_id: 显式会话标识；接收类型为 chat_id 时优先使用
         :param receive_id_type: open_id、user_id 或 chat_id；未指定时依据已记录身份推断
         :param original_message_id: 原消息标识；非空时直接回复该消息，不按普通目标广播
-        :return: 含 success、消息标识和会话标识的结果；失败时返回 success 为 False 的字典；流式卡片额外返回供更新使用的 metadata
+        :return: 含 success、消息标识和会话标识的结果；失败时返回 success 为 False 的字典
         """
-        is_streaming_agent_text = (
-            message.mtype == MessageType.Agent
-            and not message.buttons
-            and not message.link
-        )
-        if is_streaming_agent_text:
-            try:
-                stream_image_urls: List[str] = []
-                if message.image and self._is_external_image_url(message.image):
-                    stream_image_urls.append(message.image)
-                stream_image_urls.extend(self._extract_markdown_image_urls(message.text))
-                result = self._send_streaming_card_message(
-                    title=message.title,
-                    text=message.text,
-                    userid=userid,
-                    chat_id=chat_id,
-                    receive_id_type=receive_id_type,
-                    original_message_id=original_message_id,
-                )
-            except Exception as err:
-                logger.warn(f"飞书流式卡片发送失败：{err}")
-                return {"success": False}
-            if not result:
-                return {"success": False}
-            result["chat_id"] = (
-                result.get("chat_id") or chat_id
-                or (self._user_chat_mapping.get(userid or "") if isinstance(userid, str) or not userid else None)
-                or self._default_chat_id
-            )
-            sent_image_urls = self._send_agent_streaming_images(
-                stream_image_urls,
-                userid=userid,
-                chat_id=result.get("chat_id") or chat_id,
-                receive_id_type=receive_id_type,
-            )
-            stream_meta = result.get("metadata", {}).get("feishu_streaming")
-            if isinstance(stream_meta, dict):
-                stream_meta["sent_image_urls"] = sent_image_urls
-            return result
 
         image_key = self._upload_remote_image(message.image)
         payloads = self._build_notification_cards(message, image_key)
@@ -2441,44 +2082,18 @@ class Feishu:
         return parts or None
 
     def edit_message(self, message_id: str, title: Optional[str] = None, text: Optional[str] = None,
-                     buttons: Optional[List[List[JsonDict]]] = None, metadata: Optional[JsonDict] = None,
-                     chat_id: Optional[str] = None) -> bool:
+                     buttons: Optional[List[List[JsonDict]]] = None) -> bool:
         """
-        更新普通交互卡片或继续写入流式正文。
+        更新交互卡片正文与按钮。
 
         :param message_id: 普通卡片的消息标识
-        :param title: 普通卡片的新标题；流式更新不修改标题
+        :param title: 卡片的新标题
         :param text: 完整的新正文
-        :param buttons: 普通卡片按钮；非空时不走流式更新
-        :param metadata: 流式状态，序号、重试时间和已发送图片列表会被原地修改
-        :param chat_id: 流式更新补发图片使用的会话
-        :return: 卡片内容更新成功返回 True；客户端缺失、退避等待或接口业务失败返回 False
+        :param buttons: 卡片按钮
+        :return: 卡片内容更新成功返回 True；客户端缺失或接口业务失败返回 False
         """
         if not self._api_client:
             return False
-
-        stream_meta = (metadata or {}).get("feishu_streaming") if isinstance(metadata, dict) else None
-        if isinstance(stream_meta, dict) and not buttons:
-            card_id = str(stream_meta.get("card_id") or "").strip()
-            element_id = str(stream_meta.get("element_id") or self.STREAM_CARD_BODY_ELEMENT_ID).strip()
-            if card_id and element_id:
-                content = self._escape_card_text(
-                    self._strip_streaming_markdown_images(text)
-                ).strip()
-                if self._update_streaming_card_content(
-                        card_id=card_id,
-                        element_id=element_id,
-                        content=content or " ",
-                        stream_meta=stream_meta,
-                ):
-                    stream_image_urls = self._extract_markdown_image_urls(text)
-                    stream_meta["sent_image_urls"] = self._send_agent_streaming_images(
-                        stream_image_urls,
-                        chat_id=chat_id,
-                        sent_image_urls=stream_meta.get("sent_image_urls") or [],
-                    )
-                    return True
-                return False
 
         card = self._build_card(title=title, text=text, link=None, buttons=buttons)
         try:

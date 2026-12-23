@@ -12,7 +12,7 @@ from typing import Any
 # 新成员默认拥有的业务能力；定时任务和管理员能力必须单独授予。
 DEFAULT_MEMBER_SCOPES = ("search", "subscribe", "download")
 # 授权系统接受的完整能力集合，管理员拥有全部能力。
-AUTHORIZATION_SCOPES = (*DEFAULT_MEMBER_SCOPES, "schedule")
+AUTHORIZATION_SCOPES = DEFAULT_MEMBER_SCOPES
 
 @dataclass(frozen=True, slots=True)
 class ChannelActor:
@@ -328,30 +328,6 @@ def normalize_web_permissions(permissions: Mapping[str, Any] | None) -> dict[str
     }
     normalized["features"] = features
     return normalized
-
-
-def web_permissions_signature(
-    is_superuser: bool,
-    permissions: Mapping[str, Any] | None,
-    *,
-    is_active: bool = True,
-) -> tuple[Any, ...]:
-    """
-    构造用于 Agent 缓存键的确定性网页用户权限签名。
-
-    :param is_superuser: 是否为超级管理员
-    :param permissions: 网页用户权限字典
-    :param is_active: 账号是否处于激活状态
-    :return: 可哈希的权限状态元组
-    """
-    normalized = normalize_web_permissions(permissions)
-    features = tuple(sorted(normalized["features"].items()))
-    return (
-        bool(is_active),
-        bool(is_superuser),
-        *(normalized[category] for category in WEB_PERMISSION_CATEGORIES),
-        features,
-    )
 
 
 def has_web_permission(

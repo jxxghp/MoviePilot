@@ -625,7 +625,7 @@ class TransactionalSubscriptionRepository(_TransactionalSubscriptionWriter):
 
 class TransactionalSubscriptionHistoryRepository:
     """
-    以独立短 AsyncSession 实现 Agent 等后台入口的订阅历史查询。
+    以独立短 AsyncSession 实现 后台入口的订阅历史查询。
     """
 
     async def async_template_page(

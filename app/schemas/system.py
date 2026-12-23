@@ -195,7 +195,7 @@ class SystemSettingsUpdateRequest(BaseModel):
     )
     expected_revision: Optional[str] = Field(
         description=(
-            "此设置最近读取的版本；提供时若期间有其他写入则拒绝更新，新 Agent 客户端应始终提供"
+            "此设置最近读取的版本；提供时若期间有其他写入则拒绝更新，客户端应始终提供"
         ),
         default=None,
         min_length=1,

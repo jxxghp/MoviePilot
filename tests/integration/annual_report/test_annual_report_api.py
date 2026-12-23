@@ -26,11 +26,7 @@ from app.application.annual_report.contracts import (
 from app.application.annual_report.service import AnnualReportService
 from app.db.adapters.annualreport import SessionAnnualReportRepository
 from app.db.base import Base
-from app.db.models.agentchat import AgentChat
-from app.db.models.agentinvocation import AgentInvocation
-from app.db.models.agenttaskrun import AgentTaskRun
 from app.db.models.downloadhistory import DownloadHistory
-from app.db.models.mcpkey import McpApiKey
 from app.db.models.mediaserver import MediaServerItem
 from app.db.models.message import Message
 from app.db.models.plugininstance import PluginInstance
@@ -73,10 +69,6 @@ class _EmptyAnnualReportRepository:
         start_text: str,
         end_text: str,
         exact_end_text: str,
-        invocation_start_text: str,
-        invocation_end_text: str,
-        window_start_ts: float,
-        window_end_ts: float,
     ) -> AnnualReportSummarySnapshot:
         """
         忽略窗口参数并返回空汇总快照对象。
@@ -84,20 +76,12 @@ class _EmptyAnnualReportRepository:
         :param start_text: 常规起点文本
         :param end_text: 常规终点文本
         :param exact_end_text: 精确计数上界文本
-        :param invocation_start_text: UTC 起点文本
-        :param invocation_end_text: UTC 终点文本
-        :param window_start_ts: 窗口起点时间戳
-        :param window_end_ts: 窗口终点时间戳
         :return: 空年度汇总快照
         """
         del (
             start_text,
             end_text,
             exact_end_text,
-            invocation_start_text,
-            invocation_end_text,
-            window_start_ts,
-            window_end_ts,
         )
         return AnnualReportSummarySnapshot()
 
@@ -232,39 +216,6 @@ async def test_repository_streams_keyset_batches_and_enforces_redaction() -> Non
                     title="测试剧集",
                     seasoninfo={"1": [1, 2, 3], "bool_guard": True},
                 ),
-                AgentChat(
-                    session_id="s-1",
-                    channel="telegram",
-                    title="绝密聊天标题",
-                    preview="绝密对话正文",
-                    message_count=10,
-                    created_at="2026-06-01 10:00:00",
-                    updated_at="2026-06-01 10:05:00",
-                ),
-                AgentInvocation(
-                    principal_id="u-1",
-                    session_id="s-1",
-                    invocation_id="inv-1",
-                    tool_name="add_subscribe",
-                    arguments_digest="abc",
-                    claim_token="tok",
-                    status="succeeded",
-                    summary="绝密参数摘要",
-                    created_at="2025-12-31T16:30:00+00:00",
-                    updated_at="2025-12-31T16:30:00+00:00",
-                ),
-                AgentTaskRun(
-                    run_id="run-1",
-                    task_id=1,
-                    trigger_source="scheduled",
-                    name="每日追更检查",
-                    content="绝密任务提示词",
-                    trigger_type="cron",
-                    user_id="1",
-                    session_id="s-1",
-                    status="success",
-                    started_at="2026-06-02 03:10:00",
-                ),
                 Message(
                     channel="Telegram",
                     action=1,
@@ -352,16 +303,6 @@ async def test_repository_streams_keyset_batches_and_enforces_redaction() -> Non
                     updated_day="2026-12-20",
                     updated_time="12:00:00",
                 ),
-                McpApiKey(
-                    key_id="mcp-key-uuid-1",
-                    user_id=user.id,
-                    owner="owner-1",
-                    name="绝密MCP客户端名",
-                    key_prefix="mp_mcp_secret",
-                    secret_digest="digest-1",
-                    created_at=datetime(2026, 4, 1, 10, 0, tzinfo=_CST).timestamp(),
-                    last_used_at=datetime(2026, 11, 2, 10, 0, tzinfo=_CST).timestamp(),
-                ),
             ]
         )
         await session.commit()
@@ -388,19 +329,14 @@ async def test_repository_streams_keyset_batches_and_enforces_redaction() -> Non
     assert report.taste.library_inventory.movies == 1
     assert report.taste.library_inventory.series == 1
     assert report.taste.library_inventory.episodes == 3
-    assert report.ecosystem.agent.enabled is True
-    assert report.ecosystem.agent.invocations_succeeded == 1
-    assert report.ecosystem.agent.top_tools[0].label == "添加订阅"
     assert report.ecosystem.messages_sent == 1
     assert report.ecosystem.plugins_enabled == 1
     assert report.ecosystem.oldest_plugin is not None
     assert report.ecosystem.oldest_plugin.id == "DoubanSync"
     assert report.ecosystem.oldest_plugin.name == "豆瓣同步"
-    assert report.ecosystem.mcp_active_clients == 1
 
     highlight_map = {item.key: item.value for item in report.verdict.highlights}
     assert highlight_map["site_upload"] == "2.00 TB"
-    assert highlight_map["mcp_clients"] == "1 个活跃客户端"
 
     for forbidden in (
         "secret-pt.example.org",

@@ -6,16 +6,11 @@
 """
 
 import asyncio
-import json
-import re
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.agent.api.arguments import canonical_api_arguments
-from app.agent.tools.impl.api import MoviePilotApiTool
 from app.chain.media import MediaChain
 from app.chain.media import plugin as media_plugin
 from app.chain.transfer import execution as transfer_execution
@@ -177,24 +172,6 @@ def test_recognition_keeps_existing_positional_arguments(monkeypatch, asynchrono
     )
 
 
-def test_replan_skill_example_matches_runtime_input_contract() -> None:
-    """
-    失败重试技能的结构化示例必须符合实际 MCP Schema，并保留已核实身份与类型。
-    """
-    root = Path(__file__).resolve().parents[3]
-    skill = (root / "skills/transfer-failed-retry/SKILL.md").read_text(encoding="utf-8")
-    examples = re.findall(r"```json\n(.*?)\n```", skill, re.DOTALL)
-    assert len(examples) == 1
-    payload = json.loads(examples[0])
-    schema = MoviePilotApiTool(session_id="replan-contract", user_id="1").get_mcp_input_schema()
-    assert canonical_api_arguments(payload, schema) == {**payload, "query": {}}
-    model = schema["$defs"]["TransferHistoryReplanRequest"]
-    assert set(model["required"]) == {"task_id", "settlement_revision", "media_source", "media_id", "media_type"}
-    assert "直接" in model["properties"]["media_id"]["description"]
-    assert payload["body"]["media_type"] == "tv"
-    assert payload["body"]["season"] == 2 and payload["body"]["episode"] == 3
-
-
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 def test_bare_identity_cannot_fall_back_to_plugin(monkeypatch, asynchronous: bool) -> None:
     """
@@ -219,19 +196,3 @@ def test_bare_identity_cannot_fall_back_to_plugin(monkeypatch, asynchronous: boo
     assert result is None
     runner.assert_not_called()
     plugin.assert_not_called()
-
-
-def test_replan_generated_schema_and_skill_stay_in_sync() -> None:
-    """
-    重新生成后仍保留重规划输入的直查约束，发布的 Schema 与技能内容使用同一定义。
-    """
-    from scripts.generate_agent_api_mcp_schema import generate_schema
-    from scripts.generate_agent_skill_docs import _render_api_docs
-
-    root = Path(__file__).resolve().parents[3]
-    stored_schema = json.loads((root / "app/agent/policy/resources/api_mcp_schema.json").read_text(encoding="utf-8"))
-    assert stored_schema["$defs"]["TransferHistoryReplanRequest"] == generate_schema()["$defs"]["TransferHistoryReplanRequest"]
-    heading = "### `transfer.history.replan`"
-    generated_operation = heading + _render_api_docs().split(heading, 1)[1].split("\n### `", 1)[0]
-    skill = (root / "skills/moviepilot-api/api/transfer.md").read_text(encoding="utf-8")
-    assert generated_operation.strip() in skill

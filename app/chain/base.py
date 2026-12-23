@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import json
 import pickle
 import traceback
 from abc import ABCMeta
@@ -26,7 +25,7 @@ from app.runtime.locks import downloader_task_locks
 from app.runtime.log import logger
 from app.schemas.context import MediaPerson
 from app.schemas.download import PendingDownloadCheckResult
-from app.schemas.exception import BusinessRejectedError, NotificationDeliveryError, RateLimitExceededException
+from app.schemas.exception import BusinessRejectedError, RateLimitExceededException
 from app.schemas.file import FileItem
 from app.schemas.mediaserver import ExistMediaInfo, MediaServerQueryOptions, WebhookEventInfo
 from app.schemas.message import IncomingMessage, Message
@@ -260,15 +259,7 @@ class ChainBase(RecognitionMixin, MessageProcessingMixin, NotificationMixin, met
         if isinstance(err, BusinessRejectedError):
             logger.info(f"模块 {module_id}.{method} 拒绝处理：{str(err)}")
             return
-        message = kwargs.get("message")
-        if (
-            isinstance(err, NotificationDeliveryError) and isinstance(message, Message)
-            and message.delivery_kind == "task_result"
-        ):
-            self._report_task_delivery_failure(err, message, module_id, module_name, method)
-            if kwargs.get("raise_exception"):
-                raise err
-            return
+        kwargs.get("message")
         if kwargs.get("raise_exception"):
             raise err
         logger.error(f"运行模块 {module_id}.{method} 出错：{str(err)}\n{traceback.format_exc()}")
@@ -290,25 +281,6 @@ class ChainBase(RecognitionMixin, MessageProcessingMixin, NotificationMixin, met
             },
         )
 
-    def _report_task_delivery_failure(
-        self, error: NotificationDeliveryError, message: Message,
-        module_id: str, module_name: str, method: str,
-    ) -> None:
-        """
-        保留每次任务结果投递失败日志，相同连接、收件人、结果标题及原因在一天内提示一次。
-
-        仅合并通知中心提示，不重新发送、不回退目标，也不广播任务执行错误。
-        """
-        logger.warning(f"定时任务结果投递失败：{module_id}.{method}：{error}")
-        key = json.dumps([
-            "task_delivery_failure", module_id, method, message.channel, message.source,
-            message.delivery_connection, message.userid, message.task_recipient, message.title, str(error),
-        ], ensure_ascii=False, default=str)
-        self.messagehelper.put(
-            title=f"{module_name}投递失败",
-            message=f"{module_id}.{method}：{error}",
-            role="system", level="warning", dedup_key=key, dedup_ttl=_TASK_DELIVERY_ERROR_TTL_SECONDS,
-        )
 
     @staticmethod
     def __handle_rate_limit_error(

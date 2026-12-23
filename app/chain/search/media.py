@@ -201,7 +201,6 @@ class SearchMediaOwner(_SearchOwnerBase):
             except StopIteration as completed:
                 return cast(_IdSearchResult, completed.value)
             if isinstance(request, _IdSearchCacheRequest):
-                self.cancel_ai_recommend()
                 self.save_last_search_params(**request.params)
                 response = None
             elif isinstance(request, _IdSearchRecognizeRequest):
@@ -225,7 +224,6 @@ class SearchMediaOwner(_SearchOwnerBase):
             except StopIteration as completed:
                 return cast(_IdSearchResult, completed.value)
             if isinstance(request, _IdSearchCacheRequest):
-                self.cancel_ai_recommend()
                 await self.async_save_last_search_params(**request.params)
                 response = None
             elif isinstance(request, _IdSearchRecognizeRequest):
@@ -364,7 +362,6 @@ class SearchMediaOwner(_SearchOwnerBase):
             include_candidates=include_candidates,
         )
         if cache_local:
-            self.cancel_ai_recommend()
             await self.async_save_last_search_params(**cache_params)
         # 音乐统一在 MediaChain.async_recognize_media 内按固定来源路由
         mediainfo = await MediaChain().async_recognize_media(**recognition_params)

@@ -215,20 +215,9 @@ moviepilot config describe API_TOKEN --show-secrets
 
 ---
 
-## Local CLI — Tools and Scheduler
+## Local CLI — Scheduler
 
 ```bash
-# 列出全部 MCP 工具
-moviepilot tool list
-
-# 查看工具参数
-moviepilot tool show moviepilot_api
-moviepilot tool show agent_task
-
-# 直接调用工具
-moviepilot tool run moviepilot_api operation_id=scheduler.list
-moviepilot tool run moviepilot_api operation_id=media.search 'query={"title":"流浪地球","type":"media"}'
-
 # 列出定时任务
 moviepilot scheduler list
 
@@ -236,27 +225,7 @@ moviepilot scheduler list
 moviepilot scheduler run subscribe_refresh
 ```
 
-**Tool catalog rule:** MoviePilot business operations use `moviepilot_api` with a
-fixed `operation_id`; old business tool names are not registered. Structured
-`query`, `body`, arrays, and booleans are passed as JSON values in `key=value`
-arguments. Media operations use the complete `media_source` + `media_id` pair
-returned by media search. Built-in sources use `MediaSource` constants; plugins
-may register a schema-valid extension identifier. A
-source-owned tool such as `query_episode_schedule` may retain its native ID
-parameter because its schema and implementation are single-source.
-
----
-
-## Local CLI — Agent
-
-```bash
-moviepilot agent "Help me analyze the last search failure"
-moviepilot agent --user-id admin "Check the current downloader configuration"
-moviepilot agent --session cli-debug-1 "Why was the last transfer not triggered?"
-moviepilot agent --new-session "Summarize any obvious problems with the current system config"
-```
-
-**Prerequisites:** `AI_AGENT_ENABLE` must be set to true, and LLM provider settings (`LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`) must be configured.
+The scheduler commands use the running host REST API with its configured `API_TOKEN`.
 
 ---
 
@@ -280,7 +249,6 @@ moviepilot help install
 moviepilot help init
 moviepilot help setup
 moviepilot help update
-moviepilot help agent
 moviepilot help config
 moviepilot help tool
 moviepilot help scheduler

@@ -338,8 +338,6 @@ class FeishuModule(_MessageChannelModuleBase[Feishu]):
                     title=title,
                     text=text,
                     buttons=buttons,
-                    metadata=metadata,
-                    chat_id=str(chat_id) if chat_id else None,
             ):
                 return True
         return False
@@ -635,28 +633,3 @@ class FeishuModule(_MessageChannelModuleBase[Feishu]):
             reaction_id=str(reaction_id),
             source=source,
         )
-
-    def finalize_message(self, response: MessageResponse) -> bool:
-        """
-        为流式卡片提交下一个序号并关闭流式展示。
-
-        :param response: 包含飞书来源及 feishu_streaming 状态的发送结果
-        :return: 成功关闭返回 True；渠道、状态或实例不适用及接口失败返回 False
-        """
-        if response.channel != self._channel or not isinstance(response.metadata, dict):
-            return False
-        raw_stream_meta = response.metadata.get("feishu_streaming")
-        if not isinstance(raw_stream_meta, dict):
-            return False
-        stream_meta: dict[str, Any] = raw_stream_meta
-        card_id = str(stream_meta.get("card_id") or "").strip()
-        if not card_id:
-            return False
-        client_config = self.get_config(response.source)
-        if not client_config:
-            return False
-        client = self.get_instance(client_config.name)
-        if not client:
-            return False
-        sequence = int(stream_meta.get("sequence") or 0) + 1
-        return client.close_streaming_card(card_id=card_id, sequence=sequence)

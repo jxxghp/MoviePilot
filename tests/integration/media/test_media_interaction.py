@@ -90,7 +90,7 @@ def test_message_routes_music_search_when_agent_is_disabled():
     未启用智能助手时，消息渠道音乐搜索应创建音乐候选交互。
     """
     chain = MessageChain()
-    chain.runtime_config = replace(chain.runtime_config, ai_agent_enable=False)
+    chain.runtime_config = replace(chain.runtime_config)
     candidates = [
         MusicInfo(
             media_source=MediaSource.MusicBrainz,
@@ -332,7 +332,6 @@ def test_auto_download_fallback_subscription_preserves_music_type():
     assert add_subscribe.call_args.kwargs["music_type"] == MUSIC_ENTITY_ALBUM
 
 
-
 def _build_tv_context(title: str = "葬送的芙莉莲") -> Context:
     """
     构造可用于媒体交互下载测试的电视剧上下文。
@@ -451,8 +450,6 @@ def test_message_routes_text_reply_to_media_interaction_before_ai():
     chain = MessageChain()
     chain.runtime_config = replace(
         chain.runtime_config,
-        ai_agent_enable=True,
-        ai_agent_global=True,
     )
     request = media_interaction_manager.create_or_replace(
         user_id="10001",
@@ -473,7 +470,6 @@ def test_message_routes_text_reply_to_media_interaction_before_ai():
             "app.chain.interaction.MediaInteractionChain.handle_text_interaction",
             return_value=True,
         ) as handle_text,
-        patch.object(chain, "_handle_ai_message") as handle_ai,
     ):
         chain.handle_message(
             channel=NotificationChannel.Wechat,
@@ -484,7 +480,6 @@ def test_message_routes_text_reply_to_media_interaction_before_ai():
         )
 
     handle_text.assert_called_once()
-    handle_ai.assert_not_called()
 
 
 def test_message_process_preserves_parser_message_id_context(monkeypatch):
@@ -1891,50 +1886,6 @@ def test_target_plugin_filter_only_allows_target_plugin_handler():
     assert should_dispatch(demo_plugin_handler, "tests.plugins.other_plugin.handle", "demo_plugin") is False
     assert should_dispatch(other_plugin_handler, "tests.plugins.other_plugin.handle", "demo_plugin") is False
     assert should_dispatch(module_handler, "tests.module_handler", "demo_plugin") is False
-
-
-def test_noai_prefix_starts_traditional_search_when_global_ai_enabled():
-    """
-    全局 AI 开启时，/noai 前缀应让本条消息进入传统搜索交互。
-    """
-    chain = MessageChain()
-    chain.runtime_config = replace(
-        chain.runtime_config,
-        ai_agent_enable=True,
-        ai_agent_global=True,
-    )
-    meta = _build_meta("星际穿越")
-    medias = [
-        MediaInfo(title="星际穿越", year="2014"),
-        MediaInfo(title="Interstellar", year="2014"),
-    ]
-
-    with (
-        patch.object(chain, "_record_user_message"),
-        patch(
-            "app.chain.media.MediaChain.search",
-            return_value=(meta, medias),
-        ) as search_media,
-        patch("app.chain.interaction.MediaInteractionChain.post_medias_message") as post_medias_message,
-        patch.object(chain, "_handle_ai_message") as handle_ai,
-    ):
-        chain.handle_message(
-            channel=NotificationChannel.Telegram,
-            source="telegram-test",
-            userid="10001",
-            username="tester",
-            text="/noai 星际穿越",
-        )
-
-    search_media.assert_called_once_with("星际穿越")
-    post_medias_message.assert_called_once()
-    handle_ai.assert_not_called()
-
-    request = media_interaction_manager.get_by_user("10001", NotificationChannel.Telegram, "telegram-test")
-    assert request is not None
-    assert request.action == "Search"
-    assert request.keyword == "星际穿越"
-    assert len(request.items) == 2
 
 
 def test_callback_routes_to_media_interaction_chain():

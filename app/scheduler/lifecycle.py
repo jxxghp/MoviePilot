@@ -79,8 +79,6 @@ class SchedulerLifecycleOwner(_SchedulerOwnerBase):
                 self._reload_schedule_snapshot = None
             return
 
-        # 对账上个进程未收口的 Agent 任务；进程内重复初始化不会重复改写状态。
-        self._reconcile_agent_task_interruptions()
         with lock:
             with self._lock:
                 self._event.clear()

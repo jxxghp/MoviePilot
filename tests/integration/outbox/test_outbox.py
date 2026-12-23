@@ -299,8 +299,6 @@ async def test_async_outbox_does_not_claim_absent_event(db):
     assert await store.claim_by_event_key("notification:absent-fixture", now, now + timedelta(seconds=5)) is None
 
 
-
-
 def test_wechat_app_recovers_unsent_target_after_worker_interruption(tmp_path, monkeypatch) -> None:
     """
     首个连接发送时中断，恢复仍能发送其他原连接，且不加入新的连接。
@@ -464,8 +462,6 @@ def test_outbox_respects_platform_retry_after(tmp_path, monkeypatch) -> None:
     claim = store.claim_by_event_key(key, now + timedelta(seconds=17), now + timedelta(seconds=27))
     assert claim is not None and claim.attempt == 2
     engine.dispose()
-
-
 
 
 def test_concurrent_claim_allows_exactly_one_owner(tmp_path) -> None:
@@ -1033,8 +1029,6 @@ def test_outbox_cleanup_removes_only_expired_terminal_history_in_batches() -> No
             transfer_history_days=0,
             download_failure_days=0,
             subscribe_history_days=0,
-            agent_chat_days=0,
-            agent_task_run_days=0,
             outbox_completed_days=30,
             outbox_dead_days=90,
         ),

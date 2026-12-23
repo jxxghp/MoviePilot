@@ -3,12 +3,10 @@
 """
 
 from app.adapters.web.security.access import (
-    anthropic_api_key_header,
     api_key_header,
     api_key_query,
     api_token_query,
     oauth2_scheme_manual_error,
-    openai_bearer_scheme,
     resource_token_cookie,
     set_or_refresh_resource_token_cookie,
     set_superuser_token_payload_provider,
@@ -43,7 +41,6 @@ __all__ = [
     "TokenValidationError",
     "aes_decrypt",
     "aes_encrypt",
-    "anthropic_api_key_header",
     "api_key_header",
     "api_key_query",
     "api_token_query",
@@ -55,7 +52,6 @@ __all__ = [
     "hash_sha256",
     "nexusphp_encrypt",
     "oauth2_scheme_manual_error",
-    "openai_bearer_scheme",
     "resource_token_cookie",
     "set_or_refresh_resource_token_cookie",
     "set_superuser_token_payload_provider",

@@ -73,7 +73,7 @@ class ModuleChannelCatalog:
         self._entries = tuple(
             ModuleChannelPlatform(spec) for spec in registry.list_specs() if spec.metadata.get("channel_extension")
         )
-        if any(entry.interaction and entry.channel in {NotificationChannel.Web.value, NotificationChannel.WebAgent.value} for entry in self._entries):
+        if any(entry.interaction and entry.channel in {NotificationChannel.Web.value} for entry in self._entries):
             raise ValueError("宿主网页身份不能注册为外部平台交互入口")
         providers = [entry.provider for entry in self._entries]
         if len(set(providers)) != len(providers):

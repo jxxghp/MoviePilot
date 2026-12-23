@@ -11,7 +11,7 @@ from app.application.security import authorization as authorization_module
 from app.application.security.authorization import ChannelAuthorizationService
 from app.db.adapters.authorization import authorization_scope
 from app.db.adapters.user import TransactionalUserRepository
-from app.db.models.authorization import ChannelAuthorization, ChannelBinding, ChannelRuleTaskGrant
+from app.db.models.authorization import ChannelAuthorization, ChannelBinding
 from app.db.models.downloadhistory import DownloadHistory
 from app.db.models.message import Message as MessageHistory
 from app.db.models.outbox import OutboxMessage
@@ -56,13 +56,11 @@ def channel_authorization(db, monkeypatch):
             new_member_ids = select(ChannelAuthorization.id)
             if before:
                 new_member_ids = new_member_ids.where(ChannelAuthorization.id.not_in(before))
-            session.execute(delete(ChannelRuleTaskGrant).where(ChannelRuleTaskGrant.member_id.in_(new_member_ids)))
             statement = delete(ChannelAuthorization)
             if before:
                 statement = statement.where(ChannelAuthorization.id.not_in(before))
             session.execute(statement)
             session.commit()
-
 
 
 def _approve(service, source="机器人A", sender_id="42", role="member", scopes=("search", "subscribe", "download")):
@@ -71,7 +69,6 @@ def _approve(service, source="机器人A", sender_id="42", role="member", scopes
     """
     member = service.request(NotificationChannel.Telegram.value, source, sender_id, "测试成员")
     return service.update(member.id, status="approved", role=role, scopes=scopes, reviewer_id=1)
-
 
 
 @pytest.mark.parametrize("conflict", [False, True])
@@ -114,7 +111,6 @@ def test_binding_moves_exact_business_identity_atomically(channel_authorization,
         assert legacy_row.username == previous.name and legacy_row.owner_identity is None
 
 
-
 def test_implicit_channel_source_must_resolve_one_instance(channel_authorization, monkeypatch):
     """
     兼容调用缺少来源名时只接受唯一配置，重复配置不能猜测实例或借旧名单恢复权限。
@@ -133,7 +129,6 @@ def test_implicit_channel_source_must_resolve_one_instance(channel_authorization
     configs[1].config = {}
     service.update(member.id, status="disabled", role="admin", scopes=(), reviewer_id=1)
     assert not matches_channel_admin(NotificationChannel.Telegram, config, "42")
-
 
 
 @pytest.mark.parametrize("status", ["pending", "approved", "rejected", "disabled"])
@@ -165,7 +160,6 @@ def test_delete_authorization_requires_confirmation_and_rotates_reapplication_id
     assert service.find("Telegram", "机器人A", "delete-42").id == renewed.id
 
 
-
 @pytest.mark.parametrize("action,status,result", [("approve", "pending", "approved"), ("reject", "pending", "rejected"), ("disable", "approved", "disabled")])
 def test_batch_authorization_uses_selected_versions_and_explicit_member_scopes(channel_authorization, action, status, result):
     """
@@ -175,13 +169,12 @@ def test_batch_authorization_uses_selected_versions_and_explicit_member_scopes(c
     records = [service.request("Telegram", "机器人A", f"batch-{i}", f"成员{i}") for i in range(3)]
     if status == "approved":
         records = [service.update(m.id, status=status, role="admin", scopes=("search",), reviewer_id=1) for m in records]
-    changed = service.manage_members(action, tuple((m.id, m.updated_at) for m in records[:2]), reviewer_id=1, scopes=("search", "schedule"))
+    changed = service.manage_members(action, tuple((m.id, m.updated_at) for m in records[:2]), reviewer_id=1, scopes=("search", "subscribe"))
     assert {member.status for member in changed} == {result}
     for member in changed:
         assert member.role == ("admin" if action == "disable" else "member")
-        assert set(member.scopes) == ({"search", "schedule"} if action == "approve" else {"search"} if action == "disable" else {"search", "subscribe", "download"})
+        assert set(member.scopes) == ({"search", "subscribe"} if action == "approve" else {"search"} if action == "disable" else {"search", "subscribe", "download"})
     assert service.find("Telegram", "机器人A", "batch-2").status == status
-
 
 
 def test_batch_delete_stale_or_unconfirmed_record_rolls_back_all(channel_authorization):
@@ -200,7 +193,6 @@ def test_batch_delete_stale_or_unconfirmed_record_rolls_back_all(channel_authori
         service.manage_members("delete", ((pending.id, pending.updated_at), (approved.id, approved.updated_at)), reviewer_id=1, confirm_approved=True)
     assert service.find("Telegram", "机器人A", "pending-delete").id == pending.id
     assert service.find("Telegram", "机器人A", "approved-delete").updated_at == changed.updated_at
-
 
 
 def test_batch_mutation_cas_conflict_rolls_back_prior_changes_and_receipts(channel_authorization, monkeypatch):
@@ -232,25 +224,6 @@ def test_batch_mutation_cas_conflict_rolls_back_prior_changes_and_receipts(chann
         assert set(session.scalars(select(OutboxMessage.id))) == before
 
 
-
-def test_delete_removes_rule_grants_and_keeps_historical_business_owner(channel_authorization):
-    """
-    删除同时移除规则派生授权，旧任务主体停止生效，业务账号仍保留。
-    """
-    service, _, _ = channel_authorization
-    member = _approve(service, sender_id="rule-delete")
-    with SessionFactory() as session:
-        session.add(ChannelRuleTaskGrant(id="gdeleted", member_id=member.id, member_version=member.updated_at, policy_revision=1, scopes=["schedule"]))
-        session.commit()
-    service.manage_members("delete", ((member.id, member.updated_at),), reviewer_id=1, confirm_approved=True)
-    with SessionFactory() as session:
-        assert session.get(ChannelRuleTaskGrant, "gdeleted") is None
-        assert session.get(User, member.user_id) is not None
-    with pytest.raises(PermissionError):
-        service.principal("gdeleted", capability="schedule")
-
-
-
 def test_platform_alias_conflict_is_rejected_inside_one_connection_only(channel_authorization):
     """
     平台别名先规范化再查询，冲突拒绝；另一连接的同一原始标识仍独立。
@@ -275,44 +248,6 @@ def test_platform_alias_conflict_is_rejected_inside_one_connection_only(channel_
         with pytest.raises(ValueError, match="冲突"):
             operation(*arguments, "Conflicted") if operation == service.request else operation(*arguments)
     assert service.find("VoceChat", "Voce Second", "UID#12").id == independent.id
-
-
-def test_rule_task_grant_and_private_result_stop_after_policy_or_member_revocation(channel_authorization):
-    """
-    规则授予定时权限只来自当前认证群；冻结主体与私聊结果在改版、撤权后失效。
-    """
-    import time
-
-    from app.application.security.authorization import scoped_admission
-    from app.domain.admission import AdmissionProof
-    from app.schemas.channel import AdmissionRule, InteractionPolicy
-    from app.schemas.message import Message
-
-    service, configs, _ = channel_authorization
-    policy = InteractionPolicy(connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=5, admission="rules", admission_rules=(AdmissionRule(kind="group", target="-100", scopes=("search", "schedule")),))
-    configs[0].interaction_policy = policy
-    assert service.rule_task_principal("Telegram", "机器人A", "42") is None
-    with scoped_admission(AdmissionProof("telegram-a", 5, "42", "-200", time.time() + 60)):
-        assert service.rule_task_principal("Telegram", "机器人A", "42") is None
-    with scoped_admission(AdmissionProof("telegram-a", 5, "42", "-100", time.time() + 60)):
-        user = service.rule_task_principal("Telegram", "机器人A", "42")
-        assert service.rule_task_principal("Telegram", "机器人A", "42").authorization_id == user.authorization_id
-    assert user.permissions["schedule"] and not user.permissions["download"] and not user.is_superuser
-    with pytest.raises(PermissionError):
-        service.authorize_operation(user.authorization_id, "download.add")
-    result = service.prepare_task_result(Message(title="完成", original_chat_id="-100", thread_id="7"), user.authorization_id, user.id, user.notification_identity)
-    assert result.private_delivery and result.userid == "42"
-    assert result.original_chat_id is None and result.thread_id is None
-    assert "task_recipient" not in result.model_dump_json()
-    service.revalidate_task_result(result)
-    configs[0].interaction_policy = policy.model_copy(update={"revision": 6})
-    with pytest.raises(PermissionError):
-        service.revalidate_task_result(result)
-    configs[0].interaction_policy = policy
-    member = service.find("Telegram", "机器人A", "42")
-    service.update(member.id, status="disabled", role="member", scopes=(), reviewer_id=1)
-    with pytest.raises(PermissionError):
-        service.principal(user.authorization_id, capability="schedule")
 
 
 def test_receipt_resolves_only_current_approval_and_original_connection_namespace(channel_authorization):

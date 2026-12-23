@@ -1,6 +1,6 @@
 """
 规则域：用户规则组配置访问、内置规则定义与规则解析器，
-过滤模块与 Agent 工具共享同一事实来源。
+过滤模块与规则管理接口共享同一事实来源。
 """
 
 import copy
@@ -145,7 +145,7 @@ class RuleGroupSubscriptionChange:
 
     def to_dict(self) -> dict[str, JsonData]:
         """
-        返回 Agent 响应可直接序列化的兼容字典。
+        返回 API 响应可直接序列化的兼容字典。
         """
         return {
             "subscribe_id": self.subscribe_id,
@@ -169,7 +169,7 @@ class RuleGroupMutation:
 
     def to_dict(self) -> dict[str, JsonData]:
         """
-        返回现有 Agent 工具使用的引用更新响应结构。
+        返回引用更新响应结构。
         """
         return {
             "global_settings": {
@@ -676,7 +676,7 @@ def replace_group_name_in_list(
     return result
 
 
-# 内置规则只在这里维护一份，便于过滤模块和 Agent 工具共享同一套事实来源。
+# 内置规则只在这里维护一份，便于过滤模块和规则管理接口共享同一套事实来源。
 BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     # 蓝光原盘
     "BLU": {

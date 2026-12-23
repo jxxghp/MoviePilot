@@ -1,5 +1,5 @@
 """
-Scheduler 任务句柄、generation 与 AgentTask reservation 回归。
+Scheduler 任务句柄、generation 与取消收口回归。
 """
 
 import asyncio
@@ -678,40 +678,6 @@ async def test_stale_generation_cannot_finish_replaced_job(monkeypatch) -> None:
     assert old_job["running"] is True
 
 
-def test_agent_task_manual_start_has_single_reservation() -> None:
-    """
-    并发手动触发同一 AgentTask 时只能有一个调用获得 reservation。
-    """
-    scheduler = _scheduler("agent-task-1", lambda: None)
-    scheduler._jobs["agent-task-1"].update(
-        name="AgentTask",
-        owner="agent",
-    )
-    entered = threading.Event()
-    release = threading.Event()
-    results = []
-
-    def start(*_args, **_kwargs):
-        entered.set()
-        release.wait(timeout=1)
-        return True
-
-    scheduler.start = start
-
-    first = threading.Thread(
-        target=lambda: results.append(scheduler.start_agent_task(1)),
-    )
-    first.start()
-    assert entered.wait(timeout=1)
-    second = scheduler.start_agent_task(1)
-    release.set()
-    first.join(timeout=1)
-
-    assert second is False
-    assert results == [True]
-    assert scheduler._registry.reservation_owner("agent-task-1") is None
-
-
 def test_scheduler_rejects_new_submission_after_stop() -> None:
     """
     进入 stopping/stopped 后不得再从旧 scheduler 提交任务。
@@ -839,7 +805,6 @@ async def test_scheduler_list_keeps_previous_catalog_until_reload_is_ready(monke
         lambda: SimpleNamespace(dev=False),
     )
     replacement = ReplacementScheduler()
-    scheduler._reconcile_agent_task_interruptions = lambda: None
     scheduler._initialize_catalog = lambda _config: setattr(scheduler, "_scheduler", replacement)
 
     reload_task = asyncio.create_task(scheduler.on_config_changed())

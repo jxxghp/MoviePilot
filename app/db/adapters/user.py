@@ -283,7 +283,7 @@ class SqlAlchemyUserRepository(UserRepository):
 
 class TransactionalUserRepository(ChainUserRepository):
     """
-    为 Chain、Agent 和进程级认证提供短生命周期用户会话。
+    为 Chain 和进程级认证提供短生命周期用户会话。
     """
 
     def __init__(

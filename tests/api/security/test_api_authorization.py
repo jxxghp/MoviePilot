@@ -23,7 +23,6 @@ from app.api.deps import (
     get_current_active_user,
     get_current_active_user_async,
 )
-from app.api.endpoints import agent as agent_endpoint
 from app.api.endpoints import dashboard as dashboard_endpoint
 from app.api.endpoints import download as download_endpoint
 from app.api.endpoints import github as github_endpoint
@@ -207,21 +206,20 @@ def test_webpush_send_requires_superuser_and_subscribe_accepts_login_user():
     assert _dependency_of(message_endpoint.get_webpush_public_key, "_") is verify_token
 
 
-def test_global_mutations_and_agent_file_access_keep_privilege_boundaries():
+def test_global_mutations_keep_privilege_boundaries():
     """
-    全局状态修改和临时附件下载不能退化为普通登录或匿名访问。
+    全局状态修改不能退化为普通登录或匿名访问。
     """
     assert _dependency_of(subscribe_endpoint.subscribe_share_delete, "_") is get_current_active_manage_user_async
     assert _dependency_of(subscribe_endpoint.followed_subscribers, "_") is get_current_active_manage_user_async
     assert _dependency_of(subscribe_endpoint.follow_subscriber, "_") is get_current_active_manage_user_async
     assert _dependency_of(subscribe_endpoint.unfollow_subscriber, "_") is get_current_active_manage_user_async
     assert _dependency_of(message_endpoint.clear_notification_message, "_") is get_current_active_superuser
-    assert _dependency_of(agent_endpoint.download_web_agent_file, "token_payload") is verify_resource_token
 
 
 @pytest.mark.parametrize(("feature", "endpoints"), [
     ("manage.filemanager", [
-        storage_endpoint.directory_settings, storage_endpoint.list_files, storage_endpoint.list_agent_files,
+        storage_endpoint.directory_settings, storage_endpoint.list_files,
         storage_endpoint.mkdir, storage_endpoint.delete, storage_endpoint.download, storage_endpoint.image,
         storage_endpoint.rename, media_endpoint.scrape, mediaserver_endpoint.create_file_stream_ticket,
     ]),
@@ -240,9 +238,8 @@ def test_global_mutations_and_agent_file_access_keep_privilege_boundaries():
     ]),
     ("manage.history", [
         history_endpoint.transfer_history, history_endpoint.delete_transfer_history,
-        history_endpoint.ai_redo_transfer_history, history_endpoint.batch_ai_redo_transfer_history,
         history_endpoint.resolve_transfer_cleanup, history_endpoint.discard_corrupt_transfer_history,
-        history_endpoint.replan_transfer_history, transfer_endpoint.query_queue, transfer_endpoint.query_queue_page,
+        transfer_endpoint.query_queue, transfer_endpoint.query_queue_page,
         transfer_endpoint.clear_queue, transfer_endpoint.remove_queue, transfer_endpoint.recommend_episode_format,
         transfer_endpoint.query_name, transfer_endpoint.preview_name,
     ]),
@@ -319,7 +316,7 @@ def test_denied_rest_requests_stop_before_business_calls(permission_api, permiss
     user.permissions = permissions
     client.app.dependency_overrides[verify_token] = lambda: TokenPayload(sub=user.id)
     client.app.dependency_overrides[verify_resource_token] = lambda: TokenPayload(sub=user.id, purpose="resource")
-    for path in ("/site/", "/site/1", "/site/agent", "/site/media/music", "/history/transfer", "/transfer/queue",
+    for path in ("/site/", "/site/1", "/site/media/music", "/history/transfer", "/transfer/queue",
                  "/transfer/queue/page", "/search/title", "/search/title/stream", "/search/last/context",
                  "/search/subtitle/title", "/search/media/1?media_source=themoviedb"):
         assert client.get(path).status_code == 403, path
@@ -367,7 +364,7 @@ def test_search_site_choices_do_not_grant_configuration_access(permission_api):
     """
     client, user, query = permission_api
     user.permissions = {"search": True, "manage": True, "features": {"manage.site": False}}
-    for path in ("/site/", "/site/media/music", "/site/agent?status=active"):
+    for path in ("/site/", "/site/media/music"):
         response = client.get(path)
         assert response.status_code == 200
         assert response.json()["data"] == [{"id": 1, "name": "示例", "is_active": True}]

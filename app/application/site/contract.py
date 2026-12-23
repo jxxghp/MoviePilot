@@ -443,7 +443,7 @@ class SiteWriteResult:
 
 class SiteQueryPort(Protocol):
     """
-    Chain、Agent 与 Application 所需的类型化站点查询端口。
+    Chain 与 Application 所需的类型化站点查询端口。
     """
 
     def get(self, site_id: int) -> Optional[SiteSnapshot]:

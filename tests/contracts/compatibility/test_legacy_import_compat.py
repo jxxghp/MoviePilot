@@ -333,8 +333,6 @@ def test_db_refactor_legacy_modules_are_all_registered():
     DB 分层迁移删除的旧模块必须全部有精确兼容入口。
     """
     expected = {
-        "app.db.agentchat_oper",
-        "app.db.agenttask_oper",
         "app.db.downloadfailure_oper",
         "app.db.downloadhistory_oper",
         "app.db.init",
@@ -418,7 +416,6 @@ def test_physical_modules_resolve_moved_symbols_without_reverse_imports():
     system_schema = importlib.import_module("app.schemas.system")
     tmdb_schema = importlib.import_module("app.schemas.tmdb")
     types_schema = importlib.import_module("app.schemas.types")
-    agent_schema = importlib.import_module("app.schemas.agent")
     sdk_logging = importlib.import_module("app.sdk.logging")
     legacy_logging = importlib.import_module("app.log")
     runtime_logging = importlib.import_module("app.runtime.log")
@@ -432,7 +429,6 @@ def test_physical_modules_resolve_moved_symbols_without_reverse_imports():
     assert transfer_schema.TransferDirectoryConf is system_schema.TransferDirectoryConf
     assert transfer_schema.TmdbEpisode is tmdb_schema.TmdbEpisode
     assert transfer_schema.MediaType is types_schema.MediaType
-    assert agent_schema.ReplyMode is types_schema.ReplyMode
     assert sdk_logging.LoggerManager is runtime_logging.LoggerManager
     assert legacy_logging.LoggerManager is runtime_logging.LoggerManager
     assert schemas_package.TransferTask is legacy_transfer.TransferTask
@@ -572,8 +568,6 @@ def test_symbol_alias_manifest_covers_all_moved_public_symbols():
     assert set(SYMBOL_ALIASES["app.schemas"]) == {
         "TransferTask",
         "TransferQueue",
-        "BaseMessage",
-        "ConversationMemory",
     } | set(_MESSAGE_NOTIFICATION_SYMBOL_ALIASES)
     assert set(SYMBOL_ALIASES["app.schemas.transfer"]) == {
         "TransferTask",
@@ -583,7 +577,6 @@ def test_symbol_alias_manifest_covers_all_moved_public_symbols():
         "TmdbEpisode",
         "MediaType",
     }
-    assert set(SYMBOL_ALIASES["app.schemas.agent"]) == {"ConversationMemory", "ReplyMode"}
     assert set(SYMBOL_ALIASES["app.sdk.cache"]) == {"AsyncRedisBackend", "RedisBackend"}
     assert set(SYMBOL_ALIASES["app.adapters.cache.backends"]) == {"AsyncRedisBackend", "RedisBackend"}
     assert set(SYMBOL_ALIASES["app.sdk.logging"]) == {

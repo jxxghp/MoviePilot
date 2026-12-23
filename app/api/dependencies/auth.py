@@ -17,7 +17,6 @@ from app.application.security.auth import (
     AuthService,
     AuthUserRepository,
 )
-from app.application.security.authorization import get_channel_authorization
 from app.application.security.passkey import PasskeyRepository, PasskeyService
 from app.application.security.user import (
     UserRepository,
@@ -77,8 +76,6 @@ def get_current_user(
     """
     读取令牌对应用户；主体 ID 缺失或账号不存在时按认证失败处理。
     """
-    if token_data.agent_authorization_id:
-        return _channel_principal(token_data)
     user_repository = cast(
         AuthUserRepository, runtime.authentication.user_repository(db)
     )
@@ -100,10 +97,6 @@ async def get_current_user_async(
     """
     异步读取令牌对应用户；主体 ID 缺失或账号不存在时按认证失败处理。
     """
-    if token_data.agent_authorization_id:
-        from app.runtime.execution import run_in_threadpool
-
-        return await run_in_threadpool(_channel_principal, token_data)
     user_repository = cast(
         UserRepository, runtime.authentication.user_repository(db)
     )
@@ -115,19 +108,6 @@ async def get_current_user_async(
             headers={"WWW-Authenticate": "Bearer"},
         )
     return user
-
-
-def _channel_principal(token_data: _SchemaTokenPayload) -> Any:
-    """
-    为当前请求读取实时渠道权限，不把底层内部账号当作普通网页登录账号。
-    """
-    service = get_channel_authorization()
-    if service is None or not token_data.agent_authorization_id or not token_data.agent_operation:
-        raise HTTPException(status_code=401, detail="渠道授权不可用")
-    try:
-        return service.authorize_operation(token_data.agent_authorization_id, token_data.agent_operation)
-    except PermissionError as error:
-        raise HTTPException(status_code=403, detail=str(error)) from error
 
 
 def get_current_active_user(
@@ -234,10 +214,6 @@ def require_operation_token(operation_id: str, *, resource: bool = False) -> Cal
         """
         渠道令牌已按请求路径和操作复核，普通账号按最新权限复核。
         """
-        if token.agent_authorization_id:
-            if token.agent_operation != operation_id:
-                raise HTTPException(status_code=403, detail="用户权限不足")
-            return token
         user = auth.get_user_by_id(token.sub) if token.sub is not None else None
         if not user or not user.is_active:
             raise HTTPException(status_code=401, detail="用户不存在或已禁用", headers={"WWW-Authenticate": "Bearer"})

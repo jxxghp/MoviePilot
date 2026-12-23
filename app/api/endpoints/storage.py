@@ -258,12 +258,12 @@ def _list_files(
     case_sensitive: bool = False,
 ) -> List[_SchemaFileItem]:
     """
-    执行目录查询、通配符过滤和稳定排序，供管理端与 Agent 安全入口复用。
+    执行目录查询、通配符过滤和稳定排序，供管理端复用。
 
     :param fileitem: 已完成权限校验的目录项
     :param sort: 名称或修改时间排序
     :param keyword: 完整文件名的通配符模式
-    :param case_sensitive: 是否区分大小写，Agent 入口沿用默认行为
+    :param case_sensitive: 是否区分大小写
     :return: 分页前的全部匹配项
     """
     file_list = StorageChain().list_files(fileitem)
@@ -278,11 +278,11 @@ def _list_files(
     return file_list or []
 
 
-def _split_agent_storage_path(value: Optional[str], default_storage: str) -> tuple[str, str]:
+def _split_storage_path(value: Optional[str], default_storage: str) -> tuple[str, str]:
     """
-    拆分 Agent 文件浏览使用的存储标识和路径。
+    拆分 受限文件浏览使用的存储标识和路径。
 
-    Agent 端点不应把用户提交的路径直接交给存储提供方；这里先统一
+    受限端点不应把用户提交的路径直接交给存储提供方；这里先统一
     ``storage:/path`` 与 ``/path`` 两种表示，后续只和已配置目录根比较。
     """
     raw = str(value or "/")
@@ -299,7 +299,7 @@ def _canonical_storage_item(fileitem: _SchemaFileItem) -> _SchemaFileItem:
     :param fileitem: 客户端输入；不原地改写输入或其子条目
     :return: 路径和存储身份一致的文件项，之后配置改序不会改变本次访问账号
     """
-    storage, path = _split_agent_storage_path(fileitem.path, fileitem.storage or "local")
+    storage, path = _split_storage_path(fileitem.path, fileitem.storage or "local")
     storage = StorageHelper().get_storage_id(storage)
     if storage == fileitem.storage and path == fileitem.path:
         return fileitem
@@ -316,17 +316,17 @@ def _is_path_below(root: Path, target: Path) -> bool:
         return False
 
 
-def _is_agent_storage_path_allowed(fileitem: _SchemaFileItem) -> bool:
+def _is_storage_path_allowed(fileitem: _SchemaFileItem) -> bool:
     """
-    限制 Agent 文件浏览只能访问已配置的下载或媒体库目录。
+    限制 受限文件浏览只能访问已配置的下载或媒体库目录。
 
-    这是 Agent 的普通用户读取边界：管理端 ``/storage/list`` 仍由管理权限
-    保护，但 Agent 不能借助 ``path=/`` 让本地存储列出容器任意目录。所有
+    这是 普通用户读取边界：管理端 ``/storage/list`` 仍由管理权限
+    保护，但普通用户不能借助 ``path=/`` 让本地存储列出容器任意目录。所有
     路径都按真实路径比较，以阻止通过符号链接逃逸本地配置根目录。
     """
     try:
         references = StorageHelper.get_storage_references()
-        requested_storage, requested_raw_path = _split_agent_storage_path(
+        requested_storage, requested_raw_path = _split_storage_path(
             fileitem.path,
             fileitem.storage or StorageSchema.Local.value,
         )
@@ -339,7 +339,7 @@ def _is_agent_storage_path_allowed(fileitem: _SchemaFileItem) -> bool:
             ):
                 if not path_value:
                     continue
-                root_storage, root_raw_path = _split_agent_storage_path(
+                root_storage, root_raw_path = _split_storage_path(
                     path_value,
                     storage_value or StorageSchema.Local.value,
                 )
@@ -449,12 +449,12 @@ def _resolve_verified_storage_item(
     """
     按路径查询并核验存储对象，返回可直接交给存储提供方的服务端对象。
 
-    这是 Agent 和普通管理用户的对象级授权边界：客户端路径只用于定位
+    这是 管理用户的对象级授权边界：客户端路径只用于定位
     候选对象，底层实际操作必须使用同一个已核验的 ``FileItem``，避免
     合法路径搭配另一组远端文件 ID 或云盘空间标识。
     """
     fileitem = _canonical_storage_item(fileitem)
-    if not _is_agent_storage_path_allowed(fileitem):
+    if not _is_storage_path_allowed(fileitem):
         return None
     try:
         actual = StorageChain().get_item(fileitem)
@@ -463,7 +463,7 @@ def _resolve_verified_storage_item(
         return None
     if not actual or not _storage_identity_matches(fileitem, actual):
         return None
-    if not _is_agent_storage_path_allowed(actual):
+    if not _is_storage_path_allowed(actual):
         return None
     return actual
 
@@ -479,7 +479,7 @@ def _ensure_manage_storage_path(fileitem: _SchemaFileItem, current_user: Any) ->
     # HTTP 路由始终会收到真实的 ApiPrincipal。
     if not hasattr(current_user, "is_superuser") or current_user.is_superuser:
         return
-    if not _is_agent_storage_path_allowed(fileitem):
+    if not _is_storage_path_allowed(fileitem):
         raise HTTPException(status_code=403, detail="管理用户只能操作已配置的存储目录")
 
 
@@ -500,29 +500,6 @@ def _ensure_manage_storage_item(
     if not actual:
         raise HTTPException(status_code=403, detail="无法验证存储对象或对象不在允许范围内")
     return actual
-
-
-@router.post(
-    "/agent/list",
-    summary="查询 Agent 可用目录和文件",
-    response_model=List[_SchemaFileItem],
-    openapi_extra={COLLECTION_PAGINATION_OPENAPI_KEY: True},
-)
-def list_agent_files(
-    fileitem: _SchemaFileItem,
-    sort: Optional[str] = "updated_at",
-    keyword: Optional[str] = None,
-    _: Any = Depends(require_web_operation("storage.list")),
-    page: CompatiblePageParam = None,
-    count: CompatibleCountParam = None,
-) -> List[_SchemaFileItem]:
-    """
-    只允许 Agent 浏览已配置的下载或媒体库目录，不开放创建、改名或删除入口。
-    """
-    verified_item = _resolve_verified_storage_item(fileitem)
-    if not verified_item:
-        raise HTTPException(status_code=403, detail="Agent 只能浏览已验证的存储目录")
-    return _list_files(fileitem=verified_item, sort=sort, keyword=keyword)
 
 
 @router.post("/mkdir", summary="创建目录", response_model=_SchemaResponse[None])

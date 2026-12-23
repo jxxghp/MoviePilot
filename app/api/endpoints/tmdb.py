@@ -135,7 +135,7 @@ async def tmdb_similar(
     """
     根据TMDBID查询类似电影/电视剧，type_name: 电影/movie、电视剧/tv
     """
-    mediatype = MediaType.from_agent(type_name)
+    mediatype = MediaType.from_key(type_name)
     if not mediatype:
         try:
             mediatype = MediaType(type_name)
@@ -167,7 +167,7 @@ async def tmdb_recommend(
     """
     根据TMDBID查询推荐电影/电视剧，type_name: 电影/movie、电视剧/tv
     """
-    mediatype = MediaType.from_agent(type_name)
+    mediatype = MediaType.from_key(type_name)
     if not mediatype:
         try:
             mediatype = MediaType(type_name)
@@ -222,7 +222,7 @@ async def tmdb_credits(
     """
     根据TMDBID查询演员阵容，type_name: 电影/movie、电视剧/tv
     """
-    mediatype = MediaType.from_agent(type_name)
+    mediatype = MediaType.from_key(type_name)
     if not mediatype:
         try:
             mediatype = MediaType(type_name)

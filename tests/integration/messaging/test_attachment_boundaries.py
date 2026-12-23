@@ -9,11 +9,8 @@ import pytest
 from Crypto.Cipher import AES
 from lxml import etree
 
-from app.agent.skills.registry import SkillInfo
-from app.application.messaging.skill import SkillInteractionHandler, skill_interaction_manager
 from app.modules.telegram.telegram import Telegram
 from app.modules.wechatclawbot.wechatclawbot import ILinkClient, WechatClawBot
-from app.schemas.types import NotificationChannel
 
 
 @pytest.mark.parametrize("plaintext", [b"x" * 15 + b"\x00", b"x" * 14 + b"\x01\x02"])
@@ -52,44 +49,6 @@ def test_claw_attachment_real_reference_preserves_complete_content_and_metadata(
         get_res=lambda _url: SimpleNamespace(content=downloaded, headers={}),
     ))
     assert client._download_ref_bytes(ref, "file") == (content, "application/custom", "review.bin")
-
-
-@pytest.mark.parametrize("market", [False, True])
-def test_skill_real_callback_keeps_displayed_identity_after_reordering(market):
-    """
-    合法展示按钮经过公开回调入口仍定位原第二项，其他用户不能复用该按钮。
-    """
-    skills = [SkillInfo(id=name, name=name, description="复核技能", removable=True) for name in ("A", "B", "C")]
-    catalog = SimpleNamespace(list_local_skills=lambda: list(skills),
-        list_market_skills=lambda **_kwargs: list(skills),
-        remove_local_skill=Mock(return_value=(True, "已删除")),
-        install_market_skill=Mock(return_value=(True, "已安装")))
-    handler = SkillInteractionHandler(messenger=Mock(), skill_catalog=catalog)
-    request = skill_interaction_manager.create_or_replace("review-owner", NotificationChannel.Telegram,
-                                                          "review-source", "review")
-    request.view = "market" if market else "installed"
-    action = "install" if market else "remove"
-    try:
-        if market:
-            _, _, buttons = handler._build_market_view(request)
-        else:
-            _, _, buttons = handler._build_installed_view(request)
-        callback = next(button["callback_data"] for row in buttons for button in row
-                        if f":{action}:2:" in button.get("callback_data", ""))
-        assert handler.handle_callback_interaction(callback, NotificationChannel.Telegram,
-                                                    "review-source", "other-user", "other")
-        catalog.install_market_skill.assert_not_called()
-        catalog.remove_local_skill.assert_not_called()
-        skills.pop(0)
-        assert handler.handle_callback_interaction(callback, NotificationChannel.Telegram,
-                                                    "review-source", "review-owner", "review")
-        if market:
-            selected = catalog.install_market_skill.call_args.args[0]
-            assert selected.id == "B" and selected is not skills[0]
-        else:
-            catalog.remove_local_skill.assert_called_once_with("B")
-    finally:
-        skill_interaction_manager.clear()
 
 
 def test_telegram_photo_caption_chunks_preserve_numeric_entities_and_first_keyboard():

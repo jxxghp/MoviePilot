@@ -340,7 +340,7 @@ class CookieLoginFormMixin:
     @classmethod
     def _page_issue(cls, html_text: str, page_url: str) -> Optional[str]:
         """
-        把站点不可用和人机挑战归类为 Agent 可采取行动的提示。
+        把站点不可用和人机挑战归类为 具体的操作提示。
         """
         text = " ".join((html_text or "").split())
         lowered = text.lower()

@@ -82,7 +82,6 @@ class PluginLifecycle:
         plugin_config: Callable[[str], dict[str, object]],
         auth_checker: Callable[[Any], bool],
         clear_modules: Callable[[Optional[str]], Any],
-        clear_tools: Callable[[], None],
         enable_events: Callable[[Any], None],
         disable_events: Callable[[Any], None],
         runtime_status_writer: Callable[[str, PluginRuntimeStatus], None],
@@ -105,7 +104,6 @@ class PluginLifecycle:
         self._plugin_config = plugin_config
         self._auth_checker = auth_checker
         self._clear_modules = clear_modules
-        self._clear_tools = clear_tools
         self._enable_events = enable_events
         self._disable_events = disable_events
         self._runtime_status_writer = runtime_status_writer
@@ -262,7 +260,6 @@ class PluginLifecycle:
                     )
                 self._runtime_status_writer(plugin_id, status)
                 results[plugin_id] = status
-            self._clear_tools()
             return results
 
     def _cleanup_failed_candidate(self, plugin_id: str) -> None:
@@ -338,7 +335,6 @@ class PluginLifecycle:
             except Exception:
                 self._remove_classification(plugin_id)
                 raise
-            self._clear_tools()
             if enabled != was_enabled:
                 self._enabled_state_recorder(plugin_id)
 
@@ -524,7 +520,6 @@ class PluginLifecycle:
                     for plugin in plugins.values():
                         self._disable_events(type(plugin))
                 self._clear_modules(plugin_id)
-                self._clear_tools()
                 for current_id in plugins:
                     self._remove_classification(current_id)
             # 保留实例所有权供后续重试

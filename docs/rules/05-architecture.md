@@ -7,7 +7,7 @@ MoviePilot V3 backend.
 ## Core Direction
 
 ```text
-Entrypoints (app/api, app/command, app/monitor, app/scheduler, app/agent, app/workflow, app/doctor)
+Entrypoints (app/api, app/command, app/monitor, app/scheduler, app/workflow, app/doctor)
     -> Application & Use-Case Orchestration (app/application, app/chain)
         -> Pure Domain Rules (app/domain, depending only on app/foundation and app/schemas)
             -> Stateless Primitives (app/foundation)
@@ -24,7 +24,7 @@ Entrypoints (app/api, app/command, app/monitor, app/scheduler, app/agent, app/wo
   controllers stay thin transport adapters over application services such as
   `app/application/plugin/routes.py`).
 - `app/chain` coordinates cross-module workflows shared across API, scheduler,
-  CLI, Agent and events, reaching pluggable modules exclusively via
+  CLI and events, reaching pluggable modules exclusively via
   `run_module` method-name dispatch.
 - `app/adapters` implements concrete cache, HTTP, browser, web routing/middleware,
   observability, OS/process, filesystem, Rust acceleration and third-party
@@ -46,13 +46,12 @@ Entrypoints (app/api, app/command, app/monitor, app/scheduler, app/agent, app/wo
 | --- | --- |
 | `app/foundation/` | Generic reflection, collection/text/time utilities and pure helpers independent of MoviePilot state |
 | `app/domain/` | Pure business rules — `meta/` and `metainfo.py` (title/release recognition), `projection/` (immutable TMDB/Douban/Bangumi/AniList to `MediaInfo` mappers imported directly by host callers instead of legacy `MediaInfo` setters), media identity source policy (`media.py`), music release/disc/cover rules (`music.py`), torrent identity and episode file selection (`torrent.py`), search collection rules (`search.py`), `classification/`, `plugin.py` and `chat.py` |
-| `app/application/` | Typed use-case services, deeply frozen snapshots and port `Protocol` definitions (`subscription/`, `history/`, `transfer/`, `download/`, `search/`, `site/`, `plugin/`, `security/`, `server/`, `chain/`, `outbox.py`, `agent.py`, `workflow.py`, `scheduling.py`, `commands.py`, `system.py`, `network.py`, `notification.py`, `mediaserver.py`, `rss.py`, `rules.py`) |
+| `app/application/` | Typed use-case services, deeply frozen snapshots and port `Protocol` definitions (`subscription/`, `history/`, `transfer/`, `download/`, `search/`, `site/`, `plugin/`, `security/`, `server/`, `chain/`, `outbox.py`, `workflow.py`, `scheduling.py`, `commands.py`, `system.py`, `network.py`, `notification.py`, `mediaserver.py`, `rss.py`, `rules.py`) |
 | `app/chain/` | Shared workflow orchestrators (`subscribe/`, `download/`, `transfer/`, `search/`, `media/` same-named packages plus focused chains and `_recognition.py`, `_messaging.py`, `_interaction.py`, `_music.py` mixins) |
 | `app/modules/` | Pluggable downloaders, media servers, metadata/lyrics sources, indexers, notifications and `filemanager` storages (shared boilerplate templates live in `app/modules/_base/`) |
 | `app/adapters/` | Technical I/O boundaries — `cache/backends.py` (Redis/file), `network/` (HTTP, browser, WebPush), `web/` (dynamic plugin route registry, correlation, priority, security and monitoring middleware/endpoints), `observability/` (telemetry exporters), `system/` (plugin package/dependency/health managers, resource installer, `rust.py` `moviepilot_rust` bridge, `code/`, display, timeout-guarded `fsproxy.py`) and `external/` (market transport, WeChat crypto and vendor clients) |
 | `app/db/` | `models/` (SQLAlchemy entities, `load_all_models()` explicit registration and `_identity.py` mapper normalization), `oper/` (entity data access), and `adapters/` (short-UoW repository, staging, `chain.py` settlement and Outbox implementations) |
 | `app/runtime/` | `config.py` / `settings.py`, `log.py` (dependency leaf), `cache.py`, `stop.py` (`StopState`), `tasks.py` (`TaskRegistry`), `execution.py` (`OwnedThreadPoolExecutor`), `correlation.py`, `topology.py`, `event/` bus owners, `extensions/` (`module/`, `plugin/`, `resource.py`) and `compat/` |
-| `app/agent/` | Session manager, lifecycle, background tasks, `MoviePilotAgent` orchestrator, `app/agent/graph.py` (`AgentGraphCache` / `GraphResources` owner), shell/terminal owners and `llm/` (`provider.py` facade over `catalog`, `discovery`, `auth`, `session`, `runtime`, plus `helper.py`) |
 | `app/startup/` | `composition/` (`HostRuntime` wiring where `startup/composition/server.py` owns MoviePilot Server report/share composition, `startup/composition/chain.py` owns `ChainRuntimeContext`, wallpaper and legacy transfer-command composition, and `app/startup/composition/outbox.py` owns replay handlers) and `initializers/` (ordered normal/safe-mode startup and bounded shutdown hooks) |
 | `app/sdk/` | Curated plugin-facing contracts (`plugin/`, `media`, `services`, `scheduler.py`, and private `_legacy/` compatibility shims) |
 
@@ -122,7 +121,7 @@ not read it or infer persistent owners from it.
   no-argument `Chain()` remains supported via the startup provider.
 - `app/scheduler/` never constructs business `Chain` instances directly —
   `app/startup/initializers/scheduler.py` injects callable-only
-  `SchedulerServices` and the `AgentTask` repository before lifecycle start.
+  `SchedulerServices` before lifecycle start.
 - Underscore files in `app/chain/` (`_recognition.py`, `_messaging.py`,
   `_interaction.py`, `_music.py`) are feature mixins declaring minimal host
   contracts via `app/chain/_contracts.py` rather than standalone chains.
@@ -137,7 +136,7 @@ not read it or infer persistent owners from it.
   Scheduler only wakes the injected refresh callable; it does not create a
   separate business worker pool or own a second refresh queue.
 
-### Module and Agent Layer
+### Module Layer
 
 - `app/modules/` implementations must not import other modules or chains
   directly — cross-module coordination belongs in a chain, and shared value
@@ -182,47 +181,20 @@ not read it or infer persistent owners from it.
   returning `FileItemQueryResult(item=...)` (`None` means unsupported provider,
   whereas `item=None` proves absence and storage/query errors raise). Destructive
   cleanup never infers absence from nullable `get_file_item`.
-- Interactive management for notification channels, storages and LLM providers
-  shares one generic pass-through pattern (`channel_manage`, `storage_manage`,
-  `provider_manage` over `NotificationAction` / `StorageAction` /
-  `LlmProviderAction` and `ManageRequest` on
-  `POST /api/v1/{notification,storage,llm}/manage`, with the named OAuth
-  redirect callback `GET /api/v1/llm/provider-auth/callback/{provider_id}` as
-  the sole route exception). Chains and endpoints never hard-code
-  target-specific parameter schemas.
-- `app.agent` and `app.agent.llm` package roots contain no implementation or
-  eager exports. Host callers import concrete owners (`orchestrator.py`,
-  `graph.py`, `llm/helper.py`, `llm/provider.py`, `tools/base.py`,
-  `tools/manager.py`), while historical plugin paths
-  (`app.agent.llm.LLMHelper`, `app.helper.llm`) resolve through exact
-  `SYMBOL_ALIASES`. Models created by `LLMHelper.get_llm()` own dedicated HTTP
-  clients closed via `LLMHelper.close_llm()`.
-- `app/agent/evidence/` owns per-turn in-memory knowledge and request projection.
-  Tools publish a safe receipt before logging; only the main model receives the
-  temporary content. Summarization inputs and state commands redact it at their
-  producer boundary, while history and recovery remove local references.
-  Evidence never grants tool authority or becomes a cross-turn result cache.
-- Authenticated QQ group mentions can carry an opt-in in-memory transcript
-  snapshot for the same connection and group. Ordinary messages update the
-  QQ client's bounded cache. The message chain uses the mention to determine
-  identity, authorization and routing. The Agent's final model request
-  projects the transcript as untrusted reference after history compaction.
-- `app/application/knowledge.py` owns the locally switchable read-only knowledge use
-  case and technical Port. `app/adapters/external/knowledge.py` implements the
-  protocol through the host HTTP layer; shared configuration and response DTOs
-  live in `app/schemas/knowledge.py`. The public read-only endpoint uses the
-  existing `MP_SERVER_HOST` connection and carries no per-install access token.
-  Knowledge tools are controlled by `AI_AGENT_KNOWLEDGE_ENABLE` and response
-  bodies are not cached by this capability.
+- Channel and storage management use `channel_manage` and `storage_manage`
+  via `ManageRequest` at `POST /api/v1/{notification,storage}/manage`.
+  Provider-specific schemas stay with their modules.
+- The QQ gateway forwards private messages and explicit group mentions.
+  It ignores ordinary group messages and keeps no conversation transcript.
 
 ### DB, Repository, Outbox and Durable Transfer Layer
 
 - SQLAlchemy models live in `app/db/models/` and mirror `app/db/oper/`
   one-for-one, except the verified `oper/site.py` (`Passkey`, `SiteIcon`,
-  `SiteStatistic`, `SiteUserData`) and `oper/agenttask.py` (`AgentTaskRun`)
+  `SiteStatistic`, `SiteUserData`)
   consolidations. Every schema change requires an Alembic revision under
   `database/versions/`.
-- Canonical Application, Chain, Agent, API, Workflow and Startup code accesses
+- Canonical Application, Chain, API, Workflow and Startup code accesses
   persistence through Application-owned `Protocol` ports (`site/contract.py`,
   `subscription/contract.py`, `history/`, `security/user.py`, `workflow.py`,
   `download/failures.py`), never importing ORM models or `Oper` classes directly.
@@ -323,8 +295,6 @@ policy).
 | --- | --- |
 | `entrypoint -> chain / application / injected persistence Port` | Allowed according to workflow complexity |
 | `chain -> module (via run_module only) / application / injected Port / canonical capability` | Allowed, while direct `chain -> module`, `chain -> Oper` and `chain -> concrete adapter` imports are forbidden |
-| `chain -> agent implementation` | Forbidden — chains use `app/application/agent.py` (providers registered in `app/startup/initializers/agent.py`) |
-| `agent.tools -> api / scheduler / command` | Forbidden — tools use `app/application/plugin/routes.py`, `plugin/folders.py`, `scheduling.py` and `commands.py` |
 | `api -> factory` | Forbidden — route registration is injected into `app/application/plugin/routes.py` by startup |
 | `api / chain -> app.workflow` | Forbidden — consumers use `app/application/workflow.py` |
 | `application -> domain / runtime contract` | Allowed |
@@ -360,7 +330,6 @@ Event producer and consumer facts are collected solely by
 | `app/application/subscription/` & `db/adapters/subscription.py` | Frozen subscription/history DTOs, media translation (`write.py`) and short-session/caller-Session repositories |
 | `app/application/history/` & `db/adapters/history/` | Frozen download/transfer history snapshots and query/write/staging ports |
 | `app/application/search/session.py` & `chain/search/` | Page-checkpoint search session ports, `SearchChain` facade and shared media/music execution |
-| `app/application/agent.py` & `app/agent/` | Agent facade, `AgentManager`, `graph.py` resource cache, session/task/lifecycle/shell/terminal owners and `llm/` (`provider.py`, `helper.py`) |
 | `app/application/system.py` & `network.py` | System settings/update/log/Wiki use cases and SSRF-guarded network-test catalog |
 
 Run `tests/contracts/architecture/test_architecture_dependencies.py` after any ownership, package-root

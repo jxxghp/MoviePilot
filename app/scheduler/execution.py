@@ -19,11 +19,10 @@ from app.runtime.events import eventmanager
 from app.runtime.log import logger
 from app.runtime.loop import main_loop_registry
 from app.runtime.observability import record_metric
-from app.runtime.priority import interactive_execution
 from app.runtime.progress import ProgressHelper
 from app.runtime.scheduling import TimerUtils
 from app.runtime.settings import get_runtime_setting
-from app.scheduler.admission import defer_coroutine, invoke_background
+from app.scheduler.admission import invoke_background
 from app.scheduler.contract import _SchedulerOwnerBase
 from app.schemas.dashboard import ScheduleInfo as _SchemaScheduleInfo
 from app.schemas.types import EventType
@@ -203,12 +202,12 @@ class SchedulerExecutionOwner(_SchedulerOwnerBase):
         success = True
         error = None
         try:
-            await defer_coroutine(job, self._accepting_submissions)
-            with interactive_execution(enabled=False):
-                result = await JobExecutionState.await_result(
-                    coro_factory(),
-                    timeout_seconds=job.get("timeout_seconds"),
-                )
+            if not self._accepting_submissions():
+                raise asyncio.CancelledError()
+            result = await JobExecutionState.await_result(
+                coro_factory(),
+                timeout_seconds=job.get("timeout_seconds"),
+            )
             try:
                 error = self._get_result_error(result)
             finally:
@@ -336,8 +335,6 @@ class SchedulerExecutionOwner(_SchedulerOwnerBase):
             func = job.get("func")
             if not func:
                 return False
-            if func == self.execute_agent_task:
-                kwargs.setdefault("scheduler_generation", generation)
             if self._supports_progress_callback(func) and "progress_callback" not in kwargs:
                 kwargs["progress_callback"] = self._build_progress_callback(job_id=job_id, job=job)
             # 是否多进程运行

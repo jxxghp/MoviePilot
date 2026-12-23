@@ -23,7 +23,6 @@ from app.domain.context import Context, MediaInfo
 from app.modules._base.notification import _MessageChannelModuleBase
 from app.modules.qqbot.qqbot import QQBot
 from app.runtime.log import logger
-from app.schemas.exception import NotificationDeliveryError
 from app.schemas.message import IncomingMessage, Message
 from app.schemas.system import NotificationConf
 from app.schemas.types import ModuleType, NotificationChannel
@@ -249,8 +248,6 @@ class QQBotModule(_MessageChannelModuleBase[QQBot]):
                 audio_refs=audio_refs,
                 files=files,
             )
-            if client and isinstance(args, dict) and args.get("_authenticated_sdk") is True:
-                message._conversation_context = client.take_group_context(group_openid, msg_body.get("id"))
             return message
         return None
 
@@ -455,7 +452,7 @@ class QQBotModule(_MessageChannelModuleBase[QQBot]):
         message = self.prepare_message(message)
         for conf, message in self.iter_message_configs(message):
             targets = self.get_notification_targets(message)
-            chat_id = (message.task_group_chat_id or message.original_chat_id) if not message.private_delivery else None
+            chat_id = message.original_chat_id if not message.private_delivery else None
             userid = chat_id or message.userid
             if not userid and targets:
                 userid = self._resolve_broadcast_target(
@@ -470,8 +467,6 @@ class QQBotModule(_MessageChannelModuleBase[QQBot]):
             client = self.get_message_client(conf.name, message)
             if client is None:
                 self.record_delivery(message, conf, None, target=address, status="retryable_failure", code="client_unavailable")
-                if message.task_group_chat_id:
-                    raise NotificationDeliveryError("QQ 群任务结果投递未确认（client_unavailable）")
             elif isinstance(client, QQBot):
                 self._post_tracked_notification(message, conf, client, address)
                 if message.private_delivery and message.attachment_part_final:
@@ -505,12 +500,6 @@ class QQBotModule(_MessageChannelModuleBase[QQBot]):
             receipt=partial(parts.record, message), part_sender=parts.send, plan=parts.plan,
         )
         self.confirm_private_delivery(message, result)
-        if message.task_group_chat_id and not result:
-            codes = dict.fromkeys(
-                item.code or item.status for item in message.collect_delivery_results() if item.status != "confirmed"
-            )
-            detail = f"（{'、'.join(codes)}）" if codes else ""
-            raise NotificationDeliveryError(f"QQ 群任务结果投递未确认{detail}")
 
     def post_medias_message(self, message: Message, medias: List[MediaInfo]) -> None:
         """

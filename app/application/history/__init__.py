@@ -342,7 +342,7 @@ class DownloadFileWrite:
 
 class DownloadHistoryQueryPort(Protocol):
     """
-    宿主下载、订阅、Agent 和整理用例所需的类型化查询端口。
+    宿主下载、订阅和整理用例所需的类型化查询端口。
     """
 
     def get_by_hash(

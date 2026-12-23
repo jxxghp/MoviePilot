@@ -129,7 +129,7 @@ def _build_unrecognized_media_info(
     try:
         media_type = MediaType(torrent.category)
     except (TypeError, ValueError):
-        media_type = MediaType.from_agent(torrent.category or "") or MediaType.UNKNOWN
+        media_type = MediaType.from_key(torrent.category or "") or MediaType.UNKNOWN
     if media_type == MediaType.COLLECTION:
         media_type = MediaType.MOVIE
     if media_type not in (MediaType.MOVIE, MediaType.TV):

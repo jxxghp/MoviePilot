@@ -14,7 +14,6 @@ if str(PROJECT_ROOT) not in sys.path:
 OUTPUT_PATH = PROJECT_ROOT / "app" / "schemas" / "exports.py"
 # 顺序保持历史星号导入的覆盖规则，调整顺序会改变同名符号的所有者。
 SCHEMA_MODULES = (
-    "agent",
     "cache",
     "category",
     "comment",
@@ -26,7 +25,6 @@ SCHEMA_MODULES = (
     "exception",
     "file",
     "history",
-    "llm",
     "mediaserver",
     "message",
     "mfa",
@@ -38,7 +36,6 @@ SCHEMA_MODULES = (
     "rule",
     "search",
     "storage",
-    "openai",
     "servarr",
     "servcookie",
     "site",
@@ -49,7 +46,6 @@ SCHEMA_MODULES = (
     "transfer",
     "user",
     "workflow",
-    "mcp",
 )
 
 

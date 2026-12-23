@@ -14,7 +14,6 @@ from app.adapters.external import market
 from app.adapters.external.market import PluginHelper
 from app.adapters.system.plugin.package import PluginPackageManager
 from app.api.endpoints import plugin as plugin_endpoint
-from app.application.plugin import management as plugin_management
 from app.runtime.config import global_vars
 from app.schemas.plugin import (
     PluginInstance,
@@ -721,42 +720,6 @@ def test_source_api_openapi_uses_structured_contracts() -> None:
     assert change_response_schema["$ref"].endswith("/Response_PluginInstallOutcome_")
     assert install_response_schema["$ref"].endswith("/Response_PluginInstallOutcome_")
     assert options_schema["$ref"].endswith("/Response_PluginSourceOptions_")
-
-
-@pytest.mark.asyncio
-async def test_agent_install_uses_application_gateway(
-    monkeypatch,
-) -> None:
-    """
-    Agent 安装入口只能转发到唯一 Application Gateway。
-    """
-    gateway = Mock()
-    gateway.install = AsyncMock(
-        return_value=SimpleNamespace(
-            success=True,
-            message="installed",
-            refreshed_only=False,
-        )
-    )
-    monkeypatch.setattr(
-        plugin_management,
-        "get_plugin_install_service",
-        lambda: gateway,
-    )
-
-    result = await plugin_management.install_plugin_runtime(
-        "DemoPlugin",
-        REPO_URL,
-        force=False,
-    )
-
-    assert result == (True, "installed", False)
-    gateway.install.assert_awaited_once_with(
-        plugin_id="DemoPlugin",
-        repo_url=REPO_URL,
-        force=False,
-        explicit_source=False,
-    )
 
 
 def test_startup_composition_configures_external_helper_gateway(monkeypatch) -> None:

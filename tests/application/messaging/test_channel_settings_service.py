@@ -305,7 +305,7 @@ async def test_orders_are_independent_and_reject_stale_card_sets():
 @pytest.mark.asyncio
 async def test_platform_form_updates_values_without_exposing_or_overwriting_credentials():
     """
-    QQ 连接编辑允许显式开启群聊上下文，按版本保护既有平台身份和凭据。
+    QQ 连接编辑允许设置广播投递优先级，按版本保护既有平台身份和凭据。
     """
     config = _Configuration([{
         "id": "qq", "name": "QQ", "type": "qqbot", "enabled": True,
@@ -317,7 +317,7 @@ async def test_platform_form_updates_values_without_exposing_or_overwriting_cred
     assert form.values == {"QQ_APP_ID": "app"}
     assert form.configured_fields == ("QQ_APP_SECRET",)
     assert "QQ_GROUP_OPENID" not in form.editable_fields
-    assert "QQ_TASK_RESULT_TO_GROUP" in form.editable_fields
+    assert "QQ_TASK_RESULT_TO_GROUP" not in form.editable_fields
     assert "QQ_BROADCAST_TARGET_PRIORITY" in form.editable_fields
     route = service.read().notifications[0]
     assert route.rules and route.rules[1].target == "old"
@@ -325,24 +325,21 @@ async def test_platform_form_updates_values_without_exposing_or_overwriting_cred
         enabled=True, rules=(route.rules[1].model_copy(update={"target": "new"}),), expected_revision=route.revision,
     ))
     assert "QQ_APP_SECRET" in form.editable_fields
-    assert "QQ_GROUP_CONTEXT" in form.editable_fields
+    assert "QQ_GROUP_CONTEXT" not in form.editable_fields
     saved = await service.edit_connection("qq", ChannelConnectionEdit(
         name="QQ", enabled=True, expected_revision=form.revision,
         provider_config={
             "QQ_APP_SECRET": "",
-            "QQ_GROUP_CONTEXT": True,
-            "QQ_TASK_RESULT_TO_GROUP": True,
             "QQ_BROADCAST_TARGET_PRIORITY": " GROUP ",
         },
     ))
     snapshot = config.get(SystemConfigKey.ChannelSettings)
     assert snapshot["connections"]["qq"]["provider_config"] == {
         "QQ_APP_ID": "app", "QQ_APP_SECRET": "existing-secret",
-        "QQ_GROUP_CONTEXT": True, "QQ_TASK_RESULT_TO_GROUP": True,
         "QQ_BROADCAST_TARGET_PRIORITY": "group",
     }
     assert service.read_connection_form("qq").values == {
-        "QQ_APP_ID": "app", "QQ_GROUP_CONTEXT": True, "QQ_TASK_RESULT_TO_GROUP": True,
+        "QQ_APP_ID": "app",
         "QQ_BROADCAST_TARGET_PRIORITY": "group",
     }
     reset = await service.edit_connection("qq", ChannelConnectionEdit(

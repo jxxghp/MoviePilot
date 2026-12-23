@@ -207,18 +207,12 @@
     "豆瓣网络连接失败": "豆瓣网络连接失败",
     "Bangumi网络连接失败": "Bangumi网络连接失败",
     "fanart网络连接失败": "fanart网络连接失败",
-    "保存MCP配置成功": "保存MCP配置成功",
-    "保存MCP配置失败": "保存MCP配置失败",
     "未配置站点或未通过用户认证": "未配置站点或未通过用户认证",
     "Redis连接失败，请检查配置": "Redis连接失败，请检查配置",
     "TheMovieDb 识别缓存不存在": "TheMovieDb 识别缓存不存在",
     "TheMovieDb 识别缓存删除成功": "TheMovieDb 识别缓存删除成功",
     "TheMovieDb 识别缓存清理完成": "TheMovieDb 识别缓存清理完成",
     "请登录 MoviePilot 网页账号生成关联码": "请登录 MoviePilot 网页账号生成关联码",
-    "请登录 MoviePilot 网页账号管理个人 MCP API 密钥": "请登录 MoviePilot 网页账号管理个人 MCP API 密钥",
-    "请使用 MoviePilot 系统管理员账号管理用户 MCP API 密钥": "请使用 MoviePilot 系统管理员账号管理用户 MCP API 密钥",
-    "MCP 请求来源不受信任": "MCP 请求来源不受信任",
-    "个人 MCP API 密钥请求过于频繁，请稍后重试": "个人 MCP API 密钥请求过于频繁，请稍后重试",
     "渠道授权服务尚未就绪": "渠道授权服务尚未就绪",
     "请使用 MoviePilot 系统管理员账号管理渠道授权": "请使用 MoviePilot 系统管理员账号管理渠道授权",
     "目标渠道不存在或尚未启用": "目标渠道不存在或尚未启用",
@@ -323,10 +317,6 @@
     {
       "source": "{domain} 网络连接失败",
       "target": "{domain} 网络连接失败"
-    },
-    {
-      "source": "测试MCP服务器失败: {reason}",
-      "target": "测试MCP服务器失败: {reason}"
     },
     {
       "source": "文件 {path} 的存储身份已变化，禁止清理",

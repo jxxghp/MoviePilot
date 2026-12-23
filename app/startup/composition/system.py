@@ -29,7 +29,6 @@ from app.application.plugin.runtime import plugin_system_config_mutation
 from app.application.security.url import SecurityUtils
 from app.application.system import (
     ConfigurationEventPort,
-    LlmCapabilityPort,
     LogFileData,
     LogNotFoundError,
     MarketFetchResult,
@@ -584,35 +583,6 @@ class _SystemUpdateAdapter(SystemUpdatePort):
         system_update_manager.cancel_install(message)
 
 
-class _LlmCapabilityAdapter(LlmCapabilityPort):
-    """
-    适配 Agent 目录中的服务端工具能力注册表。
-    """
-
-    def validate(self, env: dict[str, Any], settings: RuntimeSettingsService) -> str | None:
-        """
-        拒绝所选模型不支持的强制内建联网搜索。
-        """
-        from app.agent.llm.tools import ServerToolRegistry, ServerToolUnavailableError
-
-        mode = ServerToolRegistry.normalize_web_search_mode(
-            env.get("LLM_WEB_SEARCH_MODE", settings.get("LLM_WEB_SEARCH_MODE", "local"))
-        )
-        if mode != "builtin":
-            return None
-        provider = str(env.get("LLM_PROVIDER", settings.get("LLM_PROVIDER", "")) or "").strip()
-        model = str(env.get("LLM_MODEL", settings.get("LLM_MODEL", "")) or "").strip()
-        base_url = env.get("LLM_BASE_URL", settings.get("LLM_BASE_URL"))
-        if ServerToolRegistry.get_capability(
-            provider=provider,
-            model=model,
-            base_url=str(base_url or "").strip() or None,
-            tool_id="web_search",
-        ):
-            return None
-        return str(ServerToolUnavailableError(provider=provider, model=model, tool_id="web_search"))
-
-
 def compose_system_service(
     *,
     settings: RuntimeSettingsService,
@@ -648,7 +618,6 @@ def compose_system_service(
         features=_RuntimeFeatureAdapter(),
         control=_SystemControlAdapter(),
         updates=_SystemUpdateAdapter(),
-        llm=_LlmCapabilityAdapter(),
         plugin_mutation=plugin_system_config_mutation,
         rule_group_mutation=rule_group_mutation,
         github_auth=github_auth,

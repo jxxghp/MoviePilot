@@ -10,7 +10,6 @@ Usage: moviepilot [BOOTSTRAP COMMAND] | [RUNTIME COMMAND]
 
 Bootstrap Commands:
   moviepilot install deps [--python PYTHON] [--venv PATH] [--recreate] [--config-dir PATH]
-  moviepilot install cjk [--venv PATH] [--check]
   moviepilot install frontend [--version TAG] [--node-version 20.12.1] [--config-dir PATH]
   moviepilot install resources [--resources-repo PATH] [--resource-dir PATH] [--config-dir PATH]
   moviepilot init [--skip-resources] [--force-token] [--wizard] [--superuser NAME] [--superuser-password PASSWORD] [--config-dir PATH]
@@ -18,14 +17,12 @@ Bootstrap Commands:
   moviepilot uninstall [--venv PATH] [--config-dir PATH]
   moviepilot update [backend|frontend|all] [OPTIONS]
   moviepilot startup {enable|disable|status} [--venv PATH] [--config-dir PATH]
-  moviepilot agent [OPTIONS] MESSAGE...
 
 Runtime Commands:
   moviepilot start|stop|restart|status|logs|version
   moviepilot doctor [--json] [--fix] [--deep]
   moviepilot config ...
   moviepilot database compact --confirm
-  moviepilot tool list|show|run ...
   moviepilot scheduler list|run ...
 
 Discovery Commands:
@@ -45,12 +42,10 @@ Examples:
   moviepilot uninstall
   moviepilot update all
   moviepilot startup enable
-  moviepilot agent 帮我分析最近一次搜索失败
   moviepilot help config
   moviepilot config keys
   moviepilot start
   moviepilot doctor
-  moviepilot tool list
 EOF
 }
 
@@ -58,7 +53,6 @@ show_commands() {
   cat <<'EOF'
 Bootstrap Commands
   install deps
-  install cjk
   install frontend
   install resources
   init
@@ -70,7 +64,6 @@ Bootstrap Commands
   startup enable
   startup disable
   startup status
-  agent
 
 Runtime Commands
   start
@@ -87,9 +80,6 @@ Runtime Commands
   config keys
   config describe
   database compact
-  tool list
-  tool show
-  tool run
   scheduler list
   scheduler run
 
@@ -103,7 +93,6 @@ show_install_help() {
   cat <<'EOF'
 Usage:
   moviepilot install deps [OPTIONS]
-  moviepilot install cjk [OPTIONS]
   moviepilot install frontend [OPTIONS]
   moviepilot install resources [OPTIONS]
 
@@ -114,11 +103,6 @@ Options:
     --recreate        删除并重建虚拟环境
     --config-dir PATH 指定配置目录
     说明            Rust 加速扩展通过 moviepilot-rust PyPI 依赖安装
-                    同时尝试编译并验证 Agent 中文全文索引扩展
-
-  cjk:
-    --venv PATH      目标虚拟环境目录，默认 ./venv
-    --check          只验证已安装扩展，不编译或修改文件
 
   frontend:
     --version TAG         前端版本，默认使用 version.py 中的 FRONTEND_VERSION
@@ -237,27 +221,13 @@ Options:
 EOF
 }
 
-show_agent_help() {
-  cat <<'EOF'
-Usage:
-  moviepilot agent [OPTIONS] MESSAGE...
-
-Options:
-  --session ID              指定会话 ID
-  --new-session             强制创建新会话
-  --user-id ID              智能体上下文中的用户 ID，默认 cli
-  --config-dir PATH         指定配置目录
-  -h, --help                显示帮助
-EOF
-}
-
 show_doctor_help() {
   cat <<'EOF'
 Usage:
   moviepilot doctor [OPTIONS]
 
 Options:
-  --json   输出 JSON 报告，便于 Agent、脚本或 Issue 流程收集
+  --json   输出 JSON 报告，便于脚本或 Issue 流程收集
   --fix    执行白名单安全修复，如清理过期 runtime 文件或补齐 API_TOKEN
   --deep   执行可能较慢的深度检查
   -h, --help  显示帮助
@@ -484,7 +454,7 @@ show_command_help() {
     install)
       shift
       case "${1:-}" in
-        ""|deps|cjk|-h|--help)
+        ""|deps|-h|--help)
           show_install_help
           exit 0
           ;;
@@ -497,7 +467,7 @@ show_command_help() {
           exit 0
           ;;
         *)
-          echo "仅支持：moviepilot help install、moviepilot help install deps、moviepilot help install cjk、moviepilot help install frontend、moviepilot help install resources" >&2
+          echo "仅支持：moviepilot help install、moviepilot help install deps、moviepilot help install frontend、moviepilot help install resources" >&2
           exit 1
           ;;
       esac
@@ -512,10 +482,6 @@ show_command_help() {
       ;;
     uninstall)
       show_uninstall_help
-      exit 0
-      ;;
-    agent)
-      show_agent_help
       exit 0
       ;;
     doctor)
@@ -614,18 +580,13 @@ case "${1:-}" in
         require_bootstrap_python
         exec "$BOOTSTRAP_PYTHON" "$SETUP_SCRIPT" install-frontend "$@"
         ;;
-      cjk)
-        shift
-        require_bootstrap_python
-        exec "$BOOTSTRAP_PYTHON" "$SETUP_SCRIPT" install-cjk "$@"
-        ;;
       resources)
         shift
         require_bootstrap_python
         exec "$BOOTSTRAP_PYTHON" "$SETUP_SCRIPT" install-resources "$@"
         ;;
       *)
-        echo "支持的命令：moviepilot install deps|cjk|frontend|resources" >&2
+        echo "支持的命令：moviepilot install deps|frontend|resources" >&2
         exit 1
         ;;
     esac
@@ -657,11 +618,6 @@ case "${1:-}" in
     shift
     require_bootstrap_python
     exec "$BOOTSTRAP_PYTHON" "$SETUP_SCRIPT" startup "$@"
-    ;;
-  agent)
-    shift
-    require_bootstrap_python
-    exec "$BOOTSTRAP_PYTHON" "$SETUP_SCRIPT" agent "$@"
     ;;
   doctor)
     run_runtime_cli "$@"

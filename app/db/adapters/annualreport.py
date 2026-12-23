@@ -11,9 +11,6 @@ from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.annual_report.contracts import (
-    AgentChatFact,
-    AgentInvocationFact,
-    AgentTaskRunFact,
     AnnualReportSummarySnapshot,
     DownloadFact,
     LibraryInventoryFact,
@@ -23,11 +20,7 @@ from app.application.annual_report.contracts import (
     TransferFact,
     WorkflowFact,
 )
-from app.db.models.agentchat import AgentChat
-from app.db.models.agentinvocation import AgentInvocation
-from app.db.models.agenttaskrun import AgentTaskRun
 from app.db.models.downloadhistory import DownloadHistory
-from app.db.models.mcpkey import McpApiKey
 from app.db.models.mediaserver import MediaServerItem
 from app.db.models.message import Message
 from app.db.models.plugininstance import PluginInstance
@@ -81,7 +74,7 @@ class SessionAnnualReportRepository:
     绑定单个请求级 ``AsyncSession`` 的年度报告流式只读仓储。
 
     大表（整理历史、下载历史）按既有 ``(date, id)`` 复合索引键集分批拉取，每批处理完即释放，
-    确保十万级大库仍保持 O(1) 峰值内存；严禁读取消息正文、Agent 对话正文、路径、种子名与站点凭据。
+    确保十万级大库仍保持 O(1) 峰值内存；严禁读取消息正文、路径、种子名与站点凭据。
     """
 
     def __init__(
@@ -105,10 +98,6 @@ class SessionAnnualReportRepository:
         start_text: str,
         end_text: str,
         exact_end_text: str,
-        invocation_start_text: str,
-        invocation_end_text: str,
-        window_start_ts: float,
-        window_end_ts: float,
     ) -> AnnualReportSummarySnapshot:
         """
         拉取除大表流式明细外的轻量汇总与数据库侧预聚合计数。
@@ -116,36 +105,24 @@ class SessionAnnualReportRepository:
         :param start_text: 常规本地时间表窗口起点（含）
         :param end_text: 常规本地时间表窗口终点（不含）
         :param exact_end_text: 数据库侧直接 COUNT 使用的精确上界（不含）
-        :param invocation_start_text: UTC 存放表放宽后的起点（含）
-        :param invocation_end_text: UTC 存放表放宽后的终点（不含）
-        :param window_start_ts: 统计窗口起点 Unix 秒（含）
-        :param window_end_ts: 统计窗口终点 Unix 秒（不含）
         :return: 轻量汇总快照
         """
         earliest_candidates = await self._load_earliest_date_candidates()
         subscribes_completed = await self._count_subscribes(start_text, exact_end_text)
         inventory = await self._load_library_inventory()
-        agent_chats = await self._load_agent_chats(start_text, end_text)
-        agent_invocations = await self._load_agent_invocations(invocation_start_text, invocation_end_text)
-        agent_task_runs = await self._load_agent_task_runs(start_text, end_text)
         messages = await self._load_messages(start_text, exact_end_text)
         plugins = await self._load_enabled_plugins()
         workflow = await self._load_workflow_summary()
         site_totals = await self._load_site_totals()
-        mcp_active_clients = await self._load_mcp_active_clients(window_start_ts, window_end_ts)
 
         return AnnualReportSummarySnapshot(
             earliest_record_candidates=earliest_candidates,
             subscribes_completed=subscribes_completed,
             library_inventory=inventory,
-            agent_chats=agent_chats,
-            agent_invocations=agent_invocations,
-            agent_task_runs=agent_task_runs,
             messages=messages,
             enabled_plugins=plugins,
             workflow=workflow,
             site_totals=site_totals,
-            mcp_active_clients=mcp_active_clients,
         )
 
     async def iter_transfer_batches(
@@ -302,7 +279,6 @@ class SessionAnnualReportRepository:
             Site.lst_mod_date,
             PluginInstance.created_at,
             Workflow.add_time,
-            AgentChat.created_at,
         )
         candidates: list[str] = []
         for col in columns:
@@ -381,80 +357,6 @@ class SessionAnnualReportRepository:
             servers=tuple(sorted(servers)),
         )
 
-    async def _load_agent_chats(self, start_text: str, end_text: str) -> tuple[AgentChatFact, ...]:
-        """
-        按更新时间索引读取窗口内 AI 会话轻量统计列（不读对话 JSON 正文）。
-
-        :param start_text: 窗口起点（含）
-        :param end_text: 窗口终点（不含）
-        :return: AI 会话事实元组
-        """
-        stmt = select(
-            AgentChat.channel,
-            AgentChat.message_count,
-            AgentChat.updated_at,
-        ).where(
-            AgentChat.updated_at >= start_text,
-            AgentChat.updated_at < end_text,
-        )
-        rows = (await self._session.execute(stmt)).all()
-        return tuple(
-            AgentChatFact(
-                channel=row.channel,
-                message_count=int(row.message_count or 0),
-                updated_at=row.updated_at,
-            )
-            for row in rows
-        )
-
-    async def _load_agent_invocations(
-        self,
-        start_text: str,
-        end_text: str,
-    ) -> tuple[AgentInvocationFact, ...]:
-        """
-        按状态与更新时间索引读取窗口内 AI 成功写工具回执。
-
-        :param start_text: 放宽后的起点（含）
-        :param end_text: 放宽后的终点（不含）
-        :return: 成功工具调用事实元组
-        """
-        stmt = select(
-            AgentInvocation.tool_name,
-            AgentInvocation.updated_at,
-        ).where(
-            AgentInvocation.status == "succeeded",
-            AgentInvocation.updated_at >= start_text,
-            AgentInvocation.updated_at < end_text,
-        )
-        rows = (await self._session.execute(stmt)).all()
-        return tuple(
-            AgentInvocationFact(
-                tool_name=row.tool_name,
-                updated_at=row.updated_at,
-            )
-            for row in rows
-        )
-
-    async def _load_agent_task_runs(
-        self,
-        start_text: str,
-        end_text: str,
-    ) -> tuple[AgentTaskRunFact, ...]:
-        """
-        按状态与启动时间索引读取窗口内 AI 定时任务成功运行记录。
-
-        :param start_text: 窗口起点（含）
-        :param end_text: 窗口终点（不含）
-        :return: 成功定时任务事实元组
-        """
-        stmt = select(AgentTaskRun.started_at).where(
-            AgentTaskRun.status == "success",
-            AgentTaskRun.started_at >= start_text,
-            AgentTaskRun.started_at < end_text,
-        )
-        rows = (await self._session.execute(stmt)).all()
-        return tuple(AgentTaskRunFact(started_at=row.started_at) for row in rows)
 
     async def _load_messages(self, start_text: str, end_text: str) -> MessageFact:
         """
@@ -607,26 +509,3 @@ class SessionAnnualReportRepository:
             total_seeding_bytes=total_seeding_size,
             total_seeding_count=total_seeding,
         )
-
-    async def _load_mcp_active_clients(
-        self,
-        window_start_ts: float,
-        window_end_ts: float,
-    ) -> int:
-        """
-        统计窗口内存在真实调用记录的外部 MCP 密钥数，绝不暴露密钥名称或前缀。
-
-        :param window_start_ts: 窗口起点 Unix 秒（含）
-        :param window_end_ts: 窗口终点 Unix 秒（不含）
-        :return: 活跃 MCP 密钥计数
-        """
-        if window_end_ts <= window_start_ts:
-            return 0
-        count = await self._session.scalar(
-            select(func.count(McpApiKey.id)).where(
-                McpApiKey.last_used_at.is_not(None),
-                McpApiKey.last_used_at >= window_start_ts,
-                McpApiKey.last_used_at < window_end_ts,
-            )
-        )
-        return int(count or 0)

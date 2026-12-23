@@ -112,15 +112,6 @@ def _pick_standout_habit(
     :param ecosystem: 生态统计
     :return: ``(习惯后缀, 含真实数据的副标题)`` 二元组
     """
-    ai_strength = max(
-        ecosystem.agent.invocations_succeeded / 25.0,
-        ecosystem.agent.sessions / 35.0,
-    )
-    ai_subtitle = (
-        f"与 AI 助手完成 {ecosystem.agent.sessions} 次对话、代办 {ecosystem.agent.invocations_succeeded} 项操作，动口不动手。"
-        if ecosystem.agent.invocations_succeeded > 0
-        else f"与 AI 助手展开 {ecosystem.agent.sessions} 次对话，日常维护动口不动手。"
-    )
     night_strength = (
         night_guard.night_ratio / 0.25 if night_guard.night_total >= 30 else 0.0
     )
@@ -142,7 +133,6 @@ def _pick_standout_habit(
                 f"最忙的一天一口气自动入库 {overview.busiest_day_count} 次，片库瞬间扩容。",
             ),
         ),
-        (ai_strength, ("AI 掌柜", ai_subtitle)),
         (
             night_strength,
             (

@@ -106,7 +106,6 @@ def _build_runtime(
     runtime = build_plugin_runtime(
         _host(),
         environment,
-        tool_build_max_attempts=1,
     )
     return runtime, rows
 

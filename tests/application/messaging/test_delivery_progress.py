@@ -190,7 +190,6 @@ def test_prepared_message_checkpoint_restores_content_without_persisting_authori
     """
     original = Message(image="https://images.example.com/w500/poster.jpg")
     original.bind_delivery_connection("original", "account-a")
-    original.bind_task_recipient("member-a", 1, "identity-a")
     snapshot = {}
 
     def checkpoint(messages):
@@ -221,7 +220,6 @@ def test_prepared_message_checkpoint_restores_content_without_persisting_authori
         snapshot = delivery.seal_notification_plan(snapshot, ())
         current = Message(image="replacement.jpg")
         current.bind_delivery_connection("current", "account-b")
-        current.bind_task_recipient("member-b", 2, "identity-b")
         current.limit_delivery_connections(frozenset({("current", "account-b")}))
         restored, = delivery.prepare_notification_messages(current, (current,), prepare)
     prepare.assert_called_once()
@@ -229,7 +227,6 @@ def test_prepared_message_checkpoint_restores_content_without_persisting_authori
     assert restored.notification_includes_user is include_user
     assert restored.notification_owner_identity == "owner-a"
     assert restored.delivery_connection == current.delivery_connection
-    assert restored.task_recipient == current.task_recipient
     assert restored.accepts_delivery_connection("current", "account-b")
     assert not restored.accepts_delivery_connection("original", "account-a")
     assert delivery.read_or_freeze_notification_messages(snapshot, ())[0][0]["message"]["image"] == first.image

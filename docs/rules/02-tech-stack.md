@@ -44,19 +44,6 @@
 
 ---
 
-## LLM and AI Agent
-
-| Item | Detail |
-|---|---|
-| Agent runtime | `app/agent/` — custom LLM agent orchestration |
-| LLM abstraction | LangChain-based with multi-provider support |
-| Supported providers | OpenAI-compatible APIs, Anthropic, and other configurable providers |
-| Configuration | `LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`, `LLM_BASE_URL` in settings |
-| Enable flag | `AI_AGENT_ENABLE` |
-| MCP protocol | JSON-RPC 2.0 at `/api/v1/mcp`; see `docs/mcp-api.md` |
-
----
-
 ## Module Integrations
 
 ### Download Clients

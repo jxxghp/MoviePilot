@@ -28,17 +28,6 @@ MUSIC_SUBSCRIBABLE_TYPES = frozenset({
 })
 
 
-class ReplyMode(str, Enum):
-    """
-    Agent 最终回复的投递策略，供编排层与调用层共享。
-    """
-
-    # 向配置的消息渠道投递最终回复
-    DISPATCH = "dispatch"
-    # 仅返回最终回复，由调用方决定投递方式
-    CAPTURE_ONLY = "capture_only"
-
-
 # ListenBrainz 音乐探索能力的参数取值域契约，供入口层校验、链层与模块实现共用
 # ListenBrainz 全站统计支持的周期，取值与官方统计页面完全一致
 LISTENBRAINZ_CHART_RANGES = (
@@ -80,9 +69,9 @@ class MediaType(Enum):
     UNKNOWN = '未知'
 
     @staticmethod
-    def from_agent(key: str) -> Optional["MediaType"]:
+    def from_key(key: str) -> Optional["MediaType"]:
         """
-        将 Agent 媒体类型转换为 MediaType。
+        将 媒体类型键转换为 MediaType。
         """
         _map = {
             "movie": MediaType.MOVIE,
@@ -91,9 +80,9 @@ class MediaType(Enum):
         }
         return _map.get(key.strip().lower() if key else "")
 
-    def to_agent(self) -> str:
+    def to_key(self) -> str:
         """
-        将 MediaType 转换为 Agent 使用的媒体类型。
+        将 MediaType 转换为 外部 API 使用的媒体类型键。
         """
         return {
             MediaType.MOVIE: "movie",
@@ -181,20 +170,20 @@ class MediaSource(str, Enum):
 MediaSourceSelection = Union[MediaSource, Tuple[MediaSource, ...]]
 
 
-def media_type_to_agent(value: object) -> Optional[str]:
+def media_type_to_key(value: object) -> Optional[str]:
     """
-    将枚举、Agent 键或数据库枚举值统一转换为 Agent 媒体类型。
+    将枚举、媒体类型键或数据库枚举值统一转换为 媒体类型键。
     """
     if isinstance(value, MediaType):
-        return value.to_agent()
+        return value.to_key()
     if isinstance(value, str):
-        mt = MediaType.from_agent(value)
+        mt = MediaType.from_key(value)
         if not mt:
             try:
                 mt = MediaType(value)
             except ValueError:
                 pass
-        return mt.to_agent() if mt else value
+        return mt.to_key() if mt else value
     return None
 
 
@@ -322,8 +311,6 @@ class EventType(Enum):
     MessageAction = "message.action"
     # 执行工作流
     WorkflowExecute = "workflow.execute"
-    # Agent Tokens 用量
-    AgentTokensUsage = "agent.tokens.usage"
 
 
 # EventType中文名称翻译字典
@@ -358,7 +345,6 @@ EVENT_TYPE_NAMES = {
     EventType.ConfigChanged: "配置项更新",
     EventType.MessageAction: "消息交互动作",
     EventType.WorkflowExecute: "执行工作流",
-    EventType.AgentTokensUsage: "Agent Tokens 用量",
 }
 
 
@@ -410,8 +396,6 @@ class ChainEventType(Enum):
     WorkflowExecution = "workflow.execution"
     # 存储操作选择
     StorageOperSelection = "storage.operation"
-    # Agent LLM 供应商选择
-    AgentLLMProvider = "agent.llm.provider"
     # 订阅总集数刷新
     SubscribeEpisodesRefresh = "subscribe.episodes.refresh"
     # 订阅完成检查
@@ -511,12 +495,8 @@ class SystemConfigKey(Enum):
     FollowSubscribers = "FollowSubscribers"
     # 通知发送时间
     NotificationSendTime = "NotificationSendTime"
-    # AI智能体配置
-    AIAgentConfig = "AIAgentConfig"
     # GitHub OAuth 设备授权元数据
     GithubAuth = "GithubAuth"
-    # AI智能体外部MCP服务器配置
-    AIAgentMcpServers = "AIAgentMcpServers"
     # 通知文字模板对象；键为四个通知场景、pluginMessage 或 pluginMessage:<插件ID>，值仅 title/text/rich_message，省略继承默认，空字符串清空；插件覆盖与 pluginMessage 逐字段合并；保存必须携带 expected_revision
     NotificationTemplates = "NotificationTemplates"
     # 通知中心清理时间
@@ -579,8 +559,6 @@ class MessageType(Enum):
     Manual = "手动处理"
     # 插件消息
     Plugin = "插件"
-    # 智能体消息
-    Agent = "智能体"
     # 其它消息
     Other = "其它"
 
@@ -627,8 +605,6 @@ class NotificationChannel(Enum):
     VoceChat = "VoceChat"
     # 网页通知渠道
     Web = "Web"
-    # 网页智能体会话渠道
-    WebAgent = "WebAgent"
     # 浏览器推送渠道
     WebPush = "WebPush"
     # MoviePilot-Server 中转的 App 和主屏幕网页通知渠道
@@ -720,29 +696,6 @@ class StorageAction(str, Enum):
     SUPPORT_TRANSTYPE = "support_transtype"
 
 
-# LLM 提供商通用管理动作
-class LlmProviderAction(str, Enum):
-    """
-    LLM 提供商通用管理动作。
-
-    作为提供商管理契约的公共词汇表，具体动作的支持范围与参数语义由提供商实现自行解释
-    """
-    # 查询提供商目录
-    LIST_PROVIDERS = "list_providers"
-    # 查询模型目录
-    LIST_MODELS = "list_models"
-    # 启动授权会话
-    START_AUTH = "start_auth"
-    # 查询授权会话状态
-    AUTH_STATUS = "auth_status"
-    # 轮询授权会话
-    POLL_AUTH = "poll_auth"
-    # 断开授权
-    DISCONNECT = "disconnect"
-    # 测试调用
-    TEST = "test"
-
-
 # 下载器类型
 class DownloaderType(Enum):
     """
@@ -813,8 +766,6 @@ class UserConfigKey(Enum):
 
     # 监控面板
     Dashboard = "Dashboard"
-    # Agent 助手形象选择：{"plugin_id", "key"}、"builtin"（内置机器人）或 null（跟随 AI_AGENT_PET 默认）
-    AgentPet = "AgentPet"
 
 
 # 支持的存储类型

@@ -174,7 +174,6 @@ def test_lifecycle_attributes_init_plugin_import(gil_state):
         plugin_config=lambda _plugin_id: {},
         auth_checker=lambda _plugin: True,
         clear_modules=MagicMock(),
-        clear_tools=MagicMock(),
         enable_events=MagicMock(),
         disable_events=MagicMock(),
         runtime_status_writer=lambda _plugin_id, _status: None,

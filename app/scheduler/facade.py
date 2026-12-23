@@ -6,7 +6,6 @@ import threading
 from collections.abc import Callable
 from typing import Any, TypeVar
 
-from app.application.agenttask import AgentTaskRepository
 from app.foundation.singleton import SingletonClass
 from app.runtime.events import Event, eventmanager
 from app.runtime.reload import ConfigReloadMixin
@@ -73,8 +72,6 @@ class Scheduler(
         "SUBSCRIBE_MODE",
         "SUBSCRIBE_RSS_INTERVAL",
         "SITEDATA_REFRESH_INTERVAL",
-        "AI_AGENT_ENABLE",
-        "AI_AGENT_JOB_INTERVAL",
         "DATA_CLEANUP_ENABLE",
         "DATA_CLEANUP_MESSAGE_DAYS",
         "DATA_CLEANUP_DOWNLOAD_HISTORY_DAYS",
@@ -84,8 +81,6 @@ class Scheduler(
         "DATA_CLEANUP_SUBSCRIBE_HISTORY_DAYS",
         "DATA_CLEANUP_SUBSCRIBE_ACTIVITY_EMPTY_DAYS",
         "DATA_CLEANUP_SUBSCRIBE_ACTIVITY_DAYS",
-        "DATA_CLEANUP_AGENT_CHAT_DAYS",
-        "DATA_CLEANUP_AGENT_TASK_RUN_DAYS",
         "DATA_CLEANUP_OUTBOX_COMPLETED_DAYS",
         "DATA_CLEANUP_OUTBOX_DEAD_DAYS",
         "DB_BACKUP_ENABLE",
@@ -113,14 +108,12 @@ class Scheduler(
         self._lifecycle_state = "new"
         self._registry = ExecutionRegistry(self._lock)
         # 进程启动时只对账一次，配置热重载不得改写仍在执行的任务状态
-        self._agent_task_interruptions_reconciled = False
         # 用户认证失败次数
         self._auth_count = 0
         # 用户认证失败消息发送
         self._auth_message = False
         # 插件已按认证结果重建，但动态路由尚未完成投影时保留重试状态。
         self._auth_plugin_routes_pending = False
-        self._agent_tasks: AgentTaskRepository | None = None
         self._services: SchedulerServices | None = None
 
     def configure_services(self, services: SchedulerServices) -> None:
@@ -138,9 +131,7 @@ class Scheduler(
         with self._lock:
             if self._lifecycle_state not in {"new", "stopped"}:
                 raise RuntimeError("Scheduler 仍在运行，不能撤销运行时绑定")
-            self._agent_tasks = None
             self._services = None
-            self._agent_task_interruptions_reconciled = False
 
     def _scheduler_services(self) -> SchedulerServices:
         """

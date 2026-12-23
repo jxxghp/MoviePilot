@@ -16,9 +16,9 @@ from anyio.to_thread import current_default_thread_limiter
 from app.adapters.system.plugin import package as plugin_package_adapter
 from app.runtime.execution import (
     await_task_to_terminal,
+    background_thread_limiter,
     run_in_threadpool_to_completion,
 )
-from app.runtime.priority import background_thread_limiter
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 

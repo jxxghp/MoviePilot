@@ -65,7 +65,7 @@ def subscribe_media(
     """
     service = get_channel_authorization()
     owner = None
-    if service is not None and channel not in {NotificationChannel.Web, NotificationChannel.WebAgent}:
+    if service is not None and channel not in {NotificationChannel.Web}:
         try:
             owner = service.resolve_operation(channel.value, source, str(userid), "subscription.add")
         except PermissionError as error:

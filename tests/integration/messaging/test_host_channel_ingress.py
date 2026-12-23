@@ -27,7 +27,6 @@ def ready_ingress(monkeypatch):
     return receiver
 
 
-
 def _identity():
     """
     返回宿主已装配的合成连接元数据，不含平台凭据。
@@ -36,7 +35,6 @@ def _identity():
         source="channel", channel=NotificationChannel.Telegram, connection_id="connection",
         provider="telegram", identity_namespace="namespace", parser_owner="TelegramModule", policy_revision=4,
     )
-
 
 
 @pytest.mark.parametrize("missing", ["connection_id", "provider", "identity_namespace", "parser_owner", "policy_revision"])
@@ -53,7 +51,6 @@ def test_incomplete_bound_identity_is_rejected_without_submission(ready_ingress,
     submit.assert_not_called()
     ready_ingress.assert_not_called()
     assert "reason=identity_missing," in log.call_args.args[0]
-
 
 
 @pytest.mark.parametrize("unavailable", ["receiver", "authorization", "stopping"])
@@ -73,8 +70,7 @@ def test_unready_or_stopping_ingress_fails_closed(ready_ingress, monkeypatch, un
     ready_ingress.assert_not_called()
 
 
-
-@pytest.mark.parametrize("reserved", [NotificationChannel.Web, NotificationChannel.WebAgent])
+@pytest.mark.parametrize("reserved", [NotificationChannel.Web])
 def test_host_web_identity_cannot_be_used_by_sdk_ingress(ready_ingress, reserved):
     """
     即使提供其它元数据，宿主网页身份也不能用于外部 SDK 的事件入口。
@@ -83,7 +79,6 @@ def test_host_web_identity_cannot_be_used_by_sdk_ingress(ready_ingress, reserved
     submit = Mock()
     assert ingress.submit_platform_payload({}, submit=submit, **values) is False
     submit.assert_not_called()
-
 
 
 @pytest.mark.parametrize("change", ["stopping", "reset", "replacement"])
@@ -101,7 +96,6 @@ def test_queued_event_cannot_outlive_receiver_lifecycle(ready_ingress, monkeypat
     call[0](*call[1:])
     ready_ingress.assert_not_called()
     assert submit.call_count == 1
-
 
 
 def test_binding_freezes_connection_owner_namespace_revision_and_ignores_payload_spoofing(ready_ingress):
@@ -125,7 +119,6 @@ def test_binding_freezes_connection_owner_namespace_revision_and_ignores_payload
     assert call[3:] == ("channel", NotificationChannel.Telegram, "connection", "telegram", "namespace", "TelegramModule", 4)
 
 
-
 @pytest.mark.parametrize("outcome", [False, RuntimeError("closed"), ValueError("failed")])
 def test_submit_rejection_or_exception_never_invokes_receiver(ready_ingress, outcome):
     """
@@ -137,7 +130,6 @@ def test_submit_rejection_or_exception_never_invokes_receiver(ready_ingress, out
     assert ingress.submit_platform_payload({}, submit=submit, **_identity()) is False
     submit.assert_called_once()
     ready_ingress.assert_not_called()
-
 
 
 def test_bound_entry_exception_is_diagnosed_without_retry_or_sensitive_details(ready_ingress, monkeypatch):
@@ -157,7 +149,6 @@ def test_bound_entry_exception_is_diagnosed_without_retry_or_sensitive_details(r
     ready_ingress.assert_not_called()
     assert "reason=submit_failed:RuntimeError," in log.call_args.args[0]
     assert "fixture-private-token" not in str(log.call_args)
-
 
 
 def test_offline_claim_is_connection_scoped_bounded_and_expires(monkeypatch):
@@ -185,14 +176,12 @@ def test_offline_claim_is_connection_scoped_bounded_and_expires(monkeypatch):
     assert len(cache) == 1
 
 
-
 def test_notification_only_connection_has_no_sdk_binding():
     """
     仅投递连接不装配可信入站能力，公共类型和构造参数不能自动启用交互。
     """
     config = NotificationConf(id="only-notify", name="notify", type="telegram", enabled=True, interaction_enabled=False)
     assert ingress.bind_platform_payload(config) is None
-
 
 
 @pytest.mark.parametrize("status", ["already_cancelled", "cancel_later", "failed_later"])

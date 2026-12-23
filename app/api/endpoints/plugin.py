@@ -45,7 +45,7 @@ from app.application.plugin.catalog import (
     get_plugin_catalog_query,
 )
 from app.application.plugin.config import PluginConfigCommand
-from app.application.plugin.data import PluginDataQueryService, PluginDataSummaryService
+from app.application.plugin.data import PluginDataSummaryService
 from app.application.plugin.folders import remove_plugin_from_folders
 from app.application.plugin.gateway import get_plugin_install_service
 from app.application.plugin.management import (
@@ -65,7 +65,6 @@ from app.runtime.tasks import TaskRegistry
 from app.schemas.common import JsonObject as _SchemaJsonObject
 from app.schemas.exception import PluginMutationRejectedError
 from app.schemas.plugin import Plugin as _SchemaPlugin
-from app.schemas.plugin import PluginAgentPet as _SchemaPluginAgentPet
 from app.schemas.plugin import PluginDashboard as _SchemaPluginDashboard
 from app.schemas.plugin import PluginDashboardMetaItem as _SchemaPluginDashboardMetaItem
 from app.schemas.plugin import PluginDataSummary as _SchemaPluginDataSummary
@@ -652,18 +651,6 @@ def plugin_sidebar_nav(
 
 
 @router.get(
-    "/agent_pets", summary="获取插件 Agent 助手形象", response_model=List[_SchemaPluginAgentPet]
-)
-def plugin_agent_pets(
-    _: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePageParam = None, count: CompatibleCountParam = None
-) -> Any:
-    """
-    聚合已启用 Vue 插件声明的 Agent 助手形象（get_agent_pets），供前端助手入口选择与挂载。
-    """
-    return get_plugin_manager().get_plugin_agent_pets()
-
-
-@router.get(
     "/form/{plugin_id}",
     summary="获取插件表单页面",
     response_model=_SchemaJsonObject,
@@ -981,31 +968,6 @@ async def plugin_capabilities(
 
 
 @router.get(
-    "/runtime/{plugin_id}/data",
-    summary="查询插件持久化数据",
-    response_model=_SchemaResponse[_SchemaJsonObject],
-)
-async def plugin_data(
-    plugin_id: str,
-    key: Optional[str] = None,
-    max_chars: Optional[int] = None,
-    _: ApiPrincipal = Depends(get_current_active_superuser_async),
-    runtime: HostRuntime = Depends(get_host_runtime),
-) -> _SchemaResponse[Any]:
-    """
-    读取插件单键或全部持久化数据，并对大结果进行裁剪。
-    """
-    try:
-        data = await PluginDataQueryService(
-            runtime.agent.plugin_data,
-            get_plugin_snapshot,
-        ).query(plugin_id, key=key, max_chars=max_chars)
-    except ValueError as error:
-        return _SchemaResponse(success=False, message=str(error))
-    return _SchemaResponse(success=True, data=data)
-
-
-@router.get(
     "/runtime/{plugin_id}/data/summary",
     summary="查询插件持久化数据摘要",
     response_model=_SchemaResponse[_SchemaPluginDataSummary],
@@ -1020,7 +982,7 @@ async def plugin_data_summary(
     """
     try:
         data = await PluginDataSummaryService(
-            runtime.agent.plugin_data,
+            runtime.plugin_data,
             get_plugin_snapshot,
         ).summarize(plugin_id)
     except ValueError as error:

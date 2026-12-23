@@ -86,7 +86,6 @@ def _build_service() -> tuple[SystemService, SimpleNamespace]:
         features=features,
         control=control,
         updates=updates,
-        llm=llm,
         mutation=mutation,
     )
     service = SystemService(
@@ -100,7 +99,6 @@ def _build_service() -> tuple[SystemService, SimpleNamespace]:
         features=features,
         control=control,
         updates=updates,
-        llm=llm,
         plugin_mutation=lambda _key: nullcontext(),
         rule_group_mutation=rule_group_mutation,
     )
@@ -128,19 +126,11 @@ async def test_system_service_delegates_read_only_queries() -> None:
 
 
 @pytest.mark.anyio
-async def test_update_environment_rejects_validation_and_partial_failure() -> None:
+async def test_update_environment_reports_partial_failure() -> None:
     """
     批量设置必须在校验失败或部分写入失败时返回结构化失败。
     """
     service, dependencies = _build_service()
-    dependencies.llm.validate.return_value = "LLM 工具不可用"
-
-    rejected = await service.update_environment({"LLM_SERVER_TOOLS": True})
-    assert rejected.success is False
-    assert rejected.message == "LLM 工具不可用"
-    dependencies.settings.update_many.assert_not_called()
-
-    dependencies.llm.validate.return_value = None
     dependencies.settings.update_many.return_value = {
         "PORT": (True, "ok"),
         "HOST": (False, "invalid host"),

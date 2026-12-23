@@ -845,7 +845,6 @@ def test_render_content_keeps_bindings_and_literal_business_text(field: str) -> 
         title="{{ existing }}", text="旧正文", image="host-image", link="https://example.test/details",
     )
     message.bind_delivery_connection("connection", "namespace")
-    message.bind_task_recipient("authorization", 12, "immutable-user")
     message.set_notification_route_scope("scope")
     receipts = message.collect_delivery_results()
     rendered = render_content(message, NotificationTemplate.model_validate({field: "{{ __torrentinfo__.title | upper }}"}), {
@@ -856,7 +855,6 @@ def test_render_content_keeps_bindings_and_literal_business_text(field: str) -> 
     assert (rendered.image, rendered.link) == ("host-image", "https://example.test/details")
     assert rendered.content_generated is True
     assert rendered.delivery_connection == message.delivery_connection
-    assert rendered.task_recipient == message.task_recipient
     assert rendered.notification_route_scope == "scope"
     assert rendered.collect_delivery_results() is receipts
     assert message.title == "{{ existing }}"

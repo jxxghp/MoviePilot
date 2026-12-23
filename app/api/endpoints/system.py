@@ -552,29 +552,17 @@ async def get_user_global_setting(
     runtime_settings = get_runtime_settings()
     info = runtime_settings.snapshot(
         include={
-            "AI_AGENT_ENABLE",
-            "AI_AGENT_HIDE_ENTRY",
-            "APP_AGENT_ENABLE",
-            "AI_AGENT_PET",
             "BANGUMI_PROXY_ENABLE",
             "BANGUMI_IMAGE_DOMAIN",
             "FANART_IMAGE_DOMAIN",
-            "LLM_SUPPORT_AUDIO_INPUT",
-            "LLM_SUPPORT_AUDIO_OUTPUT",
             "RECOGNIZE_SOURCE",
             "SEARCH_SOURCE",
             "APP_RESOURCE_SEARCH_ENABLE",
             "TMDB_LOCALE",
             "MUSIC_CUE_ENABLE",
             "MUSIC_ENABLE",
-            "AI_RECOMMEND_ENABLED",
         }
     )
-    # 智能助手总开关未开启，智能推荐状态强制返回False
-    if not runtime_settings.get("AI_AGENT_ENABLE"):
-        info["AI_RECOMMEND_ENABLED"] = False
-        info["LLM_SUPPORT_AUDIO_INPUT"] = False
-        info["LLM_SUPPORT_AUDIO_OUTPUT"] = False
 
     # 追加用户唯一ID和订阅分享管理权限
     info.update(

@@ -213,7 +213,6 @@ def _build_world(
             async_get_plugins_from_market=lambda *_args, **_kwargs: None,
         ),
         environment,
-        tool_build_max_attempts=1,
     )
     # 源插件本体必须在类注册表里：分身共享它的源码，它缺席就谈不上给它建分身
     runtime.registry.classes["DemoPlugin"] = DemoPlugin

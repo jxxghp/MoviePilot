@@ -8,20 +8,20 @@ from app.schemas.context import Context as ContextSchema
 from app.schemas.context import MediaInfo as MediaInfoSchema
 from app.schemas.music import MusicInfo as MusicInfoSchema
 from app.schemas.music import MusicMeta as MusicMetaSchema
-from app.schemas.types import MediaSource, MediaType, media_type_to_agent
+from app.schemas.types import MediaSource, MediaType, media_type_to_key
 
 
 def test_media_type_supports_music_agent_conversion():
     """
     音乐媒体类型应支持 Agent 标识双向转换。
     """
-    assert MediaType.from_agent("music") == MediaType.MUSIC
-    assert MediaType.MUSIC.to_agent() == "music"
-    assert media_type_to_agent(MediaType.MUSIC) == "music"
-    assert media_type_to_agent("music") == "music"
-    assert media_type_to_agent(MediaType.MUSIC.value) == "music"
-    assert media_type_to_agent(MediaType.MOVIE.value) == "movie"
-    assert media_type_to_agent(MediaType.TV.value) == "tv"
+    assert MediaType.from_key("music") == MediaType.MUSIC
+    assert MediaType.MUSIC.to_key() == "music"
+    assert media_type_to_key(MediaType.MUSIC) == "music"
+    assert media_type_to_key("music") == "music"
+    assert media_type_to_key(MediaType.MUSIC.value) == "music"
+    assert media_type_to_key(MediaType.MOVIE.value) == "movie"
+    assert media_type_to_key(MediaType.TV.value) == "tv"
 
 
 def test_music_meta_round_trip_preserves_list_isolation():

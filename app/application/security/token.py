@@ -85,18 +85,9 @@ def create_access_token(
     expires_delta: Optional[timedelta] = None,
     level: Optional[int] = 1,
     purpose: Optional[str] = "authentication",
-    agent_channel: Optional[str] = None,
-    agent_channel_user: Optional[str] = None,
-    agent_authorization_id: Optional[str] = None,
-    agent_operation: Optional[str] = None,
-    agent_method: Optional[str] = None,
-    agent_path: Optional[str] = None,
 ) -> str:
     """
     创建带身份、权限等级和用途声明的 JWT 访问令牌。
-
-    宿主 Agent 代渠道用户调用内部 API 时，可把发起会话的渠道及渠道用户标识写入签名声明；
-    两项需同时提供且令牌用途为认证时才会写入，资源令牌不携带这组声明。
 
     :param userid: 令牌主体的 MoviePilot 用户 ID
     :param username: 令牌主体的用户名
@@ -104,12 +95,6 @@ def create_access_token(
     :param expires_delta: 自定义有效期；None 时按用途使用默认有效期
     :param level: 权限级别
     :param purpose: 令牌用途，authentication 或 resource
-    :param agent_channel: 宿主 Agent 会话所属的消息渠道
-    :param agent_channel_user: 发起该会话的用户在渠道内的原始标识
-    :param agent_authorization_id: 统一渠道授权的不可变身份，存在时必须提供固定操作与路径
-    :param agent_operation: 已通过授权检查的受控操作
-    :param agent_method: 当前 API 请求的固定方法
-    :param agent_path: 当前 API 请求的固定路径
     :return: 已签名的 JWT 字符串
     :raises ValueError: 自定义有效期不是正数
     """
@@ -140,14 +125,6 @@ def create_access_token(
         "level": level,
         "purpose": purpose,
     }
-    if purpose == "authentication" and agent_channel and agent_channel_user:
-        payload["agent_channel"] = agent_channel
-        payload["agent_channel_user"] = agent_channel_user
-    if agent_authorization_id:
-        if purpose != "authentication" or not all((agent_operation, agent_method, agent_path)):
-            raise ValueError("渠道凭据必须限定到一次受控 API 操作")
-        payload.update(agent_authorization_id=agent_authorization_id, agent_operation=agent_operation,
-                       agent_method=agent_method, agent_path=agent_path)
     encoded: str = jwt.encode(payload, secret_key, algorithm=ALGORITHM)
     return encoded
 
@@ -169,6 +146,9 @@ def decode_access_token(
     )
     try:
         payload = jwt.decode(token, secret_key, algorithms=[ALGORITHM])
+        # Lite 不接受已退役执行入口签发的委托凭据，不能将其降格为普通登录凭据。
+        if any(str(key).startswith("agent_") for key in payload):
+            raise jwt.InvalidTokenError("委托令牌已失效")
         token_payload = TokenPayload(**payload)
         if token_payload.purpose != purpose:
             raise jwt.InvalidTokenError("令牌用途不匹配")

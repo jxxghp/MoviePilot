@@ -6,7 +6,6 @@ import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from app.agent.session import _finish_processing_status
 from app.modules.discord import DiscordModule
 from app.modules.slack import SlackModule
 from app.schemas.notification import ChannelCapability, ChannelCapabilityManager
@@ -140,25 +139,3 @@ def test_discord_processing_status_starts_and_stops_typing() -> None:
     client.stop_typing.assert_called_once_with(userid="10001", chat_id="30003")
     assert status["metadata"]["kind"] == "typing"
     assert finished
-
-
-def test_agent_finish_processing_status_uses_module_interface() -> None:
-    """
-    Agent 结束处理时通过统一模块接口清理渠道状态，并传递备用用户标识。
-    """
-    status = {
-        "channel": NotificationChannel.Telegram.value,
-        "source": "telegram-main",
-        "userid": "10001",
-        "message_id": None,
-        "chat_id": "-100",
-        "metadata": {"kind": "typing"},
-    }
-
-    with patch("app.agent.session.AgentChain") as chain_cls:
-        _finish_processing_status(status, user_id="fallback")
-
-    chain_cls.return_value.finish_message_processing_status.assert_called_once_with(
-        status=status,
-        userid="fallback",
-    )

@@ -16,41 +16,6 @@
       "reason": "数据库包根保留 Engine 特殊解析和生成的历史兼容导出表，宿主直接导入 owner 子模块。"
     },
     {
-      "mode": "implementation",
-      "path": "app/agent/callback/__init__.py",
-      "reason": "StreamingHandler 仍是消息回调能力的既有 owner，后续拆分必须单独迁移状态和插件合同。"
-    },
-    {
-      "mode": "implementation",
-      "path": "app/agent/capabilities/__init__.py",
-      "reason": "包根集中声明无实现副作用的 Agent capability 标识常量。"
-    },
-    {
-      "mode": "implementation",
-      "path": "app/agent/memory/__init__.py",
-      "reason": "MemoryManager 是既有会话记忆 owner，当前包根不是对子模块的重复导出门面。"
-    },
-    {
-      "mode": "public_facade",
-      "path": "app/agent/middleware/__init__.py",
-      "reason": "LangChain middleware 构建入口由包根集中公开，具体实现仍从单词子模块导入。"
-    },
-    {
-      "mode": "public_facade",
-      "path": "app/agent/policy/__init__.py",
-      "reason": "策略包根按显式 __all__ 提供稳定懒加载 API。"
-    },
-    {
-      "mode": "implementation",
-      "path": "app/agent/prompt/__init__.py",
-      "reason": "PromptManager 与系统任务定义仍共同拥有提示配置加载合同。"
-    },
-    {
-      "mode": "public_facade",
-      "path": "app/agent/tools/__init__.py",
-      "reason": "工具包根只负责稳定 Tool 类型的延迟解析。"
-    },
-    {
       "mode": "public_facade",
       "path": "app/application/settings/__init__.py",
       "reason": "设置包根通过显式懒加载清单保留 app.application.settings 的兼容导入路径，并隔离服务实现与合同模块。"
@@ -63,7 +28,7 @@
     {
       "mode": "implementation",
       "path": "app/application/messaging/interaction/__init__.py",
-      "reason": "交互包根拥有通用会话状态存储和上下文合同，Agent 选择实现位于 agent.py。"
+      "reason": "交互包根拥有通用会话状态存储和上下文合同。"
     },
     {
       "mode": "implementation",
@@ -209,16 +174,6 @@
     ]
   },
   "semantic_filename_contracts": [
-    {
-      "kind": "agent_tool_contract",
-      "reason": "Agent 工具文件名就是向模型公开的稳定 tool name，必须与类内 name 字段逐项一致。",
-      "root": "app/agent/tools/impl"
-    },
-    {
-      "kind": "agent_tool_private_helper",
-      "reason": "工具私有共享实现已归入 impl 能力包且以下划线隔离，不形成宿主公开模块。",
-      "root": "app/agent/tools/impl"
-    },
     {
       "kind": "indexer_parser_contract",
       "reason": "索引解析器文件名由 SiteUserInfo 类名和站点 schema 发现合同共同确定。",

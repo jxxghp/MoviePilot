@@ -67,14 +67,10 @@ from app.testing.bootstrap import ensure_sites_stub
 
 ensure_sites_stub()
 
-import app.application.agent as agent
 import app.application.commands as commands
-import app.application.messaging.skill as skill
 import app.application.scheduling as scheduling
 import app.application.workflow as workflow
-import app.agent.llm.gateway as gateway
 
-from app.startup.initializers import agent as agent_init
 from app.startup.initializers import command as command_init
 from app.startup.initializers import scheduler as scheduler_init
 from app.startup.initializers import workflow as workflow_init
@@ -82,31 +78,20 @@ from app.startup.initializers import workflow as workflow_init
 assert commands._command_class is None
 assert scheduling._scheduler_class is None
 assert workflow._workflow_runtime_provider is workflow._unconfigured_workflow_runtime
-assert agent._agent_manager_provider is None
-assert skill._skill_catalog_provider is None
-assert gateway._provider_runtime_factory is None
 
 command_init.configure_command_runtime()
 scheduler_init.configure_scheduler_runtime()
 workflow_init.configure_workflow_ports()
-agent_init.configure_agent_ports()
 assert commands._command_class is not None
 assert scheduling._scheduler_class is not None
 assert workflow._workflow_runtime_provider is not workflow._unconfigured_workflow_runtime
-assert agent._agent_manager_provider is not None
-assert skill._skill_catalog_provider is not None
-assert gateway._provider_runtime_factory is not None
 
 command_init.reset_command_runtime()
 scheduler_init.reset_scheduler_runtime()
 workflow_init.reset_workflow_ports()
-agent_init.reset_agent_ports()
 assert commands._command_class is None
 assert scheduling._scheduler_class is None
 assert workflow._workflow_runtime_provider is workflow._unconfigured_workflow_runtime
-assert agent._agent_manager_provider is None
-assert skill._skill_catalog_provider is None
-assert gateway._provider_runtime_factory is None
 '''
 
     result = subprocess.run(
@@ -118,24 +103,3 @@ assert gateway._provider_runtime_factory is None
     )
 
     assert result.returncode == 0, result.stderr or result.stdout
-
-
-def test_cli_agent_is_an_exact_runtime_owner_without_subtree_exemption() -> None:
-    """
-    只允许独占 CLI 组合根持有模块和插件 owner，相邻消费者及子模块仍须走门面。
-    """
-    dependencies = {"app.runtime.extensions.module.manager", "app.runtime.extensions.plugin.manager"}
-    graph = {
-        "app.startup.composition.cliagent": dependencies,
-        "app.startup.composition.cliagent.consumer": dependencies,
-        "app.startup.composition.cliagent_tools": dependencies,
-    }
-
-    violations = collect_service_locator_violations(graph)
-
-    assert [(item.source, item.policy) for item in violations] == [
-        ("app.startup.composition.cliagent.consumer", "module"),
-        ("app.startup.composition.cliagent_tools", "module"),
-        ("app.startup.composition.cliagent.consumer", "plugin"),
-        ("app.startup.composition.cliagent_tools", "plugin"),
-    ]

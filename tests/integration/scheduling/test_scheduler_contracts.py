@@ -229,7 +229,6 @@ def test_job_removal_is_noop_after_scheduler_reset() -> None:
     try:
         scheduling.remove_plugin_job("DemoPlugin")
         scheduling.remove_plugin_once_job("DemoPlugin", "once")
-        scheduling.remove_agent_task_job(1)
         with pytest.raises(RuntimeError, match="调度器服务未初始化"):
             scheduling.list_scheduler_jobs()
     finally:

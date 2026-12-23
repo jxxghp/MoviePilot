@@ -139,7 +139,7 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
         :param episode_selection: 目标季与已确认的季集对应关系；选集失败清理本次新增任务并保留文件
         :param confirmed_selection: 下载链从下载历史读出的"MP 此前在同一种子上确认选中过的文件"（按下载器分开），
             只在同一 hash 已存在时使用；None 表示 MP 没有该 hash 的下载历史
-        :param user_specified: 用户明确指定了这个种子（Web、接口、智能助手、消息交互），只在同一 hash 已存在时
+        :param user_specified: 用户明确指定了这个种子（Web、接口、消息交互），只在同一 hash 已存在时
             使用：重新选中之前被取消的目标，任务已暂停且目标未下完时恢复任务
         :return: 下载器名称、任务哈希、内容布局和结果说明；无适用实例时返回 None，
             添加或已有任务核验失败时前三项为空，说明包含失败原因；已有任务的说明为

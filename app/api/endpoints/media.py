@@ -840,7 +840,7 @@ async def detail(
     """
     根据媒体来源和原生 ID 查询影视或音乐信息
     """
-    mtype = MediaType.from_agent(type_name)
+    mtype = MediaType.from_key(type_name)
     if not mtype:
         try:
             mtype = MediaType(type_name)

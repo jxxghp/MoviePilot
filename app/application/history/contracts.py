@@ -71,7 +71,7 @@ def _freeze_json(value: JsonData) -> JsonData:
 @dataclass(frozen=True, slots=True)
 class TransferHistorySnapshot:
     """
-    脱离数据库会话后供整理、Agent 和历史用例读取的完整历史快照。
+    脱离数据库会话后供整理和历史用例读取的完整历史快照。
 
     :param id: 整理历史记录的数据库主键
     :param origin: external 为外部登记；旧行未记录来源
@@ -322,7 +322,7 @@ class TransferHistoryMonthlyStatistics:
 
 class TransferHistoryQueryPort(Protocol):
     """
-    宿主整理、历史、Agent 和工作流所需的类型化查询端口。
+    宿主整理、历史和工作流所需的类型化查询端口。
     """
 
     async def async_template_page(

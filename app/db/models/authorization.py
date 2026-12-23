@@ -68,16 +68,3 @@ class ChannelInboundReceipt(Base):
     __tablename__ = "channelinboundreceipt"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     expires_at: Mapped[float] = mapped_column(Float, nullable=False, index=True)
-
-
-class ChannelRuleTaskGrant(Base):
-    """
-    规则定时任务的权限快照，关联原成员并绑定审批和策略版本。
-    """
-
-    __tablename__ = "channelruletaskgrant"
-    id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    member_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
-    member_version: Mapped[float] = mapped_column(Float, nullable=False)
-    policy_revision: Mapped[int] = mapped_column(Integer, nullable=False)
-    scopes: Mapped[list[str]] = mapped_column(JSON, nullable=False)

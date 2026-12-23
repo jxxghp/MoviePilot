@@ -61,7 +61,6 @@ def _lifecycle(
         plugin_config=lambda _plugin_id: {},
         auth_checker=lambda _plugin: auth,
         clear_modules=MagicMock(),
-        clear_tools=MagicMock(),
         enable_events=enable_events or MagicMock(),
         disable_events=MagicMock(),
         runtime_status_writer=statuses.__setitem__,
@@ -305,7 +304,6 @@ def test_phased_quiesce_disables_events_before_hooks_and_keeps_instance():
         lambda _plugin_type: order.append("disable_events")
     )
     lifecycle._clear_modules.reset_mock()
-    lifecycle._clear_tools.reset_mock()
 
     assert lifecycle.quiesce_handlers() is True
     assert order == ["disable_events"]
@@ -315,12 +313,10 @@ def test_phased_quiesce_disables_events_before_hooks_and_keeps_instance():
     assert isinstance(running["DemoPlugin"], DemoPlugin)
     lifecycle._disable_events.assert_called_once_with(DemoPlugin)
     lifecycle._clear_modules.assert_not_called()
-    lifecycle._clear_tools.assert_not_called()
 
     assert lifecycle.finalize() is True
     lifecycle._disable_events.assert_called_once_with(DemoPlugin)
     lifecycle._clear_modules.assert_called_once_with(None)
-    lifecycle._clear_tools.assert_called_once_with()
     assert classes == {}
     assert running == {}
 

@@ -94,7 +94,7 @@ def test_delivery_receipt_is_immutable_and_roundtrips_extended_result():
 
 @pytest.mark.parametrize("mode,scopes", [
     ("manual", frozenset()),
-    ("open", frozenset({"search", "subscribe", "download", "agent_chat"})),
+    ("open", frozenset({"search", "subscribe", "download"})),
     ("rules", frozenset()),
 ])
 def test_policy_modes_do_not_implicitly_grant_scheduled_tasks(mode, scopes):

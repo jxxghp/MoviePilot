@@ -44,7 +44,6 @@ from app.runtime.extensions.plugin.monitor import PluginChangeMonitor
 from app.runtime.extensions.plugin.projection import PluginProjection
 from app.runtime.extensions.plugin.registry import PluginRegistry
 from app.runtime.extensions.plugin.runtime import PluginRuntime
-from app.runtime.extensions.plugin.tools import PluginToolCatalog
 from app.runtime.log import clear_plugin_instance_log_level as clear_instance_log_level_override
 from app.runtime.log import logger
 from app.runtime.observability import observe_compat_facade
@@ -233,7 +232,6 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
     各职责由同一 PluginRuntime 管理；插件实例、后台任务和资源关闭由其生命周期服务协调。
     """
     CONFIG_WATCH = {"DEV", "PLUGIN_AUTO_RELOAD", "PLUGIN_LOCAL_REPO_PATHS"}
-    AGENT_TOOLS_BUILD_MAX_ATTEMPTS = 3
     # 略长于 watchfiles 默认 debounce，吸收包写入完成后才交付的延迟批次。
     MONITOR_SETTLE_SECONDS = 2.0
 
@@ -268,7 +266,6 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         self._plugin_mutation_admission = self._plugin_runtime.admission
         self._plugin_dependencies = self._plugin_runtime.dependencies
         self._plugin_loader = self._plugin_runtime.loader
-        self._plugin_tool_catalog = self._plugin_runtime.tools
         self._plugin_lifecycle = self._plugin_runtime.lifecycle
         self._plugin_metadata = self._plugin_runtime.metadata
         self._plugin_sync = self._plugin_runtime.sync
@@ -360,24 +357,6 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         except PluginMutationRejectedError as error:
             logger.warning(str(error))
 
-    def clear_plugin_agent_tools_cache(self) -> None:
-        """
-        清空插件智能体工具注册表缓存。
-        """
-        self._plugin_tool_catalog.clear()
-
-    def get_plugin_agent_tools_revision(self) -> int:
-        """
-        获取插件智能体工具注册表版本号。
-        """
-        return self._plugin_tool_catalog.revision
-
-    @property
-    def _plugin_agent_tools_revision(self) -> int:
-        """
-        兼容读取旧私有字段，实际版本由独立工具目录持有。
-        """
-        return self._plugin_tool_catalog.revision
 
     def stop(self, pid: Optional[str] = None) -> Optional[bool]:
         """
@@ -1177,27 +1156,6 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         """
         return self._plugin_projection().actions(pid)
 
-    @staticmethod
-    def _copy_plugin_agent_tools(
-        tools_info: List[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
-        """
-        复制插件智能体工具注册信息，避免调用方修改缓存内容。
-        """
-        return PluginToolCatalog.copy(tools_info)
-
-    def get_plugin_agent_tools(self, pid: Optional[str] = None) -> List[Dict[str, Any]]:
-        """
-        收集运行中插件声明的智能体工具。
-
-        :param pid: 限定的插件实例标识；为 None 时收集全部运行插件
-        :return: 包含 plugin_id、plugin_name 和工具类列表 tools 的登记记录
-        """
-        return self._plugin_tool_catalog.get(
-            self._running_plugins,
-            plugin_id=pid,
-            log=logger,
-        )
 
     @staticmethod
     def get_plugin_remote_entry(plugin_id: str, dist_path: str) -> str:
@@ -1240,11 +1198,6 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         """
         return self._plugin_projection().sidebar()
 
-    def get_plugin_agent_pets(self) -> List[Dict[str, Any]]:
-        """
-        聚合所有已启用 Vue 插件声明的 Agent 助手形象（get_agent_pets）。
-        """
-        return self._plugin_projection().agent_pets()
 
     def get_plugin_notification_types(self) -> List[PluginNotificationCatalogEntry]:
         """

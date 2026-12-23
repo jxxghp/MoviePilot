@@ -58,7 +58,7 @@ class GithubTokenStatus(BaseModel):
     expires_at: int | None = Field(default=None, description="Token 过期的 Unix 时间戳，单位为秒；未知或无过期时间时为 None")
     needs_reauthorization: bool = Field(
         default=False,
-        description="Token 是否失效、临近过期或缺少 Agent 提交 Issue/PR 所需授权范围",
+        description="Token 是否失效、临近过期或缺少提交 Issue/PR 所需授权范围",
     )
 
 

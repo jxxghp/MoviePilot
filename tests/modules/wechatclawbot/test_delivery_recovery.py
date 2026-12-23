@@ -3,7 +3,6 @@
 """
 
 
-
 from contextlib import nullcontext
 from unittest.mock import Mock
 
@@ -51,7 +50,6 @@ def _observe_recovery(state, *, initial):
             state.update(freeze_notification_parts(state, parts))
 
     return observe_notification_progress(record, reserve=reserve, plan=plan)
-
 
 
 @pytest.mark.parametrize("managed", [False, True])
@@ -123,7 +121,7 @@ def test_private_clawbot_failure_preserves_classification_without_fallback(
     monkeypatch.setattr(module, "get_config", lambda _: conf)
     monkeypatch.setattr(module, "get_instance", lambda _: bot)
     message = Message(channel=NotificationChannel.WechatClawBot, source="claw", userid="alice@im.wechat",
-                      private_delivery=True, delivery_kind="task_result", title="自检结果", text="甲" * 1200)
+                      private_delivery=True, delivery_kind="reply", title="自检结果", text="甲" * 1200)
 
     with pytest.raises(NotificationDeliveryError, match=expected) as caught:
         module.post_message(message)

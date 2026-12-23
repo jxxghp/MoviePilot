@@ -44,7 +44,6 @@ from app.runtime.extensions.plugin.sync import (
 )
 from app.runtime.extensions.plugin.system import PluginSystemServices
 from app.runtime.extensions.plugin.target import PluginDefaultTargetControl
-from app.runtime.extensions.plugin.tools import PluginToolCatalog
 from app.schemas.types import SystemConfigKey
 
 
@@ -176,7 +175,6 @@ class PluginRuntime:
     admission: PluginMutationAdmission
     dependencies: PluginDependencyService
     loader: PluginLoader
-    tools: PluginToolCatalog
     lifecycle: PluginLifecycle
     metadata: PluginMetadataMapper
     sync: PluginSyncService
@@ -193,8 +191,6 @@ class PluginRuntime:
 def build_plugin_runtime(
     host: PluginRuntimeHost,
     environment: PluginRuntimeEnvironment,
-    *,
-    tool_build_max_attempts: int,
 ) -> PluginRuntime:
     """
     按依赖顺序构造唯一插件运行时，各业务能力仍由对应 owner 实现。
@@ -225,7 +221,6 @@ def build_plugin_runtime(
         gil_fallback_recorder=registry.mark_gil_fallback,
         log=environment.logger,
     )
-    tools = PluginToolCatalog(max_attempts=tool_build_max_attempts)
     classification = PluginClassificationRegistry(environment.logger)
 
     def refresh_classification(plugin_id: str, instance: Any) -> None:
@@ -289,7 +284,6 @@ def build_plugin_runtime(
         plugin_config=configs.read,
         auth_checker=lambda plugin: access.check(plugin),
         clear_modules=loader.clear_modules,
-        clear_tools=tools.clear,
         enable_events=eventmanager.enable_event_handler,
         disable_events=eventmanager.disable_event_handler,
         runtime_status_writer=registry.set_runtime_status,
@@ -531,7 +525,6 @@ def build_plugin_runtime(
         ),
         dependencies=dependencies,
         loader=loader,
-        tools=tools,
         lifecycle=lifecycle,
         metadata=metadata,
         sync=sync,

@@ -29,7 +29,6 @@ to override the configured alias preference for that MusicBrainz artist.
 | `PassKey` | Passkey authentication records |
 | `Workflow` | Workflow definitions |
 | `WidgetRegistration` | 每账号每安装的小组件只读凭据摘要与到期时间，不保存原文 |
-| `McpApiKey` | 每用户的个人 MCP API 密钥摘要、备注、脱敏前缀、到期时间与最近使用时间，不保存原文 |
 
 ---
 
@@ -72,8 +71,6 @@ directly in chain, module, or endpoint code.
 
 | Oper Class | File |
 |---|---|
-| `AgentChatOper` | `oper/agentchat.py` |
-| `AgentTaskOper` | `oper/agenttask.py` |
 | `DownloadFailureOper` | `oper/downloadfailure.py` |
 | `DownloadHistoryOper` | `oper/downloadhistory.py` |
 | `MediaServerOper` | `oper/mediaserver.py` |
@@ -144,7 +141,7 @@ AI 识别修正由执行仓储在单一短事务中校验失败历史归属、�
 - Oper receives a caller-owned Session and may query, add, update, delete, or
   flush. A composable Oper method must not create its own Session and must not
   commit or roll back.
-- API, Scheduler, Agent and Chain consume an injected Application Port; they do
+- API, Scheduler and Chain consume an injected Application Port; they do
   not import or create a Session. The concrete `app/db/adapters/` implementation
   creates the Session and adapts it through `app/db/uow.py`. Application command
   code decides when the injected UoW commits or rolls back; events, scheduling
@@ -162,7 +159,7 @@ AI 识别修正由执行仓储在单一短事务中校验失败历史归属、�
 - The full Subscription boundary is owned by
   `app/application/subscription/contract.py`: complete subscription and history
   records leave the Session only as deeply frozen snapshots, while identity and
-  patch DTOs make query/write inputs explicit. Standalone Chain/Agent work uses
+  patch DTOs make query/write inputs explicit. Standalone Chain work uses
   `TransactionalSubscriptionRepository`; request and Application commands bind
   `SessionSubscriptionRepository` or `SessionSubscriptionHistoryRepository` to
   their existing Session/UoW. The Session-bound adapters stage and project but
@@ -176,7 +173,7 @@ AI 识别修正由执行仓储在单一短事务中校验失败历史归属、�
   and publish process snapshots only after commit; this remains the S1-L4/S1-L5
   acceptance boundary.
 - The same rule applies to `SiteMutationCommand`, history/workflow commands,
-  `AgentChatService.delete()`, and `DeletePluginDataCommand`: bind the repository
+  and `DeletePluginDataCommand`: bind the repository
   and UoW to one request/operation Session. Legacy plugin-facing Oper methods may
   remain temporarily, but a new endpoint or startup workflow must call `stage_*`.
 - Site reads and standalone writes use `TransactionalSiteRepository`; request
@@ -244,35 +241,6 @@ shared `DATA_CLEANUP_ENABLE` policy when it has a safe time boundary:
   保持无索引。批次 LIMIT 限制删除数量，扫描工作量仍随记录增长。
   搜索与刷新轮次按 UTC 结束时间及明确的终态分批清理，保留仍关联可恢复搜索任务的活动。
   空跑与其他终态使用独立保留期。详见[订阅生命周期](../subscribe-lifecycle.md#活动归属与清理)。
-- `agentchat` removes only expired sessions not referenced by an `agenttask`;
-  存在未确认展示轮次的会话同样保留，最终 DELETE 重新比较全部清理条件。
-  Agent 原始会话存于独立 `config/agent/runtime/history/users/<user-key>/state.db`，
-  不新增主库模型或 Alembic 表。独立库沿用 `DATA_CLEANUP_ENABLE` 和 Agent 会话保留期，
-  活跃用户后台维护按 last_active 分批删除；显式删除同步收回原文和 FTS，墓碑阻止在途复活。
-  恢复快照与原始证据分开，压缩不删除原文。旧快照只读分批导出并标记 legacy_snapshot，
-  导入完成后查询不依赖主库。SQLite schema 由 Agent 独立版本管理。
-  `agenttaskrun` removes only expired terminal runs that are neither running nor
-  the task's current `last_run_id`.
-- `agentinvocation` stores only write-call identity, argument digests and fixed
-  host status summaries. Successful/failed receipts and pending receipts that
-  confirm an asynchronous submission are deleted in the same transaction as
-  an explicit deletion of their last owning chat. 显式删除仍只删除目标单行，最终回执
-  DELETE 排除该行后重新检查是否还有同主体、同会话的聊天行；所有同步、异步终态删除
-  均先按回执主键顺序加锁，再删除回执和聊天行。自动会话保留期清理只删除符合条件的聊天行，终态回执由
-  独立清理项在同主体、同会话的所有聊天行均已消失后回收，避免遗留重复行丢失去重依据。
-  所有版本历史准备及旧接口创建均在 ensure 中先按主键锁现有回执，再创建或更新聊天行；孤立回执清理按同序获锁后，
-  使用独立 DELETE 重新检查终态、时间和聊天归属，保证 PostgreSQL READ COMMITTED
-  等待期间提交的新会话可见。Pending means
-  submission is confirmed while downstream completion has not been observed;
-  it is history rather than a queue to execute. Replaying the same invocation
-  never repeats submission, but a new user intent may submit again.
-  These history receipts without a chat (including background task calls) use the
-  same Agent chat retention period, based on their UTC settlement timestamp;
-  both the shared cleanup switch and a zero-day retention disable this cleanup.
-  Running/unknown receipts are recovery state and have no age-based deletion;
-  they also protect their chat from automatic retention cleanup. Cold startup
-  changes running receipts to unknown and rotates their fencing token; elapsed
-  time never grants permission to repeat the write.
 - `outboxmessage` has separate completed and dead-letter retention periods;
   pending and processing intents are recovery state and are never age-deleted.
 

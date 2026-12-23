@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.api.dependencies.notification import get_message_query_service
 from app.api.endpoints import message as message_endpoint
 from app.api.endpoints.message import (
     clear_notification_message,
@@ -89,7 +90,7 @@ def test_notification_history_only_lists_sent_messages() -> None:
     oper = MessageOper()
     oper.add(title="系统通知", text="下载完成", action=1, mtype=MessageType.Download)
     oper.add(title="用户消息", text="帮我搜索", action=0)
-    oper.add(title="智能体回复", text="已处理", action=1, mtype=MessageType.Agent)
+    oper.add(title="智能体回复", text="已处理", action=1, mtype=MessageType.Manual)
 
     async def _load_notifications() -> list[tuple[str | None, int | None]]:
         """
@@ -118,10 +119,9 @@ def test_message_history_endpoint_returns_all_directions_and_keeps_web_compat() 
     from fastapi.testclient import TestClient
 
     from app.adapters.web.security.access import verify_token
-    from app.api.dependencies.agent import get_message_query_service
     _clear_messages()
     oper = MessageOper()
-    oper.add(title="智能体回复", text="已处理", action=1, mtype=MessageType.Agent)
+    oper.add(title="智能体回复", text="已处理", action=1, mtype=MessageType.Manual)
     oper.add(title="用户消息", text="/ai 帮我处理", action=0)
     oper.add(title="普通通知", text="下载完成", action=1, mtype=MessageType.Download)
 
@@ -541,7 +541,7 @@ def test_agent_notification_post_message_is_persisted_without_sse_queue(monkeypa
 
     chain.post_message(
         Message(
-            mtype=MessageType.Agent,
+            mtype=MessageType.Manual,
             title="MoviePilot助手",
             text="已完成处理",
         )
@@ -550,7 +550,7 @@ def test_agent_notification_post_message_is_persisted_without_sse_queue(monkeypa
     messages = MessageOper().list_by_page(page=1, count=10)
     assert len(messages) == 1
     assert messages[0].title == "MoviePilot助手"
-    assert messages[0].mtype == MessageType.Agent.value
+    assert messages[0].mtype == MessageType.Manual.value
     assert helper.get() is None
     send_message.assert_called_once()
 
@@ -687,7 +687,6 @@ def test_message_endpoints_filter_admin_scope_for_normal_user(monkeypatch) -> No
     from fastapi.testclient import TestClient
 
     from app.adapters.web.security.access import verify_token
-    from app.api.dependencies.agent import get_message_query_service
 
     _clear_messages()
     oper = MessageOper()

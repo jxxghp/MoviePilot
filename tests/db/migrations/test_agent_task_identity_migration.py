@@ -4,13 +4,9 @@
 
 import importlib
 
-import pytest
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-
-from app.db.models.agenttask import AgentTask
-from app.db.models.agenttaskrun import AgentTaskRun
 
 
 def _migration(monkeypatch, connection):
@@ -51,21 +47,3 @@ def test_task_identity_migration_preserves_legacy_records_and_requires_confirmat
             table = sa.Table(name, sa.MetaData(), autoload_with=connection)
             assert set(table.columns.keys()) == {"id", "username", "result"}
             assert connection.execute(sa.select(table.c.result)).scalar_one() == "旧执行结果"
-
-
-@pytest.mark.parametrize("fresh_schema", [False, True])
-def test_task_identity_migration_accepts_empty_and_current_schema(monkeypatch, fresh_schema):
-    """
-    空库和 create_all 已包含新字段的库都能幂等升级。
-    """
-    engine = sa.create_engine("sqlite://")
-    with engine.begin() as connection:
-        if fresh_schema:
-            AgentTask.__table__.create(connection)
-            AgentTaskRun.__table__.create(connection)
-        migration = _migration(monkeypatch, connection)
-        migration.upgrade()
-        migration.upgrade()
-        for model in (AgentTask, AgentTaskRun) if fresh_schema else ():
-            columns = sa.inspect(connection).get_columns(model.__tablename__)
-            assert {column["name"] for column in columns} == set(model.__table__.columns.keys())

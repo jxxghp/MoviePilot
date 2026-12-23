@@ -28,8 +28,6 @@ class CleanupPolicy:
     :param transfer_history_days: 整理历史保留天数，0 表示不清理
     :param download_failure_days: 下载失败冷却记录保留天数，0 表示不清理
     :param subscribe_history_days: 订阅完成历史保留天数，0 表示不清理
-    :param agent_chat_days: Agent 会话历史保留天数，0 表示不清理
-    :param agent_task_run_days: Agent 任务运行记录保留天数，0 表示不清理
     :param outbox_completed_days: 已完成的 Outbox 消息保留天数，0 表示不清理
     :param outbox_dead_days: Outbox 死信保留天数，0 表示不清理
     :param subscribe_activity_empty_days: 空跑订阅轮次保留天数，0 表示不清理
@@ -43,8 +41,6 @@ class CleanupPolicy:
     transfer_history_days: int
     download_failure_days: int
     subscribe_history_days: int
-    agent_chat_days: int
-    agent_task_run_days: int
     outbox_completed_days: int
     outbox_dead_days: int
     subscribe_activity_empty_days: int = 0
@@ -190,38 +186,6 @@ class CleanupRepository(Protocol):
         """
         ...
 
-    def delete_agent_chats(self, db: Any, cutoff: str, limit: int) -> int:
-        """
-        删除早于截止时间且未被任务引用的 Agent 会话。
-
-        :param db: 调用方当前维护会话，本方法不提交事务
-        :param cutoff: 会话更新时间截止点，使用存储层时间字符串格式
-        :param limit: 本批最多删除的记录数
-        :return: 本批暂存删除的记录数，0 表示没有满足条件的记录
-        """
-        ...
-
-    def delete_agent_invocations(self, db: Any, cutoff: str, limit: int) -> int:
-        """
-        删除过期且没有所属会话的已确认提交或终态写工具回执。
-
-        :param db: 调用方当前维护会话，本方法不提交事务
-        :param cutoff: 调用回执更新时间截止点，使用 UTC 时间字符串格式
-        :param limit: 本批最多删除的记录数
-        :return: 本批暂存删除的记录数，0 表示没有满足条件的记录
-        """
-        ...
-
-    def delete_agent_task_runs(self, db: Any, cutoff: str, limit: int) -> int:
-        """
-        删除早于截止时间且不再承担恢复语义的 Agent 运行历史。
-
-        :param db: 调用方当前维护会话，本方法不提交事务
-        :param cutoff: 任务运行开始时间截止点，使用存储层时间字符串格式
-        :param limit: 本批最多删除的记录数
-        :return: 本批暂存删除的记录数，0 表示没有满足条件的记录
-        """
-        ...
 
     def delete_subscription_search_tasks(self, db: Any, cutoff: str, limit: int) -> int:
         """
@@ -480,17 +444,6 @@ class DataCleanupService:
             policy.subscribe_history_days,
             "%Y-%m-%d %H:%M:%S",
         )
-        agent_chat_cutoff = self._cutoff(
-            started_at,
-            policy.agent_chat_days,
-            "%Y-%m-%d %H:%M:%S",
-        )
-        agent_task_run_cutoff = self._cutoff(
-            started_at,
-            policy.agent_task_run_days,
-            "%Y-%m-%d %H:%M:%S",
-        )
-        agent_invocation_cutoff = self._utc_cutoff(started_at, policy.agent_chat_days)
         outbox_completed_cutoff = self._utc_cutoff(
             started_at,
             policy.outbox_completed_days,
@@ -564,30 +517,6 @@ class DataCleanupService:
                 retention_required=False,
             ),
             *self._subscribe_activity_plans(policy, started_at, batch_size),
-            CleanupPlan(
-                "agentchat",
-                policy.agent_chat_days,
-                agent_chat_cutoff,
-                lambda db: self._repository.delete_agent_chats(
-                    db, agent_chat_cutoff, batch_size
-                ),
-            ),
-            CleanupPlan(
-                "agentinvocation",
-                policy.agent_chat_days,
-                agent_invocation_cutoff,
-                lambda db: self._repository.delete_agent_invocations(
-                    db, agent_invocation_cutoff, batch_size
-                ),
-            ),
-            CleanupPlan(
-                "agenttaskrun",
-                policy.agent_task_run_days,
-                agent_task_run_cutoff,
-                lambda db: self._repository.delete_agent_task_runs(
-                    db, agent_task_run_cutoff, batch_size
-                ),
-            ),
             CleanupPlan(
                 "subscriptionsearchtask",
                 policy.outbox_completed_days,
@@ -707,8 +636,6 @@ def read_cleanup_policy() -> CleanupPolicy:
         transfer_history_days=_normalize_days(config.data_cleanup_transfer_history_days),
         download_failure_days=_normalize_days(config.data_cleanup_download_failure_days),
         subscribe_history_days=_normalize_days(config.data_cleanup_subscribe_history_days),
-        agent_chat_days=_normalize_days(config.data_cleanup_agent_chat_days),
-        agent_task_run_days=_normalize_days(config.data_cleanup_agent_task_run_days),
         outbox_completed_days=_normalize_days(config.data_cleanup_outbox_completed_days),
         outbox_dead_days=_normalize_days(config.data_cleanup_outbox_dead_days),
         subscribe_activity_empty_days=_normalize_days(config.data_cleanup_subscribe_activity_empty_days),

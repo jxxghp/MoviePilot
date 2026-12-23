@@ -10,9 +10,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.application.annual_report.contracts import (
-    AgentChatFact,
-    AgentInvocationFact,
-    AgentTaskRunFact,
     AnnualReportSummarySnapshot,
     DownloadFact,
     LibraryInventoryFact,
@@ -65,10 +62,6 @@ class _FakeAnnualReportRepository:
         start_text: str,
         end_text: str,
         exact_end_text: str,
-        invocation_start_text: str,
-        invocation_end_text: str,
-        window_start_ts: float,
-        window_end_ts: float,
     ) -> AnnualReportSummarySnapshot:
         """
         记录查询边界并返回预设汇总快照。
@@ -76,10 +69,6 @@ class _FakeAnnualReportRepository:
         :param start_text: 常规起点文本
         :param end_text: 常规终点文本
         :param exact_end_text: 精确计数上界文本
-        :param invocation_start_text: UTC 放宽起点文本
-        :param invocation_end_text: UTC 放宽终点文本
-        :param window_start_ts: 窗口起点时间戳
-        :param window_end_ts: 窗口终点时间戳
         :return: 预设汇总快照
         """
         self.calls.append(
@@ -87,10 +76,6 @@ class _FakeAnnualReportRepository:
                 "start_text": start_text,
                 "end_text": end_text,
                 "exact_end_text": exact_end_text,
-                "invocation_start_text": invocation_start_text,
-                "invocation_end_text": invocation_end_text,
-                "window_start_ts": window_start_ts,
-                "window_end_ts": window_end_ts,
             }
         )
         return self.summary
@@ -144,21 +129,6 @@ async def test_build_report_streams_batches_and_aggregates_2026_metrics() -> Non
             episodes=880,
             servers=("emby",),
         ),
-        agent_chats=(
-            AgentChatFact(channel="telegram", message_count=18, updated_at="2026-10-01 21:00:00"),
-            AgentChatFact(channel="web", message_count=6, updated_at="2026-11-01 22:00:00"),
-        ),
-        agent_invocations=(
-            # 北京时间 2026-01-01 00:30:00 对应的 UTC 时间戳应被准确计入 2026 年。
-            AgentInvocationFact(tool_name="add_subscribe", updated_at="2025-12-31T16:30:00+00:00"),
-            # 北京时间 2025-12-31 23:30:00 应被排除在 2026 年之外。
-            AgentInvocationFact(tool_name="add_subscribe", updated_at="2025-12-31T15:30:00+00:00"),
-            # 外部 MCP 工具名应统一归一化为 external_tool，绝不透出私有服务器名。
-            AgentInvocationFact(tool_name="mcp_my_private_nas_secret_op", updated_at="2026-10-03T13:02:00+00:00"),
-        ),
-        agent_task_runs=(
-            AgentTaskRunFact(started_at="2026-10-05 03:20:00"),
-        ),
         messages=MessageFact(sent_count=320, received_count=45),
         enabled_plugins=(
             PluginFact(plugin_id="DoubanSync", plugin_name="豆瓣同步", created_at="2025-02-01 09:00:00"),
@@ -170,7 +140,6 @@ async def test_build_report_streams_batches_and_aggregates_2026_metrics() -> Non
             total_seeding_bytes=3.2 * 1024**4,
             total_seeding_count=420,
         ),
-        mcp_active_clients=2,
     )
 
     transfer_batches = (
@@ -306,7 +275,6 @@ async def test_build_report_streams_batches_and_aggregates_2026_metrics() -> Non
     report = await service.build_report(year=ANNUAL_REPORT_YEAR)
 
     assert repo.calls[0]["exact_end_text"] == "2026-12-22 14:30:01"
-    assert repo.calls[0]["invocation_start_text"] == "2025-12-31T00:00:00"
 
     assert report.year == 2026
     assert report.is_final is False
@@ -328,8 +296,7 @@ async def test_build_report_streams_batches_and_aggregates_2026_metrics() -> Non
 
     assert report.night_guard.night_transfers == 2
     assert report.night_guard.night_downloads == 1
-    assert report.night_guard.night_agent_runs == 1
-    assert report.night_guard.night_total == 4
+    assert report.night_guard.night_total == 3
     assert report.night_guard.latest_event is not None
     assert report.night_guard.latest_event.time == "04:42"
     assert report.night_guard.latest_event.poster_url is None
@@ -341,18 +308,12 @@ async def test_build_report_streams_batches_and_aggregates_2026_metrics() -> Non
     assert report.taste.top_titles[0].poster_url == "https://image.tmdb.org/t/p/w500/p2.jpg"
 
     # AI 助手正确计入 UTC 跨年调用、add_subscribe 映射为“添加订阅”且屏蔽外部 MCP 原始服务名。
-    assert report.ecosystem.agent.enabled is True
-    assert report.ecosystem.agent.invocations_succeeded == 2
-    tool_map = {tool.name: tool.label for tool in report.ecosystem.agent.top_tools}
-    assert tool_map["add_subscribe"] == "添加订阅"
-    assert tool_map["external_tool"] == "智能代办"
     assert "my_private_nas" not in report.model_dump_json()
-    assert report.ecosystem.mcp_active_clients == 2
 
     assert report.verdict.easter_egg is not None
     assert report.verdict.easter_egg.key == "cinema_time_travel"
     highlight_keys = {item.key for item in report.verdict.highlights}
-    assert {"transfer_bytes", "mcp_clients", "workflow_runs", "music_tracks"}.issubset(highlight_keys)
+    assert {"transfer_bytes", "workflow_runs", "music_tracks"}.issubset(highlight_keys)
 
 
 @pytest.mark.asyncio
@@ -377,8 +338,6 @@ async def test_build_report_locks_final_in_2027_and_handles_empty_snapshot() -> 
     assert report.night_guard.night_total == 0
     assert report.night_guard.latest_event is None
     assert report.taste.library_inventory is None
-    assert report.ecosystem.agent.enabled is False
-    assert report.ecosystem.mcp_active_clients == 0
     assert report.verdict.persona_title == "片库启航者"
     assert report.verdict.easter_egg is not None
     assert report.verdict.easter_egg.key == "new_captain"
@@ -461,7 +420,6 @@ def test_persona_and_easter_egg_prioritize_distinct_habits_over_baselines() -> N
     from app.application.annual_report.persona import derive_persona, pick_taste_prefix
     from app.application.annual_report.service import _pick_easter_egg
     from app.schemas.annualreport import (
-        AnnualReportAgentSummary,
         AnnualReportCompanion,
         AnnualReportEcosystem,
         AnnualReportNightGuard,
@@ -533,12 +491,11 @@ def test_persona_and_easter_egg_prioritize_distinct_habits_over_baselines() -> N
     # 各类组合与后置兜底断言。
     cases = [
         (
-            "动漫 AI 掌柜",
+            "动漫全自动管家",
             AnnualReportOverview(transfers_total=100, transfers_succeeded=100, busiest_day_count=10),
             AnnualReportNightGuard(),
             AnnualReportTaste(top_categories=[anime_cat]),
             AnnualReportEcosystem(
-                agent=AnnualReportAgentSummary(enabled=True, sessions=50, invocations_succeeded=40),
             ),
         ),
         (

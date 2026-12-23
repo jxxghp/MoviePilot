@@ -10,9 +10,6 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, tzinfo
 
 from app.application.annual_report.contracts import (
-    AgentChatFact,
-    AgentInvocationFact,
-    AgentTaskRunFact,
     AnnualReportSummarySnapshot,
     AsyncAnnualReportRepository,
     DownloadFact,
@@ -22,8 +19,6 @@ from app.application.annual_report.contracts import (
 )
 from app.application.annual_report.persona import derive_persona
 from app.schemas.annualreport import (
-    AnnualReportAgentSummary,
-    AnnualReportAgentTool,
     AnnualReportCampaign,
     AnnualReportCompanion,
     AnnualReportData,
@@ -88,22 +83,6 @@ _CHANNEL_LABELS: dict[str, str] = {
     "api": "API",
 }
 
-# 更具体的工具前缀必须位于泛化词之前；外部 mcp_* 工具统一归并脱敏为 external_tool。
-_AGENT_TOOL_PREFIX_RULES: tuple[tuple[str, str, str], ...] = (
-    ("add_subscribe", "add_subscribe", "添加订阅"),
-    ("subscribe", "subscribe", "订阅管理"),
-    ("search", "search", "资源检索"),
-    ("download", "download", "触发下载"),
-    ("transfer", "transfer", "媒体整理"),
-    ("reorganize", "transfer", "媒体整理"),
-    ("plugin", "plugin", "插件调度"),
-    ("site", "site", "站点操作"),
-    ("workflow", "workflow", "工作流调度"),
-    ("task", "task", "定时任务"),
-    ("media", "media", "媒体库管理"),
-    ("notification", "message", "消息通知"),
-    ("message", "message", "消息通知"),
-)
 
 _TIB = 1024 ** 4
 _GIB = 1024 ** 3
@@ -123,7 +102,7 @@ class _TimedNightCandidate:
     凌晨值守候选事件的内部比较载体。
 
     :param dt: 发生本地时间
-    :param kind: 事件种类（transfer/download/agent_task）
+    :param kind: 事件种类（transfer/download）
     :param title: 脱敏作品标题
     :param poster_url: 作品海报地址
     """
@@ -142,14 +121,12 @@ class _NightAccumulator:
     :param hourly: 0 至 23 点每小时自动化计数
     :param night_transfers: 凌晨自动整理数
     :param night_downloads: 凌晨自动下载数
-    :param night_agent_runs: 凌晨 AI 定时任务数
     :param latest: 当前距当日零点偏移最晚的凌晨事件
     """
 
     hourly: list[int] = field(default_factory=lambda: [0] * 24)
     night_transfers: int = 0
     night_downloads: int = 0
-    night_agent_runs: int = 0
     latest: _TimedNightCandidate | None = None
 
     def record(
@@ -164,7 +141,7 @@ class _NightAccumulator:
         增量登记一次自动化事件的时间分布与凌晨值守候选。
 
         :param dt: 事件本地时间
-        :param kind: 事件种类（transfer/download/agent_task）
+        :param kind: 事件种类（transfer/download）
         :param title: 可选脱敏标题
         :param poster_url: 可选海报地址
         """
@@ -175,8 +152,6 @@ class _NightAccumulator:
             self.night_transfers += 1
         elif kind == "download":
             self.night_downloads += 1
-        elif kind == "agent_task":
-            self.night_agent_runs += 1
         candidate = _TimedNightCandidate(dt=dt, kind=kind, title=title, poster_url=poster_url)
         if self.latest is None or _night_sort_key(candidate) > _night_sort_key(self.latest):
             self.latest = candidate
@@ -188,7 +163,7 @@ class _NightAccumulator:
         :return: 深夜值守统计结果
         """
         all_events = sum(self.hourly)
-        night_total = self.night_transfers + self.night_downloads + self.night_agent_runs
+        night_total = self.night_transfers + self.night_downloads
         night_ratio = round(night_total / all_events, 4) if all_events > 0 else 0.0
         latest_event: AnnualReportNightEvent | None = None
         if self.latest is not None:
@@ -205,7 +180,6 @@ class _NightAccumulator:
             night_ratio=night_ratio,
             night_transfers=self.night_transfers,
             night_downloads=self.night_downloads,
-            night_agent_runs=self.night_agent_runs,
             latest_event=latest_event,
         )
 
@@ -648,22 +622,6 @@ def _label_channel(code: str | None) -> str:
     return _CHANNEL_LABELS.get(raw.lower(), raw)
 
 
-def _normalize_agent_tool(tool_name: str) -> tuple[str, str]:
-    """
-    将 AI 助手工具名归一化为白名单规范能力键与中文标签，屏蔽外部 MCP 私有服务名。
-
-    :param tool_name: 工具原始名称
-    :return: ``(canonical_code, label)`` 脱敏二元组
-    """
-    lowered = tool_name.strip().lower()
-    if lowered.startswith("mcp_"):
-        return ("external_tool", "智能代办")
-    for token, canonical_code, label in _AGENT_TOOL_PREFIX_RULES:
-        if token in lowered:
-            return (canonical_code, label)
-    return ("external_tool", "智能代办")
-
-
 def _normalize_media_type(raw: str | None) -> str:
     """
     统一媒体类型文本为电影、电视剧、音乐或其他。
@@ -807,8 +765,6 @@ class AnnualReportService:
         window_end = year_end if is_final else min(year_end, now_naive + timedelta(seconds=1))
         exact_end = max(window_start, window_end)
 
-        window_start_aware = window_start.replace(tzinfo=target_tz) if target_tz else window_start.astimezone()
-        window_end_aware = exact_end.replace(tzinfo=target_tz) if target_tz else exact_end.astimezone()
 
         start_text = f"{year}-01-01 00:00:00"
         end_text = f"{year + 1}-01-01 00:00:00"
@@ -818,11 +774,6 @@ class AnnualReportService:
             start_text=start_text,
             end_text=end_text,
             exact_end_text=exact_end_text,
-            # AgentInvocation 按 UTC ISO-8601 落库，SQL 区间前后各宽 1 天后再按本地时区精确裁剪。
-            invocation_start_text=f"{year - 1}-12-31T00:00:00",
-            invocation_end_text=f"{year + 1}-01-02T00:00:00",
-            window_start_ts=window_start_aware.timestamp(),
-            window_end_ts=window_end_aware.timestamp(),
         )
 
         night_acc = _NightAccumulator()
@@ -840,9 +791,6 @@ class AnnualReportService:
                 if dt is not None and window_start <= dt < window_end:
                     download_acc.add(dt, download_fact, night_acc)
 
-        timed_agent_runs = self._filter_agent_runs(summary.agent_task_runs, window_start, window_end, target_tz)
-        for run_dt in timed_agent_runs:
-            night_acc.record(dt=run_dt, kind="agent_task")
 
         companion = self._build_companion(summary.earliest_record_candidates, now_naive, target_tz)
         overview = transfer_acc.build_overview(
@@ -854,9 +802,6 @@ class AnnualReportService:
         ecosystem = self._build_ecosystem(
             summary=summary,
             download_acc=download_acc,
-            timed_agent_runs_count=len(timed_agent_runs),
-            window_start=window_start,
-            window_end=window_end,
             target_tz=target_tz,
             plugin_name_resolver=self._plugin_name_resolver,
             plugin_state_resolver=self._plugin_state_resolver,
@@ -893,28 +838,6 @@ class AnnualReportService:
             verdict=verdict,
         )
 
-    @staticmethod
-    def _filter_agent_runs(
-        runs: tuple[AgentTaskRunFact, ...],
-        start: datetime,
-        end: datetime,
-        target_tz: tzinfo | None,
-    ) -> list[datetime]:
-        """
-        解析并筛出落在统计窗口内的 AI 定时任务成功执行时间。
-
-        :param runs: 原始运行记录集合
-        :param start: 窗口起点（含）
-        :param end: 窗口终点（不含）
-        :param target_tz: 目标本地时区
-        :return: 执行时间列表
-        """
-        result: list[datetime] = []
-        for fact in runs:
-            dt = _parse_local_datetime(fact.started_at, target_tz=target_tz)
-            if dt is not None and start <= dt < end:
-                result.append(dt)
-        return result
 
     @staticmethod
     def _build_companion(
@@ -949,19 +872,15 @@ class AnnualReportService:
         *,
         summary: AnnualReportSummarySnapshot,
         download_acc: _DownloadAccumulator,
-        timed_agent_runs_count: int,
-        window_start: datetime,
-        window_end: datetime,
         target_tz: tzinfo | None,
         plugin_name_resolver: Callable[[str], str | None] | None = None,
         plugin_state_resolver: Callable[[str], bool | None] | None = None,
     ) -> AnnualReportEcosystem:
         """
-        汇总 AI 助手搭档、主力下载器、下单渠道、消息汇报、MCP 接入与插件生态。
+        汇总 主力下载器、下单渠道、消息汇报与插件生态。
 
         :param summary: 轻量汇总快照
         :param download_acc: 下载流式累加器
-        :param timed_agent_runs_count: 窗口内 AI 定时任务成功运行数
         :param window_start: 窗口起点（含）
         :param window_end: 窗口终点（不含）
         :param target_tz: 目标本地时区
@@ -969,14 +888,6 @@ class AnnualReportService:
         :param plugin_state_resolver: 可选插件业务启用状态解析回调
         :return: 生态统计对象
         """
-        agent = _build_agent_summary(
-            chats=summary.agent_chats,
-            invocations=summary.agent_invocations,
-            task_runs_count=timed_agent_runs_count,
-            start=window_start,
-            end=window_end,
-            target_tz=target_tz,
-        )
 
         top_downloaders = _top_share_items(download_acc.downloaders, limit=1)
         top_channels = _top_share_items(download_acc.channels, limit=1)
@@ -992,14 +903,12 @@ class AnnualReportService:
         )
 
         return AnnualReportEcosystem(
-            agent=agent,
             top_downloader=top_downloaders[0] if top_downloaders else None,
             top_channel=top_channels[0] if top_channels else None,
             messages_sent=max(0, summary.messages.sent_count),
             messages_received=max(0, summary.messages.received_count),
             plugins_enabled=len(active_plugins),
             oldest_plugin=oldest_plugin,
-            mcp_active_clients=max(0, summary.mcp_active_clients),
         )
 
     @staticmethod
@@ -1070,14 +979,6 @@ def _collect_highlights(
                 key="transfer_bytes",
                 label="全年自动搬运体量",
                 value=_format_bytes(overview.transfer_bytes),
-            )
-        )
-    if ecosystem.mcp_active_clients > 0:
-        highlights.append(
-            AnnualReportHighlight(
-                key="mcp_clients",
-                label="MCP 外部智能体接入",
-                value=f"{ecosystem.mcp_active_clients} 个活跃客户端",
             )
         )
     if summary.workflow.total_runs > 0:
@@ -1180,18 +1081,6 @@ def _pick_easter_egg(
             tag="仓鼠本色",
             text=f"今年自动搬运的数据，约等于默默填满了 {disks} 块 4TB 硬盘。",
         )
-    top_channel = ecosystem.top_channel
-    if ecosystem.agent.sessions >= 15 or (
-        top_channel is not None
-        and top_channel.name != "WebUI"
-        and top_channel.ratio >= 0.7
-        and overview.downloads_total >= 30
-    ):
-        return AnnualReportEasterEgg(
-            key="voice_command",
-            tag="动口不动手",
-            text="动动嘴皮就管好了整座片库，连 Web 后台都懒得常开。",
-        )
     if overview.transfers_total >= 100 and overview.transfer_success_rate >= 0.99:
         rate_pct = overview.transfer_success_rate * 100
         return AnnualReportEasterEgg(
@@ -1206,66 +1095,6 @@ def _pick_easter_egg(
             text="刚刚启航的新舰长，自动化轨道已就位，2027 精彩才刚开始。",
         )
     return None
-
-
-def _build_agent_summary(
-    *,
-    chats: tuple[AgentChatFact, ...],
-    invocations: tuple[AgentInvocationFact, ...],
-    task_runs_count: int,
-    start: datetime,
-    end: datetime,
-    target_tz: tzinfo | None,
-) -> AnnualReportAgentSummary:
-    """
-    聚合窗口内的 AI 助手对话、工具执行与自主定时任务统计。
-
-    :param chats: 会话事实列表
-    :param invocations: 成功写工具调用事实列表
-    :param task_runs_count: 窗口内成功定时任务次数
-    :param start: 窗口起点（含）
-    :param end: 窗口终点（不含）
-    :param target_tz: 目标本地时区
-    :return: AI 助手年度摘要
-    """
-    sessions = 0
-    messages = 0
-    chat_channels: Counter[str] = Counter()
-    for chat in chats:
-        dt = _parse_local_datetime(chat.updated_at, target_tz=target_tz)
-        if dt is not None and start <= dt < end:
-            sessions += 1
-            messages += max(0, chat.message_count)
-            chat_channels[_label_channel(chat.channel)] += 1
-
-    tool_counter: Counter[tuple[str, str]] = Counter()
-    invocations_succeeded = 0
-    for inv in invocations:
-        dt = _parse_local_datetime(inv.updated_at, target_tz=target_tz)
-        if dt is not None and start <= dt < end:
-            invocations_succeeded += 1
-            tool_counter[_normalize_agent_tool(inv.tool_name)] += 1
-
-    top_tools: list[AnnualReportAgentTool] = [
-        AnnualReportAgentTool(
-            name=canonical_code,
-            label=label,
-            count=count,
-        )
-        for (canonical_code, label), count in tool_counter.most_common(3)
-    ]
-
-    top_channel = chat_channels.most_common(1)[0][0] if chat_channels else None
-    enabled = sessions > 0 or invocations_succeeded > 0 or task_runs_count > 0
-    return AnnualReportAgentSummary(
-        enabled=enabled,
-        sessions=sessions,
-        messages=messages,
-        top_channel=top_channel,
-        invocations_succeeded=invocations_succeeded,
-        top_tools=top_tools,
-        task_runs_succeeded=task_runs_count,
-    )
 
 
 def _is_plugin_active(

@@ -17,8 +17,6 @@ import pytest
 
 from app.adapters.network import browser
 from app.adapters.system.host import OwnedProcessTree
-from app.agent.terminal.ownership import TerminalScope
-from app.agent.tools.impl.browse_webpage import BrowseWebpageTool
 from app.runtime.browser import BrowserCapacity, BrowserQueueCancelledError, browser_request
 from app.startup.initializers import modules as modules_initializer
 from app.startup.initializers import plugins as plugins_initializer
@@ -520,23 +518,6 @@ def test_browser_disconnect_returns_capacity_without_context_close(provider):
     context.close()
 
 
-def test_closed_agent_owner_does_not_launch_after_wait(provider):
-    """
-    Agent 等待过程中所属任务封口后，不得再创建页面或占用新的实例名额。
-    """
-    first = provider.module.launch()
-    owner = TerminalScope("test", "queued", "conversation")
-    helper = browser.BrowserSessionHelper()
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        pending = executor.submit(helper.with_session, "queued", lambda state: state, owner=owner)
-        _until(lambda: provider.capacity.waiting == 1)
-        owner.seal()
-        with pytest.raises(BrowserQueueCancelledError):
-            pending.result(timeout=3)
-    assert len(provider.created) == 1
-    first.close()
-
-
 @pytest.mark.asyncio
 async def test_waiting_sessions_cannot_starve_current_browser_actions(provider):
     """
@@ -763,27 +744,6 @@ def test_startup_shutdown_reports_browser_owner_that_did_not_stop(provider, monk
     monkeypatch.setattr(browser, "close_browser_instances", lambda: False)
     with pytest.raises(RuntimeError, match="监控线程尚未退出"):
         modules_initializer.close_browser_sessions()
-
-
-@pytest.mark.asyncio
-async def test_agent_tool_cancellation_reaches_waiting_browser_thread(provider):
-    """
-    浏览器工具的异步调用取消后，受保护的同步工作线程也会撤销队列请求。
-    """
-    first = provider.module.launch()
-    tool = BrowseWebpageTool(session_id="cancelled-tool", user_id="test")
-    pending = asyncio.create_task(tool._run_browser_action(
-        browser_action="goto", url="https://example.com", selector=None, ref=None,
-        value=None, script=None, content_type="text", timeout=30, cookies=None,
-        user_agent=None, session_key="cancelled-tool", tab_index=None, allow_private_network=False,
-    ))
-    await _until_async(lambda: provider.capacity.waiting == 1)
-    pending.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await pending
-    await _until_async(lambda: provider.capacity.waiting == 0)
-    first.close()
-    assert len(provider.created) == 1
 
 
 @pytest.mark.parametrize("method", ["action", "get_page_source"])

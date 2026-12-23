@@ -14,7 +14,6 @@ curl -fsSL https://raw.githubusercontent.com/jxxghp/MoviePilot/v3/scripts/bootst
 - 自动检查并尽量安装 `git`、`curl`、`uv 0.12.5+` 和 `Python 3.14+`
 - 克隆 `MoviePilot`
 - 安装后端依赖
-- 编译并验证 Agent 中文全文索引扩展；缺少编译器或 SQLite 扩展能力时明确告警并保留检索回退
 - 按当前仓库 `version.py` 中的 `FRONTEND_VERSION` 下载对应前端 release 的 `dist.zip`
 - 下载 `MoviePilot-Resources` 主分支资源
 - 将 `resources.v3/*` 同步到后端 `app/application/site/`
@@ -88,7 +87,6 @@ moviepilot help init
 moviepilot help setup
 moviepilot help uninstall
 moviepilot help update
-moviepilot help agent
 moviepilot help config
 moviepilot help config set
 moviepilot help database
@@ -107,7 +105,6 @@ moviepilot config describe API_TOKEN
 
 ```text
 moviepilot install deps
-moviepilot install cjk
 moviepilot install frontend
 moviepilot install resources
 moviepilot init
@@ -119,7 +116,6 @@ moviepilot update all
 moviepilot startup enable
 moviepilot startup disable
 moviepilot startup status
-moviepilot agent
 moviepilot start
 moviepilot stop
 moviepilot restart
@@ -144,23 +140,6 @@ moviepilot commands
 ```
 
 ## 安装命令
-
-Agent 中文全文索引扩展会随 `install deps`、`setup` 和后端更新安装到所选 venv 的
-`lib/moviepilot/libfts5_cjk.so`。重复安装先校验源码、架构和实际加载能力，无变化时不重复编译。
-一键安装会尝试准备 Linux C 编译器；手动安装需要预先准备 `build-essential`（Debian/Ubuntu）、
-Xcode Command Line Tools（macOS）或 MSVC/MinGW（Windows），且 Python 的 SQLite 支持扩展加载。
-
-已有环境可以单独补装或检查，不必重新安装所有依赖：
-
-```shell
-moviepilot install cjk
-moviepilot install cjk --venv /path/to/venv
-moviepilot install cjk --venv /path/to/venv --check
-```
-
-检查会在内存库中验证“订阅”两字搜索。失败返回非零退出码并显示原因；自动依赖安装中的
-扩展失败只告警，保留 trigram/LIKE 回退。扩展就绪后历史消息在后台分批建索引，
-实际 `session_search` 的 `search_path="cjk"` 表示该次查询已使用中文索引。
 
 安装后端依赖：
 
@@ -253,14 +232,6 @@ moviepilot setup --config-dir /path/to/moviepilot-config
   默认 `SQLite`
   可切换为 `PostgreSQL`，并填写主机、端口、数据库名、用户名、密码
 - 默认下载目录与媒体库目录
-- AI Agent
-  可按需启用，并配置 `LLM_PROVIDER`、`LLM_MODEL`、`LLM_API_KEY`、`LLM_BASE_URL`
-  与 `LLM_WEB_SEARCH_MODE`。联网搜索支持 MoviePilot 本地搜索、模型服务端搜索、
-  服务端优先自动回退与完全关闭；服务端模式仅在当前模型目录声明支持时生效。
-  向导会尝试读取当前提供商的模型目录；目录服务不可用时仍可手动输入模型 ID。
-  Google 新配置默认使用 `gemini-3.8-flash`，已有的 `LLM_MODEL` 配置继续保留。
-  当前可识别 OpenAI、Anthropic Claude、Google Gemini、xAI Grok 与 DeepSeek
-  官方端点已公布的服务端联网搜索能力，第三方兼容端点不会被自动误判。
 - 下载目录按下载器内部路径原样保存，可用于远程下载器和路径映射；向导不会在本机解析或创建它。
   媒体库目录是 MoviePilot 本地路径，向导会确保其存在。
   V3 的保存路径需位于已配置的下载目录内。Windows 下载目录可填写 `F:\downloads\qb`
@@ -276,22 +247,6 @@ moviepilot setup --config-dir /path/to/moviepilot-config
 - 下载器
 - 媒体服务器
 - 消息通知渠道
-
-内置目录保留官方模型服务、云平台，以及 OpenRouter、OpenCode 等知名聚合服务。
-Fireworks AI、Hugging Face、Meta Llama、Amazon Nova、Poe 等平台均作为正式提供商，
-可在设置页和安装向导中直接选择。
-需要接入自建网关或其他兼容服务时，按协议选择「OpenAI 兼容」
-（`LLM_PROVIDER=openai`）或「Anthropic 兼容」（`LLM_PROVIDER=anthropic-compatible`），
-填写模型 ID、API Key 和 Base URL。models.dev 只提供模型元数据，
-不会自动向提供商目录添加站点。
-
-`LLM_TEMPERATURE` 为可选配置，默认留空。设置页留空或清空配置后，LLM 请求不发送
-`temperature`，使用模型服务默认值；Google 原生运行时使用 SDK 的模型默认温度。
-显式填写 `0`、`1` 等数值仍按填写值发送。
-清空后保存、重新进入设置页及重启均保留这一语义。
-
-Gemini 3.8 Flash 不支持完全关闭思考，也不接受 `minimal`。选择“关闭思考”或“最小”时，
-使用该模型支持的最低级别 `low`；自动及其他思考级别按原设置处理。
 
 如果希望在自动化安装时直接预设超级管理员，也可以在一键安装脚本中透传：
 
@@ -386,25 +341,6 @@ moviepilot update all --skip-resources
 - 非 DEV 模式下，`update frontend` 会按当前仓库 `version.py` 中的 `FRONTEND_VERSION` 下载并替换前端 release
 - `update all` 会先更新后端，再按所选模式更新前端，默认也会同步资源文件
 - 更新前请先执行 `moviepilot stop`
-
-## Agent 命令
-
-直接给智能体发送一次请求：
-
-```shell
-moviepilot agent 帮我分析最近一次搜索失败的原因
-moviepilot agent --user-id admin 帮我检查当前下载器配置
-moviepilot agent --session cli-debug-1 帮我看看为什么没有自动整理
-moviepilot agent --new-session 帮我总结当前系统配置有什么明显问题
-```
-
-说明：
-
-- `moviepilot agent` 直接在本地环境里发起一次智能体请求
-- 请在独立 CLI 进程中执行；入口会装配正式数据、配置及 Agent/Chain 能力，完成后按依赖顺序关闭资源
-- 默认每次可自动创建新会话，也可以通过 `--session` 指定会话 ID
-- 使用相同用户和 `--session` 可在下一次 CLI 调用恢复持久化历史；模型异常或取消也会执行资源关闭
-- 使用前需要先正确配置 LLM 相关参数，并打开 `AI_AGENT_ENABLE`
 
 ## 服务管理命令
 

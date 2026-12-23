@@ -156,7 +156,6 @@ def test_invalid_known_event_returns_validation_errors_instead_of_raising() -> N
 
 @pytest.mark.parametrize("event_type,raw,field", [
     (EventType.PluginAction, {"plugin_id": "Demo", "custom": {"items": ["original"]}}, "custom"),
-    (ChainEventType.AgentLLMProvider, {"metadata": {"items": ["original"]}}, "metadata"),
 ])
 def test_dict_snapshot_detaches_nested_extension_data(event_type, raw, field) -> None:
     """

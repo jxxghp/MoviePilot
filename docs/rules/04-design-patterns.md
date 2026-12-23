@@ -95,7 +95,7 @@ class ExampleModule(_ModuleBase, _DownloaderBase):
 
 ## 2. Chain Orchestration Pattern
 
-**When to use:** Adding a new business workflow that is shared across multiple entrypoints (API endpoint, CLI, agent, scheduler, webhook). Chains coordinate modules, helpers, databases, events, and caches.
+**When to use:** Adding a new business workflow that is shared across multiple entrypoints (API endpoint, CLI, scheduler, webhook). Chains coordinate modules, helpers, databases, events, and caches.
 
 **Base class:** `ChainBase` in `app/chain/base.py`
 
@@ -152,7 +152,7 @@ eventmanager.send_event(EventType.TransferComplete, data_dict)
 
 **When to use:** Implementing table-oriented persistence behind an Application-owned
 Protocol. Never issue SQLAlchemy queries or construct Oper objects directly from
-chain, module, endpoint, Agent, scheduler, or workflow code.
+chain, module, endpoint, scheduler, or workflow code.
 
 **Convention:** Each SQLAlchemy model in `app/db/models/` has a corresponding `<Model>Oper` class in `app/db/oper/<model>.py` — the two packages mirror each other file for file, so the module name carries the entity and the package carries the role.
 

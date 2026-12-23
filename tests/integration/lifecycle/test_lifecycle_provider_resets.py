@@ -23,11 +23,6 @@ from app.adapters.web.security.access import (
 )
 from app.application import image as image_module
 from app.application import service as service_module
-from app.application.agenttask import (
-    configure_agent_task_execution,
-    get_agent_task_execution_service,
-    reset_agent_task_execution,
-)
 from app.application.chain.context import (
     configure_chain_runtime_context_provider,
     get_chain_runtime_context,
@@ -45,14 +40,6 @@ from app.application.image import (
     reset_wallpaper_providers,
 )
 from app.application.messaging import ingress as ingress_module
-from app.application.messaging.chat import (
-    configure_agent_chat_persistence,
-    configure_agent_chat_service,
-    get_configured_agent_chat_persistence,
-    get_configured_agent_chat_service,
-    reset_agent_chat_persistence,
-    reset_agent_chat_service,
-)
 from app.application.messaging.ingress import (
     configure_message_ingress_port,
     reset_message_ingress_port,
@@ -119,11 +106,6 @@ from app.runtime.extensions.service import (
 )
 from app.schemas.system import DownloaderConf
 from app.schemas.types import ModuleType, SystemConfigKey
-from app.startup.initializers import agent as agent_initializer_module
-from app.startup.initializers.agent import (
-    configure_agent_data_context,
-    reset_agent_data_context,
-)
 
 _MISSING = object()
 
@@ -171,11 +153,6 @@ def _exercise_direct_provider(
 @pytest.mark.parametrize(
     ("configure", "reset", "getter"),
     [
-        (
-            configure_agent_task_execution,
-            reset_agent_task_execution,
-            get_agent_task_execution_service,
-        ),
         (configure_auth_service, reset_auth_service, get_configured_auth_service),
         (
             configure_network_test_service,
@@ -199,7 +176,6 @@ def _exercise_direct_provider(
         ),
     ],
     ids=[
-        "agent-task",
         "auth",
         "network",
         "workflow",
@@ -216,52 +192,6 @@ def test_direct_provider_reset_contract(
     单对象 owner 在 reset 后稳定失败且新一代身份独立。
     """
     _exercise_direct_provider(configure, reset, getter)
-
-
-def test_agent_chat_provider_reset_contract() -> None:
-    """
-    Agent 会话查询和持久化端口可分别撤销并重新装配。
-    """
-    _exercise_direct_provider(
-        configure_agent_chat_service,
-        reset_agent_chat_service,
-        get_configured_agent_chat_service,
-    )
-    _exercise_direct_provider(
-        configure_agent_chat_persistence,
-        reset_agent_chat_persistence,
-        get_configured_agent_chat_persistence,
-    )
-
-
-def test_agent_data_context_reset_discards_cached_manager() -> None:
-    """
-    撤销 Agent 数据上下文时同步丢弃上一代 manager 缓存。
-    """
-    previous_context = agent_initializer_module._agent_data_context
-    previous_manager = agent_initializer_module._injected_agent_manager
-    first_context = object()
-    first_manager = object()
-    second_context = object()
-    second_manager = object()
-    try:
-        # 仅比较依赖代次的对象身份，使用不执行业务的占位对象或工厂。
-        configure_agent_data_context(first_context)  # type: ignore[arg-type]
-        agent_initializer_module._injected_agent_manager = first_manager
-
-        reset_agent_data_context()
-        reset_agent_data_context()
-        with pytest.raises(RuntimeError):
-            agent_initializer_module._get_injected_agent_manager()
-
-        # 仅比较依赖代次的对象身份，使用不执行业务的占位对象或工厂。
-        configure_agent_data_context(second_context)  # type: ignore[arg-type]
-        agent_initializer_module._injected_agent_manager = second_manager
-        assert agent_initializer_module._get_injected_agent_manager() is second_manager
-        assert agent_initializer_module._get_injected_agent_manager() is not first_manager
-    finally:
-        agent_initializer_module._agent_data_context = previous_context
-        agent_initializer_module._injected_agent_manager = previous_manager
 
 
 def test_user_lookup_reset_contract() -> None:

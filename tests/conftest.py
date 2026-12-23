@@ -262,7 +262,6 @@ def configure_plugin_system_services():
         build_token_runtime_config,
     )
     from app.startup.composition.subscription import (
-        async_rule_group_mutation_scope,
         delete_subscribe_scope,
         rule_group_mutation_scope,
         site_reference_mutation_scope,
@@ -310,12 +309,6 @@ def configure_plugin_system_services():
     from app.application.chain.context import (
         ChainRuntimeContext,
         configure_chain_runtime_context_provider,
-    )
-    from app.application.messaging.chat import (
-        AgentChatPersistenceService,
-        AgentChatService,
-        configure_agent_chat_persistence,
-        configure_agent_chat_service,
     )
     from app.application.messaging.message import MessageHelper, MessageQueueManager
     from app.application.module import configure_module_runtime
@@ -385,7 +378,6 @@ def configure_plugin_system_services():
                 clear_default_target=_clear_plugin_default_target,
                 runtime_declaration=_read_plugin_runtime_declaration,
             ),
-            tool_build_max_attempts=PluginManager.AGENT_TOOLS_BUILD_MAX_ATTEMPTS,
         )
 
     plugin_manager_module.configure_plugin_runtime_factory(build_test_plugin_runtime)
@@ -405,16 +397,6 @@ def configure_plugin_system_services():
     from app.workflow import WorkflowManager
 
     configure_workflow_runtime(lambda: WorkflowManager())
-    from app.application.agent import AgentDataContext
-    from app.application.agenttask import (
-        AgentTaskExecutionService,
-        configure_agent_task_execution,
-    )
-    from app.db.adapters.agent import (
-        SessionAgentTaskRepository,
-        TransactionalAgentTaskRepository,
-        TransactionalPluginDataRepository,
-    )
     from app.db.adapters.download import (
         TransactionalDownloadFailureRepository,
         TransactionalDownloadPendingRepository,
@@ -437,7 +419,6 @@ def configure_plugin_system_services():
         TransactionalWorkflowExecutionService,
         TransactionalWorkflowQueryRepository,
     )
-    from app.db.oper.agentchat import AgentChatOper
     from app.db.oper.downloadhistory import DownloadHistoryOper
     from app.db.oper.mediaserver import MediaServerOper
     from app.db.oper.message import MessageOper
@@ -592,52 +573,6 @@ def configure_plugin_system_services():
             )
         )
     )
-    from app.db.adapters.subscription import (
-        TransactionalSubscriptionHistoryRepository,
-    )
-
-    agent_chat_persistence = AgentChatPersistenceService(
-        repository=lambda session: AgentChatOper(session),
-        async_executor=database_executor,
-        sync_transaction=transaction_runner.sync,
-    )
-    agent_chat_service = AgentChatService(repository=AgentChatOper())
-    agent_task_repository = TransactionalAgentTaskRepository(SessionFactory)
-    agent_data_context = AgentDataContext(
-        chat=agent_chat_service,
-        chat_persistence=agent_chat_persistence,
-        tasks=agent_task_repository,
-        users=user_repository(),
-        sites=site_repository(),
-        subscriptions=subscription_repository,
-        subscription_mutation_scope=subscription_mutation_scope,
-        subscription_delete_scope=delete_subscribe_scope,
-        async_rule_group_mutation_scope=partial(
-            async_rule_group_mutation_scope,
-            system_config.publish_many,
-        ),
-        subscription_history=TransactionalSubscriptionHistoryRepository(
-            async_session=async_session_scope,
-        ),
-        transfer_history=transfer_history_repository,
-        transfer_execution=TransactionalTransferExecutionRepository(SessionFactory),
-        download_history=download_history_repository,
-        plugin_data=TransactionalPluginDataRepository(async_session_scope),
-    )
-    configure_agent_task_execution(
-        AgentTaskExecutionService(
-            repository=SessionAgentTaskRepository,
-            async_executor=database_executor,
-            sync_transaction=transaction_runner.sync,
-        )
-    )
-    configure_agent_chat_persistence(agent_chat_persistence)
-    configure_agent_chat_service(agent_chat_service)
-    from app.agent.tools.manager import moviepilot_tool_manager
-    from app.scheduler.facade import Scheduler
-
-    moviepilot_tool_manager.set_data_context(agent_data_context)
-    Scheduler().configure_agent_tasks(agent_task_repository)
     from app.adapters.external.plugin.client import (
         VERSION_BACKWARD_COMPATIBLE_FLAGS,
         PluginMarketClient,
@@ -667,14 +602,8 @@ def configure_plugin_system_services():
             install=lambda **_kwargs: (False, "测试环境未装配插件安装 Gateway"),
         )
     )
-    from app.agent.llm.gateway import register_llm_provider_runtime
-    from app.agent.llm.provider import LLMProviderManager
-    from app.agent.skills.registry import SkillHelper
-    from app.application.messaging.skill import register_skill_catalog_provider
     from app.startup.composition.site import configure_site_protocol_composition, reset_site_protocol_composition
 
-    register_skill_catalog_provider(lambda: SkillHelper())
-    register_llm_provider_runtime(lambda: LLMProviderManager())
     configure_site_protocol_composition()
     yield
     reset_site_protocol_composition()
@@ -895,12 +824,6 @@ def pytest_sessionfinish(session, exitstatus):
     :param session: 当前 pytest 会话，收尾失败时可修改其退出状态
     :param exitstatus: pytest 原始退出状态，当前实现直接读取 session.exitstatus
     """
-    try:
-        from app.agent.tools.base import shutdown_blocking_executors
-
-        shutdown_blocking_executors(cancel_futures=True)
-    except Exception as err:
-        _report_session_cleanup_error(session, "agent blocking executors", err)
 
     try:
         from app.runtime.thread import ThreadHelper
@@ -925,20 +848,6 @@ def pytest_sessionfinish(session, exitstatus):
             raise RuntimeError("log writer did not converge")
     except Exception as err:
         _report_session_cleanup_error(session, "logger manager", err)
-
-
-@pytest.fixture
-def terminal_scope():
-    """
-    为终端契约测试绑定固定宿主身份，并在退出时恢复原上下文。
-
-    :yields: 用户 terminal-test-owner、任务 terminal-test 和 test 类型组成的终端作用域
-    """
-    from app.agent.terminal.ownership import TerminalScope, bind_terminal_scope
-
-    scope = TerminalScope(user_id="terminal-test-owner", task_id="terminal-test", kind="test")
-    with bind_terminal_scope(scope):
-        yield scope
 
 
 @pytest.fixture(autouse=True)

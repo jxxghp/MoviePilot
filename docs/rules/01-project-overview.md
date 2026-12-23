@@ -11,7 +11,6 @@ MoviePilot is a self-hosted media automation platform targeting Chinese-language
 5. **Scraping** — fetches metadata (posters, descriptions, episode info) from TMDB, TheTVDB, Douban, and Bangumi.
 6. **Media Server Integration** — notifies and refreshes Emby, Jellyfin, or Plex after files are organized.
 7. **Messaging** — sends status notifications through Telegram, WeChat, Feishu, Slack, Discord, and other channels.
-8. **AI Agent** — provides a conversational agent interface (via MCP and LLM chain) for natural-language management tasks.
 
 ---
 
@@ -22,7 +21,7 @@ MoviePilot is a self-hosted media automation platform targeting Chinese-language
 | Path | Content |
 |---|---|
 | `app/` | FastAPI backend application |
-| `moviepilot` | Local CLI entrypoint (install, init, start, stop, update, agent) |
+| `moviepilot` | Local CLI entrypoint (install, init, start, stop, update) |
 | `app/api/endpoints/` | HTTP endpoint handlers |
 | `app/chain/` | Business orchestration layer |
 | `app/modules/` | Pluggable backend integrations (downloaders, media servers, etc.) |
@@ -32,17 +31,15 @@ MoviePilot is a self-hosted media automation platform targeting Chinese-language
 | `app/runtime/` | Config, events, logging, caching, concurrency, process state, extensions, and legacy compatibility |
 | `app/adapters/` | Cache, network, system, generated-resource, and named external-product adapters |
 | `app/runtime/extensions/` | Module, plugin, and configured-service lifecycle management |
-| `app/application/messaging/` | Messaging, interaction, and Agent-to-message capabilities (`interaction.py` contracts, `router.py` priority/callback dispatch, `site.py`/`subscribe.py`/`skill.py` command sessions, `media.py` media interaction state, `plugin.py` plugin input, `agent.py` agent choice bridge, `message.py` rendering and queue); not a public plugin SDK |
+| `app/application/messaging/` | Messaging and interaction (`interaction.py` contracts, `router.py` priority/callback dispatch, `site.py`/`subscribe.py` command sessions, `media.py` media interaction state, `plugin.py` plugin input, `message.py` rendering and queue); not a public plugin SDK |
 | `app/application/security/` | Authentication and access-control capabilities |
 | `app/application/` | Focused application services |
 | `app/sdk/` | Stable imports for plugins |
 | `app/runtime/compat/` | Virtual legacy import compatibility and DEBUG diagnostics |
 | `app/schemas/` | Pydantic request/response models and shared enums |
-| `app/agent/` | LLM Agent runtime, tools, middleware, and Skill lifecycle |
 | `app/workflow/` | Workflow engine |
 | `database/versions/` | Alembic migration scripts |
-| `docs/` | CLI, MCP/API, and development workflow documentation |
-| `skills/` | AI agent skills and associated scripts |
+| `docs/` | CLI, REST API, and development workflow documentation |
 | `tests/` | Pytest test suite |
 
 ### What Is NOT in This Repository
@@ -74,7 +71,6 @@ An alternative for users running from source. The `moviepilot` CLI handles insta
 | Media servers | Emby, Jellyfin, Plex, TrimMedia, Zspace, Ugreen |
 | Metadata sources | TMDB, TheTVDB, Douban, Bangumi, Fanart |
 | Message channels | Telegram, WeChat, WeChatClawBot, Feishu, Slack, Discord, VoceChat, Synology Chat, WebPush, QQBot |
-| LLM providers | OpenAI-compatible, Anthropic, and other configurable providers |
 
 ---
 
@@ -86,7 +82,6 @@ An alternative for users running from source. The `moviepilot` CLI handles insta
 | Transfer | The process of moving or hard-linking downloaded files into the organized media library |
 | Chain | A business orchestration class that coordinates multiple modules for a use case |
 | Module | A pluggable backend integration loaded by the module manager |
-| Skill | A packaged AI agent capability that can be invoked via the MCP interface |
 | SystemConfig | Runtime key-value configuration stored in the database and managed via `SystemConfigKey` |
 
 *Last Updated: 2026-08-14*

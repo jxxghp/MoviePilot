@@ -20,6 +20,24 @@ DatabaseProbe = Callable[[], Optional[str]]
 T = TypeVar("T")
 
 
+class AsyncUnitOfWork(Protocol):
+    """
+    普通业务异步写用例共用的最小事务端口。
+    """
+
+    async def commit(self) -> None:
+        """
+        提交当前请求事务。
+        """
+        ...
+
+    async def rollback(self) -> None:
+        """
+        回滚当前请求事务。
+        """
+        ...
+
+
 class AsyncDatabaseExecutor(Protocol):
     """
     让异步业务调用同步短事务而不阻塞事件循环。

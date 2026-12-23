@@ -191,7 +191,7 @@ def _parse_tmdb_media_type(raw_type: object) -> Optional[MediaType]:
     parsed = (
         raw_type
         if isinstance(raw_type, MediaType)
-        else MediaType.from_agent(str(raw_type or ""))
+        else MediaType.from_key(str(raw_type or ""))
     )
     return parsed if parsed in (MediaType.MOVIE, MediaType.TV) else None
 
@@ -1102,7 +1102,7 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
 
         保持下载链、消息入口和插件使用的公开签名，实际流程委托给内部执行阶段。
 
-        :param user_specified: 用户明确指定了这个种子（Web 界面、接口、智能助手，或消息交互中选中了具体资源）。
+        :param user_specified: 用户明确指定了这个种子（Web 界面、接口，或消息交互中选中了具体资源）。
             同一种子已在下载器中、本次目标文件之前被取消选择时，按用户这次的明确要求重新选中；
             自动流程（订阅、工作流、插件）保持默认值 False，尊重之前的取消
         """

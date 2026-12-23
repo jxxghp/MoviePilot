@@ -37,7 +37,6 @@ from app.runtime.stop import runtime_stop_state  # noqa: E402
 from app.runtime.tasks import TaskRegistry, configure_task_registry
 from app.runtime.topology import validate_process_topology
 from app.startup.composition.context import HostRuntime  # noqa: E402
-from app.startup.initializers.agent import stop_agent
 from app.startup.initializers.chain import init_chain_ports, reset_chain_ports  # noqa: E402
 from app.startup.initializers.command import init_command, restart_command, stop_command
 from app.startup.initializers.domain import configure_domain_dependencies
@@ -639,14 +638,6 @@ def build_lifecycle_components(app: FastAPI) -> tuple[LifecycleComponent, ...]:
             stop=stop_transfer_runtime,
             stop_order=52,
             stop_timeout_seconds=45,
-            stop_failure=LifecycleFailurePolicy.FAIL_FAST,
-        ),
-        LifecycleComponent(
-            name="AI智能体会话",
-            dependencies=("模块服务",),
-            stop=stop_agent,
-            stop_order=51,
-            stop_timeout_seconds=300,
             stop_failure=LifecycleFailurePolicy.FAIL_FAST,
         ),
         LifecycleComponent(

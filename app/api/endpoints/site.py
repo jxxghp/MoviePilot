@@ -65,9 +65,9 @@ from app.schemas.types import MediaType, SystemConfigKey
 router = ResponseAPIRouter()
 
 
-def _project_agent_site(site: Any, *, include_secrets: bool) -> dict[str, JsonData]:
+def _project_site(site: Any, *, include_secrets: bool) -> dict[str, JsonData]:
     """
-    构造旧 Agent 查询语义的站点安全投影，普通用户不返回认证凭据。
+    构造站点安全投影，普通用户不返回认证凭据。
     """
     projected: dict[str, JsonData] = {
         "id": site.id,
@@ -108,7 +108,7 @@ def _project_readable_site(
     """
     if current_user.is_superuser:
         return site
-    return _project_agent_site(site, include_secrets=False)
+    return _project_site(site, include_secrets=False)
 
 
 def _site_option(site: _SchemaSite) -> dict[str, JsonData]:
@@ -168,45 +168,6 @@ async def read_sites(
 
 
 @router.get(
-    "/agent",
-    summary="查询 Agent 可用站点",
-    response_model=List[_SchemaJsonObject],
-    openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True},
-)
-async def read_agent_sites(
-    response: Response = cast(Response, None),
-    status: Literal["active", "inactive", "all"] = "all",
-    name: Optional[str] = None,
-    query: SiteQueryService = Depends(get_site_query_service),
-    current_user: Any = Depends(require_web_operation_async("site.list")),
-    page: CompatiblePageParam = None,
-    count: CompatibleCountParam = None,
-) -> List[dict[str, JsonData]]:
-    """
-    按旧 Agent 过滤语义返回站点，非超级管理员自动剔除认证字段。
-    """
-    active_filter = None
-    if status == "active":
-        active_filter = True
-    elif status == "inactive":
-        active_filter = False
-    page, count = resolve_compatible_pagination(page, count)
-    if response is not None:
-        response.headers[COLLECTION_TOTAL_HEADER] = str(
-            await query.count_ordered(is_active=active_filter, name=name)
-        )
-    sites = await query.list_ordered(
-        is_active=active_filter,
-        name=name,
-        page=page,
-        count=count,
-    )
-    if not is_web_operation_allowed(current_user, "site.get"):
-        return [_site_option(site) for site in sites]
-    return [_project_agent_site(site, include_secrets=current_user.is_superuser) for site in sites]
-
-
-@router.get(
     "/media/{media_type}",
     summary="按媒体类型获取可搜索站点",
     response_model=List[_SchemaSiteOption | _SchemaSite],
@@ -224,7 +185,7 @@ async def read_sites_by_media_type(
     """
     获取支持指定媒体类型的已配置启用站点。
 
-    :param media_type: Agent 媒体类型名称或中文媒体类型
+    :param media_type: 英文媒体类型名称或中文媒体类型
     :param response: 用于写入分页总数的响应
     :param query: 站点查询服务
     :param current_user: 决定认证字段可见性的当前用户
@@ -232,7 +193,7 @@ async def read_sites_by_media_type(
     :param count: 每页最多返回的记录数
     :return: 按优先级排序的可搜索站点
     """
-    target_media_type = MediaType.from_agent(media_type)
+    target_media_type = MediaType.from_key(media_type)
     if not target_media_type:
         try:
             target_media_type = MediaType(media_type)
@@ -724,7 +685,7 @@ async def site_resource(
         raise HTTPException(status_code=400, detail="站点域名未配置")
     browse_mtype = None
     if mtype:
-        browse_mtype = MediaType.from_agent(mtype)
+        browse_mtype = MediaType.from_key(mtype)
         if not browse_mtype:
             try:
                 browse_mtype = MediaType(mtype)

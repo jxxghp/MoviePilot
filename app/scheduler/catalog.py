@@ -90,8 +90,6 @@ def _wallpaper_job_specs(
 
 
 # APScheduler 未提供类型注解，基类在 mypy 中是 Any
-# 自主 Agent 任务只需独立的有限触发容量；协程执行仍由原主循环和句柄 owner 托管。
-_AGENT_SCHEDULER_WORKERS = 2
 
 
 class _SchedulerThreadPoolExecutor(BasePoolExecutor):  # type: ignore[misc]
@@ -273,7 +271,6 @@ class SchedulerCatalogOwner(_SchedulerOwnerBase):
                 ),
                 JobSpec("subscribe_calendar_cache", "订阅日历缓存", services.cache_subscribe_calendar, "subscription"),
                 JobSpec("full_gc", "主动内存回收", self.full_gc, "runtime"),
-                JobSpec("agent_heartbeat", "智能体定时任务", self.agent_heartbeat, "agent"),
                 JobSpec("usage_report", "安装版本统计上报", MoviePilotServerHelper.report_usage, "server"),
                 *(
                     [JobSpec("system_update_check", "检查系统更新", system_update_manager.check_scheduled, "system")]
@@ -289,7 +286,6 @@ class SchedulerCatalogOwner(_SchedulerOwnerBase):
             timezone=config.timezone,
             executors={
                 "default": _SchedulerThreadPoolExecutor(config.scheduler_workers, "moviepilot-scheduler"),
-                "agent": _SchedulerThreadPoolExecutor(_AGENT_SCHEDULER_WORKERS, "moviepilot-scheduler-agent"),
             },
             job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": None},
         )
@@ -540,17 +536,6 @@ class SchedulerCatalogOwner(_SchedulerOwnerBase):
                 kwargs={"job_id": "full_gc"},
             )
 
-        # 智能体定时任务检查
-        if config.ai_agent_enable and config.ai_agent_job_interval:
-            self._scheduler.add_job(
-                self.start,
-                "interval",
-                id="agent_heartbeat",
-                executor="agent",
-                name="智能体定时任务",
-                hours=config.ai_agent_job_interval,
-                kwargs={"job_id": "agent_heartbeat"},
-            )
 
         # 安装版本统计上报
         if config.usage_statistic_share:
@@ -566,9 +551,6 @@ class SchedulerCatalogOwner(_SchedulerOwnerBase):
         # 初始化工作流服务
         self.init_workflow_jobs()
 
-        # 恢复 Agent 自主定时任务
-        if config.ai_agent_enable:
-            self.init_agent_task_jobs()
 
         # 初始化插件服务
         self.init_plugin_jobs()

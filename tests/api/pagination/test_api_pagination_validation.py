@@ -3,8 +3,6 @@
 """
 
 import asyncio
-import json
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -15,11 +13,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 
 from app.adapters.web.security.access import verify_token
-from app.api.dependencies.agent import get_agent_chat_service, get_message_query_service
 from app.api.dependencies.auth import get_current_active_user, get_current_active_user_async
 from app.api.dependencies.history import get_history_query_service
+from app.api.dependencies.notification import get_message_query_service
 from app.api.dependencies.subscription import get_subscription_query_service
-from app.api.endpoints import agent, history, message, subscribe
+from app.api.endpoints import history, message, subscribe
 from app.api.response import ResponseAPIRoute
 from app.application.messaging.message import MessageViewer
 from app.factory import (
@@ -44,7 +42,6 @@ def _build_pagination_test_app(*, fail_on_service_call: bool) -> tuple[FastAPI, 
     app.add_exception_handler(Exception, localized_unhandled_exception_handler)
 
     app.include_router(message.router, prefix="/api/v1/message")
-    app.include_router(agent.router, prefix="/api/v1/message/agent")
     app.include_router(history.router, prefix="/api/v1/history")
     app.include_router(subscribe.router, prefix="/api/v1/subscribe")
 
@@ -62,9 +59,6 @@ def _build_pagination_test_app(*, fail_on_service_call: bool) -> tuple[FastAPI, 
             list_history=AsyncMock(side_effect=guard_error),
             list_notifications=AsyncMock(side_effect=guard_error),
         )
-        agent_chat_service = SimpleNamespace(
-            list=AsyncMock(side_effect=guard_error),
-        )
         history_service = SimpleNamespace(
             list_download=AsyncMock(side_effect=guard_error),
             count_download=AsyncMock(side_effect=guard_error),
@@ -78,9 +72,6 @@ def _build_pagination_test_app(*, fail_on_service_call: bool) -> tuple[FastAPI, 
         message_service = SimpleNamespace(
             list_history=AsyncMock(return_value=[]),
             list_notifications=AsyncMock(return_value=[]),
-        )
-        agent_chat_service = SimpleNamespace(
-            list=AsyncMock(return_value=[]),
         )
         history_service = SimpleNamespace(
             list_download=AsyncMock(return_value=[]),
@@ -96,13 +87,11 @@ def _build_pagination_test_app(*, fail_on_service_call: bool) -> tuple[FastAPI, 
     app.dependency_overrides[get_current_active_user] = lambda: principal
     app.dependency_overrides[get_current_active_user_async] = lambda: principal
     app.dependency_overrides[get_message_query_service] = lambda: message_service
-    app.dependency_overrides[get_agent_chat_service] = lambda: agent_chat_service
     app.dependency_overrides[get_history_query_service] = lambda: history_service
     app.dependency_overrides[get_subscription_query_service] = lambda: subscription_service
 
     stubs = {
         "message": message_service,
-        "agent_chat": agent_chat_service,
         "history": history_service,
         "subscription": subscription_service,
     }
@@ -115,7 +104,6 @@ def _build_pagination_test_app(*, fail_on_service_call: bool) -> tuple[FastAPI, 
         "/api/v1/message/notification",
         "/api/v1/message/history",
         "/api/v1/message/web",
-        "/api/v1/message/agent/sessions",
         "/api/v1/history/download",
         "/api/v1/history/transfer",
         "/api/v1/subscribe/history/电影",
@@ -157,7 +145,6 @@ def test_database_paginated_endpoints_reject_non_positive_pagination_with_422(
     )
     stubs["message"].list_history.assert_not_awaited()
     stubs["message"].list_notifications.assert_not_awaited()
-    stubs["agent_chat"].list.assert_not_awaited()
     stubs["history"].list_download.assert_not_awaited()
     stubs["history"].list_transfer.assert_not_awaited()
     stubs["subscription"].list_history.assert_not_awaited()
@@ -180,7 +167,6 @@ def test_database_paginated_endpoints_preserve_defaults_and_large_transfer_page_
     with TestClient(app) as client:
         assert client.get("/api/v1/message/notification").status_code == 200
         assert client.get("/api/v1/message/history").status_code == 200
-        assert client.get("/api/v1/message/agent/sessions").status_code == 200
         assert client.get("/api/v1/history/download").status_code == 200
         assert client.get("/api/v1/history/transfer?page=1&count=1000").status_code == 200
         assert client.get("/api/v1/subscribe/history/电影").status_code == 200
@@ -198,8 +184,6 @@ def test_database_paginated_endpoints_preserve_defaults_and_large_transfer_page_
         count=20,
         viewer=MessageViewer(super_user=True, userid="1"),
     )
-    stubs["agent_chat"].list.assert_awaited_once()
-    assert stubs["agent_chat"].list.await_args.kwargs == {"page": 1, "count": 30}
     stubs["history"].list_download.assert_awaited_once_with(page=1, count=30)
     stubs["history"].list_transfer.assert_awaited_once_with(
         title=None,
@@ -289,9 +273,9 @@ def test_direct_calls_with_none_pagination_fall_back_to_endpoint_defaults(
     )
 
 
-def test_openapi_and_mcp_schema_declare_minimum_one_for_history_pagination() -> None:
+def test_openapi_schema_declares_minimum_one_for_history_pagination() -> None:
     """
-    验证 OpenAPI 与外部 MCP 输入合同为分页参数声明 minimum=1 且保留端点默认值。
+    验证 OpenAPI 输入合同为分页参数声明 minimum=1 且保留端点默认值。
     """
     app, _ = _build_pagination_test_app(fail_on_service_call=False)
     openapi = app.openapi()
@@ -299,7 +283,6 @@ def test_openapi_and_mcp_schema_declare_minimum_one_for_history_pagination() -> 
         "/api/v1/message/notification": (1, 20),
         "/api/v1/message/history": (1, 20),
         "/api/v1/message/web": (1, 20),
-        "/api/v1/message/agent/sessions": (1, 30),
         "/api/v1/history/download": (1, 30),
         "/api/v1/history/transfer": (1, 30),
         "/api/v1/subscribe/history/{mtype}": (1, 30),
@@ -321,25 +304,3 @@ def test_openapi_and_mcp_schema_declare_minimum_one_for_history_pagination() -> 
                 if isinstance(branch, dict)
             ]
             assert 1 in minimums, (path, field_name, schema)
-
-    from scripts.generate_agent_api_mcp_schema import generate_schema
-
-    stored_schema = json.loads(
-        (Path(__file__).parents[3] / "app/agent/policy/resources/api_mcp_schema.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    generated_schema = generate_schema()
-    stored_branches = {
-        item["properties"]["operation_id"]["const"]: item["properties"]["query"]
-        for item in stored_schema["oneOf"]
-        if item["properties"]["operation_id"].get("const")
-        in {"download.history.list", "transfer.history", "subscription.history"}
-    }
-    generated_branches = {
-        item["properties"]["operation_id"]["const"]: item["properties"]["query"]
-        for item in generated_schema["oneOf"]
-        if item["properties"]["operation_id"].get("const")
-        in {"download.history.list", "transfer.history", "subscription.history"}
-    }
-    assert stored_branches == generated_branches

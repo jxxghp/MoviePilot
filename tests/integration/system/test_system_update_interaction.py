@@ -13,7 +13,6 @@ import pytest
 
 from app.application.messaging import update as update_module
 from app.application.messaging.interaction import InteractionContext, scoped_interaction
-from app.application.messaging.router import has_pending_interaction
 from app.application.messaging.update import (
     SystemUpdateInteractionHandler,
     update_interaction_manager,
@@ -422,7 +421,6 @@ def test_update_session_and_callback_are_registered_in_message_router(monkeypatc
         source="telegram-main",
         username="tester",
     )
-    assert has_pending_interaction("10001", NotificationChannel.Telegram, "telegram-main") is True
     callback = Mock(return_value=True)
     monkeypatch.setattr(
         SystemChain,

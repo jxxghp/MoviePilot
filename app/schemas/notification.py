@@ -545,21 +545,6 @@ class ChannelCapabilityManager:
             },
             fallback_enabled=True,
         ),
-        NotificationChannel.WebAgent: ChannelCapabilities(
-            channel=NotificationChannel.WebAgent,
-            capabilities={
-                ChannelCapability.INLINE_BUTTONS,
-                ChannelCapability.CALLBACK_QUERIES,
-                ChannelCapability.MESSAGE_EDITING,
-                ChannelCapability.MARKDOWN,
-                ChannelCapability.RICH_TEXT,
-                ChannelCapability.IMAGES,
-                ChannelCapability.LINKS,
-                ChannelCapability.AUDIO_OUTPUT,
-                ChannelCapability.FILE_SENDING,
-            },
-            fallback_enabled=False,
-        ),
         NotificationChannel.QQ: ChannelCapabilities(
             channel=NotificationChannel.QQ,
             notification_text_format=NotificationTextFormat.MARKDOWN,

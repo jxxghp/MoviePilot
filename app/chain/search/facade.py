@@ -19,7 +19,6 @@ from app.chain.search.music import SearchMusicOwner
 from app.chain.search.pagination import SearchPaginationOwner
 from app.chain.search.plan import SearchPlanOwner
 from app.chain.search.provider import SearchProviderOwner
-from app.chain.search.recommend import SearchRecommendOwner
 from app.chain.search.result import SearchResultOwner
 from app.chain.search.site import SearchSiteOwner
 from app.chain.search.subtitle import SearchSubtitleOwner
@@ -54,7 +53,6 @@ class SearchChain(ChainBase):
     _RESULT_CACHE_KEY = "__search_result__"
     _SUBTITLE_RESULT_CACHE_KEY = "__subtitle_search_result__"
     _SEARCH_PARAMS_CACHE_KEY = "__search_params__"
-    _AI_INDICES_CACHE_KEY = "__ai_recommend_indices__"
 
     async def search_page_events(self, *, params: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
         """
@@ -146,49 +144,6 @@ class SearchChain(ChainBase):
     _should_continue_search_pages = SearchPaginationOwner._should_continue_search_pages
     _should_continue_subtitle_search_pages = staticmethod(SearchPaginationOwner._should_continue_subtitle_search_pages)
 
-    @property
-    def is_ai_recommend_enabled(self) -> bool:
-        """
-        经推荐 owner 的原始描述符读取启用状态，避免 Facade 属性递归。
-        """
-        descriptor = cast(
-            property,
-            SearchRecommendOwner.__dict__["is_ai_recommend_enabled"],
-        )
-        return cast(bool, descriptor.__get__(self, type(self)))
-
-    _calculate_recommend_request_hash = staticmethod(SearchRecommendOwner._calculate_recommend_request_hash)
-    _build_ai_recommend_status = SearchRecommendOwner._build_ai_recommend_status
-
-    def get_current_recommend_status_only(self) -> dict[str, Any]:
-        """
-        返回当前推荐状态，不改变推荐请求代际。
-        """
-        return SearchRecommendOwner.get_current_recommend_status_only(
-            cast(SearchRecommendOwner, self)
-        )
-
-    def get_recommend_status(
-        self,
-        filtered_indices: Optional[list[int]],
-        search_results_count: int,
-    ) -> dict[str, Any]:
-        """
-        按当前筛选条件返回推荐状态。
-        """
-        return SearchRecommendOwner.get_recommend_status(
-            cast(SearchRecommendOwner, self),
-            filtered_indices=filtered_indices,
-            search_results_count=search_results_count,
-        )
-
-    def cancel_ai_recommend(self) -> None:
-        """
-        委托推荐 owner 取消当前任务并清理推荐缓存。
-        """
-        SearchRecommendOwner.cancel_ai_recommend(
-            cast(SearchRecommendOwner, self)
-        )
 
     _build_search_keyword = staticmethod(SearchPlanOwner._build_search_keyword)
     _media_recognize_kwargs = staticmethod(SearchPlanOwner._media_recognize_kwargs)
@@ -232,26 +187,7 @@ class SearchChain(ChainBase):
         return await SearchCacheOwner.async_last_search_params(
             cast(SearchCacheOwner, self)
         )
-    _normalize_ai_indices = staticmethod(SearchRecommendOwner._normalize_ai_indices)
-    _extract_recommend_items = staticmethod(SearchRecommendOwner._extract_recommend_items)
-    _restore_original_indices = staticmethod(SearchRecommendOwner._restore_original_indices)
-    _invoke_recommend_llm = staticmethod(SearchRecommendOwner._invoke_recommend_llm)
 
-    def start_recommend_task(
-        self,
-        filtered_indices: Optional[list[int]],
-        search_results_count: int,
-        results: list[Any],
-    ) -> None:
-        """
-        委托推荐 owner 启动受代际保护的推荐任务。
-        """
-        SearchRecommendOwner.start_recommend_task(
-            cast(SearchRecommendOwner, self),
-            filtered_indices=filtered_indices,
-            search_results_count=search_results_count,
-            results=results,
-        )
 
     # 复用 owner 的方法描述符和完整运行时签名，避免重复维护身份搜索参数。
     search_by_id = cast(Callable[..., list[Context]], SearchMediaOwner.search_by_id)

@@ -20,8 +20,6 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     # 运行期由 __getattr__ 解析，模块 __dict__ 里并不存在这些名字；
     # 这里为静态检查补上真实类型，同时消掉 __all__ 的未定义告警。
-    from app.db.oper.agentchat import AgentChatOper
-    from app.db.oper.agenttask import AgentTaskOper
     from app.db.oper.downloadfailure import DownloadFailureOper
     from app.db.oper.downloadhistory import DownloadHistoryOper
     from app.db.oper.downloadpending import DownloadPendingOper
@@ -37,8 +35,6 @@ if TYPE_CHECKING:
 
 # 类名 -> 所在子模块。子模块名即实体名，与 app/db/models 对齐。
 _OPER_MODULES = {
-    "AgentChatOper": "agentchat",
-    "AgentTaskOper": "agenttask",
     "DownloadFailureOper": "downloadfailure",
     "DownloadHistoryOper": "downloadhistory",
     "DownloadPendingOper": "downloadpending",
@@ -79,8 +75,6 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
-    "AgentChatOper",
-    "AgentTaskOper",
     "DownloadFailureOper",
     "DownloadHistoryOper",
     "DownloadPendingOper",

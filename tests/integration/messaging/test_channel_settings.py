@@ -42,7 +42,7 @@ def test_channel_settings_http_contract(monkeypatch):
     monkeypatch.setattr(notification, "get_configured_system_config", lambda: source)
     monkeypatch.setattr(settings_endpoint, "get_configured_system_config", lambda: source)
     monkeypatch.setattr(notification, "get_channel_authorization",
-                        lambda: SimpleNamespace(connection_reference_counts=lambda _: (2, 3)))
+                        lambda: SimpleNamespace(connection_member_count=lambda _: 2))
     app = FastAPI()
     app.include_router(notification.router)
     app.include_router(settings_endpoint.router)
@@ -59,7 +59,7 @@ def test_channel_settings_http_contract(monkeypatch):
         assert "fixture-secret" not in form_response.text
         reference = client.get("/channels/fixture/references")
         assert reference.status_code == 200
-        assert reference.json()["data"] == {"member_count": 2, "task_count": 3}
+        assert reference.json()["data"] == {"member_count": 2}
         assert client.get("/channels/missing/references").status_code == 404
         assert client.get("/setting/ChannelSettings").status_code == 404
         legacy = client.get("/setting/Notifications")
@@ -193,8 +193,6 @@ async def test_slack_rotation_uses_confirmed_workspace_and_bot_after_old_token_e
     assert all(response.close.call_count == 1 for response in responses)
 
 
-
-
 @pytest.mark.asyncio
 async def test_credential_rotation_keeps_identity_and_pauses_when_unverifiable(monkeypatch):
     """
@@ -301,21 +299,6 @@ async def test_credential_rotation_keeps_identity_and_pauses_when_unverifiable(m
         configure_service_config_reader(previous_reader)
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 @pytest.mark.parametrize(
     "enabled,notify,interact,expected",
     [
@@ -333,11 +316,11 @@ async def test_shared_client_and_dispatch_obey_independent_switches(monkeypatch,
     """
     config = _Configuration([{
         "id": "tg", "type": "telegram", "name": "Telegram", "enabled": True,
-        "switchs": [MessageType.Agent.value],
+        "switchs": [MessageType.Manual.value],
     }])
     service = ChannelSettingsService(config)
     await service.edit_notification("tg", NotificationRouteEdit(
-        enabled=notify, message_types=(MessageType.Agent.value,), expected_revision=1,
+        enabled=notify, message_types=(MessageType.Manual.value,), expected_revision=1,
     ))
     await service.edit_interaction("tg", InteractionPolicyEdit(enabled=interact, expected_revision=1))
     await service.edit_connection("tg", ChannelConnectionEdit(name="Telegram", enabled=enabled, expected_revision=1))
@@ -365,7 +348,7 @@ async def test_shared_client_and_dispatch_obey_independent_switches(monkeypatch,
     monkeypatch.setattr(module, "_channel", NotificationChannel.Telegram)
     monkeypatch.setattr(module, "get_config", lambda _: projection)
 
-    event = Message(channel=NotificationChannel.Telegram, source="Telegram", mtype=MessageType.Agent, text="主动通知")
+    event = Message(channel=NotificationChannel.Telegram, source="Telegram", mtype=MessageType.Manual, text="主动通知")
     reply = Message(channel=NotificationChannel.Telegram, source="Telegram", userid="42", delivery_kind="reply", text="搜索结果")
     assert (projection.enabled, module.check_message(event, "Telegram"), module.check_message(reply, "Telegram")) == expected
 
@@ -403,14 +386,6 @@ def test_channel_settings_migration_writes_final_resources(tmp_path, monkeypatch
                 migration.downgrade()
     finally:
         engine.dispose()
-
-
-
-
-
-
-
-
 
 
 @pytest.mark.asyncio
@@ -464,3 +439,36 @@ async def test_wechat_app_edit_and_rotation_keep_identity_and_hide_credentials(m
                 rules=({"kind": "user", "target": address, "message_types": ["订阅"]},),
             ))
     assert source.state[SystemConfigKey.ChannelSettings]["connections"]["corp"]["provider_config"]["WECHAT_APP_SECRET"] == "fixture-new"
+
+
+@pytest.mark.parametrize("scopes,admission,remaining", [
+    (["agent_chat", "search"], "rules", ("search",)),
+    (["agent_chat", "schedule"], "manual", ()),
+])
+def test_legacy_retired_channel_scopes_are_removed_without_granting_access(scopes, admission, remaining):
+    """
+    旧库的智能体权限不扩大为普通权限；失去全部能力的自动规则回退人工审批，读取不改原记录。
+    """
+    from copy import deepcopy
+
+    from pydantic import ValidationError
+
+    from app.application.messaging.channel.settings import read_channel_resources
+    from app.schemas.channel import AdmissionRule
+
+    snapshot = read_channel_resources(None, [{
+        "id": "fixture", "name": "机器人", "type": "telegram", "enabled": True,
+        "config": {"TELEGRAM_TOKEN": "fixture-secret"},
+    }])
+    stored = snapshot.model_dump(mode="json")
+    policy = stored["interactions"]["fixture"]
+    policy["admission"] = "rules"
+    policy["admission_rules"] = [{"kind": "user", "target": "42", "scopes": scopes}]
+    original = deepcopy(stored)
+
+    actual = read_channel_resources(stored, None).interactions["fixture"]
+    assert actual.admission == admission
+    assert tuple(scope for rule in actual.admission_rules for scope in rule.scopes) == remaining
+    assert stored == original
+    with pytest.raises(ValidationError):
+        AdmissionRule(kind="user", target="42", scopes=("agent_chat",))

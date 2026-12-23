@@ -1888,13 +1888,6 @@ class MessageQueueManager(metaclass=SingletonClass):
         if send_callback:
             try:
                 message = kwargs.get("message")
-                if isinstance(message, Message) and message.delivery_kind == "task_result":
-                    from app.application.security.authorization import get_channel_authorization
-
-                    service = get_channel_authorization()
-                    if service is None:
-                        raise PermissionError("渠道授权服务不可用")
-                    message = kwargs["message"] = service.revalidate_task_result(message)
                 logger.info(f"发送消息：{kwargs}")
                 deliveries = message.collect_delivery_results() if isinstance(message, Message) else []
                 try:

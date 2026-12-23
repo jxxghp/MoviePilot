@@ -40,9 +40,9 @@ def _paginate_medias(medias: Sequence[Any], page: int, count: int) -> list[Any]:
 
 def _resolve_media_type(type_name: str) -> Optional[MediaType]:
     """
-    把 Agent 类型名或中文类型名解析为媒体类型。
+    把 英文类型名或中文类型名解析为媒体类型。
     """
-    mediatype = MediaType.from_agent(type_name)
+    mediatype = MediaType.from_key(type_name)
     if mediatype:
         return mediatype
     try:
@@ -198,7 +198,7 @@ async def douban_match_by_tmdb(
     超时或未命中都返回空结果，由页面静默降级为不展示评论区。
 
     :param tmdbid: TMDB 原生影视 ID
-    :param type_name: 媒体类型，支持中文类型名与 Agent 类型名
+    :param type_name: 媒体类型，支持中文类型名与 英文类型名
     :return: 对应的豆瓣条目；无对应条目时 douban_id 为空
     """
     mediatype = _resolve_media_type(type_name)

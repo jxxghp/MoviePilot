@@ -5,10 +5,6 @@ FastAPI 依赖兼容聚合入口。
 旧 SDK 在依赖拆分期间同步改动导入路径。
 """
 
-from app.api.dependencies.agent import (
-    get_agent_chat_service,
-    get_message_query_service,
-)
 from app.api.dependencies.auth import (
     get_auth_service,
     get_current_active_manage_user,
@@ -30,6 +26,7 @@ from app.api.dependencies.history import (
     get_transfer_history_lookup_service,
     get_transfer_history_mutation_command,
 )
+from app.api.dependencies.notification import get_message_query_service
 from app.api.dependencies.plugin import get_plugin_config_command
 from app.api.dependencies.site import (
     get_site_mutation_command,
@@ -52,7 +49,6 @@ from app.api.dependencies.workflow import (
 
 # 兼容聚合入口只显式列出既有 FastAPI 依赖，不向插件制造新的动态导出规则。
 __all__ = [
-    "get_agent_chat_service",
     "get_auth_service",
     "get_current_active_manage_user",
     "get_current_active_manage_user_async",

@@ -8,15 +8,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi import HTTPException
 
-from app.api.endpoints.recommend import (
-    agent_recommendations,
-    music_douban,
-    music_weekly,
-    source,
-    tmdb_movies,
-    tmdb_trending,
-    tmdb_tvs,
-)
+from app.api.endpoints.recommend import music_douban, music_weekly, source, tmdb_movies, tmdb_trending, tmdb_tvs
 from app.modules.themoviedb.tmdbapi import TmdbApi
 from app.modules.themoviedb.tmdbv3api.exceptions import TMDbException
 from app.schemas.event import RecommendMediaSource, RecommendSourceEventData
@@ -26,9 +18,6 @@ from app.schemas.event import RecommendMediaSource, RecommendSourceEventData
 @pytest.mark.parametrize(("endpoint", "kwargs"), [
     (music_weekly, {}),
     (music_douban, {}),
-    (agent_recommendations, {"source": "listenbrainz_chart"}),
-    (agent_recommendations, {"source": "listenbrainz_fresh"}),
-    (agent_recommendations, {"media_type": "music"}),
 ])
 async def test_disabled_music_recommend_api_rejects_before_chain(monkeypatch, endpoint, kwargs):
     """

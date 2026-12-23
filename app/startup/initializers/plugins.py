@@ -502,7 +502,6 @@ def build_plugin_runtime_graph(host: PluginRuntimeHost) -> PluginRuntime:
             runtime_declaration=_read_plugin_runtime_declaration,
             event_scope=storage_event_scope,
         ),
-        tool_build_max_attempts=PluginManager.AGENT_TOOLS_BUILD_MAX_ATTEMPTS,
     )
 
 

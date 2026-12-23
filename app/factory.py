@@ -3,7 +3,6 @@
 """
 
 import json
-from collections.abc import Mapping
 from typing import Any, Awaitable, Callable, cast
 
 from fastapi import FastAPI, Request, Response
@@ -19,7 +18,6 @@ from app.adapters.web.docs import install_api_docs_routes
 from app.adapters.web.health import install_health_routes
 from app.adapters.web.metrics import HttpMetricsMiddleware
 from app.adapters.web.plugin.routes import FastAPIDynamicRouteRegistry
-from app.adapters.web.priority import ExecutionPriorityMiddleware
 from app.adapters.web.security.access import (
     configure_token_codec,
     verify_apikey,
@@ -39,13 +37,6 @@ from app.runtime.settings import get_runtime_setting
 from app.runtime.version import get_app_version
 from app.schemas.exception import (
     PersistenceUnavailableError,
-)
-from app.schemas.mcp import McpJsonRpcError, McpJsonRpcErrorDetail
-from app.schemas.openai import (
-    AnthropicErrorDetail,
-    AnthropicErrorResponse,
-    OpenAIErrorDetail,
-    OpenAIErrorResponse,
 )
 from app.schemas.response import Response as ApiResponse
 from app.schemas.response import ValidationIssue
@@ -76,143 +67,6 @@ def _localize_exception_message(request: Request, message: str) -> str:
     )
 
 
-def _is_mcp_jsonrpc_request(request: Request) -> bool:
-    """
-    判断请求是否指向保持原生响应的 MCP JSON-RPC 根端点。
-    """
-    request_path = getattr(getattr(request, "url", None), "path", "")
-    return request_path.rstrip("/") == f"{get_runtime_setting('API_V1_STR')}/mcp"
-
-
-def _get_native_ai_protocol(request: Request) -> str | None:
-    """
-    识别需要保持原生错误体的 OpenAI 或 Anthropic 兼容请求。
-    """
-    request_path = getattr(getattr(request, "url", None), "path", "")
-    if request_path.startswith(f"{get_runtime_setting('API_V1_STR')}/openai/v1/"):
-        return "openai"
-    if request_path.startswith(f"{get_runtime_setting('API_V1_STR')}/anthropic/v1/"):
-        return "anthropic"
-    return None
-
-
-def _native_ai_error_response(
-        protocol: str,
-        status_code: int,
-        message: str,
-        headers: Mapping[str, str] | None = None,
-) -> JSONResponse:
-    """
-    按 OpenAI 或 Anthropic 兼容协议构造原生错误响应。
-    """
-    if protocol == "openai":
-        error_type = (
-            "authentication_error"
-            if status_code in {401, 403}
-            else "server_error"
-            if status_code >= 500
-            else "invalid_request_error"
-        )
-        return JSONResponse(
-            status_code=status_code,
-            content=OpenAIErrorResponse(
-                error=OpenAIErrorDetail(
-                    message=message,
-                    type=error_type,
-                    code=error_type,
-                )
-            ).model_dump(mode="json"),
-            headers=headers,
-        )
-
-    error_type = (
-        "authentication_error"
-        if status_code in {401, 403}
-        else "api_error"
-        if status_code >= 500
-        else "invalid_request_error"
-    )
-    return JSONResponse(
-        status_code=status_code,
-        content=AnthropicErrorResponse(
-            error=AnthropicErrorDetail(type=error_type, message=message)
-        ).model_dump(mode="json"),
-        headers=headers,
-    )
-
-
-def _mcp_jsonrpc_error_response(
-        status_code: int,
-        code: int,
-        message: str,
-        headers: Mapping[str, str] | None = None,
-) -> JSONResponse:
-    """
-    构造带 HTTP 状态码的 MCP JSON-RPC 原生错误响应。
-    """
-    return JSONResponse(
-        status_code=status_code,
-        content=McpJsonRpcError(
-            jsonrpc="2.0",
-            id=None,
-            error=McpJsonRpcErrorDetail(code=code, message=message),
-        ).model_dump(mode="json"),
-        headers=headers,
-    )
-
-
-def _protocol_validation_error_response(
-        request: Request,
-        exc: RequestValidationError,
-) -> JSONResponse | None:
-    """
-    为 OpenAI 与 Anthropic 兼容端点生成协议原生的参数错误响应。
-    """
-    errors = exc.errors()
-    first_error = errors[0] if errors else {}
-    location = ".".join(
-        str(item)
-        for item in first_error.get("loc", ())
-        if item not in {"body"}
-    )
-    message = str(first_error.get("msg") or "Invalid request parameters.")
-    native_ai_protocol = _get_native_ai_protocol(request)
-
-    if native_ai_protocol == "openai":
-        return JSONResponse(
-            status_code=422,
-            content=OpenAIErrorResponse(
-                error=OpenAIErrorDetail(
-                    message=message,
-                    type="invalid_request_error",
-                    param=location or None,
-                    code="invalid_request_error",
-                )
-            ).model_dump(mode="json"),
-        )
-    if native_ai_protocol == "anthropic":
-        if location:
-            message = f"{location}: {message}"
-        return JSONResponse(
-            status_code=422,
-            content=AnthropicErrorResponse(
-                error=AnthropicErrorDetail(
-                    type="invalid_request_error",
-                    message=message,
-                )
-            ).model_dump(mode="json"),
-        )
-    if _is_mcp_jsonrpc_request(request):
-        if location:
-            message = f"{location}: {message}"
-        return _mcp_jsonrpc_error_response(
-            status_code=422,
-            code=-32602,
-            message=message,
-        )
-    return None
-
-
 async def localized_http_exception_handler(
         request: Request,
         exc: HTTPException,
@@ -230,28 +84,6 @@ async def localized_http_exception_handler(
         request,
         public_error_message(_get_http_exception_message(exc.detail)),
     )
-    native_ai_protocol = _get_native_ai_protocol(request)
-    if native_ai_protocol:
-        return _native_ai_error_response(
-            protocol=native_ai_protocol,
-            status_code=exc.status_code,
-            message=message,
-            headers=exc.headers,
-        )
-    if _is_mcp_jsonrpc_request(request):
-        error_codes = {
-            400: -32600,
-            401: -32001,
-            403: -32001,
-            404: -32601,
-            409: -32009,
-        }
-        return _mcp_jsonrpc_error_response(
-            status_code=exc.status_code,
-            code=error_codes.get(exc.status_code, -32000),
-            message=message,
-            headers=exc.headers,
-        )
     return JSONResponse(
         status_code=exc.status_code,
         content=ApiResponse[None](success=False, message=message).model_dump(mode="json"),
@@ -287,9 +119,6 @@ async def localized_validation_exception_handler(
     :param exc: FastAPI 请求参数校验异常
     :return: 统一 JSON 错误响应
     """
-    protocol_response = _protocol_validation_error_response(request, exc)
-    if protocol_response is not None:
-        return protocol_response
 
     errors = [
         ValidationIssue(
@@ -324,19 +153,6 @@ async def localized_unhandled_exception_handler(
         f"API 请求发生未捕获异常: {exc}",
         exc_info=(type(exc), exc, exc.__traceback__),
     )
-    native_ai_protocol = _get_native_ai_protocol(request)
-    if native_ai_protocol:
-        return _native_ai_error_response(
-            protocol=native_ai_protocol,
-            status_code=500,
-            message="Internal server error.",
-        )
-    if _is_mcp_jsonrpc_request(request):
-        return _mcp_jsonrpc_error_response(
-            status_code=500,
-            code=-32603,
-            message="Internal error",
-        )
     message = (
         str(exc)
         if isinstance(exc, PostCommitEffectError)
@@ -410,10 +226,8 @@ def create_app() -> FastAPI:
         allow_credentials=allow_credentials,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-MoviePilot-Agent-Control", "X-MoviePilot-Agent-History"],
     )
     _app.add_middleware(CorrelationIdMiddleware)
-    _app.add_middleware(ExecutionPriorityMiddleware)
     _app.add_middleware(HttpMetricsMiddleware)
 
     @_app.middleware("http")

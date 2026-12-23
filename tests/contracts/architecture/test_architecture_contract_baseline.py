@@ -336,32 +336,6 @@ assert len(app.schemas.__all__) >= 400
     assert result.returncode == 0, result.stderr
 
 
-def test_agent_policy_root_import_does_not_eagerly_load_policy_submodules():
-    """
-    策略公共入口惰性导出，避免 orchestrator、registry 和 sanitizer 形成导入环。
-    """
-    script = """
-import sys
-import app.agent.policy
-
-assert not any(
-    name.startswith('app.agent.policy.')
-    for name in sys.modules
-)
-from app.agent.policy import ToolOrigin, sanitize_for_host
-
-assert ToolOrigin.AGENT_API.value == 'agent_api'
-assert sanitize_for_host({'token': 'secret'}) == {'token': '***'}
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        cwd=PROJECT_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert result.returncode == 0, result.stderr
 
 
 def test_doctor_and_monitor_roots_are_lazy_identity_preserving_facades(tmp_path):
@@ -452,18 +426,18 @@ def test_event_contract_baseline_covers_every_public_event_enum() -> None:
 
     assert set(events["event_index"]) == expected
     assert events["event_count"] == len(expected)
-    assert events["producer_call_count"] == 79
-    assert events["static_producer_call_count"] == 77
+    assert events["producer_call_count"] == 77
+    assert events["static_producer_call_count"] == 75
     assert events["dynamic_producer_count"] == 2
     assert events["invalid_producer_count"] == 0
-    assert events["producer_event_reference_count"] == 79
-    assert events["consumer_registration_count"] == 20
-    assert events["static_consumer_count"] == 19
+    assert events["producer_event_reference_count"] == 77
+    assert events["consumer_registration_count"] == 18
+    assert events["static_consumer_count"] == 17
     assert events["dynamic_consumer_count"] == 1
     assert events["invalid_consumer_count"] == 0
-    assert events["consumer_event_reference_count"] == 19
-    assert events["fact_count"] == 99
-    assert len({fact["fingerprint"] for fact in events["consumers"]}) == 20
+    assert events["consumer_event_reference_count"] == 17
+    assert events["fact_count"] == 95
+    assert len({fact["fingerprint"] for fact in events["consumers"]}) == 18
     assert all(
         not fact["caller"].startswith("app.plugins")
         for fact in (*events["producers"], *events["consumers"])

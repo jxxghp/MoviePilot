@@ -709,7 +709,7 @@ class TorrentsChain(ChainBase):
         # 站点级媒体类型，用于给缺少分类信息的 RSS 种子补充分类
         media_type_value = site.get("media_type")
         site_media_type = (
-            MediaType.from_agent(media_type_value)
+            MediaType.from_key(media_type_value)
             if isinstance(media_type_value, str) else None
         )
         ret_torrents: List[TorrentInfo] = []
@@ -801,7 +801,7 @@ class TorrentsChain(ChainBase):
         """
         # 音乐站点全站都是音乐资源，默认浏览入口已经覆盖
         media_type_value = site.get("media_type")
-        if isinstance(media_type_value, str) and MediaType.from_agent(media_type_value) == MediaType.MUSIC:
+        if isinstance(media_type_value, str) and MediaType.from_key(media_type_value) == MediaType.MUSIC:
             return []
         paths = (site.get("search") or {}).get("paths") or []
         if len(paths) <= 1:

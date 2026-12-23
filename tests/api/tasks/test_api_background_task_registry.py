@@ -4,12 +4,10 @@ API 后台任务必须进入宿主 TaskRegistry 的回归测试。
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
 
 from app.api.dependencies import subscription as subscription_dependencies
-from app.api.endpoints import anthropic, history, message, openai, site, subscribe, webhook
+from app.api.endpoints import message, site, subscribe, webhook
 from app.application.subscription.search import SubscribeSearchActor
-from app.runtime.loop import main_loop_registry
 from app.runtime.tasks import TaskRegistry
 
 
@@ -124,22 +122,6 @@ class _SubscriptionSearchTargets:
         assert username is None
         assert state == "R"
         return [11, 12]
-
-
-class _ProtocolManager:
-    """
-    提供兼容协议流结束时需要的最小 AgentManager 接口。
-    """
-
-    async def clear_session(self, **_kwargs) -> None:
-        """
-        模拟清理临时协议会话。
-        """
-
-    async def stop_current_task(self, _session_id: str) -> None:
-        """
-        模拟停止保留会话的当前任务。
-        """
 
 
 class _WebhookRequest:
@@ -327,158 +309,3 @@ def test_manual_subscription_search_uses_task_registry() -> None:
     assert run_args == ((11, 12),)
     assert run_kwargs == {}
     assert run_owner == "api.subscribe.search.run"
-
-
-def test_history_ai_redo_uses_task_registry() -> None:
-    """
-    单条历史 AI 重做应登记宿主任务并使用稳定 owner。
-    """
-    registry = _TaskRegistry()
-    loop = SimpleNamespace(is_running=lambda: True, is_closed=lambda: False)
-
-    with patch.object(main_loop_registry, "require", return_value=loop), patch.object(
-        history,
-        "_build_progress_output_callback",
-        return_value=lambda _text: None,
-    ) as build_callback:
-        history._start_ai_redo_task(
-            history_id=7,
-            prompt="整理记录",
-            progress_key="progress-7",
-            task_registry=registry,
-        )
-        build_callback.call_args.kwargs["submit"](asyncio.sleep(0))
-
-    assert registry.calls == [
-        (None, (), {"cancel_on_shutdown": True}, "api.history.ai_redo")
-    ]
-    assert build_callback.call_args.args[1] == {"history_id": 7}
-    assert registry.threadsafe_calls == [
-        (loop, "api.history.ai_redo.progress", True)
-    ]
-
-
-def test_history_progress_callback_uses_owned_threadsafe_submission() -> None:
-    """
-    历史 AI 输出进度应进入同一宿主登记器并保留 payload。
-    """
-    registry = _TaskRegistry()
-    progress = SimpleNamespace(update=AsyncMock())
-    loop = SimpleNamespace(is_running=lambda: True, is_closed=lambda: False)
-
-    callback = history._build_progress_output_callback(
-        progress,
-        {"history_id": 7},
-        submit=lambda coroutine: registry.submit_threadsafe(
-            coroutine,
-            loop=loop,
-            owner="api.history.ai_redo.progress",
-        ),
-    )
-    callback("正在分析")
-
-    progress.update.assert_called_once_with(
-        text="正在分析", data={"history_id": 7}
-    )
-    assert registry.threadsafe_calls == [
-        (loop, "api.history.ai_redo.progress", True)
-    ]
-
-
-def test_history_batch_ai_redo_uses_task_registry() -> None:
-    """
-    批量历史 AI 重做应登记宿主任务并区分批量 owner。
-    """
-    registry = _TaskRegistry()
-    loop = SimpleNamespace(is_running=lambda: True, is_closed=lambda: False)
-
-    with patch.object(main_loop_registry, "require", return_value=loop), patch.object(
-        history,
-        "_build_progress_output_callback",
-        return_value=lambda _text: None,
-    ) as build_callback:
-        history._start_batch_ai_redo_task(
-            history_ids=[7, 8],
-            prompt="批量整理",
-            progress_key="progress-batch",
-            task_registry=registry,
-        )
-        build_callback.call_args.kwargs["submit"](asyncio.sleep(0))
-
-    assert registry.calls == [
-        (None, (), {"cancel_on_shutdown": True}, "api.history.ai_redo_batch")
-    ]
-    assert build_callback.call_args.args[1] == {"history_ids": [7, 8]}
-    assert registry.threadsafe_calls == [
-        (loop, "api.history.ai_redo_batch.progress", True)
-    ]
-
-
-def test_openai_stream_uses_task_registry(monkeypatch) -> None:
-    """
-    OpenAI SSE Agent 执行应登记为请求级后台任务。
-    """
-
-    async def run_agent(**kwargs):
-        """
-        向协议队列写入一个增量后结束。
-        """
-        await kwargs["event_queue"].put("reply")
-        return "", []
-
-    monkeypatch.setattr(openai, "_run_managed_agent", run_agent)
-
-    async def scenario() -> None:
-        registry = _RunningTaskRegistry()
-        events = [
-            event
-            async for event in openai._stream_response(
-                manager=_ProtocolManager(),
-                session_id="session",
-                user_id="user",
-                username="tester",
-                prompt="hello",
-                images=[],
-                cleanup_session=True,
-                task_registry=registry,
-            )
-        ]
-
-        assert events[-1] == "data: [DONE]\n\n"
-        assert registry.owners == ["api.openai.stream"]
-
-    asyncio.run(scenario())
-
-
-def test_anthropic_stream_uses_task_registry(monkeypatch) -> None:
-    """
-    Anthropic SSE Agent 执行应登记为请求级后台任务。
-    """
-
-    async def run_agent(**kwargs):
-        """
-        向协议队列写入一个增量后结束。
-        """
-        await kwargs["event_queue"].put("reply")
-        return "", []
-
-    monkeypatch.setattr(anthropic, "_run_managed_agent", run_agent)
-
-    async def scenario() -> None:
-        registry = _RunningTaskRegistry()
-        events = [
-            event
-            async for event in anthropic._stream_anthropic_response(
-                manager=_ProtocolManager(),
-                session_id="session",
-                user_id="user",
-                prompt="hello",
-                images=[],
-                task_registry=registry,
-            )
-        ]
-
-        assert "event: message_stop" in events[-1]
-        assert registry.owners == ["api.anthropic.stream"]
-
-    asyncio.run(scenario())

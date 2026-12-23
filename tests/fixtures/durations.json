@@ -3,13 +3,9 @@
   "description": "Ubuntu/Python 3.14 coverage 日志中逐文件进度时间戳的耗时估算，含续行；仅记录至少 3 秒的文件并向上取整，其余文件使用 1 秒权重。不含架构门禁 job 运行的文件；用于分片均衡，不是性能或覆盖率基线。",
   "files": {
     "integration/modules/test_module_manager_capability_adapter.py": 38,
-    "agent/evaluation/test_agent_evaluation_runtime.py": 37,
     "api/response/test_api_response.py": 22,
     "startup/routers/test_router_aggregation.py": 20,
-    "agent/api/test_agent_api_lazy_imports.py": 16,
     "contracts/compatibility/test_chain_base_boundary.py": 14,
-    "agent/runtime/test_agent_lazy_runtime_boundary.py": 8,
-    "agent/evaluation/test_agent_evaluation_server.py": 7,
     "contracts/architecture/test_service_locator_gate.py": 7,
     "contracts/architecture/test_subscription_governance_scale.py": 7,
     "contracts/architecture/test_transfer_history_architecture.py": 7,
@@ -20,12 +16,10 @@
     "integration/lifecycle/test_optional_sdk_lazy_import.py": 5,
     "application/workflow/test_workflow_mutation_command.py": 5,
     "contracts/architecture/test_chain_layering.py": 5,
-    "agent/security/test_agent_subagent_permissions.py": 5,
     "contracts/compatibility/test_legacy_import_compat.py": 5,
     "monitor/snapshots/test_monitor_mount_isolation.py": 4,
     "contracts/architecture/test_data_locator_architecture.py": 4,
     "workflow/actions/test_workflow_invoke_plugin.py": 4,
-    "agent/api/test_agent_api_surface_audit.py": 4,
     "contracts/architecture/test_scheduler_architecture.py": 4,
     "integration/runtime/test_runtime_execution.py": 4,
     "modules/zspace/test_zspace_sync_items.py": 4,
@@ -33,7 +27,6 @@
     "contracts/architecture/test_task_ownership_gate.py": 4,
     "integration/runtime/test_host_runtime_context.py": 4,
     "integration/workflow/test_workflow_runtime_facade.py": 4,
-    "agent/tools/test_agent_tool_result_policy.py": 4,
     "integration/lifecycle/test_main_direct_execution.py": 4
   }
 }

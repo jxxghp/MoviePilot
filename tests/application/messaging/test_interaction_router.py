@@ -17,14 +17,8 @@ ensure_optional_stub("aioshutil")
 ensure_optional_stub("pyquery", PyQuery=object)
 
 from app.application.messaging.interaction import InteractionContext, InteractionDispatch
-from app.application.messaging.router import (
-    CallbackRoute,
-    InteractionRouter,
-    SessionRoute,
-    has_pending_interaction,
-)
+from app.application.messaging.router import CallbackRoute, InteractionRouter, SessionRoute
 from app.application.messaging.site import site_interaction_manager
-from app.application.messaging.skill import skill_interaction_manager
 from app.schemas.types import NotificationChannel
 
 
@@ -183,22 +177,3 @@ def _clear_pending_interactions():
         yield
     finally:
         site_interaction_manager.clear()
-        skill_interaction_manager.clear()
-
-
-@pytest.mark.usefixtures("_clear_pending_interactions")
-def test_has_pending_interaction_detects_real_sessions() -> None:
-    """
-    WebAgent 判断应覆盖真实交互会话管理器。
-    """
-    assert not has_pending_interaction("10001", NotificationChannel.Telegram, "telegram-test")
-
-    site_interaction_manager.create_or_replace(
-        user_id="10001",
-        command="/sites",
-        channel=NotificationChannel.Telegram,
-        source="telegram-test",
-        username="tester",
-    )
-    assert has_pending_interaction("10001", NotificationChannel.Telegram, "telegram-test")
-    assert not has_pending_interaction("10002", NotificationChannel.Telegram, "telegram-test")

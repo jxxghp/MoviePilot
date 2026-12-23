@@ -33,7 +33,6 @@ class ChannelPlatformBase:
     :ivar channel: 兼容通知渠道名称
     :ivar interaction: 是否提供认证交互入口
     :ivar cache_reconciliation: 是否拥有需对账的模块缓存
-    :ivar text_confirmation: 是否支持已存在的 Agent 确认文本入口
     :ivar attachment_schemes: 本模块解释的显式附件 URI scheme
     :ivar binding_fields: 历史业务账号绑定键，数据本身不授予权限
     :ivar capabilities_model: 无凭据的平台能力描述
@@ -63,7 +62,6 @@ class ChannelPlatformBase:
     channel: str = ""
     interaction: bool = False
     cache_reconciliation: bool = False
-    text_confirmation: bool = False
     attachment_schemes: tuple[str, ...] = ()
     binding_fields: tuple[str, ...] = ()
     capabilities_model: ChannelPlatformCapabilities = ChannelPlatformCapabilities()

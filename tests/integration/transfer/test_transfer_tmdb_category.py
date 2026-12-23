@@ -104,8 +104,6 @@ def test_transfer_stops_when_automatic_category_has_no_tmdb_result(monkeypatch) 
     chain.durable_event_writer = Mock()
     chain.runtime_config = SimpleNamespace(
         scrape_follow_tmdb=True,
-        ai_agent_enable=True,
-        ai_agent_retry_transfer=True,
     )
     chain.queue_failed_transfer_notification = Mock()
     chain._TransferChain__mark_torrent_completed_if_done = Mock()

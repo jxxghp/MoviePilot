@@ -1,13 +1,13 @@
 """
 命令工具服务门面。
 
-Agent 工具与 API 端点对命令注册表的操作统一经本模块调用，
+API 端点对命令注册表的操作统一经本模块调用，
 Command 实现由 startup 组合根在生命周期启动阶段注册，避免 application 层
 静态依赖顶层 command 模块。
 
 依赖方向：
 
-    agent.tools / api.endpoints -> application.commands <- startup（注册 Command 类）
+    api.endpoints -> application.commands <- startup（注册 Command 类）
 """
 
 from collections.abc import Callable

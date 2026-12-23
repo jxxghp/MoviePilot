@@ -89,16 +89,14 @@ UV_PROJECT_ENVIRONMENT="${MOVIEPILOT_WORKSPACE}/.venv-test" \
 未配置 key 时，SDK 会使用旧版免费内核；配置 `CLOAKBROWSER_LICENSE_KEY` 或显式传入 key
 时，仍可按上游规则选择最新或 Pro 内核。key 不应提交到仓库或写入公开日志。
 
-宿主 Agent、站点浏览器仿真、`app.sdk.browser` 与宿主加载的旧 CloakBrowser 插件共用实例队列：
+站点浏览器仿真、`app.sdk.browser` 与宿主加载的旧 CloakBrowser 插件共用实例队列：
 
 - `CLOAKBROWSER_MAX_CONCURRENCY` 默认 `3`，表示同时存活的独立浏览器实例数；多个独立进程仍需自行协调。
 - `CLOAKBROWSER_QUEUE_TIMEOUT` 默认 `60` 秒，超过等待上限会返回明确错误，不会终止其它任务。
 - `CLOAKBROWSER_OPERATION_TIMEOUT` 默认 `120` 秒，限制启动和单次原生浏览器操作；`CLOAKBROWSER_CLOSE_TIMEOUT` 默认 `5` 秒，限制关闭宽限。
-- 同一 Agent 浏览器会话的页面、标签及登录状态继续复用；实例未关闭时，包括等待模型响应期间，仍占用名额。
-  网页任务完成后应调用 `close_session`；确需跨轮保留页面时，可等待用户继续操作，连续空闲 15 分钟后兜底回收。
 - 插件使用完成后必须在 `finally` 中关闭返回对象，或直接使用 `app.sdk.browser` 提供的 `browser_context` / `browser_context_async`
   上下文管理器自动关闭并归还名额。关闭成功或底层 Browser 断开后归还名额；
-  关闭失败继续保留真实占用，Agent 会保留原线程与句柄供任务回收或全局关闭重试。
+  关闭失败继续保留真实占用。
 - 插件可通过 `app.sdk.browser` 的 `get_browser_queue_status()` 只读查看当前队列活跃数、排队深度与并发上限，
   并通过 `browser_request(cancelled=..., queue_timeout=...)` 或 `browser_context` / `browser_context_async` 的
   `cancelled` 与 `queue_timeout` 参数主动取消排队中的请求或收紧单次等待上限（取消时抛出 `BrowserQueueCancelledError`）。
@@ -388,20 +386,3 @@ Python 3.14 还会在平台支持时输出 C 栈；关闭 GIL 时只转储当前
 - [pip-audit](https://github.com/pypa/pip-audit)
 - [MoviePilot-Resources](https://github.com/jxxghp/MoviePilot-Resources)
 - [MoviePilot-Plugins](https://github.com/jxxghp/MoviePilot-Plugins)
-
-### Agent 历史消息索引验证
-
-独立消息库位于 Agent 运行目录，不参与主库 Alembic。使用临时运行目录运行 `tests/agent/memory/test_agent_recall_persistence.py`，不得用真实用户的 `state.db` 做索引破坏或重建测试。CJK tokenizer 保留 Hermes 原版源码及许可证于 `native/fts5_cjk/`；Docker 构建与 CLI 依赖安装使用该目录的 `install.py`，按本机架构编译并用目标解释器实际验证两字中文查询，安装到 `<sys.prefix>/lib/moviepilot/libfts5_cjk.so`。旧配置目录内的手工扩展作为加载回退；编译器要求和补装/检查命令见该目录 README。测试有本地 C 编译器时在临时目录构建，无编译器时只跳过原生扩展用例，不能宣称该分词路径已验证。常规 FTS5 与 trigram、短中文回退无需该扩展，扩展缺失或失效时索引状态会明确降级。独立 schema 版本不等于产品版本；后续新增主库升级脚本从 3.1.0 命名。
-
-### Agent 学习验证
-
-交互执行隔离、后台避让及超时配置见 [智能助手执行优先策略](agent-execution.md)。
-
-`tests/agent/memory/test_agent_learning_skills.py`、`tests/agent/memory/test_agent_learning_memory.py` 和
-`tests/agent/memory/test_agent_learning_review.py` 用临时目录与确定性模型核对 Hermes 学习契约，
-不访问实际 LLM 或个人记忆。匹配器、威胁模式和提示词的上游来源及 MIT 许可在
-`app/agent/learning/LICENSE.hermes`；不得以这些离线测试替代固定真实模型的效果评测。
-
-`tests/agent/security/test_agent_guardrail_controller.py` 保留 Hermes 原始循环规则的纯行为回归，
-`tests/agent/security/test_agent_guardrails.py` 使用真实 LangGraph 验证并行顺序、逐运行隔离、正常轮询、
-未知结果、尾部行动继续提示和流式停止交付。派生代码许可在 `app/agent/guardrails/LICENSE.hermes`。

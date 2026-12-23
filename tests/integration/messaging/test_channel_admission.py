@@ -51,8 +51,6 @@ def proof(policy):
     return AdmissionProof(policy.connection_id, policy.revision, "alice", "allowed-group", 1030)
 
 
-
-
 @pytest.mark.parametrize(("preference", "sender", "verified", "expected"), [
     ("off", "alice", True, False),
     ("all", "alice", False, True),
@@ -76,8 +74,6 @@ def test_channel_auto_download_uses_only_current_connection(monkeypatch, policy,
         assert MediaInteractionChain._should_auto_download(sender, "corp", NotificationChannel.Wechat) is expected
         assert not MediaInteractionChain._should_auto_download(sender, "other", NotificationChannel.Wechat)
         assert not MediaInteractionChain._should_auto_download(sender, "corp", NotificationChannel.Telegram)
-
-
 
 
 def test_group_callback_requires_current_authenticated_gateway(monkeypatch, policy):
@@ -298,4 +294,4 @@ def test_disabled_rules_and_open_admission_scope(policy, proof):
     assert not allowed_context_scopes(disabled, proof, "alice", 1000)
     assert not matches_auto_download(disabled, proof, "alice", 1000)
     open_policy = policy.model_copy(update={"admission": "open"})
-    assert allowed_context_scopes(open_policy, None, "anyone", 1000) == {"search", "subscribe", "download", "agent_chat"}
+    assert allowed_context_scopes(open_policy, None, "anyone", 1000) == {"search", "subscribe", "download"}

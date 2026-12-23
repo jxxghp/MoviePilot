@@ -151,7 +151,7 @@ def database_runtime_active() -> bool:
 
 def build_transactional_user_repository() -> TransactionalUserRepository:
     """
-    构造供 Chain、Agent 与进程级认证共享的短会话用户仓储。
+    构造供 Chain 与进程级认证共享的短会话用户仓储。
     """
     return TransactionalUserRepository(
         sync_session=SessionFactory,

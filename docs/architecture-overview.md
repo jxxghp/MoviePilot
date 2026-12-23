@@ -1,4 +1,4 @@
-# MoviePilot v3 后端架构总览
+# MoviePilot Lite 后端架构总览
 
 > 本文面向开发人员，以图文结合的方式说明 MoviePilot v3 的整体架构：分层结构、各核心包的职责、
 > 模块间调用关系、典型业务流程与启动生命周期。
@@ -15,20 +15,18 @@
 
 MoviePilot 覆盖影视与音乐媒体的自动化管理，实现**订阅、搜索、下载、文件整理、元数据刮削、
 媒体库刷新与消息通知**的全流程自动化。后端基于 FastAPI，前端基于 Vue 3（独立仓库），
-同时对外提供 REST API、MCP 工具调用端点（`/api/v1/mcp`）与 OpenAI / Anthropic 兼容协议端点，
-内置 AI Agent 支持自然语言操控系统。
+通过 REST API 对外提供业务能力。
 
 ```mermaid
 flowchart LR
     subgraph 外部["外部入口"]
         Web["Vue 3 前端"]
         Msg["消息渠道<br/>Telegram / WeChat / Slack ..."]
-        ExtAgent["外部智能体<br/>MCP / Skills"]
     end
 
     subgraph 后端["MoviePilot 后端（FastAPI）"]
-        API["REST API / MCP / 兼容协议"]
-        Core["核心引擎<br/>Chain / Application / Module / Plugin / Agent"]
+        API["REST API"]
+        Core["核心引擎<br/>Chain / Application / Module / Plugin"]
         Persist["持久化端口 / Oper"]
     end
 
@@ -37,14 +35,12 @@ flowchart LR
         DL["下载器<br/>qBittorrent / Transmission ..."]
         MS["媒体服务器<br/>Emby / Plex / Jellyfin ..."]
         Meta["元数据源<br/>TMDB / Douban / Bangumi ..."]
-        LLM["LLM 提供商"]
     end
 
     DB[("PostgreSQL / SQLite<br/>+ Alembic 迁移")]
 
     Web -->|HTTP| API
     Msg -->|Webhook / 轮询| Core
-    ExtAgent -->|JSON-RPC| API
     API --> Core
     Core -->|应用端口 / DB Adapter| Persist
     Persist --> DB
@@ -52,7 +48,6 @@ flowchart LR
     Core <--> DL
     Core <--> MS
     Core <--> Meta
-    Core <--> LLM
 ```
 
 ---
@@ -70,8 +65,7 @@ MoviePilot v3 以单向依赖的模块化单体为目标。历史包 `app/core`�
 ```mermaid
 flowchart TB
     subgraph 入口层["入口层 Entrypoints"]
-        ApiPkg["app/api<br/>REST / MCP 端点"]
-        AgentPkg["app/agent<br/>AI Agent 运行时"]
+        ApiPkg["app/api<br/>REST 端点"]
         Monitor["app/monitor<br/>目录监控"]
         Workflow["app/workflow<br/>工作流"]
         Scheduler["app/scheduler/<br/>定时任务职责包"]
@@ -107,7 +101,6 @@ flowchart TB
     end
 
     ApiPkg --> Chain
-    AgentPkg --> App
     Monitor --> Chain
     Workflow --> Chain
     Scheduler --> Chain
@@ -150,7 +143,7 @@ flowchart TB
 当前正式目标和已完成参考切片的持久化调用路径可概括为：
 
 ```text
-入口（API / Agent / CLI / Scheduler / Workflow）
+入口（API / CLI / Scheduler / Workflow）
         -> Chain 或 Application 用例
         -> 命名 Port / Protocol
         -> db/adapters 创建短生命周期 Session/UoW
@@ -158,9 +151,7 @@ flowchart TB
 ```
 
 Chain 的持久化能力由 `startup` 构造 `ChainRuntimeContext` 并在 `ChainBase` 实例化时显式注入；
-Agent manager、memory、tool 和 scheduler 共享同一个 `AgentDataContext`。原
-`app/application/chain/data.py`、`app/application/agentdata.py` 的进程级 getter 已删除，且不进入
-SDK/Compat。领域查询与写入继续使用 Application 所属的冻结 DTO/Port，具体实现只存在于
+领域查询与写入继续使用 Application 所属的冻结 DTO/Port，具体实现只存在于
 `db/adapters`，宿主生产代码不得恢复 raw Oper、`Any` factory 或数据服务 locator。
 需要跨进程恢复或 commit 后可靠执行的
 业务副作用进入 `app/application/outbox.py` 定义的 Outbox 端口，由
@@ -175,7 +166,6 @@ SDK/Compat。领域查询与写入继续使用 Application 所属的冻结 DTO/P
 |---|---|
 | 入口层 → Chain / Application / 注入 Port | 允许（按工作流复杂度选择；不得直接构造 Oper） |
 | Chain → Module | 仅允许通过 `run_module` 方法名分发，禁止直接 import 模块内部 |
-| Chain → Agent 实现 | 禁止；只能经 `app/application/agent.py` 门面 |
 | API / Chain → Workflow 实现 | 禁止；通过 `app/application/workflow.py` 用例门面 |
 | Application → Domain / Runtime / 注入的 Port | 允许；不得直接依赖具体 DB/Oper/Adapter |
 | DB Adapter → Application 持久化 Protocol / Oper / UoW | 允许；这是依赖倒置的实现方向 |
@@ -207,14 +197,13 @@ SDK/Compat。领域查询与写入继续使用 Application 所属的冻结 DTO/P
 | `app/application/chain/` | Chain 运行时上下文、跨领域数据端口和 durable event 命令；由组合根显式注入 Chain | `context.py`、`events.py` |
 | `app/application/subscription/` | 订阅深度冻结 DTO、typed query/write/staging Repository，以及新增、查询、变更、删除、媒体身份与搜索用例 | `contract.py`、`write.py`、`mutation.py`、`delete.py`、`identity.py`、`search.py` |
 | `app/application/plugin/` | 插件市场、安装、运行时端口、文件夹操作和动态路由用例；具体 FastAPI 路由适配器在 adapters 层 | `catalog.py`、`install.py`、`runtime.py`、`folders.py`、`routes.py` |
-| `app/application/messaging/` | 渠道回环入口、消息渲染/路由、命令交互会话、插件按钮回调、Agent 消息桥接 | `ingress.py`、`message.py`、`router.py`、`agent.py` |
+| `app/application/messaging/` | 渠道回环入口、消息渲染/路由、命令交互会话、插件按钮回调 | `ingress.py`、`message.py`、`router.py` |
 | `app/application/security/` | 认证、授权、Cookie、Passkey、OTP/二次认证、SSRF 与 URL/路径安全 | `auth.py`、`url.py`、`twofactor.py` |
 | `app/chain/` | 跨入口复用的用例编排：订阅、搜索、下载、整理、媒体、消息等 Chain | `subscribe/`、`search/`、`download/`、`transfer/` |
 | `app/modules/` | 可插拔后端：下载器、媒体服务器、元数据源、消息渠道、索引器、存储 | `qbittorrent/`、`emby/`、`telegram/`、`themoviedb/` |
 | `app/db/` | SQLAlchemy 模型、表级 Oper、会话/UoW 与 Application 持久化适配器；Model 只接受显式 Session，不拥有事务提交 | `models/`、`oper/`、`adapters/`、`uow.py` |
 | `app/schemas/` | Pydantic 传输模型、枚举（`ModuleType`、`EventType`、`SystemConfigKey` 等） | `types.py`、`context.py` |
 | `app/api/` | FastAPI 主端点、鉴权依赖、统一 `Response` 响应封装；动态插件端点不走此统一包装 | `apiv1.py`、`endpoints/`、`response.py` |
-| `app/agent/` | AI Agent：稳定 Manager 门面、会话/生命周期/后台任务 owner、单 Agent 编排器、运行时、工具、中间件、LLM、记忆、技能、策略及单轮临时证据 | `manager.py`、`session.py`、`lifecycle.py`、`tasks.py`、`orchestrator.py`、`evidence/` |
 | `app/startup/` | 唯一组合根：跨层装配、领域初始化、声明式生命周期排序与重启策略 | `composition/`、`initializers/`、`lifecycle/` |
 | `app/sdk/` | 面向新插件的稳定导入面（网络、缓存、日志、浏览器等）；`_legacy/` 只承载旧插件行为适配薄门面 | `network.py`、`browser.py`、`cache.py`、`_legacy/` |
 | `app/monitor/` | 源目录监控 → 触发整理 | `watcher.py`、`dispatcher.py` |
@@ -270,7 +259,7 @@ sequenceDiagram
     FastAPI->>Life: 收到停止信号
     Life->>Init: 按 stop_order 关停（与启动顺序独立）
     Note over Life,Init: 先封口停止信号、Scheduler 与 TaskRegistry
-    Life->>Init: 收敛工作流/命令/监控、Agent/整理、事件与插件服务
+    Life->>Init: 收敛工作流/命令/监控、整理、事件与插件服务
     Life->>Init: 事件屏障→插件→消息队列→模块→撤销注入端口
     Life->>Life: 关闭共享异步 HTTP 连接池
     Life->>Life: 关闭并释放当前 lifespan 的日志 writer
@@ -296,15 +285,13 @@ sequenceDiagram
   复用 `startup/composition/configuration.py` 的映射、快照加载与发布。`startup/composition/database.py`
   持有数据库 worker、兼容事务 runner、查询与插件持久化；`startup/composition/runtime.py` 是
   `HostRuntime`、全部命名领域 Runtime 和旧 `ApiDataPorts` 投影的唯一构造/发布 owner。它先构造
-  一份 frozen `RuntimeDependencies`，Agent、Chain 与 HostRuntime 复用同一仓储、transfer execution
+  一份 frozen `RuntimeDependencies`，Chain 与 HostRuntime 复用同一仓储、transfer execution
   ledger 和消息对象，导入阶段不启动数据库 worker 或消息队列；initializer 只保留顺序调用。
   `startup/composition/chain.py` 集中构造无参 Chain 兼容上下文及其持久化、事件、
   Outbox、消息和模块分发依赖，并延迟绑定旧 Transfer command 与壁纸 Chain，避免组合根导入环。
   `startup/composition/security.py` 统一装配认证、用户查询、PassKey 与 Web 访问
   provider，并把持久化工厂交给 runtime owner 投影为 `AuthenticationRuntime`；
-  `startup/composition/network.py` 统一装配网络应用端口；`startup/composition/agent.py` 构造并发布
-  唯一的 Agent 数据、会话持久化和自主任务对象，由 runtime owner 投影 `AgentChatRuntime`，
-  `HostRuntime`、工具管理器与 Scheduler 复用同一对象身份。`ApiDataPorts` 严格从同一 HostRuntime
+  `startup/composition/network.py` 统一装配网络应用端口。`ApiDataPorts` 严格从同一 HostRuntime
   字段投影，仅保留旧导入 ABI，
   不参与正式请求链路。
 - **安全模式**：`MOVIEPILOT_SAFE_MODE` 会跳过插件、定时器、监控器、命令与工作流，用于故障自救。
@@ -365,12 +352,12 @@ flowchart LR
 
 ### 5.2 Chain 模式：用例编排
 
-`app/chain/` 承载被 API、CLI、Agent、调度器、Webhook 等多入口共享的业务用例。
+`app/chain/` 承载被 API、CLI、调度器、Webhook 等多入口共享的业务用例。
 所有 Chain 继承 `ChainBase`，Chain 访问模块**只能通过方法名分发**：
 
 ```mermaid
 flowchart TB
-    Entry["API / CLI / Agent / 调度器 / Webhook"]
+    Entry["API / CLI / 调度器 / Webhook"]
     C["SearchChain / SubscribeChain /<br/>DownloadChain / TransferChain ..."]
     Base["ChainBase<br/>run_module / async_run_module"]
     MM["ModuleManager 分发"]
@@ -415,10 +402,10 @@ collector 只接受 canonical `eventmanager`、`EventManager()` 及其有限别�
 `register`/`add_event_listener`；当前宿主有 18 个静态注册点，另保留 1 个由工作流配置驱动的
 真实动态注册。`app/plugins/**` 插件副本不进入宿主事实。
 
-生产者与消费者共用 `scripts/architecture/event_facts.py` 这一份逐调用事实源。当前宿主有 79 个
-生产调用，其中 77 个静态解析为 79 个事件引用，`Command.send_plugin_event` 的插件事件类型和
+生产者与消费者共用 `scripts/architecture/event_facts.py` 这一份逐调用事实源。当前宿主有 77 个
+生产调用，其中 75 个静态解析为 77 个事件引用，`Command.send_plugin_event` 的插件事件类型和
 `dispatch_event_handler` 的持久事件恢复类型保持动态；后者只接受 `DURABLE_EVENT_TOPICS`
-登记的事件。20 个消费注册中 19 个静态、1 个动态。生成的
+登记的事件。18 个消费注册中 17 个静态、1 个动态。生成的
 `runtime-contract-baseline.json` 保存 line-free 事实、数量和枚举索引；人工维护的
 `runtime-contract-policy.json` 只批准 consumer 的精确 fingerprint、owner 和理由，任何新增、替换、
 重复或陈旧项都会失败，`--write-host` 不会改写该 policy。
@@ -453,7 +440,7 @@ SQLAlchemy 查询。`models/` 与 `oper/` 按文件一一镜像（站点族聚�
 
 ```mermaid
 flowchart LR
-    Entry["API / Scheduler / Agent"] --> Command["Application Command / Chain"]
+    Entry["API / Scheduler"] --> Command["Application Command / Chain"]
     Command -->|调用注入的 Port| Port["Application Protocol / DTO"]
     Port -->|运行时实现| Adapter["db/adapters<br/>Session / UoW 作用域"]
     Adapter --> Oper["db/oper<br/>查询 / stage / flush"]
@@ -484,7 +471,7 @@ flowchart LR
   和插件到 Model 的依赖，保证提交权不会被底层抢走。
 - **Subscription typed boundary**：`application/subscription/contract.py` 是 Subscription 与
   SubscriptionHistory 完整快照、媒体身份、写 Patch 和 Repository Protocol 的唯一 owner；JSON 列在
-  Session 内复制并深度冻结。Chain/Agent 的独立操作使用短事务 adapter，请求/API/Application Command
+  Session 内复制并深度冻结。Chain 的独立操作使用短事务 adapter，请求/API/Application Command
   使用绑定当前 Session 的 adapter；两者都不向调用方泄漏 ORM。旧订阅 Oper 模块和包根符号只经同一
   `sdk/_legacy/subscribe.py` + Compat 门面保留插件 ABI，不进入 canonical `__all__`。
 - **Outbox 可靠副作用**：业务行与 durable intent 在同一 Session/UoW 中提交；提交后由
@@ -496,10 +483,10 @@ flowchart LR
   数据维护任务分批清理，默认成功记录保留 30 天、dead letter 保留 90 天；总开关和两项保留期由
   高级设置维护，待投递和 lease 中记录不参与清理。
 - **统一历史保留期**：所有可安全按时间回收的追加型数据均受 `DATA_CLEANUP_ENABLE` 控制，包括消息、
-  下载及孤儿文件、站点快照、整理历史、下载失败冷却、订阅历史、Agent 会话、Agent 任务运行和 Outbox
-  终态。Agent 会话会保护任务引用，Agent 运行会保护运行中与最后一次运行；`transferpending` 和
+  下载及孤儿文件、站点快照、整理历史、下载失败冷却、订阅历史和 Outbox
+  终态。`transferpending` 和
   `plugininstallation` 承担恢复语义，禁止按年龄删除。
-- 站点、历史、工作流、Agent 会话删除和插件数据重置已经形成同构事务切片；对应 Application
+- 站点、历史、工作流和插件数据重置已经形成同构事务切片；对应 Application
   Command/Service 持有 UoW，Oper 的 `stage_*` 方法只修改当前会话。插件数据重置从
   `startup/initializers/plugins.py` 注入事务能力，插件直接使用 `PluginDataOper` 的旧 ABI 仅作兼容。
 - 每次表结构变更必须新增 `database/versions/` 下的 Alembic 迁移。
@@ -513,7 +500,7 @@ flowchart LR
 | **Config Reload** | 继承 `ConfigReloadMixin` 并声明 `CONFIG_WATCH`，配置变更时自动重建长生命周期对象（如下载器客户端重连） |
 | **Singleton** | `EventManager`、`ModuleManager`、`PluginManager` 等全局共享管理器继承 `foundation/singleton.py` 的 `Singleton` |
 | **Managed Resource** | 可选进程级技术资源（浏览器、虚拟显示等）以 data-only `capability.toml` 声明，`runtime/extensions` 解释生命周期，`startup` 构建 Runtime，消费者经 `runtime/resources.py` 显式获取；插件使用浏览器走 `app.sdk.browser` |
-| **Observability** | `runtime/observability` 定义低基数指标和默认 no-op 端口，Startup 可选装配 OTel；HTTP、DB、Event、Module、Scheduler、插件生命周期和 Agent 只提交白名单标签 |
+| **Observability** | `runtime/observability` 定义低基数指标和默认 no-op 端口，Startup 可选装配 OTel；HTTP、DB、Event、Module、Scheduler、插件生命周期只提交白名单标签 |
 
 ---
 
@@ -523,7 +510,7 @@ flowchart LR
 
 ```mermaid
 sequenceDiagram
-    participant E as 入口（API / 消息命令 / Agent / 订阅）
+    participant E as 入口（API / 消息命令 / 订阅）
     participant SC as SearchChain
     participant MC as MediaChain
     participant TC as TorrentsChain（索引）
@@ -546,7 +533,7 @@ sequenceDiagram
 
 ```mermaid
 flowchart TB
-    A["用户创建订阅<br/>API / 消息 / Agent"] --> B["SubscribeChain<br/>写入订阅（application/subscription/write.py）"]
+    A["用户创建订阅<br/>API / 消息"] --> B["SubscribeChain<br/>写入订阅（application/subscription/write.py）"]
     B --> C{"调度器周期触发<br/>SubscribeChain.process"}
     C --> D["搜索缺失集数<br/>（复用搜索流程）"]
     D --> E{"命中资源？"}
@@ -597,7 +584,6 @@ flowchart LR
     RT --> CMD["Command 命令注册表<br/>（application/commands.py 门面）"]
     RT --> IT["InteractionChainMixin<br/>斜杠命令 / 按钮回调"]
     RT --> PLG["插件输入接管<br/>（messaging/plugin.py）"]
-    RT --> AG["Agent 会话<br/>（messaging/agent.py → application/agent.py）"]
     CMD --> Chain["对应业务 Chain"]
     IT --> Chain
 ```
@@ -646,67 +632,11 @@ flowchart LR
 
 ---
 
-## 七、AI Agent 子系统
+## 七、Lite 的配置与历史数据
 
-复杂任务的计划、工具发现和中断恢复由 `app/agent/` 的实现决定，本文只说明其在宿主中的位置与依赖边界。
-
-Agent 采用**门面 + 惰性物化**设计，Chain 经应用门面访问，
-启动组合根注册轻量 Provider，避免未启用时加载完整 Agent 运行时：
-
-```mermaid
-flowchart TB
-    Entry["消息渠道 / API / MCP"] --> Facade["app/application/agent.py<br/>编排门面（get_agent_manager 等）"]
-    Reg["app/startup/initializers/agent.py<br/>生命周期显式注册/重置 Provider"]
-    Reg --> Facade
-    Facade -.能力启用或首次使用时物化.-> RT["app/agent/loader.py<br/>能力发现与服务物化"]
-    RT --> Manager["app/agent/manager.py<br/>稳定 AgentManager 门面"]
-    Manager --> Session["session.py / lifecycle.py<br/>会话队列与有界生命周期"]
-    Manager --> Tasks["tasks.py<br/>后台、调度与心跳任务"]
-    Session --> ORC["orchestrator.py<br/>MoviePilotAgent 图与工具编排"]
-    Tasks --> Session
-    ORC --> Tools["app/agent/tools<br/>系统工具（经 application 门面）"]
-    ORC --> LLM["app/agent/llm<br/>LLM 提供商管理"]
-    ORC --> MW["middleware / policy / memory / skills"]
-
-    style Facade fill:#eef
-```
-
-约束要点：
-
-- Chain 访问 Agent 运行时只能经 `app/application/agent.py`；
-  `app/chain/agent.py` 的 `AgentChain` 是链层入口，Agent 实现保持在 `app/agent/`。
-- `app.agent.AgentManager` 是插件稳定路径，精确解析到
-  `app/agent/manager.py`；宿主直接导入 owner，包根不得通配转发
-  `orchestrator.py` 的任意内部名称。
-- `app.agent.llm` 包根不承载实现或动态通配导出；宿主直接导入
-  `llm/helper.py`、`llm/capability.py`、`llm/auth.py`、`llm/provider.py` 等 owner。
-  旧 `app.agent.llm.LLMHelper` 由 Compat 精确叠加，`app.helper.llm` 直接映射到
-  canonical `llm/helper.py`，三条插件路径保持同一类身份且不公开 Provider 内部 owner。
-- 官方插件使用的 `MoviePilotTool` 与 `moviepilot_tool_manager` 继续由
-  `agent/tools/base.py`、`agent/tools/manager.py` 原位拥有，现有 `_load_tools()` 调用保持兼容。
-- Agent 工具不直接 import API / 调度器 / 命令：插件动态路由与文件夹操作使用
-  `application/plugin/routes.py`、`application/plugin/folders.py`，调度和命令分别使用
-  `application/scheduling.py`、`application/commands.py`。FastAPI 具体实现位于
-  `adapters/web/plugin/`，入口层不承载路由实现。
-- 对外暴露 MCP 端点 `/api/v1/mcp` 与 OpenAI / Anthropic 兼容端点，
-  错误响应在 `app/factory.py` 中按协议原生格式单独处理（不走统一 `Response` 包装）。
-
-Agent 内部状态按责任分开保存：
-
-| 能力 | 所有者与边界 |
-|---|---|
-| 计划、工具发现与执行纠偏 | `middleware/plan.py`、`selection.py`、`guardrails.py`；计划和历史只提供上下文，实际调用仍须经过权限与执行合同 |
-| 业务工具 | `policy/api.py` 固定 `moviepilot_api` 的 operation 注册表，工具经 Application 门面访问业务；外部 MCP 工具目录按请求投影 Schema |
-| 写入回执 | `middleware/invocation.py` 经 `application/invocation.py` Port 认领与结算，`db/adapters/invocation.py` 提供持久化；回执未知不等于成功，也不能盲目重试 |
-| 历史回忆 | `application/messaging/recall.py` 定义 DTO/Port 和维护服务，`agent/history/` 持有按用户隔离的独立 SQLite/FTS5 消息库；不共享主库 Session，旧快照仅由 `db/adapters/recall.py` 只读导出 |
-| 个人技能与学习 | `agent/learning/`、`middleware/learning.py` 管理按用户隔离的技能、稳定记忆与复盘；后台快照不能授予新执行权限 |
-| 终端与 Python 会话 | `agent/terminal/`、`agent/code/` 持有会话身份和授权；通用 Python 子进程 I/O 在 `adapters/system/code/`，不拥有用户和业务 API 权限 |
-
-`middleware/recall.py` 在压缩或截断前采集脱敏证据，历史库的索引、旧数据回填与学习任务由
-TaskRegistry/会话 owner 有界调度，导入阶段不打开消息库。Agent 主库会话/任务数据、独立历史库、
-个人技能文件与临时工具输出各有生命周期，不能混用主库 Alembic 或把临时输出当作长期记忆。
-
----
+Lite 使用 REST API 和普通消息命令。旧的委托令牌失效，管理员仍可使用 API Token 管理调度任务。
+历史迁移保留原有版本链。Lite 不加载旧智能体运行时，也不清理历史会话。渠道规则读取时只剔除
+退役权限，失去全部权限的自动准入规则不再生效。原有配置保留在存储中，直到用户保存更改。
 
 ## 八、插件系统与 SDK / 兼容边界
 
@@ -817,7 +747,6 @@ flowchart LR
 | 部署配置 | `runtime/config.py` 的 `Settings` | 环境变量 / `app.env` |
 | 缓存 | `runtime/cache.py` 装饰器 | Redis 或文件后端可切换 |
 | 站点资源 | `app/application/site/sites.*` + `user.sites.v3.bin` | Build 仓生成、Resources 仓发布，宿主安装/加载；不写入虚拟兼容目录 |
-| Agent 历史与学习 | `agent/history/`、`agent/learning/` | 独立消息库及个人文件按用户隔离，与主库会话表分工 |
 | 进程内任务 | `runtime/tasks.py` + 领域生命周期 | TaskRegistry 管取消和等待；跨重启恢复使用持久执行记录/Outbox |
 
 ---
@@ -850,14 +779,14 @@ flowchart LR
 
 | 指标 | 当前值 |
 |---|---:|
-| Python 模块 | 1,290 |
-| 内部导入边 | 11,678 |
+| Python 模块 | 1,091 |
+| 内部导入边 | 10,035 |
 | 非平凡 SCC | 1（29 个模块的 TMDB vendor 精确 containment） |
 | Application / Chain 具体 Adapter 直连 | 0 / 0 |
-| Direct egress | 52（精确 policy 准入，Application / Chain 均为 0；本知识 Adapter 仍复用宿主 HTTP 层） |
-| Module Contract V2 spec | 256（其中 229 个方法进入 `run_module` 观察面） |
-| Event Contract | 55 |
-| Event producer / consumer | 79（77 静态、2 动态）/ 20（19 静态、1 动态） |
+| Direct egress | 40（精确 policy 准入，Application / Chain 均为 0） |
+| Module Contract V2 spec | 255（其中 228 个方法进入 `run_module` 观察面） |
+| Event Contract | 53 |
+| Event producer / consumer | 77（75 静态、2 动态）/ 18（17 静态、1 动态） |
 | Model/Oper 自动事务与自建 Session | 0 |
 | 组合根外 `SystemConfigOper()` | 0 |
 
@@ -897,5 +826,4 @@ Pylint 分别提供对应证据。验证结论应绑定实际源码提交，不�
 | [开发环境设置](development-setup.md) | 锁定依赖、环境映射与治理检查 |
 | [测试规范](testing.md) | 隔离、测试范围与 CI 证据 |
 | [订阅生命周期](subscribe-lifecycle.md) | 订阅模式、字段所有权与生命周期阶段 |
-| [MCP 接入](mcp-api.md) | 外部 Agent 连接、认证、工具发现和调用 |
 | [CLI](cli.md) / [Doctor](doctor.md) | 本地管理与故障诊断 |

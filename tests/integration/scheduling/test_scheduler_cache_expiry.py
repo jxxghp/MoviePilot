@@ -146,7 +146,6 @@ def test_clear_cache_is_manual_only(monkeypatch, mode):
     )
     monkeypatch.setattr(Scheduler, "stop", lambda self: None)
     monkeypatch.setattr(Scheduler, "init_workflow_jobs", lambda self: None)
-    monkeypatch.setattr(Scheduler, "init_agent_task_jobs", lambda self: None)
     monkeypatch.setattr(Scheduler, "init_plugin_jobs", lambda self: None)
     monkeypatch.setattr(
         scheduler_lifecycle,
@@ -164,7 +163,6 @@ def test_clear_cache_is_manual_only(monkeypatch, mode):
     scheduler._jobs = {}
     scheduler._lifecycle_state = "new"
     scheduler._registry = ExecutionRegistry(scheduler._lock)
-    scheduler._agent_task_interruptions_reconciled = True
     scheduler._auth_count = 0
     scheduler._auth_message = False
     scheduler._services = services
@@ -179,10 +177,8 @@ def test_clear_cache_is_manual_only(monkeypatch, mode):
     outbox_job = next(job for job in background_scheduler.jobs if job["id"] == "outbox_dispatch")
     assert outbox_job["name"] == "重试未完成的后台处理"
     assert background_scheduler.started is True
-    assert set(executor_groups) == {"default", "agent"}
-    heartbeat = next(job for job in background_scheduler.jobs if job["id"] == "agent_heartbeat")
-    assert heartbeat["executor"] == "agent"
-    assert scheduler._jobs["agent_heartbeat"]["execution_group"] == "agent"
+    assert set(executor_groups) == {"default"}
+    assert "agent_heartbeat" not in scheduled_job_ids
     refresh_jobs = [job for job in background_scheduler.jobs if job["id"].startswith("subscribe_refresh")]
     assert len(refresh_jobs) == 1
     refresh_job = refresh_jobs[0]

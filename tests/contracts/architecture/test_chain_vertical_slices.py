@@ -8,7 +8,6 @@ import pytest
 
 from app.chain.download.facade import DownloadChain
 from app.chain.media.facade import MediaChain
-from app.chain.message import MessageChain
 from app.chain.search.facade import SearchChain
 from app.chain.subscribe.facade import SubscribeChain
 from app.chain.transfer.facade import TransferChain
@@ -57,14 +56,6 @@ from app.chain.transfer.facade import TransferChain
                 "async_search": "_music_catalog",
                 "search_music": "self.search",
                 "async_search_music": "self.async_search",
-            },
-        ),
-        (
-            MessageChain,
-            {
-                "remote_clear_session": "_message_session_service",
-                "remote_stop_agent": "_message_session_service",
-                "remote_session_status": "_message_session_service",
             },
         ),
     ],

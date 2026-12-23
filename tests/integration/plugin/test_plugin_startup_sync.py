@@ -86,7 +86,7 @@ async def test_startup_sync_retains_owner_and_recovers_plugins_serially(
         load_plugins=lambda plugin_id, *_args: [plugin_classes[plugin_id]],
         loadable_plugins=lambda: plugin_ids,
         plugin_config=lambda _plugin_id: {}, auth_checker=lambda _plugin: True,
-        clear_modules=Mock(), clear_tools=Mock(),
+        clear_modules=Mock(),
         enable_events=Mock(), disable_events=Mock(),
         runtime_status_writer=registry.set_runtime_status,
         runtime_compatible=lambda _plugin_id: True,

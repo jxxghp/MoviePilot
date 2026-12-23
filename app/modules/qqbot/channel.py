@@ -2,7 +2,6 @@
 QQ 的身份、配置与地址协议扩展；不决定成员角色、审批或业务权限。
 """
 
-import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -35,8 +34,6 @@ class QQPlatform(ChannelPlatformBase):
         "QQ_OPENID",
         "QQ_GROUP_OPENID",
         "QQ_APP_SECRET",
-        "QQ_GROUP_CONTEXT",
-        "QQ_TASK_RESULT_TO_GROUP",
         "QQ_BROADCAST_TARGET_PRIORITY",
     )
     public_fields = frozenset({"QQ_APP_ID"})
@@ -74,17 +71,6 @@ class QQPlatform(ChannelPlatformBase):
         """
         return address.removeprefix("group:")
 
-    def task_result_group(self, config: Mapping[str, object], origin_chat_id: str) -> str | None:
-        """
-        仅在连接显式启用群结果时解析定时任务记录中的 QQ 群地址。
-
-        :param config: 当前连接的管理员配置
-        :param origin_chat_id: 创建任务时记录的 QQ 会话地址
-        :return: 可用于主动投递的原 QQ 群地址，否则为空
-        """
-        if config.get("QQ_TASK_RESULT_TO_GROUP") is True and re.fullmatch(r"group:[A-Za-z0-9_-]+", origin_chat_id):
-            return origin_chat_id
-        return None
 
     def patch_config(
         self,

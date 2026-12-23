@@ -22,7 +22,7 @@ Release channel: https://t.me/moviepilot_channel
 
 - Focuses on the core media automation flow: subscriptions, search, downloads, file organization, scraping, media server refresh, and notifications.
 - Uses a separated backend/frontend architecture: FastAPI for the backend and Vue 3 for the frontend.
-- Connects download clients, media servers, metadata providers, message channels, plugins, workflows, and AI Agent capabilities.
+- Connects download clients, media servers, metadata providers, message channels, plugins, and workflows.
 - For feature details, screenshots, and product entry points, see https://movie-pilot.org
 
 ## Installation and Usage
@@ -39,18 +39,6 @@ curl -fsSL https://raw.githubusercontent.com/jxxghp/MoviePilot/v3/scripts/bootst
 ```
 
 After installation, use the `moviepilot` command for initialization, service management, updates, and configuration. See [docs/cli.md](docs/cli.md) for the full command reference.
-
-## Agent
-
-1. MoviePilot includes a built-in AI Agent. After model configuration, it can call system tools through natural language to help with search, subscriptions, downloads, organization, diagnostics, and other management tasks.
-2. Other agents can import the repository `skills/` directory to gain MoviePilot operation capabilities. Environments that support the `skills` CLI can use:
-
-   ```shell
-   npx skills add https://github.com/jxxghp/MoviePilot
-   ```
-
-   Built-in skills live in [skills/](skills/). For custom skill authoring, see [skills/create-moviepilot-skill/SKILL.md](skills/create-moviepilot-skill/SKILL.md).
-3. Other MCP clients can call MoviePilot tools through `/api/v1/mcp`. Authentication, client configuration, and tool APIs are documented in [docs/mcp-api.md](docs/mcp-api.md).
 
 ## Development
 

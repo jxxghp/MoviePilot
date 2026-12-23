@@ -215,7 +215,7 @@ def validate_rule_string(rule_string: str, available_rule_ids: Iterable[str]) ->
 
 def serialize_builtin_rule(rule_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     """
-    把内置规则整理成适合 Agent 阅读的结构。
+    把内置规则整理成可序列化的结构。
     """
     data = copy.deepcopy(payload)
     data["id"] = rule_id
@@ -241,7 +241,7 @@ def serialize_rule_group(
     usage: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """
-    查询时尽量附带解析结果，便于 Agent 理解优先级层级。
+    查询时尽量附带解析结果，便于查看优先级层级。
     """
     data = group.model_dump(exclude_none=True)
     if group.rule_string:

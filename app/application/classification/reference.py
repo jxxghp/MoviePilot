@@ -790,16 +790,16 @@ def _directory_references(
 
 def classification_media_type(value: object) -> ClassificationMediaType | None:
     """
-    把 MediaType、中文值或 Agent 值规范为分类策略媒体类型。
+    把 MediaType、中文值或英文键规范为分类策略媒体类型。
     """
     if isinstance(value, Enum):
         value = value.value
     text = str(value or "").strip()
     if text in {MediaType.MOVIE.value, MediaType.TV.value, MediaType.MUSIC.value}:
         return cast(ClassificationMediaType, text)
-    agent_type = MediaType.from_agent(text)
-    if agent_type in {MediaType.MOVIE, MediaType.TV, MediaType.MUSIC}:
-        return cast(ClassificationMediaType, agent_type.value)
+    resolved_type = MediaType.from_key(text)
+    if resolved_type in {MediaType.MOVIE, MediaType.TV, MediaType.MUSIC}:
+        return cast(ClassificationMediaType, resolved_type.value)
     return None
 
 

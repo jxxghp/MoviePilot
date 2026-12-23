@@ -344,48 +344,6 @@ def test_clear_package_tool_cache_uses_package_cache_root(tmp_path, monkeypatch)
     assert default_pip.exists()
 
 
-def test_init_modules_does_not_clear_package_tool_cache(monkeypatch):
-    """
-    包安装缓存清理由通用临时清理入口触发，模块启动路径不直接执行清理。
-    """
-    from app.startup.initializers import modules as modules_initializer
-
-    called = False
-
-    def fail_if_called():
-        nonlocal called
-        called = True
-        raise AssertionError("init_modules must not clear package tool cache directly")
-
-    monkeypatch.setattr(modules_initializer, "clear_package_tool_cache", fail_if_called)
-    monkeypatch.setattr(modules_initializer, "init_managed_resources", lambda: None)
-    monkeypatch.setattr(modules_initializer, "configure_doh_composition", lambda: None)
-    monkeypatch.setattr(modules_initializer, "SitesHelper", lambda: None)
-    monkeypatch.setattr(modules_initializer, "update_resources", lambda: None)
-    monkeypatch.setattr(modules_initializer, "user_auth", lambda: None)
-    monkeypatch.setattr(modules_initializer, "ModuleManager", lambda: None)
-    monkeypatch.setattr(modules_initializer.EventManager, "start", lambda self: None)
-    monkeypatch.setattr(modules_initializer.MoviePilotServerHelper, "async_init_plugin_report", AsyncMock())
-    monkeypatch.setattr(modules_initializer.MoviePilotServerHelper, "async_init_subscribe_report", AsyncMock())
-    monkeypatch.setattr(modules_initializer.MoviePilotServerHelper, "get_user_uuid", lambda: None)
-    monkeypatch.setattr(modules_initializer.MoviePilotServerHelper, "get_github_user", lambda: None)
-    init_agent = AsyncMock()
-    monkeypatch.setattr(modules_initializer, "init_agent", init_agent)
-    monkeypatch.setattr(modules_initializer, "start_frontend", lambda: None)
-    monkeypatch.setattr(modules_initializer, "check_auth", lambda: None)
-
-    async def initialize_modules() -> None:
-        try:
-            await modules_initializer.init_modules()
-        finally:
-            await modules_initializer.stop_database_runtime()
-
-    asyncio.run(initialize_modules())
-
-    assert called is False
-    init_agent.assert_awaited_once_with()
-
-
 def test_file_backend_delete_missing_key_is_noop(tmp_path):
     """
     删除不存在的文件缓存 key 应保持幂等，不向调用方抛出文件系统异常。

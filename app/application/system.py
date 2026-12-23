@@ -281,22 +281,6 @@ class SystemUpdatePort(Protocol):
         ...
 
 
-class LlmCapabilityPort(Protocol):
-    """
-    校验 LLM 服务端工具能力的端口。
-    """
-
-    def validate(self, env: dict[str, Any], settings: RuntimeSettingsService) -> str | None:
-        """
-        校验本次设置变更是否请求了不可用能力。
-
-        :param env: 本次请求修改的 LLM 设置字段与新值
-        :param settings: 读取未被本次请求覆盖的现有运行设置
-        :return: 不可用能力的说明；校验通过时为 None
-        """
-        ...
-
-
 class SystemService:
     """
     集中执行 System API 的日志、设置、市场和进程控制用例。
@@ -315,7 +299,6 @@ class SystemService:
         features: RuntimeFeaturePort,
         control: SystemControlPort,
         updates: SystemUpdatePort,
-        llm: LlmCapabilityPort,
         plugin_mutation: Callable[[str], AbstractContextManager[None]],
         rule_group_mutation: Callable[[], AbstractAsyncContextManager[AsyncRuleGroupMutationService]],
         github_auth: GithubAuthService | None = None,
@@ -334,7 +317,6 @@ class SystemService:
         self._features = features
         self._control = control
         self._updates = updates
-        self._llm = llm
         self._plugin_mutation = plugin_mutation
         self._rule_group_mutation = rule_group_mutation
         self.github_auth = github_auth
@@ -378,9 +360,6 @@ class SystemService:
         """
         校验并执行一批可变部署设置更新。
         """
-        validation_error = self._llm.validate(env, self.settings)
-        if validation_error:
-            return SystemOperationResult(False, validation_error)
         validation_error = self._validate_database_backup_config(env)
         if validation_error:
             return SystemOperationResult(False, validation_error)

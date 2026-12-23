@@ -3,7 +3,6 @@
 """
 
 import json
-from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -118,9 +117,7 @@ def test_group_senders_have_independent_authority(actor_channels, monkeypatch, p
         service.resolve(messages[1].channel.value, messages[1].source, expected[1])
     assert _parse(modules[platform], platform, actors[0]).is_channel_admin
     assert not _parse(modules[platform], platform, actors[1]).is_channel_admin
-    monkeypatch.setattr(chain, "runtime_config", replace(chain.runtime_config, ai_agent_enable=False))
     agent = Mock()
-    monkeypatch.setattr(chain, "_handle_ai_message", agent)
     forged = messages[1].model_copy(update={"is_channel_admin": True, "text": "下载电影"})
     monkeypatch.setattr(chain, "run_module", lambda _method, **_: forged)
     chain.process(None, {}, {"source": forged.source})
@@ -277,10 +274,8 @@ def test_group_media_and_pagination_keep_reply_context(actor_channels, monkeypat
     member = service.request(incoming.channel.value, incoming.source, str(incoming.userid), "成员")
     service.update(member.id, status="approved", role="admin", scopes=(), reviewer_id=1)
     chain = MessageChain()
-    monkeypatch.setattr(chain, "runtime_config", replace(chain.runtime_config, ai_agent_enable=False))
     monkeypatch.setattr(chain, "_mark_message_processing_finished", Mock())
     monkeypatch.setattr(chain, "_record_user_message", Mock())
-    monkeypatch.setattr(chain, "_handle_secret_confirmation_control", Mock(return_value=False))
     monkeypatch.setattr(chain, "run_module", lambda _method, **_: incoming)
     meta = MetaBase("测试电影")
     meta.name = "测试电影"
@@ -300,41 +295,6 @@ def test_group_media_and_pagination_keep_reply_context(actor_channels, monkeypat
     finally:
         if (request := media_interaction_manager.get_by_user(incoming.userid, incoming.channel, incoming.source, target)) is not None:
             media_interaction_manager.remove(request.request_id)
-
-
-def test_ambiguous_vocechat_grants_reject_existing_principals_and_tasks(actor_channels):
-    """
-    数字 ID 的拒绝记录和 UID 管理员记录冲突时，旧令牌与任务不能绕过唯一性检查。
-    """
-    import asyncio
-
-    from app.agent.identity import AgentIdentityError, require_execution_user
-    from app.application.security.auth import AuthService
-    from app.schemas.token import TokenPayload
-
-    service, _, _ = actor_channels
-    approved = service.request("VoceChat", "actor-voce", "7", "管理员")
-    service.update(approved.id, status="approved", role="admin", scopes=(), reviewer_id=1)
-    rejected = service.request("VoceChat", "actor-voce", "different", "已拒绝")
-    with SessionFactory() as session:
-        row = session.get(ChannelAuthorization, rejected.id)
-        row.sender_id, row.status = "7", "rejected"
-        session.commit()
-    with pytest.raises(ValueError, match="冲突"):
-        service.find("VoceChat", "actor-voce", "UID#7")
-    with pytest.raises(ValueError, match="冲突"):
-        service.update(approved.id, status="approved", role="admin", scopes=(), reviewer_id=1)
-    with pytest.raises(PermissionError, match="冲突"):
-        service.principal(approved.id)
-    with pytest.raises(AgentIdentityError, match="冲突"):
-        asyncio.run(require_execution_user(None, approved.user_id, approved.user_identity, approved.id))
-    auth = AuthService(users=Mock(), config=Mock(), passkeys=Mock())
-    with pytest.raises(PermissionError, match="冲突"):
-        auth.validate_token_identity(TokenPayload(
-            sub=approved.user_id, username="old", super_user=True,
-            agent_authorization_id=approved.id, agent_operation="subscription.list",
-            agent_method="GET", agent_path="/api/v1/subscribe/",
-        ))
 
 
 def test_legacy_command_arity_and_reply_scope_are_preserved(monkeypatch):

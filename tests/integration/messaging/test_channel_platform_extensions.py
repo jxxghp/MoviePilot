@@ -259,35 +259,6 @@ def test_runtime_platform_import_equals_frozen_offline_upgrade(provider, config,
     assert frozen_read(None, rows).model_dump(mode="json") == runtime
 
 
-@pytest.mark.parametrize(
-    "channel,kind,reference,method,encoding",
-    [
-        ("Telegram", "audio", "tg://voice_file_id/id", "download_telegram_file_bytes", "bytes"),
-        ("Telegram", "image", "tg://file_id/id", "download_telegram_file_to_base64", "base64_jpeg"),
-        ("Slack", "file", "https://files.invalid/id", "download_slack_file_to_data_url", "data_url"),
-        ("Discord", "file", "discord://file/id", "download_discord_file_bytes", "bytes"),
-        ("QQ", "audio", "qq://file/id", "download_qq_file_bytes", "bytes"),
-        ("VoceChat", "file", "vocechat://file/id", "download_vocechat_file_bytes", "bytes"),
-        ("SynologyChat", "file", "synology://file/id", "download_synologychat_file_bytes", "bytes"),
-        ("飞书", "image", "feishu://image/id", "download_feishu_image_to_data_url", "data_url"),
-        ("微信", "audio", "wxwork://voice_media_id/id", "download_wechat_media_bytes", "bytes"),
-        ("微信ClawBot", "audio", "wxclaw://voice/id", "download_wechat_media_bytes", "bytes"),
-    ],
-)
-def test_platform_attachment_plan_preserves_existing_module_abi(channel, kind, reference, method, encoding):
-    """
-    调度计划保留旧模块方法、引用和返回编码，传输协议不进入 Chain。
-    """
-    from app.chain.message import MessageChain
-    from app.schemas.types import NotificationChannel
-
-    channel_enum = NotificationChannel(channel)
-    plan = MessageChain._attachment_read_plan(kind, reference, channel_enum)
-    assert (plan.method, plan.encoding) == (method, encoding)
-    if not reference.startswith("http"):
-        assert MessageChain._attachment_read_plan(kind, reference, NotificationChannel.WebAgent).method == method
-
-
 def test_slack_split_preserves_frozen_part_keys_and_confirmed_retry():
     """
     Slack 的模块分段与旧布局一致，部分确认后重试只发送剩余部分且拒绝变更内容和线程。
@@ -412,42 +383,6 @@ def test_persisted_flat_compatibility_fields_are_platform_owned(provider):
     assert "command_guild_id" not in snapshot.interactions["compat"].model_dump()
     if provider == "discord":
         assert snapshot.interactions["compat"].platform_options == {"command_guild_id": "123"}
-
-
-@pytest.mark.parametrize(
-    "reference,expected,method",
-    [
-        ("wxwork://file_media_id/id", b"file", "download_wechat_media_bytes"),
-        ("wxbot://image/id", b"image", "download_wechat_image_to_data_url"),
-        ("wxbot://file/https%3A%2F%2Ffiles.invalid%2Ffile.bin", b"http", None),
-        ("wxbot://unsupported", None, None),
-    ],
-)
-def test_wechat_attachment_decoding_preserves_source_and_host_transport(monkeypatch, reference, expected, method):
-    """
-    企业微信文件/图片引用由模块解码，沿原 source 下载，HTTP 地址仍交给宿主网络策略。
-    """
-    from app.chain.message import MessageChain
-    from app.schemas.types import NotificationChannel
-
-    chain = MessageChain()
-    module = Mock(return_value="data:image/png;base64,aW1hZ2U=" if method and "image" in method else b"file")
-    http = Mock(return_value=(b"http", {}))
-    monkeypatch.setattr(chain, "run_module", module)
-    monkeypatch.setattr("app.chain.message._read_message_http", http)
-    assert chain._download_message_file_bytes(reference, NotificationChannel.Wechat, "fixture-source") == expected
-    if method:
-        assert module.call_args.args[0] == method
-        assert module.call_args.kwargs["source"] == "fixture-source"
-        http.assert_not_called()
-    elif expected:
-        http.assert_called_once_with("https://files.invalid/file.bin")
-        module.assert_not_called()
-    else:
-        module.assert_not_called()
-        http.assert_not_called()
-
-
 
 
 class BoundaryFixtureModule(_MessageBase):
@@ -689,7 +624,7 @@ def test_independent_platform_authenticated_lifecycle_with_all_builtins(extensio
     with TestClient(app) as client:
         response = client.put(f"/{member.id}", json={"status": "approved", "role": "member", "scopes": ["search"]})
         assert response.status_code == 200, response.text
-    receive("PERSON::alice", "/noai 搜索 after approval", group="ROOM::red", thread="thread-green")
+    receive("PERSON::alice", "搜索 after approval", group="ROOM::red", thread="thread-green")
     assert len(effects) == 1 and effects[0][0] == member.user_id
     assert effects[0][2] == "ROOM::red"
     assert not service.is_admin(FixturePlatform.channel, config.name, "p-alice")
@@ -697,7 +632,7 @@ def test_independent_platform_authenticated_lifecycle_with_all_builtins(extensio
     assert proof_facts[-1].identity_namespace == config.identity_namespace
     assert proof_facts[-1].ingress_source == "authenticated_sdk"
     chain.process(json.dumps({
-        "event": "legacy-approved", "sender": "PERSON::alice", "text": "/noai 搜索 legacy approved",
+        "event": "legacy-approved", "sender": "PERSON::alice", "text": "搜索 legacy approved",
         "group": "ROOM::red",
     }).encode(), None, {"source": config.name})
     assert len(effects) == 2 and effects[-1][0] == member.user_id
@@ -824,7 +759,7 @@ def test_external_provider_cannot_claim_host_web_identity(extension, reserved):
     entry = directory.get(FixturePlatform.provider)._spec
     entry = replace(entry, metadata=dict(entry.metadata) | {"subtype": reserved})
     specs = {spec.id: spec for spec in build_host_module_registry().list_specs()} | {entry.id: entry}
-    with pytest.raises(ValueError, match="宿主网页身份"):
+    with pytest.raises(ValueError, match="宿主网页身份|not a valid NotificationChannel"):
         ModuleChannelCatalog(
             CapabilityRegistry(specs, kinds={HOST_MODULE_KIND}, selector_schemas=HOST_MODULE_SELECTOR_SCHEMAS)
         )
@@ -902,7 +837,7 @@ def test_uncached_transport_preserves_enum_equality_hashing_and_builtin_identity
     assert {first: "owner"}[second] == "owner"
     assert len({first, second, different}) == 2
     assert first != first.value and first != object()
-    assert first not in {NotificationChannel.Web, NotificationChannel.WebAgent}
+    assert first not in {NotificationChannel.Web}
     assert copy.copy(first) == first
     assert copy.deepcopy(first) == first
     assert pickle.loads(pickle.dumps(first)) == first

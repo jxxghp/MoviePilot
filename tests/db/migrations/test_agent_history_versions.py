@@ -3,13 +3,10 @@
 """
 
 import importlib
-import json
 
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-
-from app.db.models.agentchat import AgentChat
 
 
 def _migration(monkeypatch, connection):
@@ -64,15 +61,6 @@ def test_history_migration_handles_empty_database_and_current_schema(monkeypatch
         migration = _migration(monkeypatch, connection)
         migration.upgrade()
         assert not sa.inspect(connection).has_table("agentchat")
-        AgentChat.__table__.create(connection)
-        connection.execute(AgentChat.__table__.insert().values(session_id="s", user_id="alice", display_messages=[],
-            history_turns={"pending": {"state": "accepted"}, "done": {"state": "committed"}}))
-        before = connection.execute(sa.select(AgentChat.__table__)).mappings().one()
-        migration.upgrade()
-        migration.upgrade()
-        after = connection.execute(sa.select(AgentChat.__table__)).mappings().one()
-        assert after["display_epoch"] == before["display_epoch"]
-        assert after["history_pending_count"] == 1
-        assert after["history_turns"] == before["history_turns"]
-        assert json.dumps(after["display_messages"]) == "[]"
+        # Lite 全新数据库不注册已退役表，历史迁移对此保持只读无副作用。
+        assert sa.inspect(connection).get_table_names() == []
     engine.dispose()

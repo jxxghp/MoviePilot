@@ -307,8 +307,7 @@ def test_api_runtime_provider_returns_frozen_snapshot_per_request() -> None:
         RuntimeConfiguration(
             api=lambda: ApiRuntimeConfig(
                 access_token_expire_minutes=60,
-                btrfs_fsid_dedup=False,
-                ai_agent_enable=state["enabled"],
+                btrfs_fsid_dedup=state["enabled"],
             ),
             scheduler=lambda: SchedulerRuntimeConfig(
                 False, "Asia/Shanghai", 1, False, "", None, None, False,
@@ -322,8 +321,8 @@ def test_api_runtime_provider_returns_frozen_snapshot_per_request() -> None:
     state["enabled"] = True
     after_reload = get_api_runtime_config_snapshot()
 
-    assert before_reload.ai_agent_enable is False
-    assert after_reload.ai_agent_enable is True
+    assert before_reload.btrfs_fsid_dedup is False
+    assert after_reload.btrfs_fsid_dedup is True
 
 
 def test_chain_runtime_config_is_an_instance_scoped_frozen_snapshot() -> None:

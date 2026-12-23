@@ -28,27 +28,6 @@ def load_local_setup_module():
     return module
 
 
-def test_llm_provider_module_loads_when_repository_root_is_not_on_import_path(
-    monkeypatch,
-):
-    """
-    独立安装器必须让模型提供方能够导入应用模块。
-    """
-    module = load_local_setup_module()
-    repository_root = str(module.ROOT)
-    monkeypatch.setattr(
-        module.sys,
-        "path",
-        [entry for entry in sys.path if entry != repository_root],
-    )
-
-    provider_module = module._load_llm_provider_module()
-
-    assert module.sys.path[0] == repository_root
-    assert hasattr(provider_module, "LLMProviderManager")
-    monkeypatch.delitem(module.sys.modules, provider_module.__name__)
-
-
 def test_startup_python_resolution_preserves_virtualenv_symlink(
     monkeypatch, tmp_path: Path
 ):

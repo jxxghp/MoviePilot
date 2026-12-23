@@ -1,39 +1,28 @@
 """
-整理失败历史的人工、回调与 Agent 重试编排。
+整理失败历史的人工与回调 重试编排。
 """
 
 from pathlib import Path
 from typing import List, Optional, Tuple, Union, cast
 
-from app.application.agent import build_manual_redo_prompt, get_running_agent_manager
 from app.application.history import (
     TransferHistoryRepository,
     TransferHistorySnapshot,
 )
-from app.application.history.retry import max_failed_retries
 from app.application.transfer.execution import (
     TransferExecutionCommand,
     TransferExecutionRepository,
     TransferExecutionState,
 )
-from app.application.transfer.feedback import TransferFailureStage, classify_transfer_failure
-from app.application.transfer.recovery import ai_takeover_rejection
 from app.chain._contracts import TransferMixinHost
 from app.chain.media import MediaChain
 from app.chain.storage import StorageChain
 from app.chain.transfer.contract import _TransferOwnerBase
 from app.domain.context import MediaInfo, MusicInfo
 from app.runtime.log import logger
-from app.runtime.loop import main_loop_registry
-from app.runtime.tasks import get_task_registry
 from app.schemas.file import FileItem
 from app.schemas.message import Message
-from app.schemas.types import (
-    MediaSource,
-    MediaType,
-    NotificationChannel,
-    ReplyMode,
-)
+from app.schemas.types import MediaSource, MediaType, NotificationChannel
 
 
 def _request_durable_transfer_retry(
@@ -94,10 +83,6 @@ class FailedRetryMixin(_TransferOwnerBase):
                     "text": "重新生成计划",
                     "callback_data": f"transfer_regenerate_{history_id}",
                 },
-                {
-                    "text": "智能助手接管",
-                    "callback_data": f"transfer_ai_retry_{history_id}",
-                },
             ]
         ]
 
@@ -117,7 +102,6 @@ class FailedRetryMixin(_TransferOwnerBase):
         for prefix, action in (
                 ("transfer_retry_", "retry"),
                 ("transfer_regenerate_", "regenerate"),
-                ("transfer_ai_retry_", "ai_retry"),
         ):
             if callback_data.startswith(prefix):
                 history_id = callback_data.replace(prefix, "", 1)
@@ -150,14 +134,6 @@ class FailedRetryMixin(_TransferOwnerBase):
                 userid=userid,
                 username=username,
                 regenerate=action == "regenerate",
-            )
-        else:
-            self._take_over_transfer_history_by_ai(
-                history_id=history_id,
-                channel=channel,
-                source=source,
-                userid=userid,
-                username=username,
             )
         return True
 
@@ -223,193 +199,6 @@ class FailedRetryMixin(_TransferOwnerBase):
             )
         )
 
-    def _take_over_transfer_history_by_ai(
-            self,
-            history_id: int,
-            channel: Optional[NotificationChannel],
-            source: Optional[str],
-            userid: Optional[Union[str, int]],
-            username: Optional[str],
-    ) -> None:
-        """
-        校验任务状态后由智能助手分析并修复历史，不提前登记普通重试。
-
-        :param history_id: 需要接管的整理历史标识
-        :param channel: 手动操作的通知渠道；自动接管时沿用系统通知
-        :param source: 渠道实例标识
-        :param userid: 手动操作用户；自动接管时为空
-        :param username: 接收结果通知的本地用户名
-        """
-        history = self.transfer_history_repository.get(history_id)
-        if not history:
-            host = cast(TransferMixinHost, self)
-            host.post_message(
-                Message(
-                    channel=channel,
-                    source=source,
-                    userid=userid,
-                    username=username,
-                    title="重新整理失败",
-                    text=f"整理记录 #{history_id} 不存在",
-                    link=host.runtime_config.history_url,
-                    save_history=False,
-                )
-            )
-            return
-
-        if not self.runtime_config.ai_agent_enable:
-            self.post_message(
-                Message(
-                    channel=channel,
-                    source=source,
-                    userid=userid,
-                    username=username,
-                    title="MoviePilot智能助手未启用，请在系统设置中启用",
-                    save_history=False,
-                )
-            )
-            return
-
-        rejection = ai_takeover_rejection(
-            history_id=history.id, task_id=getattr(history, "transfer_task_id", None),
-            repository=self.transfer_execution_repository,
-        )
-        if rejection:
-            self.post_message(
-                Message(
-                    channel=channel,
-                    source=source,
-                    userid=userid,
-                    username=username,
-                    title="智能助手暂时无法接管",
-                    text=rejection,
-                    link=self.runtime_config.history_url,
-                    save_history=False,
-                )
-            )
-            return
-
-        redo_prompt = build_manual_redo_prompt(history)
-
-        async def _run_ai_takeover() -> None:
-            """
-            运行整理失败后的 AI 接管流程，并收集最终处理说明。
-            """
-            final_output = ""
-
-            def _capture_output(text_output: str) -> None:
-                """
-                记录接管 Agent 的最新输出，供整理失败回执使用。
-                """
-                nonlocal final_output
-                final_output = text_output or ""
-
-            try:
-                await self.async_post_message(
-                    Message(
-                        channel=channel,
-                        source=source,
-                        userid=userid,
-                        username=username,
-                        title=f"已将整理记录 #{history_id} 交给智能助手处理",
-                        text="处理完成后会在这里回复结果。",
-                        link=self.runtime_config.history_url,
-                        save_history=False,
-                    )
-                )
-                manager = get_running_agent_manager()
-                if manager is None:
-                    raise RuntimeError("智能助手服务未运行")
-                await manager.run_background_prompt(
-                    message=redo_prompt,
-                    session_prefix=f"__agent_manual_redo_{history_id}",
-                    output_callback=_capture_output,
-                    reply_mode=ReplyMode.CAPTURE_ONLY,
-                    allow_message_tools=False,
-                )
-                await self.async_post_message(
-                    Message(
-                        channel=channel,
-                        source=source,
-                        userid=userid,
-                        username=username,
-                        title="智能助手分析完成",
-                        text=final_output.strip()
-                        or f"整理记录 #{history_id} 分析结束，请查看整理历史确认文件处理结果。",
-                        link=self.runtime_config.history_url,
-                        save_history=False,
-                    )
-                )
-            except Exception as e:
-                logger.error(f"智能助手重新整理失败：{e}", exc_info=True)
-                await self.async_post_message(
-                    Message(
-                        channel=channel,
-                        source=source,
-                        userid=userid,
-                        username=username,
-                        title="智能助手整理失败",
-                        text="智能助手整理失败，请稍后重试",
-                        link=self.runtime_config.history_url,
-                        save_history=False,
-                    )
-                )
-
-        try:
-            registry = get_task_registry()
-            loop = main_loop_registry.require()
-            registry.submit_threadsafe(
-                _run_ai_takeover(),
-                loop=loop,
-                owner="chain.transfer.ai_takeover",
-            )
-        except RuntimeError as error:
-            logger.warning("智能助手整理任务提交失败：%s", error)
-            self.post_message(
-                Message(
-                    channel=channel,
-                    source=source,
-                    userid=userid,
-                    username=username,
-                    title="智能助手整理失败",
-                    text="系统正在关闭，无法提交处理任务，请稍后重试。",
-                    link=self.runtime_config.history_url,
-                    save_history=False,
-                )
-            )
-            return
-
-    def _maybe_take_over_failed_transfer(
-            self, *, history_id: int, task_id: Optional[str], error: str,
-            failure_stage: Optional[str], retry_count: int, username: Optional[str],
-    ) -> None:
-        """
-        在新失败结算后自动提交可修正的识别拒绝，不处理文件副作用或耗尽预算的任务。
-
-        :param history_id: 刚提交的失败历史标识
-        :param task_id: 对应持久任务标识
-        :param error: 本次失败的原因
-        :param failure_stage: 已知失败阶段；未提供时按原因分类
-        :param retry_count: 当前失败周期已消耗的次数
-        :param username: 接收分析结果的本地用户名
-        """
-        if (not self.runtime_config.ai_agent_enable or not self.runtime_config.ai_agent_retry_transfer
-                or retry_count >= max_failed_retries() or not task_id):
-            return
-        stage = failure_stage or classify_transfer_failure(error).stage
-        if stage not in {TransferFailureStage.RECOGNITION, TransferFailureStage.PLANNING}:
-            return
-        snapshot = self.transfer_execution_repository.get_snapshot(task_id=task_id)
-        if (snapshot is None or snapshot.state is not TransferExecutionState.FAILED
-                or snapshot.terminal_history_id != history_id or len(snapshot.steps) != 1
-                or snapshot.retry_count >= max_failed_retries()):
-            return
-        step = snapshot.steps[0]
-        if step.phase != "planning" or step.kind != "reject" or step.state.value != "succeeded":
-            return
-        self._take_over_transfer_history_by_ai(
-            history_id=history_id, channel=None, source=None, userid=None, username=username,
-        )
 
     def _re_transfer(
             self,

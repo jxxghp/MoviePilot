@@ -16,7 +16,7 @@ CHANNEL_EXTENSION_API_VERSION: Final[int] = 1
 type AdmissionMode = Literal["manual", "manual_rules", "rules", "open"]
 type AutoDownloadMode = Literal["off", "specified", "all"]
 type RuleKind = Literal["user", "group", "private"]
-type InteractionScope = Literal["search", "subscribe", "download", "schedule"]
+type InteractionScope = Literal["search", "subscribe", "download"]
 type ChannelMode = Literal["standard", "app", "bot"]
 type ChannelText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 type ChannelRevision = Annotated[int, Field(ge=1)]
@@ -249,7 +249,6 @@ class InteractionPolicy(BaseModel):
     revision: ChannelRevision = Field(description="该策略的条件写入版本")
 
 
-
 class InteractionPolicyView(InteractionPolicy):
     """
     API 只读投影允许所属模块补充兼容字段，持久化模型仍拒绝未知字段。
@@ -271,7 +270,6 @@ class ChannelSettings(BaseModel):
     interactions: dict[str, InteractionPolicy] = Field(default_factory=dict, description="按连接 ID 存储的交互策略")
 
     orders: dict[Literal["notification", "interaction"], tuple[ChannelText, ...]] = Field(default_factory=dict, description="通知与交互页面各自保存的连接卡片顺序")
-
 
 
     @model_validator(mode="after")
@@ -361,7 +359,6 @@ class ChannelConnectionReferences(BaseModel):
     """
 
     member_count: int = Field(ge=0, description="此连接的成员和申请记录数量")
-    task_count: int = Field(ge=0, description="以此连接成员为执行主体的任务记录数量")
 
 
 class ChannelCredentialRotation(BaseModel):

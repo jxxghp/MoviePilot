@@ -203,9 +203,10 @@ def test_release_workflows_pin_and_record_external_payload_identities() -> None:
             "org.moviepilot.plugins-revision=",
             "org.moviepilot.resources-revision=",
             "org.moviepilot.plugin-market-wiki-revision=",
-            "org.moviepilot.models-catalog-digest=",
         ):
             assert label in workflow
+        assert "models.dev" not in workflow
+        assert "models-catalog-digest" not in workflow
 
         assert "git ls-remote https://github.com/jxxghp/MoviePilot-Plugins.git" in workflow
         assert "git ls-remote https://github.com/jxxghp/MoviePilot-Resources.git" in workflow

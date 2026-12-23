@@ -201,7 +201,7 @@ def _notification_connection_candidates(notification: Message) -> frozenset[tupl
     """
     if notification.delivery_connection is not None:
         return frozenset((notification.delivery_connection,))
-    interaction = notification.delivery_kind in {"reply", "task_result"}
+    interaction = notification.delivery_kind == "reply"
     return frozenset(
         (conf.id, conf.identity_namespace or conf.id)
         for conf in get_notification_configs()

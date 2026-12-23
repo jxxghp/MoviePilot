@@ -17,7 +17,6 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, ValidationError
-from starlette.requests import Request
 from starlette.responses import Response as StarletteResponse
 from starlette.responses import StreamingResponse
 
@@ -38,15 +37,9 @@ from app.factory import (
     localized_validation_exception_handler,
     persistence_unavailable_handler,
 )
-from app.runtime.config import settings
 from app.runtime.localization import LocaleHelper
 from app.schemas.common import JsonData
-from app.schemas.exception import (
-    AgentChatPersistenceUnavailableError,
-    DatabaseWorkerClosedError,
-    DatabaseWorkerOverloadedError,
-    PersistenceUnavailableError,
-)
+from app.schemas.exception import DatabaseWorkerClosedError, DatabaseWorkerOverloadedError, PersistenceUnavailableError
 from app.schemas.response import Response
 
 pytestmark = pytest.mark.anyio
@@ -192,12 +185,6 @@ def api_app() -> FastAPI:
         """
         raise DatabaseWorkerClosedError("worker closed")
 
-    @app.get("/agent-chat-persistence-unavailable")
-    async def get_agent_chat_persistence_unavailable() -> None:
-        """
-        模拟 AgentChat 自身 admission 拒绝新写入。
-        """
-        raise AgentChatPersistenceUnavailableError("agent persistence full")
 
     @app.get("/native", response_model=None)
     async def get_native_response() -> dict[str, bool]:
@@ -491,24 +478,6 @@ async def test_database_worker_closed_is_retryable_service_unavailable(
     }
 
 
-async def test_agent_chat_persistence_rejection_is_retryable_service_unavailable(
-    api_app: FastAPI,
-) -> None:
-    """
-    AgentChat 自身 admission 拒绝也应返回可重试的 503。
-    """
-    async with make_client(api_app) as client:
-        response = await client.get("/agent-chat-persistence-unavailable")
-
-    assert response.status_code == 503
-    assert response.headers["retry-after"] == "1"
-    assert response.json() == {
-        "success": False,
-        "message": "服务当前繁忙，请稍后重试",
-        "data": None,
-    }
-
-
 def test_create_app_registers_persistence_unavailable_handler() -> None:
     """
     生产组合根必须为持久化暂不可用登记统一 503 处理器。
@@ -518,42 +487,6 @@ def test_create_app_registers_persistence_unavailable_handler() -> None:
     app = create_app()
 
     assert app.exception_handlers[PersistenceUnavailableError] is (persistence_unavailable_handler)
-
-
-@pytest.mark.parametrize(
-    "path",
-    [
-        f"{settings.API_V1_STR}/openai/v1/chat/completions",
-        f"{settings.API_V1_STR}/anthropic/v1/messages",
-        f"{settings.API_V1_STR}/mcp",
-    ],
-)
-async def test_database_worker_overload_preserves_retry_after_for_native_protocols(
-    path: str,
-):
-    """
-    OpenAI、Anthropic 和 MCP 的原生 503 也必须保留重试提示。
-    """
-    scope = {
-        "type": "http",
-        "http_version": "1.1",
-        "method": "GET",
-        "scheme": "http",
-        "path": path,
-        "raw_path": path.encode(),
-        "query_string": b"",
-        "headers": [],
-        "server": ("testserver", 80),
-        "client": ("testclient", 123),
-        "root_path": "",
-    }
-    response = await persistence_unavailable_handler(
-        Request(scope),
-        DatabaseWorkerOverloadedError("worker full"),
-    )
-
-    assert response.status_code == 503
-    assert response.headers["retry-after"] == "1"
 
 
 async def test_validation_error_uses_unified_model(api_app: FastAPI):
@@ -690,18 +623,11 @@ def test_response_rejects_fields_outside_unified_protocol():
         Response[None](success=True, message_i18n="unexpected")
 
 
-def test_v1_routes_use_response_route_except_native_protocols():
+def test_v1_routes_use_response_route():
     """
-    v1 普通接口应使用统一路由，标准协议路由保持原生实现。
+    Lite 的 v1 路由统一使用响应包装，不保留第三方模型协议例外。
     """
-    native_paths = {
-        "/openai/v1/models",
-        "/openai/v1/chat/completions",
-        "/openai/v1/responses",
-        "/anthropic/v1/messages",
-    }
-
-    assert all(isinstance(route, ResponseAPIRoute) or path in native_paths for path, route in _v1_compat_routes())
+    assert all(isinstance(route, ResponseAPIRoute) for _, route in _v1_compat_routes())
 
 
 def test_v1_json_routes_have_concrete_data_models():
@@ -730,8 +656,6 @@ def test_v1_model_free_routes_match_audited_native_allowlist():
     """
     expected_routes = {
         ("/message/", "incoming_verify"),
-        ("/message/agent/file/{file_id}", "download_web_agent_file"),
-        ("/message/agent/stream", "web_agent_stream"),
         ("/mediaserver/stream", "stream_item_content"),
         ("/mediaserver/stream-subtitle", "stream_item_subtitle"),
         ("/mediaserver/chapter-image", "mediaserver_chapter_image"),
@@ -754,14 +678,9 @@ def test_v1_model_free_routes_match_audited_native_allowlist():
         ("/subscribe/{subscription_id}/logs/download", "download_subscription_logs"),
         ("/system/logging", "get_logging"),
         ("/system/logging/download/{name}", "download_logging"),
-        (
-            "/llm/provider-auth/callback/{provider_id}",
-            "llm_provider_auth_callback",
-        ),
         ("/plugin/file/{plugin_id}/{filepath:path}", "plugin_static_file"),
         ("/storage/download", "download"),
         ("/storage/image", "image"),
-        ("/mcp", "delete_mcp_session"),
     }
     actual_routes = {
         (path, route.name)
@@ -770,172 +689,6 @@ def test_v1_model_free_routes_match_audited_native_allowlist():
     }
 
     assert actual_routes == expected_routes
-
-
-def test_native_protocol_openapi_has_explicit_response_schemas():
-    """
-    OpenAI、Anthropic 与 MCP 原生协议响应必须在 OpenAPI 中明确建模。
-    """
-    from app.factory import create_app
-    from app.startup.initializers.routers import init_routers
-
-    app = create_app()
-    init_routers(app)
-    schema = app.openapi()
-    operations = {
-        ("/api/v1/openai/v1/models", "get"): "OpenAIErrorResponse",
-        ("/api/v1/openai/v1/chat/completions", "post"): "OpenAIErrorResponse",
-        ("/api/v1/openai/v1/responses", "post"): "OpenAIErrorResponse",
-        ("/api/v1/anthropic/v1/messages", "post"): "AnthropicErrorResponse",
-    }
-
-    for (path, method), error_model in operations.items():
-        success_content = schema["paths"][path][method]["responses"]["200"]["content"]
-        response_schema = success_content["application/json"]["schema"]
-        assert response_schema
-        if path.endswith(("/chat/completions", "/messages")):
-            assert success_content["text/event-stream"]["schema"] == {"type": "string"}
-        for status_code in ("400", "401", "422", "500", "503"):
-            error_schema = schema["paths"][path][method]["responses"][status_code]["content"]["application/json"][
-                "schema"
-            ]
-            assert error_schema["$ref"].endswith(f"/{error_model}")
-
-    mcp_schema = schema["paths"]["/api/v1/mcp"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
-    assert len(mcp_schema["anyOf"]) == 2
-    post_responses = schema["paths"]["/api/v1/mcp"]["post"]["responses"]
-    delete_responses = schema["paths"]["/api/v1/mcp"]["delete"]["responses"]
-    assert delete_responses["204"] == {"description": "MCP 会话已终止"}
-    for status_code in ("400", "401", "403", "404", "409", "422", "500"):
-        for responses in (post_responses, delete_responses):
-            error_ref = responses[status_code]["content"]["application/json"]["schema"]["$ref"]
-            assert error_ref.endswith("/McpJsonRpcError")
-
-
-async def test_native_protocol_validation_errors_keep_native_shapes():
-    """
-    OpenAI 与 Anthropic 的请求校验错误应保持各自协议的错误结构。
-    """
-    from app.factory import create_app
-    from app.startup.initializers.routers import init_routers
-
-    app = create_app()
-    init_routers(app)
-    async with make_client(app) as client:
-        openai_response = await client.post(
-            "/api/v1/openai/v1/chat/completions",
-            json={"messages": "invalid"},
-        )
-        openai_responses_response = await client.post(
-            "/api/v1/openai/v1/responses",
-            json={},
-        )
-        anthropic_response = await client.post(
-            "/api/v1/anthropic/v1/messages",
-            json={"messages": "invalid"},
-        )
-
-    assert openai_response.status_code == 422
-    assert openai_response.json() == {
-        "error": {
-            "message": "Input should be a valid list",
-            "type": "invalid_request_error",
-            "param": "messages",
-            "code": "invalid_request_error",
-        }
-    }
-    assert openai_responses_response.status_code == 422
-    assert openai_responses_response.json()["error"]["type"] == ("invalid_request_error")
-    assert openai_responses_response.json()["error"]["param"] == "input"
-    assert anthropic_response.status_code == 422
-    assert anthropic_response.json() == {
-        "type": "error",
-        "error": {
-            "type": "invalid_request_error",
-            "message": "messages: Input should be a valid list",
-        },
-    }
-
-
-async def test_mcp_root_auth_error_keeps_jsonrpc_shape():
-    """
-    MCP 根端点的依赖异常应保持 JSON-RPC，REST 子端点仍由统一协议处理。
-    """
-    from app.factory import create_app
-    from app.startup.initializers.routers import init_routers
-
-    app = create_app()
-    init_routers(app)
-    async with make_client(app) as client:
-        response = await client.post(
-            "/api/v1/mcp",
-            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
-        )
-
-    payload = response.json()
-    assert response.status_code == 401
-    assert payload["jsonrpc"] == "2.0"
-    assert payload["id"] is None
-    assert payload["error"]["code"] == -32001
-    assert "success" not in payload
-
-
-async def test_native_ai_http_and_unhandled_errors_keep_protocol_shapes():
-    """
-    兼容协议的依赖异常与未捕获异常都应返回原生错误体。
-    """
-    from starlette.requests import Request
-
-    def request_for(path: str) -> Request:
-        """
-        构造直接调用异常处理器所需的最小请求对象。
-        """
-        return Request(
-            {
-                "type": "http",
-                "method": "POST",
-                "path": path,
-                "headers": [],
-                "query_string": b"",
-                "server": ("testserver", 80),
-                "client": ("testclient", 123),
-                "scheme": "http",
-            }
-        )
-
-    openai_http = await localized_http_exception_handler(
-        request_for("/api/v1/openai/v1/chat/completions"),
-        HTTPException(status_code=401, detail="Invalid bearer token."),
-    )
-    anthropic_http = await localized_http_exception_handler(
-        request_for("/api/v1/anthropic/v1/messages"),
-        HTTPException(status_code=403, detail="invalid x-api-key"),
-    )
-    openai_crash = await localized_unhandled_exception_handler(
-        request_for("/api/v1/openai/v1/responses"),
-        RuntimeError("private openai failure"),
-    )
-    anthropic_crash = await localized_unhandled_exception_handler(
-        request_for("/api/v1/anthropic/v1/messages"),
-        RuntimeError("private anthropic failure"),
-    )
-
-    openai_http_payload = openai_http.body.decode()
-    anthropic_http_payload = anthropic_http.body.decode()
-    openai_crash_payload = openai_crash.body.decode()
-    anthropic_crash_payload = anthropic_crash.body.decode()
-    assert openai_http.status_code == 401
-    assert '"type":"authentication_error"' in openai_http_payload
-    assert '"success"' not in openai_http_payload
-    assert anthropic_http.status_code == 403
-    assert '"type":"authentication_error"' in anthropic_http_payload
-    assert '"success"' not in anthropic_http_payload
-    assert openai_crash.status_code == 500
-    assert '"type":"server_error"' in openai_crash_payload
-    assert "private openai failure" not in openai_crash_payload
-    assert anthropic_crash.status_code == 500
-    assert '"type":"api_error"' in anthropic_crash_payload
-    assert "private anthropic failure" not in anthropic_crash_payload
 
 
 def test_servarr_and_cookiecloud_openapi_has_explicit_models():
@@ -1128,14 +881,12 @@ def test_openapi_success_models_have_no_implicit_empty_nested_schemas():
         "ManageRequest",
         # 通用管理响应的 data 为模块自定义结构，按设计不固定字段。
         "Response_Dict_str__Any__",
-        # LLM 提供商管理响应的 data 目录查询为列表、其余动作为映射。
-        "Response_Union_List_Dict_str__Any____Dict_str__Any___",
         # 通知渠道配置由各渠道模块定义，保留动态键值以承载渠道特有选项。
         "NotificationConf",
         # 社区勋章记录原样透传 Wiki 名单，字段由名单契约定义，省略的字段保持缺省。
         "GithubCommunityProfile",
     }
-    allowed_empty_components = {"McpJsonRpcEmptyResult"}
+    allowed_empty_components: set[str] = set()
     violations = []
 
     def visit(node: Any, component: str, location: str) -> None:

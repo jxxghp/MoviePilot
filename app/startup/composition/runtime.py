@@ -38,7 +38,6 @@ from app.application.subscription.contract import (
 from app.application.transfer.execution import TransferExecutionRepository
 from app.runtime.tasks import TaskRegistry
 from app.startup.composition.context import (
-    AgentChatRuntime,
     AuthenticationRuntime,
     HistoryRuntime,
     HostRuntime,
@@ -55,7 +54,6 @@ if TYPE_CHECKING:
     from app.application.classification.runtime import ClassificationRuntime
     from app.application.messaging.message import MessageHelper, MessageQueueManager
     from app.application.subscription.execution import SubscriptionSearchRepository
-    from app.startup.composition.agent import AgentComposition
     from app.startup.composition.configuration import ConfigurationComposition
     from app.startup.composition.database import DatabaseComposition
     from app.startup.composition.security import SecurityComposition
@@ -64,7 +62,7 @@ if TYPE_CHECKING:
 @dataclass(frozen=True, slots=True)
 class RuntimeDependencies:
     """
-    保存 HostRuntime、Agent 与 Chain 复用的同一批有状态依赖。
+    保存 HostRuntime 与 Chain 复用的同一批有状态依赖。
 
     :param download_history: 下载历史的持久化查询与写入端口
     :param transfer_history: 整理历史的持久化查询端口
@@ -95,7 +93,6 @@ class RuntimeInputs:
 
     :param configuration: 配置与用户设置组合结果
     :param database: 数据库查询与插件持久化组合结果
-    :param agent: Agent 数据端口及执行服务组合结果
     :param authentication: 用户、通行密钥等认证端口组合结果
     :param classification: 媒体分类运行时规则
     :param classification_execution: 分类规则执行端口
@@ -105,7 +102,6 @@ class RuntimeInputs:
 
     configuration: ConfigurationComposition
     database: DatabaseComposition
-    agent: AgentComposition
     authentication: SecurityComposition
     classification: ClassificationRuntime
     classification_execution: ClassificationExecutionPort
@@ -134,7 +130,7 @@ class RuntimeComposition:
 
 def compose_runtime_dependencies() -> RuntimeDependencies:
     """
-    构造一个 lifespan 内由 Agent、Chain 与 HostRuntime 共享的依赖。
+    构造一个 lifespan 内由 Chain 与 HostRuntime 共享的依赖。
     """
     # 具体 DB adapter 延迟到执行期加载，导入组合 owner 不得启动或牵入数据库 worker。
     from app.application.messaging.message import MessageHelper, MessageQueueManager
@@ -231,20 +227,15 @@ def compose_runtime(inputs: RuntimeInputs) -> RuntimeComposition:
         system_config=inputs.authentication.system_config,
         passkey=inputs.authentication.passkey,
         widget_scope=inputs.authentication.widget_scope,
-        mcp_key_scope=inputs.authentication.mcp_key_scope,
     )
     async_rule_scope = partial(
         async_rule_group_mutation_scope,
         configuration.system_config.publish_many,
     )
+    from app.db.adapters.plugindata import TransactionalPluginDataRepository
+
     host_runtime = HostRuntime(
-        agent_chat=AgentChatRuntime(
-            async_session=get_async_db,
-            repository=inputs.agent.chat_repository,
-            transaction=SqlAlchemyAsyncUnitOfWork,
-            persistence=inputs.agent.persistence,
-        ),
-        agent=inputs.agent.data,
+        plugin_data=TransactionalPluginDataRepository(async_session_scope),
         persistence=PersistenceRuntime(
             sync_session=get_db,
             async_session=get_async_db,
@@ -272,6 +263,7 @@ def compose_runtime(inputs: RuntimeInputs) -> RuntimeComposition:
             standalone=dependencies.site,
         ),
         subscription=SubscriptionRuntime(
+            standalone=inputs.dependencies.subscription,
             async_session=get_async_db,
             repository=SessionSubscriptionRepository,
             history_repository=SessionSubscriptionHistoryRepository,

@@ -28,18 +28,6 @@ FROZEN_EGRESS_EDGES_BY_REASON = {
         ("app.adapters.network.http", "urllib3"),
     },
     "sdk_transport": {
-        ("app.agent.llm.capability", "openai"),
-        ("app.agent.llm.helper", "httpx"),
-        ("app.agent.llm.helper", "langchain_anthropic"),
-        ("app.agent.llm.helper", "langchain_aws"),
-        ("app.agent.llm.helper", "langchain_deepseek"),
-        ("app.agent.llm.helper", "langchain_google_genai"),
-        ("app.agent.llm.helper", "langchain_openai"),
-        ("app.agent.llm.discovery", "boto3"),
-        ("app.agent.llm.discovery", "botocore"),
-        ("app.agent.llm.discovery", "google.genai"),
-        ("app.agent.llm.discovery", "openai"),
-        ("app.agent.tools.impl.search_web", "ddgs"),
         ("app.modules.discord.discord", "discord"),
         ("app.modules.filemanager.storages.smb", "smbclient"),
         ("app.modules.filemanager.storages.u115", "oss2"),
@@ -108,18 +96,6 @@ FROZEN_EGRESS_FINGERPRINT_BY_EDGE = {
     ("app.adapters.network.ip", "socket.gethostbyname"): "a43e8969e2f26546fcf925b258728b309f1b9b966ff3c7b48a64273b8c82d048",
     ("app.adapters.network.resolver", "socket.getaddrinfo"): "1b1ce6763d730d7aa9c35d32a668560013c939467dcb3087357ffa53653ff306",
     ("app.adapters.mediastream", "socket.getaddrinfo"): "7d2dacd96e8845f7d346d6afe0af16e80db9020f60c65643632011a928627537",
-    ("app.agent.llm.capability", "openai"): "60160ab01b60be2c9794b9724a50b90f8875c6a10748ff9392a1e4bc7d48c334",
-    ("app.agent.llm.helper", "httpx"): "caeccd432f48d9a23948dd5b9220ddbebc57d2b2936bfa499fc7d4876e935ea8",
-    ("app.agent.llm.helper", "langchain_anthropic"): "c8d2c3166c4d42d61e7ef38a25080cac0f93422f47393df6dc19b329a7f72265",
-    ("app.agent.llm.helper", "langchain_aws"): "51dd02f5e2305cce4e1f6f29b4ed47edf54dde9f6557781178a6edf96bfeeb6b",
-    ("app.agent.llm.helper", "langchain_deepseek"): "bcf8b1ffae0995cfc33cfe26609cef8014cd2ce036b845c2a88c0cd878b1ebc4",
-    ("app.agent.llm.helper", "langchain_google_genai"): "79ae88c63908da9ea36dcfc23c4ad5345bc5d1977b80cc2e0b89292d063ed8ee",
-    ("app.agent.llm.helper", "langchain_openai"): "15775bf1694780d5cf516e6cc3d3b5174ebb25e3038433132d3071e6abceba52",
-    ("app.agent.llm.discovery", "boto3"): "9b49a7988025e00f5758115804281695d11e5327b8cd49f662ec579d29419f11",
-    ("app.agent.llm.discovery", "botocore"): "74285ca518bd6e863adc78e84a387abd84c4f8fd22872e447a9c4acf64386b66",
-    ("app.agent.llm.discovery", "google.genai"): "5b87a7bb210b521bd21971fb6e3d19ca450658548670106e3c756c0ce3a83cad",
-    ("app.agent.llm.discovery", "openai"): "fff154461ff3fdfdf1daea0530dcb68589d6ad7a67f3966e3b86338b483e6dfd",
-    ("app.agent.tools.impl.search_web", "ddgs"): "377e73bb3be804b825d60ad6e792344ca633de107f8c4dbb45d50a34a4dfa04b",
     ("app.cli", "urllib.request"): "71b3e5be2a7d85fdc7a207d15c0e690d7ab96b335b882a3eaec03a1cb4ec1d1b",
     ("app.doctor.checks", "socket.create_connection"): "dfb34d4710353029dcc06e0e0ce3b299bae1a7e71a5743de1d253ac26380f9b6",
     ("app.doctor.checks", "urllib.request"): "d8dd2279263ef58c3b4c59c70451533a4fc27d2ccd76960ca3aff29cd73f3354",
@@ -877,7 +853,7 @@ def test_egress_policy_rejects_classification_swaps() -> None:
     """
     facts = [
         {"source": "app.adapters.network.http", "target": "httpx"},
-        {"source": "app.agent.llm.capability", "target": "openai"},
+        {"source": "app.modules.discord.discord", "target": "discord"},
     ]
     swapped = [
         {
@@ -886,7 +862,7 @@ def test_egress_policy_rejects_classification_swaps() -> None:
         },
         {
             "reason_code": "direct_http",
-            "facts": [{"source": "app.agent.llm.capability", "target": "openai"}],
+            "facts": [{"source": "app.modules.discord.discord", "target": "discord"}],
         },
     ]
 
@@ -895,7 +871,7 @@ def test_egress_policy_rejects_classification_swaps() -> None:
         [],
         [
             ("app.adapters.network.http", "httpx"),
-            ("app.agent.llm.capability", "openai"),
+            ("app.modules.discord.discord", "discord"),
         ],
     )
 
