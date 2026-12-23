@@ -572,9 +572,7 @@ async def get_user_global_setting(
         }
     )
     agent_enabled = bool(runtime_settings.get("AI_AGENT_ENABLE"))
-    if agent_enabled and not agent_access_allowed(
-        current_user, admin_only=bool(runtime_settings.get("AI_AGENT_ADMIN_ONLY", True))
-    ):
+    if agent_enabled and not agent_access_allowed(current_user):
         agent_enabled = False
     info["AI_AGENT_ENABLE"] = agent_enabled
     # 智能助手不可用时，智能推荐及语音能力强制返回False

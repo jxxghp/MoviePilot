@@ -25,7 +25,6 @@ from app.application.security.user import (
 )
 from app.application.security.userconfig import get_configured_user_configuration
 from app.domain.authorization import CHANNEL_OPERATION_SCOPES, authorize_web_operation, has_web_permission
-from app.runtime.settings import get_runtime_setting
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.startup.composition.context import HostRuntime
 
@@ -161,22 +160,18 @@ async def get_current_active_user_async(
     return current_user
 
 
-def agent_access_allowed(current_user: Any, *, admin_only: bool | None = None) -> bool:
+def agent_access_allowed(current_user: Any) -> bool:
     """
     判断当前主体是否允许使用 AI 助手。
 
     超级管理员始终可用；渠道成员按实时 agent_chat 能力放行；
-    普通网页账号在关闭管理员开关后可用，开启时需具备“管理 → 智能助手”功能权限。
+    普通网页账号需具备“管理 → 智能助手”功能权限。
     """
     if current_user.is_superuser:
         return True
     if getattr(current_user, "authorization_id", None):
         permissions = getattr(current_user, "permissions", None)
         return bool(permissions and permissions.get("agent_chat") is True)
-    if admin_only is None:
-        admin_only = bool(get_runtime_setting("AI_AGENT_ADMIN_ONLY", True))
-    if not admin_only:
-        return True
     return has_web_permission(
         False, getattr(current_user, "permissions", None), "manage", "manage.agent"
     )

@@ -26,11 +26,6 @@
       "group": "ai_agent",
       "source_file": "app/runtime/config.py"
     },
-    "AI_AGENT_ADMIN_ONLY": {
-      "description": "AI智能助手使用范围；仅控制网页端普通账号：开启时普通网页用户需在用户管理中获得管理权限中的智能助手功能（超级管理员始终可用），关闭后普通网页用户也可用，消息渠道成员不受开关影响，始终按渠道授权中的助手对话能力放行",
-      "group": "ai_agent",
-      "source_file": "app/runtime/config.py"
-    },
     "AI_AGENT_ENABLE": {
       "description": "AI智能体开关",
       "group": "ai_agent",

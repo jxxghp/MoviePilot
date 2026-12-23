@@ -662,13 +662,21 @@ def test_scheduled_reply_requires_live_authorization_service():
             raise AssertionError("expected unavailable channel authorization to reject delivery")
 
 
-@pytest.mark.parametrize(("admin_only", "allowed"), [(True, False), (False, True)])
-def test_web_agent_chat_follows_admin_only_setting(admin_only, allowed):
+@pytest.mark.parametrize(("permissions", "allowed"), [
+    (None, False),
+    ({"manage": True, "features": {"manage.agent": False}}, False),
+    ({"manage": True, "features": {"manage.agent": True}}, True),
+])
+def test_web_agent_chat_requires_manage_agent_permission(permissions, allowed):
     """
-    网页渠道的助手对话按管理员开关放行，渠道管理员标记不受该开关限制。
+    网页渠道的助手对话需具备管理权限中的智能助手，渠道管理员标记不受限制。
     """
+    from types import SimpleNamespace
+
     chain = MessageChain()
-    chain.runtime_config = replace(chain.runtime_config, ai_agent_admin_only=admin_only)
+    chain.user_repository = SimpleNamespace(
+        get_by_id=lambda user_id: SimpleNamespace(is_active=True, is_superuser=False, permissions=permissions)
+    )
     assert chain._agent_chat_allowed(NotificationChannel.WebAgent, "web", "10001", False) is allowed
     assert chain._agent_chat_allowed(NotificationChannel.Web, "web", "10001", True) is True
 

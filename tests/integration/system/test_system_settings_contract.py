@@ -384,14 +384,10 @@ class _AgentRuntimeSettings:
     只暴露助手相关字段的运行设置替身。
     """
 
-    def __init__(self, admin_only: bool) -> None:
-        self.admin_only = admin_only
-
     def snapshot(self, include):
         data = {key: False for key in include}
         data.update(
             AI_AGENT_ENABLE=True,
-            AI_AGENT_ADMIN_ONLY=self.admin_only,
             AI_RECOMMEND_ENABLED=True,
             LLM_SUPPORT_AUDIO_INPUT=True,
             LLM_SUPPORT_AUDIO_OUTPUT=True,
@@ -401,15 +397,13 @@ class _AgentRuntimeSettings:
     def get(self, key, default=None):
         if key == "AI_AGENT_ENABLE":
             return True
-        if key == "AI_AGENT_ADMIN_ONLY":
-            return self.admin_only
         return default
 
 
 @pytest.mark.asyncio
-async def test_agent_admin_only_gates_user_global_agent_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_manage_agent_permission_gates_user_global_agent_flags(monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    AI_AGENT_ADMIN_ONLY 开启时无权限网页用户拿不到助手，超管、管理权限中的智能助手用户和渠道 agent_chat 成员可用。
+    无权限网页用户拿不到助手，超管、管理权限中的智能助手用户和渠道 agent_chat 成员可用。
     """
     from types import SimpleNamespace
 
@@ -418,7 +412,7 @@ async def test_agent_admin_only_gates_user_global_agent_flags(monkeypatch: pytes
     runtime = MagicMock()
     runtime.system.user_global = AsyncMock(return_value={})
     monkeypatch.setattr(
-        "app.api.endpoints.system.get_runtime_settings", lambda: _AgentRuntimeSettings(admin_only=True)
+        "app.api.endpoints.system.get_runtime_settings", lambda: _AgentRuntimeSettings()
     )
     response = await get_user_global_setting(
         current_user=SimpleNamespace(is_superuser=False, is_active=True), runtime=runtime
@@ -439,15 +433,6 @@ async def test_agent_admin_only_gates_user_global_agent_flags(monkeypatch: pytes
         response = await get_user_global_setting(current_user=current_user, runtime=runtime)
         assert response.data["AI_AGENT_ENABLE"] is True
         assert response.data["AI_RECOMMEND_ENABLED"] is True
-
-    monkeypatch.setattr(
-        "app.api.endpoints.system.get_runtime_settings", lambda: _AgentRuntimeSettings(admin_only=False)
-    )
-    response = await get_user_global_setting(
-        current_user=SimpleNamespace(is_superuser=False, is_active=True), runtime=runtime
-    )
-    assert response.data["AI_AGENT_ENABLE"] is True
-    assert response.data["AI_RECOMMEND_ENABLED"] is True
 
 
 @pytest.mark.asyncio

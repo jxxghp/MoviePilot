@@ -137,16 +137,20 @@ class MessageFact:
 @dataclass(frozen=True)
 class PluginFact:
     """
-    单条已启用插件实例的轻量事实。
+    单条已安装且装载启用插件实例的轻量事实。
 
     :param plugin_id: 源插件标识
-    :param plugin_name: 插件展示名
+    :param plugin_name: 插件实例级覆盖展示名
     :param created_at: 创建时间文本
+    :param instance_id: 插件运行实例标识（本体与源插件标识一致，分身为独立标识）
+    :param config_enabled: 插件配置中声明的业务启用位，未显式声明时为 None
     """
 
     plugin_id: str
     plugin_name: str | None
     created_at: str | None
+    instance_id: str | None = None
+    config_enabled: bool | None = None
 
 
 @dataclass(frozen=True)

@@ -53,6 +53,7 @@ from app.application.notification import channel_interaction_is_enabled, get_not
 from app.application.security.authorization import (
     ChannelAuthorizationService,
     get_channel_authorization,
+    has_web_agent_permission,
     scoped_admission,
 )
 from app.chain.base import ChainBase
@@ -706,12 +707,19 @@ class MessageChain(ChainBase):
         """
         判断当前说话人是否允许使用 AI 助手。
 
-        渠道管理员与具备 agent_chat 的成员可用；普通网页用户仅在关闭管理员开关后可用。
+        渠道管理员与具备 agent_chat 的成员可用；普通网页用户需具备“管理 → 智能助手”权限。
         """
         if is_channel_admin is True:
             return True
         if channel in {NotificationChannel.Web, NotificationChannel.WebAgent}:
-            return not self.runtime_config.ai_agent_admin_only
+            try:
+                user = self.user_repository.get_by_id(int(userid))
+            except (TypeError, ValueError):
+                return False
+            return bool(
+                user and user.is_active
+                and (user.is_superuser or has_web_agent_permission(getattr(user, "permissions", None)))
+            )
         if principal is not None:
             return bool(principal.is_superuser or principal.permissions.get("agent_chat") is True)
         authorization = get_channel_authorization()

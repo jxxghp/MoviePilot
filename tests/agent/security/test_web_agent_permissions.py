@@ -582,9 +582,9 @@ def test_channel_download_history_uses_current_owner_after_web_permission_merge(
     authorize.assert_called_once_with("channel-member", "download.history.list")
 
 
-def test_agent_access_gate_follows_admin_only_and_channel_scope(monkeypatch) -> None:
+def test_agent_access_gate_requires_manage_agent_permission() -> None:
     """
-    AI 助手访问校验：超管与具备 agent_chat 的渠道成员放行，普通网页用户受管理员开关和智能助手权限控制。
+    AI 助手访问校验：超管与具备 agent_chat 的渠道成员放行，普通网页用户需具备管理权限中的智能助手。
     """
     from app.api.dependencies.auth import agent_access_allowed, ensure_agent_access, require_agent_access_async
 
@@ -602,7 +602,6 @@ def test_agent_access_gate_follows_admin_only_and_channel_scope(monkeypatch) -> 
     channel_member = SimpleNamespace(
         is_superuser=False, is_active=True, authorization_id="member-1", permissions={"agent_chat": False}
     )
-    monkeypatch.setattr("app.api.dependencies.auth.get_runtime_setting", lambda key, default=None: True)
     assert agent_access_allowed(SimpleNamespace(is_superuser=True)) is True
     assert agent_access_allowed(regular) is False
     assert agent_access_allowed(web_manager) is True
@@ -618,9 +617,7 @@ def test_agent_access_gate_follows_admin_only_and_channel_scope(monkeypatch) -> 
         asyncio.run(require_agent_access_async(regular))
     channel_member.permissions["agent_chat"] = True
     assert agent_access_allowed(channel_member) is True
-    monkeypatch.setattr("app.api.dependencies.auth.get_runtime_setting", lambda key, default=None: False)
-    assert agent_access_allowed(regular) is True
-    assert asyncio.run(require_agent_access_async(regular)) is regular
+    assert asyncio.run(require_agent_access_async(web_manager)) is web_manager
 
 
 def test_agent_resource_access_gate(monkeypatch) -> None:
@@ -659,28 +656,29 @@ def test_agent_resource_access_gate(monkeypatch) -> None:
             web_token, SimpleNamespace(get_user_by_id=lambda user_id: SimpleNamespace(is_superuser=False, is_active=False))
         )
     assert error.value.status_code == 401
-    monkeypatch.setattr("app.api.dependencies.auth.get_runtime_setting", lambda key, default=None: True)
     with pytest.raises(HTTPException) as error:
         require_agent_resource_access(web_token, SimpleNamespace(get_user_by_id=lambda user_id: regular))
     assert error.value.status_code == 403
-    monkeypatch.setattr("app.api.dependencies.auth.get_runtime_setting", lambda key, default=None: False)
-    assert require_agent_resource_access(web_token, SimpleNamespace(get_user_by_id=lambda user_id: regular)) is web_token
+    granted = SimpleNamespace(
+        is_superuser=False,
+        is_active=True,
+        authorization_id=None,
+        permissions={"manage": True, "features": {"manage.agent": True}},
+    )
+    assert require_agent_resource_access(web_token, SimpleNamespace(get_user_by_id=lambda user_id: granted)) is web_token
 
 
-def test_web_execution_user_requires_superuser_when_admin_only(monkeypatch) -> None:
+def test_web_execution_user_requires_manage_agent_permission() -> None:
     """
-    网页渠道的任务执行账号在管理员开关开启时需为超管或具备智能助手权限，其他渠道不受该开关影响。
+    网页渠道的任务执行账号需为超管或具备智能助手权限，其他渠道不受影响。
     """
     from app.agent.identity import AgentIdentityError, require_execution_user
 
     user = SimpleNamespace(id=7, is_active=True, is_superuser=False, notification_identity="alice-identity")
     users = SimpleNamespace(async_get_by_id=AsyncMock(return_value=user))
-    monkeypatch.setattr("app.agent.identity.get_runtime_setting", lambda key, default=None: True)
     with pytest.raises(AgentIdentityError, match="未获授权"):
         asyncio.run(require_execution_user(users, 7, "alice-identity", channel="WebAgent"))
     user.permissions = {"manage": True, "features": {"manage.agent": True}}
     assert asyncio.run(require_execution_user(users, 7, "alice-identity", channel="WebAgent")).id == 7
     user.permissions = None
     assert asyncio.run(require_execution_user(users, 7, "alice-identity", channel="Telegram")).id == 7
-    monkeypatch.setattr("app.agent.identity.get_runtime_setting", lambda key, default=None: False)
-    assert asyncio.run(require_execution_user(users, 7, "alice-identity", channel="WebAgent")).id == 7

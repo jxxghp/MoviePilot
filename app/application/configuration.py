@@ -408,7 +408,6 @@ class ChainRuntimeConfig:
     :param music_release_script_priority: MusicBrainz 发行文字字形优先级，按 ISO 15924 四位代码从高到低排列
     :param recognize_plugin_first: 优先使用辅助识别
     :param ai_agent_enable: 是否启用 AI 智能体
-    :param ai_agent_admin_only: AI 智能助手是否限制普通网页用户使用
     :param ai_agent_global: 是否由 AI 智能体统一接管消息处理
     :param ai_agent_retry_transfer: AI智能体自动重试整理失败记录开关
     :param llm_provider: LLM提供商（支持内置主流厂商及通用 OpenAI / Anthropic 兼容入口）
@@ -507,7 +506,6 @@ class ChainRuntimeConfig:
     music_release_script_priority: tuple[str, ...] = ()
     recognize_plugin_first: bool = False
     ai_agent_enable: bool = False
-    ai_agent_admin_only: bool = True
     ai_agent_global: bool = False
     ai_agent_retry_transfer: bool = False
     llm_provider: str = ""
