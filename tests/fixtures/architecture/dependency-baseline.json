@@ -10845,7 +10845,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1091,
+  "module_count": 1089,
   "modules": [
     "app",
     "app.adapters",
@@ -10974,8 +10974,6 @@
     "app.api.endpoints.webhook",
     "app.api.endpoints.widget",
     "app.api.endpoints.workflow",
-    "app.api.presentation",
-    "app.api.presentation.sse",
     "app.api.principal",
     "app.api.response",
     "app.api.routers",

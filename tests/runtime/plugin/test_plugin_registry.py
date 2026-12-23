@@ -70,6 +70,11 @@ def test_registry_tracks_runtime_status_generation_and_settling():
     }
     assert registry.generation == first_generation + 1
     assert registry.settling is True
+    registry.set_settling(True)
+    assert registry.generation == first_generation + 1
+    registry.mark_enabled_state_changed("Demo")
+    assert registry.generation == first_generation + 2
+    assert registry.runtime_status("Demo") is PluginRuntimeStatus.READY
 
     registry.remove("Demo")
 

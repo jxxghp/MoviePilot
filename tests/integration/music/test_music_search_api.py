@@ -32,7 +32,6 @@ async def test_music_manual_candidate_opt_in_survives_http_and_serialization(inc
     chain = SearchChain()
     chain.async_save_last_search_params = AsyncMock()
     chain._async_save_results = AsyncMock()
-    chain.cancel_ai_recommend = Mock()
     chain._SearchChain__async_search_all_sites = AsyncMock(return_value=[
         TorrentInfo(title=resource_title, category=MediaType.MUSIC.value),
     ])
@@ -41,7 +40,7 @@ async def test_music_manual_candidate_opt_in_survives_http_and_serialization(inc
     metadata.async_supplement_media_info = AsyncMock(side_effect=lambda mediainfo: mediainfo)
     app = FastAPI()
     app.include_router(endpoint.router, prefix="/api/v1/search")
-    app.dependency_overrides[verify_token] = lambda: Mock(sub=1, agent_authorization_id=None)
+    app.dependency_overrides[verify_token] = lambda: Mock(sub=1)
     user = Mock(is_active=True, is_superuser=False, authorization_id=None, permissions={"search": True})
     app.dependency_overrides[get_auth_service] = lambda: Mock(get_user_by_id=Mock(return_value=user))
     with (

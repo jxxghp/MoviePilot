@@ -11,9 +11,9 @@ from app.schemas.music import MusicMeta as MusicMetaSchema
 from app.schemas.types import MediaSource, MediaType, media_type_to_key
 
 
-def test_media_type_supports_music_agent_conversion():
+def test_media_type_supports_music_key_conversion():
     """
-    音乐媒体类型应支持 Agent 标识双向转换。
+    音乐媒体类型应支持 英文标识双向转换。
     """
     assert MediaType.from_key("music") == MediaType.MUSIC
     assert MediaType.MUSIC.to_key() == "music"

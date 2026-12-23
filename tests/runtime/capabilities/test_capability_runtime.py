@@ -46,6 +46,7 @@ watch = []
 
 
 def _registry(tmp_path: Path) -> CapabilityRegistry:
+    """在隔离目录提供一份可延迟加载的能力清单。"""
     manifest_dir = tmp_path / "sample"
     manifest_dir.mkdir(parents=True)
     (manifest_dir / "capability.toml").write_text(
@@ -1281,3 +1282,16 @@ def test_sync_and_async_cleanup_retry_publish_identical_state(
         _snapshot_signature(async_runtime),
         _observation_signature(async_runtime),
     ) == sync_state
+
+
+def test_runtime_rejects_missing_adapter_and_invalid_observation_limit(tmp_path: Path) -> None:
+    """
+    运行时应在加载插件前拒绝不完整的能力配置。
+    """
+    from app.runtime.capabilities.errors import CapabilityAdapterContractError
+
+    registry = _registry(tmp_path)
+    with pytest.raises(CapabilityAdapterContractError, match="sample"):
+        CapabilityRuntime(registry, adapters={})
+    with pytest.raises(ValueError, match="observation_limit"):
+        CapabilityRuntime(registry, adapters={"sample": _SyncAdapter()}, observation_limit=0)

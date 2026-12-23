@@ -253,9 +253,9 @@ def test_typing_start_is_rejected_after_client_stop():
     assert telegram._typing_tasks == {}
 
 
-def test_agent_managed_send_msg_keeps_typing_for_worker_cleanup():
+def test_explicit_stop_typing_false_keeps_typing_for_worker_cleanup():
     """
-    Agent 托管的消息发送保留输入状态，由工作任务统一收尾。
+    显式指定不停止输入状态时保留当前任务，由工作任务统一收尾。
     """
     telegram = _telegram_client()
     sent = SimpleNamespace(message_id=1, chat=SimpleNamespace(id="chat-1"))

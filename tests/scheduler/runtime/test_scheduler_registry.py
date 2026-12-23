@@ -62,6 +62,9 @@ def test_registry_reservation_preserves_owner_identity() -> None:
     assert registry.reservation_owner("job") == 11
     assert registry.consume_reservation("job", owner=12) is False
     assert registry.release_reservation("job", owner=12) is False
+    assert registry.release_reservation("job", owner=11) is True
+    assert registry.reservation_owner("job") is None
+    assert registry.reserve("job", owner=11) is True
     assert registry.consume_reservation("job", owner=11) is True
     assert registry.consume_reservation("job", owner=12) is True
 

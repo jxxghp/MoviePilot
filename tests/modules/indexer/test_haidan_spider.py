@@ -66,6 +66,7 @@ def test_parse_result_reads_item_category(haidan_spider):
             "2": {"name": "张学友演唱会", "category": 406, "size": "1024"},
             "3": {"name": "流浪地球", "category": 401, "size": "1024"},
             "4": {"name": "剧集 S01", "category": 402, "size": "1024"},
+            "5": {"name": "未分类资源", "sp_state": "unknown"},
         },
     }
 
@@ -76,4 +77,6 @@ def test_parse_result_reads_item_category(haidan_spider):
         MediaType.MUSIC.value,
         MediaType.MOVIE.value,
         MediaType.TV.value,
+        MediaType.UNKNOWN.value,
     ]
+    assert torrents[-1]["downloadvolumefactor"] == torrents[-1]["uploadvolumefactor"] == 1

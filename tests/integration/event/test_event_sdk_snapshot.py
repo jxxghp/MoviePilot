@@ -182,3 +182,17 @@ def test_snapshot_validation_errors_do_not_expose_credentials() -> None:
     assert not snapshot.valid
     assert "AuthCredentials" in snapshot.errors[0]
     assert "secret-" not in str(snapshot.errors)
+
+
+def test_music_file_event_accepts_native_path_without_mutating_input(tmp_path):
+    """
+    音乐批次事件快照将路径转换为可序列化的字符串，并保留原始数据。
+    """
+    from app.schemas.event import FileContextSnapshot
+
+    path = tmp_path / "专辑" / "曲目.flac"
+    payload = {"path": path, "type": MediaType.MUSIC}
+    snapshot = FileContextSnapshot.model_validate(payload)
+    assert snapshot.path == path.as_posix()
+    assert snapshot.model_dump()["type"] == MediaType.MUSIC.value
+    assert payload["path"] is path

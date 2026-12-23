@@ -175,3 +175,22 @@ def test_thread_helper_worker_names_remain_stable_after_reopen() -> None:
 
     assert normal.startswith("moviepilot-pool_")
     assert reopened.startswith("moviepilot-pool_")
+
+
+@pytest.mark.asyncio
+async def test_reopen_keeps_active_workers_and_callers_context() -> None:
+    """
+    重复启动不替换仍在服务的线程池，异步等待期间保留提交方上下文。
+    """
+    from contextvars import ContextVar
+
+    helper = _new_thread_helper()
+    owner = helper.pool
+    marker = ContextVar("caller", default="unbound")
+    token = marker.set("request")
+    try:
+        assert helper.reopen() and helper.pool is owner
+        assert await helper.run(marker.get) == "request"
+    finally:
+        marker.reset(token)
+        helper.shutdown()

@@ -767,3 +767,40 @@ def test_upload_avatar_returns_filename_in_data(monkeypatch):
     assert response.message == ""
     assert not hasattr(response, "message_i18n")
     assert fake_user.values == {"avatar": "data:image/ico;base64,YXZhdGFy"}
+
+
+def test_web_permission_rules_enforce_categories_and_features() -> None:
+    """
+    网页用户权限规则应严格区分分类、功能开关与超级管理员专属能力。
+    """
+    from app.domain.authorization import authorize_web_operation, has_web_permission
+
+    assert has_web_permission(False, {"admin": True}, "manage") is False
+    assert has_web_permission(True, {}, "manage", "manage.site") is True
+
+    # 仅开通发现但关闭推荐子功能
+    discovery_only = {"discovery": True, "features": {"discovery.recommend": False}}
+    assert authorize_web_operation(False, discovery_only, "music.explore")[0] is True
+    assert authorize_web_operation(False, discovery_only, "recommendation.list")[0] is False
+    assert authorize_web_operation(False, discovery_only, "search.torrents")[0] is False
+    assert authorize_web_operation(False, discovery_only, "config.system.get")[0] is False
+
+    # 订阅功能级细粒度控制
+    tv_only_sub = {"subscribe": True, "features": {"subscribe.movie": False, "subscribe.tv": True}}
+    assert authorize_web_operation(False, tv_only_sub, "subscription.add", media_type="电视剧")[0] is True
+    assert authorize_web_operation(False, tv_only_sub, "subscription.add", media_type="电影")[0] is False
+
+    # 受托管理权限按子功能开放，同时禁止超级管理员专属操作
+    site_manager = {
+        "manage": True,
+        "features": {"manage.site": True, "manage.filemanager": False},
+    }
+    assert authorize_web_operation(False, site_manager, "site.update")[0] is True
+    assert authorize_web_operation(False, site_manager, "storage.mkdir")[0] is False
+    assert authorize_web_operation(False, site_manager, "plugin.install")[0] is False
+    assert authorize_web_operation(False, site_manager, "config.system.update")[0] is False
+    assert authorize_web_operation(False, site_manager, "site.reset")[0] is False
+
+    # 零权限用户仍可读取基础用户/公开配置，但不能访问发现或业务操作
+    assert authorize_web_operation(False, {}, "config.user.get")[0] is True
+    assert authorize_web_operation(False, {}, "media.search")[0] is False

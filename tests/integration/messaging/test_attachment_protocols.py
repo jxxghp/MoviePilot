@@ -2,10 +2,12 @@
 通过真实网关回调、附件密码协议及交互入口验证消息修复，隔离所有外部发送。
 """
 
+import base64
 import json
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from urllib.parse import quote
 
 import pytest
 from lxml import etree
@@ -13,8 +15,15 @@ from lxml import etree
 from app.application.messaging.media import media_interaction_manager
 from app.chain.interaction import MediaInteractionChain
 from app.domain.context import Context, MediaInfo, TorrentInfo
+from app.modules import qqbot
+from app.modules.discord import DiscordModule
 from app.modules.qqbot import gateway
+from app.modules.slack import SlackModule
+from app.modules.synologychat import SynologyChatModule
+from app.modules.telegram import TelegramModule  # pylint: disable=no-name-in-module
+from app.modules.telegram.botapi import TelegramBotApi
 from app.modules.telegram.telegram import Telegram
+from app.modules.vocechat import VoceChatModule
 from app.modules.wechat.wechatbot import WeChatBot
 from app.modules.wechatclawbot.wechatclawbot import ILinkClient, WechatClawBot
 from app.schemas.types import NotificationChannel
@@ -145,3 +154,506 @@ def test_clawbot_declared_encryption_requires_supported_protocol(monkeypatch, en
     monkeypatch.setattr("app.modules.wechatclawbot.wechatclawbot.RequestUtils", lambda **_kw: SimpleNamespace(
         get_res=lambda _url: SimpleNamespace(content=ciphertext, headers={})))
     assert client._download_ref_bytes("wxclaw://file/review", "file") is None
+
+
+def test_telegram_extract_audio_refs_returns_prefixed_file_ids():
+    """
+    Telegram 音频引用带渠道前缀，便于后续选择下载器。
+    """
+    audio_refs = TelegramModule._extract_audio_refs(
+        {
+            "voice": {"file_id": "voice-1"},
+            "audio": {"file_id": "audio-1"},
+        }
+    )
+
+    assert audio_refs == ["tg://voice_file_id/voice-1", "tg://audio_file_id/audio-1"]
+
+
+def test_telegram_extract_images_returns_prefixed_file_ids():
+    """
+    Telegram 图片引用带渠道前缀，便于后续选择下载器。
+    """
+    images = TelegramModule._extract_images(
+        {
+            "photo": [{"file_id": "small"}, {"file_id": "large"}],
+            "document": {
+                "file_id": "doc-image",
+                "mime_type": "image/png",
+                "file_name": "poster.png",
+            },
+        }
+    )
+
+    assert [image.ref for image in images] == ["tg://file_id/large", "tg://file_id/doc-image"]
+    assert images[0].mime_type == "image/jpeg"
+    assert images[1].mime_type == "image/png"
+    assert images[1].name == "poster.png"
+
+
+def test_telegram_message_parser_accepts_double_encoded_body():
+    """
+    Telegram 消息解析兼容被重复 JSON 编码的请求正文。
+    """
+    module = TelegramModule()
+    body = json.dumps(
+        json.dumps(
+            {
+                "message": {
+                    "from": {"id": 10001, "username": "tester"},
+                    "chat": {"id": 10001, "type": "private"},
+                    "photo": [{"file_id": "small"}, {"file_id": "large"}],
+                }
+            }
+        )
+    )
+
+    with patch.object(
+        module,
+        "get_config",
+        return_value=SimpleNamespace(name="telegram-test", config={}),
+    ), patch.object(
+        module,
+        "get_instance",
+        return_value=SimpleNamespace(bot_username=None),
+    ):
+        message = module.message_parser(
+            source="telegram-test", body=body, form={}, args={}
+        )
+
+    assert message is not None
+    assert [image.ref for image in message.images] == ["tg://file_id/large"]
+
+
+def test_telegram_download_file_uses_configured_file_url():
+    """
+    Telegram 文件下载使用配置的文件服务地址。
+    """
+    telegram = Telegram.__new__(Telegram)
+    # 自建 Bot API 地址：下载地址跟随该地址，且不走全局代理。
+    bot = TelegramBotApi("token-123", api_url="https://tg-proxy.example")
+    telegram._bot = bot
+
+    with patch.object(
+        bot, "get_file", return_value={"file_path": "photos/a.jpg"}
+    ), patch(
+        "app.modules.telegram.telegram.RequestUtils.get_res",
+        return_value=SimpleNamespace(content=b"image-bytes"),
+    ) as get_res:
+        content = telegram.download_file("file-id-1")
+
+    assert content == b"image-bytes"
+    assert bot.proxy is None
+    get_res.assert_called_once_with(
+        "https://tg-proxy.example/file/bottoken-123/photos/a.jpg"
+    )
+
+
+def test_telegram_download_file_uses_default_file_url_with_proxy():
+    """
+    Telegram 默认文件服务地址保留代理配置。
+    """
+    telegram = Telegram.__new__(Telegram)
+    proxy = {"https": "http://127.0.0.1:7890"}
+    # 官方 Bot API 地址：下载请求沿用客户端的代理配置。
+    bot = TelegramBotApi("token-123", proxy=proxy)
+    telegram._bot = bot
+
+    with patch.object(
+        bot, "get_file", return_value={"file_path": "photos/a.jpg"}
+    ), patch("app.modules.telegram.telegram.RequestUtils") as request_utils:
+        request_utils.return_value.get_res.return_value = SimpleNamespace(
+            content=b"image-bytes"
+        )
+        content = telegram.download_file("file-id-1")
+
+    assert content == b"image-bytes"
+    request_utils.assert_called_once_with(proxies=proxy, timeout=30)
+    request_utils.return_value.get_res.assert_called_once_with(
+        "https://api.telegram.org/file/bottoken-123/photos/a.jpg"
+    )
+
+
+def test_slack_module_download_file_to_data_url():
+    """
+    Slack 模块将下载文件内容转换为数据 URL。
+    """
+    module = SlackModule()
+    client = Mock()
+    client.download_file.return_value = (b"png-binary", "image/png")
+
+    with patch.object(
+        module, "get_config", return_value=SimpleNamespace(name="slack-test", type="slack")
+    ), patch.object(module, "get_instance", return_value=client):
+        data_url = module.download_slack_file_to_data_url(
+            "https://files.slack.com/files-pri/T1-F1/test.png",
+            "slack-test",
+        )
+
+    assert data_url == f"data:image/png;base64,{base64.b64encode(b'png-binary').decode()}"
+
+
+def test_slack_extract_audio_refs_returns_private_file_refs():
+    """
+    Slack 音频解析保留私有文件引用。
+    """
+    audio_refs = SlackModule._extract_audio_refs(
+        {
+            "files": [
+                {
+                    "type": "audio",
+                    "filetype": "mp3",
+                    "mimetype": "audio/mpeg",
+                    "url_private": "https://files.slack.com/files-pri/T1-F1/test.mp3",
+                }
+            ]
+        }
+    )
+
+    assert audio_refs == [
+            "slack://file/"
+            + quote("https://files.slack.com/files-pri/T1-F1/test.mp3", safe="")
+        ]
+
+
+def test_discord_extract_images_supports_attachment_content_type():
+    """
+    Discord 根据附件内容类型提取图片。
+    """
+    images = DiscordModule._extract_images(
+        {
+            "attachments": [
+                {
+                    "content_type": "image/png",
+                    "url": "https://cdn.discordapp.com/test.png",
+                }
+            ]
+        }
+    )
+
+    assert [image.ref for image in images] == ["https://cdn.discordapp.com/test.png"]
+    assert images[0].mime_type == "image/png"
+
+
+def test_discord_extract_audio_refs_supports_attachment_content_type():
+    """
+    Discord 根据附件内容类型提取音频引用。
+    """
+    audio_refs = DiscordModule._extract_audio_refs(
+        {
+            "attachments": [
+                {
+                    "content_type": "audio/ogg",
+                    "filename": "voice.ogg",
+                    "url": "https://cdn.discordapp.com/voice.ogg",
+                }
+            ]
+        }
+    )
+
+    assert audio_refs == [
+            "discord://file/"
+            + quote("https://cdn.discordapp.com/voice.ogg", safe="")
+        ]
+
+
+def test_discord_extract_files_supports_non_media_attachment():
+    """
+    Discord 将非媒体附件保留为通用文件。
+    """
+    files = DiscordModule._extract_files(
+        {
+            "attachments": [
+                {
+                    "content_type": "application/pdf",
+                    "filename": "guide.pdf",
+                    "url": "https://cdn.discordapp.com/guide.pdf",
+                    "size": 1024,
+                }
+            ]
+        }
+    )
+
+    assert files[0].name == "guide.pdf"
+    assert files[0].ref == ("discord://file/" + quote("https://cdn.discordapp.com/guide.pdf", safe=""))
+
+
+def test_vocechat_message_parser_extracts_image_file_payload():
+    """
+    VoceChat 消息解析保留图片文件载荷。
+    """
+    module = VoceChatModule()
+    body = json.dumps(
+        {
+            "detail": {
+                "type": "normal",
+                "content_type": "vocechat/file",
+                "content": "/uploads/poster.png",
+                "properties": {"content_type": "image/png"},
+            },
+            "from_uid": 7910,
+            "target": {"gid": 2},
+        }
+    )
+
+    with patch.object(
+        module,
+        "get_config",
+        return_value=SimpleNamespace(
+            name="vocechat-test", config={"channel_id": "2"}
+        ),
+    ):
+        message = module.message_parser(
+            source="vocechat-test",
+            body=body,
+            form={},
+            args={},
+        )
+
+    assert message is not None
+    assert [image.ref for image in message.images] == ["vocechat://file/%2Fuploads%2Fposter.png"]
+    assert message.images[0].mime_type == "image/png"
+
+
+def test_vocechat_message_parser_extracts_audio_file_payload():
+    """
+    VoceChat 消息解析保留音频文件载荷。
+    """
+    module = VoceChatModule()
+    body = json.dumps(
+        {
+            "detail": {
+                "type": "normal",
+                "content_type": "vocechat/file",
+                "content": "/uploads/voice.ogg",
+                "properties": {"content_type": "audio/ogg"},
+            },
+            "from_uid": 7910,
+            "target": {"gid": 2},
+        }
+    )
+
+    with patch.object(
+        module,
+        "get_config",
+        return_value=SimpleNamespace(
+            name="vocechat-test", config={"channel_id": "2"}
+        ),
+    ):
+        message = module.message_parser(
+            source="vocechat-test",
+            body=body,
+            form={},
+            args={},
+        )
+
+    assert message is not None
+    assert message.audio_refs == ["vocechat://file/%2Fuploads%2Fvoice.ogg"]
+
+
+def test_vocechat_message_parser_extracts_generic_file_payload():
+    """
+    VoceChat 消息解析保留通用文件载荷。
+    """
+    module = VoceChatModule()
+    body = json.dumps(
+        {
+            "detail": {
+                "type": "normal",
+                "content_type": "vocechat/file",
+                "content": "/uploads/manual.pdf",
+                "properties": {"content_type": "application/pdf"},
+            },
+            "from_uid": 7910,
+            "target": {"gid": 2},
+        }
+    )
+
+    with patch.object(
+        module,
+        "get_config",
+        return_value=SimpleNamespace(
+            name="vocechat-test", config={"channel_id": "2"}
+        ),
+    ):
+        message = module.message_parser(
+            source="vocechat-test",
+            body=body,
+            form={},
+            args={},
+        )
+
+    assert message is not None
+    assert message.files[0].ref == "vocechat://file/%2Fuploads%2Fmanual.pdf"
+
+
+def test_qq_message_parser_accepts_image_only_attachment():
+    """
+    QQ 消息解析支持纯图片附件。
+    """
+    module = qqbot.QQBotModule()
+
+    with patch.object(
+        module,
+        "get_config",
+        return_value=SimpleNamespace(name="qq-test", config={}),
+    ):
+        message = module.message_parser(
+            source="qq-test",
+            body={
+                "type": "C2C_MESSAGE_CREATE",
+                "author": {"user_openid": "qq-user"},
+                "attachments": [
+                    {
+                        "content_type": "image/png",
+                        "url": "https://example.com/qq-image.png",
+                    }
+                ],
+            },
+            form={},
+            args={},
+        )
+
+    assert message is not None
+    assert [image.ref for image in message.images] == ["https://example.com/qq-image.png"]
+    assert message.images[0].mime_type == "image/png"
+
+
+def test_qq_message_parser_accepts_audio_only_attachment():
+    """
+    QQ 消息解析支持纯音频附件。
+    """
+    module = qqbot.QQBotModule()
+
+    with patch.object(
+        module,
+        "get_config",
+        return_value=SimpleNamespace(name="qq-test", config={}),
+    ):
+        message = module.message_parser(
+            source="qq-test",
+            body={
+                "type": "C2C_MESSAGE_CREATE",
+                "author": {"user_openid": "qq-user"},
+                "attachments": [
+                    {
+                        "content_type": "audio/ogg",
+                        "filename": "voice.ogg",
+                        "url": "https://example.com/qq-voice.ogg",
+                    }
+                ],
+            },
+            form={},
+            args={},
+        )
+
+    assert message is not None
+    assert message.audio_refs == ["qq://file/" + quote("https://example.com/qq-voice.ogg", safe="")]
+
+
+def test_synology_message_parser_accepts_image_only_form():
+    """
+    群晖 Chat 消息解析接受仅图片的表单。
+    """
+    module = SynologyChatModule()
+
+    with patch.object(
+        module,
+        "get_config",
+        return_value=SimpleNamespace(name="synology-test", config={}),
+    ), patch.object(
+        module,
+        "get_instance",
+        return_value=SimpleNamespace(check_token=lambda token: token == "token-1"),
+    ):
+        message = module.message_parser(
+            source="synology-test",
+            body={},
+            form={
+                "token": "token-1",
+                "user_id": "42",
+                "username": "tester",
+                "file_url": "https://example.com/image.png",
+            },
+            args={},
+        )
+
+    assert message is not None
+    assert [image.ref for image in message.images] == ["https://example.com/image.png"]
+
+
+def test_synology_message_parser_accepts_audio_only_form():
+    """
+    群晖 Chat 消息解析接受仅音频的表单。
+    """
+    module = SynologyChatModule()
+
+    with patch.object(
+        module,
+        "get_config",
+        return_value=SimpleNamespace(name="synology-test", config={}),
+    ), patch.object(
+        module,
+        "get_instance",
+        return_value=SimpleNamespace(check_token=lambda token: token == "token-1"),
+    ):
+        message = module.message_parser(
+            source="synology-test",
+            body={},
+            form={
+                "token": "token-1",
+                "user_id": "42",
+                "username": "tester",
+                "attachments": json.dumps(
+                    [
+                        {
+                            "url": "https://example.com/voice.ogg",
+                            "content_type": "audio/ogg",
+                        }
+                    ]
+                ),
+            },
+            args={},
+        )
+
+    assert message is not None
+    assert message.audio_refs == ["synology://file/" + quote("https://example.com/voice.ogg", safe="")]
+
+
+def test_synology_message_parser_accepts_generic_file_attachment():
+    """
+    群晖 Chat 消息解析保留通用文件附件。
+    """
+    module = SynologyChatModule()
+
+    with patch.object(
+        module,
+        "get_config",
+        return_value=SimpleNamespace(name="synology-test", config={}),
+    ), patch.object(
+        module,
+        "get_instance",
+        return_value=SimpleNamespace(check_token=lambda token: token == "token-1"),
+    ):
+        message = module.message_parser(
+            source="synology-test",
+            body={},
+            form={
+                "token": "token-1",
+                "user_id": "42",
+                "username": "tester",
+                "attachments": json.dumps(
+                    [
+                        {
+                            "url": "https://example.com/manual.pdf",
+                            "content_type": "application/pdf",
+                            "filename": "manual.pdf",
+                        }
+                    ]
+                ),
+            },
+            args={},
+        )
+
+    assert message is not None
+    assert message.files[0].ref == ("synology://file/" + quote("https://example.com/manual.pdf", safe=""))

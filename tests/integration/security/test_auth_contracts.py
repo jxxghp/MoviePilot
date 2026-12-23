@@ -813,3 +813,25 @@ def test_lite_rejects_legacy_delegated_tokens(purpose, claim):
 
     with pytest.raises(TokenValidationError):
         decode_access_token(token, purpose)
+
+
+@pytest.mark.parametrize("change", ["disabled", "renamed", "role", "channel"])
+def test_token_identity_requires_current_local_user(change):
+    """
+    登录后禁用、改名、角色变化或转为渠道身份时，旧登录凭据不再有效。
+    """
+    user = _user()
+    payload = TokenPayload(sub=user.id, username=user.name, super_user=False, level=1, purpose="authentication")
+    if change == "disabled":
+        user.is_active = False
+    elif change == "renamed":
+        user.name = "renamed"
+    elif change == "role":
+        user.is_superuser = True
+    else:
+        user.account_type = "channel"
+    service = AuthService(
+        users=SimpleNamespace(get_by_id=Mock(return_value=user)), config=SimpleNamespace(), passkeys=SimpleNamespace()
+    )
+    with pytest.raises(PermissionError):
+        service.validate_token_identity(payload)

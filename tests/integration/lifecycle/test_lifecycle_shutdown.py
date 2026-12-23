@@ -2027,3 +2027,74 @@ def test_shared_http_close_ignores_eviction_from_other_loop():
 
     assert not thread.is_alive()
     assert not failures
+
+
+@pytest.mark.asyncio
+async def test_module_startup_publishes_request_services(monkeypatch) -> None:
+    """
+    启动真实模块组合根，验证 API 与插件 SDK 使用同一宿主且会话按请求隔离。
+    """
+    from contextlib import aclosing
+
+    from app.adapters.system import resource as resource_module
+    from app.api import context
+    from app.application import query as query_application
+    from app.sdk import queries as query_sdk
+
+    monkeypatch.setattr(resource_module, "_resource_version_provider", None)
+    for name in (
+        "SitesHelper",
+        "ModuleManager",
+    ):
+        monkeypatch.setattr(modules_initializer, name, MagicMock())
+    monkeypatch.setattr(modules_initializer, "configure_doh_composition", MagicMock())
+    monkeypatch.setattr(modules_initializer, "update_resources", MagicMock())
+    monkeypatch.setattr(modules_initializer, "init_managed_resources", MagicMock())
+    monkeypatch.setattr(modules_initializer, "user_auth", MagicMock())
+    monkeypatch.setattr(modules_initializer.EventManager, "start", MagicMock())
+    for name in (
+        "async_init_plugin_report",
+        "async_init_subscribe_report",
+        "get_user_uuid",
+        "get_github_user",
+    ):
+        monkeypatch.setattr(
+            modules_initializer.MoviePilotServerHelper,
+            name,
+            AsyncMock() if name.startswith("async_") else MagicMock(),
+        )
+    start_frontend = MagicMock()
+    check_auth = MagicMock()
+    monkeypatch.setattr(modules_initializer, "start_frontend", start_frontend)
+    monkeypatch.setattr(modules_initializer, "check_auth", check_auth)
+    monkeypatch.setattr(query_application, "_configured_data_query_service", None)
+
+    try:
+        runtime = await modules_initializer.init_modules()
+        assert runtime.workflow.system_config() is (modules_initializer.get_configured_system_config())
+        query_page = await query_sdk.async_list_subscriptions({"ids": [-1]})
+        assert query_page.items == []
+        assert query_page.total == 0
+        assert await runtime.plugin_data.list("MissingTestPlugin") == {}
+        request = SimpleNamespace(app=FastAPI())
+        with pytest.raises(RuntimeError, match="HostRuntime"):
+            context.get_host_runtime(request)
+        request.app.state.host_runtime = runtime
+        host = context.get_host_runtime(request)
+        assert context.get_background_task_registry(host) is runtime.tasks
+        assert context.get_classification_runtime(host) is runtime.classification
+        assert context.get_api_runtime_config(host) == runtime.configuration.api()
+        subscription = context.get_subscription_runtime(host)
+        async with aclosing(context.get_async_session(host)) as primary:
+            async with aclosing(context.get_subscription_session(subscription)) as scoped:
+                session = await anext(scoped)
+                assert session is not await anext(primary)
+                assert context.get_subscription_repository(session, subscription) is not None
+                assert context.get_subscription_transaction(session, subscription) is not None
+                assert context.get_subscription_outbox(session, subscription) is not None
+    finally:
+        await modules_initializer.stop_database_runtime()
+        modules_initializer.reset_module_providers()
+
+    start_frontend.assert_called_once_with()
+    check_auth.assert_called_once_with()

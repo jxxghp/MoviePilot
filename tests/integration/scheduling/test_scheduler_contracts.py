@@ -233,3 +233,49 @@ def test_job_removal_is_noop_after_scheduler_reset() -> None:
             scheduling.list_scheduler_jobs()
     finally:
         scheduling.register_scheduler_class(previous)
+
+
+def test_schedule_dates_and_cron_follow_server_timezone() -> None:
+    """
+    本地单次任务与显式 UTC 时间应一致，五段表达式按服务器时区推进。
+    """
+    from datetime import datetime
+
+    from app.runtime.scheduling import TimerUtils
+
+    tz = "Asia/Shanghai"
+    now = datetime(2026, 1, 1, 9, 0)
+    expected = datetime.fromisoformat("2026-01-02T08:00:00+08:00")
+    for kind, value in (("date", "2026-01-02 08:00"), ("date", "2026-01-02T00:00Z"), (" Cron ", "0  8 * * *")):
+        assert TimerUtils.get_schedule_next_run_time(kind, value, tz, now) == expected
+
+
+@pytest.mark.parametrize(("kind", "value", "error"), [
+    ("interval", "10", "trigger_type"),
+    ("cron", " ", "不能为空"),
+    ("cron", "* * *", "五段"),
+    ("date", "not-a-time", "ISO"),
+    ("date", "2001-01-01", "晚于当前时间"),
+])
+def test_schedule_rejects_invalid_or_expired_input(kind, value, error) -> None:
+    """
+    无效配置及禁止回填的过去时间不能注册到调度器。
+    """
+    from app.runtime.scheduling import TimerUtils
+
+    with pytest.raises(ValueError, match=error):
+        TimerUtils.normalize_schedule_trigger(kind, value, "UTC", require_future=True)
+
+
+def test_schedule_countdown_hides_expired_jobs() -> None:
+    """
+    调度列表不显示已过期倒计时；未来跨日任务只显示到分钟。
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from app.runtime.scheduling import TimerUtils
+
+    now = datetime.now(timezone.utc)
+    assert TimerUtils.time_difference(None) == ""
+    assert TimerUtils.time_difference(now - timedelta(minutes=1)) == ""
+    assert TimerUtils.time_difference(now + timedelta(days=1, hours=2, minutes=3, seconds=30)) == "1天2小时3分钟"

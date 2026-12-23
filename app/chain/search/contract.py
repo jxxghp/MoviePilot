@@ -14,7 +14,6 @@ if TYPE_CHECKING:
         向类型检查器声明稳定门面中各职责组件共用的能力。
         """
 
-        _AI_INDICES_CACHE_KEY: str
         _RESULT_CACHE_KEY: str
         _SEARCH_PARAMS_CACHE_KEY: str
         _SUBTITLE_RESULT_CACHE_KEY: str
@@ -51,7 +50,6 @@ if TYPE_CHECKING:
         _match_subtitle_episode: Callable[..., Any]
         _matching_music_torrents: Callable[..., Any]
         _media_recognize_kwargs: Callable[..., Any]
-        _normalize_ai_indices: Callable[..., Any]
         _normalize_music_match_text: Callable[..., Any]
         _normalize_search_params: Callable[..., Any]
         _parse_result: Callable[..., list[Context]]

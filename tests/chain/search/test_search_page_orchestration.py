@@ -376,3 +376,16 @@ async def test_provider_failure_always_ends_progress(monkeypatch) -> None:
             pass
 
     assert ended == [True]
+
+
+def test_invalid_page_settings_fall_back_to_first_page(monkeypatch) -> None:
+    """
+    无效页数和起始页不阻断搜索；字幕接口缺失有效容量时按默认值截断。
+    """
+    from app.chain.search import pagination
+
+    monkeypatch.setattr(pagination, "get_chain_runtime_config_snapshot", lambda: SimpleNamespace(search_resource_pages="?"))
+    assert SearchChain._build_search_pages("bad") == [0]
+    site = {"subtitles": {"result_num": "bad"}}
+    assert not SearchChain._should_continue_subtitle_search_pages(site, [1] * 99)
+    assert SearchChain._should_continue_subtitle_search_pages(site, [1] * 100)

@@ -507,7 +507,11 @@ def test_title_search_sync_async_share_plan_filter_and_projection():
     """
     标题搜索双入口应共享 provider 参数、过滤决策和可替换元数据投影。
     """
+    from unittest.mock import AsyncMock, Mock
+
     chain = _chain()
+    state = Mock(async_save_params=AsyncMock(), async_save_results=AsyncMock())
+    chain._search_state = lambda: state
     keep = _torrent("Movie 2026 1080p")
     drop = _torrent("Movie 2026 2160p")
     provider_calls: list[dict[str, Any]] = []
@@ -549,11 +553,12 @@ def test_title_search_sync_async_share_plan_filter_and_projection():
     chain._build_title_search_meta = build_meta
 
     sync_result = chain.search_by_title(
-        title="Movie", page=2, sites=[1], mtype=MediaType.MOVIE, rule_groups=["quality"]
+        title="Movie", cache_local=True, page=2, sites=[1], mtype=MediaType.MOVIE, rule_groups=["quality"]
     )
     async_result = asyncio.run(
         chain.async_search_by_title(
             title="Movie",
+            cache_local=True,
             page=2,
             sites=[1],
             mtype=MediaType.MOVIE,
@@ -561,6 +566,9 @@ def test_title_search_sync_async_share_plan_filter_and_projection():
         )
     )
 
+    state.save_results.assert_called_once_with(sync_result)
+    state.async_save_results.assert_awaited_once_with(async_result)
+    assert state.save_params.call_args.kwargs == state.async_save_params.await_args.kwargs
     assert provider_calls == [
         {"keyword": "Movie", "sites": [1], "page": 2, "mtype": MediaType.MOVIE},
         {"keyword": "Movie", "sites": [1], "page": 2, "mtype": MediaType.MOVIE},
