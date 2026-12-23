@@ -12,7 +12,7 @@ import sys
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Dict, Iterable, Literal, Optional, Union, get_args, get_origin
+from typing import Any, Dict, Literal, Optional, Union, get_args, get_origin
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -777,31 +777,19 @@ def _print_json(value: Any) -> None:
     click.echo(json.dumps(value, ensure_ascii=False, indent=2))
 
 
-def _parse_tool_result(result: Any) -> Any:
+def _api_request_headers(runtime: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
     """
-    解析工具返回的 JSON 文本，普通文本保持原样。
-    """
-    if not isinstance(result, str):
-        return result
-    try:
-        return json.loads(result)
-    except json.JSONDecodeError:
-        return result
-
-
-def _tool_request_headers(runtime: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
-    """
-    使用本地 API_TOKEN 认证工具请求，缺少配置时明确报错。
+    使用本地 API_TOKEN 认证业务请求，缺少配置时明确报错。
     """
     api_token = _runtime_api_token(runtime)
     if not api_token:
-        raise click.ClickException("本地配置中未找到 API_TOKEN，请先配置后再使用 tool/scheduler 命令")
+        raise click.ClickException("本地配置中未找到 API_TOKEN，请先配置后再使用 scheduler 命令")
     return {"X-API-KEY": api_token}
 
 
-def _tool_response_data(response: Dict[str, Any], error_message: str) -> Any:
+def _api_response_data(response: Dict[str, Any], error_message: str) -> Any:
     """
-    校验工具 REST 响应并解包；错误只显示原因，避免倾倒大体积响应。
+    校验业务 REST 响应并解包；错误只显示原因，避免倾倒大体积响应。
     """
     payload = response.get("json")
     if not isinstance(payload, dict):
@@ -810,134 +798,6 @@ def _tool_response_data(response: Dict[str, Any], error_message: str) -> Any:
         message = payload.get("message") or payload.get("error") or payload.get("detail")
         raise click.ClickException(message or f"{error_message}（HTTP {response['status']}）")
     return _unwrap_api_data(payload)
-
-
-def _call_tool(tool_name: str, arguments: Dict[str, Any], runtime: Optional[Dict[str, Any]] = None) -> Any:
-    """
-    解包 REST 的 data.result，再解析工具自身的文本或业务响应。
-    """
-    response = _http_request(
-        "POST",
-        "/api/v1/mcp/tools/call",
-        json_body={"tool_name": tool_name, "arguments": arguments},
-        headers=_tool_request_headers(runtime),
-        timeout=30.0,
-        runtime=runtime,
-    )
-    data = _tool_response_data(response, "调用工具失败")
-    if not isinstance(data, dict) or not isinstance(data.get("result"), str):
-        raise click.ClickException("调用工具失败：响应缺少有效的 data.result")
-    return _parse_tool_result(data["result"])
-
-
-def _load_tool(tool_name: str, runtime: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """
-    读取统一 REST 信封中的工具详情，并保留工具不存在的错误提示。
-    """
-    response = _http_request(
-        "GET",
-        f"/api/v1/mcp/tools/{tool_name}",
-        headers=_tool_request_headers(runtime),
-        timeout=10.0,
-        runtime=runtime,
-    )
-    if response["status"] == 404:
-        raise click.ClickException(f"工具不存在：{tool_name}")
-    data = _tool_response_data(response, "获取工具失败")
-    if not isinstance(data, dict):
-        raise click.ClickException("获取工具失败：响应 data 不是工具对象")
-    return data
-
-
-def _load_tools(runtime: Optional[Dict[str, Any]] = None) -> list[Dict[str, Any]]:
-    """
-    读取统一 REST 信封中的工具列表，空列表保持合法。
-    """
-    response = _http_request(
-        "GET",
-        "/api/v1/mcp/tools",
-        headers=_tool_request_headers(runtime),
-        timeout=10.0,
-        runtime=runtime,
-    )
-    data = _tool_response_data(response, "获取工具列表失败")
-    if not isinstance(data, list):
-        raise click.ClickException("获取工具列表失败：响应 data 不是工具列表")
-    return data
-
-
-def _normalize_type(schema: Optional[Dict[str, Any]]) -> str:
-    """
-    解析配置字段类型标注以便处理输入值。
-    """
-    schema = schema or {}
-    if schema.get("type"):
-        return str(schema["type"])
-    for item in schema.get("anyOf", []):
-        if item and item.get("type") and item.get("type") != "null":
-            return str(item["type"])
-    return "string"
-
-
-def _format_tool_detail(tool: Dict[str, Any]) -> None:
-    """
-    展示工具定义及参数的必填标记，供 CLI 用户构造调用。
-    """
-    click.echo(f"Command: {tool.get('name')}")
-    click.echo(f"Description: {tool.get('description') or '(none)'}")
-    click.echo("")
-
-    properties = (tool.get("inputSchema") or {}).get("properties") or {}
-    required = set((tool.get("inputSchema") or {}).get("required") or [])
-    fields = []
-    for name, schema in properties.items():
-        fields.append(
-            (
-                f"{name}*" if name in required else name,
-                _normalize_type(schema),
-                schema.get("description") or "",
-            )
-        )
-
-    if not fields:
-        click.echo("Parameters: (none)")
-    else:
-        name_width = max(len(name) for name, _, _ in fields)
-        type_width = max(len(field_type) for _, field_type, _ in fields)
-        click.echo("Parameters:")
-        for field_name, field_type, field_desc in fields:
-            click.echo(f"  {field_name.ljust(name_width)}  {field_type.ljust(type_width)}  {field_desc}")
-
-
-def _parse_tool_argument_value(value: str) -> Any:
-    """
-    解析工具参数中的结构化 JSON，同时保留普通字符串语义。
-    """
-    stripped = value.strip()
-    if (stripped.startswith("{") and stripped.endswith("}")) or (stripped.startswith("[") and stripped.endswith("]")):
-        try:
-            return json.loads(stripped)
-        except json.JSONDecodeError as error:
-            raise click.ClickException(f"工具参数 JSON 格式错误：{error.msg}") from error
-    if stripped in {"true", "false", "null"}:
-        return json.loads(stripped)
-    return value
-
-
-def _parse_key_value_pairs(items: Iterable[str]) -> Dict[str, Any]:
-    """
-    解析 tool run 的 key=value 参数，并支持对象、数组和布尔 JSON。
-    """
-    payload: Dict[str, Any] = {}
-    for item in items:
-        if "=" not in item:
-            raise click.ClickException(f"参数必须是 key=value 形式：{item}")
-        key, value = item.split("=", 1)
-        key = key.strip()
-        if not key:
-            raise click.ClickException(f"参数名不能为空：{item}")
-        payload[key] = _parse_tool_argument_value(value)
-    return payload
 
 
 def _unwrap_api_data(result: Any) -> Any:
@@ -1687,50 +1547,6 @@ def config_describe(key: str, show_secrets: bool) -> None:
 
 
 @cli.group(context_settings=CONTEXT_SETTINGS)
-def tool() -> None:
-    """
-    通过本地后端服务调用 MoviePilot 工具
-    """
-
-
-@tool.command("list", context_settings=CONTEXT_SETTINGS)
-def tool_list() -> None:
-    """
-    列出所有可用工具
-    """
-    tools = _load_tools(runtime=_backend_runtime())
-    for item in sorted(tools, key=lambda entry: entry.get("name", "")):
-        click.echo(item.get("name"))
-
-
-@tool.command("show", context_settings=CONTEXT_SETTINGS)
-@click.argument("tool_name")
-def tool_show(tool_name: str) -> None:
-    """
-    显示工具详情和参数
-    """
-    tool_info = _load_tool(tool_name, runtime=_backend_runtime())
-    _format_tool_detail(tool_info)
-
-
-@tool.command("run", context_settings={**CONTEXT_SETTINGS, "ignore_unknown_options": True})
-@click.argument("tool_name")
-@click.argument("args", nargs=-1, type=click.UNPROCESSED)
-def tool_run(tool_name: str, args: tuple[str, ...]) -> None:
-    """
-    运行指定工具
-    """
-    arguments = _parse_key_value_pairs(args)
-    result = _call_tool(tool_name, arguments, runtime=_backend_runtime())
-    if result is None or result == "":
-        click.echo("工具执行成功（无返回内容）")
-    elif isinstance(result, (dict, list)):
-        _print_json(result)
-    else:
-        click.echo(result)
-
-
-@cli.group(context_settings=CONTEXT_SETTINGS)
 def scheduler() -> None:
     """
     查看或执行本地调度任务
@@ -1740,44 +1556,40 @@ def scheduler() -> None:
 @scheduler.command("list", context_settings=CONTEXT_SETTINGS)
 def scheduler_list() -> None:
     """
-    通过统一 API 网关列出调度任务。
+    通过已有 API_TOKEN REST 端点列出调度任务。
     """
-    result = _unwrap_api_data(
-        _call_tool(
-            "moviepilot_api",
-            {"operation_id": "scheduler.list"},
-            runtime=_backend_runtime(),
-        )
+    runtime = _backend_runtime()
+    response = _http_request(
+        "GET",
+        "/api/v1/dashboard/schedule2",
+        headers=_api_request_headers(runtime),
+        timeout=30.0,
+        runtime=runtime,
     )
-    if isinstance(result, list):
-        for item in result:
-            click.echo(f"{item.get('id')}\t{item.get('status')}\t{item.get('next_run')}\t{item.get('name')}")
-        return
-    click.echo(result)
+    result = _api_response_data(response, "查询调度任务失败")
+    if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+        raise click.ClickException("查询调度任务失败：响应 data 不是任务列表")
+    for item in result:
+        click.echo(f"{item.get('id')}\t{item.get('status')}\t{item.get('next_run')}\t{item.get('name')}")
 
 
 @scheduler.command("run", context_settings=CONTEXT_SETTINGS)
 @click.argument("job_id")
 def scheduler_run(job_id: str) -> None:
     """
-    通过统一 API 网关立即执行某个调度任务。
+    通过已有 API_TOKEN REST 端点立即执行某个调度任务。
     """
-    result = _unwrap_api_data(
-        _call_tool(
-            "moviepilot_api",
-            {
-                "operation_id": "scheduler.run",
-                "query": {"job_id": job_id},
-            },
-            runtime=_backend_runtime(),
-        )
+    runtime = _backend_runtime()
+    response = _http_request(
+        "GET",
+        "/api/v1/system/runscheduler2",
+        params={"jobid": job_id},
+        headers=_api_request_headers(runtime),
+        timeout=30.0,
+        runtime=runtime,
     )
-    if result is None or result == "":
-        click.echo("调度任务调用成功（无返回内容）")
-    elif isinstance(result, (dict, list)):
-        _print_json(result)
-    else:
-        click.echo(result)
+    _api_response_data(response, "执行调度任务失败")
+    click.echo("调度任务调用成功（无返回内容）")
 
 
 @cli.command(context_settings=CONTEXT_SETTINGS)

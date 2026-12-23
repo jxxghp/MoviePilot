@@ -92,7 +92,6 @@ moviepilot help agent
 moviepilot help config
 moviepilot help config set
 moviepilot help database
-moviepilot help tool
 moviepilot help scheduler
 ```
 
@@ -103,26 +102,6 @@ moviepilot config keys
 moviepilot config keys API
 moviepilot config describe API_TOKEN
 ```
-
-动态工具清单与参数说明：
-
-```shell
-moviepilot tool list
-moviepilot tool show <tool_name>
-```
-
-工具目录使用最终统一模式：MoviePilot 业务能力通过 `moviepilot_api` 的固定
-`operation_id` 调用，不再列出或接受 `query_schedulers`、`run_scheduler` 等旧业务
-工具名。对象、数组和布尔参数使用 JSON：
-
-```shell
-moviepilot tool show moviepilot_api
-moviepilot tool run moviepilot_api operation_id=scheduler.list
-moviepilot tool run moviepilot_api operation_id=scheduler.run 'query={"job_id":"site-sync"}'
-```
-
-下载器和媒体服务器的 provider 原生高级能力不注册成永久工具；内置 Agent 按需
-加载 `downloader-operation` 或 `mediaserver-operation` Skill，并调用各自固定脚本。
 
 ## 完整命令清单
 
@@ -158,9 +137,6 @@ moviepilot database backup
 moviepilot database list
 moviepilot database verify <filename>
 moviepilot database restore <filename> --confirm
-moviepilot tool list
-moviepilot tool show
-moviepilot tool run
 moviepilot scheduler list
 moviepilot scheduler run
 moviepilot help
@@ -653,49 +629,6 @@ docker compose run --rm --no-deps --entrypoint moviepilot <service> database com
 docker compose start <service>
 ```
 
-## Tool 命令
-
-列出所有 MCP 工具：
-
-```shell
-moviepilot tool list
-```
-
-查看单个工具的参数说明：
-
-```shell
-moviepilot tool show moviepilot_api
-moviepilot tool show agent_task
-```
-
-运行工具：
-
-```shell
-moviepilot tool run moviepilot_api operation_id=scheduler.list
-moviepilot tool run moviepilot_api operation_id=media.search 'query={"title":"流浪地球","type":"media"}'
-```
-
-说明：
-
-- `tool list` 用于动态发现当前服务可调用的工具
-- `tool show` 会输出参数名、类型和描述
-- `tool run` 参数格式固定为 `key=value`；对象、数组、布尔值和 `null` 使用合法 JSON
-- 工具命令自动解析本地 REST API 的 `success/message/data` 响应信封；`tool run` 输出
-  `data.result` 中的 JSON 或普通文本，返回内容为空时显示成功提示。
-- REST 请求失败时显示服务端错误原因并返回非零退出码，不输出整个工具目录响应。
-- MoviePilot 业务能力统一通过 `moviepilot_api` 的固定 `operation_id` 调用；不接受任意 URL、method、认证头或 Token，也不兼容旧业务工具名
-- 涉及精确媒体身份的 operation 统一使用 `media_source` + `media_id`，两个字段必须成对传递并复用搜索结果
-- `read_skill`、`read_file`、`read_log`、`write_file`、`edit_file` 和 `execute_command`
-  属于内置 Agent 的本地敏感能力，不通过 MCP/`moviepilot tool` 暴露；插件开发时
-  由 Agent 按当前用户权限直接调用这些工具。
-- `read_log` 只能读取日志目录内的 `.log` 文件，单次扫描最近 1MB 并按级别、关键字
-  筛选后返回有限条数的记录；该工具不修改任何文件。
-- `read_skill` 会一次性返回最多 512 KiB 的 `SKILL.md` 和技能目录内其它文件的完整相对路径列表，
-  不应用普通工具结果的 64 KiB 全局大小裁剪；超出时会明确标记截断，Agent 不应再用
-  `read_file` 读取或绕过 `SKILL.md` 限制。
-- `read_file` 单次最多返回 50KB 文件内容；超出时会截断并提示 Agent 使用
-  `start_line`、`end_line` 指定更小的行号范围继续读取。
-
 ## Scheduler 命令
 
 列出调度任务：
@@ -710,6 +643,9 @@ moviepilot scheduler list
 moviepilot scheduler run subscribe_refresh
 ```
 
-`scheduler list/run` 通过工具网关解析 REST 信封和内部业务响应。列表显示任务 ID、状态、
+`scheduler list/run` 直接调用已有的 API_TOKEN REST 接口，不依赖 MCP 工具目录。列表显示任务 ID、状态、
 下次运行时间和名称；执行命令显示业务返回值，无返回内容时显示调用成功提示，业务失败时
 显示原因并返回非零退出码。
+
+Lite 不提供 MCP 工具命令。调度清单通过 /api/v1/dashboard/schedule2 读取，
+执行操作通过 /api/v1/system/runscheduler2 发起；API_TOKEN 只放在 X-API-KEY 请求头。
