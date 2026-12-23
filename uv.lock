@@ -1773,7 +1773,6 @@ dependencies = [
     { name = "parse" },
     { name = "pillow" },
     { name = "pillow-avif-plugin" },
-    { name = "pinyin2hanzi" },
     { name = "plexapi" },
     { name = "psutil" },
     { name = "py-vapid" },
@@ -1783,7 +1782,6 @@ dependencies = [
     { name = "pyjwt" },
     { name = "pyotp" },
     { name = "pyparsing" },
-    { name = "pypinyin" },
     { name = "pyquery" },
     { name = "pystray" },
     { name = "pytelegrambotapi" },
@@ -1904,7 +1902,6 @@ requires-dist = [
     { name = "parse", specifier = "~=1.22.1" },
     { name = "pillow", specifier = "~=13.0.0" },
     { name = "pillow-avif-plugin", specifier = "~=1.5.5" },
-    { name = "pinyin2hanzi", specifier = "~=0.1.1" },
     { name = "plexapi", specifier = "~=4.18.1" },
     { name = "psutil", specifier = "~=7.2.2" },
     { name = "py-vapid", specifier = "~=1.9.4" },
@@ -1914,7 +1911,6 @@ requires-dist = [
     { name = "pyjwt", specifier = "~=2.15.0" },
     { name = "pyotp", specifier = "~=2.9.0" },
     { name = "pyparsing", specifier = "~=3.3.2" },
-    { name = "pypinyin", specifier = "~=0.55.0" },
     { name = "pyquery", specifier = "~=2.0.1" },
     { name = "pystray", specifier = "~=0.19.5" },
     { name = "pytelegrambotapi", specifier = "~=4.36.0" },
@@ -2275,12 +2271,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/8f/72/c9b4e7c2d6216d85fadde8dc3d6074d70c2734ee5627065f4ca6403cadcf/pillow_avif_plugin-1.5.5-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:1bc75fe3ce1f369bb5068911625fca1430c63b62ae8d8c1ae85e4c839b4dd23c", size = 5763739, upload-time = "2026-01-22T20:33:14.338Z" },
     { url = "https://files.pythonhosted.org/packages/53/eb/27af95ea3db131f5ed17541c74b9a14c40bc33f68ff9a78e1696f0285565/pillow_avif_plugin-1.5.5-cp314-cp314t-win_amd64.whl", hash = "sha256:3ec51ff05f6d254b3d2ec2fd134040921959554b542a5f1dbb62ee49c29e51ed", size = 9959564, upload-time = "2026-01-22T20:33:15.936Z" },
 ]
-
-[[package]]
-name = "pinyin2hanzi"
-version = "0.1.1"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/04/be/a01db528e5b0870dada638ddbc4a8470c9fa1119a49c651be6b08546a5b0/Pinyin2Hanzi-0.1.1.tar.gz", hash = "sha256:83f76c19a389742523343452066af0facee7a5b878443d71b736f68679abcd56", size = 6086515, upload-time = "2016-02-08T07:43:56.037Z" }
 
 [[package]]
 name = "platformdirs"
@@ -2673,15 +2663,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/f3/91/9c6ee907786a473bf81c5f53cf703ba0957b23ab84c264080fb5a450416f/pyparsing-3.3.2.tar.gz", hash = "sha256:c777f4d763f140633dcb6d8a3eda953bf7a214dc4eff598413c070bcdc117cbc", size = 6851574, upload-time = "2026-01-21T03:57:59.36Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/10/bd/c038d7cc38edc1aa5bf91ab8068b63d4308c66c4c8bb3cbba7dfbc049f9c/pyparsing-3.3.2-py3-none-any.whl", hash = "sha256:850ba148bd908d7e2411587e247a1e4f0327839c40e2e5e6d05a007ecc69911d", size = 122781, upload-time = "2026-01-21T03:57:55.912Z" },
-]
-
-[[package]]
-name = "pypinyin"
-version = "0.55.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/b4/a4/784cf98c09e0dc22776b0d7d8a4a5b761218bcae4608c2416ce1e167c8af/pypinyin-0.55.0.tar.gz", hash = "sha256:b5711b3a0c6f76e67408ec6b2e3c4987a3a806b7c528076e7c7b86fcf0eaa66b", size = 839836, upload-time = "2025-07-20T12:01:50.657Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/b9/7b/4cabc76fcc21c3c7d5c671d8783984d30ac9d3bb387c4ba784fca3cdfa3a/pypinyin-0.55.0-py2.py3-none-any.whl", hash = "sha256:d53b1e8ad2cdb815fb2cb604ed3123372f5a28c6f447571244aca36fc62a286f", size = 840203, upload-time = "2025-07-20T12:01:48.535Z" },
 ]
 
 [[package]]

@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11676,
-  "edge_sha256": "ead49e276fc013c2ed1148ad6e689c3e69e95c830003f9a247ab435ea41a866c",
+  "edge_count": 11678,
+  "edge_sha256": "a18ed5ac9e142afa7a5d9a4ea74f41e626325e5cdd71e2bd777fbb618ab6461d",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -8153,6 +8153,7 @@
     "app.domain.meta.metamusic -> app.domain",
     "app.domain.meta.metamusic -> app.domain.meta",
     "app.domain.meta.metamusic -> app.domain.meta.metabase",
+    "app.domain.meta.metamusic -> app.domain.meta.pinyin",
     "app.domain.meta.metamusic -> app.domain.meta.runtime",
     "app.domain.meta.metamusic -> app.schemas",
     "app.domain.meta.metamusic -> app.schemas.media",
@@ -8161,6 +8162,7 @@
     "app.domain.meta.metavideo -> app.domain.meta",
     "app.domain.meta.metavideo -> app.domain.meta.customization",
     "app.domain.meta.metavideo -> app.domain.meta.metabase",
+    "app.domain.meta.metavideo -> app.domain.meta.pinyin",
     "app.domain.meta.metavideo -> app.domain.meta.releasegroup",
     "app.domain.meta.metavideo -> app.domain.meta.runtime",
     "app.domain.meta.metavideo -> app.domain.meta.streamingplatform",
@@ -12648,7 +12650,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1289,
+  "module_count": 1290,
   "modules": [
     "app",
     "app.adapters",
@@ -13432,6 +13434,7 @@
     "app.domain.meta.metabase",
     "app.domain.meta.metamusic",
     "app.domain.meta.metavideo",
+    "app.domain.meta.pinyin",
     "app.domain.meta.releasegroup",
     "app.domain.meta.runtime",
     "app.domain.meta.streamingplatform",

@@ -16,7 +16,6 @@ from app.testing.bootstrap import ensure_optional_stub
 # 可选三方依赖在 CI / 全新环境可能未安装，补占位避免 app.modules.feishu 导入失败
 ensure_optional_stub("psutil")
 ensure_optional_stub("dateparser")
-ensure_optional_stub("Pinyin2Hanzi", is_pinyin=lambda value: False)
 
 # 先安装可选依赖占位，避免加载飞书及消息模块时缺少依赖。
 from app.agent.callback import StreamingHandler  # noqa: E402

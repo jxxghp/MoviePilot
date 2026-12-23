@@ -151,6 +151,11 @@ chmod +x scripts/start-local.sh
 
 ### 3. 修改主程序依赖
 
+Lite 的影视、音乐识别使用随源码交付的最小音节/候选汉字表，保留现有 A–Z/# 标题索引，
+不依赖完整 pypinyin 或 Pinyin2Hanzi 包。必要数据与授权说明位于
+app/domain/meta/pinyin.py 和同目录 pinyin.LICENSE；不包含未使用的 DAG/HMM 概率模型。
+依赖回归必须在两个完整拼音包均未安装的锁定环境中执行，并覆盖音乐中文副标题校验。
+
 新增或升级依赖时，先确认依赖属于哪个层级：
 
 1. **共享运行时依赖**：被 `app/` 生产代码直接导入，或是生产功能、后台任务、插件框架启动必需，写入 `[project].dependencies`。

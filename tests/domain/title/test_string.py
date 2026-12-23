@@ -11,6 +11,9 @@ def test_media_title_initial_uses_stable_latin_initials():
     """
     assert media_title_initial("重庆森林") == "C"
     assert media_title_initial("霸王别姬") == "B"
+    assert media_title_initial("长安十二时辰") == "C"
+    assert media_title_initial("  《重慶森林》") == "C"
+    assert media_title_initial("éclair") == "E"
     assert media_title_initial("The Last of Us") == "T"
     assert media_title_initial("123") == "#"
 

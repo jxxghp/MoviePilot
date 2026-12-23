@@ -13,7 +13,6 @@ from app.testing.bootstrap import ensure_optional_stub
 
 ensure_optional_stub("psutil")
 ensure_optional_stub("dateparser")
-ensure_optional_stub("Pinyin2Hanzi", is_pinyin=lambda value: False)
 
 # 先安装可选依赖占位，避免加载飞书媒体处理模块时缺少依赖。
 from app.domain.context import MediaInfo  # noqa: E402

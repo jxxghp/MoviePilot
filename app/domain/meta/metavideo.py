@@ -7,10 +7,9 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Optional, Sequence, Union
 
-from Pinyin2Hanzi import is_pinyin
-
 from app.domain.meta.customization import CustomizationMatcher
 from app.domain.meta.metabase import MetaBase, refine_subtitle_period_episode
+from app.domain.meta.pinyin import is_pinyin
 from app.domain.meta.releasegroup import ReleaseGroupsMatcher
 from app.domain.meta.runtime import get_media_extensions
 from app.domain.meta.streamingplatform import StreamingPlatforms

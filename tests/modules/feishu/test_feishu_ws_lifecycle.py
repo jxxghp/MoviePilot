@@ -13,7 +13,6 @@ from app.testing.bootstrap import ensure_optional_stub
 # 可选三方依赖在 CI / 全新环境可能未安装，补占位避免 app.modules.feishu 导入失败
 ensure_optional_stub("psutil")
 ensure_optional_stub("dateparser")
-ensure_optional_stub("Pinyin2Hanzi", is_pinyin=lambda value: False)
 
 # 先安装可选依赖占位，隔离长连接测试不需要的外部依赖。
 from app.adapters.network.feishu import FeishuLongConnection  # noqa: E402

@@ -2,14 +2,14 @@
 真实站点主副标题的离线音乐识别回归，不包含站点凭据或网络访问。
 """
 
+import builtins
 import json
 from pathlib import Path
 
-import Pinyin2Hanzi
 import pytest
 
 from app.adapters.system import rust
-from app.domain.meta import metamusic, runtime
+from app.domain.meta import pinyin, runtime
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.metainfo import MetaInfo
 from app.schemas.types import MediaType
@@ -132,23 +132,27 @@ def test_pinyin_title_prefers_verified_native_subtitle(title, subtitle, expected
     assert meta.org_string == title
 
 
-def test_pinyin_check_loads_only_syllable_table(monkeypatch):
+def test_pinyin_check_does_not_import_complete_packages(monkeypatch):
     """
-    拼音校验只读音节候选表，不创建会常驻约 50MB 概率表的 DefaultHmmParams。
+    拼音校验只使用内置候选表，任何路径重新导入完整拼音包都会显式失败。
     """
-    def reject_hmm_params(*_args, **_kwargs):
-        """
-        完整 HMM 参数一旦被创建就显式失败。
-        """
-        raise AssertionError("拼音校验不应载入 HMM 概率表")
+    original_import = builtins.__import__
 
-    monkeypatch.setattr(Pinyin2Hanzi, "DefaultHmmParams", reject_hmm_params)
-    # 模块级 from-import 会绕过上面的替换，一并拦截。
-    monkeypatch.setattr(metamusic, "DefaultHmmParams", reject_hmm_params, raising=False)
+    def reject_complete_pinyin(name, *args, **kwargs):
+        """
+        拦截完整拼音包的导入，同时保留普通模块的正常加载行为。
+        """
+        if name.split(".", maxsplit=1)[0] in {"Pinyin2Hanzi", "pypinyin"}:
+            raise AssertionError("拼音校验不应重新导入完整拼音包")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", reject_complete_pinyin)
     monkeypatch.setattr(runtime, "_metainfo_accelerator", None)
-    metamusic._music_pinyin_states.cache_clear()
+    pinyin.pinyin_character_states.cache_clear()
+    try:
+        meta = MetaInfo("Shan.Ge.Liao.Zai.2023.FLAC", "音乐专辑 | 山歌廖哉 - 歌手：刀郎", mtype=MediaType.MUSIC)
 
-    meta = MetaInfo("Shan.Ge.Liao.Zai.2023.FLAC", "音乐专辑 | 山歌廖哉 - 歌手：刀郎", mtype=MediaType.MUSIC)
-
-    assert meta.title == "山歌廖哉"
-    assert metamusic._music_pinyin_states.cache_info().currsize == 1
+        assert meta.title == "山歌廖哉"
+        assert pinyin.pinyin_character_states.cache_info().currsize == 1
+    finally:
+        pinyin.pinyin_character_states.cache_clear()
