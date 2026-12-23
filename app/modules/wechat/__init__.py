@@ -394,9 +394,9 @@ class WechatModule(_MessageChannelModuleBase[WeChat | WeChatBot]):
 
     def post_message(self, message: Message, **kwargs: object) -> Optional[bool]:
         """
-        向符合通知规则的实例发送文本、图文、原生图片、文件或语音。
+        向符合通知规则的实例发送文本、图文、原生图片、文件。
 
-        :param message: 通知内容及接收对象；图片与文件分别保留，语音发送失败时回退到文本或图文
+        :param message: 通知内容及接收对象；图片与文件分别保留，语音通知仅投递附带的文本或图文
         :param kwargs: 兼容模块分发的附加参数，当前不使用
         :return: 强制私聊实际发送并确认后返回 True；普通通知或平台不匹配返回 None
         """
@@ -465,11 +465,9 @@ class WechatModule(_MessageChannelModuleBase[WeChat | WeChatBot]):
                 message.image, None, media_type="image", title=message.title, text=text,
                 userid=userid, receipt=partial(parts.record, message), part_sender=parts.send, plan=parts.plan,
             )
-        elif isinstance(client, WeChat) and message.voice_path:
-            result = client.send_tracked_voice(
-                message.voice_path, userid, receipt=partial(parts.record, message), part_sender=parts.send, plan=parts.plan,
-                fallback=send_text if (message.title or text or message.image) else None,
-            )
+        elif message.voice_path and not (message.title or text or message.image):
+            parts.record(message, userid, 0, "permanent_failure", "unsupported_attachment")
+            result = False
         else:
             result = send_text()
         self.confirm_private_delivery(message, result)
@@ -483,15 +481,13 @@ class WechatModule(_MessageChannelModuleBase[WeChat | WeChatBot]):
 
         :param client: 当前配置对应的应用或机器人客户端
         :param config: 用于选择渲染格式的实例配置
-        :param message: 带正文和可选语音的通知
+        :param message: 带正文或附件的通知
         :param userid: 该次投递的明确用户标识
         :return: 企业微信应用接口或长连接发回的确认结果
         """
-        if message.voice_path and hasattr(client, "send_voice"):
-            sent = client.send_voice(voice_path=message.voice_path, userid=userid)
-            if sent:
-                return sent
         text = message.channel_text(NotificationChannel.Wechat, config.config) or message.text
+        if message.voice_path and not (message.title or text or message.image or message.file_path):
+            return False
         if message.file_path:
             return client.send_file(
                 file_path=message.file_path, file_name=message.file_name, title=message.title, text=text, userid=userid,

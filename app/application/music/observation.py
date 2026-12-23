@@ -24,7 +24,6 @@ class MusicRecognitionObservation:
     :param status: 识别状态，默认 not_found；歧义、冲突、服务错误和预算耗尽会阻止弱回退
     :param message: 识别结果或失败原因的可读说明
     :param candidates: 向用户展示的音乐候选诊断列表
-    :param fingerprint_candidates: 尚未确认为作品身份的音频指纹候选证据
     :param sources: 各来源调用完成后的诊断摘要
     :param parent: 共享预算的上层识别观察；None 表示顶层调用
     :param lock: 保护本层及祖先请求计数和诊断状态的可重入锁
@@ -36,7 +35,6 @@ class MusicRecognitionObservation:
     status: str = "not_found"
     message: str = "没有匹配到足够可靠的音乐信息"
     candidates: list[dict[str, Any]] = field(default_factory=list)
-    fingerprint_candidates: list[dict[str, Any]] = field(default_factory=list)
     sources: list[dict[str, Any]] = field(default_factory=list)
     parent: Optional["MusicRecognitionObservation"] = field(default=None, repr=False)
     lock: Any = field(default_factory=RLock, repr=False)
@@ -179,16 +177,6 @@ def music_recognition_diagnostics() -> dict[str, Any]:
     """
     observation = _current_observation.get()
     return observation.to_dict() if observation is not None else {}
-
-
-def report_music_fingerprints(candidates: list[dict[str, Any]]) -> None:
-    """
-    保留指纹原始候选证据，不把指纹关联提前宣布为已确认录音。
-    """
-    observation = _current_observation.get()
-    if observation is not None:
-        with observation.lock:
-            observation.fingerprint_candidates = [dict(item) for item in candidates[:5]]
 
 
 def music_wait_allowed(delay: float) -> bool:

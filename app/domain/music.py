@@ -538,7 +538,7 @@ def music_track_title_is_weak(meta: MetaMusic) -> bool:
 
 def music_usable_artists(artists: Iterable[str]) -> list[str]:
     """
-    剔除抓轨占位、宣传链接和乱码署名；缺失艺人不是与指纹候选冲突的证据。
+    剔除抓轨占位、宣传链接和乱码署名；缺失艺人不视为与候选冲突。
     """
     return [artist for artist in artists if _usable_music_tag(artist)]
 

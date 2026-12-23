@@ -9,9 +9,6 @@ FROM ghcr.io/astral-sh/uv:latest AS uv
 FROM rclone/rclone:latest AS rclone
 
 
-FROM mwader/static-ffmpeg:8.1.1@sha256:735f84b905e00d5c618b667f0b053f83b1096f5fc404c607e6134bf2275a0e0a AS ffmpeg
-
-
 FROM python:${MOVIEPILOT_PYTHON_VERSION}-slim-trixie AS base
 
 
@@ -90,7 +87,6 @@ RUN apt-get update \
     supervisor \
     postgresql-client-16 \
     postgresql-client-18 \
-    libchromaprint-tools \
     libjemalloc2 \
     && dpkg-reconfigure --frontend noninteractive tzdata \
     && ln -s /usr/lib/*-linux-gnu/libjemalloc.so.2 /usr/local/lib/libjemalloc.so \
@@ -291,8 +287,6 @@ ENV LD_PRELOAD="/usr/local/lib/libjemalloc.so" \
     MALLOC_CONF="narenas:8,dirty_decay_ms:5000,muzzy_decay_ms:0" \
     MOVIEPILOT_DOCKER_SUPERVISOR="true"
 
-# 引入支持 amr 编码的静态 ffmpeg
-COPY --from=ffmpeg /ffmpeg /ffprobe /usr/local/bin/
 COPY --from=rclone /usr/local/bin/rclone /usr/bin/rclone
 
 # Python 运行环境

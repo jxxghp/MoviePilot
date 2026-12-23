@@ -13,6 +13,8 @@ from mutagen.id3 import TALB, TDRC, TIT2, TPE1, TPE2, TPOS, TRCK, TSRC, TXXX, UF
 from mutagen.wave import WAVE
 
 from app.application.audio import AudioMetadataHelper
+from app.domain.meta.metamusic import MetaMusic
+from app.domain.music import music_tags_are_usable, music_track_title_is_weak
 from tests.support.music.containers import (
     _write_aiff,
     _write_dff,
@@ -128,7 +130,7 @@ def test_combined_position_prefers_valid_total(flac_path, position, expected):
 
 def test_id3_release_track_id_is_not_recording_identity(tmp_path):
     """
-    发行曲目 ID 不能被当作 Recording ID 传入指纹和单曲识别。
+    发行曲目 ID 不能被当作 Recording ID 传入单曲识别。
     """
     path = _write_wave(tmp_path / "03.wav")
     audio = WAVE(path)
@@ -143,3 +145,27 @@ def test_id3_release_track_id_is_not_recording_identity(tmp_path):
     assert meta.title == "晴天"
     assert meta.media_id is None
     assert meta.media_source is None
+
+
+def test_whole_album_numeric_cue_title_is_not_a_track_placeholder():
+    """
+    整轨专辑的数字标题与抓轨序号不同，不能因前导零丢掉专辑名。
+    """
+    meta = MetaMusic(title="01", album="01", artists=["Artist"], music_type="album", field_sources={"title": "cue"})
+    assert music_tags_are_usable(meta)
+
+
+@pytest.mark.parametrize("title,usable", [("22", True), ("1979", True), ("01", False), ("Track 01", False)])
+def test_real_numeric_tags_and_placeholders_use_consistent_rules(flac_path, title, usable):
+    """
+    真实数字歌名可凭完整标签整理，抓轨序号和Track占位仍需补充识别。
+    """
+    path = flac_path
+    tags = FLAC(path)
+    tags.update(title=[title], artist=["Artist"], album=["Album"], tracknumber=["1"])
+    tags.save()
+
+    meta = AudioMetadataHelper.read_tags(path)
+
+    assert music_tags_are_usable(meta) is usable
+    assert music_track_title_is_weak(meta) is not usable

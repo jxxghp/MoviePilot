@@ -2,22 +2,15 @@
 音频证据分层核验与统一媒体路径识别。
 """
 
-import re
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Generator, Optional, Tuple, TypeGuard, Union, cast
+from typing import Any, Generator, Optional, Tuple, TypeGuard, Union, cast
 
 from app.application.audio import AudioMetadataHelper
 from app.application.configuration import get_chain_runtime_config_snapshot
-from app.application.music.observation import (
-    capture_music_recognition,
-    music_recognition_failed,
-    music_recognition_is_blocked,
-    report_music_fingerprints,
-)
-from app.chain.acoustid import AcoustIdChain
+from app.application.music.observation import music_recognition_is_blocked
 from app.chain.media.contract import _MediaOwnerBase
 from app.domain.context import (
     Context,
@@ -27,27 +20,13 @@ from app.domain.context import (
 from app.domain.media import is_music_media_source
 from app.domain.meta.metamusic import MetaMusic, music_credit_values
 from app.domain.metainfo import MetaInfoPath
-from app.domain.music import MusicDirectoryMatch, music_album_title_is_weak, music_track_title_is_weak
+from app.domain.music import MusicDirectoryMatch
 from app.runtime.execution import run_in_threadpool
 from app.runtime.log import logger
 from app.schemas.media import normalize_media_source
 from app.schemas.types import (
     MUSIC_ENTITY_RECORDING,
     MediaSource,
-)
-
-_FINGERPRINT_TITLE_QUALIFIER = re.compile(
-    r"\s*[\[(（【][^\])）】]*(?:radio|single|version|edit|mix|remix|remaster(?:ed)?|"
-    r"live|acoustic|demo|mono|stereo|recorded|pop)[^\])）】]*[\])）】]",
-    re.IGNORECASE,
-)
-_CONTENT_RATING_QUALIFIER = re.compile(
-    r"\s*[\[(（【]\s*(?:explicit|clean)\s*[\])）】]",
-    re.IGNORECASE,
-)
-_SINGLE_RELEASE_SUFFIX = re.compile(
-    r"\s*[-–—]\s*(?:single|单曲)\s*$",
-    re.IGNORECASE,
 )
 
 
@@ -102,8 +81,6 @@ class _MusicPathActionKind(Enum):
     音乐路径识别状态机的稳定动作顺序。
     """
 
-    # 读取音频指纹并核验远程候选。
-    FINGERPRINT = "fingerprint"
     # 使用音频标签中的身份与标题证据。
     TAG = "tag"
     # 使用文件名解析出的音乐证据。
@@ -117,7 +94,7 @@ class _MusicPathAction:
     """
     描述音乐路径状态机的一层识别动作。
 
-    :param kind: 当前需要尝试的指纹、标签、文件名或专辑目录识别层
+    :param kind: 当前需要尝试的标签、文件名或专辑目录识别层
     :param meta: 标签或文件名层使用的音乐元数据，其他层可为 None
     :param tier_name: 用于诊断的证据层名称，未指定时为 None
     """
@@ -284,322 +261,6 @@ def _finalize_music_path_info(
     return result
 
 
-def _fingerprint_info_matches_evidence(
-    info: Optional[MusicInfo],
-    tag_meta: Optional[MetaMusic],
-    filename_meta: Optional[MetaMusic],
-    *,
-    fingerprint_score: Optional[float] = None,
-    fingerprint_duration: Optional[int] = None,
-) -> bool:
-    """
-    保留强标签冲突检查；原生高分指纹可用真实时长弥补占位名称或缺失署名。
-    """
-    # 仅在本层音乐证据核验时加载所需的匹配规则。
-    from app.domain.music import (  # pylint: disable=import-outside-toplevel
-        music_album_matches,
-        music_artist_evidence_matches,
-        music_credit_conflicts,
-        music_isrc_conflicts,
-        music_text_key,
-        music_usable_artists,
-        music_version_matches,
-        music_year_matches,
-    )
-
-    if not _has_remote_music_identity(info):
-        return False
-    primary = tag_meta if tag_meta and not music_track_title_is_weak(tag_meta) else filename_meta or tag_meta
-    if not primary or music_isrc_conflicts(info, tag_meta or primary):
-        return False
-    weak_title = music_track_title_is_weak(primary)
-    local_duration = fingerprint_duration or (tag_meta.duration if tag_meta else None) or primary.duration
-    close_duration = bool(local_duration and info.duration and abs(local_duration - info.duration) <= max(3, min(8, local_duration * 0.025)))
-    native_strong = fingerprint_score is not None and fingerprint_score >= 0.98 and close_duration
-    if local_duration and info.duration and abs(local_duration - info.duration) > max(10, local_duration * 0.08):
-        return False
-    artist_meta = tag_meta if tag_meta and tag_meta.artists else primary
-    artist_evidence = music_usable_artists(artist_meta.artists) or music_usable_artists(
-        filename_meta.artists if filename_meta else []
-    )
-    collective = {music_text_key(value) for value in ("Various Artists", "Various", "VA", "群星", "众艺人", "眾藝人")}
-    if (fingerprint_score is not None and artist_meta.field_sources.get("artists") in {"directory", "torrent", "album_tags"}
-            and all(music_text_key(artist) in collective for artist in artist_evidence)):
-        artist_evidence = []
-    if not artist_evidence and not native_strong:
-        return False
-    if music_credit_conflicts(info, artist_meta) or (artist_evidence and not music_artist_evidence_matches(info, artist_meta, artist_evidence)):
-        return False
-    if (not weak_title or primary.version) and not music_version_matches(info, primary):
-        return False
-    if tag_meta and tag_meta is not primary and tag_meta.version and not music_version_matches(info, tag_meta):
-        return False
-    standalone_single = _is_standalone_single_evidence(primary)
-    if (
-        primary.album
-        and info.album
-        and not music_album_matches(info, primary.album)
-        and not standalone_single
-        and not native_strong
-    ):
-        return False
-    if not native_strong and not standalone_single and not music_year_matches(info, primary):
-        return False
-    if weak_title:
-        return native_strong
-    return _fingerprint_title_matches(info, primary.title or "")
-
-
-def _fingerprint_title_matches(info: MusicInfo, title_evidence: str) -> bool:
-    """
-    在音频与署名已核验后比较曲名别称及展示差异，避免混入发行身份判断。
-    """
-    from difflib import SequenceMatcher
-
-    # 仅在本层音乐证据核验时加载所需的匹配规则。
-    from app.domain.music import (  # pylint: disable=import-outside-toplevel
-        music_base_title,
-        music_text_key,
-        music_title_matches,
-        music_titles,
-    )
-
-    if music_title_matches(info, title_evidence):
-        return True
-    # 上层已核验音频、艺人及版本，允许常见展示后缀与轻微标签拼写差异。
-    evidence_key = music_text_key(music_base_title(title_evidence))
-    version_suffix = re.compile(
-        r"(?:radio|single|version|edit|mix|remix|remaster(?:ed)?|live|acoustic|"
-        r"demo|mono|stereo|recorded)+"
-    )
-    for title in music_titles(info):
-        candidate_key = music_text_key(music_base_title(title))
-        if not candidate_key:
-            continue
-        shorter, longer = sorted((candidate_key, evidence_key), key=len)
-        if shorter and longer.startswith(shorter) and version_suffix.fullmatch(longer[len(shorter):]):
-            return True
-        qualified_evidence_key = music_text_key(
-            music_base_title(_FINGERPRINT_TITLE_QUALIFIER.sub("", title_evidence))
-        )
-        qualified_candidate_key = music_text_key(
-            music_base_title(_FINGERPRINT_TITLE_QUALIFIER.sub("", title))
-        )
-        if qualified_evidence_key and qualified_evidence_key == qualified_candidate_key:
-            return True
-        if SequenceMatcher(None, candidate_key, evidence_key).ratio() >= 0.82:
-            return True
-    return False
-
-
-def _is_standalone_single_evidence(meta: MetaMusic) -> bool:
-    """
-    判断本地标签是否明确把当前录音描述为同名单曲发行。
-    """
-    # 仅在本层音乐证据核验时加载所需的匹配规则。
-    from app.domain.music import (  # pylint: disable=import-outside-toplevel
-        music_base_title,
-        music_text_key,
-    )
-
-    title_key = music_text_key(
-        music_base_title(
-            _SINGLE_RELEASE_SUFFIX.sub(
-                "",
-                _CONTENT_RATING_QUALIFIER.sub("", meta.title or ""),
-            )
-        )
-    )
-    album_key = music_text_key(
-        music_base_title(
-            _SINGLE_RELEASE_SUFFIX.sub(
-                "",
-                _CONTENT_RATING_QUALIFIER.sub("", meta.album or ""),
-            )
-        )
-    )
-    return bool(title_key and album_key and title_key == album_key)
-
-
-def _reconcile_fingerprint_release(
-    info: MusicInfo,
-    tag_meta: Optional[MetaMusic],
-    filename_meta: Optional[MetaMusic],
-    *,
-    verified_audio: bool = False,
-) -> MusicInfo:
-    """
-    指纹只确认录音，用本地发行证据校正远端随意选取的关联专辑。
-
-    MusicBrainz Recording 可以同时收录于单曲和原声专辑。指纹证明的是录音
-    身份，不能确认实际发行；采用本地专辑字段时移除没有证明的发行标识，
-    保留字段来源，旧插件的单ID回执仍只适用原有同名单曲纠正。
-    """
-    # 仅在本层音乐证据核验时加载所需的匹配规则。
-    from app.domain.music import (  # pylint: disable=import-outside-toplevel
-        music_album_matches,
-        music_year_matches,
-    )
-    primary = tag_meta if tag_meta and tag_meta.title else filename_meta
-    if (
-        not primary
-        or not (_is_standalone_single_evidence(primary) or verified_audio)
-        or not primary.album
-        or music_album_title_is_weak(primary)
-        or (
-            music_album_matches(info, primary.album)
-            and music_year_matches(info, primary)
-        )
-    ):
-        return info
-
-    reconciled = deepcopy(info)
-    reconciled.album = primary.album
-    reconciled.album_artist = primary.album_artist or info.artist
-    reconciled.album_id = None
-    reconciled.musicbrainz_release_id = primary.musicbrainz_release_id
-    reconciled.musicbrainz_release_group_id = primary.musicbrainz_release_group_id
-    reconciled.musicbrainz_release_track_id = primary.musicbrainz_release_track_id
-    reconciled.release_year = primary.release_year
-    reconciled.original_year = primary.original_year or info.original_year
-    reconciled.album_type = primary.album_type or ("Single" if _is_standalone_single_evidence(primary) else None)
-    reconciled.secondary_types = list(primary.secondary_types)
-    reconciled.year = int(primary.year) if primary.year is not None else None
-    reconciled.release_date = None
-    reconciled.release_status = None
-    reconciled.disc_number = primary.disc_number
-    reconciled.track_number = primary.track_number
-    reconciled.total_tracks = primary.total_tracks
-    reconciled.total_discs = primary.total_discs
-    reconciled.album_aliases = []
-    reconciled.cover_url = None
-    reconciled.category = ""
-    reconciled.metadata_category = reconciled.album_type or ""
-    reconciled.classification = None
-    for key in ("album", "album_artist", "year", "release_year", "disc_number", "track_number", "total_tracks", "total_discs",
-                "musicbrainz_release_id", "musicbrainz_release_group_id", "musicbrainz_release_track_id"):
-        if getattr(reconciled, key, None) is not None:
-            reconciled.field_sources[key] = primary.field_sources.get(key, "tag" if primary is tag_meta else "filename")
-        else:
-            reconciled.field_sources.pop(key, None)
-    return reconciled
-
-
-def _select_fingerprint_info(
-        meta: MetaMusic, matches: list[tuple[Optional[float], MusicInfo]],
-        tag_meta: Optional[MetaMusic], filename_meta: Optional[MetaMusic],
-        *, truncated: bool = False,
-) -> Optional[MusicInfo]:
-    """
-    只采用唯一可解释的录音候选，近分多录音保留待确认，不用文本回退掩盖歧义。
-    """
-    if not matches:
-        return None
-    if tag_meta and tag_meta.media_source == MediaSource.MusicBrainz and tag_meta.media_id:
-        tagged = next(((score, info) for score, info in matches if info.media_id == tag_meta.media_id), None)
-        if tagged is None:
-            return None
-        score, info = tagged
-        return _finish_fingerprint_recording(score, info, tag_meta, filename_meta)
-    ranked = sorted(matches, key=lambda item: item[0] if item[0] is not None else 1.0, reverse=True)
-    if truncated or (len(ranked) > 1 and round((ranked[0][0] or 0) - (ranked[1][0] or 0), 6) <= 0.05):
-        pending = MusicInfo.from_meta(meta)
-        pending.media_source, pending.media_id = None, None
-        pending.raw_data["recognition"] = {"status": "ambiguous", "message": "指纹对应多个合理的录音，请手动选择歌曲或专辑", "candidates": [
-            {"media_source": str(info.media_source), "media_id": info.media_id, "title": info.title, "artist": info.artist, "score": score}
-            for score, info in ranked[:5]
-        ]}
-        return pending
-    score, info = ranked[0]
-    return _finish_fingerprint_recording(score, info, tag_meta, filename_meta)
-
-
-def _finish_fingerprint_recording(
-        score: Optional[float], info: MusicInfo, tag_meta: Optional[MetaMusic], filename_meta: Optional[MetaMusic],
-) -> MusicInfo:
-    """
-    仅确认Recording；发行ID只能沿用实际标签，不能从指纹详情所选关联发行推断。
-    """
-    if score is None:
-        # 旧插件的单ID回执沿用既有对象及文本核验契约，不伪造原生指纹结论。
-        return _reconcile_fingerprint_release(info, tag_meta, filename_meta)
-    result = deepcopy(_reconcile_fingerprint_release(info, tag_meta, filename_meta,
-                                                     verified_audio=score is not None and score >= 0.98))
-    result.album_id = tag_meta.musicbrainz_release_group_id if tag_meta else None
-    result.field_sources.pop("album_id", None)
-    for key in ("musicbrainz_release_id", "musicbrainz_release_group_id", "musicbrainz_release_track_id"):
-        value = getattr(tag_meta, key, None)
-        setattr(result, key, value)
-        if value:
-            result.field_sources[key] = tag_meta.field_sources.get(key, "tag") if tag_meta else "tag"
-        else:
-            result.field_sources.pop(key, None)
-    result.raw_data["recognition"] = {"status": "matched", "method": "fingerprint", "score": score,
-                                       "identity_type": "recording", "release_verified": False}
-    return result
-
-
-def _fingerprint_candidate_list(recording_id: Optional[str], observed: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """
-    旧插件仍只给ID时保持原核验要求，不给它制造AcoustID分数。
-    """
-    if observed:
-        return observed[:5]
-    return [{"recording_id": recording_id, "score": None, "duration": None}] if recording_id else []
-
-
-def _matching_fingerprint(
-        candidate: dict[str, Any], info: Optional[MusicInfo],
-        tag_meta: Optional[MetaMusic], filename_meta: Optional[MetaMusic],
-) -> bool:
-    """
-    同步和异步候选采用同一证据核验规则。
-    """
-    return _fingerprint_info_matches_evidence(info, tag_meta, filename_meta,
-                                             fingerprint_score=candidate.get("score"),
-                                             fingerprint_duration=candidate.get("duration"))
-
-
-def _recognize_fingerprints(
-        path: Union[str, Path], meta: MetaMusic, tag_meta: Optional[MetaMusic], filename_meta: Optional[MetaMusic],
-        recognize: Callable[[MetaMusic, str], Optional[MusicInfo]],
-) -> Optional[MusicInfo]:
-    """
-    在一次有界调用中逐个核验原生候选，保留旧指纹插件的调用顺序。
-    """
-    with capture_music_recognition(seconds=90, request_limit=16) as observation:
-        report_music_fingerprints([])
-        recording_id = AcoustIdChain().identify_music_by_fingerprint(path)
-        matches: list[tuple[Optional[float], MusicInfo]] = []
-        for candidate in _fingerprint_candidate_list(recording_id, observation.fingerprint_candidates):
-            info = recognize(meta, str(candidate["recording_id"]))
-            if info and _matching_fingerprint(candidate, info, tag_meta, filename_meta):
-                matches.append((candidate.get("score"), info))
-        return None if music_recognition_failed() else _select_fingerprint_info(
-            meta, matches, tag_meta, filename_meta, truncated=any(item.get("truncated") for item in observation.fingerprint_candidates),
-        )
-
-
-async def _async_recognize_fingerprints(
-        path: Union[str, Path], meta: MetaMusic, tag_meta: Optional[MetaMusic], filename_meta: Optional[MetaMusic],
-        recognize: Callable[[MetaMusic, str], Awaitable[Optional[MusicInfo]]],
-) -> Optional[MusicInfo]:
-    """
-    异步路径使用相同候选集合、预算和最终歧义判断。
-    """
-    with capture_music_recognition(seconds=90, request_limit=16) as observation:
-        report_music_fingerprints([])
-        recording_id = await AcoustIdChain().async_identify_music_by_fingerprint(path)
-        matches: list[tuple[Optional[float], MusicInfo]] = []
-        for candidate in _fingerprint_candidate_list(recording_id, observation.fingerprint_candidates):
-            info = await recognize(meta, str(candidate["recording_id"]))
-            if info and _matching_fingerprint(candidate, info, tag_meta, filename_meta):
-                matches.append((candidate.get("score"), info))
-        return None if music_recognition_failed() else _select_fingerprint_info(
-            meta, matches, tag_meta, filename_meta, truncated=any(item.get("truncated") for item in observation.fingerprint_candidates),
-        )
-
-
 def _music_info_matches_text_evidence(
     info: Optional[MusicInfo],
     meta: Optional[MetaMusic],
@@ -675,13 +336,9 @@ def _music_path_plan(
     media_source: Optional[MediaSource],
 ) -> Generator[_MusicPathAction, Optional[MusicInfo], Optional[MusicInfo]]:
     """
-    生成“指纹→标签→文件名→专辑目录”的唯一回退状态机。
+    生成“标签→文件名→专辑目录”的唯一回退状态机。
     """
     normalized_source = normalize_media_source(media_source)
-    if normalized_source in (None, MediaSource.MusicBrainz):
-        info = yield _MusicPathAction(kind=_MusicPathActionKind.FINGERPRINT)
-        if _has_remote_music_identity(info) or music_recognition_is_blocked(info):
-            return info
     info = yield _MusicPathAction(
         kind=_MusicPathActionKind.TAG,
         meta=tag_meta,
@@ -945,11 +602,11 @@ class MediaPathOwner(_MediaOwnerBase):
         contextual_meta: Optional[MetaMusic] = None,
     ) -> Tuple[MetaMusic, MusicInfo]:
         """
-        按指纹、文件标签、文件名三级顺序识别本地音乐。
+        按文件标签、文件名、专辑目录顺序识别本地音乐。
         """
         meta, tag_meta, filename_meta = AudioMetadataHelper.read_evidence(Path(path))
         if meta.music_layout == "image_cue" or meta.organization_error:
-            # 整轨包含多个逻辑音轨，不能把开头的指纹 Recording 当作整个文件。
+            # 整轨包含多个逻辑音轨，不能把首曲当作整个文件。
             cue_info = MusicInfo.from_meta(meta)
             return meta, cast(MusicInfo, self._finalize_recognition_result(cue_info, allow_enrichment=False))
         filename_meta = _merge_music_path_evidence(filename_meta, meta)
@@ -967,9 +624,7 @@ class MediaPathOwner(_MediaOwnerBase):
         try:
             action = next(plan)
             while True:
-                if action.kind is _MusicPathActionKind.FINGERPRINT:
-                    info = _recognize_fingerprints(path, meta, tag_meta, filename_meta, self._recognize_musicbrainz_recording)
-                elif action.kind is _MusicPathActionKind.ALBUM:
+                if action.kind is _MusicPathActionKind.ALBUM:
                     info = self._music_album_dir_fallback(path)
                     if info and not music_recognition_is_blocked(info) and not _music_info_matches_text_evidence(info, meta):
                         logger.warning(
@@ -1001,7 +656,7 @@ class MediaPathOwner(_MediaOwnerBase):
         contextual_meta: Optional[MetaMusic] = None,
     ) -> Tuple[MetaMusic, MusicInfo]:
         """
-        异步按指纹、文件标签、文件名三级顺序识别本地音乐。
+        异步按文件标签、文件名、专辑目录顺序识别本地音乐。
         """
         meta, tag_meta, filename_meta = await run_in_threadpool(
             AudioMetadataHelper.read_evidence,
@@ -1022,9 +677,7 @@ class MediaPathOwner(_MediaOwnerBase):
         try:
             action = next(plan)
             while True:
-                if action.kind is _MusicPathActionKind.FINGERPRINT:
-                    info = await _async_recognize_fingerprints(path, meta, tag_meta, filename_meta, self._async_recognize_musicbrainz_recording)
-                elif action.kind is _MusicPathActionKind.ALBUM:
+                if action.kind is _MusicPathActionKind.ALBUM:
                     info = await self._async_music_album_dir_fallback(path)
                     if info and not music_recognition_is_blocked(info) and not _music_info_matches_text_evidence(info, meta):
                         logger.warning(

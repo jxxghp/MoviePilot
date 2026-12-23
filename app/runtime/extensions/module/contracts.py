@@ -1268,14 +1268,6 @@ _METHOD_CONTRACTS = {
         aggregation=ModuleResultAggregation.ORDERED_LIST_MERGE,
         required_parameters=("tmdbid",),
     ),
-    "identify_music_by_fingerprint": ModuleMethodContract(
-        family="music",
-        input_contract="MusicFingerprintRequest",
-        result_contract="str | None",
-        result_shape=ModuleResultShape.STRING,
-        aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
-        required_parameters=("path",),
-    ),
     "match_music_album": ModuleMethodContract(
         family="music",
         input_contract="MusicAlbumMatchRequest",
@@ -1810,7 +1802,6 @@ _METHOD_CONTRACTS.update(
         "async_tmdb_tv_credits": _METHOD_CONTRACTS["tmdb_tv_credits"],
         "async_tmdb_tv_recommend": _METHOD_CONTRACTS["tmdb_tv_recommend"],
         "async_tmdb_tv_similar": _METHOD_CONTRACTS["tmdb_tv_similar"],
-        "async_identify_music_by_fingerprint": _METHOD_CONTRACTS["identify_music_by_fingerprint"],
         "async_match_music_album": _METHOD_CONTRACTS["match_music_album"],
         "async_refresh_torrents": _METHOD_CONTRACTS["refresh_torrents"],
     }
@@ -1870,7 +1861,6 @@ _OBSERVED_HOST_METHODS = (
     "async_douban_tv_interests",
     "async_douban_tv_recommend",
     "async_douban_tv_reviews",
-    "async_identify_music_by_fingerprint",
     "async_match_doubaninfo",
     "async_match_music_album",
     "async_match_tmdbinfo",
@@ -1953,7 +1943,6 @@ _OBSERVED_HOST_METHODS = (
     "get_parent_item",
     "get_search_page_size",
     "get_torrent_trackers",
-    "identify_music_by_fingerprint",
     "list_files",
     "list_torrents",
     "mark_message_processing_finished",

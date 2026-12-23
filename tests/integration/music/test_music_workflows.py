@@ -3,10 +3,8 @@
 """
 
 import asyncio
-from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
-from app.chain.acoustid import AcoustIdChain
 from app.chain.listenbrainz import ListenBrainzChain
 from app.chain.media import MediaChain
 from app.chain.musicbrainz import MusicBrainzChain
@@ -451,11 +449,6 @@ def test_async_recognize_by_path_reads_local_audio_tags(tmp_path, monkeypatch):
         "app.chain.media.path.AudioMetadataHelper.read_evidence",
         Mock(return_value=(meta, meta, filename_meta)),
     )
-    monkeypatch.setattr(
-        AcoustIdChain,
-        "async_identify_music_by_fingerprint",
-        AsyncMock(return_value=None),
-    )
     monkeypatch.setattr(chain, "async_recognize_media", recognize)
 
     recognized_meta, recognized_info = asyncio.run(
@@ -606,23 +599,6 @@ def test_musicbrainz_source_chain_calls_module_async_method(monkeypatch):
     assert result is expected
     async_run_module.assert_awaited_once()
     run_module.assert_not_called()
-
-
-def test_async_identify_by_fingerprint_uses_async_module_contract(monkeypatch):
-    """
-    指纹异步链路应请求模块的异步方法名。
-    """
-    chain = AcoustIdChain()
-    async_run_module = AsyncMock(return_value="recording-1")
-    monkeypatch.setattr(chain, "async_run_module", async_run_module)
-
-    result = asyncio.run(chain.async_identify_music_by_fingerprint("/music/track.flac"))
-
-    assert result == "recording-1"
-    async_run_module.assert_awaited_once_with(
-        "async_identify_music_by_fingerprint",
-        path=Path("/music/track.flac"),
-    )
 
 
 def test_async_chart_forwards_album_entity(monkeypatch):

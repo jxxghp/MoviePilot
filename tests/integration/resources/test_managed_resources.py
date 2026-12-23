@@ -114,6 +114,7 @@ def test_sync_managed_resource_is_single_flight(
         instances: list["SyncResource"] = []
 
         def __init__(self) -> None:
+            """初始化资源的启停计数。"""
             self.started = 0
             self.stopped = 0
             type(self).instances.append(self)
@@ -144,6 +145,7 @@ def test_sync_managed_resource_is_single_flight(
     barrier = threading.Barrier(8)
 
     def activate() -> SyncResource:
+        """让并发消费者在同一时刻请求资源。"""
         barrier.wait(timeout=2)
         return acquire_managed_resource("fixture.sync", reason="test")
 
@@ -188,6 +190,7 @@ def test_async_managed_resource_uses_async_adapter(
         instances: list["AsyncResource"] = []
 
         def __init__(self) -> None:
+            """记录异步资源的实例及生命周期事件。"""
             self.events: list[str] = []
             type(self).instances.append(self)
 
@@ -215,6 +218,7 @@ def test_async_managed_resource_uses_async_adapter(
     configure_managed_resource_runtime(runtime)
 
     async def exercise() -> AsyncResource:
+        """在同一事件循环里获取并关闭异步资源。"""
         resource = await acquire_managed_resource_async(
             "fixture.async",
             reason="test",
@@ -244,6 +248,7 @@ def test_async_managed_resource_recreates_owner_across_event_loops(
         """
 
         def __init__(self) -> None:
+            """准备记录启动时所属的事件循环。"""
             self.loop = None
 
         async def start(self) -> None:
@@ -302,6 +307,7 @@ def test_shutdown_propagates_stop_failure_and_retains_owner_for_retry(
         """
 
         def __init__(self) -> None:
+            """首次停止模拟失败并记录重试次数。"""
             self.stop_calls = 0
             self.fail_stop = True
 
@@ -361,6 +367,7 @@ def test_failed_start_is_cleaned_before_explicit_retry(
         instances: list["RetryResource"] = []
 
         def __init__(self) -> None:
+            """让首个候选在启动时失败，以便观察清理和重试。"""
             self.events: list[str] = []
             self.fail_start = not type(self).instances
             type(self).instances.append(self)
@@ -411,6 +418,31 @@ def test_failed_start_is_cleaned_before_explicit_retry(
     assert resource.events == ["start", "stop"]
 
 
+@pytest.mark.parametrize(
+    "symbol,reason",
+    [("Missing", "未公开"), ("NotFactory", "不是可调用"), ("Empty", "必须同步返回资源候选")],
+)
+def test_invalid_resource_entrypoint_fails_on_first_use(tmp_path, monkeypatch, symbol, reason):
+    """
+    第三方资源可以延迟加载，但错误入口和空工厂都不能发布为可用实例。
+    """
+    module = ModuleType("fixture_invalid_resource")
+    module.NotFactory = 1
+    module.Empty = MagicMock(return_value=None)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    _write_manifest(
+        tmp_path,
+        capability_id="fixture.invalid",
+        kind=MANAGED_RESOURCE_SYNC_KIND,
+        entrypoint=f"{module.__name__}:{symbol}",
+    )
+    configure_managed_resource_runtime(_runtime(tmp_path))
+    module.Empty.assert_not_called()
+    with pytest.raises(CapabilityOperationError, match=reason):
+        acquire_managed_resource("fixture.invalid", reason="first_use", retry=False)
+    asyncio.run(shutdown_managed_resource_runtime(reason="test_shutdown"))
+
+
 def test_shutdown_does_not_materialize_unused_resource(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -427,6 +459,7 @@ def test_shutdown_does_not_materialize_unused_resource(
         """
 
         def __init__(self) -> None:
+            """未使用的资源若被构造则立即使测试失败。"""
             raise AssertionError("unused resource must not be materialized")
 
         def start(self) -> None:

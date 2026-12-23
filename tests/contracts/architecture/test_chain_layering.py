@@ -12,7 +12,6 @@ LEGACY_MUSIC_SCAN_ROOTS = (
     PROJECT_ROOT / "scripts",
 )
 MUSIC_SOURCE_CHAIN_FILES = (
-    "acoustid.py",
     "douban.py",
     "listenbrainz.py",
     "musicbrainz.py",

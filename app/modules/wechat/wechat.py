@@ -5,14 +5,12 @@
 import base64
 import json
 import re
-import subprocess
 import threading
 from datetime import datetime
 from functools import partial
-from hashlib import file_digest, sha256
+from hashlib import sha256
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from typing import Any, Callable, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from app.adapters.network.http import RequestUtils
 from app.application.messaging.image import build_wechat_image_url
@@ -767,69 +765,14 @@ class WeChat:
         content = res.content
         return content if isinstance(content, bytes) else None
 
-    @staticmethod
-    def _convert_voice_to_amr(voice_path: str, destination: Path | None = None) -> Optional[Path]:
-        """
-        调用 ffmpeg 生成最多 60 秒的单声道 AMR 文件。
-
-        输出采样率为 8000 Hz；这里只生成文件，后续发送流程负责清理。
-
-        :param voice_path: 源语音路径
-        :param destination: 调用方独占的输出路径；旧调用缺省为同目录同名文件
-        :return: 转换后文件路径；转换失败返回 None，超过 2 MiB 的输出会被删除
-        """
-        src_path = Path(voice_path)
-        if not src_path.exists():
-            logger.error(f"语音文件不存在：{src_path}")
-            return None
-
-        dst_path = destination or src_path.with_suffix(".amr")
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(src_path),
-            "-ar",
-            "8000",
-            "-ac",
-            "1",
-            "-t",
-            "60",
-            str(dst_path),
-        ]
-        try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        except Exception as err:
-            logger.error(f"调用 ffmpeg 转换 AMR 失败：{err}")
-            return None
-
-        if result.returncode != 0 or not dst_path.exists():
-            logger.error(
-                "ffmpeg 转换 AMR 失败: returncode=%s, stderr=%s",
-                result.returncode,
-                (result.stderr or "").strip()[:500],
-            )
-            return None
-
-        if dst_path.stat().st_size > 2 * 1024 * 1024:
-            logger.error("AMR 语音文件超过 2MB，无法发送到企业微信")
-            dst_path.unlink(missing_ok=True)
-            return None
-        return dst_path
-
-    def _upload_temp_media(self, media_path: Path, media_type: str = "voice", *,
-                           content: Optional[bytes] = None) -> Optional[str]:
+    def _upload_temp_media(self, media_path: Path, media_type: str, *,
+                           content: bytes) -> Optional[str]:
         """
         上传临时素材并取得企业微信媒体标识。
 
-        :param media_path: 本地素材路径；传入 content 时仅使用文件名，不读取磁盘
-        :param media_type: 企业微信素材类型，支持 voice、image 和 file，默认 voice
-        :param content: 可直接上传的素材字节；为空时从 media_path 读取，保留语音调用兼容性
+        :param media_path: 素材名称，只用于构造上传文件名
+        :param media_type: 企业微信素材类型，支持 image 和 file
+        :param content: 待上传的素材字节
         :return: 上传成功的 media_id；读取、请求或响应解析失败返回 None
         """
         access_token = self.__get_access_token()
@@ -840,11 +783,7 @@ class WeChat:
             media_type=media_type,
         )
         try:
-            # 先读入字节并关闭文件，避免上传过程持有文件句柄
-            if content is None:
-                content = media_path.read_bytes()
-
-            mime_type = "voice/amr" if media_type == "voice" else "application/octet-stream"
+            mime_type = "application/octet-stream"
             if media_type == "image":
                 mime_type = self._guess_mime_type(content)
 
@@ -916,113 +855,6 @@ class WeChat:
         except Exception as err:
             logger.error(f"发送企业微信文件消息失败：{err}")
             return False
-
-    def send_voice(self, voice_path: str, userid: Optional[str] = None) -> Optional[bool]:
-        """
-        转换并上传语音，然后通过自建应用发送。
-
-        :param voice_path: 源语音文件；成功转换并进入上传流程后，无论发送成败都会删除源文件和转换文件
-        :param userid: 企业微信用户标识；为空时发送给全体应用成员
-        :return: 发送成功返回 True；转换或发送失败返回 False；无访问令牌返回 None
-        """
-        if not voice_path:
-            return False
-        if not self.__get_access_token():
-            logger.error("获取微信access_token失败，请检查参数配置")
-            return None
-        if not userid:
-            userid = "@all"
-
-        source_path = Path(voice_path)
-        converted_path = self._convert_voice_to_amr(voice_path)
-        if not converted_path:
-            return False
-
-        try:
-            media_id = self._upload_temp_media(converted_path, media_type="voice")
-            if not media_id:
-                return False
-
-            req_json = {
-                "touser": userid,
-                "msgtype": "voice",
-                "agentid": self._appid,
-                "voice": {
-                    "media_id": media_id
-                },
-                "safe": 0,
-                "enable_id_trans": 0,
-                "enable_duplicate_check": 0
-            }
-            return self.__post_request(self._send_msg_url, req_json)
-        except Exception as err:
-            logger.error(f"发送企业微信语音消息失败：{err}")
-            return False
-        finally:
-            converted_path.unlink(missing_ok=True)
-            source_path.unlink(missing_ok=True)
-
-    def send_tracked_voice(
-        self, voice_path: str, userid: str | None, *,
-        receipt: DeliveryReceipt, part_sender: DeliveryPartSender, plan: DeliveryPartPlanner,
-        fallback: Callable[[], bool | None] | None = None,
-    ) -> bool:
-        """
-        在受管投递中用源附件的摘要识别语音，保留调用方持有的源文件供恢复使用。
-
-        :param voice_path: 调用方提供的语音文件
-        :param userid: 已选定的目标
-        :param receipt: 宿主记录逐目标结果的回调
-        :param part_sender: 根据已有投递结果控制发送的回调
-        :param plan: 首次发送前冻结目标与附件摘要
-        :param fallback: 本地转换失败时按原目标和投递策略发送正文
-        :return: 所有目标确认收到语音或降级后的正文
-        """
-        targets = self._notification_targets(userid, receipt)
-        if not targets:
-            return False
-        try:
-            with Path(voice_path).open("rb") as stream:
-                digest = file_digest(stream, "sha256").hexdigest()
-        except OSError:
-            digest = None
-        with TemporaryDirectory(prefix="moviepilot-wechat-voice-") as folder:
-            converted = self._convert_voice_to_amr(voice_path, Path(folder) / "voice.amr") if digest is not None else None
-            if digest is not None and converted is None and fallback is not None:
-                return fallback() is True
-            content = f"voice:{self._appid}:{digest or 'missing'}"
-            error = "attachment_unavailable" if digest is None else "attachment_conversion_failed"
-            plan(tuple((target, 0, content) for target in targets))
-            success = True
-            for target in targets:
-                outcome, code = part_sender(
-                    target, 0, content, True, partial(self._send_voice_part, converted, target, error),
-                )
-                receipt(target, 0, outcome, code)
-                success = success and outcome == "confirmed"
-            return success
-
-    def _send_voice_part(
-        self, converted: Path | None, target: str, conversion_error: str,
-    ) -> tuple[DeliveryStatus, str | None]:
-        """
-        在当前目标获准提交后上传语音，并返回独立的发送确认。
-
-        :param converted: 本次准备的语音附件，无法读取或转换时为空
-        :param target: 当前唯一投递目标
-        :param conversion_error: 附件不可用时的诊断
-        :return: 平台结果或可诊断的附件错误
-        """
-        if converted is None:
-            return "permanent_failure", conversion_error
-        media_id = self._upload_temp_media(converted, media_type="voice")
-        if media_id is None:
-            return "retryable_failure", "attachment_upload_failed"
-        return self._send_tracked_part({
-            "touser": target, "msgtype": "voice", "agentid": self._appid,
-            "voice": {"media_id": media_id}, "safe": 0,
-            "enable_id_trans": 0, "enable_duplicate_check": 0,
-        })
 
     def send_medias_msg(self, medias: List[MediaInfo], userid: Optional[str] = None) -> Optional[bool]:
         """

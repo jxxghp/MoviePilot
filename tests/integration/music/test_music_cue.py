@@ -14,7 +14,6 @@ from mutagen.flac import FLAC
 
 from app.application.audio import AudioMetadataHelper, music_cue_enabled, use_music_cue
 from app.application.transfer.workflow import TransferPlanningInput, TransferTask
-from app.chain.acoustid import AcoustIdChain
 from app.chain.media import MediaChain
 from app.chain.media.cache import AlbumDirectoryCache
 from app.chain.scraping import ScrapingChain
@@ -149,15 +148,11 @@ def test_image_cue_metadata_is_album_and_keeps_source_hashes(tmp_path, encoding)
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_image_cue_never_runs_recording_fingerprint(tmp_path, monkeypatch, asynchronous):
+def test_image_cue_recognizes_whole_album(tmp_path, asynchronous):
     """
-    整轨开头的指纹只代表其中一曲，路径识别不能把它当作整个专辑。
+    同步、异步路径都必须以 CUE 专辑信息识别整轨。
     """
     audio, _ = _image_pair(tmp_path)
-    sync_fingerprint = Mock(side_effect=AssertionError("整轨不应调用首曲指纹"))
-    async_fingerprint = AsyncMock(side_effect=AssertionError("整轨不应调用首曲指纹"))
-    monkeypatch.setattr(AcoustIdChain, "identify_music_by_fingerprint", sync_fingerprint)
-    monkeypatch.setattr(AcoustIdChain, "async_identify_music_by_fingerprint", async_fingerprint)
     chain = MediaChain()
 
     if asynchronous:
@@ -167,8 +162,6 @@ def test_image_cue_never_runs_recording_fingerprint(tmp_path, monkeypatch, async
 
     assert meta.music_type == info.music_type == "album"
     assert info.title == "专辑示例"
-    sync_fingerprint.assert_not_called()
-    async_fingerprint.assert_not_called()
 
 
 @pytest.mark.parametrize("bad_reference", ["../image.flac", "C:\\music\\image.flac"])

@@ -642,7 +642,6 @@ def test_music_capabilities_distinguish_lists_values_and_async_aliases() -> None
         "search_music",
     }
     value_methods = {
-        "identify_music_by_fingerprint",
         "match_music_album",
         "music_album",
         "music_artist",
@@ -656,8 +655,7 @@ def test_music_capabilities_distinguish_lists_values_and_async_aliases() -> None
         assert contract.result_shape is ModuleResultShape.LIST
     for method in value_methods:
         assert get_module_method_contract(method).aggregation is ModuleResultAggregation.FIRST_NON_EMPTY
-    for sync_method in ("identify_music_by_fingerprint", "match_music_album"):
-        assert get_module_method_contract(sync_method) is get_module_method_contract(f"async_{sync_method}")
+    assert get_module_method_contract("match_music_album") is get_module_method_contract("async_match_music_album")
 
 
 def test_attachment_result_diagnostics_distinguish_bytes_and_strings() -> None:

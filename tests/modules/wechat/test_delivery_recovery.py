@@ -54,7 +54,6 @@ def _observe_recovery(state, *, initial):
     return observe_notification_progress(record, reserve=reserve, plan=plan)
 
 
-
 def test_wechat_partial_delivery_is_not_a_successful_strict_dispatch(monkeypatch):
     """
     同一轮内两个企业微信实例各发送一次，失败实例的结果不会掩盖成功实例。
@@ -87,7 +86,6 @@ def test_wechat_partial_delivery_is_not_a_successful_strict_dispatch(monkeypatch
         ("corp-app", "confirmed"), ("corp-bot", "retryable_failure"),
     ]
     assert "delivery_results" not in message.model_dump()
-
 
 
 def test_wechat_bot_reports_each_target_and_part(monkeypatch):
@@ -134,7 +132,6 @@ def test_wechat_bot_reports_each_target_and_part(monkeypatch):
     assert ack.call_count == 5
 
 
-
 def test_wechat_bot_host_notification_needs_explicit_or_configured_target(monkeypatch):
     """
     常规通知没有受众时，不向曾使用机器人的用户广播。
@@ -150,7 +147,6 @@ def test_wechat_bot_host_notification_needs_explicit_or_configured_target(monkey
     assert client.send_msg(title="测试通知", receipt=receipt) is False
     send.assert_not_called()
     receipt.assert_called_once_with(None, 0, "skipped", "no_target")
-
 
 
 @pytest.mark.parametrize("interrupted", ["retryable_failure", "unknown"])
@@ -212,7 +208,6 @@ def test_wechat_bot_recovery_sends_only_known_incomplete_parts(monkeypatch, inte
         "permanent_failure", "permanent_failure",
     ]
     assert send.call_count == count_before
-
 
 
 @pytest.mark.parametrize(("interrupted", "status"), [(None, "unknown"), (45009, "retryable_failure")])
@@ -282,7 +277,6 @@ def test_wechat_app_recovers_per_target_and_text_part(monkeypatch, interrupted, 
     assert all(len(payload["text"]["content"].encode()) <= 2048 for payload in posted)
     if interrupted is not None:
         assert posted[-1] == posted[1]
-
 
 
 @pytest.mark.parametrize("content_kind", ["file", "image"])
@@ -363,7 +357,6 @@ def test_wechat_app_retries_attachment_without_repeating_caption(monkeypatch, tm
     assert upload.call_count == 2
 
 
-
 @pytest.mark.parametrize(
     ("recipient", "expected"), [
         (None, (None, 0, "skipped", "no_target")),
@@ -384,55 +377,14 @@ def test_wechat_app_tracked_notification_requires_explicit_audience(recipient, e
     part_sender.assert_not_called()
 
 
-
-def test_wechat_app_voice_timeout_preserves_attachment_and_publishes_unknown(monkeypatch, tmp_path):
+def test_wechat_voice_attachment_uses_original_target_and_tracked_text(monkeypatch, tmp_path):
     """
-    语音提交超时后不发送同一消息的文本，也不删除调用方持有的源附件。
-    """
-    source = tmp_path / "speech.mp3"
-    source.write_bytes(b"audio")
-    client = WeChat.__new__(WeChat)
-    client._appid = "fixture-app"
-    def convert(_source, destination):
-        """
-        在本次派发独占的输出路径写入转换结果。
-        """
-        destination.write_bytes(b"converted")
-        return destination
-
-    monkeypatch.setattr(client, "_convert_voice_to_amr", convert)
-    upload = Mock(return_value="temporary-media")
-    monkeypatch.setattr(client, "_upload_temp_media", upload)
-    send = Mock(return_value=("unknown", "response_unconfirmed"))
-    monkeypatch.setattr(client, "_send_tracked_part", send)
-    config = NotificationConf(id="app", name="app", type="wechat", enabled=True, identity_namespace="binding")
-    module = WechatModule()
-    message = Message(channel=NotificationChannel.Wechat, userid="member", text="正文", voice_path=str(source))
-    results = message.collect_delivery_results()
-
-    module._post_tracked_notification(client, config, message, "member")
-    assert [(item.status, item.code) for item in results] == [("unknown", "response_unconfirmed")]
-    assert [call.args[0]["msgtype"] for call in send.call_args_list] == ["voice"]
-    assert source.is_file() and not upload.call_args.args[0].exists()
-
-    source.unlink()
-    missing = Message(channel=NotificationChannel.Wechat, userid="member", text="正文", voice_path=str(source))
-    results = missing.collect_delivery_results()
-    module._post_tracked_notification(client, config, missing, "member")
-    assert [(item.status, item.code) for item in results] == [("permanent_failure", "attachment_unavailable")]
-    assert send.call_count == 1
-
-
-
-def test_wechat_voice_conversion_failure_uses_original_target_and_tracked_text(monkeypatch, tmp_path):
-    """
-    本地转换失败时，正文走原地址和同一份持久清单，恢复不重复发送。
+    没有语音转码时，正文走原地址和同一份持久清单，恢复不重复发送。
     """
     source = tmp_path / "speech.mp3"
     source.write_bytes(b"audio")
     client = WeChat.__new__(WeChat)
     client._appid = "fixture-app"
-    monkeypatch.setattr(client, "_convert_voice_to_amr", Mock(return_value=None))
     upload = Mock()
     monkeypatch.setattr(client, "_upload_temp_media", upload)
     send = Mock(return_value=("confirmed", None))
@@ -453,3 +405,21 @@ def test_wechat_voice_conversion_failure_uses_original_target_and_tracked_text(m
     assert (payload["touser"], payload["msgtype"], payload["text"]["content"]) == ("member", "text", "原正文")
     upload.assert_not_called()
     assert source.is_file()
+
+
+def test_voice_only_notification_is_not_acknowledged_as_empty_text(tmp_path):
+    """
+    纯语音无可用的正文时，两条发送路径都应明确失败并保留原附件。
+    """
+    source = tmp_path / "speech.mp3"
+    source.write_bytes(b"audio")
+    client = WeChat.__new__(WeChat)
+    config = NotificationConf(id="app", name="app", type="wechat", enabled=True, identity_namespace="binding")
+    module = WechatModule()
+    message = Message(channel=NotificationChannel.Wechat, userid="member", voice_path=str(source))
+    results = message.collect_delivery_results()
+    module._post_tracked_notification(client, config, message, "member")
+    result, = results
+    assert (result.target_id, result.status) == ("member", "permanent_failure")
+    assert module._send_notification(client, config, message, "member") is False
+    assert source.read_bytes() == b"audio"

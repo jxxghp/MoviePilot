@@ -4,7 +4,6 @@
 
 import base64
 import json
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -260,20 +259,6 @@ def test_send_error_is_reported(client: WeChat, http: Mock, title: str | None) -
 
     assert client.send_msg(title=title, image=_PNG_DATA_URL, native_image=True) is False
     assert len(_payloads(http)) == 1
-
-
-def test_voice_upload_still_reads_local_file(client: WeChat, http: Mock, tmp_path: Path) -> None:
-    """
-    复用上传方法后，现有语音路径仍读取本地文件并声明 AMR 类型。
-    """
-    voice_path = tmp_path / "voice.amr"
-    voice_path.write_bytes(b"#!AMR\nvoice")
-
-    assert client._upload_temp_media(voice_path) == "image-media"
-    upload = http.request.call_args.kwargs
-    assert upload["url"].endswith("&type=voice")
-    assert upload["files"] == {"media": ("voice.amr", b"#!AMR\nvoice", "voice/amr")}
-    assert voice_path.exists()
 
 
 def _route_to_client(monkeypatch: pytest.MonkeyPatch, client: WeChat | WeChatBot) -> WechatModule:

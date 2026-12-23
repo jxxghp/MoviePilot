@@ -474,6 +474,48 @@ def test_bootstrap_is_retried_after_a_transient_persistence_failure():
     assert len(reads) == reads_after_success
 
 
+def test_loader_skips_incomplete_packages_and_isolates_missing_dependencies(tmp_path, monkeypatch):
+    """
+    插件未安装完或缺少可选依赖时，仍加载其它已安装插件，且不误导入未启用目录。
+    """
+    import app.plugins as plugin_package
+
+    monkeypatch.setattr(plugin_package, "__path__", [str(tmp_path)])
+    for name in ("litebroken", "liteok", "litedisabled", "litepartial"):
+        package = tmp_path / name
+        package.mkdir()
+        if name != "litepartial":
+            (package / "__init__.py").write_text(
+                "import missing_lite_plugin_dependency\n" if name == "litebroken" else "from pathlib import Path\n",
+                encoding="utf-8",
+            )
+    monkeypatch.setitem(sys.modules, "missing_lite_plugin_dependency", None)
+    monkeypatch.setattr(plugin_package, "liteok", None, raising=False)
+    log = MagicMock()
+    scanner = MagicMock()
+    loader = PluginLoader(plugins_root=tmp_path, import_scanner=scanner, log=log)
+    try:
+        assert loader.load(None, [], bool) == []
+        assert loader.load(None, ["LiteBroken", "LiteOk", "LitePartial"], bool) == [Path]
+        assert {call.kwargs["plugin_id"] for call in scanner.call_args_list} == {"litebroken", "liteok"}
+        assert "missing_lite_plugin_dependency" in log.error.call_args.args[0]
+        assert "app.plugins.litebroken" not in sys.modules
+        assert "app.plugins.litedisabled" not in sys.modules
+    finally:
+        loader.clear_modules("LiteOk")
+
+
+def test_missing_clone_source_does_not_trigger_import(tmp_path):
+    """
+    源插件已卸载时，残留的分身声明不能触发导入或解析其它插件。
+    """
+    scanner = MagicMock()
+    loader = PluginLoader(plugins_root=tmp_path, import_scanner=scanner, log=MagicMock())
+    instance = PluginInstance(instance_id="AbsentWork", source_plugin_id="Absent")
+    assert loader.load_instance(instance, bool) == []
+    scanner.assert_not_called()
+
+
 def test_failed_clone_import_releases_modules_and_preserves_source(tmp_path, monkeypatch):
     """
     分身缺少可选依赖时，清除半加载的包和子模块，并恢复源插件的导入身份。

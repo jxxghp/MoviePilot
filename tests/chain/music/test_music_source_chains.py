@@ -3,11 +3,9 @@
 """
 
 import asyncio
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from app.chain.acoustid import AcoustIdChain
 from app.chain.douban import DoubanChain
 from app.chain.listenbrainz import ListenBrainzChain
 from app.chain.lyrics import LyricsChain
@@ -170,19 +168,6 @@ def test_listenbrainz_chain_translates_page_to_offset(monkeypatch) -> None:
 
     assert result[0].media_id == "recording-1"
     assert run_module.call_args.kwargs["offset"] == 20
-
-
-def test_acoustid_chain_normalizes_fingerprint_result(monkeypatch) -> None:
-    """
-    AcoustID 来源链应把指纹结果规范化为 Recording ID 文本。
-    """
-    chain = AcoustIdChain()
-    run_module = Mock(return_value="  recording-1  ")
-    monkeypatch.setattr(chain, "run_module", run_module)
-
-    result = chain.identify_music_by_fingerprint(Path("track.flac"))
-
-    assert result == "recording-1"
 
 
 def test_lyrics_chain_converts_dictionary_result(monkeypatch) -> None:

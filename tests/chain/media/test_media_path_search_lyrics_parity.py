@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.chain.acoustid import AcoustIdChain
 from app.chain.lyrics import LyricsChain
 from app.chain.media import MediaChain
 from app.domain.context import MediaInfo, MusicInfo, MusicLyrics
@@ -130,11 +129,10 @@ def test_media_search_sync_async_propagate_provider_errors(
 @pytest.mark.parametrize(
     ("hit_stage", "expected_order"),
     [
-        ("fingerprint", ["fingerprint"]),
-        ("tag", ["fingerprint", "tag"]),
-        ("filename", ["fingerprint", "tag", "filename"]),
-        ("album", ["fingerprint", "tag", "filename", "album"]),
-        (None, ["fingerprint", "tag", "filename", "album"]),
+        ("tag", ["tag"]),
+        ("filename", ["tag", "filename"]),
+        ("album", ["tag", "filename", "album"]),
+        (None, ["tag", "filename", "album"]),
     ],
 )
 def test_music_path_sync_async_follow_one_fallback_state_machine(
@@ -156,20 +154,6 @@ def test_music_path_sync_async_follow_one_fallback_state_machine(
         "app.chain.media.path.AudioMetadataHelper.read_evidence",
         Mock(return_value=(merged, tag_meta, filename_meta)),
     )
-
-    def sync_fingerprint(_self: AcoustIdChain, _path: Path) -> str | None:
-        """
-        记录同步指纹层并按场景返回 Recording ID。
-        """
-        sync_order.append("fingerprint")
-        return "fingerprint-id" if hit_stage == "fingerprint" else None
-
-    async def async_fingerprint(_self: AcoustIdChain, _path: Path) -> str | None:
-        """
-        记录异步指纹层并按场景返回 Recording ID。
-        """
-        async_order.append("fingerprint")
-        return "fingerprint-id" if hit_stage == "fingerprint" else None
 
     def sync_tier(
         _chain: MediaChain,
@@ -215,28 +199,6 @@ def test_music_path_sync_async_follow_one_fallback_state_machine(
         async_order.append("album")
         return _remote_music("album") if hit_stage == "album" else None
 
-    monkeypatch.setattr(AcoustIdChain, "identify_music_by_fingerprint", sync_fingerprint)
-    monkeypatch.setattr(AcoustIdChain, "async_identify_music_by_fingerprint", async_fingerprint)
-    monkeypatch.setattr(
-        MediaChain,
-        "_recognize_musicbrainz_recording",
-        Mock(return_value=MusicInfo(
-            media_source=MediaSource.MusicBrainz,
-            media_id="recording-fingerprint",
-            title="Tagged",
-            artists=["Artist"],
-        )),
-    )
-    monkeypatch.setattr(
-        MediaChain,
-        "_async_recognize_musicbrainz_recording",
-        AsyncMock(return_value=MusicInfo(
-            media_source=MediaSource.MusicBrainz,
-            media_id="recording-fingerprint",
-            title="Tagged",
-            artists=["Artist"],
-        )),
-    )
     monkeypatch.setattr(MediaChain, "_recognize_music_meta_tier", sync_tier)
     monkeypatch.setattr(MediaChain, "_async_recognize_music_meta_tier", async_tier)
     monkeypatch.setattr(MediaChain, "_music_album_dir_fallback", sync_album)
@@ -254,9 +216,8 @@ def test_music_path_sync_async_follow_one_fallback_state_machine(
 @pytest.mark.parametrize(
     ("failed_stage", "expected_order"),
     [
-        ("fingerprint", ["fingerprint"]),
-        ("tag", ["fingerprint", "tag"]),
-        ("filename", ["fingerprint", "tag", "filename"]),
+        ("tag", ["tag"]),
+        ("filename", ["tag", "filename"]),
     ],
 )
 def test_music_path_sync_async_stop_at_same_failing_tier(
@@ -265,7 +226,7 @@ def test_music_path_sync_async_stop_at_same_failing_tier(
     expected_order: list[str],
 ) -> None:
     """
-    指纹、标签或文件名 I/O 异常时双入口应在相同层停止。
+    标签或文件名 I/O 异常时双入口应在相同层停止。
     """
     chain = MediaChain()
     meta = MetaMusic(title="Track")
@@ -275,22 +236,6 @@ def test_music_path_sync_async_stop_at_same_failing_tier(
         "app.chain.media.path.AudioMetadataHelper.read_evidence",
         Mock(return_value=(meta, meta, meta)),
     )
-
-    def sync_fingerprint(_self: AcoustIdChain, _path: Path) -> None:
-        """
-        记录同步指纹动作并按场景抛错。
-        """
-        sync_order.append("fingerprint")
-        if failed_stage == "fingerprint":
-            raise RuntimeError("sync fingerprint failed")
-
-    async def async_fingerprint(_self: AcoustIdChain, _path: Path) -> None:
-        """
-        记录异步指纹动作并按场景抛错。
-        """
-        async_order.append("fingerprint")
-        if failed_stage == "fingerprint":
-            raise RuntimeError("async fingerprint failed")
 
     def sync_tier(
         _chain: MediaChain,
@@ -326,8 +271,6 @@ def test_music_path_sync_async_stop_at_same_failing_tier(
             raise RuntimeError(f"async {stage} failed")
         return None
 
-    monkeypatch.setattr(AcoustIdChain, "identify_music_by_fingerprint", sync_fingerprint)
-    monkeypatch.setattr(AcoustIdChain, "async_identify_music_by_fingerprint", async_fingerprint)
     monkeypatch.setattr(MediaChain, "_recognize_music_meta_tier", sync_tier)
     monkeypatch.setattr(MediaChain, "_async_recognize_music_meta_tier", async_tier)
 

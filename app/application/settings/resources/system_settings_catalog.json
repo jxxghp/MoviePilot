@@ -6,11 +6,6 @@
       "group": "authentication",
       "source_file": "app/runtime/config.py"
     },
-    "ACOUSTID_API_KEY": {
-      "description": "AcoustID 应用 API Key，用于查询本地音频的 Chromaprint 指纹",
-      "group": "music",
-      "source_file": "app/runtime/config.py"
-    },
     "ALIPAN_APP_ID": {
       "description": "阿里云盘开放平台应用标识",
       "group": "cloud_storage",
