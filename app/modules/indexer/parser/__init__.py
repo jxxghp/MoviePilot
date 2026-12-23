@@ -79,6 +79,8 @@ class SiteSchema(Enum):
     Piggo = "Piggo"
     # FluxTorrent 兼容层站点。
     FluxTorrent = "FluxTorrent"
+    # 基于 XBTIT 框架的站点。
+    Xbtit = "Xbtit"
 
 
 class SiteParserBase(metaclass=ABCMeta):
