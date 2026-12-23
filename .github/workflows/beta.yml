@@ -8,6 +8,7 @@ permissions:
 
 jobs:
   Docker-build:
+    if: github.ref == 'refs/heads/v3'
     runs-on: ubuntu-latest
     name: Build Docker Image
     steps:

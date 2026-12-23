@@ -5,9 +5,11 @@ on:
   pull_request:
     branches:
       - v3
+      - lite
   push:
     branches:
       - v3
+      - lite
   # 允许手动触发
   workflow_dispatch:
 

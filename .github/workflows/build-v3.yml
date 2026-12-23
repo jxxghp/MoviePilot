@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   release-gate:
+    if: github.ref == 'refs/heads/v3'
     runs-on: ubuntu-latest
     outputs:
       publish: ${{ steps.detect.outputs.publish }}
