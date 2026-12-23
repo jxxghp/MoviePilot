@@ -27,8 +27,8 @@ from app.application.messaging.channel.rules import (
     notification_target_kinds,
     validate_notification_rule,
 )
-from app.runtime.execution import run_in_threadpool_to_completion
 from app.domain.authorization import AUTHORIZATION_SCOPES
+from app.runtime.execution import run_in_threadpool_to_completion
 from app.schemas.channel import (
     ChannelCardOrder,
     ChannelConnection,
