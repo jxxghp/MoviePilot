@@ -7,7 +7,7 @@ import gzip
 import json
 import tarfile
 from pathlib import Path
-from typing import Any, IO
+from typing import IO, Any
 
 MAX_BYTES = 500_000_000
 
