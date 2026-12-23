@@ -40,7 +40,6 @@ def _prepare_direct_execution_import_path() -> None:
 _prepare_direct_execution_import_path()
 
 import signal
-import threading
 from pathlib import Path
 from types import FrameType
 from typing import Optional
@@ -161,51 +160,6 @@ def request_shutdown() -> None:
         Server.should_exit = True
 
 
-def start_tray() -> None:
-    """
-    启动托盘图标
-    """
-
-    if not SystemUtils.is_frozen():
-        return
-
-    if not SystemUtils.is_windows():
-        return
-
-    def open_web() -> None:
-        """
-        调用浏览器打开前端页面
-        """
-        import webbrowser
-        webbrowser.open(f"http://localhost:{get_runtime_setting('NGINX_PORT')}")
-
-    def quit_app() -> None:
-        """
-        退出程序
-        """
-        request_shutdown()
-        TrayIcon.stop()
-
-    import pystray
-    from PIL import Image
-
-    TrayIcon = pystray.Icon(
-        get_runtime_setting('PROJECT_NAME'),
-        icon=Image.open(get_runtime_setting('ROOT_PATH') / 'app.ico'),
-        menu=pystray.Menu(
-            pystray.MenuItem(
-                '打开',
-                open_web,
-            ),
-            pystray.MenuItem(
-                '退出',
-                quit_app,
-            )
-        )
-    )
-    threading.Thread(target=TrayIcon.run, daemon=True).start()
-
-
 def signal_handler(signum: int, frame: Optional[FrameType]) -> None:
     """
     信号处理函数，用于优雅停止服务
@@ -227,7 +181,6 @@ def run_application() -> None:
     from app.runtime.gc import configure_allocator_background_thread
     configure_allocator_background_thread()
 
-    start_tray()
     run_api_server()
 
 

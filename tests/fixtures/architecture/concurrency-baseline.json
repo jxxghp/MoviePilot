@@ -252,12 +252,6 @@
     },
     "target": "threading.Thread"
   },
-  "app/main.py:threading.Thread": {
-    "owners": {
-      "start_tray": 1
-    },
-    "target": "threading.Thread"
-  },
   "app/modules/discord/discord.py:app.runtime.execution.run_in_threadpool": {
     "owners": {
       "_is_regular_file_async": 1

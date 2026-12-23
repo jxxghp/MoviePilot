@@ -127,7 +127,6 @@ def valid_preflight(variant: str) -> dict:
         "pillow-avif-plugin",
         "pydantic-core",
         "site-resource",
-        "zstandard",
     }
     expected_imports.update(
         {"psycopg2-binary"} if variant == "v3" else {"psycopg"}
@@ -363,11 +362,6 @@ def test_preflight_enforces_runtime_and_native_profiles() -> None:
     assert harness.validate_preflight("v3t", valid_preflight("v3t")) == []
 
     compatible = valid_preflight("v3")
-    compatible["uv_pip_check"]["stderr"] += (
-        "\nThe package `langgraph-sdk` requires `orjson>=3.11.5`, but it's not installed"
-        "\nThe package `langsmith` requires `orjson>=3.9.14`, but it's not installed"
-    )
-    assert harness.validate_preflight("v3", compatible) == []
     compatible["uv_pip_check"]["stderr"] += (
         "\nThe package `unexpected` requires `missing>=1`, but it's not installed"
     )

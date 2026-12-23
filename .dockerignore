@@ -105,5 +105,4 @@ docker-compose*
 .dockerignore
 
 # 桌面打包资源
-app.ico
 frozen.spec

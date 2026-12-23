@@ -40,7 +40,6 @@ NATIVE_MODULES = (
     ("pillow", "PIL._imaging"),
     ("pillow-avif-plugin", "pillow_avif"),
     ("pydantic-core", "pydantic_core._pydantic_core"),
-    ("zstandard", "zstandard"),
 )
 
 

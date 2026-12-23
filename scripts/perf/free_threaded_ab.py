@@ -62,7 +62,6 @@ COMMON_PREFLIGHT_IMPORTS = frozenset({
     "pillow-avif-plugin",
     "pydantic-core",
     "site-resource",
-    "zstandard",
 })
 # 两种解释器使用不同 PostgreSQL 驱动，按各自运行配置核验。
 PROFILE_PREFLIGHT_IMPORTS = {
@@ -392,7 +391,6 @@ moviepilot_rust = probe("moviepilot-rust", "moviepilot_rust")
 probe("site-resource", "app.application.site.sites")
 probe("lxml", "lxml.etree")
 probe("meteorjson", "meteorjson")
-probe("zstandard", "zstandard")
 probe("bcrypt", "bcrypt._bcrypt")
 probe("pydantic-core", "pydantic_core._pydantic_core")
 probe("pillow", "PIL._imaging")
@@ -459,7 +457,6 @@ print(json.dumps({
         "brotli": version("brotli"),
         "lxml": version("lxml"),
         "meteorjson": version("meteorjson"),
-        "zstandard": version("zstandard"),
         "crcmod": version("crcmod"),
         "crcmod-plus": version("crcmod-plus"),
         "psycopg": version("psycopg"),
@@ -912,8 +909,6 @@ def validate_preflight(variant: str, payload: dict[str, Any]) -> list[str]:
     ]
     allowed_pip_check_errors = [
         "The package `oss2` requires `crcmod>=1.7`, but it's not installed",
-        "The package `langgraph-sdk` requires `orjson>=3.11.5`, but it's not installed",
-        "The package `langsmith` requires `orjson>=3.9.14`, but it's not installed",
     ]
     if any(error not in allowed_pip_check_errors for error in pip_check_errors):
         errors.append("uv pip check 出现未声明的包元数据不兼容")

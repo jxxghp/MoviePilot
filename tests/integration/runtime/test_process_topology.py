@@ -75,17 +75,14 @@ def test_main_rejects_topology_before_startup_side_effects(monkeypatch):
         lambda key: topology_settings[key] if key in topology_settings else original_setting(key),
     )
     signal_handler = MagicMock()
-    start_tray = MagicMock()
     server_run = MagicMock()
     monkeypatch.setattr(main.signal, "signal", signal_handler)
-    monkeypatch.setattr(main, "start_tray", start_tray)
     monkeypatch.setattr(main, "run_api_server", server_run)
 
     with pytest.raises(UnsupportedProcessTopologyError):
         main.run_application()
 
     signal_handler.assert_not_called()
-    start_tray.assert_not_called()
     server_run.assert_not_called()
 
 

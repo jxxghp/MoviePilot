@@ -178,7 +178,7 @@ class _FakeSubtitleResponseWithHeader:
     content = b"archive-content"
     headers = {
         "content-disposition": (
-            'attachment; filename="Hypnosis_AKA_Saimin_(1999)_480i_JAPANESE_NTSC_DVD_REMUX_MPEG-2_DD_2.0-MeeSta.rar"'
+            'attachment; filename="Hypnosis_AKA_Saimin_(1999)_480i_JAPANESE_NTSC_DVD_REMUX_MPEG-2_DD_2.0-MeeSta.zip"'
         )
     }
 
@@ -845,9 +845,9 @@ def test_save_subtitle_response_creates_missing_temp_directory(monkeypatch, tmp_
     assert storage_chain.uploaded_files
 
 
-def test_save_subtitle_response_accepts_rar_filename_from_header(monkeypatch, tmp_path):
+def test_save_subtitle_response_accepts_zip_filename_from_header(monkeypatch, tmp_path):
     """
-    PHP 下载链接应按响应头文件名识别 RAR 字幕压缩包，而不是按 URL 后缀误拒绝。
+    PHP 下载链接应按响应头文件名识别 ZIP 字幕压缩包，而不是按 URL 后缀误拒绝。
     """
     storage_chain = _FakeSubtitleStorageChain()
     temp_path = tmp_path / "temp"
@@ -855,10 +855,10 @@ def test_save_subtitle_response_accepts_rar_filename_from_header(monkeypatch, tm
 
     def fake_unpack_archive(archive_file, extract_dir, archive_format=None):
         """
-        按真实端口传入的独占目录构造RAR解压结果。
+        按真实端口传入的独占目录构造ZIP解压结果。
         """
-        assert archive_format == "rar"
-        assert archive_file.suffix == ".rar"
+        assert archive_format == "zip"
+        assert archive_file.suffix == ".zip"
         assert extract_dir.is_relative_to(temp_path)
         extract_dir.mkdir(parents=True, exist_ok=True)
         extracted_subtitle = extract_dir / "Hypnosis_AKA_Saimin_(1999).srt"
@@ -895,7 +895,8 @@ def test_save_subtitle_response_accepts_rar_filename_from_header(monkeypatch, tm
     assert not list(temp_path.iterdir())
 
 
-def test_save_subtitle_response_rejects_unsupported_filename_from_header(monkeypatch, tmp_path):
+@pytest.mark.parametrize("filename", ["error.html", "subtitle.rar", "subtitle.7z"])
+def test_save_subtitle_response_rejects_unsupported_filename_from_header(monkeypatch, tmp_path, filename):
     """
     响应头文件名不是字幕或支持的压缩包时，应继续拒绝保存。
     """
@@ -903,7 +904,7 @@ def test_save_subtitle_response_rejects_unsupported_filename_from_header(monkeyp
     temp_path = tmp_path / "temp"
     response = SimpleNamespace(
         content=b"<html>error</html>",
-        headers={"content-disposition": 'attachment; filename="error.html"'},
+        headers={"content-disposition": f'attachment; filename="{filename}"'},
     )
 
     monkeypatch.setattr(download_subtitle, "StorageChain", lambda: storage_chain)
@@ -926,7 +927,7 @@ def test_save_subtitle_response_rejects_unsupported_filename_from_header(monkeyp
     )
 
     assert not success
-    assert message == "下载链接不是支持的字幕文件：error.html"
+    assert message == f"下载链接不是支持的字幕文件：{filename}"
     assert saved_files == []
     assert storage_chain.uploaded_files == []
 

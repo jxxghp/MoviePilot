@@ -259,7 +259,6 @@ class DownloadSubtitleOwner(_DownloadOwnerBase):
 
     _SUBTITLE_ARCHIVE_FORMATS = {
         ".zip": "zip",
-        ".rar": "rar",
     }
 
     @staticmethod

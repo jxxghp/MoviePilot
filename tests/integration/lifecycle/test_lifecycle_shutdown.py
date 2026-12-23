@@ -1066,7 +1066,6 @@ def test_application_preserves_stop_requested_before_startup(monkeypatch):
         "signal",
         lambda *_args: calls.append("signal"),
     )
-    monkeypatch.setattr(main, "start_tray", lambda: calls.append("tray"))
     monkeypatch.setattr(main, "run_api_server", lambda: calls.append("server"))
 
     main.run_application()
@@ -1075,7 +1074,6 @@ def test_application_preserves_stop_requested_before_startup(monkeypatch):
     assert calls == [
         "signal",
         "signal",
-        "tray",
         "server",
     ]
 

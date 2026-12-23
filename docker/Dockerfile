@@ -64,26 +64,10 @@ RUN apt-get update \
     procps \
     gosu \
     bash \
-    wget \
-    git \
-    gh \
     busybox \
     tini \
     cron \
     jq \
-    ripgrep \
-    less \
-    unzip \
-    fuse3 \
-    rsync \
-    openssh-client \
-    sshpass \
-    iproute2 \
-    util-linux \
-    netcat-openbsd \
-    lsof \
-    nano \
-    unar \
     supervisor \
     postgresql-client-16 \
     postgresql-client-18 \
