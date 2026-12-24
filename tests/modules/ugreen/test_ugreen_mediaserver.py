@@ -482,9 +482,13 @@ def test_media_service_supports_library_query_and_core_media_operations():
     assert resume is not None
     assert [item.item_id for item in resume] == ["movie-id", "episode-id"]
     assert resume[0].percent == 50.0
+    # 继续观看卡片使用背景图
+    assert resume[0].image is not None and "Backdrop" in resume[0].image
     latest = ugreen.get_latest(num=2)
     assert latest is not None
     assert [item.item_id for item in latest] == ["movie-id", "series-id"]
+    # 最新入库卡片使用竖版海报，即使条目存在背景图也优先 Primary
+    assert latest[0].image is not None and "Primary" in latest[0].image
     assert ugreen.get_latest_backdrops(num=1, remote=True) == [
         "https://play.example/emby/Items/movie-id/Images/Backdrop?api_key=media-token"
     ]

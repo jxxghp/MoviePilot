@@ -889,9 +889,17 @@ class Ugreen:
             )
         return libraries
 
-    def __build_media_service_play_item(self, item: Mapping[str, Any]) -> Optional[_SchemaMediaServerPlayItem]:
+    def __build_media_service_play_item(
+        self,
+        item: Mapping[str, Any],
+        *,
+        image_type: str = "Backdrop",
+    ) -> Optional[_SchemaMediaServerPlayItem]:
         """
         把媒体库服务的继续观看或最近入库条目转换为播放模型。
+
+        :param item: 媒体库服务返回的原始条目
+        :param image_type: 卡片图片类型；继续观看使用 Backdrop，最新入库使用 Primary 海报
         """
         if not self._media_api or not isinstance(item, Mapping):
             return None
@@ -912,7 +920,6 @@ class Ugreen:
             title = item.get("Name")
             subtitle = str(item.get("ProductionYear")) if item.get("ProductionYear") else None
             image_id = item_id
-        image_type = "Backdrop" if item.get("BackdropImageTags") else "Primary"
         item_media_type = MediaType.TV.value if item_type in {"Series", "Episode"} else MediaType.MOVIE.value
         return _SchemaMediaServerPlayItem(
             id=item_id,
@@ -2657,7 +2664,7 @@ class Ugreen:
             for item in items:
                 if len(media_latest) == page_size:
                     break
-                play_item = self.__build_media_service_play_item(item)
+                play_item = self.__build_media_service_play_item(item, image_type="Primary")
                 if play_item:
                     media_latest.append(play_item)
             return media_latest
