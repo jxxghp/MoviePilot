@@ -2,6 +2,7 @@
 验证交互状态的实例、会话、线程与发送者归属。
 """
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -100,7 +101,7 @@ def test_revoked_agent_choice_does_not_consume_request(monkeypatch):
     channel = NotificationChannel.Telegram
     active = Mock()
     active.notification.return_value = SimpleNamespace(id="instance")
-    active.resolve.side_effect = PermissionError("已停用")
+    active.find.return_value = SimpleNamespace(status="disabled")
     monkeypatch.setattr(authorization, "get_channel_authorization", lambda: active)
     monkeypatch.setattr("app.chain.message.get_channel_authorization", lambda: active)
     from app.application.messaging.interaction.agent import agent_interaction_manager
@@ -110,6 +111,7 @@ def test_revoked_agent_choice_does_not_consume_request(monkeypatch):
         address=interaction_key("42", channel, "bot", "room"),
     )
     chain = MessageChain()
+    monkeypatch.setattr(chain, "runtime_config", replace(chain.runtime_config, ai_agent_enable=True))
     monkeypatch.setattr(chain, "post_message", Mock())
     monkeypatch.setattr(chain, "_handle_ai_message", Mock())
     context = InteractionContext(channel, "bot", "42", None, original_chat_id="room")
@@ -118,9 +120,9 @@ def test_revoked_agent_choice_does_not_consume_request(monkeypatch):
             callback_data=f"agent_choice:{request.request_id}:1", context=context,
         )
         chain.post_message.assert_called_once()
-        assert chain.post_message.call_args.args[0].title == "当前渠道权限已变化，请重新发起操作"
+        assert chain.post_message.call_args.args[0].title == MessageChain._agent_access_denied
         chain._handle_ai_message.assert_not_called()
-        active.resolve.assert_called_once_with(channel.value, "bot", "42")
+        active.find.assert_called_once_with(channel.value, "bot", "42")
         assert agent_interaction_manager.get_request(request.request_id, "42") is request
     finally:
         agent_interaction_manager.clear()

@@ -7,6 +7,7 @@ Agent 渠道绑定与自主任务执行账号的解析。
 from typing import cast
 
 from app.application.security.user import ChainUserRepository, UserSnapshot
+from app.domain.authorization import has_web_agent_permission
 from app.schemas.types import NotificationChannel
 
 
@@ -57,6 +58,7 @@ async def require_execution_user(
     expected_identity: str | None = None,
     authorization_id: str | None = None,
     capability: str | None = None,
+    channel: str | None = None,
 ) -> UserSnapshot:
     """
     按已固定的执行用户主键复核账号，拒绝用户名回收和管理员回退。
@@ -66,6 +68,7 @@ async def require_execution_user(
     :param expected_identity: 固定的账号不可变身份；提供时拒绝主键被新账号复用
     :param authorization_id: 固定的渠道授权身份，存在时重新读取当前角色与能力
     :param capability: 需要复核的渠道能力，普通账号为空
+    :param channel: 原始入口渠道，用于复核网页账号的助手权限
     :return: 当前仍然存在且启用的执行用户及实时权限
     :raises AgentIdentityError: 身份缺失、账号删除或停用
     """
@@ -97,6 +100,11 @@ async def require_execution_user(
         raise AgentIdentityError("任务执行账号已被替换，请从原会话删除任务后重新创建。")
     if not user.is_active:
         raise AgentIdentityError("任务执行账号已停用，请联系管理员启用后重试。")
+    if channel in {NotificationChannel.Web.value, NotificationChannel.WebAgent.value} and (
+        not user.is_superuser
+        and not has_web_agent_permission(getattr(user, "permissions", None))
+    ):
+        raise AgentIdentityError("当前账号未获授权使用 AI 助手，请联系管理员")
     return user
 
 
@@ -128,7 +136,9 @@ async def resolve_task_user(
     :raises AgentIdentityError: 无法确定唯一启用用户
     """
     if execution_user_id is not None:
-        return await require_execution_user(users, execution_user_id, execution_user_identity, authorization_id, "schedule")
+        return await require_execution_user(
+            users, execution_user_id, execution_user_identity, authorization_id, "schedule", channel,
+        )
     if channel and source and channel not in {NotificationChannel.Web.value, NotificationChannel.WebAgent.value}:
         from app.agent.tools.base import run_agent_blocking
         from app.application.security.authorization import get_channel_authorization
@@ -136,9 +146,13 @@ async def resolve_task_user(
         service = get_channel_authorization()
         if service is not None:
             try:
-                return cast(UserSnapshot, await run_agent_blocking("db", service.resolve, channel, source, user_id, capability="schedule"))
+                resolved = cast(
+                    UserSnapshot,
+                    await run_agent_blocking("db", service.resolve, channel, source, user_id, capability="schedule"),
+                )
             except PermissionError as error:
                 raise AgentIdentityError(str(error)) from error
+            return resolved
     integration = source == "api" or (
         channel == NotificationChannel.Web.value
         and source in {"openai", "openai.responses", "anthropic"}
@@ -150,7 +164,9 @@ async def resolve_task_user(
         from app.application.security.auth import build_superuser_token_payload
 
         payload = await run_agent_blocking("db", build_superuser_token_payload)
-        return await require_execution_user(users, int(payload.sub) if payload.sub is not None else None)
+        return await require_execution_user(
+            users, int(payload.sub) if payload.sub is not None else None, channel=channel,
+        )
     if channel in {NotificationChannel.Web.value, NotificationChannel.WebAgent.value}:
         user = await users.async_get_by_id(int(user_id)) if user_id.isdigit() else None
     elif channel:
@@ -162,4 +178,4 @@ async def resolve_task_user(
             "无法确定唯一且已启用的 MoviePilot 执行账号。请打开右上角头像 → 个人信息 → 账号绑定，"
             "填写当前渠道发送者的完整 ID，并由管理员确认没有重复绑定且账号已启用后重试。"
         )
-    return await require_execution_user(users, user.id)
+    return await require_execution_user(users, user.id, channel=channel)

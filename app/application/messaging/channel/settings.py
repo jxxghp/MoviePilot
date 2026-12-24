@@ -27,6 +27,7 @@ from app.application.messaging.channel.rules import (
     notification_target_kinds,
     validate_notification_rule,
 )
+from app.domain.authorization import AUTHORIZATION_SCOPES
 from app.runtime.execution import run_in_threadpool_to_completion
 from app.schemas.channel import (
     ChannelCardOrder,
@@ -177,6 +178,7 @@ class ChannelSettingsService:
                 connection_id: supported_admission_modes(live[connection_id])
                 for connection_id in snapshot.interactions if connection_id in live
             },
+            interaction_scopes=AUTHORIZATION_SCOPES,
             rule_kinds={
                 connection_id: supported_rule_kinds(live[connection_id])
                 for connection_id in snapshot.interactions if connection_id in live

@@ -26,6 +26,7 @@ from app.api.context import (
 from app.api.dependencies.auth import (
     get_current_active_superuser,
     get_current_active_superuser_async,
+    require_agent_access,
 )
 from app.api.dependencies.plugin import get_plugin_config_command
 from app.api.endpoints.pluginfolder import router as plugin_folders_router
@@ -655,7 +656,9 @@ def plugin_sidebar_nav(
     "/agent_pets", summary="获取插件 Agent 助手形象", response_model=List[_SchemaPluginAgentPet]
 )
 def plugin_agent_pets(
-    _: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePageParam = None, count: CompatibleCountParam = None
+    current_user: ApiPrincipal = Depends(require_agent_access),
+    page: CompatiblePageParam = None,
+    count: CompatibleCountParam = None,
 ) -> Any:
     """
     聚合已启用 Vue 插件声明的 Agent 助手形象（get_agent_pets），供前端助手入口选择与挂载。

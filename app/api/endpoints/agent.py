@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import ValidationError
 from starlette.responses import Response as HttpResponse
 
-from app.adapters.web.security.access import verify_resource_token, verify_token
+from app.adapters.web.security.access import verify_token
 from app.agent.mcp import agent_mcp_manager
 from app.api.dependencies.agent import (
     AGENT_HISTORY_HEADER,
@@ -35,7 +35,7 @@ from app.api.dependencies.agent import (
     get_agent_history_version,
     is_agent_history_json_content_type,
 )
-from app.api.dependencies.auth import get_current_active_user
+from app.api.dependencies.auth import require_agent_access, require_agent_resource_access
 from app.api.presentation.sse import build_sse_response
 from app.api.principal import ApiPrincipal
 from app.api.response import (
@@ -225,7 +225,7 @@ def _command_user_id(
     response_model=_SchemaResponse[_SchemaAgentMcpServerListData],
 )
 async def list_agent_mcp_servers(
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
 ) -> _SchemaResponse[dict[str, object]]:
     """
     查询 Agent 外部 MCP 服务器配置。
@@ -250,7 +250,7 @@ async def list_agent_mcp_servers(
 )
 async def save_agent_mcp_servers(
     request: _SchemaAgentMcpServersSaveRequest,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
 ) -> _SchemaResponse[None]:
     """
     保存 Agent 外部 MCP 服务器配置。
@@ -270,7 +270,7 @@ async def save_agent_mcp_servers(
 )
 async def test_agent_mcp_server(
     request: _SchemaAgentMcpServerTestRequest,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
 ) -> _SchemaResponse[dict[str, object]]:
     """
     测试 Agent 外部 MCP 服务器连接并读取工具列表。
@@ -333,7 +333,7 @@ def _build_web_agent_sse(
 )
 async def download_web_agent_file(
     file_id: str,
-    token_payload: _SchemaTokenPayload = Depends(verify_resource_token),
+    token_payload: _SchemaTokenPayload = Depends(require_agent_resource_access),
 ) -> FileResponse:
     """
     下载当前用户仍在有效期内的智能助手附件。
@@ -366,7 +366,7 @@ async def download_web_agent_file(
 async def upload_web_agent_file(
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(None),
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
 ) -> _SchemaResponse[dict[str, object]]:
     """
@@ -455,7 +455,7 @@ async def web_agent_callback(
         Union[_SchemaAgentWebChoiceRequest, AgentHistoryCallbackRequest],
         Depends(_get_agent_history_callback_request),
     ],
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
     history_version: int = Depends(get_agent_history_version),
 ) -> _SchemaResponse[Any]:
@@ -592,7 +592,7 @@ async def _handle_web_agent_callback_v2(
     response_model=_SchemaResponse[list[_SchemaAgentWebCommandInfo]],
 )
 async def list_web_agent_commands(
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> _SchemaResponse[list[dict[str, object]]]:
@@ -618,7 +618,7 @@ async def list_web_agent_commands(
 )
 async def run_agent_command(
     payload: _SchemaAgentCommandRunRequest,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     token_data: _SchemaTokenPayload = Depends(verify_token),
     agent_channel: Optional[str] = Header(None, alias="X-MoviePilot-Agent-Channel"),
     agent_source: Optional[str] = Header(None, alias="X-MoviePilot-Agent-Source"),
@@ -657,7 +657,7 @@ async def run_agent_command(
     response_model=_SchemaResponse[list[_SchemaAgentChatSessionSummary]],
 )
 async def list_agent_chat_sessions(
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
     page: Annotated[int, Query(ge=1, description="从 1 开始的结果页码。")] = 1,
     count: Annotated[int, Query(ge=1, description="当前页最多返回的记录数。")] = 30,
@@ -685,7 +685,7 @@ async def list_agent_chat_sessions(
     response_model=_SchemaResponse[AgentHistoryCapabilities],
 )
 async def get_agent_chat_history_capabilities(
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     capabilities: AgentHistoryCapabilities = Depends(get_agent_history_capabilities),
 ) -> _SchemaResponse[AgentHistoryCapabilities]:
     """
@@ -809,7 +809,7 @@ def _history_requested_ids(values: Optional[list[str]]) -> tuple[str, ...]:
 )
 async def prepare_agent_chat_history(
     payload: AgentHistoryPrepareRequest,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
     persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
     history_version: int = Depends(get_agent_history_version),
@@ -855,7 +855,7 @@ async def prepare_agent_chat_history(
 )
 async def get_agent_chat_session(
     session_id: str,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
     persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
     history_version: int = Depends(get_agent_history_version),
@@ -935,7 +935,7 @@ async def get_agent_chat_session(
 async def save_agent_chat_display(
     session_id: str,
     payload: Union[_SchemaAgentChatDisplaySaveRequest, AgentHistoryDisplaySaveRequest] = Depends(get_agent_history_display_request),
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
     persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
     history_version: int = Depends(get_agent_history_version),
@@ -1009,7 +1009,7 @@ async def save_agent_chat_display(
 )
 async def delete_agent_chat_session(
     session_id: str,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
 ) -> _SchemaResponse[None]:
     """
@@ -1034,7 +1034,7 @@ async def delete_agent_chat_session(
 )
 async def stop_web_agent_session_task(
     session_id: str,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
 ) -> _SchemaResponse[dict[str, bool]]:
     """
@@ -1171,7 +1171,7 @@ def _build_replayed_turn_sse(
 async def _web_agent_stream_impl(
     payload: Union[_SchemaAgentWebChatRequest, AgentHistoryStreamRequest],
     request: Request,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: Optional[AgentChatService] = None,
     persistence: Optional[AgentChatPersistenceService] = None,
     history_turn: Optional[WebAgentHistoryTurnContext] = None,
@@ -1380,7 +1380,7 @@ async def web_agent_stream(
         Depends(_get_agent_history_stream_request),
     ],
     request: Request,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
     history_version: int = Depends(get_agent_history_version),
 ) -> StreamingResponse:

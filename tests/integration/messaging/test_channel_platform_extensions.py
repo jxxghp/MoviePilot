@@ -28,7 +28,7 @@ from app.modules._base.channel import ChannelPlatformBase
 from app.runtime.capabilities.model import ActivationPolicy, CapabilitySpec, SelectorSpec
 from app.runtime.capabilities.registry import CapabilityRegistry
 from app.runtime.extensions.module.channel import ModuleChannelCatalog
-from app.schemas.channel import NotificationRule
+from app.schemas.channel import ChannelSettings, NotificationRule
 from app.schemas.message import Message
 from app.schemas.system import NotificationConf
 from app.schemas.types import MessageType, NotificationChannel, SystemConfigKey
@@ -256,7 +256,9 @@ def test_runtime_platform_import_equals_frozen_offline_upgrade(provider, config,
     monkeypatch.setattr(
         configuration, "get_channel_platform_catalog", Mock(side_effect=AssertionError("runtime discovery forbidden"))
     )
-    assert frozen_read(None, rows).model_dump(mode="json") == runtime
+    frozen = frozen_read(None, rows).model_dump(mode="json")
+    # 发布过的迁移模型保持冻结，新增配置字段由当前模型的缺省值补齐。
+    assert ChannelSettings.model_validate(frozen).model_dump(mode="json") == runtime
 
 
 @pytest.mark.parametrize(

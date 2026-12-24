@@ -296,6 +296,10 @@ def test_rule_task_grant_and_private_result_stop_after_policy_or_member_revocati
         assert service.rule_task_principal("Telegram", "机器人A", "42") is None
     with scoped_admission(AdmissionProof("telegram-a", 5, "42", "-100", time.time() + 60)):
         user = service.rule_task_principal("Telegram", "机器人A", "42")
+        # 迁移补授对话权限且保持策略版本，已有任务仍归属于原规则任务身份。
+        configs[0].interaction_policy = policy.model_copy(update={
+            "admission_rules": (AdmissionRule(kind="group", target="-100", scopes=("search", "schedule", "agent_chat")),),
+        })
         assert service.rule_task_principal("Telegram", "机器人A", "42").authorization_id == user.authorization_id
     assert user.permissions["schedule"] and not user.permissions["download"] and not user.is_superuser
     with pytest.raises(PermissionError):
@@ -313,6 +317,31 @@ def test_rule_task_grant_and_private_result_stop_after_policy_or_member_revocati
     service.update(member.id, status="disabled", role="member", scopes=(), reviewer_id=1)
     with pytest.raises(PermissionError):
         service.principal(user.authorization_id, capability="schedule")
+
+
+def test_rule_task_grant_runs_with_schedule_without_agent_chat(channel_authorization):
+    """
+    规则任务授权只要求 schedule：缺少 agent_chat 的旧任务快照仍可继续执行。
+    """
+    from app.schemas.channel import AdmissionRule, InteractionPolicy
+
+    service, configs, _ = channel_authorization
+    policy = InteractionPolicy(
+        connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=5,
+        admission="rules", admission_rules=(
+            AdmissionRule(kind="group", target="-100", scopes=("search", "schedule")),
+        ),
+    )
+    configs[0].interaction_policy = policy
+    member = service.request("Telegram", "机器人A", "legacy-task", "旧任务成员")
+    with SessionFactory() as session:
+        session.add(ChannelRuleTaskGrant(
+            id="glegacy", member_id=member.id, member_version=member.updated_at,
+            policy_revision=5, scopes=["search", "schedule"],
+        ))
+        session.commit()
+    user = service.principal("glegacy", capability="schedule")
+    assert user.permissions["schedule"] is True and user.permissions["agent_chat"] is False
 
 
 def test_receipt_resolves_only_current_approval_and_original_connection_namespace(channel_authorization):

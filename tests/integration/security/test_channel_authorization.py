@@ -350,7 +350,7 @@ def test_scheduled_tasks_preserve_authorization_and_recheck_schedule_permission(
     渠道定时任务固定执行主体，撤销调度能力后不再允许后台执行。
     """
     service, _, users = channel_authorization
-    member = _approve(service, scopes=("search", "schedule"))
+    member = _approve(service, scopes=("search", "schedule", "agent_chat"))
     user = asyncio.run(
         resolve_task_user(
             users, user_id="42", username="管理员同名", channel="Telegram", source="机器人A", is_admin=False
@@ -361,9 +361,16 @@ def test_scheduled_tasks_preserve_authorization_and_recheck_schedule_permission(
         asyncio.run(require_execution_user(users, user.id, user.notification_identity, member.id, "schedule")).id
         == user.id
     )
-    service.update(member.id, status="approved", role="member", scopes=("search",), reviewer_id=1)
+    service.update(member.id, status="approved", role="member", scopes=("search", "agent_chat"), reviewer_id=1)
     with pytest.raises(AgentIdentityError, match="schedule"):
         asyncio.run(require_execution_user(users, user.id, user.notification_identity, member.id, "schedule"))
+    # 定时任务与助手对话相互独立，单独授予定时任务即可执行。
+    restored = service.update(member.id, status="approved", role="member", scopes=("search", "schedule"), reviewer_id=1)
+    assert "agent_chat" not in restored.scopes
+    assert (
+        asyncio.run(require_execution_user(users, user.id, user.notification_identity, member.id, "schedule")).id
+        == user.id
+    )
 
 
 def test_deleted_account_id_reuse_cannot_inherit_channel_authorization(channel_authorization):
@@ -451,7 +458,7 @@ def test_channel_member_text_cannot_reenter_legacy_admin_sessions(channel_author
 
     service, _, _ = channel_authorization
     if status == "approved":
-        _approve(service, scopes=("search",))
+        _approve(service, scopes=("search", "agent_chat"))
     else:
         service.request("Telegram", "机器人A", "42", "成员")
     chain = MessageChain()
@@ -464,24 +471,27 @@ def test_channel_member_text_cannot_reenter_legacy_admin_sessions(channel_author
     monkeypatch.setattr(chain, "_plugin_input_interaction_handler", plugin)
     monkeypatch.setattr(chain, "_handle_secret_confirmation_control", Mock(return_value=False))
     monkeypatch.setattr(chain, "_mark_message_processing_finished", Mock())
+    post = Mock()
+    monkeypatch.setattr(chain, "post_message", post)
     chain.handle_message(NotificationChannel.Telegram, "机器人A", "42", "昵称", "/ai 继续操作", is_channel_admin=True)
-    assert agent.call_args.kwargs["is_channel_admin"] is False
     plugin.assert_not_called()
     if status == "approved":
-        post = Mock()
-        monkeypatch.setattr(chain, "post_message", post)
+        assert agent.call_args.kwargs["is_channel_admin"] is False
         assert chain._handle_channel_authorization(
             NotificationChannel.Telegram, "机器人A", "42", "昵称", "", "system:restart"
         )
         assert "管理员" in post.call_args.args[0].title
+    else:
+        agent.assert_not_called()
+        assert "授权" in post.call_args.args[0].title
 
 
 @pytest.mark.parametrize(
     ("status", "ai_enabled", "ai_global", "text", "callback_data", "routes_to_agent", "media_action"),
     [
-        (None, True, True, "2025年有什么好看的电影", None, True, None),
-        ("pending", True, True, "2025年有什么好看的电影", None, True, None),
-        (None, True, False, "/ai 2025年有什么好看的电影", None, True, None),
+        (None, True, True, "2025年有什么好看的电影", None, False, "Search"),
+        ("pending", True, True, "2025年有什么好看的电影", None, False, "Search"),
+        (None, True, False, "/ai 2025年有什么好看的电影", None, False, None),
         (None, True, False, "流浪地球", None, False, "Search"),
         (None, False, True, "流浪地球", None, False, "Search"),
         (None, True, True, "搜索 流浪地球", None, False, "ReSearch"),
@@ -497,7 +507,7 @@ def test_open_admission_routes_public_agent_messages(
     channel_authorization, monkeypatch, status, ai_enabled, ai_global, text, callback_data, routes_to_agent, media_action,
 ):
     """
-    无需审批的成员按智能助手开关进入公共对话，显式媒体操作按传统交互处理。
+    开放准入不再授予助手对话：未批准文本回落传统媒体交互，/ai 直接拒绝。
     """
     from dataclasses import replace
 
@@ -540,15 +550,61 @@ def test_open_admission_routes_public_agent_messages(
         assert service.rule_task_principal("Telegram", "机器人A", "42") is None
     else:
         agent.assert_not_called()
+        assert service.rule_task_principal("Telegram", "机器人A", "42") is None
     if media_action:
         start_media.assert_called_once()
         assert start_media.call_args.kwargs["action"] == media_action
-        assert start_media.call_args.kwargs["content"] == "流浪地球"
+        assert start_media.call_args.kwargs["content"] == ("流浪地球" if "流浪地球" in text else text)
         post.assert_not_called()
     else:
         start_media.assert_not_called()
     if not routes_to_agent and not media_action:
         post.assert_called_once()
+
+
+@pytest.mark.parametrize("admission", ["open", "rules", "manual_rules"])
+@pytest.mark.parametrize("allowed", [True, False])
+@pytest.mark.parametrize("input_kind", ["text", "image", "audio"])
+def test_pending_agent_admission_routes_explicit_and_attachment_input(
+    channel_authorization, monkeypatch, admission, allowed, input_kind,
+):
+    """
+    公共助手开关和两种规则审批控制文本及附件，拒绝语音时不调用转写服务。
+    """
+    from dataclasses import replace
+
+    service, configs, _ = channel_authorization
+    scopes = ("agent_chat",) if allowed else ("schedule",)
+    configs[0].interaction_policy = InteractionPolicy(
+        connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=1,
+        admission=admission, allow_public_agent=allowed,
+        admission_rules=() if admission == "open" else (
+            AdmissionRule(kind="group", target="-100", scopes=scopes),
+        ),
+    )
+    service.request("Telegram", "机器人A", "42", "成员")
+    chain = MessageChain()
+    monkeypatch.setattr(chain, "runtime_config", replace(
+        chain.runtime_config, ai_agent_enable=True, ai_agent_global=False,
+    ))
+    agent = Mock(return_value=True)
+    transcribe = Mock(return_value="查询状态")
+    monkeypatch.setattr(chain, "_handle_ai_message", agent)
+    monkeypatch.setattr(chain, "_transcribe_audio_refs", transcribe)
+    monkeypatch.setattr(chain, "post_message", Mock())
+    monkeypatch.setattr(chain, "_handle_secret_confirmation_control", Mock(return_value=False))
+    attachments = (
+        {"images": [{"ref": "fixture-image"}]} if input_kind == "image"
+        else {"audio_refs": ["fixture-audio"]} if input_kind == "audio" else {}
+    )
+    with scoped_admission(AdmissionProof("telegram-a", 1, "42", "-100", time.time() + 60)):
+        chain.handle_message(
+            NotificationChannel.Telegram, "机器人A", "42", "成员",
+            "/ai 查询状态" if input_kind == "text" else "",
+            original_chat_id="-100", **attachments,
+        )
+    assert agent.call_count == int(allowed)
+    assert transcribe.call_count == int(allowed and input_kind == "audio")
 
 
 @pytest.mark.parametrize("status", [None, "pending"])
@@ -777,8 +833,11 @@ def test_special_plugin_route_preserves_web_commands_and_attachments(
     """
     网页会话、命令、回调及带附件消息仍进入既有核心路由。
     """
+    from dataclasses import replace
+
     _approve(channel_authorization[0], role="admin")
     chain = MessageChain()
+    monkeypatch.setattr(chain, "runtime_config", replace(chain.runtime_config, ai_agent_enable=True))
     core = Mock(return_value=False)
     plugin = Mock()
     plugin.handle_text.return_value = False
@@ -1259,8 +1318,8 @@ def test_channel_task_tool_accepts_schedule_grant_and_keeps_instance_ownership(c
 
     service, _, users = channel_authorization
     db.watermark(AgentTask, AgentTaskRun)
-    first = _approve(service, scopes=("search", "schedule"))
-    second = _approve(service, source="机器人B", scopes=("search", "schedule"))
+    first = _approve(service, scopes=("search", "schedule", "agent_chat"))
+    second = _approve(service, source="机器人B", scopes=("search", "schedule", "agent_chat"))
     tasks = TransactionalAgentTaskRepository(SessionFactory)
     data = SimpleNamespace(users=users, tasks=tasks, chat=SimpleNamespace(get_sync=Mock(return_value=None)))
     tool = AgentTaskTool(session_id="channel-task", user_id="42", data=data)
@@ -1359,7 +1418,7 @@ def test_scheduled_execution_uses_current_delivery_and_stops_after_revocation(ch
 
     service, configs, users = channel_authorization
     db.watermark(AgentTask, AgentTaskRun)
-    member = _approve(service, scopes=("search", "schedule"))
+    member = _approve(service, scopes=("search", "schedule", "agent_chat"))
     task = AgentTaskOper().add(
         name="已授权渠道任务",
         content="查询公共资料",
@@ -1388,7 +1447,7 @@ def test_scheduled_execution_uses_current_delivery_and_stops_after_revocation(ch
     assert context["scheduled_origin_chat_id"] == "旧群聊"
     assert context["authorization_id"] == member.id and context["execution_user_id"] == member.user_id
     process.reset_mock()
-    service.update(member.id, status="approved", role="member", scopes=("search",), reviewer_id=1)
+    service.update(member.id, status="approved", role="member", scopes=("search", "agent_chat"), reviewer_id=1)
     success, result = asyncio.run(AgentManager.execute_scheduled_task(manager, task.id))
     assert success is False and "schedule" in result
     process.assert_not_awaited()
@@ -1422,7 +1481,7 @@ async def test_scheduled_final_message_rechecks_current_grant_and_uses_bound_tar
     )
     configs.append(config)
     pending = service.request(channel, config.name, "42", "任务成员")
-    member = service.update(pending.id, status="approved", role="member", scopes=("search", "schedule"), reviewer_id=1)
+    member = service.update(pending.id, status="approved", role="member", scopes=("search", "schedule", "agent_chat"), reviewer_id=1)
     agent = MoviePilotAgent(
         session_id="scheduled-authorization", user_id=member.sender_id,
         channel=member.channel, source=config.name, original_chat_id="group:unrelated",
@@ -1441,7 +1500,7 @@ async def test_scheduled_final_message_rechecks_current_grant_and_uses_bound_tar
         assert outgoing.original_chat_id == expected_group and outgoing.userid == member.sender_id
         assert outgoing.source == config.name and outgoing.delivery_connection == (config.id, config.id)
         notify.reset_mock()
-        service.update(member.id, status="approved", role="member", scopes=("search",), reviewer_id=1)
+        service.update(member.id, status="approved", role="member", scopes=("search", "agent_chat"), reviewer_id=1)
         await agent.send_agent_message("撤销后的任务结果")
     notify.assert_not_awaited()
     assert agent._tool_context["execution_identity_error"]["message"]
@@ -1457,7 +1516,7 @@ def test_qq_task_result_requires_opt_in_and_retains_authorized_group_at_dispatch
     config = NotificationConf(id="qq-scheduled", name="QQ 机器人", type="qqbot", enabled=True)
     configs.append(config)
     pending = service.request("QQ", config.name, "qq-user", "任务成员")
-    member = service.update(pending.id, status="approved", role="member", scopes=("schedule",), reviewer_id=1)
+    member = service.update(pending.id, status="approved", role="member", scopes=("schedule", "agent_chat"), reviewer_id=1)
     recipient = (member.id, member.user_id, member.user_identity)
     message = Message(text="定时结果", original_chat_id="group:other", original_message_id="old", thread_id="thread")
 
@@ -1492,7 +1551,7 @@ def test_queued_task_result_rechecks_current_grant_and_connection(channel_author
     from app.schemas.message import Message
 
     service, configs, _ = channel_authorization
-    member = _approve(service, scopes=("search", "schedule"))
+    member = _approve(service, scopes=("search", "schedule", "agent_chat"))
     result = service.prepare_task_result(Message(text="任务结果"), member.id, member.user_id, member.user_identity)
     deliver = Mock()
     configs[0].name = "新名称"
@@ -1603,7 +1662,7 @@ def test_approval_receipt_retries_without_reapplying_the_grant(channel_authoriza
         dispatcher.dispatch_claimed(claimed)
 
     with TestClient(app, headers={"Authorization": "Bearer fixture"}) as browser:
-        decision = {"status": "approved", "role": "member", "scopes": ["search", "schedule"]}
+        decision = {"status": "approved", "role": "member", "scopes": ["search", "schedule", "agent_chat"]}
         assert browser.put(f"/authorization/{original.id}", json=decision).json()["success"]
         approved = service.find("Telegram", config.name, "42")
         assert approved.status == "approved"
@@ -2002,7 +2061,7 @@ def test_approved_member_media_callback_and_noai_routing_preserve_admin_boundary
     from app.application.messaging.media import media_interaction_manager
 
     service, _, _ = channel_authorization
-    member = _approve(service, scopes=("search", "download"))
+    member = _approve(service, scopes=("search", "download", "agent_chat"))
     principal = service.principal(member.id)
 
     chain = MessageChain()
@@ -2172,7 +2231,7 @@ async def test_rule_approval_schedules_only_in_the_verified_scope(channel_author
     service, configs, users = channel_authorization
     policy = InteractionPolicy(
         connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=5,
-        admission="rules", admission_rules=(AdmissionRule(kind="group", target="-100", scopes=("search", "schedule")),),
+        admission="rules", admission_rules=(AdmissionRule(kind="group", target="-100", scopes=("search", "schedule", "agent_chat")),),
     )
     configs[0].interaction_policy = policy
     proof = AdmissionProof("telegram-a", 5, "42", "-100", time.time() + 30)
@@ -2284,7 +2343,7 @@ async def test_scheduled_tool_delivery_preserves_strict_confirmation_and_revocat
     from app.agent.tools.impl.send_message import SendMessageTool
 
     service, configs, _ = channel_authorization
-    member = _approve(service, scopes=("search", "schedule"))
+    member = _approve(service, scopes=("search", "schedule", "agent_chat"))
     tool = SendMessageTool(session_id="merge-scheduled", user_id=member.sender_id)
     tool.set_message_attr(channel=member.channel, source="机器人A", username="成员")
     tool.set_agent_context({
@@ -2313,7 +2372,71 @@ async def test_scheduled_tool_delivery_preserves_strict_confirmation_and_revocat
             await tool.send_message(message, strict_delivery=True)
         notify.reset_mock()
         notify.side_effect = None
-    service.update(member.id, status="approved", role="member", scopes=("search",), reviewer_id=1)
+    service.update(member.id, status="approved", role="member", scopes=("search", "agent_chat"), reviewer_id=1)
     with pytest.raises(PermissionError):
         await tool.send_message(message, strict_delivery=strict_delivery)
     notify.assert_not_awaited()
+
+
+def test_schedule_capability_without_agent_chat(channel_authorization):
+    """
+    定时任务与助手对话相互独立：仅授予 schedule 也能执行，且不会补齐 agent_chat。
+    """
+    service, _, _ = channel_authorization
+    member = _approve(service, scopes=("search", "schedule"))
+    assert set(member.scopes) == {"search", "schedule"}
+    user = service.principal(member.id, capability="schedule")
+    assert user.permissions["schedule"] is True and user.permissions["agent_chat"] is False
+
+
+@pytest.mark.parametrize(("scopes", "denied"), [(("search",), True), (("search", "agent_chat"), False)])
+def test_approved_member_agent_chat_follows_live_scope(channel_authorization, monkeypatch, scopes, denied):
+    """
+    已批准成员的助手对话入口由实时 agent_chat 能力决定。
+    """
+    from dataclasses import replace
+
+    service, _, _ = channel_authorization
+    _approve(service, scopes=scopes)
+    chain = MessageChain()
+    monkeypatch.setattr(
+        chain, "runtime_config", replace(chain.runtime_config, ai_agent_enable=True, ai_agent_global=True)
+    )
+    agent = Mock(return_value=True)
+    post = Mock()
+    monkeypatch.setattr(chain, "_handle_ai_message", agent)
+    monkeypatch.setattr(chain, "post_message", post)
+    monkeypatch.setattr(
+        chain, "_plugin_input_interaction_handler", lambda: SimpleNamespace(handle_text=lambda **_kw: False)
+    )
+    monkeypatch.setattr(chain, "_handle_secret_confirmation_control", Mock(return_value=False))
+    monkeypatch.setattr(chain, "_mark_message_processing_finished", Mock())
+
+    chain.handle_message(
+        NotificationChannel.Telegram, "机器人A", "42", "昵称", "/ai 检查状态", is_channel_admin=True
+    )
+
+    if denied:
+        agent.assert_not_called()
+        assert "未授权使用 AI 助手" in post.call_args.args[0].title
+    else:
+        agent.assert_called_once()
+        assert agent.call_args.kwargs["is_channel_admin"] is False
+
+
+def test_admission_rule_scopes_accept_agent_chat_up_to_five():
+    """
+    准入规则作用域接受 agent_chat，五项上限后拒绝超长声明。
+    """
+    rule = AdmissionRule(
+        kind="user", target="person-alice",
+        scopes=("search", "subscribe", "download", "schedule", "agent_chat"),
+    )
+    assert rule.scopes[-1] == "agent_chat"
+    scheduled = AdmissionRule(kind="group", target="-100", scopes=("search", "schedule"))
+    assert scheduled.scopes == ("search", "schedule")
+    with pytest.raises(ValueError):
+        AdmissionRule(
+            kind="user", target="person-alice",
+            scopes=("search", "subscribe", "download", "schedule", "agent_chat", "agent_chat"),
+        )

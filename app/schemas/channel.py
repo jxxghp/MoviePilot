@@ -5,7 +5,15 @@
 from datetime import datetime
 from typing import Annotated, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, SerializeAsAny, StringConstraints, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    SerializeAsAny,
+    StringConstraints,
+    model_validator,
+)
 from pydantic_core import PydanticCustomError
 
 from app.schemas.common import JsonData
@@ -16,7 +24,7 @@ CHANNEL_EXTENSION_API_VERSION: Final[int] = 1
 type AdmissionMode = Literal["manual", "manual_rules", "rules", "open"]
 type AutoDownloadMode = Literal["off", "specified", "all"]
 type RuleKind = Literal["user", "group", "private"]
-type InteractionScope = Literal["search", "subscribe", "download", "schedule"]
+type InteractionScope = Literal["search", "subscribe", "download", "schedule", "agent_chat"]
 type ChannelMode = Literal["standard", "app", "bot"]
 type ChannelText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
 type ChannelRevision = Annotated[int, Field(ge=1)]
@@ -224,7 +232,7 @@ class AdmissionRule(InteractionMatch):
     匹配后授予当前事件的业务权限。
     """
 
-    scopes: tuple[InteractionScope, ...] = Field(min_length=1, max_length=4, description="命中此规则时授予当前事件的业务权限")
+    scopes: tuple[InteractionScope, ...] = Field(min_length=1, max_length=5, description="命中此规则时授予当前事件的业务权限")
 
 
 class InteractionPolicy(BaseModel):
@@ -240,6 +248,9 @@ class InteractionPolicy(BaseModel):
     platform_options: dict[str, JsonData] = Field(default_factory=dict, description="由所属模块校验的平台交互选项")
     admission: AdmissionMode = Field(
         default="manual", description="机器人接入策略",
+    )
+    allow_public_agent: bool = Field(
+        default=False, description="无需审批时是否向未授权用户开放公共 AI 对话",
     )
     admission_rules: tuple[AdmissionRule, ...] = Field(default=(), max_length=100, description="当前连接的首次使用准入规则")
     auto_download: AutoDownloadMode = Field(
@@ -401,6 +412,7 @@ class InteractionPolicyEdit(BaseModel):
     enabled: bool = Field(description="机器人交互开关")
     platform_options: dict[str, JsonData] | None = Field(default=None, description="由所属模块校验的平台交互选项")
     admission: AdmissionMode | None = Field(default=None, description="省略时保留当前接入方式")
+    allow_public_agent: bool | None = Field(default=None, description="省略时保留当前公共助手开关")
     admission_rules: tuple[AdmissionRule, ...] | None = Field(default=None, max_length=100, description="完整准入规则；省略时保留当前规则")
     auto_download: AutoDownloadMode | None = Field(default=None, description="省略时保留当前值")
     auto_download_rules: tuple[InteractionMatch, ...] | None = Field(default=None, max_length=100, description="完整自动下载匹配规则；省略时保留当前规则")
@@ -440,6 +452,10 @@ class ChannelSettingsView(BaseModel):
     interactions: tuple[SerializeAsAny[InteractionPolicy], ...] = Field(description="可配置的交互策略及其版本")
     notification_target_kinds: dict[ChannelText, tuple[NotificationTargetKind, ...]] = Field(default_factory=dict, description="按连接公布支持的投递目标")
     admission_modes: dict[ChannelText, tuple[AdmissionMode, ...]] = Field(description="每个交互连接可以验证的接入方式")
+    interaction_scopes: tuple[InteractionScope, ...] = Field(
+        default=("search", "subscribe", "download", "schedule", "agent_chat"),
+        description="当前后端支持的交互规则能力目录，前端据此过滤提交项",
+    )
     rule_kinds: dict[ChannelText, tuple[RuleKind, ...]] = Field(default_factory=dict)
     orders: dict[ChannelFeature, tuple[ChannelText, ...]] = Field(default_factory=dict)
     providers: dict[str, str] = Field(default_factory=dict, description="模块目录声明的连接类型及显示名称")

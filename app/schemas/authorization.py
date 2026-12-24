@@ -20,7 +20,7 @@ class ChannelMember(BaseModel):
     display_name: str = Field(description="仅用于核对的昵称")
     status: Literal["pending", "approved", "rejected", "disabled"] = Field(description="审批与启用状态")
     role: Literal["member", "admin"] = Field(description="普通成员或管理员")
-    scopes: list[str] = Field(description="搜索、订阅、下载和定时任务能力集合")
+    scopes: list[str] = Field(description="搜索、订阅、下载、定时任务和助手对话能力集合")
     linked_username: str | None = Field(default=None, description="已验证关联的网页账号名称")
     origin: str = Field(description="request 为申请，legacy 为旧名单迁移，manual 为手工授权")
     created_at: float = Field(description="首次登记的 UTC Unix 秒")
@@ -35,9 +35,9 @@ class ChannelMemberUpdate(BaseModel):
 
     status: Literal["approved", "rejected", "disabled"] = Field(description="批准、拒绝或停用")
     role: Literal["member", "admin"] = Field(default="member", description="角色；管理员必须由界面单独确认")
-    scopes: list[Literal["search", "subscribe", "download", "schedule"]] = Field(
+    scopes: list[Literal["search", "subscribe", "download", "schedule", "agent_chat"]] = Field(
         default_factory=lambda: cast(
-            list[Literal["search", "subscribe", "download", "schedule"]], ["search", "subscribe", "download"]
+            list[Literal["search", "subscribe", "download", "schedule", "agent_chat"]], ["search", "subscribe", "download"]
         ),
         description="普通成员可用能力",
     )
@@ -71,6 +71,13 @@ class ChannelAuthorizationData(BaseModel):
 
     members: list[ChannelMember] = Field(description="成员与待审批记录")
     channels: list[AuthorizationChannel] = Field(description="可管理的通知实例")
+    scopes: list[Literal["search", "subscribe", "download", "schedule", "agent_chat"]] = Field(
+        default_factory=lambda: cast(
+            list[Literal["search", "subscribe", "download", "schedule", "agent_chat"]],
+            ["search", "subscribe", "download", "schedule", "agent_chat"],
+        ),
+        description="当前后端支持的渠道能力目录，供新旧前端协商兼容",
+    )
 
 
 class ChannelBindingData(BaseModel):
@@ -113,9 +120,9 @@ class ChannelMemberBatch(BaseModel):
 
     action: Literal["approve", "reject", "disable", "delete"] = Field(description="批量通过、拒绝、停用或删除")
     members: list[ChannelMemberBatchTarget] = Field(min_length=1, max_length=100, description="最多一百个不重复成员")
-    scopes: list[Literal["search", "subscribe", "download", "schedule"]] = Field(
+    scopes: list[Literal["search", "subscribe", "download", "schedule", "agent_chat"]] = Field(
         default_factory=lambda: cast(
-            list[Literal["search", "subscribe", "download", "schedule"]], ["search", "subscribe", "download"]
+            list[Literal["search", "subscribe", "download", "schedule", "agent_chat"]], ["search", "subscribe", "download"]
         ), min_length=1, description="批量审批明确授予的普通成员权限",
     )
     confirm_approved: bool = Field(default=False, description="是否再次确认删除所选已授权成员")

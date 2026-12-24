@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.adapters.web.security.access import verify_token
+from app.api.dependencies.auth import require_agent_access
 from app.api.endpoints import plugin as plugin_endpoint
 from app.api.endpoints import user as user_endpoint
 from app.application.security.userconfig import (
@@ -303,10 +303,10 @@ def test_agent_pets_isolates_hook_failure_and_non_list_result():
 
 def test_agent_pets_endpoint_requires_token_and_precedes_dynamic_plugin_routes(monkeypatch):
     """
-    接口使用 verify_token 鉴权，且注册在 /{plugin_id} 动态路由之前，返回管理器投影。
+    接口使用 require_agent_access 鉴权，且注册在 /{plugin_id} 动态路由之前，返回管理器投影。
     """
     signature = inspect.signature(plugin_endpoint.plugin_agent_pets)
-    assert signature.parameters["_"].default.dependency is verify_token
+    assert signature.parameters["current_user"].default.dependency is require_agent_access
 
     paths = [route.path for route in plugin_endpoint.router.routes]
     assert paths.index("/agent_pets") < paths.index("/{plugin_id}")
@@ -317,7 +317,7 @@ def test_agent_pets_endpoint_requires_token_and_precedes_dynamic_plugin_routes(m
         "get_plugin_manager",
         lambda: SimpleNamespace(get_plugin_agent_pets=lambda: expected),
     )
-    assert plugin_endpoint.plugin_agent_pets(_=None) is expected
+    assert plugin_endpoint.plugin_agent_pets(current_user=None) is expected
 
 
 def test_default_agent_pet_setting_is_declared_and_exposed_to_logged_in_users(monkeypatch):
@@ -333,7 +333,7 @@ def test_default_agent_pet_setting_is_declared_and_exposed_to_logged_in_users(mo
 
     monkeypatch.setattr(settings, "AI_AGENT_PET", "PetDemo:chibi")
     runtime = SimpleNamespace(system=SimpleNamespace(user_global=AsyncMock(return_value={})))
-    response = asyncio.run(get_user_global_setting(_=None, runtime=runtime))
+    response = asyncio.run(get_user_global_setting(current_user=SimpleNamespace(is_superuser=True), runtime=runtime))
 
     assert response.data["AI_AGENT_PET"] == "PetDemo:chibi"
 

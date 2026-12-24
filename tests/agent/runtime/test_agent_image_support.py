@@ -288,9 +288,11 @@ def test_audio_message_routes_to_agent_without_forcing_voice_reply():
 
     with patch.object(chain, "load_cache", return_value={}), patch.object(
         chain, "_transcribe_audio_refs", return_value="帮我推荐一部电影"
-    ), patch.object(chain.messagehelper, "put"), patch.object(
-        chain.messageoper, "add"
-    ), patch.object(chain, "_handle_ai_message") as handle_ai_message:
+    ), patch.object(chain, "_agent_chat_allowed", return_value=True), patch.object(
+        chain.messagehelper, "put"
+    ), patch.object(chain.messageoper, "add"), patch.object(
+        chain, "_handle_ai_message"
+    ) as handle_ai_message:
         with patch.object(settings, "AI_AGENT_ENABLE", True), patch.object(
             settings, "AI_AGENT_GLOBAL", False
         ):
@@ -562,6 +564,7 @@ def test_handle_ai_message_routes_images_to_files_when_image_input_disabled():
             source="telegram-test",
             userid="10001",
             username="tester",
+            is_channel_admin=True,
             images=["tg://file_id/image-1"],
         )
 
@@ -604,6 +607,7 @@ def test_handle_ai_message_forwards_voice_input_to_agent_manager():
             source="telegram-test",
             userid="10001",
             username="tester",
+            is_channel_admin=True,
             has_audio_input=True,
         )
 

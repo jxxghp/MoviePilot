@@ -189,6 +189,7 @@ def test_explicit_ai_message_is_not_recorded_to_message_history():
             source="telegram-test",
             userid="10001",
             username="tester",
+            is_channel_admin=True,
             text="/ai 帮我检查订阅",
         )
 
@@ -226,6 +227,7 @@ def test_agent_queue_full_is_reported_to_the_originating_channel():
             source="telegram-test",
             userid="10001",
             username="tester",
+            is_channel_admin=True,
         ) is True
 
     notification = post_message.call_args.args[0]
@@ -279,6 +281,7 @@ def test_group_context_is_reference_for_authenticated_agent_input(authenticated_
         patch.object(main_loop_registry, "require", return_value=_running_loop_stub()),
         patch("app.chain.message.get_running_agent_manager", return_value=manager),
         patch("app.chain.message.asyncio.run_coroutine_threadsafe", side_effect=lambda coro, _loop: (coro.close(), Mock())[1]),
+        patch.object(chain, "_agent_chat_allowed", return_value=True),
         patch.object(chain, "_mark_message_processing_finished"),
     ):
         chain.process_incoming(incoming, verified_event_claimed=authenticated_sdk)
@@ -306,6 +309,8 @@ def test_message_chain_does_not_trust_channel_display_username():
     ), patch(
         "app.chain.message.asyncio.run_coroutine_threadsafe",
         side_effect=lambda coro, _loop: (coro.close(), Mock())[1],
+    ), patch.object(
+        chain, "_agent_chat_allowed", return_value=True
     ):
         chain.handle_message(
             channel=NotificationChannel.Telegram,
@@ -469,6 +474,8 @@ def test_agent_choice_callback_is_not_recorded_to_message_history():
         ), patch(
             "app.chain.message.asyncio.run_coroutine_threadsafe",
             side_effect=lambda coro, _loop: (coro.close(), Mock())[1],
+        ), patch.object(
+            chain, "_agent_chat_allowed", return_value=True
         ):
             chain._handle_callback(
                 callback_data=f"agent_interaction:choice:{request.request_id}:1",
@@ -498,6 +505,7 @@ def agent_choice_callback(monkeypatch):
     :return: 消息链、选择存储、待选择请求及原始渠道上下文
     """
     chain = MessageChain()
+    monkeypatch.setattr(chain, "runtime_config", replace(chain.runtime_config, ai_agent_enable=True))
     store = AgentInteractionManager()
     context = InteractionContext(
         channel=NotificationChannel.Telegram,
@@ -523,6 +531,7 @@ def agent_choice_callback(monkeypatch):
     monkeypatch.setattr(chain, "_update_interaction_message_feedback", Mock())
     monkeypatch.setattr(chain, "_bind_session_id", Mock())
     monkeypatch.setattr(chain, "_handle_ai_message", Mock(return_value=True))
+    monkeypatch.setattr(chain, "_agent_chat_allowed", Mock(return_value=True))
     return chain, store, request, context
 
 
@@ -652,3 +661,33 @@ def test_scheduled_reply_requires_live_authorization_service():
             assert "渠道授权服务不可用" in str(error)
         else:
             raise AssertionError("expected unavailable channel authorization to reject delivery")
+
+
+@pytest.mark.parametrize(("permissions", "allowed"), [
+    (None, False),
+    ({"manage": True, "features": {"manage.agent": True}}, False),
+    ({"agent": False}, False),
+    ({"agent": True}, True),
+])
+def test_web_agent_chat_requires_agent_permission(permissions, allowed):
+    """
+    网页渠道的助手对话需具备独立的智能助手权限，渠道管理员标记不受限制。
+    """
+    from types import SimpleNamespace
+
+    chain = MessageChain()
+    chain.user_repository = SimpleNamespace(
+        get_by_id=lambda user_id: SimpleNamespace(is_active=True, is_superuser=False, permissions=permissions)
+    )
+    assert chain._agent_chat_allowed(NotificationChannel.WebAgent, "web", "10001", False) is allowed
+    assert chain._agent_chat_allowed(NotificationChannel.Web, "web", "10001", True) is True
+
+
+def test_channel_agent_chat_requires_live_authorization(monkeypatch):
+    """
+    非网页渠道在授权服务不可用时拒绝助手对话。
+    """
+    chain = MessageChain()
+    monkeypatch.setattr("app.chain.message.get_channel_authorization", lambda: None)
+    assert chain._agent_chat_allowed(NotificationChannel.Telegram, "bot", "10001", False) is False
+    assert chain._agent_chat_allowed(NotificationChannel.Telegram, "bot", "10001", True) is True

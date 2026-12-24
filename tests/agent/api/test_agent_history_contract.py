@@ -25,7 +25,7 @@ from app.api.dependencies.agent import (
     get_agent_chat_service,
     get_agent_history_capabilities,
 )
-from app.api.dependencies.auth import get_current_active_user
+from app.api.dependencies.auth import get_current_active_user, require_agent_access
 from app.api.endpoints import agent as agent_endpoint
 from app.application.messaging.chat import AgentChatPersistenceService, AgentChatService
 from app.db.adapters.chat import TransactionalAgentHistoryRepository
@@ -343,6 +343,7 @@ async def history_http(tmp_path, monkeypatch):
     app = app_factory.create_app()
     app.include_router(agent_endpoint.router, prefix=API_PREFIX)
     app.dependency_overrides[get_current_active_user] = principal
+    app.dependency_overrides[require_agent_access] = principal
     app.dependency_overrides[get_agent_chat_service] = query_service
     app.dependency_overrides[get_agent_chat_persistence] = lambda: persistence
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test.invalid") as client:

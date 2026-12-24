@@ -239,6 +239,14 @@ class ChainUserRepository(Protocol):
         :return: 匹配的公开用户快照；不存在时返回 None
         """
 
+    def get_by_id(self, user_id: int) -> Optional[UserSnapshot]:
+        """
+        按 ID 读取公开用户快照。
+
+        :param user_id: 目标用户的数据库主键
+        :return: 匹配的公开用户快照；不存在时返回 None
+        """
+
     async def async_get_by_id(self, user_id: int) -> Optional[UserSnapshot]:
         """
         按已认证持久化 ID 读取公开用户快照，避免依赖旧会话展示名。

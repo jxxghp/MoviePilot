@@ -5,14 +5,27 @@
 网页用户实时权限由超级管理员标识与权限分类/功能开关共同决定。
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
-# 新成员默认拥有的业务能力；定时任务和管理员能力必须单独授予。
-DEFAULT_MEMBER_SCOPES = ("search", "subscribe", "download")
+type AuthorizationScope = Literal["search", "subscribe", "download", "schedule", "agent_chat"]
+
+# 新成员默认拥有的业务能力；助手对话、定时任务和管理员能力必须单独授予。
+DEFAULT_MEMBER_SCOPES: tuple[AuthorizationScope, ...] = ("search", "subscribe", "download")
 # 授权系统接受的完整能力集合，管理员拥有全部能力。
-AUTHORIZATION_SCOPES = (*DEFAULT_MEMBER_SCOPES, "schedule")
+AUTHORIZATION_SCOPES: tuple[AuthorizationScope, ...] = (*DEFAULT_MEMBER_SCOPES, "schedule", "agent_chat")
+
+
+def normalize_authorization_scopes(scopes: Iterable[str]) -> tuple[AuthorizationScope, ...]:
+    """
+    规范化渠道能力，去重并按持久化约定排序。
+
+    :param scopes: 输入能力集合
+    :return: 授权系统接受的能力元组
+    """
+    normalized = set(scopes)
+    return tuple(sorted(scope for scope in AUTHORIZATION_SCOPES if scope in normalized))
 
 @dataclass(frozen=True, slots=True)
 class ChannelActor:
@@ -99,7 +112,7 @@ CHANNEL_PUBLIC_OPERATIONS = frozenset(
 )
 
 # 网页普通用户支持的顶层权限分类；admin 标记不能授予超级管理员身份。
-WEB_PERMISSION_CATEGORIES = ("discovery", "search", "subscribe", "manage")
+WEB_PERMISSION_CATEGORIES = ("discovery", "search", "subscribe", "manage", "agent")
 
 # 网页权限分类的中文名称，用于向模型说明当前用户具备的真实边界。
 WEB_PERMISSION_CATEGORY_LABELS = {
@@ -107,6 +120,7 @@ WEB_PERMISSION_CATEGORY_LABELS = {
     "search": "资源搜索",
     "subscribe": "订阅管理",
     "manage": "系统管理（站点/下载/历史/文件/工作流等受托管理项）",
+    "agent": "智能助手",
 }
 
 # 网页功能级权限键的中文名称，与前端权限配置保持一致。
@@ -382,6 +396,16 @@ def has_web_permission(
     if feature and normalized["features"].get(feature) is False:
         return False
     return True
+
+
+def has_web_agent_permission(permissions: Mapping[str, Any] | None) -> bool:
+    """
+    判断网页用户是否拥有独立的智能助手访问权限。
+
+    :param permissions: 当前网页用户权限
+    :return: 是否明确授予智能助手能力
+    """
+    return has_web_permission(False, permissions, "agent")
 
 
 def _resolve_subscribe_media_feature(media_type: str | None) -> str | None:

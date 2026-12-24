@@ -24,7 +24,12 @@ from app.application.security.user import (
     UserService,
 )
 from app.application.security.userconfig import get_configured_user_configuration
-from app.domain.authorization import CHANNEL_OPERATION_SCOPES, authorize_web_operation, has_web_permission
+from app.domain.authorization import (
+    CHANNEL_OPERATION_SCOPES,
+    authorize_web_operation,
+    has_web_agent_permission,
+    has_web_permission,
+)
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.startup.composition.context import HostRuntime
 
@@ -158,6 +163,87 @@ async def get_current_active_user_async(
             headers={"WWW-Authenticate": "Bearer"},
         )
     return current_user
+
+
+def agent_access_allowed(current_user: Any) -> bool:
+    """
+    判断当前主体是否允许使用 AI 助手。
+
+    超级管理员始终可用；渠道成员按实时 agent_chat 能力放行；
+    普通网页账号需具备独立的智能助手权限。
+
+    :param current_user: 当前认证主体
+    :return: 是否允许使用助手
+    """
+    if current_user.is_superuser:
+        return True
+    if getattr(current_user, "authorization_id", None):
+        permissions = getattr(current_user, "permissions", None)
+        return bool(permissions and permissions.get("agent_chat") is True)
+    return has_web_agent_permission(getattr(current_user, "permissions", None))
+
+
+def ensure_agent_access(current_user: Any) -> Any:
+    """
+    校验 AI 助手访问权限，返回原主体供后续归属检查使用。
+
+    :param current_user: 当前认证主体
+    :return: 具有助手权限的原主体
+    :raises HTTPException: 未授予助手权限
+    """
+    if agent_access_allowed(current_user):
+        return current_user
+    if getattr(current_user, "authorization_id", None):
+        raise HTTPException(status_code=403, detail="当前渠道成员未获授权使用 AI 助手")
+    raise HTTPException(status_code=403, detail="当前账号未获授权使用 AI 助手")
+
+
+def require_agent_access(current_user: Any = Depends(get_current_active_user)) -> Any:
+    """
+    为 AI 助手路由绑定同步访问校验。
+
+    :param current_user: 已认证并启用的主体
+    :return: 具有助手权限的原主体
+    """
+    return ensure_agent_access(current_user)
+
+
+async def require_agent_access_async(current_user: Any = Depends(get_current_active_user_async)) -> Any:
+    """
+    为 AI 助手路由绑定异步访问校验。
+
+    :param current_user: 已认证并启用的主体
+    :return: 具有助手权限的原主体
+    """
+    return ensure_agent_access(current_user)
+
+
+def require_agent_resource_access(
+    token: _SchemaTokenPayload = Depends(verify_resource_token),
+    auth: AuthService = Depends(get_auth_service),
+) -> _SchemaTokenPayload:
+    """
+    校验 AI 助手资源令牌对应的主体仍可使用助手。
+
+    :param token: 已通过资源令牌校验的载荷
+    :param auth: 当前认证服务
+    :return: 仍具备助手权限的原载荷
+    :raises HTTPException: 账号或授权已失效
+    """
+    if token.agent_authorization_id:
+        service = get_channel_authorization()
+        if service is None:
+            raise HTTPException(status_code=401, detail="渠道授权不可用")
+        try:
+            service.principal(token.agent_authorization_id, capability="agent_chat")
+        except PermissionError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        return token
+    user = auth.get_user_by_id(token.sub) if token.sub is not None else None
+    if not user or not user.is_active:
+        raise HTTPException(status_code=401, detail="用户不存在或已禁用", headers={"WWW-Authenticate": "Bearer"})
+    ensure_agent_access(user)
+    return token
 
 
 def is_web_operation_allowed(current_user: Any, operation_id: str) -> bool:

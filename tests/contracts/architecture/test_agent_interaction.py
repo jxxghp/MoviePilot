@@ -233,6 +233,7 @@ def test_agent_interaction_callback_routes_selected_value_back_to_agent() -> Non
         patch.object(chain.messagehelper, "put") as message_put,
         patch.object(chain.messageoper, "add") as message_add,
         patch.object(chain, "edit_message", return_value=True) as edit_message,
+        patch.object(chain, "_agent_chat_allowed", return_value=True),
         patch("app.chain.message.get_running_agent_manager") as get_running_manager,
         patch(
             "app.chain.message.asyncio.run_coroutine_threadsafe",
@@ -278,6 +279,7 @@ def test_legacy_agent_choice_callback_still_supported() -> None:
     旧版选择按钮回调仍按兼容路径处理。
     """
     chain = MessageChain()
+    chain.runtime_config = replace(chain.runtime_config, ai_agent_enable=True)
     request = agent_interaction_manager.create_request(
         session_id="session-choice",
         user_id="10001",
@@ -290,6 +292,7 @@ def test_legacy_agent_choice_callback_still_supported() -> None:
     )
 
     with (
+        patch.object(chain, "_agent_chat_allowed", return_value=True),
         patch.object(chain, "_handle_ai_message") as handle_ai_message,
         patch.object(chain.messagehelper, "put"),
         patch.object(chain.messageoper, "add"),
