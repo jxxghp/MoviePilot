@@ -195,6 +195,7 @@ def compose_runtime(inputs: RuntimeInputs) -> RuntimeComposition:
     from app.db.adapters.history.download import SessionDownloadHistoryRepository
     from app.db.adapters.history.registration import TransferRegistrationScopeFactory
     from app.db.adapters.history.transfer import SessionTransferHistoryRepository
+    from app.db.adapters.mediaserverfavorite import mediaserver_favorite_scope
     from app.db.adapters.outbox import (
         SqlAlchemyAsyncOutboxDispatchStore,
         SqlAlchemyAsyncOutboxStager,
@@ -266,6 +267,7 @@ def compose_runtime(inputs: RuntimeInputs) -> RuntimeComposition:
             registration_scope=TransferRegistrationScopeFactory(SessionFactory),
             registration_local_entry=partial(probe_local_entry, entry_factory=LocalRegistrationEntry),
             annual_report_repository=cast(RepositoryFactory, SessionAnnualReportRepository),
+            media_server_favorite_scope=partial(mediaserver_favorite_scope, SessionFactory),
         ),
         site=SiteRuntime(
             repository=SessionSiteRepository,
