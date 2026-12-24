@@ -107,7 +107,7 @@ FROM prepare_package AS final
 ENV LD_PRELOAD="/usr/lib/libjemalloc.so.2" \
     MALLOC_CONF="narenas:8,dirty_decay_ms:5000,muzzy_decay_ms:0" \
     MOVIEPILOT_DOCKER_SUPERVISOR="true"
-COPY --from=prepare_venv ${VENV_PATH} ${VENV_PATH}
+COPY --from=prepare_venv --chmod=777 ${VENV_PATH} ${VENV_PATH}
 COPY --from=uv /uv /usr/local/bin/uv
 COPY --link --from=prepare_control /bundle/rootfs/ /
 

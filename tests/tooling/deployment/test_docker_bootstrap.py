@@ -45,6 +45,7 @@ def test_dockerfile_control_bundle_build_checks_fail_closed() -> None:
     dockerfile = (ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
 
     assert "FROM ghcr.io/astral-sh/uv:0.14.0@sha256:" in dockerfile
+    assert "COPY --from=prepare_venv --chmod=777 ${VENV_PATH} ${VENV_PATH}" in dockerfile
     assert "COPY --from=uv /uv /usr/local/bin/uv" in dockerfile
     assert "COPY pyproject.toml uv.lock ./" in dockerfile
     assert "python3 -m venv --without-pip ${VENV_PATH}" in dockerfile
