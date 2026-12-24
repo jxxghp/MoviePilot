@@ -298,6 +298,57 @@ def test_timer_utils_validates_date_and_cron_triggers() -> None:
         )
 
 
+def test_cron_weekday_uses_standard_crontab_numbering() -> None:
+    """
+    标准 crontab 的数字星期以 0/7=周日、1=周一 开头，需在 APScheduler 边界正确换算。
+
+    回归 #8050：原先直接透传给 CronTrigger.from_crontab，导致数字星期整体
+    错位一天且标准的 7（周日）被判越界。
+    """
+    from app.runtime.scheduling import _standard_cron_weekday_to_apscheduler
+
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * 1") == "0 9 * * mon"
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * 0") == "0 9 * * sun"
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * 7") == "0 9 * * sun"
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * 1,3") == "0 9 * * mon,wed"
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * 1-5") == (
+        "0 9 * * mon,tue,wed,thu,fri"
+    )
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * 0,7") == "0 9 * * sun"
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * mon") == "0 9 * * mon"
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * *") == "0 9 * * *"
+    assert _standard_cron_weekday_to_apscheduler("0 9 * *") == "0 9 * *"
+
+    # normalize 接受标准的 7，且存储/展示仍保留用户填写的标准表达式。
+    normalized_type, normalized_value = TimerUtils.normalize_schedule_trigger(
+        trigger_type="cron",
+        trigger_value="0 9 * * 7",
+        timezone_name="Asia/Shanghai",
+    )
+    assert normalized_type == "cron" and normalized_value == "0 9 * * 7"
+
+    # 以 2026-12-22（周二）12:00 Asia/Shanghai 为基准核对下次触发日。
+    tz = pytz.timezone("Asia/Shanghai")
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=tz)
+    expected = {
+        "0 9 * * 1": "2026-12-28 Monday",   # 周一
+        "0 9 * * 0": "2026-12-27 Sunday",   # 周日
+        "0 9 * * 7": "2026-12-27 Sunday",    # 7 也是周日
+        "0 9 * * 1,3": "2026-12-23 Wednesday",  # 周一/周三，最近为周三
+        "0 9 * * 1-5": "2026-12-23 Wednesday",
+        "0 9 * * 0-6": "2026-12-23 Wednesday",
+        "0 9 * * mon": "2026-12-28 Monday",
+    }
+    for expression, wanted in expected.items():
+        next_run = TimerUtils.get_schedule_next_run_time(
+            trigger_type="cron",
+            trigger_value=expression,
+            timezone_name="Asia/Shanghai",
+            now=now,
+        )
+        assert next_run.strftime("%Y-%m-%d %A") == wanted, expression
+
+
 def test_agent_task_tool_is_registered_with_action_schema() -> None:
     """
     工具工厂应只公开一个带动作和相对分钟参数的任务工具。

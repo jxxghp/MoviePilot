@@ -4,11 +4,109 @@
 
 import datetime
 import random
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Set, Tuple, Union
 
 import pytz
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
+
+# 标准 crontab 星期序号：0/7=周日、1=周一 … 6=周六。
+_CRON_WEEKDAY_NAMES = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
+_CRON_WEEKDAY_NAME_INDEX = {name: index for index, name in enumerate(_CRON_WEEKDAY_NAMES)}
+
+
+def _parse_cron_weekday_endpoint(value: str) -> Optional[int]:
+    """
+    解析星期字段的单个端点，返回标准 crontab 序号（0-7，7 保留为周日别名）。
+
+    :param value: 数字（0-7）或英文缩写（sun-sat，大小写不敏感）
+    :return: 0-7 的序号；无法识别时返回 None
+    """
+    token = str(value or "").strip().lower()
+    if token.isdigit():
+        number = int(token)
+        return number if 0 <= number <= 7 else None
+    return _CRON_WEEKDAY_NAME_INDEX.get(token)
+
+
+def _expand_cron_weekday_token(token: str) -> Optional[List[int]]:
+    """
+    展开星期字段中的单个逗号分隔项为标准 crontab 序号列表（保留 7=周日别名）。
+
+    支持 ``*``、``a``、``a-b`` 及 ``/step`` 步长，兼容 ``mon-sun`` 回绕范围；
+    无法解析时返回 None，由调用方保留原表达式交给 CronTrigger 校验。
+
+    :param token: 单个星期项，如 ``1``、``1-5``、``*/2``、``mon-fri``
+    :return: 0-7 的序号列表；非法写法返回 None
+    """
+    step = 1
+    range_part = token
+    if "/" in token:
+        range_part, step_text = token.split("/", 1)
+        if not step_text.isdigit() or int(step_text) <= 0:
+            return None
+        step = int(step_text)
+
+    low: Optional[int]
+    high: Optional[int]
+    if range_part == "*":
+        low, high = 0, 7
+    elif "-" in range_part:
+        left, right = range_part.split("-", 1)
+        low = _parse_cron_weekday_endpoint(left)
+        high = _parse_cron_weekday_endpoint(right)
+        if low is None or high is None:
+            return None
+    else:
+        endpoint = _parse_cron_weekday_endpoint(range_part)
+        if endpoint is None:
+            return None
+        # 裸值加步长（如 1/2）按该端点到周日的范围处理。
+        low, high = endpoint, 7 if "/" in token else endpoint
+
+    if low is None or high is None:
+        return None
+    if low <= high:
+        return list(range(low, high + 1, step))
+    # 兼容 mon-sun 这类回绕范围。
+    return [*range(low, 8, step), *range(0, high + 1, step)]
+
+
+def _standard_cron_weekday_to_apscheduler(expression: str) -> str:
+    """
+    将标准五段 cron 的星期段转换为 APScheduler 可正确解析的英文缩写集合。
+
+    标准 crontab 的数字星期以 0/7=周日、1=周一 开头，而 APScheduler 3.x 的
+    ``day_of_week`` 数字编号为 0=周一 … 6=周日，直接透传会让数字星期整体
+    错位一天，且标准的 ``7``（周日）会被判定越界。这里把列表、范围与步长
+    展开为无歧义的英文缩写；非标准或无法解析的表达式原样返回，交由
+    ``CronTrigger`` 抛出原有校验错误。
+
+    :param expression: 已做空白归一化的五段 cron 表达式
+    :return: 仅星期段被替换为英文缩写的 cron 表达式
+    """
+    fields = expression.split()
+    if len(fields) != 5 or fields[4] == "*":
+        return expression
+
+    weekdays: Set[int] = set()
+    try:
+        for token in fields[4].split(","):
+            token = token.strip()
+            if not token:
+                return expression
+            days = _expand_cron_weekday_token(token)
+            if days is None:
+                return expression
+            weekdays.update(day % 7 for day in days)
+    except (ValueError, TypeError):
+        return expression
+
+    if not weekdays:
+        return expression
+    names = ",".join(_CRON_WEEKDAY_NAMES[day] for day in sorted(weekdays))
+    fields[4] = names
+    return " ".join(fields)
 
 
 class TimerUtils:
@@ -46,7 +144,10 @@ class TimerUtils:
             normalized_value = " ".join(normalized_value.split())
             if len(normalized_value.split()) != 5:
                 raise ValueError("cron 必须是标准五段表达式：分 时 日 月 周")
-            CronTrigger.from_crontab(normalized_value, timezone=timezone)
+            # 校验按 APScheduler 星期编号转换后进行，使标准 crontab 的 0/7=周日均可通过。
+            CronTrigger.from_crontab(
+                _standard_cron_weekday_to_apscheduler(normalized_value), timezone=timezone
+            )
             return normalized_type, normalized_value
 
         try:
@@ -84,7 +185,8 @@ class TimerUtils:
         )
         timezone = pytz.timezone(timezone_name)
         if normalized_type == "cron":
-            return CronTrigger.from_crontab(normalized_value, timezone=timezone)
+            apscheduler_value = _standard_cron_weekday_to_apscheduler(normalized_value)
+            return CronTrigger.from_crontab(apscheduler_value, timezone=timezone)
         return DateTrigger(
             run_date=datetime.datetime.fromisoformat(normalized_value),
             timezone=timezone,
