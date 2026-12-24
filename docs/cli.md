@@ -582,5 +582,5 @@ moviepilot scheduler run subscribe_refresh
 下次运行时间和名称；执行命令显示业务返回值，无返回内容时显示调用成功提示，业务失败时
 显示原因并返回非零退出码。
 
-Lite 不提供 MCP 工具命令。调度清单通过 /api/v1/dashboard/schedule2 读取，
+Lite 不提供本地 MCP 工具命令。MCP 客户端通过 /api/v1/mcp 调用结构化 API，调度清单仍通过 /api/v1/dashboard/schedule2 读取，
 执行操作通过 /api/v1/system/runscheduler2 发起；API_TOKEN 只放在 X-API-KEY 请求头。

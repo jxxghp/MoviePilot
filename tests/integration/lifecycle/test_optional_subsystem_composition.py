@@ -148,7 +148,7 @@ from app.runtime.config import Settings
 from app.schemas.types import SystemConfigKey, NotificationChannel, MessageType
 
 init_routers(app)
-retired = ("/api/v1/llm", "/api/v1/agent", "/api/v1/message/agent", "/api/v1/mcp", "/api/v1/openai", "/api/v1/anthropic", "/mcp")
+retired = ("/api/v1/llm", "/api/v1/agent", "/api/v1/message/agent", "/api/v1/openai", "/api/v1/anthropic", "/mcp")
 from app.api.routers import API_V1_ROUTER_SPECS
 registered = {f"/api/v1{spec.prefix}{route.path}" for spec in API_V1_ROUTER_SPECS
               for route in spec.router.routes if hasattr(route, "path")}
@@ -159,7 +159,7 @@ assert "/api/v1/plugin/runtime/{plugin_id}/data" in registered
 paths = sorted(path for path in registered if any(
     path == prefix or path.startswith(prefix + "/") for prefix in retired
 ))
-fields = sorted(name for name in Settings.model_fields if name.startswith(("AI_AGENT_", "APP_AGENT_", "AI_RECOMMEND", "LLM_", "MCP_")))
+fields = sorted(name for name in Settings.model_fields if name.startswith(("AI_AGENT_", "APP_AGENT_", "AI_RECOMMEND", "LLM_")))
 keys = sorted(item.name for item in SystemConfigKey if item.name.lower().startswith(("aiagent", "agent", "llm", "mcp")))
 print(json.dumps({"paths": paths, "fields": fields, "keys": keys,
                   "web_agent": hasattr(NotificationChannel, "WebAgent"), "agent_message": hasattr(MessageType, "Agent")}))

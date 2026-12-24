@@ -1,0 +1,34 @@
+# Lite MCP API
+
+Lite 提供独立的 MCP Streamable HTTP 服务，不依赖 Agent 智能助手、LLM 或外部工具工厂。
+
+## 入口
+
+MCP 入口为 `POST /api/v1/mcp`。请求使用 JSON-RPC 2.0，支持 `initialize`、`ping`、
+`tools/list` 和 `tools/call`。`DELETE /api/v1/mcp` 用于结束客户端会话。
+
+`tools/list` 返回一个 `moviepilot_api` 工具。该工具的 `oneOf` Schema 覆盖 Lite 注册的完整
+MoviePilot API operation，调用方只能选择固定 `operation_id`，并提交对应的 `path_params`、
+`query` 和 `body`。客户端不能注入 URL、HTTP 方法或认证头。Agent 专属的推荐模型、斜杠命令
+和 AI 重做/重规划操作继续随 Lite 裁剪，不会出现在工具合同中。
+
+## 认证
+
+全局管理员集成使用 `X-API-KEY: API_TOKEN`。兼容调用也可以使用 `?apikey=`。
+
+网页登录用户可以在个人资料的账号安全菜单中签发个人 MCP API 密钥。个人密钥以 `mpm_` 开头，
+只能通过 `X-API-KEY` 或 `Authorization: Bearer` 请求头发送。个人密钥不接受 URL 查询参数，也
+不能调用普通 REST API。服务每次请求重新读取账号状态和权限，账号停用或权限变化会立即生效。
+
+个人密钥支持以下收敛选项：
+
+- 只读模式只允许安全读取 operation。
+- 权限分类可以限制为发现、搜索、订阅或受托管理，实际权限取账号权限与密钥分类的交集。
+- 有效期最长 3650 天，每个账号最多同时保留 20 把有效密钥。
+
+完整明文只在创建响应中出现一次。数据库只保存 SHA-256 摘要，密钥吊销后立即失效。
+
+## 全局写操作开关
+
+`MCP_API_TOKEN_WRITE_ENABLE=false` 时，全局 `API_TOKEN` 只能调用安全只读 operation。个人密钥
+仍按自己的只读开关和实时账号权限判断。

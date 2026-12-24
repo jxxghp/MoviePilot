@@ -59,7 +59,13 @@
       "parent_package_expansion": false,
       "imported_symbols": false
     },
-    "entries": [],
+    "entries": [
+      {
+        "source": "app.application.mcpexecutor",
+        "target": "app.adapters.network.http",
+        "tracking": "S2-L6"
+      }
+    ],
     "target_state": "empty"
   },
   "direct_egress": {

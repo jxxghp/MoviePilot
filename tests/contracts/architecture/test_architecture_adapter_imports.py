@@ -29,6 +29,7 @@ FROZEN_DIRECT_ADAPTER_IMPORTS = {
     ("app.application.directory", "app.adapters.system.host"): "S2-L6",
     ("app.application.image", "app.adapters.network.http"): "S2-L6",
     ("app.application.image", "app.adapters.network.ip"): "S2-L6",
+    ("app.application.mcpexecutor", "app.adapters.network.http"): "S2-L6",
     ("app.application.messaging.ingress", "app.adapters.network.http"): "S2-L6",
     ("app.application.rss", "app.adapters.network.browser"): "S2-L6",
     ("app.application.rss", "app.adapters.network.http"): "S2-L6",
@@ -268,7 +269,7 @@ def test_current_direct_adapter_imports_match_temporary_debt_policy() -> None:
     assert entries == sorted(entries, key=lambda item: (item["source"], item["target"]))
     assert Counter(FROZEN_DIRECT_ADAPTER_IMPORTS.values()) == {
         "S2-L5": 1,
-        "S2-L6": 13,
+        "S2-L6": 14,
     }
     assert _adapter_policy_entry_errors(entries) == []
 

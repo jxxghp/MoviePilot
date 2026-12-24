@@ -21,6 +21,7 @@ from app.application.history.registration import LocalEntryProbe, RegistrationSc
 from app.application.outbox import AsyncOutboxDispatchStore, AsyncOutboxStager
 from app.application.plugin.data import PluginDataQueryRepository
 from app.application.rules import AsyncRuleGroupMutationService, SyncRuleGroupMutationService
+from app.application.security.mcpkey import McpKeyScopeFactory
 from app.application.security.widget import WidgetScopeFactory
 from app.application.site.contract import SiteRepository
 from app.application.site.mutation import SyncSiteReferenceMutationService
@@ -328,6 +329,7 @@ class AuthenticationRuntime:
     system_config: StandaloneRepositoryFactory
     passkey: StandaloneRepositoryFactory
     widget_scope: WidgetScopeFactory | None = None
+    mcp_key_scope: McpKeyScopeFactory | None = None
 
 
 @dataclass(frozen=True, slots=True)
