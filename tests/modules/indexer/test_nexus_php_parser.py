@@ -3,6 +3,7 @@
 """
 
 # -*- coding: utf-8 -*-
+from html import escape
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -245,6 +246,102 @@ def test_nexus_php_legacy_traffic(download, ratio_text, expected_ratio):
     assert parser.upload == round(1.5 * 1024 ** 4)
     assert parser.download == (512 * 1024 ** 3 if download == "512 GB" else 0)
     assert parser.ratio == expected_ratio
+
+
+def _ajax_seeding_page(ids: str, action: str = "", label: str = "→") -> str:
+    """
+    构造大小和做种人数相同的记录，短横线表示没有种子详情链接。
+
+    :param ids: 每个字符对应一行，数字表示种子标识
+    :param action: 翻页锚点的脚本内容，留空表示末页
+    :param label: 翻页锚点的可见文字
+    :return: 合成做种表格及可选分页入口
+    """
+    rows = []
+    for item in ids:
+        title = '种子' if item == '-' else f'<a href="details.php?id={item}&amp;hit=1">种子</a>'
+        rows.append(f'<tr><td>{title}</td><td>分类</td><td>1 GB</td><td><b><a>3</a></b></td></tr>')
+    link = f'<a href="javascript:{escape(action)}">{label}</a>' if action else ''
+    return '<table class="torrents"><tr><td>标题</td></tr>' + ''.join(rows) + '</table>' + link
+
+
+@pytest.mark.parametrize("first, second, last, expected", [
+    ("112", "112", "23", 3),  # 无页号与显式第一页重复，末页仍有重叠。
+    ("1", "2", "3", 3),  # 从零起页，不能跳过首屏。
+    ("-", "-", "--", 4),  # 缺少稳定标识，不按标题、体积或人数合并。
+])
+def test_ajax_seeding_pages(monkeypatch: pytest.MonkeyPatch, first: str, second: str, last: str, expected: int) -> None:
+    """
+    只向原做种接口递增请求，逐行按种子标识去重，且不依赖锚点文字。
+    """
+    parser = _build_parser()
+    parser._parse_site_page('<a href="userdetails.php?id=123">用户</a>')
+    pages = iter([
+        _ajax_seeding_page(first, 'document.getElementById("ka1").innerHTML="";'
+                                  'getusertorrentlistajax(123,"seeding","ka1",1);', '下一页'),
+        _ajax_seeding_page(second, "document.getElementById('ka1').innerHTML='';"
+                                   "getusertorrentlistajax(123, 'seeding', 'ka1', 2);"),
+        _ajax_seeding_page(last, "getusertorrentlistajax(123,'seeding','ka1',1);"),
+    ])
+    calls = []
+
+    def get_page(url: str, **kwargs: object) -> str:
+        """
+        记录请求并拒绝额外翻页或提交表单。
+        """
+        assert not kwargs.get('params') and not kwargs.get('method')
+        calls.append(url)
+        return next(pages)
+
+    monkeypatch.setattr(parser, '_get_page_content', get_page)
+    parser._parse_seeding_pages()
+    endpoint = 'https://example.com/getusertorrentlistajax.php?userid=123&type=seeding'
+    assert calls == [endpoint, endpoint + '&page=1', endpoint + '&page=2']
+    assert parser.seeding == expected
+    assert parser.seeding_size == expected * 1024**3
+    assert parser.seeding_info == [[3, 1024**3]] * expected
+
+
+@pytest.mark.parametrize('action', [
+    "getusertorrentlistajax(456,'seeding','ka1',1)",
+    "getusertorrentlistajax(123,'leeching','ka1',1)",
+    "getusertorrentlistajax(123,'seeding','ka1',0)",
+    "getusertorrentlistajax(123,'seeding','ka1',3)",
+    "getusertorrentlistajax(123,'seeding','ka1',1);other()",
+    "other('torrents.php?type=seeding')",
+])
+def test_ajax_seeding_rejects_untrusted_actions(action: str) -> None:
+    """
+    账号、操作或页码不匹配时，不得将脚本作为普通分页或扩展链接返回。
+    """
+    parser = _build_parser()
+    parser._parse_site_page('<a href="userdetails.php?id=123">用户</a>')
+    assert parser._parse_user_torrent_seeding_info(_ajax_seeding_page('1', action, '下一页')) is None
+    assert parser.seeding == 1
+
+
+@pytest.mark.parametrize('stop, expected', [('empty', 2), ('invalid', 2), ('repeat', 2), ('limit', 3)])
+def test_ajax_seeding_stops_with_partial_results(monkeypatch: pytest.MonkeyPatch, stop: str, expected: int) -> None:
+    """
+    空响应、无效表格、整页重复或达到请求上限时停止，保留已解析的有效记录。
+    """
+    parser = _build_parser()
+    parser._parse_site_page('<a href="userdetails.php?id=123">用户</a>')
+    monkeypatch.setattr('app.modules.indexer.parser.nexus_php._MAX_AJAX_SEEDING_PAGES', 2 if stop == 'limit' else 10)
+    action = "getusertorrentlistajax(123,'seeding','ka1',{})"
+    final = {
+        'empty': '',
+        'invalid': _ajax_seeding_page('3', action.format(3)).replace('1 GB', '未知'),
+        'repeat': _ajax_seeding_page('12', action.format(3)),
+        'limit': _ajax_seeding_page('3', action.format(3)),
+    }[stop]
+    pages = iter([_ajax_seeding_page('1', action.format(1)), _ajax_seeding_page('2', action.format(2)), final])
+    monkeypatch.setattr(parser, '_get_page_content', lambda **_: next(pages))
+    parser._parse_seeding_pages()
+    assert not list(pages)
+    assert parser.seeding == expected
+    assert parser.seeding_size == expected * 1024**3
+    assert parser.seeding_info == [[3, 1024**3]] * expected
 
 
 def test_nexus_php_seeding_next_page_stops_when_userid_missing():
