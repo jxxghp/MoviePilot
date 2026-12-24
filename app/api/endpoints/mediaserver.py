@@ -2,7 +2,6 @@
 提供媒体服务器配置对应的媒体库、条目与播放信息查询接口。
 """
 
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, Any, List, Literal, Optional
 
@@ -1628,15 +1627,7 @@ def list_favorites(
     if not records:
         return []
     chain = MediaServerChain()
-    workers = min(6, len(records))
-    if workers == 1:
-        return [_enrich_favorite_play_item(records[0], chain=chain, username=userinfo.username)]
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [
-            executor.submit(_enrich_favorite_play_item, record, chain=chain, username=userinfo.username)
-            for record in records
-        ]
-        return [future.result() for future in futures]
+    return [_enrich_favorite_play_item(record, chain=chain, username=userinfo.username) for record in records]
 
 
 @router.get("/favorites/status", summary="查询单个条目是否已收藏", response_model=_SchemaResponse[bool])
