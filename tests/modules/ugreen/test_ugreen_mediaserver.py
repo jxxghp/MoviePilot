@@ -750,6 +750,77 @@ def test_match_library_id_by_path_hits_local_path_of_multi_mount_library():
     assert ugreen._Ugreen__match_library_id_by_path(Path("/other/unknown")) is None
 
 
+def test_media_service_stream_url_uses_post_playback_info_direct_stream():
+    """
+    绿联媒体库服务应走 POST PlaybackInfo 返回的 DirectStreamUrl 并附加 api_key。
+    """
+    ugreen, media_api = _build_media_service()
+    calls = []
+
+    def _playback_info(path, method="GET", params=None, data=None, authenticated=True, log_http_failure=True):
+        """模拟绿联仅支持 POST PlaybackInfo 并返回多版本直链。"""
+        calls.append((path, method, data))
+        return {
+            "PlaySessionId": "82-play-session",
+            "MediaSources": [
+                {
+                    "Id": "file-2687",
+                    "DirectStreamUrl": "https://ugreen.example/emby/videos/82/stream.mp4?MediaSourceId=file-2687",
+                },
+                {
+                    "Id": "file-2817",
+                    "DirectStreamUrl": "https://ugreen.example/emby/videos/82/stream.mp4?MediaSourceId=file-2817",
+                },
+            ],
+        }
+
+    with patch.object(media_api, "_request", side_effect=_playback_info, create=True):
+        url = ugreen.get_stream_url("82", "Movie")
+        session = ugreen.prepare_playback_session("82")
+
+    assert calls[0][0] == "emby/Items/82/PlaybackInfo"
+    assert calls[0][1] == "POST"
+    assert calls[0][2]["IsPlayback"] is True
+    assert url == f"https://ugreen.example/emby/videos/82/stream.mp4?MediaSourceId=file-2687&api_key={media_api.token}"
+    assert session["play_session_id"] == "82-play-session"
+    assert session["media_source_id"] == "file-2687"
+
+
+def test_media_service_stream_url_respects_selected_media_source():
+    """
+    指定 media_source_id 时应返回对应版本的直链。
+    """
+    ugreen, media_api = _build_media_service()
+
+    def _playback_info(path, method="GET", params=None, data=None, authenticated=True, log_http_failure=True):
+        """返回两个可直连媒体源。"""
+        return {
+            "PlaySessionId": "82-play-session",
+            "MediaSources": [
+                {"Id": "file-2687", "DirectStreamUrl": "https://ugreen.example/emby/videos/82/stream.mp4?MediaSourceId=file-2687"},
+                {"Id": "file-2817", "DirectStreamUrl": "https://ugreen.example/emby/videos/82/stream.mp4?MediaSourceId=file-2817"},
+            ],
+        }
+
+    with patch.object(media_api, "_request", side_effect=_playback_info, create=True):
+        url = ugreen.get_stream_url("82", "Movie", media_source_id="file-2817")
+
+    assert url == f"https://ugreen.example/emby/videos/82/stream.mp4?MediaSourceId=file-2817&api_key={media_api.token}"
+
+
+def test_media_service_stream_url_returns_none_without_direct_source():
+    """
+    没有可用 DirectStreamUrl 或 PlaybackInfo 失败时返回 None。
+    """
+    ugreen, media_api = _build_media_service()
+
+    with patch.object(media_api, "_request", return_value=None, create=True):
+        assert ugreen.get_stream_url("82", "Movie") is None
+
+    with patch.object(media_api, "_request", return_value={"MediaSources": [{"Id": "file-2687"}]}, create=True):
+        assert ugreen.get_stream_url("82", "Movie") is None
+
+
 class _DashboardRepository:
     """
     Dashboard 汇总测试使用的零增量历史仓储。
