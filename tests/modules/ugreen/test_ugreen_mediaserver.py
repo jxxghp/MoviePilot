@@ -821,6 +821,19 @@ def test_media_service_stream_url_returns_none_without_direct_source():
         assert ugreen.get_stream_url("82", "Movie") is None
 
 
+def test_media_service_browse_config_prepends_emby_prefix():
+    """
+    媒体库服务浏览配置的 host 应包含 /emby/ 前缀，供共享 embybrowse 正确拼 URL。
+    """
+    ugreen, _ = _build_media_service()
+
+    cfg = ugreen._media_service_browse_config()
+
+    assert cfg is not None
+    assert cfg.host == "https://nas.example:9443/emby/"
+    assert cfg.api_prefix == ""
+
+
 class _DashboardRepository:
     """
     Dashboard 汇总测试使用的零增量历史仓储。

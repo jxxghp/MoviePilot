@@ -1904,8 +1904,11 @@ class Ugreen:
         if not self._media_api.host or not self._media_api.token or not self._media_api.user_id:
             return None
         verify_ssl = getattr(self, "_verify_ssl", True)
+        # 绿联媒体库服务的所有 Emby 兼容接口都位于 /emby/ 前缀下，而共享 embybrowse
+        # 通过 host + api_prefix 拼接 URL；此处把前缀并入 host，避免共享层拼出缺少
+        # /emby/ 的路径（会 404，导致浏览、字幕、详情、季集、搜索等不可用）。
         return EmbyBrowseConfig(
-            host=f"{self._media_api.host.rstrip('/')}/",
+            host=f"{self._media_api.host.rstrip('/')}/emby/",
             api_key=self._media_api.token,
             user_id=self._media_api.user_id,
             server_type="ugreen",
