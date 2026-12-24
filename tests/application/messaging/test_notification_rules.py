@@ -143,7 +143,9 @@ def test_migration_moves_discord_command_scope_in_the_config_transaction():
     数据库升级可重复读取，启动投影只把服务器用于命令注册。
     """
     migration = importlib.import_module("database.versions.62c91ad8b057_channel_resources")
-    stored = read_channel_resources(None, [{
+    from database.legacy.channel_resources_v1 import read_channel_resources as frozen_read
+
+    stored = frozen_read(None, [{
         "id": "discord", "name": "discord", "type": "discord", "enabled": True,
         "config": {"DISCORD_BOT_TOKEN": "fixture", "DISCORD_GUILD_ID": 23}, "switchs": ["订阅"],
     }]).model_dump(mode="json")

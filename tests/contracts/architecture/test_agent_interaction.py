@@ -279,6 +279,7 @@ def test_legacy_agent_choice_callback_still_supported() -> None:
     旧版选择按钮回调仍按兼容路径处理。
     """
     chain = MessageChain()
+    chain.runtime_config = replace(chain.runtime_config, ai_agent_enable=True)
     request = agent_interaction_manager.create_request(
         session_id="session-choice",
         user_id="10001",

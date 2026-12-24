@@ -139,7 +139,8 @@ async def test_agent_permission_roundtrip_and_legacy_user_update(tmp_path) -> No
     """
     新版用户 API 可授予及撤销助手权限，旧版保存其他权限时保留当前助手授权。
     """
-    from app.schemas.user import User as UserResponse, UserUpdate
+    from app.schemas.user import User as UserResponse
+    from app.schemas.user import UserUpdate
 
     async with _user_write_context(tmp_path / "agent-permission.db") as (session, _):
         user = User(name="agent-user", permissions={"search": True, "agent": True})

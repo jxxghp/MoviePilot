@@ -2,6 +2,7 @@
 验证交互状态的实例、会话、线程与发送者归属。
 """
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -110,6 +111,7 @@ def test_revoked_agent_choice_does_not_consume_request(monkeypatch):
         address=interaction_key("42", channel, "bot", "room"),
     )
     chain = MessageChain()
+    monkeypatch.setattr(chain, "runtime_config", replace(chain.runtime_config, ai_agent_enable=True))
     monkeypatch.setattr(chain, "post_message", Mock())
     monkeypatch.setattr(chain, "_handle_ai_message", Mock())
     context = InteractionContext(channel, "bot", "42", None, original_chat_id="room")
