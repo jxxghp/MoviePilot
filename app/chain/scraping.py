@@ -2,6 +2,7 @@
 影视和音乐元数据、图片与歌词的刮削编排。
 """
 
+import asyncio
 import os
 import re
 import shutil
@@ -244,6 +245,9 @@ _NFO_REFRESH_BATCH: ContextVar[Optional[_NfoRefreshBatch]] = ContextVar(
     "scraping_nfo_refresh_batch", default=None
 )
 
+# 同一批整理会逐文件提交条目刷新，短窗口内合并后再通知媒体服务器。
+MEDIASERVER_REFRESH_COALESCE_SECONDS = 5.0
+
 
 def _with_nfo_refresh_batch(func: Callable[..., None]) -> Callable[..., None]:
     """
@@ -457,6 +461,12 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         super().__init__()
         self.storagechain = StorageChain()
         self.scraping_policies = ScrapingConfig.from_system_config()
+        self._mediaserver_refresh_pending: list[RefreshMediaItem] = []
+        self._mediaserver_refresh_pending_keys: set[
+            tuple[str, str, str, str, Optional[int], Optional[int]]
+        ] = set()
+        self._mediaserver_refresh_lock = Lock()
+        self._mediaserver_refresh_flush_scheduled = False
 
     def on_config_changed(self) -> None:
         """
@@ -586,22 +596,46 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             target_path=Path(current_fileitem.path),
         ))
 
+    @staticmethod
+    def _mediaserver_refresh_item_key(
+            item: RefreshMediaItem,
+    ) -> tuple[str, str, str, str, Optional[int], Optional[int]]:
+        """
+        生成跨批次合并刷新请求的去重键。
+
+        :param item: 媒体服务器条目刷新请求
+        :return: 包含媒体类型、标题、年份、目标路径与季集号的去重键
+        """
+        return (
+            item.type.value if item.type else "",
+            item.title or "",
+            str(item.year or ""),
+            str(item.target_path or ""),
+            item.season,
+            item.episode,
+        )
+
     def _submit_mediaserver_refresh(self, items: list[RefreshMediaItem]) -> None:
         """
-        异步提交条目级媒体服务器刷新，避免阻塞刮削流程。
+        将条目级媒体服务器刷新请求并入短窗口合并队列。
+
+        同一批整理会逐文件提交刷新请求，合并后再通知媒体服务器，避免连续触发整库扫描。
 
         :param items: 本批次成功写入 NFO 的媒体刷新请求列表
         """
         if not items:
             return
-
-        async def refresh() -> None:
-            """
-            通过模块调度向所有媒体服务器提交条目刷新。
-            """
-            await self.async_run_module("mediaserver_refresh_items", items=items)
-
-        coroutine = refresh()
+        with self._mediaserver_refresh_lock:
+            for item in items:
+                key = self._mediaserver_refresh_item_key(item)
+                if key in self._mediaserver_refresh_pending_keys:
+                    continue
+                self._mediaserver_refresh_pending_keys.add(key)
+                self._mediaserver_refresh_pending.append(item)
+            if self._mediaserver_refresh_flush_scheduled:
+                return
+            self._mediaserver_refresh_flush_scheduled = True
+        coroutine = self._flush_mediaserver_refresh()
         try:
             get_task_registry().submit_threadsafe(
                 coroutine,
@@ -610,7 +644,32 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             )
         except RuntimeError as err:
             coroutine.close()
+            with self._mediaserver_refresh_lock:
+                self._mediaserver_refresh_flush_scheduled = False
             logger.warning(f"提交媒体服务器条目刷新任务失败：{err}")
+
+    async def _flush_mediaserver_refresh(self) -> None:
+        """
+        合并窗口结束后，一次提交窗口内累计的媒体服务器条目刷新请求。
+        """
+        try:
+            await asyncio.sleep(MEDIASERVER_REFRESH_COALESCE_SECONDS)
+            with self._mediaserver_refresh_lock:
+                items = self._mediaserver_refresh_pending
+                self._mediaserver_refresh_pending = []
+                self._mediaserver_refresh_pending_keys.clear()
+                self._mediaserver_refresh_flush_scheduled = False
+            if not items:
+                return
+            await self.async_run_module("mediaserver_refresh_items", items=items)
+        except asyncio.CancelledError:
+            with self._mediaserver_refresh_lock:
+                self._mediaserver_refresh_flush_scheduled = False
+            raise
+        except Exception as err:
+            with self._mediaserver_refresh_lock:
+                self._mediaserver_refresh_flush_scheduled = False
+            logger.error(f"刷新媒体服务器条目失败：{err}")
 
     def _save_file(
             self, fileitem: _SchemaFileItem, path: Path, content: Union[bytes, str]

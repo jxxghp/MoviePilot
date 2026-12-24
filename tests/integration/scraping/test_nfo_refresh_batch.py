@@ -5,6 +5,7 @@
 import asyncio
 from collections.abc import Generator
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -109,6 +110,7 @@ def test_submit_mediaserver_refresh_dispatches_module_method(
     """
     async_run_module = AsyncMock()
     monkeypatch.setattr(scraping_chain, "async_run_module", async_run_module)
+    monkeypatch.setattr(scraping_module, "MEDIASERVER_REFRESH_COALESCE_SECONDS", 0)
 
     class _TaskRegistry:
         """
@@ -141,3 +143,159 @@ def test_submit_mediaserver_refresh_dispatches_module_method(
     scraping_chain._submit_mediaserver_refresh(items)
 
     async_run_module.assert_awaited_once_with("mediaserver_refresh_items", items=items)
+
+
+def test_submit_mediaserver_refresh_coalesces_pending_window(
+    scraping_chain: ScrapingChain,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    合并窗口内多次提交只调度一次刷新任务，并跨批次去重。
+    """
+    async_run_module = AsyncMock()
+    monkeypatch.setattr(scraping_chain, "async_run_module", async_run_module)
+    monkeypatch.setattr(scraping_module, "MEDIASERVER_REFRESH_COALESCE_SECONDS", 0)
+    submitted = []
+
+    class _TaskRegistry:
+        """
+        暂存提交的协程，待断言后再显式运行。
+        """
+
+        def submit_threadsafe(self, coroutine, *, loop, owner):
+            """
+            记录提交的协程并校验任务归属。
+            """
+            assert owner == "chain.scraping.mediaserver_refresh"
+            submitted.append(coroutine)
+
+    class _LoopRegistry:
+        """
+        提供最小的事件循环占位对象。
+        """
+
+        @staticmethod
+        def require():
+            """
+            返回非空循环占位。
+            """
+            return object()
+
+    monkeypatch.setattr(scraping_module, "get_task_registry", lambda: _TaskRegistry())
+    monkeypatch.setattr(scraping_module, "main_loop_registry", _LoopRegistry())
+    movie = RefreshMediaItem(
+        title="Avatar", year="2009", type=MediaType.MOVIE, target_path=Path("/movies/Avatar")
+    )
+    episode = RefreshMediaItem(
+        title="Show", year="2026", type=MediaType.TV, season=1, episode=1,
+        target_path=Path("/tv/Show/S01E01.mkv"),
+    )
+
+    scraping_chain._submit_mediaserver_refresh([movie])
+    scraping_chain._submit_mediaserver_refresh([movie, episode])
+
+    assert len(submitted) == 1
+    asyncio.run(submitted[0])
+    async_run_module.assert_awaited_once_with("mediaserver_refresh_items", items=[movie, episode])
+
+
+def test_submit_mediaserver_refresh_resets_schedule_after_dispatch_failure(
+    scraping_chain: ScrapingChain,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    后台任务提交失败后释放调度标记，下一次提交仍可触发刷新。
+    """
+    async_run_module = AsyncMock()
+    monkeypatch.setattr(scraping_chain, "async_run_module", async_run_module)
+    monkeypatch.setattr(scraping_module, "MEDIASERVER_REFRESH_COALESCE_SECONDS", 0)
+    state = {"fail": True}
+
+    class _TaskRegistry:
+        """
+        首次提交模拟登记器关闭，后续提交正常运行协程。
+        """
+
+        def submit_threadsafe(self, coroutine, *, loop, owner):
+            """
+            按当前状态拒绝或执行提交的协程。
+            """
+            if state["fail"]:
+                state["fail"] = False
+                coroutine.close()
+                raise RuntimeError("后台任务登记器正在关闭")
+            return asyncio.run(coroutine)
+
+    class _LoopRegistry:
+        """
+        提供最小的事件循环占位对象。
+        """
+
+        @staticmethod
+        def require():
+            """
+            返回非空循环占位。
+            """
+            return object()
+
+    monkeypatch.setattr(scraping_module, "get_task_registry", lambda: _TaskRegistry())
+    monkeypatch.setattr(scraping_module, "main_loop_registry", _LoopRegistry())
+    items = [RefreshMediaItem(title="Avatar", year="2009", type=MediaType.MOVIE, target_path=Path("/movies/Avatar"))]
+
+    scraping_chain._submit_mediaserver_refresh(items)
+    async_run_module.assert_not_awaited()
+
+    scraping_chain._submit_mediaserver_refresh(items)
+    async_run_module.assert_awaited_once_with("mediaserver_refresh_items", items=items)
+
+
+def test_flush_mediaserver_refresh_logs_failure_and_releases_schedule(
+    scraping_chain: ScrapingChain,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    模块调度异常时记录日志、释放调度标记并保留后续提交能力。
+    """
+    async_run_module = AsyncMock(side_effect=RuntimeError("refresh failed"))
+    monkeypatch.setattr(scraping_chain, "async_run_module", async_run_module)
+    monkeypatch.setattr(scraping_module, "MEDIASERVER_REFRESH_COALESCE_SECONDS", 0)
+    items = [RefreshMediaItem(title="Avatar", year="2009", type=MediaType.MOVIE, target_path=Path("/movies/Avatar"))]
+    with scraping_chain._mediaserver_refresh_lock:
+        scraping_chain._mediaserver_refresh_pending.extend(items)
+        scraping_chain._mediaserver_refresh_flush_scheduled = True
+
+    asyncio.run(scraping_chain._flush_mediaserver_refresh())
+
+    async_run_module.assert_awaited_once_with("mediaserver_refresh_items", items=items)
+    assert scraping_chain._mediaserver_refresh_flush_scheduled is False
+    assert scraping_chain._mediaserver_refresh_pending == []
+
+
+def test_flush_mediaserver_refresh_releases_schedule_on_cancel(
+    scraping_chain: ScrapingChain,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    刷新任务被取消时释放调度标记并保留尚未提交的请求。
+    """
+    items = [RefreshMediaItem(title="Avatar", year="2009", type=MediaType.MOVIE, target_path=Path("/movies/Avatar"))]
+    with scraping_chain._mediaserver_refresh_lock:
+        scraping_chain._mediaserver_refresh_pending.extend(items)
+        scraping_chain._mediaserver_refresh_flush_scheduled = True
+
+    async def cancel_sleep(_delay: float) -> None:
+        """
+        模拟任务在合并窗口等待期间收到取消信号。
+        """
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(
+        scraping_module,
+        "asyncio",
+        SimpleNamespace(sleep=cancel_sleep, CancelledError=asyncio.CancelledError),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(scraping_chain._flush_mediaserver_refresh())
+
+    assert scraping_chain._mediaserver_refresh_flush_scheduled is False
+    assert scraping_chain._mediaserver_refresh_pending == items

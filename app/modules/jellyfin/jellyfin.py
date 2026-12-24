@@ -1457,6 +1457,28 @@ class Jellyfin:
             return False
         return None
 
+    def __is_library_scan_running(self) -> bool:
+        """
+        检查 Jellyfin 的扫描媒体库计划任务是否正在运行。
+
+        :return: 刷新任务处于运行或取消中时返回 True；无法确认时返回 False
+        """
+        if not self._host or not self._apikey:
+            return False
+        try:
+            res = self._request().get_res(
+                f"{self._host}ScheduledTasks",
+                {"api_key": self._apikey},
+            )
+            if not res:
+                return False
+            for task in res.json() or []:
+                if isinstance(task, dict) and task.get("Key") == "RefreshLibrary":
+                    return str(task.get("State") or "").lower() in ("running", "cancelling")
+        except Exception as e:
+            logger.debug(f"读取Jellyfin计划任务状态出错：{str(e)}")
+        return False
+
     def refresh_library_by_items(self, items: List[_SchemaRefreshMediaItem]) -> Optional[bool]:
         """
         按媒体身份和目标路径定位 Jellyfin 条目，并逐个触发完整元数据刷新。
@@ -1497,8 +1519,11 @@ class Jellyfin:
             refreshed = self.__refresh_jellyfin_item(item_id, replace_metadata=replace_metadata)
             success = bool(refreshed) and success
         if fallback_root:
-            logger.warning("存在无法定位到 Jellyfin 条目的刷新请求，退回整库扫描")
-            success = bool(self.refresh_root_library()) and success
+            if self.__is_library_scan_running():
+                logger.info("Jellyfin 正在扫描媒体库，跳过重复的整库扫描请求")
+            else:
+                logger.warning("存在无法定位到 Jellyfin 条目的刷新请求，退回整库扫描")
+                success = bool(self.refresh_root_library()) and success
         logger.info("Jellyfin媒体库条目刷新完成")
         return success
 

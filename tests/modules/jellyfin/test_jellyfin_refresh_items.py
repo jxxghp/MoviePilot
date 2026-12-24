@@ -374,6 +374,62 @@ def test_season_episode_fallback_miss_falls_back_to_root(monkeypatch: pytest.Mon
     assert post.call_args.args[0] == "http://jellyfin.local:8096/Library/Refresh"
 
 
+@pytest.mark.parametrize("state", ["Running", "Cancelling"])
+def test_busy_library_scan_skips_root_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+) -> None:
+    """
+    扫描媒体库任务正在运行或取消中时，不重复触发整库扫描请求。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_series_unique(client, monkeypatch, True)
+    _patch_items(monkeypatch, _typed_series_items())
+    post = Mock(return_value=_Response(204))
+    request = _patch_request(monkeypatch, post=post)
+    request.get_res.return_value = _Response(
+        200,
+        [{"Key": "RefreshLibrary", "State": state}],
+    )
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2, episode=99,
+            target_path=Path(f"{SEASON2_DIR}/妄想学生会 S02E99 - 1080p.mkv"),
+        ),
+    ])
+
+    assert result is True
+    post.assert_not_called()
+
+
+def test_library_scan_state_unavailable_still_falls_back_to_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    无法读取计划任务状态时仍走原有整库扫描兜底。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_series_unique(client, monkeypatch, True)
+    _patch_items(monkeypatch, _typed_series_items())
+    post = Mock(return_value=_Response(204))
+    request = _patch_request(monkeypatch, post=post)
+    request.get_res.return_value = None
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2, episode=99,
+            target_path=Path(f"{SEASON2_DIR}/妄想学生会 S02E99 - 1080p.mkv"),
+        ),
+    ])
+
+    assert result is True
+    post.assert_called_once()
+    assert post.call_args.args[0] == "http://jellyfin.local:8096/Library/Refresh"
+
+
 def test_ambiguous_series_skips_season_episode_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     同名同年剧集条目不唯一时跳过季集号兜底，退回整库扫描。
