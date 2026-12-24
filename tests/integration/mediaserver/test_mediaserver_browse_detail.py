@@ -348,6 +348,28 @@ def test_emby_browse_refresh_keeps_user_and_season_scopes() -> None:
     assert emby_browse_items(cfg) is None
 
 
+def test_emby_seasons_fallback_title_when_name_empty() -> None:
+    """
+    季条目 Name 为空（如绿联）时按 IndexNumber 兜底生成标题，避免季列表被过滤为空。
+    """
+    http = Mock()
+    cfg = _emby_config(http)
+    http.get_res.return_value = _mock_response({
+        "Items": [
+            {"Id": "season-1", "Name": "", "Type": "Season", "IndexNumber": 1, "SeriesName": "九门"},
+            {"Id": "season-2", "Name": "第 2 季", "Type": "Season", "IndexNumber": 2},
+        ]
+    })
+
+    seasons = emby_seasons(cfg, "series-1")
+
+    assert seasons is not None
+    assert len(seasons) == 2
+    assert seasons[0].title == "第 1 季"
+    assert seasons[0].season_number == 1
+    assert seasons[1].title == "第 2 季"
+
+
 def test_emby_browse_filters_detail_seasons_episodes_and_subtitles() -> None:
     """验证 Emby 系浏览、筛选、三层详情、音轨字幕提取、流地址和进度回传。"""
     http = Mock()
