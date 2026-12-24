@@ -15,6 +15,15 @@ from app.foundation.dom import DomUtils
 from app.modules.indexer.parser import SitePage, SiteParserBase, SiteSchema
 from app.runtime.log import logger
 
+# 仅识别已知的做种翻页动作，不运行脚本，也不把脚本中的内容当作请求地址。
+_AJAX_SEEDING_ACTION = re.compile(
+    r'''(?i:javascript):\s*(?:document\.getElementById\(\s*(?:'ka1'|"ka1")\s*\)\.innerHTML\s*=\s*(?:''|"")\s*;\s*)?'''
+    r'''getusertorrentlistajax\(\s*(?P<userid>[0-9]+)\s*,\s*(?:'seeding'|"seeding")\s*,\s*'''
+    r'''(?:'ka1'|"ka1")\s*,\s*(?P<page>[0-9]+)\s*\)\s*;?'''
+)
+# 防止异常页面不断提供递增页码，限制单次统计的额外请求数。
+_MAX_AJAX_SEEDING_PAGES = 100
+
 
 class NexusPhpSiteUserInfo(SiteParserBase):
     """
@@ -24,6 +33,8 @@ class NexusPhpSiteUserInfo(SiteParserBase):
     schema = SiteSchema.NexusPhp
     _summary_seeding: Optional[int] = None
     _summary_seeding_size: Optional[int] = None
+    _ajax_page = 0
+    _ajax_torrent_ids: set[str]
 
     def _parse_site_page(self, html_text: SitePage) -> None:
         """
@@ -378,10 +389,15 @@ class NexusPhpSiteUserInfo(SiteParserBase):
                     logger.warning(f"{self._site_name} 做种汇总为空或无法解析，请检查站点接口和访问权限")
                 return None
 
+            ajax_next = self._ajax_seeding_next_page(html, multi_page)
+            if ajax_next or self._ajax_page:
+                return self._parse_ajax_seeding_rows(html, ajax_next)
+
             # 首页存在扩展链接，使用扩展链接
             seeding_url_text = html.xpath('//a[contains(@href,"torrents.php") '
                                           'and contains(@href,"seeding")]/@href')
-            if multi_page is False and seeding_url_text and seeding_url_text[0].strip():
+            if (multi_page is False and seeding_url_text and seeding_url_text[0].strip()
+                    and urlsplit(seeding_url_text[0].strip()).scheme in ('', 'http', 'https')):
                 self._torrent_seeding_page = seeding_url_text[0].strip()
                 return self._torrent_seeding_page
 
@@ -413,9 +429,8 @@ class NexusPhpSiteUserInfo(SiteParserBase):
                 # 如果 table class="torrents"，则限制在种子表中，避免解析页面其他表格。
                 table_class = '//table[@class="torrents"]' if html.xpath('//table[@class="torrents"]') else ''
                 seeding_sizes = html.xpath(f'{table_class}//tr[position()>1]/td[{size_col}]')
-                seeding_seeders = html.xpath(f'{table_class}//tr[position()>1]/td[{seeders_col}]/b/a/text()')
-                if not seeding_seeders:
-                    seeding_seeders = html.xpath(f'{table_class}//tr[position()>1]/td[{seeders_col}]//text()')
+                seeding_seeders = (html.xpath(f'{table_class}//tr[position()>1]/td[{seeders_col}]/b/a/text()')
+                                   or html.xpath(f'{table_class}//tr[position()>1]/td[{seeders_col}]//text()'))
                 if seeding_sizes and seeding_seeders:
                     page_seeding = len(seeding_sizes)
 
@@ -437,6 +452,71 @@ class NexusPhpSiteUserInfo(SiteParserBase):
             if html is not None:
                 del html
 
+        return next_page
+
+    def _ajax_seeding_next_page(self, html: Any, multi_page: Optional[bool]) -> Optional[str]:
+        """
+        只为标准 GET 做种入口接受当前账号的连续页码，不依赖翻页按钮文字。
+
+        :param html: 当前做种表格所在页面
+        :param multi_page: 首屏重置上次统计的分页状态
+        :return: 由固定接口和下一页页码构造的相对地址，无有效动作时返回 None
+        """
+        if not multi_page:
+            self._ajax_page = 0
+            self._ajax_torrent_ids = set()
+        elif not self._ajax_page:
+            return None
+        endpoint = f"getusertorrentlistajax.php?userid={self.userid}&type=seeding"
+        if self._torrent_seeding_page != endpoint or self._torrent_seeding_params:
+            return None
+        for link in html.xpath('//a[contains(@href,"getusertorrentlistajax(")]/@href'):
+            match = _AJAX_SEEDING_ACTION.fullmatch(link.strip())
+            if not match or match['userid'] != str(self.userid) or match['page'] != str(self._ajax_page + 1):
+                continue
+            if self._ajax_page >= _MAX_AJAX_SEEDING_PAGES:
+                logger.warning(f"{self._site_name} 做种列表达到翻页上限，统计可能不完整")
+                return None
+            return f"{endpoint}&page={self._ajax_page + 1}"
+        return None
+
+    def _parse_ajax_seeding_rows(self, html: Any, next_page: Optional[str]) -> Optional[str]:
+        """
+        按种子详情标识合并重复行及重叠页，无标识的记录独立计数。
+
+        :param html: 当前做种列表页面
+        :param next_page: 已校验的下一页地址
+        :return: 有有效记录且可以继续统计时返回下一页地址，否则返回 None
+        """
+        size_col, seeders_col = self._seeding_columns(html)
+        table = '//table[@class="torrents"]' if html.xpath('//table[@class="torrents"]') else ''
+        before = self.seeding
+        valid = False
+        for row in html.xpath(f'{table}//tr[position()>1]'):
+            size = self.num_filesize(row.xpath(f'string(./td[{size_col}])').strip())
+            if not size:
+                continue
+            valid = True
+            torrent_ids = {
+                match[1] for link in row.xpath('.//a/@href')
+                if (match := re.match(r'^/?details\.php\?id=([1-9][0-9]*)(?:[&#]|$)', link))
+            }
+            if len(torrent_ids) == 1:
+                torrent_id = torrent_ids.pop()
+                if torrent_id in self._ajax_torrent_ids:
+                    continue
+                self._ajax_torrent_ids.add(torrent_id)
+            seeders = text_tools.parse_int(row.xpath(f'string(./td[{seeders_col}])').strip())
+            self.seeding += 1
+            self.seeding_size += size
+            self.seeding_info.append([seeders, size])
+
+        # 有些站点不带页号与 page=1 返回相同记录，但显式第一页才会给出第二页入口。
+        if not valid or (self._ajax_page > 1 and before == self.seeding):
+            logger.warning(f"{self._site_name} 做种列表为空或重复，停止翻页，统计可能不完整")
+            return None
+        if next_page:
+            self._ajax_page += 1
         return next_page
 
     def _seeding_columns(self, html: Any) -> tuple[int, int]:
@@ -478,7 +558,7 @@ class NexusPhpSiteUserInfo(SiteParserBase):
         # 防止识别到详情页
         while next_page_text:
             next_page = next_page_text.pop().strip()
-            if not next_page.startswith('details.php'):
+            if not next_page.startswith('details.php') and urlsplit(next_page).scheme in ('', 'http', 'https'):
                 break
             next_page = None
 
