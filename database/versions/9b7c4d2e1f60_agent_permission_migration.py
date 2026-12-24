@@ -12,17 +12,21 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "9b7c4d2e1f60"
-down_revision = "f3a7c1d9e2b4"
+down_revision = "a4c9e2f1b8d3"
 branch_labels = None
 depends_on = None
 
 _MARKER_KEY = "AgentPermissionMigration"
 _AGENT_CHAT = "agent_chat"
-_LEGACY_SCOPE_KEY = "agent_chat"
 
 
 def _parse_json(value: Any) -> Any:
-    """兼容 SQLite 以文本行读取 JSON 列时的情况。"""
+    """
+    兼容 SQLite 以文本行读取 JSON 列时的情况。
+
+    :param value: 持久化列的值
+    :return: 已解析的 JSON 值或原值
+    """
     if isinstance(value, str):
         try:
             return json.loads(value)
@@ -32,7 +36,12 @@ def _parse_json(value: Any) -> Any:
 
 
 def _normalize_policy(raw: Any) -> tuple[Any, bool]:
-    """为存量开放连接保留公共助手。"""
+    """
+    保留存量开放连接及原本依靠定时任务授权进入助手的准入规则。
+
+    :param raw: 持久化交互策略
+    :return: 更新后的策略以及是否发生变更
+    """
     policy = _parse_json(raw)
     if not isinstance(policy, dict):
         return raw, False
@@ -41,11 +50,27 @@ def _normalize_policy(raw: Any) -> tuple[Any, bool]:
     if updated.get("admission") == "open" and "allow_public_agent" not in updated:
         updated["allow_public_agent"] = True
         changed = True
+    rules = updated.get("admission_rules")
+    if isinstance(rules, list):
+        normalized = []
+        for rule in rules:
+            if isinstance(rule, dict) and isinstance(rule.get("scopes"), list) and "schedule" in rule["scopes"]:
+                scopes, rule_changed = _add_agent_chat(rule["scopes"])
+                if rule_changed:
+                    rule = {**rule, "scopes": scopes}
+                    changed = True
+            normalized.append(rule)
+        updated["admission_rules"] = normalized
     return (updated if changed else raw), changed
 
 
 def _add_agent_chat(scopes: Any) -> tuple[Any, bool]:
-    """在能力列表缺失助手对话时追加，不改变已有其他能力顺序。"""
+    """
+    在能力列表缺失助手对话时追加，保留已有能力。
+
+    :param scopes: 持久化能力列表
+    :return: 更新后的列表以及是否发生变更
+    """
     values = _parse_json(scopes)
     if not isinstance(values, list) or _AGENT_CHAT in values:
         return scopes, False
@@ -53,7 +78,11 @@ def _add_agent_chat(scopes: Any) -> tuple[Any, bool]:
 
 
 def _migrate_users(connection: sa.Connection) -> None:
-    """存量本地网页账号默认保留升级前已具备的助手访问能力。"""
+    """
+    存量本地网页账号默认保留升级前已具备的助手访问能力。
+
+    :param connection: Alembic 当前迁移事务的连接
+    """
     if "user" not in sa.inspect(connection).get_table_names():
         return
     user = sa.Table("user", sa.MetaData(), autoload_with=connection)
@@ -80,7 +109,11 @@ def _migrate_users(connection: sa.Connection) -> None:
 
 
 def _migrate_members(connection: sa.Connection) -> None:
-    """存量已批准成员保留聊天能力，停用、拒绝和待审批记录保持原状。"""
+    """
+    存量已批准成员保留聊天能力，停用、拒绝和待审批记录保持原状。
+
+    :param connection: Alembic 当前迁移事务的连接
+    """
     if "channelauthorization" not in sa.inspect(connection).get_table_names():
         return
     members = sa.Table("channelauthorization", sa.MetaData(), autoload_with=connection)
@@ -94,7 +127,11 @@ def _migrate_members(connection: sa.Connection) -> None:
 
 
 def _migrate_system_config(connection: sa.Connection) -> None:
-    """迁移渠道设置及旧通知配置中保存的交互策略。"""
+    """
+    迁移渠道设置及旧通知配置中保存的交互策略。
+
+    :param connection: Alembic 当前迁移事务的连接
+    """
     if "systemconfig" not in sa.inspect(connection).get_table_names():
         return
     table = sa.Table("systemconfig", sa.MetaData(), autoload_with=connection)
@@ -138,7 +175,9 @@ def _migrate_system_config(connection: sa.Connection) -> None:
 
 
 def upgrade() -> None:
-    """执行一次性的存量权限兼容迁移。"""
+    """
+    执行一次性的存量权限兼容迁移。
+    """
     connection = op.get_bind()
     if "systemconfig" in sa.inspect(connection).get_table_names():
         table = sa.Table("systemconfig", sa.MetaData(), autoload_with=connection)
@@ -156,4 +195,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """保留已授予的权限与迁移标记；回退数据需使用升级前备份。"""
+    """
+    保留已授予的权限与迁移标记；回退数据需使用升级前备份。
+    """

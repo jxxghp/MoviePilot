@@ -17,6 +17,10 @@ _MODEL_EXPORTS = {
     "DownloadFiles": ("app.db.models.downloadhistory", "DownloadFiles"),
     "DownloadHistory": ("app.db.models.downloadhistory", "DownloadHistory"),
     "DownloadPending": ("app.db.models.downloadpending", "DownloadPending"),
+    "MediaServerFavorite": (
+        "app.db.models.mediaserverfavorite",
+        "MediaServerFavorite",
+    ),
     "MediaServerItem": ("app.db.models.mediaserver", "MediaServerItem"),
     "McpApiKey": ("app.db.models.mcpkey", "McpApiKey"),
     "Message": ("app.db.models.message", "Message"),

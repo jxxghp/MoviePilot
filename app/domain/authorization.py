@@ -18,9 +18,14 @@ AUTHORIZATION_SCOPES: tuple[AuthorizationScope, ...] = (*DEFAULT_MEMBER_SCOPES, 
 
 
 def normalize_authorization_scopes(scopes: Iterable[str]) -> tuple[AuthorizationScope, ...]:
-    """规范化渠道能力，仅保留授权系统接受的能力。"""
+    """
+    规范化渠道能力，去重并按持久化约定排序。
+
+    :param scopes: 输入能力集合
+    :return: 授权系统接受的能力元组
+    """
     normalized = set(scopes)
-    return tuple(scope for scope in AUTHORIZATION_SCOPES if scope in normalized)
+    return tuple(sorted(scope for scope in AUTHORIZATION_SCOPES if scope in normalized))
 
 @dataclass(frozen=True, slots=True)
 class ChannelActor:
@@ -394,7 +399,12 @@ def has_web_permission(
 
 
 def has_web_agent_permission(permissions: Mapping[str, Any] | None) -> bool:
-    """判断网页用户是否拥有独立的智能助手访问权限。"""
+    """
+    判断网页用户是否拥有独立的智能助手访问权限。
+
+    :param permissions: 当前网页用户权限
+    :return: 是否明确授予智能助手能力
+    """
     return has_web_permission(False, permissions, "agent")
 
 

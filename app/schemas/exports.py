@@ -317,6 +317,7 @@ SCHEMA_EXPORTS = {
     'MediaServerConf': ('app.schemas.system', 'MediaServerConf'),
     'MediaServerExistingEpisodes': ('app.schemas.mediaserver', 'MediaServerExistingEpisodes'),
     'MediaServerExistsData': ('app.schemas.mediaserver', 'MediaServerExistsData'),
+    'MediaServerFavoriteRequest': ('app.schemas.mediaserver', 'MediaServerFavoriteRequest'),
     'MediaServerField': ('app.schemas.mediaserver', 'MediaServerField'),
     'MediaServerFileStreamTicket': ('app.schemas.mediaserver', 'MediaServerFileStreamTicket'),
     'MediaServerFileStreamTicketRequest': ('app.schemas.mediaserver', 'MediaServerFileStreamTicketRequest'),

@@ -4,7 +4,7 @@
 
 from typing import cast
 
-from fastapi import Depends
+from fastapi import Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -28,6 +28,7 @@ from app.application.mediaserver import (
     AsyncMediaServerQueryRepository,
     MediaServerQueryService,
 )
+from app.application.mediaserverfavorite import MediaServerFavoriteService
 from app.application.subscription.cards import CardLibraryPort, CardSubscriptionPort, MediaStatusService
 from app.application.transfer.execution import TransferExecutionRepository
 from app.chain.storage import StorageChain
@@ -176,3 +177,37 @@ def get_transfer_history_mutation_command(
         publish_download_file_deleted=publish_download_file_deleted,
         clear_failures=clear_transfer_failures,
     )
+
+
+def get_mediaserver_favorite_service(
+    runtime: HostRuntime = Depends(get_host_runtime),
+) -> MediaServerFavoriteService:
+    """
+    组装媒体服务器用户收藏服务，依赖启动组合根提供的独占短事务工厂。
+
+    :param runtime: 当前宿主运行时
+    :return: 媒体服务器收藏服务
+    :raises HTTPException: 运行时未装配收藏存储能力时返回 503
+    """
+    scope = runtime.history.media_server_favorite_scope
+    if scope is None:
+        raise HTTPException(status_code=503, detail="媒体库收藏服务尚未就绪")
+    return MediaServerFavoriteService(scope)
+
+
+def get_optional_mediaserver_favorite_service(
+    request: Request,
+) -> MediaServerFavoriteService | None:
+    """
+    在详情接口等读路径按需获取收藏服务；运行时未装配时返回 None，避免影响既有详情查询。
+
+    :param request: 当前 HTTP 请求对象
+    :return: 收藏服务或 None
+    """
+    runtime = getattr(request.app.state, "host_runtime", None)
+    if not isinstance(runtime, HostRuntime):
+        return None
+    scope = runtime.history.media_server_favorite_scope
+    if scope is None:
+        return None
+    return MediaServerFavoriteService(scope)

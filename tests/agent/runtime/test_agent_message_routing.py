@@ -505,6 +505,7 @@ def agent_choice_callback(monkeypatch):
     :return: 消息链、选择存储、待选择请求及原始渠道上下文
     """
     chain = MessageChain()
+    monkeypatch.setattr(chain, "runtime_config", replace(chain.runtime_config, ai_agent_enable=True))
     store = AgentInteractionManager()
     context = InteractionContext(
         channel=NotificationChannel.Telegram,

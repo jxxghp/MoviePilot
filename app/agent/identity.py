@@ -68,7 +68,7 @@ async def require_execution_user(
     :param expected_identity: 固定的账号不可变身份；提供时拒绝主键被新账号复用
     :param authorization_id: 固定的渠道授权身份，存在时重新读取当前角色与能力
     :param capability: 需要复核的渠道能力，普通账号为空
-    :param channel: 原始入口渠道，用于复核网页助手的管理员开关
+    :param channel: 原始入口渠道，用于复核网页账号的助手权限
     :return: 当前仍然存在且启用的执行用户及实时权限
     :raises AgentIdentityError: 身份缺失、账号删除或停用
     """

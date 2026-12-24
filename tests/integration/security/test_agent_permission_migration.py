@@ -149,14 +149,14 @@ def test_migration_grants_legacy_access_and_preserves_explicit_revocation():
         assert interactions["open-off"]["allow_public_agent"] is False
         assert interactions["manual-old"] == {"admission": "manual", "revision": 1}
         assert interactions["rules-old"]["admission_rules"] == [
-            {"kind": "group", "target": "-100", "scopes": ["search", "schedule"]},
+            {"kind": "group", "target": "-100", "scopes": ["search", "schedule", "agent_chat"]},
             {"kind": "user", "target": "alice", "scopes": ["search"]},
             {"kind": "user", "target": "bob", "scopes": ["search", "agent_chat"]},
         ]
         by_id = {item["id"]: item for item in migrated["Notifications"]}
         assert by_id["old-open"]["interaction_policy"]["allow_public_agent"] is True
         assert by_id["old-rules"]["interaction_policy"]["admission_rules"][0]["scopes"] == [
-            "schedule",
+            "schedule", "agent_chat",
         ]
         assert by_id["no-policy"] == {"id": "no-policy"}
         assert migrated["AgentPermissionMigration"] == {"version": 1}

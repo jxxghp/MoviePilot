@@ -105,6 +105,11 @@ DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
         "Written atomically with new downloads; reuse preserves the owner and history cleanup keeps the binding. "
         "Never forge owners or use direct writes to claim another account's tasks.",
     ),
+    "mediaserverfavorite": (
+        "Stores per-user media-server item favorites keyed by immutable owner identity, server name, and item ID.",
+        "Checking or listing a user's favorited movies, series, seasons, or episodes across media servers.",
+        "Manage changes through the mediaserver favorite API endpoints so ownership and metadata snapshots stay valid.",
+    ),
     "mediaserveritem": (
         "Stores the local index and canonical media identity projected from media-server libraries.",
         "Checking library presence, server/library/path placement, and season information.",

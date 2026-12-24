@@ -673,7 +673,8 @@ class ChannelAuthorizationService:
             return None
         config = self.notification(channel, source)
         policy = config.interaction_policy
-        scopes = self.context_scopes(config, sender_id)
+        # 对话准入独立于定时任务身份，保持升级前任务授权标识可复用。
+        scopes = self.context_scopes(config, sender_id) - {"agent_chat"}
         if policy is None or "schedule" not in scopes:
             return None
         sender_id = channel_platform.resolve_actor_ids(channel, sender_id, provider=config.type)[0]

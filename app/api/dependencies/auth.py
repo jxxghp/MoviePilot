@@ -171,6 +171,9 @@ def agent_access_allowed(current_user: Any) -> bool:
 
     超级管理员始终可用；渠道成员按实时 agent_chat 能力放行；
     普通网页账号需具备独立的智能助手权限。
+
+    :param current_user: 当前认证主体
+    :return: 是否允许使用助手
     """
     if current_user.is_superuser:
         return True
@@ -183,6 +186,10 @@ def agent_access_allowed(current_user: Any) -> bool:
 def ensure_agent_access(current_user: Any) -> Any:
     """
     校验 AI 助手访问权限，返回原主体供后续归属检查使用。
+
+    :param current_user: 当前认证主体
+    :return: 具有助手权限的原主体
+    :raises HTTPException: 未授予助手权限
     """
     if agent_access_allowed(current_user):
         return current_user
@@ -194,6 +201,9 @@ def ensure_agent_access(current_user: Any) -> Any:
 def require_agent_access(current_user: Any = Depends(get_current_active_user)) -> Any:
     """
     为 AI 助手路由绑定同步访问校验。
+
+    :param current_user: 已认证并启用的主体
+    :return: 具有助手权限的原主体
     """
     return ensure_agent_access(current_user)
 
@@ -201,6 +211,9 @@ def require_agent_access(current_user: Any = Depends(get_current_active_user)) -
 async def require_agent_access_async(current_user: Any = Depends(get_current_active_user_async)) -> Any:
     """
     为 AI 助手路由绑定异步访问校验。
+
+    :param current_user: 已认证并启用的主体
+    :return: 具有助手权限的原主体
     """
     return ensure_agent_access(current_user)
 
@@ -211,6 +224,11 @@ def require_agent_resource_access(
 ) -> _SchemaTokenPayload:
     """
     校验 AI 助手资源令牌对应的主体仍可使用助手。
+
+    :param token: 已通过资源令牌校验的载荷
+    :param auth: 当前认证服务
+    :return: 仍具备助手权限的原载荷
+    :raises HTTPException: 账号或授权已失效
     """
     if token.agent_authorization_id:
         service = get_channel_authorization()

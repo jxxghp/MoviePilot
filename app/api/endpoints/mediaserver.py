@@ -35,7 +35,11 @@ from app.adapters.mediastream import (
 )
 from app.adapters.web.security.access import verify_resource_token, verify_token
 from app.api.dependencies.auth import require_web_operation
-from app.api.dependencies.history import get_mediaserver_query_service
+from app.api.dependencies.history import (
+    get_mediaserver_favorite_service,
+    get_mediaserver_query_service,
+    get_optional_mediaserver_favorite_service,
+)
 from app.api.endpoints.storage import _ensure_manage_storage_item
 from app.api.principal import ApiPrincipal
 from app.api.response import (
@@ -51,6 +55,11 @@ from app.application.mediaserver import (
     MediaServerBrowseIndexUnavailable,
     MediaServerQueryService,
     get_mediaserver_configs,
+)
+from app.application.mediaserverfavorite import (
+    MediaServerFavoriteError,
+    MediaServerFavoriteRecord,
+    MediaServerFavoriteService,
 )
 from app.application.playback import (
     BINDABLE_MEDIA_SERVER_TYPES,
@@ -84,6 +93,7 @@ from app.schemas.mediaserver import MediaServerBrowseItem as _SchemaMediaServerB
 from app.schemas.mediaserver import MediaServerBrowsePage as _SchemaMediaServerBrowsePage
 from app.schemas.mediaserver import MediaServerExistingEpisodes as _SchemaMediaServerExistingEpisodes
 from app.schemas.mediaserver import MediaServerExistsData as _SchemaMediaServerExistsData
+from app.schemas.mediaserver import MediaServerFavoriteRequest as _SchemaMediaServerFavoriteRequest
 from app.schemas.mediaserver import MediaServerField, MediaServerQueryOptions, NotExistMediaInfo
 from app.schemas.mediaserver import MediaServerFileStreamTicket as _SchemaMediaServerFileStreamTicket
 from app.schemas.mediaserver import MediaServerFileStreamTicketRequest as _SchemaMediaServerFileStreamTicketRequest
@@ -1530,6 +1540,177 @@ def set_played(
     return _SchemaResponse(success=True, data=body.played)
 
 
+def _enrich_favorite_play_item(
+    record: MediaServerFavoriteRecord,
+    *,
+    chain: MediaServerChain,
+    username: Optional[str],
+) -> _SchemaMediaServerPlayItem:
+    """
+    将收藏表记录补充为与 `/latest` 一致的播放卡片模型，并实时读取图片与未看集数。
+
+    :param record: 数据库收藏记录快照
+    :param chain: 媒体服务器业务链
+    :param username: 当前登录用户名，用于选用个人媒体服务器绑定凭据
+    :return: 填充实时观看状态（服务器离线时回退快照）的卡片模型
+    """
+    detail: Optional[_SchemaMediaServerItemDetail] = None
+    try:
+        detail = chain.item_detail(
+            server=record.server,
+            item_id=record.item_id,
+            **_browse_user_options(username, record.server),
+        )
+    except Exception:
+        detail = None
+    if detail is not None:
+        item_type = detail.item_type or record.item_type
+        media_type = detail.media_type or record.media_type or item_type
+        return _SchemaMediaServerPlayItem(
+            id=detail.item_id or record.item_id,
+            item_id=detail.item_id or record.item_id,
+            server=detail.server or record.server,
+            server_type=detail.server_type or record.server_type,
+            title=detail.title or record.title,
+            subtitle=detail.subtitle,
+            year=detail.year if detail.year is not None else record.year,
+            type=media_type,
+            item_type=item_type,
+            played=detail.played,
+            unplayed_count=detail.unplayed_count,
+            image=detail.poster or detail.thumb or detail.backdrop,
+            link=detail.play_url or record.link,
+            percent=detail.played_percentage,
+            use_cookies=detail.use_cookies if detail.use_cookies is not None else record.use_cookies,
+        )
+    return _SchemaMediaServerPlayItem(
+        id=record.item_id,
+        item_id=record.item_id,
+        server=record.server,
+        server_type=record.server_type,
+        title=record.title,
+        year=record.year,
+        type=record.media_type or record.item_type,
+        item_type=record.item_type,
+        link=record.link,
+        use_cookies=record.use_cookies,
+    )
+
+
+@router.get("/favorites", summary="当前用户收藏的媒体库条目", response_model=List[_SchemaMediaServerPlayItem])
+def list_favorites(
+    server: Optional[str] = None,
+    count: int = Query(default=20, ge=1, le=100),
+    page: int = Query(default=1, ge=1),
+    userinfo: _SchemaTokenPayload = Depends(verify_token),
+    favorite_service: MediaServerFavoriteService = Depends(get_mediaserver_favorite_service),
+) -> List[_SchemaMediaServerPlayItem]:
+    """
+    按收藏时间倒序返回当前用户的收藏列表，并实时补齐签名海报与剧集未看集数。
+
+    :param server: 可选媒体服务器配置名称过滤
+    :param count: 单页数量上限
+    :param page: 1 基分页页码
+    :param userinfo: 当前已认证 MoviePilot 用户
+    :param favorite_service: 收藏用例服务
+    :return: 与 `/latest` 结构一致的媒体卡片列表
+    """
+    try:
+        records = favorite_service.list_favorites(
+            userinfo.sub,
+            server=server,
+            page=page,
+            count=count,
+        )
+    except MediaServerFavoriteError as err:
+        raise HTTPException(status_code=err.status, detail=str(err)) from err
+    if not records:
+        return []
+    chain = MediaServerChain()
+    return [_enrich_favorite_play_item(record, chain=chain, username=userinfo.username) for record in records]
+
+
+@router.get("/favorites/status", summary="查询单个条目是否已收藏", response_model=_SchemaResponse[bool])
+def get_favorite_status(
+    server: str = Query(..., min_length=1, max_length=120),
+    item_id: str = Query(..., min_length=1, max_length=200),
+    userinfo: _SchemaTokenPayload = Depends(verify_token),
+    favorite_service: MediaServerFavoriteService = Depends(get_mediaserver_favorite_service),
+) -> _SchemaResponse[bool]:
+    """
+    返回当前登录用户是否已收藏指定媒体服务器条目。
+
+    :param server: 媒体服务器配置名称
+    :param item_id: 媒体服务器条目标识
+    :param userinfo: 当前已认证 MoviePilot 用户
+    :param favorite_service: 收藏用例服务
+    :return: data 为收藏状态布尔值
+    """
+    try:
+        favorited = favorite_service.is_favorite(userinfo.sub, server, item_id)
+    except MediaServerFavoriteError as err:
+        raise HTTPException(status_code=err.status, detail=str(err)) from err
+    return _SchemaResponse(success=True, data=favorited)
+
+
+@router.post("/favorite", summary="收藏或取消收藏媒体库条目", response_model=_SchemaResponse[bool])
+def set_favorite(
+    body: _SchemaMediaServerFavoriteRequest,
+    userinfo: _SchemaTokenPayload = Depends(verify_token),
+    favorite_service: MediaServerFavoriteService = Depends(get_mediaserver_favorite_service),
+) -> _SchemaResponse[bool]:
+    """
+    将指定媒体服务器条目标记为当前用户的收藏或取消收藏，持久化到独立收藏表。
+
+    :param body: 收藏请求体（server、item_id、favorite 及可选元数据快照）
+    :param userinfo: 当前已认证 MoviePilot 用户
+    :param favorite_service: 收藏用例服务
+    :return: data 为更新后的目标收藏状态
+    """
+    title = body.title
+    server_type = body.server_type
+    item_type = body.item_type
+    media_type = body.media_type
+    year = body.year
+    link = body.link
+    use_cookies = body.use_cookies
+    if body.favorite and not title:
+        try:
+            detail = MediaServerChain().item_detail(
+                server=body.server,
+                item_id=body.item_id,
+                **_browse_user_options(userinfo.username, body.server),
+            )
+            if detail is not None:
+                title = detail.title
+                server_type = server_type or detail.server_type
+                item_type = item_type or detail.item_type
+                media_type = media_type or detail.media_type
+                year = year or (str(detail.year) if detail.year is not None else None)
+                link = link or detail.play_url
+                if use_cookies is None:
+                    use_cookies = detail.use_cookies
+        except Exception:
+            pass
+    try:
+        result = favorite_service.set_favorite(
+            userinfo.sub,
+            server=body.server,
+            item_id=body.item_id,
+            favorite=body.favorite,
+            title=title,
+            server_type=server_type,
+            item_type=item_type,
+            media_type=media_type,
+            year=year,
+            link=link,
+            use_cookies=use_cookies,
+        )
+    except MediaServerFavoriteError as err:
+        raise HTTPException(status_code=err.status, detail=str(err)) from err
+    return _SchemaResponse(success=True, data=result)
+
+
 @router.get("/latest", summary="最新入库条目", response_model=List[_SchemaMediaServerPlayItem])
 def latest(
     server: str,
@@ -1746,13 +1927,15 @@ def item_detail(
     itemid: str,
     server: Optional[str] = None,
     userinfo: _SchemaTokenPayload = Depends(verify_token),
+    favorite_service: Optional[MediaServerFavoriteService] = Depends(get_optional_mediaserver_favorite_service),
 ) -> _SchemaResponse[_SchemaMediaServerItemDetail]:
     """
-    返回电影、剧集、季、集或音乐条目的完整详情（含多版本、分卷与音轨字幕轨道）。
+    返回电影、剧集、季、集或音乐条目的完整详情（含多版本、分卷与音轨字幕轨道），并附带当前用户的收藏状态。
 
     :param itemid: 媒体服务器条目标识；Emby/Jellyfin 切换版本时可传该版本自身的条目标识以读取其分卷
     :param server: 可选媒体服务器配置名称；省略时依次查询已启用服务器
     :param userinfo: 已验证的访问令牌
+    :param favorite_service: 可选收藏服务，用于回填当前用户收藏标记
     :return: 条目完整详情
     :raises HTTPException: 未找到条目时返回 404
     """
@@ -1763,6 +1946,15 @@ def item_detail(
             continue
         detail = chain.item_detail(server=server_name, item_id=itemid, **_browse_user_options(userinfo.username, server_name))
         if detail:
+            if favorite_service is not None and userinfo.sub:
+                try:
+                    detail.favorite = favorite_service.is_favorite(
+                        userinfo.sub,
+                        detail.server or server_name,
+                        detail.item_id or itemid,
+                    )
+                except MediaServerFavoriteError:
+                    detail.favorite = None
             return _SchemaResponse(success=True, data=detail)
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到媒体服务器条目详情")
 

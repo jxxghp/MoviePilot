@@ -562,6 +562,51 @@ def test_open_admission_routes_public_agent_messages(
         post.assert_called_once()
 
 
+@pytest.mark.parametrize("admission", ["open", "rules", "manual_rules"])
+@pytest.mark.parametrize("allowed", [True, False])
+@pytest.mark.parametrize("input_kind", ["text", "image", "audio"])
+def test_pending_agent_admission_routes_explicit_and_attachment_input(
+    channel_authorization, monkeypatch, admission, allowed, input_kind,
+):
+    """
+    公共助手开关和两种规则审批控制文本及附件，拒绝语音时不调用转写服务。
+    """
+    from dataclasses import replace
+
+    service, configs, _ = channel_authorization
+    scopes = ("agent_chat",) if allowed else ("schedule",)
+    configs[0].interaction_policy = InteractionPolicy(
+        connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=1,
+        admission=admission, allow_public_agent=allowed,
+        admission_rules=() if admission == "open" else (
+            AdmissionRule(kind="group", target="-100", scopes=scopes),
+        ),
+    )
+    service.request("Telegram", "机器人A", "42", "成员")
+    chain = MessageChain()
+    monkeypatch.setattr(chain, "runtime_config", replace(
+        chain.runtime_config, ai_agent_enable=True, ai_agent_global=False,
+    ))
+    agent = Mock(return_value=True)
+    transcribe = Mock(return_value="查询状态")
+    monkeypatch.setattr(chain, "_handle_ai_message", agent)
+    monkeypatch.setattr(chain, "_transcribe_audio_refs", transcribe)
+    monkeypatch.setattr(chain, "post_message", Mock())
+    monkeypatch.setattr(chain, "_handle_secret_confirmation_control", Mock(return_value=False))
+    attachments = (
+        {"images": [{"ref": "fixture-image"}]} if input_kind == "image"
+        else {"audio_refs": ["fixture-audio"]} if input_kind == "audio" else {}
+    )
+    with scoped_admission(AdmissionProof("telegram-a", 1, "42", "-100", time.time() + 60)):
+        chain.handle_message(
+            NotificationChannel.Telegram, "机器人A", "42", "成员",
+            "/ai 查询状态" if input_kind == "text" else "",
+            original_chat_id="-100", **attachments,
+        )
+    assert agent.call_count == int(allowed)
+    assert transcribe.call_count == int(allowed and input_kind == "audio")
+
+
 @pytest.mark.parametrize("status", [None, "pending"])
 @pytest.mark.parametrize("text", ["你好，介绍一下电影", "/ai 介绍一下电影"])
 def test_manual_admission_blocks_unauthorized_public_agent_messages(
@@ -788,8 +833,11 @@ def test_special_plugin_route_preserves_web_commands_and_attachments(
     """
     网页会话、命令、回调及带附件消息仍进入既有核心路由。
     """
+    from dataclasses import replace
+
     _approve(channel_authorization[0], role="admin")
     chain = MessageChain()
+    monkeypatch.setattr(chain, "runtime_config", replace(chain.runtime_config, ai_agent_enable=True))
     core = Mock(return_value=False)
     plugin = Mock()
     plugin.handle_text.return_value = False

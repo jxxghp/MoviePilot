@@ -481,7 +481,12 @@ class MessageChain(ChainBase):
         if self._handle_channel_authorization(
                 channel, source, userid, username, text, callback_data,
                 allow_plugin_input=is_special_plugin_text,
+                has_agent_input=bool(images or audio_refs or files),
                 original_chat_id=original_chat_id, conversation_type=conversation_type,
+        ) or (
+            audio_refs and not self._ensure_agent_chat_available(
+                channel, source, userid, username, original_chat_id,
+            )
         ):
             return
 
@@ -490,6 +495,11 @@ class MessageChain(ChainBase):
         processing_status = None
         processing_finish_deferred = False
         try:
+            authorization = get_channel_authorization()
+            channel_managed = authorization is not None and channel not in {NotificationChannel.Web, NotificationChannel.WebAgent}
+            if channel_managed and authorization is not None:
+                is_channel_admin = authorization.is_admin(channel.value, source, str(userid))
+
             # 语音输入只用于转写为文本，不默认改变回复形式。
             has_audio_input = bool(audio_refs)
             if audio_refs:
@@ -531,11 +541,6 @@ class MessageChain(ChainBase):
                     has_audio_input=has_audio_input,
             ):
                 return
-
-            authorization = get_channel_authorization()
-            channel_managed = authorization is not None and channel not in {NotificationChannel.Web, NotificationChannel.WebAgent}
-            if channel_managed and authorization is not None:
-                is_channel_admin = authorization.is_admin(channel.value, source, str(userid))
 
             interaction_context = InteractionContext(
                 channel=channel,
@@ -709,6 +714,13 @@ class MessageChain(ChainBase):
         判断当前说话人是否允许使用 AI 助手。
 
         渠道管理员与具备 agent_chat 的成员可用；普通网页用户需具备独立的智能助手权限。
+
+        :param channel: 消息渠道
+        :param source: 渠道连接名称
+        :param userid: 当前发送者标识
+        :param is_channel_admin: 已复核的管理员标记
+        :param principal: 已复核的渠道成员权限快照
+        :return: 当前是否允许进入智能助手
         """
         if is_channel_admin is True:
             return True
@@ -750,6 +762,14 @@ class MessageChain(ChainBase):
     ) -> bool:
         """
         校验助手总开关与当前说话人访问权限，不可用时直接回复原因。
+
+        :param channel: 消息渠道
+        :param source: 渠道连接名称
+        :param userid: 当前发送者标识
+        :param username: 当前发送者显示名
+        :param original_chat_id: 回复目标会话
+        :param is_channel_admin: 已复核的管理员标记
+        :return: 是否允许继续处理助手输入
         """
         if not self.runtime_config.ai_agent_enable:
             self.post_message(
@@ -971,7 +991,7 @@ class MessageChain(ChainBase):
                 ):
                     self.post_message(Message(
                         channel=context.channel, source=context.source, userid=context.user_id,
-                        title=self._agent_access_denied, save_history=False,
+                        original_chat_id=context.original_chat_id, title=self._agent_access_denied, save_history=False,
                     ))
                     return False
                 return None
@@ -1016,6 +1036,7 @@ class MessageChain(ChainBase):
         *, original_chat_id: Optional[str] = None,
         conversation_type: str = "unknown",
         allow_plugin_input: bool = False,
+        has_agent_input: bool = False,
     ) -> bool:
         """
         在语音、传统交互和 Agent 执行前处理申请并统一检查渠道成员状态。
@@ -1024,6 +1045,7 @@ class MessageChain(ChainBase):
         仍只收到申请入口。已授权普通成员不能执行传统管理命令。
 
         :param allow_plugin_input: 调用方已排除回调、附件及 Web 聊天的插件专用纯文本标记
+        :param has_agent_input: 是否携带图片、语音或文件
         :return: 已处理授权控制或拒绝本次消息时返回 True
         """
         service = get_channel_authorization()
@@ -1055,6 +1077,7 @@ class MessageChain(ChainBase):
                 return self._handle_rule_admission(
                     service, channel, source, userid, username, text, value, callback_data, original_chat_id,
                     pending=member is None or member.status == "pending", admission=policy.admission,
+                    has_agent_input=has_agent_input,
                 )
             if (
                 member is None or member.status == "pending"
@@ -1063,7 +1086,7 @@ class MessageChain(ChainBase):
             if member is None or member.status != "approved":
                 pending = member is None or member.status == "pending"
                 can_use_agent = pending and self._rule_agent_allowed(
-                    service, config, str(userid), text, value, callback_data,
+                    service, config, str(userid), text, value, callback_data, has_agent_input,
                 )
                 if pending and self._handle_contextual_media(
                     service, channel, source, userid, username, text, value, bool(callback_data), original_chat_id,
@@ -1128,17 +1151,19 @@ class MessageChain(ChainBase):
     def _handle_rule_admission(
         self, service: ChannelAuthorizationService, channel: NotificationChannel, source: str,
         userid: Union[str, int], username: str, text: str, value: str, callback_data: Optional[str],
-        original_chat_id: Optional[str], *, pending: bool, admission: str,
+        original_chat_id: Optional[str], *, pending: bool, admission: str, has_agent_input: bool = False,
     ) -> bool:
         """
         为尚未批准的成员执行规则或开放准入。
 
         开放准入默认开放公共搜索、订阅和下载；公共助手对话由连接开关或规则授予。
+
+        :param has_agent_input: 是否携带图片、语音或文件
         """
         config = service.notification(channel.value, source)
         if pending:
             can_use_agent = self._rule_agent_allowed(
-                service, config, str(userid), text, value, callback_data,
+                service, config, str(userid), text, value, callback_data, has_agent_input,
             )
             if self._handle_contextual_media(
                 service, channel, source, userid, username, text, value, bool(callback_data), original_chat_id,
@@ -1163,26 +1188,42 @@ class MessageChain(ChainBase):
         text: str,
         value: str,
         callback_data: Optional[str],
+        has_agent_input: bool = False,
     ) -> bool:
-        """判断规则已授予助手能力时是否将当前文本或回调交给 Agent。"""
-        is_agent_callback = bool(callback_data or text.startswith("CALLBACK:")) and (
-            parse_agent_choice_callback(value) is not None
-        )
-        return "agent_chat" in service.context_scopes(config, userid) and (
-            is_agent_callback or self._can_offer_public_agent_reply(text, callback_data)
-        )
+        """
+        判断本次已获得助手准入的消息是否需要交给 Agent。
 
-    def _can_offer_public_agent_reply(self, text: str, callback_data: str | None) -> bool:
+        :param service: 当前渠道授权服务
+        :param config: 当前连接配置
+        :param userid: 当前发送者标识
+        :param text: 消息文本
+        :param value: 去掉回调前缀后的内容
+        :param callback_data: 平台结构化回调
+        :param has_agent_input: 是否携带图片、语音或文件
+        :return: 是否继续进入受控助手路由
+        """
+        if "agent_chat" not in service.context_scopes(config, userid):
+            return False
+        if callback_data or text.startswith("CALLBACK:"):
+            return parse_agent_choice_callback(value) is not None
+        return self._can_offer_public_agent_reply(text, callback_data, has_agent_input)
+
+    def _can_offer_public_agent_reply(self, text: str, callback_data: str | None, has_agent_input: bool = False) -> bool:
         """
         保留待审批成员可用的公共 Agent 查询入口，业务能力由 Agent 权限层检查。
 
         :param text: 当前用户输入
         :param callback_data: 平台结构化回调
+        :param has_agent_input: 是否携带图片、语音或文件
         :return: 当前输入是否可交给受控 Agent 路由
         """
         if not self.runtime_config.ai_agent_enable or callback_data or text.startswith("CALLBACK:"):
             return False
-        return self._has_ai_prefix(text) or (self.runtime_config.ai_agent_global and not text.startswith("/"))
+        return (
+            self._has_ai_prefix(text)
+            or is_agent_learning_command(text)
+            or (not text.startswith("/") and (has_agent_input or self.runtime_config.ai_agent_global))
+        )
 
     def _handle_contextual_media(
         self, service: ChannelAuthorizationService, channel: NotificationChannel, source: str,
@@ -1766,14 +1807,10 @@ class MessageChain(ChainBase):
         if not callback:
             return False
 
-        if not self._agent_chat_allowed(
-            context.channel, context.source, context.user_id, context.is_channel_admin,
+        if not self._ensure_agent_chat_available(
+            context.channel, context.source or "", context.user_id, context.username or "",
+            context.original_chat_id, context.is_channel_admin,
         ):
-            self.post_message(Message(
-                channel=context.channel, source=context.source, userid=context.user_id,
-                original_chat_id=context.original_chat_id, title=self._agent_access_denied,
-                save_history=False,
-            ))
             return False
 
         request_id, option_index = callback
