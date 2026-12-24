@@ -18,7 +18,6 @@ from app.application.history import (
     TransferHistoryRepository,
 )
 from app.application.history.registration import LocalEntryProbe, RegistrationScopeFactory
-from app.application.mediaserver_favorite import MediaServerFavoriteScopeFactory
 from app.application.messaging.chat import (
     AgentChatPersistenceService,
     AsyncAgentChatRepository,
@@ -52,6 +51,7 @@ from app.runtime.tasks import TaskRegistry
 from app.schemas.types import MediaSource
 
 if TYPE_CHECKING:
+    from app.application.mediaserverfavorite import MediaServerFavoriteScopeFactory
     from app.application.messaging.message import MessageHelper, MessageQueueManager
 
 

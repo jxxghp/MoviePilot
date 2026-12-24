@@ -8,7 +8,7 @@ from typing import Optional
 
 from sqlalchemy.orm import Session
 
-from app.application.mediaserver_favorite import (
+from app.application.mediaserverfavorite import (
     MediaServerFavoriteRecord,
     MediaServerFavoriteUnitOfWork,
 )

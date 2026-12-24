@@ -15,7 +15,7 @@ from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import sessionmaker
 
 from app.api.endpoints import mediaserver as mediaserver_endpoint
-from app.application.mediaserver_favorite import MediaServerFavoriteService
+from app.application.mediaserverfavorite import MediaServerFavoriteService
 from app.db.adapters.mediaserverfavorite import mediaserver_favorite_scope
 from app.db.base import Base
 from app.db.models.mediaserverfavorite import MediaServerFavorite

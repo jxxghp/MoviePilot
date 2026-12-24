@@ -252,6 +252,12 @@ and pass the flag only for an explicitly authorized repair.
 - Write boundary: Security-sensitive; create or revoke only through the authenticated /api/v1/mcp/keys API. Never insert keys, extend expiry, change ownership, or copy digests into login credentials.
 - Columns: `id`, `key_id`, `user_id`, `owner`, `name`, `key_prefix`, `secret_digest`, `read_only`, `scopes`, `created_at`, `expires_at`, `last_used_at`
 
+### `mediaserverfavorite`
+- Purpose: Stores per-user media-server item favorites keyed by immutable owner identity, server name, and item ID.
+- Useful queries: Checking or listing a user's favorited movies, series, seasons, or episodes across media servers.
+- Write boundary: Manage changes through the mediaserver favorite API endpoints so ownership and metadata snapshots stay valid.
+- Columns: `id`, `user_id`, `owner`, `server`, `server_type`, `item_id`, `item_type`, `media_type`, `title`, `year`, `link`, `use_cookies`, `created_at`
+
 ### `mediaserveritem`
 - Purpose: Stores the local index and canonical media identity projected from media-server libraries.
 - Useful queries: Checking library presence, server/library/path placement, and season information.

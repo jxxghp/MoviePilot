@@ -7,7 +7,7 @@ from typing import Optional
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
-from app.application.mediaserver_favorite import MediaServerFavoriteRecord
+from app.application.mediaserverfavorite import MediaServerFavoriteRecord
 from app.db.models.mediaserverfavorite import MediaServerFavorite
 
 
