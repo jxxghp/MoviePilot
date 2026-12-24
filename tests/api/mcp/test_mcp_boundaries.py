@@ -17,7 +17,8 @@ from sqlalchemy.orm import sessionmaker
 
 from app.api.dependencies import mcpkey as mcpkey_dependencies
 from app.api.dependencies.mcpkey import McpAccessPrincipal, validate_mcp_origin
-from app.api.endpoints import mcp, mcpkey
+from app.api.endpoints import mcp, mcpkey, workflow
+from app.api.response import COLLECTION_TOTAL_HEADER
 from app.application.mcp import load_api_schema
 from app.application.mcparguments import ApiArgumentError, canonical_api_arguments
 from app.application.mcpexecutor import McpApiExecutionError, McpApiExecutor
@@ -215,6 +216,38 @@ def test_mcp_parameter_contract_covers_defaults_and_rejections() -> None:
         canonical_api_arguments({"operation_id": "media.search", "title": "flat"}, schema)
     with pytest.raises((ApiArgumentError, ValueError)):
         canonical_api_arguments({"operation_id": "missing.operation"}, schema)
+
+
+@pytest.mark.asyncio
+async def test_mcp_workflow_list_preserves_v3_filters_and_projects_metadata() -> None:
+    """工作流工具保留 v3 筛选和分页，并仅投影状态与元数据。"""
+    entry = SimpleNamespace(
+        id=12,
+        name="Movie import",
+        description="Scheduled import",
+        trigger_type=None,
+        state="W",
+        run_count=3,
+        timer="0 * * * *",
+        event_type=None,
+        add_time=None,
+        last_time=None,
+        current_action=None,
+        context={"download_credentials": "private"},
+    )
+    query = SimpleNamespace(count=AsyncMock(return_value=7), list=AsyncMock(return_value=[entry]))
+    response = Response()
+    result = await workflow.query_workflows(
+        response=response, state="W", name="Movie", trigger_type="timer",
+        query=query, _=None, page=2, count=3,
+    )
+    filters = {"state": "W", "name": "Movie", "trigger_type": "timer"}
+    query.count.assert_awaited_once_with(**filters)
+    query.list.assert_awaited_once_with(**filters, page=2, count=3)
+    assert response.headers[COLLECTION_TOTAL_HEADER] == "7"
+    assert result[0]["id"] == 12
+    assert result[0]["trigger_type"] == "timer"
+    assert "context" not in result[0]
 
 
 def test_mcp_executor_headers_routes_collection_and_failures(monkeypatch: pytest.MonkeyPatch) -> None:
