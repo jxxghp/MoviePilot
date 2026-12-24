@@ -461,10 +461,16 @@ def _build_browse_item(cfg: EmbyBrowseConfig, raw: Mapping[str, Any]) -> Optiona
     :return: 统一轻量卡片模型；缺少标识或名称时返回 None
     """
     item_id = str(raw.get("Id") or "").strip()
+    item_type = str(raw.get("Type") or "Movie")
     title = str(raw.get("Name") or "").strip()
+    if not title and item_type == "Season":
+        # 部分服务器（如绿联）的季条目 Name 为空，仅提供 IndexNumber，
+        # 用季号兜底生成标题，避免季列表被过滤为空导致详情页无法展开。
+        season_index = raw.get("IndexNumber")
+        if isinstance(season_index, int):
+            title = f"第 {season_index} 季"
     if not item_id or not title:
         return None
-    item_type = str(raw.get("Type") or "Movie")
     poster, backdrop, thumb = _resolve_images(cfg, raw)
     raw_user_data = raw.get("UserData")
     user_data: Mapping[str, Any] = raw_user_data if isinstance(raw_user_data, Mapping) else {}
