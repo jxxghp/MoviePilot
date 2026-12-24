@@ -6,7 +6,7 @@
   "repeat": 3,
   "targets": {
     "app.startup.lifecycle": {
-      "loaded_app_module_count": 609,
+      "loaded_app_module_count": 614,
       "max_ms": 1188.789,
       "median_ms": 1108.286,
       "min_ms": 1096.366,
@@ -17,7 +17,7 @@
       ]
     },
     "app.factory": {
-      "loaded_app_module_count": 620,
+      "loaded_app_module_count": 625,
       "max_ms": 1263.605,
       "median_ms": 1143.744,
       "min_ms": 1113.309,
@@ -28,7 +28,7 @@
       ]
     },
     "app.main": {
-      "loaded_app_module_count": 622,
+      "loaded_app_module_count": 627,
       "max_ms": 1204.81,
       "median_ms": 1181.071,
       "min_ms": 1179.265,

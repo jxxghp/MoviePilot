@@ -681,6 +681,7 @@ def test_v1_model_free_routes_match_audited_native_allowlist():
         ("/plugin/file/{plugin_id}/{filepath:path}", "plugin_static_file"),
         ("/storage/download", "download"),
         ("/storage/image", "image"),
+        ("/mcp", "delete_mcp_session"),
     }
     actual_routes = {
         (path, route.name)

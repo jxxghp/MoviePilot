@@ -10,14 +10,15 @@ from __future__ import annotations
 import json
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import Depends, Request
 from fastapi.responses import JSONResponse, Response
 
 from app.api.dependencies.mcpkey import MCP_KEY_CACHE_HEADERS, McpAccessPrincipal, verify_mcp_access
-from app.api.response import RAW_RESPONSE_OPENAPI_KEY
+from app.api.response import RAW_RESPONSE_OPENAPI_KEY, ResponseAPIRouter
 from app.application.mcp import MCP_SESSION_ID_HEADER, McpService
+from app.schemas.mcp import McpJsonRpcResponse as _SchemaMcpJsonRpcResponse
 
-router = APIRouter()
+router = ResponseAPIRouter()
 _MCP_SERVICE = McpService()
 
 
@@ -45,7 +46,7 @@ def _jsonrpc_error(request_id: str | int | None, code: int, message: str) -> JSO
     "",
     summary="MoviePilot MCP JSON-RPC 入口",
     response_class=JSONResponse,
-    response_model=None,
+    response_model=_SchemaMcpJsonRpcResponse,
     openapi_extra={RAW_RESPONSE_OPENAPI_KEY: True},
 )
 async def mcp_jsonrpc(
