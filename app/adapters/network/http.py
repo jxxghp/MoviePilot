@@ -1603,6 +1603,7 @@ class AsyncRequestUtils:
         max_keepalive_connections: int = _DEFAULT_MAX_KEEPALIVE_CONNECTIONS,
         max_connections: int = _DEFAULT_MAX_CONNECTIONS,
         keepalive_expiry: int = _DEFAULT_KEEPALIVE_EXPIRY,
+        use_shared_transport: bool = True,
     ):
         """
         配置异步 HTTP 客户端选项，外部传入的客户端由调用方管理。
@@ -1627,6 +1628,7 @@ class AsyncRequestUtils:
         :param max_keepalive_connections: 共享 AsyncHTTPTransport 的最大 keep-alive 连接数
         :param max_connections: 共享 AsyncHTTPTransport 的最大连接数
         :param keepalive_expiry: 共享 AsyncHTTPTransport 的 keep-alive 连接过期时间（秒）
+        :param use_shared_transport: 是否复用宿主连接池；关闭时由单次请求客户端读取环境代理并自行释放连接
         """
         self._proxies = self._convert_proxies_for_httpx(proxies)
         self._client = client
@@ -1638,6 +1640,7 @@ class AsyncRequestUtils:
         self._max_keepalive_connections = max_keepalive_connections
         self._max_connections = max_connections
         self._keepalive_expiry = keepalive_expiry
+        self._use_shared_transport = use_shared_transport
         if not content_type:
             content_type = "application/x-www-form-urlencoded; charset=UTF-8"
         if headers:
@@ -1905,6 +1908,28 @@ class AsyncRequestUtils:
                 raise
             return None
 
+    def _shared_transport(
+        self, verify: _VerifySetting, http2: bool,
+    ) -> Optional[httpx2.AsyncHTTPTransport]:
+        """
+        按请求配置选择连接池。需要沿用环境代理路由的客户端可使用请求独占连接。
+
+        :param verify: 本次请求的证书校验配置
+        :param http2: 本次请求是否启用 HTTP/2
+        :return: 当前事件循环的连接池；禁用复用时为空
+        """
+        if not self._use_shared_transport:
+            return None
+        return _get_shared_async_transport(
+            proxy=self._proxies,
+            verify=verify,
+            http2=http2,
+            trust_env=self._trust_env,
+            max_keepalive_connections=self._max_keepalive_connections,
+            max_connections=self._max_connections,
+            keepalive_expiry=self._keepalive_expiry,
+        )
+
     async def _dispatch_request(
         self, http2: bool, cookies_dict: Optional[dict[str, Any]], method: str, url: str,
         raise_exception: bool, verify: Optional[_VerifySetting] = None, **kwargs: Any
@@ -1916,15 +1941,7 @@ class AsyncRequestUtils:
         # AsyncClient 持有的 cookie jar 仅存活于本次请求 lifecycle，
         # 既复用握手又彻底避免 jar 跨调用累积。
         request_verify = self._verify if verify is None else verify
-        transport = _get_shared_async_transport(
-            proxy=self._proxies,
-            verify=request_verify,
-            http2=http2,
-            trust_env=self._trust_env,
-            max_keepalive_connections=self._max_keepalive_connections,
-            max_connections=self._max_connections,
-            keepalive_expiry=self._keepalive_expiry,
-        )
+        transport = self._shared_transport(request_verify, http2)
         if transport is not None:
             # 用 _NonClosingTransportProxy 包装共享 transport，吞掉 AsyncClient.__aexit__
             # 传播下来的 transport.__aexit__，避免每次 async with 退出都把共享连接池清空。
@@ -1938,7 +1955,7 @@ class AsyncRequestUtils:
                     client, method, url, raise_exception, **kwargs
                 )
 
-        # 兜底：没有运行中的事件循环时，临时客户端走完即关
+        # 不复用连接池时，临时客户端随本次请求关闭。
         async with httpx2.AsyncClient(
             http2=http2,
             proxy=self._proxies,
@@ -2192,15 +2209,7 @@ class AsyncRequestUtils:
                     if cookies_dict is not None:
                         kwargs.setdefault("cookies", cookies_dict)
                 else:
-                    transport = _get_shared_async_transport(
-                        proxy=self._proxies,
-                        verify=verify,
-                        http2=use_http2,
-                        trust_env=self._trust_env,
-                        max_keepalive_connections=self._max_keepalive_connections,
-                        max_connections=self._max_connections,
-                        keepalive_expiry=self._keepalive_expiry,
-                    )
+                    transport = self._shared_transport(verify, use_http2)
                     if transport is not None:
                         client = await stack.enter_async_context(
                             httpx2.AsyncClient(
