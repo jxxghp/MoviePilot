@@ -822,3 +822,65 @@ def test_failed_pending_root_scan_retry_keeps_pending(
 
     assert result is False
     assert client._pending_library_refresh is True
+
+
+def test_pending_root_scan_retry_replaces_fallback_scan_in_same_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    待补刷与本次 fallback 同处一次调用时只发起一次整库扫描。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "")
+    post = Mock(return_value=_Response(204))
+    request = _patch_request(monkeypatch, post=post)
+    request.get_res.return_value = _Response(200, [{"Key": "RefreshLibrary", "State": "Running"}])
+    items = [RefreshMediaItem(title="不存在的剧", year=2026, type=MediaType.TV)]
+
+    client.refresh_library_by_items(items)
+    assert client._pending_library_refresh is True
+
+    request.get_res.return_value = _Response(200, [])
+
+    result = client.refresh_library_by_items(items)
+
+    assert result is True
+    assert client._pending_library_refresh is False
+    urls = [call.args[0] for call in post.call_args_list]
+    assert urls.count("http://jellyfin.local:8096/Library/Refresh") == 1
+
+
+def test_pending_root_scan_retry_gives_up_after_max_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    补刷整库扫描连续失败达到上限后放弃待补刷标记，不再发起整库扫描。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "")
+    post = Mock(return_value=_Response(204))
+    request = _patch_request(monkeypatch, post=post)
+    request.get_res.return_value = _Response(200, [{"Key": "RefreshLibrary", "State": "Running"}])
+    client.refresh_library_by_items([
+        RefreshMediaItem(title="不存在的剧", year=2026, type=MediaType.TV),
+    ])
+    assert client._pending_library_refresh is True
+
+    _patch_series_id(client, monkeypatch, "series-1")
+    request.get_res.return_value = _Response(200, [])
+    post.return_value = None
+    max_attempts = client._PENDING_LIBRARY_REFRESH_MAX_ATTEMPTS
+    for attempt in range(max_attempts):
+        result = client.refresh_library_by_items([
+            RefreshMediaItem(title="妄想学生会", year=2026, type=MediaType.TV),
+        ])
+        assert result is False
+        assert client._pending_library_refresh is (attempt < max_attempts - 1)
+
+    url = "http://jellyfin.local:8096/Library/Refresh"
+    assert [call.args[0] for call in post.call_args_list].count(url) == max_attempts
+
+    client.refresh_library_by_items([
+        RefreshMediaItem(title="妄想学生会", year=2026, type=MediaType.TV),
+    ])
+    assert [call.args[0] for call in post.call_args_list].count(url) == max_attempts

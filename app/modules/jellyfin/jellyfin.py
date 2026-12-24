@@ -136,6 +136,8 @@ class Jellyfin:
     user: Optional[Union[str, int]] = None
     # 扫描任务运行期间跳过的整库扫描，待任务空闲后补刷一次。
     _pending_library_refresh = False
+    _pending_library_refresh_attempts = 0
+    _PENDING_LIBRARY_REFRESH_MAX_ATTEMPTS = 3
     # 删除后无法反查条目；缓存按服务器隔离，并限制容量和存活时间。
     _webhook_paths = MemoryBackend(maxsize=10000, ttl=30 * 24 * 60 * 60)
     _webhook_path_region = "jellyfin.webhook.paths"
@@ -1498,15 +1500,6 @@ class Jellyfin:
             return False
         logger.info("开始刷新Jellyfin媒体库条目...")
         success = True
-        if self._pending_library_refresh:
-            if self.__is_library_scan_running():
-                logger.info("Jellyfin 仍在扫描媒体库，延后补刷整库扫描")
-            else:
-                logger.info("Jellyfin 扫描已结束，补刷此前跳过的整库扫描")
-                if self.refresh_root_library():
-                    self._pending_library_refresh = False
-                else:
-                    success = False
         nfo_saver = self.__jellyfin_nfo_saver_state()
         if nfo_saver is None:
             replace_metadata = False
@@ -1530,15 +1523,38 @@ class Jellyfin:
         for item_id in item_ids:
             refreshed = self.__refresh_jellyfin_item(item_id, replace_metadata=replace_metadata)
             success = bool(refreshed) and success
-        if fallback_root:
+        if fallback_root or self._pending_library_refresh:
             if self.__is_library_scan_running():
-                self._pending_library_refresh = True
-                logger.info("Jellyfin 正在扫描媒体库，跳过重复的整库扫描请求")
+                if fallback_root:
+                    self._pending_library_refresh = True
+                    logger.info("Jellyfin 正在扫描媒体库，跳过重复的整库扫描请求")
+                else:
+                    logger.info("Jellyfin 仍在扫描媒体库，延后补刷整库扫描")
             else:
-                logger.warning("存在无法定位到 Jellyfin 条目的刷新请求，退回整库扫描")
-                success = bool(self.refresh_root_library()) and success
+                if fallback_root:
+                    logger.warning("存在无法定位到 Jellyfin 条目的刷新请求，退回整库扫描")
+                else:
+                    logger.info("Jellyfin 扫描已结束，补刷此前跳过的整库扫描")
+                if self.refresh_root_library():
+                    self._pending_library_refresh = False
+                    self._pending_library_refresh_attempts = 0
+                else:
+                    success = False
+                    self.__record_pending_library_refresh_failure()
         logger.info("Jellyfin媒体库条目刷新完成")
         return success
+
+    def __record_pending_library_refresh_failure(self) -> None:
+        """
+        记录补刷整库扫描失败次数，超过上限后放弃待补刷标记，避免无限重试。
+        """
+        self._pending_library_refresh_attempts += 1
+        if self._pending_library_refresh_attempts >= self._PENDING_LIBRARY_REFRESH_MAX_ATTEMPTS:
+            logger.error("补刷Jellyfin整库扫描连续失败，放弃待补刷请求")
+            self._pending_library_refresh = False
+            self._pending_library_refresh_attempts = 0
+            return
+        self._pending_library_refresh = True
 
     def __refresh_jellyfin_item(self, item_id: str, *, replace_metadata: bool = True) -> bool:
         """
