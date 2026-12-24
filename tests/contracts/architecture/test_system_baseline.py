@@ -62,7 +62,7 @@ def test_dockerfile_keeps_system_refresh_and_payload_cache_boundaries() -> None:
     dockerfile = (ROOT / "docker" / "Dockerfile").read_text(encoding="utf-8")
     final_stage = dockerfile[dockerfile.index("FROM prepare_package AS final") :]
 
-    venv_copy = final_stage.index("COPY --from=prepare_venv ${VENV_PATH} ${VENV_PATH}")
+    venv_copy = final_stage.index("COPY --from=prepare_venv --chmod=777 ${VENV_PATH} ${VENV_PATH}")
     refresh_arg = final_stage.index('ARG MOVIEPILOT_SYSTEM_REFRESH_ID=""')
     stamp = final_stage.index("COPY docker/system-baseline /etc/moviepilot/system-baseline")
     upgrade = final_stage.index("upgrade; \\")
