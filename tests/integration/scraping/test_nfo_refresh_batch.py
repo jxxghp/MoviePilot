@@ -249,16 +249,45 @@ def test_submit_mediaserver_refresh_resets_schedule_after_dispatch_failure(
     async_run_module.assert_awaited_once_with("mediaserver_refresh_items", items=items)
 
 
-def test_flush_mediaserver_refresh_logs_failure_and_releases_schedule(
+def test_flush_mediaserver_refresh_requeues_pending_and_schedules_retry(
     scraping_chain: ScrapingChain,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    模块调度异常时记录日志、释放调度标记并保留后续提交能力。
+    模块调度异常时回填未提交请求，并在退避后重新调度成功。
     """
-    async_run_module = AsyncMock(side_effect=RuntimeError("refresh failed"))
+    async_run_module = AsyncMock(side_effect=[RuntimeError("refresh failed"), None])
     monkeypatch.setattr(scraping_chain, "async_run_module", async_run_module)
     monkeypatch.setattr(scraping_module, "MEDIASERVER_REFRESH_COALESCE_SECONDS", 0)
+    monkeypatch.setattr(scraping_module, "MEDIASERVER_REFRESH_RETRY_DELAY_SECONDS", 0)
+    submitted = []
+
+    class _TaskRegistry:
+        """
+        暂存提交的协程，便于断言后显式运行重试任务。
+        """
+
+        def submit_threadsafe(self, coroutine, *, loop, owner):
+            """
+            记录提交的协程并校验任务归属。
+            """
+            assert owner == "chain.scraping.mediaserver_refresh"
+            submitted.append(coroutine)
+
+    class _LoopRegistry:
+        """
+        提供最小的事件循环占位对象。
+        """
+
+        @staticmethod
+        def require():
+            """
+            返回非空循环占位。
+            """
+            return object()
+
+    monkeypatch.setattr(scraping_module, "get_task_registry", lambda: _TaskRegistry())
+    monkeypatch.setattr(scraping_module, "main_loop_registry", _LoopRegistry())
     items = [RefreshMediaItem(title="Avatar", year="2009", type=MediaType.MOVIE, target_path=Path("/movies/Avatar"))]
     with scraping_chain._mediaserver_refresh_lock:
         scraping_chain._mediaserver_refresh_pending.extend(items)
@@ -266,18 +295,55 @@ def test_flush_mediaserver_refresh_logs_failure_and_releases_schedule(
 
     asyncio.run(scraping_chain._flush_mediaserver_refresh())
 
-    async_run_module.assert_awaited_once_with("mediaserver_refresh_items", items=items)
-    assert scraping_chain._mediaserver_refresh_flush_scheduled is False
+    assert scraping_chain._mediaserver_refresh_pending == items
+    assert scraping_chain._mediaserver_refresh_retry_count == 1
+    assert scraping_chain._mediaserver_refresh_flush_scheduled is True
+    assert len(submitted) == 1
+
+    asyncio.run(submitted[0])
+
+    assert async_run_module.await_count == 2
     assert scraping_chain._mediaserver_refresh_pending == []
+    assert scraping_chain._mediaserver_refresh_retry_count == 0
+    assert scraping_chain._mediaserver_refresh_flush_scheduled is False
 
 
-def test_flush_mediaserver_refresh_releases_schedule_on_cancel(
+def test_flush_mediaserver_refresh_cancelled_keeps_pending_and_schedules_retry(
     scraping_chain: ScrapingChain,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    刷新任务被取消时释放调度标记并保留尚未提交的请求。
+    刷新任务被取消时保留尚未提交的请求，并在退避后重新调度。
     """
+    monkeypatch.setattr(scraping_module, "MEDIASERVER_REFRESH_RETRY_DELAY_SECONDS", 0)
+    submitted = []
+
+    class _TaskRegistry:
+        """
+        暂存提交的协程，便于断言重试已被调度。
+        """
+
+        def submit_threadsafe(self, coroutine, *, loop, owner):
+            """
+            记录提交的协程并校验任务归属。
+            """
+            assert owner == "chain.scraping.mediaserver_refresh"
+            submitted.append(coroutine)
+
+    class _LoopRegistry:
+        """
+        提供最小的事件循环占位对象。
+        """
+
+        @staticmethod
+        def require():
+            """
+            返回非空循环占位。
+            """
+            return object()
+
+    monkeypatch.setattr(scraping_module, "get_task_registry", lambda: _TaskRegistry())
+    monkeypatch.setattr(scraping_module, "main_loop_registry", _LoopRegistry())
     items = [RefreshMediaItem(title="Avatar", year="2009", type=MediaType.MOVIE, target_path=Path("/movies/Avatar"))]
     with scraping_chain._mediaserver_refresh_lock:
         scraping_chain._mediaserver_refresh_pending.extend(items)
@@ -297,5 +363,60 @@ def test_flush_mediaserver_refresh_releases_schedule_on_cancel(
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(scraping_chain._flush_mediaserver_refresh())
 
-    assert scraping_chain._mediaserver_refresh_flush_scheduled is False
     assert scraping_chain._mediaserver_refresh_pending == items
+    assert scraping_chain._mediaserver_refresh_retry_count == 1
+    assert scraping_chain._mediaserver_refresh_flush_scheduled is True
+    assert len(submitted) == 1
+    submitted[0].close()
+
+
+def test_flush_mediaserver_refresh_drops_pending_after_max_retries(
+    scraping_chain: ScrapingChain,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    连续失败达到重试上限后丢弃待提交请求，不再调度刷新任务。
+    """
+    async_run_module = AsyncMock(side_effect=RuntimeError("refresh failed"))
+    monkeypatch.setattr(scraping_chain, "async_run_module", async_run_module)
+    monkeypatch.setattr(scraping_module, "MEDIASERVER_REFRESH_COALESCE_SECONDS", 0)
+    submitted = []
+
+    class _TaskRegistry:
+        """
+        记录本不该再次出现的刷新任务提交。
+        """
+
+        def submit_threadsafe(self, coroutine, *, loop, owner):
+            """
+            记录提交的协程并校验任务归属。
+            """
+            assert owner == "chain.scraping.mediaserver_refresh"
+            submitted.append(coroutine)
+
+    class _LoopRegistry:
+        """
+        提供最小的事件循环占位对象。
+        """
+
+        @staticmethod
+        def require():
+            """
+            返回非空循环占位。
+            """
+            return object()
+
+    monkeypatch.setattr(scraping_module, "get_task_registry", lambda: _TaskRegistry())
+    monkeypatch.setattr(scraping_module, "main_loop_registry", _LoopRegistry())
+    items = [RefreshMediaItem(title="Avatar", year="2009", type=MediaType.MOVIE, target_path=Path("/movies/Avatar"))]
+    with scraping_chain._mediaserver_refresh_lock:
+        scraping_chain._mediaserver_refresh_pending.extend(items)
+        scraping_chain._mediaserver_refresh_flush_scheduled = True
+        scraping_chain._mediaserver_refresh_retry_count = scraping_module.MEDIASERVER_REFRESH_MAX_RETRIES
+
+    asyncio.run(scraping_chain._flush_mediaserver_refresh())
+
+    assert scraping_chain._mediaserver_refresh_pending == []
+    assert scraping_chain._mediaserver_refresh_flush_scheduled is False
+    assert scraping_chain._mediaserver_refresh_retry_count == 0
+    assert submitted == []

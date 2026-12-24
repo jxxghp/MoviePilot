@@ -247,6 +247,9 @@ _NFO_REFRESH_BATCH: ContextVar[Optional[_NfoRefreshBatch]] = ContextVar(
 
 # 同一批整理会逐文件提交条目刷新，短窗口内合并后再通知媒体服务器。
 MEDIASERVER_REFRESH_COALESCE_SECONDS = 5.0
+# 合并提交失败或被取消时回填请求并退避重试，超过次数后丢弃。
+MEDIASERVER_REFRESH_RETRY_DELAY_SECONDS = 30.0
+MEDIASERVER_REFRESH_MAX_RETRIES = 2
 
 
 def _with_nfo_refresh_batch(func: Callable[..., None]) -> Callable[..., None]:
@@ -467,6 +470,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         ] = set()
         self._mediaserver_refresh_lock = Lock()
         self._mediaserver_refresh_flush_scheduled = False
+        self._mediaserver_refresh_retry_count = 0
 
     def on_config_changed(self) -> None:
         """
@@ -615,27 +619,26 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             item.episode,
         )
 
-    def _submit_mediaserver_refresh(self, items: list[RefreshMediaItem]) -> None:
+    def _enqueue_mediaserver_refresh_locked(self, items: list[RefreshMediaItem]) -> None:
         """
-        将条目级媒体服务器刷新请求并入短窗口合并队列。
-
-        同一批整理会逐文件提交刷新请求，合并后再通知媒体服务器，避免连续触发整库扫描。
+        在已持有刷新队列锁的前提下追加去重后的待提交请求。
 
         :param items: 本批次成功写入 NFO 的媒体刷新请求列表
         """
-        if not items:
-            return
-        with self._mediaserver_refresh_lock:
-            for item in items:
-                key = self._mediaserver_refresh_item_key(item)
-                if key in self._mediaserver_refresh_pending_keys:
-                    continue
-                self._mediaserver_refresh_pending_keys.add(key)
-                self._mediaserver_refresh_pending.append(item)
-            if self._mediaserver_refresh_flush_scheduled:
-                return
-            self._mediaserver_refresh_flush_scheduled = True
-        coroutine = self._flush_mediaserver_refresh()
+        for item in items:
+            key = self._mediaserver_refresh_item_key(item)
+            if key in self._mediaserver_refresh_pending_keys:
+                continue
+            self._mediaserver_refresh_pending_keys.add(key)
+            self._mediaserver_refresh_pending.append(item)
+
+    def _start_mediaserver_refresh_flush(self, delay: float) -> None:
+        """
+        提交刷新任务；任务登记器不可用时保留请求，由下一次提交重新调度。
+
+        :param delay: 提交前等待的秒数
+        """
+        coroutine = self._flush_mediaserver_refresh(delay)
         try:
             get_task_registry().submit_threadsafe(
                 coroutine,
@@ -648,12 +651,62 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 self._mediaserver_refresh_flush_scheduled = False
             logger.warning(f"提交媒体服务器条目刷新任务失败：{err}")
 
-    async def _flush_mediaserver_refresh(self) -> None:
+    def _submit_mediaserver_refresh(self, items: list[RefreshMediaItem]) -> None:
+        """
+        将条目级媒体服务器刷新请求并入短窗口合并队列。
+
+        同一批整理会逐文件提交刷新请求，合并后再通知媒体服务器，避免连续触发整库扫描。
+
+        :param items: 本批次成功写入 NFO 的媒体刷新请求列表
+        """
+        if not items:
+            return
+        with self._mediaserver_refresh_lock:
+            self._enqueue_mediaserver_refresh_locked(items)
+            if self._mediaserver_refresh_flush_scheduled:
+                return
+            self._mediaserver_refresh_flush_scheduled = True
+        self._start_mediaserver_refresh_flush(MEDIASERVER_REFRESH_COALESCE_SECONDS)
+
+    def _retry_mediaserver_refresh(self, items: list[RefreshMediaItem], reason: str) -> None:
+        """
+        回填未成功提交的刷新请求，并在重试额度内退避重试，超限后丢弃。
+
+        :param items: 已从待提交队列取走但未成功提交的媒体刷新请求列表
+        :param reason: 本次失败原因，用于日志
+        """
+        retry = False
+        with self._mediaserver_refresh_lock:
+            self._mediaserver_refresh_flush_scheduled = False
+            self._enqueue_mediaserver_refresh_locked(items)
+            if self._mediaserver_refresh_pending:
+                if self._mediaserver_refresh_retry_count >= MEDIASERVER_REFRESH_MAX_RETRIES:
+                    logger.error(
+                        f"刷新媒体服务器条目失败（{reason}），已达重试上限，"
+                        f"丢弃 {len(self._mediaserver_refresh_pending)} 个请求"
+                    )
+                    self._mediaserver_refresh_pending = []
+                    self._mediaserver_refresh_pending_keys.clear()
+                    self._mediaserver_refresh_retry_count = 0
+                else:
+                    self._mediaserver_refresh_retry_count += 1
+                    self._mediaserver_refresh_flush_scheduled = True
+                    retry = True
+        if retry:
+            self._start_mediaserver_refresh_flush(MEDIASERVER_REFRESH_RETRY_DELAY_SECONDS)
+
+    async def _flush_mediaserver_refresh(
+            self,
+            delay: float = MEDIASERVER_REFRESH_COALESCE_SECONDS,
+    ) -> None:
         """
         合并窗口结束后，一次提交窗口内累计的媒体服务器条目刷新请求。
+
+        :param delay: 等待秒数，重试时使用退避间隔
         """
+        items: Optional[list[RefreshMediaItem]] = None
         try:
-            await asyncio.sleep(MEDIASERVER_REFRESH_COALESCE_SECONDS)
+            await asyncio.sleep(delay)
             with self._mediaserver_refresh_lock:
                 items = self._mediaserver_refresh_pending
                 self._mediaserver_refresh_pending = []
@@ -662,14 +715,14 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             if not items:
                 return
             await self.async_run_module("mediaserver_refresh_items", items=items)
-        except asyncio.CancelledError:
             with self._mediaserver_refresh_lock:
-                self._mediaserver_refresh_flush_scheduled = False
+                self._mediaserver_refresh_retry_count = 0
+        except asyncio.CancelledError:
+            self._retry_mediaserver_refresh(items or [], "任务已取消")
             raise
         except Exception as err:
-            with self._mediaserver_refresh_lock:
-                self._mediaserver_refresh_flush_scheduled = False
             logger.error(f"刷新媒体服务器条目失败：{err}")
+            self._retry_mediaserver_refresh(items or [], str(err))
 
     def _save_file(
             self, fileitem: _SchemaFileItem, path: Path, content: Union[bytes, str]
