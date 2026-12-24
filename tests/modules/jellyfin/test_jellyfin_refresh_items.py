@@ -374,6 +374,62 @@ def test_season_episode_fallback_miss_falls_back_to_root(monkeypatch: pytest.Mon
     assert post.call_args.args[0] == "http://jellyfin.local:8096/Library/Refresh"
 
 
+@pytest.mark.parametrize("state", ["Running", "Cancelling"])
+def test_busy_library_scan_skips_root_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+) -> None:
+    """
+    扫描媒体库任务正在运行或取消中时，不重复触发整库扫描请求。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_series_unique(client, monkeypatch, True)
+    _patch_items(monkeypatch, _typed_series_items())
+    post = Mock(return_value=_Response(204))
+    request = _patch_request(monkeypatch, post=post)
+    request.get_res.return_value = _Response(
+        200,
+        [{"Key": "RefreshLibrary", "State": state}],
+    )
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2, episode=99,
+            target_path=Path(f"{SEASON2_DIR}/妄想学生会 S02E99 - 1080p.mkv"),
+        ),
+    ])
+
+    assert result is True
+    post.assert_not_called()
+
+
+def test_library_scan_state_unavailable_still_falls_back_to_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    无法读取计划任务状态时仍走原有整库扫描兜底。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "series-1")
+    _patch_series_unique(client, monkeypatch, True)
+    _patch_items(monkeypatch, _typed_series_items())
+    post = Mock(return_value=_Response(204))
+    request = _patch_request(monkeypatch, post=post)
+    request.get_res.return_value = None
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(
+            title="妄想学生会", year=2026, type=MediaType.TV, season=2, episode=99,
+            target_path=Path(f"{SEASON2_DIR}/妄想学生会 S02E99 - 1080p.mkv"),
+        ),
+    ])
+
+    assert result is True
+    post.assert_called_once()
+    assert post.call_args.args[0] == "http://jellyfin.local:8096/Library/Refresh"
+
+
 def test_ambiguous_series_skips_season_episode_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     同名同年剧集条目不唯一时跳过季集号兜底，退回整库扫描。
@@ -687,3 +743,164 @@ def test_refresh_never_sets_replace_all_images(monkeypatch: pytest.MonkeyPatch) 
 
     for call in post.call_args_list:
         assert call.kwargs["params"]["ReplaceAllImages"] == "false"
+
+
+def test_skipped_root_scan_is_retried_after_scan_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    扫描期间跳过的整库扫描，在任务空闲后的下一次刷新补刷一次并清除标记。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "")
+    post = Mock(return_value=_Response(204))
+    request = _patch_request(monkeypatch, post=post)
+    request.get_res.return_value = _Response(200, [{"Key": "RefreshLibrary", "State": "Running"}])
+
+    client.refresh_library_by_items([
+        RefreshMediaItem(title="不存在的剧", year=2026, type=MediaType.TV),
+    ])
+
+    assert client._pending_library_refresh is True
+    post.assert_not_called()
+
+    _patch_series_id(client, monkeypatch, "series-1")
+    request.get_res.return_value = _Response(200, [])
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(title="妄想学生会", year=2026, type=MediaType.TV),
+    ])
+
+    assert result is True
+    assert client._pending_library_refresh is False
+    urls = [call.args[0] for call in post.call_args_list]
+    assert urls.count("http://jellyfin.local:8096/Library/Refresh") == 1
+
+
+def test_skipped_root_scan_stays_pending_while_scan_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    扫描任务持续运行时保持待补刷标记，不触发整库扫描。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "")
+    post = Mock(return_value=_Response(204))
+    request = _patch_request(monkeypatch, post=post)
+    request.get_res.return_value = _Response(200, [{"Key": "RefreshLibrary", "State": "Running"}])
+    items = [RefreshMediaItem(title="不存在的剧", year=2026, type=MediaType.TV)]
+
+    client.refresh_library_by_items(items)
+    client.refresh_library_by_items(items)
+
+    assert client._pending_library_refresh is True
+    post.assert_not_called()
+
+
+def test_failed_pending_root_scan_retry_keeps_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    补刷整库扫描失败时保留待补刷标记，供后续刷新再次尝试。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "")
+    post = Mock(return_value=_Response(204))
+    request = _patch_request(monkeypatch, post=post)
+    request.get_res.return_value = _Response(200, [{"Key": "RefreshLibrary", "State": "Running"}])
+    client.refresh_library_by_items([
+        RefreshMediaItem(title="不存在的剧", year=2026, type=MediaType.TV),
+    ])
+
+    _patch_series_id(client, monkeypatch, "series-1")
+    request.get_res.return_value = _Response(200, [])
+    post.return_value = None
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(title="妄想学生会", year=2026, type=MediaType.TV),
+    ])
+
+    assert result is False
+    assert client._pending_library_refresh is True
+
+
+def test_pending_root_scan_retry_replaces_fallback_scan_in_same_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    待补刷与本次 fallback 同处一次调用时只发起一次整库扫描。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "")
+    post = Mock(return_value=_Response(204))
+    request = _patch_request(monkeypatch, post=post)
+    request.get_res.return_value = _Response(200, [{"Key": "RefreshLibrary", "State": "Running"}])
+    items = [RefreshMediaItem(title="不存在的剧", year=2026, type=MediaType.TV)]
+
+    client.refresh_library_by_items(items)
+    assert client._pending_library_refresh is True
+
+    request.get_res.return_value = _Response(200, [])
+
+    result = client.refresh_library_by_items(items)
+
+    assert result is True
+    assert client._pending_library_refresh is False
+    urls = [call.args[0] for call in post.call_args_list]
+    assert urls.count("http://jellyfin.local:8096/Library/Refresh") == 1
+
+
+def test_pending_root_scan_retry_gives_up_after_max_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    补刷整库扫描连续失败达到上限后放弃待补刷标记，不再发起整库扫描。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "")
+    post = Mock(return_value=_Response(204))
+    request = _patch_request(monkeypatch, post=post)
+    request.get_res.return_value = _Response(200, [{"Key": "RefreshLibrary", "State": "Running"}])
+    client.refresh_library_by_items([
+        RefreshMediaItem(title="不存在的剧", year=2026, type=MediaType.TV),
+    ])
+    assert client._pending_library_refresh is True
+
+    _patch_series_id(client, monkeypatch, "series-1")
+    request.get_res.return_value = _Response(200, [])
+    post.return_value = None
+    max_attempts = client._PENDING_LIBRARY_REFRESH_MAX_ATTEMPTS
+    for attempt in range(max_attempts):
+        result = client.refresh_library_by_items([
+            RefreshMediaItem(title="妄想学生会", year=2026, type=MediaType.TV),
+        ])
+        assert result is False
+        assert client._pending_library_refresh is (attempt < max_attempts - 1)
+
+    url = "http://jellyfin.local:8096/Library/Refresh"
+    assert [call.args[0] for call in post.call_args_list].count(url) == max_attempts
+
+    client.refresh_library_by_items([
+        RefreshMediaItem(title="妄想学生会", year=2026, type=MediaType.TV),
+    ])
+    assert [call.args[0] for call in post.call_args_list].count(url) == max_attempts
+
+
+def test_fallback_scan_failure_marks_pending_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    整库扫描兜底失败时记录待补刷标记并累计失败次数。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "")
+    post = Mock(return_value=None)
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(title="不存在的剧", year=2026, type=MediaType.TV),
+    ])
+
+    assert result is False
+    assert client._pending_library_refresh is True
+    assert client._pending_library_refresh_attempts == 1
