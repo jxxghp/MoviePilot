@@ -18,6 +18,7 @@ from app.application.history import (
     TransferHistoryRepository,
 )
 from app.application.history.registration import LocalEntryProbe, RegistrationScopeFactory
+from app.application.mediaserver_favorite import MediaServerFavoriteScopeFactory
 from app.application.outbox import AsyncOutboxDispatchStore, AsyncOutboxStager
 from app.application.plugin.data import PluginDataQueryRepository
 from app.application.rules import AsyncRuleGroupMutationService, SyncRuleGroupMutationService
@@ -360,6 +361,7 @@ class HistoryRuntime:
     :param registration_scope: 外部登记的独立短事务工厂
     :param registration_local_entry: 外部登记的本地非跟随文件证明
     :param annual_report_repository: 构造年度报告异步只读仓储的工厂
+    :param media_server_favorite_scope: 创建媒体服务器收藏独占短事务的工厂；为空时不开放
     """
 
     download_repository: RepositoryFactory
@@ -370,6 +372,7 @@ class HistoryRuntime:
     registration_scope: RegistrationScopeFactory
     registration_local_entry: LocalEntryProbe
     annual_report_repository: RepositoryFactory | None = None
+    media_server_favorite_scope: MediaServerFavoriteScopeFactory | None = None
 
 
 @dataclass(frozen=True, slots=True)

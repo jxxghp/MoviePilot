@@ -177,6 +177,25 @@ class MediaServerPlayedRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
+class MediaServerFavoriteRequest(BaseModel):
+    """
+    设置当前 MoviePilot 用户对媒体服务器条目的收藏状态（存储于独立收藏表）。
+    """
+
+    server: str = Field(..., min_length=1, max_length=120, description="目标媒体服务器配置名")
+    item_id: str = Field(..., min_length=1, max_length=200, description="媒体服务器条目标识")
+    favorite: bool = Field(..., strict=True, description="True 标记收藏，False 取消收藏")
+    server_type: Optional[str] = Field(default=None, max_length=40, description="媒体服务器类型标识")
+    item_type: Optional[str] = Field(default=None, max_length=40, description="条目维度：Movie、Series、Season、Episode 等")
+    media_type: Optional[str] = Field(default=None, max_length=40, description="统一业务媒体类型：电影、电视剧、音乐")
+    title: Optional[str] = Field(default=None, max_length=500, description="条目标题快照")
+    year: Optional[str] = Field(default=None, max_length=16, description="发行或首播年份快照")
+    link: Optional[str] = Field(default=None, max_length=1024, description="可选外部跳转地址快照")
+    use_cookies: Optional[bool] = Field(default=None, description="图片代理访问是否需要携带服务端 Cookie")
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
 class MediaServerLibrary(BaseModel):
     """
     媒体服务器媒体库信息。
@@ -612,6 +631,7 @@ class MediaServerItemDetail(MediaServerBrowseItem):
     ratings: List[MediaServerRatingItem] = Field(default_factory=list, description="媒体服务器返回的多来源评分列表")
     play_url: Optional[str] = Field(default=None, description="媒体服务器网页跳转地址")
     can_play: bool = Field(default=False, description="当前条目是否支持直接发起播放")
+    favorite: Optional[bool] = Field(default=None, description="当前 MoviePilot 用户是否已收藏该条目")
 
 
 class MediaServerProgressReportRequest(BaseModel):
