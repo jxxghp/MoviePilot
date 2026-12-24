@@ -884,3 +884,23 @@ def test_pending_root_scan_retry_gives_up_after_max_failures(
         RefreshMediaItem(title="妄想学生会", year=2026, type=MediaType.TV),
     ])
     assert [call.args[0] for call in post.call_args_list].count(url) == max_attempts
+
+
+def test_fallback_scan_failure_marks_pending_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    整库扫描兜底失败时记录待补刷标记并累计失败次数。
+    """
+    client = _client()
+    _patch_series_id(client, monkeypatch, "")
+    post = Mock(return_value=None)
+    _patch_request(monkeypatch, post=post)
+
+    result = client.refresh_library_by_items([
+        RefreshMediaItem(title="不存在的剧", year=2026, type=MediaType.TV),
+    ])
+
+    assert result is False
+    assert client._pending_library_refresh is True
+    assert client._pending_library_refresh_attempts == 1

@@ -649,7 +649,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             coroutine.close()
             with self._mediaserver_refresh_lock:
                 self._mediaserver_refresh_flush_scheduled = False
-            logger.warning(f"提交媒体服务器条目刷新任务失败：{err}")
+            logger.warning(f"媒体服务器条目刷新提交失败：{err}")
 
     def _submit_mediaserver_refresh(self, items: list[RefreshMediaItem]) -> None:
         """
@@ -668,32 +668,52 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             self._mediaserver_refresh_flush_scheduled = True
         self._start_mediaserver_refresh_flush(MEDIASERVER_REFRESH_COALESCE_SECONDS)
 
+    def _discard_mediaserver_refresh_items_locked(self, items: list[RefreshMediaItem]) -> int:
+        """
+        在已持有刷新队列锁的前提下丢弃指定请求，保留其余待提交项。
+
+        :param items: 需要丢弃的媒体刷新请求列表
+        :return: 实际丢弃的请求数量
+        """
+        keys = {self._mediaserver_refresh_item_key(item) for item in items}
+        if not keys:
+            return 0
+        before = len(self._mediaserver_refresh_pending)
+        self._mediaserver_refresh_pending = [
+            item for item in self._mediaserver_refresh_pending
+            if self._mediaserver_refresh_item_key(item) not in keys
+        ]
+        self._mediaserver_refresh_pending_keys.difference_update(keys)
+        return before - len(self._mediaserver_refresh_pending)
+
     def _retry_mediaserver_refresh(self, items: list[RefreshMediaItem], reason: str) -> None:
         """
-        回填未成功提交的刷新请求，并在重试额度内退避重试，超限后丢弃。
+        回填未成功提交的刷新请求并重试；达到重试上限后只丢弃已尝试的请求。
 
         :param items: 已从待提交队列取走但未成功提交的媒体刷新请求列表
         :param reason: 本次失败原因，用于日志
         """
-        retry = False
+        next_delay: Optional[float] = None
         with self._mediaserver_refresh_lock:
             self._mediaserver_refresh_flush_scheduled = False
             self._enqueue_mediaserver_refresh_locked(items)
             if self._mediaserver_refresh_pending:
                 if self._mediaserver_refresh_retry_count >= MEDIASERVER_REFRESH_MAX_RETRIES:
-                    logger.error(
-                        f"刷新媒体服务器条目失败（{reason}），已达重试上限，"
-                        f"丢弃 {len(self._mediaserver_refresh_pending)} 个请求"
-                    )
-                    self._mediaserver_refresh_pending = []
-                    self._mediaserver_refresh_pending_keys.clear()
+                    dropped = self._discard_mediaserver_refresh_items_locked(items)
                     self._mediaserver_refresh_retry_count = 0
+                    if dropped:
+                        logger.error(
+                            f"媒体服务器条目刷新失败（{reason}），已达重试上限，丢弃 {dropped} 个请求"
+                        )
+                    if self._mediaserver_refresh_pending:
+                        self._mediaserver_refresh_flush_scheduled = True
+                        next_delay = MEDIASERVER_REFRESH_COALESCE_SECONDS
                 else:
                     self._mediaserver_refresh_retry_count += 1
                     self._mediaserver_refresh_flush_scheduled = True
-                    retry = True
-        if retry:
-            self._start_mediaserver_refresh_flush(MEDIASERVER_REFRESH_RETRY_DELAY_SECONDS)
+                    next_delay = MEDIASERVER_REFRESH_RETRY_DELAY_SECONDS
+        if next_delay is not None:
+            self._start_mediaserver_refresh_flush(next_delay)
 
     async def _flush_mediaserver_refresh(
             self,
@@ -721,7 +741,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             self._retry_mediaserver_refresh(items or [], "任务已取消")
             raise
         except Exception as err:
-            logger.error(f"刷新媒体服务器条目失败：{err}")
+            logger.error(f"媒体服务器条目刷新失败：{err}")
             self._retry_mediaserver_refresh(items or [], str(err))
 
     def _save_file(

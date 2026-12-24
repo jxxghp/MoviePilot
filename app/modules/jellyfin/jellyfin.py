@@ -1461,27 +1461,27 @@ class Jellyfin:
             return False
         return None
 
-    def __is_library_scan_running(self) -> bool:
+    def __get_library_scan_state(self) -> str:
         """
-        检查 Jellyfin 的扫描媒体库计划任务是否正在运行。
+        读取 Jellyfin 扫描媒体库计划任务的状态。
 
-        :return: 刷新任务处于运行或取消中时返回 True；无法确认时返回 False
+        :return: 任务状态小写字符串（如 running、cancelling）；无法确认时返回空字符串
         """
         if not self._host or not self._apikey:
-            return False
+            return ""
         try:
             res = self._request().get_res(
                 f"{self._host}ScheduledTasks",
                 {"api_key": self._apikey},
             )
             if not res:
-                return False
+                return ""
             for task in res.json() or []:
                 if isinstance(task, dict) and task.get("Key") == "RefreshLibrary":
-                    return str(task.get("State") or "").lower() in ("running", "cancelling")
+                    return str(task.get("State") or "").lower()
         except Exception as e:
             logger.debug(f"读取Jellyfin计划任务状态出错：{str(e)}")
-        return False
+        return ""
 
     def refresh_library_by_items(self, items: List[_SchemaRefreshMediaItem]) -> Optional[bool]:
         """
@@ -1524,17 +1524,18 @@ class Jellyfin:
             refreshed = self.__refresh_jellyfin_item(item_id, replace_metadata=replace_metadata)
             success = bool(refreshed) and success
         if fallback_root or self._pending_library_refresh:
-            if self.__is_library_scan_running():
+            scan_state = self.__get_library_scan_state()
+            if scan_state in ("running", "cancelling"):
                 if fallback_root:
                     self._pending_library_refresh = True
-                    logger.info("Jellyfin 正在扫描媒体库，跳过重复的整库扫描请求")
+                    logger.info(f"Jellyfin 整库扫描跳过（扫描任务 {scan_state}，存在无法定位到条目的刷新请求）")
                 else:
-                    logger.info("Jellyfin 仍在扫描媒体库，延后补刷整库扫描")
+                    logger.info(f"Jellyfin 整库扫描跳过（扫描任务 {scan_state}，待补刷延后）")
             else:
                 if fallback_root:
                     logger.warning("存在无法定位到 Jellyfin 条目的刷新请求，退回整库扫描")
                 else:
-                    logger.info("Jellyfin 扫描已结束，补刷此前跳过的整库扫描")
+                    logger.info("Jellyfin 整库扫描补刷（扫描任务空闲）")
                 if self.refresh_root_library():
                     self._pending_library_refresh = False
                     self._pending_library_refresh_attempts = 0
@@ -1550,7 +1551,9 @@ class Jellyfin:
         """
         self._pending_library_refresh_attempts += 1
         if self._pending_library_refresh_attempts >= self._PENDING_LIBRARY_REFRESH_MAX_ATTEMPTS:
-            logger.error("补刷Jellyfin整库扫描连续失败，放弃待补刷请求")
+            logger.error(
+                f"Jellyfin 整库扫描补刷放弃（连续失败 {self._pending_library_refresh_attempts} 次）"
+            )
             self._pending_library_refresh = False
             self._pending_library_refresh_attempts = 0
             return
