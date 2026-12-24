@@ -13,13 +13,25 @@ from typing import Annotated
 from fastapi import Depends, Request
 from fastapi.responses import JSONResponse, Response
 
+from app.adapters.network.http import AsyncRequestUtils
 from app.api.dependencies.mcpkey import MCP_KEY_CACHE_HEADERS, McpAccessPrincipal, verify_mcp_access
 from app.api.response import RAW_RESPONSE_OPENAPI_KEY, ResponseAPIRouter
 from app.application.mcp import MCP_SESSION_ID_HEADER, McpService
+from app.application.mcpexecutor import McpApiExecutor
+from app.schemas.mcp import MCP_JSONRPC_REQUEST_SCHEMA as _SchemaRequest
+from app.schemas.mcp import McpJsonRpcError as _SchemaMcpJsonRpcError
 from app.schemas.mcp import McpJsonRpcResponse as _SchemaMcpJsonRpcResponse
 
 router = ResponseAPIRouter()
-_MCP_SERVICE = McpService()
+_MCP_SERVICE = McpService(McpApiExecutor(request_factory=AsyncRequestUtils))
+_ERROR_RESPONSES = {
+    400: {"model": _SchemaMcpJsonRpcError, "description": "JSON-RPC 请求错误"},
+    401: {"model": _SchemaMcpJsonRpcError, "description": "JSON-RPC 认证失败"},
+    403: {"model": _SchemaMcpJsonRpcError, "description": "JSON-RPC 访问被拒绝"},
+    429: {"model": _SchemaMcpJsonRpcError, "description": "JSON-RPC 请求过于频繁"},
+    500: {"model": _SchemaMcpJsonRpcError, "description": "JSON-RPC 内部错误"},
+    503: {"model": _SchemaMcpJsonRpcError, "description": "JSON-RPC 服务暂不可用"},
+}
 
 
 def _jsonrpc_error(request_id: str | int | None, code: int, message: str) -> JSONResponse:
@@ -47,7 +59,14 @@ def _jsonrpc_error(request_id: str | int | None, code: int, message: str) -> JSO
     summary="MoviePilot MCP JSON-RPC 入口",
     response_class=JSONResponse,
     response_model=_SchemaMcpJsonRpcResponse,
-    openapi_extra={RAW_RESPONSE_OPENAPI_KEY: True},
+    openapi_extra={
+        RAW_RESPONSE_OPENAPI_KEY: True,
+        "requestBody": {
+            "required": True,
+            "content": {"application/json": {"schema": _SchemaRequest}},
+        },
+    },
+    responses={**_ERROR_RESPONSES, 204: {"description": "JSON-RPC 通知已接收"}},
 )
 async def mcp_jsonrpc(
     request: Request,
@@ -57,7 +76,7 @@ async def mcp_jsonrpc(
     处理 MCP 初始化、工具发现、工具调用和心跳请求。
 
     :param request: 当前 MCP HTTP 请求
-    :param _: 已通过 API_TOKEN 校验的管理员级 MCP 凭据
+    :param principal: 已通过认证的全局或个人 MCP 主体
     :return: 原始 JSON-RPC 响应或通知的空响应
     """
     try:
@@ -71,8 +90,10 @@ async def mcp_jsonrpc(
     if response.session_id:
         headers[MCP_SESSION_ID_HEADER] = response.session_id
     if response.payload is None:
-        return Response(status_code=202, headers=headers)
-    return JSONResponse(content=response.payload, headers=headers)
+        return Response(status_code=204, headers=headers)
+    error_code = response.payload.get("error", {}).get("code")
+    status_code = {-32600: 400, -32602: 400, -32603: 500}.get(error_code, 200)
+    return JSONResponse(content=response.payload, status_code=status_code, headers=headers)
 
 
 @router.delete(
@@ -82,6 +103,7 @@ async def mcp_jsonrpc(
     response_class=Response,
     response_model=None,
     openapi_extra={RAW_RESPONSE_OPENAPI_KEY: True},
+    responses={**_ERROR_RESPONSES, 204: {"description": "MCP 会话已终止"}},
 )
 async def delete_mcp_session(
     _: Annotated[McpAccessPrincipal, Depends(verify_mcp_access)],
@@ -91,7 +113,7 @@ async def delete_mcp_session(
 
     Lite MCP 调度器不持有 Agent 会话状态，因此终止操作只返回标准 204。
 
-    :param _: 已通过 API_TOKEN 校验的管理员级 MCP 凭据
+    :param _: 已通过认证的全局或个人 MCP 主体
     :return: 空的 204 响应
     """
     return Response(status_code=204, headers=MCP_KEY_CACHE_HEADERS)

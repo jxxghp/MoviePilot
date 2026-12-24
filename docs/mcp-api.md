@@ -9,8 +9,10 @@ MCP 入口为 `POST /api/v1/mcp`。请求使用 JSON-RPC 2.0，支持 `initializ
 
 `tools/list` 返回一个 `moviepilot_api` 工具。该工具的 `oneOf` Schema 覆盖 Lite 注册的完整
 MoviePilot API operation，调用方只能选择固定 `operation_id`，并提交对应的 `path_params`、
-`query` 和 `body`。客户端不能注入 URL、HTTP 方法或认证头。Agent 专属的推荐模型、斜杠命令
-和 AI 重做/重规划操作继续随 Lite 裁剪，不会出现在工具合同中。
+`query` 和 `body`。服务按已认证主体的权限裁剪工具发现结果，并对每次调用重新检查授权。
+
+其中 `recommendation.list` 提供媒体和音乐榜单，`site.cookie.set` 保存已有的站点 Cookie。
+AI 搜索推荐、斜杠命令、AI 重做和重规划、浏览器自动登录随 Lite 裁剪。
 
 ## 认证
 

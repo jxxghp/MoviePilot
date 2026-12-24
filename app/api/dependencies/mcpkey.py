@@ -58,15 +58,15 @@ def _normalize_origin_tuple(raw: str) -> tuple[str, str, int] | None:
     """
     将 HTTP(S) 来源地址归一化为 ``(scheme, host, port)`` 三元组；无效来源返回 None。
     """
-    parsed = urlsplit(raw.strip())
+    try:
+        parsed = urlsplit(raw.strip())
+        port = parsed.port
+    except ValueError:
+        return None
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"} or not parsed.hostname:
         return None
     if parsed.path not in {"", "/"} or parsed.query or parsed.fragment or parsed.username or parsed.password:
-        return None
-    try:
-        port = parsed.port
-    except ValueError:
         return None
     effective_port = port if port is not None else (443 if scheme == "https" else 80)
     return scheme, parsed.hostname.lower(), effective_port
@@ -358,5 +358,8 @@ def verify_mcp_access(
         verify_apikey(apikey=query_key)
         return _build_admin_principal(request)
 
-    verify_apikey(apikey=None)
-    return _build_admin_principal(request)
+    raise HTTPException(
+        401,
+        "apikey 校验不通过",
+        headers={**MCP_KEY_CACHE_HEADERS, "WWW-Authenticate": "Bearer"},
+    )

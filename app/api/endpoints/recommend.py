@@ -28,6 +28,7 @@ from app.schemas.event import RecommendMediaSource as _SchemaRecommendMediaSourc
 from app.schemas.event import RecommendSourceEventData
 from app.schemas.exception import TMDbException
 from app.schemas.music import MusicInfo as _SchemaMusicInfo
+from app.schemas.recommend import RecommendationItem as _SchemaRecommendationItem
 from app.schemas.response import Response as _SchemaResponse
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.schemas.types import (
@@ -230,6 +231,106 @@ async def _fetch_media_recommendations(
         results = [item for item in results or []
                    if isinstance(item, dict) and media_type_to_key(item.get("type")) == media_type]
     return True, results
+
+
+def _project_recommendations(results: List[Any], count: int) -> List[dict[str, Any]]:
+    """
+    将推荐链结果限制在统一推荐 API 的字段范围。
+    """
+    projected = []
+    for item in (results or [])[:count]:
+        if not isinstance(item, dict):
+            continue
+        projected.append(
+            {
+                "title": item.get("title"),
+                "en_title": item.get("en_title"),
+                "year": item.get("year"),
+                "type": media_type_to_key(item.get("type")),
+                "season": item.get("season"),
+                "tmdb_id": item.get("tmdb_id"),
+                "imdb_id": item.get("imdb_id"),
+                "douban_id": item.get("douban_id"),
+                "bangumi_id": item.get("bangumi_id"),
+                "anilist_id": item.get("anilist_id"),
+                "media_source": item.get("media_source"),
+                "media_id": item.get("media_id"),
+                "vote_average": item.get("vote_average"),
+                "poster_path": item.get("poster_path"),
+                "detail_link": item.get("detail_link"),
+            }
+        )
+    return projected
+
+
+@router.get(
+    "/list",
+    summary="统一获取 媒体推荐结果",
+    response_model=_SchemaResponse[list[_SchemaRecommendationItem]],
+)
+async def list_recommendations(
+    source: str = "tmdb_trending",
+    media_type: str = "all",
+    page: int = 1,
+    music_type: Optional[str] = None,
+    range_name: str = "this_month",
+    sort_by: str = "listen_count.desc",
+    days: int = 14,
+    fresh_sort: str = "release_date",
+    past: bool = True,
+    future: bool = True,
+    min_listen_count: int = 0,
+    with_cover: bool = False,
+    _: _SchemaTokenPayload = Depends(verify_token),
+) -> _SchemaResponse[Any]:
+    """
+    按稳定来源标识返回有界影视、动画或音乐推荐结果。
+    """
+    page = max(1, page)
+    count = 20
+    normalized_media_type = media_type if media_type == "all" else media_type_to_key(media_type)
+    if normalized_media_type not in {"all", "movie", "tv", "music"}:
+        return _SchemaResponse(success=False, message="无效的媒体类型")
+    if not music_enabled() and (
+        normalized_media_type == "music" or source in {"listenbrainz_chart", "listenbrainz_fresh"}
+    ):
+        raise HTTPException(status_code=403, detail="音乐功能已关闭")
+    chain = RecommendChain()
+    if source in {"listenbrainz_chart", "listenbrainz_fresh"}:
+        return await _recommend_listenbrainz(
+            chain,
+            source=source,
+            media_type=normalized_media_type,
+            page=page,
+            count=count,
+            music_type=music_type,
+            range_name=range_name,
+            sort_by=sort_by,
+            days=days,
+            fresh_sort=fresh_sort,
+            past=past,
+            future=future,
+            min_listen_count=min_listen_count,
+            with_cover=with_cover,
+        )
+    if normalized_media_type == "music":
+        return _SchemaResponse(
+            success=False,
+            message="音乐推荐需使用 ListenBrainz 来源",
+        )
+    supported, results = await _fetch_media_recommendations(
+        chain,
+        source=source,
+        media_type=normalized_media_type,
+        page=page,
+        count=count,
+    )
+    if not supported:
+        return _SchemaResponse(success=False, message=f"不支持的推荐来源: {source}")
+    return _SchemaResponse(
+        success=True,
+        data=_project_recommendations(results, count),
+    )
 
 
 @router.get(

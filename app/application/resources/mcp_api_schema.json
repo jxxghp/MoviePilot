@@ -11925,7 +11925,7 @@
     },
     {
       "additionalProperties": false,
-      "description": "读取公开的媒体或音乐榜单与推荐。请求方法：GET；路径：/api/v1/recommend/agent。操作效果：safe_read；身份范围：public。所需角色：user。集合响应：data 保持列表形式，网关成功响应会增加 collection.result_count。端点或其上游来源未提供总数时，省略 collection.total_count。",
+      "description": "读取公开的媒体或音乐榜单与推荐。请求方法：GET；路径：/api/v1/recommend/list。操作效果：safe_read；身份范围：public。所需角色：user。集合响应：data 保持列表形式，网关成功响应会增加 collection.result_count。端点或其上游来源未提供总数时，省略 collection.total_count。",
       "properties": {
         "operation_id": {
           "const": "recommendation.list",
@@ -12665,7 +12665,7 @@
     },
     {
       "additionalProperties": false,
-      "description": "按状态和名称筛选已配置站点；认证字段仅向超级管理员返回。请求方法：GET；路径：/api/v1/site/。操作效果：safe_read；身份范围：bound_user。所需角色：user。集合响应：data 保持列表形式；同时省略 page 和 count 可保留原有完整结果。网关成功响应会增加 collection.result_count 和精确的 collection.total_count。查询数量或摘要时，请传入 page=1 和 count=1，再读取 collection.total_count；不要仅因条目数据被截断就查询数据库。",
+      "description": "按状态和名称筛选已配置站点；认证字段仅向超级管理员返回。请求方法：GET；路径：/api/v1/site/query。操作效果：safe_read；身份范围：bound_user。所需角色：user。集合响应：data 保持列表形式；同时省略 page 和 count 可保留原有完整结果。网关成功响应会增加 collection.result_count 和精确的 collection.total_count。查询数量或摘要时，请传入 page=1 和 count=1，再读取 collection.total_count；不要仅因条目数据被截断就查询数据库。",
       "properties": {
         "operation_id": {
           "const": "site.list",
@@ -16778,7 +16778,7 @@
     },
     {
       "additionalProperties": false,
-      "description": "列出已配置工作流及执行状态。请求方法：GET；路径：/api/v1/workflow/。操作效果：safe_read；身份范围：bound_user。所需角色：user。集合响应：data 保持列表形式；同时省略 page 和 count 可保留原有完整结果。网关成功响应会增加 collection.result_count 和精确的 collection.total_count。查询数量或摘要时，请传入 page=1 和 count=1，再读取 collection.total_count；不要仅因条目数据被截断就查询数据库。",
+      "description": "列出已配置工作流及执行状态。请求方法：GET；路径：/api/v1/workflow/query。操作效果：safe_read；身份范围：bound_user。所需角色：user。集合响应：data 保持列表形式；同时省略 page 和 count 可保留原有完整结果。网关成功响应会增加 collection.result_count 和精确的 collection.total_count。查询数量或摘要时，请传入 page=1 和 count=1，再读取 collection.total_count；不要仅因条目数据被截断就查询数据库。",
       "properties": {
         "operation_id": {
           "const": "workflow.list",

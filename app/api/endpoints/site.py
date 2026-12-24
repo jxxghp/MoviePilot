@@ -165,6 +165,41 @@ async def read_sites(
 
 
 @router.get(
+    "/query",
+    summary="按状态或名称查询站点",
+    response_model=List[_SchemaJsonObject],
+    openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True},
+)
+async def query_sites(
+    response: Response = cast(Response, None),
+    status: Literal["active", "inactive", "all"] = "all",
+    name: Optional[str] = None,
+    query: SiteQueryService = Depends(get_site_query_service),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("site.list")),
+    page: CompatiblePageParam = None,
+    count: CompatibleCountParam = None,
+) -> List[dict[str, JsonData]]:
+    """
+    返回 MCP 列表所需的分页站点结果，按当前用户权限投影配置字段。
+    """
+    active_filter = {"active": True, "inactive": False}.get(status)
+    page, count = resolve_compatible_pagination(page, count)
+    if response is not None:
+        response.headers[COLLECTION_TOTAL_HEADER] = str(
+            await query.count_ordered(is_active=active_filter, name=name)
+        )
+    sites = await query.list_ordered(
+        is_active=active_filter,
+        name=name,
+        page=page,
+        count=count,
+    )
+    if not is_web_operation_allowed(current_user, "site.get"):
+        return [_site_option(site) for site in sites]
+    return [_project_site(site, include_secrets=current_user.is_superuser) for site in sites]
+
+
+@router.get(
     "/media/{media_type}",
     summary="按媒体类型获取可搜索站点",
     response_model=List[_SchemaSiteOption | _SchemaSite],

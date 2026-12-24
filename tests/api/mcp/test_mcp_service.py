@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -60,7 +63,7 @@ class _FakeKeyTransaction:
 @pytest.mark.asyncio
 async def test_tools_list_contains_all_registered_api_operations() -> None:
     """MCP tools/list 必须继续暴露完整的 MoviePilot API operation 合同。"""
-    response = await McpService().handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    response = await McpService(AsyncMock()).handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
 
     tool = response.payload["result"]["tools"][0]
     assert tool["name"] == "moviepilot_api"
@@ -71,7 +74,9 @@ async def test_tools_list_contains_all_registered_api_operations() -> None:
         for branch in tool["inputSchema"]["oneOf"]
     }
     assert "slash.run" not in operation_ids
-    assert resolve_api_route("site.list").path == "/api/v1/site/"
+    assert "site.cookie.update" not in operation_ids
+    assert "recommendation.list" in operation_ids
+    assert resolve_api_route("site.list").path == "/api/v1/site/query"
     assert resolve_api_route("storage.list").path == "/api/v1/storage/list"
 
 
@@ -112,7 +117,7 @@ async def test_tools_call_uses_canonical_api_arguments() -> None:
 
 
 @pytest.mark.asyncio
-async def test_personal_read_only_key_cannot_call_write_operation(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_personal_read_only_key_cannot_call_write_operation() -> None:
     """个人只读密钥必须在 MCP 边界拒绝写操作。"""
     class Principal:
         """只读个人 MCP 主体替身。"""
@@ -130,7 +135,6 @@ async def test_personal_read_only_key_cannot_call_write_operation(monkeypatch: p
             """如果调用到这里则测试失败。"""
             raise AssertionError("read-only personal MCP key reached executor")
 
-    monkeypatch.setattr("app.application.mcp.get_runtime_setting", lambda key, default=None: default)
     service = McpService(Executor())  # type: ignore[arg-type]
     response = await service.handle(
         {
@@ -160,8 +164,8 @@ async def test_global_read_only_switch_blocks_private_reads(monkeypatch: pytest.
             raise AssertionError("global read-only MCP key reached executor")
 
     monkeypatch.setattr(
-        "app.application.mcp.get_runtime_setting",
-        lambda key, default=None: False if key == "MCP_API_TOKEN_WRITE_ENABLE" else default,
+        "app.application.mcp.is_mcp_api_token_write_enabled",
+        lambda: False,
     )
     service = McpService(Executor())  # type: ignore[arg-type]
     response = await service.handle(
@@ -177,6 +181,42 @@ async def test_global_read_only_switch_blocks_private_reads(monkeypatch: pytest.
     )
 
     assert response.payload["error"]["code"] == -32003
+
+
+@pytest.mark.asyncio
+async def test_scoped_admin_key_filters_discovery_and_redacts_sites(monkeypatch: pytest.MonkeyPatch) -> None:
+    """降权的个人密钥只发现获准操作，调度使用实时账号身份并剔除站点凭据。"""
+    token_factory = Mock(return_value="internal-jwt")
+    monkeypatch.setattr("app.application.mcp.create_access_token", token_factory)
+    executor = AsyncMock()
+    executor.execute.return_value = '{"success":true,"data":[{"name":"site","cookie":"private","rss":"private"}]}'
+    principal = SimpleNamespace(
+        user=SimpleNamespace(id=7, name="alice", is_superuser=True),
+        is_admin=False,
+        effective_read_only=True,
+        effective_permissions={"search": True},
+    )
+    service = McpService(executor)
+    listed = await service.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, principal=principal)
+    tool = listed.payload["result"]["tools"][0]
+    operations = [item["properties"]["operation_id"]["const"] for item in tool["inputSchema"]["oneOf"]]
+    assert operations == tool["inputSchema"]["properties"]["operation_id"]["enum"]
+    assert "site.list" in operations
+    assert "subscription.add" not in operations
+    assert tool["annotations"]["readOnlyHint"]
+
+    called = await service.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "moviepilot_api", "arguments": {"operation_id": "site.list"}},
+        },
+        principal=principal,
+    )
+    assert json.loads(called.payload["result"]["content"][0]["text"])["data"] == [{"name": "site"}]
+    assert executor.execute.await_args.kwargs["bearer_token"] == "internal-jwt"
+    assert token_factory.call_args.kwargs["super_user"] is True
 
 
 def test_personal_key_is_one_time_and_realtime() -> None:

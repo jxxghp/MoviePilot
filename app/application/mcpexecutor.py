@@ -1,18 +1,17 @@
 """
 通过固定宿主 API 路由执行 MCP 业务操作。
 
-MCP 入口只使用 MoviePilot 自身的 ``API_TOKEN`` 调用本机 REST API，避免引入 Agent
-身份、LLM 客户端或工具工厂。固定 operation 注册表仍负责限制 HTTP 方法、路径和参数形状。
+MCP 入口通过全局 API_TOKEN 或短时用户令牌调用本机 REST API。
+固定 operation 注册表负责限制 HTTP 方法、路径和参数形状。
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import Any, Protocol
 from urllib.parse import quote
 
-from app.adapters.network.http import AsyncHttpRequestError, AsyncRequestUtils
 from app.application.mcpapi import resolve_api_operation, resolve_api_route
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
@@ -33,13 +32,43 @@ class McpApiExecutionError(RuntimeError):
     """固定 API 路由无法构造或请求失败。"""
 
 
+class McpHttpResponse(Protocol):
+    """调度器读取的 HTTP 响应接口。"""
+
+    @property
+    def status_code(self) -> int:
+        """返回宿主 API 的 HTTP 状态码。"""
+        ...
+
+    @property
+    def headers(self) -> Mapping[str, str]:
+        """返回宿主 API 的分页等响应头。"""
+        ...
+
+    def json(self) -> Any:
+        """解析宿主 API 的 JSON 响应。"""
+        ...
+
+    async def aclose(self) -> None:
+        """释放本次 HTTP 请求的响应资源。"""
+        ...
+
+
+class McpHttpClient(Protocol):
+    """由入口注入的宿主 HTTP 请求接口。"""
+
+    async def request(self, method: str, url: str, **kwargs: Any) -> McpHttpResponse | None:
+        """发起一次固定路由请求。"""
+        ...
+
+
 class McpApiExecutor:
     """把 MCP operation ID 转换为受控的 MoviePilot REST API 请求。"""
 
     def __init__(
         self,
         *,
-        request_factory: type[AsyncRequestUtils] = AsyncRequestUtils,
+        request_factory: Callable[..., McpHttpClient],
     ) -> None:
         """
         保存 HTTP 请求工厂，便于宿主复用网络适配器并在测试中注入替身。
@@ -86,6 +115,8 @@ class McpApiExecutor:
             value = path_params.get(name)
             if value in (None, ""):
                 raise McpApiExecutionError(f"缺少 API 路径参数: {name}")
+            if any(segment in {".", ".."} for segment in str(value).split("/")):
+                raise McpApiExecutionError(f"API 路径参数无效: {name}")
             if name == "source" and str(value).lower() not in _ALLOWED_SOURCES:
                 raise McpApiExecutionError("媒体来源不在 API 白名单内")
             if name == "action" and str(value).lower() not in _ALLOWED_DOWNLOAD_ACTIONS:
@@ -94,19 +125,19 @@ class McpApiExecutor:
         return rendered
 
     @staticmethod
-    def _build_headers(*, api_token: str | None = None, bearer_token: str | None = None) -> dict[str, str]:
+    def _build_headers(*, bearer_token: str | None = None) -> dict[str, str]:
         """
-        构造本机 REST 请求头，认证凭据只从运行配置读取。
+        构造本机 REST 请求头，个人密钥调用使用内部分派令牌。
 
         :return: 包含 API Key 和 JSON 响应协商头的请求头
         :raises McpApiExecutionError: API_TOKEN 未配置
         """
-        token = str(api_token or get_runtime_setting("API_TOKEN", "") or "").strip()
         if bearer_token:
             return {
                 "Authorization": f"Bearer {bearer_token}",
                 "Accept": "application/json",
             }
+        token = str(get_runtime_setting("API_TOKEN", "") or "").strip()
         if not token:
             raise McpApiExecutionError("MoviePilot API_TOKEN 尚未配置")
         return {
@@ -184,6 +215,7 @@ class McpApiExecutor:
         request = self._request_factory(
             headers=self._build_headers(bearer_token=bearer_token),
             timeout=request_timeout,
+            follow_redirects=False,
             verify=False,
             trust_env=False,
         )
@@ -192,7 +224,7 @@ class McpApiExecutor:
             response = await request.request(
                 method=route.method,
                 url=f"{self._resolve_base_url()}{path}",
-                params=query_data or None,
+                params={key: value for key, value in query_data.items() if value is not None} or None,
                 json=body_data,
                 raise_exception=True,
             )
@@ -210,8 +242,6 @@ class McpApiExecutor:
             logger.warning(
                 f"MCP API 请求失败: operation={operation_id} error_type={type(error).__name__}"
             )
-            if isinstance(error, (AsyncHttpRequestError, ConnectionError, TimeoutError)):
-                raise McpApiExecutionError(f"MoviePilot API 请求失败: {operation_id}") from error
             raise McpApiExecutionError(f"MoviePilot API 请求失败: {operation_id}") from error
         if status_code is not None and status_code >= 400:
             return json.dumps(

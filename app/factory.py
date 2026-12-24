@@ -84,6 +84,19 @@ async def localized_http_exception_handler(
         request,
         public_error_message(_get_http_exception_message(exc.detail)),
     )
+    path = getattr(getattr(request, "url", None), "path", "")
+    if path.rstrip("/") == f"{get_runtime_setting('API_V1_STR')}/mcp":
+        # MCP 根路径沿用 v3 的 JSON-RPC 认证错误，密钥管理子路径使用 REST 响应。
+        error_codes = {400: -32600, 401: -32001, 403: -32001, 404: -32601, 409: -32009}
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": error_codes.get(exc.status_code, -32000), "message": message},
+            },
+            headers=exc.headers,
+        )
     return JSONResponse(
         status_code=exc.status_code,
         content=ApiResponse[None](success=False, message=message).model_dump(mode="json"),

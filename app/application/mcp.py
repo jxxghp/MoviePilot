@@ -9,18 +9,21 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from app.application.mcpapi import list_api_operation_ids, resolve_api_operation
+from app.application.mcpapi import ApiOperationSpec, list_api_operation_ids, resolve_api_operation
 from app.application.mcparguments import canonical_api_arguments
 from app.application.mcpexecutor import McpApiExecutionError, McpApiExecutor
 from app.application.mcppolicy import ActionEffect, ResultSensitivity
+from app.application.security.mcpaudit import is_mcp_api_token_write_enabled
 from app.application.security.token import create_access_token
 from app.domain.authorization import authorize_web_operation
-from app.runtime.settings import get_runtime_setting
+from app.runtime.version import get_app_version
 
 MCP_SESSION_ID_HEADER = "Mcp-Session-Id"
 MCP_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2024-11-05")
@@ -63,28 +66,39 @@ def load_api_schema() -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("MCP API Schema 必须是 JSON 对象")
-    supported_ids = set(list_api_operation_ids())
-    branches = payload.get("oneOf")
-    if isinstance(branches, list):
-        payload["oneOf"] = [
-            branch
-            for branch in branches
-            if isinstance(branch, dict)
-            and branch.get("properties", {}).get("operation_id", {}).get("const") in supported_ids
-        ]
-    return payload
+    return _filter_api_schema(payload, set(list_api_operation_ids()).__contains__)
+
+
+def _filter_api_schema(
+    schema: dict[str, Any],
+    is_allowed: Callable[[str], bool],
+) -> dict[str, Any]:
+    """按 v3 的发现合同同步裁剪分支和 operation 枚举，保留共享定义。"""
+    branches = [
+        branch for branch in schema["oneOf"]
+        if is_allowed(branch["properties"]["operation_id"]["const"])
+    ]
+    operations = [branch["properties"]["operation_id"]["const"] for branch in branches]
+    properties = dict(schema["properties"])
+    properties["operation_id"] = {**properties["operation_id"], "enum": operations}
+    if not branches:
+        # JSON Schema 不接受空 oneOf 或空枚举；无权限时用恒假约束拒绝任何输入。
+        properties["operation_id"] = {"type": "string", "not": {"type": "string"}}
+        projected = {key: value for key, value in schema.items() if key != "oneOf"}
+        return {**projected, "properties": properties}
+    return {**schema, "properties": properties, "oneOf": branches}
 
 
 class McpService:
     """处理单个 MCP JSON-RPC 请求并调用 MoviePilot REST API。"""
 
-    def __init__(self, executor: McpApiExecutor | None = None) -> None:
+    def __init__(self, executor: McpApiExecutor) -> None:
         """
         初始化无状态 MCP 服务。
 
-        :param executor: 可选 API 执行器，测试可注入不访问网络的替身
+        :param executor: 入口装配的宿主 API 执行器
         """
-        self._executor = executor or McpApiExecutor()
+        self._executor = executor
 
     async def handle(
         self,
@@ -101,30 +115,32 @@ class McpService:
         :param principal: 已完成认证的全局或个人 MCP 调用主体
         :return: JSON-RPC 响应和可能新建的会话标识
         """
-        request_id: str | int | None = None
-        is_notification = not isinstance(payload, dict) or "id" not in payload
+        request_id = payload.get("id") if isinstance(payload, dict) else None
+        if type(request_id) not in (type(None), int, str):
+            return McpResponse(self._error(None, -32600, "Invalid Request"))
+        if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
+            return McpResponse(self._error(request_id, -32600, "Invalid Request"))
+        method = payload.get("method")
+        if not isinstance(method, str) or not method:
+            return McpResponse(self._error(request_id, -32600, "Invalid Request"))
+        if method == "notifications/initialized":
+            if request_id is not None:
+                return McpResponse(self._error(request_id, -32600, "initialized must be a notification"))
+            return McpResponse(None)
+        if "id" not in payload:
+            # 仅处理无副作用的通知，工具调用必须有可关联的请求标识。
+            return McpResponse(None)
         try:
-            if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
-                raise McpProtocolError(-32600, "Invalid JSON-RPC request")
-            request_id = payload.get("id")
-            method = payload.get("method")
-            if not isinstance(method, str) or not method:
-                raise McpProtocolError(-32600, "JSON-RPC method is required")
-            params = payload.get("params")
-            response = await self._dispatch(method, params, session_id=session_id, principal=principal)
-            if is_notification:
-                return McpResponse(None, response.session_id)
+            response = await self._dispatch(
+                method, payload.get("params", {}), session_id=session_id, principal=principal
+            )
             return McpResponse(
                 self._success(request_id, response.payload),
                 response.session_id,
             )
         except McpProtocolError as error:
-            if is_notification:
-                return McpResponse(None, session_id)
             return McpResponse(self._error(request_id, error.code, error.message), session_id)
         except Exception:
-            if is_notification:
-                return McpResponse(None, session_id)
             return McpResponse(self._error(request_id, -32603, "Internal MCP error"), session_id)
 
     async def _dispatch(
@@ -147,40 +163,45 @@ class McpService:
         if method == "initialize":
             requested = params.get("protocolVersion") if isinstance(params, dict) else None
             protocol_version = requested if requested in MCP_PROTOCOL_VERSIONS else MCP_PROTOCOL_VERSION
-            new_session_id = session_id or f"mcp_{uuid.uuid4().hex}"
+            new_session_id = f"mcp_{uuid.uuid4().hex}"
             return McpResponse(
                 {
                     "protocolVersion": protocol_version,
-                    "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "MoviePilot Lite", "version": "1.0"},
+                    "capabilities": {"tools": {"listChanged": False}, "logging": {}},
+                    "serverInfo": {"name": "MoviePilot", "version": get_app_version()},
+                    "instructions": "MoviePilot MCP 服务器，提供媒体管理、订阅、下载等工具。",
                 },
                 new_session_id,
             )
-        if method == "notifications/initialized":
-            return McpResponse({}, session_id)
         if method == "ping":
             return McpResponse({}, session_id)
         if method == "tools/list":
-            return McpResponse({"tools": [self._tool_definition()]}, session_id)
+            return McpResponse({"tools": [self._tool_definition(principal)]}, session_id)
         if method == "tools/call":
             return McpResponse(await self._call_tool(params, principal=principal), session_id)
         raise McpProtocolError(-32601, f"Method not found: {method}")
 
     @staticmethod
-    def _tool_definition() -> dict[str, Any]:
+    def _tool_definition(principal: Any) -> dict[str, Any]:
         """
         构造 MCP 工具发现结果。
 
         :return: 唯一的 MoviePilot API 工具定义
         """
+        read_only = _is_read_only(principal)
+        schema = load_api_schema()
+        if read_only or (principal is not None and not principal.is_admin):
+            schema = _filter_api_schema(
+                schema, lambda operation_id: _authorize_operation(principal, operation_id)[0]
+            )
         return {
             "name": MCP_TOOL_NAME,
             "description": "通过固定 operation 调用 MoviePilot 自身 REST API。",
-            "inputSchema": load_api_schema(),
+            "inputSchema": schema,
             "annotations": {
-                "readOnlyHint": False,
-                "destructiveHint": True,
-                "idempotentHint": False,
+                "readOnlyHint": read_only,
+                "destructiveHint": not read_only,
+                "idempotentHint": read_only,
                 "openWorldHint": True,
             },
         }
@@ -203,30 +224,18 @@ class McpService:
         except (TypeError, ValueError) as error:
             raise McpProtocolError(-32602, str(error) or "Invalid API arguments") from error
         operation_id = str(normalized["operation_id"])
-        spec = resolve_api_operation(operation_id)
-        if spec is None:
-            raise McpProtocolError(-32602, f"Unknown API operation: {operation_id}")
-        is_personal_key = principal is not None and getattr(principal, "mode", None) == "user_key"
-        safe_read = _is_safe_read(spec)
-        if not is_personal_key and not _is_write_enabled() and not safe_read:
-            raise McpProtocolError(-32003, f"MCP write operations are disabled: {operation_id}")
-        if is_personal_key:
-            if getattr(principal, "effective_read_only", False) and not safe_read:
-                raise McpProtocolError(-32003, f"Personal MCP key is read-only: {operation_id}")
-            allowed, reason = authorize_web_operation(
-                bool(getattr(principal, "is_admin", False)),
-                getattr(principal, "effective_permissions", {}),
-                operation_id,
-            )
-            if not allowed:
-                raise McpProtocolError(-32003, reason or f"Permission denied: {operation_id}")
+        allowed, reason = _authorize_operation(principal, operation_id, normalized)
+        if not allowed:
+            raise McpProtocolError(-32003, reason)
         bearer_token = None
         user = getattr(principal, "user", None)
         if user is not None:
+            # REST 鉴权会比对数据库中的角色。密钥的权限交集在调度前执行。
             bearer_token = create_access_token(
                 userid=user.id,
                 username=user.name,
-                super_user=bool(getattr(principal, "is_admin", False)),
+                super_user=user.is_superuser,
+                expires_delta=timedelta(minutes=1),
             )
         try:
             result_text = await self._executor.execute(
@@ -241,7 +250,13 @@ class McpService:
                 "content": [{"type": "text", "text": json.dumps({"success": False, "error": str(error)}, ensure_ascii=False)}],
                 "isError": True,
             }
-        return {"content": [{"type": "text", "text": result_text}], "isError": False}
+        result = json.loads(result_text)
+        if operation_id in {"site.list", "site.searchable"} and (
+            _is_read_only(principal) or (principal is not None and not principal.is_admin)
+        ):
+            result_text = _redact_site_result(result)
+        failed = isinstance(result, dict) and result.get("success") is False
+        return {"content": [{"type": "text", "text": result_text}], "isError": failed}
 
     @staticmethod
     def _success(request_id: str | int | None, result: dict[str, Any] | None) -> dict[str, Any]:
@@ -258,21 +273,15 @@ class McpService:
         return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
-def _is_write_enabled() -> bool:
-    """
-    读取 MCP 全局 API_TOKEN 写操作开关，默认保持兼容地开启。
-
-    :return: 允许写入和敏感读取时返回 True
-    """
-    raw = get_runtime_setting("MCP_API_TOKEN_WRITE_ENABLE", True)
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, str):
-        return raw.strip().lower() not in {"0", "false", "no", "off"}
-    return bool(raw)
+def _is_read_only(principal: Any) -> bool:
+    """以认证主体的实时状态判断写操作是否可用。"""
+    return (
+        principal.effective_read_only if principal is not None
+        else not is_mcp_api_token_write_enabled()
+    )
 
 
-def _is_safe_read(spec: Any) -> bool:
+def _is_safe_read(spec: ApiOperationSpec) -> bool:
     """
     判断操作是否属于全局只读开关允许的普通安全读取。
 
@@ -285,6 +294,39 @@ def _is_safe_read(spec: Any) -> bool:
         spec.effect is ActionEffect.SAFE_READ
         and spec.result_sensitivity is ResultSensitivity.NORMAL
     )
+
+
+def _authorize_operation(
+    principal: Any,
+    operation_id: str,
+    arguments: Mapping[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """发现和执行复用同一权限判定，执行时同时检查订阅媒体类型。"""
+    spec = resolve_api_operation(operation_id)
+    if spec is None:
+        return False, "Unknown API operation"
+    if _is_read_only(principal) and not _is_safe_read(spec):
+        return False, f"MCP key is read-only: {operation_id}"
+    if principal is None or principal.is_admin:
+        return True, ""
+    media_type = None
+    if arguments and operation_id in {"subscription.add", "subscription.update"}:
+        body = arguments.get("body") or {}
+        media_type = body.get("type") or body.get("mtype")
+    return authorize_web_operation(
+        False, principal.effective_permissions, operation_id, media_type=media_type
+    )
+
+
+def _redact_site_result(result: Any) -> str:
+    """受限密钥沿用普通用户的站点凭据可见范围。"""
+    sites = result.get("data") if isinstance(result, dict) else result
+    if isinstance(sites, list):
+        for site in sites:
+            if isinstance(site, dict):
+                for field in ("rss", "cookie", "apikey", "token"):
+                    site.pop(field, None)
+    return json.dumps(result, ensure_ascii=False)
 
 
 __all__ = [

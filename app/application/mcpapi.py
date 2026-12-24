@@ -664,10 +664,10 @@ API_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
     *API_SYSTEM_OPERATION_SPECS,
     *API_EXTENDED_OPERATION_SPECS,
 )
-# Lite 不装载 Agent 运行时，因此这些只由 Agent 路由提供的操作不能出现在 MCP 合同中。
-LITE_UNSUPPORTED_AGENT_OPERATIONS = frozenset(
+# 这些 operation 依赖 Lite 裁剪的 Agent 或浏览器登录能力。
+LITE_UNSUPPORTED_OPERATIONS = frozenset(
     {
-        "recommendation.list",
+        "site.cookie.update",
         "search.recommend",
         "slash.list",
         "slash.run",
@@ -678,7 +678,7 @@ LITE_UNSUPPORTED_AGENT_OPERATIONS = frozenset(
 )
 API_OPERATION_SPECS = tuple(
     spec for spec in API_OPERATION_SPECS
-    if spec.operation_id not in LITE_UNSUPPORTED_AGENT_OPERATIONS
+    if spec.operation_id not in LITE_UNSUPPORTED_OPERATIONS
 )
 API_OPERATION_BY_ID = {spec.operation_id: spec for spec in API_OPERATION_SPECS}
 # 身份范围是唯一事实源；不能按 safe_read 批量放行实例、文件或用户数据。
@@ -722,11 +722,11 @@ API_OPERATION_ROUTES: dict[str, ApiOperationRoute] = {
     "download.history.list": ApiOperationRoute("GET", "/api/v1/history/download"),
     "download.history.delete": ApiOperationRoute("DELETE", "/api/v1/history/download"),
     "transfer.history.delete": ApiOperationRoute("DELETE", "/api/v1/history/transfer"),
-    "site.list": ApiOperationRoute("GET", "/api/v1/site/"),
+    "site.list": ApiOperationRoute("GET", "/api/v1/site/query"),
     "site.update": ApiOperationRoute("PUT", "/api/v1/site/"),
     "site.userdata": ApiOperationRoute("GET", "/api/v1/site/userdata/{site_id}"),
     "site.test": ApiOperationRoute("GET", "/api/v1/site/test/{site_id}"),
-    "site.cookie.update": ApiOperationRoute("POST", "/api/v1/site/cookie/{site_id}/set"),
+    "recommendation.list": ApiOperationRoute("GET", "/api/v1/recommend/list"),
     "library.exists": ApiOperationRoute("GET", "/api/v1/mediaserver/exists"),
     "library.latest": ApiOperationRoute("GET", "/api/v1/mediaserver/latest"),
     "storage.settings": ApiOperationRoute("GET", "/api/v1/storage/directories"),
@@ -736,7 +736,7 @@ API_OPERATION_ROUTES: dict[str, ApiOperationRoute] = {
     "transfer.file": ApiOperationRoute("POST", "/api/v1/transfer/manual"),
     "scheduler.list": ApiOperationRoute("GET", "/api/v1/dashboard/schedule"),
     "scheduler.run": ApiOperationRoute("GET", "/api/v1/system/runscheduler"),
-    "workflow.list": ApiOperationRoute("GET", "/api/v1/workflow/"),
+    "workflow.list": ApiOperationRoute("GET", "/api/v1/workflow/query"),
     "workflow.run": ApiOperationRoute("POST", "/api/v1/workflow/{workflow_id}/run"),
     "plugin.installed": ApiOperationRoute("GET", "/api/v1/plugin/"),
     "plugin.market": ApiOperationRoute("GET", "/api/v1/plugin/"),

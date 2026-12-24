@@ -14,17 +14,12 @@
     "workflow_to_db": []
   },
   "direct_adapter_imports": {
-    "count": 1,
+    "count": 0,
     "counts_by_source_root": {
-      "app.application": 1,
+      "app.application": 0,
       "app.chain": 0
     },
-    "edges": [
-      {
-        "source": "app.application.mcpexecutor",
-        "target": "app.adapters.network.http"
-      }
-    ],
+    "edges": [],
     "scope": {
       "imported_symbols": false,
       "parent_package_expansion": false,
@@ -35,14 +30,10 @@
       ],
       "target_root": "app.adapters"
     },
-    "source_count": 1,
-    "sources": [
-      "app.application.mcpexecutor"
-    ],
-    "target_count": 1,
-    "targets": [
-      "app.adapters.network.http"
-    ]
+    "source_count": 0,
+    "sources": [],
+    "target_count": 0,
+    "targets": []
   },
   "direct_egress": {
     "application_chain_counts": {
@@ -798,8 +789,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10073,
-  "edge_sha256": "b9e8bafe56980417d521517f19af4a9f44b24d22c1e55c9b8f07e1e8e244cb94",
+  "edge_count": 10077,
+  "edge_sha256": "89888bf9909cb8ceb045ea772a239fea93a3e0495480710866f92341e675e2ba",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1592,12 +1583,16 @@
     "app.api.endpoints.login -> app.schemas.response",
     "app.api.endpoints.login -> app.schemas.token",
     "app.api.endpoints.login -> app.schemas.user",
+    "app.api.endpoints.mcp -> app.adapters",
+    "app.api.endpoints.mcp -> app.adapters.network",
+    "app.api.endpoints.mcp -> app.adapters.network.http",
     "app.api.endpoints.mcp -> app.api",
     "app.api.endpoints.mcp -> app.api.dependencies",
     "app.api.endpoints.mcp -> app.api.dependencies.mcpkey",
     "app.api.endpoints.mcp -> app.api.response",
     "app.api.endpoints.mcp -> app.application",
     "app.api.endpoints.mcp -> app.application.mcp",
+    "app.api.endpoints.mcp -> app.application.mcpexecutor",
     "app.api.endpoints.mcp -> app.schemas",
     "app.api.endpoints.mcp -> app.schemas.mcp",
     "app.api.endpoints.mcpkey -> app.api",
@@ -1947,6 +1942,7 @@
     "app.api.endpoints.recommend -> app.schemas.event",
     "app.api.endpoints.recommend -> app.schemas.exception",
     "app.api.endpoints.recommend -> app.schemas.music",
+    "app.api.endpoints.recommend -> app.schemas.recommend",
     "app.api.endpoints.recommend -> app.schemas.response",
     "app.api.endpoints.recommend -> app.schemas.token",
     "app.api.endpoints.recommend -> app.schemas.types",
@@ -2363,6 +2359,7 @@
     "app.api.endpoints.workflow -> app.chain",
     "app.api.endpoints.workflow -> app.chain.workflow",
     "app.api.endpoints.workflow -> app.schemas",
+    "app.api.endpoints.workflow -> app.schemas.common",
     "app.api.endpoints.workflow -> app.schemas.response",
     "app.api.endpoints.workflow -> app.schemas.types",
     "app.api.endpoints.workflow -> app.schemas.workflow",
@@ -2774,18 +2771,16 @@
     "app.application.mcp -> app.application.mcpexecutor",
     "app.application.mcp -> app.application.mcppolicy",
     "app.application.mcp -> app.application.security",
+    "app.application.mcp -> app.application.security.mcpaudit",
     "app.application.mcp -> app.application.security.token",
     "app.application.mcp -> app.domain",
     "app.application.mcp -> app.domain.authorization",
     "app.application.mcp -> app.runtime",
-    "app.application.mcp -> app.runtime.settings",
+    "app.application.mcp -> app.runtime.version",
     "app.application.mcpapi -> app.application",
     "app.application.mcpapi -> app.application.mcppolicy",
     "app.application.mcparguments -> app.application",
     "app.application.mcparguments -> app.application.mcpapi",
-    "app.application.mcpexecutor -> app.adapters",
-    "app.application.mcpexecutor -> app.adapters.network",
-    "app.application.mcpexecutor -> app.adapters.network.http",
     "app.application.mcpexecutor -> app.application",
     "app.application.mcpexecutor -> app.application.mcpapi",
     "app.application.mcpexecutor -> app.runtime",
@@ -10875,7 +10870,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1098,
+  "module_count": 1099,
   "modules": [
     "app",
     "app.adapters",
@@ -11863,6 +11858,7 @@
     "app.schemas.plugin",
     "app.schemas.push",
     "app.schemas.query",
+    "app.schemas.recommend",
     "app.schemas.response",
     "app.schemas.rule",
     "app.schemas.search",

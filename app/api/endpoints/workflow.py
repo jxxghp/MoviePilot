@@ -2,7 +2,7 @@
 提供工作流定义、运行状态和执行控制接口。
 """
 
-from typing import Any, List, Optional, cast
+from typing import Any, List, Literal, Optional, cast
 
 from fastapi import Depends, HTTPException, Response, status
 
@@ -32,6 +32,7 @@ from app.application.workflow import (
     get_workflow_manager,
 )
 from app.chain.workflow import WorkflowChain
+from app.schemas.common import JsonObject as _SchemaJsonObject
 from app.schemas.response import Response as _SchemaResponse
 from app.schemas.types import EVENT_TYPE_NAMES, EventType
 from app.schemas.workflow import NameValueOption as _SchemaNameValueOption
@@ -64,6 +65,64 @@ async def list_workflows(
     if response is not None:
         response.headers[COLLECTION_TOTAL_HEADER] = str(await query.count())
     return await query.list(page=page, count=count)
+
+
+@router.get(
+    "/query",
+    summary="按状态、名称或触发方式查询工作流",
+    response_model=List[_SchemaJsonObject],
+    openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True},
+)
+async def query_workflows(
+    response: Response = cast(Response, None),
+    state: Literal["W", "R", "P", "S", "F", "all"] = "all",
+    name: Optional[str] = None,
+    trigger_type: Literal["timer", "event", "manual", "all"] = "all",
+    query: WorkflowQueryService = Depends(get_workflow_query_service),
+    _: Any = Depends(require_web_operation_async("workflow.list")),
+    page: CompatiblePageParam = None,
+    count: CompatibleCountParam = None,
+) -> List[dict[str, Any]]:
+    """
+    按 MCP 列表合同返回工作流元数据，避免输出完整动作上下文。
+    """
+    state_filter = None if state == "all" else state
+    trigger_filter = None if trigger_type == "all" else trigger_type
+    page, count = resolve_compatible_pagination(page, count)
+    if response is not None:
+        response.headers[COLLECTION_TOTAL_HEADER] = str(
+            await query.count(
+                state=state_filter,
+                name=name,
+                trigger_type=trigger_filter,
+            )
+        )
+    workflows = await query.list(
+        state=state_filter,
+        name=name,
+        trigger_type=trigger_filter,
+        page=page,
+        count=count,
+    )
+    results = []
+    for workflow in workflows:
+        normalized_trigger = workflow.trigger_type or "timer"
+        results.append(
+            {
+                "id": workflow.id,
+                "name": workflow.name,
+                "description": workflow.description,
+                "trigger_type": normalized_trigger,
+                "state": workflow.state,
+                "run_count": workflow.run_count,
+                "timer": workflow.timer,
+                "event_type": workflow.event_type,
+                "add_time": workflow.add_time,
+                "last_time": workflow.last_time,
+                "current_action": workflow.current_action,
+            }
+        )
+    return results
 
 
 @router.post("/", summary="创建工作流", response_model=_SchemaResponse[None])
