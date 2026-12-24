@@ -28,7 +28,7 @@ from app.application.mediaserver import (
     AsyncMediaServerQueryRepository,
     MediaServerQueryService,
 )
-from app.application.mediaserver_favorite import MediaServerFavoriteService
+from app.application.mediaserverfavorite import MediaServerFavoriteService
 from app.application.subscription.cards import CardLibraryPort, CardSubscriptionPort, MediaStatusService
 from app.application.transfer.execution import TransferExecutionRepository
 from app.chain.storage import StorageChain

@@ -18,7 +18,6 @@ from app.application.history import (
     TransferHistoryRepository,
 )
 from app.application.history.registration import LocalEntryProbe, RegistrationScopeFactory
-from app.application.mediaserver_favorite import MediaServerFavoriteScopeFactory
 from app.application.outbox import AsyncOutboxDispatchStore, AsyncOutboxStager
 from app.application.plugin.data import PluginDataQueryRepository
 from app.application.rules import AsyncRuleGroupMutationService, SyncRuleGroupMutationService
@@ -49,6 +48,7 @@ from app.runtime.tasks import TaskRegistry
 from app.schemas.types import MediaSource
 
 if TYPE_CHECKING:
+    from app.application.mediaserverfavorite import MediaServerFavoriteScopeFactory
     from app.application.messaging.message import MessageHelper, MessageQueueManager
 
 

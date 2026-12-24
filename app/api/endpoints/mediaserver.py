@@ -56,7 +56,7 @@ from app.application.mediaserver import (
     MediaServerQueryService,
     get_mediaserver_configs,
 )
-from app.application.mediaserver_favorite import (
+from app.application.mediaserverfavorite import (
     MediaServerFavoriteError,
     MediaServerFavoriteRecord,
     MediaServerFavoriteService,
