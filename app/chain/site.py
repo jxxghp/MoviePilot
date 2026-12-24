@@ -406,7 +406,7 @@ class SiteChain(InteractionChainMixin, ChainBase):
             progress_callback: Optional[Callable[..., None]] = None,
     ) -> Optional[Dict[str, SiteUserData]]:
         """
-        刷新所有站点的用户数据
+        刷新启用站点的用户数据，并补抓缺失的图标。
 
         :param progress_callback: 定时服务进度更新回调
         """
@@ -414,6 +414,11 @@ class SiteChain(InteractionChainMixin, ChainBase):
         result: dict[str, SiteUserData] = {}
         sites = [site for site in SitesHelper().get_indexers()
                  if site.get("is_active") and site_access_allowed(site)]
+        try:
+            missing_icons = self.site_repository.get_missing_icon_site_ids()
+        except Exception as error:
+            logger.warning(f"查询待补抓图标的站点失败：{type(error).__name__}")
+            missing_icons = set()
         total_num = len(sites)
         if progress_callback:
             progress_callback(
@@ -435,6 +440,10 @@ class SiteChain(InteractionChainMixin, ChainBase):
                     },
                 )
             userdata = self.refresh_userdata(site)
+            site_id = site.get("id")
+            if isinstance(site_id, int) and site_id in missing_icons:
+                missing_icons.remove(site_id)
+                self._recover_site_icon(site_id)
             if userdata and userdata.userid:
                 any_site_updated = True
                 site_name = str(site.get("name") or site.get("domain") or "")
@@ -455,19 +464,35 @@ class SiteChain(InteractionChainMixin, ChainBase):
 
         return result
 
+    def _recover_site_icon(self, site_id: int) -> None:
+        """
+        仅从当前站点首页重新发现图标，单站失败不影响后续站点数据刷新。
+
+        :param site_id: 本轮尚未缓存图标内容的站点主键
+        """
+        try:
+            site = self.site_repository.get(site_id)
+            if site and site.is_active and site.domain and site_url_access_allowed(site.url):
+                self._cache_site_icon(site, site.domain, site.name, site.url)
+        except Exception as error:
+            logger.warning(f"站点 {site_id} 补抓图标失败：{type(error).__name__}")
+
     @staticmethod
-    def __parse_favicon(url: str, cookie: str, ua: str) -> Tuple[str, Optional[str]]:
+    def __parse_favicon(
+        url: str, cookie: str, ua: str, proxies: Optional[Mapping[str, Any]] = None,
+    ) -> Tuple[str, Optional[str]]:
         """
         解析站点图标地址，并读取其 Base64 编码内容。
 
         :param url: 站点地址
         :param cookie: 站点认证 Cookie 文本
         :param ua: 请求使用的 User-Agent
+        :param proxies: 站点配置指定的代理
         :return: 图标完整地址及 Base64 编码内容，读取失败时内容为 None
         """
         favicon_url = urljoin(url, "favicon.ico")
         with _open_site_response(
-            method="GET", url=url, cookie=cookie, timeout=30, ua=ua
+            method="GET", url=url, cookie=cookie, timeout=30, ua=ua, proxies=proxies
         ) as res:
             if res:
                 html_text = res.text
@@ -482,10 +507,10 @@ class SiteChain(InteractionChainMixin, ChainBase):
                     favicon_url = urljoin(url, fav_link[0])
 
             with _open_site_response(
-                method="GET", url=favicon_url,
+                method="GET", url=favicon_url, proxies=proxies,
                 cookie=cookie if url_tools.UrlUtils.same_origin(url, favicon_url) else None, timeout=15, ua=ua
             ) as res:
-                if res:
+                if res and res.content:
                     return favicon_url, base64.b64encode(res.content).decode()
                 logger.error(f"获取站点图标失败：{url_tools.url_origin_for_log(favicon_url)}")
         finally:
@@ -777,7 +802,6 @@ class SiteChain(InteractionChainMixin, ChainBase):
         if not siteinfo:
             logger.warn(f"未维护站点 {domain} 信息！")
             return
-        cookie = siteinfo.cookie
         indexer = siteshelper.get_indexer(domain)
         if not indexer:
             logger.warn(f"站点 {domain} 索引器不存在！")
@@ -788,23 +812,33 @@ class SiteChain(InteractionChainMixin, ChainBase):
         if not isinstance(icon_domain, str) or not isinstance(icon_name, str):
             logger.warn(f"站点 {domain} 索引器缺少图标域名或名称！")
             return
+        self._cache_site_icon(siteinfo, domain, icon_name, icon_domain)
+
+    def _cache_site_icon(self, siteinfo: SiteSnapshot, domain: str, name: str, url: str) -> None:
+        """
+        抓取图标并在取得内容后写入缓存，失败时保留已有记录。
+
+        :param siteinfo: 提供请求凭据、代理和用户代理的站点快照
+        :param domain: 图标缓存使用的站点域名键
+        :param name: 站点显示名称
+        :param url: 发现图标的首页地址
+        """
         icon_url, icon_base64 = self.__parse_favicon(
-            url=icon_domain,
-            cookie=cookie or "",
+            url=url,
+            cookie=siteinfo.cookie or "",
+            proxies=self.runtime_config.proxy if siteinfo.proxy else None,
             ua=site_rules.resolve_site_user_agent(
                 siteinfo.ua,
                 getattr(self.runtime_config, "site_user_agent", None),
                 self.runtime_config.user_agent,
             ),
         )
-        if icon_url:
-            repository.update_icon(name=icon_name,
-                                   domain=domain,
-                                   icon_url=icon_url,
-                                   icon_base64=icon_base64 or "")
-            logger.info(f"缓存站点 {indexer.get('name')} 图标成功")
+        if icon_base64 and self.site_repository.update_icon(
+            name=name, domain=domain, icon_url=icon_url, icon_base64=icon_base64,
+        ):
+            logger.info(f"缓存站点 {name} 图标成功")
         else:
-            logger.warn(f"缓存站点 {indexer.get('name')} 图标失败")
+            logger.warning(f"缓存站点 {name} 图标失败")
 
     @eventmanager.register(EventType.SiteUpdated)
     def clear_site_data(self, event: Event) -> None:
