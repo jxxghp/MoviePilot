@@ -8,7 +8,7 @@ Lite 只暴露结构化 ``moviepilot_api`` 工具。该工具的完整 oneOf Sch
 from __future__ import annotations
 
 import json
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import Depends, Request
 from fastapi.responses import JSONResponse, Response
@@ -24,7 +24,7 @@ from app.schemas.mcp import McpJsonRpcResponse as _SchemaMcpJsonRpcResponse
 
 router = ResponseAPIRouter()
 _MCP_SERVICE = McpService(McpApiExecutor(request_factory=AsyncRequestUtils))
-_ERROR_RESPONSES = {
+_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
     400: {"model": _SchemaMcpJsonRpcError, "description": "JSON-RPC 请求错误"},
     401: {"model": _SchemaMcpJsonRpcError, "description": "JSON-RPC 认证失败"},
     403: {"model": _SchemaMcpJsonRpcError, "description": "JSON-RPC 访问被拒绝"},
