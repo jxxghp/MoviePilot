@@ -763,8 +763,7 @@ def test_wechat_clawbot_stop_keeps_poll_owner_until_retry() -> None:
     """
     ClawBot 轮询超时后必须保留线程句柄供后续关闭重试。
     """
-    client = WechatClawBot.__new__(WechatClawBot)
-    client._stop_event = threading.Event()
+    client = WechatClawBot(auto_start_polling=False)
     poll_thread = Mock()
     poll_thread.is_alive.return_value = True
     client._poll_thread = poll_thread

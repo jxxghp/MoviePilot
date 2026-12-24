@@ -2,6 +2,7 @@
 微信 ClawBot 的 iLink 协议、扫码登录、持久化状态和消息收发。
 """
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -12,16 +13,17 @@ import re
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 from urllib.parse import quote
 
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 
-from app.adapters.network.http import RequestUtils
+from app.adapters.network.http import AsyncRequestUtils, RequestUtils
 from app.adapters.system.attachment import load_image
 from app.application.messaging.ingress import submit_bound_payload as _submit_bound_payload
 from app.domain.context import Context, MediaInfo
@@ -1643,6 +1645,43 @@ class ILinkClient:
             headers=self._headers(auth_required=True),
             timeout=timeout_seconds + 10,
         ).post(url, json=request_body)
+        return self._parse_poll_response(resp)
+
+    async def poll_updates_async(
+        self, timeout_seconds: int
+    ) -> Tuple[List[ILinkIncomingMessage], Optional[str], Dict[str, Any]]:
+        """
+        执行可取消的长轮询，停止连接时释放在途 HTTP 请求。
+
+        :param timeout_seconds: 长轮询等待预算，单位为秒；HTTP 超时额外预留 10 秒
+        :return: 规范化消息、同步游标和轮询诊断
+        """
+        if not self.bot_token:
+            return [], self.sync_buf, {"success": False, "message": "bot token 未配置"}
+        url = f"{self.base_url}/ilink/bot/getupdates"
+        request_body = self._with_base_info({"get_updates_buf": self.sync_buf or ""})
+        response = await AsyncRequestUtils(
+            headers=self._headers(auth_required=True),
+            timeout=timeout_seconds + 10,
+            http2=False,
+            use_shared_transport=False,
+        ).post(url, json=request_body)
+        if response is None:
+            return self._parse_poll_response(None)
+        try:
+            return self._parse_poll_response(None if response.is_error else response)
+        finally:
+            await response.aclose()
+
+    def _parse_poll_response(
+        self, resp: Any
+    ) -> Tuple[List[ILinkIncomingMessage], Optional[str], Dict[str, Any]]:
+        """
+        校验 getupdates 响应，仅在成功响应符合协议时推进游标。
+
+        :param resp: HTTP 响应，未收到有效响应时为空
+        :return: 消息列表、同步游标和诊断，失败时保留原游标
+        """
         payload = self._json(resp)
         explicit_success = self._resolve_poll_success(payload)
         has_canonical_shape = self._has_canonical_poll_shape(payload)
@@ -1714,6 +1753,62 @@ class ILinkClient:
         return False, err_message
 
 
+class _ClawBotStateStore:
+    """
+    保存连接登录状态，并将旧文件从关机清理的临时目录迁出。
+
+    Redis 继续使用既有缓存键和有效期。
+    """
+
+    # 管理入口可和模块初始化同时读取旧文件，迁移须与文件写入及删除串行。
+    _file_lock = threading.Lock()
+
+    def __init__(self) -> None:
+        """
+        为文件后端选择持久目录，并保留向旧目录读取的入口。
+        """
+        self._cache = FileCache(base=get_runtime_setting("CACHE_PATH") / "wechatclawbot")
+        self._legacy = None if self._cache.is_redis() else FileCache(local_only=True)
+        self._lock = nullcontext() if self._legacy is None else self._file_lock
+
+    def get(self, key: str) -> bytes | None:
+        """
+        读取登录状态，先写入持久目录再删除迁移成功的旧文件。
+
+        :param key: 按连接 ID 或旧名称生成的缓存键
+        :return: 已保存的状态字节，缺失时返回 None
+        """
+        with self._lock:
+            content = self._cache.get(key)
+            if content is None and self._legacy is not None:
+                content = self._legacy.get(key)
+                if content is not None:
+                    self._cache.set(key, content)
+                    self._legacy.delete(key)
+            return cast(bytes | None, content)
+
+    def set(self, key: str, content: bytes) -> None:
+        """
+        写入连接最新的完整登录状态。
+
+        :param key: 连接的缓存键
+        :param content: 序列化状态字节
+        """
+        with self._lock:
+            self._cache.set(key, content)
+
+    def delete(self, key: str) -> None:
+        """
+        清除当前及旧目录中同一键的登录状态。
+
+        :param key: 待移除的缓存键
+        """
+        with self._lock:
+            if self._legacy is not None:
+                self._legacy.delete(key)
+            self._cache.delete(key)
+
+
 class WechatClawBot:
     """
     管理微信 ClawBot 登录缓存、轮询线程、互动目标和通知发送。
@@ -1775,13 +1870,17 @@ class WechatClawBot:
             self._poll_timeout = 25
         self._cache_key = self._build_cache_key(self._identity)
         self._legacy_cache_key = self._build_cache_key(self._config_name)
-        self._filecache = FileCache()
+        self._state_store = _ClawBotStateStore()
         self._lock = threading.Lock()
+        self._poll_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._poll_thread: Optional[threading.Thread] = None
+        self._poll_task: Optional[asyncio.Task[None]] = None
         self._state = self._load_state()
         if self._state.get("bot_token") and self._auto_start_polling:
             self._start_polling()
+        elif self._auto_start_polling:
+            logger.info("微信 ClawBot %s 没有已保存的登录令牌，等待扫码", self._config_name)
 
     def _load_state(self) -> Dict[str, Any]:
         """
@@ -1791,12 +1890,12 @@ class WechatClawBot:
 
         :return: 包含凭据、二维码、游标和互动目标的状态字典；缓存缺失或损坏时使用初始状态
         """
-        content = self._filecache.get(self._cache_key)
+        content = self._state_store.get(self._cache_key)
         if not content and self._legacy_cache_key != self._cache_key:
-            content = self._filecache.get(self._legacy_cache_key)
+            content = self._state_store.get(self._legacy_cache_key)
             if content:
-                self._filecache.set(self._cache_key, content)
-                self._filecache.delete(self._legacy_cache_key)
+                self._state_store.set(self._cache_key, content)
+                self._state_store.delete(self._legacy_cache_key)
         if not content:
             return {
                 "bot_token": None,
@@ -1833,7 +1932,7 @@ class WechatClawBot:
         将当前状态持久化到文件缓存。
         """
         self._state["base_url"] = self._base_url
-        self._filecache.set(
+        self._state_store.set(
             self._cache_key,
             json.dumps(self._state, ensure_ascii=False).encode("utf-8"),
         )
@@ -2064,12 +2163,16 @@ class WechatClawBot:
 
     def stop(self) -> bool:
         """
-        请求停止轮询并最多等待 5 秒，保留未退出线程以便重试。
+        取消在途长轮询并最多等待 5 秒，保留未退出线程以便重试。
 
         :return: 轮询线程不存在或已退出返回 True，仍存活返回 False
         """
-        self._stop_event.set()
-        poll_thread = self._poll_thread
+        with self._poll_lock:
+            self._stop_event.set()
+            poll_thread = self._poll_thread
+            poll_task = self._poll_task
+            if poll_task is not None:
+                poll_task.get_loop().call_soon_threadsafe(self._cancel_poll)
         if (
             poll_thread
             and poll_thread.is_alive()
@@ -2077,25 +2180,57 @@ class WechatClawBot:
         ):
             poll_thread.join(timeout=self._poll_join_timeout_seconds)
         if poll_thread and poll_thread.is_alive():
-            logger.error("微信 ClawBot 消息轮询线程未在关闭预算内退出")
+            logger.error("微信 ClawBot 消息轮询线程未在关闭预算内退出：%s", self._config_name)
             return False
-        self._poll_thread = None
+        with self._poll_lock:
+            if self._poll_thread is poll_thread:
+                self._poll_thread = None
         return True
 
     def _start_polling(self) -> None:
         """
-        启动消息轮询线程。
+        启动连接唯一的消息轮询线程，由线程持有可取消的 HTTP 请求。
         """
-        if not self._state.get("bot_token"):
-            return
-        if self._poll_thread and self._poll_thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._poll_thread = threading.Thread(target=self._poll_loop, daemon=True)
-        self._poll_thread.start()
-        logger.info("消息轮询线程已启动")
+        with self._poll_lock:
+            if not self._state.get("bot_token") or (self._poll_thread and self._poll_thread.is_alive()):
+                return
+            self._stop_event.clear()
+            self._poll_thread = threading.Thread(target=self._run_polling, daemon=True)
+            self._poll_thread.start()
+        logger.info("微信 ClawBot %s 消息轮询线程已启动", self._config_name)
 
-    def _poll_loop(self) -> None:
+    def _cancel_poll(self) -> None:
+        """
+        在轮询线程内取消仍活跃的任务，同一任务只请求取消一次。
+        """
+        with self._poll_lock:
+            if self._poll_task is not None:
+                self._poll_task.cancel()
+                self._poll_task = None
+
+    def _run_polling(self) -> None:
+        """
+        在轮询线程内运行独立事件循环，保持模块的同步启停接口。
+        """
+        asyncio.run(self._poll_loop())
+
+    async def _poll_loop(self) -> None:
+        """
+        登记轮询任务的取消入口，退出前等待在途 HTTP 请求释放连接。
+        """
+        with self._poll_lock:
+            if self._stop_event.is_set():
+                return
+            self._poll_task = asyncio.current_task()
+        try:
+            await self._poll_messages()
+        except asyncio.CancelledError:
+            pass
+        finally:
+            with self._poll_lock:
+                self._poll_task = None
+
+    async def _poll_messages(self) -> None:
         """
         轮询并先保存游标，再同步转发每条入站消息。
 
@@ -2107,7 +2242,7 @@ class WechatClawBot:
         while not self._stop_event.is_set() and self._state.get("bot_token"):
             try:
                 client = self._build_client()
-                messages, sync_buf, result = client.poll_updates(
+                messages, sync_buf, result = await client.poll_updates_async(
                     timeout_seconds=self._poll_timeout
                 )
                 if self._stop_event.is_set():
@@ -2138,6 +2273,8 @@ class WechatClawBot:
                         )
                 consecutive_failures = 0
             except Exception as err:
+                if self._stop_event.is_set():
+                    return
                 consecutive_failures += 1
                 delay = backoff[min(consecutive_failures - 1, len(backoff) - 1)]
                 logger.warning(f"轮询异常，{delay}s 后重试：{err}")
@@ -2145,7 +2282,7 @@ class WechatClawBot:
                     logger.error("轮询连续失败，已清理登录状态")
                     self._clear_login_state()
                     break
-                self._stop_event.wait(delay)
+                await asyncio.sleep(delay)
 
     def _forward_to_message_chain(self, payload: dict[str, Any]) -> bool:
         """
@@ -2319,13 +2456,13 @@ class WechatClawBot:
         if source_name == target_name:
             return True, "通知名称未变化，无需迁移登录缓存"
 
-        cache = FileCache()
+        cache = _ClawBotStateStore()
         source_key = cls._build_cache_key(source_name)
         target_key = cls._build_cache_key(target_name)
         source_state = cache.get(source_key)
         if not source_state:
             return True, "未找到可迁移的微信 ClawBot 登录缓存"
-        if cache.exists(target_key) and not overwrite:
+        if not overwrite and cache.get(target_key) is not None:
             return True, "新名称下已存在登录缓存，跳过迁移"
 
         cache.set(target_key, source_state)
@@ -2344,7 +2481,7 @@ class WechatClawBot:
         :param current: 修改后完整通知配置列表，用稳定 id 判断保留与删除
         :return: 含 success 与说明的同步结果；缓存操作异常向上传播
         """
-        cache = FileCache()
+        cache = _ClawBotStateStore()
         old_by_id = {str(item.get("id")): item for item in previous if item.get("id")}
         current_ids = {str(item.get("id")) for item in current if item.get("id")}
         for item in current:
@@ -2355,7 +2492,7 @@ class WechatClawBot:
             if old and old.get("name") and old.get("name") != item.get("name"):
                 legacy_key = cls._build_cache_key(str(old["name"]))
                 target_key = cls._build_cache_key(identity)
-                if not cache.exists(target_key) and cache.exists(legacy_key):
+                if cache.get(target_key) is None:
                     content = cache.get(legacy_key)
                     if content:
                         cache.set(target_key, content)
