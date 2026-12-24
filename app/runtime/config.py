@@ -97,9 +97,12 @@ def _cgroup_memory_limit_bytes() -> Optional[int]:
             continue
         if 0 < limit < 1 << 60:
             return limit
+    sysconf = getattr(os, "sysconf", None)
+    if sysconf is None:
+        return None
     try:
-        page_size = int(os.sysconf("SC_PAGE_SIZE"))
-        page_count = int(os.sysconf("SC_PHYS_PAGES"))
+        page_size = int(sysconf("SC_PAGE_SIZE"))
+        page_count = int(sysconf("SC_PHYS_PAGES"))
     except (OSError, ValueError, TypeError):
         return None
     physical_memory = page_size * page_count
