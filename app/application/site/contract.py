@@ -917,3 +917,11 @@ class SiteRepository(SiteQueryPort, SiteWritePort, Protocol):
     """
     组合宿主所需全部站点查询和写入能力。
     """
+
+    def get_missing_icon_site_ids(self) -> set[int]:
+        """
+        批量查询尚未缓存图标内容的启用站点。
+
+        :return: 没有图标记录或仅保存了图标地址的启用站点主键集合
+        """
+        ...

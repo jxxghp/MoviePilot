@@ -443,6 +443,12 @@ class TransactionalSiteRepository:
             lambda repository: repository.async_count_userdata_latest()
         )
 
+    def get_missing_icon_site_ids(self) -> set[int]:
+        """
+        在独立短会话内读取需要补抓图标的站点主键。
+        """
+        return self._read(lambda repository: repository.get_missing_icon_site_ids())
+
     async def async_get_icon_by_domain(
         self,
         domain: str,

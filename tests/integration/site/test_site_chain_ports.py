@@ -690,6 +690,94 @@ def test_site_adapter_does_not_swallow_caller_errors(monkeypatch) -> None:
     assert warnings == []
 
 
+def test_site_refresh_recovers_missing_icons_without_reloading_cached_sites(monkeypatch) -> None:
+    """
+    公开站点没有用户资料也能补抓图标，失败后下轮从首页重新发现，命中后停止请求。
+    """
+    site = {"id": 1, "name": "Port Test", "domain": "https://port.test/", "is_active": True}
+    helper = Mock()
+    helper.get_indexers.return_value = [site, dict(site, id=2), dict(site, id=3, is_active=False)]
+    monkeypatch.setattr(site_module, "SitesHelper", lambda: helper)
+    chain = _chain()
+    chain.runtime_config.proxy = {"https": "http://proxy.test"}
+    chain.refresh_userdata = Mock(return_value=None)
+    chain.site_repository = Mock()
+    chain.site_repository.get_missing_icon_site_ids.side_effect = [{1, 3}, {1}, set()]
+    chain.site_repository.get.return_value = SiteSnapshot(
+        id=1, name="Port Test", domain="port.test", url=site["domain"], public=True, is_active=True, proxy=1,
+    )
+    http = _FakeHttpPort(
+        _FakeResponse(200, text="<html><head></head></html>"),
+        _FakeResponse(404),
+        _FakeResponse(200, text=(
+            '<head><link rel="shortcut icon" type="image/png" href="/static/favicon.png">'
+            '<link rel="icon" type="image/png" href="/static/favicon.png"></head>'
+        )),
+        _FakeResponse(200, content=b"icon"),
+    )
+    _configure(http)
+
+    assert chain.refresh_userdatas() == {}
+    chain.site_repository.update_icon.assert_not_called()
+    assert chain.refresh_userdatas() == {}
+    assert chain.refresh_userdatas() == {}
+
+    assert [call["url"] for call in http.calls] == [
+        "https://port.test/", "https://port.test/favicon.ico",
+        "https://port.test/", "https://port.test/static/favicon.png",
+    ]
+    assert http.closed == 4
+    assert all(call["proxies"] == chain.runtime_config.proxy for call in http.calls)
+    assert chain.refresh_userdata.call_count == 6
+    chain.site_repository.update_icon.assert_called_once_with(
+        name="Port Test", domain="port.test", icon_url="https://port.test/static/favicon.png", icon_base64="aWNvbg==",
+    )
+
+
+def test_site_icon_errors_do_not_abort_userdata_refresh(monkeypatch) -> None:
+    """
+    图标批量查询失败和单站异常都不应中断正常刷新或泄露异常中的地址。
+    """
+    helper = Mock()
+    helper.get_indexers.return_value = [{"id": 1, "is_active": True}, {"id": 2, "is_active": True}]
+    monkeypatch.setattr(site_module, "SitesHelper", lambda: helper)
+    chain = _chain()
+    chain.refresh_userdata = Mock(return_value=None)
+    chain.site_repository = Mock()
+    chain.site_repository.get_missing_icon_site_ids.side_effect = [RuntimeError("secret"), {1, 2}]
+    chain.site_repository.get.side_effect = [ValueError("secret"), None]
+    warnings = []
+    monkeypatch.setattr(site_module.logger, "warning", warnings.append)
+
+    assert chain.refresh_userdatas() == {}
+    assert chain.refresh_userdatas() == {}
+
+    assert chain.refresh_userdata.call_count == 4
+    assert chain.site_repository.get.call_count == 2
+    assert len(warnings) == 2 and all("secret" not in message for message in warnings)
+
+
+@pytest.mark.parametrize("responses", [(None,), (_FakeResponse(200, text="<head/>"), _FakeResponse(200))])
+def test_site_update_does_not_cache_failed_favicon(monkeypatch, responses) -> None:
+    """
+    首页不可用或图标内容为空时不能把推测的默认地址写入缓存或报告成功。
+    """
+    helper = Mock()
+    helper.get_indexer.return_value = {"name": "Port Test", "domain": "https://port.test/"}
+    monkeypatch.setattr(site_module, "SitesHelper", lambda: helper)
+    chain = _chain()
+    chain.site_repository = Mock()
+    chain.site_repository.get_by_domain.return_value = _public_site()
+    _configure(_FakeHttpPort(*responses))
+    messages = []
+    monkeypatch.setattr(site_module.logger, "info", messages.append)
+
+    chain.cache_site_icon(SimpleNamespace(event_data={"domain": "port.test"}))
+
+    chain.site_repository.update_icon.assert_not_called()
+    assert not any("图标成功" in message for message in messages)
+
+
 def test_favicon_failure_logs_only_site_origin(monkeypatch) -> None:
     """
     图标或页面读取失败的日志只记录来源地址，页面提供的图标 URL 中的令牌不能写入日志。
