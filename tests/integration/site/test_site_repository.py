@@ -67,6 +67,23 @@ async def test_site_writes_refresh_image_domains(db, monkeypatch) -> None:
     assert "https://async-image.example" in domains
 
 
+@pytest.mark.parametrize("old_content", [None, "", "data:image/ico;base64,QUJD"])
+def test_missing_site_icon_ids_follow_cached_content(db, old_content) -> None:
+    """
+    未缓存及仅有旧地址的站点需要补抓，写入有效内容后退出补抓范围。
+    """
+    domain = "icon.example"
+    site = Site(name="图标站点", domain=domain, url="https://icon.example/")
+    db.add(site)
+    db.watermark(SiteIcon)
+    repository = _transactional_repository()
+    assert site.id in repository.get_missing_icon_site_ids()
+    db.add(SiteIcon(name=site.name, domain=domain, url="https://icon.example/favicon.ico", base64=old_content))
+    assert (site.id in repository.get_missing_icon_site_ids()) == (not old_content)
+    repository.update_icon(site.name, domain, "https://icon.example/static/favicon.png", "aWNvbg==")
+    assert site.id not in repository.get_missing_icon_site_ids()
+
+
 def test_transactional_repository_projects_frozen_site_snapshot(db) -> None:
     """
     独立仓储应在 Session 内复制 JSON 并返回不可变站点快照。

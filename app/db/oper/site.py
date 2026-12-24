@@ -720,6 +720,16 @@ class SiteOper(DbOper):
             lambda session: SiteUserData.get_latest(session)
         )
 
+    def get_missing_icon_site_ids(self) -> set[int]:
+        """
+        仅查询缺少图标内容的启用站点主键，避免逐站读取图标正文。
+        """
+        cached = select(SiteIcon.id).where(
+            SiteIcon.domain == Site.domain, SiteIcon.base64 != "",
+        ).exists()
+        statement = select(Site.id).where(Site.is_active.is_(True), Site.domain != "", ~cached)
+        return self._execute_sync_query(lambda session: set(session.scalars(statement)))
+
     def get_icon_by_domain(self, domain: str) -> Optional[SiteIcon]:
         """
         按域名获取站点图标
