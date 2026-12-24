@@ -58,3 +58,67 @@ def test_tag_filter_ignores_spaces_after_commas():
 
     assert error is False
     assert [torrent["hash"] for torrent in torrents] == ["both"]
+
+
+def test_select_download_files_waits_for_unwanted_priority_before_wanted(monkeypatch):
+    """
+    qBittorrent 异步生效 filePrio 时，先确认 unwanted=0 已回读生效，再仅设置仍为 0 的目标文件并最终校验。
+    """
+    import app.modules.qbittorrent as qb_module
+    from app.modules.qbittorrent import QbittorrentModule
+
+    monkeypatch.setattr(qb_module, "get_runtime_setting", lambda key, default=None: [".mkv"])
+    monkeypatch.setattr(qb_module.time, "sleep", lambda _s: None)
+    server = Mock()
+    server.is_force_resume.return_value = False
+    server.set_files.return_value = True
+    server.start_torrents.return_value = True
+    server.get_files.side_effect = [
+        [
+            {"id": 0, "name": "Show.S01E01.mkv", "priority": 1},
+            {"id": 1, "name": "Show.S01E02.mkv", "priority": 1},
+            {"id": 2, "name": "Show.S01E03.mkv", "priority": 1},
+        ],
+        [
+            {"id": 0, "name": "Show.S01E01.mkv", "priority": 1},
+            {"id": 1, "name": "Show.S01E02.mkv", "priority": 1},
+            {"id": 2, "name": "Show.S01E03.mkv", "priority": 1},
+        ],
+        [
+            {"id": 0, "name": "Show.S01E01.mkv", "priority": 0},
+            {"id": 1, "name": "Show.S01E02.mkv", "priority": 0},
+            {"id": 2, "name": "Show.S01E03.mkv", "priority": 1},
+        ],
+    ]
+
+    ok, _msg = QbittorrentModule._select_download_files(server, "abc", {3}, None)
+
+    assert ok is True
+    assert server.set_files.call_count == 1
+    assert server.set_files.call_args.kwargs == {
+        "torrent_hash": "abc", "file_ids": [0, 1], "priority": 0,
+    }
+    server.start_torrents.assert_called_once_with("abc")
+
+
+def test_select_download_files_refuses_start_when_unwanted_priority_never_settles(monkeypatch):
+    """
+    若回读一直未能确认 unwanted=0，不得启动整包下载。
+    """
+    import app.modules.qbittorrent as qb_module
+    from app.modules.qbittorrent import QbittorrentModule
+
+    monkeypatch.setattr(qb_module, "get_runtime_setting", lambda key, default=None: [".mkv"])
+    monkeypatch.setattr(qb_module.time, "sleep", lambda _s: None)
+    server = Mock()
+    server.set_files.return_value = True
+    server.get_files.return_value = [
+        {"id": 0, "name": "Show.S01E01.mkv", "priority": 1},
+        {"id": 1, "name": "Show.S01E02.mkv", "priority": 1},
+    ]
+
+    ok, msg = QbittorrentModule._select_download_files(server, "abc", {2}, None)
+
+    assert ok is False
+    assert "未确认" in msg
+    server.start_torrents.assert_not_called()
