@@ -378,7 +378,6 @@ class QQBot:
             if not resp or not resp.content:
                 return None
 
-            import pillow_avif  # noqa: F401  # pylint: disable=unused-import
             from PIL import Image
 
             data = resp.content[:65536] if len(resp.content) > 65536 else resp.content

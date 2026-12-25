@@ -233,7 +233,9 @@ def test_direct_url_audit_requirement_rejects_unlocked_source(tmp_path: Path) ->
 @pytest.mark.parametrize("path", (RELEASE_WORKFLOW, BETA_WORKFLOW))
 def test_release_builds_publish_both_architectures_directly(path: Path) -> None:
     """
-    正式版和 Beta 直接构建发布双架构产物，删除扫描专用候选流程。
+    正式版和 Beta 对各自的双架构产物同时发布原 gzip 标签和独立的 zstd 标签。
+
+    :param path: 正式或 Beta 发布流程文件
     """
     workflow = _load_workflow(path)
     steps = workflow["jobs"]["Docker-build"]["steps"]
@@ -244,6 +246,14 @@ def test_release_builds_publish_both_architectures_directly(path: Path) -> None:
         assert config["push"] is True
         assert config["pull"] is True
         assert set(config["platforms"].split()) == {"linux/amd64", "linux/arm64/v8"}
+        # 全局 tags 会重写两个导出器的 name，导致两种格式推到同一标签。
+        assert "tags" not in config
+        source = "meta_ft" if "MOVIEPILOT_PYTHON_VARIANT=free-threaded" in config["build-args"] else "meta"
+        tags = f"fromJSON(steps.{source}.outputs.json).tags"
+        gzip, zstd = config["outputs"].strip().splitlines()
+        assert 'type=image,"name=${{ join(' + tags + ", ',') }}\",compression=gzip," in gzip
+        assert 'type=image,"name=${{ join(' + tags + ", '-zstd,') }}-zstd\",compression=zstd," in zstd
+        assert "compression-level=15,force-compression=true,oci-mediatypes=true" in zstd
         assert "cache-to" in config
     assert all("trivy" not in step.get("uses", "") for step in steps)
 

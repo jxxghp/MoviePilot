@@ -277,6 +277,14 @@ free-threaded 构建使用 `METEORJSON_BUILD_FREETHREADED=1`。该分支维护�
 Docker 镜像直接基于官方基础镜像构建，只安装应用运行所需的系统依赖；不运行镜像漏洞扫描，
 也不为扫描结果刷新系统包、删除基础镜像自带工具或维护漏洞忽略清单。正式版和 Beta 均直接构建
 并发布标准版与 free-threaded 版的双架构镜像。应用锁定依赖仍按上述流程审计。
+两种镜像的原标签使用 gzip。支持 OCI Zstandard 的客户端还可在标签后加 `-zstd`，
+例如 `latest-zstd` 和 `beta-zstd`。两种压缩格式共用同一份运行文件，切换时可能需要重新下载已有层。
+旧版 NAS 或镜像代理若不支持这种格式，请继续使用原标签。
+
+飞书通道使用宿主自带的客户端。直接导入 `lark_oapi` 的插件需在自己的 `requirements.txt`
+中声明 `lark-oapi`。AVIF 图片使用 Pillow 自带的编解码器，自行编译 Pillow 时需启用 AVIF 支持。
+系统托盘依赖 `pystray` 仅在 Windows 安装。
+
 `v3` 分支自动发布仅在 `version.py` 的 `APP_VERSION` 或 `FRONTEND_VERSION` 值发生变化时运行；
 只修改该文件的说明文字不会重建正式镜像。维护者仍可通过手动触发正式发布工作流重建当前版本。
 

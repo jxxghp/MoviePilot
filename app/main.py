@@ -163,7 +163,7 @@ def request_shutdown() -> None:
 
 def start_tray() -> None:
     """
-    启动托盘图标
+    仅在 Windows 打包版中加载托盘依赖并启动图标。
     """
 
     if not SystemUtils.is_frozen():
@@ -186,7 +186,8 @@ def start_tray() -> None:
         request_shutdown()
         TrayIcon.stop()
 
-    import pystray
+    # 非 Windows 环境不安装此依赖，保留显式导入供打包工具识别。
+    import pystray  # pylint: disable=import-error
     from PIL import Image
 
     TrayIcon = pystray.Icon(

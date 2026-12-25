@@ -59,7 +59,7 @@ COMMON_PREFLIGHT_IMPORTS = frozenset({
     "meteorjson",
     "oss2",
     "pillow",
-    "pillow-avif-plugin",
+    "pillow-avif",
     "pydantic-core",
     "site-resource",
     "zstandard",
@@ -396,7 +396,7 @@ probe("zstandard", "zstandard")
 probe("bcrypt", "bcrypt._bcrypt")
 probe("pydantic-core", "pydantic_core._pydantic_core")
 probe("pillow", "PIL._imaging")
-probe("pillow-avif-plugin", "pillow_avif")
+probe("pillow-avif", "PIL._avif")
 probe("cryptography", "cryptography.hazmat.bindings._rust")
 probe("greenlet", "greenlet._greenlet")
 probe("asyncpg", "asyncpg")

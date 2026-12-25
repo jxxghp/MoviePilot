@@ -2,12 +2,13 @@
 平台投递冻结计划、确认进度与断点恢复。
 """
 
-
-
+import io
 from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from PIL import Image
 
 from app.application.messaging.delivery import (
     claim_notification_part,
@@ -23,6 +24,20 @@ from app.schemas.exception import NotificationDeliveryError
 from app.schemas.message import Message
 from app.schemas.system import NotificationConf
 from app.schemas.types import NotificationChannel
+
+
+def test_qq_reads_avif_dimensions_from_image_header(monkeypatch):
+    """
+    使用实际编码的透明 AVIF 验证 QQ Markdown 图片尺寸探测。
+
+    :param monkeypatch: 替换远程图片请求
+    """
+    content = io.BytesIO()
+    Image.new("RGBA", (31, 19), (40, 80, 120, 128)).save(content, format="AVIF")
+    response = SimpleNamespace(content=content.getvalue())
+    monkeypatch.setattr("app.modules.qqbot.qqbot.RequestUtils.get_res", Mock(return_value=response))
+
+    assert QQBot._get_image_size("https://example.com/cover.avif") == (31, 19)
 
 
 @pytest.mark.parametrize("confirmed", [True, False])

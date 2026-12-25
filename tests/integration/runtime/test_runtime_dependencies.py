@@ -124,6 +124,20 @@ def test_json_compatibility_uses_patched_native_implementation():
         orjson.loads(view)
 
 
+def test_host_runtime_uses_native_avif_and_windows_only_tray():
+    """
+    核对宿主的跨平台依赖边界，插件专用的飞书 SDK 由插件自行安装。
+    """
+    project_file = Path(__file__).resolve().parents[3] / "pyproject.toml"
+    with project_file.open("rb") as file:
+        requirements = tomllib.load(file)["project"]["dependencies"]
+
+    assert ("pillow-avif", "PIL._avif") in dependency_doctor.NATIVE_MODULES
+    assert not any(item.startswith(("lark-oapi", "pillow-avif-plugin")) for item in requirements)
+    tray, = (item for item in requirements if item.startswith("pystray"))
+    assert tray.partition(";")[2].strip() == "sys_platform == 'win32'"
+
+
 def test_windows_runtime_profiles_isolate_pywin32_dependency():
     """
     标准 Windows 保留 named-pipe 依赖，free-threaded profile 不解析 pywin32。

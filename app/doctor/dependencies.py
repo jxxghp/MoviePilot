@@ -39,7 +39,8 @@ NATIVE_MODULES = (
     ("orjson-compat", "orjson"),
     ("oss2", "oss2"),
     ("pillow", "PIL._imaging"),
-    ("pillow-avif-plugin", "pillow_avif"),
+    # 使用 Pillow 自带的 AVIF 编解码器，不能只检查能否导入纯 Python 格式插件。
+    ("pillow-avif", "PIL._avif"),
     ("pydantic-core", "pydantic_core._pydantic_core"),
     ("zstandard", "zstandard"),
 )

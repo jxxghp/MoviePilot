@@ -124,7 +124,7 @@ def valid_preflight(variant: str) -> dict:
         "meteorjson",
         "oss2",
         "pillow",
-        "pillow-avif-plugin",
+        "pillow-avif",
         "pydantic-core",
         "site-resource",
         "zstandard",

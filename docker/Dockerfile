@@ -187,6 +187,9 @@ WORKDIR /app
 COPY --from=uv /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock ./
 
+# 构建时的依赖探测不打包字节码。最终镜像不继承此阶段的环境，运行时仍可正常缓存。
+ENV PYTHONDONTWRITEBYTECODE=1
+
 
 # 准备标准 Python 运行环境
 FROM prepare_venv_common AS prepare_venv_standard
@@ -300,6 +303,7 @@ RUN set -eu; \
 # 准备镜像内置插件
 FROM prepare_payload AS prepare_plugins
 
+ARG TARGETARCH
 ARG MOVIEPILOT_PLUGINS_REF="main"
 
 RUN set -eu; \
@@ -310,6 +314,19 @@ RUN set -eu; \
     test -n "${plugin_root}"; \
     mkdir -p /plugins; \
     cp -a "${plugin_root}/plugins.v3/." /plugins/
+
+# LunaTV 根据平台选择离线包。只清理同版本的异构副本，保留本机包、许可文件和其它资源。
+RUN set -eu; \
+    case "${TARGETARCH:-$(uname -m)}" in \
+        arm64|aarch64) native=arm64; other=x64 ;; \
+        amd64|x86_64) native=x64; other=arm64 ;; \
+        *) exit 0 ;; \
+    esac; \
+    for archive in /plugins/lunatvsource/vendor/n_m3u8dl_re/N_m3u8DL-RE_*_linux-"${native}"_*.tar.gz; do \
+        [ -s "$archive" ] || continue; \
+        counterpart="${archive%_linux-*}_linux-${other}_${archive##*_linux-${native}_}"; \
+        if [ -f "$counterpart" ]; then rm -- "$counterpart"; fi; \
+    done
 
 
 # 准备站点资源

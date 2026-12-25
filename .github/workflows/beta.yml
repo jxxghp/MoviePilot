@@ -189,7 +189,11 @@ jobs:
             linux/arm64/v8
           push: true
           pull: true
-          tags: ${{ steps.meta.outputs.tags }}
+          # 同次构建生成两种压缩格式。原标签保留 gzip，另为每个仓库和标签派生 -zstd。
+          # 为两个导出器分别指定 name，避免全局 tags 覆盖各自的标签。
+          outputs: |
+            type=image,"name=${{ join(fromJSON(steps.meta.outputs.json).tags, ',') }}",compression=gzip,compression-level=9,force-compression=true
+            type=image,"name=${{ join(fromJSON(steps.meta.outputs.json).tags, '-zstd,') }}-zstd",compression=zstd,compression-level=15,force-compression=true,oci-mediatypes=true
           build-args: |
             MOVIEPILOT_FRONTEND_VERSION=${{ steps.release_version.outputs.frontend_version }}
             MOVIEPILOT_FRONTEND_SHA256=${{ steps.payloads.outputs.frontend_sha256 }}
@@ -224,7 +228,11 @@ jobs:
             linux/arm64/v8
           push: true
           pull: true
-          tags: ${{ steps.meta_ft.outputs.tags }}
+          # 同次构建生成两种压缩格式。原标签保留 gzip，另为每个仓库和标签派生 -zstd。
+          # 为两个导出器分别指定 name，避免全局 tags 覆盖各自的标签。
+          outputs: |
+            type=image,"name=${{ join(fromJSON(steps.meta_ft.outputs.json).tags, ',') }}",compression=gzip,compression-level=9,force-compression=true
+            type=image,"name=${{ join(fromJSON(steps.meta_ft.outputs.json).tags, '-zstd,') }}-zstd",compression=zstd,compression-level=15,force-compression=true,oci-mediatypes=true
           build-args: |
             MOVIEPILOT_FRONTEND_VERSION=${{ steps.release_version.outputs.frontend_version }}
             MOVIEPILOT_FRONTEND_SHA256=${{ steps.payloads.outputs.frontend_sha256 }}

@@ -625,8 +625,6 @@ class ImageHelper(metaclass=Singleton):
         if not content:
             return None
         try:
-            # 与图片内容校验一起加载，确保精简构建也能处理 AVIF。
-            import pillow_avif  # noqa: F401  # pylint: disable=unused-import
             from PIL import Image
 
             with Image.open(io.BytesIO(content)) as image:

@@ -56,7 +56,6 @@ class _DummyError(Exception):
 
 # 被测模块会绑定 import 期的桩对象，退出后需同时还原这期间加载的 app 模块图。
 _STUB_MODULES = dict([
-    _stub("pillow_avif"),
     _stub("aiofiles"),
     _stub("psutil"),
     _stub("app.application.site.sites", SitesHelper=_Dummy),

@@ -46,8 +46,6 @@ dependencies = [
     "langchain-openai~=1.3.2",
     "langgraph~=1.2.14",
     "langgraph-checkpoint~=4.2.0",
-    # 宿主飞书渠道已改用自研 OpenAPI 与长连接客户端，此 SDK 暂时保留给插件使用。
-    "lark-oapi~=1.6.8",
     "moviepilot-rust~=0.3.19",
     "mutagen~=1.47.0",
     "openai~=2.41.1",
@@ -57,7 +55,6 @@ dependencies = [
     "packaging~=26.3",
     "parse~=1.22.1",
     "pillow~=13.0.0",
-    "pillow-avif-plugin~=1.5.5",
     "pinyin2hanzi~=0.1.1",
     "pypinyin~=0.55.0",
     "plexapi~=4.18.1",
@@ -70,7 +67,8 @@ dependencies = [
     "pyotp~=2.9.0",
     "pyparsing~=3.3.2",
     "pyquery~=2.0.1",
-    "pystray~=0.19.5",
+    # 系统托盘仅在 Windows 桌面端启动。
+    "pystray~=0.19.5 ; sys_platform == 'win32'",
     # 宿主 Telegram 渠道已改用自研 Bot API 客户端，此 SDK 暂时保留给插件使用。
     "pytelegrambotapi~=4.36.0",
     "python-dateutil~=2.9.0.post0",

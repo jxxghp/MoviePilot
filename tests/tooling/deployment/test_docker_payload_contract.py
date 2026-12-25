@@ -26,6 +26,9 @@ BETA_WORKFLOW = ROOT / ".github" / "workflows" / "beta.yml"
 def _read(path: Path) -> str:
     """
     读取构建合同文件。
+
+    :param path: 构建输入的路径
+    :return: 文件的 UTF-8 文本
     """
     return path.read_text(encoding="utf-8")
 
@@ -89,6 +92,9 @@ def test_docker_separates_symbols_before_verifying_each_runtime() -> None:
     两种 ABI 都要校验处理后的二进制，符号和原始安装清单只通过独立目标导出。
     """
     dockerfile = _read(DOCKERFILE)
+    common = dockerfile.split("FROM base AS prepare_venv_common", 1)[1].split("\nFROM ", 1)[0]
+    assert "PYTHONDONTWRITEBYTECODE=1" in common
+    assert "PYTHONDONTWRITEBYTECODE" not in dockerfile.split("FROM prepare_browser_deps AS final", 1)[1]
     for variant in ("standard", "free-threaded"):
         stage = dockerfile.split(f" AS verify_venv_{variant}\n", 1)[1].split("\nFROM ", 1)[0]
         assert stage.index("-B /tmp/split_debug.py") < stage.index("moviepilot-runtime-dependencies.py --full")
@@ -179,6 +185,31 @@ def test_dockerfile_assigns_each_payload_to_an_independent_stage() -> None:
     assert 'cp -a "${plugin_root}/plugins.v3/." /plugins/' in plugin_stage
     assert "plugins.v2" not in plugin_stage
     assert '"${plugin_root}/package.json"' not in plugin_stage
+
+
+@pytest.mark.parametrize("target,kept", [("arm64", "arm64"), ("amd64", "x64"), ("unknown", None)])
+def test_lunatv_archive_selection_preserves_offline_installation(tmp_path: Path, target: str, kept: str | None) -> None:
+    """
+    运行真实筛选命令，架构未知或缺少同版本本机包时应保留原文件。
+
+    :param tmp_path: 模拟内置插件目录
+    :param target: BuildKit 目标架构
+    :param kept: 应留下的架构，未知架构保留全部
+    """
+    stage = _read(DOCKERFILE).split("FROM prepare_payload AS prepare_plugins", 1)[1].split("\nFROM ", 1)[0]
+    assert "ARG TARGETARCH" in stage
+    command = stage.rsplit("\nRUN ", 1)[1].split("\n\n", 1)[0]
+    directory = tmp_path / "lunatvsource/vendor/n_m3u8dl_re"
+    directory.mkdir(parents=True)
+    archives = {arch: f"N_m3u8DL-RE_v1_linux-{arch}_date.tar.gz" for arch in ("x64", "arm64")}
+    other = {"LICENSE", "README.md", "N_m3u8DL-RE_v2_linux-arm64_date.tar.gz", "unrelated_linux-x64_date.tar.gz"}
+    for name in other.union(archives.values()):
+        (directory / name).write_text(name, encoding="utf-8")
+
+    subprocess.run(["sh", "-c", f"TARGETARCH={target}\n" + command.replace("/plugins/", "./")], cwd=tmp_path, check=True)
+
+    expected = other.union(archives.values()) if kept is None else other.union({archives[kept]})
+    assert {path.name: _read(path) for path in directory.iterdir()} == {name: name for name in expected}
 
 
 def test_plugin_runtime_updates_preserve_host_entrypoint() -> None:
