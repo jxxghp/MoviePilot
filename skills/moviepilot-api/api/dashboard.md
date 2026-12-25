@@ -83,6 +83,66 @@ Identity scope: `admin`; required role: `system_admin`.
 
 This category document is self-contained: the shared models below are included so the Agent does not need a second Skill document before calling the API.
 
+### `Action-Input`
+工作流中的一个可执行动作节点。
+- `branch_policy` (string|null): 多出边分支策略
+- `concurrency_key` (string|null): 并发互斥键
+- `data` (object|null): 参数
+- `description` (string|null): 动作描述
+- `fail_policy` (string|null): 动作失败后的工作流处理策略
+- `id` (string|null): 动作ID
+- `inputs` (array<string>|null): 动作输入声明
+- `join_policy` (string|null): 多上游节点汇合策略
+- `name` (string|null): 动作名称
+- `outputs` (object|null): 动作输出声明
+- `position` (ActionPosition-Input|null): 位置
+- `retry` (ActionRetry-Input|null): 动作重试策略
+- `timeout` (integer|null): 动作执行超时时间（秒）
+- `type` (string|null): 动作类型 (类名)
+
+### `ActionFlow-Input`
+工作流动作节点间的一条有向连接。
+- `animated` (boolean|null; default `True`): 是否动画流程
+- `branch_policy` (string|null): 源节点分支策略
+- `condition` (string|null): 流转条件表达式
+- `data` (object|null): 流程扩展配置
+- `id` (string|null): 流程ID
+- `join_policy` (string|null): 目标节点汇合策略
+- `source` (string|null): 源动作
+- `target` (string|null): 目标动作
+
+### `ActionPosition-Input`
+工作流编辑器中的动作节点坐标，保留未知 JSON 扩展字段。
+- `x` (number; default `0`): 工作流画布横坐标
+- `y` (number; default `0`): 工作流画布纵坐标
+
+### `ActionRetry-Input`
+工作流动作的重试限制与时间设置，保留未知 JSON 扩展字段。
+- `backoff` (number; default `1`; minimum `1.0`): 每次重试的等待时间增长倍数
+- `interval` (number; default `0`; minimum `0.0`): 首次重试的等待时间，单位为秒
+- `max_attempts` (integer; default `1`; minimum `1.0`): 最大执行次数，包含首次执行
+
+### `ClassificationCategory`
+包含媒体库路径和默认标签的稳定媒体分类定义。
+- `enabled` (boolean; default `True`): 分类是否启用
+- `id*` (string): 稳定分类 ID
+- `labels` (array<string>): 分类默认附加标签
+- `media_type*` (string): 分类适用的媒体类型
+- `name*` (string): 分类显示名称
+- `path` (array<string>): 相对于媒体类型根目录的路径段
+
+### `ClassificationCondition`
+自动媒体分类规则中的一个叶子条件。
+- `field*` (string): 字段目录中的稳定字段 ID
+- `operator*` (string(equals,not_equals,in,not_in,contains,starts_with,ends_with,gt,gte,lt,lte,between,contains_any,contains_all,contains_none,is_true,is_false,exists,not_exists)): 字段条件操作符
+- `value` (string|integer|number|boolean|array<string|integer|number|boolean|null>|null): 条件期望值；存在性操作符可不提供
+
+### `ClassificationConditionGroup-Input`
+递归的 all、any 或 not 条件组。
+- `all` (array<ClassificationCondition|ClassificationConditionGroup-Input>|null): 必须全部匹配的子节点
+- `any` (array<ClassificationCondition|ClassificationConditionGroup-Input>|null): 至少一个匹配的子节点
+- `not` (ClassificationCondition|ClassificationConditionGroup-Input|null): 需要取反的单个子节点
+
 ### `ClassificationFacts`
 自动分类策略求值的规范化媒体事实。
 - `extensions` (object): 按数据源命名空间隔离的插件扩展事实
@@ -144,6 +204,23 @@ This category document is self-contained: the shared models below are included s
 - `rules` (array<ClassificationRule-Input>): 全局有序规则列表
 - `schema_version` (integer=2; default `2`): 分类策略结构版本
 - `updated_at` (string|null): 策略最后发布时间
+
+### `ClassificationRule-Input`
+一条有序自动媒体分类规则。
+- `enabled` (boolean; default `True`): 规则是否启用
+- `id*` (string): 稳定规则 ID
+- `kind*` (string(category,label)): 规则输出类型
+- `media_types` (array<string>): 规则适用的媒体类型
+- `name*` (string): 规则显示名称
+- `priority` (integer; default `0`): 服务端保存后的规则顺序投影
+- `sources` (array<string>): 规则适用的数据源；空列表表示全部来源
+- `target` (ClassificationTarget): 分类规则输出，包含分类标识及可选标签。
+- `when*` (ClassificationCondition|ClassificationConditionGroup-Input): 规则的递归条件树
+
+### `ClassificationTarget`
+包含可选分类标识和附加标签的规则输出。
+- `category_id` (string|null): 目标分类 ID
+- `labels` (array<string>): 规则命中后附加的标签
 
 ### `FileItem-Input`
 已配置存储提供方返回的一个文件或目录。

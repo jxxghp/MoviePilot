@@ -5745,6 +5745,30 @@
           "description": "下载器Hash",
           "title": "Download Hash"
         },
+        "episode_detail": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "手动整理指定集数",
+          "title": "Episode Detail"
+        },
+        "episode_format": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "手动整理集数定位模板",
+          "title": "Episode Format"
+        },
         "episode_group": {
           "anyOf": [
             {
@@ -5756,6 +5780,30 @@
           ],
           "description": "自定义剧集组",
           "title": "Episode Group"
+        },
+        "episode_offset": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "手动整理集数偏移表达式",
+          "title": "Episode Offset"
+        },
+        "episode_part": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "手动整理分段标识",
+          "title": "Episode Part"
         },
         "episodes": {
           "anyOf": [
@@ -12434,7 +12482,7 @@
     },
     {
       "additionalProperties": false,
-      "description": "列出站点账号认证提供方及所需输入定义。请求方法：GET；路径：/api/v1/site/auth。操作效果：safe_read；身份范围：bound_user。所需角色：user。",
+      "description": "列出站点账号认证提供方及所需输入定义。请求方法：GET；路径：/api/v1/site/auth。操作效果：safe_read；身份范围：admin。所需角色：system_admin。",
       "properties": {
         "operation_id": {
           "const": "site.auth.options",
@@ -12919,6 +12967,22 @@
               ],
               "description": "旧版完整列表接口的可选每页条数；提供 page 或 count 即启用分页，此时省略 count 使用 50 条。",
               "title": "Count"
+            },
+            "media_type": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "music",
+                    "音乐"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "音乐订阅传 music，省略时沿用常规订阅范围",
+              "title": "Media Type"
             },
             "page": {
               "anyOf": [
