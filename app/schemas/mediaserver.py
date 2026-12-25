@@ -177,6 +177,22 @@ class MediaServerPlayedRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
+class MediaServerDeleteRequest(BaseModel):
+    """
+    删除媒体服务器中的指定媒体条目；不接受客户端指定远端用户或令牌。
+    """
+
+    server: str = Field(..., min_length=1, max_length=120, description="目标媒体服务器配置名")
+    item_id: str = Field(
+        ...,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$",
+        max_length=200,
+        description="媒体服务器条目标识，只接受字母、数字、下划线和连字符",
+    )
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
 class MediaServerFavoriteRequest(BaseModel):
     """
     设置当前 MoviePilot 用户对媒体服务器条目的收藏状态（存储于独立收藏表）。
@@ -523,6 +539,7 @@ class MediaServerBrowseItem(BaseModel):
     played_percentage: Optional[float] = Field(default=None, description="观看进度百分比（0 至 100）")
     resume_position_ms: Optional[int] = Field(default=None, description="续播位置（毫秒）")
     use_cookies: Optional[bool] = Field(default=None, description="图片代理访问是否需要携带服务端 Cookie")
+    favorite: Optional[bool] = Field(default=None, description="当前 MoviePilot 用户是否已收藏该条目")
 
 
 class MediaServerBrowsePage(BaseModel):
@@ -631,7 +648,6 @@ class MediaServerItemDetail(MediaServerBrowseItem):
     ratings: List[MediaServerRatingItem] = Field(default_factory=list, description="媒体服务器返回的多来源评分列表")
     play_url: Optional[str] = Field(default=None, description="媒体服务器网页跳转地址")
     can_play: bool = Field(default=False, description="当前条目是否支持直接发起播放")
-    favorite: Optional[bool] = Field(default=None, description="当前 MoviePilot 用户是否已收藏该条目")
 
 
 class MediaServerProgressReportRequest(BaseModel):
@@ -875,3 +891,4 @@ class MediaServerPlayItem(BaseModel):
     BackdropImageTags: Optional[List[str]] = Field(default_factory=list, description="背景图的服务端图片标签")
     server_type: Optional[str] = Field(default=None, description="媒体服务器类型：emby、jellyfin、plex 等")
     use_cookies: Optional[bool] = Field(default=None, description="飞牛的图片需要Cookies")
+    favorite: Optional[bool] = Field(default=None, description="当前 MoviePilot 用户是否已收藏该条目")

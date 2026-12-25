@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Callable, Mapping, Optional
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from uuid import uuid4
 
 from app.adapters.network.http import RequestUtils
@@ -828,6 +828,33 @@ def plex_set_played(host: str, user_token: str, item_id: str, *, played: bool) -
     except Exception as err:
         logger.warning(f"修改 Plex 已播放状态失败：{type(err).__name__}")
         return False
+    finally:
+        if response is not None:
+            response.close()
+
+
+def plex_delete_item(host: str, token: str, item_id: str) -> dict[str, Any]:
+    """
+    调用 Plex 元数据删除接口移除指定媒体条目及对应文件。
+
+    :param host: 已配置的 Plex 根地址
+    :param token: 本次删除使用的访问令牌（用户绑定令牌或实例配置令牌）
+    :param item_id: Plex 媒体条目标识
+    :return: 包含 `deleted` 布尔结果与 `status_code` 的字典
+    """
+    if not host or not token or not item_id:
+        return {"deleted": False, "status_code": 0}
+    response = None
+    try:
+        response = RequestUtils(headers={"X-Plex-Token": token}, timeout=15).delete_res(
+            f"{host.rstrip('/')}/library/metadata/{quote(item_id, safe='')}",
+            allow_redirects=False,
+        )
+        status_code = response.status_code if response is not None else 0
+        return {"deleted": status_code in {200, 204}, "status_code": status_code}
+    except Exception as err:
+        logger.warning(f"删除 Plex 媒体条目失败：{type(err).__name__}")
+        return {"deleted": False, "status_code": 0}
     finally:
         if response is not None:
             response.close()

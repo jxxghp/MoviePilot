@@ -98,6 +98,31 @@ class MediaServerFavoriteUnitOfWork(Protocol):
         """
         ...
 
+    def list_favorite_keys(
+        self,
+        owner: str,
+        *,
+        server: Optional[str] = None,
+    ) -> set[tuple[str, str]]:
+        """
+        批量读取指定用户已收藏的 `(server, item_id)` 键集合。
+
+        :param owner: 用户不可变身份标识
+        :param server: 可选媒体服务器配置名称过滤
+        :return: 已收藏条目的 `(server, item_id)` 集合
+        """
+        ...
+
+    def delete_item_favorites(self, server: str, item_id: str) -> int:
+        """
+        在当前事务内移除指定媒体条目在所有用户下的收藏记录。
+
+        :param server: 媒体服务器配置名称
+        :param item_id: 已删除的媒体条目标识
+        :return: 删除的收藏记录数
+        """
+        ...
+
     def delete_favorite(self, owner: str, server: str, item_id: str) -> bool:
         """
         在当前事务内移除收藏记录。
@@ -210,6 +235,36 @@ class MediaServerFavoriteService:
         with self._scope_factory() as uow:
             _, owner = self._require_owner(uow, user_id)
             return uow.list_favorites(owner, server=server, offset=offset, limit=safe_count)
+
+    def list_favorite_keys(
+        self,
+        user_id: Optional[int],
+        *,
+        server: Optional[str] = None,
+    ) -> set[tuple[str, str]]:
+        """
+        读取当前登录用户已收藏的 `(server, item_id)` 集合，用于为卡片列表批量回填收藏状态。
+
+        :param user_id: 令牌中的用户主键
+        :param server: 可选媒体服务器配置名称过滤
+        :return: `(server, item_id)` 集合
+        """
+        with self._scope_factory() as uow:
+            _, owner = self._require_owner(uow, user_id)
+            return uow.list_favorite_keys(owner, server=server)
+
+    def remove_item_favorites(self, server: str, item_id: str) -> int:
+        """
+        在媒体服务器条目被删除后清理所有用户指向该条目的失效收藏记录。
+
+        :param server: 媒体服务器配置名称
+        :param item_id: 已删除的媒体服务器条目标识
+        :return: 实际清理的收藏记录数
+        """
+        with self._scope_factory() as uow:
+            removed = uow.delete_item_favorites(server, item_id)
+            uow.commit()
+            return removed
 
     def set_favorite(
         self,

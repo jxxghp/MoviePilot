@@ -732,6 +732,43 @@ class MediaServerChain(ChainBase):
             **({"remote_user_id": remote_user_id} if remote_user_id else {}),
         ) is True
 
+    def delete_item(
+        self,
+        server: str,
+        item_id: str,
+        *,
+        user_token: Optional[str] = None,
+        username: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        通过模块契约删除媒体服务器中的指定条目，确认删除后同步移除本地媒体库缓存记录。
+
+        :param server: 媒体服务器配置名
+        :param item_id: 媒体条目标识
+        :param user_token: 可选当前绑定账号令牌；为 None 时由目标模块按实例配置处理
+        :param username: 可选关联用户名
+        :return: 包含 `deleted` 与 `status_code` 的结果字典；目标服务器不支持删除时返回 None
+        """
+        result = self.run_module(
+            "mediaserver_delete_item",
+            server=server,
+            item_id=item_id,
+            **({"user_token": user_token} if user_token is not None else {}),
+            **({"username": username} if username else {}),
+        )
+        if not isinstance(result, dict):
+            return None
+        normalized = {
+            "deleted": bool(result.get("deleted")),
+            "status_code": int(result.get("status_code") or 0),
+        }
+        if normalized["deleted"]:
+            try:
+                self.media_server_repository.delete_item(server=server, item_id=item_id)
+            except Exception as err:
+                logger.warning(f"清理本地已删除媒体缓存失败（{server}/{item_id}）：{err}")
+        return normalized
+
     def report_progress_detail(
         self,
         server: str,

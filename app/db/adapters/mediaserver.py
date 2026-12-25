@@ -111,6 +111,22 @@ class TransactionalMediaServerRepository:
         )
         return created
 
+    def delete_item(self, *, server: str, item_id: str) -> int:
+        """
+        在短事务中删除指定服务器和条目标识的本地媒体库缓存记录。
+
+        :param server: 媒体服务器配置名称
+        :param item_id: 媒体服务器条目标识
+        :return: 删除的缓存记录数
+        """
+        deleted: int = self._write(
+            lambda repository: repository.delete_item(
+                server=server,
+                item_id=item_id,
+            ),
+        )
+        return deleted
+
     def delete_stale(self, *, server: str, sync_time: str) -> int:
         """
         在短事务中删除指定服务器本轮未更新的条目。

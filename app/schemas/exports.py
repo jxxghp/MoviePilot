@@ -315,6 +315,7 @@ SCHEMA_EXPORTS = {
     'MediaServerBrowsePage': ('app.schemas.mediaserver', 'MediaServerBrowsePage'),
     'MediaServerChapter': ('app.schemas.mediaserver', 'MediaServerChapter'),
     'MediaServerConf': ('app.schemas.system', 'MediaServerConf'),
+    'MediaServerDeleteRequest': ('app.schemas.mediaserver', 'MediaServerDeleteRequest'),
     'MediaServerExistingEpisodes': ('app.schemas.mediaserver', 'MediaServerExistingEpisodes'),
     'MediaServerExistsData': ('app.schemas.mediaserver', 'MediaServerExistsData'),
     'MediaServerFavoriteRequest': ('app.schemas.mediaserver', 'MediaServerFavoriteRequest'),

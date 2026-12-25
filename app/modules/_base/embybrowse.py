@@ -206,6 +206,47 @@ def emby_set_played(
             response.close()
 
 
+def emby_delete_item(
+    host: str,
+    item_id: str,
+    *,
+    token: str,
+    server_type: str = "emby",
+) -> dict[str, Any]:
+    """
+    调用 Emby 或 Jellyfin 原生删除接口移除指定媒体条目及对应文件。
+
+    :param host: 已配置的媒体服务器根地址
+    :param item_id: 媒体条目标识
+    :param token: 本次删除使用的访问令牌（用户绑定令牌或管理员配置令牌）
+    :param server_type: `emby` 或 `jellyfin`，决定删除接口路径前缀
+    :return: 包含 `deleted` 布尔结果与 `status_code` 的字典
+    """
+    if not host or not item_id or not token:
+        return {"deleted": False, "status_code": 0}
+    request = RequestUtils(
+        headers=emby_build_auth_headers(token, server_type=server_type),
+        timeout=15,
+    )
+    prefix = "" if server_type == "jellyfin" else "emby/"
+    path = f"{prefix}Items/{quote(item_id, safe='')}"
+    response = None
+    try:
+        response = request.delete_res(
+            f"{host}{path}",
+            params={"api_key": token},
+            allow_redirects=False,
+        )
+        status_code = response.status_code if response is not None else 0
+        return {"deleted": status_code in {200, 204}, "status_code": status_code}
+    except Exception as err:
+        logger.warning(f"删除媒体服务器条目失败：{type(err).__name__}")
+        return {"deleted": False, "status_code": 0}
+    finally:
+        if response is not None:
+            response.close()
+
+
 def emby_prepare_playback_session(
     cfg: EmbyBrowseConfig,
     item_id: str,
