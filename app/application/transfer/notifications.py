@@ -332,7 +332,7 @@ class TransferFailureNotificationAggregator(TransferNotificationAggregator[Trans
 
 class TransferSuccessNotificationAggregator(TransferNotificationAggregator[TransferSuccessNotification]):
     """
-    成功通知聚合器，使用更长的静默窗口覆盖追剧逐集种子陆续入库的间隔。
+    聚合整理成功通知。使用静默窗口时，同组文件每次入库都会重新计时，满三分钟后合并发送。
     """
 
-    NOTIFICATION_DEBOUNCE_SECONDS = 600
+    NOTIFICATION_DEBOUNCE_SECONDS = 180

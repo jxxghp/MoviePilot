@@ -200,9 +200,9 @@ def test_success_group_falls_back_to_download_hash_without_media_identity():
 
 def test_success_notification_aggregator_uses_longer_debounce_window():
     """
-    成功通知静默窗口应覆盖追剧逐集种子陆续到达的分钟级间隔。
+    成功通知使用三分钟的静默窗口，通用窗口仍为三十秒。
     """
-    assert TransferSuccessNotificationAggregator.NOTIFICATION_DEBOUNCE_SECONDS == 600
+    assert TransferSuccessNotificationAggregator.NOTIFICATION_DEBOUNCE_SECONDS == 180
     assert TransferNotificationAggregator.NOTIFICATION_DEBOUNCE_SECONDS == 30
 
 
@@ -314,7 +314,7 @@ def test_single_file_workflow_notification_policy(chain, monkeypatch, manual, so
     owner._finish_scrape_batch_task(queued[0])
     if not manual and source_type == "file":
         owner.post_message.assert_not_called()
-        loop.advance(600)
+        loop.advance(180)
     owner.post_message.assert_called_once()
     assert not owner._scrape_batches
 
@@ -334,7 +334,7 @@ def dispatched(chain, monkeypatch):
 
 def test_monitor_episode_batches_merge_after_last_completion(chain, monkeypatch, dispatched):
     """
-    13 个间隔十秒的单文件批次只在末集静默十分钟后发一条季集汇总。
+    13 集每隔十秒入库一集，末集入库满三分钟后只发一条季集汇总。
     """
     loop = _Loop()
     monkeypatch.setattr(type(main_loop_registry), "current", property(lambda _self: loop))
@@ -353,7 +353,7 @@ def test_monitor_episode_batches_merge_after_last_completion(chain, monkeypatch,
         chain._finish_scrape_batch_task(task)
         chain.post_message.assert_not_called()
     assert len(set(batch_ids)) == 13
-    loop.advance(599)
+    loop.advance(179)
     chain.post_message.assert_not_called()
     loop.advance(1)
     chain.post_message.assert_called_once()
@@ -599,7 +599,7 @@ def test_success_notifications_render_configured_template(chain, monkeypatch, me
     chain._close_scrape_batch("batch")
     if debounce:
         chain._dispatch_notification_steps.assert_not_called()
-        loop.advance(600)
+        loop.advance(TransferSuccessNotificationAggregator.NOTIFICATION_DEBOUNCE_SECONDS)
 
     chain._dispatch_notification_steps.assert_called_once()
     message = chain._dispatch_notification_steps.call_args.args[0]
