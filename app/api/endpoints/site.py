@@ -766,7 +766,7 @@ async def read_site_by_domain(
 
 
 @router.get(
-    "/statistic/{site_url}",
+    "/statistic/{site_url:path}",
     summary="特定站点统计信息",
     response_model=_SchemaSiteStatistic,
 )
