@@ -148,7 +148,8 @@ class Plex:
         return list(library.fetchItems(key, params=self._query_params(query.with_fields(MediaServerField.MUSIC))))
 
     def __init__(self, host: Optional[str] = None, token: Optional[str] = None, play_host: Optional[str] = None,
-                 sync_libraries: Optional[list[str]] = None, timeout: Optional[int] = 30, **kwargs: Any) -> None:
+                 username: Optional[str] = None, sync_libraries: Optional[list[str]] = None,
+                 timeout: Optional[int] = 30, **kwargs: Any) -> None:
         """
         连接 Plex 并缓存媒体库目录，建立可复用的自定义请求会话。
 
@@ -157,6 +158,7 @@ class Plex:
         :param host: Plex 服务根地址
         :param token: 服务访问令牌
         :param play_host: 外网播放地址，省略时链接使用服务地址
+        :param username: 媒体服务器设置中指定的默认查询用户名；按绑定账号 -> 登录用户名 -> 指定用户名 -> 管理员依次回退
         :param sync_libraries: 同步媒体库标识列表；空列表或包含 all 表示不限制
         :param timeout: SDK 单次请求超时秒数；无效、非正或空值回退为 30
         :param kwargs: 通用服务配置的额外参数，当前不读取
@@ -177,6 +179,7 @@ class Plex:
         if self._playhost:
             self._playhost = UrlUtils.standardize_base_url(self._playhost)
         self._token = token
+        self._username = username
         if self._host and self._token:
             try:
                 self._plex = PlexServer(self._host, self._token, timeout=self._timeout)
@@ -347,7 +350,7 @@ class Plex:
         选择用户范围读取使用的 Plex SDK 客户端与令牌。
 
         显式传入绑定令牌时严格建立独立客户端，鉴权或连接失败不得回退共享实例客户端；
-        未绑定时尝试按用户名匹配 Plex Home 托管用户，匹配不到回退实例默认客户端。
+        未绑定时按登录用户名 -> 媒体服务器设置指定用户名 -> 管理员默认实例依次回退。
 
         :param username: 可选当前 MoviePilot 用户名
         :param user_token: 可选当前用户绑定的个人 `X-Plex-Token`
@@ -361,8 +364,14 @@ class Plex:
             return (client, clean_token) if client is not None else (None, "")
         if not self._plex:
             return None, ""
-        if username:
-            token, _ = self._resolve_user_token(username=username)
+        configured_username = getattr(self, "_username", None)
+        candidate_usernames: list[str] = []
+        for candidate in (username, configured_username):
+            clean = (candidate or "").strip() if isinstance(candidate, str) else ""
+            if clean and clean not in candidate_usernames:
+                candidate_usernames.append(clean)
+        for candidate in candidate_usernames:
+            token, _ = self._resolve_user_token(username=candidate)
             if token and token != self._token:
                 client = self._browse_client(token)
                 return (client, token) if client is not None else (None, "")

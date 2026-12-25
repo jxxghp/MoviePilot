@@ -143,13 +143,14 @@ class Jellyfin:
     _webhook_path_region = "jellyfin.webhook.paths"
 
     def __init__(self, host: Optional[str] = None, apikey: Optional[str] = None, play_host: Optional[str] = None,
-                 sync_libraries: Optional[list[str]] = None, **kwargs: object) -> None:
+                 username: Optional[str] = None, sync_libraries: Optional[list[str]] = None, **kwargs: object) -> None:
         """
         保存服务配置，并查询用户、服务器身份及必要的媒体库路径。
 
         :param host: 服务根地址，缺少时不初始化连接
         :param apikey: 服务 API 密钥，缺少时不初始化连接
         :param play_host: 外网访问地址，用于播放跳转和远程图片链接
+        :param username: 媒体服务器设置中指定的默认查询用户名；按绑定账号 -> 登录用户名 -> 指定用户名 -> 管理员依次回退
         :param sync_libraries: 允许同步的媒体库标识列表；空列表不限制，具体筛选由各查询接口处理
         :param kwargs: 兼容通用服务配置的额外参数，当前不读取
         """
@@ -163,6 +164,7 @@ class Jellyfin:
         if self._playhost:
             self._playhost = UrlUtils.standardize_base_url(self._playhost)
         self._apikey = apikey
+        self._username = username
         self.user = self.get_user(get_runtime_setting('SUPERUSER'))
         self.serverid = self.get_server_id()
         self._sync_libraries = sync_libraries or []
@@ -462,9 +464,10 @@ class Jellyfin:
         """
         选择用于查询可见媒体内容的用户。
 
-        管理员优先选择可访问全部媒体库的账号；否则选择显式可访问媒体库最多的管理员。
+        优先匹配指定用户名（登录用户），其次匹配媒体服务器配置用户名，最后回退管理员；
+        管理员优先选择可访问全部媒体库的账号，否则选择显式可访问媒体库最多的管理员。
 
-        :param user_name: 优先匹配的用户名；未匹配到时改选管理员
+        :param user_name: 优先匹配的用户名；未匹配到时回退配置用户名再回退管理员
         :return: 选中的用户标识；无可用用户或请求失败时返回 None
         """
         if not self._host or not self._apikey:
@@ -477,14 +480,18 @@ class Jellyfin:
             res = self._request().get_res(url, params)
             if res:
                 users = res.json()
-                # 先查询是否有与当前用户名称匹配的
-                if user_name:
+                configured_username = getattr(self, "_username", None)
+                candidate_usernames: list[str] = []
+                for candidate in (user_name, configured_username):
+                    if candidate and candidate not in candidate_usernames:
+                        candidate_usernames.append(candidate)
+                for candidate in candidate_usernames:
                     for user in users:
-                        if user.get("Name") == user_name:
+                        if user.get("Name") == candidate:
                             return _user_id(user.get("Id"))
-                if user_name:
+                if candidate_usernames:
                     logger.warning(
-                        f"未找到指定的 Jellyfin 用户账号 {user_name}，"
+                        f"未找到指定的 Jellyfin 用户账号 {' / '.join(candidate_usernames)}，"
                         "将回退选择可用的超级管理员账号！"
                     )
                 # 查询管理员，优先选择同时具备全库访问能力的账号，再回退到普通管理员。
