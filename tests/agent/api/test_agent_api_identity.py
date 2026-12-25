@@ -24,6 +24,7 @@ from app.agent.tools.impl.api import MoviePilotApiTool
 from app.db.adapters.user import TransactionalUserRepository
 from app.db.models.user import User
 from app.db.session import SessionFactory, async_session_scope
+from app.domain.authorization import ChannelOperationGrant
 from app.schemas.types import NotificationChannel
 
 _MUSIC_ID = "00000000-0000-0000-0000-000000000001"
@@ -149,6 +150,22 @@ def test_public_allowlist_only_contains_audited_metadata_queries():
         assert spec.required_role is PrincipalRole.USER
         assert spec.result_sensitivity is ResultSensitivity.NORMAL
         assert spec.confirmation is ConfirmationMode.NONE
+
+
+def test_channel_operation_rejects_inconsistent_grants() -> None:
+    """
+    公共查询、成员能力和未登记操作不能互换，避免策略与实际授权范围不一致。
+    """
+    spec = resolve_api_operation("library.exists")
+    assert spec is not None
+    with pytest.raises(ValueError, match="公共渠道"):
+        ChannelOperationGrant(scope="library", public=True)
+    with pytest.raises(ValueError, match="公共标记"):
+        replace(spec, identity_scope=ApiIdentityScope.PUBLIC)
+    with pytest.raises(ValueError, match="能力标记"):
+        replace(spec, channel_capability="search")
+    with pytest.raises(ValueError, match="未注册"):
+        replace(spec, operation_id="unregistered.operation")
 
 
 def test_library_exists_has_an_explicit_channel_read_scope():

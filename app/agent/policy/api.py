@@ -13,7 +13,7 @@ from app.agent.policy.contracts import (
     RecoveryMode,
     ResultSensitivity,
 )
-from app.schemas.authorization import channel_operation_grant
+from app.domain.authorization import channel_operation_grant
 
 
 class ApiIdentityScope(str, Enum):

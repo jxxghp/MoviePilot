@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11724,
-  "edge_sha256": "118ac98171dbaefa0303d3f42f6b65868b36d32da9e8204353f815f53630c174",
+  "edge_count": 11722,
+  "edge_sha256": "dbe7bd482ab334f27f48ea28e23ac50cbd35e2b3e103a09f83cb38a5121a8405",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1868,8 +1868,8 @@
     "app.agent.policy.api -> app.agent",
     "app.agent.policy.api -> app.agent.policy",
     "app.agent.policy.api -> app.agent.policy.contracts",
-    "app.agent.policy.api -> app.schemas",
-    "app.agent.policy.api -> app.schemas.authorization",
+    "app.agent.policy.api -> app.domain",
+    "app.agent.policy.api -> app.domain.authorization",
     "app.agent.policy.orchestrator -> app.agent",
     "app.agent.policy.orchestrator -> app.agent.policy",
     "app.agent.policy.orchestrator -> app.agent.policy.contracts",
@@ -8116,8 +8116,6 @@
     "app.doctor.runner -> app.runtime.version",
     "app.domain.admission -> app.schemas",
     "app.domain.admission -> app.schemas.channel",
-    "app.domain.authorization -> app.schemas",
-    "app.domain.authorization -> app.schemas.authorization",
     "app.domain.classification.conditions -> app.schemas",
     "app.domain.classification.conditions -> app.schemas.category",
     "app.domain.classification.evaluator -> app.schemas",
