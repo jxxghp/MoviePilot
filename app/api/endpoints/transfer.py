@@ -36,6 +36,7 @@ from app.application.transfer.execution import (
     TransferManualReviewTaskView,
     TransferStepResult,
 )
+from app.application.transfer.history import refused_existing_target
 from app.chain.media import MediaChain
 from app.chain.transfer.facade import TransferChain
 from app.domain.context import MediaInfo, MusicInfo
@@ -1463,6 +1464,7 @@ def _execute_manual_transfer(
                 history.dest_fileitem
                 and not transer_item.preview
                 and not transer_item.reorganize
+                and not refused_existing_target(history)
             ):
                 cleanup_dest_fileitem = _restore_history_fileitem(history.dest_fileitem)
         src_fileitems = [fileitem] if fileitem else []

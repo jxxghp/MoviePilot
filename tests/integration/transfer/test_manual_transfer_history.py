@@ -16,8 +16,10 @@ from app.api.endpoints.transfer import (
     query_manual_transfer_history,
 )
 from app.application.history import (
+    TransferHistoryLookupService,
     TransferHistoryWrite,
 )
+from app.application.history.contracts import TransferHistorySnapshot
 from app.application.history.retry import (
     clear_transfer_failures,
     failed_retry_count,
@@ -333,6 +335,8 @@ def test_manual_history_auto_preserves_legacy_retry_and_success_force(monkeypatc
     chain = make_transfer_chain()
     fileitem = make_fileitem("/downloads/Test.Show.S01E01.mkv")
     history = SimpleNamespace(
+        errmsg=None,
+        failure_stage=None,
         id=15,
         status=status,
         mode="copy",
@@ -465,6 +469,8 @@ def test_manual_transfer_removes_failed_history_before_retry(monkeypatch):
     fileitem = make_fileitem("/downloads/Test.Show.S01E01.mkv")
     old_dest = make_fileitem("/library/Test Show/Test.Show.S01E01.mkv")
     history = SimpleNamespace(
+        errmsg=None,
+        failure_stage=None,
         id=7,
         status=False,
         mode="copy",
@@ -663,6 +669,8 @@ def test_manual_transfer_bypasses_retry_budget_when_exhausted(monkeypatch):
     fileitem = make_fileitem("/downloads/Test.Show.S01E01.mkv")
     old_dest = make_fileitem("/library/Test Show/Test.Show.S01E01.mkv")
     history = SimpleNamespace(
+        errmsg=None,
+        failure_stage=None,
         id=14,
         status=False,
         mode="copy",
@@ -1113,6 +1121,8 @@ def test_manual_explicit_identity_replans_failed_durable_history(monkeypatch):
     chain = make_transfer_chain()
     fileitem = make_fileitem("/downloads/Test.Show.S01E01.mkv")
     history = SimpleNamespace(
+        errmsg=None,
+        failure_stage=None,
         id=13,
         transfer_task_id="transfer-task-13",
         transfer_settlement_revision=2,
@@ -1281,3 +1291,77 @@ def test_manual_transfer_music_release_preferences_reject_invalid_codes(field, v
     """
     with pytest.raises(ValueError):
         ManualTransferItem(**{field: value})
+
+
+@pytest.mark.parametrize("failure_stage,errmsg,created_target", [
+    ("overwrite", "媒体库存在同名文件，当前覆盖模式为不覆盖", False),
+    (None, "媒体库存在同名文件，当前覆盖模式为不覆盖", False),
+    (None, "媒体库存在同名文件，且质量更好", False),
+    (None, "媒体库存在同名音乐文件，且目标音质更好", False),
+    ("transfer", "写入中断", True),
+])
+@pytest.mark.parametrize("reorganize", [False, True])
+def test_replanning_refused_transfer_keeps_existing_library_file(
+    monkeypatch, failure_stage, errmsg, created_target, reorganize,
+):
+    """
+    因目标已有文件而拒绝覆盖时，历史中的目标属于其他来源，重新规划不得删除；确认重新整理时仍按原约定清理。
+    """
+    chain = make_transfer_chain()
+    fileitem = make_fileitem("/downloads/Test.Show.S01E02.mkv")
+    existing = make_fileitem("/library/Test Show/Season 1/Test Show - S01E01.mkv")
+    history = TransferHistorySnapshot(
+        id=13, status=False, mode="copy", errmsg=errmsg, failure_stage=failure_stage,
+        dest_fileitem=existing.model_dump(), dest_storage="local", dest=existing.path,
+        src=fileitem.path, src_storage=fileitem.storage,
+    )
+    planned: list[str] = []
+    deleted: list[Any] = []
+    _patch_transfer_planning(monkeypatch, chain, fileitem, history, planned, deleted)
+
+    state, message = chain.do_transfer(
+        fileitem=fileitem, mediainfo=FakeMedia(286322), mtype=MediaType.TV, media_source=MediaSource.TMDB,
+        media_id="286322", background=False, manual=True, reorganize=reorganize,
+    )
+
+    assert (state, message) == (True, "")
+    assert planned == [fileitem.path]
+    assert (("target", existing.path) in deleted) is (created_target or reorganize)
+    assert ("history", 13) in deleted
+
+
+@pytest.mark.parametrize("status,failure_stage,cleans", [
+    (False, "overwrite", False), (False, "transfer", True), (True, None, True),
+])
+def test_history_retry_cleans_only_targets_written_by_task(monkeypatch, status, failure_stage, cleans):
+    """
+    从整理记录重试时清理该任务写入的旧目标，成功记录保持原有清理；拒绝覆盖指向的已有媒体文件不登记为待清理项。
+    """
+    source = make_fileitem("/downloads/Test.Show.S01E02.mkv")
+    existing = make_fileitem("/library/Test Show/Season 1/Test Show - S01E01.mkv")
+    record = TransferHistorySnapshot(
+        id=7, status=status, mode="copy", src_fileitem=source.model_dump(), dest_fileitem=existing.model_dump(),
+        failure_stage=failure_stage, errmsg="", src=source.path, src_storage="local",
+    )
+    captured = {}
+
+    class _FakeTransferChain:
+        """
+        在整理 API 与链调用边界记录待清理目标。
+        """
+
+        def manual_transfer(self, **kwargs):
+            """
+            保存整理参数并返回成功。
+            """
+            captured.update(kwargs)
+            return True, ""
+
+    monkeypatch.setattr("app.api.endpoints.transfer.TransferChain", _FakeTransferChain)
+    manual_transfer_endpoint(
+        transer_item=ManualTransferItem(logid=7), background=False,
+        history_query=TransferHistoryLookupService(SimpleNamespace(get=lambda _id: record)), _="token",
+    )
+
+    cleanup = captured["cleanup_dest_fileitem"]
+    assert (cleanup.path if cleanup else None) == (existing.path if cleans else None)

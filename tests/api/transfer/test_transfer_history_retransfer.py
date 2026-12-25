@@ -456,6 +456,8 @@ def test_manual_transfer_from_history_passes_old_dest_cleanup_to_chain(monkeypat
     历史重新整理将旧目标清理请求交给整理链统一处理。
     """
     history = SimpleNamespace(
+        errmsg=None,
+        failure_stage=None,
         status=0,
         mode="copy",
         src_fileitem={

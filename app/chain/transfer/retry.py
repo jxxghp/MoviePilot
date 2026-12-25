@@ -17,6 +17,7 @@ from app.application.transfer.execution import (
     TransferExecutionState,
 )
 from app.application.transfer.feedback import TransferFailureStage, classify_transfer_failure
+from app.application.transfer.history import without_refused_target
 from app.application.transfer.recovery import ai_takeover_rejection
 from app.chain._contracts import TransferMixinHost
 from app.chain.media import MediaChain
@@ -501,7 +502,8 @@ class FailedRetryMixin(_TransferOwnerBase):
         if mediainfo:
             logger.info(f"{src_path.name} 识别为：{mediainfo.title_year}")
 
-        # 删除旧的已整理文件
+        # 删除旧的已整理文件；拒绝覆盖所指向的已有文件来自其他任务，不随本次重整清理。
+        history = without_refused_target(history)
         if getattr(history, "transfer_task_id", None):
             state, errmsg = self._delete_manual_transfer_history(
                 history=history,
