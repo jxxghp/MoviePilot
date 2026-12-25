@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11716,
-  "edge_sha256": "467b7afea8ff67366b67edb9e1e57a20c91bba14cce056626d825bea730b6625",
+  "edge_count": 11722,
+  "edge_sha256": "dbe7bd482ab334f27f48ea28e23ac50cbd35e2b3e103a09f83cb38a5121a8405",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1704,6 +1704,8 @@
     "app.agent.middleware.policy -> app.application",
     "app.agent.middleware.policy -> app.application.security",
     "app.agent.middleware.policy -> app.application.security.authorization",
+    "app.agent.middleware.policy -> app.domain",
+    "app.agent.middleware.policy -> app.domain.authorization",
     "app.agent.middleware.policy -> app.schemas",
     "app.agent.middleware.policy -> app.schemas.types",
     "app.agent.middleware.recall -> app.agent",
@@ -1866,6 +1868,8 @@
     "app.agent.policy.api -> app.agent",
     "app.agent.policy.api -> app.agent.policy",
     "app.agent.policy.api -> app.agent.policy.contracts",
+    "app.agent.policy.api -> app.domain",
+    "app.agent.policy.api -> app.domain.authorization",
     "app.agent.policy.orchestrator -> app.agent",
     "app.agent.policy.orchestrator -> app.agent.policy",
     "app.agent.policy.orchestrator -> app.agent.policy.contracts",
@@ -2005,6 +2009,8 @@
     "app.agent.tools.base -> app.application.security.authorization",
     "app.agent.tools.base -> app.chain",
     "app.agent.tools.base -> app.chain.base",
+    "app.agent.tools.base -> app.domain",
+    "app.agent.tools.base -> app.domain.authorization",
     "app.agent.tools.base -> app.foundation",
     "app.agent.tools.base -> app.foundation.identity",
     "app.agent.tools.base -> app.runtime",

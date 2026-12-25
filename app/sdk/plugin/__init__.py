@@ -6,6 +6,8 @@ from importlib import import_module
 from typing import Any
 
 _EXPORTS = {
+    "PLUGIN_AGENT_CHANNEL_SCOPES": ("app.sdk.plugin.base", "PLUGIN_AGENT_CHANNEL_SCOPES"),
+    "PluginAgentChannelScope": ("app.sdk.plugin.base", "PluginAgentChannelScope"),
     "ModuleManager": ("app.sdk.plugin.manager", "ModuleManager"),
     "PluginChain": ("app.sdk.plugin.base", "PluginChain"),
     "PluginManager": ("app.sdk.plugin.manager", "PluginManager"),
@@ -33,4 +35,11 @@ def __dir__() -> list[str]:
     return sorted({*globals(), *_EXPORTS})
 
 
-__all__ = ["ModuleManager", "PluginChain", "PluginManager", "_PluginBase"]
+__all__ = [
+    "ModuleManager",
+    "PluginChain",
+    "PluginManager",
+    "_PluginBase",
+    "PluginAgentChannelScope",
+    "PLUGIN_AGENT_CHANNEL_SCOPES",
+]

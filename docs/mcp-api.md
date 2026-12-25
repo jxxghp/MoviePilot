@@ -907,7 +907,7 @@ FUSE 重挂载仅设备号变化时，同路径文件的 inode、大小、类型
   - 写操作及非只读副作用工具还会同步写入 `agentinvocation` 持久回执（含 `invocation_id`、归因后的 `session_id`、参数摘要与终态）。
   - 本地网页登录的超级管理员可通过 `GET /api/v1/mcp/audit` 倒序检索审计记录（支持 `only_writes`、`auth_mode`、`tool_name`、`operation_id`、`client_id`、`session_id`、`outcome`、`since`、`limit` 筛选）；该接口仅面向本地网页超管，不开放给 `API_TOKEN`、个人 MCP 密钥或渠道令牌，也不增加 MCP operation。
 - 个人 MCP 密钥在每次请求时实时核验有效期、不可变账号身份、账号启用状态与最新网页权限，并支持按密钥收敛权限（`read_only` 只读模式与 `scopes` 分类子集，取账号实时权限与密钥范围的交集，只收敛不提权）：
-  - 普通用户的个人密钥以及开启 `read_only` 或限定 `scopes` 的降权密钥（即使归属超级管理员）仅暴露受实时权限约束的 `moviepilot_api`，其 `oneOf` 合同与 `operation_id` 枚举按有效权限（及只读约束）裁剪，并在执行时复核；下载器/媒体服务器/数据库原生工具、宿主机工具和未声明非管理员权限的插件工具不可见且不可调用。
+  - 普通用户的个人密钥以及开启 `read_only` 或限定 `scopes` 的降权密钥（即使归属超级管理员）仅暴露受实时权限约束的 `moviepilot_api`，其 `oneOf` 合同与 `operation_id` 枚举按有效权限（及只读约束）裁剪，并在执行时复核；下载器/媒体服务器/数据库原生工具、宿主机工具和插件工具不可见且不可调用。消息渠道 Agent 的插件工具能力声明由 `docs/agent-execution.md` 中的 `required_channel_scopes` 合同单独管理，不会改变 MCP 个人密钥的暴露范围。
   - 未降权的超级管理员个人密钥保留完整 MCP 工具能力，同时支持按客户端独立吊销与设置有效期。
   - 权限收紧、账号停用或密钥吊销后，下一次 MCP 请求立即失效；每把个人密钥受独立滑动窗口限流保护（默认 120 次/分钟，超限返回 HTTP `429` 与 `Retry-After`），并记录脱敏调用审计日志。
 - Streamable HTTP 入口校验浏览器 `Origin` 请求头：非浏览器客户端（无 `Origin`）直接放行，携带 `Origin` 时仅放行同源、本机回环到回环及已配置的 `APP_DOMAIN`，其余返回 HTTP `403` 防范 DNS Rebinding。

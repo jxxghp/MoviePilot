@@ -5,6 +5,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -134,6 +135,31 @@ class _AdminSafeReadTool(_EchoTool):
         """
         self._events.append("run")
         return query
+
+
+class _LibraryPluginTool(_EchoTool):
+    """
+    声明媒体库渠道能力的动态插件工具。
+    """
+
+    name: str = "plugin_library_tool"
+    required_channel_scopes: ClassVar[tuple[str, ...]] = ("library",)
+
+
+class _AdminLibraryPluginTool(_LibraryPluginTool):
+    """
+    同时要求管理员权限和媒体库渠道能力的插件工具。
+    """
+
+    require_admin: bool = Field(default=True, description="即使成员拥有全部渠道能力也要求管理员身份")
+
+
+class _LegacyPluginTool(_EchoTool):
+    """
+    未声明渠道能力的旧插件工具。
+    """
+
+    name: str = "plugin_legacy_tool"
 
 
 def _tool_class_name(tool_class: type[MoviePilotTool]) -> str:
@@ -540,6 +566,167 @@ def test_policy_context_maps_trusted_host_origins() -> None:
     assert subagent_context.origin is ToolOrigin.SUBAGENT
     assert subagent_context.principal_type is PrincipalType.SUBAGENT
     assert subagent_context.auth_source is AuthSource.INTERNAL
+
+
+def test_plugin_tools_are_filtered_by_declared_channel_scopes() -> None:
+    """
+    已获授能力的插件工具可进入模型目录，旧插件和缺能力工具不可见。
+    """
+    scoped = _LibraryPluginTool(session_id="session-1", user_id="user-1")
+    legacy = _LegacyPluginTool(session_id="session-1", user_id="user-1")
+    object.__setattr__(scoped, "_agent_tool_source", "plugin:demo")
+    object.__setattr__(legacy, "_agent_tool_source", "plugin:demo")
+
+    filtered = agent_module.MoviePilotAgent._filter_tools_for_principal(
+        [scoped, legacy], is_admin=False, channel_scopes=("library",),
+    )
+    assert [tool.name for tool in filtered] == ["plugin_library_tool"]
+    assert agent_module.MoviePilotAgent._filter_tools_for_principal(
+        [scoped], is_admin=False, channel_scopes=(),
+    ) == []
+    assert agent_module.MoviePilotAgent._filter_tools_for_principal(
+        [legacy], is_admin=True, channel_scopes=(),
+    ) == [legacy]
+
+
+def test_plugin_middleware_requires_declared_scope_for_channel_member() -> None:
+    """
+    渠道普通成员缺少声明能力时拒绝，具备全部声明能力时放行。
+    """
+    tool = _LibraryPluginTool(session_id="session-1", user_id="user-1")
+    object.__setattr__(tool, "_agent_tool_source", "plugin:demo")
+    context = _interactive_context(is_admin=False)
+    context.agent_context.update({
+        "authorization_id": "member-1",
+        "channel_authorization_required": True,
+    })
+    middleware = AgentPolicyMiddleware(context=context)
+    member = SimpleNamespace(
+        is_superuser=False,
+        permissions={"library": False},
+    )
+
+    with (
+        patch(
+            "app.application.security.authorization.get_channel_authorization",
+            return_value=SimpleNamespace(principal=MagicMock()),
+        ),
+        patch(
+            "app.agent.middleware.policy.run_agent_blocking",
+            new=AsyncMock(return_value=member),
+        ),
+    ):
+        denied = asyncio.run(middleware._channel_authorization_error(tool, {}))
+        member.permissions["library"] = True
+        allowed = asyncio.run(middleware._channel_authorization_error(tool, {}))
+
+    assert "没有插件工具所需" in denied
+    assert allowed is None
+
+
+def test_legacy_plugin_middleware_remains_admin_only() -> None:
+    """
+    未声明能力的旧插件继续要求渠道管理员，避免默认扩大权限。
+    """
+    tool = _LegacyPluginTool(session_id="session-1", user_id="user-1")
+    object.__setattr__(tool, "_agent_tool_source", "plugin:demo")
+    context = _interactive_context(is_admin=False)
+    context.agent_context.update({
+        "authorization_id": "member-1",
+        "channel_authorization_required": True,
+    })
+    middleware = AgentPolicyMiddleware(context=context)
+    member = SimpleNamespace(is_superuser=False, permissions={"library": True})
+
+    with (
+        patch(
+            "app.application.security.authorization.get_channel_authorization",
+            return_value=SimpleNamespace(principal=MagicMock()),
+        ),
+        patch(
+            "app.agent.middleware.policy.run_agent_blocking",
+            new=AsyncMock(return_value=member),
+        ),
+    ):
+        result = asyncio.run(middleware._channel_authorization_error(tool, {}))
+
+    assert result == "此插件工具需要渠道管理员授权。"
+
+
+def test_unbound_plugin_scope_reports_application_and_stale_approval_separately() -> None:
+    """
+    无授权身份时引导申请，已登记 approved 但身份加载失败时提示重新核对。
+    """
+    tool = _LibraryPluginTool(session_id="session-1", user_id="user-1")
+    object.__setattr__(tool, "_agent_tool_source", "plugin:demo")
+    context = _interactive_context(is_admin=False)
+    context.agent_context.update({"channel_authorization_required": True})
+    middleware = AgentPolicyMiddleware(context=context)
+
+    apply_message = asyncio.run(middleware._channel_authorization_error(tool, {}))
+    context.agent_context["channel_authorization_status"] = "approved"
+    stale_message = asyncio.run(middleware._channel_authorization_error(tool, {}))
+
+    assert "申请使用" in apply_message
+    assert "身份未能加载" in stale_message
+
+
+@pytest.mark.parametrize("tool_class", [_LibraryPluginTool, _AdminLibraryPluginTool])
+def test_plugin_base_permission_gate_checks_channel_scopes(
+    tool_class: type[_LibraryPluginTool],
+) -> None:
+    """
+    工具基类的直接执行入口也必须复核插件声明能力，不能只依赖 middleware。
+    """
+    tool = tool_class(session_id="session-1", user_id="user-1")
+    object.__setattr__(tool, "_agent_tool_source", "plugin:demo")
+    tool.set_agent_context({"authorization_id": "member-1"})
+    member = SimpleNamespace(
+        is_superuser=False,
+        permissions={"library": True},
+    )
+
+    with (
+        patch(
+            "app.application.security.authorization.get_channel_authorization",
+            return_value=SimpleNamespace(principal=MagicMock()),
+        ),
+        patch.object(
+            MoviePilotTool,
+            "run_blocking",
+            new=AsyncMock(return_value=member),
+        ) as read_principal,
+    ):
+        initial = asyncio.run(tool._check_permission())
+        if tool_class is _AdminLibraryPluginTool:
+            assert "管理员" in initial
+            assert "管理员" in AgentPolicyMiddleware._authorized_channel_tool_error(
+                tool, is_admin=False, granted_scopes=("library",),
+            )
+        else:
+            assert initial is None
+        read_principal.assert_awaited_once()
+
+        member.permissions["library"] = False
+        denied = asyncio.run(tool._check_permission())
+        if tool_class is _LibraryPluginTool:
+            assert "渠道能力“library”" in denied
+        member.is_superuser = True
+        assert asyncio.run(tool._check_permission()) is None
+
+
+def test_direct_manager_keeps_plugin_tools_admin_only() -> None:
+    """
+    直连/MCP 工具管理器没有渠道成员上下文时不暴露插件工具。
+    """
+    tool = _LegacyPluginTool(session_id="session-1", user_id="user-1")
+    object.__setattr__(tool, "_agent_tool_source", "plugin:demo")
+    manager = MoviePilotToolsManager(is_admin=False)
+    manager.tools = [tool]
+
+    assert manager.list_tools() == []
+    result = json.loads(asyncio.run(manager.call_tool(tool.name, {})))
+    assert result["error"] == "此插件工具仅允许系统管理员调用。"
 
 
 def test_host_middleware_observes_plugin_before_overridden_arun() -> None:

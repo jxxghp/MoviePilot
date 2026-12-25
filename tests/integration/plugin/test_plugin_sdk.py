@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import get_args
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
@@ -25,13 +26,20 @@ from app.sdk.media import (
     set_custom_separator,
 )
 from app.sdk.network import RequestUtils, RssHelper, SitesHelper
+
 # 惰性导出，静态分析不可见。
-from app.sdk.plugin import ModuleManager, PluginChain, PluginManager, _PluginBase  # pylint: disable=no-name-in-module
+from app.sdk.plugin import (  # pylint: disable=no-name-in-module
+    PLUGIN_AGENT_CHANNEL_SCOPES,
+    ModuleManager,
+    PluginAgentChannelScope,
+    PluginChain,
+    PluginManager,
+    _PluginBase,
+)
 from app.sdk.plugin import base as plugin_base
 from app.sdk.services import NotificationHelper
 from app.sdk.utilities import StringUtils as UtilityStringUtils
 from app.sdk.utilities import convert, decrypt, encrypt
-
 
 PROJECT_ROOT = Path(__file__).parents[3]
 
@@ -51,21 +59,27 @@ def test_sdk_exports_canonical_plugin_interfaces():
     LegacyDomainStringUtils = importlib.import_module(
         "app.domain.string"
     ).StringUtils
+    from app.adapters.network.http import RequestUtils as CanonicalRequestUtils
+    from app.application.notification import NotificationHelper as CanonicalNotificationHelper
+    from app.application.rss import RssHelper as CanonicalRssHelper
+
+    # 此用例覆盖运行时惰性导出，静态检查无法解析该公开入口。
+    # pylint: disable=import-error,no-name-in-module
+    from app.application.site.sites import (
+        SitesHelper as CanonicalSitesHelper,
+    )
+
+    # pylint: enable=import-error,no-name-in-module
     from app.foundation.crypto import CryptoJsUtils
     from app.foundation.text import convert as canonical_convert
-    from app.runtime.extensions.module.manager import ModuleManager as CanonicalModuleManager
-    from app.runtime.extensions.plugin.manager import PluginManager as CanonicalPluginManager
-    from app.adapters.network.http import RequestUtils as CanonicalRequestUtils
-    from app.application.rss import RssHelper as CanonicalRssHelper
-    # 此用例覆盖运行时惰性导出，静态检查无法解析该公开入口。
-    from app.application.site.sites import SitesHelper as CanonicalSitesHelper  # pylint: disable=import-error,no-name-in-module
     from app.runtime.cache import Cache as CanonicalCache
     from app.runtime.cache import cached as canonical_cached
     from app.runtime.config import settings as canonical_settings
     from app.runtime.events import Event as CanonicalEvent
     from app.runtime.events import eventmanager as canonical_eventmanager
+    from app.runtime.extensions.module.manager import ModuleManager as CanonicalModuleManager
+    from app.runtime.extensions.plugin.manager import PluginManager as CanonicalPluginManager
     from app.runtime.log import logger as canonical_logger
-    from app.application.notification import NotificationHelper as CanonicalNotificationHelper
 
     assert Cache is CanonicalCache
     assert cached is canonical_cached
@@ -90,6 +104,16 @@ def test_sdk_exports_canonical_plugin_interfaces():
     assert ModuleManager is CanonicalModuleManager
     assert PluginManager is CanonicalPluginManager
     assert CanonicalPluginManager.__module__ == "app.runtime.extensions.plugin.manager"
+
+
+def test_sdk_exports_plugin_agent_channel_scope_contract():
+    """
+    插件 SDK 暴露 Agent 工具渠道能力合同，运行时目录与公开类型保持同一组值。
+    """
+    assert PLUGIN_AGENT_CHANNEL_SCOPES == (
+        "search", "subscribe", "download", "schedule", "agent_chat", "library",
+    )
+    assert get_args(PluginAgentChannelScope.__value__) == PLUGIN_AGENT_CHANNEL_SCOPES
 
 
 def test_legacy_common_crypto_aliases_round_trip():
@@ -220,8 +244,8 @@ def test_browser_sdk_delegates_sync_and_async_launch(monkeypatch):
     """
     SDK 只转发浏览器参数，不复制宿主生命周期实现。
     """
-    from app.sdk import browser as browser_sdk
     from app.adapters.network import browser as browser_adapter
+    from app.sdk import browser as browser_sdk
 
     sync_context = object()
     async_context = object()

@@ -146,6 +146,57 @@ def test_role_and_scopes_are_rechecked_for_existing_api_executors(channel_author
         executor._build_headers("search.torrents", "GET", "/api/v1/search/media/1")
 
 
+def test_library_exists_requires_explicit_scope_but_channel_admin_needs_no_web_binding(channel_authorization):
+    """
+    媒体库只读查询是独立能力，渠道管理员仍可凭渠道主体执行，不要求网页账号关联。
+    """
+    service, _, _ = channel_authorization
+    member = _approve(service, sender_id="library-member", scopes=("search", "subscribe", "download"))
+    with pytest.raises(PermissionError, match="没有此操作"):
+        service.authorize_operation(member.id, "library.exists")
+
+    scoped = _approve(service, sender_id="library-scoped", scopes=("library",))
+    assert scoped.linked_user_id is None
+    assert service.authorize_operation(scoped.id, "library.exists").authorization_id == scoped.id
+
+    admin = _approve(service, sender_id="library-admin", role="admin", scopes=())
+    assert admin.linked_user_id is None
+    assert service.principal(admin.id).is_superuser
+    assert service.authorize_operation(admin.id, "library.exists").is_superuser
+
+
+@pytest.mark.parametrize(
+    ("permissions", "allowed"),
+    [
+        ({"discovery": True}, True),
+        ({"search": True, "features": {"search.resource": False}}, False),
+        ({"library": True}, False),
+    ],
+)
+def test_bound_library_scope_respects_web_operation(channel_authorization, db, permissions, allowed):
+    """
+    准入规则和正式审批都应按关联账号的库存查询权限收窄媒体库能力。
+    """
+    service, configs, _ = channel_authorization
+    local = db.add(User(name="bound-library", is_active=True, is_superuser=False, permissions=permissions))
+    code, _ = service.create_binding(local.id)
+    member = service.bind("Telegram", "机器人A", "42", "成员", code)
+    configs[0].interaction_policy = InteractionPolicy(
+        connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=1,
+        admission="rules", admission_rules=(AdmissionRule(kind="user", target="42", scopes=("library",)),),
+    )
+    with scoped_admission(AdmissionProof("telegram-a", 1, "42", None, time.time() + 30)):
+        if allowed:
+            actor = service.resolve_operation("Telegram", "机器人A", "42", "library.exists")
+            assert actor.id == local.id and actor.authorization_id is None
+        else:
+            with pytest.raises(PermissionError, match="关联账号"):
+                service.resolve_operation("Telegram", "机器人A", "42", "library.exists")
+
+    service.update(member.id, status="approved", role="member", scopes=("library",), reviewer_id=1)
+    assert service.principal(member.id).permissions["library"] is allowed
+
+
 @pytest.mark.parametrize("entry", ["selection", "automatic", "api", "trusted"])
 def test_download_revoked_during_preparation_is_never_submitted(channel_authorization, monkeypatch, entry):
     """
@@ -1923,6 +1974,45 @@ def test_unapproved_channel_tools_allow_only_public_reads_and_replies(tool_name,
         handler.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("pending", "正在等待网页管理员审批"),
+        ("rejected", "申请未通过"),
+        ("disabled", "已停用"),
+        ("approved", "身份未能加载"),
+        ("none", "需要已批准的渠道能力“library”"),
+    ],
+)
+def test_channel_middleware_distinguishes_authorization_states(status, expected):
+    """
+    渠道错误提示反映真实状态，避免把待审批、失效授权和缺少能力都误导为同一流程。
+    """
+    from app.agent.middleware.policy import AgentPolicyMiddleware
+    from app.agent.policy.contracts import AuthSource, PrincipalType, ToolOrigin, ToolPolicyContext
+    from app.agent.tools.impl.api import MoviePilotApiTool
+
+    tool = MoviePilotApiTool(session_id="state", user_id="42")
+    middleware = AgentPolicyMiddleware(context=ToolPolicyContext(
+        session_id="state", user_id="42", origin=ToolOrigin.AGENT_INTERACTIVE,
+        principal_type=PrincipalType.HUMAN, auth_source=AuthSource.CHANNEL,
+        agent_context={
+            "channel_authorization_required": True,
+            "channel_authorization_status": status,
+        },
+    ))
+    handler = AsyncMock(return_value="unreachable")
+    accepted, result = asyncio.run(middleware.execute_tool_call(
+        tool=tool,
+        arguments={"operation_id": "library.exists"},
+        handler=handler,
+        enforce_decision=False,
+    ))
+    assert not accepted
+    assert expected in result.content
+    handler.assert_not_awaited()
+
+
 @pytest.mark.parametrize("extension", ["plugin", "mcp"])
 def test_channel_middleware_rechecks_role_before_extension_tools(channel_authorization, extension):
     """
@@ -2424,19 +2514,19 @@ def test_approved_member_agent_chat_follows_live_scope(channel_authorization, mo
         assert agent.call_args.kwargs["is_channel_admin"] is False
 
 
-def test_admission_rule_scopes_accept_agent_chat_up_to_five():
+def test_admission_rule_scopes_accept_all_channel_capabilities():
     """
-    准入规则作用域接受 agent_chat，五项上限后拒绝超长声明。
+    准入规则可同时选择助手对话和媒体库等六项能力，仍拒绝超长声明。
     """
     rule = AdmissionRule(
         kind="user", target="person-alice",
-        scopes=("search", "subscribe", "download", "schedule", "agent_chat"),
+        scopes=("search", "subscribe", "download", "schedule", "agent_chat", "library"),
     )
-    assert rule.scopes[-1] == "agent_chat"
+    assert rule.scopes[-2:] == ("agent_chat", "library")
     scheduled = AdmissionRule(kind="group", target="-100", scopes=("search", "schedule"))
     assert scheduled.scopes == ("search", "schedule")
     with pytest.raises(ValueError):
         AdmissionRule(
             kind="user", target="person-alice",
-            scopes=("search", "subscribe", "download", "schedule", "agent_chat", "agent_chat"),
+            scopes=(*rule.scopes, "agent_chat"),
         )

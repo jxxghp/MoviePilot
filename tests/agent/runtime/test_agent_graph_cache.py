@@ -480,6 +480,48 @@ async def test_agent_bundle_signature_changes_with_tool_catalog() -> None:
 
 
 @pytest.mark.anyio
+async def test_channel_tool_context_rechecks_role_and_scopes_together() -> None:
+    """
+    构建目录时只读取一次渠道主体，失权后旧角色和能力不能留在下一轮上下文。
+    """
+    agent = MoviePilotAgent(session_id="channel-role", user_id="42", channel="Telegram", source="机器人")
+    service = SimpleNamespace(
+        find=Mock(return_value=SimpleNamespace(status="approved", id="member-1")),
+        principal=Mock(side_effect=[
+            SimpleNamespace(is_superuser=True, permissions={"library": True}),
+            PermissionError("渠道已停用"),
+        ]),
+    )
+    with patch("app.application.security.authorization.get_channel_authorization", return_value=service):
+        initial = await agent._build_tool_context(False)
+        assert initial["is_admin"] is True and initial["channel_scopes"] == ("library",)
+        service.principal.assert_called_once_with("member-1")
+        revoked = await agent._build_tool_context(False)
+        assert revoked["is_admin"] is False and revoked["channel_scopes"] == ()
+
+
+@pytest.mark.anyio
+async def test_agent_bundle_signature_changes_with_channel_scopes() -> None:
+    """
+    渠道成员能力变化时不能复用旧的插件工具图。
+    """
+    agent = MoviePilotAgent(session_id="channel-scope-change", user_id="user-1")
+    runtime_config = {"provider": "openai", "model": "gpt-test"}
+
+    with patch.object(
+        agent,
+        "_resolve_llm_runtime_config",
+        new=AsyncMock(return_value=runtime_config),
+    ):
+        agent._tool_context["channel_scopes"] = ("search",)
+        initial_signature = await agent._agent_bundle_signature(streaming=False)
+        agent._tool_context["channel_scopes"] = ("library", "search")
+        updated_signature = await agent._agent_bundle_signature(streaming=False)
+
+    assert updated_signature != initial_signature
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("max_tools", [0, 5])
 async def test_graph_rejects_mcp_and_skill_name_collisions(
     max_tools: int,

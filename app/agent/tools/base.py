@@ -29,6 +29,7 @@ from app.application.agent import AgentDataContext
 from app.application.messaging.channel.admin import matches_channel_admin
 from app.application.notification import get_notification_configs
 from app.chain.base import ChainBase
+from app.domain.authorization import AUTHORIZATION_SCOPES, granted_channel_scopes
 from app.foundation.identity import build_user_memory_key
 from app.runtime.execution import IdleCacheReleasingThreadPoolExecutor
 from app.runtime.log import logger
@@ -177,6 +178,61 @@ class ToolChain(ChainBase):
 # 单个工具结果的兜底上限。各工具仍应优先在自身逻辑中分页或摘要化；
 # 这里用于拦截遗漏路径，避免超大结果直接进入模型上下文。
 DEFAULT_TOOL_RESULT_MAX_CHARS = 64 * 1024
+
+
+def _normalize_channel_scope_declaration(value: Any) -> tuple[tuple[str, ...], bool]:
+    """
+    规范化插件工具声明的渠道能力，并拒绝宿主白名单之外的值。
+
+    :param value: 工具类上的 ``required_channel_scopes`` 声明
+    :return: 规范化能力元组及声明是否合法
+    """
+    if value is None:
+        return (), False
+    if isinstance(value, str):
+        values: tuple[Any, ...] = (value,)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        values = tuple(value)
+    else:
+        return (), False
+    if any(not isinstance(scope, str) or not scope.strip() for scope in values):
+        return (), False
+    normalized = tuple(dict.fromkeys(scope.strip() for scope in values))
+    if any(scope not in AUTHORIZATION_SCOPES for scope in normalized):
+        return (), False
+    return normalized, True
+
+
+def get_tool_required_channel_scopes(tool: Any) -> tuple[str, ...]:
+    """
+    读取工具已规范化的渠道能力声明。
+
+    未声明、空声明和非法声明均返回空元组。空元组表示插件工具继续采用
+    管理员专用的兼容策略，不代表公共工具。
+
+    :param tool: Agent 工具实例或工具类
+    :return: 工具需要的渠道能力集合
+    """
+    normalized = getattr(tool, "_required_channel_scopes", None)
+    if isinstance(normalized, tuple) and all(isinstance(scope, str) for scope in normalized):
+        return normalized
+    declared = getattr(tool, "required_channel_scopes", ())
+    scopes, valid = _normalize_channel_scope_declaration(declared)
+    return scopes if valid else ()
+
+
+def is_plugin_agent_tool(tool: Any) -> bool:
+    """
+    判断工具是否来自插件 Agent 工具注册表。
+
+    :param tool: 待检查的工具实例
+    :return: 由插件注册时返回 True
+    """
+    source = getattr(tool, "_agent_tool_source", None)
+    if isinstance(source, str) and source.startswith("plugin:"):
+        return True
+    name = getattr(tool, "name", None)
+    return isinstance(name, str) and name.startswith("plugin:")
 
 
 def serialize_tool_result_for_agent(result: Any) -> str:
@@ -514,12 +570,16 @@ class MoviePilotTool(BaseTool, metaclass=ABCMeta):
     :ivar _username: 展示和消息回传使用的用户名；可为 None
     :ivar _stream_handler: 当前会话的流式输出缓冲接口；未绑定时为 None
     :ivar _require_admin: 从具体工具字段读取的管理员权限要求，缺省为 False
+    :cvar required_channel_scopes: 插件工具需要的宿主渠道能力；空值保持管理员专用兼容策略
+    :ivar _required_channel_scopes: 经过宿主白名单校验的渠道能力集合
     :ivar _agent_context: 调用入口注入的身份、工作目录等上下文，默认独立空字典
     :ivar _data: 组合根注入的数据能力；未装配时为 None，访问 data 会失败
     """
 
     result_max_chars: ClassVar[Optional[int]] = DEFAULT_TOOL_RESULT_MAX_CHARS
     return_direct: bool = False
+    # 插件可以声明宿主认可的能力。未声明的旧插件不能因接入声明机制而扩大权限。
+    required_channel_scopes: ClassVar[tuple[str, ...]] = ()
 
     _session_id: str = PrivateAttr()
     _user_id: str = PrivateAttr()
@@ -528,6 +588,7 @@ class MoviePilotTool(BaseTool, metaclass=ABCMeta):
     _username: Optional[str] = PrivateAttr(default=None)
     _stream_handler: Optional[_StreamingHandlerProtocol] = PrivateAttr(default=None)
     _require_admin: bool = PrivateAttr(default=False)
+    _required_channel_scopes: tuple[str, ...] = PrivateAttr(default=())
     _agent_context: dict[str, object] = PrivateAttr(default_factory=dict)
     _data: Optional[AgentDataContext] = PrivateAttr(default=None)
 
@@ -549,6 +610,17 @@ class MoviePilotTool(BaseTool, metaclass=ABCMeta):
         # （getattr(cls, ...) 取不到），必须经实例读取——super().__init__() 已按字段默认填充实例；
         # getattr 兜底兼容未声明该字段的工具，缺省按非管理员（False）处理。
         self._require_admin = getattr(self, "require_admin", False)
+        declared_scopes = getattr(type(self), "required_channel_scopes", ())
+        normalized_scopes, declaration_valid = _normalize_channel_scope_declaration(declared_scopes)
+        if not declaration_valid:
+            # 空声明是旧插件的兼容路径，非法声明也必须收紧为管理员专用，不能
+            # 因插件拼写错误而意外获得更宽的渠道权限。
+            if declared_scopes not in ((), [], None, ""):
+                logger.warning(
+                    f"插件 Agent 工具 {type(self).__name__} 的 required_channel_scopes 声明无效，已降级为管理员专用"
+                )
+            normalized_scopes = ()
+        self._required_channel_scopes = normalized_scopes
         self.tags = self._build_tool_tags()
 
     @property
@@ -1018,12 +1090,16 @@ class MoviePilotTool(BaseTool, metaclass=ABCMeta):
 
     async def _check_permission(self) -> Optional[str]:
         """
-        检查管理员工具权限。
+        复核工具调用者的管理员权限和插件声明的渠道能力。
 
-        Agent 共享上下文中的显式管理员事实优先；没有该事实的旧调用才按渠道
-        管理员名单回查，并保留无消息渠道内部调用的兼容行为。
+        插件工具按同一次渠道查询返回的角色和能力判断。内置管理员工具保留原有的
+        独立管理员复核，无授权身份的旧调用仍可按显式上下文或渠道管理员名单判断。
+
+        :return: 拒绝原因；允许执行时返回 None
         """
         authorization_id = self._agent_context.get("authorization_id")
+        channel_is_admin: bool | None = None
+        granted_scopes: tuple[str, ...] = ()
         if isinstance(authorization_id, str) and authorization_id:
             from app.application.security.authorization import get_channel_authorization
 
@@ -1031,11 +1107,33 @@ class MoviePilotTool(BaseTool, metaclass=ABCMeta):
             if service is None:
                 return "渠道授权服务不可用"
             try:
-                user = await self.run_blocking("db", service.principal, authorization_id,
-                                              capability="schedule" if isinstance(self._agent_context.get("execution_user_id"), int) else None)
-                self._agent_context["is_admin"] = user.is_superuser
+                capability = "schedule" if isinstance(self._agent_context.get("execution_user_id"), int) else None
+                user = await self.run_blocking("db", service.principal, authorization_id, capability=capability)
+                channel_is_admin = bool(user.is_superuser)
+                self._agent_context["is_admin"] = channel_is_admin
+                granted_scopes = granted_channel_scopes(getattr(user, "permissions", None))
+                self._agent_context["channel_scopes"] = granted_scopes
             except PermissionError as error:
                 return str(error)
+
+        if is_plugin_agent_tool(self):
+            # 插件工具没有声明能力时继续沿用旧的管理员专用边界。声明能力的
+            # 工具只能在已批准的渠道主体上按白名单放行，不能把普通网页账号、
+            # API 管理器或没有授权身份的渠道会话误当成渠道成员。
+            is_admin = channel_is_admin if channel_is_admin is not None else await self.is_admin_user()
+            if is_admin:
+                return None
+            required_scopes = get_tool_required_channel_scopes(self)
+            if self._require_admin or not required_scopes:
+                return "此插件工具需要渠道管理员或系统管理员授权。"
+            missing_scopes = [scope for scope in required_scopes if scope not in granted_scopes]
+            if not missing_scopes:
+                return None
+            scope_text = "、".join(missing_scopes)
+            if channel_is_admin is not None:
+                return f"此插件工具需要渠道能力“{scope_text}”，当前渠道成员尚未获全部授权。请联系管理员调整渠道授权。"
+            return f"此插件工具需要已批准的渠道能力“{scope_text}”，请发送“申请使用”并等待管理员批准后重试。"
+
         if not self._require_admin:
             return None
 

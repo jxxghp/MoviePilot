@@ -3,7 +3,7 @@
 """
 
 from types import SimpleNamespace
-from typing import Iterator, Optional, Type
+from typing import ClassVar, Iterator, Optional, Type
 from unittest.mock import patch
 
 import pytest
@@ -42,6 +42,24 @@ class DemoMessageAgentTool(DemoAgentTool):
 
     name: str = "demo_message_agent_tool"
     sends_message: bool = True
+
+
+class LibraryScopedAgentTool(DemoAgentTool):
+    """
+    声明媒体库只读渠道能力的测试插件工具。
+    """
+
+    name: str = "library_scoped_agent_tool"
+    required_channel_scopes: ClassVar[tuple[str, ...]] = ("library",)
+
+
+class InvalidScopedAgentTool(DemoAgentTool):
+    """
+    声明宿主未知能力的测试插件工具。
+    """
+
+    name: str = "invalid_scoped_agent_tool"
+    required_channel_scopes: ClassVar[tuple[str, ...]] = ("unknown",)
 
 
 @pytest.fixture
@@ -220,6 +238,27 @@ def test_factory_reuses_plugin_registry_but_creates_new_tool_instances(
     assert first_demo_tool is not second_demo_tool
     assert first_demo_tool._session_id == "session-1"
     assert second_demo_tool._session_id == "session-2"
+
+
+def test_factory_normalizes_plugin_channel_scope_declaration(
+    plugin_manager: PluginManager,
+) -> None:
+    """
+    插件工具实例保存宿主白名单能力，供目录和执行门禁复用。
+    """
+    plugin_manager.running_plugins["DemoPlugin"] = _build_plugin(
+        [LibraryScopedAgentTool, InvalidScopedAgentTool],
+    )
+
+    tools = MoviePilotToolFactory.create_tools(
+        session_id="session-1",
+        user_id="10001",
+    )
+
+    scoped_tool = next(tool for tool in tools if tool.name == "library_scoped_agent_tool")
+    invalid_tool = next(tool for tool in tools if tool.name == "invalid_scoped_agent_tool")
+    assert scoped_tool._required_channel_scopes == ("library",)
+    assert invalid_tool._required_channel_scopes == ()
 
 
 def test_factory_suppresses_plugin_message_tools_for_subagents(

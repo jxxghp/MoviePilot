@@ -95,7 +95,11 @@ from app.agent.terminal.ownership import (
     close_terminal_scope,
     current_terminal_scope,
 )
-from app.agent.tools.base import run_agent_blocking
+from app.agent.tools.base import (
+    get_tool_required_channel_scopes,
+    is_plugin_agent_tool,
+    run_agent_blocking,
+)
 from app.agent.tools.catalog import ToolCatalogSnapshot
 from app.agent.tools.impl.api import MoviePilotApiTool
 from app.agent.tools.impl.mcp import create_external_mcp_tools
@@ -111,6 +115,7 @@ from app.application.plugin.runtime import get_plugin_manager
 from app.chain.agent import AgentChain
 from app.domain.authorization import (
     describe_web_permissions,
+    granted_channel_scopes,
     normalize_web_permissions,
     web_permissions_signature,
 )
@@ -1073,6 +1078,7 @@ class MoviePilotAgent:
         """
         authorization_id = self.authorization_id
         authorization_required = bool(authorization_id)
+        authorization_status: str | None = None
         if not authorization_id and self.channel and self.source and self.channel not in {NotificationChannel.Web.value, NotificationChannel.WebAgent.value}:
             from app.application.security.authorization import get_channel_authorization
 
@@ -1080,10 +1086,12 @@ class MoviePilotAgent:
             if authorization is not None:
                 authorization_required = True
                 member = await run_agent_blocking("db", authorization.find, self.channel, self.source, str(self.user_id or ""))
+                authorization_status = member.status if member is not None else "none"
                 authorization_id = member.id if member and member.status == "approved" else None
 
         web_user_active: Optional[bool] = None
         web_user_permissions: Optional[dict[str, Any]] = None
+        channel_scopes: tuple[str, ...] = ()
         if (
             self._is_direct_web_session()
             and not self.is_background
@@ -1099,7 +1107,8 @@ class MoviePilotAgent:
                 else normalize_web_permissions(None)
             )
         else:
-            is_admin = await self._is_system_admin_context()
+            # 渠道角色和能力必须来自同一次复核，避免撤权时仍以旧管理员身份构建目录。
+            is_admin = False if authorization_required else await self._is_system_admin_context()
             if self.execution_user_id is not None and self._is_direct_web_session():
                 execution_user = await require_execution_user(
                     self._data.users if self._data is not None else None,
@@ -1113,6 +1122,22 @@ class MoviePilotAgent:
                     else normalize_web_permissions(None)
                 )
 
+        if authorization_id:
+            from app.application.security.authorization import get_channel_authorization
+
+            authorization = get_channel_authorization()
+            if authorization is not None:
+                try:
+                    channel_user = await run_agent_blocking(
+                        "db", authorization.principal, authorization_id,
+                    )
+                    is_admin = bool(channel_user.is_superuser)
+                    channel_scopes = granted_channel_scopes(getattr(channel_user, "permissions", None))
+                except PermissionError:
+                    # 固定执行身份失效时必须中止任务，交互会话则保留空权限并由中间件提示。
+                    if self.authorization_id:
+                        raise
+
         terminal_scope = current_terminal_scope()
         return {
             "user_reply_sent": False,
@@ -1124,9 +1149,11 @@ class MoviePilotAgent:
             "execution_user_id": self.execution_user_id,
             "execution_user_identity": self.execution_user_identity,
             "authorization_id": authorization_id,
+            "channel_scopes": channel_scopes,
             "scheduled_authorization_id": self.authorization_id if terminal_scope and terminal_scope.kind == "scheduled" else None,
             "scheduled_origin_chat_id": self.scheduled_origin_chat_id,
             "channel_authorization_required": authorization_required,
+            "channel_authorization_status": authorization_status,
             "memory_owner_id": self._memory_owner_id,
             "execution_identity_error": {},
             "require_secret_confirmation": True,
@@ -1826,28 +1853,39 @@ class MoviePilotAgent:
         :param tool: 待检查的工具实例
         :return: 是否为插件来源工具
         """
-        source = getattr(tool, "_agent_tool_source", None)
-        if isinstance(source, str) and source.startswith("plugin:"):
-            return True
-        name = getattr(tool, "name", None)
-        return isinstance(name, str) and name.startswith("plugin:")
+        return is_plugin_agent_tool(tool)
 
     @classmethod
-    def _filter_tools_for_principal(cls, tools: List[Any], *, is_admin: bool) -> List[Any]:
+    def _filter_tools_for_principal(
+        cls,
+        tools: List[Any],
+        *,
+        is_admin: bool,
+        channel_scopes: Any = (),
+    ) -> List[Any]:
         """
-        非管理员会话不向模型暴露管理员工具与插件工具，避免模型产生管理员错觉。
+        按系统管理员身份或已批准渠道能力过滤工具目录，避免模型产生越权错觉。
 
         :param tools: 原始工具列表
         :param is_admin: 当前会话主体是否为系统管理员
+        :param channel_scopes: 当前渠道主体已获授的能力
         :return: 过滤后的工具列表
         """
         if is_admin:
             return list(tools)
+        granted_scopes = {
+            scope for scope in channel_scopes
+            if isinstance(scope, str)
+        } if isinstance(channel_scopes, (tuple, list, set, frozenset)) else set()
         return [
             tool
             for tool in tools
             if not getattr(tool, "_require_admin", getattr(tool, "require_admin", False))
-            and not cls._is_plugin_tool(tool)
+            and (
+                not cls._is_plugin_tool(tool)
+                or (required := get_tool_required_channel_scopes(tool))
+                and granted_scopes.issuperset(required)
+            )
         ]
 
     def _effective_is_admin(self) -> bool:
@@ -1951,6 +1989,11 @@ class MoviePilotAgent:
             if self._is_direct_web_session() and not self.is_background
             else None
         )
+        raw_channel_scopes = self._tool_context.get("channel_scopes", ())
+        channel_scope_sig = tuple(sorted(
+            scope for scope in raw_channel_scopes
+            if isinstance(scope, str)
+        )) if isinstance(raw_channel_scopes, (tuple, list, set, frozenset)) else ()
         return (
             scope.task_id if scope is not None and scope.kind == "scheduled" else None,
             streaming,
@@ -1960,6 +2003,7 @@ class MoviePilotAgent:
             self.username,
             self.allow_message_tools,
             self._effective_is_admin(),
+            channel_scope_sig,
             web_perm_sig,
             self.has_message_context,
             self.is_background,
@@ -2051,7 +2095,9 @@ class MoviePilotAgent:
                 "execution_user_id": self.execution_user_id,
                 "execution_user_identity": self.execution_user_identity,
                 "authorization_id": self._tool_context.get("authorization_id"),
+                "channel_scopes": self._tool_context.get("channel_scopes", ()),
                 "channel_authorization_required": self._tool_context.get("channel_authorization_required", False),
+                "channel_authorization_status": self._tool_context.get("channel_authorization_status"),
                 "memory_owner_id": self._memory_owner_id,
                 "execution_identity_error": self._tool_context.get("execution_identity_error", {}),
                 "require_secret_confirmation": True,
@@ -2096,7 +2142,9 @@ class MoviePilotAgent:
                 "execution_user_id": self.execution_user_id,
                 "execution_user_identity": self.execution_user_identity,
                 "authorization_id": self._tool_context.get("authorization_id"),
+                "channel_scopes": self._tool_context.get("channel_scopes", ()),
                 "channel_authorization_required": self._tool_context.get("channel_authorization_required", False),
+                "channel_authorization_status": self._tool_context.get("channel_authorization_status"),
                 "memory_owner_id": self._memory_owner_id,
                 "execution_identity_error": self._tool_context.get("execution_identity_error", {}),
             },
@@ -2189,11 +2237,20 @@ class MoviePilotAgent:
                     plugin_revision=base_tool_catalog.plugin_revision,
                     factory_revision=base_tool_catalog.factory_revision,
                 ).require_unique()
-                local_tools = self._filter_tools_for_principal(raw_local_tools, is_admin=is_admin)
-                mcp_tools = self._filter_tools_for_principal(raw_mcp_tools, is_admin=is_admin)
+                channel_scopes = self._tool_context.get("channel_scopes", ())
+                local_tools = self._filter_tools_for_principal(
+                    raw_local_tools, is_admin=is_admin, channel_scopes=channel_scopes,
+                )
+                mcp_tools = self._filter_tools_for_principal(
+                    raw_mcp_tools, is_admin=is_admin, channel_scopes=channel_scopes,
+                )
                 tools = [*local_tools, *mcp_tools]
-                local_subagent_tools = self._filter_tools_for_principal(raw_local_subagent_tools, is_admin=is_admin)
-                subagent_mcp_tools = self._filter_tools_for_principal(raw_subagent_mcp_tools, is_admin=is_admin)
+                local_subagent_tools = self._filter_tools_for_principal(
+                    raw_local_subagent_tools, is_admin=is_admin, channel_scopes=channel_scopes,
+                )
+                subagent_mcp_tools = self._filter_tools_for_principal(
+                    raw_subagent_mcp_tools, is_admin=is_admin, channel_scopes=channel_scopes,
+                )
                 subagent_catalog = ToolCatalogSnapshot.from_tools(
                     [*local_subagent_tools, *subagent_mcp_tools],
                     plugin_revision=base_subagent_catalog.plugin_revision,
