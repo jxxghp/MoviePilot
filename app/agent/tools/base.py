@@ -7,6 +7,7 @@ import inspect
 import json
 import threading
 from abc import ABCMeta, abstractmethod
+from collections.abc import Mapping
 from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import Context, ContextVar, copy_context
@@ -1107,9 +1108,10 @@ class MoviePilotTool(BaseTool, metaclass=ABCMeta):
                 user = await self.run_blocking("db", service.principal, authorization_id,
                                               capability="schedule" if isinstance(self._agent_context.get("execution_user_id"), int) else None)
                 self._agent_context["is_admin"] = user.is_superuser
+                permissions = getattr(user, "permissions", {})
                 self._agent_context["channel_scopes"] = tuple(
                     scope for scope in AUTHORIZATION_SCOPES
-                    if user.permissions.get(scope) is True
+                    if isinstance(permissions, Mapping) and permissions.get(scope) is True
                 )
             except PermissionError as error:
                 return str(error)

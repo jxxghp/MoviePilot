@@ -5,7 +5,7 @@
 from abc import ABCMeta, abstractmethod
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Type, Union
+from typing import Any, Dict, List, Literal, Optional, Tuple, Type, Union
 
 from app.application.messaging.message import MessageHelper
 from app.application.messaging.template.plugin import validate_plugin_template_vars
@@ -30,7 +30,21 @@ from app.schemas.message import (
 from app.schemas.types import ContentType, MessageType, NotificationChannel
 from app.sdk.config import settings
 
-__all__ = ["PluginChain", "_PluginBase"]
+type PluginAgentChannelScope = Literal[
+    "search", "subscribe", "download", "schedule", "agent_chat", "library",
+]
+
+# 插件工具声明可使用的宿主渠道能力目录。实际成员权限仍由宿主实时复核。
+PLUGIN_AGENT_CHANNEL_SCOPES: tuple[PluginAgentChannelScope, ...] = (
+    "search", "subscribe", "download", "schedule", "agent_chat", "library",
+)
+
+__all__ = [
+    "PluginChain",
+    "_PluginBase",
+    "PluginAgentChannelScope",
+    "PLUGIN_AGENT_CHANNEL_SCOPES",
+]
 
 
 class PluginChain(ChainBase):
@@ -326,6 +340,8 @@ class _PluginBase(metaclass=ABCMeta):
         2、工具类需要实现 run 方法（异步方法）
         3、工具类需要定义 name 和 description 属性
         4、工具类可以定义 args_schema 来指定输入参数模型
+        5、工具类可以定义 required_channel_scopes，使用
+           PluginAgentChannelScope 标注需要的宿主渠道能力；未声明时继续按管理员专用处理
         """
         pass
 

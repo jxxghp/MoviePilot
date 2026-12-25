@@ -67,7 +67,9 @@ APScheduler 3 的标准线程池没有任意数值 `priority` 的调度能力。
 ## 插件 Agent 工具的渠道能力声明
 
 插件通过 `MoviePilotTool` 的类属性 `required_channel_scopes` 声明宿主认可的渠道能力，
-例如 `required_channel_scopes: ClassVar[tuple[str, ...]] = ("library",)` 表示工具需要媒体库只读能力。当前允许的声明值由宿主固定为
+插件可以从 `app.sdk.plugin` 导入 `PluginAgentChannelScope` 做静态标注。例如
+`required_channel_scopes: ClassVar[tuple[PluginAgentChannelScope, ...]] = ("library",)`
+表示工具需要媒体库只读能力。当前允许的声明值由宿主固定为
 `search`、`subscribe`、`download`、`schedule`、`agent_chat` 和 `library`，插件不能注册自定义能力。
 
 未声明能力、声明为空或包含未知值的旧插件工具继续按管理员专用处理。消息渠道中，工具只有在
