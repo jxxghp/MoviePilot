@@ -146,6 +146,25 @@ def test_role_and_scopes_are_rechecked_for_existing_api_executors(channel_author
         executor._build_headers("search.torrents", "GET", "/api/v1/search/media/1")
 
 
+def test_library_exists_requires_explicit_scope_but_channel_admin_needs_no_web_binding(channel_authorization):
+    """
+    媒体库只读查询是独立能力，渠道管理员仍可凭渠道主体执行，不要求网页账号关联。
+    """
+    service, _, _ = channel_authorization
+    member = _approve(service, sender_id="library-member", scopes=("search", "subscribe", "download"))
+    with pytest.raises(PermissionError, match="没有此操作"):
+        service.authorize_operation(member.id, "library.exists")
+
+    scoped = _approve(service, sender_id="library-scoped", scopes=("library",))
+    assert scoped.linked_user_id is None
+    assert service.authorize_operation(scoped.id, "library.exists").authorization_id == scoped.id
+
+    admin = _approve(service, sender_id="library-admin", role="admin", scopes=())
+    assert admin.linked_user_id is None
+    assert service.principal(admin.id).is_superuser
+    assert service.authorize_operation(admin.id, "library.exists").is_superuser
+
+
 @pytest.mark.parametrize("entry", ["selection", "automatic", "api", "trusted"])
 def test_download_revoked_during_preparation_is_never_submitted(channel_authorization, monkeypatch, entry):
     """
@@ -1921,6 +1940,45 @@ def test_unapproved_channel_tools_allow_only_public_reads_and_replies(tool_name,
     else:
         assert result.status == "error" and "申请使用" in result.content
         handler.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("pending", "正在等待网页管理员审批"),
+        ("rejected", "申请未通过"),
+        ("disabled", "已停用"),
+        ("approved", "身份未能加载"),
+        ("none", "需要已批准的渠道能力“library”"),
+    ],
+)
+def test_channel_middleware_distinguishes_authorization_states(status, expected):
+    """
+    渠道错误提示反映真实状态，避免把待审批、失效授权和缺少能力都误导为同一流程。
+    """
+    from app.agent.middleware.policy import AgentPolicyMiddleware
+    from app.agent.policy.contracts import AuthSource, PrincipalType, ToolOrigin, ToolPolicyContext
+    from app.agent.tools.impl.api import MoviePilotApiTool
+
+    tool = MoviePilotApiTool(session_id="state", user_id="42")
+    middleware = AgentPolicyMiddleware(context=ToolPolicyContext(
+        session_id="state", user_id="42", origin=ToolOrigin.AGENT_INTERACTIVE,
+        principal_type=PrincipalType.HUMAN, auth_source=AuthSource.CHANNEL,
+        agent_context={
+            "channel_authorization_required": True,
+            "channel_authorization_status": status,
+        },
+    ))
+    handler = AsyncMock(return_value="unreachable")
+    accepted, result = asyncio.run(middleware.execute_tool_call(
+        tool=tool,
+        arguments={"operation_id": "library.exists"},
+        handler=handler,
+        enforce_decision=False,
+    ))
+    assert not accepted
+    assert expected in result.content
+    handler.assert_not_awaited()
 
 
 @pytest.mark.parametrize("extension", ["plugin", "mcp"])

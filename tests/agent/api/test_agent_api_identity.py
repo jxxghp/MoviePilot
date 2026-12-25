@@ -151,6 +151,17 @@ def test_public_allowlist_only_contains_audited_metadata_queries():
         assert spec.confirmation is ConfirmationMode.NONE
 
 
+def test_library_exists_has_an_explicit_channel_read_scope():
+    """
+    媒体库存在性查询保持绑定用户身份，并通过独立渠道只读能力授权。
+    """
+    spec = resolve_api_operation("library.exists")
+    assert spec is not None
+    assert spec.channel_capability == "library"
+    assert spec.identity_scope is ApiIdentityScope.BOUND_USER
+    assert spec.effect is ActionEffect.SAFE_READ
+
+
 @pytest.mark.parametrize(
     "operation_id",
     [

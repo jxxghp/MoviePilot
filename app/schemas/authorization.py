@@ -1,10 +1,92 @@
 """
 渠道授权管理 API 的输入和输出合同。
+
+渠道 operation 能力注册表也放在 schema 层，供 Agent API 注册和渠道授权服务
+共同读取。这样能力键只保留一份定义，旧的服务常量仍可由它投影出来。
 """
 
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+type ChannelScope = Literal["search", "subscribe", "download", "schedule", "agent_chat", "library"]
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelOperationGrant:
+    """
+    一个固定 Agent operation 的渠道能力声明。
+
+    ``public`` 表示无需渠道成员身份即可使用的已审计公共资料查询。
+    ``scope`` 表示批准成员需要拥有的独立渠道能力。两者不能同时存在。
+    """
+
+    scope: ChannelScope | None = None
+    public: bool = False
+
+    def __post_init__(self) -> None:
+        if self.public and self.scope is not None:
+            raise ValueError("公共渠道 operation 不能同时要求成员能力")
+
+
+# 渠道 Agent operation 的唯一能力事实源。
+# 旧授权服务和 API 策略会从此表生成兼容投影，避免三处手工白名单继续漂移。
+CHANNEL_OPERATION_GRANTS = MappingProxyType({
+    "media.recognize": ChannelOperationGrant(scope="search"),
+    "search.torrents": ChannelOperationGrant(scope="search"),
+    "download.add": ChannelOperationGrant(scope="download"),
+    "download.artist_collection": ChannelOperationGrant(scope="download"),
+    "download.history.list": ChannelOperationGrant(scope="download"),
+    "download.tasks.active": ChannelOperationGrant(scope="download"),
+    "download.clients": ChannelOperationGrant(scope="download"),
+    "download.paths": ChannelOperationGrant(scope="download"),
+    "subscription.add": ChannelOperationGrant(scope="subscribe"),
+    "subscription.update": ChannelOperationGrant(scope="subscribe"),
+    "subscription.search": ChannelOperationGrant(scope="subscribe"),
+    "subscription.list": ChannelOperationGrant(scope="subscribe"),
+    "subscription.get": ChannelOperationGrant(scope="subscribe"),
+    "subscription.find": ChannelOperationGrant(scope="subscribe"),
+    "subscription.history": ChannelOperationGrant(scope="subscribe"),
+    "subscription.delete": ChannelOperationGrant(scope="subscribe"),
+    "subscription.delete_by_media": ChannelOperationGrant(scope="subscribe"),
+    "subscription.status.update": ChannelOperationGrant(scope="subscribe"),
+    "subscription.reset": ChannelOperationGrant(scope="subscribe"),
+    "subscription.files": ChannelOperationGrant(scope="subscribe"),
+    "subscription.execution.list": ChannelOperationGrant(scope="subscribe"),
+    "subscription.execution.get": ChannelOperationGrant(scope="subscribe"),
+    "subscription.execution.cancel": ChannelOperationGrant(scope="subscribe"),
+    # 媒体库存在性是受控的只读查询，和个人播放进度/最近入库列表分开授权。
+    "library.exists": ChannelOperationGrant(scope="library"),
+    "media.search": ChannelOperationGrant(public=True),
+    "media.person.search": ChannelOperationGrant(public=True),
+    "media.person.credits": ChannelOperationGrant(public=True),
+    "media.episode_schedule": ChannelOperationGrant(public=True),
+    "media.detail": ChannelOperationGrant(public=True),
+    "media.episode_groups": ChannelOperationGrant(public=True),
+    "media.episode_group.seasons": ChannelOperationGrant(public=True),
+    "media.seasons": ChannelOperationGrant(public=True),
+    "music.recognize": ChannelOperationGrant(public=True),
+    "music.explore": ChannelOperationGrant(public=True),
+    "music.album.get": ChannelOperationGrant(public=True),
+    "music.album.related": ChannelOperationGrant(public=True),
+    "music.artist.get": ChannelOperationGrant(public=True),
+    "music.artist.albums": ChannelOperationGrant(public=True),
+    "music.artist.related": ChannelOperationGrant(public=True),
+    "recommendation.list": ChannelOperationGrant(public=True),
+    "subscription.shares": ChannelOperationGrant(public=True),
+    "subscription.popular": ChannelOperationGrant(public=True),
+    "subscription.share.statistics": ChannelOperationGrant(public=True),
+    "plugin.statistics": ChannelOperationGrant(public=True),
+})
+
+
+def channel_operation_grant(operation_id: str) -> ChannelOperationGrant | None:
+    """
+    返回固定 operation 的渠道能力声明。
+    """
+    return CHANNEL_OPERATION_GRANTS.get(operation_id)
 
 
 class ChannelMember(BaseModel):
@@ -20,7 +102,7 @@ class ChannelMember(BaseModel):
     display_name: str = Field(description="仅用于核对的昵称")
     status: Literal["pending", "approved", "rejected", "disabled"] = Field(description="审批与启用状态")
     role: Literal["member", "admin"] = Field(description="普通成员或管理员")
-    scopes: list[str] = Field(description="搜索、订阅、下载、定时任务和助手对话能力集合")
+    scopes: list[str] = Field(description="搜索、订阅、下载、定时任务、助手对话和媒体库只读查询能力集合")
     linked_username: str | None = Field(default=None, description="已验证关联的网页账号名称")
     origin: str = Field(description="request 为申请，legacy 为旧名单迁移，manual 为手工授权")
     created_at: float = Field(description="首次登记的 UTC Unix 秒")
@@ -35,11 +117,11 @@ class ChannelMemberUpdate(BaseModel):
 
     status: Literal["approved", "rejected", "disabled"] = Field(description="批准、拒绝或停用")
     role: Literal["member", "admin"] = Field(default="member", description="角色；管理员必须由界面单独确认")
-    scopes: list[Literal["search", "subscribe", "download", "schedule", "agent_chat"]] = Field(
+    scopes: list[ChannelScope] = Field(
         default_factory=lambda: cast(
-            list[Literal["search", "subscribe", "download", "schedule", "agent_chat"]], ["search", "subscribe", "download"]
+            list[ChannelScope], ["search", "subscribe", "download"]
         ),
-        description="普通成员可用能力",
+        description="普通成员可用能力；助手对话和媒体库只读查询需单独勾选",
     )
 
 
@@ -71,10 +153,10 @@ class ChannelAuthorizationData(BaseModel):
 
     members: list[ChannelMember] = Field(description="成员与待审批记录")
     channels: list[AuthorizationChannel] = Field(description="可管理的通知实例")
-    scopes: list[Literal["search", "subscribe", "download", "schedule", "agent_chat"]] = Field(
+    scopes: list[ChannelScope] = Field(
         default_factory=lambda: cast(
-            list[Literal["search", "subscribe", "download", "schedule", "agent_chat"]],
-            ["search", "subscribe", "download", "schedule", "agent_chat"],
+            list[ChannelScope],
+            ["search", "subscribe", "download", "schedule", "agent_chat", "library"],
         ),
         description="当前后端支持的渠道能力目录，供新旧前端协商兼容",
     )
@@ -120,9 +202,9 @@ class ChannelMemberBatch(BaseModel):
 
     action: Literal["approve", "reject", "disable", "delete"] = Field(description="批量通过、拒绝、停用或删除")
     members: list[ChannelMemberBatchTarget] = Field(min_length=1, max_length=100, description="最多一百个不重复成员")
-    scopes: list[Literal["search", "subscribe", "download", "schedule", "agent_chat"]] = Field(
+    scopes: list[ChannelScope] = Field(
         default_factory=lambda: cast(
-            list[Literal["search", "subscribe", "download", "schedule", "agent_chat"]], ["search", "subscribe", "download"]
+            list[ChannelScope], ["search", "subscribe", "download"]
         ), min_length=1, description="批量审批明确授予的普通成员权限",
     )
     confirm_approved: bool = Field(default=False, description="是否再次确认删除所选已授权成员")

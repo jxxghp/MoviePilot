@@ -480,6 +480,27 @@ async def test_agent_bundle_signature_changes_with_tool_catalog() -> None:
 
 
 @pytest.mark.anyio
+async def test_agent_bundle_signature_changes_with_channel_scopes() -> None:
+    """
+    渠道成员能力变化时不能复用旧的插件工具图。
+    """
+    agent = MoviePilotAgent(session_id="channel-scope-change", user_id="user-1")
+    runtime_config = {"provider": "openai", "model": "gpt-test"}
+
+    with patch.object(
+        agent,
+        "_resolve_llm_runtime_config",
+        new=AsyncMock(return_value=runtime_config),
+    ):
+        agent._tool_context["channel_scopes"] = ("search",)
+        initial_signature = await agent._agent_bundle_signature(streaming=False)
+        agent._tool_context["channel_scopes"] = ("library", "search")
+        updated_signature = await agent._agent_bundle_signature(streaming=False)
+
+    assert updated_signature != initial_signature
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("max_tools", [0, 5])
 async def test_graph_rejects_mcp_and_skill_name_collisions(
     max_tools: int,

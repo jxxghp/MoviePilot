@@ -64,6 +64,20 @@ APScheduler 3 的标准线程池没有任意数值 `priority` 的调度能力。
 这里通过独立执行组和实际准入等待实现隔离，不向 `add_job` 传入无效的优先级参数。
 独立调度执行组仅隔离触发线程，协程仍回投到同一主循环。
 
+## 插件 Agent 工具的渠道能力声明
+
+插件通过 `MoviePilotTool` 的类属性 `required_channel_scopes` 声明宿主认可的渠道能力，
+例如 `required_channel_scopes: ClassVar[tuple[str, ...]] = ("library",)` 表示工具需要媒体库只读能力。当前允许的声明值由宿主固定为
+`search`、`subscribe`、`download`、`schedule`、`agent_chat` 和 `library`，插件不能注册自定义能力。
+
+未声明能力、声明为空或包含未知值的旧插件工具继续按管理员专用处理。消息渠道中，工具只有在
+渠道成员已审批且实时权限包含全部声明能力时才会进入 Agent 工具目录，执行前还会重新读取渠道
+主体权限。渠道管理员和系统管理员保留原有完整访问范围。直接网页普通用户、MCP 个人密钥和没有
+有效渠道授权身份的会话不能借此获得插件工具权限。
+
+该声明合同当前只覆盖插件 Agent 工具，不改变插件 HTTP API 的 `auth`、`allow_anonymous` 或
+侧栏菜单权限。插件停用、成员失权或能力调整后，下一次目录构建和执行复核都会按最新状态收紧。
+
 ## 超时
 
 - `LLMHelper` 为 OpenAI 兼容、DeepSeek、Anthropic 兼容和 Google 模型显式设置 180 秒的

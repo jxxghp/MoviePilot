@@ -315,7 +315,13 @@ class MoviePilotToolsManager:
             tools = catalog.tools if catalog is not None else []
         tools_list = []
         for tool in tools:
-            if getattr(tool, "_require_admin", False) and not self.is_admin:
+            if (
+                not self.is_admin
+                and (
+                    getattr(tool, "_require_admin", False)
+                    or self._is_plugin_tool(tool)
+                )
+            ):
                 continue
             # MCP-only 复杂工具可以保留 oneOf、嵌套对象和跨字段约束；普通工具
             # 继续沿用兼容投影，避免一次性改变已有外部合同。
@@ -487,9 +493,23 @@ class MoviePilotToolsManager:
         为 HTTP/MCP/CLI 入口补齐 require_admin 门禁。
         """
 
+        if not self.is_admin and self._is_plugin_tool(tool_instance):
+            return "此插件工具仅允许系统管理员调用。"
         if getattr(tool_instance, "_require_admin", False) and not self.is_admin:
             return "抱歉，您没有执行此工具的权限。只有系统管理员才能执行工具操作。"
         return None
+
+    @staticmethod
+    def _is_plugin_tool(tool_instance: Any) -> bool:
+        """
+        判断工具是否来自插件，供 direct/MCP 入口保持默认管理员边界。
+
+        :param tool_instance: 待检查的工具实例
+        :return: 插件工具返回 True
+        """
+        from app.agent.tools.base import is_plugin_agent_tool
+
+        return is_plugin_agent_tool(tool_instance)
 
     async def _claim_write_invocation(
         self,

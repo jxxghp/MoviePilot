@@ -9,12 +9,14 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-type AuthorizationScope = Literal["search", "subscribe", "download", "schedule", "agent_chat"]
+from app.schemas.authorization import CHANNEL_OPERATION_GRANTS
+
+type AuthorizationScope = Literal["search", "subscribe", "download", "schedule", "agent_chat", "library"]
 
 # 新成员默认拥有的业务能力；助手对话、定时任务和管理员能力必须单独授予。
 DEFAULT_MEMBER_SCOPES: tuple[AuthorizationScope, ...] = ("search", "subscribe", "download")
 # 授权系统接受的完整能力集合，管理员拥有全部能力。
-AUTHORIZATION_SCOPES: tuple[AuthorizationScope, ...] = (*DEFAULT_MEMBER_SCOPES, "schedule", "agent_chat")
+AUTHORIZATION_SCOPES: tuple[AuthorizationScope, ...] = (*DEFAULT_MEMBER_SCOPES, "schedule", "agent_chat", "library")
 
 
 def normalize_authorization_scopes(scopes: Iterable[str]) -> tuple[AuthorizationScope, ...]:
@@ -26,6 +28,7 @@ def normalize_authorization_scopes(scopes: Iterable[str]) -> tuple[Authorization
     """
     normalized = set(scopes)
     return tuple(sorted(scope for scope in AUTHORIZATION_SCOPES if scope in normalized))
+
 
 @dataclass(frozen=True, slots=True)
 class ChannelActor:
@@ -58,57 +61,14 @@ def channel_actor_ids(actor: ChannelActor) -> tuple[str, ...]:
     return values
 
 
-# 普通渠道成员仅开放明确审计过的数据归属操作，其余能力由管理员执行。
+# 普通渠道成员和公共资料查询均从共享注册表投影，避免 API 策略和授权服务各维护一份白名单。
 CHANNEL_OPERATION_SCOPES = {
-    "media.recognize": "search",
-    "search.torrents": "search",
-    "download.add": "download",
-    "download.artist_collection": "download",
-    "download.history.list": "download",
-    "download.tasks.active": "download",
-    "download.clients": "download",
-    "download.paths": "download",
-    "subscription.add": "subscribe",
-    "subscription.update": "subscribe",
-    "subscription.search": "subscribe",
-    "subscription.list": "subscribe",
-    "subscription.get": "subscribe",
-    "subscription.find": "subscribe",
-    "subscription.history": "subscribe",
-    "subscription.delete": "subscribe",
-    "subscription.delete_by_media": "subscribe",
-    "subscription.status.update": "subscribe",
-    "subscription.reset": "subscribe",
-    "subscription.files": "subscribe",
-    "subscription.execution.list": "subscribe",
-    "subscription.execution.get": "subscribe",
-    "subscription.execution.cancel": "subscribe",
+    operation_id: grant.scope
+    for operation_id, grant in CHANNEL_OPERATION_GRANTS.items()
+    if grant.scope is not None
 }
-
-# 已审计的公共资料查询，已授权成员也可以在固定自身身份下读取。
 CHANNEL_PUBLIC_OPERATIONS = frozenset(
-    {
-        "media.search",
-        "media.person.search",
-        "media.person.credits",
-        "media.episode_schedule",
-        "media.detail",
-        "media.episode_groups",
-        "media.episode_group.seasons",
-        "media.seasons",
-        "music.recognize",
-        "music.explore",
-        "music.album.get",
-        "music.album.related",
-        "music.artist.get",
-        "music.artist.albums",
-        "music.artist.related",
-        "recommendation.list",
-        "subscription.shares",
-        "subscription.popular",
-        "subscription.share.statistics",
-        "plugin.statistics",
-    }
+    operation_id for operation_id, grant in CHANNEL_OPERATION_GRANTS.items() if grant.public
 )
 
 # 网页普通用户支持的顶层权限分类；admin 标记不能授予超级管理员身份。
