@@ -125,6 +125,30 @@ def test_browse_initials_follow_synced_titles(session_factory: sessionmaker) -> 
     assert repository.get_browse_initials("jellyfin", ["movie-1"]) == {"movie-1": ("霸王别姬", "B")}
 
 
+def test_delete_item_removes_only_matching_server_item(session_factory: sessionmaker) -> None:
+    """
+    删除单条本地媒体库缓存记录时，仅删除目标服务器与条目标识对应的行。
+
+    :param session_factory: 隔离媒体服务器缓存的数据库会话工厂
+    """
+    repository = TransactionalMediaServerRepository(session_factory)
+    repository.upsert(_sync_item(title="待删除电影", sync_time="2026-12-25 10:00:00"))
+    other = MediaServerItemSchema(server="emby", item_id="item-1", title="其他服务器同名条目")
+    repository.upsert(MediaServerSyncItem.from_item(
+        other, item_type="电影", seasoninfo={}, sync_time="2026-12-25 10:00:00",
+    ))
+
+    assert repository.delete_item(server="plex", item_id="item-1") == 1
+    assert repository.delete_item(server="plex", item_id="item-1") == 0
+
+    with session_factory() as session:
+        remaining = session.query(MediaServerItem).all()
+
+    assert len(remaining) == 1
+    assert remaining[0].server == "emby"
+    assert remaining[0].item_id == "item-1"
+
+
 def test_sync_item_deeply_detaches_mutable_remote_values() -> None:
     """
     冻结 DTO 必须规范化季集并断开与远端 note 的可变引用。
