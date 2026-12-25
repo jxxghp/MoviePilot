@@ -1758,7 +1758,7 @@
       }
     ],
     "dynamic_consumer_count": 1,
-    "dynamic_producer_count": 3,
+    "dynamic_producer_count": 2,
     "event_count": 61,
     "event_index": {
       "ChainEventType.AgentLLMProvider": {
@@ -1949,11 +1949,15 @@
       },
       "EventType.ChannelAuthorizationChanged": {
         "consumer_fingerprints": [],
-        "producer_fingerprints": []
+        "producer_fingerprints": [
+          "7a16aca00696555e12d79a992afd5a87005a1662281bd95b43484aec181a43b1"
+        ]
       },
       "EventType.ChannelAuthorizationRequested": {
         "consumer_fingerprints": [],
-        "producer_fingerprints": []
+        "producer_fingerprints": [
+          "7a16aca00696555e12d79a992afd5a87005a1662281bd95b43484aec181a43b1"
+        ]
       },
       "EventType.CommandExcute": {
         "consumer_fingerprints": [
@@ -2039,14 +2043,12 @@
       "EventType.NotificationPrepared": {
         "consumer_fingerprints": [],
         "producer_fingerprints": [
-          "c348b95d8da708d1824fb5a5f4030b26dd4cb34a989ba0bc070c4a4b51a218f3",
           "dc46ca3a27a46cba3388253f957f8483e3f9e55b1e7de4cdd32c6d5812f3321e"
         ]
       },
       "EventType.NotificationSent": {
         "consumer_fingerprints": [],
         "producer_fingerprints": [
-          "c348b95d8da708d1824fb5a5f4030b26dd4cb34a989ba0bc070c4a4b51a218f3",
           "dc46ca3a27a46cba3388253f957f8483e3f9e55b1e7de4cdd32c6d5812f3321e"
         ]
       },
@@ -2177,10 +2179,10 @@
         ]
       }
     },
-    "fact_count": 105,
+    "fact_count": 104,
     "invalid_consumer_count": 0,
     "invalid_producer_count": 0,
-    "producer_call_count": 85,
+    "producer_call_count": 84,
     "producer_event_reference_count": 86,
     "producers": [
       {
@@ -2353,9 +2355,12 @@
       },
       {
         "caller": "app.application.security.authorization",
-        "dynamic": true,
-        "events": [],
-        "fingerprint": "6bd21b69618ccbf63909187564ec06a1d4ac407a226414b1e63c7a274ec79136",
+        "dynamic": false,
+        "events": [
+          "EventType.ChannelAuthorizationChanged",
+          "EventType.ChannelAuthorizationRequested"
+        ],
+        "fingerprint": "7a16aca00696555e12d79a992afd5a87005a1662281bd95b43484aec181a43b1",
         "invalid": false,
         "method": "send_event",
         "qualname": "ChannelAuthorizationService._publish_authorization_event",
@@ -2383,19 +2388,6 @@
         "invalid": false,
         "method": "async_send_event",
         "qualname": "NotificationMixin._async_intercept_notification",
-        "receiver_kind": "injected_event_manager"
-      },
-      {
-        "caller": "app.chain._messaging",
-        "dynamic": false,
-        "events": [
-          "EventType.NotificationPrepared",
-          "EventType.NotificationSent"
-        ],
-        "fingerprint": "c348b95d8da708d1824fb5a5f4030b26dd4cb34a989ba0bc070c4a4b51a218f3",
-        "invalid": false,
-        "method": "async_send_event",
-        "qualname": "NotificationMixin._async_publish_notification_event",
         "receiver_kind": "injected_event_manager"
       },
       {
@@ -3270,7 +3262,10 @@
       "payload_contract": "ChannelAuthorizationInterceptEventData",
       "payload_mode": "runtime",
       "schema_version": 1,
-      "sensitive_fields": [],
+      "sensitive_fields": [
+        "sender_id",
+        "reason"
+      ],
       "validation_mode": "diagnostic",
       "visibility": "plugin_public"
     },
@@ -3405,7 +3400,15 @@
       "payload_contract": "NotificationInterceptEventData",
       "payload_mode": "runtime",
       "schema_version": 1,
-      "sensitive_fields": [],
+      "sensitive_fields": [
+        "title",
+        "text",
+        "image",
+        "poster",
+        "link",
+        "userid",
+        "reason"
+      ],
       "validation_mode": "diagnostic",
       "visibility": "plugin_public"
     },
@@ -3660,7 +3663,11 @@
       "payload_contract": "ChannelAuthorizationEventData",
       "payload_mode": "runtime",
       "schema_version": 1,
-      "sensitive_fields": [],
+      "sensitive_fields": [
+        "sender_id",
+        "display_name",
+        "reviewer_id"
+      ],
       "validation_mode": "diagnostic",
       "visibility": "plugin_public"
     },
@@ -3675,7 +3682,11 @@
       "payload_contract": "ChannelAuthorizationEventData",
       "payload_mode": "runtime",
       "schema_version": 1,
-      "sensitive_fields": [],
+      "sensitive_fields": [
+        "sender_id",
+        "display_name",
+        "reviewer_id"
+      ],
       "validation_mode": "diagnostic",
       "visibility": "plugin_public"
     },
@@ -3840,7 +3851,14 @@
       "payload_contract": "NotificationEventData",
       "payload_mode": "runtime",
       "schema_version": 1,
-      "sensitive_fields": [],
+      "sensitive_fields": [
+        "title",
+        "text",
+        "image",
+        "poster",
+        "link",
+        "userid"
+      ],
       "validation_mode": "diagnostic",
       "visibility": "plugin_public"
     },
@@ -3855,7 +3873,14 @@
       "payload_contract": "NotificationEventData",
       "payload_mode": "runtime",
       "schema_version": 1,
-      "sensitive_fields": [],
+      "sensitive_fields": [
+        "title",
+        "text",
+        "image",
+        "poster",
+        "link",
+        "userid"
+      ],
       "validation_mode": "diagnostic",
       "visibility": "plugin_public"
     },
@@ -7166,6 +7191,29 @@
       "timeout_policy": "caller_budget",
       "version": 1
     },
+    "mediaserver_delete_item": {
+      "aggregation": "first_non_empty",
+      "error_policy": "isolate_provider",
+      "execution": "sync_or_async",
+      "family": "media-server",
+      "input_contract": "MediaServerDeleteRequest",
+      "optional_parameters": [
+        "user_token",
+        "username"
+      ],
+      "plugin_short_circuit": true,
+      "public_to_plugins": false,
+      "required_parameters": [
+        "item_id",
+        "server"
+      ],
+      "result_contract": "dict[str, Any] | None",
+      "result_shape": "any",
+      "supports_async": true,
+      "supports_sync": true,
+      "timeout_policy": "caller_budget",
+      "version": 1
+    },
     "mediaserver_filter_options": {
       "aggregation": "first_non_empty",
       "error_policy": "isolate_provider",
@@ -9448,7 +9496,7 @@
     }
   },
   "run_module": {
-    "call_count": 273,
+    "call_count": 274,
     "dynamic_call_count": 1,
     "dynamic_calls": [
       {
@@ -9457,7 +9505,7 @@
         "mode": "sync"
       }
     ],
-    "method_count": 229,
+    "method_count": 230,
     "methods": {
       "anilist_credits": [
         {
@@ -10437,6 +10485,13 @@
         }
       ],
       "mediaserver_chapter_image_url": [
+        {
+          "caller": "app.chain.mediaserver",
+          "count": 1,
+          "mode": "sync"
+        }
+      ],
+      "mediaserver_delete_item": [
         {
           "caller": "app.chain.mediaserver",
           "count": 1,

@@ -247,6 +247,78 @@ def test_mediaserver_favorite_endpoints_enrich_unplayed_and_fallback(
         engine.dispose()
 
 
+def test_mediaserver_favorite_stamps_browse_latest_playing_and_cleans_deleted_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    浏览、最新入库、正在播放端点批量回填 favorite 标志；删除条目清理所有用户对应收藏。
+    """
+    from app.schemas.mediaserver import MediaServerBrowseItem, MediaServerBrowsePage, MediaServerPlayItem
+
+    engine, factory = _make_session_factory(tmp_path)
+    try:
+        alice_id = _seed_user(factory, name="alice", identity="owner-alice-1")
+        bob_id = _seed_user(factory, name="bob", identity="owner-bob-2")
+        service = MediaServerFavoriteService(
+            partial(mediaserver_favorite_scope, factory),
+            clock=lambda: 1700000000.0,
+        )
+        service.set_favorite(alice_id, server="HomeEmby", item_id="m-1", favorite=True, title="电影一")
+        service.set_favorite(bob_id, server="HomeEmby", item_id="m-1", favorite=True, title="电影一")
+        alice_info = TokenPayload(sub=alice_id, username="alice", super_user=False, level=1)
+
+        class FakeChain:
+            """提供固定浏览、最新入库与正在播放结果的测试媒体链。"""
+
+            def browse_items(self, **_kwargs):
+                """返回两条媒体库浏览卡片，其中一条已被收藏。"""
+                return MediaServerBrowsePage(
+                    items=[
+                        MediaServerBrowseItem(item_id="m-1", server="HomeEmby", title="电影一"),
+                        MediaServerBrowseItem(item_id="m-2", server="HomeEmby", title="电影二"),
+                    ],
+                    total_count=2,
+                )
+
+            def latest(self, **_kwargs):
+                """返回两条最新入库卡片。"""
+                return [
+                    MediaServerPlayItem(id="m-1", item_id="m-1", server="HomeEmby", title="电影一"),
+                    MediaServerPlayItem(id="m-2", item_id="m-2", server="HomeEmby", title="电影二"),
+                ]
+
+            def playing(self, **_kwargs):
+                """返回一条正在播放卡片。"""
+                return [MediaServerPlayItem(id="m-1", item_id="m-1", server="HomeEmby", title="电影一")]
+
+        monkeypatch.setattr(mediaserver_endpoint, "MediaServerChain", FakeChain)
+        monkeypatch.setattr(mediaserver_endpoint, "_browse_user_options", lambda *_a, **_kw: {"username": "alice"})
+        monkeypatch.setattr(mediaserver_endpoint, "get_user_mediaserver_credential", lambda *_a, **_kw: None)
+
+        browse_res = mediaserver_endpoint.browse_library(
+            server="HomeEmby", userinfo=alice_info, favorite_service=service
+        )
+        assert browse_res.data is not None
+        assert [(it.item_id, it.favorite) for it in browse_res.data.items] == [("m-1", True), ("m-2", False)]
+
+        latest_items = mediaserver_endpoint.latest(
+            server="HomeEmby", userinfo=alice_info, favorite_service=service
+        )
+        assert [(it.item_id, it.favorite) for it in latest_items] == [("m-1", True), ("m-2", False)]
+
+        playing_items = mediaserver_endpoint.playing(
+            server="HomeEmby", userinfo=alice_info, favorite_service=service
+        )
+        assert [(it.item_id, it.favorite) for it in playing_items] == [("m-1", True)]
+
+        # 清理已删除条目后，所有用户的失效收藏一并移除
+        assert service.remove_item_favorites("HomeEmby", "m-1") == 2
+        assert service.is_favorite(alice_id, "HomeEmby", "m-1") is False
+        assert service.is_favorite(bob_id, "HomeEmby", "m-1") is False
+    finally:
+        engine.dispose()
+
+
 def test_mediaserver_favorite_migration_upgrade_and_downgrade(tmp_path: Path) -> None:
     """
     Alembic 迁移能够幂等创建与回滚 `mediaserverfavorite` 表及其索引。

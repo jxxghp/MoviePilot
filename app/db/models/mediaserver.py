@@ -87,6 +87,22 @@ class MediaServerItem(Base):
         db.execute(statement, execution_options={"synchronize_session": False})
 
     @classmethod
+    def delete_by_server_itemid(cls, db: Session, server: str, item_id: str) -> int:
+        """
+        在调用方事务中删除指定服务器和条目标识对应的本地同步缓存记录。
+
+        :param db: 当前数据库会话
+        :param server: 媒体服务器配置名称
+        :param item_id: 媒体服务器条目标识
+        :return: 实际删除的行数
+        """
+        return execute_dml(
+            db,
+            delete(cls).where(cls.server == server, cls.item_id == item_id),
+            execution_options={"synchronize_session": False},
+        )
+
+    @classmethod
     def delete_stale(cls, db: Session, server: str, sync_time: str) -> int:
         """
         在调用方事务中删除本轮同步未更新的条目。

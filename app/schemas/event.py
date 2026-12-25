@@ -244,9 +244,9 @@ class NotificationEventData(ExtensibleEventData):
     """
     通知生命周期广播事件载荷。
 
-    载荷只包含通知内容和投递结果，不包含渠道凭据、内部用户主键或授权令牌。
-    ``status`` 可取 ``prepared``、``handled``、``cancelled``、``sent`` 或
-    ``failed``，插件可据此区分预处理结果和最终投递结果。
+    准备阶段包含 prepared、handled、cancelled 和 queued。单次发送结果包含 sent、
+    confirmed、failed、unknown 和 skipped。强制私聊、审批回执和任务结果省略展示内容与目标。
+    渠道凭据、内部授权上下文和原始异常不进入载荷。
     """
 
     status: str = Field(description="通知生命周期状态")
@@ -260,8 +260,8 @@ class NotificationEventData(ExtensibleEventData):
     userid: Optional[Any] = Field(default=None, description="目标用户 ID")
     channel: Optional[Any] = Field(default=None, description="目标消息渠道")
     source: Optional[str] = Field(default=None, description="消息来源")
-    success: Optional[bool] = Field(default=None, description="投递是否成功")
-    error: Optional[str] = Field(default=None, description="投递失败摘要")
+    success: Optional[bool] = Field(default=None, description="渠道确认时为真，失败或取消时为假，其余为空")
+    error: Optional[str] = Field(default=None, description="失败时为固定错误类别 delivery_failed")
 
 
 class NotificationInterceptEventData(NotificationEventData):
@@ -304,14 +304,14 @@ class ChannelAuthorizationEventData(ExtensibleEventData):
 
 class ChannelAuthorizationInterceptEventData(ExtensibleEventData):
     """
-    渠道授权变更前链式拦截载荷。
+    渠道申请、批准和新增权限前的链式拦截载荷。
 
     插件只能否决操作或从 ``scopes`` 中移除能力。宿主始终使用原始请求中的
     ``requested_status`` 和 ``requested_role``，因此事件处理器不能授予管理员角色、
     改变审批动作或绕过系统管理员身份与版本校验。
     """
 
-    action: str = Field(description="审批动作")
+    action: str = Field(description="request、approve 或 update，撤权不触发拦截")
     member_id: str = Field(description="渠道成员稳定身份")
     notification_id: str = Field(description="通知实例稳定身份")
     channel: str = Field(description="平台渠道名称")

@@ -302,7 +302,7 @@ class EventType(Enum):
     WebhookMessage = "webhook.message"
     # 发送消息通知
     NoticeMessage = "notice.message"
-    # 通知内容已完成预处理，等待投递
+    # 通知预处理、接管、取消或排队
     NotificationPrepared = "notification.prepared"
     # 通知投递尝试完成
     NotificationSent = "notification.sent"
@@ -398,7 +398,7 @@ class ChainEventType(Enum):
     AuthIntercept = "auth.intercept"
     # 通知发送前拦截
     NotificationIntercept = "notification.intercept"
-    # 渠道授权变更前拦截
+    # 渠道申请、批准或增权前拦截
     ChannelAuthorizationIntercept = "channel.authorization.intercept"
     # 命令注册
     CommandRegister = "command.register"

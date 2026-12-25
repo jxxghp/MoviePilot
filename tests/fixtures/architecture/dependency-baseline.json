@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11725,
-  "edge_sha256": "8f83ef479a9f08732bbefa0d119a21e9c779c121b9548c8efbad28acdd95a9fd",
+  "edge_count": 11728,
+  "edge_sha256": "1af1fdf130aa69f03554b9bd08c8f742f09c7d3f5b6a97891089633095d4fe3c",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -3064,6 +3064,7 @@
     "app.api.endpoints.mediaserver -> app.domain.metainfo",
     "app.api.endpoints.mediaserver -> app.runtime",
     "app.api.endpoints.mediaserver -> app.runtime.features",
+    "app.api.endpoints.mediaserver -> app.runtime.log",
     "app.api.endpoints.mediaserver -> app.schemas",
     "app.api.endpoints.mediaserver -> app.schemas.common",
     "app.api.endpoints.mediaserver -> app.schemas.context",
@@ -4793,6 +4794,8 @@
     "app.application.security.authorization -> app.domain",
     "app.application.security.authorization -> app.domain.admission",
     "app.application.security.authorization -> app.domain.authorization",
+    "app.application.security.authorization -> app.runtime",
+    "app.application.security.authorization -> app.runtime.log",
     "app.application.security.authorization -> app.schemas",
     "app.application.security.authorization -> app.schemas.channel",
     "app.application.security.authorization -> app.schemas.event",

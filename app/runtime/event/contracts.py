@@ -228,6 +228,12 @@ _SENSITIVE_FIELDS: dict[EventType | ChainEventType, tuple[str, ...]] = {
     ChainEventType.AuthVerification: ("password", "token", "mfa_code"),
     ChainEventType.AuthIntercept: ("token",),
     ChainEventType.AgentLLMProvider: ("api_key",),
+    EventType.NotificationPrepared: ("title", "text", "image", "poster", "link", "userid"),
+    EventType.NotificationSent: ("title", "text", "image", "poster", "link", "userid"),
+    ChainEventType.NotificationIntercept: ("title", "text", "image", "poster", "link", "userid", "reason"),
+    EventType.ChannelAuthorizationRequested: ("sender_id", "display_name", "reviewer_id"),
+    EventType.ChannelAuthorizationChanged: ("sender_id", "display_name", "reviewer_id"),
+    ChainEventType.ChannelAuthorizationIntercept: ("sender_id", "reason"),
 }
 
 

@@ -348,6 +348,16 @@ _METHOD_CONTRACTS = {
         optional_parameters=("username", "remote_user_id"),
         public_to_plugins=False,
     ),
+    "mediaserver_delete_item": ModuleMethodContract(
+        family="media-server",
+        input_contract="MediaServerDeleteRequest",
+        result_contract="dict[str, Any] | None",
+        result_shape=ModuleResultShape.ANY,
+        aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
+        required_parameters=("server", "item_id"),
+        optional_parameters=("user_token", "username"),
+        public_to_plugins=False,
+    ),
     "mediaserver_refresh_items": ModuleMethodContract(
         family="media-server",
         input_contract="MediaServerRefreshRequest",

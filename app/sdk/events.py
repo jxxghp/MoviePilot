@@ -32,9 +32,9 @@ from app.schemas.event import (
 )
 
 __all__ = [
-    "ContextSnapshot",
     "ChannelAuthorizationEventData",
     "ChannelAuthorizationInterceptEventData",
+    "ContextSnapshot",
     "DownloadAddedContractData",
     "Event",
     "EventManager",
@@ -44,6 +44,8 @@ __all__ = [
     "MetadataScrapeContractData",
     "MetaSnapshot",
     "MusicIdentityResolveEventData",
+    "NotificationEventData",
+    "NotificationInterceptEventData",
     "ResourceDownloadContractData",
     "ResourceDownloadInputContractData",
     "ResourceDownloadOutputContractData",
@@ -57,8 +59,6 @@ __all__ = [
     "SubscribeCompletionCheckInputContractData",
     "SubscribeCompletionCheckOutputContractData",
     "TransferResultContractData",
-    "NotificationEventData",
-    "NotificationInterceptEventData",
     "eventmanager",
     "snapshot_event_data",
 ]

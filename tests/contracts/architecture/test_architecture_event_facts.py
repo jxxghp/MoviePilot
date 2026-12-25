@@ -1221,15 +1221,15 @@ def publish(kind):
 
 def test_collect_event_facts_matches_current_host_inventory() -> None:
     """
-    统一事实覆盖当前 85 个 producer 调用与 20 个 consumer 调用。
+    统一事实覆盖当前 84 个 producer 调用与 20 个 consumer 调用。
     """
     facts = current_event_facts()
     producers = facts["producers"]
     consumers = facts["consumers"]
 
-    assert len(producers) == 85
+    assert len(producers) == 84
     assert sum(not fact["dynamic"] and not fact["invalid"] for fact in producers) == 82
-    assert sum(fact["dynamic"] for fact in producers) == 3
+    assert sum(fact["dynamic"] for fact in producers) == 2
     assert sum(fact["invalid"] for fact in producers) == 0
     assert sum(len(fact["events"]) for fact in producers) == 86
     assert len(consumers) == 20

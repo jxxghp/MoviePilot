@@ -698,6 +698,28 @@ class _MediaServerModuleBase(_ModuleBase, _MediaServerBase[TService]):
             ),
         )
 
+    def mediaserver_delete_item(
+        self,
+        server: str,
+        item_id: str,
+        user_token: Optional[str] = None,
+        username: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """
+        将媒体条目删除请求分发到目标媒体服务器客户端。
+
+        :param server: 媒体服务器配置名
+        :param item_id: 媒体条目标识
+        :param user_token: 可选当前用户绑定的访问令牌
+        :param username: 可选关联用户名
+        :return: 包含 `deleted` 与 `status_code` 的结果字典；目标服务器不支持删除时返回 None
+        """
+        deleter = getattr(self.get_instance(server), "delete_item", None)
+        if not callable(deleter):
+            return None
+        result = deleter(item_id, user_token=user_token, username=username)
+        return dict(result) if isinstance(result, dict) else None
+
     def mediaserver_refresh_items(self, items: list[_SchemaRefreshMediaItem]) -> None:
         """
         通知已配置的媒体服务器按媒体条目刷新元数据。

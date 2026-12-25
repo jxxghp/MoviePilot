@@ -21,6 +21,7 @@ from app.modules._base.embybrowse import (
     emby_browse_names,
     emby_build_auth_headers,
     emby_chapter_image_url,
+    emby_delete_item,
     emby_filter_options,
     emby_item_detail,
     emby_prepare_playback_session,
@@ -1074,6 +1075,25 @@ class Jellyfin:
             self._host or "", item_id, played=played, user_token=user_token,
             username=username, remote_user_id=remote_user_id, server_type="jellyfin",
         )
+
+    def delete_item(
+        self,
+        item_id: str,
+        *,
+        user_token: Optional[str] = None,
+        username: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        向 Jellyfin 请求删除指定媒体条目；传入绑定令牌时严格使用该令牌而不回退配置密钥。
+
+        :param item_id: 媒体条目标识
+        :param user_token: 可选当前用户绑定的访问令牌；为 None 时使用实例配置密钥
+        :param username: 可选关联用户名，保留签名一致
+        :return: 包含 `deleted` 与 `status_code` 的结果字典
+        """
+        _ = username
+        token = user_token if user_token is not None else (self._apikey or "")
+        return emby_delete_item(self._host or "", item_id, token=token, server_type="jellyfin")
 
     def report_progress(
         self,
