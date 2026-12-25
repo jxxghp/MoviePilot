@@ -19,9 +19,10 @@ from app.application.subscription.contract import SubscriptionRepository
 from app.schemas.rule import CustomRule, FilterRuleGroup
 from app.schemas.types import SystemConfigKey
 
-RULE_ID_PATTERN = re.compile(r"^[A-Za-z0-9]+$")
+RULE_ID_PATTERN = re.compile(r"[0-9]*[A-Za-z][A-Za-z0-9]*")
 RULE_TOKEN_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9]*|[0-9][A-Za-z0-9]+")
 NUMERIC_RANGE_PATTERN = re.compile(r"^\d+(?:\.\d+)?(?:\s*-\s*\d+(?:\.\d+)?)?$")
+SIZE_COMPARISON_PATTERN = re.compile(r"^[<>]\s*\d+(?:\.\d+)?$")
 RuleConfigPublisher = Callable[[SystemConfigKey, Any], Awaitable[None]]
 
 MEDIA_TYPE_ALIASES = {
@@ -39,6 +40,7 @@ MEDIA_TYPE_ALIASES = {
 RULE_STRING_SYNTAX = {
     "level_separator": ">",
     "and_operator": "&",
+    "or_operator": "|",
     "not_operator": "!",
     "supported_grouping": "Parentheses are supported inside a single level.",
     "spacing_note": "Prefer spaces around '&', and '>' for readability; use '!RULE' for negation.",
@@ -46,7 +48,7 @@ RULE_STRING_SYNTAX = {
     "match_result": "If no level matches, the torrent is filtered out. If a level matches, the torrent is kept.",
     "writing_workflow": [
         "First query built-in rules and custom rules to learn valid rule IDs.",
-        "Compose one priority level with '&', '!' and optional parentheses.",
+        "Compose one priority level with '&', '|', '!' and optional parentheses.",
         "Join multiple priority levels with '>' from highest priority to lowest priority.",
         "Use spaces around '&', and '>' for readability.",
     ],
@@ -97,8 +99,13 @@ def validate_numeric_range(field_name: str, value: Optional[str]) -> Optional[st
     value = normalize_optional_text(value)
     if not value:
         return None
-    if not NUMERIC_RANGE_PATTERN.match(value):
-        raise ValueError(f"{field_name} 格式无效，支持 '1000' 或 '1000-5000' 这类数字区间格式")
+    is_size_comparison = field_name == "size_range" and SIZE_COMPARISON_PATTERN.fullmatch(value)
+    if not is_size_comparison and not NUMERIC_RANGE_PATTERN.fullmatch(value):
+        supported = "'1000'、'1000-5000'、'>1000' 或 '<1000'" if field_name == "size_range" else "'1000' 或 '1000-5000'"
+        raise ValueError(f"{field_name} 格式无效，支持 {supported} 这类数字范围格式")
+
+    if is_size_comparison:
+        return re.sub(r"\s+", "", value)
 
     parts = [float(item.strip()) for item in value.split("-")]
     if len(parts) == 2 and parts[0] > parts[1]:
@@ -367,6 +374,7 @@ def normalize_custom_rule(
     publish_time: Optional[str],
     existing_rules: Iterable[CustomRule],
     original_rule_id: Optional[str] = None,
+    conflict_groups: Optional[list[str]] = None,
 ) -> CustomRule:
     """
     新增/更新自定义规则时统一走这里，避免多处散落校验逻辑。
@@ -377,8 +385,8 @@ def normalize_custom_rule(
         raise ValueError("rule_id 不能为空")
     if not normalized_name:
         raise ValueError("name 不能为空")
-    if not RULE_ID_PATTERN.match(normalized_rule_id):
-        raise ValueError("rule_id 仅支持英文字母和数字")
+    if not RULE_ID_PATTERN.fullmatch(normalized_rule_id):
+        raise ValueError("rule_id 仅支持英文字母和数字，且至少含一个英文字母")
     if normalized_rule_id in BUILTIN_RULE_SET and normalized_rule_id != original_rule_id:
         raise ValueError(f"rule_id '{normalized_rule_id}' 与内置规则冲突，不能覆盖内置规则")
 
@@ -396,6 +404,7 @@ def normalize_custom_rule(
         size_range=validate_numeric_range("size_range", size_range),
         seeders=validate_seeders(seeders),
         publish_time=validate_numeric_range("publish_time", publish_time),
+        conflict_groups=list(dict.fromkeys(group.strip() for group in (conflict_groups or []) if group.strip())),
     )
 
 
@@ -630,6 +639,7 @@ class FilterRuleService:
         size_range: Optional[str] = None,
         seeders: Optional[str] = None,
         publish_time: Optional[str] = None,
+        conflict_groups: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         """
         更新自定义规则，并在改名时原子重写规则组引用。
@@ -650,6 +660,7 @@ class FilterRuleService:
             publish_time=(publish_time if publish_time is not None else current.publish_time),
             existing_rules=rules,
             original_rule_id=current.id,
+            conflict_groups=conflict_groups if conflict_groups is not None else current.conflict_groups,
         )
         expected_rules = [rule.model_dump(exclude_none=True) for rule in rules]
         final_rules = [updated if rule.id == current.id else rule for rule in rules]

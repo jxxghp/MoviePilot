@@ -15,11 +15,17 @@ class CustomRule(BaseModel):
 
     id: Optional[str] = _Field(default=None, description="规则ID")
     name: Optional[str] = _Field(default=None, description="名称")
-    include: Optional[str] = _Field(default=None, description="包含")
-    exclude: Optional[str] = _Field(default=None, description="排除")
+    include: Optional[str] = _Field(default=None, description="包含正则")
+    exclude: Optional[str] = _Field(default=None, description="排除正则")
     size_range: Optional[str] = _Field(default=None, description="单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制")
     seeders: Optional[str] = _Field(default=None, description="最少做种人数")
     publish_time: Optional[str] = _Field(default=None, description="距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围")
+    conflict_groups: list[str] = _Field(
+        default_factory=list,
+        max_length=32,
+        exclude_if=lambda value: not value,
+        description="可选互斥组；与内置规则共用名称空间，最多 32 组，空列表按未设置处理",
+    )
 
 
 class FilterRuleGroup(BaseModel):
@@ -38,10 +44,16 @@ class CustomFilterRuleCreateRequest(BaseModel):
     新增自定义过滤规则请求。
     """
 
-    rule_id: str = _Field(description="新建过滤规则的唯一标识")
-    name: str = _Field(description="显示名称")
-    include: Optional[str] = _Field(default=None, description="包含")
-    exclude: Optional[str] = _Field(default=None, description="排除")
+    rule_id: str = _Field(max_length=64, description="新建过滤规则的唯一标识")
+    name: str = _Field(max_length=256, description="显示名称")
+    include: Optional[str] = _Field(default=None, description="包含正则")
+    exclude: Optional[str] = _Field(default=None, description="排除正则")
+    conflict_groups: list[str] = _Field(
+        default_factory=list,
+        max_length=32,
+        exclude_if=lambda value: not value,
+        description="声明规则所属的互斥组，与内置规则共用名称空间，最多 32 组；空列表表示未设置",
+    )
     size_range: Optional[str] = _Field(default=None, description="单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制")
     seeders: Optional[str] = _Field(default=None, description="允许的最少做种人数")
     publish_time: Optional[str] = _Field(default=None, description="距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围")
@@ -52,13 +64,14 @@ class CustomFilterRuleUpdateRequest(BaseModel):
     更新自定义过滤规则请求。
     """
 
-    new_rule_id: Optional[str] = _Field(default=None, description="修改后的规则标识")
-    name: Optional[str] = _Field(default=None, description="显示名称")
-    include: Optional[str] = _Field(default=None, description="包含")
-    exclude: Optional[str] = _Field(default=None, description="排除")
+    new_rule_id: Optional[str] = _Field(default=None, max_length=64, description="修改后的规则标识")
+    name: Optional[str] = _Field(default=None, max_length=256, description="显示名称")
+    include: Optional[str] = _Field(default=None, description="包含正则")
+    exclude: Optional[str] = _Field(default=None, description="排除正则")
     size_range: Optional[str] = _Field(default=None, description="单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制")
     seeders: Optional[str] = _Field(default=None, description="允许的最少做种人数")
     publish_time: Optional[str] = _Field(default=None, description="距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围")
+    conflict_groups: Optional[list[str]] = _Field(default=None, max_length=32, description="替换互斥组成员关系；空列表清除，省略则保留，最多 32 组")
 
 
 class CustomFilterRuleReorderRequest(BaseModel):
@@ -75,8 +88,8 @@ class FilterRuleGroupCreateRequest(BaseModel):
     新增过滤规则组请求。
     """
 
-    name: str = _Field(description="显示名称")
-    rule_string: str = _Field(description="规则串")
+    name: str = _Field(max_length=256, description="显示名称")
+    rule_string: str = _Field(max_length=65536, description="规则串，最多 65536 个字符")
     media_type: Optional[str] = _Field(default=None, description="适用媒体类型")
     category: Optional[str] = _Field(default=None, description="媒体分类")
 
@@ -87,7 +100,7 @@ class FilterRuleGroupUpdateRequest(BaseModel):
     """
 
     new_name: Optional[str] = _Field(default=None, description="修改后的名称")
-    rule_string: Optional[str] = _Field(default=None, description="规则串")
+    rule_string: Optional[str] = _Field(default=None, max_length=65536, description="规则串，最多 65536 个字符")
     media_type: Optional[str] = _Field(default=None, description="适用媒体类型")
     category: Optional[str] = _Field(default=None, description="媒体分类")
 

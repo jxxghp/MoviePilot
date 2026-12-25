@@ -1587,6 +1587,15 @@
     "CustomFilterRuleCreateRequest": {
       "description": "自定义过滤规则创建请求。",
       "properties": {
+        "conflict_groups": {
+          "description": "声明规则所属的互斥组，与内置规则共用名称空间，最多 32 组；空列表表示未设置",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "title": "Conflict Groups",
+          "type": "array"
+        },
         "exclude": {
           "anyOf": [
             {
@@ -1596,7 +1605,7 @@
               "type": "null"
             }
           ],
-          "description": "排除",
+          "description": "排除正则",
           "title": "Exclude"
         },
         "include": {
@@ -1608,11 +1617,12 @@
               "type": "null"
             }
           ],
-          "description": "包含",
+          "description": "包含正则",
           "title": "Include"
         },
         "name": {
           "description": "显示名称",
+          "maxLength": 256,
           "title": "Name",
           "type": "string"
         },
@@ -1630,6 +1640,7 @@
         },
         "rule_id": {
           "description": "新建过滤规则的唯一标识",
+          "maxLength": 64,
           "title": "Rule Id",
           "type": "string"
         },
@@ -1668,6 +1679,22 @@
     "CustomFilterRuleUpdateRequest": {
       "description": "自定义过滤规则更新请求。",
       "properties": {
+        "conflict_groups": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 32,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "替换互斥组成员关系；空列表清除，省略则保留，最多 32 组",
+          "title": "Conflict Groups"
+        },
         "exclude": {
           "anyOf": [
             {
@@ -1677,7 +1704,7 @@
               "type": "null"
             }
           ],
-          "description": "排除",
+          "description": "排除正则",
           "title": "Exclude"
         },
         "include": {
@@ -1689,12 +1716,13 @@
               "type": "null"
             }
           ],
-          "description": "包含",
+          "description": "包含正则",
           "title": "Include"
         },
         "name": {
           "anyOf": [
             {
+              "maxLength": 256,
               "type": "string"
             },
             {
@@ -1707,6 +1735,7 @@
         "new_rule_id": {
           "anyOf": [
             {
+              "maxLength": 64,
               "type": "string"
             },
             {
@@ -2389,11 +2418,13 @@
         },
         "name": {
           "description": "显示名称",
+          "maxLength": 256,
           "title": "Name",
           "type": "string"
         },
         "rule_string": {
-          "description": "规则串",
+          "description": "规则串，最多 65536 个字符",
+          "maxLength": 65536,
           "title": "Rule String",
           "type": "string"
         }
@@ -2447,13 +2478,14 @@
         "rule_string": {
           "anyOf": [
             {
+              "maxLength": 65536,
               "type": "string"
             },
             {
               "type": "null"
             }
           ],
-          "description": "规则串",
+          "description": "规则串，最多 65536 个字符",
           "title": "Rule String"
         }
       },

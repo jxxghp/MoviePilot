@@ -222,6 +222,27 @@ def _rewrite_default_config(
     return original
 
 
+def _canonical_rule_definition_snapshot(value: object) -> object:
+    """
+    只折叠可选字段的 JSON 空值差异，维持旧模型与草稿的 CAS 兼容。
+
+    :param value: 原配置或模型投影中的完整规则定义
+    :return: 缺失字段与显式空值等价的稳定比较投影
+    """
+    if not isinstance(value, list):
+        return value
+    normalized = []
+    for item in value:
+        if not isinstance(item, dict):
+            return value
+        normalized.append({
+            key: nested
+            for key, nested in item.items()
+            if nested is not None and not (key == "conflict_groups" and nested == [])
+        })
+    return normalized
+
+
 def _subscription_change(
     subscription: SubscriptionSnapshot,
     filter_groups: list[str],
@@ -329,7 +350,8 @@ class SyncRuleGroupMutationService:
                 SystemConfigKey.CustomFilterRules
             )
             if (
-                (original_custom_rules or []) != expected_custom_rules
+                _canonical_rule_definition_snapshot(original_custom_rules or [])
+                != _canonical_rule_definition_snapshot(expected_custom_rules)
                 and original_custom_rules != custom_definitions
             ):
                 raise RuleGroupMutationConflictError(
@@ -472,7 +494,8 @@ class AsyncRuleGroupMutationService:
                 )
             )
             if (
-                (original_custom_rules or []) != expected_custom_rules
+                _canonical_rule_definition_snapshot(original_custom_rules or [])
+                != _canonical_rule_definition_snapshot(expected_custom_rules)
                 and original_custom_rules != custom_definitions
             ):
                 raise RuleGroupMutationConflictError(
@@ -691,16 +714,19 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     "4K": {
         "include": [r"4k|2160p|x2160"],
         "exclude": [],
+        "conflict_groups": ["resolution"],
     },
     # 1080P 全高清分辨率
     "1080P": {
         "include": [r"1080[pi]|x1080"],
         "exclude": [],
+        "conflict_groups": ["resolution"],
     },
     # 720P 高清分辨率
     "720P": {
         "include": [r"720[pi]|x720"],
         "exclude": [],
+        "conflict_groups": ["resolution"],
     },
     # 中字
     "CNSUB": {

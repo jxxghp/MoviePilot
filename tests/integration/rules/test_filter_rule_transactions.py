@@ -31,6 +31,7 @@ def test_custom_rule_mutations_reject_stale_snapshots(db, monkeypatch, operation
     """
     两个请求都读取旧快照后，冲突请求明确失败，不覆盖另一已确认成功的规则。
     """
+    monkeypatch.setattr(SystemConfigOper, "_instances", {})
     db.watermark(SystemConfig, Subscribe)
     original = [{"id": "A", "name": "Rule A"}, {"id": "B", "name": "Rule B"}]
     config = SystemConfigOper()

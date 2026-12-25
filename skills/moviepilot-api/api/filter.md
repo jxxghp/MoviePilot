@@ -26,7 +26,7 @@ Purpose: 创建一条自定义种子过滤规则。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: none
-- `body`: `exclude` (string|null): 排除; `include` (string|null): 包含; `name*` (string): 显示名称; `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围; `rule_id*` (string): 新建过滤规则的唯一标识; `seeders` (string|null): 允许的最少做种人数; `size_range` (string|null): 单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制
+- `body`: `conflict_groups` (array<string>; maximum items `32`): 声明规则所属的互斥组，与内置规则共用名称空间，最多 32 组；空列表表示未设置; `exclude` (string|null): 排除正则; `include` (string|null): 包含正则; `name*` (string): 显示名称; `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围; `rule_id*` (string): 新建过滤规则的唯一标识; `seeders` (string|null): 允许的最少做种人数; `size_range` (string|null): 单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制
 
 ### `filter.custom.delete`
 `DELETE /api/v1/rule/custom/{rule_id}`; policy effect: `destructive_write`.
@@ -42,7 +42,7 @@ Purpose: 更新一条自定义种子过滤规则。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: `rule_id*` (string): 自定义过滤规则的稳定标识。
 - `query`: none
-- `body`: `exclude` (string|null): 排除; `include` (string|null): 包含; `name` (string|null): 显示名称; `new_rule_id` (string|null): 修改后的规则标识; `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围; `seeders` (string|null): 允许的最少做种人数; `size_range` (string|null): 单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制
+- `body`: `conflict_groups` (array<string>|null): 替换互斥组成员关系；空列表清除，省略则保留，最多 32 组; `exclude` (string|null): 排除正则; `include` (string|null): 包含正则; `name` (string|null): 显示名称; `new_rule_id` (string|null): 修改后的规则标识; `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围; `seeders` (string|null): 允许的最少做种人数; `size_range` (string|null): 单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制
 
 ### `filter.group.add`
 `POST /api/v1/rule/groups`; policy effect: `reversible_write`.
@@ -50,7 +50,7 @@ Purpose: 创建一个命名过滤规则组。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: none
-- `body`: `category` (string|null): 媒体分类; `media_type` (string(movie,tv,music)|null): 适用媒体类型 Agent-facing values: movie,tv,music. Use this exact field name in its documented bucket.; `name*` (string): 显示名称; `rule_string*` (string): 规则串
+- `body`: `category` (string|null): 媒体分类; `media_type` (string(movie,tv,music)|null): 适用媒体类型 Agent-facing values: movie,tv,music. Use this exact field name in its documented bucket.; `name*` (string): 显示名称; `rule_string*` (string): 规则串，最多 65536 个字符
 
 ### `filter.group.delete`
 `DELETE /api/v1/rule/groups/{name}`; policy effect: `destructive_write`.
@@ -66,7 +66,7 @@ Purpose: 更新或重命名一个过滤规则组。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: `name*` (string): 站点、存储项目、订阅或规则组的可读名称。
 - `query`: none
-- `body`: `category` (string|null): 媒体分类; `media_type` (string(movie,tv,music)|null): 适用媒体类型 Agent-facing values: movie,tv,music. Use this exact field name in its documented bucket.; `new_name` (string|null): 修改后的名称; `rule_string` (string|null): 规则串
+- `body`: `category` (string|null): 媒体分类; `media_type` (string(movie,tv,music)|null): 适用媒体类型 Agent-facing values: movie,tv,music. Use this exact field name in its documented bucket.; `new_name` (string|null): 修改后的名称; `rule_string` (string|null): 规则串，最多 65536 个字符
 
 ### `filter.groups`
 `GET /api/v1/rule/groups`; policy effect: `safe_read`.
