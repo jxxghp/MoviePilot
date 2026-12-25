@@ -362,6 +362,13 @@ _MEDIA_TYPE_FIELD_VALUES: dict[tuple[str, str, str], str] = {
 # OpenAPI 无法表达的操作级 Agent 指引，在生成时追加到操作参数组之后，
 # 保证运行中的 Skill 包含这些指引，无需手动修改生成的 api/*.md。
 _OPERATION_NOTES: dict[str, list[str]] = {
+    "filter.draft": [
+        "- For each existing rule, copy its saved `id` to `original_id`. For each existing group, copy its saved `name` to `original_name`. Keep these values through renames. Omit them for new items.",
+    ],
+    "filter.draft.check": [
+        "- Check performs bounded static analysis only and does not write configuration. `complete=false` and `unknowns` mean the analyzer could not prove the expression; they do not indicate compatibility.",
+        "- Every edit, reorder, import, rename or deletion invalidates the previous result. Send the full current draft with its original identities and revision.",
+    ],
     "transfer.history.delete": [
         "- 失败历史的目标路径与目标快照均为空时，勾选目标删除会返回 `already_missing` 并继续删除记录；"
         "源文件仅在 `deletesrc=true` 时处理。持久失败任务仍须通过终态和结算版本校验，独立结算回执保留。",

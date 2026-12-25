@@ -5,6 +5,7 @@
 from typing import Annotated, Any, Optional
 
 from fastapi import Depends, Query
+from fastapi.responses import JSONResponse
 
 from app.api.context import get_host_runtime
 from app.api.dependencies.auth import (
@@ -13,10 +14,14 @@ from app.api.dependencies.auth import (
 )
 from app.api.principal import ApiPrincipal
 from app.api.response import ResponseAPIRouter
-from app.application.filtering import FilterRuleService
+from app.application.filtering import (
+    FilterRuleService,
+    RuleDraftRevisionConflictError,
+)
 from app.application.rules import RuleGroupMutationConflictError
 from app.schemas.common import JsonObject as _SchemaJsonObject
 from app.schemas.response import Response as _SchemaResponse
+from app.schemas.response import ValidationIssue as _SchemaValidationIssue
 from app.schemas.rule import (
     CustomFilterRuleCreateRequest as _SchemaCustomFilterRuleCreateRequest,
 )
@@ -35,10 +40,38 @@ from app.schemas.rule import (
 from app.schemas.rule import (
     FilterRuleGroupUpdateRequest as _SchemaFilterRuleGroupUpdateRequest,
 )
+from app.schemas.rule import RuleDraftAnalysis as _SchemaRuleDraftAnalysis
+from app.schemas.rule import RuleDraftFailure as _SchemaRuleDraftFailure
+from app.schemas.rule import RuleDraftRequest as _SchemaRuleDraftRequest
 from app.schemas.rule import RuleDraftState as _SchemaRuleDraftState
 from app.startup.composition.context import HostRuntime
 
 router = ResponseAPIRouter()
+
+
+_DRAFT_ERRORS: dict[int | str, dict[str, Any]] = {
+    409: {"model": _SchemaResponse[_SchemaRuleDraftFailure], "description": "规则版本过期"},
+    422: {
+        "model": _SchemaResponse[_SchemaRuleDraftFailure | list[_SchemaValidationIssue]],
+        "description": "请求参数无效或规则定义无效",
+    },
+}
+
+
+def _draft_error(error: ValueError) -> JSONResponse:
+    """
+    仅为草稿接口输出类型化失败数据，保留统一响应格式及消息本地化。
+    """
+    status = 422
+    if isinstance(error, RuleDraftRevisionConflictError):
+        status = 409
+        failure = _SchemaRuleDraftFailure(
+            code=error.code, expected_revision=error.expected_revision, actual_revision=error.actual_revision,
+        )
+    else:
+        failure = _SchemaRuleDraftFailure(code="invalid_draft")
+    response = _SchemaResponse[_SchemaRuleDraftFailure](success=False, message=str(error), data=failure)
+    return JSONResponse(status_code=status, content=response.model_dump(mode="json", exclude_none=True))
 
 
 @router.get("/draft", summary="读取规则联合编辑草稿", response_model=_SchemaResponse[_SchemaRuleDraftState])
@@ -52,6 +85,22 @@ def get_rule_draft(
     return _SchemaResponse(success=True, data=_service(runtime).get_draft_state())
 
 
+@router.post("/draft/check", summary="检查规则联合编辑草稿", response_model=_SchemaResponse[_SchemaRuleDraftAnalysis], responses=_DRAFT_ERRORS)
+def check_rule_draft(
+    payload: _SchemaRuleDraftRequest,
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    runtime: HostRuntime = Depends(get_host_runtime),
+) -> _SchemaResponse[Any] | JSONResponse:
+    """
+    静态分析完整草稿，不写入任何配置。
+    """
+    try:
+        data = _service(runtime).check_draft(payload)
+    except ValueError as error:
+        return _draft_error(error)
+    return _SchemaResponse(success=True, data=data)
+
+
 def _service(runtime: HostRuntime) -> FilterRuleService:
     """
     从宿主组合根收窄出规则 API 所需端口。
@@ -60,6 +109,7 @@ def _service(runtime: HostRuntime) -> FilterRuleService:
         runtime.agent.subscriptions,
         runtime.agent.async_rule_group_mutation_scope,
         runtime.system.publish_config_changed,
+        runtime.subscription.rule_analysis,
     )
 
 

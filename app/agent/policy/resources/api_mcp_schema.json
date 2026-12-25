@@ -1605,7 +1605,7 @@
               "type": "null"
             }
           ],
-          "description": "排除正则",
+          "description": "排除正则；超过 4096 个字符时静态分析返回未知",
           "title": "Exclude"
         },
         "include": {
@@ -1617,7 +1617,7 @@
               "type": "null"
             }
           ],
-          "description": "包含正则",
+          "description": "包含正则；超过 4096 个字符时静态分析返回未知",
           "title": "Include"
         },
         "name": {
@@ -1704,7 +1704,7 @@
               "type": "null"
             }
           ],
-          "description": "排除正则",
+          "description": "排除正则；超过 4096 个字符时静态分析返回未知",
           "title": "Exclude"
         },
         "include": {
@@ -1716,7 +1716,7 @@
               "type": "null"
             }
           ],
-          "description": "包含正则",
+          "description": "包含正则；超过 4096 个字符时静态分析返回未知",
           "title": "Include"
         },
         "name": {
@@ -1813,6 +1813,118 @@
         }
       },
       "title": "CustomIdentifiersUpdateRequest",
+      "type": "object"
+    },
+    "CustomRuleDraft": {
+      "description": "一条自定义规则；original_id 用于识别更新或删除前的原始记录。",
+      "properties": {
+        "conflict_groups": {
+          "description": "可选互斥组；同一正向 AND 块不能选择同组的多个规则，最多 32 组，空列表按未设置处理",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 32,
+          "title": "Conflict Groups",
+          "type": "array"
+        },
+        "exclude": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "排除正则；超过 4096 个字符时静态分析返回未知",
+          "title": "Exclude"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最终规则标识，仅含大小写英文字母和数字",
+          "title": "Id"
+        },
+        "include": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "包含正则；超过 4096 个字符时静态分析返回未知",
+          "title": "Include"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "规则显示名称",
+          "title": "Name"
+        },
+        "original_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "读取时的原规则标识；新增规则省略",
+          "title": "Original Id"
+        },
+        "publish_time": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围",
+          "title": "Publish Time"
+        },
+        "seeders": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最少做种人数",
+          "title": "Seeders"
+        },
+        "size_range": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制",
+          "title": "Size Range"
+        }
+      },
+      "title": "CustomRuleDraft",
       "type": "object"
     },
     "DownloadHistory-Input": {
@@ -2434,6 +2546,73 @@
         "rule_string"
       ],
       "title": "FilterRuleGroupCreateRequest",
+      "type": "object"
+    },
+    "FilterRuleGroupDraft": {
+      "description": "一条完整规则组；original_name 用于识别更新或删除前的原始记录。",
+      "properties": {
+        "category": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "适用媒体类别 None-全部 对应二级分类",
+          "title": "Category"
+        },
+        "media_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "适用媒体类型 None-全部 电影/电视剧/音乐",
+          "title": "Media Type"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最终规则组名称",
+          "title": "Name"
+        },
+        "original_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "读取时的原组名；新增规则组省略",
+          "title": "Original Name"
+        },
+        "rule_string": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "完整规则串；既有值可原样保留，新增或修改时最多 65536 个字符",
+          "title": "Rule String"
+        }
+      },
+      "title": "FilterRuleGroupDraft",
       "type": "object"
     },
     "FilterRuleGroupUpdateRequest": {
@@ -3471,6 +3650,42 @@
         "repo_url"
       ],
       "title": "PluginSourceInstallRequest",
+      "type": "object"
+    },
+    "RuleDraftRequest": {
+      "description": "管理员提交的完整规则与规则组草稿；保留读取时 revision 和现有条目的 original 身份。",
+      "properties": {
+        "custom_rules": {
+          "description": "最终自定义规则及顺序",
+          "items": {
+            "$ref": "#/$defs/CustomRuleDraft"
+          },
+          "maxItems": 1000,
+          "title": "Custom Rules",
+          "type": "array"
+        },
+        "revision": {
+          "description": "读取完整双配置时取得的内容版本",
+          "minLength": 1,
+          "title": "Revision",
+          "type": "string"
+        },
+        "rule_groups": {
+          "description": "最终规则组及顺序",
+          "items": {
+            "$ref": "#/$defs/FilterRuleGroupDraft"
+          },
+          "maxItems": 1000,
+          "title": "Rule Groups",
+          "type": "array"
+        }
+      },
+      "required": [
+        "revision",
+        "custom_rules",
+        "rule_groups"
+      ],
+      "title": "RuleDraftRequest",
       "type": "object"
     },
     "Site-Input": {
@@ -8454,6 +8669,27 @@
         "operation_id"
       ],
       "title": "filter.draft",
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "检查完整规则草稿中的可证明冲突，不写入配置。请求方法：POST；路径：/api/v1/rule/draft/check。操作效果：safe_read；身份范围：admin。所需角色：system_admin。",
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/RuleDraftRequest",
+          "description": "filter.draft.check 的请求内容。检查完整规则草稿中的可证明冲突，不写入配置。严格使用下列类型和字段。"
+        },
+        "operation_id": {
+          "const": "filter.draft.check",
+          "description": "白名单中的精确操作标识，用于选择对应 oneOf 分支。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation_id",
+        "body"
+      ],
+      "title": "filter.draft.check",
       "type": "object"
     },
     {
@@ -17397,6 +17633,7 @@
         "filter.custom.delete",
         "filter.custom.update",
         "filter.draft",
+        "filter.draft.check",
         "filter.group.add",
         "filter.group.delete",
         "filter.group.update",

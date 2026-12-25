@@ -38,7 +38,7 @@ from app.application.subscription.contract import (
 )
 from app.domain.context import MediaInfo
 from app.schemas.common import JsonData
-from app.schemas.rule import CustomRule, FilterRuleGroup
+from app.schemas.rule import CustomRule, FilterRuleGroup, RuleDraftAnalysis
 from app.schemas.types import SystemConfigKey
 
 if TYPE_CHECKING:
@@ -102,6 +102,36 @@ class RuleGroupMutationConflictError(RuntimeError):
     """
     规则定义已被并发修改，拒绝用过期快照覆盖新值。
     """
+
+
+class RuleAnalysisPort(Protocol):
+    """
+    比较读取的快照和草稿中的规则定义，不在分析中修改配置或读取数据库。
+    """
+
+    def validate_changes(
+        self,
+        *,
+        previous_groups: list[dict[str, JsonData]],
+        previous_custom_rules: list[dict[str, JsonData]],
+        rule_groups: list[dict[str, JsonData]],
+        custom_rules: list[dict[str, JsonData]],
+        rule_id_mapping: Optional[Mapping[str, Optional[str]]],
+        group_name_mapping: Mapping[str, Optional[str]],
+    ) -> RuleDraftAnalysis:
+        """
+        同步校验并分析候选快照，返回诊断。
+
+        :param previous_groups: 原规则组
+        :param previous_custom_rules: 同一快照里的自定义规则
+        :param rule_groups: 目标规则组，表达式使用最终 ID
+        :param custom_rules: 目标自定义规则
+        :param rule_id_mapping: 原 ID 到最终 ID 的映射，删除项映射到 None
+        :param group_name_mapping: 原组名到最终组名的映射，删除项映射到 None
+        :return: 与草稿内容对应的完整分析结果
+        :raises ValueError: 提交了无效定义
+        """
+        ...
 
 
 class RuleStringValidationError(ValueError):

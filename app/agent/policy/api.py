@@ -313,6 +313,7 @@ API_PARITY_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
 
 API_FILTER_DRAFT_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
     _admin_read("filter.draft"),
+    _admin_read("filter.draft.check"),
 )
 
 API_MUSIC_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
@@ -760,6 +761,7 @@ API_OPERATION_ROUTES: dict[str, ApiOperationRoute] = {
     "search.results": ApiOperationRoute("GET", "/api/v1/search/last/context"),
     "filter.builtin": ApiOperationRoute("GET", "/api/v1/rule/builtin"),
     "filter.draft": ApiOperationRoute("GET", "/api/v1/rule/draft"),
+    "filter.draft.check": ApiOperationRoute("POST", "/api/v1/rule/draft/check"),
     "filter.custom": ApiOperationRoute("GET", "/api/v1/rule/custom"),
     "filter.groups": ApiOperationRoute("GET", "/api/v1/rule/groups"),
     "filter.custom.add": ApiOperationRoute("POST", "/api/v1/rule/custom"),

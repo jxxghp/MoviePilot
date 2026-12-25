@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11750,
-  "edge_sha256": "fedd596bcd5c7643e8ac96baf5289bfeef86f6b9bbec066837cd8fb6037d2a79",
+  "edge_count": 11754,
+  "edge_sha256": "06993d987ea18d098228a0d835f2f8ae3f49151c8aa78d8df5a30f0b04f41622",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4136,6 +4136,8 @@
     "app.application.filtering -> app.application.rules",
     "app.application.filtering -> app.application.subscription",
     "app.application.filtering -> app.application.subscription.contract",
+    "app.application.filtering -> app.domain",
+    "app.application.filtering -> app.domain.filtering",
     "app.application.filtering -> app.schemas",
     "app.application.filtering -> app.schemas.common",
     "app.application.filtering -> app.schemas.rule",
@@ -11973,6 +11975,7 @@
     "app.startup.composition.runtime -> app.api",
     "app.startup.composition.runtime -> app.api.data",
     "app.startup.composition.runtime -> app.application",
+    "app.startup.composition.runtime -> app.application.filtering",
     "app.startup.composition.runtime -> app.application.history",
     "app.startup.composition.runtime -> app.application.history.registration",
     "app.startup.composition.runtime -> app.application.messaging",
@@ -12008,6 +12011,7 @@
     "app.startup.composition.runtime -> app.db.session",
     "app.startup.composition.runtime -> app.db.uow",
     "app.startup.composition.runtime -> app.runtime",
+    "app.startup.composition.runtime -> app.runtime.cache",
     "app.startup.composition.runtime -> app.runtime.tasks",
     "app.startup.composition.runtime -> app.startup",
     "app.startup.composition.runtime -> app.startup.composition",
@@ -12722,7 +12726,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1297,
+  "module_count": 1298,
   "modules": [
     "app",
     "app.adapters",
@@ -13503,6 +13507,7 @@
     "app.domain.classification.vocabulary",
     "app.domain.context",
     "app.domain.episode",
+    "app.domain.filtering",
     "app.domain.github",
     "app.domain.html",
     "app.domain.media",

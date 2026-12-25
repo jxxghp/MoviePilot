@@ -197,6 +197,18 @@ This category document is self-contained: the shared models below are included s
 - `category_id` (string|null): 目标分类 ID
 - `labels` (array<string>): 规则命中后附加的标签
 
+### `CustomRuleDraft`
+一条自定义规则；original_id 用于识别更新或删除前的原始记录。
+- `conflict_groups` (array<string>; maximum items `32`): 可选互斥组；同一正向 AND 块不能选择同组的多个规则，最多 32 组，空列表按未设置处理
+- `exclude` (string|null): 排除正则；超过 4096 个字符时静态分析返回未知
+- `id` (string|null): 最终规则标识，仅含大小写英文字母和数字
+- `include` (string|null): 包含正则；超过 4096 个字符时静态分析返回未知
+- `name` (string|null): 规则显示名称
+- `original_id` (string|null): 读取时的原规则标识；新增规则省略
+- `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围
+- `seeders` (string|null): 最少做种人数
+- `size_range` (string|null): 单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制
+
 ### `FileItem-Input`
 已配置存储提供方返回的一个文件或目录。
 - `basename` (string|null): 不含扩展名的文件基本名称
@@ -216,6 +228,14 @@ This category document is self-contained: the shared models below are included s
 - `thumbnail` (string|null): 缩略图
 - `type` (string|null): 条目类型，dir 表示目录，file 表示文件
 - `url` (string|null): 访问地址
+
+### `FilterRuleGroupDraft`
+一条完整规则组；original_name 用于识别更新或删除前的原始记录。
+- `category` (string|null): 适用媒体类别 None-全部 对应二级分类
+- `media_type` (string|null): 适用媒体类型 None-全部 电影/电视剧/音乐
+- `name` (string|null): 最终规则组名称
+- `original_name` (string|null): 读取时的原组名；新增规则组省略
+- `rule_string` (string|null): 完整规则串；既有值可原样保留，新增或修改时最多 65536 个字符
 
 ### `JsonData-Input`
 兼容 JSON 的任意辅助数据。
