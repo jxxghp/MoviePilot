@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11722,
-  "edge_sha256": "dbe7bd482ab334f27f48ea28e23ac50cbd35e2b3e103a09f83cb38a5121a8405",
+  "edge_count": 11725,
+  "edge_sha256": "8f83ef479a9f08732bbefa0d119a21e9c779c121b9548c8efbad28acdd95a9fd",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4795,6 +4795,7 @@
     "app.application.security.authorization -> app.domain.authorization",
     "app.application.security.authorization -> app.schemas",
     "app.application.security.authorization -> app.schemas.channel",
+    "app.application.security.authorization -> app.schemas.event",
     "app.application.security.authorization -> app.schemas.message",
     "app.application.security.authorization -> app.schemas.system",
     "app.application.security.authorization -> app.schemas.types",
@@ -5332,6 +5333,7 @@
     "app.chain._messaging -> app.runtime.correlation",
     "app.chain._messaging -> app.runtime.log",
     "app.chain._messaging -> app.schemas",
+    "app.chain._messaging -> app.schemas.event",
     "app.chain._messaging -> app.schemas.message",
     "app.chain._messaging -> app.schemas.notification",
     "app.chain._messaging -> app.schemas.transfer",
@@ -12012,6 +12014,7 @@
     "app.startup.composition.security -> app.db.session",
     "app.startup.composition.security -> app.runtime",
     "app.startup.composition.security -> app.runtime.cache",
+    "app.startup.composition.security -> app.runtime.events",
     "app.startup.composition.security -> app.runtime.log",
     "app.startup.composition.security -> app.runtime.settings",
     "app.startup.composition.security -> app.startup",

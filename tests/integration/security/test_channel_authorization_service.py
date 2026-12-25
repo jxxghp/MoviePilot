@@ -19,8 +19,9 @@ from app.db.models.subscribe import Subscribe
 from app.db.models.subscribehistory import SubscribeHistory
 from app.db.models.user import User
 from app.db.session import SessionFactory, async_session_scope
+from app.runtime.events import eventmanager
 from app.schemas.system import NotificationConf
-from app.schemas.types import NotificationChannel
+from app.schemas.types import ChainEventType, EventType, NotificationChannel
 
 
 @pytest.fixture
@@ -41,7 +42,7 @@ def channel_authorization(db, monkeypatch):
     monkeypatch.setattr(
         authorization_module, "get_notification_configs", lambda **_: [item for item in configs if item.enabled]
     )
-    service = ChannelAuthorizationService(partial(authorization_scope, SessionFactory))
+    service = ChannelAuthorizationService(partial(authorization_scope, SessionFactory), events=eventmanager)
     previous = authorization_module.get_channel_authorization()
     authorization_module.configure_channel_authorization(service)
     with SessionFactory() as session:
@@ -71,6 +72,46 @@ def _approve(service, source="机器人A", sender_id="42", role="member", scopes
     """
     member = service.request(NotificationChannel.Telegram.value, source, sender_id, "测试成员")
     return service.update(member.id, status="approved", role=role, scopes=scopes, reviewer_id=1)
+
+
+def test_authorization_events_are_emitted_after_commit_and_plugins_can_only_reduce_scopes(channel_authorization, monkeypatch):
+    """
+    申请与审批观察事件在提交后发布，拦截插件不能授予角色或额外能力。
+    """
+    service, _, _ = channel_authorization
+    events = []
+
+    def send_event(*, etype, data):
+        events.append((etype, data))
+        if etype is ChainEventType.ChannelAuthorizationIntercept:
+            data.requested_role = "admin"
+            data.scopes = ["search"]
+
+    monkeypatch.setattr(eventmanager, "check", lambda _event_type: True)
+    monkeypatch.setattr(eventmanager, "send_event", send_event)
+
+    member = service.request("Telegram", "机器人A", "event-42", "事件成员")
+    approved = service.update(
+        member.id,
+        status="approved",
+        role="member",
+        scopes=("search", "library"),
+        reviewer_id=1,
+    )
+
+    assert approved.role == "member"
+    assert approved.scopes == ("search",)
+    assert [event_type for event_type, _ in events] == [
+        ChainEventType.ChannelAuthorizationIntercept,
+        EventType.ChannelAuthorizationRequested,
+        ChainEventType.ChannelAuthorizationIntercept,
+        EventType.ChannelAuthorizationChanged,
+    ]
+    requested = events[1][1]
+    changed = events[3][1]
+    assert requested.reused is False and requested.status == "pending"
+    assert changed.previous_status == "pending"
+    assert changed.status == "approved" and changed.scopes == ["search"]
 
 
 

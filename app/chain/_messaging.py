@@ -28,10 +28,11 @@ from app.domain.meta.metabase import MetaBase
 from app.foundation.identity import normalize_internal_user_id
 from app.runtime.correlation import correlation_scope
 from app.runtime.log import logger
+from app.schemas.event import NotificationEventData, NotificationInterceptEventData
 from app.schemas.message import Message, MessageResponse
 from app.schemas.notification import ChannelCapability, ChannelCapabilityManager
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import EventType, NotificationChannel
+from app.schemas.types import ChainEventType, EventType, NotificationChannel
 
 
 class _IncompleteNotificationDelivery(RuntimeError):
@@ -430,6 +431,29 @@ class MessageProcessingMixin:
         """
         return {**message.model_dump(exclude={"save_history"}), "type": message.mtype}
 
+    @staticmethod
+    def _build_notification_event_data(
+        message: Message, *, status: str, success: bool | None = None, error: str | None = None,
+    ) -> NotificationEventData:
+        """
+        构造不含路由凭据和内部授权字段的通知生命周期载荷。
+        """
+        return NotificationEventData(
+            status=status,
+            type=message.mtype,
+            title=message.title,
+            text=message.text,
+            image=message.image,
+            poster=message.poster,
+            link=message.link,
+            parse_mode=message.parse_mode,
+            userid=message.userid,
+            channel=message.channel,
+            source=message.source,
+            success=success,
+            error=error,
+        )
+
 
 class NotificationMixin:
     """
@@ -446,6 +470,120 @@ class NotificationMixin:
     run_module_strict: Callable[..., Any]
     _normalize_notification_for_dispatch: Callable[[Message], Message]
     _build_notice_message_data: Callable[[Message], dict[str, Any]]
+    _build_notification_event_data: Callable[..., NotificationEventData]
+
+    def _has_event_handler(self, event_type: EventType | ChainEventType) -> bool:
+        """
+        仅在存在订阅者时提交扩展事件，兼容未实现 ``check`` 的轻量测试替身。
+        """
+        checker = getattr(self.eventmanager, "check", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker(event_type))
+        except Exception:
+            return False
+
+    def _intercept_notification(self, message: Message) -> bool:
+        """
+        在实际投递前允许插件收窄或修改展示内容。
+
+        事件载荷没有路由目标、授权上下文、连接绑定和历史记录标志，宿主只回写
+        明确允许的展示字段。插件异常由事件总线隔离，不会跳过原有投递边界。
+        """
+        payload = NotificationInterceptEventData(
+            status="intercepting",
+            type=message.mtype,
+            title=message.title,
+            text=message.text,
+            image=message.image,
+            poster=message.poster,
+            link=message.link,
+            parse_mode=message.parse_mode,
+            userid=message.userid,
+            channel=message.channel,
+            source=message.source,
+        )
+        if not self._has_event_handler(ChainEventType.NotificationIntercept):
+            return True
+        self.eventmanager.send_event(
+            etype=ChainEventType.NotificationIntercept,
+            data=payload,
+        )
+        if payload.cancel:
+            return False
+        message.title = payload.title
+        message.text = payload.text
+        message.image = payload.image
+        message.poster = payload.poster
+        message.link = payload.link
+        message.parse_mode = payload.parse_mode
+        return True
+
+    async def _async_intercept_notification(self, message: Message) -> bool:
+        """
+        异步通知入口对应的发送前拦截。
+        """
+        payload = NotificationInterceptEventData(
+            status="intercepting",
+            type=message.mtype,
+            title=message.title,
+            text=message.text,
+            image=message.image,
+            poster=message.poster,
+            link=message.link,
+            parse_mode=message.parse_mode,
+            userid=message.userid,
+            channel=message.channel,
+            source=message.source,
+        )
+        if not self._has_event_handler(ChainEventType.NotificationIntercept):
+            return True
+        await self.eventmanager.async_send_event(
+            etype=ChainEventType.NotificationIntercept,
+            data=payload,
+        )
+        if payload.cancel:
+            return False
+        message.title = payload.title
+        message.text = payload.text
+        message.image = payload.image
+        message.poster = payload.poster
+        message.link = payload.link
+        message.parse_mode = payload.parse_mode
+        return True
+
+    def _publish_notification_event(
+        self, message: Message, *, status: str, success: bool | None = None, error: str | None = None,
+    ) -> None:
+        """
+        发布通知生命周期广播事件，失败摘要不带堆栈和凭据。
+        """
+        event_type = EventType.NotificationSent if status in {"sent", "failed"} else EventType.NotificationPrepared
+        if not self._has_event_handler(event_type):
+            return
+        self.eventmanager.send_event(
+            etype=event_type,
+            data=self._build_notification_event_data(
+                message, status=status, success=success, error=error,
+            ),
+        )
+
+    async def _async_publish_notification_event(
+        self, message: Message, *, status: str, success: bool | None = None, error: str | None = None,
+    ) -> None:
+        """
+        异步通知入口对应的生命周期广播。
+        """
+        event_type = EventType.NotificationSent if status in {"sent", "failed"} else EventType.NotificationPrepared
+        if not self._has_event_handler(event_type):
+            return
+        await self.eventmanager.async_send_event(
+            etype=event_type,
+            data=self._build_notification_event_data(
+                message, status=status, success=success, error=error,
+            ),
+        )
 
     def post_message(
             self,
@@ -626,9 +764,15 @@ class NotificationMixin:
             """
             沿用通知事件先于插件的顺序，并判断插件是否接管当前路由。
             """
+            if not self._intercept_notification(message):
+                self._publish_notification_event(message, status="cancelled", success=False)
+                return False
             self.eventmanager.send_event(etype=EventType.NoticeMessage, data=self._build_notice_message_data(message))
             deliveries = message.collect_delivery_results()
             continue_host = host.prepare_notification_plugins(message)
+            self._publish_notification_event(
+                message, status="prepared" if continue_host else "handled", success=True,
+            )
             if not continue_host and any(item.status not in {"confirmed", "skipped"} for item in deliveries):
                 publish_notification_progress(deliveries)
                 raise _IncompleteNotificationDelivery("部分通知投递尚未确认")
@@ -645,14 +789,25 @@ class NotificationMixin:
         执行一个路由的通知事件和实际投递。
         """
         if legacy_handlers:
+            if not self._intercept_notification(step.message):
+                self._publish_notification_event(step.message, status="cancelled", success=False)
+                return
+            self._publish_notification_event(step.message, status="prepared", success=True)
             self.eventmanager.send_event(
                 etype=EventType.NoticeMessage,
                 data=self._build_notice_message_data(step.message),
             )
-        self._deliver_notification(
-            step.message, strict_delivery=strict_delivery, immediately=step.immediately, kwargs=kwargs,
-            legacy_handlers=legacy_handlers,
-        )
+        try:
+            self._deliver_notification(
+                step.message, strict_delivery=strict_delivery, immediately=step.immediately, kwargs=kwargs,
+                legacy_handlers=legacy_handlers,
+            )
+        except Exception as error:
+            self._publish_notification_event(
+                step.message, status="failed", success=False, error=str(error),
+            )
+            raise
+        self._publish_notification_event(step.message, status="sent", success=True)
 
     async def async_post_message(
             self,
@@ -738,6 +893,14 @@ class NotificationMixin:
             elif isinstance(step, _NotificationRouteLog):
                 logger.info(step.message)
             else:
+                if not await self._async_intercept_notification(step.message):
+                    await self._async_publish_notification_event(step.message, status="cancelled", success=False)
+                    try:
+                        step = steps.send(lookup_result)
+                    except StopIteration:
+                        return
+                    continue
+                await self._async_publish_notification_event(step.message, status="prepared", success=True)
                 await self.eventmanager.async_send_event(
                     etype=EventType.NoticeMessage,
                     data=self._build_notice_message_data(step.message),
@@ -745,12 +908,19 @@ class NotificationMixin:
                 delivery_kwargs = dict(kwargs)
                 if strict_delivery:
                     delivery_kwargs["raise_exception"] = True
-                await self.messagequeue.async_send_message(
-                    "post_message",
-                    message=step.message,
-                    immediately=True if strict_delivery else step.immediately,
-                    **delivery_kwargs,
-                )
+                try:
+                    await self.messagequeue.async_send_message(
+                        "post_message",
+                        message=step.message,
+                        immediately=True if strict_delivery else step.immediately,
+                        **delivery_kwargs,
+                    )
+                except Exception as error:
+                    await self._async_publish_notification_event(
+                        step.message, status="failed", success=False, error=str(error),
+                    )
+                    raise
+                await self._async_publish_notification_event(step.message, status="sent", success=True)
             try:
                 step = steps.send(lookup_result)
             except StopIteration:

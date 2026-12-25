@@ -31,9 +31,13 @@ from app.domain.authorization import (
     normalize_authorization_scopes,
 )
 from app.schemas.channel import InteractionPolicy
+from app.schemas.event import (
+    ChannelAuthorizationEventData,
+    ChannelAuthorizationInterceptEventData,
+)
 from app.schemas.message import Message
 from app.schemas.system import NotificationConf
-from app.schemas.types import NotificationChannel
+from app.schemas.types import ChainEventType, EventType, NotificationChannel
 
 if TYPE_CHECKING:
     from app.application.database import AsyncDatabaseExecutor
@@ -43,6 +47,37 @@ class ChannelAuthorizationConflict(ValueError):
     """
     界面版本或选中成员状态发生变化，整批操作需要重新读取后确认。
     """
+
+
+class ChannelAuthorizationIntercepted(ValueError):
+    """
+    授权事件处理器否决了本次申请或审批变更。
+    """
+
+
+class ChannelAuthorizationEventManagerPort(Protocol):
+    """
+    渠道授权用例需要的最小事件端口。
+
+    具体事件总线由启动组合根注入，应用层不直接定位进程级单例。
+    """
+
+    def check(self, event_type: EventType | ChainEventType) -> bool:
+        """
+        判断事件是否有可用处理器。
+        """
+        ...
+
+    def send_event(
+        self,
+        etype: EventType | ChainEventType,
+        data: Any = None,
+        priority: int | None = None,
+    ) -> Any:
+        """
+        同步发送广播或链式事件。
+        """
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,15 +350,23 @@ class ChannelAuthorizationService:
     在通知实例与发送者范围内管理成员，并向执行边界提供实时身份。
     """
 
-    def __init__(self, scope: AuthorizationScope, *, executor: "AsyncDatabaseExecutor | None" = None) -> None:
+    def __init__(
+        self,
+        scope: AuthorizationScope,
+        *,
+        executor: "AsyncDatabaseExecutor | None" = None,
+        events: ChannelAuthorizationEventManagerPort | None = None,
+    ) -> None:
         """
         保存启动组合根提供的短事务工厂和异步入口使用的数据库执行器。
 
         :param scope: 每次权限检查独立开启的短事务
         :param executor: 异步调用共享的受管数据库执行器
+        :param events: 启动组合根提供的事件端口，缺省时不启用扩展事件
         """
         self._scope = scope
         self._executor = executor
+        self._events = events
 
     @staticmethod
     def notification(channel: str, source: str, *, connection_id: str | None = None) -> NotificationConf:
@@ -470,6 +513,120 @@ class ChannelAuthorizationService:
         with self._scope() as transaction:
             return transaction.connection_reference_counts(connection_id)
 
+    def _event_has_handlers(self, event_type: EventType | ChainEventType) -> bool:
+        """
+        仅在有插件订阅时触发扩展事件，避免空事件在无消费者时进入队列。
+        """
+        checker = getattr(self._events, "check", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker(event_type))
+        except Exception:
+            return False
+
+    def _authorization_intercept(
+        self,
+        *,
+        action: str,
+        member_id: str,
+        notification_id: str,
+        channel: str,
+        sender_id: str,
+        current_status: str,
+        current_role: str,
+        current_scopes: tuple[str, ...],
+        requested_status: str,
+        requested_role: str,
+        requested_scopes: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        """
+        触发授权变更前链式事件，并只接受插件收窄后的能力集合。
+
+        事件处理器不能改写状态、角色、成员身份或审批人。插件增加的未知能力和
+        原请求之外的能力会被丢弃，管理员身份与版本校验仍由本服务执行。
+        """
+        payload = ChannelAuthorizationInterceptEventData(
+            action=action,
+            member_id=member_id,
+            notification_id=notification_id,
+            channel=channel,
+            sender_id=sender_id,
+            current_status=current_status,
+            current_role=current_role,
+            current_scopes=list(current_scopes),
+            requested_status=requested_status,
+            requested_role=requested_role,
+            scopes=list(requested_scopes),
+        )
+        if self._events is not None and self._event_has_handlers(ChainEventType.ChannelAuthorizationIntercept):
+            self._events.send_event(
+                etype=ChainEventType.ChannelAuthorizationIntercept,
+                data=payload,
+            )
+        if payload.cancel:
+            detail = payload.reason.strip() if isinstance(payload.reason, str) else ""
+            raise ChannelAuthorizationIntercepted(
+                detail or "渠道授权变更已被插件拦截",
+            )
+        requested = set(requested_scopes)
+        return normalize_authorization_scopes(
+            scope for scope in payload.scopes if scope in requested
+        )
+
+    @staticmethod
+    def _authorization_event(
+        member: ChannelMember,
+        *,
+        action: str,
+        previous: ChannelMember | None = None,
+        reviewer_id: int | None = None,
+        reused: bool = False,
+    ) -> ChannelAuthorizationEventData:
+        """
+        构造提交后的渠道授权观察事件，隐藏内部业务账号身份。
+        """
+        return ChannelAuthorizationEventData(
+            action=action,
+            member_id=member.id,
+            notification_id=member.notification_id,
+            channel=member.channel,
+            sender_id=member.sender_id,
+            display_name=member.display_name,
+            status=member.status,
+            role=member.role,
+            scopes=list(member.scopes),
+            previous_status=previous.status if previous else None,
+            previous_role=previous.role if previous else None,
+            previous_scopes=list(previous.scopes) if previous else [],
+            reviewer_id=reviewer_id,
+            reused=reused,
+        )
+
+    def _publish_authorization_event(
+        self,
+        event_type: EventType,
+        payload: ChannelAuthorizationEventData,
+    ) -> None:
+        """
+        在授权事务提交后发布广播事件。
+        """
+        if self._events is not None and self._event_has_handlers(event_type):
+            self._events.send_event(etype=event_type, data=payload)
+
+    @staticmethod
+    def _change_action(previous: ChannelMember, current: ChannelMember) -> str:
+        """
+        将审批结果压缩为稳定的观察动作名称。
+        """
+        if previous.status != current.status:
+            return {
+                "approved": "approve",
+                "rejected": "reject",
+                "disabled": "disable",
+            }.get(current.status, "update")
+        return "update"
+
     def is_admin(self, channel: str, source: str, sender_id: str) -> bool:
         """
         判断发送者在指定启用实例中是否为已批准管理员。
@@ -490,11 +647,32 @@ class ChannelAuthorizationService:
         """
         notification = self.notification(channel, source, connection_id=connection_id)
         sender_id = channel_platform.resolve_actor_ids(channel, sender_id, provider=notification.type)[0]
+        self._authorization_intercept(
+            action="request",
+            member_id="",
+            notification_id=notification.id,
+            channel=channel,
+            sender_id=sender_id,
+            current_status="none",
+            current_role="member",
+            current_scopes=(),
+            requested_status="pending",
+            requested_role="member",
+            requested_scopes=(),
+        )
         with self._scope() as transaction:
+            existing = transaction.find(
+                notification.id,
+                channel_platform.resolve_actor_ids(channel, sender_id, provider=notification.type),
+            )
             member = transaction.request(notification.id, channel, sender_id, display_name, actor_ids=channel_platform.resolve_actor_ids(channel, sender_id, provider=notification.type), bindings=channel_platform.platform_for_channel(channel, provider=notification.type).binding_fields)
             channel_platform.resolve_actor_ids(channel, member.sender_id, provider=notification.type)
             transaction.commit()
-            return member
+        self._publish_authorization_event(
+            EventType.ChannelAuthorizationRequested,
+            self._authorization_event(member, action="requested", reused=existing is not None),
+        )
+        return member
 
     def update(
         self, member_id: str, *, status: str, role: str, scopes: tuple[str, ...], reviewer_id: int,
@@ -527,13 +705,35 @@ class ChannelAuthorizationService:
             normalized = normalize_authorization_scopes(scopes)
             if queue_receipt and (current.status, current.role, current.scopes) == (status, role, normalized):
                 return current
+            effective_scopes = self._authorization_intercept(
+                action="update",
+                member_id=current.id,
+                notification_id=current.notification_id,
+                channel=current.channel,
+                sender_id=current.sender_id,
+                current_status=current.status,
+                current_role=current.role,
+                current_scopes=current.scopes,
+                requested_status=status,
+                requested_role=role,
+                requested_scopes=normalized,
+            )
             member = transaction.update(
-                member_id, status=status, role=role, scopes=normalized, reviewer_id=reviewer_id
+                member_id, status=status, role=role, scopes=effective_scopes, reviewer_id=reviewer_id
             )
             if queue_receipt:
                 self._stage_review_receipt(transaction, member)
             transaction.commit()
-            return member
+        self._publish_authorization_event(
+            EventType.ChannelAuthorizationChanged,
+            self._authorization_event(
+                member,
+                action=self._change_action(current, member),
+                previous=current,
+                reviewer_id=reviewer_id,
+            ),
+        )
+        return member
 
     def manage_members(
         self, action: str, targets: tuple[tuple[str, float], ...], *, reviewer_id: int,
@@ -576,21 +776,65 @@ class ChannelAuthorizationService:
                         raise ChannelAuthorizationConflict("同一发送者存在冲突授权，请先逐条核对")
                 selected.append(member)
             changed = []
+            previous_members: list[ChannelMember] = []
             for member in selected:
                 if action == "delete":
+                    self._authorization_intercept(
+                        action="delete",
+                        member_id=member.id,
+                        notification_id=member.notification_id,
+                        channel=member.channel,
+                        sender_id=member.sender_id,
+                        current_status=member.status,
+                        current_role=member.role,
+                        current_scopes=member.scopes,
+                        requested_status="deleted",
+                        requested_role=member.role,
+                        requested_scopes=(),
+                    )
                     transaction.delete(member.id, member.updated_at)
                     changed.append(member)
+                    previous_members.append(member)
                     continue
+                effective_scopes = self._authorization_intercept(
+                    action=action,
+                    member_id=member.id,
+                    notification_id=member.notification_id,
+                    channel=member.channel,
+                    sender_id=member.sender_id,
+                    current_status=member.status,
+                    current_role=member.role,
+                    current_scopes=member.scopes,
+                    requested_status={"approve": "approved", "reject": "rejected", "disable": "disabled"}[action],
+                    requested_role="member" if action == "approve" else member.role,
+                    requested_scopes=normalized_scopes if action == "approve" else member.scopes,
+                )
                 updated = transaction.update(
                     member.id, status={"approve": "approved", "reject": "rejected", "disable": "disabled"}[action],
                     role="member" if action == "approve" else member.role,
-                    scopes=normalized_scopes if action == "approve" else member.scopes,
+                    scopes=effective_scopes,
                     reviewer_id=reviewer_id, expected_updated_at=member.updated_at,
                 )
                 self._stage_review_receipt(transaction, updated)
                 changed.append(updated)
+                previous_members.append(member)
             transaction.commit()
-            return tuple(changed)
+        for previous, member in zip(previous_members, changed):
+            event_member = (
+                replace(member, status="deleted", scopes=())
+                if action == "delete"
+                else member
+            )
+            self._publish_authorization_event(
+                EventType.ChannelAuthorizationChanged,
+                self._authorization_event(
+                    event_member,
+                    action=action,
+                    previous=previous,
+                    reviewer_id=reviewer_id,
+                ),
+            )
+        return tuple(changed)
 
     @staticmethod
     def _receipt_connection(member: ChannelMember) -> NotificationConf | None:
