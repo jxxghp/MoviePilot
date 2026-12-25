@@ -18,6 +18,7 @@ from app.chain.media import MediaChain
 from app.chain.transfer.contract import _TransferOwnerBase
 from app.domain.context import MediaInfo, MusicAlbumInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
+from app.foundation import size as size_tools
 from app.runtime.log import logger
 from app.runtime.loop import main_loop_registry
 from app.schemas.file import FileItem, FileURI
@@ -399,6 +400,7 @@ class TransferHistoryOwner(_TransferOwnerBase):
             buttons: Optional[list[list[dict[str, Any]]]] = None,
             *,
             organized_episodes: list[int] | None = None,
+            version_details: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         """
         通过入库通知模板发送单文件或聚合后的成功结果，不预填标题和正文。
@@ -411,6 +413,7 @@ class TransferHistoryOwner(_TransferOwnerBase):
         :param username: 用户名
         :param buttons: 批次通知使用的历史入口
         :param organized_episodes: 单次作业或批次实际入库的集号，显式季集文本优先
+        :param version_details: 聚合批次内按质量版本汇总的文件数与大小，仅多版本聚合时提供
         """
         message = Message(
             mtype=MessageType.Organize,
@@ -425,6 +428,8 @@ class TransferHistoryOwner(_TransferOwnerBase):
             episode_data = {"_notification_facts": NotificationFacts(organized_episodes=organized_episodes)}
         else:
             episode_data = {"season_episode": season_episode}
+        if version_details:
+            episode_data["version_details"] = version_details
         self.post_message(
             message,
             meta=meta,
@@ -473,18 +478,29 @@ class TransferHistoryOwner(_TransferOwnerBase):
         """
         合并真实目标文件及大小，并以专辑、电影或季为模板主体发送批次通知。
 
+        多个质量版本分别保留文件数与大小，供通知模板按版本展示。
         未配置访问域名时不附带整理记录按钮，避免通知渠道收到空链接。
         """
         if not notifications:
             return
         first = notifications[0]
         files: dict[str, int] = {}
+        versions: dict[str, dict[str, Any]] = {}
         for notice in notifications:
             result = notice.transferinfo
             paths = result.file_list_new or ([result.target_item.path] if result.target_item and result.target_item.path else [])
             size, remainder = divmod(result.total_size or 0, len(paths) or 1)
             for index, path in enumerate(paths):
                 files[path] = size + (1 if index < remainder else 0)
+            term = notice.meta.resource_term if notice.meta else ""
+            version = versions.setdefault(term, {"term": term, "file_count": 0, "size": 0})
+            version["file_count"] += len(paths)
+            version["size"] += result.total_size or 0
+        version_details = [
+            {"term": term, "file_count": version["file_count"],
+             "size": size_tools.format_compact_size(version["size"])}
+            for term, version in versions.items()
+        ]
         merged = first.transferinfo.model_copy(update={
             "file_list_new": list(files), "file_count": len(files), "total_size": sum(files.values()),
         })
@@ -497,11 +513,14 @@ class TransferHistoryOwner(_TransferOwnerBase):
             for notice in notifications:
                 check_episode_range(notice.meta)
                 episodes.update(notice.meta.episode_list)
+        # 仅当确实存在多个可展示质量的版本时提供明细，单版本沿用原有模板文案。
+        multi_version = len(version_details) > 1 and all(item["term"] for item in version_details)
         self.send_transfer_message(
             meta=first.meta, mediainfo=media, transferinfo=merged,
             organized_episodes=list(episodes), episodes_info=first.episodes_info, username=first.username,
             buttons=[[{"text": "查看整理记录", "url": self.runtime_config.history_url}]]
             if len(files) > 1 and self.runtime_config.history_url else None,
+            version_details=version_details if multi_version else None,
         )
 
     @staticmethod

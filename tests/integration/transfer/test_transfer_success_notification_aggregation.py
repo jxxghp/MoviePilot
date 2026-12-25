@@ -815,3 +815,63 @@ def test_non_aggregated_notification_preserves_directory_total_size_when_jobview
     rendered = dispatched.call_args.args[0]
     assert rendered.title == ("奥德赛 (2026) S02 E03 已入库" if television else "奥德赛 (2026) 已入库")
     assert "大小：4.0K" in rendered.text
+
+
+def test_multi_version_success_notification_lists_versions_and_keeps_single_template(chain, monkeypatch):
+    """
+    多版本聚合成功通知按质量分列文件数和大小；单版本聚合仍沿用原有模板文案。
+    """
+    config = Mock()
+    config.get.return_value = {}
+    monkeypatch.setattr("app.application.messaging.message.get_configured_system_config", lambda: config)
+    chain.post_message = TransferChain.post_message.__get__(chain)
+    chain.messageoper = Mock()
+    chain._dispatch_notification_steps = Mock()
+
+    def make_task(version: str, size: int, batch: str = "batch"):
+        return TransferTask(
+            fileitem=FileItem(storage="local", path=f"/downloads/Show.S01E05.{version}.mkv",
+                              name=f"Show.S01E05.{version}.mkv", extension="mkv", type="file", size=size),
+            meta=MetaInfo(f"Show.S01E05.{version}.WEB-DL.H265-MWeb"),
+            mediainfo=MediaInfo(title="Show", year="2026", type=MediaType.TV, category="国漫",
+                                media_source="themoviedb", media_id="100"),
+            target_path=Path("/library/Show/Season 1"), transfer_batch_id=batch,
+            download_hash="hash", username="tester", background=True,
+        )
+
+    def make_result(name: str, size: int):
+        path = f"/library/Show/Season 1/{name}.mkv"
+        return TransferInfo(
+            target_item=FileItem(storage="local", path=path, type="file"),
+            target_diritem=FileItem(storage="local", path="/library/Show/Season 1", type="dir"),
+            file_list_new=[path], file_count=1, total_size=size, need_notify=True,
+        )
+
+    for version, size in (("1080p", 1024), ("2160p", 2048)):
+        current = make_task(version, size)
+        chain._register_scrape_batch_task(current)
+        chain.notify_successful_transfer(current, make_result(f"Show - S01E05 - {version}", size))
+        chain._finish_scrape_batch_task(current)
+    chain._close_scrape_batch("batch")
+
+    assert chain._dispatch_notification_steps.call_count == 1
+    message = chain._dispatch_notification_steps.call_args.args[0]
+    assert message.title == "Show (2026) S01 E05 已入库"
+    assert message.text == (
+        "类型：电视剧 国漫\n"
+        "质量：\n"
+        "WEB-DL 1080p · 1.0K\n"
+        "WEB-DL 2160p · 2.0K\n"
+        "共 2 个文件"
+    )
+
+    chain._dispatch_notification_steps.reset_mock()
+    single = make_task("1080p", 1024, batch="single-batch")
+    chain._register_scrape_batch_task(single)
+    chain.notify_successful_transfer(single, make_result("Show - S01E05 - single", 1024))
+    chain._finish_scrape_batch_task(single)
+    chain._close_scrape_batch("single-batch")
+
+    assert chain._dispatch_notification_steps.call_count == 1
+    single_message = chain._dispatch_notification_steps.call_args.args[0]
+    assert single_message.text == "类型：电视剧，类别：国漫，质量：WEB-DL 1080p，共1个文件，大小：1.0K"

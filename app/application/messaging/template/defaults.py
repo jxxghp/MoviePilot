@@ -13,12 +13,20 @@ DEFAULT_TEMPLATES: dict[str, dict[str, str]] = {
     "organizeSuccess": {
         "title": _MEDIA_TITLE + "{% if season_episode %} {{ season_episode }}{% endif %} 已入库",
         "text": (
+            "{% if version_details %}"
+            "类型：{{ type }}{% if category %} {{ category }}{% endif %}\n"
+            "质量：\n"
+            "{% for version in version_details %}{{ version.term }} · {{ version.size }}\n{% endfor %}"
+            "共 {{ file_count }} 个文件"
+            "{% if err_msg %}，以下文件处理失败：{{ err_msg }}{% endif %}"
+            "{% else %}"
             "类型：{{ type }}{% if category %}，类别：{{ category }}{% endif %}"
             + _MUSIC_DETAILS
             + "{% if resource_term %}，质量：{{ resource_term }}{% endif %}"
             "{% if file_count is defined %}，共{{ file_count }}个文件{% endif %}"
             "{% if total_size %}，大小：{{ total_size }}{% endif %}"
             "{% if err_msg %}，以下文件处理失败：{{ err_msg }}{% endif %}"
+            "{% endif %}"
         ),
     },
     "downloadAdded": {
