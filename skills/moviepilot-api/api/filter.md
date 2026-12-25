@@ -51,7 +51,7 @@ Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: none
 - `body`: none
-- For each existing rule, copy its saved `id` to `original_id`. For each existing group, copy its saved `name` to `original_name`. Keep these values through renames. Omit them for new items.
+- For each existing rule, copy its saved `id` to `original_id`. For each existing group, copy its saved `name` to `original_name`. Keep these values through renames. Omit them for new items. Removing an item from the snapshot deletes it on save.
 
 ### `filter.draft.check`
 `POST /api/v1/rule/draft/check`; policy effect: `safe_read`.
@@ -62,6 +62,18 @@ Identity scope: `admin`; required role: `system_admin`.
 - `body`: `custom_rules*` (array<CustomRuleDraft>; maximum items `1000`): 最终自定义规则及顺序; `revision*` (string; minimum length `1`): 读取完整双配置时取得的内容版本; `rule_groups*` (array<FilterRuleGroupDraft>; maximum items `1000`): 最终规则组及顺序
 - Check performs bounded static analysis only and does not write configuration. `complete=false` and `unknowns` mean the analyzer could not prove the expression; they do not indicate compatibility.
 - Every edit, reorder, import, rename or deletion invalidates the previous result. Send the full current draft with its original identities and revision.
+
+### `filter.draft.save`
+`POST /api/v1/rule/draft/save`; policy effect: `reversible_write`.
+Purpose: 按 revision 独立批量保存完整自定义规则或规则组之一，并在事务中校验实际生效配置。
+Identity scope: `admin`; required role: `system_admin`.
+- `path_params`: none
+- `query`: none
+- `body`: `custom_rules` (array<CustomRuleDraft>; maximum items `1000`): 自定义规则及顺序；与 rule_groups 恰选一个，空列表用于清空; `revision*` (string; minimum length `1`): 读取完整规则快照时取得的内容版本; `rule_groups` (array<FilterRuleGroupDraft>; maximum items `1000`): 优先级规则组及顺序；与 custom_rules 恰选一个，空列表用于清空
+- Save submits exactly one complete collection: `custom_rules` or `rule_groups`. The `revision` still identifies the full snapshot returned by `filter.draft`. The transaction validates the submitted collection with the currently stored other collection, writes one side, and returns the current full state. An empty array clears the selected collection.
+- Saving custom rules rewrites saved group references when a rule ID changes. Saving rule groups migrates saved settings and subscription references when a group is renamed or removed. Unsaved edits to the other collection remain local and do not participate in this save.
+- New definite conflicts are rejected with `data.code=rule_conflicts` and `data.diagnostics`; old conflicts are retained with `legacy=true`.
+- A 409 `revision_conflict` means another write changed the definitions; reread and reconcile before retrying. Never retry the stale full snapshot unchanged.
 
 ### `filter.group.add`
 `POST /api/v1/rule/groups`; policy effect: `reversible_write`.
@@ -279,7 +291,7 @@ This category document is self-contained: the shared models below are included s
 - `url` (string|null): 访问地址
 
 ### `FilterRuleGroupDraft`
-一条完整规则组；original_name 用于识别更新或删除前的原始记录。
+一条完整规则组；original_name 用于原子迁移引用。
 - `category` (string|null): 适用媒体类别 None-全部 对应二级分类
 - `media_type` (string|null): 适用媒体类型 None-全部 电影/电视剧/音乐
 - `name` (string|null): 最终规则组名称

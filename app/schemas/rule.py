@@ -5,7 +5,9 @@
 from typing import Optional
 
 from pydantic import BaseModel
+from pydantic import ConfigDict as _ConfigDict
 from pydantic import Field as _Field
+from pydantic import model_validator as _model_validator
 
 
 class CustomRule(BaseModel):
@@ -136,12 +138,45 @@ class FilterRuleGroupDraft(FilterRuleGroup):
 
 class RuleDraftRequest(BaseModel):
     """
-    手动检查完整规则草稿；版本用于拒绝并发覆盖。
+    联合检查完整规则草稿；版本用于拒绝并发覆盖。
     """
 
     revision: str = _Field(description="读取完整双配置时取得的内容版本", min_length=1)
     custom_rules: list[CustomRuleDraft] = _Field(description="最终自定义规则及顺序", max_length=1000)
     rule_groups: list[FilterRuleGroupDraft] = _Field(description="最终规则组及顺序", max_length=1000)
+
+
+class RuleDraftSaveRequest(BaseModel):
+    """
+    独立保存一类规则定义，版本用于拒绝并发覆盖。
+    """
+
+    revision: str = _Field(description="读取完整规则快照时取得的内容版本", min_length=1)
+    model_config = _ConfigDict(
+        extra="forbid",
+        # revision 必填且禁止额外字段，因此两个属性恰好对应版本和一类规则。
+        json_schema_extra={"minProperties": 2, "maxProperties": 2},
+    )
+    custom_rules: list[CustomRuleDraft] = _Field(
+        default_factory=list, max_length=1000,
+        description="自定义规则及顺序；与 rule_groups 恰选一个，空列表用于清空",
+    )
+    rule_groups: list[FilterRuleGroupDraft] = _Field(
+        default_factory=list, max_length=1000,
+        description="优先级规则组及顺序；与 custom_rules 恰选一个，空列表用于清空",
+    )
+
+    @_model_validator(mode="after")
+    def validate_selected_collection(self) -> "RuleDraftSaveRequest":
+        """
+        除必填版本外只接收一个数组，显式空值无效。
+
+        :return: 校验后的独立保存请求
+        :raises ValueError: 未按约定提供单一集合
+        """
+        if len({"custom_rules", "rule_groups"} & self.model_fields_set) != 1:
+            raise ValueError("一次保存必须只提交 custom_rules 或 rule_groups 中的一项")
+        return self
 
 
 class RuleConflictDiagnostic(BaseModel):
@@ -172,12 +207,13 @@ class RuleDraftAnalysis(BaseModel):
 
 class RuleDraftState(BaseModel):
     """
-    同一次读取获得的完整规则双配置。
+    同一次读取或保存获得的完整规则双配置。
     """
 
     revision: str = _Field(description="防止并发覆盖的双配置内容版本")
     custom_rules: list[CustomRule] = _Field(description="自定义规则及排序")
     rule_groups: list[FilterRuleGroup] = _Field(description="规则组及排序")
+    diagnostics: Optional[RuleDraftAnalysis] = _Field(default=None, description="保存后实际生效的规则配置分析结果")
 
 
 class RuleDraftFailure(BaseModel):
@@ -185,6 +221,7 @@ class RuleDraftFailure(BaseModel):
     区分草稿校验失败和并发版本冲突的结构化失败数据。
     """
 
-    code: str = _Field(description="revision_conflict 或 invalid_draft")
+    code: str = _Field(description="rule_conflicts、revision_conflict 或 invalid_draft")
     expected_revision: Optional[str] = _Field(default=None, description="客户端提交的原版本")
     actual_revision: Optional[str] = _Field(default=None, description="服务端检测到的当前版本")
+    diagnostics: Optional[RuleDraftAnalysis] = _Field(default=None, description="发生新增确定冲突时的完整诊断")

@@ -86,7 +86,7 @@ class RuntimeDependencies:
     :param message_helper: 封装消息提交和状态查询的应用门面
     :param message_queue: 进程级消息队列管理对象
     :param subscription_search: 可选订阅搜索仓储；未配置时为 None
-    :param rule_analysis: 供草稿检查使用的有界规则分析服务
+    :param rule_analysis: 供全部宿主写入口共用的有界规则分析服务
     """
 
     download_history: DownloadHistoryRepository
@@ -250,6 +250,7 @@ def compose_runtime(inputs: RuntimeInputs) -> RuntimeComposition:
     async_rule_scope = partial(
         async_rule_group_mutation_scope,
         configuration.system_config.publish_many,
+        dependencies.rule_analysis,
     )
     host_runtime = HostRuntime(
         agent_chat=AgentChatRuntime(
@@ -301,6 +302,7 @@ def compose_runtime(inputs: RuntimeInputs) -> RuntimeComposition:
             rule_group_mutation_scope=partial(
                 rule_group_mutation_scope,
                 configuration.system_config.publish_many,
+                dependencies.rule_analysis,
             ),
             async_rule_group_mutation_scope=async_rule_scope,
             rule_analysis=dependencies.rule_analysis,

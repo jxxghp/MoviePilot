@@ -78,7 +78,8 @@ The existing expression parser remains in `app/application/rules.py`. The rule
 use case in `app/application/filtering.py` validates complete configuration
 snapshots, projects stable identities, and converts expressions through that
 parser into immutable inputs for the bounded pure proof in
-`app/domain/filtering.py`. Runtime owns the bounded
+`app/domain/filtering.py`. Rule mutations share one transaction service so
+settings, REST, and Agent writes enforce the same rule. Runtime owns the bounded
 analysis cache; startup injects it.
 
 ### Naming and Package Root Discipline

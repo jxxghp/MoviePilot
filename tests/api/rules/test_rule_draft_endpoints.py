@@ -1,5 +1,5 @@
 """
-通过真实路由和应用服务验证规则联合草稿的只读契约。
+通过真实路由、应用服务和数据库事务验证规则联合草稿的检查与保存契约。
 """
 
 import asyncio
@@ -16,25 +16,60 @@ from app.api.dependencies.auth import get_current_active_superuser_async
 from app.api.endpoints import rule
 from app.application import filtering
 from app.application.configuration import SystemConfigService
+from app.db.models.subscribe import Subscribe
+from app.db.models.subscribeactivity import SubscribeActivity
 from app.db.models.systemconfig import SystemConfig
 from app.db.oper.systemconfig import SystemConfigOper
 from app.factory import localized_http_exception_handler
 from app.runtime.cache import CacheProxy, MemoryBackend
-from app.schemas.types import SystemConfigKey
+from app.schemas.types import MediaType, SystemConfigKey
 from app.startup.composition.subscription import async_rule_group_mutation_scope
 
 _DRAFT = "/api/v1/rule/draft"
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"revision": "snapshot"},
+        {"revision": "snapshot", "custom_rules": [], "rule_groups": []},
+        {"revision": "snapshot", "custom_rules": [], "check_groups": []},
+        {"revision": "snapshot", "custom_rules": None},
+        {"revision": "snapshot", "custom_rules": [], "rule_groups": None},
+    ],
+)
+def test_save_requires_exactly_one_collection(draft_api, payload: dict) -> None:
+    """
+    保存请求不接受缺少、双重或检查专属的集合字段。
+
+    :param draft_api: 使用真实草稿接口的测试客户端
+    :param payload: 缺少集合、同时提交两类集合或混入检查字段的请求
+    """
+    client, events, _ = draft_api
+    response = client.post(f"{_DRAFT}/save", json=payload)
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"][0] == "body"
+    events.assert_not_awaited()
+
+
 @pytest.fixture
 def draft_api(db, monkeypatch):
     """
-    装配包含两条自定义规则及对应规则组的隔离应用。
+    装配包含两条互斥规则及交叉引用的隔离应用，使用真实提交后配置快照发布器。
 
-    :param db: 在用例结束时回收两项规则配置的临时数据库
+    :param db: 在用例结束时回收规则、配置引用、订阅及其活动记录的临时数据库
     :param monkeypatch: 恢复应用层配置提供方及配置单例注册表的夹具
-    :yields: 草稿接口客户端和事件记录器
+    :yields: 草稿接口客户端、事件记录器和被引用的订阅主键
     """
+    # 保存草稿重写订阅引用时，订阅仓储会在同一事务内记录变更活动。
+    db.watermark(SubscribeActivity)
+    subscription = Subscribe(
+        name="草稿引用测试",
+        type=MediaType.TV.value,
+        media_source="themoviedb",
+        media_id="draft-reference",
+        filter_groups=["乙", "甲"],
+    )
     db.add(
         SystemConfig(
             key=SystemConfigKey.CustomFilterRules.value,
@@ -44,6 +79,9 @@ def draft_api(db, monkeypatch):
             key=SystemConfigKey.UserFilterRuleGroups.value,
             value=[{"name": "甲", "rule_string": "A"}, {"name": "乙", "rule_string": "B"}],
         ),
+        SystemConfig(key=SystemConfigKey.SearchFilterRuleGroups.value, value=["甲"]),
+        SystemConfig(key=SystemConfigKey.DefaultMovieSubscribeConfig.value, value={"filter_groups": ["乙"]}),
+        subscription,
     )
     # 配置快照只发布到本用例独享的实例，避免改变其他用例读取的进程单例。
     monkeypatch.setattr(SystemConfigOper, "_instances", {})
@@ -57,7 +95,7 @@ def draft_api(db, monkeypatch):
     runtime = SimpleNamespace(
         agent=SimpleNamespace(
             subscriptions=None,
-            async_rule_group_mutation_scope=partial(async_rule_group_mutation_scope, config.publish_many),
+            async_rule_group_mutation_scope=partial(async_rule_group_mutation_scope, config.publish_many, analyzer),
         ),
         subscription=SimpleNamespace(rule_analysis=analyzer),
         system=SimpleNamespace(publish_config_changed=events),
@@ -68,7 +106,7 @@ def draft_api(db, monkeypatch):
     app.dependency_overrides[get_current_active_superuser_async] = lambda: SimpleNamespace(is_superuser=True)
     app.dependency_overrides[get_host_runtime] = lambda: runtime
     with TestClient(app) as client:
-        yield client, events
+        yield client, events, subscription.id
 
 
 def _read_payload(client: TestClient) -> dict:
@@ -82,14 +120,23 @@ def _read_payload(client: TestClient) -> dict:
     assert response.status_code == 200
     snapshot = response.json()["data"]
     assert snapshot["revision"]
-    assert [item["id"] for item in snapshot["custom_rules"]] == ["A", "B"]
-    assert [item["name"] for item in snapshot["rule_groups"]] == ["甲", "乙"]
-    assert all(item["conflict_groups"] == ["edition"] for item in snapshot["custom_rules"])
     return {
         "revision": snapshot["revision"],
         "custom_rules": [dict(item, original_id=item["id"]) for item in snapshot["custom_rules"]],
         "rule_groups": [dict(item, original_name=item["name"]) for item in snapshot["rule_groups"]],
     }
+
+
+def _save(client: TestClient, draft: dict, collection: str):
+    """
+    使用读取时的版本发起一次单侧保存。
+
+    :param client: 挂载规则路由的测试客户端
+    :param draft: 完整的页面草稿
+    :param collection: 本次保存的集合字段
+    :return: 本次写入的 HTTP 响应
+    """
+    return client.post(f"{_DRAFT}/save", json={"revision": draft["revision"], collection: draft[collection]})
 
 
 def _stored(db, key: SystemConfigKey):
@@ -105,18 +152,19 @@ def _stored(db, key: SystemConfigKey):
 
 
 @pytest.mark.parametrize("collection", ["custom_rules", "rule_groups"])
-def test_draft_collection_limit_applies_to_check(draft_api, collection: str) -> None:
+def test_draft_collection_limit_applies_to_check_and_save(draft_api, collection: str) -> None:
     """
-    任一集合超过一千项时，检查接口在请求校验阶段返回对应字段的错误。
+    任一集合超过一千项时，检查和保存均在请求校验阶段返回对应字段的错误。
     """
-    client, events = draft_api
+    client, events, _ = draft_api
     draft = _read_payload(client)
     draft[collection] = [draft[collection][0]] * 1001
-    response = client.post(f"{_DRAFT}/check", json=draft)
-    assert response.status_code == 422
-    (error,) = response.json()["detail"]
-    assert error["loc"] == ["body", collection]
-    assert error["type"] == "too_long" and error["ctx"]["max_length"] == 1000
+    for action in ("check", "save"):
+        response = client.post(f"{_DRAFT}/check", json=draft) if action == "check" else _save(client, draft, collection)
+        assert response.status_code == 422
+        (error,) = response.json()["detail"]
+        assert error["loc"] == ["body", collection]
+        assert error["type"] == "too_long" and error["ctx"]["max_length"] == 1000
     events.assert_not_awaited()
 
 
@@ -146,29 +194,111 @@ def test_invalid_draft_fields_are_rejected_before_publishing(
     draft_api, collection: str, changes: dict[str, object], message: str,
 ) -> None:
     """
-    检查条目原身份、最终字段与规则串约束，失败保留原快照。
+    验证条目原身份、最终字段与规则串约束在检查和事务保存时一致，失败保留原快照。
     """
-    client, events = draft_api
+    client, events, _ = draft_api
     draft = _read_payload(client)
     draft[collection][0].update(changes)
-    response = client.post(f"{_DRAFT}/check", json=draft)
-    assert response.status_code == 422
-    assert response.json()["data"]["code"] == "invalid_draft"
-    assert message in response.json()["message"]
+    for action in ("check", "save"):
+        response = client.post(f"{_DRAFT}/check", json=draft) if action == "check" else _save(client, draft, collection)
+        assert response.status_code == 422
+        assert response.json()["data"]["code"] == "invalid_draft"
+        assert message in response.json()["message"]
     assert _read_payload(client)["revision"] == draft["revision"]
     events.assert_not_awaited()
 
 
-def test_check_reports_new_conflict_without_events(db, draft_api) -> None:
+def test_single_collection_save_does_not_persist_the_other_pending_collection(db, draft_api) -> None:
     """
-    手动检查返回新增冲突和优先级，配置与事件均不变化。
+    两侧均有本地目标修改时，自定义规则保存只持久化自定义规则。
 
-    :param db: 读取实际配置的临时数据库
-    :param draft_api: 使用真实规则服务的草稿接口
+    :param db: 检查两类配置各自提交结果的临时数据库
+    :param draft_api: 使用真实规则服务和事务作用域的草稿接口
     """
-    client, events = draft_api
+    client, _, _ = draft_api
     draft = _read_payload(client)
-    draft["custom_rules"][0]["name"] = "草稿内新名称"
+    assert [item["id"] for item in draft["custom_rules"]] == ["A", "B"]
+    assert [item["name"] for item in draft["rule_groups"]] == ["甲", "乙"]
+    assert all(item["conflict_groups"] == ["edition"] for item in draft["custom_rules"])
+    draft["custom_rules"][0]["name"] = "只保存规则"
+    draft["rule_groups"][0]["rule_string"] = "B"
+
+    saved = _save(client, draft, "custom_rules")
+
+    assert saved.status_code == 200, saved.json()
+    state = saved.json()["data"]
+    assert state["custom_rules"][0]["name"] == "只保存规则"
+    assert state["rule_groups"][0]["rule_string"] == "A"
+    assert _stored(db, SystemConfigKey.CustomFilterRules)[0]["name"] == "只保存规则"
+    assert _stored(db, SystemConfigKey.UserFilterRuleGroups)[0]["rule_string"] == "A"
+
+    group_draft = _read_payload(client)
+    group_draft["rule_groups"][0]["rule_string"] = "B"
+    groups_saved = _save(client, group_draft, "rule_groups")
+    assert groups_saved.status_code == 200, groups_saved.json()
+    assert groups_saved.json()["data"]["custom_rules"][0]["name"] == "只保存规则"
+    assert _stored(db, SystemConfigKey.UserFilterRuleGroups)[0]["rule_string"] == "B"
+
+
+def test_custom_rule_save_preserves_dangling_group_references_until_group_deletion(db, draft_api) -> None:
+    """
+    自定义规则保存不清理历史悬空组引用，实际删除规则组时再清理所有引用。
+    """
+    client, _, subscription_id = draft_api
+    config = SystemConfigOper()
+    db.session.query(SystemConfig).filter_by(key=SystemConfigKey.SearchFilterRuleGroups.value).one().value = [
+        "甲", "外部组"
+    ]
+    db.session.query(SystemConfig).filter_by(
+        key=SystemConfigKey.DefaultMovieSubscribeConfig.value
+    ).one().value = {"filter_groups": ["乙", "外部组"]}
+    db.session.get(Subscribe, subscription_id).filter_groups = ["乙", "外部组"]
+    db.session.commit()
+    config.load_snapshot(db.session)
+
+    draft = _read_payload(client)
+    draft["custom_rules"][0]["name"] = "仅改自定义规则"
+    saved = _save(client, draft, "custom_rules")
+    assert saved.status_code == 200, saved.json()
+    assert _stored(db, SystemConfigKey.SearchFilterRuleGroups) == ["甲", "外部组"]
+    assert _stored(db, SystemConfigKey.DefaultMovieSubscribeConfig) == {
+        "filter_groups": ["乙", "外部组"]
+    }
+    assert db.session.get(Subscribe, subscription_id).filter_groups == ["乙", "外部组"]
+
+    draft = _read_payload(client)
+    draft["rule_groups"] = []
+    deleted = _save(client, draft, "rule_groups")
+    assert deleted.status_code == 200, deleted.json()
+    assert _stored(db, SystemConfigKey.SearchFilterRuleGroups) == []
+    assert _stored(db, SystemConfigKey.DefaultMovieSubscribeConfig) == {"filter_groups": []}
+    assert db.session.get(Subscribe, subscription_id).filter_groups == []
+
+
+def test_valid_unprovable_regex_syntax_can_be_saved(draft_api) -> None:
+    """
+    静态推导不支持的合法 lookahead 正则不会和语法错误混为一类。
+    """
+    client, _, _ = draft_api
+    draft = _read_payload(client)
+    draft["custom_rules"][0]["include"] = "(?=HDR)"
+
+    saved = _save(client, draft, "custom_rules")
+
+    assert saved.status_code == 200, saved.json()
+    assert saved.json()["data"]["custom_rules"][0]["include"] == "(?=HDR)"
+    assert any(item["code"] == "rule_analysis_unknown" for item in saved.json()["data"]["diagnostics"]["unknowns"])
+
+
+def test_check_reports_new_conflict_but_save_rejects_without_events(db, draft_api) -> None:
+    """
+    手动检查正常返回新增冲突；保存以 422 拒绝同一草稿，配置与事件均不变化。
+
+    :param db: 检查事务后实际配置的临时数据库
+    :param draft_api: 使用真实规则服务和事务作用域的草稿接口
+    """
+    client, events, _ = draft_api
+    draft = _read_payload(client)
     draft["rule_groups"][0]["rule_string"] = "720P > A & B"
     checked = client.post(f"{_DRAFT}/check", json=draft)
     assert checked.status_code == 200
@@ -178,25 +308,106 @@ def test_check_reports_new_conflict_without_events(db, draft_api) -> None:
     assert conflict["group_name"] == "甲" and conflict["priority"] == 2
     assert conflict["rule_ids"] == ["A", "B"] and not conflict["legacy"]
     assert conflict["message"] and "edition" in conflict["evidence"]
+    rejected = _save(client, draft, "rule_groups")
+    assert rejected.status_code == 422
+    assert not rejected.json()["success"]
+    assert rejected.json()["data"]["code"] == "rule_conflicts"
+    assert rejected.json()["data"]["diagnostics"] == analysis
     assert client.get(_DRAFT).json()["data"]["revision"] == draft["revision"]
     assert _stored(db, SystemConfigKey.UserFilterRuleGroups)[0]["rule_string"] == "A"
     assert _stored(db, SystemConfigKey.CustomFilterRules)[0]["name"] == "规则A"
     events.assert_not_awaited()
 
 
-def test_check_rejects_stale_revision(draft_api) -> None:
+def test_swap_is_rejected_and_normal_id_rename_rewrites_saved_references(db, draft_api) -> None:
     """
-    检查过期草稿时返回客户端与当前快照的版本，不发布配置变更。
+    普通规则 ID 改名原子重写已保存引用；同批次 ID 交换被明确拒绝。
 
-    :param draft_api: 草稿接口客户端和事件记录器
+    :param db: 检查双配置、默认配置及订阅引用的临时数据库
+    :param draft_api: 使用真实规则服务和事务作用域的草稿接口
     """
-    client, events = draft_api
+    client, events, subscription_id = draft_api
     draft = _read_payload(client)
-    state = dict(draft)
-    draft["revision"] = "stale"
-    stale = client.post(f"{_DRAFT}/check", json=draft)
+    draft["custom_rules"][0]["id"], draft["custom_rules"][1]["id"] = "B", "A"
+    checked = client.post(f"{_DRAFT}/check", json=draft)
+    assert checked.status_code == 422
+    events.assert_not_awaited()
+    saved = _save(client, draft, "custom_rules")
+    assert saved.status_code == 422, saved.json()
+    assert "不能在本次提交中复用或交换" in saved.json()["message"]
+    assert [item["id"] for item in _stored(db, SystemConfigKey.CustomFilterRules)] == ["A", "B"]
+    events.assert_not_awaited()
+
+    draft = _read_payload(client)
+    draft["custom_rules"].append({"id": "A1", "name": "规则 A1", "conflict_groups": []})
+    saved = _save(client, draft, "custom_rules")
+    assert saved.status_code == 200, saved.json()
+
+    group_draft = _read_payload(client)
+    group_draft["rule_groups"][0]["rule_string"] = "  !A & A1 & !A  "
+    saved = _save(client, group_draft, "rule_groups")
+    assert saved.status_code == 200, saved.json()
+
+    draft = _read_payload(client)
+    draft["custom_rules"][0]["id"] = "RENAMED"
+    saved = _save(client, draft, "custom_rules")
+    assert saved.status_code == 200, saved.json()
+    state = saved.json()["data"]
+    assert state["revision"] != draft["revision"]
+    assert state["diagnostics"]["revision"] == state["revision"]
+    assert state["rule_groups"][0]["rule_string"] == "  !RENAMED & A1 & !RENAMED  "
+    assert [item["id"] for item in _stored(db, SystemConfigKey.CustomFilterRules)] == ["RENAMED", "B", "A1"]
+    assert _stored(db, SystemConfigKey.UserFilterRuleGroups)[0]["rule_string"] == "  !RENAMED & A1 & !RENAMED  "
+    assert SystemConfigKey.CustomFilterRules in {call.args[0] for call in events.await_args_list}
+    assert SystemConfigKey.UserFilterRuleGroups in {call.args[0] for call in events.await_args_list}
+
+    reuse_draft = _read_payload(client)
+    reuse_draft["custom_rules"].append({"id": "RENAMED", "name": "重复 ID"})
+    reused = _save(client, reuse_draft, "custom_rules")
+    assert reused.status_code == 422
+    assert "复用或交换" in reused.json()["message"]
+
+    group_draft = _read_payload(client)
+    group_draft["rule_groups"][0]["name"] = "影片"
+    group_saved = _save(client, group_draft, "rule_groups")
+    assert group_saved.status_code == 200, group_saved.json()
+    assert _stored(db, SystemConfigKey.SearchFilterRuleGroups) == ["影片"]
+    assert _stored(db, SystemConfigKey.DefaultMovieSubscribeConfig) == {"filter_groups": ["乙"]}
+    assert db.session.get(Subscribe, subscription_id).filter_groups == ["乙", "影片"]
+    events.reset_mock()
+    stale_check = client.post(f"{_DRAFT}/check", json=group_draft)
+    assert stale_check.status_code == 409
+    assert stale_check.json()["data"]["code"] == "revision_conflict"
+    assert stale_check.json()["data"]["expected_revision"] == group_draft["revision"]
+    assert stale_check.json()["data"]["actual_revision"] == group_saved.json()["data"]["revision"]
+    stale_save = _save(client, group_draft, "custom_rules")
+    assert stale_save.status_code == 409
+    assert stale_save.json()["data"]["code"] == "revision_conflict"
+    assert stale_save.json()["data"]["expected_revision"] == group_draft["revision"]
+    assert stale_save.json()["data"]["actual_revision"] == group_saved.json()["data"]["revision"]
+    events.assert_not_awaited()
+
+
+@pytest.mark.parametrize("key", [SystemConfigKey.CustomFilterRules, SystemConfigKey.UserFilterRuleGroups])
+def test_save_rechecks_database_after_check_even_when_process_snapshot_is_stale(db, draft_api, key) -> None:
+    """
+    手动检查后直接更新数据库，保存时仍需在事务内核对两项配置，拒绝覆盖并发更改。
+
+    :param db: 模拟另一写入方的临时数据库
+    :param draft_api: 使用真实规则服务和事务作用域的草稿接口
+    :param key: 绕过运行快照单独修改的配置项
+    """
+    client, events, _ = draft_api
+    draft = _read_payload(client)
+    draft["rule_groups"][0]["rule_string"] = "A | B"
+    assert client.post(f"{_DRAFT}/check", json=draft).status_code == 200
+    row = db.session.query(SystemConfig).filter_by(key=key.value).one()
+    changed = [dict(row.value[0], name="并发修改"), *row.value[1:]]
+    row.value = changed
+    db.session.commit()
+    assert client.get(_DRAFT).json()["data"]["revision"] == draft["revision"]
+    stale = _save(client, draft, "rule_groups")
     assert stale.status_code == 409
     assert stale.json()["data"]["code"] == "revision_conflict"
-    assert stale.json()["data"]["expected_revision"] == draft["revision"]
-    assert stale.json()["data"]["actual_revision"] == state["revision"]
+    assert _stored(db, key) == changed
     events.assert_not_awaited()

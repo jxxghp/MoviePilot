@@ -55,13 +55,19 @@ def test_distinct_media_type_contracts_are_preserved(api_categories: dict[str, s
 
 def test_filter_draft_documents_collections_and_item_fields() -> None:
     """
-    检查完整草稿时，分类文档须列出两个集合的上限、原身份和全部条目字段。
+    检查提交完整双侧草稿，保存提交一侧并返回完整状态。
     """
     contract = (generator.PROJECT_ROOT / "skills/moviepilot-api/api/filter.md").read_text(encoding="utf-8")
     definitions = generator._load_json_schema()["$defs"]
+    check_section = contract.split("### `filter.draft.check`\n", 1)[1].split("\n### `", 1)[0]
+    assert "`custom_rules*` (array<CustomRuleDraft>; maximum items `1000`)" in check_section
+    assert "`rule_groups*` (array<FilterRuleGroupDraft>; maximum items `1000`)" in check_section
+    save_section = contract.split("### `filter.draft.save`\n", 1)[1].split("\n### `", 1)[0]
+    assert "exactly one" in save_section
+    assert "unsaved edits to the other collection" in save_section.lower()
+    assert "`revision*`" in save_section
     for field, model in (("custom_rules", "CustomRuleDraft"), ("rule_groups", "FilterRuleGroupDraft")):
-        section = contract.split("### `filter.draft.check`\n", 1)[1].split("\n### `", 1)[0]
-        assert f"`{field}*` (array<{model}>; maximum items `1000`)" in section
+        assert f"`{field}` (array<{model}>; maximum items `1000`)" in save_section
         model_section = contract.split(f"### `{model}`\n", 1)[1].split("\n### `", 1)[0]
         for name, schema in definitions[model]["properties"].items():
             assert f"`{name}`" in model_section

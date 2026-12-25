@@ -51,7 +51,11 @@ def _compose_cli_agent(
     system = compose_system_service(
         settings=configuration.settings,
         system_config=configuration.system_service,
-        rule_group_mutation=partial(async_rule_group_mutation_scope, configuration.system_config.publish_many),
+        rule_group_mutation=partial(
+            async_rule_group_mutation_scope,
+            configuration.system_config.publish_many,
+            dependencies.rule_analysis,
+        ),
     )
     configure_chain_runtime_context(
         dependencies=dependencies,

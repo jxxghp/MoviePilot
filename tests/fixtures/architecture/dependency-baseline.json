@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11754,
-  "edge_sha256": "06993d987ea18d098228a0d835f2f8ae3f49151c8aa78d8df5a30f0b04f41622",
+  "edge_count": 11759,
+  "edge_sha256": "858385932cb4dce3d142bb8909e12291517b410742a495e4d3549f24d3a6e912",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -4782,6 +4782,8 @@
     "app.application.rules -> app.application.subscription.contract",
     "app.application.rules -> app.domain",
     "app.application.rules -> app.domain.context",
+    "app.application.rules -> app.runtime",
+    "app.application.rules -> app.runtime.thread",
     "app.application.rules -> app.schemas",
     "app.application.rules -> app.schemas.common",
     "app.application.rules -> app.schemas.rule",
@@ -5154,6 +5156,8 @@
     "app.application.system -> app.application.classification",
     "app.application.system -> app.application.classification.contract",
     "app.application.system -> app.application.configuration",
+    "app.application.system -> app.application.filtering",
+    "app.application.system -> app.application.rules",
     "app.application.system -> app.runtime",
     "app.application.system -> app.runtime.scheduling",
     "app.application.system -> app.schemas",
@@ -12102,6 +12106,7 @@
     "app.startup.composition.subscription -> app.adapters.external",
     "app.startup.composition.subscription -> app.adapters.external.server",
     "app.startup.composition.subscription -> app.application",
+    "app.startup.composition.subscription -> app.application.filtering",
     "app.startup.composition.subscription -> app.application.outbox",
     "app.startup.composition.subscription -> app.application.rules",
     "app.startup.composition.subscription -> app.application.site",

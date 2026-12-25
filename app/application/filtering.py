@@ -42,6 +42,7 @@ from app.schemas.rule import (
     RuleConflictDiagnostic,
     RuleDraftAnalysis,
     RuleDraftRequest,
+    RuleDraftSaveRequest,
     RuleDraftState,
 )
 from app.schemas.types import SystemConfigKey
@@ -77,6 +78,34 @@ class RuleAnalysisCache(Protocol):
         :param value: 需要在有界 LRU 内保留的领域结果
         """
         ...
+
+
+class RuleConflictValidationError(ValueError):
+    """
+    规则草稿包含相对旧快照新增的确定冲突。
+
+    :ivar analysis: 包含冲突、未知和内容指纹的结构化分析结果
+    :ivar code: 供接口层映射 HTTP 响应的稳定错误代码
+    """
+
+    def __init__(self, analysis: RuleDraftAnalysis) -> None:
+        """
+        保存完整诊断，并提供适合日志和现有调用方的文本错误。
+
+        :param analysis: 失败草稿的分析结果
+        """
+        self.analysis = analysis
+        self.code = "rule_conflicts"
+        findings = [
+            f"{item.group_name} 第 {item.priority} 优先级涉及 {', '.join(item.rule_ids)}：{item.message}"
+            for item in analysis.conflicts
+            if not item.legacy
+        ][:3]
+        detail = "；".join(findings)
+        remaining = sum(not item.legacy for item in analysis.conflicts) - len(findings)
+        if remaining:
+            detail = f"{detail}；另有 {remaining} 项新增冲突"
+        super().__init__(f"规则草稿包含新的确定冲突，请修正后重试。{detail}" if detail else "规则草稿包含新的确定冲突，请修正后重试")
 
 
 class RuleDraftRevisionConflictError(ValueError):
@@ -519,13 +548,20 @@ class RuleAnalysisService:
         previous_custom_rules: list[dict[str, JsonData]],
         rule_groups: list[dict[str, JsonData]],
         custom_rules: list[dict[str, JsonData]],
+        revision: str = "",
+        check_only: bool = False,
         rule_id_mapping: Optional[Mapping[str, Optional[str]]] = None,
         group_name_mapping: Optional[Mapping[str, Optional[str]]] = None,
     ) -> RuleDraftAnalysis:
         """
-        校验定义和引用并返回目标双快照的冲突诊断。
+        分析目标双快照，仅在新增确定冲突时抛出领域错误。
+
+        :param check_only: 手动检查时回传全部诊断，保存时拒绝新增冲突
+        :raises RuleConflictValidationError: 目标快照引入新确定冲突
         """
         current_revision = rule_snapshot_fingerprint(previous_custom_rules, previous_groups)
+        if revision and revision != current_revision:
+            raise RuleDraftRevisionConflictError(revision, current_revision)
         builtin_ids = set(BUILTIN_RULE_SET)
         self._validate_custom_changes(previous_custom_rules, custom_rules, rule_id_mapping, builtin_ids)
         self._validate_group_changes(
@@ -535,7 +571,7 @@ class RuleAnalysisService:
             group_name_mapping,
             rule_id_mapping,
         )
-        return self.analyze(
+        result = self.analyze(
             rule_groups=rule_groups,
             custom_rules=custom_rules,
             revision=current_revision,
@@ -544,6 +580,9 @@ class RuleAnalysisService:
             rule_id_mapping=rule_id_mapping,
             group_name_mapping=group_name_mapping,
         )
+        if not check_only and any(not item.legacy for item in result.conflicts):
+            raise RuleConflictValidationError(result)
+        return result
 
 
 MEDIA_TYPE_ALIASES = {
@@ -1160,19 +1199,32 @@ class FilterRuleService:
             rule_groups=[FilterRuleGroup.model_validate(item) for item in groups],
         )
 
-    def _prepare_draft(self, payload: RuleDraftRequest) -> _PreparedDraft:
+    def _prepare_draft(self, payload: RuleDraftRequest | RuleDraftSaveRequest) -> _PreparedDraft:
         """
-        按原身份投影最终定义；草稿规则串已引用最终 ID，不能重复替换。
+        组合目标快照。只在单独保存规则时迁移已保存组的引用，手动检查使用草稿原文。
 
-        :param payload: 完整草稿及原始版本
+        :param payload: 联合检查或独立保存的草稿及原始版本
         :return: 检查与事务保存共用的新旧快照和身份映射
         :raises RuleDraftRevisionConflictError: 草稿版本已过期
         """
         original_custom, original_groups, revision = self._current_draft()
         if payload.revision != revision:
             raise RuleDraftRevisionConflictError(payload.revision, revision)
-        custom, ids = self._draft_rows(original_custom, payload.custom_rules, "id")
-        groups, names = self._draft_rows(original_groups, payload.rule_groups, "name")
+        custom = original_custom
+        groups = original_groups
+        ids: dict[str, Optional[str]] = {}
+        names: dict[str, Optional[str]] = {}
+        # 必须区分未提交与显式提交空数组，后者表示清空该侧。
+        if "custom_rules" in payload.model_fields_set:
+            custom, ids = self._draft_rows(original_custom, payload.custom_rules, "id")
+        if "rule_groups" in payload.model_fields_set:
+            groups, names = self._draft_rows(original_groups, payload.rule_groups, "name")
+        elif ids:
+            groups = [dict(group) for group in original_groups]
+            for group in groups:
+                expression = group.get("rule_string")
+                if isinstance(expression, str):
+                    group["rule_string"] = _rewrite_rule_ids(expression, ids)
         return _PreparedDraft(original_custom, original_groups, custom, groups, ids, names)
 
     def check_draft(self, payload: RuleDraftRequest) -> RuleDraftAnalysis:
@@ -1190,8 +1242,39 @@ class FilterRuleService:
             previous_custom_rules=draft.original_custom,
             rule_groups=draft.groups,
             custom_rules=draft.custom,
+            check_only=True,
             rule_id_mapping=draft.ids,
             group_name_mapping=draft.names,
+        )
+
+    async def save_draft(self, payload: RuleDraftSaveRequest) -> RuleDraftState:
+        """
+        在单个事务中独立保存一类配置并校验锁定的双配置状态。
+
+        :param payload: 前端提交的一类草稿和完整快照版本
+        :raises RuleDraftRevisionConflictError: 草稿版本已过期
+        :raises RuleConflictValidationError: 草稿引入新的确定冲突
+        :return: 提交后的规范化完整规则状态
+        """
+        draft = self._prepare_draft(payload)
+        async with self._mutation_scope() as mutation:
+            result = await mutation.apply(
+                draft.groups,
+                expected_rule_groups=draft.original_groups,
+                custom_rules=draft.custom,
+                expected_custom_rules=draft.original_custom,
+                rule_id_mapping=draft.ids,
+                group_name_mapping=draft.names,
+                expected_revision=payload.revision,
+            )
+        for key, value in result.configurations.items():
+            await self._publish_config_changed(key, value)
+        revision = rule_snapshot_fingerprint(draft.custom, draft.groups)
+        return RuleDraftState(
+            revision=revision,
+            custom_rules=[CustomRule.model_validate(item) for item in draft.custom],
+            rule_groups=[FilterRuleGroup.model_validate(item) for item in draft.groups],
+            diagnostics=result.diagnostics.model_copy(update={"revision": revision}),
         )
 
     @staticmethod
@@ -1396,6 +1479,7 @@ class FilterRuleService:
                     expected_rule_groups=expected_groups,
                     custom_rules=rule_definitions,
                     expected_custom_rules=expected_rules,
+                    rule_id_mapping={current.id: updated.id},
                 )
             await self._publish_config_changed(SystemConfigKey.CustomFilterRules, rule_definitions)
             await self._publish_config_changed(SystemConfigKey.UserFilterRuleGroups, group_definitions)

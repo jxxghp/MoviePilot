@@ -14,6 +14,8 @@ from urllib.parse import urlparse
 
 from app.application.classification.contract import ClassificationPolicyStateCorruptError
 from app.application.configuration import RuntimeSettingsService, SystemConfigService
+from app.application.filtering import RuleConflictValidationError
+from app.application.rules import RuleGroupMutationConflictError
 from app.runtime.scheduling import TimerUtils
 from app.schemas.common import JsonData
 from app.schemas.exception import PluginMutationRejectedError
@@ -470,17 +472,46 @@ class SystemService:
             return SystemOperationResult(False, "通知模板必须携带 expected_revision，通过系统设置条件更新保存")
         if key in {SystemConfigKey.Notifications.value, SystemConfigKey.ChannelSettings.value}:
             return SystemOperationResult(False, "请通过通知投递或机器人交互设置保存渠道配置")
-        if isinstance(value, list):
+        rule_definition_keys = {
+            SystemConfigKey.UserFilterRuleGroups.value,
+            SystemConfigKey.CustomFilterRules.value,
+        }
+        if key not in rule_definition_keys and isinstance(value, list):
             value = list(filter(None, value)) or None
         try:
             with self._plugin_mutation(key):
                 event_value: JsonData = value
-                if key == SystemConfigKey.UserFilterRuleGroups.value:
-                    current = self._system_config.get(SystemConfigKey.UserFilterRuleGroups)
-                    expected = self._dict_list(current)
-                    definitions = self._dict_list(value)
+                if key in rule_definition_keys:
+                    expected_groups = self._dict_list(
+                        self._system_config.get(SystemConfigKey.UserFilterRuleGroups),
+                        "当前规则组",
+                        allow_empty_items=False,
+                    )
+                    expected_custom_rules = self._dict_list(
+                        self._system_config.get(SystemConfigKey.CustomFilterRules),
+                        "当前自定义规则",
+                        allow_empty_items=False,
+                    )
+                    definition_name = (
+                        "规则组" if key == SystemConfigKey.UserFilterRuleGroups.value
+                        else "自定义规则"
+                    )
+                    definitions = self._dict_list(value, definition_name)
+                    groups = (
+                        definitions if key == SystemConfigKey.UserFilterRuleGroups.value
+                        else expected_groups
+                    )
+                    custom_rules = (
+                        definitions if key == SystemConfigKey.CustomFilterRules.value
+                        else expected_custom_rules
+                    )
                     async with self._rule_group_mutation() as mutation:
-                        await mutation.apply(definitions, expected_rule_groups=expected)
+                        await mutation.apply(
+                            groups,
+                            expected_rule_groups=expected_groups,
+                            custom_rules=custom_rules,
+                            expected_custom_rules=expected_custom_rules,
+                        )
                     event_value = list[JsonData](definitions)
                     success = True
                 else:
@@ -504,9 +535,15 @@ class SystemService:
         except (
             ClassificationPolicyStateCorruptError,
             PluginMutationRejectedError,
+            RuleGroupMutationConflictError,
             ValueError,
         ) as error:
-            return SystemOperationResult(False, str(error))
+            data = (
+                error.analysis.model_dump()
+                if isinstance(error, RuleConflictValidationError)
+                else None
+            )
+            return SystemOperationResult(False, str(error), data)
 
     async def user_global(self) -> dict[str, Any]:
         """
@@ -656,10 +693,29 @@ class SystemService:
         return merged
 
     @staticmethod
-    def _dict_list(value: JsonData) -> list[dict[str, Any]]:
+    def _dict_list(
+        value: JsonData,
+        label: str = "规则配置",
+        *,
+        allow_empty_items: bool = True,
+    ) -> list[dict[str, Any]]:
         """
-        只保留规则组列表中的字典定义并复制输入。
+        校验完整规则定义数组，不静默丢弃不支持的旧设置条目。
+
+        :param value: 请求或配置快照中的完整值
+        :param label: 用于错误信息的规则定义名称
+        :param allow_empty_items: 旧接口请求为兼容可丢弃 None 和空串，事实快照必须保持完整
+        :return: 所有字典项的独立副本
+        :raises ValueError: 顶层值不是数组或数组含未允许丢弃的非字典项
         """
-        if not isinstance(value, list):
+        if value is None:
             return []
+        if not isinstance(value, list):
+            raise ValueError(f"{label}必须是列表")
+        if any(
+            not isinstance(item, dict)
+            and not (allow_empty_items and (item is None or item == ""))
+            for item in value
+        ):
+            raise ValueError(f"{label}包含无效项，请检查后重试")
         return [dict(item) for item in value if isinstance(item, dict)]

@@ -363,11 +363,17 @@ _MEDIA_TYPE_FIELD_VALUES: dict[tuple[str, str, str], str] = {
 # 保证运行中的 Skill 包含这些指引，无需手动修改生成的 api/*.md。
 _OPERATION_NOTES: dict[str, list[str]] = {
     "filter.draft": [
-        "- For each existing rule, copy its saved `id` to `original_id`. For each existing group, copy its saved `name` to `original_name`. Keep these values through renames. Omit them for new items.",
+        "- For each existing rule, copy its saved `id` to `original_id`. For each existing group, copy its saved `name` to `original_name`. Keep these values through renames. Omit them for new items. Removing an item from the snapshot deletes it on save.",
     ],
     "filter.draft.check": [
         "- Check performs bounded static analysis only and does not write configuration. `complete=false` and `unknowns` mean the analyzer could not prove the expression; they do not indicate compatibility.",
         "- Every edit, reorder, import, rename or deletion invalidates the previous result. Send the full current draft with its original identities and revision.",
+    ],
+    "filter.draft.save": [
+        "- Save submits exactly one complete collection: `custom_rules` or `rule_groups`. The `revision` still identifies the full snapshot returned by `filter.draft`. The transaction validates the submitted collection with the currently stored other collection, writes one side, and returns the current full state. An empty array clears the selected collection.",
+        "- Saving custom rules rewrites saved group references when a rule ID changes. Saving rule groups migrates saved settings and subscription references when a group is renamed or removed. Unsaved edits to the other collection remain local and do not participate in this save.",
+        "- New definite conflicts are rejected with `data.code=rule_conflicts` and `data.diagnostics`; old conflicts are retained with `legacy=true`.",
+        "- A 409 `revision_conflict` means another write changed the definitions; reread and reconcile before retrying. Never retry the stale full snapshot unchanged.",
     ],
     "transfer.history.delete": [
         "- 失败历史的目标路径与目标快照均为空时，勾选目标删除会返回 `already_missing` 并继续删除记录；"

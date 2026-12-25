@@ -294,7 +294,7 @@ This category document is self-contained: the shared models below are included s
 - `url` (string|null): 访问地址
 
 ### `FilterRuleGroupDraft`
-一条完整规则组；original_name 用于识别更新或删除前的原始记录。
+一条完整规则组；original_name 用于原子迁移引用。
 - `category` (string|null): 适用媒体类别 None-全部 对应二级分类
 - `media_type` (string|null): 适用媒体类型 None-全部 电影/电视剧/音乐
 - `name` (string|null): 最终规则组名称

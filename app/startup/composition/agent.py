@@ -147,6 +147,7 @@ def compose_agent(
         async_rule_group_mutation_scope=partial(
             async_rule_group_mutation_scope,
             system_config.publish_many,
+            dependencies.rule_analysis,
         ),
         subscription_history=dependencies.subscription_history,
         transfer_history=dependencies.transfer_history,

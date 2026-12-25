@@ -50,11 +50,11 @@ def test_api_operation_registry_matches_migration_batches() -> None:
     """
     assert len(API_FIRST_BATCH_OPERATION_SPECS) == 54
     assert len(API_PARITY_OPERATION_SPECS) == 17
-    assert len(API_FILTER_DRAFT_OPERATION_SPECS) == 2
+    assert len(API_FILTER_DRAFT_OPERATION_SPECS) == 3
     assert len(API_MUSIC_OPERATION_SPECS) == 10
     assert len(API_SYSTEM_OPERATION_SPECS) == 7
     assert len(API_EXTENDED_OPERATION_SPECS) == 145
-    assert len(API_OPERATION_SPECS) == 235
+    assert len(API_OPERATION_SPECS) == 236
     assert {spec.operation_id for spec in API_OPERATION_SPECS} == set(API_OPERATION_ROUTES)
     assert {
         "download.list",
@@ -427,7 +427,8 @@ def test_filter_read_parameters_are_query_fields_not_get_request_bodies() -> Non
     """
     规则读取筛选列表必须作为 query 参数公开，避免 Agent 构造无语义 GET body。
     """
-    schema = MoviePilotApiTool(session_id="session", user_id="api_user").get_mcp_input_schema()
+    tool = MoviePilotApiTool(session_id="session", user_id="api_user")
+    schema = tool.get_mcp_input_schema()
     branches = {
         item["properties"]["operation_id"]["const"]: item
         for item in schema["oneOf"]
@@ -441,11 +442,19 @@ def test_filter_read_parameters_are_query_fields_not_get_request_bodies() -> Non
     assert "group_names" in branches["filter.groups"]["properties"]["query"]["properties"]
     assert "body" not in branches["filter.draft"]["properties"]
     definitions = schema.get("$defs", {})
-    body = branches["filter.draft.check"]["properties"]["body"]
-    body_definition = definitions[body["$ref"].rsplit("/", maxsplit=1)[-1]]
-    assert "revision" in body_definition["properties"]
-    assert "custom_rules" in body_definition["properties"]
-    assert "rule_groups" in body_definition["properties"]
+    check_body = branches["filter.draft.check"]["properties"]["body"]
+    check_definition = definitions[check_body["$ref"].rsplit("/", maxsplit=1)[-1]]
+    assert {"revision", "custom_rules", "rule_groups"}.issubset(check_definition["properties"])
+
+    save_body = branches["filter.draft.save"]["properties"]["body"]
+    save_definition = definitions[save_body["$ref"].rsplit("/", maxsplit=1)[-1]]
+    assert set(save_definition["properties"]) == {"revision", "custom_rules", "rule_groups"}
+    assert save_definition["required"] == ["revision"]
+    assert save_definition["additionalProperties"] is False
+    assert save_definition["minProperties"] == save_definition["maxProperties"] == 2
+    for collection in ("custom_rules", "rule_groups"):
+        body = {"revision": "snapshot", collection: []}
+        assert tool.canonical_arguments({"operation_id": "filter.draft.save", "body": body})["body"] == body
 
 
 def test_plugin_operations_expose_discovery_before_precise_writes() -> None:

@@ -461,7 +461,7 @@ class SubscriptionRuntime:
     :param execution_status_repository: 可选的订阅执行状态仓储工厂；None 表示未接入
     :param search_repository: 可选的订阅搜索仓储；None 表示未接入
     :param activity_repository: 可选的订阅活动仓储；None 表示未接入
-    :param rule_analysis: 供草稿检查使用的分析与有界缓存服务
+    :param rule_analysis: 所有宿主规则写入口共用的分析与有界缓存服务
     """
 
     async_session: AsyncSessionProvider

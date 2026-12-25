@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import threading
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from app.api.endpoints import rule as rule_endpoint
 from app.application import filtering, rules
 from app.application.configuration import SystemConfigService
+from app.application.filtering import RuleConflictValidationError
 from app.application.rules import AsyncRuleGroupMutationService, RuleGroupMutationConflictError
 from app.db.adapters.configuration import SessionSystemConfigurationRepository
 from app.db.adapters.subscription import SessionSubscriptionRepository
@@ -27,9 +29,57 @@ from app.schemas.rule import (
     CustomRuleDraft,
     FilterRuleGroupDraft,
     RuleDraftRequest,
+    RuleDraftSaveRequest,
 )
 from app.schemas.types import SystemConfigKey
 from app.startup.composition import subscription as composition
+
+
+@pytest.mark.asyncio
+async def test_async_rule_mutation_runs_analysis_off_event_loop(monkeypatch) -> None:
+    """
+    异步事务等待线程池中的静态分析完成后才提交规则快照。
+    """
+    loop_thread = threading.get_ident()
+    analysis_threads: list[int] = []
+    analysis = filtering.RuleAnalysisService()
+    validate = analysis.validate_changes
+
+    def record_analysis_thread(**kwargs):
+        """
+        记录实际规则校验运行线程并返回真实诊断结果。
+        """
+        analysis_threads.append(threading.get_ident())
+        return validate(**kwargs)
+
+    async def run_in_worker(function, *args, **kwargs):
+        """
+        模拟 ThreadHelper 的等待合同并使用真正的工作线程执行同步函数。
+        """
+        return await asyncio.to_thread(function, *args, **kwargs)
+
+    monkeypatch.setattr(analysis, "validate_changes", record_analysis_thread)
+    monkeypatch.setattr(rules, "ThreadHelper", lambda: SimpleNamespace(run=run_in_worker))
+    configuration = SimpleNamespace(
+        async_get_for_update=AsyncMock(return_value=[]),
+        async_stage_set=AsyncMock(),
+    )
+    subscriptions = SimpleNamespace(async_list_for_reference_rewrite=AsyncMock(return_value=[]))
+    unit_of_work = SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock())
+    publish = AsyncMock()
+    mutation = AsyncRuleGroupMutationService(configuration, subscriptions, unit_of_work, publish, analysis)
+
+    result = await mutation.apply(
+        [{"name": "默认", "rule_string": "A"}],
+        expected_rule_groups=[],
+        custom_rules=[{"id": "A", "name": "规则 A"}],
+        expected_custom_rules=[],
+    )
+
+    assert len(analysis_threads) == 1
+    assert analysis_threads[0] != loop_thread
+    unit_of_work.commit.assert_awaited_once_with()
+    assert result.diagnostics.complete is True
 
 
 def test_legacy_oversized_regex_survives_rule_rename_as_unknown() -> None:
@@ -49,10 +99,51 @@ def test_legacy_oversized_regex_survives_rule_rename_as_unknown() -> None:
         custom_rules=renamed,
         rule_id_mapping={"OLD": "NEW"},
         group_name_mapping={},
+        check_only=True,
     )
 
     assert result.complete is False
     assert result.unknowns
+
+
+def test_changed_oversized_regex_is_saved_as_unknown() -> None:
+    """
+    正则分析长度预算表示未知可保存，不是自定义规则字段的拒绝上限。
+    """
+    previous = [{"id": "A", "name": "规则 A", "include": "x"}]
+    changed = [{"id": "A", "name": "规则 A", "include": "y" * 4097}]
+    groups = [{"name": "默认", "rule_string": "A"}]
+
+    result = filtering.RuleAnalysisService().validate_changes(
+        previous_groups=groups,
+        previous_custom_rules=previous,
+        rule_groups=groups,
+        custom_rules=changed,
+    )
+
+    assert result.complete is False
+    assert result.unknowns
+
+
+def test_renamed_historical_conflict_does_not_mask_a_second_occurrence() -> None:
+    """
+    改名和优先级移动沿用相同证据，复制出的新冲突仍拒绝保存。
+    """
+    service = filtering.RuleAnalysisService()
+    before = [{"id": "A", "name": "版本", "conflict_groups": ["resolution"]}]
+    after = [dict(before[0], id="B")]
+    values = dict(
+        previous_groups=[{"name": "旧组", "rule_string": "A & 4K > 720P"}],
+        previous_custom_rules=before,
+        custom_rules=after,
+        rule_id_mapping={"A": "B"},
+        group_name_mapping={"旧组": "新组"},
+    )
+    moved = service.validate_changes(rule_groups=[{"name": "新组", "rule_string": "720P > 4K & B"}], **values)
+    assert [(item.legacy, item.priority) for item in moved.conflicts] == [(True, 2)]
+    with pytest.raises(RuleConflictValidationError) as rejected:
+        service.validate_changes(rule_groups=[{"name": "新组", "rule_string": "4K & B > B & 4K"}], **values)
+    assert [item.legacy for item in rejected.value.analysis.conflicts] == [True, False]
 
 
 def test_truncated_legacy_declared_conflicts_do_not_block_removing_a_member() -> None:
@@ -335,7 +426,8 @@ async def test_independent_sqlite_scopes_reject_rule_snapshot_conflict(tmp_path)
             async with AsyncSession(engine) as session:
                 service = AsyncRuleGroupMutationService(
                     SessionSystemConfigurationRepository(session), SessionSubscriptionRepository(session),
-                    SqlAlchemyAsyncUnitOfWork(session), AsyncMock())
+                    SqlAlchemyAsyncUnitOfWork(session), AsyncMock(),
+                    analysis=filtering.RuleAnalysisService())
                 arrived += 1
                 if arrived == 2:
                     ready.set()
@@ -354,3 +446,176 @@ async def test_independent_sqlite_scopes_reject_rule_snapshot_conflict(tmp_path)
             assert len(row.value) == 1
     finally:
         await engine.dispose()
+
+
+def test_mutation_rejects_new_conflict_before_staging_or_publishing(db) -> None:
+    """
+    新增确定互斥项时事务整体拒绝，配置和提交后发布器均保持原状。
+    """
+    db.watermark(SystemConfig)
+    groups = [{"name": "default", "rule_string": "A"}]
+    custom_rules = [
+        {"id": "A", "name": "Rule A", "conflict_groups": ["edition"]},
+        {"id": "B", "name": "Rule B", "conflict_groups": ["edition"]},
+    ]
+    db.add(
+        SystemConfig(key=SystemConfigKey.UserFilterRuleGroups.value, value=groups),
+        SystemConfig(key=SystemConfigKey.CustomFilterRules.value, value=custom_rules[:1]),
+    )
+    published = []
+
+    async def publish(changes) -> None:
+        """
+        记录只有提交完成后才允许发布的配置快照。
+        """
+        published.append(changes)
+
+    async def execute() -> None:
+        """
+        使用真实异步 Session 事务测试保存拒绝边界。
+        """
+        from app.db.session import async_session_scope
+
+        async with async_session_scope() as session:
+            service = AsyncRuleGroupMutationService(
+                SessionSystemConfigurationRepository(session),
+                SessionSubscriptionRepository(session),
+                SqlAlchemyAsyncUnitOfWork(session),
+                publish,
+                analysis=filtering.RuleAnalysisService(),
+            )
+            with pytest.raises(RuleConflictValidationError):
+                await service.apply(
+                    [{"name": "default", "rule_string": "A & B"}],
+                    expected_rule_groups=groups,
+                    custom_rules=custom_rules,
+                    expected_custom_rules=custom_rules[:1],
+                )
+
+    asyncio.run(execute())
+    db.session.expire_all()
+    assert db.session.query(SystemConfig).filter_by(
+        key=SystemConfigKey.UserFilterRuleGroups.value
+    ).one().value == groups
+    assert db.session.query(SystemConfig).filter_by(
+        key=SystemConfigKey.CustomFilterRules.value
+    ).one().value == custom_rules[:1]
+    assert published == []
+
+
+def test_mutation_preserves_preexisting_conflicts_when_unrelated_group_is_added(db) -> None:
+    """
+    旧配置已有的确定冲突标为历史问题，不阻止用户保存无关的新规则组。
+    """
+    db.watermark(SystemConfig)
+    groups = [{"name": "legacy", "rule_string": "A & B"}]
+    custom_rules = [
+        {"id": "A", "name": "Rule A", "conflict_groups": ["edition"]},
+        {"id": "B", "name": "Rule B", "conflict_groups": ["edition"]},
+    ]
+    db.add(
+        SystemConfig(key=SystemConfigKey.UserFilterRuleGroups.value, value=groups),
+        SystemConfig(key=SystemConfigKey.CustomFilterRules.value, value=custom_rules),
+    )
+    published = []
+
+    async def publish(changes) -> None:
+        """
+        记录成功事务的提交后配置快照。
+        """
+        published.append(changes)
+
+    async def execute() -> object:
+        """
+        在事务快照内比较旧规则组和目标规则组。
+        """
+        from app.db.session import async_session_scope
+
+        async with async_session_scope() as session:
+            service = AsyncRuleGroupMutationService(
+                SessionSystemConfigurationRepository(session),
+                SessionSubscriptionRepository(session),
+                SqlAlchemyAsyncUnitOfWork(session),
+                publish,
+                analysis=filtering.RuleAnalysisService(),
+            )
+            return await service.apply(
+                [*groups, {"name": "new", "rule_string": "720P"}],
+                expected_rule_groups=groups,
+                custom_rules=custom_rules,
+                expected_custom_rules=custom_rules,
+            )
+
+    result = asyncio.run(execute())
+    assert result.diagnostics is not None
+    assert result.diagnostics.conflicts
+    assert all(item.legacy for item in result.diagnostics.conflicts)
+    assert len(published) == 1
+
+
+@pytest.mark.asyncio
+async def test_draft_check_and_rejected_save_share_bounded_analysis_cache(db, monkeypatch) -> None:
+    """
+    未修改的完整草稿在事务重验时复用手动检查结果，且冲突保存不写配置。
+    """
+    from app.runtime.cache import CacheProxy, MemoryBackend
+
+    monkeypatch.setattr(MemoryBackend, "_region_caches", {})
+    monkeypatch.setattr(SystemConfigOper, "_instances", {})
+    db.watermark(SystemConfig, Subscribe)
+    groups = [{"name": "默认", "rule_string": "A"}]
+    definitions = [
+        {"id": "A", "name": "规则 A", "conflict_groups": ["edition"]},
+        {"id": "B", "name": "规则 B", "conflict_groups": ["edition"]},
+    ]
+    db.add(
+        SystemConfig(key=SystemConfigKey.UserFilterRuleGroups.value, value=groups),
+        SystemConfig(key=SystemConfigKey.CustomFilterRules.value, value=definitions),
+    )
+    config = SystemConfigOper()
+    config.load_snapshot(db.session)
+    system_service = SystemConfigService(
+        config,
+        async_executor=SimpleNamespace(run=asyncio.to_thread),
+    )
+    monkeypatch.setattr(filtering, "get_configured_system_config", lambda: system_service)
+    analyzer = filtering.RuleAnalysisService(
+        CacheProxy(MemoryBackend(cache_type="lru", maxsize=16), region="rule-draft-integration-test")
+    )
+    calls = 0
+    original_analyze = filtering.analyze_rule_conflicts
+
+    def counted_analyze(**kwargs):
+        """
+        统计未命中有界缓存后实际执行的纯领域推导次数。
+        """
+        nonlocal calls
+        calls += 1
+        return original_analyze(**kwargs)
+
+    monkeypatch.setattr(filtering, "analyze_rule_conflicts", counted_analyze)
+    scope = partial(composition.async_rule_group_mutation_scope, config.publish_many, analyzer)
+    service = filtering.FilterRuleService(None, scope, AsyncMock(), analyzer)
+    payload = RuleDraftRequest(
+        revision=service.get_draft_state().revision,
+        custom_rules=[
+            CustomRuleDraft(original_id="A", id="A", name="规则 A", conflict_groups=["edition"]),
+            CustomRuleDraft(original_id="B", id="B", name="规则 B", conflict_groups=["edition"]),
+        ],
+        rule_groups=[
+            FilterRuleGroupDraft(original_name="默认", name="默认", rule_string="A & B")
+        ],
+    )
+
+    checked = service.check_draft(payload)
+    assert len(checked.conflicts) == 1
+    assert checked.conflicts[0].legacy is False
+    assert calls == 2
+    with pytest.raises(RuleConflictValidationError) as error:
+        await service.save_draft(RuleDraftSaveRequest(revision=payload.revision, rule_groups=payload.rule_groups))
+    assert len(error.value.analysis.conflicts) == 1
+    assert calls == 2
+    db.session.expire_all()
+    assert db.session.query(SystemConfig).filter_by(
+        key=SystemConfigKey.UserFilterRuleGroups.value
+    ).one().value == groups

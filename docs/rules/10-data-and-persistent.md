@@ -423,6 +423,19 @@ directly through `SystemConfig` (for example under a `plugin.<PluginId>` key) is
 unsupported: such a key is an ordinary, unrelated `SystemConfig` row that the plugin
 configuration channel neither reads nor writes.
 
+Custom filter rules and user filter-rule groups use one short UoW for each
+independent batch save. On PostgreSQL, the configuration adapter takes a fixed,
+transaction-scoped advisory lock before reading either key. FOR UPDATE cannot
+lock a row that does not exist yet, so this lock protects first-time inserts
+and makes every host worker acquire the two-rule snapshot in a fixed order.
+SQLite keeps its existing write-lock acquisition path.
+
+The transaction reads both collections under the lock, checks the submitted
+revision, and validates the actual state formed by the submitted collection and
+the currently stored other collection. The write includes any necessary rule ID
+or group name reference changes. An analysis rejection rolls back all staged
+writes. Config-change events publish only after the UoW commits.
+
 ---
 
 ## UserConfig — Per-User Configuration

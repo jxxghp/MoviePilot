@@ -2549,7 +2549,7 @@
       "type": "object"
     },
     "FilterRuleGroupDraft": {
-      "description": "一条完整规则组；original_name 用于识别更新或删除前的原始记录。",
+      "description": "一条完整规则组；original_name 用于原子迁移引用。",
       "properties": {
         "category": {
           "anyOf": [
@@ -3686,6 +3686,43 @@
         "rule_groups"
       ],
       "title": "RuleDraftRequest",
+      "type": "object"
+    },
+    "RuleDraftSaveRequest": {
+      "additionalProperties": false,
+      "description": "独立批量保存请求；revision 对应双配置快照，且 custom_rules 与 rule_groups 恰选其一。",
+      "maxProperties": 2,
+      "minProperties": 2,
+      "properties": {
+        "custom_rules": {
+          "description": "自定义规则及顺序；与 rule_groups 恰选一个，空列表用于清空",
+          "items": {
+            "$ref": "#/$defs/CustomRuleDraft"
+          },
+          "maxItems": 1000,
+          "title": "Custom Rules",
+          "type": "array"
+        },
+        "revision": {
+          "description": "读取完整规则快照时取得的内容版本",
+          "minLength": 1,
+          "title": "Revision",
+          "type": "string"
+        },
+        "rule_groups": {
+          "description": "优先级规则组及顺序；与 custom_rules 恰选一个，空列表用于清空",
+          "items": {
+            "$ref": "#/$defs/FilterRuleGroupDraft"
+          },
+          "maxItems": 1000,
+          "title": "Rule Groups",
+          "type": "array"
+        }
+      },
+      "required": [
+        "revision"
+      ],
+      "title": "RuleDraftSaveRequest",
       "type": "object"
     },
     "Site-Input": {
@@ -8690,6 +8727,27 @@
         "body"
       ],
       "title": "filter.draft.check",
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "按 revision 独立批量保存完整自定义规则或规则组之一，并在事务中校验实际生效配置。请求方法：POST；路径：/api/v1/rule/draft/save。操作效果：reversible_write；身份范围：admin。所需角色：system_admin。",
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/RuleDraftSaveRequest",
+          "description": "filter.draft.save 的请求内容。按 revision 独立批量保存完整自定义规则或规则组之一，并在事务中校验实际生效配置。严格使用下列类型和字段。"
+        },
+        "operation_id": {
+          "const": "filter.draft.save",
+          "description": "白名单中的精确操作标识，用于选择对应 oneOf 分支。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation_id",
+        "body"
+      ],
+      "title": "filter.draft.save",
       "type": "object"
     },
     {
@@ -17634,6 +17692,7 @@
         "filter.custom.update",
         "filter.draft",
         "filter.draft.check",
+        "filter.draft.save",
         "filter.group.add",
         "filter.group.delete",
         "filter.group.update",

@@ -7,6 +7,7 @@ from collections.abc import Mapping
 
 import pytest
 
+from app.application.filtering import RuleAnalysisService
 from app.application.rules import (
     AsyncRuleGroupMutationService,
     RuleGroupMutationConflictError,
@@ -16,6 +17,7 @@ from app.application.site.mutation import SyncSiteReferenceMutationService
 from app.db.adapters.configuration import SessionSystemConfigurationRepository
 from app.db.adapters.subscription import SessionSubscriptionRepository
 from app.db.models.subscribe import Subscribe
+from app.db.models.subscribeactivity import SubscribeActivity
 from app.db.models.systemconfig import SystemConfig
 from app.db.oper.systemconfig import SystemConfigOper
 from app.db.session import SessionFactory
@@ -29,6 +31,18 @@ _INITIAL_RULE_GROUPS = [
     {"name": "old", "rule_string": "1080P"},
 ]
 _INITIAL_CUSTOM_RULES = [{"id": "OLD", "name": "旧规则", "include": "old"}]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_reference_changes(db, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    隔离跨表提交发布的配置快照和更新订阅引用时写入的活动记录。
+
+    :param db: 在用例结束时按主键水位回收订阅活动的临时数据库
+    :param monkeypatch: 在用例结束时恢复原配置单例注册表的夹具
+    """
+    monkeypatch.setattr(SystemConfigOper, "_instances", {})
+    db.watermark(SubscribeActivity)
 
 
 def _seed_references(db) -> int:
@@ -103,6 +117,7 @@ def test_rule_group_prune_commits_all_references_and_publishes_after_commit(db) 
             subscriptions=SessionSubscriptionRepository(session),
             unit_of_work=SqlAlchemyUnitOfWork(session),
             publish=published.append,
+            analysis=RuleAnalysisService(),
         )
         result = service.apply(
             [{"name": "keep", "rule_string": "4K"}],
@@ -166,6 +181,7 @@ def test_rule_group_stage_failure_rolls_back_every_table(db, failure: str) -> No
             subscriptions=subscriptions,
             unit_of_work=SqlAlchemyUnitOfWork(session),
             publish=published.append,
+            analysis=RuleAnalysisService(),
         )
         with pytest.raises(RuntimeError, match=f"{failure} stage failed"):
             service.apply(
@@ -219,6 +235,7 @@ def test_combined_custom_rule_stage_failure_rolls_back_both_definitions(db) -> N
             subscriptions=SessionSubscriptionRepository(session),
             unit_of_work=SqlAlchemyUnitOfWork(session),
             publish=published.append,
+            analysis=RuleAnalysisService(),
         )
         with pytest.raises(RuntimeError, match="custom rule stage failed"):
             service.apply(
@@ -332,6 +349,7 @@ def test_async_rule_group_path_commits_real_database_transaction(db) -> None:
             subscriptions=SessionSubscriptionRepository(session),
             unit_of_work=SqlAlchemyAsyncUnitOfWork(session),
             publish=publish,
+            analysis=RuleAnalysisService(),
         )
         await service.apply(
             [
@@ -350,6 +368,58 @@ def test_async_rule_group_path_commits_real_database_transaction(db) -> None:
     ]
     db.session.expire_all()
     assert db.session.get(Subscribe, subscribe_id).filter_groups == ["new", "keep"]
+
+
+def test_sync_rule_group_renames_apply_simultaneously_by_original_identity(db) -> None:
+    """
+    批量规则组互换名称时，全局和订阅引用各按旧身份映射一次。
+    """
+    db.watermark(SystemConfig, Subscribe)
+    groups = [
+        {"name": "first", "rule_string": "4K"},
+        {"name": "second", "rule_string": "1080P"},
+    ]
+    db.add(
+        SystemConfig(key=SystemConfigKey.UserFilterRuleGroups.value, value=groups),
+        SystemConfig(key=SystemConfigKey.SearchFilterRuleGroups.value, value=["first", "second"]),
+        SystemConfig(key=SystemConfigKey.SubscribeFilterRuleGroups.value, value=["second"]),
+        SystemConfig(key=SystemConfigKey.BestVersionFilterRuleGroups.value, value=["first"]),
+        Subscribe(
+            name="规则组身份互换",
+            type=MediaType.TV.value,
+            media_source="themoviedb",
+            media_id="group-identity-swap",
+            filter_groups=["first", "second"],
+            sites=[],
+        ),
+    )
+    final_groups = [
+        {"name": "second", "rule_string": "4K"},
+        {"name": "first", "rule_string": "1080P"},
+    ]
+    published = []
+
+    with SessionFactory() as session:
+        service = SyncRuleGroupMutationService(
+            configuration=SessionSystemConfigurationRepository(session),
+            subscriptions=SessionSubscriptionRepository(session),
+            unit_of_work=SqlAlchemyUnitOfWork(session),
+            publish=published.append,
+            analysis=RuleAnalysisService(),
+        )
+        service.apply(
+            final_groups,
+            expected_rule_groups=groups,
+            group_name_mapping={"first": "second", "second": "first"},
+        )
+
+    assert _config_value(db, SystemConfigKey.SearchFilterRuleGroups) == ["second", "first"]
+    assert _config_value(db, SystemConfigKey.SubscribeFilterRuleGroups) == ["first"]
+    assert _config_value(db, SystemConfigKey.BestVersionFilterRuleGroups) == ["second"]
+    db.session.expire_all()
+    subscription = db.session.query(Subscribe).filter_by(name="规则组身份互换").one()
+    assert subscription.filter_groups == ["second", "first"]
+    assert len(published) == 1
 
 
 def test_async_scope_serializes_writes_without_blocking_event_loop(db, monkeypatch) -> None:
