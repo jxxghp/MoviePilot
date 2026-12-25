@@ -221,6 +221,7 @@ class MTorrentSpider:
             status = result.get('status')
             if not isinstance(status, dict):
                 status = {}
+            discount = str(status.get("discount") or "")
             torrent = {
                 'title': result.get('name'),
                 'description': result.get('smallDescr'),
@@ -230,8 +231,8 @@ class MTorrentSpider:
                 'seeders': int(status.get("seeders") or '0'),
                 'peers': int(status.get("leechers") or '0'),
                 'grabs': int(status.get("timesCompleted") or '0'),
-                'downloadvolumefactor': self.__get_downloadvolumefactor(status.get("discount")),
-                'uploadvolumefactor': self.__get_uploadvolumefactor(status.get("discount")),
+                'downloadvolumefactor': self.__get_downloadvolumefactor(discount),
+                'uploadvolumefactor': self.__get_uploadvolumefactor(discount),
                 'page_url': self._pageurl % (self._url, result.get('id')),
                 'imdbid': self.__find_imdbid(result.get('imdb')),
                 'labels': labels,
