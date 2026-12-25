@@ -1244,6 +1244,18 @@ def test_channel_tokens_accept_percent_encoded_path(channel_authorization, monke
     with pytest.raises(HTTPException) as error:
         access.verify_token(other, Response(), "token", None, None)
     assert error.value.status_code == 403
+    missing_path = TokenPayload(
+        sub=user.id,
+        username=user.name,
+        super_user=False,
+        agent_authorization_id=member.id,
+        agent_operation="filter.group.update",
+        agent_method="PUT",
+    )
+    monkeypatch.setattr(access, "_decode_or_http_error", lambda *_: missing_path)
+    with pytest.raises(HTTPException) as error:
+        access.verify_token(valid, Response(), "token", None, None)
+    assert error.value.status_code == 403
 
 
 @pytest.mark.parametrize(
