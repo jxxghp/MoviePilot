@@ -286,6 +286,80 @@ class AgentPolicyMiddleware(AgentMiddleware):
             )
         return True, result
 
+    def _missing_channel_authorization_error(
+        self, tool: Any, arguments: dict[str, Any],
+    ) -> str | None:
+        """
+        生成没有有效渠道授权身份时的操作提示。
+        """
+        from app.agent.policy.api import API_UNBOUND_READ_OPERATIONS
+        from app.domain.authorization import CHANNEL_OPERATION_SCOPES
+
+        operation_id = arguments.get("operation_id") if isinstance(tool, MoviePilotApiTool) else None
+        if (
+            isinstance(tool, MoviePilotApiTool)
+            and operation_id in API_UNBOUND_READ_OPERATIONS
+        ) or getattr(tool, "name", "") in {"send_message", "send_voice_message"}:
+            return None
+
+        status_messages = {
+            "pending": "渠道授权申请正在等待网页管理员审批，审批完成后请重新发送要执行的操作。",
+            "rejected": "渠道授权申请未通过，请联系网页管理员重新审核。",
+            "disabled": "渠道授权已停用，请联系网页管理员恢复后再试。",
+            "approved": "渠道授权身份未能加载，可能已失效；请重新发送操作，仍失败时联系网页管理员核对授权。",
+        }
+        status_message = status_messages.get(
+            self.context.agent_context.get("channel_authorization_status"),
+        )
+        if status_message:
+            return status_message
+
+        if is_plugin_agent_tool(tool):
+            required_scopes = get_tool_required_channel_scopes(tool)
+            if required_scopes:
+                scope_text = "、".join(required_scopes)
+                return (
+                    f"当前插件工具需要已批准的渠道能力“{scope_text}”，当前会话尚未完成渠道授权。"
+                    "请发送“申请使用”，由网页管理员批准后重新发送要执行的操作。"
+                )
+            return (
+                "此插件工具需要渠道管理员授权，当前会话尚未完成渠道授权。"
+                "请发送“申请使用”，由网页管理员批准后重新发送要执行的操作。"
+            )
+
+        scope = CHANNEL_OPERATION_SCOPES.get(str(operation_id)) if operation_id else None
+        if scope:
+            return (
+                f"当前操作需要已批准的渠道能力“{scope}”，当前会话尚未完成渠道授权。"
+                "请发送“申请使用”，由网页管理员批准后重新发送要执行的操作。"
+            )
+        return "此操作需要渠道授权，请发送“申请使用”，由网页管理员批准后重新发送要执行的操作。"
+
+    @staticmethod
+    def _authorized_channel_tool_error(tool: Any, user: Any) -> str | None:
+        """
+        检查已授权渠道成员调用扩展工具时的额外能力要求。
+        """
+        if user.is_superuser:
+            return None
+        if isinstance(tool, McpExternalTool):
+            return "此扩展工具需要渠道管理员授权。"
+        if not is_plugin_agent_tool(tool):
+            return None
+        required_scopes = get_tool_required_channel_scopes(tool)
+        if not required_scopes:
+            return "此插件工具需要渠道管理员授权。"
+        missing_scopes = [
+            scope for scope in required_scopes
+            if user.permissions.get(scope) is not True
+        ]
+        if missing_scopes:
+            return (
+                f"当前渠道成员没有插件工具所需的渠道能力“{'、'.join(missing_scopes)}”，"
+                "请联系网页管理员调整渠道授权后重试。"
+            )
+        return None
+
     async def _channel_authorization_error(self, tool: Any, arguments: dict[str, Any]) -> str | None:
         """
         所有本地工具和子代理调用前复核渠道状态，覆盖记忆和外部 MCP 等非基础工具。
@@ -293,40 +367,7 @@ class AgentPolicyMiddleware(AgentMiddleware):
         identity = self.context.agent_context.get("authorization_id")
         if not isinstance(identity, str) or not identity:
             if self.context.agent_context.get("channel_authorization_required") is True:
-                from app.agent.policy.api import API_UNBOUND_READ_OPERATIONS
-                from app.domain.authorization import CHANNEL_OPERATION_SCOPES
-
-                operation_id = arguments.get("operation_id") if isinstance(tool, MoviePilotApiTool) else None
-                public_operation = isinstance(tool, MoviePilotApiTool) and operation_id in API_UNBOUND_READ_OPERATIONS
-                if not public_operation and getattr(tool, "name", "") not in {"send_message", "send_voice_message"}:
-                    status = self.context.agent_context.get("channel_authorization_status")
-                    if status == "pending":
-                        return "渠道授权申请正在等待网页管理员审批，审批完成后请重新发送要执行的操作。"
-                    if status == "rejected":
-                        return "渠道授权申请未通过，请联系网页管理员重新审核。"
-                    if status == "disabled":
-                        return "渠道授权已停用，请联系网页管理员恢复后再试。"
-                    if status == "approved":
-                        return "渠道授权身份未能加载，可能已失效；请重新发送操作，仍失败时联系网页管理员核对授权。"
-                    if is_plugin_agent_tool(tool):
-                        required_scopes = get_tool_required_channel_scopes(tool)
-                        if required_scopes:
-                            scope_text = "、".join(required_scopes)
-                            return (
-                                f"当前插件工具需要已批准的渠道能力“{scope_text}”，当前会话尚未完成渠道授权。"
-                                "请发送“申请使用”，由网页管理员批准后重新发送要执行的操作。"
-                            )
-                        return (
-                            "此插件工具需要渠道管理员授权，当前会话尚未完成渠道授权。"
-                            "请发送“申请使用”，由网页管理员批准后重新发送要执行的操作。"
-                        )
-                    scope = CHANNEL_OPERATION_SCOPES.get(str(operation_id)) if operation_id else None
-                    if scope:
-                        return (
-                            f"当前操作需要已批准的渠道能力“{scope}”，当前会话尚未完成渠道授权。"
-                            "请发送“申请使用”，由网页管理员批准后重新发送要执行的操作。"
-                        )
-                    return "此操作需要渠道授权，请发送“申请使用”，由网页管理员批准后重新发送要执行的操作。"
+                return self._missing_channel_authorization_error(tool, arguments)
             return None
         from app.application.security.authorization import get_channel_authorization
 
@@ -341,22 +382,7 @@ class AgentPolicyMiddleware(AgentMiddleware):
                 scope for scope in AUTHORIZATION_SCOPES
                 if user.permissions.get(scope) is True
             )
-            if not user.is_superuser and isinstance(tool, McpExternalTool):
-                return "此扩展工具需要渠道管理员授权。"
-            if not user.is_superuser and is_plugin_agent_tool(tool):
-                required_scopes = get_tool_required_channel_scopes(tool)
-                if not required_scopes:
-                    return "此插件工具需要渠道管理员授权。"
-                missing_scopes = [
-                    scope for scope in required_scopes
-                    if user.permissions.get(scope) is not True
-                ]
-                if missing_scopes:
-                    return (
-                        f"当前渠道成员没有插件工具所需的渠道能力“{'、'.join(missing_scopes)}”，"
-                        "请联系网页管理员调整渠道授权后重试。"
-                    )
-            return None
+            return self._authorized_channel_tool_error(tool, user)
         except PermissionError as error:
             state = self.context.agent_context.setdefault("execution_identity_error", {})
             if isinstance(state, dict):

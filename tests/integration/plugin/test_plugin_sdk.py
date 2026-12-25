@@ -64,9 +64,12 @@ def test_sdk_exports_canonical_plugin_interfaces():
     from app.application.rss import RssHelper as CanonicalRssHelper
 
     # 此用例覆盖运行时惰性导出，静态检查无法解析该公开入口。
+    # pylint: disable=import-error,no-name-in-module
     from app.application.site.sites import (
-        SitesHelper as CanonicalSitesHelper,  # pylint: disable=import-error,no-name-in-module
+        SitesHelper as CanonicalSitesHelper,
     )
+
+    # pylint: enable=import-error,no-name-in-module
     from app.foundation.crypto import CryptoJsUtils
     from app.foundation.text import convert as canonical_convert
     from app.runtime.cache import Cache as CanonicalCache
