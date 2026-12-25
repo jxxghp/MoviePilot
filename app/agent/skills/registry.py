@@ -1137,7 +1137,7 @@ class SkillHelper(metaclass=WeakSingleton):
 
         for kwargs in strategies:
             try:
-                response = RequestUtils(headers=headers, **kwargs).post_res(
+                response = RequestUtils(headers=headers, verify=True, **kwargs).post_res(
                     url=f"{deployment_url.rstrip('/')}/api/query",
                     json=payload,
                     raise_exception=True,
@@ -1168,7 +1168,7 @@ class SkillHelper(metaclass=WeakSingleton):
 
         for kwargs, target_url in strategies:
             try:
-                response = RequestUtils(**kwargs).get_res(
+                response = RequestUtils(verify=True, **kwargs).get_res(
                     url=target_url,
                     params=params,
                     raise_exception=True,
@@ -1209,7 +1209,7 @@ class SkillHelper(metaclass=WeakSingleton):
 
         for target_url, kwargs in strategies:
             try:
-                response = RequestUtils(**kwargs).get_res(
+                response = RequestUtils(verify=True, **kwargs).get_res(
                     url=target_url,
                     raise_exception=True,
                 )

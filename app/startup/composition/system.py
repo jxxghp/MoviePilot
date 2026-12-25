@@ -326,12 +326,13 @@ class _PluginMarketAdapter(PluginMarketPort):
         :param bypass_proxy: 是否跳过部署代理，供镜像站出口使用
         """
         if headers:
-            return AsyncRequestUtils(headers=headers, proxies=proxies, timeout=30)
+            return AsyncRequestUtils(headers=headers, proxies=proxies, timeout=30, verify=True)
         return AsyncRequestUtils(
             ua=self._settings.get("USER_AGENT"),
             proxies=None if bypass_proxy else proxies,
             timeout=30,
             accept_type="text/plain,*/*",
+            verify=True,
         )
 
 
@@ -477,6 +478,7 @@ class _ReleaseCatalogAdapter(ReleaseCatalogPort):
                 response = await AsyncRequestUtils(
                     proxies=self._settings.get("PROXY"),
                     headers=self._settings.get("GITHUB_HEADERS"),
+                    verify=True,
                 ).get_res(self._RELEASES_URL)
             except Exception:
                 response = None

@@ -128,7 +128,7 @@ def test_modified_builtin_skills_have_incremented_versions() -> None:
         "browser-use": "4",
         "command-dispatch": "2",
         "database-operation": "24",
-        "feedback-issue": "12",
+        "feedback-issue": "13",
         "anysearch": "3",
         "moviepilot-api": "88",
         "moviepilot-update": "7",
@@ -137,7 +137,7 @@ def test_modified_builtin_skills_have_incremented_versions() -> None:
         "generate-identifiers": "4",
         "create-moviepilot-plugin": "7",
         "create-moviepilot-skill": "3",
-        "publish-moviepilot-plugin": "6",
+        "publish-moviepilot-plugin": "7",
         "downloader-operation": "3",
         "mediaserver-operation": "4",
     }

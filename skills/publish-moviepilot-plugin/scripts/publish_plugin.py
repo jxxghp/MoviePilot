@@ -15,7 +15,9 @@ import re
 import sys
 import urllib.error
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
 
@@ -602,11 +604,13 @@ def build_proxy_config(proxy: str = "") -> Optional[dict[str, str]]:
     return {"http": proxy, "https": proxy}
 
 
-def load_request_utils_class() -> type:
+def load_request_utils_class() -> Callable[..., Any]:
     """
     加载 MoviePilot RequestUtils，仓库外运行时返回兼容实现。
 
-    :return: RequestUtils 类
+    请求携带 GitHub Token，宿主客户端必须显式校验证书；兼容实现使用 urllib，默认已校验。
+
+    :return: 构造请求客户端的可调用对象
     """
     try:
         root = _find_project_root()
@@ -615,7 +619,7 @@ def load_request_utils_class() -> type:
         # 仅在项目目录已定位后加载宿主网络实现，仓库外运行时允许后续回退。
         from app.adapters.network.http import RequestUtils  # pylint: disable=import-outside-toplevel
 
-        return RequestUtils
+        return partial(RequestUtils, verify=True)
     except Exception:
         return FallbackRequestUtils
 

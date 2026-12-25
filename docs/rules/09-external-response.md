@@ -23,6 +23,13 @@ are forbidden.
 - User-Agent headers
 - Retry logic
 
+`RequestUtils` does not verify certificates by default so that self-signed downloaders and media
+servers on a LAN keep working. Requests that download code (plugins, skills, site resources,
+application updates) or carry a GitHub token must pass `verify=True` explicitly. Do not add a switch
+to disable it: private mirrors and TLS-inspecting proxies declare their CA through the standard
+environment variables described in `docs/development-setup.md`. `tests/integration/network/test_code_download_tls.py`
+covers each entry against an untrusted loopback server; add new entries there.
+
 The shared asynchronous transport tracks consecutive `PoolTimeout` failures per
 event loop and configuration. After three failures it replaces that pool for
 subsequent requests and logs the recovery. Responses and other request errors
