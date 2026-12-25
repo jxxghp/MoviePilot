@@ -27,6 +27,7 @@ from app.domain.authorization import (
     AUTHORIZATION_SCOPES,
     CHANNEL_OPERATION_SCOPES,
     CHANNEL_PUBLIC_OPERATIONS,
+    linked_account_allows_scope,
     normalize_authorization_scopes,
 )
 from app.schemas.channel import InteractionPolicy
@@ -734,14 +735,7 @@ class ChannelAuthorizationService:
             admin = grant is None and member.role == "admin" and (linked is None or linked.is_superuser)
             scopes = set(grant.scopes if grant else AUTHORIZATION_SCOPES if admin else member.scopes)
             if linked is not None and not linked.is_superuser:
-                scopes = {
-                    scope
-                    for scope in scopes
-                    if scope == "agent_chat" or linked.permissions.get(
-                        "subscribe" if scope == "schedule" else "manage" if scope == "download" else scope
-                    )
-                    is True
-                }
+                scopes = {scope for scope in scopes if linked_account_allows_scope(linked.permissions, scope)}
             if grant is not None and "schedule" not in scopes:
                 raise PermissionError("关联账号没有定时任务权限")
             if capability and not admin and capability not in scopes:
@@ -829,6 +823,8 @@ class ChannelAuthorizationService:
     ) -> UserSnapshot:
         """
         为已准入的本次操作取得独立业务归属，保留成员原审批状态。
+
+        关联网页账号时与审批成员共用相同的能力约束，事件授权不能扩大账号权限。
         """
         sender_id = channel_platform.resolve_actor_ids(channel, sender_id, provider=config.type)[0]
         with self._scope() as transaction:
@@ -839,9 +835,10 @@ class ChannelAuthorizationService:
             if not user or not user.is_active or user.notification_identity != member.user_identity:
                 raise PermissionError("渠道成员关联的账号不存在或已停用")
             if member.linked_user_id is not None:
-                permission = {"search": "search", "subscribe": "subscribe", "download": "manage"}[capability]
                 linked = transaction.user(member.linked_user_id)
-                if not linked or not linked.is_active or not (linked.is_superuser or linked.permissions.get(permission) is True):
+                if not linked or not linked.is_active or not (
+                    linked.is_superuser or linked_account_allows_scope(linked.permissions, capability)
+                ):
                     raise PermissionError("关联账号没有此操作的授权")
             transaction.commit()
             return replace(

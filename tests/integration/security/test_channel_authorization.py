@@ -165,6 +165,38 @@ def test_library_exists_requires_explicit_scope_but_channel_admin_needs_no_web_b
     assert service.authorize_operation(admin.id, "library.exists").is_superuser
 
 
+@pytest.mark.parametrize(
+    ("permissions", "allowed"),
+    [
+        ({"discovery": True}, True),
+        ({"search": True, "features": {"search.resource": False}}, False),
+        ({"library": True}, False),
+    ],
+)
+def test_bound_library_scope_respects_web_operation(channel_authorization, db, permissions, allowed):
+    """
+    准入规则和正式审批都应按关联账号的库存查询权限收窄媒体库能力。
+    """
+    service, configs, _ = channel_authorization
+    local = db.add(User(name="bound-library", is_active=True, is_superuser=False, permissions=permissions))
+    code, _ = service.create_binding(local.id)
+    member = service.bind("Telegram", "机器人A", "42", "成员", code)
+    configs[0].interaction_policy = InteractionPolicy(
+        connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=1,
+        admission="rules", admission_rules=(AdmissionRule(kind="user", target="42", scopes=("library",)),),
+    )
+    with scoped_admission(AdmissionProof("telegram-a", 1, "42", None, time.time() + 30)):
+        if allowed:
+            actor = service.resolve_operation("Telegram", "机器人A", "42", "library.exists")
+            assert actor.id == local.id and actor.authorization_id is None
+        else:
+            with pytest.raises(PermissionError, match="关联账号"):
+                service.resolve_operation("Telegram", "机器人A", "42", "library.exists")
+
+    service.update(member.id, status="approved", role="member", scopes=("library",), reviewer_id=1)
+    assert service.principal(member.id).permissions["library"] is allowed
+
+
 @pytest.mark.parametrize("entry", ["selection", "automatic", "api", "trusted"])
 def test_download_revoked_during_preparation_is_never_submitted(channel_authorization, monkeypatch, entry):
     """
@@ -2482,19 +2514,19 @@ def test_approved_member_agent_chat_follows_live_scope(channel_authorization, mo
         assert agent.call_args.kwargs["is_channel_admin"] is False
 
 
-def test_admission_rule_scopes_accept_agent_chat_up_to_five():
+def test_admission_rule_scopes_accept_all_channel_capabilities():
     """
-    准入规则作用域接受 agent_chat，五项上限后拒绝超长声明。
+    准入规则可同时选择助手对话和媒体库等六项能力，仍拒绝超长声明。
     """
     rule = AdmissionRule(
         kind="user", target="person-alice",
-        scopes=("search", "subscribe", "download", "schedule", "agent_chat"),
+        scopes=("search", "subscribe", "download", "schedule", "agent_chat", "library"),
     )
-    assert rule.scopes[-1] == "agent_chat"
+    assert rule.scopes[-2:] == ("agent_chat", "library")
     scheduled = AdmissionRule(kind="group", target="-100", scopes=("search", "schedule"))
     assert scheduled.scopes == ("search", "schedule")
     with pytest.raises(ValueError):
         AdmissionRule(
             kind="user", target="person-alice",
-            scopes=("search", "subscribe", "download", "schedule", "agent_chat", "agent_chat"),
+            scopes=(*rule.scopes, "agent_chat"),
         )

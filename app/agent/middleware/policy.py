@@ -32,7 +32,7 @@ from app.agent.tools.impl.api import MoviePilotApiTool
 from app.agent.tools.impl.mcp import McpExternalTool
 from app.agent.tools.result import EXECUTION_OUTCOME_KEY, ToolExecutionError, annotate_tool_result
 from app.agent.tools.tags import ToolTag
-from app.domain.authorization import AUTHORIZATION_SCOPES
+from app.domain.authorization import CHANNEL_OPERATION_SCOPES, granted_channel_scopes
 from app.schemas.types import NotificationChannel
 
 if TYPE_CHECKING:
@@ -291,9 +291,12 @@ class AgentPolicyMiddleware(AgentMiddleware):
     ) -> str | None:
         """
         生成没有有效渠道授权身份时的操作提示。
+
+        :param tool: 即将执行的工具
+        :param arguments: 工具参数，用于识别受控 API operation
+        :return: 拒绝原因；可在未绑定身份时执行的操作返回 None
         """
         from app.agent.policy.api import API_UNBOUND_READ_OPERATIONS
-        from app.domain.authorization import CHANNEL_OPERATION_SCOPES
 
         operation_id = arguments.get("operation_id") if isinstance(tool, MoviePilotApiTool) else None
         if (
@@ -335,23 +338,29 @@ class AgentPolicyMiddleware(AgentMiddleware):
         return "此操作需要渠道授权，请发送“申请使用”，由网页管理员批准后重新发送要执行的操作。"
 
     @staticmethod
-    def _authorized_channel_tool_error(tool: Any, user: Any) -> str | None:
+    def _authorized_channel_tool_error(
+        tool: Any, *, is_admin: bool, granted_scopes: tuple[str, ...],
+    ) -> str | None:
         """
         检查已授权渠道成员调用扩展工具时的额外能力要求。
+
+        声明渠道能力不会降低工具原有的管理员要求。
+
+        :param tool: 即将执行的工具
+        :param is_admin: 本次复核的渠道管理员标记
+        :param granted_scopes: 同一渠道主体的实时有效能力
+        :return: 拒绝原因；允许执行时返回 None
         """
-        if user.is_superuser:
+        if is_admin:
             return None
         if isinstance(tool, McpExternalTool):
             return "此扩展工具需要渠道管理员授权。"
         if not is_plugin_agent_tool(tool):
             return None
         required_scopes = get_tool_required_channel_scopes(tool)
-        if not required_scopes:
+        if getattr(tool, "_require_admin", getattr(tool, "require_admin", False)) or not required_scopes:
             return "此插件工具需要渠道管理员授权。"
-        missing_scopes = [
-            scope for scope in required_scopes
-            if user.permissions.get(scope) is not True
-        ]
+        missing_scopes = [scope for scope in required_scopes if scope not in granted_scopes]
         if missing_scopes:
             return (
                 f"当前渠道成员没有插件工具所需的渠道能力“{'、'.join(missing_scopes)}”，"
@@ -377,11 +386,11 @@ class AgentPolicyMiddleware(AgentMiddleware):
             capability = "schedule" if isinstance(self.context.agent_context.get("execution_user_id"), int) else None
             user = await run_agent_blocking("db", service.principal, identity, capability=capability)
             self.context.agent_context["is_admin"] = user.is_superuser
-            self.context.agent_context["channel_scopes"] = tuple(
-                scope for scope in AUTHORIZATION_SCOPES
-                if user.permissions.get(scope) is True
+            granted_scopes = granted_channel_scopes(getattr(user, "permissions", None))
+            self.context.agent_context["channel_scopes"] = granted_scopes
+            return self._authorized_channel_tool_error(
+                tool, is_admin=user.is_superuser, granted_scopes=granted_scopes,
             )
-            return self._authorized_channel_tool_error(tool, user)
         except PermissionError as error:
             state = self.context.agent_context.setdefault("execution_identity_error", {})
             if isinstance(state, dict):
@@ -405,9 +414,7 @@ class AgentPolicyMiddleware(AgentMiddleware):
             return "当前 MoviePilot 用户已停用，请联系管理员启用该用户后重试。"
         if bool(self.context.agent_context.get("is_admin")):
             return None
-        tool_source = str(getattr(tool, "_agent_tool_source", "") or "")
-        tool_name = str(getattr(tool, "name", "") or "")
-        if tool_source.startswith("plugin:") or tool_name.startswith("plugin:"):
+        if is_plugin_agent_tool(tool):
             return "此插件工具仅允许系统管理员调用。"
         if getattr(tool, "_require_admin", getattr(tool, "require_admin", False)):
             return "抱歉，您没有权限执行此操作（仅限系统管理员）。"

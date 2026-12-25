@@ -21,12 +21,20 @@ class ChannelOperationGrant:
 
     ``public`` 表示无需渠道成员身份即可使用的已审计公共资料查询。
     ``scope`` 表示批准成员需要拥有的独立渠道能力。两者不能同时存在。
+
+    :param scope: 已批准成员必须拥有的能力；公共查询不声明能力
+    :param public: 是否允许没有渠道成员身份的调用方进行公共资料查询
     """
 
     scope: ChannelScope | None = None
     public: bool = False
 
     def __post_init__(self) -> None:
+        """
+        校验公共渠道查询不会同时要求成员能力。
+
+        :raises ValueError: 同时声明公共查询和成员能力
+        """
         if self.public and self.scope is not None:
             raise ValueError("公共渠道 operation 不能同时要求成员能力")
 
@@ -85,6 +93,9 @@ CHANNEL_OPERATION_GRANTS = MappingProxyType({
 def channel_operation_grant(operation_id: str) -> ChannelOperationGrant | None:
     """
     返回固定 operation 的渠道能力声明。
+
+    :param operation_id: 宿主注册的 Agent operation 标识
+    :return: 对应声明；未向渠道注册的 operation 返回 None
     """
     return CHANNEL_OPERATION_GRANTS.get(operation_id)
 

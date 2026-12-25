@@ -114,8 +114,8 @@ from app.application.messaging.recall import RecallSession
 from app.application.plugin.runtime import get_plugin_manager
 from app.chain.agent import AgentChain
 from app.domain.authorization import (
-    AUTHORIZATION_SCOPES,
     describe_web_permissions,
+    granted_channel_scopes,
     normalize_web_permissions,
     web_permissions_signature,
 )
@@ -1107,7 +1107,8 @@ class MoviePilotAgent:
                 else normalize_web_permissions(None)
             )
         else:
-            is_admin = await self._is_system_admin_context()
+            # 渠道角色和能力必须来自同一次复核，避免撤权时仍以旧管理员身份构建目录。
+            is_admin = False if authorization_required else await self._is_system_admin_context()
             if self.execution_user_id is not None and self._is_direct_web_session():
                 execution_user = await require_execution_user(
                     self._data.users if self._data is not None else None,
@@ -1130,14 +1131,12 @@ class MoviePilotAgent:
                     channel_user = await run_agent_blocking(
                         "db", authorization.principal, authorization_id,
                     )
-                    channel_scopes = tuple(
-                        scope for scope in AUTHORIZATION_SCOPES
-                        if channel_user.permissions.get(scope) is True
-                    )
+                    is_admin = bool(channel_user.is_superuser)
+                    channel_scopes = granted_channel_scopes(getattr(channel_user, "permissions", None))
                 except PermissionError:
-                    # _is_system_admin_context 或执行前中间件会再次按当前身份报出
-                    # 真实失效原因。这里不保留过期权限，避免图目录继续暴露插件工具。
-                    channel_scopes = ()
+                    # 固定执行身份失效时必须中止任务，交互会话则保留空权限并由中间件提示。
+                    if self.authorization_id:
+                        raise
 
         terminal_scope = current_terminal_scope()
         return {
@@ -1876,8 +1875,7 @@ class MoviePilotAgent:
             return list(tools)
         granted_scopes = {
             scope for scope in channel_scopes
-            if isinstance(channel_scopes, (tuple, list, set, frozenset))
-            and isinstance(scope, str)
+            if isinstance(scope, str)
         } if isinstance(channel_scopes, (tuple, list, set, frozenset)) else set()
         return [
             tool
@@ -1885,8 +1883,8 @@ class MoviePilotAgent:
             if not getattr(tool, "_require_admin", getattr(tool, "require_admin", False))
             and (
                 not cls._is_plugin_tool(tool)
-                or bool(get_tool_required_channel_scopes(tool))
-                and set(get_tool_required_channel_scopes(tool)).issubset(granted_scopes)
+                or (required := get_tool_required_channel_scopes(tool))
+                and granted_scopes.issuperset(required)
             )
         ]
 

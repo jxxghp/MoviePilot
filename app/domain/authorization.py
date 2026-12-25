@@ -13,10 +13,22 @@ from app.schemas.authorization import CHANNEL_OPERATION_GRANTS
 
 type AuthorizationScope = Literal["search", "subscribe", "download", "schedule", "agent_chat", "library"]
 
-# 新成员默认拥有的业务能力；助手对话、定时任务和管理员能力必须单独授予。
+# 新成员默认拥有的业务能力；助手对话、定时任务、媒体库查询和管理员能力必须单独授予。
 DEFAULT_MEMBER_SCOPES: tuple[AuthorizationScope, ...] = ("search", "subscribe", "download")
 # 授权系统接受的完整能力集合，管理员拥有全部能力。
 AUTHORIZATION_SCOPES: tuple[AuthorizationScope, ...] = (*DEFAULT_MEMBER_SCOPES, "schedule", "agent_chat", "library")
+
+
+def granted_channel_scopes(permissions: object) -> tuple[AuthorizationScope, ...]:
+    """
+    按宿主目录投影渠道主体明确获授的能力，旧快照缺少权限时不授予任何能力。
+
+    :param permissions: 实时渠道主体的权限映射
+    :return: 顺序稳定的渠道能力，可用于工具过滤和缓存签名
+    """
+    if not isinstance(permissions, Mapping):
+        return ()
+    return tuple(scope for scope in AUTHORIZATION_SCOPES if permissions.get(scope) is True)
 
 
 def normalize_authorization_scopes(scopes: Iterable[str]) -> tuple[AuthorizationScope, ...]:
@@ -432,6 +444,25 @@ def authorize_web_operation(
             labels.append(label)
     needed = "或".join(f"「{label}」" for label in labels)
     return False, f"权限不足：当前账号缺少{needed}权限，无法执行操作 {operation_id}"
+
+
+def linked_account_allows_scope(permissions: Mapping[str, Any], scope: str) -> bool:
+    """
+    将渠道能力限制在关联的普通网页账号可用范围内。
+
+    渠道对话独立审批。网页权限没有单独的媒体库分类，沿用库存查询的操作权限，
+    保留资源搜索等功能级限制。
+
+    :param permissions: 关联网页账号的当前权限
+    :param scope: 渠道审批或准入规则已授予的能力
+    :return: 关联账号是否允许保留该能力
+    """
+    if scope == "agent_chat":
+        return True
+    if scope == "library":
+        return authorize_web_operation(False, permissions, "library.exists")[0]
+    category = {"schedule": "subscribe", "download": "manage"}.get(scope, scope)
+    return permissions.get(category) is True
 
 
 def describe_web_permissions(

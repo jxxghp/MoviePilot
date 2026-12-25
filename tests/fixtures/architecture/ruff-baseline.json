@@ -89,9 +89,6 @@
   "tests/modules/messaging/test_message_channel_permissions.py": {
     "I001": 1
   },
-  "tests/integration/plugin/test_plugin_sdk.py": {
-    "I001": 3
-  },
   "tests/integration/plugin/test_plugin_virtual_instances.py": {
     "E731": 1
   },

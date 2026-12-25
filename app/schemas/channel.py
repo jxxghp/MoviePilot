@@ -234,7 +234,9 @@ class AdmissionRule(InteractionMatch):
     匹配后授予当前事件的业务权限。
     """
 
-    scopes: tuple[InteractionScope, ...] = Field(min_length=1, max_length=5, description="命中此规则时授予当前事件的业务权限")
+    scopes: tuple[InteractionScope, ...] = Field(
+        min_length=1, max_length=6, description="命中此规则时授予当前事件的业务权限",
+    )
 
 
 class InteractionPolicy(BaseModel):

@@ -146,6 +146,14 @@ class _LibraryPluginTool(_EchoTool):
     required_channel_scopes: ClassVar[tuple[str, ...]] = ("library",)
 
 
+class _AdminLibraryPluginTool(_LibraryPluginTool):
+    """
+    同时要求管理员权限和媒体库渠道能力的插件工具。
+    """
+
+    require_admin: bool = Field(default=True, description="即使成员拥有全部渠道能力也要求管理员身份")
+
+
 class _LegacyPluginTool(_EchoTool):
     """
     未声明渠道能力的旧插件工具。
@@ -663,11 +671,14 @@ def test_unbound_plugin_scope_reports_application_and_stale_approval_separately(
     assert "身份未能加载" in stale_message
 
 
-def test_plugin_base_permission_gate_checks_channel_scopes() -> None:
+@pytest.mark.parametrize("tool_class", [_LibraryPluginTool, _AdminLibraryPluginTool])
+def test_plugin_base_permission_gate_checks_channel_scopes(
+    tool_class: type[_LibraryPluginTool],
+) -> None:
     """
     工具基类的直接执行入口也必须复核插件声明能力，不能只依赖 middleware。
     """
-    tool = _LibraryPluginTool(session_id="session-1", user_id="user-1")
+    tool = tool_class(session_id="session-1", user_id="user-1")
     object.__setattr__(tool, "_agent_tool_source", "plugin:demo")
     tool.set_agent_context({"authorization_id": "member-1"})
     member = SimpleNamespace(
@@ -684,18 +695,24 @@ def test_plugin_base_permission_gate_checks_channel_scopes() -> None:
             MoviePilotTool,
             "run_blocking",
             new=AsyncMock(return_value=member),
-        ),
-        patch.object(
-            MoviePilotTool,
-            "is_admin_user",
-            new=AsyncMock(return_value=False),
-        ),
+        ) as read_principal,
     ):
-        assert asyncio.run(tool._check_permission()) is None
+        initial = asyncio.run(tool._check_permission())
+        if tool_class is _AdminLibraryPluginTool:
+            assert "管理员" in initial
+            assert "管理员" in AgentPolicyMiddleware._authorized_channel_tool_error(
+                tool, is_admin=False, granted_scopes=("library",),
+            )
+        else:
+            assert initial is None
+        read_principal.assert_awaited_once()
+
         member.permissions["library"] = False
         denied = asyncio.run(tool._check_permission())
-
-    assert "渠道能力“library”" in denied
+        if tool_class is _LibraryPluginTool:
+            assert "渠道能力“library”" in denied
+        member.is_superuser = True
+        assert asyncio.run(tool._check_permission()) is None
 
 
 def test_direct_manager_keeps_plugin_tools_admin_only() -> None:
