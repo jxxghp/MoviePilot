@@ -29,9 +29,11 @@ htmlcov/
 .dmypy.json
 dmypy.json
 
-# 本地虚拟环境
+# 本地虚拟环境和独立检出目录
 .venv/
+.venv-*/
 .worktrees/
+.codex-worktrees/
 venv/
 env/
 ENV/
@@ -42,6 +44,7 @@ venv.bak/
 .build/
 .agent-work/
 .runtime/
+.verify_tmp/
 .tmp/
 .cache/
 node_modules/
@@ -51,6 +54,7 @@ public/
 .env.*
 config/*
 !config/category.yaml
+app/config/
 app/plugins/**
 !app/plugins/__init__.py
 app/application/site/*.bin

@@ -2,9 +2,19 @@
 Docker 构建输入和镜像载荷分层合同。
 """
 
+import base64
+import csv
+import ctypes
+import hashlib
+import runpy
 import shlex
+import shutil
 import subprocess
+import sys
+import sysconfig
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 DOCKERFILE = ROOT / "docker" / "Dockerfile"
@@ -28,7 +38,10 @@ def test_build_context_excludes_runtime_state_and_keeps_release_inputs() -> None
 
     for pattern in (
         ".venv/",
+        ".venv-*/",
         ".worktrees/",
+        ".codex-worktrees/",
+        ".verify_tmp/",
         ".artifacts/",
         ".build/",
         ".agent-work/",
@@ -47,6 +60,7 @@ def test_build_context_excludes_runtime_state_and_keeps_release_inputs() -> None
         "coverage.json",
         "coverage.xml",
         "config/*",
+        "app/config/",
         "app/plugins/**",
         "app/application/site/*.bin",
     ):
@@ -55,6 +69,74 @@ def test_build_context_excludes_runtime_state_and_keeps_release_inputs() -> None
     assert "!config/category.yaml" in dockerignore
     assert "!app/plugins/__init__.py" in dockerignore
     assert "frontend-dist" not in dockerignore
+
+
+def test_runtime_keeps_cron_and_both_git_paths() -> None:
+    """
+    证书续期继续使用 cron，Git 命令仅在内容和属性匹配时才允许合并。
+    """
+    packages = _read(DOCKERFILE).split("FROM base AS prepare_package", 1)[1].split("\nFROM ", 1)[0]
+    assert "systemd-standalone-sysusers" in packages
+    assert "cron" in shlex.split(packages.replace("\\\n", " "))
+    assert 'dst="/usr/lib/git-core/$tool"' in packages
+    link = packages.index('ln -f "$src" "$dst"')
+    assert packages.index('cmp -s "$src" "$dst"') < link
+    assert packages.index("stat -c") < link
+
+
+def test_docker_separates_symbols_before_verifying_each_runtime() -> None:
+    """
+    两种 ABI 都要校验处理后的二进制，符号和原始安装清单只通过独立目标导出。
+    """
+    dockerfile = _read(DOCKERFILE)
+    for variant in ("standard", "free-threaded"):
+        stage = dockerfile.split(f" AS verify_venv_{variant}\n", 1)[1].split("\nFROM ", 1)[0]
+        assert stage.index("-B /tmp/split_debug.py") < stage.index("moviepilot-runtime-dependencies.py --full")
+    assert "FROM scratch AS python_debug" in dockerfile
+    assert "COPY --from=prepare_venv /python-debug/ /" in dockerfile
+    assert "/python-debug" not in dockerfile.split("FROM prepare_browser_deps AS final", 1)[1]
+
+
+def test_split_debug_preserves_native_exports_cache_and_record(tmp_path: Path) -> None:
+    """
+    真实编译小型 ELF，验证函数可调用、原始硬链接未变且只更新白名单内当前 ABI 的记录。
+
+    :param tmp_path: 测试独占的临时目录
+    """
+    if sys.platform != "linux" or not all(shutil.which(tool) for tool in ("cc", "objcopy", "readelf")):
+        pytest.skip("需要 Linux 原生编译器和 binutils")
+    site = tmp_path / "site"
+    symbols = tmp_path / "symbols"
+    record = site / "asyncpg-1.dist-info" / "RECORD"
+    record.parent.mkdir(parents=True)
+    extension = site / ("probe" + sysconfig.get_config_var("EXT_SUFFIX"))
+    subprocess.run(
+        ["cc", "-shared", "-fPIC", "-g", "-x", "c", "-", "-o", extension],
+        input=b"int probe(void) { return 42; }",
+        check=True,
+    )
+    original = extension.read_bytes()
+    cache = tmp_path / extension.name
+    cache.hardlink_to(extension)
+    library = site / "other.so"
+    library.hardlink_to(extension)
+    previous = f"{extension.name},,\nother.so,,\n../{cache.name},,\n"
+    record.write_text(previous, encoding="utf-8")
+    split_debug = runpy.run_path(str(ROOT / "docker/split_debug.py"))["split_debug"]
+    split_debug(site, symbols)
+
+    assert ctypes.CDLL(str(extension)).probe() == 42
+    assert cache.read_bytes() == library.read_bytes() == original
+    assert extension.stat().st_size < len(original)
+    assert (symbols / f"{extension.name}.debug").is_file()
+    assert (symbols / "asyncpg-1.dist-info.RECORD").read_text(encoding="utf-8") == previous
+    digest = base64.urlsafe_b64encode(hashlib.sha256(extension.read_bytes()).digest()).decode().rstrip("=")
+    rows = list(csv.reader(record.read_text(encoding="utf-8").splitlines()))
+    assert rows == [
+        [extension.name, f"sha256={digest}", str(extension.stat().st_size)],
+        [library.name, "", ""],
+        [f"../{cache.name}", "", ""],
+    ]
 
 
 def test_dockerfile_assigns_each_payload_to_an_independent_stage() -> None:

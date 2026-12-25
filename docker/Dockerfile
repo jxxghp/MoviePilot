@@ -54,6 +54,9 @@ ENV LANG="C.UTF-8" \
 
 ENV PATH="${VENV_PATH}/bin:${PATH}"
 
+# 容器由 tini 和 supervisord 管理进程。显式满足 cron-daemon-common 的 sysusers 依赖，
+# 避免为证书续期额外安装完整 systemd，保留 cron 和系统共享库。
+# Git 的两套命令路径均须保留。仅当同包文件的内容和属性相同时在安装层复用同一 inode。
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && install -d -m 0755 /usr/share/postgresql-common/pgdg \
@@ -83,6 +86,7 @@ RUN apt-get update \
     gh \
     busybox \
     tini \
+    systemd-standalone-sysusers \
     cron \
     jq \
     ripgrep \
@@ -106,6 +110,14 @@ RUN apt-get update \
     && dpkg-reconfigure --frontend noninteractive tzdata \
     && ln -s /usr/lib/*-linux-gnu/libjemalloc.so.2 /usr/local/lib/libjemalloc.so \
     && apt-get autoremove -y \
+    && for tool in git git-shell scalar; do \
+        src="/usr/bin/$tool"; dst="/usr/lib/git-core/$tool"; \
+        if [ -f "$src" ] && [ -f "$dst" ] && [ ! -L "$src" ] && [ ! -L "$dst" ] \
+            && [ ! "$src" -ef "$dst" ] && cmp -s "$src" "$dst" \
+            && [ "$(stat -c '%f:%u:%g:%Y' "$src")" = "$(stat -c '%f:%u:%g:%Y' "$dst")" ]; then \
+            ln -f "$src" "$dst" || exit 1; \
+        fi; \
+    done \
     && apt-get clean \
     && rm -rf \
     /tmp/* \
@@ -216,14 +228,19 @@ RUN apt-get update \
         --python "${python_bin}"
 
 
+# 使用目标架构的 binutils 分离调试信息，再由对应解释器验证实际交付的扩展。
 FROM prepare_venv_standard AS verify_venv_standard
 
+COPY docker/split_debug.py /tmp/split_debug.py
+RUN "${VENV_PATH}/bin/python" -B /tmp/split_debug.py
 COPY app/doctor/dependencies.py /tmp/moviepilot-runtime-dependencies.py
 RUN "${VENV_PATH}/bin/python" /tmp/moviepilot-runtime-dependencies.py --full
 
 
 FROM prepare_venv_free-threaded AS verify_venv_free-threaded
 
+COPY docker/split_debug.py /tmp/split_debug.py
+RUN "${VENV_PATH}/bin/python" -B /tmp/split_debug.py
 COPY app/doctor/dependencies.py /tmp/moviepilot-runtime-dependencies.py
 RUN "${VENV_PATH}/bin/python" /tmp/moviepilot-runtime-dependencies.py --full
 
@@ -236,13 +253,21 @@ COPY --from=prepare_cjk /build/fts5_cjk/install.py /tmp/verify-cjk.py
 RUN "${VENV_PATH}/bin/python" /tmp/verify-cjk.py --check \
     && rm /tmp/verify-cjk.py
 
+
+# 需要原生排障时可用 --target python_debug --output type=local,dest=... 单独导出。
+FROM scratch AS python_debug
+
+COPY --from=prepare_venv /python-debug/ /
+COPY uv.lock /uv.lock
+
+
 # 准备后端源码
 FROM base AS prepare_backend
 
 WORKDIR /app
 
 COPY . .
-RUN rm -rf /app/frontend-dist
+RUN rm -rf /app/frontend-dist /app/docker/split_debug.py
 
 
 # 准备前端制品
