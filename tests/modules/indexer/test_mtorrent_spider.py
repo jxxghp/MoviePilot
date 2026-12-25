@@ -57,6 +57,50 @@ def test_movie_search_keeps_movie_categories(mteam_spider):
     assert params["categories"] == MTorrentSpider._movie_category
 
 
+def test_site_categories_override_mteam_defaults(monkeypatch):
+    """
+    专用 mTorrent 站点应使用索引资源声明的分类，避免沿用馒头分类 ID。
+    """
+    monkeypatch.setattr(mtorrent_module, "get_configured_system_config", lambda: None)
+    spider = MTorrentSpider({
+        **_build_indexer(),
+        "id": "cangbao",
+        "name": "藏宝阁",
+        "domain": "https://cangbao.ge/",
+        "api_domain": "api.cangbao.ge",
+        "category": {
+            "movie": [{"id": 401}, {"id": 408}],
+            "tv": [{"id": 402}, {"id": 407}],
+            "music": [{"id": 409}],
+        },
+    })
+
+    movie_params = spider._MTorrentSpider__get_params("流浪地球", MediaType.MOVIE)
+    tv_params = spider._MTorrentSpider__get_params("庆余年", MediaType.TV)
+    music_params = spider._MTorrentSpider__get_params("周杰伦", MediaType.MUSIC)
+    results = spider._MTorrentSpider__parse_result([
+        {"id": "1", "name": "电影", "category": 401, "size": "1", "status": {}},
+        {"id": "2", "name": "综艺", "category": 407, "size": "1", "status": {}},
+        {"id": "3", "name": "音乐", "category": 409, "size": "1", "status": {}},
+    ])
+
+    assert movie_params["categories"] == ["401", "408"]
+    assert tv_params["categories"] == ["402", "407"]
+    assert music_params["categories"] == ["409"]
+    assert [item["category"] for item in results] == [
+        MediaType.MOVIE.value,
+        MediaType.TV.value,
+        MediaType.MUSIC.value,
+    ]
+
+
+def test_mtorrent_discount_supports_thirty_percent_download():
+    """
+    mTorrent 的百分之三十下载促销应转换为 0.3 倍下载量。
+    """
+    assert MTorrentSpider._MTorrentSpider__get_downloadvolumefactor("PERCENT_30") == 0.3
+
+
 def test_api_domain_can_come_from_site_resource(mteam_spider):
     """
     站点资源提供 API 主机时应优先使用该配置。

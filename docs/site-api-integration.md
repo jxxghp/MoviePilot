@@ -499,6 +499,25 @@ MP 已有 API Key 搜索及临时下载地址的实现案例，但不会自动�
   无权限和限流，不按 HTTP 状态猜测。
 - 本次未接入字幕（`listMediaSubtitles` / `downloadSubtitle`）、站内信列表和哈希反查辅种接口。
 
+### 藏宝阁 mTorrent API 适配
+
+藏宝阁（Cangbao）使用 `https://api.cangbao.ge` 提供 mTorrent 兼容接口，站点索引资源从 `3.0.46` 起声明
+`mTorrent` parser 和 `MTorrent` schema。用户在「个人主页 → 安全设置 → API Token · 第三方工具」创建个人 Token，
+填入 MoviePilot 站点设置中的 **API Key**。请求使用 `x-api-key`，不依赖网页 Cookie；接口也兼容
+`Authorization: Bearer <token>`，但 MoviePilot 固定使用 `x-api-key`。
+
+- 搜索使用 `POST /api/torrent/search`，请求体包含 `keyword`、`categories`、`pageNumber` 和 `pageSize`；响应沿用
+  `{"code":"0","message":"SUCCESS","data":...}` 信封以及 mTorrent 分页数据。站点分类 401–409 分别对应电影、剧集、短剧、动画、动漫、儿童、综艺、纪录和音乐，410 书籍暂不映射。
+  站点资源中的分类声明会覆盖 mTorrent 适配器的馒头默认分类，自动搜索和显式分类都会使用藏宝阁编号。
+- 搜索条目使用 `id`、`name`、`smallDescr`、`category`、`size`、`status.seeders`、`status.leechers`、
+  `status.timesCompleted`、`status.discount`、`status.discountEndTime` 和 `detailUrl` 等字段；下载促销支持
+  `NORMAL`、`FREE`、`PERCENT_50`、`PERCENT_30`、`_2X`、`_2X_PERCENT_50` 和 `_2X_FREE`。
+- 下载时通过 `POST /api/torrent/genDlToken?id=<id>` 取得带 passkey 的种子地址，连接检测使用
+  `POST /api/member/profile`。用户资料、做种、魔力、消息和字幕接口继续由现有 `MTorrent` 解析器按站点返回结构处理。
+
+实际 API 验收仍应使用站方提供的脱敏响应和测试 Token 完成。HTTP 200 或连通性检查本身不能证明种子文件可下载，
+也不能替代分类、促销、用户统计和下载器接收种子的回归验证。
+
 ### 好学 FluxTorrent 兼容层适配
 
 好学使用 `/api/v1/compat/nexusphp` 只读 JSON 兼容层，站点索引资源从 `3.0.28` 起声明 `FluxTorrent` 搜索和用户数据协议。
