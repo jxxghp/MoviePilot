@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11722,
-  "edge_sha256": "dbe7bd482ab334f27f48ea28e23ac50cbd35e2b3e103a09f83cb38a5121a8405",
+  "edge_count": 11723,
+  "edge_sha256": "9429a64096ff51fdc82035851ac4f8f6e3ed624d659a56404e4989f7e93d7a38",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -3064,6 +3064,7 @@
     "app.api.endpoints.mediaserver -> app.domain.metainfo",
     "app.api.endpoints.mediaserver -> app.runtime",
     "app.api.endpoints.mediaserver -> app.runtime.features",
+    "app.api.endpoints.mediaserver -> app.runtime.log",
     "app.api.endpoints.mediaserver -> app.schemas",
     "app.api.endpoints.mediaserver -> app.schemas.common",
     "app.api.endpoints.mediaserver -> app.schemas.context",

@@ -25,13 +25,13 @@ from app.application.mediaserver import MediaServerIdentityHelper
 from app.foundation.url import UrlUtils
 from app.modules._base.plexbrowse import (
     plex_browse_items,
+    plex_delete_item,
     plex_filter_options,
     plex_item_detail,
     plex_prepare_playback_session,
     plex_report_progress_detail,
     plex_season_episodes,
     plex_seasons,
-    plex_delete_item,
     plex_set_played,
     plex_subtitle_url,
 )

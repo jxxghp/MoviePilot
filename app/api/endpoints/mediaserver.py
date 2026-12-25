@@ -1829,7 +1829,7 @@ def latest(
         _stamp_favorite_flags(
             result_items,
             server=server,
-            user_id=userinfo.sub,
+            user_id=getattr(userinfo, "sub", None),
             favorite_service=favorite_service,
         )
         return result_items
@@ -1852,7 +1852,7 @@ def latest(
     _stamp_favorite_flags(
         sliced,
         server=server,
-        user_id=userinfo.sub,
+        user_id=getattr(userinfo, "sub", None),
         favorite_service=favorite_service,
     )
     return sliced
@@ -1879,7 +1879,7 @@ def playing(
     _stamp_favorite_flags(
         result_items,
         server=server,
-        user_id=userinfo.sub,
+        user_id=getattr(userinfo, "sub", None),
         favorite_service=favorite_service,
     )
     return result_items
@@ -1966,7 +1966,7 @@ def browse_library(
     _stamp_favorite_flags(
         page.items,
         server=server,
-        user_id=userinfo.sub,
+        user_id=getattr(userinfo, "sub", None),
         favorite_service=favorite_service,
     )
     return _SchemaResponse(success=True, data=page)
