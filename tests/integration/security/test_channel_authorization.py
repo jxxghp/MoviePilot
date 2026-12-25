@@ -8,6 +8,7 @@ import time
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
+from urllib.parse import quote
 
 import pytest
 from fastapi import FastAPI, HTTPException
@@ -1208,6 +1209,40 @@ def test_channel_tokens_cannot_be_reused_for_other_paths(channel_authorization, 
     invalid = Request({"type": "http", "method": "POST", "path": "/api/v1/user/", "headers": []})
     with pytest.raises(HTTPException) as error:
         access.verify_token(invalid, Response(), "token", None, None)
+    assert error.value.status_code == 403
+
+
+def test_channel_tokens_accept_percent_encoded_path(channel_authorization, monkeypatch):
+    """
+    路径参数含非 ASCII 字符时，令牌签发使用编码路径，校验应按解码后的请求路径放行。
+    """
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    from app.adapters.web.security import access
+
+    service, _, _ = channel_authorization
+    member = _approve(service)
+    user = service.principal(member.id)
+    payload = TokenPayload(
+        sub=user.id,
+        username=user.name,
+        super_user=False,
+        agent_authorization_id=member.id,
+        agent_operation="filter.group.update",
+        agent_method="PUT",
+        agent_path=f"/api/v1/rule/groups/{quote('日韩剧-洗板', safe='')}",
+    )
+    monkeypatch.setattr(access, "_decode_or_http_error", lambda *_: payload)
+    monkeypatch.setattr(access, "_token_identity_validator", lambda _: None)
+    cookie = Mock()
+    monkeypatch.setattr(access, "set_or_refresh_resource_token_cookie", cookie)
+    valid = Request({"type": "http", "method": "PUT", "path": "/api/v1/rule/groups/日韩剧-洗板", "headers": []})
+    assert access.verify_token(valid, Response(), "token", None, None) == payload
+    cookie.assert_not_called()
+    other = Request({"type": "http", "method": "PUT", "path": "/api/v1/rule/groups/其它组", "headers": []})
+    with pytest.raises(HTTPException) as error:
+        access.verify_token(other, Response(), "token", None, None)
     assert error.value.status_code == 403
 
 
