@@ -1,6 +1,6 @@
 ---
 name: submit-pull-request
-version: 2
+version: 3
 description: >-
   Use this skill ONLY when the user explicitly asks to create, submit, push,
   or open a GitHub Pull Request for code changes. It prepares an isolated clone,

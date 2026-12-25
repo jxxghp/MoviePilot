@@ -425,6 +425,7 @@ class MoviePilotServerHelper:
             "headers": headers,
             "proxies": get_runtime_setting('PROXY'),
             "timeout": 15,
+            "verify": True,
         }
 
     @classmethod

@@ -137,6 +137,7 @@ def post_github_issue(
         proxies=settings.PROXY,
         headers=request_headers,
         timeout=FEEDBACK_REQUEST_TIMEOUT,
+        verify=True,
     ).post(issue_api_url(payload["target_repo"]), json=request_payload)
 
 

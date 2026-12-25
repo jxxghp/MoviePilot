@@ -172,6 +172,7 @@ class ResourceHelper:
             proxies=proxies,
             headers=get_runtime_setting("GITHUB_HEADERS"),
             timeout=timeout,
+            verify=True,
         ).get_res(url, raise_exception=True)
         try:
             return self._check_response(response)
@@ -383,6 +384,7 @@ class ResourceHelper:
                     proxies=self.proxies,
                     headers=get_runtime_setting("GITHUB_HEADERS"),
                     timeout=180,
+                    verify=True,
                 ).get_stream(self._proxied(str(resource["download_url"])), raise_exception=True) as response:
                     stream = self._check_response(response)
                     with temporary.open("wb") as output:

@@ -632,6 +632,7 @@ class GitHubClient:
                 proxies=self.proxies,
                 headers=headers,
                 timeout=self.timeout,
+                verify=True,
             ).request(
                 method=method.lower(),
                 url=f"{GITHUB_API_BASE}{path}",

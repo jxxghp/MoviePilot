@@ -589,7 +589,7 @@ class _SystemHttpAdapter:
         """
         按系统配置的代理与 GitHub 请求头读取发布列表。
         """
-        options: dict[str, Any] = {"proxies": proxies, "headers": dict(headers)}
+        options: dict[str, Any] = {"proxies": proxies, "headers": dict(headers), "verify": True}
         response = RequestUtils(**options).get_res(url)
         return cast(Optional[SystemResponsePort], response)
 

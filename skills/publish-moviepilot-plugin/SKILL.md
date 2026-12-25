@@ -1,6 +1,6 @@
 ---
 name: publish-moviepilot-plugin
-version: 6
+version: 7
 description: >-
   Use this skill when the user asks to publish, upload, sync, pull, push, diff,
   or maintain a MoviePilot local plugin in a GitHub repository. Covers using the

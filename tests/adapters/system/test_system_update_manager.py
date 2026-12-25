@@ -413,8 +413,9 @@ def test_public_download_request_omits_github_authorization(monkeypatch, tmp_pat
             proxies=settings["PROXY"],
             headers=settings["GITHUB_HEADERS"],
             timeout=60,
+            verify=True,
         ),
-        call(proxies=settings["PROXY"], timeout=60),
+        call(proxies=settings["PROXY"], timeout=60, verify=True),
     ]
     assert downloaded == content_length == 7
     assert destination.read_bytes() == b"archive"
