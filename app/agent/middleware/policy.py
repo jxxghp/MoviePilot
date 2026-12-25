@@ -308,9 +308,8 @@ class AgentPolicyMiddleware(AgentMiddleware):
             "disabled": "渠道授权已停用，请联系网页管理员恢复后再试。",
             "approved": "渠道授权身份未能加载，可能已失效；请重新发送操作，仍失败时联系网页管理员核对授权。",
         }
-        status_message = status_messages.get(
-            self.context.agent_context.get("channel_authorization_status"),
-        )
+        status = self.context.agent_context.get("channel_authorization_status")
+        status_message = status_messages.get(status) if isinstance(status, str) else None
         if status_message:
             return status_message
 
