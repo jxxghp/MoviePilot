@@ -132,7 +132,22 @@ class SqlAlchemyAuthorizationUnitOfWork:
         """
         暂存申请并复制数据库生成的内部归属主键。
         """
-        return _snapshot(self._members.request(notification_id, channel, sender_id, display_name, actor_ids=actor_ids, bindings=bindings))
+        member, _ = self.request_with_outcome(
+            notification_id, channel, sender_id, display_name, actor_ids=actor_ids, bindings=bindings,
+        )
+        return member
+
+    def request_with_outcome(
+        self, notification_id: str, channel: str, sender_id: str, display_name: str, *,
+        actor_ids: tuple[str, ...], bindings: tuple[str, ...],
+    ) -> tuple[ChannelMember, bool]:
+        """
+        把锁内查重结果和成员快照一起返回，供显式申请发布事件。
+        """
+        row, reused = self._members.request(
+            notification_id, channel, sender_id, display_name, actor_ids=actor_ids, bindings=bindings,
+        )
+        return _snapshot(row), reused
 
     def update(
         self, member_id: str, *, status: str, role: str, scopes: tuple[str, ...], reviewer_id: int,

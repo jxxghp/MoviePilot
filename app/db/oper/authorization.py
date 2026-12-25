@@ -98,9 +98,9 @@ class ChannelAuthorizationOper:
             raise ValueError("同一发送者存在冲突授权，请联系管理员核对")
         return matches[0] if matches else None
 
-    def request(self, notification_id: str, channel: str, sender_id: str, display_name: str, *, actor_ids: tuple[str, ...] = (), bindings: tuple[str, ...] = ()) -> ChannelAuthorization:
+    def request(self, notification_id: str, channel: str, sender_id: str, display_name: str, *, actor_ids: tuple[str, ...] = (), bindings: tuple[str, ...] = ()) -> tuple[ChannelAuthorization, bool]:
         """
-        暂存唯一申请及不可登录的内部归属；新关联必须另行验证双方身份。
+        在查重锁内同时返回申请与复用标志，避免观察事件和实际写入的判断分叉。
         """
         # 配置行的数据库锁覆盖查重与新增；多进程并发申请不会留下重复记录或孤立账号。
         self._session.execute(
@@ -108,7 +108,7 @@ class ChannelAuthorizationOper:
         )
         existing = self.find(notification_id, actor_ids or (sender_id,))
         if existing is not None:
-            return existing
+            return existing, True
         identity = uuid4().hex
         user = User(
             name=f"channel_{identity}",
@@ -143,7 +143,7 @@ class ChannelAuthorizationOper:
         )
         self._session.add(member)
         self._session.flush()
-        return member
+        return member, False
 
     def update(
         self, member_id: str, *, status: str, role: str, scopes: tuple[str, ...], reviewer_id: int,
@@ -152,7 +152,7 @@ class ChannelAuthorizationOper:
         """
         暂存状态及能力变化，保留身份和业务归属。
 
-        :param expected_updated_at: 批量操作使用的比较版本，冲突时返回空且不覆盖当前记录
+        :param expected_updated_at: 单条和批量审批使用的比较版本，冲突时返回空且不覆盖当前记录
         """
         if expected_updated_at is not None:
             return cast(ChannelAuthorization | None, self._session.scalar(

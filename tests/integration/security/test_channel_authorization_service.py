@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import delete, select, update
 
 from app.application.security import authorization as authorization_module
-from app.application.security.authorization import ChannelAuthorizationService
+from app.application.security.authorization import ChannelAuthorizationIntercepted, ChannelAuthorizationService
 from app.db.adapters.authorization import authorization_scope
 from app.db.adapters.user import TransactionalUserRepository
 from app.db.models.authorization import ChannelAuthorization, ChannelBinding, ChannelRuleTaskGrant
@@ -19,8 +19,9 @@ from app.db.models.subscribe import Subscribe
 from app.db.models.subscribehistory import SubscribeHistory
 from app.db.models.user import User
 from app.db.session import SessionFactory, async_session_scope
+from app.runtime.events import eventmanager
 from app.schemas.system import NotificationConf
-from app.schemas.types import NotificationChannel
+from app.schemas.types import ChainEventType, EventType, NotificationChannel
 
 
 @pytest.fixture
@@ -41,7 +42,7 @@ def channel_authorization(db, monkeypatch):
     monkeypatch.setattr(
         authorization_module, "get_notification_configs", lambda **_: [item for item in configs if item.enabled]
     )
-    service = ChannelAuthorizationService(partial(authorization_scope, SessionFactory))
+    service = ChannelAuthorizationService(partial(authorization_scope, SessionFactory), events=eventmanager)
     previous = authorization_module.get_channel_authorization()
     authorization_module.configure_channel_authorization(service)
     with SessionFactory() as session:
@@ -71,6 +72,224 @@ def _approve(service, source="机器人A", sender_id="42", role="member", scopes
     """
     member = service.request(NotificationChannel.Telegram.value, source, sender_id, "测试成员")
     return service.update(member.id, status="approved", role=role, scopes=scopes, reviewer_id=1)
+
+
+def test_authorization_events_are_emitted_after_commit_and_plugins_can_only_reduce_scopes(channel_authorization, monkeypatch):
+    """
+    申请与审批观察事件在提交后发布，拦截插件不能授予角色或额外能力。
+    """
+    service, _, _ = channel_authorization
+    events = []
+    persisted = []
+
+    def send_event(*, etype, data):
+        """
+        尝试篡改审批输入，在独立会话中核对每次广播时已经提交的状态。
+        """
+        events.append((etype, data))
+        if etype is ChainEventType.ChannelAuthorizationIntercept:
+            data.requested_role = "admin"
+            data.requested_status = "approved" if data.action == "request" else "rejected"
+            data.sender_id = "other"
+            data.scopes = ["search", "schedule"]
+        else:
+            persisted.append(service.find("Telegram", "机器人A", "event-42").status)
+
+    monkeypatch.setattr(eventmanager, "check", lambda _event_type: True)
+    monkeypatch.setattr(eventmanager, "send_event", send_event)
+
+    member = service.request("Telegram", "机器人A", "event-42", "事件成员")
+    approved = service.update(
+        member.id,
+        status="approved",
+        role="member",
+        scopes=("search", "library"),
+        reviewer_id=1,
+    )
+
+    assert persisted == ["pending", "approved"]
+    assert approved.sender_id == "event-42"
+    assert approved.role == "member"
+    assert approved.scopes == ("search",)
+    assert [event_type for event_type, _ in events] == [
+        ChainEventType.ChannelAuthorizationIntercept,
+        EventType.ChannelAuthorizationRequested,
+        ChainEventType.ChannelAuthorizationIntercept,
+        EventType.ChannelAuthorizationChanged,
+    ]
+    requested = events[1][1]
+    changed = events[3][1]
+    assert requested.reused is False and requested.status == "pending"
+    assert changed.previous_status == "pending"
+    assert changed.status == "approved" and changed.scopes == ["search"]
+
+
+def test_request_veto_and_observation_failure(channel_authorization, monkeypatch):
+    """
+    申请否决不产生持久记录，广播失败不影响提交，重复申请准确标记复用。
+    """
+    service, _, _ = channel_authorization
+    observed = []
+
+    def intercept(*, etype, data):
+        """
+        对指定发送者拒绝申请，并模拟观察总线不可用。
+        """
+        if etype is ChainEventType.ChannelAuthorizationIntercept:
+            if data.sender_id == "blocked":
+                data.cancel, data.reason = True, "命中外部审核策略"
+        else:
+            observed.append((etype, data.reused))
+            raise RuntimeError("观察端口不可用")
+
+    monkeypatch.setattr(eventmanager, "check", lambda _event_type: True)
+    monkeypatch.setattr(eventmanager, "send_event", intercept)
+    with pytest.raises(ChannelAuthorizationIntercepted, match="外部审核策略"):
+        service.request("Telegram", "机器人A", "blocked", "拒绝")
+    assert service.find("Telegram", "机器人A", "blocked") is None and not observed
+    member = _approve(service, sender_id="allowed")
+    assert service.request("Telegram", "机器人A", "allowed", "成员") == member
+    assert observed == [
+        (EventType.ChannelAuthorizationRequested, False),
+        (EventType.ChannelAuthorizationChanged, False),
+        (EventType.ChannelAuthorizationRequested, True),
+    ]
+
+
+@pytest.mark.parametrize("action", ["reject", "disable", "delete", "demote", "reduce", "batch_reject", "batch_disable"])
+def test_plugins_cannot_block_revocation(channel_authorization, monkeypatch, action):
+    """
+    管理员拒绝、停用、删除、降级和纯减权直接提交，插件只收到变更结果。
+    """
+    service, _, _ = channel_authorization
+    if action.endswith("reject"):
+        member = service.request("Telegram", "机器人A", "revoked", "成员")
+    else:
+        member = _approve(service, sender_id="revoked", role="member" if action == "reduce" else "admin")
+    events = []
+
+    def veto(*, etype, data):
+        """
+        否决所有拦截请求以证明撤权不依赖插件同意。
+        """
+        events.append((etype, data))
+        if etype is ChainEventType.ChannelAuthorizationIntercept:
+            data.cancel = True
+
+    monkeypatch.setattr(eventmanager, "check", lambda _event_type: True)
+    monkeypatch.setattr(eventmanager, "send_event", veto)
+    if action.startswith("batch_") or action == "delete":
+        service.manage_members(
+            action.removeprefix("batch_"), ((member.id, member.updated_at),), reviewer_id=1, confirm_approved=True,
+        )
+    else:
+        service.update(
+            member.id, status={"disable": "disabled", "reject": "rejected"}.get(action, "approved"),
+            role="member", scopes=("library",) if action == "demote" else ("search",), reviewer_id=1,
+        )
+    assert [kind for kind, _ in events] == [EventType.ChannelAuthorizationChanged]
+    change = events[0][1]
+    assert change.previous_status == member.status and change.previous_role == member.role
+    assert change.previous_scopes == list(member.scopes)
+    saved = service.find("Telegram", "机器人A", "revoked")
+    if action == "delete":
+        assert saved is None and change.status == "deleted" and change.scopes == []
+    else:
+        assert change.status == saved.status and change.role == saved.role
+        assert change.scopes == list(saved.scopes)
+
+
+def test_direct_admin_disable_cannot_be_blocked_by_request_listener(channel_authorization, monkeypatch):
+    """
+    管理端直接指定现有成员时，申请拦截器也不能阻止停用。
+    """
+    from types import SimpleNamespace
+
+    from app.api.endpoints import authorization as endpoint
+    from app.schemas.authorization import ChannelMemberCreate
+
+    service, configs, _ = channel_authorization
+    member = _approve(service, sender_id="direct", role="admin")
+    events = []
+
+    def veto(*, etype, data):
+        """
+        对申请与增权一律否决。
+        """
+        events.append(etype)
+        if etype is ChainEventType.ChannelAuthorizationIntercept:
+            data.cancel = True
+
+    monkeypatch.setattr(endpoint, "get_notification_configs", lambda **_: configs)
+    monkeypatch.setattr(eventmanager, "check", lambda _event_type: True)
+    monkeypatch.setattr(eventmanager, "send_event", veto)
+    endpoint.create_authorization(
+        ChannelMemberCreate(notification_id=member.notification_id, sender_id=member.sender_id, status="disabled"),
+        user=SimpleNamespace(id=1),
+    )
+    assert service.find("Telegram", "机器人A", "direct").status == "disabled"
+    assert events == [EventType.ChannelAuthorizationChanged]
+
+
+def test_batch_approval_veto_keeps_members_and_receipts_unchanged(channel_authorization, monkeypatch):
+    """
+    第二个成员被否决时，整批不写入、不登记回执、不广播审批成功。
+    """
+    service, _, _ = channel_authorization
+    members = [service.request("Telegram", "机器人A", f"veto-{index}", "成员") for index in range(2)]
+    with SessionFactory() as session:
+        before = set(session.scalars(select(OutboxMessage.id)))
+    events = []
+
+    def veto_second(*, etype, data):
+        """
+        仅在第二次审批回调否决。
+        """
+        events.append(etype)
+        if len(events) == 2:
+            data.cancel = True
+
+    monkeypatch.setattr(eventmanager, "check", lambda _event_type: True)
+    monkeypatch.setattr(eventmanager, "send_event", veto_second)
+    with pytest.raises(ChannelAuthorizationIntercepted):
+        service.manage_members("approve", tuple((m.id, m.updated_at) for m in members), reviewer_id=1)
+    assert events == [ChainEventType.ChannelAuthorizationIntercept] * 2
+    assert [service.find("Telegram", "机器人A", m.sender_id) for m in members] == members
+    with SessionFactory() as session:
+        assert set(session.scalars(select(OutboxMessage.id))) == before
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_approval_cannot_overwrite_concurrent_disable(channel_authorization, monkeypatch, batch):
+    """
+    审核回调期间另一个事务停用成员，外层写入必须报告版本冲突并且不产生批准广播。
+    """
+    from app.application.security.authorization import ChannelAuthorizationConflict
+
+    service, _, _ = channel_authorization
+    member = service.request("Telegram", "机器人A", "race", "成员")
+    events = []
+
+    def disable(*, etype, data):
+        """
+        以独立写事务模拟另一名管理员抢先停用。
+        """
+        events.append((etype, data.action))
+        if etype is ChainEventType.ChannelAuthorizationIntercept:
+            service.update(member.id, status="disabled", role="member", scopes=(), reviewer_id=2)
+
+    monkeypatch.setattr(eventmanager, "check", lambda _event_type: True)
+    monkeypatch.setattr(eventmanager, "send_event", disable)
+    with pytest.raises(ChannelAuthorizationConflict):
+        if batch:
+            service.manage_members("approve", ((member.id, member.updated_at),), reviewer_id=1)
+        else:
+            service.update(member.id, status="approved", role="member", scopes=("search",), reviewer_id=1, queue_receipt=True)
+    assert service.find("Telegram", "机器人A", "race").status == "disabled"
+    assert events == [
+        (ChainEventType.ChannelAuthorizationIntercept, "approve"),
+        (EventType.ChannelAuthorizationChanged, "disable"),
+    ]
 
 
 

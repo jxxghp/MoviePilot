@@ -41,6 +41,7 @@ from app.db.oper.passkey import PassKeyOper
 from app.db.oper.systemconfig import SystemConfigOper
 from app.db.session import SessionFactory
 from app.runtime.cache import TTLCache
+from app.runtime.events import eventmanager
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting, update_runtime_setting
 from app.startup.composition.context import (
@@ -105,7 +106,7 @@ def configure_security_services(executor: "AsyncDatabaseExecutor") -> SecurityCo
     users = build_transactional_user_repository()
     configure_webpush_services()
     configure_channel_authorization(ChannelAuthorizationService(
-        partial(authorization_scope, SessionFactory), executor=executor,
+        partial(authorization_scope, SessionFactory), executor=executor, events=eventmanager,
     ))
     _backfill_superuser_setting(users)
     configure_user_lookups(
