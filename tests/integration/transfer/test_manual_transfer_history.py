@@ -1330,15 +1330,17 @@ def test_replanning_refused_transfer_keeps_existing_library_file(
     assert ("history", 13) in deleted
 
 
-@pytest.mark.parametrize("failure_stage,cleans", [("overwrite", False), ("transfer", True)])
-def test_failed_history_retry_does_not_clean_refused_target(monkeypatch, failure_stage, cleans):
+@pytest.mark.parametrize("status,failure_stage,cleans", [
+    (False, "overwrite", False), (False, "transfer", True), (True, None, True),
+])
+def test_history_retry_cleans_only_targets_written_by_task(monkeypatch, status, failure_stage, cleans):
     """
-    从整理记录重试时，只清理失败任务自己写入的旧目标，不把已有媒体文件登记为待清理项。
+    从整理记录重试时清理该任务写入的旧目标，成功记录保持原有清理；拒绝覆盖指向的已有媒体文件不登记为待清理项。
     """
     source = make_fileitem("/downloads/Test.Show.S01E02.mkv")
     existing = make_fileitem("/library/Test Show/Season 1/Test Show - S01E01.mkv")
     record = TransferHistorySnapshot(
-        id=7, status=False, mode="copy", src_fileitem=source.model_dump(), dest_fileitem=existing.model_dump(),
+        id=7, status=status, mode="copy", src_fileitem=source.model_dump(), dest_fileitem=existing.model_dump(),
         failure_stage=failure_stage, errmsg="", src=source.path, src_storage="local",
     )
     captured = {}
