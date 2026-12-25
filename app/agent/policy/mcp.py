@@ -25,6 +25,7 @@ OPERATION_DESCRIPTIONS = {
     ),
     "download.tasks.active": "列出正在下载的任务及其规范媒体上下文。",
     "filter.builtin": "列出内置种子过滤规则。",
+    "filter.draft": "读取含完整自定义规则和规则组的管理草稿，并返回并发版本。",
     "filter.custom": "列出用户自定义的种子过滤规则。",
     "filter.custom.add": "创建一条自定义种子过滤规则。",
     "filter.custom.delete": "删除一条自定义种子过滤规则。",

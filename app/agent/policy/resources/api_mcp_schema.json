@@ -8442,6 +8442,22 @@
     },
     {
       "additionalProperties": false,
+      "description": "读取含完整自定义规则和规则组的管理草稿，并返回并发版本。请求方法：GET；路径：/api/v1/rule/draft。操作效果：safe_read；身份范围：admin。所需角色：system_admin。",
+      "properties": {
+        "operation_id": {
+          "const": "filter.draft",
+          "description": "白名单中的精确操作标识，用于选择对应 oneOf 分支。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "operation_id"
+      ],
+      "title": "filter.draft",
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
       "description": "创建一个命名过滤规则组。请求方法：POST；路径：/api/v1/rule/groups。操作效果：reversible_write；身份范围：admin。所需角色：system_admin。",
       "properties": {
         "body": {
@@ -17380,6 +17396,7 @@
         "filter.custom.add",
         "filter.custom.delete",
         "filter.custom.update",
+        "filter.draft",
         "filter.group.add",
         "filter.group.delete",
         "filter.group.update",

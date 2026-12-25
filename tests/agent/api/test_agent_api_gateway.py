@@ -24,6 +24,7 @@ from app.agent.policy import (
 )
 from app.agent.policy.api import (
     API_EXTENDED_OPERATION_SPECS,
+    API_FILTER_DRAFT_OPERATION_SPECS,
     API_FIRST_BATCH_OPERATION_SPECS,
     API_MUSIC_OPERATION_SPECS,
     API_OPERATION_ROUTES,
@@ -49,10 +50,11 @@ def test_api_operation_registry_matches_migration_batches() -> None:
     """
     assert len(API_FIRST_BATCH_OPERATION_SPECS) == 54
     assert len(API_PARITY_OPERATION_SPECS) == 17
+    assert len(API_FILTER_DRAFT_OPERATION_SPECS) == 1
     assert len(API_MUSIC_OPERATION_SPECS) == 10
     assert len(API_SYSTEM_OPERATION_SPECS) == 7
     assert len(API_EXTENDED_OPERATION_SPECS) == 145
-    assert len(API_OPERATION_SPECS) == 233
+    assert len(API_OPERATION_SPECS) == 234
     assert {spec.operation_id for spec in API_OPERATION_SPECS} == set(API_OPERATION_ROUTES)
     assert {
         "download.list",
@@ -437,6 +439,7 @@ def test_filter_read_parameters_are_query_fields_not_get_request_bodies() -> Non
     assert "rule_ids" in branches["filter.custom"]["properties"]["query"]["properties"]
     assert "body" not in branches["filter.groups"]["properties"]
     assert "group_names" in branches["filter.groups"]["properties"]["query"]["properties"]
+    assert "body" not in branches["filter.draft"]["properties"]
 
 
 def test_plugin_operations_expose_discovery_before_precise_writes() -> None:

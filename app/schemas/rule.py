@@ -112,3 +112,13 @@ class FilterRuleGroupReorderRequest(BaseModel):
 
     group_names: list[str] = _Field(description="调整后的规则组顺序")
     expected_group_names: Optional[list[str]] = _Field(default=None, description="调整前预期的规则组顺序，用于检测并发修改")
+
+
+class RuleDraftState(BaseModel):
+    """
+    同一次读取获得的完整规则双配置。
+    """
+
+    revision: str = _Field(description="防止并发覆盖的双配置内容版本")
+    custom_rules: list[CustomRule] = _Field(description="自定义规则及排序")
+    rule_groups: list[FilterRuleGroup] = _Field(description="规则组及排序")

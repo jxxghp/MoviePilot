@@ -26,6 +26,33 @@ from app.schemas.types import SystemConfigKey
 from app.startup.composition import subscription as composition
 
 
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        (SystemConfigKey.CustomFilterRules.value, {}, "不是完整对象列表"),
+        (SystemConfigKey.UserFilterRuleGroups.value, {}, "不是完整对象列表"),
+        (SystemConfigKey.CustomFilterRules.value, [None], "规则定义必须是对象"),
+        (SystemConfigKey.CustomFilterRules.value, [{"name": "规则"}], "缺少有效 ID"),
+        (SystemConfigKey.UserFilterRuleGroups.value, [{"name": "  "}], "缺少有效名称"),
+        (SystemConfigKey.CustomFilterRules.value, [{"id": "A", "name": "A"}, {"id": "A", "name": "B"}], "重复 ID"),
+        (SystemConfigKey.UserFilterRuleGroups.value, [{"name": "组"}, {"name": "组"}], "重复名称"),
+    ],
+)
+def test_draft_refuses_malformed_existing_identities(monkeypatch, key, value, message) -> None:
+    """
+    缺失或重复的旧身份不能在联合保存时被当作删除后静默丢弃。
+    """
+    snapshot = {
+        SystemConfigKey.CustomFilterRules.value: [{"id": "A", "name": "规则 A"}],
+        SystemConfigKey.UserFilterRuleGroups.value: [{"name": "默认", "rule_string": "A"}],
+    }
+    snapshot[key] = value
+    monkeypatch.setattr(filtering, "get_configured_system_config", lambda: SimpleNamespace(get=lambda: snapshot))
+    service = filtering.FilterRuleService(None, None, AsyncMock())
+    with pytest.raises(ValueError, match=message):
+        service.get_draft_state()
+
+
 @pytest.mark.parametrize("operation", ["add", "update", "delete"])
 def test_custom_rule_mutations_reject_stale_snapshots(db, monkeypatch, operation) -> None:
     """

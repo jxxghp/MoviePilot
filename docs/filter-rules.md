@@ -6,3 +6,7 @@
 可以把自定义规则 `MYHDR10` 和 `MYSDR` 都加入 `format` 组。每条规则可以加入多个组。
 内置的 `4K`、`1080P`、`720P` 都属于 `resolution`，自定义分辨率规则也可以填这个组名。
 导入导出时，自定义规则的 `conflict_groups` 是组名数组。Agent/MCP 入口见 [MCP API](mcp-api.md)。
+
+## 多人编辑与接口调用
+
+管理员用 `GET /api/v1/rule/draft` 读取双配置和 `revision`。

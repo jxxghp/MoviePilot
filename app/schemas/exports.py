@@ -525,6 +525,7 @@ SCHEMA_EXPORTS = {
     'ResourceSubmitOutputContractData': ('app.schemas.event', 'ResourceSubmitOutputContractData'),
     'Response': ('app.schemas.response', 'Response'),
     'RootModel': ('app.schemas.mcp', 'RootModel'),
+    'RuleDraftState': ('app.schemas.rule', 'RuleDraftState'),
     'RuleTestData': ('app.schemas.system', 'RuleTestData'),
     'ScheduleInfo': ('app.schemas.dashboard', 'ScheduleInfo'),
     'ScheduleProgress': ('app.schemas.dashboard', 'ScheduleProgress'),

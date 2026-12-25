@@ -3,10 +3,14 @@
 """
 
 import copy
+import hashlib
+import json
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Dict, Iterable, Optional
+
+from pydantic import BaseModel
 
 from app.application.configuration import get_configured_system_config
 from app.application.rules import (
@@ -16,7 +20,8 @@ from app.application.rules import (
     RuleParser,
 )
 from app.application.subscription.contract import SubscriptionRepository
-from app.schemas.rule import CustomRule, FilterRuleGroup
+from app.schemas.common import JsonData
+from app.schemas.rule import CustomRule, FilterRuleGroup, RuleDraftState
 from app.schemas.types import SystemConfigKey
 
 RULE_ID_PATTERN = re.compile(r"[0-9]*[A-Za-z][A-Za-z0-9]*")
@@ -24,6 +29,41 @@ RULE_TOKEN_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9]*|[0-9][A-Za-z0-9]+")
 NUMERIC_RANGE_PATTERN = re.compile(r"^\d+(?:\.\d+)?(?:\s*-\s*\d+(?:\.\d+)?)?$")
 SIZE_COMPARISON_PATTERN = re.compile(r"^[<>]\s*\d+(?:\.\d+)?$")
 RuleConfigPublisher = Callable[[SystemConfigKey, Any], Awaitable[None]]
+
+
+def _fingerprint(value: object) -> str:
+    """
+    使用字典键顺序无关、数组顺序敏感的规范 JSON 计算指纹。
+    """
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _definitions(values: Iterable[object]) -> list[dict[str, JsonData]]:
+    """
+    提取模型或持久化字典中的定义，拒绝损坏项以免静默删除。
+    """
+    result: list[dict[str, JsonData]] = []
+    for value in values:
+        if isinstance(value, BaseModel):
+            result.append(value.model_dump(exclude_none=True))
+        elif isinstance(value, Mapping):
+            result.append(dict(value))
+        else:
+            raise ValueError("规则定义必须是对象")
+    return result
+
+
+def rule_snapshot_fingerprint(custom_rules: Iterable[object], rule_groups: Iterable[object]) -> str:
+    """
+    计算完整双配置版本，不受分析器或内置规则升级影响。
+
+    :param custom_rules: 按保存顺序排列的自定义规则
+    :param rule_groups: 按保存顺序排列的规则组
+    :return: 当前存储内容的 SHA-256 十六进制指纹
+    """
+    return _fingerprint([_definitions(custom_rules), _definitions(rule_groups)])
+
 
 MEDIA_TYPE_ALIASES = {
     "movie": "电影",
@@ -485,6 +525,47 @@ class FilterRuleService:
         self._subscriptions = subscriptions
         self._mutation_scope = mutation_scope
         self._publish_config_changed = publish_config_changed
+
+    @staticmethod
+    def _current_draft() -> tuple[list[dict[str, JsonData]], list[dict[str, JsonData]], str]:
+        """
+        从同一运行快照读取完整双配置，损坏的定义不能被静默过滤。
+
+        :return: 原始自定义规则、规则组及完整内容版本
+        """
+        snapshot = get_configured_system_config().get()
+        custom = snapshot.get(SystemConfigKey.CustomFilterRules.value)
+        groups = snapshot.get(SystemConfigKey.UserFilterRuleGroups.value)
+        if custom is not None and not isinstance(custom, list):
+            raise ValueError("现有自定义规则不是完整对象列表")
+        if groups is not None and not isinstance(groups, list):
+            raise ValueError("现有规则组不是完整对象列表")
+        rules = _definitions(custom or [])
+        definitions = _definitions(groups or [])
+        rule_ids = [item.get("id") for item in rules]
+        if any(not isinstance(value, str) or not value for value in rule_ids):
+            raise ValueError("现有自定义规则缺少有效 ID，无法安全保存完整草稿")
+        if len(set(rule_ids)) != len(rule_ids):
+            raise ValueError("现有自定义规则包含重复 ID，无法安全保存完整草稿")
+        group_names = [item.get("name") for item in definitions]
+        if any(not isinstance(value, str) or not value.strip() for value in group_names):
+            raise ValueError("现有规则组缺少有效名称，无法安全保存完整草稿")
+        if len(set(group_names)) != len(group_names):
+            raise ValueError("现有规则组包含重复名称，无法安全保存完整草稿")
+        return rules, definitions, rule_snapshot_fingerprint(rules, definitions)
+
+    def get_draft_state(self) -> RuleDraftState:
+        """
+        返回页面联合编辑所需的完整规则草稿和版本。
+
+        :return: 当前自定义规则、规则组和版本指纹
+        """
+        rules, groups, revision = self._current_draft()
+        return RuleDraftState(
+            revision=revision,
+            custom_rules=[CustomRule.model_validate(item) for item in rules],
+            rule_groups=[FilterRuleGroup.model_validate(item) for item in groups],
+        )
 
     @staticmethod
     def query_builtin(rule_ids: Optional[list[str]] = None) -> dict[str, Any]:

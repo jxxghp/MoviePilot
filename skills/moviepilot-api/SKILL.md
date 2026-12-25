@@ -24,7 +24,7 @@ allowed-api-operations: >-
   search.results filter.builtin filter.custom filter.groups filter.custom.add filter.custom.update
   filter.custom.delete filter.group.add filter.group.update filter.group.delete plugin.data
   config.system.list config.system.describe config.system.get config.system.update slash.run
-  music.recognize music.explore music.album.get music.album.related music.artist.get
+  filter.draft music.recognize music.explore music.album.get music.album.related music.artist.get
   music.artist.albums music.artist.related music.cache.get music.cache.delete music.cache.clear
   system.versions system.update.status system.update.check system.update.download system.restart
   system.update.install system.upgrade.dev dashboard.media.statistics dashboard.storage

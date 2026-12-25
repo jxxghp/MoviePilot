@@ -44,6 +44,14 @@ Identity scope: `admin`; required role: `system_admin`.
 - `query`: none
 - `body`: `conflict_groups` (array<string>|null): 替换互斥组成员关系；空列表清除，省略则保留，最多 32 组; `exclude` (string|null): 排除正则; `include` (string|null): 包含正则; `name` (string|null): 显示名称; `new_rule_id` (string|null): 修改后的规则标识; `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围; `seeders` (string|null): 允许的最少做种人数; `size_range` (string|null): 单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制
 
+### `filter.draft`
+`GET /api/v1/rule/draft`; policy effect: `safe_read`.
+Purpose: 读取含完整自定义规则和规则组的管理草稿，并返回并发版本。
+Identity scope: `admin`; required role: `system_admin`.
+- `path_params`: none
+- `query`: none
+- `body`: none
+
 ### `filter.group.add`
 `POST /api/v1/rule/groups`; policy effect: `reversible_write`.
 Purpose: 创建一个命名过滤规则组。

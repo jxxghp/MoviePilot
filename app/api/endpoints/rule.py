@@ -35,9 +35,21 @@ from app.schemas.rule import (
 from app.schemas.rule import (
     FilterRuleGroupUpdateRequest as _SchemaFilterRuleGroupUpdateRequest,
 )
+from app.schemas.rule import RuleDraftState as _SchemaRuleDraftState
 from app.startup.composition.context import HostRuntime
 
 router = ResponseAPIRouter()
+
+
+@router.get("/draft", summary="读取规则联合编辑草稿", response_model=_SchemaResponse[_SchemaRuleDraftState])
+def get_rule_draft(
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    runtime: HostRuntime = Depends(get_host_runtime),
+) -> _SchemaResponse[Any]:
+    """
+    读取自定义规则与规则组的统一草稿及并发版本。
+    """
+    return _SchemaResponse(success=True, data=_service(runtime).get_draft_state())
 
 
 def _service(runtime: HostRuntime) -> FilterRuleService:
