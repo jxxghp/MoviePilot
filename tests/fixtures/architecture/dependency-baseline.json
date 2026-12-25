@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11714,
-  "edge_sha256": "e881db145678acf4deda8150bb78fb3adfd00e030daace1be822b191d69beafe",
+  "edge_count": 11716,
+  "edge_sha256": "467b7afea8ff67366b67edb9e1e57a20c91bba14cce056626d825bea730b6625",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -3678,6 +3678,7 @@
     "app.api.endpoints.transfer -> app.application.transfer",
     "app.api.endpoints.transfer -> app.application.transfer.execution",
     "app.api.endpoints.transfer -> app.application.transfer.feedback",
+    "app.api.endpoints.transfer -> app.application.transfer.history",
     "app.api.endpoints.transfer -> app.chain",
     "app.api.endpoints.transfer -> app.chain.media",
     "app.api.endpoints.transfer -> app.chain.transfer",
@@ -7104,6 +7105,7 @@
     "app.chain.transfer.retry -> app.application.transfer",
     "app.chain.transfer.retry -> app.application.transfer.execution",
     "app.chain.transfer.retry -> app.application.transfer.feedback",
+    "app.chain.transfer.retry -> app.application.transfer.history",
     "app.chain.transfer.retry -> app.application.transfer.recovery",
     "app.chain.transfer.retry -> app.chain",
     "app.chain.transfer.retry -> app.chain._contracts",

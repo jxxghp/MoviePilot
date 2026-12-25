@@ -20,7 +20,7 @@ from app.application.history.retry import (
     is_skip_action,
 )
 from app.application.storage import StorageSnapshot
-from app.application.transfer.history import history_file_fingerprint
+from app.application.transfer.history import history_file_fingerprint, without_refused_target
 from app.application.transfer.workflow import (
     TransferAdmission,
     TransferAdmissionConflictError,
@@ -1089,8 +1089,9 @@ class TransferWorkflowOwner(_TransferOwnerBase):
                                         err_msgs.append(message)
                                     # 普通失败重试仍由唯一 持久任务调度器继续原计划。
                                     continue
+                            # 未确认重新整理时，拒绝覆盖所指向的已有文件不属于失败任务，不能随历史一起删除。
                             state, message = self._delete_manual_transfer_history(
-                                history=transferd,
+                                history=transferd if reorganize else without_refused_target(transferd),
                                 transfer_history_oper=transfer_history_oper,
                                 storage_snapshot=storage_snapshot,
                             )
