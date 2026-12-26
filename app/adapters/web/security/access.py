@@ -5,6 +5,7 @@
 import datetime
 from datetime import timedelta
 from typing import Annotated, Any, Callable, Optional
+from urllib.parse import unquote
 
 import jwt
 from fastapi import HTTPException, Request, Response, Security, status
@@ -332,7 +333,8 @@ def verify_token(
         payload = _decode_or_http_error(jwt_token, "authentication")
         _validate_token_identity(payload)
         if payload.agent_authorization_id:
-            if request.method != payload.agent_method or request.url.path != payload.agent_path:
+            expected_path = unquote(payload.agent_path or "")
+            if request.method != payload.agent_method or request.url.path != expected_path:
                 raise HTTPException(status_code=403, detail="渠道凭据只能用于指定的业务操作")
             return payload
         set_or_refresh_resource_token_cookie(request, response, payload)

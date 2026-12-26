@@ -18,7 +18,7 @@ from app.application.messaging.delivery import (
     prepare_notification_messages,
     publish_notification_progress,
 )
-from app.application.messaging.message import MessageTemplateHelper, apply_message_reply
+from app.application.messaging.message import MessageTemplateHelper, apply_message_reply, notification_delivery_status
 from app.application.messaging.template.context import NotificationFacts, format_notification_time
 from app.application.notification import get_notification_missing_user_policy, get_notification_switch
 from app.application.security.user import ChainUserRepository, OwnerNotificationSettings
@@ -28,10 +28,11 @@ from app.domain.meta.metabase import MetaBase
 from app.foundation.identity import normalize_internal_user_id
 from app.runtime.correlation import correlation_scope
 from app.runtime.log import logger
+from app.schemas.event import NotificationEventData, NotificationInterceptEventData
 from app.schemas.message import Message, MessageResponse
 from app.schemas.notification import ChannelCapability, ChannelCapabilityManager
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import EventType, NotificationChannel
+from app.schemas.types import ChainEventType, EventType, NotificationChannel
 
 
 class _IncompleteNotificationDelivery(RuntimeError):
@@ -447,6 +448,113 @@ class NotificationMixin:
     _normalize_notification_for_dispatch: Callable[[Message], Message]
     _build_notice_message_data: Callable[[Message], dict[str, Any]]
 
+    def _has_event_handler(self, event_type: EventType | ChainEventType) -> bool:
+        """
+        无订阅时跳过扩展载荷构造，保留旧事件端口的行为。
+        """
+        check = getattr(getattr(self, "eventmanager", None), "check", None)
+        return bool(check and check(event_type))
+
+    @staticmethod
+    def _protected_notification(message: Message) -> bool:
+        """
+        强制私聊、审批回执和任务结果只允许观察投递阶段，不发布内容或开放拦截。
+        """
+        return message.private_delivery or message.delivery_kind in {"authorization_receipt", "task_result"}
+
+    def _notification_fields(self, message: Message) -> dict[str, Any]:
+        """
+        仅投影展示字段和渠道标识，不向事件传递连接、任务凭据或可变路由对象。
+        """
+        if self._protected_notification(message):
+            return {"type": message.mtype, "channel": message.channel, "source": message.source}
+        return {
+            "type": message.mtype, "title": message.title, "text": message.text,
+            "image": message.image, "poster": message.poster, "link": message.link,
+            "parse_mode": message.parse_mode, "userid": message.userid,
+            "channel": message.channel, "source": message.source,
+        }
+
+    def _notification_intercept_payload(self, message: Message) -> NotificationInterceptEventData | None:
+        """
+        强制私聊、审批回执和任务结果由宿主按原授权投递。
+        """
+        if self._protected_notification(message):
+            return None
+        if not self._has_event_handler(ChainEventType.NotificationIntercept):
+            return None
+        return NotificationInterceptEventData(**self._notification_fields(message))
+
+    @staticmethod
+    def _apply_notification_intercept(message: Message, payload: NotificationInterceptEventData) -> bool:
+        """
+        同步与异步入口共用展示字段白名单，忽略类型不合法的插件回写。
+        """
+        if payload.cancel is True:
+            return False
+        for field in ("title", "text", "image", "poster", "link", "parse_mode"):
+            value = getattr(payload, field)
+            if value is None or isinstance(value, str):
+                setattr(message, field, value)
+        return True
+
+    def _intercept_notification(self, message: Message) -> bool:
+        """
+        发送前运行同步链式拦截，返回是否继续当前路由。
+        """
+        payload = self._notification_intercept_payload(message)
+        if payload is None:
+            return True
+        self.eventmanager.send_event(etype=ChainEventType.NotificationIntercept, data=payload)
+        return self._apply_notification_intercept(message, payload)
+
+    async def _async_intercept_notification(self, message: Message) -> bool:
+        """
+        等待异步链式拦截结束后采用允许修改的展示字段。
+        """
+        payload = self._notification_intercept_payload(message)
+        if payload is None:
+            return True
+        await self.eventmanager.async_send_event(etype=ChainEventType.NotificationIntercept, data=payload)
+        return self._apply_notification_intercept(message, payload)
+
+    def _publish_notification_event(self, message: Message, status: str) -> None:
+        """
+        广播只入队，不等待插件。观察失败不能影响发送结果或触发持久消息重试。
+
+        :param message: 本次路由的实际消息
+        :param status: 预处理、排队状态或本次发送结果
+        """
+        event_type = (
+            EventType.NotificationPrepared if status in {"prepared", "queued", "handled", "cancelled"}
+            else EventType.NotificationSent
+        )
+        try:
+            if not self._has_event_handler(event_type):
+                return
+            payload = NotificationEventData(
+                **self._notification_fields(message),
+                status=status,
+                success={"confirmed": True, "cancelled": False, "failed": False}.get(status),
+                error="delivery_failed" if status == "failed" else None,
+            )
+            self.eventmanager.send_event(etype=event_type, data=payload)
+        except Exception:
+            logger.warning("通知观察事件发布失败：%s", status)
+
+    def _notification_queue_options(self, kwargs: dict[str, object]) -> dict[str, object]:
+        """
+        只向内部队列提供宿主观察回调，在真正发送时结算，不把回调传给渠道。
+        """
+        options = dict(kwargs)
+        options.pop("_notification_observer", None)
+        try:
+            if self._has_event_handler(EventType.NotificationSent) or self._has_event_handler(EventType.NotificationPrepared):
+                options["_notification_observer"] = self._publish_notification_event
+        except Exception:
+            logger.warning("通知观察事件订阅检查失败")
+        return options
+
     def post_message(
             self,
             message: Optional[Message] = None,
@@ -525,9 +633,11 @@ class NotificationMixin:
         immediately: bool,
         kwargs: dict[str, object],
         legacy_handlers: bool = True,
-    ) -> None:
+    ) -> object:
         """
-        普通通知使用调度队列；durable 恢复同步执行并传播 能力提供方 错误。
+        普通通知使用调度队列，持久投递恢复时同步执行并传播提供方错误。
+
+        :return: 严格发送时返回提供方结果，普通发送由队列发布结果
         """
         if strict_delivery:
             host = cast(ChainRuntimeMixinHost, self)
@@ -543,13 +653,14 @@ class NotificationMixin:
                 raise RuntimeError("私聊投递没有提供方确认，未回退其他目标")
             if any(item.status not in {"confirmed", "skipped"} for item in deliveries):
                 raise _IncompleteNotificationDelivery("部分通知投递尚未确认")
-            return
+            return result
         self.messagequeue.send_message(
             "post_message",
             message=message,
             immediately=immediately,
-            **kwargs,
+            **self._notification_queue_options(kwargs),
         )
+        return None
 
     def _dispatch_notification_steps(
         self,
@@ -626,12 +737,20 @@ class NotificationMixin:
             """
             沿用通知事件先于插件的顺序，并判断插件是否接管当前路由。
             """
+            if not self._intercept_notification(message):
+                self._publish_notification_event(message, "cancelled")
+                return False
             self.eventmanager.send_event(etype=EventType.NoticeMessage, data=self._build_notice_message_data(message))
             deliveries = message.collect_delivery_results()
-            continue_host = host.prepare_notification_plugins(message)
-            if not continue_host and any(item.status not in {"confirmed", "skipped"} for item in deliveries):
-                publish_notification_progress(deliveries)
-                raise _IncompleteNotificationDelivery("部分通知投递尚未确认")
+            try:
+                continue_host = host.prepare_notification_plugins(message)
+                if not continue_host and any(item.status not in {"confirmed", "skipped"} for item in deliveries):
+                    publish_notification_progress(deliveries)
+                    raise _IncompleteNotificationDelivery("部分通知投递尚未确认")
+            except Exception:
+                self._publish_notification_event(message, "failed")
+                raise
+            self._publish_notification_event(message, "prepared" if continue_host else "handled")
             return continue_host
 
         messages = prepare_notification_messages(original, tuple(step.message for step in steps), prepare)
@@ -645,14 +764,27 @@ class NotificationMixin:
         执行一个路由的通知事件和实际投递。
         """
         if legacy_handlers:
+            if not self._intercept_notification(step.message):
+                self._publish_notification_event(step.message, "cancelled")
+                return
+            self._publish_notification_event(step.message, "prepared")
             self.eventmanager.send_event(
                 etype=EventType.NoticeMessage,
                 data=self._build_notice_message_data(step.message),
             )
-        self._deliver_notification(
-            step.message, strict_delivery=strict_delivery, immediately=step.immediately, kwargs=kwargs,
-            legacy_handlers=legacy_handlers,
-        )
+        try:
+            result = self._deliver_notification(
+                step.message, strict_delivery=strict_delivery, immediately=step.immediately, kwargs=kwargs,
+                legacy_handlers=legacy_handlers,
+            )
+        except _IncompleteNotificationDelivery:
+            self._publish_notification_event(step.message, notification_delivery_status(step.message, None))
+            raise
+        except Exception:
+            self._publish_notification_event(step.message, "failed")
+            raise
+        if strict_delivery:
+            self._publish_notification_event(step.message, notification_delivery_status(step.message, result))
 
     async def async_post_message(
             self,
@@ -737,12 +869,15 @@ class NotificationMixin:
                     )
             elif isinstance(step, _NotificationRouteLog):
                 logger.info(step.message)
+            elif not await self._async_intercept_notification(step.message):
+                self._publish_notification_event(step.message, "cancelled")
             else:
+                self._publish_notification_event(step.message, "prepared")
                 await self.eventmanager.async_send_event(
                     etype=EventType.NoticeMessage,
                     data=self._build_notice_message_data(step.message),
                 )
-                delivery_kwargs = dict(kwargs)
+                delivery_kwargs = self._notification_queue_options(kwargs)
                 if strict_delivery:
                     delivery_kwargs["raise_exception"] = True
                 await self.messagequeue.async_send_message(

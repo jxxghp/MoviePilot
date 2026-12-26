@@ -185,6 +185,8 @@ def update_authorization(
             member_id, status=payload.status, role=payload.role, scopes=tuple(payload.scopes),
             reviewer_id=user.id, queue_receipt=True,
         )
+    except ChannelAuthorizationConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return _SchemaResponse(success=True, message=_RECEIPT_STATUS, data=_project(member))
@@ -210,13 +212,13 @@ def create_authorization(
         raise HTTPException(status_code=400, detail="目标渠道不存在或尚未启用")
     service = _service()
     try:
-        member = service.request(
-            channel,
-            config.name or "",
-            payload.sender_id.strip(),
-            payload.display_name.strip(),
-            connection_id=config.id,
-        )
+        # 直接管理已有成员不重复发起申请，避免申请拦截器阻止管理员撤权。
+        sender_id = payload.sender_id.strip()
+        member = service.find(channel, config.name or "", sender_id, connection_id=config.id)
+        if member is None:
+            member = service.request(
+                channel, config.name or "", sender_id, payload.display_name.strip(), connection_id=config.id,
+            )
     except (PermissionError, ValueError) as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     try:
@@ -224,6 +226,8 @@ def create_authorization(
             member.id, status=payload.status, role=payload.role, scopes=tuple(payload.scopes),
             reviewer_id=user.id, queue_receipt=True,
         )
+    except ChannelAuthorizationConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     return _SchemaResponse(success=True, message=_RECEIPT_STATUS, data=_project(member))
