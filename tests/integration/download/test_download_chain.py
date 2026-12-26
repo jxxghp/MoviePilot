@@ -376,6 +376,182 @@ def test_subtitle_fallback_separates_storage_identity_from_path(download_hash, s
     assert result == (storage, Path("/downloads/TV/Demo.Show"))
 
 
+@pytest.mark.parametrize(
+    ("save_path", "content_path", "folder_name", "progress", "state", "pending", "expected"),
+    [
+        pytest.param("/save", "/temp/Demo.Show", "Demo.Show", 20, "downloading", True, None, id="temp-outside"),
+        pytest.param("/save", "/save/temp/Demo.Show", "Demo.Show", 20, "downloading", True, None, id="temp-inside-save"),
+        pytest.param("/save", "/save/temp/Demo.mkv", "", 20, "paused", True, None, id="single-file-temp"),
+        pytest.param("/save", "/temp/Demo.Show", "Demo.Show", 100, "completed", True, None, id="moving-outside"),
+        pytest.param("smb:/save", "/save/Demo.Show", "Demo.Show", 100, "completed", True, None, id="storage-mismatch"),
+        pytest.param(r"D:\save", r"D:\temp\Demo.Show", "Demo.Show", 20, "downloading", True, None, id="windows-temp-outside"),
+        pytest.param(
+            r"D:\save", r"D:\save\temp\Demo.Show", "Demo.Show", 20, "downloading", True, None,
+            id="windows-temp-inside-save",
+        ),
+        pytest.param(
+            r"d:\save", r"D:\save\Demo.Show", "Demo.Show", 100, "completed", False,
+            ("local", Path("D:/save/Demo.Show")), id="windows-migrated",
+        ),
+        pytest.param(
+            "/save", "/save/Demo.Show", "Demo.Show", 20, "downloading", False,
+            ("local", Path("/save/Demo.Show")), id="no-temp",
+        ),
+        pytest.param(
+            "/save", "/save/Demo.Show/a/Demo.mkv", "Demo.Show", 20, "downloading", False,
+            ("local", Path("/save/Demo.Show/a/Demo.Show")), id="nested-single",
+        ),
+        pytest.param(
+            "/save", "/save/Demo.mkv", "", 20, "downloading", False,
+            ("local", Path("/save")), id="single-file",
+        ),
+        pytest.param(
+            "/save", "/save/Demo/Demo.mkv", "", 100, "completed", False,
+            ("local", Path("/save/Demo")), id="single-file-subfolder-completed",
+        ),
+        pytest.param(
+            "/save", "/save/Demo.Show", "Demo.Show", 100, "completed", False,
+            ("local", Path("/save/Demo.Show")), id="migrated",
+        ),
+        pytest.param(
+            "/save/Demo.Show", "/save/Demo.Show", "Demo.Show", 20, "downloading", False,
+            ("local", Path("/save/Demo.Show")), id="rtorrent-same-dir",
+        ),
+    ],
+)
+def test_subtitle_waits_until_content_leaves_temp_path(
+    save_path, content_path, folder_name, progress, state, pending, expected,
+):
+    """
+    内容仍在 TempPath 时必须等待，迁入保存目录或未启用 TempPath 时直接解析目标目录。
+    """
+    kwargs = {
+        "download_dir": Path("/save"),
+        "folder_name": folder_name,
+        "download_hash": "hash123",
+        "downloader": "qb",
+        "list_torrents": MagicMock(return_value=[DownloaderTorrent(
+            hash="hash123",
+            save_path=save_path,
+            content_path=content_path,
+            progress=progress,
+            state=state,
+        )]),
+    }
+    if pending:
+        with pytest.raises(download_subtitle.SiteSubtitleContentPending):
+            download_subtitle._resolve_site_subtitle_target_dir(**kwargs)
+    else:
+        assert download_subtitle._resolve_site_subtitle_target_dir(**kwargs) == expected
+
+
+def test_download_site_subtitles_skips_storage_and_site_when_in_temp_path(monkeypatch):
+    """
+    下载任务仍在 TempPath 时直接抛出等待异常，不访问存储目录也不请求站点字幕链接。
+    """
+    class _FakeTorrentHelper:
+        """
+        提供固定的多文件种子目录名。
+        """
+
+        def get_fileinfo_from_torrent_content(self, _content):
+            """
+            返回多文件种子目录名。
+            """
+            return "Demo.Movie", []
+
+    class _FailStorageChain:
+        """
+        断言等待临时目录迁出期间不会触碰存储层。
+        """
+
+        def get_file_item(self, *_args, **_kwargs):
+            """
+            若尝试检查目录存在性则让测试失败。
+            """
+            pytest.fail("内容仍在临时目录时不应检查或等待存储目录")
+
+    monkeypatch.setattr(download_subtitle, "TorrentHelper", _FakeTorrentHelper)
+    monkeypatch.setattr(download_subtitle, "StorageChain", _FailStorageChain)
+
+    chain = DownloadChain.__new__(DownloadChain)
+    chain.runtime_config = SimpleNamespace(
+        download_subtitle=True,
+        proxy=None,
+        temporary_path=Path("/tmp/moviepilot-test"),
+        subtitle_extensions=tuple(settings.RMT_SUBEXT),
+        user_agent="MoviePilotTest",
+    )
+    chain.list_torrents = MagicMock(return_value=[DownloaderTorrent(
+        hash="hash123",
+        downloader="qb",
+        save_path="/downloads",
+        content_path="/incomplete/Demo.Movie",
+        progress=15,
+        state="downloading",
+    )])
+    chain._site_subtitle_links = MagicMock()
+    context = Context(
+        torrent_info=TorrentInfo(page_url="https://example.com/torrent/1"),
+    )
+
+    with pytest.raises(download_subtitle.SiteSubtitleContentPending):
+        chain.download_site_subtitles(
+            context=context,
+            download_dir=Path("/downloads"),
+            torrent_content=b"torrent-content",
+            download_hash="hash123",
+            downloader="qb",
+        )
+
+    chain._site_subtitle_links.assert_not_called()
+
+
+def test_background_download_added_skips_pending_temp_path_subtitle_without_error(monkeypatch):
+    """
+    非持久后台回退路径遇到仍在 TempPath 的任务时跳过字幕并记为信息日志，不误报错误。
+    """
+    submitted = []
+
+    class _FakeThreadHelper:
+        """
+        捕获提交的后台回调以便同步执行。
+        """
+
+        def submit(self, func, *args, **kwargs):
+            """
+            记录提交的回调及参数。
+            """
+            submitted.append((func, args, kwargs))
+
+    info_logs = []
+    error_logs = []
+    monkeypatch.setattr(download_processing, "ThreadHelper", _FakeThreadHelper)
+    monkeypatch.setattr(download_processing.logger, "info", info_logs.append)
+    monkeypatch.setattr(download_processing.logger, "error", error_logs.append)
+
+    chain = DownloadChain.__new__(DownloadChain)
+    chain.download_added = MagicMock()
+    chain.download_site_subtitles = MagicMock(
+        side_effect=download_subtitle.SiteSubtitleContentPending("仍在临时目录")
+    )
+    context = Context(torrent_info=TorrentInfo(page_url="https://example.com/torrent/1"))
+
+    chain._submit_download_added_task(
+        context=context,
+        download_dir=Path("/downloads"),
+        torrent_content=b"torrent-content",
+        download_hash="hash123",
+        downloader="qb",
+    )
+
+    assert len(submitted) == 1
+    task, args, kwargs = submitted[0]
+    task(*args, **kwargs)
+    assert any("临时目录" in msg for msg in info_logs)
+    assert error_logs == []
+
+
 def test_download_site_subtitles_does_not_create_missing_save_folder(monkeypatch):
     """
     找不到实际内容目录时应放弃字幕写入，不能制造迁移冲突目录。

@@ -53,11 +53,15 @@ from app.db.adapters.outbox import SqlAlchemyOutboxDispatchStore
 from app.db.session import SessionFactory
 from app.runtime.correlation import correlation_scope
 from app.runtime.events import EventManager
+from app.runtime.log import logger
 from app.runtime.observability import record_metric
 from app.schemas.common import JsonData
 from app.schemas.delivery import DeliveryResult
 from app.schemas.message import Message
 from app.schemas.types import EventType, NotificationChannel
+
+# 站点字幕等待下载内容迁出临时目录的逐次间隔（秒），次数须小于 Outbox 最大派发次数。
+_SUBTITLE_PENDING_DELAYS = (600, 3600, 21600, 86400)
 
 
 class _StaleAuthorizationReceipt(Exception):
@@ -335,18 +339,28 @@ def build_outbox_handlers() -> dict[
     def dispatch_download_subtitle(message: ClaimedOutboxMessage) -> None:
         """
         恢复站点字幕处理，避免模块成功后因字幕失败重复执行模块。
+
+        下载内容仍在临时目录时延后处理；等待次数用尽后放弃字幕，不进入死信。
         """
         from app.chain.download import DownloadChain
+        from app.chain.download.subtitle import SiteSubtitleContentPending
 
         snapshot = restore_download_processing(message.payload)
         with correlation_scope(message.event_key):
-            DownloadChain().download_site_subtitles(
-                context=snapshot.context,
-                download_dir=snapshot.download_dir,
-                torrent_content=snapshot.torrent_content,
-                download_hash=snapshot.download_hash,
-                downloader=snapshot.downloader,
-            )
+            try:
+                DownloadChain().download_site_subtitles(
+                    context=snapshot.context,
+                    download_dir=snapshot.download_dir,
+                    torrent_content=snapshot.torrent_content,
+                    download_hash=snapshot.download_hash,
+                    downloader=snapshot.downloader,
+                )
+            except SiteSubtitleContentPending as pending:
+                if message.attempt > len(_SUBTITLE_PENDING_DELAYS):
+                    logger.warning(f"等待超时，放弃下载站点字幕：{pending}")
+                    return
+                delay = _SUBTITLE_PENDING_DELAYS[max(0, message.attempt - 1)]
+                raise OutboxRetryDelay(str(pending), delay) from pending
 
     handlers: dict[str, Callable[[ClaimedOutboxMessage], None]] = {
         durable_event_topic(event_type): partial(_stage_event_handlers, event_type)

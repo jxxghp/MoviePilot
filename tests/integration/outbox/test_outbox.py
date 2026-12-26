@@ -763,6 +763,122 @@ def test_strict_notification_preserves_legacy_provider_signature(monkeypatch) ->
     assert received[0][1] == "subscribe.complete:7:notification"
 
 
+def test_download_subtitle_delays_while_in_temp_path_and_abandons_after_timeout(monkeypatch) -> None:
+    """
+    站点字幕遇到 TempPath 内容时按阶梯间隔延后重试，耗尽后放弃而不进入死信。
+    """
+    import app.chain.download as download_package
+    from app.chain.download.subtitle import SiteSubtitleContentPending
+    from app.startup.composition import outbox as outbox_composition
+    from app.startup.composition.outbox import _SUBTITLE_PENDING_DELAYS, build_outbox_handlers
+
+    chain = MagicMock()
+    chain.download_site_subtitles.side_effect = SiteSubtitleContentPending("仍在临时目录：/temp/Demo.Show")
+    monkeypatch.setattr(download_package, "DownloadChain", lambda: chain)
+
+    warnings: list[str] = []
+    monkeypatch.setattr(outbox_composition.logger, "warning", warnings.append)
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    now = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+    payload = {
+        "context": {},
+        "download_dir": "/downloads",
+        "torrent_content": {"kind": "bytes", "value": "dG9ycmVudA=="},
+        "download_hash": "hash-temp",
+        "downloader": "qb",
+    }
+    with factory() as session:
+        SqlAlchemyOutboxStager(session).stage(
+            OutboxIntent(event_key="download.added.subtitle:temp:v1", topic=DOWNLOAD_SUBTITLE_TOPIC, payload=payload),
+            now,
+        )
+        session.commit()
+
+    store = SqlAlchemyOutboxDispatchStore(factory)
+    handlers = build_outbox_handlers()
+    clock_now = [now]
+    dispatcher = OutboxDispatcher(store, handlers, clock=lambda: clock_now[0])
+
+    for expected_delay in _SUBTITLE_PENDING_DELAYS:
+        assert dispatcher.dispatch_one() is True
+        with factory() as session:
+            row = session.execute(select(OutboxMessage)).scalar_one()
+            assert row.status == "pending"
+            assert row.next_retry_at == (clock_now[0] + timedelta(seconds=expected_delay)).isoformat()
+        clock_now[0] = clock_now[0] + timedelta(seconds=expected_delay)
+
+    # 最后一次仍未迁出时放弃并正常完成，不得进入死信队列。
+    assert dispatcher.dispatch_one() is True
+    with factory() as session:
+        row = session.execute(select(OutboxMessage)).scalar_one()
+        assert row.status == "completed"
+    abandon_warnings = [msg for msg in warnings if "放弃下载站点字幕" in msg]
+    assert len(abandon_warnings) == 1
+    assert not any("进入死信" in msg for msg in warnings)
+
+
+def test_download_subtitle_succeeds_after_leaving_temp_path(monkeypatch) -> None:
+    """
+    下载内容迁入保存目录后，延后的 Outbox 重试可正常下载字幕并完成消息。
+    """
+    import app.chain.download as download_package
+    from app.chain.download.subtitle import SiteSubtitleContentPending
+    from app.startup.composition.outbox import _SUBTITLE_PENDING_DELAYS, build_outbox_handlers
+
+    attempts = 0
+
+    def _download_subtitle(**_kwargs) -> None:
+        """
+        首次抛出临时目录等待，第二次模拟内容已迁入保存目录并成功返回。
+        """
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise SiteSubtitleContentPending("仍在临时目录：/temp/Demo.Show")
+
+    chain = MagicMock()
+    chain.download_site_subtitles.side_effect = _download_subtitle
+    monkeypatch.setattr(download_package, "DownloadChain", lambda: chain)
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    now = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+    payload = {
+        "context": {},
+        "download_dir": "/downloads",
+        "torrent_content": {"kind": "bytes", "value": "dG9ycmVudA=="},
+        "download_hash": "hash-temp-ok",
+        "downloader": "qb",
+    }
+    with factory() as session:
+        SqlAlchemyOutboxStager(session).stage(
+            OutboxIntent(event_key="download.added.subtitle:temp-ok:v1", topic=DOWNLOAD_SUBTITLE_TOPIC, payload=payload),
+            now,
+        )
+        session.commit()
+
+    store = SqlAlchemyOutboxDispatchStore(factory)
+    handlers = build_outbox_handlers()
+    first_dispatcher = OutboxDispatcher(store, handlers, clock=lambda: now)
+    assert first_dispatcher.dispatch_one() is True
+    with factory() as session:
+        row = session.execute(select(OutboxMessage)).scalar_one()
+        assert row.status == "pending"
+
+    retry_at = now + timedelta(seconds=_SUBTITLE_PENDING_DELAYS[0])
+    second_dispatcher = OutboxDispatcher(store, handlers, clock=lambda: retry_at)
+    assert second_dispatcher.dispatch_one() is True
+    with factory() as session:
+        row = session.execute(select(OutboxMessage)).scalar_one()
+        assert row.status == "completed"
+    assert attempts == 2
+
+
+
 def test_managed_notification_retries_host_without_repeating_legacy_handlers(tmp_path, monkeypatch) -> None:
     """
     旧插件和通知事件只走一次，宿主失败分段仍能从数据库认领并重试。
