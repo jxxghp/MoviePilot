@@ -30,7 +30,9 @@ class SiteStatistic(Base):
     # 最后一次访问状态 0-成功 1-失败
     lst_state: Mapped[Optional[int]] = mapped_column(Integer)
     # 最后访问时间
-    lst_mod_date: Mapped[Optional[str]] = mapped_column(String, default=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    lst_mod_date: Mapped[Optional[str]] = mapped_column(
+        String, default=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    )
     # 耗时记录 Json
     note: Mapped[Optional[Any]] = mapped_column(JSON)
 

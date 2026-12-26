@@ -58,7 +58,9 @@ class Site(Base):
     # 是否启用
     is_active: Mapped[Optional[bool]] = mapped_column(Boolean(), default=True)
     # 创建时间
-    lst_mod_date: Mapped[Optional[str]] = mapped_column(String, default=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    lst_mod_date: Mapped[Optional[str]] = mapped_column(
+        String, default=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    )
     # 下载器
     downloader: Mapped[Optional[str]] = mapped_column(String)
 
