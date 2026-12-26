@@ -31,7 +31,7 @@ _SITE_RECIPES: dict[str, dict[str, Any]] = {
         "xpath": "//*[@id='outer']/table/tbody/tr/td/table/tbody/tr/td/text()[5]",
         "params": {"showrows": 10, "inclbookmarked": 0, "itemsmalldescr": 1},
     },
-    "ourbits.club": {"xpath": "//a[@class='gen_rsslink']/@href"},
+    "ourbits.club": {"xpath": "//a[@class='gen_rsslink']/@href", "render": True},
     "totheglory.im": {
         "xpath": "//textarea/text()",
         "url": "rsstools.php?c51=51&c52=52&c53=53&c54=54&c108=108&c109=109&c62=62&c63=63&c67=67"

@@ -282,6 +282,25 @@ def test_generation_respects_browser_configuration_and_timeout(rss_access):
     rss_access.post.assert_not_called()
 
 
+def test_ourbits_render_reads_script_generated_links(rss_access):
+    """
+    我堡的生成页由脚本拼接链接，走浏览器渲染并取带 linktype=dl 的地址。
+    """
+    browser = rss_module._rss_browser_port
+    browser.render.return_value = (
+        '<a href="https://ourbits.club/torrentrss.php?passkey=FAKE&rows=10" id="link" class="gen_rsslink">RSS</a>'
+        '<a href="https://ourbits.club/torrentrss.php?passkey=FAKE&rows=10&linktype=dl" '
+        'id="dl_link" class="gen_rsslink">BT</a>'
+    )
+    link, message = RssHelper().get_rss_link("https://ourbits.club/", "FAKECOOKIE", "audit", timeout=15)
+    assert link == "https://ourbits.club/torrentrss.php?passkey=FAKE&rows=10&linktype=dl"
+    assert not message
+    assert browser.render.call_args.kwargs == dict(url="https://ourbits.club/getrss.php", cookie="FAKECOOKIE",
+                                                  ua="audit", proxies=None, timeout=15)
+    rss_access.post.assert_not_called()
+    rss_access.get.assert_not_called()
+
+
 def test_recovery_validates_before_save_and_returns_same_round_items(recovery):
     """
     续期先验证实际订阅，保存后把同一份资源交给本轮，不再重复抓取。
