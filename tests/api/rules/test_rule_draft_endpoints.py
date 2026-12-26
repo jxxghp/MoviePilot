@@ -365,6 +365,55 @@ def test_builtin_pattern_limit_does_not_hide_an_opposite_condition_in_another_gr
     assert client.post(f"{_DRAFT}/check", json=draft).json()["data"]["warnings"] == []
 
 
+def test_builtin_pattern_limit_cannot_hide_a_definite_conflict_on_save(draft_api) -> None:
+    """
+    BLU 自身展开超限时保留同档正反冲突；另一 OR 分支可通过时仍允许保存。
+    """
+    client, _, _ = draft_api
+    draft = _read_payload(client)
+    draft["rule_groups"][0]["rule_string"] = "BLU & !BLU"
+    rejected = _save(client, draft, "rule_groups")
+    assert rejected.status_code == 422
+    result = rejected.json()["data"]["diagnostics"]
+    assert [(item["code"], item["rule_ids"]) for item in result["conflicts"]] == [
+        ("rule_boolean_conflict", ["BLU"]),
+    ]
+    draft["rule_groups"][0]["rule_string"] = "(BLU & !BLU) | A"
+    assert _save(client, draft, "rule_groups").status_code == 200
+
+
+def test_pattern_priority_warning_survives_save_and_cache_without_hiding_a_new_conflict(draft_api) -> None:
+    """
+    跨档包含关系只提示，保存后仍能看到。修改排除条件引入的同档冲突必须重新阻止保存。
+    """
+    client, _, _ = draft_api
+    draft = _read_payload(client)
+    draft["custom_rules"][0]["include"] = "HDR"
+    draft["custom_rules"][1]["include"] = "HDR10"
+    saved_custom = _save(client, draft, "custom_rules")
+    assert saved_custom.status_code == 200, saved_custom.json()
+    draft["revision"] = saved_custom.json()["data"]["revision"]
+    draft["rule_groups"][0]["rule_string"] = "A > B"
+    checked = client.post(f"{_DRAFT}/check", json=draft).json()["data"]
+    assert not checked["conflicts"] and checked["complete"]
+    warning, = checked["warnings"]
+    assert (warning["code"], warning["group_name"], warning["priority"], warning["rule_ids"]) == (
+        "rule_pattern_shadowed", "甲", 2, ["A", "B"],
+    )
+    saved = _save(client, draft, "rule_groups").json()["data"]
+    assert saved["diagnostics"]["warnings"] == [warning]
+    assert saved["rule_groups"][0]["rule_string"] == "A > B"
+    draft["revision"] = saved["revision"]
+    draft["custom_rules"][1]["exclude"] = "HDR"
+    rejected = _save(client, draft, "custom_rules")
+    assert rejected.status_code == 422
+    result = rejected.json()["data"]["diagnostics"]
+    assert result["warnings"] == []
+    assert [(item["group_name"], item["code"]) for item in result["conflicts"]] == [
+        ("甲", "rule_pattern_conflict"), ("乙", "rule_pattern_conflict"),
+    ]
+
+
 def test_swap_is_rejected_and_normal_id_rename_rewrites_saved_references(db, draft_api) -> None:
     """
     普通规则 ID 改名原子重写已保存引用；同批次 ID 交换被明确拒绝。

@@ -240,8 +240,7 @@ def _analysis_diagnostics(
     """
     把纯领域诊断转换为 REST 和前端共用的 Pydantic 结构。
     """
-    conflicts: list[RuleConflictDiagnostic] = []
-    unknowns: list[RuleConflictDiagnostic] = []
+    by_status: dict[str, list[RuleConflictDiagnostic]] = {"conflict": [], "warning": [], "unknown": []}
     for item in analysis.diagnostics:
         ids = tuple(sorted(item.rule_ids))
         identity = (item.code, item.group_name, ids, item.evidence)
@@ -261,8 +260,7 @@ def _analysis_diagnostics(
                 and set(ids).issubset(members)
                 for group_name, priority, declared_group, members in legacy_declared_memberships
             )
-        target = conflicts if item.status == "conflict" else unknowns
-        target.append(RuleConflictDiagnostic(
+        by_status[item.status].append(RuleConflictDiagnostic(
             code=item.code,
             message=item.message,
             group_name=item.group_name,
@@ -274,8 +272,9 @@ def _analysis_diagnostics(
     return RuleDraftAnalysis(
         revision=revision,
         fingerprint=fingerprint,
-        conflicts=conflicts,
-        unknowns=unknowns,
+        conflicts=by_status["conflict"],
+        warnings=by_status["warning"],
+        unknowns=by_status["unknown"],
         complete=analysis.complete,
     )
 
@@ -501,7 +500,7 @@ class RuleAnalysisService:
         :param previous_custom_rules: 可选旧自定义规则
         :param rule_id_mapping: 原规则 ID 到最终 ID 的身份映射；None 表示删除
         :param group_name_mapping: 原组名到最终组名的身份映射；None 表示删除
-        :return: 结构化确定冲突和未知结果
+        :return: 结构化确定冲突、优先级提示和未知结果
         """
         builtin_rules = self._builtin_rules()
         fingerprint, candidate = self._analyze_snapshot(rule_groups, custom_rules, builtin_rules)

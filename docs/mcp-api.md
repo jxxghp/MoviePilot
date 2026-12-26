@@ -1251,7 +1251,7 @@ Agent 仅在回答 MoviePilot 使用、配置、开发、故障或 PT 站点规�
 - 更新工作流前先用 `workflow.get` 读取最新 `definition_revision`，并在 `workflow.update` 请求体传入 `expected_definition_revision`。版本过期返回 409；重新读取并核对草稿后再提交，不要自动盲重试。更新只替换请求中提交的定义字段，服务端保留运行状态和上下文。
 - 自定义过滤规则的新增、修改或删除遇到并发快照冲突时返回业务失败。先重新读取规则集合，再重新确认修改，不用旧集合覆盖已成功提交的配置。
 - 修改多条自定义规则或规则组时使用管理员专用 `filter.draft` 工作流。读取完整草稿和 `revision`，本地编辑后可调用 `filter.draft.check`。可选的 `check_groups` 按所选组名顺序模拟叠加，适用媒体范围内的组合提示见 `warnings`，允许保存。`complete=false` 或未知诊断表示部分条件无法判断。调用 `filter.draft.save` 时保留 `revision`，并且只提交完整的 `custom_rules` 或 `rule_groups` 集合之一。新增的确定冲突会拒绝本次一侧保存，另一侧的未保存草稿不会参与写入校验；已有冲突会标为 `legacy` 并允许无关变更。失败时检查响应 `data.code` 与 `data.diagnostics`，并发版本错误需先重读。
-- 互斥组语义、未知诊断、优先级示例及分析预算详见[过滤规则说明](filter-rules.md)。
+- 检查与保存结果中的 `rule_pattern_shadowed` 表示自定义正则被前档覆盖，见 `warnings`。互斥组语义、未知诊断、优先级示例及分析预算详见[过滤规则说明](filter-rules.md)。
 - `search.torrents` 可能执行多轮站点搜索，工具等待上限为 300 秒；客户端应为此设置足够的超时。分页只限制返回结果，不会缩短搜索过程。
 
 ## 6. 处理结果、分页与失败恢复

@@ -115,6 +115,41 @@ def test_chain_media_scopes_limit_intersections_and_preserve_general_groups() ->
     assert "电影 / 动画" in result[-1].message
 
 
+def test_chain_limit_does_not_skip_other_media_types() -> None:
+    """
+    电影层级超限不能阻断电视剧与通用前置条件的比较。
+    """
+    result = filtering.analyze_rule_chain(
+        parsed_groups={"通用": ["A"], "电影": [None], "剧集": [["not", "A"]]},
+        scopes={"通用": ("", ""), "电影": ("电影", ""), "剧集": ("电视剧", "")}, definitions={"A": {}},
+    )
+    assert [(item.group_name, item.code) for item in result] == [
+        ("电影", "rule_chain_limit"), ("剧集", "rule_chain_conflict"),
+    ]
+
+
+def test_local_pattern_limit_preserves_independent_conflicts_without_dropping_or_paths() -> None:
+    """
+    复杂条件 X 既不能掩盖同层和前置组的独立证据，也不能让仍可行的 OR 分支被丢弃。
+    """
+    rules = {
+        "X": {"include": "(a|b){7}"}, "A": {"exclude": "HDR", "size_range": ">100"},
+        "B": {"include": "HDR10"}, "C": {"size_range": "<50"},
+    }
+    conjunction = ["X", "and", "A", "and", "B", "and", "C"]
+    result = _analyze(conjunction, **rules)
+    assert _codes(result) == _codes(_analyze(conjunction[2:], **rules))
+    assert len(_codes(result)) == 2 and not result.complete
+    assert not _codes(_analyze([conjunction, "or", "X"], **rules))
+    chain = filtering.analyze_rule_chain(
+        parsed_groups={"前置": [["X", "and", "A"]], "后续": ["B", "C"]},
+        scopes={"前置": ("", ""), "后续": ("", "")}, definitions=rules,
+    )
+    assert [(item.priority, item.rule_ids) for item in chain if item.status == "warning"] == [
+        (1, ("A", "B")), (2, ("A", "C")),
+    ]
+
+
 def test_chain_pattern_and_size_constraints_ignore_tmdb_bypasses_and_unknowns() -> None:
     """
     前序正则和区间都能独立限制后序档，含 TMDB 旁路的规则不能据此排除。
@@ -397,7 +432,9 @@ def test_tmdb_unknown_path_does_not_hide_an_independent_conflict() -> None:
     assert any(item.status == "unknown" for item in result.diagnostics)
 
 
-@pytest.mark.parametrize("source", ["[", "(?i:HDR)", "x" * (MAX_PATTERN_LENGTH + 1), "(a|b){7}"])
+@pytest.mark.parametrize("source", [
+    "[", "(?i:HDR)", "x" * (MAX_PATTERN_LENGTH + 1), "(a|b){7}", "(?a)(?u)a", r"\ud83d", r"[\ud83dA]",
+])
 def test_unsupported_invalid_and_oversized_patterns_remain_unknown(source: str) -> None:
     """
     验证非法语法及超出分析能力的模式不能被静默报告为已完成分析。
@@ -511,3 +548,124 @@ def test_large_declared_group_reports_bounded_pairs_and_a_limit() -> None:
     assert result.diagnostics[-1].code == "rule_analysis_limit"
     assert not result.complete
     assert result.overflowed_declared_groups == (("测试组", 1, "edition", tuple(sorted(members))),)
+
+
+@pytest.mark.parametrize(
+    ("earlier", "current", "covered"),
+    [
+        ("HDR", "hdr10", True),
+        ("HDR10", "HDR", False),
+        ("HDR|DV", "HDR10|DV[12]", True),
+        (["HDR", "DV"], "HDR10|DV[12]", True),
+        ("HDR", ["HDR10", "DV"], False),
+        ("HDR", "HDR10|DV", False),
+        ("HDR", "^HDR.+", True),
+        (r"\bHDR\b", "HDR10", False),
+        (r"\bHDR\b", r"\bHDR\b", True),
+        ("(?-i:HDR)", "HDR10", False),
+        ("(?a)i", "i", False),
+        ("[", "[", False),
+    ],
+)
+def test_pattern_priorities_require_every_include_branch(earlier: object, current: object, covered: bool) -> None:
+    """
+    后档的任一包含候选和正则分支都要满足前档，必要片段只能用于后档。
+    """
+    result = filtering.analyze_pattern_priorities(
+        parsed_groups={"画质": ["A", "B"]},
+        custom_rules=[{"id": "A", "include": earlier}, {"id": "B", "include": current}],
+    )
+    assert [(item.code, item.status) for item in result] == ([("rule_pattern_shadowed", "warning")] if covered else [])
+
+
+@pytest.mark.parametrize(
+    ("earlier", "current", "covered"),
+    [
+        ({"exclude": "DV"}, {}, False),
+        ({"exclude": "DV"}, {"exclude": "WEB"}, False),
+        ({"size_range": "0-10"}, {}, False),
+        ({"seeders": "3"}, {}, False),
+        ({"publish_time": "12"}, {}, False),
+        ({"downloadvolumefactor": 0}, {}, False),
+        ({"match": ["title"]}, {}, False),
+        ({}, {"tmdb": {"genre": "动画"}}, False),
+        ({"exclude": "DV"}, {"exclude": "DV", "size_range": "0-10"}, True),
+    ],
+)
+def test_pattern_priorities_respect_other_constraints(
+    earlier: Mapping[str, object], current: Mapping[str, object], covered: bool,
+) -> None:
+    """
+    验证其他条件不能被包含关系掩盖，后档增加限制仍可证明覆盖。
+    """
+    result = filtering.analyze_pattern_priorities(
+        parsed_groups={"画质": ["A", "B"]},
+        custom_rules=[{"id": "A", "include": "HDR", **earlier}, {"id": "B", "include": "HDR10", **current}],
+    )
+    assert bool(result) is covered
+
+
+def test_pattern_priorities_prove_all_positive_terms_and_keep_historical_positions() -> None:
+    """
+    每个前档条件都要有相同 ID 或正则覆盖证据，历史占位不改变档号，其他组独立分析。
+    """
+    result = filtering.analyze_pattern_priorities(
+        parsed_groups={
+            "画质": [None, ["A", "and", "UHD", "and", "C"], None, ["UHD", "and", ["B", "and", "D"]]],
+            "缺正则": [["A", "and", "C"], "B"],
+            "缺内置": [["A", "and", "UHD"], "B"],
+            "其他": ["B", "A"],
+        },
+        custom_rules=[
+            {"id": "A", "include": "HDR"}, {"id": "B", "include": "HDR10"},
+            {"id": "C", "include": "WEB"}, {"id": "D", "include": "WEB-DL"},
+        ],
+    )
+    assert [(item.group_name, item.priority, item.rule_ids) for item in result] == [("画质", 4, ("A", "B", "C", "D"))]
+    assert "第 2 档" in result[0].message
+    assert "HDR10" in result[0].message and "WEB-DL" in result[0].message
+
+
+def test_pattern_priorities_skip_literal_subsets_negations_and_disjunctions() -> None:
+    """
+    纯 ID 重复或子集即使还存在正则覆盖也只提示一次，复杂表达式不拆成单项推导。
+    """
+    result = filtering.analyze_pattern_priorities(
+        parsed_groups={
+            "重复": ["A", "A", ["A", "and", "B"]],
+            "子集": ["A", "UHD", ["B", "and", "UHD"]],
+            "复杂": [["not", "A"], ["A", "or", "UHD"], "B"],
+            "后档": ["A", ["B", "or", "UHD"], ["B", "and", ["not", "UHD"]]],
+        },
+        custom_rules=[{"id": "A", "include": "HDR"}, {"id": "B", "include": "HDR10"}],
+    )
+    assert result == ()
+
+
+def test_pattern_priorities_keep_proven_warnings_and_mark_overflow() -> None:
+    """
+    超限只标在对应档，前后的可分析档仍能相互比较，不能凭部分展开结果证明覆盖。
+    """
+    result = filtering.analyze_pattern_priorities(
+        parsed_groups={"画质": ["A", "X", "B", "C"]},
+        custom_rules=[
+            {"id": "A", "include": "HDR"}, {"id": "B", "include": "HDR10"},
+            {"id": "C", "include": "HDR(a|b){7}"}, {"id": "X", "include": "x" * (MAX_PATTERN_LENGTH + 1)},
+        ],
+    )
+    assert [(item.priority, item.code, item.status) for item in result] == [
+        (2, "rule_pattern_limit", "unknown"), (3, "rule_pattern_shadowed", "warning"),
+        (4, "rule_pattern_limit", "unknown"),
+    ]
+
+
+def test_pattern_priorities_reserve_the_last_diagnostic_for_truncation() -> None:
+    """
+    大量覆盖提示达到响应上限时保留最后一个位置说明检查未完成。
+    """
+    ids = [f"R{index}" for index in range(filtering.MAX_DIAGNOSTICS + 1)]
+    result = filtering.analyze_pattern_priorities(
+        parsed_groups={"画质": ids}, custom_rules=[{"id": rule_id, "include": "HDR"} for rule_id in ids],
+    )
+    assert len(result) == filtering.MAX_DIAGNOSTICS
+    assert result[-1].code == "rule_pattern_limit" and result[-1].status == "unknown"

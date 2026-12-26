@@ -610,7 +610,9 @@ token exchange downloads retain their existing credential rules.
   the rules and confirm the intended change before retrying a conflict.
 - For `filter.draft.check`, list final group names in execution order in the optional
   `check_groups` field to simulate combined filtering. The resulting `warnings` are
-  advisory. Submit only the draft and its revision to `filter.draft.save`.
+  advisory. Submit only the draft and its revision to `filter.draft.save`. Both
+  operations may report `rule_pattern_shadowed` when an earlier tier covers all
+  matches of a later custom pattern.
 - Respect an explicit `execution_outcome`: `pending` is accepted but unfinished,
   `unknown` means a write may have happened, and `replayed` means this call did
   not execute; `previous_status` describes the earlier receipt. Do not repeat an

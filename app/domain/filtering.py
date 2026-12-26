@@ -14,7 +14,7 @@ from typing import Any, Literal, Optional
 _regex_parser: Any = getattr(re, "_parser", None)
 
 # 分支及节点上限既限制开销，也防止截断后的不完整证据被当成证明。
-ANALYSIS_VERSION = "6"
+ANALYSIS_VERSION = "8"
 MAX_PATTERN_LENGTH = 4096
 MAX_NODES = 512
 MAX_DEPTH = 32
@@ -89,7 +89,7 @@ class RuleConflictAnalysis:
     """
     同一规则快照的静态检查结果。
 
-    :param diagnostics: 确定冲突和未完成分析的诊断集合
+    :param diagnostics: 确定冲突、非阻断提示和未完成分析的诊断集合
     :param complete: 未遇到不支持语义或预算上限时为 True，不代表证明兼容
     :param overflowed_declared_groups: 诊断截断位置已证明存在的互斥组成员，用于旧冲突兼容判断
     """
@@ -121,10 +121,12 @@ class _Budget:
 
     :param remaining: 剩余静态操作数
     :ivar nodes: 当前优先级已转换的布尔节点数
+    :ivar pattern_limited: 当前优先级或组合中是否有单条正则展开超限
     """
 
     remaining: int = MAX_OPERATIONS
     nodes: int = field(default=0, init=False)
+    pattern_limited: bool = field(default=False, init=False)
 
     def spend(self, count: int = 1) -> None:
         """
@@ -135,7 +137,7 @@ class _Budget:
             raise _AnalysisLimit
 
 
-class _AnalysisLimit(ValueError):
+class _AnalysisLimit(Exception):
     """
     当前推导触及固定分析预算，调用方必须保留未知路径。
     """
@@ -154,6 +156,10 @@ class _Pattern:
     branches: tuple[tuple[Optional[str], ...], ...]
     exact: bool
     valid: bool = True
+
+
+# 单条正则达到局部上限时缓存占位，不重复展开，也不能用作覆盖证明。
+_LIMITED_PATTERN = _Pattern(((None,),), False, False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -310,6 +316,19 @@ class _PatternParser:
             result = _join_patterns(result, atom, self.budget)
         return result
 
+    def _literal(self, value: int) -> str:
+        """
+        转换正则字面量，孤立的 UTF-16 代理码点不能写入 UTF-8 诊断。
+        """
+        if 0xD800 <= value <= 0xDFFF:
+            raise ValueError("正则含代理码点")
+        character = chr(value)
+        if _has_unicode_casefold_alias(character) or (
+            not character.isascii() and character.lower() != character.upper()
+        ):
+            self.unicode_sensitive = True
+        return character
+
     def _atom(self, operator: Any, argument: Any, depth: int) -> _Pattern:
         """
         转换一个正则语法节点，未支持的语义保留未知屏障。
@@ -317,12 +336,7 @@ class _PatternParser:
         if _regex_parser is None:
             return _Pattern(((None,),), False)
         if operator is _regex_parser.LITERAL:
-            character = chr(argument)
-            if _has_unicode_casefold_alias(character) or (
-                not character.isascii() and character.lower() != character.upper()
-            ):
-                self.unicode_sensitive = True
-            return _Pattern(((character,),), True)
+            return _Pattern(((self._literal(argument),),), True)
         if operator is _regex_parser.IN:
             return self._character_class(argument)
         if operator is _regex_parser.BRANCH:
@@ -400,12 +414,7 @@ class _PatternParser:
                     self.unicode_sensitive = True
                 characters.extend(chr(value) for value in range(start, stop + 1))
             else:
-                character = chr(argument)
-                if _has_unicode_casefold_alias(character) or (
-                    not character.isascii() and character.lower() != character.upper()
-                ):
-                    self.unicode_sensitive = True
-                characters.append(character)
+                characters.append(self._literal(argument))
             if len(characters) > MAX_BRANCHES:
                 raise _AnalysisLimit
         return _Pattern(tuple((character,) for character in characters), True)
@@ -456,7 +465,7 @@ def _pattern(source: str, budget: _Budget) -> _Pattern:
         if parser.unicode_sensitive:
             return _Pattern(parsed.branches, False, parsed.valid)
         return parsed
-    except re.error, OverflowError, RecursionError, AttributeError:
+    except re.error, ValueError, OverflowError, RecursionError, AttributeError:
         return invalid
 
 
@@ -616,10 +625,15 @@ def _cached_pattern(source: str, cache: dict[str, _Pattern], budget: _Budget) ->
     解析并复用单个正则的受限静态抽象。
     """
     budget.spend()
-    if len(source) > MAX_PATTERN_LENGTH:
-        raise _AnalysisLimit
     if source not in cache:
-        cache[source] = _pattern(source, budget)
+        try:
+            cache[source] = _pattern(source, budget)
+        except _AnalysisLimit:
+            if budget.remaining < 0:
+                raise
+            cache[source] = _LIMITED_PATTERN
+    if cache[source] is _LIMITED_PATTERN:
+        budget.pattern_limited = True
     return cache[source]
 
 
@@ -950,6 +964,7 @@ class _RuleChain:
         """
         逐档合并前序可行路径，组内只取并集。整组处理完成后才能交给下一组使用。
         """
+        self.budget.pattern_limited = False
         earlier: set[_RuleBranch] = set()
         paths: set[_RuleBranch] = set()
         for priority, raw in enumerate(levels, 1):
@@ -962,6 +977,7 @@ class _RuleChain:
             earlier.update(branches)
             if len(paths) > MAX_BRANCHES:
                 raise _AnalysisLimit
+        self.limited |= self.budget.pattern_limited
         self.paths = paths
 
 
@@ -1035,7 +1051,10 @@ def analyze_rule_chain(
                 diagnostics.append(RuleConflictDiagnostic(
                     "rule_chain_limit", "unknown", name, 0, (), "组合过滤分析达到上限，剩余路径无法判断", "budget",
                 ))
-                return tuple(diagnostics)
+                if budget.remaining < 0 or len(diagnostics) >= MAX_DIAGNOSTICS - 1:
+                    return tuple(diagnostics)
+                # 本范围的一组无法完整求交，不再向下推导。独立的媒体范围仍可继续检查。
+                break
     return tuple(diagnostics)
 
 
@@ -1051,12 +1070,16 @@ def _level_reasons(
     选择约束可直接报告，逻辑矛盾必须先完成整层所有分支的证明。
     """
     yield from _declared_conflicts(node, definitions, budget, declared_memberships)
+    budget.pattern_limited = False
     branches = [_branch_reason(branch, definitions, cache, budget, unknown) for branch in _branches(node, budget)]
     if branches and all(branches):
         yield from sorted(
             {item for group in branches for item in group},
             key=lambda item: (item.code, item.rule_ids, item.detail),
         )
+    if budget.pattern_limited:
+        # 先保留由 ID、数值或其他正则独立证明的冲突，再报告本档未完成的部分。
+        raise _AnalysisLimit
 
 
 def analyze_rule_conflicts(
@@ -1071,7 +1094,7 @@ def analyze_rule_conflicts(
     :param parsed_groups: 组名到各优先级 RuleParser.asList 结果的映射
     :param custom_rules: 自定义规则完整定义；同 ID 定义覆盖内置，与运行时一致
     :param builtin_rules: 调用方注入的实际内置定义及声明组
-    :return: 结构化冲突与未知信息；不修改输入、不访问配置、不执行正则匹配
+    :return: 结构化冲突、覆盖提示与未知信息；不修改输入、不访问配置、不执行正则匹配
     """
     definitions = dict(builtin_rules)
     definitions.update({str(rule["id"]): rule for rule in custom_rules if rule.get("id")})
@@ -1140,7 +1163,152 @@ def analyze_rule_conflicts(
                         "unsupported_semantics",
                     )
                 )
-    unique = tuple(dict.fromkeys(diagnostics))
+    unique = _append_priority_diagnostics(
+        tuple(dict.fromkeys(diagnostics)),
+        analyze_pattern_priorities(parsed_groups=parsed_groups, custom_rules=custom_rules),
+    )
     return RuleConflictAnalysis(
         unique, not any(item.status == "unknown" for item in unique), tuple(overflowed_declared_groups)
     )
+
+
+def _append_priority_diagnostics(
+    diagnostics: tuple[RuleConflictDiagnostic, ...], suggestions: tuple[RuleConflictDiagnostic, ...],
+) -> tuple[RuleConflictDiagnostic, ...]:
+    """
+    优先保留完整的冲突证据。对已确定冲突的档位略过覆盖提示，提示截断时保留未完成位置。
+
+    :param diagnostics: 参与保存判定的诊断
+    :param suggestions: 独立预算完成的非阻断分析
+    :return: 受响应数量上限约束的诊断
+    """
+    blocked = {(item.group_name, item.priority) for item in diagnostics if item.status == "conflict"}
+    extra = tuple(item for item in suggestions if (item.group_name, item.priority) not in blocked)
+    available = MAX_DIAGNOSTICS - len(diagnostics)
+    if len(extra) <= available:
+        return diagnostics + extra
+    item = extra[available - 1]
+    return diagnostics + extra[:available - 1] + (RuleConflictDiagnostic(
+        "rule_priority_limit", "unknown", item.group_name, item.priority, (), "优先级提示达到数量上限", "budget",
+    ),)
+
+
+def _pattern_implications(
+    required: frozenset[str], candidates: Sequence[str], rules: Mapping[str, Mapping[str, object]],
+    cache: dict[str, _Pattern], budget: _Budget,
+) -> list[tuple[str, str]]:
+    """
+    为前档每个未直接复用的条件寻找一条必然满足它的后档规则，缺少任一证据就放弃整档推导。
+
+    :return: 按前档规则排序的（前档规则、后档规则）配对
+    """
+    pairs = []
+    fields = ("exclude", "size_range", "seeders", "publish_time", "downloadvolumefactor")
+    for target_id in sorted(required):
+        target = rules.get(target_id)
+        if target is None:
+            return []
+        patterns = [(target_id, text, cache[text]) for text in _strings(target["include"])]
+        if not all(parsed.valid for _, _, parsed in patterns):
+            return []
+        for candidate_id in candidates:
+            budget.spend()
+            candidate = rules[candidate_id]
+            if _strings(candidate.get("match")) != _strings(target.get("match")):
+                continue
+            # 后档可增加限制，前档已有的其他条件只接受原样保留，计费倍率 0 也是有效限制。
+            if any(target.get(key) not in (None, "") and target[key] != candidate.get(key) for key in fields):
+                continue
+            # 与包含被排除的证明方向相同，后档的每个包含分支都必须命中前档的包含正则。
+            if _text_reasons_for_rule(candidate_id, candidate, patterns, cache, budget, set()):
+                pairs.append((target_id, candidate_id))
+                break
+        else:
+            return []
+    return pairs
+
+
+def _pattern_warning(
+    group_name: str, priority: int, earlier: Mapping[frozenset[str], int], current: frozenset[str],
+    rules: Mapping[str, Mapping[str, object]], cache: dict[str, _Pattern], budget: _Budget,
+) -> Optional[RuleConflictDiagnostic]:
+    """
+    略过纯 ID 重复或子集，仅提示第一个已证明覆盖本档的正则组合。
+    """
+    candidates = sorted(rule_id for rule_id in current if rule_id in rules)
+    if not candidates:
+        return None
+    # 在本档入列前解析，确保超限定位在来源档，后续档仍能独立比较。
+    for rule_id in candidates:
+        for source in _strings(rules[rule_id]["include"]):
+            if _cached_pattern(source, cache, budget) is _LIMITED_PATTERN:
+                raise _AnalysisLimit
+    budget.spend(sum(map(len, earlier)))
+    if any(level <= current for level in earlier):
+        return None
+    for level, index in earlier.items():
+        pairs = _pattern_implications(level - current, candidates, rules, cache, budget)
+        if not pairs:
+            continue
+        evidence = _evidence([
+            {"earlier_include": rules[first]["include"], "current_include": rules[second]["include"]}
+            for first, second in pairs
+        ], budget)
+        details = "；".join(
+            f"匹配 {second} 的包含正则「{rules[second]['include']}」时必然满足 {first} 的「{rules[first]['include']}」"
+            for first, second in pairs
+        )
+        message = f"本档资源也符合第 {index} 档，会优先命中前档。{details}"
+        budget.spend(len(group_name) + len(message))
+        if len(message) > MAX_DIAGNOSTIC_CHARS:
+            raise _AnalysisLimit
+        ids = tuple(sorted({rule_id for pair in pairs for rule_id in pair}))
+        return RuleConflictDiagnostic("rule_pattern_shadowed", "warning", group_name, priority, ids, message, evidence)
+    return None
+
+
+def analyze_pattern_priorities(
+    *, parsed_groups: Mapping[str, Sequence[object]], custom_rules: Sequence[Mapping[str, object]],
+) -> tuple[RuleConflictDiagnostic, ...]:
+    """
+    静态检查同组内正向单项和 AND 档之间的自定义正则覆盖关系。
+
+    :param parsed_groups: 各组按优先级排列的解析结果，历史解析失败的占位保留原档号
+    :param custom_rules: 完整自定义规则，同 ID 最后一条生效
+    :return: 已证明的覆盖提示和预算超限说明，均不阻断保存
+    """
+    definitions = {str(rule["id"]): rule for rule in custom_rules if rule.get("id")}
+    rules = {key: rule for key, rule in definitions.items() if rule.get("include") and not rule.get("tmdb")}
+    if len(rules) < 2:
+        return ()
+    budget = _Budget()
+    cache: dict[str, _Pattern] = {}
+    diagnostics: list[RuleConflictDiagnostic] = []
+    for group_name, levels in parsed_groups.items():
+        if len(levels) < 2:
+            continue
+        earlier: dict[frozenset[str], int] = {}
+        for priority, raw in enumerate(levels, 1):
+            if raw is None:
+                continue
+            try:
+                budget.nodes = 0
+                node = _expression(raw, budget)
+                terms = node.children if node.operator == "and" else (node,)
+                if any(term.operator != "atom" for term in terms):
+                    continue
+                current = frozenset(term.rule_id for term in terms)
+                warning = _pattern_warning(group_name, priority, earlier, current, rules, cache, budget)
+                earlier.setdefault(current, priority)
+                if warning:
+                    if len(diagnostics) >= MAX_DIAGNOSTICS - 1:
+                        raise _AnalysisLimit
+                    diagnostics.append(warning)
+            except _AnalysisLimit:
+                diagnostics.append(RuleConflictDiagnostic(
+                    "rule_pattern_limit", "unknown", group_name, priority, (),
+                    "正则覆盖分析达到上限，部分优先级无法判断", "budget",
+                ))
+                if budget.remaining < 0 or len(diagnostics) >= MAX_DIAGNOSTICS - 1:
+                    return tuple(diagnostics)
+    return tuple(diagnostics)
