@@ -362,6 +362,29 @@ def test_check_combines_selected_groups_without_changing_the_draft_or_save(draft
     assert saved.status_code == 200 and saved.json()["data"]["diagnostics"]["warnings"] == []
 
 
+def test_chain_priorities_report_all_covering_tiers_only_for_the_selected_order(draft_api) -> None:
+    """
+    先通过 HDR10 后，HDR 的正反分支组合覆盖后组第三档。换序或保存时不复用组合结论。
+    """
+    client, _, _ = draft_api
+    draft = _read_payload(client)
+    draft["custom_rules"][0].update(include="HDR", conflict_groups=[])
+    draft["custom_rules"][1].update(include="HDR10", conflict_groups=[])
+    saved_custom = _save(client, draft, "custom_rules")
+    assert saved_custom.status_code == 200, saved_custom.json()
+    draft["revision"] = saved_custom.json()["data"]["revision"]
+    draft["rule_groups"][0]["rule_string"] = "B"
+    draft["rule_groups"][1]["rule_string"] = "A & FREE > A & !FREE > WEBDL"
+    response = client.post(f"{_DRAFT}/check", json=dict(draft, check_groups=["甲", "乙"]))
+    warning, = response.json()["data"]["warnings"]
+    assert (warning["code"], warning["group_name"], warning["priority"]) == ("rule_chain_shadowed", "乙", 3)
+    assert "P1、P2" in warning["message"] and "甲" in warning["message"]
+    reversed_order = client.post(f"{_DRAFT}/check", json=dict(draft, check_groups=["乙", "甲"]))
+    assert reversed_order.json()["data"]["warnings"] == []
+    saved = _save(client, draft, "rule_groups")
+    assert saved.json()["data"]["diagnostics"]["warnings"] == []
+
+
 def test_builtin_pattern_limit_does_not_hide_an_opposite_condition_in_another_group(draft_api) -> None:
     """
     内置 BLU 的复杂正则可能超过局部预算，仍能检查规则 ID 和其他组的可行分支。

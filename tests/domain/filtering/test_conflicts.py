@@ -137,6 +137,28 @@ def test_selected_rule_chain_keeps_alternative_paths_and_only_reports_new_restri
     assert all(item.status in {"warning", "unknown"} for item in diagnostics)
 
 
+@pytest.mark.parametrize(
+    ("before", "after", "shadowed"),
+    [
+        (["B"], ["A", "C"], True),
+        ([["not", "A"]], [["not", "B"], "C"], True),
+        (["A"], ["B", "C"], False),
+        (["B", "C"], ["A", "C"], False),
+        (["B"], [["A", "and", "D"], "C"], False),
+        (["C"], ["A", "B"], False),
+    ],
+)
+def test_chain_pattern_coverage_checks_all_paths_and_ignores_standalone_shadowing(before, after, shadowed) -> None:
+    """
+    前置通过 HDR10 就一定命中后组的 HDR。反向或另有可行路径时仍能优先命中后档。
+    """
+    result = filtering.analyze_rule_chain(
+        parsed_groups={"前置": before, "电影": after}, scopes={"前置": ("", ""), "电影": ("电影", "")},
+        definitions={"A": {"include": "HDR"}, "B": {"include": "HDR10"}, "C": {"include": "WEB"}, "D": {}},
+    )
+    assert [(item.code, item.priority) for item in result] == ([("rule_chain_shadowed", 2)] if shadowed else [])
+
+
 def test_chain_media_scopes_limit_intersections_and_preserve_general_groups() -> None:
     """
     全局、主类型与分类条件按实际顺序参与，互不相干的同名分类不得叠加。

@@ -948,8 +948,30 @@ class _RuleChain:
             return None
         return reasons[0] if reasons else None
 
+    def _coverage(self, branch: _RuleBranch, earlier: Mapping[_RuleBranch, int]) -> set[int]:
+        """
+        补齐前档涉及的必然条件后再检查覆盖。若 B 能推出 A，则 !A 也能推出 !B。
+        仅用于判断当前档是否有机会优先命中，推导条件不参与跨组互斥偏好检查。
+        """
+        sources = _covering_priorities(branch, earlier, self.budget)
+        if sources or not earlier or not self.previous:
+            return sources
+        targets = {term for level in earlier for term in level} - branch
+        positives = sorted(name for name, value in branch if value)
+        negatives = sorted(name for name, value in branch if not value)
+        implied = set()
+        for name, positive in sorted(targets):
+            if positive:
+                if _pattern_source(name, positives, self.definitions, self.cache, self.budget):
+                    implied.add((name, True))
+            elif any(
+                _pattern_source(target, [name], self.definitions, self.cache, self.budget) for target in negatives
+            ):
+                implied.add((name, False))
+        return _covering_priorities(branch | implied, earlier, self.budget) if implied else set()
+
     def _merge_level(
-        self, branches: list[_RuleBranch], earlier: set[_RuleBranch],
+        self, branches: list[_RuleBranch], earlier: Mapping[_RuleBranch, int],
     ) -> tuple[set[_RuleBranch], Optional[_Reason]]:
         """
         任一路径仍能优先命中就保留这一档。所有组合均受限时给出一条可定位的证据。
@@ -961,12 +983,10 @@ class _RuleChain:
         merged: set[_RuleBranch] = set()
         conflict = preference = None
         reachable = allowed = False
+        covered: set[int] = set()
         paths = sorted(self.paths, key=sorted)
         for branch in branches:
-            self.budget.spend(len(earlier))
-            if any(level <= branch for level in earlier):
-                continue
-            if self._reason(branch):
+            if self._coverage(branch, earlier) or self._reason(branch):
                 continue
             for path in paths:
                 combined = path | branch
@@ -977,8 +997,9 @@ class _RuleChain:
                 merged.add(combined)
                 if len(merged) > MAX_BRANCHES:
                     raise _AnalysisLimit
-                self.budget.spend(len(earlier))
-                if any(level <= combined for level in earlier):
+                sources = self._coverage(combined, earlier)
+                if sources:
+                    covered.update(sources)
                     continue
                 reachable = True
                 membership = _cross_membership(path, branch, self.definitions, self.budget)
@@ -989,7 +1010,8 @@ class _RuleChain:
         if not merged:
             return merged, conflict
         if not reachable:
-            return merged, _Reason("rule_chain_shadowed", (), "")
+            evidence = _evidence({"priorities": sorted(covered)}, self.budget)
+            return merged, _Reason("rule_chain_shadowed", (), evidence)
         return merged, None if allowed else preference
 
     def advance(self, levels: Sequence[object]) -> Iterator[tuple[int, _Reason]]:
@@ -997,7 +1019,7 @@ class _RuleChain:
         逐档合并前序可行路径，组内只取并集。整组处理完成后才能交给下一组使用。
         """
         self.budget.pattern_limited = False
-        earlier: set[_RuleBranch] = set()
+        earlier: dict[_RuleBranch, int] = {}
         paths: set[_RuleBranch] = set()
         for priority, raw in enumerate(levels, 1):
             self.budget.nodes = 0
@@ -1006,7 +1028,8 @@ class _RuleChain:
             if reason and self.previous:
                 yield priority, reason
             paths.update(merged)
-            earlier.update(branches)
+            for branch in branches:
+                earlier.setdefault(branch, priority)
             if len(paths) > MAX_BRANCHES:
                 raise _AnalysisLimit
         self.limited |= self.budget.pattern_limited
@@ -1028,7 +1051,8 @@ def _chain_warning(
         detail = "可行路径均涉及跨组互斥偏好，例如" + _reason_message(reason)
     elif reason.code == "rule_chain_shadowed":
         code = reason.code
-        detail = "能通过本档的资源都会先命中本组更早的优先级"
+        priorities = "、".join(f"P{index}" for index in json.loads(reason.detail)["priorities"])
+        detail = f"能通过本档的资源都会先命中本组的 {priorities}"
     message = f"{area} · 经过「{names}」后，{detail}"
     budget.spend(len(message) + len(group_name))
     if len(message) > MAX_DIAGNOSTIC_CHARS:
