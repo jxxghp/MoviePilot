@@ -1653,7 +1653,7 @@
               "type": "null"
             }
           ],
-          "description": "允许的最少做种人数",
+          "description": "最少做种人数或含边界的人数范围；支持非负整数和 a-b 格式，空值不限制",
           "title": "Seeders"
         },
         "size_range": {
@@ -1665,7 +1665,7 @@
               "type": "null"
             }
           ],
-          "description": "单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制",
+          "description": "单集平均文件大小，单位为 MiB；单个数值表示含边界的下限，a-b、>a、<a 均包含边界，空值不限制",
           "title": "Size Range"
         }
       },
@@ -1766,7 +1766,7 @@
               "type": "null"
             }
           ],
-          "description": "允许的最少做种人数",
+          "description": "最少做种人数或含边界的人数范围；支持非负整数和 a-b 格式，空值不限制",
           "title": "Seeders"
         },
         "size_range": {
@@ -1778,7 +1778,7 @@
               "type": "null"
             }
           ],
-          "description": "单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制",
+          "description": "单集平均文件大小，单位为 MiB；单个数值表示含边界的下限，a-b、>a、<a 均包含边界，空值不限制",
           "title": "Size Range"
         }
       },
@@ -1908,7 +1908,7 @@
               "type": "null"
             }
           ],
-          "description": "最少做种人数",
+          "description": "最少做种人数或含边界的人数范围；支持非负整数和 a-b 格式，空值不限制",
           "title": "Seeders"
         },
         "size_range": {
@@ -1920,7 +1920,7 @@
               "type": "null"
             }
           ],
-          "description": "单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制",
+          "description": "单集平均文件大小，单位为 MiB；单个数值表示含边界的下限，a-b、>a、<a 均包含边界，空值不限制",
           "title": "Size Range"
         }
       },
@@ -8927,6 +8927,12 @@
               "description": "操作使用的媒体、种子、订阅或历史标题。",
               "title": "Title",
               "type": "string"
+            },
+            "trace": {
+              "default": false,
+              "description": "返回已保存规则组每一档的实际求值结果和跳过原因",
+              "title": "Trace",
+              "type": "boolean"
             }
           },
           "required": [

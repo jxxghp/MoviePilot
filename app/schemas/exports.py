@@ -535,6 +535,7 @@ SCHEMA_EXPORTS = {
     'RuleDraftSaveRequest': ('app.schemas.rule', 'RuleDraftSaveRequest'),
     'RuleDraftState': ('app.schemas.rule', 'RuleDraftState'),
     'RuleTestData': ('app.schemas.system', 'RuleTestData'),
+    'RuleTestLevel': ('app.schemas.system', 'RuleTestLevel'),
     'ScheduleInfo': ('app.schemas.dashboard', 'ScheduleInfo'),
     'ScheduleProgress': ('app.schemas.dashboard', 'ScheduleProgress'),
     'SearchDiagnosticCounts': ('app.schemas.search', 'SearchDiagnosticCounts'),

@@ -24,13 +24,15 @@ from app.chain.search.result import SearchResultOwner
 from app.chain.search.site import SearchSiteOwner
 from app.chain.search.subtitle import SearchSubtitleOwner
 from app.chain.search.title import SearchTitleOwner
-from app.domain.context import Context, MediaInfo, MusicInfo, SubtitleInfo
+from app.domain.context import Context, MediaInfo, MusicInfo, SubtitleInfo, TorrentInfo
 from app.runtime.events import Event, eventmanager
 from app.schemas.mediaserver import NotExistMediaInfo
 from app.schemas.types import EventType, MediaSource, MediaType
 
 if TYPE_CHECKING:
+    from app.schemas.rule import FilterRuleGroup
     from app.schemas.search import SearchLastContextData
+    from app.schemas.system import RuleTestLevel
 
 _PUBLIC_MODULE = "app.chain.search"
 _Handler = TypeVar("_Handler", bound=Callable[..., Any])
@@ -55,6 +57,21 @@ class SearchChain(ChainBase):
     _SUBTITLE_RESULT_CACHE_KEY = "__subtitle_search_result__"
     _SEARCH_PARAMS_CACHE_KEY = "__search_params__"
     _AI_INDICES_CACHE_KEY = "__ai_recommend_indices__"
+
+    def trace_filter_rule(
+        self, rule_group: "FilterRuleGroup", torrent: TorrentInfo, mediainfo: MediaInfo,
+    ) -> Optional[list["RuleTestLevel"]]:
+        """
+        调用宿主过滤器解释一条测试资源在指定规则组中的逐档求值结果。
+
+        :param rule_group: 本次测试读取的规则组快照
+        :param torrent: 根据标题与副标题构建的测试资源
+        :param mediainfo: 根据资源标题识别的媒体
+        :return: 按优先级排列的测试明细；过滤器不可用或执行失败时返回 None
+        """
+        return cast(Optional[list["RuleTestLevel"]], self.run_module(
+            "trace_filter_rule", rule_group=rule_group, torrent=torrent, mediainfo=mediainfo,
+        ))
 
     async def search_page_events(self, *, params: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
         """

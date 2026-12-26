@@ -275,6 +275,20 @@ def test_custom_rule_save_preserves_dangling_group_references_until_group_deleti
     assert db.session.get(Subscribe, subscription_id).filter_groups == []
 
 
+def test_seeders_range_is_validated_and_kept_in_the_saved_rule(draft_api) -> None:
+    """
+    单值和含边界闭区间经同一个人数解析器校验后按原格式保存。
+    """
+    client, _, _ = draft_api
+    draft = _read_payload(client)
+    draft["custom_rules"][0]["seeders"] = "1-10"
+
+    saved = _save(client, draft, "custom_rules")
+
+    assert saved.status_code == 200, saved.json()
+    assert saved.json()["data"]["custom_rules"][0]["seeders"] == "1-10"
+
+
 def test_valid_unprovable_regex_syntax_can_be_saved(draft_api) -> None:
     """
     静态推导不支持的合法 lookahead 正则不会和语法错误混为一类。

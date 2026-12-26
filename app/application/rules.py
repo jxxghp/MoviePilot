@@ -719,6 +719,19 @@ class RuleHelper:
                 for name in dict.fromkeys(group_names)
                 if name in groups_by_name
             ]
+        return self.applicable_groups(media, rule_groups)
+
+    @staticmethod
+    def applicable_groups(
+        media: Optional[MediaInfo], rule_groups: Iterable[FilterRuleGroup],
+    ) -> list[FilterRuleGroup]:
+        """
+        对调用方已读取的规则组快照应用同一份分类策略，保留原有顺序。
+
+        :param media: 已识别的媒体；为空时只保留无限制的组
+        :param rule_groups: 正在过滤或测试的规则组
+        :return: 满足媒体类型及分类条件的规则组
+        """
         category_resolver = classification_category_resolver_snapshot()
         return [
             group

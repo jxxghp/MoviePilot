@@ -26,7 +26,7 @@ Purpose: 创建一条自定义种子过滤规则。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: none
-- `body`: `conflict_groups` (array<string>; maximum items `32`): 声明规则所属的互斥组，与内置规则共用名称空间，最多 32 组；空列表表示未设置; `exclude` (string|null): 排除正则；超过 4096 个字符时静态分析返回未知; `include` (string|null): 包含正则；超过 4096 个字符时静态分析返回未知; `name*` (string): 显示名称; `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围; `rule_id*` (string): 新建过滤规则的唯一标识; `seeders` (string|null): 允许的最少做种人数; `size_range` (string|null): 单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制
+- `body`: `conflict_groups` (array<string>; maximum items `32`): 声明规则所属的互斥组，与内置规则共用名称空间，最多 32 组；空列表表示未设置; `exclude` (string|null): 排除正则；超过 4096 个字符时静态分析返回未知; `include` (string|null): 包含正则；超过 4096 个字符时静态分析返回未知; `name*` (string): 显示名称; `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围; `rule_id*` (string): 新建过滤规则的唯一标识; `seeders` (string|null): 最少做种人数或含边界的人数范围；支持非负整数和 a-b 格式，空值不限制; `size_range` (string|null): 单集平均文件大小，单位为 MiB；单个数值表示含边界的下限，a-b、>a、<a 均包含边界，空值不限制
 
 ### `filter.custom.delete`
 `DELETE /api/v1/rule/custom/{rule_id}`; policy effect: `destructive_write`.
@@ -42,7 +42,7 @@ Purpose: 更新一条自定义种子过滤规则。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: `rule_id*` (string): 自定义过滤规则的稳定标识。
 - `query`: none
-- `body`: `conflict_groups` (array<string>|null): 替换互斥组成员关系；空列表清除，省略则保留，最多 32 组; `exclude` (string|null): 排除正则；超过 4096 个字符时静态分析返回未知; `include` (string|null): 包含正则；超过 4096 个字符时静态分析返回未知; `name` (string|null): 显示名称; `new_rule_id` (string|null): 修改后的规则标识; `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围; `seeders` (string|null): 允许的最少做种人数; `size_range` (string|null): 单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制
+- `body`: `conflict_groups` (array<string>|null): 替换互斥组成员关系；空列表清除，省略则保留，最多 32 组; `exclude` (string|null): 排除正则；超过 4096 个字符时静态分析返回未知; `include` (string|null): 包含正则；超过 4096 个字符时静态分析返回未知; `name` (string|null): 显示名称; `new_rule_id` (string|null): 修改后的规则标识; `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围; `seeders` (string|null): 最少做种人数或含边界的人数范围；支持非负整数和 a-b 格式，空值不限制; `size_range` (string|null): 单集平均文件大小，单位为 MiB；单个数值表示含边界的下限，a-b、>a、<a 均包含边界，空值不限制
 
 ### `filter.draft`
 `GET /api/v1/rule/draft`; policy effect: `safe_read`.
@@ -113,7 +113,7 @@ Identity scope: `bound_user`; required role: `user`.
 Purpose: 使用精确命名规则组测试标题及可选副标题。
 Identity scope: `bound_user`; required role: `user`.
 - `path_params`: none
-- `query`: `rulegroup_name*` (string): filter.groups 返回的精确过滤规则组名称。; `subtitle` (string|null): 媒体识别时与标题配合使用的可选副标题。; `title*` (string): 操作使用的媒体、种子、订阅或历史标题。
+- `query`: `rulegroup_name*` (string): filter.groups 返回的精确过滤规则组名称。; `subtitle` (string|null): 媒体识别时与标题配合使用的可选副标题。; `title*` (string): 操作使用的媒体、种子、订阅或历史标题。; `trace` (boolean; default `False`): 返回已保存规则组每一档的实际求值结果和跳过原因
 - `body`: none
 
 ## Body Models
@@ -268,8 +268,8 @@ This category document is self-contained: the shared models below are included s
 - `name` (string|null): 规则显示名称
 - `original_id` (string|null): 读取时的原规则标识；新增规则省略
 - `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围
-- `seeders` (string|null): 最少做种人数
-- `size_range` (string|null): 单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制
+- `seeders` (string|null): 最少做种人数或含边界的人数范围；支持非负整数和 a-b 格式，空值不限制
+- `size_range` (string|null): 单集平均文件大小，单位为 MiB；单个数值表示含边界的下限，a-b、>a、<a 均包含边界，空值不限制
 
 ### `FileItem-Input`
 已配置存储提供方返回的一个文件或目录。

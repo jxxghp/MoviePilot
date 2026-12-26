@@ -390,6 +390,19 @@ CORS 暴露 History 与既有 Control 头。未知或重复协商头、未经协
 `GET /api/v1/message/agent/file/{file_id}` 只允许附件所有者下载。登记有效期为六小时，实例保留最近的 256 条登记。
 附件文件已清理、登记过期或请求人无权读取时，下载返回 `404`，消息文本仍可从会话读取。
 
+### 已保存规则组的逐档测试
+
+`filter.test` 对应 `GET /api/v1/system/ruletest`。将 `title`、`rulegroup_name`、可选的
+`subtitle` 和 `trace=true` 放入 `query`。服务端识别媒体后，使用宿主过滤器的 Python
+匹配路径逐档检查，返回 `data.levels`。每项包含从 1 开始的 `priority`、原始档位表达式
+`expression`、`status`、`reason` 和按求值顺序去重的 `rule_ids`。首次命中的档位标为
+`matched`，之前未命中的档位标为 `failed`，后续档位标为 `skipped`。媒体类型或分类
+不适用时跳过整组。短路分支不会执行。测试资源仅含标题和副标题，其余种子字段使用默认值。
+
+逐档测试完成时 `success=true`，全部未命中或全部跳过均返回 `matched=false` 和
+`priority=null`。未找到组、媒体识别或过滤执行失败时返回 `success=false`。省略
+`trace` 时沿用原过滤调用及其失败语义，响应省略 `levels`。
+
 ### 资源搜索诊断
 
 Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` 事件增加可选

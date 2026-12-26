@@ -489,6 +489,22 @@ def test_unavailable_python_regex_parser_falls_back_to_unknown(monkeypatch: pyte
     assert not result.complete
 
 
+def test_flat_and_left_associative_parsers_report_the_same_conflicts() -> None:
+    """
+    两种解析器对超过深度上限的长串平铺条件应报告相同的声明互斥和正反冲突。
+    """
+    terms: list[object] = ["A", "B", *["C"] * 60, ["not", "A"]]
+    left: object = terms[0]
+    flat = [left]
+    for term in terms[1:]:
+        left = [left, "and", term]
+        flat.extend(["and", term])
+    members = {"conflict_groups": ["格式"]}
+    expected = _analyze([flat], A=members, B=members, C={})
+    assert _codes(expected) == {"rule_declared_conflict", "rule_boolean_conflict"}
+    assert _analyze([left], A=members, B=members, C={}) == expected
+
+
 def test_branch_budget_does_not_turn_partial_enumeration_into_proof() -> None:
     """
     验证布尔候选超限时保留未知，不能只检查已枚举的矛盾分支。

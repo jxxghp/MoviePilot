@@ -12,10 +12,14 @@ from pyparsing import ParseBaseException
 from app.adapters.system import rust as rust_accel
 from app.application.rules import BUILTIN_RULE_SET, RuleHelper, RuleParser, describe_rule_string_error
 from app.domain.context import MediaInfo, TorrentInfo
+from app.domain.filtering import parse_seeders
 from app.domain.metainfo import MetaInfo, _rust_parse_options, clear_rust_parse_options_cache
 from app.foundation import size as size_tools
 from app.modules import _ModuleBase
+from app.runtime.localization import LocaleHelper
 from app.runtime.log import logger
+from app.schemas.rule import FilterRuleGroup
+from app.schemas.system import RuleTestLevel
 from app.schemas.types import ModuleType, OtherModulesType, SystemConfigKey
 
 # 大小规则使用 MiB，匹配时换算为种子大小的字节单位。
@@ -46,7 +50,7 @@ def _parse_size_range(size_range: str) -> Tuple[str, float, Optional[float]]:
     """
     将以 MiB 表示的大小规则解析为字节边界。
 
-    :param size_range: a-b 表示闭区间，>a 和 <a 分别表示含边界的下限和上限
+    :param size_range: a 和 >a 为下限，<a 为上限，a-b 为区间，均含边界
     :return: 操作符、下限字节数和可选上限字节数；未知格式的操作符为 unknown
     :raises ValueError: 数值或区间格式不合法
     """
@@ -58,6 +62,8 @@ def _parse_size_range(size_range: str) -> Tuple[str, float, Optional[float]]:
         return "gte", float(size_range[1:].strip()) * _SIZE_UNIT, None
     if size_range.startswith("<"):
         return "lte", 0, float(size_range[1:].strip()) * _SIZE_UNIT
+    if re.fullmatch(r"\d+(?:\.\d+)?", size_range):
+        return "gte", float(size_range) * _SIZE_UNIT, None
     return "unknown", 0, None
 
 
@@ -190,7 +196,9 @@ class FilterModule(_ModuleBase):
                 torrent_list=torrent_list,
                 rule_set=self.rule_set,
                 mediainfo=mediainfo,
-                metainfo_options=_rust_parse_options() if self.__needs_metainfo_options(group_defs) else None,
+                metainfo_options=(
+                    _rust_parse_options() if self.__needs_metainfo_options(group_defs) else None
+                ),
             )
             if matched_orders is None:
                 return self.__filter_torrents_with_python(
@@ -207,6 +215,30 @@ class FilterModule(_ModuleBase):
                 ret_torrents.append(torrent)
             return ret_torrents
         return torrent_list
+
+    def trace_filter_rule(
+        self, rule_group: FilterRuleGroup, torrent: TorrentInfo, mediainfo: MediaInfo,
+    ) -> list[RuleTestLevel]:
+        """
+        使用 Python 过滤路径解释一条测试资源，复用已读取的规则组和当前规则定义。
+
+        :param rule_group: 保存的规则组快照
+        :param torrent: 独立的测试资源，命中时更新其优先级
+        :param mediainfo: 决定规则组适用范围及 TMDB 条件的媒体
+        :return: 每档的实际求值明细，未执行的档位标记跳过
+        """
+        if not rule_group.rule_string:
+            return []
+        expressions = [level.strip() for level in rule_group.rule_string.split(">")]
+        if not self.rulehelper.applicable_groups(mediainfo, [rule_group]):
+            reason = LocaleHelper.translate_text("媒体类型或分类不适用")
+            return [
+                RuleTestLevel(priority=index, expression=level, status="skipped", reason=reason)
+                for index, level in enumerate(expressions, 1)
+            ]
+        levels: list[RuleTestLevel] = []
+        self.__get_order(torrent, expressions, mediainfo, RuleParser(), {}, levels)
+        return levels
 
     @staticmethod
     def __parse_rust_filter_result(
@@ -318,27 +350,41 @@ class FilterModule(_ModuleBase):
 
     def __get_order(self, torrent: TorrentInfo, rule_groups: List[str],
                     mediainfo: Optional[MediaInfo], parser: RuleParser,
-                    parsed_rule_cache: Dict[str, Any]) -> Optional[TorrentInfo]:
+                    parsed_rule_cache: Dict[str, Any],
+                    levels: Optional[list[RuleTestLevel]] = None) -> Optional[TorrentInfo]:
         """
         按层级顺序匹配种子，在原对象上记录首个命中的优先级。
 
         首层优先级为 100，后续每层减 1；数值越大越优先。
 
+        :param levels: 仅规则测试提供的明细列表，首档命中后只记录跳过，不再解析后续表达式
         :return: 命中的原种子对象；没有命中时返回 None
         """
-        res_order = 100
-        matched = False
-
-        for rule_group in rule_groups:
+        for priority, rule_group in enumerate(rule_groups, 1):
             parsed_group = self.__parse_rule_group(rule_group, parser, parsed_rule_cache)
-            if self.__match_group(torrent, parsed_group, mediainfo):
-                matched = True
-                logger.debug(f"种子 {torrent.site_name} - {torrent.title} 优先级为 {100 - res_order + 1}")
-                torrent.pri_order = res_order
-                break
-            res_order -= 1
-
-        return None if not matched else torrent
+            details: Optional[dict[str, str]] = {} if levels is not None else None
+            matched = self.__match_group(torrent, parsed_group, mediainfo, details)
+            if levels is not None and details is not None:
+                separator = ", " if LocaleHelper.get_current_locale() == "en-US" else "，"
+                levels.append(RuleTestLevel(
+                    priority=priority,
+                    expression=rule_group,
+                    status="matched" if matched else "failed",
+                    reason=separator.join(f"{name} {LocaleHelper.translate_text(reason)}" for name, reason in details.items()),
+                    rule_ids=list(details),
+                ))
+            if not matched:
+                continue
+            logger.debug(f"种子 {torrent.site_name} - {torrent.title} 优先级为 {priority}")
+            torrent.pri_order = 101 - priority
+            if levels is not None:
+                skipped_reason = f"P{priority} {LocaleHelper.translate_text('已命中')}"
+                levels.extend(
+                    RuleTestLevel(priority=index, expression=level, status="skipped", reason=skipped_reason)
+                    for index, level in enumerate(rule_groups[priority:], priority + 1)
+                )
+            return torrent
+        return None
 
     @staticmethod
     def __parse_rule_group(rule_group: str, parser: RuleParser,
@@ -353,45 +399,51 @@ class FilterModule(_ModuleBase):
         return parsed_rule_cache[rule_group]
 
     def __match_group(self, torrent: TorrentInfo, rule_group: Any,
-                      mediainfo: Optional[MediaInfo]) -> Optional[bool]:
+                      mediainfo: Optional[MediaInfo], details: Optional[dict[str, str]] = None) -> Optional[bool]:
         """
         递归计算规则项以及 not、and、or 组成的布尔表达式。
 
+        :param details: 按求值顺序记录实际执行的规则，短路分支没有记录
         :return: 合法表达式的匹配结果；未识别的表达式结构可能返回 None
         """
         if not isinstance(rule_group, list):
-            return self.__match_rule(torrent, rule_group, mediainfo)
+            matched, reason = self.__match_rule(torrent, rule_group, mediainfo)
+            if details is not None:
+                details[rule_group] = reason
+            return matched
         if not rule_group:
             return False
         if len(rule_group) == 1:
-            return self.__match_group(torrent, rule_group[0], mediainfo)
+            return self.__match_group(torrent, rule_group[0], mediainfo, details)
         elif rule_group[0] == "not":
-            return not self.__match_group(torrent, rule_group[1:], mediainfo)
+            return not self.__match_group(torrent, rule_group[1:], mediainfo, details)
         elif rule_group[1] == "and":
-            return self.__match_group(torrent, rule_group[0], mediainfo) \
-                and self.__match_group(torrent, rule_group[2:], mediainfo)
+            return self.__match_group(torrent, rule_group[0], mediainfo, details) \
+                and self.__match_group(torrent, rule_group[2:], mediainfo, details)
         elif rule_group[1] == "or":
-            return self.__match_group(torrent, rule_group[0], mediainfo) \
-                or self.__match_group(torrent, rule_group[2:], mediainfo)
+            return self.__match_group(torrent, rule_group[0], mediainfo, details) \
+                or self.__match_group(torrent, rule_group[2:], mediainfo, details)
         return None
 
     def __match_rule(self, torrent: TorrentInfo, rule_name: str,
-                     mediainfo: Optional[MediaInfo]) -> bool:
+                     mediainfo: Optional[MediaInfo]) -> tuple[bool, str]:
         """
         匹配单条规则的媒体条件、文本、大小、做种人数和发布时间。
 
         TMDB 条件命中时直接通过，不再检查该规则的其他条件。否则逐项过滤：
         包含项至少命中一个，排除项不能命中；下载流量倍率要求完全相等。
         默认匹配标题、副标题和标签；指定字段没有可用值时仍回退到默认匹配内容。
+
+        :return: 原子规则匹配结果和判定原因，取反及组合逻辑由上层处理
         """
         rule = self.rule_set.get(rule_name)
         if not rule:
             logger.debug(f"规则 {rule_name} 不存在")
-            return False
+            return False, "规则不存在"
         tmdb = rule.get("tmdb")
         if tmdb and self.__match_tmdb(tmdb, mediainfo):
             logger.debug(f"种子 {torrent.site_name} - {torrent.title} 符合 {rule_name} 的TMDB规则，匹配成功")
-            return True
+            return True, "命中 TMDB 条件"
         content = f"{torrent.title} {torrent.description} {' '.join(torrent.labels or [])}"
         match_content: list[str] = []
         matchs = rule.get("match") or []
@@ -420,25 +472,25 @@ class FilterModule(_ModuleBase):
         pubdate = cast(str, rule.get("publish_time") or "")
         if includes and not any(_regex_search(include, content) for include in includes):
             logger.debug(f"种子 {torrent.site_name} - {torrent.title} 不包含任何项 {includes}")
-            return False
+            return False, "未命中包含条件"
         for exclude in excludes:
             if _regex_search(exclude, content):
                 logger.debug(f"种子 {torrent.site_name} - {torrent.title} 包含 {exclude}")
-                return False
+                return False, "命中排除条件"
         if size_range:
             if not self.__match_size(torrent, size_range):
                 logger.debug(f"种子 {torrent.site_name} - {torrent.title} 大小 "
                              f"{size_tools.format_compact_size(torrent.size)} 不在范围 {size_range}MB")
-                return False
+                return False, "单集大小不在允许范围内"
         if seeders:
-            if torrent.seeders < int(seeders):
-                logger.debug(f"种子 {torrent.site_name} - {torrent.title} 做种人数 {torrent.seeders} 小于 {seeders}")
-                return False
+            matched, reason = self.__match_seeders(torrent, str(seeders))
+            if not matched:
+                return False, reason
         if downloadvolumefactor is not None:
             if torrent.downloadvolumefactor != downloadvolumefactor:
                 logger.debug(
                     f"种子 {torrent.site_name} - {torrent.title} FREE值 {torrent.downloadvolumefactor} 不是 {downloadvolumefactor}")
-                return False
+                return False, "下载计费倍率不符"
         if pubdate:
             pub_minutes = torrent.pub_minutes()
             pub_times = _parse_publish_time(pubdate)
@@ -446,14 +498,32 @@ class FilterModule(_ModuleBase):
                 if pub_minutes < pub_times[0]:
                     logger.debug(
                         f"种子 {torrent.site_name} - {torrent.title} 发布时间 {pub_minutes} 小于 {pub_times[0]}")
-                    return False
+                    return False, "发布时长不足"
             else:
                 if not (pub_times[0] <= pub_minutes <= pub_times[1]):
                     logger.debug(
                         f"种子 {torrent.site_name} - {torrent.title} 发布时间 {pub_minutes} 不在 {pub_times[0]}-{pub_times[1]} 时间区间")
-                    return False
+                    return False, "发布时长不在允许范围内"
 
-        return True
+        return True, "命中"
+
+    @staticmethod
+    def __match_seeders(torrent: TorrentInfo, seeders: str) -> tuple[bool, str]:
+        """
+        按做种人数下限或含边界区间判断资源并返回失败原因。
+
+        :param torrent: 当前候选种子
+        :param seeders: 最小人数或闭区间配置
+        :return: 是否命中及可供逐档解释的中文原因
+        """
+        minimum, maximum = parse_seeders(seeders)
+        if torrent.seeders < minimum:
+            logger.debug(f"种子 {torrent.site_name} - {torrent.title} 做种人数 {torrent.seeders} 低于规则 {seeders}")
+            return False, "做种人数不足"
+        if maximum is not None and torrent.seeders > maximum:
+            logger.debug(f"种子 {torrent.site_name} - {torrent.title} 做种人数 {torrent.seeders} 高于规则 {seeders}")
+            return False, "做种人数超过上限"
+        return True, "命中"
 
     @staticmethod
     def __match_tmdb(tmdb: dict[str, Any], mediainfo: Optional[MediaInfo]) -> bool:
@@ -505,7 +575,7 @@ class FilterModule(_ModuleBase):
         按单集平均字节数匹配以 MiB 配置的大小边界。
 
         :param torrent: 待判断种子；根据标题和副标题解析集数，无法识别时按 1 集计算
-        :param size_range: a-b、>a 或 <a；全部包含边界，空规则不限制大小
+        :param size_range: a、a-b、>a 或 <a；全部包含边界，空规则不限制大小
         :return: 大小符合规则时返回 True，未知规则格式返回 False
         """
         if not size_range:

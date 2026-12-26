@@ -14,7 +14,7 @@ from typing import Any, Literal, Optional
 _regex_parser: Any = getattr(re, "_parser", None)
 
 # 分支及节点上限既限制开销，也防止截断后的不完整证据被当成证明。
-ANALYSIS_VERSION = "8"
+ANALYSIS_VERSION = "9"
 MAX_PATTERN_LENGTH = 4096
 MAX_NODES = 512
 MAX_DEPTH = 32
@@ -195,6 +195,23 @@ def _ascii_lower(value: str) -> str:
     return value.translate(_ASCII_LOWER)
 
 
+def _operands(raw: Sequence[object], operator: str, budget: _Budget) -> Iterator[object]:
+    """
+    Rust 把连续同一运算符解析成左结合二叉树，Python 返回平铺列表。
+    先按原顺序展开相同运算符，再计算逻辑嵌套深度，保留不同运算符和否定的边界。
+    """
+    pending = list(reversed(raw[::2]))
+    while pending:
+        item = pending.pop()
+        if isinstance(item, (list, tuple)) and len(item) == 3 and item[1] == operator:
+            budget.spend()
+            pending.extend((item[2], item[0]))
+            if len(pending) > MAX_NODES:
+                raise _AnalysisLimit
+        else:
+            yield item
+
+
 def _expression(raw: object, budget: _Budget, depth: int = 0) -> _Expression:
     """
     接收 RuleParser.asList 的结果，保留运算符优先级与分组。
@@ -219,7 +236,7 @@ def _expression(raw: object, budget: _Budget, depth: int = 0) -> _Expression:
         raise _AnalysisLimit
     if operators[0] not in {"and", "or"}:
         raise _AnalysisLimit
-    children = tuple(_expression(item, budget, depth + 1) for item in raw[::2])
+    children = tuple(_expression(item, budget, depth + 1) for item in _operands(raw, operators[0], budget))
     flattened = tuple(
         grandchild
         for child in children

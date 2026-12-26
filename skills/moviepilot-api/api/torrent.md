@@ -196,8 +196,8 @@ This category document is self-contained: the shared models below are included s
 - `name` (string|null): 规则显示名称
 - `original_id` (string|null): 读取时的原规则标识；新增规则省略
 - `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围
-- `seeders` (string|null): 最少做种人数
-- `size_range` (string|null): 单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制
+- `seeders` (string|null): 最少做种人数或含边界的人数范围；支持非负整数和 a-b 格式，空值不限制
+- `size_range` (string|null): 单集平均文件大小，单位为 MiB；单个数值表示含边界的下限，a-b、>a、<a 均包含边界，空值不限制
 
 ### `FileItem-Input`
 已配置存储提供方返回的一个文件或目录。

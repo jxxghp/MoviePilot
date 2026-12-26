@@ -19,8 +19,14 @@ class CustomRule(BaseModel):
     name: Optional[str] = _Field(default=None, description="名称")
     include: Optional[str] = _Field(default=None, description="包含正则；超过 4096 个字符时静态分析返回未知")
     exclude: Optional[str] = _Field(default=None, description="排除正则；超过 4096 个字符时静态分析返回未知")
-    size_range: Optional[str] = _Field(default=None, description="单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制")
-    seeders: Optional[str] = _Field(default=None, description="最少做种人数")
+    size_range: Optional[str] = _Field(
+        default=None,
+        description="单集平均文件大小，单位为 MiB；单个数值表示含边界的下限，a-b、>a、<a 均包含边界，空值不限制",
+    )
+    seeders: Optional[str] = _Field(
+        default=None,
+        description="最少做种人数或含边界的人数范围；支持非负整数和 a-b 格式，空值不限制",
+    )
     publish_time: Optional[str] = _Field(default=None, description="距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围")
     conflict_groups: list[str] = _Field(
         default_factory=list,
@@ -56,8 +62,14 @@ class CustomFilterRuleCreateRequest(BaseModel):
         exclude_if=lambda value: not value,
         description="声明规则所属的互斥组，与内置规则共用名称空间，最多 32 组；空列表表示未设置",
     )
-    size_range: Optional[str] = _Field(default=None, description="单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制")
-    seeders: Optional[str] = _Field(default=None, description="允许的最少做种人数")
+    size_range: Optional[str] = _Field(
+        default=None,
+        description="单集平均文件大小，单位为 MiB；单个数值表示含边界的下限，a-b、>a、<a 均包含边界，空值不限制",
+    )
+    seeders: Optional[str] = _Field(
+        default=None,
+        description="最少做种人数或含边界的人数范围；支持非负整数和 a-b 格式，空值不限制",
+    )
     publish_time: Optional[str] = _Field(default=None, description="距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围")
 
 
@@ -70,8 +82,14 @@ class CustomFilterRuleUpdateRequest(BaseModel):
     name: Optional[str] = _Field(default=None, max_length=256, description="显示名称")
     include: Optional[str] = _Field(default=None, description="包含正则；超过 4096 个字符时静态分析返回未知")
     exclude: Optional[str] = _Field(default=None, description="排除正则；超过 4096 个字符时静态分析返回未知")
-    size_range: Optional[str] = _Field(default=None, description="单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制")
-    seeders: Optional[str] = _Field(default=None, description="允许的最少做种人数")
+    size_range: Optional[str] = _Field(
+        default=None,
+        description="单集平均文件大小，单位为 MiB；单个数值表示含边界的下限，a-b、>a、<a 均包含边界，空值不限制",
+    )
+    seeders: Optional[str] = _Field(
+        default=None,
+        description="最少做种人数或含边界的人数范围；支持非负整数和 a-b 格式，空值不限制",
+    )
     publish_time: Optional[str] = _Field(default=None, description="距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围")
     conflict_groups: Optional[list[str]] = _Field(default=None, max_length=32, description="替换互斥组成员关系；空列表清除，省略则保留，最多 32 组")
 

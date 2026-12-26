@@ -647,6 +647,14 @@ token exchange downloads retain their existing credential rules.
 - Workflow recovery retries failed nodes and nodes skipped because of failed dependencies while retaining successful node results. Editing a paused workflow keeps its timer disabled; Cron uses the host scheduler timezone.
 - Workflow updates require `expected_definition_revision` from the latest `workflow.get`. A stale version returns `409`; reread and reconcile the draft before retrying. Updates only replace submitted definition fields and preserve omitted definition and runtime state.
 
+## Testing A Saved Filter Group
+
+For `filter.test`, send `trace=true` in `query` to inspect a saved group using the host
+filter's Python matcher. Read `data.matched` and `data.priority` for the first match.
+Each entry in `data.levels` reports the expression, status, reason, and evaluated rule IDs.
+The test can succeed with no match. An inapplicable group skips every level. The test
+resource uses the supplied title and subtitle with default values for other torrent fields.
+
 ## Collection Counts And Pagination
 
 - Search SSE `manual_paging=true` is a Web-only page-by-page mode and adds no Agent

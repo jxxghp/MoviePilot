@@ -33,6 +33,7 @@ from app.domain.filtering import (
     RuleConflictAnalysis,
     analyze_rule_chain,
     analyze_rule_conflicts,
+    parse_seeders,
 )
 from app.schemas.common import JsonData
 from app.schemas.rule import (
@@ -675,13 +676,15 @@ def validate_numeric_range(field_name: str, value: Optional[str]) -> Optional[st
 
 def validate_seeders(value: Optional[str]) -> Optional[str]:
     """
-    做种人数最终会被 int() 解析，这里提前拦住非法值。
+    复用领域人数区间解析器，提前拦住非法输入。
     """
     value = normalize_optional_text(value)
     if not value:
         return None
-    if not value.isdigit():
-        raise ValueError("seeders 必须是非负整数")
+    try:
+        parse_seeders(value)
+    except ValueError as error:
+        raise ValueError(f"seeders 格式无效: {error}") from error
     return value
 
 
