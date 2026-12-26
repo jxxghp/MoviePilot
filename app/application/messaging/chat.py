@@ -242,13 +242,15 @@ class AgentHistoryRepository(Protocol):
     """
 
     def prepare(self, session_id: str, user_id: str,
-                metadata: Optional[AgentHistorySessionMetadata] = None) -> AgentHistorySnapshot:
+                metadata: Optional[AgentHistorySessionMetadata] = None,
+                *, continue_from: Optional[AgentHistoryVersion] = None) -> AgentHistorySnapshot:
         """
         显式准备规范会话并返回服务器 epoch，不接受输入或发放业务执行资格。
 
         :param session_id: 本次显式创建或打开的规范会话标识
         :param user_id: 当前可信认证主体，不按用户名认领旧行
         :param metadata: 已验证来源信息，仅补齐缺失字段；None 保留已有元数据
+        :param continue_from: 已授权的渠道版本，仅允许在同一事务中初始化全新会话
         :return: 准备成功后的实际行与 epoch；同一现存会话重复准备不清空历史
         """
         ...
@@ -967,6 +969,7 @@ class AgentChatPersistenceService:
 
     async def async_prepare_history(
         self, *, session_id: str, user_id: str, metadata: Optional[AgentHistorySessionMetadata] = None,
+        continue_from: Optional[AgentHistoryVersion] = None,
     ) -> AgentHistorySnapshot:
         """
         经共享 worker 显式准备会话，提交后返回服务器实例。
@@ -974,10 +977,13 @@ class AgentChatPersistenceService:
         :param session_id: 本次创建或打开的规范会话标识
         :param user_id: 当前可信认证主体
         :param metadata: 组合层确认的来源，仅补齐原本缺失字段，保留既有别名
+        :param continue_from: 经过读取授权和版本检查的来源，渠道与目标不共享运行状态
         :return: 成功提交后的冻结历史快照，不授予业务执行资格
         """
         repository = self._require_history_repository()
-        return await self._run_operation(session_id, lambda: repository.prepare(session_id, user_id, metadata))
+        return await self._run_operation(
+            session_id, lambda: repository.prepare(session_id, user_id, metadata, continue_from=continue_from),
+        )
 
     async def async_admit_history(
         self, *, version: AgentHistoryVersion, client_turn_id: str, request_digest: str,

@@ -542,6 +542,7 @@ async def test_http_admin_opens_feishu_history_without_changing_channel_writes(h
     assert response.status_code == 200, response.text
     _assert_history_headers(response)
     data = response.json()["data"]
+    assert response.headers["X-MoviePilot-Agent-Continue"] == "1"
     assert data["user_id"] == "ou_example"
     assert data["source"] == "智能助手"
     assert [message["content"] for message in data["messages"]] == ["飞书输入"]
@@ -566,6 +567,129 @@ async def test_http_admin_opens_feishu_history_without_changing_channel_writes(h
     reloaded = await history_http.client.get(url, headers={**v2, **admin})
     assert reloaded.status_code == 200, reloaded.text
     assert [message["content"] for message in reloaded.json()["data"]["messages"]] == ["飞书输入", "飞书回复"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["Telegram", "platform:example"])
+async def test_channel_matching_account_id_remains_read_only(history_http, channel):
+    """
+    渠道用户号和登录账号同号时不绑定、不保护原渠道，仍可在新会话继续。
+
+    :param history_http: 真实历史路由、数据库和事务服务
+    :param channel: 内置渠道或扩展消息平台
+    """
+    headers = {HISTORY_HEADER: "2", "X-Test-Principal": "9"}
+    url = f"{API_PREFIX}/sessions"
+    await history_http.persistence.async_append_display_messages(
+        session_id="same-id", user_id="9", channel=channel, source="智能助手",
+        messages=[{"id": "m1", "role": "user", "content": "第一轮", "createdAt": 1}],
+    )
+    origin = await history_http.persistence.async_view_history_session(session_id="same-id")
+    response = await history_http.client.get(f"{url}/same-id", headers=headers)
+    assert response.status_code == 200 and response.headers["X-MoviePilot-Agent-Continue"] == "1"
+    denied = await history_http.client.post(f"{url}/prepare", headers=headers, json={"session_id": "same-id"})
+    assert denied.status_code == 404
+    source = {"session_id": "same-id", "display_epoch": origin.version.epoch,
+              "display_revision": str(origin.version.revision)}
+    copied = await history_http.client.post(f"{url}/prepare", headers=headers, json={
+        "session_id": "another-session", "continue_from": source,
+    })
+    assert copied.status_code == 200 and copied.json()["data"]["channel"] == "WebAgent"
+    assert await history_http.persistence.async_view_history_session(session_id="same-id") == origin
+
+
+@pytest.mark.asyncio
+async def test_channel_continuation_seeds_only_visible_dialogue(history_http, monkeypatch):
+    """
+    飞书历史接续后按登录账号恢复模型正文，后续输入只进入独立 Web 会话。
+
+    :param history_http: 真实历史路由、数据库和事务服务
+    :param monkeypatch: 隔离模型调用和渠道状态
+    """
+    from langchain_core.messages import messages_from_dict
+
+    from app.application.messaging import agent as web_agent_app
+
+    headers = {HISTORY_HEADER: "2", "X-Test-Principal": "9"}
+    url = f"{API_PREFIX}/sessions/prepare"
+    await history_http.persistence.async_append_display_messages(
+        session_id="chat-1", user_id="ou_member", username="渠道成员", channel="飞书", source="通知",
+        original_chat_id="group-id", messages=[
+            {"id": "s", "role": "system", "content": "渠道控制消息", "createdAt": 1},
+            {"id": "u", "role": "user", "content": "推荐电影", "createdAt": 2},
+            {"id": "a", "role": "assistant", "content": "第一部是星际穿越", "createdAt": 3,
+             "tools": [{"id": "tool-id", "text": "内部工具", "status": "done"}]},
+        ],
+    )
+    channel = await history_http.persistence.async_view_history_session(session_id="chat-1")
+    source = {"session_id": "chat-1", "display_epoch": channel.version.epoch,
+              "display_revision": str(channel.version.revision)}
+    request = {"session_id": "fresh-seed", "continue_from": source}
+    for actor, expected, override in [
+        ("2", 404, {}), ("9", 409, {"display_epoch": _uuid(888)}),
+        ("9", 409, {"display_revision": "0"}), ("9", 422, {"user_id": "9"}),
+    ]:
+        result = await history_http.client.post(
+            url, headers={**headers, "X-Test-Principal": actor},
+            json={**request, "continue_from": {**source, **override}},
+        )
+        assert result.status_code == expected, result.text
+    manager = SimpleNamespace(is_session_busy=lambda _sid: True)
+    monkeypatch.setattr(agent_endpoint.agent_application, "get_running_agent_manager", lambda: manager)
+    assert (await history_http.client.post(url, headers=headers, json=request)).status_code == 409
+    manager.is_session_busy = lambda _sid: False
+    opened = await history_http.client.post(url, headers=headers, json=request)
+    assert opened.status_code == 200, opened.text
+    _assert_history_headers(opened)
+    detail = opened.json()["data"]
+    target = detail["session_id"]
+    assert target.startswith("web-agent:9:") and detail["user_id"] == "9"
+    own = await history_http.client.get(f"{API_PREFIX}/sessions/{target}", headers=headers)
+    assert own.status_code == 200 and "X-MoviePilot-Agent-Continue" not in own.headers
+    assert detail["channel"] == "WebAgent" and not detail.get("original_chat_id")
+    assert detail["history_meta"]["display_epoch"] != channel.version.epoch
+    assert detail["history_meta"]["turn_receipts"] == []
+    assert [item["content"] for item in detail["messages"]] == ["推荐电影", "第一部是星际穿越"]
+    assert "tool-id" not in opened.text
+    with history_http.sessions() as session:
+        rows = list(session.scalars(select(AgentChat)))
+        assert len(rows) == 2
+        saved = next(row for row in rows if row.session_id == target)
+        assert [(msg.type, msg.content) for msg in messages_from_dict(saved.agent_messages)] == [
+            ("human", "推荐电影"), ("ai", "第一部是星际穿越"),
+        ]
+    assert (await history_http.client.post(url, headers=headers, json=request)).status_code == 409
+    other = {**source, "session_id": target, "display_epoch": detail["history_meta"]["display_epoch"]}
+    assert (await history_http.client.post(
+        url, headers=headers, json={"session_id": "another", "continue_from": other},
+    )).status_code == 404
+    calls = []
+
+    async def answer(**kwargs):
+        """
+        记录实际执行身份并向 Web 流输出后续回答。
+        """
+        calls.append((kwargs["user_id"], kwargs["session_id"], kwargs["channel"]))
+        kwargs["output_callback"]("它由诺兰执导")
+
+    manager.matches_secret_confirmation = lambda *_args, **_kwargs: False
+    manager.submit_steering_message = AsyncMock(return_value=None)
+    manager.process_message = answer
+    monkeypatch.setattr(web_agent_app.agent_application, "get_web_agent_type", lambda: object)
+    monkeypatch.setattr(web_agent_app, "get_api_runtime_config_snapshot", lambda: SimpleNamespace(ai_agent_enable=True))
+    monkeypatch.setattr(web_agent_app, "bind_web_agent_user_session", lambda _uid, _sid: None)
+    stream = await history_http.client.post(f"{API_PREFIX}/stream", headers=headers, json={
+        "session_id": target, "client_turn_id": _uuid(31), "text": "第一部谁导演的？",
+        "expected_display_epoch": detail["history_meta"]["display_epoch"],
+    })
+    assert stream.status_code == 200, stream.text
+    await web_agent_app.wait_web_agent_background_tasks()
+    assert calls == [("9", target, "WebAgent")]
+    updated = await history_http.client.get(f"{API_PREFIX}/sessions/{target}", headers=headers)
+    assert [item["content"] for item in updated.json()["data"]["messages"]] == [
+        "推荐电影", "第一部是星际穿越", "第一部谁导演的？", "它由诺兰执导",
+    ]
+    assert await history_http.persistence.async_view_history_session(session_id="chat-1") == channel
 
 
 @pytest.mark.asyncio

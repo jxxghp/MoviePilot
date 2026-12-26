@@ -14,6 +14,7 @@ SCHEMA_EXPORTS = {
     'ActionPosition': ('app.schemas.workflow', 'ActionPosition'),
     'ActionResult': ('app.schemas.workflow', 'ActionResult'),
     'ActionRetry': ('app.schemas.workflow', 'ActionRetry'),
+    'AgentChannelHistorySource': ('app.schemas.agent', 'AgentChannelHistorySource'),
     'AgentChatAttachment': ('app.schemas.agent', 'AgentChatAttachment'),
     'AgentChatChoiceButton': ('app.schemas.agent', 'AgentChatChoiceButton'),
     'AgentChatChoiceCard': ('app.schemas.agent', 'AgentChatChoiceCard'),
