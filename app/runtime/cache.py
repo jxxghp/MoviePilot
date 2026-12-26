@@ -1398,10 +1398,10 @@ class CacheProxy:
         初始化缓存代理。
 
         :param cache_backend: 缓存后端实例
-        :param region: 缓存区域
+        :param region: 缓存区域，为 None 或空字符串时归一化为默认区域
         """
         self._cache_backend = cache_backend
-        self._region = region
+        self._region = region or DEFAULT_CACHE_REGION
 
     def __getitem__(self, key: str) -> Any:
         """
@@ -1519,6 +1519,8 @@ class CacheProxy:
         """
         清除选定缓存区域中的全部条目。
 
+        未传 region 时仅清空构造时绑定的区域；显式传入 region=None 或空字符串时沿用后端全局清理语义。
+
         :param kwargs: 透传给后端的选项，未传 region 时使用构造时绑定的区域
         """
         kwargs.setdefault('region', self._region)
@@ -1621,10 +1623,10 @@ class AsyncCacheProxy:
         初始化异步缓存代理。
 
         :param cache_backend: 异步缓存后端实例
-        :param region: 缓存区域
+        :param region: 缓存区域，为 None 或空字符串时归一化为默认区域
         """
         self._cache_backend = cache_backend
-        self._region = region
+        self._region = region or DEFAULT_CACHE_REGION
 
     def is_redis(self) -> bool:
         """
@@ -1678,6 +1680,8 @@ class AsyncCacheProxy:
     async def clear(self, **kwargs: Unpack[_RegionOptions]) -> None:
         """
         清除选定缓存区域中的全部条目。
+
+        未传 region 时仅清空构造时绑定的区域；显式传入 region=None 或空字符串时沿用后端全局清理语义。
 
         :param kwargs: 透传给后端的选项，未传 region 时使用构造时绑定的区域
         """
