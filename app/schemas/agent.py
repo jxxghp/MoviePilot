@@ -146,12 +146,26 @@ class AgentHistoryCapabilities(_AgentHistoryContract):
         return value
 
 
+class AgentChannelHistorySource(_AgentHistoryContract):
+    """
+    接续时正在查看的渠道历史，只接收版本定位信息，不接收客户端提供的上下文。
+    """
+
+    session_id: AgentHistoryMessageID = Field(description="原渠道的规范会话标识")
+    display_epoch: AgentHistoryUUID = Field(description="打开渠道历史时取得的会话实例")
+    display_revision: AgentHistoryRevision = Field(description="打开渠道历史时取得的展示版本")
+
+
 class AgentHistoryPrepareRequest(_AgentHistoryContract):
     """
     用户显式创建或打开会话的准备请求，不接纳业务输入或恢复旧执行资格。
     """
 
     session_id: str = Field(min_length=1, pattern=r"\S", description="客户端种子或已知规范会话标识，不包含账号归属且不能为纯空白")
+
+    continue_from: Optional[AgentChannelHistorySource] = Field(
+        None, description="仅在从渠道历史新建独立 Web 会话时指定原快照",
+    )
 
     @_field_validator("session_id")
     @classmethod

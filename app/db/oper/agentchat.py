@@ -450,7 +450,8 @@ class AgentChatOper(DbOper):
         )
 
     def stage_history_prepare(self, session_id: str, user_id: str,
-                              metadata: Optional[AgentHistorySessionMetadata] = None) -> AgentHistorySnapshot:
+                              metadata: Optional[AgentHistorySessionMetadata] = None,
+                              *, continue_from: Optional[AgentHistoryVersion] = None) -> AgentHistorySnapshot:
         """
         显式创建或打开版本会话，只提供行实例，不为任何输入发放执行资格。
 
@@ -458,12 +459,15 @@ class AgentChatOper(DbOper):
         重新检查会话归属，避免存活会话丢失已执行工具的去重依据。
         来源仅补齐缺失字段；按规范 ID 再次打开不能覆盖首次客户端别名及现有渠道。
 
+        :param continue_from: 已授权来源的行身份与版本，只可写入全新会话
         :return: 当前事务准备的历史快照，提交事实由调用方事务保证
         """
         if not session_id or not user_id:
             raise ValueError("准备历史需要规范会话与可信主体")
         if not isinstance(self._db, Session):
             raise RuntimeError("历史准备需要调用方提供同步事务")
+        if continue_from is not None:
+            return self._stage_channel_continuation(session_id, user_id, metadata, continue_from)
         chat = self.ensure_session(session_id, user_id)
         if chat is None:
             raise AgentHistoryConflictError("准备的会话未能持久化")
@@ -482,6 +486,63 @@ class AgentChatOper(DbOper):
         if snapshot is None:
             raise AgentHistoryConflictError("准备的会话未能持久化")
         return snapshot
+
+    def _stage_channel_continuation(
+        self, session_id: str, user_id: str, metadata: Optional[AgentHistorySessionMetadata],
+        version: AgentHistoryVersion,
+    ) -> AgentHistorySnapshot:
+        """
+        从同一渠道快照生成新的展示与模型上下文，原行、回执和渠道回复地址均保持独立。
+
+        :param session_id: 当前账号下全新 Web 会话标识
+        :param user_id: 可信登录账号
+        :param metadata: 新建 Web 会话的来源信息
+        :param version: 已通过访问检查的渠道快照版本
+        :return: 新实例的首个版本，事务提交后可用于下一轮输入
+        :raises AgentHistoryConflictError: 来源变化、目标已存在或没有可接续的对话
+        """
+        if not isinstance(self._db, Session) or metadata is None:
+            raise RuntimeError("渠道接续需要独立事务和 Web 会话来源")
+        source = self._bound_history(version)
+        if source.display_revision != version.revision or source.history_pending_count:
+            raise AgentHistoryConflictError("原渠道会话已更新")
+        # 与正常准备共用回执锁和唯一键，并发新建失败后不能把来源写入已存在的会话。
+        AgentInvocationOper(self._db).lock_session_receipts(user_id, session_id)
+        if self.get(session_id) is not None:
+            raise AgentHistoryConflictError("接续目标必须是新会话")
+        display, context = self._channel_dialogue(self._unique_history_messages(source.display_messages or []))
+        if not display:
+            raise AgentHistoryConflictError("原渠道没有可接续的正文")
+        now = self._now()
+        chat = AgentChat(
+            session_id=session_id, user_id=user_id, **asdict(metadata),
+            history_key=self._history_key(session_id, user_id), history_protected=True, display_revision=1,
+            title=self._normalize_title(source.title, display), preview=self._normalize_preview(display),
+            display_messages=display, agent_messages=context, message_count=len(display), created_at=now, updated_at=now,
+        )
+        self._db.add(chat)
+        self._db.flush()
+        return self._history_snapshot(chat, ())
+
+    @staticmethod
+    def _channel_dialogue(messages: list[dict[str, object]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """
+        按可见正文重建 LangChain 历史，避免把工具、附件、控制消息和系统指令交给新主体。
+
+        :param messages: 原渠道的展示行，顺序与用户查看时一致
+        :return: 具有新消息身份的展示行和可反序列化的普通对话
+        """
+        display = []
+        context = []
+        for row in messages:
+            role, text = row.get("role"), row.get("content")
+            if role not in ("user", "assistant") or not isinstance(text, str) or not text.strip():
+                continue
+            identity = str(uuid4())
+            display.append({"id": identity, "role": role, "content": text, "createdAt": row.get("createdAt") or 0})
+            kind = "human" if role == "user" else "ai"
+            context.append({"type": kind, "data": {"type": kind, "content": text, "id": identity}})
+        return display, context
 
     def stage_history_admission(
         self, version: AgentHistoryVersion, client_turn_id: str, request_digest: str,
@@ -531,7 +592,10 @@ class AgentChatOper(DbOper):
         if not isinstance(self._db, Session):
             raise RuntimeError("历史保护需要调用方提供同步事务")
         chat = self._history_session(session_id, user_id)
-        if chat is None:
+        # 渠道用户号即使与登录账号相同也不是 Web 归属，仅可经管理员只读快照查看。
+        if chat is None or (chat.channel and chat.channel not in {
+            NotificationChannel.Web.value, NotificationChannel.WebAgent.value,
+        }):
             return None
         if not chat.history_protected:
             messages = self._unique_history_messages(chat.display_messages or [])

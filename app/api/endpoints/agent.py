@@ -54,6 +54,7 @@ from app.application.messaging.chat import (
     AgentHistoryPreconditionRequiredError,
     AgentHistorySessionMetadata,
     AgentHistorySnapshot,
+    AgentHistoryVersion,
     WebAgentHistoryTurnContext,
     agent_history_request_digest,
     get_configured_agent_chat_persistence,
@@ -71,6 +72,7 @@ from app.schemas.agent import AgentChatUploadAttachment as _SchemaAgentChatUploa
 from app.schemas.agent import AgentCommandRunData as _SchemaAgentCommandRunData
 from app.schemas.agent import AgentCommandRunRequest as _SchemaAgentCommandRunRequest
 from app.schemas.agent import (
+    AgentChannelHistorySource,
     AgentHistoryAcceptedReceipt,
     AgentHistoryCallbackRequest,
     AgentHistoryCapabilities,
@@ -802,6 +804,46 @@ def _history_requested_ids(values: Optional[list[str]]) -> tuple[str, ...]:
         raise RequestValidationError(issues) from error
 
 
+def _is_channel_history(channel: Optional[str]) -> bool:
+    """
+    识别消息渠道和扩展平台，排除 Web 对话和只有推送能力的目标。
+
+    :param channel: 已授权快照的渠道值
+    :return: 是否可以作为接续来源
+    """
+    try:
+        return NotificationChannel(channel) not in {
+            NotificationChannel.WebAgent, NotificationChannel.WebPush, NotificationChannel.AppPush,
+        }
+    except ValueError:
+        return False
+
+
+async def _channel_history_version(
+    source: AgentChannelHistorySource, current_user: ApiPrincipal, persistence: AgentChatPersistenceService,
+) -> AgentHistoryVersion:
+    """
+    只允许能跨主体查看历史的管理员接续渠道对话，外部发送者编号与登录账号编号不互认。
+
+    :param source: 用户看到的原渠道快照定位信息
+    :param current_user: 登录主体验证结果
+    :param persistence: 只读渠道快照端口
+    :return: 由服务端确定行身份与归属的精确版本
+    :raises PermissionError: 来源不存在、不是消息渠道或当前用户无权接续
+    :raises AgentHistoryConflictError: 读取之后来源已更新或仍在执行
+    """
+    if not current_user.is_superuser:
+        raise PermissionError("会话不存在或无权操作")
+    snapshot = await persistence.async_view_history_session(session_id=source.session_id)
+    if snapshot is None or not _is_channel_history(snapshot.summary.channel):
+        raise PermissionError("会话不存在或无权操作")
+    version = snapshot.version
+    if (source.display_epoch != version.epoch or source.display_revision != str(version.revision)
+            or _history_processing(version.session_id, version.user_id or "", frozenset(), version.epoch)):
+        raise AgentHistoryConflictError("渠道历史已变化或正在处理")
+    return version
+
+
 @router.post(
     "/sessions/prepare",
     summary="显式准备版本化 Agent 会话",
@@ -817,7 +859,7 @@ async def prepare_agent_chat_history(
     """
     显式准备规范会话，metadata 与保护实例在同一事务写入。
 
-    :param payload: 只包含原始种子或规范会话身份的严格请求
+    :param payload: 原始种子或规范会话身份，可选接续的渠道快照版本
     :param current_user: 可信账号主体，管理员读取权不提供认领资格
     :param service: 仅用于规范身份和已有归属检查的查询服务
     :param persistence: 共享 worker 上的原子历史端口
@@ -831,10 +873,14 @@ async def prepare_agent_chat_history(
             current_user, payload.session_id, service,
         )
         existing = await service.get(session_id)
-        if existing is not None and existing.user_id != str(current_user.id):
+        if existing is not None and (existing.user_id != str(current_user.id) or
+                                     (existing.channel and existing.channel != NotificationChannel.WebAgent.value)):
             raise PermissionError("会话不存在或无权操作")
+        source_version = None
+        if payload.continue_from is not None:
+            source_version = await _channel_history_version(payload.continue_from, current_user, persistence)
         snapshot = await persistence.async_prepare_history(
-            session_id=session_id, user_id=str(current_user.id),
+            session_id=session_id, user_id=str(current_user.id), continue_from=source_version,
             metadata=AgentHistorySessionMetadata(
                 client_session_id=payload.session_id, username=current_user.name,
                 channel=NotificationChannel.WebAgent.value, source=web_agent_application.WEB_AGENT_SOURCE,
@@ -855,6 +901,7 @@ async def prepare_agent_chat_history(
 )
 async def get_agent_chat_session(
     session_id: str,
+    response: HttpResponse,
     current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
     persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
@@ -869,6 +916,7 @@ async def get_agent_chat_session(
     :param session_id: Agent 会话 ID
     :param current_user: 当前登录用户
     :param service: Agent 会话应用服务
+    :param response: 用独立响应头声明当前快照允许接续，兼容严格解析旧详情的客户端
     :param persistence: 在共享 worker 上读取同行版本、消息和回执的端口
     :param history_version: 经显式协商及部署能力校验的协议版本
     :param client_turn_id: 原始有序查询参数；版本 2 只接受最多一百个不同规范 UUID
@@ -890,7 +938,11 @@ async def get_agent_chat_session(
             raise HTTPException(status_code=409, detail="会话历史已变化，请重新读取") from error
         if snapshot is None:
             raise HTTPException(status_code=404, detail="会话不存在或无权访问")
-        return _SchemaResponse(success=True, data=_history_detail(snapshot, requested, before))
+        detail = _history_detail(snapshot, requested, before)
+        if (current_user.is_superuser and not detail.is_processing and _is_channel_history(detail.channel)
+                and any(row.role in ("user", "assistant") and row.content.strip() for row in detail.messages)):
+            response.headers["X-MoviePilot-Agent-Continue"] = "1"
+        return _SchemaResponse(success=True, data=detail)
     if isinstance(client_turn_id, list) and client_turn_id:
         raise HTTPException(status_code=400, detail="输入回执查询必须显式协商版本 2")
     chat = await web_agent_application.get_accessible_agent_chat(service, session_id, current_user)

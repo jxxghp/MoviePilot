@@ -62,12 +62,13 @@ class TransactionalAgentHistoryRepository:
         raise RuntimeError("历史事务未取得终态")
 
     def prepare(self, session_id: str, user_id: str,
-                metadata: Optional[AgentHistorySessionMetadata] = None) -> AgentHistorySnapshot:
+                metadata: Optional[AgentHistorySessionMetadata] = None,
+                *, continue_from: Optional[AgentHistoryVersion] = None) -> AgentHistorySnapshot:
         """
         同事务补齐已验证来源并准备会话，提交后返回摘要与 epoch，不给业务执行资格。
         """
         return self._write(lambda repository: repository.stage_history_prepare(
-            session_id, user_id, metadata,
+            session_id, user_id, metadata, continue_from=continue_from,
         ), retry=True)
 
     def admit(self, version: AgentHistoryVersion, client_turn_id: str,
