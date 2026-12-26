@@ -273,7 +273,10 @@ class TransferHistory(Base):
         在调用方 Session 中按下载哈希查询最新记录。
         """
         history: Optional[Self] = db.execute(
-            select(cls).where(cls.download_hash == download_hash).limit(1)
+            select(cls)
+            .where(cls.download_hash == download_hash)
+            .order_by(cls.date.desc().nullslast(), cls.id.desc())
+            .limit(1)
         ).scalars().first()
         return history
 
