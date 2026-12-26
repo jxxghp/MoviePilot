@@ -246,12 +246,13 @@ def test_release_builds_publish_gzip_images_directly(path: Path) -> None:
         assert config["push"] is True
         assert config["pull"] is True
         assert set(config["platforms"].split()) == {"linux/amd64", "linux/arm64/v8"}
-        # 全局 tags 会重写两个导出器的 name，导致两种格式推到同一标签。
+        # 镜像名称由当前运行时的元数据生成，避免全局 tags 覆盖导出器中的名称。
         assert "tags" not in config
         source = "meta_ft" if "MOVIEPILOT_PYTHON_VARIANT=free-threaded" in config["build-args"] else "meta"
         tags = f"fromJSON(steps.{source}.outputs.json).tags"
         outputs = config["outputs"].strip().splitlines()
         assert len(outputs) == 1
+        assert f"join({tags}, ',')" in outputs[0]
         assert "compression=gzip," in outputs[0]
         assert "compression-level=9,force-compression=true" in outputs[0]
         assert "zstd" not in outputs[0]
