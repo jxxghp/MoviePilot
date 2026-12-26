@@ -8,11 +8,13 @@ import asyncio
 import errno
 import hashlib
 import io
+import os
 import shutil
 import stat
 import uuid
 import zipfile
 from collections.abc import Awaitable, Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Optional, Protocol, Sequence, cast
@@ -798,9 +800,86 @@ class PluginPackageManager:
         await _await_thread_operation(self.activate_persistent_backup, checkpoint)
 
     @staticmethod
+    def __prepare_committed_cleanup(checkpoint: PluginPackageCheckpoint) -> None:
+        """
+        只处理本次已提交安装的旧备份和运行快照，拒绝指向其他位置的恢复材料。
+
+        :param checkpoint: 由安装过程或持久日志重建的快照
+        :raises ValueError: 快照路径与事务不符，或私有目录包含非预期条目
+        """
+        if os.name != "posix":
+            return
+        root = Path(get_runtime_setting("CONFIG_PATH"))
+        pid = checkpoint.plugin_id.lower()
+        tid = checkpoint.transaction_dir.name
+        transaction = root / "plugin_transactions" / tid
+        backup = root.resolve() / "plugins_backup" / pid
+        previous = backup.parent / f".{pid}.previous-{tid}"
+        if (
+            not pid or pid in (".", "..") or Path(pid).name != pid
+            or not tid or tid in (".", "..")
+            or checkpoint.transaction_dir != transaction
+            or checkpoint.persistent_backup_dir != backup
+            or checkpoint.backup_previous_dir != previous
+            or backup.resolve() != backup
+            or transaction.resolve() != root.resolve() / "plugin_transactions" / tid
+            or previous.resolve() != previous
+        ):
+            raise ValueError("插件恢复材料路径与安装事务不符")
+        if transaction.exists() and any(
+            item.name != "package" or not item.is_dir() for item in transaction.iterdir()
+        ):
+            raise ValueError("插件安装事务目录含有非预期条目")
+
+        # copytree 保留了来源目录的只读模式。共享挂载上即使容器内可写检查通过，
+        # 宿主也可能拒绝删除子项。全部核验后只为私有目录补所有者写位，不改文件。
+        with ExitStack() as handles:
+            pending: list[tuple[int, int]] = []
+            for directory in (previous, transaction):
+                if directory.exists():
+                    pending.extend(PluginPackageManager.__readonly_directories(directory, handles))
+            for fd, mode in pending:
+                os.fchmod(fd, mode | stat.S_IWUSR)
+
+    @staticmethod
+    def __readonly_directories(directory: Path, handles: ExitStack) -> list[tuple[int, int]]:
+        """
+        不跟随链接遍历旧树，保留已核验目录的描述符，避免按路径重新打开。
+
+        :param directory: 受控的旧备份或事务目录
+        :param handles: 统一释放目录描述符的上下文
+        :return: 需补写位的目录描述符和原始模式
+        """
+        def fail(error: OSError) -> None:
+            """
+            遍历失败时保留事务，禁止跳过子树。
+
+            :param error: 遍历时捕获的系统异常
+            """
+            raise error
+
+        pending = []
+        device = directory.parent.parent.stat().st_dev
+        for _, dirs, files, fd in os.fwalk(directory, onerror=fail):
+            info = os.fstat(fd)
+            if info.st_dev != device:
+                raise ValueError("插件恢复材料跨文件系统")
+            for name in dirs + files:
+                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not (stat.S_ISDIR(entry.st_mode) or stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1):
+                    raise ValueError("插件恢复材料含有链接或特殊文件")
+            if not info.st_mode & stat.S_IWUSR:
+                saved = os.dup(fd)
+                handles.callback(os.close, saved)
+                pending.append((saved, stat.S_IMODE(info.st_mode)))
+        return pending
+
+    @staticmethod
     def finalize_persistent_backup(checkpoint: PluginPackageCheckpoint) -> None:
         """
-        数据库提交后清理上一份持久备份；重复调用保持幂等。
+        数据库提交后准备清理私有快照并移除旧持久备份，重复调用保持幂等。
+
+        :param checkpoint: 已提交事务的文件快照
         """
         staging = checkpoint.backup_staging_dir
         previous = checkpoint.backup_previous_dir
@@ -812,6 +891,7 @@ class PluginPackageManager:
             raise FileNotFoundError(
                 f"插件 {checkpoint.plugin_id} 的已提交持久备份不存在"
             )
+        PluginPackageManager.__prepare_committed_cleanup(checkpoint)
         if previous.exists():
             shutil.rmtree(previous, ignore_errors=False)
 
