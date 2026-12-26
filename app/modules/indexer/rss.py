@@ -26,33 +26,58 @@ _SITE_RECIPES: dict[str, dict[str, Any]] = {
         "xpath": "//a[contains(@href, 'rss.php?key=')]/@href",
     },
     "hares.top": {"xpath": "//*[@id='layui-layer100001']/div[2]/div/p[4]/a/@href"},
-    "et8.org": {"xpath": "//*[@id='outer']/table/tbody/tr/td/table/tbody/tr/td/a[2]/@href"},
+    "et8.org": {"xpath": "//a[contains(@href, 'torrentrss.php')]/@href"},
     "pttime.org": {
-        "xpath": "//*[@id='outer']/table/tbody/tr/td/table/tbody/tr/td/text()[5]",
+        "xpath": "//span[contains(@class, 'ccopy') and contains(@data-v, 'torrentrss.php')"
+                  " and contains(@data-v, 'linktype=dl')]/@data-v",
         "params": {"showrows": 10, "inclbookmarked": 0, "itemsmalldescr": 1},
     },
-    "ourbits.club": {"xpath": "//a[@class='gen_rsslink']/@href"},
+    "ourbits.club": {"xpath": "//a[@class='gen_rsslink']/@href", "render": True},
     "totheglory.im": {
         "xpath": "//textarea/text()",
         "url": "rsstools.php?c51=51&c52=52&c53=53&c54=54&c108=108&c109=109&c62=62&c63=63&c67=67"
                "&c69=69&c70=70&c73=73&c76=76&c75=75&c74=74&c87=87&c88=88&c99=99&c90=90"
                "&c58=58&c103=103&c101=101&c60=60",
     },
-    "monikadesign.uk": {"xpath": "//a/@href", "url": "rss"},
+    "monikadesign.uk": {
+        "xpath": "(//a[contains(@href, '/rss/') and contains(normalize-space(.), 'RSS All Torrents')"
+                  " and not(contains(normalize-space(.), 'Exclude'))])[1]/@href",
+        "url": "rss", "method": "get",
+    },
     "zhuque.in": {"xpath": "//a/@href", "url": "user/rss", "render": True},
     "hdwing.org": {"params": {**_DEFAULT_PARAMS, "rsscart": 0}},
-    "audiences.me": {"params": {**_DEFAULT_PARAMS, "torrent_type": 1, "exp": 180}},
+    "audiences.me": {
+        "xpath": "//button[@data-rss-key='latest' and @data-rss-dl='1']/@data-rss-copy-text",
+        "params": {**_DEFAULT_PARAMS, "torrent_type": 1, "exp": 180},
+    },
     "shadowflow.org": {
         "params": {"inclbookmarked": 0, "itemsmalldescr": 1, "paid": 0, "search_mode": 0, "showrows": 30},
     },
     "hddolby.com": {"params": {**_DEFAULT_PARAMS, "exp": 180}},
+    "uhddolby.com": {"params": {**_DEFAULT_PARAMS, "exp": 180}},
     "hdhome.org": {"params": {**_DEFAULT_PARAMS, "exp": 180}},
     "pthome.net": {"params": {**_DEFAULT_PARAMS, "exp": 180}},
     "ptsbao.club": {"params": {**_DEFAULT_PARAMS, "size": 0}},
     "leaves.red": {"params": {**_DEFAULT_PARAMS, "search_mode": 0, "paid": 2}},
     "hdtime.org": {"params": {**_DEFAULT_PARAMS, "search_mode": 0}},
     "m-team.io": {"params": {"showrows": 50, "inclbookmarked": 0, "itemsmalldescr": 1, "https": 1}},
-    "u2.dmhy.org": {"params": {**_DEFAULT_PARAMS, "inclautochecked": 1, "trackerssl": 1}},
+    "u2.dmhy.org": {
+        "params": {**_DEFAULT_PARAMS, "inclautochecked": 1, "trackerssl": 1},
+        "token_xpath": "//input[@name='_csrf']/@value", "token_field": "_csrf",
+    },
+    "ubits.club": {"token_xpath": "//form[@action='getrss.php']//input[@name='_token']/@value"},
+    "greatposterwall.com": {
+        "url": "user.php?action=notify", "method": "get", "params": {},
+        "xpath": "//link[contains(@href, 'feeds.php?feed=torrents_all')]/@href",
+    },
+    "dicmusic.com": {
+        "url": "user.php?action=notify", "method": "get", "params": {},
+        "xpath": "//link[contains(@href, 'feeds.php?feed=torrents_all')]/@href",
+    },
+    "jpopsuki.eu": {
+        "url": "index.php", "method": "get", "params": {},
+        "xpath": "//link[contains(@href, 'feeds.php?feed=torrents_all')]/@href",
+    },
 }
 _EXPIRED_MESSAGES = frozenset({
     "RSS 链接已过期, 您需要获得一个新的!",
@@ -77,6 +102,8 @@ def get_rss_recipe(url: str) -> RssLinkRecipe:
         params=dict(conf.get("params", _DEFAULT_PARAMS)),
         render=bool(conf.get("render")),
         method=conf.get("method", "post"),
+        token_xpath=str(conf.get("token_xpath") or ""),
+        token_field=conf.get("token_field", "_token"),
     )
 
 
