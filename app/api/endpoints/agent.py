@@ -65,12 +65,6 @@ from app.domain.chat import normalize_display_timestamps
 from app.runtime.events import eventmanager
 from app.runtime.localization import LocaleHelper
 from app.runtime.log import logger
-from app.schemas.agent import AgentChatDisplaySaveRequest as _SchemaAgentChatDisplaySaveRequest
-from app.schemas.agent import AgentChatSessionDetail as _SchemaAgentChatSessionDetail
-from app.schemas.agent import AgentChatSessionSummary as _SchemaAgentChatSessionSummary
-from app.schemas.agent import AgentChatUploadAttachment as _SchemaAgentChatUploadAttachment
-from app.schemas.agent import AgentCommandRunData as _SchemaAgentCommandRunData
-from app.schemas.agent import AgentCommandRunRequest as _SchemaAgentCommandRunRequest
 from app.schemas.agent import (
     AgentChannelHistorySource,
     AgentHistoryAcceptedReceipt,
@@ -91,6 +85,12 @@ from app.schemas.agent import (
     AgentHistoryTurnReceipt,
     AgentHistoryUnknownReceipt,
 )
+from app.schemas.agent import AgentChatDisplaySaveRequest as _SchemaAgentChatDisplaySaveRequest
+from app.schemas.agent import AgentChatSessionDetail as _SchemaAgentChatSessionDetail
+from app.schemas.agent import AgentChatSessionSummary as _SchemaAgentChatSessionSummary
+from app.schemas.agent import AgentChatUploadAttachment as _SchemaAgentChatUploadAttachment
+from app.schemas.agent import AgentCommandRunData as _SchemaAgentCommandRunData
+from app.schemas.agent import AgentCommandRunRequest as _SchemaAgentCommandRunRequest
 from app.schemas.agent import AgentMcpServerListData as _SchemaAgentMcpServerListData
 from app.schemas.agent import AgentMcpServersSaveRequest as _SchemaAgentMcpServersSaveRequest
 from app.schemas.agent import AgentMcpServerTestRequest as _SchemaAgentMcpServerTestRequest
