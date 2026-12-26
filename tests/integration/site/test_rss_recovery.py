@@ -13,7 +13,7 @@ import pytest
 from requests import Response
 
 from app.application import rss as rss_module
-from app.application.rss import RssHelper, ensure_site_rss
+from app.application.rss import RssHelper, RssLinkRecipe, ensure_site_rss
 from app.application.site.contract import SiteRepository, SiteSnapshot, SiteWriteResult
 from app.chain import site as site_module
 from app.chain import torrents as torrents_module
@@ -253,10 +253,11 @@ def test_generated_links_are_normalized_and_validated(rss_access, href, expected
 
 def test_broad_link_selector_ignores_navigation_after_feed(rss_access):
     """
-    专站宽选择器中 RSS 后面出现退出链接时仍选择订阅地址。
+    宽选择器中 RSS 后面出现退出链接时仍选择订阅地址。
     """
-    rss_access.post.return_value = _response(200, '<a href="/rss?token=FAKE">RSS</a><a href="/logout">退出</a>')
-    assert RssHelper().get_rss_link("https://monikadesign.uk/", "FAKECOOKIE", "audit")[0] == "https://monikadesign.uk/rss?token=FAKE"
+    recipe = RssLinkRecipe(url="https://rss.example/getrss.php", xpath="//a/@href", params={})
+    body = '<a href="/rss?token=FAKE">RSS</a><a href="/logout">退出</a>'
+    assert RssHelper._extract_rss_link(body, recipe) == "https://rss.example/rss?token=FAKE"
 
 
 def test_generation_exception_redacts_cookie_and_query_credentials(rss_access):
@@ -280,6 +281,158 @@ def test_generation_respects_browser_configuration_and_timeout(rss_access):
     assert browser.render.call_args.kwargs == dict(url="https://rss.example/getrss.php", cookie="FAKECOOKIE",
                                                   ua="audit", proxies=None, timeout=27)
     rss_access.post.assert_not_called()
+
+
+def test_ourbits_render_reads_script_generated_links(rss_access):
+    """
+    我堡的生成页由脚本拼接链接，走浏览器渲染并取带 linktype=dl 的地址。
+    """
+    browser = rss_module._rss_browser_port
+    browser.render.return_value = (
+        '<a href="https://ourbits.club/torrentrss.php?passkey=FAKE&rows=10" id="link" class="gen_rsslink">RSS</a>'
+        '<a href="https://ourbits.club/torrentrss.php?passkey=FAKE&rows=10&linktype=dl" '
+        'id="dl_link" class="gen_rsslink">BT</a>'
+    )
+    link, message = RssHelper().get_rss_link("https://ourbits.club/", "FAKECOOKIE", "audit", timeout=15)
+    assert link == "https://ourbits.club/torrentrss.php?passkey=FAKE&rows=10&linktype=dl"
+    assert not message
+    assert browser.render.call_args.kwargs == dict(url="https://ourbits.club/getrss.php", cookie="FAKECOOKIE",
+                                                  ua="audit", proxies=None, timeout=15)
+    rss_access.post.assert_not_called()
+    rss_access.get.assert_not_called()
+
+
+@pytest.mark.parametrize("url,token_field", [
+    ("https://ubits.club/", "_token"),
+    ("https://u2.dmhy.org/", "_csrf"),
+])
+def test_form_token_is_posted_with_recipe_params(rss_access, url: str, token_field: str):
+    """
+    需要防跨站令牌的站点先读取生成页令牌，再把令牌并入配方参数提交。
+    """
+    recipe = get_rss_recipe(url)
+    token_html = (
+        '<form method="post" action="getrss.php">'
+        f'<input type="hidden" name="{token_field}" value="FAKETOKEN" />'
+        '</form>'
+    )
+    rss_access.get.return_value = _response(200, token_html)
+    rss_access.post.return_value = _response(
+        200, '<a class="faqlink" href="/torrentrss.php?passkey=FAKE&linktype=dl">BT</a>',
+    )
+    link, message = RssHelper().get_rss_link(url, "FAKECOOKIE", "audit", timeout=15)
+    assert link == f"{url.rstrip('/')}/torrentrss.php?passkey=FAKE&linktype=dl"
+    assert not message
+    rss_access.get.assert_called_once_with(
+        url=recipe.url, ua="audit", headers={"Cookie": "FAKECOOKIE"}, proxies=None, timeout=15,
+    )
+    rss_access.post.assert_called_once_with(
+        url=recipe.url, data={**recipe.params, token_field: "FAKETOKEN"},
+        cookie="FAKECOOKIE", ua="audit", proxies=None, timeout=15,
+    )
+
+
+def test_missing_form_token_fails_before_posting(rss_access):
+    """
+    生成页没有令牌时直接失败，不提交缺少令牌的表单。
+    """
+    rss_access.get.return_value = _response(200, '<form method="post" action="getrss.php"></form>')
+    link, message = RssHelper().get_rss_link("https://ubits.club/", "FAKECOOKIE", "audit")
+    assert not link and message
+    rss_access.post.assert_not_called()
+
+
+def test_audiences_preset_button_reads_browser_client_link(rss_access):
+    """
+    观众新版预设页从按钮数据属性读取 BT 客户端订阅地址。
+    """
+    rss_access.post.return_value = _response(
+        200,
+        '<button data-rss-key="latest" data-rss-dl="1" '
+        'data-rss-copy-text="https://audiences.me/torrentrss.php?preset=latest&rows=10&linktype=dl&rsskey=FAKE">'
+        '复制 BT</button>',
+    )
+    link, message = RssHelper().get_rss_link("https://audiences.me/", "FAKECOOKIE", "audit")
+    assert link == "https://audiences.me/torrentrss.php?preset=latest&rows=10&linktype=dl&rsskey=FAKE"
+    assert not message
+
+
+@pytest.mark.parametrize("url,page_url", [
+    ("https://greatposterwall.com/", "https://greatposterwall.com/user.php?action=notify"),
+    ("https://dicmusic.com/", "https://dicmusic.com/user.php?action=notify"),
+    ("https://jpopsuki.eu/", "https://jpopsuki.eu/index.php"),
+])
+def test_gazelle_page_exposes_all_torrents_feed(rss_access, url: str, page_url: str):
+    """
+    Gazelle 站点从推送管理页读取全站种子订阅地址。
+    """
+    rss_access.get.return_value = _response(
+        200, '<link rel="alternate" href="feeds.php?feed=torrents_all&user=1&auth=FAKE">',
+    )
+    link, message = RssHelper().get_rss_link(url, "FAKECOOKIE", "audit", timeout=15)
+    assert link == f"{url}feeds.php?feed=torrents_all&user=1&auth=FAKE"
+    assert not message
+    rss_access.get.assert_called_once_with(
+        url=page_url, ua="audit", headers={"Cookie": "FAKECOOKIE"}, proxies=None, timeout=15,
+    )
+    rss_access.post.assert_not_called()
+
+
+def test_monikadesign_reads_all_torrents_feed_link(rss_access):
+    """
+    莫妮卡从 GET 的 RSS 列表页选择全站订阅地址。
+    """
+    rss_access.get.return_value = _response(
+        200,
+        '<a href="https://anime-no-index.com/rss/13.FAKE">R全站 . RSS All Torrents</a>'
+        '<a href="https://monikadesign.uk/rss/13/edit">编辑</a>',
+    )
+    link, message = RssHelper().get_rss_link("https://monikadesign.uk/", "FAKECOOKIE", "audit")
+    assert link == "https://anime-no-index.com/rss/13.FAKE"
+    assert not message
+    rss_access.post.assert_not_called()
+
+
+def test_pttime_reads_copy_button_link(rss_access):
+    """
+    PT时间从复制按钮的数据属性读取 BT 客户端订阅地址。
+    """
+    rss_access.post.return_value = _response(
+        200,
+        '<span class="ccopy btn" data-v="https://www.pttime.org/torrentrss.php?rows=50&linktype=dl&passkey=FAKE">'
+        '复制</span>',
+    )
+    link, message = RssHelper().get_rss_link("https://www.pttime.org/", "FAKECOOKIE", "audit")
+    assert link == "https://www.pttime.org/torrentrss.php?rows=50&linktype=dl&passkey=FAKE"
+    assert not message
+    assert rss_access.post.call_args.kwargs["data"]["showrows"] == 10
+
+
+def test_et8_generation_page_exposes_bt_link(rss_access):
+    """
+    他吹吹风生成页同时给出 RSS 和 BT 链接，逆序取带下载类型的地址。
+    """
+    rss_access.post.return_value = _response(
+        200,
+        '<a href="https://et8.org/torrentrss.php?passkey=FAKE">RSS</a>'
+        '<a href="https://et8.org/torrentrss.php?linktype=dl&passkey=FAKE">BT</a>',
+    )
+    link, message = RssHelper().get_rss_link("https://et8.org/", "FAKECOOKIE", "audit")
+    assert link == "https://et8.org/torrentrss.php?linktype=dl&passkey=FAKE"
+    assert not message
+
+
+def test_uhddolby_posts_expiry_parameter(rss_access):
+    """
+    高清杜比表单需提交有效期参数，生成的链接带 exp 字段。
+    """
+    rss_access.post.return_value = _response(
+        200, '<a class="faqlink" href="https://www.uhddolby.com/torrentrss.php?exp=180&passkey=FAKE">RSS</a>',
+    )
+    link, message = RssHelper().get_rss_link("https://www.uhddolby.com/", "FAKECOOKIE", "audit")
+    assert link == "https://www.uhddolby.com/torrentrss.php?exp=180&passkey=FAKE"
+    assert not message
+    assert rss_access.post.call_args.kwargs["data"]["exp"] == 180
 
 
 def test_recovery_validates_before_save_and_returns_same_round_items(recovery):

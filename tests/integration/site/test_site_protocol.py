@@ -194,16 +194,20 @@ def test_module_signature_rules_preserve_plain_and_indirect_links(protocol_bound
 
 @pytest.mark.parametrize("domain,path,xpath,params", [
     ("hares.top", "getrss.php", "//*[@id='layui-layer100001']/div[2]/div/p[4]/a/@href", {"showrows": 50}),
-    ("et8.org", "getrss.php", "//*[@id='outer']/table/tbody/tr/td/table/tbody/tr/td/a[2]/@href", {"showrows": 50}),
-    ("pttime.org", "getrss.php", "//*[@id='outer']/table/tbody/tr/td/table/tbody/tr/td/text()[5]", {"showrows": 10}),
+    ("et8.org", "getrss.php", "//a[contains(@href, 'torrentrss.php')]/@href", {"showrows": 50}),
+    ("pttime.org", "getrss.php", "//span[contains(@class, 'ccopy') and contains(@data-v, 'torrentrss.php')"
+                                  " and contains(@data-v, 'linktype=dl')]/@data-v", {"showrows": 10}),
     ("ourbits.club", "getrss.php", "//a[@class='gen_rsslink']/@href", {"search_mode": 1}),
     ("totheglory.im", "rsstools.php?c51=51", "//textarea/text()", {"showrows": 50}),
-    ("monikadesign.uk", "rss", "//a/@href", {"showrows": 50}),
+    ("monikadesign.uk", "rss", "(//a[contains(@href, '/rss/') and contains(normalize-space(.), 'RSS All Torrents')"
+                               " and not(contains(normalize-space(.), 'Exclude'))])[1]/@href", {"showrows": 50}),
     ("zhuque.in", "user/rss", "//a/@href", {"showrows": 50}),
     ("hdwing.org", "getrss.php", None, {"rsscart": 0}),
-    ("audiences.me", "getrss.php", None, {"torrent_type": 1, "exp": 180}),
+    ("audiences.me", "getrss.php", "//button[@data-rss-key='latest' and @data-rss-dl='1']"
+                                   "/@data-rss-copy-text", {"torrent_type": 1, "exp": 180}),
     ("shadowflow.org", "getrss.php", None, {"paid": 0, "search_mode": 0, "showrows": 30}),
     ("hddolby.com", "getrss.php", None, {"exp": 180}),
+    ("uhddolby.com", "getrss.php", None, {"exp": 180}),
     ("hdhome.org", "getrss.php", None, {"exp": 180}),
     ("pthome.net", "getrss.php", None, {"exp": 180}),
     ("ptsbao.club", "getrss.php", None, {"size": 0}),
@@ -211,20 +215,39 @@ def test_module_signature_rules_preserve_plain_and_indirect_links(protocol_bound
     ("hdtime.org", "getrss.php", None, {"search_mode": 0}),
     ("m-team.io", "getrss.php", None, {"https": 1}),
     ("u2.dmhy.org", "getrss.php", None, {"inclautochecked": 1, "trackerssl": 1}),
+    ("ubits.club", "getrss.php", None, {"showrows": 50}),
+    ("greatposterwall.com", "user.php?action=notify",
+     "//link[contains(@href, 'feeds.php?feed=torrents_all')]/@href", {}),
+    ("dicmusic.com", "user.php?action=notify",
+     "//link[contains(@href, 'feeds.php?feed=torrents_all')]/@href", {}),
+    ("jpopsuki.eu", "index.php", "//link[contains(@href, 'feeds.php?feed=torrents_all')]/@href", {}),
 ])
 def test_all_rss_site_recipes_are_dispatched_and_isolated(protocol_boundary, domain, path, xpath, params):
     """
-    原有十八个专站 RSS 配方迁移后保留页面、选择器、参数和浏览器选择。
+    专站 RSS 配方保留页面、选择器、参数和浏览器选择。
     """
     port = _require_rss_site_port()
     recipe = port.get_site_rss_recipe(f"https://{domain}/")
     assert recipe.url.startswith(f"https://{domain}/{path}")
     assert recipe.xpath == (xpath or "//a[@class='faqlink']/@href")
     assert all(recipe.params[key] == value for key, value in params.items())
-    assert recipe.render is (domain == "zhuque.in")
+    assert recipe.render is (domain in ("zhuque.in", "ourbits.club"))
     recipe.params["local-change"] = "not-shared"
     assert "local-change" not in port.get_site_rss_recipe(f"https://{domain}/").params
     assert protocol_boundary.calls == ["get_site_rss_recipe", "get_site_rss_recipe"]
+
+
+@pytest.mark.parametrize("domain,token_xpath,token_field", [
+    ("u2.dmhy.org", "//input[@name='_csrf']/@value", "_csrf"),
+    ("ubits.club", "//form[@action='getrss.php']//input[@name='_token']/@value", "_token"),
+])
+def test_rss_token_recipes_expose_form_selector(protocol_boundary, domain, token_xpath, token_field):
+    """
+    需要防跨站令牌的配方同时暴露令牌选择器和表单字段名。
+    """
+    recipe = _require_rss_site_port().get_site_rss_recipe(f"https://{domain}/")
+    assert recipe.token_xpath == token_xpath
+    assert recipe.token_field == token_field
 
 
 @pytest.mark.parametrize("text,expected", [
