@@ -56,9 +56,9 @@ class SiteUserData(Base):
     # 错误信息
     err_msg: Mapped[Optional[str]] = mapped_column(String)
     # 更新日期
-    updated_day: Mapped[Optional[str]] = mapped_column(String, default=datetime.now().strftime('%Y-%m-%d'))
+    updated_day: Mapped[Optional[str]] = mapped_column(String, default=lambda: datetime.now().strftime('%Y-%m-%d'))
     # 更新时间
-    updated_time: Mapped[Optional[str]] = mapped_column(String, default=datetime.now().strftime('%H:%M:%S'))
+    updated_time: Mapped[Optional[str]] = mapped_column(String, default=lambda: datetime.now().strftime('%H:%M:%S'))
 
     __table_args__ = (
         Index('ix_siteuserdata_updated_day_id', 'updated_day', 'id'),
