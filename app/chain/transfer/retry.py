@@ -1,5 +1,5 @@
 """
-整理失败历史的人工与回调 重试编排。
+整理失败历史的人工与回调重试编排。
 """
 
 from pathlib import Path
@@ -14,6 +14,7 @@ from app.application.transfer.execution import (
     TransferExecutionRepository,
     TransferExecutionState,
 )
+from app.application.transfer.history import without_refused_target
 from app.chain._contracts import TransferMixinHost
 from app.chain.media import MediaChain
 from app.chain.storage import StorageChain
@@ -290,7 +291,8 @@ class FailedRetryMixin(_TransferOwnerBase):
         if mediainfo:
             logger.info(f"{src_path.name} 识别为：{mediainfo.title_year}")
 
-        # 删除旧的已整理文件
+        # 删除旧的已整理文件；拒绝覆盖所指向的已有文件来自其他任务，不随本次重整清理。
+        history = without_refused_target(history)
         if getattr(history, "transfer_task_id", None):
             state, errmsg = self._delete_manual_transfer_history(
                 history=history,

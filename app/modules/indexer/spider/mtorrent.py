@@ -78,9 +78,12 @@ class MTorrentSpider:
 
     def __init__(self, indexer: dict[str, Any]):
         """
-        使用站点配置初始化 M-Team API 请求上下文。
+        使用站点配置初始化 mTorrent API 请求上下文。
+
+        :param indexer: 包含站点地址、认证信息和可选分类映射的索引配置
         """
         self.systemconfig = get_configured_system_config()
+        self._categories = self.__resolve_categories(None)
         if indexer:
             self._indexerid = indexer.get('id')
             self._url = indexer.get('domain')
@@ -95,7 +98,40 @@ class MTorrentSpider:
             self._apikey = indexer.get('apikey')
             self._token = indexer.get('token')
             self._timeout = indexer.get('timeout') or 15
+            self._categories = self.__resolve_categories(indexer.get('category'))
             self.error_detail = None
+
+    @classmethod
+    def __resolve_categories(cls, category: Any) -> dict[MediaType, list[str]]:
+        """
+        从站点资源读取 mTorrent 分类，并为旧资源保留馒头默认值。
+
+        :param category: 站点索引中的 movie、tv、music 分类映射
+        :return: 按媒体类型归一化后的分类 ID 列表
+        """
+        categories = {
+            MediaType.MOVIE: list(cls._movie_category),
+            MediaType.TV: list(cls._tv_category),
+            MediaType.MUSIC: list(cls._music_category),
+        }
+        if not isinstance(category, dict):
+            return categories
+        for media_type, key in (
+            (MediaType.MOVIE, "movie"),
+            (MediaType.TV, "tv"),
+            (MediaType.MUSIC, "music"),
+        ):
+            configured = category.get(key)
+            if not isinstance(configured, list):
+                continue
+            configured_ids = [
+                str(item.get("id")).strip()
+                for item in configured
+                if isinstance(item, dict) and item.get("id") is not None
+            ]
+            if configured_ids:
+                categories[media_type] = configured_ids
+        return categories
 
     @staticmethod
     def __resolve_api_domain(indexer: dict[str, Any]) -> str:
@@ -130,18 +166,14 @@ class MTorrentSpider:
         :param mtype: 未指定站点分类时使用的媒体类型
         :param page: 从 0 开始的页码，提交到站点时转换为从 1 开始
         :param cat: 逗号分隔的站点分类 ID，未指定时沿用媒体类型筛选
-        :return: M-Team 搜索请求体
+        :return: mTorrent 搜索请求体
         """
         if cat:
             categories = [category.strip() for category in cat.split(",")]
         elif not mtype:
             categories = []
-        elif mtype == MediaType.TV:
-            categories = self._tv_category
-        elif mtype == MediaType.MUSIC:
-            categories = self._music_category
         else:
-            categories = self._movie_category
+            categories = self._categories.get(mtype, [])
         # mtorrent搜索imdb需要输入完整imdb链接，参见 https://wiki.m-team.cc/zh-tw/imdbtosearch
         if keyword and keyword.startswith("tt"):
             keyword = f"https://www.imdb.com/title/{keyword}"
@@ -155,20 +187,23 @@ class MTorrentSpider:
 
     def __parse_result(self, results: List[dict[str, Any]]) -> List[dict[str, Any]]:
         """
-        解析搜索结果。
+        解析搜索结果并按站点分类映射到 MoviePilot 媒体类型。
+
+        :param results: mTorrent 搜索接口返回的种子记录
+        :return: MoviePilot 标准种子字段列表
         """
         torrents: list[dict[str, object]] = []
         if not results:
             return torrents
 
         for result in results:
-            category_value = result.get('category')
-            if category_value in self._music_category:
+            category_value = str(result.get('category')).strip()
+            if category_value in self._categories[MediaType.MUSIC]:
                 category = MediaType.MUSIC.value
-            elif category_value in self._tv_category \
-                    and category_value not in self._movie_category:
+            elif category_value in self._categories[MediaType.TV] \
+                    and category_value not in self._categories[MediaType.MOVIE]:
                 category = MediaType.TV.value
-            elif category_value in self._movie_category:
+            elif category_value in self._categories[MediaType.MOVIE]:
                 category = MediaType.MOVIE.value
             else:
                 category = MediaType.UNKNOWN.value
@@ -183,7 +218,10 @@ class MTorrentSpider:
                 labels_value = self._labels.get(result.get('labels') or "0") or ""
                 if labels_value:
                     labels = labels_value.split()
-            status = result.get('status', {})
+            status = result.get('status')
+            if not isinstance(status, dict):
+                status = {}
+            discount = str(status.get("discount") or "")
             torrent = {
                 'title': result.get('name'),
                 'description': result.get('smallDescr'),
@@ -193,8 +231,8 @@ class MTorrentSpider:
                 'seeders': int(status.get("seeders") or '0'),
                 'peers': int(status.get("leechers") or '0'),
                 'grabs': int(status.get("timesCompleted") or '0'),
-                'downloadvolumefactor': self.__get_downloadvolumefactor(status.get("discount")),
-                'uploadvolumefactor': self.__get_uploadvolumefactor(status.get("discount")),
+                'downloadvolumefactor': self.__get_downloadvolumefactor(discount),
+                'uploadvolumefactor': self.__get_uploadvolumefactor(discount),
                 'page_url': self._pageurl % (self._url, result.get('id')),
                 'imdbid': self.__find_imdbid(result.get('imdb')),
                 'labels': labels,
@@ -563,11 +601,15 @@ class MTorrentSpider:
     @staticmethod
     def __get_downloadvolumefactor(discount: str) -> float:
         """
-        获取下载系数。
+        按 mTorrent 促销枚举获取下载计费倍率。
+
+        :param discount: 站点返回的促销枚举
+        :return: 下载流量倍率，未知或正常促销按 1 倍处理
         """
         discount_dict = {
             "FREE": 0,
             "PERCENT_50": 0.5,
+            "PERCENT_30": 0.3,
             "PERCENT_70": 0.3,
             "_2X_FREE": 0,
             "_2X_PERCENT_50": 0.5

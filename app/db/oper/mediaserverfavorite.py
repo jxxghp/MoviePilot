@@ -106,6 +106,42 @@ class MediaServerFavoriteOper:
         self._session.flush()
         return row
 
+    def list_item_keys_by_owner(
+        self,
+        owner: str,
+        *,
+        server: Optional[str] = None,
+    ) -> set[tuple[str, str]]:
+        """
+        一次性读取指定用户已收藏的 `(server, item_id)` 键集合，用于列表卡片状态回填。
+
+        :param owner: 用户不可变身份标识
+        :param server: 可选媒体服务器配置名称过滤
+        :return: 已收藏条目的 `(server, item_id)` 集合
+        """
+        statement = select(MediaServerFavorite.server, MediaServerFavorite.item_id).where(
+            MediaServerFavorite.owner == owner,
+        )
+        if server:
+            statement = statement.where(MediaServerFavorite.server == server)
+        return {(row[0], row[1]) for row in self._session.execute(statement).all()}
+
+    def delete_by_item(self, server: str, item_id: str) -> int:
+        """
+        在调用方事务中清理所有用户指向已删除媒体条目的收藏记录。
+
+        :param server: 媒体服务器配置名称
+        :param item_id: 已删除的媒体服务器条目标识
+        :return: 删除的收藏记录条数
+        """
+        result = self._session.execute(
+            delete(MediaServerFavorite).where(
+                MediaServerFavorite.server == server,
+                MediaServerFavorite.item_id == item_id,
+            )
+        )
+        return int(getattr(result, "rowcount", 0) or 0)
+
     def delete(self, owner: str, server: str, item_id: str) -> bool:
         """
         在调用方事务中删除指定用户的某条收藏记录。

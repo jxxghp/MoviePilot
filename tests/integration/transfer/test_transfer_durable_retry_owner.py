@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
+from app.application.history.contracts import TransferHistorySnapshot
 from app.application.transfer.execution import (
     TransferExecutionState,
     TransferFailureDiscardResult,
@@ -192,6 +193,9 @@ def test_explicit_history_redo_discards_failed_task_before_replanning(monkeypatc
     repository = _install_discard_port(monkeypatch)
     history = SimpleNamespace(
         id=86,
+        status=False,
+        errmsg=None,
+        failure_stage=None,
         transfer_task_id="transfer-task-86",
         transfer_settlement_revision=5,
         src="/downloads/source.mkv",
@@ -263,6 +267,48 @@ def test_explicit_history_redo_discards_failed_task_before_replanning(monkeypatc
     assert deleted == [("history", 86)]
     assert planned[0]["media_source"] == MediaSource.TMDB
     assert planned[0]["media_id"] == "286322"
+
+
+@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize("regenerate", [False, True])
+@pytest.mark.parametrize("errmsg,cleaned", [("媒体库存在同名文件，且质量更好", False), ("写入中断", True)])
+def test_history_redo_keeps_refused_library_file(monkeypatch, durable, regenerate, errmsg, cleaned):
+    """
+    /redo 指定身份与通知中的重新生成计划都不得删除拒绝覆盖时已存在的媒体文件。
+    """
+    repository = _install_discard_port(monkeypatch)
+    existing = {"storage": "local", "path": "/library/Test Show - S01E01.mkv", "type": "file"}
+    history = TransferHistorySnapshot(
+        id=87, status=False, errmsg=errmsg, transfer_task_id="transfer-task-87" if durable else None,
+        src="/downloads/source.mkv", src_storage="local", dest_fileitem=existing,
+        src_fileitem={"storage": "local", "path": "/downloads/source.mkv", "type": "file", "name": "source.mkv"},
+        type=MediaType.TV.value, media_source=MediaSource.TMDB, media_id="286322",
+    )
+    deleted: list[str] = []
+    planned: list[dict] = []
+    chain = object.__new__(TransferChain)
+    chain.transfer_execution_repository = repository
+    chain.transfer_history_repository = SimpleNamespace(get=lambda _id: history, delete=lambda _id: None)
+    chain.obtain_images = lambda **_kwargs: None
+    storage = SimpleNamespace(
+        get_file_item_strict=lambda **_kwargs: existing,
+        delete_media_file=lambda item: deleted.append(item.path) or True,
+        delete_file=lambda item: deleted.append(item.path) or True,
+    )
+    monkeypatch.setattr("app.chain.transfer.records.StorageChain", lambda: storage)
+    monkeypatch.setattr("app.chain.transfer.retry.StorageChain", lambda: storage)
+    monkeypatch.setattr("app.chain.transfer.records.clear_transfer_failures", lambda *_args: None)
+    monkeypatch.setattr("app.chain.transfer.retry.Path.exists", lambda _path: True)
+    monkeypatch.setattr("app.chain.transfer.retry.MediaChain", lambda: SimpleNamespace(
+        recognize_media=lambda **_kwargs: SimpleNamespace(title_year="Test Show"),
+    ))
+    monkeypatch.setattr(chain, "do_transfer", lambda **kwargs: planned.append(kwargs) or (True, ""))
+    identity = {} if regenerate else {"mtype": MediaType.TV, "media_source": MediaSource.TMDB, "media_id": "286322"}
+
+    assert chain._re_transfer(logid=87, regenerate=regenerate, **identity) == (True, "")
+
+    assert len(planned) == 1
+    assert deleted == ([existing["path"]] if cleaned else [])
 
 
 def test_durable_manual_cleanup_discards_task_and_removes_old_state(monkeypatch):

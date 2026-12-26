@@ -45,6 +45,7 @@ async def test_settings_write_uses_separate_revisions_and_legacy_only_imports_on
     initial = service.read()
     assert [item.connection_id for item in initial.interactions] == ["tg"]
     assert initial.interactions[0].admission == "manual"
+    assert initial.interaction_scopes == ("search", "subscribe", "download", "library")
     assert initial.admission_modes["tg"] == ("manual", "manual_rules", "rules", "open")
     assert initial.rule_kinds["tg"] == ("user", "group", "private")
     assert "fixture-token" not in initial.model_dump_json()

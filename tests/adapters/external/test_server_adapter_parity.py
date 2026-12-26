@@ -74,6 +74,7 @@ async def test_github_user_sync_async_use_same_request_plan(monkeypatch) -> None
         "headers": {"Authorization": "token"},
         "proxies": {"https": "http://proxy"},
         "timeout": 15,
+        "verify": True,
     }
     sync_client.get_res.assert_called_once_with("https://api.github.com/user")
     async_client.get_res.assert_awaited_once_with("https://api.github.com/user")

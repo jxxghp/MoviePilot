@@ -240,6 +240,92 @@ class NoticeMessageEventData(ExtensibleEventData):
     source: Optional[str] = Field(default=None, description="消息来源")
 
 
+class NotificationEventData(ExtensibleEventData):
+    """
+    通知生命周期广播事件载荷。
+
+    准备阶段包含 prepared、handled、cancelled 和 queued。单次发送结果包含 sent、
+    confirmed、failed、unknown 和 skipped。强制私聊和审批回执省略展示内容与目标。
+    渠道凭据、内部授权上下文和原始异常不进入载荷。
+    """
+
+    status: str = Field(description="通知生命周期状态")
+    type: Optional[Any] = Field(default=None, description="兼容消息类型")
+    title: Optional[str] = Field(default=None, description="消息标题")
+    text: Optional[str] = Field(default=None, description="消息正文")
+    image: Optional[str] = Field(default=None, description="消息图片")
+    poster: Optional[str] = Field(default=None, description="消息海报")
+    link: Optional[str] = Field(default=None, description="消息链接")
+    parse_mode: Optional[str] = Field(default=None, description="文本格式提示")
+    userid: Optional[Any] = Field(default=None, description="目标用户 ID")
+    channel: Optional[Any] = Field(default=None, description="目标消息渠道")
+    source: Optional[str] = Field(default=None, description="消息来源")
+    success: Optional[bool] = Field(default=None, description="渠道确认时为真，失败或取消时为假，其余为空")
+    error: Optional[str] = Field(default=None, description="失败时为固定错误类别 delivery_failed")
+
+
+class NotificationInterceptEventData(NotificationEventData):
+    """
+    通知发送前链式拦截载荷。
+
+    插件可以修改标题、正文和展示字段，或将 ``cancel`` 置为 True。路由目标、
+    授权上下文、连接身份和历史记录标志不会从该载荷回写，避免事件处理器改变
+    通知的安全边界。
+    """
+
+    status: str = Field(default="intercepting", description="拦截阶段")
+    cancel: bool = Field(default=False, description="是否取消当前通知")
+    reason: Optional[str] = Field(default=None, description="取消原因")
+
+
+class ChannelAuthorizationEventData(ExtensibleEventData):
+    """
+    渠道授权生命周期广播事件载荷。
+
+    事件只暴露渠道成员稳定身份和审批结果，不暴露内部业务账号身份、网页登录
+    令牌或关联码。删除事件的 ``status`` 为 ``deleted``。
+    """
+
+    action: str = Field(description="requested、approve、reject、disable、update 或 delete")
+    member_id: str = Field(description="渠道成员稳定身份")
+    notification_id: str = Field(description="通知实例稳定身份")
+    channel: str = Field(description="平台渠道名称")
+    sender_id: str = Field(description="平台发送者稳定标识")
+    display_name: str = Field(default="", description="仅供核对的显示名称")
+    status: str = Field(description="当前授权状态")
+    role: str = Field(description="当前成员角色")
+    scopes: list[str] = Field(default_factory=list, description="当前渠道能力范围")
+    previous_status: Optional[str] = Field(default=None, description="变更前状态")
+    previous_role: Optional[str] = Field(default=None, description="变更前角色")
+    previous_scopes: list[str] = Field(default_factory=list, description="变更前能力范围")
+    reviewer_id: Optional[int] = Field(default=None, description="执行审批的系统管理员主键")
+    reused: bool = Field(default=False, description="申请是否复用了已有记录")
+
+
+class ChannelAuthorizationInterceptEventData(ExtensibleEventData):
+    """
+    渠道申请、批准和新增权限前的链式拦截载荷。
+
+    插件只能否决操作或从 ``scopes`` 中移除能力。宿主始终使用原始请求中的
+    ``requested_status`` 和 ``requested_role``，因此事件处理器不能授予管理员角色、
+    改变审批动作或绕过系统管理员身份与版本校验。
+    """
+
+    action: str = Field(description="request、approve 或 update，撤权不触发拦截")
+    member_id: str = Field(description="渠道成员稳定身份")
+    notification_id: str = Field(description="通知实例稳定身份")
+    channel: str = Field(description="平台渠道名称")
+    sender_id: str = Field(description="平台发送者稳定标识")
+    current_status: str = Field(description="变更前状态")
+    current_role: str = Field(description="变更前角色")
+    current_scopes: list[str] = Field(default_factory=list, description="变更前能力范围")
+    requested_status: str = Field(description="系统管理员请求的状态")
+    requested_role: str = Field(description="系统管理员请求的角色")
+    scopes: list[str] = Field(default_factory=list, description="事件处理器可收窄的能力范围")
+    cancel: bool = Field(default=False, description="是否否决本次变更")
+    reason: Optional[str] = Field(default=None, description="否决原因")
+
+
 class SubscribeCompleteEventData(ExtensibleEventData):
     """
     订阅完成广播事件载荷。

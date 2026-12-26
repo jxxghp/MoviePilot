@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import time
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -112,6 +113,57 @@ def test_same_sender_has_separate_instance_authority_and_rename_preserves_identi
     with pytest.raises(PermissionError, match="渠道"):
         service.principal(admin.id)
     assert service.principal(member.id).authorization_id == member.id
+
+
+def test_library_exists_requires_explicit_scope_but_channel_admin_needs_no_web_binding(channel_authorization):
+    """
+    媒体库只读查询是独立能力，渠道管理员仍可凭渠道主体执行，不要求网页账号关联。
+    """
+    service, _, _ = channel_authorization
+    member = _approve(service, sender_id="library-member", scopes=("search", "subscribe", "download"))
+    with pytest.raises(PermissionError, match="没有此操作"):
+        service.authorize_operation(member.id, "library.exists")
+
+    scoped = _approve(service, sender_id="library-scoped", scopes=("library",))
+    assert scoped.linked_user_id is None
+    assert service.authorize_operation(scoped.id, "library.exists").authorization_id == scoped.id
+
+    admin = _approve(service, sender_id="library-admin", role="admin", scopes=())
+    assert admin.linked_user_id is None
+    assert service.principal(admin.id).is_superuser
+    assert service.authorize_operation(admin.id, "library.exists").is_superuser
+
+
+@pytest.mark.parametrize(
+    ("permissions", "allowed"),
+    [
+        ({"discovery": True}, True),
+        ({"search": True, "features": {"search.resource": False}}, False),
+        ({"library": True}, False),
+    ],
+)
+def test_bound_library_scope_respects_web_operation(channel_authorization, db, permissions, allowed):
+    """
+    准入规则和正式审批都应按关联账号的库存查询权限收窄媒体库能力。
+    """
+    service, configs, _ = channel_authorization
+    local = db.add(User(name="bound-library", is_active=True, is_superuser=False, permissions=permissions))
+    code, _ = service.create_binding(local.id)
+    member = service.bind("Telegram", "机器人A", "42", "成员", code)
+    configs[0].interaction_policy = InteractionPolicy(
+        connection_id="telegram-a", identity_namespace="telegram-a", enabled=True, revision=1,
+        admission="rules", admission_rules=(AdmissionRule(kind="user", target="42", scopes=("library",)),),
+    )
+    with authorization_module.scoped_admission(AdmissionProof("telegram-a", 1, "42", None, time.time() + 30)):
+        if allowed:
+            actor = service.resolve_operation("Telegram", "机器人A", "42", "library.exists")
+            assert actor.id == local.id and actor.authorization_id is None
+        else:
+            with pytest.raises(PermissionError, match="关联账号"):
+                service.resolve_operation("Telegram", "机器人A", "42", "library.exists")
+
+    service.update(member.id, status="approved", role="member", scopes=("library",), reviewer_id=1)
+    assert service.principal(member.id).permissions["library"] is allowed
 
 
 @pytest.mark.parametrize("entry", ["selection", "automatic", "api", "trusted"])
@@ -921,6 +973,7 @@ def test_approval_api_enforces_administrator_and_returns_sanitized_contract(chan
     with TestClient(app, headers={"Authorization": "Bearer fixture"}) as client:
         response = client.get("/authorization/")
         assert response.status_code == 200
+        assert response.json()["data"]["scopes"] == ["search", "subscribe", "download", "library"]
         assert response.json()["data"]["members"][0]["status"] == "pending"
         assert "user_identity" not in response.text and "user_id" not in response.text
         assert (
@@ -935,7 +988,7 @@ def test_approval_api_enforces_administrator_and_returns_sanitized_contract(chan
             session.get(ChannelAuthorization, member.id).scopes = ["search", "schedule"]
         projected = client.get("/authorization/").json()["data"]["members"][0]
         assert projected["scopes"] == ["search"]
-        for removed in ("unknown", "schedule"):
+        for removed in ("unknown", "schedule", "agent_chat"):
             response = client.put(f"/authorization/{member.id}", json={"status": "approved", "scopes": [removed]})
             assert response.status_code == 422
         assert client.put(f"/authorization/{member.id}", json={"status": "disabled", "scopes": []}).status_code == 200

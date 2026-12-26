@@ -5,14 +5,28 @@
 网页用户实时权限由超级管理员标识与权限分类/功能开关共同决定。
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
-# 新成员默认拥有的业务能力；管理员能力必须单独授予。
-DEFAULT_MEMBER_SCOPES = ("search", "subscribe", "download")
+type AuthorizationScope = Literal["search", "subscribe", "download", "library"]
+
+# 新成员默认拥有的业务能力；媒体库查询和管理员能力必须单独授予。
+DEFAULT_MEMBER_SCOPES: tuple[AuthorizationScope, ...] = ("search", "subscribe", "download")
 # 授权系统接受的完整能力集合，管理员拥有全部能力。
-AUTHORIZATION_SCOPES = DEFAULT_MEMBER_SCOPES
+AUTHORIZATION_SCOPES: tuple[AuthorizationScope, ...] = (*DEFAULT_MEMBER_SCOPES, "library")
+
+
+def normalize_authorization_scopes(scopes: Iterable[str]) -> tuple[AuthorizationScope, ...]:
+    """
+    规范化渠道能力，去重并按持久化约定排序。
+
+    :param scopes: 输入能力集合
+    :return: 授权系统接受的能力元组
+    """
+    normalized = set(scopes)
+    return tuple(sorted(scope for scope in AUTHORIZATION_SCOPES if scope in normalized))
+
 
 @dataclass(frozen=True, slots=True)
 class ChannelActor:
@@ -47,6 +61,7 @@ def channel_actor_ids(actor: ChannelActor) -> tuple[str, ...]:
 
 # 普通渠道成员仅开放明确审计过的数据归属操作，其余能力由管理员执行。
 CHANNEL_OPERATION_SCOPES = {
+    "library.exists": "library",
     "media.recognize": "search",
     "search.torrents": "search",
     "download.add": "download",
@@ -423,3 +438,20 @@ def authorize_web_operation(
             labels.append(label)
     needed = "或".join(f"「{label}」" for label in labels)
     return False, f"权限不足：当前账号缺少{needed}权限，无法执行操作 {operation_id}"
+
+
+def linked_account_allows_scope(permissions: Mapping[str, Any], scope: str) -> bool:
+    """
+    将渠道能力限制在关联的普通网页账号可用范围内。
+
+    网页权限没有单独的媒体库分类，沿用库存查询的操作权限，
+    保留资源搜索等功能级限制。
+
+    :param permissions: 关联网页账号的当前权限
+    :param scope: 渠道审批或准入规则已授予的能力
+    :return: 关联账号是否允许保留该能力
+    """
+    if scope == "library":
+        return authorize_web_operation(False, permissions, "library.exists")[0]
+    category = "manage" if scope == "download" else scope
+    return permissions.get(category) is True

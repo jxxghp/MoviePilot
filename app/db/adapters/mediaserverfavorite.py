@@ -103,6 +103,31 @@ class SqlAlchemyMediaServerFavoriteUnitOfWork:
         """
         self._oper.upsert(record)
 
+    def list_favorite_keys(
+        self,
+        owner: str,
+        *,
+        server: Optional[str] = None,
+    ) -> set[tuple[str, str]]:
+        """
+        批量读取指定用户已收藏的 `(server, item_id)` 集合。
+
+        :param owner: 用户不可变身份标识
+        :param server: 可选媒体服务器配置名称过滤
+        :return: `(server, item_id)` 集合
+        """
+        return self._oper.list_item_keys_by_owner(owner, server=server)
+
+    def delete_item_favorites(self, server: str, item_id: str) -> int:
+        """
+        在当前事务内移除指定媒体条目在所有用户下的收藏记录。
+
+        :param server: 媒体服务器配置名称
+        :param item_id: 已删除的媒体服务器条目标识
+        :return: 实际删除的记录数
+        """
+        return self._oper.delete_by_item(server, item_id)
+
     def delete_favorite(self, owner: str, server: str, item_id: str) -> bool:
         """
         在当前事务内暂存删除操作。

@@ -25,6 +25,7 @@ from app.application.mediaserver import MediaServerIdentityHelper
 from app.foundation.url import UrlUtils
 from app.modules._base.plexbrowse import (
     plex_browse_items,
+    plex_delete_item,
     plex_filter_options,
     plex_item_detail,
     plex_prepare_playback_session,
@@ -887,6 +888,25 @@ class Plex:
         """
         _ = username
         return plex_set_played(self._host or "", user_token, item_id, played=played)
+
+    def delete_item(
+        self,
+        item_id: str,
+        *,
+        user_token: Optional[str] = None,
+        username: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        向 Plex 请求删除指定媒体条目；传入绑定令牌时严格使用该令牌而不回退实例令牌。
+
+        :param item_id: Plex 媒体条目标识
+        :param user_token: 可选当前用户绑定的个人令牌；为 None 时使用实例配置令牌
+        :param username: 可选关联用户名，保留签名一致
+        :return: 包含 `deleted` 与 `status_code` 的结果字典
+        """
+        _ = username
+        token = user_token if user_token is not None else (self._token or "")
+        return plex_delete_item(self._host or "", token, item_id)
 
     def report_progress(
         self,

@@ -1615,3 +1615,150 @@ def test_chapter_image_url_requires_host_and_item(monkeypatch):
     assert "/Items/42/Images/Chapter/1" in url
     assert "maxWidth=320" in url
     assert "api_key=k" in url
+
+
+@pytest.mark.parametrize("server_type,prefix", [("emby", "emby/"), ("jellyfin", "")])
+@pytest.mark.parametrize("status_code", [200, 204, 401, 403, 404, 500])
+def test_emby_family_delete_item_receipt_and_headers(monkeypatch, server_type, prefix, status_code):
+    """
+    Emby 与 Jellyfin 删除条目使用指定令牌调用原生 DELETE 接口，并准确返回删除回执与状态码。
+
+    :param monkeypatch: 受控替身管理器
+    :param server_type: 媒体服务器类型（emby 或 jellyfin）
+    :param prefix: Emby 或 Jellyfin 路径前缀
+    :param status_code: 模拟媒体服务器 HTTP 响应码
+    """
+    from app.modules._base import embybrowse
+
+    http = Mock()
+    receipt = _mock_response(None, status_code)
+    http.delete_res.return_value = receipt
+    factory = Mock(return_value=http)
+    monkeypatch.setattr(embybrowse, "RequestUtils", factory)
+
+    result = embybrowse.emby_delete_item(
+        "http://media.test/",
+        "movie-42",
+        token="bound-delete-token",
+        server_type=server_type,
+    )
+
+    assert result == {"deleted": status_code in {200, 204}, "status_code": status_code}
+    assert "bound-delete-token" in factory.call_args.kwargs["headers"]["Authorization"]
+    http.delete_res.assert_called_once_with(
+        f"http://media.test/{prefix}Items/movie-42",
+        params={"api_key": "bound-delete-token"},
+        allow_redirects=False,
+    )
+    receipt.close.assert_called_once()
+
+
+@pytest.mark.parametrize("status_code", [200, 204, 401, 403, 404, 500])
+def test_plex_delete_item_receipt_and_token(monkeypatch, status_code):
+    """
+    Plex 删除条目携带 X-Plex-Token 调用 `/library/metadata/{item_id}` 并返回真实状态码。
+
+    :param monkeypatch: 受控替身管理器
+    :param status_code: 模拟 Plex HTTP 响应码
+    """
+    from app.modules._base import plexbrowse
+
+    http = Mock()
+    receipt = _mock_response(None, status_code)
+    http.delete_res.return_value = receipt
+    factory = Mock(return_value=http)
+    monkeypatch.setattr(plexbrowse, "RequestUtils", factory)
+
+    result = plexbrowse.plex_delete_item("http://plex.test/", "plex-tok", "99")
+
+    assert result == {"deleted": status_code in {200, 204}, "status_code": status_code}
+    factory.assert_called_once_with(headers={"X-Plex-Token": "plex-tok"}, timeout=15)
+    http.delete_res.assert_called_once_with(
+        "http://plex.test/library/metadata/99",
+        allow_redirects=False,
+    )
+    receipt.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "super_user,binding,chain_result,expected_status",
+    [
+        (False, SimpleNamespace(invalid=False, token="u-tok", remote_username="u1"), {"deleted": True, "status_code": 204}, 200),
+        (True, None, {"deleted": True, "status_code": 204}, 200),
+        (False, None, {"deleted": True, "status_code": 204}, 403),
+        (True, SimpleNamespace(invalid=True, token="", remote_username="u1"), {"deleted": True, "status_code": 204}, 403),
+        (True, None, None, 400),
+        (True, None, {"deleted": False, "status_code": 403}, 403),
+        (True, None, {"deleted": False, "status_code": 404}, 404),
+        (True, None, {"deleted": False, "status_code": 500}, 502),
+    ],
+)
+def test_delete_endpoint_auth_status_and_favorite_cleanup(
+    monkeypatch, super_user, binding, chain_result, expected_status
+):
+    """
+    删除端点校验绑定凭据与超级用户权限，区分不同上游失败码，并在确认删除后清理失效收藏。
+
+    :param monkeypatch: 受控替身管理器
+    :param super_user: 当前用户是否为超级管理员
+    :param binding: 当前用户的媒体服务器绑定凭据
+    :param chain_result: 媒体服务器删除链模拟返回结果
+    :param expected_status: 预期 HTTP 状态码
+    """
+    app = FastAPI()
+    app.include_router(mediaserver.router, prefix="/mediaserver")
+    app.dependency_overrides[mediaserver.verify_token] = lambda: SimpleNamespace(
+        sub=1, username="alice", super_user=super_user
+    )
+    fav_service = Mock()
+    app.dependency_overrides[mediaserver.get_optional_mediaserver_favorite_service] = lambda: fav_service
+    monkeypatch.setattr(mediaserver, "get_user_mediaserver_credential", Mock(return_value=binding))
+    deleter = Mock(return_value=chain_result)
+    monkeypatch.setattr(MediaServerChain, "delete_item", deleter)
+
+    response = TestClient(app).post("/mediaserver/delete", json={"server": "HomeEmby", "item_id": "item-7"})
+
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        assert response.json()["success"] is True
+        assert response.json()["data"] is True
+        fav_service.remove_item_favorites.assert_called_once_with("HomeEmby", "item-7")
+    else:
+        fav_service.remove_item_favorites.assert_not_called()
+    if binding is not None and not binding.invalid:
+        deleter.assert_called_once_with("HomeEmby", "item-7", user_token="u-tok", username="u1")
+    elif binding is None and super_user:
+        deleter.assert_called_once_with("HomeEmby", "item-7", user_token=None, username="alice")
+    else:
+        deleter.assert_not_called()
+
+
+@pytest.mark.parametrize("patch", [{"server": " "}, {"item_id": ""}, {"item_id": ".."}, {"item_id": "../1"}, {"user_token": "x"}])
+def test_delete_request_rejects_invalid_or_injected_fields(patch):
+    """
+    删除请求模型拒绝非法路径字符、空字段与客户端注入的额外键。
+
+    :param patch: 覆盖到请求体中的非法字段
+    """
+    from pydantic import ValidationError
+
+    from app.schemas.mediaserver import MediaServerDeleteRequest
+
+    with pytest.raises(ValidationError):
+        MediaServerDeleteRequest.model_validate({"server": "home", "item_id": "item-1", **patch})
+
+
+def test_chain_delete_item_cleans_local_repository_only_when_confirmed():
+    """
+    仅当媒体服务器确认删除时，媒体服务器链才清理本地缓存记录。
+    """
+    chain = MediaServerChain.__new__(MediaServerChain)
+    repo = Mock()
+    chain.media_server_repository = repo
+    chain.run_module = Mock(return_value={"deleted": False, "status_code": 403})
+    assert chain.delete_item("Home", "item-1") == {"deleted": False, "status_code": 403}
+    repo.delete_item.assert_not_called()
+
+    chain.run_module = Mock(return_value={"deleted": True, "status_code": 204})
+    assert chain.delete_item("Home", "item-1", user_token="tok", username="u") == {"deleted": True, "status_code": 204}
+    repo.delete_item.assert_called_once_with(server="Home", item_id="item-1")

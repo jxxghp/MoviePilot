@@ -128,6 +128,22 @@ class MediaServerOper(DbOper):
             lambda session: MediaServerItem.empty(session, server)
         )
 
+    def delete_item(self, server: str, item_id: str) -> int:
+        """
+        删除指定服务器与条目标识对应的本地媒体库同步记录。
+
+        :param server: 媒体服务器配置名称
+        :param item_id: 媒体服务器条目标识
+        :return: 删除的记录数
+        """
+        return self._execute_sync_write(
+            lambda session: MediaServerItem.delete_by_server_itemid(
+                session,
+                server,
+                item_id,
+            )
+        )
+
     def delete_stale(self, server: str, sync_time: str) -> int:
         """
         删除本轮同步未更新的旧数据

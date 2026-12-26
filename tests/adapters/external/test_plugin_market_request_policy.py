@@ -88,11 +88,11 @@ async def test_sync_and_async_github_requests_share_fallback_policy(
     assert sync_response is async_response is response
     assert sync_requests == async_requests == [
         (
-            {"headers": {"X-Test": "1"}, "timeout": 12},
+            {"headers": {"X-Test": "1"}, "timeout": 12, "verify": True},
             "https://mirror.example/https://api.example/resource",
         ),
         (
-            {"headers": {"X-Test": "1"}, "proxies": proxy, "timeout": 12},
+            {"headers": {"X-Test": "1"}, "proxies": proxy, "timeout": 12, "verify": True},
             "https://api.example/resource",
         ),
     ]
@@ -122,7 +122,7 @@ def test_github_api_request_policy_skips_content_mirror(monkeypatch) -> None:
         (
             "直连",
             "https://api.github.com/repos/example/plugins/releases",
-            {"headers": None, "timeout": 60},
+            {"headers": None, "timeout": 60, "verify": True},
         )
     ]
 
@@ -155,7 +155,7 @@ def test_github_content_request_uses_api_after_mirror_with_auth(monkeypatch) -> 
         (
             "镜像站",
             "https://mirror.example/https://raw.githubusercontent.com/example/plugins/main/package.v3.json",
-            {"headers": headers, "timeout": 15},
+            {"headers": headers, "timeout": 15, "verify": True},
         ),
         (
             "API",
@@ -167,12 +167,13 @@ def test_github_content_request_uses_api_after_mirror_with_auth(monkeypatch) -> 
                     "Accept": "application/vnd.github.raw",
                 },
                 "timeout": 15,
+                "verify": True,
             },
         ),
         (
             "代理",
             "https://raw.githubusercontent.com/example/plugins/main/package.v3.json",
-            {"headers": headers, "proxies": proxy, "timeout": 15},
+            {"headers": headers, "proxies": proxy, "timeout": 15, "verify": True},
         ),
     ]
 

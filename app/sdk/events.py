@@ -5,6 +5,8 @@
 from app.runtime.event.snapshot import EventPayloadSnapshot, snapshot_event_data
 from app.runtime.events import Event, EventManager, eventmanager
 from app.schemas.event import (
+    ChannelAuthorizationEventData,
+    ChannelAuthorizationInterceptEventData,
     ContextSnapshot,
     DownloadAddedContractData,
     FileContextSnapshot,
@@ -12,6 +14,8 @@ from app.schemas.event import (
     MetadataScrapeContractData,
     MetaSnapshot,
     MusicIdentityResolveEventData,
+    NotificationEventData,
+    NotificationInterceptEventData,
     ResourceDownloadContractData,
     ResourceDownloadInputContractData,
     ResourceDownloadOutputContractData,
@@ -28,6 +32,8 @@ from app.schemas.event import (
 )
 
 __all__ = [
+    "ChannelAuthorizationEventData",
+    "ChannelAuthorizationInterceptEventData",
     "ContextSnapshot",
     "DownloadAddedContractData",
     "Event",
@@ -38,6 +44,8 @@ __all__ = [
     "MetadataScrapeContractData",
     "MetaSnapshot",
     "MusicIdentityResolveEventData",
+    "NotificationEventData",
+    "NotificationInterceptEventData",
     "ResourceDownloadContractData",
     "ResourceDownloadInputContractData",
     "ResourceDownloadOutputContractData",

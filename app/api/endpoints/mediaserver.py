@@ -81,6 +81,7 @@ from app.domain.context import MediaInfo
 from app.domain.context import MusicInfo as _DomainMusicInfo
 from app.domain.metainfo import MetaInfo
 from app.runtime.features import media_enabled, music_enabled
+from app.runtime.log import logger
 from app.schemas.common import ServiceClientInfo as _SchemaServiceClientInfo
 from app.schemas.context import MediaInfo as _SchemaMediaInfo
 from app.schemas.file import FileItem as _SchemaFileItem
@@ -91,6 +92,7 @@ from app.schemas.mediaserver import MediaServerBrowseIndex as _SchemaMediaServer
 from app.schemas.mediaserver import MediaServerBrowseIndexQuery as _SchemaMediaServerBrowseIndexQuery
 from app.schemas.mediaserver import MediaServerBrowseItem as _SchemaMediaServerBrowseItem
 from app.schemas.mediaserver import MediaServerBrowsePage as _SchemaMediaServerBrowsePage
+from app.schemas.mediaserver import MediaServerDeleteRequest as _SchemaMediaServerDeleteRequest
 from app.schemas.mediaserver import MediaServerExistingEpisodes as _SchemaMediaServerExistingEpisodes
 from app.schemas.mediaserver import MediaServerExistsData as _SchemaMediaServerExistsData
 from app.schemas.mediaserver import MediaServerFavoriteRequest as _SchemaMediaServerFavoriteRequest
@@ -1540,6 +1542,86 @@ def set_played(
     return _SchemaResponse(success=True, data=body.played)
 
 
+@router.post("/delete", summary="删除媒体服务器条目", response_model=_SchemaResponse[bool])
+def delete_item(
+    body: _SchemaMediaServerDeleteRequest,
+    userinfo: _SchemaTokenPayload = Depends(verify_token),
+    favorite_service: Optional[MediaServerFavoriteService] = Depends(get_optional_mediaserver_favorite_service),
+) -> _SchemaResponse[bool]:
+    """
+    同步删除媒体服务器中的指定媒体条目，确认删除后清理本地缓存与失效收藏记录。
+
+    已绑定个人媒体服务器账号时严格使用该绑定令牌；未绑定时仅允许超级管理员使用实例配置凭据执行。
+
+    :param body: 目标媒体服务器与条目标识
+    :param userinfo: 当前已认证 MoviePilot 用户
+    :param favorite_service: 可选收藏用例服务，用于清理已删除条目的失效收藏
+    :return: 确认删除时返回 `success=True, data=True`
+    :raises HTTPException: 凭据失效、权限不足、条目不存在或服务端未确认删除时
+    """
+    credential = get_user_mediaserver_credential(userinfo.username, body.server, include_invalid=True)
+    user_token: Optional[str] = None
+    query_username: Optional[str] = userinfo.username
+    if credential is not None:
+        if credential.invalid or not credential.token:
+            raise HTTPException(status_code=403, detail="媒体服务器账号绑定已失效，请重新绑定")
+        user_token = credential.token
+        query_username = credential.remote_username
+    elif not userinfo.super_user:
+        raise HTTPException(status_code=403, detail="请先绑定具有删除权限的媒体服务器账号")
+
+    result = MediaServerChain().delete_item(
+        body.server,
+        body.item_id,
+        user_token=user_token,
+        username=query_username,
+    )
+    if result is None:
+        raise HTTPException(status_code=400, detail="当前媒体服务器暂不支持删除操作")
+    if not result.get("deleted"):
+        status_code = int(result.get("status_code") or 0)
+        if status_code in {401, 403}:
+            raise HTTPException(status_code=403, detail="媒体服务器拒绝删除，请检查账号删除权限或服务器设置")
+        if status_code == 404:
+            raise HTTPException(status_code=404, detail="媒体服务器中未找到该条目")
+        raise HTTPException(status_code=502, detail="媒体服务器未确认删除，请检查账号权限与服务状态")
+
+    if favorite_service is not None:
+        try:
+            favorite_service.remove_item_favorites(body.server, body.item_id)
+        except Exception as err:
+            logger.warning(f"清理已删除媒体条目的收藏记录失败（{body.server}/{body.item_id}）：{err}")
+    return _SchemaResponse(success=True, data=True)
+
+
+def _stamp_favorite_flags(
+    items: List[Any],
+    *,
+    server: str,
+    user_id: Optional[int],
+    favorite_service: Optional[MediaServerFavoriteService],
+) -> None:
+    """
+    使用单次批量查询为卡片列表回填当前登录用户的收藏状态，不引入逐条查询开销。
+
+    :param items: 媒体浏览卡片或播放卡片列表
+    :param server: 默认媒体服务器配置名
+    :param user_id: 当前登录用户主键
+    :param favorite_service: 可选收藏用例服务
+    """
+    if not items or favorite_service is None or not user_id:
+        return
+    try:
+        fav_keys = favorite_service.list_favorite_keys(user_id, server=server)
+    except MediaServerFavoriteError:
+        return
+    for item in items:
+        item_server = getattr(item, "server", None) or server
+        item_id = getattr(item, "item_id", None) or getattr(item, "id", None)
+        if item_server and item_id is not None:
+            item.favorite = (str(item_server), str(item_id)) in fav_keys
+
+
 def _enrich_favorite_play_item(
     record: MediaServerFavoriteRecord,
     *,
@@ -1582,6 +1664,7 @@ def _enrich_favorite_play_item(
             link=detail.play_url or record.link,
             percent=detail.played_percentage,
             use_cookies=detail.use_cookies if detail.use_cookies is not None else record.use_cookies,
+            favorite=True,
         )
     return _SchemaMediaServerPlayItem(
         id=record.item_id,
@@ -1594,6 +1677,7 @@ def _enrich_favorite_play_item(
         item_type=record.item_type,
         link=record.link,
         use_cookies=record.use_cookies,
+        favorite=True,
     )
 
 
@@ -1717,6 +1801,7 @@ def latest(
     count: Optional[int] = 20,
     page: Optional[int] = None,
     userinfo: _SchemaTokenPayload = Depends(verify_token),
+    favorite_service: Optional[MediaServerFavoriteService] = Depends(get_optional_mediaserver_favorite_service),
 ) -> Any:
     """
     获取媒体服务器最新入库条目；传入 `page` 时按 `count` 分页切片返回，支持客户端无限滚动加载。
@@ -1732,7 +1817,7 @@ def latest(
             user_options["remote_user_id"] = remote_user_id
     query_username = credential.remote_username if credential else userinfo.username
     if page is None or page < 1:
-        return _require_mediaserver_result(
+        result_items = _require_mediaserver_result(
             MediaServerChain().latest(
                 server=server,
                 count=count,
@@ -1741,6 +1826,13 @@ def latest(
                 **user_options,
             )
         )
+        _stamp_favorite_flags(
+            result_items,
+            server=server,
+            user_id=getattr(userinfo, "sub", None),
+            favorite_service=favorite_service,
+        )
+        return result_items
     page_size = max(1, min(count or 20, 50))
     offset = (page - 1) * page_size
     max_total = 200
@@ -1756,7 +1848,14 @@ def latest(
             **user_options,
         )
     )
-    return items[offset : offset + page_size]
+    sliced = items[offset : offset + page_size]
+    _stamp_favorite_flags(
+        sliced,
+        server=server,
+        user_id=getattr(userinfo, "sub", None),
+        favorite_service=favorite_service,
+    )
+    return sliced
 
 
 @router.get("/playing", summary="正在播放条目", response_model=List[_SchemaMediaServerPlayItem])
@@ -1764,11 +1863,12 @@ def playing(
     server: str,
     count: Optional[int] = 12,
     userinfo: _SchemaTokenPayload = Depends(verify_token),
+    favorite_service: Optional[MediaServerFavoriteService] = Depends(get_optional_mediaserver_favorite_service),
 ) -> Any:
     """
     获取媒体服务器正在播放条目；已绑定个人账号时严格使用绑定令牌，未绑定时按用户名回退。
     """
-    return _require_mediaserver_result(
+    result_items = _require_mediaserver_result(
         MediaServerChain().playing(
             server=server,
             count=count,
@@ -1776,6 +1876,13 @@ def playing(
             **_browse_user_options(userinfo.username, server),
         )
     )
+    _stamp_favorite_flags(
+        result_items,
+        server=server,
+        user_id=getattr(userinfo, "sub", None),
+        favorite_service=favorite_service,
+    )
+    return result_items
 
 
 @router.get("/library", summary="媒体库列表", response_model=List[_SchemaMediaServerLibrary])
@@ -1818,6 +1925,7 @@ def browse_library(
     start_index: int = Query(default=0, ge=0),
     limit: int = Query(default=30, ge=1, le=100),
     userinfo: _SchemaTokenPayload = Depends(verify_token),
+    favorite_service: Optional[MediaServerFavoriteService] = Depends(get_optional_mediaserver_favorite_service),
 ) -> _SchemaResponse[_SchemaMediaServerBrowsePage]:
     """
     按统一契约分页浏览媒体服务器媒体库，支持筛选、排序和库内搜索。
@@ -1835,6 +1943,7 @@ def browse_library(
     :param start_index: 零基分页偏移
     :param limit: 单页数量上限
     :param userinfo: 已验证的访问令牌
+    :param favorite_service: 可选收藏用例服务，用于批量回填当前用户收藏状态
     :return: 分页浏览结果
     """
     page = MediaServerChain().browse_items(
@@ -1854,6 +1963,12 @@ def browse_library(
     )
     if page is None:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="媒体服务器浏览请求失败")
+    _stamp_favorite_flags(
+        page.items,
+        server=server,
+        user_id=getattr(userinfo, "sub", None),
+        favorite_service=favorite_service,
+    )
     return _SchemaResponse(success=True, data=page)
 
 

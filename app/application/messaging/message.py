@@ -1561,6 +1561,24 @@ class MessageTemplateHelper:
         return select_template(templates, message.ctype, plugin_id)
 
 
+def notification_delivery_status(message: Message, result: object) -> str:
+    """
+    汇总本次路由的分段回执。没有回执时只表示发送调用已返回，不能推断收件人已收到。
+
+    :param message: 当前路由的消息
+    :param result: 提供方的返回值，显式 False 表示失败
+    :return: 失败优先，其次为未知、确认、全部跳过或无回执的已调用
+    """
+    statuses = {item.status for item in message.collect_delivery_results()}
+    if result is False or statuses.intersection({"retryable_failure", "permanent_failure"}):
+        return "failed"
+    if "unknown" in statuses:
+        return "unknown"
+    if "confirmed" in statuses:
+        return "confirmed"
+    return "skipped" if statuses else "sent"
+
+
 class MessageQueueClient:
     """
     把当前 Chain 的发送回调绑定到共享消息队列，不持有后台资源。
@@ -1868,6 +1886,9 @@ class MessageQueueManager(metaclass=SingletonClass):
         写入一条已完成调度决策的消息并记录当前队列长度。
         """
         self.queue.put(message)
+        observer = message["kwargs"].get("_notification_observer")
+        if observer is not None:
+            observer(message["kwargs"]["message"], "queued")
         logger.info(f"消息已加入队列，当前队列长度：{self.queue.qsize()}")
 
     def _send(self, *args: Any, **kwargs: Any) -> None:
@@ -1885,28 +1906,36 @@ class MessageQueueManager(metaclass=SingletonClass):
         """
         调用一条消息携带的发送回调；未显式要求抛错时隔离渠道异常。
         """
-        if send_callback:
+        observer = kwargs.pop("_notification_observer", None)
+        message = kwargs.get("message")
+        if not send_callback:
+            if observer is not None:
+                observer(message, "failed")
+            return
+        try:
+            logger.info(f"发送消息：{kwargs}")
+            deliveries = message.collect_delivery_results() if isinstance(message, Message) else []
             try:
-                message = kwargs.get("message")
-                logger.info(f"发送消息：{kwargs}")
-                deliveries = message.collect_delivery_results() if isinstance(message, Message) else []
-                try:
-                    send_callback(*args, **kwargs)
-                finally:
-                    for delivery in deliveries:
-                        try:
-                            record_metric(
-                                "notification.delivery.result",
-                                platform=delivery.channel.value,
-                                status=delivery.status,
-                            )
-                        except Exception as metric_error:  # pylint: disable=broad-except
-                            # 观测失败不能反向影响已完成的投递，更不能改写调用方异常
-                            logger.warning(f"记录投递指标失败：{metric_error}")
-            except Exception as e:
-                logger.error(f"发送消息错误：{str(e)}")
-                if kwargs.get("raise_exception"):
-                    raise
+                result = send_callback(*args, **kwargs)
+            finally:
+                for delivery in deliveries:
+                    try:
+                        record_metric(
+                            "notification.delivery.result",
+                            platform=delivery.channel.value,
+                            status=delivery.status,
+                        )
+                    except Exception as metric_error:  # pylint: disable=broad-except
+                        logger.warning(f"记录投递指标失败：{metric_error}")
+        except Exception as error:
+            if observer is not None:
+                observer(message, "failed")
+            logger.error(f"发送消息错误：{error}")
+            if kwargs.get("raise_exception"):
+                raise
+        else:
+            if observer is not None and isinstance(message, Message):
+                observer(message, notification_delivery_status(message, result))
 
     def _monitor_loop(self) -> None:
         """

@@ -141,6 +141,10 @@ _PAYLOAD_MODELS: dict[EventType | ChainEventType, type[BaseModel]] = {
     EventType.UserMessage: event_schemas.UserMessageEventData,
     EventType.WebhookMessage: WebhookEventInfo,
     EventType.NoticeMessage: event_schemas.NoticeMessageEventData,
+    EventType.NotificationPrepared: event_schemas.NotificationEventData,
+    EventType.NotificationSent: event_schemas.NotificationEventData,
+    EventType.ChannelAuthorizationRequested: event_schemas.ChannelAuthorizationEventData,
+    EventType.ChannelAuthorizationChanged: event_schemas.ChannelAuthorizationEventData,
     EventType.SubscribeComplete: event_schemas.SubscribeCompleteEventData,
     EventType.SystemError: event_schemas.SystemErrorEventData,
     EventType.MetadataScrape: event_schemas.MetadataScrapeContractData,
@@ -150,6 +154,8 @@ _PAYLOAD_MODELS: dict[EventType | ChainEventType, type[BaseModel]] = {
     ChainEventType.PluginDataReset: event_schemas.PluginDataResetEventData,
     ChainEventType.AuthVerification: event_schemas.AuthCredentials,
     ChainEventType.AuthIntercept: event_schemas.AuthInterceptCredentials,
+    ChainEventType.NotificationIntercept: event_schemas.NotificationInterceptEventData,
+    ChainEventType.ChannelAuthorizationIntercept: event_schemas.ChannelAuthorizationInterceptEventData,
     ChainEventType.CommandRegister: event_schemas.CommandRegisterEventData,
     ChainEventType.TransferRename: event_schemas.TransferRenameEventData,
     ChainEventType.TransferRenameBuild: event_schemas.TransferRenameBuildEventData,
@@ -219,6 +225,12 @@ _HOST_ONLY = {EventType.SystemError, EventType.ConfigChanged, EventType.ModuleRe
 _SENSITIVE_FIELDS: dict[EventType | ChainEventType, tuple[str, ...]] = {
     ChainEventType.AuthVerification: ("password", "token", "mfa_code"),
     ChainEventType.AuthIntercept: ("token",),
+    EventType.NotificationPrepared: ("title", "text", "image", "poster", "link", "userid"),
+    EventType.NotificationSent: ("title", "text", "image", "poster", "link", "userid"),
+    ChainEventType.NotificationIntercept: ("title", "text", "image", "poster", "link", "userid", "reason"),
+    EventType.ChannelAuthorizationRequested: ("sender_id", "display_name", "reviewer_id"),
+    EventType.ChannelAuthorizationChanged: ("sender_id", "display_name", "reviewer_id"),
+    ChainEventType.ChannelAuthorizationIntercept: ("sender_id", "reason"),
 }
 
 

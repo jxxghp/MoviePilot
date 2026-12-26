@@ -282,6 +282,16 @@ class MediaServerRepository(Protocol):
         """
         ...
 
+    def delete_item(self, *, server: str, item_id: str) -> int:
+        """
+        删除指定服务器中单个已删除媒体条目的本地缓存记录。
+
+        :param server: 媒体服务器配置名称
+        :param item_id: 媒体服务器条目标识
+        :return: 删除的本地缓存记录数
+        """
+        ...
+
     def delete_stale(self, *, server: str, sync_time: str) -> int:
         """
         删除指定服务器本轮同步未更新的本地条目。

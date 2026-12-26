@@ -197,6 +197,26 @@ HTTPX 版本。不得调用 `httpx2.alias_httpx()` 在进程内替换 `httpx`，
 测试工具和插件的导入结果。确需复用调用方自管客户端时，向 `AsyncRequestUtils` 传入
 `httpx2.AsyncClient`。
 
+### 3.3 代码下载的证书校验与私有 CA
+
+插件、站点资源和主程序更新的下载，以及携带 GitHub Token 的 GitHub 请求都会校验 HTTPS 证书，
+证书不受信任的出口不会收到请求头，有其他出口时继续尝试，全部不可用才失败。局域网内的下载器和媒体服务器不受影响。
+
+`GITHUB_PROXY` 指向使用私有 CA 的镜像，或 `PROXY_HOST` 会解密 HTTPS 时，在启动进程的环境变量中声明 CA：
+
+```yaml
+environment:
+  REQUESTS_CA_BUNDLE: /config/certs/ca-bundle.pem
+  SSL_CERT_FILE: /config/certs/ca-bundle.pem
+```
+
+同步请求读取 `REQUESTS_CA_BUNDLE`，异步请求读取 `SSL_CERT_FILE`，需要同时设置。两者会替换默认信任列表，
+文件应包含公共 CA 和私有 CA。变量在进程启动时生效，只写入 MoviePilot 的 `app.env` 不保证被读取。
+经代理访问且首次握手失败时，TLS 1.2 重试还会加载系统默认信任列表，因此这两个变量不能用来收窄信任范围。
+
+GitHub 设备授权登录使用操作系统的信任库。代理会解密 HTTPS 时，macOS 和 Windows 还需把私有 CA 安装到系统
+信任库；Linux 按上面的 `SSL_CERT_FILE` 设置即可。
+
 ### 4. 准备资源与插件目录
 
 本地源码开发时，主程序需要读取资源文件和插件源码。相关文件需要放到主程序实际加载的目录下：

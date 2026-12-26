@@ -72,7 +72,7 @@ _STAGE_RULES: tuple[tuple[TransferFailureStage, tuple[str, ...]], ...] = (
     ),
     (
         TransferFailureStage.OVERWRITE,
-        ("覆盖策略", "目标已存在", "跳过覆盖", "不覆盖"),
+        ("覆盖策略", "目标已存在", "跳过覆盖", "不覆盖", "媒体库存在同名"),
     ),
     (
         TransferFailureStage.DOWNLOADER_CLEANUP,

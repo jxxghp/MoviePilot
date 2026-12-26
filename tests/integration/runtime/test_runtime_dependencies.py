@@ -124,6 +124,18 @@ def test_json_compatibility_uses_patched_native_implementation():
         orjson.loads(view)
 
 
+def test_lite_runtime_uses_native_avif_without_desktop_dependencies():
+    """
+    验证 Lite 复用 Pillow 原生 AVIF，未重新引入桌面托盘或插件专用 SDK。
+    """
+    project_file = Path(__file__).resolve().parents[3] / "pyproject.toml"
+    with project_file.open("rb") as file:
+        requirements = tomllib.load(file)["project"]["dependencies"]
+
+    assert ("pillow-avif", "PIL._avif") in dependency_doctor.NATIVE_MODULES
+    assert not any(item.startswith(("lark-oapi", "pillow-avif-plugin", "pystray")) for item in requirements)
+
+
 def test_windows_runtime_profiles_isolate_pywin32_dependency():
     """
     标准 Windows 保留 named-pipe 依赖，free-threaded profile 不解析 pywin32。

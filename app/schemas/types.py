@@ -291,6 +291,14 @@ class EventType(Enum):
     WebhookMessage = "webhook.message"
     # 发送消息通知
     NoticeMessage = "notice.message"
+    # 通知预处理、接管、取消或排队
+    NotificationPrepared = "notification.prepared"
+    # 通知投递尝试完成
+    NotificationSent = "notification.sent"
+    # 渠道授权申请已登记或复用
+    ChannelAuthorizationRequested = "channel.authorization.requested"
+    # 渠道授权状态或权限已变更
+    ChannelAuthorizationChanged = "channel.authorization.changed"
     # 订阅已添加
     SubscribeAdded = "subscribe.added"
     # 订阅已调整
@@ -335,6 +343,10 @@ EVENT_TYPE_NAMES = {
     EventType.UserMessage: "收到用户消息",
     EventType.WebhookMessage: "收到Webhook消息",
     EventType.NoticeMessage: "发送消息通知",
+    EventType.NotificationPrepared: "通知已准备",
+    EventType.NotificationSent: "通知投递完成",
+    EventType.ChannelAuthorizationRequested: "渠道授权申请",
+    EventType.ChannelAuthorizationChanged: "渠道授权变更",
     EventType.SubscribeAdded: "添加订阅",
     EventType.SubscribeModified: "订阅已调整",
     EventType.SubscribeDeleted: "订阅已删除",
@@ -370,6 +382,10 @@ class ChainEventType(Enum):
     AuthVerification = "auth.verification"
     # 认证拦截
     AuthIntercept = "auth.intercept"
+    # 通知发送前拦截
+    NotificationIntercept = "notification.intercept"
+    # 渠道申请、批准或增权前拦截
+    ChannelAuthorizationIntercept = "channel.authorization.intercept"
     # 命令注册
     CommandRegister = "command.register"
     # 整理重命名

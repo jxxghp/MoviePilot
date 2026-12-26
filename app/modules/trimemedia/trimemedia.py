@@ -4,7 +4,7 @@
 
 import time
 from pathlib import Path
-from typing import Dict, Generator, List, Optional, Tuple, Union
+from typing import Any, Dict, Generator, List, Optional, Tuple, Union
 
 import app.modules.trimemedia.api as fnapi
 from app.application.mediaserver import MediaServerIdentityHelper
@@ -1212,3 +1212,26 @@ class TrimeMedia:
             # 开启访问码后，图片请求也需要携带访问码校验凭证
             cookies.update(self._api.cookies)
         return cookies
+
+    def delete_item(
+        self,
+        item_id: str,
+        *,
+        user_token: Optional[str] = None,
+        username: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """
+        调用飞牛影视删除接口移除媒体条目及对应媒体文件，不支持个人绑定令牌模式。
+
+        :param item_id: 飞牛媒体条目标识
+        :param user_token: 可选用户绑定令牌；飞牛影视不支持个人绑定令牌，传入非空时返回 None
+        :param username: 可选关联用户名，保留签名一致
+        :return: 包含 `deleted` 与 `status_code` 的结果字典；未认证或不支持绑定令牌时返回 None
+        """
+        _ = username
+        if user_token is not None:
+            return None
+        if not self.is_authenticated() or self._api is None:
+            return {"deleted": False, "status_code": 0}
+        deleted = self._api.del_item(item_id, delete_file=True)
+        return {"deleted": deleted, "status_code": 200 if deleted else 502}

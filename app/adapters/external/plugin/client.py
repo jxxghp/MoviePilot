@@ -1780,6 +1780,8 @@ class PluginMarketTransport(metaclass=WeakSingleton):
         """
         构造同步与异步 GitHub 请求共用的镜像、API 兜底和单一出口顺序。
 
+        插件代码在宿主进程内执行，所有出口都必须校验证书；私有镜像可通过标准 CA 环境变量声明信任。
+
         :param url: 原始 GitHub 地址，保留给直连或 HTTP 代理出口
         :param headers: 原始出口请求头，不会复制到 Release 资产镜像
         :param timeout: 每个出口请求的超时秒数
@@ -1797,7 +1799,7 @@ class PluginMarketTransport(metaclass=WeakSingleton):
             # 发布资产镜像只读取公开文件，不能接收 API Token、Cookie 等凭据。
             mirror_headers = {"Accept": "application/octet-stream"} if mirror_url else headers
             strategies.append(
-                ("镜像站", proxy_url, {"headers": mirror_headers, "timeout": timeout})
+                ("镜像站", proxy_url, {"headers": mirror_headers, "timeout": timeout, "verify": True})
             )
         if api_url and headers and headers.get("Authorization"):
             strategies.append(
@@ -1807,6 +1809,7 @@ class PluginMarketTransport(metaclass=WeakSingleton):
                     {
                         "headers": {**headers, "Accept": "application/vnd.github.raw"},
                         "timeout": timeout,
+                        "verify": True,
                     },
                 )
             )
@@ -1819,12 +1822,13 @@ class PluginMarketTransport(metaclass=WeakSingleton):
                         "headers": headers,
                         "proxies": get_runtime_setting('PROXY'),
                         "timeout": timeout,
+                        "verify": True,
                     },
                 )
             )
         else:
             strategies.append(
-                ("直连", url, {"headers": headers, "timeout": timeout})
+                ("直连", url, {"headers": headers, "timeout": timeout, "verify": True})
             )
         return strategies
 

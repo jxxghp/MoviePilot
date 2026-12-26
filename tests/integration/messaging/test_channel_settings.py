@@ -443,6 +443,7 @@ async def test_wechat_app_edit_and_rotation_keep_identity_and_hide_credentials(m
 
 @pytest.mark.parametrize("scopes,admission,remaining", [
     (["agent_chat", "search"], "rules", ("search",)),
+    (["agent_chat", "library"], "rules", ("library",)),
     (["agent_chat", "schedule"], "manual", ()),
 ])
 def test_legacy_retired_channel_scopes_are_removed_without_granting_access(scopes, admission, remaining):
@@ -463,11 +464,13 @@ def test_legacy_retired_channel_scopes_are_removed_without_granting_access(scope
     stored = snapshot.model_dump(mode="json")
     policy = stored["interactions"]["fixture"]
     policy["admission"] = "rules"
+    policy["allow_public_agent"] = True
     policy["admission_rules"] = [{"kind": "user", "target": "42", "scopes": scopes}]
     original = deepcopy(stored)
 
     actual = read_channel_resources(stored, None).interactions["fixture"]
     assert actual.admission == admission
+    assert "allow_public_agent" not in actual.model_dump()
     assert tuple(scope for rule in actual.admission_rules for scope in rule.scopes) == remaining
     assert stored == original
     with pytest.raises(ValidationError):

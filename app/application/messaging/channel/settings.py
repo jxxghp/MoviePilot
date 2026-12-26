@@ -27,6 +27,7 @@ from app.application.messaging.channel.rules import (
     notification_target_kinds,
     validate_notification_rule,
 )
+from app.domain.authorization import AUTHORIZATION_SCOPES
 from app.runtime.execution import run_in_threadpool_to_completion
 from app.schemas.channel import (
     ChannelCardOrder,
@@ -108,7 +109,12 @@ def _retire_interaction_scopes(value: Any) -> Any:
     :param value: 尚未经过模型校验的持久策略，不原地修改
     :return: 保留普通业务权限的策略；未知权限仍交给严格模型拒绝
     """
-    if not isinstance(value, dict) or not isinstance(value.get("admission_rules"), (list, tuple)):
+    if not isinstance(value, dict):
+        return value
+    # 完整版可能单独保存公共助手开关，Lite 的严格模型不接收该字段。
+    if "allow_public_agent" in value:
+        value = {key: item for key, item in value.items() if key != "allow_public_agent"}
+    if not isinstance(value.get("admission_rules"), (list, tuple)):
         return value
     rules = []
     changed = False
@@ -207,6 +213,7 @@ class ChannelSettingsService:
                 connection_id: supported_admission_modes(live[connection_id])
                 for connection_id in snapshot.interactions if connection_id in live
             },
+            interaction_scopes=AUTHORIZATION_SCOPES,
             rule_kinds={
                 connection_id: supported_rule_kinds(live[connection_id])
                 for connection_id in snapshot.interactions if connection_id in live
