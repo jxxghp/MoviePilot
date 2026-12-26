@@ -42,8 +42,8 @@ from app.schemas.rule import (
     FilterRuleGroupUpdateRequest as _SchemaFilterRuleGroupUpdateRequest,
 )
 from app.schemas.rule import RuleDraftAnalysis as _SchemaRuleDraftAnalysis
+from app.schemas.rule import RuleDraftCheckRequest as _SchemaRuleDraftCheckRequest
 from app.schemas.rule import RuleDraftFailure as _SchemaRuleDraftFailure
-from app.schemas.rule import RuleDraftRequest as _SchemaRuleDraftRequest
 from app.schemas.rule import RuleDraftSaveRequest as _SchemaRuleDraftSaveRequest
 from app.schemas.rule import RuleDraftState as _SchemaRuleDraftState
 from app.startup.composition.context import HostRuntime
@@ -94,15 +94,15 @@ def get_rule_draft(
 
 @router.post("/draft/check", summary="检查规则联合编辑草稿", response_model=_SchemaResponse[_SchemaRuleDraftAnalysis], responses=_DRAFT_ERRORS)
 def check_rule_draft(
-    payload: _SchemaRuleDraftRequest,
+    payload: _SchemaRuleDraftCheckRequest,
     _: ApiPrincipal = Depends(get_current_active_superuser_async),
     runtime: HostRuntime = Depends(get_host_runtime),
 ) -> _SchemaResponse[Any] | JSONResponse:
     """
-    静态分析完整草稿，不写入任何配置。
+    静态分析完整草稿，按可选的组名顺序检查组合过滤，不写入任何配置。
     """
     try:
-        data = _service(runtime).check_draft(payload)
+        data = _service(runtime).check_draft(payload, check_groups=payload.check_groups)
     except ValueError as error:
         return _draft_error(error)
     return _SchemaResponse(success=True, data=data)

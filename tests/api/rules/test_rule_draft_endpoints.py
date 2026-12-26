@@ -319,6 +319,52 @@ def test_check_reports_new_conflict_but_save_rejects_without_events(db, draft_ap
     events.assert_not_awaited()
 
 
+def test_check_combines_selected_groups_without_changing_the_draft_or_save(draft_api) -> None:
+    """
+    改名后的组按选择顺序叠加。检查结果隔离于普通检查和保存，组合提示不阻止提交。
+    """
+    client, events, _ = draft_api
+    draft = _read_payload(client)
+    draft["rule_groups"][0].update(name="影片", rule_string="A > B", media_type="movie", category="华语电影")
+    draft["rule_groups"][1].update(name="前置", rule_string="!B")
+    selected = ["前置", "前置", "影片"]
+    check = client.post(f"{_DRAFT}/check", json=dict(draft, check_groups=selected))
+    assert check.status_code == 200, check.json()
+    result = check.json()["data"]
+    warning, = result["warnings"]
+    assert (warning["code"], warning["group_name"], warning["priority"]) == ("rule_chain_conflict", "影片", 2)
+    assert warning["rule_ids"] == ["B"]
+    assert "电影 / 华语电影" in warning["message"] and "前置" in warning["message"]
+    assert result["conflicts"] == []
+    for names in ([], ["影片"], ["影片", "前置"]):
+        plain = client.post(f"{_DRAFT}/check", json=dict(draft, check_groups=names)).json()["data"]
+        assert plain["warnings"] == []
+        assert plain["fingerprint"] == result["fingerprint"]
+    invalid = client.post(f"{_DRAFT}/check", json=dict(draft, check_groups=["甲", "影片"]))
+    assert invalid.status_code == 422 and "甲" in invalid.json()["message"]
+    assert _read_payload(client)["revision"] == draft["revision"]
+    events.assert_not_awaited()
+    saved = _save(client, draft, "rule_groups")
+    assert saved.status_code == 200 and saved.json()["data"]["diagnostics"]["warnings"] == []
+
+
+def test_builtin_pattern_limit_does_not_hide_an_opposite_condition_in_another_group(draft_api) -> None:
+    """
+    内置 BLU 的复杂正则可能超过局部预算，仍能检查规则 ID 和其他组的可行分支。
+    """
+    client, _, _ = draft_api
+    draft = _read_payload(client)
+    draft["check_groups"] = ["甲", "乙"]
+    draft["rule_groups"][0]["rule_string"] = "!BLU"
+    draft["rule_groups"][1]["rule_string"] = "BLU > 4K"
+    result = client.post(f"{_DRAFT}/check", json=draft).json()["data"]
+    assert [(item["group_name"], item["priority"], item["rule_ids"]) for item in result["warnings"]] == [
+        ("乙", 1, ["BLU"]),
+    ]
+    draft["rule_groups"][0]["rule_string"] = "!BLU > HDR"
+    assert client.post(f"{_DRAFT}/check", json=draft).json()["data"]["warnings"] == []
+
+
 def test_swap_is_rejected_and_normal_id_rename_rewrites_saved_references(db, draft_api) -> None:
     """
     普通规则 ID 改名原子重写已保存引用；同批次 ID 交换被明确拒绝。

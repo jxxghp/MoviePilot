@@ -444,7 +444,7 @@ def test_filter_read_parameters_are_query_fields_not_get_request_bodies() -> Non
     definitions = schema.get("$defs", {})
     check_body = branches["filter.draft.check"]["properties"]["body"]
     check_definition = definitions[check_body["$ref"].rsplit("/", maxsplit=1)[-1]]
-    assert {"revision", "custom_rules", "rule_groups"}.issubset(check_definition["properties"])
+    assert {"revision", "custom_rules", "rule_groups", "check_groups"}.issubset(check_definition["properties"])
 
     save_body = branches["filter.draft.save"]["properties"]["body"]
     save_definition = definitions[save_body["$ref"].rsplit("/", maxsplit=1)[-1]]

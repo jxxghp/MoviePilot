@@ -3652,9 +3652,18 @@
       "title": "PluginSourceInstallRequest",
       "type": "object"
     },
-    "RuleDraftRequest": {
-      "description": "管理员提交的完整规则与规则组草稿；保留读取时 revision 和现有条目的 original 身份。",
+    "RuleDraftCheckRequest": {
+      "description": "完整规则草稿及可选的组合检查顺序，使用各组改名后的名称。",
       "properties": {
+        "check_groups": {
+          "description": "按执行顺序模拟叠加的草稿组名，省略或空列表只检查各组",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 1000,
+          "title": "Check Groups",
+          "type": "array"
+        },
         "custom_rules": {
           "description": "最终自定义规则及顺序",
           "items": {
@@ -3685,7 +3694,7 @@
         "custom_rules",
         "rule_groups"
       ],
-      "title": "RuleDraftRequest",
+      "title": "RuleDraftCheckRequest",
       "type": "object"
     },
     "RuleDraftSaveRequest": {
@@ -8713,7 +8722,7 @@
       "description": "检查完整规则草稿中的可证明冲突，不写入配置。请求方法：POST；路径：/api/v1/rule/draft/check。操作效果：safe_read；身份范围：admin。所需角色：system_admin。",
       "properties": {
         "body": {
-          "$ref": "#/$defs/RuleDraftRequest",
+          "$ref": "#/$defs/RuleDraftCheckRequest",
           "description": "filter.draft.check 的请求内容。检查完整规则草稿中的可证明冲突，不写入配置。严格使用下列类型和字段。"
         },
         "operation_id": {

@@ -67,7 +67,7 @@ class RuleConflictDiagnostic:
     一条确定冲突或未完成分析的位置与稳定证据。
 
     :param code: 不依赖展示文案的诊断代码
-    :param status: conflict 表示有完整证明，unknown 表示证据不足
+    :param status: conflict 表示确定冲突，warning 表示条件性提示，unknown 表示证据不足
     :param group_name: 所属规则组名称
     :param priority: 从 1 开始的优先级位置
     :param rule_ids: 涉及的规则 ID，按字典序去重
@@ -76,7 +76,7 @@ class RuleConflictDiagnostic:
     """
 
     code: str
-    status: Literal["conflict", "unknown"]
+    status: Literal["conflict", "warning", "unknown"]
     group_name: str
     priority: int
     rule_ids: tuple[str, ...]
@@ -838,6 +838,205 @@ def _declared_conflicts(
                 yield _Reason("rule_declared_conflict", pair, _evidence({"conflict_group": name}, budget))
     for child in node.children:
         yield from _declared_conflicts(child, definitions, budget, memberships)
+
+
+type _RuleBranch = frozenset[tuple[str, bool]]
+
+
+def _cross_membership(
+    previous: _RuleBranch, current: _RuleBranch, definitions: Mapping[str, Mapping[str, object]], budget: _Budget,
+) -> Optional[_Reason]:
+    """
+    只比较来自不同组的正向成员。声明表达选择偏好，不能从匹配路径中删去这些分支。
+    """
+    members: dict[str, set[str]] = {}
+    for rule_id, positive in previous:
+        if positive:
+            for name in _strings(definitions.get(rule_id, {}).get("conflict_groups")):
+                budget.spend(len(name) + 1)
+                members.setdefault(name, set()).add(rule_id)
+    for rule_id, positive in sorted(current):
+        if not positive:
+            continue
+        for name in _strings(definitions.get(rule_id, {}).get("conflict_groups")):
+            budget.spend(len(name) + 1)
+            others = members.get(name, set()) - {rule_id}
+            if others:
+                ids = tuple(sorted((rule_id, min(others))))
+                return _Reason("rule_declared_conflict", ids, _evidence({"conflict_group": name}, budget))
+    return None
+
+
+class _RuleChain:
+    """
+    对一个媒体范围内按顺序执行的规则组求交。组内任一档通过即可，后组继承全部可行分支。
+    """
+
+    def __init__(
+        self, definitions: Mapping[str, Mapping[str, object]], budget: _Budget, cache: dict[str, _Pattern],
+    ) -> None:
+        """
+        同一次模拟的不同媒体范围共享正则缓存及预算，组合路径各自独立。
+        """
+        self.definitions = definitions
+        self.budget = budget
+        self.cache = cache
+        self.paths: set[_RuleBranch] = {frozenset()}
+        self.previous: list[str] = []
+        self.limited = False
+
+    def _reason(self, branch: _RuleBranch) -> Optional[_Reason]:
+        """
+        先判断 ID 正反冲突。内置正则局部展开超限时保留该路径，继续检查其他已知约束。
+        """
+        self.budget.spend(len(branch))
+        opposite = [rule_id for rule_id, positive in branch if positive and (rule_id, False) in branch]
+        if opposite:
+            return _Reason("rule_boolean_conflict", (min(opposite),), "opposite_literals")
+        try:
+            reasons = _branch_reason(branch, self.definitions, self.cache, self.budget, set())
+        except _AnalysisLimit:
+            if self.budget.remaining < 0:
+                raise
+            self.limited = True
+            return None
+        return reasons[0] if reasons else None
+
+    def _merge_level(
+        self, branches: list[_RuleBranch], earlier: set[_RuleBranch],
+    ) -> tuple[set[_RuleBranch], Optional[_Reason]]:
+        """
+        任一路径仍能优先命中就保留这一档。所有组合均受限时给出一条可定位的证据。
+
+        :param branches: 当前档全部逻辑分支
+        :param earlier: 同组更早档的条件，用于判断前置过滤是否使后档必然先命中前档
+        :return: 供下一组使用的可行路径，以及当前档的组合限制
+        """
+        merged: set[_RuleBranch] = set()
+        conflict = preference = None
+        reachable = allowed = False
+        paths = sorted(self.paths, key=sorted)
+        for branch in branches:
+            self.budget.spend(len(earlier))
+            if any(level <= branch for level in earlier):
+                continue
+            if self._reason(branch):
+                continue
+            for path in paths:
+                combined = path | branch
+                reason = self._reason(combined)
+                if reason:
+                    conflict = reason
+                    continue
+                merged.add(combined)
+                if len(merged) > MAX_BRANCHES:
+                    raise _AnalysisLimit
+                self.budget.spend(len(earlier))
+                if any(level <= combined for level in earlier):
+                    continue
+                reachable = True
+                membership = _cross_membership(path, branch, self.definitions, self.budget)
+                if membership:
+                    preference = membership
+                else:
+                    allowed = True
+        if not merged:
+            return merged, conflict
+        if not reachable:
+            return merged, _Reason("rule_chain_shadowed", (), "")
+        return merged, None if allowed else preference
+
+    def advance(self, levels: Sequence[object]) -> Iterator[tuple[int, _Reason]]:
+        """
+        逐档合并前序可行路径，组内只取并集。整组处理完成后才能交给下一组使用。
+        """
+        earlier: set[_RuleBranch] = set()
+        paths: set[_RuleBranch] = set()
+        for priority, raw in enumerate(levels, 1):
+            self.budget.nodes = 0
+            branches = _branches(_expression(raw, self.budget), self.budget)
+            merged, reason = self._merge_level(branches, earlier)
+            if reason and self.previous:
+                yield priority, reason
+            paths.update(merged)
+            earlier.update(branches)
+            if len(paths) > MAX_BRANCHES:
+                raise _AnalysisLimit
+        self.paths = paths
+
+
+def _chain_warning(
+    group_name: str, priority: int, previous: Sequence[str], scope: tuple[str, str], reason: _Reason, budget: _Budget,
+) -> RuleConflictDiagnostic:
+    """
+    说明实际参与叠加的组和适用范围，区分选择偏好、前档覆盖与无法同时成立。
+    """
+    area = " / ".join(filter(None, scope)) or "全部媒体"
+    names = " → ".join(previous)
+    code = "rule_chain_conflict"
+    detail = "各条路径都存在冲突，例如" + _reason_message(reason)
+    if reason.code == "rule_declared_conflict":
+        code = "rule_chain_exclusive"
+        detail = "可行路径均涉及跨组互斥偏好，例如" + _reason_message(reason)
+    elif reason.code == "rule_chain_shadowed":
+        code = reason.code
+        detail = "能通过本档的资源都会先命中本组更早的优先级"
+    message = f"{area} · 经过「{names}」后，{detail}"
+    budget.spend(len(message) + len(group_name))
+    if len(message) > MAX_DIAGNOSTIC_CHARS:
+        raise _AnalysisLimit
+    return RuleConflictDiagnostic(code, "warning", group_name, priority, reason.rule_ids, message, reason.detail)
+
+
+def analyze_rule_chain(
+    *, parsed_groups: Mapping[str, Sequence[object]], scopes: Mapping[str, tuple[str, str]],
+    definitions: Mapping[str, Mapping[str, object]],
+) -> tuple[RuleConflictDiagnostic, ...]:
+    """
+    在各组声明的媒体范围内模拟选中的过滤顺序，分类按同类型、同名比较。
+
+    :param parsed_groups: 选中组的解析结果，按用户指定的执行顺序排列
+    :param scopes: 组名到媒体类型和分类的映射，空值表示不限制
+    :param definitions: 实际生效的规则，自定义规则已覆盖同 ID 内置规则
+    :return: 只影响本次组合的提示，超出分析上限时保留已证明的结果并说明未完成
+    """
+    budget = _Budget()
+    cache: dict[str, _Pattern] = {}
+    diagnostics: list[RuleConflictDiagnostic] = []
+    checked: set[tuple[str, ...]] = set()
+    # 先分析更广的范围，避免把已覆盖的同一前缀重复报告给每个分类。
+    for scope in sorted(set(scopes.values())):
+        chain = _RuleChain(definitions, budget, cache)
+        for name, levels in parsed_groups.items():
+            try:
+                budget.spend(len(chain.previous) + 1)
+                media_type, category = scopes[name]
+                if media_type and (media_type != scope[0] or (category and category != scope[1])):
+                    continue
+                prefix = (*chain.previous, name)
+                for priority, reason in chain.advance(levels):
+                    if prefix in checked:
+                        continue
+                    if len(diagnostics) >= MAX_DIAGNOSTICS - 1:
+                        raise _AnalysisLimit
+                    diagnostics.append(_chain_warning(name, priority, chain.previous, scope, reason, budget))
+                if chain.limited and prefix not in checked:
+                    if len(diagnostics) >= MAX_DIAGNOSTICS - 1:
+                        raise _AnalysisLimit
+                    diagnostics.append(RuleConflictDiagnostic(
+                        "rule_chain_limit", "unknown", name, 0, (), "部分条件达到分析上限，已保留可能通过的路径", "budget",
+                    ))
+                chain.limited = False
+                checked.add(prefix)
+                chain.previous.append(name)
+                if not chain.paths:
+                    break
+            except _AnalysisLimit:
+                diagnostics.append(RuleConflictDiagnostic(
+                    "rule_chain_limit", "unknown", name, 0, (), "组合过滤分析达到上限，剩余路径无法判断", "budget",
+                ))
+                return tuple(diagnostics)
+    return tuple(diagnostics)
 
 
 def _level_reasons(

@@ -146,6 +146,16 @@ class RuleDraftRequest(BaseModel):
     rule_groups: list[FilterRuleGroupDraft] = _Field(description="最终规则组及顺序", max_length=1000)
 
 
+class RuleDraftCheckRequest(RuleDraftRequest):
+    """
+    手动检查可指定一组按执行顺序排列的最终组名，仅用于模拟组合过滤。
+    """
+
+    check_groups: list[str] = _Field(
+        default_factory=list, max_length=1000, description="按执行顺序模拟叠加的草稿组名，省略或空列表只检查各组",
+    )
+
+
 class RuleDraftSaveRequest(BaseModel):
     """
     独立保存一类规则定义，版本用于拒绝并发覆盖。
@@ -201,6 +211,7 @@ class RuleDraftAnalysis(BaseModel):
     revision: str = _Field(description="分析时读取的服务端双配置版本")
     fingerprint: str = _Field(description="候选实际内容和分析语义的缓存指纹")
     conflicts: list[RuleConflictDiagnostic] = _Field(default_factory=list, description="确定冲突；旧冲突单独标记")
+    warnings: list[RuleConflictDiagnostic] = _Field(default_factory=list, description="优先级与组合过滤提示，仅供检查参考")
     unknowns: list[RuleConflictDiagnostic] = _Field(default_factory=list, description="证据不足或预算耗尽的说明")
     complete: bool = _Field(description="是否完成支持范围内的分析，不能据此声称表达式可满足")
 

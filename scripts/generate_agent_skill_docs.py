@@ -366,6 +366,7 @@ _OPERATION_NOTES: dict[str, list[str]] = {
         "- For each existing rule, copy its saved `id` to `original_id`. For each existing group, copy its saved `name` to `original_name`. Keep these values through renames. Omit them for new items. Removing an item from the snapshot deletes it on save.",
     ],
     "filter.draft.check": [
+        "- 在 check_groups 中按执行顺序传入最终组名可检查叠加过滤。组合提示见 warnings，仅对该顺序和适用范围生效。",
         "- Check performs bounded static analysis only and does not write configuration. `complete=false` and `unknowns` mean the analyzer could not prove the expression; they do not indicate compatibility.",
         "- Every edit, reorder, import, rename or deletion invalidates the previous result. Send the full current draft with its original identities and revision.",
     ],

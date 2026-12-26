@@ -529,6 +529,7 @@ SCHEMA_EXPORTS = {
     'RootModel': ('app.schemas.mcp', 'RootModel'),
     'RuleConflictDiagnostic': ('app.schemas.rule', 'RuleConflictDiagnostic'),
     'RuleDraftAnalysis': ('app.schemas.rule', 'RuleDraftAnalysis'),
+    'RuleDraftCheckRequest': ('app.schemas.rule', 'RuleDraftCheckRequest'),
     'RuleDraftFailure': ('app.schemas.rule', 'RuleDraftFailure'),
     'RuleDraftRequest': ('app.schemas.rule', 'RuleDraftRequest'),
     'RuleDraftSaveRequest': ('app.schemas.rule', 'RuleDraftSaveRequest'),

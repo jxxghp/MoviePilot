@@ -31,6 +31,7 @@ from app.domain.filtering import (
     MAX_NODES,
     MAX_OPERATIONS,
     RuleConflictAnalysis,
+    analyze_rule_chain,
     analyze_rule_conflicts,
 )
 from app.schemas.common import JsonData
@@ -1227,17 +1228,56 @@ class FilterRuleService:
                     group["rule_string"] = _rewrite_rule_ids(expression, ids)
         return _PreparedDraft(original_custom, original_groups, custom, groups, ids, names)
 
-    def check_draft(self, payload: RuleDraftRequest) -> RuleDraftAnalysis:
+    @staticmethod
+    def _check_chain(draft: _PreparedDraft, names: list[str], result: RuleDraftAnalysis) -> None:
+        """
+        按最终组名组装只读模拟，沿用过滤器的选中顺序、同名去重和空组跳过规则。
+
+        :param draft: 已验证的草稿快照
+        :param names: 本次模拟的组名顺序
+        :param result: 当前检查的独立响应，组合结果不会写入持久化分析缓存
+        """
+        available = {str(item["name"]): item for item in draft.groups}
+        selected = []
+        for name in dict.fromkeys(names):
+            if name not in available:
+                raise ValueError(f"组合检查的规则组不存在：{name}")
+            if available[name].get("rule_string"):
+                selected.append(available[name])
+        if len(selected) < 2:
+            return
+        scopes = {
+            str(item["name"]): (
+                str(item.get("media_type") or ""), str(item.get("category") or "") if item.get("media_type") else "",
+            )
+            for item in selected
+        }
+        definitions = get_builtin_rules()
+        definitions.update({str(rule["id"]): CustomRule.model_validate(rule).model_dump() for rule in draft.custom})
+        diagnostics = analyze_rule_chain(
+            parsed_groups=RuleAnalysisService._parse_groups(selected), scopes=scopes, definitions=definitions,
+        )
+        for item in diagnostics:
+            target = result.warnings if item.status == "warning" else result.unknowns
+            target.append(RuleConflictDiagnostic(
+                code=item.code, message=item.message, group_name=item.group_name, priority=item.priority,
+                rule_ids=list(item.rule_ids), evidence=item.evidence,
+            ))
+            if item.status == "unknown":
+                result.complete = False
+
+    def check_draft(self, payload: RuleDraftRequest, *, check_groups: Optional[list[str]] = None) -> RuleDraftAnalysis:
         """
         在不写入配置的情况下分析完整规则草稿。
 
         :param payload: 前端提交的完整草稿和读取版本
+        :param check_groups: 用于模拟的最终组名及顺序，不参与事务保存和版本判断
         :raises RuleDraftRevisionConflictError: 草稿版本已过期
         :raises ValueError: 草稿字段或规则引用无效
         :return: 结构化分析结果
         """
         draft = self._prepare_draft(payload)
-        return self._analysis.validate_changes(
+        result = self._analysis.validate_changes(
             previous_groups=draft.original_groups,
             previous_custom_rules=draft.original_custom,
             rule_groups=draft.groups,
@@ -1246,6 +1286,9 @@ class FilterRuleService:
             rule_id_mapping=draft.ids,
             group_name_mapping=draft.names,
         )
+        if check_groups:
+            self._check_chain(draft, check_groups, result)
+        return result
 
     async def save_draft(self, payload: RuleDraftSaveRequest) -> RuleDraftState:
         """

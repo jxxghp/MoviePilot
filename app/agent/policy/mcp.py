@@ -708,6 +708,7 @@ MODEL_DESCRIPTIONS = {
     "Subscribe": "电影、电视剧或音乐订阅输入模型。",
     "SystemSettingsUpdateRequest": "一个已登记系统设置项的更新请求。",
     "SystemUpdateRequest": "选定更新目标：application、resources 或 all；all 同时准备和安装，并只重启一次。",
+    "RuleDraftCheckRequest": "完整规则草稿及可选的组合检查顺序，使用各组改名后的名称。",
     "RuleDraftRequest": "管理员提交的完整规则与规则组草稿；保留读取时 revision 和现有条目的 original 身份。",
     "RuleDraftSaveRequest": "独立批量保存请求；revision 对应双配置快照，且 custom_rules 与 rule_groups 恰选其一。",
     "SubscriptionExecutionStatus": "订阅刷新执行状态和进度摘要。",

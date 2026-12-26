@@ -65,6 +65,71 @@ def test_boolean_conflicts_respect_all_or_branches(expression: object, conflict:
     assert bool(_codes(result)) is conflict
 
 
+@pytest.mark.parametrize(
+    ("groups", "expected"),
+    [
+        ({"前置": [["not", "A"]], "电影": ["A", "C"]}, [("电影", 1, "rule_chain_conflict")]),
+        ({"前置": [["not", "A"], "C"], "电影": ["A"]}, []),
+        ({"前置": ["A"], "电影": [[["not", "A"], "or", "C"]]}, []),
+        ({"前置": ["A"], "电影": ["B"]}, [("电影", 1, "rule_chain_exclusive")]),
+        ({"前置": ["A"], "电影": [["B", "or", "C"]]}, []),
+        ({"前置": ["A"], "电影": [["A", "and", "C"], "C"]}, [("电影", 2, "rule_chain_shadowed")]),
+        ({"前置": ["A"], "电影": ["C", ["A", "and", "C"]]}, []),
+        ({"前置": ["A"], "电影": ["A", ["C", "and", ["not", "C"]]]}, []),
+        ({"前置": ["A", "C"], "筛选": [["not", "C"]], "电影": [["not", "A"]]},
+         [("电影", 1, "rule_chain_conflict")]),
+        ({"前置": ["A"], "电影": [None], "下一组": ["B"]}, [("电影", 0, "rule_chain_limit")]),
+        ({"前置": ["A"], "电影": [["not", "A"]], "下一组": ["C"]}, [("电影", 1, "rule_chain_conflict")]),
+    ],
+)
+def test_selected_rule_chain_keeps_alternative_paths_and_only_reports_new_restrictions(groups, expected) -> None:
+    """
+    任一档、任一 OR 路径仍可行就保留；无法解析时禁止用半条过滤链推断后续优先级。
+    """
+    diagnostics = filtering.analyze_rule_chain(
+        parsed_groups=groups, scopes={name: ("", "") for name in groups},
+        definitions={"A": {"conflict_groups": ["格式"]}, "B": {"conflict_groups": ["格式"]}, "C": {}},
+    )
+    assert [(item.group_name, item.priority, item.code) for item in diagnostics] == expected
+    assert all(item.status in {"warning", "unknown"} for item in diagnostics)
+
+
+def test_chain_media_scopes_limit_intersections_and_preserve_general_groups() -> None:
+    """
+    全局、主类型与分类条件按实际顺序参与，互不相干的同名分类不得叠加。
+    """
+    scopes = {
+        "通用": ("", ""), "电影": ("电影", ""), "动画": ("电影", "动画"),
+        "外语": ("电影", "外语"), "剧集": ("电视剧", "动画"), "后置": ("", ""),
+    }
+    result = filtering.analyze_rule_chain(
+        parsed_groups={
+            "通用": ["A"], "电影": [["not", "A"], "B"], "动画": ["C"],
+            "外语": [["not", "C"]], "剧集": [["not", "B"]], "后置": [["not", "C"]],
+        },
+        scopes=scopes, definitions={"A": {}, "B": {}, "C": {}},
+    )
+    assert [(item.group_name, item.priority, item.rule_ids) for item in result] == [
+        ("电影", 1, ("A",)), ("后置", 1, ("C",)),
+    ]
+    assert "电影 / 动画" in result[-1].message
+
+
+def test_chain_pattern_and_size_constraints_ignore_tmdb_bypasses_and_unknowns() -> None:
+    """
+    前序正则和区间都能独立限制后序档，含 TMDB 旁路的规则不能据此排除。
+    """
+    result = filtering.analyze_rule_chain(
+        parsed_groups={"前置": ["A"], "后续": ["B", "C", "D"]},
+        scopes={"前置": ("", ""), "后续": ("", "")},
+        definitions={
+            "A": {"exclude": "HDR", "size_range": "<50"}, "B": {"include": "HDR10"},
+            "C": {"size_range": ">51"}, "D": {"tmdb": "Animation", "include": "HDR10"},
+        },
+    )
+    assert [(item.priority, item.rule_ids) for item in result] == [(1, ("A", "B")), (2, ("A", "C"))]
+
+
 def test_unparsed_historical_level_reports_unknown_without_shifted_priority() -> None:
     """
     旧表达式解析失败占据其原位置，后续层级仍保持实际优先级。

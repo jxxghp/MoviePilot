@@ -59,7 +59,8 @@ Purpose: 检查完整规则草稿中的可证明冲突，不写入配置。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: none
-- `body`: `custom_rules*` (array<CustomRuleDraft>; maximum items `1000`): 最终自定义规则及顺序; `revision*` (string; minimum length `1`): 读取完整双配置时取得的内容版本; `rule_groups*` (array<FilterRuleGroupDraft>; maximum items `1000`): 最终规则组及顺序
+- `body`: `check_groups` (array<string>; maximum items `1000`): 按执行顺序模拟叠加的草稿组名，省略或空列表只检查各组; `custom_rules*` (array<CustomRuleDraft>; maximum items `1000`): 最终自定义规则及顺序; `revision*` (string; minimum length `1`): 读取完整双配置时取得的内容版本; `rule_groups*` (array<FilterRuleGroupDraft>; maximum items `1000`): 最终规则组及顺序
+- 在 check_groups 中按执行顺序传入最终组名可检查叠加过滤。组合提示见 warnings，仅对该顺序和适用范围生效。
 - Check performs bounded static analysis only and does not write configuration. `complete=false` and `unknowns` mean the analyzer could not prove the expression; they do not indicate compatibility.
 - Every edit, reorder, import, rename or deletion invalidates the previous result. Send the full current draft with its original identities and revision.
 
