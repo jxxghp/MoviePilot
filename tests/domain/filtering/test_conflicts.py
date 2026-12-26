@@ -66,6 +66,49 @@ def test_boolean_conflicts_respect_all_or_branches(expression: object, conflict:
 
 
 @pytest.mark.parametrize(
+    ("levels", "sources"),
+    [
+        ([["A", "or", "B"], ["A", "and", "C"]], [1]),
+        (["A", None, "B", ["A", "or", "B"]], [1, 3]),
+        ([["not", ["A", "or", "B"]], [["not", "A"], "and", ["not", "B"], "and", "C"]], [1]),
+        ([["A", "and", "B"], ["A", "and", ["not", "B"]], "A"], [1, 2]),
+        ([["A", "and", "B"], ["C", "and", ["not", "B"]], "A"], []),
+        (["A", ["A", "or", "B"]], []),
+        (["A", [["B", "and", ["not", "B"]], "or", "A"]], [1]),
+        (["A", ["A", "and", ["not", "A"]]], []),
+    ],
+)
+def test_logic_priorities_require_full_coverage_by_earlier_levels(levels, sources) -> None:
+    """
+    验证否定、析取、多档共同覆盖和历史占位；单个仍可优先命中的分支就能排除整个提示。
+    """
+    result = analyze_rule_conflicts(
+        parsed_groups={"同组": levels, "其他组": ["A"]}, custom_rules=[], builtin_rules={"A": {}, "B": {}, "C": {}},
+    )
+    warnings = [item for item in result.diagnostics if item.status == "warning"]
+    if sources:
+        warning, = warnings
+        assert (warning.code, warning.group_name, warning.priority) == ("rule_logic_shadowed", "同组", len(levels))
+        assert "、".join(f"P{index}" for index in sources) in warning.message
+    else:
+        assert not warnings
+
+
+def test_logic_priorities_skip_incomplete_disjunction_without_losing_other_evidence() -> None:
+    """
+    超限前档保留未知，不能把未完成的或分支用于推断。其他档位仍能相互比较。
+    """
+    large = " or ".join(f"A{i}" for i in range(filtering.MAX_BRANCHES + 1)).split()
+    result = analyze_rule_conflicts(
+        parsed_groups={"通用": [large, "A0", ["A0", "and", "B"]]}, custom_rules=[], builtin_rules={"A0": {}, "B": {}},
+    )
+    assert not result.complete
+    assert [(item.priority, item.code) for item in result.diagnostics if item.status == "warning"] == [
+        (3, "rule_logic_shadowed"),
+    ]
+
+
+@pytest.mark.parametrize(
     ("groups", "expected"),
     [
         ({"前置": [["not", "A"]], "电影": ["A", "C"]}, [("电影", 1, "rule_chain_conflict")]),
@@ -327,6 +370,30 @@ def test_each_excluded_include_choice_keeps_independent_evidence() -> None:
         '{"exclude":"HDR","pattern":"HDR","relation":"same_pattern"}',
         '{"exclude":"SDR","pattern":"SDR","relation":"same_pattern"}',
     }
+
+
+@pytest.mark.parametrize(
+    ("target", "candidate", "conflict"),
+    [
+        ({"include": "HDR"}, {"include": "HDR10"}, True),
+        ({"include": "HDR10"}, {"include": "HDR"}, False),
+        ({"include": "HDR"}, {"include": "HDR10|DV"}, False),
+        ({"include": "HDR", "exclude": "DV"}, {"include": "HDR10"}, False),
+        ({"include": "HDR"}, {"include": "HDR10", "tmdb": {"genre": "动画"}}, False),
+    ],
+)
+def test_negated_pattern_conflicts_require_an_implication_on_every_path(target, candidate, conflict) -> None:
+    """
+    正向规则必须保证被否定规则成立；仍有可通过的分支或旁路时不阻止保存。
+    """
+    expression = [["not", "A"], "and", "B"]
+    result = _analyze(expression, A=target, B=candidate)
+    assert _codes(result) == ({"rule_pattern_conflict"} if conflict else set())
+    chain = filtering.analyze_rule_chain(
+        parsed_groups={"前置": [["not", "A"]], "电影": ["B"]}, scopes={"前置": ("", ""), "电影": ("电影", "")},
+        definitions={"A": target, "B": candidate},
+    )
+    assert [(item.code, item.rule_ids) for item in chain] == ([("rule_chain_conflict", ("A", "B"))] if conflict else [])
 
 
 def test_same_complex_pattern_has_direct_contradiction_proof() -> None:

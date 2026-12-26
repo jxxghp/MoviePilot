@@ -14,7 +14,7 @@ from typing import Any, Literal, Optional
 _regex_parser: Any = getattr(re, "_parser", None)
 
 # 分支及节点上限既限制开销，也防止截断后的不完整证据被当成证明。
-ANALYSIS_VERSION = "9"
+ANALYSIS_VERSION = "11"
 MAX_PATTERN_LENGTH = 4096
 MAX_NODES = 512
 MAX_DEPTH = 32
@@ -72,7 +72,7 @@ class RuleConflictDiagnostic:
     :param priority: 从 1 开始的优先级位置
     :param rule_ids: 涉及的规则 ID，按字典序去重
     :param message: 中文诊断说明
-    :param evidence: 不包含展示名称与位置的稳定 JSON 证据
+    :param evidence: 不依赖展示文案的静态证据，覆盖提示可列出参与推导的前档
     """
 
     code: str
@@ -799,6 +799,8 @@ def _reason_message(reason: _Reason) -> str:
             return f"{field_name} 可取范围下界 {lower} 高于上界 {upper}"
         return f"{field_name} 条件的范围下界 {lower} 高于另一规则的上界 {upper}"
     if reason.code == "rule_pattern_conflict":
+        if detail.get("relation") == "negated_include":
+            return f"命中包含正则「{detail['pattern']}」时也会命中被否定的规则「{detail['negated']}」"
         if detail.get("relation") == "same_pattern":
             return f"正则「{detail.get('pattern', '')}」同时作为包含与排除条件，命中结果必被排除"
         if detail.get("excludes_all_text"):
@@ -829,7 +831,8 @@ def _branch_reason(
     opposite = positives & negatives
     reasons: list[_Reason] = []
     reasons.extend(_Reason("rule_boolean_conflict", (rule_id,), "opposite_literals") for rule_id in sorted(opposite))
-    unknown.update(negatives - opposite)
+    negatives -= opposite
+    unknown.update(negatives)
     rules = {}
     for rule_id in sorted(positives):
         rule = definitions.get(rule_id)
@@ -839,6 +842,18 @@ def _branch_reason(
             rules[rule_id] = rule
     reasons.extend(_numeric_reasons(rules, unknown, budget))
     reasons.extend(_text_reasons(rules, cache, budget, unknown))
+    if negatives:
+        candidates = [name for name, rule in rules.items() if rule.get("include")]
+        for target in sorted(negatives):
+            source = _pattern_source(target, candidates, definitions, cache, budget)
+            if source is None:
+                continue
+            evidence = _evidence({
+                "relation": "negated_include",
+                "pattern": rules[source]["include"],
+                "negated": definitions[target]["include"],
+            }, budget)
+            reasons.append(_Reason("rule_pattern_conflict", tuple(sorted((target, source))), evidence))
     return reasons
 
 
@@ -1180,10 +1195,9 @@ def analyze_rule_conflicts(
                         "unsupported_semantics",
                     )
                 )
-    unique = _append_priority_diagnostics(
-        tuple(dict.fromkeys(diagnostics)),
-        analyze_pattern_priorities(parsed_groups=parsed_groups, custom_rules=custom_rules),
-    )
+    logic = _logic_priorities(parsed_groups)
+    patterns = analyze_pattern_priorities(parsed_groups=parsed_groups, custom_rules=custom_rules)
+    unique = _append_priority_diagnostics(tuple(dict.fromkeys(diagnostics)), logic + patterns)
     return RuleConflictAnalysis(
         unique, not any(item.status == "unknown" for item in unique), tuple(overflowed_declared_groups)
     )
@@ -1200,49 +1214,157 @@ def _append_priority_diagnostics(
     :return: 受响应数量上限约束的诊断
     """
     blocked = {(item.group_name, item.priority) for item in diagnostics if item.status == "conflict"}
-    extra = tuple(item for item in suggestions if (item.group_name, item.priority) not in blocked)
+    extra = []
+    for suggestion in suggestions:
+        location = (suggestion.group_name, suggestion.priority)
+        if location in blocked:
+            continue
+        extra.append(suggestion)
+        # 逻辑已经证明覆盖时，同一档无需再报告正则覆盖。
+        if suggestion.status == "warning":
+            blocked.add(location)
     available = MAX_DIAGNOSTICS - len(diagnostics)
     if len(extra) <= available:
-        return diagnostics + extra
+        return diagnostics + tuple(extra)
     item = extra[available - 1]
-    return diagnostics + extra[:available - 1] + (RuleConflictDiagnostic(
+    return diagnostics + tuple(extra[:available - 1]) + (RuleConflictDiagnostic(
         "rule_priority_limit", "unknown", item.group_name, item.priority, (), "优先级提示达到数量上限", "budget",
     ),)
 
 
-def _pattern_implications(
-    required: frozenset[str], candidates: Sequence[str], rules: Mapping[str, Mapping[str, object]],
-    cache: dict[str, _Pattern], budget: _Budget,
-) -> list[tuple[str, str]]:
+def _covering_priorities(
+    branch: _RuleBranch, earlier: Mapping[_RuleBranch, int], budget: _Budget, depth: int = 0,
+) -> set[int]:
     """
-    为前档每个未直接复用的条件寻找一条必然满足它的后档规则，缺少任一证据就放弃整档推导。
+    判断当前与分支的所有取值能否被前面各档的并集覆盖。
 
-    :return: 按前档规则排序的（前档规则、后档规则）配对
+    前档未定的条件只有一种极性时，可以同时将它们置为假。否则选择一个两种极性均出现的
+    规则分别尝试成立和不成立，只有两边都被覆盖才能合并证据。互斥声明不参与布尔推导。
+
+    :param branch: 当前已知成立的条件及取值
+    :param earlier: 前档的可行与分支及首次出现的档号
+    :param budget: 跨档推导的独立操作预算
+    :param depth: 已尝试的额外规则数量
+    :return: 足以覆盖当前分支的档号集合，仍有未覆盖的可能时返回空集
     """
-    pairs = []
+    remaining: set[tuple[str, bool]] = set()
+    for previous, priority in earlier.items():
+        budget.spend(len(previous) + 1)
+        if previous <= branch:
+            return {priority}
+        if not any((name, not value) in branch for name, value in previous):
+            remaining.update(previous - branch)
+    split = min((name for name, value in remaining if value and (name, False) in remaining), default=None)
+    if split is None:
+        return set()
+    if depth >= MAX_DEPTH:
+        raise _AnalysisLimit
+    positive = _covering_priorities(branch | {(split, True)}, earlier, budget, depth + 1)
+    if not positive:
+        return set()
+    negative = _covering_priorities(branch | {(split, False)}, earlier, budget, depth + 1)
+    return positive | negative if negative else set()
+
+
+def _logic_warning(
+    group_name: str, priority: int, branches: list[_RuleBranch], earlier: Mapping[_RuleBranch, int], budget: _Budget,
+) -> Optional[RuleConflictDiagnostic]:
+    """
+    同一档的或分支分别求证，全部成立后才给出覆盖它们的前档位置。无解档留给冲突检查。
+    """
+    sources: set[int] = set()
+    for branch in branches:
+        covered = _covering_priorities(branch, earlier, budget)
+        if not covered:
+            return None
+        sources.update(covered)
+    if not sources:
+        return None
+    priorities = sorted(sources)
+    names = "、".join(f"P{index}" for index in priorities)
+    message = f"本档所有可行分支都被 {names} 覆盖，无法优先命中。"
+    ids = tuple(sorted({name for branch in branches for name, _ in branch}))
+    budget.spend(len(message) + len(group_name) + sum(map(len, ids)))
+    if len(message) > MAX_DIAGNOSTIC_CHARS:
+        raise _AnalysisLimit
+    evidence = _evidence({"priorities": priorities}, budget)
+    return RuleConflictDiagnostic("rule_logic_shadowed", "warning", group_name, priority, ids, message, evidence)
+
+
+def _logic_priorities(parsed_groups: Mapping[str, Sequence[object]]) -> tuple[RuleConflictDiagnostic, ...]:
+    """
+    逐档使用完整的布尔分支，历史坏档及局部超限的档位保留位置，不用部分结果推导后档。
+    """
+    budget = _Budget()
+    diagnostics: list[RuleConflictDiagnostic] = []
+    for group_name, levels in parsed_groups.items():
+        if len(levels) < 2:
+            continue
+        earlier: dict[_RuleBranch, int] = {}
+        for priority, raw in enumerate(levels, 1):
+            if raw is None:
+                continue
+            try:
+                budget.nodes = 0
+                branches = _branches(_expression(raw, budget), budget)
+                viable = [
+                    branch for branch in branches if not any((name, not value) in branch for name, value in branch)
+                ]
+                warning = _logic_warning(group_name, priority, viable, earlier, budget)
+                if warning:
+                    if len(diagnostics) >= MAX_DIAGNOSTICS - 1:
+                        raise _AnalysisLimit
+                    diagnostics.append(warning)
+                else:
+                    for branch in viable:
+                        earlier.setdefault(branch, priority)
+            except _AnalysisLimit:
+                diagnostics.append(RuleConflictDiagnostic(
+                    "rule_logic_limit", "unknown", group_name, priority, (),
+                    "逻辑覆盖分析达到上限，部分优先级无法判断", "budget",
+                ))
+                if budget.remaining < 0 or len(diagnostics) >= MAX_DIAGNOSTICS - 1:
+                    return tuple(diagnostics)
+    return tuple(diagnostics)
+
+
+def _pattern_source(
+    target_id: str, candidates: Sequence[str], rules: Mapping[str, Mapping[str, object]],
+    cache: dict[str, _Pattern], budget: _Budget,
+) -> Optional[str]:
+    """
+    寻找一条能推出目标规则的包含正则。匹配域要相同，目标的其他限制只能原样保留。
+
+    :param target_id: 需要证明的目标规则
+    :param candidates: 候选规则 ID，按稳定顺序传入
+    :param rules: 实际生效的规则定义
+    :param cache: 本次推导已解析的正则
+    :param budget: 当前分析的操作预算
+    :return: 首条充分条件的 ID，缺少证据时返回 None
+    """
+    target = rules.get(target_id)
+    if not target or not target.get("include") or target.get("tmdb"):
+        return None
     fields = ("exclude", "size_range", "seeders", "publish_time", "downloadvolumefactor")
-    for target_id in sorted(required):
-        target = rules.get(target_id)
-        if target is None:
-            return []
-        patterns = [(target_id, text, cache[text]) for text in _strings(target["include"])]
-        if not all(parsed.valid for _, _, parsed in patterns):
-            return []
-        for candidate_id in candidates:
-            budget.spend()
-            candidate = rules[candidate_id]
-            if _strings(candidate.get("match")) != _strings(target.get("match")):
-                continue
-            # 后档可增加限制，前档已有的其他条件只接受原样保留，计费倍率 0 也是有效限制。
-            if any(target.get(key) not in (None, "") and target[key] != candidate.get(key) for key in fields):
-                continue
-            # 与包含被排除的证明方向相同，后档的每个包含分支都必须命中前档的包含正则。
-            if _text_reasons_for_rule(candidate_id, candidate, patterns, cache, budget, set()):
-                pairs.append((target_id, candidate_id))
-                break
-        else:
-            return []
-    return pairs
+    patterns: list[tuple[str, str, _Pattern]] = []
+    for candidate_id in candidates:
+        budget.spend()
+        candidate = rules.get(candidate_id)
+        if not candidate or not candidate.get("include") or candidate.get("tmdb"):
+            continue
+        if _strings(candidate.get("match")) != _strings(target.get("match")):
+            continue
+        # 候选可以增加限制，目标已有的计费倍率 0 也是有效限制。
+        if any(target.get(key) not in (None, "") and target[key] != candidate.get(key) for key in fields):
+            continue
+        if not patterns:
+            patterns = [(target_id, text, _cached_pattern(text, cache, budget)) for text in _strings(target["include"])]
+            if not all(parsed.valid for _, _, parsed in patterns):
+                return None
+        # 与包含被排除的证明方向相同，候选的每个包含分支都必须命中目标的包含正则。
+        if _text_reasons_for_rule(candidate_id, candidate, patterns, cache, budget, set()):
+            return candidate_id
+    return None
 
 
 def _pattern_warning(
@@ -1264,8 +1386,14 @@ def _pattern_warning(
     if any(level <= current for level in earlier):
         return None
     for level, index in earlier.items():
-        pairs = _pattern_implications(level - current, candidates, rules, cache, budget)
-        if not pairs:
+        missing = level - current
+        pairs = []
+        for first in sorted(missing):
+            second = _pattern_source(first, candidates, rules, cache, budget)
+            if second is None:
+                break
+            pairs.append((first, second))
+        if len(pairs) < len(missing):
             continue
         evidence = _evidence([
             {"earlier_include": rules[first]["include"], "current_include": rules[second]["include"]}

@@ -428,6 +428,45 @@ def test_pattern_priority_warning_survives_save_and_cache_without_hiding_a_new_c
     ]
 
 
+def test_negated_pattern_blocks_only_when_all_alternatives_conflict(draft_api) -> None:
+    """
+    命中 HDR10 必然满足 HDR，若同档否定 HDR 则拒绝写入，增加可行的或分支后允许保存。
+    """
+    client, events, _ = draft_api
+    draft = _read_payload(client)
+    draft["custom_rules"][0]["include"] = "HDR"
+    draft["custom_rules"][1]["include"] = "HDR10"
+    saved_custom = _save(client, draft, "custom_rules")
+    assert saved_custom.status_code == 200, saved_custom.json()
+    draft["revision"] = saved_custom.json()["data"]["revision"]
+    events.reset_mock()
+    draft["rule_groups"][0]["rule_string"] = "B & !A"
+    rejected = _save(client, draft, "rule_groups")
+    assert rejected.status_code == 422
+    conflict, = rejected.json()["data"]["diagnostics"]["conflicts"]
+    assert (conflict["code"], conflict["rule_ids"]) == ("rule_pattern_conflict", ["A", "B"])
+    assert "HDR10" in conflict["message"] and "否定" in conflict["message"]
+    events.assert_not_awaited()
+    draft["rule_groups"][0]["rule_string"] = "(B & !A) | A"
+    assert _save(client, draft, "rule_groups").status_code == 200
+
+
+def test_complex_priority_coverage_is_advisory_and_keeps_the_original_expression(draft_api) -> None:
+    """
+    两个前档覆盖后档的全部分支时，检查和保存都要给出组与档号，仍按原表达式持久化。
+    """
+    client, _, _ = draft_api
+    draft = _read_payload(client)
+    draft["rule_groups"][0]["rule_string"] = "A > B > (A | B) & HDR"
+    checked = client.post(f"{_DRAFT}/check", json=draft).json()["data"]
+    warning, = checked["warnings"]
+    assert (warning["code"], warning["group_name"], warning["priority"]) == ("rule_logic_shadowed", "甲", 3)
+    assert "P1、P2" in warning["message"]
+    saved = _save(client, draft, "rule_groups").json()["data"]
+    assert saved["diagnostics"]["warnings"] == [warning]
+    assert _read_payload(client)["rule_groups"][0]["rule_string"] == "A > B > (A | B) & HDR"
+
+
 def test_swap_is_rejected_and_normal_id_rename_rewrites_saved_references(db, draft_api) -> None:
     """
     普通规则 ID 改名原子重写已保存引用；同批次 ID 交换被明确拒绝。
