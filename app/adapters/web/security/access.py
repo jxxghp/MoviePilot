@@ -355,6 +355,28 @@ def verify_resource_token(
     return _validate_token_identity(_decode_or_http_error(resource_token, "resource"))
 
 
+def verify_media_stream_token(
+    request: Request,
+    resource_token: Annotated[str | None, Security(resource_token_cookie)],
+    jwt_token: Annotated[str | None, Security(oauth2_scheme_manual_error)],
+) -> TokenPayload:
+    """
+    仅供媒体流 GET 和 HEAD 使用。显式登录凭据优先，失效时不能回退到另一成员的 Cookie。
+
+    :param request: 媒体流请求
+    :param resource_token: 浏览器资源 Cookie
+    :param jwt_token: 原生播放器登录令牌
+    :return: 经实时校验的本地用户身份
+    :raises HTTPException: 登录身份无效或存在歧义的认证头
+    """
+    headers = request.headers.getlist("authorization")
+    if not headers:
+        return verify_resource_token(resource_token)
+    if len(headers) != 1 or not jwt_token:
+        raise HTTPException(status_code=401, detail="媒体流认证无效", headers={"WWW-Authenticate": "Bearer"})
+    return _validate_token_identity(_decode_or_http_error(jwt_token, "authentication"))
+
+
 def _verify_key(key: str | None, expected_key: str, key_type: str) -> str:
     """
     校验受信第三方集成使用的固定 API 凭据。

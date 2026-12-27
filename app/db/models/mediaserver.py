@@ -47,7 +47,9 @@ class MediaServerItem(Base):
     # 备注
     note: Mapped[Optional[Any]] = mapped_column(JSON)
     # 同步时间
-    lst_mod_date: Mapped[Optional[str]] = mapped_column(String, default=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    lst_mod_date: Mapped[Optional[str]] = mapped_column(
+        String, default=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    )
 
     __table_args__ = (
         media_identity_constraint("mediaserveritem"),

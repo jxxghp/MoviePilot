@@ -14,6 +14,10 @@ MoviePilot API operation，调用方只能选择固定 `operation_id`，并提�
 其中 `recommendation.list` 提供媒体和音乐榜单，`site.cookie.set` 保存已有的站点 Cookie。
 AI 搜索推荐、斜杠命令、AI 重做和重规划、浏览器自动登录随 Lite 裁剪。
 
+管理员可通过 `filter.draft` 读取版本化草稿，使用 `filter.draft.check` 检查冲突，使用 `filter.draft.save` 按版本独立保存自定义规则或规则组。详见[过滤规则](filter-rules.md)。
+
+网页账号访问 `/recommend/list` 需要推荐权限。旧版榜单允许推荐或探索权限，工作流管理权限也可读取 `/recommend/source`。
+
 ## 认证
 
 全局管理员集成使用 `X-API-KEY: API_TOKEN`。兼容调用也可以使用 `?apikey=`。

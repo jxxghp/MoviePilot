@@ -7,7 +7,10 @@ from typing import Annotated, Any, Optional, Union
 from fastapi import Depends, HTTPException, Query
 
 from app.adapters.web.security.access import verify_token
-from app.api.dependencies.auth import get_current_active_superuser_async
+from app.api.dependencies.auth import (
+    get_current_active_superuser_async,
+    require_operation_token,
+)
 from app.api.response import ResponseAPIRouter
 from app.application.mediaserver import MEDIA_SERVER_EXISTENCE_QUERY
 from app.chain.listenbrainz import (
@@ -114,7 +117,7 @@ def _serialize_artist(info: MusicArtistInfo) -> _SchemaMusicArtistInfo:
 )
 async def recognize_music(
         request: _SchemaMusicRecognizeRequest,
-        _: _SchemaTokenPayload = Depends(verify_token),
+        _: _SchemaTokenPayload = Depends(require_operation_token("music.recognize")),
 ) -> _SchemaMusicInfo:
     """
     根据音乐元数据来源和媒体 ID 获取标准详情，与影视识别共用统一入口。
@@ -227,7 +230,7 @@ async def explore_music(
         with_cover: bool = False,
         tags: str = "",
         douban_sort: DoubanMusicSortParam = "U",
-        _: _SchemaTokenPayload = Depends(verify_token),
+        _: _SchemaTokenPayload = Depends(require_operation_token("music.explore")),
 ) -> list[_SchemaMusicInfo]:
     """
     MusicBrainz 返回榜单或新发行，豆瓣音乐固定按官方标签分类浏览。
@@ -277,7 +280,7 @@ async def explore_music(
 async def music_album(
         album_id: str,
         media_source: MusicSourceParam = MediaSource.MusicBrainz,
-        _: _SchemaTokenPayload = Depends(verify_token),
+        _: _SchemaTokenPayload = Depends(require_operation_token("music.album.get")),
         musicbrainz_release_id: Annotated[
             Optional[str], Query(pattern=r"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"),
         ] = None,
@@ -306,7 +309,7 @@ async def music_album_related(
         album_id: str,
         count: CountParam = 24,
         media_source: MusicSourceParam = MediaSource.MusicBrainz,
-        _: _SchemaTokenPayload = Depends(verify_token),
+        _: _SchemaTokenPayload = Depends(require_operation_token("music.album.related")),
 ) -> list[_SchemaMusicInfo]:
     """
     按来源和专辑 ID 返回可继续浏览的关联专辑。
@@ -331,7 +334,7 @@ async def music_artist_albums(
         count: CountParam = 30,
         album_type: MusicAlbumTypeParam = None,
         media_source: MusicSourceParam = MediaSource.MusicBrainz,
-        _: _SchemaTokenPayload = Depends(verify_token),
+        _: _SchemaTokenPayload = Depends(require_operation_token("music.artist.albums")),
 ) -> list[_SchemaMusicInfo]:
     """
     按艺术家标准 ID 分页返回其专辑、EP 和单曲。
@@ -390,7 +393,7 @@ async def music_artist_related(
         artist_id: str,
         count: CountParam = 24,
         media_source: MusicSourceParam = MediaSource.MusicBrainz,
-        _: _SchemaTokenPayload = Depends(verify_token),
+        _: _SchemaTokenPayload = Depends(require_operation_token("music.artist.related")),
 ) -> list[_SchemaMusicArtistInfo]:
     """
     按艺术家关系返回可继续浏览的关联艺术家。
@@ -412,7 +415,7 @@ async def music_artist_related(
 async def music_artist(
         artist_id: str,
         media_source: MusicSourceParam = MediaSource.MusicBrainz,
-        _: _SchemaTokenPayload = Depends(verify_token),
+        _: _SchemaTokenPayload = Depends(require_operation_token("music.artist.get")),
 ) -> _SchemaMusicArtistInfo:
     """
     按艺术家标准 ID 返回艺术家详情。

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional, Union
 
 from app.application.messaging.message import MessageTemplateHelper
-from app.chain.download.contract import _DownloadOwnerBase
+from app.chain.download.contract import SiteSubtitleContentPending, _DownloadOwnerBase
 from app.domain.context import (
     Context,
     MediaInfo,
@@ -95,8 +95,8 @@ class DownloadProcessingOwner(_DownloadOwnerBase):
         """
         后台执行下载成功后的附加处理，并传递下载器身份以解析实际内容路径。
 
-        TempPath 下载器会在完成前把内容放在不同于 save_path 的目录中；
-        字幕处理需要该身份才能把字幕写入当前内容目录，随下载器迁移一起移动。
+        TempPath 下载器在完成前会把内容放在临时目录，且完成后不会一并迁移外部写入的字幕；
+        非持久后台回退路径不具备延后重试能力，遇到仍在临时目录的任务时直接跳过字幕写入。
         """
 
         def _run_download_added() -> None:
@@ -116,6 +116,8 @@ class DownloadProcessingOwner(_DownloadOwnerBase):
                     download_hash=download_hash,
                     downloader=downloader,
                 )
+            except SiteSubtitleContentPending as pending:
+                logger.info(f"后台非持久任务暂不写入临时目录，跳过站点字幕：{pending}")
             except Exception as e:
                 logger.error(f"执行下载成功后处理失败：{str(e)}")
 

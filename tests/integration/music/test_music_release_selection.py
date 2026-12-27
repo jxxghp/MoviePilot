@@ -16,6 +16,7 @@ from mutagen.flac import FLAC
 from pydantic import ValidationError
 
 from app.adapters.web.security.access import verify_token
+from app.api.dependencies.auth import get_auth_service
 from app.api.endpoints import music as music_endpoint
 from app.api.endpoints.transfer import manual_transfer
 from app.chain.media import MediaChain
@@ -27,6 +28,7 @@ from app.modules.filemanager.module import FileManagerModule
 from app.modules.musicbrainz import MusicBrainzModule
 from app.schemas.file import FileItem
 from app.schemas.system import TransferDirectoryConf
+from app.schemas.token import TokenPayload
 from app.schemas.transfer import ManualTransferItem, TransferInfo
 from app.schemas.types import MediaSource, MediaType
 from tests.support.music.context import _audio_files
@@ -163,10 +165,14 @@ async def test_album_http_preserves_edition_and_rejects_wrong_source(monkeypatch
     monkeypatch.setattr(music_endpoint, "MediaChain", lambda: SimpleNamespace(async_get_music_album=lookup))
     app = FastAPI()
     app.include_router(music_endpoint.router, prefix="/music")
-    app.dependency_overrides[verify_token] = lambda: "test"
+    app.dependency_overrides[music_endpoint.require_music_enabled] = lambda: None
+    app.dependency_overrides[verify_token] = lambda: TokenPayload(sub=1)
+    app.dependency_overrides[get_auth_service] = lambda: Mock(get_user_by_id=Mock(return_value=SimpleNamespace(
+        is_active=True, is_superuser=False, authorization_id=None, permissions={"discovery": True},
+    )))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get(f"/music/album/{GROUP}", params={"musicbrainz_release_id": DELUXE})
-        assert response.status_code == 200
+        assert response.status_code == 200, response.text
         assert response.json()["data"]["musicbrainz_release_id"] == DELUXE
         assert lookup.call_args.kwargs["musicbrainz_release_id"] == DELUXE
         await client.get(f"/music/album/{GROUP}")

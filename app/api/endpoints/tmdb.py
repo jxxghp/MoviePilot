@@ -7,7 +7,10 @@ from typing import Any, List, Optional, Sequence
 from fastapi import Depends, HTTPException
 
 from app.adapters.web.security.access import verify_token
-from app.api.dependencies.auth import get_current_active_superuser_async
+from app.api.dependencies.auth import (
+    get_current_active_superuser_async,
+    require_operation_token,
+)
 from app.api.response import (
     CompatibleCountParam,
     CompatiblePageParam,
@@ -277,7 +280,7 @@ async def tmdb_season_episodes(
     tmdbid: int,
     season: int,
     episode_group: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("media.episode_schedule")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:

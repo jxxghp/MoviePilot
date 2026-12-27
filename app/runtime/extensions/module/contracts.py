@@ -1619,6 +1619,16 @@ _METHOD_CONTRACTS = {
         aggregation=ModuleResultAggregation.ORDERED_LIST_MERGE,
         required_parameters=("rule_groups", "torrent_list", "mediainfo"),
     ),
+    "trace_filter_rule": ModuleMethodContract(
+        family="downloader",
+        input_contract="RuleTestRequest",
+        result_contract="list[RuleTestLevel]",
+        result_shape=ModuleResultShape.LIST,
+        aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
+        required_parameters=("rule_group", "torrent", "mediainfo"),
+        public_to_plugins=False,
+        supports_async=False,
+    ),
     "refresh_torrents": ModuleMethodContract(
         family="downloader",
         input_contract="TorrentRefreshRequest",

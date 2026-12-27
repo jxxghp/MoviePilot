@@ -45,7 +45,7 @@ Entrypoints (app/api, app/command, app/monitor, app/scheduler, app/workflow, app
 | Package | Responsibility and Ownership Boundary |
 | --- | --- |
 | `app/foundation/` | Generic reflection, collection/text/time utilities and pure helpers independent of MoviePilot state |
-| `app/domain/` | Pure business rules — `meta/` and `metainfo.py` (title/release recognition), `projection/` (immutable TMDB/Douban/Bangumi/AniList to `MediaInfo` mappers imported directly by host callers instead of legacy `MediaInfo` setters), media identity source policy (`media.py`), music release/disc/cover rules (`music.py`), torrent identity and episode file selection (`torrent.py`), search collection rules (`search.py`), `classification/`, `plugin.py` and `chat.py` |
+| `app/domain/` | Pure business rules — `filtering.py` (bounded rule conflict analysis), `meta/` and `metainfo.py` (title/release recognition), `projection/` (immutable TMDB/Douban/Bangumi/AniList to `MediaInfo` mappers imported directly by host callers instead of legacy `MediaInfo` setters), media identity source policy (`media.py`), music release/disc/cover rules (`music.py`), torrent identity and episode file selection (`torrent.py`), search collection rules (`search.py`), `classification/`, `plugin.py` and `chat.py` |
 | `app/application/` | Typed use-case services, deeply frozen snapshots and port `Protocol` definitions (`subscription/`, `history/`, `transfer/`, `download/`, `search/`, `site/`, `plugin/`, `security/`, `server/`, `chain/`, `outbox.py`, `workflow.py`, `scheduling.py`, `commands.py`, `system.py`, `network.py`, `notification.py`, `mediaserver.py`, `rss.py`, `rules.py`) |
 | `app/chain/` | Shared workflow orchestrators (`subscribe/`, `download/`, `transfer/`, `search/`, `media/` same-named packages plus focused chains and `_recognition.py`, `_messaging.py`, `_interaction.py`, `_music.py` mixins) |
 | `app/modules/` | Pluggable downloaders, media servers, metadata/lyrics sources, indexers, notifications and `filemanager` storages (shared boilerplate templates live in `app/modules/_base/`) |
@@ -72,6 +72,14 @@ table access in `app/db/oper/webpush.py`, short transactions in
 `app/startup/composition/webpush.py`. `app/runtime/webpush.py` retains only the
 ownerless legacy process ABI; canonical personal and management delivery must
 not read it or infer persistent owners from it.
+
+The existing expression parser remains in `app/application/rules.py`. The rule
+use case in `app/application/filtering.py` validates complete configuration
+snapshots, projects stable identities, and converts expressions through that
+parser into immutable inputs for the bounded pure proof in
+`app/domain/filtering.py`. Rule mutations share one transaction service so
+settings, REST, and MCP writes enforce the same rule. Runtime owns the bounded
+analysis cache; startup injects it.
 
 ### Naming and Package Root Discipline
 

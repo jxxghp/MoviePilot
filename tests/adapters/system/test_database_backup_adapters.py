@@ -178,7 +178,11 @@ class _FailedRunner:
 
 @pytest.mark.parametrize("stderr, diagnostic", [
     ("pg_restore: error: unsupported version (1.16) in file header", "独立空库验证归档"),
-    ("pg_restore: transaction failed", "pg_restore 执行失败，退出码 1"),
+    (
+        "pg_restore: transaction failed",
+        r"pg_restore 执行失败，退出码 1：pg_restore: transaction failed",
+    ),
+    ("   \n  ", r"^pg_restore 执行失败，退出码 1$"),
 ])
 def test_postgresql_restore_failure_preserves_diagnostic(tmp_path, stderr, diagnostic):
     """
@@ -412,3 +416,133 @@ def test_postgresql_source_install_reports_missing_native_client() -> None:
         assert "安装与服务端同主版本或更高的 PostgreSQL client" in str(error)
     else:
         raise AssertionError("缺少 pg_dump 时未给出安装提示")
+
+
+def test_newer_postgresql_rejects_older_client_before_writing(tmp_path: Path) -> None:
+    """
+    服务端主版本高于客户端主版本时，应在执行备份或还原前直接报错并提示版本差异。
+    """
+    runner = _Runner()
+    backend = _postgres_backend(runner, server_major=19)
+    artifact = tmp_path / "backup.dump"
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"PostgreSQL 18 客户端版本低于服务端 PostgreSQL 19.*PostgreSQL 19 或更高版本",
+    ):
+        backend.create(artifact)
+    assert not artifact.exists()
+    with pytest.raises(
+        RuntimeError,
+        match=r"PostgreSQL 18 客户端版本低于服务端 PostgreSQL 19.*PostgreSQL 19 或更高版本",
+    ):
+        backend.restore(artifact)
+    assert [cmd for cmd, _ in runner.calls] == [
+        ["pg_dump", "--version"],
+        ["pg_restore", "--version"],
+    ]
+    assert all("PGPASSWORD" not in kwargs["env"] for _, kwargs in runner.calls)
+
+
+def test_newer_postgresql_prefers_matching_versioned_client(tmp_path: Path) -> None:
+    """
+    服务端为 PostgreSQL 19 且系统已安装同大版本客户端时，应直接选用该版本工具。
+    """
+    runner = _Runner()
+    backend = _postgres_backend(runner, server_major=19, installed_client=19)
+    artifact = tmp_path / "backup.dump"
+
+    backend.create(artifact)
+    backend.restore(artifact)
+
+    assert [cmd[0] for cmd, _ in runner.calls] == [
+        "/usr/lib/postgresql/19/bin/pg_dump",
+        "/usr/lib/postgresql/19/bin/pg_restore",
+    ]
+    assert artifact.read_bytes() == b"PGDMP"
+
+
+@pytest.mark.parametrize("client_version", ["19.0", "20.1"])
+def test_newer_postgresql_accepts_matching_or_higher_path_client(
+    tmp_path: Path,
+    client_version: str,
+) -> None:
+    """
+    PATH 中客户端主版本不低于服务端 PostgreSQL 19 时，备份和还原均可正常执行。
+    """
+    supported = _Runner()
+
+    def runner(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        """
+        返回指定版本的客户端输出，其余调用沿用基础测试执行器。
+        """
+        if command[1:] == ["--version"]:
+            supported.calls.append((list(command), kwargs))
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                f"{command[0]} (PostgreSQL) {client_version}",
+                "",
+            )
+        return supported(command, **kwargs)
+
+    backend = _postgres_backend(runner, server_major=19)
+    artifact = tmp_path / "backup.dump"
+
+    backend.create(artifact)
+    backend.restore(artifact)
+
+    assert artifact.read_bytes() == b"PGDMP"
+
+
+def test_postgresql_dump_failure_includes_stderr_summary(tmp_path: Path) -> None:
+    """
+    pg_dump 返回非零退出码时，异常信息应包含压缩后的标准错误摘要。
+    """
+    supported = _Runner()
+    stderr = (
+        "pg_dump: error: aborting because of server version mismatch\n"
+        "pg_dump: detail: server version: 19.0; pg_dump version: 18.7\n"
+    )
+
+    def runner(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        """
+        仅让 pg_dump 备份命令失败，版本查询保持成功。
+        """
+        if "--format=custom" in command:
+            return subprocess.CompletedProcess(command, 1, "", stderr)
+        return supported(command, **kwargs)
+
+    with pytest.raises(
+        RuntimeError,
+        match=(
+            r"pg_dump 执行失败，退出码 1："
+            r"pg_dump: error: aborting because of server version mismatch; "
+            r"pg_dump: detail: server version: 19\.0; pg_dump version: 18\.7"
+        ),
+    ):
+        _postgres_backend(runner).create(tmp_path / "failed.dump")
+
+
+def test_postgresql_dump_failure_truncates_oversized_stderr(tmp_path: Path) -> None:
+    """
+    pg_dump 输出超长标准错误时，异常摘要应截断在合理长度内。
+    """
+    supported = _Runner()
+    long_stderr = "pg_dump: error: " + ("x" * 600)
+
+    def runner(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        """
+        模拟 pg_dump 失败并返回超长错误文本。
+        """
+        if "--format=custom" in command:
+            return subprocess.CompletedProcess(command, 2, "", long_stderr)
+        return supported(command, **kwargs)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        _postgres_backend(runner).create(tmp_path / "failed.dump")
+
+    message = str(exc_info.value)
+    assert message.startswith("pg_dump 执行失败，退出码 2：pg_dump: error: ")
+    assert message.endswith("...")
+    assert len(message) < 460

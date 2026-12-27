@@ -314,6 +314,18 @@ class PluginMarketSyncData(BaseModel):
     source_url: str = Field(description="插件市场来源地址")
 
 
+class RuleTestLevel(BaseModel):
+    """
+    规则测试时一个优先级的实际执行结果，保留短路跳过的档位。
+    """
+
+    priority: int = Field(ge=1, description="规则组中的档位，从 1 开始")
+    expression: str = Field(description="本档的完整表达式")
+    status: Literal["matched", "failed", "skipped"] = Field(description="命中、未命中或跳过")
+    reason: str = Field(description="实际检查的规则结果或跳过本档的原因")
+    rule_ids: list[str] = Field(default_factory=list, description="实际求值的规则标识，按首次执行顺序排列")
+
+
 class RuleTestData(BaseModel):
     """
     过滤规则测试的输入、识别和匹配明细。
@@ -328,6 +340,9 @@ class RuleTestData(BaseModel):
     torrent_info: TorrentInfo = Field(description="种子信息")
     priority: Optional[int] = Field(default=None, description="优先级")
     matched: bool = Field(default=False, description="条件是否匹配")
+    levels: Optional[list[RuleTestLevel]] = Field(
+        default=None, exclude_if=lambda value: value is None, description="请求逐档测试时返回的执行明细"
+    )
 
 
 class NetTestTarget(BaseModel):

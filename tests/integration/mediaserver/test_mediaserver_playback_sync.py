@@ -532,7 +532,7 @@ def test_stream_item_content_forwards_client_user_agent_through_302_gateway(
 
     app = FastAPI()
     app.include_router(mediaserver_endpoint.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver_endpoint.verify_resource_token] = lambda: TokenPayload(
+    app.dependency_overrides[mediaserver_endpoint.verify_media_stream_token] = lambda: TokenPayload(
         sub=1, username="alice"
     )
 

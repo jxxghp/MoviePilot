@@ -6,6 +6,13 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from app.chain.base import ChainBase
 
+
+class SiteSubtitleContentPending(RuntimeError):
+    """
+    下载内容仍在下载器临时目录，此时写入的字幕不会随任务迁移，应等待内容迁出后再处理。
+    """
+
+
 if TYPE_CHECKING:
     class _DownloadOwnerBase(ChainBase):
         """

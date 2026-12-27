@@ -67,7 +67,7 @@ async def test_tools_list_contains_all_registered_api_operations() -> None:
 
     tool = response.payload["result"]["tools"][0]
     assert tool["name"] == "moviepilot_api"
-    assert len(tool["inputSchema"]["oneOf"]) == 226
+    assert len(tool["inputSchema"]["oneOf"]) == 229
     assert tool["annotations"]["destructiveHint"] is True
     operation_ids = {
         branch["properties"]["operation_id"]["const"]
@@ -76,6 +76,7 @@ async def test_tools_list_contains_all_registered_api_operations() -> None:
     assert "slash.run" not in operation_ids
     assert "site.cookie.update" not in operation_ids
     assert "recommendation.list" in operation_ids
+    assert {"filter.draft", "filter.draft.check", "filter.draft.save"} <= operation_ids
     assert resolve_api_route("site.list").path == "/api/v1/site/query"
     assert resolve_api_route("storage.list").path == "/api/v1/storage/list"
 
@@ -200,6 +201,7 @@ async def test_scoped_admin_key_filters_discovery_and_redacts_sites(monkeypatch:
     listed = await service.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, principal=principal)
     tool = listed.payload["result"]["tools"][0]
     operations = [item["properties"]["operation_id"]["const"] for item in tool["inputSchema"]["oneOf"]]
+    assert not {"filter.draft", "filter.draft.check", "filter.draft.save"}.intersection(operations)
     assert operations == tool["inputSchema"]["properties"]["operation_id"]["enum"]
     assert "site.list" in operations
     assert "subscription.add" not in operations

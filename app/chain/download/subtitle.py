@@ -19,6 +19,9 @@ from app.application.directory import (
     validate_download_save_path,
 )
 from app.application.torrent.download import TorrentHelper
+from app.chain.download.contract import (
+    SiteSubtitleContentPending as SiteSubtitleContentPending,
+)
 from app.chain.download.contract import _DownloadOwnerBase
 from app.chain.download.ports import (
     DownloadArchivePort,
@@ -49,6 +52,51 @@ if TYPE_CHECKING:
     from app.application.history import TransferHistorySnapshot
     from app.schemas.transfer import DownloaderTorrent
 
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _normalize_storage_path(raw_path: object) -> Tuple[Optional[str], Optional[Path]]:
+    """
+    规范化下载器返回的路径或存储 URI，使 Linux 宿主也能按层级比较远程 Windows 路径。
+
+    :param raw_path: 下载器返回的原始路径或带存储前缀的 URI
+    :return: 存储标识与规范化后的路径；输入为空或路径为空时返回 (None, None)
+    """
+    if not raw_path:
+        return None, None
+    uri = FileURI.from_uri(str(raw_path))
+    if not uri.path:
+        return None, None
+    path_text = uri.path
+    if _WINDOWS_DRIVE_RE.match(path_text):
+        posix = PureWindowsPath(path_text).as_posix()
+        path_text = f"{posix[0].upper()}{posix[1:]}"
+    return uri.storage or "local", Path(path_text)
+
+
+def _torrent_content_pending(torrent: Any, folder_name: str) -> bool:
+    """
+    判断任务内容是否仍在最终保存目录之外的临时目录。
+
+    下载器完成后只迁移种子自身的文件，提前写入临时目录的字幕会被遗留。
+    临时目录可能是保存目录的子目录，因此按相对层级判断，不能只比较路径前缀。
+
+    :param torrent: 下载器任务信息
+    :param folder_name: 种子根目录名，单文件种子为空
+    :return: 内容尚未迁入最终保存目录时为 True；信息不足时为 False
+    """
+    content_storage, content = _normalize_storage_path(getattr(torrent, "content_path", None))
+    save_storage, save = _normalize_storage_path(getattr(torrent, "save_path", None))
+    if content is None or save is None:
+        return False
+    if content_storage != save_storage or not content.is_relative_to(save):
+        # 已下完但仍在迁移的任务也会被归一为已完成，不能凭进度放行。
+        return True
+    if (getattr(torrent, "progress", None) or 0) >= 100:
+        return False
+    parts = content.relative_to(save).parts
+    return len(parts) > 1 and parts[0] != folder_name
+
 
 def _resolve_torrent_content_dir(
     list_torrents: Callable[..., Optional[List[DownloaderTorrent]]],
@@ -56,12 +104,21 @@ def _resolve_torrent_content_dir(
     download_hash: Optional[str],
     downloader: Optional[str],
     default_storage: str,
+    folder_name: str = "",
 ) -> Tuple[Optional[str], Optional[Path]]:
     """
     查询下载器当前内容路径，返回其父目录和对应存储。
 
     下载器启用 TempPath 时，任务的 content_path 在完成前可能位于
-    save_path 之外；使用其父目录可以避免在最终目录预建同名目录，破坏下载器迁移。
+    save_path 之外；此时抛出 SiteSubtitleContentPending，由调用方等待内容迁出。
+
+    :param list_torrents: 下载器任务查询回调
+    :param download_hash: 下载器任务哈希
+    :param downloader: 下载器名称
+    :param default_storage: 未携带存储前缀时的默认存储标识
+    :param folder_name: 种子根目录名，单文件种子为空
+    :return: 内容所在存储标识及父目录；无法查询时返回 (None, None)
+    :raises SiteSubtitleContentPending: 下载内容仍在下载器临时目录
     """
     if not download_hash:
         return None, None
@@ -83,18 +140,19 @@ def _resolve_torrent_content_dir(
         ),
         torrents[0],
     )
-    content_path = getattr(torrent, "content_path", None)
-    if not content_path:
+    if _torrent_content_pending(torrent, folder_name):
+        raise SiteSubtitleContentPending(
+            f"下载内容仍在临时目录，等待迁入保存目录后再下载站点字幕：{torrent.content_path}"
+        )
+    content_storage, content = _normalize_storage_path(getattr(torrent, "content_path", None))
+    if content is None:
         return None, None
-    content_uri = FileURI.from_uri(str(content_path))
-    if not content_uri.path:
-        return None, None
-    storage = content_uri.storage or default_storage
+    storage = content_storage or default_storage
     if storage == "local" and default_storage != "local":
         storage = default_storage
     # content_path 指向单文件时是文件本身，指向多文件种子时是根目录；
     # 统一返回其父目录，保留下方按 folder_name 拼接的既有路径规则。
-    content_dir = Path(content_uri.path).parent
+    content_dir = content.parent
     return storage, content_dir
 
 
@@ -108,6 +166,14 @@ def _resolve_site_subtitle_target_dir(
 ) -> Tuple[Optional[str], Optional[Path]]:
     """
     结合下载器当前内容路径解析字幕目录，避免已包含的种子目录名被重复追加。
+
+    :param download_dir: 预期保存根目录
+    :param folder_name: 种子根目录名，单文件种子为空
+    :param download_hash: 下载器任务哈希
+    :param downloader: 下载器名称
+    :param list_torrents: 下载器任务查询回调
+    :return: 存储标识与最终字幕落盘目录；下载目录为空时返回 (None, None)
+    :raises SiteSubtitleContentPending: 下载内容仍在下载器临时目录
     """
     file_uri = FileURI.from_uri(download_dir.as_posix())
     storage = file_uri.storage or "local"
@@ -120,6 +186,7 @@ def _resolve_site_subtitle_target_dir(
         download_hash=download_hash,
         downloader=downloader,
         default_storage=storage,
+        folder_name=folder_name,
     )
     if content_dir:
         storage = content_storage or storage
@@ -694,6 +761,13 @@ class DownloadSubtitleOwner(_DownloadOwnerBase):
     ) -> None:
         """
         从站点下载字幕并保存；已整理任务的字幕会加入标准整理队列。
+
+        :param context: 下载上下文，包含媒体与种子信息
+        :param download_dir: 预期下载根目录
+        :param torrent_content: 种子内容或磁力链接
+        :param download_hash: 下载器任务哈希
+        :param downloader: 下载器名称
+        :raises SiteSubtitleContentPending: 下载内容仍在下载器临时目录
         """
         if not self.runtime_config.download_subtitle:
             return

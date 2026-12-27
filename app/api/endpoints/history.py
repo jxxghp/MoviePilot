@@ -6,9 +6,9 @@ from typing import Any, List, Literal, Optional
 
 from fastapi import Depends, HTTPException, Response
 
-from app.adapters.web.security.access import verify_token
 from app.api.dependencies.auth import (
     get_current_active_superuser,
+    require_operation_token,
     require_web_operation,
     require_web_operation_async,
 )
@@ -93,7 +93,7 @@ async def download_history(
     page: PositivePageParam = 1,
     count: PositiveCountParam = 30,
     query: HistoryQueryService = Depends(get_history_query_service),
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("download.history.list")),
 ) -> Any:
     """
     按下载时间倒序分页查询下载历史记录，并通过响应头写入精确总数。

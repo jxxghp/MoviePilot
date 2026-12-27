@@ -159,12 +159,24 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     # 基础登录配置
     "config.user.get": (),
     "config.public.get": (),
+    "plugin.statistics": (),
+    "system.usage.statistics": (),
     # 发现与探索
     "recommendation.list": (("discovery", "discovery.recommend"),),
+    # 推荐页和探索页共用榜单，工作流仅需额外读取来源目录。
+    "recommendation.browse": (
+        ("discovery", "discovery.recommend"),
+        ("discovery", "discovery.explore"),
+    ),
     "music.explore": (("discovery", "discovery.explore"),),
     "library.latest": (("discovery", None),),
     # 媒体资料查询（发现、搜索、订阅流程均依赖基础识别与详情）
-    "media.search": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
+    "media.search": (
+        ("discovery", None),
+        ("search", "search.resource"),
+        ("subscribe", None),
+        ("manage", None),
+    ),
     "media.person.search": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
     "media.person.credits": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
     "media.recognize": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
@@ -180,17 +192,38 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
         ("subscribe", None),
     ),
     "media.detail": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
-    "media.sources": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
-    "media.episode_groups": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
+    "media.sources": (
+        ("discovery", None),
+        ("search", "search.resource"),
+        ("subscribe", None),
+        ("manage", None),
+    ),
+    "media.episode_groups": (
+        ("discovery", None),
+        ("search", "search.resource"),
+        ("subscribe", None),
+        ("manage", None),
+    ),
     "media.episode_group.seasons": (
         ("discovery", None),
         ("search", "search.resource"),
         ("subscribe", None),
+        ("manage", None),
     ),
-    "media.seasons": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
+    "media.seasons": (
+        ("discovery", None),
+        ("search", "search.resource"),
+        ("subscribe", None),
+        ("manage", None),
+    ),
     "library.exists": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
     "music.recognize": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
-    "music.album.get": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
+    "music.album.get": (
+        ("discovery", None),
+        ("search", "search.resource"),
+        ("subscribe", None),
+        ("manage", None),
+    ),
     "music.album.related": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
     "music.artist.get": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
     "music.artist.albums": (("discovery", None), ("search", "search.resource"), ("subscribe", None)),
@@ -229,7 +262,8 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     ),
     "filter.builtin": (("search", "search.resource"), ("subscribe", None)),
     "filter.custom": (("search", "search.resource"), ("subscribe", None)),
-    "filter.groups": (("search", "search.resource"), ("subscribe", None)),
+    "filter.groups": (("search", "search.resource"), ("subscribe", None), ("manage", "manage.workflow")),
+    "filter.test": (("search", "search.resource"), ("subscribe", None)),
     "site.list": (("search", "search.resource"), ("subscribe", None), ("manage", "manage.site")),
     # 订阅
     "subscription.add": (("subscribe", None),),

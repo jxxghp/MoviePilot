@@ -6,11 +6,14 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from app.adapters.system import rust as rust_accel
 from app.application.rules import BUILTIN_RULE_SET
 from app.application.torrent.download import TorrentHelper
 from app.domain.context import MediaInfo, TorrentInfo
 from app.modules.filter import FilterModule
+from app.runtime.localization import LocaleHelper
 
 
 class _RuleHelper:
@@ -32,6 +35,12 @@ class _RuleHelper:
         if not group_names:
             return self._groups
         return [group for group in self._groups if group.name in group_names]
+
+    def applicable_groups(self, media, groups):  # noqa: ARG002
+        """
+        测试规则组在当前媒体上均适用。
+        """
+        return groups
 
 
 def _build_filter_module(rule_string: str, rule_set: dict) -> FilterModule:
@@ -226,6 +235,123 @@ def test_filter_torrents_supports_full_rule_fields_in_rust_entry():
 
     assert [torrent] == filtered
     assert torrent.pri_order == 100
+
+
+@pytest.mark.parametrize("accelerated", [False, True])
+@pytest.mark.parametrize(
+    ("field", "value", "numbers", "expected"),
+    [
+        ("seeders", "1-10", [0, 1, 5, 10, 11], [1, 5, 10]),
+        ("seeders", "0-0", [0, 1, 5], [0]),
+        ("size_range", "500", [499, 500, 501], [500, 501]),
+    ],
+)
+def test_numeric_ranges_match_the_same_boundaries_with_rust_enabled_or_disabled(
+    monkeypatch,
+    accelerated,
+    field,
+    value,
+    numbers,
+    expected,
+):
+    """
+    做种人数区间和体积单值下限在 Rust 开关两种状态下使用相同闭边界。
+    """
+    module = _build_filter_module("A", {"A": {field: value}})
+    torrents = [
+        TorrentInfo(title="Movie", description="", seeders=number, size=number * 1024 * 1024) for number in numbers
+    ]
+    monkeypatch.setattr("app.modules.filter.rust_accel.is_enabled", lambda: accelerated)
+    with patch("app.modules.filter.rust_accel.filter_torrents", wraps=rust_accel.filter_torrents) as rust_filter:
+        filtered = module.filter_torrents(rule_groups=["test"], torrent_list=torrents)
+
+    assert [
+        torrent.seeders if field == "seeders" else torrent.size // (1024 * 1024) for torrent in filtered
+    ] == expected
+    rust_filter.assert_called_once()
+
+
+def test_single_size_keeps_native_filter_with_unused_seeder_range(monkeypatch):
+    """
+    未选中的人数区间不影响原生过滤，单值大小兼容转换也不改写共享规则。
+    """
+    rules = {"4K": {"size_range": " 1.5 "}, "B": {"seeders": "1-10"}}
+    module = _build_filter_module("4K", rules)
+    torrents = [TorrentInfo(title="Movie", size=size) for size in (1572863, 1572864)]
+    monkeypatch.setattr(rust_accel, "is_enabled", lambda: True)
+    with patch.object(module, "_FilterModule__filter_torrents_with_python") as fallback:
+        filtered = module.filter_torrents(rule_groups=["test"], torrent_list=torrents)
+    fallback.assert_not_called()
+    assert filtered == torrents[1:]
+    assert rules["4K"]["size_range"] == " 1.5 "
+
+
+def test_legacy_rust_preserves_priorities_for_negated_seeder_range(monkeypatch):
+    """
+    旧扩展无法识别区间时，整条表达式按 Python 的取反和优先级语义求值。
+    """
+    module = _build_filter_module("!A > A", {"A": {"seeders": "1 - 10"}})
+    torrents = [TorrentInfo(title="Movie", seeders=count) for count in (0, 1, 10, 11)]
+    monkeypatch.setattr(rust_accel, "is_enabled", lambda: True)
+    monkeypatch.setattr(rust_accel, "_supports_seeder_ranges", lambda: False)
+    filtered = module.filter_torrents(rule_groups=["test"], torrent_list=torrents)
+    assert [torrent.pri_order for torrent in filtered] == [100, 99, 99, 100]
+
+
+def test_integer_seeders_keeps_rust_fast_path_when_enabled(monkeypatch):
+    """
+    Rust 支持的做种人数下限仍走原生加速路径。
+    """
+    assert rust_accel.is_available()
+    module = _build_filter_module("A", {"A": {"seeders": "5"}})
+    torrents = [
+        TorrentInfo(title="Movie", description="", seeders=4),
+        TorrentInfo(title="Movie", description="", seeders=5),
+        TorrentInfo(title="Movie", description="", seeders=10),
+    ]
+    monkeypatch.setattr("app.modules.filter.rust_accel.is_enabled", lambda: True)
+    with patch("app.modules.filter.rust_accel.filter_torrents", wraps=rust_accel.filter_torrents) as rust_filter:
+        filtered = module.filter_torrents(rule_groups=["test"], torrent_list=torrents)
+
+    assert [torrent.seeders for torrent in filtered] == [5, 10]
+    rust_filter.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("seeders", "expected_status", "expected_reason"),
+    [
+        (0, "failed", "做种人数不足"),
+        (1, "matched", "命中"),
+        (10, "matched", "命中"),
+        (11, "failed", "做种人数超过上限"),
+    ],
+)
+def test_numeric_rule_trace_reports_seeders_range_boundaries(seeders, expected_status, expected_reason):
+    """
+    逐档测试按含边界人数范围给出与实际过滤一致的状态和原因。
+    """
+    module = _build_filter_module("A", {"A": {"seeders": "1-10"}})
+    levels = module.trace_filter_rule(
+        SimpleNamespace(name="人数", rule_string="A", media_type=None, category=None),
+        TorrentInfo(title="Movie", description="", seeders=seeders),
+        MediaInfo(),
+    )
+
+    assert len(levels) == 1
+    assert levels[0].status == expected_status
+    assert levels[0].reason == f"A {expected_reason}"
+    if expected_reason in {"做种人数不足", "做种人数超过上限"}:
+        locale_token = LocaleHelper.set_current_locale("en-US")
+        try:
+            translated = module.trace_filter_rule(
+                SimpleNamespace(name="人数", rule_string="A", media_type=None, category=None),
+                TorrentInfo(title="Movie", description="", seeders=seeders),
+                MediaInfo(),
+            )
+        finally:
+            LocaleHelper.reset_current_locale(locale_token)
+        expected_translation = "A has too few seeders" if seeders == 0 else "A exceeds the maximum seeder count"
+        assert translated[0].reason == expected_translation
 
 
 def test_filter_torrents_uses_rust_entry_without_python_match_fallback():
