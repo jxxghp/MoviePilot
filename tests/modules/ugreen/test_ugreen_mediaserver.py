@@ -301,8 +301,8 @@ def test_resolve_scan_type():
     assert resolve(scan_type=1) == 1
     assert resolve(scan_type=2) == 2
     assert resolve(scan_type=3) == 3
-    assert resolve(scan_mode="unknown") == 2
-    assert resolve() == 2
+    assert resolve(scan_mode="unknown") == 1
+    assert resolve() == 1
 
 
 def test_resolve_verify_ssl():
@@ -752,6 +752,43 @@ def test_match_library_id_by_path_hits_local_path_of_multi_mount_library():
     assert ugreen._Ugreen__match_library_id_by_path(Path("/volume4/3t/影视/mp/电视剧")) == "1"
     assert ugreen._Ugreen__match_library_id_by_path(Path("/mnt/@remote/open115/User2/电视剧")) == "4"
     assert ugreen._Ugreen__match_library_id_by_path(Path("/other/unknown")) is None
+
+
+def test_refresh_library_by_items_defaults_to_new_and_modified_scan():
+    """
+    入库自动刷新默认采用「新添加和修改」扫描模式，避免遍历整个媒体库刷新无关条目时间戳。
+    """
+    from app.schemas.mediaserver import RefreshMediaItem
+
+    class _ScanApi(_MultiPathFolderApi):
+        token = "test-token"
+        scans: list[tuple[str, int]] = []
+
+        @staticmethod
+        def scan(media_lib_set_id, scan_type=1, op_type=2):
+            """
+            记录每次扫描的媒体库与模式。
+            """
+            _ScanApi.scans.append((str(media_lib_set_id), scan_type))
+            return True
+
+    _ScanApi.scans = []
+    ugreen = Ugreen.__new__(Ugreen)
+    ugreen._username = "tester"
+    ugreen._api = _ScanApi()
+    ugreen._connection_mode = Ugreen.INTERNAL_CONNECTION_MODE
+    ugreen._host = "http://127.0.0.1:9999"
+    ugreen._password = "test-password"
+    ugreen._userinfo = {"name": "tester"}
+    ugreen._libraries = {"1": {"name": "电视剧"}}
+    ugreen._library_paths = ugreen._Ugreen__load_library_paths()
+    ugreen._scan_type = Ugreen._Ugreen__resolve_scan_type()
+
+    target = Path("/volume4/3t/影视/mp/电视剧/国产剧/明日乐园 (2026)/Season 1/明日乐园.2026.S01E01.mkv")
+    result = ugreen.refresh_library_by_items([RefreshMediaItem(title="明日乐园", target_path=target)])
+
+    assert result is True
+    assert _ScanApi.scans == [("1", 1)]
 
 
 def test_media_service_stream_url_uses_post_playback_info_direct_stream():
