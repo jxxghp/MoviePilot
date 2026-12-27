@@ -44,12 +44,13 @@ def _number(value: Any) -> int:
     return value if type(value) is int and value > 0 else 0
 
 
-def _cards(path: Path, folder: files.LocalFolder) -> list[media.MediaServerItemDetail]:
+def _cards(path: Path, folder: files.LocalFolder, aliases: dict[str, str]) -> list[media.MediaServerItemDetail]:
     """
     同一库内按元数据、年份及剧集坐标建立逻辑身份。
 
     :param path: 已确认在目录内的文件
     :param folder: 授权的媒体库
+    :param aliases: 记录合并前可沿用的本库编号
     :return: 由父至子的卡片列表
     """
     tags = files.metadata(folder.root, path)
@@ -64,8 +65,13 @@ def _cards(path: Path, folder: files.LocalFolder) -> list[media.MediaServerItemD
         match = _EPISODE.match(f"S{tags['season']}E{tags['episode']}")
     if not match:
         key = tags.get("tmdbid") or _YEAR.sub("", title).strip().casefold()
+        movie = files.identity(folder.id, "movie", key, None if tags.get("tmdbid") else common["year"])
+        if folder.merge_group and re.fullmatch(r"[1-9][0-9]*", tags.get("tmdbid", "")):
+            merged_movie = files.identity("local-group", folder.merge_group, "movie", key)
+            aliases[movie] = merged_movie
+            movie = merged_movie
         return [media.MediaServerItemDetail.model_validate({
-            **common, "item_id": files.identity(folder.id, "movie", key, None if tags.get("tmdbid") else common["year"]),
+            **common, "item_id": movie,
             "title": title, "item_type": "Movie", "media_type": "电影", "can_play": True,
         })]
     parent = path.parent
@@ -74,6 +80,16 @@ def _cards(path: Path, folder: files.LocalFolder) -> list[media.MediaServerItemD
     show = tags.get("showtitle") or match[1].replace(".", " ").strip(" -_") or parent.name
     series = files.identity(folder.id, "series", show.casefold())
     season = files.identity(series, int(match[2]))
+    if folder.merge_group:
+        tmdb = tags.get("showtmdbid") or files.show_identity(folder.root, parent)
+        if re.fullmatch(r"[1-9][0-9]*", tmdb):
+            merged = files.identity("local-group", folder.merge_group, "series", tmdb)
+            merged_season = files.identity(merged, int(match[2]))
+            for legacy, current in ((series, merged), (season, merged_season),
+                                    (files.identity(season, int(match[3])), files.identity(merged_season, int(match[3])))):
+                # 旧库中同名不同剧可能共用过一个编号，不能把旧记录猜给任一部。
+                aliases[legacy] = current if aliases.get(legacy, current) == current else ""
+            series, season = merged, merged_season
     series_info = {"server": SERVER, "server_type": _TYPE, "media_type": "电视剧", "series_name": show}
     return [
         media.MediaServerItemDetail.model_validate({
@@ -100,6 +116,7 @@ class _Cards:
         :param folder: 稳定的库标识与绝对根路径
         :param videos: 本次可见的媒体文件与修改时间
         """
+        self.aliases: dict[str, str] = {}
         self.items: dict[str, media.MediaServerItemDetail] = {}
         self.paths: dict[str, dict[str, Path]] = {}
         self.updated: dict[str, int] = {}
@@ -107,7 +124,7 @@ class _Cards:
         for path, modified in videos.items():
             if not files.contained(folder.root, path):
                 continue
-            cards = _cards(path, folder)
+            cards = _cards(path, folder, self.aliases)
             for card in cards:
                 self.items.setdefault(card.item_id, card)
                 if card.item_id not in self.art:
@@ -130,12 +147,17 @@ class _Index:
 
         :param groups: 每层目录的可复用卡片
         """
+        self.aliases: dict[str, str] = {}
         self.items: dict[str, media.MediaServerItemDetail] = {}
         self.paths: dict[str, dict[str, Path]] = {}
         self.updated: dict[str, int] = {}
         self.art: dict[str, Path] = {}
         for directory in sorted(groups):
             self._merge(groups[directory])
+        self.previous: dict[str, list[str]] = {}
+        for legacy, current in self.aliases.items():
+            if current and legacy not in self.items:
+                self.previous.setdefault(current, []).append(legacy)
         for item in self.items.values():
             if item.parent_id:
                 parent = self.items[item.parent_id]
@@ -176,6 +198,8 @@ class _Index:
 
         :param group: 一层目录的只读卡片集合
         """
+        for legacy, current in group.aliases.items():
+            self.aliases[legacy] = current if self.aliases.get(legacy, current) == current else ""
         for key, item in group.items.items():
             if key not in self.items:
                 self.items[key] = item.model_copy()
@@ -216,7 +240,8 @@ class _LibraryIndex:
         old_parent = self._directories.get(path.parent)
         parent = directories.get(path.parent)
         return old_parent is parent or bool(
-            old_parent and parent and old_parent.sidecars.get("poster.jpg") == parent.sidecars.get("poster.jpg")
+            old_parent and parent and all(old_parent.sidecars.get(name) == parent.sidecars.get(name)
+                                          for name in ("poster.jpg", "tvshow.nfo"))
         )
 
     def read(self, generation: int) -> _Index:
@@ -240,15 +265,16 @@ class _LibraryIndex:
 
 
 @lru_cache(maxsize=12)
-def _index(library_id: str, root: Path) -> _LibraryIndex:
+def _index(library_id: str, root: Path, merge_group: str = "") -> _LibraryIndex:
     """
     同一路径可配置为不同媒体库，每个库独立生成条目标识和版本标识。
 
     :param library_id: 稳定库标识
     :param root: 库的绝对路径
+    :param merge_group: 受信任的跨库归并范围
     :return: 该库的增量索引
     """
-    return _LibraryIndex(files.LocalFolder(id=library_id, name=library_id, root=root))
+    return _LibraryIndex(files.LocalFolder(id=library_id, name=library_id, root=root, merge_group=merge_group))
 
 
 class LocalLibrary:
@@ -269,30 +295,95 @@ class LocalLibrary:
         member = getattr(user, "sub", None)
         administrator = getattr(user, "super_user", False) is True
         self.folders = files.folders(member, administrator)
+        self.aliases: dict[str, str] = {}
         self.items: dict[str, media.MediaServerItemDetail] = {}
         self.locations: dict[str, files.LocalFolder] = {}
         self.paths: dict[str, dict[str, Path]] = {}
         self.updated: dict[str, int] = {}
         self.watched: dict[str, int] = {}
         self.art: dict[str, Path] = {}
+        self._poster_roots: dict[str, Path] = {}
+        self.membership: dict[str, set[str]] = {}
+        self.sources: dict[str, files.LocalFolder] = {}
+        self._ratings: dict[str, list[str]] = {}
         generation = int(time.monotonic() // 60)
-        for folder in self.folders:
-            snapshot = _index(folder.id, folder.root).read(generation)
+        snapshots = [(folder, _index(folder.id, folder.root, folder.merge_group).read(generation))
+                     for folder in self.folders]
+        target = next((index.aliases[item_id] for _, index in snapshots
+                       if item_id and index.aliases.get(item_id)), item_id)
+        for folder, snapshot in snapshots:
             ratings = folder.allowed_ratings.get(member) if member is not None else None
             if ratings is not None and not administrator:
-                snapshot = snapshot.restricted(folder, ratings, item_id)
-            for key in ((item_id,) if item_id else snapshot.items.keys()):
-                if key not in snapshot.items:
-                    continue
-                self.items[key] = snapshot.items[key].model_copy()
-                self.locations[key] = folder
-                self.updated[key] = snapshot.updated[key]
-                if key in snapshot.art:
-                    self.art[key] = snapshot.art[key]
-                if key in snapshot.paths:
-                    self.paths[key] = snapshot.paths[key].copy()
+                self._ratings[folder.id] = ratings
+                snapshot = snapshot.restricted(folder, ratings, target)
+            self._include(folder, snapshot, target)
+        if not item_id and any(folder.merge_group for folder in self.folders):
+            self._count_children()
         if history:
             self._populate()
+
+    def _include(self, folder: files.LocalFolder, snapshot: _Index, target: str | None) -> None:
+        """
+        合并已授权目录。每个版本保留各自的根目录、转换权限和独立的版本编号。
+
+        :param folder: 本成员可见的目录
+        :param snapshot: 当前目录已过滤分级的快照
+        :param target: 资源请求只装载本条目的各个版本
+        """
+        for key in ((target,) if target else snapshot.items.keys()):
+            if key not in snapshot.items:
+                continue
+            self.membership.setdefault(key, set()).add(folder.id)
+            if previous := snapshot.previous.get(key):
+                self.aliases.update(dict.fromkeys(previous, key))
+                self.history.previous.setdefault(key, []).extend(previous)
+            if key not in self.items:
+                self.items[key] = snapshot.items[key].model_copy()
+                self.locations[key] = folder
+            self.updated[key] = max(snapshot.updated[key], self.updated.get(key, 0))
+            if key in snapshot.art and key not in self.art:
+                self.art[key] = snapshot.art[key]
+                self._poster_roots[key] = folder.root
+                self.items[key].poster = snapshot.items[key].poster
+            if key in snapshot.paths:
+                self.paths.setdefault(key, {}).update(snapshot.paths[key])
+                self.sources.update(dict.fromkeys(snapshot.paths[key], folder))
+
+    def _count_children(self) -> None:
+        """
+        同一剧集可跨目录补齐不同季，重复的不同版本不增加季集数量。
+        """
+        for item in self.items.values():
+            if item.item_type in ("Series", "Season"):
+                item.child_count = 0
+        for item in self.items.values():
+            if item.parent_id:
+                parent = self.items[item.parent_id]
+                parent.child_count = (parent.child_count or 0) + 1
+                if item.item_type == "Season":
+                    parent.season_count = parent.child_count
+
+    def source_folder(self, version: str) -> files.LocalFolder:
+        """
+        由源编号查找实际授权目录，同源转换沿用原始版本的权限。
+
+        :param version: 原画或兼容版本的编号
+        :return: 已对当前成员授权的目录
+        """
+        return self.sources[version.split("_", 1)[0]]
+
+    def permits_target(self, folder: files.LocalFolder, path: Path) -> bool:
+        """
+        本地 STRM 指向的文件也必须符合当前成员分级，避免目录内绕过。
+
+        :param folder: 指针文件的授权目录
+        :param path: 已解析的本地目标
+        :return: 是否允许读取
+        """
+        ratings = self._ratings.get(folder.id)
+        return (files.contained(folder.root, path) and path in files.inventory(folder.root)
+                and (ratings is None or files.rating_allowed(folder.root, path,
+                                                            {name.strip().casefold() for name in ratings if name.strip()})))
 
     def _populate(self) -> None:
         """
@@ -318,6 +409,21 @@ class LocalLibrary:
                         parent.unplayed_count = (parent.unplayed_count or 0) + int(not item.played)
                         parent.played = parent.unplayed_count == 0
 
+    def report(self, payload: media.MediaServerProgressReportRequest) -> bool:
+        """
+        合并作品仍需逐版本鉴权。已撤销的来源不能借助同组其他版本写入迟到的断点。
+
+        :param payload: 客户端回传的播放状态
+        :return: 仅当前版本与会话均有效时接受
+        """
+        item = self.require(payload.item_id)
+        source = payload.media_source_id or self.history.read(item.item_id).get("source")
+        if not isinstance(source, str) or source.split("_", 1)[0] not in self.paths.get(item.item_id, {}):
+            return False
+        if "_" in source and not self.source_folder(source).convert:
+            return False
+        return self.history.report(payload.model_copy(update={"item_id": item.item_id, "media_source_id": source}))
+
     def mark_played(self, item_id: str, played: bool) -> None:
         """
         整季或整剧操作仅更新本成员能访问的分集，父项状态在查询时重新汇总。
@@ -326,6 +432,7 @@ class LocalLibrary:
         :param played: 已观看标记
         """
         item = self.require(item_id)
+        item_id = item.item_id
         if item.can_play:
             self.history.played(item_id, played)
             return
@@ -341,7 +448,7 @@ class LocalLibrary:
         :return: 该库可用的筛选及排序方式
         """
         rows = [item for item in self.items.values() if not item.parent_id and
-                (not library_id or self.locations[item.item_id].id == library_id)]
+                (not library_id or library_id in self.membership[item.item_id])]
         return media.MediaServerFilterOptions(
             sort_options=["date_created", "name"], item_types=sorted({item.item_type for item in rows}),
             genres=sorted({genre for item in rows for genre in item.genres}),
@@ -356,6 +463,8 @@ class LocalLibrary:
         :return: 已授权条目
         """
         if item_id not in self.items:
+            item_id = self.aliases.get(item_id, item_id)
+        if item_id not in self.items:
             raise HTTPException(404, "媒体条目不可用")
         return self.items[item_id]
 
@@ -367,18 +476,22 @@ class LocalLibrary:
         :return: 包含当前所有可用版本的详情
         """
         item = self.require(item_id)
+        item_id = item.item_id
         item.media_sources = []
         for key, path in self.paths.get(item_id, {}).items():
-            if files.contained(self.locations[item_id].root, path):
+            folder = self.source_folder(key)
+            if files.contained(folder.root, path):
                 original_source = files.source(path, key)
+                if len(self.membership[item_id]) > 1:
+                    original_source.name = f"{folder.name} · {original_source.name or path.stem}"
                 if item.item_type == "Episode":
                     files.apply_detected_chapters(path, original_source)
                 item.media_sources.append(original_source)
         if item.media_sources:
             item.duration_ms = item.media_sources[0].duration_ms or item.duration_ms
             item.chapters = item.media_sources[0].chapters
-            if self.locations[item_id].convert:
-                for original in list(item.media_sources):
+            for original in list(item.media_sources):
+                if self.source_folder(original.id).convert:
                     for profile in self._profiles(item_id, original):
                         profile.name = f"{profile.name} · {original.name}"
                         item.media_sources.append(profile)
@@ -396,7 +509,7 @@ class LocalLibrary:
         if not any(profile.id.endswith("_720") for profile in profiles):
             return profiles
         path = self.paths[item_id][original.id]
-        root = self.locations[item_id].root
+        root = self.source_folder(original.id).root
         try:
             sidecars = sorted(candidate for candidate in path.parent.iterdir()
                               if candidate.suffix.lower() in {".srt", ".ass", ".ssa", ".vtt"}
@@ -421,7 +534,7 @@ class LocalLibrary:
         :param version: 可选文件或转换档位标识
         :return: 已授权的本地路径和版本
         """
-        self.require(item_id)
+        item_id = self.require(item_id).item_id
         if version:
             key = version.split("_", 1)[0]
             path = self.paths.get(item_id, {}).get(key)
@@ -432,7 +545,7 @@ class LocalLibrary:
             if version and version != source.id:
                 continue
             path = self.paths[item_id][source.id.split("_", 1)[0]]
-            if files.contained(self.locations[item_id].root, path):
+            if files.contained(self.source_folder(source.id).root, path):
                 return path, source
         raise HTTPException(404, "媒体版本不可用")
 
@@ -444,7 +557,7 @@ class LocalLibrary:
         """
         return [media.MediaServerLibrary(id=folder.id, item_id=folder.id, server=SERVER, server_type=_TYPE,
                                          name=folder.name, type="mixed", item_count=sum(
-                                             self.locations[item.item_id] == folder and not item.parent_id
+                                             folder.id in self.membership[item.item_id] and not item.parent_id
                                              for item in self.items.values())) for folder in self.folders]
 
     def browse(self, *, offset: int, limit: int, **query: Any) -> media.MediaServerBrowsePage:
@@ -456,6 +569,9 @@ class LocalLibrary:
         :param query: 库、类型、关键词和观看状态过滤参数
         :return: 浏览分页
         """
+        if query.get("parent_id"):
+            parent_id = query["parent_id"]
+            query["parent_id"] = self.aliases.get(parent_id, parent_id)
         rows = [item for item in self.items.values() if self._matches(item, query)]
         if query.get("parent_id"):
             rows.sort(key=lambda item: (item.season_number or 0, item.episode_number or 0))
@@ -482,7 +598,7 @@ class LocalLibrary:
         played = query.get("played_filter")
         return all((
             item.parent_id == (query.get("parent_id") or None),
-            not library or self.locations[item.item_id].id == library,
+            not library or library in self.membership[item.item_id],
             not kinds[0] or item.item_type.casefold() in kinds,
             not query.get("year") or str(query["year"]) == str(item.year),
             not query.get("genre") or query["genre"] in item.genres,
@@ -523,6 +639,7 @@ class LocalLibrary:
         """
         path, source = self.select(item_id, version)
         item = self.require(item_id)
+        item_id = item.item_id
         query = {"itemid": item_id, "server": SERVER, "media_source_id": source.id}
         url = str(request.url_for("stream_item_content").include_query_params(**query))
         subtitles = [] if source.id in self.burns else _subtitle_tracks(item_id, path, request, SERVER)
@@ -555,9 +672,9 @@ class LocalLibrary:
         :param track: 字幕文件名
         :return: 字幕文件流
         """
-        path, _ = self.select(item_id, request.query_params.get("media_source_id"))
+        path, source = self.select(item_id, request.query_params.get("media_source_id"))
         subtitle = _find_subtitle_path(path, track)
-        if not files.contained(self.locations[item_id].root, subtitle):
+        if not files.contained(self.source_folder(source.id).root, subtitle):
             raise HTTPException(404, "字幕不可用")
         return _file_stream_response(subtitle, request.headers.get("range"))
 
@@ -571,8 +688,9 @@ class LocalLibrary:
         :return: 限宽的预览图
         """
         if index == -1:
+            item_id = self.require(item_id).item_id
             poster = self.art.get(item_id)
-            if not poster or not files.contained(self.locations[item_id].root, poster):
+            if not poster or not files.contained(self._poster_roots[item_id], poster):
                 raise HTTPException(404, "无海报")
             return _file_stream_response(poster, request.headers.get("range"))
         path, source = self.select(item_id, request.query_params.get("media_source_id"))
@@ -614,7 +732,7 @@ class LocalLibrary:
         elif quality is not None:
             raise HTTPException(404, "当前版本不支持自适应码率")
         burn = self.burns.get(source.id)
-        if burn and not files.contained(self.locations[item_id].root, burn.path):
+        if burn and not files.contained(self.source_folder(source.id).root, burn.path):
             raise HTTPException(404, "字幕不可用")
         try:
             points = files.boundaries(path, path.stat().st_mtime_ns, duration, mode in ("aac", "remux"))
@@ -697,7 +815,7 @@ def local_response(request: Request, user: TokenPayload, item_id: str, version: 
         if kind == "remote":
             return _remote_stream_response(str(target), request.headers.get("range"), set(), head_only=request.method == "HEAD")
         path = Path(target)
-        folder = library.locations[item_id]
-        if path not in files.inventory(folder.root) or not files.contained(folder.root, path):
+        folder = library.source_folder(source.id)
+        if not library.permits_target(folder, path):
             raise HTTPException(404, "未授权的 STRM 目标")
     return _file_stream_response(path, request.headers.get("range"), head_only=request.method == "HEAD")
