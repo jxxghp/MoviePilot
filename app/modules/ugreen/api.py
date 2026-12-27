@@ -799,12 +799,12 @@ class Api:
         )
         return dict(result.data) if result.success and isinstance(result.data, Mapping) else None
 
-    def scan(self, media_lib_set_id: Union[str, int], scan_type: int = 2, op_type: int = 2) -> bool:
+    def scan(self, media_lib_set_id: Union[str, int], scan_type: int = 1, op_type: int = 2) -> bool:
         """
         触发媒体库扫描。
 
         :param media_lib_set_id: 要扫描的媒体库集合标识
-        :param scan_type: 1 扫描新建和修改，2 补充缺失，3 覆盖扫描，默认 2
+        :param scan_type: 1 扫描新建和修改，2 扫描全部并补充缺失，3 完整覆盖扫描，默认 1
         :param op_type: 服务端操作类型，默认使用网页端的 2
         :return: 扫描请求业务成功时返回 True，否则 False；不等待扫描完成
         """

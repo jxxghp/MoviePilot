@@ -166,7 +166,7 @@ class Ugreen:
     _libraries: dict[str, dict[str, Any]] = {}
     _library_paths: dict[str, list[str]] = {}
     _sync_libraries: List[str] = []
-    _scan_type: int = 2
+    _scan_type: int = 1
     _verify_ssl: bool = True
     _connection_mode: str = INTERNAL_CONNECTION_MODE
     _explicit_mode: bool = False
@@ -197,7 +197,7 @@ class Ugreen:
         :param password: 登录密码
         :param play_host: 用于播放跳转和远程图片的外网地址
         :param sync_libraries: 同步范围内的媒体库标识，空列表或包含 all 表示不限制
-        :param scan_mode: 扫描模式名称或编号，缺省使用补充缺失模式
+        :param scan_mode: 扫描模式名称或编号，缺省使用新添加和修改模式
         :param scan_type: 显式扫描类型编号 1、2 或 3，优先于 scan_mode
         :param verify_ssl: 是否验证证书；None 或无法识别的值默认启用
         :param mode: 连接模式，支持 internal 和 media_service 及兼容别名；无有效显式值时按端口识别
@@ -214,7 +214,8 @@ class Ugreen:
         self._connection_mode = self.__resolve_connection_mode(host, mode)
         self._sync_libraries = sync_libraries or []
         # 绿联媒体库扫描模式：
-        # 1 新添加和修改、2 补充缺失、3 覆盖扫描
+        # 1 新添加和修改（仅处理新增/变动内容）、2 补充缺失（遍历全库）、3 覆盖扫描（遍历全库）
+        # 入库自动刷新默认使用 1，避免遍历整个媒体库刷新无关条目的时间戳。
         self._scan_type = self.__resolve_scan_type(scan_mode=scan_mode, scan_type=scan_type)
         # HTTPS 证书校验开关：默认开启，仅兼容自签证书等场景下可关闭。
         self._verify_ssl = self.__resolve_verify_ssl(verify_ssl)
@@ -1078,7 +1079,7 @@ class Ugreen:
             "replace": 3,
             "scan_override": 3,
         }
-        return mode_map.get(mode, 2)
+        return mode_map.get(mode, 1)
 
     @staticmethod
     def __resolve_verify_ssl(verify_ssl: Optional[Union[bool, str, int]]) -> bool:
