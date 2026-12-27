@@ -22,6 +22,117 @@ if TYPE_CHECKING:
 # 本进程隔离出的临时 CONFIG_DIR，兼作幂等标记
 _isolated_config_dir: Optional[str] = None
 
+# 显式放行外部数据库或既有部署配置目录的环境变量开关
+ALLOW_EXTERNAL_DB_ENV = "MP_TEST_ALLOW_EXTERNAL_DB"
+_DEPLOYMENT_CONFIG_MARKERS = ("app.env", "user.db")
+_SAFE_DB_TYPES = frozenset({"sqlite"})
+
+
+def _allow_external_db() -> bool:
+    """
+    判断当前进程是否显式允许测试连接外部数据库或既有部署配置目录。
+
+    :return: 仅当 MP_TEST_ALLOW_EXTERNAL_DB 为 1/true/yes/on 时返回 True
+    """
+    value = (os.environ.get(ALLOW_EXTERNAL_DB_ENV) or "").strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
+def _temp_roots() -> tuple[Path, ...]:
+    """
+    返回视为测试临时目录的根路径集合。
+
+    :return: 去重后的绝对路径元组
+    """
+    roots = [Path(tempfile.gettempdir()).resolve()]
+    for env_name in ("RUNNER_TEMP", "TMPDIR", "TEMP", "TMP"):
+        raw = (os.environ.get(env_name) or "").strip()
+        if raw:
+            roots.append(Path(raw).expanduser().resolve())
+    if os.name == "posix":
+        roots.append(Path("/tmp").resolve())
+    return tuple(dict.fromkeys(roots))
+
+
+def _deployment_config_roots() -> tuple[Path, ...]:
+    """
+    返回应用默认部署配置目录，不导入 app.runtime.config。
+
+    :return: 去重后的默认部署配置目录绝对路径元组
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    roots = [
+        (repo_root / "config").resolve(),
+        (Path(sys.executable).resolve().parent / "config").resolve(),
+    ]
+    if os.name == "posix":
+        roots.append(Path("/config").resolve())
+    return tuple(dict.fromkeys(roots))
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    """
+    判断 path 是否等于 root 或位于其子目录内。
+
+    :param path: 待检测的绝对路径
+    :param root: 目标根路径
+    :return: 在 root 目录树内返回 True，否则返回 False
+    """
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_deployment_config_dir(config_dir: str) -> bool:
+    """
+    判断给定的 CONFIG_DIR 是否指向真实部署配置目录。
+
+    同时覆盖容器默认目录 `/config`、源码或冻结程序默认 `config` 目录、指向这些目录的软链接，
+    以及位于临时目录之外且已包含 `app.env` 或 `user.db` 的持久化配置目录。
+
+    :param config_dir: 环境变量中的 CONFIG_DIR 路径文本
+    :return: 命中部署目录特征时返回 True
+    """
+    if config_dir.replace("\\", "/").rstrip("/") == "/config":
+        return True
+    resolved = Path(config_dir).expanduser().resolve()
+    if any(_is_within(resolved, root) for root in _deployment_config_roots()):
+        return True
+    if any(_is_within(resolved, root) for root in _temp_roots()):
+        return False
+    return any((resolved / marker).exists() for marker in _DEPLOYMENT_CONFIG_MARKERS)
+
+
+def _validate_test_isolation_env(existing_config_dir: Optional[str]) -> None:
+    """
+    在导入应用配置或建库前校验当前进程环境不会误连真实部署库。
+
+    当检测到 `CONFIG_DIR` 指向部署配置目录，或继承了非 SQLite `DB_TYPE` 时立即抛出
+    RuntimeError，除非显式设置 `MP_TEST_ALLOW_EXTERNAL_DB=1`。
+
+    :param existing_config_dir: 环境变量中已设置的 CONFIG_DIR（未设置时为 None）
+    :raises RuntimeError: 检测到未隔离的部署配置目录或外部数据库配置
+    """
+    if _allow_external_db():
+        return
+    reasons: list[str] = []
+    if existing_config_dir and _is_deployment_config_dir(existing_config_dir):
+        reasons.append(f"CONFIG_DIR={existing_config_dir!r} 指向真实部署配置目录")
+    db_type = (os.environ.get("DB_TYPE") or "").strip().lower()
+    if db_type and db_type not in _SAFE_DB_TYPES:
+        host = (os.environ.get("DB_POSTGRESQL_HOST") or "").strip()
+        suffix = f" (DB_POSTGRESQL_HOST={host!r})" if host else ""
+        reasons.append(f"DB_TYPE={os.environ['DB_TYPE']!r}{suffix} 指向外部数据库")
+    if reasons:
+        detail = "；".join(reasons)
+        raise RuntimeError(
+            f"拒绝在未隔离的部署环境中启动测试引导：{detail}。"
+            "请清除上述外部环境变量或将 CONFIG_DIR 指向独立临时目录后重试；"
+            f"如确需针对外部环境运行测试，请显式设置 {ALLOW_EXTERNAL_DB_ENV}=1。"
+        )
+
 
 class _SitesHelperStub:
     """
@@ -114,15 +225,18 @@ def isolate_config_dir() -> str:
     为测试设置进程私有配置目录，重复调用返回首次选择的目录。
 
     必须早于任何会导入 app.runtime.config 的操作，因为配置对象首次创建后不会随环境变量更新。
-    调用方已设置 CONFIG_DIR 时直接复用，不验证或清理该目录，调用方必须确保它与真实配置隔离。
-    仅对本函数新建的临时目录注册退出清理。
+    首次初始化前会校验进程环境：若继承的 CONFIG_DIR 指向真实部署配置目录，或继承了非 SQLite
+    DB_TYPE，除非显式设置 MP_TEST_ALLOW_EXTERNAL_DB=1，否则直接报错。
+    调用方已设置合法的隔离 CONFIG_DIR 时直接复用，仅对本函数新建的临时目录注册退出清理。
 
-    :return: 实际使用的 CONFIG_DIR 文本；已有环境变量原样返回，新建目录为绝对路径
+    :return: 实际使用的 CONFIG_DIR 文本；已有合法环境变量原样返回，新建目录为绝对路径
+    :raises RuntimeError: 检测到部署配置目录或外部数据库环境变量且未显式放行
     """
     global _isolated_config_dir
     if _isolated_config_dir is not None:
         return _isolated_config_dir
-    existing = os.environ.get("CONFIG_DIR")
+    existing = (os.environ.get("CONFIG_DIR") or "").strip() or None
+    _validate_test_isolation_env(existing)
     if existing:
         _isolated_config_dir = existing
         return existing
