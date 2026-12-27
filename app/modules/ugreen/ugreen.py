@@ -1927,6 +1927,9 @@ class Ugreen:
             image_api_key=True,
             is_user_token=True,
             play_url_builder=lambda _: self.__build_root_url(),
+            # 绿联媒体库服务不支持 BoxSet 类型，默认类型需去掉 BoxSet，
+            # 否则带 ParentId 的浏览请求会因类型不识别而返回空。
+            default_item_types="Movie,Series,MusicAlbum",
         )
 
     def browse_items(

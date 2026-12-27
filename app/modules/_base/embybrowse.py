@@ -121,6 +121,7 @@ class EmbyBrowseConfig:
     image_api_key: bool = True
     play_url_builder: Optional[Callable[[str], Optional[str]]] = None
     is_user_token: bool = False
+    default_item_types: Optional[str] = None
 
 
 # 完播判定阈值：播放进度达到 90% 时自动触发已看标记
@@ -815,14 +816,16 @@ def _browse_query_params(
     keyword: Optional[str],
     sort_by: Optional[str],
     sort_order: Optional[str],
+    default_types: Optional[str] = None,
 ) -> dict[str, Optional[str]]:
     """
     为名称索引和海报生成相同的范围、筛选及排序参数。
 
+    :param default_types: 未指定 item_type 时使用的上游类型列表；空值回退到 Emby 系通用默认
     :return: 上游用户条目接口的查询参数
     """
-    default_types = "Movie,Series,MusicAlbum,BoxSet,Episode" if parent_id else "Movie,Series,MusicAlbum,BoxSet"
-    resolved_types = _ITEM_TYPE_MAP.get(str(item_type or "").strip().casefold()) or item_type or default_types
+    fallback_types = default_types or ("Movie,Series,MusicAlbum,BoxSet,Episode" if parent_id else "Movie,Series,MusicAlbum,BoxSet")
+    resolved_types = _ITEM_TYPE_MAP.get(str(item_type or "").strip().casefold()) or item_type or fallback_types
     sort_key = (sort_by or "date_created").strip().casefold()
     default_order = "asc" if sort_key == "name" else "desc"
     filters = "IsPlayed" if played_filter == "played" else "IsUnplayed" if played_filter == "unplayed" else None
@@ -855,6 +858,7 @@ def emby_browse_names(
     params = _browse_query_params(
         library_id=query.library_id, parent_id=None, item_type=query.item_type, genre=query.genre, year=query.year,
         played_filter=query.played_filter, keyword=query.keyword, sort_by="name", sort_order=query.sort_order,
+        default_types=cfg.default_item_types,
     )
     params.update({"EnableImages": "false", "EnableUserData": "false"})
     url = f"{cfg.host}{cfg.api_prefix}Users/{cfg.user_id}/Items"
@@ -918,6 +922,7 @@ def emby_browse_items(
             **_browse_query_params(
                 library_id=library_id, parent_id=parent_id, item_type=item_type, genre=genre, year=year,
                 played_filter=played_filter, keyword=keyword, sort_by=sort_by, sort_order=sort_order,
+                default_types=cfg.default_item_types,
             ),
             "Fields": _BROWSE_FIELDS,
             "EnableUserData": "true",
