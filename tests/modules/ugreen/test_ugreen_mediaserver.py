@@ -838,6 +838,35 @@ def test_media_service_browse_config_prepends_emby_prefix():
     assert cfg.api_prefix == ""
 
 
+def test_media_service_latest_sorts_by_date_created_locally():
+    """
+    绿联忽略 SortBy/SortOrder，最新入库需多取候选集后按 DateCreated 本地倒序。
+    """
+    ugreen, media_api = _build_media_service()
+    calls: list[dict] = []
+
+    def _items(**kwargs: object) -> dict:
+        """返回绿联固定乱序的条目，DateCreated 与顺序无关。"""
+        calls.append(dict(kwargs))
+        return {
+            "Items": [
+                {"Id": "old", "Name": "老片", "Type": "Movie", "DateCreated": "2026-01-01T00:00:00Z"},
+                {"Id": "undated", "Name": "无日期", "Type": "Movie"},
+                {"Id": "newest", "Name": "最新", "Type": "Series", "DateCreated": "2026-12-21T15:24:29Z"},
+                {"Id": "middle", "Name": "中间", "Type": "Movie", "DateCreated": "2026-06-01T00:00:00Z"},
+            ],
+            "TotalRecordCount": 4,
+        }
+
+    with patch.object(media_api, "items", side_effect=_items):
+        latest = ugreen.get_latest(num=2)
+
+    assert calls[0]["limit"] >= 200
+    assert "DateCreated" in str(calls[0]["fields"])
+    assert latest is not None
+    assert [item.item_id for item in latest] == ["newest", "middle"]
+
+
 class _DashboardRepository:
     """
     Dashboard 汇总测试使用的零增量历史仓储。
