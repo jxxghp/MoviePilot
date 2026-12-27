@@ -246,6 +246,11 @@ _RSS_HTML_TAG_BADGE_RE = re.compile(
     r"""<span\b[^>]*class=["'](?:[^"']*[\s_-])?(?:tag|tags|label|labels|badge)(?:[\s_-][^"']*)?["'][^>]*>([^<]{1,40})</span>""",
     re.IGNORECASE,
 )
+# 指向影视资料站的链接，站点常以此输出评分来源徽章，文字仅为「TMDB」「豆瓣」等来源名。
+_RSS_MEDIA_LINK_RE = re.compile(
+    r"""<a\b[^>]*\bhref=["']https?://(?:[\w-]+\.)*(?:themoviedb\.org|douban\.com|imdb\.com|bgm\.tv|thetvdb\.com)[/"'][^>]*>.*?</a>""",
+    re.IGNORECASE | re.DOTALL,
+)
 _RSS_SUBTITLE_LINE_RE = re.compile(r"^\s*(?:副标题|副標題|subtitle)\s*[:：]\s*(.+)$", re.IGNORECASE | re.MULTILINE)
 _RSS_TAGS_LINE_RE = re.compile(r"^\s*(?:标签|標籤|tags?)\s*[:：]\s*(.+)$", re.IGNORECASE | re.MULTILINE)
 
@@ -393,6 +398,17 @@ def _is_rich_rss_description(raw_text: str) -> bool:
     return len(" ".join(non_empty_lines)) > _RSS_MAX_SUBTITLE_LENGTH
 
 
+def _has_only_media_links(raw_text: str) -> bool:
+    """
+    判断 RSS 描述是否只由影视资料站链接及分隔符组成，不含任何副标题正文。
+
+    :param raw_text: RSS 条目的原始描述文本
+    :return: 存在资料站链接且移除后没有剩余文字时为 True
+    """
+    remaining, count = _RSS_MEDIA_LINK_RE.subn(" ", raw_text)
+    return count > 0 and re.search(r"\w", html.unescape(_RSS_HTML_TAG_RE.sub(" ", remaining))) is None
+
+
 def _extract_description_metadata(
     raw_description: str,
     *,
@@ -414,6 +430,9 @@ def _extract_description_metadata(
         subtitle = _clean_rss_subtitle_text(subtitle_match.group(1)) if subtitle_match else None
         line_labels = _normalize_label_tokens(_RSS_TAGS_LINE_RE.findall(plain_lines))
         return subtitle, _normalize_label_tokens([badge_labels, line_labels])
+
+    if _has_only_media_links(raw_description):
+        return None, badge_labels
 
     subtitle = _clean_rss_subtitle_text(raw_description)
     if subtitle and title and subtitle == " ".join(title.split()):
