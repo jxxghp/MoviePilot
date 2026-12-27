@@ -228,6 +228,45 @@ def source(path: Path, source_id: str) -> MediaServerMediaSource:
     return info
 
 
+@lru_cache(maxsize=4)
+def _ffmpeg_capabilities(binary: str, stamp: int) -> frozenset[str]:
+    """
+    读取当前可执行文件编入的编码器和滤镜。替换程序后自动重新检查。
+
+    :param binary: 已定位的 FFmpeg 路径
+    :param stamp: 程序最后修改时间
+    :return: 可用于兼容播放的能力名称
+    """
+    del stamp
+    names = set()
+    with _SLOTS:
+        for option in ("-encoders", "-filters"):
+            result = subprocess.run(
+                [binary, "-nostdin", "-hide_banner", option], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, check=True, timeout=5,
+            )
+            for line in result.stdout.decode("utf-8", errors="replace").splitlines():
+                columns = line.split()
+                if len(columns) > 1:
+                    names.add(columns[1])
+    return frozenset(names)
+
+
+def conversion_capabilities() -> frozenset[str]:
+    """
+    探测失败时只保留直接播放，不对客户端承诺不能生成的格式。
+
+    :return: 当前服务器可以使用的编码器和滤镜
+    """
+    binary = shutil.which("ffmpeg")
+    if not binary:
+        return frozenset()
+    try:
+        return _ffmpeg_capabilities(binary, Path(binary).stat().st_mtime_ns)
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+
+
 def compatible(original: MediaServerMediaSource) -> list[MediaServerMediaSource]:
     """
     为可转换视频列出副本，原画始终在前。保留原视频的版本只针对普通 H.264。
@@ -236,15 +275,24 @@ def compatible(original: MediaServerMediaSource) -> list[MediaServerMediaSource]
     :return: 可按需生成的兼容版本
     """
     video = next((track for track in original.streams if track.type == "video"), None)
-    if not video or not 0 < (original.duration_ms or 0) <= 43200000 or not shutil.which("ffmpeg"):
+    if not video or not 0 < (original.duration_ms or 0) <= 43200000:
         return []
-    options = [("720", "兼容 720p · H.264 + AAC")]
+    features = conversion_capabilities()
+    if not features:
+        return []
     audio = next((track for track in original.streams if track.type == "audio"), None)
-    if video.codec == "h264" and video.video_range not in {"HLG", "PQ"} and 0 < (original.bitrate or 0) < 16000000:
-        if audio and audio.codec != "aac":
-            options.insert(0, ("aac", "保留视频 · AAC 音频"))
-        else:
-            options.insert(0, ("remux", "仅转换封装 · 保留音画"))
+    options: list[tuple[str, str]] = []
+    hdr = video.video_range in {"HLG", "PQ"}
+    if video.codec == "h264" and not hdr and 0 < (original.bitrate or 0) < 16000000:
+        if not audio or audio.codec == "aac":
+            options.append(("remux", "仅转换封装 · 保留音画"))
+        elif "aac" in features:
+            options.append(("aac", "保留视频 · AAC 音频"))
+    required = {"libx264", "scale", "format", "aac"}
+    if hdr:
+        required.update({"zscale", "tonemap"})
+    if required <= features:
+        options.append(("720", "兼容 720p · H.264 + AAC"))
     return [MediaServerMediaSource(id=f"{original.id}_{profile}", name=name, container="hls",
                                    duration_ms=original.duration_ms, chapters=original.chapters)
             for profile, name in options]

@@ -45,7 +45,8 @@ def home(tmp_path, monkeypatch):
                              set=lambda user, key, value: store.update({(user, key): value}))
     monkeypatch.setattr(localwatch, "get_configured_user_configuration", lambda: config)
     monkeypatch.setattr(files, "get_runtime_setting", lambda _: tmp_path)
-    monkeypatch.setattr(files.shutil, "which", lambda *_args, **_kwargs: "ffmpeg")
+    monkeypatch.setattr(files, "conversion_capabilities", lambda: frozenset(
+        {"libx264", "scale", "format", "aac", "zscale", "tonemap"}))
     monkeypatch.setattr(files, "_probe", lambda *_: {
         "format": {"duration": "18.1", "bit_rate": "1800000"},
         "streams": [{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},

@@ -3,6 +3,7 @@
 """
 
 import json
+import os
 import subprocess
 from unittest.mock import Mock
 
@@ -24,7 +25,8 @@ def video(tmp_path, monkeypatch):
     path.write_bytes(b"fixture")
     runner = Mock()
     monkeypatch.setattr(files.subprocess, "run", runner)
-    monkeypatch.setattr(files.shutil, "which", lambda name: name)
+    monkeypatch.setattr(files, "conversion_capabilities", lambda: frozenset(
+        {"libx264", "scale", "format", "aac", "zscale", "tonemap"}))
     yield path, runner
     files.boundaries.cache_clear()
     files._probe.cache_clear()
@@ -127,3 +129,35 @@ def test_render_limits_and_timeline(video, mode):
     assert args[args.index("-c:a") + 1] == ("copy" if mode == "remux" else "aac")
     assert args[args.index("-c:v") + 1] == ("libx264" if mode == "720" else "copy")
     assert ("tonemap=" in " ".join(args)) == (mode == "720")
+
+
+def test_ffmpeg_build_features_control_hdr_profiles(tmp_path, monkeypatch):
+    """
+    最小 FFmpeg 无法色调映射时隐藏 HDR 档位，替换程序后重新校验可用滤镜。
+
+    :param tmp_path: 独立程序目录
+    :param monkeypatch: 模拟两种不同的服务器构建
+    """
+    binary = tmp_path / "ffmpeg"
+    binary.touch()
+    runner = Mock()
+    monkeypatch.setattr(files.subprocess, "run", runner)
+    monkeypatch.setattr(files.shutil, "which", lambda _: str(binary))
+    runner.return_value.stdout = b" V....D libx264\n A....D aac\n .. format\n .. scale\n .S tonemap\n"
+    video = files.MediaServerMediaStream(type="video", codec="hevc", video_range="PQ")
+    source = files.MediaServerMediaSource(id="fixture", duration_ms=12000, streams=[video])
+    try:
+        assert files.compatible(source) == []
+        video.video_range = "SDR"
+        assert [item.id for item in files.compatible(source)] == ["fixture_720"]
+        assert runner.call_count == 2
+        video.video_range = "HLG"
+        runner.return_value.stdout += b" .S zscale\n"
+        newer = binary.stat().st_mtime_ns + 2000000000
+
+        os.utime(binary, ns=(newer, newer))
+        assert [item.id for item in files.compatible(source)] == ["fixture_720"]
+        monkeypatch.setattr(files.shutil, "which", lambda _: None)
+        assert not files.compatible(source)
+    finally:
+        files._ffmpeg_capabilities.cache_clear()
