@@ -17,8 +17,8 @@ from app.api.dependencies.auth import get_auth_service
 from app.api.endpoints import tmdb as tmdb_endpoint
 from app.modules.themoviedb import TheMovieDbModule
 from app.modules.themoviedb.tmdbapi import TmdbApi
-from app.schemas.token import TokenPayload
 from app.schemas.tmdb import TmdbEpisode
+from app.schemas.token import TokenPayload
 
 GROUP_ID = "5ad0ec240e0a26303f00d84d"
 
