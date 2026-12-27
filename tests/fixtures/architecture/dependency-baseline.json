@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11765,
-  "edge_sha256": "6def81a5cf5305c4155b4c2f98883d5938fa279ba49877b010475bcbf78383a3",
+  "edge_count": 11757,
+  "edge_sha256": "21514dc6ada8cfc51fcbe9568638c03454fd826899962da072b677c40cd240e2",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -2871,10 +2871,6 @@
     "app.api.endpoints.github -> app.schemas",
     "app.api.endpoints.github -> app.schemas.github",
     "app.api.endpoints.github -> app.schemas.response",
-    "app.api.endpoints.history -> app.adapters",
-    "app.api.endpoints.history -> app.adapters.web",
-    "app.api.endpoints.history -> app.adapters.web.security",
-    "app.api.endpoints.history -> app.adapters.web.security.access",
     "app.api.endpoints.history -> app.agent",
     "app.api.endpoints.history -> app.agent.contracts",
     "app.api.endpoints.history -> app.agent.prompt",
@@ -3341,10 +3337,6 @@
     "app.api.endpoints.plugintarget -> app.schemas.exception",
     "app.api.endpoints.plugintarget -> app.schemas.plugin",
     "app.api.endpoints.plugintarget -> app.schemas.response",
-    "app.api.endpoints.recommend -> app.adapters",
-    "app.api.endpoints.recommend -> app.adapters.web",
-    "app.api.endpoints.recommend -> app.adapters.web.security",
-    "app.api.endpoints.recommend -> app.adapters.web.security.access",
     "app.api.endpoints.recommend -> app.api",
     "app.api.endpoints.recommend -> app.api.dependencies",
     "app.api.endpoints.recommend -> app.api.dependencies.auth",

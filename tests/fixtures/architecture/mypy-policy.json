@@ -544,8 +544,8 @@
       "codes": [
         "assignment"
       ],
-      "fingerprint": "ed2e2a56d57aabca69b5a5778313547b43d081b1d98757758797c34aa5fb9f42",
-      "statement": "@router.get('/', summary='查询所有订阅', response_model=List[_SchemaSubscribe], openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True})\nasync def read_subscribes(response: Response=None, query: SubscriptionQueryService=Depends(get_subscription_query_service), status_service: SubscriptionExecutionStatusService=Depends(get_subscription_execution_status_service), current_user: ApiPrincipal=Depends(get_current_active_user_async), page: CompatiblePageParam=None, count: CompatibleCountParam=None) -> Any:",
+      "fingerprint": "ae7eebc73d36f370d776cc0fee1aa5269cd8931d6a7da3894cc361bfc6777742",
+      "statement": "@router.get('/', summary='查询所有订阅', response_model=List[_SchemaSubscribe], openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True})\nasync def read_subscribes(response: Response=None, query: SubscriptionQueryService=Depends(get_subscription_query_service), status_service: SubscriptionExecutionStatusService=Depends(get_subscription_execution_status_service), current_user: ApiPrincipal=Depends(require_web_operation_async('subscription.list')), page: CompatiblePageParam=None, count: CompatibleCountParam=None) -> Any:",
       "reason": "fastapi-response-default"
     },
     {
@@ -554,8 +554,8 @@
       "codes": [
         "assignment"
       ],
-      "fingerprint": "c31b6cd8ff4195705e72c8c0d7c4a51ece77426c26fecc7e3f5c1369a34e045e",
-      "statement": "@router.get('/user/{username}', summary='用户订阅', response_model=List[_SchemaSubscribe], openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True})\nasync def user_subscribes(username: str, response: Response=None, query: SubscriptionQueryService=Depends(get_subscription_query_service), status_service: SubscriptionExecutionStatusService=Depends(get_subscription_execution_status_service), current_user: ApiPrincipal=Depends(get_current_active_user_async), page: CompatiblePageParam=None, count: CompatibleCountParam=None) -> Any:",
+      "fingerprint": "62796e28696a14edd271ddf7b6f69b58de664dc84c7dbe041c6d63b45195d346",
+      "statement": "@router.get('/user/{username}', summary='用户订阅', response_model=List[_SchemaSubscribe], openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True})\nasync def user_subscribes(username: str, response: Response=None, query: SubscriptionQueryService=Depends(get_subscription_query_service), status_service: SubscriptionExecutionStatusService=Depends(get_subscription_execution_status_service), current_user: ApiPrincipal=Depends(require_web_operation_async('subscription.user.list')), page: CompatiblePageParam=None, count: CompatibleCountParam=None) -> Any:",
       "reason": "fastapi-response-default"
     },
     {

@@ -44,6 +44,7 @@ from app.api.endpoints import system as system_endpoint
 from app.api.endpoints import transfer as transfer_endpoint
 from app.api.endpoints import user as user_endpoint
 from app.application.security.token import decode_access_token
+from app.domain.authorization import authorize_web_operation
 from app.schemas.site import Site
 from app.schemas.token import TokenPayload
 from app.schemas.transfer import ManualTransferItem
@@ -115,13 +116,13 @@ def test_system_public_read_endpoints_require_active_user():
 
 def test_rule_query_and_mutation_endpoints_keep_separate_permissions():
     """
-    规则查询允许活动用户，规则定义修改仍只允许管理员。
+    规则查询按过滤规则操作权限放行，规则定义修改仍只允许管理员。
     """
-    read_endpoints = [
-        rule_endpoint.query_builtin_rules,
-        rule_endpoint.query_custom_rules,
-        rule_endpoint.query_rule_groups,
-    ]
+    read_endpoints = {
+        rule_endpoint.query_builtin_rules: "filter.builtin",
+        rule_endpoint.query_custom_rules: "filter.custom",
+        rule_endpoint.query_rule_groups: "filter.groups",
+    }
     mutation_endpoints = [
         rule_endpoint.add_custom_rule,
         rule_endpoint.reorder_custom_rules,
@@ -133,10 +134,34 @@ def test_rule_query_and_mutation_endpoints_keep_separate_permissions():
         rule_endpoint.delete_rule_group,
     ]
 
-    for endpoint in read_endpoints:
-        assert _dependency_of(endpoint, "_") is get_current_active_user_async
+    for endpoint, operation_id in read_endpoints.items():
+        dependency = _dependency_of(endpoint, "_")
+        assert operation_id in {
+            cell.cell_contents for cell in dependency.__closure__ or () if isinstance(cell.cell_contents, str)
+        }
     for endpoint in mutation_endpoints:
         assert _dependency_of(endpoint, "_") is get_current_active_superuser_async
+
+
+def test_manage_accounts_can_read_metadata_and_workflow_rule_groups():
+    """
+    受托管理入口需要读取媒体元数据目录，工作流需要读取过滤规则组。
+    """
+    manage_permissions = {"manage": True, "features": {}}
+    for operation_id in (
+        "media.search",
+        "media.sources",
+        "media.episode_groups",
+        "media.episode_group.seasons",
+        "media.seasons",
+        "music.album.get",
+    ):
+        allowed, _ = authorize_web_operation(False, manage_permissions, operation_id)
+        assert allowed, operation_id
+    assert authorize_web_operation(False, manage_permissions, "filter.groups")[0]
+    assert not authorize_web_operation(
+        False, {"manage": True, "features": {"manage.workflow": False}}, "filter.groups"
+    )[0]
 
 
 def test_rule_group_mutation_routes_accept_slashes_in_group_names():
@@ -219,6 +244,28 @@ def test_global_mutations_and_agent_file_access_keep_privilege_boundaries():
     assert _dependency_of(subscribe_endpoint.unfollow_subscriber, "_") is get_current_active_manage_user_async
     assert _dependency_of(message_endpoint.clear_notification_message, "_") is get_current_active_superuser
     assert _dependency_of(agent_endpoint.download_web_agent_file, "token_payload") is require_agent_resource_access
+
+
+def test_subscription_share_endpoints_require_share_feature():
+    """
+    订阅分享链路按 subscribe.share 操作权限校验，不能只凭登录令牌访问。
+    """
+    for endpoint, parameter, operation in (
+        (subscribe_endpoint.popular_subscribes, "_", "subscription.popular"),
+        (subscribe_endpoint.subscribe_shares, "_", "subscription.shares"),
+        (subscribe_endpoint.subscribe_share_statistics, "_", "subscription.share.statistics"),
+        (subscribe_endpoint.subscribe_share, "current_user", "subscription.share"),
+        (subscribe_endpoint.subscribe_fork, "current_user", "subscription.fork"),
+    ):
+        dependency = _dependency_of(endpoint, parameter)
+        captured = set()
+        for cell in dependency.__closure__ or ():
+            content = cell.cell_contents
+            if isinstance(content, str):
+                captured.add(content)
+            elif isinstance(content, (list, tuple, set)):
+                captured.update(item for item in content if isinstance(item, str))
+        assert operation in captured, endpoint.__name__
 
 
 @pytest.mark.parametrize(("feature", "endpoints"), [
@@ -774,38 +821,183 @@ def test_upload_avatar_returns_filename_in_data(monkeypatch):
     assert fake_user.values == {"avatar": "data:image/ico;base64,YXZhdGFy"}
 
 
-def test_legacy_recommend_endpoints_use_web_operation_permission():
+@pytest.mark.parametrize("route", recommend_endpoint.router.routes, ids=lambda route: route.path)
+def test_recommend_endpoints_use_web_operation_permission(route):
     """
-    旧版推荐榜单接口统一按推荐、探索或工作流功能权限校验，避免仅凭登录令牌直连。
+    推荐与探索共用榜单，工作流只读来源目录，Agent 入口仍仅接受推荐权限。
     """
-    legacy_routes = [route for route in recommend_endpoint.router.routes if route.path != "/agent"]
-    assert len(legacy_routes) == 16
-    checks = [_dependency_of(route.endpoint, "_") for route in legacy_routes]
-    assert all(check is not verify_token for check in checks)
+    check = _dependency_of(route.endpoint, "_")
+    assert check is not verify_token
+    token = TokenPayload(sub=7)
+    user = SimpleNamespace(is_active=True, is_superuser=False, permissions={})
+    service = SimpleNamespace(get_user_by_id=lambda user_id: user)
 
-    token = SimpleNamespace(agent_authorization_id=None, agent_operation=None, sub=7)
-
-    def call(check, permissions, *, is_superuser=False):
-        """
-        按给定权限执行单个旧版推荐接口的操作校验。
-        """
-        user = SimpleNamespace(is_active=True, is_superuser=is_superuser, permissions=permissions)
-        return check(token, SimpleNamespace(get_user_by_id=lambda user_id: user))
-
-    for check in checks:
-        for permissions in (
-            {"discovery": True, "features": {"discovery.recommend": True, "discovery.explore": False}},
-            {"discovery": True, "features": {"discovery.recommend": False, "discovery.explore": True}},
-            {"manage": True, "features": {"manage.workflow": True}},
-        ):
-            assert call(check, permissions) is token
-        assert call(check, {}, is_superuser=True) is token
-
-        for permissions in (
-            {"search": True},
-            {"discovery": True, "features": {"discovery.recommend": False, "discovery.explore": False}},
-            {"manage": True, "features": {"manage.workflow": False}},
-        ):
+    for permissions, allowed in (
+        ({"discovery": True, "features": {"discovery.explore": False}}, True),
+        ({"discovery": True, "features": {"discovery.recommend": False}}, route.path != "/agent"),
+        ({"manage": True, "features": {"manage.workflow": True}}, route.path == "/source"),
+        ({"search": True}, False),
+        ({"discovery": True, "features": {"discovery.recommend": False, "discovery.explore": False}}, False),
+        ({"manage": True, "features": {"manage.workflow": False}}, False),
+    ):
+        user.permissions = permissions
+        if allowed:
+            assert check(token, service) is token
+        else:
             with pytest.raises(HTTPException) as denied:
-                call(check, permissions)
+                check(token, service)
             assert denied.value.status_code == 403
+
+    user.is_superuser = True
+    assert check(token, service) is token
+
+
+def _build_json_request(body: bytes) -> Request:
+    """
+    构造带 JSON 请求体的最小测试请求。
+    """
+    delivered = False
+
+    async def receive():
+        """
+        首次返回请求体，之后模拟连接断开。
+        """
+        nonlocal delivered
+        if delivered:
+            return {"type": "http.disconnect"}
+        delivered = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/v1/subscribe/",
+            "headers": [(b"host", b"testserver"), (b"content-type", b"application/json")],
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "client": ("testclient", 123),
+        },
+        receive,
+    )
+
+
+def test_is_web_operation_allowed_keeps_channel_and_web_boundaries():
+    """
+    操作判定区分超管、渠道能力范围与网页实时权限。
+    """
+    assert auth.is_web_operation_allowed(SimpleNamespace(is_superuser=True), "subscription.list") is True
+
+    channel = SimpleNamespace(is_superuser=False, authorization_id="auth-1", permissions={"subscribe": True})
+    assert auth.is_web_operation_allowed(channel, "subscription.list") is True
+    assert auth.is_web_operation_allowed(channel, "download.add") is False
+    assert auth.is_web_operation_allowed(channel, "media.search") is False
+    assert (
+        auth.is_web_operation_allowed(
+            SimpleNamespace(is_superuser=False, authorization_id="auth-2", permissions=None),
+            "subscription.list",
+        )
+        is False
+    )
+
+    web_user = SimpleNamespace(is_superuser=False, permissions={"subscribe": True})
+    assert auth.is_web_operation_allowed(web_user, "subscription.list") is True
+    assert (
+        auth.is_web_operation_allowed(SimpleNamespace(is_superuser=False, permissions={}), "subscription.list")
+        is False
+    )
+
+
+def test_require_operation_token_accepts_any_declared_operation():
+    """
+    同一路由声明多个受控操作时任一满足即可，未声明的操作仍拒绝。
+    """
+    with pytest.raises(ValueError):
+        auth.require_operation_token()
+
+    check = auth.require_operation_token("media.search", "media.person.search")
+    channel_token = SimpleNamespace(agent_authorization_id="auth-1", agent_operation="media.person.search", sub=None)
+    assert check(channel_token, SimpleNamespace()) is channel_token
+    with pytest.raises(HTTPException) as denied:
+        check(
+            SimpleNamespace(agent_authorization_id="auth-1", agent_operation="media.detail", sub=None),
+            SimpleNamespace(),
+        )
+    assert denied.value.status_code == 403
+
+    web_token = SimpleNamespace(agent_authorization_id=None, agent_operation=None, sub=5)
+    user = SimpleNamespace(is_active=True, is_superuser=False, permissions={"search": True})
+    assert check(web_token, SimpleNamespace(get_user_by_id=lambda user_id: user)) is web_token
+    with pytest.raises(HTTPException) as unauthorized:
+        check(web_token, SimpleNamespace(get_user_by_id=lambda user_id: None))
+    assert unauthorized.value.status_code == 401
+    forbidden_user = SimpleNamespace(is_active=True, is_superuser=False, permissions={})
+    with pytest.raises(HTTPException) as forbidden:
+        check(web_token, SimpleNamespace(get_user_by_id=lambda user_id: forbidden_user))
+    assert forbidden.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_require_web_permission_checks_category_and_feature():
+    """
+    分类权限守卫放行超管与渠道主体，普通账号按分类与功能开关复核。
+    """
+    check = auth.require_web_permission("subscribe", "subscribe.calendar")
+    channel = SimpleNamespace(authorization_id="auth-1")
+    assert await check(channel) is channel
+    superuser = SimpleNamespace(is_superuser=True, permissions=None)
+    assert await check(superuser) is superuser
+    allowed = SimpleNamespace(is_superuser=False, permissions={"subscribe": True})
+    assert await check(allowed) is allowed
+
+    for permissions in ({}, {"subscribe": True, "features": {"subscribe.calendar": False}}):
+        with pytest.raises(HTTPException) as denied:
+            await check(SimpleNamespace(is_superuser=False, permissions=permissions))
+        assert denied.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_read_request_media_type_returns_none_for_unknown_payloads():
+    """
+    请求体无法解析、非对象或类型字段非字符串时返回 None。
+    """
+    assert await auth._read_request_media_type(_build_json_request(b'{"type": "music"}')) == "music"
+    assert await auth._read_request_media_type(_build_json_request(b'{"type": 1}')) is None
+    assert await auth._read_request_media_type(_build_json_request(b'{"title": "x"}')) is None
+    assert await auth._read_request_media_type(_build_json_request(b'["movie"]')) is None
+    assert await auth._read_request_media_type(_build_json_request(b"{broken")) is None
+    assert await auth._read_request_media_type(_build_json_request(b"\xff\xfe")) is None
+
+
+@pytest.mark.asyncio
+async def test_require_subscribe_operation_uses_request_media_type():
+    """
+    订阅写入按请求体媒体类型复核功能开关，渠道主体沿用固定能力范围。
+    """
+    check = auth.require_subscribe_operation("subscription.add")
+    user = SimpleNamespace(
+        is_superuser=False,
+        permissions={"subscribe": True, "features": {"subscribe.movie": False, "subscribe.tv": True}},
+    )
+    assert await check(_build_json_request(b'{"type": "tv"}'), user) is user
+    with pytest.raises(HTTPException) as denied:
+        await check(_build_json_request(b'{"type": "movie"}'), user)
+    assert denied.value.status_code == 403
+    assert "电影订阅" in denied.value.detail
+
+    assert await check(_build_json_request(b"not-json"), user) is user
+    with pytest.raises(HTTPException) as forbidden:
+        await check(_build_json_request(b'{"type": "movie"}'), SimpleNamespace(is_superuser=False, permissions={}))
+    assert forbidden.value.status_code == 403
+
+    superuser = SimpleNamespace(is_superuser=True, permissions=None)
+    assert await check(_build_json_request(b'{"type": "movie"}'), superuser) is superuser
+
+    channel = SimpleNamespace(is_superuser=False, authorization_id="auth-1", permissions={"subscribe": True})
+    assert await check(_build_json_request(b'{"type": "movie"}'), channel) is channel
+    with pytest.raises(HTTPException) as channel_denied:
+        await check(
+            _build_json_request(b'{"type": "movie"}'),
+            SimpleNamespace(is_superuser=False, authorization_id="auth-2", permissions={"subscribe": False}),
+        )
+    assert channel_denied.value.status_code == 403

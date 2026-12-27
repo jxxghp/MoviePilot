@@ -359,6 +359,15 @@ def test_plugin_rating_gateway_matches_rest_administrator_requirement(operation_
         executor_type.return_value.execute.assert_not_awaited()
 
 
+def _public_operation_token_guard(dependency) -> bool:
+    """
+    公共只读端点必须校验令牌：直接依赖 verify_token，或受控操作包装内部仍校验令牌。
+    """
+    names = {getattr(dependency.call, "__name__", "")}
+    names.update(getattr(child.call, "__name__", "") for child in dependency.dependencies)
+    return "verify_token" in names
+
+
 def test_identity_scopes_cover_every_operation_and_match_rest_dependencies():
     """
     全部操作均有身份范围，公共端点不能依赖当前用户，超级用户端点不能声明普通角色。
@@ -390,7 +399,10 @@ def test_identity_scopes_cover_every_operation_and_match_rest_dependencies():
             if any("superuser" in name for name in dependencies):
                 assert spec.required_role is PrincipalRole.SYSTEM_ADMIN, spec.operation_id
             if spec.identity_scope is ApiIdentityScope.PUBLIC:
-                assert dependencies.get("verify_token") == "_", spec.operation_id
+                assert any(
+                    dependency.name == "_" and _public_operation_token_guard(dependency)
+                    for dependency in endpoint.dependant.dependencies
+                ), spec.operation_id
                 assert not any("current_user" in name or "active_" in name for name in dependencies), spec.operation_id
 
 

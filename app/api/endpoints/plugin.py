@@ -27,6 +27,7 @@ from app.api.dependencies.auth import (
     get_current_active_superuser,
     get_current_active_superuser_async,
     require_agent_access,
+    require_operation_token,
 )
 from app.api.dependencies.plugin import get_plugin_config_command
 from app.api.endpoints.pluginfolder import router as plugin_folders_router
@@ -389,7 +390,7 @@ async def plugin_releases(
     summary="插件安装统计",
     response_model=_SchemaJsonObject,
 )
-async def statistic(_: _SchemaTokenPayload = Depends(verify_token)) -> Any:
+async def statistic(_: _SchemaTokenPayload = Depends(require_operation_token("plugin.statistics"))) -> Any:
     """
     插件安装统计
     """

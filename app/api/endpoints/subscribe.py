@@ -14,7 +14,6 @@ from app.adapters.web.security.access import (
     oauth2_scheme_manual_error,
     validate_api_credential_identity,
     verify_apitoken,
-    verify_token,
 )
 from app.api.context import (
     get_background_task_registry,
@@ -24,8 +23,11 @@ from app.api.context import (
 from app.api.dependencies.auth import (
     get_current_active_manage_user_async,
     get_current_active_superuser_async,
-    get_current_active_user,
-    get_current_active_user_async,
+    require_operation_token,
+    require_subscribe_operation,
+    require_web_operation,
+    require_web_operation_async,
+    require_web_permission,
 )
 from app.api.dependencies.subscription import (
     get_delete_subscribe_command,
@@ -250,7 +252,7 @@ async def read_subscribes(
     response: Response = None,  # type: ignore[assignment]
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
     status_service: SubscriptionExecutionStatusService = Depends(get_subscription_execution_status_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.list")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -273,7 +275,7 @@ async def subscribe_calendar(
     page: Annotated[int, Query(ge=1, description="从 1 开始的页码")] = 1,
     count: Annotated[int, Query(ge=1, le=200, description="每页最多返回的日历条目数")] = 50,
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_permission("subscribe", "subscribe.calendar")),
 ) -> _SchemaSubscribeCalendarPage:
     """
     只返回指定播出日期内的精简日历事件，避免客户端逐订阅查询所有季集详情。
@@ -331,7 +333,7 @@ async def list_subscribes(
 async def create_subscribe(
     *,
     subscribe_in: _SchemaSubscribe,
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_subscribe_operation("subscription.add")),
 ) -> _SchemaResponse[dict[str, Any]]:
     """
     新增订阅
@@ -455,7 +457,7 @@ async def update_subscribe(
     *,
     subscribe_in: _SchemaSubscribe,
     mutation: SubscriptionMutationService = Depends(get_subscription_mutation_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_subscribe_operation("subscription.update")),
 ) -> Any:
     """
     更新订阅信息
@@ -546,7 +548,7 @@ async def update_subscribe_status(
     subid: int,
     state: str,
     mutation: SubscriptionMutationService = Depends(get_subscription_mutation_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.status.update")),
 ) -> Any:
     """
     更新订阅状态
@@ -576,7 +578,7 @@ async def subscribe_media_identity(
     music_type: Optional[str] = None,
     episode_group: Optional[str] = None,
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.find")),
 ) -> Any:
     """
     按原生身份、共同 TMDB 身份依次查询，最后保留类型、标题和年份的提示回退。
@@ -626,7 +628,7 @@ async def delete_subscribe_by_media_identity(
     season: Optional[int] = None,
     music_type: Optional[str] = None,
     command: DeleteSubscriptionsByIdentityCommand = Depends(get_delete_subscriptions_by_identity_command),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.delete_by_media")),
 ) -> Any:
     """
     根据任意媒体数据源 ID 删除订阅。
@@ -724,7 +726,7 @@ async def subscribe_history(
     page: PositivePageParam = 1,
     count: PositiveCountParam = 30,
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.history")),
 ) -> Any:
     """
     分页查询电影、电视剧或音乐订阅历史，并通过响应头写入精确总数。
@@ -762,7 +764,7 @@ async def subscribe_history(
 async def delete_subscribe_history(
     history_id: int,
     mutation: SubscriptionMutationService = Depends(get_subscription_mutation_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.history.delete")),
 ) -> Any:
     """
     删除订阅历史
@@ -797,7 +799,7 @@ async def popular_subscribes(
     min_rating: Optional[float] = None,
     max_rating: Optional[float] = None,
     sort_type: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("subscription.popular")),
 ) -> Any:
     """
     查询热门订阅，并按当前实例图片域名返回 TMDB 海报和背景图。
@@ -882,7 +884,7 @@ async def user_subscribes(
     response: Response = None,  # type: ignore[assignment]
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
     status_service: SubscriptionExecutionStatusService = Depends(get_subscription_execution_status_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.user.list")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -906,7 +908,7 @@ async def user_subscribes(
 def subscribe_files(
     subscribe_id: int,
     repository: SubscriptionQueryPort = Depends(get_sync_subscription_repository),
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_web_operation("subscription.files")),
 ) -> Any:
     """
     订阅相关文件信息
@@ -926,7 +928,7 @@ def subscribe_files(
 async def subscribe_share(
     sub: _SchemaSubscribeShare,
     mutation: SubscriptionMutationService = Depends(get_subscription_mutation_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.share")),
 ) -> Any:
     """
     分享订阅
@@ -971,7 +973,7 @@ async def subscribe_share_delete(
 @router.post("/fork", summary="复用订阅", response_model=_SchemaResponse[_SchemaIdData])
 async def subscribe_fork(
     sub: _SchemaSubscribeShare,
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.fork")),
 ) -> Any:
     """
     复用订阅
@@ -1038,7 +1040,7 @@ async def subscribe_shares(
     min_rating: Optional[float] = None,
     max_rating: Optional[float] = None,
     sort_type: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("subscription.shares")),
 ) -> Any:
     """
     查询分享的订阅，并按当前实例图片域名返回 TMDB 海报和背景图。
@@ -1071,7 +1073,7 @@ async def subscribe_shares(
     response_model=List[_SchemaSubscribeShareStatistics],
 )
 async def subscribe_share_statistics(
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("subscription.share.statistics")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -1145,7 +1147,7 @@ async def confirm_subscription_ownership(
 async def read_subscribe(
     subscribe_id: int,
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.get")),
 ) -> Any:
     """
     根据订阅编号查询订阅信息
@@ -1164,7 +1166,7 @@ async def read_subscribe(
 async def delete_subscribe(
     subscribe_id: int,
     command: DeleteSubscribeCommand = Depends(get_delete_subscribe_command),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.delete")),
 ) -> Any:
     """
     删除订阅信息

@@ -209,7 +209,9 @@ def test_calendar_http_window_keeps_owner_scope_and_validates_bounds(admin) -> N
     query = Mock()
     query.list_public = AsyncMock(return_value=[])
     app.dependency_overrides[get_subscription_query_service] = lambda: query
-    app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(name="alice", is_superuser=admin)
+    app.dependency_overrides[get_current_active_user_async] = lambda: SimpleNamespace(
+        name="alice", is_superuser=admin, permissions={"subscribe": True}
+    )
     chain = Mock()
     chain.window = AsyncMock(return_value=SubscribeCalendarPage(total=0))
     with patch.object(endpoint, "SubscribeCalendarChain", return_value=chain), TestClient(app) as client:
