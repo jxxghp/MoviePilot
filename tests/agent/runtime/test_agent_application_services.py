@@ -85,6 +85,19 @@ def test_filtering_primitives_and_projection():
     assert filtering.replace_rule_id_in_rule_string("OLD & OLDER", "OLD", "NEW") == "NEW & OLDER"
 
 
+def test_over_budget_rule_expression_does_not_enter_backtracking_parser(monkeypatch):
+    """
+    超过静态解析预算时仍能保留规则原文，但不把高回溯表达式交给 pyparsing。
+    """
+    monkeypatch.setattr(filtering.RuleParser, "parse", lambda *_: pytest.fail("不应调用回溯解析器"))
+    group = FilterRuleGroup(name="slow", rule_string="!" * 32 + "4K")
+    parsed = filtering.parse_rule_string(group.rule_string or "")
+    serialized = filtering.serialize_rule_group(group)
+    assert parsed["analysis_complete"] is False
+    assert serialized["syntax_valid"] is False
+    assert serialized["rule_string"] == group.rule_string
+
+
 def test_filtering_normalizers_and_usage_collection(monkeypatch):
     """
     规则实体校验应拒绝重复项，并能汇总全局与订阅引用。

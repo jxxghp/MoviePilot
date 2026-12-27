@@ -93,7 +93,7 @@ Purpose: 删除一条整理历史，并可选择同时删除文件。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: `deletedest` (boolean|null; default `False`): 删除整理历史时是否同时删除整理后的目标文件。; `deletesrc` (boolean|null; default `False`): 删除整理历史时是否同时删除记录中的源文件。
-- `body`: `audio_format` (string|null): 实际音频格式; `audio_lossless` (boolean|null): 是否无损音频; `auto_paused` (boolean; default `False`): 是否因反复失败而自动暂停; `bit_depth` (integer|null): 实际位深（bit）; `bitrate` (integer|null): 实际码率（bps）; `category` (string|null): 实际媒体类别兼容路径快照; `classification_policy_revision` (integer|null): 执行时分类策略版本; `classification_rule_id` (string|null): 命中的分类规则标识; `classification_source` (string|null): 最终分类来源; `cleanup_error` (string|null): 下载器清理失败的原因; `cleanup_status` (string|null): 下载器清理独立于媒体入库结果; `date` (string|null): 日期; `dest` (string|null): 目的目录; `dest_fileitem` (JsonData-Input|null): 目标文件项; `dest_storage` (string|null): 目标存储实例 ID 或兼容旧类型别名; `download_hash` (string|null): 下载器Hash; `episode_group` (string|null): 自定义剧集组; `episodes` (string|null): 集Exx; `errmsg` (string|null): 失败原因; `failure_stage` (string|null): 从失败原因和失败计数派生的用户可操作状态; `files` (JsonData-Input|null): 文件清单; `id*` (integer): 记录标识; `image` (string|null): 海报; `media_category_id` (string|null): 实际媒体类别稳定标识; `media_id` (string|null): 数据源原生ID; `media_source` (MediaSource|null): 媒体数据源; `mode` (string|null): 转移模式; `music_type` (string|null): 音乐实体类型：recording 单曲、album 专辑; `origin` (string=external|null): external 为外部登记；旧行未记录来源; `recovery_action` (string|null): 当前失败状态下可执行的恢复操作; `registration` (TransferRegistrationAudit|null): 外部登记审计与核验说明; `retry_count` (integer|null): 已执行的重试次数; `retry_exhausted` (boolean; default `False`): 是否已耗尽重试次数; `sample_rate` (integer|null): 实际采样率（Hz）; `seasons` (string|null): 季Sxx; `src` (string|null): 源目录; `src_fileitem` (JsonData-Input|null): 源文件项（含文件大小等运行时字段，与 to_dict 直出保持一致）; `src_storage` (string|null): 源存储实例 ID 或兼容旧类型别名; `status` (boolean; default `True`): 状态 1-成功，0-失败; `title` (string|null): 标题; `total_tracks` (integer|null): 专辑预期总曲目数; `transfer_settlement_revision` (integer|null): 宿主 AI 接管使用的结算版本，不属于公开历史响应; `transfer_task_id` (string|null): durable 整理任务标识仅供宿主入口选择重试协议，不属于公开历史响应; `type` (string|null): 类型：电影、电视剧、音乐; `year` (string|null): 年份
+- `body`: `audio_format` (string|null): 实际音频格式; `audio_lossless` (boolean|null): 是否无损音频; `auto_paused` (boolean; default `False`): 是否因反复失败而自动暂停; `bit_depth` (integer|null): 实际位深（bit）; `bitrate` (integer|null): 实际码率（bps）; `category` (string|null): 实际媒体类别兼容路径快照; `classification_policy_revision` (integer|null): 执行时分类策略版本; `classification_rule_id` (string|null): 命中的分类规则标识; `classification_source` (string|null): 最终分类来源; `cleanup_error` (string|null): 下载器清理失败的原因; `cleanup_status` (string|null): 下载器清理独立于媒体入库结果; `date` (string|null): 日期; `dest` (string|null): 目的目录; `dest_fileitem` (JsonData-Input|null): 目标文件项; `dest_storage` (string|null): 目标存储实例 ID 或兼容旧类型别名; `download_hash` (string|null): 下载器Hash; `episode_detail` (string|null): 手动整理指定集数; `episode_format` (string|null): 手动整理集数定位模板; `episode_group` (string|null): 自定义剧集组; `episode_offset` (string|null): 手动整理集数偏移表达式; `episode_part` (string|null): 手动整理分段标识; `episodes` (string|null): 集Exx; `errmsg` (string|null): 失败原因; `failure_stage` (string|null): 从失败原因和失败计数派生的用户可操作状态; `files` (JsonData-Input|null): 文件清单; `id*` (integer): 记录标识; `image` (string|null): 海报; `media_category_id` (string|null): 实际媒体类别稳定标识; `media_id` (string|null): 数据源原生ID; `media_source` (MediaSource|null): 媒体数据源; `mode` (string|null): 转移模式; `music_type` (string|null): 音乐实体类型：recording 单曲、album 专辑; `origin` (string=external|null): external 为外部登记；旧行未记录来源; `recovery_action` (string|null): 当前失败状态下可执行的恢复操作; `registration` (TransferRegistrationAudit|null): 外部登记审计与核验说明; `retry_count` (integer|null): 已执行的重试次数; `retry_exhausted` (boolean; default `False`): 是否已耗尽重试次数; `sample_rate` (integer|null): 实际采样率（Hz）; `seasons` (string|null): 季Sxx; `src` (string|null): 源目录; `src_fileitem` (JsonData-Input|null): 源文件项（含文件大小等运行时字段，与 to_dict 直出保持一致）; `src_storage` (string|null): 源存储实例 ID 或兼容旧类型别名; `status` (boolean; default `True`): 状态 1-成功，0-失败; `title` (string|null): 标题; `total_tracks` (integer|null): 专辑预期总曲目数; `transfer_settlement_revision` (integer|null): 宿主 AI 接管使用的结算版本，不属于公开历史响应; `transfer_task_id` (string|null): durable 整理任务标识仅供宿主入口选择重试协议，不属于公开历史响应; `type` (string|null): 类型：电影、电视剧、音乐; `year` (string|null): 年份
 - 失败历史的目标路径与目标快照均为空时，勾选目标删除会返回 `already_missing` 并继续删除记录；源文件仅在 `deletesrc=true` 时处理。持久失败任务仍须通过终态和结算版本校验，独立结算回执保留。
 
 ### `transfer.history.redo`
@@ -206,6 +206,66 @@ Identity scope: `admin`; required role: `system_admin`.
 
 This category document is self-contained: the shared models below are included so the Agent does not need a second Skill document before calling the API.
 
+### `Action-Input`
+工作流中的一个可执行动作节点。
+- `branch_policy` (string|null): 多出边分支策略
+- `concurrency_key` (string|null): 并发互斥键
+- `data` (object|null): 参数
+- `description` (string|null): 动作描述
+- `fail_policy` (string|null): 动作失败后的工作流处理策略
+- `id` (string|null): 动作ID
+- `inputs` (array<string>|null): 动作输入声明
+- `join_policy` (string|null): 多上游节点汇合策略
+- `name` (string|null): 动作名称
+- `outputs` (object|null): 动作输出声明
+- `position` (ActionPosition-Input|null): 位置
+- `retry` (ActionRetry-Input|null): 动作重试策略
+- `timeout` (integer|null): 动作执行超时时间（秒）
+- `type` (string|null): 动作类型 (类名)
+
+### `ActionFlow-Input`
+工作流动作节点间的一条有向连接。
+- `animated` (boolean|null; default `True`): 是否动画流程
+- `branch_policy` (string|null): 源节点分支策略
+- `condition` (string|null): 流转条件表达式
+- `data` (object|null): 流程扩展配置
+- `id` (string|null): 流程ID
+- `join_policy` (string|null): 目标节点汇合策略
+- `source` (string|null): 源动作
+- `target` (string|null): 目标动作
+
+### `ActionPosition-Input`
+工作流编辑器中的动作节点坐标，保留未知 JSON 扩展字段。
+- `x` (number; default `0`): 工作流画布横坐标
+- `y` (number; default `0`): 工作流画布纵坐标
+
+### `ActionRetry-Input`
+工作流动作的重试限制与时间设置，保留未知 JSON 扩展字段。
+- `backoff` (number; default `1`; minimum `1.0`): 每次重试的等待时间增长倍数
+- `interval` (number; default `0`; minimum `0.0`): 首次重试的等待时间，单位为秒
+- `max_attempts` (integer; default `1`; minimum `1.0`): 最大执行次数，包含首次执行
+
+### `ClassificationCategory`
+包含媒体库路径和默认标签的稳定媒体分类定义。
+- `enabled` (boolean; default `True`): 分类是否启用
+- `id*` (string): 稳定分类 ID
+- `labels` (array<string>): 分类默认附加标签
+- `media_type*` (string): 分类适用的媒体类型
+- `name*` (string): 分类显示名称
+- `path` (array<string>): 相对于媒体类型根目录的路径段
+
+### `ClassificationCondition`
+自动媒体分类规则中的一个叶子条件。
+- `field*` (string): 字段目录中的稳定字段 ID
+- `operator*` (string(equals,not_equals,in,not_in,contains,starts_with,ends_with,gt,gte,lt,lte,between,contains_any,contains_all,contains_none,is_true,is_false,exists,not_exists)): 字段条件操作符
+- `value` (string|integer|number|boolean|array<string|integer|number|boolean|null>|null): 条件期望值；存在性操作符可不提供
+
+### `ClassificationConditionGroup-Input`
+递归的 all、any 或 not 条件组。
+- `all` (array<ClassificationCondition|ClassificationConditionGroup-Input>|null): 必须全部匹配的子节点
+- `any` (array<ClassificationCondition|ClassificationConditionGroup-Input>|null): 至少一个匹配的子节点
+- `not` (ClassificationCondition|ClassificationConditionGroup-Input|null): 需要取反的单个子节点
+
 ### `ClassificationFacts`
 自动分类策略求值的规范化媒体事实。
 - `extensions` (object): 按数据源命名空间隔离的插件扩展事实
@@ -268,6 +328,35 @@ This category document is self-contained: the shared models below are included s
 - `schema_version` (integer=2; default `2`): 分类策略结构版本
 - `updated_at` (string|null): 策略最后发布时间
 
+### `ClassificationRule-Input`
+一条有序自动媒体分类规则。
+- `enabled` (boolean; default `True`): 规则是否启用
+- `id*` (string): 稳定规则 ID
+- `kind*` (string(category,label)): 规则输出类型
+- `media_types` (array<string>): 规则适用的媒体类型
+- `name*` (string): 规则显示名称
+- `priority` (integer; default `0`): 服务端保存后的规则顺序投影
+- `sources` (array<string>): 规则适用的数据源；空列表表示全部来源
+- `target` (ClassificationTarget): 分类规则输出，包含分类标识及可选标签。
+- `when*` (ClassificationCondition|ClassificationConditionGroup-Input): 规则的递归条件树
+
+### `ClassificationTarget`
+包含可选分类标识和附加标签的规则输出。
+- `category_id` (string|null): 目标分类 ID
+- `labels` (array<string>): 规则命中后附加的标签
+
+### `CustomRuleDraft`
+一条自定义规则；original_id 用于识别更新或删除前的原始记录。
+- `conflict_groups` (array<string>; maximum items `32`): 可选互斥组；同一正向 AND 块不能选择同组的多个规则，最多 32 组，空列表按未设置处理
+- `exclude` (string|null): 排除正则；超过 4096 个字符时静态分析返回未知
+- `id` (string|null): 最终规则标识，仅含大小写英文字母和数字
+- `include` (string|null): 包含正则；超过 4096 个字符时静态分析返回未知
+- `name` (string|null): 规则显示名称
+- `original_id` (string|null): 读取时的原规则标识；新增规则省略
+- `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围
+- `seeders` (string|null): 最少做种人数或含边界的人数范围；支持非负整数和 a-b 格式，空值不限制
+- `size_range` (string|null): 单集平均文件大小，单位为 MiB；单个数值表示含边界的下限，a-b、>a、<a 均包含边界，空值不限制
+
 ### `FileItem-Input`
 已配置存储提供方返回的一个文件或目录。
 - `basename` (string|null): 不含扩展名的文件基本名称
@@ -287,6 +376,14 @@ This category document is self-contained: the shared models below are included s
 - `thumbnail` (string|null): 缩略图
 - `type` (string|null): 条目类型，dir 表示目录，file 表示文件
 - `url` (string|null): 访问地址
+
+### `FilterRuleGroupDraft`
+一条完整规则组；original_name 用于原子迁移引用。
+- `category` (string|null): 适用媒体类别 None-全部 对应二级分类
+- `media_type` (string|null): 适用媒体类型 None-全部 电影/电视剧/音乐
+- `name` (string|null): 最终规则组名称
+- `original_name` (string|null): 读取时的原组名；新增规则组省略
+- `rule_string` (string|null): 完整规则串；既有值可原样保留，新增或修改时最多 65536 个字符
 
 ### `JsonData-Input`
 兼容 JSON 的任意辅助数据。

@@ -1019,9 +1019,13 @@ def ruletest(
     rulegroup_name: str,
     subtitle: Optional[str] = None,
     _: _SchemaTokenPayload = Depends(verify_token),
+    trace: Annotated[bool, Query(description="返回已保存规则组每一档的实际求值结果和跳过原因")] = False,
 ) -> _SchemaResponse[dict[str, Any]]:
     """
-    过滤规则测试，规则类型 1-订阅，2-洗版，3-搜索
+    根据资源标题识别媒体并测试指定规则组。
+
+    :param trace: 开启逐档解释时，全部未命中或规则组不适用也是有效测试结果
+    :return: 识别与过滤结果；规则组不存在、媒体识别或过滤执行失败时返回失败说明
     """
     metainfo = MetaInfo(title=title, subtitle=subtitle)
     torrent = _DomainTorrentInfo(
@@ -1061,7 +1065,17 @@ def ruletest(
             data=result_data,
         )
 
-    # 过滤
+    if trace:
+        levels = SearchChain().trace_filter_rule(rulegroup, torrent, media_info)
+        if levels is None:
+            return _SchemaResponse(success=False, message="规则测试执行失败！", data=result_data)
+        priority = next((level.priority for level in levels if level.status == "matched"), None)
+        result_data.update(
+            levels=levels, matched=priority is not None, priority=priority, torrent_info=torrent.to_dict(),
+        )
+        return _SchemaResponse(success=True, data=result_data)
+
+    # 保留原有过滤入口的插件调度和未匹配时的失败响应。
     result = SearchChain().filter_torrents(
         rule_groups=[rulegroup.name or rulegroup_name],
         torrent_list=[torrent],

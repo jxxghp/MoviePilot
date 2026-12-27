@@ -95,7 +95,11 @@ async def set_setting(
             return _SchemaResponse(success=False, message=str(error))
         return _SchemaResponse(success=True, data=data)
     result = await runtime.system.update_setting(key, value)
-    return _SchemaResponse(success=result.success, message=result.message or "")
+    return _SchemaResponse(
+        success=result.success,
+        message=result.message or "",
+        data=result.data if not result.success and isinstance(result.data, dict) else None,
+    )
 
 async def _save_app_notifications(value: object) -> _SchemaResponse[None]:
     """

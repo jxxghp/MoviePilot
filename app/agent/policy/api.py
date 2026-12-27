@@ -310,6 +310,13 @@ API_PARITY_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
     ),
 )
 
+
+API_FILTER_DRAFT_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
+    _admin_read("filter.draft"),
+    _admin_read("filter.draft.check"),
+    _write("filter.draft.save", recovery=RecoveryMode.TRANSACTION),
+)
+
 API_MUSIC_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
     _public_read("music.recognize"),
     _public_read("music.explore"),
@@ -673,6 +680,7 @@ API_EXTENDED_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
 API_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
     *API_FIRST_BATCH_OPERATION_SPECS,
     *API_PARITY_OPERATION_SPECS,
+    *API_FILTER_DRAFT_OPERATION_SPECS,
     *API_MUSIC_OPERATION_SPECS,
     *API_SYSTEM_OPERATION_SPECS,
     *API_EXTENDED_OPERATION_SPECS,
@@ -753,6 +761,9 @@ API_OPERATION_ROUTES: dict[str, ApiOperationRoute] = {
     "search.torrents": ApiOperationRoute("GET", "/api/v1/search/media/{media_id}"),
     "search.results": ApiOperationRoute("GET", "/api/v1/search/last/context"),
     "filter.builtin": ApiOperationRoute("GET", "/api/v1/rule/builtin"),
+    "filter.draft": ApiOperationRoute("GET", "/api/v1/rule/draft"),
+    "filter.draft.check": ApiOperationRoute("POST", "/api/v1/rule/draft/check"),
+    "filter.draft.save": ApiOperationRoute("POST", "/api/v1/rule/draft/save"),
     "filter.custom": ApiOperationRoute("GET", "/api/v1/rule/custom"),
     "filter.groups": ApiOperationRoute("GET", "/api/v1/rule/groups"),
     "filter.custom.add": ApiOperationRoute("POST", "/api/v1/rule/custom"),
@@ -975,6 +986,7 @@ __all__ = [
     "API_UNBOUND_READ_OPERATIONS",
     "API_FIRST_BATCH_OPERATION_SPECS",
     "API_EXTENDED_OPERATION_SPECS",
+    "API_FILTER_DRAFT_OPERATION_SPECS",
     "API_MUSIC_OPERATION_SPECS",
     "API_OPERATION_BY_ID",
     "API_OPERATION_ROUTES",

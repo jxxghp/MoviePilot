@@ -152,6 +152,7 @@ async def test_custom_rule_rename_commits_rule_and_group_definitions_together(
         expected_rule_groups=[{"name": "group", "rule_string": "OLD & 4K"}],
         custom_rules=[{"id": "NEW", "name": "旧规则", "include": "old"}],
         expected_custom_rules=[{"id": "OLD", "name": "旧规则", "include": "old"}],
+        rule_id_mapping={"OLD": "NEW"},
     )
     assert publish.await_count == 2
 

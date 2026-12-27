@@ -8,7 +8,7 @@ import copy
 from collections.abc import Callable
 from typing import Optional, Union
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -17,6 +17,13 @@ from app.db.oper.userconfig import UserConfigOper
 from app.db.uow import SqlAlchemyUnitOfWork
 from app.schemas.common import JsonData
 from app.schemas.types import SystemConfigKey, UserConfigKey
+
+# 两份规则配置在行首次创建前也需要跨进程串行化，数字值是本功能固定锁域。
+_RULE_CONFIGURATION_ADVISORY_LOCK_KEY = int.from_bytes(b"MPRULES", "big")
+_RULE_CONFIGURATION_KEYS = frozenset({
+    SystemConfigKey.UserFilterRuleGroups,
+    SystemConfigKey.CustomFilterRules,
+})
 
 
 class SessionSystemConfigurationRepository:
@@ -51,6 +58,15 @@ class SessionSystemConfigurationRepository:
         同步锁定配置行并返回独立值副本。
         """
         session = self._sync_session()
+        if (
+            key in _RULE_CONFIGURATION_KEYS
+            and session.get_bind().dialect.name == "postgresql"
+        ):
+            # FOR UPDATE 不会锁定尚不存在的配置行，事务级 advisory lock 补齐首次插入竞争。
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(:lock_key)"),
+                {"lock_key": _RULE_CONFIGURATION_ADVISORY_LOCK_KEY},
+            )
         if session.get_bind().dialect.name == "sqlite":
             session.execute(update(SystemConfig).where(SystemConfig.key == key.value)
                             .values(id=SystemConfig.id).execution_options(synchronize_session=False))
@@ -67,6 +83,15 @@ class SessionSystemConfigurationRepository:
         异步锁定配置行并返回独立值副本。
         """
         session = self._async_session()
+        if (
+            key in _RULE_CONFIGURATION_KEYS
+            and session.get_bind().dialect.name == "postgresql"
+        ):
+            # 同步和异步入口共用数据库级锁，锁随调用方事务一并释放。
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(:lock_key)"),
+                {"lock_key": _RULE_CONFIGURATION_ADVISORY_LOCK_KEY},
+            )
         if session.get_bind().dialect.name == "sqlite":
             await session.execute(update(SystemConfig).where(SystemConfig.key == key.value)
                                   .values(id=SystemConfig.id).execution_options(synchronize_session=False))
