@@ -335,6 +335,11 @@ class MediaServerChapter(BaseModel):
     start_ms: int = Field(ge=0, description="章节起点，单位为毫秒，从零开始")
     title: str = Field(default="", description="原始章节标题；为空时由客户端显示章节序号")
     image_url: Optional[str] = Field(default=None, description="可选的安全章节缩略图地址；当前未提供时为 None")
+    preview_only: Optional[bool] = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="仅用于拖动预览的采样点，不参与章节跳转或片段识别。未标识时不输出。",
+    )
     image_index: Optional[int] = Field(
         default=None,
         exclude=True,

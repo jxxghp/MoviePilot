@@ -41,6 +41,7 @@ class LocalFolder(BaseModel):
     root: Path = Field(description="媒体文件绝对根目录")
     users: list[int] = Field(default_factory=list, description="获准访问的用户编号")
     convert: bool = Field(default=False, description="是否允许按需生成兼容流")
+    allowed_ratings: dict[int, list[str]] = Field(default_factory=dict, description="按成员编号指定允许观看的 NFO 分级")
 
 
 def folders(user_id: int | None, administrator: bool = False) -> list[LocalFolder]:
@@ -264,8 +265,30 @@ def _nfo(path: Path, stamp: _Stamp) -> dict[str, str]:
     del stamp
     with path.open("rb") as handle:
         root = etree.fromstring(handle.read(1024 * 1024), etree.XMLParser(resolve_entities=False, no_network=True))
-    return {key: value for key in ("title", "year", "showtitle", "plot", "season", "episode", "tmdbid", "genre")
+    tags = {key: value for key in ("title", "year", "showtitle", "plot", "season", "episode", "tmdbid", "genre")
             if (value := root.findtext(key))}
+    ratings = root.findall("mpaa")
+    if len(ratings) == 1 and len(ratings[0]) == 0 and ratings[0].text:
+        tags["mpaa"] = ratings[0].text.strip()
+    return tags
+
+
+def rating_allowed(root: Path, path: Path, allowed: set[str]) -> bool:
+    """
+    只信任当前版本同名 NFO 的单一分级。不得借用目录内其他影片的分级来授权。
+
+    :param root: 已授权的媒体库目录
+    :param path: 当前媒体文件
+    :param allowed: 已去掉空值并规范大小写的分级集合
+    :return: 当前版本是否符合家庭成员的限制
+    """
+    candidate = path.with_suffix(".nfo")
+    if not allowed or not contained(root, candidate):
+        return False
+    try:
+        return _nfo(candidate, _stamp(candidate.lstat())).get("mpaa", "").casefold() in allowed
+    except (OSError, etree.XMLSyntaxError, ValueError):
+        return False
 
 
 def metadata(root: Path, path: Path) -> dict[str, str]:

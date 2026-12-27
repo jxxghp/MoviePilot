@@ -93,18 +93,18 @@ class _Cards:
     一层目录的卡片与版本。独立保留原始卡片，避免聚合季集数量或用户状态时污染下一轮。
     """
 
-    def __init__(self, folder: files.LocalFolder, directory: files.DirectorySnapshot):
+    def __init__(self, folder: files.LocalFolder, videos: dict[Path, int]):
         """
         只在当前目录变化时读取 NFO 和定位图片。
 
         :param folder: 稳定的库标识与绝对根路径
-        :param directory: 当前层的媒体文件
+        :param videos: 本次可见的媒体文件与修改时间
         """
         self.items: dict[str, media.MediaServerItemDetail] = {}
         self.paths: dict[str, dict[str, Path]] = {}
         self.updated: dict[str, int] = {}
         self.art: dict[str, Path] = {}
-        for path, modified in directory.videos.items():
+        for path, modified in videos.items():
             if not files.contained(folder.root, path):
                 continue
             cards = _cards(path, folder)
@@ -145,6 +145,30 @@ class _Index:
             if item.item_id in self.art:
                 item.poster = "/api/v1/mediaserver/chapter-image?" + urlencode(
                     {"server": SERVER, "itemid": item.item_id, "index": -1})
+
+    def restricted(self, folder: files.LocalFolder, ratings: list[str], item_id: str | None) -> "_Index":
+        """
+        从通过分级的版本重建卡片，避免不允许的版本泄漏简介、海报、季集或总数。
+        播放请求只复核目标的版本，分级调整无需等待目录重新扫描。
+
+        :param folder: 当前已授权媒体库
+        :param ratings: 当前用户的分级白名单
+        :param item_id: 单个资源请求的条目标识
+        :return: 不与其他成员共享的受限索引
+        """
+        allowed = {name.strip().casefold() for name in ratings if name.strip()}
+        if not allowed or (item_id and item_id not in self.items):
+            return _Index({})
+        candidates = (self.paths[item_id],) if item_id in self.paths else self.paths.values()
+        videos: dict[Path, int] = {}
+        for versions in candidates:
+            for path in versions.values():
+                if files.rating_allowed(folder.root, path, allowed):
+                    try:
+                        videos[path] = path.lstat().st_mtime_ns
+                    except OSError:
+                        continue
+        return _Index({folder.root: _Cards(folder, videos)})
 
     def _merge(self, group: _Cards) -> None:
         """
@@ -206,7 +230,7 @@ class _LibraryIndex:
             directories = files.scan(self._folder.root).read(generation)
             if directories is not self._directories:
                 groups = {
-                    path: self._groups[path] if self._reuse(path, directories) else _Cards(self._folder, entry)
+                    path: self._groups[path] if self._reuse(path, directories) else _Cards(self._folder, entry.videos)
                     for path, entry in directories.items() if entry.videos
                 }
                 self._snapshot = _Index(groups)
@@ -252,6 +276,9 @@ class LocalLibrary:
         generation = int(time.monotonic() // 60)
         for folder in self.folders:
             snapshot = _index(folder.id, folder.root).read(generation)
+            ratings = folder.allowed_ratings.get(getattr(user, "sub", None))
+            if ratings is not None and getattr(user, "super_user", False) is not True:
+                snapshot = snapshot.restricted(folder, ratings, item_id)
             for key in ((item_id,) if item_id else snapshot.items.keys()):
                 if key not in snapshot.items:
                     continue
@@ -499,10 +526,13 @@ class LocalLibrary:
         subtitles = [] if source.id in self.burns else _subtitle_tracks(item_id, path, request, SERVER)
         for track in subtitles:
             track.url = str(request.url_for("stream_item_subtitle").include_query_params(**query, subtitle_id=track.subtitle_id))
-        chapters = [chapter.model_copy() for chapter in source.chapters]
+        chapters = [chapter.model_copy(update={"preview_only": False}) for chapter in source.chapters]
         if source.duration_ms and not chapters:
             step = max(60000, source.duration_ms // 100)
-            chapters = [media.MediaServerChapter(start_ms=ms, title=f"预览 {ms // 60000} 分钟") for ms in range(0, source.duration_ms, step)]
+            chapters = [
+                media.MediaServerChapter(start_ms=ms, title=f"预览 {ms // 60000} 分钟", preview_only=True)
+                for ms in range(0, source.duration_ms, step)
+            ]
         for index, chapter in enumerate(chapters):
             chapter.image_url = str(request.url_for("mediaserver_chapter_image").include_query_params(**query, index=index))
         return media.MediaServerStreamInfo(

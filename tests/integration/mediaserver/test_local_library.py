@@ -94,6 +94,7 @@ def test_browse_versions_range_and_revoke(home):
     response = client.get(url, headers={"Range": "bytes=1-3"})
     assert response.status_code == 206 and response.content == b"bcd"
     assert client.get(info["subtitles"][0]["url"]).content == b"hello"
+    assert info["chapters"][0]["preview_only"] is True
     assert client.get(info["chapters"][0]["image_url"]).content == b"preview@0.0"
     assert client.get("stream", params={**query, "media_source_id": "../invalid"}).status_code == 404
     home.user.sub = 3
@@ -222,3 +223,95 @@ def test_adaptive_manifest_and_burn_access(home, monkeypatch):
     assert client.get(burned["content_url"]).status_code == 404
     home.user.sub = 3
     assert client.get(variants[0]).status_code == 404
+
+
+def test_real_chapter_named_like_preview(home, monkeypatch):
+    """
+    同名内嵌章节仍然允许跳转，预览接口仍能读取它的缩略图。
+
+    :param home: 临时库环境
+    :param monkeypatch: 替换探测结果
+    """
+    probe = files._probe
+
+    def with_chapter(*args):
+        """
+        模拟与分钟采样点同名的内嵌章节。
+
+        :param args: 原始探测参数
+        :return: 带有内嵌章节的媒体信息
+        """
+        return {**probe(*args), "chapters": [{"start_time": "0", "tags": {"title": "预览 0 分钟"}}]}
+
+    monkeypatch.setattr(files, "_probe", with_chapter)
+    page = home.client.get("browse", params={"server": library.SERVER}).json()["data"]
+    movie = next(item for item in page["items"] if item["item_type"] == "Movie")
+    info = home.client.get("stream-info", params={"server": library.SERVER, "itemid": movie["item_id"]}).json()["data"]
+    chapter, = info["chapters"]
+    assert chapter["title"] == "预览 0 分钟"
+    assert chapter["preview_only"] is False
+    assert home.client.get(chapter["image_url"]).content == b"preview@0.0"
+
+
+def test_member_rating_filters_versions_and_rechecks_stream(home):
+    """
+    白名单按版本生效。撤销分级后，以前签发的流和缩略图也必须不可读。
+
+    :param home: 临时库环境
+    """
+    config = json.loads(home.config.read_text())
+    config[0]["allowed_ratings"] = {"2": [" G ", "pg"]}
+    home.config.write_text(json.dumps(config))
+    nfo = home.root / "A.2023.1080p.nfo"
+    nfo.write_text("<movie><mpaa>PG</mpaa></movie>")
+    (home.root / "A.2023.2160p.nfo").write_text("<movie><mpaa>R</mpaa><plot>restricted</plot></movie>")
+    (home.root / "movie.nfo").write_text("<movie><mpaa>G</mpaa></movie>")
+    server = {"server": library.SERVER}
+    first_page = home.client.get("browse", params=server).json()["data"]
+    movie = next(item for item in first_page["items"] if item["item_type"] == "Movie")
+    query = dict(itemid=movie["item_id"], **server)
+    versions = home.client.get("detail", params=query).json()["data"]["media_sources"]
+    assert len(versions) == 8
+    blocked = home.client.get("stream-info", params=dict(query, media_source_id=versions[1]["id"])).json()["data"]
+    home.user.sub = 2
+    page = home.client.get("browse", params=server).json()["data"]
+    assert page["total_count"] == 1
+    assert page["items"][0]["item_id"] == movie["item_id"]
+    detail = home.client.get("detail", params=query).json()["data"]
+    assert "restricted" not in str(detail)
+    assert all(source["id"].startswith(versions[0]["id"]) for source in detail["media_sources"])
+    assert home.client.get(blocked["content_url"]).status_code == 404
+    assert home.client.get(blocked["subtitles"][0]["url"]).status_code == 404
+    assert home.client.get(blocked["chapters"][0]["image_url"]).status_code == 404
+    allowed = home.client.get("stream-info", params=query).json()["data"]
+    assert home.client.get(allowed["content_url"]).content == b"123456"
+    nfo.write_text("<movie><mpaa>R</mpaa></movie>")
+    assert home.client.get(allowed["content_url"], headers={"Range": "bytes=0-1"}).status_code == 404
+    assert home.client.get(allowed["chapters"][0]["image_url"]).status_code == 404
+    assert home.client.get("browse", params=server).json()["data"]["total_count"] == 0
+    home.user.sub = 1
+    assert home.client.get(blocked["content_url"]).content == b"abcdef"
+
+
+def test_restricted_member_episode_counts_and_missing_ratings(home):
+    """
+    未明确授权的单集不进入季集计数。多重分级、错误 NFO 和空白名单均不放行。
+
+    :param home: 临时库环境
+    """
+    config = json.loads(home.config.read_text())
+    config[0]["allowed_ratings"] = {"1": ["TV-Y"], "2": []}
+    home.config.write_text(json.dumps(config))
+    nfo = home.root / "Show_S01E02.nfo"
+    nfo.write_text("<episodedetails><mpaa>TV-Y</mpaa></episodedetails>")
+    (home.root / "Show.S02E01.nfo").write_text("<episodedetails><mpaa>TV-Y</mpaa><mpaa>R</mpaa></episodedetails>")
+    series, = home.client.get("browse", params={"server": library.SERVER}).json()["data"]["items"]
+    assert series["item_type"] == "Series"
+    assert series["child_count"] == 1
+    home.user.sub = 2
+    assert not library.LocalLibrary(home.user).items
+    home.user.sub = 1
+    nfo.write_text("<episodedetails><mpaa>TV-Y")
+    assert not library.LocalLibrary(home.user).items
+    home.user.super_user = True
+    assert library.LocalLibrary(home.user).items
