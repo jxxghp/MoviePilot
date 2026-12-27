@@ -266,7 +266,9 @@ class LocalLibrary:
         """
         self.burns: dict[str, files.BurnTrack] = {}
         self.history = WatchHistory(getattr(user, "username", None) or "")
-        self.folders = files.folders(getattr(user, "sub", None), getattr(user, "super_user", False) is True)
+        member = getattr(user, "sub", None)
+        administrator = getattr(user, "super_user", False) is True
+        self.folders = files.folders(member, administrator)
         self.items: dict[str, media.MediaServerItemDetail] = {}
         self.locations: dict[str, files.LocalFolder] = {}
         self.paths: dict[str, dict[str, Path]] = {}
@@ -276,8 +278,8 @@ class LocalLibrary:
         generation = int(time.monotonic() // 60)
         for folder in self.folders:
             snapshot = _index(folder.id, folder.root).read(generation)
-            ratings = folder.allowed_ratings.get(getattr(user, "sub", None))
-            if ratings is not None and getattr(user, "super_user", False) is not True:
+            ratings = folder.allowed_ratings.get(member) if member is not None else None
+            if ratings is not None and not administrator:
                 snapshot = snapshot.restricted(folder, ratings, item_id)
             for key in ((item_id,) if item_id else snapshot.items.keys()):
                 if key not in snapshot.items:
