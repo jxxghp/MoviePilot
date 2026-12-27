@@ -1,0 +1,181 @@
+"""
+本地库集成回归。仅使用临时目录及内存用户配置，不连接外部媒体服务器。
+"""
+
+import json
+from types import SimpleNamespace
+from urllib.parse import urljoin
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.adapters.system import locallibrary as files
+from app.api.dependencies import locallibrary as library
+from app.api.endpoints import mediaserver
+from app.application import localwatch
+from app.schemas.token import TokenPayload
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """
+    以两个授权成员、一名访客和两个版本的同一部电影驱动真实路由。
+
+    :param tmp_path: 独立的测试目录
+    :param monkeypatch: 替换进程配置、用户数据和外部探测器
+    :return: 当前登录用户、模拟客户端和库目录
+    """
+    root = tmp_path.resolve() / "video"
+    root.mkdir()
+    directory = tmp_path / "media-libraries.json"
+    directory.write_text(json.dumps([dict(id="family", root=str(root), users=[1, 2], name="家庭", convert=True)]))
+    (root / "A.2023.1080p.mp4").write_bytes(b"123456")
+    (root / "A.2023.2160p.mkv").write_bytes(b"abcdef")
+    (root / "A.2023.2160p.zh.srt").write_bytes(b"hello")
+    (root / "A.2023.2160p-poster.jpg").write_bytes(b"image")
+    (root / "A.2023.1080p.nfo").write_text("<movie><genre>剧情</genre><plot>简介</plot></movie>")
+    (root / "Show_S01E02.mkv").touch()
+    (root / "Show.S02E01.mkv").touch()
+    outside = tmp_path / "private.mp4"
+    outside.write_bytes(b"private")
+    (root / "external.mp4").symlink_to(outside)
+    store = {}
+    config = SimpleNamespace(get=lambda user, key: store.get((user, key)),
+                             set=lambda user, key, value: store.update({(user, key): value}))
+    monkeypatch.setattr(localwatch, "get_configured_user_configuration", lambda: config)
+    monkeypatch.setattr(files, "get_runtime_setting", lambda _: tmp_path)
+    monkeypatch.setattr(files.shutil, "which", lambda *_args, **_kwargs: "ffmpeg")
+    monkeypatch.setattr(files, "_probe", lambda *_: {
+        "format": {"duration": "18.1", "bit_rate": "1800000"},
+        "streams": [{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},
+                    {"codec_type": "audio", "codec_name": "dts", "tags": {"language": "zho"}}],
+    })
+    monkeypatch.setattr(files, "render", lambda _path, offset, mode, *_: f"{mode}@{offset}".encode())
+    user = TokenPayload(sub=1, username="first")
+    app = FastAPI()
+    app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
+    for dependency in (mediaserver.verify_resource_token, mediaserver.verify_token):
+        app.dependency_overrides[dependency] = lambda: user
+    app.dependency_overrides[mediaserver.get_optional_mediaserver_favorite_service] = lambda: None
+    with TestClient(app, base_url="http://testserver/api/v1/mediaserver/") as client:
+        yield SimpleNamespace(user=user, root=root, client=client, config=directory)
+    library._index.cache_clear()
+    files.scan.cache_clear()
+    files._nfo.cache_clear()
+
+
+def test_browse_versions_range_and_revoke(home):
+    """
+    火线撤权、分季、同片选版、断点读取、字幕和预览应共享同一个授权边界。
+
+    :param home: 临时库环境
+    """
+    client = home.client
+    server = {"server": library.SERVER}
+    page = client.get("browse", params=server).json()["data"]
+    assert page["total_count"] == 2
+    movie = next(item for item in page["items"] if item["item_type"] == "Movie")
+    series = next(item for item in page["items"] if item["item_type"] == "Series")
+    assert series["child_count"] == series["unplayed_count"] == 2
+    assert client.get("browse", params={**server, "parent_id": series["item_id"]}).json()["data"]["total_count"] == 2
+    assert client.get("filters", params=server).json()["data"]["genres"] == ["剧情"]
+    query = dict(itemid=movie["item_id"], **server)
+    detail = client.get("detail", params=query).json()["data"]
+    assert detail["overview"] == "简介"
+    assert [s["container"] for s in detail["media_sources"]] == ["mp4", "mkv", "hls", "hls", "hls", "hls"]
+    assert client.get("http://testserver" + movie["poster"]).content == b"image"
+    query["media_source_id"] = detail["media_sources"][1]["id"]
+    info = client.get("stream-info", params=query).json()["data"]
+    url = info["content_url"]
+    assert str(home.root) not in json.dumps(info)
+    assert client.head(url).headers["Content-Length"] == "6"
+    response = client.get(url, headers={"Range": "bytes=1-3"})
+    assert response.status_code == 206 and response.content == b"bcd"
+    assert client.get(info["subtitles"][0]["url"]).content == b"hello"
+    assert client.get(info["chapters"][0]["image_url"]).content == b"preview@0.0"
+    assert client.get("stream", params={**query, "media_source_id": "../invalid"}).status_code == 404
+    home.user.sub = 3
+    assert client.get(url).status_code == 404
+    assert client.get(info["subtitles"][0]["url"]).status_code == 404
+    home.user.sub = 1
+    home.config.write_text("[]")
+    assert client.get(url).status_code == 404
+
+
+def test_progress_separates_family_and_rejects_stale_events(home):
+    """
+    成员间进度彼此隔离。换设备、已看、停止后拒绝旧序号。
+
+    :param home: 临时库环境
+    """
+    client = home.client
+    item = library.LocalLibrary(home.user).home(1, item_type="Movie")[0]
+    query = {"server": library.SERVER, "itemid": item.item_id}
+    info = client.get("stream-info", params=query).json()["data"]
+    event = dict(item_id=item.item_id, server=library.SERVER, position_ms=5000, duration_ms=18100, seq=8,
+                 media_source_id=info["media_source_id"], play_session_id=info["play_session_id"])
+    assert client.post("progress", json=event).json()["data"]["reported"]
+    assert not client.post("progress", json=event).json()["data"]["reported"]
+    home.user.sub, home.user.username = 2, "second"
+    assert not library.LocalLibrary(home.user).home(1, resume=True)
+    assert not client.post("progress", json=event).json()["data"]["reported"]
+    home.user.sub, home.user.username = 1, "first"
+    assert library.LocalLibrary(home.user).home(1, resume=True)[0].item_id == item.item_id
+    new = client.get("stream-info", params=query).json()["data"]
+    assert new["resume_position_ms"] == 5000
+    event.update(seq=9, position_ms=18000, state="stopped")
+    assert not client.post("progress", json=event).json()["data"]["reported"]
+    event.update(play_session_id=new["play_session_id"], duration_ms=None)
+    started = dict(event, seq=7, position_ms=0, state="started")
+    assert client.post("progress", json=started).json()["data"]["reported"]
+    assert not client.post("progress", json=dict(event, seq=6)).json()["data"]["reported"]
+    assert client.post("progress", json=event).json()["data"]["reported"]
+    event.update(seq=10, position_ms=2000)
+    assert not client.post("progress", json=event).json()["data"]["reported"]
+    assert library.LocalLibrary(home.user).require(item.item_id).played
+
+
+def test_compatibility_stream_is_private_and_time_bounded(home):
+    """
+    转换播放列表不回显查询凭据，每个片段重新检查当前成员。
+
+    :param home: 临时库环境
+    """
+    view = library.LocalLibrary(home.user)
+    item = view.home(1, item_type="Movie")[0]
+    source = view.detail(item.item_id).media_sources[-1]
+    query = dict(server=library.SERVER, itemid=item.item_id, media_source_id=source.id)
+    client = home.client
+    info = client.get("stream-info", params=query).json()["data"]
+    assert info["file_name"].endswith(".m3u8")
+    url = info["content_url"]
+    manifest = client.get(url + "&ignored=private").text
+    assert "private" not in manifest and "#EXT-X-ENDLIST" in manifest
+    segments = [urljoin(url, line) for line in manifest.splitlines() if line.startswith("stream?")]
+    assert len(segments) == 4
+    assert client.get(segments[2]).content == b"720@12"
+    assert client.get(url + "&segment=4.ts").status_code == 404
+    home.config.write_text("invalid")
+    assert client.get(segments[1]).status_code == 404
+
+
+def test_local_user_visibility_and_season_watch_state(home, monkeypatch):
+    """
+    完整调用客户端发现和已看标记路由，确保父项统计按成员和分集更新。
+
+    :param home: 测试成员和目录
+    :param monkeypatch: 隔离宿主媒体服务器配置
+    """
+    monkeypatch.setattr(mediaserver, "get_configured_system_config", lambda: SimpleNamespace(get=lambda _: []))
+    assert home.client.get("clients").json()["data"] == [{"type": "local", "name": library.SERVER}]
+    view = library.LocalLibrary(home.user)
+    series = view.home(1, item_type="Series")[0]
+    body = dict(server=library.SERVER, item_id=series.item_id, played=True)
+    assert home.client.post("played", json=body).json()["success"]
+    assert library.LocalLibrary(home.user).require(series.item_id).unplayed_count == 0
+    season = next(item for item in view.items.values() if item.item_type == "Season")
+    assert home.client.post("played", json=dict(body, item_id=season.item_id, played=False)).json()["success"]
+    assert library.LocalLibrary(home.user).require(series.item_id).unplayed_count == 1
+    home.user.sub = 3
+    assert home.client.get("clients").json()["data"] == []

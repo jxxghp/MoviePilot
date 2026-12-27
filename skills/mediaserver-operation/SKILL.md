@@ -1,6 +1,6 @@
 ---
 name: mediaserver-operation
-version: 4
+version: 5
 description: >-
   Use this skill when the user asks to inspect, diagnose, or directly operate a
   configured Emby, Jellyfin, Plex, ZSpace, UGREEN, TrimeMedia, or Navidrome
@@ -321,3 +321,7 @@ and optional `media_source_id`; keep parts separate from alternate `media_source
 When selecting another version, fetch its details using that version's media source
 ID (its item ID), then expand its own queue. This REST capability adds no
 `mediaserver_operation` action and does not change the native `items.detail` projection.
+
+## Native local libraries
+
+`MoviePilot Local` is the optional user-scoped library exposed through the native media REST API. It has no external provider credential or administrative provider command. Do not suggest binding a third-party account for it. For setup or access questions, refer to `docs/local-media-library.md` and check the member's folder assignment without requesting tokens or exposing private paths.
