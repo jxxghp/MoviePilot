@@ -791,6 +791,55 @@ def test_refresh_library_by_items_defaults_to_new_and_modified_scan():
     assert _ScanApi.scans == [("1", 1)]
 
 
+@pytest.mark.parametrize("scan_succeeds", [True, False])
+def test_refresh_library_by_items_never_escalates_to_root_scan(monkeypatch, scan_succeeds):
+    """
+    路径不匹配或局部扫描失败时只记录告警并返回 False，不扩大为全部媒体库扫描。
+    """
+    from app.schemas.mediaserver import RefreshMediaItem
+
+    class _ScanApi(_MultiPathFolderApi):
+        token = "test-token"
+        scans: list[str] = []
+        succeed = True
+
+        @staticmethod
+        def scan(media_lib_set_id, scan_type=1, op_type=2):
+            """
+            记录扫描目标并按用例控制成败。
+            """
+            _ScanApi.scans.append(str(media_lib_set_id))
+            return _ScanApi.succeed
+
+    _ScanApi.scans = []
+    _ScanApi.succeed = scan_succeeds
+    ugreen = Ugreen.__new__(Ugreen)
+    ugreen._username = "tester"
+    ugreen._api = _ScanApi()
+    ugreen._connection_mode = Ugreen.INTERNAL_CONNECTION_MODE
+    ugreen._host = "http://127.0.0.1:9999"
+    ugreen._password = "test-password"
+    ugreen._userinfo = {"name": "tester"}
+    ugreen._libraries = {"1": {"name": "电视剧"}, "2": {"name": "电影"}}
+    ugreen._library_paths = ugreen._Ugreen__load_library_paths()
+    ugreen._scan_type = Ugreen._Ugreen__resolve_scan_type()
+    root_calls = []
+    monkeypatch.setattr(ugreen, "refresh_root_library", lambda **_kwargs: root_calls.append(True))
+
+    # 路径无法匹配到任何媒体库
+    unmatched = Path("/other/unknown/episode.mkv")
+    assert ugreen.refresh_library_by_items([RefreshMediaItem(title="未知", target_path=unmatched)]) is False
+    assert root_calls == []
+    assert _ScanApi.scans == []
+
+    # 匹配到单个媒体库，但扫描失败
+    matched = Path("/volume4/3t/影视/mp/电视剧/国产剧/明日乐园 (2026)/Season 1/明日乐园.2026.S01E01.mkv")
+    result = ugreen.refresh_library_by_items([RefreshMediaItem(title="明日乐园", target_path=matched)])
+    assert result is scan_succeeds
+    assert root_calls == []
+    assert _ScanApi.scans == ["1"]
+
+
 def test_media_service_stream_url_uses_post_playback_info_direct_stream():
     """
     绿联媒体库服务应走 POST PlaybackInfo 返回的 DirectStreamUrl 并附加 api_key。

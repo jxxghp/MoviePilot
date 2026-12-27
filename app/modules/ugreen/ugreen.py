@@ -1850,11 +1850,12 @@ class Ugreen:
         """
         合并媒体目标路径所属的库，并请求扫描。
 
-        无法定位任一目标或局部扫描失败时回退到刷新全部媒体库；空输入无需扫描并返回 True。
+        无法定位任一目标或局部扫描失败时只记录告警并返回 False，不扩大为全部媒体库扫描；
+        空输入无需扫描并返回 True。
 
         :param items: 包含目标路径的媒体刷新列表
         :param scan_mode: 本次扫描模式，省略时使用实例配置
-        :return: 刷新结果；未认证时返回 None，媒体库服务模式不支持并返回 False
+        :return: 刷新结果；未认证时返回 None，媒体库服务模式不支持、路径无法匹配或扫描失败时返回 False
         """
         if self.__is_media_service_mode():
             if not self.is_authenticated():
@@ -1873,14 +1874,16 @@ class Ugreen:
         for item in items:
             library_id = self.__match_library_id_by_path(item.target_path)
             if library_id is None:
-                return self.refresh_root_library(scan_mode=scan_mode)
+                logger.warning(f"绿联无法匹配入库路径所属媒体库，跳过本次刷新：{item.target_path}")
+                return False
             library_ids.add(library_id)
 
         for library_id in library_ids:
             lib_name = self._libraries.get(library_id, {}).get("name", library_id)
             logger.info(f"刷新媒体库：{lib_name}（扫描模式: {scan_type}）")
             if not self.__scan_library(library_id=library_id, scan_type=scan_type):
-                return self.refresh_root_library(scan_mode=scan_mode)
+                logger.warning(f"绿联媒体库扫描失败，library_id={library_id}，扫描模式: {scan_type}")
+                return False
 
         return True
 
