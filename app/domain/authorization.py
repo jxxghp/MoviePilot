@@ -219,6 +219,11 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     "system.usage.statistics": (),
     # 发现与探索
     "recommendation.list": (("discovery", "discovery.recommend"),),
+    # 推荐页和探索页共用榜单，工作流仅需额外读取来源目录。
+    "recommendation.browse": (
+        ("discovery", "discovery.recommend"),
+        ("discovery", "discovery.explore"),
+    ),
     "music.explore": (("discovery", "discovery.explore"),),
     "library.latest": (("discovery", None),),
     # 媒体资料查询（发现、搜索、订阅流程均依赖基础识别与详情）

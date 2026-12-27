@@ -34,6 +34,7 @@ from app.api.endpoints import media as media_endpoint
 from app.api.endpoints import mediaserver as mediaserver_endpoint
 from app.api.endpoints import message as message_endpoint
 from app.api.endpoints import plugin as plugin_endpoint
+from app.api.endpoints import recommend as recommend_endpoint
 from app.api.endpoints import rule as rule_endpoint
 from app.api.endpoints import search as search_endpoint
 from app.api.endpoints import site as site_endpoint
@@ -818,6 +819,37 @@ def test_upload_avatar_returns_filename_in_data(monkeypatch):
     assert response.message == ""
     assert not hasattr(response, "message_i18n")
     assert fake_user.values == {"avatar": "data:image/ico;base64,YXZhdGFy"}
+
+
+@pytest.mark.parametrize("route", recommend_endpoint.router.routes, ids=lambda route: route.path)
+def test_recommend_endpoints_use_web_operation_permission(route):
+    """
+    推荐与探索共用榜单，工作流只读来源目录，Agent 入口仍仅接受推荐权限。
+    """
+    check = _dependency_of(route.endpoint, "_")
+    assert check is not verify_token
+    token = TokenPayload(sub=7)
+    user = SimpleNamespace(is_active=True, is_superuser=False, permissions={})
+    service = SimpleNamespace(get_user_by_id=lambda user_id: user)
+
+    for permissions, allowed in (
+        ({"discovery": True, "features": {"discovery.explore": False}}, True),
+        ({"discovery": True, "features": {"discovery.recommend": False}}, route.path != "/agent"),
+        ({"manage": True, "features": {"manage.workflow": True}}, route.path == "/source"),
+        ({"search": True}, False),
+        ({"discovery": True, "features": {"discovery.recommend": False, "discovery.explore": False}}, False),
+        ({"manage": True, "features": {"manage.workflow": False}}, False),
+    ):
+        user.permissions = permissions
+        if allowed:
+            assert check(token, service) is token
+        else:
+            with pytest.raises(HTTPException) as denied:
+                check(token, service)
+            assert denied.value.status_code == 403
+
+    user.is_superuser = True
+    assert check(token, service) is token
 
 
 def _build_json_request(body: bytes) -> Request:

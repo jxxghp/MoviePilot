@@ -7,6 +7,7 @@
 后端按账号当前权限检查站点、下载、整理、文件和工作流操作。未配置子开关的旧账号继承大类权限。
 关闭子开关后，后续请求立即受限。身份无效返回 HTTP 401，账号缺少所需权限返回 HTTP 403。
 
+- 网页账号浏览 `/recommend/` 下的旧版榜单需要 `discovery.recommend` 或 `discovery.explore`。工作流权限 `manage.workflow` 也可读取 `/recommend/source`。访问 `/recommend/agent` 仍需 `discovery.recommend`。
 - 普通和流式资源搜索需要 `search.resource`。提交下载需要资源搜索或订阅权限，控制下载任务需要 `manage.downloading`。
 - 整理历史、整理队列和从历史重整需要 `manage.history`。从文件发起整理需要 `manage.filemanager`。工作流管理需要 `manage.workflow`。
 - 读取配置和编辑站点需要 `manage.site`。搜索、订阅和工作流中的站点选择器对无站点管理权限的账号只返回编号、名称和启用状态。
