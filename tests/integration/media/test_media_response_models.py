@@ -2,6 +2,7 @@
 验证媒体响应模型的兼容字段、音乐实体区分和结果投影。
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -9,6 +10,8 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from app import schemas
+from app.adapters.web.security.access import verify_token
+from app.api.dependencies.auth import get_auth_service
 from app.api.endpoints import media as media_endpoint
 from app.api.endpoints import mediaserver as mediaserver_endpoint
 from app.api.response import ResponseAPIRouter
@@ -18,7 +21,21 @@ from app.domain.context import MusicArtistInfo as CoreMusicArtistInfo
 from app.domain.context import MusicInfo as CoreMusicInfo
 from app.modules.imdb import ImdbModule
 from app.modules.imdb.api import ImdbEpisode, ImdbTitle
+from app.schemas.token import TokenPayload
 from app.schemas.types import MediaSource, MediaType
+
+
+def _allow_active_viewer(app: FastAPI, permissions: dict | None = None) -> None:
+    """
+    注入具备发现权限的普通网页用户，使读取接口经过真实操作权限校验。
+    """
+    app.dependency_overrides[verify_token] = lambda: TokenPayload(sub=1)
+    app.dependency_overrides[get_auth_service] = lambda: Mock(get_user_by_id=Mock(return_value=SimpleNamespace(
+        is_active=True,
+        is_superuser=False,
+        authorization_id=None,
+        permissions=permissions or {"discovery": True},
+    )))
 
 
 @pytest.mark.asyncio
@@ -228,7 +245,7 @@ async def _get_media_detail(
     monkeypatch.setattr(media_endpoint, "MediaChain", Mock(return_value=media_chain))
 
     app = FastAPI()
-    app.dependency_overrides[media_endpoint.verify_token] = lambda: None
+    _allow_active_viewer(app)
     app.include_router(media_endpoint.router, prefix="/api/v1/media")
     async with AsyncClient(
         transport=ASGITransport(app=app),
@@ -421,7 +438,7 @@ async def test_media_exists_response_carries_item_server(server, expected_item) 
     service.find_item = AsyncMock(return_value=MediaServerItemRef(server=server, item_id="100"))
     app = FastAPI()
     app.dependency_overrides[mediaserver_endpoint.get_mediaserver_query_service] = lambda: service
-    app.dependency_overrides[mediaserver_endpoint.verify_token] = lambda: None
+    _allow_active_viewer(app)
     app.include_router(mediaserver_endpoint.router, prefix="/api/v1/mediaserver")
 
     async with AsyncClient(

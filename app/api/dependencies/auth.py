@@ -5,7 +5,7 @@
 from collections.abc import Callable
 from typing import Any, cast
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -303,14 +303,16 @@ def require_web_operation_async(operation_id: str) -> Callable[..., Any]:
     return check
 
 
-def require_operation_token(operation_id: str, *, resource: bool = False) -> Callable[..., _SchemaTokenPayload]:
+def require_operation_token(*operation_ids: str, resource: bool = False) -> Callable[..., _SchemaTokenPayload]:
     """
-    校验搜索权限并保留令牌中的搜索归属，流式请求只接受资源 Cookie。
+    校验操作权限并保留令牌中的身份归属，流式请求只接受资源 Cookie。
 
-    :param operation_id: 搜索或结果读取操作
+    :param operation_ids: 当前固定路由允许的受控操作；同一路由承载多个操作时任一满足即可
     :param resource: 是否使用资源令牌而非普通访问令牌
     :return: 使用独立短会话读取实时权限的依赖，避免搜索流长期占用数据库连接
     """
+    if not operation_ids:
+        raise ValueError("至少需要一个受控操作")
     verify = verify_resource_token if resource else verify_token
 
     def check(
@@ -321,14 +323,88 @@ def require_operation_token(operation_id: str, *, resource: bool = False) -> Cal
         渠道令牌已按请求路径和操作复核，普通账号按最新权限复核。
         """
         if token.agent_authorization_id:
-            if token.agent_operation != operation_id:
+            if token.agent_operation not in operation_ids:
                 raise HTTPException(status_code=403, detail="用户权限不足")
             return token
         user = auth.get_user_by_id(token.sub) if token.sub is not None else None
         if not user or not user.is_active:
             raise HTTPException(status_code=401, detail="用户不存在或已禁用", headers={"WWW-Authenticate": "Bearer"})
-        ensure_web_operation(user, operation_id)
+        if not any(is_web_operation_allowed(user, operation_id) for operation_id in operation_ids):
+            raise HTTPException(status_code=403, detail="用户权限不足")
         return token
+
+    return check
+
+
+def require_web_permission(category: str, feature: str | None = None) -> Callable[..., Any]:
+    """
+    为没有受控操作登记的读取接口补充分类/功能权限校验。
+
+    渠道主体已在令牌签发时按渠道能力复核；
+    网页用户按实时权限复核，避免前端隐藏入口后接口仍可直连。
+
+    :param category: 顶层权限分类名
+    :param feature: 可选功能级权限键
+    :return: 校验分类/功能权限并返回当前激活用户的异步依赖
+    """
+    async def check(current_user: Any = Depends(get_current_active_user_async)) -> Any:
+        """
+        按实时权限复核当前网页登录用户。
+        """
+        if getattr(current_user, "authorization_id", None):
+            return current_user
+        if not has_web_permission(
+            bool(getattr(current_user, "is_superuser", False)),
+            getattr(current_user, "permissions", None),
+            category,
+            feature,
+        ):
+            raise HTTPException(status_code=403, detail="用户权限不足")
+        return current_user
+
+    return check
+
+
+async def _read_request_media_type(request: Request) -> str | None:
+    """
+    读取请求体中的媒体类型，供订阅写入操作细分功能权限。
+
+    :param request: 当前请求
+    :return: 请求体中的媒体类型；请求体无法解析时返回 None
+    """
+    try:
+        payload = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        return None
+    value = payload.get("type") if isinstance(payload, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def require_subscribe_operation(operation_id: str) -> Callable[..., Any]:
+    """
+    校验订阅写入操作，并按请求体的媒体类型复核电影/电视/音乐功能开关。
+
+    :param operation_id: 订阅新增或更新操作标识
+    :return: 返回当前激活用户的异步依赖
+    """
+    async def check(
+        request: Request,
+        current_user: Any = Depends(get_current_active_user_async),
+    ) -> Any:
+        """
+        渠道主体沿用固定能力范围，网页用户按媒体类型复核功能权限。
+        """
+        if getattr(current_user, "authorization_id", None):
+            return ensure_web_operation(current_user, operation_id)
+        allowed, reason = authorize_web_operation(
+            bool(getattr(current_user, "is_superuser", False)),
+            getattr(current_user, "permissions", None),
+            operation_id,
+            media_type=await _read_request_media_type(request),
+        )
+        if not allowed:
+            raise HTTPException(status_code=403, detail=reason)
+        return current_user
 
     return check
 

@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.api.dependencies import auth as auth_dependencies
 from app.api.endpoints import system
 from app.application import rules
 from app.chain.search.facade import SearchChain
@@ -46,7 +47,9 @@ def rule_test_api(monkeypatch):
     monkeypatch.setattr(system, "SearchChain", lambda: chain)
     app = FastAPI()
     app.include_router(system.router, prefix="/api/v1/system")
-    app.dependency_overrides[system.verify_token] = lambda: object()
+    app.dependency_overrides[auth_dependencies.get_current_active_user] = lambda: SimpleNamespace(
+        is_active=True, is_superuser=False, permissions={"search": True},
+    )
     with TestClient(app) as client:
         client.params = {"title": "The.Film.2026.1080p.WEB-DL", "subtitle": "简中", "rulegroup_name": group.name}
         yield client, group, recognize

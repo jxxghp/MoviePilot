@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11763,
-  "edge_sha256": "18500ad4d7237c93e74c4327279555412b2688661627ea15b1b29381625fd311",
+  "edge_count": 11761,
+  "edge_sha256": "3ad5536e235f4c421dabe8e9fb4146c73c48e8331d84d5ffb63d7533967c7528",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -2871,10 +2871,6 @@
     "app.api.endpoints.github -> app.schemas",
     "app.api.endpoints.github -> app.schemas.github",
     "app.api.endpoints.github -> app.schemas.response",
-    "app.api.endpoints.history -> app.adapters",
-    "app.api.endpoints.history -> app.adapters.web",
-    "app.api.endpoints.history -> app.adapters.web.security",
-    "app.api.endpoints.history -> app.adapters.web.security.access",
     "app.api.endpoints.history -> app.agent",
     "app.api.endpoints.history -> app.agent.contracts",
     "app.api.endpoints.history -> app.agent.prompt",
@@ -3346,6 +3342,8 @@
     "app.api.endpoints.recommend -> app.adapters.web.security",
     "app.api.endpoints.recommend -> app.adapters.web.security.access",
     "app.api.endpoints.recommend -> app.api",
+    "app.api.endpoints.recommend -> app.api.dependencies",
+    "app.api.endpoints.recommend -> app.api.dependencies.auth",
     "app.api.endpoints.recommend -> app.api.response",
     "app.api.endpoints.recommend -> app.application",
     "app.api.endpoints.recommend -> app.application.music",

@@ -3,6 +3,7 @@
 """
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
@@ -10,12 +11,27 @@ import pytest
 from fastapi import FastAPI
 
 from app.adapters.web.security.access import verify_token
+from app.api.dependencies.auth import get_auth_service
 from app.api.endpoints import media as media_endpoints
 from app.api.endpoints.media import search
 from app.chain.base import ChainBase
 from app.modules.douban import DoubanModule
 from app.modules.themoviedb import TheMovieDbModule
+from app.schemas.token import TokenPayload
 from app.schemas.types import MediaSource, MediaType
+
+
+def _allow_media_search_viewer(app: FastAPI) -> None:
+    """
+    注入具备发现权限的普通网页用户，真实经过搜索操作权限校验。
+    """
+    app.dependency_overrides[verify_token] = lambda: TokenPayload(sub=1)
+    app.dependency_overrides[get_auth_service] = lambda: Mock(get_user_by_id=Mock(return_value=SimpleNamespace(
+        is_active=True,
+        is_superuser=False,
+        authorization_id=None,
+        permissions={"discovery": True},
+    )))
 
 
 @pytest.mark.parametrize(
@@ -85,7 +101,7 @@ async def test_media_search_route_accepts_comma_separated_music_sources() -> Non
     chain.async_search_music = AsyncMock(return_value=[])
     app = FastAPI()
     app.include_router(media_endpoints.router, prefix="/api/v1/media")
-    app.dependency_overrides[verify_token] = lambda: Mock()
+    _allow_media_search_viewer(app)
 
     with patch("app.api.endpoints.media.MediaChain", return_value=chain):
         async with httpx.AsyncClient(
@@ -126,7 +142,7 @@ async def test_media_search_route_limits_untyped_music_search_to_recordings_and_
     chain.async_search_music = AsyncMock(return_value=[])
     app = FastAPI()
     app.include_router(media_endpoints.router, prefix="/api/v1/media")
-    app.dependency_overrides[verify_token] = lambda: Mock()
+    _allow_media_search_viewer(app)
 
     with patch("app.api.endpoints.media.MediaChain", return_value=chain):
         async with httpx.AsyncClient(
@@ -157,7 +173,7 @@ async def test_person_search_keeps_musicbrainz_in_the_person_branch() -> None:
     chain.async_search_music = AsyncMock(return_value=[])
     app = FastAPI()
     app.include_router(media_endpoints.router, prefix="/api/v1/media")
-    app.dependency_overrides[verify_token] = lambda: Mock()
+    _allow_media_search_viewer(app)
 
     with patch("app.api.endpoints.media.MediaChain", return_value=chain):
         async with httpx.AsyncClient(
@@ -186,7 +202,7 @@ async def test_media_search_route_accepts_repeated_enum_sources() -> None:
     chain.async_search = AsyncMock(return_value=(Mock(), []))
     app = FastAPI()
     app.include_router(media_endpoints.router, prefix="/api/v1/media")
-    app.dependency_overrides[verify_token] = lambda: Mock()
+    _allow_media_search_viewer(app)
 
     with patch("app.api.endpoints.media.MediaChain", return_value=chain):
         async with httpx.AsyncClient(
@@ -218,7 +234,7 @@ async def test_media_search_route_deduplicates_repeated_sources() -> None:
     chain.async_search = AsyncMock(return_value=(Mock(), []))
     app = FastAPI()
     app.include_router(media_endpoints.router, prefix="/api/v1/media")
-    app.dependency_overrides[verify_token] = lambda: Mock()
+    _allow_media_search_viewer(app)
 
     with patch("app.api.endpoints.media.MediaChain", return_value=chain):
         async with httpx.AsyncClient(
@@ -251,7 +267,7 @@ async def test_media_search_route_forwards_plugin_source() -> None:
     chain.async_search = AsyncMock(return_value=(Mock(), []))
     app = FastAPI()
     app.include_router(media_endpoints.router, prefix="/api/v1/media")
-    app.dependency_overrides[verify_token] = lambda: Mock()
+    _allow_media_search_viewer(app)
 
     with patch("app.api.endpoints.media.MediaChain", return_value=chain):
         async with httpx.AsyncClient(

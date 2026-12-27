@@ -8,7 +8,7 @@ from fastapi import Depends, Query
 
 from app.api.dependencies.auth import (
     get_current_active_user,
-    get_current_active_user_async,
+    require_web_operation_async,
 )
 from app.api.dependencies.subscription import (
     get_search_subscriptions_command,
@@ -123,7 +123,7 @@ def refresh_subscribes(
 async def reset_subscribes(
     subid: int,
     mutation: SubscriptionMutationService = Depends(get_subscription_mutation_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.reset")),
 ) -> Any:
     """
     重置一个订阅。
@@ -177,7 +177,7 @@ def check_subscribes(
 async def search_subscribes(
     subscription_type: SubscriptionTypeParam = None,
     command: SearchSubscriptionsCommand = Depends(get_search_subscriptions_command),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.search")),
 ) -> Any:
     """
     搜索当前用户可管理的订阅，可选按媒体类型限定处理范围。
@@ -215,7 +215,7 @@ async def search_subscribe(
     subscribe_id: int,
     subscription_type: SubscriptionTypeParam = None,
     command: SearchSubscriptionsCommand = Depends(get_search_subscriptions_command),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.search")),
 ) -> Any:
     """
     根据订阅编号搜索一个订阅，可选校验媒体类型。

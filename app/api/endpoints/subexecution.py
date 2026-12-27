@@ -13,7 +13,10 @@ from starlette.responses import Response, StreamingResponse
 
 from app.adapters.web.security.access import verify_resource_token
 from app.api.context import get_host_runtime
-from app.api.dependencies.auth import get_current_active_user_async
+from app.api.dependencies.auth import (
+    get_current_active_user_async,
+    require_web_operation_async,
+)
 from app.api.dependencies.subscription import (
     get_subscription_execution_status_service,
     get_subscription_query_service,
@@ -159,7 +162,7 @@ async def list_subscription_execution_batches(
     limit: int = 10,
     status_service: SubscriptionExecutionStatusService = Depends(get_subscription_execution_status_service),
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.execution.list")),
 ) -> Any:
     """
     返回当前用户完整可见的最近搜索批次。
@@ -181,7 +184,7 @@ async def get_subscription_execution_batch(
     batch_id: str,
     status_service: SubscriptionExecutionStatusService = Depends(get_subscription_execution_status_service),
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.execution.get")),
 ) -> Any:
     """
     按稳定 ID 返回当前用户可访问的搜索批次。
@@ -205,7 +208,7 @@ async def cancel_subscription_execution_batch(
     batch_id: str,
     status_service: SubscriptionExecutionStatusService = Depends(get_subscription_execution_status_service),
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.execution.cancel")),
 ) -> Any:
     """
     在权限校验后请求取消尚未越过下载副作用边界的任务。

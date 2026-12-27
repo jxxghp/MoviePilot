@@ -12,10 +12,13 @@ from unittest.mock import AsyncMock, Mock
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.adapters.web.security.access import verify_token
+from app.api.dependencies.auth import get_auth_service
 from app.api.endpoints import tmdb as tmdb_endpoint
 from app.modules.themoviedb import TheMovieDbModule
 from app.modules.themoviedb.tmdbapi import TmdbApi
 from app.schemas.tmdb import TmdbEpisode
+from app.schemas.token import TokenPayload
 
 GROUP_ID = "5ad0ec240e0a26303f00d84d"
 
@@ -237,7 +240,13 @@ def test_season_episodes_response_includes_episode_id(monkeypatch) -> None:
         tmdb_endpoint, "TmdbChain", lambda: SimpleNamespace(async_tmdb_episodes=episodes)
     )
     app = FastAPI()
-    app.dependency_overrides[tmdb_endpoint.verify_token] = lambda: None
+    app.dependency_overrides[verify_token] = lambda: TokenPayload(sub=1)
+    app.dependency_overrides[get_auth_service] = lambda: Mock(get_user_by_id=Mock(return_value=SimpleNamespace(
+        is_active=True,
+        is_superuser=False,
+        authorization_id=None,
+        permissions={"discovery": True},
+    )))
     app.include_router(tmdb_endpoint.router, prefix="/api/v1/tmdb")
 
     with TestClient(app) as client:

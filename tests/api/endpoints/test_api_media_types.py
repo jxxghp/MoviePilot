@@ -11,13 +11,29 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
+from app.adapters.web.security.access import verify_token
+from app.api.dependencies.auth import get_auth_service
 from app.api.endpoints import douban, media, mediaserver, search, site, subscribe, tmdb, transfer
 from app.runtime.config import settings
 from app.schemas.file import FileItem
 from app.schemas.subscribe import Subscribe
+from app.schemas.token import TokenPayload
 from app.schemas.transfer import ManualTransferItem
 from app.schemas.types import MediaSource, MediaType
 from app.schemas.workflow import MediaInfo
+
+
+def _allow_shared_subscription_viewer(app: FastAPI) -> None:
+    """
+    注入具备订阅权限的普通网页用户，用于校验共享订阅公开响应。
+    """
+    app.dependency_overrides[verify_token] = lambda: TokenPayload(sub=1)
+    app.dependency_overrides[get_auth_service] = lambda: Mock(get_user_by_id=Mock(return_value=SimpleNamespace(
+        is_active=True,
+        is_superuser=False,
+        authorization_id=None,
+        permissions={"subscribe": True},
+    )))
 
 MEDIA_TYPES = [
     ("movie", MediaType.MOVIE),
@@ -170,7 +186,7 @@ def test_popular_subscriptions_validates_year_in_http_response(monkeypatch, year
         subscribe.MoviePilotServerHelper, "async_get_subscribe_statistic", statistic,
     )
     app = FastAPI()
-    app.dependency_overrides[subscribe.verify_token] = lambda: None
+    _allow_shared_subscription_viewer(app)
     app.include_router(subscribe.router, prefix="/api/v1/subscribe")
 
     with TestClient(app) as client:
@@ -210,7 +226,7 @@ def test_shared_subscriptions_localize_images_without_mutating_upstream_cache(
     original = deepcopy(records)
     monkeypatch.setattr(subscribe.MoviePilotServerHelper, method, AsyncMock(return_value=records))
     app = FastAPI()
-    app.dependency_overrides[subscribe.verify_token] = lambda: None
+    _allow_shared_subscription_viewer(app)
     app.include_router(subscribe.router, prefix="/api/v1/subscribe")
 
     with TestClient(app) as client:
