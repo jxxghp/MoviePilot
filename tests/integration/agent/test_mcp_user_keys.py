@@ -711,8 +711,13 @@ def test_filter_api_schema_for_user_preserves_original_schema() -> None:
         is_allowed=lambda op_id: authorize_web_operation(False, empty_perms, op_id)[0],
     )
     assert len(raw["oneOf"]) == original_count
-    assert set(filtered["properties"]["operation_id"]["enum"]) == {"config.user.get", "config.public.get"}
-    assert len(filtered["oneOf"]) == 2
+    assert set(filtered["properties"]["operation_id"]["enum"]) == {
+        "config.user.get",
+        "config.public.get",
+        "plugin.statistics",
+        "system.usage.statistics",
+    }
+    assert len(filtered["oneOf"]) == 4
 
     superuser_filtered = filter_api_schema_for_user(
         raw,
