@@ -12,6 +12,7 @@ import sysconfig
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, TypeVar
+from urllib.parse import urlsplit
 
 from app.adapters.network.http import (
     HttpConnectionError,
@@ -142,16 +143,90 @@ class ResourceHelper:
             files.append(f"sites.cp{python_ver}-win_amd64.pyd")
         return files
 
+    @staticmethod
+    def _github_contents_api_url(raw_url: str) -> Optional[str]:
+        """
+        将公开的 raw.githubusercontent.com 地址转换为官方 Contents API 原文地址。
+
+        仅接受 HTTPS 且主机为 ``raw.githubusercontent.com`` 的路径，避免向任意第三方地址
+        派生带认证头的兜底请求。
+
+        :param raw_url: 原始资源下载地址
+        :return: 官方 Contents API 原文地址；非 raw.githubusercontent.com 地址时返回 None
+        """
+        parsed = urlsplit(raw_url)
+        parts = [part for part in parsed.path.split("/") if part]
+        if (
+            parsed.scheme != "https"
+            or (parsed.hostname or "").lower() != "raw.githubusercontent.com"
+            or len(parts) < 4
+        ):
+            return None
+        owner, repo, branch, *path_parts = parts
+        return (
+            f"https://api.github.com/repos/{owner}/{repo}"
+            f"/contents/{'/'.join(path_parts)}?ref={branch}"
+        )
+
+    @staticmethod
+    def _github_api_raw_headers() -> Optional[dict[str, str]]:
+        """
+        构造官方 Contents API 原文下载使用的认证请求头；未配置 GitHub 令牌时返回 None。
+
+        :return: 附带 ``Accept: application/vnd.github.raw`` 的请求头副本；无令牌时返回 None
+        """
+        raw_headers = get_runtime_setting("GITHUB_HEADERS")
+        if not isinstance(raw_headers, dict) or not raw_headers.get("Authorization"):
+            return None
+        return {**raw_headers, "Accept": "application/vnd.github.raw"}
+
+    @staticmethod
+    def _is_retryable_http_error(error: BaseException | None) -> bool:
+        """
+        判断底层传输异常是否属于可重试的暂时性网络或上游过载故障。
+
+        :param error: HTTP 请求异常或其因果链中的底层异常
+        :return: 属于连接、超时、流中断或可重试 HTTP 状态码时返回 True
+        """
+        if not isinstance(error, HttpRequestError):
+            return False
+        return isinstance(error, (HttpConnectionError, HttpTimeoutError, HttpStreamError)) or (
+            isinstance(error, HttpResponseError)
+            and error.response is not None
+            and error.response.status_code in _RETRYABLE_HTTP_STATUSES
+        )
+
     def _load_resource_info(self) -> Optional[Response]:
         """
-        按请求时的代理配置读取 V3 清单，暂时性网络失败最多尝试三次。
+        按请求时的代理配置匿名读取公开 V3 清单，暂时性网络失败最多尝试三次；
+        重试耗尽且已配置 GitHub 令牌时，回退到官方 Contents API 原文接口。
 
         :raises RuntimeError: 请求失败，包含阶段、HTTP 状态或底层网络原因
         """
-        return self._request_with_retry(
-            lambda: self._get_response(self._proxied(self._repo), self.proxies, 10),
-            "读取站点资源清单",
-        )
+        try:
+            return self._request_with_retry(
+                lambda: self._get_response(self._proxied(self._repo), self.proxies, 10),
+                "读取站点资源清单",
+            )
+        except RuntimeError as error:
+            api_url = self._github_contents_api_url(self._repo)
+            api_headers = self._github_api_raw_headers()
+            if api_url is None or api_headers is None or not self._is_retryable_http_error(error.__cause__):
+                raise
+            logger.warning(f"公开站点资源清单读取失败，尝试通过 GitHub Contents API 兜底：{error}")
+            try:
+                return self._get_response(
+                    api_url,
+                    get_runtime_setting("PROXY"),
+                    30,
+                    headers=api_headers,
+                )
+            except HttpRequestError as fallback_error:
+                logger.warning(
+                    "GitHub Contents API 兜底读取站点资源清单失败："
+                    f"{type(fallback_error).__name__}：{mask_url_credentials(str(fallback_error))}"
+                )
+                raise error from fallback_error
 
     @staticmethod
     def _check_response(response: Optional[Response]) -> Response:
@@ -164,13 +239,29 @@ class ResourceHelper:
             raise HttpResponseError(f"HTTP {response.status_code}", response=response)
         return response
 
-    def _get_response(self, url: str, proxies: Optional[dict[str, str]], timeout: int) -> Response:
+    def _get_response(
+        self,
+        url: str,
+        proxies: Optional[dict[str, str]],
+        timeout: int,
+        *,
+        headers: Optional[dict[str, str]] = None,
+    ) -> Response:
         """
         读取完整响应并保留传输异常；非成功响应在重试前释放。
+
+        公开静态资源与镜像站请求不得发送 GitHub 认证头，既避免绕过 CDN 公共缓存，
+        也防止令牌外泄到第三方镜像站；仅官方 GitHub API 出口显式传入认证头。
+
+        :param url: 目标请求地址
+        :param proxies: 本次请求使用的代理映射
+        :param timeout: 单次请求超时秒数
+        :param headers: 可选请求头，留空表示匿名公开请求
+        :return: 状态码为 200 的 HTTP 响应
         """
         response = RequestUtils(
             proxies=proxies,
-            headers=get_runtime_setting("GITHUB_HEADERS"),
+            headers=headers,
             timeout=timeout,
             verify=True,
         ).get_res(url, raise_exception=True)
@@ -181,8 +272,8 @@ class ResourceHelper:
                 response.close()
             raise
 
-    @staticmethod
-    def _request_with_retry(action: Callable[[], _RequestResult], label: str) -> _RequestResult:
+    @classmethod
+    def _request_with_retry(cls, action: Callable[[], _RequestResult], label: str) -> _RequestResult:
         """
         对资源幂等请求作三次有界尝试，间隔一秒、两秒，不重试解析或磁盘错误。
 
@@ -196,11 +287,7 @@ class ResourceHelper:
             try:
                 return action()
             except HttpRequestError as error:
-                retryable = isinstance(error, (HttpConnectionError, HttpTimeoutError, HttpStreamError)) or (
-                    isinstance(error, HttpResponseError)
-                    and error.response is not None
-                    and error.response.status_code in _RETRYABLE_HTTP_STATUSES
-                )
+                retryable = cls._is_retryable_http_error(error)
                 detail = f"{type(error).__name__}：{mask_url_credentials(str(error))}"
                 if not retryable or attempt >= 3:
                     raise RuntimeError(f"{label}失败（{attempt} 次请求）：{detail}") from error
@@ -297,10 +384,15 @@ class ResourceHelper:
 
     def get_download_files(self, update_info: dict[str, Any]) -> list[dict[str, Any]]:
         """
-        有限重试资源目录 API，补齐待下载地址和大小；API 沿用全局代理。
+        有限重试资源目录 API，补齐待下载地址和大小；API 沿用全局代理与 GitHub 认证头。
         """
         response = self._request_with_retry(
-            lambda: self._get_response(self._files_api, get_runtime_setting("PROXY"), 30),
+            lambda: self._get_response(
+                self._files_api,
+                get_runtime_setting("PROXY"),
+                30,
+                headers=get_runtime_setting("GITHUB_HEADERS"),
+            ),
             "读取站点资源目录",
         )
         try:
@@ -359,6 +451,58 @@ class ResourceHelper:
             )
         return prepared
 
+    def _stream_resource_file(
+        self,
+        url: str,
+        destination: Path,
+        total: int,
+        *,
+        proxies: Optional[dict[str, str]],
+        headers: Optional[dict[str, str]],
+        on_progress: Callable[[int, int], None] | None,
+    ) -> str:
+        """
+        流式下载单个完整资源文件并校验长度，失败时回滚进度并清理临时文件。
+
+        :param url: 实际请求地址
+        :param destination: 最终落盘路径
+        :param total: 预期文件字节数，0 表示不校验长度
+        :param proxies: 本次请求使用的代理映射
+        :param headers: 本次请求附带的请求头，公开下载应留空
+        :param on_progress: 已写入字节增量回调，失败时以负增量回滚
+        :return: 完整文件的 SHA256 十六进制摘要
+        """
+        temporary = destination.with_suffix(destination.suffix + ".part")
+        current = 0
+        digest = hashlib.sha256()
+        try:
+            with RequestUtils(
+                proxies=proxies,
+                headers=headers,
+                timeout=180,
+                verify=True,
+            ).get_stream(url, raise_exception=True) as response:
+                stream = self._check_response(response)
+                with temporary.open("wb") as output:
+                    for chunk in stream.iter_content(chunk_size=256 * 1024):
+                        if not chunk:
+                            continue
+                        output.write(chunk)
+                        digest.update(chunk)
+                        current += len(chunk)
+                        if on_progress:
+                            on_progress(len(chunk), total)
+            if total > 0 and current != total:
+                raise HttpStreamError(f"资源文件长度不符：预期 {total} 字节，收到 {current} 字节")
+            temporary.replace(destination)
+            return digest.hexdigest()
+        except HttpRequestError:
+            if on_progress and current:
+                on_progress(-current, total)
+            raise
+        finally:
+            temporary.unlink(missing_ok=True)
+
     def _download_resource(
         self,
         resource: dict[str, Any],
@@ -366,48 +510,50 @@ class ResourceHelper:
         on_progress: Callable[[int, int], None] | None,
     ) -> str:
         """
-        重试单个完整文件，校验长度后原子替换，始终清理未完成内容。
+        匿名重试单个完整资源文件，校验长度后原子替换并始终清理未完成内容；
+        可重试失败耗尽且已配置 GitHub 令牌时，回退到官方 Contents API 原文接口。
 
+        :param resource: 含 download_url 与 size 的资源元数据
+        :param destination: 最终落盘路径
+        :param on_progress: 已写入字节增量回调，失败尝试不计入最终进度
         :return: 最后一次成功传输的 SHA256；失败尝试不计入摘要与进度
         """
-        temporary = destination.with_suffix(destination.suffix + ".part")
+        raw_url = str(resource["download_url"])
         total = int(resource.get("size") or 0)
-
-        def download() -> str:
-            """
-            单次流式传输失败时撤回进度，保证重试从空文件和新摘要开始。
-            """
-            current = 0
-            digest = hashlib.sha256()
-            try:
-                with RequestUtils(
+        label = f"下载资源文件 {destination.name}"
+        try:
+            return self._request_with_retry(
+                lambda: self._stream_resource_file(
+                    self._proxied(raw_url),
+                    destination,
+                    total,
                     proxies=self.proxies,
-                    headers=get_runtime_setting("GITHUB_HEADERS"),
-                    timeout=180,
-                    verify=True,
-                ).get_stream(self._proxied(str(resource["download_url"])), raise_exception=True) as response:
-                    stream = self._check_response(response)
-                    with temporary.open("wb") as output:
-                        for chunk in stream.iter_content(chunk_size=256 * 1024):
-                            if not chunk:
-                                continue
-                            output.write(chunk)
-                            digest.update(chunk)
-                            current += len(chunk)
-                            if on_progress:
-                                on_progress(len(chunk), total)
-                if total > 0 and current != total:
-                    raise HttpStreamError(f"资源文件长度不符：预期 {total} 字节，收到 {current} 字节")
-                temporary.replace(destination)
-                return digest.hexdigest()
-            except HttpRequestError:
-                if on_progress and current:
-                    on_progress(-current, total)
+                    headers=None,
+                    on_progress=on_progress,
+                ),
+                label,
+            )
+        except RuntimeError as error:
+            api_url = self._github_contents_api_url(raw_url)
+            api_headers = self._github_api_raw_headers()
+            if api_url is None or api_headers is None or not self._is_retryable_http_error(error.__cause__):
                 raise
-            finally:
-                temporary.unlink(missing_ok=True)
-
-        return self._request_with_retry(download, f"下载资源文件 {destination.name}")
+            logger.warning(f"公开资源文件 {destination.name} 下载失败，尝试通过 GitHub Contents API 兜底：{error}")
+            try:
+                return self._stream_resource_file(
+                    api_url,
+                    destination,
+                    total,
+                    proxies=get_runtime_setting("PROXY"),
+                    headers=api_headers,
+                    on_progress=on_progress,
+                )
+            except HttpRequestError as fallback_error:
+                logger.warning(
+                    f"GitHub Contents API 兜底下载资源文件 {destination.name} 失败："
+                    f"{type(fallback_error).__name__}：{mask_url_credentials(str(fallback_error))}"
+                )
+                raise error from fallback_error
 
     def check(
         self,
