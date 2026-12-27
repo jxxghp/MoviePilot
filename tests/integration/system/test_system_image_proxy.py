@@ -1301,3 +1301,128 @@ async def test_cache_img_endpoint_respects_global_image_cache_setting(
     else:
         assert isolated_image_cache.file_cache.get(cache_key, region="images") is None
         assert not list((tmp_path / "images").rglob("*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_direct_image_failure_falls_back_to_system_proxy(
+    monkeypatch, tmp_path, isolated_image_cache, mode,
+):
+    """
+    显式直连失败时用系统代理重试一次；内网直连成功则不触发回退。
+    """
+    url = "https://image.tmdb.org/t/p/w500/abc.jpg"
+    content = _image_bytes("PNG")
+    config = ChainRuntimeConfig(
+        media_extensions=(), cache_path=tmp_path,
+        proxy={"all": "http://proxy.example:7890"},
+    )
+    monkeypatch.setattr(image_service, "get_chain_runtime_config_snapshot", lambda: config)
+    monkeypatch.setattr(image_service.SecurityUtils, "is_safe_url", Mock(return_value=True))
+    monkeypatch.setattr(image_service.SecurityUtils, "is_safe_url_async", AsyncMock(return_value=True))
+    calls = []
+
+    def respond(target, *, options):
+        """
+        直连网络层失败返回 None，走代理时返回真实图片。
+        """
+        calls.append((target, options))
+        if options.get("proxies") is None:
+            return None
+        return Mock(status_code=200, content=content)
+
+    transport = _FakeImageTransport()
+    monkeypatch.setattr(transport, "get", Mock(side_effect=respond))
+    monkeypatch.setattr(transport, "async_get", AsyncMock(side_effect=respond))
+    configure_image_ports(transport=transport, internal_address=_FakeInternalAddress())
+    helper = isolated_image_cache
+
+    if mode == "async":
+        result = await helper.async_fetch_image_with_mime_type(url, proxy=False)
+    else:
+        result = helper.fetch_image_with_mime_type(url, proxy=False)
+
+    assert result == (content, "image/png")
+    proxies_seen = [call[1].get("proxies") for call in calls]
+    assert None in proxies_seen
+    assert config.proxy in proxies_seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_direct_image_success_does_not_fallback(
+    monkeypatch, tmp_path, isolated_image_cache, mode,
+):
+    """
+    显式直连成功时保持直连，不额外走系统代理。
+    """
+    url = "https://image.tmdb.org/t/p/w500/abc.jpg"
+    content = _image_bytes("PNG")
+    config = ChainRuntimeConfig(
+        media_extensions=(), cache_path=tmp_path,
+        proxy={"all": "http://proxy.example:7890"},
+    )
+    monkeypatch.setattr(image_service, "get_chain_runtime_config_snapshot", lambda: config)
+    monkeypatch.setattr(image_service.SecurityUtils, "is_safe_url", Mock(return_value=True))
+    monkeypatch.setattr(image_service.SecurityUtils, "is_safe_url_async", AsyncMock(return_value=True))
+    calls = []
+
+    def respond(target, *, options):
+        """
+        直连直接返回真实图片。
+        """
+        calls.append((target, options))
+        return Mock(status_code=200, content=content)
+
+    transport = _FakeImageTransport()
+    monkeypatch.setattr(transport, "get", Mock(side_effect=respond))
+    monkeypatch.setattr(transport, "async_get", AsyncMock(side_effect=respond))
+    configure_image_ports(transport=transport, internal_address=_FakeInternalAddress())
+    helper = isolated_image_cache
+
+    if mode == "async":
+        result = await helper.async_fetch_image_with_mime_type(url, proxy=False)
+    else:
+        result = helper.fetch_image_with_mime_type(url, proxy=False)
+
+    assert result == (content, "image/png")
+    assert len(calls) == 1
+    assert calls[0][1]["proxies"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_direct_failure_without_proxy_config_does_not_retry(
+    monkeypatch, tmp_path, isolated_image_cache, mode,
+):
+    """
+    未配置系统代理时，直连失败不再无意义重试。
+    """
+    url = "https://image.tmdb.org/t/p/w500/abc.jpg"
+    config = ChainRuntimeConfig(media_extensions=(), cache_path=tmp_path)
+    monkeypatch.setattr(image_service, "get_chain_runtime_config_snapshot", lambda: config)
+    monkeypatch.setattr(image_service.SecurityUtils, "is_safe_url", Mock(return_value=True))
+    monkeypatch.setattr(image_service.SecurityUtils, "is_safe_url_async", AsyncMock(return_value=True))
+    calls = []
+
+    def respond(target, *, options):
+        """
+        直连网络层失败。
+        """
+        calls.append((target, options))
+        return None
+
+    transport = _FakeImageTransport()
+    monkeypatch.setattr(transport, "get", Mock(side_effect=respond))
+    monkeypatch.setattr(transport, "async_get", AsyncMock(side_effect=respond))
+    configure_image_ports(transport=transport, internal_address=_FakeInternalAddress())
+    helper = isolated_image_cache
+
+    if mode == "async":
+        result = await helper.async_fetch_image_with_mime_type(url, proxy=False)
+    else:
+        result = helper.fetch_image_with_mime_type(url, proxy=False)
+
+    assert result is None
+    proxies_seen = [call[1].get("proxies") for call in calls]
+    assert proxies_seen and all(proxy is None for proxy in proxies_seen)
