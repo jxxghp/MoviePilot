@@ -301,8 +301,8 @@ def test_resolve_scan_type():
     assert resolve(scan_type=1) == 1
     assert resolve(scan_type=2) == 2
     assert resolve(scan_type=3) == 3
-    assert resolve(scan_mode="unknown") == 2
-    assert resolve() == 2
+    assert resolve(scan_mode="unknown") == 1
+    assert resolve() == 1
 
 
 def test_resolve_verify_ssl():
@@ -754,6 +754,92 @@ def test_match_library_id_by_path_hits_local_path_of_multi_mount_library():
     assert ugreen._Ugreen__match_library_id_by_path(Path("/other/unknown")) is None
 
 
+def test_refresh_library_by_items_defaults_to_new_and_modified_scan():
+    """
+    入库自动刷新默认采用「新添加和修改」扫描模式，避免遍历整个媒体库刷新无关条目时间戳。
+    """
+    from app.schemas.mediaserver import RefreshMediaItem
+
+    class _ScanApi(_MultiPathFolderApi):
+        token = "test-token"
+        scans: list[tuple[str, int]] = []
+
+        @staticmethod
+        def scan(media_lib_set_id, scan_type=1, op_type=2):
+            """
+            记录每次扫描的媒体库与模式。
+            """
+            _ScanApi.scans.append((str(media_lib_set_id), scan_type))
+            return True
+
+    _ScanApi.scans = []
+    ugreen = Ugreen.__new__(Ugreen)
+    ugreen._username = "tester"
+    ugreen._api = _ScanApi()
+    ugreen._connection_mode = Ugreen.INTERNAL_CONNECTION_MODE
+    ugreen._host = "http://127.0.0.1:9999"
+    ugreen._password = "test-password"
+    ugreen._userinfo = {"name": "tester"}
+    ugreen._libraries = {"1": {"name": "电视剧"}}
+    ugreen._library_paths = ugreen._Ugreen__load_library_paths()
+    ugreen._scan_type = Ugreen._Ugreen__resolve_scan_type()
+
+    target = Path("/volume4/3t/影视/mp/电视剧/国产剧/明日乐园 (2026)/Season 1/明日乐园.2026.S01E01.mkv")
+    result = ugreen.refresh_library_by_items([RefreshMediaItem(title="明日乐园", target_path=target)])
+
+    assert result is True
+    assert _ScanApi.scans == [("1", 1)]
+
+
+@pytest.mark.parametrize("scan_succeeds", [True, False])
+def test_refresh_library_by_items_never_escalates_to_root_scan(monkeypatch, scan_succeeds):
+    """
+    路径不匹配或局部扫描失败时只记录告警并返回 False，不扩大为全部媒体库扫描。
+    """
+    from app.schemas.mediaserver import RefreshMediaItem
+
+    class _ScanApi(_MultiPathFolderApi):
+        token = "test-token"
+        scans: list[str] = []
+        succeed = True
+
+        @staticmethod
+        def scan(media_lib_set_id, scan_type=1, op_type=2):
+            """
+            记录扫描目标并按用例控制成败。
+            """
+            _ScanApi.scans.append(str(media_lib_set_id))
+            return _ScanApi.succeed
+
+    _ScanApi.scans = []
+    _ScanApi.succeed = scan_succeeds
+    ugreen = Ugreen.__new__(Ugreen)
+    ugreen._username = "tester"
+    ugreen._api = _ScanApi()
+    ugreen._connection_mode = Ugreen.INTERNAL_CONNECTION_MODE
+    ugreen._host = "http://127.0.0.1:9999"
+    ugreen._password = "test-password"
+    ugreen._userinfo = {"name": "tester"}
+    ugreen._libraries = {"1": {"name": "电视剧"}, "2": {"name": "电影"}}
+    ugreen._library_paths = ugreen._Ugreen__load_library_paths()
+    ugreen._scan_type = Ugreen._Ugreen__resolve_scan_type()
+    root_calls = []
+    monkeypatch.setattr(ugreen, "refresh_root_library", lambda **_kwargs: root_calls.append(True))
+
+    # 路径无法匹配到任何媒体库
+    unmatched = Path("/other/unknown/episode.mkv")
+    assert ugreen.refresh_library_by_items([RefreshMediaItem(title="未知", target_path=unmatched)]) is False
+    assert root_calls == []
+    assert _ScanApi.scans == []
+
+    # 匹配到单个媒体库，但扫描失败
+    matched = Path("/volume4/3t/影视/mp/电视剧/国产剧/明日乐园 (2026)/Season 1/明日乐园.2026.S01E01.mkv")
+    result = ugreen.refresh_library_by_items([RefreshMediaItem(title="明日乐园", target_path=matched)])
+    assert result is scan_succeeds
+    assert root_calls == []
+    assert _ScanApi.scans == ["1"]
+
+
 def test_media_service_stream_url_uses_post_playback_info_direct_stream():
     """
     绿联媒体库服务应走 POST PlaybackInfo 返回的 DirectStreamUrl 并附加 api_key。
@@ -836,6 +922,35 @@ def test_media_service_browse_config_prepends_emby_prefix():
     assert cfg is not None
     assert cfg.host == "https://nas.example:9443/emby/"
     assert cfg.api_prefix == ""
+
+
+def test_media_service_latest_sorts_by_date_created_locally():
+    """
+    绿联忽略 SortBy/SortOrder，最新入库需多取候选集后按 DateCreated 本地倒序。
+    """
+    ugreen, media_api = _build_media_service()
+    calls: list[dict] = []
+
+    def _items(**kwargs: object) -> dict:
+        """返回绿联固定乱序的条目，DateCreated 与顺序无关。"""
+        calls.append(dict(kwargs))
+        return {
+            "Items": [
+                {"Id": "old", "Name": "老片", "Type": "Movie", "DateCreated": "2026-01-01T00:00:00Z"},
+                {"Id": "undated", "Name": "无日期", "Type": "Movie"},
+                {"Id": "newest", "Name": "最新", "Type": "Series", "DateCreated": "2026-12-21T15:24:29Z"},
+                {"Id": "middle", "Name": "中间", "Type": "Movie", "DateCreated": "2026-06-01T00:00:00Z"},
+            ],
+            "TotalRecordCount": 4,
+        }
+
+    with patch.object(media_api, "items", side_effect=_items):
+        latest = ugreen.get_latest(num=2)
+
+    assert calls[0]["limit"] >= 200
+    assert "DateCreated" in str(calls[0]["fields"])
+    assert latest is not None
+    assert [item.item_id for item in latest] == ["newest", "middle"]
 
 
 class _DashboardRepository:
