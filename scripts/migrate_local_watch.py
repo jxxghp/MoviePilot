@@ -1,7 +1,7 @@
 """
 离线迁移一名成员授权导出的 Emby 观看记录。
 
-只操作显式指定的 MoviePilot SQLite 实例。预览不写数据库，应用和撤回均检查成员、目录及记录快照。
+只操作显式指定的 MoviePilot SQLite 或 PostgreSQL 实例。预览不写数据库，应用和撤回均检查成员、目录及记录快照。
 """
 
 import argparse
@@ -14,13 +14,18 @@ import time
 import unicodedata
 import uuid
 from collections import Counter, defaultdict
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
+from sqlalchemy import Connection, NullPool, create_engine, text
+from sqlalchemy.exc import SQLAlchemyError
+
 from app.adapters.system import locallibrary as files
 from app.api.dependencies.locallibrary import LocalLibrary
+from app.db.engine import _sync_postgresql_driver
 from app.runtime.settings import get_runtime_setting
 from app.schemas.mediaserver import MediaServerItemDetail
 from app.schemas.token import TokenPayload
@@ -237,23 +242,67 @@ def _change(row: dict, catalog: Catalog, batch: str) -> dict:
             "library": catalog.library.locations[item.item_id].id}
 
 
-def _member(db: sqlite3.Connection, name: str) -> tuple[TokenPayload, str]:
+@contextmanager
+def _database(directory: Path, preview: bool) -> Iterator[Connection]:
     """
-    以现有本地成员权限打开媒体库，防止同名账号重建后沿用旧计划。
+    仅打开已部署的数据库，预览和写入前复核均以只读方式访问。
 
-    :param db: 明确指定的 MoviePilot SQLite 实例
+    :param directory: 已核对的实例配置目录
+    :param preview: 是否只生成预览
+    :yields: 独立的同步连接，不启动服务或初始化数据库
+    """
+    backend = get_runtime_setting("DB_TYPE").lower()
+    if backend == "sqlite":
+        path = directory / "user.db"
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("未找到已有的 user.db")
+        mode = "ro" if preview else "rw"
+        engine = create_engine("sqlite://", poolclass=NullPool,
+                               creator=lambda: sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True))
+    elif backend == "postgresql":
+        url = get_runtime_setting("DB_POSTGRESQL_URL")(_sync_postgresql_driver())
+        engine = create_engine(url, poolclass=NullPool, hide_parameters=True, isolation_level="READ COMMITTED",
+                               connect_args=dict(get_runtime_setting("DB_CONNECT_ARGS") or {}))
+    else:
+        raise ValueError("不支持的数据库类型")
+    try:
+        with engine.connect() as db:
+            if backend == "postgresql":
+                db.exec_driver_sql("SET TRANSACTION READ ONLY")
+            else:
+                db.exec_driver_sql("PRAGMA foreign_keys=ON")
+            yield db
+    finally:
+        engine.dispose()
+
+
+def _member(db: Connection, name: str, lock: bool = False) -> tuple[TokenPayload, str]:
+    """
+    核对本地成员，写入事务内锁定账号。保留原 SQLite 计划摘要的计算方式。
+
+    :param db: 明确指定的 MoviePilot 实例
     :param name: 接收记录的本地成员
+    :param lock: 是否在写入事务中锁定成员
     :return: 授权上下文及不可复用的身份摘要
     """
-    row = db.execute("SELECT id, is_superuser, notification_identity FROM user "
-                     "WHERE name=? AND is_active=1 AND account_type='local'", (name,)).fetchone()
+    postgres = db.dialect.name == "postgresql"
+    statement = ('SELECT id, is_superuser, notification_identity FROM "user" '
+                 "WHERE name=:name AND is_active=TRUE AND account_type='local'")
+    if postgres and lock:
+        statement += " FOR UPDATE"
+    row = db.execute(text(statement), {"name": name}).first()
     if not row or not row[2]:
         raise ValueError("未找到有效的本地成员")
+    identity = [name, *row]
+    if postgres:
+        # 同一账号的备份可出现在不同数据库或模式中，只允许在预览的目标执行计划。
+        target = db.exec_driver_sql("SELECT current_database(), current_schema()").one()
+        identity.extend(["postgresql", get_runtime_setting("DB_POSTGRESQL_TARGET"), *target])
     return (TokenPayload(sub=row[0], username=name, super_user=bool(row[1])),
-            hashlib.sha256(_json([name, *row]).encode()).hexdigest())
+            hashlib.sha256(_json(identity).encode()).hexdigest())
 
 
-def _current(db: sqlite3.Connection, name: str, item: str) -> Optional[str]:
+def _current(db: Connection, name: str, item: str) -> Optional[str]:
     """
     保留原 JSON 字面值，恢复时不丢弃额外字段。
 
@@ -262,7 +311,10 @@ def _current(db: sqlite3.Connection, name: str, item: str) -> Optional[str]:
     :param item: 服务端生成的条目标识
     :return: 旧 JSON 文本或无记录
     """
-    row = db.execute("SELECT value FROM userconfig WHERE username=? AND key=?", (name, _PREFIX + item)).fetchone()
+    # PostgreSQL 的 JSON 驱动会自动反序列化，显式取文本才能按原样撤回。
+    column = "CAST(value AS TEXT)" if db.dialect.name == "postgresql" else "value"
+    row = db.execute(text(f"SELECT {column} FROM userconfig WHERE username=:name AND key=:key"),
+                     {"name": name, "key": _PREFIX + item}).first()
     if row and not isinstance(row[0], str):
         raise ValueError("现有配置格式无效")
     return row[0] if row else None
@@ -286,7 +338,7 @@ def _replace(old: Optional[str], new: dict, newer: bool) -> bool:
     return type(updated) is int and 0 < updated < new["updated"]
 
 
-def _preview(db: sqlite3.Connection, args: argparse.Namespace, member: TokenPayload, owner: str) -> dict:
+def _preview(db: Connection, args: argparse.Namespace, member: TokenPayload, owner: str) -> dict:
     """
     生成独立预览，重复映射到同一目标的来源全部跳过。
 
@@ -376,7 +428,7 @@ def _verified(args: argparse.Namespace, member: TokenPayload, owner: str) -> dic
     return plan
 
 
-def _write(db: sqlite3.Connection, plan: dict, rollback: bool) -> tuple[int, int]:
+def _write(db: Connection, plan: dict, rollback: bool) -> tuple[int, int]:
     """
     在短写事务中逐项比较整条原记录。预览后的变化和迁移后的新播放一律保留。
 
@@ -387,23 +439,25 @@ def _write(db: sqlite3.Connection, plan: dict, rollback: bool) -> tuple[int, int
     """
     name = plan["member"]
     count = 0
-    with db:
-        db.execute("BEGIN IMMEDIATE")
-        if _member(db, name)[1] != plan["owner"]:
+    postgres = db.dialect.name == "postgresql"
+    value = "CAST(:desired AS JSON)" if postgres else ":desired"
+    condition = "username=:name AND key=:key AND CAST(value AS TEXT)=:expected"
+    # 比较和修改使用同一条语句，避免读完旧值后覆盖其他进程刚写入的进度。
+    insert = text(f"INSERT INTO userconfig (username,key,value) VALUES (:name,:key,{value}) "
+                  "ON CONFLICT (username,key) DO NOTHING")
+    update = text(f"UPDATE userconfig SET value={value} WHERE {condition}")
+    delete = text(f"DELETE FROM userconfig WHERE {condition}")
+    with db.begin():
+        if not postgres:
+            db.exec_driver_sql("BEGIN IMMEDIATE")
+        if _member(db, name, lock=True)[1] != plan["owner"]:
             raise ValueError("成员身份已变化")
         for change in plan["changes"]:
-            item = change["item"]
             before, after = change["before"], _json(change["after"])
             expected, desired = (after, before) if rollback else (before, after)
-            if _current(db, name, item) != expected:
-                continue
-            if desired is None:
-                db.execute("DELETE FROM userconfig WHERE username=? AND key=?", (name, _PREFIX + item))
-            elif expected is None:
-                db.execute("INSERT INTO userconfig (username,key,value) VALUES (?,?,?)", (name, _PREFIX + item, desired))
-            else:
-                db.execute("UPDATE userconfig SET value=? WHERE username=? AND key=?", (desired, name, _PREFIX + item))
-            count += 1
+            statement = delete if desired is None else insert if expected is None else update
+            params = {"name": name, "key": _PREFIX + change["item"], "expected": expected, "desired": desired}
+            count += db.execute(statement, params).rowcount
     return count, len(plan["changes"]) - count
 
 
@@ -431,7 +485,7 @@ def _arguments(argv: Optional[list[str]]) -> argparse.Namespace:
 
 def main(argv: Optional[list[str]] = None) -> int:
     """
-    只打开显式配置目录已有的 SQLite 实例，不启动服务或请求外部服务器。
+    仅使用显式配置目录对应的现有数据库，不启动服务或访问导出来源。
 
     :param argv: 可注入的命令参数
     :return: 成功返回零，输入或存储失败返回二
@@ -439,15 +493,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = _arguments(argv)
     try:
         directory = Path(os.environ.get("CONFIG_DIR", ""))
-        if (not directory.is_absolute() or directory.resolve() != Path(get_runtime_setting("CONFIG_PATH")).resolve()
-                or get_runtime_setting("DB_TYPE").lower() != "sqlite"):
-            raise ValueError("请明确设置 SQLite 实例的绝对 CONFIG_DIR")
-        path = directory / "user.db"
-        if path.is_symlink() or not path.is_file():
-            raise ValueError("未找到已有的 user.db")
-        mode = "ro" if args.action == "preview" else "rw"
-        with closing(sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True)) as db:
-            db.execute("PRAGMA foreign_keys=ON")
+        if not directory.is_absolute() or directory.resolve() != Path(get_runtime_setting("CONFIG_PATH")).resolve():
+            raise ValueError("请明确设置实例的绝对 CONFIG_DIR")
+        with _database(directory, args.action == "preview") as db:
             member, owner = _member(db, args.member)
             if args.action == "preview":
                 plan = _preview(db, args, member, owner)
@@ -456,10 +504,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(f"应用确认码 apply-{code}\n撤回确认码 rollback-{code}")
             else:
                 plan = _verified(args, member, owner)
+                # 先结束只读复核，再开启独立的短写事务。
+                db.rollback()
                 count, skipped = _write(db, plan, args.action == "rollback")
                 print(f"已处理 {count} 条，保留变化或已处理记录 {skipped} 条。")
         return 0
-    except (KeyError, ValueError, TypeError, OSError, sqlite3.Error, RecursionError) as error:
+    except (KeyError, ValueError, TypeError, OSError, sqlite3.Error, SQLAlchemyError, RecursionError) as error:
         print(f"迁移未完成（{type(error).__name__}）。请核对成员、目录、文件和确认码。")
         return 2
 

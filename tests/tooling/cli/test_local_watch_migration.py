@@ -1,17 +1,22 @@
 """
-用合成 Emby 导出、临时媒体索引和真实 SQLite 用户表验证离线迁移。
+用合成 Emby 导出、临时媒体索引和真实 SQLite 或 PostgreSQL 用户表验证离线迁移。
 """
 
 import hashlib
 import json
+import os
 import sqlite3
+import uuid
+from collections.abc import Iterator
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import URL, Engine, MetaData, create_engine, text
+from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.adapters.system import locallibrary as files
 from app.api.dependencies import locallibrary as library
+from app.db.engine import _sync_postgresql_driver
 from app.db.models.user import User
 from app.db.models.userconfig import UserConfig
 from scripts import migrate_local_watch as tool
@@ -233,4 +238,129 @@ def test_movie_fallback_and_database_guard(home, monkeypatch):
     assert len(json.loads(home.plan.read_bytes())["changes"]) == 1
     monkeypatch.delenv("CONFIG_DIR")
     assert _commit(home) == 2
+    assert not _records(home)
+
+
+def test_sqlite_existing_plan_and_unknown_database(home: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    保留已有 SQLite 确认文件，错误的数据库类型不得回退到同一目录下的 SQLite。
+
+    :param home: 隔离数据
+    :param monkeypatch: 替换本次迁移的配置入口
+    """
+    assert tool.main(home.preview) == 0
+    assert json.loads(home.plan.read_bytes())["owner"] == hashlib.sha256(b'["alice",1,0,"fixture-a"]').hexdigest()
+    monkeypatch.setattr(tool, "get_runtime_setting", {"DB_TYPE": "other", "CONFIG_PATH": home.plan.parent}.__getitem__)
+    assert _commit(home) == 2
+    assert not _records(home)
+
+
+@pytest.fixture
+def postgres(home: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
+    """
+    仅在指定了独立测试库时建立随机模式，不读取运行实例的数据库参数。
+
+    :param home: 同一目录下的 SQLite 对照数据及媒体文件
+    :param monkeypatch: 限定工具只读取隔离的连接设置
+    :yields: 使用该模式的同步引擎
+    """
+    prefix = "MOVIEPILOT_TEST_POSTGRESQL_"
+    host = os.getenv(prefix + "HOST")
+    database = os.getenv(prefix + "DATABASE")
+    username = os.getenv(prefix + "USERNAME")
+    if not host or not database or not username:
+        pytest.skip("未配置独立的 PostgreSQL 迁移测试库")
+    driver = _sync_postgresql_driver()
+    port = int(os.getenv(prefix + "PORT", "5432"))
+    url = URL.create("postgresql" if not driver else f"postgresql+{driver}", username=username,
+                     password=os.getenv(prefix + "PASSWORD", ""), host=host, port=port, database=database)
+    schema = f"watch_{uuid.uuid4().hex}"
+    options = {"options": f"-csearch_path={schema}"}
+    settings = {"DB_TYPE": "postgresql", "CONFIG_PATH": home.plan.parent, "DB_CONNECT_ARGS": options,
+                "DB_POSTGRESQL_TARGET": f"{host}:{port}", "DB_POSTGRESQL_URL": lambda _: url}
+    monkeypatch.setattr(tool, "get_runtime_setting", settings.__getitem__)
+    engine = create_engine(url, connect_args=options)
+    try:
+        with engine.begin() as db:
+            db.execute(CreateSchema(schema))
+            # 测试进程由 SQLite 引导，复制模型后去除 SQLite 专用序列，让 PostgreSQL 分配主键。
+            metadata = MetaData()
+            for model in (User, UserConfig):
+                model.__table__.to_metadata(metadata).c.id.default = None
+            metadata.create_all(db)
+            db.exec_driver_sql('INSERT INTO "user"(id,name,account_type,is_active,is_superuser,notification_identity) '
+                               "VALUES (1,'alice','local',true,false,'fixture-a'),"
+                               "(2,'bob','local',true,false,'fixture-b')")
+        yield engine
+    finally:
+        with engine.begin() as db:
+            db.execute(DropSchema(schema, if_exists=True, cascade=True))
+        engine.dispose()
+
+
+def test_postgres_preview_apply_and_restore(home: SimpleNamespace, postgres: Engine) -> None:
+    """
+    预览使用只读事务。重复应用与撤回只处理本批次原值，旧 JSON 的格式和字段原样恢复。
+
+    :param home: 临时媒体、计划和 SQLite 对照库
+    :param postgres: 隔离的 PostgreSQL 模式
+    """
+    with tool._database(home.plan.parent, True) as db:
+        assert db.exec_driver_sql("SHOW transaction_read_only").scalar_one() == "on"
+    assert tool.main(home.preview) == 0
+    changes = json.loads(home.plan.read_bytes())["changes"]
+    movie, episode = ["LibraryWatch." + change["item"] for change in changes]
+    original = '{"position": 30, "updated": 1, "extra": "保留旧字段"}'
+    query = text("SELECT CAST(value AS TEXT) FROM userconfig WHERE username='alice' AND key=:key")
+    with postgres.begin() as db:
+        assert db.exec_driver_sql("SELECT count(*) FROM userconfig").scalar_one() == 0
+        db.execute(text("INSERT INTO userconfig(username,key,value) VALUES ('alice',:key,CAST(:value AS JSON)),"
+                        "('bob',:key,'{}')"), {"key": movie, "value": original})
+    assert _commit(home) == 0
+    with postgres.connect() as db:
+        assert db.execute(query, {"key": movie}).scalar_one() == original
+    home.plan.unlink()
+    assert tool.main([*home.preview, "--prefer-newer"]) == 0
+    assert _commit(home) == _commit(home) == 0
+    with postgres.connect() as db:
+        assert json.loads(db.execute(query, {"key": movie}).scalar_one())["position"] == 65432
+        assert json.loads(db.execute(query, {"key": episode}).scalar_one())["played"] is True
+    assert _commit(home, "rollback") == _commit(home, "rollback") == 0
+    with postgres.connect() as db:
+        assert db.execute(query, {"key": movie}).scalar_one() == original
+        assert db.exec_driver_sql("SELECT CAST(value AS TEXT) FROM userconfig WHERE username='bob'").scalar_one() == "{}"
+    assert not _records(home)
+
+
+def test_postgres_member_changes_and_transaction(home: SimpleNamespace, postgres: Engine,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    确认时重新检查权限。第二条失败时第一条也回滚，撤回跳过迁移后有新进度的条目。
+
+    :param home: 隔离输入和计划
+    :param postgres: 专用测试模式
+    :param monkeypatch: 验证连接目标变化会使确认失效
+    """
+    assert tool.main(home.preview) == 0
+    assert _commit(home, "rollback") == 0
+    setting = tool.get_runtime_setting
+    with monkeypatch.context() as patch:
+        patch.setattr(tool, "get_runtime_setting", lambda key: "other" if key == "DB_POSTGRESQL_TARGET" else setting(key))
+        assert _commit(home) == 2
+    with postgres.begin() as db:
+        db.exec_driver_sql('UPDATE "user" SET is_active=false WHERE id=1')
+    assert _commit(home) == 2
+    with postgres.begin() as db:
+        db.exec_driver_sql('UPDATE "user" SET is_active=true WHERE id=1')
+        db.exec_driver_sql("ALTER TABLE userconfig ADD CONSTRAINT fail_played CHECK (value->>'played' <> 'true')")
+    assert _commit(home) == 2
+    with postgres.begin() as db:
+        assert db.exec_driver_sql("SELECT count(*) FROM userconfig").scalar_one() == 0
+        db.exec_driver_sql("ALTER TABLE userconfig DROP CONSTRAINT fail_played")
+    assert _commit(home) == 0
+    with postgres.begin() as db:
+        db.exec_driver_sql("UPDATE userconfig SET value='{}' WHERE value->>'played'='true'")
+    assert _commit(home, "rollback") == 0
+    with postgres.connect() as db:
+        assert db.exec_driver_sql("SELECT CAST(value AS TEXT) FROM userconfig").scalar_one() == "{}"
     assert not _records(home)
