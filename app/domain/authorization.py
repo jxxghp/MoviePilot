@@ -215,6 +215,8 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     # 基础登录配置
     "config.user.get": (),
     "config.public.get": (),
+    "plugin.statistics": (),
+    "system.usage.statistics": (),
     # 发现与探索
     "recommendation.list": (("discovery", "discovery.recommend"),),
     "music.explore": (("discovery", "discovery.explore"),),
@@ -286,6 +288,7 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     "filter.builtin": (("search", "search.resource"), ("subscribe", None)),
     "filter.custom": (("search", "search.resource"), ("subscribe", None)),
     "filter.groups": (("search", "search.resource"), ("subscribe", None)),
+    "filter.test": (("search", "search.resource"), ("subscribe", None)),
     "site.list": (("search", "search.resource"), ("subscribe", None), ("manage", "manage.site")),
     # 订阅
     "subscription.add": (("subscribe", None),),

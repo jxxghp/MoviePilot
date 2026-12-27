@@ -8,6 +8,7 @@ from typing import Any, List, Optional
 from fastapi import Depends, HTTPException, status
 
 from app.adapters.web.security.access import verify_token
+from app.api.dependencies.auth import require_operation_token
 from app.api.response import (
     CompatibleCountParam,
     CompatiblePageParam,
@@ -314,7 +315,7 @@ async def agent_recommendations(
     future: bool = True,
     min_listen_count: int = 0,
     with_cover: bool = False,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("recommendation.list")),
 ) -> _SchemaResponse[Any]:
     """
     按稳定来源标识返回有界影视、动画或音乐推荐结果。

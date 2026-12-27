@@ -9,7 +9,7 @@ from fastapi import Depends, Query
 from app.api.context import get_host_runtime
 from app.api.dependencies.auth import (
     get_current_active_superuser_async,
-    get_current_active_user_async,
+    require_web_operation_async,
 )
 from app.api.principal import ApiPrincipal
 from app.api.response import ResponseAPIRouter
@@ -65,7 +65,7 @@ async def query_builtin_rules(
             )
         ),
     ] = None,
-    _: ApiPrincipal = Depends(get_current_active_user_async),
+    _: ApiPrincipal = Depends(require_web_operation_async("filter.builtin")),
 ) -> _SchemaResponse[Any]:
     """
     返回内置规则及规则串语法。
@@ -91,7 +91,7 @@ async def query_custom_rules(
         ),
     ] = None,
     include_group_refs: bool = True,
-    _: ApiPrincipal = Depends(get_current_active_user_async),
+    _: ApiPrincipal = Depends(require_web_operation_async("filter.custom")),
 ) -> _SchemaResponse[Any]:
     """
     返回自定义规则和可选规则组引用。
@@ -120,7 +120,7 @@ async def query_rule_groups(
         ),
     ] = None,
     include_usage: bool = True,
-    _: ApiPrincipal = Depends(get_current_active_user_async),
+    _: ApiPrincipal = Depends(require_web_operation_async("filter.groups")),
     runtime: HostRuntime = Depends(get_host_runtime),
 ) -> _SchemaResponse[Any]:
     """

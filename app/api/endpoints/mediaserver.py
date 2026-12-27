@@ -35,7 +35,7 @@ from app.adapters.mediastream import (
     _create_storage_file_stream_ticket as _create_media_storage_file_stream_ticket,
 )
 from app.adapters.web.security.access import verify_media_stream_token, verify_resource_token, verify_token
-from app.api.dependencies.auth import require_web_operation
+from app.api.dependencies.auth import require_operation_token, require_web_operation
 from app.api.dependencies.history import (
     get_mediaserver_favorite_service,
     get_mediaserver_query_service,
@@ -1483,7 +1483,7 @@ async def exists_local(
     media_id: Optional[str] = None,
     season: Optional[int] = None,
     service: MediaServerQueryService = Depends(get_mediaserver_query_service),
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("library.exists")),
 ) -> Any:
     """
     判断本地是否存在
@@ -1890,7 +1890,7 @@ def latest(
     server: str,
     count: Optional[int] = 20,
     page: Optional[int] = None,
-    userinfo: _SchemaTokenPayload = Depends(verify_token),
+    userinfo: _SchemaTokenPayload = Depends(require_operation_token("library.latest")),
     favorite_service: Optional[MediaServerFavoriteService] = Depends(get_optional_mediaserver_favorite_service),
 ) -> Any:
     """

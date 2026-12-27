@@ -22,6 +22,8 @@ from app.api.dependencies.auth import (
     get_current_active_superuser,
     get_current_active_superuser_async,
     get_current_active_user_async,
+    require_web_operation,
+    require_web_operation_async,
 )
 from app.api.dependencies.notification import get_notification_template_preview_service
 from app.api.endpoints.identifier import router as system_identifiers_router
@@ -725,7 +727,7 @@ async def get_env_setting(
     response_model=_SchemaResponse[_SchemaJsonObject],
 )
 async def usage_statistic(
-    _: ApiPrincipal = Depends(get_current_active_user_async),
+    _: ApiPrincipal = Depends(require_web_operation_async("system.usage.statistics")),
     runtime: HostRuntime = Depends(get_host_runtime),
 ) -> _SchemaResponse[dict[str, Any]]:
     """
@@ -1018,7 +1020,7 @@ def ruletest(
     title: str,
     rulegroup_name: str,
     subtitle: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_web_operation("filter.test")),
 ) -> _SchemaResponse[dict[str, Any]]:
     """
     过滤规则测试，规则类型 1-订阅，2-洗版，3-搜索

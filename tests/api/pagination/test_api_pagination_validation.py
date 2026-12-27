@@ -16,7 +16,11 @@ from fastapi.testclient import TestClient
 
 from app.adapters.web.security.access import verify_token
 from app.api.dependencies.agent import get_agent_chat_service, get_message_query_service
-from app.api.dependencies.auth import get_current_active_user, get_current_active_user_async
+from app.api.dependencies.auth import (
+    get_auth_service,
+    get_current_active_user,
+    get_current_active_user_async,
+)
 from app.api.dependencies.history import get_history_query_service
 from app.api.dependencies.subscription import get_subscription_query_service
 from app.api.endpoints import agent, history, message, subscribe
@@ -52,6 +56,7 @@ def _build_pagination_test_app(*, fail_on_service_call: bool) -> tuple[FastAPI, 
         id=1,
         name="admin",
         is_superuser=True,
+        is_active=True,
         notification_identity="user:1",
     )
     token_payload = TokenPayload(sub="1", username="admin", super_user=True)
@@ -93,6 +98,9 @@ def _build_pagination_test_app(*, fail_on_service_call: bool) -> tuple[FastAPI, 
         )
 
     app.dependency_overrides[verify_token] = lambda: token_payload
+    app.dependency_overrides[get_auth_service] = lambda: SimpleNamespace(
+        get_user_by_id=lambda _user_id: principal
+    )
     app.dependency_overrides[get_current_active_user] = lambda: principal
     app.dependency_overrides[get_current_active_user_async] = lambda: principal
     app.dependency_overrides[get_message_query_service] = lambda: message_service
@@ -241,6 +249,7 @@ def test_direct_calls_with_none_pagination_fall_back_to_endpoint_defaults(
         id=1,
         name="admin",
         is_superuser=True,
+        is_active=True,
         notification_identity="user:1",
     )
 
