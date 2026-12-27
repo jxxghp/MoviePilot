@@ -55,7 +55,7 @@ def test_probe_profiles_and_revision(video):
     assert len(original.streams) == 3
     assert original.streams[-1].is_forced
     assert original.chapters[0].start_ms == 2500
-    assert [profile.id for profile in files.compatible(original)] == ["v_remux", "v_720"]
+    assert [profile.id for profile in files.compatible(original)] == ["v_remux", "v_auto", "v_720"]
     assert files.source(path, "v") == original
     runner.assert_called_once()
     args = runner.call_args.args[0]
@@ -65,10 +65,10 @@ def test_probe_profiles_and_revision(video):
     info["streams"][1]["codec_name"] = "truehd"
     runner.return_value.stdout = json.dumps(info).encode()
     path.write_bytes(b"new")
-    assert [row.id for row in files.compatible(files.source(path, "v"))] == ["v_aac", "v_720"]
+    assert [row.id for row in files.compatible(files.source(path, "v"))] == ["v_aac", "v_auto", "v_720"]
     assert runner.call_count == 2
     original.streams[0].video_range = "PQ"
-    assert [row.id for row in files.compatible(original)] == ["v_720"]
+    assert [row.id for row in files.compatible(original)] == ["v_auto", "v_720"]
 
 
 def test_direct_play_survives_probe_failure(video):
@@ -149,15 +149,111 @@ def test_ffmpeg_build_features_control_hdr_profiles(tmp_path, monkeypatch):
     try:
         assert files.compatible(source) == []
         video.video_range = "SDR"
-        assert [item.id for item in files.compatible(source)] == ["fixture_720"]
+        assert [item.id for item in files.compatible(source)] == ["fixture_auto", "fixture_720"]
         assert runner.call_count == 2
         video.video_range = "HLG"
         runner.return_value.stdout += b" .S zscale\n"
         newer = binary.stat().st_mtime_ns + 2000000000
 
         os.utime(binary, ns=(newer, newer))
-        assert [item.id for item in files.compatible(source)] == ["fixture_720"]
+        assert [item.id for item in files.compatible(source)] == ["fixture_auto", "fixture_720"]
         monkeypatch.setattr(files.shutil, "which", lambda _: None)
         assert not files.compatible(source)
     finally:
         files._ffmpeg_capabilities.cache_clear()
+
+
+def test_hdr_transfer_from_first_decoded_frames(video):
+    """
+    容器未标明传递特性时对高位深片源按帧补探，失败仍保留原始轨道。
+
+    :param video: 高位深视频和命令桩
+    """
+    path, runner = video
+    stream = {"codec_type": "video", "pix_fmt": "yuv420p10le", "color_space": "bt2020nc"}
+    metadata = Mock(stdout=json.dumps({"streams": [stream]}).encode())
+    runner.side_effect = [metadata, Mock(stdout=b'{"frames":[{"color_transfer":"smpte2084"}]}'),
+                          metadata, subprocess.TimeoutExpired("ffprobe", 6)]
+    assert files.source(path, "v").streams[0].video_range == "PQ"
+    assert "%+#12" in runner.call_args.args[0]
+    path.write_bytes(b"updated version")
+    fallback = files.source(path, "v")
+    assert fallback.streams[0].type == "video" and fallback.streams[0].video_range is None
+
+
+def test_subtitle_render_uses_fixed_filter_path(video, monkeypatch):
+    """
+    字幕文件名不能流入滤镜表达式，分片合成按完整时间轴处理并及时回收临时文件。
+
+    :param video: 测试路径和外部命令
+    :param monkeypatch: 可用渲染器
+    """
+    path, runner = video
+    monkeypatch.setattr(files, "conversion_capabilities", lambda: {"setpts", "ass", "overlay"})
+    track = path.with_name("标题,[]'12.zh.srt")
+    track.write_bytes(b"text")
+    original = files.MediaServerMediaSource(id="v", streams=[
+        files.MediaServerMediaStream(type="video", index=0),
+        files.MediaServerMediaStream(type="subtitle", index=1, codec="ass"),
+        files.MediaServerMediaStream(type="subtitle", index=2, codec="hdmv_pgs_subtitle"),
+        files.MediaServerMediaStream(type="subtitle", index=3, codec="unknown"),
+    ])
+    external, embedded, bitmap = files.burn_tracks(path, original, [track])
+    assert external.profile != embedded.profile
+    assert bitmap.bitmap and not embedded.bitmap
+    runner.side_effect = [Mock(stdout=b"Dialogue: 0"), Mock(stdout=b"ts"), Mock(stdout=b"ts"),
+                          Mock(stdout=b"Dialogue: 1"), Mock(stdout=b"ts"), Mock(stdout=b"ts")]
+    try:
+        for burn in (external, external, embedded, bitmap):
+            assert files.render(path, 6, "720", burn=burn) == b"ts"
+        assert runner.call_count == 6
+        external_cmd, command, _, embedded_cmd, _, overlay = runner.call_args_list
+        assert "srt" in external_cmd.args[0] and "0:1" in embedded_cmd.args[0]
+        assert track.name not in str(command.args[0])
+        assert "setpts=PTS+6/TB,ass=captions.ass,setpts=PTS-6/TB" in " ".join(command.args[0])
+        assert not (path.parent / command.kwargs["cwd"]).exists()
+        assert "[0:2]overlay" in " ".join(overlay.args[0])
+        assert "1150k" in files._video_options("480", False, 0, None)
+        runner.side_effect = [Mock(stdout=b"")]
+        with pytest.raises(ValueError, match="字幕"):
+            files._captions(track, None, 0, 4)
+    finally:
+        files._captions.cache_clear()
+
+
+def test_detected_chapter_bounds_and_precedence(video, monkeypatch):
+    """
+    片头片尾标记必须对应同一文件，不跨越既有章节或替换片源自己的片头提示。
+
+    :param video: 模拟剧集版本
+    :param monkeypatch: 使用测试目录的检测结果
+    """
+    path, _ = video
+    monkeypatch.setattr(files, "get_runtime_setting", lambda _: path.parent)
+    root = path.parent / "media-chapters"
+    root.mkdir()
+    identity = files.identity("version")
+    record = root / (identity + ".json")
+    stamp = {"size": path.stat().st_size, "mtime_ns": path.stat().st_mtime_ns}
+    record.write_text(json.dumps({**stamp, "intro": [1000, 12000], "credits": [85000, 99000]}))
+    source = files.MediaServerMediaSource(id=identity, duration_ms=100000)
+    files.apply_detected_chapters(path, source)
+    assert [(row.start_ms, row.title) for row in source.chapters] == [
+        (1000, "片头"), (12000, "正片"), (85000, "片尾"), (99000, "片尾结束")]
+    source.chapters = [files.MediaServerChapter(start_ms=500, title="OP"),
+                       files.MediaServerChapter(start_ms=90000, title="彩蛋")]
+    files.apply_detected_chapters(path, source)
+    assert len(source.chapters) == 2
+    source.chapters = []
+    record.write_text(json.dumps({**stamp, "intro": [0, 60000], "credits": [-1, 95000]}))
+    files.apply_detected_chapters(path, source)
+    assert not source.chapters
+    assert files._window([0, True], 100000, True) is None
+    assert files._window(None, 100000, False) is None
+    record.write_text(json.dumps({**stamp, "intro": [1000, 12000]}))
+    path.write_bytes(b"replacement")
+    files.apply_detected_chapters(path, source)
+    assert not source.chapters
+    record.write_text("{")
+    assert not files._chapter_record(identity, path)
+    assert not files._chapter_record("bad", path)

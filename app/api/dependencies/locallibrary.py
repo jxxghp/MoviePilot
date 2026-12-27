@@ -7,6 +7,7 @@ import subprocess
 import time
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urlencode
 
@@ -17,6 +18,7 @@ import app.schemas.mediaserver as media
 from app.adapters.mediastream import (
     _file_stream_response,
     _find_subtitle_path,
+    _is_matching_subtitle,
     _remote_stream_response,
     _stream_source,
     _subtitle_tracks,
@@ -86,69 +88,143 @@ def _cards(path: Path, folder: files.LocalFolder) -> list[media.MediaServerItemD
     ]
 
 
-class _Index:
+class _Cards:
     """
-    与用户无关的目录索引。每个物理文件只在更新索引时读取描述。
+    一层目录的卡片与版本。独立保留原始卡片，避免聚合季集数量或用户状态时污染下一轮。
     """
 
-    def __init__(self, folder: files.LocalFolder, generation: int):
+    def __init__(self, folder: files.LocalFolder, directory: files.DirectorySnapshot):
         """
-        生成目录下全部文件及其父项关系。
+        只在当前目录变化时读取 NFO 和定位图片。
 
-        :param folder: 当前库
-        :param generation: 目录快照代数
+        :param folder: 稳定的库标识与绝对根路径
+        :param directory: 当前层的媒体文件
         """
         self.items: dict[str, media.MediaServerItemDetail] = {}
         self.paths: dict[str, dict[str, Path]] = {}
         self.updated: dict[str, int] = {}
         self.art: dict[str, Path] = {}
-        for path in files.scan(folder.root, generation):
-            self._append(folder, path)
+        for path, modified in directory.videos.items():
+            if not files.contained(folder.root, path):
+                continue
+            cards = _cards(path, folder)
+            for card in cards:
+                self.items.setdefault(card.item_id, card)
+                if card.item_id not in self.art:
+                    poster = files.artwork(folder.root, path, card.item_type)
+                    if poster:
+                        self.art[card.item_id] = poster
+                self.updated[card.item_id] = max(modified, self.updated.get(card.item_id, 0))
+            versions = self.paths.setdefault(cards[-1].item_id, {})
+            versions[files.identity(folder.id, str(path.relative_to(folder.root)))] = path
+
+
+class _Index:
+    """
+    不包含观看记录的只读汇总。按路径排序确保跨目录版本和海报选择稳定。
+    """
+
+    def __init__(self, groups: dict[Path, _Cards]):
+        """
+        从有效目录合并当前可见条目，删除最后一份文件时自动移除父级和旧版本。
+
+        :param groups: 每层目录的可复用卡片
+        """
+        self.items: dict[str, media.MediaServerItemDetail] = {}
+        self.paths: dict[str, dict[str, Path]] = {}
+        self.updated: dict[str, int] = {}
+        self.art: dict[str, Path] = {}
+        for directory in sorted(groups):
+            self._merge(groups[directory])
         for item in self.items.values():
             if item.parent_id:
                 parent = self.items[item.parent_id]
                 parent.child_count = (parent.child_count or 0) + 1
                 if item.item_type == "Season":
                     parent.season_count = parent.child_count
+            if item.item_id in self.art:
+                item.poster = "/api/v1/mediaserver/chapter-image?" + urlencode(
+                    {"server": SERVER, "itemid": item.item_id, "index": -1})
 
-    def _append(self, folder: files.LocalFolder, path: Path) -> None:
+    def _merge(self, group: _Cards) -> None:
         """
-        将文件加入条目的可选版本集合，扫描中移动的文件留待下一轮。
+        多个目录可以包含同一剧集或同一作品的不同版本，取各自最新修改时间。
 
-        :param folder: 当前库
-        :param path: 扫描得到的媒体路径
+        :param group: 一层目录的只读卡片集合
         """
-        try:
-            if not files.contained(folder.root, path):
-                return
-            stat = path.stat()
-            cards = _cards(path, folder)
-        except OSError:
-            return
-        for card in cards:
-            self.items.setdefault(card.item_id, card)
-            if card.item_id not in self.art:
-                poster = files.artwork(folder.root, path, card.item_type)
-                if poster:
-                    self.art[card.item_id] = poster
-                    self.items[card.item_id].poster = "/api/v1/mediaserver/chapter-image?" + urlencode(
-                        {"server": SERVER, "itemid": card.item_id, "index": -1})
-            self.updated[card.item_id] = max(stat.st_mtime_ns, self.updated.get(card.item_id, 0))
-        versions = self.paths.setdefault(cards[-1].item_id, {})
-        versions[files.identity(folder.id, str(path.relative_to(folder.root)))] = path
+        for key, item in group.items.items():
+            if key not in self.items:
+                self.items[key] = item.model_copy()
+            self.updated[key] = max(group.updated[key], self.updated.get(key, 0))
+            if key in group.art:
+                self.art.setdefault(key, group.art[key])
+            if key in group.paths:
+                self.paths.setdefault(key, {}).update(group.paths[key])
+
+
+class _LibraryIndex:
+    """
+    按库和授权目录保留一份汇总；刷新完成后一次替换，旧请求继续使用自己的快照。
+    """
+
+    def __init__(self, folder: files.LocalFolder):
+        """
+        仅创建与库标识绑定的空索引，不缓存用户列表或转换权限。
+
+        :param folder: 不含用户授权的库标识和根路径
+        """
+        self._folder = folder
+        self._lock = Lock()
+        self._directories: dict[Path, files.DirectorySnapshot] = {}
+        self._groups: dict[Path, _Cards] = {}
+        self._snapshot = _Index({})
+
+    def _reuse(self, path: Path, directories: dict[Path, files.DirectorySnapshot]) -> bool:
+        """
+        剧集海报可以来自父级目录，父级新增或删除海报时也需要更新子级卡片。
+
+        :param path: 当前目录
+        :param directories: 本次扫描结果
+        :return: 当前层是否可以沿用上次的卡片
+        """
+        if self._directories.get(path) is not directories[path]:
+            return False
+        old_parent = self._directories.get(path.parent)
+        parent = directories.get(path.parent)
+        return old_parent is parent or bool(
+            old_parent and parent and old_parent.sidecars.get("poster.jpg") == parent.sidecars.get("poster.jpg")
+        )
+
+    def read(self, generation: int) -> _Index:
+        """
+        未变化时直接返回快照。仅重建发生变化的目录，不依赖请求用户。
+
+        :param generation: 单调时钟的分钟数
+        :return: 与该目录树对应的汇总
+        """
+        with self._lock:
+            directories = files.scan(self._folder.root).read(generation)
+            if directories is not self._directories:
+                groups = {
+                    path: self._groups[path] if self._reuse(path, directories) else _Cards(self._folder, entry)
+                    for path, entry in directories.items() if entry.videos
+                }
+                self._snapshot = _Index(groups)
+                self._groups = groups
+                self._directories = directories
+            return self._snapshot
 
 
 @lru_cache(maxsize=12)
-def _index(library_id: str, root: Path, generation: int) -> _Index:
+def _index(library_id: str, root: Path) -> _LibraryIndex:
     """
-    合并一分钟内的重复读取，缓存键不依赖账号，权限在每次请求上独立复核。
+    同一路径可配置为不同媒体库，每个库独立生成条目标识和版本标识。
 
     :param library_id: 稳定库标识
     :param root: 库的绝对路径
-    :param generation: 分钟时间桶
-    :return: 不含观看记录的目录快照
+    :return: 该库的增量索引
     """
-    return _Index(files.LocalFolder(id=library_id, name=library_id, root=root), generation)
+    return _LibraryIndex(files.LocalFolder(id=library_id, name=library_id, root=root))
 
 
 class LocalLibrary:
@@ -164,6 +240,7 @@ class LocalLibrary:
         :param item_id: 仅查询指定条目时避免全量读取历史
         :param user: 宿主已核验的登录或资源令牌
         """
+        self.burns: dict[str, files.BurnTrack] = {}
         self.history = WatchHistory(getattr(user, "username", None) or "")
         self.folders = files.folders(getattr(user, "sub", None), getattr(user, "super_user", False) is True)
         self.items: dict[str, media.MediaServerItemDetail] = {}
@@ -174,7 +251,7 @@ class LocalLibrary:
         self.art: dict[str, Path] = {}
         generation = int(time.monotonic() // 60)
         for folder in self.folders:
-            snapshot = _index(folder.id, folder.root, generation)
+            snapshot = _index(folder.id, folder.root).read(generation)
             for key in ((item_id,) if item_id else snapshot.items.keys()):
                 if key not in snapshot.items:
                     continue
@@ -184,7 +261,7 @@ class LocalLibrary:
                 if key in snapshot.art:
                     self.art[key] = snapshot.art[key]
                 if key in snapshot.paths:
-                    self.paths[key] = snapshot.paths[key]
+                    self.paths[key] = snapshot.paths[key].copy()
         if history:
             self._populate()
 
@@ -264,16 +341,48 @@ class LocalLibrary:
         item.media_sources = []
         for key, path in self.paths.get(item_id, {}).items():
             if files.contained(self.locations[item_id].root, path):
-                item.media_sources.append(files.source(path, key))
+                original_source = files.source(path, key)
+                if item.item_type == "Episode":
+                    files.apply_detected_chapters(path, original_source)
+                item.media_sources.append(original_source)
         if item.media_sources:
             item.duration_ms = item.media_sources[0].duration_ms or item.duration_ms
             item.chapters = item.media_sources[0].chapters
             if self.locations[item_id].convert:
                 for original in list(item.media_sources):
-                    for profile in files.compatible(original):
+                    for profile in self._profiles(item_id, original):
                         profile.name = f"{profile.name} · {original.name}"
                         item.media_sources.append(profile)
         return item
+
+    def _profiles(self, item_id: str, original: media.MediaServerMediaSource) -> list[media.MediaServerMediaSource]:
+        """
+        烧录档只在服务端可转视频时提供。独立字幕在列出和读取时分别核对目录。
+
+        :param item_id: 当前作品
+        :param original: 对应的真实文件版本
+        :return: 可用转换档位
+        """
+        profiles = files.compatible(original)
+        if not any(profile.id.endswith("_720") for profile in profiles):
+            return profiles
+        path = self.paths[item_id][original.id]
+        root = self.locations[item_id].root
+        try:
+            sidecars = sorted(candidate for candidate in path.parent.iterdir()
+                              if candidate.suffix.lower() in {".srt", ".ass", ".ssa", ".vtt"}
+                              and _is_matching_subtitle(path, candidate) and files.contained(root, candidate))
+            for track in files.burn_tracks(path, original, sidecars):
+                profile = media.MediaServerMediaSource(
+                    id=f"{original.id}_{track.profile}", container="hls",
+                    name=f"烧录字幕 · {track.title} · 720p", duration_ms=original.duration_ms,
+                    chapters=original.chapters,
+                )
+                self.burns[profile.id] = track
+                profiles.append(profile)
+        except OSError:
+            return profiles
+        return profiles
 
     def select(self, item_id: str, version: str | None) -> tuple[Path, media.MediaServerMediaSource]:
         """
@@ -387,7 +496,7 @@ class LocalLibrary:
         item = self.require(item_id)
         query = {"itemid": item_id, "server": SERVER, "media_source_id": source.id}
         url = str(request.url_for("stream_item_content").include_query_params(**query))
-        subtitles = _subtitle_tracks(item_id, path, request, SERVER)
+        subtitles = [] if source.id in self.burns else _subtitle_tracks(item_id, path, request, SERVER)
         for track in subtitles:
             track.url = str(request.url_for("stream_item_subtitle").include_query_params(**query, subtitle_id=track.subtitle_id))
         chapters = [chapter.model_copy() for chapter in source.chapters]
@@ -460,27 +569,53 @@ class LocalLibrary:
         segment = request.query_params.get("segment")
         duration = source.duration_ms or 0
         mode = source.id.split("_", 1)[1]
+        query = urlencode({"itemid": item_id, "server": SERVER, "media_source_id": source.id})
+        url = "stream?" + query
+        quality = request.query_params.get("quality")
+        if mode == "auto" and quality is None and segment is None:
+            return _playlist_response(request, files.master_playlist(url))
+        if mode == "auto":
+            if quality not in ("480.m3u8", "720.m3u8"):
+                raise HTTPException(404, "未知清晰度")
+            mode = str(quality).split(".", 1)[0]
+            url += "&quality=" + str(quality)
+        elif quality is not None:
+            raise HTTPException(404, "当前版本不支持自适应码率")
+        burn = self.burns.get(source.id)
+        if burn and not files.contained(self.locations[item_id].root, burn.path):
+            raise HTTPException(404, "字幕不可用")
         try:
-            points = files.boundaries(path, path.stat().st_mtime_ns, duration, mode != "720")
+            points = files.boundaries(path, path.stat().st_mtime_ns, duration, mode in ("aac", "remux"))
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             raise HTTPException(503, "无法生成分片索引，请改用原画或兼容 720p") from exc
         if segment is None:
-            query = urlencode({"itemid": item_id, "server": SERVER, "media_source_id": source.id})
-            body = files.playlist("stream?" + query, points)
-            return StreamingResponse(iter([] if request.method == "HEAD" else [body]),
-                                     headers={"Content-Length": str(len(body)), "Cache-Control": "private, no-store"},
-                                     media_type="application/vnd.apple.mpegurl")
+            return _playlist_response(request, files.playlist(url, points))
         if not re.fullmatch(r"[0-9]{1,7}[.]ts", segment) or int(segment[:-3]) >= len(points) - 1:
             raise HTTPException(404, "无此媒体分片")
         if request.method == "HEAD":
             return StreamingResponse(iter([]), media_type="video/mp2t")
         index = int(segment[:-3])
         original = files.source(path, source.id.split("_", 1)[0])
-        return _render(path, points[index], mode, any(track.video_range in {"PQ", "HLG"} for track in original.streams),
-                       points[index + 1] - points[index])
+        return _render(path, points[index], "720" if burn else mode,
+                       any(track.video_range in {"PQ", "HLG"} for track in original.streams),
+                       points[index + 1] - points[index], burn)
 
 
-def _render(path: Path, position: float, mode: str, hdr: bool = False, length: float = files.SEGMENT_SECONDS) -> StreamingResponse:
+def _playlist_response(request: Request, body: bytes) -> StreamingResponse:
+    """
+    主清单和媒体清单共享同一缓存策略，HEAD 仅返回原始长度。
+
+    :param request: 当前资源请求
+    :param body: 仅包含同源地址的清单
+    :return: 不缓存的 HLS 清单
+    """
+    return StreamingResponse(iter([] if request.method == "HEAD" else [body]),
+                             headers={"Content-Length": str(len(body)), "Cache-Control": "private, no-store"},
+                             media_type="application/vnd.apple.mpegurl")
+
+
+def _render(path: Path, position: float, mode: str, hdr: bool = False,
+            length: float = files.SEGMENT_SECONDS, burn: files.BurnTrack | None = None) -> StreamingResponse:
     """
     不向客户端回显命令行、源文件或进程错误内容。
 
@@ -488,11 +623,12 @@ def _render(path: Path, position: float, mode: str, hdr: bool = False, length: f
     :param position: 时间轴位置
     :param mode: 转换档位
     :param length: 分片的准确时长
+    :param burn: 可选的烧录字幕轨
     :param hdr: 是否映射动态范围
     :return: 转换输出
     """
     try:
-        data = files.render(path, position, mode, hdr, length)
+        data = files.render(path, position, mode, hdr, length, burn)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise HTTPException(503, "当前无法生成兼容媒体") from exc
     if not data:

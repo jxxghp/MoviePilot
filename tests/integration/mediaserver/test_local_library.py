@@ -84,7 +84,7 @@ def test_browse_versions_range_and_revoke(home):
     query = dict(itemid=movie["item_id"], **server)
     detail = client.get("detail", params=query).json()["data"]
     assert detail["overview"] == "简介"
-    assert [s["container"] for s in detail["media_sources"]] == ["mp4", "mkv", "hls", "hls", "hls", "hls"]
+    assert [s["container"] for s in detail["media_sources"]] == ["mp4", "mkv"] + ["hls"] * 6
     assert client.get("http://testserver" + movie["poster"]).content == b"image"
     query["media_source_id"] = detail["media_sources"][1]["id"]
     info = client.get("stream-info", params=query).json()["data"]
@@ -180,3 +180,45 @@ def test_local_user_visibility_and_season_watch_state(home, monkeypatch):
     assert library.LocalLibrary(home.user).require(series.item_id).unplayed_count == 1
     home.user.sub = 3
     assert home.client.get("clients").json()["data"] == []
+
+
+def test_adaptive_manifest_and_burn_access(home, monkeypatch):
+    """
+    两个自适应子清单的时间轴一致，凭据不外泄。切换版本或移除字幕必须重新校验。
+
+    :param home: 成员和多版本电影
+    :param monkeypatch: 模拟可用烧录滤镜
+    """
+    monkeypatch.setattr(files, "conversion_capabilities", lambda: {"libx264", "scale", "format", "aac", "ass", "setpts"})
+    view = library.LocalLibrary(home.user)
+    movie = view.home(1, item_type="Movie")[0]
+    sources = view.detail(movie.item_id).media_sources
+    adaptive = next(src for src in sources if src.id.endswith("_auto"))
+    burn = next(src for src in sources if "_burn" in src.id)
+    client = home.client
+    query = dict(server=library.SERVER, itemid=movie.item_id, media_source_id=adaptive.id)
+    url = client.get("stream-info", params=query).json()["data"]["content_url"]
+    master = client.get(url + "&ignored=secret")
+    assert master.status_code == 200 and "secret" not in master.text
+    assert "no-store" in master.headers["Cache-Control"]
+    assert client.head(url).headers["content-length"] == str(len(master.content))
+    assert client.get(url + "&segment=0.ts").status_code == 404
+    assert client.get(url + "&quality=4k.m3u8").status_code == 404
+    variants = [urljoin(url, line) for line in master.text.splitlines() if line.startswith("stream?")]
+    assert len(variants) == 2
+    for quality, child in zip(("720", "480"), variants):
+        assert child.endswith(f"quality={quality}.m3u8")
+        body = client.get(child).text
+        fragments = [urljoin(child, line) for line in body.splitlines() if line.startswith("stream?")]
+        assert len(fragments) == 4
+        assert client.get(fragments[1]).text == quality + "@6"
+        assert client.head(fragments[1]).status_code == 200
+    query["media_source_id"] = burn.id
+    burned = client.get("stream-info", params=query).json()["data"]
+    assert not burned["subtitles"]
+    assert client.get(burned["content_url"] + "&quality=480.m3u8").status_code == 404
+    assert client.get(burned["content_url"] + "&segment=0.ts").status_code == 200
+    (home.root / "A.2023.2160p.zh.srt").unlink()
+    assert client.get(burned["content_url"]).status_code == 404
+    home.user.sub = 3
+    assert client.get(variants[0]).status_code == 404
