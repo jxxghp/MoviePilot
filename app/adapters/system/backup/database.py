@@ -126,6 +126,28 @@ def verify_database_backup(
     raise ValueError(f"不支持的数据库备份类型：{db_type}")
 
 
+# 限制客户端失败异常中包含的标准错误摘要长度，避免冗长日志淹没核心报错。
+_MAX_STDERR_SUMMARY_LENGTH = 400
+
+
+def _format_command_failure(tool_name: str, result: ProcessResult) -> str:
+    """
+    格式化 PostgreSQL 客户端命令失败的异常信息，并在可用时附带标准错误摘要。
+
+    :param tool_name: 失败的客户端工具名称，例如 pg_dump 或 pg_restore
+    :param result: 进程退出后的执行结果，包含退出码和标准错误文本
+    :return: 包含退出码与截断后标准错误摘要的错误消息
+    """
+    base = f"{tool_name} 执行失败，退出码 {result.returncode}"
+    lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+    if not lines:
+        return base
+    summary = "; ".join(lines)
+    if len(summary) > _MAX_STDERR_SUMMARY_LENGTH:
+        summary = f"{summary[: _MAX_STDERR_SUMMARY_LENGTH - 3].rstrip()}..."
+    return f"{base}：{summary}"
+
+
 def _require_tool(
     executable: str,
     tool_resolver: Callable[[str], str | None],
@@ -274,7 +296,7 @@ class PostgreSQLBackupBackend:
         ]
         result = self._run(command, include_password=True)
         if result.returncode != 0:
-            raise RuntimeError(f"pg_dump 执行失败，退出码 {result.returncode}")
+            raise RuntimeError(_format_command_failure("pg_dump", result))
         if not destination.is_file() or destination.stat().st_size == 0:
             raise RuntimeError("pg_dump 未生成有效的备份文件")
 
@@ -309,7 +331,7 @@ class PostgreSQLBackupBackend:
         if result.returncode != 0:
             if "unsupported version" in result.stderr and "file header" in result.stderr:
                 raise RuntimeError("当前 pg_restore 无法读取该归档格式，请先在独立空库验证归档转换或使用兼容版本的归档")
-            raise RuntimeError(f"pg_restore 执行失败，退出码 {result.returncode}")
+            raise RuntimeError(_format_command_failure("pg_restore", result))
 
     def _connection_arguments(self) -> list[str]:
         """
@@ -344,10 +366,14 @@ class PostgreSQLBackupBackend:
 
     def _restore_compatible_tool(self, executable: str) -> str:
         """
-        优先选择与活动库匹配的客户端，拒绝已知不能还原的版本组合。
+        优先选择与活动库匹配的客户端，拒绝已知不兼容的版本组合。
+
+        服务端主版本高于客户端主版本时无法执行备份，客户端过新且跨越
+        PostgreSQL 17 边界时无法直接向旧服务端还原，两种情况均在执行前报错。
 
         :param executable: 当前操作使用的 PostgreSQL 客户端名称或路径
         :return: 用于本次备份或还原的可执行文件路径
+        :raises RuntimeError: 无法识别版本或客户端与服务端主版本不兼容
         """
         with self._engine.connect() as connection:
             server = connection.dialect.server_version_info
@@ -365,6 +391,12 @@ class PostgreSQLBackupBackend:
         if result.returncode or client is None:
             raise RuntimeError("无法识别 PostgreSQL 客户端版本")
         client_major = int(client[1])
+        # pg_dump 与 pg_restore 不支持面向更高主版本的 PostgreSQL 服务端运行。
+        if client_major < major:
+            raise RuntimeError(
+                f"PostgreSQL {client_major} 客户端版本低于服务端 PostgreSQL {major}，"
+                f"请安装 PostgreSQL {major} 或更高版本的客户端后重试"
+            )
         # 17 起生成的还原脚本含旧服务端无法识别的 transaction_timeout 设置。
         if major < 17 <= client_major:
             # 镜像内的 16 客户端仍可用于 12 至 15 的宿主数据库。
