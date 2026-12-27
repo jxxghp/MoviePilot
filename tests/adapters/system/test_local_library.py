@@ -1,0 +1,129 @@
+"""
+本地媒体探测和兼容分片的进程边界。使用固定探测结果，不依赖宿主安装 FFmpeg。
+"""
+
+import json
+import subprocess
+from unittest.mock import Mock
+
+import pytest
+
+from app.adapters.system import locallibrary as files
+
+
+@pytest.fixture
+def video(tmp_path, monkeypatch):
+    """
+    隔离探测与片段索引缓存，仅模拟外部进程返回。
+
+    :param tmp_path: 独立媒体目录
+    :param monkeypatch: 代替探测器和转码器
+    :return: 临时文件和外部命令桩
+    """
+    path = tmp_path / "电影 2026.mkv"
+    path.write_bytes(b"fixture")
+    runner = Mock()
+    monkeypatch.setattr(files.subprocess, "run", runner)
+    monkeypatch.setattr(files.shutil, "which", lambda name: name)
+    yield path, runner
+    files.boundaries.cache_clear()
+    files._probe.cache_clear()
+
+
+def test_probe_profiles_and_revision(video):
+    """
+    改写源文件后重新识别轨道，兼容档按照视频范围和首音轨变化。
+
+    :param video: 临时电影和探测命令
+    """
+    path, runner = video
+    info = {
+        "format": {"duration": "57.125", "bit_rate": "2000000"},
+        "streams": [
+            {"index": 0, "codec_type": "video", "codec_name": "h264", "color_transfer": "bt709"},
+            {"index": 1, "codec_type": "audio", "codec_name": "aac", "tags": {"language": "zho"}},
+            {"index": 2, "codec_type": "subtitle", "codec_name": "ass", "disposition": {"forced": 1}},
+            {"index": 3, "codec_type": "attachment"},
+        ],
+        "chapters": [{"start_time": "2.500", "tags": {"title": "正片"}}],
+    }
+    runner.return_value.stdout = json.dumps(info).encode()
+    original = files.source(path, "v")
+    assert original.duration_ms == 57125
+    assert len(original.streams) == 3
+    assert original.streams[-1].is_forced
+    assert original.chapters[0].start_ms == 2500
+    assert [profile.id for profile in files.compatible(original)] == ["v_remux", "v_720"]
+    assert files.source(path, "v") == original
+    runner.assert_called_once()
+    args = runner.call_args.args[0]
+    assert args[args.index("-protocol_whitelist") + 1] == "file"
+    assert args[-1] == str(path)
+    assert runner.call_args.kwargs["timeout"] == 12
+    info["streams"][1]["codec_name"] = "truehd"
+    runner.return_value.stdout = json.dumps(info).encode()
+    path.write_bytes(b"new")
+    assert [row.id for row in files.compatible(files.source(path, "v"))] == ["v_aac", "v_720"]
+    assert runner.call_count == 2
+    original.streams[0].video_range = "PQ"
+    assert [row.id for row in files.compatible(original)] == ["v_720"]
+
+
+def test_direct_play_survives_probe_failure(video):
+    """
+    探测超时或原盘文件保留原画，不提供缺少时长的转换档。
+
+    :param video: 临时媒体文件和外部命令
+    """
+    path, runner = video
+    runner.side_effect = subprocess.TimeoutExpired("ffprobe", 12)
+    original = files.source(path, "v")
+    assert original.id == "v" and original.size == 7 and not files.compatible(original)
+    disc = path.rename(path.with_suffix(".iso"))
+    assert files.source(disc, "disc").container == "iso"
+    runner.assert_called_once()
+
+
+def test_keyframe_boundaries_and_partial_tail(video):
+    """
+    复制视频只能使用关键帧，兼容重编码使用固定时长，超长 GOP 直接报告不可用。
+
+    :param video: 临时文件和关键帧探测命令
+    """
+    path, runner = video
+    runner.return_value.stdout = b"0.000,SEI\n\n3.0\n6.36\n12.72\n13.99\n"
+    points = files.boundaries(path, 1, 14000, True)
+    assert points == (0.0, 6.36, 12.72, 14.0)
+    text = files.playlist("stream?itemid=test", points).decode()
+    assert "#EXT-X-TARGETDURATION:7" in text
+    assert "#EXTINF:1.280000," in text and text.count("&segment=") == 3
+    assert files.boundaries(path, 1, 14000, False) == (0, 6, 12, 14)
+    runner.assert_called_once()
+    with pytest.raises(ValueError, match="关键帧间隔"):
+        files.boundaries(path, 2, 60000, True)
+
+
+@pytest.mark.parametrize("mode", ["preview", "remux", "aac", "720"])
+def test_render_limits_and_timeline(video, mode):
+    """
+    预览只输出单帧，转换保留相同起点且按模式限制编码范围。
+
+    :param video: 媒体文件和模拟输出
+    :param mode: 预览、换封装、只转音频或降到 720p
+    """
+    path, runner = video
+    runner.return_value.stdout = b"data"
+    assert files.render(path, 6.36, mode, True, 1.28) == b"data"
+    args = runner.call_args.args[0]
+    assert runner.call_args.kwargs["timeout"] == 45 and args[-1] == "pipe:1"
+    assert args[args.index("-fs") + 1] == "33554432"
+    assert args[args.index("-ss") + 1] == "6.36"
+    if mode == "preview":
+        assert args[args.index("-frames:v") + 1] == "1" and "mjpeg" in args
+        return
+    assert args[args.index("-output_ts_offset") + 1] == "6.36"
+    assert args[args.index("-avoid_negative_ts") + 1] == "disabled"
+    assert args[args.index("-t") + 1] == "1.28"
+    assert args[args.index("-c:a") + 1] == ("copy" if mode == "remux" else "aac")
+    assert args[args.index("-c:v") + 1] == ("libx264" if mode == "720" else "copy")
+    assert ("tonemap=" in " ".join(args)) == (mode == "720")
