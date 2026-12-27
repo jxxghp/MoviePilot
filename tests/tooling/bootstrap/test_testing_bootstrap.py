@@ -190,40 +190,33 @@ def test_isolate_config_dir_rejects_symlink_to_deployment_dir(monkeypatch, tmp_p
         bootstrap.isolate_config_dir()
 
 
-def test_isolate_config_dir_rejects_external_db_and_cache_env(monkeypatch, tmp_path):
+def test_isolate_config_dir_rejects_external_db_env(monkeypatch, tmp_path):
     """
-    即使 CONFIG_DIR 指向临时目录或未设置，继承的外部数据库或缓存环境变量也必须触发快速失败。
+    即使 CONFIG_DIR 指向临时目录或未设置，继承的非 SQLite DB_TYPE 也必须触发快速失败。
     """
-    for env_key, env_value in (
-        ("DB_TYPE", "postgresql"),
-        ("DB_TYPE", "POSTGRESQL"),
-        ("CACHE_BACKEND_TYPE", "redis"),
-    ):
+    for db_type in ("postgresql", "POSTGRESQL"):
         monkeypatch.setattr(bootstrap, "_isolated_config_dir", None)
         monkeypatch.setenv("CONFIG_DIR", str(tmp_path))
-        monkeypatch.delenv("DB_TYPE", raising=False)
-        monkeypatch.delenv("CACHE_BACKEND_TYPE", raising=False)
+        monkeypatch.setenv("DB_TYPE", db_type)
         monkeypatch.delenv("MP_TEST_ALLOW_EXTERNAL_DB", raising=False)
-        monkeypatch.setenv(env_key, env_value)
-        with pytest.raises(RuntimeError, match=env_key):
+        with pytest.raises(RuntimeError, match="DB_TYPE"):
             bootstrap.isolate_config_dir()
 
 
 def test_isolate_config_dir_allows_clean_temp_dir_and_explicit_opt_in(monkeypatch, tmp_path):
     """
-    临时目录搭配默认 SQLite/cachetools 可正常复用；显式开启 MP_TEST_ALLOW_EXTERNAL_DB=1 时放行外部环境。
+    临时目录搭配默认 SQLite（含独立缓存后端测试）可正常复用；显式开启 MP_TEST_ALLOW_EXTERNAL_DB=1 时放行外部环境。
     """
     monkeypatch.setattr(bootstrap, "_isolated_config_dir", None)
     monkeypatch.setenv("CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("DB_TYPE", "sqlite")
-    monkeypatch.setenv("CACHE_BACKEND_TYPE", "cachetools")
+    monkeypatch.setenv("CACHE_BACKEND_TYPE", "redis")
     monkeypatch.delenv("MP_TEST_ALLOW_EXTERNAL_DB", raising=False)
     assert bootstrap.isolate_config_dir() == str(tmp_path)
 
     monkeypatch.setattr(bootstrap, "_isolated_config_dir", None)
     monkeypatch.setenv("CONFIG_DIR", "/config")
     monkeypatch.setenv("DB_TYPE", "postgresql")
-    monkeypatch.setenv("CACHE_BACKEND_TYPE", "redis")
     monkeypatch.setenv("MP_TEST_ALLOW_EXTERNAL_DB", "1")
     assert bootstrap.isolate_config_dir() == "/config"
 

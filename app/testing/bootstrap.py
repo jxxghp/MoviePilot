@@ -26,7 +26,6 @@ _isolated_config_dir: Optional[str] = None
 ALLOW_EXTERNAL_DB_ENV = "MP_TEST_ALLOW_EXTERNAL_DB"
 _DEPLOYMENT_CONFIG_MARKERS = ("app.env", "user.db")
 _SAFE_DB_TYPES = frozenset({"sqlite"})
-_SAFE_CACHE_BACKEND_TYPES = frozenset({"cachetools"})
 
 
 def _allow_external_db() -> bool:
@@ -108,14 +107,13 @@ def _is_deployment_config_dir(config_dir: str) -> bool:
 
 def _validate_test_isolation_env(existing_config_dir: Optional[str]) -> None:
     """
-    在导入应用配置或建库前校验当前进程环境不会误连真实部署库或缓存。
+    在导入应用配置或建库前校验当前进程环境不会误连真实部署库。
 
-    当检测到 `CONFIG_DIR` 指向部署配置目录，或继承了非 SQLite `DB_TYPE`、非内存
-    `CACHE_BACKEND_TYPE` 时立即抛出 RuntimeError，除非显式设置
-    `MP_TEST_ALLOW_EXTERNAL_DB=1`。
+    当检测到 `CONFIG_DIR` 指向部署配置目录，或继承了非 SQLite `DB_TYPE` 时立即抛出
+    RuntimeError，除非显式设置 `MP_TEST_ALLOW_EXTERNAL_DB=1`。
 
     :param existing_config_dir: 环境变量中已设置的 CONFIG_DIR（未设置时为 None）
-    :raises RuntimeError: 检测到未隔离的部署配置目录或外部数据库/缓存配置
+    :raises RuntimeError: 检测到未隔离的部署配置目录或外部数据库配置
     """
     if _allow_external_db():
         return
@@ -127,11 +125,6 @@ def _validate_test_isolation_env(existing_config_dir: Optional[str]) -> None:
         host = (os.environ.get("DB_POSTGRESQL_HOST") or "").strip()
         suffix = f" (DB_POSTGRESQL_HOST={host!r})" if host else ""
         reasons.append(f"DB_TYPE={os.environ['DB_TYPE']!r}{suffix} 指向外部数据库")
-    cache_type = (os.environ.get("CACHE_BACKEND_TYPE") or "").strip().lower()
-    if cache_type and cache_type not in _SAFE_CACHE_BACKEND_TYPES:
-        reasons.append(
-            f"CACHE_BACKEND_TYPE={os.environ['CACHE_BACKEND_TYPE']!r} 指向外部缓存后端"
-        )
     if reasons:
         detail = "；".join(reasons)
         raise RuntimeError(
@@ -232,12 +225,12 @@ def isolate_config_dir() -> str:
     为测试设置进程私有配置目录，重复调用返回首次选择的目录。
 
     必须早于任何会导入 app.runtime.config 的操作，因为配置对象首次创建后不会随环境变量更新。
-    首次初始化前会校验进程环境：若继承的 CONFIG_DIR 指向真实部署配置目录，或继承了外部
-    DB_TYPE / CACHE_BACKEND_TYPE，除非显式设置 MP_TEST_ALLOW_EXTERNAL_DB=1，否则直接报错。
+    首次初始化前会校验进程环境：若继承的 CONFIG_DIR 指向真实部署配置目录，或继承了非 SQLite
+    DB_TYPE，除非显式设置 MP_TEST_ALLOW_EXTERNAL_DB=1，否则直接报错。
     调用方已设置合法的隔离 CONFIG_DIR 时直接复用，仅对本函数新建的临时目录注册退出清理。
 
     :return: 实际使用的 CONFIG_DIR 文本；已有合法环境变量原样返回，新建目录为绝对路径
-    :raises RuntimeError: 检测到部署配置目录或外部数据库/缓存环境变量且未显式放行
+    :raises RuntimeError: 检测到部署配置目录或外部数据库环境变量且未显式放行
     """
     global _isolated_config_dir
     if _isolated_config_dir is not None:
