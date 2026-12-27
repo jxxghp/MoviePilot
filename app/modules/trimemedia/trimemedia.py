@@ -2,6 +2,7 @@
 飞牛影视客户端，协调登录、媒体库权限、刷新、播放链接与图片授权。
 """
 
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple, Union
@@ -33,6 +34,41 @@ from app.schemas.types import MediaSource, MediaType
 
 # 让飞牛 API 有短暂恢复时间，同时限制一次查询额外等待。
 _TV_EXISTENCE_QUERY_RETRY_DELAY_SECONDS = 0.5
+
+
+def _valid_stream_guid(value: object) -> bool:
+    """
+    只接受单个安全路径段，阻止条目或文件标识改变上游请求地址。
+
+    :param value: 外部提供的条目或文件标识
+    :return: 是否可作为飞牛路径段
+    """
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,256}", value) is not None
+
+
+def _select_stream_file(files: object, requested: Optional[str]) -> Optional[str]:
+    """
+    优先选择明确可播放的文件，旧版飞牛未返回可播标记时保留首个有效候选。
+
+    :param files: 飞牛流列表中的文件集合
+    :param requested: 指定的版本标识
+    :return: 可播放的文件标识，版本缺失或明确禁止时返回空
+    """
+    if not isinstance(files, list):
+        return None
+    fallback = None
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        value = entry.get("guid")
+        guid = str(value) if type(value) is int and value > 0 else value
+        if not _valid_stream_guid(guid) or (requested is not None and guid != requested):
+            continue
+        if entry.get("can_play") in (True, "1"):
+            return guid
+        if "can_play" not in entry and fallback is None:
+            fallback = guid
+    return fallback
 
 
 class TrimeMedia:
@@ -663,7 +699,12 @@ class TrimeMedia:
         return f"{self._api.host.rstrip('/')}/{str(path).lstrip('/')}"
 
     def _build_browse_item(self, item: fnapi.Item) -> Optional[_SchemaMediaServerBrowseItem]:
-        """将飞牛条目转换为统一浏览卡片模型。"""
+        """
+        将飞牛条目转换为统一浏览卡片模型。
+
+        :param item: 飞牛媒体条目
+        :return: 标识及标题完整时返回浏览卡片
+        """
         if not item or not item.guid or not item.title:
             return None
         item_type = "Series" if item.type == fnapi.Type.TV else (item.type.value if item.type else "Movie")
@@ -711,6 +752,38 @@ class TrimeMedia:
             use_cookies=True,
         )
 
+    def _browse_page(
+        self, target: str, keyword: str, start: int, limit: int
+    ) -> Optional[tuple[list[fnapi.Item], int]]:
+        """
+        将原始偏移映射为飞牛页号。偏移未对齐时最多再取一页补齐本次窗口。
+
+        :param target: 媒体库或父目录标识
+        :param keyword: 已去除首尾空格的关键词
+        :param start: 原始列表的零基偏移
+        :param limit: 页大小
+        :return: 过滤前页面和可见总数下界，请求失败时返回空
+        """
+        assert self._api is not None
+        if keyword:
+            results = self._api.search_list(keywords=keyword)
+            return (results[start:start + limit], len(results)) if results is not None else None
+        if not target:
+            return [], 0
+        page, skip = divmod(start, limit)
+        current = self._api.item_list(guid=target, page=page + 1, page_size=limit)
+        if current is None:
+            return None
+        total = page * limit + len(current)
+        if len(current) < limit:
+            return current[skip:], total
+        if not skip:
+            return current, total + 1
+        following = self._api.item_list(guid=target, page=page + 2, page_size=limit)
+        if following is None:
+            return None
+        return current[skip:] + following[:skip], total + len(following) + int(len(following) == limit)
+
     def browse_items(
         self,
         *,
@@ -727,42 +800,51 @@ class TrimeMedia:
         limit: int = 30,
         username: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerBrowsePage]:
-        """分页浏览飞牛媒体库条目。"""
+        """
+        按上游原始偏移分页，混合库允许逗号分隔的多种条目或媒体类型。
+
+        :param library_id: 媒体库标识
+        :param parent_id: 指定的父目录，优先于媒体库
+        :param item_type: 逗号分隔的类型过滤条件
+        :param genre: 类型标签，飞牛暂不支持
+        :param year: 年份过滤条件
+        :param played_filter: 播放状态，飞牛暂不支持
+        :param sort_by: 排序列，沿用飞牛默认设置
+        :param sort_order: 排序方向，沿用飞牛默认设置
+        :param keyword: 可选的搜索关键词
+        :param start_index: 过滤前列表偏移
+        :param limit: 每页原始条目数
+        :param username: 宿主账号标识
+        :return: 浏览卡片和未过滤的下一页偏移，查询失败时返回空
+        """
         _ = genre, played_filter, sort_by, sort_order, username
         if not self.is_authenticated() or not self._api:
             return None
         safe_start = max(0, int(start_index))
         safe_limit = max(1, min(int(limit), 100))
-        if keyword and keyword.strip():
-            raw_items = self._api.search_list(keywords=keyword.strip()) or []
-            total = len(raw_items)
-            raw_items = raw_items[safe_start : safe_start + safe_limit]
-        else:
-            target_guid = parent_id or library_id or ""
-            if not target_guid:
-                return _SchemaMediaServerBrowsePage(items=[], total_count=0, start_index=safe_start, limit=safe_limit, has_more=False)
-            page = (safe_start // safe_limit) + 1
-            res = self._api.item_list(guid=target_guid, page=page, page_size=safe_limit)
-            if res is None:
-                return None
-            raw_items = res
-            total = safe_start + len(raw_items) + (1 if len(raw_items) == safe_limit else 0)
+        page = self._browse_page(parent_id or library_id or "", (keyword or "").strip(), safe_start, safe_limit)
+        if page is None:
+            return None
+        raw_items, total = page
+        wanted = {part.strip().casefold() for part in (item_type or "").split(",") if part.strip()}
         items: list[_SchemaMediaServerBrowseItem] = []
         for raw in raw_items:
             built = self._build_browse_item(raw)
             if not built:
                 continue
-            if item_type and built.item_type.casefold() != item_type.casefold() and built.media_type != item_type:
+            if wanted and wanted.isdisjoint((built.item_type.casefold(), (built.media_type or "").casefold())):
                 continue
             if year and built.year and str(built.year) != str(year):
                 continue
             items.append(built)
+        next_index = safe_start + len(raw_items)
         return _SchemaMediaServerBrowsePage(
             items=items,
             total_count=total,
             start_index=safe_start,
             limit=safe_limit,
-            has_more=(safe_start + len(raw_items)) < total,
+            has_more=next_index < total,
+            next_start_index=next_index if next_index < total else None,
         )
 
     def get_filter_options(
@@ -1052,6 +1134,113 @@ class TrimeMedia:
             elif item.type in [fnapi.Type.MOVIE, fnapi.Type.TV]:
                 yield self.__build_media_server_item(item)
         return None
+
+    def _playback_file(
+        self, item_id: str, media_source_id: Optional[str], user_token: Optional[str]
+    ) -> Optional[tuple[fnapi.Api, str, str, str]]:
+        """
+        在当前飞牛登录会话中验证条目和原始文件的归属。指定版本不可用时禁止切换其它文件。
+
+        :param item_id: 飞牛条目标识
+        :param media_source_id: 调用方明确选择的文件标识
+        :param user_token: 可选的上游绑定凭据，不能以配置账号代替不同的绑定用户
+        :return: 本次请求的飞牛客户端、登录令牌快照、文件标识和原始流地址，失败时返回空
+        """
+        api = self._api
+        if not api or not self.is_authenticated() or not _valid_stream_guid(item_id):
+            return None
+        token = api.token
+        if not token or not token.isprintable() or (user_token is not None and user_token != token):
+            return None
+        host = UrlUtils.normalize_http_url(api.host)
+        if not host or not UrlUtils.same_origin(UrlUtils.standardize_base_url(self._host or ""), host):
+            return None
+        if any(char in host for char in ("?", "#", "\\", "@")):
+            return None
+        reply = api.request(f"/stream/list/{item_id}", suppress_log=True)
+        if not reply or not reply.success or not isinstance(reply.data, dict):
+            return None
+        selected = _select_stream_file(reply.data.get("files"), media_source_id)
+        if not selected or self._api is not api or api.token != token:
+            return None
+        return api, token, selected, f"{host.rstrip('/')}/api/v1/media/range/{selected}"
+
+    def get_stream_url(
+        self,
+        item_id: str,
+        item_type: Optional[str] = None,
+        media_source_id: Optional[str] = None,
+        *,
+        play_session_id: Optional[str] = None,
+        user_token: Optional[str] = None,
+    ) -> Optional[str]:
+        """
+        只按已登录的内部服务地址生成支持字节范围的原始流，忽略文件附带的其它网址。
+
+        :param item_id: 飞牛条目标识
+        :param item_type: 统一媒体类型，实际可播性由飞牛文件列表决定
+        :param media_source_id: 飞牛文件标识
+        :param play_session_id: 宿主代理会话号，飞牛无需接收
+        :param user_token: 可选的上游绑定令牌
+        :return: 供宿主代理读取的不含凭据的同源地址
+        """
+        _ = item_type, play_session_id
+        source = self._playback_file(item_id, media_source_id, user_token)
+        if not source:
+            return None
+        return source[3]
+
+    def prepare_playback_session(
+        self,
+        item_id: str,
+        *,
+        media_source_id: Optional[str] = None,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        client_id: Optional[str] = None,
+        device_name: Optional[str] = None,
+        platform: Optional[str] = None,
+        app_version: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """
+        登记飞牛播放，并将授权头交给宿主的同源代理会话。用户信息与设备信息不发往上游。
+
+        :param item_id: 飞牛条目标识
+        :param media_source_id: 飞牛文件标识
+        :param username: 宿主会话所属用户
+        :param user_token: 可选的上游绑定令牌
+        :param client_id: 宿主客户端标识
+        :param device_name: 客户端设备名
+        :param platform: 客户端平台
+        :param app_version: 客户端版本
+        :return: 已验证的原始文件、仅限服务端保存的请求头和进度模式
+        """
+        _ = username, client_id, device_name, platform, app_version
+        source = self._playback_file(item_id, media_source_id, user_token)
+        if not source:
+            return None
+        api, token, guid, url = source
+        reply = api.request(
+            "/stream",
+            method="post",
+            data={"media_guid": guid, "ip": "127.0.0.1", "header": {"User-Agent": ["Mozilla/5.0"]}},
+            suppress_log=True,
+        )
+        if not reply or not reply.success or self._api is not api or api.token != token:
+            return None
+        headers = {"Authorization": token}
+        if self._access_code:
+            cookies = [f"{key}={value}" for key, value in api.cookies.items()
+                       if key.isprintable() and value.isprintable() and ";" not in key + value]
+            if cookies:
+                headers["Cookie"] = "; ".join(cookies)
+        return {
+            "play_session_id": None,
+            "media_source_id": guid,
+            "stream_url": url,
+            "stream_headers": headers,
+            "sync_mode": "none",
+        }
 
     def get_play_url(self, item_id: str) -> Optional[str]:
         """

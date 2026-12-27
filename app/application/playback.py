@@ -687,6 +687,7 @@ class PlaybackSessionState:
     :param platform: 客户端平台标识
     :param app_version: 客户端版本号
     :param play_method: 播放方式
+    :param upstream_stream_url: 仅存于服务端的会话专属直放地址
     :param upstream_headers: 仅限发往源媒体服务器同源主机的拉流会话头
     :param started_reported: 是否已成功向上游发送起播事件
     :param stopped_reported: 停止事件是否已成功同步
@@ -711,6 +712,7 @@ class PlaybackSessionState:
     app_version: Optional[str] = None
     play_method: str = "DirectPlay"
     upstream_headers: dict[str, str] = field(default_factory=dict, repr=False)
+    upstream_stream_url: Optional[str] = field(default=None, repr=False)
     started_reported: bool = False
     stopped_reported: bool = False
     scrobbled: bool = False
@@ -767,6 +769,7 @@ class PlaybackSessionRegistry:
         platform: Optional[str] = None,
         app_version: Optional[str] = None,
         upstream_headers: Optional[Mapping[str, str]] = None,
+        upstream_stream_url: Optional[str] = None,
     ) -> PlaybackSessionState:
         """
         在 stream-info 阶段登记本次播放会话上下文。
@@ -792,6 +795,7 @@ class PlaybackSessionRegistry:
                 platform=platform,
                 app_version=app_version,
                 upstream_headers=dict(upstream_headers or {}),
+                upstream_stream_url=upstream_stream_url,
                 updated_at=now,
             )
             self._sessions[session_id] = state
@@ -859,6 +863,12 @@ class PlaybackSessionRegistry:
         with self._lock:
             self._evict_locked(now)
             sess = self._sessions.get(session_id)
+            # 已登记的原始流与文件、条目和账号绑定。迟到的心跳不能更改其版本或挤掉有效会话。
+            if sess and sess.upstream_stream_url and (
+                sess.user_id != user_id or sess.server != server or sess.item_id != str(item_id)
+                or (media_source_id and media_source_id != sess.media_source_id)
+            ):
+                return sess, True, False
             if sess is None or sess.server != server or sess.item_id != str(item_id):
                 sess = PlaybackSessionState(
                     play_session_id=session_id,
