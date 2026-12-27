@@ -16,6 +16,7 @@ from app.adapters.network.http import (
     HttpRequestError,
     HttpTimeoutError,
     HttpTlsError,
+    RequestCookieJar,
     RequestUtils,
 )
 from app.adapters.system import rust as rust_accel
@@ -51,7 +52,6 @@ from app.application.subscription.candidates import (
     reset_candidate_index_accelerator,
 )
 from app.application.torrent.download import (
-    TorrentHttpPort,
     TorrentRequestError,
     TorrentResponsePort,
     configure_torrent_port,
@@ -430,8 +430,15 @@ class _CaptchaOcrAdapter:
 
 class _TorrentHttpAdapter:
     """
-    用 RequestUtils 实现种子下载 HTTP 窄端口。
+    用 RequestUtils 实现单次种子下载的 HTTP 端口。
     """
+
+    def __init__(self) -> None:
+        """
+        会话只属于本次下载，首个请求确定允许携带凭据的来源。
+        """
+        self._origin: Optional[str] = None
+        self._cookies: Optional[RequestCookieJar] = None
 
     def request(self, *, method: str, url: str, cookie: Optional[str],
                 ua: Optional[str], referer: Optional[str], proxies: Optional[dict[str, Any]],
@@ -442,19 +449,22 @@ class _TorrentHttpAdapter:
 
         :raises TorrentRequestError: 请求超时、代理、TLS 或连接失败；不转发可能包含敏感 URL 的原异常文本
         """
-        request = RequestUtils(
-            ua=ua or "",
-            cookies=cookie or "",
-            referer=referer or "",
-            proxies=proxies or {},
-        )
+        if self._origin is None:
+            self._origin = url
+            self._cookies = RequestCookieJar(url, cookie)
+        elif not UrlUtils.same_origin(self._origin, url):
+            # 一旦跨来源，即使再跳回初始来源也不恢复凭据。
+            self._cookies = None
+        request = RequestUtils(ua=ua or "", referer=referer or "", proxies=proxies or {})
         try:
             if method == "POST":
                 response = request.post_res(
-                    url=url, data=data, allow_redirects=allow_redirects, raise_exception=True,
+                    url=url, data=data, cookies=self._cookies, allow_redirects=allow_redirects, raise_exception=True,
                 )
             else:
-                response = request.get_res(url=url, allow_redirects=allow_redirects, raise_exception=True)
+                response = request.get_res(
+                    url=url, cookies=self._cookies, allow_redirects=allow_redirects, raise_exception=True,
+                )
         except HttpRequestError as err:
             reason = next((label for kind, label in (
                 (HttpProxyError, "代理连接失败，请检查站点代理配置"),
@@ -463,6 +473,8 @@ class _TorrentHttpAdapter:
                 (HttpConnectionError, "网络连接失败"),
             ) if isinstance(err, kind)), "网络请求失败")
             raise TorrentRequestError(f"无法打开链接：{reason}") from None
+        if self._cookies is not None and response is not None:
+            self._cookies.extract_response(response)
         return cast(Optional[TorrentResponsePort], response)
 
 
@@ -617,7 +629,7 @@ def configure_site_access_composition() -> None:
             http=cast(CaptchaHttpPort, _CaptchaHttpAdapter()),
             ocr=cast(CaptchaOcrPort, _CaptchaOcrAdapter()),
         )
-        configure_torrent_port(cast(TorrentHttpPort, _TorrentHttpAdapter()))
+        configure_torrent_port(_TorrentHttpAdapter)
         configure_site_ports(
             http=cast(SiteHttpPort, _SiteHttpAdapter()),
             browser=cast(SiteBrowserPort, _SiteBrowserAdapter()),

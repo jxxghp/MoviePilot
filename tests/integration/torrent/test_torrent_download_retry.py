@@ -7,12 +7,14 @@ import copy
 import hashlib
 import json
 from datetime import datetime
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from requests import Response
+from requests import PreparedRequest, Response
+from requests.adapters import HTTPAdapter
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import ProxyError, RequestException, SSLError, Timeout
 
@@ -57,7 +59,7 @@ def boundary(monkeypatch):
     隔离 HTTP、缓存和等待，保留真实种子解析与用例编排。
     """
     port = Mock()
-    monkeypatch.setattr(download, "_require_torrent_port", Mock(return_value=port))
+    monkeypatch.setattr(download, "_torrent_http_port", port)
     cache = Mock()
     cache.get.return_value = None
     monkeypatch.setattr(download, "FileCache", Mock(return_value=cache))
@@ -196,6 +198,85 @@ def test_signed_and_indirect_links_keep_single_attempt(boundary, signed, cache_i
     port.request.assert_called_once()
     sleep.assert_not_called()
     helper.add_invalid.assert_not_called()
+
+
+@pytest.fixture
+def cookie_transport(boundary, monkeypatch):
+    """
+    使用真实端口和请求准备流程，只在发送前截获请求，按顺序回放原始响应头。
+    """
+    from app.startup.composition import site as site_composition
+
+    helper, _, _, _ = boundary
+    download.configure_torrent_port(site_composition._TorrentHttpAdapter)
+    replies = []
+    sent = []
+
+    def send(_adapter, request: PreparedRequest, **_kwargs) -> Response:
+        """
+        保留重复的 Set-Cookie，模拟底层传输向会话提供的响应。
+        """
+        sent.append(request)
+        status, body, location, cookies = replies.pop(0)
+        response = _response(status, body)
+        response.request = request
+        response.url = request.url
+        headers = Message()
+        for cookie in cookies:
+            headers.add_header("Set-Cookie", cookie)
+        response.raw = SimpleNamespace(_original_response=SimpleNamespace(msg=headers), release_conn=Mock())
+        if location:
+            response.headers["Location"] = location
+        return response
+
+    monkeypatch.setattr(HTTPAdapter, "send", send)
+    return helper, replies, sent
+
+
+@pytest.mark.parametrize("domain", ["", "; Domain=tracker.example"])
+def test_confirmation_cookies_follow_same_origin_only_within_one_download(cookie_transport, domain):
+    """
+    跳转和确认页下发的 Cookie 随表单提交，同名值可替换或删除，下一次下载独立。
+    """
+    helper, replies, sent = cookie_transport
+    page = '下载种子文件<form method="post"><input type="hidden" name="csrf" value="token"></form>'.encode()
+    replies.extend([
+        (302, b"", "/confirm", ["hop=one; Path=/; Secure"]),
+        (200, page, None, [
+            f"csrf=new; Path=/; HttpOnly{domain}", f"expired=; Max-Age=0; Path=/{domain}",
+            "private=value; Path=/private", "foreign=value; Domain=other.example",
+        ]),
+        (303, b"", "/file", ["hop=two; Path=/"]),
+        (200, CONTENT, None, []),
+        (200, CONTENT, None, []),
+    ])
+
+    assert helper.download_torrent(URL, cookie="login=a%2Bb=; csrf=old; expired=old")[1] == CONTENT
+    assert helper.download_torrent(URL, cookie="login=next")[1] == CONTENT
+
+    assert [req.method for req in sent] == ["GET", "GET", "POST", "GET", "GET"]
+    assert sent[2].body == "csrf=token"
+    assert sorted(sent[2].headers["Cookie"].split("; ")) == ["csrf=new", "hop=one", "login=a%2Bb="]
+    assert sorted(sent[3].headers["Cookie"].split("; ")) == ["csrf=new", "hop=two", "login=a%2Bb="]
+    assert sent[4].headers["Cookie"] == "login=next"
+
+
+@pytest.mark.parametrize("target", ["https://cdn.tracker.example/file", "https://tracker.example:8443/file"])
+def test_redirect_discards_response_cookies_even_on_return(cookie_transport, target):
+    """
+    切换主机或端口后，即使返回原来源也不能再发送站点凭据和临时 Cookie。
+    """
+    helper, replies, sent = cookie_transport
+    replies.extend([
+        (302, b"", target, ["proof=one; Domain=tracker.example; Path=/"]),
+        (302, b"", "https://tracker.example/final", ["proof=two; Domain=tracker.example; Path=/"]),
+        (200, CONTENT, None, []),
+    ])
+
+    assert helper.download_torrent(URL, cookie="login=initial", referer=URL)[1] == CONTENT
+    assert [req.headers.get("Cookie") for req in sent] == ["login=initial", None, None]
+    assert sent[0].headers["Referer"] == URL
+    assert all(not req.headers.get("Referer") for req in sent[1:])
 
 
 def test_first_download_confirmation_post_is_not_retried(boundary):

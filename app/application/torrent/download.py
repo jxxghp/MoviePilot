@@ -144,12 +144,14 @@ class TorrentHttpPort(Protocol):
         """
 
 
-_torrent_http_port: Optional[TorrentHttpPort] = None
+_torrent_http_port: Optional[Union[TorrentHttpPort, type[TorrentHttpPort]]] = None
 
 
-def configure_torrent_port(http: TorrentHttpPort) -> None:
+def configure_torrent_port(http: Union[TorrentHttpPort, type[TorrentHttpPort]]) -> None:
     """
-    由组合根装配种子下载 HTTP 端口。
+    由组合根装配种子下载 HTTP 端口，每次下载独立持有会话。
+
+    :param http: 按下载实例化的无参端口类，也接受已有的无状态端口实例
     """
     global _torrent_http_port
     _torrent_http_port = http
@@ -165,10 +167,12 @@ def reset_torrent_port() -> None:
 
 def _require_torrent_port() -> TorrentHttpPort:
     """
-    返回已装配端口，缺失时明确拒绝隐式构造 Adapter。
+    为本次下载取得端口，重试、跳转和确认表单共用该实例。
     """
     if _torrent_http_port is None:
         raise RuntimeError("种子下载端口尚未由启动组合根装配")
+    if isinstance(_torrent_http_port, type):
+        return _torrent_http_port()
     return _torrent_http_port
 
 
