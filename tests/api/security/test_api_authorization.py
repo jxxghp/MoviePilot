@@ -43,6 +43,7 @@ from app.api.endpoints import system as system_endpoint
 from app.api.endpoints import transfer as transfer_endpoint
 from app.api.endpoints import user as user_endpoint
 from app.application.security.token import decode_access_token
+from app.domain.authorization import authorize_web_operation
 from app.schemas.site import Site
 from app.schemas.token import TokenPayload
 from app.schemas.transfer import ManualTransferItem
@@ -139,6 +140,27 @@ def test_rule_query_and_mutation_endpoints_keep_separate_permissions():
         }
     for endpoint in mutation_endpoints:
         assert _dependency_of(endpoint, "_") is get_current_active_superuser_async
+
+
+def test_manage_accounts_can_read_metadata_and_workflow_rule_groups():
+    """
+    受托管理入口需要读取媒体元数据目录，工作流需要读取过滤规则组。
+    """
+    manage_permissions = {"manage": True, "features": {}}
+    for operation_id in (
+        "media.search",
+        "media.sources",
+        "media.episode_groups",
+        "media.episode_group.seasons",
+        "media.seasons",
+        "music.album.get",
+    ):
+        allowed, _ = authorize_web_operation(False, manage_permissions, operation_id)
+        assert allowed, operation_id
+    assert authorize_web_operation(False, manage_permissions, "filter.groups")[0]
+    assert not authorize_web_operation(
+        False, {"manage": True, "features": {"manage.workflow": False}}, "filter.groups"
+    )[0]
 
 
 def test_rule_group_mutation_routes_accept_slashes_in_group_names():
