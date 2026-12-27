@@ -257,10 +257,45 @@ def _stream_update(url: str) -> Any:
 
 def _download_resource(url: str, directory: Path) -> str:
     """
-    下载单个站点资源文件并返回摘要。
+    通过公开下载路径下载单个站点资源文件并返回摘要。
     """
     return resource_module.ResourceHelper()._download_resource(
         {"download_url": url, "size": len(_BODY)}, directory / "sites.bin", None,
+    )
+
+
+def _resource_manifest(url: str, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """
+    通过公开清单入口读取站点资源清单，验证匿名下载校验证书且不发送 Token。
+    """
+    helper = resource_module.ResourceHelper()
+    monkeypatch.setattr(helper, "_repo", url)
+    return helper._load_resource_info()
+
+
+def _resource_directory(url: str, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """
+    通过目录 API 入口读取站点资源目录，验证携带 GitHub Token 路径校验证书。
+    """
+    helper = resource_module.ResourceHelper()
+    monkeypatch.setattr(helper, "_files_api", url)
+    return helper.get_download_files({"files": []})
+
+
+def _resource_file_api_fallback(url: str, directory: Path) -> str:
+    """
+    通过官方 Contents API 兜底流式下载入口读取资源文件，验证带 Token 兜底校验证书。
+    """
+    helper = resource_module.ResourceHelper()
+    headers = helper._github_api_raw_headers()
+    assert headers is not None
+    return helper._stream_resource_file(
+        url,
+        directory / "sites.bin",
+        len(_BODY),
+        proxies=None,
+        headers=headers,
+        on_progress=None,
     )
 
 
@@ -345,8 +380,10 @@ _ENTRIES: dict[str, tuple[Callable[[str, Path, pytest.MonkeyPatch], Any], bool]]
     "plugin-async": (lambda url, _dir, _mp: _run_async(
         lambda: plugin_client.PluginMarketTransport.async_request_with_fallback(
             url, headers=_TOKEN_HEADERS, timeout=5)), True),
-    "resource-manifest": (lambda url, _dir, _mp: resource_module.ResourceHelper()._get_response(url, None, 5), True),
-    "resource-file": (lambda url, directory, _mp: _download_resource(url, directory), True),
+    "resource-manifest": (lambda url, _dir, mp: _resource_manifest(url, mp), False),
+    "resource-directory": (lambda url, _dir, mp: _resource_directory(url, mp), True),
+    "resource-file": (lambda url, directory, _mp: _download_resource(url, directory), False),
+    "resource-file-api-fallback": (lambda url, directory, _mp: _resource_file_api_fallback(url, directory), True),
     "update-release": (lambda url, _dir, _mp: _update_manager()._request().get_res(url), True),
     "update-archive": (lambda url, _dir, _mp: _stream_update(url), False),
     "skill-github": (lambda url, _dir, _mp: registry_module.SkillHelper._request_github(url, "demo/repo", timeout=5), True),
