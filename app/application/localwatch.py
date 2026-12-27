@@ -25,6 +25,7 @@ class WatchHistory:
         :param username: 已验证的成员名称
         """
         self.username = username
+        self.previous: dict[str, list[str]] = {}
 
     def read(self, item_id: str) -> dict[str, Any]:
         """
@@ -35,10 +36,20 @@ class WatchHistory:
         """
         if not self.username:
             return {}
-        value = get_configured_user_configuration().get(self.username, "LibraryWatch." + item_id)
-        if not isinstance(value, dict):
-            return {}
-        return {key: field for key, field in value.items() if isinstance(field, (int, str, bool))}
+        store = get_configured_user_configuration()
+        value = store.get(self.username, "LibraryWatch." + item_id)
+        if isinstance(value, dict):
+            return {key: field for key, field in value.items() if isinstance(field, (int, str, bool))}
+        # 仅首次读取合并作品时继承当前有权查看的最新历史，不复用旧会话的写入权。
+        best: dict[str, Any] = {}
+        for previous in self.previous.get(item_id, ()):
+            row = store.get(self.username, "LibraryWatch." + previous)
+            if not isinstance(row, dict) or type(row.get("updated")) is not int:
+                continue
+            if row["updated"] > best.get("updated", 0):
+                best = {key: row[key] for key in ("duration", "position", "updated", "played")
+                        if isinstance(row.get(key), (bool, int))}
+        return best
 
     def _store(self, item_id: str, record: dict[str, Any]) -> None:
         """
@@ -118,4 +129,7 @@ class WatchHistory:
         if report.media_source_id and report.media_source_id != record.get("source"):
             return False
         seq = record.get("seq")
-        return report.seq is None or not isinstance(seq, int) or report.seq > seq
+        # 仅兼容一直未提供序号的旧客户端，已进入有序会话后禁止无序补报倒退进度。
+        if report.seq is None:
+            return not isinstance(seq, int) or seq < 0
+        return not isinstance(seq, int) or report.seq > seq

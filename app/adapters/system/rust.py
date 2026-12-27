@@ -4,6 +4,7 @@
 
 import logging
 from functools import lru_cache
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union, cast
 
 if TYPE_CHECKING:
@@ -93,6 +94,24 @@ def parse_filter_rule(expression: str) -> Optional[list[Any]]:
         return None
 
 
+@lru_cache(maxsize=1)
+def _supports_seeder_ranges() -> bool:
+    """
+    用闭区间探测当前扩展，避免旧版把无法转换为整数的做种人数区间静默当成无限制。
+
+    :return: 原生过滤是否同时执行人数上下限并保留边界
+    """
+    candidates = [
+        SimpleNamespace(site_name="", title="", description="", labels=[], size=0,
+                        downloadvolumefactor=1, pubdate=None, seeders=count)
+        for count in range(3)
+    ]
+    matches = _moviepilot_rust.filter_torrents_fast(
+        [{"rule_string": "A"}], candidates, {"A": {"seeders": "1-1"}}, None, {},
+    )
+    return bool(matches == [(1, 100)])
+
+
 def filter_torrents(
         groups: list[dict[str, Any]],
         torrent_list: list["TorrentInfo"],
@@ -106,6 +125,8 @@ def filter_torrents(
     if not is_enabled():
         return None
     try:
+        if any("-" in str(rule.get("seeders") or "") for rule in rule_set.values()) and not _supports_seeder_ranges():
+            return None
         args = (
             groups,
             torrent_list,

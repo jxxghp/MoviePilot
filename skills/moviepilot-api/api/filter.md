@@ -26,7 +26,7 @@ Purpose: 创建一条自定义种子过滤规则。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: none
-- `body`: `exclude` (string|null): 排除; `include` (string|null): 包含; `name*` (string): 显示名称; `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围; `rule_id*` (string): 新建过滤规则的唯一标识; `seeders` (string|null): 允许的最少做种人数; `size_range` (string|null): 单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制
+- `body`: `conflict_groups` (array<string>; maximum items `32`): 声明规则所属的互斥组，与内置规则共用名称空间，最多 32 组；空列表表示未设置; `exclude` (string|null): 排除正则；超过 4096 个字符时静态分析返回未知; `include` (string|null): 包含正则；超过 4096 个字符时静态分析返回未知; `name*` (string): 显示名称; `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围; `rule_id*` (string): 新建过滤规则的唯一标识; `seeders` (string|null): 最少做种人数或含边界的人数范围；支持非负整数和 a-b 格式，空值不限制; `size_range` (string|null): 单集平均文件大小，单位为 MiB；单个数值表示含边界的下限，a-b、>a、<a 均包含边界，空值不限制
 
 ### `filter.custom.delete`
 `DELETE /api/v1/rule/custom/{rule_id}`; policy effect: `destructive_write`.
@@ -42,7 +42,39 @@ Purpose: 更新一条自定义种子过滤规则。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: `rule_id*` (string): 自定义过滤规则的稳定标识。
 - `query`: none
-- `body`: `exclude` (string|null): 排除; `include` (string|null): 包含; `name` (string|null): 显示名称; `new_rule_id` (string|null): 修改后的规则标识; `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围; `seeders` (string|null): 允许的最少做种人数; `size_range` (string|null): 单集平均文件大小范围，单位为 MiB；a-b、>a、<a 均包含边界，空值不限制
+- `body`: `conflict_groups` (array<string>|null): 替换互斥组成员关系；空列表清除，省略则保留，最多 32 组; `exclude` (string|null): 排除正则；超过 4096 个字符时静态分析返回未知; `include` (string|null): 包含正则；超过 4096 个字符时静态分析返回未知; `name` (string|null): 显示名称; `new_rule_id` (string|null): 修改后的规则标识; `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围; `seeders` (string|null): 最少做种人数或含边界的人数范围；支持非负整数和 a-b 格式，空值不限制; `size_range` (string|null): 单集平均文件大小，单位为 MiB；单个数值表示含边界的下限，a-b、>a、<a 均包含边界，空值不限制
+
+### `filter.draft`
+`GET /api/v1/rule/draft`; policy effect: `safe_read`.
+Purpose: 读取含完整自定义规则和规则组的管理草稿，并返回并发版本。
+Identity scope: `admin`; required role: `system_admin`.
+- `path_params`: none
+- `query`: none
+- `body`: none
+- For each existing rule, copy its saved `id` to `original_id`. For each existing group, copy its saved `name` to `original_name`. Keep these values through renames. Omit them for new items. Removing an item from the snapshot deletes it on save.
+
+### `filter.draft.check`
+`POST /api/v1/rule/draft/check`; policy effect: `safe_read`.
+Purpose: 检查完整规则草稿中的可证明冲突，不写入配置。
+Identity scope: `admin`; required role: `system_admin`.
+- `path_params`: none
+- `query`: none
+- `body`: `check_groups` (array<string>; maximum items `1000`): 按执行顺序模拟叠加的草稿组名，省略或空列表只检查各组; `custom_rules*` (array<CustomRuleDraft>; maximum items `1000`): 最终自定义规则及顺序; `revision*` (string; minimum length `1`): 读取完整双配置时取得的内容版本; `rule_groups*` (array<FilterRuleGroupDraft>; maximum items `1000`): 最终规则组及顺序
+- 在 check_groups 中按执行顺序传入最终组名可检查叠加过滤。组合提示见 warnings，仅对该顺序和适用范围生效。
+- Check performs bounded static analysis only and does not write configuration. `complete=false` and `unknowns` mean the analyzer could not prove the expression; they do not indicate compatibility.
+- Every edit, reorder, import, rename or deletion invalidates the previous result. Send the full current draft with its original identities and revision.
+
+### `filter.draft.save`
+`POST /api/v1/rule/draft/save`; policy effect: `reversible_write`.
+Purpose: 按 revision 独立批量保存完整自定义规则或规则组之一，并在事务中校验实际生效配置。
+Identity scope: `admin`; required role: `system_admin`.
+- `path_params`: none
+- `query`: none
+- `body`: `custom_rules` (array<CustomRuleDraft>; maximum items `1000`): 自定义规则及顺序；与 rule_groups 恰选一个，空列表用于清空; `revision*` (string; minimum length `1`): 读取完整规则快照时取得的内容版本; `rule_groups` (array<FilterRuleGroupDraft>; maximum items `1000`): 优先级规则组及顺序；与 custom_rules 恰选一个，空列表用于清空
+- Save submits exactly one complete collection: `custom_rules` or `rule_groups`. The `revision` still identifies the full snapshot returned by `filter.draft`. The transaction validates the submitted collection with the currently stored other collection, writes one side, and returns the current full state. An empty array clears the selected collection.
+- Saving custom rules rewrites saved group references when a rule ID changes. Saving rule groups migrates saved settings and subscription references when a group is renamed or removed. Unsaved edits to the other collection remain local and do not participate in this save.
+- New definite conflicts are rejected with `data.code=rule_conflicts` and `data.diagnostics`; old conflicts are retained with `legacy=true`.
+- A 409 `revision_conflict` means another write changed the definitions; reread and reconcile before retrying. Never retry the stale full snapshot unchanged.
 
 ### `filter.group.add`
 `POST /api/v1/rule/groups`; policy effect: `reversible_write`.
@@ -50,7 +82,7 @@ Purpose: 创建一个命名过滤规则组。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: none
 - `query`: none
-- `body`: `category` (string|null): 媒体分类; `media_type` (string(movie,tv,music)|null): 适用媒体类型 Agent-facing values: movie,tv,music. Use this exact field name in its documented bucket.; `name*` (string): 显示名称; `rule_string*` (string): 规则串
+- `body`: `category` (string|null): 媒体分类; `media_type` (string(movie,tv,music)|null): 适用媒体类型 Agent-facing values: movie,tv,music. Use this exact field name in its documented bucket.; `name*` (string): 显示名称; `rule_string*` (string): 规则串，最多 65536 个字符
 
 ### `filter.group.delete`
 `DELETE /api/v1/rule/groups/{name}`; policy effect: `destructive_write`.
@@ -66,7 +98,7 @@ Purpose: 更新或重命名一个过滤规则组。
 Identity scope: `admin`; required role: `system_admin`.
 - `path_params`: `name*` (string): 站点、存储项目、订阅或规则组的可读名称。
 - `query`: none
-- `body`: `category` (string|null): 媒体分类; `media_type` (string(movie,tv,music)|null): 适用媒体类型 Agent-facing values: movie,tv,music. Use this exact field name in its documented bucket.; `new_name` (string|null): 修改后的名称; `rule_string` (string|null): 规则串
+- `body`: `category` (string|null): 媒体分类; `media_type` (string(movie,tv,music)|null): 适用媒体类型 Agent-facing values: movie,tv,music. Use this exact field name in its documented bucket.; `new_name` (string|null): 修改后的名称; `rule_string` (string|null): 规则串，最多 65536 个字符
 
 ### `filter.groups`
 `GET /api/v1/rule/groups`; policy effect: `safe_read`.
@@ -81,12 +113,72 @@ Identity scope: `bound_user`; required role: `user`.
 Purpose: 使用精确命名规则组测试标题及可选副标题。
 Identity scope: `bound_user`; required role: `user`.
 - `path_params`: none
-- `query`: `rulegroup_name*` (string): filter.groups 返回的精确过滤规则组名称。; `subtitle` (string|null): 媒体识别时与标题配合使用的可选副标题。; `title*` (string): 操作使用的媒体、种子、订阅或历史标题。
+- `query`: `rulegroup_name*` (string): filter.groups 返回的精确过滤规则组名称。; `subtitle` (string|null): 媒体识别时与标题配合使用的可选副标题。; `title*` (string): 操作使用的媒体、种子、订阅或历史标题。; `trace` (boolean; default `False`): 返回已保存规则组每一档的实际求值结果和跳过原因
 - `body`: none
 
 ## Body Models
 
 This category document is self-contained: the shared models below are included so the Agent does not need a second Skill document before calling the API.
+
+### `Action-Input`
+工作流中的一个可执行动作节点。
+- `branch_policy` (string|null): 多出边分支策略
+- `concurrency_key` (string|null): 并发互斥键
+- `data` (object|null): 参数
+- `description` (string|null): 动作描述
+- `fail_policy` (string|null): 动作失败后的工作流处理策略
+- `id` (string|null): 动作ID
+- `inputs` (array<string>|null): 动作输入声明
+- `join_policy` (string|null): 多上游节点汇合策略
+- `name` (string|null): 动作名称
+- `outputs` (object|null): 动作输出声明
+- `position` (ActionPosition-Input|null): 位置
+- `retry` (ActionRetry-Input|null): 动作重试策略
+- `timeout` (integer|null): 动作执行超时时间（秒）
+- `type` (string|null): 动作类型 (类名)
+
+### `ActionFlow-Input`
+工作流动作节点间的一条有向连接。
+- `animated` (boolean|null; default `True`): 是否动画流程
+- `branch_policy` (string|null): 源节点分支策略
+- `condition` (string|null): 流转条件表达式
+- `data` (object|null): 流程扩展配置
+- `id` (string|null): 流程ID
+- `join_policy` (string|null): 目标节点汇合策略
+- `source` (string|null): 源动作
+- `target` (string|null): 目标动作
+
+### `ActionPosition-Input`
+工作流编辑器中的动作节点坐标，保留未知 JSON 扩展字段。
+- `x` (number; default `0`): 工作流画布横坐标
+- `y` (number; default `0`): 工作流画布纵坐标
+
+### `ActionRetry-Input`
+工作流动作的重试限制与时间设置，保留未知 JSON 扩展字段。
+- `backoff` (number; default `1`; minimum `1.0`): 每次重试的等待时间增长倍数
+- `interval` (number; default `0`; minimum `0.0`): 首次重试的等待时间，单位为秒
+- `max_attempts` (integer; default `1`; minimum `1.0`): 最大执行次数，包含首次执行
+
+### `ClassificationCategory`
+包含媒体库路径和默认标签的稳定媒体分类定义。
+- `enabled` (boolean; default `True`): 分类是否启用
+- `id*` (string): 稳定分类 ID
+- `labels` (array<string>): 分类默认附加标签
+- `media_type*` (string): 分类适用的媒体类型
+- `name*` (string): 分类显示名称
+- `path` (array<string>): 相对于媒体类型根目录的路径段
+
+### `ClassificationCondition`
+自动媒体分类规则中的一个叶子条件。
+- `field*` (string): 字段目录中的稳定字段 ID
+- `operator*` (string(equals,not_equals,in,not_in,contains,starts_with,ends_with,gt,gte,lt,lte,between,contains_any,contains_all,contains_none,is_true,is_false,exists,not_exists)): 字段条件操作符
+- `value` (string|integer|number|boolean|array<string|integer|number|boolean|null>|null): 条件期望值；存在性操作符可不提供
+
+### `ClassificationConditionGroup-Input`
+递归的 all、any 或 not 条件组。
+- `all` (array<ClassificationCondition|ClassificationConditionGroup-Input>|null): 必须全部匹配的子节点
+- `any` (array<ClassificationCondition|ClassificationConditionGroup-Input>|null): 至少一个匹配的子节点
+- `not` (ClassificationCondition|ClassificationConditionGroup-Input|null): 需要取反的单个子节点
 
 ### `ClassificationFacts`
 自动分类策略求值的规范化媒体事实。
@@ -150,6 +242,35 @@ This category document is self-contained: the shared models below are included s
 - `schema_version` (integer=2; default `2`): 分类策略结构版本
 - `updated_at` (string|null): 策略最后发布时间
 
+### `ClassificationRule-Input`
+一条有序自动媒体分类规则。
+- `enabled` (boolean; default `True`): 规则是否启用
+- `id*` (string): 稳定规则 ID
+- `kind*` (string(category,label)): 规则输出类型
+- `media_types` (array<string>): 规则适用的媒体类型
+- `name*` (string): 规则显示名称
+- `priority` (integer; default `0`): 服务端保存后的规则顺序投影
+- `sources` (array<string>): 规则适用的数据源；空列表表示全部来源
+- `target` (ClassificationTarget): 分类规则输出，包含分类标识及可选标签。
+- `when*` (ClassificationCondition|ClassificationConditionGroup-Input): 规则的递归条件树
+
+### `ClassificationTarget`
+包含可选分类标识和附加标签的规则输出。
+- `category_id` (string|null): 目标分类 ID
+- `labels` (array<string>): 规则命中后附加的标签
+
+### `CustomRuleDraft`
+一条自定义规则；original_id 用于识别更新或删除前的原始记录。
+- `conflict_groups` (array<string>; maximum items `32`): 可选互斥组；同一正向 AND 块不能选择同组的多个规则，最多 32 组，空列表按未设置处理
+- `exclude` (string|null): 排除正则；超过 4096 个字符时静态分析返回未知
+- `id` (string|null): 最终规则标识，仅含大小写英文字母和数字
+- `include` (string|null): 包含正则；超过 4096 个字符时静态分析返回未知
+- `name` (string|null): 规则显示名称
+- `original_id` (string|null): 读取时的原规则标识；新增规则省略
+- `publish_time` (string|null): 距离发布经过的分钟数；单值为最小等待时间，区间表示允许的时间范围
+- `seeders` (string|null): 最少做种人数或含边界的人数范围；支持非负整数和 a-b 格式，空值不限制
+- `size_range` (string|null): 单集平均文件大小，单位为 MiB；单个数值表示含边界的下限，a-b、>a、<a 均包含边界，空值不限制
+
 ### `FileItem-Input`
 已配置存储提供方返回的一个文件或目录。
 - `basename` (string|null): 不含扩展名的文件基本名称
@@ -169,6 +290,14 @@ This category document is self-contained: the shared models below are included s
 - `thumbnail` (string|null): 缩略图
 - `type` (string|null): 条目类型，dir 表示目录，file 表示文件
 - `url` (string|null): 访问地址
+
+### `FilterRuleGroupDraft`
+一条完整规则组；original_name 用于原子迁移引用。
+- `category` (string|null): 适用媒体类别 None-全部 对应二级分类
+- `media_type` (string|null): 适用媒体类型 None-全部 电影/电视剧/音乐
+- `name` (string|null): 最终规则组名称
+- `original_name` (string|null): 读取时的原组名；新增规则组省略
+- `rule_string` (string|null): 完整规则串；既有值可原样保留，新增或修改时最多 65536 个字符
 
 ### `JsonData-Input`
 兼容 JSON 的任意辅助数据。

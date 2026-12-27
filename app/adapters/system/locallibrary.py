@@ -40,6 +40,7 @@ class LocalFolder(BaseModel):
     name: str = Field(min_length=1, max_length=100, description="媒体库名称")
     root: Path = Field(description="媒体文件绝对根目录")
     users: list[int] = Field(default_factory=list, description="获准访问的用户编号")
+    merge_group: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,48}$", description="共享 TMDB 身份的库组")
     convert: bool = Field(default=False, description="是否允许按需生成兼容流")
     allowed_ratings: dict[int, list[str]] = Field(default_factory=dict, description="按成员编号指定允许观看的 NFO 分级")
 
@@ -265,12 +266,34 @@ def _nfo(path: Path, stamp: _Stamp) -> dict[str, str]:
     del stamp
     with path.open("rb") as handle:
         root = etree.fromstring(handle.read(1024 * 1024), etree.XMLParser(resolve_entities=False, no_network=True))
-    tags = {key: value for key in ("title", "year", "showtitle", "plot", "season", "episode", "tmdbid", "genre")
+    tags = {key: value for key in ("title", "year", "showtitle", "plot", "season", "episode", "tmdbid", "showtmdbid", "genre")
             if (value := root.findtext(key))}
+    if not tags.get("tmdbid"):
+        ids = {entry.text.strip() for entry in root.findall("uniqueid")
+               if entry.text and entry.get("type", "").casefold() == "tmdb"}
+        if len(ids) == 1:
+            tags["tmdbid"] = ids.pop()
     ratings = root.findall("mpaa")
     if len(ratings) == 1 and len(ratings[0]) == 0 and ratings[0].text:
         tags["mpaa"] = ratings[0].text.strip()
     return tags
+
+
+def show_identity(root: Path, directory: Path) -> str:
+    """
+    仅从当前库内剧集目录的 TVShow 信息读取整剧编号，单集编号不能用作整剧身份。
+
+    :param root: 允许的媒体根目录
+    :param directory: 剧集目录
+    :return: 整剧 TMDB 编号，缺失时为空
+    """
+    nfo = directory / "tvshow.nfo"
+    if not contained(root, nfo):
+        return ""
+    try:
+        return _nfo(nfo, _stamp(nfo.lstat())).get("tmdbid", "")
+    except (OSError, etree.XMLSyntaxError, ValueError):
+        return ""
 
 
 def rating_allowed(root: Path, path: Path, allowed: set[str]) -> bool:

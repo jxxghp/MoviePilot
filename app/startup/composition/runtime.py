@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Callable, cast
 
@@ -53,12 +53,23 @@ from app.startup.composition.context import (
 if TYPE_CHECKING:
     from app.application.classification.execution import ClassificationExecutionPort
     from app.application.classification.runtime import ClassificationRuntime
+    from app.application.filtering import RuleAnalysisService
     from app.application.messaging.message import MessageHelper, MessageQueueManager
     from app.application.subscription.execution import SubscriptionSearchRepository
     from app.startup.composition.agent import AgentComposition
     from app.startup.composition.configuration import ConfigurationComposition
     from app.startup.composition.database import DatabaseComposition
     from app.startup.composition.security import SecurityComposition
+
+
+def _new_rule_analysis_service() -> "RuleAnalysisService":
+    """
+    在组合时注入独立的进程内有界缓存，不向外部缓存写入规则证据。
+    """
+    from app.application.filtering import RuleAnalysisService
+    from app.runtime.cache import Cache, CacheProxy
+
+    return RuleAnalysisService(CacheProxy(Cache(cache_type="lru", maxsize=128, local_only=True), "rule-draft-analysis"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +86,7 @@ class RuntimeDependencies:
     :param message_helper: 封装消息提交和状态查询的应用门面
     :param message_queue: 进程级消息队列管理对象
     :param subscription_search: 可选订阅搜索仓储；未配置时为 None
+    :param rule_analysis: 供全部宿主写入口共用的有界规则分析服务
     """
 
     download_history: DownloadHistoryRepository
@@ -86,6 +98,7 @@ class RuntimeDependencies:
     message_helper: MessageHelper
     message_queue: MessageQueueManager
     subscription_search: SubscriptionSearchRepository | None = None
+    rule_analysis: RuleAnalysisService = field(default_factory=_new_rule_analysis_service)
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +250,7 @@ def compose_runtime(inputs: RuntimeInputs) -> RuntimeComposition:
     async_rule_scope = partial(
         async_rule_group_mutation_scope,
         configuration.system_config.publish_many,
+        dependencies.rule_analysis,
     )
     host_runtime = HostRuntime(
         agent_chat=AgentChatRuntime(
@@ -288,8 +302,10 @@ def compose_runtime(inputs: RuntimeInputs) -> RuntimeComposition:
             rule_group_mutation_scope=partial(
                 rule_group_mutation_scope,
                 configuration.system_config.publish_many,
+                dependencies.rule_analysis,
             ),
             async_rule_group_mutation_scope=async_rule_scope,
+            rule_analysis=dependencies.rule_analysis,
             site_reference_mutation_scope=partial(
                 site_reference_mutation_scope,
                 configuration.system_config.publish_many,

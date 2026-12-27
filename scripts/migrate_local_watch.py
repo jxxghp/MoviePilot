@@ -153,8 +153,8 @@ class Catalog:
         :return: 版本、字节数、修订时间和时长毫秒数
         """
         rows = []
-        folder = self.library.locations[item_id]
         for version, path in self.library.paths[item_id].items():
+            folder = self.library.source_folder(version)
             if files.contained(folder.root, path):
                 stat = path.stat()
                 duration = files.source(path, version).duration_ms

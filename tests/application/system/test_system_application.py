@@ -9,12 +9,14 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from app.application.configuration import SystemConfigWriteResult
+from app.application.filtering import RuleConflictValidationError
 from app.application.system import (
     LogFileData,
     MarketFetchResult,
     SystemService,
 )
 from app.schemas.exception import PluginMutationRejectedError
+from app.schemas.rule import RuleConflictDiagnostic, RuleDraftAnalysis
 from app.schemas.system import SystemUpdateItemStatus, SystemUpdateStatus
 from app.schemas.types import SystemConfigKey
 
@@ -356,13 +358,20 @@ async def test_update_setting_applies_rule_groups_and_reports_mutation_rejection
     service, dependencies = _build_service()
     dependencies.settings.contains.return_value = False
     key = SystemConfigKey.UserFilterRuleGroups.value
-    dependencies.system_config.get.return_value = [{"name": "old"}, "ignored"]
+    dependencies.system_config.get.side_effect = lambda target: (
+        [{"name": "old"}]
+        if target == SystemConfigKey.UserFilterRuleGroups
+        else [{"id": "RULE", "name": "Rule"}]
+    )
 
     result = await service.update_setting(key, [{"name": "new"}, None])
 
     assert result.success is True
     dependencies.mutation.apply.assert_awaited_once_with(
-        [{"name": "new"}], expected_rule_groups=[{"name": "old"}]
+        [{"name": "new"}],
+        expected_rule_groups=[{"name": "old"}],
+        custom_rules=[{"id": "RULE", "name": "Rule"}],
+        expected_custom_rules=[{"id": "RULE", "name": "Rule"}],
     )
     dependencies.events.publish.assert_awaited_once_with(key, [{"name": "new"}])
 
@@ -373,6 +382,97 @@ async def test_update_setting_applies_rule_groups_and_reports_mutation_rejection
     assert rejected.success is False
     assert rejected.message is not None
     assert "plugin busy" in rejected.message
+
+
+@pytest.mark.anyio
+async def test_update_setting_custom_rules_uses_joint_rule_transaction() -> None:
+    """
+    旧的整项设置入口写自定义规则时，必须同时验证当前规则组和两份快照。
+    """
+    service, dependencies = _build_service()
+    dependencies.settings.contains.return_value = False
+    existing_groups = [{"name": "group", "rule_string": "A"}]
+    existing_rules = [{"id": "A", "name": "Rule A"}]
+    next_rules = [{"id": "A", "name": "Rule A"}, {"id": "B", "name": "Rule B"}]
+    dependencies.system_config.get.side_effect = lambda target: (
+        existing_groups if target == SystemConfigKey.UserFilterRuleGroups else existing_rules
+    )
+
+    result = await service.update_setting(SystemConfigKey.CustomFilterRules.value, next_rules)
+
+    assert result.success is True
+    dependencies.mutation.apply.assert_awaited_once_with(
+        existing_groups,
+        expected_rule_groups=existing_groups,
+        custom_rules=next_rules,
+        expected_custom_rules=existing_rules,
+    )
+    dependencies.events.publish.assert_awaited_once_with(
+        SystemConfigKey.CustomFilterRules.value, next_rules
+    )
+
+
+@pytest.mark.anyio
+async def test_update_setting_rejects_rule_conflict_without_publishing() -> None:
+    """
+    旧设置写入收到规则冲突后返回失败，配置事件不得广播未提交的值。
+    """
+    service, dependencies = _build_service()
+    dependencies.settings.contains.return_value = False
+    dependencies.system_config.get.return_value = []
+    diagnostics = RuleDraftAnalysis(
+        revision="old",
+        fingerprint="candidate",
+        conflicts=[RuleConflictDiagnostic(code="declared_group", message="规则互斥")],
+        complete=True,
+    )
+    dependencies.mutation.apply.side_effect = RuleConflictValidationError(diagnostics)
+
+    result = await service.update_setting(SystemConfigKey.CustomFilterRules.value, [])
+
+    assert result.success is False
+    assert "新的确定冲突" in (result.message or "")
+    assert result.data == diagnostics.model_dump()
+    dependencies.events.publish.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_update_setting_rejects_malformed_rule_list_before_mutation() -> None:
+    """
+    旧设置规则列表含不支持条目时必须完整失败，不得静默写入过滤后的子集。
+    """
+    service, dependencies = _build_service()
+    dependencies.settings.contains.return_value = False
+    dependencies.system_config.get.return_value = []
+
+    result = await service.update_setting(
+        SystemConfigKey.CustomFilterRules.value,
+        [{"id": "A", "name": "Rule A"}, "broken"],
+    )
+
+    assert result.success is False
+    assert "无效项" in (result.message or "")
+    dependencies.mutation.apply.assert_not_awaited()
+    dependencies.events.publish.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_update_setting_rejects_malformed_current_rule_snapshot() -> None:
+    """
+    规则现存快照含非法元素时返回配置错误，不能把清理后的子集当作 CAS 依据。
+    """
+    service, dependencies = _build_service()
+    dependencies.settings.contains.return_value = False
+    dependencies.system_config.get.side_effect = lambda target: (
+        [] if target == SystemConfigKey.UserFilterRuleGroups else [None]
+    )
+
+    result = await service.update_setting(SystemConfigKey.UserFilterRuleGroups.value, [])
+
+    assert result.success is False
+    assert "当前自定义规则包含无效项" in (result.message or "")
+    dependencies.mutation.apply.assert_not_awaited()
+    dependencies.events.publish.assert_not_awaited()
 
 
 def test_system_control_operations_cover_supported_and_rejected_paths() -> None:

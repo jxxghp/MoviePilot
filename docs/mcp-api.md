@@ -396,6 +396,19 @@ CORS 暴露 History 与既有 Control 头。未知或重复协商头、未经协
 `GET /api/v1/message/agent/file/{file_id}` 只允许附件所有者下载。登记有效期为六小时，实例保留最近的 256 条登记。
 附件文件已清理、登记过期或请求人无权读取时，下载返回 `404`，消息文本仍可从会话读取。
 
+### 已保存规则组的逐档测试
+
+`filter.test` 对应 `GET /api/v1/system/ruletest`。将 `title`、`rulegroup_name`、可选的
+`subtitle` 和 `trace=true` 放入 `query`。服务端识别媒体后，使用宿主过滤器的 Python
+匹配路径逐档检查，返回 `data.levels`。每项包含从 1 开始的 `priority`、原始档位表达式
+`expression`、`status`、`reason` 和按求值顺序去重的 `rule_ids`。首次命中的档位标为
+`matched`，之前未命中的档位标为 `failed`，后续档位标为 `skipped`。媒体类型或分类
+不适用时跳过整组。短路分支不会执行。测试资源仅含标题和副标题，其余种子字段使用默认值。
+
+逐档测试完成时 `success=true`，全部未命中或全部跳过均返回 `matched=false` 和
+`priority=null`。未找到组、媒体识别或过滤执行失败时返回 `success=false`。省略
+`trace` 时沿用原过滤调用及其失败语义，响应省略 `levels`。
+
 ### 资源搜索诊断
 
 Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` 事件增加可选
@@ -1256,6 +1269,8 @@ Agent 仅在回答 MoviePilot 使用、配置、开发、故障或 PT 站点规�
 - 工作流恢复会重试失败节点及因失败跳过的节点，成功节点继续复用结果；文本 `content` 会随其他上下文完整恢复。编辑暂停工作流不会重新注册定时器，Cron 使用宿主调度时区；并行分支保存去重缓存时合并各自记录。
 - 更新工作流前先用 `workflow.get` 读取最新 `definition_revision`，并在 `workflow.update` 请求体传入 `expected_definition_revision`。版本过期返回 409；重新读取并核对草稿后再提交，不要自动盲重试。更新只替换请求中提交的定义字段，服务端保留运行状态和上下文。
 - 自定义过滤规则的新增、修改或删除遇到并发快照冲突时返回业务失败。先重新读取规则集合，再重新确认修改，不用旧集合覆盖已成功提交的配置。
+- 修改多条自定义规则或规则组时使用管理员专用 `filter.draft` 工作流。读取完整草稿和 `revision`，本地编辑后可调用 `filter.draft.check`。可选的 `check_groups` 按所选组名顺序模拟叠加，适用媒体范围内的组合提示见 `warnings`，允许保存。`complete=false` 或未知诊断表示部分条件无法判断。调用 `filter.draft.save` 时保留 `revision`，并且只提交完整的 `custom_rules` 或 `rule_groups` 集合之一。新增的确定冲突会拒绝本次一侧保存，另一侧的未保存草稿不会参与写入校验；已有冲突会标为 `legacy` 并允许无关变更。失败时检查响应 `data.code` 与 `data.diagnostics`，并发版本错误需先重读。
+- 检查与保存的 `warnings` 中，`rule_pattern_shadowed` 表示自定义正则被前档覆盖，`rule_logic_shadowed` 表示本档的所有逻辑分支都已被一个或多个前档覆盖。互斥组语义、未知诊断、优先级示例及分析预算详见[过滤规则说明](filter-rules.md)。
 - `search.torrents` 可能执行多轮站点搜索，工具等待上限为 300 秒；客户端应为此设置足够的超时。分页只限制返回结果，不会缩短搜索过程。
 
 ## 6. 处理结果、分页与失败恢复

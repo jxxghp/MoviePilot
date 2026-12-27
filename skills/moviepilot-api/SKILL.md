@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 88
+version: 89
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -24,23 +24,24 @@ allowed-api-operations: >-
   search.results filter.builtin filter.custom filter.groups filter.custom.add filter.custom.update
   filter.custom.delete filter.group.add filter.group.update filter.group.delete plugin.data
   config.system.list config.system.describe config.system.get config.system.update slash.run
-  music.recognize music.explore music.album.get music.album.related music.artist.get
-  music.artist.albums music.artist.related music.cache.get music.cache.delete music.cache.clear
-  system.versions system.update.status system.update.check system.update.download system.restart
-  system.update.install system.upgrade.dev dashboard.media.statistics dashboard.storage
-  dashboard.processes dashboard.system dashboard.downloader scheduler.progress
-  dashboard.transfer.statistics dashboard.cpu dashboard.memory dashboard.network media.sources
-  media.recognize_file media.cache.get media.cache.delete media.cache.clear
-  media.classification.fields media.classification.policy.get media.classification.policy.validate
-  media.classification.policy.preview media.classification.policy.impact
-  media.classification.policy.history media.classification.policy.update
-  media.classification.policy.rollback media.episode_groups media.episode_group.seasons
-  media.seasons search.title search.recommend subtitle.search.title subtitle.search.media site.add
-  site.delete site.auth.options site.authenticate site.cookiecloud.sync site.cookie.set site.reset
-  site.priorities.update site.userdata.refresh site.userdata.latest site.category site.resource
-  site.searchable site.rss site.statistics site.statistic site.mapping site.supporting
-  subscription.get subscription.find subscription.delete_by_media subscription.status.update
-  subscription.reset subscription.search_all subscription.refresh subscription.metadata.refresh
+  filter.draft filter.draft.check filter.draft.save music.recognize music.explore music.album.get
+  music.album.related music.artist.get music.artist.albums music.artist.related music.cache.get
+  music.cache.delete music.cache.clear system.versions system.update.status system.update.check
+  system.update.download system.restart system.update.install system.upgrade.dev
+  dashboard.media.statistics dashboard.storage dashboard.processes dashboard.system
+  dashboard.downloader scheduler.progress dashboard.transfer.statistics dashboard.cpu
+  dashboard.memory dashboard.network media.sources media.recognize_file media.cache.get
+  media.cache.delete media.cache.clear media.classification.fields media.classification.policy.get
+  media.classification.policy.validate media.classification.policy.preview
+  media.classification.policy.impact media.classification.policy.history
+  media.classification.policy.update media.classification.policy.rollback media.episode_groups
+  media.episode_group.seasons media.seasons search.title search.recommend subtitle.search.title
+  subtitle.search.media site.add site.delete site.auth.options site.authenticate
+  site.cookiecloud.sync site.cookie.set site.reset site.priorities.update site.userdata.refresh
+  site.userdata.latest site.category site.resource site.searchable site.rss site.statistics
+  site.statistic site.mapping site.supporting subscription.get subscription.find
+  subscription.delete_by_media subscription.status.update subscription.reset
+  subscription.search_all subscription.refresh subscription.metadata.refresh
   subscription.history.delete subscription.user.list subscription.files
   subscription.execution.list subscription.execution.get subscription.execution.cancel
   subscription.share subscription.share.delete subscription.fork subscription.follow.list
@@ -607,6 +608,12 @@ token exchange downloads retain their existing credential rules.
   overwrite policy only updates reliably aligned tracks. An aligned count does
   not prove every tag changed. For concurrent custom-filter changes, re-read
   the rules and confirm the intended change before retrying a conflict.
+- For `filter.draft.check`, list final group names in execution order in the optional
+  `check_groups` field to simulate combined filtering. The resulting `warnings` are
+  advisory. Submit only the draft and its revision to `filter.draft.save`. Both
+  operations may report `rule_pattern_shadowed` when an earlier tier covers all
+  matches of a later custom pattern, or `rule_logic_shadowed` when one or more
+  earlier tiers cover every logical branch of a later tier.
 - Respect an explicit `execution_outcome`: `pending` is accepted but unfinished,
   `unknown` means a write may have happened, and `replayed` means this call did
   not execute; `previous_status` describes the earlier receipt. Do not repeat an
@@ -640,6 +647,14 @@ token exchange downloads retain their existing credential rules.
 - Servarr duplicate series additions return the real existing subscription ID. If a cancelled search loses its executor, lease expiry settles the cancellation and permits a new search.
 - Workflow recovery retries failed nodes and nodes skipped because of failed dependencies while retaining successful node results. Editing a paused workflow keeps its timer disabled; Cron uses the host scheduler timezone.
 - Workflow updates require `expected_definition_revision` from the latest `workflow.get`. A stale version returns `409`; reread and reconcile the draft before retrying. Updates only replace submitted definition fields and preserve omitted definition and runtime state.
+
+## Testing A Saved Filter Group
+
+For `filter.test`, send `trace=true` in `query` to inspect a saved group using the host
+filter's Python matcher. Read `data.matched` and `data.priority` for the first match.
+Each entry in `data.levels` reports the expression, status, reason, and evaluated rule IDs.
+The test can succeed with no match. An inapplicable group skips every level. The test
+resource uses the supplied title and subtitle with default values for other torrent fields.
 
 ## Collection Counts And Pagination
 

@@ -18,7 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 # 与对应 SKILL.md 同步维护，重新生成不能回退用户同步所需的版本。
-MOVIEPILOT_API_SKILL_VERSION = "88"
+MOVIEPILOT_API_SKILL_VERSION = "89"
 DATABASE_OPERATION_SKILL_VERSION = "24"
 
 
@@ -341,6 +341,8 @@ def _field_suffix(schema: Mapping[str, Any]) -> str:
         suffix.append(f"minimum length `{schema['minLength']}`")
     if "minItems" in schema:
         suffix.append(f"minimum items `{schema['minItems']}`")
+    if "maxItems" in schema:
+        suffix.append(f"maximum items `{schema['maxItems']}`")
     return f"; {'; '.join(suffix)}" if suffix else ""
 
 
@@ -360,6 +362,20 @@ _MEDIA_TYPE_FIELD_VALUES: dict[tuple[str, str, str], str] = {
 # OpenAPI 无法表达的操作级 Agent 指引，在生成时追加到操作参数组之后，
 # 保证运行中的 Skill 包含这些指引，无需手动修改生成的 api/*.md。
 _OPERATION_NOTES: dict[str, list[str]] = {
+    "filter.draft": [
+        "- For each existing rule, copy its saved `id` to `original_id`. For each existing group, copy its saved `name` to `original_name`. Keep these values through renames. Omit them for new items. Removing an item from the snapshot deletes it on save.",
+    ],
+    "filter.draft.check": [
+        "- 在 check_groups 中按执行顺序传入最终组名可检查叠加过滤。组合提示见 warnings，仅对该顺序和适用范围生效。",
+        "- Check performs bounded static analysis only and does not write configuration. `complete=false` and `unknowns` mean the analyzer could not prove the expression; they do not indicate compatibility.",
+        "- Every edit, reorder, import, rename or deletion invalidates the previous result. Send the full current draft with its original identities and revision.",
+    ],
+    "filter.draft.save": [
+        "- Save submits exactly one complete collection: `custom_rules` or `rule_groups`. The `revision` still identifies the full snapshot returned by `filter.draft`. The transaction validates the submitted collection with the currently stored other collection, writes one side, and returns the current full state. An empty array clears the selected collection.",
+        "- Saving custom rules rewrites saved group references when a rule ID changes. Saving rule groups migrates saved settings and subscription references when a group is renamed or removed. Unsaved edits to the other collection remain local and do not participate in this save.",
+        "- New definite conflicts are rejected with `data.code=rule_conflicts` and `data.diagnostics`; old conflicts are retained with `legacy=true`.",
+        "- A 409 `revision_conflict` means another write changed the definitions; reread and reconcile before retrying. Never retry the stale full snapshot unchanged.",
+    ],
     "transfer.history.delete": [
         "- 失败历史的目标路径与目标快照均为空时，勾选目标删除会返回 `already_missing` 并继续删除记录；"
         "源文件仅在 `deletesrc=true` 时处理。持久失败任务仍须通过终态和结算版本校验，独立结算回执保留。",
@@ -565,6 +581,26 @@ def _resolve_schema(
     return schema
 
 
+def _field_model_references(schema: Mapping[str, Any]) -> set[str]:
+    """
+    提取字段、数组元素及可选类型引用的本地模型，模型间递归由调用方去重。
+
+    :param schema: 一个字段或其子类型的 JSON Schema
+    :return: 需要在分类文档中展开的模型名称
+    """
+    names: set[str] = set()
+    reference = schema.get("$ref")
+    if isinstance(reference, str) and reference.startswith("#/$defs/"):
+        names.add(reference.rsplit("/", 1)[-1])
+    items = schema.get("items")
+    if isinstance(items, Mapping):
+        names.update(_field_model_references(items))
+    for alternative in schema.get("anyOf", []):
+        if isinstance(alternative, Mapping):
+            names.update(_field_model_references(alternative))
+    return names
+
+
 def _render_api_docs() -> str:
     """
     生成全部 API 操作、参数和请求模型的完整契约。
@@ -574,6 +610,7 @@ def _render_api_docs() -> str:
     from app.agent.policy.api import API_OPERATION_ROUTES, API_OPERATION_SPECS
 
     specs = {spec.operation_id: spec for spec in API_OPERATION_SPECS}
+    referenced: set[str] = set()
     lines = [
         "## Operation Catalog",
         "",
@@ -682,6 +719,7 @@ def _render_api_docs() -> str:
                         f"API Skill field guidance is missing: {operation_id}.{bucket}.{name}"
                     )
                 raw_schema = resolved_bucket["properties"][name]
+                referenced.update(_field_model_references(raw_schema))
                 rendered.append(
                     f"`{name}{required_mark}` ({field_type}{_field_suffix(raw_schema)}): {description_text}"
                 )
@@ -692,25 +730,6 @@ def _render_api_docs() -> str:
         lines.append("")
 
     lines.extend(["### Referenced Body Models", ""])
-    referenced: set[str] = set()
-    for branch in schema["oneOf"]:
-        for bucket in ("path_params", "query", "body"):
-            bucket_schema = branch["properties"].get(bucket)
-            if not isinstance(bucket_schema, Mapping):
-                continue
-            resolved_bucket = _resolve_schema(bucket_schema, definitions)
-            for raw_schema in (resolved_bucket.get("properties") or {}).values():
-                if not isinstance(raw_schema, Mapping):
-                    continue
-                refs = [raw_schema.get("$ref")]
-                refs.extend(
-                    item.get("$ref")
-                    for item in raw_schema.get("anyOf", [])
-                    if isinstance(item, Mapping)
-                )
-                for reference in refs:
-                    if isinstance(reference, str) and reference.startswith("#/$defs/"):
-                        referenced.add(reference.rsplit("/", 1)[-1])
     pending = list(referenced)
     while pending:
         name = pending.pop()
@@ -720,18 +739,9 @@ def _render_api_docs() -> str:
         for raw_schema in (model.get("properties") or {}).values():
             if not isinstance(raw_schema, Mapping):
                 continue
-            references = [raw_schema.get("$ref")]
-            references.extend(
-                item.get("$ref")
-                for item in raw_schema.get("anyOf", [])
-                if isinstance(item, Mapping)
-            )
-            for reference in references:
-                if isinstance(reference, str) and reference.startswith("#/$defs/"):
-                    child = reference.rsplit("/", 1)[-1]
-                    if child not in referenced:
-                        referenced.add(child)
-                        pending.append(child)
+            children = _field_model_references(raw_schema) - referenced
+            referenced.update(children)
+            pending.extend(children)
 
     for name in sorted(referenced):
         model = definitions.get(name)

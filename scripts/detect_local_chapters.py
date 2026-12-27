@@ -300,7 +300,7 @@ def _scan(library: LocalLibrary, folder: files.LocalFolder, output: Optional[Pat
     seasons = defaultdict(list)
     for item_id, item in library.items.items():
         if (item.item_type == "Episode" and item.season_id and (item.season_number or 0) > 0
-                and library.locations[item_id].id == folder.id and item_id in library.paths):
+                and folder.id in library.membership[item_id] and item_id in library.paths):
             seasons[item.season_id].append(item_id)
     count = 0
     for episodes in seasons.values():
@@ -309,6 +309,8 @@ def _scan(library: LocalLibrary, folder: files.LocalFolder, output: Optional[Pat
         samples = []
         for episode in episodes:
             for source, path in library.paths[episode].items():
+                if library.source_folder(source).id != folder.id:
+                    continue
                 try:
                     sample = _sample(folder.root, episode, source, path)
                 except (OSError, ValueError, subprocess.SubprocessError):

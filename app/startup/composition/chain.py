@@ -158,6 +158,7 @@ def build_chain_runtime_context(
         rule_group_mutation_scope=partial(
             rule_group_mutation_scope,
             system_config.publish_many,
+            dependencies.rule_analysis,
         ),
         site_reference_mutation_scope=partial(
             site_reference_mutation_scope,

@@ -5,6 +5,7 @@
 from typing import Annotated, Any, Optional
 
 from fastapi import Depends, Query
+from fastapi.responses import JSONResponse
 
 from app.api.context import get_host_runtime
 from app.api.dependencies.auth import (
@@ -13,10 +14,15 @@ from app.api.dependencies.auth import (
 )
 from app.api.principal import ApiPrincipal
 from app.api.response import ResponseAPIRouter
-from app.application.filtering import FilterRuleService
+from app.application.filtering import (
+    FilterRuleService,
+    RuleConflictValidationError,
+    RuleDraftRevisionConflictError,
+)
 from app.application.rules import RuleGroupMutationConflictError
 from app.schemas.common import JsonObject as _SchemaJsonObject
 from app.schemas.response import Response as _SchemaResponse
+from app.schemas.response import ValidationIssue as _SchemaValidationIssue
 from app.schemas.rule import (
     CustomFilterRuleCreateRequest as _SchemaCustomFilterRuleCreateRequest,
 )
@@ -35,9 +41,87 @@ from app.schemas.rule import (
 from app.schemas.rule import (
     FilterRuleGroupUpdateRequest as _SchemaFilterRuleGroupUpdateRequest,
 )
+from app.schemas.rule import RuleDraftAnalysis as _SchemaRuleDraftAnalysis
+from app.schemas.rule import RuleDraftCheckRequest as _SchemaRuleDraftCheckRequest
+from app.schemas.rule import RuleDraftFailure as _SchemaRuleDraftFailure
+from app.schemas.rule import RuleDraftSaveRequest as _SchemaRuleDraftSaveRequest
+from app.schemas.rule import RuleDraftState as _SchemaRuleDraftState
 from app.startup.composition.context import HostRuntime
 
 router = ResponseAPIRouter()
+
+
+_DRAFT_ERRORS: dict[int | str, dict[str, Any]] = {
+    409: {"model": _SchemaResponse[_SchemaRuleDraftFailure], "description": "规则版本过期"},
+    422: {
+        "model": _SchemaResponse[_SchemaRuleDraftFailure | list[_SchemaValidationIssue]],
+        "description": "请求参数无效、规则定义无效或保存时出现新增冲突",
+    },
+}
+
+
+def _draft_error(error: ValueError | RuleGroupMutationConflictError) -> JSONResponse:
+    """
+    仅为草稿接口输出类型化失败数据，保留统一响应格式及消息本地化。
+    """
+    status = 422
+    if isinstance(error, RuleDraftRevisionConflictError):
+        status = 409
+        failure = _SchemaRuleDraftFailure(
+            code=error.code, expected_revision=error.expected_revision, actual_revision=error.actual_revision,
+        )
+    elif isinstance(error, RuleGroupMutationConflictError):
+        status = 409
+        failure = _SchemaRuleDraftFailure(code="revision_conflict")
+    elif isinstance(error, RuleConflictValidationError):
+        failure = _SchemaRuleDraftFailure(code=error.code, diagnostics=error.analysis)
+    else:
+        failure = _SchemaRuleDraftFailure(code="invalid_draft")
+    response = _SchemaResponse[_SchemaRuleDraftFailure](success=False, message=str(error), data=failure)
+    return JSONResponse(status_code=status, content=response.model_dump(mode="json", exclude_none=True))
+
+
+@router.get("/draft", summary="读取规则联合编辑草稿", response_model=_SchemaResponse[_SchemaRuleDraftState])
+def get_rule_draft(
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    runtime: HostRuntime = Depends(get_host_runtime),
+) -> _SchemaResponse[Any]:
+    """
+    读取自定义规则与规则组的统一草稿及并发版本。
+    """
+    return _SchemaResponse(success=True, data=_service(runtime).get_draft_state())
+
+
+@router.post("/draft/check", summary="检查规则联合编辑草稿", response_model=_SchemaResponse[_SchemaRuleDraftAnalysis], responses=_DRAFT_ERRORS)
+def check_rule_draft(
+    payload: _SchemaRuleDraftCheckRequest,
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    runtime: HostRuntime = Depends(get_host_runtime),
+) -> _SchemaResponse[Any] | JSONResponse:
+    """
+    静态分析完整草稿，按可选的组名顺序检查组合过滤，不写入任何配置。
+    """
+    try:
+        data = _service(runtime).check_draft(payload, check_groups=payload.check_groups)
+    except ValueError as error:
+        return _draft_error(error)
+    return _SchemaResponse(success=True, data=data)
+
+
+@router.post("/draft/save", summary="独立批量保存自定义规则或优先级规则组", response_model=_SchemaResponse[_SchemaRuleDraftState], responses=_DRAFT_ERRORS)
+async def save_rule_draft(
+    payload: _SchemaRuleDraftSaveRequest,
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    runtime: HostRuntime = Depends(get_host_runtime),
+) -> _SchemaResponse[Any] | JSONResponse:
+    """
+    原子保存一类规则及其引用，并返回保存后的完整状态与诊断。
+    """
+    try:
+        data = await _service(runtime).save_draft(payload)
+    except (ValueError, RuleGroupMutationConflictError) as error:
+        return _draft_error(error)
+    return _SchemaResponse(success=True, data=data)
 
 
 def _service(runtime: HostRuntime) -> FilterRuleService:
@@ -48,6 +132,7 @@ def _service(runtime: HostRuntime) -> FilterRuleService:
         runtime.agent.subscriptions,
         runtime.agent.async_rule_group_mutation_scope,
         runtime.system.publish_config_changed,
+        runtime.subscription.rule_analysis,
     )
 
 

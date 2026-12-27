@@ -2248,7 +2248,9 @@ def item_season_episodes(
     _ = page, count
     if server == LOCAL_SERVER:
         local = LocalLibrary(userinfo)
-        local.require(itemid)
+        itemid = local.require(itemid).item_id
+        if season_id:
+            season_id = local.require(season_id).item_id
         rows = sorted((entry for entry in local.items.values() if entry.series_id == itemid and
                        entry.item_type == "Episode" and (entry.season_id == season_id if season_id else
                        season is None or entry.season_number == season)),
@@ -2360,9 +2362,8 @@ def report_progress(
     """
     if payload.server == LOCAL_SERVER:
         local = LocalLibrary(userinfo, payload.item_id)
-        local.require(payload.item_id)
         return _SchemaResponse(success=True, data=_SchemaMediaServerProgressReportResult(
-            reported=local.history.report(payload), mode="userdata", play_session_id=payload.play_session_id,
+            reported=local.report(payload), mode="userdata", play_session_id=payload.play_session_id,
         ))
     conf = _find_mediaserver_config(payload.server)
     server_type = (conf.type or "").strip().casefold() if conf and conf.type else ""

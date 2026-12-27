@@ -315,3 +315,121 @@ def test_restricted_member_episode_counts_and_missing_ratings(home):
     assert not library.LocalLibrary(home.user).items
     home.user.super_user = True
     assert library.LocalLibrary(home.user).items
+
+
+def test_merge_movie_versions_enforces_source_grants(home):
+    """
+    组内同一部电影支持跨库选版。每个版本保留原目录的授权、转码权限及资源归属。
+
+    :param home: 两名成员共用的第一目录
+    """
+    client = home.client
+    second = home.root.parent / "second"
+    second.mkdir()
+    (home.root / "A.2023.1080p.nfo").write_text("<movie><tmdbid>321</tmdbid><title>电影</title></movie>")
+    (second / "B.1080p.mkv").write_bytes(b"second")
+    (second / "B.1080p.nfo").write_text('<movie><uniqueid type="tmdb">321</uniqueid><title>Movie</title></movie>')
+    (second / "B.1080p.zh.srt").write_bytes(b"subB")
+    folders = json.loads(home.config.read_text())
+    folders.append(dict(id="second", name="备用", root=str(second), users=[1], convert=False))
+    home.config.write_text(json.dumps(folders))
+    separate = library.LocalLibrary(home.user)
+    rows = separate.browse(offset=0, limit=10, item_type="Movie").items
+    assert len(rows) == 3
+    first = next(item for item in rows if item.title == "电影")
+    other = next(item for item in rows if item.title == "Movie")
+    previous = client.get("stream-info", params={"server": library.SERVER, "itemid": first.item_id}).json()["data"]
+    event = dict(server=library.SERVER, item_id=first.item_id, position_ms=7100, duration_ms=18100,
+                 media_source_id=previous["media_source_id"], play_session_id=previous["play_session_id"], seq=2)
+    assert client.post("progress", json=event).json()["data"]["reported"]
+    for folder in folders:
+        folder["merge_group"] = "home"
+    home.config.write_text(json.dumps(folders))
+    merged = library.LocalLibrary(home.user)
+    page = merged.browse(offset=0, limit=1, item_type="Movie")
+    assert page.total_count == 2 and page.next_start_index == 1
+    movie = merged.require(first.item_id)
+    assert merged.require(other.item_id) is movie
+    assert movie.resume_position_ms == 7100
+    assert merged.browse(offset=0, limit=2, library_id="second").items[0].item_id == movie.item_id
+    assert merged.libraries()[1].item_count == 1
+    assert not client.post("progress", json=dict(event, seq=3)).json()["data"]["reported"]
+    detail = merged.detail(movie.item_id)
+    assert len(detail.media_sources) == 5
+    assert detail.media_sources[1].name == "备用 · B.1080p"
+    second_id = detail.media_sources[1].id
+    assert sum(source.id.startswith(second_id) for source in detail.media_sources) == 1
+    query = dict(server=library.SERVER, itemid=movie.item_id, media_source_id=second_id)
+    assert client.get("stream", params=dict(query, media_source_id=f"{second_id}_720")).status_code == 404
+    info = client.get("stream-info", params=query).json()["data"]
+    assert info["resume_position_ms"] == 7100
+    assert client.get(info["content_url"]).content == b"second"
+    assert client.get(info["subtitles"][0]["url"]).content == b"subB"
+    assert client.get(info["chapters"][0]["image_url"]).content == b"preview@0.0"
+    event.update(item_id=movie.item_id, media_source_id=second_id, play_session_id=info["play_session_id"], seq=5,
+                 position_ms=2200)
+    assert client.post("progress", json=event).json()["data"]["reported"]
+    assert not client.post("progress", json=dict(event, seq=None, position_ms=7600)).json()["data"]["reported"]
+    assert library.LocalLibrary(home.user).home(1, resume=True)[0].item_id == movie.item_id
+    home.config.write_text(json.dumps(folders[:1]))
+    assert library.LocalLibrary(home.user).require(movie.item_id).resume_position_ms == 2200
+    assert client.get(info["content_url"]).status_code == 404
+    assert client.get(info["subtitles"][0]["url"]).status_code == 404
+    assert client.get(info["chapters"][0]["image_url"]).status_code == 404
+    assert not client.post("progress", json=dict(event, seq=6)).json()["data"]["reported"]
+    assert client.get("detail", params={"server": library.SERVER, "itemid": other.item_id}).status_code == 404
+    home.user.sub, home.user.username = 2, "second"
+    assert library.LocalLibrary(home.user).require(movie.item_id).resume_position_ms == 0
+
+
+def test_merge_series_by_show_identity_and_episode_coordinates(home):
+    """
+    各库翻译不同的同一部剧按整剧 TMDB 合并，季集去重并按实际授权计数。
+
+    :param home: 临时库环境
+    """
+    extra = home.root.parent / "series"
+    extra.mkdir()
+    (extra / "Other.S01E02.mp4").touch()
+    (extra / "Other.S03E01.mp4").touch()
+    (extra / "Other.S04E01.mp4").touch()
+    (extra / "Other.S04E01.nfo").write_text("<episodedetails><showtmdbid>444</showtmdbid></episodedetails>")
+    for root in (home.root, extra):
+        (root / "tvshow.nfo").write_text("<tvshow><tmdbid>777</tmdbid></tvshow>")
+    folders = json.loads(home.config.read_text())
+    folders[0]["merge_group"] = "family"
+    folders.append(dict(id="bonus", name="其它", root=str(extra), merge_group="family", users=[1]))
+    home.config.write_text(json.dumps(folders))
+    merged = library.LocalLibrary(home.user)
+    shows = merged.browse(offset=0, limit=10, item_type="Series").items
+    assert len(shows) == 2
+    show = next(item for item in shows if item.title == "Show")
+    assert show.season_count == show.child_count == show.episode_count == 3
+    assert show.unplayed_count == 3
+    first = next(item for item in merged.items.values() if item.item_type == "Episode" and item.season_number == 1)
+    assert len(merged.paths[first.item_id]) == 2
+    assert len(merged.browse(offset=0, limit=10, library_id="bonus", parent_id=show.item_id).items) == 2
+    merged.mark_played(show.item_id, True)
+    assert library.LocalLibrary(home.user).require(show.item_id).unplayed_count == 0
+    home.user.sub, home.user.username = 2, "second"
+    limited = library.LocalLibrary(home.user)
+    assert limited.require(show.item_id).unplayed_count == 2
+    assert len(limited.paths[first.item_id]) == 1
+
+
+def test_restricted_strm_cannot_delegate_to_unrated_file(home):
+    """
+    限制成员只能读取同样获准的本地指针目标，不能借已分级的 STRM 读取另一个版本。
+
+    :param home: 临时库环境
+    """
+    config = json.loads(home.config.read_text())
+    config[0]["allowed_ratings"] = {"1": ["G"]}
+    home.config.write_text(json.dumps(config))
+    (home.root / "Pointer.strm").write_text(str(home.root / "A.2023.2160p.mkv"))
+    (home.root / "Pointer.nfo").write_text("<movie><mpaa>G</mpaa></movie>")
+    item, = library.LocalLibrary(home.user).items.values()
+    query = {"server": library.SERVER, "itemid": item.item_id}
+    assert home.client.get("stream", params=query).status_code == 404
+    (home.root / "A.2023.2160p.nfo").write_text("<movie><mpaa>G</mpaa></movie>")
+    assert home.client.get("stream", params=query).content == b"abcdef"

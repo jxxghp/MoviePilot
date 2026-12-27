@@ -12,6 +12,7 @@ from app.adapters.external.server import MoviePilotServerHelper
 from app.application.outbox import AsyncOutboxDispatchStore
 from app.application.rules import (
     AsyncRuleGroupMutationService,
+    RuleAnalysisPort,
     SyncRuleGroupMutationService,
 )
 from app.application.site.mutation import SyncSiteReferenceMutationService
@@ -74,6 +75,7 @@ def build_subscription_batch_writer(
 @contextmanager
 def rule_group_mutation_scope(
     publish: SystemConfigPublisher,
+    analysis: RuleAnalysisPort | None = None,
 ) -> Iterator[SyncRuleGroupMutationService]:
     """
     串行构造共享同步 Session 的规则定义与引用原子服务。
@@ -81,11 +83,16 @@ def rule_group_mutation_scope(
     _reference_mutation_lock.acquire()
     session = SessionFactory()
     try:
+        if analysis is None:
+            from app.application.filtering import RuleAnalysisService
+
+            analysis = RuleAnalysisService()
         yield SyncRuleGroupMutationService(
             configuration=SessionSystemConfigurationRepository(session),
             subscriptions=SessionSubscriptionRepository(session),
             unit_of_work=SqlAlchemyUnitOfWork(session),
             publish=publish,
+            analysis=analysis,
         )
     finally:
         session.close()
@@ -95,6 +102,7 @@ def rule_group_mutation_scope(
 @asynccontextmanager
 async def async_rule_group_mutation_scope(
     publish: SystemConfigPublisher,
+    analysis: RuleAnalysisPort | None = None,
 ) -> AsyncIterator[AsyncRuleGroupMutationService]:
     """
     非阻塞等待跨入口锁，并构造共享 AsyncSession 的规则原子服务。
@@ -111,6 +119,11 @@ async def async_rule_group_mutation_scope(
         raise
     try:
         async with async_session_scope() as session:
+            if analysis is None:
+                from app.application.filtering import RuleAnalysisService
+
+                analysis = RuleAnalysisService()
+
             async def publish_async(
                 values: Mapping[SystemConfigKey, JsonData],
             ) -> None:
@@ -124,6 +137,7 @@ async def async_rule_group_mutation_scope(
                 subscriptions=SessionSubscriptionRepository(session),
                 unit_of_work=SqlAlchemyAsyncUnitOfWork(session),
                 publish=publish_async,
+                analysis=analysis,
             )
     finally:
         lock.release()

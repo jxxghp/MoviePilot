@@ -24,7 +24,11 @@ from app.application.messaging.chat import (
     AsyncUnitOfWork,
 )
 from app.application.outbox import AsyncOutboxDispatchStore, AsyncOutboxStager
-from app.application.rules import AsyncRuleGroupMutationService, SyncRuleGroupMutationService
+from app.application.rules import (
+    AsyncRuleGroupMutationService,
+    RuleAnalysisPort,
+    SyncRuleGroupMutationService,
+)
 from app.application.security.mcpkey import McpKeyScopeFactory
 from app.application.security.widget import WidgetScopeFactory
 from app.application.site.contract import SiteRepository
@@ -457,6 +461,7 @@ class SubscriptionRuntime:
     :param execution_status_repository: 可选的订阅执行状态仓储工厂；None 表示未接入
     :param search_repository: 可选的订阅搜索仓储；None 表示未接入
     :param activity_repository: 可选的订阅活动仓储；None 表示未接入
+    :param rule_analysis: 所有宿主规则写入口共用的分析与有界缓存服务
     """
 
     async_session: AsyncSessionProvider
@@ -473,6 +478,7 @@ class SubscriptionRuntime:
     search_repository: object | None = None
     ownership_repository: Callable[[object], SubscriptionOwnerRepository] | None = None
     activity_repository: SubscriptionActivityRepository | None = None
+    rule_analysis: RuleAnalysisPort | None = None
 
 
 @dataclass(frozen=True, slots=True)
