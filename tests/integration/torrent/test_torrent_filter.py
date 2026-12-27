@@ -271,6 +271,33 @@ def test_numeric_ranges_match_the_same_boundaries_with_rust_enabled_or_disabled(
     rust_filter.assert_called_once()
 
 
+def test_single_size_keeps_native_filter_with_unused_seeder_range(monkeypatch):
+    """
+    未选中的人数区间不影响原生过滤，单值大小兼容转换也不改写共享规则。
+    """
+    rules = {"4K": {"size_range": " 1.5 "}, "B": {"seeders": "1-10"}}
+    module = _build_filter_module("4K", rules)
+    torrents = [TorrentInfo(title="Movie", size=size) for size in (1572863, 1572864)]
+    monkeypatch.setattr(rust_accel, "is_enabled", lambda: True)
+    with patch.object(module, "_FilterModule__filter_torrents_with_python") as fallback:
+        filtered = module.filter_torrents(rule_groups=["test"], torrent_list=torrents)
+    fallback.assert_not_called()
+    assert filtered == torrents[1:]
+    assert rules["4K"]["size_range"] == " 1.5 "
+
+
+def test_legacy_rust_preserves_priorities_for_negated_seeder_range(monkeypatch):
+    """
+    旧扩展无法识别区间时，整条表达式按 Python 的取反和优先级语义求值。
+    """
+    module = _build_filter_module("!A > A", {"A": {"seeders": "1 - 10"}})
+    torrents = [TorrentInfo(title="Movie", seeders=count) for count in (0, 1, 10, 11)]
+    monkeypatch.setattr(rust_accel, "is_enabled", lambda: True)
+    monkeypatch.setattr(rust_accel, "_supports_seeder_ranges", lambda: False)
+    filtered = module.filter_torrents(rule_groups=["test"], torrent_list=torrents)
+    assert [torrent.pri_order for torrent in filtered] == [100, 99, 99, 100]
+
+
 def test_integer_seeders_keeps_rust_fast_path_when_enabled(monkeypatch):
     """
     Rust 支持的做种人数下限仍走原生加速路径。

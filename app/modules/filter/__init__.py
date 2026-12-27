@@ -191,13 +191,14 @@ class FilterModule(_ModuleBase):
                 group.model_dump() if hasattr(group, "model_dump") else vars(group)
                 for group in groups
             ]
+            active_rules = self.__active_rules(group_defs)
             matched_orders = rust_accel.filter_torrents(
                 groups=group_defs,
                 torrent_list=torrent_list,
-                rule_set=self.rule_set,
+                rule_set=active_rules,
                 mediainfo=mediainfo,
                 metainfo_options=(
-                    _rust_parse_options() if self.__needs_metainfo_options(group_defs) else None
+                    _rust_parse_options() if any(rule.get("size_range") for rule in active_rules.values()) else None
                 ),
             )
             if matched_orders is None:
@@ -304,17 +305,28 @@ class FilterModule(_ModuleBase):
                 break
         return ret_torrents
 
-    def __needs_metainfo_options(self, groups: List[dict[str, Any]]) -> bool:
+    def __active_rules(self, groups: List[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         """
-        判断当前规则链是否会触发 size_range，避免无大小规则时读取 MetaInfo 运行配置。
+        只向 Rust 传递本次使用的规则，避免未引用的区间触发整批回退。
+
+        :param groups: 按媒体范围筛选后的规则组
+        :return: 兼容旧扩展的规则快照，单值大小改写为等价的含边界下限
         """
         rule_ids = set()
         for group in groups:
             rule_string = group.get("rule_string")
-            if not rule_string:
+            if rule_string:
+                rule_ids.update(re.findall(r"[A-Za-z][A-Za-z0-9]*|[0-9]+[A-Za-z][A-Za-z0-9]*", rule_string))
+        active = {}
+        for rule_id in rule_ids:
+            rule = self.rule_set.get(rule_id)
+            if rule is None:
                 continue
-            rule_ids.update(re.findall(r"[A-Za-z][A-Za-z0-9]*|[0-9]+[A-Za-z][A-Za-z0-9]*", rule_string))
-        return any(self.rule_set.get(rule_id, {}).get("size_range") for rule_id in rule_ids)
+            size = str(rule.get("size_range") or "").strip()
+            if re.fullmatch(r"\d+(?:\.\d+)?", size):
+                rule = {**rule, "size_range": f">{size}"}
+            active[rule_id] = rule
+        return active
 
     def __filter_torrents(self, rule_string: str, rule_name: str,
                           torrent_list: List[TorrentInfo],
