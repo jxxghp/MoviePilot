@@ -370,6 +370,26 @@ def test_emby_seasons_fallback_title_when_name_empty() -> None:
     assert seasons[1].title == "第 2 季"
 
 
+def test_emby_browse_default_item_types_override_avoids_boxset() -> None:
+    """
+    未指定 item_type 时，使用配置的 default_item_types（不含 BoxSet），
+    供绿联等不支持 BoxSet 的服务器避免浏览请求返回空。
+    """
+    http = Mock()
+    cfg = _emby_config(http)
+    cfg = EmbyBrowseConfig(
+        host="http://emby.test/", api_key="test-key", user_id="user-1", server_type="ugreen",
+        api_prefix="emby/", request_factory=lambda: http, default_item_types="Movie,Series,MusicAlbum",
+    )
+    http.get_res.return_value = _mock_response({"Items": [], "TotalRecordCount": 0})
+
+    emby_browse_items(cfg, library_id="media-lib-2", limit=5)
+
+    params = http.get_res.call_args.args[1]
+    assert params["IncludeItemTypes"] == "Movie,Series,MusicAlbum"
+    assert "BoxSet" not in params["IncludeItemTypes"]
+
+
 def test_emby_browse_filters_detail_seasons_episodes_and_subtitles() -> None:
     """验证 Emby 系浏览、筛选、三层详情、音轨字幕提取、流地址和进度回传。"""
     http = Mock()
