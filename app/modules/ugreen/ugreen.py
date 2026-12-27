@@ -1524,23 +1524,39 @@ class Ugreen:
     def __get_media_service_latest_items(self, num: int = 20) -> Optional[List[dict[str, Any]]]:
         """
         按创建时间获取媒体库服务中的最近电影和剧集条目。
+
+        绿联媒体库服务会忽略 SortBy/SortOrder，服务端返回的是内部固定顺序，
+        因此需要多取一批并在本地按 DateCreated 倒序后再截取。
         """
         if not self.is_authenticated() or not self._media_api:
             return None
         page_size = max(1, num)
+        # 绿联忽略排序参数，取更大的候选集再本地排序，避免漏掉真正最近入库的条目；
+        # 下限 200 可覆盖绿联固定顺序下被 Limit=100 截断的后半部分条目。
+        fetch_limit = max(page_size * 5, 200)
         data = self._media_api.items(
             include_item_types="Movie,Series",
-            limit=page_size,
+            limit=fetch_limit,
             sort_by="DateCreated",
             sort_order="Descending",
             fields=(
                 "ProviderIds,OriginalTitle,ProductionYear,Path,ParentId,"
-                "BackdropImageTags,UserDataPlayCount,UserDataLastPlayedDate"
+                "BackdropImageTags,UserDataPlayCount,UserDataLastPlayedDate,DateCreated"
             ),
         )
         if data is None:
             return None
-        return [dict(item) for item in data.get("Items") or [] if isinstance(item, Mapping)]
+        items = [dict(item) for item in data.get("Items") or [] if isinstance(item, Mapping)]
+        dated = [
+            item for item in items
+            if isinstance(item.get("DateCreated"), str) and item["DateCreated"]
+        ]
+        undated = [
+            item for item in items
+            if not (isinstance(item.get("DateCreated"), str) and item["DateCreated"])
+        ]
+        dated.sort(key=lambda item: item["DateCreated"], reverse=True)
+        return (dated + undated)[:page_size]
 
     def get_movies(
         self, title: str, year: Optional[str] = None,
