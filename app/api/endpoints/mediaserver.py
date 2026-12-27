@@ -24,6 +24,7 @@ from app.adapters.mediastream import (
     _resolve_storage_file_stream_ticket,
     _sanitize_strm_direct_url,
     _seekable_stream_response,
+    _stream_origin,
     _stream_source,
     _subtitle_tracks,
     _validate_stream_url,
@@ -33,7 +34,7 @@ from app.adapters.mediastream import _create_file_stream_ticket as _create_media
 from app.adapters.mediastream import (
     _create_storage_file_stream_ticket as _create_media_storage_file_stream_ticket,
 )
-from app.adapters.web.security.access import verify_resource_token, verify_token
+from app.adapters.web.security.access import verify_media_stream_token, verify_resource_token, verify_token
 from app.api.dependencies.auth import require_web_operation
 from app.api.dependencies.history import (
     get_mediaserver_favorite_service,
@@ -65,6 +66,7 @@ from app.application.mediaserverfavorite import (
 )
 from app.application.playback import (
     BINDABLE_MEDIA_SERVER_TYPES,
+    PlaybackSessionState,
     build_client_playback_routes,
     delete_user_mediaserver_credential,
     get_playback_session_registry,
@@ -310,7 +312,7 @@ def _prepare_manifest_playback_session(
     :param media_source_id: 可选多版本媒体源标识
     :param userinfo: 当前已验证用户的令牌载荷
     :param request: 当前 HTTP 请求对象
-    :return: `(play_session_id, server_type, progress_sync_mode)`
+    :return: 本地会话、服务器类型、进度同步方式
     """
     if not server_name:
         return None, None, "none"
@@ -352,8 +354,57 @@ def _prepare_manifest_playback_session(
         platform=client_ctx["platform"],
         app_version=client_ctx["app_version"],
         upstream_headers=upstream_headers,
+        upstream_stream_url=str(session_info.get("stream_url") or "") if server_type == "trimemedia" else None,
     )
     return registered.play_session_id, server_type, sync_mode
+
+
+def _manifest_playback(
+    request: Request,
+    user: _SchemaTokenPayload,
+    server: Optional[str],
+    item_id: str,
+    item: _SchemaMediaServerItem,
+    path: Optional[Path],
+    *,
+    source_id: Optional[str],
+    selected: Optional[str],
+    strm_url: Optional[str],
+) -> tuple[Optional[str], Optional[str], _SchemaMediaServerSyncMode, Optional[str]]:
+    """
+    普通服务器先校验可用流。飞牛由一次播放登记同时确定文件版本、凭据和真实地址。
+
+    :param request: 当前清单请求
+    :param user: 当前用户
+    :param server: 已解析的媒体服务器
+    :param item_id: 请求条目编号
+    :param item: 用户可访问的条目
+    :param path: 可用的本地文件
+    :param source_id: 客户端明确选择的版本
+    :param selected: 已选择的默认或手动版本
+    :param strm_url: 可用的直连地址
+    :return: 会话标识、服务器类型、同步方式及选定的文件版本
+    """
+    trime = getattr(_find_mediaserver_config(server), "type", None) == "trimemedia"
+    if not trime:
+        try:
+            _playback_source(server, item_id, item, path, media_source_id=source_id)
+        except HTTPException as exc:
+            if not (strm_url and exc.status_code == status.HTTP_501_NOT_IMPLEMENTED):
+                raise
+    session_id, server_type, sync = _prepare_manifest_playback_session(
+        server_name=server, item_id=item.item_id or item_id,
+        media_source_id=source_id if trime else selected, userinfo=user, request=request,
+    )
+    if trime:
+        state = get_playback_session_registry().get_for_stream(
+            session_id, user_id=user.sub, server=server, item_id=item.item_id or item_id
+        )
+        if state and state.upstream_stream_url and state.media_source_id:
+            selected = state.media_source_id
+        elif source_id or (not path and not strm_url):
+            raise HTTPException(502, "飞牛未返回可用的播放文件或会话")
+    return session_id, server_type, sync, selected
 
 
 def _playback_source(
@@ -829,13 +880,12 @@ def stream_info(
         )
         detail = raw_detail if isinstance(raw_detail, _SchemaMediaServerItemDetail) else None
     strm_url = _resolve_manifest_strm_url(item, path, detail, media_source_id=media_source_id)
-    try:
-        _playback_source(server_name, itemid, item, path, media_source_id=media_source_id)
-    except HTTPException as exc:
-        if not (strm_url and exc.status_code == status.HTTP_501_NOT_IMPLEMENTED):
-            raise
     resolved_source_id = media_source_id or (
         detail.media_sources[0].id if detail and detail.media_sources else None
+    )
+    play_session_id, server_type, sync_mode, resolved_source_id = _manifest_playback(
+        request, userinfo, server_name, itemid, item, path,
+        source_id=media_source_id, selected=resolved_source_id, strm_url=strm_url,
     )
     chapters = []
     if detail and not is_audio:
@@ -854,13 +904,6 @@ def stream_info(
                 server=server_name,
             )
         )
-    play_session_id, server_type, sync_mode = _prepare_manifest_playback_session(
-        server_name=server_name,
-        item_id=item.item_id or itemid,
-        media_source_id=resolved_source_id,
-        userinfo=userinfo,
-        request=request,
-    )
     stream_query = {"itemid": itemid}
     stream_query.update({key: value for key, value in (
         ("server", server_name), ("media_source_id", media_source_id), ("play_session_id", play_session_id)
@@ -951,17 +994,8 @@ def music_stream_info(
         )
         detail = raw_detail if isinstance(raw_detail, _SchemaMediaServerItemDetail) else None
     strm_url = _resolve_manifest_strm_url(item, path, detail)
-    try:
-        _playback_source(server, itemid, item, path)
-    except HTTPException as exc:
-        if not (strm_url and exc.status_code == status.HTTP_501_NOT_IMPLEMENTED):
-            raise
-    play_session_id, server_type, sync_mode = _prepare_manifest_playback_session(
-        server_name=server,
-        item_id=itemid,
-        media_source_id=None,
-        userinfo=userinfo,
-        request=request,
+    play_session_id, server_type, sync_mode, _ = _manifest_playback(
+        request, userinfo, server, itemid, item, path, source_id=None, selected=None, strm_url=strm_url,
     )
     stream_query = {"itemid": itemid, "server": server}
     if play_session_id:
@@ -998,6 +1032,38 @@ def music_stream_info(
     )
 
 
+def _trime_session_response(
+    request: Request, server: str, source_id: Optional[str], session: PlaybackSessionState,
+) -> StreamingResponse:
+    """
+    只向当前配置的飞牛源站转发服务端会话，避免每个 Range 请求重新选版或暴露凭据。
+
+    :param request: 经过播放器身份验证的请求
+    :param server: 媒体服务器名称
+    :param source_id: 可选的显式版本
+    :param session: 已核验成员及条目归属的服务端会话
+    :return: 代理原始媒体流
+    :raises HTTPException: 版本或源站改变，或上游未返回可用会话
+    """
+    if source_id and source_id != session.media_source_id:
+        raise HTTPException(404, "飞牛播放版本与会话不一致")
+    conf = _find_mediaserver_config(server)
+    host = str((conf.config or {}).get("host") or "").strip() if conf and conf.type == "trimemedia" else ""
+    url = session.upstream_stream_url or ""
+    if host and "://" not in host:
+        host = "http://" + host
+    try:
+        if not host or not url or _stream_origin(url) != _stream_origin(host):
+            raise HTTPException(502, "飞牛播放地址不可用，请重新打开影片")
+    except ValueError as exc:
+        raise HTTPException(502, "飞牛服务地址异常") from exc
+    hosts = _configured_stream_hosts(None, include_media_servers=True)
+    target = _validate_stream_url(url, configured_hosts=hosts)
+    headers = _merge_stream_user_agent(session.upstream_headers, request.headers.get("user-agent"))
+    return _remote_stream_response(target, request.headers.get("range"), hosts, extra_headers=headers,
+                                   head_only=request.method == "HEAD")
+
+
 @router.api_route(
     "/stream",
     methods=["GET", "HEAD"],
@@ -1016,7 +1082,7 @@ def stream_item_content(
     server: Optional[str] = None,
     media_source_id: Optional[str] = None,
     play_session_id: Optional[str] = None,
-    userinfo: _SchemaTokenPayload = Depends(verify_resource_token),
+    userinfo: _SchemaTokenPayload = Depends(verify_media_stream_token),
 ) -> StreamingResponse:
     """
     媒体服务器条目优先代理原始流，明确不支持时回退本地；文件票据只读本地。
@@ -1043,6 +1109,13 @@ def stream_item_content(
         if play_session_id and server_name
         else None
     )
+    if server_name and session_state and session_state.server_type == "trimemedia":
+        return _trime_session_response(request, server_name, media_source_id, session_state)
+    if server_name and getattr(_find_mediaserver_config(server_name), "type", None) == "trimemedia":
+        if play_session_id or media_source_id or not path:
+            raise HTTPException(403, "飞牛播放会话不可用")
+        # 未获上游会话时，只允许清单已确认可读的本地文件或 STRM 回退路径。
+        server_name = None
     user_cred = (
         get_user_mediaserver_credential(userinfo.username, server_name)
         if session_state and server_name and userinfo.username

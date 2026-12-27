@@ -138,7 +138,7 @@ def test_stream_routes_connect_manifest_subtitles_and_range(monkeypatch: pytest.
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=1)
-    app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=1)
+    app.dependency_overrides[mediaserver.verify_media_stream_token] = lambda: TokenPayload(sub=1)
 
     with TestClient(app) as client:
         manifest_response = client.get(
@@ -206,7 +206,7 @@ def test_file_stream_ticket_route_mounts_only_the_selected_local_file(
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
     app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=current_user_id[0])
-    app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=current_user_id[0])
+    app.dependency_overrides[mediaserver.verify_media_stream_token] = lambda: TokenPayload(sub=current_user_id[0])
 
     with TestClient(app) as client:
         ticket_response = client.post(
@@ -250,7 +250,7 @@ def test_audio_file_ticket_mounts_matching_lrc_and_range_stream(
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
     app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=17)
-    app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=17)
+    app.dependency_overrides[mediaserver.verify_media_stream_token] = lambda: TokenPayload(sub=17)
 
     with TestClient(app) as client:
         ticket = client.post(
@@ -476,7 +476,7 @@ def test_local_strm_ticket_returns_client_direct_url_while_proxy_blocks_unconfig
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
     app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=17)
-    app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=17)
+    app.dependency_overrides[mediaserver.verify_media_stream_token] = lambda: TokenPayload(sub=17)
 
     with TestClient(app) as client:
         ticket_resp = client.post(
@@ -795,7 +795,7 @@ def test_stream_route_supports_head_and_range_for_local_audio_ticket(
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
     app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=19)
-    app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=19)
+    app.dependency_overrides[mediaserver.verify_media_stream_token] = lambda: TokenPayload(sub=19)
 
     with TestClient(app) as client:
         ticket = client.post(
@@ -874,7 +874,7 @@ def test_remote_storage_smb_and_http_progressive_stream_tickets(
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
     app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=21)
-    app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=21)
+    app.dependency_overrides[mediaserver.verify_media_stream_token] = lambda: TokenPayload(sub=21)
 
     with TestClient(app) as client:
         # 1. SMB 可 seek 分块 Range 流式读取
