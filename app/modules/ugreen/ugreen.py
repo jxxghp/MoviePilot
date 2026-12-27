@@ -166,7 +166,7 @@ class Ugreen:
     _libraries: dict[str, dict[str, Any]] = {}
     _library_paths: dict[str, list[str]] = {}
     _sync_libraries: List[str] = []
-    _scan_type: int = 2
+    _scan_type: int = 1
     _verify_ssl: bool = True
     _connection_mode: str = INTERNAL_CONNECTION_MODE
     _explicit_mode: bool = False
@@ -197,7 +197,7 @@ class Ugreen:
         :param password: 登录密码
         :param play_host: 用于播放跳转和远程图片的外网地址
         :param sync_libraries: 同步范围内的媒体库标识，空列表或包含 all 表示不限制
-        :param scan_mode: 扫描模式名称或编号，缺省使用补充缺失模式
+        :param scan_mode: 扫描模式名称或编号，缺省使用新添加和修改模式
         :param scan_type: 显式扫描类型编号 1、2 或 3，优先于 scan_mode
         :param verify_ssl: 是否验证证书；None 或无法识别的值默认启用
         :param mode: 连接模式，支持 internal 和 media_service 及兼容别名；无有效显式值时按端口识别
@@ -214,7 +214,8 @@ class Ugreen:
         self._connection_mode = self.__resolve_connection_mode(host, mode)
         self._sync_libraries = sync_libraries or []
         # 绿联媒体库扫描模式：
-        # 1 新添加和修改、2 补充缺失、3 覆盖扫描
+        # 1 新添加和修改（仅处理新增/变动内容）、2 补充缺失（遍历全库）、3 覆盖扫描（遍历全库）
+        # 入库自动刷新默认使用 1，避免遍历整个媒体库刷新无关条目的时间戳。
         self._scan_type = self.__resolve_scan_type(scan_mode=scan_mode, scan_type=scan_type)
         # HTTPS 证书校验开关：默认开启，仅兼容自签证书等场景下可关闭。
         self._verify_ssl = self.__resolve_verify_ssl(verify_ssl)
@@ -1078,7 +1079,7 @@ class Ugreen:
             "replace": 3,
             "scan_override": 3,
         }
-        return mode_map.get(mode, 2)
+        return mode_map.get(mode, 1)
 
     @staticmethod
     def __resolve_verify_ssl(verify_ssl: Optional[Union[bool, str, int]]) -> bool:
@@ -1524,23 +1525,39 @@ class Ugreen:
     def __get_media_service_latest_items(self, num: int = 20) -> Optional[List[dict[str, Any]]]:
         """
         按创建时间获取媒体库服务中的最近电影和剧集条目。
+
+        绿联媒体库服务会忽略 SortBy/SortOrder，服务端返回的是内部固定顺序，
+        因此需要多取一批并在本地按 DateCreated 倒序后再截取。
         """
         if not self.is_authenticated() or not self._media_api:
             return None
         page_size = max(1, num)
+        # 绿联忽略排序参数，取更大的候选集再本地排序，避免漏掉真正最近入库的条目；
+        # 下限 200 可覆盖绿联固定顺序下被 Limit=100 截断的后半部分条目。
+        fetch_limit = max(page_size * 5, 200)
         data = self._media_api.items(
             include_item_types="Movie,Series",
-            limit=page_size,
+            limit=fetch_limit,
             sort_by="DateCreated",
             sort_order="Descending",
             fields=(
                 "ProviderIds,OriginalTitle,ProductionYear,Path,ParentId,"
-                "BackdropImageTags,UserDataPlayCount,UserDataLastPlayedDate"
+                "BackdropImageTags,UserDataPlayCount,UserDataLastPlayedDate,DateCreated"
             ),
         )
         if data is None:
             return None
-        return [dict(item) for item in data.get("Items") or [] if isinstance(item, Mapping)]
+        items = [dict(item) for item in data.get("Items") or [] if isinstance(item, Mapping)]
+        dated = [
+            item for item in items
+            if isinstance(item.get("DateCreated"), str) and item["DateCreated"]
+        ]
+        undated = [
+            item for item in items
+            if not (isinstance(item.get("DateCreated"), str) and item["DateCreated"])
+        ]
+        dated.sort(key=lambda item: item["DateCreated"], reverse=True)
+        return (dated + undated)[:page_size]
 
     def get_movies(
         self, title: str, year: Optional[str] = None,
@@ -1833,11 +1850,12 @@ class Ugreen:
         """
         合并媒体目标路径所属的库，并请求扫描。
 
-        无法定位任一目标或局部扫描失败时回退到刷新全部媒体库；空输入无需扫描并返回 True。
+        无法定位任一目标或局部扫描失败时只记录告警并返回 False，不扩大为全部媒体库扫描；
+        空输入无需扫描并返回 True。
 
         :param items: 包含目标路径的媒体刷新列表
         :param scan_mode: 本次扫描模式，省略时使用实例配置
-        :return: 刷新结果；未认证时返回 None，媒体库服务模式不支持并返回 False
+        :return: 刷新结果；未认证时返回 None，媒体库服务模式不支持、路径无法匹配或扫描失败时返回 False
         """
         if self.__is_media_service_mode():
             if not self.is_authenticated():
@@ -1856,14 +1874,16 @@ class Ugreen:
         for item in items:
             library_id = self.__match_library_id_by_path(item.target_path)
             if library_id is None:
-                return self.refresh_root_library(scan_mode=scan_mode)
+                logger.warning(f"绿联无法匹配入库路径所属媒体库，跳过本次刷新：{item.target_path}")
+                return False
             library_ids.add(library_id)
 
         for library_id in library_ids:
             lib_name = self._libraries.get(library_id, {}).get("name", library_id)
             logger.info(f"刷新媒体库：{lib_name}（扫描模式: {scan_type}）")
             if not self.__scan_library(library_id=library_id, scan_type=scan_type):
-                return self.refresh_root_library(scan_mode=scan_mode)
+                logger.warning(f"绿联媒体库扫描失败，library_id={library_id}，扫描模式: {scan_type}")
+                return False
 
         return True
 
