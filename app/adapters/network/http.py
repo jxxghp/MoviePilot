@@ -13,6 +13,7 @@ import types
 import weakref
 from collections.abc import Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Iterator, Literal, Optional, Tuple, Union, cast, overload
 from urllib.parse import urlsplit
@@ -766,6 +767,51 @@ def cookie_parse(
     if array:
         return [{"name": k, "value": v} for k, v in cookie_dict.items()]
     return cookie_dict
+
+
+class RequestCookieJar(CookieJar):
+    """
+    保存一组手动跳转请求的 Cookie，由调用方限制同源范围和存活时间。
+    """
+
+    def __init__(self, url: str, cookie: Optional[str]) -> None:
+        """
+        将已有请求头作为初始主机根路径的 Cookie，仅在首跳导入一次。
+
+        :param url: 初始 HTTP 请求地址
+        :param cookie: 已保存的站点 Cookie 请求头，可为空
+        """
+        super().__init__()
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        # 与标准库对单段主机名的有效域名处理保持一致。
+        self._host = host if "." in host else f"{host}.local"
+        for name, value in cast(dict[str, str], cookie_parse(cookie or "")).items():
+            self.set_cookie(requests.cookies.create_cookie(
+                name, value, domain=self._host, secure=parsed.scheme == "https",
+            ))
+
+    def set_cookie(self, cookie: Cookie) -> None:
+        """
+        将显式指定当前主机的 Cookie 与同名、同路径的初始值存入同一位置。
+        """
+        if cookie.domain == f".{self._host}":
+            cookie.domain = self._host
+        super().set_cookie(cookie)
+
+    def clear(self, domain: Optional[str] = None, path: Optional[str] = None, name: Optional[str] = None) -> None:
+        """
+        过期通知也按同一主机名删除，避免重新发送已失效的初始值。
+        """
+        super().clear(self._host if domain == f".{self._host}" else domain, path, name)
+
+    def extract_response(self, response: Response) -> None:
+        """
+        从未折叠的响应头提取所有 Set-Cookie，保留路径、有效期和删除语义。
+        """
+        requests.cookies.extract_cookies_to_jar(self, response.request, response.raw)
 
 
 def get_caller() -> Optional[str]:
