@@ -968,8 +968,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11763,
-  "edge_sha256": "18500ad4d7237c93e74c4327279555412b2688661627ea15b1b29381625fd311",
+  "edge_count": 11765,
+  "edge_sha256": "6def81a5cf5305c4155b4c2f98883d5938fa279ba49877b010475bcbf78383a3",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -3346,6 +3346,8 @@
     "app.api.endpoints.recommend -> app.adapters.web.security",
     "app.api.endpoints.recommend -> app.adapters.web.security.access",
     "app.api.endpoints.recommend -> app.api",
+    "app.api.endpoints.recommend -> app.api.dependencies",
+    "app.api.endpoints.recommend -> app.api.dependencies.auth",
     "app.api.endpoints.recommend -> app.api.response",
     "app.api.endpoints.recommend -> app.application",
     "app.api.endpoints.recommend -> app.application.music",

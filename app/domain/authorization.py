@@ -217,6 +217,12 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     "config.public.get": (),
     # 发现与探索
     "recommendation.list": (("discovery", "discovery.recommend"),),
+    # 旧版推荐榜单同时服务推荐页、探索浏览与工作流榜单配置。
+    "recommendation.browse": (
+        ("discovery", "discovery.recommend"),
+        ("discovery", "discovery.explore"),
+        ("manage", "manage.workflow"),
+    ),
     "music.explore": (("discovery", "discovery.explore"),),
     "library.latest": (("discovery", None),),
     # 媒体资料查询（发现、搜索、订阅流程均依赖基础识别与详情）

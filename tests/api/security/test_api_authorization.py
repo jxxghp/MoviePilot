@@ -34,6 +34,7 @@ from app.api.endpoints import media as media_endpoint
 from app.api.endpoints import mediaserver as mediaserver_endpoint
 from app.api.endpoints import message as message_endpoint
 from app.api.endpoints import plugin as plugin_endpoint
+from app.api.endpoints import recommend as recommend_endpoint
 from app.api.endpoints import rule as rule_endpoint
 from app.api.endpoints import search as search_endpoint
 from app.api.endpoints import site as site_endpoint
@@ -771,3 +772,40 @@ def test_upload_avatar_returns_filename_in_data(monkeypatch):
     assert response.message == ""
     assert not hasattr(response, "message_i18n")
     assert fake_user.values == {"avatar": "data:image/ico;base64,YXZhdGFy"}
+
+
+def test_legacy_recommend_endpoints_use_web_operation_permission():
+    """
+    旧版推荐榜单接口统一按推荐、探索或工作流功能权限校验，避免仅凭登录令牌直连。
+    """
+    legacy_routes = [route for route in recommend_endpoint.router.routes if route.path != "/agent"]
+    assert len(legacy_routes) == 16
+    checks = [_dependency_of(route.endpoint, "_") for route in legacy_routes]
+    assert all(check is not verify_token for check in checks)
+
+    token = SimpleNamespace(agent_authorization_id=None, agent_operation=None, sub=7)
+
+    def call(check, permissions, *, is_superuser=False):
+        """
+        按给定权限执行单个旧版推荐接口的操作校验。
+        """
+        user = SimpleNamespace(is_active=True, is_superuser=is_superuser, permissions=permissions)
+        return check(token, SimpleNamespace(get_user_by_id=lambda user_id: user))
+
+    for check in checks:
+        for permissions in (
+            {"discovery": True, "features": {"discovery.recommend": True, "discovery.explore": False}},
+            {"discovery": True, "features": {"discovery.recommend": False, "discovery.explore": True}},
+            {"manage": True, "features": {"manage.workflow": True}},
+        ):
+            assert call(check, permissions) is token
+        assert call(check, {}, is_superuser=True) is token
+
+        for permissions in (
+            {"search": True},
+            {"discovery": True, "features": {"discovery.recommend": False, "discovery.explore": False}},
+            {"manage": True, "features": {"manage.workflow": False}},
+        ):
+            with pytest.raises(HTTPException) as denied:
+                call(check, permissions)
+            assert denied.value.status_code == 403
