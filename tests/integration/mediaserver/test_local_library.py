@@ -14,8 +14,9 @@ from fastapi.testclient import TestClient
 
 from app.adapters.system import locallibrary as files
 from app.api.endpoints import mediaserver
-from app.application import localwatch
+from app.application import localwatch, service
 from app.modules.localmedia import LocalMediaModule, library
+from app.runtime.extensions.module.dispatcher import ModuleInvocationDispatcher
 from app.schemas.token import TokenPayload
 
 
@@ -60,22 +61,37 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(files, "render", lambda _path, offset, mode, *_: f"{mode}@{offset}".encode())
     user = TokenPayload(sub=1, username="first")
     module = LocalMediaModule()
-    def dispatch(_chain, method, **kwargs):
-        """
-        仅模拟宿主方法路由，保留实际模块的目录授权与视图创建。
-        """
-        assert method == "mediaserver_user_library"
-        assert kwargs.pop("_host_module") == "LocalMediaModule"
-        return module.mediaserver_user_library(**kwargs)
+    modules = [module]
 
-    monkeypatch.setattr(mediaserver.MediaServerChain, "run_module_strict", dispatch)
+    def providers(method: str) -> list:
+        """
+        只选择当前测试注册且实现该能力的模块。
+
+        :param method: 本次请求的模块方法
+        :return: 供真实分发器排序的候选模块
+        """
+        return [candidate for candidate in modules if hasattr(candidate, method)]
+
+    monkeypatch.setattr(service, "_module_loader", lambda _: modules)
+    monkeypatch.setattr(service, "_config_loader", lambda *_: [])
+    chain = object.__new__(mediaserver.MediaServerChain)
+    chain._module_dispatcher = ModuleInvocationDispatcher(
+        module_catalog=SimpleNamespace(get_running_modules=providers),
+        plugin_catalog=SimpleNamespace(get_plugin_modules=lambda: {}),
+        plugin_error_handler=Mock(), system_error_handler=Mock(), rate_limit_handler=Mock(),
+    )
+    chain.eventmanager = Mock()
+    chain.media_server_repository = SimpleNamespace(local_page=lambda _: None, get_browse_initials=lambda *_: {})
+    monkeypatch.setattr(mediaserver, "MediaServerChain", lambda: chain)
+    monkeypatch.setattr("app.api.dependencies.locallibrary.MediaServerChain", lambda: chain)
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
     for dependency in (mediaserver.verify_resource_token, mediaserver.verify_media_stream_token, mediaserver.verify_token):
         app.dependency_overrides[dependency] = lambda: user
     app.dependency_overrides[mediaserver.get_optional_mediaserver_favorite_service] = lambda: None
     with TestClient(app, base_url="http://testserver/api/v1/mediaserver/") as client:
-        yield SimpleNamespace(user=user, root=root, client=client, config=directory, history=config, records=store)
+        yield SimpleNamespace(user=user, root=root, client=client, config=directory, history=config, records=store,
+                              chain=chain, modules=modules)
     library._index.cache_clear()
     files.scan.cache_clear()
     files._nfo.cache_clear()
@@ -184,7 +200,7 @@ def test_local_user_visibility_and_season_watch_state(home, monkeypatch):
     :param home: 测试成员和目录
     :param monkeypatch: 隔离宿主媒体服务器配置
     """
-    monkeypatch.setattr(mediaserver, "get_configured_system_config", lambda: SimpleNamespace(get=lambda _: []))
+    monkeypatch.setattr(service, "_config_loader", lambda *_: [])
     assert home.client.get("clients").json()["data"] == [{"type": "local", "name": library.SERVER}]
     view = library.LocalLibrary(home.user)
     series = view.home(1, item_type="Series")[0]
@@ -460,10 +476,14 @@ def test_managed_library_lifecycle(home, tmp_path, monkeypatch):
     config.mkdir()
     monkeypatch.setattr(files, "get_runtime_setting", lambda _: config)
     initial = client.get("local-libraries").json()["data"]
-    assert initial["folders"] == []
+    assert initial["folders"] == [] and initial["enabled"] is False
     command = dict(action="save", revision=initial["revision"], name="电影", root=str(home.root),
                    users=[1], allowed_ratings={"1": ["PG", "G"]}, convert=True, merge_group="family")
     saved = client.post("local-libraries", json=command).json()["data"]
+    assert not saved["enabled"] and not files.settings_present()
+    assert not client.get("library", params={"server": library.SERVER}).json()["data"]
+    saved = client.post("local-libraries", json=dict(action="set_enabled", revision=saved["revision"], enabled=True)).json()["data"]
+    assert saved["enabled"] and files.settings_present()
     folder = saved["folders"][0]
     assert folder["allowed_ratings"] == {"1": ["G", "PG"]}
     assert client.post("local-libraries", json=command).status_code == 409
@@ -481,6 +501,7 @@ def test_managed_library_lifecycle(home, tmp_path, monkeypatch):
     assert not client.get("library", params={"server": library.SERVER}).json()["data"]
     remove = dict(revision=updated["revision"], id=folder["id"], action="remove")
     assert client.post("local-libraries", json=remove).json()["data"]["folders"] == []
+    assert not files.settings_present()
     assert (home.root / "A.2023.1080p.mp4").read_bytes() == b"123456"
 
 
@@ -661,7 +682,7 @@ def test_private_wallpapers_and_accepted_play_events(home, monkeypatch) -> None:
     bus = Mock()
     chain = mediaserver.MediaServerChain()
     monkeypatch.setattr(chain, "eventmanager", bus)
-    monkeypatch.setattr(mediaserver, "MediaServerChain", lambda: chain)
+    monkeypatch.setattr("app.api.dependencies.locallibrary.MediaServerChain", lambda: chain)
     assert home.client.post("progress", json=report).json()["data"]["reported"]
     assert not home.client.post("progress", json=report).json()["data"]["reported"]
     bus.send_event.assert_called_once()
@@ -707,7 +728,7 @@ def test_single_season_old_links_use_visible_local_identity(home, monkeypatch, p
     rows = library.LocalLibrary(home.user, history=False)
     series = next(row for row in rows.items.values() if row.item_type == "Series")
     lookup = Mock(return_value=None)
-    monkeypatch.setattr(mediaserver.MediaServerChain, "find_item", lookup)
+    monkeypatch.setattr(home.chain, "find_item", lookup)
     url = path.format(item=series.item_id)
     params = {"itemid": series.item_id, "season": 1} if path == "episode-metadata" else {}
     current = home.client.get(url, params=dict(params, server=library.SERVER))
@@ -721,3 +742,78 @@ def test_single_season_old_links_use_visible_local_identity(home, monkeypatch, p
     lookup.reset_mock()
     assert home.client.get(url, params=dict(params, server=library.SERVER)).status_code == 404
     lookup.assert_not_called()
+
+
+def test_library_switch_access_and_resume(home, monkeypatch):
+    """
+    已有目录默认开放。关闭后隐藏内建服务，旧播放链接、分库刷新和观看上报均不可用，重开恢复原进度。
+    """
+    client = home.client
+    client.app.dependency_overrides[mediaserver._local_members] = lambda: {1: "甲", 2: "乙"}
+    external = {"name": "独立服务", "type": "emby", "enabled": True}
+    reserved = {"name": library.SERVER, "type": "plex", "enabled": True}
+    monkeypatch.setattr(service, "_config_loader", lambda _, model: [model(**row) for row in (external, reserved)])
+    snapshot = client.get("local-libraries").json()["data"]
+    assert snapshot["enabled"] and client.get("clients").json()["data"] == [
+        {"name": "独立服务", "type": "emby"}, {"name": library.SERVER, "type": "local"}
+    ]
+    key = library.LocalLibrary(home.user).home(1, item_type="Movie")[0].item_id
+    query = {"server": library.SERVER, "itemid": key}
+    info = client.get("stream-info", params=query).json()["data"]
+    event = dict(item_id=key, server=library.SERVER, position_ms=5000, duration_ms=18100, seq=8,
+                 media_source_id=info["media_source_id"], play_session_id=info["play_session_id"])
+    assert client.post("progress", json=event).json()["data"]["reported"]
+    before = dict(home.records)
+    command = dict(action="set_enabled", revision=snapshot["revision"])
+    for invalid in ({}, {"enabled": "false"}, {"enabled": 0}, {"id": "family", "enabled": False}):
+        assert client.post("local-libraries", json={**command, **invalid}).status_code == 422
+    command["enabled"] = False
+    off = client.post("local-libraries", json=command).json()["data"]
+    assert not off["enabled"] and off["folders"] == snapshot["folders"] and off["scan"]["state"] == "idle"
+    assert client.post("local-libraries", json=command).status_code == 409
+    assert client.post("local-libraries", json=dict(action="refresh", revision=off["revision"])).status_code == 422
+    assert client.get("clients").json()["data"] == [{"name": "独立服务", "type": "emby"}]
+    assert client.get("browse", params={"server": library.SERVER}).json()["data"]["total_count"] == 0
+    assert client.get("stream-info", params=query).status_code == 404
+    assert client.get(info["content_url"]).status_code == 404
+    assert client.post("progress", json={**event, "seq": 9, "position_ms": 9000}).status_code == 404
+    assert before == home.records
+    reopened = client.post("local-libraries", json=dict(command, enabled=True, revision=off["revision"])).json()["data"]
+    assert reopened["enabled"] and reopened["folders"] == off["folders"]
+    assert client.get("stream-info", params=query).json()["data"]["resume_position_ms"] == 5000
+
+
+def test_member_access_keeps_same_id_sources_separate(home: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    两项来源使用同一编号时，搜索、详情与删除按来源隔离，撤权后禁止跨库回退或读取外部凭据。
+    """
+    from app.schemas.mediaserver import MediaServerItemDetail, MediaServerPlayItem
+
+    member = library.LocalLibrary(home.user, history=False)
+    film = next(item for item in member.items.values() if item.item_type == "Movie")
+    remote = MediaServerPlayItem(item_id=film.item_id, server="影院", title="外部电影", type="电影")
+    detail = MediaServerItemDetail(item_id=film.item_id, server="影院", title="外部电影")
+    search = Mock(return_value=[remote])
+    lookup = Mock(return_value=detail)
+    binding = Mock(return_value=None)
+    home.modules.append(SimpleNamespace(get_priority=lambda: 1, get_name=lambda: "影院",
+                                        mediaserver_search=search, mediaserver_item_detail=lookup))
+    monkeypatch.setattr(mediaserver, "get_user_mediaserver_credential", binding)
+    client = home.client
+    local = {"server": library.SERVER}
+    query = {"keyword": film.title, "type": "电影"}
+    assert [row["server"] for row in client.get("search", params=query).json()["data"]] == [library.SERVER, "影院"]
+    assert search.call_count == 1
+    search.reset_mock()
+    assert client.get("search", params={**query, **local}).json()["data"][0]["item_id"] == film.item_id
+    assert client.get("detail", params={**local, "itemid": film.item_id}).json()["data"]["title"] == film.title
+    assert client.post("delete", json={**local, "item_id": film.item_id}).status_code == 400
+    home.user.sub = 999
+    assert client.get("search", params={**query, **local}).json()["data"] == []
+    assert client.get("detail", params={**local, "itemid": film.item_id}).status_code == 404
+    search.assert_not_called()
+    lookup.assert_not_called()
+    binding.assert_not_called()
+    assert client.get("detail", params={"server": "影院", "itemid": film.item_id}).json()["data"]["title"] == "外部电影"
+    assert lookup.call_args.kwargs["server"] == "影院"
+    assert binding.call_count == 1

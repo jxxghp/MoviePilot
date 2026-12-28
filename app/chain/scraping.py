@@ -599,7 +599,8 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             season=season,
             episode=episode,
             target_path=Path(current_fileitem.path),
-            target_storage=storage,
+            # 省略存储即本机，保留原有刷新事件载荷。仅远端需要额外携带具体实例。
+            target_storage=None if storage == "local" else storage,
         ))
 
     @staticmethod
@@ -610,7 +611,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         生成跨批次合并刷新请求的去重键。
 
         :param item: 媒体服务器条目刷新请求
-        :return: 包含媒体类型、标题、年份、目标路径与季集号的去重键
+        :return: 包含媒体类型、标题、年份、存储实例、目标路径与季集号的去重键
         """
         return (
             item.type.value if item.type else "",

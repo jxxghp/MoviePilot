@@ -20,8 +20,10 @@ from app.domain.context import MusicInfo
 from app.domain.title import media_title_initial
 from app.runtime.features import music_enabled
 from app.runtime.log import logger
+from app.schemas.exception import BusinessRejectedError
 from app.schemas.media import normalize_media_source, resolve_media_identity
 from app.schemas.mediaserver import (
+    LOCAL_MEDIA_SERVER,
     MediaServerBrowseIndex,
     MediaServerBrowseIndexEntry,
     MediaServerField,
@@ -133,6 +135,12 @@ def build_media_server_browse_index(
         if len(entries) == 27:
             break
     return MediaServerBrowseIndex(entries=[entries[letter] for letter in sorted(entries)])
+
+
+class MediaServerItemUnavailable(BusinessRejectedError):
+    """
+    当前成员不能访问条目或版本。条目不存在与权限失效使用同一结果，不触发模块故障通知。
+    """
 
 
 class MediaServerQueryError(RuntimeError):
@@ -840,7 +848,7 @@ class MediaLibraryScope:
     """
     一次业务调用的本地目录身份，离开作用域立即失效，不能被异步子任务长期复用。
 
-    :param member: 只保留本机账号编号与管理员标记，不保存令牌和远端凭据
+    :param member: 仅保留本机账号编号、观看记录使用的用户名与管理员标记，不保存令牌和远端凭据
     :param background: 显式后台同步或自动查重任务
     :param library_id: 后台指定的单个目录，其合并组必须一起刷新
     :param refresh: 发布快照前同步复查目录，查重请求复用稳定快照
@@ -848,6 +856,7 @@ class MediaLibraryScope:
     :param progress: 后台任务专用的目录及描述文件进度回调
     :param catalog: 本次操作内惰性创建的只读提供方，避免按集重复扫描
     :param active: 创建者是否仍在作用域内
+    :param page_reader: 由宿主注入的分页查询，不能由外部调用指定
     """
 
     member: Optional[TokenPayload]
@@ -857,6 +866,7 @@ class MediaLibraryScope:
     changed_paths: frozenset[LibraryChangePath] = frozenset()
     catalog: Any = None
     active: bool = True
+    page_reader: Callable[[LocalPageQuery], tuple[list[str], int] | None] | None = None
     progress: Optional[Callable[..., None]] = None
 
 
@@ -874,7 +884,9 @@ def current_library_scope() -> Optional[MediaLibraryScope]:
 @contextmanager
 def media_library_scope(*, member: Optional[TokenPayload] = None, background: bool = False,
                         library_id: Optional[str] = None, refresh: bool = False,
-                        changed_paths: frozenset[LibraryChangePath] = frozenset()) -> Iterator[None]:
+                        changed_paths: frozenset[LibraryChangePath] = frozenset(),
+                        page_reader: Callable[[LocalPageQuery], tuple[list[str], int] | None] | None = None,
+                        ) -> Iterator[None]:
     """
     绑定一个成员请求或后台任务。成员调用内嵌的查重任务沿用原权限，禁止自动提权。
 
@@ -883,21 +895,26 @@ def media_library_scope(*, member: Optional[TokenPayload] = None, background: bo
     :param library_id: 后台单库刷新范围
     :param refresh: 本次是否发布新的目录快照
     :param changed_paths: 需要强制重读文件属性的变更提示
-    :yields: 作用域内标准媒体模块可使用的只读身份
+    :param page_reader: 成员分页时注入的索引查询端口
+    :yields: 作用域内标准媒体模块可使用的身份
     """
     # 上下文被异步复制后，即便原作用域已失效也不能自动提升为后台身份。
     if background and member is None and _LIBRARY_SCOPE.get() is not None:
         yield
         return
-    identity = (TokenPayload(sub=getattr(member, "sub", None), super_user=getattr(member, "super_user", False) is True)
-                if member is not None else None)
+    identity = TokenPayload(
+        sub=getattr(member, "sub", None), username=getattr(member, "username", None),
+        super_user=getattr(member, "super_user", False) is True,
+    ) if member is not None else None
     scope = MediaLibraryScope(identity, background and member is None, library_id, refresh, changed_paths)
+    scope.page_reader = page_reader if identity else None
     token = _LIBRARY_SCOPE.set(scope)
     try:
         yield
     finally:
         scope.active = False
         scope.catalog = None
+        scope.page_reader = None
         _LIBRARY_SCOPE.reset(token)
 
 
@@ -943,6 +960,8 @@ class MediaServerHelper(ServiceBaseHelper[MediaServerConf]):
         有明确身份时合并内建库。远端账号绑定和配置编辑不读取虚拟配置。
         """
         configs = super().get_configs(include_disabled)
+        # 禁用、裁剪或撤权后，不能让同名外部配置接替内建库。
+        configs.pop(LOCAL_MEDIA_SERVER, None)
         for conf in self.builtin_configs():
             if conf.name and (conf.enabled or include_disabled):
                 configs[conf.name] = conf

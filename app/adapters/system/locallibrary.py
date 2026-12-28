@@ -102,12 +102,13 @@ _CONFIG_LOCK = Lock()
 
 class LibraryChange(BaseModel):
     """
-    单库编辑命令。使用读取时的版本防止另一台设备的修改被覆盖。
+    目录编辑与总开关共用一个修订号，防止多设备覆盖配置。
     """
 
     model_config = ConfigDict(extra="forbid")
     revision: str = Field(pattern=r"^[a-f0-9]{64}$", description="原始配置版本")
-    action: Literal["save", "remove", "refresh"] = Field(description="保存、移除目录授权或刷新索引")
+    action: Literal["save", "remove", "refresh", "set_enabled"] = Field(description="保存、移除、刷新或切换本地媒体库")
+    enabled: StrictBool | None = Field(default=None, description="仅切换总开关时提交目标状态")
     id: str = Field(default="", description="已有库的固定标识，新增时留空")
     name: str = Field(default="", max_length=100, description="用户可见的库名")
     root: str = Field(default="", description="存储内绝对路径")
@@ -124,11 +125,19 @@ class LibrarySettings(BaseModel):
     """
 
     revision: str = Field(description="配置版本")
+    enabled: bool = Field(description="管理员设置的总开关，还须配置目录才会启用本地服务")
     folders: list[LocalFolder] = Field(description="已配置的媒体库")
     members: dict[int, str] = Field(description="成员编号与用户名")
     storages: dict[str, str] = Field(default_factory=dict, description="存储实例编号与显示名，不含连接配置")
     storage_types: dict[str, str] = Field(default_factory=dict, description="按编号查询存储提供方图标类型")
     scan: LocalScanStatus = Field(default_factory=LocalScanStatus, description="当前进程最近的扫描状态")
+
+    @property
+    def active(self) -> bool:
+        """
+        只有总开关开启且存在分库时，才允许扫描和提供成员服务。
+        """
+        return self.enabled and bool(self.folders)
 
 
 class StaleLibrarySettings(Exception):
@@ -137,7 +146,7 @@ class StaleLibrarySettings(Exception):
     """
 
 
-def _read_settings(path: Path) -> tuple[str, list[dict[str, Any]]]:
+def _read_settings(path: Path) -> tuple[str, dict[str, Any]]:
     """
     读取配置原文，区分首次创建与损坏的配置，保留未编辑的扩展字段。
     """
@@ -148,7 +157,13 @@ def _read_settings(path: Path) -> tuple[str, list[dict[str, Any]]]:
     except FileNotFoundError:
         data = b"[]"
     try:
-        rows = json.loads(data)
+        document = json.loads(data)
+        if isinstance(document, list):
+            # 旧版数组中已有目录时保持原有可见性。首次配置和空数组默认关闭。
+            document = {"enabled": bool(document), "folders": document}
+        if not isinstance(document, dict) or not isinstance(document.get("enabled"), bool):
+            raise ValueError
+        rows = document.get("folders")
         if not isinstance(rows, list):
             raise ValueError
         ids = {LocalFolder.model_validate(row).id for row in rows}
@@ -156,7 +171,7 @@ def _read_settings(path: Path) -> tuple[str, list[dict[str, Any]]]:
             raise ValueError
     except (ValueError, TypeError) as exc:
         raise ValueError("原有 media-libraries.json 无效，请检查后重试") from exc
-    return hashlib.sha256(data).hexdigest(), rows
+    return hashlib.sha256(data).hexdigest(), document
 
 
 def _validate_root(root: Path, config: Path, others: list[LocalFolder]) -> None:
@@ -212,11 +227,11 @@ def _changed_folder(change: LibraryChange, others: list[LocalFolder], members: d
         raise ValueError("库组仅支持 1 至 48 个英文字母、数字、下划线和短横线") from exc
 
 
-def _save_settings(path: Path, revision: str, rows: list[dict[str, Any]]) -> str:
+def _save_settings(path: Path, revision: str, document: dict[str, Any]) -> str:
     """
     先写入同目录的私有临时文件，再复核版本并原子替换，失败保留原文件。
     """
-    raw = (json.dumps(rows, ensure_ascii=False, indent=2) + "\n").encode()
+    raw = (json.dumps(document, ensure_ascii=False, indent=2) + "\n").encode()
     output = NamedTemporaryFile(dir=path.parent, delete=False)
     temporary = Path(output.name)
     try:
@@ -230,75 +245,112 @@ def _save_settings(path: Path, revision: str, rows: list[dict[str, Any]]) -> str
     return hashlib.sha256(raw).hexdigest()
 
 
+def _edit_settings(document: dict[str, Any], change: LibraryChange, config: Path, members: dict[int, str]) -> None:
+    """
+    一次只修改开关或一个目录。开关操作不访问实际存储，允许在掉盘时停用服务。
+
+    :param document: 已经校验过版本的配置
+    :param change: 本次管理操作
+    :param config: 本机配置路径
+    :param members: 可授权成员
+    """
+    if change.action == "set_enabled":
+        if change.enabled is None or change.id:
+            raise ValueError("请指定本地媒体库总开关状态")
+        document["enabled"] = change.enabled
+        return
+    if change.enabled is not None:
+        raise ValueError("请单独修改本地媒体库总开关")
+    rows = document["folders"]
+    if change.action == "refresh":
+        if not document["enabled"] or not rows:
+            raise ValueError("请先启用本地媒体库并添加目录")
+        selected = [entry for entry in rows if not change.id or entry["id"] == change.id]
+        if not selected:
+            raise StaleLibrarySettings
+        for entry in selected:
+            folder_tree(LocalFolder.model_validate(entry)).invalidate()
+        return
+    index = next((i for i, row in enumerate(rows) if row["id"] == change.id), len(rows))
+    if index == len(rows) and (change.id or change.action == "remove"):
+        raise StaleLibrarySettings
+    if change.action == "remove":
+        rows.pop(index)
+        return
+    others = [LocalFolder.model_validate(row) for i, row in enumerate(rows) if i != index]
+    previous = LocalFolder.model_validate(rows[index]) if index < len(rows) else None
+    folder = _changed_folder(change, others, members, config, previous)
+    if index == len(rows):
+        rows.append({})
+    rows[index].update(folder.model_dump(mode="json"))
+
+
 def library_settings(members: dict[int, str], change: LibraryChange | None = None) -> LibrarySettings:
     """
-    读取或只修改一个媒体库。移除配置不会删除视频、附属文件和观看记录。
+    管理员关闭后仍可管理目录，不清除媒体、入库结果或观看记录。
 
     :param members: 可被授权的本地成员
-    :param change: 管理员提交的单库操作，省略时仅读取
-    :return: 保存后的完整配置及版本
+    :param change: 管理员提交的单项操作，省略时仅读取
+    :return: 完整配置及版本
     """
     config = Path(get_runtime_setting("CONFIG_PATH")).resolve()
     path = config / "media-libraries.json"
     with _CONFIG_LOCK:
-        revision, rows = _read_settings(path)
+        revision, document = _read_settings(path)
         if change:
             if change.revision != revision:
                 raise StaleLibrarySettings
+            _edit_settings(document, change, config, members)
             if change.action != "refresh":
-                index = next((i for i, row in enumerate(rows) if row["id"] == change.id), len(rows))
-                if index == len(rows) and (change.id or change.action == "remove"):
-                    raise StaleLibrarySettings
-                if change.action == "remove":
-                    rows.pop(index)
-                else:
-                    others = [LocalFolder.model_validate(row) for i, row in enumerate(rows) if i != index]
-                    previous = LocalFolder.model_validate(rows[index]) if index < len(rows) else None
-                    folder = _changed_folder(change, others, members, config, previous)
-                    if index == len(rows):
-                        rows.append({})
-                    rows[index].update(folder.model_dump(mode="json"))
-                revision = _save_settings(path, revision, rows)
-            else:
-                # 手动刷新也要识别目录时间未改变的原地 NFO 修改。
-                selected = [entry for entry in rows if not change.id or entry["id"] == change.id]
-                if change.id and not selected:
-                    raise StaleLibrarySettings
-                for entry in selected:
-                    folder = LocalFolder.model_validate(entry)
-                    folder_tree(folder).invalidate()
-            # 快照只存文件，不包含成员授权。授权变更不必让其它分库重新冷启动。
+                revision = _save_settings(path, revision, document)
             _nfo.cache_clear()
-        return LibrarySettings(revision=revision, folders=[LocalFolder.model_validate(row) for row in rows],
-                               members=members)
+        return LibrarySettings(revision=revision, enabled=document["enabled"], folders=document["folders"], members=members)
 
 
 def settings_present() -> bool:
     """
-    区分明确保存的空配置与从未启用的服务。缺少配置文件时不自动清除残留索引。
+    变更队列和成员权限只认已启用的非空配置，不触发目录遍历。后台查重另行严格校验配置。
+    """
+    try:
+        _, document = _read_settings(Path(get_runtime_setting("CONFIG_PATH")) / "media-libraries.json")
+        return bool(document["enabled"] and document["folders"])
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
+def settings_file_exists() -> bool:
+    """
+    区分管理员明确移除全部目录与配置文件丢失，只有前者允许在同步时清理残留入库结果。
     """
     return (Path(get_runtime_setting("CONFIG_PATH")) / "media-libraries.json").is_file()
 
 
-def folders(user_id: int | None, administrator: bool = False) -> list[LocalFolder]:
+def member_folders(user_id: int | None, administrator: bool = False) -> tuple[bool, list[LocalFolder]]:
     """
-    每次请求重新核验目录授权。配置错误时不暴露任何目录。
+    用同一份配置判断是否限制独立文件查询和本成员的目录权限，避免开关切换时两次读取不一致。
 
     :param user_id: 当前成员编号
     :param administrator: 可信登录上下文中的管理员标记
-    :return: 允许浏览的媒体库
+    :return: 是否需要限制未授权的文件查重，以及允许浏览的媒体库
     """
-    if not user_id:
-        return []
     try:
-        raw = json.loads((Path(get_runtime_setting("CONFIG_PATH")) / "media-libraries.json").read_text(encoding="utf-8"))
-        entries = [LocalFolder.model_validate(row, strict=False) for row in raw]
-        if len({entry.id for entry in entries}) != len(entries):
-            return []
-        return [entry for entry in entries if (administrator or user_id in entry.users)
-                and entry.valid_root()]
+        _, document = _read_settings(Path(get_runtime_setting("CONFIG_PATH")) / "media-libraries.json")
+        if not document["enabled"] or not document["folders"]:
+            return False, []
+        if not user_id:
+            return True, []
+        entries = (LocalFolder.model_validate(row) for row in document["folders"])
+        return True, [entry for entry in entries if (administrator or user_id in entry.users) and entry.valid_root()]
     except (ValueError, TypeError, OSError, RuntimeError):
-        return []
+        # 错误的配置不能解除普通成员的文件访问限制。
+        return True, []
+
+
+def folders(user_id: int | None, administrator: bool = False) -> list[LocalFolder]:
+    """
+    每次请求重新核验总开关和成员授权，关闭后旧链接也不能继续取流。
+    """
+    return member_folders(user_id, administrator)[1]
 
 
 def identity(*values: object) -> str:

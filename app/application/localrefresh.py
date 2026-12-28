@@ -124,6 +124,11 @@ class LocalRefreshQueue:
                     return
                 paths, self._paths = self._paths, set()
                 requests, self._requested = self._requested, set()
+            # 入队后总开关可能已关闭，不执行积压的刷新或旧目录的增量任务。
+            if not self._enabled():
+                self.status = LocalScanStatus()
+                retries = 0
+                continue
             try:
                 if requests and self._scan:
                     targets: list[Optional[str]] = [None] if None in requests else sorted(requests, key=str)

@@ -15,7 +15,6 @@ from typing import Any, Literal, Optional
 from urllib.parse import urlencode
 from weakref import ReferenceType, ref
 
-from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 import app.schemas.mediaserver as media
@@ -30,6 +29,7 @@ from app.application.mediaserver import (
     LocalPageQuery,
     MediaLibraryScope,
     MediaServerBrowseName,
+    MediaServerItemUnavailable,
     MediaServerQueryError,
     MusicMediaServerHelper,
     build_media_server_browse_index,
@@ -1080,7 +1080,7 @@ class LocalLibrary:
         if item_id not in self.items:
             item_id = self.aliases.get(item_id, item_id)
         if item_id not in self.items:
-            raise HTTPException(404, "媒体条目不可用")
+            raise MediaServerItemUnavailable("媒体条目不可用")
         return self.items[item_id]
 
     def detail(self, item_id: str) -> media.MediaServerItemDetail:
@@ -1171,7 +1171,7 @@ class LocalLibrary:
             key = version.split("_", 1)[0]
             path = self.paths.get(item_id, {}).get(key)
             if path is None:
-                raise HTTPException(404, "媒体版本不可用")
+                raise MediaServerItemUnavailable("媒体版本不可用")
             self.paths[item_id] = {key: path}
         for source in self.detail(item_id).media_sources:
             if version and version != source.id:
@@ -1180,7 +1180,7 @@ class LocalLibrary:
             folder = self.source_folder(source.id)
             if folder.storage != "local" or files.contained(folder.root, path):
                 return path, source
-        raise HTTPException(404, "媒体版本不可用")
+        raise MediaServerItemUnavailable("媒体版本不可用")
 
     def libraries(self) -> list[media.MediaServerLibrary]:
         """
@@ -1402,9 +1402,17 @@ class LocalLibrary:
         """
         以同一成员和筛选条件生成名称跳转位置，不能跨账号复用。
         """
+        return build_media_server_browse_index([self.browse_names(query)], lambda _: {})
+
+    def browse_names(self, query: media.MediaServerBrowseIndexQuery) -> list[MediaServerBrowseName]:
+        """
+        名称索引与海报页采用相同的过滤和排序，位置从零开始。
+
+        :param query: 成员请求中的分库、筛选条件与排序方向
+        :return: 有权访问的作品及其列表位置
+        """
         rows = self.browse(offset=0, limit=len(self.items), sort_by="name", **query.model_dump()).items
-        names = [MediaServerBrowseName(i, row.item_id, row.title, row.item_type) for i, row in enumerate(rows)]
-        return build_media_server_browse_index([names], lambda _: {})
+        return [MediaServerBrowseName(i, row.item_id, row.title, row.item_type) for i, row in enumerate(rows)]
 
     def filter_options(self, *, library_id: str | None, **_options: Any) -> media.MediaServerFilterOptions:
         """
@@ -1469,7 +1477,8 @@ class LocalCatalog:
         """
         self.scope = scope
         self._view: Optional[LocalLibrary] = None
-        self.configured = files.settings_present()
+        self.configured = False
+        self.clear_empty = False
         self._scans: list[Any] = []
         self.episodes: dict[str, dict[int, dict[int, str]]] = defaultdict(dict)
         self.versions: dict[str, list[str]] = defaultdict(list)
@@ -1479,8 +1488,12 @@ class LocalCatalog:
             if scope.background:
                 settings = files.library_settings({})
                 self.revision = settings.revision
-                self.folders = settings.folders
-                if scope.library_id:
+                self.configured = settings.active
+                self.folders = settings.folders if settings.active else []
+                # 唯一清理路径是管理员明确移除全部目录后执行的全量同步，禁用现有库不能触发清库。
+                self.clear_empty = bool(scope.refresh and not scope.library_id and not settings.folders
+                                        and files.settings_file_exists())
+                if self.folders and scope.library_id:
                     target = next((f for f in self.folders if f.id == scope.library_id), None)
                     if not target:
                         raise ValueError("指定媒体库不存在")
@@ -1489,7 +1502,7 @@ class LocalCatalog:
                 if any(not f.valid_root() for f in self.folders):
                     raise ValueError("目录无效")
             elif scope.member:
-                self.folders = files.folders(scope.member.sub, scope.member.super_user is True)
+                self.configured, self.folders = files.member_folders(scope.member.sub, scope.member.super_user is True)
             else:
                 self.folders = []
         except (OSError, ValueError, RuntimeError) as exc:

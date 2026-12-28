@@ -27,6 +27,32 @@ from app.runtime.log import logger
 from app.runtime.network import site_request_allowed
 from app.runtime.observability import observe_duration, record_metric
 from app.schemas.exception import RateLimitExceededException
+from app.schemas.mediaserver import LOCAL_MEDIA_SERVER
+
+
+def _resolve_module_host(method: str, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> tuple[str | None, bool]:
+    """
+    按方法契约选择独占处理的宿主模块。保留来源即使未启用或无结果，也不允许其他模块接替。
+    查重和统计仍由调用方决定是否传播异常，显式成员操作必须区分业务拒绝与空结果。
+
+    :param method: 当前模块方法名
+    :param args: 按契约顺序提供的位置参数
+    :param kwargs: 调用方传递的关键字参数
+    :return: 限定的宿主模块与是否必须传播异常。没有限定时保持原有聚合规则
+    """
+    contract = get_module_method_contract(method)
+    if contract.family != "media-server":
+        return None, False
+    if method in {"mediaserver_user_library", "mediaserver_member_source"}:
+        return "LocalMediaModule", True
+    server = kwargs.get("server")
+    if "server" not in kwargs and args:
+        parameters = contract.required_parameters + contract.optional_parameters
+        if "server" in parameters and (position := parameters.index("server")) < len(args):
+            server = args[position]
+    if server == LOCAL_MEDIA_SERVER:
+        return "LocalMediaModule", method.startswith("mediaserver_")
+    return None, False
 
 
 class ModuleCatalog(Protocol):
@@ -288,10 +314,15 @@ class ModuleInvocationDispatcher:
         contract = get_module_method_contract(method)
         logger.debug("模块方法契约：%s -> %s", method, contract.family)
         result = None
-        host_module = kwargs.pop("_host_module", None)
+        requested = kwargs.pop("_host_module", None)
+        owner, propagate = _resolve_module_host(method, args, kwargs)
+        host_module = owner or requested
         if host_module is not None:
-            # 已认证 SDK 解析只交给清单指定的宿主 owner，不能先由插件或其他平台接管。
-            return self.execute_system_modules(method, result, *args, strict_errors=strict_errors, _host_module=host_module, **kwargs)
+            # 保留来源与已认证 SDK 解析只交给指定模块，不能先由插件或其他平台接管。
+            return self.execute_system_modules(
+                method, result, *args, strict_errors=strict_errors or propagate,
+                _host_module=host_module, **kwargs,
+            )
         if contract.public_to_plugins:
             with observe_duration(
                 "module.provider.duration", method=method, provider_type="plugin"
@@ -329,6 +360,13 @@ class ModuleInvocationDispatcher:
         contract = get_module_method_contract(method)
         logger.debug("异步模块方法契约：%s -> %s", method, contract.family)
         result = None
+        requested = kwargs.pop("_host_module", None)
+        owner, propagate = _resolve_module_host(method, args, kwargs)
+        host_module = owner or requested
+        if host_module is not None:
+            return await self.async_execute_system_modules(
+                method, result, *args, _host_module=host_module, strict_errors=propagate, **kwargs,
+            )
         if contract.public_to_plugins:
             with observe_duration(
                 "module.provider.duration", method=method, provider_type="plugin"
@@ -691,6 +729,8 @@ class ModuleInvocationDispatcher:
         method: str,
         result: Any,
         *args: Any,
+        strict_errors: bool = False,
+        _host_module: str | None = None,
         **kwargs: Any,
     ) -> Any:
         """
@@ -706,6 +746,8 @@ class ModuleInvocationDispatcher:
         )
         for module in modules:
             module_id = module.__class__.__name__
+            if _host_module is not None and module_id != _host_module:
+                continue
             module_name = self._module_name(module, module_id)
             try:
                 func = getattr(module, method)
@@ -742,6 +784,8 @@ class ModuleInvocationDispatcher:
                     method,
                     **kwargs,
                 )
+                if strict_errors:
+                    raise
             except Exception as err:
                 self._record_timeout(method, "system", err)
                 self._system_error_handler(
@@ -751,6 +795,8 @@ class ModuleInvocationDispatcher:
                     method,
                     **kwargs,
                 )
+                if strict_errors:
+                    raise
         return result
 
     @classmethod

@@ -394,6 +394,7 @@ _METHOD_CONTRACTS = {
             "started_reported",
             "allow_userdata_write",
             "scrobbled",
+            "seq",
         ),
         public_to_plugins=False,
     ),
@@ -420,6 +421,15 @@ _METHOD_CONTRACTS = {
         result_shape=ModuleResultShape.LIST,
         aggregation=ModuleResultAggregation.ORDERED_LIST_MERGE,
         required_parameters=("server",),
+    ),
+    "mediaserver_member_source": ModuleMethodContract(
+        family="media-server",
+        input_contract="TokenPayload",
+        result_contract="tuple[bool, LocalLibrary | None]",
+        aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
+        required_parameters=("user",),
+        optional_parameters=("server", "legacy_item", "children"),
+        public_to_plugins=False,
     ),
     "mediaserver_user_library": ModuleMethodContract(
         family="media-server",
@@ -451,7 +461,7 @@ _METHOD_CONTRACTS = {
         result_shape=ModuleResultShape.LIST,
         aggregation=ModuleResultAggregation.ORDERED_LIST_MERGE,
         required_parameters=("server", "count", "username"),
-        optional_parameters=("query", "user_token", "remote_user_id"),
+        optional_parameters=("query", "user_token", "remote_user_id", "offset"),
     ),
     "mediaserver_latest_images": ModuleMethodContract(
         family="media-server",

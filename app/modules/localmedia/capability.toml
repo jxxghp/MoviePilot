@@ -8,7 +8,7 @@ depends_on = []
 name = "MoviePilot Local"
 type = "mediaserver"
 subtype = "Local"
-priority = 10
+priority = 0
 
 [activation]
 policy = "bootstrap"

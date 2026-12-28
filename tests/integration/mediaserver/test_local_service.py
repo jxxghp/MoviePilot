@@ -105,6 +105,116 @@ def test_standalone_module_discovery_and_gaps(standalone: SimpleNamespace) -> No
     assert not state.dispatcher._system_error_handler.called
 
 
+def test_member_chain_and_http_share_progress(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    真实分发器和隔离数据库下，API、处理链共用成员权限及断点。乱序上报和撤权不能重写观看状态。
+    """
+    from fastapi import HTTPException
+
+    from app.api.dependencies import locallibrary
+    from app.api.endpoints import mediaserver as endpoints
+    from app.application import localwatch
+    from app.application.security.userconfig import UserConfigurationService
+    from app.db.adapters.configuration import TransactionalUserConfigurationRepository
+    from app.db.oper.userconfig import UserConfigOper
+    from app.schemas.exception import BusinessRejectedError
+    from app.schemas.mediaserver import MediaServerPlayedRequest, MediaServerProgressReportRequest
+
+    state, chain, server = standalone, standalone.chain, library.SERVER
+    snapshot = object.__new__(UserConfigOper)
+    snapshot.__init__()
+    repository = TransactionalUserConfigurationRepository(state.sessions, snapshot)
+    repository.load_snapshot()
+    configuration = UserConfigurationService(repository)
+    monkeypatch.setattr(localwatch, "get_configured_user_configuration", lambda: configuration)
+    monkeypatch.setattr(locallibrary, "MediaServerChain", lambda: chain)
+    monkeypatch.setattr(endpoints, "MediaServerChain", lambda: chain)
+    notify = Mock()
+    monkeypatch.setattr(chain, "notify_local_playback", notify)
+    user = TokenPayload(sub=7, username="alice")
+    assert chain.sync_local() == (2, 0)
+    page = endpoints.browse_library(server, userinfo=user, start_index=0, limit=2, favorite_service=None).data
+    assert page.total_count == 1 and page.items[0].title == "电影甲"
+    item_id = page.items[0].item_id
+    view = chain.user_library(user, item_id)
+    source = next(iter(view.paths[item_id]))
+    session = view.history.begin(item_id, source)
+    report = MediaServerProgressReportRequest(
+        server=server, item_id=item_id, play_session_id=session, media_source_id=source,
+        seq=2, position_ms=2100, duration_ms=8000,
+    )
+    assert endpoints.report_progress(report, user).data.reported
+    assert mediaserver.current_library_scope() is None
+    with mediaserver.media_library_scope(member=user):
+        assert chain.browse_items(server, limit=2).items[0].resume_position_ms == 2100
+        assert chain.playing(server)[0].item_id == item_id
+        late = report.model_copy(update={"seq": 1, "position_ms": 100})
+        assert not chain.report_progress_detail(**late.model_dump())["reported"]
+        assert not chain.set_played(server, item_id, played=True, user_token="unrelated")
+        assert chain.report_progress_detail(**report.model_copy(update={"seq": 3, "state": "stopped"}).model_dump())["reported"]
+    assert not endpoints.report_progress(report, user).data.reported
+    assert notify.call_count == 1
+    assert endpoints.set_played(MediaServerPlayedRequest(server=server, item_id=item_id, played=True), user).data
+    with mediaserver.media_library_scope(member=user):
+        assert chain.browse_items(server).items[0].played
+        assert not chain.playing(server)
+    assert not chain.browse_items(server)
+    state.config.write_text("[]")
+    with pytest.raises(HTTPException) as denied:
+        endpoints.report_progress(report, user)
+    assert denied.value.status_code == 404
+    assert mediaserver.current_library_scope() is None
+    with chain.member_scope(user), pytest.raises(mediaserver.MediaServerItemUnavailable):
+        chain.item_detail(server, item_id)
+    assert issubclass(mediaserver.MediaServerItemUnavailable, BusinessRejectedError)
+
+
+@pytest.mark.asyncio
+async def test_member_provider_is_exclusive(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    同编号的其他服务优先级更高时，无权访问、空结果及只读操作仍须限定到模块，外部查询保持原协议。
+    """
+    dispatch = standalone.dispatcher
+    foreign = SimpleNamespace(get_priority=lambda: -1, get_name=lambda: "external",
+                              mediaserver_item_detail=Mock(return_value=None), mediaserver_delete_item=Mock())
+    catalog = dispatch._module_catalog
+    previous = catalog.get_running_modules
+    monkeypatch.setattr(catalog, "get_running_modules", lambda name: (
+        [foreign] if hasattr(foreign, name) else []) + previous(name))
+    plugin = Mock(return_value=None)
+    monkeypatch.setattr(dispatch, "execute_plugin_modules", plugin)
+    assert standalone.chain.item_detail(library.SERVER, "shared") is None
+    assert await dispatch.async_dispatch("mediaserver_item_detail", library.SERVER, "shared") is None
+    assert standalone.chain.delete_item(library.SERVER, "shared") is None
+    foreign.mediaserver_item_detail.assert_not_called()
+    foreign.mediaserver_delete_item.assert_not_called()
+    plugin.assert_not_called()
+    standalone.chain.item_detail("remote", "shared")
+    foreign.mediaserver_item_detail.assert_called_once()
+    monkeypatch.setattr(catalog, "get_running_modules", lambda _method: [foreign])
+    assert standalone.chain.member_source(TokenPayload(sub=7), library.SERVER) == (True, None)
+    assert standalone.chain.item_detail(library.SERVER, "shared") is None
+    foreign.mediaserver_item_detail.assert_called_once()
+
+
+def test_reserved_service_name_never_creates_external_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    内建库停用或没有装载时，外部服务器的同名配置仍不得参与聚合搜索或实例初始化。
+
+    :param monkeypatch: 使用独立的服务目录，避免启动任何真实客户端
+    """
+    from app.modules.emby import EmbyModule
+    from app.runtime.extensions.service import ServiceConfigHelper
+    from app.schemas.system import MediaServerConf
+
+    valid = MediaServerConf(name="cinema", type="emby", enabled=True)
+    reserved = valid.model_copy(update={"name": library.SERVER})
+    monkeypatch.setattr(ServiceConfigHelper, "get_mediaserver_configs", lambda: [valid, reserved])
+    module = object.__new__(EmbyModule)
+    module._service_name = "emby"
+    assert module.get_configs() == {valid.name: valid}
+
+
 def test_member_scope_cannot_escalate(standalone: SimpleNamespace) -> None:
     """
     嵌套任务、空身份、撤权和远端用户名都不能把成员视图切到后台。
@@ -590,8 +700,11 @@ def test_indexed_browse_uses_authorized_page_and_history(standalone: SimpleNames
         engine = db.get_bind()
     event.listen(engine, "before_cursor_execute", observe)
     try:
-        page = state.chain.user_library(member, paged=True).browse_items(
-            start_index=4, limit=2, keyword="TeST_", year=2024, item_type="电影", sort_by="rating", library_id="a")
+        with state.chain.member_scope(member, paged=True):
+            page = state.chain.browse_items(
+                library.SERVER, start_index=4, limit=2, keyword="TeST_", year=2024, item_type="电影",
+                sort_by="rating", library_id="a",
+            )
         assert page.total_count == 10 and [row.title for row in page.items] == ["Test_4", "Test_5"]
         assert len(statements) == 3 and "LIMIT" in statements[-1] and "ORDER BY" in statements[-1]
         assert keys == [[row.item_id for row in page.items]]
@@ -1118,7 +1231,7 @@ def stored_library(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch)
     from app.schemas.system import StorageConf
 
     state = standalone
-    state.config.write_text("[]")
+    state.config.write_text(json.dumps({"enabled": True, "folders": []}))
     stores = {"nas-a": "smb", "cloud-b": "u115", "cloud-c": "alipan"}
     state.accounts = [StorageConf(id=key, type=kind, name=key, config={"private": "hidden"})
                       for key, kind in stores.items()]
@@ -1275,3 +1388,75 @@ def test_storage_ratings_and_account_binding(stored_library: SimpleNamespace) ->
     assert not library.LocalLibrary(member, film, history=False).items
     state.accounts[0].type = "u115"
     assert not library.LocalLibrary(member, history=False).items
+
+
+def test_library_switch_removes_service_and_preserves_index(standalone: SimpleNamespace,
+                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    关停时撤销服务与待执行扫描，保留持久化索引。重启使用原有权限和分库，同时重新校准变动。
+    """
+    from app.api.dependencies import locallibrary as admin
+    from app.application import localrefresh
+
+    state = standalone
+    assert state.chain.sync_local() == (2, 0)
+    jobs = []
+    updated = Mock()
+    scan = Mock(wraps=state.chain.sync_local)
+    queue = localrefresh.LocalRefreshQueue(state.chain.refresh_local_paths, files.settings_present, scan)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    monkeypatch.setattr(localrefresh, "ThreadHelper", lambda: SimpleNamespace(submit=jobs.append))
+    monkeypatch.setattr(localrefresh, "time", SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(admin, "update_local_library_job", updated)
+    queue.request_scan("a")
+    current = admin.manage_libraries({})
+    assert current.scan.state == "queued" and current.enabled
+    off = admin.manage_libraries({}, files.LibraryChange(action="set_enabled", enabled=False, revision=current.revision))
+    assert not off.enabled and not state.chain.local_index_enabled() and not files.settings_present()
+    assert not files.folders(7, True) and not files.folders(8)
+    assert not queue.run_scheduled(scan)
+    jobs.pop()()
+    queue.request([state.root / "Film.mp4"])
+    assert not jobs and not scan.called and updated.call_count == 1
+    with mediaserver.media_library_scope(background=True):
+        assert not state.module.get_instances() and not mediaserver.get_builtin_media_config()
+        assert not state.chain.media_exists(state.film, server=library.SERVER)
+    with mediaserver.media_library_scope(member=TokenPayload(sub=7)):
+        assert not mediaserver.member_library_restricted()
+    assert state.chain.sync_local() is None
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).count() == 2
+    (state.root / "Added.mp4").touch()
+    active = admin.manage_libraries({}, files.LibraryChange(action="set_enabled", enabled=True, revision=off.revision))
+    assert active.folders == current.folders and active.enabled and state.chain.local_index_enabled()
+    assert len(jobs) == 1 and updated.call_count == 2
+    jobs.pop()()
+    scan.assert_called_once_with(None)
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).count() == 3
+
+
+def test_library_switch_empty_does_not_schedule(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    仅打开总开关而未配置目录时不提供入口、扫描或查重，显式关闭可跨目录编辑保持。
+    """
+    from app.api.dependencies import locallibrary as admin
+
+    standalone.config.unlink()
+    scan = Mock()
+    monkeypatch.setattr(admin, "request_local_scan", scan)
+    current = admin.manage_libraries({})
+    assert not current.enabled and not files.settings_present()
+    active = admin.manage_libraries({}, files.LibraryChange(action="set_enabled", enabled=True, revision=current.revision))
+    assert active.enabled and not files.settings_present() and not standalone.chain.local_index_enabled()
+    assert not files.folders(7, True) and not scan.called
+    with mediaserver.media_library_scope(member=TokenPayload(sub=7)):
+        assert not mediaserver.member_library_restricted()
+    off = admin.manage_libraries({}, files.LibraryChange(action="set_enabled", enabled=False, revision=active.revision))
+    config = standalone.config.parent / "config"
+    config.mkdir()
+    standalone.config.rename(config / standalone.config.name)
+    monkeypatch.setattr(files, "get_runtime_setting", lambda _: config)
+    saved = admin.manage_libraries({}, files.LibraryChange(action="save", name="电影", root=str(standalone.root),
+                                                          revision=off.revision))
+    assert not saved.enabled and saved.folders and not files.settings_present() and not scan.called

@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from typing import Any, Optional, Union
 
 from app.application.localrefresh import request_local_refresh
-from app.application.mediaserver import current_library_scope, library_change_path
+from app.application.mediaserver import MediaServerBrowseName, current_library_scope, library_change_path
 from app.domain.context import MediaInfo, MusicInfo
 from app.modules import _ModuleBase
 from app.modules.localmedia.library import LocalCatalog, LocalLibrary, _index
@@ -16,9 +16,15 @@ from app.schemas.mediaserver import (
 )
 from app.schemas.mediaserver import (
     ExistMediaInfo,
+    MediaServerBrowseIndexQuery,
+    MediaServerBrowseItem,
+    MediaServerBrowsePage,
+    MediaServerFilterOptions,
     MediaServerItem,
+    MediaServerItemDetail,
     MediaServerLibrary,
     MediaServerPlayItem,
+    MediaServerProgressReportRequest,
     MediaServerQueryOptions,
     MediaServerSeasonInfo,
     RefreshMediaItem,
@@ -57,9 +63,9 @@ class LocalMediaModule(_ModuleBase):
     @staticmethod
     def get_priority() -> int:
         """
-        本地库仅响应显式指定的宿主请求。
+        聚合搜索优先显示当前成员的内建库，未绑定身份时跳过。
         """
-        return 10
+        return 0
 
     def init_setting(self) -> None:
         """
@@ -111,9 +117,170 @@ class LocalMediaModule(_ModuleBase):
         """
         catalog = cls.get_instance()
         scope = current_library_scope()
-        if not catalog and not (scope and scope.background and scope.catalog.configured):
+        if not catalog and not (scope and scope.background and scope.catalog.clear_empty):
             return None
         return MediaServerConf(name=SERVER, type="local", enabled=bool(catalog))
+
+    @staticmethod
+    def _member_view(server: str | None, credentials: dict[str, Any], *, history: bool = True,
+                     item_id: str | None = None, paged: bool = False) -> LocalLibrary | None:
+        """
+        仅使用本次宿主请求中的成员身份，拒绝以远端账号参数替代本机授权。
+
+        :param server: 指定服务名，聚合搜索时可以为空
+        :param credentials: 标准模块调用携带的可选账号参数
+        :param history: 需要观看状态时才读取成员历史
+        :param item_id: 仅加载该作品，列出子项时应省略
+        :param paged: 列表分页时允许从持久化索引读取本页
+        :return: 本次请求的成员视图，未建立成员作用域时不提供
+        """
+        scope = current_library_scope()
+        if not scope or not scope.member or not scope.member.sub or server not in (None, SERVER):
+            return None
+        if any(credentials.get(key) for key in ("username", "user_token", "remote_user_id")):
+            return None
+        return LocalLibrary(scope.member, item_id, history=history, page_reader=scope.page_reader if paged else None)
+
+    def mediaserver_browse_items(self, server: str, *, start_index: int = 0, limit: int = 30,
+                                 **options: Any) -> MediaServerBrowsePage | None:
+        """
+        按授权和分级进行分页，优先使用已发布的持久化索引。
+
+        :param server: 目标服务器名称
+        :param start_index: 首个结果位置
+        :param limit: 本页条数上限
+        :param options: 标准的筛选、排序和账号参数
+        :return: 当前成员的可见条目页
+        """
+        view = self._member_view(server, options, paged=True)
+        return view.browse_items(start_index=start_index, limit=limit, **options) if view else None
+
+    def mediaserver_browse_names(self, server: str, query: MediaServerBrowseIndexQuery,
+                                 **options: Any) -> list[list[MediaServerBrowseName]] | None:
+        """
+        从与列表相同的成员视图按名称生成跳转位置，避免复用撤权前的索引。
+
+        :param server: 目标服务器名称
+        :param query: 媒体库及筛选条件
+        :param options: 可选远端账号参数
+        :return: 已过滤的有序条目名称
+        """
+        view = self._member_view(server, options)
+        return [view.browse_names(query)] if view else None
+
+    def mediaserver_filter_options(self, server: str, *, library_id: str | None = None,
+                                   **options: Any) -> MediaServerFilterOptions | None:
+        """
+        仅从授权作品收集年份和分类。
+
+        :param server: 目标服务器名称
+        :param library_id: 限定的分库
+        :param options: 可选远端账号参数
+        :return: 与当前目录可见范围一致的筛选项
+        """
+        view = self._member_view(server, options, history=False)
+        return view.filters(library_id) if view else None
+
+    def mediaserver_item_detail(self, server: str, item_id: str, **options: Any) -> MediaServerItemDetail | None:
+        """
+        单条详情按版本复核授权，探测时只接触已获准的来源。
+
+        :param server: 目标服务器名称
+        :param item_id: 请求的条目标识
+        :param options: 可选远端账号参数
+        :return: 合并可见版本后的详情
+        """
+        view = self._member_view(server, options, item_id=item_id)
+        return view.detail(item_id) if view else None
+
+    def mediaserver_seasons(self, server: str, item_id: str, **options: Any) -> list[MediaServerBrowseItem] | None:
+        """
+        从当前可见的分集汇总各季及其观看状态。
+
+        :param server: 目标服务器名称
+        :param item_id: 整剧编号
+        :param options: 可选远端账号参数
+        :return: 已授权的季卡片
+        """
+        view = self._member_view(server, options)
+        return view.seasons(item_id=item_id) if view else None
+
+    def mediaserver_season_episodes(self, server: str, item_id: str, *, season_id: str | None = None,
+                                    season: int | None = None, **options: Any) -> list[MediaServerBrowseItem] | None:
+        """
+        按季标识或季号查询可见分集，兼容特别篇与合并库旧链接。
+
+        :param server: 目标服务器名称
+        :param item_id: 整剧编号
+        :param season_id: 选中的季编号
+        :param season: 可选季号
+        :param options: 可选远端账号参数
+        :return: 按季集号排序的分集
+        """
+        view = self._member_view(server, options)
+        if not view:
+            return None
+        return list(view.season_episodes(item_id=item_id, season_id=season_id, season=season))
+
+    def mediaserver_playing(self, server: str, count: int | None = 12, username: str | None = None,
+                            **options: Any) -> list[MediaServerPlayItem] | None:
+        """
+        从成员有效断点生成继续观看列表。
+
+        :param server: 目标服务器名称
+        :param count: 最大返回数
+        :param username: 外部账号名，内建库不接受
+        :param options: 查询投影与可选凭据
+        :return: 当前成员可见的最近断点
+        """
+        view = self._member_view(server, dict(options, username=username))
+        return view.playing(count=count) if view else None
+
+    def mediaserver_set_played(self, server: str, item_id: str, *, played: bool, user_token: str | None,
+                               **options: Any) -> bool | None:
+        """
+        只为当前登录成员更新单条或整季已看记录。
+
+        :param server: 目标服务器名称
+        :param item_id: 电影、整剧、季或集编号
+        :param played: 新的已看状态
+        :param user_token: 外部账号令牌，内建库不接受
+        :param options: 可选远端账号参数
+        :return: 成功保存后确认，非成员请求不写入
+        """
+        view = self._member_view(server, dict(options, user_token=user_token), history=False)
+        if view is None:
+            return None
+        if not view.history.username:
+            return False
+        view.mark_played(item_id, played)
+        return True
+
+    def mediaserver_report_progress(self, server: str, item_id: str, position_ms: int,
+                                    **options: Any) -> dict[str, Any] | None:
+        """
+        复核条目、版本、播放会话与事件序号。仅接受的事件向宿主返回通知依据。
+
+        :param server: 目标服务器名称
+        :param item_id: 可播放的条目编号
+        :param position_ms: 播放位置，单位为毫秒
+        :param options: 会话、状态、序号等标准上报字段
+        :return: 进度回执及本次已核实的事件数据，非成员请求不写入
+        """
+        view = self._member_view(server, options, item_id=item_id)
+        if view is None:
+            return None
+        if not view.history.username or options.get("allow_userdata_write") is False:
+            return {"reported": False, "mode": "userdata", "userdata_written": False}
+        payload = MediaServerProgressReportRequest.model_validate({
+            **{key: value for key, value in options.items() if key in MediaServerProgressReportRequest.model_fields},
+            "server": server, "item_id": item_id, "position_ms": position_ms,
+        })
+        accepted = view.report(payload)
+        result: dict[str, Any] = {"reported": accepted, "mode": "userdata", "userdata_written": accepted}
+        if accepted and payload.state != "playing":
+            result["playback_event"] = (view.require(item_id), payload)
+        return result
 
     def mediaserver_librarys(
         self, server: str, username: Optional[str] = None, hidden: bool = False, *,
@@ -126,6 +293,8 @@ class LocalMediaModule(_ModuleBase):
         del hidden, query
         if username or user_token or remote_user_id:
             return None
+        if view := self._member_view(server, {}, history=False):
+            return view.libraries()
         catalog = self.get_instance(server)
         return catalog.view.libraries() if catalog else None
 
@@ -179,21 +348,25 @@ class LocalMediaModule(_ModuleBase):
 
     def mediaserver_latest(self, server: Optional[str], count: Optional[int] = 20, username: Optional[str] = None, *,
                            query: Optional[MediaServerQueryOptions] = None, user_token: Optional[str] = None,
-                           remote_user_id: Optional[str] = None) -> Optional[list[MediaServerPlayItem]]:
+                           remote_user_id: Optional[str] = None, offset: int = 0) -> Optional[list[MediaServerPlayItem]]:
         """
         按显式作用域返回最新条目，不接受远程账号或插件提供的用户名代替授权。
         """
         del query
         if username or user_token or remote_user_id:
             return None
+        if view := self._member_view(server, {}):
+            return view.home(count or 20, offset=max(0, offset))
         catalog = self.get_instance(server)
-        return catalog.view.home(count or 20) if catalog else None
+        return catalog.view.home(count or 20, offset=max(0, offset)) if catalog else None
 
     def mediaserver_search(self, keyword: str, types: list[str], limit: int, server: Optional[str] = None,
                            library_id: Optional[str] = None) -> Optional[list[MediaServerPlayItem]]:
         """
         标准搜索与成员浏览共享条目范围及媒体类型过滤。
         """
+        if view := self._member_view(server, {}):
+            return view.search_library(keyword, types, limit, library_id=library_id)
         catalog = self.get_instance(server)
         return catalog.view.search_library(keyword, types, limit, library_id=library_id) if catalog else None
 
@@ -243,6 +416,29 @@ class LocalMediaModule(_ModuleBase):
         del itemid, query
         catalog = self.get_instance(server)
         return catalog.exists(mediainfo, strict=raise_on_query_failure) if catalog else None
+
+    @staticmethod
+    def mediaserver_member_source(user: TokenPayload, server: str | None = None, *,
+                                  legacy_item: str | None = None, children: bool = False,
+                                  ) -> tuple[bool, LocalLibrary | None]:
+        """
+        统一判断请求是否由内建媒体库处理。明确指定时即使库已关闭，也不能回退到外部同名服务。
+        旧链接未指定服务时只按当前成员可见的编号与历史别名匹配。
+
+        :param user: 已核验的本机成员
+        :param server: 客户端明确指定的服务名
+        :param legacy_item: 未携带服务名的旧链接中的条目编号
+        :param children: 是否还需加载子项以供选集
+        :return: 是否归本模块处理及可供当前请求复用的视图
+        """
+        if server:
+            return server == SERVER, None
+        if not legacy_item or not getattr(user, "sub", None):
+            return False, None
+        view = LocalLibrary(user, None if children else legacy_item, history=False)
+        if view.aliases.get(legacy_item, legacy_item) in view.items:
+            return True, view
+        return False, None
 
     def mediaserver_user_library(self, user: TokenPayload, item_id: str | None = None,
                                  history: bool = True, page_reader: Any = None) -> LocalLibrary:
