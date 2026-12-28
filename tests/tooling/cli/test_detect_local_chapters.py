@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.adapters.system import locallibrary as files
-from app.api.dependencies import locallibrary as library
+from app.modules.localmedia import library
 from scripts import detect_local_chapters as tool
 
 

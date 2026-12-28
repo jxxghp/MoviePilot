@@ -25,6 +25,10 @@
         "name": "Emby",
         "description": "媒體伺服器適配器：同步 Emby 媒體庫並執行重新整理、播放等操作。"
       },
+      "LocalMediaModule": {
+        "name": "本地媒體庫",
+        "description": "內建本地媒體庫：直接瀏覽、播放與續看伺服器授權目錄中的影視檔案。"
+      },
       "FanartModule": {
         "name": "Fanart",
         "description": "媒體刮削時補充 Fanart.tv 海報、背景和藝術圖。"

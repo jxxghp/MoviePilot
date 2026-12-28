@@ -245,6 +245,7 @@ SCHEMA_EXPORTS = {
     'LLMProviderInfo': ('app.schemas.llm', 'LLMProviderInfo'),
     'LLMServerToolCapability': ('app.schemas.llm', 'LLMServerToolCapability'),
     'LLMTestResult': ('app.schemas.llm', 'LLMTestResult'),
+    'LOCAL_MEDIA_SERVER': ('app.schemas.mediaserver', 'LOCAL_MEDIA_SERVER'),
     'LimitException': ('app.schemas.exception', 'LimitException'),
     'List': ('app.schemas.workflow', 'List'),
     'Literal': ('app.schemas.mcp', 'Literal'),

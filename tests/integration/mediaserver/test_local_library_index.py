@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.adapters.system import locallibrary as files
-from app.api.dependencies import locallibrary as library
+from app.modules.localmedia import library
 from app.schemas.token import TokenPayload
 
 
@@ -193,7 +193,7 @@ def test_calibration_and_parent_art(catalog: SimpleNamespace) -> None:
     poster = catalog.root / "poster.jpg"
     poster.touch()
     catalog.minute += 1
-    assert len(library.LocalLibrary(catalog.first, history=False).art) == 2
+    assert len(library.LocalLibrary(catalog.first, history=False).art) == 3
     poster.unlink()
     catalog.minute += 1
     assert not library.LocalLibrary(catalog.first, history=False).art
@@ -204,3 +204,60 @@ def test_calibration_and_parent_art(catalog: SimpleNamespace) -> None:
     updated = library.LocalLibrary(catalog.second, history=False)
     assert updated.items[episode_id].title == "已经更新"
     assert original.items[episode_id].title == "旧标题"
+
+
+def test_large_library_cache_and_forced_refresh(catalog: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """进程重启后复用有效快照，损坏缓存重新枚举，管理员强制刷新可获取原地更新。"""
+    monkeypatch.setattr(files, "_LARGE_TREE", 1)
+    (catalog.root / "A.mp4").touch()
+    nfo = catalog.root / "A.nfo"
+    nfo.write_text("<movie><title>旧</title><mpaa>R</mpaa></movie>")
+    first = library.LocalLibrary(catalog.first, history=False)
+    directory_cache = files._cache_file(catalog.root, "directories-v1")
+    assert directory_cache.is_file()
+    assert "mpaa" not in files._cache_file(catalog.root, "nfo-v1").read_text()
+    files.scan.cache_clear()
+    files._nfo.cache_clear()
+    library._index.cache_clear()
+    read = Mock(wraps=files._read_directory)
+    monkeypatch.setattr(files, "_read_directory", read)
+    assert library.LocalLibrary(catalog.second, history=False).items == first.items
+    assert not read.called
+    data = json.loads(directory_cache.read_bytes())
+    data[files.identity(str(catalog.root))][2]["../escape.mkv"] = 0
+    directory_cache.write_text(json.dumps(data))
+    files.scan.cache_clear()
+    assert library.LocalLibrary(catalog.first, history=False).items == first.items
+    assert read.call_count == 1
+    nfo.write_text("<movie><title>新标题</title></movie>")
+    settings = files.library_settings({})
+    files.library_settings({}, files.LibraryChange(action="refresh", revision=settings.revision))
+    updated = library.LocalLibrary(catalog.first, history=False)
+    assert [item.title for item in updated.items.values()] == ["新标题"]
+
+
+def test_disc_and_show_sidecars(catalog: SimpleNamespace) -> None:
+    """只展示一张蓝光主片卡片，季海报、整剧海报和剧名取自对应目录。"""
+    disc = catalog.root / "电影 (2025)"
+    clip = disc / "BDMV" / "STREAM"
+    clip.mkdir(parents=True)
+    (clip / "00001.m2ts").write_bytes(b"1")
+    (clip / "00002.m2ts").write_bytes(b"main")
+    (disc / "poster.jpg").touch()
+    (disc / "movie.nfo").write_text("<movie><title>蓝光电影</title></movie>")
+    show = catalog.root / "TV"
+    season = show / "Season 1"
+    season.mkdir(parents=True)
+    (season / "Original.S01E01.mp4").touch()
+    (show / "tvshow.nfo").write_text("<tvshow><title>本地剧名</title><year>2025</year></tvshow>")
+    (show / "poster.jpg").touch()
+    (show / "season01-poster.jpg").touch()
+    view = library.LocalLibrary(catalog.first, history=False)
+    items = {item.item_type: item for item in view.items.values()}
+    assert len(view.items) == 4
+    movie = items["Movie"]
+    assert movie.title == "蓝光电影" and view.art[movie.item_id] == disc / "poster.jpg"
+    assert list(view.paths[movie.item_id].values()) == [clip / "00002.m2ts"]
+    assert items["Series"].title == "本地剧名" and str(items["Series"].year) == "2025"
+    assert view.art[items["Series"].item_id] == show / "poster.jpg"
+    assert view.art[items["Season"].item_id] == show / "season01-poster.jpg"

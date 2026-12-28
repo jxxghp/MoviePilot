@@ -54,6 +54,15 @@ class MediaServerChain(ChainBase):
     媒体服务器处理链
     """
 
+    def user_library(self, user: Any, item_id: str | None = None, *, history: bool = True) -> Any:
+        """
+        由宿主模块创建当前请求的目录视图，成员身份不经过插件分发。
+        """
+        return self.run_module_strict(
+            "mediaserver_user_library", user=user, item_id=item_id, history=history,
+            _host_module="LocalMediaModule",
+        )
+
     @staticmethod
     def _sign_image_url(url: Optional[str]) -> Optional[str]:
         """

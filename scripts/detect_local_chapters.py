@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Optional
 
 from app.adapters.system import locallibrary as files
-from app.api.dependencies.locallibrary import LocalLibrary
+from app.modules.localmedia.library import LocalLibrary
 from app.runtime.settings import get_runtime_setting
 from app.schemas.token import TokenPayload
 

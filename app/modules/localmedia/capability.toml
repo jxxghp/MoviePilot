@@ -1,0 +1,15 @@
+schema_version = 1
+id = "LocalMediaModule"
+kind = "host_module"
+entrypoint = "app.modules.localmedia:LocalMediaModule"
+depends_on = []
+
+[metadata]
+name = "MoviePilot Local"
+type = "mediaserver"
+subtype = "Local"
+priority = 10
+
+[activation]
+policy = "bootstrap"
+watch = []

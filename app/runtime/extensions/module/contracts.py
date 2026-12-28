@@ -421,6 +421,15 @@ _METHOD_CONTRACTS = {
         aggregation=ModuleResultAggregation.ORDERED_LIST_MERGE,
         required_parameters=("server",),
     ),
+    "mediaserver_user_library": ModuleMethodContract(
+        family="media-server",
+        input_contract="TokenPayload",
+        result_contract="LocalLibrary",
+        aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
+        required_parameters=("user",),
+        optional_parameters=("item_id", "history"),
+        public_to_plugins=False,
+    ),
     "mediaserver_image_cookies": ModuleMethodContract(
         family="media-server",
         input_contract="MediaServerImageCookiesRequest",

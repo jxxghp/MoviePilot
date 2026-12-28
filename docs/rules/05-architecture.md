@@ -147,6 +147,8 @@ analysis cache; startup injects it.
 
 ### Module and Agent Layer
 
+- `app/modules/localmedia/` owns request-scoped local library browsing, version grouping and playback authorization. Only the host may dispatch `mediaserver_user_library`. The API owns HTTP resource responses, the system adapter owns files and FFmpeg, and member watch history remains in `app/application/localwatch.py`.
+
 - `app/modules/` implementations must not import other modules or chains
   directly — cross-module coordination belongs in a chain, and shared value
   types live in `app/schemas` (such as `MediaServerField` and

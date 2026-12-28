@@ -24,8 +24,8 @@ from sqlalchemy import Connection, NullPool, create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.adapters.system import locallibrary as files
-from app.api.dependencies.locallibrary import LocalLibrary
 from app.db.engine import _sync_postgresql_driver
+from app.modules.localmedia.library import LocalLibrary
 from app.runtime.settings import get_runtime_setting
 from app.schemas.mediaserver import MediaServerItemDetail
 from app.schemas.token import TokenPayload

@@ -15,10 +15,10 @@ from sqlalchemy import URL, Engine, MetaData, create_engine, text
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.adapters.system import locallibrary as files
-from app.api.dependencies import locallibrary as library
 from app.db.engine import _sync_postgresql_driver
 from app.db.models.user import User
 from app.db.models.userconfig import UserConfig
+from app.modules.localmedia import library
 from scripts import migrate_local_watch as tool
 
 

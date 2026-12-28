@@ -262,6 +262,9 @@ def module_manager_harness(
     config_values = {"Notifications": []}
 
     def get_config(_self, key=None):
+        """
+        从隔离的配置映射中读取指定键或完整快照。
+        """
         key_value = getattr(key, "value", key)
         if key_value is None:
             return dict(config_values)
@@ -990,7 +993,8 @@ from app.runtime.extensions.module.adapter import (
 
 registry = build_host_module_registry()
 specs = registry.list_specs()
-assert len(specs) == 42
+assert len(specs) == 43
+assert "LocalMediaModule" in {spec.id for spec in specs}
 
 adapter = HostModuleAdapter()
 lifecycle_events = []
@@ -1041,7 +1045,8 @@ from app.schemas.types import EventType
 
 registry = build_host_module_registry()
 specs = registry.list_specs()
-assert len(specs) == 42
+assert len(specs) == 43
+assert "LocalMediaModule" in {spec.id for spec in specs}
 spec_by_id = {spec.id: spec for spec in specs}
 
 events = {spec.id: [] for spec in specs}
@@ -1213,7 +1218,8 @@ from app.runtime.extensions.module.adapter import (
 
 registry = build_host_module_registry()
 specs = registry.list_specs()
-assert len(specs) == 42
+assert len(specs) == 43
+assert "LocalMediaModule" in {spec.id for spec in specs}
 configured_specs = tuple(
     spec for spec in specs
     if spec.activation is ActivationPolicy.WHEN_CONFIGURED
@@ -1322,12 +1328,12 @@ from app.application.module import configure_module_runtime
 configure_module_runtime(lambda: ModuleManager())
 
 manager = ModuleManager()
-assert len(manager.list_specs()) == 42
+assert len(manager.list_specs()) == 43
 assert manager.get_specs() == manager.list_specs()
 
 from app.api.endpoints.module import modulelist
 response = modulelist(None)
-assert len(response.data["modules"]) == 17
+assert len(response.data["modules"]) == 18
 
 switchable_ids = {spec.id for spec in manager.list_switchable_specs()}
 assert {
@@ -1453,7 +1459,7 @@ from app.runtime.extensions.module.manager import ModuleManager
 
 manager = ModuleManager()
 modules = manager.get_modules()
-assert len(modules) == len(manager.list_specs()) == 42
+assert len(modules) == len(manager.list_specs()) == 43
 for spec in manager.list_specs():
     implementation = modules[spec.id]
     assert implementation.get_name() == spec.metadata["name"]

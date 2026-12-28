@@ -793,6 +793,8 @@ class MediaServerType(Enum):
     Ugreen = "Ugreen"
     # Navidrome 音乐服务器
     Navidrome = "Navidrome"
+    # 当前实例按成员授权的目录
+    Local = "Local"
     # Vyo 媒体服务
     Vyo = "Vyo"
 

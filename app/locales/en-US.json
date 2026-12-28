@@ -25,6 +25,10 @@
         "name": "Emby",
         "description": "Media-server adapter that synchronizes Emby libraries and runs refresh or playback actions."
       },
+      "LocalMediaModule": {
+        "name": "Local Media Library",
+        "description": "Built-in local media library for browsing, streaming, and resuming authorized server media folders."
+      },
       "FanartModule": {
         "name": "Fanart",
         "description": "Adds Fanart.tv posters, backdrops, and artwork during media scraping."

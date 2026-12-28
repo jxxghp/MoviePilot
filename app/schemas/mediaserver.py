@@ -897,3 +897,7 @@ class MediaServerPlayItem(BaseModel):
     server_type: Optional[str] = Field(default=None, description="媒体服务器类型：emby、jellyfin、plex 等")
     use_cookies: Optional[bool] = Field(default=None, description="飞牛的图片需要Cookies")
     favorite: Optional[bool] = Field(default=None, description="当前 MoviePilot 用户是否已收藏该条目")
+
+
+# 跨端持久化的本地库服务器名，不用于识别外部服务器的品牌。
+LOCAL_MEDIA_SERVER = "MoviePilot Local"
