@@ -94,6 +94,7 @@ def test_load_snapshot_publishes_complete_dictionary(monkeypatch):
     release = threading.Event()
 
     def load_new_snapshot(_db):
+        """在新配置就绪前阻塞加载，检查读者可见的快照。"""
         entered.set()
         release.wait(1)
         return [SimpleNamespace(username="alice", key="theme", value="new")]
@@ -381,3 +382,44 @@ def test_get_many_only_copies_selected_user_keys(monkeypatch: pytest.MonkeyPatch
     assert service.get_many("second", keys) == {"LibraryWatch.1": {"position": 71}}
     assert service.get_many("", keys) == snapshot.get_many("", keys) == {}
     assert service.get_many("first", set()) == {}
+
+
+def test_batch_validation_precedes_repository_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    空批次直接返回，非法成员或末项无效时不能先提交前面的观看记录。
+    """
+    repository, _ = _fresh_repository()
+    service = UserConfigurationService(repository)
+    monkeypatch.setattr(repository, "upsert_many", lambda *_: pytest.fail("校验完成前不应打开写事务"))
+    first = {"LibraryWatch.1": {"played": True}}
+    service.upsert_many("viewer", {})
+    with pytest.raises(ValueError, match="用户名"):
+        service.upsert_many("", first)
+    with pytest.raises(ValueError, match="非空配置"):
+        service.upsert_many("viewer", {**first, "": {"played": True}})
+    with pytest.raises(ValueError, match="非空配置"):
+        service.upsert_many("viewer", {**first, "LibraryWatch.2": {}})
+
+
+def test_batch_publish_failure_reloads_all_committed_values(db, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    一次标记多集同时覆盖断点和新增记录，提交后发布失败时按数据库恢复整批快照。
+    """
+    db.watermark(UserConfig)
+    username = "batch-viewer"
+    _add_users(db, username)
+    repository, snapshot = _fresh_repository()
+    service = UserConfigurationService(repository)
+    service.set(username, "LibraryWatch.1", {"position": 42})
+    values = {"LibraryWatch.1": {"played": True}, "LibraryWatch.2": {"played": True}}
+
+    def fail_publish(_username, _values) -> None:
+        """模拟批量提交成功后无法发布内存快照。"""
+        raise RuntimeError("批量发布失败")
+
+    monkeypatch.setattr(snapshot, "publish_many", fail_publish)
+    with pytest.raises(RuntimeError, match="批量发布失败"):
+        service.upsert_many(username, values)
+    assert service.get_many(username, set(values)) == values
+    for key, value in values.items():
+        assert UserConfig.get_by_key(db.session, username=username, key=key).value == value
