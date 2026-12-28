@@ -5,7 +5,7 @@
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 
 from app.application.configuration import get_configured_system_config
-from app.application.mediaserver import MEDIA_SERVER_EXISTENCE_QUERY, MediaServerHelper
+from app.application.mediaserver import MEDIA_SERVER_EXISTENCE_QUERY, MediaServerHelper, member_library_restricted
 from app.application.site.sites import SitesHelper  # pylint: disable=import-error,no-name-in-module
 from app.application.subscription.contract import (
     SubscriptionIdentity,
@@ -399,7 +399,8 @@ class SubscribeQueryOwner(_SubscribeOwnerBase):
             return subscribe_info
 
         mediainfo = self._resolve_subscribe_files_mediainfo(subscribe, meta)
-        self._append_subscribe_library_files(subscribe, mediainfo, episodes, is_tv=is_tv)
+        if not member_library_restricted():
+            self._append_subscribe_library_files(subscribe, mediainfo, episodes, is_tv=is_tv)
         self._append_subscribe_media_servers(subscribe, mediainfo, episodes)
 
         subscribe_info.subscribe = _public_subscribe_view(subscribe)

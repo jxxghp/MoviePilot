@@ -8,6 +8,7 @@ from app.application.mediaserver import (
     MEDIA_SERVER_EXISTENCE_QUERY,
     MediaServerQueryError,
     get_mediaserver_configs,
+    member_library_restricted,
 )
 from app.chain.download.contract import _DownloadOwnerBase
 from app.chain.media import MediaChain
@@ -18,7 +19,7 @@ from app.domain.context import (
 from app.domain.meta.metabase import MetaBase
 from app.runtime.log import logger
 from app.schemas.media import build_media_key, resolve_media_identity
-from app.schemas.mediaserver import ExistMediaInfo, NotExistMediaInfo
+from app.schemas.mediaserver import LOCAL_MEDIA_SERVER, ExistMediaInfo, NotExistMediaInfo
 from app.schemas.types import (
     MediaSource,
     MediaType,
@@ -165,6 +166,17 @@ class DownloadExistenceOwner(_DownloadOwnerBase):
                 logger.debug(f"媒体库中已存在部分剧集，缺失：{no_exists}")
             return bool(exists_tvs) and not no_exists, no_exists
 
+    def existing_media(self, mediainfo: MediaInfo) -> Optional[ExistMediaInfo]:
+        """
+        逐服务器合并可见集号，供详情、工作流与订阅使用同一查重口径。
+        """
+        source, identity = resolve_media_identity(media=mediainfo)
+        return self._media_exists_with_server_cache(
+            mediainfo, {"mtype": mediainfo.type.value if mediainfo.type else "", "title": mediainfo.title,
+                        "year": mediainfo.year, "media_source": source, "media_id": identity, "season": mediainfo.season},
+            raise_on_query_failure=True,
+        )
+
     def _media_exists_with_server_cache(
         self,
         mediainfo: MediaInfo,
@@ -184,6 +196,8 @@ class DownloadExistenceOwner(_DownloadOwnerBase):
         """
         server_names = [str(config.name) for config in get_mediaserver_configs() if config.name]
         if not server_names:
+            if member_library_restricted():
+                return None
             itemid = self.media_server_repository.get_item_id(**query)
             return self.media_exists(
                 mediainfo=mediainfo, itemid=itemid, query=MEDIA_SERVER_EXISTENCE_QUERY,
@@ -200,7 +214,7 @@ class DownloadExistenceOwner(_DownloadOwnerBase):
             try:
                 exists = self.media_exists(
                     mediainfo=mediainfo, itemid=itemid, server=server, query=MEDIA_SERVER_EXISTENCE_QUERY,
-                    raise_on_query_failure=raise_on_query_failure,
+                    raise_on_query_failure=raise_on_query_failure or server == LOCAL_MEDIA_SERVER,
                 )
             except MediaServerQueryError:
                 # 收集失败并继续查询其余服务器；严格口径不能据部分结果推断缺集。
@@ -212,7 +226,7 @@ class DownloadExistenceOwner(_DownloadOwnerBase):
                 combined = combined or exists
                 for season, episodes in (exists.seasons or {}).items():
                     seasons.setdefault(season, set()).update(episodes)
-        if failed_servers and raise_on_query_failure:
+        if failed_servers and (raise_on_query_failure or LOCAL_MEDIA_SERVER in failed_servers):
             raise MediaServerQueryError(
                 f"媒体库查询失败，未能确认 {mediainfo.title_year} 是否已入库：{', '.join(failed_servers)}"
             )

@@ -14,14 +14,19 @@ from fastapi.responses import StreamingResponse
 import app.schemas.mediaserver as media
 from app.adapters.mediastream import (
     _file_stream_response,
+    _find_lyrics_path,
     _find_subtitle_path,
     _remote_stream_response,
     _stream_source,
     _subtitle_tracks,
 )
 from app.adapters.system import locallibrary as files
+from app.api.principal import ApiPrincipal
 from app.application.danmaku import is_danmaku_enabled
+from app.application.localrefresh import local_scan_status, request_local_scan
+from app.application.subscription.cards import LibraryCandidate
 from app.chain.mediaserver import MediaServerChain
+from app.runtime.thread import ThreadHelper
 from app.schemas.token import TokenPayload
 
 LibraryChange = files.LibraryChange
@@ -30,7 +35,7 @@ LibrarySettings = files.LibrarySettings
 
 def manage_libraries(members: dict[int, str], change: LibraryChange | None = None) -> LibrarySettings:
     """
-    管理端变更按版本提交。刷新只清除可重建的目录缓存，不移除用户数据。
+    管理端变更按版本提交，成功后异步校准对应索引，不移除媒体或用户数据。
     """
     try:
         result = files.library_settings(members, change)
@@ -40,6 +45,10 @@ def manage_libraries(members: dict[int, str], change: LibraryChange | None = Non
         raise HTTPException(422, str(exc)) from exc
     except OSError as exc:
         raise HTTPException(503, "请检查媒体库配置文件的读写权限") from exc
+    if change:
+        result.scan = request_local_scan(change.id or None if change.action == "refresh" else None)
+    else:
+        result.scan = local_scan_status()
     return result
 
 
@@ -47,14 +56,47 @@ SERVER = media.LOCAL_MEDIA_SERVER
 _TYPE = "local"
 
 
-def account_library(user: TokenPayload, item_id: str | None = None, *, history: bool = True) -> Any:
+def account_library(user: TokenPayload, item_id: str | None = None, *, history: bool = True, paged: bool = False) -> Any:
     """
     获取成员视图。宿主不可用时拒绝请求，不能回退到同名外部服务器。
     """
-    view = MediaServerChain().user_library(user, item_id, history=history)
+    view = MediaServerChain().user_library(user, item_id, history=history, paged=paged)
     if view is None:
         raise HTTPException(503, "本地媒体库未就绪")
     return view
+
+
+def member_token(principal: ApiPrincipal) -> TokenPayload:
+    """
+    仅从已认证主体提取本机身份。缺少主键的旧调用不获得目录授权。
+    """
+    return TokenPayload(sub=getattr(principal, "id", None), super_user=principal.is_superuser is True)
+
+
+async def member_candidates(user: TokenPayload, ids: set[str], titles: set[str]) -> list[LibraryCandidate]:
+    """
+    一批卡片只加载一次成员视图，逐版本分级后再计算季集。后台缓存不得作为成员授权依据。
+    """
+    if not getattr(user, "sub", None):
+        return []
+
+    def read() -> list[LibraryCandidate]:
+        """
+        在线程池执行配置和目录读取，不阻塞 API 事件循环。
+        """
+        if not available(user):
+            return []
+        view = account_library(user, history=False)
+        seasons: dict[str, set[str]] = {}
+        for row in view.items.values():
+            if row.item_type == "Season" and row.series_id:
+                seasons.setdefault(row.series_id, set()).add(str(row.season_number))
+        return [LibraryCandidate(str(row.media_source) if row.media_source else None, row.media_id, row.title,
+                                 str(row.year) if row.year else None, row.media_type, SERVER, row.item_id,
+                                 frozenset(seasons.get(row.item_id, ())))
+                for row in view.items.values() if not row.parent_id and (row.media_id in ids or row.title in titles)]
+
+    return await ThreadHelper().run(read)
 
 
 class LocalStream:
@@ -82,11 +124,13 @@ class LocalStream:
         item_id = item.item_id
         query = {"itemid": item_id, "server": SERVER, "media_source_id": source.id}
         url = str(request.url_for("stream_item_content").include_query_params(**query))
-        subtitles = [] if source.id in self.view.burns else _subtitle_tracks(item_id, path, request, SERVER)
+        audio = item.item_type == "Audio"
+        lyrics = str(request.url_for("stream_item_lyrics").include_query_params(**query)) if audio and _find_lyrics_path(path) else None
+        subtitles = [] if audio or source.id in self.view.burns else _subtitle_tracks(item_id, path, request, SERVER)
         for track in subtitles:
             track.url = str(request.url_for("stream_item_subtitle").include_query_params(**query, subtitle_id=track.subtitle_id))
         chapters = [chapter.model_copy(update={"preview_only": False}) for chapter in source.chapters]
-        if source.duration_ms and not chapters:
+        if not audio and source.duration_ms and not chapters:
             step = max(60000, source.duration_ms // 100)
             chapters = [
                 media.MediaServerChapter(start_ms=ms, title=f"预览 {ms // 60000} 分钟", preview_only=True)
@@ -102,7 +146,8 @@ class LocalStream:
             resume_position_ms=item.resume_position_ms, play_session_id=self.view.history.begin(item_id, source.id),
             playback_routes=[media.MediaServerPlaybackRoute(kind="mp_proxy", url=url, requires_same_origin_auth=True)],
             subtitles=subtitles, content_url=url, chapters=chapters, progress_sync_mode="userdata",
-            danmaku_enabled=is_danmaku_enabled(),
+            media_type="audio" if audio else "video", artist=item.artist, album=item.album, lyrics_url=lyrics,
+            danmaku_enabled=not audio and is_danmaku_enabled(),
             series_name=item.series_name, season_number=item.season_number, episode_number=item.episode_number,
             year=parsed_year, tmdb_id=parsed_tmdb_id,
         )

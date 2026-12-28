@@ -29,6 +29,42 @@
         "reason": "下载文件删除事件由 DownloadChain 处理关联状态清理。"
       },
       {
+        "caller": "app.chain.mediaserver",
+        "dynamic": false,
+        "events": [
+          "EventType.AudioTransferComplete"
+        ],
+        "fingerprint": "6a8456ccf5466baf1b38b5a69689b736fcf997176af0a88f6c24778c4ce0ab02",
+        "handler": "MediaServerChain.refresh_after_audio_transfer",
+        "invalid": false,
+        "method": "register",
+        "priority": "<default>",
+        "qualname": "MediaServerChain",
+        "receiver_kind": "canonical_singleton",
+        "registration_kind": "decorator",
+        "classification": "approved_static_registration",
+        "owner": "app.chain.mediaserver",
+        "reason": "音乐功能启用时将音乐整理结果交给同一刷新队列，关闭时不访问音乐目录。"
+      },
+      {
+        "caller": "app.chain.mediaserver",
+        "dynamic": false,
+        "events": [
+          "EventType.TransferComplete"
+        ],
+        "fingerprint": "ba45087277b44ebea3023782cb81f0637836cee5c6c37fdca2bfd8f49cc6802f",
+        "handler": "MediaServerChain.refresh_after_transfer",
+        "invalid": false,
+        "method": "register",
+        "priority": "<default>",
+        "qualname": "MediaServerChain",
+        "receiver_kind": "canonical_singleton",
+        "registration_kind": "decorator",
+        "classification": "approved_static_registration",
+        "owner": "app.chain.mediaserver",
+        "reason": "视频整理成功后按源和目标路径合并本地索引刷新任务，仅检查已配置的本地分库。"
+      },
+      {
         "caller": "app.chain.scraping",
         "qualname": "ScrapingChain",
         "method": "register",

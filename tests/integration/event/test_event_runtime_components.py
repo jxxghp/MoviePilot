@@ -353,6 +353,7 @@ def test_all_decorated_host_handler_classes_have_explicit_factories() -> None:
     assert {owner.__name__ for owner in factories} == {
         "Command",
         "DownloadChain",
+        "MediaServerChain",
         "Scheduler",
         "ScrapingChain",
         "SearchChain",

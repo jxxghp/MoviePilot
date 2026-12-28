@@ -4,10 +4,12 @@
 
 import time
 import uuid
+from collections.abc import Iterable
 from threading import RLock
 from typing import Any
 
 from app.application.security.userconfig import get_configured_user_configuration
+from app.schemas.common import JsonData
 from app.schemas.mediaserver import MediaServerProgressReportRequest
 
 _LOCK = RLock()
@@ -34,16 +36,43 @@ class WatchHistory:
         :param item_id: 本地媒体条目标识
         :return: 播放位置、已看状态及会话顺序信息
         """
+        return self.read_many((item_id,)).get(item_id, {})
+
+    def read_many(self, item_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """
+        将成员可见的作品编号及兼容旧编号合并为一次快照查询，不跨请求保留进度。
+
+        :param item_ids: 已按目录与分级过滤的可播放编号
+        :return: 有有效观看记录的编号及进度，未观看的作品不占用记录
+        """
         if not self.username:
             return {}
-        store = get_configured_user_configuration()
-        value = store.get(self.username, "LibraryWatch." + item_id)
+        items = set(item_ids)
+        if not items:
+            return {}
+        keys = {"LibraryWatch." + item for item in items}
+        if self.previous:
+            keys.update("LibraryWatch." + old for item in items for old in self.previous.get(item, ()))
+        values = get_configured_user_configuration().get_many(self.username, keys)
+        if not values:
+            return {}
+        return {item: row for item in items if (row := self._record(item, values))}
+
+    def _record(self, item_id: str, values: dict[str, JsonData]) -> dict[str, Any]:
+        """
+        优先当前编号，旧记录只继承有权访问的最新播放位置，避免旧会话取得写入权限。
+
+        :param item_id: 目标作品编号
+        :param values: 本次查询取得的成员配置
+        :return: 已过滤的观看信息，无有效值时为空映射
+        """
+        value = values.get("LibraryWatch." + item_id)
         if isinstance(value, dict):
             return {key: field for key, field in value.items() if isinstance(field, (int, str, bool))}
         # 仅首次读取合并作品时继承当前有权查看的最新历史，不复用旧会话的写入权。
         best: dict[str, Any] = {}
         for previous in self.previous.get(item_id, ()):
-            row = store.get(self.username, "LibraryWatch." + previous)
+            row = values.get("LibraryWatch." + previous)
             if not isinstance(row, dict) or type(row.get("updated")) is not int:
                 continue
             if row["updated"] > best.get("updated", 0):

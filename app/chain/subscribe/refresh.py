@@ -9,7 +9,7 @@ from threading import Event
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 
 from app.application.configuration import get_scheduler_runtime_config
-from app.application.mediaserver import MediaServerQueryError
+from app.application.mediaserver import MediaServerQueryError, media_library_scope
 from app.application.subscription import priority as _priority
 from app.application.subscription.activity import activity_time, subscription_activity_scope
 from app.application.subscription.contract import (
@@ -386,12 +386,14 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
             totals = {}
             if subscribe.season is not None and effective_total_episode:
                 totals = {subscribe.season: effective_total_episode}
-            exist_flag, no_exists = DownloadChain().get_no_exists_info(
-                meta=meta, mediainfo=mediainfo, totals=totals,
-                totals_are_episode_numbers=bool(subscribe.manual_total_episode),
-                # 仅电视剧服务能区分查询失败与未找到；电影/音乐查询失败仍按未找到处理。
-                raise_on_query_failure=mediainfo.type == MediaType.TV,
-            )
+            # 仅在本次查重期间允许后台读目录，之后的通知与事件不继承全库身份。
+            with media_library_scope(background=True):
+                exist_flag, no_exists = DownloadChain().get_no_exists_info(
+                    meta=meta, mediainfo=mediainfo, totals=totals,
+                    totals_are_episode_numbers=bool(subscribe.manual_total_episode),
+                    # 本地目录由下载链始终严格检查，外部电影服务保留原有查询模式。
+                    raise_on_query_failure=mediainfo.type == MediaType.TV,
+                )
         elif meta.type != MediaType.TV and self._SubscribeChain__is_best_version_complete(subscribe):
             return True, {}
         else:

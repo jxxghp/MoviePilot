@@ -13,6 +13,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.db.base import Base, execute_dml, get_id_column
 from app.db.models._constraints import media_identity_constraint
+from app.schemas.mediaserver import LOCAL_MEDIA_SERVER
 from app.schemas.types import MediaSource
 
 
@@ -53,6 +54,7 @@ class MediaServerItem(Base):
 
     __table_args__ = (
         media_identity_constraint("mediaserveritem"),
+        Index('ix_mediaserveritem_library_browse', 'server', 'library', 'item_type', 'title'),
         Index('ux_mediaserveritem_server_item_id', 'server', 'item_id', unique=True),
         Index(
             'ix_mediaserveritem_media_identity_type',
@@ -226,6 +228,9 @@ class MediaServerItem(Base):
         )
         if server:
             statement = statement.filter(cls.server == server)
+        if not server:
+            # 未绑定成员的通用查询只包含外部缓存。本地命中由授权视图投影。
+            statement = statement.where(or_(cls.server.is_(None), cls.server != LOCAL_MEDIA_SERVER))
         result = await db.execute(statement)
         item: Optional[Self] = result.scalars().first()
         return item
@@ -241,6 +246,9 @@ class MediaServerItem(Base):
         statement = cls._cross_source_title_statement(
             title, mtype, year, media_source, server
         )
+        if not server:
+            # 未绑定成员的通用查询只包含外部缓存。本地命中由授权视图投影。
+            statement = statement.where(or_(cls.server.is_(None), cls.server != LOCAL_MEDIA_SERVER))
         result = await db.execute(statement)
         return list(result.scalars().all())
 
@@ -266,6 +274,21 @@ class MediaServerItem(Base):
             )
         if server:
             statement = statement.filter(cls.server == server)
+        if not server:
+            # 未绑定成员的通用查询只包含外部缓存。本地命中由授权视图投影。
+            statement = statement.where(or_(cls.server.is_(None), cls.server != LOCAL_MEDIA_SERVER))
         result = await db.execute(statement)
         item: Optional[Self] = result.scalars().first()
         return item
+
+
+class LocalLibraryRevision(Base):
+    """
+    与条目同事务发布的目录指纹。数据库仅在指纹与当前已核验的目录完全一致时承担分页。
+    """
+
+    # 分库固定标识，不保存路径或成员授权。
+    id = get_id_column()
+    library: Mapped[str] = mapped_column(String(48), nullable=False, unique=True)
+    # 目录、文件和附属文件的内容版本摘要。
+    fingerprint: Mapped[str] = mapped_column(String(32), nullable=False)

@@ -249,6 +249,7 @@ SCHEMA_EXPORTS = {
     'LimitException': ('app.schemas.exception', 'LimitException'),
     'List': ('app.schemas.workflow', 'List'),
     'Literal': ('app.schemas.mcp', 'Literal'),
+    'LocalScanStatus': ('app.schemas.mediaserver', 'LocalScanStatus'),
     'LocaleHelper': ('app.schemas.response', 'LocaleHelper'),
     'MCP_JSONRPC_REQUEST_SCHEMA': ('app.schemas.mcp', 'MCP_JSONRPC_REQUEST_SCHEMA'),
     'ManageRequest': ('app.schemas.common', 'ManageRequest'),

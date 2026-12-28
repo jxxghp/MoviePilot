@@ -1078,6 +1078,7 @@ def test_user_configuration_uses_typed_transactional_adapter():
     }
     assert returns == {
         "get": "JsonData",
+        "get_many": "dict[str, JsonData]",
         "set": "None",
         "publish_rename": "None",
         "publish_delete": "None",

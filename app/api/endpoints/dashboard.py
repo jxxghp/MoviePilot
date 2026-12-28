@@ -12,6 +12,7 @@ from app.api.context import get_api_runtime_config, resolve_api_runtime_config
 from app.api.dependencies.auth import get_current_active_superuser
 from app.api.dependencies.dashboard import sample_downloader
 from app.api.dependencies.history import get_dashboard_query_service
+from app.api.dependencies.locallibrary import member_token
 from app.api.response import (
     CompatibleCountParam,
     CompatiblePageParam,
@@ -19,6 +20,7 @@ from app.api.response import (
 )
 from app.application.configuration import ApiRuntimeConfig
 from app.application.dashboard import DashboardQueryService
+from app.application.mediaserver import media_library_scope
 from app.application.scheduling import get_scheduler
 from app.chain.dashboard import DashboardChain
 from app.runtime.execution import run_in_threadpool
@@ -64,9 +66,15 @@ def statistic(
     _: Any = Depends(get_current_active_superuser),
 ) -> Any:
     """
-    查询媒体数量统计信息
+    绑定当前请求的成员视图，使内置目录与外部媒体服务共同参与统计。
+
+    :param name: 指定的媒体服务名，省略时汇总所有来源
+    :param service: 仪表板统计服务
+    :param _: 已通过管理权限检查的主体
+    :return: 可见媒体数量及本月整理量
     """
-    return service.statistic(name)
+    with media_library_scope(member=member_token(_) if getattr(_, "id", None) else None):
+        return service.statistic(name)
 
 
 @router.get(
@@ -77,9 +85,14 @@ def statistic2(
     service: DashboardQueryService = Depends(get_dashboard_query_service),
 ) -> Any:
     """
-    查询媒体数量统计信息 API_TOKEN认证（?token=xxx）
+    仅通过已验证的管理员兼容接口读取全局统计，不读取或创建成员播放记录。
+
+    :param _: 已通过固定令牌和超级用户状态校验的凭据
+    :param service: 仪表板统计服务
+    :return: 全局媒体数量及本月整理量
     """
-    return service.statistic()
+    with media_library_scope(background=True):
+        return service.statistic()
 
 
 @router.get("/storage", summary="本地存储空间", response_model=_SchemaStorage)

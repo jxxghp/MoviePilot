@@ -209,7 +209,7 @@ RSS 检查也会在订阅资源日志和活动中说明关联专辑或待确认�
 
 ### iOS 媒体流与电视剧选集
 
-管理员通过 `GET /api/v1/mediaserver/local-libraries` 读取目录、成员和版本，使用同路径 POST 提交 revision 和 save、remove 或 refresh 操作。已有库使用原 id，新增时不传 id。接口不开放给渠道令牌。详见[本地媒体库](local-media-library.md)。
+管理员通过 `GET /api/v1/mediaserver/local-libraries` 读取目录、成员和版本，使用同路径 POST 提交 revision 和 save、remove 或 refresh 操作。已有库使用原 id，新增时不传 id。刷新时携带 id 只扫描指定库及其合并组，省略或传空值则刷新全部。响应的 `scan` 包含当前进程最近任务的状态、进度、更新时间及变更和移除数量。收到排队回执后使用 GET 查询结果。接口不开放给渠道令牌。详见[本地媒体库](local-media-library.md)。
 
 `library.latest`（`GET /api/v1/mediaserver/latest`）为当前查询账号返回最新入库条目，新增可空
 `item_type`、`played`、`unplayed_count`。Emby/Jellyfin/Plex 的 Series/Season 未看集数只统计已有未看集，
@@ -1381,3 +1381,5 @@ REST 调用示例：
 ### 自有目录媒体库
 
 可选的 [本地媒体库](local-media-library.md) 复用现有 REST 媒体库浏览、详情、选版、播放、字幕、预览及进度接口。仅在当前账号获授权时，`/api/v1/mediaserver/clients` 列出 `type=local`、`name=MoviePilot Local`。沿用返回的条目和版本标识，清单内所有资源和分片均须独立携带同源授权。媒体源标识对客户端不透明，不从文件名拼接。无需第三方服务器账号。此入口不提供媒体文件写入或删除，也不增加 MCP 工具。
+
+发现页可使用 `POST /api/v1/media/status` 返回的 `server` 和 `item_id` 打开已授权条目。查询季集或播放地址时一并传递服务器名称。播放响应保留 `server_type`，本地库为 `local`。已登录用户通过 `GET /api/v1/mediaserver/wallpapers` 读取可见壁纸，匿名壁纸接口不返回本地库资源。

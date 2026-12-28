@@ -29,6 +29,7 @@ from app.api.dependencies.auth import (
     require_web_operation_async,
     require_web_permission,
 )
+from app.api.dependencies.locallibrary import member_token
 from app.api.dependencies.subscription import (
     get_delete_subscribe_command,
     get_delete_subscriptions_by_identity_command,
@@ -63,6 +64,7 @@ from app.application.configuration import (
     get_chain_runtime_config_snapshot,
     get_configured_system_config,
 )
+from app.application.mediaserver import media_library_scope
 from app.application.security.authorization import get_channel_authorization
 from app.application.subscription.contract import (
     SubscriptionIdentity,
@@ -920,7 +922,8 @@ def subscribe_files(
     )
     subscribe = repository.get(subscribe_id)
     if subscribe is not None and SubscriptionMutationService.can_access(subscribe, actor):
-        return SubscribeChain().subscribe_files_info(subscribe)
+        with media_library_scope(member=member_token(current_user)):
+            return SubscribeChain().subscribe_files_info(subscribe)
     return _SchemaSubscrbieInfo()
 
 

@@ -122,6 +122,7 @@ class MediaServerPlayData(BaseModel):
     url: str = Field(description="播放地址")
     item_id: Optional[str] = Field(default=None, description="媒体项目 ID")
     server_id: Optional[str] = Field(default=None, description="媒体服务器 ID")
+    server_type: Optional[str] = Field(default=None, description="媒体服务器类型，本地库为 local")
 
 
 class MediaServerExistsData(BaseModel):
@@ -150,6 +151,20 @@ class NotExistMediaInfo(BaseModel):
     total_episode: Optional[int] = Field(default=0, description="总集数")
     start_episode: Optional[int] = Field(default=0, description="开始集")
     require_complete_coverage: Optional[bool] = Field(default=False, description="候选资源须完整覆盖目标范围")
+
+
+class LocalScanStatus(BaseModel):
+    """
+    仅供管理员查看的进程内扫描进度，不携带物理路径和成员信息。
+    """
+
+    state: Literal["idle", "queued", "running", "complete", "failed"] = Field(default="idle", description="最近任务状态")
+    library_id: Optional[str] = Field(default=None, description="单库任务目标，空表示全库")
+    progress: int = Field(default=0, ge=0, le=100, description="完成百分比")
+    updated_at: int = Field(default=0, description="状态更新时间，Unix 秒")
+    changed: int = Field(default=0, description="本轮新增或更新的作品数")
+    removed: int = Field(default=0, description="本轮清理的过期条目数")
+    message: str = Field(default="", description="不含目录路径的扫描结果或异常提示")
 
 
 class RefreshMediaItem(BaseModel):
@@ -628,6 +643,10 @@ class MediaServerItemDetail(MediaServerBrowseItem):
     媒体服务器单个条目（电影、剧集、季、集、音乐）的完整详情。
     """
 
+    artist: Optional[str] = Field(default=None, description="音乐表演者或专辑艺人")
+    album: Optional[str] = Field(default=None, description="曲目所属专辑")
+    disc_number: Optional[int] = Field(default=None, description="所属碟号")
+    track_number: Optional[int] = Field(default=None, description="碟内曲目顺序")
     tagline: Optional[str] = Field(default=None, description="标语或副宣传语")
     official_rating: Optional[str] = Field(default=None, description="内容分级，例如 PG-13、TV-MA")
     genres: List[str] = Field(default_factory=list, description="风格与分类标签")

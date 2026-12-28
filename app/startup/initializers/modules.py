@@ -424,6 +424,7 @@ def get_host_event_handler_factories() -> dict[type, Callable[[], object]]:
     返回所有使用事件装饰器的宿主类及其明确实例工厂。
     """
     from app.chain.download import DownloadChain
+    from app.chain.mediaserver import MediaServerChain
     from app.chain.scraping import ScrapingChain
     from app.chain.search.facade import SearchChain
     from app.chain.site import SiteChain
@@ -435,6 +436,7 @@ def get_host_event_handler_factories() -> dict[type, Callable[[], object]]:
     return {
         Command: Command,
         DownloadChain: DownloadChain,
+        MediaServerChain: MediaServerChain,
         Scheduler: Scheduler,
         ScrapingChain: ScrapingChain,
         SearchChain: SearchChain,

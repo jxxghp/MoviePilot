@@ -360,3 +360,24 @@ def test_concurrent_writes_keep_database_and_snapshot_consistent(db) -> None:
     )
     assert persisted is not None
     assert repository.get("concurrent-user", "layout") == persisted.value
+
+
+def test_get_many_only_copies_selected_user_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    多键读取只返回当前用户命中的配置，空用户名不读取全局快照，修改返回值不会污染下次读取。
+    """
+    monkeypatch.delitem(Singleton._instances, (UserConfigOper, (), frozenset()), raising=False)
+    repository, snapshot = _fresh_repository()
+    service = UserConfigurationService(repository)
+    monkeypatch.setattr(snapshot, "get", lambda *_args, **_kwargs: pytest.fail("不应循环读取单项配置"))
+    snapshot.publish("first", "LibraryWatch.1", {"position": 40}, deleted=False)
+    snapshot.publish("first", "theme", "dark", deleted=False)
+    snapshot.publish("second", "LibraryWatch.1", {"position": 71}, deleted=False)
+    keys = {"LibraryWatch.1", "LibraryWatch.2"}
+    rows = service.get_many("first", keys)
+    assert rows == {"LibraryWatch.1": {"position": 40}}
+    rows["LibraryWatch.1"]["position"] = 0
+    assert service.get_many("first", keys) == {"LibraryWatch.1": {"position": 40}}
+    assert service.get_many("second", keys) == {"LibraryWatch.1": {"position": 71}}
+    assert service.get_many("", keys) == snapshot.get_many("", keys) == {}
+    assert service.get_many("first", set()) == {}

@@ -5,6 +5,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 from urllib.parse import urljoin
 
 import pytest
@@ -43,6 +44,9 @@ def home(tmp_path, monkeypatch):
     (root / "external.mp4").symlink_to(outside)
     store = {}
     config = SimpleNamespace(get=lambda user, key: store.get((user, key)),
+                             get_many=Mock(side_effect=lambda user, keys: {
+                                 key: store[user, key] for key in keys if (user, key) in store
+                             }),
                              set=lambda user, key, value: store.update({(user, key): value}))
     monkeypatch.setattr(localwatch, "get_configured_user_configuration", lambda: config)
     monkeypatch.setattr(files, "get_runtime_setting", lambda _: tmp_path)
@@ -71,7 +75,7 @@ def home(tmp_path, monkeypatch):
         app.dependency_overrides[dependency] = lambda: user
     app.dependency_overrides[mediaserver.get_optional_mediaserver_favorite_service] = lambda: None
     with TestClient(app, base_url="http://testserver/api/v1/mediaserver/") as client:
-        yield SimpleNamespace(user=user, root=root, client=client, config=directory)
+        yield SimpleNamespace(user=user, root=root, client=client, config=directory, history=config, records=store)
     library._index.cache_clear()
     files.scan.cache_clear()
     files._nfo.cache_clear()
@@ -590,3 +594,106 @@ def test_local_metadata_artwork_sorting_and_episodes(home: SimpleNamespace) -> N
     assert module.get_instances() == {}
     assert module.get_instance() is None
     assert module.get_instance(library.SERVER) is None
+
+
+def test_history_one_batch_and_target_scope(home: SimpleNamespace) -> None:
+    """
+    目录浏览按用户批读一次，单个资源只查询对应编号。已撤权成员及后台同步不触碰历史。
+    """
+    for number in range(120):
+        (home.root / f"电影{number}.mp4").touch()
+    view = library.LocalLibrary(home.user)
+    assert len(view.paths) == 123
+    home.history.get_many.assert_called_once_with("first", {"LibraryWatch." + key for key in view.paths})
+    selected = next(iter(view.paths))
+    key = "LibraryWatch." + selected
+    home.records["first", key] = {"position": 7, "duration": 19}
+    home.records["second", key] = {"position": 15, "duration": 19}
+    home.history.get_many.reset_mock()
+    assert library.LocalLibrary(home.user, selected).require(selected).resume_position_ms == 7
+    home.history.get_many.assert_called_once_with("first", {key})
+    home.history.get_many.reset_mock()
+    assert not library.LocalLibrary(TokenPayload(sub=999, username="guest")).items
+    library.LocalLibrary(home.user, history=False)
+    assert not home.history.get_many.called
+
+
+def test_web_play_link_preserves_local_type_and_old_episode_links(home: SimpleNamespace) -> None:
+    """
+    从 HTTP 响应读取本地播放类型和规范编号，无服务器参数的旧剧集链接也只读获授权的目录。
+    """
+    client = home.client
+    rows = library.LocalLibrary(home.user, history=False).items.values()
+    series = next(row for row in rows if row.item_type == "Series")
+    film = next(row for row in rows if row.item_type == "Movie")
+    result = client.get(f"play/{film.item_id}", params={"server": library.SERVER}).json()
+    assert result["data"] == {
+        "server_id": library.SERVER, "server_type": "local", "item_id": film.item_id,
+        "url": f"/media-library/play?item={film.item_id}",
+    }
+    episode_ids = client.get("episodes", params={"itemid": series.item_id}).json()["data"]
+    assert episode_ids == client.get("episodes", params={"itemid": series.item_id, "server": library.SERVER}).json()["data"]
+    assert set(episode_ids) == {"1", "2"}
+    episode = episode_ids["1"]["2"]
+    assert client.get(f"play/{episode}").json()["data"]["url"] == f"/media-library/play?item={episode}"
+    home.user.sub = 999
+    assert client.get("episodes", params={"itemid": series.item_id, "server": library.SERVER}).status_code == 404
+    assert not client.get(f"play/{episode}", params={"server": library.SERVER}).json()["success"]
+
+
+def test_private_wallpapers_and_accepted_play_events(home, monkeypatch) -> None:
+    """
+    壁纸地址仍需资源鉴权，播放事件仅发送已经入账的状态，禁止传播用户凭据和物理路径。
+    """
+    from app.schemas.types import EventType
+
+    monkeypatch.setattr(mediaserver, "get_chain_runtime_config_snapshot", lambda: SimpleNamespace(wallpaper="mediaserver"))
+    monkeypatch.setattr(mediaserver.WallpaperHelper, "get_wallpapers", lambda _self: [])
+    response = home.client.get("wallpapers")
+    assert "no-store" in response.headers["Cache-Control"]
+    image, = response.json()["data"]
+    assert home.client.get("http://testserver" + image).content == b"image"
+    movie = library.LocalLibrary(home.user).home(1, item_type="Movie")[0]
+    params = {"server": library.SERVER, "itemid": movie.item_id}
+    stream = home.client.get("stream-info", params=params).json()["data"]
+    report = dict(item_id=movie.item_id, server=library.SERVER, seq=1, state="stopped", position_ms=5000,
+                  duration_ms=10000, media_source_id=stream["media_source_id"], play_session_id=stream["play_session_id"])
+    bus = Mock()
+    chain = mediaserver.MediaServerChain()
+    monkeypatch.setattr(chain, "eventmanager", bus)
+    monkeypatch.setattr(mediaserver, "MediaServerChain", lambda: chain)
+    assert home.client.post("progress", json=report).json()["data"]["reported"]
+    assert not home.client.post("progress", json=report).json()["data"]["reported"]
+    bus.send_event.assert_called_once()
+    name, payload = bus.send_event.call_args.args
+    assert name == EventType.WebhookMessage and payload.event == "playback.stop" and payload.percentage == 50
+    assert not payload.item_path and not payload.user_name and not payload.item_name
+    assert report["play_session_id"] not in payload.model_dump_json()
+    home.user.sub = 99
+    assert home.client.get("wallpapers").json()["data"] == []
+    assert home.client.get("http://testserver" + image).status_code == 404
+
+
+def test_authorized_audio_stream_and_lyrics(home, monkeypatch) -> None:
+    """
+    已授权音频按版本直读，关闭音乐或撤权后原清单和同名歌词立刻失效。
+    """
+    from app.runtime.config import settings
+
+    monkeypatch.setattr(settings, "MUSIC_ENABLE", True)
+    path = home.root / "Example - Song.mp3"
+    path.write_bytes(b"sample")
+    path.with_suffix(".lrc").write_text("[00:01.00]test")
+    view = library.LocalLibrary(home.user)
+    item = next(row for row in view.items.values() if row.item_type == "Audio")
+    params = {"server": library.SERVER, "itemid": item.item_id}
+    info = home.client.get("stream-info", params=params).json()["data"]
+    assert info["media_type"] == "audio" and not info["danmaku_enabled"] and not info["subtitles"]
+    assert home.client.get(info["content_url"], headers={"Range": "bytes=0-2"}).content == b"sam"
+    assert home.client.get(info["lyrics_url"]).text == "[00:01.00]test"
+    monkeypatch.setattr(settings, "MUSIC_ENABLE", False)
+    assert home.client.get(info["content_url"]).status_code == 404
+    assert home.client.get(info["lyrics_url"]).status_code == 404
+    monkeypatch.setattr(settings, "MUSIC_ENABLE", True)
+    home.user.sub = 999
+    assert home.client.get(info["content_url"]).status_code == 404

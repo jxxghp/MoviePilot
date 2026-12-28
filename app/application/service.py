@@ -141,12 +141,18 @@ class ServiceBaseHelper(Generic[TServiceConf]):
         """
         return self.get_configs().get(name) if name else None
 
+    def running_modules(self) -> Iterator[Any]:
+        """
+        通过组合根枚举当前类型的宿主模块，供内建服务发现使用。
+        """
+        yield from _module_loader(self.module_type)
+
     def iterate_module_instances(self) -> Iterator[ServiceInfo]:
         """
         迭代当前类型所有运行模块实例及其配置投影。
         """
         configs = self.get_configs()
-        for module in _module_loader(self.module_type):
+        for module in self.running_modules():
             if not module:
                 continue
             instances = module.get_instances()

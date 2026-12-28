@@ -1,0 +1,1003 @@
+"""
+仅装载本地宿主模块的电影、缺集和媒体条目同步验收。下载器和外部媒体服务不参与。
+"""
+
+import json
+from collections.abc import Iterator
+from contextvars import copy_context
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.adapters.system import locallibrary as files
+from app.application import mediaserver, service
+from app.chain.download.existence import DownloadExistenceOwner
+from app.chain.mediaserver import MediaServerChain
+from app.db.adapters.mediaserver import TransactionalMediaServerRepository
+from app.db.base import Base
+from app.db.models.mediaserver import MediaServerItem
+from app.domain.context import MediaInfo
+from app.domain.meta.metavideo import MetaVideo
+from app.domain.scraper import MediaScraperHelper
+from app.modules.localmedia import LocalMediaModule, library
+from app.runtime.config import settings
+from app.runtime.extensions.module.dispatcher import ModuleInvocationDispatcher
+from app.schemas.token import TokenPayload
+from app.schemas.types import MediaSource, MediaType
+
+
+@pytest.fixture
+def standalone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+    """
+    使用空数据库、两份同名分库和独立模块目录，只有一位成员获得首个目录的授权。
+    """
+    root = tmp_path.resolve() / "movies"
+    shows = tmp_path.resolve() / "shows"
+    root.mkdir()
+    shows.mkdir()
+    config = tmp_path / "media-libraries.json"
+    config.write_text(json.dumps([
+        dict(id="a", name="收藏", root=str(root), users=[7]),
+        dict(id="b", name="收藏", root=str(shows), users=[8]),
+    ]))
+    (root / "Film.mp4").write_bytes(b"video")
+    (root / "Film.nfo").write_text("<movie><title>电影甲</title><tmdbid>91</tmdbid><year>2024</year></movie>")
+    (shows / "tvshow.nfo").write_text("<tvshow><title>连续剧乙</title><tmdbid>92</tmdbid></tvshow>")
+    for number in (1, 3):
+        (shows / f"Series.S01E{number:02d}.mp4").write_bytes(b"video")
+    monkeypatch.setattr(settings, "LOCAL_EXISTS_SEARCH", False)
+    module = LocalMediaModule()
+    monkeypatch.setattr(files, "get_runtime_setting", lambda _key: tmp_path)
+    monkeypatch.setattr(service, "_config_loader", lambda *_: [])
+    monkeypatch.setattr(service, "_module_loader", lambda _kind: [module])
+    dispatcher = ModuleInvocationDispatcher(
+        module_catalog=SimpleNamespace(get_running_modules=lambda method: [module] if hasattr(module, method) else []),
+        plugin_catalog=SimpleNamespace(get_plugin_modules=lambda: {}),
+        plugin_error_handler=Mock(), system_error_handler=Mock(), rate_limit_handler=Mock(),
+    )
+    engine = create_engine(f"sqlite:///{tmp_path / 'standalone.db'}")
+    sessions = sessionmaker(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    chain = object.__new__(MediaServerChain)
+    download = object.__new__(DownloadExistenceOwner)
+    for owner in (chain, download):
+        owner._module_dispatcher = dispatcher
+        owner.media_server_repository = TransactionalMediaServerRepository(sessions)
+    film = MediaInfo(type=MediaType.MOVIE, title="电影甲", year="2024", media_source=MediaSource.TMDB, media_id="91")
+    tv = MediaInfo(type=MediaType.TV, title="连续剧乙", media_source=MediaSource.TMDB, media_id="92", seasons={1: [1, 2, 3]})
+    yield SimpleNamespace(chain=chain, module=module, download=download, sessions=sessions, config=config,
+                          root=root, shows=shows, film=film, tv=tv, dispatcher=dispatcher)
+    engine.dispose()
+    module.stop()
+    files.scan.cache_clear()
+    files._nfo.cache_clear()
+
+
+def test_standalone_module_discovery_and_gaps(standalone: SimpleNamespace) -> None:
+    """
+    验证真实分发器上的模块发现、电影查重、系列季集及补缺，不使用文件管理查重。
+    """
+    state = standalone
+    chain = state.chain
+    assert not state.module.get_instances()
+    assert not chain.librarys(library.SERVER)
+    with mediaserver.media_library_scope(background=True):
+        assert list(mediaserver.MediaServerHelper().get_services()) == [library.SERVER]
+        assert [(row.id, row.item_count) for row in chain.librarys(library.SERVER)] == [("a", 1), ("b", 1)]
+        assert chain.media_count(library.SERVER) == 2
+        assert chain.items_count(library.SERVER, "b") == 1
+        series, = chain.items(library.SERVER, "b")
+        assert series.media_id == "92" and not series.path
+        assert chain.iteminfo(library.SERVER, series.item_id).title == "连续剧乙"
+        assert chain.episodes(library.SERVER, series.item_id)[0].episodes == [1, 3]
+        assert set(chain.get_season_episode_ids(library.SERVER, series.item_id, 1)) == {1, 3}
+        assert state.download.get_no_exists_info(MetaVideo("电影甲"), state.film) == (True, {})
+        exists, missing = state.download.get_no_exists_info(MetaVideo("连续剧乙 S01"), state.tv,
+                                                            raise_on_query_failure=True)
+        assert not exists and missing["tmdb:92"][1].episodes == [2]
+        state.film.media_id = "93"
+        assert not chain.media_exists(state.film, itemid=series.item_id, server=library.SERVER)
+    assert not chain.iteminfo(library.SERVER, series.item_id)
+    assert not state.dispatcher._system_error_handler.called
+
+
+def test_member_scope_cannot_escalate(standalone: SimpleNamespace) -> None:
+    """
+    嵌套任务、空身份、撤权和远端用户名都不能把成员视图切到后台。
+    """
+    chain = standalone.chain
+    member = TokenPayload(sub=7, username="viewer")
+    with mediaserver.media_library_scope(member=member), mediaserver.media_library_scope(background=True):
+        assert chain.media_count(library.SERVER) == 1
+        assert not chain.media_exists(standalone.tv)
+        assert chain.media_exists(standalone.film).server == library.SERVER
+        assert not chain.librarys(library.SERVER, username="admin")
+    standalone.config.write_text("[]")
+    for user in (member, TokenPayload()):
+        with mediaserver.media_library_scope(member=user):
+            assert not chain.librarys(library.SERVER)
+            assert not chain.media_exists(standalone.film)
+
+
+@pytest.mark.parametrize("problem", ["offline", "incomplete", "invalid"])
+def test_uncertain_index_fails_closed(standalone: SimpleNamespace, problem: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    目录离线、子目录不可读或配置破损都必须中断补缺，不能把未知状态当成整季缺失。
+    """
+    if problem == "offline":
+        standalone.shows.rename(standalone.shows.with_name("unmounted"))
+    elif problem == "invalid":
+        standalone.config.write_text("[")
+    else:
+        hidden = standalone.shows / "folder"
+        hidden.mkdir()
+        read = files._directory_snapshot
+        monkeypatch.setattr(files, "_directory_snapshot", lambda path, *args: None if path == hidden else read(path, *args))
+    with mediaserver.media_library_scope(background=True), pytest.raises(mediaserver.MediaServerQueryError):
+        standalone.download.get_no_exists_info(MetaVideo("连续剧乙 S01"), standalone.tv, raise_on_query_failure=True)
+
+
+def test_expired_operation_does_not_restore_background(standalone: SimpleNamespace) -> None:
+    """
+    线程复制的上下文过期后，即使进入后台查重也不能把成员请求转换成全库访问。
+    """
+    def count_later() -> None:
+        """
+        模拟迟于原请求完成的子任务。
+        """
+        with mediaserver.media_library_scope(background=True):
+            assert not standalone.module.get_instances()
+
+    with mediaserver.media_library_scope(member=TokenPayload(sub=7)):
+        context = copy_context()
+        service_instance = standalone.module.get_instance(library.SERVER)
+        assert service_instance.statistic().movie_count == 1
+    with pytest.raises(mediaserver.MediaServerQueryError):
+        service_instance.statistic()
+    context.run(count_later)
+
+
+def test_filtered_member_projection_and_paging(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    同名库以编号隔离，限制按版本生效，发现和同步均不查询账号观看记录。
+    """
+    monkeypatch.setattr(library.WatchHistory, "read", Mock(side_effect=AssertionError("不得读取历史")))
+    first, second = json.loads(standalone.config.read_text())
+    first["allowed_ratings"] = {"7": ["PG"]}
+    standalone.config.write_text(json.dumps([first, second]))
+    for number in (1, 2):
+        (standalone.root / f"Other{number}.mkv").touch()
+        (standalone.root / f"Other{number}.nfo").write_text(f"<movie><title>样例{number}</title><mpaa>PG</mpaa></movie>")
+    with mediaserver.media_library_scope(member=TokenPayload(sub=7)):
+        chain = standalone.chain
+        rows = list(chain.items(library.SERVER, "a"))
+        assert {row.title for row in rows} == {"样例1", "样例2"}
+        assert list(chain.items(library.SERVER, "a", start_index=1, limit=1)) == rows[1:]
+        assert list(chain.items(library.SERVER, "b")) == []
+        assert chain.items_count(library.SERVER, "a") == 2
+        assert not chain.media_exists(standalone.film)
+        assert not chain.librarys(library.SERVER, user_token="external")
+        assert not chain.librarys(library.SERVER, remote_user_id="7")
+    with mediaserver.media_library_scope(background=True):
+        assert standalone.chain.media_count(library.SERVER) == 4
+    assert not library.WatchHistory.read.called
+
+
+def test_distinct_titles_and_episode_provider_identity(standalone: SimpleNamespace) -> None:
+    """
+    同名同年电影不能借用另一来源的模糊结果，单集的编号不能被当作整剧编号。
+    """
+    (standalone.root / "Also.mkv").touch()
+    (standalone.root / "Also.nfo").write_text("<movie><title>电影甲</title><tmdbid>93</tmdbid><year>2024</year></movie>")
+    (standalone.shows / "tvshow.nfo").unlink()
+    for number in (1, 3):
+        (standalone.shows / f"Series.S01E{number:02d}.nfo").write_text(
+            f"<episodedetails><showtitle>连续剧乙</showtitle><showtmdbid>92</showtmdbid>"
+            f"<tmdbid>{500 + number}</tmdbid></episodedetails>"
+        )
+    with mediaserver.media_library_scope(background=True):
+        chain = standalone.chain
+        assert chain.media_exists(standalone.film).itemid
+        standalone.film.media_source = MediaSource.Douban
+        assert not chain.media_exists(standalone.film)
+        assert chain.media_exists(standalone.tv).seasons == {1: [1, 3]}
+        standalone.tv.media_id = "501"
+        assert not chain.media_exists(standalone.tv)
+
+
+def test_persistent_catalog_reload_and_isolated_refresh(standalone: SimpleNamespace) -> None:
+    """
+    首次空库同步、重复刷新、冷启动、单库移动和下线。外部记录及未选目录均保持原值。
+    """
+    state = standalone
+    chain = state.chain
+    with state.sessions.begin() as db:
+        db.add(MediaServerItem(server="elsewhere", library="a", item_id="untouched", title="外部"))
+    chain.sync()
+    with state.sessions() as db:
+        records = {row.media_id: row for row in db.query(MediaServerItem) if row.server == library.SERVER}
+        assert set(records) == {"91", "92"}
+        assert records["92"].seasoninfo == {"1": [1, 3]}
+        assert len(records["92"].note["versions"]) == 2
+        assert not records["91"].path and str(state.root) not in json.dumps(records["91"].note)
+        film_id = records["91"].item_id
+    state.module.stop()
+    files.scan.cache_clear()
+    files._nfo.cache_clear()
+    assert chain.media_server_repository.get_item_id(server=library.SERVER, mtype="电影", media_source=MediaSource.TMDB,
+                                                     media_id="91") == film_id
+    assert chain.sync_local() == (0, 0)
+    (state.shows / "Series.S01E02.mp4").touch()
+    (state.root / "Film.mp4").rename(state.root / "Renamed.mp4")
+    (state.root / "Film.nfo").rename(state.root / "Renamed.nfo")
+    assert chain.sync_local("a") == (1, 0)
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).filter_by(media_id="92").one().seasoninfo == {"1": [1, 3]}
+        assert db.query(MediaServerItem).filter_by(media_id="91").one().item_id == film_id
+    offline = state.shows.rename(state.shows.with_name("offline"))
+    (state.root / "Renamed.mp4").unlink()
+    with pytest.raises(mediaserver.MediaServerQueryError):
+        chain.sync_local()
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).count() == 3
+    offline.rename(state.shows)
+    assert chain.sync_local() == (1, 1)
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).filter_by(media_id="92").one().seasoninfo == {"1": [1, 2, 3]}
+        assert db.query(MediaServerItem).filter_by(server="elsewhere").one().item_id == "untouched"
+    state.config.write_text("[]")
+    chain.sync(server=library.SERVER)
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).one().server == "elsewhere"
+
+
+def test_group_sync_and_concurrent_edit(standalone: SimpleNamespace) -> None:
+    """
+    同组作品只保存一次。扫描期间配置变化时不发布旧结果，不提前删除任何分库。
+    """
+    state = standalone
+    rows = json.loads(state.config.read_text())
+    for row in rows:
+        row["merge_group"] = "pair"
+    state.config.write_text(json.dumps(rows))
+    (state.shows / "Alt.mp4").touch()
+    (state.shows / "Alt.nfo").write_bytes((state.root / "Film.nfo").read_bytes())
+    assert state.chain.sync_local("b") == (2, 0)
+    with state.sessions() as db:
+        row = db.query(MediaServerItem).filter_by(media_id="91").one()
+        assert row.note["libraries"] == ["a", "b"] and len(row.note["versions"]) == 2
+    (state.root / "Film.mp4").unlink()
+
+    def change_config(**kwargs: object) -> None:
+        """
+        在扫描后、提交前模拟另一个管理请求撤销目录。
+        """
+        if kwargs.get("value"):
+            state.config.write_text("[]")
+
+    with pytest.raises(mediaserver.MediaServerQueryError):
+        state.chain.sync_local(progress_callback=change_config)
+    with state.sessions() as db:
+        assert len(db.query(MediaServerItem).filter_by(media_id="91").one().note["versions"]) == 2
+
+
+@pytest.mark.parametrize("same_directory", [True, False])
+def test_same_title_series_do_not_fill_each_others_gaps(standalone: SimpleNamespace, same_directory: bool) -> None:
+    """
+    两部剧共用片名时按整剧编号拆分，不允许另一部作品的第二集填补当前订阅的缺集。
+    """
+    state = standalone
+    old = files.identity("b", "series", "连续剧乙")
+    member = TokenPayload(sub=8)
+    original = library.LocalLibrary(member, history=False)
+    assert original.items[old].media_id == "92"
+    another = state.shows if same_directory else state.shows / "remake"
+    another.mkdir(exist_ok=True)
+    (another / "Series.S01E02.mp4").touch()
+    (another / "Series.S01E02.nfo").write_text(
+        "<episodedetails><showtitle>连续剧乙</showtitle><showtmdbid>93</showtmdbid><mpaa>PG</mpaa></episodedetails>"
+    )
+    assert state.chain.sync_local("b") == (2, 0)
+    with mediaserver.media_library_scope(member=member):
+        series = state.chain.media_exists(state.tv, itemid=old)
+        assert series.seasons == {1: [1, 3]}
+        assert not state.chain.iteminfo(library.SERVER, old)
+        exists, gaps = state.download.get_no_exists_info(MetaVideo("连续剧乙 S01"), state.tv,
+                                                          raise_on_query_failure=True)
+        assert not exists and gaps["tmdb:92"][1].episodes == [2]
+        state.tv.media_id = "93"
+        other = state.chain.media_exists(state.tv)
+        assert other.seasons == {1: [2]} and other.itemid != series.itemid
+    rows = json.loads(state.config.read_text())
+    rows[1]["allowed_ratings"] = {"8": ["PG"]}
+    state.config.write_text(json.dumps(rows))
+    visible = library.LocalLibrary(member, history=False)
+    assert set(visible.episodes_map(other.itemid)[1]) == {2}
+    assert old not in visible.items and old not in visible.aliases
+    assert series.itemid not in visible.items
+
+
+@pytest.mark.asyncio
+async def test_discovery_and_play_links_follow_membership(standalone: SimpleNamespace,
+                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    点击发现卡片与单条查询返回同一可播放身份。权限撤销后即使数据库仍有索引也不能命中。
+    """
+    from unittest.mock import AsyncMock
+
+    from app.api.dependencies import locallibrary
+    from app.api.endpoints import media as discovery
+    from app.api.endpoints import mediaserver as endpoints
+    from app.application.subscription.cards import MediaStatusService
+    from app.schemas.media import MediaStatusQuery
+
+    state = standalone
+    state.chain.sync_local()
+    monkeypatch.setattr(locallibrary, "MediaServerChain", lambda: state.chain)
+    monkeypatch.setattr(endpoints, "DownloadChain", lambda: state.download)
+    monkeypatch.setattr(discovery, "get_media_mapping_port", lambda: None)
+    external = SimpleNamespace(async_card_items=AsyncMock(return_value=[]), find_item=AsyncMock(return_value=None))
+    status = MediaStatusService(external, SimpleNamespace(async_card_subscriptions=AsyncMock(return_value=[])))
+    user = TokenPayload(sub=7, username="alice")
+    actor = SimpleNamespace(id=7, name="alice", is_superuser=False)
+    queries = [MediaStatusQuery(media_source=MediaSource.TMDB, media_id=key, mtype=kind, season=season)
+               for key, kind, season in (("91", MediaType.MOVIE, None), ("92", MediaType.TV, 1), ("92", MediaType.TV, 2))]
+    movie, show, other = await discovery.media_status(queries, status, actor)
+    assert movie.server == library.SERVER and movie.item_id and not show.item_id and not other.item_id
+    result = await endpoints.exists_local(mtype="电影", media_source=MediaSource.TMDB, media_id="91", service=external, _=user)
+    assert result.data == {"item": {"id": movie.item_id, "server": library.SERVER}}
+    play = endpoints.play_item(movie.item_id, _=user, server=library.SERVER)
+    assert play.data["url"] == f"/media-library/play?item={movie.item_id}"
+    actor.id = user.sub = 8
+    movie2, show, other = await discovery.media_status(queries, status, actor)
+    assert not movie2.item_id and show.item_id and not other.item_id
+    assert not endpoints.play_item(movie.item_id, _=user, server=library.SERVER).success
+    assert endpoints.play_item(show.item_id, _=user).data["url"] == f"/media-library/local?item={show.item_id}"
+    state.config.write_text("[]")
+    assert not any(row.item_id for row in await discovery.media_status(queries, status, actor))
+    assert not endpoints.play_item(show.item_id, _=user, server=library.SERVER).success
+
+
+def test_subscription_resolves_local_movie_and_episode_gap(standalone: SimpleNamespace,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    复用实际订阅缺集和完成判断，断网时电影和剧集都不能误投，新集到位后不再补订。
+    """
+    from app.application.subscription.contract import SubscriptionSnapshot
+    from app.chain.subscribe.facade import SubscribeChain
+
+    state = standalone
+    monkeypatch.setattr("app.chain.subscribe.refresh.DownloadChain", lambda: state.download)
+    chain = object.__new__(SubscribeChain)
+    movie = SubscriptionSnapshot(id=1, name="电影甲", type="电影", media_source=MediaSource.TMDB, media_id="91")
+    show = SubscriptionSnapshot(id=2, name="连续剧乙", type="电视剧", season=1, start_episode=1, total_episode=3,
+                                media_source=MediaSource.TMDB, media_id="92", lack_episode=1, state="R")
+    assert chain.resolve_subscribe_missing(movie, MetaVideo("电影甲"), state.film) == (True, {})
+    ready, gaps = chain.resolve_subscribe_missing(show, MetaVideo("连续剧乙 S01"), state.tv)
+    assert not ready and gaps["tmdb:92"][1].episodes == [2]
+    offline = state.shows.rename(state.shows.with_name("unavailable"))
+    for sub, info in ((movie, state.film), (show, state.tv)):
+        with pytest.raises(mediaserver.MediaServerQueryError):
+            chain.resolve_subscribe_missing(sub, MetaVideo(sub.name), info)
+    offline.rename(state.shows)
+    (state.shows / "Series.S01E02.mp4").touch()
+    state.chain.sync_local("b")
+    assert chain.resolve_subscribe_missing(show, MetaVideo("连续剧乙 S01"), state.tv) == (True, {})
+    assert mediaserver.current_library_scope() is None
+
+
+@pytest.mark.parametrize("source", [MediaSource.TMDB, MediaSource.Douban, MediaSource.Bangumi, MediaSource.IMDb])
+def test_host_scraper_nfo_identity_round_trip(standalone: SimpleNamespace, source: MediaSource) -> None:
+    """
+    使用 MP 实际通用刮削输出，确认来源与原生 ID 共同进入电影和整剧的持久化索引。
+    """
+    film, tv = standalone.film, standalone.tv
+    film.media_source = tv.media_source = source
+    if source == MediaSource.IMDb:
+        film.media_id, tv.media_id = "tt0000091", "tt0000092"
+    (standalone.root / "Film.nfo").write_text(MediaScraperHelper.get_metadata_nfo(film))
+    (standalone.shows / "tvshow.nfo").write_text(MediaScraperHelper.get_metadata_nfo(tv))
+    assert standalone.chain.sync_local() == (2, 0)
+    with standalone.sessions() as db:
+        assert {(row.media_source, row.media_id) for row in db.query(MediaServerItem)} == {
+            (str(source), film.media_id), (str(source), tv.media_id),
+        }
+    with mediaserver.media_library_scope(background=True):
+        assert standalone.chain.media_exists(tv).seasons == {1: [1, 3]}
+        assert standalone.chain.media_exists(film).type == MediaType.MOVIE
+
+
+def test_missing_nfo_uses_relative_library_path(standalone: SimpleNamespace) -> None:
+    """
+    缺失或损坏的描述文件可用 MP 整理标签和中文季集回退。有效的 NFO 字段优先。
+    """
+    film = standalone.root / "备用电影 (2024) {tmdb-123}"
+    film.mkdir()
+    (film / "备用电影.1080p.mkv").touch()
+    (film / "备用电影.1080p.nfo").write_text("<movie>")
+    show = standalone.shows / "另一个剧 (2025) [tmdbid-124]" / "Season 02"
+    show.mkdir(parents=True)
+    (show / "第3集.mp4").touch()
+    (show / "第3集.nfo").write_text("<episodedetails><title>归来</title><tmdbid>333</tmdbid></episodedetails>")
+    (show / "另一个剧.S02E04.mp4").touch()
+    (standalone.root / "冲突 {tmdb-333}.mkv").touch()
+    (standalone.root / "冲突 {tmdb-333}.nfo").write_text("<movie><title>保留</title><tmdbid>125</tmdbid></movie>")
+    standalone.chain.sync_local()
+    with standalone.sessions() as db:
+        movies = {row.media_id: row for row in db.query(MediaServerItem)}
+        assert set(movies) == {"91", "92", "123", "124", "125"}
+        assert movies["123"].year == "2024" and movies["123"].title == "备用电影"
+        assert movies["125"].title == "保留"
+        assert movies["124"].seasoninfo == {"2": [3, 4]}
+        assert movies["124"].title == "另一个剧"
+    view = library.LocalLibrary(TokenPayload(sub=8), history=False)
+    assert any(item.episode_number == 3 and item.title == "归来" for item in view.items.values())
+
+
+def test_transfer_scrape_and_removal_refresh_only_changed_folders(standalone: SimpleNamespace,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    从已提交整理事件、刮削标准模块和存储链触发真实差异更新，合并重复提示，扫描失败重试。
+    """
+    from app.application import localrefresh
+    from app.chain.storage import StorageChain
+    from app.runtime.events import Event
+    from app.schemas.file import FileItem
+    from app.schemas.mediaserver import RefreshMediaItem
+    from app.schemas.transfer import TransferInfo
+    from app.schemas.types import EventType
+
+    state = standalone
+    state.chain.sync_local()
+    scheduled = []
+    refresh = Mock(wraps=state.chain.refresh_local_paths)
+    queue = localrefresh.LocalRefreshQueue(refresh, files.settings_present)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    monkeypatch.setattr(localrefresh, "ThreadHelper", lambda: SimpleNamespace(submit=scheduled.append))
+    monkeypatch.setattr(localrefresh, "time", SimpleNamespace(sleep=lambda _: None))
+    enumerate_dir = Mock(wraps=files._read_directory)
+    monkeypatch.setattr(files, "_read_directory", enumerate_dir)
+    target = state.shows / "Series.S01E02.mp4"
+    target.touch()
+    fileitem = FileItem(path=str(target), storage="local", type="file")
+    event = Event(EventType.TransferComplete, {"transferinfo": TransferInfo(target_item=fileitem)})
+    state.chain.refresh_after_transfer(event)
+    state.chain.refresh_after_transfer(event)
+    assert len(scheduled) == 1
+    scheduled.pop()()
+    assert refresh.call_count == 1
+    assert {call.args[0] for call in enumerate_dir.call_args_list} == {state.shows}
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).filter_by(media_id="92").one().seasoninfo == {"1": [1, 2, 3]}
+    (state.root / "Film.nfo").write_text("<movie><title>新标题</title><tmdbid>91</tmdbid></movie>")
+    state.module.mediaserver_refresh_items([RefreshMediaItem(target_path=state.root / "Film.mp4")])
+    scheduled.pop()()
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).filter_by(media_id="91").one().title == "新标题"
+    storage = object.__new__(StorageChain)
+    storage.run_module = Mock(return_value=True)
+    target.unlink()
+    storage.delete_file(fileitem)
+    assert len(scheduled) == 1
+    calls = 0
+
+    def transient(paths: set[Path]) -> None:
+        """
+        首次目录检查暂不可用，下一次必须再次接到同一文件变更。
+        """
+        nonlocal calls
+        calls += 1
+        assert target in paths
+        if calls == 1:
+            raise OSError("临时不可用")
+        state.chain.refresh_local_paths(paths)
+
+    refresh.side_effect = transient
+    scheduled.pop()()
+    assert calls == 2
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).filter_by(media_id="92").one().seasoninfo == {"1": [1, 3]}
+    queue.close()
+    state.chain.refresh_after_transfer(event)
+    assert not scheduled
+
+
+def test_first_local_sync_batches_mixed_rows(standalone: SimpleNamespace) -> None:
+    """
+    首次同步混合有无身份的影片时只发出一批新增命令，重扫无变化不重复写入。
+    """
+    from sqlalchemy import event
+
+    for index in range(100):
+        title = f"样例{index:03d}"
+        (standalone.root / (title + ".mp4")).touch()
+        if index % 2:
+            (standalone.root / (title + ".nfo")).write_text(
+                f"<movie><title>{title}</title><tmdbid>{1000 + index}</tmdbid></movie>"
+            )
+    writes: list[str] = []
+    with standalone.sessions() as db:
+        engine = db.get_bind()
+
+    def record(_conn, _cursor, statement, _parameters, _context, _executemany) -> None:
+        """
+        在驱动边界统计实际写操作次数，不依赖 ORM 中间行为。
+        """
+        operation = statement.split(maxsplit=1)[0].upper()
+        if operation in {"INSERT", "UPDATE", "DELETE"}:
+            writes.append(statement.split()[2])
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        assert standalone.chain.sync_local() == (102, 0)
+        assert standalone.chain.sync_local() == (0, 0)
+        assert writes == ["mediaserveritem", "locallibraryrevision"]
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+
+def test_indexed_browse_uses_authorized_page_and_history(standalone: SimpleNamespace,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    验证 SQL 分页确实生效，只有本页及其子集读取观看记录，其他目录的数量与排序不参与。
+    """
+    from sqlalchemy import event
+
+    state = standalone
+    for index in range(10):
+        (state.root / f"Film{index}.mp4").touch()
+        (state.root / f"Film{index}.nfo").write_text(
+            f"<movie><title>Test_{index}</title><year>2024</year><rating>{10-index}</rating></movie>")
+    assert state.chain.sync_local() == (12, 0)
+    state.module.stop()
+    files.scan.cache_clear()
+    keys = []
+    statements = []
+
+    def read(_self, ids):
+        """
+        记录一次用户配置批读涉及的编号。
+        """
+        keys.append(list(ids))
+        return {}
+
+    def observe(_conn, _cursor, statement, _parameters, _context, _many):
+        """
+        验证指纹、计数和排序由数据库完成。
+        """
+        statements.append(statement)
+
+    monkeypatch.setattr(library.WatchHistory, "read_many", read)
+    member = TokenPayload(sub=7, username="alice")
+    with state.sessions() as db:
+        engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        page = state.chain.user_library(member, paged=True).browse_items(
+            start_index=4, limit=2, keyword="TeST_", year=2024, item_type="电影", sort_by="rating", library_id="a")
+        assert page.total_count == 10 and [row.title for row in page.items] == ["Test_4", "Test_5"]
+        assert len(statements) == 3 and "LIMIT" in statements[-1] and "ORDER BY" in statements[-1]
+        assert keys == [[row.item_id for row in page.items]]
+        page = state.chain.user_library(TokenPayload(sub=8), paged=True).browse_items(start_index=0, limit=2)
+        assert len(keys[-1]) == 2 and page.items[0].episode_count == 2 and page.total_count == 1
+        settings = json.loads(state.config.read_text())
+        settings[0]["allowed_ratings"] = {"7": []}
+        state.config.write_text(json.dumps(settings))
+        assert not state.chain.user_library(member, paged=True).browse_items(start_index=0, limit=10).total_count
+        assert len(statements) == 6
+        state.config.write_text(json.dumps(settings[1:]))
+        assert not state.chain.user_library(member, paged=True).browse_items(start_index=0, limit=10).items
+    finally:
+        event.remove(engine, "before_cursor_execute", observe)
+
+
+def test_manual_and_periodic_index_status(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    定时和管理员单库校准共享同一个队列，目录错误时显示失败且原索引可恢复。
+    """
+    from app.api.dependencies.locallibrary import manage_libraries
+    from app.application import localrefresh
+
+    state = standalone
+    jobs = []
+    queue = localrefresh.LocalRefreshQueue(state.chain.refresh_local_paths, files.settings_present, state.chain.sync_local)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    monkeypatch.setattr(localrefresh, "ThreadHelper", lambda: SimpleNamespace(submit=jobs.append))
+    monkeypatch.setattr(localrefresh, "time", SimpleNamespace(sleep=lambda _: None))
+    state.module.scheduler_job()
+    state.module.scheduler_job()
+    assert len(jobs) == 1 and manage_libraries({}).scan.state == "queued"
+    jobs.pop()()
+    status = manage_libraries({})
+    assert status.scan.state == "complete" and status.scan.changed == 2 and status.scan.progress == 100
+    change = files.LibraryChange(action="refresh", id="a", revision=status.revision)
+    offline = state.root.rename(state.root.with_name("out"))
+    assert manage_libraries({}, change).scan.library_id == "a"
+    jobs.pop()()
+    assert manage_libraries({}).scan.state == "failed"
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).count() == 2
+    offline.rename(state.root)
+    manage_libraries({}, change)
+    jobs.pop()()
+    assert manage_libraries({}).scan.state == "complete"
+
+
+def test_dashboard_includes_only_scoped_local_counts(standalone: SimpleNamespace) -> None:
+    """
+    仪表板通过已验证的账号统计；没有请求作用域的分发、明确的外部服务查询均不计入本地库。
+    """
+    from app.api.endpoints import dashboard
+    from app.application.dashboard import DashboardQueryService
+    from app.chain.dashboard import DashboardChain
+
+    chain = object.__new__(DashboardChain)
+    chain._module_dispatcher = standalone.dispatcher
+    monthly = SimpleNamespace(movies=0, tv_shows=0, episodes=0, music=0)
+    query = DashboardQueryService(repository=SimpleNamespace(monthly_media_statistics=lambda: monthly),
+                                  media_statistics=chain.media_statistic)
+    admin = SimpleNamespace(id=1, is_superuser=True)
+    stats = dashboard.statistic(service=query, _=admin)
+    assert (stats.movie_count, stats.tv_count, stats.episode_count) == (1, 1, 2)
+    assert dashboard.statistic(name=library.SERVER, service=query, _=admin).movie_count == 1
+    assert not dashboard.statistic(name="external", service=query, _=admin).movie_count
+    assert not chain.media_statistic()
+    member = SimpleNamespace(id=7, is_superuser=False)
+    visible = dashboard.statistic(service=query, _=member)
+    assert visible.movie_count == 1 and not visible.tv_count
+    assert dashboard.statistic2("", service=query).episode_count == 2
+    assert not chain.media_statistic()
+
+
+def test_music_album_and_recording_use_host_tags(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    实际读取两份带标签的静音 WAV，检验音乐开关、整专曲数、单曲冲突和目录隔离。
+    """
+    import wave
+
+    from mutagen.id3 import TALB, TIT2, TPE1, TRCK
+    from mutagen.wave import WAVE
+
+    from app.domain.context import MusicInfo
+
+    state = standalone
+    monkeypatch.setattr(settings, "MUSIC_ENABLE", True)
+    for number in (1, 2):
+        path = state.root / f"song{number}.wav"
+        with wave.open(str(path), "wb") as audio:
+            audio.setparams((1, 2, 8000, 0, "NONE", ""))
+            audio.writeframes(bytes(16000))
+        tagged = WAVE(path)
+        tagged.add_tags()
+        for frame in (TALB(text="样例专辑"), TIT2(text=f"样例曲目{number}"), TPE1(text="测试艺人"), TRCK(text=str(number))):
+            tagged.tags.add(frame)
+        tagged.save()
+    assert state.chain.sync_local() == (3, 0)
+    album = MusicInfo(music_type="album", title="样例专辑", artists=["测试艺人"], total_tracks=2)
+    song = MusicInfo(title="样例曲目2", artists=["测试艺人"], album="样例专辑", track_number=2)
+    with mediaserver.media_library_scope(member=TokenPayload(sub=7)):
+        catalog = state.module.get_instance()
+        assert catalog.statistic().music_count == 2
+        parent = catalog.exists(album).itemid
+        track = catalog.exists(song).itemid
+        assert catalog.view.require(track).parent_id == parent
+        assert [row.item_id for row in catalog.view.search_library("曲目2", ["音乐"], 10)] == [track]
+        assert catalog.view.browse(parent_id=parent, offset=0, limit=10).total_count == 2
+        album.total_tracks = 3
+        song.artists = ["另一位"]
+        assert not catalog.exists(album) and not catalog.exists(song)
+    with mediaserver.media_library_scope(member=TokenPayload(sub=8)):
+        assert state.module.get_instance().statistic().music_count == 0
+    with state.sessions() as db:
+        row = db.query(MediaServerItem).filter_by(item_type=MediaType.MUSIC.value).one()
+        assert row.note["song_count"] == 2 and len(row.note["versions"]) == 2
+    monkeypatch.setattr(settings, "MUSIC_ENABLE", False)
+    assert track not in library.LocalLibrary(TokenPayload(sub=7), history=False).items
+    assert state.chain.sync_local() == (0, 1)
+    monkeypatch.setattr(settings, "MUSIC_ENABLE", True)
+    assert track in library.LocalLibrary(TokenPayload(sub=7), history=False).items
+    assert all((state.root / f"song{i}.wav").is_file() for i in (1, 2))
+
+
+def test_host_search_and_wallpapers_are_member_only(standalone: SimpleNamespace) -> None:
+    """
+    未绑定身份或只处于全局任务的插件不能提取本地壁纸，显式成员只得到自己的缩略图入口。
+    """
+    state = standalone
+    (state.root / "Film-fanart.jpg").write_bytes(b"preview")
+    assert not state.module.mediaserver_latest_images(None)
+    with mediaserver.media_library_scope(background=True):
+        assert not state.module.mediaserver_latest_images(None)
+    with mediaserver.media_library_scope(member=TokenPayload(sub=7)):
+        assert not state.chain.search_library("连续剧")
+        result, = state.chain.search_library("电影甲")
+        assert result.item_id == state.chain.latest(library.SERVER)[0].item_id
+        image, = state.module.mediaserver_latest_images(None)
+        assert result.item_id in image and "index=-2" in image and str(state.root) not in image
+    with mediaserver.media_library_scope(member=TokenPayload(sub=8)):
+        assert not state.module.mediaserver_latest_images(None)
+        assert not state.chain.search_library("电影甲")
+
+
+def _sample_movie(path: Path) -> None:
+    """
+    生成八秒静音测试视频。无本机 FFmpeg 时仍保留业务和字节范围用例，解码验证单独执行。
+    """
+    import shutil
+    import subprocess
+
+    if binary := shutil.which("ffmpeg"):
+        subprocess.run([binary, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=160x90:r=8:d=8",
+                        "-an", "-c:v", "mpeg4", "-movflags", "+faststart", str(path)], check=True, timeout=20)
+    else:
+        path.write_bytes(b"isolated-local-library-sample" * 128)
+
+
+def _delivery_chains(state: SimpleNamespace, inbox: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """
+    连接真实下载、订阅、完成及观看记录事务，仅替换外部来源、下载器、通知和统计上报。
+    """
+    from app.application import localwatch
+    from app.application.directory import DirectoryHelper
+    from app.application.security.userconfig import UserConfigurationService
+    from app.chain.download import DownloadChain, submission
+    from app.chain.subscribe.facade import SubscribeChain
+    from app.db.adapters.configuration import TransactionalUserConfigurationRepository
+    from app.db.adapters.history.download import TransactionalDownloadHistoryRepository
+    from app.db.adapters.subscription import TransactionalSubscriptionRepository
+    from app.db.oper.userconfig import UserConfigOper
+    from app.schemas.message import Message
+    from app.schemas.system import TransferDirectoryConf
+    from app.startup.composition import subscription
+
+    def restart() -> None:
+        """
+        丢弃目录、卡片及成员进程快照，新建仓储只从本次 SQLite 读取进度。
+        """
+        state.module.stop()
+        files.scan.cache_clear()
+        files._nfo.cache_clear()
+        snapshot = object.__new__(UserConfigOper)
+        snapshot.__init__()
+        repository = TransactionalUserConfigurationRepository(state.sessions, snapshot)
+        repository.load_snapshot()
+        config = UserConfigurationService(repository)
+        monkeypatch.setattr(localwatch, "get_configured_user_configuration", lambda: config)
+
+    restart()
+    monkeypatch.setattr(DirectoryHelper, "get_download_dirs", lambda _self: [
+        TransferDirectoryConf(name="样例", priority=1, storage="local", download_path=str(inbox))])
+    monkeypatch.setattr(submission, "MediaChain", lambda: SimpleNamespace(supplement_tmdb_info=lambda info, _meta: info))
+    monkeypatch.setattr(subscription, "SessionFactory", state.sessions)
+    monkeypatch.setattr(subscription, "_publish_completed", Mock())
+    monkeypatch.setattr(subscription, "_publish_modified_sync", Mock())
+    download = object.__new__(DownloadChain)
+    download.media_server_repository = state.chain.media_server_repository
+    download._module_dispatcher = state.dispatcher
+    download.eventmanager = Mock()
+    download.eventmanager.send_event.return_value = None
+    download.post_message = Mock()
+    download._submit_download_added_task = Mock()
+    download.download_history_repository = TransactionalDownloadHistoryRepository(sync_session=state.sessions,
+                                                                                 async_session=Mock())
+    download.download_torrent = Mock(return_value=(b"isolated-test-content", "test", []))
+    download.download = Mock(return_value=("isolated", "fixture-hash", "Original", "添加下载成功"))
+    monkeypatch.setattr("app.chain.subscribe.refresh.DownloadChain", lambda: download)
+    subscribe = object.__new__(SubscribeChain)
+    subscribe.subscription_repository = TransactionalSubscriptionRepository(state.sessions, Mock())
+    subscribe.subscription_completion_scope = subscription.subscription_completion_scope
+    subscribe.sync_subscription_mutation_scope = subscription.sync_subscription_mutation_scope
+    subscribe.eventmanager = download.eventmanager
+    subscribe.post_message = Mock()
+    subscribe._SubscribeChain__build_completion_notification = Mock(return_value=Message(title="已完成"))
+    subscribe._SubscribeChain__report_completed = Mock(return_value=True)
+    state.chain.eventmanager = download.eventmanager
+    return SimpleNamespace(download=download, subscribe=subscribe, restart=restart, completion=subscription._publish_completed)
+
+
+def _transfer_and_scrape(state: SimpleNamespace, meta: MetaVideo, info: MediaInfo, source: Path,
+                         target: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """
+    测试实际冻结计划、复制和刮削落盘。两条变更提示交由同一队列处理，不在用例里主动同步库。
+    """
+    from app.application import localrefresh
+    from app.application.transfer.workflow import TransferPlanningInput
+    from app.chain.scraping import ScrapingChain, ScrapingConfig
+    from app.modules.filemanager.storages.local import LocalStorage
+    from app.modules.filemanager.transhandler import TransHandler
+    from app.runtime.events import Event
+    from app.schemas.types import EventType, ScrapingTarget
+
+    storage = LocalStorage()
+    item = storage.get_item(source)
+    handler = TransHandler()
+    monkeypatch.setattr("app.modules.filemanager.transhandler.eventmanager.send_event", Mock(return_value=None))
+    plan = TransferPlanningInput(source_fileitem=item.model_dump(mode="json"), target_path=str(target),
+                                 target_storage="local", requested_transfer_type="copy", need_scrape=True)
+    checkpoint = handler.plan_transfer(plan, meta=meta, mediainfo=info, source_oper=storage, target_storage="local",
+                                       target_path=target, transfer_type="copy", need_scrape=True, need_rename=True,
+                                       need_notify=False, overwrite_mode="never", episodes_info=None, preview=False)
+    final = Path(checkpoint.final_target_path)
+    assert final.is_relative_to(target) and not final.exists()
+    result = handler.execute_transfer_plan(checkpoint, meta=meta, mediainfo=info, source_oper=storage, target_oper=storage)
+    assert result.success and result.need_scrape and final.read_bytes() == source.read_bytes()
+    jobs = []
+    queue = localrefresh.LocalRefreshQueue(state.chain.refresh_local_paths, files.settings_present)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    monkeypatch.setattr(localrefresh, "ThreadHelper", lambda: SimpleNamespace(submit=jobs.append))
+    monkeypatch.setattr(localrefresh, "time", SimpleNamespace(sleep=lambda _: None))
+    state.chain.refresh_after_transfer(Event(EventType.TransferComplete, {
+        "transferinfo": result, "fileitem": item, "meta": meta, "mediainfo": info,
+    }))
+    scraper = object.__new__(ScrapingChain)
+    scraper.scraping_policies = ScrapingConfig()
+    scraper.storagechain = SimpleNamespace(get_file_item=lambda storage, path: LocalStorage().get_item(path),
+                                           upload_file=storage.upload)
+    scraper.metadata_nfo = lambda meta, **kwargs: MediaScraperHelper.get_metadata_nfo(**kwargs)
+    scraper._submit_mediaserver_refresh = state.module.mediaserver_refresh_items
+    tv = info.type == MediaType.TV
+    with scraper._nfo_refresh_batch():
+        if tv:
+            scraper._scrape_nfo_generic(storage.get_item(target), meta, info, ScrapingTarget.TV)
+        scraper._scrape_nfo_generic(storage.get_item(final), meta, info, ScrapingTarget.EPISODE if tv else ScrapingTarget.MOVIE,
+                                    parent_fileitem=storage.get_item(final.parent), season_number=1 if tv else None,
+                                    episode_number=2 if tv else None)
+    assert final.with_suffix(".nfo").is_file() and len(jobs) == 1
+    jobs.pop()()
+    assert queue.status.state == "complete" and queue.status.changed == 1
+    return final
+
+
+def _verify_local_resume(state: SimpleNamespace, user: TokenPayload, work: str, content: bytes,
+                         restart, monkeypatch: pytest.MonkeyPatch, tv: bool) -> None:
+    """
+    两个隔离的 HTTP 客户端验证清单、字节范围、重载续播、已看、迟到回调与换集。
+    """
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.dependencies import locallibrary
+    from app.api.endpoints import mediaserver as routes
+
+    monkeypatch.setattr(locallibrary, "MediaServerChain", lambda: state.chain)
+    monkeypatch.setattr(routes, "MediaServerChain", lambda: state.chain)
+    app = FastAPI()
+    app.include_router(routes.router, prefix="/api/v1/mediaserver")
+    for dependency in (routes.verify_token, routes.verify_resource_token, routes.verify_media_stream_token):
+        app.dependency_overrides[dependency] = lambda: user
+    app.dependency_overrides[routes.get_optional_mediaserver_favorite_service] = lambda: None
+    base = "http://testserver/api/v1/mediaserver/"
+    with TestClient(app, base_url=base) as first:
+        params = {"server": library.SERVER, "itemid": work}
+        detail = first.get("detail", params=params).json()["data"]
+        assert detail["item_id"] == work
+        if tv:
+            episodes = first.get("episodes", params=params).json()["data"]["1"]
+            assert set(episodes) == {"1", "2", "3"}
+            params["itemid"] = episodes["2"]
+        manifest = first.get("stream-info", params=params).json()["data"]
+        url = manifest["content_url"]
+        assert first.get(url).content == content
+        stream = first.get(url, headers={"Range": "bytes=16-63"})
+        assert stream.status_code == 206 and stream.content == content[16:64]
+        report = dict(server=library.SERVER, item_id=params["itemid"], media_source_id=manifest["media_source_id"],
+                      play_session_id=manifest["play_session_id"], seq=1, state="stopped", position_ms=3200, duration_ms=8000)
+        assert first.post("progress", json=report).json()["data"]["reported"]
+    restart()
+    with TestClient(app, base_url=base) as second:
+        resumed = second.get("stream-info", params=params).json()["data"]
+        assert resumed["resume_position_ms"] == 3200 and resumed["play_session_id"] != report["play_session_id"]
+        assert not second.post("progress", json=dict(report, seq=2)).json()["data"]["reported"]
+        report.update(play_session_id=resumed["play_session_id"], position_ms=7980)
+        assert second.post("progress", json=report).json()["data"]["reported"]
+        assert second.get("detail", params=params).json()["data"]["played"]
+        assert not second.post("progress", json=dict(report, seq=3, position_ms=20)).json()["data"]["reported"]
+        if tv:
+            third = second.get("stream-info", params=dict(params, itemid=episodes["3"])).json()["data"]
+            assert third["episode_number"] == 3 and not third["resume_position_ms"]
+        user.sub = 999
+        assert second.get(url).status_code == 404
+
+
+@pytest.mark.parametrize("tv", [False, True], ids=["movie", "series"])
+def test_independent_delivery_to_resume(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tv: bool) -> None:
+    """
+    只配置 MP 本地服务的两个独立场景。从发现、订阅、真实批选和下载历史到整理、刮削、自动入库和观看。
+    """
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    from app.api.dependencies import locallibrary
+    from app.api.endpoints import media as discovery
+    from app.application.subscription.cards import MediaStatusService
+    from app.application.subscription.contract import SubscriptionIdentity, SubscriptionPatch
+    from app.db.models.subscribehistory import SubscribeHistory
+    from app.db.oper.mediaserver import MediaServerOper
+    from app.db.oper.subscribe import SubscribeOper
+    from app.domain.context import Context, TorrentInfo
+    from app.schemas.media import MediaStatusQuery
+    from app.workflow.actions.add_download import AddDownloadAction
+
+    state = standalone
+    inbox = state.root.parent / "inbox"
+    inbox.mkdir()
+    (state.root / "Film.mp4").unlink()
+    (state.root / "Film.nfo").unlink()
+    target = state.shows if tv else state.root
+    info = state.tv if tv else state.film
+    info.year = "2024"
+    user = TokenPayload(sub=8 if tv else 7, username="alice")
+    chains = _delivery_chains(state, inbox, monkeypatch)
+    monkeypatch.setattr(locallibrary, "MediaServerChain", lambda: state.chain)
+    monkeypatch.setattr(discovery, "get_media_mapping_port", lambda: None)
+    monkeypatch.setattr("app.workflow.actions.add_download.DownloadChain", lambda: chains.download)
+    actor = SimpleNamespace(id=user.sub, name=user.username, is_superuser=False)
+    season = 1 if tv else None
+    query = MediaStatusQuery(media_source=info.media_source, media_id=info.media_id, title=info.title,
+                             year=info.year, mtype=info.type, season=season)
+
+    async def card():
+        """
+        从发现 API 查询实际 SQLite 投影和当前账号的本地可见条目。
+        """
+        engine = create_async_engine(f"sqlite+aiosqlite:///{inbox.parent / 'standalone.db'}")
+        try:
+            async with AsyncSession(engine) as session:
+                status = MediaStatusService(MediaServerOper(session), SubscribeOper(session))
+                return (await discovery.media_status([query], status, actor))[0]
+        finally:
+            await engine.dispose()
+
+    assert not service._config_loader(None) and settings.LOCAL_EXISTS_SEARCH is False
+    with state.sessions() as db:
+        assert not db.query(MediaServerItem).count()
+    before = asyncio.run(card())
+    assert bool(before.item_id) == tv and not before.subscribed
+    identity = SubscriptionIdentity(media_source=info.media_source, media_id=info.media_id, type=info.type.value, season=season)
+    payload = SubscriptionPatch(dict(name=info.title, year=info.year, type=info.type.value, state="R", season=season,
+                                     media_source=info.media_source, media_id=info.media_id,
+                                     total_episode=3 if tv else None, start_episode=1, lack_episode=1, username="alice"))
+    repository = chains.subscribe.subscription_repository
+    sub_id, _ = repository.add(identity, payload, username="alice")
+    sub = repository.get(sub_id)
+    assert sub and asyncio.run(card()).subscribed
+    meta = MetaVideo("连续剧乙 S01E02" if tv else "电影甲 2024")
+    ready, gaps = chains.subscribe.resolve_subscribe_missing(sub, meta, info)
+    assert not ready
+    if tv:
+        assert gaps["tmdb:92"][1].episodes == [2]
+    candidates = []
+    for number in ([1, 2, 3] if tv else [1, 2]):
+        title = f"连续剧乙 S01E{number:02d}" if tv else f"电影甲 2024 {number}080p"
+        candidates.append(Context(meta_info=MetaVideo(title), media_info=info,
+                                  torrent_info=TorrentInfo(title=title, site_name="样例", enclosure="https://fixture.invalid/input")))
+    downloaded, left = chains.download.batch_download(contexts=candidates, no_exists=gaps, save_path=str(inbox))
+    assert not left and len(downloaded) == 1
+    assert not tv or downloaded[0].selected_episodes == [2]
+    chains.download.download.assert_called_once()
+    assert chains.download.download_history_repository.get_by_hash("fixture-hash")
+    source = inbox / ("Series.S01E02.mp4" if tv else "Film.mp4")
+    _sample_movie(source)
+    final = _transfer_and_scrape(state, meta, info, source, target, monkeypatch)
+    ready, gaps = chains.subscribe.resolve_subscribe_missing(sub, meta, info)
+    assert ready and not gaps
+    chains.subscribe.finish_subscribe_or_not(sub, meta, info, lefts=gaps, force=ready)
+    chains.completion.assert_called_once()
+    assert repository.get(sub_id) is None
+    with state.sessions() as db:
+        assert db.query(SubscribeHistory).one().media_id == info.media_id
+        record = db.query(MediaServerItem).filter_by(media_id=info.media_id).one()
+        if tv:
+            assert record.seasoninfo == {"1": [1, 2, 3]}
+        work = record.item_id
+    after = asyncio.run(card())
+    assert (after.item_id, after.server, after.subscribed) == (work, library.SERVER, False)
+    assert AddDownloadAction("only-missing")._skip_existing(info, meta)
+    chains.download.download.assert_called_once()
+    assert library.LocalLibrary(user).home(1)[0].item_id == work
+    _verify_local_resume(state, user, work, final.read_bytes(), chains.restart, monkeypatch, tv)

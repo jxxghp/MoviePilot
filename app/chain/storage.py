@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, cast
 
 from app.application.directory import DirectoryHelper
+from app.application.localrefresh import request_local_refresh
 from app.application.storage import storage_module_invocation
 from app.chain.base import ChainBase
 from app.runtime.log import logger
@@ -110,7 +111,10 @@ class StorageChain(ChainBase):
         :param path: 本地文件路径
         :param new_name: 新文件名
         """
-        return cast(Optional[_SchemaFileItem], self.run_module("upload_file", fileitem=fileitem, path=path, new_name=new_name))
+        uploaded = cast(Optional[_SchemaFileItem], self.run_module("upload_file", fileitem=fileitem, path=path, new_name=new_name))
+        if uploaded and uploaded.path and (uploaded.storage or fileitem.storage or "local") == "local":
+            request_local_refresh([Path(uploaded.path)])
+        return uploaded
 
     @storage_module_invocation('link_file')
     def link_file(self, fileitem: _SchemaFileItem, target_file: Path) -> Optional[bool]:
@@ -121,21 +125,31 @@ class StorageChain(ChainBase):
         :param target_file: 目标存储中的完整文件路径
         :return: 存储实现报告的成功标记；未提供硬链接能力时返回 None
         """
-        return cast(Optional[bool], self.run_module("link_file", fileitem=fileitem, target_file=target_file))
+        linked = cast(Optional[bool], self.run_module("link_file", fileitem=fileitem, target_file=target_file))
+        if linked and (fileitem.storage or "local") == "local":
+            request_local_refresh([target_file])
+        return linked
 
     @storage_module_invocation('delete_file')
     def delete_file(self, fileitem: _SchemaFileItem) -> Optional[bool]:
         """
         删除文件或目录
         """
-        return cast(Optional[bool], self.run_module("delete_file", fileitem=fileitem))
+        deleted = cast(Optional[bool], self.run_module("delete_file", fileitem=fileitem))
+        if deleted and fileitem.path and (fileitem.storage or "local") == "local":
+            request_local_refresh([Path(fileitem.path)])
+        return deleted
 
     @storage_module_invocation('rename_file')
     def rename_file(self, fileitem: _SchemaFileItem, name: str) -> Optional[bool]:
         """
         重命名文件或目录
         """
-        return cast(Optional[bool], self.run_module("rename_file", fileitem=fileitem, name=name))
+        renamed = cast(Optional[bool], self.run_module("rename_file", fileitem=fileitem, name=name))
+        if renamed and fileitem.path and (fileitem.storage or "local") == "local":
+            old_path = Path(fileitem.path)
+            request_local_refresh([old_path, old_path.parent / name])
+        return renamed
 
     def exists(self, fileitem: _SchemaFileItem) -> Optional[bool]:
         """

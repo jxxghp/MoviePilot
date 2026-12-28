@@ -4,13 +4,14 @@
 
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
 
-from sqlalchemy import literal, or_, select
+from sqlalchemy import insert, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.application.subscription.cards import LibraryCandidate
 from app.db.base import DbOper
-from app.db.models.mediaserver import MediaServerItem
+from app.db.models.mediaserver import LocalLibraryRevision, MediaServerItem
+from app.schemas.mediaserver import LOCAL_MEDIA_SERVER
 
 if TYPE_CHECKING:
     from app.schemas.types import MediaSource
@@ -119,6 +120,57 @@ class MediaServerOper(DbOper):
 
         self._stage_create(MediaServerItem(**kwargs))
         return True
+
+    def replace_local(self, payloads: list[dict[str, Any]], libraries: Optional[set[str]],
+                      revisions: dict[str, str]) -> tuple[int, int]:
+        """
+        比对完整快照，只写变化行。保留历史同名外部配置的数据，禁止用不完整索引覆盖整库。
+        """
+        def publish(session: Session) -> tuple[int, int]:
+            """
+            在调用方事务内完成差异写入和过期清理，禁止逐条提交。
+            """
+            statement = select(MediaServerItem).where(MediaServerItem.server == LOCAL_MEDIA_SERVER)
+            if libraries is not None:
+                statement = statement.where(MediaServerItem.library.in_(libraries))
+            previous = {row.item_id: row for row in session.scalars(statement)
+                        if isinstance(row.note, dict) and row.note.get("local_index") == 1}
+            additions: list[dict[str, Any]] = []
+            changed = 0
+            for payload in payloads:
+                if payload["server"] != LOCAL_MEDIA_SERVER or (libraries is not None and payload["library"] not in libraries):
+                    raise ValueError("本地条目超出本次同步范围")
+                old = previous.pop(payload["item_id"], None)
+                if old is None:
+                    additions.append(payload)
+                    changed += 1
+                    continue
+                normalized = dict(payload, seasoninfo={str(k): v for k, v in payload["seasoninfo"].items()},
+                                  year=str(payload["year"]) if payload["year"] is not None else None)
+                if any(getattr(old, k) != v for k, v in normalized.items() if k != "lst_mod_date"):
+                    for key, value in normalized.items():
+                        setattr(old, key, value)
+                    changed += 1
+            if additions:
+                # 快照无需回填自增主键，显式空值可让不同来源的条目共享一次批量写入。
+                session.execute(insert(MediaServerItem).execution_options(render_nulls=True), additions)
+            for row in previous.values():
+                session.delete(row)
+            versions = {row.library: row for row in session.scalars(select(LocalLibraryRevision))}
+            added_versions = []
+            for library_id, fingerprint in revisions.items():
+                if marker := versions.pop(library_id, None):
+                    marker.fingerprint = fingerprint
+                else:
+                    added_versions.append(dict(library=library_id, fingerprint=fingerprint))
+            if added_versions:
+                session.execute(insert(LocalLibraryRevision), added_versions)
+            if libraries is None:
+                for marker in versions.values():
+                    session.delete(marker)
+            return changed, len(previous)
+
+        return self._execute_sync_write(publish)
 
     def empty(self, server: Optional[str] = None) -> None:
         """
@@ -295,7 +347,8 @@ class MediaServerOper(DbOper):
         statement = select(
             item.media_source, item.media_id, item.title, item.year, item.item_type, item.server, item.item_id,
             item.seasoninfo if include_seasons else literal(None),
-        ).where(or_(item.media_id.in_(media_ids), item.title.in_(titles))).order_by(item.id)
+        ).where(or_(item.media_id.in_(media_ids), item.title.in_(titles)),
+                or_(item.server.is_(None), item.server != LOCAL_MEDIA_SERVER)).order_by(item.id)
         rows = await self._execute_async_query(lambda session: session.execute(statement))
         return [
             LibraryCandidate(source, media_id, title, year, mtype, server or "", item_id,

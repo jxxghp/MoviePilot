@@ -169,6 +169,16 @@ class TransactionalUserConfigurationRepository:
         """
         return self._snapshot.get(username=username, key=key)
 
+    def get_many(self, username: str, keys: set[str]) -> dict[str, JsonData]:
+        """
+        在同一版本的配置快照中批量读取指定用户的配置，不读取其他用户或未请求的键。
+
+        :param username: 经过验证的本机用户名，空用户名不访问全局配置
+        :param keys: 待读取的完整配置键集合
+        :return: 存在的配置键及独立值副本，未命中返回空映射
+        """
+        return self._snapshot.get_many(username, keys) if username and keys else {}
+
     def set(
         self,
         username: str,

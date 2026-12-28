@@ -6,15 +6,16 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from typing import Optional, TypeVar, Union
+from typing import Any, Optional, TypeVar, Union
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from app.application.mediaserver import MediaServerSyncItem
-from app.db.models.mediaserver import MediaServerItem
+from app.application.mediaserver import LocalPageQuery, MediaServerSyncItem
+from app.db.models.mediaserver import LocalLibraryRevision, MediaServerItem
 from app.db.oper.mediaserver import MediaServerOper
 from app.db.uow import SqlAlchemyUnitOfWork
+from app.schemas.mediaserver import LOCAL_MEDIA_SERVER
 from app.schemas.types import MediaSource
 
 T = TypeVar("T")
@@ -79,11 +80,12 @@ class TransactionalMediaServerRepository:
         )
         return item_id
 
-    def upsert(self, item: MediaServerSyncItem) -> bool:
+    @staticmethod
+    def _payload(item: MediaServerSyncItem) -> dict[str, Any]:
         """
-        在单个短事务中新增或更新一个媒体库同步条目。
+        解冻统一媒体条目，保持外部服务器和本地目录使用相同的身份及季集列。
         """
-        payload = {
+        return {
             "server": item.server,
             "library": item.library,
             "item_id": item.item_id,
@@ -106,10 +108,56 @@ class TransactionalMediaServerRepository:
             ),
             "lst_mod_date": item.lst_mod_date,
         }
+
+    def upsert(self, item: MediaServerSyncItem) -> bool:
+        """
+        在单个短事务中新增或更新一个媒体库同步条目。
+        """
+        payload = self._payload(item)
         created: bool = self._write(
             lambda repository: repository.upsert(**payload)
         )
         return created
+
+    def local_page(self, query: LocalPageQuery) -> Optional[tuple[list[str], int]]:
+        """
+        先核对所有目标目录版本，再在数据库完成过滤、稳定排序、计数与截取。只返回标识。
+        """
+        if not query.revisions:
+            return None
+        item = MediaServerItem
+        note = item.note
+        conditions = [item.server == LOCAL_MEDIA_SERVER, item.library.in_(list(query.revisions)),
+                      note["local_index"].as_integer() == 1]
+        if query.item_types:
+            conditions.append(item.item_type.in_(query.item_types))
+        if query.year:
+            conditions.append(item.year == query.year)
+        title = note["title"].as_string()
+        if query.keyword:
+            conditions.append(or_(title.contains(query.keyword, autoescape=True),
+                                  note["original"].as_string().contains(query.keyword, autoescape=True)))
+        sort = {"name": title, "premiere_date": note["premiere"].as_string(), "rating": note["rating"].as_float()}
+        primary = sort.get(query.sort, note["modified"].as_integer())
+        ordering = [primary, title, item.item_id] if query.sort != "name" else [title, item.item_id]
+        with self._session_factory() as session:
+            versions = session.execute(select(LocalLibraryRevision.library, LocalLibraryRevision.fingerprint).where(
+                LocalLibraryRevision.library.in_(list(query.revisions))))
+            if dict(versions.tuples().all()) != query.revisions:
+                return None
+            total = session.scalar(select(func.count()).select_from(item).where(*conditions)) or 0
+            order = [column.desc() if query.descending else column.asc() for column in ordering]
+            keys = session.scalars(select(item.item_id).where(*conditions).order_by(*order)
+                                   .offset(query.offset).limit(query.limit))
+            return [key for key in keys if key], total
+
+    def replace_local(self, items: list[MediaServerSyncItem], libraries: Optional[set[str]],
+                      revisions: dict[str, str]) -> tuple[int, int]:
+        """
+        所有目录确认成功后才开启写事务。只替换本地投影，保留未扫描的分库和所有外部服务。
+        """
+        payloads = [self._payload(item) for item in items]
+        return self._write(lambda repository: repository.replace_local(payloads, libraries, revisions))
 
     def delete_item(self, *, server: str, item_id: str) -> int:
         """
@@ -162,6 +210,6 @@ class TransactionalMediaServerRepository:
         在短事务中删除已停用或已移除服务器的条目。
         """
         deleted: int = self._write(
-            lambda repository: repository.delete_excluded_servers(servers)
+            lambda repository: repository.delete_excluded_servers([*servers, LOCAL_MEDIA_SERVER])
         )
         return deleted

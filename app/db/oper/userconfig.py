@@ -2,6 +2,7 @@
 按用户隔离的配置键值的数据访问入口，适配调用方会话及兼容事务执行器。
 """
 
+import builtins
 import copy
 import threading
 from collections.abc import Iterator
@@ -171,6 +172,23 @@ class UserConfigOper(DbOper, metaclass=Singleton):
             except Exception:
                 self.load_snapshot()
                 raise
+
+    def get_many(self, username: str, keys: builtins.set[str]) -> dict[str, JsonData]:
+        """
+        在同一版本的配置快照中批量读取指定用户的配置，不读取其他用户或未请求的键。
+
+        :param username: 经过验证的本机用户名，空用户名不访问全局配置
+        :param keys: 待读取的完整配置键集合
+        :return: 存在的配置键及独立值副本，未命中返回空映射
+        """
+        if not username or not keys:
+            return {}
+        with self._snapshot_lock:
+            self._require_loaded()
+            values = self.__USERCONF.get(username)
+            if not values:
+                return {}
+            return copy.deepcopy({key: values[key] for key in values.keys() & keys})
 
     def get(
         self,

@@ -36,7 +36,7 @@ def test_rss_filter_add_download_accepts_domain_context(monkeypatch, match_media
     media_chain = Mock()
     media_chain.recognize_by_meta.return_value = media
     download_chain = Mock()
-    download_chain.media_exists.return_value = None
+    download_chain.existing_media.return_value = None
     download_chain.download_single.return_value = "hash-show"
     torrent_helper = Mock()
     torrent_helper.filter_torrent.return_value = True
@@ -89,7 +89,7 @@ def test_rss_filter_add_download_accepts_domain_context(monkeypatch, match_media
     assert isinstance(source.meta_info, MetaBase)
     assert isinstance(source.torrent_info, TorrentInfo)
     assert media_chain.recognize_by_meta.call_count == 1
-    assert download_chain.media_exists.call_count == int(only_lack)
+    assert download_chain.existing_media.call_count == int(only_lack)
     assert saved_cache == ["None-Show S01E03"]
     assert result.outputs["downloads"][0].download_id == "hash-show"
     assert result.context.downloads[0].downloader == "qb"

@@ -5,9 +5,12 @@
 import json
 import re
 import threading
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Optional, Protocol, Union
 
 from cachetools import TTLCache, cached
@@ -27,6 +30,7 @@ from app.schemas.mediaserver import (
 from app.schemas.mediaserver import MediaServerItem as _SchemaMediaServerItem
 from app.schemas.mediaserver import MediaServerItemUserState as _SchemaMediaServerItemUserState
 from app.schemas.system import MediaServerConf, ServiceInfo
+from app.schemas.token import TokenPayload
 from app.schemas.types import (
     MUSIC_ENTITY_ALBUM,
     MediaSource,
@@ -233,6 +237,31 @@ class MediaServerItemRef:
     item_id: str
 
 
+@dataclass(frozen=True, slots=True)
+class LocalPageQuery:
+    """
+    只由已授权且未分级的目录构造的分页请求，不将账号、文件名和路径交给 SQL。
+
+    :param revisions: 已授权分库编号及其目录指纹
+    :param item_types: 已归一化的媒体类型集合
+    :param keyword: 已转为小写的标题片段
+    :param year: 可选年份
+    :param sort: 受支持的排序键
+    :param descending: 是否倒序
+    :param offset: 起始位置
+    :param limit: 单次请求的最大条目数
+    """
+
+    revisions: dict[str, str]
+    item_types: set[str]
+    keyword: str
+    year: Optional[str]
+    sort: str
+    descending: bool
+    offset: int
+    limit: int
+
+
 class MediaServerRepository(Protocol):
     """
     Chain 查询与同步媒体服务器本地缓存所需的最小持久化端口。
@@ -269,6 +298,27 @@ class MediaServerRepository(Protocol):
 
         :param item: 本轮同步得到的冻结媒体条目，服务器名称与条目标识共同定位记录
         :return: 新增记录时为 True；更新既有记录或缺少服务器、条目标识时为 False
+        """
+        ...
+
+    def local_page(self, query: LocalPageQuery) -> Optional[tuple[list[str], int]]:
+        """
+        仅从与已授权目录同一代的缓存中读取当前页。
+
+        :param query: 已校验的分库、筛选与排序条件
+        :return: 有序条目标识及总数，快照尚未发布时返回 None
+        """
+        ...
+
+    def replace_local(self, items: list[MediaServerSyncItem], libraries: Optional[set[str]],
+                      revisions: dict[str, str]) -> tuple[int, int]:
+        """
+        原子发布一次完整的本地目录快照，失败回滚且不修改外部缓存。
+
+        :param items: 按作品去重的本地同步条目
+        :param libraries: 指定分库及同组合并库，None 表示完整配置
+        :param revisions: 已确认目录的版本摘要
+        :return: 有变化及过期删除的条目数
         """
         ...
 
@@ -769,6 +819,70 @@ def format_emby_family_item(
         return None
 
 
+@dataclass(slots=True)
+class MediaLibraryScope:
+    """
+    一次业务调用的本地目录身份，离开作用域立即失效，不能被异步子任务长期复用。
+
+    :param member: 只保留本机账号编号与管理员标记，不保存令牌和远端凭据
+    :param background: 显式后台同步或自动查重任务
+    :param library_id: 后台指定的单个目录，其合并组必须一起刷新
+    :param refresh: 发布快照前同步复查目录，查重请求复用稳定快照
+    :param changed_paths: 触发变更的路径，只用于增量校准，不能扩展授权目录
+    :param catalog: 本次操作内惰性创建的只读提供方，避免按集重复扫描
+    :param active: 创建者是否仍在作用域内
+    """
+
+    member: Optional[TokenPayload]
+    background: bool
+    library_id: Optional[str] = None
+    refresh: bool = False
+    changed_paths: frozenset[Path] = frozenset()
+    catalog: Any = None
+    active: bool = True
+
+
+_LIBRARY_SCOPE: ContextVar[Optional[MediaLibraryScope]] = ContextVar("media_library_scope", default=None)
+
+
+def current_library_scope() -> Optional[MediaLibraryScope]:
+    """
+    只返回仍有效的身份。普通插件枚举、缺少登录主体的调用均不获得后台权限。
+    """
+    scope = _LIBRARY_SCOPE.get()
+    return scope if scope and scope.active else None
+
+
+@contextmanager
+def media_library_scope(*, member: Optional[TokenPayload] = None, background: bool = False,
+                        library_id: Optional[str] = None, refresh: bool = False,
+                        changed_paths: frozenset[Path] = frozenset()) -> Iterator[None]:
+    """
+    绑定一个成员请求或后台任务。成员调用内嵌的查重任务沿用原权限，禁止自动提权。
+
+    :param member: 宿主已校验的本机成员
+    :param background: 由宿主显式声明的全库任务，传入成员时无效
+    :param library_id: 后台单库刷新范围
+    :param refresh: 本次是否发布新的目录快照
+    :param changed_paths: 需要强制重读文件属性的变更提示
+    :yields: 作用域内标准媒体模块可使用的只读身份
+    """
+    # 上下文被异步复制后，即便原作用域已失效也不能自动提升为后台身份。
+    if background and member is None and _LIBRARY_SCOPE.get() is not None:
+        yield
+        return
+    identity = (TokenPayload(sub=getattr(member, "sub", None), super_user=getattr(member, "super_user", False) is True)
+                if member is not None else None)
+    scope = MediaLibraryScope(identity, background and member is None, library_id, refresh, changed_paths)
+    token = _LIBRARY_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        scope.active = False
+        scope.catalog = None
+        _LIBRARY_SCOPE.reset(token)
+
+
 class MediaServerHelper(ServiceBaseHelper[MediaServerConf]):
     """
     管理媒体服务器配置，并按类型发现已启用的服务实例。
@@ -784,6 +898,38 @@ class MediaServerHelper(ServiceBaseHelper[MediaServerConf]):
             module_type=ModuleType.MediaServer,
         )
 
+    def builtin_configs(self) -> Iterator[MediaServerConf]:
+        """
+        在有效身份内枚举宿主管理的媒体库，无需读取外部服务或账号配置。
+        """
+        if current_library_scope() is None:
+            return
+        for module in self.running_modules():
+            provider = getattr(module, "builtin_media_config", None)
+            if callable(provider) and isinstance(conf := provider(), MediaServerConf) and conf.name:
+                yield conf
+
+    def restrict_file_lookup(self) -> bool:
+        """
+        已配置本地媒体库的普通成员只能使用授权投影，禁止文件管理查重或路径列表绕过分级。
+        """
+        scope = current_library_scope()
+        if not scope or scope.background or (scope.member and scope.member.super_user and scope.member.sub):
+            return False
+        if scope.catalog is None:
+            next(self.builtin_configs(), None)
+        return bool(scope.catalog and scope.catalog.configured)
+
+    def get_configs(self, include_disabled: bool = False) -> dict[str, MediaServerConf]:
+        """
+        有明确身份时合并内建库。远端账号绑定和配置编辑不读取虚拟配置。
+        """
+        configs = super().get_configs(include_disabled)
+        for conf in self.builtin_configs():
+            if conf.name and (conf.enabled or include_disabled):
+                configs[conf.name] = conf
+        return configs
+
     def is_media_server(
         self,
         service_type: Optional[str] = None,
@@ -795,6 +941,20 @@ class MediaServerHelper(ServiceBaseHelper[MediaServerConf]):
         """
         service = service or self.get_service(name=name)
         return bool(service and service.type == service_type)
+
+
+def get_builtin_media_config() -> Optional[MediaServerConf]:
+    """
+    在任务作用域内读取内置媒体服务，避免为单库刷新访问任何外部服务实例。
+    """
+    return next(MediaServerHelper().builtin_configs(), None)
+
+
+def member_library_restricted() -> bool:
+    """
+    判断当前目录请求是否必须使用已授权条目，禁止回退到独立文件扫描。
+    """
+    return MediaServerHelper().restrict_file_lookup()
 
 
 def get_mediaserver_configs(

@@ -18,6 +18,7 @@ from app.api.dependencies.auth import (
     require_web_operation,
 )
 from app.api.dependencies.history import get_media_status_service
+from app.api.dependencies.locallibrary import member_candidates, member_token
 from app.api.principal import ApiPrincipal
 from app.api.response import (
     CompatibleCountParam,
@@ -138,6 +139,7 @@ async def media_status(
         username=None if current_user.is_superuser else current_user.name,
         owner_identity=None if current_user.is_superuser else getattr(current_user, "notification_identity", None),
         cached_mappings=port.cached_mappings if port is not None else None,
+        local_candidates=lambda ids, titles: member_candidates(member_token(current_user), ids, titles),
     )
 
 

@@ -3,7 +3,7 @@
 """
 
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal, Optional, Protocol
 
@@ -227,6 +227,13 @@ def _library_match(
     return _with_season([row for row in mapped if row.mtype == target.mtype], target.season)
 
 
+def match_library_candidate(item: MediaStatusQuery, rows: list[LibraryCandidate]) -> Optional[LibraryCandidate]:
+    """
+    单条已入库查询沿用卡片的来源冲突、同年回退和指定季语义。
+    """
+    return _library_match(item, _Candidates(rows), None)
+
+
 class _Subscriptions(_Candidates[SubscriptionCandidate]):
     """
     活动订阅仅在原生身份未命中时按共同 TMDB 身份匹配，标题回退不产生虚构的季模式。
@@ -306,6 +313,7 @@ class MediaStatusService:
     async def query(
         self, items: list[MediaStatusQuery], *, username: Optional[str], owner_identity: Optional[str],
         cached_mappings: Optional[Callable[[set[_Identity]], tuple[MediaMapping, ...]]],
+        local_candidates: Optional[Callable[[set[str], set[str]], Awaitable[list[LibraryCandidate]]]] = None,
     ) -> list[MediaStatusResult]:
         """
         同批重复项只解析一次，所有候选分别批量读取，再按原顺序展开。
@@ -314,6 +322,7 @@ class MediaStatusService:
         :param username: 非管理员用户名，管理员传 None
         :param owner_identity: 非管理员的稳定账号身份
         :param cached_mappings: 本机关系快照读取器，未装配时跳过跨源确认
+        :param local_candidates: 仅返回当前已认证账号可见的本地条目，省略时不查询本地目录
         :return: 与输入等长且顺序相同的轻量状态
         """
         keys = [item.model_dump_json(exclude_none=True) for item in items]
@@ -333,7 +342,10 @@ class MediaStatusService:
         seasons = any(item.season is not None for item in library_items) or any(
             target and target.season is not None for target in targets.values()
         )
-        library = _Candidates(await self._library.async_card_items(ids, titles, seasons) if ids or titles else [])
+        candidates = await self._library.async_card_items(ids, titles, seasons) if ids or titles else []
+        if local_candidates and (ids or titles):
+            candidates = [*candidates, *await local_candidates(ids, titles)]
+        library = _Candidates(candidates)
         ids = {item.media_id for item in unique.values() if item.media_id}
         ids.update(row.media_id for row in relations)
         ids.update(target.media_id for target in targets.values() if target)

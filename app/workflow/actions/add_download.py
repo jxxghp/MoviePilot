@@ -7,7 +7,7 @@ from typing import Any, Iterator, Optional, cast
 
 from pydantic import Field
 
-from app.application.mediaserver import MEDIA_SERVER_EXISTENCE_QUERY
+from app.application.mediaserver import MediaServerQueryError, media_library_scope
 from app.chain.download import DownloadChain
 from app.chain.media import MediaChain
 from app.domain.context import Context as DownloadContext
@@ -64,6 +64,34 @@ class AddDownloadAction(BaseAction):
         """
         return not self._has_error
 
+    def _skip_existing(self, media: DownloadMediaInfo, meta: MetaBase) -> bool:
+        """
+        仅下载缺失时复用跨库确认结果。目录不可用时保留动作错误并停止该资源的投递。
+
+        :param media: 已识别的作品
+        :param meta: 含季集范围的资源标题信息
+        :return: 是否跳过当前候选
+        """
+        try:
+            with media_library_scope(background=True):
+                exists = DownloadChain().existing_media(media)
+        except MediaServerQueryError:
+            self._has_error = True
+            logger.warning("媒体库状态尚未确认，本次工作流跳过该下载")
+            return True
+        if not exists:
+            return False
+        if media.type == MediaType.MOVIE:
+            logger.info("%s 已入库，跳过", media.title_year)
+            return True
+        seasons = meta.season_list or []
+        if len(seasons) > 1:
+            logger.warning("%s 有多季，跳过", meta.title)
+            return True
+        season = meta.begin_season if meta.begin_season is not None else (seasons[0] if seasons else 1)
+        episodes = (exists.seasons or {}).get(season) or []
+        return bool(meta.episode_list and set(meta.episode_list).issubset(episodes))
+
     def execute(self, workflow_id: int, params: dict[str, object], context: ActionContext) -> ActionContext:
         """
         将工作流资源还原为下载链所需的领域上下文并添加下载任务。
@@ -89,32 +117,8 @@ class AddDownloadAction(BaseAction):
             download_context = self._to_domain_context(t)
             download_media_info = download_context.media_info
             if action_params.only_lack and isinstance(download_media_info, DownloadMediaInfo):
-                exists_info = DownloadChain().media_exists(download_media_info, query=MEDIA_SERVER_EXISTENCE_QUERY)
-                if exists_info:
-                    if download_media_info.type == MediaType.MOVIE:
-                        # 电影
-                        logger.warning(f"{torrent_info.title} 媒体库中已存在，跳过")
-                        continue
-                    else:
-                        # 电视剧
-                        exists_seasons = exists_info.seasons or {}
-                        meta_info = cast(MetaBase, t.meta_info)
-                        season_list = getattr(meta_info, "season_list", []) or []
-                        if len(season_list) > 1:
-                            # 多季不下载
-                            logger.warning(f"{t.meta_info.title} 有多季，跳过")
-                            continue
-                        else:
-                            begin_season = getattr(meta_info, "begin_season", None)
-                            season_num = begin_season if begin_season is not None else (season_list[0] if season_list else 1)
-                            exists_episodes = exists_seasons.get(season_num)
-                            episode_list = getattr(meta_info, "episode_list", []) or []
-                            if exists_episodes and episode_list:
-                                if set(episode_list).issubset(exists_episodes):
-                                    logger.warning(
-                                        f"{meta_info.title} 第 {season_num} 季第 {episode_list} 集已存在，跳过"
-                                    )
-                                    continue
+                if self._skip_existing(download_media_info, cast(MetaBase, t.meta_info)):
+                    continue
 
             _started = True
             did = DownloadChain().download_single(

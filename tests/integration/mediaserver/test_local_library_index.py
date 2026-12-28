@@ -261,3 +261,49 @@ def test_disc_and_show_sidecars(catalog: SimpleNamespace) -> None:
     assert items["Series"].title == "本地剧名" and str(items["Series"].year) == "2025"
     assert view.art[items["Series"].item_id] == show / "poster.jpg"
     assert view.art[items["Season"].item_id] == show / "season01-poster.jpg"
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_empty_replacement_does_not_confirm_deletion(catalog: SimpleNamespace, restart: bool) -> None:
+    """
+    原路径卸载后剩下的是另一个空目录。热扫描与冷启动都应保留原索引，原卷清空才允许清理。
+    """
+    root = catalog.root
+    film = root / "Feature.mp4"
+    film.touch()
+    tree = files.scan(root)
+    tree.refresh()
+    assert tree.confirmed() and tree.inventory(catalog.minute) == (film,)
+    original = root.rename(root.with_name("offline"))
+    root.mkdir()
+    if restart:
+        files.scan.cache_clear()
+        tree = files.scan(root)
+    tree.refresh(calibrate=True)
+    assert not tree.confirmed()
+    assert not tree.inventory(catalog.minute)
+    root.rmdir()
+    original.rename(root)
+    tree.refresh()
+    assert tree.confirmed() and tree.inventory(catalog.minute) == (film,)
+    film.unlink()
+    tree.refresh()
+    assert tree.confirmed() and not tree.inventory(catalog.minute)
+
+
+def test_mount_shadow_and_changed_root_before_publish(catalog: SimpleNamespace,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    卸载点下露出的其他文件不属于原库，扫描结束后发生的根目录改动也不能确认发布。
+    """
+    root = catalog.root
+    (root / "Movie.mp4").touch()
+    monkeypatch.setattr(Path, "is_mount", lambda path: path == root)
+    tree = files.scan(root)
+    tree.refresh()
+    assert tree.confirmed()
+    (root / "Other.mkv").touch()
+    assert not tree.confirmed()
+    monkeypatch.setattr(Path, "is_mount", lambda _path: False)
+    tree.refresh()
+    assert not tree.confirmed() and not tree.inventory(catalog.minute)

@@ -10,6 +10,7 @@ from typing import Any, Callable, Optional, cast
 from app.adapters.external.mapping import MediaMappingClient
 from app.adapters.external.server import MoviePilotServerHelper
 from app.adapters.system.host import SystemUtils
+from app.adapters.system.locallibrary import settings_present
 from app.application.chain.context import (
     ChainRuntimeContext,
     configure_chain_runtime_context_provider,
@@ -26,6 +27,7 @@ from app.application.image import (
     configure_wallpaper_providers,
     reset_wallpaper_providers,
 )
+from app.application.localrefresh import LocalRefreshQueue, configure_local_refresh
 from app.application.module import ModuleRuntime, configure_module_runtime
 from app.application.server.lookup import MediaMappingLookup, configure_media_mapping_lookup
 from app.application.server.mapping import configure_media_mapping_port
@@ -230,6 +232,10 @@ def configure_chain_runtime_context(
             system_service=system_service,
         )
     )
+    configure_local_refresh(LocalRefreshQueue(
+        lambda paths: MediaServerChain().refresh_local_paths(paths), settings_present,
+        lambda library_id: MediaServerChain().sync_local(library_id),
+    ))
 
 
 def configure_module_runtime_provider() -> None:
@@ -247,6 +253,7 @@ def reset_chain_services() -> None:
     """
     按发布逆序撤销 Chain 无参上下文和壁纸来源。
     """
+    configure_local_refresh(None)
     configure_chain_runtime_context_provider(None)
     reset_directory_classification_resolver()
     reset_wallpaper_providers()
