@@ -1462,12 +1462,19 @@ class MediaServerChain(ChainBase):
     def _sync_local_scope(self, library_id: Optional[str],
                           progress_callback: Optional[Callable[..., None]]) -> Optional[tuple[int, int]]:
         """只在取得扫描所有权后更新状态，分库手动刷新和独立定时服务共用进度。"""
-        from app.application.localrefresh import local_scan_status, record_local_scan
+        from app.application.localrefresh import (
+            LocalScanStopped,
+            is_local_scan_stopped,
+            local_scan_status,
+            record_local_scan,
+        )
 
         def progress(value: float, text: str) -> None:
             """
             仅将进度投影给管理员，沿用外层调度器的回调。
             """
+            if is_local_scan_stopped():
+                raise LocalScanStopped()
             record_local_scan(
                 LocalScanStatus(state="running", progress=int(value), library_id=library_id, message=text)
             )
@@ -1476,6 +1483,11 @@ class MediaServerChain(ChainBase):
 
         try:
             result = self._publish_local_snapshot(library_id, progress)
+        except LocalScanStopped:
+            record_local_scan(LocalScanStatus(state="stopped", library_id=library_id,
+                                              progress=local_scan_status().progress,
+                                              message="已停止媒体库索引"))
+            return None
         except Exception:
             record_local_scan(LocalScanStatus(state="failed", library_id=library_id, progress=local_scan_status().progress,
                                               message="索引未更新，请检查目录挂载、权限和数据库"))
@@ -1493,6 +1505,8 @@ class MediaServerChain(ChainBase):
         """
         在扫描锁内完成枚举、配置复核与单事务替换，所有 I/O 在数据库事务之前收敛。
         """
+        from app.application.localrefresh import LocalScanStopped, is_local_scan_stopped
+
         scope = current_library_scope()
         if not scope or not scope.background:
             raise MediaServerQueryError("成员视图不可用于更新媒体库索引")
@@ -1501,6 +1515,8 @@ class MediaServerChain(ChainBase):
             return None
         if not conf.enabled:
             return self.media_server_repository.replace_local([], None, {})
+        if is_local_scan_stopped():
+            raise LocalScanStopped()
         scope.progress = progress_callback
         progress_callback(value=0, text="正在检查本地媒体目录")
         libraries = self.run_module_strict(
@@ -1512,6 +1528,8 @@ class MediaServerChain(ChainBase):
         rows: dict[str, MediaServerSyncItem] = {}
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
         for number, library in enumerate(libraries, start=1):
+            if is_local_scan_stopped():
+                raise LocalScanStopped()
             progress_callback(
                 value=80 + 12 * (number - 1) / len(libraries),
                 text=f"正在扫描 {library.name}（{number}/{len(libraries)}）",
@@ -1523,16 +1541,16 @@ class MediaServerChain(ChainBase):
             if items is None:
                 raise MediaServerQueryError("无法读取本地媒体库条目")
             for item in items:
-                if runtime_stop_state.is_system_stopped:
-                    return None
+                if is_local_scan_stopped():
+                    raise LocalScanStopped()
                 if item.item_id not in rows:
                     rows[item.item_id] = MediaServerSyncItem.from_item(
                         item, item_type=self._normalize_item_type(item.item_type),
                         seasoninfo=item.seasoninfo or {}, sync_time=stamp, server=LOCAL_MEDIA_SERVER,
                     )
             progress_callback(value=80 + 12 * number / len(libraries), text=f"已扫描 {library.name}，共 {len(rows)} 部")
-        if runtime_stop_state.is_system_stopped:
-            return None
+        if is_local_scan_stopped():
+            raise LocalScanStopped()
         if not scope.catalog or not scope.catalog.confirmed():
             raise MediaServerQueryError("本地媒体库配置或挂载已变化，请重试")
         progress_callback(value=95, text=f"正在写入本地媒体库索引（共 {len(rows)} 部）")

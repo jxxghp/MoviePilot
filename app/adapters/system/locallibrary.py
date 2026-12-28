@@ -107,7 +107,9 @@ class LibraryChange(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     revision: str = Field(pattern=r"^[a-f0-9]{64}$", description="原始配置版本")
-    action: Literal["save", "remove", "refresh", "set_enabled"] = Field(description="保存、移除、刷新或切换本地媒体库")
+    action: Literal["save", "remove", "refresh", "stop", "set_enabled"] = Field(
+        description="保存、移除、刷新、停止索引或切换本地媒体库"
+    )
     enabled: StrictBool | None = Field(default=None, description="仅切换总开关时提交目标状态")
     id: str = Field(default="", description="已有库的固定标识，新增时留空")
     name: str = Field(default="", max_length=100, description="用户可见的库名")
@@ -262,6 +264,8 @@ def _edit_settings(document: dict[str, Any], change: LibraryChange, config: Path
     if change.enabled is not None:
         raise ValueError("请单独修改本地媒体库总开关")
     rows = document["folders"]
+    if change.action == "stop":
+        return
     if change.action == "refresh":
         if not document["enabled"] or not rows:
             raise ValueError("请先启用本地媒体库并添加目录")
@@ -301,9 +305,10 @@ def library_settings(members: dict[int, str], change: LibraryChange | None = Non
             if change.revision != revision:
                 raise StaleLibrarySettings
             _edit_settings(document, change, config, members)
-            if change.action != "refresh":
+            if change.action not in ("refresh", "stop"):
                 revision = _save_settings(path, revision, document)
-            _nfo.cache_clear()
+            if change.action != "stop":
+                _nfo.cache_clear()
         return LibrarySettings(revision=revision, enabled=document["enabled"], folders=document["folders"], members=members)
 
 

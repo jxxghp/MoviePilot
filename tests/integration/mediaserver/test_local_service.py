@@ -1480,3 +1480,43 @@ def test_library_switch_empty_does_not_schedule(standalone: SimpleNamespace, mon
     saved = admin.manage_libraries({}, files.LibraryChange(action="save", name="电影", root=str(standalone.root),
                                                           revision=off.revision))
     assert not saved.enabled and saved.folders and not files.settings_present() and not scan.called
+
+
+def test_stop_local_scan_cancels_queued_and_running_scan(standalone: SimpleNamespace,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    管理员点击停止索引后可清空待执行队列并协作中断在途扫描，同时保留此前已入库的索引条目。
+    """
+    from app.api.dependencies import locallibrary as admin
+    from app.application import localrefresh
+
+    state = standalone
+    assert state.chain.sync_local() == (2, 0)
+    jobs = []
+    scan = Mock(wraps=state.chain.sync_local)
+    queue = localrefresh.LocalRefreshQueue(state.chain.refresh_local_paths, files.settings_present, scan)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    monkeypatch.setattr(localrefresh, "ThreadHelper", lambda: SimpleNamespace(submit=jobs.append))
+    monkeypatch.setattr(localrefresh, "time", SimpleNamespace(sleep=lambda _: None))
+
+    current = admin.manage_libraries({})
+    queued = admin.manage_libraries({}, files.LibraryChange(action="refresh", id="a", revision=current.revision))
+    assert queued.scan is not None and queued.scan.state == "queued"
+    stopped = admin.manage_libraries({}, files.LibraryChange(action="stop", id="a", revision=queued.revision))
+    assert stopped.scan is not None and stopped.scan.state == "stopped"
+    assert stopped.revision == queued.revision
+    jobs.pop()()
+    assert not scan.called
+
+    # 模拟扫描进行到进度回调时触发停止，应安全中止并保留已提交索引而不进入 failed 状态。
+    restarted = admin.manage_libraries({}, files.LibraryChange(action="refresh", id="a", revision=stopped.revision))
+    assert restarted.scan is not None and restarted.scan.state == "queued"
+
+    def trigger_stop_on_progress(*, value: float, text: str) -> None:
+        del value, text
+        localrefresh.stop_local_scan()
+
+    assert state.chain.sync_local("a", progress_callback=trigger_stop_on_progress) is None
+    assert localrefresh.local_scan_status().state == "stopped"
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).count() == 2

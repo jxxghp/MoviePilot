@@ -22,7 +22,7 @@ from app.adapters.cache.localmedia import IndexCache
 from app.adapters.mediastream import _is_audio_path, _is_matching_subtitle
 from app.adapters.system import locallibrary as files
 from app.application.audio import AudioMetadataHelper
-from app.application.localrefresh import local_scan_status
+from app.application.localrefresh import LocalScanStopped, is_local_scan_stopped, local_scan_status
 from app.application.localwatch import WatchHistory
 from app.application.mediaserver import (
     LibraryChangePath,
@@ -777,6 +777,8 @@ class _LibraryIndex:
             """
             仅报告读取数量，不公开目录或文件路径。
             """
+            if progress and is_local_scan_stopped():
+                raise LocalScanStopped()
             if progress:
                 progress(0.6 * done / total, f"读取元数据（{done}/{total}）")
 
@@ -784,6 +786,8 @@ class _LibraryIndex:
         sidecars = files.Sidecars(self._folder.root, directories, progress=metadata_progress)
         groups = {}
         for number, (path, entry) in enumerate(directories.items(), 1):
+            if progress and is_local_scan_stopped():
+                raise LocalScanStopped()
             if entry.videos:
                 groups[path] = previous.groups[path] if previous and self._reuse(previous, path, directories) else _Cards(
                     self._folder, entry.videos, sidecars,

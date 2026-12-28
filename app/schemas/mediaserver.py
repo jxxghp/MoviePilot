@@ -158,7 +158,9 @@ class LocalScanStatus(BaseModel):
     仅供管理员查看的进程内扫描进度，不携带物理路径和成员信息。
     """
 
-    state: Literal["idle", "queued", "running", "complete", "failed"] = Field(default="idle", description="最近任务状态")
+    state: Literal["idle", "queued", "running", "complete", "failed", "stopped"] = Field(
+        default="idle", description="最近任务状态"
+    )
     library_id: Optional[str] = Field(default=None, description="单库任务目标，空表示全库")
     progress: int = Field(default=0, ge=0, le=100, description="完成百分比")
     updated_at: int = Field(default=0, description="状态更新时间，Unix 秒")

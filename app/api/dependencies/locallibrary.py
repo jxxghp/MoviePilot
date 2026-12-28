@@ -33,7 +33,7 @@ from app.adapters.system import locallibrary as files
 from app.adapters.system.readonlystorage import storage_account, storage_labels
 from app.api.principal import ApiPrincipal
 from app.application.danmaku import is_danmaku_enabled
-from app.application.localrefresh import local_scan_status, request_local_scan
+from app.application.localrefresh import local_scan_status, request_local_scan, stop_local_scan
 from app.application.mediaserver import MediaServerItemUnavailable, get_builtin_media_config, media_library_scope
 from app.application.mediaserverfavorite import MediaServerFavoriteRecord
 from app.application.scheduling import update_local_library_job
@@ -61,9 +61,11 @@ def manage_libraries(members: dict[int, str], change: LibraryChange | None = Non
     except OSError as exc:
         raise HTTPException(503, "请检查媒体库配置文件的读写权限") from exc
     result.storages, result.storage_types = storage_labels()
-    if change and change.action != "refresh":
+    if change and change.action not in ("refresh", "stop"):
         update_local_library_job()
-    if result.active:
+    if change and change.action == "stop":
+        result.scan = stop_local_scan()
+    elif result.active:
         if change:
             target = (change.id or None) if change.action == "refresh" else None
             result.scan = request_local_scan(target)

@@ -5,7 +5,7 @@
 import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from time import time as timestamp
 from typing import Optional
 
@@ -14,6 +14,10 @@ from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.runtime.thread import ThreadHelper
 from app.schemas.mediaserver import LocalScanStatus
+
+
+class LocalScanStopped(Exception):
+    """管理员主动停止或进程退出时用于安全中断在途本地媒体库扫描。"""
 
 
 class LocalRefreshQueue:
@@ -32,6 +36,7 @@ class LocalRefreshQueue:
         self.status = LocalScanStatus()
         self._enabled = enabled
         self._lock = Lock()
+        self._stop_event = Event()
         self._paths: set[LibraryChangePath] = set()
         self._running = False
         self._closed = False
@@ -42,8 +47,31 @@ class LocalRefreshQueue:
         """
         with self._lock:
             self._closed = True
+            self._stop_event.set()
             self._paths.clear()
             self._requested.clear()
+
+    def is_stop_requested(self) -> bool:
+        """返回当前扫描批次是否已被请求停止。"""
+        return self._stop_event.is_set()
+
+    def stop_scan(self) -> LocalScanStatus:
+        """
+        清空待执行扫描队列并向正在运行的扫描批次发出协作停止信号，保留已提交索引。
+        """
+        with self._lock:
+            self._stop_event.set()
+            self._paths.clear()
+            self._requested.clear()
+            if self._running or self.status.state in ("queued", "running"):
+                self.status = LocalScanStatus(
+                    state="stopped",
+                    library_id=self.status.library_id,
+                    progress=self.status.progress,
+                    updated_at=int(timestamp()),
+                    message="已停止媒体库索引",
+                )
+            return self.status.model_copy()
 
     def request_scan(self, library_id: Optional[str] = None) -> None:
         """
@@ -54,6 +82,7 @@ class LocalRefreshQueue:
         with self._lock:
             if self._closed:
                 return
+            self._stop_event.clear()
             self._requested.add(library_id)
             if not self._running:
                 self.status = LocalScanStatus(state="queued", library_id=library_id, updated_at=int(timestamp()))
@@ -71,6 +100,7 @@ class LocalRefreshQueue:
         with self._lock:
             if self._closed or self._running or self._requested or self._paths:
                 return False
+            self._stop_event.clear()
             self._running = True
         try:
             scan()
@@ -119,7 +149,8 @@ class LocalRefreshQueue:
         while True:
             time.sleep((0.4, 1.0, 3.0)[retries])
             with self._lock:
-                if self._closed or runtime_stop_state.is_system_stopped or not (self._paths or self._requested):
+                if (self._closed or runtime_stop_state.is_system_stopped
+                        or self._stop_event.is_set() or not (self._paths or self._requested)):
                     self._running = False
                     return
                 paths, self._paths = self._paths, set()
@@ -133,9 +164,13 @@ class LocalRefreshQueue:
                 if requests and self._scan:
                     targets: list[Optional[str]] = [None] if None in requests else sorted(requests, key=str)
                     for library_id in targets:
+                        if self._stop_event.is_set():
+                            break
                         self._scan(library_id)
-                if paths and None not in requests:
+                if paths and None not in requests and not self._stop_event.is_set():
                     self._refresh(paths)
+                retries = 0
+            except LocalScanStopped:
                 retries = 0
             except Exception as exc:
                 logger.warning("本地媒体库变更刷新失败，已保留原索引：%s", type(exc).__name__)
@@ -185,6 +220,22 @@ def request_local_scan(library_id: Optional[str] = None) -> LocalScanStatus:
     if queue:
         queue.request_scan(library_id)
     return local_scan_status()
+
+
+def stop_local_scan() -> LocalScanStatus:
+    """
+    请求停止当前排队或执行中的本地媒体库扫描，不影响已提交索引。
+    """
+    queue = _queue
+    if queue:
+        return queue.stop_scan()
+    return LocalScanStatus(state="stopped", updated_at=int(timestamp()), message="已停止媒体库索引")
+
+
+def is_local_scan_stopped() -> bool:
+    """判断当前本地媒体库扫描是否应当立即协作中止。"""
+    queue = _queue
+    return bool(runtime_stop_state.is_system_stopped or (queue is not None and queue.is_stop_requested()))
 
 
 def run_scheduled_scan(scan: Callable[[], object]) -> bool:
