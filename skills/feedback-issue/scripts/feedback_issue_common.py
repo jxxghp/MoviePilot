@@ -133,6 +133,8 @@ _REDACTED = "<REDACTED>"
 _REDACTED_PATH = "/<USER>/"
 _REDACTED_EMAIL = "<EMAIL>"
 _REDACTED_IP = "<IP>"
+_REDACTED_APP_ID = "<APPID>"
+_REDACTED_CORP_ID = "<CORPID>"
 
 _SENSITIVE_PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
     (re.compile(r"(?i)(Cookie\s*:\s*)[^\r\n]+"), rf"\1{_REDACTED}"),
@@ -147,6 +149,7 @@ _SENSITIVE_PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), _REDACTED),
     (re.compile(r"\b(sk|xoxb|xoxp|xoxa)-[A-Za-z0-9-]{12,}\b"), _REDACTED),
     (re.compile(r"\buser_\d{4,}_\d+\b"), _REDACTED),
+    (re.compile(r"\bww[0-9a-fA-F]{16}\b"), _REDACTED_CORP_ID),
     (re.compile(r"(?i)\b(passkey|rsskey|authkey|access_key)=[A-Za-z0-9]{8,}"), rf"\1={_REDACTED}"),
     (
         re.compile(
@@ -157,16 +160,19 @@ _SENSITIVE_PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
     ),
     (
         re.compile(
-            r"(?i)\b("
+            r"(?i)([\'\"]?\b(?:"
             r"api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|"
-            r"client[_-]?secret|client[_-]?id|app[_-]?secret|app[_-]?key|"
+            r"client[_-]?secret|client[_-]?id|app[_-]?secret|app[_-]?key|app[_-]?id|"
+            r"wechat[_-]?app[_-]?id|"
             r"corp[_-]?secret|corp[_-]?id|agent[_-]?id|"
             r"password|secret|token|auth|credential|"
             r"chat[_-]?id|webhook|api[_-]?token|bot[_-]?token|"
-            r"user[_-]?id|userid|username|user[_-]?name|"
+            r"(?:[a-z0-9]+[_-])*user[_-]?id|"
+            r"(?:[a-z0-9]+[_-])*user[_-]?name|"
             r"session[_-]?id|sessionid|"
-            r"open[_-]?id|openid|union[_-]?id|unionid"
-            r")(\s*[:=]\s*)['\"]?[^\s'\"&\r\n]{2,}"
+            r"(?:[a-z0-9]+[_-])*open[_-]?id|"
+            r"(?:[a-z0-9]+[_-])*union[_-]?id"
+            r"))(['\"]?\s*[:=]\s*)['\"]?[^\s'\"&\r\n]{2,}['\"]?"
         ),
         rf"\1\2{_REDACTED}",
     ),
@@ -187,6 +193,10 @@ _SENSITIVE_PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
     (re.compile(r"/home/[^/\s]+/"), _REDACTED_PATH),
     (re.compile(r"C:\\Users\\[^\\\s]+\\", re.IGNORECASE), r"C:\\Users\\<USER>\\"),
 )
+
+
+_WECOM_CONTEXT = re.compile(r"(?i)企业微信|企微|wechat|wecom|wework|weixin|wxwork")
+_BARE_APP_ID = re.compile(r"(?<![0-9A-Za-z])\d{6,16}(?![0-9A-Za-z])")
 
 
 def feedback_runtime_dir() -> Path:
@@ -313,12 +323,15 @@ def issue_labels(issue_type: str, target_repo: Optional[str]) -> list[str]:
 
 def redact_logs(raw: str) -> str:
     """
-    对日志文本做统一脱敏，覆盖常见令牌、Cookie、个人身份信息和本机路径。
+    对日志文本做统一脱敏，覆盖常见令牌、Cookie、个人身份信息、企业微信 ID、渠道用户标识和本机路径。
     """
     out = raw
     for pattern, replacement in _SENSITIVE_PATTERNS:
         out = pattern.sub(replacement, out)
-    return out
+    return "\n".join(
+        _BARE_APP_ID.sub(_REDACTED_APP_ID, line) if _WECOM_CONTEXT.search(line) else line
+        for line in out.split("\n")
+    )
 
 
 def truncate(text: str, limit: int, marker: str = "\n...（已截断）") -> str:
