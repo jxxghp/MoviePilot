@@ -19,9 +19,11 @@ from app.runtime.event.contracts import (
     get_event_contract,
     validate_event_payload,
 )
+from app.runtime.event.snapshot import snapshot_event_data
 from app.runtime.events import Event
 from app.schemas.event import (
     ConfigChangeEventData,
+    HistoryDeletedEventData,
     ResourceDownloadInputContractData,
     ResourceDownloadOutputContractData,
     ResourceSelectionInputContractData,
@@ -31,7 +33,7 @@ from app.schemas.event import (
 )
 from app.schemas.file import FileItem
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import ChainEventType, EventType, MediaType, SystemConfigKey
+from app.schemas.types import ChainEventType, EventType, MediaSource, MediaType, SystemConfigKey
 
 
 def test_every_event_enum_has_complete_contract() -> None:
@@ -228,3 +230,75 @@ def test_model_instance_remains_mutable_chain_payload() -> None:
     event = Event(EventType.ConfigChanged, payload)
 
     assert event.event_data is payload
+
+
+def test_history_deleted_contract_supports_legacy_and_retained_payloads() -> None:
+    """
+    HistoryDeleted 契约向后兼容旧精简载荷，并完整校验保留记录时的分项结果。
+    """
+    assert {"media_source", "media_id", "episodes", "downloader"} <= set(
+        HistoryDeletedEventData.model_fields
+    )
+    assert validate_event_payload(EventType.HistoryDeleted, {}) == ()
+    legacy_snapshot = snapshot_event_data(
+        EventType.HistoryDeleted,
+        {"history_id": 7, "src": "/downloads/demo.mkv"},
+    )
+    assert legacy_snapshot.valid is True
+    assert isinstance(legacy_snapshot.payload, HistoryDeletedEventData)
+    assert legacy_snapshot.payload.media_source is None
+    assert legacy_snapshot.payload.media_id is None
+    assert legacy_snapshot.payload.episodes is None
+    assert legacy_snapshot.payload.downloader is None
+
+    fileitem = FileItem(storage="local", path="/downloads/demo.mkv", type="file")
+    retained_payload = {
+        "history_id": 7,
+        "title": "Demo Show",
+        "year": "2024",
+        "type": "电视剧",
+        "media_source": MediaSource.TMDB,
+        "media_id": "1399",
+        "seasons": "S01",
+        "episodes": "E01-E02",
+        "image": "https://example.com/poster.jpg",
+        "src": "/downloads/demo.mkv",
+        "src_storage": "local",
+        "src_fileitem": fileitem,
+        "dest": "/media/demo.mkv",
+        "dest_storage": "nas-media",
+        "dest_fileitem": {"storage": "nas-media", "path": "/media/demo.mkv", "type": "file"},
+        "downloader": "qBittorrent",
+        "download_hash": "abc",
+        "delete_source": True,
+        "delete_destination": True,
+        "source_status": "deleted",
+        "destination_status": "failed",
+        "history_deleted": False,
+    }
+    assert validate_event_payload(EventType.HistoryDeleted, retained_payload) == ()
+    snapshot = snapshot_event_data(EventType.HistoryDeleted, retained_payload)
+    assert snapshot.valid is True
+    assert isinstance(snapshot.payload, HistoryDeletedEventData)
+    assert snapshot.payload.title == "Demo Show"
+    assert snapshot.payload.year == "2024"
+    assert snapshot.payload.type == "电视剧"
+    assert snapshot.payload.media_source == "themoviedb"
+    assert type(snapshot.payload.media_source) is str
+    assert snapshot.payload.media_id == "1399"
+    assert snapshot.payload.seasons == "S01"
+    assert snapshot.payload.episodes == "E01-E02"
+    assert snapshot.payload.image == "https://example.com/poster.jpg"
+    assert snapshot.payload.downloader == "qBittorrent"
+    assert snapshot.payload.history_deleted is False
+    assert snapshot.payload.source_status == "deleted"
+    assert snapshot.payload.destination_status == "failed"
+    assert isinstance(snapshot.payload.src_fileitem, dict)
+    assert snapshot.payload.src_fileitem["path"] == "/downloads/demo.mkv"
+
+    invalid_problems = validate_event_payload(
+        EventType.HistoryDeleted,
+        {"history_id": 7, "source_status": "unexpected"},
+    )
+    assert len(invalid_problems) == 1
+    assert "HistoryDeletedEventData" in invalid_problems[0]

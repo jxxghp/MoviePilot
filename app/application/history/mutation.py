@@ -62,11 +62,29 @@ class TransferHistoryMutationRecord(Protocol):
         ...
 
     @property
+    def mode(self) -> Optional[str]:
+        """
+        返回整理方式标识（如 link、copy、move、softlink、reflink）。
+
+        :return: 记录保存的整理方式；旧记录或未记录时为 None
+        """
+        ...
+
+    @property
     def dest(self) -> Optional[str]:
         """
         返回历史记录保存的目标路径。
 
         :return: 已记录的目标文件或目录路径；未生成目标时为 None
+        """
+        ...
+
+    @property
+    def dest_storage(self) -> Optional[str]:
+        """
+        返回目标存储标识。
+
+        :return: 目标文件所在的存储配置标识；未记录时为 None
         """
         ...
 
@@ -121,6 +139,87 @@ class TransferHistoryMutationRecord(Protocol):
         返回目标文件项快照。
 
         :return: 目标文件项的冻结 JSON 快照；未记录时为 None
+        """
+        ...
+
+    @property
+    def title(self) -> Optional[str]:
+        """
+        返回识别出的标准媒体标题。
+
+        :return: 记录保存的标准媒体标题；未识别或未记录时为 None
+        """
+        ...
+
+    @property
+    def year(self) -> Optional[str]:
+        """
+        返回媒体发行年份。
+
+        :return: 记录保存的发行年份文本；未知时为 None
+        """
+        ...
+
+    @property
+    def type(self) -> Optional[str]:
+        """
+        返回媒体类型。
+
+        :return: 电影、电视剧或音乐等类型文本；未记录时为 None
+        """
+        ...
+
+    @property
+    def media_source(self) -> Optional[str]:
+        """
+        返回标准媒体数据源标识。
+
+        :return: 记录保存的媒体数据源标识；未识别或未记录时为 None
+        """
+        ...
+
+    @property
+    def media_id(self) -> Optional[str]:
+        """
+        返回数据源原生媒体标识。
+
+        :return: 记录保存的数据源原生媒体 ID；未识别或未记录时为 None
+        """
+        ...
+
+    @property
+    def seasons(self) -> Optional[str]:
+        """
+        返回已识别的季号或季范围文本。
+
+        :return: 剧集记录的季号文本；电影或未记录时为 None
+        """
+        ...
+
+    @property
+    def episodes(self) -> Optional[str]:
+        """
+        返回已识别的集号或集范围文本。
+
+        :return: 剧集记录的集号文本；电影或未记录时为 None
+        """
+        ...
+
+    @property
+    def image(self) -> Optional[str]:
+        """
+        返回关联媒体的展示图片地址。
+
+        :return: 历史记录保存的海报或封面地址；未记录时为 None
+        """
+        ...
+
+    @property
+    def downloader(self) -> Optional[str]:
+        """
+        返回关联下载器名称。
+
+        :return: 记录保存的下载器配置名称；未关联或未记录时为 None
         """
         ...
 
@@ -274,6 +373,7 @@ class TransferHistoryMutationCommand:
         file_item_factory: Callable[[dict[str, JsonData]], Any],
         delete_media_file: Callable[[Any], bool],
         publish_download_file_deleted: Callable[[dict[str, Any]], None],
+        publish_history_deleted: Callable[[dict[str, Any]], None],
         clear_failures: Callable[[Optional[str], Optional[str]], None],
         file_exists: Optional[Callable[[Any], Optional[bool]]] = None,
     ) -> None:
@@ -288,6 +388,7 @@ class TransferHistoryMutationCommand:
         self._file_exists = file_exists or (lambda _fileitem: True)
         self._delete_media_file = delete_media_file
         self._publish_download_file_deleted = publish_download_file_deleted
+        self._publish_history_deleted = publish_history_deleted
         self._clear_failures = clear_failures
 
     @storage_module_invocation()
@@ -333,11 +434,15 @@ class TransferHistoryMutationCommand:
                     message=discard.message,
                 )
 
-        destination_result = self._delete_destination(history, requested=delete_destination)
-        source_result = self._delete_file(
-            history.src_fileitem if delete_source else None,
-            requested=delete_source,
-            label="源文件",
+        snapshot = StorageSnapshot.capture()
+        src_fileitem = self._bind_fileitem_payload(history.src_fileitem, snapshot)
+        dest_fileitem = self._bind_fileitem_payload(history.dest_fileitem, snapshot)
+        source_result, destination_result = self._delete_requested_files(
+            history,
+            src_fileitem=src_fileitem,
+            dest_fileitem=dest_fileitem,
+            delete_source=delete_source,
+            delete_destination=delete_destination,
         )
         source_completed = source_result.status in {"deleted", "already_missing"}
         all_requested_completed = all(
@@ -346,7 +451,7 @@ class TransferHistoryMutationCommand:
         )
 
         if source_completed:
-            self._stage_source_deleted(history.src_fileitem)
+            self._stage_source_deleted(src_fileitem, snapshot=snapshot)
 
         if all_requested_completed:
             self._repository.stage_delete(history_id)
@@ -360,6 +465,20 @@ class TransferHistoryMutationCommand:
             })
         if all_requested_completed:
             self._clear_failures(history.src, history.src_storage)
+        self._publish_history_deleted(
+            self._history_deleted_payload(
+                history_id=history_id,
+                history=history,
+                src_fileitem=src_fileitem,
+                dest_fileitem=dest_fileitem,
+                delete_source=delete_source,
+                delete_destination=delete_destination,
+                source_result=source_result,
+                destination_result=destination_result,
+                history_deleted=all_requested_completed,
+                snapshot=snapshot,
+            )
+        )
 
         return TransferHistoryDeleteResult(
             source=source_result,
@@ -394,30 +513,77 @@ class TransferHistoryMutationCommand:
         self._commit()
         return HistoryMutationResult(True, "已标记下载器任务为人工清理完成")
 
+    def _delete_requested_files(
+        self,
+        history: TransferHistoryMutationRecord,
+        *,
+        src_fileitem: Optional[dict[str, Any]],
+        dest_fileitem: Optional[dict[str, Any]],
+        delete_source: bool,
+        delete_destination: bool,
+    ) -> tuple[TransferHistoryDeleteStep, TransferHistoryDeleteStep]:
+        """
+        按整理方式决定源与目标文件的删除先后，两步都会执行且互不短路。
+
+        源与目标各占一份目录项时先删源文件：删除大文件的耗时发生在媒体库目录仍存在
+        期间，目标目录消失后随即提交并通知订阅方。以下情况保持先删目标再删源：
+
+        - 软链接：先删源会使目标变为断链，本地存储依赖 ``stat`` 判定存在性时会误判为
+          目标已不存在而残留。整理方式为空的旧记录无法排除软链接，按同样顺序处理。
+        - 移动：整理后源文件已不在原处，先删源没有收益；部分网盘移动后两端文件项共用
+          同一文件标识，原路径又有新文件时先删源会跳过目标目录的清理。
+        """
+        if not history.mode or history.mode == "softlink" or "move" in history.mode:
+            destination_result = self._delete_destination(
+                history,
+                bound_fileitem=dest_fileitem,
+                requested=delete_destination,
+            )
+            source_result = self._delete_file(
+                src_fileitem if delete_source else None,
+                requested=delete_source,
+                label="源文件",
+            )
+            return source_result, destination_result
+
+        source_result = self._delete_file(
+            src_fileitem if delete_source else None,
+            requested=delete_source,
+            label="源文件",
+        )
+        destination_result = self._delete_destination(
+            history,
+            bound_fileitem=dest_fileitem,
+            requested=delete_destination,
+        )
+        return source_result, destination_result
+
     def _delete_destination(
         self,
         history: TransferHistoryMutationRecord,
         *,
+        bound_fileitem: Optional[dict[str, Any]],
         requested: bool,
     ) -> TransferHistoryDeleteStep:
         """
         失败且没有任何目标证据时跳过文件清理，残缺的已有目标仍按原校验处理。
 
         :param history: 仓储读取的历史快照，不使用请求体中的路径或整理状态
+        :param bound_fileitem: 已按本次删除快照绑定的目标文件项副本；缺失或无效时为 None
         :param requested: 用户是否请求删除目标文件
         :return: 未生成目标时返回 already_missing，其余情况返回实际文件清理结果
         """
         if requested and history.dest_fileitem is None and history.status is False and not history.dest:
             return TransferHistoryDeleteStep(status="already_missing", message="整理失败，未生成目标文件")
         return self._delete_file(
-            history.dest_fileitem if requested else None,
+            bound_fileitem if requested else None,
             requested=requested,
             label="目标文件",
         )
 
     def _delete_file(
         self,
-        value: Optional[JsonData],
+        payload: Optional[dict[str, Any]],
         *,
         requested: bool,
         label: str,
@@ -427,14 +593,13 @@ class TransferHistoryMutationCommand:
         """
         if not requested:
             return TransferHistoryDeleteStep(status="not_requested")
-        payload = self._file_item_payload(value)
         if payload is None:
             return TransferHistoryDeleteStep(
                 status="failed",
                 message=f"{label}历史数据无效",
             )
         try:
-            fileitem = self._file_item_factory(StorageSnapshot.capture().bind_fileitem_payload(payload))
+            fileitem = self._file_item_factory(payload)
             if self._file_exists(fileitem) is False:
                 return TransferHistoryDeleteStep(status="already_missing")
             if not self._delete_media_file(fileitem):
@@ -446,17 +611,20 @@ class TransferHistoryMutationCommand:
             return TransferHistoryDeleteStep(status="failed", message=f"{label}删除失败")
         return TransferHistoryDeleteStep(status="deleted")
 
-    def _stage_source_deleted(self, value: Optional[JsonData]) -> None:
+    def _stage_source_deleted(
+        self,
+        bound: Optional[dict[str, Any]],
+        *,
+        snapshot: StorageSnapshot,
+    ) -> None:
         """
         只标记同一账号的下载文件 URI，首实例可兼容旧类型键，远端不触碰本地裸路径。
 
-        :param value: 原历史源快照；仅生成运行期副本，不修改历史 JSON
+        :param bound: 已按本次删除快照绑定的源文件项副本；无效时跳过
+        :param snapshot: 本次删除入口冻结的存储身份快照
         """
-        payload = self._file_item_payload(value)
-        if payload is None:
+        if bound is None:
             return
-        snapshot = StorageSnapshot.capture()
-        bound = snapshot.bind_fileitem_payload(payload)
         storage = bound.get("storage", "local")
         if not isinstance(storage, str) or not storage:
             return
@@ -464,6 +632,74 @@ class TransferHistoryMutationCommand:
         path = Path(source.path).as_posix()
         for reference in snapshot.get_aliases(storage):
             self._download_repository.stage_delete_file_by_fullpath(FileURI(storage=reference, path=path).uri)
+
+    @classmethod
+    def _bind_fileitem_payload(
+        cls,
+        value: Optional[JsonData],
+        snapshot: StorageSnapshot,
+    ) -> Optional[dict[str, Any]]:
+        """
+        使用本次删除快照绑定合法文件项并生成普通可写副本，缺失或无效数据返回 None。
+        """
+        payload = cls._file_item_payload(value)
+        return snapshot.bind_fileitem_payload(payload) if payload is not None else None
+
+    @staticmethod
+    def _history_deleted_payload(
+        *,
+        history_id: int,
+        history: TransferHistoryMutationRecord,
+        src_fileitem: Optional[dict[str, Any]],
+        dest_fileitem: Optional[dict[str, Any]],
+        delete_source: bool,
+        delete_destination: bool,
+        source_result: TransferHistoryDeleteStep,
+        destination_result: TransferHistoryDeleteStep,
+        history_deleted: bool,
+        snapshot: StorageSnapshot,
+    ) -> dict[str, Any]:
+        """
+        构造整理历史删除事件载荷，复用本次删除已解析的存储实例身份与文件项副本。
+
+        历史中缺失或结构无效的文件项保持为空值，不影响删除结果。
+        """
+        return {
+            "history_id": history_id,
+            "title": history.title,
+            "year": history.year,
+            "type": history.type,
+            "media_source": (
+                str(history.media_source)
+                if history.media_source is not None
+                else None
+            ),
+            "media_id": history.media_id,
+            "seasons": history.seasons,
+            "episodes": history.episodes,
+            "image": history.image,
+            "src": history.src,
+            "src_storage": (
+                snapshot.get_id(history.src_storage)
+                if history.src_storage is not None
+                else None
+            ),
+            "src_fileitem": src_fileitem,
+            "dest": history.dest,
+            "dest_storage": (
+                snapshot.get_id(history.dest_storage)
+                if history.dest_storage is not None
+                else None
+            ),
+            "dest_fileitem": dest_fileitem,
+            "downloader": history.downloader,
+            "download_hash": history.download_hash,
+            "delete_source": delete_source,
+            "delete_destination": delete_destination,
+            "source_status": source_result.status,
+            "destination_status": destination_result.status,
+            "history_deleted": history_deleted,
+        }
 
     @staticmethod
     def _file_item_payload(value: JsonData) -> Optional[dict[str, JsonData]]:

@@ -243,7 +243,8 @@ def test_unrecognized_audio_replay_settles_failure_once(store, tmp_path, monkeyp
             repository=SessionTransferHistoryRepository(session),
             download_repository=Mock(), transfer_execution_repository=executions,
             unit_of_work=SqlAlchemyUnitOfWork(session), file_item_factory=Mock(),
-            delete_media_file=delete_file, publish_download_file_deleted=Mock(), clear_failures=Mock(),
+            delete_media_file=delete_file, publish_download_file_deleted=Mock(),
+            publish_history_deleted=Mock(), clear_failures=Mock(),
         )
         deleted = command.delete(history_id, delete_destination=True)
     assert deleted.success and deleted.destination.status == "already_missing"
