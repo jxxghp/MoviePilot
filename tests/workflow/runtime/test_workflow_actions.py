@@ -333,7 +333,6 @@ def test_add_download_only_lack_handles_schema_metainfo(monkeypatch):
     from app.schemas.context import (
         TorrentInfo as SchemaTorrentInfo,
     )
-    from app.schemas.mediaserver import MediaServerField
     from app.schemas.types import MediaType
     from app.workflow.actions.add_download import AddDownloadAction
 
@@ -350,7 +349,7 @@ def test_add_download_only_lack_handles_schema_metainfo(monkeypatch):
             """
             assert isinstance(mediainfo, DomainMediaInfo)
             assert mediainfo.type is MediaType.TV
-            assert query.fields == {MediaServerField.IDENTITY, MediaServerField.YEAR}
+            assert query == add_download_module.MEDIA_SERVER_EXISTENCE_QUERY
             # 模拟媒体库已存在第 1 季的第 1、2 集
             return SimpleNamespace(seasons={1: [1, 2]})
 
@@ -362,6 +361,7 @@ def test_add_download_only_lack_handles_schema_metainfo(monkeypatch):
             assert isinstance(context.media_info, DomainMediaInfo)
             assert isinstance(context.meta_info, MetaBase)
             assert isinstance(context.torrent_info, TorrentInfo)
+            assert context.meta_info.episode_list == ([3] if context.torrent_info.title == "Show S01E03" else [4])
             downloaded.append(context.torrent_info.title)
             return f"hash-{context.torrent_info.title}"
 

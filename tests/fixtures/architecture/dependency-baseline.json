@@ -791,8 +791,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10126,
-  "edge_sha256": "e6e1429c9f5d6516cbe29122622b8055a7ecdc2b988a7fb99903a4c153386cca",
+  "edge_count": 10125,
+  "edge_sha256": "a0a78427541a8e1d159d6b62a23b2a61c7ceb69f798e03a29af42396b3325b8e",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -3459,6 +3459,7 @@
     "app.application.storage -> app.schemas.system",
     "app.application.storage -> app.schemas.types",
     "app.application.subscription.activity -> app.application",
+    "app.application.subscription.activity -> app.application.rules",
     "app.application.subscription.activity -> app.application.subscription",
     "app.application.subscription.activity -> app.application.subscription.contract",
     "app.application.subscription.activity -> app.application.subscription.sitebudget",
@@ -3905,6 +3906,7 @@
     "app.chain.base -> app.application.chain",
     "app.chain.base -> app.application.chain.context",
     "app.chain.base -> app.application.configuration",
+    "app.chain.base -> app.application.rules",
     "app.chain.base -> app.chain",
     "app.chain.base -> app.chain._messaging",
     "app.chain.base -> app.chain._recognition",
@@ -7367,11 +7369,8 @@
     "app.modules.filter -> app.foundation.size",
     "app.modules.filter -> app.modules",
     "app.modules.filter -> app.runtime",
-    "app.modules.filter -> app.runtime.localization",
     "app.modules.filter -> app.runtime.log",
     "app.modules.filter -> app.schemas",
-    "app.modules.filter -> app.schemas.rule",
-    "app.modules.filter -> app.schemas.system",
     "app.modules.filter -> app.schemas.types",
     "app.modules.imdb -> app.domain",
     "app.modules.imdb -> app.domain.context",

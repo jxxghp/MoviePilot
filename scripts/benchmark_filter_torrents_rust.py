@@ -10,13 +10,14 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT))
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app.adapters.system import rust as rust_accel
 from app.domain.context import MediaInfo, TorrentInfo
 from app.modules.filter import FilterModule
-from app.application.rules import RuleParser
 
 
 class StaticRuleHelper:
@@ -113,35 +114,15 @@ def reset_priority(torrents: list[TorrentInfo]) -> None:
         torrent.pri_order = 0
 
 
-def python_filter(module: FilterModule, rule_groups: list[str], torrent_list: list[TorrentInfo], mediainfo: MediaInfo):
+def measure(
+    module: FilterModule, torrents: list[TorrentInfo], mediainfo: MediaInfo, loops: int, repeats: int,
+) -> tuple[float, int]:
     """
-    调用旧 Python 私有实现，作为同一入口语义下的基准对照。
-    """
-    parser = RuleParser()
-    parsed_rule_cache = {}
-    groups = module.rulehelper.get_rule_group_by_media(media=mediainfo, group_names=rule_groups)
-    for group in groups:
-        torrent_list = module._FilterModule__filter_torrents(
-            rule_string=group.rule_string,
-            rule_name=group.name,
-            torrent_list=torrent_list,
-            mediainfo=mediainfo,
-            parser=parser,
-            parsed_rule_cache=parsed_rule_cache,
-        )
-    return torrent_list
+    通过生产入口测量两组规则依次过滤的耗时，每次调用前清除上一轮优先级。
 
-
-def rust_filter(module: FilterModule, rule_groups: list[str], torrent_list: list[TorrentInfo], mediainfo: MediaInfo):
-    """
-    调用当前生产入口，测量 Rust 完整过滤链路。
-    """
-    return module.filter_torrents(rule_groups=rule_groups, torrent_list=torrent_list, mediainfo=mediainfo)
-
-
-def measure(func, module: FilterModule, torrents: list[TorrentInfo], mediainfo: MediaInfo, loops: int, repeats: int):
-    """
-    多轮测量过滤耗时并返回中位数。
+    :param loops: 每轮连续过滤的次数
+    :param repeats: 独立采样轮数
+    :return: 每次过滤的耗时中位数（毫秒）和最后一次保留的种子数
     """
     samples = []
     filtered_count = 0
@@ -150,7 +131,9 @@ def measure(func, module: FilterModule, torrents: list[TorrentInfo], mediainfo: 
         start = time.perf_counter()
         for _ in range(loops):
             reset_priority(torrents)
-            filtered_count = len(func(module, rule_groups, torrents, mediainfo))
+            filtered_count = len(module.filter_torrents(
+                rule_groups=rule_groups, torrent_list=torrents, mediainfo=mediainfo,
+            ))
         samples.append((time.perf_counter() - start) * 1000 / loops)
     return statistics.median(samples), filtered_count
 
@@ -168,15 +151,16 @@ def parse_args():
 
 def main() -> int:
     """
-    运行 Filter Rust 与旧 Python 过滤链路基准测试。
+    比较 Rust 与 Python 过滤链路，计时区间外切换并恢复加速开关。
     """
     args = parse_args()
     module = build_module()
     torrents = build_torrents(args.items)
     mediainfo = build_mediainfo()
 
-    rust_ms, rust_count = measure(rust_filter, module, torrents, mediainfo, args.loops, args.repeats)
-    python_ms, python_count = measure(python_filter, module, torrents, mediainfo, args.loops, args.repeats)
+    rust_ms, rust_count = measure(module, torrents, mediainfo, args.loops, args.repeats)
+    with patch.object(rust_accel, "is_enabled", lambda: False):
+        python_ms, python_count = measure(module, torrents, mediainfo, args.loops, args.repeats)
     speedup = python_ms / rust_ms if rust_ms else 0
 
     print(f"items_per_loop={len(torrents)} loops={args.loops} repeats={args.repeats}")

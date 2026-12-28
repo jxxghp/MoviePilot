@@ -18,6 +18,15 @@ AI 搜索推荐、斜杠命令、AI 重做和重规划、浏览器自动登录�
 
 网页账号访问 `/recommend/list` 需要推荐权限。旧版榜单允许推荐或探索权限，工作流管理权限也可读取 `/recommend/source`。
 
+## 订阅活动资源详情
+
+通过 REST 查询 GET /api/v1/subscribe/{subscription_id}/activity/{event_id} 时，
+排除原因可以包含优先级规则组名。引擎提供逐档记录时，priority_levels 会按检查顺序给出档位、表达式和原因。
+历史记录和缺少明细的结果可省略该字段。
+
+开启 trace=true 后，filter.test 使用和订阅匹配相同的过滤调用并返回实际执行的档位。
+旧版 Rust 扩展或插件独立返回的结果可能没有明细。
+
 ## 认证
 
 全局管理员集成使用 `X-API-KEY: API_TOKEN`。兼容调用也可以使用 `?apikey=`。

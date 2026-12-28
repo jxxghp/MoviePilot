@@ -3,6 +3,7 @@
 """
 
 import re
+from collections.abc import Sequence
 from copy import deepcopy
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
@@ -10,16 +11,20 @@ from typing import Any, Dict, List, Optional, Tuple, Union, cast
 from pyparsing import ParseBaseException
 
 from app.adapters.system import rust as rust_accel
-from app.application.rules import BUILTIN_RULE_SET, RuleHelper, RuleParser, describe_rule_string_error
+from app.application.rules import (
+    BUILTIN_RULE_SET,
+    RuleHelper,
+    RuleParser,
+    current_filter_levels,
+    describe_rule_string_error,
+    report_filter_result,
+)
 from app.domain.context import MediaInfo, TorrentInfo
-from app.domain.filtering import parse_seeders
+from app.domain.filtering import FilterLevel, parse_seeders
 from app.domain.metainfo import MetaInfo, _rust_parse_options, clear_rust_parse_options_cache
 from app.foundation import size as size_tools
 from app.modules import _ModuleBase
-from app.runtime.localization import LocaleHelper
 from app.runtime.log import logger
-from app.schemas.rule import FilterRuleGroup
-from app.schemas.system import RuleTestLevel
 from app.schemas.types import ModuleType, OtherModulesType, SystemConfigKey
 
 # 大小规则使用 MiB，匹配时换算为种子大小的字节单位。
@@ -183,63 +188,38 @@ class FilterModule(_ModuleBase):
         :param mediainfo: 用于选择规则组和匹配 TMDB 条件的媒体信息，可为空
         :return: 保留的原种子对象列表；未指定或未找到规则组时返回原列表
         """
-        if not rule_groups:
+        groups = self.rulehelper.get_rule_group_by_media(media=mediainfo, group_names=rule_groups) if rule_groups else []
+        if not groups:
+            report_filter_result(groups, has_candidates=bool(torrent_list))
             return torrent_list
-        groups = self.rulehelper.get_rule_group_by_media(media=mediainfo, group_names=rule_groups)
-        if groups:
-            group_defs: list[dict[str, Any]] = [
-                group.model_dump() if hasattr(group, "model_dump") else vars(group)
-                for group in groups
-            ]
-            active_rules = self.__active_rules(group_defs)
-            matched_orders = rust_accel.filter_torrents(
-                groups=group_defs,
-                torrent_list=torrent_list,
-                rule_set=active_rules,
-                mediainfo=mediainfo,
-                metainfo_options=(
-                    _rust_parse_options() if any(rule.get("size_range") for rule in active_rules.values()) else None
-                ),
+
+        group_defs = [group.model_dump() if hasattr(group, "model_dump") else vars(group) for group in groups]
+        active_rules = self.__active_rules(group_defs)
+        levels = current_filter_levels()
+        matched_orders = rust_accel.filter_torrents(
+            groups=group_defs,
+            torrent_list=torrent_list,
+            rule_set=active_rules,
+            mediainfo=mediainfo,
+            metainfo_options=(
+                _rust_parse_options() if any(rule.get("size_range") for rule in active_rules.values()) else None
+            ),
+            levels=levels,
+        )
+        if matched_orders is None:
+            ret_torrents = self.__filter_torrents_with_python(
+                groups=group_defs, torrent_list=torrent_list, mediainfo=mediainfo, levels=levels,
             )
-            if matched_orders is None:
-                return self.__filter_torrents_with_python(
-                    groups=group_defs,
-                    torrent_list=torrent_list,
-                    mediainfo=mediainfo
-                )
+        else:
             parsed_orders, traces = self.__parse_rust_filter_result(matched_orders)
             self.__log_rust_filter_traces(traces)
-            ret_torrents: list[TorrentInfo] = []
+            ret_torrents = []
             for index, pri_order in parsed_orders:
                 torrent = torrent_list[index]
                 torrent.pri_order = pri_order
                 ret_torrents.append(torrent)
-            return ret_torrents
-        return torrent_list
-
-    def trace_filter_rule(
-        self, rule_group: FilterRuleGroup, torrent: TorrentInfo, mediainfo: MediaInfo,
-    ) -> list[RuleTestLevel]:
-        """
-        使用 Python 过滤路径解释一条测试资源，复用已读取的规则组和当前规则定义。
-
-        :param rule_group: 保存的规则组快照
-        :param torrent: 独立的测试资源，命中时更新其优先级
-        :param mediainfo: 决定规则组适用范围及 TMDB 条件的媒体
-        :return: 每档的实际求值明细，未执行的档位标记跳过
-        """
-        if not rule_group.rule_string:
-            return []
-        expressions = [level.strip() for level in rule_group.rule_string.split(">")]
-        if not self.rulehelper.applicable_groups(mediainfo, [rule_group]):
-            reason = LocaleHelper.translate_text("媒体类型或分类不适用")
-            return [
-                RuleTestLevel(priority=index, expression=level, status="skipped", reason=reason)
-                for index, level in enumerate(expressions, 1)
-            ]
-        levels: list[RuleTestLevel] = []
-        self.__get_order(torrent, expressions, mediainfo, RuleParser(), {}, levels)
-        return levels
+        report_filter_result(groups, has_candidates=bool(ret_torrents))
+        return ret_torrents
 
     @staticmethod
     def __parse_rust_filter_result(
@@ -280,30 +260,38 @@ class FilterModule(_ModuleBase):
 
     def __filter_torrents_with_python(self, groups: List[dict[str, Any]],
                                       torrent_list: List[TorrentInfo],
-                                      mediainfo: Optional[MediaInfo] = None) -> List[TorrentInfo]:
+                                      mediainfo: Optional[MediaInfo] = None,
+                                      levels: Optional[list[FilterLevel]] = None) -> List[TorrentInfo]:
         """
         依次执行规则组，复用本次调用的表达式解析缓存。
 
         每组只筛选上一组结果；一旦结果为空便停止。命中规则会修改原种子的优先级。
         """
-        ret_torrents = torrent_list
+        # 只传递原列表下标，上一组剔除资源后，下一组的明细仍能定位到原输入。
+        remaining: Sequence[int] = range(len(torrent_list))
         parser = RuleParser()
         parsed_rule_cache: Dict[str, Union[list[object], str]] = {}
-        for group in groups:
+        for group_index, group in enumerate(groups):
             rule_string = group.get("rule_string")
             if not rule_string:
                 continue
-            ret_torrents = self.__filter_torrents(
+            remaining = self.__filter_torrents(
                 rule_string=rule_string,
                 rule_name=group.get("name") or rule_string,
-                torrent_list=ret_torrents,
+                torrent_list=torrent_list,
+                remaining=remaining,
+                group_index=group_index,
                 mediainfo=mediainfo,
                 parser=parser,
                 parsed_rule_cache=parsed_rule_cache,
+                levels=levels,
             )
-            if not ret_torrents:
+            if not remaining:
                 break
-        return ret_torrents
+        if levels is not None and len(groups) > 1:
+            # Python 按组遍历，按资源稳定排序后与 Rust 的逐资源顺序一致。
+            levels.sort(key=lambda level: level[0])
+        return [torrent_list[index] for index in remaining]
 
     def __active_rules(self, groups: List[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         """
@@ -330,71 +318,67 @@ class FilterModule(_ModuleBase):
 
     def __filter_torrents(self, rule_string: str, rule_name: str,
                           torrent_list: List[TorrentInfo],
+                          remaining: Sequence[int], group_index: int,
                           mediainfo: Optional[MediaInfo],
                           parser: RuleParser,
-                          parsed_rule_cache: Dict[str, Any]) -> List[TorrentInfo]:
+                          parsed_rule_cache: Dict[str, Any],
+                          levels: Optional[list[FilterLevel]] = None) -> list[int]:
         """
         筛选命中任一优先级层级的种子，并保留输入顺序。
 
         每个种子的优先级由第一个命中的层级决定；解析结果复用调用方提供的缓存。
 
+        :param remaining: 本组要检查的资源在原始列表中的下标
+        :param group_index: 本组在适用组列表中的下标
+        :return: 当前组保留的原始资源下标
         :raises ValueError: 实际执行的层级无法解析，说明中保留规则组及完整无效 ID
         """
-        if not torrent_list:
-            return []
         # 只拆分一次规则层级；具体层级仍延迟到真正需要匹配时解析。
         rule_groups = [rule_group.strip() for rule_group in rule_string.split('>')]
-        ret_torrents = []
+        retained = []
         try:
-            for torrent in torrent_list:
-                if not self.__get_order(torrent, rule_groups, mediainfo, parser, parsed_rule_cache):
+            for index in remaining:
+                torrent = torrent_list[index]
+                if not self.__get_order(
+                    torrent, rule_groups, mediainfo, parser, parsed_rule_cache,
+                    torrent_index=index, group_index=group_index, levels=levels,
+                ):
                     logger.debug(f"种子 {torrent.site_name} - {torrent.title} {torrent.description or ''} "
                                  f"不匹配 {rule_name} 过滤规则")
                     continue
-                ret_torrents.append(torrent)
+                retained.append(index)
         except ParseBaseException as error:
             # 只在实际解析失败后补充定位，不能预解析未执行的低优先级层级。
             issue = describe_rule_string_error(error.pstr, self.rule_set)
             detail = str(issue) if issue is not None else "规则表达式语法错误"
             raise ValueError(f"过滤规则组 {rule_name!r} 配置错误：{detail}") from error
 
-        return ret_torrents
+        return retained
 
     def __get_order(self, torrent: TorrentInfo, rule_groups: List[str],
                     mediainfo: Optional[MediaInfo], parser: RuleParser,
-                    parsed_rule_cache: Dict[str, Any],
-                    levels: Optional[list[RuleTestLevel]] = None) -> Optional[TorrentInfo]:
+                    parsed_rule_cache: Dict[str, Any], *, torrent_index: int, group_index: int,
+                    levels: Optional[list[FilterLevel]] = None) -> Optional[TorrentInfo]:
         """
         按层级顺序匹配种子，在原对象上记录首个命中的优先级。
 
         首层优先级为 100，后续每层减 1；数值越大越优先。
 
-        :param levels: 仅规则测试提供的明细列表，首档命中后只记录跳过，不再解析后续表达式
+        :param torrent_index: 当前资源在过滤输入中的下标
+        :param group_index: 当前规则组在适用组中的下标
+        :param levels: 诊断作用域提供的原始明细，仅记录实际执行的档位
         :return: 命中的原种子对象；没有命中时返回 None
         """
         for priority, rule_group in enumerate(rule_groups, 1):
             parsed_group = self.__parse_rule_group(rule_group, parser, parsed_rule_cache)
-            details: Optional[dict[str, str]] = {} if levels is not None else None
+            details: Optional[list[tuple[str, str]]] = [] if levels is not None else None
             matched = self.__match_group(torrent, parsed_group, mediainfo, details)
             if levels is not None and details is not None:
-                separator = ", " if LocaleHelper.get_current_locale() == "en-US" else "，"
-                levels.append(RuleTestLevel(
-                    priority=priority,
-                    expression=rule_group,
-                    status="matched" if matched else "failed",
-                    reason=separator.join(f"{name} {LocaleHelper.translate_text(reason)}" for name, reason in details.items()),
-                    rule_ids=list(details),
-                ))
+                levels.append((torrent_index, group_index, priority, bool(matched), details))
             if not matched:
                 continue
             logger.debug(f"种子 {torrent.site_name} - {torrent.title} 优先级为 {priority}")
             torrent.pri_order = 101 - priority
-            if levels is not None:
-                skipped_reason = f"P{priority} {LocaleHelper.translate_text('已命中')}"
-                levels.extend(
-                    RuleTestLevel(priority=index, expression=level, status="skipped", reason=skipped_reason)
-                    for index, level in enumerate(rule_groups[priority:], priority + 1)
-                )
             return torrent
         return None
 
@@ -411,7 +395,7 @@ class FilterModule(_ModuleBase):
         return parsed_rule_cache[rule_group]
 
     def __match_group(self, torrent: TorrentInfo, rule_group: Any,
-                      mediainfo: Optional[MediaInfo], details: Optional[dict[str, str]] = None) -> Optional[bool]:
+                      mediainfo: Optional[MediaInfo], details: Optional[list[tuple[str, str]]] = None) -> Optional[bool]:
         """
         递归计算规则项以及 not、and、or 组成的布尔表达式。
 
@@ -421,7 +405,7 @@ class FilterModule(_ModuleBase):
         if not isinstance(rule_group, list):
             matched, reason = self.__match_rule(torrent, rule_group, mediainfo)
             if details is not None:
-                details[rule_group] = reason
+                details.append((rule_group, reason))
             return matched
         if not rule_group:
             return False

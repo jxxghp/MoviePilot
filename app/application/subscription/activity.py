@@ -7,19 +7,24 @@ from __future__ import annotations
 import copy
 import hashlib
 from collections import Counter
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from threading import RLock
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 from uuid import uuid4
 
 from app.application.subscription.contract import SubscriptionHistorySnapshot, SubscriptionSnapshot
 from app.application.subscription.sitebudget import SubscriptionSearchCancelled, SubscriptionSearchDeferred
 from app.runtime.log import logger
 from app.schemas.common import JsonData
+
+if TYPE_CHECKING:
+    from app.application.rules import FilterDiagnostics
+    from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
+    from app.domain.filtering import FilterLevel
 
 RULE_FIELDS = (
     "include", "exclude", "quality", "resolution", "effect", "sites", "filter_groups",
@@ -268,9 +273,17 @@ class SubscriptionActivityRun:
         else:
             self.details.pop("rejection_reasons", None)
 
-    def resource(self, context: object, decision: str, reason: str | None = None) -> None:
+    def resource(
+        self, context: object, decision: str, reason: str | None = None, *,
+        priority_levels: list[JsonData] | None = None,
+    ) -> None:
         """
         按站点和资源稳定键去重，保留标题、阶段和用户可理解的原因。
+
+        :param context: 资源本身或包含该资源的候选上下文
+        :param decision: 本次资源处理结果
+        :param reason: 作出本次判断的原因
+        :param priority_levels: 仅随本次拒绝保存的淘汰组明细，后续改判时随资源摘要一起替换
         """
         torrent = getattr(context, "torrent_info", context)
         site_id = getattr(torrent, "site", None)
@@ -281,7 +294,10 @@ class SubscriptionActivityRun:
             if key not in self._related:
                 self._related.add(key)
                 self.counts["related"] += 1
-            elif previous is not None and previous["decision"] == decision and previous.get("reason") == reason:
+            elif (
+                previous is not None and previous["decision"] == decision
+                and previous.get("reason") == reason and previous.get("priority_levels") == priority_levels
+            ):
                 return
             if decision in {"qualified", "submitted"} and key not in self._qualified:
                 self._qualified.add(key)
@@ -316,6 +332,8 @@ class SubscriptionActivityRun:
                                                            or (previous or {}).get("subscription_download"))
                     if decision == "submitted" else None,
                 }
+                if decision == "rejected" and priority_levels:
+                    self._resources[key]["priority_levels"] = priority_levels
             resources: list[dict[str, JsonData]] = sorted(
                 self._resources.values(),
                 key=lambda item: -_decision_rank(str(item["decision"])),
@@ -428,6 +446,88 @@ def current_activity_run() -> SubscriptionActivityRun | None:
     读取当前订阅作用域，普通搜索和下载不会生成订阅事件。
     """
     return _current_run.get()
+
+
+def _rejected_levels(diagnostics: FilterDiagnostics) -> dict[int, list[FilterLevel]]:
+    """
+    按原始资源下标收集未命中档位。一旦某档命中，之前的失败属于已通过的组，全部丢弃。
+
+    :param diagnostics: 同一批候选的实际过滤记录
+    :return: 资源下标到最终淘汰组执行明细的映射
+    """
+    failed: dict[int, list[FilterLevel]] = {}
+    for level in diagnostics.levels:
+        index, _, _, matched, _ = level
+        if matched:
+            failed.pop(index, None)
+        else:
+            failed.setdefault(index, []).append(level)
+    return failed
+
+
+def _priority_details(rule_string: str, levels: list[FilterLevel]) -> list[JsonData]:
+    """
+    只保存本次实际检查的规则标识和结论，保留表达式以解释取反及短路条件。
+
+    :param rule_string: 淘汰组在本轮过滤时的规则串
+    :param levels: 该资源在淘汰组内的实际执行明细
+    :return: 活动详情所需的优先级、表达式及判定原因
+    """
+    expressions = [part.strip() for part in rule_string.split(">") if part.strip()]
+    return [
+        {
+            "priority": priority,
+            "expression": expressions[priority - 1],
+            "reason": "，".join(f"{name} {reason}" for name, reason in dict(checks).items()),
+        }
+        for _, _, priority, _, checks in levels
+    ]
+
+
+def filter_torrents_with_activity(
+    filter_torrents: Callable[..., list[TorrentInfo] | None], *,
+    rule_groups: list[str] | None, torrent_list: list[TorrentInfo], mediainfo: MediaInfo | MusicInfo | None,
+) -> list[TorrentInfo] | None:
+    """
+    在订阅搜索和刷新共用的过滤边界采集一次实际判定，普通搜索直接调用原入口。
+
+    :param filter_torrents: 原链的过滤方法，仍由其调度插件和宿主
+    :param rule_groups: 本批次选用的规则组名称
+    :param torrent_list: 通过附加条件后的同站点候选或单条刷新候选
+    :param mediainfo: 用于选择适用组的媒体信息
+    :return: 链返回的原始结果，由搜索和刷新各自处理未提供结果的情况
+    """
+    activity = current_activity_run()
+    if activity is None:
+        return filter_torrents(rule_groups=rule_groups, torrent_list=torrent_list, mediainfo=mediainfo)
+
+    # 只有实际过滤时才加载规则解析依赖。插件允许原地增删或重排入参，先保留原始顺序。
+    from app.application.rules import capture_filter_diagnostics
+
+    candidates = tuple(torrent_list)
+    names = tuple(rule_groups or ())
+    with capture_filter_diagnostics(enabled=bool(names)) as diagnostics:
+        filtered = filter_torrents(rule_groups=rule_groups, torrent_list=torrent_list, mediainfo=mediainfo)
+
+    accepted = {id(torrent) for torrent in filtered or []}
+    rejected = {index: torrent for index, torrent in enumerate(candidates) if id(torrent) not in accepted}
+    if not rejected:
+        return filtered
+
+    if names != tuple(rule_groups or ()) or tuple(map(id, candidates)) != tuple(map(id, torrent_list)):
+        diagnostics = None
+    groups = diagnostics.groups if diagnostics and diagnostics.completed else []
+    failed = _rejected_levels(diagnostics) if diagnostics and groups else {}
+    # 旧扩展只返回候选，实际执行组唯一时才可由排除结果确定组名。
+    active = [group for group in groups if group.rule_string]
+    fallback = active[0] if len(active) == 1 and diagnostics and not diagnostics.levels else None
+    for index, torrent in rejected.items():
+        levels = failed.get(index)
+        group = groups[levels[-1][1]] if levels else fallback
+        reason = f"未命中优先级规则组「{group.name}」" if group and group.name else "不符合优先级过滤规则"
+        details = _priority_details(group.rule_string, levels) if levels and group and group.rule_string else None
+        activity.resource(torrent, "rejected", reason, priority_levels=details)
+    return filtered
 
 
 class SubscriptionActivityService:
