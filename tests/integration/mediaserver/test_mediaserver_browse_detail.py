@@ -390,6 +390,85 @@ def test_emby_browse_default_item_types_override_avoids_boxset() -> None:
     assert "BoxSet" not in params["IncludeItemTypes"]
 
 
+def test_emby_browse_local_sort_fetches_all_and_pages() -> None:
+    """
+    local_sort 开启时拉取全部候选并在本地排序，再按分页偏移切片返回。
+    """
+    http = Mock()
+    cfg = EmbyBrowseConfig(
+        host="http://emby.test/", api_key="test-key", user_id="user-1", server_type="ugreen",
+        api_prefix="emby/", request_factory=lambda: http, default_item_types="Movie,Series,MusicAlbum",
+        local_sort=True,
+    )
+    http.get_res.return_value = _mock_response({
+        "TotalRecordCount": 4,
+        "Items": [
+            {"Id": "b", "Name": "B", "Type": "Movie", "DateCreated": "2026-02-01T00:00:00Z"},
+            {"Id": "a", "Name": "A", "Type": "Movie", "DateCreated": "2026-03-01T00:00:00Z"},
+            {"Id": "d", "Name": "D", "Type": "Movie", "DateCreated": "2026-01-01T00:00:00Z"},
+            {"Id": "c", "Name": "C", "Type": "Movie", "DateCreated": "2026-04-01T00:00:00Z"},
+        ],
+    })
+
+    page = emby_browse_items(
+        cfg, library_id="lib-1", sort_by="date_created", sort_order="desc", start_index=1, limit=2,
+    )
+
+    assert page is not None
+    assert [item.item_id for item in page.items] == ["a", "b"]
+    assert page.total_count == 4
+    assert page.start_index == 1
+    assert page.has_more is True
+    assert page.next_start_index == 3
+    params = http.get_res.call_args.args[1]
+    assert "DateCreated" in params["Fields"]
+    assert "SortName" in params["Fields"]
+
+
+@pytest.mark.parametrize(
+    "sort_by,sort_order,expected_ids",
+    [
+        ("date_created", "desc", ["c", "a", "b", "d"]),
+        ("date_created", "asc", ["d", "b", "a", "c"]),
+        ("name", "asc", ["a", "b", "c", "d"]),
+        ("name", "desc", ["d", "c", "b", "a"]),
+        ("rating", "desc", ["d", "a", "b", "c"]),
+        ("rating", "asc", ["b", "a", "d", "c"]),
+        ("premiere_date", "desc", ["c", "a", "b", "d"]),
+        ("premiere_date", "asc", ["d", "b", "a", "c"]),
+    ],
+)
+def test_emby_browse_local_sort_orders_by_field_and_direction(
+    sort_by: str, sort_order: str, expected_ids: list[str],
+) -> None:
+    """
+    本地排序按规范化排序键与方向返回顺序，缺失排序值的条目排在最后。
+    """
+    http = Mock()
+    cfg = EmbyBrowseConfig(
+        host="http://emby.test/", api_key="test-key", user_id="user-1", server_type="ugreen",
+        api_prefix="emby/", request_factory=lambda: http, local_sort=True,
+    )
+    http.get_res.return_value = _mock_response({
+        "TotalRecordCount": 4,
+        "Items": [
+            {"Id": "b", "Name": "B", "SortName": "b", "Type": "Movie", "DateCreated": "2026-02-01T00:00:00Z",
+             "PremiereDate": "2026-02-01T00:00:00Z", "CommunityRating": 7.0},
+            {"Id": "a", "Name": "A", "SortName": "a", "Type": "Movie", "DateCreated": "2026-03-01T00:00:00Z",
+             "PremiereDate": "2026-03-01T00:00:00Z", "CommunityRating": 8.0},
+            {"Id": "d", "Name": "D", "SortName": "d", "Type": "Movie", "DateCreated": "2026-01-01T00:00:00Z",
+             "PremiereDate": "2026-01-01T00:00:00Z", "CommunityRating": 9.0},
+            {"Id": "c", "Name": "C", "SortName": "c", "Type": "Movie",
+             "DateCreated": "2026-04-01T00:00:00Z", "PremiereDate": "2026-04-01T00:00:00Z"},
+        ],
+    })
+
+    page = emby_browse_items(cfg, library_id="lib-1", sort_by=sort_by, sort_order=sort_order, limit=10)
+
+    assert page is not None
+    assert [item.item_id for item in page.items] == expected_ids
+
+
 def test_emby_browse_filters_detail_seasons_episodes_and_subtitles() -> None:
     """验证 Emby 系浏览、筛选、三层详情、音轨字幕提取、流地址和进度回传。"""
     http = Mock()
