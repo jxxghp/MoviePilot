@@ -663,6 +663,26 @@ def test_local_page_without_authorized_revisions_never_opens_session() -> None:
     sessions.assert_not_called()
 
 
+def test_indexed_browse_rejects_stale_revision(standalone: SimpleNamespace) -> None:
+    """
+    列表视图已读取新文件但后台尚未发布时，旧指纹不能决定本页编号或总数。同步后再恢复数据库分页。
+    """
+    state = standalone
+    assert state.chain.sync_local() == (2, 0)
+    (state.root / "New.mp4").touch()
+    files.scan(state.root).invalidate()
+    view = state.chain.user_library(TokenPayload(sub=7), paged=True)
+    query = mediaserver.LocalPageQuery(
+        revisions=view.revisions, item_types=set(), keyword="", year=None, sort="name", descending=False, offset=0, limit=2,
+    )
+    assert set(query.revisions) == {"a"}
+    assert state.chain.media_server_repository.local_page(query) is None
+    page = view.browse_items(start_index=0, limit=2, sort_by="name")
+    assert page.total_count == 2 and {row.title for row in page.items} == {"电影甲", "New"}
+    assert state.chain.sync_local("a") == (1, 0)
+    assert state.chain.media_server_repository.local_page(query) == ([row.item_id for row in page.items], 2)
+
+
 def test_indexed_browse_uses_authorized_page_and_history(standalone: SimpleNamespace,
                                                         monkeypatch: pytest.MonkeyPatch) -> None:
     """
