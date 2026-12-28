@@ -6,6 +6,7 @@ from typing import Any, Dict, Optional, Tuple, cast
 
 from app.application.mediaserver import (
     MEDIA_SERVER_EXISTENCE_QUERY,
+    MediaServerQueryDeferred,
     MediaServerQueryError,
     get_mediaserver_configs,
     member_library_restricted,
@@ -206,6 +207,7 @@ class DownloadExistenceOwner(_DownloadOwnerBase):
         combined: Optional[ExistMediaInfo] = None
         seasons: dict[int, set[int]] = {}
         failed_servers: list[str] = []
+        deferred: Optional[MediaServerQueryDeferred] = None
         for server in server_names:
             itemid = self.media_server_repository.get_item_id(
                 server=server,
@@ -216,6 +218,10 @@ class DownloadExistenceOwner(_DownloadOwnerBase):
                     mediainfo=mediainfo, itemid=itemid, server=server, query=MEDIA_SERVER_EXISTENCE_QUERY,
                     raise_on_query_failure=raise_on_query_failure or server == LOCAL_MEDIA_SERVER,
                 )
+            except MediaServerQueryDeferred as pending:
+                # 暂缓期间仍可用其他服务确认电影已入库，但不能据此推断电影或分集缺失。
+                deferred = pending
+                continue
             except MediaServerQueryError:
                 # 收集失败并继续查询其余服务器；严格口径不能据部分结果推断缺集。
                 failed_servers.append(server)
@@ -230,6 +236,8 @@ class DownloadExistenceOwner(_DownloadOwnerBase):
             raise MediaServerQueryError(
                 f"媒体库查询失败，未能确认 {mediainfo.title_year} 是否已入库：{', '.join(failed_servers)}"
             )
+        if deferred is not None:
+            raise deferred
         if combined:
             return combined.model_copy(update={
                 "seasons": {season: sorted(episodes) for season, episodes in seasons.items()},

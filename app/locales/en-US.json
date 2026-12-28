@@ -1652,8 +1652,12 @@
       "target": "Scanning {library} ({index}/{total})"
     },
     {
-      "source": "正在写入本地媒体库索引（共 {count} 部）",
-      "target": "Saving the local library index ({count} titles)"
+      "source": "正在复核本地媒体库索引（共 {count} 部）",
+      "target": "Checking the local library index ({count} titles)"
+    },
+    {
+      "source": "本地媒体库同步完成，更新 {changed} 部，移除 {removed} 部，跳过 {skipped} 个分库，保留原索引",
+      "target": "Local library sync complete, {changed} updated, {removed} removed. Kept the previous index for {skipped} skipped libraries."
     },
     {
       "source": "已扫描 {library}，共 {count} 部",

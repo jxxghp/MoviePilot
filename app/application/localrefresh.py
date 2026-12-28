@@ -4,6 +4,7 @@
 
 import time
 from collections.abc import Callable, Iterable
+from contextvars import Context
 from pathlib import Path
 from threading import Event, Lock
 from time import time as timestamp
@@ -13,11 +14,14 @@ from app.application.mediaserver import LibraryChangePath
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.runtime.thread import ThreadHelper
+from app.schemas.exception import BusinessRejectedError
 from app.schemas.mediaserver import LocalScanStatus
 
 
-class LocalScanStopped(Exception):
-    """管理员主动停止或进程退出时用于安全中断在途本地媒体库扫描。"""
+class LocalScanStopped(BusinessRejectedError):
+    """
+    管理员停止或进程退出时中断扫描，严格分发将信号交回任务处理，不发送模块故障通知。
+    """
 
 
 class LocalRefreshQueue:
@@ -55,6 +59,10 @@ class LocalRefreshQueue:
         """返回当前扫描批次是否已被请求停止。"""
         return self._stop_event.is_set()
 
+    def can_scan(self) -> bool:
+        """仅装配全量校准入口的运行时可以接管冷启动，增量事件队列不能单独恢复索引。"""
+        return self._scan is not None and not self._closed
+
     def stop_scan(self) -> LocalScanStatus:
         """
         清空待执行扫描队列并向正在运行的扫描批次发出协作停止信号，保留已提交索引。
@@ -73,18 +81,29 @@ class LocalRefreshQueue:
                 )
             return self.status.model_copy()
 
-    def request_scan(self, library_id: Optional[str] = None) -> None:
+    def request_scan(self, library_id: Optional[str] = None, *, recovery: bool = False,
+                     coalesce: bool = False) -> None:
         """
-        管理员主动校准目录，同库请求合并，全量请求涵盖所有待查分库。
+        未初始化的进程只在首次读取时登记一次全库恢复。停止和失败后等管理员或定时服务重试。
+
+        :param library_id: 指定分库，省略时扫描全部
+        :param recovery: 仅在本轮生命周期尚未开始扫描时登记
+        :param coalesce: 已有任务覆盖本次刷新时直接复用，配置变更仍需另行校准
         """
         if not self._scan or not self._enabled():
             return
         with self._lock:
             if self._closed:
                 return
-            self._stop_event.clear()
-            self._requested.add(library_id)
+            if recovery and (self.status.state not in ("idle", "complete") or self._running or self._requested):
+                return
+            if (coalesce and self.status.state in ("queued", "running")
+                    and self.status.library_id in (None, library_id)):
+                return
             if not self._running:
+                self._stop_event.clear()
+            self._requested.add(library_id)
+            if not self._running or self._stop_event.is_set():
                 self.status = LocalScanStatus(state="queued", library_id=library_id, updated_at=int(timestamp()))
         self._schedule()
 
@@ -134,7 +153,8 @@ class LocalRefreshQueue:
                 return
             self._running = True
         try:
-            ThreadHelper().submit(self._drain)
+            # 宿主线程池会复制当前上下文。独立索引任务不能继承唤醒它的成员授权或请求事务。
+            Context().run(ThreadHelper().submit, self._drain)
         except RuntimeError:
             with self._lock:
                 self._running = False
@@ -149,10 +169,11 @@ class LocalRefreshQueue:
         while True:
             time.sleep((0.4, 1.0, 3.0)[retries])
             with self._lock:
-                if (self._closed or runtime_stop_state.is_system_stopped
-                        or self._stop_event.is_set() or not (self._paths or self._requested)):
+                if self._closed or runtime_stop_state.is_system_stopped or not (self._paths or self._requested):
                     self._running = False
                     return
+                # 停止后的新请求必须等上一批真正退出，不能提前撤销旧任务的停止信号。
+                self._stop_event.clear()
                 paths, self._paths = self._paths, set()
                 requests, self._requested = self._requested, set()
             # 入队后总开关可能已关闭，不执行积压的刷新或旧目录的增量任务。
@@ -175,7 +196,7 @@ class LocalRefreshQueue:
             except Exception as exc:
                 logger.warning("本地媒体库变更刷新失败，已保留原索引：%s", type(exc).__name__)
                 with self._lock:
-                    if retries < 2 and not self._closed:
+                    if retries < 2 and not self._closed and not self._stop_event.is_set():
                         self._paths.update(paths)
                         self._requested.update(requests)
                         retries += 1
@@ -212,13 +233,33 @@ def request_local_refresh(paths: Iterable[LibraryChangePath]) -> None:
             logger.warning("暂时无法登记本地媒体库变更：%s", type(exc).__name__)
 
 
-def request_local_scan(library_id: Optional[str] = None) -> LocalScanStatus:
+def managed_local_scan() -> bool:
+    """判断当前生命周期能否在后台校准，独立命令行工具不依赖宿主队列。"""
+    return bool(_queue and _queue.can_scan())
+
+
+def recover_local_scan(library_id: str) -> Optional[LocalScanStatus]:
+    """
+    进程重启后从首个已授权请求唤醒后台索引。未装配任务的离线工具继续使用同步读取。
+    """
+    queue = _queue
+    if not queue or not queue.can_scan():
+        return None
+    if queue.status.state == "idle":
+        queue.request_scan(recovery=True)
+    elif queue.status.state == "complete":
+        # 手动或事件触发的单库任务可能早于首次浏览，只补查尚未校准的库。
+        queue.request_scan(library_id, recovery=True)
+    return queue.status.model_copy()
+
+
+def request_local_scan(library_id: Optional[str] = None, *, coalesce: bool = False) -> LocalScanStatus:
     """
     调度一次管理员或定时扫描，未装配的离线工具不启动任务。
     """
     queue = _queue
     if queue:
-        queue.request_scan(library_id)
+        queue.request_scan(library_id, coalesce=coalesce)
     return local_scan_status()
 
 

@@ -33,7 +33,7 @@ from app.adapters.system import locallibrary as files
 from app.adapters.system.readonlystorage import storage_account, storage_labels
 from app.api.principal import ApiPrincipal
 from app.application.danmaku import is_danmaku_enabled
-from app.application.localrefresh import local_scan_status, request_local_scan, stop_local_scan
+from app.application.localrefresh import local_scan_status, managed_local_scan, request_local_scan, stop_local_scan
 from app.application.mediaserver import MediaServerItemUnavailable, get_builtin_media_config, media_library_scope
 from app.application.mediaserverfavorite import MediaServerFavoriteRecord
 from app.application.scheduling import update_local_library_job
@@ -53,7 +53,7 @@ def manage_libraries(members: dict[int, str], change: LibraryChange | None = Non
     管理端变更按版本提交，成功后异步校准对应索引，不移除媒体或用户数据。
     """
     try:
-        result = files.library_settings(members, change)
+        result = files.library_settings(members, change, defer_refresh=managed_local_scan())
     except files.StaleLibrarySettings as exc:
         raise HTTPException(409, "配置已更改，请重新加载后再保存") from exc
     except ValueError as exc:
@@ -68,7 +68,7 @@ def manage_libraries(members: dict[int, str], change: LibraryChange | None = Non
     elif result.active:
         if change:
             target = (change.id or None) if change.action == "refresh" else None
-            result.scan = request_local_scan(target)
+            result.scan = request_local_scan(target, coalesce=change.action == "refresh")
         else:
             result.scan = local_scan_status()
     return result

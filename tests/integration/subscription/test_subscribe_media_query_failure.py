@@ -237,6 +237,64 @@ def test_query_success_with_strict_flag_returns_only_truly_missing() -> None:
     assert sorted(missing[_MEDIA_KEY][1].episodes) == list(range(168, 201))
 
 
+def test_pending_library_preserves_other_server_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    本地建库不能掩盖外部故障，其他服务可确认电影存在，但其局部集号不能代表全库。
+    """
+    from app.application.mediaserver import MediaServerQueryDeferred, MediaServerQueryError
+    from app.schemas.mediaserver import LOCAL_MEDIA_SERVER
+
+    owner = _existence_owner()
+    monkeypatch.setattr("app.chain.download.existence.get_mediaserver_configs", lambda: [
+        SimpleNamespace(name=LOCAL_MEDIA_SERVER), SimpleNamespace(name="Jellyfin"),
+    ])
+    film = MediaInfo(type=MediaType.MOVIE, title="电影")
+    pending = MediaServerQueryDeferred("正在建库")
+    confirmed = ExistMediaInfo(type=MediaType.MOVIE, itemid="film")
+    lookup = Mock(side_effect=[pending, confirmed, pending, None,
+                               pending, ExistMediaInfo(type=MediaType.TV, seasons={1: [1]}),
+                               pending, MediaServerQueryError("连接失败")])
+    monkeypatch.setattr(owner, "media_exists", lookup)
+    assert owner._media_exists_with_server_cache(film, {}) is confirmed
+    with pytest.raises(MediaServerQueryDeferred):
+        owner._media_exists_with_server_cache(film, {})
+    with pytest.raises(MediaServerQueryDeferred):
+        owner._media_exists_with_server_cache(_media_info(), {}, raise_on_query_failure=True)
+    with pytest.raises(MediaServerQueryError, match="Jellyfin") as failure:
+        owner._media_exists_with_server_cache(_media_info(), {}, raise_on_query_failure=True)
+    assert not isinstance(failure.value, MediaServerQueryDeferred)
+
+
+def test_pending_index_preserves_subscription_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    搜索、进度、总集数回落和待确认提交在索引未就绪时都不更新订阅，也不报告查询故障。
+    """
+    from app.application.mediaserver import MediaServerQueryDeferred
+
+    chain = object.__new__(SubscribeChain)
+    sub, info, meta = _build_subscribe(), _media_info(), MetaInfo("TestShow S01")
+    media = SimpleNamespace(recognize_media=lambda **_kwargs: info)
+    pending = Mock(side_effect=MediaServerQueryDeferred("正在建库"))
+    monkeypatch.setattr(refresh_module, "MediaChain", lambda: media)
+    monkeypatch.setattr(metadata_module, "apply_subscription_classification", lambda value, _: value)
+    monkeypatch.setattr(chain, "resolve_subscribe_missing", pending)
+    monkeypatch.setattr(chain, "check_and_handle_existing_media", pending)
+    warning = Mock()
+    monkeypatch.setattr(refresh_module.logger, "warning", warning)
+    chain.subscription_repository = SimpleNamespace(get=lambda _: sub)
+    chain._SubscribeChain__candidate_contract_changed = lambda *_: False
+    chain.finish_subscribe_or_not = Mock()
+    assert prepare_search_target(chain, sub, media, lambda: None) is None
+    assert chain.refresh_subscribe_progress(sub)["reason"] == "media_query_deferred"
+    assert chain._SubscribeChain__resolve_total_episode_decrease(sub, 190, meta, info) == 200
+    assert chain._confirmed_pending_lefts(sub, meta, info, Mock()) is None
+    assert not chain.reconcile_subscription_completion(sub, meta, info)
+    search_module._finish_paged_subscription(chain, sub, SimpleNamespace(meta=meta, media=info, media_key=_MEDIA_KEY))
+    assert pending.call_count == 6
+    chain.finish_subscribe_or_not.assert_not_called()
+    warning.assert_not_called()
+
+
 def test_server_cache_raises_when_all_servers_fail(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     全部服务器查询失败时缓存层应抛异常，不返回“未找到”。

@@ -1574,8 +1574,12 @@
       "target": "正在掃描 {library}（{index}/{total}）"
     },
     {
-      "source": "正在写入本地媒体库索引（共 {count} 部）",
-      "target": "正在寫入本地媒體庫索引（共 {count} 部）"
+      "source": "正在复核本地媒体库索引（共 {count} 部）",
+      "target": "正在複核本地媒體庫索引（共 {count} 部）"
+    },
+    {
+      "source": "本地媒体库同步完成，更新 {changed} 部，移除 {removed} 部，跳过 {skipped} 个分库，保留原索引",
+      "target": "本地媒體庫同步完成，更新 {changed} 部，移除 {removed} 部，跳過 {skipped} 個分庫，保留原索引"
     },
     {
       "source": "已扫描 {library}，共 {count} 部",

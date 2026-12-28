@@ -22,7 +22,13 @@ from app.adapters.cache.localmedia import IndexCache
 from app.adapters.mediastream import _is_audio_path, _is_matching_subtitle
 from app.adapters.system import locallibrary as files
 from app.application.audio import AudioMetadataHelper
-from app.application.localrefresh import LocalScanStopped, is_local_scan_stopped, local_scan_status
+from app.application.localrefresh import (
+    LocalScanStopped,
+    is_local_scan_stopped,
+    local_scan_status,
+    managed_local_scan,
+    recover_local_scan,
+)
 from app.application.localwatch import WatchHistory
 from app.application.mediaserver import (
     LibraryChangePath,
@@ -30,6 +36,7 @@ from app.application.mediaserver import (
     MediaLibraryScope,
     MediaServerBrowseName,
     MediaServerItemUnavailable,
+    MediaServerQueryDeferred,
     MediaServerQueryError,
     MusicMediaServerHelper,
     build_media_server_browse_index,
@@ -715,6 +722,22 @@ class _LibraryIndex:
         }
         return _Index(separated, ambiguous)
 
+    def pending_state(self) -> Literal["indexing", "offline"] | None:
+        """
+        只由后台恢复尚未发布的库。未装配队列的工具仍可直接构建，停止后浏览不能唤醒任务。
+        """
+        if not managed_local_scan():
+            return None
+        tree = files.folder_tree(self._folder)
+        if tree.complete:
+            return None
+        status = local_scan_status() if tree.attempted else recover_local_scan(self._folder.id)
+        if status is None or tree.complete:
+            return None
+        if status.state in ("queued", "running"):
+            return "indexing" if self._version is None else None
+        return "offline"
+
     def published(self, keys: tuple[str, ...] | None = None) -> _Index | None:
         """
         校准期间不等扫描锁。只有同一授权根目录仍然可读时才可取出旧卡片。
@@ -881,6 +904,9 @@ class LocalLibrary:
 
             index = _index(folder.id, folder.root, folder.merge_group, config_version, folder.storage, folder.storage_type)
             try:
+                if not report and (pending := index.pending_state()):
+                    self._index_states[folder.id] = pending
+                    continue
                 if scanning and (not status.library_id or status.library_id == folder.id):
                     snapshot = index.published(wanted)
                     if snapshot is None:
@@ -889,9 +915,8 @@ class LocalLibrary:
                 else:
                     snapshot = index.read(generation, building if report else None, wanted)
                 snapshots.append((folder, snapshot))
-            except OSError as exc:
-                if report:
-                    raise MediaServerQueryError("媒体库目录不可用，请检查存储连接或挂载") from exc
+            except OSError:
+                # 成员看到离线状态，后台通过缺少该库的快照指纹阻止覆盖旧索引。
                 self._index_states[folder.id] = "offline"
         self.revisions = {folder.id: snapshot.fingerprint for folder, snapshot in snapshots}
         self._page_reader = page_reader
@@ -1483,7 +1508,7 @@ class LocalCatalog:
         self._view: Optional[LocalLibrary] = None
         self.configured = False
         self.clear_empty = False
-        self._scans: list[Any] = []
+        self._scans: dict[str, files.FolderTree] = {}
         self.episodes: dict[str, dict[int, dict[int, str]]] = defaultdict(dict)
         self.versions: dict[str, list[str]] = defaultdict(list)
         self.titles: dict[str, list[str]] = defaultdict(list)
@@ -1503,14 +1528,58 @@ class LocalCatalog:
                         raise ValueError("指定媒体库不存在")
                     self.folders = [f for f in self.folders if f.id == target.id or
                                     (target.merge_group and f.merge_group == target.merge_group)]
-                if any(not f.valid_root() for f in self.folders):
-                    raise ValueError("目录无效")
             elif scope.member:
                 self.configured, self.folders = files.member_folders(scope.member.sub, scope.member.super_user is True)
             else:
                 self.folders = []
         except (OSError, ValueError, RuntimeError) as exc:
             raise MediaServerQueryError("本地媒体库配置读取失败") from exc
+
+    def _refresh_folder(self, folder: files.LocalFolder, scan: files.FolderTree, number: int) -> bool:
+        """
+        校准一个目录。增量事件未涉及的同组目录留到读取视图时复用，并在提交前一起核对。
+
+        :param folder: 当前分库配置
+        :param scan: 绑定到该目录和存储实例的扫描器
+        :param number: 本次扫描中从零开始的目录序号
+        :return: 是否可以继续读取本库的卡片
+        """
+        dirty = changed_storage_paths(self.scope.changed_paths, folder.storage)
+        if self.scope.changed_paths and not any(path.is_relative_to(folder.root) for path in dirty):
+            return True
+
+        def enumerated(count: int) -> None:
+            """
+            按配置顺序报告已检查目录数，离线分库不影响后续进度。
+            """
+            if self.scope.progress:
+                total = len(self.folders)
+                self.scope.progress(value=1 + 34 * number / total,
+                                    text=f"检查目录（{number + 1}/{total}），已检查 {count} 个目录")
+
+        enumerated(0)
+        if self.scope.recheck_metadata and self.scope.library_id in (None, folder.id):
+            scan.invalidate()
+        scan.refresh(calibrate=not dirty, changed_paths=dirty, progress=enumerated)
+        return scan.confirmed()
+
+    def _prepare_folders(self) -> list[files.LocalFolder]:
+        """
+        逐库核对授权根目录。存储不可用或枚举不完整时跳过本库，不让构建视图再次访问失败的存储。
+        """
+        ready = []
+        for number, folder in enumerate(self.folders):
+            try:
+                if not folder.valid_root():
+                    continue
+                scan = files.folder_tree(folder)
+                if self.scope.refresh and not self._refresh_folder(folder, scan, number):
+                    continue
+                self._scans[folder.id] = scan
+                ready.append(folder)
+            except OSError:
+                continue
+        return ready
 
     @property
     def view(self) -> LocalLibrary:
@@ -1520,33 +1589,9 @@ class LocalCatalog:
         if current_library_scope() is not self.scope:
             raise MediaServerQueryError("本地媒体库授权已失效")
         if self._view is None:
-            try:
-                owners = {files.folder_tree(folder): folder for folder in self.folders}
-                self._scans = list(owners)
-            except OSError as exc:
-                raise MediaServerQueryError("本地媒体库存储不可用") from exc
-            if self.scope.refresh:
-                try:
-                    for number, scan in enumerate(self._scans):
-                        def enumerated(count: int, offset: int = number) -> None:
-                            """枚举前未知总量，仅报告已检查数量，分库完成才推进阶段百分比。"""
-                            if self.scope.progress:
-                                self.scope.progress(value=1 + 34 * offset / len(self._scans),
-                                                    text=f"检查目录（{offset + 1}/{len(self._scans)}），已检查 {count} 个目录")
-
-                        enumerated(0)
-                        owner = owners[scan]
-                        dirty = changed_storage_paths(self.scope.changed_paths, owner.storage)
-                        if self.scope.changed_paths and not any(path.is_relative_to(owner.root) for path in dirty):
-                            # 同组合并只需复用未受影响分库的授权快照。
-                            continue
-                        scan.refresh(calibrate=not dirty, changed_paths=dirty, progress=enumerated)
-                except OSError as exc:
-                    raise MediaServerQueryError("本地媒体库扫描未完成") from exc
+            folders = self._prepare_folders()
             view = LocalLibrary(self.scope.member, history=False,
-                                _job_folders=self.folders if self.scope.background else None)
-            if self.scope.refresh and any(not scan.confirmed() for scan in self._scans):
-                raise MediaServerQueryError("媒体库目录未能完整核对，请检查存储连接或挂载")
+                                _job_folders=folders if self.scope.background else None)
             self._build(view)
             self._view = view
         return self._view
@@ -1562,13 +1607,27 @@ class LocalCatalog:
                 groups.setdefault(key, folder.id)
         return list(groups.values())
 
-    def confirmed(self) -> bool:
+    def _confirmed_folders(self) -> set[str]:
         """
-        发布前重新确认配置版本与根目录挂载，防止并发编辑或卸载造成误删。
+        仅返回已取得卡片指纹且存储身份仍然匹配的分库。
         """
-        return (self.scope is current_library_scope() and self.scope.background
-                and files.library_settings({}).revision == self.revision
-                and all(scan.confirmed() for scan in self._scans))
+        revisions = self.view.revisions
+        return {key for key, scan in self._scans.items() if key in revisions and scan.confirmed()}
+
+    def confirmed_revisions(self) -> dict[str, str]:
+        """
+        写入前复核配置及每个目录。合并组共用作品和季集，任一库不可用时整组保留旧索引。
+
+        :return: 可以一起发布的分库及其目录指纹
+        :raises MediaServerQueryError: 同步期间配置或授权作用域已变化
+        """
+        if (self.scope is not current_library_scope() or not self.scope.background
+                or files.library_settings({}).revision != self.revision):
+            raise MediaServerQueryError("本地媒体库配置已变化，请重试")
+        revisions = self.view.revisions
+        ready = self._confirmed_folders()
+        incomplete = {f.merge_group for f in self.folders if f.merge_group and f.id not in ready}
+        return {f.id: revisions[f.id] for f in self.folders if f.id in ready and f.merge_group not in incomplete}
 
     def _build(self, view: LocalLibrary) -> None:
         """
@@ -1675,9 +1734,15 @@ class LocalCatalog:
             status = local_scan_status()
             if (status.state in {"running", "queued"} and
                     (not status.library_id or any(folder.id == status.library_id for folder in self.folders))):
-                raise MediaServerQueryError("媒体库索引正在更新，暂缓判断缺失")
-            if len(view.revisions) != len(self.folders) or any(not scan.confirmed() for scan in self._scans):
-                raise MediaServerQueryError("媒体库目录未能完整核对，请检查存储连接或挂载")
+                raise MediaServerQueryDeferred("媒体库索引正在更新，暂缓判断缺失")
+            ready = self._confirmed_folders()
+            if len(ready) != len(self.folders):
+                # 在线目录已确认存在的电影可以直接去重，缺失或部分季集不能从不完整的结果推断。
+                if isinstance(media, MediaInfo) and media.type == MediaType.MOVIE:
+                    for row in self._matches(media):
+                        if ready.intersection(view.membership[row.item_id]):
+                            return ExistMediaInfo(type=media.type, server=SERVER, server_type="local", itemid=row.item_id)
+                raise MediaServerQueryDeferred("部分媒体库暂不可用，暂缓判断缺失")
         if isinstance(media, MusicInfo):
             return self._match_music(media)
         if not isinstance(media, MediaInfo) or media.type not in (MediaType.MOVIE, MediaType.TV):

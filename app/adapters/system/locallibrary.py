@@ -272,8 +272,6 @@ def _edit_settings(document: dict[str, Any], change: LibraryChange, config: Path
         selected = [entry for entry in rows if not change.id or entry["id"] == change.id]
         if not selected:
             raise StaleLibrarySettings
-        for entry in selected:
-            folder_tree(LocalFolder.model_validate(entry)).invalidate()
         return
     index = next((i for i, row in enumerate(rows) if row["id"] == change.id), len(rows))
     if index == len(rows) and (change.id or change.action == "remove"):
@@ -289,12 +287,14 @@ def _edit_settings(document: dict[str, Any], change: LibraryChange, config: Path
     rows[index].update(folder.model_dump(mode="json"))
 
 
-def library_settings(members: dict[int, str], change: LibraryChange | None = None) -> LibrarySettings:
+def library_settings(members: dict[int, str], change: LibraryChange | None = None, *,
+                     defer_refresh: bool = False) -> LibrarySettings:
     """
     管理员关闭后仍可管理目录，不清除媒体、入库结果或观看记录。
 
     :param members: 可被授权的本地成员
     :param change: 管理员提交的单项操作，省略时仅读取
+    :param defer_refresh: 宿主队列在任务取得执行权后再使缓存失效，管理请求不等待目录锁
     :return: 完整配置及版本
     """
     config = Path(get_runtime_setting("CONFIG_PATH")).resolve()
@@ -309,7 +309,12 @@ def library_settings(members: dict[int, str], change: LibraryChange | None = Non
                 revision = _save_settings(path, revision, document)
             if change.action != "stop":
                 _nfo.cache_clear()
-        return LibrarySettings(revision=revision, enabled=document["enabled"], folders=document["folders"], members=members)
+        result = LibrarySettings(revision=revision, enabled=document["enabled"], folders=document["folders"], members=members)
+    if change and change.action == "refresh" and not defer_refresh:
+        for folder in result.folders:
+            if not change.id or folder.id == change.id:
+                folder_tree(folder).invalidate()
+    return result
 
 
 def settings_present() -> bool:
@@ -672,6 +677,17 @@ class _SnapshotReader:
     _lock: RLock
     _refreshing: bool
     _complete: bool
+    _attempted: bool = False
+
+    @property
+    def attempted(self) -> bool:
+        """区分本进程从未校准的分库与已经检查但离线的分库，不等待正在枚举的目录。"""
+        return self._attempted
+
+    @property
+    def complete(self) -> bool:
+        """仅用于确定是否需要等待后台任务，授权及提交仍须核实目录身份。"""
+        return self._complete
 
     def version(self, generation: int) -> object:
         """
@@ -772,6 +788,7 @@ class _DirectoryTree(_SnapshotReader):
         with self._lock:
             if self._refreshing:
                 raise OSError("本地媒体目录正在扫描")
+            self._attempted = True
             self._refreshing = True
             calibrate = calibrate or self._forced
             self._forced = False
@@ -1039,6 +1056,7 @@ class StorageTree(_SnapshotReader):
         with self._lock:
             if self._refreshing:
                 raise OSError("存储目录正在扫描")
+            self._attempted = True
             self._refreshing = True
             self._complete = False
         try:
@@ -1065,8 +1083,16 @@ def _storage_tree(storage: str, kind: str, root: Path) -> StorageTree:
     return StorageTree(StorageDirectory(storage, kind, root))
 
 
-def folder_tree(folder: LocalFolder) -> _DirectoryTree | StorageTree:
-    """集中选择目录读取能力，旧配置沿用本地挂载校验。"""
+type FolderTree = _DirectoryTree | StorageTree
+
+
+def folder_tree(folder: LocalFolder) -> FolderTree:
+    """
+    根据分库选择本机或公共存储的扫描器，旧配置沿用本机挂载校验。
+
+    :param folder: 已授权的分库配置
+    :return: 按根目录和存储实例复用的扫描器
+    """
     directory = folder.remote
     if directory is None:
         return scan(folder.root)

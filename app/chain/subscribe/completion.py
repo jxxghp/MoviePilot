@@ -12,7 +12,7 @@ from app.application.download.pending import (
     ConfirmedPendingDownload,
     PendingReconciliationResult,
 )
-from app.application.mediaserver import MediaServerQueryError
+from app.application.mediaserver import MediaServerQueryDeferred, MediaServerQueryError
 from app.application.subscription.contract import (
     SubscriptionSnapshot,
     subscribe_media_key,
@@ -339,6 +339,8 @@ class SubscribeCompletionOwner(_SubscribeOwnerBase):
                 mediainfo=mediainfo,
                 mediakey=mediakey,
             )
+        except MediaServerQueryDeferred:
+            return None
         except MediaServerQueryError as err:
             logger.warning(f"核对待确认任务时查询订阅 {subscribe.name} 媒体库失败，暂不扣减完成状态：{err}")
             return None
@@ -382,6 +384,8 @@ class SubscribeCompletionOwner(_SubscribeOwnerBase):
                 mediainfo=mediainfo,
                 mediakey=mediakey,
             )
+        except MediaServerQueryDeferred:
+            return False
         except MediaServerQueryError as err:
             logger.warning(f"订阅 {subscribe.name} 媒体库查询失败，本轮不对账完成状态：{err}")
             return False

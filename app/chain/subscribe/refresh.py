@@ -9,7 +9,7 @@ from threading import Event
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 
 from app.application.configuration import get_scheduler_runtime_config
-from app.application.mediaserver import MediaServerQueryError, media_library_scope
+from app.application.mediaserver import MediaServerQueryDeferred, MediaServerQueryError, media_library_scope
 from app.application.subscription import priority as _priority
 from app.application.subscription.activity import activity_time, subscription_activity_scope
 from app.application.subscription.contract import (
@@ -495,6 +495,9 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
                 mediakey=target_key,
                 best_version_accept_downloaded=bool(subscribe.best_version),
             )
+        except MediaServerQueryDeferred:
+            # 未核实已有集号时不能缩短订阅范围，待索引就绪后重新核对。
+            return old_total
         except Exception as err:
             logger.warning(f"订阅 {subscribe.name} 已存在分集事实查询失败，按元数据总集数继续：{err}")
             return candidate_total
@@ -793,6 +796,8 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
                     mediainfo=mediainfo,
                     mediakey=mediakey,
                 )
+            except MediaServerQueryDeferred:
+                return {"scene": scene, "updated": False, "fields": [], "reason": "media_query_deferred"}
             except MediaServerQueryError as err:
                 # 媒体库查询失败时缺集未知，不写回进度，下一轮重新查询。
                 # 与 resolve 返回空的 "resolve_missing_failed" 区分，便于从进度摘要识别媒体库故障。

@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Literal, Optional, cast
 
 from app.application.configuration import get_configured_system_config
+from app.application.mediaserver import MediaServerQueryDeferred
 from app.application.subscription.activity import current_activity_run, subscription_activity_scope
 from app.application.subscription.candidates import CandidateIndex, PackedMatchCandidate
 from app.application.subscription.contract import (
@@ -758,11 +759,17 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
             current = self._reconcile_pending_before_match(subscribe)
             if current is None:
                 return "completed"
-            result = self._execute_match(
-                subscribe=current, processed_torrents=processed_torrents,
-                candidate_index=candidate_index, fresh_fact_lease=fresh_fact_lease,
-                execution_context=execution_context,
-            )
+            try:
+                result = self._execute_match(
+                    subscribe=current, processed_torrents=processed_torrents,
+                    candidate_index=candidate_index, fresh_fact_lease=fresh_fact_lease,
+                    execution_context=execution_context,
+                )
+            except MediaServerQueryDeferred as pending:
+                # 保留本轮候选计数和跳过原因，下一轮重新核对，不结算订阅或提交下载。
+                activity.status = "not_submitted"
+                activity.details["reason"] = str(pending)
+                return "skipped"
             if result == "skipped":
                 activity.status = "cancelled"
             return result

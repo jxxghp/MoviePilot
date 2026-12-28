@@ -1440,21 +1440,24 @@ class MediaServerChain(ChainBase):
 
     def sync_local(self, library_id: Optional[str] = None,
                    progress_callback: Optional[Callable[..., None]] = None, *,
+                   recheck_metadata: bool = False,
                    changed_paths: frozenset[LibraryChangePath] = frozenset(), scheduled: bool = False) -> Optional[tuple[int, int]]:
         """
         在同一后台快照内枚举并原子发布本地作品。未装载模块时保留现有索引。
 
         :param library_id: 单库刷新同时包含同一合并组，省略时刷新全部
         :param progress_callback: 接收扫描和提交进度
+        :param recheck_metadata: 后台取得执行权后再使所选分库的元数据缓存失效
         :param changed_paths: 整理或刮削的增量提示，手动及定时同步缺省校准全部文件
         :param scheduled: 定时到点时若有直接同步在途，跳过本轮，避免等待后重复校准
         :return: 更新和删除数量，未配置或停止时返回 None
-        :raises MediaServerQueryError: 目录未完整读取、配置变化或成员调用试图发布索引
+        :raises MediaServerQueryError: 配置变化、模块响应异常或成员调用试图发布索引
         """
         if not _local_scan_lock.acquire(blocking=not scheduled):
             return None
         try:
-            with media_library_scope(background=True, library_id=library_id, refresh=True, changed_paths=changed_paths):
+            with media_library_scope(background=True, library_id=library_id, refresh=True, changed_paths=changed_paths,
+                                    recheck_metadata=recheck_metadata):
                 return self._sync_local_scope(library_id, progress_callback)
         finally:
             _local_scan_lock.release()
@@ -1492,18 +1495,25 @@ class MediaServerChain(ChainBase):
             record_local_scan(LocalScanStatus(state="failed", library_id=library_id, progress=local_scan_status().progress,
                                               message="索引未更新，请检查目录挂载、权限和数据库"))
             raise
-        if result is not None:
-            record_local_scan(LocalScanStatus(state="complete", library_id=library_id, progress=100,
-                                              changed=result[0], removed=result[1],
-                                              message=f"本地媒体库同步完成，更新 {result[0]} 部，移除 {result[1]} 部"))
-        else:
+        if result is None:
             record_local_scan(LocalScanStatus())
-        return result
+            return None
+        changed, removed, skipped = result
+        message = f"本地媒体库同步完成，更新 {changed} 部，移除 {removed} 部"
+        if skipped:
+            message += f"，跳过 {skipped} 个分库，保留原索引"
+        record_local_scan(LocalScanStatus(state="complete", library_id=library_id, progress=100,
+                                          changed=changed, removed=removed, message=message))
+        if progress_callback:
+            progress_callback(value=100, text=message)
+        return changed, removed
 
     def _publish_local_snapshot(self, library_id: Optional[str],
-                                progress_callback: Callable[..., None]) -> Optional[tuple[int, int]]:
+                                progress_callback: Callable[..., None]) -> Optional[tuple[int, int, int]]:
         """
-        在扫描锁内完成枚举、配置复核与单事务替换，所有 I/O 在数据库事务之前收敛。
+        只替换本次完整核对的分库，所有存储访问在数据库事务前完成。
+
+        :return: 更新作品、移除作品和跳过分库的数量，未启动或已中止时返回空值
         """
         from app.application.localrefresh import LocalScanStopped, is_local_scan_stopped
 
@@ -1514,7 +1524,7 @@ class MediaServerChain(ChainBase):
         if not conf:
             return None
         if not conf.enabled:
-            return self.media_server_repository.replace_local([], None, {})
+            return (*self.media_server_repository.replace_local([], None, {}), 0)
         if is_local_scan_stopped():
             raise LocalScanStopped()
         scope.progress = progress_callback
@@ -1523,7 +1533,7 @@ class MediaServerChain(ChainBase):
             "mediaserver_librarys", server=LOCAL_MEDIA_SERVER, username=None, hidden=True,
             query=_LIBRARY_SYNC_QUERY,
         )
-        if not libraries:
+        if libraries is None or not scope.catalog:
             raise MediaServerQueryError("未能确认本地媒体库目录")
         rows: dict[str, MediaServerSyncItem] = {}
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
@@ -1549,15 +1559,19 @@ class MediaServerChain(ChainBase):
                         seasoninfo=item.seasoninfo or {}, sync_time=stamp, server=LOCAL_MEDIA_SERVER,
                     )
             progress_callback(value=80 + 12 * number / len(libraries), text=f"已扫描 {library.name}，共 {len(rows)} 部")
+        progress_callback(value=95, text=f"正在复核本地媒体库索引（共 {len(rows)} 部）")
+        revisions = scope.catalog.confirmed_revisions()
         if is_local_scan_stopped():
             raise LocalScanStopped()
-        if not scope.catalog or not scope.catalog.confirmed():
-            raise MediaServerQueryError("本地媒体库配置或挂载已变化，请重试")
-        progress_callback(value=95, text=f"正在写入本地媒体库索引（共 {len(rows)} 部）")
-        selected = {str(row.id) for row in libraries} if library_id else None
-        result = self.media_server_repository.replace_local(list(rows.values()), selected, scope.catalog.view.revisions)
-        progress_callback(value=100, text=f"本地媒体库同步完成，更新 {result[0]} 部，移除 {result[1]} 部")
-        return result
+        skipped = len(scope.catalog.folders) - len(revisions)
+        if not revisions:
+            return 0, 0, skipped
+        if not set(revisions).issubset(str(row.id) for row in libraries):
+            raise MediaServerQueryError("未能确认本地媒体库目录")
+        # 全量扫描中途掉盘也必须缩小替换范围，否则空结果会清理离线库的条目和指纹。
+        selected = set(revisions) if library_id or skipped else None
+        items = [item for item in rows.values() if item.library in revisions]
+        return (*self.media_server_repository.replace_local(items, selected, revisions), skipped)
 
     def sync(
             self,

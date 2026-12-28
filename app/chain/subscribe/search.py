@@ -17,7 +17,7 @@ from app.application.download.pending import (
     pending_blocks_movie_music,
     pending_targets_for_scan,
 )
-from app.application.mediaserver import MediaServerQueryError
+from app.application.mediaserver import MediaServerQueryDeferred, MediaServerQueryError
 from app.application.subscription.activity import current_activity_run, subscription_activity_scope
 from app.application.subscription.contract import (
     SubscriptionRepository,
@@ -92,6 +92,8 @@ def _finish_paged_subscription(owner: _SubscribeOwnerBase, subscribe: Subscripti
     try:
         exists, missing = owner.resolve_subscribe_missing(
             subscribe=current, meta=target.meta, mediainfo=target.media, mediakey=target.media_key)
+    except MediaServerQueryDeferred:
+        return
     except MediaServerQueryError as err:
         # 媒体库查询失败时缺集未知，不结算完成状态，下一轮重新对账。
         logger.warning(f"订阅《{subscribe.name}》媒体库查询失败，本轮不结算完成状态：{err}")

@@ -9,7 +9,7 @@ from typing import Any, Optional, TypeVar, cast
 from app.application.classification.reference import (
     subscription_classification_override,
 )
-from app.application.mediaserver import MediaServerQueryError
+from app.application.mediaserver import MediaServerQueryDeferred, MediaServerQueryError
 from app.application.subscription.contract import (
     SubscriptionSnapshot,
     build_subscribe_meta,
@@ -83,6 +83,9 @@ def prepare_search_target(owner: _SubscribeOwnerBase, subscribe: SubscriptionSna
         exists, missing = owner.check_and_handle_existing_media(
             subscribe=subscribe, meta=meta, mediainfo=media, mediakey=key,
         )
+    except MediaServerQueryDeferred:
+        # 等待索引可用再查缺集，本轮不向站点发起搜索。
+        return None
     except MediaServerQueryError as err:
         # 媒体库查询失败时缺集未知，跳过本轮搜索，不更新订阅状态，下一轮重新查询。
         logger.warning(f"订阅《{subscribe.name}》媒体库查询失败，本轮跳过搜索：{err}")

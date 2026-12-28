@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.adapters.system import locallibrary as files
+from app.application import localrefresh
 from app.modules.localmedia import library
 from scripts import detect_local_chapters as tool
 
@@ -48,6 +49,8 @@ def home(tmp_path, monkeypatch):
     :param monkeypatch: 替换外部边界
     :yields: 每次独立的目录和合成数据
     """
+    # 离线脚本在独立进程运行，不允许测试进程遗留的宿主扫描队列接管临时目录。
+    monkeypatch.setattr(localrefresh, "_queue", None)
     root = tmp_path / "media"
     root.mkdir()
     (tmp_path / "media-libraries.json").write_text(json.dumps([
