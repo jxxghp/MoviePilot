@@ -2,6 +2,7 @@
 为当前已认证成员建立只读媒体库视图，目录快照可复用，授权与观看记录不跨请求缓存。
 """
 
+import hashlib
 import random
 import re
 import time
@@ -12,10 +13,13 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Literal, Optional
 from urllib.parse import urlencode
+from weakref import ReferenceType, ref
 
 from fastapi import HTTPException
+from pydantic import TypeAdapter
 
 import app.schemas.mediaserver as media
+from app.adapters.cache.localmedia import IndexCache
 from app.adapters.mediastream import _is_audio_path, _is_matching_subtitle
 from app.adapters.system import locallibrary as files
 from app.application.audio import AudioMetadataHelper
@@ -438,6 +442,9 @@ class _Index:
         :param ambiguous: 需要按整剧编号区分的同名作品
         """
         self.fingerprint = ""
+        self.deferred: _LibraryIndex | None = None
+        self.groups: dict[Path, _Cards] = {}
+        self.directories: dict[Path, files.DirectorySnapshot] = {}
         self.descendants: dict[str, list[str]] = defaultdict(list)
         self.ambiguous = ambiguous
         self.aliases: dict[str, str] = {}
@@ -532,6 +539,122 @@ class _Index:
                 self.paths.setdefault(key, {}).update(group.paths[key])
 
 
+# 分块只保存成员进度填充前的展示字段及根目录内相对路径。不要把整个用户视图序列化。
+_CardRow = tuple[MediaServerItemDetail, int, dict[str, str], str, str, str, list[str]]
+_CARD_ROWS = TypeAdapter(list[_CardRow])
+_CARD_BLOCK = 128
+
+
+class _CardPages:
+    """
+    进程只保留条目到分块的定位表，媒体详情、文件路径和简介由宿主缓存按需提供。
+    """
+
+    def __init__(self, folder: files.LocalFolder, snapshot: _Index, slot: int):
+        """
+        仅为已完整生成的只读快照建立定位表，交替写入两个位置，避免影响并发中的旧读者。
+
+        :param folder: 不含成员信息的库标识
+        :param snapshot: 未绑定用户的索引
+        :param slot: 本次发布使用的缓存位置
+        """
+        self.slot = slot
+        self.root = folder.root
+        self.fingerprint = snapshot.fingerprint
+        self.aliases = snapshot.aliases
+        self.ambiguous = snapshot.ambiguous
+        self._lookup: dict[str, int] = {}
+        self._children: dict[str, set[int]] = defaultdict(set)
+        self._blocks: list[tuple[IndexCache, bytes]] = []
+        self._key = files.identity("cards-v1", folder.root_key(), folder.id, folder.merge_group, music_enabled(), slot)
+
+    def _row(self, snapshot: _Index, key: str) -> _CardRow:
+        """
+        只编码这一版索引的文件和图片，保留跨目录合并前的别名供观看记录迁移。
+
+        :param snapshot: 当前只读快照
+        :param key: 条目标识
+        :return: 一行可重新验证类型的缓存数据
+        """
+        def relative(paths: dict[str, Path]) -> str:
+            """
+            将属于此库的图片转换为相对路径，缺失时保留空值。
+            """
+            return str(paths[key].relative_to(self.root)) if key in paths else ""
+
+        paths = {version: str(path.relative_to(self.root)) for version, path in snapshot.paths.get(key, {}).items()}
+        return (snapshot.items[key], snapshot.updated[key], paths, relative(snapshot.art),
+                relative(snapshot.backdrop_art), relative(snapshot.thumb_art), snapshot.previous.get(key, []))
+
+    def publish(self, snapshot: _Index) -> bool:
+        """
+        逐块保存并在内存保留内容摘要。写入中断的分块不得用于下一次请求。
+
+        :param snapshot: 已验证的完整快照
+        :return: 是否完整发布
+        """
+        rows: list[_CardRow] = []
+        for number, (key, item) in enumerate(snapshot.items.items(), 1):
+            block = len(self._blocks)
+            self._lookup[key] = block
+            if item.parent_id:
+                self._children[item.series_id or item.parent_id].add(block)
+            rows.append(self._row(snapshot, key))
+            if len(rows) == _CARD_BLOCK or number == len(snapshot.items):
+                data = _CARD_ROWS.dump_json(rows, exclude_defaults=True)
+                cache = files.index_cache(self.root, f"{self._key}-{block}")
+                if not cache.write(data):
+                    return False
+                self._blocks.append((cache, hashlib.sha256(data).digest()))
+                rows.clear()
+        return True
+
+    def _select(self, keys: tuple[str, ...] | None) -> list[int]:
+        """
+        播放只读目标所在块。整剧和专辑连同下级条目一起装载，避免逐集请求。
+        """
+        if keys is None:
+            return list(range(len(self._blocks)))
+        selected: set[int] = set()
+        for key in keys:
+            target = self.aliases.get(key) or key
+            if target in self._lookup:
+                selected.add(self._lookup[target])
+                selected.update(self._children.get(target, ()))
+        return sorted(selected)
+
+    def read(self, keys: tuple[str, ...] | None) -> _Index | None:
+        """
+        按首次发布时的摘要校验每个分块，只接受当前进程从已授权目录构建的字节。
+
+        :param keys: 所需角色无关的条目集合，空元组只读取指纹，省略时恢复全部
+        :return: 所需快照，任一分块丢失或损坏时整次未命中
+        """
+        snapshot = _Index({}, self.ambiguous)
+        snapshot.fingerprint = self.fingerprint
+        snapshot.aliases = self.aliases
+        for block in self._select(keys):
+            cache, digest = self._blocks[block]
+            data = cache.read()
+            if not data or hashlib.sha256(data).digest() != digest:
+                return None
+            for item, updated, paths, art, backdrop, thumb, previous in _CARD_ROWS.validate_json(data):
+                key = item.item_id
+                snapshot.items[key] = item
+                snapshot.updated[key] = updated
+                if previous:
+                    snapshot.previous[key] = previous
+                if paths:
+                    snapshot.paths[key] = {version: self.root / path for version, path in paths.items()}
+                if item.parent_id:
+                    snapshot.descendants[item.series_id or item.parent_id].append(key)
+                for target, filename in ((snapshot.art, art), (snapshot.backdrop_art, backdrop),
+                                         (snapshot.thumb_art, thumb)):
+                    if filename:
+                        target[key] = self.root / filename
+        return snapshot
+
+
 class _LibraryIndex:
     """
     按库和授权目录保留一份汇总；刷新完成后一次替换，旧请求继续使用自己的快照。
@@ -545,23 +668,25 @@ class _LibraryIndex:
         """
         self._folder = folder
         self._lock = Lock()
-        self._directories: dict[Path, files.DirectorySnapshot] = {}
-        self._groups: dict[Path, _Cards] = {}
-        self._snapshot = _Index({})
+        self._version: object | None = None
+        self._active: ReferenceType[_Index] | None = None
+        self._pages: _CardPages | None = None
 
-    def _reuse(self, path: Path, directories: dict[Path, files.DirectorySnapshot]) -> bool:
+    @staticmethod
+    def _reuse(previous: _Index, path: Path, directories: dict[Path, files.DirectorySnapshot]) -> bool:
         """
         剧集海报可以来自父级目录，父级新增或删除海报时也需要更新子级卡片。
 
+        :param previous: 其他在途请求仍持有的上一代快照
         :param path: 当前目录
         :param directories: 本次扫描结果
         :return: 当前层是否可以沿用上次的卡片
         """
-        if self._directories.get(path) is not directories[path]:
+        if path not in previous.groups or previous.directories.get(path) != directories[path]:
             return False
         if path.name.upper() == "STREAM" and path.parent.name.upper() == "BDMV":
-            return self._directories.get(path.parent.parent) is directories.get(path.parent.parent)
-        old_parent = self._directories.get(path.parent)
+            return previous.directories.get(path.parent.parent) is directories.get(path.parent.parent)
+        old_parent = previous.directories.get(path.parent)
         parent = directories.get(path.parent)
         return old_parent is parent or bool(
             old_parent and parent and all(old_parent.sidecars.get(name) == parent.sidecars.get(name)
@@ -590,49 +715,91 @@ class _LibraryIndex:
         }
         return _Index(separated, ambiguous)
 
-    def published(self) -> _Index | None:
-        """建库期间不等待目录或 NFO 读取锁，只使用同一已授权根目录发布过的完整卡片。"""
-        snapshot = self._snapshot
-        if self._directories and files.folder_tree(self._folder).readable():
-            return snapshot
-        return None
-
-    def read(self, generation: int, progress: Callable[[float, str], None] | None = None) -> _Index:
+    def published(self, keys: tuple[str, ...] | None = None) -> _Index | None:
         """
-        未变化时直接返回快照。仅重建发生变化的目录，不依赖请求用户。
+        校准期间不等扫描锁。只有同一授权根目录仍然可读时才可取出旧卡片。
+
+        :param keys: 本次所需条目，缺省时取出全部
+        :return: 活跃请求正在使用的完整索引，或从缓存恢复的只读卡片
+        """
+        if not files.folder_tree(self._folder).readable():
+            return None
+        active = self._active() if self._active else None
+        if active is not None:
+            return active
+        pages = self._pages
+        snapshot = pages.read(keys) if pages else None
+        if snapshot and keys == ():
+            snapshot.deferred = self
+        return snapshot
+
+    def read(self, generation: int, progress: Callable[[float, str], None] | None = None,
+             keys: tuple[str, ...] | None = None) -> _Index:
+        """
+        目录未变化时只取目标所在分块。进程不持有完整卡片，缺片时从经核验的目录重新构建。
 
         :param generation: 单调时钟的分钟数
-        :param progress: 当次任务的描述文件和卡片构建进度，不跨请求保留
-        :return: 与该目录树对应的汇总
+        :param progress: 当次任务的描述文件和卡片构建进度
+        :param keys: 本次实际请求的条目标识
+        :return: 当前完整索引或所需条目所在的只读分块
         """
         with self._lock:
-            directories = files.folder_tree(self._folder).read(generation)
-            if directories is not self._directories:
-                def metadata_progress(done: int, total: int) -> None:
-                    """仅报告读取数量，不公开目录或文件路径。"""
-                    if progress:
-                        progress(0.6 * done / total, f"读取元数据（{done}/{total}）")
+            tree = files.folder_tree(self._folder)
+            if self._version is tree.version(generation):
+                cached = self.published(keys)
+                if cached is not None:
+                    if keys is None:
+                        self._active = ref(cached)
+                    return cached
+            version, directories = tree.snapshot(generation)
+            if not directories or not tree.readable():
+                raise OSError("未能读取完整目录")
+            try:
+                snapshot = self._build(directories, progress)
+                pages = _CardPages(self._folder, snapshot, 1 - self._pages.slot if self._pages else 0)
+                self._pages = pages if pages.publish(snapshot) else None
+                self._active = ref(snapshot)
+                self._version = version
+                return snapshot
+            finally:
+                tree.release(directories)
 
-                sidecars = files.Sidecars(self._folder.root, directories, progress=metadata_progress)
-                groups = {}
-                for number, (path, entry) in enumerate(directories.items(), 1):
-                    if entry.videos:
-                        groups[path] = self._groups[path] if self._reuse(path, directories) else _Cards(
-                            self._folder, entry.videos, sidecars,
-                        )
-                    if progress and (number % 128 == 0 or number == len(directories)):
-                        progress(0.6 + 0.4 * number / len(directories), f"整理条目（{number}/{len(directories)}）")
-                snapshot = self._combine(groups, sidecars)
-                del sidecars
-                snapshot.fingerprint = files.identity(
-                    "page-v2", music_enabled(), self._folder.root_key(), self._folder.merge_group,
-                    [(str(path), entry.stamp, sorted((p.name, modified) for p, modified in entry.videos.items()),
-                      sorted(entry.sidecars.items())) for path, entry in sorted(directories.items())],
+    def _build(self, directories: dict[Path, files.DirectorySnapshot],
+               progress: Callable[[float, str], None] | None) -> _Index:
+        """
+        按目录创建共享卡片，只有在途视图可以复用上一代未变化的卡片对象。
+
+        :param directories: 当前验证过的目录清单
+        :param progress: 同步任务进度回调
+        :return: 尚未写入成员历史的完整快照
+        """
+        def metadata_progress(done: int, total: int) -> None:
+            """
+            仅报告读取数量，不公开目录或文件路径。
+            """
+            if progress:
+                progress(0.6 * done / total, f"读取元数据（{done}/{total}）")
+
+        previous = self._active() if self._active else None
+        sidecars = files.Sidecars(self._folder.root, directories, progress=metadata_progress)
+        groups = {}
+        for number, (path, entry) in enumerate(directories.items(), 1):
+            if entry.videos:
+                groups[path] = previous.groups[path] if previous and self._reuse(previous, path, directories) else _Cards(
+                    self._folder, entry.videos, sidecars,
                 )
-                self._groups = groups
-                self._snapshot = snapshot
-                self._directories = directories
-            return self._snapshot
+            if progress and (number % 128 == 0 or number == len(directories)):
+                progress(0.6 + 0.4 * number / len(directories), f"整理条目（{number}/{len(directories)}）")
+        snapshot = self._combine(groups, sidecars)
+        del sidecars
+        snapshot.fingerprint = files.identity(
+            "page-v2", music_enabled(), self._folder.root_key(), self._folder.merge_group,
+            [(str(path), entry.stamp, sorted((p.name, modified) for p, modified in entry.videos.items()),
+              sorted(entry.sidecars.items())) for path, entry in sorted(directories.items())],
+        )
+        snapshot.groups = groups
+        snapshot.directories = directories
+        return snapshot
 
 
 @lru_cache(maxsize=12)
@@ -701,6 +868,7 @@ class LocalLibrary:
         self._index_states: dict[str, Literal["indexing", "offline"]] = {}
         status = local_scan_status()
         scanning = not report and status.state in {"running", "queued"}
+        wanted = (item_id,) if item_id else () if page_reader else None
         for number, folder in enumerate(self.folders):
             def building(fraction: float, text: str, offset: int = number, name: str = folder.name) -> None:
                 """把元数据和条目构建进度按分库合并到一次任务内。"""
@@ -710,14 +878,12 @@ class LocalLibrary:
             index = _index(folder.id, folder.root, folder.merge_group, config_version, folder.storage, folder.storage_type)
             try:
                 if scanning and (not status.library_id or status.library_id == folder.id):
-                    snapshot = index.published()
+                    snapshot = index.published(wanted)
                     if snapshot is None:
                         self._index_states[folder.id] = "indexing"
                         continue
                 else:
-                    snapshot = index.read(generation, building if report else None)
-                    if index.published() is None:
-                        raise OSError("未能读取完整目录")
+                    snapshot = index.read(generation, building if report else None, wanted)
                 snapshots.append((folder, snapshot))
             except OSError as exc:
                 if report:
@@ -735,7 +901,7 @@ class LocalLibrary:
         """
         按当前登录账号装载完整授权视图，兼容未同步、分级筛选与合并版本的场景。
         """
-        snapshots = self._snapshots
+        snapshots = self._resolve_pages(self._snapshots, None)
         member, administrator = self._member, self._administrator
         target = next((index.aliases[item_id] for _, index in snapshots
                        if item_id and index.aliases.get(item_id)), item_id)
@@ -1159,6 +1325,24 @@ class LocalLibrary:
         """
         return self.libraries()
 
+    @staticmethod
+    def _resolve_pages(selected: list[tuple[files.LocalFolder, _Index]],
+                       keys: tuple[str, ...] | None) -> list[tuple[files.LocalFolder, _Index]]:
+        """
+        数据库选出编号后再读取对应卡片，分级或非分页查询沿用原来的完整视图。
+
+        :param selected: 本人可见分库及本次请求取得的指纹
+        :param keys: 数据库本页实际返回的条目，空值表示完整视图
+        :return: 仅限已选分库的可用快照
+        """
+        result = []
+        for folder, index in selected:
+            if index.deferred:
+                reader = index.deferred
+                index = reader.published(keys) or reader.read(int(time.monotonic() // 60), keys=keys)
+            result.append((folder, index))
+        return result
+
     def _indexed_page(self, offset: int, limit: int, query: dict[str, Any]) -> media.MediaServerBrowsePage | None:
         """
         目录指纹、分级或合并规则不允许复用数据库时交给普通视图。数据库只决定本页编号，
@@ -1186,6 +1370,10 @@ class LocalLibrary:
         if page is None:
             return None
         keys, total = page
+        resolved = self._resolve_pages(selected, tuple(keys))
+        if any(old.fingerprint != current.fingerprint for (_, old), (_, current) in zip(selected, resolved)):
+            return None
+        selected = resolved
         owners = {key: (folder, index) for folder, index in selected for key in keys if key in index.items}
         if len(owners) != len(keys) or any(index.items[key].parent_id for key, (_, index) in owners.items()):
             return None
