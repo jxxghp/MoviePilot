@@ -174,9 +174,9 @@ def test_redact_logs_strips_common_secrets() -> None:
     assert "<REDACTED>" in out
 
 
-def test_redact_logs_strips_wecom_app_id() -> None:
+def test_redact_logs_strips_wecom_and_channel_ids() -> None:
     """
-    企业微信应用 ID 形态不固定（7 位或 16 位数字），企微相关日志行内的裸数字 ID 与渠道用户标识需脱敏。
+    企业微信应用 ID 位数不固定，企微相关行内裸数字与带前缀/引号的渠道用户标识均需脱敏。
     """
     sample = (
         "ignored tmdb=1000004\n"

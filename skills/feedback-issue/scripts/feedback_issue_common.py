@@ -323,7 +323,7 @@ def issue_labels(issue_type: str, target_repo: Optional[str]) -> list[str]:
 
 def redact_logs(raw: str) -> str:
     """
-    对日志文本做统一脱敏，覆盖常见令牌、Cookie、个人身份信息、企业微信应用 ID 和本机路径。
+    对日志文本做统一脱敏，覆盖常见令牌、Cookie、个人身份信息、企业微信 ID、渠道用户标识和本机路径。
     """
     out = raw
     for pattern, replacement in _SENSITIVE_PATTERNS:
