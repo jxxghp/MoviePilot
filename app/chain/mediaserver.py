@@ -1448,8 +1448,8 @@ class MediaServerChain(ChainBase):
         :param library_id: 单库刷新同时包含同一合并组，省略时刷新全部
         :param progress_callback: 接收扫描和提交进度
         :param recheck_metadata: 后台取得执行权后再使所选分库的元数据缓存失效
-        :param changed_paths: 整理或刮削的增量提示，手动及定时同步缺省校准全部文件
-        :param scheduled: 定时到点时若有直接同步在途，跳过本轮，避免等待后重复校准
+        :param changed_paths: 整理或刮削的增量提示，只核对受影响的存储和目录
+        :param scheduled: 定时任务按目录增量检查，已有直接同步在途时跳过本轮
         :return: 更新和删除数量，未配置或停止时返回 None
         :raises MediaServerQueryError: 配置变化、模块响应异常或成员调用试图发布索引
         """
@@ -1457,7 +1457,7 @@ class MediaServerChain(ChainBase):
             return None
         try:
             with media_library_scope(background=True, library_id=library_id, refresh=True, changed_paths=changed_paths,
-                                    recheck_metadata=recheck_metadata):
+                                    recheck_metadata=recheck_metadata, incremental=scheduled):
                 return self._sync_local_scope(library_id, progress_callback)
         finally:
             _local_scan_lock.release()
@@ -1571,7 +1571,9 @@ class MediaServerChain(ChainBase):
         # 全量扫描中途掉盘也必须缩小替换范围，否则空结果会清理离线库的条目和指纹。
         selected = set(revisions) if library_id or skipped else None
         items = [item for item in rows.values() if item.library in revisions]
-        return (*self.media_server_repository.replace_local(items, selected, revisions), skipped)
+        changed, removed = self.media_server_repository.replace_local(items, selected, revisions)
+        scope.catalog.publish(revisions)
+        return changed, removed, skipped
 
     def sync(
             self,

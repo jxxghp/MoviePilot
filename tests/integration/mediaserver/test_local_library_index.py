@@ -390,6 +390,34 @@ def test_index_redis_cache_cold_read_and_eviction(catalog: SimpleNamespace, inde
     assert not library.LocalLibrary(catalog.first, history=False).items
 
 
+def test_redis_only_renews_confirmed_scan_blocks(catalog: SimpleNamespace, index_redis: dict,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    兼容旧清单。普通浏览和错误摘要都不改写 Redis，定时检查只给已过半程的有效块续期。
+    """
+    import hashlib
+
+    from app.adapters.cache import localmedia
+
+    cache = files.index_cache(catalog.root, "renew")
+    clock = SimpleNamespace(time=lambda: catalog.minute * 60)
+    monkeypatch.setattr(localmedia, "time", clock)
+    data = b"catalog"
+    digest = hashlib.sha256(data).digest()
+    assert cache.write(data)
+    key, = [key for key, value in index_redis.items() if isinstance(value, list)]
+    assert index_redis[key][-1] == 60
+    catalog.minute += 24 * 60
+    assert cache.verified(digest) == data and cache.verified(b"invalid", renew=True) is None
+    assert index_redis[key][-1] == 60
+    assert cache.verified(digest, renew=True) == data and index_redis[key][-1] == clock.time()
+    before = index_redis[key]
+    catalog.minute += 1
+    assert cache.verified(digest, renew=True) == data and index_redis[key] is before
+    index_redis[key] = before[:2]
+    assert cache.verified(digest, renew=True) == data and index_redis[key][-1] == clock.time()
+
+
 def test_incomplete_redis_blocks_never_replace_confirmed_index(catalog: SimpleNamespace, index_redis: dict,
                                                                monkeypatch: pytest.MonkeyPatch) -> None:
     """

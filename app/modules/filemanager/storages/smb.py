@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from stat import S_ISDIR
 from typing import Any, List, Optional, TypeVar, Union
 
 from app.foundation.singleton import Singleton
@@ -344,11 +345,13 @@ class SMB(StorageBase, metaclass=Singleton):
         self, stat_result: Any, file_path: str, name: str, *, strict: bool = False
     ) -> _SchemaFileItem:
         """
-        创建文件项；严格查询不能把元数据读取失败回退成普通文件。
+        创建文件项。严格查询保留服务端原始纳秒属性，避免同一秒的多次写入被增量扫描合并。
         """
         import smbclient
         try:
-            is_directory = self._call_smb(smbclient.path.isdir, file_path, retry=True)
+            # 严格查询已经取得同一文件的类型，避免每个目录的属性核对再发一次 SMB 请求。
+            mode = getattr(stat_result, "st_mode", None) if strict else None
+            is_directory = S_ISDIR(mode) if isinstance(mode, int) else self._call_smb(smbclient.path.isdir, file_path, retry=True)
 
             relative_path = self._relative_path(file_path)
             if not relative_path.startswith("/"):
@@ -370,6 +373,8 @@ class SMB(StorageBase, metaclass=Singleton):
                     name=name,
                     basename=name,
                     modify_time=modify_time,
+                    modify_time_ns=getattr(stat_result, "st_mtime_ns", None) if strict else None,
+                    change_time_ns=getattr(stat_result, "st_chgtime_ns", None) if strict else None,
                 )
             else:
                 return _SchemaFileItem(
@@ -381,6 +386,8 @@ class SMB(StorageBase, metaclass=Singleton):
                     extension=Path(name).suffix[1:] if Path(name).suffix else None,
                     size=getattr(stat_result, "st_size", 0),
                     modify_time=modify_time,
+                    modify_time_ns=getattr(stat_result, "st_mtime_ns", None) if strict else None,
+                    change_time_ns=getattr(stat_result, "st_chgtime_ns", None) if strict else None,
                 )
         except Exception as e:
             if strict:

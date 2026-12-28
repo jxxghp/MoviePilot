@@ -4,6 +4,7 @@
 
 import base64
 import hashlib
+import time
 import zlib
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ class IndexCache:
         """
         self._location = location
         self._name = hashlib.sha256(str(location).encode()).hexdigest()
+        self._renew = False
 
     def _backend(self) -> CacheBackend:
         """
@@ -49,9 +51,9 @@ class IndexCache:
         :return: 完整的 JSON 字节，未命中时返回空值
         """
         manifest = backend.get(self._name, region=_REGION)
-        if not isinstance(manifest, list) or len(manifest) != 2:
+        if not isinstance(manifest, list) or len(manifest) not in (2, 3):
             return None
-        digest, count = manifest
+        digest, count = manifest[:2]
         if (not isinstance(digest, str) or len(digest) != 64 or type(count) is not int
                 or not 0 < count <= _MAX_BLOCKS):
             return None
@@ -66,6 +68,8 @@ class IndexCache:
                 return None
         if not decoder.eof or hashlib.sha256(data).hexdigest() != digest:
             return None
+        # 兼容旧版的两项清单。仅后台索引任务可以给仍在使用的分片续期。
+        self._renew = len(manifest) == 2 or type(manifest[2]) is not int or time.time() - manifest[2] >= _TTL // 2
         return bytes(data)
 
     def read(self) -> bytes | None:
@@ -73,6 +77,7 @@ class IndexCache:
         读取可重建内容，失败时调用者重新核对目录，不能推断目录为空。
         """
         try:
+            self._renew = False
             backend = self._backend()
             if backend.is_redis():
                 return self._read_redis(backend)
@@ -81,6 +86,21 @@ class IndexCache:
         except Exception as exc:
             logger.debug("本地媒体库索引缓存读取失败，将重新构建：%s", type(exc).__name__)
             return None
+
+    def verified(self, digest: bytes, *, renew: bool = False) -> bytes | None:
+        """
+        后台持有扫描权时核对本代内容。过半有效期的 Redis 分片随校准续期，文件缓存不重复写入。
+
+        :param digest: 上次成功发布时保留的完整内容摘要
+        :param renew: 仅供持有写入权的后台扫描任务续期，业务请求始终只读
+        :return: 已核验的原始字节，未命中或摘要不一致时返回空值
+        """
+        data = self.read()
+        if not data or hashlib.sha256(data).digest() != digest:
+            return None
+        if renew and self._renew:
+            self.write(data)
+        return data
 
     def write(self, data: bytes) -> bool:
         """
@@ -105,7 +125,7 @@ class IndexCache:
                 chunk = packed[number * _BLOCK:(number + 1) * _BLOCK]
                 backend.store(f"{self._name}.{digest}.{number}", base64.b64encode(chunk).decode("ascii"),
                               ttl=_TTL, region=_REGION)
-            backend.store(self._name, [digest, count], ttl=_TTL, region=_REGION)
+            backend.store(self._name, [digest, count, int(time.time())], ttl=_TTL, region=_REGION)
             return True
         except Exception as exc:
             logger.debug("本地媒体库索引缓存写入失败，本次仍使用已核验结果：%s", type(exc).__name__)

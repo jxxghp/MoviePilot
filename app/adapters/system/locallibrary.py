@@ -12,13 +12,14 @@ import subprocess
 import time
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
+from copy import copy
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from stat import S_ISDIR
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import BoundedSemaphore, Lock, RLock
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, Self, cast
 from uuid import uuid4
 
 from lxml import etree
@@ -472,14 +473,26 @@ def _directory_entries(directory: Path, stamp: _Stamp, items: Iterable[FileItem]
     return DirectorySnapshot(stamp, tuple(children), videos, sidecars)
 
 
+def _unchanged_files(directory: Path, entry: DirectorySnapshot) -> bool:
+    """
+    周期检查补查原地写入的文件，父目录时间不变时也能发现新元数据和替换的影片。
+    """
+    try:
+        return (all(_stamp((directory / name).lstat()) == stamp for name, stamp in entry.sidecars.items())
+                and all(path.lstat().st_mtime_ns == modified for path, modified in entry.videos.items()))
+    except OSError:
+        return False
+
+
 def _directory_snapshot(directory: Path, previous: Optional[DirectorySnapshot],
-                        calibrate: bool) -> Optional[DirectorySnapshot]:
+                        calibrate: bool, check_files: bool = False) -> Optional[DirectorySnapshot]:
     """
     每轮仅检查已知目录本身。挂载离线、访问被拒或目录替换为链接时立即排除整棵子树。
 
     :param directory: 本轮从根目录向下到达的路径
     :param previous: 同一路径的旧快照
     :param calibrate: 是否强制重新枚举并检查文件属性
+    :param check_files: 周期检查时复核已知文件，处理不改变父目录时间的原地更新
     :return: 未变化时复用原快照，无法验证时返回空
     """
     try:
@@ -487,7 +500,8 @@ def _directory_snapshot(directory: Path, previous: Optional[DirectorySnapshot],
         if not S_ISDIR(info.st_mode):
             return None
         stamp = _stamp(info)
-        if not calibrate and previous and previous.stamp == stamp:
+        if (not calibrate and previous and previous.stamp == stamp
+                and (not check_files or _unchanged_files(directory, previous))):
             return previous
         if directory.resolve(strict=True) != directory:
             return None
@@ -552,6 +566,58 @@ def _write_cache(path: Path, data: dict[str, Any]) -> None:
                 pass
 
 
+class IndexCheckpoint:
+    """
+    只将最后一次提交的槽号和摘要留在配置目录。大清单仍走宿主选定的缓存后端。
+    """
+
+    def __init__(self, folder: LocalFolder, music: bool):
+        """
+        按库、存储实例、路径、合并规则及音乐开关隔离版本，不包含成员或观看状态。
+        """
+        self.root = folder.root
+        self.key = identity("committed-v2", folder.root_key(), folder.id, folder.merge_group, music)
+        self._path = _cache_file(self.root, self.key)
+
+    def pending(self) -> None:
+        """
+        校准期间保留旧清单供浏览。若进程中途退出，重启后不能凭旧清单推断缺失。
+        """
+        receipt = _read_cache(self._path)
+        if receipt and not receipt.get("pending"):
+            _write_cache(self._path, dict(receipt, pending=True))
+
+    def save(self, slot: int, manifest: dict[str, Any]) -> None:
+        """
+        先写完整清单，最后原子切换本地摘要。中途退出仍可恢复上一次已提交的版本。
+
+        :param slot: 本次发布清单使用的缓存位置
+        :param manifest: 分块定位信息与目录回执
+        """
+        data = to_json(manifest)
+        digest = hashlib.sha256(data).digest()
+        cache = index_cache(self.root, f"{self.key}-{slot}")
+        previous = _read_cache(self._path)
+        reuse = previous.get("digest") == digest.hex() and cache.verified(digest, renew=True) is not None
+        if reuse or cache.write(data):
+            _write_cache(self._path, {"slot": slot, "digest": digest.hex()})
+
+    def load(self) -> dict[str, Any]:
+        """
+        只接受本机成功发布的对应字节，缓存丢失或校验失败按尚未建立索引处理。
+        """
+        receipt = _read_cache(self._path)
+        slot = receipt.get("slot")
+        if type(slot) is not int or slot not in (0, 1):
+            return {}
+        data = index_cache(self.root, f"{self.key}-{slot}").read()
+        if not data or hashlib.sha256(data).hexdigest() != receipt.get("digest"):
+            return {}
+        manifest: dict[str, Any] = from_json(data, cache_strings=False)
+        manifest["pending"] = bool(receipt.get("pending"))
+        return manifest
+
+
 def _restore_directory(path: Path, cache: dict[str, Any]) -> Optional[DirectorySnapshot]:
     """
     从缓存恢复单层文件名，拒绝跨目录、隐藏项及非法记录。调用者仍须核验目录属性。
@@ -590,12 +656,49 @@ class _DirectoryState:
         :param category: 本地兼容版本或包含远端实例摘要的版本号
         """
         self.root = root
+        self._category = category
+        self._slot = -1
+        self._destination: int | None = None
         self.cache = index_cache(root, category)
         self.version = object()
         self.stamp: _Stamp | None = None
         self.count = 0
         self._digest: bytes | None = None
         self._pending: dict[Path, DirectorySnapshot] | None = None
+
+    def checkpoint(self) -> dict[str, Any]:
+        """
+        提交卡片时记录对应的目录摘要，目录明细只在刷新或使用附属文件时加载。
+        """
+        if not self._digest or not self.stamp:
+            return {}
+        return dict(slot=self._slot, digest=self._digest.hex(), stamp=list(self.stamp), count=self.count)
+
+    def resume(self, manifest: dict[str, Any]) -> None:
+        """
+        从已核验清单恢复目录位置和属性，不访问远端子目录。
+        """
+        self._slot = manifest["slot"]
+        if self._slot >= 0:
+            self.cache = index_cache(self.root, f"{self._category}-{self._slot}")
+        self._digest = bytes.fromhex(manifest["digest"])
+        self.stamp = cast(_Stamp, tuple(manifest["stamp"]))
+        self.count = manifest["count"]
+
+    def stage(self) -> Self:
+        """
+        新任务从上一次完整清单比较，只在内容改变时写入另一份目录缓存。
+        """
+        candidate = copy(self)
+        candidate._destination = 0 if self._slot != 0 else 1
+        return candidate
+
+    def committed(self) -> Self:
+        """
+        清除后台写入标记，已发布清单的成员读取不能触发续期或改写。
+        """
+        self._destination = None
+        return self
 
     def publish(self, entries: dict[Path, DirectorySnapshot]) -> None:
         """
@@ -624,11 +727,15 @@ class _DirectoryState:
         self.stamp = entries[self.root].stamp
         self.count = len(entries)
         self._pending = entries
+        if self._destination is not None:
+            self._slot = self._destination
+            self.cache = index_cache(self.root, f"{self._category}-{self._slot}")
+            self._destination = None
         self._digest = digest if self.cache.write(data) else None
 
     def restore(self) -> dict[Path, DirectorySnapshot]:
         """
-        仅复用当前进程已经逐项核对过的同代字节，禁止从部分缓存推断删除。
+        仅复用已核验摘要的同代字节，禁止从部分缓存推断删除。
 
         :return: 可用于增量比较的完整快照，未命中返回空字典
         """
@@ -636,8 +743,8 @@ class _DirectoryState:
             return self._pending
         if not self._digest:
             return {}
-        data = self.cache.read()
-        if not data or hashlib.sha256(data).digest() != self._digest:
+        data = self.cache.verified(self._digest, renew=self._destination is not None)
+        if not data:
             # 即使真实目录没变化，重新枚举后也要补写丢失的缓存并交给当前读者。
             self._digest = None
             return {}
@@ -681,6 +788,82 @@ class _SnapshotReader:
     _refreshing: bool
     _complete: bool
     _attempted: bool = False
+    _unconfirmed: bool = False
+    _interrupted: bool = False
+    _generation: int = -1
+    _calibrated: int = -1
+    _forced: bool = False
+
+    @staticmethod
+    def _reuse_branch(path: Path, previous: dict[Path, DirectorySnapshot],
+                      current: dict[Path, DirectorySnapshot]) -> None:
+        """
+        按已验证的子目录关系复用未受事件影响的分支，避免每个兄弟目录都遍历一次整库。
+
+        :param path: 上级目录已确认仍存在的分支
+        :param previous: 上一次发布的完整目录清单
+        :param current: 本次待提交的清单
+        """
+        pending = [path]
+        while pending:
+            child = pending.pop()
+            entry = previous[child]
+            current[child] = entry
+            pending.extend(reversed(entry.children))
+
+    def checkpoint(self) -> dict[str, Any]:
+        """
+        只返回本次写入的完整清单摘要，不持久化任务状态。
+        """
+        return self._state.checkpoint()
+
+    def resume(self, manifest: dict[str, Any], *, pending: bool) -> object | None:
+        """
+        恢复已提交目录的代号。已有新目录时不可回退到不同版本。
+
+        :param manifest: 上一次成功提交的目录清单摘要
+        :param pending: 上一次后台校准未完成，严格查重继续暂缓
+        :return: 可用目录版本，其他读者已发布不同版本时返回空
+        """
+        with self._lock:
+            if self._state.stamp is not None:
+                return self._state.version if self.checkpoint() == manifest else None
+            self._state.resume(manifest)
+            self._unconfirmed = pending
+            self._generation = self._calibrated = int(time.monotonic() // 60)
+            self._complete = True
+            return self._state.version
+
+    def stage(self) -> Self:
+        """
+        扫描使用独立的工作副本。未通过最终复核之前，旧清单只能用于浏览，不能判断缺失。
+        """
+        with self._lock:
+            candidate = copy(self)
+            candidate._interrupted = self._unconfirmed
+            self._attempted = self._unconfirmed = True
+            candidate._lock = RLock()
+            candidate._state = self._state.stage()
+            candidate._unconfirmed = False
+            return candidate
+
+    @property
+    def interrupted(self) -> bool:
+        """
+        前一批未提交时，后续单个文件事件不能证明其他分支完整，需同时补做一次周期检查。
+        """
+        return self._interrupted
+
+    def commit(self, candidate: "_SnapshotReader") -> object:
+        """
+        数据库提交后再切换读取位置，停止、掉线和数据库失败都不会进入这里。
+        """
+        with self._lock:
+            self._state = candidate._state.committed()
+            self._generation, self._calibrated = candidate._generation, candidate._calibrated
+            self._complete = True
+            self._unconfirmed = self._forced = False
+            return self._state.version
 
     @property
     def attempted(self) -> bool:
@@ -776,6 +959,16 @@ class _DirectoryTree(_SnapshotReader):
         self._calibrated = -1
         self._state = _DirectoryState(root, "directories-v1")
 
+    def commit(self, candidate: _SnapshotReader) -> object:
+        """
+        同步已确认的挂载身份，避免下一次查询使用提交前的卷标记。
+        """
+        if not isinstance(candidate, _DirectoryTree) or candidate._root != self._root:
+            raise ValueError("本地目录与本次索引不匹配")
+        with self._lock:
+            self._mount = candidate._mount
+            return super().commit(candidate)
+
     def inventory(self, generation: int) -> tuple[Path, ...]:
         """
         同一批目录只合并一次完整路径列表。
@@ -816,8 +1009,7 @@ class _DirectoryTree(_SnapshotReader):
             self._forced = False
             if calibrate:
                 self._calibrated = -_CALIBRATION_MINUTES
-            dirty = frozenset(parent for path in changed_paths if path.is_relative_to(self._root)
-                              for parent in (path, *path.parents) if parent.is_relative_to(self._root))
+            dirty = frozenset(path for path in changed_paths if path.is_relative_to(self._root))
         self._refresh(int(time.monotonic() // 60), calibrate=calibrate, dirty=dirty, progress=progress)
 
     def _same_root(self) -> bool:
@@ -837,7 +1029,7 @@ class _DirectoryTree(_SnapshotReader):
         """
         with self._lock:
             stamp = self._state.stamp
-            if not self._complete or not stamp or self._refreshing or self._forced:
+            if not self._complete or not stamp or self._refreshing or self._forced or self._unconfirmed:
                 return False
             try:
                 info = self._root.lstat()
@@ -901,11 +1093,13 @@ class _DirectoryTree(_SnapshotReader):
         :param previous: 上次扫描的内存快照
         :param cache: 冷启动复用的目录属性与文件名
         :param full: 是否强制重新枚举所有文件
-        :param dirty: 本轮需要校准的变更目录与祖先
+        :param dirty: 本轮事件回执中的变更路径，未涉及的子树可直接复用
         :param progress: 每批目录检查结束后更新进度
         :return: 已通过检查的目录及全库完整性
         """
         complete = True
+        check_files = progress is not None and not full and not dirty
+        touched = {parent for path in dirty for parent in (path, *path.parents)}
         pending = [(self._root, 1.0)]
         completed = 0.0
         current: dict[Path, DirectorySnapshot] = {}
@@ -918,9 +1112,11 @@ class _DirectoryTree(_SnapshotReader):
                     batch = [path for path, _ in targets]
                     old = [previous.get(path) or (_restore_directory(path, cache) if cache else None) for path in batch]
                     if len(batch) < 8:
-                        entries = [_directory_snapshot(path, before, full or path in dirty) for path, before in zip(batch, old)]
+                        entries = [_directory_snapshot(path, before, full or path in touched, check_files)
+                                   for path, before in zip(batch, old)]
                     else:
-                        futures = [submit_with_context(pool, _directory_snapshot, path, before, full or path in dirty)
+                        futures = [submit_with_context(pool, _directory_snapshot, path, before, full or path in touched,
+                                                       check_files)
                                    for path, before in zip(batch, old)]
                         entries = [future.result() for future in futures]
                     for (path, weight), entry in zip(targets, entries):
@@ -928,7 +1124,7 @@ class _DirectoryTree(_SnapshotReader):
                             current[path] = entry
                             share = weight / (1 + len(entry.children))
                             completed += share
-                            children.extend((child, share) for child in entry.children)
+                            children.extend(self._branches(entry, share, previous, current, touched, dirty))
                         else:
                             complete = False
                     if progress:
@@ -936,6 +1132,19 @@ class _DirectoryTree(_SnapshotReader):
                         self._report_directories(progress, len(current), remaining, completed)
                 pending = children
         return current, complete
+
+    def _branches(self, entry: DirectorySnapshot, share: float, previous: dict[Path, DirectorySnapshot],
+                  current: dict[Path, DirectorySnapshot], touched: set[Path], dirty: frozenset[Path]) -> list[tuple[Path, float]]:
+        """
+        文件事件只深入目标的祖先、新出现的目录和移动后的目录。周期校准仍检查每个已知子目录。
+        """
+        result = []
+        for child in entry.children:
+            if dirty and child in previous and child not in touched and dirty.isdisjoint(child.parents):
+                self._reuse_branch(child, previous, current)
+            else:
+                result.append((child, share))
+        return result
 
     def _refresh(self, generation: int, *, calibrate: bool = False, dirty: frozenset[Path] = frozenset(),
                  progress: _DirectoryProgress | None = None) -> None:
@@ -946,9 +1155,9 @@ class _DirectoryTree(_SnapshotReader):
         self._complete = False
         try:
             cold = self._generation < 0
-            previous = self._state.restore() if not calibrate else {}
+            previous = self._state.restore() if self._same_root() else {}
             cache = self._state.cache.load() if cold and not calibrate else {}
-            full = calibrate or (not cold and not dirty and len(previous) < _LARGE_TREE
+            full = calibrate or (not progress and not cold and not dirty and len(previous) < _LARGE_TREE
                                  and generation - self._calibrated >= _CALIBRATION_MINUTES)
             current, complete = self._walk(previous, cache, full, dirty, progress)
             del cache
@@ -1009,11 +1218,13 @@ class StorageTree(_SnapshotReader):
             self._forced = True
 
     def confirmed(self) -> bool:
-        """后台查重和发布前向原存储核对目录身份，拒绝离线、移除或同名替换的根目录。"""
+        """
+        后台查重和发布前向原存储核对目录身份，拒绝离线、移除或同名替换的根目录。
+        """
         with self._lock:
             root = self.directory.root
             stamp = self._state.stamp
-            if not self._complete or not stamp or self._refreshing or self._forced:
+            if not self._complete or not stamp or self._refreshing or self._forced or self._unconfirmed:
                 return False
             try:
                 return _file_stamp(self.directory.get(root, directory=True)) == stamp
@@ -1045,14 +1256,41 @@ class StorageTree(_SnapshotReader):
         except (ValueError, etree.XMLSyntaxError):
             return {}
 
+    def _unchanged_layer(self, folder: FileItem, path: Path, before: DirectorySnapshot) -> bool:
+        """
+        只在 SMB 返回精确目录时间时跳过本层枚举。原地改写的 NFO 需要单独比较文件属性。
+        """
+        if self.directory.kind != "smb" or not folder.modify_time_ns or _file_stamp(folder) != before.stamp:
+            return False
+        return (all(_file_stamp(self.directory.get(path / name)) == stamp
+                    for name, stamp in before.sidecars.items() if name.lower().endswith(".nfo"))
+                and all(_file_stamp(self.directory.get(video))[2] == modified
+                        for video, modified in before.videos.items()))
+
+    def _layer(self, folder: FileItem, path: Path, before: DirectorySnapshot | None, dirty: frozenset[Path],
+               incremental: bool) -> tuple[DirectorySnapshot, list[FileItem]]:
+        """
+        目录时间只描述直接子项。逐个核对已知子目录，父目录未变时也能发现深层新增和删除。
+        """
+        if incremental and before and self._unchanged_layer(folder, path, before):
+            return before, [self.directory.get(child, directory=True) for child in before.children]
+        children = self.directory.children(folder)
+        entry = _directory_entries(path, _file_stamp(folder), children, remote=True)
+        tags = {item.name: self._read_tags(item, before, dirty) for item in children
+                if item.type == "file" and item.name and not item.name.startswith(".") and item.name.lower().endswith(".nfo")}
+        layer = DirectorySnapshot(entry.stamp, entry.children, entry.videos, entry.sidecars, tags)
+        directories = [item for item in children if item.type == "dir" and not (item.name or "").startswith(".")]
+        return (before if before == layer else layer), directories
+
     def _walk(self, root: FileItem, dirty: frozenset[Path],
-              progress: _DirectoryProgress | None) -> dict[Path, DirectorySnapshot]:
+              progress: _DirectoryProgress | None, *, incremental: bool) -> dict[Path, DirectorySnapshot]:
         """
         分层读取已验证的直接子项。变更路径以外的子树复用已发布清单，不信任目录时间能代表子项。
 
         :param root: 已核验的存储根目录
         :param dirty: 本次变更涉及的路径
         :param progress: 目录及其描述文件读取完成后更新进度
+        :param incremental: 定时任务可根据存储提供的精确属性跳过本层列举
         :return: 本次完整遍历或复用的目录清单
         """
         previous = self._state.restore()
@@ -1067,26 +1305,16 @@ class StorageTree(_SnapshotReader):
             before = previous.get(path)
             if (dirty and before and _file_stamp(folder) == before.stamp
                     and not any(target.is_relative_to(path) or path.is_relative_to(target) for target in dirty)):
-                current.update((key, row) for key, row in previous.items() if key.is_relative_to(path))
+                self._reuse_branch(path, previous, current)
                 completed += weight
                 if progress:
                     self._report_directories(progress, len(current), len(pending), completed)
                 continue
-            children = self.directory.children(folder)
-            entry = _directory_entries(path, _file_stamp(folder), children, remote=True)
+            entry, directories = self._layer(folder, path, before, dirty, incremental)
             # 深度优先时待访问列表只包含每棵子树的根，不能把未展开的整棵子树算成一个目录。
             share = weight / (1 + len(entry.children))
-            tags = {}
-            for item in children:
-                name = item.name or ""
-                if name.startswith("."):
-                    continue
-                if item.type == "dir":
-                    pending.append((item, share))
-                elif name.lower().endswith(".nfo"):
-                    tags[name] = self._read_tags(item, before, dirty)
-            layer = DirectorySnapshot(entry.stamp, entry.children, entry.videos, entry.sidecars, tags)
-            current[path] = before if before == layer else layer
+            pending.extend((item, share) for item in directories)
+            current[path] = entry
             completed += share
             if progress:
                 self._report_directories(progress, len(current), len(pending), completed)
@@ -1110,7 +1338,7 @@ class StorageTree(_SnapshotReader):
         try:
             root = self.directory.get(self.directory.root, directory=True)
             dirty = frozenset() if calibrate or self._forced else changed_paths
-            current = self._walk(root, dirty, progress)
+            current = self._walk(root, dirty, progress, incremental=not calibrate and not self._forced and not dirty)
             if _file_stamp(self.directory.get(self.directory.root, directory=True)) != _file_stamp(root):
                 raise OSError("存储目录扫描期间发生变化")
             with self._lock:

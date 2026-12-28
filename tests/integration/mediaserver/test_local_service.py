@@ -1570,10 +1570,11 @@ def test_storage_first_scan_counts_unopened_subtrees(stored_library: SimpleNames
     assert checks[1 + 5 * 21] == pytest.approx((checks[1] + checks[-1]) / 2)
 
 
+@pytest.mark.parametrize("committed", [False, True])
 def test_interrupted_storage_scan_restarts_off_request(stored_library: SimpleNamespace,
-                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+                                                       monkeypatch: pytest.MonkeyPatch, committed: bool) -> None:
     """
-    重启后首次浏览只登记恢复任务。SMB 阻塞时仍能读取状态、合并刷新、停止和重新提交。
+    只有首建才登记恢复任务。重启后已有索引能在 SMB 阻塞、合并刷新及停止期间持续浏览。
     """
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -1582,7 +1583,8 @@ def test_interrupted_storage_scan_restarts_off_request(stored_library: SimpleNam
     from app.application import localrefresh
 
     state = stored_library
-    assert state.chain.sync_local() == (6, 0)
+    if committed:
+        assert state.chain.sync_local() == (6, 0)
     _restart_library(state, monkeypatch)
     viewer = TokenPayload(sub=7)
     jobs = []
@@ -1605,9 +1607,14 @@ def test_interrupted_storage_scan_restarts_off_request(stored_library: SimpleNam
         row, = state.chain.user_library(viewer, history=False).libraries()
         return row.index_state, row.item_count
 
+    initial = (None, 2) if committed else ("indexing", None)
+    change = files.LibraryChange(action="refresh", id=state.folders["nas-a"].id, revision=manage_libraries({}).revision)
     with state.chain.member_scope(viewer):
-        assert visible() == ("indexing", None)
-    assert visible() == ("indexing", None)
+        assert visible() == initial
+    assert visible() == initial
+    if committed:
+        assert not jobs and manage_libraries({}).scan.state == "idle"
+        assert manage_libraries({}, change).scan.state == "queued"
     assert not state.listed and len(jobs) == 1
     assert manage_libraries({}).scan.state == "queued"
     waiting, resume = Event(), Event()
@@ -1620,26 +1627,320 @@ def test_interrupted_storage_scan_restarts_off_request(stored_library: SimpleNam
         return children(item)
 
     state.reader.list_files_strict = delayed
-    change = files.LibraryChange(action="refresh", revision=manage_libraries({}).revision)
+    stopped = (None, 2) if committed else ("offline", None)
     with ThreadPoolExecutor(max_workers=2) as workers:
         operation = workers.submit(jobs.pop())
         try:
             assert waiting.wait(3)
-            assert workers.submit(visible).result(2) == ("indexing", None)
+            assert workers.submit(visible).result(2) == initial
             assert workers.submit(manage_libraries, {}, change).result(2).scan.state == "running"
             assert workers.submit(manage_libraries, {}).result(2).scan.state == "running"
             assert not queue._requested
             assert localrefresh.stop_local_scan().state == "stopped"
-            assert workers.submit(visible).result(2) == ("offline", None)
+            assert workers.submit(visible).result(2) == stopped
         finally:
             resume.set()
         operation.result(3)
-    assert not jobs and visible() == ("offline", None)
+    assert not jobs and visible() == stopped
     with state.sessions() as db:
-        assert db.query(MediaServerItem).count() == 6
+        assert db.query(MediaServerItem).count() == (6 if committed else 0)
     assert manage_libraries({}, change).scan.state == "queued"
     jobs.pop()()
     assert visible() == (None, 2) and not jobs
+    assert {storage for storage, _ in state.listed} == {"nas-a"}
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_committed_browse_during_publish(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                         stop: bool) -> None:
+    """
+    本机重启后复用已提交版本，写库前只读旧页，停止时不发布未入库的卡片。
+    """
+    from app.application import localrefresh
+
+    state = standalone
+    assert state.chain.sync_local() == (2, 0)
+    _restart_library(state, monkeypatch)
+    jobs = []
+    queue = localrefresh.LocalRefreshQueue(state.chain.refresh_local_paths, files.settings_present, state.chain.sync_local)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    monkeypatch.setattr(localrefresh, "ThreadHelper", lambda: SimpleNamespace(submit=jobs.append))
+    viewer = TokenPayload(sub=7, username="viewer")
+    listing = Mock(wraps=files._read_directory)
+    monkeypatch.setattr(files, "_read_directory", listing)
+
+    def titles() -> set[str]:
+        """
+        核对分页计数与卡片来自同一批结果。
+        """
+        view = state.chain.user_library(viewer, paged=True)
+        page = view.browse_items(start_index=0, limit=36)
+        assert page.total_count == len(page.items)
+        return {row.title for row in page.items}
+
+    assert titles() == {"电影甲"} and not jobs and not listing.called
+    (state.root / "Arrival.mp4").touch()
+
+    def before_commit(value: float, text: str) -> None:
+        """
+        暂停在目录和卡片均已生成但尚未写入数据库的阶段。
+        """
+        if value == 95:
+            assert text and titles() == {"电影甲"}
+            if stop:
+                queue.stop_scan()
+
+    result = state.chain.sync_local("a", progress_callback=before_commit)
+    assert result == (None if stop else (1, 0))
+    expected = {"电影甲"} if stop else {"电影甲", "Arrival"}
+    assert titles() == expected
+    _restart_library(state, monkeypatch)
+    assert titles() == expected and not jobs
+    state.config.write_text("[]")
+    assert not titles()
+
+
+@pytest.mark.parametrize("event", [False, True])
+def test_failed_commit_keeps_old_index_and_defers_missing(standalone: SimpleNamespace,
+                                                         monkeypatch: pytest.MonkeyPatch, event: bool) -> None:
+    """
+    子目录变更不修改根目录时间。数据库拒绝提交后重启也不能用旧季集判断缺失。
+    """
+    from app.application import localrefresh
+
+    state = standalone
+    season = state.shows / "Season 1"
+    season.mkdir()
+    sibling = state.shows / "Other"
+    sibling.mkdir()
+    queue = localrefresh.LocalRefreshQueue(state.chain.refresh_local_paths, files.settings_present, state.chain.sync_local)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    assert state.chain.sync_local() == (2, 0)
+    (season / "Series.S01E02.mp4").touch()
+    with monkeypatch.context() as patch:
+        patch.setattr(state.chain.media_server_repository, "replace_local", Mock(side_effect=OSError("rollback")))
+        with pytest.raises(OSError, match="rollback"):
+            state.chain.sync_local("b", scheduled=True)
+    _restart_library(state, monkeypatch)
+    queue.status = localrefresh.LocalScanStatus()
+    viewer = TokenPayload(sub=8)
+    view = state.chain.user_library(viewer, history=False)
+    assert sorted(row.episode_number for row in view.items.values() if row.item_type == "Episode") == [1, 3]
+    assert queue.status.state == "idle"
+    with mediaserver.media_library_scope(background=True), pytest.raises(mediaserver.MediaServerQueryDeferred):
+        state.chain.media_exists(state.tv, server=library.SERVER, raise_on_query_failure=True)
+    if event:
+        # 新事件来自别的子目录，必须同时处理上次没有提交的第 2 集。
+        target = sibling / "Another.mp4"
+        target.touch()
+        state.chain.refresh_local_paths({target})
+        assert queue.status.changed == 2
+    else:
+        assert state.chain.sync_local("b", scheduled=True) == (1, 0)
+    _restart_library(state, monkeypatch)
+    with mediaserver.media_library_scope(background=True):
+        assert state.chain.media_exists(state.tv, server=library.SERVER, raise_on_query_failure=True).seasons == {1: [1, 2, 3]}
+
+
+@pytest.mark.parametrize("evict", ["cards", "directories"])
+def test_independent_index_eviction_keeps_committed_page(standalone: SimpleNamespace,
+                                                        monkeypatch: pytest.MonkeyPatch, evict: str) -> None:
+    """
+    目录与卡片分别按最近访问时间释放。任意一侧先释放后，仍可以恢复原有页面而无需请求扫描。
+    """
+    from app.application import localrefresh
+
+    state = standalone
+    queue = localrefresh.LocalRefreshQueue(state.chain.refresh_local_paths, files.settings_present, state.chain.sync_local)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    jobs = []
+    monkeypatch.setattr(localrefresh, "ThreadHelper", lambda: SimpleNamespace(submit=jobs.append))
+    assert state.chain.sync_local() == (2, 0)
+    viewer = TokenPayload(sub=7)
+    if evict == "cards":
+        library._index.cache_clear()
+    else:
+        files.scan.cache_clear()
+    listing = Mock(wraps=files._read_directory)
+    monkeypatch.setattr(files, "_read_directory", listing)
+    page = state.chain.user_library(viewer, paged=True).browse_items(start_index=0, limit=36)
+    assert [item.title for item in page.items] == ["电影甲"] and not jobs and not listing.called
+
+
+@pytest.mark.parametrize("missing", ["cards", "manifest", "directories"])
+def test_cache_loss_recovers_only_affected_library(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                                 missing: str) -> None:
+    """
+    模拟磁盘或 Redis 清理掉一份缓存，其他分库仍然可读且不触发扫描。
+    """
+    from app.application import localrefresh
+
+    state = standalone
+    jobs = []
+    queue = localrefresh.LocalRefreshQueue(state.chain.refresh_local_paths, files.settings_present, state.chain.sync_local)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    monkeypatch.setattr(localrefresh, "ThreadHelper", lambda: SimpleNamespace(submit=jobs.append))
+    monkeypatch.setattr(localrefresh, "time", SimpleNamespace(sleep=lambda _: None))
+    assert state.chain.sync_local() == (2, 0)
+    folder = files.folders(7)[0]
+    index = library._folder_index(folder)
+    if missing == "manifest":
+        index._checkpoint._path.write_text("invalid")
+    elif missing == "cards":
+        assert index._pages._cache(0, index._pages._blocks[0][0]).write(b"invalid")
+    else:
+        assert files.folder_tree(folder)._state.cache.write(b"invalid")
+    _restart_library(state, monkeypatch)
+    queue.status = localrefresh.LocalScanStatus()
+    listing = Mock(wraps=files._read_directory)
+    monkeypatch.setattr(files, "_read_directory", listing)
+    assert state.chain.user_library(TokenPayload(sub=8), history=False).libraries()[0].item_count == 1
+    viewer = TokenPayload(sub=7)
+    row, = state.chain.user_library(viewer, history=False).libraries()
+    assert not listing.called
+    if missing == "directories":
+        assert row.item_count == 1 and not jobs
+        assert state.chain.sync_local("a") == (0, 0)
+    else:
+        assert row.index_state == "indexing" and len(jobs) == 1 and queue.status.library_id == "a"
+        jobs.pop()()
+    assert {call.args[0] for call in listing.call_args_list} == {state.root}
+    _restart_library(state, monkeypatch)
+    assert state.chain.user_library(viewer, history=False).libraries()[0].item_count == 1 and not jobs
+
+
+def test_scheduled_reuses_unchanged_directories(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    文件事件及周期校准只枚举变化的本地目录，保留未变化的兄弟目录和原地更新的 NFO。
+    """
+    state = standalone
+    sibling = state.root / "sibling"
+    sibling.mkdir()
+    (sibling / "Existing.mp4").touch()
+    assert state.chain.sync_local() == (3, 0)
+    _restart_library(state, monkeypatch)
+    listing = Mock(wraps=files._read_directory)
+    monkeypatch.setattr(files, "_read_directory", listing)
+    assert state.chain.sync_local(scheduled=True) == (0, 0)
+    assert not listing.called
+    (state.root / "Film.nfo").write_text("<movie><title>新标题</title><tmdbid>91</tmdbid></movie>")
+    (state.shows / "Series.S01E02.mp4").touch()
+    assert state.chain.sync_local(scheduled=True) == (2, 0)
+    assert sibling not in {call.args[0] for call in listing.call_args_list}
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).filter_by(media_id="91").one().title == "新标题"
+        assert db.query(MediaServerItem).filter_by(media_id="92").one().seasoninfo == {"1": [1, 2, 3]}
+
+
+def test_incremental_episode_reuses_committed_cards(standalone: SimpleNamespace,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    冷启动后增删一集，只重算本季。父级图片变化需要同时刷新五季，分块内跨目录版本保持完整。
+
+    :param standalone: 空数据库和独立分库
+    :param monkeypatch: 模拟进程重启，观察实际解析和写缓存的范围
+    """
+    from app.application import localrefresh
+
+    state = standalone
+    queue = localrefresh.LocalRefreshQueue(state.chain.refresh_local_paths, files.settings_present, state.chain.sync_local)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    monkeypatch.setattr(library, "_CARD_BLOCK", 2)
+    for season in range(1, 6):
+        directory = state.shows / "Example" / f"Season {season}"
+        directory.mkdir(parents=True)
+        (directory / f"Example.S0{season}E01.mp4").touch()
+    (state.shows / "Example" / "tvshow.nfo").write_text("<tvshow><title>样片</title><tmdbid>99</tmdbid></tvshow>")
+    assert state.chain.sync_local("b") == (2, 0)
+    _restart_library(state, monkeypatch)
+    parsed = Mock(wraps=library._cards)
+    monkeypatch.setattr(library, "_cards", parsed)
+    target = state.shows / "Example" / "Season 1" / "Example.S01E02.mkv"
+    writes = []
+    write = library.IndexCache.write
+
+    def record(cache, data):
+        """
+        统计该次操作需要重写的目录、卡片和发布清单。
+        """
+        writes.append(cache)
+        return write(cache, data)
+
+    monkeypatch.setattr(library.IndexCache, "write", record)
+    target.touch()
+    state.chain.refresh_local_paths({target})
+    assert parsed.call_count == 2 and all(call.args[0].parent == target.parent for call in parsed.call_args_list)
+    assert len(writes) <= 4
+    _restart_library(state, monkeypatch)
+    viewer = TokenPayload(sub=8)
+    page = state.chain.user_library(viewer, paged=True).browse_items(start_index=0, limit=1, keyword="样片")
+    assert page.total_count == 1 and page.items[0].season_count == 5 and page.items[0].episode_count == 6
+    parsed.reset_mock()
+    target.unlink()
+    assert state.chain.sync_local("b", scheduled=True) == (1, 0)
+    assert parsed.call_count == 1
+    parsed.reset_mock()
+    (target.parent.parent / "poster.jpg").touch()
+    state.chain.refresh_local_paths({target.parent.parent / "poster.jpg"})
+    assert parsed.call_count == 5
+    _restart_library(state, monkeypatch)
+    view = state.chain.user_library(viewer, history=False)
+    assert view.art[page.items[0].item_id] == target.parent.parent / "poster.jpg"
+    episodes = view.episodes_map(page.items[0].item_id)
+    assert {season: list(items) for season, items in episodes.items()} == {season: [1] for season in range(1, 6)}
+
+
+def test_scheduled_storage_reuses_untouched_branches(stored_library: SimpleNamespace,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    SMB 重启后先核对属性，父目录时间不变也能发现子目录增删和描述文件原地更新。
+    """
+    state = stored_library
+    folder = state.folders["nas-a"]
+    data = state.data[folder.storage]
+    series = state.root / "TV"
+    nfo = state.root / "Film.nfo"
+    stamps = {state.root: 100, series: 100, nfo: 200}
+    get = state.reader.get_file_item_strict
+    listed = state.reader.list_files_strict
+
+    def stamped(item):
+        """
+        只有目录或文件自身变更会更新其纳秒属性。
+        """
+        if item:
+            item.modify_time_ns = stamps.get(Path(item.path), 100)
+        return item
+
+    state.reader.get_file_item_strict = lambda storage, path: stamped(get(storage, path))
+    state.reader.list_files_strict = lambda item: [stamped(child) for child in listed(item)]
+    opened = Mock(wraps=state.reader.open_file_stream)
+    state.reader.open_file_stream = opened
+    assert state.chain.sync_local(folder.id) == (2, 0)
+    _restart_library(state, monkeypatch)
+    state.listed.clear()
+    opened.reset_mock()
+    assert state.chain.sync_local(folder.id, scheduled=True) == (0, 0)
+    assert not state.listed and not opened.called
+    target = series / "Show.S01E02.mkv"
+    data[target] = b"two"
+    stamps[series] += 1
+    assert state.chain.sync_local(folder.id, scheduled=True) == (1, 0)
+    assert state.listed == [(folder.storage, series)] and not opened.called
+    state.listed.clear()
+    data[nfo] = data[nfo].replace(b"nas-a", b"new-a")
+    stamps[nfo] += 1
+    assert state.chain.sync_local(folder.id, scheduled=True) == (1, 0)
+    assert opened.call_count == 1 and Path(opened.call_args.args[0].path) == nfo
+    assert (folder.storage, series) not in state.listed
+    state.listed.clear()
+    del data[target]
+    state.chain.refresh_local_paths({(folder.storage, target)})
+    assert state.listed == [(folder.storage, state.root), (folder.storage, series)]
+    assert opened.call_count == 1
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).filter_by(media_id="92").one().seasoninfo == {"1": [1, 3]}
+        assert db.query(MediaServerItem).filter_by(media_id="100").one().title == "new-a"
 
 
 @pytest.mark.parametrize("storage,uid", [("nas-a", 7), ("cloud-b", 8), ("cloud-c", 9)])

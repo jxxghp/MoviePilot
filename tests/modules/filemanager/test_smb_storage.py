@@ -624,11 +624,17 @@ def test_multi_share_listing_and_strict_query_preserve_share_name(multi_share, m
     浏览和整理查询都返回包含共享名称的路径，不混淆同名文件。
     """
     monkeypatch.setattr(smbclient, "listdir", Mock(return_value=["movie.mkv"]))
-    monkeypatch.setattr(smbclient, "stat", Mock(return_value=SimpleNamespace(st_size=1024, st_mtime=1)))
+    stamp = SimpleNamespace(st_size=1024, st_mtime=1, st_mtime_ns=1000000111, st_chgtime_ns=1000000222)
+    monkeypatch.setattr(smbclient, "stat", Mock(return_value=stamp))
     monkeypatch.setattr(smbclient.path, "isdir", Mock(return_value=False))
     items = multi_share.storage.list(FileItem(storage="smb", path="/downloads/", type="dir"))
     assert items[0].path == "/downloads/movie.mkv"
-    assert multi_share.storage.get_item_strict(Path("/video/movie.mkv")).path == "/video/movie.mkv"
+    file = multi_share.storage.get_item_strict(Path("/video/movie.mkv"))
+    assert file.path == "/video/movie.mkv" and file.modify_time_ns == stamp.st_mtime_ns
+    stamp.st_mode = 0o040755
+    monkeypatch.setattr(smbclient.path, "isdir", Mock(side_effect=AssertionError("不应重复查询目录类型")))
+    directory = multi_share.storage.get_item_strict(Path("/video/folder"))
+    assert directory.modify_time_ns == stamp.st_mtime_ns and directory.change_time_ns == stamp.st_chgtime_ns
 
 
 @pytest.mark.parametrize("mode", ["copy", "move"])

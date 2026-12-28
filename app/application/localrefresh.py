@@ -84,10 +84,10 @@ class LocalRefreshQueue:
     def request_scan(self, library_id: Optional[str] = None, *, recovery: bool = False,
                      coalesce: bool = False) -> None:
         """
-        未初始化的进程只在首次读取时登记一次全库恢复。停止和失败后等管理员或定时服务重试。
+        冷启动时只登记缺少可读快照的分库。停止和失败后等管理员或定时服务重试。
 
         :param library_id: 指定分库，省略时扫描全部
-        :param recovery: 仅在本轮生命周期尚未开始扫描时登记
+        :param recovery: 首次读取时按分库合并，不能唤醒已停止或失败的扫描
         :param coalesce: 已有任务覆盖本次刷新时直接复用，配置变更仍需另行校准
         """
         if not self._scan or not self._enabled():
@@ -95,7 +95,8 @@ class LocalRefreshQueue:
         with self._lock:
             if self._closed:
                 return
-            if recovery and (self.status.state not in ("idle", "complete") or self._running or self._requested):
+            if recovery and (self.status.state not in ("idle", "complete", "queued")
+                             or (self._running and self.status.state != "queued") or None in self._requested):
                 return
             if (coalesce and self.status.state in ("queued", "running")
                     and self.status.library_id in (None, library_id)):
@@ -103,8 +104,9 @@ class LocalRefreshQueue:
             if not self._running:
                 self._stop_event.clear()
             self._requested.add(library_id)
-            if not self._running or self._stop_event.is_set():
-                self.status = LocalScanStatus(state="queued", library_id=library_id, updated_at=int(timestamp()))
+            if not self._running or self._stop_event.is_set() or self.status.state == "queued":
+                target = library_id if len(self._requested) == 1 else None
+                self.status = LocalScanStatus(state="queued", library_id=target, updated_at=int(timestamp()))
         self._schedule()
 
     def run_scheduled(self, scan: Callable[[], object]) -> bool:
@@ -240,16 +242,15 @@ def managed_local_scan() -> bool:
 
 def recover_local_scan(library_id: str) -> Optional[LocalScanStatus]:
     """
-    进程重启后从首个已授权请求唤醒后台索引。未装配任务的离线工具继续使用同步读取。
+    仅为缺少可读快照的分库登记恢复，不让一份过期清单触发所有存储重新校准。
+
+    :param library_id: 当前请求已获授权且缺少快照的分库
+    :return: 当前队列状态，未装配任务的离线工具继续使用同步读取
     """
     queue = _queue
     if not queue or not queue.can_scan():
         return None
-    if queue.status.state == "idle":
-        queue.request_scan(recovery=True)
-    elif queue.status.state == "complete":
-        # 手动或事件触发的单库任务可能早于首次浏览，只补查尚未校准的库。
-        queue.request_scan(library_id, recovery=True)
+    queue.request_scan(library_id, recovery=True)
     return queue.status.model_copy()
 
 

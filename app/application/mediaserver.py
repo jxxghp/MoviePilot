@@ -859,6 +859,7 @@ class MediaLibraryScope:
     :param library_id: 后台指定的单个目录，其合并组必须一起刷新
     :param refresh: 发布快照前同步复查目录，查重请求复用稳定快照
     :param recheck_metadata: 手动校准时重新读取时间与大小相同的元数据
+    :param incremental: 周期任务只比较目录和文件属性，不强制重列未变化的目录
     :param changed_paths: 触发变更的路径，只用于增量校准，不能扩展授权目录
     :param progress: 后台任务专用的目录及描述文件进度回调
     :param catalog: 本次操作内惰性创建的只读提供方，避免按集重复扫描
@@ -876,6 +877,7 @@ class MediaLibraryScope:
     page_reader: Callable[[LocalPageQuery], tuple[list[str], int] | None] | None = None
     progress: Optional[Callable[..., None]] = None
     recheck_metadata: bool = False
+    incremental: bool = False
 
 
 _LIBRARY_SCOPE: ContextVar[Optional[MediaLibraryScope]] = ContextVar("media_library_scope", default=None)
@@ -892,7 +894,7 @@ def current_library_scope() -> Optional[MediaLibraryScope]:
 @contextmanager
 def media_library_scope(*, member: Optional[TokenPayload] = None, background: bool = False,
                         library_id: Optional[str] = None, refresh: bool = False,
-                        recheck_metadata: bool = False,
+                        recheck_metadata: bool = False, incremental: bool = False,
                         changed_paths: frozenset[LibraryChangePath] = frozenset(),
                         page_reader: Callable[[LocalPageQuery], tuple[list[str], int] | None] | None = None,
                         ) -> Iterator[None]:
@@ -904,6 +906,7 @@ def media_library_scope(*, member: Optional[TokenPayload] = None, background: bo
     :param library_id: 后台单库刷新范围
     :param refresh: 本次是否发布新的目录快照
     :param recheck_metadata: 仅后台校准任务可请求强制重读元数据
+    :param incremental: 定时检查允许复用有效目录清单，手动校准仍可要求完整核对
     :param changed_paths: 需要强制重读文件属性的变更提示
     :param page_reader: 成员分页时注入的索引查询端口
     :yields: 作用域内标准媒体模块可使用的身份
@@ -918,6 +921,7 @@ def media_library_scope(*, member: Optional[TokenPayload] = None, background: bo
     ) if member is not None else None
     scope = MediaLibraryScope(identity, background and member is None, library_id, refresh, changed_paths)
     scope.recheck_metadata = scope.background and refresh and recheck_metadata
+    scope.incremental = scope.background and refresh and incremental
     scope.page_reader = page_reader if identity else None
     token = _LIBRARY_SCOPE.set(scope)
     try:
