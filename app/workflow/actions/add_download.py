@@ -12,6 +12,7 @@ from app.chain.download import DownloadChain
 from app.chain.media import MediaChain
 from app.domain.context import Context as DownloadContext
 from app.domain.context import MediaInfo as DownloadMediaInfo
+from app.domain.context import MusicInfo as DownloadMusicInfo
 from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.metainfo import MetaInfo
@@ -19,7 +20,7 @@ from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.schemas.context import Context as WorkflowTorrentContext
 from app.schemas.download import DownloadTask
-from app.schemas.types import MediaType
+from app.schemas.types import MediaSource, MediaType
 from app.schemas.workflow import ActionContext, ActionParams
 from app.workflow.actions import BaseAction, domain_media_info_from_dict, domain_torrent_info_from_dict
 
@@ -109,15 +110,19 @@ class AddDownloadAction(BaseAction):
             if self.check_cache(workflow_id, cache_key):
                 logger.info(f"{torrent_info.title} 已添加过下载，跳过")
                 continue
+            download_context = self._build_domain_context(t, require_media_info=False)
             if (
-                not self._recognize_resource(t, title=torrent_info.title, subtitle=torrent_info.description)
-                or t.meta_info is None
+                not self._recognize_resource(
+                    download_context,
+                    title=torrent_info.title,
+                    subtitle=torrent_info.description,
+                )
+                or download_context.meta_info is None
             ):
                 continue
-            download_context = self._to_domain_context(t)
             download_media_info = download_context.media_info
             if action_params.only_lack and isinstance(download_media_info, DownloadMediaInfo):
-                if self._skip_existing(download_media_info, cast(MetaBase, t.meta_info)):
+                if self._skip_existing(download_media_info, download_context.meta_info):
                     continue
 
             _started = True
@@ -148,12 +153,12 @@ class AddDownloadAction(BaseAction):
 
     def _recognize_resource(
             self,
-            resource: WorkflowTorrentContext | DownloadContext,
+            resource: DownloadContext,
             title: Optional[str],
             subtitle: Optional[str],
     ) -> bool:
         """
-        在缓存检查后补齐资源的媒体信息，保留已有元数据及失败状态。
+        在缓存检查后补齐领域资源的媒体信息，保留已有元数据及失败状态。
         """
         if not resource.meta_info:
             if title is None:
@@ -191,59 +196,77 @@ class AddDownloadAction(BaseAction):
             yield resource
 
     @staticmethod
-    def _to_domain_context(
-            context: WorkflowTorrentContext | DownloadContext | dict[str, Any],
+    def _to_domain_meta_info(
+            meta_data: dict[str, Any],
+            torrent_title: Optional[str] = None,
+    ) -> MetaBase:
+        """
+        把工作流 Schema 元数据字典还原为媒体识别与下载链使用的领域对象。
+        """
+        meta_type = meta_data.get("type")
+        if meta_type in (MediaType.MUSIC, MediaType.MUSIC.value):
+            return MetaMusic.from_dict(meta_data)
+
+        title = meta_data.get("org_string") or meta_data.get("title") or torrent_title
+        video_meta_info = MetaInfo(
+            title=title if isinstance(title, str) else "",
+            subtitle=meta_data.get("subtitle"),
+            mtype=MediaType(meta_type) if meta_type else None,
+        )
+        for item in fields(video_meta_info):
+            if item.name not in meta_data:
+                continue
+            value = meta_data[item.name]
+            if item.name == "type" and value:
+                value = MediaType(value)
+            if item.name == "media_source" and value and not isinstance(value, MediaSource):
+                value = MediaSource(value)
+            if item.name == "title" and value is None:
+                continue
+            setattr(video_meta_info, item.name, value)
+        name = meta_data.get("name")
+        if isinstance(name, str) and name:
+            video_meta_info.name = name
+        # 工作流持久化的离散集号不属于 dataclass 字段。恢复时保留断档，避免按整季补齐。
+        video_meta_info.set_episode_list(meta_data.get("episode_list") or [])
+        return video_meta_info
+
+    @staticmethod
+    def _build_domain_context(
+            context: WorkflowTorrentContext | DownloadContext,
+            *,
+            require_media_info: bool,
     ) -> DownloadContext:
         """
-        复用 RSS 领域上下文，或把恢复的节点输出字典及传输模型还原为下载链领域对象。
+        复用 RSS 领域上下文，或把工作流传输模型还原为下载链领域对象。
         """
-        if isinstance(context, dict):
-            return AddDownloadAction._to_domain_context(WorkflowTorrentContext.model_validate(context))
-        if context.media_info is None or context.torrent_info is None:
+        if context.torrent_info is None or (require_media_info and context.media_info is None):
             raise ValueError("工作流下载上下文缺少媒体或种子信息")
 
         if isinstance(context, DownloadContext):
             return context
 
         context_data: dict[str, Any] = context.model_dump()
-        media_data = context_data.get("media_info")
-        if not isinstance(media_data, dict):
-            raise ValueError("工作流下载上下文缺少有效媒体信息")
-        domain_media_info = domain_media_info_from_dict(media_data)
-
         torrent_data = context_data.get("torrent_info")
         if not isinstance(torrent_data, dict):
             raise ValueError("工作流下载上下文缺少有效种子信息")
         domain_torrent_info = domain_torrent_info_from_dict(torrent_data)
 
-        domain_meta_info: MetaBase | None = None
+        domain_media_info: DownloadMediaInfo | DownloadMusicInfo | None = None
+        media_data = context_data.get("media_info")
+        if media_data is not None:
+            if not isinstance(media_data, dict):
+                raise ValueError("工作流下载上下文缺少有效媒体信息")
+            domain_media_info = domain_media_info_from_dict(media_data)
+        elif require_media_info:
+            raise ValueError("工作流下载上下文缺少有效媒体信息")
+
         meta_data = context_data.get("meta_info")
-        if isinstance(meta_data, dict):
-            meta_type = meta_data.get("type")
-            if meta_type == MediaType.MUSIC.value:
-                domain_meta_info = MetaMusic.from_dict(meta_data)
-            else:
-                title = meta_data.get("org_string") or meta_data.get("title") or torrent_data.get("title")
-                video_meta_info = MetaInfo(
-                    title=title if isinstance(title, str) else "",
-                    subtitle=meta_data.get("subtitle"),
-                    mtype=MediaType(meta_type) if meta_type else None,
-                )
-                for item in fields(video_meta_info):
-                    if item.name not in meta_data:
-                        continue
-                    value = meta_data[item.name]
-                    if item.name == "type" and value:
-                        value = MediaType(value)
-                    if item.name == "title" and value is None:
-                        continue
-                    setattr(video_meta_info, item.name, value)
-                name = meta_data.get("name")
-                if isinstance(name, str) and name:
-                    video_meta_info.name = name
-                # 工作流持久化的离散集号不属于 dataclass 字段。恢复时保留断档，避免按整季补齐。
-                video_meta_info.set_episode_list(meta_data.get("episode_list") or [])
-                domain_meta_info = video_meta_info
+        domain_meta_info = (
+            AddDownloadAction._to_domain_meta_info(meta_data, torrent_title=torrent_data.get("title"))
+            if isinstance(meta_data, dict)
+            else None
+        )
 
         return DownloadContext(
             meta_info=domain_meta_info,
@@ -258,3 +281,14 @@ class AddDownloadAction(BaseAction):
             confirmed_full_coverage=bool(context.confirmed_full_coverage),
             music_track_keys=list(context.music_track_keys) if context.music_track_keys else None,
         )
+
+    @staticmethod
+    def _to_domain_context(
+            context: WorkflowTorrentContext | DownloadContext | dict[str, Any],
+    ) -> DownloadContext:
+        """
+        复用 RSS 领域上下文，或把恢复的节点输出字典及传输模型还原为下载链领域对象。
+        """
+        if isinstance(context, dict):
+            return AddDownloadAction._to_domain_context(WorkflowTorrentContext.model_validate(context))
+        return AddDownloadAction._build_domain_context(context, require_media_info=True)
