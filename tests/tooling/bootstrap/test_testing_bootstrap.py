@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import builtins
+import os
 import sys
 import types
 from pathlib import Path
+
+import pytest
 
 from app.testing import bootstrap
 
@@ -131,3 +134,125 @@ def test_prepare_backend_wires_site_protocol_for_standalone_plugin_runners():
         check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_isolate_config_dir_rejects_default_deployment_dirs(monkeypatch):
+    """
+    继承的 CONFIG_DIR 指向容器或源码默认部署目录时必须快速失败，无论 DB_TYPE 是 sqlite 还是未设置。
+    """
+    repo_config = Path(__file__).resolve().parents[3] / "config"
+    for target in ("/config", str(repo_config)):
+        monkeypatch.setattr(bootstrap, "_isolated_config_dir", None)
+        monkeypatch.setenv("CONFIG_DIR", target)
+        monkeypatch.delenv("DB_TYPE", raising=False)
+        monkeypatch.delenv("CACHE_BACKEND_TYPE", raising=False)
+        monkeypatch.delenv("MP_TEST_ALLOW_EXTERNAL_DB", raising=False)
+        with pytest.raises(RuntimeError, match="CONFIG_DIR"):
+            bootstrap.isolate_config_dir()
+
+
+def test_isolate_config_dir_rejects_non_temp_dir_with_deployment_files(monkeypatch, tmp_path):
+    """
+    临时目录之外且包含 app.env 或 user.db 的目录视为真实部署配置目录，不得直接复用。
+    """
+    for marker in ("app.env", "user.db"):
+        deploy_dir = tmp_path / f"deploy-{marker.replace('.', '-')}"
+        deploy_dir.mkdir()
+        (deploy_dir / marker).write_text("prod", encoding="utf-8")
+
+        monkeypatch.setattr(bootstrap, "_isolated_config_dir", None)
+        monkeypatch.setattr(bootstrap, "_temp_roots", lambda: (tmp_path / "other-temp",))
+        monkeypatch.setenv("CONFIG_DIR", str(deploy_dir))
+        monkeypatch.setenv("DB_TYPE", "sqlite")
+        monkeypatch.delenv("CACHE_BACKEND_TYPE", raising=False)
+        monkeypatch.delenv("MP_TEST_ALLOW_EXTERNAL_DB", raising=False)
+        with pytest.raises(RuntimeError, match="CONFIG_DIR"):
+            bootstrap.isolate_config_dir()
+
+
+def test_isolate_config_dir_rejects_symlink_to_deployment_dir(monkeypatch, tmp_path):
+    """
+    位于临时目录下但软链到部署目录的 CONFIG_DIR 同样必须被拦截。
+    """
+    repo_config = Path(__file__).resolve().parents[3] / "config"
+    link = tmp_path / "prod-link"
+    try:
+        link.symlink_to(repo_config, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"当前平台不允许创建目录符号链接：{exc}")
+
+    monkeypatch.setattr(bootstrap, "_isolated_config_dir", None)
+    monkeypatch.setenv("CONFIG_DIR", str(link))
+    monkeypatch.delenv("DB_TYPE", raising=False)
+    monkeypatch.delenv("CACHE_BACKEND_TYPE", raising=False)
+    monkeypatch.delenv("MP_TEST_ALLOW_EXTERNAL_DB", raising=False)
+    with pytest.raises(RuntimeError, match="CONFIG_DIR"):
+        bootstrap.isolate_config_dir()
+
+
+def test_isolate_config_dir_rejects_external_db_env(monkeypatch, tmp_path):
+    """
+    即使 CONFIG_DIR 指向临时目录或未设置，继承的非 SQLite DB_TYPE 也必须触发快速失败。
+    """
+    for db_type in ("postgresql", "POSTGRESQL"):
+        monkeypatch.setattr(bootstrap, "_isolated_config_dir", None)
+        monkeypatch.setenv("CONFIG_DIR", str(tmp_path))
+        monkeypatch.setenv("DB_TYPE", db_type)
+        monkeypatch.delenv("MP_TEST_ALLOW_EXTERNAL_DB", raising=False)
+        with pytest.raises(RuntimeError, match="DB_TYPE"):
+            bootstrap.isolate_config_dir()
+
+
+def test_isolate_config_dir_allows_clean_temp_dir_and_explicit_opt_in(monkeypatch, tmp_path):
+    """
+    临时目录搭配默认 SQLite（含独立缓存后端测试）可正常复用；显式开启 MP_TEST_ALLOW_EXTERNAL_DB=1 时放行外部环境。
+    """
+    monkeypatch.setattr(bootstrap, "_isolated_config_dir", None)
+    monkeypatch.setenv("CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("DB_TYPE", "sqlite")
+    monkeypatch.setenv("CACHE_BACKEND_TYPE", "redis")
+    monkeypatch.delenv("MP_TEST_ALLOW_EXTERNAL_DB", raising=False)
+    assert bootstrap.isolate_config_dir() == str(tmp_path)
+
+    monkeypatch.setattr(bootstrap, "_isolated_config_dir", None)
+    monkeypatch.setenv("CONFIG_DIR", "/config")
+    monkeypatch.setenv("DB_TYPE", "postgresql")
+    monkeypatch.setenv("MP_TEST_ALLOW_EXTERNAL_DB", "1")
+    assert bootstrap.isolate_config_dir() == "/config"
+
+
+def test_isolate_config_dir_subprocess_fails_before_loading_runtime_config():
+    """
+    模拟容器脏环境：在导入 app.runtime.config 之前即阻断，避免触发真实数据库初始化。
+    """
+    import subprocess
+
+    project_root = Path(__file__).resolve().parents[3]
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PYTHONPATH": str(project_root),
+        "CONFIG_DIR": "/config",
+        "DB_TYPE": "postgresql",
+    }
+    code = (
+        "import sys; "
+        "from app.testing.bootstrap import isolate_config_dir\n"
+        "try:\n"
+        "    isolate_config_dir()\n"
+        "except RuntimeError as exc:\n"
+        "    assert 'app.runtime.config' not in sys.modules\n"
+        "    assert 'CONFIG_DIR' in str(exc) and 'DB_TYPE' in str(exc)\n"
+        "    print('GUARDED')\n"
+        "else:\n"
+        "    raise SystemExit('expected RuntimeError')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=project_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert "GUARDED" in result.stdout

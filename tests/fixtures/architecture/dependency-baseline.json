@@ -220,11 +220,13 @@
           "from:requests.adapters.HTTPAdapter as HTTPAdapter",
           "import:requests as requests"
         ],
-        "fingerprint": "c95df710a8536328f5ee005c0ce065b9528f2f4ebae1f077315102d8c0f4c01f",
+        "fingerprint": "d1617375c7b072c2ccc9270149b7b2f770e3d97f9dd4c61ee8e2a82d7dca32ef",
         "kind": "raw_transport",
         "source": "app.adapters.network.http",
         "target": "requests",
         "uses": [
+          "RequestCookieJar.__init__|call:cookies.create_cookie",
+          "RequestCookieJar.extract_response|call:cookies.extract_cookies_to_jar",
           "RequestUtils.__init__|call:Session",
           "RequestUtils._close_fallback_session|call:close",
           "RequestUtils._request_with_tls12|call:Session",

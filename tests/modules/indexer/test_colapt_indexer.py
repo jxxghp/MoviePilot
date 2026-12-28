@@ -208,7 +208,7 @@ def test_hit_and_run_flag_is_projected(boundary, value, expected):
 def test_category_and_media_identity_are_not_guessed(boundary, category, imdb, douban,
                                                    expected_type, expected_source, expected_id):
     """
-    正式媒体标识用于识别，动漫、纪录片等共享分类保持未知。
+    正式媒体标识用于识别，缺少发布范围和 TMDB 链接的共享分类保持未知。
     """
     media = dict(MEDIA, category=category, imdb_id=imdb, douban_id=douban)
     boundary.request.get_res.return_value = _response(_page([_group(media=media)]))
@@ -217,6 +217,31 @@ def test_category_and_media_identity_are_not_guessed(boundary, category, imdb, d
     assert (torrent.category, torrent.media_source, torrent.media_id) == (
         expected_type.value, expected_source, expected_id,
     )
+
+
+@pytest.mark.parametrize("category,scope,tmdb_url,expected_type", [
+    ("anime", {"category": "anime", "anime_type": "tv", "season": "1"}, None, MediaType.TV),
+    ("anime", {"category": "anime", "anime_type": "movie", "season": None}, None, MediaType.MOVIE),
+    ("anime", {"category": "anime", "anime_type": "ova"}, None, MediaType.TV),
+    ("anime", {"category": "anime", "anime_type": "ona"}, None, MediaType.TV),
+    ("anime", {"category": "anime", "anime_type": "special"}, None, MediaType.TV),
+    ("anime", None, "https://www.themoviedb.org/tv/337989", MediaType.TV),
+    ("anime", None, "https://www.themoviedb.org/movie/603-the-matrix", MediaType.MOVIE),
+    ("documentary", None, "https://www.themoviedb.org/tv/1396", MediaType.TV),
+    ("documentary", None, "https://www.themoviedb.org/movie/603", MediaType.MOVIE),
+    ("other", None, "https://example.com/movie/603", MediaType.UNKNOWN),
+    ("anime", {"category": "anime", "anime_type": "movie"}, "https://www.themoviedb.org/tv/337989", MediaType.MOVIE),
+])
+def test_shared_categories_resolve_from_release_scope_and_tmdb_url(boundary, category, scope, tmdb_url,
+                                                                   expected_type):
+    """
+    动漫、纪录片等共享分类依据服务端提供的 release_scope.anime_type 与规范化 TMDB 链接判别电影或电视剧。
+    """
+    item = dict(ITEM, release_scope=scope) if scope is not None else dict(ITEM)
+    media = dict(MEDIA, category=category, tmdb_url=tmdb_url)
+    boundary.request.get_res.return_value = _response(_page([_group(item=item, media=media)]))
+    _, rows = colapt.ColaPTSpider(INDEXER).search(None)
+    assert TorrentInfo(**rows[0]).category == expected_type.value
 
 
 def test_unassociated_torrent_and_works_without_versions(boundary):

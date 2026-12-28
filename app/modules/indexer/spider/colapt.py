@@ -28,9 +28,17 @@ KEY_REQUIRED = "请在可乐「账号设置 → API Key」新建勾选「读取�
 _HOST = "colapt.com"
 _DETAIL_PATH = re.compile(r"/torrents/([1-9][0-9]*)/?")
 _DOWNLOAD_PATH = re.compile(r"/downloads/[A-Za-z0-9_-]+/([1-9][0-9]*)")
-# 开放 API 的固定分类；动漫、纪录片和其他可能是电影也可能是剧集，结果保持未知。
+# 开放 API 的固定分类；动漫、纪录片和其他可能是电影也可能是剧集，优先结合发布范围与 TMDB 链接判别。
 _CATEGORIES = ("movie", "tv", "anime", "variety", "documentary", "other")
 _CATEGORY_TYPES = {"movie": MediaType.MOVIE, "tv": MediaType.TV, "variety": MediaType.TV}
+_ANIME_SCOPE_TYPES = {
+    "movie": MediaType.MOVIE,
+    "tv": MediaType.TV,
+    "ova": MediaType.TV,
+    "ona": MediaType.TV,
+    "special": MediaType.TV,
+}
+_TMDB_URL_PATH = re.compile(r"^/(movie|tv)/[1-9][0-9]*(?:$|/|-)")
 # 按媒体类型搜索时只排除明确属于另一类型的分类，共享分类的种子保留给后续识别。
 _MEDIA_CATEGORIES = {MediaType.MOVIE: ("movie", "anime", "documentary", "other"),
                      MediaType.TV: ("tv", "anime", "variety", "documentary", "other")}
@@ -301,6 +309,33 @@ class ColaPTSpider:
         active = factors != [1.0, 1.0]
         return factors[0], factors[1], local_time(promotion.get("ends_at")) if active else None
 
+    @staticmethod
+    def _resolve_category(item: dict[str, Any], media: dict[str, Any]) -> MediaType:
+        """
+        依据站点分类、动漫发布范围和规范化 TMDB 链接确定资源媒体类型。
+
+        :param item: 单条种子版本记录
+        :param media: 关联的作品记录，无关联时为空字典
+        :return: 明确的电影或电视剧类型；缺少确定依据时返回未知
+        """
+        category = _CATEGORY_TYPES.get(str(media.get("category") or ""))
+        if category is not None:
+            return category
+        scope = item.get("release_scope")
+        if isinstance(scope, dict):
+            anime_type = _ANIME_SCOPE_TYPES.get(str(scope.get("anime_type") or "").strip().lower())
+            if anime_type is not None:
+                return anime_type
+        tmdb_url = str(media.get("tmdb_url") or "").strip()
+        if tmdb_url:
+            parsed = urlsplit(tmdb_url)
+            host = (parsed.hostname or "").lower()
+            if host == "themoviedb.org" or host.endswith(".themoviedb.org"):
+                match = _TMDB_URL_PATH.match(parsed.path)
+                if match:
+                    return MediaType.MOVIE if match[1] == "movie" else MediaType.TV
+        return MediaType.UNKNOWN
+
     def _parse_group(self, group: object) -> Optional[dict[str, Any]]:
         """
         将 view=torrents 的单版本分组投影为 MoviePilot 资源。
@@ -330,7 +365,7 @@ class ColaPTSpider:
             "seeders": integer(item.get("seeders") or 0), "peers": integer(item.get("leechers") or 0),
             "grabs": integer(item.get("completions") or 0),
             "downloadvolumefactor": download_factor, "uploadvolumefactor": upload_factor, "freedate": freedate,
-            "category": _CATEGORY_TYPES.get(str(media.get("category") or ""), MediaType.UNKNOWN).value,
+            "category": self._resolve_category(item, media).value,
             "hit_and_run": item.get("hit_and_run", False),
             "labels": [tag for tag in item.get("tags") or [] if isinstance(tag, str)],
         }
