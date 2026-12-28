@@ -16,8 +16,6 @@ ROOT = Path(__file__).resolve().parents[3]
 DOCKERFILE = ROOT / "docker" / "Dockerfile"
 RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "build-v3.yml"
 BETA_WORKFLOW = ROOT / ".github" / "workflows" / "beta.yml"
-PR_AGENT_WORKFLOW = ROOT / ".github" / "workflows" / "pr-agent.yml"
-CODEX_EVENT_WORKFLOW = ROOT / ".github" / "workflows" / "moviepilot-codex-events.yml"
 WORKFLOW_ROOT = ROOT / ".github" / "workflows"
 
 ALLOWED_ACTION_REFS = {
@@ -33,7 +31,6 @@ ALLOWED_ACTION_REFS = {
     "docker/login-action@v4",
     "actions/upload-artifact@v7",
     "actions/download-artifact@v8",
-    "docker://ghcr.io/infinitypacer/pr-review-runner:latest",
 }
 
 
@@ -287,25 +284,6 @@ def test_all_workflows_are_valid_yaml() -> None:
         assert isinstance(workflow.get("jobs"), dict), workflow_path
 
 
-def test_codex_event_intake_replaces_legacy_pr_agent_trigger() -> None:
-    """
-    旧 PR-Agent 仅保留手工入口，Issue/PR 自动分析统一交给 Codex 事件桥。
-    """
-    legacy_workflow = _load_workflow(PR_AGENT_WORKFLOW)
-    assert set(legacy_workflow["on"]) == {"workflow_dispatch"}
-
-    workflow = _load_workflow(CODEX_EVENT_WORKFLOW)
-    assert "issues" in workflow["on"]
-    assert "pull_request_target" in workflow["on"]
-    assert workflow["permissions"] == {"actions": "write", "contents": "read"}
-    steps = workflow["jobs"]["dispatch"]["steps"]
-    assert len(steps) == 1
-    dispatch_step = steps[0]
-    assert "gh workflow run" in dispatch_step["run"]
-    assert "OPENAI_API_KEY" not in dispatch_step["run"]
-    assert "TELEGRAM_BOT_TOKEN" not in dispatch_step["run"]
-
-
 def test_release_uses_github_cli_for_tag_and_release_lifecycle() -> None:
     """
     正式发布复用 GitHub CLI，并只把明确不存在识别为新 Release。
@@ -475,6 +453,9 @@ def test_release_gate_only_publishes_changed_versions(tmp_path: Path) -> None:
     output_file = tmp_path / "output"
 
     def detect(event_name: str, content: str) -> str:
+        """
+        用指定事件和版本文件运行发布门禁，返回工作流输出。
+        """
         version_file.write_text(content, encoding="utf-8")
         output_file.write_text("", encoding="utf-8")
         subprocess.run(

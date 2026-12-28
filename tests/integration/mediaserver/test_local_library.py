@@ -586,3 +586,7 @@ def test_local_metadata_artwork_sorting_and_episodes(home: SimpleNamespace) -> N
     latest_items = mediaserver.latest(server=library.SERVER, userinfo=home.user, favorite_service=fav_service)
     matched = next(row for row in latest_items if row.item_id == series["item_id"])
     assert matched.favorite is True
+    module = LocalMediaModule()
+    assert module.get_instances() == {}
+    assert module.get_instance() is None
+    assert module.get_instance(library.SERVER) is None

@@ -2,6 +2,8 @@
 MoviePilot 自有媒体库宿主模块。启动时不触碰挂载点，按请求建立独立视图。
 """
 
+from typing import Any, Optional
+
 from app.modules import _ModuleBase
 from app.modules.localmedia.library import LocalLibrary, _index
 from app.schemas.token import TokenPayload
@@ -62,6 +64,26 @@ class LocalMediaModule(_ModuleBase):
         释放可复用索引，用户历史不随模块释放。
         """
         _index.cache_clear()
+
+    @staticmethod
+    def get_instances() -> dict[Optional[str], Any]:
+        """
+        本地媒体库按登录请求动态构造授权视图，不维护全局外部客户端实例。
+
+        :return: 空实例映射，兼容遍历媒体服务器模块的宿主服务与插件
+        """
+        return {}
+
+    @staticmethod
+    def get_instance(name: Optional[str] = None) -> Optional[Any]:
+        """
+        与多实例媒体服务器模块保持接口对称，不暴露全局共享实例。
+
+        :param name: 可选实例名称
+        :return: 始终返回 None
+        """
+        del name
+        return None
 
     def mediaserver_user_library(self, user: TokenPayload, item_id: str | None = None,
                                  history: bool = True) -> LocalLibrary:
