@@ -1261,6 +1261,7 @@ def test_receipt_replay_survives_real_history_command_cleanup(cleanup):
             file_item_factory=Mock(),
             delete_media_file=Mock(return_value=True),
             publish_download_file_deleted=Mock(),
+            publish_history_deleted=Mock(),
             clear_failures=Mock(),
         )
         cleanup_result = (

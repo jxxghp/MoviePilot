@@ -161,6 +161,12 @@ def get_transfer_history_mutation_command(
         """
         eventmanager.send_event(EventType.DownloadFileDeleted, payload)
 
+    def publish_history_deleted(payload: dict[str, object]) -> None:
+        """
+        发送整理历史删除事件；用例不消费事件总线的返回值。
+        """
+        eventmanager.send_event(EventType.HistoryDeleted, payload)
+
     return TransferHistoryMutationCommand(
         repository=runtime.history.transfer_mutation_repository(db),
         download_repository=cast(
@@ -175,6 +181,7 @@ def get_transfer_history_mutation_command(
         file_exists=storage_chain.exists,
         delete_media_file=storage_chain.delete_media_file,
         publish_download_file_deleted=publish_download_file_deleted,
+        publish_history_deleted=publish_history_deleted,
         clear_failures=clear_transfer_failures,
     )
 
