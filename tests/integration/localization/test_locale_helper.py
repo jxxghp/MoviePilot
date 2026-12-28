@@ -194,6 +194,12 @@ def test_locale_helper_translates_dynamic_message_patterns():
     动态消息应保留变量并翻译模板文本。
     """
     assert LocaleHelper.translate_text(
+        "分库 2/2 · 已检查 9607 个目录", locale="en-US"
+    ) == "Library 2/2 · Folders checked: 9607"
+    assert LocaleHelper.translate_text(
+        "分库 2/2 · 已检查 9607 个目录", locale="zh-TW"
+    ) == "分庫 2/2 · 已檢查 9607 個目錄"
+    assert LocaleHelper.translate_text(
         "无法连接Qbittorrent下载器：默认",
         locale="en-US",
     ) == "Unable to connect to qBittorrent downloader: 默认"

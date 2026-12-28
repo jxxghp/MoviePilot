@@ -846,6 +846,57 @@ def _index(library_id: str, root: Path, merge_group: str = "", version: int = 0,
                                            storage=storage, storage_type=storage_type))
 
 
+class _ScanProgress:
+    """
+    合并各分库的枚举、元数据和条目进度。1% 到 80% 由本地模块负责，后续由同步链复核、提交。
+    """
+
+    def __init__(self, folders: list[files.LocalFolder], report: Callable[..., None]):
+        """
+        沿用目录 34、元数据 27、条目 18 的阶段权重。公共存储在枚举时读取 NFO，提前计入这份工作。
+
+        :param folders: 本轮选中的分库，固定顺序以免离线分库改变后续进度
+        :param report: 管理页与定时服务共用的状态回调
+        """
+        self._report = report
+        self._total = len(folders)
+        self._last = 1.0
+        self._directories = [0]
+        self._building: dict[str, int] = {}
+        for folder in folders:
+            weight = 34 if folder.storage == "local" else 61
+            self._directories.append(self._directories[-1] + weight)
+        offset = self._directories[-1]
+        for folder in folders:
+            self._building[folder.id] = offset
+            offset += 45 if folder.storage == "local" else 18
+
+    def directories(self, number: int, count: int, fraction: float) -> None:
+        """
+        随发现的子目录调整估算。深层目录展开后总量可能增加，百分比不倒退，计数始终按实际报告。
+
+        :param number: 从零开始的分库序号
+        :param count: 当前分库已检查的目录数
+        :param fraction: 由目录清单和当前遍历队列估算的分库完成比例
+        """
+        start = self._directories[number]
+        span = self._directories[number + 1] - start
+        self._last = max(self._last, 1 + (start + span * fraction) / self._total)
+        self._report(value=self._last, text=f"分库 {number + 1}/{self._total} · 已检查 {count} 个目录")
+
+    def building(self, folder: files.LocalFolder, fraction: float, text: str) -> None:
+        """
+        映射分库内构建进度。远端元数据已经随目录读完，只计剩余的条目整理。
+
+        :param folder: 正在构建条目的分库
+        :param fraction: 分库内元数据和条目两步的合计进度
+        :param text: 本批处理数量
+        """
+        completed = 45 * fraction - (0 if folder.storage == "local" else 27)
+        value = 1 + (self._building[folder.id] + completed) / self._total
+        self._report(value=value, text=f"{folder.name} · {text}")
+
+
 class LocalLibrary:
     """
     一次请求的本地媒体访问视图。客户端不能传入文件路径或用户编号。
@@ -853,6 +904,7 @@ class LocalLibrary:
 
     def __init__(self, user: TokenPayload | None, item_id: str | None = None, *, history: bool = True,
                  _job_folders: list[files.LocalFolder] | None = None,
+                 _job_progress: _ScanProgress | None = None,
                  page_reader: Callable[[LocalPageQuery], tuple[list[str], int] | None] | None = None):
         """
         只加载当前请求可见的目录。
@@ -861,6 +913,7 @@ class LocalLibrary:
         :param item_id: 仅查询指定条目时避免全量读取历史
         :param user: 宿主已核验的登录或资源令牌
         :param _job_folders: 仅后台模块传入的已验证目录，不读取成员记录
+        :param _job_progress: 后台扫描使用与目录枚举相同的分库顺序和进度范围
         :param page_reader: 仅在用户列表分页时提供，查出本页编号后再装入观看状态
         """
         self._readonly = _job_folders is not None and not any(folder.merge_group for folder in _job_folders)
@@ -890,21 +943,21 @@ class LocalLibrary:
         # 成员、库名和播放选项逐请求复核，不能让每次保存设置都常驻一份旧的整库索引。
         config_version = int(music_enabled())
         snapshots = []
-        scope = current_library_scope()
-        report = scope.progress if scope and scope.background and scope.refresh else None
         self._index_states: dict[str, Literal["indexing", "offline"]] = {}
         status = local_scan_status()
-        scanning = not report and status.state in {"running", "queued"}
+        scanning = not _job_progress and status.state in {"running", "queued"}
         wanted = (item_id,) if item_id else () if page_reader else None
-        for number, folder in enumerate(self.folders):
-            def building(fraction: float, text: str, offset: int = number, name: str = folder.name) -> None:
-                """把元数据和条目构建进度按分库合并到一次任务内。"""
-                if report:
-                    report(value=35 + 45 * (offset + fraction) / len(self.folders), text=f"{name} · {text}")
+        for folder in self.folders:
+            def building(fraction: float, text: str, target: files.LocalFolder = folder) -> None:
+                """
+                将构建进度绑定至当前已验证分库。
+                """
+                if _job_progress:
+                    _job_progress.building(target, fraction, text)
 
             index = _index(folder.id, folder.root, folder.merge_group, config_version, folder.storage, folder.storage_type)
             try:
-                if not report and (pending := index.pending_state()):
+                if not _job_progress and (pending := index.pending_state()):
                     self._index_states[folder.id] = pending
                     continue
                 if scanning and (not status.library_id or status.library_id == folder.id):
@@ -913,7 +966,7 @@ class LocalLibrary:
                         self._index_states[folder.id] = "indexing"
                         continue
                 else:
-                    snapshot = index.read(generation, building if report else None, wanted)
+                    snapshot = index.read(generation, building if _job_progress else None, wanted)
                 snapshots.append((folder, snapshot))
             except OSError:
                 # 成员看到离线状态，后台通过缺少该库的快照指纹阻止覆盖旧索引。
@@ -1506,6 +1559,7 @@ class LocalCatalog:
         """
         self.scope = scope
         self._view: Optional[LocalLibrary] = None
+        self._progress: _ScanProgress | None = None
         self.configured = False
         self.clear_empty = False
         self._scans: dict[str, files.FolderTree] = {}
@@ -1548,16 +1602,14 @@ class LocalCatalog:
         if self.scope.changed_paths and not any(path.is_relative_to(folder.root) for path in dirty):
             return True
 
-        def enumerated(count: int) -> None:
+        def enumerated(count: int, fraction: float) -> None:
             """
-            按配置顺序报告已检查目录数，离线分库不影响后续进度。
+            把本库实际检查数量和动态估算比例交给本次任务。
             """
-            if self.scope.progress:
-                total = len(self.folders)
-                self.scope.progress(value=1 + 34 * number / total,
-                                    text=f"检查目录（{number + 1}/{total}），已检查 {count} 个目录")
+            if self._progress:
+                self._progress.directories(number, count, fraction)
 
-        enumerated(0)
+        enumerated(0, 0)
         if self.scope.recheck_metadata and self.scope.library_id in (None, folder.id):
             scan.invalidate()
         scan.refresh(calibrate=not dirty, changed_paths=dirty, progress=enumerated)
@@ -1589,9 +1641,11 @@ class LocalCatalog:
         if current_library_scope() is not self.scope:
             raise MediaServerQueryError("本地媒体库授权已失效")
         if self._view is None:
+            if self.scope.background and self.scope.refresh and self.scope.progress:
+                self._progress = _ScanProgress(self.folders, self.scope.progress)
             folders = self._prepare_folders()
             view = LocalLibrary(self.scope.member, history=False,
-                                _job_folders=folders if self.scope.background else None)
+                                _job_folders=folders if self.scope.background else None, _job_progress=self._progress)
             self._build(view)
             self._view = view
         return self._view

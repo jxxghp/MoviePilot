@@ -919,6 +919,31 @@ async def test_manual_and_periodic_index_status(standalone: SimpleNamespace, mon
     assert manage_libraries({}).scan.state == "complete"
 
 
+def test_local_scan_advances_within_second_folder(standalone: SimpleNamespace) -> None:
+    """
+    第二个分库包含多个批次和下一层目录。目录数增加时进度要推进，不能提早进入元数据阶段。
+    """
+    state = standalone
+    for number in range(260):
+        (state.shows / str(number) / "season").mkdir(parents=True)
+    stages = []
+
+    def observe(value: float, text: str) -> None:
+        """
+        保留调度器收到的实际进度，确认不暴露绝对路径。
+        """
+        assert str(state.shows) not in text
+        stages.append((value, text))
+
+    assert state.chain.sync_local(progress_callback=observe) == (2, 0)
+    checked = [(int(value), text) for value, text in stages if "2/2" in text and "目录" in text]
+    assert len({value for value, _ in checked}) >= 5
+    assert "521" in checked[-1][1] and checked[-1][0] == 35
+    assert all(value < 35 for value, _ in checked[:-1])
+    assert [value for value, _ in stages] == sorted(value for value, _ in stages)
+    assert [value for value, _ in stages if value >= 100] == [100]
+
+
 @pytest.mark.parametrize("cold", [False, True])
 def test_read_during_index_build(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, cold: bool) -> None:
     """在真正的目录扫描锁内暂停写入，浏览与统计继续，严格查重等待，撤权立即生效。"""
@@ -1442,6 +1467,67 @@ def stored_library(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch)
         state.folders[key] = folder
     yield state
     files._storage_tree.cache_clear()
+
+
+def test_storage_progress_includes_inline_metadata(stored_library: SimpleNamespace) -> None:
+    """
+    SMB 在列目录时已读取元数据。深层展开、复扫和缩库时均只遍历一次，不能回退或提前完成。
+    """
+    state = stored_library
+    files_by_path = state.data["nas-a"]
+    branch = state.root / "extra"
+    files_by_path[branch] = None
+    for number in range(30):
+        files_by_path[branch / str(number)] = None
+    stages = []
+
+    def observe(value: float, text: str) -> None:
+        """
+        检查所有阶段共享的进度以及本次分库的真实枚举计数。
+        """
+        assert str(state.root) not in text
+        stages.append((value, text))
+
+    for count in (33, 33, 3):
+        if count == 3:
+            for number in range(30):
+                del files_by_path[branch / str(number)]
+        stages.clear()
+        state.listed.clear()
+        state.chain.sync_local(state.folders["nas-a"].id, progress_callback=observe)
+        assert len(state.listed) == len(set(state.listed)) == count
+        checked = [(value, text) for value, text in stages if "1/1" in text and "目录" in text]
+        assert checked[0][0] < checked[1][0] < checked[-1][0]
+        assert checked[-1][0] == 62 and str(count) in checked[-1][1]
+        assert all(value < 62 for value, _ in checked[:-1])
+        assert [value for value, _ in stages] == sorted(value for value, _ in stages)
+        assert stages[-2][0] == 95 and stages[-1][0] == 100
+
+
+def test_storage_first_scan_counts_unopened_subtrees(stored_library: SimpleNamespace) -> None:
+    """
+    首扫按深度优先遍历多层分组，尚未展开的同级分组不能按单个空目录计算。
+    """
+    state = stored_library
+    data = state.data["nas-a"]
+    # 包含夹具自带的 TV 分组，让十棵子树大小完全相同。
+    for group in range(10):
+        base = state.root / (f"group-{group}" if group else "TV")
+        data[base] = None
+        for number in range(20):
+            data[base / str(number)] = None
+    checks = []
+
+    def observe(value: float, text: str) -> None:
+        """按扫描顺序采样本次任务的目录阶段。"""
+        if text.startswith("分库 1/1"):
+            checks.append(value)
+
+    state.chain.sync_local(state.folders["nas-a"].id, progress_callback=observe)
+    assert len(state.listed) == len(set(state.listed)) == 211
+    assert checks == sorted(checks)
+    # 根目录已检查，第五棵完整子树结束时，剩下的五棵仍应占分组工作的另一半。
+    assert checks[1 + 5 * 21] == pytest.approx((checks[1] + checks[-1]) / 2)
 
 
 def test_interrupted_storage_scan_restarts_off_request(stored_library: SimpleNamespace,

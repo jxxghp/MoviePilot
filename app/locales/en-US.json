@@ -1636,8 +1636,8 @@
       "target": "Media server {name} has no libraries to sync"
     },
     {
-      "source": "检查目录（{index}/{total}），已检查 {count} 个目录",
-      "target": "Checking folders ({index}/{total}), {count} inspected"
+      "source": "分库 {index}/{total} · 已检查 {count} 个目录",
+      "target": "Library {index}/{total} · Folders checked: {count}"
     },
     {
       "source": "{library} · 读取元数据（{done}/{total}）",

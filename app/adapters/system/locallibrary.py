@@ -668,6 +668,9 @@ class _DirectoryState:
             self._pending = None
 
 
+type _DirectoryProgress = Callable[[int, float], None]
+
+
 class _SnapshotReader:
     """
     本机与公共存储共用快照恢复和释放逻辑，具体实现负责来源复核与扫描。
@@ -696,11 +699,30 @@ class _SnapshotReader:
         raise NotImplementedError
 
     def refresh(self, *, calibrate: bool = False, changed_paths: frozenset[Path] = frozenset(),
-                progress: Callable[[int], None] | None = None) -> None:
+                progress: _DirectoryProgress | None = None) -> None:
         """
         重新读取真实存储并发布校准结果，由具体存储实现。
+
+        :param progress: 依次报告已检查目录数和本轮预计完成比例
         """
         raise NotImplementedError
+
+    def _report_directories(self, progress: _DirectoryProgress, checked: int, pending: int,
+                            completed: float) -> None:
+        """
+        优先用最近完整清单估算。初扫或目录增长时按已处理子树估算，队列清空时按实际数量收尾。
+
+        :param progress: 本轮扫描回调
+        :param checked: 已确认或复用的目录数
+        :param pending: 已发现但尚未处理的目录数，包含本层剩余项和下一层子目录
+        :param completed: 已检查的子树占整库的比例
+        """
+        if not pending:
+            progress(checked, 1.0)
+        elif self._state.count >= checked + pending:
+            progress(checked, checked / self._state.count)
+        else:
+            progress(checked, min(completed, 1.0))
 
     def snapshot(self, generation: int) -> tuple[object, dict[Path, DirectorySnapshot]]:
         """
@@ -777,13 +799,13 @@ class _DirectoryTree(_SnapshotReader):
             return self._same_root()
 
     def refresh(self, *, calibrate: bool = False, changed_paths: frozenset[Path] = frozenset(),
-                progress: Callable[[int], None] | None = None) -> None:
+                progress: _DirectoryProgress | None = None) -> None:
         """
         管理和整理任务同步复查目录，避免同一分钟内使用过期快照。并发扫描时保留未确认状态。
 
         :param calibrate: 手动校准时即使目录时间不变也检查文件属性
         :param changed_paths: 已变更的文件或目录，忽略目录树之外的提示
-        :param progress: 仅本次任务接收已核对目录数量
+        :param progress: 仅本次任务接收已核对目录数及预计完成比例
         """
         with self._lock:
             if self._refreshing:
@@ -871,7 +893,7 @@ class _DirectoryTree(_SnapshotReader):
         return True
 
     def _walk(self, previous: dict[Path, DirectorySnapshot], cache: dict[str, Any],
-              full: bool, dirty: frozenset[Path], progress: Callable[[int], None] | None = None,
+              full: bool, dirty: frozenset[Path], progress: _DirectoryProgress | None = None,
               ) -> tuple[dict[Path, DirectorySnapshot], bool]:
         """
         父目录校验成功才进入子目录。子目录失败不能通过部分清单推断整库缺失。
@@ -880,17 +902,20 @@ class _DirectoryTree(_SnapshotReader):
         :param cache: 冷启动复用的目录属性与文件名
         :param full: 是否强制重新枚举所有文件
         :param dirty: 本轮需要校准的变更目录与祖先
+        :param progress: 每批目录检查结束后更新进度
         :return: 已通过检查的目录及全库完整性
         """
         complete = True
-        pending = [self._root]
+        pending = [(self._root, 1.0)]
+        completed = 0.0
         current: dict[Path, DirectorySnapshot] = {}
         with OwnedThreadPoolExecutor(max_workers=8, thread_name_prefix="local-media-dir") as pool:
             while pending:
-                children: list[Path] = []
+                children: list[tuple[Path, float]] = []
                 # 大库按批次提交，避免一层数万目录同时持有 Future、上下文和目录属性。
                 for start in range(0, len(pending), 128):
-                    batch = pending[start:start + 128]
+                    targets = pending[start:start + 128]
+                    batch = [path for path, _ in targets]
                     old = [previous.get(path) or (_restore_directory(path, cache) if cache else None) for path in batch]
                     if len(batch) < 8:
                         entries = [_directory_snapshot(path, before, full or path in dirty) for path, before in zip(batch, old)]
@@ -898,19 +923,22 @@ class _DirectoryTree(_SnapshotReader):
                         futures = [submit_with_context(pool, _directory_snapshot, path, before, full or path in dirty)
                                    for path, before in zip(batch, old)]
                         entries = [future.result() for future in futures]
-                    for path, entry in zip(batch, entries):
+                    for (path, weight), entry in zip(targets, entries):
                         if entry:
                             current[path] = entry
-                            children.extend(entry.children)
+                            share = weight / (1 + len(entry.children))
+                            completed += share
+                            children.extend((child, share) for child in entry.children)
                         else:
                             complete = False
                     if progress:
-                        progress(len(current))
+                        remaining = len(pending) - start - len(batch) + len(children)
+                        self._report_directories(progress, len(current), remaining, completed)
                 pending = children
         return current, complete
 
     def _refresh(self, generation: int, *, calibrate: bool = False, dirty: frozenset[Path] = frozenset(),
-                 progress: Callable[[int], None] | None = None) -> None:
+                 progress: _DirectoryProgress | None = None) -> None:
         """
         分层并发检查网络目录，父目录通过后才检查子项。发布前保留上一次完整快照。
         """
@@ -1018,13 +1046,21 @@ class StorageTree(_SnapshotReader):
             return {}
 
     def _walk(self, root: FileItem, dirty: frozenset[Path],
-              progress: Callable[[int], None] | None) -> dict[Path, DirectorySnapshot]:
-        """分层读取已验证的直接子项。变更路径以外的子树复用已发布清单，不信任目录时间能代表子项。"""
+              progress: _DirectoryProgress | None) -> dict[Path, DirectorySnapshot]:
+        """
+        分层读取已验证的直接子项。变更路径以外的子树复用已发布清单，不信任目录时间能代表子项。
+
+        :param root: 已核验的存储根目录
+        :param dirty: 本次变更涉及的路径
+        :param progress: 目录及其描述文件读取完成后更新进度
+        :return: 本次完整遍历或复用的目录清单
+        """
         previous = self._state.restore()
-        pending = [root]
+        pending = [(root, 1.0)]
+        completed = 0.0
         current: dict[Path, DirectorySnapshot] = {}
         while pending:
-            folder = pending.pop()
+            folder, weight = pending.pop()
             path = Path(folder.path or "")
             if path in current or len(path.parts) > len(self.directory.root.parts) + 128:
                 raise OSError("存储目录层级异常")
@@ -1032,27 +1068,39 @@ class StorageTree(_SnapshotReader):
             if (dirty and before and _file_stamp(folder) == before.stamp
                     and not any(target.is_relative_to(path) or path.is_relative_to(target) for target in dirty)):
                 current.update((key, row) for key, row in previous.items() if key.is_relative_to(path))
+                completed += weight
+                if progress:
+                    self._report_directories(progress, len(current), len(pending), completed)
                 continue
             children = self.directory.children(folder)
             entry = _directory_entries(path, _file_stamp(folder), children, remote=True)
+            # 深度优先时待访问列表只包含每棵子树的根，不能把未展开的整棵子树算成一个目录。
+            share = weight / (1 + len(entry.children))
             tags = {}
             for item in children:
                 name = item.name or ""
                 if name.startswith("."):
                     continue
                 if item.type == "dir":
-                    pending.append(item)
+                    pending.append((item, share))
                 elif name.lower().endswith(".nfo"):
                     tags[name] = self._read_tags(item, before, dirty)
             layer = DirectorySnapshot(entry.stamp, entry.children, entry.videos, entry.sidecars, tags)
             current[path] = before if before == layer else layer
+            completed += share
             if progress:
-                progress(len(current))
+                self._report_directories(progress, len(current), len(pending), completed)
         return current
 
     def refresh(self, *, calibrate: bool = False, changed_paths: frozenset[Path] = frozenset(),
-                progress: Callable[[int], None] | None = None) -> None:
-        """使用存储根目录的查询回执和完整枚举，目标消失或中途更换时不提交部分结果。"""
+                progress: _DirectoryProgress | None = None) -> None:
+        """
+        使用存储根目录的查询回执和完整枚举，目标消失或中途更换时不提交部分结果。
+
+        :param calibrate: 强制重新枚举全库
+        :param changed_paths: 本次变更涉及的路径
+        :param progress: 仅本次任务接收已核对目录数及预计完成比例
+        """
         with self._lock:
             if self._refreshing:
                 raise OSError("存储目录正在扫描")

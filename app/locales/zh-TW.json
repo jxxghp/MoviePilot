@@ -1558,8 +1558,8 @@
       "target": "媒體伺服器 {name} 無可同步媒體庫"
     },
     {
-      "source": "检查目录（{index}/{total}），已检查 {count} 个目录",
-      "target": "檢查目錄（{index}/{total}），已檢查 {count} 個目錄"
+      "source": "分库 {index}/{total} · 已检查 {count} 个目录",
+      "target": "分庫 {index}/{total} · 已檢查 {count} 個目錄"
     },
     {
       "source": "{library} · 读取元数据（{done}/{total}）",
