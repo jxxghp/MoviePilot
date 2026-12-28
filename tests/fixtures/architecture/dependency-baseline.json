@@ -970,8 +970,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11774,
-  "edge_sha256": "4acb58a3ba83936d30a9239f58f01190ddf670bda4797652769ee793b809a3ea",
+  "edge_count": 11778,
+  "edge_sha256": "5c2c598fa7a585cbe689635b7a6b9b2fd9307a977b793a507fa85a72feb2aa2e",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1188,6 +1188,7 @@
     "app.adapters.system.host -> app.schemas",
     "app.adapters.system.host -> app.schemas.dashboard",
     "app.adapters.system.locallibrary -> app.runtime",
+    "app.adapters.system.locallibrary -> app.runtime.execution",
     "app.adapters.system.locallibrary -> app.runtime.settings",
     "app.adapters.system.locallibrary -> app.schemas",
     "app.adapters.system.locallibrary -> app.schemas.mediaserver",
@@ -2452,6 +2453,8 @@
     "app.api.dependencies.locallibrary -> app.adapters.mediastream",
     "app.api.dependencies.locallibrary -> app.adapters.system",
     "app.api.dependencies.locallibrary -> app.adapters.system.locallibrary",
+    "app.api.dependencies.locallibrary -> app.application",
+    "app.api.dependencies.locallibrary -> app.application.danmaku",
     "app.api.dependencies.locallibrary -> app.chain",
     "app.api.dependencies.locallibrary -> app.chain.mediaserver",
     "app.api.dependencies.locallibrary -> app.schemas",
@@ -9667,6 +9670,7 @@
     "app.modules.localmedia.library -> app.schemas",
     "app.modules.localmedia.library -> app.schemas.mediaserver",
     "app.modules.localmedia.library -> app.schemas.token",
+    "app.modules.localmedia.library -> app.schemas.types",
     "app.modules.lrclib -> app.adapters",
     "app.modules.lrclib -> app.adapters.network",
     "app.modules.lrclib -> app.adapters.network.http",
