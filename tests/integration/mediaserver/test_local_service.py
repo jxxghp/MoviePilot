@@ -608,9 +608,10 @@ def test_indexed_browse_uses_authorized_page_and_history(standalone: SimpleNames
         event.remove(engine, "before_cursor_execute", observe)
 
 
-def test_manual_and_periodic_index_status(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.asyncio
+async def test_manual_and_periodic_index_status(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    定时和管理员单库校准共享同一个队列，目录错误时显示失败且原索引可恢复。
+    定时扫描独占队列直至写入完成，管理员及定时任务不会重复启动，目录离线保留原索引。
     """
     from app.api.dependencies.locallibrary import manage_libraries
     from app.application import localrefresh
@@ -621,15 +622,25 @@ def test_manual_and_periodic_index_status(standalone: SimpleNamespace, monkeypat
     monkeypatch.setattr(localrefresh, "_queue", queue)
     monkeypatch.setattr(localrefresh, "ThreadHelper", lambda: SimpleNamespace(submit=jobs.append))
     monkeypatch.setattr(localrefresh, "time", SimpleNamespace(sleep=lambda _: None))
-    state.module.scheduler_job()
-    state.module.scheduler_job()
-    assert len(jobs) == 1 and manage_libraries({}).scan.state == "queued"
-    jobs.pop()()
+    assert state.chain.local_index_enabled() and not hasattr(state.module, "scheduler_job")
+    stages = []
+
+    def observe(value: float, text: str) -> None:
+        """收到真实目录扫描进度时模拟下一个定时周期，不能产生待执行的重扫。"""
+        stages.append((value, text))
+        assert localrefresh.local_scan_status().progress == int(value)
+        assert not queue.run_scheduled(lambda: pytest.fail("重复扫描"))
+
+    await state.chain.index_local_library(progress_callback=observe)
+    assert not jobs and [v for v, _ in stages] == sorted(v for v, _ in stages)
+    assert stages[-1][0] == 100 and any("读取元数据" in text for _, text in stages)
     status = manage_libraries({})
     assert status.scan.state == "complete" and status.scan.changed == 2 and status.scan.progress == 100
     change = files.LibraryChange(action="refresh", id="a", revision=status.revision)
     offline = state.root.rename(state.root.with_name("out"))
     assert manage_libraries({}, change).scan.library_id == "a"
+    await state.chain.index_local_library(progress_callback=observe)
+    assert len(jobs) == 1 and manage_libraries({}).scan.state == "queued"
     jobs.pop()()
     assert manage_libraries({}).scan.state == "failed"
     with state.sessions() as db:
@@ -1014,3 +1025,27 @@ def test_independent_delivery_to_resume(standalone: SimpleNamespace, monkeypatch
     chains.download.download.assert_called_once()
     assert library.LocalLibrary(user).home(1)[0].item_id == work
     _verify_local_resume(state, user, work, final.read_bytes(), chains.restart, monkeypatch, tv)
+
+
+def test_scheduled_index_keeps_new_events(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """扫描时新到达的整理事件合并为一次增量刷新，不会变成第二轮全扫。"""
+    from app.application import localrefresh
+
+    jobs = []
+    changed = standalone.shows / "Series.S01E02.mkv"
+    refresh = Mock()
+    queue = localrefresh.LocalRefreshQueue(refresh, files.settings_present, standalone.chain.sync_local)
+    monkeypatch.setattr(localrefresh, "ThreadHelper", lambda: SimpleNamespace(submit=jobs.append))
+    monkeypatch.setattr(localrefresh, "time", SimpleNamespace(sleep=lambda _: None))
+
+    def scan() -> None:
+        """模拟校准期间到达两个相同事件和一次到期时钟。"""
+        queue.request([changed])
+        queue.request([changed])
+        assert not jobs and not queue.run_scheduled(scan)
+
+    assert queue.run_scheduled(scan) and len(jobs) == 1
+    jobs.pop()()
+    refresh.assert_called_once_with({changed})
+    standalone.config.write_text("[]")
+    assert not standalone.chain.local_index_enabled()

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
         _auth_plugin_routes_pending: bool
         _event: Any
         _jobs: dict[str, dict[str, Any]]
+        _local_library_hours: int
         _lifecycle_state: str
         _lock: Any
         _reload_schedule_snapshot: list[Any] | None

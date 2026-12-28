@@ -17,6 +17,7 @@ from typing import Any, Awaitable, Callable, List, Optional, cast
 
 # Agent 自主定时任务在运行时调度器中的任务 ID 前缀。
 AGENT_TASK_JOB_PREFIX = "agent-task"
+LOCAL_LIBRARY_JOB = "local_library_index"
 
 # Scheduler 类：由 startup/initializers/scheduler.py 在显式启动阶段注册。
 _scheduler_class: Any = None
@@ -209,6 +210,12 @@ def start_scheduler_job(job_id: str, **kwargs: Any) -> None:
     立即运行指定的运行时定时任务。
     """
     get_scheduler().start(job_id, **kwargs)
+
+
+def update_local_library_job() -> None:
+    """保存或移除分库后仅对账本地索引任务，不重启调度器或打断其他服务。"""
+    if _scheduler_class is not None:
+        get_scheduler().update_local_library_job()
 
 
 def update_plugin_job(plugin_id: str) -> None:

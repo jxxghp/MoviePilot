@@ -5,7 +5,7 @@ MoviePilot 自有媒体库宿主模块。启动时不触碰挂载点，按请求
 from collections.abc import Iterator
 from typing import Any, Optional, Union
 
-from app.application.localrefresh import request_local_refresh, request_local_scan
+from app.application.localrefresh import request_local_refresh
 from app.application.mediaserver import current_library_scope
 from app.domain.context import MediaInfo, MusicInfo
 from app.modules import _ModuleBase
@@ -209,12 +209,6 @@ class LocalMediaModule(_ModuleBase):
             return None
         catalog = self.get_instance(server)
         return catalog.view.wallpapers(count or 10) if catalog else None
-
-    def scheduler_job(self) -> None:
-        """
-        复用宿主每十分钟的公共任务，配置首次保存或移除无需重启调度器。
-        """
-        request_local_scan()
 
     def mediaserver_refresh_items(self, items: list[RefreshMediaItem]) -> None:
         """

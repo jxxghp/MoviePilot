@@ -829,6 +829,7 @@ class MediaLibraryScope:
     :param library_id: 后台指定的单个目录，其合并组必须一起刷新
     :param refresh: 发布快照前同步复查目录，查重请求复用稳定快照
     :param changed_paths: 触发变更的路径，只用于增量校准，不能扩展授权目录
+    :param progress: 后台任务专用的目录及描述文件进度回调
     :param catalog: 本次操作内惰性创建的只读提供方，避免按集重复扫描
     :param active: 创建者是否仍在作用域内
     """
@@ -840,6 +841,7 @@ class MediaLibraryScope:
     changed_paths: frozenset[Path] = frozenset()
     catalog: Any = None
     active: bool = True
+    progress: Optional[Callable[..., None]] = None
 
 
 _LIBRARY_SCOPE: ContextVar[Optional[MediaLibraryScope]] = ContextVar("media_library_scope", default=None)

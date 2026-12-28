@@ -621,6 +621,7 @@
     "缓存清理": "快取清理",
     "数据表清理": "資料表清理",
     "用户认证检查": "使用者認證檢查",
+    "本地媒体库索引": "本地媒體庫索引",
     "公共定时服务": "公共定時服務",
     "壁纸缓存": "桌布快取",
     "站点数据刷新": "站點資料重新整理",
@@ -1555,6 +1556,26 @@
     {
       "source": "媒体服务器 {name} 无可同步媒体库",
       "target": "媒體伺服器 {name} 無可同步媒體庫"
+    },
+    {
+      "source": "检查目录（{index}/{total}），已检查 {count} 个目录",
+      "target": "檢查目錄（{index}/{total}），已檢查 {count} 個目錄"
+    },
+    {
+      "source": "{library} · 读取元数据（{done}/{total}）",
+      "target": "{library} · 讀取中繼資料（{done}/{total}）"
+    },
+    {
+      "source": "{library} · 整理条目（{done}/{total}）",
+      "target": "{library} · 整理項目（{done}/{total}）"
+    },
+    {
+      "source": "正在扫描 {library}（{index}/{total}）",
+      "target": "正在掃描 {library}（{index}/{total}）"
+    },
+    {
+      "source": "正在写入本地媒体库索引（共 {count} 部）",
+      "target": "正在寫入本地媒體庫索引（共 {count} 部）"
     },
     {
       "source": "已扫描 {library}，共 {count} 部",

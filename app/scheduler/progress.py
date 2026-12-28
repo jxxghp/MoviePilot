@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, Callable, Optional
 
 from app.application.scheduling import (  # noqa: E402
+    LOCAL_LIBRARY_JOB,
     JobExecutionState,
 )
 from app.runtime.observability import record_metric
@@ -121,6 +122,27 @@ class SchedulerProgressOwner(_SchedulerOwnerBase):
             with self._lock:
                 self._release_job_generation(job_id, generation)
 
+    @staticmethod
+    def _index_progress(job_id: str, name: str, running: bool) -> Optional[_SchemaScheduleProgress]:
+        """
+        汇总由分库设置、整理和定时服务触发的同一次扫描，列表和异步轮询使用同一进度源。
+        """
+        if job_id != LOCAL_LIBRARY_JOB:
+            return None
+        from app.application.localrefresh import local_scan_status
+
+        scan = local_scan_status()
+        active = scan.state in {"running", "queued"}
+        if scan.state == "idle" or (running and not active):
+            return None
+        failed = scan.state == "failed"
+        return _SchemaScheduleProgress(
+            id=job_id, name=name, provider="[系统]", enable=active, value=scan.progress,
+            text=scan.message or "正在检查本地媒体目录", status="running" if active else "failed" if failed else "success",
+            success=None if active else not failed, error=scan.message if failed else None,
+            data={"changed": scan.changed, "removed": scan.removed, "updated_at": scan.updated_at},
+        )
+
     def get_progress(self, job_id: str) -> Optional[_SchemaScheduleProgress]:
         """
         查询指定定时服务的执行进度。
@@ -135,6 +157,8 @@ class SchedulerProgressOwner(_SchedulerOwnerBase):
             last_started_at = job.get("last_started_at") if job else None
             last_finished_at = job.get("last_finished_at") if job else None
             last_error = job.get("last_error") if job else None
+        if job and (current := self._index_progress(job_id, job_name or job_id, running)):
+            return current
         detail_raw = ProgressHelper(self._get_progress_key(job_id)).get()
         detail: dict[str, Any] = (
             dict(detail_raw) if isinstance(detail_raw, dict) else {}
@@ -181,6 +205,8 @@ class SchedulerProgressOwner(_SchedulerOwnerBase):
             last_started_at = job.get("last_started_at") if job else None
             last_finished_at = job.get("last_finished_at") if job else None
             last_error = job.get("last_error") if job else None
+        if job and (current := self._index_progress(job_id, job_name or job_id, running)):
+            return current
         # 异步后端读取，避免在事件循环上阻塞
         detail_raw = await AsyncProgressHelper(self._get_progress_key(job_id)).get()
         detail: dict[str, Any] = (

@@ -49,6 +49,7 @@ from app.schemas.mediaserver import (
 from app.schemas.types import EventType, MediaType
 
 lock = threading.Lock()
+_local_scan_lock = threading.Lock()
 
 # 同步只保存本地缓存实际使用的业务内容；播放状态和展示资源不进入同步写端。
 _SYNC_QUERY = MediaServerQueryOptions(fields=frozenset({
@@ -1373,43 +1374,75 @@ class MediaServerChain(ChainBase):
         if failed:
             raise MediaServerQueryError("部分本地媒体库刷新失败")
 
+    @staticmethod
+    def local_index_enabled() -> bool:
+        """只在宿主实际装载了本地模块且至少配置一个分库时注册定时服务。"""
+        try:
+            with media_library_scope(background=True):
+                conf = get_builtin_media_config()
+                return bool(conf and conf.enabled)
+        except MediaServerQueryError:
+            logger.warning("本地媒体库配置无效，暂不注册索引任务")
+            return False
+
+    async def index_local_library(self, progress_callback: Optional[Callable[..., None]] = None) -> None:
+        """保持调度任务所有权到扫描终态，手动启动时立即释放 HTTP 请求线程。"""
+        from app.application.localrefresh import run_scheduled_scan
+        from app.runtime.execution import run_in_threadpool_to_completion
+
+        await run_in_threadpool_to_completion(
+            run_scheduled_scan, lambda: self.sync_local(progress_callback=progress_callback, scheduled=True),
+        )
+
     def sync_local(self, library_id: Optional[str] = None,
                    progress_callback: Optional[Callable[..., None]] = None, *,
-                   changed_paths: frozenset[Path] = frozenset()) -> Optional[tuple[int, int]]:
+                   changed_paths: frozenset[Path] = frozenset(), scheduled: bool = False) -> Optional[tuple[int, int]]:
         """
         在同一后台快照内枚举并原子发布本地作品。未装载模块时保留现有索引。
 
         :param library_id: 单库刷新同时包含同一合并组，省略时刷新全部
         :param progress_callback: 接收扫描和提交进度
         :param changed_paths: 整理或刮削的增量提示，手动及定时同步缺省校准全部文件
+        :param scheduled: 定时到点时若有直接同步在途，跳过本轮，避免等待后重复校准
         :return: 更新和删除数量，未配置或停止时返回 None
         :raises MediaServerQueryError: 目录未完整读取、配置变化或成员调用试图发布索引
         """
-        from app.application.localrefresh import record_local_scan
+        if not _local_scan_lock.acquire(blocking=not scheduled):
+            return None
+        try:
+            with media_library_scope(background=True, library_id=library_id, refresh=True, changed_paths=changed_paths):
+                return self._sync_local_scope(library_id, progress_callback)
+        finally:
+            _local_scan_lock.release()
 
-        with lock, media_library_scope(background=True, library_id=library_id, refresh=True, changed_paths=changed_paths):
-            def progress(value: float, text: str) -> None:
-                """
-                仅将进度投影给管理员，沿用外层调度器的回调。
-                """
-                record_local_scan(
-                    LocalScanStatus(state="running", progress=int(value), library_id=library_id, message=text)
-                )
-                if progress_callback:
-                    progress_callback(value=value, text=text)
+    def _sync_local_scope(self, library_id: Optional[str],
+                          progress_callback: Optional[Callable[..., None]]) -> Optional[tuple[int, int]]:
+        """只在取得扫描所有权后更新状态，分库手动刷新和独立定时服务共用进度。"""
+        from app.application.localrefresh import local_scan_status, record_local_scan
 
-            try:
-                result = self._publish_local_snapshot(library_id, progress)
-            except Exception:
-                record_local_scan(LocalScanStatus(state="failed", library_id=library_id,
-                                                  message="索引未更新，请检查目录挂载、权限和数据库"))
-                raise
-            if result is not None:
-                record_local_scan(LocalScanStatus(state="complete", library_id=library_id, progress=100,
-                                                  changed=result[0], removed=result[1]))
-            else:
-                record_local_scan(LocalScanStatus())
-            return result
+        def progress(value: float, text: str) -> None:
+            """
+            仅将进度投影给管理员，沿用外层调度器的回调。
+            """
+            record_local_scan(
+                LocalScanStatus(state="running", progress=int(value), library_id=library_id, message=text)
+            )
+            if progress_callback:
+                progress_callback(value=value, text=text)
+
+        try:
+            result = self._publish_local_snapshot(library_id, progress)
+        except Exception:
+            record_local_scan(LocalScanStatus(state="failed", library_id=library_id, progress=local_scan_status().progress,
+                                              message="索引未更新，请检查目录挂载、权限和数据库"))
+            raise
+        if result is not None:
+            record_local_scan(LocalScanStatus(state="complete", library_id=library_id, progress=100,
+                                              changed=result[0], removed=result[1],
+                                              message=f"本地媒体库同步完成，更新 {result[0]} 部，移除 {result[1]} 部"))
+        else:
+            record_local_scan(LocalScanStatus())
+        return result
 
     def _publish_local_snapshot(self, library_id: Optional[str],
                                 progress_callback: Callable[..., None]) -> Optional[tuple[int, int]]:
@@ -1424,6 +1457,7 @@ class MediaServerChain(ChainBase):
             return None
         if not conf.enabled:
             return self.media_server_repository.replace_local([], None, {})
+        scope.progress = progress_callback
         progress_callback(value=0, text="正在检查本地媒体目录")
         libraries = self.run_module_strict(
             "mediaserver_librarys", server=LOCAL_MEDIA_SERVER, username=None, hidden=True,
@@ -1435,7 +1469,7 @@ class MediaServerChain(ChainBase):
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
         for number, library in enumerate(libraries, start=1):
             progress_callback(
-                value=max(5.0, 90 * (number - 1) / len(libraries)),
+                value=80 + 12 * (number - 1) / len(libraries),
                 text=f"正在扫描 {library.name}（{number}/{len(libraries)}）",
             )
             items = self.run_module_strict(
@@ -1452,7 +1486,7 @@ class MediaServerChain(ChainBase):
                         item, item_type=self._normalize_item_type(item.item_type),
                         seasoninfo=item.seasoninfo or {}, sync_time=stamp, server=LOCAL_MEDIA_SERVER,
                     )
-            progress_callback(value=90 * number / len(libraries), text=f"已扫描 {library.name}，共 {len(rows)} 部")
+            progress_callback(value=80 + 12 * number / len(libraries), text=f"已扫描 {library.name}，共 {len(rows)} 部")
         if runtime_stop_state.is_system_stopped:
             return None
         if not scope.catalog or not scope.catalog.confirmed():

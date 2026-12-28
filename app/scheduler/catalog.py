@@ -19,6 +19,7 @@ from app.application.mediaserver import get_mediaserver_configs
 from app.application.outbox import dispatch_pending_outbox
 from app.application.plugin.runtime import get_plugin_manager
 from app.application.scheduling import (  # noqa: E402
+    LOCAL_LIBRARY_JOB,
     JobCatalog,
     JobRecoveryPolicy,
     JobSpec,
@@ -169,6 +170,34 @@ class SchedulerCatalogOwner(_SchedulerOwnerBase):
             )
         return schedules
 
+    def update_local_library_job(self) -> None:
+        """
+        启动或分库变更时对账唯一的索引服务。沿用媒体同步小时间隔，关闭自动校准后仍可手动执行。
+        """
+        with self._lock:
+            if not self._scheduler or not self._accepting_submissions() or not self._services:
+                return
+            services = self._services
+            checker = services.local_index_enabled
+            if not checker or not services.index_local_library or checker() is not True:
+                previous = self._jobs.pop(LOCAL_LIBRARY_JOB, None)
+                if previous and not previous.get("manual"):
+                    self._scheduler.remove_job(LOCAL_LIBRARY_JOB)
+                return
+            if LOCAL_LIBRARY_JOB in self._jobs:
+                return
+            hours = self._local_library_hours
+            name = "本地媒体库索引"
+            job = JobSpec(LOCAL_LIBRARY_JOB, name, services.index_local_library, "mediaserver",
+                          manual=hours <= 0, timeout_seconds=0).to_runtime_state()
+            self._assign_job_generation(LOCAL_LIBRARY_JOB, job)
+            self._jobs[LOCAL_LIBRARY_JOB] = job
+            if hours > 0:
+                self._scheduler.add_job(
+                    self.start, trigger="interval", hours=hours, id=LOCAL_LIBRARY_JOB, name=name,
+                    kwargs={"job_id": LOCAL_LIBRARY_JOB}, replace_existing=True,
+                )
+
     def _register_database_backup_job(
         self,
         config: SchedulerRuntimeConfig,
@@ -294,6 +323,8 @@ class SchedulerCatalogOwner(_SchedulerOwnerBase):
             job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": None},
         )
 
+        self._local_library_hours = int(config.mediaserver_sync_interval or 0)
+        self.update_local_library_job()
         self._register_database_backup_job(config)
         outbox_job = JobSpec(
             "outbox_dispatch",

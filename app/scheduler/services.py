@@ -35,6 +35,8 @@ class SchedulerServices:
     :param process_workflow: 执行指定工作流的任务入口
     :param put_message: 将消息放入异步队列的任务入口
     :param post_message: 发送指定消息的任务入口
+    :param local_index_enabled: 是否已装载并启用本地媒体库
+    :param index_local_library: 独立的本地媒体目录校准入口
     :param clear_wallpaper_cache: 可选的壁纸缓存清理入口；None 表示未装配
     """
 
@@ -58,3 +60,5 @@ class SchedulerServices:
     put_message: JobCallable
     post_message: Callable[[Message], Any]
     clear_wallpaper_cache: Callable[[], None] | None = None
+    local_index_enabled: Callable[[], bool] | None = None
+    index_local_library: JobCallable | None = None

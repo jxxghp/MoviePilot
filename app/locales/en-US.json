@@ -675,6 +675,7 @@
     "缓存清理": "Cache Cleanup",
     "数据表清理": "Data Table Cleanup",
     "用户认证检查": "User Authentication Check",
+    "本地媒体库索引": "Local Library Index",
     "公共定时服务": "Common Scheduled Service",
     "壁纸缓存": "Wallpaper Cache",
     "站点数据刷新": "Refresh Site Data",
@@ -1633,6 +1634,26 @@
     {
       "source": "媒体服务器 {name} 无可同步媒体库",
       "target": "Media server {name} has no libraries to sync"
+    },
+    {
+      "source": "检查目录（{index}/{total}），已检查 {count} 个目录",
+      "target": "Checking folders ({index}/{total}), {count} inspected"
+    },
+    {
+      "source": "{library} · 读取元数据（{done}/{total}）",
+      "target": "{library} · Reading metadata ({done}/{total})"
+    },
+    {
+      "source": "{library} · 整理条目（{done}/{total}）",
+      "target": "{library} · Indexing items ({done}/{total})"
+    },
+    {
+      "source": "正在扫描 {library}（{index}/{total}）",
+      "target": "Scanning {library} ({index}/{total})"
+    },
+    {
+      "source": "正在写入本地媒体库索引（共 {count} 部）",
+      "target": "Saving the local library index ({count} titles)"
     },
     {
       "source": "已扫描 {library}，共 {count} 部",

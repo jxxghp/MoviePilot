@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import lru_cache
@@ -40,27 +41,6 @@ _SLOTS = BoundedSemaphore(2)
 # 禁止媒体容器通过外部协议发起二次请求。
 _INPUT = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,mpegts,avi,mpeg,mov,mp4,m4a,3gp,3g2,mj2"]
 SEGMENT_SECONDS = 6
-_SETTINGS_VERSION = 0
-_REFRESH_EXECUTOR: OwnedThreadPoolExecutor | None = None
-_REFRESH_EXECUTOR_LOCK = Lock()
-
-
-def settings_version() -> int:
-    """
-    返回本地媒体库配置变更代数，供上层索引在配置保存、移除或刷新后自动失效。
-    """
-    return _SETTINGS_VERSION
-
-
-def _get_refresh_executor() -> OwnedThreadPoolExecutor:
-    """
-    按需创建受托管的大目录后台刷新线程池，避免使用未治理原生线程。
-    """
-    global _REFRESH_EXECUTOR
-    with _REFRESH_EXECUTOR_LOCK:
-        if _REFRESH_EXECUTOR is None:
-            _REFRESH_EXECUTOR = OwnedThreadPoolExecutor(max_workers=2, thread_name_prefix="local-media-refresh")
-        return _REFRESH_EXECUTOR
 
 
 class LocalFolder(BaseModel):
@@ -229,8 +209,6 @@ def library_settings(members: dict[int, str], change: LibraryChange | None = Non
                     scan(folder.root).invalidate()
             if change.action != "refresh":
                 scan.cache_clear()
-                global _SETTINGS_VERSION
-                _SETTINGS_VERSION += 1
             _nfo.cache_clear()
         return LibrarySettings(revision=revision, folders=[LocalFolder.model_validate(row) for row in rows],
                                members=members)
@@ -412,9 +390,9 @@ def _write_cache(path: Path, data: dict[str, Any]) -> None:
     temporary = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(dir=path.parent, delete=False) as output:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
             temporary = Path(output.name)
-            output.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode())
+            json.dump(data, output, ensure_ascii=False, separators=(",", ":"))
         os.replace(temporary, path)
     except (OSError, ValueError):
         if temporary:
@@ -463,6 +441,7 @@ class _DirectoryTree:
         self._root = root
         self._lock = RLock()
         self._refreshing = False
+        self._progress: Callable[[int], None] | None = None
         self._complete = False
         self._mount = _read_cache(_cache_file(root, "mount-v1"))
         self._generation = -1
@@ -493,12 +472,14 @@ class _DirectoryTree:
             self._directories = {}
             self._inventory = None
 
-    def refresh(self, *, calibrate: bool = False, changed_paths: frozenset[Path] = frozenset()) -> None:
+    def refresh(self, *, calibrate: bool = False, changed_paths: frozenset[Path] = frozenset(),
+                progress: Callable[[int], None] | None = None) -> None:
         """
         管理和整理任务同步复查目录，避免同一分钟内使用过期快照。并发扫描时保留未确认状态。
 
         :param calibrate: 手动校准时即使目录时间不变也检查文件属性
         :param changed_paths: 已变更的文件或目录，忽略目录树之外的提示
+        :param progress: 仅本次任务接收已核对目录数量
         """
         with self._lock:
             if self._refreshing:
@@ -508,7 +489,11 @@ class _DirectoryTree:
                 self._calibrated = -_CALIBRATION_MINUTES
             dirty = frozenset(parent for path in changed_paths if path.is_relative_to(self._root)
                               for parent in (path, *path.parents) if parent.is_relative_to(self._root))
-            self._refresh(int(time.monotonic() // 60), calibrate=calibrate, dirty=dirty)
+            self._progress = progress
+            try:
+                self._refresh(int(time.monotonic() // 60), calibrate=calibrate, dirty=dirty)
+            finally:
+                self._progress = None
 
     def _same_root(self) -> bool:
         """
@@ -537,7 +522,7 @@ class _DirectoryTree:
 
     def read(self, generation: int) -> dict[Path, DirectorySnapshot]:
         """
-        大目录复核在后台进行，已卸载的根目录立即失效。首次读取始终等待有效快照。
+        大库已有完整快照时仅复核根目录，完整校准交给独立定时服务。首次读取及根目录失效时同步检查。
         """
         with self._lock:
             if self._directories and not self._same_root():
@@ -545,14 +530,11 @@ class _DirectoryTree:
                 self._directories = {}
                 self._inventory = None
                 self._complete = False
-            if generation > self._generation:
-                large = len(self._directories) >= _LARGE_TREE
-                if not self._refreshing:
-                    self._refreshing = True
-                    if large:
-                        submit_with_context(_get_refresh_executor(), self._refresh, generation)
-                    else:
-                        self._refresh(generation)
+            if generation > self._generation and not self._refreshing:
+                if self._complete and len(self._directories) >= _LARGE_TREE and self.confirmed():
+                    return self._directories
+                self._refreshing = True
+                self._refresh(generation)
             return self._directories
 
     def _accept_root(self, entries: dict[Path, DirectorySnapshot], complete: bool) -> bool:
@@ -597,21 +579,25 @@ class _DirectoryTree:
         current: dict[Path, DirectorySnapshot] = {}
         with OwnedThreadPoolExecutor(max_workers=8, thread_name_prefix="local-media-dir") as pool:
             while pending:
-                old = [previous.get(path) or (_restore_directory(path, cache) if cache else None)
-                       for path in pending]
-                if len(pending) < 8:
-                    entries = [_directory_snapshot(path, before, full or path in dirty) for path, before in zip(pending, old)]
-                else:
-                    futures = [submit_with_context(pool, _directory_snapshot, path, before, full or path in dirty)
-                               for path, before in zip(pending, old)]
-                    entries = [future.result() for future in futures]
                 children: list[Path] = []
-                for path, entry in zip(pending, entries):
-                    if entry:
-                        current[path] = entry
-                        children.extend(entry.children)
+                # 大库按批次提交，避免一层数万目录同时持有 Future、上下文和目录属性。
+                for start in range(0, len(pending), 128):
+                    batch = pending[start:start + 128]
+                    old = [previous.get(path) or (_restore_directory(path, cache) if cache else None) for path in batch]
+                    if len(batch) < 8:
+                        entries = [_directory_snapshot(path, before, full or path in dirty) for path, before in zip(batch, old)]
                     else:
-                        complete = False
+                        futures = [submit_with_context(pool, _directory_snapshot, path, before, full or path in dirty)
+                                   for path, before in zip(batch, old)]
+                        entries = [future.result() for future in futures]
+                    for path, entry in zip(batch, entries):
+                        if entry:
+                            current[path] = entry
+                            children.extend(entry.children)
+                        else:
+                            complete = False
+                    if self._progress:
+                        self._progress(len(current))
                 pending = children
         return current, complete
 
@@ -624,9 +610,11 @@ class _DirectoryTree:
         try:
             cold = self._generation < 0
             location = _cache_file(self._root, "directories-v1")
-            cache = _read_cache(location) if cold else {}
-            full = calibrate or (not cold and generation - self._calibrated >= _CALIBRATION_MINUTES)
+            cache = _read_cache(location) if cold and not calibrate else {}
+            full = calibrate or (not cold and not dirty and len(previous) < _LARGE_TREE
+                                 and generation - self._calibrated >= _CALIBRATION_MINUTES)
             current, complete = self._walk(previous, cache, full, dirty)
+            del cache
             if not self._accept_root(current, complete):
                 current, complete = {}, False
             with self._lock:
@@ -778,7 +766,8 @@ class Sidecars:
     仅在生成一批卡片期间复用本地元数据。访问分级和播放文件始终单独检查。
     """
 
-    def __init__(self, root: Path, directories: dict[Path, DirectorySnapshot]):
+    def __init__(self, root: Path, directories: dict[Path, DirectorySnapshot], *,
+                 progress: Callable[[int, int], None] | None = None):
         """
         按文件版本复用描述信息，并发读取尚未收录的 NFO。
         """
@@ -801,11 +790,15 @@ class Sidecars:
                     pending.append((path, stamp, key))
         if pending:
             with OwnedThreadPoolExecutor(max_workers=8, thread_name_prefix="local-media-nfo") as pool:
-                futures = [submit_with_context(pool, self._load, root, item) for item in pending]
-                results = [future.result() for future in futures]
-                for (path, _, key), tags in zip(pending, results):
-                    if tags is not None:
-                        self._entries[path] = current[key] = tags
+                for start in range(0, len(pending), 128):
+                    batch = pending[start:start + 128]
+                    futures = [submit_with_context(pool, self._load, root, item) for item in batch]
+                    for (path, _, key), future in zip(batch, futures):
+                        tags = future.result()
+                        if tags is not None:
+                            self._entries[path] = current[key] = tags
+                    if progress:
+                        progress(start + len(batch), len(pending))
         if current != cache:
             _write_cache(location, current)
 

@@ -307,3 +307,24 @@ def test_mount_shadow_and_changed_root_before_publish(catalog: SimpleNamespace,
     monkeypatch.setattr(Path, "is_mount", lambda _path: False)
     tree.refresh()
     assert not tree.confirmed() and not tree.inventory(catalog.minute)
+
+
+def test_large_library_uses_one_readonly_card_until_scheduled_refresh(catalog: SimpleNamespace,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """大库常规浏览不另起扫描，后台复用叶节点，成员进度与详情不能污染只读卡片。"""
+    monkeypatch.setattr(files, "_LARGE_TREE", 1)
+    (catalog.root / "Film.mp4").touch()
+    (catalog.root / "poster.jpg").touch()
+    folders = files.folders(1)
+    view = library.LocalLibrary(None, history=False, _job_folders=folders)
+    key, = view.items
+    snapshot = view._snapshots[0][1]
+    assert snapshot.items[key] is view.items[key] and view.items[key].poster
+    read = Mock(wraps=files._directory_snapshot)
+    monkeypatch.setattr(files, "_directory_snapshot", read)
+    catalog.minute += files._CALIBRATION_MINUTES + 1
+    member = library.LocalLibrary(catalog.first, history=False)
+    member.items[key].played = True
+    assert not view.items[key].played and not read.called
+    files.scan(catalog.root).refresh(calibrate=True)
+    assert read.call_count == 1

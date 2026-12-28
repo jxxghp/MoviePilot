@@ -46,7 +46,7 @@ class LocalRefreshQueue:
 
     def request_scan(self, library_id: Optional[str] = None) -> None:
         """
-        管理员或公共定时任务主动校准目录，同库请求合并，全量请求涵盖所有待查分库。
+        管理员主动校准目录，同库请求合并，全量请求涵盖所有待查分库。
         """
         if not self._scan or not self._enabled():
             return
@@ -57,6 +57,27 @@ class LocalRefreshQueue:
             if not self._running:
                 self.status = LocalScanStatus(state="queued", library_id=library_id, updated_at=int(timestamp()))
         self._schedule()
+
+    def run_scheduled(self, scan: Callable[[], object]) -> bool:
+        """
+        让独立定时任务持有本次扫描直到提交。已有工作时直接跳过，期间的新文件事件仍交给下一批。
+
+        :param scan: 绑定当前任务进度的同步扫描入口
+        :return: 本次是否取得队列并执行扫描
+        """
+        if not self._enabled():
+            return False
+        with self._lock:
+            if self._closed or self._running or self._requested or self._paths:
+                return False
+            self._running = True
+        try:
+            scan()
+            return True
+        finally:
+            with self._lock:
+                self._running = False
+            self._schedule()
 
     def request(self, paths: Iterable[Path]) -> None:
         """
@@ -155,6 +176,12 @@ def request_local_scan(library_id: Optional[str] = None) -> LocalScanStatus:
     if queue:
         queue.request_scan(library_id)
     return local_scan_status()
+
+
+def run_scheduled_scan(scan: Callable[[], object]) -> bool:
+    """复用宿主队列的互斥边界，不把过期的定时触发排到下一次扫描。"""
+    queue = _queue
+    return bool(queue and queue.run_scheduled(scan))
 
 
 def local_scan_status() -> LocalScanStatus:

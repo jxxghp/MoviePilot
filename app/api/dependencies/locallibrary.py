@@ -24,6 +24,7 @@ from app.adapters.system import locallibrary as files
 from app.api.principal import ApiPrincipal
 from app.application.danmaku import is_danmaku_enabled
 from app.application.localrefresh import local_scan_status, request_local_scan
+from app.application.scheduling import update_local_library_job
 from app.application.subscription.cards import LibraryCandidate
 from app.chain.mediaserver import MediaServerChain
 from app.runtime.thread import ThreadHelper
@@ -46,6 +47,8 @@ def manage_libraries(members: dict[int, str], change: LibraryChange | None = Non
     except OSError as exc:
         raise HTTPException(503, "请检查媒体库配置文件的读写权限") from exc
     if change:
+        if change.action != "refresh":
+            update_local_library_job()
         result.scan = request_local_scan(change.id or None if change.action == "refresh" else None)
     else:
         result.scan = local_scan_status()
