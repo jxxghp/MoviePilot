@@ -314,6 +314,37 @@ def test_workflow_manager_list_actions_exposes_contract():
     assert actions[0]["contract"]["condition_fields"][0]["label"] == "资源"
 
 
+def test_add_download_only_lack_never_dispatches_or_caches_offline_library(monkeypatch):
+    """
+    本地挂载离线时，仅补缺工作流应报告失败并允许稍后重试，不投递下载或记录成功缓存。
+    """
+    from unittest.mock import Mock
+
+    from app.application.mediaserver import MediaServerQueryError, current_library_scope
+    from app.schemas import context as schema
+    from app.schemas.types import MediaType
+    from app.workflow.actions import add_download
+
+    download = Mock()
+    download.existing_media.side_effect = MediaServerQueryError("挂载离线")
+    monkeypatch.setattr(add_download, "DownloadChain", lambda: download)
+    monkeypatch.setattr(add_download.runtime_stop_state, "is_workflow_stopped", lambda _wid: False)
+    action = add_download.AddDownloadAction("本地库仅补缺")
+    action.check_cache = Mock(return_value=False)
+    action.save_cache = Mock()
+    resource = schema.Context(
+        meta_info=schema.MetaInfo(title="Show", type="电视剧", begin_season=1, episode_list=[2]),
+        media_info=schema.MediaInfo(title="Show", type=MediaType.TV),
+        torrent_info=schema.TorrentInfo(title="Show S01E02", site=1),
+    )
+    result = action.execute(1, {"only_lack": True}, ActionContext(torrents=[resource]))
+    assert not action.success and not result.downloads
+    assert current_library_scope() is None
+    download.existing_media.assert_called_once()
+    download.download_single.assert_not_called()
+    action.save_cache.assert_not_called()
+
+
 def test_add_download_only_lack_handles_schema_metainfo(monkeypatch):
     """
     仅下载缺失资源时应兼容工作流 MetaInfo 并向下载链传递领域上下文。

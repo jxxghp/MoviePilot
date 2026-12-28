@@ -309,6 +309,40 @@ def test_schema_export_manifest_matches_current_modules():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_local_library_loads_on_runtime_composition_only(tmp_path):
+    """
+    冷导入不装入目录探测和刷新队列，运行期装配后可正常登记与释放队列。
+    """
+    script = """
+import sys
+from unittest.mock import Mock
+from app.testing.bootstrap import ensure_sites_stub
+
+ensure_sites_stub()
+import app.main
+from app.startup.composition import chain
+
+assert 'app.adapters.system.locallibrary' not in sys.modules
+assert 'app.application.localrefresh' not in sys.modules
+chain.configure_chain_runtime_context(
+    dependencies=Mock(), system_config=Mock(), configuration=Mock(),
+    classification_service=Mock(), system_service=Mock(),
+)
+from app.application import localrefresh
+
+queue = localrefresh._queue
+assert queue is not None and not queue._closed
+chain.reset_chain_services()
+assert localrefresh._queue is None and queue._closed
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], cwd=PROJECT_ROOT,
+        env={**os.environ, "CONFIG_DIR": str(tmp_path / "config")},
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
 def test_schema_root_import_does_not_eagerly_load_schema_graph():
     """
     仅导入 schema 根包时不得加载任一业务 schema 子模块。

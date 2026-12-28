@@ -6,13 +6,21 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, cast
 
 from app.application.directory import DirectoryHelper
-from app.application.localrefresh import request_local_refresh
 from app.application.storage import storage_module_invocation
 from app.chain.base import ChainBase
 from app.runtime.log import logger
 from app.schemas.exception import StorageQueryError
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.file import FileItemQueryResult
+
+
+def _refresh_local_paths(*paths: Path) -> None:
+    """
+    仅在本地文件写入成功后加载刷新入口，一次提交受影响的旧路径和新路径。
+    """
+    from app.application.localrefresh import request_local_refresh
+
+    request_local_refresh(paths)
 
 
 class StorageChain(ChainBase):
@@ -113,7 +121,7 @@ class StorageChain(ChainBase):
         """
         uploaded = cast(Optional[_SchemaFileItem], self.run_module("upload_file", fileitem=fileitem, path=path, new_name=new_name))
         if uploaded and uploaded.path and (uploaded.storage or fileitem.storage or "local") == "local":
-            request_local_refresh([Path(uploaded.path)])
+            _refresh_local_paths(Path(uploaded.path))
         return uploaded
 
     @storage_module_invocation('link_file')
@@ -127,7 +135,7 @@ class StorageChain(ChainBase):
         """
         linked = cast(Optional[bool], self.run_module("link_file", fileitem=fileitem, target_file=target_file))
         if linked and (fileitem.storage or "local") == "local":
-            request_local_refresh([target_file])
+            _refresh_local_paths(target_file)
         return linked
 
     @storage_module_invocation('delete_file')
@@ -137,7 +145,7 @@ class StorageChain(ChainBase):
         """
         deleted = cast(Optional[bool], self.run_module("delete_file", fileitem=fileitem))
         if deleted and fileitem.path and (fileitem.storage or "local") == "local":
-            request_local_refresh([Path(fileitem.path)])
+            _refresh_local_paths(Path(fileitem.path))
         return deleted
 
     @storage_module_invocation('rename_file')
@@ -148,7 +156,7 @@ class StorageChain(ChainBase):
         renamed = cast(Optional[bool], self.run_module("rename_file", fileitem=fileitem, name=name))
         if renamed and fileitem.path and (fileitem.storage or "local") == "local":
             old_path = Path(fileitem.path)
-            request_local_refresh([old_path, old_path.parent / name])
+            _refresh_local_paths(old_path, old_path.parent / name)
         return renamed
 
     def exists(self, fileitem: _SchemaFileItem) -> Optional[bool]:

@@ -540,6 +540,19 @@ def test_first_local_sync_batches_mixed_rows(standalone: SimpleNamespace) -> Non
         event.remove(engine, "before_cursor_execute", record)
 
 
+def test_local_page_without_authorized_revisions_never_opens_session() -> None:
+    """
+    未取得任何已授权目录指纹时不能查询全库，也不能把未确认的目录当作空库。
+    """
+    sessions = Mock()
+    repository = TransactionalMediaServerRepository(sessions)
+    query = mediaserver.LocalPageQuery(
+        revisions={}, item_types=set(), keyword="", year=None, sort="name", descending=False, offset=0, limit=20,
+    )
+    assert repository.local_page(query) is None
+    sessions.assert_not_called()
+
+
 def test_indexed_browse_uses_authorized_page_and_history(standalone: SimpleNamespace,
                                                         monkeypatch: pytest.MonkeyPatch) -> None:
     """

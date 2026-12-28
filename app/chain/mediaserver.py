@@ -8,7 +8,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple, Union, cast
 
-from app.application.localrefresh import record_local_scan, request_local_refresh
 from app.application.mediaserver import (
     MediaServerBrowseIndexUnavailable,
     MediaServerBrowseName,
@@ -1352,6 +1351,8 @@ class MediaServerChain(ChainBase):
             if item and (getattr(item, "storage", None) or "local") == "local" and getattr(item, "path", None):
                 paths.add(Path(item.path))
         if paths:
+            from app.application.localrefresh import request_local_refresh
+
             request_local_refresh(paths)
 
     def refresh_local_paths(self, paths: set[Path]) -> None:
@@ -1384,6 +1385,8 @@ class MediaServerChain(ChainBase):
         :return: 更新和删除数量，未配置或停止时返回 None
         :raises MediaServerQueryError: 目录未完整读取、配置变化或成员调用试图发布索引
         """
+        from app.application.localrefresh import record_local_scan
+
         with lock, media_library_scope(background=True, library_id=library_id, refresh=True, changed_paths=changed_paths):
             def progress(value: float, text: str) -> None:
                 """
