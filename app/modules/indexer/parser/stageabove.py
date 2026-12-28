@@ -74,7 +74,7 @@ class StageAboveSiteUserInfo(SiteParserBase):
         self._token = str(self.apikey or "").strip() or str(self.token or "").strip()
         self._addition_headers = {"Authorization": f"Bearer {self._token}", "Accept": "application/json",
                                   "User-Agent": self._ua}
-        self._user_basic_page = "api/auth/me"
+        self._user_basic_page = f"{stageabove.API_PREFIX}/auth/me"
         self._user_traffic_page = None
         self._user_detail_page = None
         self._torrent_seeding_page = None
@@ -128,8 +128,10 @@ class StageAboveSiteUserInfo(SiteParserBase):
         if user.get("enabled") in (False, "no"):
             raise ValueError("戏台之上账号已被禁用")
         self.username = user["username"]
-        self._user_detail_page = f"api/users/{self.userid}"
-        self._torrent_seeding_page = f"api/users/{self.userid}/resources?type=seeding&page=1&per_page={self._size}"
+        self._user_detail_page = f"{stageabove.API_PREFIX}/users/{self.userid}"
+        self._torrent_seeding_page = (
+            f"{stageabove.API_PREFIX}/users/{self.userid}/resources?type=seeding&page=1&per_page={self._size}"
+        )
 
     def _parse_user_detail_info(self, html_text: str) -> None:
         """
@@ -189,7 +191,10 @@ class StageAboveSiteUserInfo(SiteParserBase):
         if self.seeding > total or (not items and self.seeding < total):
             raise ValueError("戏台之上 API 做种列表不完整")
         if self.seeding < total:
-            return f"api/users/{self.userid}/resources?type=seeding&page={self._seeding_page + 1}&per_page={self._size}"
+            return (
+                f"/{stageabove.API_PREFIX}/users/{self.userid}/resources"
+                f"?type=seeding&page={self._seeding_page + 1}&per_page={self._size}"
+            )
         return None
 
     def _parse_user_traffic_info(self, html_text: str) -> None:

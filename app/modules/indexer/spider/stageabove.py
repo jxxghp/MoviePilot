@@ -19,6 +19,7 @@ from app.runtime.settings import get_runtime_setting
 from app.schemas.exception import RateLimitExceededException
 from app.schemas.types import MediaType
 
+API_PREFIX = "bff/web"
 TOKEN_REQUIRED = "请在戏台之上「控制面板 → 安全设定」生成 API Token，填入站点 API Key 或 Token"
 # 当前分类 ID 来自站点分类接口，不受用户界面语言影响。
 _MEDIA_TYPES = {1: MediaType.TV, 2: MediaType.COLLECTION, 3: MediaType.MOVIE, 4: MediaType.TV,
@@ -145,7 +146,7 @@ class StageAboveSpider:
         parsed = urlsplit(url)
         if parsed.hostname not in {"stageabove.top", "www.stageabove.top"}:
             return None
-        match = re.fullmatch(r"/(?:api/)?torrents/([1-9]\d*)(?:/download)?/?", parsed.path)
+        match = re.fullmatch(r"/(?:(?:api|bff/web)/)?torrents/([1-9]\d*)(?:/download)?/?", parsed.path)
         return match[1] if match else None
 
     def _selected_categories(self, mtype: Optional[MediaType], cat: Optional[str]) -> Optional[set[str]]:
@@ -186,7 +187,7 @@ class StageAboveSpider:
         """
         config = {"method": "get", "cookie": False, "header": self._headers(), "allow_redirects": False}
         encoded = base64.b64encode(json.dumps(config).encode()).decode("ascii")
-        return f"[{encoded}]{self._site_url}/api/torrents/{integer(torrent_id, 1)}/download"
+        return f"[{encoded}]{self._site_url}/{API_PREFIX}/torrents/{integer(torrent_id, 1)}/download"
 
     def _parse_item(self, item: dict[str, Any]) -> dict[str, Any]:
         """
@@ -266,7 +267,7 @@ class StageAboveSpider:
         params = self._params(keyword, page, categories)
         wait_for_site_request(self._rate_site)
         response = RequestUtils(headers=self._headers(), proxies=self._proxy, timeout=self._timeout).get_res(
-            url=f"{self._site_url}/api/torrents", params=params, allow_redirects=False,
+            url=f"{self._site_url}/{API_PREFIX}/torrents", params=params, allow_redirects=False,
         )
         try:
             return self._process_response(response, params["page"], categories)
@@ -292,7 +293,7 @@ class StageAboveSpider:
         params = self._params(keyword, page, categories)
         await async_wait_for_site_request(self._rate_site)
         response = await AsyncRequestUtils(headers=self._headers(), proxies=self._proxy, timeout=self._timeout).get_res(
-            url=f"{self._site_url}/api/torrents", params=params, allow_redirects=False,
+            url=f"{self._site_url}/{API_PREFIX}/torrents", params=params, allow_redirects=False,
         )
         try:
             return self._process_response(response, params["page"], categories)
@@ -312,7 +313,7 @@ class StageAboveSpider:
         try:
             wait_for_site_request(self._rate_site)
             response = RequestUtils(headers=self._headers(), proxies=self._proxy, timeout=self._timeout).get_res(
-                url=f"{self._site_url}/api/auth/me", allow_redirects=False,
+                url=f"{self._site_url}/{API_PREFIX}/auth/me", allow_redirects=False,
             )
             data = response_data(response)
             user = data.get("user")
