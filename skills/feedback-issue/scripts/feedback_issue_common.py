@@ -195,7 +195,7 @@ _SENSITIVE_PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
 )
 
 
-_WECOM_CONTEXT = re.compile(r"(?i)企业微信|企微|wecom|wework|updatewechatip")
+_WECOM_CONTEXT = re.compile(r"(?i)企业微信|企微|wechat|wecom|wework|weixin|wxwork")
 _BARE_APP_ID = re.compile(r"(?<![0-9A-Za-z])\d{6,16}(?![0-9A-Za-z])")
 
 

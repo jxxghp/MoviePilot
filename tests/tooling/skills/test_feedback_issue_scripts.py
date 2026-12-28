@@ -182,7 +182,7 @@ def test_redact_logs_strips_wecom_and_channel_ids() -> None:
         "ignored tmdb=7654321\n"
         "app_id=9876543\n"
         "wechat_app_id=1234567890123456\n"
-        "updatewechatip - 以下应用缺少当前IP 1.2.3.4：1234567890123456\n"
+        "WeChat API 返回：应用 1234567890123456 缺少当前IP 1.2.3.4\n"
         "企业微信应用 9876543 更新白名单成功\n"
         "corp ww0123456789abcdef 企业信息\n"
         "targets={'wechat_userid': 'alice'}\n"
