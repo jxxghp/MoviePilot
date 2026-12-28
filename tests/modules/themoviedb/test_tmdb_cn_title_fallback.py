@@ -2,7 +2,7 @@
 验证 TMDB 中文标题回退优先级：官方译名与简体原名优先于中国区别名。
 """
 
-from typing import Any
+from typing import Any, Optional
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -29,8 +29,8 @@ def _tv_257161_payload(
     *,
     name: str = "Amazing Night",
     original_name: str = "Amazing Night",
-    translations: list[dict[str, Any]] | None = None,
-    alternative_titles: list[dict[str, Any]] | None = None,
+    translations: Optional[list[dict[str, Any]]] = None,
+    alternative_titles: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """
     构造 TMDB 257161（喜人奇妙夜）场景的电视剧详情载荷。
@@ -142,15 +142,19 @@ def test_movie_zh_cn_translation_takes_precedence_over_cn_alias() -> None:
     assert result["title"] == "流浪地球"
 
 
-def test_zh_sg_translation_takes_precedence_over_cn_alias_when_zh_cn_missing() -> None:
+@pytest.mark.parametrize(
+    ("language", "title"),
+    [("zh", "  "), ("zh", "Amazing Night"), ("cn", "粵語譯名")],
+)
+def test_zh_sg_translation_takes_precedence_when_zh_cn_missing(language: str, title: str) -> None:
     """
-    缺少有效 zh-CN 译名时，应优先采用 zh-SG 官方译名而非中国区别名。
+    中国区空白、外文或其他语种的译名不能盖过有效的 zh-SG 译名。
     """
     api, _, tv_mock = _make_api("zh")
     tv_mock.details.return_value = _tv_257161_payload(
         translations=[
-            {"iso_3166_1": "CN", "iso_639_1": "zh", "data": {"name": ""}},
-            {"iso_3166_1": "SG", "iso_639_1": "zh", "data": {"name": "喜人奇妙夜"}},
+            {"iso_3166_1": "CN", "iso_639_1": language, "data": {"name": title}},
+            {"iso_3166_1": "SG", "iso_639_1": "zh", "data": {"name": " 喜人奇妙夜 "}},
         ]
     )
 
@@ -215,3 +219,17 @@ def test_non_chinese_locale_does_not_override_title() -> None:
 
     assert result is not None
     assert result["name"] == "Amazing Night"
+
+
+def test_existing_chinese_display_name_is_preserved() -> None:
+    """
+    已有中文展示名时保留上游选择，译名与别名仍参与搜索匹配。
+    """
+    api, _, tv_mock = _make_api("zh-CN")
+    tv_mock.details.return_value = _tv_257161_payload(name="喜人奇妙夜 第三季")
+
+    result = api.get_info(MediaType.TV, 257161)
+
+    assert result is not None
+    assert result["name"] == "喜人奇妙夜 第三季"
+    assert {"喜人奇妙夜", "喜奇", "喜夜"}.issubset(result["names"])

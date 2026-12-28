@@ -28,7 +28,7 @@ from app.schemas.context import MediaPerson
 from app.schemas.download import PendingDownloadCheckResult
 from app.schemas.exception import BusinessRejectedError, NotificationDeliveryError, RateLimitExceededException
 from app.schemas.file import FileItem
-from app.schemas.mediaserver import LOCAL_MEDIA_SERVER, ExistMediaInfo, MediaServerQueryOptions, WebhookEventInfo
+from app.schemas.mediaserver import ExistMediaInfo, MediaServerQueryOptions, WebhookEventInfo
 from app.schemas.message import IncomingMessage, Message
 from app.schemas.system import TransferDirectoryConf
 from app.schemas.tmdb import TmdbEpisode
@@ -1407,9 +1407,6 @@ class ChainBase(RecognitionMixin, MessageProcessingMixin, NotificationMixin, met
             **({"query": query} if query is not None else {}),
             "raise_on_query_failure": raise_on_query_failure,
         }
-        if server == LOCAL_MEDIA_SERVER:
-            # 保留服务名的成员查重只交给宿主，禁止同名外部服务或插件替代授权结果。
-            kwargs["_host_module"] = "LocalMediaModule"
         # 严格口径与宽松口径分别走字面调度调用：宽松分发会吞掉提供方异常，
         # 严格分发必须走 run_module_strict；字面调用同时保持架构基线对调度点的记录
         if raise_on_query_failure:

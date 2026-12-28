@@ -90,6 +90,17 @@ class LocalStorage(StorageBase):
             modify_time=fsproxy.stat(path)["mtime"],
         )
 
+    def list_strict(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
+        """完整读取直接子项，本地媒体目录和文件管理共用不跟随链接的枚举规则。"""
+        from app.adapters.system.readonlystorage import local_children
+
+        if fileitem.type != "dir" or not fileitem.path:
+            raise StorageQueryError("本地目录无效")
+        try:
+            return list(local_children(Path(fileitem.path)))
+        except (OSError, RuntimeError) as exc:
+            raise StorageQueryError("无法完整读取本地目录") from exc
+
     def list(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
         """
         列举直接子目录和文件，文件路径则返回该文件自身。

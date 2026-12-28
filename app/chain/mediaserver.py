@@ -6,9 +6,10 @@ import hashlib
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple, Union, cast
+from typing import Any, Callable, ContextManager, Dict, Generator, Iterable, List, Optional, Tuple, Union, cast
 
 from app.application.mediaserver import (
+    LibraryChangePath,
     MediaServerBrowseIndexUnavailable,
     MediaServerBrowseName,
     MediaServerQueryError,
@@ -19,6 +20,7 @@ from app.application.mediaserver import (
     current_library_scope,
     get_builtin_media_config,
     get_mediaserver_configs,
+    library_change_path,
     media_library_scope,
 )
 from app.application.security.url import SecurityUtils
@@ -46,9 +48,11 @@ from app.schemas.mediaserver import (
     MediaServerSeasonInfo,
     WebhookEventInfo,
 )
+from app.schemas.token import TokenPayload
 from app.schemas.types import EventType, MediaType
 
 lock = threading.Lock()
+_local_scan_lock = threading.Lock()
 
 # 同步只保存本地缓存实际使用的业务内容；播放状态和展示资源不进入同步写端。
 _SYNC_QUERY = MediaServerQueryOptions(fields=frozenset({
@@ -64,14 +68,41 @@ class MediaServerChain(ChainBase):
     媒体服务器处理链
     """
 
-    def user_library(self, user: Any, item_id: str | None = None, *, history: bool = True, paged: bool = False) -> Any:
+    def member_scope(self, user: TokenPayload, *, paged: bool = False) -> ContextManager[None]:
+        """
+        绑定当前成员和可选的数据库分页读取器。仓储只通过宿主上下文提供，不作为模块参数传给插件。
+
+        :param user: 经宿主验证的本机成员
+        :param paged: 分页列表开启持久化索引读取，单条查询无需绑定仓储
+        :return: 离开调用后立即失效的成员上下文
+        """
+        return media_library_scope(member=user, page_reader=self.media_server_repository.local_page if paged else None)
+
+    def member_source(self, user: TokenPayload, server: str | None = None, *, legacy_item: str | None = None,
+                      children: bool = False) -> tuple[bool, Any]:
+        """
+        由宿主模块按成员身份解析保留来源及无来源的历史链接，未加载时拒绝外部服务接替保留名称。
+
+        :param user: 已认证的本机成员
+        :param server: 请求明确指定的来源
+        :param legacy_item: 旧链接中的条目标识
+        :param children: 是否需要选集子项
+        :return: 内建媒体服务是否接管以及本次查询可复用的视图
+        """
+        result = self.run_module_strict(
+            "mediaserver_member_source", user=user, server=server, legacy_item=legacy_item, children=children,
+        )
+        if result is None:
+            return server == LOCAL_MEDIA_SERVER, None
+        return cast(tuple[bool, Any], result)
+
+    def user_library(self, user: TokenPayload, item_id: str | None = None, *, history: bool = True, paged: bool = False) -> Any:
         """
         由宿主模块创建当前请求的目录视图，成员身份不经过插件分发。
         """
         return self.run_module_strict(
             "mediaserver_user_library", user=user, item_id=item_id, history=history,
             page_reader=self.media_server_repository.local_page if paged else None,
-            _host_module="LocalMediaModule",
         )
 
     @staticmethod
@@ -434,16 +465,6 @@ class MediaServerChain(ChainBase):
         :return: 索引快照，找不到服务器时为 None
         :raises MediaServerBrowseIndexUnavailable: 当前媒体服务器查询失败
         """
-        config = next((entry for entry in get_mediaserver_configs() if entry.name == query.server), None)
-        if config is None:
-            return None
-        config_digest = hashlib.sha256(config.model_dump_json().encode()).digest()
-        token_digest = hashlib.sha256(user_token.encode()).digest() if user_token else b""
-        scope = (
-            tuple(query.model_dump().items()), account, username, remote_user_id,
-            token_digest, config_digest, music_enabled(),
-        )
-
         # 名称页的权限由上游查询决定。本地同步缓存仅补充上游已返回条目的拼音。
         def load() -> MediaServerBrowseIndex:
             """
@@ -462,6 +483,18 @@ class MediaServerChain(ChainBase):
                 lambda item_ids: self.media_server_repository.get_browse_initials(query.server, item_ids),
             )
 
+        # 内建服务没有远端账号令牌，同一账号的目录与分级可随时变化，必须重新取得可见名称。
+        if query.server == LOCAL_MEDIA_SERVER:
+            return load() if current_library_scope() else None
+        config = next((entry for entry in get_mediaserver_configs() if entry.name == query.server), None)
+        if config is None:
+            return None
+        config_digest = hashlib.sha256(config.model_dump_json().encode()).digest()
+        token_digest = hashlib.sha256(user_token.encode()).digest() if user_token else b""
+        scope = (
+            tuple(query.model_dump().items()), account, username, remote_user_id,
+            token_digest, config_digest, music_enabled(),
+        )
         return cached_media_server_browse_index(scope, load, refresh=query.refresh)
 
     def _iter_browse_names(
@@ -814,10 +847,12 @@ class MediaServerChain(ChainBase):
         started_reported: bool = False,
         allow_userdata_write: bool = True,
         scrobbled: bool = False,
+        seq: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         向媒体服务器回传客户端播放进度与会话生命周期，并返回结构化同步结果。
 
+        :param seq: 客户端提供的会话内递增序号，旧客户端未提供时维持原协议
         :return: 统一包含 `reported`、`mode`、`started_sent`、`scrobbled`、`userdata_written`、
             `token_invalid`、`needs_account_bind` 与 `detail` 的结果字典
         """
@@ -845,8 +880,14 @@ class MediaServerChain(ChainBase):
             started_reported=started_reported,
             allow_userdata_write=allow_userdata_write,
             scrobbled=scrobbled,
+            **({"seq": seq} if seq is not None else {}),
         )
         if isinstance(result, dict):
+            event = result.get("playback_event")
+            if (result.get("reported") and isinstance(event, tuple) and len(event) == 2
+                    and isinstance(event[0], MediaServerItemDetail) and isinstance(event[1], MediaServerProgressReportRequest)
+                    and event[1].server == server == LOCAL_MEDIA_SERVER):
+                self.notify_local_playback(*event)
             return {
                 "reported": bool(result.get("reported")),
                 "mode": str(result.get("mode") or "unsupported"),
@@ -997,10 +1038,12 @@ class MediaServerChain(ChainBase):
         query: Optional[MediaServerQueryOptions] = None,
         user_token: Optional[str] = None,
         remote_user_id: Optional[str] = None,
+        offset: int = 0,
     ) -> Optional[List[MediaServerPlayItem]]:
         """
         获取媒体服务器最新入库条目
 
+        :param offset: 支持直接分页的服务从该位置开始返回条目
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
         :param user_token: 当前用户绑定的媒体服务器访问令牌，供观看状态查询使用
         :param remote_user_id: 可选已持久化的远端用户标识
@@ -1009,6 +1052,7 @@ class MediaServerChain(ChainBase):
             self.run_module(
                 "mediaserver_latest",
                 count=count,
+                **({"offset": offset} if offset else {}),
                 server=server,
                 username=username,
                 **({"query": query} if query is not None else {}),
@@ -1348,14 +1392,14 @@ class MediaServerChain(ChainBase):
         transfer = data.get("transferinfo") if isinstance(data, dict) else getattr(data, "transferinfo", None)
         paths = set()
         for item in (source, getattr(transfer, "target_item", None), getattr(transfer, "target_diritem", None)):
-            if item and (getattr(item, "storage", None) or "local") == "local" and getattr(item, "path", None):
-                paths.add(Path(item.path))
+            if item and getattr(item, "path", None):
+                paths.add(library_change_path(getattr(item, "storage", None), Path(item.path)))
         if paths:
             from app.application.localrefresh import request_local_refresh
 
             request_local_refresh(paths)
 
-    def refresh_local_paths(self, paths: set[Path]) -> None:
+    def refresh_local_paths(self, paths: set[LibraryChangePath]) -> None:
         """
         先定位分库，释放发现作用域后再分库更新。某个目录失败时仍尝试其它目录。
         """
@@ -1373,49 +1417,96 @@ class MediaServerChain(ChainBase):
         if failed:
             raise MediaServerQueryError("部分本地媒体库刷新失败")
 
+    @staticmethod
+    def local_index_enabled() -> bool:
+        """只在宿主实际装载了本地模块且至少配置一个分库时注册定时服务。"""
+        try:
+            with media_library_scope(background=True):
+                conf = get_builtin_media_config()
+                return bool(conf and conf.enabled)
+        except MediaServerQueryError:
+            logger.warning("本地媒体库配置无效，暂不注册索引任务")
+            return False
+
+    async def index_local_library(self, progress_callback: Optional[Callable[..., None]] = None) -> None:
+        """保持调度任务所有权到扫描终态，手动启动时立即释放 HTTP 请求线程。"""
+        from app.application.localrefresh import run_scheduled_scan
+        from app.runtime.thread import ThreadHelper
+
+        # 使用宿主托管的后台线程池。即使调度器关闭，队列也会在写库结束后才归还扫描权。
+        await ThreadHelper().run(
+            run_scheduled_scan, lambda: self.sync_local(progress_callback=progress_callback, scheduled=True),
+        )
+
     def sync_local(self, library_id: Optional[str] = None,
                    progress_callback: Optional[Callable[..., None]] = None, *,
-                   changed_paths: frozenset[Path] = frozenset()) -> Optional[tuple[int, int]]:
+                   changed_paths: frozenset[LibraryChangePath] = frozenset(), scheduled: bool = False) -> Optional[tuple[int, int]]:
         """
         在同一后台快照内枚举并原子发布本地作品。未装载模块时保留现有索引。
 
         :param library_id: 单库刷新同时包含同一合并组，省略时刷新全部
         :param progress_callback: 接收扫描和提交进度
         :param changed_paths: 整理或刮削的增量提示，手动及定时同步缺省校准全部文件
+        :param scheduled: 定时到点时若有直接同步在途，跳过本轮，避免等待后重复校准
         :return: 更新和删除数量，未配置或停止时返回 None
         :raises MediaServerQueryError: 目录未完整读取、配置变化或成员调用试图发布索引
         """
-        from app.application.localrefresh import record_local_scan
+        if not _local_scan_lock.acquire(blocking=not scheduled):
+            return None
+        try:
+            with media_library_scope(background=True, library_id=library_id, refresh=True, changed_paths=changed_paths):
+                return self._sync_local_scope(library_id, progress_callback)
+        finally:
+            _local_scan_lock.release()
 
-        with lock, media_library_scope(background=True, library_id=library_id, refresh=True, changed_paths=changed_paths):
-            def progress(value: float, text: str) -> None:
-                """
-                仅将进度投影给管理员，沿用外层调度器的回调。
-                """
-                record_local_scan(
-                    LocalScanStatus(state="running", progress=int(value), library_id=library_id, message=text)
-                )
-                if progress_callback:
-                    progress_callback(value=value, text=text)
+    def _sync_local_scope(self, library_id: Optional[str],
+                          progress_callback: Optional[Callable[..., None]]) -> Optional[tuple[int, int]]:
+        """只在取得扫描所有权后更新状态，分库手动刷新和独立定时服务共用进度。"""
+        from app.application.localrefresh import (
+            LocalScanStopped,
+            is_local_scan_stopped,
+            local_scan_status,
+            record_local_scan,
+        )
 
-            try:
-                result = self._publish_local_snapshot(library_id, progress)
-            except Exception:
-                record_local_scan(LocalScanStatus(state="failed", library_id=library_id,
-                                                  message="索引未更新，请检查目录挂载、权限和数据库"))
-                raise
-            if result is not None:
-                record_local_scan(LocalScanStatus(state="complete", library_id=library_id, progress=100,
-                                                  changed=result[0], removed=result[1]))
-            else:
-                record_local_scan(LocalScanStatus())
-            return result
+        def progress(value: float, text: str) -> None:
+            """
+            仅将进度投影给管理员，沿用外层调度器的回调。
+            """
+            if is_local_scan_stopped():
+                raise LocalScanStopped()
+            record_local_scan(
+                LocalScanStatus(state="running", progress=int(value), library_id=library_id, message=text)
+            )
+            if progress_callback:
+                progress_callback(value=value, text=text)
+
+        try:
+            result = self._publish_local_snapshot(library_id, progress)
+        except LocalScanStopped:
+            record_local_scan(LocalScanStatus(state="stopped", library_id=library_id,
+                                              progress=local_scan_status().progress,
+                                              message="已停止媒体库索引"))
+            return None
+        except Exception:
+            record_local_scan(LocalScanStatus(state="failed", library_id=library_id, progress=local_scan_status().progress,
+                                              message="索引未更新，请检查目录挂载、权限和数据库"))
+            raise
+        if result is not None:
+            record_local_scan(LocalScanStatus(state="complete", library_id=library_id, progress=100,
+                                              changed=result[0], removed=result[1],
+                                              message=f"本地媒体库同步完成，更新 {result[0]} 部，移除 {result[1]} 部"))
+        else:
+            record_local_scan(LocalScanStatus())
+        return result
 
     def _publish_local_snapshot(self, library_id: Optional[str],
                                 progress_callback: Callable[..., None]) -> Optional[tuple[int, int]]:
         """
         在扫描锁内完成枚举、配置复核与单事务替换，所有 I/O 在数据库事务之前收敛。
         """
+        from app.application.localrefresh import LocalScanStopped, is_local_scan_stopped
+
         scope = current_library_scope()
         if not scope or not scope.background:
             raise MediaServerQueryError("成员视图不可用于更新媒体库索引")
@@ -1424,37 +1515,42 @@ class MediaServerChain(ChainBase):
             return None
         if not conf.enabled:
             return self.media_server_repository.replace_local([], None, {})
+        if is_local_scan_stopped():
+            raise LocalScanStopped()
+        scope.progress = progress_callback
         progress_callback(value=0, text="正在检查本地媒体目录")
         libraries = self.run_module_strict(
             "mediaserver_librarys", server=LOCAL_MEDIA_SERVER, username=None, hidden=True,
-            query=_LIBRARY_SYNC_QUERY, _host_module="LocalMediaModule",
+            query=_LIBRARY_SYNC_QUERY,
         )
         if not libraries:
             raise MediaServerQueryError("未能确认本地媒体库目录")
         rows: dict[str, MediaServerSyncItem] = {}
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
         for number, library in enumerate(libraries, start=1):
+            if is_local_scan_stopped():
+                raise LocalScanStopped()
             progress_callback(
-                value=max(5.0, 90 * (number - 1) / len(libraries)),
+                value=80 + 12 * (number - 1) / len(libraries),
                 text=f"正在扫描 {library.name}（{number}/{len(libraries)}）",
             )
             items = self.run_module_strict(
                 "mediaserver_items", server=LOCAL_MEDIA_SERVER, library_id=library.id,
-                start_index=0, limit=-1, query=_SYNC_QUERY, _host_module="LocalMediaModule",
+                start_index=0, limit=-1, query=_SYNC_QUERY,
             )
             if items is None:
                 raise MediaServerQueryError("无法读取本地媒体库条目")
             for item in items:
-                if runtime_stop_state.is_system_stopped:
-                    return None
+                if is_local_scan_stopped():
+                    raise LocalScanStopped()
                 if item.item_id not in rows:
                     rows[item.item_id] = MediaServerSyncItem.from_item(
                         item, item_type=self._normalize_item_type(item.item_type),
                         seasoninfo=item.seasoninfo or {}, sync_time=stamp, server=LOCAL_MEDIA_SERVER,
                     )
-            progress_callback(value=90 * number / len(libraries), text=f"已扫描 {library.name}，共 {len(rows)} 部")
-        if runtime_stop_state.is_system_stopped:
-            return None
+            progress_callback(value=80 + 12 * number / len(libraries), text=f"已扫描 {library.name}，共 {len(rows)} 部")
+        if is_local_scan_stopped():
+            raise LocalScanStopped()
         if not scope.catalog or not scope.catalog.confirmed():
             raise MediaServerQueryError("本地媒体库配置或挂载已变化，请重试")
         progress_callback(value=95, text=f"正在写入本地媒体库索引（共 {len(rows)} 部）")

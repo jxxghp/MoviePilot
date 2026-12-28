@@ -4,8 +4,10 @@
 
 import re
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Self, cast
 from urllib.parse import urlencode
 
 from fastapi import HTTPException, Request
@@ -13,20 +15,33 @@ from fastapi.responses import StreamingResponse
 
 import app.schemas.mediaserver as media
 from app.adapters.mediastream import (
+    _STRM_MAX_BYTES,
+    _SUBTITLE_EXTENSIONS,
+    _configured_stream_hosts,
     _file_stream_response,
     _find_lyrics_path,
     _find_subtitle_path,
+    _is_audio_path,
+    _is_matching_subtitle,
     _remote_stream_response,
     _stream_source,
     _subtitle_tracks,
+    resolve_strm_text,
+    storage_stream_response,
 )
 from app.adapters.system import locallibrary as files
+from app.adapters.system.readonlystorage import storage_account, storage_labels
 from app.api.principal import ApiPrincipal
 from app.application.danmaku import is_danmaku_enabled
-from app.application.localrefresh import local_scan_status, request_local_scan
+from app.application.localrefresh import local_scan_status, request_local_scan, stop_local_scan
+from app.application.mediaserver import MediaServerItemUnavailable, get_builtin_media_config, media_library_scope
+from app.application.mediaserverfavorite import MediaServerFavoriteRecord
+from app.application.scheduling import update_local_library_job
 from app.application.subscription.cards import LibraryCandidate
 from app.chain.mediaserver import MediaServerChain
+from app.runtime.features import music_enabled
 from app.runtime.thread import ThreadHelper
+from app.schemas.response import Response
 from app.schemas.token import TokenPayload
 
 LibraryChange = files.LibraryChange
@@ -45,10 +60,17 @@ def manage_libraries(members: dict[int, str], change: LibraryChange | None = Non
         raise HTTPException(422, str(exc)) from exc
     except OSError as exc:
         raise HTTPException(503, "请检查媒体库配置文件的读写权限") from exc
-    if change:
-        result.scan = request_local_scan(change.id or None if change.action == "refresh" else None)
-    else:
-        result.scan = local_scan_status()
+    result.storages, result.storage_types = storage_labels()
+    if change and change.action not in ("refresh", "stop"):
+        update_local_library_job()
+    if change and change.action == "stop":
+        result.scan = stop_local_scan()
+    elif result.active:
+        if change:
+            target = (change.id or None) if change.action == "refresh" else None
+            result.scan = request_local_scan(target)
+        else:
+            result.scan = local_scan_status()
     return result
 
 
@@ -64,26 +86,6 @@ def account_library(user: TokenPayload, item_id: str | None = None, *, history: 
     if view is None:
         raise HTTPException(503, "本地媒体库未就绪")
     return view
-
-
-def item_library(user: TokenPayload, server: str | None, item_id: str, *, children: bool = False) -> Any:
-    """
-    解析播放和选集链接所属的成员视图。显式来源不可跨库回退，旧链接仅在授权视图命中时选择本地库。
-
-    :param user: 已验证的成员
-    :param server: 链接中的媒体服务器名称，旧链接可不传
-    :param item_id: 条目编号或合并前的别名
-    :param children: 选集时同时装载可见的子项
-    :return: 指定或命中的成员视图，外部服务器由调用方继续解析
-    """
-    if server and server != SERVER:
-        return None
-    if not server and not available(user):
-        return None
-    view = account_library(user, None if children else item_id, history=False)
-    if server or view.aliases.get(item_id, item_id) in view.items:
-        return view
-    return None
 
 
 def member_token(principal: ApiPrincipal) -> TokenPayload:
@@ -119,6 +121,43 @@ async def member_candidates(user: TokenPayload, ids: set[str], titles: set[str])
     return await ThreadHelper().run(read)
 
 
+def _storage_resource(request: Request, folder: files.LocalFolder, path: Path) -> StreamingResponse:
+    """从当前授权目录精确解析文件并代理原始内容，任何存储异常均不回退宿主机同名路径。"""
+    try:
+        directory = folder.remote
+        if directory is None:
+            raise OSError
+        item = directory.get(path)
+        return storage_stream_response(
+            directory.reader(), item, request.headers.get("range"), head_only=request.method == "HEAD",
+            hosts=lambda: _configured_stream_hosts([], [storage_account(directory.storage, directory.kind)]),
+            client_user_agent=request.headers.get("user-agent"), proxy=_remote_stream_response,
+        )
+    except OSError as exc:
+        raise HTTPException(404, "媒体资源不可用") from exc
+
+
+def _lyrics_file(folder: files.LocalFolder, path: Path) -> Path | None:
+    """歌词只从所选版本的同一存储、同一目录和同名文件中选择。"""
+    if folder.storage == "local":
+        return _find_lyrics_path(path)
+    return next((item for item in files.storage_sidecars(folder, path)
+                 if item.suffix.casefold() == ".lrc" and item.stem.casefold() == path.stem.casefold()), None)
+
+
+@contextmanager
+def _media_item_response() -> Iterator[None]:
+    """
+    在 HTTP 边界将当前成员不可访问的条目统一映射为 404，隐藏未授权版本的存在性。
+
+    :yields: 保留模块和处理链共用的业务异常，其他故障按原协议传播
+    """
+    try:
+        yield
+    except MediaServerItemUnavailable as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 class LocalStream:
     """
     将已授权的本地媒体源转换为 HTTP 播放响应。
@@ -130,6 +169,7 @@ class LocalStream:
         """
         self.view = view
 
+    @_media_item_response()
     def manifest(self, request: Request, item_id: str, version: str | None) -> media.MediaServerStreamInfo:
         """
         生成同源清单，字幕和章节与当前播放版本一致。
@@ -145,12 +185,17 @@ class LocalStream:
         query = {"itemid": item_id, "server": SERVER, "media_source_id": source.id}
         url = str(request.url_for("stream_item_content").include_query_params(**query))
         audio = item.item_type == "Audio"
-        lyrics = str(request.url_for("stream_item_lyrics").include_query_params(**query)) if audio and _find_lyrics_path(path) else None
-        subtitles = [] if audio or source.id in self.view.burns else _subtitle_tracks(item_id, path, request, SERVER)
+        folder = self.view.source_folder(source.id)
+        lyrics = (str(request.url_for("stream_item_lyrics").include_query_params(**query))
+                  if audio and _lyrics_file(folder, path) else None)
+        subtitles = [] if audio or source.id in self.view.burns else _subtitle_tracks(
+            item_id, path, request, SERVER,
+            storage_candidates=files.storage_sidecars(folder, path) if folder.storage != "local" else None,
+        )
         for track in subtitles:
             track.url = str(request.url_for("stream_item_subtitle").include_query_params(**query, subtitle_id=track.subtitle_id))
         chapters = [chapter.model_copy(update={"preview_only": False}) for chapter in source.chapters]
-        if not audio and source.duration_ms and not chapters:
+        if not audio and folder.storage == "local" and source.duration_ms and not chapters:
             step = max(60000, source.duration_ms // 100)
             chapters = [
                 media.MediaServerChapter(start_ms=ms, title=f"预览 {ms // 60000} 分钟", preview_only=True)
@@ -172,6 +217,67 @@ class LocalStream:
             year=parsed_year, tmdb_id=parsed_tmdb_id,
         )
 
+    def music(self, request: Request, item_id: str, _music: media.MediaServerMusicStreamRequest,
+              _item: media.MediaServerItem, _path: Path | None) -> media.MediaServerStreamInfo:
+        """
+        已匹配的本地单曲与其他条目统一按成员授权取流，忽略外部路径。
+        """
+        return self.manifest(request, item_id, None)
+
+    @_media_item_response()
+    def content(self, request: Request, item_id: str, version: str | None, _session: str | None) -> StreamingResponse:
+        """
+        只代理当前成员可用的版本。相对 STRM 目标也必须是本库已收录文件。
+
+        :param request: 当前资源请求
+        :param item_id: 条目标识
+        :param version: 可选版本
+        :param _session: 本地播放不使用上游会话授权
+        :return: 已授权的原始流或兼容流
+        """
+        library = self.view
+        path, source = library.select(item_id, version)
+        folder = library.source_folder(source.id)
+        if folder.storage != "local":
+            if path.suffix.lower() == ".strm":
+                try:
+                    directory = folder.remote
+                    content = directory.read_small(directory.get(path), _STRM_MAX_BYTES).decode("utf-8-sig").strip()
+                    kind, target = resolve_strm_text(path, content, set())
+                    if kind == "remote":
+                        return _remote_stream_response(str(target), request.headers.get("range"), set(),
+                                                       head_only=request.method == "HEAD")
+                    path = Path(target)
+                    if not library.permits_target(folder, path):
+                        raise HTTPException(404, "未授权的 STRM 目标")
+                except (OSError, ValueError) as exc:
+                    raise HTTPException(404, "STRM 文件不可读取") from exc
+            return _storage_resource(request, folder, path)
+        if source.container == "hls":
+            return self.convert(request, item_id, path, source)
+        if path.suffix.lower() == ".strm":
+            kind, target = _stream_source(path, set())
+            if kind == "remote":
+                return _remote_stream_response(str(target), request.headers.get("range"), set(), head_only=request.method == "HEAD")
+            path = Path(target)
+            folder = library.source_folder(source.id)
+            if not library.permits_target(folder, path):
+                raise HTTPException(404, "未授权的 STRM 目标")
+        return _file_stream_response(path, request.headers.get("range"), head_only=request.method == "HEAD")
+
+    @_media_item_response()
+    def lyrics(self, request: Request, item_id: str, version: str | None) -> StreamingResponse:
+        """在音乐开关、成员和版本核对通过后，从对应存储读取歌词。"""
+        path, source = self.view.select(item_id, version)
+        folder = self.view.source_folder(source.id)
+        lyrics = _lyrics_file(folder, path) if music_enabled() and _is_audio_path(path) else None
+        if not lyrics:
+            raise HTTPException(404, "未找到音乐歌词")
+        if folder.storage != "local":
+            return _storage_resource(request, folder, lyrics)
+        return _file_stream_response(lyrics, request.headers.get("range"))
+
+    @_media_item_response()
     def subtitle(self, request: Request, item_id: str, track: str) -> StreamingResponse:
         """
         在当前已授权版本的同目录查找匹配字幕。
@@ -182,11 +288,19 @@ class LocalStream:
         :return: 字幕文件流
         """
         path, source = self.view.select(item_id, request.query_params.get("media_source_id"))
+        folder = self.view.source_folder(source.id)
+        if folder.storage != "local":
+            for candidate in files.storage_sidecars(folder, path):
+                if (candidate.name == track and candidate.suffix.casefold() in _SUBTITLE_EXTENSIONS
+                        and _is_matching_subtitle(path, candidate)):
+                    return _storage_resource(request, folder, candidate)
+            raise HTTPException(404, "字幕不可用")
         subtitle = _find_subtitle_path(path, track)
         if not files.contained(self.view.source_folder(source.id).root, subtitle):
             raise HTTPException(404, "字幕不可用")
         return _file_stream_response(subtitle, request.headers.get("range"))
 
+    @_media_item_response()
     def preview(self, request: Request, item_id: str, index: int) -> StreamingResponse:
         """
         按真实章节或时间轴采样点返回缩略图。
@@ -199,16 +313,18 @@ class LocalStream:
         if index in (-1, -2, -3):
             item_id = self.view.require(item_id).item_id
             if index == -1:
-                asset, roots = self.view.art.get(item_id), self.view.poster_roots
+                asset, roots = self.view.art.get(item_id), self.view.poster_folders
             elif index == -2:
-                asset, roots = self.view.backdrop_art.get(item_id), self.view.backdrop_roots
+                asset, roots = self.view.backdrop_art.get(item_id), self.view.backdrop_folders
             else:
-                asset, roots = self.view.thumb_art.get(item_id), self.view.thumb_roots
-            if not asset or not files.contained(roots[item_id], asset):
+                asset, roots = self.view.thumb_art.get(item_id), self.view.thumb_folders
+            if asset and roots[item_id].storage != "local":
+                return _storage_resource(request, roots[item_id], asset)
+            if not asset or not files.contained(roots[item_id].root, asset):
                 raise HTTPException(404, "无海报")
             return _file_stream_response(asset, request.headers.get("range"))
         path, source = self.view.select(item_id, request.query_params.get("media_source_id"))
-        if index < 0 or not source.duration_ms:
+        if self.view.source_folder(source.id).storage != "local" or index < 0 or not source.duration_ms:
             raise HTTPException(404, "无预览")
         if source.chapters:
             if index >= len(source.chapters):
@@ -307,29 +423,164 @@ def available(user: TokenPayload) -> bool:
     :param user: 已验证登录身份
     :return: 是否存在获准访问的目录
     """
-    return bool(files.folders(getattr(user, "sub", None), getattr(user, "super_user", False) is True))
+    with media_library_scope(member=user):
+        config = get_builtin_media_config()
+        return bool(config and config.enabled)
 
 
-def local_response(request: Request, user: TokenPayload, item_id: str, version: str | None) -> StreamingResponse:
+class LocalMediaAccess:
     """
-    对所有资源请求重做权限校验。相对 STRM 目标也必须是本库已收录文件。
-
-    :param request: HTTP 资源请求
-    :param user: 已验证的成员
-    :param item_id: 条目标识
-    :param version: 可选版本
-    :return: 经过授权的文件或兼容媒体
+    当前成员的内建媒体服务。仅在单次请求内复用视图，不使用外部账号或管理员身份兜底。
     """
-    library = account_library(user, item_id, history=False)
-    path, source = library.select(item_id, version)
-    if source.container == "hls":
-        return LocalStream(library).convert(request, item_id, path, source)
-    if path.suffix.lower() == ".strm":
-        kind, target = _stream_source(path, set())
-        if kind == "remote":
-            return _remote_stream_response(str(target), request.headers.get("range"), set(), head_only=request.method == "HEAD")
-        path = Path(target)
-        folder = library.source_folder(source.id)
-        if not library.permits_target(folder, path):
-            raise HTTPException(404, "未授权的 STRM 目标")
-    return _file_stream_response(path, request.headers.get("range"), head_only=request.method == "HEAD")
+
+    name = SERVER
+    kind = _TYPE
+    filter_favorites = True
+
+    def __init__(self, user: TokenPayload, view: Any = None) -> None:
+        """
+        保存认证身份，可复用解析旧链接时已经授权的投影。
+        """
+        self.user = user
+        self._view = view
+        self._available: bool | None = None
+
+    @classmethod
+    def resolve(cls, user: TokenPayload, server: str | None, *, legacy_item: str | None = None,
+                children: bool = False) -> Self | None:
+        """
+        在唯一的来源选择处识别保留名称。显式指定时即使已停用也不可回退到外部服务。
+
+        :param user: 已验证的当前成员
+        :param server: 显式服务名，未指定时只有兼容链接才尝试查找条目
+        :param legacy_item: 旧链接中的条目编号或别名
+        :param children: 选集需要同时装载子项
+        :return: 此来源的请求对象，未命中时由外部服务处理
+        """
+        matched, view = MediaServerChain().member_source(user, server, legacy_item=legacy_item, children=children)
+        return cls(user, view) if matched else None
+
+    def _read(self, item_id: str | None = None, *, history: bool = False) -> Any:
+        """
+        选集、旧链接和同页收藏共享同一次授权视图。单条查询只装载目标作品。
+        """
+        if self._view is None:
+            self._view = account_library(self.user, item_id, history=history)
+        return self._view
+
+    @contextmanager
+    def browse(self, *, paged: bool = False) -> Iterator[tuple[MediaServerChain, dict[str, Any]]]:
+        """
+        只在本次调用期间绑定成员及必要的分页读取器，统一经媒体服务器链执行标准模块方法。
+
+        :param paged: 浏览列表时允许按持久化索引取页
+        :yields: 处理链及空的外部账号参数
+        """
+        chain = MediaServerChain()
+        with _media_item_response(), chain.member_scope(self.user, paged=paged):
+            yield chain, {}
+
+    def stream(self, item_id: str, *, history: bool = False) -> LocalStream:
+        """
+        播放清单读取断点，资源请求只复核条目和版本授权。
+        """
+        return LocalStream(self._read(item_id, history=history))
+
+    def play(self, item_id: str) -> Response[dict[str, Any]]:
+        """
+        将可见的旧编号转换成站内播放页或选集页，未授权时不透露条目。
+        """
+        view = self._read(item_id)
+        item = view.items.get(view.aliases.get(item_id, item_id))
+        if not item:
+            return Response(success=False, message="未找到播放地址")
+        page = "play" if item.can_play else "local"
+        return Response(success=True, data={
+            "url": f"/media-library/{page}?item={item.item_id}", "item_id": item.item_id,
+            "server_type": self.kind, "server_id": self.name,
+        })
+
+    @_media_item_response()
+    def identity(self, item_id: str) -> media.MediaServerItemDetail:
+        """
+        按成员权限解析规范编号，供集元数据和收藏查询使用。
+        """
+        return cast(media.MediaServerItemDetail, self._read(item_id).require(item_id))
+
+    @_media_item_response()
+    def episodes(self, item_id: str, season: int | None = None) -> dict[int, dict[int, str]]:
+        """
+        整剧与单季共用当前成员授权后的季集映射，保留特别篇。
+        """
+        rows: dict[int, dict[int, str]] = self._read().episodes_map(item_id)
+        return rows if season is None else {season: rows.get(season, {})}
+
+    def latest(self, count: int | None, page: int | None) -> list[media.MediaServerPlayItem]:
+        """
+        从同一份可见投影直接取页，不受远端最多返回条数的限制。
+        """
+        size = max(1, min(count or 20, 50))
+        with self.browse() as (chain, _):
+            return chain.latest(server=self.name, count=size, offset=(max(page or 1, 1) - 1) * size) or []
+
+    def set_played(self, item_id: str, played: bool) -> None:
+        """
+        按当前成员标记单片或整季的观看状态。
+        """
+        with self.browse() as (chain, _):
+            if not chain.set_played(self.name, item_id, played=played, user_token=""):
+                raise HTTPException(404, "媒体条目不可用")
+
+    def delete(self, _item_id: str) -> None:
+        """
+        浏览服务始终只读，管理员也须经文件管理处理删除。
+        """
+        raise HTTPException(400, "本地媒体库只读，不支持删除文件")
+
+    def report(self, payload: media.MediaServerProgressReportRequest) -> Response[media.MediaServerProgressReportResult]:
+        """
+        只有被接受的状态变更才通知宿主，迟到消息保持原有幂等回执。
+        """
+        with self.browse() as (chain, _):
+            result = chain.report_progress_detail(**payload.model_dump())
+        return Response(success=True, data=media.MediaServerProgressReportResult(
+            reported=result["reported"], mode="userdata", play_session_id=payload.play_session_id,
+        ))
+
+    def visible(self, item_id: str) -> bool:
+        """
+        收藏分页前过滤不可见的本地记录，禁用时不加载目录或历史。
+        """
+        if self._available is None:
+            self._available = available(self.user)
+        if not self._available:
+            return False
+        view = self._read(history=True)
+        return view.aliases.get(item_id, item_id) in view.items
+
+    @_media_item_response()
+    def favorite_card(self, record: MediaServerFavoriteRecord) -> media.MediaServerPlayItem:
+        """
+        从当前授权视图生成卡片，禁止以历史快照替代已撤销的访问权限。
+        """
+        view = self._read(history=True)
+        item: media.MediaServerPlayItem = view.card(view.require(record.item_id))
+        item.favorite = True
+        return item
+
+    def favorite_id(self, item_id: str, *, removing: bool = False) -> str:
+        """
+        使用合并后的规范编号，取消收藏时允许清理失效记录。
+        """
+        try:
+            return self.identity(item_id).item_id
+        except HTTPException as exc:
+            if removing and exc.status_code == 404:
+                return item_id
+            raise
+
+    def favorite_detail(self, item_id: str, _title: str | None) -> media.MediaServerItemDetail:
+        """
+        仅以当前成员可读的真实元数据创建收藏。
+        """
+        return self.identity(item_id)

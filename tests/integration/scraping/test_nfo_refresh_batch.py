@@ -78,6 +78,28 @@ def test_nfo_refresh_batch_deduplicates_and_submits_once(
     ]
 
 
+def test_nfo_refresh_batch_keeps_distinct_storage_accounts(
+    scraping_chain: ScrapingChain,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    同名同路径按存储实例分别通知，本机维持原有未指定存储的语义，跨批次仍能正确去重。
+    """
+    submit = MagicMock()
+    monkeypatch.setattr(scraping_chain, "_submit_mediaserver_refresh", submit)
+    movie = MediaInfo(title="电影", year="2026")
+    with scraping_chain._nfo_refresh_batch():
+        for account in ("local", "smb-a", "smb-b", "smb-a"):
+            folder = schemas.FileItem(path="/movies/电影", name="电影", type="dir", storage=account)
+            scraping_chain._record_nfo_refresh(folder, movie, ScrapingTarget.MOVIE)
+    submit.assert_called_once()
+    items = submit.call_args.args[0]
+    assert [item.target_storage for item in items] == [None, "smb-a", "smb-b"]
+    explicit_local = items[0].model_copy(update={"target_storage": "local"})
+    scraping_chain._enqueue_mediaserver_refresh_locked([*items, explicit_local, *items])
+    assert scraping_chain._mediaserver_refresh_pending == items
+
+
 def test_nfo_refresh_batch_skips_incomplete_or_unsupported_items(
     scraping_chain: ScrapingChain,
     monkeypatch: pytest.MonkeyPatch,

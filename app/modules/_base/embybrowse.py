@@ -5,8 +5,9 @@ Emby 系媒体服务器（Emby / Jellyfin / 极影视 / 绿联媒体库服务）
 from __future__ import annotations
 
 import hashlib
+import random
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
@@ -109,6 +110,8 @@ class EmbyBrowseConfig:
     :param is_user_token: 当前 `api_key` 本身是否为已登录的用户级访问令牌（如极影视、绿联媒体库服务）
     :param default_item_types: 未指定 item_type 时使用的上游类型列表；空值回退到 Emby 系通用默认。
         部分服务器（如绿联）不支持 BoxSet，需覆盖为不含 BoxSet 的列表，否则浏览请求返回空。
+    :param local_sort: 是否在本地做排序兜底。部分服务器（如绿联）不支持多字段排序
+        且忽略排序方向，需拉取全部候选条目后本地排序再分页。
     """
 
     host: str
@@ -124,6 +127,7 @@ class EmbyBrowseConfig:
     play_url_builder: Optional[Callable[[str], Optional[str]]] = None
     is_user_token: bool = False
     default_item_types: Optional[str] = None
+    local_sort: bool = False
 
 
 # 完播判定阈值：播放进度达到 90% 时自动触发已看标记
@@ -880,6 +884,61 @@ def emby_browse_names(
         raise MediaServerBrowseIndexUnavailable("读取媒体服务器名称页失败") from err
 
 
+def _local_sort_field_value(raw: Mapping[str, Any], sort_key: str) -> Any:
+    """
+    提取本地排序所需的原始字段值。
+
+    :param raw: 服务端原始条目字典
+    :param sort_key: 规范化排序键
+    :return: 可比较的排序值；缺少字段时返回 None
+    """
+    if sort_key == "name":
+        value = raw.get("SortName") or raw.get("Name")
+        return str(value).casefold() if isinstance(value, str) and value.strip() else None
+    if sort_key == "rating":
+        value = raw.get("CommunityRating")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+        return None
+    if sort_key == "premiere_date":
+        value = raw.get("PremiereDate")
+        return str(value) if isinstance(value, str) and value.strip() else None
+    value = raw.get("DateCreated")
+    return str(value) if isinstance(value, str) and value.strip() else None
+
+
+def _sort_local_emby_items(
+    raw_items: Sequence[Mapping[str, Any]],
+    sort_by: Optional[str],
+    sort_order: Optional[str],
+) -> list[Mapping[str, Any]]:
+    """
+    按规范化排序键与方向对原始条目做本地排序。
+
+    :param raw_items: 服务端返回的原始条目列表
+    :param sort_by: 规范化排序键
+    :param sort_order: 排序方向：asc / desc
+    :return: 排序后的副本列表；缺失排序值的条目排在有值条目之后
+    """
+    sort_key = (sort_by or "date_created").strip().casefold()
+    if sort_key == "random":
+        shuffled = list(raw_items)
+        random.shuffle(shuffled)
+        return shuffled
+    default_order = "asc" if sort_key == "name" else "desc"
+    reverse = (sort_order or default_order).strip().casefold() != "asc"
+    with_value: list[tuple[Any, Mapping[str, Any]]] = []
+    without_value: list[Mapping[str, Any]] = []
+    for raw in raw_items:
+        value = _local_sort_field_value(raw, sort_key)
+        if value is None:
+            without_value.append(raw)
+        else:
+            with_value.append((value, raw))
+    with_value.sort(key=lambda pair: pair[0], reverse=reverse)
+    return [raw for _, raw in with_value] + without_value
+
+
 def emby_browse_items(
     cfg: EmbyBrowseConfig,
     *,
@@ -918,6 +977,38 @@ def emby_browse_items(
     safe_limit = max(1, min(int(limit), 100))
 
     url = f"{cfg.host}{cfg.api_prefix}Users/{cfg.user_id}/Items"
+    if cfg.local_sort:
+        # 部分服务器（如绿联）不支持多字段排序且忽略排序方向，需拉取全部候选条目后本地排序再分页。
+        local_params = _api_params(
+            cfg,
+            {
+                **_browse_query_params(
+                    library_id=library_id, parent_id=parent_id, item_type=item_type, genre=genre, year=year,
+                    played_filter=played_filter, keyword=keyword, sort_by=sort_by, sort_order=sort_order,
+                    default_types=cfg.default_item_types,
+                ),
+                "Fields": f"{_BROWSE_FIELDS},DateCreated,SortName",
+                "EnableUserData": "true",
+            },
+        )
+        try:
+            all_raw = list(iter_emby_items(cfg.request_factory(), url, local_params))
+        except Exception as err:
+            logger.error(f"浏览 {cfg.server_type} 媒体库失败：{err}")
+            return None
+        sorted_raw = _sort_local_emby_items(all_raw, sort_by, sort_order)
+        total = len(sorted_raw)
+        page_raw = sorted_raw[safe_start:safe_start + safe_limit]
+        items = [built for raw in page_raw if isinstance(raw, Mapping) and (built := _build_browse_item(cfg, raw))]
+        next_start_index = safe_start + len(page_raw)
+        return MediaServerBrowsePage(
+            items=items,
+            total_count=total,
+            start_index=safe_start,
+            limit=safe_limit,
+            has_more=next_start_index < total,
+            next_start_index=next_start_index,
+        )
     params = _api_params(
         cfg,
         {

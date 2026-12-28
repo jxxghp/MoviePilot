@@ -14,13 +14,14 @@ from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.file import FileItemQueryResult
 
 
-def _refresh_local_paths(*paths: Path) -> None:
+def _refresh_local_paths(storage: str | None, *paths: Path) -> None:
     """
-    仅在本地文件写入成功后加载刷新入口，一次提交受影响的旧路径和新路径。
+    仅在存储操作成功后加载刷新入口，一次提交受影响的旧路径和新路径。
     """
     from app.application.localrefresh import request_local_refresh
+    from app.application.mediaserver import library_change_path
 
-    request_local_refresh(paths)
+    request_local_refresh(library_change_path(storage, path) for path in paths)
 
 
 class StorageChain(ChainBase):
@@ -50,6 +51,22 @@ class StorageChain(ChainBase):
         查询当前目录下所有目录和文件
         """
         return cast(Optional[List[_SchemaFileItem]], self.run_module("list_files", fileitem=fileitem, recursion=recursion))
+
+    @storage_module_invocation('list_files_strict')
+    def list_files_strict(self, fileitem: _SchemaFileItem) -> list[_SchemaFileItem]:
+        """
+        查询完整直接子项，只有提供方确认的空目录可以解释为没有文件。
+
+        :param fileitem: 已按精确存储实例查询的目录
+        :return: 目录直接子项，保留云盘文件标识供后续读取
+        :raises StorageQueryError: 存储未实现严格列举或返回了错误目录
+        """
+        result = self.run_module_strict("list_files_strict", fileitem=fileitem)
+        parent = result.item if isinstance(result, FileItemQueryResult) else None
+        if (not parent or parent.type != "dir" or not parent.path or parent.storage != fileitem.storage
+                or parent.path != fileitem.path or parent.children is None):
+            raise StorageQueryError("未能确认完整的目录清单")
+        return parent.children
 
     @storage_module_invocation('any_files')
     def any_files(self, fileitem: _SchemaFileItem, extensions: Optional[Sequence[str]] = None) -> Optional[bool]:
@@ -120,8 +137,8 @@ class StorageChain(ChainBase):
         :param new_name: 新文件名
         """
         uploaded = cast(Optional[_SchemaFileItem], self.run_module("upload_file", fileitem=fileitem, path=path, new_name=new_name))
-        if uploaded and uploaded.path and (uploaded.storage or fileitem.storage or "local") == "local":
-            _refresh_local_paths(Path(uploaded.path))
+        if uploaded and uploaded.path:
+            _refresh_local_paths(fileitem.storage or uploaded.storage, Path(uploaded.path))
         return uploaded
 
     @storage_module_invocation('link_file')
@@ -134,8 +151,8 @@ class StorageChain(ChainBase):
         :return: 存储实现报告的成功标记；未提供硬链接能力时返回 None
         """
         linked = cast(Optional[bool], self.run_module("link_file", fileitem=fileitem, target_file=target_file))
-        if linked and (fileitem.storage or "local") == "local":
-            _refresh_local_paths(target_file)
+        if linked:
+            _refresh_local_paths(fileitem.storage, target_file)
         return linked
 
     @storage_module_invocation('delete_file')
@@ -144,8 +161,8 @@ class StorageChain(ChainBase):
         删除文件或目录
         """
         deleted = cast(Optional[bool], self.run_module("delete_file", fileitem=fileitem))
-        if deleted and fileitem.path and (fileitem.storage or "local") == "local":
-            _refresh_local_paths(Path(fileitem.path))
+        if deleted and fileitem.path:
+            _refresh_local_paths(fileitem.storage, Path(fileitem.path))
         return deleted
 
     @storage_module_invocation('rename_file')
@@ -154,9 +171,9 @@ class StorageChain(ChainBase):
         重命名文件或目录
         """
         renamed = cast(Optional[bool], self.run_module("rename_file", fileitem=fileitem, name=name))
-        if renamed and fileitem.path and (fileitem.storage or "local") == "local":
+        if renamed and fileitem.path:
             old_path = Path(fileitem.path)
-            _refresh_local_paths(old_path, old_path.parent / name)
+            _refresh_local_paths(fileitem.storage, old_path, old_path.parent / name)
         return renamed
 
     def exists(self, fileitem: _SchemaFileItem) -> Optional[bool]:

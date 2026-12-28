@@ -373,6 +373,23 @@ class FileManagerModule(_ModuleBase):
 
         return result
 
+    def list_files_strict(self, fileitem: FileItem) -> Optional[FileItemQueryResult]:
+        """
+        委托与文件整理相同的实例严格读取目录，拒绝把部分返回解释为空目录。
+
+        :param fileitem: 已确认的目录，包含云盘的目录编号和空间编号
+        :return: 当前提供方的完整目录回执，其他提供方返回 None
+        """
+        if not self._supports_storage(fileitem.storage):
+            return None
+        operator = self.__get_storage_oper(fileitem.storage)
+        if not operator or fileitem.type != "dir" or not fileitem.path:
+            raise StorageQueryError("无法确认存储目录")
+        children = operator.list_strict(fileitem)
+        if not isinstance(children, list):
+            raise StorageQueryError("未收到完整的目录清单")
+        return FileItemQueryResult(item=fileitem.model_copy(update={"children": children}))
+
     def any_files(self, fileitem: FileItem, extensions: Optional[list[str]] = None) -> Optional[bool]:
         """
         查询目录下是否存在指定扩展名的文件或任意子项。

@@ -373,6 +373,25 @@ class Rclone(StorageBase):
             logger.error(f"【rclone】存储检查失败：{err}")
         return False
 
+    def list_strict(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
+        """校验 lsjson 的退出状态和完整列表，拒绝把命令失败解释为空目录。"""
+        if fileitem.type != "dir" or not fileitem.path:
+            raise StorageQueryError("rclone 目录无效")
+        try:
+            ret = subprocess.run(
+                [*self._command_prefix(), "lsjson", f"MP:{fileitem.path}"],
+                capture_output=True, startupinfo=self.__get_hidden_shell(),
+            )
+            if ret.returncode:
+                raise StorageQueryError("rclone 目录查询失败")
+            rows = json.loads(ret.stdout)
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise StorageQueryError("rclone 未返回目录列表")
+            parent = fileitem.path.rstrip("/") + "/"
+            return [self.__get_rcloneitem(row, parent=parent) for row in rows]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise StorageQueryError("rclone 返回的目录无效") from exc
+
     def list(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
         """
         通过 lsjson 列举远端直接子项，文件项则直接原样返回。
@@ -385,17 +404,7 @@ class Rclone(StorageBase):
         if fileitem.type == "file":
             return [fileitem]
         try:
-            ret = subprocess.run(
-                [
-                    *self._command_prefix(), 'lsjson',
-                    f'MP:{fileitem.path}'
-                ],
-                capture_output=True,
-                startupinfo=self.__get_hidden_shell()
-            )
-            if ret.returncode == 0:
-                items = json.loads(ret.stdout)
-                return [self.__get_rcloneitem(item, parent=fileitem.path) for item in items]
+            return self.list_strict(fileitem)
         except Exception as err:
             logger.error(f"【rclone】浏览文件失败：{err}")
         return []

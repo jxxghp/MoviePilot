@@ -2,6 +2,7 @@
 为当前已认证成员建立只读媒体库视图，目录快照可复用，授权与观看记录不跨请求缓存。
 """
 
+import hashlib
 import random
 import re
 import time
@@ -10,23 +11,29 @@ from collections.abc import Callable, Iterator
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from urllib.parse import urlencode
+from weakref import ReferenceType, ref
 
-from fastapi import HTTPException
+from pydantic import TypeAdapter
 
 import app.schemas.mediaserver as media
+from app.adapters.cache.localmedia import IndexCache
 from app.adapters.mediastream import _is_audio_path, _is_matching_subtitle
 from app.adapters.system import locallibrary as files
 from app.application.audio import AudioMetadataHelper
+from app.application.localrefresh import LocalScanStopped, is_local_scan_stopped, local_scan_status
 from app.application.localwatch import WatchHistory
 from app.application.mediaserver import (
+    LibraryChangePath,
     LocalPageQuery,
     MediaLibraryScope,
     MediaServerBrowseName,
+    MediaServerItemUnavailable,
     MediaServerQueryError,
     MusicMediaServerHelper,
     build_media_server_browse_index,
+    changed_storage_paths,
     current_library_scope,
 )
 from app.domain.context import MediaInfo, MusicInfo
@@ -300,7 +307,7 @@ def _music_cards(folder: files.LocalFolder, path: Path) -> list[MediaServerItemD
     :return: 可选专辑卡片及可播放曲目
     """
     relative = path.relative_to(folder.root)
-    tags = AudioMetadataHelper.read_tags(path)
+    tags = AudioMetadataHelper.read_tags(path) if folder.storage == "local" else None
     meta = tags.apply_path_context(relative) if tags else AudioMetadataHelper.read_filename(relative)
     artist = next(iter(meta.artists), None) or meta.album_artist
     album_artist = meta.album_artist or artist
@@ -328,6 +335,15 @@ def _music_cards(folder: files.LocalFolder, path: Path) -> list[MediaServerItemD
     return cards
 
 
+def _image_links(key: str, poster: bool, backdrop: bool, thumb: bool) -> dict[str, str]:
+    """仅生成带条目标识的受控图片链接，不把文件系统路径写入公共卡片。"""
+    return {
+        field: "/api/v1/mediaserver/chapter-image?" + urlencode({"server": SERVER, "itemid": key, "index": number})
+        for field, number, present in (("poster", -1, poster), ("backdrop", -2, backdrop), ("thumb", -3, thumb))
+        if present
+    }
+
+
 class _Cards:
     """
     一层目录的卡片与版本。独立保留原始卡片，避免聚合季集数量或用户状态时污染下一轮。
@@ -352,15 +368,11 @@ class _Cards:
         self.backdrop_art: dict[str, Path] = {}
         self.thumb_art: dict[str, Path] = {}
         for path, modified in videos.items():
-            if not sidecars and not files.contained(folder.root, path):
+            if not sidecars and (folder.storage != "local" or not files.contained(folder.root, path)):
                 continue
-            description = path
-            if (path.suffix.lower() == ".m2ts" and path.parent.name.upper() == "STREAM"
-                    and path.parent.parent.name.upper() == "BDMV" and path.parents[2].is_relative_to(folder.root)):
-                disc = path.parents[2]
-                description = disc / (disc.name + ".m2ts")
+            description = self._description_path(folder.root, path)
             if _is_audio_path(path):
-                if not music_enabled() or not files.contained(folder.root, path):
+                if not music_enabled() or (folder.storage == "local" and not files.contained(folder.root, path)):
                     continue
                 cards = _music_cards(folder, path)
             else:
@@ -383,8 +395,19 @@ class _Cards:
                         self.thumb_art[card.item_id] = thumb
                 self.updated[card.item_id] = max(modified, self.updated.get(card.item_id, 0))
             versions = self.paths.setdefault(cards[-1].item_id, {})
-            versions[files.identity(folder.id, str(path.relative_to(folder.root)))] = path
+            versions[folder.version_id(path)] = path
+        for key, card in self.items.items():
+            for field, link in _image_links(key, key in self.art, key in self.backdrop_art, key in self.thumb_art).items():
+                setattr(card, field, link)
 
+    @staticmethod
+    def _description_path(root: Path, path: Path) -> Path:
+        """蓝光主片按光盘目录匹配同名元数据和图片，保留实际播放文件路径。"""
+        if (path.suffix.lower() == ".m2ts" and path.parent.name.upper() == "STREAM"
+                and path.parent.parent.name.upper() == "BDMV" and path.parents[2].is_relative_to(root)):
+            disc = path.parents[2]
+            return disc / (disc.name + ".m2ts")
+        return path
 
     def _identify_series(self, cards: list[media.MediaServerItemDetail], ambiguous: frozenset[str]) -> None:
         """
@@ -419,6 +442,9 @@ class _Index:
         :param ambiguous: 需要按整剧编号区分的同名作品
         """
         self.fingerprint = ""
+        self.deferred: _LibraryIndex | None = None
+        self.groups: dict[Path, _Cards] = {}
+        self.directories: dict[Path, files.DirectorySnapshot] = {}
         self.descendants: dict[str, list[str]] = defaultdict(list)
         self.ambiguous = ambiguous
         self.aliases: dict[str, str] = {}
@@ -441,15 +467,6 @@ class _Index:
                 parent.child_count = (parent.child_count or 0) + 1
                 if item.item_type == "Season":
                     parent.season_count = parent.child_count
-            if item.item_id in self.art:
-                item.poster = "/api/v1/mediaserver/chapter-image?" + urlencode(
-                    {"server": SERVER, "itemid": item.item_id, "index": -1})
-            if item.item_id in self.backdrop_art:
-                item.backdrop = "/api/v1/mediaserver/chapter-image?" + urlencode(
-                    {"server": SERVER, "itemid": item.item_id, "index": -2})
-            if item.item_id in self.thumb_art:
-                item.thumb = "/api/v1/mediaserver/chapter-image?" + urlencode(
-                    {"server": SERVER, "itemid": item.item_id, "index": -3})
 
     def restricted(self, folder: files.LocalFolder, ratings: list[str], item_id: str | None) -> "_Index":
         """
@@ -466,6 +483,23 @@ class _Index:
             return _Index({})
         candidates = (self.paths[item_id],) if item_id in self.paths else self.paths.values()
         videos: dict[Path, int] = {}
+        if folder.storage != "local":
+            tree = files.folder_tree(folder)
+            directories = tree.read(0)
+            sidecars = files.Sidecars(folder.root, directories)
+            for versions in candidates:
+                for path in versions.values():
+                    entry = directories.get(path.parent)
+                    if not entry or path not in entry.videos:
+                        continue
+                    nfo = path.with_suffix(".nfo")
+                    tags = sidecars.get(nfo) or {}
+                    if tags.get("mpaa", "").casefold() not in allowed:
+                        continue
+                    if item_id and not files.verify_storage_rating(folder, nfo, allowed):
+                        continue
+                    videos[path] = entry.videos[path]
+            return _Index({folder.root: _Cards(folder, videos, sidecars, self.ambiguous)}, self.ambiguous)
         for versions in candidates:
             for path in versions.values():
                 if files.rating_allowed(folder.root, path, allowed):
@@ -485,7 +519,15 @@ class _Index:
             self.aliases[legacy] = current if self.aliases.get(legacy, current) == current else ""
         for key, item in group.items.items():
             if key not in self.items:
-                self.items[key] = item.model_copy()
+                # 叶节点不累加子项数，直接复用原卡。仅父节点和从其他版本补图的条目需要副本。
+                self.items[key] = item if item.can_play else item.model_copy()
+            else:
+                first = self.items[key]
+                extra = _image_links(key, key in group.art and not first.poster,
+                                     key in group.backdrop_art and not first.backdrop,
+                                     key in group.thumb_art and not first.thumb)
+                if extra:
+                    self.items[key] = first.model_copy(update=extra)
             self.updated[key] = max(group.updated[key], self.updated.get(key, 0))
             if key in group.art:
                 self.art.setdefault(key, group.art[key])
@@ -495,6 +537,122 @@ class _Index:
                 self.thumb_art.setdefault(key, group.thumb_art[key])
             if key in group.paths:
                 self.paths.setdefault(key, {}).update(group.paths[key])
+
+
+# 分块只保存成员进度填充前的展示字段及根目录内相对路径。不要把整个用户视图序列化。
+_CardRow = tuple[MediaServerItemDetail, int, dict[str, str], str, str, str, list[str]]
+_CARD_ROWS = TypeAdapter(list[_CardRow])
+_CARD_BLOCK = 128
+
+
+class _CardPages:
+    """
+    进程只保留条目到分块的定位表，媒体详情、文件路径和简介由宿主缓存按需提供。
+    """
+
+    def __init__(self, folder: files.LocalFolder, snapshot: _Index, slot: int):
+        """
+        仅为已完整生成的只读快照建立定位表，交替写入两个位置，避免影响并发中的旧读者。
+
+        :param folder: 不含成员信息的库标识
+        :param snapshot: 未绑定用户的索引
+        :param slot: 本次发布使用的缓存位置
+        """
+        self.slot = slot
+        self.root = folder.root
+        self.fingerprint = snapshot.fingerprint
+        self.aliases = snapshot.aliases
+        self.ambiguous = snapshot.ambiguous
+        self._lookup: dict[str, int] = {}
+        self._children: dict[str, set[int]] = defaultdict(set)
+        self._blocks: list[tuple[IndexCache, bytes]] = []
+        self._key = files.identity("cards-v1", folder.root_key(), folder.id, folder.merge_group, music_enabled(), slot)
+
+    def _row(self, snapshot: _Index, key: str) -> _CardRow:
+        """
+        只编码这一版索引的文件和图片，保留跨目录合并前的别名供观看记录迁移。
+
+        :param snapshot: 当前只读快照
+        :param key: 条目标识
+        :return: 一行可重新验证类型的缓存数据
+        """
+        def relative(paths: dict[str, Path]) -> str:
+            """
+            将属于此库的图片转换为相对路径，缺失时保留空值。
+            """
+            return str(paths[key].relative_to(self.root)) if key in paths else ""
+
+        paths = {version: str(path.relative_to(self.root)) for version, path in snapshot.paths.get(key, {}).items()}
+        return (snapshot.items[key], snapshot.updated[key], paths, relative(snapshot.art),
+                relative(snapshot.backdrop_art), relative(snapshot.thumb_art), snapshot.previous.get(key, []))
+
+    def publish(self, snapshot: _Index) -> bool:
+        """
+        逐块保存并在内存保留内容摘要。写入中断的分块不得用于下一次请求。
+
+        :param snapshot: 已验证的完整快照
+        :return: 是否完整发布
+        """
+        rows: list[_CardRow] = []
+        for number, (key, item) in enumerate(snapshot.items.items(), 1):
+            block = len(self._blocks)
+            self._lookup[key] = block
+            if item.parent_id:
+                self._children[item.series_id or item.parent_id].add(block)
+            rows.append(self._row(snapshot, key))
+            if len(rows) == _CARD_BLOCK or number == len(snapshot.items):
+                data = _CARD_ROWS.dump_json(rows, exclude_defaults=True)
+                cache = files.index_cache(self.root, f"{self._key}-{block}")
+                if not cache.write(data):
+                    return False
+                self._blocks.append((cache, hashlib.sha256(data).digest()))
+                rows.clear()
+        return True
+
+    def _select(self, keys: tuple[str, ...] | None) -> list[int]:
+        """
+        播放只读目标所在块。整剧和专辑连同下级条目一起装载，避免逐集请求。
+        """
+        if keys is None:
+            return list(range(len(self._blocks)))
+        selected: set[int] = set()
+        for key in keys:
+            target = self.aliases.get(key) or key
+            if target in self._lookup:
+                selected.add(self._lookup[target])
+                selected.update(self._children.get(target, ()))
+        return sorted(selected)
+
+    def read(self, keys: tuple[str, ...] | None) -> _Index | None:
+        """
+        按首次发布时的摘要校验每个分块，只接受当前进程从已授权目录构建的字节。
+
+        :param keys: 所需角色无关的条目集合，空元组只读取指纹，省略时恢复全部
+        :return: 所需快照，任一分块丢失或损坏时整次未命中
+        """
+        snapshot = _Index({}, self.ambiguous)
+        snapshot.fingerprint = self.fingerprint
+        snapshot.aliases = self.aliases
+        for block in self._select(keys):
+            cache, digest = self._blocks[block]
+            data = cache.read()
+            if not data or hashlib.sha256(data).digest() != digest:
+                return None
+            for item, updated, paths, art, backdrop, thumb, previous in _CARD_ROWS.validate_json(data):
+                key = item.item_id
+                snapshot.items[key] = item
+                snapshot.updated[key] = updated
+                if previous:
+                    snapshot.previous[key] = previous
+                if paths:
+                    snapshot.paths[key] = {version: self.root / path for version, path in paths.items()}
+                if item.parent_id:
+                    snapshot.descendants[item.series_id or item.parent_id].append(key)
+                for target, filename in ((snapshot.art, art), (snapshot.backdrop_art, backdrop),
+                                         (snapshot.thumb_art, thumb)):
+                    if filename:
+                        target[key] = self.root / filename
+        return snapshot
 
 
 class _LibraryIndex:
@@ -510,23 +668,25 @@ class _LibraryIndex:
         """
         self._folder = folder
         self._lock = Lock()
-        self._directories: dict[Path, files.DirectorySnapshot] = {}
-        self._groups: dict[Path, _Cards] = {}
-        self._snapshot = _Index({})
+        self._version: object | None = None
+        self._active: ReferenceType[_Index] | None = None
+        self._pages: _CardPages | None = None
 
-    def _reuse(self, path: Path, directories: dict[Path, files.DirectorySnapshot]) -> bool:
+    @staticmethod
+    def _reuse(previous: _Index, path: Path, directories: dict[Path, files.DirectorySnapshot]) -> bool:
         """
         剧集海报可以来自父级目录，父级新增或删除海报时也需要更新子级卡片。
 
+        :param previous: 其他在途请求仍持有的上一代快照
         :param path: 当前目录
         :param directories: 本次扫描结果
         :return: 当前层是否可以沿用上次的卡片
         """
-        if self._directories.get(path) is not directories[path]:
+        if path not in previous.groups or previous.directories.get(path) != directories[path]:
             return False
         if path.name.upper() == "STREAM" and path.parent.name.upper() == "BDMV":
-            return self._directories.get(path.parent.parent) is directories.get(path.parent.parent)
-        old_parent = self._directories.get(path.parent)
+            return previous.directories.get(path.parent.parent) is directories.get(path.parent.parent)
+        old_parent = previous.directories.get(path.parent)
         parent = directories.get(path.parent)
         return old_parent is parent or bool(
             old_parent and parent and all(old_parent.sidecars.get(name) == parent.sidecars.get(name)
@@ -555,35 +715,100 @@ class _LibraryIndex:
         }
         return _Index(separated, ambiguous)
 
-    def read(self, generation: int) -> _Index:
+    def published(self, keys: tuple[str, ...] | None = None) -> _Index | None:
         """
-        未变化时直接返回快照。仅重建发生变化的目录，不依赖请求用户。
+        校准期间不等扫描锁。只有同一授权根目录仍然可读时才可取出旧卡片。
+
+        :param keys: 本次所需条目，缺省时取出全部
+        :return: 活跃请求正在使用的完整索引，或从缓存恢复的只读卡片
+        """
+        if not files.folder_tree(self._folder).readable():
+            return None
+        active = self._active() if self._active else None
+        if active is not None:
+            return active
+        pages = self._pages
+        snapshot = pages.read(keys) if pages else None
+        if snapshot and keys == ():
+            snapshot.deferred = self
+        return snapshot
+
+    def read(self, generation: int, progress: Callable[[float, str], None] | None = None,
+             keys: tuple[str, ...] | None = None) -> _Index:
+        """
+        目录未变化时只取目标所在分块。进程不持有完整卡片，缺片时从经核验的目录重新构建。
 
         :param generation: 单调时钟的分钟数
-        :return: 与该目录树对应的汇总
+        :param progress: 当次任务的描述文件和卡片构建进度
+        :param keys: 本次实际请求的条目标识
+        :return: 当前完整索引或所需条目所在的只读分块
         """
         with self._lock:
-            directories = files.scan(self._folder.root).read(generation)
-            if directories is not self._directories:
-                sidecars = files.Sidecars(self._folder.root, directories)
-                groups = {
-                    path: self._groups[path] if self._reuse(path, directories)
-                    else _Cards(self._folder, entry.videos, sidecars)
-                    for path, entry in directories.items() if entry.videos
-                }
-                self._snapshot = self._combine(groups, sidecars)
-                self._snapshot.fingerprint = files.identity(
-                    "page-v2", music_enabled(), str(self._folder.root), self._folder.merge_group,
-                    [(str(path), entry.stamp, sorted((p.name, modified) for p, modified in entry.videos.items()),
-                      sorted(entry.sidecars.items())) for path, entry in sorted(directories.items())],
+            tree = files.folder_tree(self._folder)
+            if self._version is tree.version(generation):
+                cached = self.published(keys)
+                if cached is not None:
+                    if keys is None:
+                        self._active = ref(cached)
+                    return cached
+            version, directories = tree.snapshot(generation)
+            if not directories or not tree.readable():
+                raise OSError("未能读取完整目录")
+            try:
+                snapshot = self._build(directories, progress)
+                pages = _CardPages(self._folder, snapshot, 1 - self._pages.slot if self._pages else 0)
+                self._pages = pages if pages.publish(snapshot) else None
+                self._active = ref(snapshot)
+                self._version = version
+                return snapshot
+            finally:
+                tree.release(directories)
+
+    def _build(self, directories: dict[Path, files.DirectorySnapshot],
+               progress: Callable[[float, str], None] | None) -> _Index:
+        """
+        按目录创建共享卡片，只有在途视图可以复用上一代未变化的卡片对象。
+
+        :param directories: 当前验证过的目录清单
+        :param progress: 同步任务进度回调
+        :return: 尚未写入成员历史的完整快照
+        """
+        def metadata_progress(done: int, total: int) -> None:
+            """
+            仅报告读取数量，不公开目录或文件路径。
+            """
+            if progress and is_local_scan_stopped():
+                raise LocalScanStopped()
+            if progress:
+                progress(0.6 * done / total, f"读取元数据（{done}/{total}）")
+
+        previous = self._active() if self._active else None
+        sidecars = files.Sidecars(self._folder.root, directories, progress=metadata_progress)
+        groups = {}
+        for number, (path, entry) in enumerate(directories.items(), 1):
+            if progress and is_local_scan_stopped():
+                raise LocalScanStopped()
+            if entry.videos:
+                groups[path] = previous.groups[path] if previous and self._reuse(previous, path, directories) else _Cards(
+                    self._folder, entry.videos, sidecars,
                 )
-                self._groups = groups
-                self._directories = directories
-            return self._snapshot
+            if progress and (number % 128 == 0 or number == len(directories)):
+                progress(0.6 + 0.4 * number / len(directories), f"整理条目（{number}/{len(directories)}）")
+        snapshot = self._combine(groups, sidecars)
+        del sidecars
+        snapshot.fingerprint = files.identity(
+            "page-v2", music_enabled(), self._folder.root_key(), self._folder.merge_group,
+            [(str(path), entry.stamp, sorted((p.name, modified) for p, modified in entry.videos.items()),
+              sorted(entry.sidecars.items())) for path, entry in sorted(directories.items())],
+        )
+        snapshot.groups = groups
+        snapshot.directories = directories
+        return snapshot
 
 
 @lru_cache(maxsize=12)
-def _index(library_id: str, root: Path, merge_group: str = "", version: int = 0) -> _LibraryIndex:
+def _index(library_id: str, root: Path, merge_group: str = "", version: int = 0,
+           storage: str = "local", storage_type: str = "") -> _LibraryIndex:
     """
     同一路径可配置为不同媒体库，每个库独立生成条目标识和版本标识。
 
@@ -594,7 +819,8 @@ def _index(library_id: str, root: Path, merge_group: str = "", version: int = 0)
     :return: 该库的增量索引
     """
     del version
-    return _LibraryIndex(files.LocalFolder(id=library_id, name=library_id, root=root, merge_group=merge_group))
+    return _LibraryIndex(files.LocalFolder(id=library_id, name=library_id, root=root, merge_group=merge_group,
+                                           storage=storage, storage_type=storage_type))
 
 
 class LocalLibrary:
@@ -614,6 +840,7 @@ class LocalLibrary:
         :param _job_folders: 仅后台模块传入的已验证目录，不读取成员记录
         :param page_reader: 仅在用户列表分页时提供，查出本页编号后再装入观看状态
         """
+        self._readonly = _job_folders is not None and not any(folder.merge_group for folder in _job_folders)
         self.burns: dict[str, files.BurnTrack] = {}
         self.history = WatchHistory(getattr(user, "username", None) or "")
         member = getattr(user, "sub", None)
@@ -630,16 +857,42 @@ class LocalLibrary:
         self.art: dict[str, Path] = {}
         self.backdrop_art: dict[str, Path] = {}
         self.thumb_art: dict[str, Path] = {}
-        self.poster_roots: dict[str, Path] = {}
-        self.backdrop_roots: dict[str, Path] = {}
-        self.thumb_roots: dict[str, Path] = {}
+        self.poster_folders: dict[str, files.LocalFolder] = {}
+        self.backdrop_folders: dict[str, files.LocalFolder] = {}
+        self.thumb_folders: dict[str, files.LocalFolder] = {}
         self.membership: dict[str, set[str]] = {}
         self.sources: dict[str, files.LocalFolder] = {}
         self._ratings: dict[str, list[str]] = {}
         generation = int(time.monotonic() // 60)
-        config_version = 2 * files.settings_version() + int(music_enabled())
-        snapshots = [(folder, _index(folder.id, folder.root, folder.merge_group, config_version).read(generation))
-                     for folder in self.folders]
+        # 成员、库名和播放选项逐请求复核，不能让每次保存设置都常驻一份旧的整库索引。
+        config_version = int(music_enabled())
+        snapshots = []
+        scope = current_library_scope()
+        report = scope.progress if scope and scope.background and scope.refresh else None
+        self._index_states: dict[str, Literal["indexing", "offline"]] = {}
+        status = local_scan_status()
+        scanning = not report and status.state in {"running", "queued"}
+        wanted = (item_id,) if item_id else () if page_reader else None
+        for number, folder in enumerate(self.folders):
+            def building(fraction: float, text: str, offset: int = number, name: str = folder.name) -> None:
+                """把元数据和条目构建进度按分库合并到一次任务内。"""
+                if report:
+                    report(value=35 + 45 * (offset + fraction) / len(self.folders), text=f"{name} · {text}")
+
+            index = _index(folder.id, folder.root, folder.merge_group, config_version, folder.storage, folder.storage_type)
+            try:
+                if scanning and (not status.library_id or status.library_id == folder.id):
+                    snapshot = index.published(wanted)
+                    if snapshot is None:
+                        self._index_states[folder.id] = "indexing"
+                        continue
+                else:
+                    snapshot = index.read(generation, building if report else None, wanted)
+                snapshots.append((folder, snapshot))
+            except OSError as exc:
+                if report:
+                    raise MediaServerQueryError("媒体库目录不可用，请检查存储连接或挂载") from exc
+                self._index_states[folder.id] = "offline"
         self.revisions = {folder.id: snapshot.fingerprint for folder, snapshot in snapshots}
         self._page_reader = page_reader
         self._snapshots = snapshots
@@ -652,7 +905,7 @@ class LocalLibrary:
         """
         按当前登录账号装载完整授权视图，兼容未同步、分级筛选与合并版本的场景。
         """
-        snapshots = self._snapshots
+        snapshots = self._resolve_pages(self._snapshots, None)
         member, administrator = self._member, self._administrator
         target = next((index.aliases[item_id] for _, index in snapshots
                        if item_id and index.aliases.get(item_id)), item_id)
@@ -683,21 +936,25 @@ class LocalLibrary:
                 self.aliases.update(dict.fromkeys(previous, key))
                 self.history.previous.setdefault(key, []).extend(previous)
             if key not in self.items:
-                self.items[key] = snapshot.items[key].model_copy()
+                # 扫描与查重不填入成员进度，未合并的库共享只读卡片，避免常驻第三份全库对象。
+                self.items[key] = snapshot.items[key] if self._readonly else snapshot.items[key].model_copy()
                 self.locations[key] = folder
             self.updated[key] = max(snapshot.updated[key], self.updated.get(key, 0))
             if key in snapshot.art and key not in self.art:
                 self.art[key] = snapshot.art[key]
-                self.poster_roots[key] = folder.root
-                self.items[key].poster = snapshot.items[key].poster
+                self.poster_folders[key] = folder
+                if not self._readonly:
+                    self.items[key].poster = snapshot.items[key].poster
             if key in snapshot.backdrop_art and key not in self.backdrop_art:
                 self.backdrop_art[key] = snapshot.backdrop_art[key]
-                self.backdrop_roots[key] = folder.root
-                self.items[key].backdrop = snapshot.items[key].backdrop
+                self.backdrop_folders[key] = folder
+                if not self._readonly:
+                    self.items[key].backdrop = snapshot.items[key].backdrop
             if key in snapshot.thumb_art and key not in self.thumb_art:
                 self.thumb_art[key] = snapshot.thumb_art[key]
-                self.thumb_roots[key] = folder.root
-                self.items[key].thumb = snapshot.items[key].thumb
+                self.thumb_folders[key] = folder
+                if not self._readonly:
+                    self.items[key].thumb = snapshot.items[key].thumb
             if key in snapshot.paths:
                 self.paths.setdefault(key, {}).update(snapshot.paths[key])
                 self.sources.update(dict.fromkeys(snapshot.paths[key], folder))
@@ -734,6 +991,12 @@ class LocalLibrary:
         :return: 是否允许读取
         """
         ratings = self._ratings.get(folder.id)
+        if folder.storage != "local":
+            if not music_enabled() and _is_audio_path(path):
+                return False
+            return files.storage_contains(folder, path) and (ratings is None or files.verify_storage_rating(
+                folder, path.with_suffix(".nfo"), {value.strip().casefold() for value in ratings if value.strip()},
+            ))
         return ((music_enabled() or not _is_audio_path(path)) and files.contained(folder.root, path)
                 and path in files.inventory(folder.root)
                 and (ratings is None or files.rating_allowed(folder.root, path,
@@ -821,7 +1084,7 @@ class LocalLibrary:
         if item_id not in self.items:
             item_id = self.aliases.get(item_id, item_id)
         if item_id not in self.items:
-            raise HTTPException(404, "媒体条目不可用")
+            raise MediaServerItemUnavailable("媒体条目不可用")
         return self.items[item_id]
 
     def detail(self, item_id: str) -> media.MediaServerItemDetail:
@@ -832,22 +1095,39 @@ class LocalLibrary:
         :return: 包含当前所有可用版本的详情
         """
         item = self.require(item_id)
+        if self._readonly:
+            item = item.model_copy()
         item_id = item.item_id
         item.media_sources = []
         for key, path in self.paths.get(item_id, {}).items():
             folder = self.source_folder(key)
-            if files.contained(folder.root, path):
+            if folder.storage != "local":
+                try:
+                    directory = folder.remote
+                    if directory is None:
+                        continue
+                    remote_item = directory.get(path)
+                    original_source = media.MediaServerMediaSource(
+                        id=key, name=path.stem, container=path.suffix[1:].lower(), size=remote_item.size,
+                        duration_ms=item.duration_ms,
+                    )
+                except OSError:
+                    continue
+            elif files.contained(folder.root, path):
                 original_source = files.source(path, key)
-                if len(self.membership[item_id]) > 1:
-                    original_source.name = f"{folder.name} · {original_source.name or path.stem}"
                 if item.item_type == "Episode":
                     files.apply_detected_chapters(path, original_source)
-                item.media_sources.append(original_source)
+            else:
+                continue
+            if len(self.membership[item_id]) > 1:
+                original_source.name = f"{folder.name} · {original_source.name or path.stem}"
+            item.media_sources.append(original_source)
         if item.media_sources:
             item.duration_ms = item.media_sources[0].duration_ms or item.duration_ms
             item.chapters = item.media_sources[0].chapters
             for original in list(item.media_sources):
-                if item.item_type != "Audio" and self.source_folder(original.id).convert:
+                owner = self.source_folder(original.id)
+                if item.item_type != "Audio" and owner.storage == "local" and owner.convert:
                     for profile in self._profiles(item_id, original):
                         profile.name = f"{profile.name} · {original.name}"
                         item.media_sources.append(profile)
@@ -895,15 +1175,16 @@ class LocalLibrary:
             key = version.split("_", 1)[0]
             path = self.paths.get(item_id, {}).get(key)
             if path is None:
-                raise HTTPException(404, "媒体版本不可用")
+                raise MediaServerItemUnavailable("媒体版本不可用")
             self.paths[item_id] = {key: path}
         for source in self.detail(item_id).media_sources:
             if version and version != source.id:
                 continue
             path = self.paths[item_id][source.id.split("_", 1)[0]]
-            if files.contained(self.source_folder(source.id).root, path):
+            folder = self.source_folder(source.id)
+            if folder.storage != "local" or files.contained(folder.root, path):
                 return path, source
-        raise HTTPException(404, "媒体版本不可用")
+        raise MediaServerItemUnavailable("媒体版本不可用")
 
     def libraries(self) -> list[media.MediaServerLibrary]:
         """
@@ -917,7 +1198,8 @@ class LocalLibrary:
                     and folder.id in self.membership[item.item_id]]
             result.append(media.MediaServerLibrary(
                 id=folder.id, item_id=folder.id, server=SERVER, server_type=_TYPE,
-                name=folder.name, type="mixed", item_count=len(rows),
+                name=folder.name, type="mixed", item_count=None if folder.id in self._index_states else len(rows),
+                index_state=self._index_states.get(folder.id),
                 image_list=[item.poster for item in rows if item.poster][:4],
             ))
         return result
@@ -1047,6 +1329,24 @@ class LocalLibrary:
         """
         return self.libraries()
 
+    @staticmethod
+    def _resolve_pages(selected: list[tuple[files.LocalFolder, _Index]],
+                       keys: tuple[str, ...] | None) -> list[tuple[files.LocalFolder, _Index]]:
+        """
+        数据库选出编号后再读取对应卡片，分级或非分页查询沿用原来的完整视图。
+
+        :param selected: 本人可见分库及本次请求取得的指纹
+        :param keys: 数据库本页实际返回的条目，空值表示完整视图
+        :return: 仅限已选分库的可用快照
+        """
+        result = []
+        for folder, index in selected:
+            if index.deferred:
+                reader = index.deferred
+                index = reader.published(keys) or reader.read(int(time.monotonic() // 60), keys=keys)
+            result.append((folder, index))
+        return result
+
     def _indexed_page(self, offset: int, limit: int, query: dict[str, Any]) -> media.MediaServerBrowsePage | None:
         """
         目录指纹、分级或合并规则不允许复用数据库时交给普通视图。数据库只决定本页编号，
@@ -1074,6 +1374,10 @@ class LocalLibrary:
         if page is None:
             return None
         keys, total = page
+        resolved = self._resolve_pages(selected, tuple(keys))
+        if any(old.fingerprint != current.fingerprint for (_, old), (_, current) in zip(selected, resolved)):
+            return None
+        selected = resolved
         owners = {key: (folder, index) for folder, index in selected for key in keys if key in index.items}
         if len(owners) != len(keys) or any(index.items[key].parent_id for key, (_, index) in owners.items()):
             return None
@@ -1102,9 +1406,17 @@ class LocalLibrary:
         """
         以同一成员和筛选条件生成名称跳转位置，不能跨账号复用。
         """
+        return build_media_server_browse_index([self.browse_names(query)], lambda _: {})
+
+    def browse_names(self, query: media.MediaServerBrowseIndexQuery) -> list[MediaServerBrowseName]:
+        """
+        名称索引与海报页采用相同的过滤和排序，位置从零开始。
+
+        :param query: 成员请求中的分库、筛选条件与排序方向
+        :return: 有权访问的作品及其列表位置
+        """
         rows = self.browse(offset=0, limit=len(self.items), sort_by="name", **query.model_dump()).items
-        names = [MediaServerBrowseName(i, row.item_id, row.title, row.item_type) for i, row in enumerate(rows)]
-        return build_media_server_browse_index([names], lambda _: {})
+        return [MediaServerBrowseName(i, row.item_id, row.title, row.item_type) for i, row in enumerate(rows)]
 
     def filter_options(self, *, library_id: str | None, **_options: Any) -> media.MediaServerFilterOptions:
         """
@@ -1169,7 +1481,8 @@ class LocalCatalog:
         """
         self.scope = scope
         self._view: Optional[LocalLibrary] = None
-        self.configured = files.settings_present()
+        self.configured = False
+        self.clear_empty = False
         self._scans: list[Any] = []
         self.episodes: dict[str, dict[int, dict[int, str]]] = defaultdict(dict)
         self.versions: dict[str, list[str]] = defaultdict(list)
@@ -1179,18 +1492,21 @@ class LocalCatalog:
             if scope.background:
                 settings = files.library_settings({})
                 self.revision = settings.revision
-                self.folders = settings.folders
-                if scope.library_id:
+                self.configured = settings.active
+                self.folders = settings.folders if settings.active else []
+                # 唯一清理路径是管理员明确移除全部目录后执行的全量同步，禁用现有库不能触发清库。
+                self.clear_empty = bool(scope.refresh and not scope.library_id and not settings.folders
+                                        and files.settings_file_exists())
+                if self.folders and scope.library_id:
                     target = next((f for f in self.folders if f.id == scope.library_id), None)
                     if not target:
                         raise ValueError("指定媒体库不存在")
                     self.folders = [f for f in self.folders if f.id == target.id or
                                     (target.merge_group and f.merge_group == target.merge_group)]
-                if any(not f.root.is_absolute() or f.root.parent == f.root or f.root.resolve() != f.root
-                       for f in self.folders):
+                if any(not f.valid_root() for f in self.folders):
                     raise ValueError("目录无效")
             elif scope.member:
-                self.folders = files.folders(scope.member.sub, scope.member.super_user is True)
+                self.configured, self.folders = files.member_folders(scope.member.sub, scope.member.super_user is True)
             else:
                 self.folders = []
         except (OSError, ValueError, RuntimeError) as exc:
@@ -1204,28 +1520,44 @@ class LocalCatalog:
         if current_library_scope() is not self.scope:
             raise MediaServerQueryError("本地媒体库授权已失效")
         if self._view is None:
-            self._scans = [files.scan(root) for root in dict.fromkeys(f.root for f in self.folders)]
+            try:
+                owners = {files.folder_tree(folder): folder for folder in self.folders}
+                self._scans = list(owners)
+            except OSError as exc:
+                raise MediaServerQueryError("本地媒体库存储不可用") from exc
             if self.scope.refresh:
                 try:
-                    for scan in self._scans:
-                        scan.refresh(calibrate=not self.scope.changed_paths, changed_paths=self.scope.changed_paths)
+                    for number, scan in enumerate(self._scans):
+                        def enumerated(count: int, offset: int = number) -> None:
+                            """枚举前未知总量，仅报告已检查数量，分库完成才推进阶段百分比。"""
+                            if self.scope.progress:
+                                self.scope.progress(value=1 + 34 * offset / len(self._scans),
+                                                    text=f"检查目录（{offset + 1}/{len(self._scans)}），已检查 {count} 个目录")
+
+                        enumerated(0)
+                        owner = owners[scan]
+                        dirty = changed_storage_paths(self.scope.changed_paths, owner.storage)
+                        if self.scope.changed_paths and not any(path.is_relative_to(owner.root) for path in dirty):
+                            # 同组合并只需复用未受影响分库的授权快照。
+                            continue
+                        scan.refresh(calibrate=not dirty, changed_paths=dirty, progress=enumerated)
                 except OSError as exc:
                     raise MediaServerQueryError("本地媒体库扫描未完成") from exc
             view = LocalLibrary(self.scope.member, history=False,
                                 _job_folders=self.folders if self.scope.background else None)
-            if any(not scan.confirmed() for scan in self._scans):
-                raise MediaServerQueryError("本地媒体库目录离线或尚未完成扫描")
+            if self.scope.refresh and any(not scan.confirmed() for scan in self._scans):
+                raise MediaServerQueryError("媒体库目录未能完整核对，请检查存储连接或挂载")
             self._build(view)
             self._view = view
         return self._view
 
-    def affected_libraries(self, paths: set[Path]) -> list[str]:
+    def affected_libraries(self, paths: set[LibraryChangePath]) -> list[str]:
         """
         使用已配置的根目录定位事件所属分库。同组合并库只需发起一次同步。
         """
         groups: dict[tuple[str, str], str] = {}
         for folder in self.folders:
-            if any(path.is_relative_to(folder.root) for path in paths):
+            if any(path.is_relative_to(folder.root) for path in changed_storage_paths(paths, folder.storage)):
                 key = ("group", folder.merge_group) if folder.merge_group else ("library", folder.id)
                 groups.setdefault(key, folder.id)
         return list(groups.values())
@@ -1267,7 +1599,7 @@ class LocalCatalog:
                 "versions": [*sorted(self.versions[key])], "title": row.title.casefold(),
                 "original": (row.original_title or "").casefold(), "premiere": row.premiere_date or str(row.year or ""),
                 "rating": row.rating or 0.0, "genres": [*row.genres],
-                "root": files.identity(str(view.locations[key].root), view.locations[key].merge_group),
+                "root": files.identity(view.locations[key].root_key(), view.locations[key].merge_group),
             }
         if row.media_type == MediaType.MUSIC.value:
             note = dict(note or {}, artist=row.artist, album=row.album, song_count=row.child_count)
@@ -1334,10 +1666,18 @@ class LocalCatalog:
                 return ExistMediaInfo(type=MediaType.MUSIC, server=SERVER, server_type="local", itemid=key)
         return None
 
-    def exists(self, media: MediaInfo | MusicInfo) -> Optional[ExistMediaInfo]:
+    def exists(self, media: MediaInfo | MusicInfo, *, strict: bool = True) -> Optional[ExistMediaInfo]:
         """
-        同一来源的多个目录取季集并集，返回可跳转的首个授权作品。
+        同一来源的多个目录取季集并集。严格补缺需核对所有来源，日常浏览可复用已发布快照。
         """
+        if strict:
+            view = self.view
+            status = local_scan_status()
+            if (status.state in {"running", "queued"} and
+                    (not status.library_id or any(folder.id == status.library_id for folder in self.folders))):
+                raise MediaServerQueryError("媒体库索引正在更新，暂缓判断缺失")
+            if len(view.revisions) != len(self.folders) or any(not scan.confirmed() for scan in self._scans):
+                raise MediaServerQueryError("媒体库目录未能完整核对，请检查存储连接或挂载")
         if isinstance(media, MusicInfo):
             return self._match_music(media)
         if not isinstance(media, MediaInfo) or media.type not in (MediaType.MOVIE, MediaType.TV):

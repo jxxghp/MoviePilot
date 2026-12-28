@@ -307,3 +307,154 @@ def test_mount_shadow_and_changed_root_before_publish(catalog: SimpleNamespace,
     monkeypatch.setattr(Path, "is_mount", lambda _path: False)
     tree.refresh()
     assert not tree.confirmed() and not tree.inventory(catalog.minute)
+
+
+def test_large_library_uses_one_readonly_card_until_scheduled_refresh(catalog: SimpleNamespace,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """大库常规浏览不另起扫描，后台复用叶节点，成员进度与详情不能污染只读卡片。"""
+    monkeypatch.setattr(files, "_LARGE_TREE", 1)
+    (catalog.root / "Film.mp4").touch()
+    (catalog.root / "poster.jpg").touch()
+    folders = files.folders(1)
+    view = library.LocalLibrary(None, history=False, _job_folders=folders)
+    key, = view.items
+    snapshot = view._snapshots[0][1]
+    assert snapshot.items[key] is view.items[key] and view.items[key].poster
+    read = Mock(wraps=files._directory_snapshot)
+    monkeypatch.setattr(files, "_directory_snapshot", read)
+    catalog.minute += files._CALIBRATION_MINUTES + 1
+    member = library.LocalLibrary(catalog.first, history=False)
+    member.items[key].played = True
+    assert not view.items[key].played and not read.called
+    files.scan(catalog.root).refresh(calibrate=True)
+    assert read.call_count == 1
+
+
+@pytest.fixture
+def index_redis(monkeypatch: pytest.MonkeyPatch, compose_cache_backend) -> dict[str, object]:
+    """
+    使用宿主实际缓存路由，仅替换 Redis 的最终读写，不访问用户实例。
+
+    :param monkeypatch: 临时替换连接方法
+    :param compose_cache_backend: 测试完成后恢复宿主缓存选择
+    :return: 记录索引各分块和发布清单的键空间
+    """
+    from app.adapters.cache.redis import RedisBackend
+
+    values: dict[str, object] = {}
+
+    def store(_self, key, value, *, ttl, region):
+        """
+        确保每次写入都带有效期，并且只写入独立区域。
+        """
+        assert region == "local-media" and 0 < ttl <= 48 * 3600
+        values[key] = value
+
+    compose_cache_backend("redis")
+    monkeypatch.setattr(RedisBackend, "store", store)
+    monkeypatch.setattr(RedisBackend, "get", lambda _self, key, **_kwargs: values.get(key))
+    return values
+
+
+def test_index_redis_cache_cold_read_and_eviction(catalog: SimpleNamespace, index_redis: dict,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    使用 Redis 时本地仅保留挂载保护。重启可以复用目录和 NFO，缓存淘汰或不可用时重建。
+    """
+    from app.adapters.cache.redis import RedisBackend
+
+    (catalog.root / "A.mp4").touch()
+    (catalog.root / "A.nfo").write_text("<movie><title>合成影片</title><mpaa>R</mpaa></movie>")
+    key, = library.LocalLibrary(catalog.first, history=False).items
+    assert len(index_redis) >= 6 and str(catalog.root) not in str(index_redis)
+    assert not files._cache_file(catalog.root, "directories-v1").exists()
+    assert not files._cache_file(catalog.root, "nfo-v1").exists()
+    assert files._cache_file(catalog.root, "mount-v1").exists()
+    files.scan.cache_clear()
+    library._index.cache_clear()
+    files._nfo.cache_clear()
+    listing = Mock(wraps=files._read_directory)
+    parsing = Mock(wraps=files._parse_nfo)
+    monkeypatch.setattr(files, "_read_directory", listing)
+    monkeypatch.setattr(files, "_parse_nfo", parsing)
+    assert library.LocalLibrary(catalog.second, history=False).items[key].title == "合成影片"
+    assert not listing.called and not parsing.called
+    index_redis.clear()
+    assert library.LocalLibrary(catalog.first, key, history=False).items[key].title == "合成影片"
+    assert listing.called and parsing.called
+    monkeypatch.setattr(RedisBackend, "store", Mock(side_effect=OSError("offline")))
+    monkeypatch.setattr(RedisBackend, "get", Mock(side_effect=OSError("offline")))
+    assert library.LocalLibrary(catalog.second, history=False).items[key].title == "合成影片"
+    assert not files._cache_file(catalog.root, "directories-v1").exists()
+    catalog.config.write_text("[]")
+    assert not library.LocalLibrary(catalog.first, history=False).items
+
+
+def test_incomplete_redis_blocks_never_replace_confirmed_index(catalog: SimpleNamespace, index_redis: dict,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    断写不覆盖上代清单，丢失部分数据、顺序错乱和截断内容都视为缓存未命中。
+    """
+    from app.adapters.cache import localmedia
+    from app.adapters.cache.redis import RedisBackend
+
+    cache = files.index_cache(catalog.root, "fixture")
+    monkeypatch.setattr(localmedia, "_BLOCK", 48)
+    initial = os.urandom(340)
+    assert cache.write(initial) and cache.read() == initial
+    with monkeypatch.context() as patch:
+        patch.setattr(RedisBackend, "store", Mock(side_effect=OSError))
+        assert not cache.write(b"changed") and cache.read() == initial
+    key = next(k for k in index_redis if k.endswith(".1"))
+    value = index_redis.pop(key)
+    assert cache.read() is None
+    index_redis[key] = "broken"
+    assert cache.read() is None
+    index_redis[key] = value
+    assert cache.read() == initial
+
+
+@pytest.mark.parametrize("redis", [False, True])
+def test_index_cache_only_reads_requested_blocks(catalog: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                                 request, redis: bool) -> None:
+    """
+    核对冷请求、连续翻页、单个资源加载、内存释放和损坏重建，不能在进程中常驻整库卡片。
+    """
+    import gc
+    from weakref import ref
+
+    if redis:
+        request.getfixturevalue("index_redis")
+    monkeypatch.setattr(library, "_CARD_BLOCK", 2)
+    for number in range(9):
+        (catalog.root / f"Movie{number}.mp4").touch()
+    view = library.LocalLibrary(catalog.first, history=False)
+    key = next(iter(view.items))
+    original = view.items[key].title
+    view.items[key].played = True
+    pointer = ref(view._snapshots[0][1])
+    del view
+    gc.collect()
+    assert pointer() is None and files.scan(catalog.root)._state._pending is None
+    requested = []
+    read = library.IndexCache.read
+
+    def track(cache):
+        """
+        在存取层记录一次请求实际访问的分块。
+        """
+        requested.append(cache)
+        return read(cache)
+
+    monkeypatch.setattr(library.IndexCache, "read", track)
+    detail = library.LocalLibrary(catalog.second, key, history=False)
+    assert len(requested) == 1 and len(detail.items) == 1 and not detail.items[key].played
+    assert detail.items[key].title == original
+    requested.clear()
+    monkeypatch.setattr(library.WatchHistory, "read_many", lambda *_: {})
+    paged = library.LocalLibrary(catalog.second, history=False, page_reader=lambda _: ([key], 9))
+    assert not requested
+    page = paged.browse_items(start_index=0, limit=1)
+    assert page.total_count == 9 and len(requested) == 1 and page.items[0].title == original
+    assert requested[0].write(b"[]")
+    assert library.LocalLibrary(catalog.second, key, history=False).items[key].title == original

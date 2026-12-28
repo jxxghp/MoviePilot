@@ -5,6 +5,7 @@
 import ast
 import threading
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -316,3 +317,50 @@ def test_scheduler_config_reports_cookiecloud_configuration(values, expected) ->
     from app.startup.composition.configuration import build_scheduler_runtime_config
 
     assert build_scheduler_runtime_config(Settings(**values)).cookiecloud_configured is expected
+
+
+@pytest.mark.parametrize("hours", [0, 6, 12])
+@pytest.mark.asyncio
+async def test_local_library_index_lifecycle(monkeypatch, hours: int) -> None:
+    """分库增删无需重启，独立索引服务的列表和进度接口能看到设置页触发的扫描。"""
+    from app.application import localrefresh
+    from app.application.scheduling import LOCAL_LIBRARY_JOB
+    from app.schemas.mediaserver import LocalScanStatus
+
+    scheduler = _scheduler()
+    scheduler._services = Mock()
+    scheduler._services.local_index_enabled.return_value = False
+    backend = Mock(running=True)
+    monkeypatch.setattr(scheduler_catalog, "BackgroundScheduler", lambda **_kwargs: backend)
+    monkeypatch.setattr(scheduler_catalog, "get_plugin_manager", lambda: Mock())
+    monkeypatch.setattr(scheduler_catalog, "get_mediaserver_configs", lambda **_kwargs: [])
+    monkeypatch.setattr(scheduler, "init_workflow_jobs", lambda: None)
+    monkeypatch.setattr(scheduler, "init_agent_task_jobs", lambda: None)
+    monkeypatch.setattr(scheduler, "init_plugin_jobs", lambda: None)
+    scheduler._initialize_catalog(_config(mediaserver_sync_interval=hours))
+    assert LOCAL_LIBRARY_JOB not in scheduler._jobs
+    scheduler._services.local_index_enabled.return_value = True
+    scheduler.update_local_library_job()
+    scheduler.update_local_library_job()
+    scheduled = [call for call in backend.add_job.call_args_list if call.kwargs.get("id") == LOCAL_LIBRARY_JOB]
+    assert scheduler._jobs[LOCAL_LIBRARY_JOB]["manual"] is (hours == 0)
+    assert len(scheduled) == int(hours > 0)
+    if hours:
+        assert scheduled[0].kwargs["hours"] == hours
+        backend.get_jobs.return_value = [Mock(id=LOCAL_LIBRARY_JOB, next_run_time=datetime.now())]
+        backend.get_jobs.return_value[0].name = "本地媒体库索引"
+    else:
+        backend.get_jobs.return_value = []
+    monkeypatch.setattr(scheduler_catalog.TimerUtils, "time_difference", lambda _: "6小时")
+    queue = localrefresh.LocalRefreshQueue(Mock(), lambda: True)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    queue.status = LocalScanStatus(state="running", progress=43, message="读取元数据（8/12）")
+    service, = [row for row in scheduler.list() if row.id == LOCAL_LIBRARY_JOB]
+    assert service.status == "正在运行" and service.progress == 43
+    assert (await scheduler.aget_progress(LOCAL_LIBRARY_JOB)).text == service.progress_text == queue.status.message
+    queue.status = LocalScanStatus(state="complete", progress=100, changed=5)
+    assert scheduler.get_progress(LOCAL_LIBRARY_JOB).data["changed"] == 5
+    scheduler._services.local_index_enabled.return_value = False
+    scheduler.update_local_library_job()
+    assert LOCAL_LIBRARY_JOB not in scheduler._jobs
+    assert backend.remove_job.call_count == int(hours > 0)

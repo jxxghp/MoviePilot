@@ -2,9 +2,9 @@
 媒体服务器客户端安全投影接口测试。
 """
 
-import asyncio
-
 from app.api.endpoints import mediaserver as mediaserver_endpoint
+from app.application import service
+from app.schemas.token import TokenPayload
 from app.schemas.types import SystemConfigKey
 
 
@@ -39,13 +39,9 @@ def test_media_server_clients_only_projects_enabled_names_and_types(monkeypatch)
                 },
             ]
 
-    monkeypatch.setattr(
-        mediaserver_endpoint,
-        "get_configured_system_config",
-        lambda: FakeSystemConfig(),
-    )
-
-    result = asyncio.run(mediaserver_endpoint.clients(_=object()))
+    monkeypatch.setattr(service, "_config_loader", lambda key, model: [model(**row) for row in FakeSystemConfig().get(key)])
+    monkeypatch.setattr(service, "_module_loader", lambda _: [])
+    result = mediaserver_endpoint.clients(_=TokenPayload(sub=1))
 
     assert result == [{"name": "家庭 Emby", "type": "emby"}]
     assert calls == [SystemConfigKey.MediaServers]

@@ -1022,39 +1022,54 @@ class U115Pan(StorageBase, metaclass=Singleton):
         self._usage_cache = None
         self._usage_cache_until = 0.0
 
-    def list(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
+    def list_strict(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
+        """
+        严格列出直接子项，用于要求完整快照的同步和整理任务。
+
+        :param fileitem: 已解析的目录
+        :return: 全部分页合并的文件清单
+        :raises StorageQueryError: 无法确认目录、请求出错或分页返回无效
+        """
+        if fileitem.type != "dir" or not fileitem.path or (fileitem.path != "/" and not fileitem.fileid):
+            raise StorageQueryError("缺少存储目录标识")
+        try:
+            return self.list(fileitem, strict=True)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise StorageQueryError("无法完整读取存储目录") from exc
+
+    def _directory_id(self, fileitem: _SchemaFileItem) -> Optional[str]:
+        """优先使用清单中的目录编号，兼容只给绝对路径的文件管理请求。"""
+        if fileitem.path == "/":
+            return "0"
+        if fileitem.fileid or not fileitem.path:
+            return fileitem.fileid
+        resolved = self.get_item(Path(fileitem.path))
+        if not resolved:
+            logger.warn(f"【115】获取目录 {fileitem.path} 失败！")
+            return None
+        return resolved.fileid
+
+    def list(self, fileitem: _SchemaFileItem, *, strict: bool = False) -> List[_SchemaFileItem]:
         """
         分页列出目录直接子项，文件输入则刷新其详情。
 
         每页读取最多 1000 项，以短页结束；目录列表请求失败时抛出 FileNotFoundError。
 
+        :param strict: 启用完整性检查，任何一页不可确认时整次列举失败
         :param fileitem: 待查询文件或目录；目录缺少标识时先按路径补查
         :return: 文件项列表；文件详情或目录标识查询失败时返回空列表
         """
         if not fileitem.path:
             return []
-        cid: Optional[str]
-
         if fileitem.type == "file":
             detail_item = self.detail(fileitem)
-            if detail_item:
-                return [detail_item]
-            return []
-        if fileitem.path == "/":
-            cid = "0"
-        else:
-            cid = fileitem.fileid
-            if not cid:
-                _fileitem = self.get_item(Path(fileitem.path))
-                if not _fileitem:
-                    logger.warn(f"【115】获取目录 {fileitem.path} 失败！")
-                    return []
-                cid = _fileitem.fileid
-
+            return [detail_item] if detail_item else []
+        cid = self._directory_id(fileitem)
         if not cid:
             return []
         items = []
         offset = 0
+        seen: set[str] = set()
 
         while True:
             resp = self._request_api(
@@ -1071,9 +1086,16 @@ class U115Pan(StorageBase, metaclass=Singleton):
             )
             if resp is None:
                 raise FileNotFoundError(f"【115】{fileitem.path} 检索出错！")
+            if strict and not isinstance(resp, list):
+                raise StorageQueryError("115 目录分页返回无效")
             if not isinstance(resp, list) or not resp:
                 break
             for item in resp:
+                if strict:
+                    if (not isinstance(item, dict) or not item.get("fid") or str(item["fid"]) in seen
+                            or item.get("fc") not in ("0", "1") or not item.get("fn")):
+                        raise StorageQueryError("115 目录分页重复或子项无效")
+                    seen.add(str(item["fid"]))
                 if not isinstance(item, dict):
                     continue
                 parent_path = Path(fileitem.path)

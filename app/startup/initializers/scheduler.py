@@ -73,6 +73,8 @@ def configure_scheduler_services() -> None:
         SchedulerServices(
             sync_cookies=site_chain.sync_cookies,
             sync_mediaserver=mediaserver_chain.sync,
+            local_index_enabled=mediaserver_chain.local_index_enabled,
+            index_local_library=mediaserver_chain.index_local_library,
             check_subscribe=subscribe_chain.check_and_reconcile,
             search_subscribe=subscribe_chain.search,
             resume_subscribe_search=subscribe_chain.async_resume_search_queue,

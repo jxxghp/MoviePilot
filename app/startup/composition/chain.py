@@ -223,7 +223,10 @@ def configure_chain_runtime_context(
     """
     # 仅在装配运行期加载目录探测与刷新队列，避免冷导入入口初始化本地文件能力。
     from app.adapters.system.locallibrary import settings_present
+    from app.adapters.system.readonlystorage import configure_storage_reader
     from app.application.localrefresh import LocalRefreshQueue, configure_local_refresh
+    from app.application.storage import StorageHelper
+    from app.chain.storage import StorageChain
 
     configure_chain_runtime_context_provider(
         lambda: build_chain_runtime_context(
@@ -234,6 +237,7 @@ def configure_chain_runtime_context(
             system_service=system_service,
         )
     )
+    configure_storage_reader(StorageChain, StorageHelper.get_storagies)
     configure_local_refresh(LocalRefreshQueue(
         lambda paths: MediaServerChain().refresh_local_paths(paths), settings_present,
         lambda library_id: MediaServerChain().sync_local(library_id),
@@ -255,9 +259,11 @@ def reset_chain_services() -> None:
     """
     按发布逆序撤销 Chain 无参上下文和壁纸来源。
     """
+    from app.adapters.system.readonlystorage import configure_storage_reader
     from app.application.localrefresh import configure_local_refresh
 
     configure_local_refresh(None)
+    configure_storage_reader(None, None)
     configure_chain_runtime_context_provider(None)
     reset_directory_classification_resolver()
     reset_wallpaper_providers()

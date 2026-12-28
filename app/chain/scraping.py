@@ -238,7 +238,7 @@ class _NfoRefreshBatch:
     """
 
     items: list[RefreshMediaItem] = field(default_factory=list)
-    keys: set[tuple[str, str, str, str]] = field(default_factory=set)
+    keys: set[tuple[str, str, str, str, str]] = field(default_factory=set)
 
 
 _NFO_REFRESH_BATCH: ContextVar[Optional[_NfoRefreshBatch]] = ContextVar(
@@ -466,7 +466,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         self.scraping_policies = ScrapingConfig.from_system_config()
         self._mediaserver_refresh_pending: list[RefreshMediaItem] = []
         self._mediaserver_refresh_pending_keys: set[
-            tuple[str, str, str, str, Optional[int], Optional[int]]
+            tuple[str, str, str, str, str, Optional[int], Optional[int]]
         ] = set()
         self._mediaserver_refresh_lock = Lock()
         self._mediaserver_refresh_flush_scheduled = False
@@ -587,7 +587,8 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         ):
             return
         media_type = MediaType.MOVIE if item_type == ScrapingTarget.MOVIE else MediaType.TV
-        key = (media_type.value, mediainfo.title, str(mediainfo.year), current_fileitem.path)
+        storage = current_fileitem.storage or "local"
+        key = (media_type.value, mediainfo.title, str(mediainfo.year), storage, current_fileitem.path)
         if key in batch.keys:
             return
         batch.keys.add(key)
@@ -598,22 +599,25 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             season=season,
             episode=episode,
             target_path=Path(current_fileitem.path),
+            # 省略存储即本机，保留原有刷新事件载荷。仅远端需要额外携带具体实例。
+            target_storage=None if storage == "local" else storage,
         ))
 
     @staticmethod
     def _mediaserver_refresh_item_key(
             item: RefreshMediaItem,
-    ) -> tuple[str, str, str, str, Optional[int], Optional[int]]:
+    ) -> tuple[str, str, str, str, str, Optional[int], Optional[int]]:
         """
         生成跨批次合并刷新请求的去重键。
 
         :param item: 媒体服务器条目刷新请求
-        :return: 包含媒体类型、标题、年份、目标路径与季集号的去重键
+        :return: 包含媒体类型、标题、年份、存储实例、目标路径与季集号的去重键
         """
         return (
             item.type.value if item.type else "",
             item.title or "",
             str(item.year or ""),
+            item.target_storage or "local",
             str(item.target_path or ""),
             item.season,
             item.episode,
@@ -2663,7 +2667,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                     if not path:
                         continue
                     with Image.open(path) as picture:
-                        mime = Image.MIME.get(picture.format)
+                        mime = Image.MIME.get(picture.format or "")
                         picture.verify()
                     if mime not in {"image/jpeg", "image/png", "image/webp"}:
                         continue

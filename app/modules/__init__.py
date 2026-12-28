@@ -25,6 +25,7 @@ from app.runtime.reload import ConfigReloadMixin
 from app.schemas.delivery import DeliveryResult, DeliveryStatus
 from app.schemas.exception import NotificationDeliveryError
 from app.schemas.file import FileURI
+from app.schemas.mediaserver import LOCAL_MEDIA_SERVER
 from app.schemas.message import Message, MessageResponse
 from app.schemas.system import DownloaderConf, MediaServerConf, NotificationConf
 from app.schemas.types import (
@@ -875,4 +876,6 @@ class _MediaServerBase(ServiceBase[TService, MediaServerConf]):
         configs = ServiceConfigHelper.get_mediaserver_configs()
         if not self._service_name:
             return {}
-        return {conf.name: conf for conf in configs if conf.type == self._service_name and conf.enabled}
+        # 内建名称不会创建外部客户端，防止聚合搜索时由同名配置返回未授权条目。
+        return {conf.name: conf for conf in configs if conf.name != LOCAL_MEDIA_SERVER
+                and conf.type == self._service_name and conf.enabled}
