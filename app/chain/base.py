@@ -959,12 +959,16 @@ class ChainBase(RecognitionMixin, MessageProcessingMixin, NotificationMixin, met
         :param mediainfo:  识别的媒体信息
         :return: 过滤后的资源列表，添加资源优先级
         """
-        return cast(List[TorrentInfo], self.run_module(
-            "filter_torrents",
-            rule_groups=rule_groups,
-            torrent_list=torrent_list,
-            mediainfo=mediainfo,
-        ))
+        # 基础链随进程启动，规则解析依赖仅在实际过滤时加载。
+        from app.application.rules import filter_dispatch_scope
+
+        with filter_dispatch_scope():
+            return cast(List[TorrentInfo], self.run_module(
+                "filter_torrents",
+                rule_groups=rule_groups,
+                torrent_list=torrent_list,
+                mediainfo=mediainfo,
+            ))
 
     def download(
         self,

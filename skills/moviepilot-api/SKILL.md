@@ -650,9 +650,12 @@ token exchange downloads retain their existing credential rules.
 
 ## Testing A Saved Filter Group
 
-For `filter.test`, send `trace=true` in `query` to inspect a saved group using the host
-filter's Python matcher. Read `data.matched` and `data.priority` for the first match.
-Each entry in `data.levels` reports the expression, status, reason, and evaluated rule IDs.
+For `filter.test`, send `trace=true` in `query` to inspect a saved group through the same
+`filter_torrents` call used for subscription matching. Read `data.matched` and `data.priority`
+for the result. Each entry in `data.levels` reports the expression, status, reason, and rule
+IDs evaluated by Rust or Python during that call. Older Rust extensions, independent
+plugin results, or changes to the inputs by plugins can leave `data.levels` empty or absent.
+With `trace=true`, a plugin match without a priority returns `matched=true` and `priority=null`.
 The test can succeed with no match. An inapplicable group skips every level. The test
 resource uses the supplied title and subtitle with default values for other torrent fields.
 

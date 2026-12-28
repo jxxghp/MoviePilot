@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 
 from app.adapters.system import rust as rust_accel
-from app.application.rules import BUILTIN_RULE_SET
+from app.application.rules import BUILTIN_RULE_SET, capture_filter_diagnostics
 from app.application.torrent.download import TorrentHelper
 from app.domain.context import MediaInfo, TorrentInfo
 from app.modules.filter import FilterModule
@@ -35,12 +35,6 @@ class _RuleHelper:
         if not group_names:
             return self._groups
         return [group for group in self._groups if group.name in group_names]
-
-    def applicable_groups(self, media, groups):  # noqa: ARG002
-        """
-        测试规则组在当前媒体上均适用。
-        """
-        return groups
 
 
 def _build_filter_module(rule_string: str, rule_set: dict) -> FilterModule:
@@ -317,41 +311,37 @@ def test_integer_seeders_keeps_rust_fast_path_when_enabled(monkeypatch):
     rust_filter.assert_called_once()
 
 
-@pytest.mark.parametrize(
-    ("seeders", "expected_status", "expected_reason"),
-    [
-        (0, "failed", "做种人数不足"),
-        (1, "matched", "命中"),
-        (10, "matched", "命中"),
-        (11, "failed", "做种人数超过上限"),
-    ],
-)
-def test_numeric_rule_trace_reports_seeders_range_boundaries(seeders, expected_status, expected_reason):
+@pytest.mark.parametrize("accelerated", [False, True], ids=["python", "rust"])
+def test_numeric_rule_trace_reports_seeders_range_boundaries(
+    monkeypatch: pytest.MonkeyPatch, accelerated: bool,
+) -> None:
     """
     逐档测试按含边界人数范围给出与实际过滤一致的状态和原因。
-    """
-    module = _build_filter_module("A", {"A": {"seeders": "1-10"}})
-    levels = module.trace_filter_rule(
-        SimpleNamespace(name="人数", rule_string="A", media_type=None, category=None),
-        TorrentInfo(title="Movie", description="", seeders=seeders),
-        MediaInfo(),
-    )
 
-    assert len(levels) == 1
-    assert levels[0].status == expected_status
-    assert levels[0].reason == f"A {expected_reason}"
-    if expected_reason in {"做种人数不足", "做种人数超过上限"}:
-        locale_token = LocaleHelper.set_current_locale("en-US")
-        try:
-            translated = module.trace_filter_rule(
-                SimpleNamespace(name="人数", rule_string="A", media_type=None, category=None),
-                TorrentInfo(title="Movie", description="", seeders=seeders),
-                MediaInfo(),
-            )
-        finally:
-            LocaleHelper.reset_current_locale(locale_token)
-        expected_translation = "A has too few seeders" if seeders == 0 else "A exceeds the maximum seeder count"
-        assert translated[0].reason == expected_translation
+    :param monkeypatch: 限定本次测试使用的加速开关
+    :param accelerated: 是否优先使用原生引擎
+    """
+    monkeypatch.setattr(rust_accel, "is_enabled", lambda: accelerated)
+    module = _build_filter_module("A", {"A": {"seeders": "1-10"}})
+    torrents = [TorrentInfo(title="Movie", description="", seeders=count) for count in (0, 1, 10, 11)]
+    with capture_filter_diagnostics() as diagnostics:
+        matched = module.filter_torrents(["test"], torrents, MediaInfo())
+    assert [(torrent.seeders, torrent.pri_order) for torrent in matched] == [(1, 100), (10, 100)]
+    assert diagnostics is not None and diagnostics.completed
+    # 只支持人数区间的旧扩展仍以原生结果为准。更早的扩展不支持区间，由 Python 回退并提供原因。
+    native_ranges = accelerated and rust_accel._supports_seeder_ranges()
+    if native_ranges and not getattr(rust_accel._moviepilot_rust, "SUPPORTS_FILTER_LEVELS", False):
+        assert diagnostics.levels == []
+        return
+    below, above = "做种人数不足", "做种人数超过上限"
+    assert diagnostics.levels == [
+        (0, 0, 1, False, [("A", below)]),
+        (1, 0, 1, True, [("A", "命中")]),
+        (2, 0, 1, True, [("A", "命中")]),
+        (3, 0, 1, False, [("A", above)]),
+    ]
+    assert LocaleHelper.translate_text(below, locale="en-US") == "has too few seeders"
+    assert LocaleHelper.translate_text(above, locale="en-US") == "exceeds the maximum seeder count"
 
 
 def test_filter_torrents_uses_rust_entry_without_python_match_fallback():

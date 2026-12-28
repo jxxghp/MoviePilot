@@ -1,5 +1,5 @@
 """
-过滤规则草稿的有界静态冲突分析，不读取配置或执行用户正则。
+过滤规则的执行明细、人数区间解析及草稿的有界静态冲突分析。
 """
 
 import json
@@ -9,6 +9,9 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Any, Literal, Optional
+
+# 两个引擎共用的逐档事实：原资源下标、适用组下标、从 1 开始的档位、是否命中、按执行顺序记录的规则 ID 和原因。
+type FilterLevel = tuple[int, int, int, bool, list[tuple[str, str]]]
 
 # Python 3.14 的内部 AST 入口仅用于读取结构；不存在时分析器保守返回未知。
 _regex_parser: Any = getattr(re, "_parser", None)

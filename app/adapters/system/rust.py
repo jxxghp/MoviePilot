@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union, cast
 
 if TYPE_CHECKING:
     from app.domain.context import MediaInfo, MusicInfo, TorrentInfo
+    from app.domain.filtering import FilterLevel
 
 from app.foundation.environment import is_free_threaded_runtime
 from app.runtime.log import log_settings, logger
@@ -118,12 +119,17 @@ def filter_torrents(
         rule_set: dict[str, Any],
         mediainfo: Optional[Union["MediaInfo", "MusicInfo"]] = None,
         metainfo_options: Optional[dict[str, Any]] = None,
+        *,
+        levels: Optional[list["FilterLevel"]] = None,
 ) -> Optional[Tuple[list[tuple[int, int]], list[dict[str, Any]]]]:
     """
     使用 Rust 执行完整种子过滤入口，返回原列表下标、优先级和可选调试日志。
+
+    :param levels: 可选的逐档明细接收列表，旧扩展仅提供正常过滤结果
     """
     if not is_enabled():
         return None
+    initial_count = len(levels) if levels is not None else 0
     try:
         if any("-" in str(rule.get("seeders") or "") for rule in rule_set.values()) and not _supports_seeder_ranges():
             return None
@@ -134,12 +140,17 @@ def filter_torrents(
             mediainfo,
             metainfo_options or {},
         )
+        if levels is not None and getattr(_moviepilot_rust, "SUPPORTS_FILTER_LEVELS", False):
+            return cast(list[tuple[int, int]], _moviepilot_rust.filter_torrents_fast(*args, levels=levels)), []
         if is_debug_log_enabled() and hasattr(_moviepilot_rust, "filter_torrents_with_trace_fast"):
             matched_orders, traces = _moviepilot_rust.filter_torrents_with_trace_fast(*args)
             return cast(list[tuple[int, int]], matched_orders), cast(list[dict[str, Any]], traces)
         return cast(list[tuple[int, int]], _moviepilot_rust.filter_torrents_fast(*args)), []
     except BaseException as err:
         _raise_non_rust_panic(err)
+        if levels is not None:
+            # 回退时只保留本次原生调用之前的明细，避免混入未完成的求值结果。
+            del levels[initial_count:]
         logger.debug(f"Rust 种子过滤失败，回退 Python：{err}")
         return None
 

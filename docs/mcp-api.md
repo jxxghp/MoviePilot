@@ -402,15 +402,18 @@ CORS 暴露 History 与既有 Control 头。未知或重复协商头、未经协
 ### 已保存规则组的逐档测试
 
 `filter.test` 对应 `GET /api/v1/system/ruletest`。将 `title`、`rulegroup_name`、可选的
-`subtitle` 和 `trace=true` 放入 `query`。服务端识别媒体后，使用宿主过滤器的 Python
-匹配路径逐档检查，返回 `data.levels`。每项包含从 1 开始的 `priority`、原始档位表达式
+`subtitle` 和 `trace=true` 放入 `query`。服务端识别媒体后，调用与订阅匹配相同的
+`filter_torrents`。Rust 或 Python 在本次过滤中记录实际执行的档位，返回 `data.levels`。
+每项包含从 1 开始的 `priority`、原始档位表达式
 `expression`、`status`、`reason` 和按求值顺序去重的 `rule_ids`。首次命中的档位标为
 `matched`，之前未命中的档位标为 `failed`，后续档位标为 `skipped`。媒体类型或分类
 不适用时跳过整组。短路分支不会执行。测试资源仅含标题和副标题，其余种子字段使用默认值。
 
 逐档测试完成时 `success=true`，全部未命中或全部跳过均返回 `matched=false` 和
 `priority=null`。未找到组、媒体识别或过滤执行失败时返回 `success=false`。省略
-`trace` 时沿用原过滤调用及其失败语义，响应省略 `levels`。
+`trace` 时沿用原过滤调用及其失败语义，响应省略 `levels`。旧版 Rust 扩展只能提供最终结果，
+插件也可能返回独立候选或改动待筛选的资源和组。此时 `levels` 可能为空或省略。逐档测试中，
+插件选中资源但未指定优先级时，返回 `matched=true` 和 `priority=null`。
 
 ### 资源搜索诊断
 
