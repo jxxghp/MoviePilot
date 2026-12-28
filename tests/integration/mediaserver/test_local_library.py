@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from app.adapters.system import locallibrary as files
 from app.api.endpoints import mediaserver
-from app.application import localwatch, service
+from app.application import localrefresh, localwatch, service
 from app.modules.localmedia import LocalMediaModule, library
 from app.runtime.extensions.module.dispatcher import ModuleInvocationDispatcher
 from app.schemas.token import TokenPayload
@@ -49,6 +49,9 @@ def home(tmp_path, monkeypatch):
                                  key: store[user, key] for key in keys if (user, key) in store
                              }),
                              set=lambda user, key, value: store.update({(user, key): value}))
+    # 这个路由夹具没有启动宿主。不能让同一分片内其他测试装配的扫描队列异步读取下一用例的目录。
+    # 有后台队列时的手动刷新、定时任务和扫描中浏览由 test_local_service 独立验证。
+    monkeypatch.setattr(localrefresh, "_queue", None)
     monkeypatch.setattr(localwatch, "get_configured_user_configuration", lambda: config)
     monkeypatch.setattr(files, "get_runtime_setting", lambda _: tmp_path)
     monkeypatch.setattr(files, "conversion_capabilities", lambda: frozenset(
@@ -484,6 +487,7 @@ def test_managed_library_lifecycle(home, tmp_path, monkeypatch):
     assert not client.get("library", params={"server": library.SERVER}).json()["data"]
     saved = client.post("local-libraries", json=dict(action="set_enabled", revision=saved["revision"], enabled=True)).json()["data"]
     assert saved["enabled"] and files.settings_present()
+    assert saved["scan"]["state"] == "idle"
     folder = saved["folders"][0]
     assert folder["allowed_ratings"] == {"1": ["G", "PG"]}
     assert client.post("local-libraries", json=command).status_code == 409
