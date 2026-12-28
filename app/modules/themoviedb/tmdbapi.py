@@ -1377,85 +1377,122 @@ class TmdbApi:
         return ratings.get("CN") or ratings.get("US")
 
     @staticmethod
-    def __update_tmdbinfo_cn_title(tmdb_info: _MediaRecord) -> None:
+    def _simplified_chinese_title(title: object) -> Optional[str]:
+        """
+        若标题为非空简体中文文本，则返回去除首尾空白后的字符串，否则返回 None。
+        """
+        if not isinstance(title, str):
+            return None
+        stripped = title.strip()
+        if (
+            stripped
+            and text_tools.contains_chinese(stripped)
+            and zhconv_convert(stripped, "zh-hans") == stripped
+        ):
+            return stripped
+        return None
+
+    @staticmethod
+    def _get_translation_title(
+        tmdbinfo: _MediaRecord,
+        country: str = "US",
+        iso_639_1: Optional[str] = None,
+    ) -> Optional[str]:
+        """
+        从 TMDB 译名列表中读取指定国家/地区的非空标题；提供语种代码时优先精确匹配。
+        """
+        if not tmdbinfo:
+            return None
+        title_field = "title" if tmdbinfo.get("media_type") == MediaType.MOVIE else "name"
+        translations = (tmdbinfo.get("translations") or {}).get("translations") or []
+        fallback: Optional[str] = None
+        for translation in translations:
+            if not isinstance(translation, dict) or translation.get("iso_3166_1") != country:
+                continue
+            data = translation.get("data")
+            raw_title = data.get(title_field) if isinstance(data, dict) else None
+            if not isinstance(raw_title, str):
+                continue
+            title = raw_title.strip()
+            if not title:
+                continue
+            if iso_639_1 is None or translation.get("iso_639_1") == iso_639_1:
+                return title
+            if fallback is None:
+                fallback = title
+        return fallback
+
+    @classmethod
+    def _resolve_cn_fallback_title(cls, tmdb_info: _MediaRecord) -> Optional[str]:
+        """
+        当 TMDB 返回的展示名不含中文时，按官方译名 -> 简体原名 -> 中国区简体别名 -> sg_title 依次回退。
+        """
+        for country in ("CN", "SG"):
+            translated = cls._get_translation_title(tmdb_info, country, iso_639_1="zh")
+            if translated and text_tools.contains_chinese(translated):
+                return translated
+
+        is_movie = tmdb_info.get("media_type") == MediaType.MOVIE
+        original = cls._simplified_chinese_title(
+            tmdb_info.get("original_title" if is_movie else "original_name")
+        )
+        if original:
+            return original
+
+        alt_container = tmdb_info.get("alternative_titles") or {}
+        alternative_titles = (
+            alt_container.get("titles", []) if is_movie else alt_container.get("results", [])
+        )
+        for alternative_title in alternative_titles or []:
+            if not isinstance(alternative_title, dict):
+                continue
+            if alternative_title.get("iso_3166_1") != "CN":
+                continue
+            title = cls._simplified_chinese_title(alternative_title.get("title"))
+            if title:
+                return title
+
+        sg_title = tmdb_info.get("sg_title")
+        if isinstance(sg_title, str) and text_tools.contains_chinese(sg_title):
+            return sg_title.strip()
+        return None
+
+    @classmethod
+    def __update_tmdbinfo_cn_title(cls, tmdb_info: _MediaRecord) -> None:
         """
         更新TMDB信息中的中文名称。
         """
+        title_field = "title" if tmdb_info.get("media_type") == MediaType.MOVIE else "name"
+        org_title = tmdb_info.get(title_field)
+        if text_tools.contains_chinese(org_title if isinstance(org_title, str) else ""):
+            return
+        cn_title = cls._resolve_cn_fallback_title(tmdb_info)
+        if cn_title and cn_title != org_title:
+            tmdb_info[title_field] = cn_title
 
-        def __get_tmdb_chinese_title(tmdbinfo: _MediaRecord) -> Optional[str]:
-            """
-            从别名中获取中文标题。
-            """
-            if not tmdbinfo:
-                return None
-            if tmdbinfo.get("media_type") == MediaType.MOVIE:
-                alternative_titles = tmdbinfo.get("alternative_titles", {}).get("titles", [])
-            else:
-                alternative_titles = tmdbinfo.get("alternative_titles", {}).get("results", [])
-            for alternative_title in alternative_titles:
-                iso_3166_1 = alternative_title.get("iso_3166_1")
-                if iso_3166_1 == "CN":
-                    title = alternative_title.get("title")
-                    if isinstance(title, str) and text_tools.contains_chinese(title) \
-                            and zhconv_convert(title, "zh-hans") == title:
-                        return title
-            title = tmdbinfo.get("title") if tmdbinfo.get("media_type") == MediaType.MOVIE else tmdbinfo.get("name")
-            return title if isinstance(title, str) else None
-
-        org_title = tmdb_info.get("title") \
-            if tmdb_info.get("media_type") == MediaType.MOVIE \
-            else tmdb_info.get("name")
-        if not text_tools.contains_chinese(org_title if isinstance(org_title, str) else ""):
-            cn_title = __get_tmdb_chinese_title(tmdb_info)
-            if cn_title and cn_title != org_title:
-                if tmdb_info.get("media_type") == MediaType.MOVIE:
-                    tmdb_info['title'] = cn_title
-                else:
-                    tmdb_info['name'] = cn_title
-            else:
-                sg_title = tmdb_info.get("sg_title")
-                if sg_title and sg_title != org_title and text_tools.contains_chinese(sg_title):
-                    if tmdb_info.get("media_type") == MediaType.MOVIE:
-                        tmdb_info['title'] = sg_title
-                    else:
-                        tmdb_info['name'] = sg_title
-
-    @staticmethod
-    def __update_tmdbinfo_extra_title(tmdb_info: _MediaRecord) -> None:
+    @classmethod
+    def __update_tmdbinfo_extra_title(cls, tmdb_info: _MediaRecord) -> None:
         """
         更新TMDB信息中的其它语种名称。
         """
-
-        def __get_tmdb_lang_title(tmdbinfo: _MediaRecord, lang: Optional[str] = "US") -> Optional[str]:
-            """
-            从译名中获取其它语种标题。
-            """
-            if not tmdbinfo:
-                return None
-            translations = tmdb_info.get("translations", {}).get("translations", [])
-            for translation in translations:
-                if translation.get("iso_3166_1") == lang:
-                    title = translation.get("data", {}).get("title") if tmdbinfo.get("media_type") == MediaType.MOVIE \
-                        else translation.get("data", {}).get("name")
-                    return title if isinstance(title, str) else None
-            return None
-
         org_title = (
             tmdb_info.get("original_title")
             if tmdb_info.get("media_type") == MediaType.MOVIE
             else tmdb_info.get("original_name")
         )
         if tmdb_info.get("original_language") == "en":
-            tmdb_info['en_title'] = org_title
+            tmdb_info["en_title"] = org_title
         else:
-            en_title = __get_tmdb_lang_title(tmdb_info, "US")
-            tmdb_info['en_title'] = en_title or org_title
+            en_title = cls._get_translation_title(tmdb_info, "US")
+            tmdb_info["en_title"] = en_title or org_title
 
-        tmdb_info['hk_title'] = __get_tmdb_lang_title(tmdb_info, "HK")
-        tmdb_info['tw_title'] = __get_tmdb_lang_title(tmdb_info, "TW")
+        tmdb_info["hk_title"] = cls._get_translation_title(tmdb_info, "HK", iso_639_1="zh")
+        tmdb_info["tw_title"] = cls._get_translation_title(tmdb_info, "TW", iso_639_1="zh")
 
         # 查找新加坡名（用于替代中文名）
-        tmdb_info['sg_title'] = __get_tmdb_lang_title(tmdb_info, "SG") or org_title
+        tmdb_info["sg_title"] = (
+            cls._get_translation_title(tmdb_info, "SG", iso_639_1="zh") or org_title
+        )
 
     def __get_movie_detail(self,
                            tmdbid: int,
