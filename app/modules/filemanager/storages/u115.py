@@ -1037,6 +1037,18 @@ class U115Pan(StorageBase, metaclass=Singleton):
         except (OSError, KeyError, TypeError, ValueError) as exc:
             raise StorageQueryError("无法完整读取存储目录") from exc
 
+    def _directory_id(self, fileitem: _SchemaFileItem) -> Optional[str]:
+        """优先使用清单中的目录编号，兼容只给绝对路径的文件管理请求。"""
+        if fileitem.path == "/":
+            return "0"
+        if fileitem.fileid or not fileitem.path:
+            return fileitem.fileid
+        resolved = self.get_item(Path(fileitem.path))
+        if not resolved:
+            logger.warn(f"【115】获取目录 {fileitem.path} 失败！")
+            return None
+        return resolved.fileid
+
     def list(self, fileitem: _SchemaFileItem, *, strict: bool = False) -> List[_SchemaFileItem]:
         """
         分页列出目录直接子项，文件输入则刷新其详情。
@@ -1049,24 +1061,10 @@ class U115Pan(StorageBase, metaclass=Singleton):
         """
         if not fileitem.path:
             return []
-        cid: Optional[str]
-
         if fileitem.type == "file":
             detail_item = self.detail(fileitem)
-            if detail_item:
-                return [detail_item]
-            return []
-        if fileitem.path == "/":
-            cid = "0"
-        else:
-            cid = fileitem.fileid
-            if not cid:
-                _fileitem = self.get_item(Path(fileitem.path))
-                if not _fileitem:
-                    logger.warn(f"【115】获取目录 {fileitem.path} 失败！")
-                    return []
-                cid = _fileitem.fileid
-
+            return [detail_item] if detail_item else []
+        cid = self._directory_id(fileitem)
         if not cid:
             return []
         items = []

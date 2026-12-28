@@ -132,3 +132,21 @@ def test_cloud_directory_rejects_incomplete_pages(monkeypatch) -> None:
         for _ in range(2):
             with pytest.raises(StorageQueryError):
                 provider.list_strict(folder)
+
+
+def test_openlist_rejects_partial_or_malformed_directories(monkeypatch) -> None:
+    """空目录允许显式 null，后续分页出错或返回无效类型时不能把残缺结果写入索引。"""
+    from app.modules.filemanager.storages.alist import Alist
+
+    folder = FileItem(type="dir", path="/movies/")
+    storage = object.__new__(Alist)
+    item = {"name": "sample.mp4", "is_dir": False, "size": 4, "modified": "2026-01-01T00:00:00Z", "thumb": ""}
+    monkeypatch.setattr(storage, "_list_page", Mock(side_effect=[
+        {"total": 0, "content": None}, {"total": 0}, {"total": 0, "content": {}},
+        {"total": 2, "content": [item]}, None,
+        {"total": 2, "content": [item]}, {"total": 3, "content": [item]},
+    ]))
+    assert storage.list_strict(folder) == []
+    for _ in range(4):
+        with pytest.raises(StorageQueryError):
+            storage.list_strict(folder)

@@ -23,11 +23,11 @@ from app.adapters.mediastream import (
     _resolve_file_stream_ticket,
     _resolve_storage_file_stream_ticket,
     _sanitize_strm_direct_url,
-    _seekable_stream_response,
     _stream_origin,
     _stream_source,
     _subtitle_tracks,
     _validate_stream_url,
+    storage_stream_response,
 )
 from app.adapters.mediastream import _configured_stream_hosts as _configured_media_stream_hosts
 from app.adapters.mediastream import _create_file_stream_ticket as _create_media_file_stream_ticket
@@ -654,21 +654,11 @@ def _storage_stream_response(
     snapshot = storage_snapshot or StorageSnapshot.capture()
     fileitem = snapshot.bind_fileitem(fileitem)
     with StorageModuleCallPolicy(fileitem.storage or "local", methods=(), snapshot=snapshot).reference_scope():
-        chain = StorageChain()
-        stream_url_result = chain.get_file_stream_url(fileitem)
-        if stream_url_result:
-            stream_url, storage_headers = stream_url_result
-            hosts = _configured_stream_hosts(None, include_media_servers=True)
-            merged_storage_headers = _merge_stream_user_agent(storage_headers or None, client_user_agent)
-            return _remote_stream_response(
-                stream_url, range_header, hosts, extra_headers=merged_storage_headers, head_only=head_only,
-            )
-        seekable_result = chain.open_file_stream(fileitem)
-        if seekable_result:
-            stream_handle, stream_size = seekable_result
-            filename = fileitem.name or Path(fileitem.path or "media").name
-            return _seekable_stream_response(stream_handle, stream_size, filename, range_header, head_only=head_only)
-    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="该存储暂不支持在线流式播放")
+        return storage_stream_response(
+            StorageChain(), fileitem, range_header, head_only=head_only,
+            hosts=lambda: _configured_stream_hosts(None, include_media_servers=True),
+            client_user_agent=client_user_agent, proxy=_remote_stream_response,
+        )
 
 
 @router.get(
@@ -1308,8 +1298,8 @@ def stream_item_lyrics(
     :raises HTTPException: 歌词不存在或条目不是音频时返回 404
     """
     if server == LOCAL_SERVER:
-        audio_path, _ = account_library(userinfo, itemid, history=False).select(itemid, media_source_id)
-        is_audio = music_enabled() and _is_audio_path(audio_path)
+        library = account_library(userinfo, itemid, history=False)
+        return LocalStream(library).lyrics(request, itemid, media_source_id)
     else:
         _, item, audio_path = _resolve_stream_item(itemid, userinfo.sub, server=server)
         is_audio = _is_audio_item(item, audio_path)

@@ -47,10 +47,14 @@ def configure_storage_reader(reader: Callable[[], ReadStorage] | None, accounts:
     _reader, _accounts = reader, accounts
 
 
-def storage_labels() -> dict[str, str]:
-    """对管理界面只投影已配置的稳定实例编号与显示名，本地存储由界面本地化。"""
-    return {row.id: row.name or row.type or row.id for row in (_accounts() if _accounts else [])
-            if row.id and row.type and row.type != "local"}
+def storage_labels() -> tuple[dict[str, str], dict[str, str]]:
+    """管理界面只需稳定实例编号、显示名和提供方图标类型，本地存储由界面本地化。"""
+    names, providers = {}, {}
+    for row in _accounts() if _accounts else []:
+        if row.id and row.type and row.type != "local":
+            names[row.id] = row.name or row.type
+            providers[row.id] = row.type
+    return names, providers
 
 
 def local_children(directory: Path, *, extensions: frozenset[str] | None = None) -> Iterator[FileItem]:

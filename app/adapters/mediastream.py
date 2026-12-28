@@ -11,7 +11,7 @@ import threading
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import anyio
@@ -24,6 +24,9 @@ from app.adapters.network.http import HttpTlsError, RequestUtils
 from app.runtime.settings import get_runtime_setting
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.mediaserver import MediaServerSubtitleTrack as _SchemaMediaServerSubtitleTrack
+
+if TYPE_CHECKING:
+    from app.adapters.system.readonlystorage import ReadStorage
 
 _STREAM_CHUNK_SIZE = 256 * 1024
 _AUDIO_STREAM_CHUNK_SIZE = 64 * 1024
@@ -476,6 +479,14 @@ def _resolve_strm_source(path: Path, configured_hosts: set[str]) -> tuple[str, P
     except OSError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="STRM 文件不可读取") from None
 
+    kind, source = resolve_strm_text(path, content, configured_hosts)
+    if kind == "file" and (not isinstance(source, Path) or not source.is_file()):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="STRM 指向的媒体文件不存在")
+    return kind, source
+
+
+def resolve_strm_text(path: Path, content: str, configured_hosts: set[str]) -> tuple[str, Path | str]:
+    """仅解析 STRM 内容和相对目标，由各存储在自己的授权目录内核验文件。"""
     target = _extract_strm_target_line(content)
     if not target:
         raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="STRM 文件内容无效")
@@ -488,8 +499,6 @@ def _resolve_strm_source(path: Path, configured_hosts: set[str]) -> tuple[str, P
     source_path = Path(source)
     if not source_path.is_absolute():
         source_path = path.parent / source_path
-    if not source_path.is_file():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="STRM 指向的媒体文件不存在")
     return "file", source_path
 
 
@@ -535,6 +544,7 @@ def _subtitle_tracks(
     video_path: Path,
     request: Request,
     server: Optional[str] = None,
+    *, storage_candidates: Optional[list[Path]] = None,
 ) -> list[_SchemaMediaServerSubtitleTrack]:
     """
     枚举视频同目录中名称匹配的常见外挂字幕。
@@ -543,18 +553,21 @@ def _subtitle_tracks(
     :param video_path: 视频或 STRM 文件路径
     :param request: 用于生成当前实例字幕流地址的请求
     :param server: 可选媒体服务器配置名，避免同一条目标识跨服务器冲突
+    :param storage_candidates: 非本机存储的已核验同目录文件清单
     :return: 已校验的外挂字幕清单
     """
     try:
-        candidates = sorted(video_path.parent.iterdir(), key=lambda candidate: candidate.name.casefold())
+        candidates = sorted(storage_candidates if storage_candidates is not None else video_path.parent.iterdir(),
+                            key=lambda candidate: candidate.name.casefold())
     except OSError:
         return []
     tracks = []
     for candidate in candidates:
         if (
             candidate.suffix.casefold() not in _SUBTITLE_EXTENSIONS
-            or not candidate.is_file()
-            or not _is_sidecar_in_media_directory(video_path, candidate)
+            or candidate.parent != video_path.parent
+            or (storage_candidates is None and (not candidate.is_file()
+                or not _is_sidecar_in_media_directory(video_path, candidate)))
             or not _is_matching_subtitle(video_path, candidate)
         ):
             continue
@@ -1053,6 +1066,25 @@ def _open_upstream_stream(
         if insecure_client is not None:
             insecure_client.close()
         raise
+
+
+def storage_stream_response(
+    reader: "ReadStorage", item: _SchemaFileItem, range_header: Optional[str], *, head_only: bool,
+    hosts: Callable[[], set[str]], client_user_agent: Optional[str] = None,
+    proxy: Callable[..., StreamingResponse],
+) -> StreamingResponse:
+    """文件管理与本地媒体库共用按需签链、上游请求头和可定位句柄的 Range 响应。"""
+    direct = reader.get_file_stream_url(item)
+    if direct:
+        url, headers = direct
+        return proxy(url, range_header, hosts(), extra_headers=_merge_stream_user_agent(headers or None, client_user_agent),
+                     head_only=head_only)
+    opened = reader.open_file_stream(item)
+    if opened:
+        handle, size = opened
+        return _seekable_stream_response(handle, size, item.name or Path(item.path or "media").name, range_header,
+                                         head_only=head_only)
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="该存储暂不支持在线流式播放")
 
 
 def read_stream_bytes(url: str, headers: dict[str, str], hosts: set[str], limit: int) -> bytes:

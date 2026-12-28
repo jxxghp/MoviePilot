@@ -178,6 +178,7 @@ class RefreshMediaItem(BaseModel):
     season: Optional[int] = Field(default=None, description="季编号")
     episode: Optional[int] = Field(default=None, description="集编号")
     target_path: Optional[Path] = Field(default=None, description="目录")
+    target_storage: Optional[str] = Field(default=None, description="目标存储实例，省略时为本地")
 
 
 class MediaServerPlayedRequest(BaseModel):
@@ -240,6 +241,7 @@ class MediaServerLibrary(BaseModel):
     path: Optional[Union[str, List[str]]] = Field(default=None, description="路径")
     type: Optional[str] = Field(default=None, description="类型")
     item_count: Optional[int] = Field(default=None, description="媒体库内媒体数量")
+    index_state: Optional[Literal["indexing", "offline"]] = Field(default=None, description="仅在首次建库或目录不可用时返回")
     image: Optional[str] = Field(default=None, description="封面图")
     image_list: Optional[List[str]] = Field(default=None, description="封面图列表")
     link: Optional[str] = Field(default=None, description="跳转链接")

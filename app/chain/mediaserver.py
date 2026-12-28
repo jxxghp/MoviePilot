@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple, Union, cast
 
 from app.application.mediaserver import (
+    LibraryChangePath,
     MediaServerBrowseIndexUnavailable,
     MediaServerBrowseName,
     MediaServerQueryError,
@@ -19,6 +20,7 @@ from app.application.mediaserver import (
     current_library_scope,
     get_builtin_media_config,
     get_mediaserver_configs,
+    library_change_path,
     media_library_scope,
 )
 from app.application.security.url import SecurityUtils
@@ -1349,14 +1351,14 @@ class MediaServerChain(ChainBase):
         transfer = data.get("transferinfo") if isinstance(data, dict) else getattr(data, "transferinfo", None)
         paths = set()
         for item in (source, getattr(transfer, "target_item", None), getattr(transfer, "target_diritem", None)):
-            if item and (getattr(item, "storage", None) or "local") == "local" and getattr(item, "path", None):
-                paths.add(Path(item.path))
+            if item and getattr(item, "path", None):
+                paths.add(library_change_path(getattr(item, "storage", None), Path(item.path)))
         if paths:
             from app.application.localrefresh import request_local_refresh
 
             request_local_refresh(paths)
 
-    def refresh_local_paths(self, paths: set[Path]) -> None:
+    def refresh_local_paths(self, paths: set[LibraryChangePath]) -> None:
         """
         先定位分库，释放发现作用域后再分库更新。某个目录失败时仍尝试其它目录。
         """
@@ -1388,15 +1390,16 @@ class MediaServerChain(ChainBase):
     async def index_local_library(self, progress_callback: Optional[Callable[..., None]] = None) -> None:
         """保持调度任务所有权到扫描终态，手动启动时立即释放 HTTP 请求线程。"""
         from app.application.localrefresh import run_scheduled_scan
-        from app.runtime.execution import run_in_threadpool_to_completion
+        from app.runtime.thread import ThreadHelper
 
-        await run_in_threadpool_to_completion(
+        # 使用宿主托管的后台线程池。即使调度器关闭，队列也会在写库结束后才归还扫描权。
+        await ThreadHelper().run(
             run_scheduled_scan, lambda: self.sync_local(progress_callback=progress_callback, scheduled=True),
         )
 
     def sync_local(self, library_id: Optional[str] = None,
                    progress_callback: Optional[Callable[..., None]] = None, *,
-                   changed_paths: frozenset[Path] = frozenset(), scheduled: bool = False) -> Optional[tuple[int, int]]:
+                   changed_paths: frozenset[LibraryChangePath] = frozenset(), scheduled: bool = False) -> Optional[tuple[int, int]]:
         """
         在同一后台快照内枚举并原子发布本地作品。未装载模块时保留现有索引。
 

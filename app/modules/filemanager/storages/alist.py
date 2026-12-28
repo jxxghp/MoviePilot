@@ -222,6 +222,39 @@ class Alist(StorageBase, metaclass=Singleton):
         """
         return True if self.__generate_token() else False
 
+    def _list_page(self, path: str, password: Optional[str], page: int, per_page: int,
+                   refresh: bool) -> Optional[dict[str, Any]]:
+        """请求单页目录。传输或业务失败时通知调用方放弃此前各页，不能发布部分清单。"""
+        resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
+            self.__get_api_url("/api/fs/list"),
+            json={"path": path, "password": password, "page": page, "per_page": per_page, "refresh": refresh},
+        )
+        if resp is None:
+            logger.warn(f"【OpenList】请求获取目录 {path} 的文件列表失败，无法连接alist服务")
+            return None
+        if resp.status_code != 200:
+            logger.warn(f"【OpenList】请求获取目录 {path} 的文件列表失败，状态码：{resp.status_code}")
+            return None
+        result = resp.json()
+        if result["code"] != 200:
+            logger.warn(f"【OpenList】获取目录 {path} 的文件列表失败，错误信息：{result['message']}")
+            return None
+        data = result.get("data")
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _checked_total(page_data: dict[str, Any], expected: Optional[int]) -> int:
+        """要求各页总数一致，仅显式返回的空目录允许缺省内容为 null。"""
+        total = page_data.get("filtered_total")
+        if total is None:
+            total = page_data.get("total")
+        content = page_data.get("content")
+        if (type(total) is not int or total < 0 or (expected is not None and total != expected)
+                or "content" not in page_data or (content is not None and not isinstance(content, list))
+                or (total and not content)):
+            raise StorageQueryError("OpenList 分页总数无效或已变化")
+        return total
+
     def list_strict(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
         """校验所有分页和子项总数，缺页时不交付不完整的目录清单。"""
         if fileitem.type != "dir" or not fileitem.path:
@@ -266,53 +299,14 @@ class Alist(StorageBase, metaclass=Singleton):
         auto_page = per_page <= 0
         effective_per_page = OPENLIST_MAX_LIST_PAGE_SIZE if auto_page else per_page
         while True:
-            resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
-                self.__get_api_url("/api/fs/list"),
-                json={
-                    "path": fileitem.path,
-                    "password": password,
-                    "page": current_page,
-                    "per_page": effective_per_page,
-                    "refresh": refresh,
-                },
-            )
-
-            if resp is None:
-                logger.warn(
-                    f"【OpenList】请求获取目录 {fileitem.path} 的文件列表失败，无法连接alist服务"
-                )
+            page_data = self._list_page(fileitem.path, password, current_page, effective_per_page, refresh)
+            if page_data is None:
                 if strict:
                     raise StorageQueryError("OpenList 未返回有效的目录分页")
                 return []
-            if resp.status_code != 200:
-                logger.warn(
-                    f"【OpenList】请求获取目录 {fileitem.path} 的文件列表失败，状态码：{resp.status_code}"
-                )
-                if strict:
-                    raise StorageQueryError("OpenList 未返回有效的目录分页")
-                return []
-
-            result = resp.json()
-
-            if result["code"] != 200:
-                logger.warn(
-                    f"【OpenList】获取目录 {fileitem.path} 的文件列表失败，错误信息：{result['message']}"
-                )
-                if strict:
-                    raise StorageQueryError("OpenList 未返回有效的目录分页")
-                return []
-
-            page_data = result["data"]
-            page_content = page_data.get("content") or []
             if strict:
-                total_count = page_data.get("filtered_total")
-                if total_count is None:
-                    total_count = page_data.get("total")
-                if (type(total_count) is not int or total_count < 0 or not isinstance(page_content, list)
-                        or (expected is not None and expected != total_count)
-                        or (not page_content and (total_count or "content" not in page_data))):
-                    raise StorageQueryError("OpenList 分页总数无效或已变化")
-                expected = total_count
+                expected = self._checked_total(page_data, expected)
+            page_content = page_data.get("content") or []
             items.extend(
                 [
                     _SchemaFileItem(

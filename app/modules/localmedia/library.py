@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from urllib.parse import urlencode
 
 from fastapi import HTTPException
@@ -19,14 +19,17 @@ import app.schemas.mediaserver as media
 from app.adapters.mediastream import _is_audio_path, _is_matching_subtitle
 from app.adapters.system import locallibrary as files
 from app.application.audio import AudioMetadataHelper
+from app.application.localrefresh import local_scan_status
 from app.application.localwatch import WatchHistory
 from app.application.mediaserver import (
+    LibraryChangePath,
     LocalPageQuery,
     MediaLibraryScope,
     MediaServerBrowseName,
     MediaServerQueryError,
     MusicMediaServerHelper,
     build_media_server_browse_index,
+    changed_storage_paths,
     current_library_scope,
 )
 from app.domain.context import MediaInfo, MusicInfo
@@ -300,7 +303,7 @@ def _music_cards(folder: files.LocalFolder, path: Path) -> list[MediaServerItemD
     :return: 可选专辑卡片及可播放曲目
     """
     relative = path.relative_to(folder.root)
-    tags = AudioMetadataHelper.read_tags(path)
+    tags = AudioMetadataHelper.read_tags(path) if folder.storage == "local" else None
     meta = tags.apply_path_context(relative) if tags else AudioMetadataHelper.read_filename(relative)
     artist = next(iter(meta.artists), None) or meta.album_artist
     album_artist = meta.album_artist or artist
@@ -361,15 +364,11 @@ class _Cards:
         self.backdrop_art: dict[str, Path] = {}
         self.thumb_art: dict[str, Path] = {}
         for path, modified in videos.items():
-            if not sidecars and not files.contained(folder.root, path):
+            if not sidecars and (folder.storage != "local" or not files.contained(folder.root, path)):
                 continue
-            description = path
-            if (path.suffix.lower() == ".m2ts" and path.parent.name.upper() == "STREAM"
-                    and path.parent.parent.name.upper() == "BDMV" and path.parents[2].is_relative_to(folder.root)):
-                disc = path.parents[2]
-                description = disc / (disc.name + ".m2ts")
+            description = self._description_path(folder.root, path)
             if _is_audio_path(path):
-                if not music_enabled() or not files.contained(folder.root, path):
+                if not music_enabled() or (folder.storage == "local" and not files.contained(folder.root, path)):
                     continue
                 cards = _music_cards(folder, path)
             else:
@@ -392,10 +391,19 @@ class _Cards:
                         self.thumb_art[card.item_id] = thumb
                 self.updated[card.item_id] = max(modified, self.updated.get(card.item_id, 0))
             versions = self.paths.setdefault(cards[-1].item_id, {})
-            versions[files.identity(folder.id, str(path.relative_to(folder.root)))] = path
+            versions[folder.version_id(path)] = path
         for key, card in self.items.items():
             for field, link in _image_links(key, key in self.art, key in self.backdrop_art, key in self.thumb_art).items():
                 setattr(card, field, link)
+
+    @staticmethod
+    def _description_path(root: Path, path: Path) -> Path:
+        """蓝光主片按光盘目录匹配同名元数据和图片，保留实际播放文件路径。"""
+        if (path.suffix.lower() == ".m2ts" and path.parent.name.upper() == "STREAM"
+                and path.parent.parent.name.upper() == "BDMV" and path.parents[2].is_relative_to(root)):
+            disc = path.parents[2]
+            return disc / (disc.name + ".m2ts")
+        return path
 
     def _identify_series(self, cards: list[media.MediaServerItemDetail], ambiguous: frozenset[str]) -> None:
         """
@@ -468,6 +476,23 @@ class _Index:
             return _Index({})
         candidates = (self.paths[item_id],) if item_id in self.paths else self.paths.values()
         videos: dict[Path, int] = {}
+        if folder.storage != "local":
+            tree = files.folder_tree(folder)
+            directories = tree.read(0)
+            sidecars = files.Sidecars(folder.root, directories)
+            for versions in candidates:
+                for path in versions.values():
+                    entry = directories.get(path.parent)
+                    if not entry or path not in entry.videos:
+                        continue
+                    nfo = path.with_suffix(".nfo")
+                    tags = sidecars.get(nfo) or {}
+                    if tags.get("mpaa", "").casefold() not in allowed:
+                        continue
+                    if item_id and not files.verify_storage_rating(folder, nfo, allowed):
+                        continue
+                    videos[path] = entry.videos[path]
+            return _Index({folder.root: _Cards(folder, videos, sidecars, self.ambiguous)}, self.ambiguous)
         for versions in candidates:
             for path in versions.values():
                 if files.rating_allowed(folder.root, path, allowed):
@@ -565,6 +590,13 @@ class _LibraryIndex:
         }
         return _Index(separated, ambiguous)
 
+    def published(self) -> _Index | None:
+        """建库期间不等待目录或 NFO 读取锁，只使用同一已授权根目录发布过的完整卡片。"""
+        snapshot = self._snapshot
+        if self._directories and files.folder_tree(self._folder).readable():
+            return snapshot
+        return None
+
     def read(self, generation: int, progress: Callable[[float, str], None] | None = None) -> _Index:
         """
         未变化时直接返回快照。仅重建发生变化的目录，不依赖请求用户。
@@ -574,7 +606,7 @@ class _LibraryIndex:
         :return: 与该目录树对应的汇总
         """
         with self._lock:
-            directories = files.scan(self._folder.root).read(generation)
+            directories = files.folder_tree(self._folder).read(generation)
             if directories is not self._directories:
                 def metadata_progress(done: int, total: int) -> None:
                     """仅报告读取数量，不公开目录或文件路径。"""
@@ -590,20 +622,22 @@ class _LibraryIndex:
                         )
                     if progress and (number % 128 == 0 or number == len(directories)):
                         progress(0.6 + 0.4 * number / len(directories), f"整理条目（{number}/{len(directories)}）")
-                self._snapshot = self._combine(groups, sidecars)
+                snapshot = self._combine(groups, sidecars)
                 del sidecars
-                self._snapshot.fingerprint = files.identity(
-                    "page-v2", music_enabled(), str(self._folder.root), self._folder.merge_group,
+                snapshot.fingerprint = files.identity(
+                    "page-v2", music_enabled(), self._folder.root_key(), self._folder.merge_group,
                     [(str(path), entry.stamp, sorted((p.name, modified) for p, modified in entry.videos.items()),
                       sorted(entry.sidecars.items())) for path, entry in sorted(directories.items())],
                 )
                 self._groups = groups
+                self._snapshot = snapshot
                 self._directories = directories
             return self._snapshot
 
 
 @lru_cache(maxsize=12)
-def _index(library_id: str, root: Path, merge_group: str = "", version: int = 0) -> _LibraryIndex:
+def _index(library_id: str, root: Path, merge_group: str = "", version: int = 0,
+           storage: str = "local", storage_type: str = "") -> _LibraryIndex:
     """
     同一路径可配置为不同媒体库，每个库独立生成条目标识和版本标识。
 
@@ -614,7 +648,8 @@ def _index(library_id: str, root: Path, merge_group: str = "", version: int = 0)
     :return: 该库的增量索引
     """
     del version
-    return _LibraryIndex(files.LocalFolder(id=library_id, name=library_id, root=root, merge_group=merge_group))
+    return _LibraryIndex(files.LocalFolder(id=library_id, name=library_id, root=root, merge_group=merge_group,
+                                           storage=storage, storage_type=storage_type))
 
 
 class LocalLibrary:
@@ -651,9 +686,9 @@ class LocalLibrary:
         self.art: dict[str, Path] = {}
         self.backdrop_art: dict[str, Path] = {}
         self.thumb_art: dict[str, Path] = {}
-        self.poster_roots: dict[str, Path] = {}
-        self.backdrop_roots: dict[str, Path] = {}
-        self.thumb_roots: dict[str, Path] = {}
+        self.poster_folders: dict[str, files.LocalFolder] = {}
+        self.backdrop_folders: dict[str, files.LocalFolder] = {}
+        self.thumb_folders: dict[str, files.LocalFolder] = {}
         self.membership: dict[str, set[str]] = {}
         self.sources: dict[str, files.LocalFolder] = {}
         self._ratings: dict[str, list[str]] = {}
@@ -663,14 +698,31 @@ class LocalLibrary:
         snapshots = []
         scope = current_library_scope()
         report = scope.progress if scope and scope.background and scope.refresh else None
+        self._index_states: dict[str, Literal["indexing", "offline"]] = {}
+        status = local_scan_status()
+        scanning = not report and status.state in {"running", "queued"}
         for number, folder in enumerate(self.folders):
             def building(fraction: float, text: str, offset: int = number, name: str = folder.name) -> None:
                 """把元数据和条目构建进度按分库合并到一次任务内。"""
                 if report:
                     report(value=35 + 45 * (offset + fraction) / len(self.folders), text=f"{name} · {text}")
 
-            index = _index(folder.id, folder.root, folder.merge_group, config_version)
-            snapshots.append((folder, index.read(generation, building if report else None)))
+            index = _index(folder.id, folder.root, folder.merge_group, config_version, folder.storage, folder.storage_type)
+            try:
+                if scanning and (not status.library_id or status.library_id == folder.id):
+                    snapshot = index.published()
+                    if snapshot is None:
+                        self._index_states[folder.id] = "indexing"
+                        continue
+                else:
+                    snapshot = index.read(generation, building if report else None)
+                    if index.published() is None:
+                        raise OSError("未能读取完整目录")
+                snapshots.append((folder, snapshot))
+            except OSError as exc:
+                if report:
+                    raise MediaServerQueryError("媒体库目录不可用，请检查存储连接或挂载") from exc
+                self._index_states[folder.id] = "offline"
         self.revisions = {folder.id: snapshot.fingerprint for folder, snapshot in snapshots}
         self._page_reader = page_reader
         self._snapshots = snapshots
@@ -720,17 +772,17 @@ class LocalLibrary:
             self.updated[key] = max(snapshot.updated[key], self.updated.get(key, 0))
             if key in snapshot.art and key not in self.art:
                 self.art[key] = snapshot.art[key]
-                self.poster_roots[key] = folder.root
+                self.poster_folders[key] = folder
                 if not self._readonly:
                     self.items[key].poster = snapshot.items[key].poster
             if key in snapshot.backdrop_art and key not in self.backdrop_art:
                 self.backdrop_art[key] = snapshot.backdrop_art[key]
-                self.backdrop_roots[key] = folder.root
+                self.backdrop_folders[key] = folder
                 if not self._readonly:
                     self.items[key].backdrop = snapshot.items[key].backdrop
             if key in snapshot.thumb_art and key not in self.thumb_art:
                 self.thumb_art[key] = snapshot.thumb_art[key]
-                self.thumb_roots[key] = folder.root
+                self.thumb_folders[key] = folder
                 if not self._readonly:
                     self.items[key].thumb = snapshot.items[key].thumb
             if key in snapshot.paths:
@@ -769,6 +821,12 @@ class LocalLibrary:
         :return: 是否允许读取
         """
         ratings = self._ratings.get(folder.id)
+        if folder.storage != "local":
+            if not music_enabled() and _is_audio_path(path):
+                return False
+            return files.storage_contains(folder, path) and (ratings is None or files.verify_storage_rating(
+                folder, path.with_suffix(".nfo"), {value.strip().casefold() for value in ratings if value.strip()},
+            ))
         return ((music_enabled() or not _is_audio_path(path)) and files.contained(folder.root, path)
                 and path in files.inventory(folder.root)
                 and (ratings is None or files.rating_allowed(folder.root, path,
@@ -873,18 +931,33 @@ class LocalLibrary:
         item.media_sources = []
         for key, path in self.paths.get(item_id, {}).items():
             folder = self.source_folder(key)
-            if files.contained(folder.root, path):
+            if folder.storage != "local":
+                try:
+                    directory = folder.remote
+                    if directory is None:
+                        continue
+                    remote_item = directory.get(path)
+                    original_source = media.MediaServerMediaSource(
+                        id=key, name=path.stem, container=path.suffix[1:].lower(), size=remote_item.size,
+                        duration_ms=item.duration_ms,
+                    )
+                except OSError:
+                    continue
+            elif files.contained(folder.root, path):
                 original_source = files.source(path, key)
-                if len(self.membership[item_id]) > 1:
-                    original_source.name = f"{folder.name} · {original_source.name or path.stem}"
                 if item.item_type == "Episode":
                     files.apply_detected_chapters(path, original_source)
-                item.media_sources.append(original_source)
+            else:
+                continue
+            if len(self.membership[item_id]) > 1:
+                original_source.name = f"{folder.name} · {original_source.name or path.stem}"
+            item.media_sources.append(original_source)
         if item.media_sources:
             item.duration_ms = item.media_sources[0].duration_ms or item.duration_ms
             item.chapters = item.media_sources[0].chapters
             for original in list(item.media_sources):
-                if item.item_type != "Audio" and self.source_folder(original.id).convert:
+                owner = self.source_folder(original.id)
+                if item.item_type != "Audio" and owner.storage == "local" and owner.convert:
                     for profile in self._profiles(item_id, original):
                         profile.name = f"{profile.name} · {original.name}"
                         item.media_sources.append(profile)
@@ -938,7 +1011,8 @@ class LocalLibrary:
             if version and version != source.id:
                 continue
             path = self.paths[item_id][source.id.split("_", 1)[0]]
-            if files.contained(self.source_folder(source.id).root, path):
+            folder = self.source_folder(source.id)
+            if folder.storage != "local" or files.contained(folder.root, path):
                 return path, source
         raise HTTPException(404, "媒体版本不可用")
 
@@ -954,7 +1028,8 @@ class LocalLibrary:
                     and folder.id in self.membership[item.item_id]]
             result.append(media.MediaServerLibrary(
                 id=folder.id, item_id=folder.id, server=SERVER, server_type=_TYPE,
-                name=folder.name, type="mixed", item_count=len(rows),
+                name=folder.name, type="mixed", item_count=None if folder.id in self._index_states else len(rows),
+                index_state=self._index_states.get(folder.id),
                 image_list=[item.poster for item in rows if item.poster][:4],
             ))
         return result
@@ -1223,8 +1298,7 @@ class LocalCatalog:
                         raise ValueError("指定媒体库不存在")
                     self.folders = [f for f in self.folders if f.id == target.id or
                                     (target.merge_group and f.merge_group == target.merge_group)]
-                if any(not f.root.is_absolute() or f.root.parent == f.root or f.root.resolve() != f.root
-                       for f in self.folders):
+                if any(not f.valid_root() for f in self.folders):
                     raise ValueError("目录无效")
             elif scope.member:
                 self.folders = files.folders(scope.member.sub, scope.member.super_user is True)
@@ -1241,7 +1315,11 @@ class LocalCatalog:
         if current_library_scope() is not self.scope:
             raise MediaServerQueryError("本地媒体库授权已失效")
         if self._view is None:
-            self._scans = [files.scan(root) for root in dict.fromkeys(f.root for f in self.folders)]
+            try:
+                owners = {files.folder_tree(folder): folder for folder in self.folders}
+                self._scans = list(owners)
+            except OSError as exc:
+                raise MediaServerQueryError("本地媒体库存储不可用") from exc
             if self.scope.refresh:
                 try:
                     for number, scan in enumerate(self._scans):
@@ -1252,25 +1330,29 @@ class LocalCatalog:
                                                     text=f"检查目录（{offset + 1}/{len(self._scans)}），已检查 {count} 个目录")
 
                         enumerated(0)
-                        scan.refresh(calibrate=not self.scope.changed_paths, changed_paths=self.scope.changed_paths,
-                                     progress=enumerated)
+                        owner = owners[scan]
+                        dirty = changed_storage_paths(self.scope.changed_paths, owner.storage)
+                        if self.scope.changed_paths and not any(path.is_relative_to(owner.root) for path in dirty):
+                            # 同组合并只需复用未受影响分库的授权快照。
+                            continue
+                        scan.refresh(calibrate=not dirty, changed_paths=dirty, progress=enumerated)
                 except OSError as exc:
                     raise MediaServerQueryError("本地媒体库扫描未完成") from exc
             view = LocalLibrary(self.scope.member, history=False,
                                 _job_folders=self.folders if self.scope.background else None)
-            if any(not scan.confirmed() for scan in self._scans):
-                raise MediaServerQueryError("本地媒体库目录离线或尚未完成扫描")
+            if self.scope.refresh and any(not scan.confirmed() for scan in self._scans):
+                raise MediaServerQueryError("媒体库目录未能完整核对，请检查存储连接或挂载")
             self._build(view)
             self._view = view
         return self._view
 
-    def affected_libraries(self, paths: set[Path]) -> list[str]:
+    def affected_libraries(self, paths: set[LibraryChangePath]) -> list[str]:
         """
         使用已配置的根目录定位事件所属分库。同组合并库只需发起一次同步。
         """
         groups: dict[tuple[str, str], str] = {}
         for folder in self.folders:
-            if any(path.is_relative_to(folder.root) for path in paths):
+            if any(path.is_relative_to(folder.root) for path in changed_storage_paths(paths, folder.storage)):
                 key = ("group", folder.merge_group) if folder.merge_group else ("library", folder.id)
                 groups.setdefault(key, folder.id)
         return list(groups.values())
@@ -1312,7 +1394,7 @@ class LocalCatalog:
                 "versions": [*sorted(self.versions[key])], "title": row.title.casefold(),
                 "original": (row.original_title or "").casefold(), "premiere": row.premiere_date or str(row.year or ""),
                 "rating": row.rating or 0.0, "genres": [*row.genres],
-                "root": files.identity(str(view.locations[key].root), view.locations[key].merge_group),
+                "root": files.identity(view.locations[key].root_key(), view.locations[key].merge_group),
             }
         if row.media_type == MediaType.MUSIC.value:
             note = dict(note or {}, artist=row.artist, album=row.album, song_count=row.child_count)
@@ -1379,10 +1461,18 @@ class LocalCatalog:
                 return ExistMediaInfo(type=MediaType.MUSIC, server=SERVER, server_type="local", itemid=key)
         return None
 
-    def exists(self, media: MediaInfo | MusicInfo) -> Optional[ExistMediaInfo]:
+    def exists(self, media: MediaInfo | MusicInfo, *, strict: bool = True) -> Optional[ExistMediaInfo]:
         """
-        同一来源的多个目录取季集并集，返回可跳转的首个授权作品。
+        同一来源的多个目录取季集并集。严格补缺需核对所有来源，日常浏览可复用已发布快照。
         """
+        if strict:
+            view = self.view
+            status = local_scan_status()
+            if (status.state in {"running", "queued"} and
+                    (not status.library_id or any(folder.id == status.library_id for folder in self.folders))):
+                raise MediaServerQueryError("媒体库索引正在更新，暂缓判断缺失")
+            if len(view.revisions) != len(self.folders) or any(not scan.confirmed() for scan in self._scans):
+                raise MediaServerQueryError("媒体库目录未能完整核对，请检查存储连接或挂载")
         if isinstance(media, MusicInfo):
             return self._match_music(media)
         if not isinstance(media, MediaInfo) or media.type not in (MediaType.MOVIE, MediaType.TV):

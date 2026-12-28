@@ -651,6 +651,57 @@ async def test_manual_and_periodic_index_status(standalone: SimpleNamespace, mon
     assert manage_libraries({}).scan.state == "complete"
 
 
+@pytest.mark.parametrize("cold", [False, True])
+def test_read_during_index_build(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, cold: bool) -> None:
+    """在真正的目录扫描锁内暂停写入，浏览与统计继续，严格查重等待，撤权立即生效。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from app.application import localrefresh
+
+    state = standalone
+    queue = localrefresh.LocalRefreshQueue(state.chain.refresh_local_paths, files.settings_present, state.chain.sync_local)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    if not cold:
+        assert state.chain.sync_local() == (2, 0)
+    (state.root / "Later.mp4").touch()
+    read = files._directory_snapshot
+    waiting, resume = Event(), Event()
+
+    def delay(path, *args):
+        """只暂停第一层检查，模拟目录数量较多时有其他请求进入。"""
+        if path == state.root:
+            waiting.set()
+            assert resume.wait(10)
+        return read(path, *args)
+
+    monkeypatch.setattr(files, "_directory_snapshot", delay)
+    viewer = TokenPayload(sub=7, username="member")
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        operation = workers.submit(state.chain.sync_local, "a")
+        try:
+            assert waiting.wait(5)
+            view = workers.submit(state.chain.user_library, viewer, history=False).result(timeout=2)
+            row, = view.libraries()
+            assert row.index_state == ("indexing" if cold else None)
+            assert row.item_count == (None if cold else 1)
+            with mediaserver.media_library_scope(member=viewer):
+                assert state.module.media_statistic()[0].movie_count == (0 if cold else 1)
+            with mediaserver.media_library_scope(background=True), pytest.raises(
+                    mediaserver.MediaServerQueryError, match="暂缓判断缺失"):
+                state.chain.media_exists(state.film, server=library.SERVER, raise_on_query_failure=True)
+            viewer.sub = 99
+            assert not state.chain.user_library(viewer, history=False).libraries()
+        finally:
+            resume.set()
+        assert operation.result(timeout=5) == (2 if cold else 1, 0)
+    viewer.sub = 7
+    assert state.chain.user_library(viewer, history=False).libraries()[0].item_count == 2
+    state.root.rename(state.root.with_name("disconnected"))
+    row, = state.chain.user_library(viewer, history=False).libraries()
+    assert row.index_state == "offline" and row.item_count is None
+
+
 def test_dashboard_includes_only_scoped_local_counts(standalone: SimpleNamespace) -> None:
     """
     仪表板通过已验证的账号统计；没有请求作用域的分发、明确的外部服务查询均不计入本地库。
@@ -761,36 +812,41 @@ def _sample_movie(path: Path) -> None:
         path.write_bytes(b"isolated-local-library-sample" * 128)
 
 
+def _restart_library(state: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """移除所有进程内目录快照后，仅从本次 SQLite 数据库恢复播放状态。"""
+    from app.application import localwatch
+    from app.application.security.userconfig import UserConfigurationService
+    from app.db.adapters.configuration import TransactionalUserConfigurationRepository
+    from app.db.oper.userconfig import UserConfigOper
+
+    state.module.stop()
+    files.scan.cache_clear()
+    files._storage_tree.cache_clear()
+    files._nfo.cache_clear()
+    snapshot = object.__new__(UserConfigOper)
+    snapshot.__init__()
+    repository = TransactionalUserConfigurationRepository(state.sessions, snapshot)
+    repository.load_snapshot()
+    config = UserConfigurationService(repository)
+    monkeypatch.setattr(localwatch, "get_configured_user_configuration", lambda: config)
+
+
 def _delivery_chains(state: SimpleNamespace, inbox: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """
     连接真实下载、订阅、完成及观看记录事务，仅替换外部来源、下载器、通知和统计上报。
     """
-    from app.application import localwatch
     from app.application.directory import DirectoryHelper
-    from app.application.security.userconfig import UserConfigurationService
     from app.chain.download import DownloadChain
     from app.chain.subscribe.facade import SubscribeChain
-    from app.db.adapters.configuration import TransactionalUserConfigurationRepository
     from app.db.adapters.history.download import TransactionalDownloadHistoryRepository
     from app.db.adapters.subscription import TransactionalSubscriptionRepository
-    from app.db.oper.userconfig import UserConfigOper
     from app.schemas.message import Message
     from app.schemas.system import TransferDirectoryConf
     from app.startup.composition import subscription
 
     def restart() -> None:
-        """
-        丢弃目录、卡片及成员进程快照，新建仓储只从本次 SQLite 读取进度。
-        """
-        state.module.stop()
-        files.scan.cache_clear()
-        files._nfo.cache_clear()
-        snapshot = object.__new__(UserConfigOper)
-        snapshot.__init__()
-        repository = TransactionalUserConfigurationRepository(state.sessions, snapshot)
-        repository.load_snapshot()
-        config = UserConfigurationService(repository)
-        monkeypatch.setattr(localwatch, "get_configured_user_configuration", lambda: config)
+        """重建本地媒体、存储和成员快照。"""
+        _restart_library(state, monkeypatch)
 
     restart()
     monkeypatch.setattr(DirectoryHelper, "get_download_dirs", lambda _self: [
@@ -1049,3 +1105,173 @@ def test_scheduled_index_keeps_new_events(standalone: SimpleNamespace, monkeypat
     refresh.assert_called_once_with({changed})
     standalone.config.write_text("[]")
     assert not standalone.chain.local_index_enabled()
+
+
+@pytest.fixture
+def stored_library(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+    """三个互不共享的存储账号提供相同的虚拟目录。只替换底层文件访问，不创建镜像挂载。"""
+    from io import BytesIO
+
+    from app.adapters.system import readonlystorage
+    from app.schemas.exception import StorageQueryError
+    from app.schemas.file import FileItem
+    from app.schemas.system import StorageConf
+
+    state = standalone
+    state.config.write_text("[]")
+    stores = {"nas-a": "smb", "cloud-b": "u115", "cloud-c": "alipan"}
+    state.accounts = [StorageConf(id=key, type=kind, name=key, config={"private": "hidden"})
+                      for key, kind in stores.items()]
+    base = state.root
+    state.data = {key: {
+        base: None,
+        base / "Film.mp4": key.encode() * 50,
+        base / "Film.nfo": f"<movie><title>{key}</title><mpaa>G</mpaa><tmdbid>{100 + n}</tmdbid></movie>".encode(),
+        base / "poster.jpg": b"poster-" + key.encode(),
+        base / "Film.zh.srt": b"caption-" + key.encode(),
+        base / "Unrelated.srt": b"ignored",
+        base / "TV": None,
+        base / "TV/tvshow.nfo": b"<tvshow><title>Serie</title><tmdbid>92</tmdbid></tvshow>",
+        base / "TV/Show.S01E01.mkv": b"one", base / "TV/Show.S01E03.mkv": b"three",
+    } for n, key in enumerate(stores)}
+    state.offline = set()
+    state.listed = []
+
+    def get(storage, path):
+        """精确返回文件或目录信息，包含模拟的提供方私有字段以核对输出隔离。"""
+        if path not in state.data[storage]:
+            return None
+        data = state.data[storage][path]
+        return FileItem(storage=storage, type="dir" if data is None else "file", path=str(path),
+                        name=path.name, size=len(data) if data is not None else None,
+                        fileid="private-object-" + path.name, modify_time=7, pickcode="private-pickcode")
+
+    def children(item):
+        """中途离线的子目录不能用部分结果替代完整快照。"""
+        state.listed.append((item.storage, Path(item.path)))
+        if item.storage in state.offline and item.name == "TV":
+            raise StorageQueryError("临时不可用")
+        return [get(item.storage, path) for path in state.data[item.storage] if path.parent == Path(item.path)]
+
+    def opened(item):
+        """用可定位流模拟 SMB，无完整文件下载。"""
+        data = state.data[item.storage][Path(item.path)]
+        return BytesIO(data), len(data)
+
+    state.reader = SimpleNamespace(get_file_item_strict=get, list_files_strict=children,
+                                   supports_file_stream=lambda _: True, open_file_stream=opened,
+                                   get_file_stream_url=lambda _: None)
+    monkeypatch.setattr(readonlystorage, "_accounts", lambda: state.accounts)
+    monkeypatch.setattr(readonlystorage, "_reader", lambda: state.reader)
+    _restart_library(state, monkeypatch)
+    state.folders = {}
+    for n, key in enumerate(stores):
+        folder = files.library_settings({7+n: "member"}, files.LibraryChange(
+            action="save", name=key, root=str(base), storage=key, users=[7+n],
+            revision=files.library_settings({}).revision,
+        )).folders[-1]
+        assert folder.storage_type == stores[key]
+        state.folders[key] = folder
+    yield state
+    files._storage_tree.cache_clear()
+
+
+@pytest.mark.parametrize("storage,uid", [("nas-a", 7), ("cloud-b", 8), ("cloud-c", 9)])
+def test_storage_library_index_and_playback(stored_library: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                            storage: str, uid: int) -> None:
+    """仅配置非本机存储完成查重、三账号同路径隔离、HTTP 播放、跨客户端接力及撤权。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.dependencies import locallibrary
+    from app.api.endpoints import mediaserver as routes
+
+    state = stored_library
+    assert state.chain.sync_local() == (6, 0)
+    assert state.chain.sync_local() == (0, 0)
+    with state.sessions() as session:
+        shows = session.query(MediaServerItem).filter_by(media_id="92").all()
+        assert len(shows) == 3 and all(item.seasoninfo == {"1": [1, 3]} for item in shows)
+    user = TokenPayload(sub=uid, username="viewer")
+    view = library.LocalLibrary(user)
+    film = next(value for value in view.items.values() if value.item_type == "Movie")
+    assert film.title == storage and len(view.folders) == 1
+    app = FastAPI()
+    monkeypatch.setattr(locallibrary, "MediaServerChain", lambda: state.chain)
+    monkeypatch.setattr(routes, "MediaServerChain", lambda: state.chain)
+    app.include_router(routes.router, prefix="/api/v1/mediaserver")
+    for dependency in (routes.verify_token, routes.verify_resource_token, routes.verify_media_stream_token):
+        app.dependency_overrides[dependency] = lambda: user
+    app.dependency_overrides[routes.get_optional_mediaserver_favorite_service] = lambda: None
+    with TestClient(app, base_url="http://testserver/api/v1/mediaserver/") as client:
+        params = {"server": library.SERVER, "itemid": film.item_id}
+        manifest = client.get("stream-info", params=params).json()["data"]
+        assert "private-" not in str(manifest) and str(state.root) not in str(manifest)
+        assert client.head(manifest["content_url"], headers={"Range": "bytes=1-7"}).status_code == 206
+        track, = manifest["subtitles"]
+        assert client.get(track["url"]).content == b"caption-" + storage.encode()
+        assert client.get(track["url"].replace("Film.zh.srt", "Unrelated.srt")).status_code == 404
+        assert client.get("http://testserver" + film.poster).content == b"poster-" + storage.encode()
+    _verify_local_resume(state, user, film.item_id, state.data[storage][state.root / "Film.mp4"],
+                         lambda: _restart_library(state, monkeypatch), monkeypatch, False)
+
+
+def test_storage_failed_scan_and_scoped_refresh(stored_library: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """失败保留原始条目，恢复后按存储回执增量更新，账号移除不回退到同路径本地目录。"""
+    from app.application import localrefresh
+    from app.runtime.events import Event
+    from app.schemas.file import FileItem
+    from app.schemas.types import EventType
+
+    state = stored_library
+    assert state.chain.sync_local() == (6, 0)
+    state.offline.add("cloud-b")
+    with pytest.raises(mediaserver.MediaServerQueryError):
+        state.chain.sync_local()
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).count() == 6
+    state.offline.clear()
+    state.listed.clear()
+    jobs = []
+    queue = localrefresh.LocalRefreshQueue(state.chain.refresh_local_paths, files.settings_present)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    monkeypatch.setattr(localrefresh, "ThreadHelper", lambda: SimpleNamespace(submit=jobs.append))
+    monkeypatch.setattr(localrefresh, "time", SimpleNamespace(sleep=lambda _: None))
+    target = state.root / "TV/Show.S01E02.mkv"
+    state.data["cloud-b"][target] = b"two"
+    item = FileItem(storage="cloud-b", type="file", path=str(target))
+    state.chain.refresh_after_transfer(Event(EventType.TransferComplete, {
+        "transferinfo": SimpleNamespace(target_item=item),
+    }))
+    jobs.pop()()
+    assert queue.status.state == "complete" and {name for name, _ in state.listed} == {"cloud-b"}
+    with state.sessions() as db:
+        rows = db.query(MediaServerItem).filter_by(media_id="92").all()
+        assert sum(row.seasoninfo == {"1": [1, 2, 3]} for row in rows) == 1
+    state.accounts.pop(1)
+    assert not library.LocalLibrary(TokenPayload(sub=8), history=False).items
+    with pytest.raises(mediaserver.MediaServerQueryError):
+        state.chain.sync_local()
+    assert library.LocalLibrary(TokenPayload(sub=7), history=False).items
+
+
+def test_storage_ratings_and_account_binding(stored_library: SimpleNamespace) -> None:
+    """按存储实例校验重叠、已有目录的兼容编辑、分级更改和类型替换。"""
+    state = stored_library
+    current = files.library_settings({})
+    assert "private" not in current.model_dump_json()
+    with pytest.raises(ValueError, match="相互包含"):
+        files.library_settings({}, files.LibraryChange(action="save", name="重叠", revision=current.revision,
+                                                        storage="nas-a", root=str(state.root / "TV")))
+    first = current.folders[0]
+    revised = files.library_settings({7: "viewer"}, files.LibraryChange(
+        action="save", name="改名", id=first.id, root=str(state.root), users=[7],
+        allowed_ratings={7: ["G"]}, revision=current.revision,
+    ))
+    assert revised.folders[0].storage == "nas-a"
+    member = TokenPayload(sub=7)
+    film, = library.LocalLibrary(member, history=False).items
+    state.data["nas-a"][state.root / "Film.nfo"] = b"<movie><mpaa>R</mpaa></movie>"
+    assert not library.LocalLibrary(member, film, history=False).items
+    state.accounts[0].type = "u115"
+    assert not library.LocalLibrary(member, history=False).items

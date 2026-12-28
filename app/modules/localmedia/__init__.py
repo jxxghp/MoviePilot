@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from typing import Any, Optional, Union
 
 from app.application.localrefresh import request_local_refresh
-from app.application.mediaserver import current_library_scope
+from app.application.mediaserver import current_library_scope, library_change_path
 from app.domain.context import MediaInfo, MusicInfo
 from app.modules import _ModuleBase
 from app.modules.localmedia.library import LocalCatalog, LocalLibrary, _index
@@ -214,7 +214,8 @@ class LocalMediaModule(_ModuleBase):
         """
         接收刮削链或插件的标准刷新提示。仅重新枚举与已配置目录相交的路径。
         """
-        request_local_refresh(item.target_path for item in items if item.target_path)
+        request_local_refresh(library_change_path(item.target_storage, item.target_path)
+                              for item in items if item.target_path)
 
     def mediaserver_play_url(self, server: str, item_id: Union[str, int]) -> Optional[str]:
         """
@@ -239,9 +240,9 @@ class LocalMediaModule(_ModuleBase):
         """
         按实际媒体身份重新查询。缓存编号可能已过期，严格分发时保留扫描失败异常。
         """
-        del itemid, query, raise_on_query_failure
+        del itemid, query
         catalog = self.get_instance(server)
-        return catalog.exists(mediainfo) if catalog else None
+        return catalog.exists(mediainfo, strict=raise_on_query_failure) if catalog else None
 
     def mediaserver_user_library(self, user: TokenPayload, item_id: str | None = None,
                                  history: bool = True, page_reader: Any = None) -> LocalLibrary:

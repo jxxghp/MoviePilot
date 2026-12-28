@@ -819,6 +819,22 @@ def format_emby_family_item(
         return None
 
 
+# 旧调用保留本地绝对路径，远端变更同时携带不可变的存储实例编号。
+LibraryChangePath = Path | tuple[str, Path]
+
+
+def library_change_path(storage: str | None, path: Path) -> LibraryChangePath:
+    """文件操作回执没有存储时兼容旧版的本机路径，绝不从用户文件名猜测存储。"""
+    return path if not storage or storage == "local" else (storage, path)
+
+
+def changed_storage_paths(paths: Iterable[LibraryChangePath], storage: str) -> frozenset[Path]:
+    """按精确实例分离同名路径，避免另一个账号发生写入时唤起本库扫描。"""
+    if storage == "local":
+        return frozenset(entry for entry in paths if isinstance(entry, Path))
+    return frozenset(entry[1] for entry in paths if isinstance(entry, tuple) and entry[0] == storage)
+
+
 @dataclass(slots=True)
 class MediaLibraryScope:
     """
@@ -838,7 +854,7 @@ class MediaLibraryScope:
     background: bool
     library_id: Optional[str] = None
     refresh: bool = False
-    changed_paths: frozenset[Path] = frozenset()
+    changed_paths: frozenset[LibraryChangePath] = frozenset()
     catalog: Any = None
     active: bool = True
     progress: Optional[Callable[..., None]] = None
@@ -858,7 +874,7 @@ def current_library_scope() -> Optional[MediaLibraryScope]:
 @contextmanager
 def media_library_scope(*, member: Optional[TokenPayload] = None, background: bool = False,
                         library_id: Optional[str] = None, refresh: bool = False,
-                        changed_paths: frozenset[Path] = frozenset()) -> Iterator[None]:
+                        changed_paths: frozenset[LibraryChangePath] = frozenset()) -> Iterator[None]:
     """
     绑定一个成员请求或后台任务。成员调用内嵌的查重任务沿用原权限，禁止自动提权。
 

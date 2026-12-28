@@ -9,6 +9,7 @@ from threading import Lock
 from time import time as timestamp
 from typing import Optional
 
+from app.application.mediaserver import LibraryChangePath
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.runtime.thread import ThreadHelper
@@ -20,7 +21,7 @@ class LocalRefreshQueue:
     一个进程同一时刻最多执行一个事件批次。执行期间的新事件进入下一批，失败后有限退避重试。
     """
 
-    def __init__(self, refresh: Callable[[set[Path]], None], enabled: Callable[[], bool],
+    def __init__(self, refresh: Callable[[set[LibraryChangePath]], None], enabled: Callable[[], bool],
                  scan: Optional[Callable[[Optional[str]], object]] = None):
         """
         绑定当前生命周期的刷新入口及轻量配置探测，队列不保存用户身份或媒体对象。
@@ -31,7 +32,7 @@ class LocalRefreshQueue:
         self.status = LocalScanStatus()
         self._enabled = enabled
         self._lock = Lock()
-        self._paths: set[Path] = set()
+        self._paths: set[LibraryChangePath] = set()
         self._running = False
         self._closed = False
 
@@ -79,16 +80,19 @@ class LocalRefreshQueue:
                 self._running = False
             self._schedule()
 
-    def request(self, paths: Iterable[Path]) -> None:
+    def request(self, paths: Iterable[LibraryChangePath]) -> None:
         """
-        只收集本机绝对路径。事件仅用于选库，不允许调用方指定扫描根目录。
+        只收集存储内的绝对路径。事件仅用于选库，不能授予扫描其他目录的权限。
         """
         if not self._enabled():
             return
         with self._lock:
             if self._closed:
                 return
-            self._paths.update(path for path in paths if path.is_absolute() and ".." not in path.parts)
+            for entry in paths:
+                path = entry if isinstance(entry, Path) else entry[1]
+                if path.is_absolute() and ".." not in path.parts:
+                    self._paths.add(entry)
         self._schedule()
 
     def _schedule(self) -> None:
@@ -156,7 +160,7 @@ def configure_local_refresh(queue: Optional[LocalRefreshQueue]) -> None:
         previous.close()
 
 
-def request_local_refresh(paths: Iterable[Path]) -> None:
+def request_local_refresh(paths: Iterable[LibraryChangePath]) -> None:
     """
     仅对已经成功的文件操作提交刷新提示。刷新异常不能令已落盘的操作重试。
     """

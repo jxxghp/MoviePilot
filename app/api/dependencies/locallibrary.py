@@ -13,20 +13,29 @@ from fastapi.responses import StreamingResponse
 
 import app.schemas.mediaserver as media
 from app.adapters.mediastream import (
+    _STRM_MAX_BYTES,
+    _SUBTITLE_EXTENSIONS,
+    _configured_stream_hosts,
     _file_stream_response,
     _find_lyrics_path,
     _find_subtitle_path,
+    _is_audio_path,
+    _is_matching_subtitle,
     _remote_stream_response,
     _stream_source,
     _subtitle_tracks,
+    resolve_strm_text,
+    storage_stream_response,
 )
 from app.adapters.system import locallibrary as files
+from app.adapters.system.readonlystorage import storage_account, storage_labels
 from app.api.principal import ApiPrincipal
 from app.application.danmaku import is_danmaku_enabled
 from app.application.localrefresh import local_scan_status, request_local_scan
 from app.application.scheduling import update_local_library_job
 from app.application.subscription.cards import LibraryCandidate
 from app.chain.mediaserver import MediaServerChain
+from app.runtime.features import music_enabled
 from app.runtime.thread import ThreadHelper
 from app.schemas.token import TokenPayload
 
@@ -46,6 +55,7 @@ def manage_libraries(members: dict[int, str], change: LibraryChange | None = Non
         raise HTTPException(422, str(exc)) from exc
     except OSError as exc:
         raise HTTPException(503, "请检查媒体库配置文件的读写权限") from exc
+    result.storages, result.storage_types = storage_labels()
     if change:
         if change.action != "refresh":
             update_local_library_job()
@@ -122,6 +132,30 @@ async def member_candidates(user: TokenPayload, ids: set[str], titles: set[str])
     return await ThreadHelper().run(read)
 
 
+def _storage_resource(request: Request, folder: files.LocalFolder, path: Path) -> StreamingResponse:
+    """从当前授权目录精确解析文件并代理原始内容，任何存储异常均不回退宿主机同名路径。"""
+    try:
+        directory = folder.remote
+        if directory is None:
+            raise OSError
+        item = directory.get(path)
+        return storage_stream_response(
+            directory.reader(), item, request.headers.get("range"), head_only=request.method == "HEAD",
+            hosts=lambda: _configured_stream_hosts([], [storage_account(directory.storage, directory.kind)]),
+            client_user_agent=request.headers.get("user-agent"), proxy=_remote_stream_response,
+        )
+    except OSError as exc:
+        raise HTTPException(404, "媒体资源不可用") from exc
+
+
+def _lyrics_file(folder: files.LocalFolder, path: Path) -> Path | None:
+    """歌词只从所选版本的同一存储、同一目录和同名文件中选择。"""
+    if folder.storage == "local":
+        return _find_lyrics_path(path)
+    return next((item for item in files.storage_sidecars(folder, path)
+                 if item.suffix.casefold() == ".lrc" and item.stem.casefold() == path.stem.casefold()), None)
+
+
 class LocalStream:
     """
     将已授权的本地媒体源转换为 HTTP 播放响应。
@@ -148,12 +182,17 @@ class LocalStream:
         query = {"itemid": item_id, "server": SERVER, "media_source_id": source.id}
         url = str(request.url_for("stream_item_content").include_query_params(**query))
         audio = item.item_type == "Audio"
-        lyrics = str(request.url_for("stream_item_lyrics").include_query_params(**query)) if audio and _find_lyrics_path(path) else None
-        subtitles = [] if audio or source.id in self.view.burns else _subtitle_tracks(item_id, path, request, SERVER)
+        folder = self.view.source_folder(source.id)
+        lyrics = (str(request.url_for("stream_item_lyrics").include_query_params(**query))
+                  if audio and _lyrics_file(folder, path) else None)
+        subtitles = [] if audio or source.id in self.view.burns else _subtitle_tracks(
+            item_id, path, request, SERVER,
+            storage_candidates=files.storage_sidecars(folder, path) if folder.storage != "local" else None,
+        )
         for track in subtitles:
             track.url = str(request.url_for("stream_item_subtitle").include_query_params(**query, subtitle_id=track.subtitle_id))
         chapters = [chapter.model_copy(update={"preview_only": False}) for chapter in source.chapters]
-        if not audio and source.duration_ms and not chapters:
+        if not audio and folder.storage == "local" and source.duration_ms and not chapters:
             step = max(60000, source.duration_ms // 100)
             chapters = [
                 media.MediaServerChapter(start_ms=ms, title=f"预览 {ms // 60000} 分钟", preview_only=True)
@@ -175,6 +214,17 @@ class LocalStream:
             year=parsed_year, tmdb_id=parsed_tmdb_id,
         )
 
+    def lyrics(self, request: Request, item_id: str, version: str | None) -> StreamingResponse:
+        """在音乐开关、成员和版本核对通过后，从对应存储读取歌词。"""
+        path, source = self.view.select(item_id, version)
+        folder = self.view.source_folder(source.id)
+        lyrics = _lyrics_file(folder, path) if music_enabled() and _is_audio_path(path) else None
+        if not lyrics:
+            raise HTTPException(404, "未找到音乐歌词")
+        if folder.storage != "local":
+            return _storage_resource(request, folder, lyrics)
+        return _file_stream_response(lyrics, request.headers.get("range"))
+
     def subtitle(self, request: Request, item_id: str, track: str) -> StreamingResponse:
         """
         在当前已授权版本的同目录查找匹配字幕。
@@ -185,6 +235,13 @@ class LocalStream:
         :return: 字幕文件流
         """
         path, source = self.view.select(item_id, request.query_params.get("media_source_id"))
+        folder = self.view.source_folder(source.id)
+        if folder.storage != "local":
+            for candidate in files.storage_sidecars(folder, path):
+                if (candidate.name == track and candidate.suffix.casefold() in _SUBTITLE_EXTENSIONS
+                        and _is_matching_subtitle(path, candidate)):
+                    return _storage_resource(request, folder, candidate)
+            raise HTTPException(404, "字幕不可用")
         subtitle = _find_subtitle_path(path, track)
         if not files.contained(self.view.source_folder(source.id).root, subtitle):
             raise HTTPException(404, "字幕不可用")
@@ -202,16 +259,18 @@ class LocalStream:
         if index in (-1, -2, -3):
             item_id = self.view.require(item_id).item_id
             if index == -1:
-                asset, roots = self.view.art.get(item_id), self.view.poster_roots
+                asset, roots = self.view.art.get(item_id), self.view.poster_folders
             elif index == -2:
-                asset, roots = self.view.backdrop_art.get(item_id), self.view.backdrop_roots
+                asset, roots = self.view.backdrop_art.get(item_id), self.view.backdrop_folders
             else:
-                asset, roots = self.view.thumb_art.get(item_id), self.view.thumb_roots
-            if not asset or not files.contained(roots[item_id], asset):
+                asset, roots = self.view.thumb_art.get(item_id), self.view.thumb_folders
+            if asset and roots[item_id].storage != "local":
+                return _storage_resource(request, roots[item_id], asset)
+            if not asset or not files.contained(roots[item_id].root, asset):
                 raise HTTPException(404, "无海报")
             return _file_stream_response(asset, request.headers.get("range"))
         path, source = self.view.select(item_id, request.query_params.get("media_source_id"))
-        if index < 0 or not source.duration_ms:
+        if self.view.source_folder(source.id).storage != "local" or index < 0 or not source.duration_ms:
             raise HTTPException(404, "无预览")
         if source.chapters:
             if index >= len(source.chapters):
@@ -325,6 +384,22 @@ def local_response(request: Request, user: TokenPayload, item_id: str, version: 
     """
     library = account_library(user, item_id, history=False)
     path, source = library.select(item_id, version)
+    folder = library.source_folder(source.id)
+    if folder.storage != "local":
+        if path.suffix.lower() == ".strm":
+            try:
+                directory = folder.remote
+                content = directory.read_small(directory.get(path), _STRM_MAX_BYTES).decode("utf-8-sig").strip()
+                kind, target = resolve_strm_text(path, content, set())
+                if kind == "remote":
+                    return _remote_stream_response(str(target), request.headers.get("range"), set(),
+                                                   head_only=request.method == "HEAD")
+                path = Path(target)
+                if not library.permits_target(folder, path):
+                    raise HTTPException(404, "未授权的 STRM 目标")
+            except (OSError, ValueError) as exc:
+                raise HTTPException(404, "STRM 文件不可读取") from exc
+        return _storage_resource(request, folder, path)
     if source.container == "hls":
         return LocalStream(library).convert(request, item_id, path, source)
     if path.suffix.lower() == ".strm":
