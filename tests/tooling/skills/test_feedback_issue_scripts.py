@@ -174,6 +174,33 @@ def test_redact_logs_strips_common_secrets() -> None:
     assert "<REDACTED>" in out
 
 
+def test_redact_logs_strips_wecom_app_id() -> None:
+    """
+    企业微信应用 ID 形态不固定（7 位或 16 位数字），企微相关日志行内的裸数字 ID 与渠道用户标识需脱敏。
+    """
+    sample = (
+        "ignored tmdb=1000004\n"
+        "app_id=1000004\n"
+        "wechat_app_id=5629501233652824\n"
+        "updatewechatip - 以下应用缺少当前IP 1.2.3.4：5629501233652824\n"
+        "企业微信应用 1000004 更新白名单成功\n"
+        "corp ww6251ea3ff8615197 企业信息\n"
+        "targets={'wechat_userid': 'ChenHaoQiang'}\n"
+        "telegram_userid=123456, qq_group_openid=GRP"
+    )
+    out = common.redact_logs(sample)
+    assert out.startswith("ignored tmdb=1000004\n")
+    assert "app_id=1000004" not in out
+    assert "微信应用 1000004" not in out
+    assert "5629501233652824" not in out
+    assert "<APPID>" in out
+    assert "ww6251ea3ff8615197" not in out
+    assert "<CORPID>" in out
+    assert "ChenHaoQiang" not in out
+    assert "123456" not in out
+    assert "qq_group_openid=GRP" not in out
+
+
 def test_build_prefill_url_encodes_and_redacts() -> None:
     """
     预填 URL 应正确编码中文并脱敏日志。
