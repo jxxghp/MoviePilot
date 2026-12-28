@@ -744,7 +744,7 @@ def _delivery_chains(state: SimpleNamespace, inbox: Path, monkeypatch: pytest.Mo
     from app.application import localwatch
     from app.application.directory import DirectoryHelper
     from app.application.security.userconfig import UserConfigurationService
-    from app.chain.download import DownloadChain, submission
+    from app.chain.download import DownloadChain
     from app.chain.subscribe.facade import SubscribeChain
     from app.db.adapters.configuration import TransactionalUserConfigurationRepository
     from app.db.adapters.history.download import TransactionalDownloadHistoryRepository
@@ -771,7 +771,7 @@ def _delivery_chains(state: SimpleNamespace, inbox: Path, monkeypatch: pytest.Mo
     restart()
     monkeypatch.setattr(DirectoryHelper, "get_download_dirs", lambda _self: [
         TransferDirectoryConf(name="样例", priority=1, storage="local", download_path=str(inbox))])
-    monkeypatch.setattr(submission, "MediaChain", lambda: SimpleNamespace(supplement_tmdb_info=lambda info, _meta: info))
+    monkeypatch.setattr("app.chain.download.submission.MediaChain", lambda: SimpleNamespace(supplement_tmdb_info=lambda info, _meta: info))
     monkeypatch.setattr(subscription, "SessionFactory", state.sessions)
     monkeypatch.setattr(subscription, "_publish_completed", Mock())
     monkeypatch.setattr(subscription, "_publish_modified_sync", Mock())

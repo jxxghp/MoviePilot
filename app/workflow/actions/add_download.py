@@ -241,6 +241,8 @@ class AddDownloadAction(BaseAction):
                 name = meta_data.get("name")
                 if isinstance(name, str) and name:
                     video_meta_info.name = name
+                # 工作流持久化的离散集号不属于 dataclass 字段。恢复时保留断档，避免按整季补齐。
+                video_meta_info.set_episode_list(meta_data.get("episode_list") or [])
                 domain_meta_info = video_meta_info
 
         return DownloadContext(

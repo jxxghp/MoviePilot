@@ -127,10 +127,10 @@ def test_modified_builtin_skills_have_incremented_versions() -> None:
     expected_versions = {
         "browser-use": "4",
         "command-dispatch": "2",
-        "database-operation": "24",
+        "database-operation": "25",
         "feedback-issue": "13",
         "anysearch": "3",
-        "moviepilot-api": "89",
+        "moviepilot-api": "90",
         "moviepilot-update": "7",
         "organize-files": "6",
         "transfer-failed-retry": "7",

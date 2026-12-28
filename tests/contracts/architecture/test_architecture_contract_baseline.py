@@ -452,18 +452,18 @@ def test_event_contract_baseline_covers_every_public_event_enum() -> None:
 
     assert set(events["event_index"]) == expected
     assert events["event_count"] == len(expected)
-    assert events["producer_call_count"] == 84
-    assert events["static_producer_call_count"] == 82
+    assert events["producer_call_count"] == 85
+    assert events["static_producer_call_count"] == 83
     assert events["dynamic_producer_count"] == 2
     assert events["invalid_producer_count"] == 0
-    assert events["producer_event_reference_count"] == 86
-    assert events["consumer_registration_count"] == 20
-    assert events["static_consumer_count"] == 19
+    assert events["producer_event_reference_count"] == 87
+    assert events["consumer_registration_count"] == 22
+    assert events["static_consumer_count"] == 21
     assert events["dynamic_consumer_count"] == 1
     assert events["invalid_consumer_count"] == 0
-    assert events["consumer_event_reference_count"] == 19
-    assert events["fact_count"] == 104
-    assert len({fact["fingerprint"] for fact in events["consumers"]}) == 20
+    assert events["consumer_event_reference_count"] == 21
+    assert events["fact_count"] == 107
+    assert len({fact["fingerprint"] for fact in events["consumers"]}) == 22
     assert all(
         not fact["caller"].startswith("app.plugins")
         for fact in (*events["producers"], *events["consumers"])

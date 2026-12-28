@@ -319,6 +319,7 @@ def test_add_download_only_lack_handles_schema_metainfo(monkeypatch):
     仅下载缺失资源时应兼容工作流 MetaInfo 并向下载链传递领域上下文。
     """
     import app.workflow.actions.add_download as add_download_module
+    from app.application.mediaserver import current_library_scope
     from app.domain.context import MediaInfo as DomainMediaInfo
     from app.domain.meta.metabase import MetaBase
     from app.schemas.context import (
@@ -333,7 +334,6 @@ def test_add_download_only_lack_handles_schema_metainfo(monkeypatch):
     from app.schemas.context import (
         TorrentInfo as SchemaTorrentInfo,
     )
-    from app.schemas.mediaserver import MediaServerField
     from app.schemas.types import MediaType
     from app.workflow.actions.add_download import AddDownloadAction
 
@@ -344,13 +344,14 @@ def test_add_download_only_lack_handles_schema_metainfo(monkeypatch):
         模拟媒体库检查和下载提交，并验证工作流对象已转换为领域类型。
         """
 
-        def media_exists(self, mediainfo, *, query):
+        def existing_media(self, mediainfo):
             """
             返回已存在剧集，并检查传入媒体使用领域类型。
             """
             assert isinstance(mediainfo, DomainMediaInfo)
             assert mediainfo.type is MediaType.TV
-            assert query.fields == {MediaServerField.IDENTITY, MediaServerField.YEAR}
+            scope = current_library_scope()
+            assert scope and scope.background and scope.member is None
             # 模拟媒体库已存在第 1 季的第 1、2 集
             return SimpleNamespace(seasons={1: [1, 2]})
 
@@ -362,6 +363,7 @@ def test_add_download_only_lack_handles_schema_metainfo(monkeypatch):
             assert isinstance(context.media_info, DomainMediaInfo)
             assert isinstance(context.meta_info, MetaBase)
             assert isinstance(context.torrent_info, TorrentInfo)
+            assert context.meta_info.episode_list == ([3] if context.torrent_info.title == "Show S01E03" else [4])
             downloaded.append(context.torrent_info.title)
             return f"hash-{context.torrent_info.title}"
 

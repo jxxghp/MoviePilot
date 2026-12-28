@@ -66,6 +66,26 @@ def account_library(user: TokenPayload, item_id: str | None = None, *, history: 
     return view
 
 
+def item_library(user: TokenPayload, server: str | None, item_id: str, *, children: bool = False) -> Any:
+    """
+    解析播放和选集链接所属的成员视图。显式来源不可跨库回退，旧链接仅在授权视图命中时选择本地库。
+
+    :param user: 已验证的成员
+    :param server: 链接中的媒体服务器名称，旧链接可不传
+    :param item_id: 条目编号或合并前的别名
+    :param children: 选集时同时装载可见的子项
+    :return: 指定或命中的成员视图，外部服务器由调用方继续解析
+    """
+    if server and server != SERVER:
+        return None
+    if not server and not available(user):
+        return None
+    view = account_library(user, None if children else item_id, history=False)
+    if server or view.aliases.get(item_id, item_id) in view.items:
+        return view
+    return None
+
+
 def member_token(principal: ApiPrincipal) -> TokenPayload:
     """
     仅从已认证主体提取本机身份。缺少主键的旧调用不获得目录授权。

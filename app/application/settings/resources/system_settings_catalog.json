@@ -847,7 +847,7 @@
       "source_file": "app/runtime/config.py"
     },
     "LOCAL_EXISTS_SEARCH": {
-      "description": "检查本地媒体库是否存在资源开关",
+      "description": "未指定媒体服务器时按整理目录和命名模板检查文件，不影响已配置的本地媒体库查重",
       "group": "subscriptions",
       "source_file": "app/runtime/config.py"
     },

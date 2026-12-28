@@ -610,6 +610,7 @@
     "执行中": "執行中",
     "执行失败": "執行失敗",
     "同步CookieCloud站点": "同步 CookieCloud 站點",
+    "正在检查本地媒体目录": "正在檢查本地媒體目錄",
     "同步媒体服务器": "同步媒體伺服器",
     "订阅元数据更新": "訂閱元資料更新",
     "订阅搜索补全": "訂閱搜尋補全",
@@ -1554,6 +1555,14 @@
     {
       "source": "媒体服务器 {name} 无可同步媒体库",
       "target": "媒體伺服器 {name} 無可同步媒體庫"
+    },
+    {
+      "source": "已扫描 {library}，共 {count} 部",
+      "target": "已掃描 {library}，共 {count} 部"
+    },
+    {
+      "source": "本地媒体库同步完成，更新 {changed} 部，移除 {removed} 部",
+      "target": "本地媒體庫同步完成，更新 {changed} 部，移除 {removed} 部"
     },
     {
       "source": "正在同步 {server} 媒体库 {library}（{finished}/{total}）",

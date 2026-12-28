@@ -697,3 +697,27 @@ def test_authorized_audio_stream_and_lyrics(home, monkeypatch) -> None:
     monkeypatch.setattr(settings, "MUSIC_ENABLE", True)
     home.user.sub = 999
     assert home.client.get(info["content_url"]).status_code == 404
+
+
+@pytest.mark.parametrize("path", ["episodes/{item}/1", "episode-metadata"])
+def test_single_season_old_links_use_visible_local_identity(home, monkeypatch, path: str) -> None:
+    """
+    省略来源的单季选集和集元数据与整剧列表使用相同身份，明确指定外部服务器时禁止跨库命中。
+    """
+    rows = library.LocalLibrary(home.user, history=False)
+    series = next(row for row in rows.items.values() if row.item_type == "Series")
+    lookup = Mock(return_value=None)
+    monkeypatch.setattr(mediaserver.MediaServerChain, "find_item", lookup)
+    url = path.format(item=series.item_id)
+    params = {"itemid": series.item_id, "season": 1} if path == "episode-metadata" else {}
+    current = home.client.get(url, params=dict(params, server=library.SERVER))
+    assert current.status_code == 200
+    legacy = home.client.get(url, params=params)
+    assert legacy.status_code == 200 and legacy.json()["data"] == current.json()["data"]
+    lookup.assert_not_called()
+    assert home.client.get(url, params=dict(params, server="guest")).status_code == 404
+    assert lookup.call_args.kwargs["server"] == "guest"
+    home.user.sub = 999
+    lookup.reset_mock()
+    assert home.client.get(url, params=dict(params, server=library.SERVER)).status_code == 404
+    lookup.assert_not_called()

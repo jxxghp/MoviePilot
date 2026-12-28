@@ -1,6 +1,6 @@
 ---
 name: database-operation
-version: 24
+version: 25
 description: >-
   Use this skill when you need to inspect, query, maintain, or carefully modify
   the MoviePilot database. This skill uses the bundled scripts/mp-db.py helper,
@@ -245,6 +245,12 @@ and pass the flag only for an explicitly authorized repair.
 - Useful queries: Inspecting a task's immutable account owner and optional creation-history reference.
 - Write boundary: Written atomically with new downloads; reuse preserves the owner and history cleanup keeps the binding. Never forge owners or use direct writes to claim another account's tasks.
 - Columns: `id`, `downloader`, `download_hash`, `owner_identity`, `history_id`
+
+### `locallibraryrevision`
+- Purpose: Stores the last published directory fingerprint for each local library.
+- Useful queries: Checking whether an indexed library has a current snapshot after a refresh.
+- Write boundary: The synchronizer publishes these fingerprints and media rows together. Refresh the library to rebuild them.
+- Columns: `id`, `library`, `fingerprint`
 
 ### `mcpapikey`
 - Purpose: Stores per-user personal MCP API key metadata, expiry, last-used timestamp, and SHA-256 digests; raw secrets are never stored and credentials are restricted to MCP endpoints.

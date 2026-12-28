@@ -53,6 +53,7 @@ from app.api.dependencies.locallibrary import (
     LocalStream,
     account_library,
     available,
+    item_library,
     local_response,
     manage_libraries,
     member_candidates,
@@ -1320,6 +1321,30 @@ def stream_item_lyrics(
     return _file_stream_response(lyrics_path, request.headers.get("range"))
 
 
+def _find_series(
+    item_id: str, server: Optional[str], user: _SchemaTokenPayload, *, children: bool,
+) -> tuple[str, _SchemaMediaServerItem | _SchemaMediaServerItemDetail, Any]:
+    """
+    整剧、单季与集元数据共享同一来源和规范编号，集元数据只请求作品身份。
+
+    :param item_id: 剧集编号或旧链接别名
+    :param server: 可选的指定媒体服务器
+    :param user: 已验证的成员
+    :param children: 是否需要查询可播放的单集
+    :return: 服务器名、该服务中的作品、已授权本地视图或外部查询链
+    """
+    view = item_library(user, server, item_id, children=children)
+    if view is not None:
+        return LOCAL_SERVER, view.require(item_id), view
+    chain = MediaServerChain()
+    fields: frozenset[MediaServerField] = frozenset() if children else frozenset({MediaServerField.IDENTITY})
+    options = {"server": server} if server else {}
+    result = chain.find_item(item_id, **options, query=MediaServerQueryOptions(fields=fields))
+    if not result:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到已入库电视剧")
+    return result[0], result[1], chain
+
+
 @router.get(
     "/episodes",
     summary="查询电视剧全部可播放单集",
@@ -1338,19 +1363,10 @@ def episode_ids(
     :param _: 已验证的访问令牌
     :return: 季号到集号及其可播放条目标识的映射
     """
-    if server == LOCAL_SERVER or (not server and available(_)):
-        view = account_library(_, history=False)
-        if server == LOCAL_SERVER or view.aliases.get(itemid, itemid) in view.items:
-            return _SchemaResponse(success=True, data=view.episodes_map(itemid))
-    find_options = {"server": server} if server else {}
-    result = MediaServerChain().find_item(
-        itemid, **find_options, query=MediaServerQueryOptions(fields=frozenset())
-    )
-    if not result:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到已入库电视剧")
-    chain = MediaServerChain()
-    server, item = result
+    server, item, chain = _find_series(itemid, server, _, children=True)
     item_id = item.item_id or itemid
+    if server == LOCAL_SERVER:
+        return _SchemaResponse(success=True, data=chain.episodes_map(item_id))
     seasons = chain.episodes(server=server, item_id=item_id, query=MediaServerQueryOptions(fields=frozenset()))
     if seasons is None:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="媒体服务器剧集查询失败")
@@ -1396,19 +1412,7 @@ def episode_metadata(
     :return: 该季的可选展示信息；缺少明确 TMDB 身份时为空，不改变可播放集映射
     :raises HTTPException: 系列条目不存在时返回 404
     """
-    if server == LOCAL_SERVER:
-        local_item = account_library(_, itemid, history=False).require(itemid)
-        if not local_item.tmdb_id or not str(local_item.tmdb_id).isdigit():
-            return _SchemaResponse(success=True, data=[])
-        return _SchemaResponse(success=True, data=TmdbChain().tmdb_episodes(tmdbid=int(local_item.tmdb_id), season=season))
-    find_options = {"server": server} if server else {}
-    result = MediaServerChain().find_item(
-        itemid, **find_options,
-        query=MediaServerQueryOptions(fields=frozenset({MediaServerField.IDENTITY})),
-    )
-    if not result:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到已入库电视剧")
-    item = result[1]
+    _name, item, _reader = _find_series(itemid, server, _, children=False)
     source, media_id = resolve_media_identity(media=item)
     if source != MediaSource.TMDB or not media_id or not media_id.isdigit():
         return _SchemaResponse(success=True, data=[])
@@ -1436,16 +1440,12 @@ def season_episode_ids(
     :param _: 已验证的访问令牌
     :return: 集数到已入库单集条目标识的映射
     """
+    server, item, reader = _find_series(itemid, server, _, children=True)
+    item_id = item.item_id or itemid
     if server == LOCAL_SERVER:
-        return _SchemaResponse(success=True, data=account_library(_, history=False).episodes_map(itemid).get(season, {}))
-    find_options = {"server": server} if server else {}
-    result = MediaServerChain().find_item(
-        itemid, **find_options, query=MediaServerQueryOptions(fields=frozenset())
-    )
-    if not result:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到已入库电视剧")
-    server, item = result
-    episodes = MediaServerChain().get_season_episode_ids(server=server, item_id=item.item_id or itemid, season=season)
+        episodes = reader.episodes_map(item_id).get(season, {})
+    else:
+        episodes = reader.get_season_episode_ids(server=server, item_id=item_id, season=season)
     return _SchemaResponse(success=True, data=episodes or {})
 
 
@@ -1488,8 +1488,8 @@ def play_item(
     """
     if not itemid:
         return _SchemaResponse(success=False, message="参数错误")
-    if server == LOCAL_SERVER or (not server and available(_)):
-        view = account_library(_, itemid, history=False)
+    view = item_library(_, server, itemid)
+    if view is not None:
         item_id = view.aliases.get(itemid, itemid)
         if local_item := view.items.get(item_id):
             page = "play" if local_item.can_play else "local"
@@ -2145,9 +2145,18 @@ def library(
 
 
 @router.get("/wallpapers", summary="当前用户可见的媒体库壁纸", response_model=list[str])
-def member_wallpapers(response: Response, user: _SchemaTokenPayload = Depends(verify_token)) -> list[str]:
+def member_wallpapers(
+    response: Response, user: _SchemaTokenPayload = Depends(verify_token),
+    page: CompatiblePageParam = None, count: CompatibleCountParam = None,
+) -> list[str]:
     """
     与匿名登录页的全局缓存隔离。其他壁纸来源和没有本地图片的账号沿用已有来源。
+
+    :param response: 禁止缓存成员专属图片列表的响应
+    :param user: 已验证的成员身份
+    :param page: 可选页码，由响应路由统一分页
+    :param count: 可选每页数量，由响应路由统一分页
+    :return: 当前成员可用的壁纸地址
     """
     response.headers["Cache-Control"] = "private, no-store"
     if get_chain_runtime_config_snapshot().wallpaper == "mediaserver" and available(user):

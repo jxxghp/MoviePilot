@@ -18,8 +18,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 # 与对应 SKILL.md 同步维护，重新生成不能回退用户同步所需的版本。
-MOVIEPILOT_API_SKILL_VERSION = "89"
-DATABASE_OPERATION_SKILL_VERSION = "24"
+MOVIEPILOT_API_SKILL_VERSION = "90"
+DATABASE_OPERATION_SKILL_VERSION = "25"
 
 
 DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
@@ -104,6 +104,11 @@ DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
         "Inspecting a task's immutable account owner and optional creation-history reference.",
         "Written atomically with new downloads; reuse preserves the owner and history cleanup keeps the binding. "
         "Never forge owners or use direct writes to claim another account's tasks.",
+    ),
+    "locallibraryrevision": (
+        "Stores the last published directory fingerprint for each local library.",
+        "Checking whether an indexed library has a current snapshot after a refresh.",
+        "The synchronizer publishes these fingerprints and media rows together. Refresh the library to rebuild them.",
     ),
     "mediaserverfavorite": (
         "Stores per-user media-server item favorites keyed by immutable owner identity, server name, and item ID.",

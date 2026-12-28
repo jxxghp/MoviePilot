@@ -137,8 +137,7 @@
       "app/modules/zspace/zspace.py:ZSpace.get_items": 6,
       "app/modules/zspace/zspace.py:ZSpace.get_movies": 6,
       "app/modules/zspace/zspace.py:ZSpace.get_user": 6,
-      "app/scheduler/reconcile.py:SchedulerReconcileOwner.remove_plugin_job": 6,
-      "app/workflow/actions/add_download.py:AddDownloadAction.execute": 7
+      "app/scheduler/reconcile.py:SchedulerReconcileOwner.remove_plugin_job": 6
     }
   },
   "schema_version": 3,
