@@ -12,6 +12,11 @@ invalid ordering, or incomplete pairs return `422`. The server compares normaliz
 response includes `items`, `next_cursor`, and `supports_date_filter`; `true` indicates support for the date bounds. This
 REST route does not add an MCP operation, and requests without explicit bounds retain the compatible `days` behavior.
 
+`GET /api/v1/subscribe/{subscription_id}/activity/{event_id}` returns the recorded decisions in `details.resources[]`.
+For priority rejections, `reason` names the group that excluded the resource when known. Optional `priority_levels`
+entries give the one-based `priority`, the original `expression` and the `reason` for each level checked in that group.
+Use the recorded reason alone when the activity has no level details.
+
 ## Operations
 
 ### `subscription.add`

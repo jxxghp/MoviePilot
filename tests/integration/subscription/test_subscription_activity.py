@@ -6,11 +6,14 @@ import asyncio
 from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
 
+from app.adapters.system import rust as rust_accel
+from app.application.rules import current_filter_levels
 from app.application.subscription.activity import (
     SubscriptionActivityRun,
     SubscriptionActivityService,
@@ -24,13 +27,19 @@ from app.application.subscription.contract import (
     SubscriptionSnapshot,
 )
 from app.application.subscription.sitebudget import SubscriptionSearchDeferred
+from app.chain.search.facade import SearchChain
+from app.chain.subscribe.facade import SubscribeChain
 from app.db.adapters.subscription import SessionSubscriptionRepository
 from app.db.adapters.subscriptionactivity import TransactionalSubscriptionActivityRepository
 from app.db.models.subscribe import Subscribe
 from app.db.models.subscribeactivity import SubscribeActivity
 from app.db.models.subscribehistory import SubscribeHistory
 from app.db.session import async_session_scope
-from app.schemas.types import MediaSource
+from app.domain.context import Context, MediaInfo, TorrentInfo
+from app.domain.metainfo import MetaInfo
+from app.modules.filter import FilterModule
+from app.schemas.rule import FilterRuleGroup
+from app.schemas.types import MediaSource, MediaType
 
 
 def _snapshot(**values) -> SubscriptionSnapshot:
@@ -48,6 +57,183 @@ def _resource(title="Example.S01E09", site=1):
         title=title, site=site, site_name=f"Site {site}",
         enclosure="https://example.test/download?passkey=private", site_cookie="private",
     ))
+
+
+@pytest.fixture(params=[False, True], ids=["python", "rust"])
+def priority_filter(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """
+    使用真实过滤器和当前环境的原生扩展，隔离规则配置并记录每批候选的调度次数。
+    """
+    module = FilterModule()
+    module.rule_set = module.builtin_rule_set
+    monkeypatch.setattr(module.rulehelper, "get_rule_groups", lambda: [
+        FilterRuleGroup(name="音乐", media_type=MediaType.MUSIC.value, rule_string="FLAC"),
+        FilterRuleGroup(name="空组", rule_string=""),
+        FilterRuleGroup(name="画质", rule_string="4K & !REMUX > 1080P"),
+        FilterRuleGroup(name="特效", rule_string="DOLBY > HDR"),
+    ])
+    accelerated = request.param and rust_accel.is_available()
+    monkeypatch.setattr(rust_accel, "is_enabled", lambda: accelerated)
+    return SimpleNamespace(
+        dispatch=Mock(side_effect=lambda method, **params: getattr(module, method)(**params)),
+        detailed=not accelerated or getattr(rust_accel._moviepilot_rust, "SUPPORTS_FILTER_LEVELS", False),
+    )
+
+
+def test_search_activity_attributes_rejections_to_the_eliminating_group(priority_filter: SimpleNamespace) -> None:
+    """
+    逐站过滤时，附加条件和前一组剔除资源后仍按原资源归因，只展示淘汰组实际执行的档位。
+    """
+    subscribe = replace(_snapshot(), resolution=None, exclude="CAM", filter_groups=["音乐", "画质", "特效"])
+    media = MediaInfo(type=MediaType.MOVIE, title=subscribe.name)
+    contexts = [
+        Context(media_info=media, torrent_info=TorrentInfo(site=site, title=title))
+        for site, title in [(1, "Example.CAM"), (1, "Example.720p"), (1, "Example.2160p.HDR10"),
+                            (1, "Example.1080p"), (2, "Example.2160p")]
+    ]
+    search = object.__new__(SearchChain)
+    search.run_module = priority_filter.dispatch
+    owner = object.__new__(SubscribeChain)
+    saved = []
+    service = SubscriptionActivityService(SimpleNamespace(save=saved.append))
+    with service.scope(subscribe, "search", "manual"):
+        matched = search._filter_identified_contexts(
+            contexts, media, subscribe.filter_groups, {"exclude": subscribe.exclude},
+            lambda items: owner._filter_search_contexts(subscribe, items),
+        )
+
+    assert matched == [contexts[2]] and matched[0].torrent_info.pri_order == 99
+    assert priority_filter.dispatch.call_count == 2
+    event = saved[-1]
+    assert (event.counts["related"], event.counts["rejected"], event.counts["qualified"]) == (5, 4, 1)
+    resources = {item["title"]: item for item in event.details["resources"]}
+    assert "CAM" in resources["Example.CAM"]["reason"]
+    assert resources["Example.2160p.HDR10"]["decision"] == "qualified"
+    assert "priority_levels" not in resources["Example.CAM"]
+    assert "priority_levels" not in resources["Example.2160p.HDR10"]
+    if not priority_filter.detailed:
+        assert event.details["rejection_reasons"]["不符合优先级过滤规则"] == 3
+        assert all("priority_levels" not in item for item in resources.values())
+        return
+    assert resources["Example.720p"]["reason"] == "未命中优先级规则组「画质」"
+    assert resources["Example.720p"]["priority_levels"] == [
+        {"priority": 1, "expression": "4K & !REMUX", "reason": "4K 未命中包含条件"},
+        {"priority": 2, "expression": "1080P", "reason": "1080P 未命中包含条件"},
+    ]
+    for title in ("Example.1080p", "Example.2160p"):
+        assert resources[title]["reason"] == "未命中优先级规则组「特效」"
+        assert resources[title]["priority_levels"] == [
+            {"priority": 1, "expression": "DOLBY", "reason": "DOLBY 未命中包含条件"},
+            {"priority": 2, "expression": "HDR", "reason": "HDR 未命中包含条件"},
+        ]
+    assert event.details["rejection_reasons"]["未命中优先级规则组「特效」"] == 2
+
+    restored = SubscriptionActivityRun(subscribe, "search", "manual")
+    restored.restore(event)
+    assert restored.details["resources"] == event.details["resources"]
+    restored.resource(contexts[1], "qualified")
+    promoted = next(item for item in restored.details["resources"] if item["title"] == "Example.720p")
+    assert promoted["decision"] == "qualified" and not promoted["reason"]
+    assert "priority_levels" not in promoted
+    assert restored.counts["rejected"] == 3 and "未命中优先级规则组「画质」" not in restored.details["rejection_reasons"]
+
+
+@pytest.mark.parametrize(("media_type", "upgrade_reason"), [
+    (MediaType.MOVIE, "优先级低于或等于已下载版本"),
+    (MediaType.TV, "优先级未达到当前模式的升级条件"),
+], ids=["movie", "tv"])
+def test_refresh_activity_distinguishes_rule_failure_from_no_upgrade(
+    priority_filter: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, media_type: MediaType, upgrade_reason: str,
+) -> None:
+    """
+    刷新时只将未通过的资源归因到唯一有效组，命中第二档但未提升已下载版本的资源保留洗版原因。
+    """
+    subscribe = _snapshot(
+        type=media_type.value, media_source=MediaSource.TMDB.value, media_id="42", state="R",
+        season=1 if media_type == MediaType.TV else None, total_episode=1, best_version=1,
+        current_priority=99, filter_groups=["音乐", "空组", "特效"],
+    )
+    media = MediaInfo(type=media_type, title=subscribe.name, media_source=MediaSource.TMDB, media_id="42")
+    title = "Example.S01E01.2160p" if media_type == MediaType.TV else "Example.2026.2160p"
+    contexts = [
+        Context(media_info=media, meta_info=MetaInfo(name, mtype=media_type), torrent_info=TorrentInfo(site=1, title=name))
+        for name in (title, f"{title}.HDR10")
+    ]
+    monkeypatch.setattr("app.chain.subscribe.match.MediaChain", lambda: SimpleNamespace(
+        recognize_media=lambda **_params: media, supplement_media_info=lambda item: item,
+    ))
+    saved = []
+    owner = object.__new__(SubscribeChain)
+    owner.subscription_activity = SubscriptionActivityService(SimpleNamespace(save=saved.append))
+    owner.subscription_repository = SimpleNamespace(list=lambda _state: [subscribe], get=lambda _sid: subscribe)
+    owner.run_module = priority_filter.dispatch
+    owner.get_sub_sites = Mock(return_value=[])
+    owner.reconcile_pending_downloads = Mock(return_value=SimpleNamespace(confirmed=False))
+    owner.check_and_handle_existing_media = Mock(return_value=(False, {}))
+    owner.finish_subscribe_or_not = Mock()
+    owner._SubscribeChain__download_best_version_with_full_pack_first = Mock(return_value=([], {}))
+
+    owner.match({"site.example": contexts})
+
+    event = saved[-1]
+    assert event.status == "empty" and event.counts["rejected"] == 2
+    assert priority_filter.dispatch.call_count == 2
+    owner._SubscribeChain__download_best_version_with_full_pack_first.assert_not_called()
+    resources = {item["title"]: item for item in event.details["resources"]}
+    assert resources[title]["reason"] == "未命中优先级规则组「特效」"
+    if priority_filter.detailed:
+        assert [level["expression"] for level in resources[title]["priority_levels"]] == ["DOLBY", "HDR"]
+    else:
+        assert "priority_levels" not in resources[title]
+    assert resources[f"{title}.HDR10"]["reason"] == upgrade_reason
+    assert "priority_levels" not in resources[f"{title}.HDR10"]
+
+
+def test_search_activity_does_not_guess_group_for_plugin_rejection() -> None:
+    """
+    旧插件未报告宿主求值结果时，即使只指定了一个组也只记录通用原因。
+    """
+    search = object.__new__(SearchChain)
+    search.filter_torrents = Mock(return_value=[])
+    media = MediaInfo(type=MediaType.MOVIE)
+    contexts = [Context(torrent_info=TorrentInfo(title="Example.2160p"))]
+    service = SubscriptionActivityService(SimpleNamespace(save=Mock()))
+    with service.scope(_snapshot(), "search", "manual") as run:
+        assert search._filter_identified_contexts(contexts, media, ["画质"], {}, None) == []
+    search.filter_torrents.assert_called_once_with(
+        rule_groups=["画质"], torrent_list=[contexts[0].torrent_info], mediainfo=media,
+    )
+    resource = run.details["resources"][0]
+    assert resource["reason"] == "不符合优先级过滤规则" and "priority_levels" not in resource
+
+
+def test_search_collects_levels_only_for_activity_and_discards_reordered_inputs(priority_filter: SimpleNamespace) -> None:
+    """
+    普通搜索不收集明细。插件在宿主过滤前交换两个分别被不同组淘汰的候选时，订阅活动放弃不可靠的下标。
+    """
+    collecting = []
+
+    def reorder(
+        method: str, *, rule_groups: list[str], torrent_list: list[TorrentInfo], mediainfo: MediaInfo,
+    ) -> list[TorrentInfo]:
+        """
+        模拟旧插件原地调整候选顺序后继续宿主过滤。
+        """
+        collecting.append(current_filter_levels() is not None)
+        torrent_list.reverse()
+        return priority_filter.dispatch(method, rule_groups=rule_groups, torrent_list=torrent_list, mediainfo=mediainfo)
+
+    search = object.__new__(SearchChain)
+    search.run_module = reorder
+    contexts = [Context(torrent_info=TorrentInfo(title=title)) for title in ("Example.720p", "Example.1080p")]
+    params = (contexts, MediaInfo(type=MediaType.MOVIE), ["画质", "特效"], {}, None)
+    assert search._filter_identified_contexts(*params) == []
+    service = SubscriptionActivityService(SimpleNamespace(save=Mock()))
+    with service.scope(_snapshot(), "search", "manual") as run:
+        assert search._filter_identified_contexts(*params) == []
+    assert collecting == [False, True] and current_filter_levels() is None
+    assert run.details["rejection_reasons"] == {"不符合优先级过滤规则": 2}
+    assert all("priority_levels" not in item for item in run.details["resources"])
 
 
 def test_creation_and_activity_rollback_together(db):

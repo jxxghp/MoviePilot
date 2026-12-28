@@ -970,8 +970,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11869,
-  "edge_sha256": "b7e7f5c3e65220ea90439bb17450cd0fc47ca5f231c2adae07a5722fde461b6a",
+  "edge_count": 11870,
+  "edge_sha256": "2257e449ca082c9076d93169dace8cb0e20715a367c2cff9dda0ca43ef27b897",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -5040,6 +5040,7 @@
     "app.application.storage -> app.schemas.system",
     "app.application.storage -> app.schemas.types",
     "app.application.subscription.activity -> app.application",
+    "app.application.subscription.activity -> app.application.rules",
     "app.application.subscription.activity -> app.application.subscription",
     "app.application.subscription.activity -> app.application.subscription.contract",
     "app.application.subscription.activity -> app.application.subscription.sitebudget",

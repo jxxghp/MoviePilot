@@ -317,9 +317,9 @@ the requested `save_path` applies. Existing tasks are not reclassified or moved.
 
 This file is intentionally kept as the routing and execution guide. Detailed
 operation contracts live in the linked category files under `api/`; load only
-the one category file needed for the selected operation. The subscription
-activity REST route is documented in `api/subscription.md`, but it does not add
-an Agent or MCP operation. Do not load every category file by default.
+the one category file needed for the selected operation. The REST-only subscription
+activity routes and optional per-resource priority checks are documented in
+`api/subscription.md`. Do not load every category file by default.
 
 Never provide a URL, method, authentication header, API key, or access token.
 Never fall back to a retired tool name or `moviepilot tool` MCP command. If an

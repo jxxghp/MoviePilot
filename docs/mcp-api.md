@@ -47,7 +47,7 @@
 调用 `POST /api/v1/subscribe/` 时，省略 `search_interval` 会继承识别后媒体类型的默认订阅规则。
 传入 1 至 8760 的整数可单独指定小时数，显式传入 `null` 则跟随系统周期。修改默认规则不影响已有订阅。
 
-### 订阅活动日期筛选（REST）
+### 订阅活动日期筛选与资源详情（REST）
 
 `GET /api/v1/subscribe/{id}/activity` 保留 `history`、`kind`、`days`、`before` 与 `limit`。
 需要精确查询本地日期时，使用带时区的起始时间（`since`）和截止时间（`until`），两者必须成对提供；
@@ -56,6 +56,11 @@
 服务端将边界归一化为 UTC 毫秒精度后再查询，响应分页对象增加
 `supports_date_filter: true`。该字段用于客户端判断后端能力，不新增 MCP operation；未提供边界时
 `days` 的旧行为不变。
+
+`GET /api/v1/subscribe/{subscription_id}/activity/{event_id}` 的 `details.resources[]` 记录本轮资源判断。
+如果搜索或刷新能确定排除资源的优先级规则组，`reason` 会包含组名。引擎提供逐档记录时，
+`priority_levels` 按检查顺序给出该组的档位 `priority`（从 1 开始）、当时的表达式 `expression`
+和条件判定 `reason`。历史记录、缺少明细的引擎或其他拒绝原因可省略该数组。
 
 ### 电视剧单集标识
 
