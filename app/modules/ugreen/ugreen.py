@@ -1950,6 +1950,8 @@ class Ugreen:
             # 绿联媒体库服务不支持 BoxSet 类型，默认类型需去掉 BoxSet，
             # 否则带 ParentId 的浏览请求会因类型不识别而返回空。
             default_item_types="Movie,Series,MusicAlbum",
+            # 绿联忽略排序方向且不支持多字段排序，需由共享层拉取候选集后本地排序。
+            local_sort=True,
         )
 
     def browse_items(
