@@ -26,6 +26,7 @@ from app.domain.scraper import MediaScraperHelper
 from app.modules.localmedia import LocalMediaModule, library
 from app.runtime.config import settings
 from app.runtime.extensions.module.dispatcher import ModuleInvocationDispatcher
+from app.schemas.mediaserver import LOCAL_MEDIA_SERVER
 from app.schemas.token import TokenPayload
 from app.schemas.types import MediaSource, MediaType
 
@@ -814,6 +815,45 @@ def test_indexed_browse_rejects_stale_revision(standalone: SimpleNamespace) -> N
     assert page.total_count == 2 and {row.title for row in page.items} == {"电影甲", "New"}
     assert state.chain.sync_local("a") == (1, 0)
     assert state.chain.media_server_repository.local_page(query) == ([row.item_id for row in page.items], 2)
+
+
+@pytest.mark.parametrize("descending", [True, False])
+def test_indexed_browse_preserves_nanoseconds(standalone: SimpleNamespace, descending: bool) -> None:
+    """
+    PostgreSQL 的 INTEGER 容不下纳秒时间戳。按修改时间翻页时不能用浮点数或文本丢失数值顺序。
+    """
+    from sqlalchemy import event
+    from sqlalchemy.dialects import postgresql
+
+    sessions = standalone.sessions
+    revisions = {"movies": "a", "series": "b"}
+    modified = 1750489682000000000
+    with sessions.begin() as db:
+        for library_id, revision in revisions.items():
+            db.add(LocalLibraryRevision(library=library_id, fingerprint=revision))
+        for item_id, library_id, stamp in (("z", "movies", 9), ("b", "series", modified), ("a", "movies", modified + 1)):
+            db.add(MediaServerItem(server=LOCAL_MEDIA_SERVER, library=library_id, item_id=item_id,
+                                   note={"local_index": 1, "modified": stamp, "title": item_id}))
+    statements = []
+
+    def capture(execution) -> None:
+        """用 PostgreSQL 方言复核真实分页语句，避免 SQLite 的 64 位整数掩盖溢出。"""
+        statements.append(execution.statement)
+
+    event.listen(sessions, "do_orm_execute", capture)
+    try:
+        expected = ["a", "b", "z"] if descending else ["z", "b", "a"]
+        for offset, item_id in enumerate(expected):
+            query = mediaserver.LocalPageQuery(
+                revisions=revisions, item_types=set(), keyword="", year=None, sort="date_created",
+                descending=descending, offset=offset, limit=1,
+            )
+            assert standalone.chain.media_server_repository.local_page(query) == ([item_id], 3)
+    finally:
+        event.remove(sessions, "do_orm_execute", capture)
+    sql = str(statements[-1].compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+    ordering = sql.split("ORDER BY", 1)[1]
+    assert "'modified'" in ordering and "AS BIGINT" in ordering and "AS INTEGER" not in ordering
 
 
 def test_indexed_browse_uses_authorized_page_and_history(standalone: SimpleNamespace,

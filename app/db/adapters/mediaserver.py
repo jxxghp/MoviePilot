@@ -8,7 +8,7 @@ import json
 from collections.abc import Callable
 from typing import Any, Optional, TypeVar, Union
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import BigInteger, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.application.mediaserver import LocalPageQuery, MediaServerSyncItem
@@ -122,6 +122,9 @@ class TransactionalMediaServerRepository:
     def local_page(self, query: LocalPageQuery) -> Optional[tuple[list[str], int]]:
         """
         先核对所有目标目录版本，再在数据库完成过滤、稳定排序、计数与截取。只返回标识。
+
+        :param query: 已授权分库的指纹、筛选与分页条件
+        :return: 本页条目标识和匹配总数，目录版本不一致时返回空值让调用方重新核对
         """
         if not query.revisions:
             return None
@@ -138,7 +141,8 @@ class TransactionalMediaServerRepository:
             conditions.append(or_(title.contains(query.keyword, autoescape=True),
                                   note["original"].as_string().contains(query.keyword, autoescape=True)))
         sort = {"name": title, "premiere_date": note["premiere"].as_string(), "rating": note["rating"].as_float()}
-        primary = sort.get(query.sort, note["modified"].as_integer())
+        # 文件修改时间以纳秒保存。先提取 JSON 标量再转 64 位，避免 PostgreSQL 先按 INTEGER 溢出。
+        primary = sort.get(query.sort, note["modified"].as_string().cast(BigInteger))
         ordering = [primary, title, item.item_id] if query.sort != "name" else [title, item.item_id]
         with self._session_factory() as session:
             versions = session.execute(select(LocalLibraryRevision.library, LocalLibraryRevision.fingerprint).where(
