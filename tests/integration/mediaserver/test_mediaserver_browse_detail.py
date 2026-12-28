@@ -391,12 +391,13 @@ def test_emby_browse_default_item_types_override_avoids_boxset() -> None:
 
 def test_emby_browse_local_sort_fetches_all_and_pages() -> None:
     """
-    local_sort 开启时拉取全部候选并在本地排序，再按分页偏移切片返回。
+    绿联按受支持的默认类型拉取候选，在本地排序后再分页。
     """
     http = Mock()
     cfg = EmbyBrowseConfig(
         host="http://emby.test/", api_key="test-key", user_id="user-1", server_type="ugreen",
-        api_prefix="emby/", request_factory=lambda: http, local_sort=True,
+        api_prefix="emby/", request_factory=lambda: http, default_item_types="Movie,Series,MusicAlbum",
+        local_sort=True,
     )
     http.get_res.return_value = _mock_response({
         "TotalRecordCount": 4,
@@ -419,6 +420,7 @@ def test_emby_browse_local_sort_fetches_all_and_pages() -> None:
     assert page.has_more is True
     assert page.next_start_index == 3
     params = http.get_res.call_args.args[1]
+    assert params["IncludeItemTypes"] == "Movie,Series,MusicAlbum"
     assert "DateCreated" in params["Fields"]
     assert "SortName" in params["Fields"]
 

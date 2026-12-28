@@ -108,6 +108,8 @@ class EmbyBrowseConfig:
     :param image_api_key: 是否在图片 URL 中附加 `api_key` 参数
     :param play_url_builder: 可选自定义网页播放地址构造器
     :param is_user_token: 当前 `api_key` 本身是否为已登录的用户级访问令牌（如极影视、绿联媒体库服务）
+    :param default_item_types: 未指定 item_type 时使用的上游类型列表；空值回退到 Emby 系通用默认。
+        部分服务器（如绿联）不支持 BoxSet，需覆盖为不含 BoxSet 的列表，否则浏览请求返回空。
     :param local_sort: 是否在本地做排序兜底。部分服务器（如绿联）不支持多字段排序
         且忽略排序方向，需拉取全部候选条目后本地排序再分页。
     """
@@ -983,6 +985,7 @@ def emby_browse_items(
                 **_browse_query_params(
                     library_id=library_id, parent_id=parent_id, item_type=item_type, genre=genre, year=year,
                     played_filter=played_filter, keyword=keyword, sort_by=sort_by, sort_order=sort_order,
+                    default_types=cfg.default_item_types,
                 ),
                 "Fields": f"{_BROWSE_FIELDS},DateCreated,SortName",
                 "EnableUserData": "true",

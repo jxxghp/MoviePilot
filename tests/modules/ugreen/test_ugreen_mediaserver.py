@@ -924,6 +924,18 @@ def test_media_service_browse_config_prepends_emby_prefix():
     assert cfg.api_prefix == ""
 
 
+def test_media_service_browse_config_enables_local_sort():
+    """
+    绿联浏览配置应开启本地排序兜底，避免服务端忽略排序参数。
+    """
+    ugreen, _ = _build_media_service()
+
+    cfg = ugreen._media_service_browse_config()
+
+    assert cfg is not None
+    assert cfg.local_sort is True
+
+
 def test_media_service_latest_sorts_by_date_created_locally():
     """
     绿联忽略 SortBy/SortOrder，最新入库需多取候选集后按 DateCreated 本地倒序。
