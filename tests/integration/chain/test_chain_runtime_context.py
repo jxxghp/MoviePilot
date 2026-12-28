@@ -326,6 +326,9 @@ def test_chain_composition_registers_lazy_compatibility_provider(monkeypatch) ->
         "system_service": Mock(),
     }
     monkeypatch.setattr(chain_composition, "build_chain_runtime_context", builder)
+    # 只验证惰性上下文，避免装配的存储入口和后台扫描队列影响同进程的离线工具。
+    monkeypatch.setattr("app.adapters.system.readonlystorage.configure_storage_reader", Mock())
+    monkeypatch.setattr("app.application.localrefresh.configure_local_refresh", Mock())
     monkeypatch.setattr(
         chain_composition,
         "configure_chain_runtime_context_provider",

@@ -51,7 +51,7 @@ from app.application.messaging.image import verify_synologychat_image_url, verif
 from app.application.messaging.message import MessageHelper
 from app.application.messaging.template.preview import NotificationTemplatePreviewService
 from app.application.network import get_configured_network_test_service
-from app.application.rules import RuleHelper
+from app.application.rules import FilterDiagnostics, RuleHelper, capture_filter_diagnostics
 from app.application.scheduling import get_scheduler
 from app.application.security.image import normalize_image_domain, site_image_domains
 from app.application.security.url import SecurityUtils
@@ -93,6 +93,7 @@ from app.schemas.system import NetTestTarget as _SchemaNetTestTarget
 from app.schemas.system import PluginMarketSyncData as _SchemaPluginMarketSyncData
 from app.schemas.system import PluginMarketSyncRequest as _SchemaPluginMarketSyncRequest
 from app.schemas.system import RuleTestData as _SchemaRuleTestData
+from app.schemas.system import RuleTestLevel as _SchemaRuleTestLevel
 from app.schemas.system import SystemEnvironmentUpdateData as _SchemaSystemEnvironmentUpdateData
 from app.schemas.system import SystemUpdateRequest as _SchemaSystemUpdateRequest
 from app.schemas.system import SystemUpdateStatus as _SchemaSystemUpdateStatus
@@ -1011,6 +1012,43 @@ async def latest_version(
     return _SchemaResponse(success=False, message="获取 Release 列表失败，请稍后重试")
 
 
+def _rule_test_levels(rule_string: str, diagnostics: FilterDiagnostics) -> list[_SchemaRuleTestLevel]:
+    """
+    将单条测试资源的实际检查顺序转换为本地化响应，跳过的档位只展示表达式。
+
+    :param rule_string: 本次测试使用的规则组快照中的原始表达式
+    :param diagnostics: 已成功执行的单资源、单组过滤记录
+    :return: 实际检查和跳过的各档，旧版引擎没有逐档记录时返回空列表
+    """
+    expressions = [part.strip() for part in rule_string.split(">") if part.strip()]
+    if not diagnostics.groups:
+        reason = LocaleHelper.translate_text("媒体类型或分类不适用")
+        return [
+            _SchemaRuleTestLevel(priority=index, expression=expression, status="skipped", reason=reason)
+            for index, expression in enumerate(expressions, 1)
+        ]
+
+    separator = ", " if LocaleHelper.get_current_locale() == "en-US" else "，"
+    levels = []
+    for _, _, priority, matched, checks in diagnostics.levels:
+        # 同一条件可在表达式中出现多次，页面按首次执行顺序展示一次。
+        reasons = dict(checks)
+        levels.append(_SchemaRuleTestLevel(
+            priority=priority,
+            expression=expressions[priority - 1],
+            status="matched" if matched else "failed",
+            reason=separator.join(f"{name} {LocaleHelper.translate_text(reason)}" for name, reason in reasons.items()),
+            rule_ids=list(reasons),
+        ))
+        if matched:
+            reason = f"P{priority} {LocaleHelper.translate_text('已命中')}"
+            levels.extend(
+                _SchemaRuleTestLevel(priority=index, expression=expression, status="skipped", reason=reason)
+                for index, expression in enumerate(expressions[priority:], priority + 1)
+            )
+    return levels
+
+
 @router.get(
     "/ruletest",
     summary="过滤规则测试",
@@ -1067,39 +1105,38 @@ def ruletest(
             data=result_data,
         )
 
-    if trace:
-        levels = SearchChain().trace_filter_rule(rulegroup, torrent, media_info)
-        if levels is None:
-            return _SchemaResponse(success=False, message="规则测试执行失败！", data=result_data)
-        priority = next((level.priority for level in levels if level.status == "matched"), None)
-        result_data.update(
-            levels=levels, matched=priority is not None, priority=priority, torrent_info=torrent.to_dict(),
+    group_names = [rulegroup_name]
+    torrents = [torrent]
+    with RuleHelper.use_rule_group_snapshot(rulegroup), capture_filter_diagnostics(enabled=trace) as diagnostics:
+        result = SearchChain().filter_torrents(
+            rule_groups=group_names,
+            torrent_list=torrents,
+            mediainfo=media_info,
         )
-        return _SchemaResponse(success=True, data=result_data)
+    if not result and diagnostics is not None and not diagnostics.completed:
+        return _SchemaResponse(success=False, message="规则测试执行失败！", data=result_data)
+    if not result and not trace:
+        return _SchemaResponse(success=False, message="不符合过滤规则！", data=result_data)
 
-    # 保留原有过滤入口的插件调度和未匹配时的失败响应。
-    result = SearchChain().filter_torrents(
-        rule_groups=[rulegroup.name or rulegroup_name],
-        torrent_list=[torrent],
-        mediainfo=media_info,
-    )
-    if not result:
-        return _SchemaResponse(
-            success=False,
-            message="不符合过滤规则！",
-            data=result_data,
-        )
-    result_data.update(
-        {
-            "matched": True,
-            "priority": 100 - result[0].pri_order + 1,
-            "torrent_info": result[0].to_dict(),
-        }
-    )
-    return _SchemaResponse(
-        success=True,
-        data=result_data,
-    )
+    selected = result[0] if result else None
+    # 插件可原地增删组或资源，只有原单组、单资源的执行明细能直接解释本次测试。
+    original_input = group_names == [rulegroup_name] and len(torrents) == 1 and torrents[0] is torrent
+    host_match = False
+    if diagnostics is not None and diagnostics.completed and original_input:
+        # 不适用的规则组会原样放行，逐档测试中应标记为全部跳过。
+        skipped = not diagnostics.groups or not rulegroup.rule_string
+        if selected is torrent and skipped and not selected.pri_order:
+            selected = None
+        # 插件可返回独立候选，也可保留宿主拒绝的原种子，避免把宿主失败明细附到插件结果上。
+        host_match = selected is torrent and bool(diagnostics.has_candidates) and not skipped
+        if selected is None or host_match:
+            result_data["levels"] = _rule_test_levels(rulegroup.rule_string or "", diagnostics)
+    if selected is not None:
+        result_data.update(matched=True, torrent_info=selected.to_dict())
+        # 插件独立选中的资源可能没有设置优先级，默认值 0 只有宿主实际命中时才能解释成 P101。
+        if not trace or selected.pri_order or host_match:
+            result_data["priority"] = 101 - selected.pri_order
+    return _SchemaResponse(success=True, data=result_data)
 
 
 @router.get(

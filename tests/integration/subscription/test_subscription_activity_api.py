@@ -19,9 +19,18 @@ def _client():
     """
     装配真实响应路由与可核验归属参数的活动端口。
     """
-    event = SubscriptionActivity(uuid4().hex, uuid4().hex, "refresh", "automatic", "empty", "2026-10-12T01:00:00Z",
-                                 details={"reason": "没有相关资源", "resources": [{"title": "Example", "decision": "rejected"}], "rules": {"resolution": "2160p"}},
-                                 tracking={"related": ["private-internal-key"]})
+    event = SubscriptionActivity(
+        uuid4().hex, uuid4().hex, "refresh", "automatic", "empty", "2026-10-12T01:00:00Z",
+        details={
+            "reason": "没有符合条件的资源",
+            "resources": [{
+                "title": "Example", "decision": "rejected", "reason": "未命中优先级规则组「画质」",
+                "priority_levels": [{"priority": 1, "expression": "HDR", "reason": "HDR 未命中包含条件"}],
+            }],
+            "rules": {"resolution": "2160p"},
+        },
+        tracking={"related": ["private-internal-key"]},
+    )
     calls = []
 
     async def list_accessible(subscription_id, username, superuser, **query):
@@ -90,11 +99,12 @@ def test_activity_summary_is_lightweight_and_details_are_owner_scoped():
     assert response.status_code == 200
     summary = response.json()["data"]["items"][0]
     assert summary["details_loaded"] is False
-    assert summary["details"] == {"reason": "没有相关资源"}
+    assert summary["details"] == {"reason": "没有符合条件的资源"}
     assert "activity_key" not in summary and "tracking" not in summary
     detail_response = client.get(f"/subscribe/1/activity/{event.event_id}?history=true")
     detail = detail_response.json()["data"]
     assert detail["details_loaded"] is True and detail["details"]["rules"]["resolution"] == "2160p"
+    assert detail["details"]["resources"] == event.details["resources"]
     assert "private-internal-key" not in detail_response.text
     assert calls[0][:3] == calls[1][:3] == (1, "owner", False)
     assert calls[0][3]["history"] is True and calls[1][3]["history"] is True

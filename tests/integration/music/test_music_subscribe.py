@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from app.adapters.system import rust as rust_accel
+from app.application.rules import RuleHelper
 from app.application.subscription.activity import SubscriptionActivityService
 from app.application.subscription.contract import (
     SubscriptionIdentity,
@@ -36,7 +38,9 @@ from app.domain.context import (
     TorrentInfo,
 )
 from app.domain.meta.metamusic import MetaMusic
+from app.modules.filter import FilterModule
 from app.schemas.category import ClassificationSelection
+from app.schemas.rule import FilterRuleGroup
 from app.schemas.types import MediaSource, MediaType, NotificationChannel, SystemConfigKey
 from tests.support.music.subscriptions import (
     _subscribe,
@@ -335,6 +339,36 @@ def test_music_rss_does_not_count_unrelated_resources_as_rejections() -> None:
 
     assert matched == []
     assert activity.counts["related"] == activity.counts["rejected"] == 0
+
+
+@pytest.mark.parametrize("accelerated", [False, True], ids=["python", "rust"])
+def test_music_rss_records_priority_rejection(monkeypatch: pytest.MonkeyPatch, accelerated: bool) -> None:
+    """
+    音乐实体匹配后，活动展示实际排除该音源的规则组及引擎提供的档位。
+    """
+    group = FilterRuleGroup(name="无损音源", media_type=MediaType.MUSIC.value, rule_string="FLAC")
+    subscribe = _subscribe(activity_key="music-priority", filter_groups=[group.name])
+    context = Context(torrent_info=TorrentInfo(
+        title="周杰伦 - 晴天 MP3 320kbps", site=1, category=MediaType.MUSIC.value,
+    ))
+    enabled = accelerated and rust_accel.is_available()
+    monkeypatch.setattr(rust_accel, "is_enabled", lambda: enabled)
+    module = FilterModule()
+    module.rule_set = module.builtin_rule_set
+    chain = object.__new__(SubscribeChain)
+    chain.run_module = Mock(side_effect=lambda method, **params: getattr(module, method)(**params))
+    service = SubscriptionActivityService(SimpleNamespace(save=Mock()))
+    with RuleHelper.use_rule_group_snapshot(group), service.scope(subscribe, "refresh", "automatic") as activity:
+        assert chain._filter_music_subscribe_contexts(subscribe, _music_info(), [context]) == []
+
+    chain.run_module.assert_called_once()
+    assert activity.counts["rejected"] == 1
+    resource = activity.details["resources"][0]
+    assert resource["reason"] == "未命中优先级规则组「无损音源」"
+    if enabled and not getattr(rust_accel._moviepilot_rust, "SUPPORTS_FILTER_LEVELS", False):
+        assert "priority_levels" not in resource
+    else:
+        assert resource["priority_levels"] == [{"priority": 1, "expression": "FLAC", "reason": "FLAC 未命中包含条件"}]
 
 
 def test_music_search_honours_cancel_before_external_work():

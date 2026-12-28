@@ -6,8 +6,10 @@
 import copy
 import re
 import threading
-from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol
 from typing import Literal as TypingLiteral
 
@@ -43,6 +45,7 @@ from app.schemas.rule import CustomRule, FilterRuleGroup, RuleDraftAnalysis
 from app.schemas.types import SystemConfigKey
 
 if TYPE_CHECKING:
+    from app.domain.filtering import FilterLevel
     from app.schemas.search import SearchDiagnosticRuleGroup, SearchDiagnosticWarning
 
 _RULE_GROUP_LIST_CONFIG_KEYS = (
@@ -671,10 +674,103 @@ class AsyncRuleGroupMutationService:
         return RuleGroupMutation(changes, tuple(subscription_changes), diagnostics)
 
 
+@dataclass(slots=True)
+class FilterDiagnostics:
+    """
+    一次过滤的实际执行记录，资源下标始终指向调用方传入的列表。
+
+    :param groups: 按执行顺序选择的适用组，供明细中的组下标定位
+    :param levels: 宿主引擎实际执行的档位和条件，旧扩展不提供时为空
+    :param has_candidates: 宿主是否返回了候选，None 表示宿主尚未执行成功
+    :ivar _dispatched: 此作用域是否已进入过一次链调度，防止插件的嵌套调用串写
+    """
+
+    groups: list[FilterRuleGroup] = field(default_factory=list)
+    levels: list["FilterLevel"] = field(default_factory=list)
+    has_candidates: Optional[bool] = None
+    _dispatched: bool = field(default=False, init=False, repr=False)
+
+    @property
+    def completed(self) -> bool:
+        """
+        宿主正常结束即算完成，包含过滤后候选为空和无适用组的情形。
+        """
+        return self.has_candidates is not None
+
+
+_filter_diagnostics: ContextVar[Optional[FilterDiagnostics]] = ContextVar("filter_diagnostics", default=None)
+_rule_group_snapshot: ContextVar[Optional[FilterRuleGroup]] = ContextVar("rule_group_snapshot", default=None)
+
+
+@contextmanager
+def capture_filter_diagnostics(*, enabled: bool = True) -> Iterator[Optional[FilterDiagnostics]]:
+    """
+    为一次过滤创建明细容器，显式嵌套或异常退出时自动恢复外层记录。
+
+    :param enabled: 关闭时屏蔽外层收集器，省去本次明细分配
+    :yields: 过滤完成后可读取的诊断信息，关闭时为 None
+    """
+    diagnostics = FilterDiagnostics() if enabled else None
+    with _filter_diagnostics.set(diagnostics):
+        try:
+            yield diagnostics
+        finally:
+            # 调度器可能隔离了宿主异常，失败前已检查的部分档位不能当成完整结论。
+            if diagnostics is not None and not diagnostics.completed:
+                diagnostics.levels.clear()
+
+
+@contextmanager
+def filter_dispatch_scope() -> Iterator[None]:
+    """
+    由首个过滤调度使用当前收集器，插件重入需显式开启自己的诊断作用域。
+    """
+    diagnostics = _filter_diagnostics.get()
+    if diagnostics is not None and diagnostics._dispatched:
+        with _filter_diagnostics.set(None):
+            yield
+        return
+    if diagnostics is not None:
+        diagnostics._dispatched = True
+    yield
+
+
+def current_filter_levels() -> Optional[list["FilterLevel"]]:
+    """
+    返回当前调用的明细列表；普通调用和已完成的调用无需继续写入。
+    """
+    diagnostics = _filter_diagnostics.get()
+    return diagnostics.levels if diagnostics is not None and not diagnostics.completed else None
+
+
+def report_filter_result(groups: list[FilterRuleGroup], *, has_candidates: bool) -> None:
+    """
+    宿主成功返回时发布本次使用的组，供调用方区分正常透传、未命中和执行失败。
+
+    :param groups: 实际传给过滤引擎的规则组，顺序与明细中的组下标一致
+    :param has_candidates: 宿主过滤后是否有候选，独立于插件聚合结果和引擎的逐档记录能力
+    """
+    diagnostics = _filter_diagnostics.get()
+    if diagnostics is not None and not diagnostics.completed:
+        diagnostics.groups = groups
+        diagnostics.has_candidates = has_candidates
+
+
 class RuleHelper:
     """
     读取用户过滤规则配置，并按媒体上下文选择适用规则组。
     """
+
+    @staticmethod
+    @contextmanager
+    def use_rule_group_snapshot(group: FilterRuleGroup) -> Iterator[None]:
+        """
+        复用调用方已经读取的单组配置，保证响应与实际过滤使用同一版本。
+
+        :param group: 本次按名称查询的规则组，仅在请求同一单组时使用
+        """
+        with _rule_group_snapshot.set(group):
+            yield
 
     @staticmethod
     def get_rule_groups() -> List[FilterRuleGroup]:
@@ -711,7 +807,8 @@ class RuleHelper:
         :param group_names: 限定规则组名称；为空时检查全部配置规则组
         :return: 按传入 group_names 顺序（未传时按配置顺序）返回的适用规则组，分类不跨主媒体类型匹配
         """
-        rule_groups = self.get_rule_groups()
+        snapshot = _rule_group_snapshot.get()
+        rule_groups = [snapshot] if snapshot and group_names == [snapshot.name] else self.get_rule_groups()
         if group_names:
             groups_by_name = {group.name: group for group in rule_groups}
             rule_groups = [

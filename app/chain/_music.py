@@ -12,7 +12,7 @@ from app.application.classification.reference import (
 from app.application.configuration import get_configured_system_config
 from app.application.download.admission import SubscriptionDownloadGovernance
 from app.application.history import scoped_download_owner
-from app.application.subscription.activity import current_activity_run
+from app.application.subscription.activity import current_activity_run, filter_torrents_with_activity
 from app.application.subscription.contract import (
     SubscriptionRepository,
     SubscriptionSnapshot,
@@ -507,7 +507,8 @@ class MusicSubscribeMixin:
                 if activity and explain:
                     activity.resource(torrent, "rejected", explain(torrent, filter_params))
                 continue
-            filtered = host.filter_torrents(
+            filtered = filter_torrents_with_activity(
+                host.filter_torrents,
                 rule_groups=rule_groups,
                 torrent_list=[torrent],
                 mediainfo=mediainfo,
