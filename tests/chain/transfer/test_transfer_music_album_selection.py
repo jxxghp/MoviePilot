@@ -2,15 +2,23 @@
 验证音乐整理中专辑候选的选择与确认。
 """
 
+import shutil
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
+from app.application.messaging.message import TemplateHelper
 from app.chain.media import MediaChain
 from app.chain.transfer.facade import TransferChain
 from app.domain.context import MusicAlbumInfo, MusicInfo
 from app.domain.meta.metamusic import MetaMusic
+from app.modules.filemanager.transhandler import TransHandler
+from app.runtime.config import ConfigModel
 from app.schemas.category import ClassificationResult, ClassificationSelection
+from app.schemas.system import TransferDirectoryConf
+from app.schemas.transfer import TransferInfo
 from app.schemas.types import MUSIC_ENTITY_RECORDING, MediaSource, MediaType
 from tests.support.music.selection import (
     _directory_item,
@@ -713,3 +721,271 @@ def test_selected_album_rejects_duplicate_local_editions(tmp_path, monkeypatch):
     assert state is False
     assert "只能对齐 0 / 4" in message
     assert "重复版本" in message
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "酸酸你小子 - 明天，你好 牛奶咖啡.flac",
+        "牛奶咖啡 - 明天，你好.flac",
+    ],
+)
+def test_manual_recording_selection_overrides_directory_fallback_album(
+    tmp_path, monkeypatch, filename
+):
+    """
+    手动整理音乐选择单曲后应采用所选单曲的专辑、曲名、艺人和年份，不再回退为源目录名（issue #8127）。
+    """
+    source_dir = tmp_path / "DownloadMusic"
+    source_dir.mkdir()
+    audio_path = source_dir / filename
+    shutil.copyfile(Path(__file__).parents[2] / "fixtures/audio/silence.flac", audio_path)
+    fileitem = make_fileitem(audio_path.as_posix())
+    selected_recording = MusicInfo(
+        media_source=MediaSource.MusicBrainz,
+        media_id="5363a59f-8cf1-4b3d-a868-b7e234016b7f",
+        music_type=MUSIC_ENTITY_RECORDING,
+        title="明天，你好",
+        artists=["牛奶咖啡"],
+        album="去寻找",
+        album_artist="牛奶咖啡",
+        album_id="c20e223a-6506-463d-9b19-666bd7235e0a",
+        musicbrainz_release_group_id="c20e223a-6506-463d-9b19-666bd7235e0a",
+        year=2011,
+        album_type="Album",
+    )
+    chain = _prepare_chain(monkeypatch, [fileitem])
+    chain.eventmanager = SimpleNamespace(send_event=lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(MediaChain, "_music_artist_name_normalizer", lambda _self: None)
+    planned_tasks = []
+    destinations = []
+
+    def preview_plan(task, **_kwargs):
+        planned_tasks.append(task)
+        context = TemplateHelper().builder.build(
+            meta=task.meta,
+            mediainfo=task.mediainfo,
+            file_extension=".flac",
+            include_raw_objects=False,
+        )
+        target = TransHandler.get_rename_path(
+            ConfigModel().MUSIC_RENAME_FORMAT,
+            context,
+            path=tmp_path / "music",
+        )
+        destinations.append(target.relative_to(tmp_path / "music").as_posix())
+        return TransferInfo(
+            success=True,
+            fileitem=task.fileitem,
+            target_item=make_fileitem(str(target)),
+        )
+
+    monkeypatch.setattr(chain, "_plan_checkpoint_and_execute", preview_plan)
+
+    state, preview = TransferChain.do_transfer(
+        chain,
+        fileitem=fileitem,
+        mediainfo=selected_recording,
+        mtype=MediaType.MUSIC,
+        media_source=MediaSource.MusicBrainz,
+        media_id=selected_recording.media_id,
+        target_directory=TransferDirectoryConf(
+            library_path=str(tmp_path / "music"),
+            library_storage="local",
+        ),
+        manual=True,
+        background=False,
+        preview=True,
+    )
+
+    assert state is True
+    assert preview["summary"] == {"total": 1, "success": 1, "failed": 0}
+    assert len(planned_tasks) == 1
+    task = planned_tasks[0]
+    assert task.meta.title == "明天，你好"
+    assert task.meta.artists == ["牛奶咖啡"]
+    assert task.meta.album == "去寻找"
+    assert task.meta.album_artist == "牛奶咖啡"
+    assert task.meta.year == 2011
+    assert task.meta.musicbrainz_release_group_id == "c20e223a-6506-463d-9b19-666bd7235e0a"
+    assert task.meta.field_sources["album"] == "manual"
+    assert task.meta.field_sources["title"] == "manual"
+    assert task.meta.field_sources["media_id"] == "manual"
+    assert task.meta.audio_format == "FLAC"
+    assert task.mediainfo.music_type == MUSIC_ENTITY_RECORDING
+    assert destinations == ["牛奶咖啡/去寻找 (2011)/明天，你好.flac"]
+
+
+def test_manual_recording_selection_preserves_local_track_number_and_replaces_stale_ids(
+    tmp_path, monkeypatch
+):
+    """
+    手动选择单曲时应替换旧发行标识并合并专辑信息，同时保留本地曲序。
+    """
+    source_dir = tmp_path / "DownloadMusic"
+    source_dir.mkdir()
+    audio_path = source_dir / "03 - 明天，你好.flac"
+    audio_path.write_bytes(b"audio")
+    fileitem = make_fileitem(audio_path.as_posix())
+    local_meta = MetaMusic(
+        org_string=audio_path.name,
+        title="明天，你好",
+        artists=["未知"],
+        album="DownloadMusic",
+        track_number=3,
+        musicbrainz_release_id="stale-release-id",
+        musicbrainz_release_group_id="stale-group-id",
+        audio_format="FLAC",
+        sample_rate=44100,
+        field_sources={"album": "directory", "track_number": "filename", "sample_rate": "stream"},
+    )
+    selected_recording = MusicInfo(
+        media_source=MediaSource.MusicBrainz,
+        media_id="5363a59f-8cf1-4b3d-a868-b7e234016b7f",
+        music_type=MUSIC_ENTITY_RECORDING,
+        title="明天，你好",
+        artists=["牛奶咖啡"],
+        album="去寻找",
+        album_artist="牛奶咖啡",
+        musicbrainz_release_group_id="c20e223a-6506-463d-9b19-666bd7235e0a",
+        year=2011,
+    )
+    chain = _prepare_chain(monkeypatch, [fileitem])
+    monkeypatch.setattr(
+        MediaChain,
+        "read_path_meta",
+        staticmethod(lambda _path, **_kwargs: deepcopy(local_meta)),
+    )
+    captured = []
+    monkeypatch.setattr(
+        chain,
+        "_TransferChain__handle_transfer",
+        lambda task, callback=None: (captured.append(task) or True, ""),
+    )
+
+    state, _message = TransferChain.do_transfer(
+        chain,
+        fileitem=fileitem,
+        mediainfo=selected_recording,
+        mtype=MediaType.MUSIC,
+        media_source=MediaSource.MusicBrainz,
+        media_id=selected_recording.media_id,
+        manual=True,
+        background=False,
+    )
+
+    assert state is True
+    assert len(captured) == 1
+    meta = captured[0].meta
+    info = captured[0].mediainfo
+    assert meta.album == info.album == "去寻找"
+    assert meta.track_number == info.track_number == 3
+    assert meta.musicbrainz_release_id is None
+    assert meta.musicbrainz_release_group_id == "c20e223a-6506-463d-9b19-666bd7235e0a"
+    assert meta.sample_rate == info.sample_rate == 44100
+
+
+def test_manual_recording_selection_applies_to_remote_storage_file(monkeypatch):
+    """
+    远端存储单曲手动绑定录音身份时同样使用所选专辑名而非目录回退值。
+    """
+    fileitem = make_fileitem("/DownloadMusic/牛奶咖啡 - 明天，你好.flac").model_copy(
+        update={"storage": "alist"}
+    )
+    local_meta = MetaMusic(
+        org_string=fileitem.name,
+        title="明天，你好",
+        artists=["牛奶咖啡"],
+        album="DownloadMusic",
+        field_sources={"album": "directory", "title": "filename", "artists": "filename"},
+    )
+    selected_recording = MusicInfo(
+        media_source=MediaSource.MusicBrainz,
+        media_id="5363a59f-8cf1-4b3d-a868-b7e234016b7f",
+        music_type=MUSIC_ENTITY_RECORDING,
+        title="明天，你好",
+        artists=["牛奶咖啡"],
+        album="去寻找",
+        album_artist="牛奶咖啡",
+        year=2011,
+    )
+    chain = _prepare_chain(monkeypatch, [fileitem])
+    monkeypatch.setattr(
+        MediaChain,
+        "read_path_meta",
+        staticmethod(lambda _path, **_kwargs: deepcopy(local_meta)),
+    )
+    captured = []
+    monkeypatch.setattr(
+        chain,
+        "_TransferChain__handle_transfer",
+        lambda task, callback=None: (captured.append(task) or True, ""),
+    )
+
+    state, _message = TransferChain.do_transfer(
+        chain,
+        fileitem=fileitem,
+        mediainfo=selected_recording,
+        mtype=MediaType.MUSIC,
+        media_source=MediaSource.MusicBrainz,
+        media_id=selected_recording.media_id,
+        manual=True,
+        background=False,
+    )
+
+    assert state is True
+    assert len(captured) == 1
+    assert captured[0].meta.album == "去寻找"
+    assert captured[0].meta.field_sources["album"] == "manual"
+
+
+def test_manual_recording_selection_does_not_overwrite_multi_track_batch_titles(
+    tmp_path, monkeypatch
+):
+    """
+    多音轨批次显式传入单曲身份时不能把同一曲名覆盖到全部文件，防止目标重名覆盖。
+    """
+    album_dir = tmp_path / "DownloadMusic"
+    album_dir.mkdir()
+    paths = [album_dir / "01 - Track A.flac", album_dir / "02 - Track B.flac"]
+    for path in paths:
+        path.write_bytes(b"audio")
+    fileitems = [make_fileitem(path.as_posix()) for path in paths]
+    local_metas = {
+        paths[0]: MetaMusic(title="Track A", artists=["Artist"], album="DownloadMusic"),
+        paths[1]: MetaMusic(title="Track B", artists=["Artist"], album="DownloadMusic"),
+    }
+    selected_recording = MusicInfo(
+        media_source=MediaSource.MusicBrainz,
+        media_id="recording-1",
+        music_type=MUSIC_ENTITY_RECORDING,
+        title="Single Title",
+        artists=["Artist"],
+        album="Single Album",
+    )
+    chain = _prepare_chain(monkeypatch, fileitems)
+    monkeypatch.setattr(
+        MediaChain,
+        "read_path_meta",
+        staticmethod(lambda path, **_kwargs: deepcopy(local_metas[Path(path)])),
+    )
+    captured = []
+    monkeypatch.setattr(
+        chain,
+        "_TransferChain__handle_transfer",
+        lambda task, callback=None: (captured.append(task.meta.title) or True, ""),
+    )
+
+    state, _message = TransferChain.do_transfer(
+        chain,
+        fileitem=_directory_item(album_dir),
+        mediainfo=selected_recording,
+        mtype=MediaType.MUSIC,
+        media_source=MediaSource.MusicBrainz,
+        media_id=selected_recording.media_id,
+        manual=True,
+        background=False,
+    )
+
+    assert state is True
+    assert captured == ["Track A", "Track B"]

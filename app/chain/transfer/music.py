@@ -1247,6 +1247,7 @@ def resolve_music_batch_file_context(
         multi_track_batch: bool,
         release_regions: Optional[list[str]],
         release_scripts: Optional[list[str]],
+        manual_recording: bool = False,
 ) -> tuple[Any, Optional[Union[MediaInfo, MusicInfo]]]:
     """
     解析一项音乐上下文，并让同名歌词复用主音轨结果。
@@ -1267,6 +1268,7 @@ def resolve_music_batch_file_context(
         file_meta,
         selected_tracks,
         fallback,
+        manual_recording=manual_recording,
     )
     selected_context = task_mediainfo is not None
     cue_meta = batch_context.cue_by_main_key.get(file_key)

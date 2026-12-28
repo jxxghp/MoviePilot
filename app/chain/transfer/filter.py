@@ -547,9 +547,11 @@ class FileFilterMixin(_TransferOwnerBase):
             file_meta: Any,
             selected_tracks: dict[str, MusicInfo],
             fallback: Optional[Union[MediaInfo, MusicInfo]],
+            *,
+            manual_recording: bool = False,
     ) -> tuple[Any, Optional[Union[MediaInfo, MusicInfo]]]:
         """
-        为当前任务应用手选发行版曲目，未命中时返回原上下文。
+        为当前任务应用手选发行版曲目或手选单曲身份，未命中时返回原上下文。
         """
         selected = (
             selected_tracks.get(str(file_path.resolve()))
@@ -560,6 +562,19 @@ class FileFilterMixin(_TransferOwnerBase):
             return cast(
                 tuple[Any, Optional[Union[MediaInfo, MusicInfo]]],
                 self._merge_music_track_context(file_meta, selected, selected_release=True),
+            )
+        if (
+                manual_recording
+                and isinstance(file_meta, MetaMusic)
+                and isinstance(fallback, MusicInfo)
+                and fallback.music_type == MUSIC_ENTITY_RECORDING
+                and fallback.media_source
+                and fallback.media_id
+                and self._is_audio_file(file_item)
+        ):
+            return cast(
+                tuple[Any, Optional[Union[MediaInfo, MusicInfo]]],
+                self._merge_music_track_context(file_meta, fallback, selected_release=True),
             )
         return file_meta, fallback
 
