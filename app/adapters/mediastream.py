@@ -1055,6 +1055,36 @@ def _open_upstream_stream(
         raise
 
 
+def read_stream_bytes(url: str, headers: dict[str, str], hosts: set[str], limit: int) -> bytes:
+    """
+    通过媒体代理的地址与重定向检查有界读取存储附属文件，超限或不完整时不返回部分内容。
+
+    :param url: 存储临时签发的文件地址
+    :param headers: 当前提供方要求的取流请求头
+    :param hosts: 已配置的存储主机
+    :param limit: 可接受的最大字节数
+    :return: 完整的小文件内容
+    """
+    try:
+        upstream, context, client = _open_upstream_stream(url, None, hosts, extra_headers=headers)
+        try:
+            if upstream.status_code != 200:
+                raise OSError("存储附属文件不可用")
+            data = bytearray()
+            for chunk in upstream.iter_content(chunk_size=65536):
+                if len(data) + len(chunk) > limit:
+                    raise ValueError("附属文件超过读取上限")
+                data.extend(chunk)
+            return bytes(data)
+        finally:
+            try:
+                context.__exit__(None, None, None)
+            finally:
+                client.close()
+    except HTTPException as exc:
+        raise OSError("无法读取存储附属文件") from exc
+
+
 def _remote_stream_response(
     url: str,
     range_header: Optional[str],

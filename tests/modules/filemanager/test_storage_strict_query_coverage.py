@@ -53,3 +53,5 @@ def test_builtin_storage_overrides_strict_query(module_name):
     for storage_class in storage_classes:
         assert "get_item_strict" in vars(storage_class), \
             f"{storage_class.__name__} 未实现 get_item_strict"
+        assert "list_strict" in vars(storage_class), \
+            f"{storage_class.__name__} 未实现 list_strict"

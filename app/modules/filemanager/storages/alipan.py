@@ -454,13 +454,29 @@ class AliPan(StorageBase, metaclass=Singleton):
         self.init_storage()
         self._request_utils.close()
 
-    def list(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
+    def list_strict(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
+        """
+        严格列出直接子项，用于要求完整快照的同步和整理任务。
+
+        :param fileitem: 已解析的目录
+        :return: 全部分页合并的文件清单
+        :raises StorageQueryError: 无法确认目录、请求出错或分页返回无效
+        """
+        if fileitem.type != "dir" or not fileitem.path or (fileitem.path != "/" and not fileitem.fileid):
+            raise StorageQueryError("缺少存储目录标识")
+        try:
+            return self.list(fileitem, strict=True)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise StorageQueryError("无法完整读取存储目录") from exc
+
+    def list(self, fileitem: _SchemaFileItem, *, strict: bool = False) -> List[_SchemaFileItem]:
         """
         分页列出目录直接子项，文件输入则刷新自身详情。
 
         每页最多读取 100 项，没有下一页标记时停止；无响应抛出 FileNotFoundError。
         业务错误未统一抛出，可能返回已获取的部分结果。
 
+        :param strict: 启用完整性检查，任何一页不可确认时整次列举失败
         :param fileitem: 待查询项；非根目录必须带有文件标识和空间标识
         :return: 已读取的文件项列表
         """
@@ -480,6 +496,9 @@ class AliPan(StorageBase, metaclass=Singleton):
             drive_id = fileitem.drive_id
 
         items = []
+        if strict and not drive_id:
+            raise StorageQueryError("缺少阿里云盘空间标识")
+        markers: set[str] = set()
         next_marker = None
 
         while True:
@@ -495,9 +514,15 @@ class AliPan(StorageBase, metaclass=Singleton):
             )
             if resp is None:
                 raise FileNotFoundError(f"【阿里云盘】{fileitem.path} 检索出错！")
+            if strict and (not isinstance(resp, dict) or resp.get("code") or not isinstance(resp.get("items"), list)):
+                raise StorageQueryError("阿里云盘目录分页返回无效")
             if not resp:
                 break
             next_marker = resp.get("next_marker")
+            if strict and next_marker:
+                if not isinstance(next_marker, str) or next_marker in markers:
+                    raise StorageQueryError("阿里云盘目录分页标识重复或无效")
+                markers.add(next_marker)
             current_items = resp.get("items") or []
             for item in current_items:
                 items.append(self.__get_fileitem(item, parent=str(fileitem.path)))

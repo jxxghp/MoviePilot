@@ -566,6 +566,14 @@ _METHOD_CONTRACTS = {
         required_parameters=("fileitem", "target_file"),
         public_to_plugins=False,
     ),
+    "list_files_strict": ModuleMethodContract(
+        family="storage",
+        input_contract="StorageListRequest",
+        result_contract="FileItemQueryResult | None",
+        result_shape=ModuleResultShape.MODEL,
+        aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
+        required_parameters=("fileitem",),
+    ),
     "list_files": ModuleMethodContract(
         family="storage",
         input_contract="StorageListRequest",

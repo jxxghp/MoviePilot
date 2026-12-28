@@ -222,6 +222,15 @@ class Alist(StorageBase, metaclass=Singleton):
         """
         return True if self.__generate_token() else False
 
+    def list_strict(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
+        """校验所有分页和子项总数，缺页时不交付不完整的目录清单。"""
+        if fileitem.type != "dir" or not fileitem.path:
+            raise StorageQueryError("OpenList 目录无效")
+        try:
+            return self.list(fileitem, strict=True)
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            raise StorageQueryError("OpenList 目录查询失败") from exc
+
     def list(
         self,
         fileitem: _SchemaFileItem,
@@ -229,6 +238,7 @@ class Alist(StorageBase, metaclass=Singleton):
         page: int = 1,
         per_page: int = 0,
         refresh: bool = False,
+        *, strict: bool = False,
     ) -> List[_SchemaFileItem]:
         """
         列举文件或目录，可按服务端总数自动翻页。
@@ -239,6 +249,7 @@ class Alist(StorageBase, metaclass=Singleton):
         :param password: 可选路径访问密码
         :param page: 起始页码，从 1 开始
         :param per_page: 正数时只查一页；小于等于 0 时以每页 500 项自动翻页
+        :param strict: 在完整同步时核对所有分页结果
         :param refresh: 是否要求服务端刷新列表缓存
         :return: 文件项列表；HTTP 或业务错误返回空列表，之前成功页的结果也会丢弃
         """
@@ -250,6 +261,7 @@ class Alist(StorageBase, metaclass=Singleton):
                 return [item]
             return []
         items = []
+        expected: Optional[int] = None
         current_page = page
         auto_page = per_page <= 0
         effective_per_page = OPENLIST_MAX_LIST_PAGE_SIZE if auto_page else per_page
@@ -269,11 +281,15 @@ class Alist(StorageBase, metaclass=Singleton):
                 logger.warn(
                     f"【OpenList】请求获取目录 {fileitem.path} 的文件列表失败，无法连接alist服务"
                 )
+                if strict:
+                    raise StorageQueryError("OpenList 未返回有效的目录分页")
                 return []
             if resp.status_code != 200:
                 logger.warn(
                     f"【OpenList】请求获取目录 {fileitem.path} 的文件列表失败，状态码：{resp.status_code}"
                 )
+                if strict:
+                    raise StorageQueryError("OpenList 未返回有效的目录分页")
                 return []
 
             result = resp.json()
@@ -282,10 +298,21 @@ class Alist(StorageBase, metaclass=Singleton):
                 logger.warn(
                     f"【OpenList】获取目录 {fileitem.path} 的文件列表失败，错误信息：{result['message']}"
                 )
+                if strict:
+                    raise StorageQueryError("OpenList 未返回有效的目录分页")
                 return []
 
             page_data = result["data"]
             page_content = page_data.get("content") or []
+            if strict:
+                total_count = page_data.get("filtered_total")
+                if total_count is None:
+                    total_count = page_data.get("total")
+                if (type(total_count) is not int or total_count < 0 or not isinstance(page_content, list)
+                        or (expected is not None and expected != total_count)
+                        or (not page_content and (total_count or "content" not in page_data))):
+                    raise StorageQueryError("OpenList 分页总数无效或已变化")
+                expected = total_count
             items.extend(
                 [
                     _SchemaFileItem(
@@ -310,6 +337,15 @@ class Alist(StorageBase, metaclass=Singleton):
             total = page_data.get("filtered_total") or page_data.get("total") or 0
             pages_total = page_data.get("pages_total") or 0
             has_more = page_data.get("has_more")
+            if strict and expected is not None:
+                if len(items) > expected or (len(items) == expected and has_more is True):
+                    raise StorageQueryError("OpenList 目录项数量不一致")
+                if len(items) == expected:
+                    return items
+                if has_more is False or (pages_total and current_page >= pages_total):
+                    raise StorageQueryError("OpenList 目录分页缺失")
+                current_page += 1
+                continue
             if not page_content or len(items) >= total:
                 return items
             if has_more is False or (pages_total and current_page >= pages_total):

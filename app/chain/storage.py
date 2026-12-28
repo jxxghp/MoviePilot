@@ -51,6 +51,22 @@ class StorageChain(ChainBase):
         """
         return cast(Optional[List[_SchemaFileItem]], self.run_module("list_files", fileitem=fileitem, recursion=recursion))
 
+    @storage_module_invocation('list_files_strict')
+    def list_files_strict(self, fileitem: _SchemaFileItem) -> list[_SchemaFileItem]:
+        """
+        查询完整直接子项，只有提供方确认的空目录可以解释为没有文件。
+
+        :param fileitem: 已按精确存储实例查询的目录
+        :return: 目录直接子项，保留云盘文件标识供后续读取
+        :raises StorageQueryError: 存储未实现严格列举或返回了错误目录
+        """
+        result = self.run_module_strict("list_files_strict", fileitem=fileitem)
+        parent = result.item if isinstance(result, FileItemQueryResult) else None
+        if (not parent or parent.type != "dir" or not parent.path or parent.storage != fileitem.storage
+                or parent.path != fileitem.path or parent.children is None):
+            raise StorageQueryError("未能确认完整的目录清单")
+        return parent.children
+
     @storage_module_invocation('any_files')
     def any_files(self, fileitem: _SchemaFileItem, extensions: Optional[Sequence[str]] = None) -> Optional[bool]:
         """
