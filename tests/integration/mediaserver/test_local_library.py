@@ -48,6 +48,7 @@ def home(tmp_path, monkeypatch):
                              get_many=Mock(side_effect=lambda user, keys: {
                                  key: store[user, key] for key in keys if (user, key) in store
                              }),
+                             upsert_many=lambda user, values: store.update({(user, k): v for k, v in values.items()}),
                              set=lambda user, key, value: store.update({(user, key): value}))
     # 这个路由夹具没有启动宿主。不能让同一分片内其他测试装配的扫描队列异步读取下一用例的目录。
     # 有后台队列时的手动刷新、定时任务和扫描中浏览由 test_local_service 独立验证。
@@ -213,6 +214,9 @@ def test_local_user_visibility_and_season_watch_state(home, monkeypatch):
     season = next(item for item in view.items.values() if item.item_type == "Season")
     assert home.client.post("played", json=dict(body, item_id=season.item_id, played=False)).json()["success"]
     assert library.LocalLibrary(home.user).require(series.item_id).unplayed_count == 1
+    for target, total in ((series, 2), (season, 1)):
+        detail = home.client.get("detail", params=dict(server=library.SERVER, itemid=target.item_id)).json()["data"]
+        assert (detail["episode_count"], detail["unplayed_count"], detail["played"]) == (total, 1, False)
     home.user.sub = 3
     assert home.client.get("clients").json()["data"] == []
 

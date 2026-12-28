@@ -123,15 +123,18 @@ class LocalMediaModule(_ModuleBase):
 
     @staticmethod
     def _member_view(server: str | None, credentials: dict[str, Any], *, history: bool = True,
-                     item_id: str | None = None, paged: bool = False) -> LocalLibrary | None:
+                     item_id: str | None = None, paged: bool = False, overview: bool = False,
+                     resume_limit: int = 0) -> LocalLibrary | None:
         """
         仅使用本次宿主请求中的成员身份，拒绝以远端账号参数替代本机授权。
 
         :param server: 指定服务名，聚合搜索时可以为空
         :param credentials: 标准模块调用携带的可选账号参数
         :param history: 需要观看状态时才读取成员历史
-        :param item_id: 仅加载该作品，列出子项时应省略
+        :param item_id: 仅加载该作品及必要的下级条目
+        :param resume_limit: 正数时按最新断点装入指定数量的可播放条目
         :param paged: 列表分页时允许从持久化索引读取本页
+        :param overview: 仅使用分库统计，分级与合并库仍按成员重新计算
         :return: 本次请求的成员视图，未建立成员作用域时不提供
         """
         scope = current_library_scope()
@@ -139,7 +142,8 @@ class LocalMediaModule(_ModuleBase):
             return None
         if any(credentials.get(key) for key in ("username", "user_token", "remote_user_id")):
             return None
-        return LocalLibrary(scope.member, item_id, history=history, page_reader=scope.page_reader if paged else None)
+        return LocalLibrary(scope.member, item_id, history=history, overview=overview, resume_limit=resume_limit,
+                            page_reader=scope.page_reader if paged else None)
 
     def mediaserver_browse_items(self, server: str, *, start_index: int = 0, limit: int = 30,
                                  **options: Any) -> MediaServerBrowsePage | None:
@@ -178,7 +182,7 @@ class LocalMediaModule(_ModuleBase):
         :param options: 可选远端账号参数
         :return: 与当前目录可见范围一致的筛选项
         """
-        view = self._member_view(server, options, history=False)
+        view = self._member_view(server, options, history=False, overview=True)
         return view.filters(library_id) if view else None
 
     def mediaserver_item_detail(self, server: str, item_id: str, **options: Any) -> MediaServerItemDetail | None:
@@ -202,7 +206,7 @@ class LocalMediaModule(_ModuleBase):
         :param options: 可选远端账号参数
         :return: 已授权的季卡片
         """
-        view = self._member_view(server, options)
+        view = self._member_view(server, options, item_id=item_id)
         return view.seasons(item_id=item_id) if view else None
 
     def mediaserver_season_episodes(self, server: str, item_id: str, *, season_id: str | None = None,
@@ -217,7 +221,7 @@ class LocalMediaModule(_ModuleBase):
         :param options: 可选远端账号参数
         :return: 按季集号排序的分集
         """
-        view = self._member_view(server, options)
+        view = self._member_view(server, options, item_id=item_id)
         if not view:
             return None
         return list(view.season_episodes(item_id=item_id, season_id=season_id, season=season))
@@ -233,8 +237,9 @@ class LocalMediaModule(_ModuleBase):
         :param options: 查询投影与可选凭据
         :return: 当前成员可见的最近断点
         """
-        view = self._member_view(server, dict(options, username=username))
-        return view.playing(count=count) if view else None
+        limit = max(1, min(count or 12, 100))
+        view = self._member_view(server, dict(options, username=username), resume_limit=limit)
+        return view.playing(count=limit) if view else None
 
     def mediaserver_set_played(self, server: str, item_id: str, *, played: bool, user_token: str | None,
                                **options: Any) -> bool | None:
@@ -248,7 +253,7 @@ class LocalMediaModule(_ModuleBase):
         :param options: 可选远端账号参数
         :return: 成功保存后确认，非成员请求不写入
         """
-        view = self._member_view(server, dict(options, user_token=user_token), history=False)
+        view = self._member_view(server, dict(options, user_token=user_token), history=False, item_id=item_id)
         if view is None:
             return None
         if not view.history.username:
@@ -293,7 +298,7 @@ class LocalMediaModule(_ModuleBase):
         del hidden, query
         if username or user_token or remote_user_id:
             return None
-        if view := self._member_view(server, {}, history=False):
+        if view := self._member_view(server, {}, history=False, overview=True):
             return view.libraries()
         catalog = self.get_instance(server)
         return catalog.view.libraries() if catalog else None
@@ -355,7 +360,7 @@ class LocalMediaModule(_ModuleBase):
         del query
         if username or user_token or remote_user_id:
             return None
-        if view := self._member_view(server, {}):
+        if view := self._member_view(server, {}, paged=True):
             return view.home(count or 20, offset=max(0, offset))
         catalog = self.get_instance(server)
         return catalog.view.home(count or 20, offset=max(0, offset)) if catalog else None

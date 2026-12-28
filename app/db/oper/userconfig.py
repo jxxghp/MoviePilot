@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from typing import Optional, Union
 
 from sqlalchemy import update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.db.base import DbOper
@@ -101,6 +103,32 @@ class UserConfigOper(DbOper, metaclass=Singleton):
             )
         )
         return False
+
+    @staticmethod
+    def stage_upserts(db: Session, username: str, values: dict[str, JsonData]) -> None:
+        """
+        按用户名与配置键批量插入或更新，同一批不逐项查询。事务由调用方提交。
+
+        :param db: 本次写入的会话
+        :param username: 本机用户名
+        :param values: 经过应用层校验的非空配置
+        """
+        insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+        statement = insert(UserConfig.__table__)
+        db.execute(statement.on_conflict_do_update(
+            index_elements=[UserConfig.username, UserConfig.key], set_={"value": statement.excluded.value},
+        ), [{"username": username, "key": key, "value": value} for key, value in values.items()])
+
+    def publish_many(self, username: str, values: dict[str, JsonData]) -> None:
+        """
+        提交后在同一把快照锁内更新全部键，读取方不会看到半批结果。
+
+        :param username: 本机用户名
+        :param values: 已提交的配置映射
+        """
+        snapshot = copy.deepcopy(values)
+        with self._snapshot_lock:
+            self.__USERCONF.setdefault(username, {}).update(snapshot)
 
     def publish(
         self,

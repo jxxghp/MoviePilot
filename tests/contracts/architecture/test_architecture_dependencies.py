@@ -1080,6 +1080,7 @@ def test_user_configuration_uses_typed_transactional_adapter():
         "get": "JsonData",
         "get_many": "dict[str, JsonData]",
         "set": "None",
+        "upsert_many": "None",
         "publish_rename": "None",
         "publish_delete": "None",
     }

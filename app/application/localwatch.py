@@ -115,6 +115,23 @@ class WatchHistory:
         with _LOCK:
             self._store(item_id, {"position": 0, "played": played, "updated": time.time_ns()})
 
+    def played_many(self, item_ids: Iterable[str], played: bool) -> None:
+        """
+        使用同一时间戳和事务标记整季或整剧，清除原播放会话，阻止旧设备回写。
+
+        :param item_ids: 当前成员可访问的分集编号
+        :param played: 目标已看状态
+        """
+        if not self.username:
+            return
+        with _LOCK:
+            updated = time.time_ns()
+            values: dict[str, JsonData] = {
+                "LibraryWatch." + key: {"position": 0, "played": played, "updated": updated} for key in item_ids
+            }
+            if values:
+                get_configured_user_configuration().upsert_many(self.username, values)
+
     def report(self, report: MediaServerProgressReportRequest) -> bool:
         """
         拒绝跨版本、旧设备、乱序和结束后的心跳。首次零位置回调保留服务端断点。

@@ -520,7 +520,7 @@ class LocalMediaAccess:
         从同一份可见投影直接取页，不受远端最多返回条数的限制。
         """
         size = max(1, min(count or 20, 50))
-        with self.browse() as (chain, _):
+        with self.browse(paged=True) as (chain, _):
             return chain.latest(server=self.name, count=size, offset=(max(page or 1, 1) - 1) * size) or []
 
     def set_played(self, item_id: str, played: bool) -> None:

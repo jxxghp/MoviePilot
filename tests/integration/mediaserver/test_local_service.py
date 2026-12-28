@@ -856,6 +856,167 @@ def test_indexed_browse_preserves_nanoseconds(standalone: SimpleNamespace, desce
     assert "'modified'" in ordering and "AS BIGINT" in ordering and "AS INTEGER" not in ordering
 
 
+def test_series_played_atomic(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    整剧标记应只提交一次。中途写入失败时，数据库和成员快照都应保留之前的完整状态。
+    """
+    from sqlalchemy import event, text
+    from sqlalchemy.exc import IntegrityError
+
+    state = standalone
+    for number in range(4, 41):
+        (state.shows / f"Series.S01E{number:02d}.mp4").touch()
+    state.chain.sync_local()
+    _restart_library(state, monkeypatch)
+    user = TokenPayload(sub=8, username="bob")
+    view = state.chain.user_library(user)
+    series = next(item for item in view.items.values() if item.item_type == "Series")
+    assert series.unplayed_count == 39
+    with state.sessions() as session:
+        engine = session.get_bind()
+    commits = Mock()
+    event.listen(engine, "commit", commits)
+    try:
+        view.mark_played(series.item_id, True)
+        assert commits.call_count == 1
+    finally:
+        event.remove(engine, "commit", commits)
+    _restart_library(state, monkeypatch)
+    view = state.chain.user_library(user)
+    assert view.require(series.item_id).played
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TRIGGER reject_second BEFORE UPDATE ON userconfig "
+                          "WHEN OLD.id = 2 BEGIN SELECT RAISE(ABORT, 'interrupted'); END"))
+    with pytest.raises(IntegrityError):
+        view.mark_played(series.item_id, False)
+    assert state.chain.user_library(user).require(series.item_id).played
+    _restart_library(state, monkeypatch)
+    assert state.chain.user_library(user).require(series.item_id).played
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_series_reads_only_its_own_blocks(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                         legacy: bool) -> None:
+    """
+    分集与父项各占一块，重启后只读取相关分块，兼容旧清单缺少逐季定位的情况。
+    """
+    monkeypatch.setattr(library, "_CARD_BLOCK", 1)
+    state = standalone
+    for number in range(25):
+        (state.shows / f"Other{number}.mp4").touch()
+    assert state.chain.sync_local() == (27, 0)
+    state.module.stop()
+    files.scan.cache_clear()
+    viewer = TokenPayload(sub=8, username="bob")
+    view = state.chain.user_library(viewer, history=False)
+    show = next(item for item in view.items.values() if item.item_type == "Series")
+    season = next(item for item in view.items.values() if item.item_type == "Season")
+    if legacy:
+        view._snapshots[0][1].pages._children.pop(season.item_id, None)
+    del view
+    blocks = []
+    original = library._CardPages._cache
+
+    def observe(pages, number, slot):
+        """
+        记录查询实际接触的卡片块，防止结果正确却意外读取全库。
+        """
+        blocks.append(number)
+        return original(pages, number, slot)
+
+    monkeypatch.setattr(library._CardPages, "_cache", observe)
+    monkeypatch.setattr(library.WatchHistory, "read_many", lambda _self, ids: {key: {"played": True} for key in ids})
+    with state.chain.member_scope(viewer):
+        detail = state.chain.item_detail(library.SERVER, season.item_id)
+        assert (detail.episode_count, detail.unplayed_count, detail.played) == (2, 0, True)
+        assert 3 <= len(blocks) <= (5 if legacy else 3)
+        blocks.clear()
+        assert state.chain.seasons(library.SERVER, show.item_id)[0].played
+        assert len(blocks) == 4
+        blocks.clear()
+        episodes = state.chain.season_episodes(library.SERVER, show.item_id, season_id=season.item_id)
+        assert [row.episode_number for row in episodes] == [1, 3]
+        assert len(blocks) == 4
+    blocks.clear()
+    with state.chain.member_scope(viewer, paged=True):
+        page = state.chain.browse_items(library.SERVER, parent_id=season.item_id, start_index=1, limit=1)
+        assert page.total_count == 2 and page.items[0].episode_number == 3
+        assert 3 <= len(blocks) <= (5 if legacy else 3)
+
+
+def test_resume_reads_only_matching_blocks(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    首页续播按账号断点选块，兼容旧电影编号，已看和已撤权的作品不能占用返回名额。
+    """
+    from app.application import localwatch
+
+    state = standalone
+    monkeypatch.setattr(library, "_CARD_BLOCK", 1)
+    for number in range(25):
+        (state.root / f"Other{number}.mp4").touch()
+    state.chain.sync_local()
+    viewer = TokenPayload(sub=7, username="alice")
+    view = state.chain.user_library(viewer, history=False)
+    movie = next(row for row in view.items.values() if row.title == "电影甲")
+    previous = view.history.previous[movie.item_id][0]
+    other = next(key for key in view.paths if key != movie.item_id)
+    del view
+    _restart_library(state, monkeypatch)
+    monkeypatch.setattr(library, "managed_local_scan", lambda: True)
+    config = localwatch.get_configured_user_configuration()
+    cache = Mock(wraps=library._CardPages._cache)
+    monkeypatch.setattr(library._CardPages, "_cache", lambda *args: cache(*args))
+    with state.chain.member_scope(viewer):
+        assert not state.chain.playing(library.SERVER)
+        assert cache.call_count == 0
+        for key, updated in ((previous, 2), (other, 1)):
+            config.set("alice", "LibraryWatch." + key, {"position": 600, "duration": 1000, "updated": updated})
+        latest, = state.chain.playing(library.SERVER, count=1)
+        assert latest.item_id == movie.item_id and latest.percent == 60
+        assert cache.call_count == 1
+        config.set("alice", "LibraryWatch." + movie.item_id, {"played": True, "updated": 3})
+        assert [row.item_id for row in state.chain.playing(library.SERVER)] == [other]
+        settings_data = json.loads(state.config.read_text())
+        settings_data[0]["allowed_ratings"] = {"7": []}
+        state.config.write_text(json.dumps(settings_data))
+        assert not state.chain.playing(library.SERVER)
+
+
+def test_cold_library_overview(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    重启后库列表和筛选项只读已提交的统计。改名立即生效，新增分级时须按授权重新计算。
+    """
+    state = standalone
+    monkeypatch.setattr(library, "_CARD_BLOCK", 1)
+    (state.root / "Film-poster.jpg").write_bytes(b"image")
+    for number in range(25):
+        (state.root / f"Other{number}.mp4").touch()
+    assert state.chain.sync_local() == (27, 0)
+    _restart_library(state, monkeypatch)
+    monkeypatch.setattr(library, "managed_local_scan", lambda: True)
+    settings_data = json.loads(state.config.read_text())
+    settings_data[0]["name"] = "新名称"
+    state.config.write_text(json.dumps(settings_data))
+    cache = Mock(wraps=library._CardPages._cache)
+    monkeypatch.setattr(library._CardPages, "_cache", lambda *args: cache(*args))
+    with state.chain.member_scope(TokenPayload(sub=7, username="alice"), paged=True):
+        folder, = state.chain.librarys(library.SERVER)
+        assert (folder.name, folder.item_count, len(folder.image_list)) == ("新名称", 26, 1)
+        assert state.chain.filter_options(library.SERVER, library_id="a").years == [2024]
+        assert not state.chain.filter_options(library.SERVER, library_id="b").item_types
+        assert cache.call_count == 0
+        latest = state.chain.latest(library.SERVER, count=2, offset=3)
+        assert len(latest) == 2 and cache.call_count == 2
+        page = state.chain.browse_items(library.SERVER, start_index=3, limit=2)
+        assert [item.item_id for item in latest] == [item.item_id for item in page.items]
+        settings_data[0]["allowed_ratings"] = {"7": []}
+        state.config.write_text(json.dumps(settings_data))
+        folder, = state.chain.librarys(library.SERVER)
+        assert folder.item_count == 0 and not folder.image_list
+        assert not state.chain.filter_options(library.SERVER, library_id="a").years
+        assert not state.chain.latest(library.SERVER, count=2)
+
+
 def test_indexed_browse_uses_authorized_page_and_history(standalone: SimpleNamespace,
                                                         monkeypatch: pytest.MonkeyPatch) -> None:
     """

@@ -213,6 +213,28 @@ class TransactionalUserConfigurationRepository:
                 self.load_snapshot()
                 raise
 
+    def upsert_many(self, username: str, values: dict[str, JsonData]) -> None:
+        """
+        批量更新和单键写入共用写锁，提交失败回滚整批，发布失败从数据库恢复。
+
+        :param username: 本机用户名
+        :param values: 需要在同一事务内生效的非空配置
+        """
+        with self._snapshot.write_scope():
+            with self._session_factory() as session:
+                unit_of_work = SqlAlchemyUnitOfWork(session)
+                try:
+                    self._snapshot.stage_upserts(session, username, values)
+                    unit_of_work.commit()
+                except Exception:
+                    unit_of_work.rollback()
+                    raise
+            try:
+                self._snapshot.publish_many(username, values)
+            except Exception:
+                self.load_snapshot()
+                raise
+
     def publish_rename(self, previous_name: str, current_name: str) -> None:
         """
         发布已提交用户改名，并在同一写锁内以数据库事实源收口。
