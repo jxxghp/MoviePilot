@@ -76,7 +76,7 @@ class _SMBReadStream:
         with self._handle_lock:
             if self._closed:
                 return 0
-            return self._raw.seek(offset, whence)
+            return int(self._raw.seek(offset, whence))
 
     def read(self, size: int = -1) -> bytes:
         """
@@ -92,7 +92,8 @@ class _SMBReadStream:
                 if self._closed:
                     return b""
                 try:
-                    return self._raw.read(size)
+                    data = self._raw.read(size)
+                    return bytes(data) if data else b""
                 except Exception as err:
                     self._on_error(err)
                     raise
