@@ -1392,7 +1392,9 @@ class MediaServerChain(ChainBase):
                 """
                 仅将进度投影给管理员，沿用外层调度器的回调。
                 """
-                record_local_scan(LocalScanStatus(state="running", progress=int(value), library_id=library_id))
+                record_local_scan(
+                    LocalScanStatus(state="running", progress=int(value), library_id=library_id, message=text)
+                )
                 if progress_callback:
                     progress_callback(value=value, text=text)
 
@@ -1432,6 +1434,10 @@ class MediaServerChain(ChainBase):
         rows: dict[str, MediaServerSyncItem] = {}
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
         for number, library in enumerate(libraries, start=1):
+            progress_callback(
+                value=max(5.0, 90 * (number - 1) / len(libraries)),
+                text=f"正在扫描 {library.name}（{number}/{len(libraries)}）",
+            )
             items = self.run_module_strict(
                 "mediaserver_items", server=LOCAL_MEDIA_SERVER, library_id=library.id,
                 start_index=0, limit=-1, query=_SYNC_QUERY, _host_module="LocalMediaModule",
@@ -1451,6 +1457,7 @@ class MediaServerChain(ChainBase):
             return None
         if not scope.catalog or not scope.catalog.confirmed():
             raise MediaServerQueryError("本地媒体库配置或挂载已变化，请重试")
+        progress_callback(value=95, text=f"正在写入本地媒体库索引（共 {len(rows)} 部）")
         selected = {str(row.id) for row in libraries} if library_id else None
         result = self.media_server_repository.replace_local(list(rows.values()), selected, scope.catalog.view.revisions)
         progress_callback(value=100, text=f"本地媒体库同步完成，更新 {result[0]} 部，移除 {result[1]} 部")
