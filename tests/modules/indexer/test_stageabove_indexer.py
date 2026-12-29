@@ -85,12 +85,12 @@ async def test_stageabove_search_and_download_keep_authentication(boundary, asyn
     recipe = json.loads(base64.b64decode(config))
     assert recipe["cookie"] is False and recipe["allow_redirects"] is False and recipe["method"] == "get"
     assert recipe["header"]["Authorization"] == "Bearer synthetic-key"
-    assert url == "https://www.stageabove.top/bff/web/torrents/12/download"
+    assert url == "https://www.stageabove.top/api/v1/torrents/12/download"
     params = {"page": page + 1, "per_page": 100, "sort": "id", "order": "desc"}
     if keyword:
         params["search"] = keyword
     client = boundary.asynchronous if asynchronous else boundary.sync
-    client.get_res.assert_called_once_with(url="https://www.stageabove.top/bff/web/torrents", params=params,
+    client.get_res.assert_called_once_with(url="https://www.stageabove.top/api/v1/torrents", params=params,
                                            allow_redirects=False)
     if asynchronous:
         boundary.result.aclose.assert_awaited_once()
@@ -167,12 +167,14 @@ def test_stageabove_userdata_paginates_and_rejects_partial_statistics(monkeypatc
     parser.parse()
     assert len(client.get_res.call_args_list) == 4
     assert [call.kwargs["url"] for call in client.get_res.call_args_list] == [
-        "https://www.stageabove.top/bff/web/auth/me",
-        "https://www.stageabove.top/bff/web/users/42",
-        "https://www.stageabove.top/bff/web/users/42/resources?type=seeding&page=1&per_page=1",
-        "https://www.stageabove.top/bff/web/users/42/resources?type=seeding&page=2&per_page=1",
+        "https://www.stageabove.top/api/v1/auth/me",
+        "https://www.stageabove.top/api/v1/users/42",
+        "https://www.stageabove.top/api/v1/users/42/resources?type=seeding&page=1&per_page=1",
+        "https://www.stageabove.top/api/v1/users/42/resources?type=seeding&page=2&per_page=1",
     ]
     assert all(call.kwargs["cookies"] is None and call.kwargs["allow_redirects"] is False
+               for call in client.get_res.call_args_list)
+    assert all(call.kwargs["headers"]["Authorization"] == "Bearer synthetic-key"
                for call in client.get_res.call_args_list)
     assert all(reply.close.call_count == 1 for reply in replies)
     if second_page_error:
@@ -222,12 +224,21 @@ def test_restore_candidate_rebuilds_download_recipe_with_current_credentials():
     assert restored is not None
     encoded, url = restored.enclosure[1:].split("]", 1)
     assert json.loads(base64.b64decode(encoded))["header"]["Authorization"] == "Bearer new-synthetic-key"
-    assert url == "https://www.stageabove.top/bff/web/torrents/12/download"
+    assert url == "https://www.stageabove.top/api/v1/torrents/12/download"
     assert stageabove.StageAboveSpider.torrent_id_from_url(url) == "12"
-    assert stageabove.StageAboveSpider.torrent_id_from_url("https://www.stageabove.top/api/torrents/12/download") == "12"
     rss = TorrentInfo(site=42, page_url="https://www.stageabove.top/torrents/12")
     assert IndexerModule.torrent_resource_identity(rss) == ("42", "id=12")
     assert stageabove.StageAboveSpider.torrent_id_from_url("https://other.test/torrents/12") is None
+
+
+@pytest.mark.parametrize("path", [
+    "/torrents/12", "/api/torrents/12/download", "/bff/web/torrents/12/download", "/api/v1/torrents/12/download",
+])
+def test_stageabove_identifies_torrents_in_current_and_legacy_urls(path):
+    """
+    当前 API、旧下载地址和网页详情都保留同一站内种子 ID。
+    """
+    assert stageabove.StageAboveSpider.torrent_id_from_url(f"https://www.stageabove.top{path}") == "12"
 
 
 def test_connection_checks_token_and_closes_response(boundary):
@@ -238,7 +249,7 @@ def test_connection_checks_token_and_closes_response(boundary):
     spider = stageabove.StageAboveSpider({**SITE, "apikey": "  ", "token": "fallback-key"})
     assert spider.test_connection() == (True, "连接成功")
     assert boundary.factory.call_args.kwargs["headers"]["Authorization"] == "Bearer fallback-key"
-    boundary.sync.get_res.assert_called_once_with(url="https://www.stageabove.top/bff/web/auth/me",
+    boundary.sync.get_res.assert_called_once_with(url="https://www.stageabove.top/api/v1/auth/me",
                                                   allow_redirects=False)
     boundary.result.close.assert_called_once()
 
