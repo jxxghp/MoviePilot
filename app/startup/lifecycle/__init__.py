@@ -21,6 +21,7 @@ from app.adapters.network.http import (
     aclose_shared_async_transports,
     configure_default_user_agent,
 )
+from app.adapters.network.mdns import advertise_moviepilot
 from app.application.messaging.message import stop_message  # noqa: E402
 from app.application.plugin.lifecycle import plugin_lifecycle
 from app.application.plugin.runtime import get_plugin_manager
@@ -401,6 +402,24 @@ async def prepare_plugin_restore() -> None:
     await run_in_threadpool_to_completion(SystemChain().restore_plugins)
 
 
+def start_lan_discovery(app: FastAPI) -> None:
+    """
+    由当前生命周期的任务登记器托管局域网广播，避免等待组播探测阻塞 API 就绪。
+
+    :param app: 持有本轮后台任务登记器的应用
+    """
+    if get_runtime_setting("MDNS_ENABLED"):
+        app.state.task_registry.create(
+            advertise_moviepilot(
+                app.state.task_registry,
+                get_runtime_setting("HOST"),
+                get_runtime_setting("PORT"),
+                get_runtime_setting("MDNS_NAME"),
+            ),
+            owner="startup.mdns",
+        )
+
+
 def schedule_plugin_settlement(app: FastAPI) -> None:
     """
     调度插件同步与启动收尾任务，并把取消权交给最前置的 TaskRegistry owner。
@@ -731,6 +750,14 @@ def build_lifecycle_components(app: FastAPI) -> tuple[LifecycleComponent, ...]:
             stop=runtime_stop_state.stop_system,
             stop_order=4,
             stop_timeout_seconds=10,
+        ),
+        LifecycleComponent(
+            name="局域网发现",
+            dependencies=("后台任务登记器", "工作流"),
+            mode=LifecycleMode.NORMAL_ONLY,
+            start=lambda: start_lan_discovery(app),
+            start_order=145,
+            start_timeout_seconds=10,
         ),
         # 插件同步与启动收尾是最后一个启动阶段；任务本身由 TaskRegistry 在关停预算内取消等待。
         LifecycleComponent(

@@ -970,8 +970,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11878,
-  "edge_sha256": "f9d332db298b702deb557069e6bd6e048ab1522798cfe3a981c69538ef5bd87e",
+  "edge_count": 11882,
+  "edge_sha256": "a84713fdf28cc580e610f99121c5c8e5b1516657c2dec50b8db781946df24e4a",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1149,6 +1149,9 @@
     "app.adapters.network.http -> app.runtime.log",
     "app.adapters.network.http -> app.runtime.network",
     "app.adapters.network.http -> app.runtime.tasks",
+    "app.adapters.network.mdns -> app.runtime",
+    "app.adapters.network.mdns -> app.runtime.log",
+    "app.adapters.network.mdns -> app.runtime.tasks",
     "app.adapters.network.webpush -> app.adapters",
     "app.adapters.network.webpush -> app.adapters.network",
     "app.adapters.network.webpush -> app.adapters.network.http",
@@ -12573,6 +12576,7 @@
     "app.startup.lifecycle -> app.adapters.external.server",
     "app.startup.lifecycle -> app.adapters.network",
     "app.startup.lifecycle -> app.adapters.network.http",
+    "app.startup.lifecycle -> app.adapters.network.mdns",
     "app.startup.lifecycle -> app.application",
     "app.startup.lifecycle -> app.application.messaging",
     "app.startup.lifecycle -> app.application.messaging.message",
@@ -12852,7 +12856,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1304,
+  "module_count": 1305,
   "modules": [
     "app",
     "app.adapters",
@@ -12883,6 +12887,7 @@
     "app.adapters.network.feishu",
     "app.adapters.network.http",
     "app.adapters.network.ip",
+    "app.adapters.network.mdns",
     "app.adapters.network.resolver",
     "app.adapters.network.webpush",
     "app.adapters.observability",

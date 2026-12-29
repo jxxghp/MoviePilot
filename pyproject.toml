@@ -102,6 +102,7 @@ dependencies = [
     "watchfiles~=1.2.0",
     "webauthn~=2.8.0",
     "websocket-client~=1.9.0",
+    "zeroconf~=0.154.1",
 ]
 
 [dependency-groups]

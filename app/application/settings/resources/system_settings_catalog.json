@@ -901,6 +901,16 @@
       "group": "authentication",
       "source_file": "app/runtime/config.py"
     },
+    "MDNS_ENABLED": {
+      "description": "启用电视端局域网自动发现，重启生效",
+      "group": "application",
+      "source_file": "app/runtime/config.py"
+    },
+    "MDNS_NAME": {
+      "description": "电视端局域网发现显示的实例名，重启生效",
+      "group": "application",
+      "source_file": "app/runtime/config.py"
+    },
     "MEDIASERVER_SYNC_INTERVAL": {
       "description": "媒体服务器同步间隔（小时）",
       "group": "media_servers",

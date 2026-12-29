@@ -98,6 +98,7 @@ def _patch_lifespan(monkeypatch, *, failing_step: str | None = None) -> dict:
     """
     隔离 lifespan 的外部依赖，并按名称注入一个关闭失败
     """
+    monkeypatch.setattr(runtime_settings, "MDNS_ENABLED", False)
     monkeypatch.setattr(runtime_settings, "MOVIEPILOT_SAFE_MODE", False)
     monkeypatch.setattr(lifecycle.main_loop_registry, "register", MagicMock())
     monkeypatch.setattr(lifecycle.main_loop_registry, "release", MagicMock())
@@ -933,6 +934,7 @@ def test_lifecycle_manifest_declares_normal_and_safe_mode_order() -> None:
         "待处理整理回放",
         "命令服务",
         "工作流",
+        "局域网发现",
         "插件同步与启动收尾",
     ]
     assert normal_stop == [
@@ -2117,3 +2119,41 @@ def test_shared_http_close_ignores_eviction_from_other_loop():
 
     assert not thread.is_alive()
     assert not failures
+
+
+@pytest.mark.asyncio
+async def test_mdns_lifetime_follows_registry(monkeypatch):
+    """
+    关闭开关时不登记任务，启用时传入实际监听配置并在登记器停止时撤销广播。
+    """
+    app = FastAPI()
+    lifecycle.initialize_task_registry(app)
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def publish(tasks, host, port, name):
+        """
+        模拟持续广播直至宿主关闭。
+        """
+        assert tasks is app.state.task_registry
+        assert (host, port, name) == ("10.0.0.2", 3456, "影厅")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(lifecycle, "advertise_moviepilot", publish)
+    monkeypatch.setattr(runtime_settings, "MDNS_ENABLED", False)
+    lifecycle.start_lan_discovery(app)
+    assert not app.state.task_registry.records
+    monkeypatch.setattr(runtime_settings, "MDNS_ENABLED", True)
+    monkeypatch.setattr(runtime_settings, "HOST", "10.0.0.2")
+    monkeypatch.setattr(runtime_settings, "PORT", 3456)
+    monkeypatch.setattr(runtime_settings, "MDNS_NAME", "影厅")
+    lifecycle.start_lan_discovery(app)
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+    finally:
+        assert await lifecycle.stop_task_registry(app)
+    assert stopped.is_set()
