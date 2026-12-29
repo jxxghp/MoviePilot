@@ -2125,9 +2125,11 @@ def test_incremental_episode_reuses_committed_cards(standalone: SimpleNamespace,
 def test_local_file_event_limits_legacy_projection_reads(standalone: SimpleNamespace,
                                                          monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    新增、删除作品时只读取关联的旧兼容行，并保留无关目录及作品。
+    新增、删除目录时只编码变化的目录和关联作品，读取对应的兼容行，并保留无关记录。
     """
     from sqlalchemy import event
+
+    from app.db.models.mediaserver import LocalDirectory, LocalMediaEntry, LocalMediaVersion
 
     state = standalone
     nested = state.root / "other"
@@ -2138,7 +2140,13 @@ def test_local_file_event_limits_legacy_projection_reads(standalone: SimpleNames
     with state.sessions() as db:
         engine = db.get_bind()
         unrelated = db.query(MediaServerItem).filter_by(title="Unrelated").one().item_id
+        directory = db.query(LocalDirectory).filter_by(relative_path="other").one()
+        directory_key = directory.directory_id
+        untouched = (directory.id, db.query(LocalMediaEntry).filter_by(item_id=unrelated).one().id)
     reads = []
+    directories = []
+    prepare = Mock(wraps=state.chain.media_server_repository.replace_local)
+    monkeypatch.setattr(state.chain.media_server_repository, "replace_local", prepare)
 
     def capture(_conn, _cursor, statement, parameters, _context, _many) -> None:
         """
@@ -2146,20 +2154,156 @@ def test_local_file_event_limits_legacy_projection_reads(standalone: SimpleNames
         """
         if statement.startswith("SELECT") and "FROM mediaserveritem" in statement:
             reads.append((statement, parameters))
+        if statement.startswith("SELECT") and "FROM localdirectory" in statement:
+            directories.append((statement, parameters))
 
     event.listen(engine, "before_cursor_execute", capture)
-    target = state.root / "Added.mp4"
+    target = state.root / "added" / "Added.mp4"
     try:
+        target.parent.mkdir()
         target.touch()
         assert state.chain.sync_local("a", changed_paths=frozenset({target})) == (1, 0)
         target.unlink()
+        target.parent.rmdir()
         assert state.chain.sync_local("a", changed_paths=frozenset({target})) == (0, 1)
     finally:
         event.remove(engine, "before_cursor_execute", capture)
     assert len(reads) == 2
     assert all("mediaserveritem.item_id IN" in sql and unrelated not in str(args) for sql, args in reads)
+    assert len(directories) == 2
+    assert all("localdirectory.directory_id IN" in sql and directory_key not in str(args) for sql, args in directories)
+    (addition,), (deletion,) = (call.kwargs["batches"] for call in prepare.call_args_list)
+    assert addition.base_fingerprint and deletion.base_fingerprint == addition.fingerprint
+    assert {row["relative_path"] for row in addition.directories.values()} == {".", "added"}
+    assert {row["relative_path"] for row in deletion.directories.values()} == {"."}
+    assert deletion.removed_directories == {files.identity("added")}
+    assert unrelated not in (addition.works | deletion.works)
     with state.sessions() as db:
+        assert db.query(LocalDirectory).filter_by(relative_path="other").one().id == untouched[0]
+        assert db.query(LocalMediaEntry).filter_by(item_id=unrelated).one().id == untouched[1]
+        assert not db.query(LocalMediaVersion).filter_by(relative_path="added/Added.mp4").count()
         assert sorted(row.title for row in db.query(MediaServerItem).all()) == ["Unrelated", "电影甲", "连续剧乙"]
+
+
+@pytest.mark.parametrize("failure", ["missing_receipt", "wrong_base", "wrong_scope", "missing_work", "write_error"])
+def test_local_directory_delta_recovers(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                        failure: str) -> None:
+    """
+    旧回执失效时恢复完整批次。过期来源、缺作品及事务中断不能改变已提交的目录、版本和兼容投影。
+    """
+    from dataclasses import replace
+
+    from sqlalchemy import event
+
+    from app.db.models.mediaserver import LocalDirectory, LocalMediaEntry, LocalMediaVersion
+
+    state = standalone
+    assert state.chain.sync_local() == (2, 0)
+    repo = state.chain.media_server_repository
+    before = repo.local_generations()
+    publish = repo.replace_local
+    attempted = []
+
+    def capture(items, libraries, revisions, **kwargs):
+        """
+        在候选数据已冻结时模拟并发回执失效或不完整的生产者。
+        """
+        batch, = kwargs["batches"]
+        attempted.append(batch)
+        if failure == "wrong_base":
+            kwargs["batches"] = [replace(batch, base_fingerprint="expired")]
+        if failure == "wrong_scope":
+            kwargs["batches"] = [replace(batch, scope_key="other-root")]
+        if failure == "missing_work":
+            kwargs["batches"] = [replace(batch, works=frozenset(), entries={})]
+        return publish(items, libraries, revisions, **kwargs)
+
+    def interrupt(_conn, _cursor, statement, _parameters, _context, _many) -> None:
+        """
+        在代号切换、旧行删除后触发写入错误，检查事务能恢复所有旧行。
+        """
+        if statement.startswith("INSERT INTO localmediaversion"):
+            raise OSError("delta interrupted")
+
+    target = state.root / "Film.nfo"
+    target.write_text("<movie><title>改名后的电影</title><tmdbid>91</tmdbid></movie>")
+    with state.sessions.begin() as db:
+        engine = db.get_bind()
+        if failure == "missing_receipt":
+            db.query(LocalLibraryRevision).filter_by(library="a").delete()
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, "replace_local", capture)
+        if failure == "missing_receipt":
+            assert state.chain.sync_local("a", changed_paths=frozenset({target})) == (1, 0)
+            assert attempted[0].base_fingerprint is None
+            assert repo.local_revisions(repo.local_generations()).keys() == before.keys()
+            return
+        if failure == "write_error":
+            event.listen(engine, "before_cursor_execute", interrupt)
+        try:
+            with pytest.raises((OSError, ValueError), match="局部批次|delta interrupted"):
+                state.chain.sync_local("a", changed_paths=frozenset({target}))
+        finally:
+            if failure == "write_error":
+                event.remove(engine, "before_cursor_execute", interrupt)
+    assert attempted[0].base_fingerprint
+    assert repo.local_generations() == before
+    with state.sessions() as db:
+        assert db.query(LocalDirectory).filter_by(library="a").one().relative_path == "."
+        assert db.query(LocalMediaVersion).filter_by(library="a").one().relative_path == "Film.mp4"
+        assert db.query(LocalMediaEntry).filter_by(library="a").one().title == "电影甲"
+        assert db.query(MediaServerItem).filter_by(library="a").one().title == "电影甲"
+    _restart_library(state, monkeypatch)
+    assert state.chain.sync_local("a", changed_paths=frozenset({target})) == (1, 0)
+    assert repo.local_generations()["a"] != before["a"]
+
+
+def test_local_directory_delta_tracks_series_conflicts(standalone: SimpleNamespace,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    同名剧出现和消失时，未重列的目录也会重新编号。同一部剧其余目录的版本继续参与聚合。
+    """
+    from app.db.models.mediaserver import LocalMediaEntry, LocalMediaVersion
+
+    state = standalone
+    first = state.shows / "first"
+    second = state.shows / "second"
+    repeat = state.shows / "repeat"
+    for folder in (first, repeat):
+        folder.mkdir()
+        (folder / "Title.S01E01.mp4").touch()
+        (folder / "tvshow.nfo").write_text("<tvshow><title>同名</title><tmdbid>101</tmdbid></tvshow>")
+    assert state.chain.sync_local() == (3, 0)
+    with state.sessions() as db:
+        original = db.query(LocalMediaEntry).filter_by(kind="Series", provider_id="101").one().item_id
+    _restart_library(state, monkeypatch)
+    publish = Mock(wraps=state.chain.media_server_repository.replace_local)
+    monkeypatch.setattr(state.chain.media_server_repository, "replace_local", publish)
+    target = second / "Title.S01E02.mp4"
+    second.mkdir()
+    target.touch()
+    nfo = second / "tvshow.nfo"
+    nfo.write_text("<tvshow><title>同名</title><tmdbid>102</tmdbid></tvshow>")
+    assert state.chain.sync_local("b", changed_paths=frozenset({target})) == (2, 1)
+    batch, = publish.call_args.kwargs["batches"]
+    assert batch.base_fingerprint and original in batch.works
+    assert {row["relative_path"] for row in batch.directories.values()} == {".", "first", "repeat", "second"}
+    with state.sessions() as db:
+        series = db.query(LocalMediaEntry).filter_by(kind="Series", title="同名").all()
+        assert {row.provider_id for row in series} == {"101", "102"}
+        assert original not in {row.item_id for row in series}
+        paths = db.query(LocalMediaVersion).filter_by(work_id=next(row.item_id for row in series
+                                                                 if row.provider_id == "101")).all()
+        assert {row.relative_path for row in paths} == {"first/Title.S01E01.mp4", "repeat/Title.S01E01.mp4"}
+    _restart_library(state, monkeypatch)
+    target.unlink()
+    nfo.unlink()
+    second.rmdir()
+    assert state.chain.sync_local("b", changed_paths=frozenset({target})) == (1, 2)
+    with state.sessions() as db:
+        assert db.query(LocalMediaEntry).filter_by(kind="Series", title="同名").one().item_id == original
+        assert db.query(LocalMediaVersion).filter_by(work_id=original).count() == 2
+        assert db.query(MediaServerItem).filter_by(item_id=original).one().seasoninfo == {"1": [1]}
 
 
 def test_scheduled_storage_reuses_untouched_branches(stored_library: SimpleNamespace,

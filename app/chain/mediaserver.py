@@ -1594,7 +1594,9 @@ class MediaServerChain(ChainBase):
         # 全量扫描中途掉盘也必须缩小替换范围，否则空结果会清理离线库的条目和指纹。
         selected = set(revisions) if library_id or skipped else None
         items = [item for item in rows.values() if item.library in revisions]
-        batches = scope.catalog.prepare_batches(revisions)
+        incremental = selected is not None and scope.catalog.can_update_projection()
+        bases = self.media_server_repository.local_revisions(expected) if incremental else None
+        batches = scope.catalog.prepare_batches(revisions, bases)
         if is_local_scan_stopped():
             raise LocalScanStopped()
         if scope.catalog.confirmed_revisions() != revisions:
@@ -1602,7 +1604,7 @@ class MediaServerChain(ChainBase):
         prepared = monotonic()
         changed, removed = self.media_server_repository.replace_local(
             items, selected, revisions, batches=batches, expected=expected,
-            incremental=scope.catalog.can_update_projection(),
+            incremental=incremental,
         )
         committed = monotonic()
         scope.catalog.publish(revisions)

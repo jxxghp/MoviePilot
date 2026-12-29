@@ -461,6 +461,7 @@ class _Index:
         self.fingerprint = ""
         self.deferred: _LibraryIndex | None = None
         self.pages: _CardPages | None = None
+        self.directory_delta: tuple[str, frozenset[Path], frozenset[str]] | None = None
         self.groups: dict[Path, _Cards] = {}
         self.descendants: dict[str, list[str]] = defaultdict(list)
         self.ambiguous = ambiguous
@@ -774,20 +775,45 @@ class _CardPages:
         return (snapshot.items[key], snapshot.updated[key], paths, relative(snapshot.art),
                 relative(snapshot.backdrop_art), relative(snapshot.thumb_art))
 
-    def relations(self, snapshot: _Index, directories: dict[Path, files.DirectorySnapshot]) -> LocalIndexBatch:
+    def relations(self, snapshot: _Index, directories: dict[Path, files.DirectorySnapshot],
+                  committed: str | None = None) -> LocalIndexBatch:
         """
         从已经核验的目录和成员状态填充前的卡片生成同代数据，所有文件访问都在写事务之外。
 
         :param snapshot: 当前分库的完整快照
         :param directories: 同一轮扫描冻结的目录
+        :param committed: 已复核的原分库指纹，缺失或不匹配时生成完整批次
         :return: 仅包含相对路径的数据库写入批次
+        """
+        library = self._folder.id
+        delta = snapshot.directory_delta
+        if delta and delta[0] == committed:
+            base, dirty, works = delta
+            paths = sorted(dirty & directories.keys())
+            removed = frozenset(files.identity(str(path.relative_to(self.root))) for path in dirty - directories.keys())
+        else:
+            base, paths, works, removed = None, list(directories), frozenset(), frozenset()
+        records, versions = self._directory_relations(snapshot, directories, paths)
+        entries = self._entry_relations(snapshot, works if base is not None else None)
+        manifest = dict(directories=len(directories), entries=len(snapshot.items),
+                        versions=sum(map(len, snapshot.paths.values())),
+                        works=sum(not item.parent_id for item in snapshot.items.values()),
+                        ambiguous=sorted(snapshot.ambiguous))
+        return LocalIndexBatch(library, files.IndexCheckpoint(self._folder, music_enabled()).key,
+                               snapshot.fingerprint, manifest, records, entries, versions, base, removed, works)
+
+    def _directory_relations(self, snapshot: _Index, directories: dict[Path, files.DirectorySnapshot],
+                             paths: list[Path]) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+        """
+        只编码待写入目录的清单、原始卡片和物理版本。
         """
         library = self._folder.id
         records = {}
         versions = []
-        for path, entry in directories.items():
+        for path in paths:
             if is_local_scan_stopped():
                 raise LocalScanStopped()
+            entry = directories[path]
             relative = str(path.relative_to(self.root))
             key = files.identity(relative)
             parent = files.identity(str(path.parent.relative_to(self.root))) if path != self.root else ""
@@ -797,9 +823,9 @@ class _CardPages:
                 rows: list[_GroupRow] = [(relative, group.signature, {k: sorted(v) for k, v in group.shows.items()},
                                          group.aliases, [self._row(group, item) for item in group.items])]
                 cards = _CARD_ROWS.dump_json(rows, exclude_defaults=True)
-                for item, paths in group.paths.items():
+                for item, versions_by_id in group.paths.items():
                     card = snapshot.items[item]
-                    for version, video in paths.items():
+                    for version, video in versions_by_id.items():
                         versions.append(dict(library=library, directory_id=key, version_id=version, item_id=item,
                                              work_id=card.series_id or card.parent_id or item,
                                              relative_path=str(video.relative_to(self.root)), modified=entry.videos[video],
@@ -810,9 +836,18 @@ class _CardPages:
             digest.update(cards)
             records[key] = dict(library=library, directory_id=key, parent_id=parent, relative_path=relative,
                                 listing=listing, cards=cards, digest=digest.hexdigest())
+        return records, versions
+
+    def _entry_relations(self, snapshot: _Index, works: frozenset[str] | None) -> dict[str, dict[str, Any]]:
+        """
+        聚合后的详情仍包含各目录贡献，但只编码本批需要替换的作品和下级条目。
+        """
         entries = {}
         for key, card in snapshot.items.items():
-            entries[key] = dict(library=library, item_id=key, work_id=card.series_id or card.parent_id or key,
+            work = card.series_id or card.parent_id or key
+            if works is not None and work not in works:
+                continue
+            entries[key] = dict(library=self._folder.id, item_id=key, work_id=work,
                                 parent_id=card.parent_id or "", kind=card.item_type,
                                 provider=card.media_source.value if card.media_source else "", provider_id=card.media_id or "",
                                 title=card.title.casefold(), original=(card.original_title or "").casefold(),
@@ -820,11 +855,7 @@ class _CardPages:
                                 year=str(card.year or ""), premiere=card.premiere_date or str(card.year or ""),
                                 rating=card.rating or 0.0, modified=snapshot.updated[key],
                                 detail=_CARD_DETAIL.dump_json(self._row(snapshot, key), exclude_defaults=True))
-        manifest = dict(directories=len(records), entries=len(entries), versions=len(versions),
-                        works=sum(not item.parent_id for item in snapshot.items.values()),
-                        ambiguous=sorted(snapshot.ambiguous))
-        return LocalIndexBatch(library, files.IndexCheckpoint(self._folder, music_enabled()).key,
-                               snapshot.fingerprint, manifest, records, entries, versions)
+        return entries
 
     def _partition(self, snapshot: _Index, previous: Optional["_CardPages"]) -> None:
         """
@@ -1267,6 +1298,8 @@ class _LibraryIndex:
                     raise OSError("未能读取完整目录")
                 previous, verified = self._previous_groups()
                 snapshot = self._build(directories, progress, previous)
+                if verified and candidate is not None:
+                    self._bind_directory_delta(snapshot, candidate, previous)
                 del previous
             finally:
                 tree.release(directories)
@@ -1278,6 +1311,21 @@ class _LibraryIndex:
                 self._active = ref(snapshot)
                 self._version = version
             return snapshot
+
+    def _bind_directory_delta(self, snapshot: _Index, candidate: files.FolderTree,
+                              previous: dict[Path, _Cards]) -> None:
+        """
+        合并扫描变化与卡片变化。父级元数据和重名冲突也可能使未重列的目录贡献发生变化。
+        """
+        changed = candidate.directory_changes(self._version)
+        if changed is None or self._pages is None:
+            return
+        groups = snapshot.groups
+        dirty = changed | (previous.keys() - groups.keys()) | {path for path in groups if previous.get(path) is not groups[path]}
+        works = frozenset(item.series_id or item.parent_id or key
+                          for source in (previous, groups) for path in dirty if (group := source.get(path))
+                          for key, item in group.items.items())
+        snapshot.directory_delta = self._pages.fingerprint, frozenset(dirty), works
 
     def _build(self, directories: dict[Path, files.DirectorySnapshot],
                progress: Callable[[float, str], None] | None, previous: dict[Path, _Cards]) -> _Index:
@@ -2615,10 +2663,15 @@ class LocalCatalog:
                 or files.library_settings({}).revision != self.revision):
             raise MediaServerQueryError("本地媒体库配置已变化，请重试")
 
-    def prepare_batches(self, revisions: dict[str, str]) -> list[LocalIndexBatch]:
+    def prepare_batches(self, revisions: dict[str, str], committed: dict[str, str] | None = None) -> list[LocalIndexBatch]:
         """
         对待发布的分库逐一冻结关系数据。丢失候选目录时放弃整个事务，保留上一代。
+
+        :param revisions: 已确认的候选分库指纹
+        :param committed: 已核对的旧库回执。缺回执时保持全量准备
+        :return: 等待原子发布的分库批次
         """
+        bases = committed or {}
         batches = []
         for folder, snapshot in self.view._snapshots:
             if revisions.get(folder.id) != snapshot.fingerprint:
@@ -2628,7 +2681,7 @@ class LocalCatalog:
             if not directories or (snapshot.items and not snapshot.groups):
                 raise MediaServerQueryError("本地媒体库候选目录或卡片不完整")
             pages = snapshot.pages or _CardPages(folder, snapshot, 0)
-            batches.append(pages.relations(snapshot, directories))
+            batches.append(pages.relations(snapshot, directories, bases.get(folder.id)))
             if snapshot.pages:
                 snapshot.groups = {}
         return batches

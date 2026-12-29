@@ -307,6 +307,9 @@ class LocalIndexBatch:
     :param directories: 目录编号到原始清单及卡片
     :param entries: 逻辑编号到按库归并的作品及子项
     :param versions: 各物理文件的来源、分类和路径
+    :param base_fingerprint: 局部批次所用的原分库指纹，完整快照时为空
+    :param removed_directories: 仅在局部批次中显式确认已删除的目录编号
+    :param works: 局部批次需重新聚合的顶层作品编号
     """
 
     library: str
@@ -316,6 +319,9 @@ class LocalIndexBatch:
     directories: dict[str, dict[str, Any]]
     entries: dict[str, dict[str, Any]]
     versions: list[dict[str, Any]]
+    base_fingerprint: str | None = None
+    removed_directories: frozenset[str] = frozenset()
+    works: frozenset[str] = frozenset()
 
 
 class MediaServerRepository(Protocol):

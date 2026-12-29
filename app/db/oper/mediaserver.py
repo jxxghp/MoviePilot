@@ -131,8 +131,8 @@ class MediaServerOper(DbOper):
         self._stage_create(MediaServerItem(**kwargs))
         return True
 
-    @staticmethod
-    def _replace_relations(session: Session, batch: LocalIndexBatch, previous: Optional[LocalIndexState]) -> set[str]:
+    @classmethod
+    def _replace_relations(cls, session: Session, batch: LocalIndexBatch, previous: Optional[LocalIndexState]) -> set[str]:
         """
         只重写变化目录及其新旧版本所涉及的作品，其他目录贡献的同一作品需一起重算。
 
@@ -151,33 +151,82 @@ class MediaServerOper(DbOper):
                      manifest=batch.manifest).returning(LocalIndexState.id))
             if marker is None:
                 raise ValueError("本地媒体库提交代号已失效")
-        old = dict(session.execute(select(LocalDirectory.directory_id, LocalDirectory.digest).where(
-            LocalDirectory.library == library)).tuples().all()) if previous else {}
+        old = cls._directory_digests(session, batch) if previous else {}
         dirty = {key for key, row in batch.directories.items() if old.get(key) != row["digest"]}
-        removed = old.keys() - batch.directories.keys()
+        removed = old.keys() - batch.directories.keys() if batch.base_fingerprint is None else set(batch.removed_directories)
         works = {row["work_id"] for row in batch.versions if row["directory_id"] in dirty}
-        for keys in batched(removed | (dirty & old.keys()), 400):
-            scope = (LocalMediaVersion.library == library, LocalMediaVersion.directory_id.in_(keys))
-            works.update(session.scalars(select(LocalMediaVersion.work_id).where(*scope)))
-            session.execute(delete(LocalMediaVersion).where(*scope))
-            session.execute(delete(LocalDirectory).where(LocalDirectory.library == library,
-                                                         LocalDirectory.directory_id.in_(keys)))
-        if previous:
-            for keys in batched(works, 400):
-                session.execute(delete(LocalMediaEntry).where(LocalMediaEntry.library == library,
-                                                              LocalMediaEntry.work_id.in_(keys)))
-        for model, rows in (
-            (LocalDirectory, (batch.directories[key] for key in dirty)),
-            (LocalMediaVersion, (row for row in batch.versions if row["directory_id"] in dirty)),
-            (LocalMediaEntry, (row for row in batch.entries.values() if row["work_id"] in works)),
-        ):
-            for chunk in batched(rows, 500):
-                session.execute(insert(model), list(chunk))
+        works.update(cls._remove_directory_rows(session, library, removed | (dirty & old.keys())))
+        if batch.base_fingerprint is not None:
+            if not works.issubset(batch.works):
+                raise ValueError("本地媒体库局部批次缺少受影响的作品")
+            works.update(batch.works)
+        cls._write_relation_rows(session, batch, dirty, works, replace=previous is not None)
         if not previous:
             session.execute(insert(LocalIndexState), [dict(library=library, scope_key=batch.scope_key,
                                                            fingerprint=batch.fingerprint, generation=generation,
                                                            manifest=batch.manifest)])
         return works
+
+    @staticmethod
+    def _directory_digests(session: Session, batch: LocalIndexBatch) -> dict[str, str]:
+        """
+        局部批次仅查询将被写入或移除的目录摘要。完整批次按全部旧目录核对可能的删除。
+        """
+        directory = LocalDirectory
+        statement = select(directory.directory_id, directory.digest).where(directory.library == batch.library)
+        if batch.base_fingerprint is None:
+            return dict(session.execute(statement).tuples().all())
+        keys = sorted(batch.directories.keys() | batch.removed_directories)
+        return {key: digest for chunk in batched(keys, 400) for key, digest in session.execute(
+            statement.where(directory.directory_id.in_(chunk))).tuples()}
+
+    @staticmethod
+    def _remove_directory_rows(session: Session, library: str, directories: set[str]) -> set[str]:
+        """
+        先从待替换版本反查原作品，再删除目录贡献。调用方必须在同一事务内恢复受影响作品。
+        """
+        works: set[str] = set()
+        for keys in batched(sorted(directories), 400):
+            scope = (LocalMediaVersion.library == library, LocalMediaVersion.directory_id.in_(keys))
+            works.update(session.scalars(select(LocalMediaVersion.work_id).where(*scope)))
+            session.execute(delete(LocalMediaVersion).where(*scope))
+            session.execute(delete(LocalDirectory).where(LocalDirectory.library == library,
+                                                         LocalDirectory.directory_id.in_(keys)))
+        return works
+
+    @staticmethod
+    def _write_relation_rows(session: Session, batch: LocalIndexBatch, dirty: set[str], works: set[str], *,
+                             replace: bool) -> None:
+        """
+        只重写待更新的目录贡献及其完整聚合，未受影响的记录保留原主键。
+        """
+        if replace:
+            for keys in batched(sorted(works), 400):
+                session.execute(delete(LocalMediaEntry).where(LocalMediaEntry.library == batch.library,
+                                                              LocalMediaEntry.work_id.in_(keys)))
+        for model, rows in (
+            (LocalDirectory, (row for key, row in batch.directories.items() if key in dirty)),
+            (LocalMediaVersion, (row for row in batch.versions if row["directory_id"] in dirty)),
+            (LocalMediaEntry, (row for row in batch.entries.values() if row["work_id"] in works)),
+        ):
+            for chunk in batched(rows, 500):
+                session.execute(insert(model), list(chunk))
+
+    @staticmethod
+    def _require_relation_base(batch: LocalIndexBatch, previous: Optional[LocalIndexState],
+                               affected: Optional[set[str]]) -> None:
+        """
+        局部批次只能接在同分库、同指纹的已确认索引和兼容投影之后，禁止被当作全库内容使用。
+        """
+        if batch.base_fingerprint is None:
+            return
+        if (affected is None or previous is None or previous.scope_key != batch.scope_key
+                or previous.fingerprint != batch.base_fingerprint):
+            raise ValueError("本地媒体库局部批次的原索引已失效")
+        if (not batch.removed_directories.isdisjoint(batch.directories)
+                or any(row["directory_id"] not in batch.directories for row in batch.versions)
+                or any(row["work_id"] not in batch.works for row in batch.entries.values())):
+            raise ValueError("本地媒体库局部批次内容超出变更范围")
 
     @classmethod
     def _publish_relations(cls, session: Session, batches: list[LocalIndexBatch], expected: dict[str, str],
@@ -196,6 +245,7 @@ class MediaServerOper(DbOper):
         affected = cls._incremental_projection(session, batches, states) if incremental else None
         for batch in batches:
             previous = states.pop(batch.library, None)
+            cls._require_relation_base(batch, previous, affected)
             if previous and previous.fingerprint == batch.fingerprint and previous.scope_key == batch.scope_key:
                 continue
             updated = cls._replace_relations(session, batch, previous)

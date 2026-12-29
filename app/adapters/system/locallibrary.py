@@ -1073,6 +1073,28 @@ class _SnapshotReader:
     _generation: int = -1
     _calibrated: int = -1
     _forced: bool = False
+    _base_version: object | None = None
+    _changed_directories: frozenset[Path] | None = None
+
+    def directory_changes(self, version: object | None) -> frozenset[Path] | None:
+        """
+        只返回从指定发布代开始确认的目录差异。多个分库可共用目录树，但各自的卡片代号可能不同。
+
+        :param version: 上次生成分库卡片时用的目录代号
+        :return: 变化目录。原清单缺失或跨代时为空值
+        """
+        return self._changed_directories if version is self._base_version else None
+
+    def _record_directory_changes(self, previous: dict[Path, DirectorySnapshot],
+                                  current: dict[Path, DirectorySnapshot]) -> None:
+        """
+        保存新增、已删除及内容变化的路径，供候选关系批次裁剪。
+        """
+        if self._base_version is not self._state.version or not previous or not current:
+            self._changed_directories = None
+            return
+        self._changed_directories = frozenset((previous.keys() - current.keys()) |
+                                              {path for path, row in current.items() if previous.get(path) != row})
 
     @staticmethod
     def _reuse_branch(path: Path, previous: dict[Path, DirectorySnapshot],
@@ -1125,6 +1147,8 @@ class _SnapshotReader:
             candidate._lock = RLock()
             candidate._state = self._state.stage()
             candidate._unconfirmed = False
+            candidate._base_version = self._state.version
+            candidate._changed_directories = None
             return candidate
 
     @property
@@ -1501,6 +1525,7 @@ class _DirectoryTree(_SnapshotReader):
                 if version is not self._state.version:
                     return
                 self._complete = complete
+                self._record_directory_changes(previous, current if complete else {})
                 if (complete and current != previous) or (not current and not self._same_root()):
                     before = self._state.version
                     self._state.publish(current)
@@ -1615,7 +1640,8 @@ class StorageTree(_SnapshotReader):
         return (before if before == layer else layer), directories
 
     def _walk(self, root: FileItem, dirty: frozenset[Path],
-              progress: _DirectoryProgress | None, *, incremental: bool) -> dict[Path, DirectorySnapshot]:
+              progress: _DirectoryProgress | None, *, incremental: bool,
+              previous: dict[Path, DirectorySnapshot]) -> dict[Path, DirectorySnapshot]:
         """
         分层读取已验证的直接子项。变更路径以外的子树复用已发布清单，不信任目录时间能代表子项。
 
@@ -1623,9 +1649,9 @@ class StorageTree(_SnapshotReader):
         :param dirty: 本次变更涉及的路径
         :param progress: 目录及其描述文件读取完成后更新进度
         :param incremental: 定时任务可根据存储提供的精确属性跳过本层列举
+        :param previous: 本轮工作副本起始时核对过的完整清单
         :return: 本次完整遍历或复用的目录清单
         """
-        previous = self._state.restore()
         pending = [(root, 1.0)]
         completed = 0.0
         current: dict[Path, DirectorySnapshot] = {}
@@ -1670,10 +1696,13 @@ class StorageTree(_SnapshotReader):
         try:
             root = self.directory.get(self.directory.root, directory=True)
             dirty = frozenset() if calibrate or self._forced else changed_paths
-            current = self._walk(root, dirty, progress, incremental=not calibrate and not self._forced and not dirty)
+            previous = self._state.restore()
+            current = self._walk(root, dirty, progress, incremental=not calibrate and not self._forced and not dirty,
+                                 previous=previous)
             if _file_stamp(self.directory.get(self.directory.root, directory=True)) != _file_stamp(root):
                 raise OSError("存储目录扫描期间发生变化")
             with self._lock:
+                self._record_directory_changes(previous, current)
                 before = self._state.version
                 self._state.publish(current)
                 if self._state.version is before:
