@@ -118,6 +118,29 @@ def test_cross_directory_versions_and_episode_changes(catalog: SimpleNamespace) 
     assert not files.inventory(catalog.root)
 
 
+def test_paged_cards_reuse_reverse_alias_lookup(catalog: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    多次读取同一页时复用同代的旧编号查询，不能重复遍历分库的完整别名表。
+    """
+    (catalog.root / "Show.S01E01.mkv").touch()
+    view = library.LocalLibrary(catalog.first, history=False)
+    _, snapshot = view._snapshots[0]
+    pages = snapshot.pages
+    assert pages is not None
+    episode = next(item for item in snapshot.items.values() if item.item_type == "Episode")
+    # 包含一个有效旧编号及一个与其他当前条目撞名的旧编号。
+    series = next(item for item in snapshot.items.values() if item.item_type == "Series")
+    aliases = Mock(wraps={"legacy-episode": episode.item_id, series.item_id: episode.item_id})
+    monkeypatch.setattr(pages, "aliases", aliases)
+    # 条目定位依赖原别名映射的 get，反向查询只应枚举一次 items。
+    keys = (episode.item_id,)
+    before = pages.read(keys)
+    after = pages.read(keys)
+    assert before is not None and after is not None and before.previous == after.previous
+    assert after.previous[episode.item_id] == ["legacy-episode"]
+    aliases.items.assert_called_once_with()
+
+
 def test_mount_recovery_and_links(catalog: SimpleNamespace) -> None:
     """
     挂载消失、恢复和目录替换为软链接均应刷新可见条目，禁止读到库外文件。

@@ -3257,6 +3257,30 @@ def test_recover_local_db_without_rescan(standalone: SimpleNamespace, monkeypatc
     listing.assert_not_called()
 
 
+@pytest.mark.parametrize("sort", ["name", "date_created", "premiere_date", "rating"])
+def test_local_entry_page_keeps_order_across_roots(standalone: SimpleNamespace, sort: str) -> None:
+    """
+    跨库先定位主键再读取详情，前后页和完整授权视图的排序、内容与数量保持一致。
+    """
+    state = standalone
+    for root, stem in ((state.root, "Alpha"), (state.shows, "Omega")):
+        (root / f"{stem}.mp4").touch()
+    assert state.chain.sync_local() == (4, 0)
+    viewer = TokenPayload(sub=7, super_user=True)
+    repo = state.chain.media_server_repository
+    result = repo.local_revisions(repo.local_generations())
+    assert set(result) == {"a", "b"}
+    for direction in ("asc", "desc"):
+        full = library.LocalLibrary(viewer).browse(offset=0, limit=4, sort_by=sort, sort_order=direction)
+        actual = state.chain.user_library(viewer, paged=True).browse_items(
+            start_index=1, limit=2, sort_by=sort, sort_order=direction,
+        )
+        assert actual.total_count == full.total_count == 4
+        assert [(row.item_id, row.title) for row in actual.items] == [
+            (row.item_id, row.title) for row in full.items[1:3]
+        ]
+
+
 def test_local_entry_page_recovers_bad_detail(standalone: SimpleNamespace) -> None:
     """
     关系表电影卡片损坏时从同代分块还原，越界页仍返回准确总数，成员撤权后立即不可见。

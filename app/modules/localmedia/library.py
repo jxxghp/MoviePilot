@@ -450,13 +450,13 @@ class _Index:
     """
 
     def __init__(self, groups: dict[Path, _Cards], ambiguous: frozenset[str] = frozenset(), *,
-                 aliases: dict[str, str] | None = None):
+                 pages: Optional["_CardPages"] = None):
         """
         从有效目录合并当前可见条目，删除最后一份文件时自动移除父级和旧版本。
 
         :param groups: 每层目录的可复用卡片
         :param ambiguous: 需要按整剧编号区分的同名作品
-        :param aliases: 只取部分分块时，仍须按全库的冲突判断解析旧编号
+        :param pages: 从已提交分块读取时，复用同代旧编号映射及其反向索引
         """
         self.fingerprint = ""
         self.deferred: _LibraryIndex | None = None
@@ -474,12 +474,7 @@ class _Index:
         self.thumb_art: dict[str, Path] = {}
         for directory in sorted(groups):
             self._merge(groups[directory])
-        if aliases is not None:
-            self.aliases = aliases
-        self.previous: dict[str, list[str]] = {}
-        for legacy, current in self.aliases.items() if self.items else ():
-            if current in self.items and legacy not in self.items:
-                self.previous.setdefault(current, []).append(legacy)
+        self.previous = self._previous_ids(pages)
         for item in self.items.values():
             if item.parent_id:
                 self.descendants[item.parent_id].append(item.item_id)
@@ -490,6 +485,19 @@ class _Index:
                     parent.child_count = (parent.child_count or 0) + 1
                     if item.item_type == "Season":
                         parent.season_count = parent.child_count
+
+    def _previous_ids(self, pages: Optional["_CardPages"]) -> dict[str, list[str]]:
+        """
+        回填本次取出的条目所用旧编号。已发布快照通过同代反向映射避免每页遍历整库。
+        """
+        if pages is not None:
+            self.aliases = pages.aliases
+            return {key: previous for key in self.items if (previous := pages.previous(key))}
+        previous_by_key: dict[str, list[str]] = {}
+        for legacy, current in self.aliases.items():
+            if current in self.items and legacy not in self.items:
+                previous_by_key.setdefault(current, []).append(legacy)
+        return previous_by_key
 
     def restricted(self, folder: files.LocalFolder, ratings: list[str], item_id: str | None) -> "_Index":
         """
@@ -1033,7 +1041,7 @@ class _CardPages:
         groups = self.groups(keys, renew=renew)
         if groups is None:
             return None
-        snapshot = _Index(groups, self.ambiguous, aliases=self.aliases)
+        snapshot = _Index(groups, self.ambiguous, pages=self)
         if keys is None and self.overview is None:
             # 旧清单在首次完整读取时补齐统计，无需重建或提前覆盖上次已提交的清单。
             self.overview = _Overview.collect([row for row in snapshot.items.values() if not row.parent_id])
@@ -1045,7 +1053,7 @@ class _CardPages:
                 groups = self.groups((item.series_id,), renew=renew)
                 if groups is None:
                     return None
-                snapshot = _Index(groups, self.ambiguous, aliases=self.aliases)
+                snapshot = _Index(groups, self.ambiguous, pages=self)
         if renew and keys is None:
             snapshot.groups = groups
         snapshot.fingerprint = self.fingerprint
@@ -1309,7 +1317,8 @@ class _LibraryIndex:
                     self._bind_directory_delta(snapshot, candidate, previous)
                 del previous
             finally:
-                tree.release(directories)
+                if candidate is None:
+                    tree.release(directories)
             del directories
             pages = _CardPages(self._folder, snapshot, 1 - self._pages.slot if self._pages else 0)
             snapshot.pages = pages if pages.publish(snapshot, self._pages, verified=verified) else None
@@ -2774,8 +2783,12 @@ class LocalCatalog:
             directories = candidate.publication_directories()
             if not directories or (snapshot.items and not snapshot.groups):
                 raise MediaServerQueryError("本地媒体库候选目录或卡片不完整")
-            pages = snapshot.pages or _CardPages(folder, snapshot, 0)
-            batches.append(pages.relations(snapshot, directories, bases.get(folder.id)))
+            try:
+                pages = snapshot.pages or _CardPages(folder, snapshot, 0)
+                batches.append(pages.relations(snapshot, directories, bases.get(folder.id)))
+            finally:
+                # 构建卡片和关系批次共用候选目录。编码完成后归还，避免发布后的索引常驻清单。
+                candidate.release(directories)
             if snapshot.pages:
                 snapshot.groups = {}
         return batches

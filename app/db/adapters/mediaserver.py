@@ -243,10 +243,7 @@ class TransactionalMediaServerRepository:
             total = session.scalar(select(func.count()).select_from(item).where(*conditions)) or 0
         primary = {"premiere_date": item.premiere, "rating": item.rating}.get(query.sort, item.modified)
         ordering = [item.title, item.item_id] if query.sort == "name" else [primary, item.title, item.item_id]
-        order = [column.desc() if query.descending else column.asc() for column in ordering]
-        rows = session.execute(select(item.item_id, item.library, item.detail, item.kind).where(
-            *conditions, current == len(generations),
-        ).order_by(*order).offset(query.offset).limit(query.limit)).all()
+        rows = TransactionalMediaServerRepository._entry_details(session, query, conditions, current, ordering)
         if len(rows) != min(query.limit, max(0, total - query.offset)):
             return None
         if not rows and session.scalar(select(current)) != len(generations):
@@ -254,6 +251,28 @@ class TransactionalMediaServerRepository:
         if query.receive and rows and all(row.kind == "Movie" for row in rows):
             query.receive([(row.library, row.detail) for row in rows])
         return [row.item_id for row in rows], total
+
+    @staticmethod
+    def _entry_details(session: Session, query: LocalPageQuery, conditions: list[Any],
+                       current: Any, ordering: list[Any]) -> list[Any]:
+        """
+        先用窄列排序并截取页，再按主键读取详情。跨库排序和深页跳转无需读取被跳过作品的卡片。
+        代号与详情在同一条语句内核对，避免跨提交读取。
+        """
+        item = LocalMediaEntry
+
+        def order(columns: list[Any]) -> list[Any]:
+            """
+            保持数据库定位页与最终响应相同的排序方向。
+            """
+            return [column.desc() if query.descending else column.asc() for column in columns]
+
+        page = select(item.id, *ordering).where(*conditions, current == len(query.revisions)).order_by(
+            *order(ordering),
+        ).offset(query.offset).limit(query.limit).subquery()
+        return list(session.execute(select(item.item_id, item.library, item.detail, item.kind).join(
+            page, item.id == page.c.id,
+        ).order_by(*order([page.c[column.key] for column in ordering]))))
 
     @staticmethod
     def _entry_initials(session: Session, query: LocalPageQuery, fields: Any, current: Any,
