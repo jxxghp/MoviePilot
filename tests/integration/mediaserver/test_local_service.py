@@ -2377,6 +2377,89 @@ def test_storage_forced_metadata_refresh_updates_relations(stored_library: Simpl
     assert page.total_count == 1 and page.items[0].title == "new-a"
 
 
+def test_u115_uses_signing_agent_for_local_index_and_playback(stored_library: SimpleNamespace,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    模拟拒收错误 UA 的 115 CDN，验证 NFO 入库、浏览器 Range 播放和失败时保留已提交索引。
+    """
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.adapters import mediastream
+    from app.adapters.network.http import RequestUtils
+    from app.api.dependencies import locallibrary
+    from app.api.endpoints import mediaserver as routes
+    from app.modules.filemanager.storages.u115 import U115Pan
+
+    state = stored_library
+    folder = state.folders["cloud-b"]
+    agent = "W115Storage/2.0"
+    provider = object.__new__(U115Pan)
+    provider._request_utils = RequestUtils()
+    provider._init_session()
+    # 模拟鉴权后的签链接口，保留真实请求头配置和直链解析。
+    signer = Mock(return_value={"file": {"url": {"url": "https://cdn.example/signed?token=secret"}}})
+    monkeypatch.setattr(provider, "_request_api", signer)
+    assert provider._request_utils._headers["User-Agent"] == agent
+    upstream_requests = []
+    rejected = False
+
+    def signed_stream(item):
+        """
+        模拟提供方按文件签链，使用真实直链接口取得其要求的请求头。
+        """
+        url, headers = provider.get_stream_url(item)
+        return url.replace("/signed?", f"/{item.name}?"), headers
+
+    def upstream(url, requested_range, _hosts, *, extra_headers):
+        """
+        CDN 只接受签链使用的 UA，并按实际请求返回文件内容或首个字节区间。
+        """
+        name = url.split("?", 1)[0].rsplit("/", 1)[-1]
+        data = state.data[folder.storage][state.root / ("TV/tvshow.nfo" if name == "tvshow.nfo" else name)]
+        upstream_requests.append((name, requested_range, dict(extra_headers)))
+        status = 403 if rejected or extra_headers.get("User-Agent") != agent else (206 if requested_range else 200)
+        headers = {"Content-Type": "video/mp4", "Accept-Ranges": "bytes"}
+        if requested_range:
+            headers["Content-Range"] = f"bytes 1-7/{len(data)}"
+            data = data[1:8]
+        context = Mock()
+        context.__exit__ = Mock(return_value=False)
+        return Mock(status_code=status, headers=headers, iter_content=Mock(return_value=iter([data]))), context, Mock()
+
+    monkeypatch.setattr(state.reader, "get_file_stream_url", signed_stream)
+    monkeypatch.setattr(mediastream, "_open_upstream_stream", upstream)
+    assert state.chain.sync_local(folder.id) == (2, 0)
+    assert {req[0] for req in upstream_requests} == {"Film.nfo", "tvshow.nfo"}
+    signer.assert_called_with("POST", "/open/ufile/downurl", "data", data={"pick_code": "private-pickcode"})
+    user = TokenPayload(sub=8, username="viewer")
+    view = library.LocalLibrary(user)
+    film = next(row for row in view.items.values() if row.item_type == "Movie")
+    assert film.title == "cloud-b" and film.media_id == "101"
+    app = FastAPI()
+    monkeypatch.setattr(locallibrary, "MediaServerChain", lambda: state.chain)
+    monkeypatch.setattr(routes, "MediaServerChain", lambda: state.chain)
+    app.include_router(routes.router, prefix="/api/v1/mediaserver")
+    for dependency in (routes.verify_token, routes.verify_resource_token, routes.verify_media_stream_token):
+        app.dependency_overrides[dependency] = lambda: user
+    with TestClient(app, base_url="http://testserver/api/v1/mediaserver/") as client:
+        manifest = client.get("stream-info", params={"server": library.SERVER, "itemid": film.item_id}).json()["data"]
+        response = client.get(manifest["content_url"], headers={"Range": "bytes=1-7", "User-Agent": "Browser fixture"})
+        assert response.status_code == 206
+        assert response.content == state.data[folder.storage][state.root / "Film.mp4"][1:8]
+        assert upstream_requests[-1] == ("Film.mp4", "bytes=1-7", {"User-Agent": agent})
+
+    rejected = True
+    warning = Mock()
+    monkeypatch.setattr(library, "logger", SimpleNamespace(warning=warning))
+    generation = state.chain.media_server_repository.local_generations()
+    assert state.chain.sync_local(folder.id, recheck_metadata=True) == (0, 0)
+    assert state.chain.media_server_repository.local_generations() == generation
+    warning.assert_called_once()
+    assert folder.id in warning.call_args.args and "u115" in warning.call_args.args
+    assert "secret" not in str(warning.call_args) and str(state.root) not in str(warning.call_args)
+
+
 @pytest.mark.parametrize("storage,uid", [("nas-a", 7), ("cloud-b", 8), ("cloud-c", 9)])
 def test_storage_library_index_and_playback(stored_library: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
                                             storage: str, uid: int) -> None:
