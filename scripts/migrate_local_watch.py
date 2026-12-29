@@ -20,17 +20,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from sqlalchemy import Connection, NullPool, create_engine, text
+from sqlalchemy import Connection, NullPool, create_engine, inspect, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.adapters.system import locallibrary as files
+from app.application.localwatch import WATCH_PREFIX, watch_order
 from app.db.engine import _sync_postgresql_driver
 from app.modules.localmedia.library import LocalLibrary
 from app.runtime.settings import get_runtime_setting
 from app.schemas.mediaserver import MediaServerItemDetail
 from app.schemas.token import TokenPayload
 
-_PREFIX = "LibraryWatch."
+_PREFIX = WATCH_PREFIX
 _FORMAT = "moviepilot-local-watch/v1"
 _MAX_BYTES = 64 * 1024 * 1024
 
@@ -302,19 +303,21 @@ def _member(db: Connection, name: str, lock: bool = False) -> tuple[TokenPayload
             hashlib.sha256(_json(identity).encode()).hexdigest())
 
 
-def _current(db: Connection, name: str, item: str) -> Optional[str]:
+def _current(db: Connection, name: str, item: str, *, indexed: bool = False) -> Optional[str]:
     """
     保留原 JSON 字面值，恢复时不丢弃额外字段。
 
     :param db: 本次显式事务
     :param name: 目标用户名
     :param item: 服务端生成的条目标识
+    :param indexed: 此实例已迁入专用观看表
     :return: 旧 JSON 文本或无记录
     """
     # PostgreSQL 的 JSON 驱动会自动反序列化，显式取文本才能按原样撤回。
     column = "CAST(value AS TEXT)" if db.dialect.name == "postgresql" else "value"
-    row = db.execute(text(f"SELECT {column} FROM userconfig WHERE username=:name AND key=:key"),
-                     {"name": name, "key": _PREFIX + item}).first()
+    table, key = ("localwatchrecord", "item_id") if indexed else ("userconfig", "key")
+    row = db.execute(text(f"SELECT {column} FROM {table} WHERE username=:name AND {key}=:key"),
+                     {"name": name, "key": item if indexed else _PREFIX + item}).first()
     if row and not isinstance(row[0], str):
         raise ValueError("现有配置格式无效")
     return row[0] if row else None
@@ -366,11 +369,12 @@ def _preview(db: Connection, args: argparse.Namespace, member: TokenPayload, own
         changes.append(change)
     counts = Counter(change["item"] for change in changes)
     accepted = []
+    indexed = inspect(db).has_table("localwatchrecord")
     for change in changes:
         if counts[change["item"]] > 1:
             rejected.append({"row": change["row"], "reason": "重复目标"})
             continue
-        before = _current(db, args.member, change["item"])
+        before = _current(db, args.member, change["item"], indexed=indexed)
         if not _replace(before, change["after"], args.prefer_newer):
             rejected.append({"row": change["row"], "reason": "已有记录"})
             continue
@@ -428,6 +432,23 @@ def _verified(args: argparse.Namespace, member: TokenPayload, owner: str) -> dic
     return plan
 
 
+def _commands(indexed: bool, postgres: bool):
+    """
+    为旧配置表和新版观看表准备同样的比较写入，专表同时维护续播索引。
+    """
+    value = "CAST(:desired AS JSON)" if postgres else ":desired"
+    table, key = ("localwatchrecord", "item_id") if indexed else ("userconfig", "key")
+    condition = f"username=:name AND {key}=:key AND CAST(value AS TEXT)=:expected"
+    fields, extras, changes = (",updated,resumable", ",:updated,:resumable", ",updated=:updated,resumable=:resumable"
+                               ) if indexed else ("", "", "")
+    return (
+        text(f"INSERT INTO {table} (username,{key},value{fields}) VALUES (:name,:key,{value}{extras}) "
+             f"ON CONFLICT (username,{key}) DO NOTHING"),
+        text(f"UPDATE {table} SET value={value}{changes} WHERE {condition}"),
+        text(f"DELETE FROM {table} WHERE {condition}"),
+    )
+
+
 def _write(db: Connection, plan: dict, rollback: bool) -> tuple[int, int]:
     """
     在短写事务中逐项比较整条原记录。预览后的变化和迁移后的新播放一律保留。
@@ -440,23 +461,21 @@ def _write(db: Connection, plan: dict, rollback: bool) -> tuple[int, int]:
     name = plan["member"]
     count = 0
     postgres = db.dialect.name == "postgresql"
-    value = "CAST(:desired AS JSON)" if postgres else ":desired"
-    condition = "username=:name AND key=:key AND CAST(value AS TEXT)=:expected"
-    # 比较和修改使用同一条语句，避免读完旧值后覆盖其他进程刚写入的进度。
-    insert = text(f"INSERT INTO userconfig (username,key,value) VALUES (:name,:key,{value}) "
-                  "ON CONFLICT (username,key) DO NOTHING")
-    update = text(f"UPDATE userconfig SET value={value} WHERE {condition}")
-    delete = text(f"DELETE FROM userconfig WHERE {condition}")
     with db.begin():
         if not postgres:
             db.exec_driver_sql("BEGIN IMMEDIATE")
         if _member(db, name, lock=True)[1] != plan["owner"]:
             raise ValueError("成员身份已变化")
+        indexed = inspect(db).has_table("localwatchrecord")
+        insert, update, delete = _commands(indexed, postgres)
         for change in plan["changes"]:
             before, after = change["before"], _json(change["after"])
             expected, desired = (after, before) if rollback else (before, after)
             statement = delete if desired is None else insert if expected is None else update
-            params = {"name": name, "key": _PREFIX + change["item"], "expected": expected, "desired": desired}
+            key = change["item"] if indexed else _PREFIX + change["item"]
+            updated, resumable = watch_order(json.loads(desired)) if indexed and desired else (0, False)
+            params = {"name": name, "key": key, "expected": expected, "desired": desired,
+                      "updated": updated, "resumable": resumable}
             count += db.execute(statement, params).rowcount
     return count, len(plan["changes"]) - count
 

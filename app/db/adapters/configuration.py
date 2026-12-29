@@ -12,6 +12,7 @@ from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
+from app.application.localwatch import WATCH_PREFIX, WatchRepository
 from app.db.models.systemconfig import SystemConfig
 from app.db.oper.userconfig import UserConfigOper
 from app.db.uow import SqlAlchemyUnitOfWork
@@ -145,12 +146,14 @@ class TransactionalUserConfigurationRepository:
         self,
         session_factory: Callable[[], Session],
         snapshot: Optional[UserConfigOper] = None,
+        *, watch_repository: Optional[WatchRepository] = None,
     ) -> None:
         """
         保存会话工厂及进程级用户配置快照。
         """
         self._session_factory = session_factory
         self._snapshot = snapshot or UserConfigOper()
+        self._watch_repository = watch_repository
 
     def load_snapshot(self) -> None:
         """
@@ -165,8 +168,11 @@ class TransactionalUserConfigurationRepository:
         key: Union[str, UserConfigKey],
     ) -> JsonData:
         """
-        从进程级快照读取一项深拷贝配置。
+        从配置快照读取一项深拷贝。历史观看键仍可通过原接口读取。
         """
+        if self._watch_repository is not None and isinstance(key, str) and key.startswith(WATCH_PREFIX):
+            item = key[len(WATCH_PREFIX):]
+            return self._watch_repository.read(username, {item}).get(item)
         return self._snapshot.get(username=username, key=key)
 
     def get_many(self, username: str, keys: set[str]) -> dict[str, JsonData]:
@@ -177,7 +183,16 @@ class TransactionalUserConfigurationRepository:
         :param keys: 待读取的完整配置键集合
         :return: 存在的配置键及独立值副本，未命中返回空映射
         """
-        return self._snapshot.get_many(username, keys) if username and keys else {}
+        if not username or not keys:
+            return {}
+        if self._watch_repository is None:
+            return self._snapshot.get_many(username, keys)
+        watch = {key for key in keys if key.startswith(WATCH_PREFIX)}
+        result = self._snapshot.get_many(username, keys - watch)
+        if watch:
+            values = self._watch_repository.read(username, {key[len(WATCH_PREFIX):] for key in watch})
+            result.update({WATCH_PREFIX + key: value for key, value in values.items()})
+        return result
 
     def set(
         self,
@@ -186,8 +201,11 @@ class TransactionalUserConfigurationRepository:
         value: JsonData,
     ) -> None:
         """
-        提交一项配置后发布快照，发布异常时从数据库恢复快照。
+        提交一项配置后发布快照，历史观看键直接更新独立表。
         """
+        if self._watch_repository is not None and isinstance(key, str) and key.startswith(WATCH_PREFIX):
+            self._watch_repository.write(username, {key[len(WATCH_PREFIX):]: value})
+            return
         with self._snapshot.write_scope():
             with self._session_factory() as session:
                 unit_of_work = SqlAlchemyUnitOfWork(session)

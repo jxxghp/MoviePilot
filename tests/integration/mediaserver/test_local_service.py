@@ -110,7 +110,9 @@ def test_standalone_module_discovery_and_gaps(standalone: SimpleNamespace) -> No
     assert not state.dispatcher._system_error_handler.called
 
 
-def test_member_chain_and_http_share_progress(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("indexed", [False, True])
+def test_member_chain_and_http_share_progress(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                              indexed: bool) -> None:
     """
     真实分发器和隔离数据库下，API、处理链共用成员权限及断点。乱序上报和撤权不能重写观看状态。
     """
@@ -121,14 +123,21 @@ def test_member_chain_and_http_share_progress(standalone: SimpleNamespace, monke
     from app.application import localwatch
     from app.application.security.userconfig import UserConfigurationService
     from app.db.adapters.configuration import TransactionalUserConfigurationRepository
+    from app.db.adapters.localwatch import TransactionalWatchRepository
+    from app.db.models.user import User
     from app.db.oper.userconfig import UserConfigOper
     from app.schemas.exception import BusinessRejectedError
     from app.schemas.mediaserver import MediaServerPlayedRequest, MediaServerProgressReportRequest
 
     state, chain, server = standalone, standalone.chain, library.SERVER
+    watch_repository = TransactionalWatchRepository(state.sessions) if indexed else None
+    if indexed:
+        with state.sessions.begin() as session:
+            session.add(User(id=7, name="alice"))
+    monkeypatch.setattr(localwatch, "_repository", watch_repository)
     snapshot = object.__new__(UserConfigOper)
     snapshot.__init__()
-    repository = TransactionalUserConfigurationRepository(state.sessions, snapshot)
+    repository = TransactionalUserConfigurationRepository(state.sessions, snapshot, watch_repository=watch_repository)
     repository.load_snapshot()
     configuration = UserConfigurationService(repository)
     monkeypatch.setattr(localwatch, "get_configured_user_configuration", lambda: configuration)
@@ -1013,6 +1022,58 @@ def test_resume_reads_only_matching_blocks(standalone: SimpleNamespace, monkeypa
         settings_data[0]["allowed_ratings"] = {"7": []}
         state.config.write_text(json.dumps(settings_data))
         assert not state.chain.playing(library.SERVER)
+
+
+def test_indexed_resume_reads_only_recent_authorized_records(standalone: SimpleNamespace,
+                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    从独立观看表越过较新的无权记录，继承已授权旧编号，允许账号改名并清理注销数据。
+    """
+    from sqlalchemy import event, text
+
+    from app.application import localwatch
+    from app.db.adapters.localwatch import TransactionalWatchRepository
+    from app.db.models.user import User
+
+    state = standalone
+    with state.sessions() as session:
+        engine = session.get_bind()
+
+    def enable_foreign_keys(connection, _record):
+        """隔离会话与宿主一样在连接上启用账号外键。"""
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    if engine.dialect.name == "sqlite":
+        engine.dispose()
+        event.listen(engine, "connect", enable_foreign_keys)
+    with state.sessions.begin() as session:
+        session.add(User(id=7, name="alice"))
+    assert state.chain.sync_local() == (2, 0)
+    viewer = TokenPayload(sub=7, username="alice")
+    view = state.chain.user_library(viewer, history=False)
+    movie, = view.items.values()
+    legacy = view.history.previous[movie.item_id][0]
+    repository = TransactionalWatchRepository(state.sessions)
+    monkeypatch.setattr(localwatch, "_repository", repository)
+    repository.write("alice", {**{f"unavailable-{i}": {"position": 500, "updated": i + 3} for i in range(35)},
+                               legacy: {"position": 600, "duration": 1000, "updated": 2}})
+    _restart_library(state, monkeypatch)
+    monkeypatch.setattr(library, "managed_local_scan", lambda: True)
+    enumerate_library = Mock(side_effect=AssertionError("续播不能枚举全库条目编号"))
+    monkeypatch.setattr(library._CardPages, "watch_keys", enumerate_library)
+    with state.chain.member_scope(viewer):
+        latest, = state.chain.playing(library.SERVER, count=1)
+        assert latest.item_id == movie.item_id and latest.percent == 60
+        localwatch.WatchHistory("alice").played(movie.item_id, True)
+        assert not state.chain.playing(library.SERVER, count=1)
+    enumerate_library.assert_not_called()
+    with state.sessions.begin() as session:
+        session.execute(text('UPDATE "user" SET name=:name WHERE id=7'), {"name": "alice-new"})
+    assert not repository.read("alice", {legacy})
+    assert repository.read("alice-new", {legacy})[legacy]["position"] == 600
+    with state.sessions.begin() as session:
+        session.execute(text('DELETE FROM "user" WHERE id=7'))
+    assert not repository.recent("alice-new", None, 100)
 
 
 def test_cold_library_overview(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:

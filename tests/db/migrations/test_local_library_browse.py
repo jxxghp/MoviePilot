@@ -66,3 +66,39 @@ def test_local_relations_preserve_legacy_projection(monkeypatch) -> None:
         assert sa.inspect(connection).get_table_names() == ["mediaserveritem"]
         assert connection.scalar(sa.select(MediaServerItem.item_id)) == "keep"
     engine.dispose()
+
+
+def test_local_watch_migration_moves_and_restores_compatible_records(monkeypatch) -> None:
+    """
+    搬迁保留全部字段，重复升级不覆盖新版断点，回退保留新版写入及普通配置。
+    """
+    from app.db.models.localwatch import LocalWatchRecord
+    from app.db.models.user import User
+    from app.db.models.userconfig import UserConfig
+
+    migration = import_module("database.versions.18ef53be214c_local_watch_records")
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as connection:
+        User.__table__.create(connection)
+        UserConfig.__table__.create(connection)
+        connection.execute(sa.insert(User), [{"name": "alice"}, {"name": "bob"}])
+        record = {"position": 150, "updated": 1750000000000000001, "session": "legacy", "extension": [1, 2]}
+        connection.execute(sa.insert(UserConfig), [
+            dict(username="alice", key="LibraryWatch.old", value=record),
+            dict(username="alice", key="theme", value="dark"),
+            dict(username="bob", key="LibraryWatch.old", value={"played": True}),
+        ])
+        monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(connection)))
+        migration.upgrade()
+        migration.upgrade()
+        assert connection.execute(sa.select(UserConfig.key, UserConfig.value)).all() == [("theme", "dark")]
+        table = LocalWatchRecord.__table__
+        assert connection.execute(sa.select(table.c.updated, table.c.resumable, table.c.value)
+                                  .where(table.c.username == "alice")).one() == (record["updated"], True, record)
+        connection.execute(sa.update(table).where(table.c.username == "alice").values(value={"position": 200}))
+        migration.downgrade()
+        assert not sa.inspect(connection).has_table(table.name)
+        assert connection.execute(sa.select(UserConfig.value).order_by(UserConfig.username, UserConfig.key)).all() == [
+            ({"position": 200},), ("dark",), ({"played": True},),
+        ]
+    engine.dispose()

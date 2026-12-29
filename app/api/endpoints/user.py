@@ -213,7 +213,7 @@ async def get_config(
     """
     查询用户配置
     """
-    value = get_configured_user_configuration().get(username=current_user.name, key=key)
+    value = await get_configured_user_configuration().async_get(username=current_user.name, key=key)
     return _SchemaResponse(success=True, data={"value": value})
 
 

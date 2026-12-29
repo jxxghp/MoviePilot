@@ -962,6 +962,13 @@ class _CardPages:
                 history.previous.setdefault(current, []).append(legacy)
         yield from (key for key in self._lookup if key not in self._children)
 
+    def watch_target(self, key: str) -> str | None:
+        """
+        在已授权定位表中查找真实叶子条目，当前编号优先于同名别名。
+        """
+        target = key if key in self._lookup else self.aliases.get(key)
+        return target if target in self._lookup and target not in self._children else None
+
     def _select(self, keys: tuple[str, ...] | None) -> list[int]:
         """
         播放只读目标所在块。整剧和专辑连同下级条目一起装载，避免逐集请求。
@@ -1633,11 +1640,13 @@ class LocalLibrary:
 
     def _load_resume(self, limit: int) -> None:
         """
-        批量查询授权编号的观看记录，排序后仅读取所需分块。旧记录与新编号共存时以新编号为准。
+        优先倒序读取独立观看表。旧环境从授权编号读取观看配置。
 
         :param limit: 续播卡片上限
         """
         history = WatchHistory(self.history.username)
+        if self._load_indexed_resume(limit, history):
+            return
         records = history.read_many(key for _, index in self._snapshots if index.pages
                                     for key in index.pages.watch_keys(history))
         candidates = [key for key, row in records.items() if _number(row.get("position")) and row.get("played") is not True]
@@ -1650,6 +1659,50 @@ class LocalLibrary:
                 if key in snapshot.paths:
                     self._include(folder, snapshot, key)
         self._populate(records)
+
+    def _load_indexed_resume(self, limit: int, history: WatchHistory) -> bool:
+        """
+        只读取成员有断点的条目。被撤权的作品、过期别名和已看作品不占用返回名额。
+        """
+        manifests = [index.pages for _, index in self._snapshots if index.pages]
+        cursor = None
+        records: dict[str, dict[str, Any]] = {}
+        batch_size = max(32, limit * 2)
+        while True:
+            page = history.recent(cursor, batch_size)
+            if page is None:
+                return False
+            if not page:
+                break
+            records.update(self._resume_candidates(history, manifests, page))
+            cursor = page[-1]
+            if len(page) < batch_size or self._resume_threshold(records, limit) > cursor[0]:
+                break
+        keys = sorted(records, key=lambda key: (_number(records[key].get("updated")), key), reverse=True)[:limit]
+        if not self._hydrate_rows(tuple(keys), history=False):
+            return False
+        self._populate(records)
+        return True
+
+    @staticmethod
+    def _resume_candidates(history: WatchHistory, manifests: list[_CardPages],
+                           page: list[tuple[int, str]]) -> dict[str, dict[str, Any]]:
+        """
+        定点转换旧编号，再查当前编号及所有已授权旧别名，避免旧断点覆盖当前已看状态。
+        """
+        candidates = {target for _, key in page for pages in manifests if (target := pages.watch_target(key))}
+        history.previous = {key: [old for pages in manifests for old in pages.previous(key)] for key in candidates}
+        return {key: row for key, row in history.read_many(candidates).items()
+                if _number(row.get("position")) and row.get("played") is not True}
+
+    @staticmethod
+    def _resume_threshold(records: dict[str, dict[str, Any]], limit: int) -> int:
+        """
+        没有足够条目时继续扫描。末位同时间的旧编号可能改变最终顺序。
+        """
+        if len(records) < limit:
+            return -1
+        return sorted((_number(row.get("updated")) for row in records.values()), reverse=True)[limit - 1]
 
     def _load(self, item_id: str | None, history: bool) -> None:
         """

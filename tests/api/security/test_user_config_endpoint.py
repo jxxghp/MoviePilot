@@ -38,12 +38,12 @@ async def test_set_config_waits_for_async_configuration_write(monkeypatch) -> No
 
 
 @pytest.mark.asyncio
-async def test_get_config_reads_loaded_snapshot(monkeypatch) -> None:
+async def test_get_config_waits_for_async_configuration_read(monkeypatch) -> None:
     """
-    查询接口直接读取已加载的用户配置快照。
+    查询接口通过异步端口读取配置，观看键可在后台线程访问数据库。
     """
     service = MagicMock()
-    service.get.return_value = "dark"
+    service.async_get = AsyncMock(return_value="dark")
     monkeypatch.setattr(
         user_endpoint,
         "get_configured_user_configuration",
@@ -57,4 +57,4 @@ async def test_get_config_reads_loaded_snapshot(monkeypatch) -> None:
 
     assert response.success is True
     assert response.data == {"value": "dark"}
-    service.get.assert_called_once_with(username="alice", key="theme")
+    service.async_get.assert_awaited_once_with(username="alice", key="theme")

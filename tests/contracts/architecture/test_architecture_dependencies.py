@@ -1087,7 +1087,7 @@ def test_user_configuration_uses_typed_transactional_adapter():
     assert "Any" not in application_source
 
     composition_source = (APP_ROOT / "startup" / "composition" / "configuration.py").read_text(encoding="utf-8")
-    assert "TransactionalUserConfigurationRepository(SessionFactory)" in composition_source
+    assert "TransactionalUserConfigurationRepository(SessionFactory, watch_repository=watch_repository)" in composition_source
     assert "UserConfigOper" not in composition_source
 
     adapter_path = APP_ROOT / "db" / "adapters" / "configuration.py"

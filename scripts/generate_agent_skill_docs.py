@@ -19,7 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 # 与对应 SKILL.md 同步维护，重新生成不能回退用户同步所需的版本。
 MOVIEPILOT_API_SKILL_VERSION = "90"
-DATABASE_OPERATION_SKILL_VERSION = "26"
+DATABASE_OPERATION_SKILL_VERSION = "27"
 
 
 DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
@@ -124,6 +124,11 @@ DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
         "Links each file version to its local work, directory and classification evidence.",
         "Checking version counts in an authorized library.",
         "Keep paths private and let the server verify current membership and ratings before playback.",
+    ),
+    "localwatchrecord": (
+        "Stores private local playback progress and resumable items by member.",
+        "Inspecting the authenticated member's resume counts and migration status.",
+        "Use the local playback APIs or the offline watch migration command. Direct writes can break session ordering and resume queries.",
     ),
     "locallibraryrevision": (
         "Stores the last published directory fingerprint for each local library.",

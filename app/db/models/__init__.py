@@ -22,6 +22,7 @@ _MODEL_EXPORTS = {
         "MediaServerFavorite",
     ),
     "MediaServerItem": ("app.db.models.mediaserver", "MediaServerItem"),
+    "LocalWatchRecord": ("app.db.models.localwatch", "LocalWatchRecord"),
     "McpApiKey": ("app.db.models.mcpkey", "McpApiKey"),
     "Message": ("app.db.models.message", "Message"),
     "MusicArtistAlias": ("app.db.models.musicartistalias", "MusicArtistAlias"),

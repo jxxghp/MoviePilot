@@ -1,6 +1,6 @@
 ---
 name: database-operation
-version: 26
+version: 27
 description: >-
   Use this skill when you need to inspect, query, maintain, or carefully modify
   the MoviePilot database. This skill uses the bundled scripts/mp-db.py helper,
@@ -275,6 +275,12 @@ and pass the flag only for an explicitly authorized repair.
 - Useful queries: Checking version counts in an authorized library.
 - Write boundary: Keep paths private and let the server verify current membership and ratings before playback.
 - Columns: `id`, `library`, `version_id`, `item_id`, `work_id`, `directory_id`, `relative_path`, `modified`, `classification`, `nfo_stamp`
+
+### `localwatchrecord`
+- Purpose: Stores private local playback progress and resumable items by member.
+- Useful queries: Inspecting the authenticated member's resume counts and migration status.
+- Write boundary: Use the local playback APIs or the offline watch migration command. Direct writes can break session ordering and resume queries.
+- Columns: `id`, `username`, `item_id`, `updated`, `resumable`, `value`
 
 ### `mcpapikey`
 - Purpose: Stores per-user personal MCP API key metadata, expiry, last-used timestamp, and SHA-256 digests; raw secrets are never stored and credentials are restricted to MCP endpoints.

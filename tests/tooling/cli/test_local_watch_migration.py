@@ -145,6 +145,25 @@ def test_conflicts_keep_newer_and_restore(home):
     assert home.db.execute("SELECT value FROM userconfig WHERE key=?", (key,)).fetchone()[0] == original
 
 
+def test_import_and_rollback_update_independent_resume_index(home):
+    """
+    已升级实例的预览、应用及撤回使用观看专表，续播索引和值保持同步。
+    """
+    from app.db.models.localwatch import LocalWatchRecord
+
+    engine = create_engine(f"sqlite:///{home.plan.parent / 'user.db'}")
+    LocalWatchRecord.__table__.create(engine)
+    engine.dispose()
+    assert tool.main(home.preview) == 0
+    assert _commit(home) == _commit(home) == 0
+    assert home.db.execute("SELECT updated FROM localwatchrecord WHERE resumable=1").fetchall() == [
+        (1735689600000000000,),
+    ]
+    assert not _records(home)
+    assert _commit(home, "rollback") == 0
+    assert home.db.execute("SELECT count(*) FROM localwatchrecord").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("change", ["member", "identity", "permission", "revision", "plan", "inactive"])
 def test_recheck_authorization_and_snapshot(home, change):
     """

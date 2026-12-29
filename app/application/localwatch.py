@@ -6,18 +6,63 @@ import time
 import uuid
 from collections.abc import Iterable
 from threading import RLock
-from typing import Any
+from typing import Any, Protocol
 
 from app.application.security.userconfig import get_configured_user_configuration
 from app.schemas.common import JsonData
 from app.schemas.mediaserver import MediaServerProgressReportRequest
 
 _LOCK = RLock()
+WATCH_PREFIX = "LibraryWatch."
+
+
+def watch_order(value: JsonData) -> tuple[int, bool]:
+    """
+    从历史记录取得纳秒排序键和有效续播标记，忽略负数及布尔型时间。
+    """
+    if not isinstance(value, dict):
+        return 0, False
+    updated, position = value.get("updated"), value.get("position")
+    return (updated if type(updated) is int and 0 < updated < 2 ** 63 else 0,
+            type(position) is int and position > 0 and value.get("played") is not True)
+
+
+class WatchRepository(Protocol):
+    """
+    隔离按条目读取、成批更新和按时间取断点的持久化端口。
+    """
+
+    def read(self, username: str, keys: set[str]) -> dict[str, JsonData]:
+        """
+        读取指定成员的原始记录，保留兼容字段。
+        """
+
+    def write(self, username: str, values: dict[str, JsonData]) -> None:
+        """
+        提交该成员的全部修改，空值表示删除对应记录。
+        """
+
+    def recent(self, username: str, after: tuple[int, str] | None,
+               limit: int) -> list[tuple[int, str]]:
+        """
+        倒序返回有效断点的时间与条目，从上次结束位置继续读取。
+        """
+
+
+_repository: WatchRepository | None = None
+
+
+def configure_watch_repository(repository: WatchRepository | None) -> None:
+    """
+    在宿主启动时绑定独立观看表，在宿主关闭时解除绑定。
+    """
+    global _repository
+    _repository = repository
 
 
 class WatchHistory:
     """
-    用户配置服务沿用宿主的持久化、用户改名与注销语义。
+    管理成员进度和兼容编号。未装配独立仓储的调用仍可读取旧配置。
     """
 
     def __init__(self, username: str):
@@ -50,10 +95,12 @@ class WatchHistory:
         items = set(item_ids)
         if not items:
             return {}
-        keys = {"LibraryWatch." + item for item in items}
-        if self.previous:
-            keys.update("LibraryWatch." + old for item in items for old in self.previous.get(item, ()))
-        values = get_configured_user_configuration().get_many(self.username, keys)
+        keys = items | {old for item in items for old in self.previous.get(item, ())}
+        if _repository is not None:
+            values = _repository.read(self.username, keys)
+        else:
+            legacy = get_configured_user_configuration().get_many(self.username, {WATCH_PREFIX + key for key in keys})
+            values = {key[len(WATCH_PREFIX):]: value for key, value in legacy.items()}
         if not values:
             return {}
         return {item: row for item in items if (row := self._record(item, values))}
@@ -66,13 +113,13 @@ class WatchHistory:
         :param values: 本次查询取得的成员配置
         :return: 已过滤的观看信息，无有效值时为空映射
         """
-        value = values.get("LibraryWatch." + item_id)
+        value = values.get(item_id)
         if isinstance(value, dict):
             return {key: field for key, field in value.items() if isinstance(field, (int, str, bool))}
         # 仅首次读取合并作品时继承当前有权查看的最新历史，不复用旧会话的写入权。
         best: dict[str, Any] = {}
         for previous in self.previous.get(item_id, ()):
-            row = values.get("LibraryWatch." + previous)
+            row = values.get(previous)
             if not isinstance(row, dict) or type(row.get("updated")) is not int:
                 continue
             if row["updated"] > best.get("updated", 0):
@@ -82,13 +129,24 @@ class WatchHistory:
 
     def _store(self, item_id: str, record: dict[str, Any]) -> None:
         """
-        通过宿主的配置事务写入当前成员记录。
+        通过当前仓储事务写入成员记录。
 
         :param item_id: 已验证所属库的条目标识
         :param record: 可持久化的观看记录
         """
         if self.username:
-            get_configured_user_configuration().set(self.username, "LibraryWatch." + item_id, record)
+            if _repository is not None:
+                _repository.write(self.username, {item_id: record})
+            else:
+                get_configured_user_configuration().set(self.username, WATCH_PREFIX + item_id, record)
+
+    def recent(self, after: tuple[int, str] | None, limit: int) -> list[tuple[int, str]] | None:
+        """
+        从独立观看表按时间取断点编号，未绑定仓储时让调用方使用兼容路径。
+        """
+        if _repository is None:
+            return None
+        return _repository.recent(self.username, after, limit) if self.username else []
 
     def begin(self, item_id: str, source_id: str) -> str:
         """
@@ -127,10 +185,15 @@ class WatchHistory:
         with _LOCK:
             updated = time.time_ns()
             values: dict[str, JsonData] = {
-                "LibraryWatch." + key: {"position": 0, "played": played, "updated": updated} for key in item_ids
+                key: {"position": 0, "played": played, "updated": updated} for key in item_ids
             }
             if values:
-                get_configured_user_configuration().upsert_many(self.username, values)
+                if _repository is not None:
+                    _repository.write(self.username, values)
+                else:
+                    get_configured_user_configuration().upsert_many(
+                        self.username, {WATCH_PREFIX + key: value for key, value in values.items()},
+                    )
 
     def report(self, report: MediaServerProgressReportRequest) -> bool:
         """

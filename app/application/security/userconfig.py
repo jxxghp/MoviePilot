@@ -131,6 +131,14 @@ class UserConfigurationService:
         """
         return self._repository.get(username=username, key=key)
 
+    async def async_get(self, username: str, key: Union[str, UserConfigKey]) -> JsonData:
+        """
+        通过数据库执行端口读取用户配置。兼容观看键可能需要短数据库查询。
+        """
+        if self._async_executor is None:
+            raise RuntimeError("用户配置异步数据库执行端口尚未配置")
+        return await self._async_executor.run(partial(self._repository.get, username=username, key=key))
+
     def get_many(self, username: str, keys: set[str]) -> dict[str, JsonData]:
         """
         在同一版本的配置快照中批量读取指定用户的配置，不读取其他用户或未请求的键。

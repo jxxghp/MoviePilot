@@ -151,7 +151,7 @@ async def test_runtime_settings_service_uses_legacy_settings_from_startup_root(
     monkeypatch.setattr(
         configuration_composition,
         "TransactionalUserConfigurationRepository",
-        lambda _session_factory: _UserConfig(),
+        lambda _session_factory, **_options: _UserConfig(),
     )
     monkeypatch.setattr(configuration_composition, "configure_system_config", lambda _service: None)
     monkeypatch.setattr(configuration_composition, "configure_user_configuration", lambda _service: None)
@@ -208,7 +208,7 @@ async def test_configuration_services_publish_after_both_snapshots_load(
     monkeypatch.setattr(
         configuration_composition,
         "TransactionalUserConfigurationRepository",
-        lambda _session_factory: _UserConfig(),
+        lambda _session_factory, **_options: _UserConfig(),
     )
     monkeypatch.setattr(
         configuration_composition,
@@ -220,6 +220,8 @@ async def test_configuration_services_publish_after_both_snapshots_load(
         "configure_user_configuration",
         lambda _service: events.append("publish-user"),
     )
+    monkeypatch.setattr(configuration_composition, "configure_watch_repository",
+                        lambda _store: events.append("publish-watch"))
 
     composition = await configuration_composition.compose_configuration(
         executor=_InlineWorker(),
@@ -238,6 +240,7 @@ async def test_configuration_services_publish_after_both_snapshots_load(
         "load-user",
         "publish-system",
         "publish-user",
+        "publish-watch",
     ]
 
 
@@ -276,7 +279,7 @@ async def test_configuration_load_failure_does_not_publish_partial_service(
     monkeypatch.setattr(
         configuration_composition,
         "TransactionalUserConfigurationRepository",
-        lambda _session_factory: _UserConfig(),
+        lambda _session_factory, **_options: _UserConfig(),
     )
     monkeypatch.setattr(
         configuration_composition,
@@ -311,6 +314,7 @@ def test_publish_configuration_reuses_composed_runtime_and_settings(monkeypatch)
     composition = SimpleNamespace(
         system_service=system_service,
         user_service=user_service,
+        watch_repository=None,
         runtime=runtime,
         settings=settings_service,
     )
@@ -614,6 +618,7 @@ async def test_startup_failure_revokes_published_database_services(monkeypatch) 
     configuration = SimpleNamespace(
         system_service=SimpleNamespace(configure_change_publisher=MagicMock()),
         user_service=object(),
+        watch_repository=None,
         runtime=object(),
         settings=SimpleNamespace(update=lambda _key, _value: (True, "")),
     )
