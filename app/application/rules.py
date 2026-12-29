@@ -935,12 +935,13 @@ def replace_group_name_in_list(
     return result
 
 
-# 仅出现 1080p/720p/576p/480p 而缺少 2160p/x2160/3840x2160/4096x2160/BD66/BD100 标记时，
-# 排除 4K 修复版或 UHD 压制的低分辨率资源；使用 [\s\S]* 与非环视边界避免 (?s) 破坏冲突分析，
-# 并让 Rust 正则引擎在超长描述下仍走线性扫描而不触发回溯超限。
+# 成品分辨率以主标题和站点标签为准，副标题可能介绍母盘、花絮或其他版本。
+_4K_RESOLUTION_MARKERS = r"2160[pi]|x2160|(?<!\d)(?:3840|4096)\s*[x×*]\s*2160(?!\d)"
+# 缺少明确的超高清分辨率或原盘标记时，排除标注为较低分辨率的压制。
+# 使用 [\s\S] 保持冲突分析器兼容，避免在逐字符的重复项中使用环视。
 _NON_4K_RESOLUTION_EXCLUDE = (
     r"\A(?=[\s\S]*(?:^|[^A-Za-z0-9])(?:1080[pi]|x1080|720[pi]|x720|576[pi]|480[pi])(?:[^A-Za-z0-9]|$))"
-    r"(?![\s\S]*(?:2160[pi]|x2160|(?:3840|4096)\s*[x×*]\s*2160|(?:^|[^A-Za-z0-9])BD(?:66|100)(?:[^A-Za-z0-9]|$)))"
+    rf"(?![\s\S]*(?:{_4K_RESOLUTION_MARKERS}|(?:^|[^A-Za-z0-9])BD(?:66|100)(?:[^A-Za-z0-9]|$)))"
 )
 
 # 内置规则只在这里维护一份，便于过滤模块和 Agent 工具共享同一套事实来源。
@@ -956,8 +957,9 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 4K 超高清分辨率
     "4K": {
-        "include": [r"(?<!\d)4k(?!bps|hz)|2160p|x2160"],
+        "include": [rf"(?<!\d)4k(?!bps|hz)|{_4K_RESOLUTION_MARKERS}"],
         "exclude": [_NON_4K_RESOLUTION_EXCLUDE],
+        "match": ["title", "labels"],
         "conflict_groups": ["resolution"],
     },
     # 1080P 全高清分辨率
@@ -1006,6 +1008,7 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
             r"(?<![A-Za-z0-9])(?:(?:4K)?UHD(?:BD|TV|Blu-?Ray|Remux|Rip)?|Ultra[\s.-]?HD)(?![A-Za-z0-9])"
         ],
         "exclude": [_NON_4K_RESOLUTION_EXCLUDE],
+        "match": ["title", "labels"],
     },
     # H.265 视频编码
     "H265": {

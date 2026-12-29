@@ -40,6 +40,10 @@ class _RuleHelper:
 def _build_filter_module(rule_string: str, rule_set: dict) -> FilterModule:
     """
     构造绑定轻量规则仓库的过滤模块。
+
+    :param rule_string: 测试规则组执行的表达式
+    :param rule_set: 表达式引用的规则定义
+    :return: 可直接筛选测试资源的模块
     """
     module = FilterModule()
     module.rulehelper = _RuleHelper(
@@ -138,6 +142,7 @@ def test_builtin_hdr_rule_matches_hdr_vivid_release():
         ("3D", "Show S01E01 2160p WEB-DL H265-ADWeb", "热门3D动漫", [], False),
         ("3D", "Show S01E01 2160p WEB-DL H265-ADWeb", "经典3D国漫", [], False),
         ("3D", "3days.to.Kill.2014.1080p.BluRay.x264-Group", "", [], False),
+        ("3D", "Movie.2024.1080p.WEB-DL-Group3D", "", [], False),
         # 4K：保留 2160p / x2160 / 纯 4K / CCTV4K / 4KHDR / DCI 4K / BD100，排除低分辨率假 4K 与音频码率
         ("4K", "Movie.2024.2160p.WEB-DL.H265-Group", "", [], True),
         ("4K", "Movie.2024.x2160.BluRay.HEVC-Group", "", [], True),
@@ -145,6 +150,12 @@ def test_builtin_hdr_rule_matches_hdr_vivid_release():
         ("4K", "CCTV4K.Documentary.2024.H265-Group", "", [], True),
         ("4K", "Movie.2024.4KHDR.HEVC-Group", "真4K高码", [], True),
         ("4K", "Movie 2024 4K 4096×2160 HEVC-Group", "对比1080p版本", [], True),
+        ("4K", "Movie 2024 4K WEB-DL", "画质优于 1080p 版本", [], True),
+        ("4K", "Movie 2024 WEB-DL", "画质优于 1080p 版本", ["4K"], True),
+        ("4K", "Movie 2024 1080p WEB-DL", "另有 2160p 版本", ["4K"], False),
+        ("4K", "Movie 2024 WEB-DL 3840×2160", "对比 1080p 版本", [], True),
+        ("4K", "Movie 2024 WEB-DL 4096 x 2160", "对比 1080p 版本", [], True),
+        ("4K", "Movie 2024 WEB-DL", "4K 修复版", [], False),
         ("4K", "Movie.2024.2160p.4K.Remastered.BluRay.HEVC", "美版4K修复\n对比1080p版本提升", [], True),
         ("4K", "The Mask 1994 BluRay 1080p x265-UBits", "变相怪杰 美版4K修复原盘 BD压制", [], False),
         ("4K", "Once a Thief 1991 HKG 4K Remastered BluRay 1080p x264-CMCT", "4K修复版", [], False),
@@ -156,6 +167,9 @@ def test_builtin_hdr_rule_matches_hdr_vivid_release():
         ("4K", "Movie.2024.WEB-DL.AAC.4kbps-Group", "", [], False),
         # UHD：保留 2160p UHD / UHD 原盘 / UHDBD / UHDTV / 4KUHD / UltraHD，排除 1080p 压制与 BluHD/mUHD 组名
         ("UHD", "Dune.2024.2160p.UHD.BluRay.REMUX.HEVC-Group", "", [], True),
+        ("UHD", "Movie 2024 UHD BluRay", "画质优于 1080p 版本", [], True),
+        ("UHD", "Movie 2024 1080p UHD BluRay", "另有 2160p 版本", [], False),
+        ("UHD", "Movie 2024 BluRay", "对比 1080p 版本", ["UHD"], True),
         ("UHD", "Dune.2024.UHD.BluRay.BD100-Group", "双碟原盘 含1080p花絮盘", [], True),
         ("UHD", "Movie.2024.2160p.UHDBD.HEVC-Group", "", [], True),
         ("UHD", "NHK.2024.2160p.UHDTV.HLG.H265-Group", "", [], True),
@@ -166,6 +180,7 @@ def test_builtin_hdr_rule_matches_hdr_vivid_release():
         ("UHD", "National Treasure 2004 1080p UHD BluRay DoVi HDR10 x265 DDP 7.1 Atmos-PTer", "", [], False),
         ("UHD", "Breaking Bad S01 1080p BluRay DTS-HD MA5.1 H264-BluHD", "", [], False),
         ("UHD", "Breaking Bad S01 BluRay H264-BluHD", "", [], False),
+        ("UHD", "Movie.2024.BluRay-Group.UHDTeam", "", [], False),
         ("UHD", "The Hobbit 2014 BluRay 2160p x265 DoVi mUHD-FRDS", "", [], False),
     ],
 )
