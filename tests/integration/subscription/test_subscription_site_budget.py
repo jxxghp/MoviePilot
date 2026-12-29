@@ -887,7 +887,7 @@ def test_search_provider_logs_site_budget_release_failure(monkeypatch):
 
 def test_retry_provider_only_searches_pending_enabled_sites(monkeypatch):
     """
-    恢复时不重搜成功站点和插件源，也不重新启用已经移除的站点。
+    恢复时只重搜未完成的 PT 站点，但插件源不受站点 pending 预算过滤。
     """
     from unittest.mock import Mock
 
@@ -902,7 +902,7 @@ def test_retry_provider_only_searches_pending_enabled_sites(monkeypatch):
     chain._torrent_type = lambda *_args: None
     chain._torrent_keyword = lambda *_args: "movie"
     chain._build_search_pages = lambda _page: [0]
-    chain.search_plugin_torrents = Mock(return_value=[])
+    chain.search_plugin_torrents = Mock(return_value=["plugin-result"])
     captured = []
 
     def collect(**kwargs):
@@ -914,9 +914,11 @@ def test_retry_provider_only_searches_pending_enabled_sites(monkeypatch):
 
     monkeypatch.setattr(SearchProviderOwner, "_collect_sync_site_results", lambda _self, **kwargs: collect(**kwargs))
     monkeypatch.setattr("app.chain.search.provider.ProgressHelper", Mock())
-    SearchProviderOwner._search_all_sites(chain, keyword="movie", sites=[1, 2])
+    result = SearchProviderOwner._search_all_sites(chain, keyword="movie", sites=[1, 2])
+
     assert captured == [2]
-    chain.search_plugin_torrents.assert_not_called()
+    chain.search_plugin_torrents.assert_called_once_with(keyword="movie", mtype=None, page=0)
+    assert result == ["plugin-result"]
 
 
 def test_deferral_reports_cooldown_separately_from_busy():

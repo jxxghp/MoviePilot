@@ -253,7 +253,7 @@ def test_due_search_restores_healthy_sites_while_ordinary_resume_keeps_scope(
     tmp_path, monkeypatch, scheduled_interval,
 ):
     """
-    到期轮次恢复完整站点和插件源，普通合并仍只补查未完成的站点。
+    到期轮次恢复完整站点，普通合并只补查未完成的站点；插件源不受站点恢复范围限制。
     """
     subscribe = replace(
         _subscribe(91),
@@ -305,7 +305,7 @@ def test_due_search_restores_healthy_sites_while_ordinary_resume_keeps_scope(
 
     assert scopes == [(scheduled_interval is None, first.task_id)]
     assert searched_sites == ([1, 9] if scheduled_interval else [9])
-    assert searchchain.search_plugin_torrents.call_count == (1 if scheduled_interval else 0)
+    assert searchchain.search_plugin_torrents.call_count == 1
     assert queue.get_batch(original.batch.batch_id).state == "completed"
 
 
