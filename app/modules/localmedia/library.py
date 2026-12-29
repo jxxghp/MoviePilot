@@ -2258,10 +2258,10 @@ class LocalCatalog:
                         continue
                 self._scans[folder.id] = scan
                 ready.append(folder)
-            except OSError as err:
-                logger.warning(
-                    f"本地媒体库准备分库失败，已跳过 {folder.id} ({folder.storage}:{folder.root}): {err}"
-                )
+            except OSError as exc:
+                # 远端错误文本可能包含完整路径或临时签名地址，仅记录可定位分库的标识和错误类型。
+                logger.warning("本地媒体库分库 %s（%s）读取失败，跳过索引并保留旧记录（%s）",
+                               folder.id, folder.storage_type or "local", type(exc).__name__)
                 continue
         return ready
 

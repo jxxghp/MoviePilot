@@ -30,6 +30,9 @@ from app.schemas.types import StorageSchema
 
 _T = TypeVar("_T")
 
+# 开放接口签发的文件直链要求使用签发时的客户端标识取流。
+_U115_USER_AGENT = "W115Storage/2.0"
+
 # 上传初始化的 preid 取文件前 128 MiB 的 SHA1。
 U115_UPLOAD_PREID_BYTES = 128 * 1024 * 1024
 # 上传校验摘要不用于安全场景，允许在 FIPS 等受限环境中使用 SHA1。
@@ -567,7 +570,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
         """
         self._request_utils.update_headers(
             {
-                "User-Agent": "W115Storage/2.0",
+                "User-Agent": _U115_USER_AGENT,
                 "Accept-Encoding": "gzip, deflate",
                 "Content-Type": "application/x-www-form-urlencoded",
             }
@@ -1934,31 +1937,12 @@ class U115Pan(StorageBase, metaclass=Singleton):
             return "confirmed"
         return "pending" if remote_size == 0 else "mismatch"
 
-    def _resolve_stream_user_agent(self) -> str:
-        """
-        返回与 /open/ufile/downurl 签链会话一致的 User-Agent。
-        """
-        get_user_agent = getattr(self._request_utils, "get_user_agent", None)
-        if callable(get_user_agent):
-            ua = get_user_agent()
-            if ua:
-                return str(ua)
-        get_headers = getattr(self._request_utils, "get_headers", None)
-        headers = get_headers() if callable(get_headers) else getattr(self._request_utils, "_headers", None)
-        if isinstance(headers, dict):
-            for key, value in headers.items():
-                if str(key).lower() == "user-agent" and value is not None:
-                    text = str(value).strip()
-                    if text:
-                        return text
-        ua = getattr(self._request_utils, "_ua", None)
-        if ua:
-            return str(ua)
-        return str(get_runtime_setting("NORMAL_USER_AGENT"))
-
     def get_stream_url(self, fileitem: _SchemaFileItem) -> Optional[Tuple[str, dict[str, str]]]:
         """
-        返回 115 网盘文件的直链与请求头，用于 HTTP Range 渐进式流媒体代理。
+        返回 115 网盘直链及签发时的客户端标识，供附属文件读取和 HTTP Range 代理使用。
+
+        :param fileitem: 已确认来源的文件项，缺少提取码时查询文件详情
+        :return: 直链和取流请求头，无法签发时为空
         """
         if not fileitem.path:
             return None
@@ -1976,7 +1960,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
         download_url = list(download_info.values())[0].get("url", {}).get("url")
         if not download_url:
             return None
-        return str(download_url), {"User-Agent": self._resolve_stream_user_agent()}
+        return str(download_url), {"User-Agent": _U115_USER_AGENT}
 
     def download(self, fileitem: _SchemaFileItem, path: Optional[Path] = None) -> Optional[Path]:
         """

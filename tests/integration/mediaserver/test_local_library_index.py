@@ -542,16 +542,23 @@ def test_remote_directory_point_read_and_publication(catalog: SimpleNamespace,
 def test_prepare_folders_logs_warning_on_oserror(catalog: SimpleNamespace,
                                                  monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    分库扫描抛出 OSError 时应记录告警日志后再跳过，避免远端存储故障静默归零。
+    分库扫描失败时输出可定位的告警，避免记录根目录和错误中的临时签名地址。
+
+    :param catalog: 隔离的媒体目录和成员配置
+    :param monkeypatch: 模拟远端故障并捕获告警
     """
-    warnings: list[str] = []
-    monkeypatch.setattr(library.logger, "warning", lambda message, *_a, **_kw: warnings.append(str(message)))
-    monkeypatch.setattr(files, "folder_tree", Mock(side_effect=OSError("存储附属文件不可用")))
-    folder = files.LocalFolder(id="u115-movies", name="115电影", root=catalog.root, storage="u115", storage_type="u115")
+    warning = Mock()
+    monkeypatch.setattr(library, "logger", SimpleNamespace(warning=warning))
+    error = OSError("https://cdn.example/movie.nfo?token=secret")
+    monkeypatch.setattr(files, "folder_tree", Mock(side_effect=error))
+    folder = files.LocalFolder(id="u115-movies", name="115电影", root=catalog.root, storage="cloud", storage_type="u115")
     scope = library.MediaLibraryScope(member=catalog.first, background=False, refresh=True)
     session = library.LocalCatalog(scope)
     session.folders = [folder]
 
     assert session._prepare_folders() == []
-    assert len(warnings) == 1
-    assert "u115-movies" in warnings[0] and "存储附属文件不可用" in warnings[0]
+    warning.assert_called_once()
+    message, *args = warning.call_args.args
+    logged = message % tuple(args)
+    assert folder.id in logged and "OSError" in logged and "u115" in args
+    assert "secret" not in logged and str(folder.root) not in logged
