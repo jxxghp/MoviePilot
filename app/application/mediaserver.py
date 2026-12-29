@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import batched
 from pathlib import Path
 from typing import Any, Optional, Protocol, Union
 
@@ -117,13 +118,12 @@ def build_media_server_browse_index(
     """
     entries: dict[str, MediaServerBrowseIndexEntry] = {}
     include_music = music_enabled()
-    for page in pages:
-        visible = [
-            row for row in page
-            if row.item_id and row.title and (include_music or row.item_type.casefold() not in _BROWSE_MUSIC_TYPES)
-        ]
-        if not visible:
-            continue
+    # 本地查询可能一次交付全部名称。保留原始偏移，为服务器参数预留数据库绑定变量。
+    batches = (batch for page in pages for batch in batched(
+        (row for row in page if row.item_id and row.title
+         and (include_music or row.item_type.casefold() not in _BROWSE_MUSIC_TYPES)), 500,
+    ))
+    for visible in batches:
         cached = read_initials([row.item_id for row in visible])
         for row in visible:
             known = cached.get(row.item_id)

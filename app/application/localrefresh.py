@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable
 from contextvars import Context
 from pathlib import Path
 from threading import Event, Lock
+from time import monotonic
 from time import time as timestamp
 from typing import Optional
 
@@ -42,6 +43,7 @@ class LocalRefreshQueue:
         self._lock = Lock()
         self._stop_event = Event()
         self._paths: set[LibraryChangePath] = set()
+        self._queued_at: Optional[float] = None
         self._running = False
         self._closed = False
 
@@ -54,6 +56,7 @@ class LocalRefreshQueue:
             self._stop_event.set()
             self._paths.clear()
             self._requested.clear()
+            self._queued_at = None
 
     def is_stop_requested(self) -> bool:
         """返回当前扫描批次是否已被请求停止。"""
@@ -71,6 +74,7 @@ class LocalRefreshQueue:
             self._stop_event.set()
             self._paths.clear()
             self._requested.clear()
+            self._queued_at = None
             if self._running or self.status.state in ("queued", "running"):
                 self.status = LocalScanStatus(
                     state="stopped",
@@ -104,6 +108,8 @@ class LocalRefreshQueue:
             if not self._running:
                 self._stop_event.clear()
             self._requested.add(library_id)
+            if self._queued_at is None:
+                self._queued_at = monotonic()
             if not self._running or self._stop_event.is_set() or self.status.state == "queued":
                 target = library_id if len(self._requested) == 1 else None
                 self.status = LocalScanStatus(state="queued", library_id=target, updated_at=int(timestamp()))
@@ -144,6 +150,8 @@ class LocalRefreshQueue:
                 path = entry if isinstance(entry, Path) else entry[1]
                 if path.is_absolute() and ".." not in path.parts:
                     self._paths.add(entry)
+            if self._paths and self._queued_at is None:
+                self._queued_at = monotonic()
         self._schedule()
 
     def _schedule(self) -> None:
@@ -178,11 +186,13 @@ class LocalRefreshQueue:
                 self._stop_event.clear()
                 paths, self._paths = self._paths, set()
                 requests, self._requested = self._requested, set()
+                queued_at, self._queued_at = self._queued_at, None
             # 入队后总开关可能已关闭，不执行积压的刷新或旧目录的增量任务。
             if not self._enabled():
                 self.status = LocalScanStatus()
                 retries = 0
                 continue
+            started = monotonic()
             try:
                 if requests and self._scan:
                     targets: list[Optional[str]] = [None] if None in requests else sorted(requests, key=str)
@@ -201,9 +211,14 @@ class LocalRefreshQueue:
                     if retries < 2 and not self._closed and not self._stop_event.is_set():
                         self._paths.update(paths)
                         self._requested.update(requests)
+                        self._queued_at = queued_at
                         retries += 1
                     else:
                         retries = 0
+            finally:
+                logger.debug("本地媒体库刷新批次，路径数 %d，扫描请求 %d，等待 %.3f 秒，执行 %.3f 秒",
+                             len(paths), len(requests), started - queued_at if queued_at is not None else 0,
+                             monotonic() - started)
             with self._lock:
                 if not (self._paths or self._requested):
                     self._running = False

@@ -185,6 +185,19 @@ def browse_index_chain(monkeypatch: pytest.MonkeyPatch) -> MediaServerChain:
     return chain
 
 
+def test_large_browse_index_limits_query_parameters() -> None:
+    """
+    同一批输入跨多个 SQL 查询仍保留首次命中位置，不为缺少标题的条目查库。
+    """
+    names = [MediaServerBrowseName(i, str(i), "Alpha", "Movie") for i in range(1200)]
+    names[499] = MediaServerBrowseName(499, "skip", "", "Movie")
+    names[-1] = MediaServerBrowseName(1199, "last", "Beta", "Movie")
+    read = Mock(return_value={})
+    result = build_media_server_browse_index([names], read)
+    assert [(entry.letter, entry.offset) for entry in result.entries] == [("A", 0), ("B", 1199)]
+    assert [len(call.args[0]) for call in read.call_args_list] == [500, 500, 199]
+
+
 def test_chain_browse_index_caches_only_the_current_binding_and_filters(
     browse_index_chain: MediaServerChain,
 ) -> None:

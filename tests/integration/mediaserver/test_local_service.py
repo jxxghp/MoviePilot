@@ -1578,18 +1578,26 @@ def test_independent_delivery_to_resume(standalone: SimpleNamespace, monkeypatch
 
 
 def test_scheduled_index_keeps_new_events(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
-    """扫描时新到达的整理事件合并为一次增量刷新，不会变成第二轮全扫。"""
+    """
+    扫描时新到达的整理事件合并为一次增量刷新，排队耗时从第一次事件开始计算。
+    """
     from app.application import localrefresh
 
     jobs = []
     changed = standalone.shows / "Series.S01E02.mkv"
     refresh = Mock()
     queue = localrefresh.LocalRefreshQueue(refresh, files.settings_present, standalone.chain.sync_local)
+    clock = iter([1.0, 3.0, 3.5])
+    trace = Mock()
+    monkeypatch.setattr(localrefresh, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(localrefresh, "logger", trace)
     monkeypatch.setattr(localrefresh, "ThreadHelper", lambda: SimpleNamespace(submit=jobs.append))
     monkeypatch.setattr(localrefresh, "time", SimpleNamespace(sleep=lambda _: None))
 
     def scan() -> None:
-        """模拟校准期间到达两个相同事件和一次到期时钟。"""
+        """
+        模拟校准期间到达两个相同事件和一次到期时钟。
+        """
         queue.request([changed])
         queue.request([changed])
         assert not jobs and not queue.run_scheduled(scan)
@@ -1597,6 +1605,7 @@ def test_scheduled_index_keeps_new_events(standalone: SimpleNamespace, monkeypat
     assert queue.run_scheduled(scan) and len(jobs) == 1
     jobs.pop()()
     refresh.assert_called_once_with({changed})
+    assert trace.debug.call_args.args[1:] == (1, 0, 2.0, 0.5)
     standalone.config.write_text("[]")
     assert not standalone.chain.local_index_enabled()
 

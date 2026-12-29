@@ -6,6 +6,7 @@ import hashlib
 import threading
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 from typing import Any, Callable, ContextManager, Dict, Generator, Iterable, List, Optional, Tuple, Union, cast
 
 from app.application.mediaserver import (
@@ -1528,6 +1529,7 @@ class MediaServerChain(ChainBase):
         if is_local_scan_stopped():
             raise LocalScanStopped()
         scope.progress = progress_callback
+        started = monotonic()
         progress_callback(value=0, text="正在检查本地媒体目录")
         libraries = self.run_module_strict(
             "mediaserver_librarys", server=LOCAL_MEDIA_SERVER, username=None, hidden=True,
@@ -1571,8 +1573,13 @@ class MediaServerChain(ChainBase):
         # 全量扫描中途掉盘也必须缩小替换范围，否则空结果会清理离线库的条目和指纹。
         selected = set(revisions) if library_id or skipped else None
         items = [item for item in rows.values() if item.library in revisions]
+        prepared = monotonic()
         changed, removed = self.media_server_repository.replace_local(items, selected, revisions)
+        committed = monotonic()
         scope.catalog.publish(revisions)
+        logger.debug("本地媒体库索引，分库 %d，作品 %d，变更 %d，移除 %d，跳过 %d，准备 %.3f 秒，写库 %.3f 秒，发布 %.3f 秒",
+                     len(revisions), len(items), changed, removed, skipped, prepared - started,
+                     committed - prepared, monotonic() - committed)
         return changed, removed, skipped
 
     def sync(
