@@ -90,6 +90,40 @@ def test_builtin_hdr_rule_matches_hdr_vivid_release():
     assert torrent.pri_order == 100
 
 
+@pytest.mark.parametrize(
+    ("rule_name", "title", "description", "labels", "expected"),
+    [
+        ("HDR", "Babylon 2022 UHD BluRay 2160p x265 10bit HDR-BeiTai", "", [], True),
+        ("HDR", "Loki S01 UHD BluRay 2160p DV HEVC REMUX-FraMeSToR", "", ["HDR"], True),
+        ("HDR", "Blue Planet III S01 2026 2160p WEB-DL HLG H.265-COLAWEB", "", [], True),
+        ("HDR", "Show S01E01 2026 2160p WEB-DL H265 DV DDP5.1-ADWeb", "第22/27集为HDR版", [], False),
+        ("HDR", "Movie 2026 1080p HDRip x264-Group", "", [], False),
+        ("DOLBY", "Dune Part Two 2024 UHD BluRay REMUX HEVC 2160p DV-FraMeSToR", "", [], True),
+        ("DOLBY", "Movie 2026 DVDRip x264-Group", "", [], False),
+        ("3D", "Movie 2026 2160p 3D Blu-ray HEVC-Group", "", [], True),
+        ("3D", "Gu An 2026 S01E24 2160p WEB-DL H265-UBWEB", "一斩苍穹3D动画版", [], False),
+        ("3D", "Movie 2026 2160p WEB-DL-Group", "3D国漫版", [], False),
+        ("4K", "The Mask 1994 BluRay 1080p x265-UBits", "美版4K修复原盘 BD压制", [], False),
+        ("4K", "Leon 1994 2160p BluRay Remastered-Group", "4K修复版", [], True),
+        ("UHD", "National Treasure 2004 1080p UHD BluRay DoVi HDR10-PTer", "", [], False),
+        ("UHD", "Movie 2026 2160p UHD BluRay HEVC-Group", "", [], True),
+        ("UHD", "Breaking Bad S01 1080p BluRay H264-BluHD", "", [], False),
+    ],
+)
+def test_builtin_media_rules_match_real_world_boundaries(
+    rule_name, title, description, labels, expected
+):
+    """
+    内置 HDR/DV/3D/4K/UHD 规则应兼容连字符、标签末尾、中文备注和修复版描述。
+    """
+    module = _build_filter_module(rule_name, BUILTIN_RULE_SET)
+    torrent = TorrentInfo(title=title, description=description, labels=labels)
+
+    filtered = module.filter_torrents(rule_groups=["test"], torrent_list=[torrent])
+
+    assert bool(filtered) is expected
+
+
 def test_builtin_cnsub_rule_ignores_trailing_file_size_unit():
     """
     内置 CNSUB 规则不应把标题末尾文件大小单位 GB 当成字幕标记。

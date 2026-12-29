@@ -949,7 +949,10 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     # 4K 超高清分辨率
     "4K": {
         "include": [r"4k|2160p|x2160"],
-        "exclude": [],
+        # “4K 修复/重制”通常描述母盘来源，不代表成品为 2160p；存在明确 2160p 时仍按 4K 命中。
+        "exclude": [
+            r"(?s)^(?!.*2160p).*4k\s*(?:修复|remaster(?:ed)?|restored?|sdr)"
+        ],
         "conflict_groups": ["resolution"],
     },
     # 1080P 全高清分辨率
@@ -994,8 +997,9 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 超高清蓝光来源
     "UHD": {
-        "include": [r"UHD|UltraHD"],
-        "exclude": [],
+        "include": [r"(?<![A-Za-z0-9])(?:UHD|UltraHD)(?![A-Za-z0-9])"],
+        # 1080p UHD 压制不是 4K UHD 成品；同时存在 2160p 时不排除。
+        "exclude": [r"(?s)^(?!.*2160p).*1080[pi]"],
     },
     # H.265 视频编码
     "H265": {
@@ -1009,7 +1013,10 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 杜比视界
     "DOLBY": {
-        "include": [r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+|杜比视界"],
+        "include": [
+            r"Dolby[\s.]+Vision|DOVI|"
+            r"(?<![A-Za-z0-9\u4e00-\u9fff])DV(?![A-Za-z0-9\u4e00-\u9fff])|杜比视界"
+        ],
         "exclude": [],
     },
     # 杜比全景声
@@ -1019,7 +1026,10 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 高动态范围图像
     "HDR": {
-        "include": [r"[\s.]+HDR[\s.]+|HDR10|HDR10\+|HDRVivid"],
+        "include": [
+            r"(?<![A-Za-z0-9\u4e00-\u9fff])HDR(?![A-Za-z0-9\u4e00-\u9fff])|"
+            r"HDR10\+?|HDRVivid|HLG"
+        ],
         "exclude": [],
     },
     # 标准动态范围图像
@@ -1061,8 +1071,8 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 立体视频
     "3D": {
-        "include": [r"3D"],
-        "exclude": [],
+        "include": [r"(?<![A-Za-z0-9])3D(?![A-Za-z0-9])"],
+        "exclude": [r"3D[动動][画畫]|3D[国國]漫"],
     },
     # Hi-Res 无损音频
     "HIRES": {
