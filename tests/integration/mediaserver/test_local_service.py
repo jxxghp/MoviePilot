@@ -2409,3 +2409,85 @@ def test_smb_compatibility_playback(stored_library: SimpleNamespace, monkeypatch
         assert not enable("nas-a", 7, False)
         assert client.get(last).status_code == 404
         render.assert_called_once()
+
+
+def test_committed_subscriptions_and_dashboard_do_not_load_full_view(standalone: SimpleNamespace,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    重启后的订阅与仪表板使用同一代查询表。同源编号、跨源同名及季集结果与原逻辑一致。
+    """
+    state = standalone
+    assert state.chain.sync_local() == (2, 0)
+    _restart_library(state, monkeypatch)
+    monkeypatch.setattr(library, "managed_local_scan", lambda: True)
+    indexes = [library._folder_index(folder) for folder in files.library_settings({}).folders]
+    for index in indexes:
+        index.restore(files.folder_tree(index._folder))
+    creates = Mock(side_effect=AssertionError("热路径不应建立完整成员视图"))
+    read = Mock(wraps=library._CardPages._cache)
+    monkeypatch.setattr(library.LocalLibrary, "__init__", creates)
+    monkeypatch.setattr(library._CardPages, "_cache", lambda *args: read(*args))
+    with mediaserver.media_library_scope(background=True):
+        catalog = state.module.get_instance()
+        existing = catalog.exists(state.tv)
+        assert existing.seasons == {1: [1, 3]}
+        assert catalog.statistic().episode_count == 2
+        assert catalog.exists(state.film).type == MediaType.MOVIE
+    reads = read.call_count
+    assert reads > 0
+    with mediaserver.media_library_scope(background=True):
+        catalog = state.module.get_instance()
+        conflicting = MediaInfo(type=MediaType.MOVIE, title="电影甲", year="2024", media_source=MediaSource.TMDB,
+                                media_id="999")
+        fallback = MediaInfo(type=MediaType.MOVIE, title="电影甲", year="2024", media_source=MediaSource.Douban,
+                             media_id="999")
+        assert catalog.exists(conflicting) is None
+        assert catalog.exists(fallback).itemid == catalog.exists(state.film).itemid
+        assert catalog.statistic().movie_count == 1
+    assert read.call_count == reads
+    creates.assert_not_called()
+
+
+def test_compact_browse_fallback_matches_authorized_results(standalone: SimpleNamespace,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    在无 SQL 页时核对风格、观看状态、总数、名称位置、壁纸和跨分库合并，禁止装载无关卡片。
+    """
+    state = standalone
+    monkeypatch.setattr(library, "_CARD_BLOCK", 1)
+    configuration = json.loads(state.config.read_text())
+    for row in configuration:
+        row.update(users=[7], merge_group="test_merge")
+    state.config.write_text(json.dumps(configuration))
+    (state.root / "Film.nfo").write_text("<movie><title>电影甲</title><tmdbid>91</tmdbid><genre>Drama</genre></movie>")
+    (state.root / "Film-poster.jpg").touch()
+    for number in range(32):
+        (state.shows / f"Other{number:02d}.mp4").touch()
+    (state.shows / "Film.mp4").touch()
+    (state.shows / "Film.nfo").write_text("<movie><title>同作品其他版本</title><tmdbid>91</tmdbid></movie>")
+    assert state.chain.sync_local() == (34, 0)
+    _restart_library(state, monkeypatch)
+    user = TokenPayload(sub=7, username="viewer")
+    view = library.LocalLibrary(user)
+    first = next(row for row in view.items.values() if row.title == "电影甲")
+    view.mark_played(first.item_id, True)
+    expected = library.LocalLibrary(user)
+    query = dict(library_id="b", genre="Drama", played_filter="played", sort_by="name")
+    expected_page = expected.browse(offset=0, limit=1, **query)
+    assert expected_page.total_count == 1 and expected_page.items[0].title == "电影甲"
+    names = library.media.MediaServerBrowseIndexQuery(server=library.SERVER, library_id="b", played_filter="unplayed")
+    expected_names = expected.browse_names(names)
+    folders = files.member_folders(user.sub)[1]
+    for folder in folders:
+        library._folder_index(folder).published(()).pages.summary()
+    load = Mock(side_effect=AssertionError("浏览回退不应装载全库"))
+    monkeypatch.setattr(library.LocalLibrary, "_load", load)
+    read = Mock(wraps=library._CardPages._cache)
+    monkeypatch.setattr(library._CardPages, "_cache", lambda *args: read(*args))
+    view = library.LocalLibrary(user, deferred=True)
+    assert view.browse_names(names) == expected_names
+    assert read.call_count == 0
+    assert view.browse_items(start_index=0, limit=1, **query) == expected_page
+    assert read.call_count == 2
+    assert library.LocalLibrary(user, history=False, deferred=True).wallpapers(1) == expected.wallpapers(1)
+    load.assert_not_called()

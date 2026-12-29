@@ -533,7 +533,7 @@ class LocalMediaAccess:
         """
         整剧与单季共用当前成员授权后的季集映射，保留特别篇。
         """
-        rows: dict[int, dict[int, str]] = self._read().episodes_map(item_id)
+        rows: dict[int, dict[int, str]] = self._read(item_id).episodes_map(item_id)
         return rows if season is None else {season: rows.get(season, {})}
 
     def latest(self, count: int | None, page: int | None) -> list[media.MediaServerPlayItem]:

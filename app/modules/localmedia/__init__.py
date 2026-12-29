@@ -143,7 +143,7 @@ class LocalMediaModule(_ModuleBase):
         if any(credentials.get(key) for key in ("username", "user_token", "remote_user_id")):
             return None
         return LocalLibrary(scope.member, item_id, history=history, overview=overview, resume_limit=resume_limit,
-                            page_reader=scope.page_reader if paged else None)
+                            deferred=paged, page_reader=scope.page_reader if paged else None)
 
     def mediaserver_browse_items(self, server: str, *, start_index: int = 0, limit: int = 30,
                                  **options: Any) -> MediaServerBrowsePage | None:
@@ -169,7 +169,7 @@ class LocalMediaModule(_ModuleBase):
         :param options: 可选远端账号参数
         :return: 已过滤的有序条目名称
         """
-        view = self._member_view(server, options)
+        view = self._member_view(server, options, paged=True)
         return [view.browse_names(query)] if view else None
 
     def mediaserver_filter_options(self, server: str, *, library_id: str | None = None,
@@ -370,7 +370,7 @@ class LocalMediaModule(_ModuleBase):
         """
         标准搜索与成员浏览共享条目范围及媒体类型过滤。
         """
-        if view := self._member_view(server, {}):
+        if view := self._member_view(server, {}, paged=True):
             return view.search_library(keyword, types, limit, library_id=library_id)
         catalog = self.get_instance(server)
         return catalog.view.search_library(keyword, types, limit, library_id=library_id) if catalog else None
@@ -385,8 +385,8 @@ class LocalMediaModule(_ModuleBase):
         scope = current_library_scope()
         if not scope or not scope.member or username:
             return None
-        catalog = self.get_instance(server)
-        return catalog.view.wallpapers(count or 10) if catalog else None
+        view = self._member_view(server, {}, history=False, paged=True)
+        return view.wallpapers(count or 10) if view else None
 
     def mediaserver_refresh_items(self, items: list[RefreshMediaItem]) -> None:
         """
@@ -433,14 +433,15 @@ class LocalMediaModule(_ModuleBase):
         :param user: 已核验的本机成员
         :param server: 客户端明确指定的服务名
         :param legacy_item: 未携带服务名的旧链接中的条目编号
-        :param children: 是否还需加载子项以供选集
+        :param children: 保留历史选集调用参数；目标视图已包含子项
         :return: 是否归本模块处理及可供当前请求复用的视图
         """
+        del children
         if server:
             return server == SERVER, None
         if not legacy_item or not getattr(user, "sub", None):
             return False, None
-        view = LocalLibrary(user, None if children else legacy_item, history=False)
+        view = LocalLibrary(user, legacy_item, history=False)
         if view.aliases.get(legacy_item, legacy_item) in view.items:
             return True, view
         return False, None

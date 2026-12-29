@@ -486,3 +486,54 @@ def test_index_cache_only_reads_requested_blocks(catalog: SimpleNamespace, monke
     assert page.total_count == 9 and len(requested) == 1 and page.items[0].title == original
     assert requested[0].write(b"[]")
     assert library.LocalLibrary(catalog.second, key, history=False).items[key].title == original
+
+
+def test_remote_directory_point_read_and_publication(catalog: SimpleNamespace,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    旧目录可按路径读取。迁移后点读只打开目标块，未提交的变更和丢失分块均不能授权 STRM。
+    """
+    root = catalog.root
+    stamp = (0, 1, 2, 3, 4)
+    branches = tuple(root / f"folder-{i}" for i in range(64))
+    target = branches[-1]
+    clip = target / "Film.mp4"
+    entries = {path: files.DirectorySnapshot(stamp, (), {path / "Film.mp4": 2},
+                                             {"Film.zh.srt": stamp}, {"Film.nfo": {"title": "测试"}})
+               for path in branches}
+    entries[root] = files.DirectorySnapshot(stamp, branches, {}, {}, {})
+    legacy = files._DirectoryState(root, "fixture")
+    legacy.publish(entries)
+    legacy.release()
+    state = files._DirectoryState(root, "fixture", partitioned=True)
+    state.resume(legacy.checkpoint())
+    assert state.select({target}) == {target: entries[target]}
+    assert state.select(set(branches[::8])) == {key: entries[key] for key in branches[::8]}
+
+    candidate = state.stage()
+    candidate.publish(entries)
+    candidate.release()
+    cold = files._DirectoryState(root, "fixture", partitioned=True)
+    cold.resume(candidate.checkpoint())
+    restored = cold.restore()
+    assert restored == entries
+    read = Mock(wraps=files.IndexCache.read)
+    monkeypatch.setattr(files.IndexCache, "read", lambda cache: read(cache))
+    folder = files.LocalFolder(id="remote", name="测试", root=root, storage="nas", storage_type="smb")
+    monkeypatch.setattr(files, "folder_tree", lambda _: cold)
+    assert files.storage_contains(folder, clip)
+    assert read.call_count == 1
+    assert not files.storage_contains(folder, target / "missing.mp4")
+    assert not files.storage_contains(folder, root / ".." / "unexpected.mp4")
+    assert files.storage_sidecars(folder, clip) == [target / "Film.zh.srt"]
+    changed = {**entries, target: files.DirectorySnapshot(stamp, (), {}, {}, {})}
+    pending = cold.stage()
+    pending.publish(changed)
+    pending.release()
+    assert files.storage_contains(folder, clip)
+    assert pending.select({target}) == {target: changed[target]}
+    prefix = files.identity(str(target))[:2]
+    slot, _ = cold._parts[prefix]
+    assert cold._part(prefix, slot).write(b"{}")
+    assert not files.storage_contains(folder, clip)
+    assert not files.storage_sidecars(folder, clip)
