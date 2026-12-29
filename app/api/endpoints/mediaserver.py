@@ -1580,14 +1580,17 @@ def stream_chapter_image(
     图片由客户端图片加载器直接请求，因此复用资源 Cookie 鉴权，与 `/system/img` 保持一致。
 
     :param itemid: 媒体服务器条目标识
-    :param index: 章节在媒体服务器中的图片索引
+    :param index: 章节图片索引，本地库用负数表示作品图片或分库封面
     :param request: 当前请求
     :param server: 可选媒体服务器配置名，精确绑定搜索结果来源
     :param userinfo: 已验证的资源令牌
     :return: 章节缩略图流式响应
     :raises HTTPException: 章节缩略图不存在时返回 404
     """
-    return _media_access(server, userinfo).stream(itemid).preview(request, itemid, index)
+    access = _media_access(server, userinfo)
+    if isinstance(access, LocalMediaAccess) and index == access.cover_index:
+        return access.cover(itemid)
+    return access.stream(itemid).preview(request, itemid, index)
 
 
 @router.get(

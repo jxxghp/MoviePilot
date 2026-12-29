@@ -1564,7 +1564,8 @@ class LocalLibrary:
             result.append(media.MediaServerLibrary(
                 id=folder.id, item_id=folder.id, server=SERVER, server_type=_TYPE,
                 name=folder.name, type="mixed", item_count=None if folder.id in self._index_states else count,
-                index_state=self._index_states.get(folder.id), image_list=posters,
+                index_state=self._index_states.get(folder.id),
+                image=files.library_cover_url(folder.cover_id), image_list=posters,
             ))
         return result
 

@@ -447,6 +447,7 @@ class LocalMediaAccess:
     name = SERVER
     kind = _TYPE
     filter_favorites = True
+    cover_index = files.COVER_INDEX
 
     def __init__(self, user: TokenPayload, view: Any = None) -> None:
         """
@@ -490,6 +491,15 @@ class LocalMediaAccess:
         chain = MediaServerChain()
         with _media_item_response(), chain.member_scope(self.user, paged=paged):
             yield chain, {}
+
+    def cover(self, cover_id: str) -> StreamingResponse:
+        """
+        只为当前成员返回已授权的分库封面，禁止共用代理缓存。
+        """
+        data = files.library_cover(cover_id, self.user.sub, self.user.super_user is True)
+        if not data:
+            raise HTTPException(404, "媒体库封面不可用")
+        return StreamingResponse(iter([data]), media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
     def stream(self, item_id: str, *, history: bool = False) -> LocalStream:
         """

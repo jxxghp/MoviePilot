@@ -2,6 +2,7 @@
 本地媒体库只读目录、元数据探测及按需兼容流。只接受部署者显式提供的根目录。
 """
 
+import base64
 import hashlib
 import json
 import math
@@ -11,19 +12,22 @@ import shutil
 import subprocess
 import time
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from copy import copy
 from dataclasses import dataclass
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from stat import S_ISDIR
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import BoundedSemaphore, Lock, RLock
 from typing import Any, Literal, Optional, Self, cast
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from lxml import etree
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from PIL import Image, ImageOps
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, computed_field
 from pydantic_core import from_json, to_json
 
 from app.adapters.cache.localmedia import IndexCache
@@ -38,7 +42,13 @@ from app.runtime.execution import OwnedThreadPoolExecutor, submit_with_context
 from app.runtime.settings import get_runtime_setting
 from app.schemas.file import FileItem
 from app.schemas.media import normalize_media_source
-from app.schemas.mediaserver import LocalScanStatus, MediaServerChapter, MediaServerMediaSource, MediaServerMediaStream
+from app.schemas.mediaserver import (
+    LOCAL_MEDIA_SERVER,
+    LocalScanStatus,
+    MediaServerChapter,
+    MediaServerMediaSource,
+    MediaServerMediaStream,
+)
 from app.schemas.types import MediaSource
 
 _VIDEO = frozenset({".mp4", ".mkv", ".m4v", ".mov", ".avi", ".webm", ".mts", ".m2ts", ".ts", ".iso", ".strm"})
@@ -54,6 +64,9 @@ _INPUT = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm
 # 仅供内部生成的临时回环地址使用，禁用代理和本机文件协议。
 _SMB_INPUT = ["-protocol_whitelist", "http,tcp", "-http_proxy", "", *_INPUT[2:]]
 SEGMENT_SECONDS = 6
+_COVER_BYTES = 5 * 1024 * 1024
+# 本地图片负索引中，前三项留给作品海报、背景和剧照。
+COVER_INDEX = -4
 
 
 class LocalFolder(BaseModel):
@@ -70,6 +83,14 @@ class LocalFolder(BaseModel):
     merge_group: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,48}$", description="共享 TMDB 身份的库组")
     convert: bool = Field(default=False, description="是否允许按需生成兼容流")
     allowed_ratings: dict[int, list[str]] = Field(default_factory=dict, description="按成员编号指定允许观看的 NFO 分级")
+    cover_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$", description="上传封面的服务端随机标识")
+
+    @computed_field(description="当前分库可用的同源封面地址")
+    def cover_url(self) -> str | None:
+        """
+        设置页复用成员浏览接口的封面地址，响应中不内联图片内容。
+        """
+        return library_cover_url(self.cover_id)
 
     @property
     def remote(self) -> StorageDirectory | None:
@@ -118,6 +139,8 @@ class LibraryChange(BaseModel):
     id: str = Field(default="", description="已有库的固定标识，新增时留空")
     name: str = Field(default="", max_length=100, description="用户可见的库名")
     root: str = Field(default="", description="存储内绝对路径")
+    cover_data: str | None = Field(default=None, repr=False, max_length=4 * ((_COVER_BYTES + 2) // 3),
+                                   description="保存时上传的 Base64 图片，空串移除，省略保留")
     storage: str | None = Field(default=None, min_length=1, description="省略时沿用已有存储，新目录默认为本地")
     merge_group: str = Field(default="", description="按 TMDB 编号合并版本的库组")
     convert: StrictBool = Field(default=False, description="是否允许按需转换")
@@ -227,6 +250,7 @@ def _changed_folder(change: LibraryChange, others: list[LocalFolder], members: d
                for uid, values in change.allowed_ratings.items()}
     try:
         return LocalFolder(id=change.id or uuid4().hex, root=root, name=name, storage=storage, storage_type=kind,
+                           cover_id=previous.cover_id if previous else None,
                            merge_group=change.merge_group.strip(),
                            convert=change.convert and (storage == "local" or kind == "smb"),
                            users=sorted(set(change.users)), allowed_ratings=ratings)
@@ -289,7 +313,99 @@ def _edit_settings(document: dict[str, Any], change: LibraryChange, config: Path
     folder = _changed_folder(change, others, members, config, previous)
     if index == len(rows):
         rows.append({})
-    rows[index].update(folder.model_dump(mode="json"))
+    if change.cover_data is not None:
+        folder.cover_id = uuid4().hex if change.cover_data else None
+    rows[index].update(folder.model_dump(mode="json", exclude_computed_fields=True))
+
+
+def _cover_path(config: Path, cover_id: str) -> Path:
+    """
+    文件名仅使用服务端生成且经过校验的封面编号，不接收原始文件名或媒体目录。
+    """
+    if not re.fullmatch(r"[a-f0-9]{32}", cover_id):
+        raise ValueError("封面编号无效")
+    return config / f"library-cover-{cover_id}.jpg"
+
+
+def _cover_image(encoded: str) -> bytes:
+    """
+    限制上传大小和解码像素，校正方向并重新编码，去除原图定位等附加信息。
+
+    :param encoded: 不含数据网址前缀的 Base64 图片
+    :return: 长边不超过 1600 像素的静态 JPEG
+    """
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        if len(raw) > _COVER_BYTES:
+            raise ValueError
+        with Image.open(BytesIO(raw), formats=("JPEG", "PNG", "WEBP")) as source:
+            if source.width * source.height > 24_000_000:
+                raise ValueError
+            source.thumbnail((1600, 1600))
+            image = ImageOps.exif_transpose(source).convert("RGB")
+            image.info.clear()
+            output = BytesIO()
+            image.save(output, "JPEG", quality=88)
+            return output.getvalue()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError("请上传不超过 5 MB、2400 万像素的 JPG、PNG 或 WebP 图片") from exc
+
+
+def _save_with_cover(path: Path, revision: str, document: dict[str, Any], change: LibraryChange,
+                     members: dict[int, str]) -> str:
+    """
+    先写新图再提交配置，版本冲突时回收新图。仅在提交成功后移除不再引用的旧封面。
+    """
+    before = {row["cover_id"] for row in document["folders"] if row.get("cover_id")}
+    _edit_settings(document, change, path.parent, members)
+    after = {row["cover_id"] for row in document["folders"] if row.get("cover_id")}
+    cleanup: set[str] = set()
+    try:
+        for key in after - before:
+            image = _cover_image(change.cover_data or "")
+            with _cover_path(path.parent, key).open("xb") as output:
+                cleanup.add(key)
+                output.write(image)
+        revision = _save_settings(path, revision, document)
+        cleanup = before - after
+        return revision
+    finally:
+        for key in cleanup:
+            with suppress(OSError):
+                _cover_path(path.parent, key).unlink(missing_ok=True)
+
+
+def library_cover_url(cover_id: str | None) -> str | None:
+    """
+    图片丢失时保留作品海报回退，替换时使用新地址隔离客户端缓存。
+
+    :param cover_id: 配置保存的封面编号，旧版配置可为空
+    :return: 需要重新鉴权的站内图片地址
+    """
+    if not cover_id:
+        return None
+    config = Path(get_runtime_setting("CONFIG_PATH")).resolve()
+    if not contained(config, _cover_path(config, cover_id)):
+        return None
+    return "/api/v1/mediaserver/chapter-image?" + urlencode({
+        "server": LOCAL_MEDIA_SERVER, "itemid": cover_id, "index": COVER_INDEX,
+    })
+
+
+def library_cover(cover_id: str, user_id: int | None, administrator: bool) -> bytes | None:
+    """
+    每次取图都按当前配置重新核对分库授权，不加载作品索引或访问远程存储。
+
+    :return: 可见分库的封面内容，已撤权、已替换或文件不可用时返回空值
+    """
+    if not any(folder.cover_id == cover_id for folder in folders(user_id, administrator)):
+        return None
+    config = Path(get_runtime_setting("CONFIG_PATH")).resolve()
+    path = _cover_path(config, cover_id)
+    try:
+        return path.read_bytes() if contained(config, path) else None
+    except OSError:
+        return None
 
 
 def library_settings(members: dict[int, str], change: LibraryChange | None = None, *,
@@ -309,9 +425,10 @@ def library_settings(members: dict[int, str], change: LibraryChange | None = Non
         if change:
             if change.revision != revision:
                 raise StaleLibrarySettings
-            _edit_settings(document, change, config, members)
-            if change.action not in ("refresh", "stop"):
-                revision = _save_settings(path, revision, document)
+            if change.action in ("refresh", "stop"):
+                _edit_settings(document, change, config, members)
+            else:
+                revision = _save_with_cover(path, revision, document, change, members)
             if change.action != "stop":
                 _nfo.cache_clear()
         result = LibrarySettings(revision=revision, enabled=document["enabled"], folders=document["folders"], members=members)
