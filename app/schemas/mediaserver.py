@@ -479,6 +479,11 @@ class MediaServerMediaSource(BaseModel):
     size: Optional[int] = Field(default=None, description="文件字节大小")
     bitrate: Optional[int] = Field(default=None, description="整体码率（bps）")
     duration_ms: Optional[int] = Field(default=None, description="媒体源时长（毫秒）")
+    compatible_source_id: Optional[str] = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="当前原画对应的自适应兼容版本标识，仅在可用时返回",
+    )
     direct_url: Optional[str] = Field(
         default=None,
         description="媒体源为远端 HTTP(S) STRM 时的无凭据直链地址；本地文件源为 None",

@@ -12,6 +12,7 @@ from unittest.mock import Mock
 from app import schemas
 from app.application.history import (
     TransferHistoryMutationCommand,
+    TransferHistorySnapshot,
 )
 from app.application.history.retry import (
     HistoryGateAction,
@@ -109,14 +110,10 @@ def test_delete_transfer_history_endpoint_clears_retry_count(monkeypatch):
 
     src_path = "/downloads/retry-budget-delete-endpoint.mkv"
     storage = "local"
-    history = SimpleNamespace(
+    history = TransferHistorySnapshot(
         id=101,
         src=src_path,
         src_storage=storage,
-        dest_fileitem=None,
-        src_fileitem=None,
-        download_hash=None,
-        transfer_task_id=None,
     )
     repository = Mock()
     repository.get.return_value = history
@@ -128,6 +125,7 @@ def test_delete_transfer_history_endpoint_clears_retry_count(monkeypatch):
         file_item_factory=lambda payload: SimpleNamespace(**payload),
         delete_media_file=Mock(return_value=True),
         publish_download_file_deleted=Mock(),
+        publish_history_deleted=Mock(),
         clear_failures=clear_transfer_failures,
     )
 

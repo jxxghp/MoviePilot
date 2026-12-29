@@ -951,4 +951,111 @@ def test_open_file_stream_uses_shared_read_access_for_concurrent_range_requests(
     assert second is not None and second[1] == 4096
     assert len(open_calls) == 2
     assert all(call.get("mode") == "rb" for call in open_calls)
+    assert all(call.get("buffering") == 0 for call in open_calls)
     assert all(call.get("share_access") == "rwd" for call in open_calls)
+
+
+def test_open_file_stream_serializes_concurrent_reads_and_invalidates_on_transport_error(
+    connected_smb,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    验证 SMB 流式包装串行化共享连接上的并发读块与关闭，并在读取断线时失效会话以触发重连。
+    """
+    stat = Mock(return_value=SimpleNamespace(st_size=16, st_mtime=1))
+    overlap = {"active": 0, "max_active": 0}
+    in_read = threading.Event()
+    release_read = threading.Event()
+    events: list[str] = []
+
+    class _FakeRawHandle:
+        """
+        记录并发读写重叠度与关闭顺序的受控 SMB 句柄。
+        """
+
+        def __init__(self, payload: bytes, *, block_once: bool = False, fail_error: Exception | None = None) -> None:
+            """
+            初始化受控句柄的负载、阻塞开关或故障注入。
+            """
+            self._payload = payload
+            self._offset = 0
+            self._block_once = block_once
+            self._fail_error = fail_error
+            self.closed = False
+
+        def seek(self, offset: int, _whence: int = 0) -> int:
+            """
+            更新读取偏移。
+            """
+            self._offset = offset
+            return self._offset
+
+        def read(self, size: int = -1) -> bytes:
+            """
+            统计进入读块的并发数并在需要时触发阻塞或断线错误。
+            """
+            overlap["active"] += 1
+            overlap["max_active"] = max(overlap["max_active"], overlap["active"])
+            try:
+                if self._block_once:
+                    self._block_once = False
+                    in_read.set()
+                    release_read.wait(timeout=2)
+                if self._fail_error is not None:
+                    raise self._fail_error
+                events.append("read")
+                end = len(self._payload) if size < 0 else self._offset + size
+                data = self._payload[self._offset:end]
+                self._offset += len(data)
+                return data
+            finally:
+                overlap["active"] -= 1
+
+        def close(self) -> None:
+            """
+            记录关闭时序并标记句柄关闭。
+            """
+            events.append("close")
+            self.closed = True
+
+    handles = [
+        _FakeRawHandle(b"0123456789abcdef", block_once=True),
+        _FakeRawHandle(b"fedcba9876543210"),
+        _FakeRawHandle(b"broken", fail_error=SMBConnectionClosed("socket closed")),
+    ]
+    monkeypatch.setattr(smbclient, "stat", stat)
+    monkeypatch.setattr(smbclient, "open_file", lambda _path, **_kwargs: handles.pop(0))
+
+    item = FileItem(storage="smb", type="file", path="/Movies/demo.mkv", name="demo.mkv")
+    first = connected_smb.storage.open_file_stream(item)
+    second = connected_smb.storage.open_file_stream(item)
+    assert first is not None and second is not None
+    stream_a, _ = first
+    stream_b, _ = second
+
+    results: dict[str, bytes] = {}
+    t_read_a = threading.Thread(target=lambda: results.__setitem__("a", stream_a.read(4)))
+    t_read_a.start()
+    assert in_read.wait(timeout=2)
+    t_read_b = threading.Thread(target=lambda: results.__setitem__("b", stream_b.read(4)))
+    t_close_a = threading.Thread(target=stream_a.close)
+    t_read_b.start()
+    t_close_a.start()
+    release_read.set()
+    t_read_a.join(timeout=2)
+    t_read_b.join(timeout=2)
+    t_close_a.join(timeout=2)
+    stream_b.close()
+
+    assert overlap["max_active"] == 1
+    assert results == {"a": b"0123", "b": b"fedc"}
+    assert stream_a.read(4) == b""
+    assert events.index("read") < events.index("close")
+
+    third = connected_smb.storage.open_file_stream(item)
+    assert third is not None
+    stream_c, _ = third
+    with pytest.raises(SMBConnectionClosed):
+        stream_c.read(4)
+    stream_c.close()
+    assert connected_smb.storage._connected is False

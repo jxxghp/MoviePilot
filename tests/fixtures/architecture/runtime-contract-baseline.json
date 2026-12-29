@@ -2034,7 +2034,9 @@
       },
       "EventType.HistoryDeleted": {
         "consumer_fingerprints": [],
-        "producer_fingerprints": []
+        "producer_fingerprints": [
+          "a6e7a1584ac030fce120b47b2b4b80ca558c258a39176674c81d114d66aa26aa"
+        ]
       },
       "EventType.MessageAction": {
         "consumer_fingerprints": [],
@@ -2213,11 +2215,11 @@
         ]
       }
     },
-    "fact_count": 107,
+    "fact_count": 108,
     "invalid_consumer_count": 0,
     "invalid_producer_count": 0,
-    "producer_call_count": 85,
-    "producer_event_reference_count": 87,
+    "producer_call_count": 86,
+    "producer_event_reference_count": 88,
     "producers": [
       {
         "caller": "app.agent.orchestrator",
@@ -2253,6 +2255,18 @@
         "invalid": false,
         "method": "send_event",
         "qualname": "get_transfer_history_mutation_command.publish_download_file_deleted",
+        "receiver_kind": "canonical_singleton"
+      },
+      {
+        "caller": "app.api.dependencies.history",
+        "dynamic": false,
+        "events": [
+          "EventType.HistoryDeleted"
+        ],
+        "fingerprint": "a6e7a1584ac030fce120b47b2b4b80ca558c258a39176674c81d114d66aa26aa",
+        "invalid": false,
+        "method": "send_event",
+        "qualname": "get_transfer_history_mutation_command.publish_history_deleted",
         "receiver_kind": "canonical_singleton"
       },
       {
@@ -3241,7 +3255,7 @@
       }
     ],
     "static_consumer_count": 21,
-    "static_producer_call_count": 83
+    "static_producer_call_count": 84
   },
   "event_specs": {
     "ChainEventType.AgentLLMProvider": {

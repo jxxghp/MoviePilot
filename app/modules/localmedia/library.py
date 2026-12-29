@@ -1457,10 +1457,14 @@ class LocalLibrary:
                     if directory is None:
                         continue
                     remote_item = directory.get(path)
-                    original_source = media.MediaServerMediaSource(
-                        id=key, name=path.stem, container=path.suffix[1:].lower(), size=remote_item.size,
-                        duration_ms=item.duration_ms,
-                    )
+                    if folder.convert and directory.kind == "smb" and item.item_type != "Audio":
+                        original_source = files.smb_source(folder, remote_item, key)
+                        original_source.duration_ms = original_source.duration_ms or item.duration_ms
+                    else:
+                        original_source = media.MediaServerMediaSource(
+                            id=key, name=path.stem, container=path.suffix[1:].lower(), size=remote_item.size,
+                            duration_ms=item.duration_ms,
+                        )
                 except OSError:
                     continue
             elif files.contained(folder.root, path):
@@ -1477,8 +1481,10 @@ class LocalLibrary:
             item.chapters = item.media_sources[0].chapters
             for original in list(item.media_sources):
                 owner = self.source_folder(original.id)
-                if item.item_type != "Audio" and owner.storage == "local" and owner.convert:
+                if item.item_type != "Audio" and owner.convert:
                     for profile in self._profiles(item_id, original):
+                        if owner.storage != "local" and profile.id.endswith("_auto"):
+                            original.compatible_source_id = profile.id
                         profile.name = f"{profile.name} · {original.name}"
                         item.media_sources.append(profile)
         return item
@@ -1492,6 +1498,9 @@ class LocalLibrary:
         :return: 可用转换档位
         """
         profiles = files.compatible(original)
+        if self.source_folder(original.id).storage != "local":
+            # SMB 不扫描整片关键帧，也不在宿主机查找同名字幕。
+            return [profile for profile in profiles if profile.id.endswith(("_auto", "_720"))]
         if not any(profile.id.endswith("_720") for profile in profiles):
             return profiles
         path = self.paths[item_id][original.id]
@@ -1555,7 +1564,8 @@ class LocalLibrary:
             result.append(media.MediaServerLibrary(
                 id=folder.id, item_id=folder.id, server=SERVER, server_type=_TYPE,
                 name=folder.name, type="mixed", item_count=None if folder.id in self._index_states else count,
-                index_state=self._index_states.get(folder.id), image_list=posters,
+                index_state=self._index_states.get(folder.id),
+                image=files.library_cover_url(folder.cover_id), image_list=posters,
             ))
         return result
 

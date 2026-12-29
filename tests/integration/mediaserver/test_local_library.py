@@ -2,7 +2,9 @@
 本地库集成回归。仅使用临时目录及内存用户配置，不连接外部媒体服务器。
 """
 
+import base64
 import json
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,6 +13,7 @@ from urllib.parse import urljoin
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from app.adapters.system import locallibrary as files
 from app.api.endpoints import mediaserver
@@ -825,3 +828,61 @@ def test_member_access_keeps_same_id_sources_separate(home: SimpleNamespace, mon
     assert client.get("detail", params={"server": "影院", "itemid": film.item_id}).json()["data"]["title"] == "外部电影"
     assert lookup.call_args.kwargs["server"] == "影院"
     assert binding.call_count == 1
+
+
+def test_library_cover_lifecycle(home: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    封面随配置提交，旧客户端编辑保留封面，撤权、替换、移除后旧地址不可访问。
+    """
+    client = home.client
+    client.app.dependency_overrides[mediaserver._local_members] = lambda: {1: "甲", 2: "乙"}
+    config = tmp_path / "config"
+    config.mkdir()
+    monkeypatch.setattr(files, "get_runtime_setting", lambda _: config)
+    image = BytesIO()
+    Image.new("RGB", (1800, 900), "red").save(image, "PNG")
+    encoded = base64.b64encode(image.getvalue()).decode()
+    command = dict(action="save", name="电影", root=str(home.root), users=[1])
+
+    def save(**changes: object) -> dict:
+        """
+        按最新版本提交一次分库修改。
+        """
+        revision = client.get("local-libraries").json()["data"]["revision"]
+        return client.post("local-libraries", json={**command, "revision": revision, **changes}).json()["data"]
+
+    saved = save(cover_data=encoded)
+    folder = saved["folders"][0]
+    command.update(id=folder["id"])
+    url = folder["cover_url"]
+    assert encoded not in (config / "media-libraries.json").read_text()
+    assert client.get(urljoin(str(client.base_url), url)).status_code == 404
+    save(action="set_enabled", id="", enabled=True)
+    assert client.get("library", params={"server": library.SERVER}).json()["data"][0]["image"] == url
+    response = client.get(urljoin(str(client.base_url), url))
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["content-type"] == "image/jpeg"
+    with Image.open(BytesIO(response.content)) as thumb:
+        assert thumb.size == (1600, 800)
+    home.user.sub = 2
+    assert client.get(urljoin(str(client.base_url), url)).status_code == 404
+    home.user.sub = 1
+    unchanged = save(name="重命名")
+    assert unchanged["folders"][0]["cover_url"] == url
+    for invalid in ("invalid", "YWJj"):
+        payload = dict(command, revision=unchanged["revision"], cover_data=invalid)
+        assert client.post("local-libraries", json=payload).status_code == 422
+    with monkeypatch.context() as patcher:
+        patcher.setattr(files, "_save_settings", Mock(side_effect=files.StaleLibrarySettings))
+        payload = dict(command, revision=unchanged["revision"], cover_data=encoded)
+        assert client.post("local-libraries", json=payload).status_code == 409
+    assert client.get(urljoin(str(client.base_url), url)).status_code == 200
+    fresh = save(cover_data=encoded)["folders"][0]["cover_url"]
+    assert fresh != url and client.get(urljoin(str(client.base_url), url)).status_code == 404
+    assert len(list(config.glob("library-cover-*.jpg"))) == 1
+    assert not save(cover_data="")["folders"][0]["cover_url"]
+    assert client.get(urljoin(str(client.base_url), fresh)).status_code == 404
+    assert not list(config.glob("library-cover-*.jpg"))
+    save(cover_data=encoded)
+    save(action="remove")
+    assert not list(config.glob("library-cover-*.jpg"))

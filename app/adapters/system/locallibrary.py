@@ -2,6 +2,7 @@
 本地媒体库只读目录、元数据探测及按需兼容流。只接受部署者显式提供的根目录。
 """
 
+import base64
 import hashlib
 import json
 import math
@@ -11,22 +12,26 @@ import shutil
 import subprocess
 import time
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from copy import copy
 from dataclasses import dataclass
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 from stat import S_ISDIR
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import BoundedSemaphore, Lock, RLock
 from typing import Any, Literal, Optional, Self, cast
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from lxml import etree
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from PIL import Image, ImageOps
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, computed_field
 from pydantic_core import from_json, to_json
 
 from app.adapters.cache.localmedia import IndexCache
+from app.adapters.system.mediainput import smb_input
 from app.adapters.system.readonlystorage import (
     StorageDirectory,
     local_children,
@@ -37,7 +42,13 @@ from app.runtime.execution import OwnedThreadPoolExecutor, submit_with_context
 from app.runtime.settings import get_runtime_setting
 from app.schemas.file import FileItem
 from app.schemas.media import normalize_media_source
-from app.schemas.mediaserver import LocalScanStatus, MediaServerChapter, MediaServerMediaSource, MediaServerMediaStream
+from app.schemas.mediaserver import (
+    LOCAL_MEDIA_SERVER,
+    LocalScanStatus,
+    MediaServerChapter,
+    MediaServerMediaSource,
+    MediaServerMediaStream,
+)
 from app.schemas.types import MediaSource
 
 _VIDEO = frozenset({".mp4", ".mkv", ".m4v", ".mov", ".avi", ".webm", ".mts", ".m2ts", ".ts", ".iso", ".strm"})
@@ -50,7 +61,12 @@ _SEASON_DIR = re.compile(r"(?i)(?:season[ ._-]*|s)([0-9]+)|第.+季|specials")
 _SLOTS = BoundedSemaphore(2)
 # 禁止媒体容器通过外部协议发起二次请求。
 _INPUT = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,mpegts,avi,mpeg,mov,mp4,m4a,3gp,3g2,mj2"]
+# 仅供内部生成的临时回环地址使用，禁用代理和本机文件协议。
+_SMB_INPUT = ["-protocol_whitelist", "http,tcp", "-http_proxy", "", *_INPUT[2:]]
 SEGMENT_SECONDS = 6
+_COVER_BYTES = 5 * 1024 * 1024
+# 本地图片负索引中，前三项留给作品海报、背景和剧照。
+COVER_INDEX = -4
 
 
 class LocalFolder(BaseModel):
@@ -67,6 +83,14 @@ class LocalFolder(BaseModel):
     merge_group: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,48}$", description="共享 TMDB 身份的库组")
     convert: bool = Field(default=False, description="是否允许按需生成兼容流")
     allowed_ratings: dict[int, list[str]] = Field(default_factory=dict, description="按成员编号指定允许观看的 NFO 分级")
+    cover_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$", description="上传封面的服务端随机标识")
+
+    @computed_field(description="当前分库可用的同源封面地址")
+    def cover_url(self) -> str | None:
+        """
+        设置页复用成员浏览接口的封面地址，响应中不内联图片内容。
+        """
+        return library_cover_url(self.cover_id)
 
     @property
     def remote(self) -> StorageDirectory | None:
@@ -115,6 +139,8 @@ class LibraryChange(BaseModel):
     id: str = Field(default="", description="已有库的固定标识，新增时留空")
     name: str = Field(default="", max_length=100, description="用户可见的库名")
     root: str = Field(default="", description="存储内绝对路径")
+    cover_data: str | None = Field(default=None, repr=False, max_length=4 * ((_COVER_BYTES + 2) // 3),
+                                   description="保存时上传的 Base64 图片，空串移除，省略保留")
     storage: str | None = Field(default=None, min_length=1, description="省略时沿用已有存储，新目录默认为本地")
     merge_group: str = Field(default="", description="按 TMDB 编号合并版本的库组")
     convert: StrictBool = Field(default=False, description="是否允许按需转换")
@@ -224,7 +250,9 @@ def _changed_folder(change: LibraryChange, others: list[LocalFolder], members: d
                for uid, values in change.allowed_ratings.items()}
     try:
         return LocalFolder(id=change.id or uuid4().hex, root=root, name=name, storage=storage, storage_type=kind,
-                           merge_group=change.merge_group.strip(), convert=change.convert and storage == "local",
+                           cover_id=previous.cover_id if previous else None,
+                           merge_group=change.merge_group.strip(),
+                           convert=change.convert and (storage == "local" or kind == "smb"),
                            users=sorted(set(change.users)), allowed_ratings=ratings)
     except ValueError as exc:
         raise ValueError("库组仅支持 1 至 48 个英文字母、数字、下划线和短横线") from exc
@@ -285,7 +313,99 @@ def _edit_settings(document: dict[str, Any], change: LibraryChange, config: Path
     folder = _changed_folder(change, others, members, config, previous)
     if index == len(rows):
         rows.append({})
-    rows[index].update(folder.model_dump(mode="json"))
+    if change.cover_data is not None:
+        folder.cover_id = uuid4().hex if change.cover_data else None
+    rows[index].update(folder.model_dump(mode="json", exclude_computed_fields=True))
+
+
+def _cover_path(config: Path, cover_id: str) -> Path:
+    """
+    文件名仅使用服务端生成且经过校验的封面编号，不接收原始文件名或媒体目录。
+    """
+    if not re.fullmatch(r"[a-f0-9]{32}", cover_id):
+        raise ValueError("封面编号无效")
+    return config / f"library-cover-{cover_id}.jpg"
+
+
+def _cover_image(encoded: str) -> bytes:
+    """
+    限制上传大小和解码像素，校正方向并重新编码，去除原图定位等附加信息。
+
+    :param encoded: 不含数据网址前缀的 Base64 图片
+    :return: 长边不超过 1600 像素的静态 JPEG
+    """
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        if len(raw) > _COVER_BYTES:
+            raise ValueError
+        with Image.open(BytesIO(raw), formats=("JPEG", "PNG", "WEBP")) as source:
+            if source.width * source.height > 24_000_000:
+                raise ValueError
+            source.thumbnail((1600, 1600))
+            image = ImageOps.exif_transpose(source).convert("RGB")
+            image.info.clear()
+            output = BytesIO()
+            image.save(output, "JPEG", quality=88)
+            return output.getvalue()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError("请上传不超过 5 MB、2400 万像素的 JPG、PNG 或 WebP 图片") from exc
+
+
+def _save_with_cover(path: Path, revision: str, document: dict[str, Any], change: LibraryChange,
+                     members: dict[int, str]) -> str:
+    """
+    先写新图再提交配置，版本冲突时回收新图。仅在提交成功后移除不再引用的旧封面。
+    """
+    before = {row["cover_id"] for row in document["folders"] if row.get("cover_id")}
+    _edit_settings(document, change, path.parent, members)
+    after = {row["cover_id"] for row in document["folders"] if row.get("cover_id")}
+    cleanup: set[str] = set()
+    try:
+        for key in after - before:
+            image = _cover_image(change.cover_data or "")
+            with _cover_path(path.parent, key).open("xb") as output:
+                cleanup.add(key)
+                output.write(image)
+        revision = _save_settings(path, revision, document)
+        cleanup = before - after
+        return revision
+    finally:
+        for key in cleanup:
+            with suppress(OSError):
+                _cover_path(path.parent, key).unlink(missing_ok=True)
+
+
+def library_cover_url(cover_id: str | None) -> str | None:
+    """
+    图片丢失时保留作品海报回退，替换时使用新地址隔离客户端缓存。
+
+    :param cover_id: 配置保存的封面编号，旧版配置可为空
+    :return: 需要重新鉴权的站内图片地址
+    """
+    if not cover_id:
+        return None
+    config = Path(get_runtime_setting("CONFIG_PATH")).resolve()
+    if not contained(config, _cover_path(config, cover_id)):
+        return None
+    return "/api/v1/mediaserver/chapter-image?" + urlencode({
+        "server": LOCAL_MEDIA_SERVER, "itemid": cover_id, "index": COVER_INDEX,
+    })
+
+
+def library_cover(cover_id: str, user_id: int | None, administrator: bool) -> bytes | None:
+    """
+    每次取图都按当前配置重新核对分库授权，不加载作品索引或访问远程存储。
+
+    :return: 可见分库的封面内容，已撤权、已替换或文件不可用时返回空值
+    """
+    if not any(folder.cover_id == cover_id for folder in folders(user_id, administrator)):
+        return None
+    config = Path(get_runtime_setting("CONFIG_PATH")).resolve()
+    path = _cover_path(config, cover_id)
+    try:
+        return path.read_bytes() if contained(config, path) else None
+    except OSError:
+        return None
 
 
 def library_settings(members: dict[int, str], change: LibraryChange | None = None, *,
@@ -305,9 +425,10 @@ def library_settings(members: dict[int, str], change: LibraryChange | None = Non
         if change:
             if change.revision != revision:
                 raise StaleLibrarySettings
-            _edit_settings(document, change, config, members)
-            if change.action not in ("refresh", "stop"):
-                revision = _save_settings(path, revision, document)
+            if change.action in ("refresh", "stop"):
+                _edit_settings(document, change, config, members)
+            else:
+                revision = _save_with_cover(path, revision, document, change, members)
             if change.action != "stop":
                 _nfo.cache_clear()
         result = LibrarySettings(revision=revision, enabled=document["enabled"], folders=document["folders"], members=members)
@@ -1716,45 +1837,61 @@ def _track(row: dict[str, Any]) -> MediaServerMediaStream:
 
 
 @lru_cache(maxsize=512)
-def _probe(path: Path, stamp: int, size: int) -> dict[str, Any]:
+def _probe(path: Path, stamp: int, size: int, smb: Optional[tuple[str, Path]] = None) -> dict[str, Any]:
     """
     限时探测单一文件，文件变化后自动失效。
 
     :param path: 当前媒体文件
     :param stamp: 文件修订时间
     :param size: 文件字节数
+    :param smb: 共享实例和根目录，参与缓存隔离
     :return: 探测信息
     """
     del stamp, size
-    command = ["ffprobe", "-v", "error", *_INPUT, "-show_entries",
+    with _SLOTS:
+        if smb is None:
+            return _probe_input(str(path), _INPUT)
+        directory = StorageDirectory(smb[0], "smb", smb[1])
+        with smb_input(directory, path) as location:
+            return _probe_input(location, _SMB_INPUT)
+
+
+def _probe_input(location: str, options: list[str]) -> dict[str, Any]:
+    """
+    在同一并发名额和输入生命周期内完成轨道及帧级颜色探测。
+
+    :param location: 本机文件或内部生成的临时地址
+    :param options: 相应的协议和容器限制
+    :return: 媒体探测结果
+    """
+    command = ["ffprobe", "-v", "error", *options, "-show_entries",
                "format=duration,bit_rate:stream=index,codec_type,codec_name,width,height,channels,channel_layout,"
                "color_transfer,color_space,pix_fmt:stream_tags=language,title:stream_disposition=default,forced:chapter=start_time:"
-               "chapter_tags=title", "-of", "json", str(path)]
-    with _SLOTS:
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                check=True, timeout=12)
+               "chapter_tags=title", "-of", "json", location]
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            check=True, timeout=12)
     info = dict(json.loads(result.stdout))
     video = next((track for track in info.get("streams", []) if track.get("codec_type") == "video"), None)
     if video and video.get("color_transfer") in (None, "unknown", "unspecified"):
         if video.get("color_space", "").startswith("bt2020") or "10" in video.get("pix_fmt", ""):
-            video["color_transfer"] = _frame_transfer(path)
+            video["color_transfer"] = _frame_transfer(location, options)
     return info
 
 
-def _frame_transfer(path: Path) -> str | None:
+def _frame_transfer(location: str, options: list[str]) -> str | None:
     """
     对只有帧级颜色标记的高位深或广色域文件限量解码，失败仍保留原轨道信息。
 
-    :param path: 已授权视频
+    :param location: 经过授权的输入
+    :param options: 对应的协议和容器限制
     :return: 首个可识别的传递特性
     """
-    command = ["ffprobe", "-v", "error", *_INPUT, "-threads", "2", "-select_streams", "v:0",
+    command = ["ffprobe", "-v", "error", *options, "-threads", "2", "-select_streams", "v:0",
                "-read_intervals", "%+#12", "-show_frames", "-show_entries", "frame=color_transfer",
-               "-of", "json", str(path)]
+               "-of", "json", location]
     try:
-        with _SLOTS:
-            result = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    check=True, timeout=6)
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                check=True, timeout=6)
         frames = json.loads(result.stdout).get("frames", [])
         return next((str(frame["color_transfer"]) for frame in frames if
                      frame.get("color_transfer") in {"smpte2084", "arib-std-b67", "bt709"}), None)
@@ -1846,10 +1983,39 @@ def source(path: Path, source_id: str) -> MediaServerMediaSource:
     """
     stat = path.stat()
     info = MediaServerMediaSource(id=source_id, container=path.suffix[1:].lower(), size=stat.st_size, name=path.stem)
+    return _populate_source(info, path, stat.st_mtime_ns)
+
+
+def smb_source(folder: LocalFolder, item: FileItem, source_id: str) -> MediaServerMediaSource:
+    """
+    仅对允许转码的共享按文件修订探测，不读取宿主机同名路径。
+
+    :param folder: 已授权分库
+    :param item: 当前共享文件回执
+    :param source_id: 原画版本编号
+    :return: 可供兼容播放使用的原画信息
+    """
+    path = Path(item.path or "")
+    info = MediaServerMediaSource(id=source_id, container=path.suffix[1:].lower(), size=item.size, name=path.stem)
+    stamp = item.modify_time_ns or int((item.modify_time or 0) * 1_000_000_000)
+    return _populate_source(info, path, stamp, (folder.storage, folder.root))
+
+
+def _populate_source(info: MediaServerMediaSource, path: Path, stamp: int,
+                     smb: Optional[tuple[str, Path]] = None) -> MediaServerMediaSource:
+    """
+    复用两种输入的轨道映射，探测失败时保留原画信息。
+
+    :param info: 当前文件基础信息
+    :param path: 已校验路径
+    :param stamp: 文件修订时间
+    :param smb: 共享实例和根目录
+    :return: 当前版本和探测到的轨道
+    """
     if info.container in ("strm", "iso"):
         return info
     try:
-        raw = _probe(path, stat.st_mtime_ns, stat.st_size)
+        raw = _probe(path, stamp, info.size or 0, smb)
         fmt = raw.get("format", {})
         info.duration_ms = int(float(fmt.get("duration") or 0) * 1000) or None
         info.bitrate = int(fmt.get("bit_rate") or 0) or None
@@ -2105,7 +2271,7 @@ def _video_options(mode: str, hdr: bool, start: float, burn: BurnTrack | None) -
 
 
 def render(path: Path, start: float, mode: str, hdr: bool = False, length: float = SEGMENT_SECONDS,
-           burn: BurnTrack | None = None) -> bytes:
+           burn: BurnTrack | None = None, *, remote: Optional[StorageDirectory] = None) -> bytes:
     """
     限并发、时长和输出大小，按需生成单张预览或独立媒体分片。
 
@@ -2115,9 +2281,13 @@ def render(path: Path, start: float, mode: str, hdr: bool = False, length: float
     :param length: 当前分片时长
     :param hdr: 是否需要映射到标准动态范围
     :param burn: 需要合成到画面的已授权字幕
+    :param remote: SMB 来源，仅允许固定时间轴的视频重编码
     :return: 本次请求的数据
     """
-    command = ["ffmpeg", "-nostdin", "-v", "error", *_INPUT, "-threads", "2", "-ss", str(start), "-i", str(path)]
+    if remote and (mode not in ("480", "720") or burn):
+        raise ValueError("共享文件不支持当前转换档位")
+    command = ["ffmpeg", "-nostdin", "-v", "error", *(_SMB_INPUT if remote else _INPUT), "-threads", "2",
+               "-ss", str(start), "-i", str(path)]
     if mode == "preview":
         command.extend(["-frames:v", "1", "-vf", "scale=320:-2", "-f", "image2pipe", "-vcodec", "mjpeg"])
     else:
@@ -2127,6 +2297,8 @@ def render(path: Path, start: float, mode: str, hdr: bool = False, length: float
     command.extend(["-fs", "33554432", "pipe:1"])
     with _SLOTS, ExitStack() as stack:
         directory = None
+        if remote:
+            command[command.index("-i") + 1] = stack.enter_context(smb_input(remote, path))
         if burn and not burn.bitmap:
             stat = burn.path.stat()
             captions = _captions(burn.path, burn.index, stat.st_mtime_ns, stat.st_size)

@@ -1,0 +1,146 @@
+"""
+将单个已授权的 SMB 句柄临时提供给需要随机定位的媒体处理进程。
+"""
+
+import re
+import select
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from secrets import token_urlsafe
+from socket import socket
+from threading import Event
+from typing import Any, Optional
+
+from app.adapters.system.readonlystorage import StorageDirectory
+from app.runtime.thread import ThreadHelper
+
+
+def _input_range(header: Optional[str], size: int) -> Optional[tuple[int, int]]:
+    """
+    只解析 FFmpeg 发出的单个正向字节范围。
+
+    :param header: 子进程的定位请求头
+    :param size: 已打开句柄的真实长度
+    :return: 闭区间边界，越界或格式无效时返回空值
+    """
+    match = re.fullmatch(r"bytes=([0-9]{1,19})-([0-9]{0,19})", header or "bytes=0-")
+    if not match:
+        return None
+    start = int(match[1])
+    end = min(size - 1, int(match[2])) if match[2] else size - 1
+    return (start, end) if start <= end else None
+
+
+def _write_block(connection: socket, server: HTTPServer, stopped: Event, block: bytes) -> bool:
+    """
+    区分正常解码背压与新定位。只有新请求到达或任务结束才终止旧读取。
+
+    :param connection: 当前子进程连接
+    :param server: 监听后续定位请求的回环服务
+    :param stopped: 当前转换任务结束标记
+    :param block: 本次读取的数据块
+    :return: 是否完整写出数据块
+    """
+    pending = memoryview(block)
+    while pending and not stopped.is_set():
+        if select.select([server], [], [], 0)[0]:
+            return False
+        try:
+            sent = connection.send(pending)
+        except TimeoutError:
+            continue
+        if not sent:
+            return False
+        pending = pending[sent:]
+    return not pending
+
+
+@contextmanager
+def smb_input(directory: StorageDirectory, path: Path) -> Iterator[str]:
+    """
+    仅在本次探测或转码期间绑定回环随机端口。子进程拿不到共享地址、账号或宿主路径。
+
+    :param directory: 已授权的存储实例和分库根目录
+    :param path: 本次选中的原始文件
+    :yields: 仅能读取当前文件的临时地址
+    :raises OSError: 共享文件不可读取
+    """
+    if directory.kind != "smb":
+        raise OSError("仅允许 SMB 共享")
+    item = directory.get(path)
+    opened = directory.reader().open_file_stream(item)
+    if not opened:
+        raise OSError("无法打开共享文件")
+    stream, size = opened
+    route = "/" + token_urlsafe(32)
+    stopped = Event()
+
+    class InputHandler(BaseHTTPRequestHandler):
+        """
+        串行处理 FFmpeg 对同一文件的字节定位，不解析真实文件名或其他 URL。
+        """
+
+        timeout = 3
+
+        def log_message(self, format: str, *args: Any) -> None:
+            """
+            禁止将短期地址写入访问日志。
+
+            :param format: 标准库提供的格式串
+            :param args: 请求上下文
+            """
+
+        def do_GET(self) -> None:
+            """
+            响应单段读取。探测结束、跳转或子进程退出时及时停止预读。
+            """
+            if self.path != route:
+                self.send_error(404)
+                return
+            header = self.headers.get("Range")
+            bounds = _input_range(header, size)
+            if bounds is None:
+                self.send_error(416)
+                return
+            start, end = bounds
+            try:
+                stream.seek(start)
+                self.send_response(206 if header else 200)
+                self.send_header("Accept-Ranges", "bytes")
+                if header:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                remaining = end - start + 1
+                self.send_header("Content-Length", str(remaining))
+                self.end_headers()
+                # FFmpeg 在新定位成功后才关闭旧连接，旧写入不能阻塞下一次定位。
+                self.connection.settimeout(0.05)
+                while remaining and not stopped.is_set():
+                    block = stream.read(min(remaining, 256 * 1024))
+                    if not block:
+                        break
+                    if not _write_block(self.connection, server, stopped, block):
+                        return
+                    remaining -= len(block)
+            except OSError:
+                # 跳转会主动断开上一次读取，由子进程判断是否需要重新请求。
+                return
+
+    with closing(stream), HTTPServer(("127.0.0.1", 0), InputHandler) as server:
+        server.timeout = 0.05
+
+        def serve() -> None:
+            """
+            由当前转换任务负责停止和回收，避免后台保留存储句柄。
+            """
+            while not stopped.is_set():
+                server.handle_request()
+
+        worker = ThreadHelper().submit(serve)
+        try:
+            yield f"http://127.0.0.1:{server.server_port}{route}"
+        finally:
+            stopped.set()
+            if not worker.cancel():
+                worker.result()

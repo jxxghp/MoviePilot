@@ -7,6 +7,7 @@ from enum import Enum as _Enum
 from pathlib import Path
 from typing import Annotated as _Annotated
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set
+from typing import Literal as _Literal
 from typing import Self as _Self
 from typing import Union as _Union
 
@@ -189,11 +190,78 @@ class SiteEventData(ExtensibleEventData):
 
 class HistoryDeletedEventData(ExtensibleEventData):
     """
-    历史记录删除事件的兼容载荷。
+    整理历史删除事件的广播载荷。
+
+    单条删除整理记录进入删除步骤后发送：有数据库变更时在事务提交成功后发送，提交
+    失败不发送。文件步骤失败、历史记录被保留时仍会发送，因为失败的步骤也可能已经
+    改变磁盘（例如文件已删而空目录清理失败）。收到事件不代表记录或文件已删除，
+    订阅方和工作流应按 ``history_deleted`` 与 ``source_status``、``destination_status``
+    判断实际结果。载荷同时携带原整理记录中的媒体身份与展示字段
+    （``title``、``year``、``type``、``media_source``、``media_id``、``seasons``、
+    ``episodes``、``image``）及关联下载信息（``downloader``、``download_hash``），
+    方便订阅方展示、归类和定位而无需二次查库。批量清空旧整理记录、定期维护清理、
+    重新整理前清理旧记录以及同源覆盖替换均不发送本事件。全部字段均允许为空，以
+    兼容既有订阅方与自定义触发。
     """
 
     history_id: Optional[int] = Field(default=None, description="历史记录 ID")
+    title: Optional[str] = Field(default=None, description="识别出的标准媒体标题")
+    year: Optional[str] = Field(default=None, description="媒体发行年份")
+    type: Optional[str] = Field(default=None, description="媒体类型，区分电影、电视剧和音乐")
+    media_source: Optional[str] = Field(default=None, description="媒体数据源标识，与 media_id 配对使用")
+    media_id: Optional[str] = Field(default=None, description="数据源原生媒体 ID")
+    seasons: Optional[str] = Field(default=None, description="已识别的季号或季范围文本")
+    episodes: Optional[str] = Field(default=None, description="已识别的集号或集范围文本")
+    image: Optional[str] = Field(default=None, description="关联媒体的展示图片地址")
     src: Optional[str] = Field(default=None, description="关联源路径")
+    src_storage: Optional[str] = Field(
+        default=None,
+        description="本次删除实际使用的源存储实例 ID（未登记的旧引用原样保留）",
+    )
+    src_fileitem: Optional[EventJsonValue] = Field(
+        default=None,
+        description="已绑定本次删除存储实例的源文件项快照；历史中缺失或无效时为空",
+    )
+    dest: Optional[str] = Field(default=None, description="关联目标路径")
+    dest_storage: Optional[str] = Field(
+        default=None,
+        description="本次删除实际使用的目标存储实例 ID（未登记的旧引用原样保留）",
+    )
+    dest_fileitem: Optional[EventJsonValue] = Field(
+        default=None,
+        description="已绑定本次删除存储实例的目标文件项快照；历史中缺失或无效时为空",
+    )
+    downloader: Optional[str] = Field(default=None, description="关联下载器名称")
+    download_hash: Optional[str] = Field(default=None, description="关联下载任务 hash")
+    delete_source: Optional[bool] = Field(default=None, description="本次删除是否请求同步删除源文件")
+    delete_destination: Optional[bool] = Field(default=None, description="本次删除是否请求同步删除目标文件")
+    source_status: Optional[
+        _Literal["not_requested", "deleted", "already_missing", "failed"]
+    ] = Field(
+        default=None,
+        description=(
+            "源文件删除步骤结果，沿用删除接口分项状态："
+            "not_requested 未请求、deleted 已删除、already_missing 原目标已不存在、"
+            "failed 删除或校验失败；记录被保留时也会随事件携带"
+        ),
+    )
+    destination_status: Optional[
+        _Literal["not_requested", "deleted", "already_missing", "failed"]
+    ] = Field(
+        default=None,
+        description=(
+            "目标文件删除步骤结果，沿用删除接口分项状态："
+            "not_requested 未请求、deleted 已删除、already_missing 原目标已不存在、"
+            "failed 删除或校验失败；记录被保留时也会随事件携带"
+        ),
+    )
+    history_deleted: Optional[bool] = Field(
+        default=None,
+        description=(
+            "整理历史记录本身是否已从数据库删除；有文件步骤未完成导致记录被保留时"
+            "同样会发送本事件，此时该字段为 False"
+        ),
+    )
 
 
 class DownloadFileDeletedEventData(ExtensibleEventData):

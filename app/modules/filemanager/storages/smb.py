@@ -35,6 +35,84 @@ class SMBConnectionError(Exception):
     pass
 
 
+class _SMBReadStream:
+    """
+    为 SMB 流式播放句柄提供线程安全的定位、分块读取、关闭与断线感知包装。
+
+    浏览器播放大视频时会并发发起多个 HTTP Range 请求并在探头后立即取消旧请求：
+    - 单句柄锁保证 ``seek`` / ``read`` / ``close`` 不会并发重入同一 SMB 句柄；
+    - 存储实例级读锁串行化共享连接上的单个分块读取，避免多线程同时读空 ``smbprotocol``
+      credits 触发 ``credits available`` 异常或 0 字节短读提前截断响应；
+    - 读取阶段遇到连接故障时同步使当前连接代次失效，让下一次 Range 请求自动重连。
+    """
+
+    def __init__(
+        self,
+        raw: Any,
+        io_lock: threading.RLock,
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        """
+        绑定底层 SMB 文件句柄、共享连接读锁与断线失效回调。
+
+        :param raw: ``smbclient.open_file`` 返回的只读二进制句柄
+        :param io_lock: 所属 SMB 存储实例的共享连接读写锁
+        :param on_error: 读取异常时触发的断线状态更新回调
+        """
+        self._raw = raw
+        self._io_lock = io_lock
+        self._on_error = on_error
+        self._handle_lock = threading.RLock()
+        self._closed = False
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        """
+        在句柄锁保护下移动文件读取偏移。
+
+        :param offset: 目标字节偏移
+        :param whence: 定位基准（默认从文件头开始）
+        :return: 移动后的绝对字节偏移
+        """
+        with self._handle_lock:
+            if self._closed:
+                return 0
+            return int(self._raw.seek(offset, whence))
+
+    def read(self, size: int = -1) -> bytes:
+        """
+        在实例读锁与句柄锁保护下读取一块字节；已关闭时直接返回空字节。
+
+        :param size: 本次期望读取的最大字节数
+        :return: 读取到的字节数据；已关闭或到达文件末尾时返回空字节
+        """
+        with self._handle_lock:
+            if self._closed:
+                return b""
+            with self._io_lock:
+                if self._closed:
+                    return b""
+                try:
+                    data = self._raw.read(size)
+                    return bytes(data) if data else b""
+                except Exception as err:
+                    self._on_error(err)
+                    raise
+
+    def close(self) -> None:
+        """
+        幂等关闭底层 SMB 文件句柄，等待在途读块结束后再发送关闭指令。
+        """
+        with self._handle_lock:
+            if self._closed:
+                return
+            self._closed = True
+            with self._io_lock:
+                try:
+                    self._raw.close()
+                except Exception as err:
+                    logger.debug(f"【SMB】关闭流式句柄失败：{err}")
+
+
 class SMB(StorageBase, metaclass=Singleton):
     """
     通过 smbclient 操作已配置的 SMB 共享及其文件。
@@ -87,6 +165,7 @@ class SMB(StorageBase, metaclass=Singleton):
         """
         super().__init__(storage_id)
         self._connection_lock = threading.RLock()
+        self._stream_io_lock = threading.RLock()
         self._connection_cache: dict[str, Any] = {}
         self._retired_connections: dict[int, Any] = {}
         self._connection_configuration: dict[str, Any] = {}
@@ -797,12 +876,26 @@ class SMB(StorageBase, metaclass=Singleton):
             logger.error(f"【SMB】重命名失败: {e}")
             return False
 
+    def _invalidate_on_stream_error(self, error: Exception, generation: int) -> None:
+        """
+        流式读取阶段遇到网络、会话失效或 credits 耗尽时标记当前连接代次失效，供后续 Range 请求自动重连。
+
+        :param error: 流式读取抛出的原始异常
+        :param generation: 打开该流句柄时记录的连接代次
+        """
+        if not self._is_connection_error(error):
+            return
+        with self._connection_lock:
+            if generation == self._connection_generation:
+                self._connected = False
+                self._reconnect_after = 0.0
+
     def open_file_stream(self, fileitem: _SchemaFileItem) -> Optional[tuple[Any, int]]:
         """
         以可随机定位的二进制只读句柄打开 SMB 共享文件，供流媒体端点按 HTTP Range 边加载边播放。
 
         :param fileitem: 待打开的共享内文件
-        :return: 只读句柄与字节长度；连接或打开失败返回 None
+        :return: 线程安全包装后的只读句柄与字节长度；连接或打开失败返回 None
         """
         import smbclient
 
@@ -818,10 +911,19 @@ class SMB(StorageBase, metaclass=Singleton):
                 smbclient.open_file,
                 smb_path,
                 mode="rb",
+                buffering=0,
                 share_access="rwd",
                 retry=True,
             )
-            return stream, size
+            with self._connection_lock:
+                generation = self._connection_generation
+            if getattr(self, "_stream_io_lock", None) is None:
+                self._stream_io_lock = threading.RLock()
+            return _SMBReadStream(
+                stream,
+                self._stream_io_lock,
+                lambda error: self._invalidate_on_stream_error(error, generation),
+            ), size
         except Exception as e:
             logger.error(f"【SMB】打开流式读取失败: {fileitem.name} - {e}")
             return None

@@ -43,6 +43,25 @@ _VIDEO_EXTENSIONS = frozenset(
         ".mpeg", ".mpg", ".mts", ".mxf", ".ogv", ".ts", ".vob", ".webm", ".wmv",
     }
 )
+# 显式补齐常见视频容器 MIME，避免精简容器镜像缺少 /etc/mime.types 时返回 video/matroska 或 octet-stream
+_VIDEO_MIME_TYPES = {
+    ".3gp": "video/3gpp",
+    ".asf": "video/x-ms-asf",
+    ".avi": "video/x-msvideo",
+    ".flv": "video/x-flv",
+    ".m2ts": "video/mp2t",
+    ".m4v": "video/mp4",
+    ".mkv": "video/x-matroska",
+    ".mov": "video/quicktime",
+    ".mp4": "video/mp4",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
+    ".mts": "video/mp2t",
+    ".ogv": "video/ogg",
+    ".ts": "video/mp2t",
+    ".webm": "video/webm",
+    ".wmv": "video/x-ms-wmv",
+}
 _AUDIO_EXTENSIONS = frozenset(
     {
         ".aac", ".ac3", ".aif", ".aifc", ".aiff", ".alac", ".amr", ".ape", ".caf", ".dff",
@@ -780,7 +799,20 @@ def _seekable_stream_response(
     - 音频文件显式返回 IANA MIME 并采用 64KB 分片，便于移动端播放器边缓冲边播放；
     - 支持 `HEAD` 元数据/Range 探测请求。
     """
-    close_stream = _make_once_closer(stream.close)
+    io_lock = threading.Lock()
+    closed = False
+
+    def close_stream() -> None:
+        """
+        在句柄锁保护下幂等关闭底层流，避免断开清理与工作线程的在途读取并发重入。
+        """
+        nonlocal closed
+        with io_lock:
+            if closed:
+                return
+            closed = True
+            stream.close()
+
     try:
         start, end, response_status = _parse_range_header(range_header, size)
     except HTTPException:
@@ -799,6 +831,7 @@ def _seekable_stream_response(
     content_type = (
         _SUBTITLE_MIME_TYPES.get(suffix)
         or _AUDIO_MIME_TYPES.get(suffix)
+        or _VIDEO_MIME_TYPES.get(suffix)
         or mimetypes.guess_type(filename)[0]
     )
     chunk_size = _AUDIO_STREAM_CHUNK_SIZE if suffix in _AUDIO_EXTENSIONS else _STREAM_CHUNK_SIZE
@@ -818,9 +851,15 @@ def _seekable_stream_response(
         """
         remaining = length
         try:
-            stream.seek(start)
+            with io_lock:
+                if closed:
+                    return
+                stream.seek(start)
             while remaining > 0:
-                chunk = stream.read(min(chunk_size, remaining))
+                with io_lock:
+                    if closed:
+                        break
+                    chunk = stream.read(min(chunk_size, remaining))
                 if not chunk:
                     break
                 remaining -= len(chunk)
