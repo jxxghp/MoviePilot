@@ -2673,3 +2673,41 @@ def test_local_entry_page_recovers_bad_detail(standalone: SimpleNamespace) -> No
     assert not empty.items and empty.total_count == 1
     state.config.write_text("[]")
     assert not state.chain.user_library(user, paged=True).browse_items(start_index=0, limit=2).items
+
+
+def test_favorites_only_hydrate_the_visible_page(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    收藏列表先用已授权定位表过滤，再为当页读卡片及历史。分级变化会立即影响分页。
+    """
+    from app.api.dependencies import locallibrary
+    from app.api.endpoints import mediaserver as endpoints
+    from app.application.mediaserverfavorite import MediaServerFavoriteRecord
+
+    state = standalone
+    monkeypatch.setattr(library, "_CARD_BLOCK", 1)
+    for number in range(10):
+        (state.root / f"Other{number:02}.mp4").touch()
+    assert state.chain.sync_local() == (12, 0)
+    alice = TokenPayload(sub=7, username="alice")
+    visible = state.chain.user_library(alice, history=False)
+    keys = {row.title: key for key, row in visible.items.items()}
+    bob = state.chain.user_library(TokenPayload(sub=8), history=False)
+    hidden = next(key for key, row in bob.items.items() if row.item_type == "Series")
+    records = [MediaServerFavoriteRecord(7, "owner", library.SERVER, key, "snapshot", 0.0)
+               for key in [hidden, keys["电影甲"], *(keys[f"Other{n:02}"] for n in range(10))]]
+    service = Mock()
+    service.list_favorites.return_value = records
+    _restart_library(state, monkeypatch)
+    monkeypatch.setattr(locallibrary, "MediaServerChain", lambda: state.chain)
+    monkeypatch.setattr(library, "managed_local_scan", lambda: True)
+    reads = Mock(wraps=library._CardPages._cache)
+    watch = Mock(return_value={})
+    monkeypatch.setattr(library._CardPages, "_cache", lambda *args: reads(*args))
+    monkeypatch.setattr(library.WatchHistory, "read_many", watch)
+    result, = endpoints.list_favorites(server=library.SERVER, count=1, page=1, userinfo=alice, favorite_service=service)
+    assert result.item_id == keys["电影甲"] and result.favorite and reads.call_count == 1
+    assert watch.call_count == 1 and set(watch.call_args.args[0]) == {keys["电影甲"]}
+    config = json.loads(state.config.read_text())
+    config[0]["allowed_ratings"] = {"7": []}
+    state.config.write_text(json.dumps(config))
+    assert not endpoints.list_favorites(server=library.SERVER, count=1, page=1, userinfo=alice, favorite_service=service)

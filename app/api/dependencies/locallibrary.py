@@ -570,14 +570,22 @@ class LocalMediaAccess:
 
     def visible(self, item_id: str) -> bool:
         """
-        收藏分页前过滤不可见的本地记录，禁用时不加载目录或历史。
+        从当前目录定位收藏候选，禁用时不加载目录或历史。
         """
         if self._available is None:
             self._available = available(self.user)
         if not self._available:
             return False
-        view = self._read(history=True)
-        return view.aliases.get(item_id, item_id) in view.items
+        if self._view is None:
+            self._view = account_library(self.user, history=True, paged=True)
+        return bool(self._view.visible_ids((item_id,)))
+
+    def load_favorite_cards(self, item_ids: tuple[str, ...]) -> None:
+        """
+        只为最终分页选择的作品装载可见卡片和观看状态。
+        """
+        if self._view is not None:
+            self._view.load_visible_items(item_ids)
 
     @_media_item_response()
     def favorite_card(self, record: MediaServerFavoriteRecord) -> media.MediaServerPlayItem:

@@ -1489,6 +1489,31 @@ class LocalLibrary:
                    (self._administrator or self._member not in folder.allowed_ratings)
                    for folder, index in self._snapshots)
 
+    def visible_ids(self, item_ids: tuple[str, ...]) -> set[str]:
+        """
+        从已授权目录定位收藏候选，分级及合并组继续使用逐版本授权结果。
+        """
+        if not self._can_use_manifest():
+            if self._deferred and not self.items:
+                self._load(None, self._browse_history)
+            return {key for key in item_ids if key in self.items or self.aliases.get(key) in self.items}
+        return {key for _, snapshot in self._snapshots if (pages := snapshot.pages)
+                for key in item_ids if key in pages._lookup or pages.aliases.get(key) in pages._lookup}
+
+    def load_visible_items(self, item_ids: tuple[str, ...]) -> None:
+        """
+        收藏分页确定后才装载对应分块和历史。旧季定位表及跨代读取回退到完整授权视图。
+        """
+        if not item_ids or not self._deferred:
+            return
+        if self._can_use_manifest():
+            keys = dict.fromkeys(key if key in pages._lookup else pages.aliases.get(key, key)
+                                 for _, snapshot in self._snapshots if (pages := snapshot.pages) for key in item_ids
+                                 if key in pages._lookup or pages.aliases.get(key) in pages._lookup)
+            if keys and self._hydrate_rows(tuple(keys), history=self._browse_history):
+                return
+        self._load(None, self._browse_history)
+
     def _load_resume(self, limit: int) -> None:
         """
         批量查询授权编号的观看记录，排序后仅读取所需分块。旧记录与新编号共存时以新编号为准。

@@ -2083,6 +2083,13 @@ def _favorite_cards(
                 break
             cursor += 1
         records = visible[offset:offset + count]
+    selected: dict[str, list[str]] = {}
+    for record in records:
+        selected.setdefault(record.server, []).append(record.item_id)
+    for name, keys in selected.items():
+        reader = source(name)
+        if isinstance(reader, LocalMediaAccess):
+            reader.load_favorite_cards(tuple(keys))
     return [source(record.server).favorite_card(record) for record in records]
 
 
