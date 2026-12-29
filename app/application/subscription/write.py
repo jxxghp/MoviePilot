@@ -631,20 +631,43 @@ def add_subscribe(
         media_source=identity.media_source,
         media_id=identity.media_id,
     )
-    extra_kwargs: dict[str, object] = {}
-    if occurrence_id is not None:
-        extra_kwargs["occurrence_id"] = occurrence_id
-    if event_mediainfo is not None and _supports_keyword_arg(
+    pass_event_mediainfo = event_mediainfo is not None and _supports_keyword_arg(
         subscribe_oper.add, "event_mediainfo"
-    ):
-        extra_kwargs["event_mediainfo"] = event_mediainfo
+    )
+    if occurrence_id is None:
+        if pass_event_mediainfo:
+            return subscribe_oper.add(
+                identity=identity,
+                payload=payload,
+                username=username,
+                after_commit=after_commit,
+                notification=notification,
+                event_mediainfo=event_mediainfo,
+            )
+        return subscribe_oper.add(
+            identity=identity,
+            payload=payload,
+            username=username,
+            after_commit=after_commit,
+            notification=notification,
+        )
+    if pass_event_mediainfo:
+        return subscribe_oper.add(
+            identity=identity,
+            payload=payload,
+            username=username,
+            after_commit=after_commit,
+            notification=notification,
+            occurrence_id=occurrence_id,
+            event_mediainfo=event_mediainfo,
+        )
     return subscribe_oper.add(
         identity=identity,
         payload=payload,
         username=username,
         after_commit=after_commit,
         notification=notification,
-        **extra_kwargs,  # type: ignore[arg-type]
+        occurrence_id=occurrence_id,
     )
 
 
@@ -675,20 +698,43 @@ async def async_add_subscribe(
         media_source=identity.media_source,
         media_id=identity.media_id,
     )
-    extra_kwargs: dict[str, object] = {}
-    if occurrence_id is not None:
-        extra_kwargs["occurrence_id"] = occurrence_id
-    if event_mediainfo is not None and _supports_keyword_arg(
+    pass_event_mediainfo = event_mediainfo is not None and _supports_keyword_arg(
         subscribe_oper.async_add, "event_mediainfo"
-    ):
-        extra_kwargs["event_mediainfo"] = event_mediainfo
+    )
+    if occurrence_id is None:
+        if pass_event_mediainfo:
+            return await subscribe_oper.async_add(
+                identity=identity,
+                payload=payload,
+                username=username,
+                after_commit=after_commit,
+                notification=notification,
+                event_mediainfo=event_mediainfo,
+            )
+        return await subscribe_oper.async_add(
+            identity=identity,
+            payload=payload,
+            username=username,
+            after_commit=after_commit,
+            notification=notification,
+        )
+    if pass_event_mediainfo:
+        return await subscribe_oper.async_add(
+            identity=identity,
+            payload=payload,
+            username=username,
+            after_commit=after_commit,
+            notification=notification,
+            occurrence_id=occurrence_id,
+            event_mediainfo=event_mediainfo,
+        )
     return await subscribe_oper.async_add(
         identity=identity,
         payload=payload,
         username=username,
         after_commit=after_commit,
         notification=notification,
-        **extra_kwargs,  # type: ignore[arg-type]
+        occurrence_id=occurrence_id,
     )
 
 
