@@ -19,8 +19,9 @@ from app.runtime.settings import get_runtime_setting
 from app.schemas.exception import RateLimitExceededException
 from app.schemas.types import MediaType
 
-API_PREFIX = "bff/web"
-TOKEN_REQUIRED = "请在戏台之上「控制面板 → 安全设定」生成 API Token，填入站点 API Key 或 Token"
+# 个人 API Token 使用对外接口，网页会话使用 /bff/web。
+API_PREFIX = "api/v1"
+TOKEN_REQUIRED = "请在戏台之上「个人资料 → API Token」生成个人 API Token，填入站点 API Key 或 Token"
 # 当前分类 ID 来自站点分类接口，不受用户界面语言影响。
 _MEDIA_TYPES = {1: MediaType.TV, 2: MediaType.COLLECTION, 3: MediaType.MOVIE, 4: MediaType.TV,
                 5: MediaType.TV, 8: MediaType.MUSIC, 10: MediaType.TV, 11: MediaType.MUSIC}
@@ -138,7 +139,7 @@ class StageAboveSpider:
     @staticmethod
     def torrent_id_from_url(url: str) -> Optional[str]:
         """
-        识别本站详情和下载路径中的稳定种子 ID，供恢复候选时刷新认证信息。
+        识别本站网页详情及新旧 API 地址中的稳定种子 ID，供恢复候选时刷新下载地址和凭据。
 
         :param url: 本站详情或下载地址
         :return: 正整数种子 ID，其他来源或路径返回 None
@@ -146,7 +147,7 @@ class StageAboveSpider:
         parsed = urlsplit(url)
         if parsed.hostname not in {"stageabove.top", "www.stageabove.top"}:
             return None
-        match = re.fullmatch(r"/(?:(?:api|bff/web)/)?torrents/([1-9]\d*)(?:/download)?/?", parsed.path)
+        match = re.fullmatch(r"/(?:(?:api(?:/v1)?|bff/web)/)?torrents/([1-9]\d*)(?:/download)?/?", parsed.path)
         return match[1] if match else None
 
     def _selected_categories(self, mtype: Optional[MediaType], cat: Optional[str]) -> Optional[set[str]]:
