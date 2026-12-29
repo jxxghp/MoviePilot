@@ -2519,6 +2519,46 @@ def test_committed_subscriptions_and_dashboard_do_not_load_full_view(standalone:
     creates.assert_not_called()
 
 
+def test_strict_cold_existence_reads_committed_candidates(standalone: SimpleNamespace,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    严格查重只从同代数据库读取候选及缺集信息，非授权分库和未确认的结果不得进入判断。
+    """
+    from app.application import localrefresh
+
+    state = standalone
+    repo = state.chain.media_server_repository
+    assert state.chain.sync_local() == (2, 0)
+    _restart_library(state, monkeypatch)
+    reader = Mock(wraps=repo.local_candidates)
+    queue = localrefresh.LocalRefreshQueue(state.chain.refresh_local_paths, files.settings_present,
+                                          state.chain.sync_local, candidates=reader)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    with monkeypatch.context() as checks:
+        blocked = Mock(side_effect=AssertionError("冷查重不应读取已发布的卡片块"))
+        checks.setattr(library._CardPages, "_cache", blocked)
+        with mediaserver.media_library_scope(background=True):
+            assert state.download.existing_media(state.tv).seasons == {1: [1, 3]}
+            assert state.download.existing_media(state.film).type == MediaType.MOVIE
+            for source, found in ((MediaSource.TMDB, False), (MediaSource.Douban, True)):
+                target = MediaInfo(type=MediaType.MOVIE, title=" 电影甲 ", year="2024",
+                                   media_source=source, media_id="999")
+                assert bool(state.download.existing_media(target)) is found
+        assert reader.call_count == 4
+        assert all(call.args[0].include_episodes for call in reader.call_args_list)
+        blocked.assert_not_called()
+    reader.reset_mock()
+    with mediaserver.media_library_scope(member=TokenPayload(sub=7)):
+        assert state.module.get_instance().exists(state.tv) is None
+    reader.assert_not_called()
+    state.shows.rename(state.shows.with_name("offline"))
+    with mediaserver.media_library_scope(background=True):
+        assert state.download.existing_media(state.film)
+        with pytest.raises(mediaserver.MediaServerQueryDeferred):
+            state.download.existing_media(state.tv)
+    reader.assert_not_called()
+
+
 def test_compact_browse_fallback_matches_authorized_results(standalone: SimpleNamespace,
                                                        monkeypatch: pytest.MonkeyPatch) -> None:
     """

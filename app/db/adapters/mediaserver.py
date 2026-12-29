@@ -215,7 +215,7 @@ class TransactionalMediaServerRepository:
 
     def local_candidates(self, query: LocalCandidateQuery) -> Optional[dict[str, list[bytes]]]:
         """
-        只读取命中标题或编号的作品及其季。回执和内容在同一 SQL 快照中读取。
+        只读取命中标题或编号的作品及相关季集。回执和内容在同一 SQL 快照中读取。
         """
         if not query.revisions or not (query.ids or query.titles):
             return {}
@@ -229,10 +229,10 @@ class TransactionalMediaServerRepository:
             matches.append(select(entry.id).where(*conditions, entry.title.in_({title.casefold() for title in query.titles})))
         keys = (matches[0].union(matches[1]) if len(matches) == 2 else matches[0]).cte()
         works = select(entry.library, entry.item_id, entry.detail, entry.id).join(keys, entry.id == keys.c.id).cte()
-        seasons = select(entry.library, entry.detail, entry.id).join(
-            works, (entry.library == works.c.library) & (entry.parent_id == works.c.item_id),
-        ).where(entry.kind == "Season")
-        cards = select(works.c.library, works.c.detail, works.c.id).union_all(seasons).subquery()
+        children = select(entry.library, entry.detail, entry.id).join(
+            works, (entry.library == works.c.library) & (entry.work_id == works.c.item_id),
+        ).where(entry.kind == ("Episode" if query.include_episodes else "Season"))
+        cards = select(works.c.library, works.c.detail, works.c.id).union_all(children).subquery()
         statement = select(state.library, state.fingerprint, cards.c.detail).outerjoin(
             cards, state.library == cards.c.library,
         ).where(state.library.in_(list(query.revisions))).order_by(cards.c.id)

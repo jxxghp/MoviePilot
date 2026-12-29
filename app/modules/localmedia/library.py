@@ -24,6 +24,7 @@ from app.adapters.system import locallibrary as files
 from app.application.audio import AudioMetadataHelper
 from app.application.localrefresh import (
     LocalScanStopped,
+    committed_local_candidates,
     committed_local_snapshot,
     is_local_scan_stopped,
     local_scan_status,
@@ -2741,8 +2742,64 @@ class LocalCatalog:
                     if any(folder.id in ready and key in rows.rows for folder, rows in selected):
                         return True, ExistMediaInfo(type=target.type, server=SERVER, server_type="local", itemid=key)
             raise MediaServerQueryDeferred("部分媒体库暂不可用，暂缓判断缺失")
+        return True, self._compact_hit(target, selected, matches)
+
+    def _indexed_existence(self, target: MediaInfo) -> tuple[bool, ExistMediaInfo | None]:
+        """
+        从已校准的持久化索引读取命中的作品和分集。仅处理普通分库，保留多作品与离线回退。
+        """
+        if (not self.scope.background or self.scope.refresh or self._view is not None
+                or not managed_local_scan() or any(folder.merge_group for folder in self.folders)):
+            return False, None
+        marked = self._confirmed_index_pages()
+        if not marked:
+            return False, None
+        ids = {str(target.media_id)} if target.media_source and target.media_id else set()
+        title = (target.title or "").strip().casefold()
+        if not ids and not title:
+            return False, None
+        revisions = {folder.id: pages.fingerprint for folder, pages in marked}
+        rows = committed_local_candidates(LocalCandidateQuery(revisions, ids, {title}, include_episodes=True))
+        if rows is None:
+            return False, None
+        try:
+            selected = [(folder, _CatalogRows(_CatalogRow.from_card(card, updated)
+                         for card, updated, *_ in (from_json(data, cache_strings=False)
+                                                  for data in rows.get(folder.id, ()))))
+                        for folder, _ in marked]
+        except (KeyError, TypeError, ValueError):
+            return False, None
+        if any(not self._published[folder.id][0].confirmed_pages(pages) for folder, pages in marked):
+            raise MediaServerQueryDeferred("媒体库索引正在更新，暂缓判断缺失")
+        matches = self._compact_matches(target, selected)
+        # 多条候选沿用旧视图的目录顺序选择兼容条目编号。
+        return (False, None) if len(matches) > 1 else (True, self._compact_hit(target, selected, matches))
+
+    def _confirmed_index_pages(self) -> list[tuple[files.LocalFolder, _CardPages]]:
+        """
+        只核对分库回执和存储身份。缺少任何可确认分库时让既有查重处理不完整来源。
+        """
+        folders = self._prepare_folders()
+        if len(folders) != len(self.folders):
+            return []
+        marked = []
+        for folder in folders:
+            index, tree = self._published[folder.id]
+            index.restore(tree)
+            pages = index._pages
+            if pages is None or not index.confirmed_pages(pages):
+                return []
+            marked.append((folder, pages))
+        return marked
+
+    @staticmethod
+    def _compact_hit(target: MediaInfo, selected: list[tuple[files.LocalFolder, _CatalogRows]],
+                     matches: list[str]) -> ExistMediaInfo | None:
+        """
+        按确认匹配的作品合并实际分集。使用首个匹配条目的编号作为兼容定位。
+        """
         if not matches:
-            return True, None
+            return None
         seasons: dict[int, set[int]] = defaultdict(set)
         for _, rows in selected:
             for key in matches:
@@ -2750,8 +2807,8 @@ class LocalCatalog:
                     episode = rows.rows[child]
                     if episode.season is not None and episode.episode is not None:
                         seasons[episode.season].add(episode.episode)
-        return True, ExistMediaInfo(type=target.type, server=SERVER, server_type="local", itemid=matches[0],
-                                    seasons={season: sorted(numbers) for season, numbers in seasons.items()})
+        return ExistMediaInfo(type=target.type, server=SERVER, server_type="local", itemid=matches[0],
+                              seasons={season: sorted(numbers) for season, numbers in seasons.items()})
 
     @staticmethod
     def _compact_matches(target: MediaInfo, selected: list[tuple[files.LocalFolder, _CatalogRows]]) -> list[str]:
@@ -2863,10 +2920,9 @@ class LocalCatalog:
         if current_library_scope() is not self.scope:
             raise MediaServerQueryError("本地媒体库授权已失效")
         if strict:
-            status = local_scan_status()
-            if (status.state in {"running", "queued"} and
-                    (not status.library_id or any(folder.id == status.library_id for folder in self.folders))):
-                raise MediaServerQueryDeferred("媒体库索引正在更新，暂缓判断缺失")
+            handled, existing = self._strict_indexed_existence(media)
+            if handled:
+                return existing
         if (result := self._compact_results(media, strict))[0]:
             return result[1]
         if strict:
@@ -2892,3 +2948,15 @@ class LocalCatalog:
                 seasons[season].update(episodes)
         return ExistMediaInfo(type=media.type, server=SERVER, server_type="local", itemid=rows[0].item_id,
                               seasons={season: sorted(numbers) for season, numbers in seasons.items()})
+
+    def _strict_indexed_existence(self, target: MediaInfo | MusicInfo) -> tuple[bool, ExistMediaInfo | None]:
+        """
+        有扫描涉及当前分库时统一暂缓。仅影视候选可使用关系索引。
+        """
+        status = local_scan_status()
+        if (status.state in {"running", "queued"} and
+                (not status.library_id or any(folder.id == status.library_id for folder in self.folders))):
+            raise MediaServerQueryDeferred("媒体库索引正在更新，暂缓判断缺失")
+        if isinstance(target, MediaInfo) and target.type in (MediaType.MOVIE, MediaType.TV):
+            return self._indexed_existence(target)
+        return False, None

@@ -281,16 +281,18 @@ class LocalPageQuery:
 @dataclass(frozen=True, slots=True)
 class LocalCandidateQuery:
     """
-    已授权的发现页候选查询。
+    已授权的发现或查重候选查询。
 
     :param revisions: 当前请求可见的分库及其目录指纹
     :param ids: 发现卡片的原生编号与已缓存跨源映射编号
     :param titles: 允许标题回退的名称
+    :param include_episodes: 严格查重同时读取命中作品的实际分集
     """
 
     revisions: dict[str, str]
     ids: set[str]
     titles: set[str]
+    include_episodes: bool = False
 
 
 @dataclass(slots=True)

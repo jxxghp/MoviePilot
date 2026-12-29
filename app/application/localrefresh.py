@@ -11,7 +11,7 @@ from time import monotonic
 from time import time as timestamp
 from typing import Optional
 
-from app.application.mediaserver import LibraryChangePath, LocalIndexBatch
+from app.application.mediaserver import LibraryChangePath, LocalCandidateQuery, LocalIndexBatch
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.runtime.thread import ThreadHelper
@@ -32,11 +32,13 @@ class LocalRefreshQueue:
 
     def __init__(self, refresh: Callable[[set[LibraryChangePath]], None], enabled: Callable[[], bool],
                  scan: Optional[Callable[[Optional[str]], object]] = None, *,
-                 restore: Optional[Callable[[str, str], Optional[LocalIndexBatch]]] = None):
+                 restore: Optional[Callable[[str, str], Optional[LocalIndexBatch]]] = None,
+                 candidates: Optional[Callable[[LocalCandidateQuery], Optional[dict[str, list[bytes]]]]] = None):
         """
         绑定当前生命周期的刷新入口及轻量配置探测，队列不保存用户身份或媒体对象。
         """
         self.restore = restore
+        self.candidates = candidates
         self._refresh = refresh
         self._scan = scan
         self._requested: set[Optional[str]] = set()
@@ -263,6 +265,14 @@ def committed_local_snapshot(library: str, scope_key: str) -> Optional[LocalInde
     """
     queue = _queue
     return queue.restore(library, scope_key) if queue and queue.can_scan() and queue.restore else None
+
+
+def committed_local_candidates(query: LocalCandidateQuery) -> Optional[dict[str, list[bytes]]]:
+    """
+    通过当前运行周期注入的端口查询指定分库的同代候选。离线工具沿用文件视图。
+    """
+    queue = _queue
+    return queue.candidates(query) if queue and queue.can_scan() and queue.candidates else None
 
 
 def recover_local_scan(library_id: str) -> Optional[LocalScanStatus]:
