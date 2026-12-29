@@ -2491,3 +2491,43 @@ def test_compact_browse_fallback_matches_authorized_results(standalone: SimpleNa
     assert read.call_count == 2
     assert library.LocalLibrary(user, history=False, deferred=True).wallpapers(1) == expected.wallpapers(1)
     load.assert_not_called()
+
+
+@pytest.mark.parametrize("count", [12, 13, 16, 32])
+def test_many_libraries_share_live_revisions(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                            count: int) -> None:
+    """
+    跨越最近访问缓存容量后，严格查重仍能确认全部分库，真正掉盘则暂缓补缺。
+
+    :param standalone: 隔离的成员、宿主和数据库
+    :param monkeypatch: 启用与托管服务相同的读取路径
+    :param count: 包括两个合并来源在内的分库数
+    """
+    state = standalone
+    folders = json.loads(state.config.read_text())
+    folders[0]["merge_group"] = "movies"
+    for number in range(2, count):
+        root = state.config.parent / f"extra{number}"
+        root.mkdir()
+        (root / f"Movie{number}.mp4").touch()
+        folders.append(dict(id=f"c{number}", name=f"其他{number}", root=str(root), users=[7]))
+    folders[-1]["merge_group"] = "movies"
+    (root / f"Movie{count - 1}.nfo").write_text("<movie><title>电影甲</title><tmdbid>91</tmdbid></movie>")
+    state.config.write_text(json.dumps(folders))
+    assert state.chain.sync_local() == (count - 1, 0)
+    _restart_library(state, monkeypatch)
+    monkeypatch.setattr(library, "managed_local_scan", lambda: True)
+    for _ in range(2):
+        with mediaserver.media_library_scope(background=True):
+            exists, missing = state.download.get_no_exists_info(MetaVideo("连续剧乙 S01"), state.tv,
+                                                                raise_on_query_failure=True)
+            assert not exists and missing["tmdb:92"][1].episodes == [2]
+            assert state.module.get_instance().exists(state.film).itemid
+    viewer = TokenPayload(sub=7, username="viewer")
+    assert state.chain.user_library(viewer, paged=True).browse_items(start_index=0, limit=5).total_count == count - 2
+    folders[0]["users"] = folders[-1]["users"] = []
+    state.config.write_text(json.dumps(folders))
+    assert state.chain.user_library(viewer, paged=True).browse_items(start_index=0, limit=5).total_count == count - 3
+    root.rename(root.with_name("offline"))
+    with mediaserver.media_library_scope(background=True), pytest.raises(mediaserver.MediaServerQueryDeferred):
+        state.module.get_instance().exists(state.tv)

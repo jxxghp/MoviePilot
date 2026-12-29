@@ -6,8 +6,12 @@ import base64
 import hashlib
 import time
 import zlib
+from collections import OrderedDict
+from collections.abc import Callable
 from pathlib import Path
+from threading import Lock
 from typing import Any
+from weakref import WeakValueDictionary
 
 from pydantic_core import from_json, to_json
 
@@ -20,6 +24,54 @@ _BLOCK = 384 * 1024
 _MAX_BLOCKS = 256
 _MAX_BYTES = 256 * 1024 * 1024
 _TTL = 48 * 3600
+
+
+class LiveIndexCache[**P, T]:
+    """
+    让构建、阅读和复核期间的同一分库共用发布对象，空闲后只保留最近十二项。
+
+    仅适用于按固定参数调用、支持弱引用的目录树和卡片索引。淘汰最近使用记录
+    不能创建第二套发布锁或使尚未结束的查询误判目录离线。
+    """
+
+    def __init__(self, factory: Callable[P, T]):
+        """
+        为每种索引单独维护在用对象和最近使用记录。
+
+        :param factory: 仅初始化索引、不执行扫描的工厂
+        """
+        self._factory = factory
+        self._lock = Lock()
+        self._live: WeakValueDictionary[tuple[Any, ...], T] = WeakValueDictionary()
+        self._recent: OrderedDict[tuple[Any, ...], T] = OrderedDict()
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> T:
+        """
+        在同一临界区复用仍由请求持有的对象，避免并发未命中生成两个发布者。
+
+        :param args: 目录或分库的身份参数
+        :param kwargs: 工厂的附加选项
+        :return: 对应该身份的共享索引
+        """
+        key = (args, tuple(sorted(kwargs.items())))
+        with self._lock:
+            instance = self._live.get(key)
+            if instance is None:
+                instance = self._factory(*args, **kwargs)
+                self._live[key] = instance
+            self._recent[key] = instance
+            self._recent.move_to_end(key)
+            if len(self._recent) > 12:
+                self._recent.popitem(last=False)
+            return instance
+
+    def cache_clear(self) -> None:
+        """
+        模块停止时切断旧生命周期的引用，重启后从提交回执恢复。
+        """
+        with self._lock:
+            self._recent.clear()
+            self._live.clear()
 
 
 class IndexCache:

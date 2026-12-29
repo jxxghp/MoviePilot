@@ -8,7 +8,6 @@ import re
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
-from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from typing import Any, Literal, NamedTuple, Optional
@@ -19,7 +18,7 @@ from pydantic import TypeAdapter
 from pydantic_core import from_json
 
 import app.schemas.mediaserver as media
-from app.adapters.cache.localmedia import IndexCache
+from app.adapters.cache.localmedia import IndexCache, LiveIndexCache
 from app.adapters.mediastream import _is_audio_path, _is_matching_subtitle
 from app.adapters.system import locallibrary as files
 from app.application.audio import AudioMetadataHelper
@@ -1174,7 +1173,7 @@ class _LibraryIndex:
         return snapshot
 
 
-@lru_cache(maxsize=12)
+@LiveIndexCache
 def _index(library_id: str, root: Path, merge_group: str = "", version: int = 0,
            storage: str = "local", storage_type: str = "") -> _LibraryIndex:
     """
@@ -2185,6 +2184,8 @@ class LocalCatalog:
         self._progress: _ScanProgress | None = None
         self.configured = False
         self.clear_empty = False
+        # 扫描副本不能替代正在服务旧读者的目录树，两者须同时存活至事务发布完成。
+        self._published: dict[str, tuple[_LibraryIndex, files.FolderTree]] = {}
         self._scans: dict[str, files.FolderTree] = {}
         self.episodes: dict[str, dict[int, dict[int, str]]] = defaultdict(dict)
         self.versions: dict[str, list[str]] = defaultdict(list)
@@ -2252,8 +2253,10 @@ class LocalCatalog:
                 if not folder.valid_root():
                     continue
                 scan = files.folder_tree(folder)
+                index = _folder_index(folder)
+                self._published[folder.id] = index, scan
                 if self.scope.refresh:
-                    scan = _folder_index(folder).stage(scan)
+                    scan = index.stage(scan)
                     if not self._refresh_folder(folder, scan, number):
                         continue
                 self._scans[folder.id] = scan
@@ -2322,7 +2325,7 @@ class LocalCatalog:
         """
         for folder, snapshot in self.view._snapshots:
             if revisions.get(folder.id) == snapshot.fingerprint:
-                _folder_index(folder).commit(self._scans[folder.id], snapshot)
+                self._published[folder.id][0].commit(self._scans[folder.id], snapshot)
 
     def _build(self, view: LocalLibrary) -> None:
         """
@@ -2388,7 +2391,7 @@ class LocalCatalog:
         generation = int(time.monotonic() // 60)
         result = []
         for folder in folders:
-            index = _folder_index(folder)
+            index, _ = self._published[folder.id]
             try:
                 snapshot = index.current(())[0] if managed else index.read(generation, keys=())
             except OSError:
@@ -2424,7 +2427,8 @@ class LocalCatalog:
         selected = [(folder, rows) for folder, _, rows in snapshots]
         incomplete = strict and len(selected) != len(self.folders)
         if strict:
-            ready = {folder.id for folder, pages, _ in snapshots if _folder_index(folder).confirmed_pages(pages)}
+            ready = {folder.id for folder, pages, _ in snapshots
+                     if self._published[folder.id][0].confirmed_pages(pages)}
             incomplete = incomplete or len(ready) != len(selected)
         else:
             ready = set()

@@ -31,7 +31,7 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, computed_field
 from pydantic_core import from_json, to_json
 
-from app.adapters.cache.localmedia import IndexCache
+from app.adapters.cache.localmedia import IndexCache, LiveIndexCache
 from app.adapters.system.mediainput import smb_input
 from app.adapters.system.readonlystorage import (
     StorageDirectory,
@@ -1463,7 +1463,7 @@ class _DirectoryTree(_SnapshotReader):
                 self._refreshing = False
 
 
-@lru_cache(maxsize=12)
+@LiveIndexCache
 def scan(root: Path) -> _DirectoryTree:
     """
     以实际目录为键复用文件层快照，不保存可访问该目录的账号。
@@ -1634,9 +1634,11 @@ class StorageTree(_SnapshotReader):
                 self._refreshing = False
 
 
-@lru_cache(maxsize=12)
+@LiveIndexCache
 def _storage_tree(storage: str, kind: str, root: Path) -> StorageTree:
-    """同一存储实例中的相同路径共用一份目录清单，不跨账号或提供方复用。"""
+    """
+    同一存储实例中的相同路径共用一份目录清单，不跨账号或提供方复用。
+    """
     return StorageTree(StorageDirectory(storage, kind, root))
 
 
