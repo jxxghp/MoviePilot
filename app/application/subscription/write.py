@@ -6,9 +6,11 @@
 外部副作用在业务提交后执行，失败不会撤销已经提交的订阅。
 """
 
+import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from enum import Enum
 from typing import Optional, Protocol, Tuple, cast
 from uuid import uuid4
 
@@ -151,6 +153,7 @@ class CreateSubscriptionCommand:
         after_commit: Optional[AfterCommitEffect] = None,
         notification: Mapping[str, JsonData] | None = None,
         occurrence_id: Optional[str] = None,
+        event_mediainfo: Mapping[str, JsonData] | None = None,
     ) -> Tuple[int, str]:
         """
         执行同步新增；事务失败回滚，提交后副作用失败不反向回滚。
@@ -166,6 +169,7 @@ class CreateSubscriptionCommand:
                         username,
                         notification,
                         occurrence_id=occurrence_id,
+                        event_mediainfo=event_mediainfo,
                     ):
                         self._outbox.stage(intent, now)
                 self._unit_of_work.commit()
@@ -203,6 +207,7 @@ class AsyncCreateSubscriptionCommand:
         after_commit: Optional[AsyncAfterCommitEffect] = None,
         notification: Mapping[str, JsonData] | None = None,
         occurrence_id: Optional[str] = None,
+        event_mediainfo: Mapping[str, JsonData] | None = None,
     ) -> Tuple[int, str]:
         """
         执行异步新增；事务失败回滚，提交后副作用失败不反向回滚。
@@ -222,6 +227,7 @@ class AsyncCreateSubscriptionCommand:
                         username,
                         notification,
                         occurrence_id=occurrence_id,
+                        event_mediainfo=event_mediainfo,
                     ):
                         await self._outbox.stage(intent, now)
                 await self._unit_of_work.commit()
@@ -244,6 +250,7 @@ class SubscriptionCreateRequest:
     :param notification: 提交后通知所需的稳定字段；None 表示不附加通知意图
     :param after_commit: 事务提交后执行的兼容回调；None 表示无附加回调
     :param occurrence_id: 本次创建事实的唯一标识，默认自动生成，用于事件幂等键
+    :param event_mediainfo: 供 outbox 投递 subscribe.added 事件使用的完整媒体信息快照；None 时回退订阅写入字段
     """
 
     identity: SubscriptionIdentity
@@ -252,6 +259,7 @@ class SubscriptionCreateRequest:
     notification: Mapping[str, JsonData] | None = None
     after_commit: Optional[AsyncAfterCommitEffect] = None
     occurrence_id: str = field(default_factory=lambda: uuid4().hex)
+    event_mediainfo: Mapping[str, JsonData] | None = None
 
 
 SubscriptionBatchAfterCommitEffect = Callable[
@@ -334,6 +342,7 @@ class AsyncCreateSubscriptionBatchCommand:
                     request.username,
                     request.notification,
                     occurrence_id=request.occurrence_id,
+                    event_mediainfo=request.event_mediainfo,
                 ):
                     await self._outbox.stage(intent, now)
             if created_requests:
@@ -355,6 +364,7 @@ def _subscribe_added_intents(
     notification: Mapping[str, JsonData] | None = None,
     *,
     occurrence_id: Optional[str] = None,
+    event_mediainfo: Mapping[str, JsonData] | None = None,
 ) -> tuple[OutboxIntent, ...]:
     """
     构造订阅新增事件、通知与外部统计的同事务持久投递意图。
@@ -369,7 +379,11 @@ def _subscribe_added_intents(
         "subscribe_id": subscribe_id,
         "idempotency_key": event_key,
         "username": username,
-        "mediainfo": dict(payload),
+        "mediainfo": (
+            dict(event_mediainfo)
+            if event_mediainfo is not None
+            else dict(payload)
+        ),
     }
     intents: list[OutboxIntent] = [
         OutboxIntent(
@@ -502,6 +516,64 @@ def _translate(
     return identity, SubscriptionPatch(payload), username if isinstance(username, str) else None
 
 
+def _json_safe(value: object) -> JsonData:
+    """
+    将媒体字典中的嵌套值转换为可持久化的 JSON 安全数据，避免 outbox 序列化失败。
+    """
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Enum):
+        return _json_safe(value.value)
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Mapping):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return str(value)
+
+
+def _serialize_event_mediainfo(
+    mediainfo: MediaInfo | MusicInfo,
+    *,
+    media_source: MediaSource,
+    media_id: str,
+) -> Optional[dict[str, JsonData]]:
+    """
+    冻结与直发路径一致的完整媒体信息快照，供 outbox 投递 subscribe.added 事件使用。
+
+    仅含基础属性的轻量替身未实现 ``to_dict`` 时返回 None，由下游回退订阅写入字段。
+    """
+    to_dict = getattr(mediainfo, "to_dict", None)
+    if not callable(to_dict):
+        return None
+    raw = to_dict()
+    if not isinstance(raw, Mapping):
+        return None
+    snapshot = {str(key): _json_safe(value) for key, value in raw.items()}
+    if not snapshot.get("media_source"):
+        snapshot["media_source"] = str(media_source)
+    if not snapshot.get("media_id"):
+        snapshot["media_id"] = media_id
+    return snapshot
+
+
+def _supports_keyword_arg(target: object, name: str) -> bool:
+    """
+    判断写入端口方法是否声明了指定关键字参数或可变关键字参数。
+    """
+    if not callable(target):
+        return False
+    try:
+        parameters = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        for param in parameters.values()
+    )
+
+
 def build_subscription_create_request(
     mediainfo: MediaInfo | MusicInfo,
     notification: Mapping[str, JsonData] | None = None,
@@ -516,6 +588,11 @@ def build_subscription_create_request(
     if translated is None:
         return None
     identity, payload, username = translated
+    event_mediainfo = _serialize_event_mediainfo(
+        mediainfo,
+        media_source=identity.media_source,
+        media_id=identity.media_id,
+    )
     return SubscriptionCreateRequest(
         identity=identity,
         payload=payload,
@@ -523,6 +600,7 @@ def build_subscription_create_request(
         notification=notification,
         after_commit=after_commit,
         occurrence_id=occurrence_id or uuid4().hex,
+        event_mediainfo=event_mediainfo,
     )
 
 
@@ -548,13 +626,40 @@ def add_subscribe(
     if translated is None:
         return INCOMPLETE_IDENTITY
     identity, payload, username = translated
+    event_mediainfo = _serialize_event_mediainfo(
+        mediainfo,
+        media_source=identity.media_source,
+        media_id=identity.media_id,
+    )
+    pass_event_mediainfo = event_mediainfo is not None and _supports_keyword_arg(
+        subscribe_oper.add, "event_mediainfo"
+    )
     if occurrence_id is None:
+        if pass_event_mediainfo:
+            return subscribe_oper.add(
+                identity=identity,
+                payload=payload,
+                username=username,
+                after_commit=after_commit,
+                notification=notification,
+                event_mediainfo=event_mediainfo,
+            )
         return subscribe_oper.add(
             identity=identity,
             payload=payload,
             username=username,
             after_commit=after_commit,
             notification=notification,
+        )
+    if pass_event_mediainfo:
+        return subscribe_oper.add(
+            identity=identity,
+            payload=payload,
+            username=username,
+            after_commit=after_commit,
+            notification=notification,
+            occurrence_id=occurrence_id,
+            event_mediainfo=event_mediainfo,
         )
     return subscribe_oper.add(
         identity=identity,
@@ -588,13 +693,40 @@ async def async_add_subscribe(
     if translated is None:
         return INCOMPLETE_IDENTITY
     identity, payload, username = translated
+    event_mediainfo = _serialize_event_mediainfo(
+        mediainfo,
+        media_source=identity.media_source,
+        media_id=identity.media_id,
+    )
+    pass_event_mediainfo = event_mediainfo is not None and _supports_keyword_arg(
+        subscribe_oper.async_add, "event_mediainfo"
+    )
     if occurrence_id is None:
+        if pass_event_mediainfo:
+            return await subscribe_oper.async_add(
+                identity=identity,
+                payload=payload,
+                username=username,
+                after_commit=after_commit,
+                notification=notification,
+                event_mediainfo=event_mediainfo,
+            )
         return await subscribe_oper.async_add(
             identity=identity,
             payload=payload,
             username=username,
             after_commit=after_commit,
             notification=notification,
+        )
+    if pass_event_mediainfo:
+        return await subscribe_oper.async_add(
+            identity=identity,
+            payload=payload,
+            username=username,
+            after_commit=after_commit,
+            notification=notification,
+            occurrence_id=occurrence_id,
+            event_mediainfo=event_mediainfo,
         )
     return await subscribe_oper.async_add(
         identity=identity,

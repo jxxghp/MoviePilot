@@ -20,6 +20,7 @@ from app.application.subscription.write import (
     SubscriptionCreateRequest,
     add_subscribe,
     async_add_subscribe,
+    build_subscription_create_request,
 )
 from app.db.adapters.outbox import (
     SqlAlchemyAsyncOutboxDispatchStore,
@@ -564,3 +565,127 @@ def test_default_async_writer_persists_committed_row(db) -> None:
     persisted = Subscribe.get(db.session, subscribe_id)
     assert persisted is not None
     assert persisted.media_id == "arch-221-async"
+
+
+def _media_with_release_dates(media_id: str) -> MediaInfo:
+    """
+    构造含上映日期字段的电影媒体信息，用于校验 outbox 事件快照完整性。
+    """
+    media = _media(media_id)
+    media.title = "挖掘者"
+    media.tmdb_id = 1248832
+    media.release_date = "2026-09-18"
+    media.release_dates = [
+        {
+            "iso_3166_1": "US",
+            "release_dates": [
+                {"release_date": "2026-09-18T00:00:00.000Z", "type": 3},
+            ],
+        }
+    ]
+    return media
+
+
+def test_sync_add_subscribe_outbox_event_preserves_full_mediainfo_release_dates(db) -> None:
+    """
+    无 after_commit 走 outbox 持久投递时，subscribe.added 事件应携带完整 mediainfo。
+    """
+    db.watermark(Subscribe, OutboxMessage)
+    media = _media_with_release_dates("outbox-sync-release-date")
+
+    subscribe_id, message = add_subscribe(
+        mediainfo=media,
+        subscribe_oper=_writer(),
+    )
+
+    assert subscribe_id > 0
+    assert message == "新增订阅成功"
+    intents = db.session.execute(
+        select(OutboxMessage)
+        .where(OutboxMessage.event_key.contains(media.media_id))
+        .order_by(OutboxMessage.id)
+    ).scalars().all()
+    added_intent = next(intent for intent in intents if intent.topic == "subscribe.added")
+    assert added_intent.status == "pending"
+    event_mediainfo = added_intent.payload["mediainfo"]
+    assert event_mediainfo["release_date"] == "2026-09-18"
+    assert event_mediainfo["release_dates"] == media.release_dates
+    assert event_mediainfo["title"] == "挖掘者"
+
+    rebuilt = MediaInfo()
+    rebuilt.from_dict(event_mediainfo)
+    assert rebuilt.release_date == "2026-09-18"
+    assert rebuilt.release_dates == media.release_dates
+    assert rebuilt.title == "挖掘者"
+
+    report_intent = next(intent for intent in intents if intent.topic == "subscribe.added.report")
+    assert report_intent.payload["subscribe_info"]["name"] == "挖掘者"
+    assert report_intent.payload["subscribe_info"]["media_id"] == media.media_id
+
+
+def test_async_add_subscribe_outbox_event_preserves_full_mediainfo_release_dates(db) -> None:
+    """
+    异步无 after_commit 路径暂存的 subscribe.added 事件同样保留完整 mediainfo。
+    """
+    db.watermark(Subscribe, OutboxMessage)
+    media = _media_with_release_dates("outbox-async-release-date")
+
+    subscribe_id, message = asyncio.run(
+        async_add_subscribe(
+            mediainfo=media,
+            subscribe_oper=_writer(),
+        )
+    )
+
+    assert subscribe_id > 0
+    assert message == "新增订阅成功"
+    intents = db.session.execute(
+        select(OutboxMessage)
+        .where(OutboxMessage.event_key.contains(media.media_id))
+        .order_by(OutboxMessage.id)
+    ).scalars().all()
+    added_intent = next(intent for intent in intents if intent.topic == "subscribe.added")
+    assert added_intent.status == "pending"
+    rebuilt = MediaInfo()
+    rebuilt.from_dict(added_intent.payload["mediainfo"])
+    assert rebuilt.release_date == "2026-09-18"
+    assert rebuilt.release_dates == media.release_dates
+    assert rebuilt.title == "挖掘者"
+
+
+def test_batch_create_request_outbox_event_preserves_full_mediainfo_release_dates(db) -> None:
+    """
+    批量订阅请求通过 build_subscription_create_request 构造时，outbox 事件保留完整 mediainfo。
+    """
+    db.watermark(Subscribe, OutboxMessage)
+    media = _media_with_release_dates("outbox-batch-release-date")
+    media.type = MediaType.TV
+    request = build_subscription_create_request(
+        mediainfo=media,
+        season=1,
+        username="Seerr",
+    )
+    assert request is not None
+
+    async def execute() -> None:
+        async with async_session_scope() as session:
+            command = AsyncCreateSubscriptionBatchCommand(
+                repository=SessionSubscriptionRepository(session),
+                unit_of_work=SqlAlchemyAsyncUnitOfWork(session),
+                outbox=SqlAlchemyAsyncOutboxStager(session),
+            )
+            await command.execute([request])
+
+    asyncio.run(execute())
+
+    intents = db.session.execute(
+        select(OutboxMessage)
+        .where(OutboxMessage.event_key.contains(media.media_id))
+        .order_by(OutboxMessage.id)
+    ).scalars().all()
+    added_intent = next(intent for intent in intents if intent.topic == "subscribe.added")
+    rebuilt = MediaInfo()
+    rebuilt.from_dict(added_intent.payload["mediainfo"])
+    assert rebuilt.release_date == "2026-09-18"
+    assert rebuilt.release_dates == media.release_dates
+    assert rebuilt.title == "挖掘者"
