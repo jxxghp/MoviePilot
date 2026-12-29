@@ -2178,6 +2178,9 @@ def test_local_file_event_limits_legacy_projection_reads(standalone: SimpleNames
     assert {row["relative_path"] for row in deletion.directories.values()} == {"."}
     assert deletion.removed_directories == {files.identity("added")}
     assert unrelated not in (addition.works | deletion.works)
+    assert all({item.item_id for item in call.args[0]} <= batch.works
+               and unrelated not in {item.item_id for item in call.args[0]}
+               for batch, call in zip((addition, deletion), prepare.call_args_list))
     with state.sessions() as db:
         assert db.query(LocalDirectory).filter_by(relative_path="other").one().id == untouched[0]
         assert db.query(LocalMediaEntry).filter_by(item_id=unrelated).one().id == untouched[1]

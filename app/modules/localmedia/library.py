@@ -2742,6 +2742,23 @@ class LocalCatalog:
             if item := self.item(key, library_id):
                 yield item
 
+    def projection_items(self, library_id: str, works: frozenset[str]) -> Iterator[MediaServerItem]:
+        """
+        仅为后台局部提交生成仍存在的顶层作品。已删除作品由数据库根据批次范围清理。
+
+        :param library_id: 单个已确认的非合并分库
+        :param works: 由变化目录和旧版本定位的受影响作品
+        :return: 可写入兼容投影的当前条目
+        """
+        self._require_current_configuration()
+        if not self.can_update_projection():
+            raise MediaServerQueryError("此本地分库不能局部写入兼容投影")
+        view = self.view
+        for key in sorted(works):
+            current = view.items.get(key)
+            if current and not current.parent_id and (item := self.item(key, library_id)) and item.item_id == key:
+                yield item
+
     def _query_rows(self) -> list[tuple[files.LocalFolder, _CardPages, _CatalogRows]] | None:
         """
         获取当前授权的分库汇总，无索引或受限分库交给原有授权和恢复路径。
