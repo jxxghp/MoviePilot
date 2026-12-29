@@ -3005,6 +3005,43 @@ def test_merged_browse_pages_follow_current_sources(standalone: SimpleNamespace,
     wide.assert_not_called()
 
 
+@pytest.mark.parametrize("merged", [False, True])
+def test_indexed_names_follow_browse_positions(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                               merged: bool) -> None:
+    """
+    对照两种排序下的旧名称索引和实际卡片，验证拼音、重复首字母、选库与即时撤权。
+    """
+    state = standalone
+    config = json.loads(state.config.read_text())
+    for row in config:
+        row.update(users=[7], merge_group="shared" if merged else "")
+    state.config.write_text(json.dumps(config))
+    for folder, title in ((state.root, "Alpha"), (state.root, "Ate"), (state.shows, "007"),
+                          (state.shows, "重慶森林"), (state.shows, "Alternate")):
+        (folder / f"{title}.mp4").touch()
+    (state.shows / "Alternate.nfo").write_text("<movie><title>Alternate</title><tmdbid>91</tmdbid></movie>")
+    state.chain.sync_local()
+    user = TokenPayload(sub=7, username="viewer")
+    legacy = library.LocalLibrary(user, history=False)
+    queries = [library.media.MediaServerBrowseIndexQuery(server=library.SERVER, library_id=folder,
+                                                         sort_order=order, keyword=keyword)
+               for folder in (None, "b") for order in ("asc", "desc") for keyword in (None, "missing")]
+    expected = [legacy.browse_index(query) for query in queries]
+    unsupported = Mock(side_effect=AssertionError("持久化名称索引不得读取全库摘要或兼容首字母"))
+    monkeypatch.setattr(library.LocalLibrary, "browse_names", unsupported)
+    monkeypatch.setattr(state.chain.media_server_repository, "get_browse_initials", unsupported)
+    for query, result in zip(queries, expected):
+        with state.chain.member_scope(user, paged=True):
+            assert state.chain.browse_index(query, account=7) == result
+        assert len(result.entries) <= 27
+    config[0]["users"] = []
+    state.config.write_text(json.dumps(config))
+    with state.chain.member_scope(user, paged=True):
+        updated = state.chain.browse_index(queries[0], account=7)
+    assert updated and updated != expected[0]
+    unsupported.assert_not_called()
+
+
 def test_merged_browse_distinguishes_stale_and_empty_page(standalone: SimpleNamespace) -> None:
     """
     归并查询在读页与统计使用同一快照。提交代变化时即使无匹配行也须回退。

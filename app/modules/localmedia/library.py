@@ -2222,36 +2222,49 @@ class LocalLibrary:
         目录指纹或成员分级不允许复用数据库时交给普通视图。电影页可直接还原同代卡片，
         季集和观看记录仍使用本次授权快照。
         """
-        sort = str(query.get("sort_by") or "date_created").strip().casefold()
-        if (not self._page_reader or query.get("parent_id") or query.get("genre") or sort == "random"
-                or query.get("played_filter") in ("played", "unplayed")):
+        details: list[tuple[str, bytes]] = []
+        indexed, selected = self._indexed_query(offset, limit, query, receive=details.extend)
+        if indexed is None or self._page_reader is None:
             return None
+        page = self._page_reader(indexed)
+        if page is None:
+            return None
+        keys, total = page
+        if indexed.merged:
+            loaded = self._hydrate_rows(tuple(keys), history=self._browse_history)
+        else:
+            loaded = self._load_indexed_page(keys, selected, details)
+        return self._ordered_page(keys, total, offset, limit) if loaded else None
+
+    def _indexed_query(self, offset: int, limit: int, query: dict[str, Any], *,
+                       receive: Callable[[list[tuple[str, bytes]]], None] | None = None,
+                       receive_names: Callable[[list[MediaServerBrowseName]], None] | None = None,
+                       ) -> tuple[LocalPageQuery | None, list[tuple[files.LocalFolder, _Index]]]:
+        """
+        名称索引与卡片使用相同的分库、回执和筛选。需要实时复核的分级库仍使用成员视图。
+        """
+        sort = str(query.get("sort_by") or "date_created").strip().casefold()
+        if (query.get("parent_id") or query.get("genre") or sort == "random"
+                or query.get("played_filter") in ("played", "unplayed")):
+            return None, []
         library_id = query.get("library_id")
         merged = any(folder.merge_group for folder, _ in self._snapshots)
         selected = [(f, index) for f, index in self._snapshots if merged or not library_id or library_id == f.id]
         if not selected or any(not index.fingerprint or (not self._administrator and self._member in f.allowed_ratings)
                                for f, index in selected):
-            return None
+            return None, []
         kinds = _normalize_item_types(query.get("item_type"))
         if kinds - {"movie", "series"}:
-            return None
+            return None, []
         order = str(query.get("sort_order") or ("asc" if sort == "name" else "desc")).strip().casefold()
-        details: list[tuple[str, bytes]] = []
-        page = self._page_reader(LocalPageQuery(
+        return LocalPageQuery(
             {f.id: index.fingerprint for f, index in selected},
             {MediaType.MOVIE.value if k == "movie" else MediaType.TV.value for k in kinds},
             str(query.get("keyword") or "").strip().casefold(), str(query["year"]) if query.get("year") else None,
-            sort, order == "desc", offset, limit, details.extend,
+            sort, order == "desc", offset, limit, receive,
             merged=merged, member_library=library_id if merged else None,
-        ))
-        if page is None:
-            return None
-        keys, total = page
-        if merged:
-            loaded = self._hydrate_rows(tuple(keys), history=self._browse_history)
-        else:
-            loaded = self._load_indexed_page(keys, selected, details)
-        return self._ordered_page(keys, total, offset, limit) if loaded else None
+            receive_names=receive_names, include_music=bool(receive_names) and music_enabled(),
+        ), selected
 
     def _load_indexed_page(self, keys: list[str], selected: list[tuple[files.LocalFolder, _Index]],
                            details: list[tuple[str, bytes]]) -> bool:
@@ -2439,7 +2452,19 @@ class LocalLibrary:
         """
         以同一成员和筛选条件生成名称跳转位置，不能跨账号复用。
         """
-        return build_media_server_browse_index([self.browse_names(query)], lambda _: {})
+        return build_media_server_browse_index([self.browse_index_names(query)], lambda _: {})
+
+    def browse_index_names(self, query: media.MediaServerBrowseIndexQuery) -> list[MediaServerBrowseName]:
+        """
+        只从同代持久化目录提取每个首字母的位置，旧目录及实时授权筛选沿用逐名称结果。
+        """
+        if self._page_reader:
+            names: list[MediaServerBrowseName] = []
+            indexed, _ = self._indexed_query(0, 0, dict(query.model_dump(), sort_by="name"),
+                                            receive_names=names.extend)
+            if indexed is not None and self._page_reader(indexed) is not None:
+                return names
+        return self.browse_names(query)
 
     def browse_names(self, query: media.MediaServerBrowseIndexQuery) -> list[MediaServerBrowseName]:
         """

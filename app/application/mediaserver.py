@@ -97,12 +97,14 @@ class MediaServerBrowseName:
     :param item_id: 媒体服务器分配的条目标识
     :param title: 条目的原始展示标题
     :param item_type: 上游条目类型，用于应用音乐开关
+    :param initial: 来自同代本地索引的首字母，未提供时按原始标题计算
     """
 
     offset: int
     item_id: str
     title: str
     item_type: str
+    initial: Optional[str] = None
 
 
 def build_media_server_browse_index(
@@ -124,10 +126,12 @@ def build_media_server_browse_index(
          and (include_music or row.item_type.casefold() not in _BROWSE_MUSIC_TYPES)), 500,
     ))
     for visible in batches:
-        cached = read_initials([row.item_id for row in visible])
+        keys = [row.item_id for row in visible if row.initial is None]
+        cached = read_initials(keys) if keys else {}
         for row in visible:
             known = cached.get(row.item_id)
-            letter = known[1] if known is not None and known[0] == row.title else media_title_initial(row.title)
+            letter = row.initial or (known[1] if known is not None and known[0] == row.title else
+                                     media_title_initial(row.title))
             if letter not in entries:
                 entries[letter] = MediaServerBrowseIndexEntry(
                     letter=letter, offset=row.offset, item_id=row.item_id,
@@ -267,6 +271,8 @@ class LocalPageQuery:
     :param receive: 本次请求接收已验证的电影页原始卡片，旧库或父项页沿用分块恢复
     :param merged: 允许按当前分库顺序合并同编号作品
     :param member_library: 合并时要求作品属于选中的分库，展示字段仍按全部已授权来源归并
+    :param receive_names: 请求每个首字母的首个名称及原始位置，缺少同代索引时回退
+    :param include_music: 名称索引是否显示音乐作品，隐藏时仍保留原分页位置
     """
 
     revisions: dict[str, str]
@@ -280,6 +286,8 @@ class LocalPageQuery:
     receive: Optional[Callable[[list[tuple[str, bytes]]], None]] = None
     merged: bool = False
     member_library: Optional[str] = None
+    receive_names: Optional[Callable[[list[MediaServerBrowseName]], None]] = None
+    include_music: bool = False
 
 
 @dataclass(frozen=True, slots=True)

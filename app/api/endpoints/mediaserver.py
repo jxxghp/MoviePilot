@@ -2375,7 +2375,7 @@ def browse_library_index(
     :return: 媒体库名称索引
     """
     try:
-        with _media_access(query.server, userinfo).browse() as (reader, user_options):
+        with _media_access(query.server, userinfo).browse(paged=True) as (reader, user_options):
             index = reader.browse_index(
                 query, account=userinfo.sub or userinfo.username or "",
                 **user_options,

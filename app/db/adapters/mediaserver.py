@@ -11,7 +11,13 @@ from typing import Any, Optional, TypeVar, Union
 from sqlalchemy import BigInteger, case, func, or_, select, true
 from sqlalchemy.orm import Session
 
-from app.application.mediaserver import LocalCandidateQuery, LocalIndexBatch, LocalPageQuery, MediaServerSyncItem
+from app.application.mediaserver import (
+    LocalCandidateQuery,
+    LocalIndexBatch,
+    LocalPageQuery,
+    MediaServerBrowseName,
+    MediaServerSyncItem,
+)
 from app.db.models.mediaserver import (
     LocalDirectory,
     LocalIndexState,
@@ -150,7 +156,7 @@ class TransactionalMediaServerRepository:
                 known_count = sum(row[4]["works"] for row in receipts) if all(
                     "works" in row[4] for row in receipts) else None
                 return self._entry_page(session, query, generations, known_count)
-            return None if query.merged else self._legacy_page(session, query)
+            return None if query.merged or query.receive_names else self._legacy_page(session, query)
 
     @staticmethod
     def _merged_entry_page(session: Session, query: LocalPageQuery,
@@ -160,13 +166,15 @@ class TransactionalMediaServerRepository:
         """
         item = LocalMediaEntry
         rank = case({key: order for order, key in enumerate(query.revisions)}, value=item.library)
-        merged = select(item.item_id, item.title, item.original, item.kind, item.year, item.premiere, item.rating,
+        merged = select(item.item_id, item.title, item.initial, item.original, item.kind, item.year,
+                        item.premiere, item.rating,
                         func.max(item.modified).over(partition_by=item.item_id).label("modified"),
                         func.row_number().over(partition_by=item.item_id, order_by=rank).label("priority")).where(
             item.library.in_(list(query.revisions)), item.parent_id == "",
         ).subquery()
         columns = merged.c
-        matching = select(columns.item_id, columns.title, columns.modified, columns.premiere, columns.rating).where(
+        matching = select(columns.item_id, columns.title, columns.initial, columns.kind,
+                          columns.modified, columns.premiere, columns.rating).where(
             columns.priority == 1, *TransactionalMediaServerRepository._merged_entry_filters(columns, query),
         ).cte("matching_local_works")
         fields = matching.c
@@ -179,6 +187,8 @@ class TransactionalMediaServerRepository:
         current = select(func.count()).select_from(LocalIndexState).where(
             LocalIndexState.library.in_(list(query.revisions)), LocalIndexState.generation.in_(generations),
         ).scalar_subquery()
+        if query.receive_names:
+            return TransactionalMediaServerRepository._entry_initials(session, query, fields, current, ordering)
         receipt = select(func.count().label("total")).select_from(matching).having(current == len(generations)).subquery()
         rows = session.execute(select(page.c.item_id, receipt.c.total).select_from(receipt.outerjoin(page, true()))
                                .order_by(page.c.position)).all()
@@ -221,15 +231,19 @@ class TransactionalMediaServerRepository:
         if query.keyword:
             conditions.append(or_(item.title.contains(query.keyword, autoescape=True),
                                   item.original.contains(query.keyword, autoescape=True)))
+        current = select(func.count()).select_from(LocalIndexState).where(
+            LocalIndexState.library.in_(list(query.revisions)), LocalIndexState.generation.in_(generations),
+        ).scalar_subquery()
+        if query.receive_names:
+            fields = select(item.item_id, item.title, item.initial, item.kind).where(*conditions).subquery().c
+            order = [column.desc() if query.descending else column.asc() for column in (fields.title, fields.item_id)]
+            return TransactionalMediaServerRepository._entry_initials(session, query, fields, current, order)
         total = known_count
         if total is None or query.item_types or query.year or query.keyword:
             total = session.scalar(select(func.count()).select_from(item).where(*conditions)) or 0
         primary = {"premiere_date": item.premiere, "rating": item.rating}.get(query.sort, item.modified)
         ordering = [item.title, item.item_id] if query.sort == "name" else [primary, item.title, item.item_id]
         order = [column.desc() if query.descending else column.asc() for column in ordering]
-        current = select(func.count()).select_from(LocalIndexState).where(
-            LocalIndexState.library.in_(list(query.revisions)), LocalIndexState.generation.in_(generations),
-        ).scalar_subquery()
         rows = session.execute(select(item.item_id, item.library, item.detail, item.kind).where(
             *conditions, current == len(generations),
         ).order_by(*order).offset(query.offset).limit(query.limit)).all()
@@ -240,6 +254,31 @@ class TransactionalMediaServerRepository:
         if query.receive and rows and all(row.kind == "Movie" for row in rows):
             query.receive([(row.library, row.detail) for row in rows])
         return [row.item_id for row in rows], total
+
+    @staticmethod
+    def _entry_initials(session: Session, query: LocalPageQuery, fields: Any, current: Any,
+                        ordering: list[Any]) -> Optional[tuple[list[str], int]]:
+        """
+        按普通页顺序编号后再取每组首个位置，单次数据库读取最多返回 27 个首字母。
+        """
+        indexed = select(fields.item_id, fields.title, fields.initial, fields.kind,
+                         (func.row_number().over(order_by=ordering) - 1).label("offset")).subquery().c
+        first = select(indexed, func.row_number().over(
+            partition_by=indexed.initial, order_by=indexed.offset,
+        ).label("priority")).where(indexed.initial != "", indexed.title != "")
+        if not query.include_music:
+            first = first.where(indexed.kind.not_in(("MusicAlbum", "Audio")))
+        matches = first.subquery()
+        names = matches.c
+        receipt = select(current.label("count")).where(current == len(query.revisions)).subquery()
+        rows = session.execute(select(names.item_id, names.title, names.kind, names.initial, names.offset).select_from(
+            receipt.outerjoin(matches, names.priority == 1),
+        ).order_by(names.offset)).all()
+        if not rows or query.receive_names is None:
+            return None
+        query.receive_names([MediaServerBrowseName(row.offset, row.item_id, row.title, row.kind, row.initial)
+                             for row in rows if row.item_id])
+        return [], 0
 
     @staticmethod
     def _legacy_page(session: Session, query: LocalPageQuery) -> tuple[list[str], int]:

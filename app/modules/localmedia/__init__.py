@@ -167,10 +167,10 @@ class LocalMediaModule(_ModuleBase):
         :param server: 目标服务器名称
         :param query: 媒体库及筛选条件
         :param options: 可选远端账号参数
-        :return: 已过滤的有序条目名称
+        :return: 带原列表位置的首字母候选，旧索引回退为有序的全部名称
         """
         view = self._member_view(server, options, paged=True)
-        return [view.browse_names(query)] if view else None
+        return [view.browse_index_names(query)] if view else None
 
     def mediaserver_filter_options(self, server: str, *, library_id: str | None = None,
                                    **options: Any) -> MediaServerFilterOptions | None:
