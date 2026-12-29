@@ -325,6 +325,20 @@ def test_multi_audience_rules_match_only_selected_global_route_classes(audiences
     assert len(routed) == int(not audiences or scope in audiences)
 
 
+@pytest.mark.parametrize(("message_type", "delivered"), [(MessageType.Plugin, True), (MessageType.Subscribe, False)])
+def test_untyped_notification_matches_plugin_rules(message_type, delivered):
+    """
+    未声明类型的通知按插件类型投递，不进入只接收其他类型的规则。
+    """
+    rule = NotificationRule(kind="bound", message_types=(message_type.value,))
+    event = Message(title="企业微信IP更新", text="IP 已变更")
+    event.set_notification_route_scope("admin")
+
+    routed = list(routed_notification_messages(event, NotificationConf(type="telegram"), (rule,), has_bound_target=True))
+
+    assert [message.title for message in routed] == (["企业微信IP更新"] if delivered else [])
+
+
 @pytest.mark.parametrize("legacy,expected", [("any", ()), ("admin", ("admin",)), ("user", ("user",)), ("all", ("all",))])
 def test_legacy_single_audience_rules_keep_the_same_scope(legacy, expected):
     """
