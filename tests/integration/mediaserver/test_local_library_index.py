@@ -537,3 +537,21 @@ def test_remote_directory_point_read_and_publication(catalog: SimpleNamespace,
     assert cold._part(prefix, slot).write(b"{}")
     assert not files.storage_contains(folder, clip)
     assert not files.storage_sidecars(folder, clip)
+
+
+def test_prepare_folders_logs_warning_on_oserror(catalog: SimpleNamespace,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    分库扫描抛出 OSError 时应记录告警日志后再跳过，避免远端存储故障静默归零。
+    """
+    warnings: list[str] = []
+    monkeypatch.setattr(library.logger, "warning", lambda message, *_a, **_kw: warnings.append(str(message)))
+    monkeypatch.setattr(files, "folder_tree", Mock(side_effect=OSError("存储附属文件不可用")))
+    folder = files.LocalFolder(id="u115-movies", name="115电影", root=catalog.root, storage="u115", storage_type="u115")
+    scope = library.MediaLibraryScope(member=catalog.first, background=False, refresh=True)
+    session = library.LocalCatalog(scope)
+    session.folders = [folder]
+
+    assert session._prepare_folders() == []
+    assert len(warnings) == 1
+    assert "u115-movies" in warnings[0] and "存储附属文件不可用" in warnings[0]

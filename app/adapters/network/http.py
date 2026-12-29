@@ -927,6 +927,23 @@ class RequestUtils:
         """
         self._headers.update(headers)
 
+    def get_headers(self) -> dict[str, Any]:
+        """
+        返回当前请求头的独立字典快照。
+        """
+        return dict(self._headers)
+
+    def get_user_agent(self) -> Optional[str]:
+        """
+        返回当前请求头中的 User-Agent 值（大小写不敏感）。
+        """
+        for key, value in self._headers.items():
+            if key.lower() == "user-agent" and value is not None:
+                text = str(value).strip()
+                if text:
+                    return text
+        return None
+
     def update_cookies(self, cookies: dict[str, Any]) -> None:
         """
         更新持久会话 Cookie；无持久会话时更新实例默认 Cookie。

@@ -48,6 +48,7 @@ from app.domain.context import MediaInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
 from app.domain.metainfo import MetaInfo, MetaInfoPath
 from app.runtime.features import music_enabled
+from app.runtime.log import logger
 from app.schemas.common import JsonData
 from app.schemas.dashboard import Statistic
 from app.schemas.media import resolve_media_identity
@@ -2257,7 +2258,10 @@ class LocalCatalog:
                         continue
                 self._scans[folder.id] = scan
                 ready.append(folder)
-            except OSError:
+            except OSError as err:
+                logger.warning(
+                    f"本地媒体库准备分库失败，已跳过 {folder.id} ({folder.storage}:{folder.root}): {err}"
+                )
                 continue
         return ready
 

@@ -1129,3 +1129,66 @@ def test_upload_drops_page_cache_of_each_completed_part(tmp_path, monkeypatch):
     assert dropped_after_parts[0][0] == 0
     for previous, current in zip(dropped_after_parts, dropped_after_parts[1:]):
         assert previous[1] == current[0]
+
+
+def test_get_stream_url_returns_session_user_agent(monkeypatch):
+    """
+    115 直链应返回签发 /open/ufile/downurl 时会话实际使用的 W115Storage User-Agent，而非浏览器默认 UA。
+    """
+    monkeypatch.setattr(
+        "app.modules.filemanager.storages.u115.get_runtime_setting",
+        lambda key, default=None: "Mozilla/5.0 BrowserFallback" if key == "NORMAL_USER_AGENT" else default,
+    )
+    storage = U115Pan()
+    storage._request_api = lambda method, endpoint, *_a, **_kw: (
+        {"1": {"url": {"url": "https://cdnfhnfile.115cdn.net/test.nfo"}}}
+        if (method, endpoint) == ("POST", "/open/ufile/downurl")
+        else None
+    )
+    fileitem = FileItem(
+        storage="u115",
+        path="/media/library/movies/demo/movie.nfo",
+        type="file",
+        name="movie.nfo",
+        pickcode="abc123",
+    )
+
+    result = storage.get_stream_url(fileitem)
+
+    assert result == (
+        "https://cdnfhnfile.115cdn.net/test.nfo",
+        {"User-Agent": "W115Storage/2.0"},
+    )
+
+
+def test_get_stream_url_handles_case_insensitive_header_and_fallback(monkeypatch):
+    """
+    请求头中的 User-Agent 应大小写不敏感提取，缺失时回退到 NORMAL_USER_AGENT。
+    """
+    monkeypatch.setattr(
+        "app.modules.filemanager.storages.u115.get_runtime_setting",
+        lambda key, default=None: "Mozilla/5.0 BrowserFallback" if key == "NORMAL_USER_AGENT" else default,
+    )
+    storage = U115Pan()
+    storage._request_api = lambda *_a, **_kw: {
+        "1": {"url": {"url": "https://cdnfhnfile.115cdn.net/test.mkv"}}
+    }
+    fileitem = FileItem(
+        storage="u115",
+        path="/media/library/movies/demo/movie.mkv",
+        type="file",
+        name="movie.mkv",
+        pickcode="abc123",
+    )
+
+    storage._request_utils._headers = {"user-agent": "Custom115/3.0"}
+    assert storage.get_stream_url(fileitem) == (
+        "https://cdnfhnfile.115cdn.net/test.mkv",
+        {"User-Agent": "Custom115/3.0"},
+    )
+
+    storage._request_utils._headers = {"Accept": "application/json"}
+    assert storage.get_stream_url(fileitem) == (
+        "https://cdnfhnfile.115cdn.net/test.mkv",
+        {"User-Agent": "Mozilla/5.0 BrowserFallback"},
+    )

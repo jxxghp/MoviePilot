@@ -1934,6 +1934,28 @@ class U115Pan(StorageBase, metaclass=Singleton):
             return "confirmed"
         return "pending" if remote_size == 0 else "mismatch"
 
+    def _resolve_stream_user_agent(self) -> str:
+        """
+        返回与 /open/ufile/downurl 签链会话一致的 User-Agent。
+        """
+        get_user_agent = getattr(self._request_utils, "get_user_agent", None)
+        if callable(get_user_agent):
+            ua = get_user_agent()
+            if ua:
+                return str(ua)
+        get_headers = getattr(self._request_utils, "get_headers", None)
+        headers = get_headers() if callable(get_headers) else getattr(self._request_utils, "_headers", None)
+        if isinstance(headers, dict):
+            for key, value in headers.items():
+                if str(key).lower() == "user-agent" and value is not None:
+                    text = str(value).strip()
+                    if text:
+                        return text
+        ua = getattr(self._request_utils, "_ua", None)
+        if ua:
+            return str(ua)
+        return str(get_runtime_setting("NORMAL_USER_AGENT"))
+
     def get_stream_url(self, fileitem: _SchemaFileItem) -> Optional[Tuple[str, dict[str, str]]]:
         """
         返回 115 网盘文件的直链与请求头，用于 HTTP Range 渐进式流媒体代理。
@@ -1954,8 +1976,7 @@ class U115Pan(StorageBase, metaclass=Singleton):
         download_url = list(download_info.values())[0].get("url", {}).get("url")
         if not download_url:
             return None
-        ua = getattr(self._request_utils, "_ua", None) or str(get_runtime_setting("NORMAL_USER_AGENT"))
-        return str(download_url), {"User-Agent": str(ua)}
+        return str(download_url), {"User-Agent": self._resolve_stream_user_agent()}
 
     def download(self, fileitem: _SchemaFileItem, path: Optional[Path] = None) -> Optional[Path]:
         """
