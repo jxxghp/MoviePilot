@@ -826,6 +826,45 @@ def test_first_local_sync_batches_mixed_rows(standalone: SimpleNamespace) -> Non
         event.remove(engine, "before_cursor_execute", record)
 
 
+def test_local_projection_keeps_batches_atomic(standalone: SimpleNamespace) -> None:
+    """
+    兼容投影分批入库。后一批失败时，已执行的首批、目录和索引代号均不发布。
+    """
+    from sqlalchemy import event
+
+    repository = standalone.chain.media_server_repository
+    assert standalone.chain.sync_local() == (2, 0)
+    before = repository.local_generations()
+    for number in range(501):
+        (standalone.root / f"New Film {number:04d}.mp4").touch()
+    with standalone.sessions() as db:
+        engine = db.get_bind()
+    insertions = []
+
+    def interrupt(_conn, _cursor, statement, parameters, _context, _many) -> None:
+        """
+        记录两批新增作品，并在第二批执行前模拟数据库失败。
+        """
+        if statement.startswith("INSERT INTO mediaserveritem"):
+            insertions.append(parameters)
+            if len(insertions) == 2:
+                raise OSError("projection interrupted")
+
+    event.listen(engine, "before_cursor_execute", interrupt)
+    try:
+        with pytest.raises(OSError, match="projection interrupted"):
+            standalone.chain.sync_local("a")
+    finally:
+        event.remove(engine, "before_cursor_execute", interrupt)
+    assert len(insertions) == 2
+    assert repository.local_generations() == before
+    with standalone.sessions() as db:
+        assert db.query(MediaServerItem).filter_by(library="a").count() == 1
+    assert standalone.chain.sync_local("a") == (501, 0)
+    with standalone.sessions() as db:
+        assert db.query(MediaServerItem).filter_by(library="a").count() == 502
+
+
 def test_local_page_without_authorized_revisions_never_opens_session() -> None:
     """
     未取得任何已授权目录指纹时不能查询全库，也不能把未确认的目录当作空库。
@@ -2321,7 +2360,7 @@ def test_local_directory_delta_recovers(standalone: SimpleNamespace, monkeypatch
         if failure == "wrong_scope":
             kwargs["batches"] = [replace(batch, scope_key="other-root")]
         if failure == "missing_work":
-            kwargs["batches"] = [replace(batch, works=frozenset(), entries={})]
+            kwargs["batches"] = [replace(batch, works=frozenset(), entries=[])]
         return publish(items, libraries, revisions, **kwargs)
 
     def interrupt(_conn, _cursor, statement, _parameters, _context, _many) -> None:
@@ -3255,6 +3294,8 @@ def test_recover_local_db_without_rescan(standalone: SimpleNamespace, monkeypatc
     else:
         assert sorted(row.episode_number for row in view.items.values() if row.item_type == "Episode") == [1, 3]
         assert len(view.paths) == 2
+        # 回读成功后只保留目录定位。整个缓存不可写时仍需保留已核验的清单供播放和字幕授权。
+        assert (files.folder_tree(folder)._state._pending is not None) == (failure == "cache-down")
     listing.assert_not_called()
 
 

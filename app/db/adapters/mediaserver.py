@@ -376,7 +376,7 @@ class TransactionalMediaServerRepository:
             batch = None
             for row in session.execute(statement.execution_options(yield_per=128)):
                 if batch is None:
-                    batch = LocalIndexBatch(library, scope_key, row.fingerprint, row.manifest, {}, {}, [])
+                    batch = LocalIndexBatch(library, scope_key, row.fingerprint, row.manifest, {}, [], [])
                 batch.directories[row.directory_id] = dict(relative_path=row.relative_path, digest=row.digest,
                                                            listing=row.listing, cards=row.cards)
             if batch and len(batch.directories) == batch.manifest.get("directories"):
@@ -411,7 +411,7 @@ class TransactionalMediaServerRepository:
         """
         所有目录确认成功后才开启写事务。只替换本地投影，保留未扫描的分库和所有外部服务。
         """
-        payloads = [self._payload(item) for item in items]
+        payloads = (self._payload(item) for item in items)
         return self._write(lambda repository: repository.replace_local(
             payloads, libraries, revisions, batches=batches, expected=expected, incremental=incremental,
         ))

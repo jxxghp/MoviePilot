@@ -35,8 +35,10 @@ from app.application.localwatch import WatchHistory
 from app.application.mediaserver import (
     LibraryChangePath,
     LocalCandidateQuery,
+    LocalEntryRow,
     LocalIndexBatch,
     LocalPageQuery,
+    LocalVersionRow,
     MediaLibraryScope,
     MediaServerBrowseName,
     MediaServerItemUnavailable,
@@ -463,7 +465,7 @@ class _Index:
         self.pages: _CardPages | None = None
         self.directory_delta: tuple[str, frozenset[Path], frozenset[str]] | None = None
         self.groups: dict[Path, _Cards] = {}
-        self.descendants: dict[str, list[str]] = defaultdict(list)
+        self._descendants: dict[str, tuple[str, ...]] | None = None
         self.ambiguous = ambiguous
         self.aliases: dict[str, str] = {}
         self.items: dict[str, media.MediaServerItemDetail] = {}
@@ -472,19 +474,47 @@ class _Index:
         self.art: dict[str, Path] = {}
         self.backdrop_art: dict[str, Path] = {}
         self.thumb_art: dict[str, Path] = {}
+        combined: set[str] = set()
         for directory in sorted(groups):
-            self._merge(groups[directory])
+            self._merge(groups[directory], combined)
         self.previous = self._previous_ids(pages)
         for item in self.items.values():
             if item.parent_id:
-                self.descendants[item.parent_id].append(item.item_id)
-                if item.series_id and item.series_id != item.parent_id:
-                    self.descendants[item.series_id].append(item.item_id)
                 # 按单集键取分块时，父项可能在另一个块中。整剧分页会同时加载全部下级块。
                 if parent := self.items.get(item.parent_id):
                     parent.child_count = (parent.child_count or 0) + 1
                     if item.item_type == "Season":
                         parent.season_count = parent.child_count
+
+    def children(self, key: str) -> tuple[str, ...]:
+        """
+        首次按作品取下级时才建立关系。扫描与兼容投影使用已有的父子编号和统计，不复制完整映射。
+
+        :param key: 整剧、季或专辑编号
+        :return: 本快照中按原顺序排列的所有下级编号
+        """
+        if self._descendants is None:
+            groups: dict[str, list[str]] = defaultdict(list)
+            for item in self.items.values():
+                if item.parent_id:
+                    groups[item.parent_id].append(item.item_id)
+                    if item.series_id and item.series_id != item.parent_id:
+                        groups[item.series_id].append(item.item_id)
+            self._descendants = {parent: tuple(items) for parent, items in groups.items()}
+        return self._descendants.get(key, ())
+
+    def publication_receipt(self) -> "_Index":
+        """
+        关系批次冻结后只保留可发布的定位表。缓存不可写时继续持有完整候选快照。
+
+        :return: 用于同一事务完成后切换读者的快照或分块回执
+        """
+        if self.pages is None:
+            return self
+        receipt = _Index({})
+        receipt.fingerprint = self.fingerprint
+        receipt.pages = self.pages
+        return receipt
 
     def _previous_ids(self, pages: Optional["_CardPages"]) -> dict[str, list[str]]:
         """
@@ -544,11 +574,12 @@ class _Index:
                         continue
         return _Index({folder.root: _Cards(folder, videos, ambiguous=self.ambiguous)}, self.ambiguous)
 
-    def _merge(self, group: _Cards) -> None:
+    def _merge(self, group: _Cards, combined: set[str]) -> None:
         """
         多个目录可以包含同一剧集或同一作品的不同版本，取各自最新修改时间。
 
         :param group: 一层目录的只读卡片集合
+        :param combined: 已创建独立版本映射的条目，允许就地合入后续目录
         """
         for legacy, current in group.aliases.items():
             self.aliases[legacy] = current if self.aliases.get(legacy, current) == current else ""
@@ -571,7 +602,15 @@ class _Index:
             if key in group.thumb_art:
                 self.thumb_art.setdefault(key, group.thumb_art[key])
             if key in group.paths:
-                self.paths.setdefault(key, {}).update(group.paths[key])
+                versions = group.paths[key]
+                if key in combined:
+                    self.paths[key].update(versions)
+                elif key in self.paths:
+                    self.paths[key] = {**self.paths[key], **versions}
+                    combined.add(key)
+                else:
+                    # 目录组是已冻结的数据。只有同一条目来自多个目录时才创建合并映射。
+                    self.paths[key] = versions
 
 
 # 分块只保存成员进度填充前的展示字段及根目录内相对路径。不要把整个用户视图序列化。
@@ -811,7 +850,7 @@ class _CardPages:
                                snapshot.fingerprint, manifest, records, entries, versions, base, removed, works)
 
     def _directory_relations(self, snapshot: _Index, directories: dict[Path, files.DirectorySnapshot],
-                             paths: list[Path]) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+                             paths: list[Path]) -> tuple[dict[str, dict[str, Any]], list[LocalVersionRow]]:
         """
         只编码待写入目录的清单、原始卡片和物理版本。
         """
@@ -834,11 +873,10 @@ class _CardPages:
                 for item, versions_by_id in group.paths.items():
                     card = snapshot.items[item]
                     for version, video in versions_by_id.items():
-                        versions.append(dict(library=library, directory_id=key, version_id=version, item_id=item,
-                                             work_id=card.series_id or card.parent_id or item,
-                                             relative_path=str(video.relative_to(self.root)), modified=entry.videos[video],
-                                             classification=files.classification(entry, video),
-                                             nfo_stamp=entry.sidecars.get(video.with_suffix(".nfo").name, ())))
+                        versions.append(LocalVersionRow(library, key, version, item, card.series_id or card.parent_id or item,
+                                                        str(video.relative_to(self.root)), entry.videos[video],
+                                                        files.classification(entry, video),
+                                                        entry.sidecars.get(video.with_suffix(".nfo").name, ())))
             listing = files.directory_record(entry)
             digest = hashlib.sha256(listing)
             digest.update(cards)
@@ -846,23 +884,23 @@ class _CardPages:
                                 listing=listing, cards=cards, digest=digest.hexdigest())
         return records, versions
 
-    def _entry_relations(self, snapshot: _Index, works: frozenset[str] | None) -> dict[str, dict[str, Any]]:
+    def _entry_relations(self, snapshot: _Index, works: frozenset[str] | None) -> list[LocalEntryRow]:
         """
         聚合后的详情仍包含各目录贡献，但只编码本批需要替换的作品和下级条目。
         """
-        entries = {}
+        entries = []
         for key, card in snapshot.items.items():
             work = card.series_id or card.parent_id or key
             if works is not None and work not in works:
                 continue
-            entries[key] = dict(library=self._folder.id, item_id=key, work_id=work,
+            entries.append(LocalEntryRow(library=self._folder.id, item_id=key, work_id=work,
                                 parent_id=card.parent_id or "", kind=card.item_type,
                                 provider=card.media_source.value if card.media_source else "", provider_id=card.media_id or "",
                                 title=card.title.casefold(), original=(card.original_title or "").casefold(),
                                 initial=media_title_initial(card.title) if not card.parent_id else "",
                                 year=str(card.year or ""), premiere=card.premiere_date or str(card.year or ""),
                                 rating=card.rating or 0.0, modified=snapshot.updated[key],
-                                detail=_CARD_DETAIL.dump_json(self._row(snapshot, key), exclude_defaults=True))
+                                detail=_CARD_DETAIL.dump_json(self._row(snapshot, key), exclude_defaults=True)))
         return entries
 
     def _partition(self, snapshot: _Index, previous: Optional["_CardPages"]) -> None:
@@ -1110,7 +1148,9 @@ class _LibraryIndex:
         records = {}
         pages = _CardPages(self._folder, _Index({}), 0)
         try:
-            for key, record in batch.directories.items():
+            # 每次消费一个目录的原始列，避免已还原的卡片仍与全部原始字节同时驻留。
+            for key in list(batch.directories):
+                record = batch.directories.pop(key)
                 relative = record["relative_path"]
                 path = root / relative
                 if files.identity(relative) != key or Path(relative).is_absolute() or ".." in Path(relative).parts:
@@ -1139,9 +1179,12 @@ class _LibraryIndex:
             version = tree.restore_records(records, pending=pending)
         except (KeyError, TypeError, ValueError, IndexError):
             return False
-        pages = _CardPages(self._folder, snapshot, 0)
-        self._pages = pages if pages.publish(snapshot, None, verified=False) else None
-        self._fallback = None if self._pages else snapshot
+        previous = self._pages
+        pages = _CardPages(self._folder, snapshot, 1 - previous.slot if previous else 0)
+        if pages.publish(snapshot, previous, verified=False):
+            self._pages, self._fallback = pages, None
+        else:
+            self._pages, self._fallback = None, snapshot
         self._version = version
         if self._pages and not pending and (directories := tree.checkpoint()):
             self._checkpoint.save(pages.slot, pages.manifest(directories))
@@ -1165,7 +1208,7 @@ class _LibraryIndex:
             self._pages = snapshot.pages
             # 缓存暂时不可写时保留本次已核验结果，下一轮恢复分块后立即释放。
             self._fallback = None if self._pages else snapshot
-            self._active = ref(snapshot)
+            self._active = ref(snapshot) if snapshot.items else None
             self._version = version
             if self._pages and (directories := candidate.checkpoint()):
                 self._checkpoint.save(self._pages.slot, self._pages.manifest(directories))
@@ -1380,22 +1423,8 @@ class _LibraryIndex:
                 progress(0.6 + 0.4 * number / len(directories), f"整理条目（{number}/{len(directories)}）")
         snapshot = self._combine(groups, sidecars)
         del sidecars
-        snapshot.fingerprint = self._fingerprint(directories)
+        snapshot.fingerprint = files.directory_fingerprint(self._folder, directories, music=music_enabled())
         return snapshot
-
-    def _fingerprint(self, directories: dict[Path, files.DirectorySnapshot]) -> str:
-        """
-        保持本机路径的原有指纹。远端也记录已经读取的 NFO 内容，支持元数据时间未变的手动校准。
-        """
-        content = [(str(path), entry.stamp, sorted((p.name, modified) for p, modified in entry.videos.items()),
-                    sorted(entry.sidecars.items())) for path, entry in sorted(directories.items())]
-        if self._folder.storage != "local":
-            return files.identity("page-v3", music_enabled(), self._folder.root_key(), self._folder.merge_group,
-                                  content, [(str(path), entry.metadata) for path, entry in sorted(directories.items())])
-        return files.identity(
-            "page-v2", music_enabled(), self._folder.root_key(), self._folder.merge_group,
-            content,
-        )
 
 
 @LiveIndexCache
@@ -1501,6 +1530,7 @@ class LocalLibrary:
         :param candidate_reader: 仅在发现页状态查询时提供，按授权回执定位匹配的作品和季
         """
         self._readonly = _job_folders is not None and not any(folder.merge_group for folder in _job_folders)
+        self._projection_only = _candidates is not None and self._readonly
         self.burns: dict[str, files.BurnTrack] = {}
         self.history = WatchHistory(getattr(user, "username", None) or "")
         member = getattr(user, "sub", None)
@@ -1544,8 +1574,19 @@ class LocalLibrary:
                                    if index.pages and index.pages.overview}
                 if len(self._overviews) != len(snapshots):
                     self._overviews.clear()
-        if not self._deferred and not self._overviews:
+        if self._projection_only:
+            self._load_projection(snapshots)
+        elif not self._deferred and not self._overviews:
             self._load(item_id, history)
+
+    def _load_projection(self, snapshots: list[tuple[files.LocalFolder, _Index]]) -> None:
+        """
+        普通分库发布只需要顶层视图。目录和单集继续由已冻结的分库快照承担关系写入。
+        """
+        for folder, snapshot in snapshots:
+            for key, row in snapshot.items.items():
+                if not row.parent_id:
+                    self._include(folder, snapshot, key)
 
     def _take_snapshots(self, wanted: tuple[str, ...] | None, _job_progress: _ScanProgress | None,
                         _candidates: dict[str, files.FolderTree] | None) -> list[tuple[files.LocalFolder, _Index]]:
@@ -1738,7 +1779,7 @@ class LocalLibrary:
                     continue
             self._include(folder, snapshot, target)
             if target and target in snapshot.items:
-                for child in snapshot.descendants.get(target, ()):
+                for child in snapshot.children(target):
                     self._include(folder, snapshot, child)
         if any(folder.merge_group for folder in self.folders):
             self._count_children()
@@ -1759,30 +1800,33 @@ class LocalLibrary:
             self.membership.setdefault(key, set()).add(folder.id)
             if previous := snapshot.previous.get(key):
                 self.aliases.update(dict.fromkeys(previous, key))
-                self.history.previous.setdefault(key, []).extend(previous)
+                if not self._projection_only:
+                    self.history.previous.setdefault(key, []).extend(previous)
             if key not in self.items:
                 # 扫描与查重不填入成员进度，未合并的库共享只读卡片，避免常驻第三份全库对象。
                 self.items[key] = snapshot.items[key] if self._readonly else snapshot.items[key].model_copy()
                 self.locations[key] = folder
             self.updated[key] = max(snapshot.updated[key], self.updated.get(key, 0))
-            if key in snapshot.art and key not in self.art:
-                self.art[key] = snapshot.art[key]
-                self.poster_folders[key] = folder
+            if not self._projection_only:
+                self._include_assets(folder, snapshot, key)
+                if versions := snapshot.paths.get(key):
+                    self.paths.setdefault(key, {}).update(versions)
+                    self.sources.update(dict.fromkeys(versions, folder))
+
+    def _include_assets(self, folder: files.LocalFolder, snapshot: _Index, key: str) -> None:
+        """
+        按可见分库顺序补齐图片并保留实际文件的授权来源。
+        """
+        for name, paths, sources, original in (
+            ("poster", self.art, self.poster_folders, snapshot.art),
+            ("backdrop", self.backdrop_art, self.backdrop_folders, snapshot.backdrop_art),
+            ("thumb", self.thumb_art, self.thumb_folders, snapshot.thumb_art),
+        ):
+            if key in original and key not in paths:
+                paths[key] = original[key]
+                sources[key] = folder
                 if not self._readonly:
-                    self.items[key].poster = snapshot.items[key].poster
-            if key in snapshot.backdrop_art and key not in self.backdrop_art:
-                self.backdrop_art[key] = snapshot.backdrop_art[key]
-                self.backdrop_folders[key] = folder
-                if not self._readonly:
-                    self.items[key].backdrop = snapshot.items[key].backdrop
-            if key in snapshot.thumb_art and key not in self.thumb_art:
-                self.thumb_art[key] = snapshot.thumb_art[key]
-                self.thumb_folders[key] = folder
-                if not self._readonly:
-                    self.items[key].thumb = snapshot.items[key].thumb
-            if key in snapshot.paths:
-                self.paths.setdefault(key, {}).update(snapshot.paths[key])
-                self.sources.update(dict.fromkeys(snapshot.paths[key], folder))
+                    setattr(self.items[key], name, getattr(snapshot.items[key], name))
 
     def _count_children(self) -> None:
         """
@@ -2298,7 +2342,7 @@ class LocalLibrary:
         for key in keys:
             folder, index = owners[key]
             self._include(folder, index, key)
-            for child in index.descendants.get(key, ()):
+            for child in index.children(key):
                 self._include(folder, index, child)
         if self._browse_history:
             self._populate()
@@ -2424,7 +2468,7 @@ class LocalLibrary:
         for folder, snapshot in selected:
             for key in keys:
                 self._include(folder, snapshot, key)
-                for child in snapshot.descendants.get(key, ()):
+                for child in snapshot.children(key):
                     self._include(folder, snapshot, child)
         if any(folder.merge_group for folder, _ in selected):
             self._count_children()
@@ -2778,7 +2822,8 @@ class LocalCatalog:
         """
         bases = committed or {}
         batches = []
-        for folder, snapshot in self.view._snapshots:
+        snapshots = self.view._snapshots
+        for position, (folder, snapshot) in enumerate(snapshots):
             if revisions.get(folder.id) != snapshot.fingerprint:
                 continue
             candidate = self._scans[folder.id]
@@ -2791,8 +2836,7 @@ class LocalCatalog:
             finally:
                 # 构建卡片和关系批次共用候选目录。编码完成后归还，避免发布后的索引常驻清单。
                 candidate.release(directories)
-            if snapshot.pages:
-                snapshot.groups = {}
+            snapshots[position] = folder, snapshot.publication_receipt()
         return batches
 
     def publish(self, revisions: dict[str, str]) -> None:
@@ -2807,13 +2851,25 @@ class LocalCatalog:
         """
         只按整剧身份查重，单集的来源编号不参与整剧匹配。
         """
+        if view._projection_only:
+            for _, snapshot in view._snapshots:
+                self._record_projection(snapshot.items, snapshot.paths)
+            return
+        self._record_projection(view.items, view.paths)
         for key, row in view.items.items():
-            self.versions[row.series_id or row.parent_id or key].extend(view.paths.get(key, {}))
             if not row.parent_id:
                 self.titles[(row.title or "").strip().casefold()].append(key)
                 if row.media_source and row.media_id:
                     self.identities[str(row.media_source), row.media_id].append(key)
-            elif row.series_id and row.episode_number is not None and row.season_number is not None:
+
+    def _record_projection(self, items: dict[str, MediaServerItemDetail], paths: dict[str, dict[str, Path]]) -> None:
+        """
+        兼容作品投影只需要实际版本编号和季集映射，不复制单集卡片、访问路径或图片来源。
+        """
+        for key, row in items.items():
+            if versions := paths.get(key):
+                self.versions[row.series_id or row.parent_id or key].extend(versions)
+            if row.parent_id and row.series_id and row.episode_number is not None and row.season_number is not None:
                 self.episodes[row.series_id].setdefault(row.season_number, {})[row.episode_number] = key
 
     def item(self, key: str, library_id: Optional[str] = None) -> Optional[MediaServerItem]:

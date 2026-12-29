@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from itertools import batched
 from pathlib import Path
-from typing import Any, Optional, Protocol, Union
+from typing import Any, NamedTuple, Optional, Protocol, Union
 
 from cachetools import TTLCache, cached
 
@@ -307,6 +307,52 @@ class LocalCandidateQuery:
     include_episodes: bool = False
 
 
+class LocalEntryRow(NamedTuple):
+    """
+    单条已冻结的逻辑条目。事务只为当前 SQL 批次展开参数字典。
+    """
+
+    # 分库、条目、顶层作品和直接父项的稳定编号。
+    library: str
+    item_id: str
+    work_id: str
+    parent_id: str
+    # 条目类型和经核验的媒体来源身份。
+    kind: str
+    provider: str
+    provider_id: str
+    # 规范化标题、原始标题及顶层首字母。
+    title: str
+    original: str
+    initial: str
+    # 年份、首播日期、评分和纳秒级更新时间。
+    year: str
+    premiere: str
+    rating: float
+    modified: int
+    # 成员状态填充前的展示详情及各版本定位。
+    detail: bytes
+
+
+class LocalVersionRow(NamedTuple):
+    """
+    单条已冻结的物理文件记录，保存相对路径和版本分级证据。
+    """
+
+    # 所属分库、目录、文件版本、可播放叶子及顶层作品的稳定编号。
+    library: str
+    directory_id: str
+    version_id: str
+    item_id: str
+    work_id: str
+    # 相对于分库根的路径及纳秒级更新时间。
+    relative_path: str
+    modified: int
+    # 已核验的分级以及同名描述文件修订凭据，缺失时为空。
+    classification: str
+    nfo_stamp: tuple[int, ...]
+
+
 @dataclass(slots=True)
 class LocalIndexBatch:
     """
@@ -317,7 +363,7 @@ class LocalIndexBatch:
     :param fingerprint: 与兼容投影一致的内容指纹
     :param manifest: 恢复时用于核对条目数量与目录状态的摘要
     :param directories: 目录编号到原始清单及卡片
-    :param entries: 逻辑编号到按库归并的作品及子项
+    :param entries: 按库归并的作品及子项
     :param versions: 各物理文件的来源、分类和路径
     :param base_fingerprint: 局部批次所用的原分库指纹，完整快照时为空
     :param removed_directories: 仅在局部批次中显式确认已删除的目录编号
@@ -329,8 +375,8 @@ class LocalIndexBatch:
     fingerprint: str
     manifest: dict[str, Any]
     directories: dict[str, dict[str, Any]]
-    entries: dict[str, dict[str, Any]]
-    versions: list[dict[str, Any]]
+    entries: list[LocalEntryRow]
+    versions: list[LocalVersionRow]
     base_fingerprint: str | None = None
     removed_directories: frozenset[str] = frozenset()
     works: frozenset[str] = frozenset()

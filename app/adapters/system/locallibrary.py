@@ -588,6 +588,42 @@ def identity(*values: object) -> str:
     return hashlib.sha256(json.dumps(values, ensure_ascii=False).encode()).hexdigest()[:32]
 
 
+def directory_fingerprint(folder: LocalFolder, directories: dict[Path, "DirectorySnapshot"],
+                          *, music: bool) -> str:
+    """
+    按目录逐段生成既有指纹。保持旧版 JSON 字节顺序，避免为整库构造列表和编码副本。
+
+    :param folder: 决定指纹格式及存储身份的分库
+    :param directories: 已核验的完整目录
+    :param music: 本次扫描使用的音乐开关
+    :return: 与旧分库回执兼容的指纹
+    """
+    remote = folder.storage != "local"
+    prefix = ("page-v3" if remote else "page-v2", music, folder.root_key(), folder.merge_group)
+    digest = hashlib.sha256(json.dumps(prefix, ensure_ascii=False).encode()[:-1])
+    keys = sorted(directories)
+    rows = ((str(path), entry.stamp, sorted((p.name, modified) for p, modified in entry.videos.items()),
+             sorted(entry.sidecars.items())) for path, entry in ((key, directories[key]) for key in keys))
+    _hash_directory_rows(digest.update, rows)
+    if remote:
+        _hash_directory_rows(digest.update, ((str(path), directories[path].metadata) for path in keys))
+    digest.update(b"]")
+    return digest.hexdigest()[:32]
+
+
+def _hash_directory_rows(update: Callable[[bytes], None], rows: Iterable[object]) -> None:
+    """
+    每次仅编码一行，保留 json.dumps 默认分隔符及空数组格式。
+    """
+    update(b", [")
+    separator = b""
+    for row in rows:
+        update(separator)
+        update(json.dumps(row, ensure_ascii=False).encode())
+        separator = b", "
+    update(b"]")
+
+
 def contained(root: Path, path: Path) -> bool:
     """
     拒绝软链接及非普通文件，读取流和缓存命中时再次校验。
@@ -1340,6 +1376,7 @@ class _SnapshotReader:
             if self._state.stamp and self._state.stamp != entries[self._state.root].stamp:
                 raise ValueError("已发布根目录发生变化")
             self._state.publish(entries)
+            self._state.release(entries)
             self._complete = True
             self._unconfirmed = self._unconfirmed or pending
             self._generation = self._calibrated = int(time.monotonic() // 60)

@@ -2,6 +2,7 @@
 媒体服务器条目缓存的数据访问入口，适配调用方会话及兼容事务执行器。
 """
 
+from collections.abc import Iterable
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
 from uuid import uuid4
@@ -154,7 +155,7 @@ class MediaServerOper(DbOper):
         old = cls._directory_digests(session, batch) if previous else {}
         dirty = {key for key, row in batch.directories.items() if old.get(key) != row["digest"]}
         removed = old.keys() - batch.directories.keys() if batch.base_fingerprint is None else set(batch.removed_directories)
-        works = {row["work_id"] for row in batch.versions if row["directory_id"] in dirty}
+        works = {row.work_id for row in batch.versions if row.directory_id in dirty}
         works.update(cls._remove_directory_rows(session, library, removed | (dirty & old.keys())))
         if batch.base_fingerprint is not None:
             if not works.issubset(batch.works):
@@ -206,11 +207,12 @@ class MediaServerOper(DbOper):
                                                               LocalMediaEntry.work_id.in_(keys)))
         for model, rows in (
             (LocalDirectory, (row for key, row in batch.directories.items() if key in dirty)),
-            (LocalMediaVersion, (row for row in batch.versions if row["directory_id"] in dirty)),
-            (LocalMediaEntry, (row for row in batch.entries.values() if row["work_id"] in works)),
+            (LocalMediaVersion, (row._asdict() for row in batch.versions if row.directory_id in dirty)),
+            (LocalMediaEntry, (row._asdict() for row in batch.entries if row.work_id in works)),
         ):
             for chunk in batched(rows, 500):
-                session.execute(insert(model), list(chunk))
+                # 关联行不需要 ORM 状态或回填主键，直接执行当前批次的列参数。
+                session.execute(insert(model.__table__), list(chunk))
 
     @staticmethod
     def _require_relation_base(batch: LocalIndexBatch, previous: Optional[LocalIndexState],
@@ -224,8 +226,8 @@ class MediaServerOper(DbOper):
                 or previous.fingerprint != batch.base_fingerprint):
             raise ValueError("本地媒体库局部批次的原索引已失效")
         if (not batch.removed_directories.isdisjoint(batch.directories)
-                or any(row["directory_id"] not in batch.directories for row in batch.versions)
-                or any(row["work_id"] not in batch.works for row in batch.entries.values())):
+                or any(row.directory_id not in batch.directories for row in batch.versions)
+                or any(row.work_id not in batch.works for row in batch.entries)):
             raise ValueError("本地媒体库局部批次内容超出变更范围")
 
     @classmethod
@@ -303,7 +305,15 @@ class MediaServerOper(DbOper):
             for marker in versions.values():
                 session.delete(marker)
 
-    def replace_local(self, payloads: list[dict[str, Any]], libraries: Optional[set[str]],
+    @staticmethod
+    def _insert_local_projection(session: Session, additions: list[dict[str, Any]]) -> None:
+        """
+        按批写入兼容投影，显式空值保持不同元数据来源使用同样的列集合。
+        """
+        session.execute(insert(MediaServerItem).execution_options(render_nulls=True), additions)
+        additions.clear()
+
+    def replace_local(self, payloads: Iterable[dict[str, Any]], libraries: Optional[set[str]],
                       revisions: dict[str, str], *, batches: Optional[list[LocalIndexBatch]] = None,
                       expected: Optional[dict[str, str]] = None, incremental: bool = False) -> tuple[int, int]:
         """
@@ -326,6 +336,8 @@ class MediaServerOper(DbOper):
                 if old is None:
                     additions.append(payload)
                     changed += 1
+                    if len(additions) == 500:
+                        self._insert_local_projection(session, additions)
                     continue
                 normalized = dict(payload, seasoninfo={str(k): v for k, v in payload["seasoninfo"].items()},
                                   year=str(payload["year"]) if payload["year"] is not None else None)
@@ -334,8 +346,7 @@ class MediaServerOper(DbOper):
                         setattr(old, key, value)
                     changed += 1
             if additions:
-                # 快照无需回填自增主键，显式空值可让不同来源的条目共享一次批量写入。
-                session.execute(insert(MediaServerItem).execution_options(render_nulls=True), additions)
+                self._insert_local_projection(session, additions)
             for row in previous.values():
                 session.delete(row)
             self._publish_revisions(session, revisions, libraries)

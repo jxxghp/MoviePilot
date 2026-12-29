@@ -5,6 +5,7 @@
 import json
 import os
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,6 +15,32 @@ import pytest
 from app.adapters.system import locallibrary as files
 from app.modules.localmedia import library
 from app.schemas.token import TokenPayload
+
+
+@pytest.mark.parametrize("storage", ["local", "smb-fixture"])
+def test_directory_fingerprint_matches_committed_format(tmp_path: Path, storage: str) -> None:
+    """
+    逐目录计算沿用旧版本字节，包括空库、顺序、特殊字符和远端 NFO 内容。
+    """
+    folder = files.LocalFolder(id="fixture", name="样本", root=tmp_path, storage=storage, merge_group="fixture-group")
+    stamp = (1, 2, 3, 4, 5)
+    entries = {
+        tmp_path / "z": files.DirectorySnapshot(stamp, (), {tmp_path / "z" / "样片.mkv": 17}, {}, {}),
+        tmp_path / "a": files.DirectorySnapshot(stamp, (), {tmp_path / "a" / "Z.mkv": 1, tmp_path / "a" / "A.mkv": 2},
+                                               {"Z.nfo": stamp, "A.nfo": stamp}, {"A.nfo": {"title": '甲"乙'}}),
+    }
+    for directories in ({}, entries):
+        ordered = sorted(directories.items())
+        content = [(str(path), entry.stamp, sorted((p.name, mtime) for p, mtime in entry.videos.items()),
+                    sorted(entry.sidecars.items())) for path, entry in ordered]
+        for music in (False, True):
+            prefix = ("page-v2" if storage == "local" else "page-v3", music, folder.root_key(), folder.merge_group)
+            metadata = () if storage == "local" else ([(str(path), entry.metadata) for path, entry in ordered],)
+            assert files.directory_fingerprint(folder, directories, music=music) == files.identity(*prefix, content, *metadata)
+    changed = dict(entries)
+    changed[tmp_path / "a"] = replace(entries[tmp_path / "a"], metadata={"A.nfo": {"title": "新"}})
+    assert (files.directory_fingerprint(folder, entries, music=True) ==
+            files.directory_fingerprint(folder, changed, music=True)) == (storage == "local")
 
 
 @pytest.fixture
