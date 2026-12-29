@@ -447,8 +447,9 @@ class LocalMediaModule(_ModuleBase):
         return False, None
 
     def mediaserver_user_library(self, user: TokenPayload, item_id: str | None = None,
-                                 history: bool = True, page_reader: Any = None) -> LocalLibrary:
+                                 history: bool = True, page_reader: Any = None,
+                                 candidate_reader: Any = None) -> LocalLibrary:
         """
         只接受宿主验证的账号；禁止跨请求保存成员视图、凭据或进度。
         """
-        return LocalLibrary(user, item_id, history=history, page_reader=page_reader)
+        return LocalLibrary(user, item_id, history=history, page_reader=page_reader, candidate_reader=candidate_reader)

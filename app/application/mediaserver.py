@@ -278,6 +278,21 @@ class LocalPageQuery:
     receive: Optional[Callable[[list[tuple[str, bytes]]], None]] = None
 
 
+@dataclass(frozen=True, slots=True)
+class LocalCandidateQuery:
+    """
+    已授权的发现页候选查询。
+
+    :param revisions: 当前请求可见的分库及其目录指纹
+    :param ids: 发现卡片的原生编号与已缓存跨源映射编号
+    :param titles: 允许标题回退的名称
+    """
+
+    revisions: dict[str, str]
+    ids: set[str]
+    titles: set[str]
+
+
 @dataclass(slots=True)
 class LocalIndexBatch:
     """
@@ -352,6 +367,15 @@ class MediaServerRepository(Protocol):
     def local_snapshot(self, library: str, scope_key: str) -> Optional[LocalIndexBatch]:
         """
         按当前根目录和配置身份恢复同一代的原始目录及卡片，缺失或跨代时返回空值。
+        """
+        ...
+
+    def local_candidates(self, query: LocalCandidateQuery) -> Optional[dict[str, list[bytes]]]:
+        """
+        一次读取指定分库及目录代中的匹配作品和直接季子项。
+
+        :param query: 已授权的分库回执及待查候选
+        :return: 各库命中的卡片。回执过期或旧库还未回填时返回 None
         """
         ...
 

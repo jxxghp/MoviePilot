@@ -518,20 +518,49 @@ async def test_discovery_and_play_links_follow_membership(standalone: SimpleName
     actor = SimpleNamespace(id=7, name="alice", is_superuser=False)
     queries = [MediaStatusQuery(media_source=MediaSource.TMDB, media_id=key, mtype=kind, season=season)
                for key, kind, season in (("91", MediaType.MOVIE, None), ("92", MediaType.TV, 1), ("92", MediaType.TV, 2))]
-    movie, show, other = await discovery.media_status(queries, status, actor)
+    queries.extend(MediaStatusQuery(media_source=MediaSource.TMDB, media_id=str(200 + index), mtype=MediaType.MOVIE)
+                   for index in range(47))
+    with monkeypatch.context() as checks:
+        checks.setattr(library._CardPages, "_cache", Mock(side_effect=AssertionError("发现页读取了卡片块")))
+        movie, show, other, *missing = await discovery.media_status(queries, status, actor)
+        assert len(missing) == 47 and all(row.item_id is None for row in missing)
+        result = await endpoints.exists_local(mtype="电影", media_source=MediaSource.TMDB, media_id="91", service=external, _=user)
     assert movie.server == library.SERVER and movie.item_id and not show.item_id and not other.item_id
-    result = await endpoints.exists_local(mtype="电影", media_source=MediaSource.TMDB, media_id="91", service=external, _=user)
     assert result.data == {"item": {"id": movie.item_id, "server": library.SERVER}}
     play = endpoints.play_item(movie.item_id, _=user, server=library.SERVER)
     assert play.data["url"] == f"/media-library/play?item={movie.item_id}"
     actor.id = user.sub = 8
-    movie2, show, other = await discovery.media_status(queries, status, actor)
+    movie2, show, other, *_ = await discovery.media_status(queries, status, actor)
     assert not movie2.item_id and show.item_id and not other.item_id
     assert not endpoints.play_item(movie.item_id, _=user, server=library.SERVER).success
     assert endpoints.play_item(show.item_id, _=user).data["url"] == f"/media-library/local?item={show.item_id}"
     state.config.write_text("[]")
     assert not any(row.item_id for row in await discovery.media_status(queries, status, actor))
     assert not endpoints.play_item(show.item_id, _=user, server=library.SERVER).success
+
+
+def test_discovery_uses_only_same_generation_and_preserves_title_matching(standalone: SimpleNamespace) -> None:
+    """
+    原始标题与旧视图一致。当前目录与数据库对不上时仍读取新目录，不能用旧代判定未入库。
+    """
+    state = standalone
+    film = state.root / "Film.nfo"
+    film.write_text("<movie><title>MixedCase</title><tmdbid>91</tmdbid><year>2024</year></movie>")
+    assert state.chain.sync_local() == (2, 0)
+    user = TokenPayload(sub=7)
+    view = state.chain.user_library(user, history=False, candidates=True)
+    assert not view.discover_candidates(set(), {"mixedcase"})
+    matches = view.discover_candidates({"92"}, {"MixedCase"})
+    assert [(row.media_id, row.title) for row in matches] == [("91", "MixedCase")]
+    assert not view.items
+    (state.root / "Added.mp4").touch()
+    files.scan(state.root).invalidate()
+    stale = state.chain.user_library(user, history=False, candidates=True)
+    assert stale.revisions != view.revisions
+    assert state.chain.media_server_repository.local_candidates(
+        mediaserver.LocalCandidateQuery(stale.revisions, {"91"}, set()),
+    ) is None
+    assert [row.title for row in stale.discover_candidates(set(), {"Added"})] == ["Added"]
 
 
 @pytest.mark.parametrize("phase", ["queued", "running", "offline"])

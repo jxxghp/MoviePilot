@@ -82,6 +82,9 @@ def upgrade() -> None:
     if not sa.inspect(op.get_bind()).has_index("localmediaentry", "ix_localmediaentry_provider_provider_id_kind"):
         op.create_index("ix_localmediaentry_provider_provider_id_kind", "localmediaentry",
                         ["library", "provider", "provider_id", "kind"])
+    if not sa.inspect(op.get_bind()).has_index("localmediaentry", "ix_localmediaentry_library_parent_provider_id"):
+        op.create_index("ix_localmediaentry_library_parent_provider_id", "localmediaentry",
+                        ["library", "parent_id", "provider_id"])
     if not inspector.has_table("localmediaversion"):
         op.create_table(
             "localmediaversion",

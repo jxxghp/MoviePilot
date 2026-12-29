@@ -33,6 +33,7 @@ from app.application.localrefresh import (
 from app.application.localwatch import WatchHistory
 from app.application.mediaserver import (
     LibraryChangePath,
+    LocalCandidateQuery,
     LocalIndexBatch,
     LocalPageQuery,
     MediaLibraryScope,
@@ -45,6 +46,7 @@ from app.application.mediaserver import (
     changed_storage_paths,
     current_library_scope,
 )
+from app.application.subscription.cards import LibraryCandidate
 from app.domain.context import MediaInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
 from app.domain.metainfo import MetaInfo, MetaInfoPath
@@ -1387,7 +1389,8 @@ class LocalLibrary:
                  _job_folders: list[files.LocalFolder] | None = None,
                  _job_progress: _ScanProgress | None = None,
                  _candidates: dict[str, files.FolderTree] | None = None,
-                 page_reader: Callable[[LocalPageQuery], tuple[list[str], int] | None] | None = None):
+                 page_reader: Callable[[LocalPageQuery], tuple[list[str], int] | None] | None = None,
+                 candidate_reader: Callable[[LocalCandidateQuery], dict[str, list[bytes]] | None] | None = None):
         """
         只加载当前请求可见的目录。
 
@@ -1401,6 +1404,7 @@ class LocalLibrary:
         :param _job_progress: 后台扫描使用与目录枚举相同的分库顺序和进度范围
         :param _candidates: 本次后台即将提交的目录，成员请求始终使用已发布的版本
         :param page_reader: 仅在用户列表分页时提供，查出本页编号后再装入观看状态
+        :param candidate_reader: 仅在发现页状态查询时提供，按授权回执定位匹配的作品和季
         """
         self._readonly = _job_folders is not None and not any(folder.merge_group for folder in _job_folders)
         self.burns: dict[str, files.BurnTrack] = {}
@@ -1426,12 +1430,13 @@ class LocalLibrary:
         self.sources: dict[str, files.LocalFolder] = {}
         self._ratings: dict[str, list[str]] = {}
         self._index_states: dict[str, Literal["indexing", "offline"]] = {}
-        wanted = (item_id,) if item_id else () if page_reader or overview or resume_limit or deferred else None
+        self._deferred = deferred or page_reader is not None or candidate_reader is not None
+        wanted = (item_id,) if item_id else () if self._deferred or overview or resume_limit else None
         snapshots = self._take_snapshots(wanted, _job_progress, _candidates)
         self.revisions = {folder.id: snapshot.fingerprint for folder, snapshot in snapshots}
         self._page_reader = page_reader
+        self._candidate_reader = candidate_reader
         self._browse_history = history
-        self._deferred = deferred or page_reader is not None
         self._snapshots = snapshots
         self._member = member
         self._administrator = administrator
@@ -1513,6 +1518,42 @@ class LocalLibrary:
             if keys and self._hydrate_rows(tuple(keys), history=self._browse_history):
                 return
         self._load(None, self._browse_history)
+
+    def discover_candidates(self, ids: set[str], titles: set[str]) -> list[LibraryCandidate]:
+        """
+        只从已授权的提交代查询指定候选。分级、合并和旧索引仍沿用逐版本视图。
+
+        :param ids: 待匹配的来源编号集合，具体来源由匹配服务核对
+        :param titles: 允许按原始大小写精确匹配的标题
+        :return: 当前授权范围内的候选和可见季
+        """
+        rows = self._indexed_candidates(ids, titles)
+        if rows is None:
+            if self._deferred:
+                self._load(None, history=False)
+            rows = list(self.items.values())
+        seasons: dict[str, set[str]] = defaultdict(set)
+        for row in rows:
+            if row.item_type == "Season" and row.series_id:
+                seasons[row.series_id].add(str(row.season_number))
+        return [LibraryCandidate(str(row.media_source) if row.media_source else None, row.media_id,
+                                 row.title, str(row.year) if row.year else None, row.media_type,
+                                 SERVER, row.item_id, frozenset(seasons.get(row.item_id, ())))
+                for row in rows if not row.parent_id and (row.media_id in ids or row.title in titles)]
+
+    def _indexed_candidates(self, ids: set[str], titles: set[str]) -> list[MediaServerItemDetail] | None:
+        """
+        仅解码命中候选的卡片，保持分库优先顺序。索引不完整时交给原来的读取路径。
+        """
+        if not self._candidate_reader or not self._can_use_manifest():
+            return None
+        if (cards := self._candidate_reader(LocalCandidateQuery(self.revisions, ids, titles))) is None:
+            return None
+        try:
+            return [_CARD_DETAIL.validate_json(data)[0] for folder, _ in self._snapshots
+                    for data in cards.get(folder.id, ())]
+        except (ValueError, TypeError):
+            return None
 
     def _load_resume(self, limit: int) -> None:
         """

@@ -97,13 +97,15 @@ class MediaServerChain(ChainBase):
             return server == LOCAL_MEDIA_SERVER, None
         return cast(tuple[bool, Any], result)
 
-    def user_library(self, user: TokenPayload, item_id: str | None = None, *, history: bool = True, paged: bool = False) -> Any:
+    def user_library(self, user: TokenPayload, item_id: str | None = None, *, history: bool = True,
+                     paged: bool = False, candidates: bool = False) -> Any:
         """
         由宿主模块创建当前请求的目录视图，成员身份不经过插件分发。
         """
         return self.run_module_strict(
             "mediaserver_user_library", user=user, item_id=item_id, history=history,
             page_reader=self.media_server_repository.local_page if paged else None,
+            candidate_reader=self.media_server_repository.local_candidates if candidates else None,
         )
 
     @staticmethod

@@ -386,6 +386,7 @@ class LocalMediaEntry(Base):
         Index("ix_localmediaentry_parent_id_title_item_id", "library", "parent_id", "title", "item_id"),
         Index("ix_localmediaentry_work_id", "library", "work_id"),
         Index("ix_localmediaentry_provider_provider_id_kind", "library", "provider", "provider_id", "kind"),
+        Index("ix_localmediaentry_library_parent_provider_id", "library", "parent_id", "provider_id"),
     )
 
 

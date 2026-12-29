@@ -437,7 +437,7 @@ _METHOD_CONTRACTS = {
         result_contract="LocalLibrary",
         aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
         required_parameters=("user",),
-        optional_parameters=("item_id", "history", "page_reader"),
+        optional_parameters=("item_id", "history", "page_reader", "candidate_reader"),
         public_to_plugins=False,
     ),
     "mediaserver_image_cookies": ModuleMethodContract(

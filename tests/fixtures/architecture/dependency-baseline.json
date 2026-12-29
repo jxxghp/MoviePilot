@@ -970,8 +970,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11884,
-  "edge_sha256": "0abbe54b6bec919cd886f2b16dc3aaea0e8b6481acd7773157774c0aaab3d354",
+  "edge_count": 11886,
+  "edge_sha256": "d2ed2a0ff877147b03cd153a19d60d4a301a1c702c423a40272ef8e799165f72",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -9752,6 +9752,8 @@
     "app.modules.localmedia.library -> app.application.localrefresh",
     "app.modules.localmedia.library -> app.application.localwatch",
     "app.modules.localmedia.library -> app.application.mediaserver",
+    "app.modules.localmedia.library -> app.application.subscription",
+    "app.modules.localmedia.library -> app.application.subscription.cards",
     "app.modules.localmedia.library -> app.domain",
     "app.modules.localmedia.library -> app.domain.context",
     "app.modules.localmedia.library -> app.domain.meta",

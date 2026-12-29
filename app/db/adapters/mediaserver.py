@@ -11,7 +11,7 @@ from typing import Any, Optional, TypeVar, Union
 from sqlalchemy import BigInteger, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.application.mediaserver import LocalIndexBatch, LocalPageQuery, MediaServerSyncItem
+from app.application.mediaserver import LocalCandidateQuery, LocalIndexBatch, LocalPageQuery, MediaServerSyncItem
 from app.db.models.mediaserver import (
     LocalDirectory,
     LocalIndexState,
@@ -212,6 +212,38 @@ class TransactionalMediaServerRepository:
         keys = session.scalars(select(item.item_id).where(*conditions).order_by(*order)
                                .offset(query.offset).limit(query.limit))
         return [key for key in keys if key], total
+
+    def local_candidates(self, query: LocalCandidateQuery) -> Optional[dict[str, list[bytes]]]:
+        """
+        只读取命中标题或编号的作品及其季。回执和内容在同一 SQL 快照中读取。
+        """
+        if not query.revisions or not (query.ids or query.titles):
+            return {}
+        entry = LocalMediaEntry
+        state = LocalIndexState
+        conditions = (entry.library.in_(list(query.revisions)), entry.parent_id == "")
+        matches = []
+        if query.ids:
+            matches.append(select(entry.id).where(*conditions, entry.provider_id.in_(query.ids)))
+        if query.titles:
+            matches.append(select(entry.id).where(*conditions, entry.title.in_({title.casefold() for title in query.titles})))
+        keys = (matches[0].union(matches[1]) if len(matches) == 2 else matches[0]).cte()
+        works = select(entry.library, entry.item_id, entry.detail, entry.id).join(keys, entry.id == keys.c.id).cte()
+        seasons = select(entry.library, entry.detail, entry.id).join(
+            works, (entry.library == works.c.library) & (entry.parent_id == works.c.item_id),
+        ).where(entry.kind == "Season")
+        cards = select(works.c.library, works.c.detail, works.c.id).union_all(seasons).subquery()
+        statement = select(state.library, state.fingerprint, cards.c.detail).outerjoin(
+            cards, state.library == cards.c.library,
+        ).where(state.library.in_(list(query.revisions))).order_by(cards.c.id)
+        with self._session_factory() as session:
+            revisions: dict[str, str] = {}
+            result: dict[str, list[bytes]] = {}
+            for library, fingerprint, detail in session.execute(statement):
+                revisions[library] = fingerprint
+                if detail is not None:
+                    result.setdefault(library, []).append(detail)
+        return result if revisions == query.revisions else None
 
     def local_snapshot(self, library: str, scope_key: str) -> Optional[LocalIndexBatch]:
         """
