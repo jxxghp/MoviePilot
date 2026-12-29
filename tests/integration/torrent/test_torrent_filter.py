@@ -90,6 +90,43 @@ def test_builtin_hdr_rule_matches_hdr_vivid_release():
     assert torrent.pri_order == 100
 
 
+@pytest.mark.parametrize("rust_enabled", [False, True])
+@pytest.mark.parametrize(("rule", "title", "description", "labels", "expected"), [
+    ("HDR", "Babylon 2022 UHD BluRay 2160p x265 10bit HDR-BeiTai", "", [], True),
+    ("HDR", "Loki S01 UHD BluRay 2160p DV HEVC REMUX-FraMeSToR", "", ["HDR"], True),
+    ("HDR", "Blue Planet III S01 2026 2160p WEB-DL HLG H.265-COLAWEB", "", [], True),
+    ("HDR", "Movie 2026 2160p WEB-DL HDR10+ H265", "", [], True),
+    ("HDR", "Movie 2016 1080p HDRip x264", "", [], False),
+    ("HDR", "How Dare You S01 2026 2160p WEB-DL H265 DV", "第22/27集为HDR版", [], False),
+    ("DOLBY", "Dune Part Two 2024 UHD BluRay REMUX 2160p DV-FraMeSToR", "", [], True),
+    ("DOLBY", "Movie 2026 2160p WEB-DL H265", "", ["DV"], True),
+    ("DOLBY", "Movie 2003 DVDRip x264", "", [], False),
+    ("3D", "Gu An 2026 S01E24 2160p WEB-DL H265-UBWEB", "一斩苍穹3D动画版", [], False),
+    ("3D", "Movie 2012 1080p BluRay 3D Half-SBS x264", "", [], True),
+    ("3D", "Movie 2012 3D BluRay 1080p", "3D动画", [], True),
+    ("4K", "The Mask 1994 BluRay 1080p x265-UBits", "美版4K修复原盘 BD压制", [], False),
+    ("4K", "Movie 1991 4K Remastered 2160p BluRay", "附赠1080p版本", [], True),
+    ("4K", "Movie 2026 4K WEB-DL H265", "", [], True),
+    ("UHD", "National Treasure 2004 1080p UHD BluRay DoVi HDR10 x265-PTer", "", [], False),
+    ("UHD", "Breaking Bad S01 BluRay DTS-HD MA5.1 H264-BluHD", "", [], False),
+    ("UHD", "Movie 2024 2160p UHD BluRay REMUX HEVC", "", [], True),
+    ("UHD", "Movie 2024 2160p 4KUHD BluRay HEVC", "", [], True),
+])
+def test_builtin_video_rules_follow_release_naming(rust_enabled, rule, title, description, labels, expected):
+    """
+    内置画质规则应识别常见发布命名，且不受组名、中文备注和母盘说明干扰。
+    """
+    if rust_enabled and not rust_accel.is_available():
+        pytest.skip("未安装 Rust 扩展")
+    module = _build_filter_module(rule_string=rule, rule_set=BUILTIN_RULE_SET)
+    torrent = TorrentInfo(title=title, description=description, labels=labels)
+
+    with patch("app.modules.filter.rust_accel.is_enabled", return_value=rust_enabled):
+        filtered = module.filter_torrents(rule_groups=["test"], torrent_list=[torrent])
+
+    assert filtered == ([torrent] if expected else [])
+
+
 def test_builtin_cnsub_rule_ignores_trailing_file_size_unit():
     """
     内置 CNSUB 规则不应把标题末尾文件大小单位 GB 当成字幕标记。

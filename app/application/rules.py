@@ -935,6 +935,9 @@ def replace_group_name_in_list(
     return result
 
 
+# 内容标明 1080P 或 720P 且没有 2160P 时，4K 与 UHD 描述的是母盘或片源，不是成品分辨率。
+_BELOW_4K_PATTERN: str = r"(?s)^(?!.*(?:2160p|x2160)).*(?:1080[pi]|x1080|720[pi]|x720)"
+
 # 内置规则只在这里维护一份，便于过滤模块和 Agent 工具共享同一套事实来源。
 BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     # 蓝光原盘
@@ -949,7 +952,7 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     # 4K 超高清分辨率
     "4K": {
         "include": [r"4k|2160p|x2160"],
-        "exclude": [],
+        "exclude": [_BELOW_4K_PATTERN],
         "conflict_groups": ["resolution"],
     },
     # 1080P 全高清分辨率
@@ -994,8 +997,8 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 超高清蓝光来源
     "UHD": {
-        "include": [r"UHD|UltraHD"],
-        "exclude": [],
+        "include": [r"(?<![a-z])(?:4K)?UHD|UltraHD"],
+        "exclude": [_BELOW_4K_PATTERN],
     },
     # H.265 视频编码
     "H265": {
@@ -1009,7 +1012,10 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 杜比视界
     "DOLBY": {
-        "include": [r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+|杜比视界"],
+        "include": [
+            r"Dolby[\s.]+Vision|DOVI|杜比视界"
+            r"|(?<![a-z0-9\u4e00-\u9fff])DV(?![a-z0-9\u4e00-\u9fff])"
+        ],
         "exclude": [],
     },
     # 杜比全景声
@@ -1019,7 +1025,10 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 高动态范围图像
     "HDR": {
-        "include": [r"[\s.]+HDR[\s.]+|HDR10|HDR10\+|HDRVivid"],
+        "include": [
+            r"HDR10|HDRVivid"
+            r"|(?<![a-z0-9\u4e00-\u9fff])(?:HDR|HLG)(?![a-z0-9\u4e00-\u9fff])"
+        ],
         "exclude": [],
     },
     # 标准动态范围图像
@@ -1061,7 +1070,7 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 立体视频
     "3D": {
-        "include": [r"3D"],
+        "include": [r"3D(?!\s*(?:[动動][画畫漫]|[国國]漫))"],
         "exclude": [],
     },
     # Hi-Res 无损音频
