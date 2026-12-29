@@ -991,18 +991,17 @@ class _CardPages:
                 selected.update(self._children.get(target, ()))
         return sorted(selected)
 
-    def groups(self, keys: tuple[str, ...] | None = None, *, renew: bool = False) -> dict[Path, _Cards] | None:
+    def groups(self, keys: tuple[str, ...] | None = None) -> dict[Path, _Cards] | None:
         """
         按发布时的摘要校验并还原原始目录卡片。任一必需块缺失时，整次读取按未命中处理。
 
         :param keys: 本次需要的条目标识，省略时用于全库合并或增量比较
-        :param renew: 后台校准时允许延长已验证的缓存有效期
         :return: 未合并的目录卡片
         """
         groups: dict[Path, _Cards] = {}
         for number in self._select(keys):
             slot, digest = self._blocks[number]
-            data = self._cache(number, slot).verified(digest, renew=renew)
+            data = self._cache(number, slot).verified(digest)
             if not data:
                 return None
             for relative, signature, shows, aliases, rows in _CARD_ROWS.validate_json(data):
@@ -1034,11 +1033,14 @@ class _CardPages:
                 if filename:
                     target[key] = self.root / filename
 
-    def read(self, keys: tuple[str, ...] | None, *, renew: bool = False) -> _Index | None:
+    def read(self, keys: tuple[str, ...] | None, *, keep_groups: bool = False) -> _Index | None:
         """
         只合并当前页需要的分块，同一部作品的所有版本与剧集在同次读取中汇总。
+
+        :param keys: 请求的条目标识，省略时取完整索引
+        :param keep_groups: 扫描时保留原始分组供计算目录差异
         """
-        groups = self.groups(keys, renew=renew)
+        groups = self.groups(keys)
         if groups is None:
             return None
         snapshot = _Index(groups, self.ambiguous, pages=self)
@@ -1050,11 +1052,11 @@ class _CardPages:
             item = snapshot.items.get(target)
             # 旧定位表只记录整剧的子块。沿整剧补读，避免误把季所在块当成全部分集。
             if item and item.item_type == "Season" and item.series_id and target not in self._children:
-                groups = self.groups((item.series_id,), renew=renew)
+                groups = self.groups((item.series_id,))
                 if groups is None:
                     return None
                 snapshot = _Index(groups, self.ambiguous, pages=self)
-        if renew and keys is None:
+        if keep_groups and keys is None:
             snapshot.groups = groups
         snapshot.fingerprint = self.fingerprint
         snapshot.pages = self
@@ -1205,7 +1207,7 @@ class _LibraryIndex:
         """
         校验已提交分块供增量构建与发布共同使用。未命中时仍可复用在途请求持有的原始卡片。
         """
-        if self._pages and (groups := self._pages.groups(renew=True)) is not None:
+        if self._pages and (groups := self._pages.groups()) is not None:
             return groups, True
         previous = self._active() if self._active else None
         return (previous.groups if previous else {}), False
@@ -1302,7 +1304,7 @@ class _LibraryIndex:
                 if candidate is None:
                     cached = self.published(keys)
                 else:
-                    cached = self._pages.read(keys, renew=True) if self._pages else None
+                    cached = self._pages.read(keys, keep_groups=True) if self._pages else None
                 if cached is not None:
                     if keys is None and candidate is None:
                         self._active = ref(cached)

@@ -354,44 +354,29 @@ def test_large_library_uses_one_readonly_card_until_scheduled_refresh(catalog: S
 
 
 @pytest.fixture
-def index_redis(monkeypatch: pytest.MonkeyPatch, compose_cache_backend) -> dict[str, object]:
+def unavailable_redis(monkeypatch: pytest.MonkeyPatch, compose_cache_backend) -> Mock:
     """
-    使用宿主实际缓存路由，仅替换 Redis 的最终读写，不访问用户实例。
-
-    :param monkeypatch: 临时替换连接方法
-    :param compose_cache_backend: 测试完成后恢复宿主缓存选择
-    :return: 记录索引各分块和发布清单的键空间
+    配置宿主使用 Redis，并监测所有误入 Redis 的索引请求。
     """
     from app.adapters.cache.redis import RedisBackend
 
-    values: dict[str, object] = {}
-
-    def store(_self, key, value, *, ttl, region):
-        """
-        确保每次写入都带有效期，并且只写入独立区域。
-        """
-        assert region == "local-media" and 0 < ttl <= 48 * 3600
-        values[key] = value
-
+    failed = Mock(side_effect=OSError("redis unavailable"))
     compose_cache_backend("redis")
-    monkeypatch.setattr(RedisBackend, "store", store)
-    monkeypatch.setattr(RedisBackend, "get", lambda _self, key, **_kwargs: values.get(key))
-    return values
+    monkeypatch.setattr(RedisBackend, "store", failed)
+    monkeypatch.setattr(RedisBackend, "get", failed)
+    return failed
 
 
-def test_index_redis_cache_cold_read_and_eviction(catalog: SimpleNamespace, index_redis: dict,
-                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+def test_index_uses_file_cache_with_redis_unavailable(catalog: SimpleNamespace, unavailable_redis: Mock,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    使用 Redis 时本地仅保留挂载保护。重启可以复用目录和 NFO，缓存淘汰或不可用时重建。
+    Redis 配置生效时索引仍使用持久卷，重启复用 NFO，回收文件后重新扫描且保留撤权语义。
     """
-    from app.adapters.cache.redis import RedisBackend
-
     (catalog.root / "A.mp4").touch()
     (catalog.root / "A.nfo").write_text("<movie><title>合成影片</title><mpaa>R</mpaa></movie>")
     key, = library.LocalLibrary(catalog.first, history=False).items
-    assert len(index_redis) >= 6 and str(catalog.root) not in str(index_redis)
-    assert not files._cache_file(catalog.root, "directories-v1").exists()
-    assert not files._cache_file(catalog.root, "nfo-v1").exists()
+    directories = files._cache_file(catalog.root, "directories-v1")
+    assert directories.exists() and files._cache_file(catalog.root, "nfo-v1").exists()
     assert files._cache_file(catalog.root, "mount-v1").exists()
     files.scan.cache_clear()
     library._index.cache_clear()
@@ -402,67 +387,35 @@ def test_index_redis_cache_cold_read_and_eviction(catalog: SimpleNamespace, inde
     monkeypatch.setattr(files, "_parse_nfo", parsing)
     assert library.LocalLibrary(catalog.second, history=False).items[key].title == "合成影片"
     assert not listing.called and not parsing.called
-    index_redis.clear()
+    for cached in directories.parent.iterdir():
+        if cached != files._cache_file(catalog.root, "mount-v1"):
+            cached.unlink()
     assert library.LocalLibrary(catalog.first, key, history=False).items[key].title == "合成影片"
     assert listing.called and parsing.called
-    monkeypatch.setattr(RedisBackend, "store", Mock(side_effect=OSError("offline")))
-    monkeypatch.setattr(RedisBackend, "get", Mock(side_effect=OSError("offline")))
-    assert library.LocalLibrary(catalog.second, history=False).items[key].title == "合成影片"
-    assert not files._cache_file(catalog.root, "directories-v1").exists()
     catalog.config.write_text("[]")
     assert not library.LocalLibrary(catalog.first, history=False).items
+    unavailable_redis.assert_not_called()
 
 
-def test_redis_only_renews_confirmed_scan_blocks(catalog: SimpleNamespace, index_redis: dict,
-                                                monkeypatch: pytest.MonkeyPatch) -> None:
+def test_local_cache_retains_previous_bytes_on_write_failure(catalog: SimpleNamespace,
+                                                           unavailable_redis: Mock,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    兼容旧清单。普通浏览和错误摘要都不改写 Redis，定时检查只给已过半程的有效块续期。
+    磁盘写失败保留上一代，错误摘要不能以已发布内容供后续查询。
     """
     import hashlib
 
-    from app.adapters.cache import localmedia
-
-    cache = files.index_cache(catalog.root, "renew")
-    clock = SimpleNamespace(time=lambda: catalog.minute * 60)
-    monkeypatch.setattr(localmedia, "time", clock)
-    data = b"catalog"
-    digest = hashlib.sha256(data).digest()
-    assert cache.write(data)
-    key, = [key for key, value in index_redis.items() if isinstance(value, list)]
-    assert index_redis[key][-1] == 60
-    catalog.minute += 24 * 60
-    assert cache.verified(digest) == data and cache.verified(b"invalid", renew=True) is None
-    assert index_redis[key][-1] == 60
-    assert cache.verified(digest, renew=True) == data and index_redis[key][-1] == clock.time()
-    before = index_redis[key]
-    catalog.minute += 1
-    assert cache.verified(digest, renew=True) == data and index_redis[key] is before
-    index_redis[key] = before[:2]
-    assert cache.verified(digest, renew=True) == data and index_redis[key][-1] == clock.time()
-
-
-def test_incomplete_redis_blocks_never_replace_confirmed_index(catalog: SimpleNamespace, index_redis: dict,
-                                                               monkeypatch: pytest.MonkeyPatch) -> None:
-    """
-    断写不覆盖上代清单，丢失部分数据、顺序错乱和截断内容都视为缓存未命中。
-    """
-    from app.adapters.cache import localmedia
-    from app.adapters.cache.redis import RedisBackend
+    from app.adapters.cache.backends import FileBackend
 
     cache = files.index_cache(catalog.root, "fixture")
-    monkeypatch.setattr(localmedia, "_BLOCK", 48)
     initial = os.urandom(340)
-    assert cache.write(initial) and cache.read() == initial
+    digest = hashlib.sha256(initial).digest()
+    assert cache.write(initial) and cache.verified(digest) == initial
     with monkeypatch.context() as patch:
-        patch.setattr(RedisBackend, "store", Mock(side_effect=OSError))
-        assert not cache.write(b"changed") and cache.read() == initial
-    key = next(k for k in index_redis if k.endswith(".1"))
-    value = index_redis.pop(key)
-    assert cache.read() is None
-    index_redis[key] = "broken"
-    assert cache.read() is None
-    index_redis[key] = value
-    assert cache.read() == initial
+        patch.setattr(FileBackend, "set", Mock(side_effect=OSError("write failed")))
+        assert not cache.write(b"changed") and cache.verified(digest) == initial
+    assert cache.write(initial[:-1]) and cache.verified(digest) is None
+    unavailable_redis.assert_not_called()
 
 
 @pytest.mark.parametrize("redis", [False, True])
@@ -475,7 +428,7 @@ def test_index_cache_only_reads_requested_blocks(catalog: SimpleNamespace, monke
     from weakref import ref
 
     if redis:
-        request.getfixturevalue("index_redis")
+        request.getfixturevalue("unavailable_redis")
     monkeypatch.setattr(library, "_CARD_BLOCK", 2)
     for number in range(9):
         (catalog.root / f"Movie{number}.mp4").touch()

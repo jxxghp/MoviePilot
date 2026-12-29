@@ -739,7 +739,7 @@ def _cache_file(root: Path, category: str) -> Path:
 
 def index_cache(root: Path, category: str) -> IndexCache:
     """
-    使用同一套路径摘要定位本地与 Redis 中的可再生数据，挂载保护标记单独持久化。
+    使用宿主生成的路径摘要定位本地可再生数据，挂载保护标记单独持久化。
 
     :param root: 当前库授权的根目录
     :param category: 数据种类和版本，远端实例还包括存储摘要
@@ -782,7 +782,7 @@ def _write_cache(path: Path, data: dict[str, Any]) -> None:
 
 class IndexCheckpoint:
     """
-    只将最后一次提交的槽号和摘要留在配置目录。大清单仍走宿主选定的缓存后端。
+    只将最后一次提交的槽号和摘要留在配置目录。大清单由宿主文件缓存保存。
     """
 
     def __init__(self, folder: LocalFolder, music: bool):
@@ -827,7 +827,7 @@ class IndexCheckpoint:
         digest = hashlib.sha256(data).digest()
         cache = index_cache(self.root, f"{self.key}-{slot}")
         previous = _read_cache(self._path)
-        reuse = previous.get("digest") == digest.hex() and cache.verified(digest, renew=True) is not None
+        reuse = previous.get("digest") == digest.hex() and cache.verified(digest) is not None
         if reuse or cache.write(data):
             _write_cache(self._path, {"slot": slot, "digest": digest.hex()})
 
@@ -932,7 +932,7 @@ class _DirectoryState:
 
     def committed(self) -> Self:
         """
-        清除后台写入标记，已发布清单的成员读取不能触发续期或改写。
+        清除后台写入标记，已发布清单的成员读取不能改写。
         """
         self._destination = None
         return self
@@ -1023,9 +1023,8 @@ class _DirectoryState:
         """
         if not self._digest:
             return None
-        renew = self._destination is not None
         if self._parts is None:
-            data = self.cache.verified(self._digest, renew=renew)
+            data = self.cache.verified(self._digest)
             if not data:
                 return None
             if paths is None:
@@ -1035,7 +1034,7 @@ class _DirectoryState:
         result = {}
         for prefix in prefixes:
             if part := self._parts.get(prefix):
-                data = self._part(prefix, part[0]).verified(part[1], renew=renew)
+                data = self._part(prefix, part[0]).verified(part[1])
                 if not data:
                     return None
                 result.update(from_json(data, cache_strings=False))
@@ -1125,7 +1124,7 @@ class _DirectoryState:
         """
         entries: dict[Path, DirectorySnapshot] = {}
         for prefix, (slot, digest) in (self._parts or {}).items():
-            data = self._part(prefix, slot).verified(digest, renew=self._destination is not None)
+            data = self._part(prefix, slot).verified(digest)
             if not data:
                 self._digest = None
                 return {}
