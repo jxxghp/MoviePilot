@@ -458,22 +458,28 @@ def test_merge_series_by_show_identity_and_episode_coordinates(home):
     assert len(limited.paths[first.item_id]) == 1
 
 
-def test_restricted_strm_cannot_delegate_to_unrated_file(home):
+def test_restricted_strm_cannot_delegate_to_unrated_file(home, monkeypatch):
     """
     限制成员只能读取同样获准的本地指针目标，不能借已分级的 STRM 读取另一个版本。
 
     :param home: 临时库环境
+    :param monkeypatch: 监视全库清单调用
     """
     config = json.loads(home.config.read_text())
     config[0]["allowed_ratings"] = {"1": ["G"]}
     home.config.write_text(json.dumps(config))
-    (home.root / "Pointer.strm").write_text(str(home.root / "A.2023.2160p.mkv"))
+    (home.root / "Pointer.strm").write_text("A.2023.2160p.mkv")
     (home.root / "Pointer.nfo").write_text("<movie><mpaa>G</mpaa></movie>")
     item, = library.LocalLibrary(home.user).items.values()
+    inventory = Mock(wraps=files.inventory)
+    monkeypatch.setattr(files, "inventory", inventory)
     query = {"server": library.SERVER, "itemid": item.item_id}
     assert home.client.get("stream", params=query).status_code == 404
     (home.root / "A.2023.2160p.nfo").write_text("<movie><mpaa>G</mpaa></movie>")
     assert home.client.get("stream", params=query).content == b"abcdef"
+    (home.root / "A.2023.2160p.mkv").unlink()
+    assert home.client.get("stream", params=query).status_code == 404
+    inventory.assert_not_called()
 
 
 def test_managed_library_lifecycle(home, tmp_path, monkeypatch):

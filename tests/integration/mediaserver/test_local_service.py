@@ -1645,6 +1645,48 @@ def test_scheduled_index_keeps_new_events(standalone: SimpleNamespace, monkeypat
     assert not standalone.chain.local_index_enabled()
 
 
+@pytest.mark.parametrize("retry", [False, True])
+def test_local_refresh_overflow_calibrates_and_keeps_later_changes(
+    standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, retry: bool,
+) -> None:
+    """
+    普通积压和失败重试均受路径上限约束。完整校准期间到达的新事件仍单独处理。
+    """
+    from app.application import localrefresh
+
+    jobs = []
+    paths = [standalone.shows / f"Changed-{number}.mkv" for number in range(7)]
+    incremental = Mock()
+    calibrate = Mock()
+    queue = localrefresh.LocalRefreshQueue(incremental, files.settings_present, calibrate)
+    monkeypatch.setattr(localrefresh, "_MAX_PENDING_PATHS", 3)
+    monkeypatch.setattr(localrefresh, "ThreadHelper", lambda: SimpleNamespace(submit=jobs.append))
+    monkeypatch.setattr(localrefresh, "time", SimpleNamespace(sleep=lambda _: None))
+
+    def refresh(batch) -> None:
+        """
+        模拟前一批校准失败，且等待期间又到达两条变更。
+        """
+        if batch == set(paths[:2]):
+            queue.request(paths[2:4])
+            raise OSError("fixture")
+
+    incremental.side_effect = refresh
+    calibrate.side_effect = lambda _: queue.request([paths[6]])
+    if retry:
+        queue.request(paths[:2])
+    else:
+        queue.request(paths[:6])
+        assert queue._requested == {None} and not queue._paths
+    assert len(jobs) == 1
+    jobs.pop()()
+    calibrate.assert_called_once_with(None)
+    assert [call.args[0] for call in incremental.call_args_list] == (
+        [set(paths[:2]), {paths[6]}] if retry else [{paths[6]}]
+    )
+    assert not jobs and not queue._requested and not queue._paths
+
+
 @pytest.fixture
 def stored_library(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     """三个互不共享的存储账号提供相同的虚拟目录。只替换底层文件访问，不创建镜像挂载。"""

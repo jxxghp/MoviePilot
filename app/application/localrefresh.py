@@ -18,6 +18,8 @@ from app.runtime.thread import ThreadHelper
 from app.schemas.exception import BusinessRejectedError
 from app.schemas.mediaserver import LocalScanStatus
 
+_MAX_PENDING_PATHS = 4096
+
 
 class LocalScanStopped(BusinessRejectedError):
     """
@@ -111,11 +113,15 @@ class LocalRefreshQueue:
                 return
             if not self._running:
                 self._stop_event.clear()
-            self._requested.add(library_id)
+            if library_id is None:
+                self._requested = {None}
+                self._paths.clear()
+            elif None not in self._requested:
+                self._requested.add(library_id)
             if self._queued_at is None:
                 self._queued_at = monotonic()
             if not self._running or self._stop_event.is_set() or self.status.state == "queued":
-                target = library_id if len(self._requested) == 1 else None
+                target = next(iter(self._requested)) if len(self._requested) == 1 else None
                 self.status = LocalScanStatus(state="queued", library_id=target, updated_at=int(timestamp()))
         self._schedule()
 
@@ -150,13 +156,42 @@ class LocalRefreshQueue:
         with self._lock:
             if self._closed:
                 return
-            for entry in paths:
-                path = entry if isinstance(entry, Path) else entry[1]
-                if path.is_absolute() and ".." not in path.parts:
-                    self._paths.add(entry)
-            if self._paths and self._queued_at is None:
+            self._queue_paths(paths)
+            if (self._paths or self._requested) and self._queued_at is None:
                 self._queued_at = monotonic()
         self._schedule()
+
+    def _queue_paths(self, paths: Iterable[LibraryChangePath]) -> None:
+        """
+        在队列锁内合并路径。宿主有完整校准入口时，达到容量上限就改为一次完整校准。
+        正在执行的校准已取走请求，后续事件仍进入下一批。
+        """
+        if None in self._requested:
+            return
+        for entry in paths:
+            path = entry if isinstance(entry, Path) else entry[1]
+            if not path.is_absolute() or ".." in path.parts:
+                continue
+            self._paths.add(entry)
+            if self._scan and len(self._paths) > _MAX_PENDING_PATHS:
+                self._paths.clear()
+                self._requested = {None}
+                logger.debug("本地媒体库待处理文件变更超过 %d 条，合并为一次完整校准", _MAX_PENDING_PATHS)
+                break
+
+    def _retry_batch(self, paths: set[LibraryChangePath], requests: set[Optional[str]],
+                     queued_at: Optional[float]) -> None:
+        """
+        将失败批次合入新事件。完整校准覆盖此前的提示，合并后仍限制待处理路径数。
+        """
+        self._requested.update(requests)
+        if None in self._requested:
+            self._requested = {None}
+            self._paths.clear()
+        else:
+            self._queue_paths(paths)
+        if queued_at is not None and (self._queued_at is None or queued_at < self._queued_at):
+            self._queued_at = queued_at
 
     def _schedule(self) -> None:
         """
@@ -213,9 +248,7 @@ class LocalRefreshQueue:
                 logger.warning("本地媒体库变更刷新失败，已保留原索引：%s", type(exc).__name__)
                 with self._lock:
                     if retries < 2 and not self._closed and not self._stop_event.is_set():
-                        self._paths.update(paths)
-                        self._requested.update(requests)
-                        self._queued_at = queued_at
+                        self._retry_batch(paths, requests, queued_at)
                         retries += 1
                     else:
                         retries = 0

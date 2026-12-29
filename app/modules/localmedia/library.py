@@ -1752,16 +1752,14 @@ class LocalLibrary:
         :return: 是否允许读取
         """
         ratings = self._ratings.get(folder.id)
+        if (not music_enabled() and _is_audio_path(path)) or not files.storage_contains(folder, path):
+            return False
+        if ratings is None:
+            return folder.storage != "local" or files.contained(folder.root, path)
+        allowed = {value.strip().casefold() for value in ratings if value.strip()}
         if folder.storage != "local":
-            if not music_enabled() and _is_audio_path(path):
-                return False
-            return files.storage_contains(folder, path) and (ratings is None or files.verify_storage_rating(
-                folder, path.with_suffix(".nfo"), {value.strip().casefold() for value in ratings if value.strip()},
-            ))
-        return ((music_enabled() or not _is_audio_path(path)) and files.contained(folder.root, path)
-                and path in files.inventory(folder.root)
-                and (ratings is None or files.rating_allowed(folder.root, path,
-                                                            {name.strip().casefold() for name in ratings if name.strip()})))
+            return files.verify_storage_rating(folder, path.with_suffix(".nfo"), allowed)
+        return files.contained(folder.root, path) and files.rating_allowed(folder.root, path, allowed)
 
     def _populate(self, records: dict[str, dict[str, Any]] | None = None) -> None:
         """
