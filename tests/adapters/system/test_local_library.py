@@ -5,6 +5,8 @@
 import json
 import os
 import subprocess
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import BoundedSemaphore, Event
 from unittest.mock import Mock
 
 import pytest
@@ -131,6 +133,75 @@ def test_render_limits_and_timeline(video, mode):
     assert ("tonemap=" in " ".join(args)) == (mode == "720")
 
 
+def test_concurrent_render_shares_output_without_blocking_probe(video, monkeypatch):
+    """
+    同版本同片只执行一次命令，探测名额独立，文件原地替换后重新生成。
+    """
+    path, runner = video
+    entered, waiting, release = Event(), Event(), Event()
+    monkeypatch.setattr(files, "_rendered_media", files._RenderedMedia())
+
+    class ObservedFuture(Future):
+        """
+        通知测试第二个请求已加入第一个渲染任务。
+        """
+
+        def result(self, timeout=None):
+            """
+            按原超时等待，并让测试线程能确定何时放行转码器。
+            """
+            waiting.set()
+            return super().result(timeout)
+
+    def process(command, **_options):
+        """
+        挂起渲染命令，同时允许探测命令返回。
+        """
+        if command[0] == "ffprobe":
+            return Mock(stdout=b"{}")
+        entered.set()
+        assert release.wait(5)
+        return Mock(stdout=path.read_bytes())
+
+    runner.side_effect = process
+    monkeypatch.setattr(files, "Future", ObservedFuture)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(files.render, path, 0, "720")
+        try:
+            assert entered.wait(5)
+            second = executor.submit(files.render, path, 0, "720")
+            assert waiting.wait(5)
+            assert files._probe(path, 1, 7) == {}
+        finally:
+            release.set()
+        assert first.result(5) == second.result(5) == b"fixture"
+    assert runner.call_count == 2
+    assert files.render(path, 0, "720") == b"fixture"
+    path.write_bytes(b"new fixture")
+    assert files.render(path, 0, "720") == b"new fixture"
+    assert runner.call_count == 3
+
+
+def test_render_queue_timeout_and_byte_limit(video, monkeypatch):
+    """
+    饱和时不创建进程，替换失效数据时保持累计字节数限制。
+    """
+    path, runner = video
+    cache = files._RenderedMedia()
+    monkeypatch.setattr(files, "_rendered_media", cache)
+    monkeypatch.setattr(files, "_PROCESS_WAIT", 0)
+    monkeypatch.setattr(files, "_RENDER_BYTES", 5)
+    slots = BoundedSemaphore(1)
+    monkeypatch.setattr(files, "_RENDER_SLOTS", slots)
+    with slots, pytest.raises(TimeoutError):
+        files.render(path, 0, "720")
+    runner.assert_not_called()
+    runner.return_value.stdout = b"part"
+    for position in (0, 6, 0):
+        assert files.render(path, position, "720") == b"part"
+    assert runner.call_count == 3 and cache._bytes == 4
+
+
 def test_ffmpeg_build_features_control_hdr_profiles(tmp_path, monkeypatch):
     """
     最小 FFmpeg 无法色调映射时隐藏 HDR 档位，替换程序后重新校验可用滤镜。
@@ -201,13 +272,13 @@ def test_subtitle_render_uses_fixed_filter_path(video, monkeypatch):
     external, embedded, bitmap = files.burn_tracks(path, original, [track])
     assert external.profile != embedded.profile
     assert bitmap.bitmap and not embedded.bitmap
-    runner.side_effect = [Mock(stdout=b"Dialogue: 0"), Mock(stdout=b"ts"), Mock(stdout=b"ts"),
+    runner.side_effect = [Mock(stdout=b"Dialogue: 0"), Mock(stdout=b"ts"),
                           Mock(stdout=b"Dialogue: 1"), Mock(stdout=b"ts"), Mock(stdout=b"ts")]
     try:
         for burn in (external, external, embedded, bitmap):
             assert files.render(path, 6, "720", burn=burn) == b"ts"
-        assert runner.call_count == 6
-        external_cmd, command, _, embedded_cmd, _, overlay = runner.call_args_list
+        assert runner.call_count == 5
+        external_cmd, command, embedded_cmd, _, overlay = runner.call_args_list
         assert "srt" in external_cmd.args[0] and "0:1" in embedded_cmd.args[0]
         assert track.name not in str(command.args[0])
         assert "setpts=PTS+6/TB,ass=captions.ass,setpts=PTS-6/TB" in " ".join(command.args[0])

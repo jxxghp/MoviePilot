@@ -11,9 +11,10 @@ import re
 import shutil
 import subprocess
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack, suppress
+from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass
 from functools import lru_cache
@@ -22,7 +23,7 @@ from pathlib import Path
 from stat import S_ISDIR
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import BoundedSemaphore, Lock, RLock
-from typing import Any, Literal, Optional, Self, cast
+from typing import Any, Iterator, Literal, Optional, Self, cast
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -41,6 +42,7 @@ from app.adapters.system.readonlystorage import (
 )
 from app.runtime.execution import OwnedThreadPoolExecutor, submit_with_context
 from app.runtime.settings import get_runtime_setting
+from app.runtime.stop import runtime_stop_state
 from app.schemas.file import FileItem
 from app.schemas.media import normalize_media_source
 from app.schemas.mediaserver import (
@@ -59,7 +61,11 @@ _MEDIA = _VIDEO | _AUDIO
 _IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 _SIDECAR_EXTS = frozenset({".nfo", *_IMAGE_EXTS})
 _SEASON_DIR = re.compile(r"(?i)(?:season[ ._-]*|s)([0-9]+)|第.+季|specials")
-_SLOTS = BoundedSemaphore(2)
+_PROBE_SLOTS = BoundedSemaphore(1)
+_RENDER_SLOTS = BoundedSemaphore(2)
+_PROCESS_WAIT = 3.0
+_RENDER_TIMEOUT = 45
+_RENDER_BYTES = 32 * 1024 * 1024
 # 禁止媒体容器通过外部协议发起二次请求。
 _INPUT = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,mpegts,avi,mpeg,mov,mp4,m4a,3gp,3g2,mj2"]
 # 仅供内部生成的临时回环地址使用，禁用代理和本机文件协议。
@@ -68,6 +74,92 @@ SEGMENT_SECONDS = 6
 _COVER_BYTES = 5 * 1024 * 1024
 # 本地图片负索引中，前三项留给作品海报、背景和剧照。
 COVER_INDEX = -4
+
+
+@contextmanager
+def _process_slot(slots: BoundedSemaphore) -> Iterator[None]:
+    """
+    探测和转码独立限流。无空位时在固定时间内返回，关闭后不再启动外部进程。
+    """
+    if runtime_stop_state.is_system_stopped or not slots.acquire(timeout=_PROCESS_WAIT):
+        raise TimeoutError("媒体处理暂不可用")
+    try:
+        if runtime_stop_state.is_system_stopped:
+            raise TimeoutError("媒体处理已停止")
+        yield
+    finally:
+        slots.release()
+
+
+class _RenderedMedia:
+    """
+    复用已鉴权的同一文件版本及分片。只持有正在运行的少量任务和短期有界输出。
+    """
+
+    def __init__(self) -> None:
+        """
+        初始化状态锁、在途任务和按访问顺序回收的数据缓存。
+        """
+        self._lock = Lock()
+        self._running: dict[tuple[object, ...], Future[bytes]] = {}
+        self._cache: OrderedDict[tuple[object, ...], tuple[float, bytes]] = OrderedDict()
+        self._bytes = 0
+
+    def run(self, key: tuple[object, ...], build: Callable[[], bytes]) -> bytes:
+        """
+        相同的并发请求等待第一个任务。失败会唤醒所有等待者，后续请求可重试。
+        """
+        with self._lock:
+            if runtime_stop_state.is_system_stopped:
+                raise TimeoutError("媒体处理已停止")
+            self._expire()
+            if cached := self._cache.get(key):
+                self._cache.move_to_end(key)
+                return cached[1]
+            pending = self._running.get(key)
+            leader = pending is None
+            if leader:
+                if len(self._running) >= 8:
+                    raise TimeoutError("媒体处理队列已满")
+                pending = self._running[key] = Future()
+        assert pending is not None
+        if not leader:
+            return pending.result(timeout=_PROCESS_WAIT + _RENDER_TIMEOUT + 22)
+        try:
+            data = build()
+            with self._lock:
+                if data:
+                    self._store(key, data)
+            pending.set_result(data)
+            return data
+        except BaseException as exc:
+            pending.set_exception(exc)
+            raise
+        finally:
+            with self._lock:
+                self._running.pop(key, None)
+
+    def _expire(self) -> None:
+        """
+        清除过期的输出，调用时由外层持有缓存锁。
+        """
+        now = time.monotonic()
+        for key in [key for key, (expiry, _) in self._cache.items() if expiry <= now]:
+            self._bytes -= len(self._cache.pop(key)[1])
+
+    def _store(self, key: tuple[object, ...], data: bytes) -> None:
+        """
+        同时限制缓存条目数与字节数，单部影片的长序列不能挤占无限内存。
+        """
+        if len(data) > _RENDER_BYTES:
+            return
+        while self._cache and (len(self._cache) >= 24 or self._bytes + len(data) > _RENDER_BYTES):
+            self._bytes -= len(self._cache.popitem(last=False)[1][1])
+        self._cache[key] = time.monotonic() + 20, data
+        self._bytes += len(data)
+
+
+_rendered_media = _RenderedMedia()
 
 
 class LocalFolder(BaseModel):
@@ -2122,7 +2214,7 @@ def _probe(path: Path, stamp: int, size: int, smb: Optional[tuple[str, Path]] = 
     :return: 探测信息
     """
     del stamp, size
-    with _SLOTS:
+    with _process_slot(_PROBE_SLOTS):
         if smb is None:
             return _probe_input(str(path), _INPUT)
         directory = StorageDirectory(smb[0], "smb", smb[1])
@@ -2314,7 +2406,7 @@ def _ffmpeg_capabilities(binary: str, stamp: int) -> frozenset[str]:
     """
     del stamp
     names = set()
-    with _SLOTS:
+    with _process_slot(_PROBE_SLOTS):
         for option in ("-encoders", "-filters"):
             result = subprocess.run(
                 [binary, "-nostdin", "-hide_banner", option], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -2391,7 +2483,7 @@ def boundaries(path: Path, stamp: int, duration: int, copy_video: bool) -> tuple
     command = ["ffprobe", "-v", "error", *_INPUT, "-threads", "2", "-skip_frame", "nokey",
                "-select_streams", "v:0", "-show_frames", "-show_entries", "frame=best_effort_timestamp_time",
                "-of", "csv=p=0", str(path)]
-    with _SLOTS:
+    with _process_slot(_PROBE_SLOTS):
         result = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 check=True, timeout=25)
     points = [0.0]
@@ -2558,8 +2650,21 @@ def render(path: Path, start: float, mode: str, hdr: bool = False, length: float
     :param remote: SMB 来源，仅允许固定时间轴的视频重编码
     :return: 本次请求的数据
     """
-    if remote and (mode not in ("480", "720") or burn):
-        raise ValueError("共享文件不支持当前转换档位")
+    if remote:
+        if mode not in ("480", "720") or burn:
+            raise ValueError("共享文件不支持当前转换档位")
+        return _render_process(path, start, mode, hdr, length, burn, remote)
+    stamp = _stamp(path.stat())
+    caption = (burn.path, burn.index, burn.bitmap, _stamp(burn.path.stat())) if burn else None
+    return _rendered_media.run((path, stamp, start, mode, hdr, length, caption),
+                               lambda: _render_process(path, start, mode, hdr, length, burn, None))
+
+
+def _render_process(path: Path, start: float, mode: str, hdr: bool, length: float,
+                    burn: BurnTrack | None, remote: StorageDirectory | None) -> bytes:
+    """
+    对已授权输入执行限并发、限时和限制输出大小的单次渲染。
+    """
     command = ["ffmpeg", "-nostdin", "-v", "error", *(_SMB_INPUT if remote else _INPUT), "-threads", "2",
                "-ss", str(start), "-i", str(path)]
     if mode == "preview":
@@ -2568,8 +2673,8 @@ def render(path: Path, start: float, mode: str, hdr: bool = False, length: float
         command.extend(["-t", str(length), *_video_options(mode, hdr, start, burn), "-map", "0:a:0?", "-threads", "2"])
         command.extend(["-c:a", "copy"] if mode == "remux" else ["-c:a", "aac", "-ac", "2", "-b:a", "192k"])
         command.extend(["-avoid_negative_ts", "disabled", "-output_ts_offset", str(start), "-f", "mpegts"])
-    command.extend(["-fs", "33554432", "pipe:1"])
-    with _SLOTS, ExitStack() as stack:
+    command.extend(["-fs", str(_RENDER_BYTES), "pipe:1"])
+    with _process_slot(_RENDER_SLOTS), ExitStack() as stack:
         directory = None
         if remote:
             command[command.index("-i") + 1] = stack.enter_context(smb_input(remote, path))
@@ -2579,7 +2684,7 @@ def render(path: Path, start: float, mode: str, hdr: bool = False, length: float
             directory = stack.enter_context(TemporaryDirectory(prefix="mp-captions-"))
             (Path(directory) / "captions.ass").write_bytes(captions)
         data = subprocess.run(command, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              check=True, timeout=45).stdout
-    if len(data) >= 33554432:
+                              check=True, timeout=_RENDER_TIMEOUT).stdout
+    if len(data) >= _RENDER_BYTES:
         raise ValueError("分片超过大小限制")
     return data
