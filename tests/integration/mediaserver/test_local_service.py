@@ -2412,10 +2412,10 @@ def test_local_directory_delta_tracks_series_conflicts(standalone: SimpleNamespa
         assert db.query(MediaServerItem).filter_by(item_id=original).one().seasoninfo == {"1": [1]}
 
 
-def test_scheduled_storage_reuses_untouched_branches(stored_library: SimpleNamespace,
+def test_scheduled_storage_batches_attributes_and_reuses_unchanged_nfo(stored_library: SimpleNamespace,
                                                      monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    SMB 重启后先核对属性，父目录时间不变也能发现子目录增删和描述文件原地更新。
+    SMB 每层用一批目录属性，父目录时间不变也能发现深层增删和描述文件原地更新。
     """
     state = stored_library
     folder = state.folders["nas-a"]
@@ -2443,18 +2443,19 @@ def test_scheduled_storage_reuses_untouched_branches(stored_library: SimpleNames
     state.listed.clear()
     opened.reset_mock()
     assert state.chain.sync_local(folder.id, scheduled=True) == (0, 0)
-    assert not state.listed and not opened.called
+    assert state.listed == [(folder.storage, state.root), (folder.storage, series)] and not opened.called
+    state.listed.clear()
     target = series / "Show.S01E02.mkv"
     data[target] = b"two"
     stamps[series] += 1
     assert state.chain.sync_local(folder.id, scheduled=True) == (1, 0)
-    assert state.listed == [(folder.storage, series)] and not opened.called
+    assert state.listed == [(folder.storage, state.root), (folder.storage, series)] and not opened.called
     state.listed.clear()
     data[nfo] = data[nfo].replace(b"nas-a", b"new-a")
     stamps[nfo] += 1
     assert state.chain.sync_local(folder.id, scheduled=True) == (1, 0)
     assert opened.call_count == 1 and Path(opened.call_args.args[0].path) == nfo
-    assert (folder.storage, series) not in state.listed
+    assert state.listed == [(folder.storage, state.root), (folder.storage, series)]
     state.listed.clear()
     del data[target]
     state.chain.refresh_local_paths({(folder.storage, target)})

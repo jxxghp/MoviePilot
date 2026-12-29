@@ -564,36 +564,52 @@
         "uses": []
       },
       {
+        "source": "app.modules.filemanager.storages.smb",
+        "target": "smbclient",
+        "kind": "network_sdk",
         "bindings": [
           "from:smbclient.ClientConfig as ClientConfig",
+          "from:smbclient._io.SMBDirectoryIO as SMBDirectoryIO",
           "from:smbclient.delete_session as delete_session",
           "from:smbclient.register_session as register_session",
           "import:smbclient as smbclient"
         ],
-        "fingerprint": "f23c19df77c5107e5cff06837e7fb0f5995eb6d6f80ceb6fd37f64b18efbbf53",
-        "kind": "network_sdk",
-        "source": "app.modules.filemanager.storages.smb",
-        "target": "smbclient",
         "uses": [
           "SMB._check_connection|call:delete_session",
           "SMB._init_connection|call:ClientConfig",
           "SMB._init_connection|call:register_session",
-          "SMB._test_connection|call:listdir"
-        ]
+          "SMB._test_connection|call:listdir",
+          "_query_directory_attributes|call:_io.SMBDirectoryIO",
+          "_query_directory_attributes|call:fd.connection.receive",
+          "_query_directory_attributes|call:fd.connection.send",
+          "_query_directory_attributes|call:fd.query_directory"
+        ],
+        "fingerprint": "976f87c9569bfdbecaebdf74ae01962a7c508d9ba5d81f50cbd487823f48bcb0"
       },
       {
+        "source": "app.modules.filemanager.storages.smb",
+        "target": "smbprotocol",
+        "kind": "network_sdk",
         "bindings": [
+          "from:smbprotocol.exceptions.InvalidInfoClass as InvalidInfoClass",
+          "from:smbprotocol.exceptions.NoMoreFiles as NoMoreFiles",
+          "from:smbprotocol.exceptions.NotSupported as NotSupported",
           "from:smbprotocol.exceptions.SMBAuthenticationError as SMBAuthenticationError",
           "from:smbprotocol.exceptions.SMBConnectionClosed as SMBConnectionClosed",
           "from:smbprotocol.exceptions.SMBException as SMBException",
           "from:smbprotocol.exceptions.SMBResponseException as SMBResponseException",
-          "from:smbprotocol.header.NtStatus as NtStatus"
+          "from:smbprotocol.file_info.FileAttributes as FileAttributes",
+          "from:smbprotocol.file_info.FileInformationClass as FileInformationClass",
+          "from:smbprotocol.header.NtStatus as NtStatus",
+          "from:smbprotocol.open.QueryDirectoryFlags as QueryDirectoryFlags",
+          "from:smbprotocol.open.SMB2QueryDirectoryResponse as SMB2QueryDirectoryResponse",
+          "from:smbprotocol.structure.DateTimeField as DateTimeField"
         ],
-        "fingerprint": "f1c9ba18714734a3287d273ecacc9777fdd1d8f5918e95b5003e3a84a518ed6f",
-        "kind": "network_sdk",
-        "source": "app.modules.filemanager.storages.smb",
-        "target": "smbprotocol",
-        "uses": []
+        "uses": [
+          "_query_directory_attributes|call:open.SMB2QueryDirectoryResponse",
+          "_query_directory_attributes|call:unpack"
+        ],
+        "fingerprint": "12988b2da49b26468a36a0ec86a28483f50821c09df2ff0125087f94b10bf219"
       },
       {
         "bindings": [

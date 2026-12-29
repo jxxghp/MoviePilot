@@ -1705,24 +1705,11 @@ class StorageTree(_SnapshotReader):
         except (ValueError, etree.XMLSyntaxError):
             return {}
 
-    def _unchanged_layer(self, folder: FileItem, path: Path, before: DirectorySnapshot) -> bool:
+    def _layer(self, folder: FileItem, path: Path, before: DirectorySnapshot | None,
+               dirty: frozenset[Path]) -> tuple[DirectorySnapshot, list[FileItem]]:
         """
-        只在 SMB 返回精确目录时间时跳过本层枚举。原地改写的 NFO 需要单独比较文件属性。
+        批量核对直接子项及其精确属性。逐层枚举也能发现父目录时间未变时改写的 NFO 或深层文件。
         """
-        if self.directory.kind != "smb" or not folder.modify_time_ns or _file_stamp(folder) != before.stamp:
-            return False
-        return (all(_file_stamp(self.directory.get(path / name)) == stamp
-                    for name, stamp in before.sidecars.items() if name.lower().endswith(".nfo"))
-                and all(_file_stamp(self.directory.get(video))[2] == modified
-                        for video, modified in before.videos.items()))
-
-    def _layer(self, folder: FileItem, path: Path, before: DirectorySnapshot | None, dirty: frozenset[Path],
-               incremental: bool) -> tuple[DirectorySnapshot, list[FileItem]]:
-        """
-        目录时间只描述直接子项。逐个核对已知子目录，父目录未变时也能发现深层新增和删除。
-        """
-        if incremental and before and self._unchanged_layer(folder, path, before):
-            return before, [self.directory.get(child, directory=True) for child in before.children]
         children = self.directory.children(folder)
         entry = _directory_entries(path, _file_stamp(folder), children, remote=True)
         tags = {item.name: self._read_tags(item, before, dirty) for item in children
@@ -1732,7 +1719,7 @@ class StorageTree(_SnapshotReader):
         return (before if before == layer else layer), directories
 
     def _walk(self, root: FileItem, dirty: frozenset[Path],
-              progress: _DirectoryProgress | None, *, incremental: bool,
+              progress: _DirectoryProgress | None, *,
               previous: dict[Path, DirectorySnapshot]) -> dict[Path, DirectorySnapshot]:
         """
         分层读取已验证的直接子项。变更路径以外的子树复用已发布清单，不信任目录时间能代表子项。
@@ -1740,7 +1727,6 @@ class StorageTree(_SnapshotReader):
         :param root: 已核验的存储根目录
         :param dirty: 本次变更涉及的路径
         :param progress: 目录及其描述文件读取完成后更新进度
-        :param incremental: 定时任务可根据存储提供的精确属性跳过本层列举
         :param previous: 本轮工作副本起始时核对过的完整清单
         :return: 本次完整遍历或复用的目录清单
         """
@@ -1760,7 +1746,7 @@ class StorageTree(_SnapshotReader):
                 if progress:
                     self._report_directories(progress, len(current), len(pending), completed)
                 continue
-            entry, directories = self._layer(folder, path, before, dirty, incremental)
+            entry, directories = self._layer(folder, path, before, dirty)
             # 深度优先时待访问列表只包含每棵子树的根，不能把未展开的整棵子树算成一个目录。
             share = weight / (1 + len(entry.children))
             pending.extend((item, share) for item in directories)
@@ -1789,8 +1775,7 @@ class StorageTree(_SnapshotReader):
             root = self.directory.get(self.directory.root, directory=True)
             dirty = frozenset() if calibrate or self._forced else changed_paths
             previous = self._state.restore()
-            current = self._walk(root, dirty, progress, incremental=not calibrate and not self._forced and not dirty,
-                                 previous=previous)
+            current = self._walk(root, dirty, progress, previous=previous)
             if _file_stamp(self.directory.get(self.directory.root, directory=True)) != _file_stamp(root):
                 raise OSError("存储目录扫描期间发生变化")
             with self._lock:

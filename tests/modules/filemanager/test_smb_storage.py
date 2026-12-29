@@ -3,7 +3,9 @@ SMB 保存重连、服务端整理与远程快照恢复的回归测试。
 """
 
 import errno
+import struct
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -637,6 +639,77 @@ def test_multi_share_listing_and_strict_query_preserve_share_name(multi_share, m
     assert directory.modify_time_ns == stamp.st_mtime_ns and directory.change_time_ns == stamp.st_chgtime_ns
 
 
+def _directory_row(name: str, *, flags: int = 0, following: bool = False) -> bytes:
+    """生成 SMB 目录响应中的固定字段、UTF-16 名称与对齐填充。"""
+    encoded = name.encode("utf-16-le")
+    padding = b"\0" * (-(80 + len(encoded)) % 8)
+    epoch = 116444736000000000
+    return struct.pack("<IIQQQQQQIIIIQ", 80 + len(encoded) + len(padding) if following else 0,
+                       0, epoch, epoch, epoch + 10_000_001, epoch + 10_000_002, 1024, 4096,
+                       flags, len(encoded), 0, 0, 3) + encoded + padding
+
+
+def test_strict_smb_listing_batches_exact_attributes_and_checks_reparse_points(connected_smb, monkeypatch):
+    """大目录只需要一次批量读取。重解析点仍单查，时间精度与严格 stat 一致。"""
+    from smbprotocol.file_info import FileAttributes
+
+    names = [f"影片{num}.mkv" for num in range(200)]
+    buffer = b"".join(_directory_row(name, following=True) for name in [".", *names])
+    buffer += _directory_row("link", flags=FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT)
+
+    def delayed(*_args, **_kwargs):
+        """模拟一次批量远端请求的往返延迟。"""
+        time.sleep(0.02)
+        return list(smb_module._directory_attributes(buffer))
+
+    query = Mock(side_effect=delayed)
+    monkeypatch.setattr(smb_module, "_query_directory_attributes", query)
+    stat = Mock(return_value=SimpleNamespace(st_mode=0o040755, st_mtime=1,
+                                            st_mtime_ns=1_000_000_300, st_chgtime_ns=1_000_000_400))
+    monkeypatch.setattr(smbclient, "stat", stat)
+    items = connected_smb.storage.list_strict(FileItem(storage="smb", path="/library/", type="dir"))
+    assert [item.name for item in items] == [*names, "link"]
+    assert items[0].modify_time_ns == 1_000_000_100 and items[0].change_time_ns == 1_000_000_200
+    assert items[-1].path == "/library/link/" and items[-1].modify_time_ns == 1_000_000_300
+    query.assert_called_once()
+    stat.assert_called_once()
+    connected_smb.client.listdir.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["escape/child", r"escape\child", "file:stream"])
+def test_strict_smb_listing_rejects_invalid_names(name):
+    """服务端回执不能构造子目录、越界路径或 NTFS 替代数据流。"""
+    with pytest.raises(ValueError, match="无效文件名"):
+        list(smb_module._directory_attributes(_directory_row(name)))
+
+
+def test_strict_smb_listing_discards_partial_batches(connected_smb, monkeypatch):
+    """后一条响应残缺时整次列举失败，禁止返回第一条有效记录。"""
+    from app.schemas.exception import StorageQueryError
+
+    malformed = _directory_row("valid.mkv", following=True) + b"\0" * 80
+    monkeypatch.setattr(smb_module, "_query_directory_attributes",
+                        lambda *_args, **_kwargs: list(smb_module._directory_attributes(malformed)))
+    with pytest.raises(StorageQueryError):
+        connected_smb.storage.list_strict(FileItem(storage="smb", path="/library/", type="dir"))
+    connected_smb.client.listdir.assert_not_called()
+
+
+def test_strict_smb_listing_retries_failed_page_after_reconnect(connected_smb, monkeypatch):
+    """重连后全量重试一次，旧服务端不支持属性批次时走原严格查询。"""
+    from smbprotocol.exceptions import InvalidInfoClass
+
+    query = Mock(side_effect=[SMBConnectionClosed("socket closed"), InvalidInfoClass()])
+    monkeypatch.setattr(smb_module, "_query_directory_attributes", query)
+    connected_smb.client.listdir.return_value = ["film.mkv"]
+    monkeypatch.setattr(smbclient, "stat", Mock(return_value=SimpleNamespace(
+        st_mode=0o100644, st_mtime=1, st_mtime_ns=1_000_000_100, st_chgtime_ns=1_000_000_200, st_size=1024)))
+    items = connected_smb.storage.list_strict(FileItem(storage="smb", path="/library/", type="dir"))
+    assert [item.name for item in items] == ["film.mkv"]
+    assert items[0].modify_time_ns == 1_000_000_100
+    assert query.call_count == 2
+
+
 @pytest.mark.parametrize("mode", ["copy", "move"])
 def test_cross_share_transfer_uses_copychunk_then_optional_delete(multi_share, monkeypatch, mode):
     """
@@ -775,6 +848,10 @@ def snapshot_server(smb_storage, monkeypatch):
         _key, node = read_node("type", path)
         return node["directory"]
 
+    from smbprotocol.exceptions import InvalidInfoClass
+
+    # 保留旧服务端逐项查询及具体断线位置的覆盖。批量回执由独立用例验证。
+    monkeypatch.setattr(smb_module, "_query_directory_attributes", Mock(side_effect=InvalidInfoClass()))
     smb_storage.client.listdir.side_effect = list_directory
     monkeypatch.setattr(smbclient, "stat", Mock(side_effect=stat_item))
     monkeypatch.setattr(smbclient.path, "isdir", Mock(side_effect=is_directory))

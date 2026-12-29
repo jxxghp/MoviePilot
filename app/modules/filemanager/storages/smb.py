@@ -4,12 +4,13 @@ SMB 单共享与多共享存储的路径映射、严格查询和服务端文件�
 
 import errno
 import ntpath
+import struct
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from stat import S_ISDIR
-from typing import Any, List, Optional, TypeVar, Union
+from stat import S_IFDIR, S_IFREG, S_ISDIR
+from typing import Any, Iterator, List, NamedTuple, Optional, TypeVar, Union
 
 from app.foundation.singleton import Singleton
 from app.modules.filemanager.storages import StorageBase, transfer_process
@@ -25,6 +26,72 @@ from app.schemas.types import StorageSchema
 # 因此各方法内按需导入，未配置 SMB 时不加载
 
 SMBResult = TypeVar("SMBResult")
+
+
+class _DirectoryAttributes(NamedTuple):
+    """单条 SMB 目录回执，保留与严格 stat 相同的 100ns 精度。"""
+
+    name: str
+    flags: int
+    st_mode: int
+    st_size: int
+    st_mtime: int
+    st_mtime_ns: int
+    st_chgtime_ns: int
+
+
+def _directory_attributes(buffer: bytes) -> Iterator[_DirectoryAttributes]:
+    """读取 FILE_ID_FULL_DIRECTORY_INFORMATION 原始时间，避免 SDK 转 datetime 抹去末位。"""
+    from smbprotocol.file_info import FileAttributes
+    from smbprotocol.structure import DateTimeField
+
+    header = struct.Struct("<IIQQQQQQIIIIQ")
+    offset = 0
+    while len(buffer) - offset >= header.size:
+        following, _, _, _, modified, changed, size, _, flags, name_size, _, _, _ = header.unpack_from(buffer, offset)
+        end = offset + header.size + name_size
+        if (not name_size or name_size % 2 or end > len(buffer)
+                or following and (offset + following < end or offset + following >= len(buffer))):
+            break
+        name = buffer[offset + header.size:end].decode("utf-16-le")
+        if name not in (".", ".."):
+            if not name or any(character in name for character in ("/", "\\", "\x00", ":")):
+                raise ValueError("SMB 目录回执包含无效文件名")
+            mtime = (modified - DateTimeField.EPOCH_FILETIME) * 100
+            mode = S_IFDIR if flags & FileAttributes.FILE_ATTRIBUTE_DIRECTORY else S_IFREG
+            yield _DirectoryAttributes(name, flags, mode, size, mtime // 1_000_000_000, mtime,
+                                       (changed - DateTimeField.EPOCH_FILETIME) * 100)
+        if not following:
+            return
+        offset += following
+    raise ValueError("SMB 目录回执不完整")
+
+
+def _query_directory_attributes(path: str, **options: Any) -> list[_DirectoryAttributes]:
+    """一次遍历读取每批目录属性。读取或解析失败时不对调用方暴露中间批次。"""
+    from smbclient._io import SMBDirectoryIO
+    from smbprotocol.exceptions import NoMoreFiles
+    from smbprotocol.file_info import FileInformationClass
+    from smbprotocol.open import QueryDirectoryFlags, SMB2QueryDirectoryResponse
+
+    rows: list[_DirectoryAttributes] = []
+    with SMBDirectoryIO(path, share_access="rwd", **options) as directory:
+        handle = directory.fd
+        tree = handle.tree_connect
+        flags = QueryDirectoryFlags.SMB2_RESTART_SCANS
+        while True:
+            message, _ = handle.query_directory(
+                "*", FileInformationClass.FILE_ID_FULL_DIRECTORY_INFORMATION, flags=flags, send=False,
+            )
+            request = handle.connection.send(message, tree.session.session_id, tree.tree_connect_id)
+            try:
+                raw = handle.connection.receive(request)
+            except NoMoreFiles:
+                return rows
+            response = SMB2QueryDirectoryResponse()
+            response.unpack(raw["data"].get_value())
+            rows.extend(_directory_attributes(response["buffer"].get_value()))
+            flags = 0
 
 
 class SMBConnectionError(Exception):
@@ -528,6 +595,24 @@ class SMB(StorageBase, metaclass=Singleton):
             logger.debug(f"【SMB】连接检查失败：{e}")
             return False
 
+    def _list_with_attributes(self, path: str) -> Optional[list[_SchemaFileItem]]:
+        """严格列举时批量读取常规条目，重解析点逐项检查，旧服务端沿用严格兼容路径。"""
+        import smbclient
+        from smbprotocol.exceptions import InvalidInfoClass, NotSupported
+        from smbprotocol.file_info import FileAttributes
+
+        try:
+            rows = self._call_smb(_query_directory_attributes, path, retry=True)
+        except (InvalidInfoClass, NotSupported):
+            return None
+        items = []
+        for row in rows:
+            entry = f"{path}\\{row.name}"
+            stat = (self._call_smb(smbclient.stat, entry, retry=True)
+                    if row.flags & FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT else row)
+            items.append(self._create_fileitem(stat, entry, row.name, strict=True))
+        return items
+
     def list_strict(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
         """
         完整列举目录，任一子项读取失败都拒绝返回部分结果。
@@ -574,6 +659,8 @@ class SMB(StorageBase, metaclass=Singleton):
                 ]
 
             smb_path = self._normalize_path(file_path.rstrip("/"))
+            if strict and (items := self._list_with_attributes(smb_path)) is not None:
+                return items
 
             try:
                 entries = self._call_smb(smbclient.listdir, smb_path, retry=True)
