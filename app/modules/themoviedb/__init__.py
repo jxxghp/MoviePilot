@@ -1659,21 +1659,41 @@ class TheMovieDbModule(MediaAuxiliaryProviderMixin, _ModuleBase):
         """
         self.cache.save()
 
-    @staticmethod
-    def _validate_obtain_images_params(mediainfo: MediaInfo) -> Optional[MediaInfo]:
+    @classmethod
+    def _prepare_obtain_images(cls, mediainfo: MediaInfo) -> Optional[MediaInfo]:
         """
-        验证 obtain_images 参数。
+        校验图片补充资格，并优先复用同一作品详情附带的图片。
 
-        :param mediainfo: 媒体信息
-        :return: None 表示继续查询图片，MediaInfo 表示跳过并原样返回
+        :param mediainfo: 待补充的媒体信息，保留 Fanart 等来源已经填充的字段
+        :return: 图片仍有缺失且可查询时为 None，否则返回原对象
         """
         if mediainfo.media_source != "themoviedb" and get_runtime_setting("RECOGNIZE_SOURCE") != "themoviedb":
             return mediainfo
         if not mediainfo.tmdb_id:
             return mediainfo
+        cls._reuse_detail_images(mediainfo)
         if mediainfo.logo_path and mediainfo.poster_path and mediainfo.backdrop_path:
             return mediainfo
         return None
+
+    @classmethod
+    def _reuse_detail_images(cls, mediainfo: MediaInfo) -> None:
+        """
+        从身份一致的 TMDB 详情中回填缺失的展示图片。
+
+        同一数字 ID 可能对应电影和电视剧，需同时核对两项身份字段。
+
+        :param mediainfo: 含原始 TMDB 详情的媒体对象，原地补充缺图
+        """
+        detail = mediainfo.tmdb_info
+        media_type = mediainfo.type
+        if media_type not in (MediaType.MOVIE, MediaType.TV) or not isinstance(detail, dict):
+            return
+        if detail.get("id") != mediainfo.tmdb_id or detail.get("media_type") not in (media_type, media_type.to_agent()):
+            return
+        images = detail.get("images")
+        if isinstance(images, dict) and images:
+            cls._process_tmdb_images(mediainfo, images)
 
     @staticmethod
     def _build_image_query(mediainfo: MediaInfo) -> _ImageQuery:
@@ -1780,12 +1800,12 @@ class TheMovieDbModule(MediaAuxiliaryProviderMixin, _ModuleBase):
 
     def obtain_images(self, mediainfo: MediaInfo) -> Optional[MediaInfo]:
         """
-        补充抓取媒体信息图片。
+        复用 TMDB 详情中的图片，仍有缺失时查询专用图片接口。
 
         :param mediainfo: 已识别媒体信息，可能包含自定义刮削来源和剧集组
         :return: 原媒体对象，缺失图片字段可能已补齐；不适用时保持原值
         """
-        result = self._validate_obtain_images_params(mediainfo)
+        result = self._prepare_obtain_images(mediainfo)
         if result is not None:
             return result
 
@@ -1807,12 +1827,12 @@ class TheMovieDbModule(MediaAuxiliaryProviderMixin, _ModuleBase):
 
     async def async_obtain_images(self, mediainfo: MediaInfo) -> Optional[MediaInfo]:
         """
-        补充抓取媒体信息图片（异步版本）。
+        复用 TMDB 详情中的图片，仍有缺失时异步查询专用图片接口。
 
         :param mediainfo: 已识别媒体信息，可能包含自定义刮削来源和剧集组
         :return: 原媒体对象，缺失图片字段可能已补齐；不适用时保持原值
         """
-        result = self._validate_obtain_images_params(mediainfo)
+        result = self._prepare_obtain_images(mediainfo)
         if result is not None:
             return result
 
