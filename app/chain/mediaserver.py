@@ -1524,8 +1524,9 @@ class MediaServerChain(ChainBase):
         conf = get_builtin_media_config()
         if not conf:
             return None
+        expected = self.media_server_repository.local_generations()
         if not conf.enabled:
-            return (*self.media_server_repository.replace_local([], None, {}), 0)
+            return (*self.media_server_repository.replace_local([], None, {}, batches=[], expected=expected), 0)
         if is_local_scan_stopped():
             raise LocalScanStopped()
         scope.progress = progress_callback
@@ -1573,8 +1574,15 @@ class MediaServerChain(ChainBase):
         # 全量扫描中途掉盘也必须缩小替换范围，否则空结果会清理离线库的条目和指纹。
         selected = set(revisions) if library_id or skipped else None
         items = [item for item in rows.values() if item.library in revisions]
+        batches = scope.catalog.prepare_batches(revisions)
+        if is_local_scan_stopped():
+            raise LocalScanStopped()
+        if scope.catalog.confirmed_revisions() != revisions:
+            raise MediaServerQueryError("本地媒体库在准备入库期间发生变化")
         prepared = monotonic()
-        changed, removed = self.media_server_repository.replace_local(items, selected, revisions)
+        changed, removed = self.media_server_repository.replace_local(
+            items, selected, revisions, batches=batches, expected=expected,
+        )
         committed = monotonic()
         scope.catalog.publish(revisions)
         logger.debug("本地媒体库索引，分库 %d，作品 %d，变更 %d，移除 %d，跳过 %d，准备 %.3f 秒，写库 %.3f 秒，发布 %.3f 秒",

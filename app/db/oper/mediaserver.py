@@ -2,15 +2,25 @@
 媒体服务器条目缓存的数据访问入口，适配调用方会话及兼容事务执行器。
 """
 
+from itertools import batched
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
+from uuid import uuid4
 
-from sqlalchemy import insert, literal, or_, select
+from sqlalchemy import delete, insert, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
+from app.application.mediaserver import LocalIndexBatch
 from app.application.subscription.cards import LibraryCandidate
 from app.db.base import DbOper
-from app.db.models.mediaserver import LocalLibraryRevision, MediaServerItem
+from app.db.models.mediaserver import (
+    LocalDirectory,
+    LocalIndexState,
+    LocalLibraryRevision,
+    LocalMediaEntry,
+    LocalMediaVersion,
+    MediaServerItem,
+)
 from app.schemas.mediaserver import LOCAL_MEDIA_SERVER
 
 if TYPE_CHECKING:
@@ -121,8 +131,77 @@ class MediaServerOper(DbOper):
         self._stage_create(MediaServerItem(**kwargs))
         return True
 
+    @staticmethod
+    def _replace_relations(session: Session, batch: LocalIndexBatch, previous: Optional[LocalIndexState]) -> None:
+        """
+        只重写变化目录及其新旧版本所涉及的作品，其他目录贡献的同一作品需一起重算。
+
+        :param session: 与兼容投影共享的会话
+        :param batch: 本次已确认的分库
+        :param previous: 上一代提交标记，首次回填为空
+        """
+        library = batch.library
+        generation = uuid4().hex
+        if previous:
+            # SQLite 不支持行级 FOR UPDATE，依靠条件更新拒绝读后已过期的工作副本。
+            marker = session.scalar(update(LocalIndexState).where(
+                LocalIndexState.library == library, LocalIndexState.generation == previous.generation,
+            ).values(generation=generation, scope_key=batch.scope_key, fingerprint=batch.fingerprint,
+                     manifest=batch.manifest).returning(LocalIndexState.id))
+            if marker is None:
+                raise ValueError("本地媒体库提交代号已失效")
+        old = dict(session.execute(select(LocalDirectory.directory_id, LocalDirectory.digest).where(
+            LocalDirectory.library == library)).tuples().all()) if previous else {}
+        dirty = {key for key, row in batch.directories.items() if old.get(key) != row["digest"]}
+        removed = old.keys() - batch.directories.keys()
+        works = {row["work_id"] for row in batch.versions if row["directory_id"] in dirty}
+        for keys in batched(removed | (dirty & old.keys()), 400):
+            scope = (LocalMediaVersion.library == library, LocalMediaVersion.directory_id.in_(keys))
+            works.update(session.scalars(select(LocalMediaVersion.work_id).where(*scope)))
+            session.execute(delete(LocalMediaVersion).where(*scope))
+            session.execute(delete(LocalDirectory).where(LocalDirectory.library == library,
+                                                         LocalDirectory.directory_id.in_(keys)))
+        if previous:
+            for keys in batched(works, 400):
+                session.execute(delete(LocalMediaEntry).where(LocalMediaEntry.library == library,
+                                                              LocalMediaEntry.work_id.in_(keys)))
+        for model, rows in (
+            (LocalDirectory, (batch.directories[key] for key in dirty)),
+            (LocalMediaVersion, (row for row in batch.versions if row["directory_id"] in dirty)),
+            (LocalMediaEntry, (row for row in batch.entries.values() if row["work_id"] in works)),
+        ):
+            for chunk in batched(rows, 500):
+                session.execute(insert(model), list(chunk))
+        if not previous:
+            session.execute(insert(LocalIndexState), [dict(library=library, scope_key=batch.scope_key,
+                                                           fingerprint=batch.fingerprint, generation=generation,
+                                                           manifest=batch.manifest)])
+
+    @classmethod
+    def _publish_relations(cls, session: Session, batches: list[LocalIndexBatch], expected: dict[str, str],
+                           libraries: Optional[set[str]], revisions: dict[str, str]) -> None:
+        """
+        锁定提交代号后再核对，拒绝覆盖其他进程刚完成的校准，完整扫描才可移除已删除分库。
+        """
+        states = {row.library: row for row in session.scalars(
+            select(LocalIndexState).order_by(LocalIndexState.library).with_for_update())}
+        if (libraries is not None and libraries != set(revisions)) or (
+                {row.library: row.fingerprint for row in batches} != revisions or len(batches) != len(revisions)):
+            raise ValueError("本地媒体库发布范围不完整")
+        if {key: row.generation for key, row in states.items()} != expected:
+            raise ValueError("本地媒体库已被其他任务更新")
+        for batch in batches:
+            previous = states.pop(batch.library, None)
+            if previous and previous.fingerprint == batch.fingerprint and previous.scope_key == batch.scope_key:
+                continue
+            cls._replace_relations(session, batch, previous)
+        if libraries is None and states:
+            for model in (LocalDirectory, LocalMediaEntry, LocalMediaVersion, LocalIndexState):
+                session.execute(delete(model).where(model.library.in_(list(states))))
+
     def replace_local(self, payloads: list[dict[str, Any]], libraries: Optional[set[str]],
-                      revisions: dict[str, str]) -> tuple[int, int]:
+                      revisions: dict[str, str], *, batches: Optional[list[LocalIndexBatch]] = None,
+                      expected: Optional[dict[str, str]] = None) -> tuple[int, int]:
         """
         比对完整快照，只写变化行。保留历史同名外部配置的数据，禁止用不完整索引覆盖整库。
         """
@@ -130,6 +209,8 @@ class MediaServerOper(DbOper):
             """
             在调用方事务内完成差异写入和过期清理，禁止逐条提交。
             """
+            if batches is not None:
+                self._publish_relations(session, batches, expected or {}, libraries, revisions)
             statement = select(MediaServerItem).where(MediaServerItem.server == LOCAL_MEDIA_SERVER)
             if libraries is not None:
                 statement = statement.where(MediaServerItem.library.in_(libraries))

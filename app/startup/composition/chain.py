@@ -241,6 +241,7 @@ def configure_chain_runtime_context(
     configure_local_refresh(LocalRefreshQueue(
         lambda paths: MediaServerChain().refresh_local_paths(paths), settings_present,
         lambda library_id: MediaServerChain().sync_local(library_id, recheck_metadata=True),
+        restore=TransactionalMediaServerRepository(SessionFactory).local_snapshot,
     ))
 
 

@@ -276,6 +276,29 @@ class LocalPageQuery:
     limit: int
 
 
+@dataclass(slots=True)
+class LocalIndexBatch:
+    """
+    仅在后台校准期间传递的单库关系快照。所有文件操作均在传入写事务之前完成。
+
+    :param library: 当前已复核的分库
+    :param scope_key: 存储和配置的联合摘要
+    :param fingerprint: 与兼容投影一致的内容指纹
+    :param manifest: 恢复时用于核对条目数量与目录状态的摘要
+    :param directories: 目录编号到原始清单及卡片
+    :param entries: 逻辑编号到按库归并的作品及子项
+    :param versions: 各物理文件的来源、分类和路径
+    """
+
+    library: str
+    scope_key: str
+    fingerprint: str
+    manifest: dict[str, Any]
+    directories: dict[str, dict[str, Any]]
+    entries: dict[str, dict[str, Any]]
+    versions: list[dict[str, Any]]
+
+
 class MediaServerRepository(Protocol):
     """
     Chain 查询与同步媒体服务器本地缓存所需的最小持久化端口。
@@ -324,14 +347,29 @@ class MediaServerRepository(Protocol):
         """
         ...
 
+    def local_snapshot(self, library: str, scope_key: str) -> Optional[LocalIndexBatch]:
+        """
+        按当前根目录和配置身份恢复同一代的原始目录及卡片，缺失或跨代时返回空值。
+        """
+        ...
+
+    def local_generations(self) -> dict[str, str]:
+        """
+        取得本次扫描的起始代号，提交前在事务中重新核验。
+        """
+        ...
+
     def replace_local(self, items: list[MediaServerSyncItem], libraries: Optional[set[str]],
-                      revisions: dict[str, str]) -> tuple[int, int]:
+                      revisions: dict[str, str], *, batches: Optional[list[LocalIndexBatch]] = None,
+                      expected: Optional[dict[str, str]] = None) -> tuple[int, int]:
         """
         原子发布一次完整的本地目录快照，失败回滚且不修改外部缓存。
 
         :param items: 按作品去重的本地同步条目
         :param libraries: 指定分库及同组合并库，None 表示完整配置
         :param revisions: 已确认目录的版本摘要
+        :param batches: 与投影共同发布的分库快照
+        :param expected: 启动扫描前的代号，已被其他写者替换时拒绝发布
         :return: 有变化及过期删除的条目数
         """
         ...

@@ -970,8 +970,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11882,
-  "edge_sha256": "a84713fdf28cc580e610f99121c5c8e5b1516657c2dec50b8db781946df24e4a",
+  "edge_count": 11884,
+  "edge_sha256": "0abbe54b6bec919cd886f2b16dc3aaea0e8b6481acd7773157774c0aaab3d354",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -8000,6 +8000,7 @@
     "app.db.oper.mcpkey -> app.db.models",
     "app.db.oper.mcpkey -> app.db.models.mcpkey",
     "app.db.oper.mediaserver -> app.application",
+    "app.db.oper.mediaserver -> app.application.mediaserver",
     "app.db.oper.mediaserver -> app.application.subscription",
     "app.db.oper.mediaserver -> app.application.subscription.cards",
     "app.db.oper.mediaserver -> app.db",
@@ -9756,6 +9757,7 @@
     "app.modules.localmedia.library -> app.domain.meta",
     "app.modules.localmedia.library -> app.domain.meta.metabase",
     "app.modules.localmedia.library -> app.domain.metainfo",
+    "app.modules.localmedia.library -> app.domain.title",
     "app.modules.localmedia.library -> app.runtime",
     "app.modules.localmedia.library -> app.runtime.features",
     "app.modules.localmedia.library -> app.runtime.log",

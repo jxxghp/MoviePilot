@@ -24,6 +24,7 @@ from app.adapters.system import locallibrary as files
 from app.application.audio import AudioMetadataHelper
 from app.application.localrefresh import (
     LocalScanStopped,
+    committed_local_snapshot,
     is_local_scan_stopped,
     local_scan_status,
     managed_local_scan,
@@ -32,6 +33,7 @@ from app.application.localrefresh import (
 from app.application.localwatch import WatchHistory
 from app.application.mediaserver import (
     LibraryChangePath,
+    LocalIndexBatch,
     LocalPageQuery,
     MediaLibraryScope,
     MediaServerBrowseName,
@@ -46,6 +48,7 @@ from app.application.mediaserver import (
 from app.domain.context import MediaInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
 from app.domain.metainfo import MetaInfo, MetaInfoPath
+from app.domain.title import media_title_initial
 from app.runtime.features import music_enabled
 from app.runtime.log import logger
 from app.schemas.common import JsonData
@@ -563,6 +566,7 @@ class _Index:
 _CardRow = tuple[MediaServerItemDetail, int, dict[str, str], str, str, str]
 _GroupRow = tuple[str, str, dict[str, list[str]], dict[str, str], list[_CardRow]]
 _CARD_ROWS = TypeAdapter(list[_GroupRow])
+_CARD_DETAIL: TypeAdapter[_CardRow] = TypeAdapter(_CardRow)
 _CARD_BLOCK = 128
 
 
@@ -735,7 +739,7 @@ class _CardPages:
         """
         return files.index_cache(self.root, f"{self._key}-{number}-{slot}")
 
-    def _row(self, snapshot: _Cards, key: str) -> _CardRow:
+    def _row(self, snapshot: _Cards | _Index, key: str) -> _CardRow:
         """
         只编码本目录未聚合的卡片和相对路径，便于下一次只重建发生变化的目录。
 
@@ -752,6 +756,57 @@ class _CardPages:
         paths = {version: str(path.relative_to(self.root)) for version, path in snapshot.paths.get(key, {}).items()}
         return (snapshot.items[key], snapshot.updated[key], paths, relative(snapshot.art),
                 relative(snapshot.backdrop_art), relative(snapshot.thumb_art))
+
+    def relations(self, snapshot: _Index, directories: dict[Path, files.DirectorySnapshot]) -> LocalIndexBatch:
+        """
+        从已经核验的目录和成员状态填充前的卡片生成同代数据，所有文件访问都在写事务之外。
+
+        :param snapshot: 当前分库的完整快照
+        :param directories: 同一轮扫描冻结的目录
+        :return: 仅包含相对路径的数据库写入批次
+        """
+        library = self._folder.id
+        records = {}
+        versions = []
+        for path, entry in directories.items():
+            if is_local_scan_stopped():
+                raise LocalScanStopped()
+            relative = str(path.relative_to(self.root))
+            key = files.identity(relative)
+            parent = files.identity(str(path.parent.relative_to(self.root))) if path != self.root else ""
+            group = snapshot.groups.get(path)
+            cards = b"[]"
+            if group:
+                rows: list[_GroupRow] = [(relative, group.signature, {k: sorted(v) for k, v in group.shows.items()},
+                                         group.aliases, [self._row(group, item) for item in group.items])]
+                cards = _CARD_ROWS.dump_json(rows, exclude_defaults=True)
+                for item, paths in group.paths.items():
+                    card = snapshot.items[item]
+                    for version, video in paths.items():
+                        versions.append(dict(library=library, directory_id=key, version_id=version, item_id=item,
+                                             work_id=card.series_id or card.parent_id or item,
+                                             relative_path=str(video.relative_to(self.root)), modified=entry.videos[video],
+                                             classification=files.classification(entry, video),
+                                             nfo_stamp=entry.sidecars.get(video.with_suffix(".nfo").name, ())))
+            listing = files.directory_record(entry)
+            digest = hashlib.sha256(listing)
+            digest.update(cards)
+            records[key] = dict(library=library, directory_id=key, parent_id=parent, relative_path=relative,
+                                listing=listing, cards=cards, digest=digest.hexdigest())
+        entries = {}
+        for key, card in snapshot.items.items():
+            entries[key] = dict(library=library, item_id=key, work_id=card.series_id or card.parent_id or key,
+                                parent_id=card.parent_id or "", kind=card.item_type,
+                                provider=card.media_source.value if card.media_source else "", provider_id=card.media_id or "",
+                                title=card.title.casefold(), original=(card.original_title or "").casefold(),
+                                initial=media_title_initial(card.title) if not card.parent_id else "",
+                                year=str(card.year or ""), premiere=card.premiere_date or str(card.year or ""),
+                                rating=card.rating or 0.0, modified=snapshot.updated[key],
+                                detail=_CARD_DETAIL.dump_json(self._row(snapshot, key), exclude_defaults=True))
+        manifest = dict(directories=len(records), entries=len(entries), versions=len(versions),
+                        ambiguous=sorted(snapshot.ambiguous))
+        return LocalIndexBatch(library, files.IndexCheckpoint(self._folder, music_enabled()).key,
+                               snapshot.fingerprint, manifest, records, entries, versions)
 
     def _partition(self, snapshot: _Index, previous: Optional["_CardPages"]) -> None:
         """
@@ -904,6 +959,9 @@ class _CardPages:
         """
         for item, updated, paths, art, backdrop, thumb in rows:
             key = item.item_id
+            if any(Path(name).is_absolute() or ".." in Path(name).parts
+                   for name in (*paths.values(), art, backdrop, thumb) if name):
+                raise ValueError("媒体索引含非相对路径")
             group.items[key] = item
             group.updated[key] = updated
             if paths:
@@ -932,6 +990,8 @@ class _CardPages:
                 if groups is None:
                     return None
                 snapshot = _Index(groups, self.ambiguous, aliases=self.aliases)
+        if renew and keys is None:
+            snapshot.groups = groups
         snapshot.fingerprint = self.fingerprint
         snapshot.pages = self
         return snapshot
@@ -969,6 +1029,57 @@ class _LibraryIndex:
             if manifest and (version := tree.resume(manifest["directories"], pending=manifest["pending"])) is not None:
                 self._pages = _CardPages.resume(self._folder, manifest)
                 self._version = version
+            elif not manifest:
+                self._recover(tree)
+
+    def _recover(self, tree: files.FolderTree) -> bool:
+        """
+        用提交记录重建丢失的缓存。原始分组按摘要和相对路径核验，拒绝残缺或跨代数据。
+        """
+        batch = committed_local_snapshot(self._folder.id, self._checkpoint.key)
+        if not batch or (self._pages and self._pages.fingerprint != batch.fingerprint):
+            return False
+        root = self._folder.root
+        groups = {}
+        records = {}
+        pages = _CardPages(self._folder, _Index({}), 0)
+        try:
+            for key, record in batch.directories.items():
+                relative = record["relative_path"]
+                path = root / relative
+                if files.identity(relative) != key or Path(relative).is_absolute() or ".." in Path(relative).parts:
+                    return False
+                digest = hashlib.sha256(record["listing"])
+                digest.update(record["cards"])
+                if digest.hexdigest() != record["digest"]:
+                    return False
+                records[path] = record["listing"]
+                for name, signature, shows, aliases, rows in _CARD_ROWS.validate_json(record["cards"]):
+                    if name != relative:
+                        return False
+                    group = _Cards(self._folder, {})
+                    group.signature = signature
+                    group.shows.update({item: set(ids) for item, ids in shows.items()})
+                    group.aliases = aliases
+                    pages._restore_rows(group, rows)
+                    groups[path] = group
+            snapshot = _Index(groups, frozenset(batch.manifest["ambiguous"]))
+            if (len(snapshot.items) != batch.manifest["entries"] or
+                    sum(map(len, snapshot.paths.values())) != batch.manifest["versions"]):
+                return False
+            snapshot.groups = groups
+            snapshot.fingerprint = batch.fingerprint
+            pending = self._checkpoint.needs_confirmation()
+            version = tree.restore_records(records, pending=pending)
+        except (KeyError, TypeError, ValueError, IndexError):
+            return False
+        pages = _CardPages(self._folder, snapshot, 0)
+        self._pages = pages if pages.publish(snapshot, None, verified=False) else None
+        self._fallback = None if self._pages else snapshot
+        self._version = version
+        if self._pages and not pending and (directories := tree.checkpoint()):
+            self._checkpoint.save(pages.slot, pages.manifest(directories))
+        return True
 
     def stage(self, tree: files.FolderTree) -> files.FolderTree:
         """
@@ -1057,6 +1168,9 @@ class _LibraryIndex:
                 return None, "offline"
             if (snapshot := self.published(keys)) is not None:
                 return snapshot, None
+            with self._lock:
+                if self._recover(tree) and (snapshot := self.published(keys)) is not None:
+                    return snapshot, None
         status = (local_scan_status() if tree.attempted and not tree.complete and self._version is None
                   else recover_local_scan(self._folder.id))
         return None, "indexing" if status and status.state in ("queued", "running") else "offline"
@@ -1347,8 +1461,6 @@ class LocalLibrary:
                     snapshot = index.read(generation, building if _job_progress else None, wanted,
                                           candidate=_candidates.get(folder.id) if _candidates else None)
                 snapshots.append((folder, snapshot))
-                if _candidates is not None and snapshot.pages:
-                    snapshot.groups = {}
             except OSError:
                 # 成员看到离线状态，后台通过缺少该库的快照指纹阻止覆盖旧索引。
                 self._index_states[folder.id] = "offline"
@@ -2318,6 +2430,24 @@ class LocalCatalog:
         ready = self._confirmed_folders()
         incomplete = {f.merge_group for f in self.folders if f.merge_group and f.id not in ready}
         return {f.id: revisions[f.id] for f in self.folders if f.id in ready and f.merge_group not in incomplete}
+
+    def prepare_batches(self, revisions: dict[str, str]) -> list[LocalIndexBatch]:
+        """
+        对待发布的分库逐一冻结关系数据。丢失候选目录时放弃整个事务，保留上一代。
+        """
+        batches = []
+        for folder, snapshot in self.view._snapshots:
+            if revisions.get(folder.id) != snapshot.fingerprint:
+                continue
+            candidate = self._scans[folder.id]
+            directories = candidate.publication_directories()
+            if not directories or (snapshot.items and not snapshot.groups):
+                raise MediaServerQueryError("本地媒体库候选目录或卡片不完整")
+            pages = snapshot.pages or _CardPages(folder, snapshot, 0)
+            batches.append(pages.relations(snapshot, directories))
+            if snapshot.pages:
+                snapshot.groups = {}
+        return batches
 
     def publish(self, revisions: dict[str, str]) -> None:
         """

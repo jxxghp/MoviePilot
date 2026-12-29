@@ -11,7 +11,7 @@ from time import monotonic
 from time import time as timestamp
 from typing import Optional
 
-from app.application.mediaserver import LibraryChangePath
+from app.application.mediaserver import LibraryChangePath, LocalIndexBatch
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.runtime.thread import ThreadHelper
@@ -31,10 +31,12 @@ class LocalRefreshQueue:
     """
 
     def __init__(self, refresh: Callable[[set[LibraryChangePath]], None], enabled: Callable[[], bool],
-                 scan: Optional[Callable[[Optional[str]], object]] = None):
+                 scan: Optional[Callable[[Optional[str]], object]] = None, *,
+                 restore: Optional[Callable[[str, str], Optional[LocalIndexBatch]]] = None):
         """
         绑定当前生命周期的刷新入口及轻量配置探测，队列不保存用户身份或媒体对象。
         """
+        self.restore = restore
         self._refresh = refresh
         self._scan = scan
         self._requested: set[Optional[str]] = set()
@@ -253,6 +255,14 @@ def request_local_refresh(paths: Iterable[LibraryChangePath]) -> None:
 def managed_local_scan() -> bool:
     """判断当前生命周期能否在后台校准，独立命令行工具不依赖宿主队列。"""
     return bool(_queue and _queue.can_scan())
+
+
+def committed_local_snapshot(library: str, scope_key: str) -> Optional[LocalIndexBatch]:
+    """
+    仅使用当前生命周期注入的只读端口。独立命令行未装配时沿用文件缓存。
+    """
+    queue = _queue
+    return queue.restore(library, scope_key) if queue and queue.can_scan() and queue.restore else None
 
 
 def recover_local_scan(library_id: str) -> Optional[LocalScanStatus]:

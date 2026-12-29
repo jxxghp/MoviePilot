@@ -778,8 +778,12 @@ def test_first_local_sync_batches_mixed_rows(standalone: SimpleNamespace) -> Non
     event.listen(engine, "before_cursor_execute", record)
     try:
         assert standalone.chain.sync_local() == (102, 0)
+        assert writes == ["localdirectory", "localmediaversion", "localmediaentry", "localindexstate"] * 2 + [
+            "mediaserveritem", "locallibraryrevision",
+        ]
+        writes.clear()
         assert standalone.chain.sync_local() == (0, 0)
-        assert writes == ["mediaserveritem", "locallibraryrevision"]
+        assert not writes
     finally:
         event.remove(engine, "before_cursor_execute", record)
 
@@ -2540,3 +2544,110 @@ def test_many_libraries_share_live_revisions(standalone: SimpleNamespace, monkey
     root.rename(root.with_name("offline"))
     with mediaserver.media_library_scope(background=True), pytest.raises(mediaserver.MediaServerQueryDeferred):
         state.module.get_instance().exists(state.tv)
+
+
+def test_local_relation_publication_is_atomic(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    旧投影回填、跨目录版本、同名分级、拒绝过期发布及中途写入失败均保留一致的代号。
+
+    :param standalone: 独立 SQLite 会话和完整业务链
+    :param monkeypatch: 在文件版本写入时注入中断
+    """
+    from sqlalchemy import event
+
+    from app.db.models.mediaserver import LocalDirectory, LocalIndexState, LocalMediaEntry, LocalMediaVersion
+
+    state = standalone
+    repository = state.chain.media_server_repository
+    assert state.chain.sync_local() == (2, 0)
+    with state.sessions.begin() as db:
+        for model in (LocalIndexState, LocalDirectory, LocalMediaEntry, LocalMediaVersion):
+            db.query(model).delete()
+        engine = db.get_bind()
+    assert state.chain.sync_local() == (0, 0)
+    before = repository.local_generations()
+    assert set(before) == {"a", "b"}
+    second = state.root / "second"
+    second.mkdir()
+    (second / "Film.mp4").touch()
+    (second / "Film.nfo").write_text("<movie><title>电影甲</title><tmdbid>91</tmdbid><mpaa>PG</mpaa></movie>")
+
+    def interrupt(_conn, _cursor, statement, _parameters, _context, _many) -> None:
+        """
+        强制在已更新代号且写入部分关系后回滚。
+        """
+        if statement.startswith("INSERT INTO localmediaversion"):
+            raise OSError("interrupted")
+
+    event.listen(engine, "before_cursor_execute", interrupt)
+    try:
+        with pytest.raises(OSError, match="interrupted"):
+            state.chain.sync_local("a")
+    finally:
+        event.remove(engine, "before_cursor_execute", interrupt)
+    assert repository.local_generations() == before
+    with state.sessions() as db:
+        assert db.query(LocalDirectory).filter_by(library="a").count() == 1
+        assert db.query(LocalMediaVersion).filter_by(library="a").count() == 1
+    assert state.chain.sync_local("a") == (1, 0)
+    after = repository.local_generations()
+    assert before["a"] != after["a"] and before["b"] == after["b"]
+    with pytest.raises(ValueError, match="其他任务"):
+        repository.replace_local([], None, {}, batches=[], expected=before)
+    with state.sessions() as db:
+        work = db.query(LocalMediaEntry).filter_by(library="a").one()
+        assert work.provider_id == "91" and work.title == "电影甲"
+        versions = db.query(LocalMediaVersion).filter_by(work_id=work.item_id).all()
+        assert {v.relative_path: v.classification for v in versions} == {"Film.mp4": "", "second/Film.mp4": "pg"}
+        assert db.query(LocalMediaEntry).filter_by(library="b", kind="Episode").count() == 2
+        assert db.query(LocalMediaEntry).filter_by(library="b", kind="Season").one().parent_id
+    _restart_library(state, monkeypatch)
+    (second / "Film.mp4").unlink()
+    assert state.chain.sync_local("a") == (1, 0)
+    with state.sessions() as db:
+        assert db.query(LocalMediaVersion).filter_by(library="a").one().relative_path == "Film.mp4"
+    state.config.write_text("[]")
+    state.chain.sync_local()
+    assert not repository.local_generations()
+
+
+@pytest.mark.parametrize("failure", ["manifest", "cards", "offline", "cache-down"])
+def test_recover_local_db_without_rescan(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                         failure: str) -> None:
+    """
+    重启时从同代已提交目录恢复版本，存储离线不得从数据库泄露作品。
+
+    :param standalone: 独立文件目录和 SQLite 数据库
+    :param monkeypatch: 注入与启动组合根一致的恢复端口
+    :param failure: 回执、卡片、存储或整个缓存不可用
+    """
+    from app.application import localrefresh
+
+    state = standalone
+    repository = state.chain.media_server_repository
+    queue = localrefresh.LocalRefreshQueue(state.chain.refresh_local_paths, files.settings_present,
+                                           state.chain.sync_local, restore=repository.local_snapshot)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    assert state.chain.sync_local() == (2, 0)
+    folder = files.folders(8)[0]
+    index = library._folder_index(folder)
+    if failure == "cards":
+        assert index._pages._cache(0, index._pages._blocks[0][0]).write(b"invalid")
+    else:
+        index._checkpoint._path.write_text("invalid")
+    _restart_library(state, monkeypatch)
+    if failure == "offline":
+        state.shows.rename(state.shows.with_name("removed"))
+    if failure == "cache-down":
+        monkeypatch.setattr(library.IndexCache, "read", lambda _: None)
+        monkeypatch.setattr(library.IndexCache, "write", lambda *_: False)
+    listing = Mock(side_effect=AssertionError("不应重新枚举"))
+    monkeypatch.setattr(files, "_read_directory", listing)
+    monkeypatch.setattr(localrefresh, "ThreadHelper", Mock(side_effect=AssertionError("无需回扫")))
+    view = state.chain.user_library(TokenPayload(sub=8), history=False)
+    if failure == "offline":
+        assert not view.items and view.libraries()[0].index_state == "offline"
+    else:
+        assert sorted(row.episode_number for row in view.items.values() if row.item_type == "Episode") == [1, 3]
+        assert len(view.paths) == 2
+    listing.assert_not_called()

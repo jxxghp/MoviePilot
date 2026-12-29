@@ -701,6 +701,13 @@ class IndexCheckpoint:
         self.key = identity("committed-v2", folder.root_key(), folder.id, folder.merge_group, music)
         self._path = _cache_file(self.root, self.key)
 
+    def needs_confirmation(self) -> bool:
+        """
+        丢失本机回执或上次扫描未完成时，仅恢复浏览，不允许旧目录判断缺失。
+        """
+        receipt = _read_cache(self._path)
+        return not receipt.get("digest") or bool(receipt.get("pending"))
+
     def pending(self) -> None:
         """
         校准期间保留旧清单供浏览。若进程中途退出，重启后不能凭旧清单推断缺失。
@@ -1036,7 +1043,7 @@ class _DirectoryState:
 
         :param entries: 读者持有的目录对象，省略表示由本次扫描主动归还
         """
-        if entries is None or self._pending is entries:
+        if entries is None or (self._pending is entries and self._digest):
             self._pending = None
 
 
@@ -1192,6 +1199,35 @@ class _SnapshotReader:
                 self.refresh(calibrate=True)
                 entries = self._state.restore()
             return self._state.version, entries
+
+    def restore_records(self, records: dict[Path, bytes], *, pending: bool) -> object:
+        """
+        在缓存丢失时重建同代的目录树，核对所有路径只能指向本层直接子项。
+        """
+        entries = {}
+        for path, data in records.items():
+            row = from_json(data, cache_strings=False)
+            for names in row[1:4]:
+                if any(not name or name in (".", "..") or Path(name).name != name for name in names):
+                    raise ValueError("目录清单含无效子项")
+            entries[path] = _DirectoryState._entry(path, row)
+        if set(entries) != {self._state.root} | {child for entry in entries.values() for child in entry.children}:
+            raise ValueError("目录清单不完整")
+        with self._lock:
+            if self._state.stamp and self._state.stamp != entries[self._state.root].stamp:
+                raise ValueError("已发布根目录发生变化")
+            self._state.publish(entries)
+            self._complete = True
+            self._unconfirmed = self._unconfirmed or pending
+            self._generation = self._calibrated = int(time.monotonic() // 60)
+            return self._state.version
+
+    def publication_directories(self) -> dict[Path, DirectorySnapshot]:
+        """
+        仅读取当前候选目录，禁止再次扫描使文件清单与已生成的卡片跨代混用。
+        """
+        with self._lock:
+            return self._state.restore()
 
     def read(self, generation: int) -> dict[Path, DirectorySnapshot]:
         """
@@ -1755,6 +1791,31 @@ def show_metadata(root: Path, directory: Path) -> dict[str, str]:
         except (OSError, etree.XMLSyntaxError, ValueError):
             pass
     return {}
+
+
+def directory_record(entry: DirectorySnapshot) -> bytes:
+    """
+    将已核对的一层目录序列化为数据库和缓存共用的相对名称清单。
+    """
+    return bytes(to_json(_DirectoryState._row(entry)))
+
+
+def classification(entry: DirectorySnapshot, video: Path) -> str:
+    """
+    仅记录同名描述文件在本次扫描时的唯一分级，播放时仍需核验当前授权。
+    """
+    nfo = video.with_suffix(".nfo")
+    stamp = entry.sidecars.get(nfo.name)
+    if not stamp:
+        return ""
+    if entry.metadata is not None:
+        return entry.metadata.get(nfo.name, {}).get("mpaa", "").casefold()
+    try:
+        if _stamp(nfo.lstat()) == stamp and contained(video.parent, nfo):
+            return _nfo(nfo, stamp).get("mpaa", "").casefold()
+    except (OSError, etree.XMLSyntaxError, ValueError):
+        return ""
+    return ""
 
 
 def rating_allowed(root: Path, path: Path, allowed: set[str]) -> bool:

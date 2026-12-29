@@ -11,8 +11,8 @@ from typing import Any, Optional, TypeVar, Union
 from sqlalchemy import BigInteger, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.application.mediaserver import LocalPageQuery, MediaServerSyncItem
-from app.db.models.mediaserver import LocalLibraryRevision, MediaServerItem
+from app.application.mediaserver import LocalIndexBatch, LocalPageQuery, MediaServerSyncItem
+from app.db.models.mediaserver import LocalDirectory, LocalIndexState, LocalLibraryRevision, MediaServerItem
 from app.db.oper.mediaserver import MediaServerOper
 from app.db.uow import SqlAlchemyUnitOfWork
 from app.schemas.mediaserver import LOCAL_MEDIA_SERVER
@@ -155,13 +155,48 @@ class TransactionalMediaServerRepository:
                                    .offset(query.offset).limit(query.limit))
             return [key for key in keys if key], total
 
+    def local_snapshot(self, library: str, scope_key: str) -> Optional[LocalIndexBatch]:
+        """
+        单条查询取得同代目录贡献和回执，只在可重建缓存失效时读取。
+
+        :param library: 已授权的分库编号
+        :param scope_key: 根目录、实例、合并配置和音乐开关摘要
+        :return: 已提交的原始目录，不重复载入可以从目录推导的作品和版本
+        """
+        state = LocalIndexState
+        directory = LocalDirectory
+        with self._session_factory() as session:
+            statement = select(state.fingerprint, state.manifest, directory.directory_id, directory.relative_path,
+                               directory.digest, directory.listing, directory.cards).join_from(
+                state, directory, state.library == directory.library,
+            ).where(state.library == library, state.scope_key == scope_key)
+            batch = None
+            for row in session.execute(statement.execution_options(yield_per=128)):
+                if batch is None:
+                    batch = LocalIndexBatch(library, scope_key, row.fingerprint, row.manifest, {}, {}, [])
+                batch.directories[row.directory_id] = dict(relative_path=row.relative_path, digest=row.digest,
+                                                           listing=row.listing, cards=row.cards)
+            if batch and len(batch.directories) == batch.manifest.get("directories"):
+                return batch
+            return None
+
+    def local_generations(self) -> dict[str, str]:
+        """
+        在目录扫描前关闭读会话，避免远端访问期间占有数据库连接。
+        """
+        with self._session_factory() as session:
+            return dict(session.execute(select(LocalIndexState.library, LocalIndexState.generation)).tuples().all())
+
     def replace_local(self, items: list[MediaServerSyncItem], libraries: Optional[set[str]],
-                      revisions: dict[str, str]) -> tuple[int, int]:
+                      revisions: dict[str, str], *, batches: Optional[list[LocalIndexBatch]] = None,
+                      expected: Optional[dict[str, str]] = None) -> tuple[int, int]:
         """
         所有目录确认成功后才开启写事务。只替换本地投影，保留未扫描的分库和所有外部服务。
         """
         payloads = [self._payload(item) for item in items]
-        return self._write(lambda repository: repository.replace_local(payloads, libraries, revisions))
+        return self._write(lambda repository: repository.replace_local(
+            payloads, libraries, revisions, batches=batches, expected=expected,
+        ))
 
     def delete_item(self, *, server: str, item_id: str) -> int:
         """
