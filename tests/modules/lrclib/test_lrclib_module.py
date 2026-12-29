@@ -2,6 +2,10 @@
 验证 LRCLIB 歌词查询、匹配和返回值映射。
 """
 
+from unittest.mock import Mock, call
+
+import pytest
+
 from app.domain.context import MusicInfo
 from app.modules.lrclib import LrclibModule
 
@@ -12,6 +16,9 @@ class _FakeLrclibResponse:
     """
 
     def __init__(self, payload, status_code=200, headers=None):
+        """
+        设置模拟响应的内容、状态和响应头，初始状态为未关闭。
+        """
         self._payload = payload
         self.status_code = status_code
         self.headers = headers or {}
@@ -131,6 +138,64 @@ def test_music_lyrics_search_fallback_rejects_wrong_duration(monkeypatch) -> Non
     assert lyrics.provider_id == "2"
     assert lyrics.content == "correct"
     assert lyrics.extension == ".txt"
+
+
+@pytest.mark.parametrize("has_match", [True, False])
+def test_music_lyrics_retries_empty_album_search_without_album(
+        monkeypatch: pytest.MonkeyPatch, has_match: bool,
+) -> None:
+    """
+    专辑标签为站点名时只放宽搜索参数，仍按标题、艺术家和时长筛选候选。
+    """
+    module = LrclibModule()
+    music = MusicInfo(title="退后", artists=["周杰倫"], album="【贝壳音乐】", duration=260)
+    track = {"track_name": "退后", "artist_name": "周杰伦"}
+    with_album = {**track, "album_name": "【贝壳音乐】"}
+    candidate = {
+        "id": 4, "trackName": "退后", "artistName": "周杰伦", "albumName": "依然范特西",
+        "duration": 260, "syncedLyrics": "[00:01.00]test",
+    }
+    results = [
+        {**candidate, "id": 1, "trackName": "退后 (Live)"},
+        {**candidate, "id": 2, "artistName": "其他歌手"},
+        {**candidate, "id": 3, "duration": 263},
+    ]
+    if has_match:
+        results.append(candidate)
+    request = Mock(side_effect=[{}, [], results])
+    monkeypatch.setattr(module, "_request_json", request)
+
+    lyrics = module.music_lyrics(music)
+
+    assert request.call_args_list == [
+        call("/api/get", params={**with_album, "duration": 260}),
+        call("/api/search", params=with_album),
+        call("/api/search", params=track),
+    ]
+    if not has_match:
+        assert lyrics is None
+        return
+    assert lyrics is not None
+    assert lyrics.provider_id == "4"
+    assert lyrics.extension == ".lrc"
+    assert lyrics.match_score == 90
+
+
+@pytest.mark.parametrize(
+    ("album", "results"), [("", []), ("专辑", None), ("专辑", [{"trackName": "其他歌曲"}])],
+)
+def test_music_lyrics_skips_redundant_search(
+        monkeypatch: pytest.MonkeyPatch, album: str, results: object,
+) -> None:
+    """
+    未指定专辑、搜索失败或已有候选时不追加请求。
+    """
+    module = LrclibModule()
+    request = Mock(side_effect=[{}, results])
+    monkeypatch.setattr(module, "_request_json", request)
+
+    assert module.music_lyrics(MusicInfo(title="歌曲", artists=["歌手"], album=album)) is None
+    assert request.call_count == 2
 
 
 def test_music_lyrics_queries_simplified_metadata(monkeypatch) -> None:
