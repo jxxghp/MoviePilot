@@ -48,6 +48,7 @@ from app.domain.context import MediaInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
 from app.domain.metainfo import MetaInfo, MetaInfoPath
 from app.runtime.features import music_enabled
+from app.runtime.log import logger
 from app.schemas.common import JsonData
 from app.schemas.dashboard import Statistic
 from app.schemas.media import resolve_media_identity
@@ -2257,7 +2258,10 @@ class LocalCatalog:
                         continue
                 self._scans[folder.id] = scan
                 ready.append(folder)
-            except OSError:
+            except OSError as exc:
+                # 远端错误文本可能包含完整路径或临时签名地址，仅记录可定位分库的标识和错误类型。
+                logger.warning("本地媒体库分库 %s（%s）读取失败，跳过索引并保留旧记录（%s）",
+                               folder.id, folder.storage_type or "local", type(exc).__name__)
                 continue
         return ready
 

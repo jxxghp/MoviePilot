@@ -537,3 +537,28 @@ def test_remote_directory_point_read_and_publication(catalog: SimpleNamespace,
     assert cold._part(prefix, slot).write(b"{}")
     assert not files.storage_contains(folder, clip)
     assert not files.storage_sidecars(folder, clip)
+
+
+def test_prepare_folders_logs_warning_on_oserror(catalog: SimpleNamespace,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    分库扫描失败时输出可定位的告警，避免记录根目录和错误中的临时签名地址。
+
+    :param catalog: 隔离的媒体目录和成员配置
+    :param monkeypatch: 模拟远端故障并捕获告警
+    """
+    warning = Mock()
+    monkeypatch.setattr(library, "logger", SimpleNamespace(warning=warning))
+    error = OSError("https://cdn.example/movie.nfo?token=secret")
+    monkeypatch.setattr(files, "folder_tree", Mock(side_effect=error))
+    folder = files.LocalFolder(id="u115-movies", name="115电影", root=catalog.root, storage="cloud", storage_type="u115")
+    scope = library.MediaLibraryScope(member=catalog.first, background=False, refresh=True)
+    session = library.LocalCatalog(scope)
+    session.folders = [folder]
+
+    assert session._prepare_folders() == []
+    warning.assert_called_once()
+    message, *args = warning.call_args.args
+    logged = message % tuple(args)
+    assert folder.id in logged and "OSError" in logged and "u115" in args
+    assert "secret" not in logged and str(folder.root) not in logged
