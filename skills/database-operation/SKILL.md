@@ -1,6 +1,6 @@
 ---
 name: database-operation
-version: 25
+version: 26
 description: >-
   Use this skill when you need to inspect, query, maintain, or carefully modify
   the MoviePilot database. This skill uses the bundled scripts/mp-db.py helper,
@@ -246,11 +246,35 @@ and pass the flag only for an explicitly authorized repair.
 - Write boundary: Written atomically with new downloads; reuse preserves the owner and history cleanup keeps the binding. Never forge owners or use direct writes to claim another account's tasks.
 - Columns: `id`, `downloader`, `download_hash`, `owner_identity`, `history_id`
 
+### `localdirectory`
+- Purpose: Stores the direct children and original card contributions of each local media directory.
+- Useful queries: Checking directory counts and revision digests after an incremental refresh.
+- Write boundary: Use a library scan to rebuild these rows. Keep paths and binary metadata private.
+- Columns: `id`, `library`, `directory_id`, `parent_id`, `relative_path`, `digest`, `listing`, `cards`
+
+### `localindexstate`
+- Purpose: Tracks the committed generation and configuration scope of each local library.
+- Useful queries: Comparing the published generation with a completed scan.
+- Write boundary: Only the library synchronizer can advance this marker. Membership is checked separately.
+- Columns: `id`, `library`, `scope_key`, `fingerprint`, `generation`, `manifest`
+
 ### `locallibraryrevision`
 - Purpose: Stores the last published directory fingerprint for each local library.
 - Useful queries: Checking whether an indexed library has a current snapshot after a refresh.
 - Write boundary: The synchronizer publishes these fingerprints and media rows together. Refresh the library to rebuild them.
 - Columns: `id`, `library`, `fingerprint`
+
+### `localmediaentry`
+- Purpose: Indexes local works, seasons and playable entries per library.
+- Useful queries: Checking parent relationships and counts for a published library.
+- Write boundary: Use authorized library APIs for member queries. Refresh the library to repair the index.
+- Columns: `id`, `library`, `item_id`, `work_id`, `parent_id`, `kind`, `provider`, `provider_id`, `title`, `original`, `initial`, `year`, `premiere`, `rating`, `modified`, `detail`
+
+### `localmediaversion`
+- Purpose: Links each file version to its local work, directory and classification evidence.
+- Useful queries: Checking version counts in an authorized library.
+- Write boundary: Keep paths private and let the server verify current membership and ratings before playback.
+- Columns: `id`, `library`, `version_id`, `item_id`, `work_id`, `directory_id`, `relative_path`, `modified`, `classification`, `nfo_stamp`
 
 ### `mcpapikey`
 - Purpose: Stores per-user personal MCP API key metadata, expiry, last-used timestamp, and SHA-256 digests; raw secrets are never stored and credentials are restricted to MCP endpoints.

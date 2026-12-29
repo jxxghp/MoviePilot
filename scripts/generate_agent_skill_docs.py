@@ -19,7 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 # 与对应 SKILL.md 同步维护，重新生成不能回退用户同步所需的版本。
 MOVIEPILOT_API_SKILL_VERSION = "90"
-DATABASE_OPERATION_SKILL_VERSION = "25"
+DATABASE_OPERATION_SKILL_VERSION = "26"
 
 
 DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
@@ -104,6 +104,26 @@ DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
         "Inspecting a task's immutable account owner and optional creation-history reference.",
         "Written atomically with new downloads; reuse preserves the owner and history cleanup keeps the binding. "
         "Never forge owners or use direct writes to claim another account's tasks.",
+    ),
+    "localdirectory": (
+        "Stores the direct children and original card contributions of each local media directory.",
+        "Checking directory counts and revision digests after an incremental refresh.",
+        "Use a library scan to rebuild these rows. Keep paths and binary metadata private.",
+    ),
+    "localindexstate": (
+        "Tracks the committed generation and configuration scope of each local library.",
+        "Comparing the published generation with a completed scan.",
+        "Only the library synchronizer can advance this marker. Membership is checked separately.",
+    ),
+    "localmediaentry": (
+        "Indexes local works, seasons and playable entries per library.",
+        "Checking parent relationships and counts for a published library.",
+        "Use authorized library APIs for member queries. Refresh the library to repair the index.",
+    ),
+    "localmediaversion": (
+        "Links each file version to its local work, directory and classification evidence.",
+        "Checking version counts in an authorized library.",
+        "Keep paths private and let the server verify current membership and ratings before playback.",
     ),
     "locallibraryrevision": (
         "Stores the last published directory fingerprint for each local library.",

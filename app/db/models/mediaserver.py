@@ -7,7 +7,7 @@
 from datetime import datetime
 from typing import Any, List, Optional, Self
 
-from sqlalchemy import JSON, Index, Select, String, delete, or_, select
+from sqlalchemy import JSON, BigInteger, Float, Index, LargeBinary, Select, String, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -292,3 +292,131 @@ class LocalLibraryRevision(Base):
     library: Mapped[str] = mapped_column(String(48), nullable=False, unique=True)
     # 目录、文件和附属文件的内容版本摘要。
     fingerprint: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class LocalIndexState(Base):
+    """
+    分库最近成功发布的完整关系索引，根目录、合并组及音乐开关共同限定有效范围。
+    """
+
+    id = get_id_column()
+    # 分库固定标识。
+    library: Mapped[str] = mapped_column(String(48), nullable=False)
+    # 存储、根路径、合并组和音乐开关的摘要。
+    scope_key: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 与兼容投影同一事务的内容指纹。
+    fingerprint: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 每次发布生成的新代号，阻止过期写入。
+    generation: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 目录身份、数量和概览，不含成员资料。
+    manifest: Mapped[Any] = mapped_column(JSON, nullable=False)
+
+    __table_args__ = (
+        Index("ux_localindexstate_library", "library", unique=True),
+    )
+
+
+class LocalDirectory(Base):
+    """
+    单层目录的可重建清单及该目录对作品的贡献，便于按目录增量替换。
+    """
+
+    id = get_id_column()
+    # 所属分库。
+    library: Mapped[str] = mapped_column(String(48), nullable=False)
+    # 相对目录身份摘要。
+    directory_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 上级目录摘要，根目录为空字符串。
+    parent_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 相对分库根的路径。
+    relative_path: Mapped[str] = mapped_column(String, nullable=False)
+    # 目录与卡片内容摘要。
+    digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    # 目录属性、子项和附属文件清单。
+    listing: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    # 合并前的卡片、别名及重名冲突依据。
+    cards: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+
+    __table_args__ = (
+        Index("ux_localdirectory_directory_id", "library", "directory_id", unique=True),
+        Index("ix_localdirectory_parent_id", "library", "parent_id"),
+    )
+
+
+class LocalMediaEntry(Base):
+    """
+    分库内独立的作品、季集或音乐条目。跨库合并时仅聚合成员可见的来源。
+    """
+
+    id = get_id_column()
+    # 所属分库。
+    library: Mapped[str] = mapped_column(String(48), nullable=False)
+    # 稳定的逻辑条目标识。
+    item_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 顶层作品标识。
+    work_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 直接父项，顶层为空字符串。
+    parent_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 电影、剧集、季、集、专辑或曲目。
+    kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    # 媒体来源。
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 媒体来源中的原生编号。
+    provider_id: Mapped[str] = mapped_column(String, nullable=False)
+    # 规范化排序标题。
+    title: Mapped[str] = mapped_column(String, nullable=False)
+    # 规范化原始标题。
+    original: Mapped[str] = mapped_column(String, nullable=False)
+    # 标题首字母。
+    initial: Mapped[str] = mapped_column(String(1), nullable=False)
+    # 年份。
+    year: Mapped[str] = mapped_column(String(16), nullable=False)
+    # 首播日期或年份。
+    premiere: Mapped[str] = mapped_column(String, nullable=False)
+    # 评分。
+    rating: Mapped[float] = mapped_column(Float, nullable=False)
+    # 文件更新时间，纳秒。
+    modified: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # 独立于成员状态的展示卡片和相对图片路径。
+    detail: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+
+    __table_args__ = (
+        Index("ux_localmediaentry_item_id", "library", "item_id", unique=True),
+        Index("ix_localmediaentry_parent_id_modified_title", "library", "parent_id", "modified", "title", "item_id"),
+        Index("ix_localmediaentry_parent_id_title_item_id", "library", "parent_id", "title", "item_id"),
+        Index("ix_localmediaentry_work_id", "library", "work_id"),
+        Index("ix_localmediaentry_provider_provider_id_kind", "library", "provider", "provider_id", "kind"),
+    )
+
+
+class LocalMediaVersion(Base):
+    """
+    单个已收录的文件版本，按分库隔离物理来源和同名描述文件的分级证据。
+    """
+
+    id = get_id_column()
+    # 所属分库。
+    library: Mapped[str] = mapped_column(String(48), nullable=False)
+    # 版本号。
+    version_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 可播放的叶子标识。
+    item_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 所属顶层作品。
+    work_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 文件所在目录身份摘要。
+    directory_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    # 相对文件路径。
+    relative_path: Mapped[str] = mapped_column(String, nullable=False)
+    # 文件更新时间，纳秒。
+    modified: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # 同名描述文件的唯一分级，缺失或冲突为空。
+    classification: Mapped[str] = mapped_column(String, nullable=False)
+    # 分级依据的文件修订信息，缺失时为空数组。
+    nfo_stamp: Mapped[Any] = mapped_column(JSON, nullable=False)
+
+    __table_args__ = (
+        Index("ux_localmediaversion_version_id", "library", "version_id", unique=True),
+        Index("ix_localmediaversion_item_id", "library", "item_id"),
+        Index("ix_localmediaversion_directory_id", "library", "directory_id"),
+        Index("ix_localmediaversion_work_id_classification", "library", "work_id", "classification"),
+    )
