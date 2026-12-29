@@ -2889,6 +2889,84 @@ def test_strict_cold_existence_reads_committed_candidates(standalone: SimpleName
     reader.assert_not_called()
 
 
+def test_merged_browse_pages_follow_current_sources(standalone: SimpleNamespace,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    合并页保留主来源片名、次来源成员关系及稳定计数。撤权后不再使用旧索引的标题或总数。
+    """
+    state = standalone
+    config = json.loads(state.config.read_text())
+    for row in config:
+        row.update(users=[7], merge_group="shared")
+    state.config.write_text(json.dumps(config))
+    (state.shows / "Original.mp4").touch()
+    (state.shows / "Original.nfo").write_text("<movie><title>Alternate</title><tmdbid>91</tmdbid></movie>")
+    (state.root / "OnlyA.mp4").touch()
+    assert state.chain.sync_local() == (3, 0)
+    _restart_library(state, monkeypatch)
+    user = TokenPayload(sub=7, username="viewer")
+    reader = Mock(wraps=state.chain.media_server_repository.local_page)
+    monkeypatch.setattr(state.chain.media_server_repository, "local_page", reader)
+    wide = Mock(side_effect=AssertionError("已发布合并页不能扫描全库卡片摘要"))
+    monkeypatch.setattr(library.LocalLibrary, "_compact_browse", wide)
+    monkeypatch.setattr(library.LocalLibrary, "_load", wide)
+
+    def browse(offset: int = 0, **query):
+        """每次重新从配置核对成员权限。"""
+        view = state.chain.user_library(user, paged=True)
+        return view.browse_items(start_index=offset, limit=1, sort_by="name", **query)
+
+    page = browse(library_id="b", item_type="电影", keyword="电影", year=2024)
+    work, = page.items
+    assert work.title == "电影甲" and page.total_count == 1
+    assert not browse(library_id="b", keyword="Alternate").total_count
+    deep = browse(100, library_id="b")
+    assert not deep.items and deep.total_count == 2 and not deep.has_more
+    assert reader.call_count == 3
+    assert reader.call_args.args[0].merged
+    wide.assert_not_called()
+
+    config[0]["users"] = [8]
+    state.config.write_text(json.dumps(config))
+    assert not browse(library_id="b", keyword="电影").total_count
+    replacement, = browse(library_id="b", keyword="Alternate").items
+    assert replacement.item_id == work.item_id and replacement.title == "Alternate"
+    assert set(reader.call_args.args[0].revisions) == {"b"}
+    wide.assert_not_called()
+
+    config[0]["users"] = [7]
+    state.config.write_text(json.dumps(config))
+    state.shows.rename(state.shows.with_name("offline"))
+    files.scan.cache_clear()
+    surviving = browse(keyword="电影")
+    assert [item.item_id for item in surviving.items] == [work.item_id]
+    assert set(reader.call_args.args[0].revisions) == {"a"}
+    wide.assert_not_called()
+
+
+def test_merged_browse_distinguishes_stale_and_empty_page(standalone: SimpleNamespace) -> None:
+    """
+    归并查询在读页与统计使用同一快照。提交代变化时即使无匹配行也须回退。
+    """
+    from app.db.models.mediaserver import LocalIndexState
+
+    state = standalone
+    assert state.chain.sync_local() == (2, 0)
+    query = mediaserver.LocalPageQuery(
+        revisions={}, item_types=set(), keyword="missing", year=None, sort="name", descending=False,
+        offset=0, limit=1, merged=True,
+    )
+    with state.sessions.begin() as session:
+        rows = session.query(LocalIndexState).all()
+        query.revisions.update({row.library: row.fingerprint for row in rows})
+        generations = [row.generation for row in rows]
+        read = state.chain.media_server_repository._merged_entry_page
+        assert read(session, query, generations) == ([], 0)
+        rows[0].generation = "interleaved"
+        session.flush()
+        assert read(session, query, generations) is None
+
+
 def test_compact_browse_fallback_matches_authorized_results(standalone: SimpleNamespace,
                                                        monkeypatch: pytest.MonkeyPatch) -> None:
     """

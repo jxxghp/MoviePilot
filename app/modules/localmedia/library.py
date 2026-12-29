@@ -2166,17 +2166,18 @@ class LocalLibrary:
 
     def _indexed_page(self, offset: int, limit: int, query: dict[str, Any]) -> media.MediaServerBrowsePage | None:
         """
-        目录指纹、分级或合并规则不允许复用数据库时交给普通视图。电影页可直接还原同代卡片，
+        目录指纹或成员分级不允许复用数据库时交给普通视图。电影页可直接还原同代卡片，
         季集和观看记录仍使用本次授权快照。
         """
         sort = str(query.get("sort_by") or "date_created").strip().casefold()
         if (not self._page_reader or query.get("parent_id") or query.get("genre") or sort == "random"
                 or query.get("played_filter") in ("played", "unplayed")):
             return None
-        selected = [(f, index) for f, index in self._snapshots
-                    if not query.get("library_id") or query["library_id"] == f.id]
-        if not selected or any(f.merge_group or not index.fingerprint or (
-                not self._administrator and self._member in f.allowed_ratings) for f, index in selected):
+        library_id = query.get("library_id")
+        merged = any(folder.merge_group for folder, _ in self._snapshots)
+        selected = [(f, index) for f, index in self._snapshots if merged or not library_id or library_id == f.id]
+        if not selected or any(not index.fingerprint or (not self._administrator and self._member in f.allowed_ratings)
+                               for f, index in selected):
             return None
         kinds = _normalize_item_types(query.get("item_type"))
         if kinds - {"movie", "series"}:
@@ -2188,10 +2189,22 @@ class LocalLibrary:
             {MediaType.MOVIE.value if k == "movie" else MediaType.TV.value for k in kinds},
             str(query.get("keyword") or "").strip().casefold(), str(query["year"]) if query.get("year") else None,
             sort, order == "desc", offset, limit, details.extend,
+            merged=merged, member_library=library_id if merged else None,
         ))
         if page is None:
             return None
         keys, total = page
+        if merged:
+            loaded = self._hydrate_rows(tuple(keys), history=self._browse_history)
+        else:
+            loaded = self._load_indexed_page(keys, selected, details)
+        return self._ordered_page(keys, total, offset, limit) if loaded else None
+
+    def _load_indexed_page(self, keys: list[str], selected: list[tuple[files.LocalFolder, _Index]],
+                           details: list[tuple[str, bytes]]) -> bool:
+        """
+        还原普通分库的同代卡片。纯电影页优先使用数据库内的详情，其他页只读取对应的分块。
+        """
         if details:
             try:
                 resolved = self._movie_page(selected, details)
@@ -2201,11 +2214,10 @@ class LocalLibrary:
         else:
             resolved = self._resolve_pages(selected, tuple(keys))
         if any(old.fingerprint != current.fingerprint for (_, old), (_, current) in zip(selected, resolved)):
-            return None
-        selected = resolved
-        owners = {key: (folder, index) for folder, index in selected for key in keys if key in index.items}
+            return False
+        owners = {key: (folder, index) for folder, index in resolved for key in keys if key in index.items}
         if len(owners) != len(keys) or any(index.items[key].parent_id for key, (_, index) in owners.items()):
-            return None
+            return False
         for key in keys:
             folder, index = owners[key]
             self._include(folder, index, key)
@@ -2213,6 +2225,12 @@ class LocalLibrary:
                 self._include(folder, index, child)
         if self._browse_history:
             self._populate()
+        return True
+
+    def _ordered_page(self, keys: list[str], total: int, offset: int, limit: int) -> media.MediaServerBrowsePage:
+        """
+        保留索引排序，为本次已验证的卡片生成统一分页响应。
+        """
         end = min(total, offset + limit)
         return media.MediaServerBrowsePage(items=[self.items[key] for key in keys], total_count=total,
                                            start_index=offset, limit=limit, has_more=end < total, next_start_index=end)

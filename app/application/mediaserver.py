@@ -265,6 +265,8 @@ class LocalPageQuery:
     :param offset: 起始位置
     :param limit: 单次请求的最大条目数
     :param receive: 本次请求接收已验证的电影页原始卡片，旧库或父项页沿用分块恢复
+    :param merged: 允许按当前分库顺序合并同编号作品
+    :param member_library: 合并时要求作品属于选中的分库，展示字段仍按全部已授权来源归并
     """
 
     revisions: dict[str, str]
@@ -276,6 +278,8 @@ class LocalPageQuery:
     offset: int
     limit: int
     receive: Optional[Callable[[list[tuple[str, bytes]]], None]] = None
+    merged: bool = False
+    member_library: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)

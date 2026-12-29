@@ -8,7 +8,7 @@ import json
 from collections.abc import Callable
 from typing import Any, Optional, TypeVar, Union
 
-from sqlalchemy import BigInteger, func, or_, select
+from sqlalchemy import BigInteger, case, func, or_, select, true
 from sqlalchemy.orm import Session
 
 from app.application.mediaserver import LocalCandidateQuery, LocalIndexBatch, LocalPageQuery, MediaServerSyncItem
@@ -132,7 +132,7 @@ class TransactionalMediaServerRepository:
         :param query: 已授权分库的指纹、筛选与分页条件
         :return: 本页条目标识和匹配总数，目录版本不一致时返回空值让调用方重新核对
         """
-        if not query.revisions:
+        if not query.revisions or (query.member_library and query.member_library not in query.revisions):
             return None
         with self._session_factory() as session:
             revision = LocalLibraryRevision
@@ -145,10 +145,65 @@ class TransactionalMediaServerRepository:
                 return None
             if all(row[1] == row[2] for row in receipts):
                 generations = [row[3] for row in receipts]
+                if query.merged:
+                    return self._merged_entry_page(session, query, generations)
                 known_count = sum(row[4]["works"] for row in receipts) if all(
                     "works" in row[4] for row in receipts) else None
                 return self._entry_page(session, query, generations, known_count)
-            return self._legacy_page(session, query)
+            return None if query.merged else self._legacy_page(session, query)
+
+    @staticmethod
+    def _merged_entry_page(session: Session, query: LocalPageQuery,
+                           generations: list[str]) -> Optional[tuple[list[str], int]]:
+        """
+        在当前成员可见范围内按编号归并。标题等字段由第一个来源提供，入库时间取授权版本最大值。
+        """
+        item = LocalMediaEntry
+        rank = case({key: order for order, key in enumerate(query.revisions)}, value=item.library)
+        merged = select(item.item_id, item.title, item.original, item.kind, item.year, item.premiere, item.rating,
+                        func.max(item.modified).over(partition_by=item.item_id).label("modified"),
+                        func.row_number().over(partition_by=item.item_id, order_by=rank).label("priority")).where(
+            item.library.in_(list(query.revisions)), item.parent_id == "",
+        ).subquery()
+        columns = merged.c
+        matching = select(columns.item_id, columns.title, columns.modified, columns.premiere, columns.rating).where(
+            columns.priority == 1, *TransactionalMediaServerRepository._merged_entry_filters(columns, query),
+        ).cte("matching_local_works")
+        fields = matching.c
+        primary = {"premiere_date": fields.premiere, "rating": fields.rating}.get(query.sort, fields.modified)
+        order = [fields.title, fields.item_id] if query.sort == "name" else [primary, fields.title, fields.item_id]
+        ordering = [column.desc() if query.descending else column.asc() for column in order]
+        page = select(fields.item_id, func.row_number().over(order_by=ordering).label("position")).order_by(
+            *ordering,
+        ).offset(query.offset).limit(query.limit).subquery()
+        current = select(func.count()).select_from(LocalIndexState).where(
+            LocalIndexState.library.in_(list(query.revisions)), LocalIndexState.generation.in_(generations),
+        ).scalar_subquery()
+        receipt = select(func.count().label("total")).select_from(matching).having(current == len(generations)).subquery()
+        rows = session.execute(select(page.c.item_id, receipt.c.total).select_from(receipt.outerjoin(page, true()))
+                               .order_by(page.c.position)).all()
+        return ([key for key, _ in rows if key], rows[0][1]) if rows else None
+
+    @staticmethod
+    def _merged_entry_filters(columns: Any, query: LocalPageQuery) -> list[Any]:
+        """
+        作品属于所选分库即可入选。片名、类型和年份使用归并后的主来源字段。
+        """
+        item = LocalMediaEntry
+        clauses = []
+        if query.member_library:
+            clauses.append(columns.item_id.in_(select(item.item_id).where(
+                item.library == query.member_library, item.parent_id == "",
+            )))
+        if query.item_types:
+            kinds = {MediaType.MOVIE.value: "Movie", MediaType.TV.value: "Series"}
+            clauses.append(columns.kind.in_([kinds.get(kind, kind) for kind in query.item_types]))
+        if query.year:
+            clauses.append(columns.year == query.year)
+        if query.keyword:
+            clauses.append(or_(columns.title.contains(query.keyword, autoescape=True),
+                               columns.original.contains(query.keyword, autoescape=True)))
+        return clauses
 
     @staticmethod
     def _entry_page(session: Session, query: LocalPageQuery, generations: list[str],
