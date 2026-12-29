@@ -653,3 +653,43 @@ async def test_startup_failure_revokes_published_database_services(monkeypatch) 
     ):
         with pytest.raises(RuntimeError):
             getter()
+
+
+@pytest.mark.asyncio
+async def test_watch_keys_use_specialized_repository_through_configuration_service() -> None:
+    """
+    异步读取历史观看键，同次批读保留普通配置和已命中的观看记录。
+    """
+    from app.application.security.userconfig import LOCAL_WATCH_KEY_PREFIX, UserConfigurationService
+    from app.db.adapters.configuration import TransactionalUserConfigurationRepository
+
+    snapshot = MagicMock()
+    snapshot.get_many.return_value = {"theme": "dark"}
+    watch = MagicMock()
+    watch.read.return_value = {"film": {"position": 42}}
+    repository = TransactionalUserConfigurationRepository(MagicMock(), snapshot, watch_repository=watch)
+    service = UserConfigurationService(repository, async_executor=_InlineWorker())
+    key = LOCAL_WATCH_KEY_PREFIX + "film"
+    missing = LOCAL_WATCH_KEY_PREFIX + "missing"
+    assert await service.async_get("alice", key) == {"position": 42}
+    watch.read.assert_called_once_with("alice", {"film"})
+    assert service.get_many("alice", {"theme", key, missing}) == {"theme": "dark", key: {"position": 42}}
+    snapshot.get_many.assert_called_once_with("alice", {"theme"})
+    watch.read.assert_called_with("alice", {"film", "missing"})
+    assert repository.get_many("", {key}) == {}
+    service.set("alice", key, None)
+    watch.write.assert_called_once_with("alice", {"film": None})
+    snapshot.write_scope.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_configuration_async_get_requires_executor() -> None:
+    """
+    缺少数据库执行端口时异步读取明确失败，不在线程外同步查询观看表。
+    """
+    from app.application.security.userconfig import UserConfigurationService
+
+    repository = MagicMock()
+    with pytest.raises(RuntimeError, match="异步数据库执行端口尚未配置"):
+        await UserConfigurationService(repository).async_get("alice", "theme")
+    repository.get.assert_not_called()

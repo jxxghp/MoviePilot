@@ -8,12 +8,14 @@ from collections.abc import Iterable
 from threading import RLock
 from typing import Any, Protocol
 
+from app.application.security.userconfig import (
+    LOCAL_WATCH_KEY_PREFIX as WATCH_PREFIX,
+)
 from app.application.security.userconfig import get_configured_user_configuration
 from app.schemas.common import JsonData
 from app.schemas.mediaserver import MediaServerProgressReportRequest
 
 _LOCK = RLock()
-WATCH_PREFIX = "LibraryWatch."
 
 
 def watch_order(value: JsonData) -> tuple[int, bool]:

@@ -2,6 +2,8 @@
 把可变部署设置转换成宿主各领域使用的类型化配置快照。
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, cast
@@ -26,7 +28,6 @@ from app.application.directory import (
     DirectoryConfigurationMutationService,
     normalize_directory_configurations_for_policy,
 )
-from app.application.localwatch import WatchRepository, configure_watch_repository
 from app.application.security.userconfig import (
     UserConfigurationService,
     configure_user_configuration,
@@ -36,7 +37,6 @@ from app.db.adapters.classification import (
     SystemConfigDirectoryConfigurationStore,
 )
 from app.db.adapters.configuration import TransactionalUserConfigurationRepository
-from app.db.adapters.localwatch import TransactionalWatchRepository
 from app.db.oper.systemconfig import SystemConfigOper
 from app.db.session import SessionFactory
 from app.runtime.config import Settings, normalize_music_track_match_setting
@@ -48,6 +48,7 @@ from app.runtime.settings import (
 from app.schemas.types import MediaType
 
 if TYPE_CHECKING:
+    from app.application.localwatch import WatchRepository
     from app.application.messaging.channel.platform import ChannelPlatformCatalog
 
 
@@ -80,6 +81,8 @@ async def compose_configuration(
     """
     加载系统与用户配置快照，并在全部成功后发布配置服务。
     """
+    from app.db.adapters.localwatch import TransactionalWatchRepository
+
     system_config = cast(Callable[[], SystemConfigOper], SystemConfigOper)()
     watch_repository = TransactionalWatchRepository(SessionFactory)
     user_config = TransactionalUserConfigurationRepository(SessionFactory, watch_repository=watch_repository)
@@ -115,6 +118,15 @@ async def compose_configuration(
         settings=RuntimeSettingsService(settings),
         watch_repository=watch_repository,
     )
+
+
+def configure_watch_repository(repository: WatchRepository | None) -> None:
+    """
+    在配置组合发布时连接观看端口，冷导入配置入口不加载观看实现。
+    """
+    from app.application.localwatch import configure_watch_repository as publish_watch_repository
+
+    publish_watch_repository(repository)
 
 
 def publish_configuration(

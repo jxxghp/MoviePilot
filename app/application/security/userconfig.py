@@ -12,6 +12,9 @@ from app.application.database import AsyncDatabaseExecutor
 from app.schemas.common import JsonData
 from app.schemas.types import UserConfigKey
 
+# 本地观看记录保留的历史用户配置键前缀。
+LOCAL_WATCH_KEY_PREFIX = "LibraryWatch."
+
 # Agent 助手形象私有数据的用户配置键 前缀，完整键 为 AgentPetState.<plugin_id>.<pet_key>
 AGENT_PET_STATE_KEY_PREFIX = "AgentPetState."
 # 助手形象私有数据按紧凑 JSON 的 UTF-8 字节计算的上限，只承载位置、偏好等小块状态

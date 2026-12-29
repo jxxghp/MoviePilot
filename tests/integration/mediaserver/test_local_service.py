@@ -3338,3 +3338,50 @@ def test_favorites_only_hydrate_the_visible_page(standalone: SimpleNamespace, mo
     config[0]["allowed_ratings"] = {"7": []}
     state.config.write_text(json.dumps(config))
     assert not endpoints.list_favorites(server=library.SERVER, count=1, page=1, userinfo=alice, favorite_service=service)
+
+
+def test_local_legacy_page_filters_while_relational_index_is_unavailable(standalone: SimpleNamespace) -> None:
+    """
+    旧投影仍可按媒体类型、年份和文字筛选。名称索引留给应用层回退路径。
+    """
+    from dataclasses import replace
+
+    from app.application.mediaserver import LocalPageQuery
+    from app.db.models.mediaserver import LocalIndexState
+
+    assert standalone.chain.sync_local() == (2, 0)
+    repository = standalone.chain.media_server_repository
+    revisions = repository.local_revisions(repository.local_generations())
+    query = LocalPageQuery(revisions, {MediaType.MOVIE.value}, "电影", "2024", "name", False, 0, 10)
+    identifiers, count = repository.local_page(query)
+    assert count == len(identifiers) == 1
+    with standalone.sessions.begin() as session:
+        session.query(LocalIndexState).delete()
+    assert repository.local_page(query) == (identifiers, count)
+    assert repository.local_page(replace(query, keyword="%")) == ([], 0)
+    receive_names = Mock()
+    assert repository.local_page(replace(query, receive_names=receive_names)) is None
+    receive_names.assert_not_called()
+
+
+def test_local_repository_rejects_interrupted_generation_and_handles_empty_candidates(standalone: SimpleNamespace) -> None:
+    """
+    模拟分页期间提交回执改变，拒收旧代卡片和首字母。空候选不需要数据库连接。
+    """
+    from dataclasses import replace
+
+    from app.application.mediaserver import LocalCandidateQuery, LocalPageQuery
+
+    assert standalone.chain.sync_local() == (2, 0)
+    repository = standalone.chain.media_server_repository
+    revisions = repository.local_revisions(repository.local_generations())
+    query = LocalPageQuery(revisions, set(), "", None, "name", False, 0, 10)
+    receive = Mock()
+    with standalone.sessions() as session:
+        assert repository._entry_page(session, replace(query, receive=receive), ["expired"] * 2, 2) is None
+        assert repository._entry_page(session, replace(query, offset=5), ["expired"] * 2, 2) is None
+        assert repository._entry_page(session, replace(query, receive_names=receive), ["expired"] * 2, 2) is None
+    receive.assert_not_called()
+    connection = Mock(side_effect=AssertionError("空候选不应访问数据库"))
+    assert TransactionalMediaServerRepository(connection).local_candidates(LocalCandidateQuery(revisions, set(), set())) == {}
+    connection.assert_not_called()

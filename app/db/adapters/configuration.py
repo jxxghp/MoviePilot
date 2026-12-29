@@ -6,18 +6,21 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 
 from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
-from app.application.localwatch import WATCH_PREFIX, WatchRepository
+from app.application.security.userconfig import LOCAL_WATCH_KEY_PREFIX as WATCH_PREFIX
 from app.db.models.systemconfig import SystemConfig
 from app.db.oper.userconfig import UserConfigOper
 from app.db.uow import SqlAlchemyUnitOfWork
 from app.schemas.common import JsonData
 from app.schemas.types import SystemConfigKey, UserConfigKey
+
+if TYPE_CHECKING:
+    from app.application.localwatch import WatchRepository
 
 # 两份规则配置在行首次创建前也需要跨进程串行化，数字值是本功能固定锁域。
 _RULE_CONFIGURATION_ADVISORY_LOCK_KEY = int.from_bytes(b"MPRULES", "big")
