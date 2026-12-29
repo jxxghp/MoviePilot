@@ -1509,6 +1509,43 @@ class MediaServerChain(ChainBase):
             progress_callback(value=100, text=message)
         return changed, removed
 
+    def _collect_local_items(self, libraries: list[MediaServerLibrary],
+                             progress_callback: Callable[..., None]) -> dict[str, MediaServerSyncItem]:
+        """
+        逐库收集兼容投影，按稳定作品编号合并重复版本，并在迭代期间响应停止信号。
+
+        :param libraries: 本次扫描确认的候选分库
+        :param progress_callback: 管理员进度回调
+        :return: 尚未提交的顶层作品
+        """
+        from app.application.localrefresh import LocalScanStopped, is_local_scan_stopped
+
+        rows: dict[str, MediaServerSyncItem] = {}
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
+        for number, library in enumerate(libraries, start=1):
+            if is_local_scan_stopped():
+                raise LocalScanStopped()
+            progress_callback(
+                value=80 + 12 * (number - 1) / len(libraries),
+                text=f"正在扫描 {library.name}（{number}/{len(libraries)}）",
+            )
+            items = self.run_module_strict(
+                "mediaserver_items", server=LOCAL_MEDIA_SERVER, library_id=library.id,
+                start_index=0, limit=-1, query=_SYNC_QUERY,
+            )
+            if items is None:
+                raise MediaServerQueryError("无法读取本地媒体库条目")
+            for item in items:
+                if is_local_scan_stopped():
+                    raise LocalScanStopped()
+                if item.item_id not in rows:
+                    rows[item.item_id] = MediaServerSyncItem.from_item(
+                        item, item_type=self._normalize_item_type(item.item_type),
+                        seasoninfo=item.seasoninfo or {}, sync_time=stamp, server=LOCAL_MEDIA_SERVER,
+                    )
+            progress_callback(value=80 + 12 * number / len(libraries), text=f"已扫描 {library.name}，共 {len(rows)} 部")
+        return rows
+
     def _publish_local_snapshot(self, library_id: Optional[str],
                                 progress_callback: Callable[..., None]) -> Optional[tuple[int, int, int]]:
         """
@@ -1538,30 +1575,7 @@ class MediaServerChain(ChainBase):
         )
         if libraries is None or not scope.catalog:
             raise MediaServerQueryError("未能确认本地媒体库目录")
-        rows: dict[str, MediaServerSyncItem] = {}
-        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
-        for number, library in enumerate(libraries, start=1):
-            if is_local_scan_stopped():
-                raise LocalScanStopped()
-            progress_callback(
-                value=80 + 12 * (number - 1) / len(libraries),
-                text=f"正在扫描 {library.name}（{number}/{len(libraries)}）",
-            )
-            items = self.run_module_strict(
-                "mediaserver_items", server=LOCAL_MEDIA_SERVER, library_id=library.id,
-                start_index=0, limit=-1, query=_SYNC_QUERY,
-            )
-            if items is None:
-                raise MediaServerQueryError("无法读取本地媒体库条目")
-            for item in items:
-                if is_local_scan_stopped():
-                    raise LocalScanStopped()
-                if item.item_id not in rows:
-                    rows[item.item_id] = MediaServerSyncItem.from_item(
-                        item, item_type=self._normalize_item_type(item.item_type),
-                        seasoninfo=item.seasoninfo or {}, sync_time=stamp, server=LOCAL_MEDIA_SERVER,
-                    )
-            progress_callback(value=80 + 12 * number / len(libraries), text=f"已扫描 {library.name}，共 {len(rows)} 部")
+        rows = self._collect_local_items(libraries, progress_callback)
         progress_callback(value=95, text=f"正在复核本地媒体库索引（共 {len(rows)} 部）")
         revisions = scope.catalog.confirmed_revisions()
         if is_local_scan_stopped():

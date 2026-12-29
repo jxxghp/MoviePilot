@@ -12,11 +12,17 @@ from sqlalchemy import BigInteger, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.application.mediaserver import LocalIndexBatch, LocalPageQuery, MediaServerSyncItem
-from app.db.models.mediaserver import LocalDirectory, LocalIndexState, LocalLibraryRevision, MediaServerItem
+from app.db.models.mediaserver import (
+    LocalDirectory,
+    LocalIndexState,
+    LocalLibraryRevision,
+    LocalMediaEntry,
+    MediaServerItem,
+)
 from app.db.oper.mediaserver import MediaServerOper
 from app.db.uow import SqlAlchemyUnitOfWork
 from app.schemas.mediaserver import LOCAL_MEDIA_SERVER
-from app.schemas.types import MediaSource
+from app.schemas.types import MediaSource, MediaType
 
 T = TypeVar("T")
 
@@ -121,13 +127,70 @@ class TransactionalMediaServerRepository:
 
     def local_page(self, query: LocalPageQuery) -> Optional[tuple[list[str], int]]:
         """
-        先核对所有目标目录版本，再在数据库完成过滤、稳定排序、计数与截取。只返回标识。
+        先核对所有目标目录版本，再完成过滤、稳定排序、计数与截取。纯电影页可一并传出卡片。
 
         :param query: 已授权分库的指纹、筛选与分页条件
         :return: 本页条目标识和匹配总数，目录版本不一致时返回空值让调用方重新核对
         """
         if not query.revisions:
             return None
+        with self._session_factory() as session:
+            revision = LocalLibraryRevision
+            state = LocalIndexState
+            receipts = session.execute(select(revision.library, revision.fingerprint, state.fingerprint,
+                                              state.generation, state.manifest).outerjoin(
+                state, revision.library == state.library,
+            ).where(revision.library.in_(list(query.revisions)))).all()
+            if {row[0]: row[1] for row in receipts} != query.revisions:
+                return None
+            if all(row[1] == row[2] for row in receipts):
+                generations = [row[3] for row in receipts]
+                known_count = sum(row[4]["works"] for row in receipts) if all(
+                    "works" in row[4] for row in receipts) else None
+                return self._entry_page(session, query, generations, known_count)
+            return self._legacy_page(session, query)
+
+    @staticmethod
+    def _entry_page(session: Session, query: LocalPageQuery, generations: list[str],
+                    known_count: Optional[int]) -> Optional[tuple[list[str], int]]:
+        """
+        用组合索引直接定位顶层作品。页查询再次检查代号，阻止读已提交隔离下跨代拼接。
+        """
+        item = LocalMediaEntry
+        conditions = [item.library.in_(list(query.revisions)), item.parent_id == ""]
+        if query.item_types:
+            mapping = {MediaType.MOVIE.value: "Movie", MediaType.TV.value: "Series", MediaType.MUSIC.value: "MusicAlbum"}
+            conditions.append(item.kind.in_([mapping.get(kind, kind) for kind in query.item_types]))
+        if query.year:
+            conditions.append(item.year == query.year)
+        if query.keyword:
+            conditions.append(or_(item.title.contains(query.keyword, autoescape=True),
+                                  item.original.contains(query.keyword, autoescape=True)))
+        total = known_count
+        if total is None or query.item_types or query.year or query.keyword:
+            total = session.scalar(select(func.count()).select_from(item).where(*conditions)) or 0
+        primary = {"premiere_date": item.premiere, "rating": item.rating}.get(query.sort, item.modified)
+        ordering = [item.title, item.item_id] if query.sort == "name" else [primary, item.title, item.item_id]
+        order = [column.desc() if query.descending else column.asc() for column in ordering]
+        current = select(func.count()).select_from(LocalIndexState).where(
+            LocalIndexState.library.in_(list(query.revisions)), LocalIndexState.generation.in_(generations),
+        ).scalar_subquery()
+        rows = session.execute(select(item.item_id, item.library, item.detail, item.kind).where(
+            *conditions, current == len(generations),
+        ).order_by(*order).offset(query.offset).limit(query.limit)).all()
+        if len(rows) != min(query.limit, max(0, total - query.offset)):
+            return None
+        if not rows and session.scalar(select(current)) != len(generations):
+            return None
+        if query.receive and rows and all(row.kind == "Movie" for row in rows):
+            query.receive([(row.library, row.detail) for row in rows])
+        return [row.item_id for row in rows], total
+
+    @staticmethod
+    def _legacy_page(session: Session, query: LocalPageQuery) -> tuple[list[str], int]:
+        """
+        旧库仍未完成首次校准时保留原有 JSON 查询及纳秒顺序。
+        """
         item = MediaServerItem
         note = item.note
         conditions = [item.server == LOCAL_MEDIA_SERVER, item.library.in_(list(query.revisions)),
@@ -144,16 +207,11 @@ class TransactionalMediaServerRepository:
         # 文件修改时间以纳秒保存。先提取 JSON 标量再转 64 位，避免 PostgreSQL 先按 INTEGER 溢出。
         primary = sort.get(query.sort, note["modified"].as_string().cast(BigInteger))
         ordering = [primary, title, item.item_id] if query.sort != "name" else [title, item.item_id]
-        with self._session_factory() as session:
-            versions = session.execute(select(LocalLibraryRevision.library, LocalLibraryRevision.fingerprint).where(
-                LocalLibraryRevision.library.in_(list(query.revisions))))
-            if dict(versions.tuples().all()) != query.revisions:
-                return None
-            total = session.scalar(select(func.count()).select_from(item).where(*conditions)) or 0
-            order = [column.desc() if query.descending else column.asc() for column in ordering]
-            keys = session.scalars(select(item.item_id).where(*conditions).order_by(*order)
-                                   .offset(query.offset).limit(query.limit))
-            return [key for key in keys if key], total
+        total = session.scalar(select(func.count()).select_from(item).where(*conditions)) or 0
+        order = [column.desc() if query.descending else column.asc() for column in ordering]
+        keys = session.scalars(select(item.item_id).where(*conditions).order_by(*order)
+                               .offset(query.offset).limit(query.limit))
+        return [key for key in keys if key], total
 
     def local_snapshot(self, library: str, scope_key: str) -> Optional[LocalIndexBatch]:
         """

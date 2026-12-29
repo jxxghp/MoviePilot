@@ -1010,9 +1010,10 @@ def test_cold_library_overview(standalone: SimpleNamespace, monkeypatch: pytest.
         assert not state.chain.filter_options(library.SERVER, library_id="b").item_types
         assert cache.call_count == 0
         latest = state.chain.latest(library.SERVER, count=2, offset=3)
-        assert len(latest) == 2 and cache.call_count == 2
+        assert len(latest) == 2 and cache.call_count == 0
         page = state.chain.browse_items(library.SERVER, start_index=3, limit=2)
         assert [item.item_id for item in latest] == [item.item_id for item in page.items]
+        assert cache.call_count == 0
         settings_data[0]["allowed_ratings"] = {"7": []}
         state.config.write_text(json.dumps(settings_data))
         folder, = state.chain.librarys(library.SERVER)
@@ -1065,6 +1066,7 @@ def test_indexed_browse_uses_authorized_page_and_history(standalone: SimpleNames
             )
         assert page.total_count == 10 and [row.title for row in page.items] == ["Test_4", "Test_5"]
         assert len(statements) == 3 and "LIMIT" in statements[-1] and "ORDER BY" in statements[-1]
+        assert "localmediaentry" in statements[-1] and "mediaserveritem" not in statements[-1]
         assert keys == [[row.item_id for row in page.items]]
         page = state.chain.user_library(TokenPayload(sub=8), paged=True).browse_items(start_index=0, limit=2)
         assert len(keys[-1]) == 2 and page.items[0].episode_count == 2 and page.total_count == 1
@@ -1072,7 +1074,7 @@ def test_indexed_browse_uses_authorized_page_and_history(standalone: SimpleNames
         settings[0]["allowed_ratings"] = {"7": []}
         state.config.write_text(json.dumps(settings))
         assert not state.chain.user_library(member, paged=True).browse_items(start_index=0, limit=10).total_count
-        assert len(statements) == 6
+        assert len(statements) == 5
         state.config.write_text(json.dumps(settings[1:]))
         assert not state.chain.user_library(member, paged=True).browse_items(start_index=0, limit=10).items
     finally:
@@ -2651,3 +2653,23 @@ def test_recover_local_db_without_rescan(standalone: SimpleNamespace, monkeypatc
         assert sorted(row.episode_number for row in view.items.values() if row.item_type == "Episode") == [1, 3]
         assert len(view.paths) == 2
     listing.assert_not_called()
+
+
+def test_local_entry_page_recovers_bad_detail(standalone: SimpleNamespace) -> None:
+    """
+    关系表电影卡片损坏时从同代分块还原，越界页仍返回准确总数，成员撤权后立即不可见。
+    """
+    from app.db.models.mediaserver import LocalMediaEntry
+
+    state = standalone
+    assert state.chain.sync_local() == (2, 0)
+    with state.sessions.begin() as db:
+        db.query(LocalMediaEntry).filter_by(library="a").one().detail = b"broken"
+    user = TokenPayload(sub=7)
+    view = state.chain.user_library(user, paged=True)
+    page = view.browse_items(start_index=0, limit=2)
+    assert page.total_count == 1 and [row.title for row in page.items] == ["电影甲"]
+    empty = state.chain.user_library(user, paged=True).browse_items(start_index=2, limit=2)
+    assert not empty.items and empty.total_count == 1
+    state.config.write_text("[]")
+    assert not state.chain.user_library(user, paged=True).browse_items(start_index=0, limit=2).items

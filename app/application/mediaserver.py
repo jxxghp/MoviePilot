@@ -264,6 +264,7 @@ class LocalPageQuery:
     :param descending: 是否倒序
     :param offset: 起始位置
     :param limit: 单次请求的最大条目数
+    :param receive: 本次请求接收已验证的电影页原始卡片，旧库或父项页沿用分块恢复
     """
 
     revisions: dict[str, str]
@@ -274,6 +275,7 @@ class LocalPageQuery:
     descending: bool
     offset: int
     limit: int
+    receive: Optional[Callable[[list[tuple[str, bytes]]], None]] = None
 
 
 @dataclass(slots=True)

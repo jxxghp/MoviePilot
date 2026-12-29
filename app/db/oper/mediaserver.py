@@ -199,6 +199,24 @@ class MediaServerOper(DbOper):
             for model in (LocalDirectory, LocalMediaEntry, LocalMediaVersion, LocalIndexState):
                 session.execute(delete(model).where(model.library.in_(list(states))))
 
+    @staticmethod
+    def _publish_revisions(session: Session, revisions: dict[str, str], libraries: Optional[set[str]]) -> None:
+        """
+        同步兼容分页使用的分库指纹，只有完整扫描能移除不再配置的分库。
+        """
+        versions = {row.library: row for row in session.scalars(select(LocalLibraryRevision))}
+        added_versions = []
+        for library_id, fingerprint in revisions.items():
+            if marker := versions.pop(library_id, None):
+                marker.fingerprint = fingerprint
+            else:
+                added_versions.append(dict(library=library_id, fingerprint=fingerprint))
+        if added_versions:
+            session.execute(insert(LocalLibraryRevision), added_versions)
+        if libraries is None:
+            for marker in versions.values():
+                session.delete(marker)
+
     def replace_local(self, payloads: list[dict[str, Any]], libraries: Optional[set[str]],
                       revisions: dict[str, str], *, batches: Optional[list[LocalIndexBatch]] = None,
                       expected: Optional[dict[str, str]] = None) -> tuple[int, int]:
@@ -237,18 +255,7 @@ class MediaServerOper(DbOper):
                 session.execute(insert(MediaServerItem).execution_options(render_nulls=True), additions)
             for row in previous.values():
                 session.delete(row)
-            versions = {row.library: row for row in session.scalars(select(LocalLibraryRevision))}
-            added_versions = []
-            for library_id, fingerprint in revisions.items():
-                if marker := versions.pop(library_id, None):
-                    marker.fingerprint = fingerprint
-                else:
-                    added_versions.append(dict(library=library_id, fingerprint=fingerprint))
-            if added_versions:
-                session.execute(insert(LocalLibraryRevision), added_versions)
-            if libraries is None:
-                for marker in versions.values():
-                    session.delete(marker)
+            self._publish_revisions(session, revisions, libraries)
             return changed, len(previous)
 
         return self._execute_sync_write(publish)

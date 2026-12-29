@@ -703,10 +703,24 @@ class _CardPages:
         self.overview: _Overview | None = None
         self._summary: _CatalogRows | None = None
         self._summary_lock = Lock()
+        self._previous: Optional[dict[str, list[str]]] = None
         self._lookup: dict[str, int] = {}
         self._children: dict[str, set[int]] = defaultdict(set)
         self._blocks: dict[int, tuple[int, bytes]] = {}
         self._key = files.identity("cards-v2", folder.root_key(), folder.id, folder.merge_group, music_enabled())
+
+    def previous(self, key: str) -> list[str]:
+        """
+        首次读取兼容观看记录时才为这一代建立反向别名表。
+        """
+        with self._summary_lock:
+            if self._previous is None:
+                previous: dict[str, list[str]] = defaultdict(list)
+                for legacy, current in self.aliases.items():
+                    if current and legacy not in self._lookup:
+                        previous[current].append(legacy)
+                self._previous = previous
+            return self._previous.get(key, [])
 
     def manifest(self, directories: dict[str, Any]) -> dict[str, Any]:
         """
@@ -804,6 +818,7 @@ class _CardPages:
                                 rating=card.rating or 0.0, modified=snapshot.updated[key],
                                 detail=_CARD_DETAIL.dump_json(self._row(snapshot, key), exclude_defaults=True))
         manifest = dict(directories=len(records), entries=len(entries), versions=len(versions),
+                        works=sum(not item.parent_id for item in snapshot.items.values()),
                         ambiguous=sorted(snapshot.ambiguous))
         return LocalIndexBatch(library, files.IndexCheckpoint(self._folder, music_enabled()).key,
                                snapshot.fingerprint, manifest, records, entries, versions)
@@ -1988,10 +2003,31 @@ class LocalLibrary:
             result.append((folder, index))
         return result
 
+    @staticmethod
+    def _movie_page(selected: list[tuple[files.LocalFolder, _Index]],
+                    details: list[tuple[str, bytes]]) -> list[tuple[files.LocalFolder, _Index]]:
+        """
+        只还原本页电影和对应的旧编号，不为定位单部电影解码无关的卡片块。
+        """
+        grouped: dict[str, list[_CardRow]] = defaultdict(list)
+        for library, data in details:
+            grouped[library].append(_CARD_DETAIL.validate_json(data))
+        resolved = []
+        for folder, previous in selected:
+            group = _Cards(folder, {})
+            pages = previous.pages or _CardPages(folder, previous, 0)
+            pages._restore_rows(group, grouped[folder.id])
+            snapshot = _Index({folder.root: group})
+            for key in group.items:
+                snapshot.previous[key] = pages.previous(key)
+            snapshot.fingerprint = previous.fingerprint
+            resolved.append((folder, snapshot))
+        return resolved
+
     def _indexed_page(self, offset: int, limit: int, query: dict[str, Any]) -> media.MediaServerBrowsePage | None:
         """
-        目录指纹、分级或合并规则不允许复用数据库时交给普通视图。数据库只决定本页编号，
-        实际媒体字段、季集和观看记录始终取自本次授权快照。
+        目录指纹、分级或合并规则不允许复用数据库时交给普通视图。电影页可直接还原同代卡片，
+        季集和观看记录仍使用本次授权快照。
         """
         sort = str(query.get("sort_by") or "date_created").strip().casefold()
         if (not self._page_reader or query.get("parent_id") or query.get("genre") or sort == "random"
@@ -2006,16 +2042,24 @@ class LocalLibrary:
         if kinds - {"movie", "series"}:
             return None
         order = str(query.get("sort_order") or ("asc" if sort == "name" else "desc")).strip().casefold()
+        details: list[tuple[str, bytes]] = []
         page = self._page_reader(LocalPageQuery(
             {f.id: index.fingerprint for f, index in selected},
             {MediaType.MOVIE.value if k == "movie" else MediaType.TV.value for k in kinds},
             str(query.get("keyword") or "").strip().casefold(), str(query["year"]) if query.get("year") else None,
-            sort, order == "desc", offset, limit,
+            sort, order == "desc", offset, limit, details.extend,
         ))
         if page is None:
             return None
         keys, total = page
-        resolved = self._resolve_pages(selected, tuple(keys))
+        if details:
+            try:
+                resolved = self._movie_page(selected, details)
+            except (ValueError, KeyError, TypeError):
+                # 单条详情无法解码时仍可用已核验的同代分块，保留原有成员和分级约束。
+                resolved = self._resolve_pages(selected, tuple(keys))
+        else:
+            resolved = self._resolve_pages(selected, tuple(keys))
         if any(old.fingerprint != current.fingerprint for (_, old), (_, current) in zip(selected, resolved)):
             return None
         selected = resolved
