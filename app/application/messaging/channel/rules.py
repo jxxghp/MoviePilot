@@ -18,6 +18,7 @@ from app.schemas.channel import (
 )
 from app.schemas.message import Message
 from app.schemas.system import NotificationConf
+from app.schemas.types import MessageType
 
 
 def notification_target_kinds(connection: ChannelConnection) -> tuple[NotificationTargetKind, ...]:
@@ -87,11 +88,14 @@ def migrate_notification_rules(settings: ChannelSettings) -> ChannelSettings:
 def matches_notification_rule(message: Message, rule: NotificationRule, *, check_time: bool = True) -> bool:
     """
     仅对启用的规则检查事件条件及宿主已确认的通知范围。
+
+    未声明类型的通知（常见于插件省略 mtype）按“插件”类型匹配，避免被所有规则静默丢弃。
     """
     audiences = rule.matched_audiences
+    message_type = message.mtype or MessageType.Plugin
     return (
         rule.enabled and (not check_time or notification_rule_time_allows(rule))
-        and message.mtype is not None and message.mtype.value in rule.message_types
+        and message_type.value in rule.message_types
         and (
             not audiences or message.notification_route_scope in audiences
             or (message.notification_includes_user and "user" in audiences)

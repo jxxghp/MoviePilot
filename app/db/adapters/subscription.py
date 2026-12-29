@@ -237,6 +237,7 @@ class _TransactionalSubscriptionWriter:
         after_commit: TypedAfterCommitEffect | None = None,
         notification: Mapping[str, JsonData] | None = None,
         occurrence_id: str | None = None,
+        event_mediainfo: Mapping[str, JsonData] | None = None,
     ) -> tuple[int, str]:
         """
         在独占同步会话内执行一次完整订阅新增事务。
@@ -275,6 +276,7 @@ class _TransactionalSubscriptionWriter:
                 delivered,
                 notification_payload,
                 occurrence_id=resolved_occurrence_id,
+                event_mediainfo=event_mediainfo,
             )
         finally:
             session.close()
@@ -287,6 +289,7 @@ class _TransactionalSubscriptionWriter:
         after_commit: TypedAsyncAfterCommitEffect | None = None,
         notification: Mapping[str, JsonData] | None = None,
         occurrence_id: str | None = None,
+        event_mediainfo: Mapping[str, JsonData] | None = None,
     ) -> tuple[int, str]:
         """
         在独占异步会话作用域内执行一次完整订阅新增事务。
@@ -324,6 +327,7 @@ class _TransactionalSubscriptionWriter:
                 delivered,
                 notification_payload,
                 occurrence_id=resolved_occurrence_id,
+                event_mediainfo=event_mediainfo,
             )
 
 

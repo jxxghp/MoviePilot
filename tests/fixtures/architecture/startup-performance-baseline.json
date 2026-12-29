@@ -6,7 +6,7 @@
   "repeat": 3,
   "targets": {
     "app.startup.lifecycle": {
-      "loaded_app_module_count": 616,
+      "loaded_app_module_count": 617,
       "max_ms": 1188.789,
       "median_ms": 1108.286,
       "min_ms": 1096.366,
@@ -17,7 +17,7 @@
       ]
     },
     "app.factory": {
-      "loaded_app_module_count": 627,
+      "loaded_app_module_count": 628,
       "max_ms": 1263.605,
       "median_ms": 1143.744,
       "min_ms": 1113.309,
@@ -28,7 +28,7 @@
       ]
     },
     "app.main": {
-      "loaded_app_module_count": 629,
+      "loaded_app_module_count": 630,
       "max_ms": 1204.81,
       "median_ms": 1181.071,
       "min_ms": 1179.265,
@@ -164,7 +164,7 @@
         ],
         "median_startup_ms": 0.854,
         "median_full_lifespan_ms": 1.891,
-        "enabled_component_count": 32,
+        "enabled_component_count": 33,
         "enabled_components": [
           "文件日志",
           "后台任务登记器",
@@ -197,6 +197,7 @@
           "工作流",
           "插件备份",
           "停止信号",
+          "局域网发现",
           "插件同步与启动收尾"
         ]
       },

@@ -140,6 +140,7 @@ def test_legacy_subscribe_facade_accepts_application_dictionary_callback(
         identity={"media_source": "themoviedb", "media_id": "1"},
         payload={"name": "Test"},
         username="admin",
+        event_mediainfo={"title": "Test", "release_date": "2026-07-01"},
     )
 
     assert result == (9, "新增订阅成功")
@@ -147,6 +148,48 @@ def test_legacy_subscribe_facade_accepts_application_dictionary_callback(
         "self": oper,
         "identity": {"media_source": "themoviedb", "media_id": "1"},
         "payload": {"name": "Test"},
+        "username": "admin",
+    }
+
+
+@pytest.mark.asyncio
+async def test_legacy_subscribe_async_facade_accepts_application_dictionary_callback(
+        monkeypatch,
+):
+    """
+    异步应用服务回调兼容 Oper 时应接受 event_mediainfo 并转交 canonical Oper。
+    """
+    legacy = importlib.import_module("app.db.subscribe_oper")
+    canonical = importlib.import_module("app.db.oper.subscribe")
+    oper = object.__new__(legacy.SubscribeOper)
+    captured = {}
+
+    async def fake_canonical_async_add(self, identity, payload, username=None):
+        """
+        记录异步兼容类转交给 canonical Oper 的持久化参数。
+        """
+        captured.update({
+            "self": self,
+            "identity": identity,
+            "payload": payload,
+            "username": username,
+        })
+        return 10, "新增订阅成功"
+
+    monkeypatch.setattr(canonical.SubscribeOper, "async_add", fake_canonical_async_add)
+
+    result = await oper.async_add(
+        identity={"media_source": "themoviedb", "media_id": "2"},
+        payload={"name": "AsyncTest"},
+        username="admin",
+        event_mediainfo={"title": "AsyncTest", "release_date": "2026-08-01"},
+    )
+
+    assert result == (10, "新增订阅成功")
+    assert captured == {
+        "self": oper,
+        "identity": {"media_source": "themoviedb", "media_id": "2"},
+        "payload": {"name": "AsyncTest"},
         "username": "admin",
     }
 

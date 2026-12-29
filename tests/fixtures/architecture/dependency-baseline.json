@@ -387,11 +387,12 @@
       {
         "bindings": [
           "from:smbclient.ClientConfig as ClientConfig",
+          "from:smbclient._io.SMBDirectoryIO as SMBDirectoryIO",
           "from:smbclient.delete_session as delete_session",
           "from:smbclient.register_session as register_session",
           "import:smbclient as smbclient"
         ],
-        "fingerprint": "f23c19df77c5107e5cff06837e7fb0f5995eb6d6f80ceb6fd37f64b18efbbf53",
+        "fingerprint": "976f87c9569bfdbecaebdf74ae01962a7c508d9ba5d81f50cbd487823f48bcb0",
         "kind": "network_sdk",
         "source": "app.modules.filemanager.storages.smb",
         "target": "smbclient",
@@ -399,22 +400,37 @@
           "SMB._check_connection|call:delete_session",
           "SMB._init_connection|call:ClientConfig",
           "SMB._init_connection|call:register_session",
-          "SMB._test_connection|call:listdir"
+          "SMB._test_connection|call:listdir",
+          "_query_directory_attributes|call:_io.SMBDirectoryIO",
+          "_query_directory_attributes|call:fd.connection.receive",
+          "_query_directory_attributes|call:fd.connection.send",
+          "_query_directory_attributes|call:fd.query_directory"
         ]
       },
       {
         "bindings": [
+          "from:smbprotocol.exceptions.InvalidInfoClass as InvalidInfoClass",
+          "from:smbprotocol.exceptions.NoMoreFiles as NoMoreFiles",
+          "from:smbprotocol.exceptions.NotSupported as NotSupported",
           "from:smbprotocol.exceptions.SMBAuthenticationError as SMBAuthenticationError",
           "from:smbprotocol.exceptions.SMBConnectionClosed as SMBConnectionClosed",
           "from:smbprotocol.exceptions.SMBException as SMBException",
           "from:smbprotocol.exceptions.SMBResponseException as SMBResponseException",
-          "from:smbprotocol.header.NtStatus as NtStatus"
+          "from:smbprotocol.file_info.FileAttributes as FileAttributes",
+          "from:smbprotocol.file_info.FileInformationClass as FileInformationClass",
+          "from:smbprotocol.header.NtStatus as NtStatus",
+          "from:smbprotocol.open.QueryDirectoryFlags as QueryDirectoryFlags",
+          "from:smbprotocol.open.SMB2QueryDirectoryResponse as SMB2QueryDirectoryResponse",
+          "from:smbprotocol.structure.DateTimeField as DateTimeField"
         ],
-        "fingerprint": "f1c9ba18714734a3287d273ecacc9777fdd1d8f5918e95b5003e3a84a518ed6f",
+        "fingerprint": "12988b2da49b26468a36a0ec86a28483f50821c09df2ff0125087f94b10bf219",
         "kind": "network_sdk",
         "source": "app.modules.filemanager.storages.smb",
         "target": "smbprotocol",
-        "uses": []
+        "uses": [
+          "_query_directory_attributes|call:open.SMB2QueryDirectoryResponse",
+          "_query_directory_attributes|call:unpack"
+        ]
       },
       {
         "bindings": [
@@ -791,8 +807,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10125,
-  "edge_sha256": "a0a78427541a8e1d159d6b62a23b2a61c7ceb69f798e03a29af42396b3325b8e",
+  "edge_count": 10130,
+  "edge_sha256": "da823fdc5628bde774f4032bba664c2675c5a1a1ec0a0e955a640186962e38fe",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -947,6 +963,9 @@
     "app.adapters.network.http -> app.runtime.log",
     "app.adapters.network.http -> app.runtime.network",
     "app.adapters.network.http -> app.runtime.tasks",
+    "app.adapters.network.mdns -> app.runtime",
+    "app.adapters.network.mdns -> app.runtime.log",
+    "app.adapters.network.mdns -> app.runtime.tasks",
     "app.adapters.network.webpush -> app.adapters",
     "app.adapters.network.webpush -> app.adapters.network",
     "app.adapters.network.webpush -> app.adapters.network.http",
@@ -2845,6 +2864,7 @@
     "app.application.messaging.channel.rules -> app.schemas.channel",
     "app.application.messaging.channel.rules -> app.schemas.message",
     "app.application.messaging.channel.rules -> app.schemas.system",
+    "app.application.messaging.channel.rules -> app.schemas.types",
     "app.application.messaging.channel.settings -> app.application",
     "app.application.messaging.channel.settings -> app.application.configuration",
     "app.application.messaging.channel.settings -> app.application.messaging",
@@ -10642,6 +10662,7 @@
     "app.startup.lifecycle -> app.adapters.external.server",
     "app.startup.lifecycle -> app.adapters.network",
     "app.startup.lifecycle -> app.adapters.network.http",
+    "app.startup.lifecycle -> app.adapters.network.mdns",
     "app.startup.lifecycle -> app.application",
     "app.startup.lifecycle -> app.application.messaging",
     "app.startup.lifecycle -> app.application.messaging.message",
@@ -10920,7 +10941,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1104,
+  "module_count": 1105,
   "modules": [
     "app",
     "app.adapters",
@@ -10948,6 +10969,7 @@
     "app.adapters.network.feishu",
     "app.adapters.network.http",
     "app.adapters.network.ip",
+    "app.adapters.network.mdns",
     "app.adapters.network.resolver",
     "app.adapters.network.webpush",
     "app.adapters.observability",

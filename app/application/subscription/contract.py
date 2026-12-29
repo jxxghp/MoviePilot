@@ -897,6 +897,7 @@ class SubscriptionWritePort(Protocol):
         after_commit: Optional[AfterCommitEffect] = None,
         notification: Optional[Mapping[str, JsonData]] = None,
         occurrence_id: Optional[str] = None,
+        event_mediainfo: Optional[Mapping[str, JsonData]] = None,
     ) -> tuple[int, str]:
         """
         在独立同步事务中新增订阅；occurrence_id 标识本次创建事实。
@@ -907,6 +908,7 @@ class SubscriptionWritePort(Protocol):
         :param after_commit: 新建提交后或查重命中已有订阅时执行的回调；None 表示无附加回调
         :param notification: 提交后通知使用的字段快照；None 表示不附加通知意图
         :param occurrence_id: 本次创建事实标识，参与副作用幂等键；None 时由实现生成
+        :param event_mediainfo: 供 outbox 投递 subscribe.added 事件使用的完整媒体信息快照；None 时回退订阅写入字段
         :return: 订阅主键与结果说明组成的元组；已有订阅返回原主键，未能新增时主键为 0
         """
         ...
@@ -919,6 +921,7 @@ class SubscriptionWritePort(Protocol):
         after_commit: Optional[AsyncAfterCommitEffect] = None,
         notification: Optional[Mapping[str, JsonData]] = None,
         occurrence_id: Optional[str] = None,
+        event_mediainfo: Optional[Mapping[str, JsonData]] = None,
     ) -> tuple[int, str]:
         """
         在独立异步事务中新增订阅；occurrence_id 标识本次创建事实。
@@ -929,6 +932,7 @@ class SubscriptionWritePort(Protocol):
         :param after_commit: 新建提交后或查重命中已有订阅时执行的回调；None 表示无附加回调
         :param notification: 提交后通知使用的字段快照；None 表示不附加通知意图
         :param occurrence_id: 本次创建事实标识，参与副作用幂等键；None 时由实现生成
+        :param event_mediainfo: 供 outbox 投递 subscribe.added 事件使用的完整媒体信息快照；None 时回退订阅写入字段
         :return: 订阅主键与结果说明组成的元组；已有订阅返回原主键，未能新增时主键为 0
         """
         ...

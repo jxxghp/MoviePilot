@@ -4,11 +4,13 @@ SMB 单共享与多共享存储的路径映射、严格查询和服务端文件�
 
 import errno
 import ntpath
+import struct
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, List, Optional, TypeVar, Union
+from stat import S_IFDIR, S_IFREG, S_ISDIR
+from typing import Any, Iterator, List, NamedTuple, Optional, TypeVar, Union
 
 from app.foundation.singleton import Singleton
 from app.modules.filemanager.storages import StorageBase, transfer_process
@@ -26,12 +28,156 @@ from app.schemas.types import StorageSchema
 SMBResult = TypeVar("SMBResult")
 
 
+class _DirectoryAttributes(NamedTuple):
+    """单条 SMB 目录回执，保留与严格 stat 相同的 100ns 精度。"""
+
+    name: str
+    flags: int
+    st_mode: int
+    st_size: int
+    st_mtime: int
+    st_mtime_ns: int
+    st_chgtime_ns: int
+
+
+def _directory_attributes(buffer: bytes) -> Iterator[_DirectoryAttributes]:
+    """读取 FILE_ID_FULL_DIRECTORY_INFORMATION 原始时间，避免 SDK 转 datetime 抹去末位。"""
+    from smbprotocol.file_info import FileAttributes
+    from smbprotocol.structure import DateTimeField
+
+    header = struct.Struct("<IIQQQQQQIIIIQ")
+    offset = 0
+    while len(buffer) - offset >= header.size:
+        following, _, _, _, modified, changed, size, _, flags, name_size, _, _, _ = header.unpack_from(buffer, offset)
+        end = offset + header.size + name_size
+        if (not name_size or name_size % 2 or end > len(buffer)
+                or following and (offset + following < end or offset + following >= len(buffer))):
+            break
+        name = buffer[offset + header.size:end].decode("utf-16-le")
+        if name not in (".", ".."):
+            if not name or any(character in name for character in ("/", "\\", "\x00", ":")):
+                raise ValueError("SMB 目录回执包含无效文件名")
+            mtime = (modified - DateTimeField.EPOCH_FILETIME) * 100
+            mode = S_IFDIR if flags & FileAttributes.FILE_ATTRIBUTE_DIRECTORY else S_IFREG
+            yield _DirectoryAttributes(name, flags, mode, size, mtime // 1_000_000_000, mtime,
+                                       (changed - DateTimeField.EPOCH_FILETIME) * 100)
+        if not following:
+            return
+        offset += following
+    raise ValueError("SMB 目录回执不完整")
+
+
+def _query_directory_attributes(path: str, **options: Any) -> list[_DirectoryAttributes]:
+    """一次遍历读取每批目录属性。读取或解析失败时不对调用方暴露中间批次。"""
+    from smbclient._io import SMBDirectoryIO
+    from smbprotocol.exceptions import NoMoreFiles
+    from smbprotocol.file_info import FileInformationClass
+    from smbprotocol.open import QueryDirectoryFlags, SMB2QueryDirectoryResponse
+
+    rows: list[_DirectoryAttributes] = []
+    with SMBDirectoryIO(path, share_access="rwd", **options) as directory:
+        handle = directory.fd
+        tree = handle.tree_connect
+        flags = QueryDirectoryFlags.SMB2_RESTART_SCANS
+        while True:
+            message, _ = handle.query_directory(
+                "*", FileInformationClass.FILE_ID_FULL_DIRECTORY_INFORMATION, flags=flags, send=False,
+            )
+            request = handle.connection.send(message, tree.session.session_id, tree.tree_connect_id)
+            try:
+                raw = handle.connection.receive(request)
+            except NoMoreFiles:
+                return rows
+            response = SMB2QueryDirectoryResponse()
+            response.unpack(raw["data"].get_value())
+            rows.extend(_directory_attributes(response["buffer"].get_value()))
+            flags = 0
+
+
 class SMBConnectionError(Exception):
     """
     SMB 连接错误。
     """
 
     pass
+
+
+class _SMBReadStream:
+    """
+    为 SMB 流式播放句柄提供线程安全的定位、分块读取、关闭与断线感知包装。
+
+    浏览器播放大视频时会并发发起多个 HTTP Range 请求并在探头后立即取消旧请求：
+    - 单句柄锁保证 ``seek`` / ``read`` / ``close`` 不会并发重入同一 SMB 句柄；
+    - 存储实例级读锁串行化共享连接上的单个分块读取，避免多线程同时读空 ``smbprotocol``
+      credits 触发 ``credits available`` 异常或 0 字节短读提前截断响应；
+    - 读取阶段遇到连接故障时同步使当前连接代次失效，让下一次 Range 请求自动重连。
+    """
+
+    def __init__(
+        self,
+        raw: Any,
+        io_lock: threading.RLock,
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        """
+        绑定底层 SMB 文件句柄、共享连接读锁与断线失效回调。
+
+        :param raw: ``smbclient.open_file`` 返回的只读二进制句柄
+        :param io_lock: 所属 SMB 存储实例的共享连接读写锁
+        :param on_error: 读取异常时触发的断线状态更新回调
+        """
+        self._raw = raw
+        self._io_lock = io_lock
+        self._on_error = on_error
+        self._handle_lock = threading.RLock()
+        self._closed = False
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        """
+        在句柄锁保护下移动文件读取偏移。
+
+        :param offset: 目标字节偏移
+        :param whence: 定位基准（默认从文件头开始）
+        :return: 移动后的绝对字节偏移
+        """
+        with self._handle_lock:
+            if self._closed:
+                return 0
+            return int(self._raw.seek(offset, whence))
+
+    def read(self, size: int = -1) -> bytes:
+        """
+        在实例读锁与句柄锁保护下读取一块字节；已关闭时直接返回空字节。
+
+        :param size: 本次期望读取的最大字节数
+        :return: 读取到的字节数据；已关闭或到达文件末尾时返回空字节
+        """
+        with self._handle_lock:
+            if self._closed:
+                return b""
+            with self._io_lock:
+                if self._closed:
+                    return b""
+                try:
+                    data = self._raw.read(size)
+                    return bytes(data) if data else b""
+                except Exception as err:
+                    self._on_error(err)
+                    raise
+
+    def close(self) -> None:
+        """
+        幂等关闭底层 SMB 文件句柄，等待在途读块结束后再发送关闭指令。
+        """
+        with self._handle_lock:
+            if self._closed:
+                return
+            self._closed = True
+            with self._io_lock:
+                try:
+                    self._raw.close()
+                except Exception as err:
+                    logger.debug(f"【SMB】关闭流式句柄失败：{err}")
 
 
 class SMB(StorageBase, metaclass=Singleton):
@@ -86,6 +232,7 @@ class SMB(StorageBase, metaclass=Singleton):
         """
         super().__init__(storage_id)
         self._connection_lock = threading.RLock()
+        self._stream_io_lock = threading.RLock()
         self._connection_cache: dict[str, Any] = {}
         self._retired_connections: dict[int, Any] = {}
         self._connection_configuration: dict[str, Any] = {}
@@ -344,11 +491,13 @@ class SMB(StorageBase, metaclass=Singleton):
         self, stat_result: Any, file_path: str, name: str, *, strict: bool = False
     ) -> _SchemaFileItem:
         """
-        创建文件项；严格查询不能把元数据读取失败回退成普通文件。
+        创建文件项。严格查询保留服务端原始纳秒属性，避免同一秒的多次写入被增量扫描合并。
         """
         import smbclient
         try:
-            is_directory = self._call_smb(smbclient.path.isdir, file_path, retry=True)
+            # 严格查询已经取得同一文件的类型，避免每个目录的属性核对再发一次 SMB 请求。
+            mode = getattr(stat_result, "st_mode", None) if strict else None
+            is_directory = S_ISDIR(mode) if isinstance(mode, int) else self._call_smb(smbclient.path.isdir, file_path, retry=True)
 
             relative_path = self._relative_path(file_path)
             if not relative_path.startswith("/"):
@@ -370,6 +519,8 @@ class SMB(StorageBase, metaclass=Singleton):
                     name=name,
                     basename=name,
                     modify_time=modify_time,
+                    modify_time_ns=getattr(stat_result, "st_mtime_ns", None) if strict else None,
+                    change_time_ns=getattr(stat_result, "st_chgtime_ns", None) if strict else None,
                 )
             else:
                 return _SchemaFileItem(
@@ -381,6 +532,8 @@ class SMB(StorageBase, metaclass=Singleton):
                     extension=Path(name).suffix[1:] if Path(name).suffix else None,
                     size=getattr(stat_result, "st_size", 0),
                     modify_time=modify_time,
+                    modify_time_ns=getattr(stat_result, "st_mtime_ns", None) if strict else None,
+                    change_time_ns=getattr(stat_result, "st_chgtime_ns", None) if strict else None,
                 )
         except Exception as e:
             if strict:
@@ -442,6 +595,24 @@ class SMB(StorageBase, metaclass=Singleton):
             logger.debug(f"【SMB】连接检查失败：{e}")
             return False
 
+    def _list_with_attributes(self, path: str) -> Optional[list[_SchemaFileItem]]:
+        """严格列举时批量读取常规条目，重解析点逐项检查，旧服务端沿用严格兼容路径。"""
+        import smbclient
+        from smbprotocol.exceptions import InvalidInfoClass, NotSupported
+        from smbprotocol.file_info import FileAttributes
+
+        try:
+            rows = self._call_smb(_query_directory_attributes, path, retry=True)
+        except (InvalidInfoClass, NotSupported):
+            return None
+        items = []
+        for row in rows:
+            entry = f"{path}\\{row.name}"
+            stat = (self._call_smb(smbclient.stat, entry, retry=True)
+                    if row.flags & FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT else row)
+            items.append(self._create_fileitem(stat, entry, row.name, strict=True))
+        return items
+
     def list_strict(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
         """
         完整列举目录，任一子项读取失败都拒绝返回部分结果。
@@ -488,6 +659,8 @@ class SMB(StorageBase, metaclass=Singleton):
                 ]
 
             smb_path = self._normalize_path(file_path.rstrip("/"))
+            if strict and (items := self._list_with_attributes(smb_path)) is not None:
+                return items
 
             try:
                 entries = self._call_smb(smbclient.listdir, smb_path, retry=True)
@@ -790,12 +963,26 @@ class SMB(StorageBase, metaclass=Singleton):
             logger.error(f"【SMB】重命名失败: {e}")
             return False
 
+    def _invalidate_on_stream_error(self, error: Exception, generation: int) -> None:
+        """
+        流式读取阶段遇到网络、会话失效或 credits 耗尽时标记当前连接代次失效，供后续 Range 请求自动重连。
+
+        :param error: 流式读取抛出的原始异常
+        :param generation: 打开该流句柄时记录的连接代次
+        """
+        if not self._is_connection_error(error):
+            return
+        with self._connection_lock:
+            if generation == self._connection_generation:
+                self._connected = False
+                self._reconnect_after = 0.0
+
     def open_file_stream(self, fileitem: _SchemaFileItem) -> Optional[tuple[Any, int]]:
         """
         以可随机定位的二进制只读句柄打开 SMB 共享文件，供流媒体端点按 HTTP Range 边加载边播放。
 
         :param fileitem: 待打开的共享内文件
-        :return: 只读句柄与字节长度；连接或打开失败返回 None
+        :return: 线程安全包装后的只读句柄与字节长度；连接或打开失败返回 None
         """
         import smbclient
 
@@ -811,10 +998,19 @@ class SMB(StorageBase, metaclass=Singleton):
                 smbclient.open_file,
                 smb_path,
                 mode="rb",
+                buffering=0,
                 share_access="rwd",
                 retry=True,
             )
-            return stream, size
+            with self._connection_lock:
+                generation = self._connection_generation
+            if getattr(self, "_stream_io_lock", None) is None:
+                self._stream_io_lock = threading.RLock()
+            return _SMBReadStream(
+                stream,
+                self._stream_io_lock,
+                lambda error: self._invalidate_on_stream_error(error, generation),
+            ), size
         except Exception as e:
             logger.error(f"【SMB】打开流式读取失败: {fileitem.name} - {e}")
             return None

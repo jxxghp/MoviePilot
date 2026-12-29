@@ -88,6 +88,7 @@ class LrclibModule(_ModuleBase):
         按单曲信息查询 LRCLIB，精确接口无结果时回退候选搜索。
 
         艺术家优先取首位歌曲艺术家，缺失时使用专辑艺术家。
+        带专辑搜索返回空列表时，去掉专辑条件再搜一次，原专辑名仍参与候选评分。
         搜索回退校验标题、艺术家和可用时长，时长相差超过两秒的候选不接受。
 
         :param music: 标题、艺术家、专辑和秒级时长线索，至少需要标题与艺术家
@@ -104,34 +105,28 @@ class LrclibModule(_ModuleBase):
         query_title = self._query_text(title)
         query_artist = self._query_text(artist)
         query_album = self._query_text(album)
-        exact_params: dict[str, Any] = {
-            "track_name": query_title,
-            "artist_name": query_artist,
-        }
+        track_params = {"track_name": query_title, "artist_name": query_artist}
+        search_params = track_params.copy()
         if query_album:
-            exact_params["album_name"] = query_album
+            search_params["album_name"] = query_album
+        exact_params: dict[str, Any] = dict(search_params)
         if duration:
             exact_params["duration"] = duration
         payload = self._request_json("/api/get", params=exact_params)
-        match_score = 100
-        if not payload:
-            results = self._request_json(
-                "/api/search",
-                params={
-                    "track_name": query_title,
-                    "artist_name": query_artist,
-                    **({"album_name": query_album} if query_album else {}),
-                },
-            )
-            payload = self._select_result(
-                results if isinstance(results, list) else [],
-                title=query_title,
-                artist=query_artist,
-                album=query_album,
-                duration=duration,
-            )
-            match_score = 90
-        return self._to_lyrics(payload, match_score=match_score)
+        if payload:
+            return self._to_lyrics(payload, match_score=100)
+
+        results = self._request_json("/api/search", params=search_params)
+        if query_album and results == []:
+            results = self._request_json("/api/search", params=track_params)
+        payload = self._select_result(
+            results if isinstance(results, list) else [],
+            title=query_title,
+            artist=query_artist,
+            album=query_album,
+            duration=duration,
+        )
+        return self._to_lyrics(payload, match_score=90)
 
     def music_lyrics_candidates(
             self,

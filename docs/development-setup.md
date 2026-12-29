@@ -392,3 +392,10 @@ Python 3.14 还会在平台支持时输出 C 栈；关闭 GIL 时只转储当前
 - [pip-audit](https://github.com/pypa/pip-audit)
 - [MoviePilot-Resources](https://github.com/jxxghp/MoviePilot-Resources)
 - [MoviePilot-Plugins](https://github.com/jxxghp/MoviePilot-Plugins)
+
+### 电视端局域网发现
+
+普通模式启动后，后端通过运行时依赖 `zeroconf` 在已启用的私有 IPv4 和链路本地网卡上发布 `_moviepilot._tcp.local.`，
+使用 `HOST` 对应的网卡和 API 端口 `PORT`（默认 3001）。回环地址和安全模式不广播。可在环境变量或
+`app.env` 中设置 `MDNS_ENABLED=false` 关闭，或用 `MDNS_NAME` 修改默认显示名 `MoviePilot`，重启生效。
+测试时模拟网卡和组播发布器，不在开发网络广播测试实例。

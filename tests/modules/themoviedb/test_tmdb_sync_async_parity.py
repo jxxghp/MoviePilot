@@ -481,6 +481,93 @@ def test_obtain_images_sync_async_share_query_and_mapping(
     getattr(module.tmdb, f"async_{method}").assert_awaited_once_with(40, original_language="ja")
 
 
+@pytest.mark.parametrize("media_type", [MediaType.MOVIE, MediaType.TV])
+@pytest.mark.parametrize(
+    "appended", ["complete", "partial", "absent", "mismatched_id", "mismatched_type", "fanart"],
+)
+def test_obtain_images_reuses_matching_detail_before_requesting_more(
+    monkeypatch: pytest.MonkeyPatch, media_type: MediaType, appended: str,
+) -> None:
+    """
+    复用同一作品的详情图片，仅在仍缺图时查询专用接口，并保留 Fanart 已选出的图片。
+    """
+    module = _module_with_clients()
+    runtime = {
+        "RECOGNIZE_SOURCE": "themoviedb",
+        "TMDB_LOCALE": "zh-CN",
+        "TMDB_IMAGE_URL": "https://images.test{}".format,
+    }
+    monkeypatch.setattr("app.modules.themoviedb.get_runtime_setting", runtime.__getitem__)
+    info = _movie_info(40) if media_type == MediaType.MOVIE else {
+        "id": 40, "media_type": MediaType.TV, "name": "测试剧",
+    }
+    info["original_language"] = "ja"
+    attached = {
+        "posters": [{"file_path": "/detail-poster.jpg"}],
+        "logos": [
+            {"file_path": "/en-logo.png", "iso_639_1": "en", "vote_average": 9},
+            {"file_path": "/detail-logo.png", "iso_639_1": "zh", "iso_3166_1": "CN"},
+        ],
+    }
+    if appended != "partial":
+        attached["backdrops"] = [{"file_path": "/detail-backdrop.jpg"}]
+    if appended != "absent":
+        info["images"] = attached
+    fallback = {
+        "posters": [{"file_path": "/fallback-poster.jpg"}],
+        "backdrops": [{"file_path": "/fallback-backdrop.jpg"}],
+        "logos": [{"file_path": "/fallback-logo.png", "iso_639_1": "en"}],
+    }
+    movie_images = (media_type == MediaType.MOVIE) != (appended == "mismatched_type")
+    method = "get_movie_images" if movie_images else "get_tv_images"
+    sync_images = getattr(module.tmdb, method)
+    sync_images.return_value = fallback
+    async_images = AsyncMock(return_value=fallback)
+    setattr(module.tmdb, f"async_{method}", async_images)
+    module.tmdb.get_info.return_value = info
+    module.tmdb.async_get_info = AsyncMock(return_value=info)
+    module.category.get_movie_category.return_value = "测试分类"
+    module.category.get_tv_category.return_value = "测试分类"
+    sync_media = module.recognize_media(mtype=media_type, media_source=MediaSource.TMDB, media_id="40", cache=False)
+    async_media = asyncio.run(module.async_recognize_media(
+        mtype=media_type, media_source=MediaSource.TMDB, media_id="40", cache=False,
+    ))
+    assert sync_media is not None
+    assert async_media is not None
+    for media in (sync_media, async_media):
+        if appended == "mismatched_id":
+            media.tmdb_id = 41
+        if appended == "mismatched_type":
+            media.type = MediaType.TV if media_type == MediaType.MOVIE else MediaType.MOVIE
+        if appended == "fanart":
+            media.logo_path = "https://fanart.test/logo.png"
+            media.logo_language = "ja"
+
+    assert module.obtain_images(sync_media) is sync_media
+    assert asyncio.run(module.async_obtain_images(async_media)) is async_media
+
+    reuse = appended in {"complete", "partial", "fanart"}
+    for media in (sync_media, async_media):
+        poster = "detail" if reuse else "fallback"
+        backdrop = "detail" if appended in {"complete", "fanart"} else "fallback"
+        assert media.poster_path == f"https://images.test/{poster}-poster.jpg"
+        assert media.backdrop_path == f"https://images.test/{backdrop}-backdrop.jpg"
+        if appended == "fanart":
+            assert media.logo_path == "https://fanart.test/logo.png"
+            assert media.logo_language == "ja"
+        else:
+            logo = "detail" if reuse else "fallback"
+            assert media.logo_path == f"https://images.test/{logo}-logo.png"
+            assert media.logo_language == ("zh-CN" if reuse else "en")
+    if appended in {"complete", "fanart"}:
+        sync_images.assert_not_called()
+        async_images.assert_not_awaited()
+    else:
+        tmdbid = 41 if appended == "mismatched_id" else 40
+        sync_images.assert_called_once_with(tmdbid, original_language="ja")
+        async_images.assert_awaited_once_with(tmdbid, original_language="ja")
+
+
 def test_pick_best_tmdb_logo_prefers_current_locale_then_falls_back() -> None:
     """
     Logo 选取应优先命中当前语言（精确地区 > 同语言码），缺失时回退英文或默认高分候选。
