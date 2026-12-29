@@ -53,6 +53,7 @@ class SubscribeOper(CanonicalSubscribeOper):
             username = kwargs.pop("username", None)
             after_commit = kwargs.pop("after_commit", None)
             kwargs.pop("notification", None)
+            kwargs.pop("event_mediainfo", None)
             if kwargs:
                 unexpected = ", ".join(sorted(kwargs))
                 raise TypeError(f"SubscribeOper.add 收到未知参数：{unexpected}")
@@ -87,6 +88,7 @@ class SubscribeOper(CanonicalSubscribeOper):
             username = kwargs.pop("username", None)
             after_commit = kwargs.pop("after_commit", None)
             kwargs.pop("notification", None)
+            kwargs.pop("event_mediainfo", None)
             if kwargs:
                 unexpected = ", ".join(sorted(kwargs))
                 raise TypeError(f"SubscribeOper.async_add 收到未知参数：{unexpected}")
