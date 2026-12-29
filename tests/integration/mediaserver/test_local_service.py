@@ -2331,3 +2331,81 @@ def test_stop_local_scan_cancels_queued_and_running_scan(standalone: SimpleNames
     state.chain.eventmanager.send_event.assert_not_called()
     with state.sessions() as db:
         assert db.query(MediaServerItem).count() == 2
+
+
+def test_smb_compatibility_playback(stored_library: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    共享库按开关提供同源自适应分片，保留直出并在撤销转码后拒绝旧地址。
+
+    :param stored_library: 多个同路径的存储实例
+    :param monkeypatch: 替换探测器、编码器和宿主服务
+    """
+    from urllib.parse import urljoin
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.dependencies import locallibrary
+    from app.api.endpoints import mediaserver as routes
+
+    state = stored_library
+    state.chain.sync_local()
+    user = TokenPayload(sub=7, username="viewer")
+    film = next(row for row in library.LocalLibrary(user).items.values() if row.item_type == "Movie")
+    params = {"server": library.SERVER, "itemid": film.item_id}
+    probe = Mock(return_value={"format": {"duration": "13", "bit_rate": "8000000"}, "streams": [
+        {"codec_type": "video", "codec_name": "h264"}, {"codec_type": "audio", "codec_name": "aac"},
+    ]})
+    render = Mock(return_value=b"encoded")
+    monkeypatch.setattr(files, "_probe", probe)
+    monkeypatch.setattr(files, "render", render)
+    monkeypatch.setattr(files, "conversion_capabilities", lambda: {"libx264", "scale", "format", "aac"})
+    monkeypatch.setattr(locallibrary, "MediaServerChain", lambda: state.chain)
+    monkeypatch.setattr(routes, "MediaServerChain", lambda: state.chain)
+    app = FastAPI()
+    app.include_router(routes.router, prefix="/api/v1/mediaserver")
+    for dependency in (routes.verify_token, routes.verify_media_stream_token):
+        app.dependency_overrides[dependency] = lambda: user
+    app.dependency_overrides[routes.get_optional_mediaserver_favorite_service] = lambda: None
+
+    def enable(storage: str, uid: int, value: bool) -> bool:
+        """
+        通过真实设置入口切换当前实例的转码权限。
+
+        :param storage: 存储实例编号
+        :param uid: 分库成员编号
+        :param value: 请求的转码开关
+        :return: 实际保存的转码开关
+        """
+        folder = state.folders[storage]
+        settings = files.library_settings({uid: "member"}, files.LibraryChange(
+            action="save", id=folder.id, name=storage, root=str(state.root), storage=storage, users=[uid],
+            revision=files.library_settings({}).revision, convert=value,
+        ))
+        return next(row.convert for row in settings.folders if row.id == folder.id)
+
+    with TestClient(app, base_url="http://testserver/api/v1/mediaserver/") as client:
+        assert len(client.get("detail", params=params).json()["data"]["media_sources"]) == 1
+        probe.assert_not_called()
+        assert not enable("cloud-b", 8, True)
+        assert enable("nas-a", 7, True)
+        sources = client.get("detail", params=params).json()["data"]["media_sources"]
+        key = sources[0]["id"]
+        assert [row["id"] for row in sources] == [key, key + "_auto", key + "_720"]
+        assert sources[0]["compatible_source_id"] == sources[1]["id"]
+        assert probe.call_args.args[-1] == ("nas-a", state.root)
+        info = client.get("stream-info", params={**params, "media_source_id": key + "_auto"}).json()["data"]
+        url = info["content_url"]
+        master = client.get(url).text
+        assert "480.m3u8" in master and "720.m3u8" in master and "nas-a" not in master
+        playlist = client.get(urljoin(url, master.splitlines()[-1])).text
+        last = urljoin(url, playlist.splitlines()[-2])
+        assert client.head(last).status_code == 200
+        render.assert_not_called()
+        assert client.get(last).content == b"encoded"
+        assert render.call_args.args[:5] == (state.root / "Film.mp4", 12, "480", False, 1)
+        assert render.call_args.kwargs["remote"].storage == "nas-a"
+        assert client.get("stream", params=params, headers={"Range": "bytes=0-4"}).content == b"nas-a"
+        assert not enable("nas-a", 7, False)
+        assert client.get(last).status_code == 404
+        render.assert_called_once()

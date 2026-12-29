@@ -1388,6 +1388,6 @@ REST 调用示例：
 
 ### 自有目录媒体库
 
-可选的 [本地媒体库](local-media-library.md) 复用现有 REST 媒体库浏览、详情、选版、播放、字幕、预览及进度接口。仅在当前账号获授权时，`/api/v1/mediaserver/clients` 列出 `type=local`、`name=MoviePilot Local`。沿用返回的条目和版本标识，清单内所有资源和分片均须独立携带同源授权。媒体源标识对客户端不透明，不从文件名拼接。无需第三方服务器账号。此入口不提供媒体文件写入或删除，也不增加 MCP 工具。
+可选的 [本地媒体库](local-media-library.md) 复用现有 REST 媒体库浏览、详情、选版、播放、字幕、预览及进度接口。仅在当前账号获授权时，`/api/v1/mediaserver/clients` 列出 `type=local`、`name=MoviePilot Local`。沿用返回的条目和版本标识，清单内所有资源和分片均须独立携带同源授权。媒体源标识对客户端不透明，不从文件名拼接。SMB 分库可通过 `convert` 启用按需转换。可用时原画的 `compatible_source_id` 指向同一文件在 `media_sources` 中的自适应版本。无需第三方服务器账号。此入口不提供媒体文件写入或删除，也不增加 MCP 工具。
 
 发现页可使用 `POST /api/v1/media/status` 返回的 `server` 和 `item_id` 打开已授权条目。查询季集或播放地址时一并传递服务器名称。播放响应保留 `server_type`，本地库为 `local`。已登录用户通过 `GET /api/v1/mediaserver/wallpapers` 读取可见壁纸，匿名壁纸接口不返回本地库资源。

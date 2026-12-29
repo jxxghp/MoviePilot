@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 from pydantic_core import from_json, to_json
 
 from app.adapters.cache.localmedia import IndexCache
+from app.adapters.system.mediainput import smb_input
 from app.adapters.system.readonlystorage import (
     StorageDirectory,
     local_children,
@@ -50,6 +51,8 @@ _SEASON_DIR = re.compile(r"(?i)(?:season[ ._-]*|s)([0-9]+)|第.+季|specials")
 _SLOTS = BoundedSemaphore(2)
 # 禁止媒体容器通过外部协议发起二次请求。
 _INPUT = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,mpegts,avi,mpeg,mov,mp4,m4a,3gp,3g2,mj2"]
+# 仅供内部生成的临时回环地址使用，禁用代理和本机文件协议。
+_SMB_INPUT = ["-protocol_whitelist", "http,tcp", "-http_proxy", "", *_INPUT[2:]]
 SEGMENT_SECONDS = 6
 
 
@@ -224,7 +227,8 @@ def _changed_folder(change: LibraryChange, others: list[LocalFolder], members: d
                for uid, values in change.allowed_ratings.items()}
     try:
         return LocalFolder(id=change.id or uuid4().hex, root=root, name=name, storage=storage, storage_type=kind,
-                           merge_group=change.merge_group.strip(), convert=change.convert and storage == "local",
+                           merge_group=change.merge_group.strip(),
+                           convert=change.convert and (storage == "local" or kind == "smb"),
                            users=sorted(set(change.users)), allowed_ratings=ratings)
     except ValueError as exc:
         raise ValueError("库组仅支持 1 至 48 个英文字母、数字、下划线和短横线") from exc
@@ -1716,45 +1720,61 @@ def _track(row: dict[str, Any]) -> MediaServerMediaStream:
 
 
 @lru_cache(maxsize=512)
-def _probe(path: Path, stamp: int, size: int) -> dict[str, Any]:
+def _probe(path: Path, stamp: int, size: int, smb: Optional[tuple[str, Path]] = None) -> dict[str, Any]:
     """
     限时探测单一文件，文件变化后自动失效。
 
     :param path: 当前媒体文件
     :param stamp: 文件修订时间
     :param size: 文件字节数
+    :param smb: 共享实例和根目录，参与缓存隔离
     :return: 探测信息
     """
     del stamp, size
-    command = ["ffprobe", "-v", "error", *_INPUT, "-show_entries",
+    with _SLOTS:
+        if smb is None:
+            return _probe_input(str(path), _INPUT)
+        directory = StorageDirectory(smb[0], "smb", smb[1])
+        with smb_input(directory, path) as location:
+            return _probe_input(location, _SMB_INPUT)
+
+
+def _probe_input(location: str, options: list[str]) -> dict[str, Any]:
+    """
+    在同一并发名额和输入生命周期内完成轨道及帧级颜色探测。
+
+    :param location: 本机文件或内部生成的临时地址
+    :param options: 相应的协议和容器限制
+    :return: 媒体探测结果
+    """
+    command = ["ffprobe", "-v", "error", *options, "-show_entries",
                "format=duration,bit_rate:stream=index,codec_type,codec_name,width,height,channels,channel_layout,"
                "color_transfer,color_space,pix_fmt:stream_tags=language,title:stream_disposition=default,forced:chapter=start_time:"
-               "chapter_tags=title", "-of", "json", str(path)]
-    with _SLOTS:
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                check=True, timeout=12)
+               "chapter_tags=title", "-of", "json", location]
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            check=True, timeout=12)
     info = dict(json.loads(result.stdout))
     video = next((track for track in info.get("streams", []) if track.get("codec_type") == "video"), None)
     if video and video.get("color_transfer") in (None, "unknown", "unspecified"):
         if video.get("color_space", "").startswith("bt2020") or "10" in video.get("pix_fmt", ""):
-            video["color_transfer"] = _frame_transfer(path)
+            video["color_transfer"] = _frame_transfer(location, options)
     return info
 
 
-def _frame_transfer(path: Path) -> str | None:
+def _frame_transfer(location: str, options: list[str]) -> str | None:
     """
     对只有帧级颜色标记的高位深或广色域文件限量解码，失败仍保留原轨道信息。
 
-    :param path: 已授权视频
+    :param location: 经过授权的输入
+    :param options: 对应的协议和容器限制
     :return: 首个可识别的传递特性
     """
-    command = ["ffprobe", "-v", "error", *_INPUT, "-threads", "2", "-select_streams", "v:0",
+    command = ["ffprobe", "-v", "error", *options, "-threads", "2", "-select_streams", "v:0",
                "-read_intervals", "%+#12", "-show_frames", "-show_entries", "frame=color_transfer",
-               "-of", "json", str(path)]
+               "-of", "json", location]
     try:
-        with _SLOTS:
-            result = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    check=True, timeout=6)
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                check=True, timeout=6)
         frames = json.loads(result.stdout).get("frames", [])
         return next((str(frame["color_transfer"]) for frame in frames if
                      frame.get("color_transfer") in {"smpte2084", "arib-std-b67", "bt709"}), None)
@@ -1846,10 +1866,39 @@ def source(path: Path, source_id: str) -> MediaServerMediaSource:
     """
     stat = path.stat()
     info = MediaServerMediaSource(id=source_id, container=path.suffix[1:].lower(), size=stat.st_size, name=path.stem)
+    return _populate_source(info, path, stat.st_mtime_ns)
+
+
+def smb_source(folder: LocalFolder, item: FileItem, source_id: str) -> MediaServerMediaSource:
+    """
+    仅对允许转码的共享按文件修订探测，不读取宿主机同名路径。
+
+    :param folder: 已授权分库
+    :param item: 当前共享文件回执
+    :param source_id: 原画版本编号
+    :return: 可供兼容播放使用的原画信息
+    """
+    path = Path(item.path or "")
+    info = MediaServerMediaSource(id=source_id, container=path.suffix[1:].lower(), size=item.size, name=path.stem)
+    stamp = item.modify_time_ns or int((item.modify_time or 0) * 1_000_000_000)
+    return _populate_source(info, path, stamp, (folder.storage, folder.root))
+
+
+def _populate_source(info: MediaServerMediaSource, path: Path, stamp: int,
+                     smb: Optional[tuple[str, Path]] = None) -> MediaServerMediaSource:
+    """
+    复用两种输入的轨道映射，探测失败时保留原画信息。
+
+    :param info: 当前文件基础信息
+    :param path: 已校验路径
+    :param stamp: 文件修订时间
+    :param smb: 共享实例和根目录
+    :return: 当前版本和探测到的轨道
+    """
     if info.container in ("strm", "iso"):
         return info
     try:
-        raw = _probe(path, stat.st_mtime_ns, stat.st_size)
+        raw = _probe(path, stamp, info.size or 0, smb)
         fmt = raw.get("format", {})
         info.duration_ms = int(float(fmt.get("duration") or 0) * 1000) or None
         info.bitrate = int(fmt.get("bit_rate") or 0) or None
@@ -2105,7 +2154,7 @@ def _video_options(mode: str, hdr: bool, start: float, burn: BurnTrack | None) -
 
 
 def render(path: Path, start: float, mode: str, hdr: bool = False, length: float = SEGMENT_SECONDS,
-           burn: BurnTrack | None = None) -> bytes:
+           burn: BurnTrack | None = None, *, remote: Optional[StorageDirectory] = None) -> bytes:
     """
     限并发、时长和输出大小，按需生成单张预览或独立媒体分片。
 
@@ -2115,9 +2164,13 @@ def render(path: Path, start: float, mode: str, hdr: bool = False, length: float
     :param length: 当前分片时长
     :param hdr: 是否需要映射到标准动态范围
     :param burn: 需要合成到画面的已授权字幕
+    :param remote: SMB 来源，仅允许固定时间轴的视频重编码
     :return: 本次请求的数据
     """
-    command = ["ffmpeg", "-nostdin", "-v", "error", *_INPUT, "-threads", "2", "-ss", str(start), "-i", str(path)]
+    if remote and (mode not in ("480", "720") or burn):
+        raise ValueError("共享文件不支持当前转换档位")
+    command = ["ffmpeg", "-nostdin", "-v", "error", *(_SMB_INPUT if remote else _INPUT), "-threads", "2",
+               "-ss", str(start), "-i", str(path)]
     if mode == "preview":
         command.extend(["-frames:v", "1", "-vf", "scale=320:-2", "-f", "image2pipe", "-vcodec", "mjpeg"])
     else:
@@ -2127,6 +2180,8 @@ def render(path: Path, start: float, mode: str, hdr: bool = False, length: float
     command.extend(["-fs", "33554432", "pipe:1"])
     with _SLOTS, ExitStack() as stack:
         directory = None
+        if remote:
+            command[command.index("-i") + 1] = stack.enter_context(smb_input(remote, path))
         if burn and not burn.bitmap:
             stat = burn.path.stat()
             captions = _captions(burn.path, burn.index, stat.st_mtime_ns, stat.st_size)

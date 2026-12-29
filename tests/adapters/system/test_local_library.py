@@ -257,3 +257,49 @@ def test_detected_chapter_bounds_and_precedence(video, monkeypatch):
     record.write_text("{")
     assert not files._chapter_record(identity, path)
     assert not files._chapter_record("bad", path)
+
+
+def test_smb_input_seeks_and_closes(video, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    只通过临时回环地址访问已确认的共享文件，验证跳转、片尾、错误路径及异常退出清理。
+
+    :param video: 与共享文件同名的宿主文件和命令桩
+    :param monkeypatch: 隔离存储实例与共享句柄
+    """
+    from http.client import HTTPConnection
+    from io import BytesIO
+    from types import SimpleNamespace
+    from urllib.parse import urlsplit
+
+    from app.adapters.system import readonlystorage
+    from app.adapters.system.mediainput import smb_input
+    from app.schemas.file import FileItem
+    from app.schemas.system import StorageConf
+
+    path, runner = video
+    handle = BytesIO(b"0123456789")
+    directory = readonlystorage.StorageDirectory("nas", "smb", path.parent)
+    item = FileItem(storage="nas", path=str(path), name=path.name, size=10, type="file")
+    reader = SimpleNamespace(get_file_item_strict=lambda *_: item, open_file_stream=lambda _: (handle, 10))
+    monkeypatch.setattr(readonlystorage, "_accounts", lambda: [StorageConf(id="nas", type="smb")])
+    monkeypatch.setattr(readonlystorage, "_reader", lambda: reader)
+    with pytest.raises(ValueError, match="退出"), smb_input(directory, path) as url:
+        target = urlsplit(url)
+        assert target.hostname == "127.0.0.1" and path.name not in url
+        client = HTTPConnection(target.hostname, target.port, timeout=2)
+        client.request("GET", "/other")
+        assert client.getresponse().status == 404
+        for header, status, expected in [("bytes=7-", 206, b"789"), ("bytes=1-2", 206, b"12"), ("bytes=10-", 416, None)]:
+            client.request("GET", target.path, headers={"Range": header})
+            response = client.getresponse()
+            assert response.status == status
+            if expected:
+                assert response.read() == expected
+        client.close()
+        raise ValueError("退出")
+    assert handle.closed
+    runner.side_effect = subprocess.TimeoutExpired("ffmpeg", 45)
+    with pytest.raises(subprocess.TimeoutExpired):
+        files.render(path, 60, "720", remote=directory)
+    command = runner.call_args.args[0]
+    assert str(path) not in command and command[command.index("-protocol_whitelist") + 1] == "http,tcp"

@@ -324,6 +324,10 @@ ID (its item ID), then expand its own queue. This REST capability adds no
 
 ## Native local libraries
 
+For SMB libraries with on-demand conversion enabled, an original source may
+include `compatible_source_id`. Select the matching entry in `media_sources`
+for adaptive playback. Never derive a source ID from a filename or suffix.
+
 `MoviePilot Local` is the optional user-scoped library exposed through the native media REST API. It has no external provider credential or administrative provider command. Do not suggest binding a third-party account for it. For setup or access questions, refer to `docs/local-media-library.md` and check the member's folder assignment without requesting tokens or exposing private paths.
 
 
