@@ -970,8 +970,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11870,
-  "edge_sha256": "2257e449ca082c9076d93169dace8cb0e20715a367c2cff9dda0ca43ef27b897",
+  "edge_count": 11876,
+  "edge_sha256": "a71512a3958bd94ee439f2eb1e04a5dc78c75fd4ce8c4f30fef1e0879cc81ff1",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1194,6 +1194,7 @@
     "app.adapters.system.locallibrary -> app.adapters.cache",
     "app.adapters.system.locallibrary -> app.adapters.cache.localmedia",
     "app.adapters.system.locallibrary -> app.adapters.system",
+    "app.adapters.system.locallibrary -> app.adapters.system.mediainput",
     "app.adapters.system.locallibrary -> app.adapters.system.readonlystorage",
     "app.adapters.system.locallibrary -> app.runtime",
     "app.adapters.system.locallibrary -> app.runtime.execution",
@@ -1203,6 +1204,11 @@
     "app.adapters.system.locallibrary -> app.schemas.media",
     "app.adapters.system.locallibrary -> app.schemas.mediaserver",
     "app.adapters.system.locallibrary -> app.schemas.types",
+    "app.adapters.system.mediainput -> app.adapters",
+    "app.adapters.system.mediainput -> app.adapters.system",
+    "app.adapters.system.mediainput -> app.adapters.system.readonlystorage",
+    "app.adapters.system.mediainput -> app.runtime",
+    "app.adapters.system.mediainput -> app.runtime.thread",
     "app.adapters.system.package -> app.runtime",
     "app.adapters.system.package -> app.runtime.dependencies",
     "app.adapters.system.package -> app.runtime.dependencies.profile",
@@ -12844,7 +12850,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1303,
+  "module_count": 1304,
   "modules": [
     "app",
     "app.adapters",
@@ -12898,6 +12904,7 @@
     "app.adapters.system.fsworker",
     "app.adapters.system.host",
     "app.adapters.system.locallibrary",
+    "app.adapters.system.mediainput",
     "app.adapters.system.package",
     "app.adapters.system.plugin",
     "app.adapters.system.plugin.dependency",
