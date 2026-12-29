@@ -228,6 +228,9 @@ def test_builtin_media_rules_match_boundaries_across_engines(
         ("3D", "Movie 2024 3D UHD BluRay 2160p DV HDR10 H265-Group", True),
         ("4K", "Movie 2024 3D UHD BluRay 2160p DV HDR10 H265-Group", True),
         ("UHD", "Movie 2024 3D UHD BluRay 2160p DV HDR10 H265-Group", True),
+        ("DOLBY", "Movie 1994 4K Remastered 1080p UHD BluRay-Group", False),
+        ("HDR", "Movie 1994 4K Remastered 1080p UHD BluRay-Group", False),
+        ("3D", "Movie 1994 4K Remastered 1080p UHD BluRay-Group", False),
         ("4K", "Movie 1994 4K Remastered 1080p UHD BluRay-Group", False),
         ("UHD", "Movie 1994 4K Remastered 1080p UHD BluRay-Group", False),
     ],
@@ -239,7 +242,7 @@ def test_builtin_media_rules_keep_rust_fast_path_on_long_descriptions(
     expected: bool,
 ) -> None:
     """
-    长描述文本下 5 条内置媒体规则在 Rust 引擎中不得触发回溯超限而退回 Python。
+    带空格与标点的长描述文本下，5 条内置媒体规则在 Rust 引擎中均不得触发回溯超限而退回 Python。
 
     :param monkeypatch: 控制当前用例启用 Rust 原生过滤引擎
     :param rule_id: 待验证的内置规则标识
@@ -252,7 +255,7 @@ def test_builtin_media_rules_keep_rust_fast_path_on_long_descriptions(
     module = _build_filter_module(rule_string=rule_id, rule_set=BUILTIN_RULE_SET)
     torrent = TorrentInfo(
         title=title,
-        description="A" * 200_000,
+        description="General / Video / Audio / Text " * 6500,
     )
 
     with patch.object(module, "_FilterModule__filter_torrents_with_python") as fallback:
