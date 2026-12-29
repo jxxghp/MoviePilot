@@ -741,6 +741,7 @@ class TorrentsChain(ChainBase):
                     labels=labels,
                 )
                 ret_torrents.append(torrentinfo)
+            logger.info(f"站点 {domain} RSS 获取到 {len(ret_torrents)} 条种子")
         finally:
             rss_items.clear()
             del rss_items

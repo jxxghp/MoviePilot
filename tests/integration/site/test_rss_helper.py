@@ -387,6 +387,42 @@ def test_extract_rss_torrent_metadata_ignores_descriptions_with_only_media_links
     assert labels == []
 
 
+def test_torrents_rss_logs_success_count(monkeypatch):
+    """
+    RSS 成功解析后应输出每个站点的种子条数，便于排查空结果和限流。
+    """
+    site = {
+        "id": 7,
+        "name": "测试PT站",
+        "domain": "https://tracker.example/",
+        "rss": "https://tracker.example/torrentrss.php",
+        "cookie": "c=1",
+        "ua": "TestUA",
+        "proxy": False,
+        "pri": 1,
+        "downloader": None,
+        "media_type": "movie",
+    }
+    sites_helper = Mock()
+    sites_helper.get_indexer.return_value = site
+    monkeypatch.setattr(torrents_module, "SitesHelper", lambda: sites_helper)
+    monkeypatch.setattr(
+        RssHelper,
+        "parse",
+        lambda *_args, **_kwargs: [
+            {"title": "Clayface 2026 2160p WEB-DL", "link": "https://tracker.example/1"},
+            {"title": "Clayface 2026 1080p WEB-DL", "link": "https://tracker.example/2"},
+        ],
+    )
+    info = Mock()
+    monkeypatch.setattr(torrents_module.logger, "info", info)
+
+    torrents = TorrentsChain().rss("tracker.example")
+
+    assert len(torrents) == 2
+    info.assert_any_call("站点 tracker.example RSS 获取到 2 条种子")
+
+
 def test_torrents_rss_populates_description_and_labels_for_filter_rules(monkeypatch):
     """
     RSS 订阅模式构造的 TorrentInfo 应携带副标题和标签，使纯英文标题可命中 CNSUB/CNVOI/GZ 规则。
