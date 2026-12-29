@@ -520,3 +520,152 @@ def test_filter_torrent_keeps_extra_filter_semantics():
         torrent_info=torrent,
         filter_params={"size": "<1000"},
     )
+
+
+@pytest.mark.parametrize("accelerated", [False, True])
+@pytest.mark.parametrize(
+    ("rule_id", "title", "description", "labels", "expected"),
+    [
+        # HDR: hyphenated release groups, trailing labels, HLG, and CJK/HDRip boundary guards
+        (
+            "HDR",
+            "Babylon 2022 UHD BluRay 2160p TrueHD Atmos 7.1 x265 10bit HDR-BeiTai",
+            "",
+            [],
+            True,
+        ),
+        (
+            "HDR",
+            "The Long Watch S01E25-E26 2026 2160p WEB-DL AAC H265 HDR-HDSWEB",
+            "",
+            [],
+            True,
+        ),
+        (
+            "HDR",
+            "Loki S01 UHD BluRay 2160p TrueHD Atmos 7.1 DV HEVC HYBRID REMUX-FraMeSToR",
+            "",
+            ["HDR"],
+            True,
+        ),
+        (
+            "HDR",
+            "Blue Planet III S01 2026 2160p iP WEB-DL HLG H.265 AAC2.0-COLAWEB",
+            "",
+            [],
+            True,
+        ),
+        (
+            "HDR",
+            "Age of Awakening S01 2021 HLG 2160p WEB-DL AAC 5.1 H.265-HDCTV",
+            "",
+            [],
+            True,
+        ),
+        (
+            "HDR",
+            "How Dare You S01 2026 2160p WEB-DL H265 DV DDP5.1-ADWeb",
+            "第22/27集为HDR版",
+            [],
+            False,
+        ),
+        ("HDR", "Movie 2026 1080p HDRip x264-Group", "", [], False),
+        ("HDR", "Movie 2026 2160p WEB-DL x265-SHLGroup", "", [], False),
+        # DOLBY: hyphenated release groups, trailing labels, and DVD/CJK boundary guards
+        (
+            "DOLBY",
+            "Dune: Part Two 2024 UHD BluRay REMUX HEVC 2160p TrueHD Atmos 7.1 DV-FraMeSToR",
+            "",
+            [],
+            True,
+        ),
+        ("DOLBY", "Movie 2026 2160p WEB-DL H265-Group", "", ["DV"], True),
+        ("DOLBY", "Movie 2026 1080p DVDRip x264-Group", "", [], False),
+        ("DOLBY", "Movie 2026 2160p WEB-DL H265-Group", "非DV版本", [], False),
+        # 3D: keep stereoscopic 3D releases, exclude 3D animation/donghua and group substrings
+        ("3D", "Avatar 2009 1080p 3D BluRay MVC-Group", "", [], True),
+        (
+            "3D",
+            "Gu An 2026 S01E24 2160p WEB-DL H265 10bit AAC-UBWEB",
+            "一斩苍穹3D动画版",
+            [],
+            False,
+        ),
+        (
+            "3D",
+            "The Immortal Doctor S01E235 2024 2160p WEB-DL H265 AAC-ADWeb",
+            "都市古仙医 3D动画版",
+            [],
+            False,
+        ),
+        ("3D", "Show S01 2160p WEB-DL H265", "国产3D国漫", [], False),
+        ("3D", "Movie 2024 1080p WEB-DL x264-Group3D", "", [], False),
+        # 4K: exclude 1080p/720p remasters and UHD downscales without 2160p
+        (
+            "4K",
+            "The Mask 1994 BluRay 1080p x265 10bit LPCM 2.0-UBits",
+            "变相怪杰 美版4K修复原盘 BD压制",
+            [],
+            False,
+        ),
+        (
+            "4K",
+            "Once a Thief 1991 HKG 4K Remastered BluRay 1080p x264 DDP 5.1 2Audios-CMCT",
+            "4K修复版",
+            [],
+            False,
+        ),
+        (
+            "4K",
+            "Moneyball 2011 1080p UHD BluRay x265 DDP 5.1 2Audios-MNHD-FRDS",
+            "4kSDR版本压制",
+            [],
+            False,
+        ),
+        (
+            "4K",
+            "Leon 1994 4K Remastered 2160p UHD BluRay x265-Group",
+            "美版4K修复",
+            [],
+            True,
+        ),
+        ("4K", "Movie 2024 4K WEB-DL H265", "", [], True),
+        ("4K", "Movie 2024 2160p WEB-DL H265", "画质对比\n优于1080p版本", [], True),
+        # UHD: word boundary for -BluHD and exclude 1080p/720p downscales without 2160p
+        (
+            "UHD",
+            "National Treasure 2004 1080p UHD BluRay DoVi HDR10 x265 DDP 7.1 Atmos-PTer",
+            "",
+            [],
+            False,
+        ),
+        (
+            "UHD",
+            "Breaking Bad S01 1080p BluRay DTS-HD MA5.1 H264-BluHD",
+            "",
+            [],
+            False,
+        ),
+        ("UHD", "Dune 2024 2160p UHD BluRay REMUX HEVC", "", [], True),
+        ("UHD", "Dune 2024 UHD BluRay REMUX HEVC", "", [], True),
+    ],
+)
+def test_builtin_video_rule_boundaries(
+    monkeypatch,
+    accelerated: bool,
+    rule_id: str,
+    title: str,
+    description: str,
+    labels: list[str],
+    expected: bool,
+):
+    """
+    内置 HDR/DOLBY/3D/4K/UHD 规则应正确处理词边界、末尾标签、HLG、3D 动画与 1080p 压制排除。
+    """
+    monkeypatch.setattr("app.modules.filter.rust_accel.is_enabled", lambda: accelerated)
+    module = _build_filter_module(rule_string=rule_id, rule_set=BUILTIN_RULE_SET)
+    torrent = TorrentInfo(title=title, description=description, labels=labels)
+
+    filtered = module.filter_torrents(rule_groups=["test"], torrent_list=[torrent])
+
+    assert bool(filtered) is expected

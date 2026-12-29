@@ -935,6 +935,12 @@ def replace_group_name_in_list(
     return result
 
 
+# 无 2160p/x2160 标记时，1080p/720p 成品（如 4K 修复 1080p、1080p UHD 压制）不应误判为 4K/UHD。
+_LOWER_RES_WITHOUT_2160P_EXCLUDE = (
+    r"(?s)^(?!.*(?<![A-Za-z0-9])(?:2160p|x2160)(?![A-Za-z0-9]))"
+    r".*(?<![A-Za-z0-9])(?:1080[pi]|x1080|720[pi]|x720)(?![A-Za-z0-9])"
+)
+
 # 内置规则只在这里维护一份，便于过滤模块和 Agent 工具共享同一套事实来源。
 BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     # 蓝光原盘
@@ -948,8 +954,8 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 4K 超高清分辨率
     "4K": {
-        "include": [r"4k|2160p|x2160"],
-        "exclude": [],
+        "include": [r"(?<![A-Za-z0-9])(?:4k|2160p|x2160)(?![A-Za-z0-9])"],
+        "exclude": [_LOWER_RES_WITHOUT_2160P_EXCLUDE],
         "conflict_groups": ["resolution"],
     },
     # 1080P 全高清分辨率
@@ -994,8 +1000,8 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 超高清蓝光来源
     "UHD": {
-        "include": [r"UHD|UltraHD"],
-        "exclude": [],
+        "include": [r"(?<![A-Za-z0-9])(?:UHD|UltraHD)(?![A-Za-z0-9])"],
+        "exclude": [_LOWER_RES_WITHOUT_2160P_EXCLUDE],
     },
     # H.265 视频编码
     "H265": {
@@ -1009,7 +1015,9 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 杜比视界
     "DOLBY": {
-        "include": [r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+|杜比视界"],
+        "include": [
+            r"Dolby[\s.]+Vision|DOVI|(?<![A-Za-z0-9\u4e00-\u9fff])DV(?![A-Za-z0-9\u4e00-\u9fff])|杜比视界"
+        ],
         "exclude": [],
     },
     # 杜比全景声
@@ -1019,7 +1027,10 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 高动态范围图像
     "HDR": {
-        "include": [r"[\s.]+HDR[\s.]+|HDR10|HDR10\+|HDRVivid"],
+        "include": [
+            r"(?<![A-Za-z0-9\u4e00-\u9fff])HDR(?![A-Za-z0-9\u4e00-\u9fff])|HDR10\+?|HDRVivid"
+            r"|(?<![A-Za-z0-9\u4e00-\u9fff])HLG(?![A-Za-z0-9\u4e00-\u9fff])"
+        ],
         "exclude": [],
     },
     # 标准动态范围图像
@@ -1061,8 +1072,8 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 立体视频
     "3D": {
-        "include": [r"3D"],
-        "exclude": [],
+        "include": [r"(?<![A-Za-z0-9])3D(?![A-Za-z0-9])"],
+        "exclude": [r"3D\s*[动動][画畫]|3D\s*[国國]漫"],
     },
     # Hi-Res 无损音频
     "HIRES": {
