@@ -132,13 +132,14 @@ class MediaServerOper(DbOper):
         return True
 
     @staticmethod
-    def _replace_relations(session: Session, batch: LocalIndexBatch, previous: Optional[LocalIndexState]) -> None:
+    def _replace_relations(session: Session, batch: LocalIndexBatch, previous: Optional[LocalIndexState]) -> set[str]:
         """
         只重写变化目录及其新旧版本所涉及的作品，其他目录贡献的同一作品需一起重算。
 
         :param session: 与兼容投影共享的会话
         :param batch: 本次已确认的分库
         :param previous: 上一代提交标记，首次回填为空
+        :return: 变化目录在新旧两代中涉及的顶层作品标识
         """
         library = batch.library
         generation = uuid4().hex
@@ -176,10 +177,12 @@ class MediaServerOper(DbOper):
             session.execute(insert(LocalIndexState), [dict(library=library, scope_key=batch.scope_key,
                                                            fingerprint=batch.fingerprint, generation=generation,
                                                            manifest=batch.manifest)])
+        return works
 
     @classmethod
     def _publish_relations(cls, session: Session, batches: list[LocalIndexBatch], expected: dict[str, str],
-                           libraries: Optional[set[str]], revisions: dict[str, str]) -> None:
+                           libraries: Optional[set[str]], revisions: dict[str, str], *,
+                           incremental: bool = False) -> Optional[set[str]]:
         """
         锁定提交代号后再核对，拒绝覆盖其他进程刚完成的校准，完整扫描才可移除已删除分库。
         """
@@ -190,14 +193,47 @@ class MediaServerOper(DbOper):
             raise ValueError("本地媒体库发布范围不完整")
         if {key: row.generation for key, row in states.items()} != expected:
             raise ValueError("本地媒体库已被其他任务更新")
+        affected = cls._incremental_projection(session, batches, states) if incremental else None
         for batch in batches:
             previous = states.pop(batch.library, None)
             if previous and previous.fingerprint == batch.fingerprint and previous.scope_key == batch.scope_key:
                 continue
-            cls._replace_relations(session, batch, previous)
+            updated = cls._replace_relations(session, batch, previous)
+            if affected is not None:
+                affected.update(updated)
         if libraries is None and states:
             for model in (LocalDirectory, LocalMediaEntry, LocalMediaVersion, LocalIndexState):
                 session.execute(delete(model).where(model.library.in_(list(states))))
+        return affected
+
+    @staticmethod
+    def _incremental_projection(session: Session, batches: list[LocalIndexBatch],
+                                states: dict[str, LocalIndexState]) -> Optional[set[str]]:
+        """
+        仅当单个非合并分库已有同代的关系索引与兼容投影时，按受影响作品更新投影。
+        """
+        if len(batches) != 1:
+            return None
+        batch = batches[0]
+        state = states.get(batch.library)
+        if not state or state.scope_key != batch.scope_key:
+            return None
+        receipt = session.scalar(select(LocalLibraryRevision.fingerprint).where(LocalLibraryRevision.library == batch.library))
+        return set() if receipt == state.fingerprint else None
+
+    @staticmethod
+    def _previous_projection(session: Session, libraries: Optional[set[str]],
+                             affected: Optional[set[str]]) -> dict[Optional[str], MediaServerItem]:
+        """
+        仅加载投影范围内由本地索引生成的旧记录，分批控制 SQL 参数数量。
+        """
+        item = MediaServerItem
+        statement = select(item).where(item.server == LOCAL_MEDIA_SERVER)
+        if libraries is not None:
+            statement = statement.where(item.library.in_(libraries))
+        queries = (statement.where(item.item_id.in_(keys)) for keys in batched(affected, 400)) if affected is not None else (statement,)
+        return {row.item_id: row for query in queries for row in session.scalars(query)
+                if isinstance(row.note, dict) and row.note.get("local_index") == 1}
 
     @staticmethod
     def _publish_revisions(session: Session, revisions: dict[str, str], libraries: Optional[set[str]]) -> None:
@@ -219,7 +255,7 @@ class MediaServerOper(DbOper):
 
     def replace_local(self, payloads: list[dict[str, Any]], libraries: Optional[set[str]],
                       revisions: dict[str, str], *, batches: Optional[list[LocalIndexBatch]] = None,
-                      expected: Optional[dict[str, str]] = None) -> tuple[int, int]:
+                      expected: Optional[dict[str, str]] = None, incremental: bool = False) -> tuple[int, int]:
         """
         比对完整快照，只写变化行。保留历史同名外部配置的数据，禁止用不完整索引覆盖整库。
         """
@@ -227,16 +263,13 @@ class MediaServerOper(DbOper):
             """
             在调用方事务内完成差异写入和过期清理，禁止逐条提交。
             """
-            if batches is not None:
-                self._publish_relations(session, batches, expected or {}, libraries, revisions)
-            statement = select(MediaServerItem).where(MediaServerItem.server == LOCAL_MEDIA_SERVER)
-            if libraries is not None:
-                statement = statement.where(MediaServerItem.library.in_(libraries))
-            previous = {row.item_id: row for row in session.scalars(statement)
-                        if isinstance(row.note, dict) and row.note.get("local_index") == 1}
+            affected = self._publish_relations(
+                session, batches, expected or {}, libraries, revisions, incremental=incremental and libraries is not None,
+            ) if batches is not None else None
+            previous = self._previous_projection(session, libraries, affected)
             additions: list[dict[str, Any]] = []
             changed = 0
-            for payload in payloads:
+            for payload in (row for row in payloads if affected is None or row["item_id"] in affected):
                 if payload["server"] != LOCAL_MEDIA_SERVER or (libraries is not None and payload["library"] not in libraries):
                     raise ValueError("本地条目超出本次同步范围")
                 old = previous.pop(payload["item_id"], None)

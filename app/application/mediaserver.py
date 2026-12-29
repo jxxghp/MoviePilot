@@ -398,7 +398,7 @@ class MediaServerRepository(Protocol):
 
     def replace_local(self, items: list[MediaServerSyncItem], libraries: Optional[set[str]],
                       revisions: dict[str, str], *, batches: Optional[list[LocalIndexBatch]] = None,
-                      expected: Optional[dict[str, str]] = None) -> tuple[int, int]:
+                      expected: Optional[dict[str, str]] = None, incremental: bool = False) -> tuple[int, int]:
         """
         原子发布一次完整的本地目录快照，失败回滚且不修改外部缓存。
 
@@ -407,6 +407,7 @@ class MediaServerRepository(Protocol):
         :param revisions: 已确认目录的版本摘要
         :param batches: 与投影共同发布的分库快照
         :param expected: 启动扫描前的代号，已被其他写者替换时拒绝发布
+        :param incremental: 允许使用同代关系计算兼容投影的受影响作品范围
         :return: 有变化及过期删除的条目数
         """
         ...

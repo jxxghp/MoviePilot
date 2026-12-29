@@ -2122,6 +2122,46 @@ def test_incremental_episode_reuses_committed_cards(standalone: SimpleNamespace,
     assert {season: list(items) for season, items in episodes.items()} == {season: [1] for season in range(1, 6)}
 
 
+def test_local_file_event_limits_legacy_projection_reads(standalone: SimpleNamespace,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    新增、删除作品时只读取关联的旧兼容行，并保留无关目录及作品。
+    """
+    from sqlalchemy import event
+
+    state = standalone
+    nested = state.root / "other"
+    nested.mkdir()
+    (nested / "Unrelated.mp4").touch()
+    assert state.chain.sync_local() == (3, 0)
+    _restart_library(state, monkeypatch)
+    with state.sessions() as db:
+        engine = db.get_bind()
+        unrelated = db.query(MediaServerItem).filter_by(title="Unrelated").one().item_id
+    reads = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _many) -> None:
+        """
+        记录旧兼容记录查询范围，校验使用作品 ID 索引且不会装载无关条目。
+        """
+        if statement.startswith("SELECT") and "FROM mediaserveritem" in statement:
+            reads.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    target = state.root / "Added.mp4"
+    try:
+        target.touch()
+        assert state.chain.sync_local("a", changed_paths=frozenset({target})) == (1, 0)
+        target.unlink()
+        assert state.chain.sync_local("a", changed_paths=frozenset({target})) == (0, 1)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert len(reads) == 2
+    assert all("mediaserveritem.item_id IN" in sql and unrelated not in str(args) for sql, args in reads)
+    with state.sessions() as db:
+        assert sorted(row.title for row in db.query(MediaServerItem).all()) == ["Unrelated", "电影甲", "连续剧乙"]
+
+
 def test_scheduled_storage_reuses_untouched_branches(stored_library: SimpleNamespace,
                                                      monkeypatch: pytest.MonkeyPatch) -> None:
     """
@@ -2173,6 +2213,24 @@ def test_scheduled_storage_reuses_untouched_branches(stored_library: SimpleNames
     with state.sessions() as db:
         assert db.query(MediaServerItem).filter_by(media_id="92").one().seasoninfo == {"1": [1, 3]}
         assert db.query(MediaServerItem).filter_by(media_id="100").one().title == "new-a"
+
+
+def test_storage_forced_metadata_refresh_updates_relations(stored_library: SimpleNamespace) -> None:
+    """
+    存储返回相同时间和大小时，手动重读 NFO 仍会更新数据库卡片并切换提交代。
+    """
+    state = stored_library
+    folder = state.folders["nas-a"]
+    repo = state.chain.media_server_repository
+    assert state.chain.sync_local(folder.id) == (2, 0)
+    before = repo.local_generations()[folder.id]
+    nfo = state.root / "Film.nfo"
+    state.data[folder.storage][nfo] = state.data[folder.storage][nfo].replace(b"nas-a", b"new-a")
+    assert state.chain.sync_local(folder.id, recheck_metadata=True) == (1, 0)
+    assert repo.local_generations()[folder.id] != before
+    view = state.chain.user_library(TokenPayload(sub=7), paged=True)
+    page = view.browse_items(start_index=0, limit=1, keyword="new-a")
+    assert page.total_count == 1 and page.items[0].title == "new-a"
 
 
 @pytest.mark.parametrize("storage,uid", [("nas-a", 7), ("cloud-b", 8), ("cloud-c", 9)])

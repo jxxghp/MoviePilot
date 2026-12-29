@@ -1602,6 +1602,7 @@ class MediaServerChain(ChainBase):
         prepared = monotonic()
         changed, removed = self.media_server_repository.replace_local(
             items, selected, revisions, batches=batches, expected=expected,
+            incremental=scope.catalog.can_update_projection(),
         )
         committed = monotonic()
         scope.catalog.publish(revisions)

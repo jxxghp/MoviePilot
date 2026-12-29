@@ -294,13 +294,13 @@ class TransactionalMediaServerRepository:
 
     def replace_local(self, items: list[MediaServerSyncItem], libraries: Optional[set[str]],
                       revisions: dict[str, str], *, batches: Optional[list[LocalIndexBatch]] = None,
-                      expected: Optional[dict[str, str]] = None) -> tuple[int, int]:
+                      expected: Optional[dict[str, str]] = None, incremental: bool = False) -> tuple[int, int]:
         """
         所有目录确认成功后才开启写事务。只替换本地投影，保留未扫描的分库和所有外部服务。
         """
         payloads = [self._payload(item) for item in items]
         return self._write(lambda repository: repository.replace_local(
-            payloads, libraries, revisions, batches=batches, expected=expected,
+            payloads, libraries, revisions, batches=batches, expected=expected, incremental=incremental,
         ))
 
     def delete_item(self, *, server: str, item_id: str) -> int:

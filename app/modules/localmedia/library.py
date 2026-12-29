@@ -1314,12 +1314,22 @@ class _LibraryIndex:
                 progress(0.6 + 0.4 * number / len(directories), f"整理条目（{number}/{len(directories)}）")
         snapshot = self._combine(groups, sidecars)
         del sidecars
-        snapshot.fingerprint = files.identity(
-            "page-v2", music_enabled(), self._folder.root_key(), self._folder.merge_group,
-            [(str(path), entry.stamp, sorted((p.name, modified) for p, modified in entry.videos.items()),
-              sorted(entry.sidecars.items())) for path, entry in sorted(directories.items())],
-        )
+        snapshot.fingerprint = self._fingerprint(directories)
         return snapshot
+
+    def _fingerprint(self, directories: dict[Path, files.DirectorySnapshot]) -> str:
+        """
+        保持本机路径的原有指纹。远端也记录已经读取的 NFO 内容，支持元数据时间未变的手动校准。
+        """
+        content = [(str(path), entry.stamp, sorted((p.name, modified) for p, modified in entry.videos.items()),
+                    sorted(entry.sidecars.items())) for path, entry in sorted(directories.items())]
+        if self._folder.storage != "local":
+            return files.identity("page-v3", music_enabled(), self._folder.root_key(), self._folder.merge_group,
+                                  content, [(str(path), entry.metadata) for path, entry in sorted(directories.items())])
+        return files.identity(
+            "page-v2", music_enabled(), self._folder.root_key(), self._folder.merge_group,
+            content,
+        )
 
 
 @LiveIndexCache
@@ -2569,6 +2579,13 @@ class LocalCatalog:
                 key = ("group", folder.merge_group) if folder.merge_group else ("library", folder.id)
                 groups.setdefault(key, folder.id)
         return list(groups.values())
+
+    def can_update_projection(self) -> bool:
+        """
+        单个普通分库的文件事件可按作品更新兼容投影。合并组与手动校验仍核对完整投影。
+        """
+        return (bool(self.scope.changed_paths) and not self.scope.recheck_metadata
+                and len(self.folders) == 1 and not self.folders[0].merge_group)
 
     def _confirmed_folders(self) -> set[str]:
         """
