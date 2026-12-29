@@ -564,9 +564,6 @@
         "uses": []
       },
       {
-        "source": "app.modules.filemanager.storages.smb",
-        "target": "smbclient",
-        "kind": "network_sdk",
         "bindings": [
           "from:smbclient.ClientConfig as ClientConfig",
           "from:smbclient._io.SMBDirectoryIO as SMBDirectoryIO",
@@ -574,6 +571,10 @@
           "from:smbclient.register_session as register_session",
           "import:smbclient as smbclient"
         ],
+        "fingerprint": "976f87c9569bfdbecaebdf74ae01962a7c508d9ba5d81f50cbd487823f48bcb0",
+        "kind": "network_sdk",
+        "source": "app.modules.filemanager.storages.smb",
+        "target": "smbclient",
         "uses": [
           "SMB._check_connection|call:delete_session",
           "SMB._init_connection|call:ClientConfig",
@@ -583,13 +584,9 @@
           "_query_directory_attributes|call:fd.connection.receive",
           "_query_directory_attributes|call:fd.connection.send",
           "_query_directory_attributes|call:fd.query_directory"
-        ],
-        "fingerprint": "976f87c9569bfdbecaebdf74ae01962a7c508d9ba5d81f50cbd487823f48bcb0"
+        ]
       },
       {
-        "source": "app.modules.filemanager.storages.smb",
-        "target": "smbprotocol",
-        "kind": "network_sdk",
         "bindings": [
           "from:smbprotocol.exceptions.InvalidInfoClass as InvalidInfoClass",
           "from:smbprotocol.exceptions.NoMoreFiles as NoMoreFiles",
@@ -605,11 +602,14 @@
           "from:smbprotocol.open.SMB2QueryDirectoryResponse as SMB2QueryDirectoryResponse",
           "from:smbprotocol.structure.DateTimeField as DateTimeField"
         ],
+        "fingerprint": "12988b2da49b26468a36a0ec86a28483f50821c09df2ff0125087f94b10bf219",
+        "kind": "network_sdk",
+        "source": "app.modules.filemanager.storages.smb",
+        "target": "smbprotocol",
         "uses": [
           "_query_directory_attributes|call:open.SMB2QueryDirectoryResponse",
           "_query_directory_attributes|call:unpack"
-        ],
-        "fingerprint": "12988b2da49b26468a36a0ec86a28483f50821c09df2ff0125087f94b10bf219"
+        ]
       },
       {
         "bindings": [
@@ -986,8 +986,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11902,
-  "edge_sha256": "68f6039a2a92748085ef72f02e7acba547b06e66cbee49f32fff40184d129bfc",
+  "edge_count": 11903,
+  "edge_sha256": "f0d9c5565dbc805a4bfd47aaab9b3dd70553e76269e1079e28ad05b746e0f33b",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -7492,7 +7492,8 @@
     "app.db.adapters.classification -> app.schemas.common",
     "app.db.adapters.classification -> app.schemas.types",
     "app.db.adapters.configuration -> app.application",
-    "app.db.adapters.configuration -> app.application.localwatch",
+    "app.db.adapters.configuration -> app.application.security",
+    "app.db.adapters.configuration -> app.application.security.userconfig",
     "app.db.adapters.configuration -> app.db",
     "app.db.adapters.configuration -> app.db.models",
     "app.db.adapters.configuration -> app.db.models.systemconfig",
