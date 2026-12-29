@@ -935,6 +935,15 @@ def replace_group_name_in_list(
     return result
 
 
+# 成品分辨率以主标题和站点标签为准，副标题可能介绍母盘、花絮或其他版本。
+_4K_RESOLUTION_MARKERS = r"2160[pi]|x2160|(?:3840|4096)\s*[x×*]\s*2160"
+# 先判断是否存在超高清分辨率或原盘标记，再排除低分辨率压制。
+# 使用 [\s\S] 兼容冲突分析器，扫描部分使用非环视边界以保留 Rust 快速路径。
+_NON_4K_RESOLUTION_EXCLUDE = (
+    rf"\A(?![\s\S]*(?:{_4K_RESOLUTION_MARKERS}|(?:^|[^A-Za-z0-9])BD(?:66|100)(?:[^A-Za-z0-9]|$)))"
+    r"[\s\S]*(?:^|[^A-Za-z0-9])(?:1080[pi]|x1080|720[pi]|x720|576[pi]|480[pi])(?:[^A-Za-z0-9]|$)"
+)
+
 # 内置规则只在这里维护一份，便于过滤模块和 Agent 工具共享同一套事实来源。
 BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     # 蓝光原盘
@@ -948,8 +957,9 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 4K 超高清分辨率
     "4K": {
-        "include": [r"4k|2160p|x2160"],
-        "exclude": [],
+        "include": [_4K_RESOLUTION_MARKERS, r"4k(?<![0-9]4k)(?!bps|hz)"],
+        "exclude": [_NON_4K_RESOLUTION_EXCLUDE],
+        "match": ["title", "labels"],
         "conflict_groups": ["resolution"],
     },
     # 1080P 全高清分辨率
@@ -994,8 +1004,11 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 超高清蓝光来源
     "UHD": {
-        "include": [r"UHD|UltraHD"],
-        "exclude": [],
+        "include": [
+            r"(?:^|[^A-Za-z0-9])(?:(?:4K)?UHD(?:BD|TV|Blu-?Ray|Remux|Rip)?|Ultra[\s.-]?HD)(?:[^A-Za-z0-9]|$)"
+        ],
+        "exclude": [_NON_4K_RESOLUTION_EXCLUDE],
+        "match": ["title", "labels"],
     },
     # H.265 视频编码
     "H265": {
@@ -1009,7 +1022,9 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 杜比视界
     "DOLBY": {
-        "include": [r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+|杜比视界"],
+        "include": [
+            r"Dolby[\s._-]+Vision|DOVI|(?:^|[^A-Za-z0-9\u4e00-\u9fff])DV(?:[^A-Za-z0-9\u4e00-\u9fff]|$)|杜比[视視]界"
+        ],
         "exclude": [],
     },
     # 杜比全景声
@@ -1019,7 +1034,9 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     },
     # 高动态范围图像
     "HDR": {
-        "include": [r"[\s.]+HDR[\s.]+|HDR10|HDR10\+|HDRVivid"],
+        "include": [
+            r"(?:^|[^A-Za-z0-9\u4e00-\u9fff])(?:HDR|HLG)(?:[^A-Za-z0-9\u4e00-\u9fff]|$)|HDR10|HDRVivid"
+        ],
         "exclude": [],
     },
     # 标准动态范围图像
@@ -1059,9 +1076,15 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
         "include": [r"60fps|60帧"],
         "exclude": [],
     },
-    # 立体视频
+    # 立体视频（复合立体封装词走无环视线性匹配；独立 3D 字面量打头并局部排除“动画/动漫/国漫”）
     "3D": {
-        "include": [r"3D"],
+        "include": [
+            r"(?:^|[^A-Za-z0-9])(?:BD3D|3DBD|Blu-?Ray3D|3DBlu-?Ray)(?:[^A-Za-z0-9]|$)",
+            r"(?:^|[^A-Za-z0-9])(?:[HF](?:SBS|OU)|(?:Half|Full)[\s.-]?(?:SBS|OU))(?:[^A-Za-z0-9]|$)",
+            r"(?:^|[^A-Za-z0-9])(?:3D(?:SBS|HSBS|FSBS|OU|HOU|FOU|TAB|MVC)"
+            r"|(?:SBS|HSBS|FSBS|OU|HOU|FOU|TAB|MVC)3D)(?:[^A-Za-z0-9]|$)",
+            r"3D(?<![A-Za-z0-9]3D)(?!\s*(?:[动動][画畫漫]|[国國]漫))(?![A-Za-z0-9])",
+        ],
         "exclude": [],
     },
     # Hi-Res 无损音频

@@ -40,6 +40,10 @@ class _RuleHelper:
 def _build_filter_module(rule_string: str, rule_set: dict) -> FilterModule:
     """
     构造绑定轻量规则仓库的过滤模块。
+
+    :param rule_string: 测试规则组执行的表达式
+    :param rule_set: 表达式引用的规则定义
+    :return: 可直接筛选测试资源的模块
     """
     module = FilterModule()
     module.rulehelper = _RuleHelper(
@@ -88,6 +92,177 @@ def test_builtin_hdr_rule_matches_hdr_vivid_release():
 
     assert [torrent] == filtered
     assert torrent.pri_order == 100
+
+
+@pytest.mark.parametrize("accelerated", [False, True], ids=["python", "rust"])
+@pytest.mark.parametrize(
+    ("rule_id", "title", "description", "labels", "expected"),
+    [
+        # DOLBY：常规写法、连字符发布组、末尾标签与繁体保留，同时排除 DVD 与中文否定备注
+        ("DOLBY", "Movie.2024.2160p.DV.HEVC-Group", "", [], True),
+        ("DOLBY", "Movie 2024 2160p Dolby Vision HEVC", "", [], True),
+        ("DOLBY", "Movie.2024.2160p.Dolby-Vision.HEVC", "", [], True),
+        ("DOLBY", "Movie.2024.2160p.Dolby_Vision.HEVC", "", [], True),
+        ("DOLBY", "Movie.2024.2160p.DoVi.HEVC-Group", "", [], True),
+        ("DOLBY", "Dune: Part Two 2024 UHD BluRay REMUX HEVC 2160p TrueHD Atmos 7.1 DV-FraMeSToR", "", [], True),
+        ("DOLBY", "Movie 2024 2160p WEB-DL H265", "杜比視界", [], True),
+        ("DOLBY", "Movie 2024 2160p WEB-DL H265", "", ["DV"], True),
+        ("DOLBY", "Movie.2024.2160p.HDR/DV.HEVC-Group", "", [], True),
+        ("DOLBY", "Movie.2024.DVDRip.x264-Group", "", [], False),
+        ("DOLBY", "Movie.2024.DVD9.MPEG2-Group", "", [], False),
+        ("DOLBY", "Movie 2024 2160p WEB-DL SDR", "普通版非DV版", [], False),
+        # HDR：常规写法、HDR-组名、末尾标签与 HLG 命中，同时排除 HDRip 与中文备注
+        ("HDR", "Movie.2024.2160p.HDR.HEVC-Group", "", [], True),
+        ("HDR", "Movie.2024.2160p.HDR+.HEVC-Group", "", [], True),
+        ("HDR", "Movie.2024.2160p.HDR-10.HEVC-Group", "", [], True),
+        ("HDR", "Movie.2024.2160p.HDR10+.HEVC-Group", "", [], True),
+        ("HDR", "Movie.2024.2160p.HDR10P.HEVC-Group", "", [], True),
+        ("HDR", "Movie.2024.2160p.HDR10Plus.HEVC-Group", "", [], True),
+        ("HDR", "Movie 2024 2160p WEB-DL HDR Vivid H265", "", [], True),
+        ("HDR", "Babylon 2022 UHD BluRay 2160p TrueHD Atmos 7.1 x265 10bit HDR-BeiTai", "", [], True),
+        ("HDR", "Loki S01 UHD BluRay 2160p DV HEVC REMUX-FraMeSToR", "", ["HDR"], True),
+        ("HDR", "Blue Planet III S01 2026 2160p iP WEB-DL HLG H.265 AAC2.0-COLAWEB", "", [], True),
+        ("HDR", "Movie 2024 4K WEB-DL HEVC", "【HDR】中字HDR10", [], True),
+        ("HDR", "Movie.2024.1080p.HDRip.x264-Group", "", [], False),
+        ("HDR", "How Dare You S01 2026 2160p WEB-DL H265 DV DDP5.1-ADWeb", "*第22/27集为HDR版*", [], False),
+        ("HDR", "Movie.2024.1080p.WEB-DL.H265-GroupHLG", "", [], False),
+        # 3D：保留常规立体 3D、复合立体写法及真立体 3D 动画，排除 3D 动画/动漫/国漫副标题与子串误判
+        ("3D", "Avatar.2009.3D.1080p.BluRay.Half-SBS.x264-Group", "", [], True),
+        ("3D", "Avatar.2009.1080p.BD3D.REMUX.AVC-Group", "", [], True),
+        ("3D", "Avatar.2009.3DBD.ISO-Group", "", [], True),
+        ("3D", "Avatar.2009.1080p.BluRay3D.AVC.DTS-HD.MA.5.1-Group", "", [], True),
+        ("3D", "Avatar.2009.3DBluRay.1080p.x264-Group", "", [], True),
+        ("3D", "Avatar.2009.1080p.3DSBS.x264-Group", "", [], True),
+        ("3D", "Movie.2024.3D.BluRay.1080p.x264-Group", "", [], True),
+        ("3D", "Frozen.2013.3D.1080p.BluRay.AVC.DTS-HD.MA.7.1-PublicHD", "冰雪奇缘 迪士尼经典3D动画 蓝光原盘", [], True),
+        ("3D", "Frozen.2013.3D.1080p.BluRay.Half.OU.x264-Group", "冰雪奇缘 3D动画版", [], True),
+        ("3D", "Frozen.2013.3D.1080p.BluRay.FSBS.x264-Group", "冰雪奇缘 3D动画版", [], True),
+        ("3D", "Ne.Zha.2019.3D.1080p.BluRay.REMUX.AVC-Group", "哪吒之魔童降世 3D国漫", [], True),
+        ("3D", "Gu An 2026 S01E24 2160p WEB-DL H265-UBWEB", "一斩苍穹3D动画版", [], False),
+        ("3D", "Show S01E01 2160p WEB-DL H265-ADWeb", "热门3D动漫", [], False),
+        ("3D", "Show S01E01 2160p WEB-DL H265-ADWeb", "经典3D国漫", [], False),
+        ("3D", "3days.to.Kill.2014.1080p.BluRay.x264-Group", "", [], False),
+        ("3D", "Movie.2024.1080p.WEB-DL-Group3D", "", [], False),
+        # 4K：保留 2160p / x2160 / 纯 4K / CCTV4K / 4KHDR / DCI 4K / BD100，排除低分辨率假 4K 与音频码率
+        ("4K", "Movie.2024.2160p.WEB-DL.H265-Group", "", [], True),
+        ("4K", "Movie.2024.x2160.BluRay.HEVC-Group", "", [], True),
+        ("4K", "Never Say Die 2017 WEB-DL 4K H.264 AAC-CMCTV", "", [], True),
+        ("4K", "CCTV4K.Documentary.2024.H265-Group", "", [], True),
+        ("4K", "Movie.2024.4KHDR.HEVC-Group", "真4K高码", [], True),
+        ("4K", "Movie 2024 4K 4096×2160 HEVC-Group", "对比1080p版本", [], True),
+        ("4K", "Movie 2024 4K WEB-DL", "画质优于 1080p 版本", [], True),
+        ("4K", "Movie 2024 WEB-DL", "画质优于 1080p 版本", ["4K"], True),
+        ("4K", "Movie 2024 1080p WEB-DL", "另有 2160p 版本", ["4K"], False),
+        ("4K", "Movie 2024 WEB-DL 3840×2160", "对比 1080p 版本", [], True),
+        ("4K", "Movie 2024 WEB-DL 4096 x 2160", "对比 1080p 版本", [], True),
+        ("4K", "Movie 2024 WEB-DL", "4K 修复版", [], False),
+        ("4K", "Movie.2024.2160p.4K.Remastered.BluRay.HEVC", "美版4K修复\n对比1080p版本提升", [], True),
+        ("4K", "The Mask 1994 BluRay 1080p x265-UBits", "变相怪杰 美版4K修复原盘 BD压制", [], False),
+        ("4K", "Once a Thief 1991 HKG 4K Remastered BluRay 1080p x264-CMCT", "4K修复版", [], False),
+        ("4K", "Moneyball 2011 1080p UHD BluRay x265-FRDS", "4kSDR版本压制", [], False),
+        ("4K", "Children of Heaven 1997 1080p BluRay X265-4KDY", "", [], False),
+        ("4K", "Movie.2024.720p.WEB-DL.H264-Group", "4K修复版", [], False),
+        ("4K", "Movie.1991.4K.Remastered.480p.DVD-Group", "", [], False),
+        ("4K", "Movie.2024.BluRay.AC3.384kbps-Group", "", [], False),
+        ("4K", "Movie.2024.WEB-DL.AAC.4kbps-Group", "", [], False),
+        # UHD：保留 2160p UHD / UHD 原盘 / UHDBD / UHDTV / 4KUHD / UltraHD，排除 1080p 压制与 BluHD/mUHD 组名
+        ("UHD", "Dune.2024.2160p.UHD.BluRay.REMUX.HEVC-Group", "", [], True),
+        ("UHD", "Movie 2024 UHD BluRay", "画质优于 1080p 版本", [], True),
+        ("UHD", "Movie 2024 1080p UHD BluRay", "另有 2160p 版本", [], False),
+        ("UHD", "Movie 2024 BluRay", "对比 1080p 版本", ["UHD"], True),
+        ("UHD", "Dune.2024.UHD.BluRay.BD100-Group", "双碟原盘 含1080p花絮盘", [], True),
+        ("UHD", "Movie.2024.2160p.UHDBD.HEVC-Group", "", [], True),
+        ("UHD", "NHK.2024.2160p.UHDTV.HLG.H265-Group", "", [], True),
+        ("UHD", "Movie.2024.4KUHD.2160p.BluRay.HEVC-Group", "", [], True),
+        ("UHD", "Movie.2024.2160p.UHDBluRay.HEVC-Group", "", [], True),
+        ("UHD", "Movie.2024.UltraHD.BluRay.HEVC-Group", "", [], True),
+        ("UHD", "Movie.2024.Ultra-HD.BluRay.HEVC-Group", "", [], True),
+        ("UHD", "National Treasure 2004 1080p UHD BluRay DoVi HDR10 x265 DDP 7.1 Atmos-PTer", "", [], False),
+        ("UHD", "Breaking Bad S01 1080p BluRay DTS-HD MA5.1 H264-BluHD", "", [], False),
+        ("UHD", "Breaking Bad S01 BluRay H264-BluHD", "", [], False),
+        ("UHD", "Movie.2024.BluRay-Group.UHDTeam", "", [], False),
+        ("UHD", "The Hobbit 2014 BluRay 2160p x265 DoVi mUHD-FRDS", "", [], False),
+    ],
+)
+def test_builtin_media_rules_match_boundaries_across_engines(
+    monkeypatch: pytest.MonkeyPatch,
+    accelerated: bool,
+    rule_id: str,
+    title: str,
+    description: str,
+    labels: list[str],
+    expected: bool,
+) -> None:
+    """
+    内置 HDR、DOLBY、3D、4K 与 UHD 规则在 Python 和 Rust 引擎下均应保持精确边界语义。
+
+    :param monkeypatch: 控制当前用例使用的过滤引擎开关
+    :param accelerated: 是否启用 Rust 原生过滤引擎
+    :param rule_id: 待验证的内置规则标识
+    :param title: 种子主标题
+    :param description: 种子副标题或描述
+    :param labels: 站点标签列表
+    :param expected: 规则是否应命中该种子
+    """
+    if accelerated and not rust_accel.is_available():
+        pytest.skip("Rust 扩展不可用")
+    monkeypatch.setattr(rust_accel, "is_enabled", lambda: accelerated)
+    module = _build_filter_module(rule_string=rule_id, rule_set=BUILTIN_RULE_SET)
+    torrent = TorrentInfo(title=title, description=description, labels=labels)
+
+    if accelerated:
+        with patch.object(module, "_FilterModule__filter_torrents_with_python") as fallback:
+            filtered = module.filter_torrents(rule_groups=["test"], torrent_list=[torrent])
+        fallback.assert_not_called()
+    else:
+        filtered = module.filter_torrents(rule_groups=["test"], torrent_list=[torrent])
+
+    assert bool(filtered) is expected
+
+
+@pytest.mark.parametrize(
+    ("rule_id", "title", "expected"),
+    [
+        ("DOLBY", "Movie 2024 3D UHD BluRay 2160p DV HDR10 H265-Group", True),
+        ("HDR", "Movie 2024 3D UHD BluRay 2160p DV HDR10 H265-Group", True),
+        ("3D", "Movie 2024 3D UHD BluRay 2160p DV HDR10 H265-Group", True),
+        ("4K", "Movie 2024 3D UHD BluRay 2160p DV HDR10 H265-Group", True),
+        ("UHD", "Movie 2024 3D UHD BluRay 2160p DV HDR10 H265-Group", True),
+        ("DOLBY", "Movie 1994 4K Remastered 1080p UHD BluRay-Group", False),
+        ("HDR", "Movie 1994 4K Remastered 1080p UHD BluRay-Group", False),
+        ("3D", "Movie 1994 4K Remastered 1080p UHD BluRay-Group", False),
+        ("4K", "Movie 1994 4K Remastered 1080p UHD BluRay-Group", False),
+        ("UHD", "Movie 1994 4K Remastered 1080p UHD BluRay-Group", False),
+    ],
+)
+def test_builtin_media_rules_keep_rust_fast_path_on_long_descriptions(
+    monkeypatch: pytest.MonkeyPatch,
+    rule_id: str,
+    title: str,
+    expected: bool,
+) -> None:
+    """
+    带空格与标点的长描述文本下，5 条内置媒体规则在 Rust 引擎中均不得触发回溯超限而退回 Python。
+
+    :param monkeypatch: 控制当前用例启用 Rust 原生过滤引擎
+    :param rule_id: 待验证的内置规则标识
+    :param title: 种子主标题
+    :param expected: 规则是否应命中该种子
+    """
+    if not rust_accel.is_available():
+        pytest.skip("Rust 扩展不可用")
+    monkeypatch.setattr(rust_accel, "is_enabled", lambda: True)
+    module = _build_filter_module(rule_string=rule_id, rule_set=BUILTIN_RULE_SET)
+    torrent = TorrentInfo(
+        title=title,
+        description="General / Video / Audio / Text " * 6500,
+    )
+
+    with patch.object(module, "_FilterModule__filter_torrents_with_python") as fallback:
+        filtered = module.filter_torrents(rule_groups=["test"], torrent_list=[torrent])
+
+    fallback.assert_not_called()
+    assert bool(filtered) is expected
 
 
 def test_builtin_cnsub_rule_ignores_trailing_file_size_unit():
