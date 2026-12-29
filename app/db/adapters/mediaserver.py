@@ -277,6 +277,21 @@ class TransactionalMediaServerRepository:
         with self._session_factory() as session:
             return dict(session.execute(select(LocalIndexState.library, LocalIndexState.generation)).tuples().all())
 
+    def local_revisions(self, expected: dict[str, str]) -> dict[str, str]:
+        """
+        校准结束后用一次轻量查询复核提交代和兼容投影回执，无需读取作品。
+        """
+        if not expected:
+            return {}
+        state, legacy = LocalIndexState, LocalLibraryRevision
+        with self._session_factory() as session:
+            rows = session.execute(select(state.library, state.generation, legacy.fingerprint).outerjoin(
+                legacy, (legacy.library == state.library) & (legacy.fingerprint == state.fingerprint),
+            )).all()
+        if {library: generation for library, generation, _ in rows} != expected:
+            return {}
+        return {library: fingerprint for library, _, fingerprint in rows if fingerprint is not None}
+
     def replace_local(self, items: list[MediaServerSyncItem], libraries: Optional[set[str]],
                       revisions: dict[str, str], *, batches: Optional[list[LocalIndexBatch]] = None,
                       expected: Optional[dict[str, str]] = None) -> tuple[int, int]:

@@ -716,6 +716,14 @@ class IndexCheckpoint:
         if receipt and not receipt.get("pending"):
             _write_cache(self._path, dict(receipt, pending=True))
 
+    def confirm(self) -> None:
+        """
+        校准已复核同一发布代时清除中断标记，继续复用原清单槽及摘要。
+        """
+        receipt = _read_cache(self._path)
+        if receipt.get("pending") and receipt.get("digest"):
+            _write_cache(self._path, {key: value for key, value in receipt.items() if key != "pending"})
+
     def save(self, slot: int, manifest: dict[str, Any]) -> None:
         """
         先写完整清单，最后原子切换本地摘要。中途退出仍可恢复上一次已提交的版本。
@@ -1228,6 +1236,13 @@ class _SnapshotReader:
         """
         with self._lock:
             return self._state.restore()
+
+    def matches_version(self, version: object) -> bool:
+        """
+        已校准工作副本仍引用原目录代时，无需重新读取该代的作品卡片。
+        """
+        with self._lock:
+            return self._state.version is version
 
     def read(self, generation: int) -> dict[Path, DirectorySnapshot]:
         """

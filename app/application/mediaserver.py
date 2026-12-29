@@ -385,6 +385,15 @@ class MediaServerRepository(Protocol):
         """
         ...
 
+    def local_revisions(self, expected: dict[str, str]) -> dict[str, str]:
+        """
+        仅返回关系索引与兼容投影均已发布且提交代未改变的目录指纹。
+
+        :param expected: 扫描开始前已读取的提交代号
+        :return: 可以复用的分库到内容指纹的映射
+        """
+        ...
+
     def replace_local(self, items: list[MediaServerSyncItem], libraries: Optional[set[str]],
                       revisions: dict[str, str], *, batches: Optional[list[LocalIndexBatch]] = None,
                       expected: Optional[dict[str, str]] = None) -> tuple[int, int]:

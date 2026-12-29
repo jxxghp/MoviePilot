@@ -1121,6 +1121,23 @@ class _LibraryIndex:
             if self._pages and (directories := candidate.checkpoint()):
                 self._checkpoint.save(self._pages.slot, self._pages.manifest(directories))
 
+    def unchanged_revision(self, candidate: files.FolderTree) -> str | None:
+        """
+        仅在目录代号仍与缓存回执一致时复用上次的内容指纹。
+        """
+        with self._lock:
+            if self._pages and self._version is not None and candidate.matches_version(self._version):
+                return self._pages.fingerprint
+            return None
+
+    def confirm_unchanged(self, tree: files.FolderTree, candidate: files.FolderTree) -> None:
+        """
+        确认不变的扫描清单，保留原卡片槽，恢复严格查重。
+        """
+        with self._lock:
+            self._version = tree.commit(candidate)
+            self._checkpoint.confirm()
+
     @staticmethod
     def _signature(path: Path, directories: dict[Path, files.DirectorySnapshot]) -> str:
         """
@@ -2409,6 +2426,7 @@ class LocalCatalog:
         # 扫描副本不能替代正在服务旧读者的目录树，两者须同时存活至事务发布完成。
         self._published: dict[str, tuple[_LibraryIndex, files.FolderTree]] = {}
         self._scans: dict[str, files.FolderTree] = {}
+        self._ready: list[files.LocalFolder] | None = None
         self.episodes: dict[str, dict[int, dict[int, str]]] = defaultdict(dict)
         self.versions: dict[str, list[str]] = defaultdict(list)
         self.titles: dict[str, list[str]] = defaultdict(list)
@@ -2498,15 +2516,47 @@ class LocalCatalog:
         if current_library_scope() is not self.scope:
             raise MediaServerQueryError("本地媒体库授权已失效")
         if self._view is None:
-            if self.scope.background and self.scope.refresh and self.scope.progress:
-                self._progress = _ScanProgress(self.folders, self.scope.progress)
-            folders = self._prepare_folders()
+            folders = self._prepare_refresh() if self.scope.refresh else self._prepare_folders()
             view = LocalLibrary(self.scope.member, history=False, _job_progress=self._progress,
                                 _job_folders=folders if self.scope.background else None,
                                 _candidates=self._scans if self.scope.refresh else None)
             self._build(view)
             self._view = view
         return self._view
+
+    def _prepare_refresh(self) -> list[files.LocalFolder]:
+        """
+        每次后台操作只校准一次目录，即使之后需要回退到完整作品投影。
+        """
+        if self._ready is None:
+            if self.scope.progress:
+                self._progress = _ScanProgress(self.folders, self.scope.progress)
+            self._ready = self._prepare_folders()
+        return self._ready
+
+    def unchanged_revisions(self) -> dict[str, str]:
+        """
+        先确认所有已配置目录的同代回执，再决定是否需要装载作品。未完成的分库要求沿用正常发布。
+        """
+        self._require_current_configuration()
+        if len(self._prepare_refresh()) != len(self.folders):
+            return {}
+        self._require_current_configuration()
+        return {key: revision for key, scan in self._scans.items() if scan.confirmed()
+                and (revision := self._published[key][0].unchanged_revision(scan))}
+
+    def confirm_unchanged(self) -> None:
+        """
+        数据库已确认相同指纹后结束校准，禁止将中途失效的目录重新标记为有效。
+        """
+        self._require_current_configuration()
+        if not all(scan.confirmed() for scan in self._scans.values()):
+            raise MediaServerQueryError("本地媒体库在结束校准前发生变化")
+        for key, scan in self._scans.items():
+            if is_local_scan_stopped():
+                raise LocalScanStopped()
+            index, tree = self._published[key]
+            index.confirm_unchanged(tree, scan)
 
     def affected_libraries(self, paths: set[LibraryChangePath]) -> list[str]:
         """
@@ -2533,13 +2583,19 @@ class LocalCatalog:
         :return: 可以一起发布的分库及其目录指纹
         :raises MediaServerQueryError: 同步期间配置或授权作用域已变化
         """
-        if (self.scope is not current_library_scope() or not self.scope.background
-                or files.library_settings({}).revision != self.revision):
-            raise MediaServerQueryError("本地媒体库配置已变化，请重试")
+        self._require_current_configuration()
         revisions = self.view.revisions
         ready = self._confirmed_folders()
         incomplete = {f.merge_group for f in self.folders if f.merge_group and f.id not in ready}
         return {f.id: revisions[f.id] for f in self.folders if f.id in ready and f.merge_group not in incomplete}
+
+    def _require_current_configuration(self) -> None:
+        """
+        发布索引或标记校准完成前核对当前后台作用域与配置版本。
+        """
+        if (self.scope is not current_library_scope() or not self.scope.background
+                or files.library_settings({}).revision != self.revision):
+            raise MediaServerQueryError("本地媒体库配置已变化，请重试")
 
     def prepare_batches(self, revisions: dict[str, str]) -> list[LocalIndexBatch]:
         """

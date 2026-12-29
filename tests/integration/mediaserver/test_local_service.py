@@ -2026,7 +2026,13 @@ def test_scheduled_reuses_unchanged_directories(standalone: SimpleNamespace, mon
     _restart_library(state, monkeypatch)
     listing = Mock(wraps=files._read_directory)
     monkeypatch.setattr(files, "_read_directory", listing)
-    assert state.chain.sync_local(scheduled=True) == (0, 0)
+    repo = state.chain.media_server_repository
+    generations = repo.local_generations()
+    with monkeypatch.context() as checks:
+        checks.setattr(library._CardPages, "_cache", Mock(side_effect=AssertionError("重复读取了卡片块")))
+        checks.setattr(repo, "replace_local", Mock(side_effect=AssertionError("启动了不需要的作品写事务")))
+        assert state.chain.sync_local(scheduled=True) == (0, 0)
+        assert repo.local_generations() == generations
     assert not listing.called
     (state.root / "Film.nfo").write_text("<movie><title>新标题</title><tmdbid>91</tmdbid></movie>")
     (state.shows / "Series.S01E02.mp4").touch()
@@ -2035,6 +2041,27 @@ def test_scheduled_reuses_unchanged_directories(standalone: SimpleNamespace, mon
     with state.sessions() as db:
         assert db.query(MediaServerItem).filter_by(media_id="91").one().title == "新标题"
         assert db.query(MediaServerItem).filter_by(media_id="92").one().seasoninfo == {"1": [1, 2, 3]}
+
+
+def test_unchanged_scan_repairs_missing_legacy_revision(standalone: SimpleNamespace,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    同一目录指纹也须核对兼容投影回执。缺失时重新发布兼容结果，保留已有关系代号。
+    """
+    state = standalone
+    assert state.chain.sync_local() == (2, 0)
+    repo = state.chain.media_server_repository
+    generations = repo.local_generations()
+    with state.sessions.begin() as db:
+        db.query(LocalLibraryRevision).filter_by(library="a").delete()
+    publish = Mock(wraps=repo.replace_local)
+    monkeypatch.setattr(repo, "replace_local", publish)
+    assert set(repo.local_revisions(generations)) == {"b"}
+    assert state.chain.sync_local("a", scheduled=True) == (0, 0)
+    publish.assert_called_once()
+    assert repo.local_generations() == generations
+    assert set(repo.local_revisions(generations)) == {"a", "b"}
+    assert not repo.local_revisions({**generations, "a": "expired"})
 
 
 def test_incremental_episode_reuses_committed_cards(standalone: SimpleNamespace,

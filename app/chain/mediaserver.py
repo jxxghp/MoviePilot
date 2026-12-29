@@ -11,6 +11,7 @@ from typing import Any, Callable, ContextManager, Dict, Generator, Iterable, Lis
 
 from app.application.mediaserver import (
     LibraryChangePath,
+    MediaLibraryScope,
     MediaServerBrowseIndexUnavailable,
     MediaServerBrowseName,
     MediaServerQueryError,
@@ -1571,6 +1572,9 @@ class MediaServerChain(ChainBase):
         scope.progress = progress_callback
         started = monotonic()
         progress_callback(value=0, text="正在检查本地媒体目录")
+        if self._confirm_unchanged_local_snapshot(scope, library_id, expected, progress_callback):
+            logger.debug("本地媒体库目录未变化，校准 %.3f 秒，继续使用已提交索引", monotonic() - started)
+            return 0, 0, 0
         libraries = self.run_module_strict(
             "mediaserver_librarys", server=LOCAL_MEDIA_SERVER, username=None, hidden=True,
             query=_LIBRARY_SYNC_QUERY,
@@ -1605,6 +1609,24 @@ class MediaServerChain(ChainBase):
                      len(revisions), len(items), changed, removed, skipped, prepared - started,
                      committed - prepared, monotonic() - committed)
         return changed, removed, skipped
+
+    def _confirm_unchanged_local_snapshot(self, scope: MediaLibraryScope, library_id: Optional[str],
+                                          expected: dict[str, str], progress: Callable[..., None]) -> bool:
+        """
+        定时或文件事件校准没有改动时，只确认回执。手动刷新仍检查卡片缓存和兼容投影。
+        """
+        if not expected or not (scope.incremental or scope.changed_paths) or scope.recheck_metadata:
+            return False
+        catalog = scope.catalog
+        unchanged = catalog.unchanged_revisions()
+        if len(unchanged) != len(catalog.folders) or (not library_id and unchanged.keys() != expected.keys()):
+            return False
+        current = self.media_server_repository.local_revisions(expected)
+        if any(current.get(key) != revision for key, revision in unchanged.items()):
+            return False
+        progress(value=95, text="正在确认未变化的本地媒体库索引")
+        catalog.confirm_unchanged()
+        return True
 
     def sync(
             self,
