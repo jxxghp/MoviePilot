@@ -4,6 +4,7 @@
 
 import io
 import zipfile
+from contextlib import asynccontextmanager, contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -78,9 +79,33 @@ async def test_release_install_uses_anonymous_mirror_then_authenticated_api(
         """
         为同步或异步适配器提供相同的离线响应序列。
         """
+        @contextmanager
+        def stream(**kwargs):
+            """
+            按块返回离线制品。
+            """
+            response = send(options, **kwargs)
+            yield SimpleNamespace(status_code=response.status_code, iter_content=lambda **_: [response.content])
+
+        @asynccontextmanager
+        async def async_stream(**kwargs):
+            """
+            模拟真实异步响应迭代接口。
+            """
+            response = send(options, **kwargs)
+
+            async def blocks(**_):
+                """
+                返回完整测试块。
+                """
+                yield response.content
+
+            yield SimpleNamespace(status_code=response.status_code, aiter_bytes=blocks)
+
         request_mock = AsyncMock if asynchronous else Mock
         return SimpleNamespace(
             get_res=request_mock(side_effect=lambda **kwargs: send(options, **kwargs)),
+            get_stream=async_stream if asynchronous else stream,
         )
 
     monkeypatch.setattr(client, "AsyncRequestUtils" if asynchronous else "RequestUtils", request_factory)

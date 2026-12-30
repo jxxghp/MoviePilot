@@ -145,7 +145,13 @@ analysis cache; startup injects it.
   exits before the host validates and publishes its files. Local media
   retains its refresh and transaction owners. AniList keeps HTTP in the
   host and uses the managed completion helper for asynchronous file I/O
-  and cancellable index builds under the shared snapshot lock.
+  and cancellable index builds under the shared snapshot lock. Remote
+  monitoring keeps account access, directory enumeration and dispatch in
+  the host. Only local snapshot migration and full rebuilding run in a
+  worker. Incremental updates use one SQLite transaction per storage.
+- Plugin download staging uses the managed completion helper for copying
+  raw files and extracting releases. Cancellation must finish the current
+  file operation before the installation owner can remove its workspace.
 - Automatic subscription refresh policy and restartable time-slot facts belong
   to `application/subscription/refresh.py`; `chain/subscribe/poll.py` owns the
   finite set of in-flight site futures through real completion, and

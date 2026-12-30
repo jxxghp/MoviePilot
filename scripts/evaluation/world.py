@@ -17,7 +17,7 @@ _PAGINATION = frozenset({"page", "count"})
 _QUERY_FIELDS = {
     "transfer.queue": _PAGINATION,
     "search.results": frozenset(),
-    "subscription.list": _PAGINATION | {"type", "status", "keyword", "sort_by", "sort_order"},
+    "subscription.list": _PAGINATION,
     "subscription.find": frozenset(
         {"media_source", "season", "title", "music_type", "mtype", "year", "episode_group"}
     ),

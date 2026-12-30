@@ -17,7 +17,7 @@ from functools import wraps
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
-from typing import Any, Iterable, List, Optional, Protocol, Self, Tuple, Union, cast
+from typing import Any, BinaryIO, Iterable, List, Optional, Protocol, Self, Tuple, Union, cast
 from urllib.parse import urlsplit
 
 from app.application.audio import AudioMetadataHelper, music_cue_enabled
@@ -30,7 +30,7 @@ from app.chain.base import ChainBase
 from app.chain.lyrics import LyricsChain
 from app.chain.media import MediaChain
 from app.chain.storage import StorageChain
-from app.domain.artwork import normalize_artwork
+from app.domain.artwork import normalize_artwork_stream
 from app.domain.context import (
     MediaInfo,
     MusicAlbumInfo,
@@ -207,6 +207,7 @@ def _scraping_http_snapshot() -> ScrapingHttpPort:
 
 
 scraping_lock = Lock()
+_artwork_lock = Lock()
 
 current_umask = os.umask(0)
 os.umask(current_umask)
@@ -903,16 +904,31 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                             tmp_file.write(chunk)
                     tmp_file.flush()
 
-                original_content = tmp_file_path.read_bytes()
-                image_content, image_suffix = normalize_artwork(original_content)
-                if image_content != original_content:
-                    tmp_file_path.write_bytes(image_content)
+                image_suffix = self._normalize_artwork_file(tmp_file_path, getattr(type(http), "convert_webp", None))
                 # 刮削的图片只需要读写权限
                 tmp_file_path.chmod(0o666 & ~current_umask)
                 return tmp_file_path, image_suffix
             except Exception:
                 self._cleanup_temp_file(tmp_file_path)
                 raise
+
+    @staticmethod
+    def _normalize_artwork_file(path: Path, webp: Callable[[BinaryIO, BinaryIO], bool] | None) -> str:
+        """
+        串行转换大图，避免下载线程同时解码。候选完全写出且关闭后才替换原文件。
+        """
+        with _artwork_lock:
+            with NamedTemporaryFile(dir=path.parent, delete=False) as output:
+                candidate = Path(output.name)
+            try:
+                with path.open("rb") as source, candidate.open("wb") as target:
+                    suffix = normalize_artwork_stream(source, target, webp)
+                    changed = target.tell() > 0
+                if changed:
+                    candidate.replace(path)
+                return suffix
+            finally:
+                candidate.unlink(missing_ok=True)
 
     def _upload_downloaded_image(
             self,

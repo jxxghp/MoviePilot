@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional, Union, cast
+from typing import Any, BinaryIO, Callable, Optional, Union, cast
 from urllib.parse import urljoin, urlsplit
 
 from app.adapters.network.doh import DohHelper
@@ -534,6 +534,15 @@ class _ScrapingHttpAdapter:
     """
     把 RequestUtils 收窄为刮削链普通与流式 GET 端口。
     """
+
+    @staticmethod
+    def convert_webp(source: BinaryIO, output: BinaryIO) -> bool:
+        """
+        首次转换图片时才加载增量解码适配器。
+        """
+        from app.adapters.system.artwork import convert_webp
+
+        return convert_webp(source, output)
 
     def get(
         self,

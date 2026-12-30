@@ -1492,12 +1492,13 @@ def test_stop_modules_continues_after_internal_owner_failure(monkeypatch):
         _assert_completed_once(dependency)
 
 
-def test_stop_modules_propagates_false_without_skipping_later_cleanup(monkeypatch):
+@pytest.mark.parametrize("owner", ["workers", "module"])
+def test_stop_modules_propagates_false_without_skipping_later_cleanup(monkeypatch, owner):
     """
     关闭回调显式返回 False 时不得被转换为整体成功。
     """
     dependencies = _patch_module_shutdown_dependencies(monkeypatch)
-    dependencies["module"].return_value = False
+    dependencies[owner].return_value = False
 
     converged = asyncio.run(modules_initializer.stop_modules())
 
@@ -1879,7 +1880,12 @@ def _patch_module_shutdown_dependencies(monkeypatch) -> dict:
     """
     替换 stop_modules 的资源所有者，避免测试启动真实后台服务
     """
-    dependencies = {}
+    from app.adapters.system.workers import runner
+
+    # 不关闭测试进程共用的调度器，后续用例仍需启动真实子进程。
+    stop_workers = MagicMock(return_value=True)
+    monkeypatch.setattr(runner.manager, "stop", stop_workers)
+    dependencies = {"workers": stop_workers}
     for name, method_name in (
         ("ModuleManager", "shutdown"),
         ("EventManager", "stop_async"),

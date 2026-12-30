@@ -184,6 +184,17 @@ def test_image_helper_uses_filesystem_in_redis_mode(redis_mode, monkeypatch, tmp
     assert redis_mode == {}
 
 
+@pytest.fixture
+def snapshot_workers(monkeypatch):
+    """
+    快照迁移使用独立调度器，避免其他生命周期测试的关闭状态干扰。
+    """
+    from app.adapters.system.workers import runner
+    from app.runtime.workers.manager import WorkerManager
+
+    monkeypatch.setattr(runner, "manager", WorkerManager())
+
+
 def _snapshot_bytes(timestamp: float) -> bytes:
     """
     构造指定游标的快照内容。
@@ -196,6 +207,7 @@ def _snapshot_bytes(timestamp: float) -> bytes:
     }).encode("utf-8")
 
 
+@pytest.mark.usefixtures("snapshot_workers")
 def test_snapshot_store_migrates_legacy_redis_snapshot(redis_mode, monkeypatch, tmp_path):
     """
     Redis 模式下升级前的快照可被读取，保存后落盘并删除 Redis 旧键。
@@ -211,12 +223,13 @@ def test_snapshot_store_migrates_legacy_redis_snapshot(redis_mode, monkeypatch, 
 
     assert store.save("alist", data["snapshot"], file_count=1, last_snapshot_time=100)
 
-    snapshot_file = tmp_path / "snapshots" / "snapshots" / "alist_snapshot"
-    assert json.loads(snapshot_file.read_bytes())["timestamp"] == 100
+    assert (tmp_path / "snapshots" / "alist.sqlite").is_file()
+    assert store.summary("alist")["timestamp"] == 100
     assert ("snapshots", "alist_snapshot") not in redis_mode
     assert store.load_checked("alist")[0]["timestamp"] == 100
 
 
+@pytest.mark.usefixtures("snapshot_workers")
 def test_snapshot_store_reset_clears_legacy_redis_snapshot(redis_mode, monkeypatch, tmp_path):
     """
     重置快照时同时清理 Redis 旧键，避免下次读取回退到旧基线。
@@ -230,6 +243,7 @@ def test_snapshot_store_reset_clears_legacy_redis_snapshot(redis_mode, monkeypat
     assert store.load_checked("alist") == (None, True)
 
 
+@pytest.mark.usefixtures("snapshot_workers")
 def test_snapshot_store_has_no_legacy_source_in_memory_mode(monkeypatch, tmp_path):
     """
     未启用 Redis 时快照只读写本地文件，不存在旧数据来源。
@@ -240,4 +254,4 @@ def test_snapshot_store_has_no_legacy_source_in_memory_mode(monkeypatch, tmp_pat
 
     assert store.save("alist", {"/mon/a.mkv": {"size": 1, "modify_time": 5}}, file_count=1)
     assert store.load_checked("alist")[0]["timestamp"] == 5
-    assert (tmp_path / "snapshots" / "snapshots" / "alist_snapshot").exists()
+    assert (tmp_path / "snapshots" / "alist.sqlite").exists()

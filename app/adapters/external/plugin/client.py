@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import re
 import threading
@@ -162,10 +161,12 @@ def _is_release_archive_response(response: Any) -> bool:
     :param response: 已读取响应体的镜像响应
     :return: 响应成功且包含 ZIP 目录结构时返回 True
     """
+    from app.adapters.system import archive
+
     return (
         response is not None
         and response.status_code == 200
-        and zipfile.is_zipfile(io.BytesIO(response.content))
+        and zipfile.is_zipfile(archive.payload(response))
     )
 
 
@@ -1851,6 +1852,8 @@ class PluginMarketTransport(metaclass=WeakSingleton):
         :param api_url: 可选 Contents API 原文地址；仅在配置认证请求头时加入降级
         :return: 请求成功则返回 Response，失败返回 None
         """
+        from app.adapters.system import archive
+
         strategies = PluginMarketTransport._build_github_request_strategies(
             url=url,
             headers=headers,
@@ -1865,8 +1868,13 @@ class PluginMarketTransport(metaclass=WeakSingleton):
             logger.debug(f"[GitHub] 尝试使用策略：{strategy_name} 请求 URL：{target_url}")
 
             try:
-                res = RequestUtils(**request_params).get_res(url=target_url, raise_exception=True)
+                client = RequestUtils(**request_params)
+                if mirror_url or api_url or urlsplit(url).hostname == "raw.githubusercontent.com":
+                    res: Any = archive.download(client, target_url)
+                else:
+                    res = client.get_res(url=target_url, raise_exception=True)
                 if mirror_url and strategy_name == "镜像站" and not _is_release_archive_response(res):
+                    res.close()
                     logger.warning("[GitHub] 镜像未返回有效 Release 压缩包，继续使用原始出口")
                     continue
                 logger.debug(f"[GitHub] 请求成功，策略：{strategy_name}, URL: {target_url}")
@@ -2001,6 +2009,8 @@ class PluginMarketTransport(metaclass=WeakSingleton):
         :param api_url: 可选 Contents API 原文地址；仅在配置认证请求头时加入降级
         :return: 请求成功则返回 Response，失败返回 None
         """
+        from app.adapters.system import archive
+
         strategies = PluginMarketTransport._build_github_request_strategies(
             url=url,
             headers=headers,
@@ -2015,8 +2025,13 @@ class PluginMarketTransport(metaclass=WeakSingleton):
             logger.debug(f"[GitHub] 尝试使用策略：{strategy_name} 请求 URL：{target_url}")
 
             try:
-                res = await AsyncRequestUtils(**request_params).get_res(url=target_url, raise_exception=True)
+                client = AsyncRequestUtils(**request_params)
+                if mirror_url or api_url or urlsplit(url).hostname == "raw.githubusercontent.com":
+                    res: Any = await archive.async_download(client, target_url)
+                else:
+                    res = await client.get_res(url=target_url, raise_exception=True)
                 if mirror_url and strategy_name == "镜像站" and not _is_release_archive_response(res):
+                    res.close()
                     logger.warning("[GitHub] 镜像未返回有效 Release 压缩包，继续使用原始出口")
                     continue
                 logger.debug(f"[GitHub] 请求成功，策略：{strategy_name}, URL: {target_url}")

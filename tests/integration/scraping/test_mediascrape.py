@@ -1579,3 +1579,43 @@ def test_scrape_metadata_recognize_fail(mock_recognize, event_context) -> None:
     with patch("app.chain.scraping.logger.warn") as mock_logger:
         event_context.media_chain.scrape_metadata(fileitem=fileitem)
         mock_logger.assert_called_with(f"{Path(fileitem.path)} 无法识别文件媒体信息！")
+
+
+def test_large_webp_file_alpha_and_invalid_candidate(tmp_path):
+    """
+    大图像素与透明度保持一致，损坏输入不能覆盖源或遗留转换中的文件。
+    """
+    from PIL import Image
+
+    from app.adapters.system.artwork import convert_webp
+    from app.chain.scraping import ScrapingChain
+
+    path = tmp_path / "source.webp"
+    with Image.new("RGBA", (1100, 1000), (100, 25, 200, 80)) as image:
+        image.save(path, "WEBP", lossless=True)
+    raw = path.read_bytes()
+    assert ScrapingChain._normalize_artwork_file(path, convert_webp) == ".png"
+    with Image.open(path) as image:
+        assert image.size == (1100, 1000) and image.getpixel((0, 0)) == (100, 25, 200, 80)
+    path.write_bytes(raw[:len(raw) // 2])
+    with pytest.raises(ValueError):
+        ScrapingChain._normalize_artwork_file(path, convert_webp)
+    assert path.read_bytes() == raw[:len(raw) // 2] and list(tmp_path.iterdir()) == [path]
+
+
+def test_animated_webp_uses_original_decoder(tmp_path):
+    """
+    动画交给原有多帧解码器，探测后保留文件读取位置。
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    from app.adapters.system.artwork import convert_webp
+
+    path = tmp_path / "animated.webp"
+    with Image.new("RGB", (1024, 1024), "red") as first, Image.new("RGB", first.size, "blue") as second:
+        first.save(path, "WEBP", save_all=True, append_images=[second], duration=100)
+    with path.open("rb") as source:
+        assert convert_webp(source, BytesIO()) is False
+        assert source.tell() == 0

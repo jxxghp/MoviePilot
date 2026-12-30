@@ -3,17 +3,18 @@
 """
 
 import asyncio
-import io
 import json
 import zipfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import datetime
-from typing import Annotated, Any, Literal, Optional
+from tempfile import TemporaryFile
+from typing import Annotated, Any, BinaryIO, Literal, Optional
 from urllib.parse import urlsplit
 
 import anyio
 from fastapi import Body, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 
 from app.adapters.web.security.access import verify_apitoken, verify_resource_token, verify_token
 from app.api.context import get_host_runtime
@@ -230,32 +231,46 @@ async def _build_log_zip_response(
         if not allow_empty:
             raise HTTPException(status_code=404, detail="Not Found") from error
         entries = [LogFileData(name="README.txt", content="暂无执行日志，下一次搜索或 RSS 匹配后开始记录。".encode("utf-8"))]
-    zip_data, zip_stem = await anyio.to_thread.run_sync(_build_log_zip_data, name, entries)
-    headers = {"Content-Disposition": f'attachment; filename="{zip_stem}.zip"', "Cache-Control": "no-store"}
-    return StreamingResponse(
-        iter([zip_data]),
-        media_type="application/zip",
-        headers=headers,
+    zip_data, zip_stem = await anyio.to_thread.run_sync(
+        _build_log_zip_data, name, entries, anyio.from_thread.check_cancelled
     )
+    headers = {"Content-Disposition": f'attachment; filename="{zip_stem}.zip"', "Cache-Control": "no-store"}
+
+    def chunks() -> Iterator[bytes]:
+        """
+        每次只读一个固定大小的块，退出或中断后回收匿名 ZIP。
+        """
+        with zip_data:
+            yield from iter(lambda: zip_data.read(65536), b"")
+
+    return StreamingResponse(chunks(), media_type="application/zip", headers=headers,
+                             background=BackgroundTask(zip_data.close))
 
 
 def _build_log_zip_data(
     name: str,
     entries: list[LogFileData],
-) -> tuple[bytes, str]:
+    check_cancelled: Callable[[], None] = lambda: None,
+) -> tuple[BinaryIO, str]:
     """
-    只负责把应用服务提供的日志内容编码为 ZIP framing。
+    逐成员流式写入匿名临时 ZIP，压缩失败时关闭并自动清理。
     """
-    zip_buffer = io.BytesIO()
     filename_time = datetime.now().strftime("%Y%m%d-%H%M%S")
     safe_name = (name or "logs").strip().lower().replace("/", "-") or "logs"
     zip_stem = f"{safe_name}-logs-{filename_time}"
-    with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for entry in entries:
-            archive.writestr(f"{zip_stem}/{entry.name}", entry.content)
-
-    zip_buffer.seek(0)
-    return zip_buffer.getvalue(), zip_stem
+    zip_buffer = TemporaryFile()
+    try:
+        with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for entry in entries:
+                with archive.open(f"{zip_stem}/{entry.name}", "w", force_zip64=True) as member:
+                    for block in entry.chunks() if entry.chunks else (entry.content,):
+                        check_cancelled()
+                        member.write(block)
+        zip_buffer.seek(0)
+        return zip_buffer, zip_stem
+    except BaseException:
+        zip_buffer.close()
+        raise
 
 
 async def fetch_image(

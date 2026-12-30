@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+from tempfile import TemporaryFile
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from app.adapters.network.http import RequestUtils
 from app.schemas.danmaku import DanmakuHttpResponse
@@ -46,6 +48,8 @@ class RequestUtilsDanmakuTransport:
             accept_type=headers.get("Accept"),
             content_type="application/json" if json_body is not None else None,
         )
+        if method.upper() == "GET" and "/api/v2/comment/" in urlsplit(url).path:
+            return self._comments(client, url, verify_tls)
         if method.upper() == "POST":
             res = client.post_res(url=url, json=json_body, verify=verify_tls)
         else:
@@ -57,3 +61,25 @@ class RequestUtilsDanmakuTransport:
             content=bytes(res.content or b""),
             content_type=str(res.headers.get("Content-Type") or ""),
         )
+
+    @staticmethod
+    def _comments(client: RequestUtils, url: str, verify: bool) -> DanmakuHttpResponse:
+        """
+        按解压后实际字节计费，超限、网络中断和非成功状态都及时关闭上游连接。
+        """
+        with client.get_stream(url=url, verify=verify) as response:
+            if response is None:
+                raise RuntimeError("上游弹幕服务无响应")
+            if response.status_code != 200:
+                return DanmakuHttpResponse(response.status_code, b"")
+            stream = TemporaryFile()
+            try:
+                for chunk in response.iter_content(chunk_size=65536):
+                    if stream.tell() + len(chunk) > 32 * 1024 * 1024:
+                        raise ValueError("上游弹幕响应体积超出安全上限")
+                    stream.write(chunk)
+                stream.seek(0)
+                return DanmakuHttpResponse(200, b"", response.headers.get("Content-Type") or "", stream)
+            except BaseException:
+                stream.close()
+                raise

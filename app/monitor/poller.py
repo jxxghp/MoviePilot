@@ -2,16 +2,21 @@
 按存储快照轮询文件变化并分发整理任务。
 """
 
+from __future__ import annotations
+
 import traceback
 from pathlib import Path, PurePosixPath
 from threading import Lock
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, cast
 
-from app.application.storage import storage_module_invocation
+from app.application.storage import SnapshotOutput, storage_module_invocation
 from app.chain.storage import StorageChain
 from app.monitor.dispatcher import TransferDispatcher
 from app.monitor.snapshot import SnapshotStore
 from app.runtime.log import logger
+
+if TYPE_CHECKING:
+    from app.monitor.index import SnapshotIndex
 
 
 class RemotePoller:
@@ -95,6 +100,9 @@ class RemotePoller:
         monitor_scope = ",".join(str(mon_path) for mon_path in mon_paths) or "未配置路径"
         with self._get_lock(storage):
             try:
+                if self._store.indexed is True:
+                    with self._store.lock(storage):
+                        return self._indexed_poll(storage, mon_paths)
                 # 加载上次快照数据，读取失败不能当作首次快照，否则会丢弃已有基线
                 old_snapshot_data, load_ok = self._store.load_checked(storage)
                 if not load_ok:
@@ -166,6 +174,91 @@ class RemotePoller:
                 logger.error(f"轮询监控 {storage}:{monitor_scope} 出现错误：{e}\n{traceback.format_exc()}")
                 self._note_failure(storage, str(e))
                 return None
+
+    def _scan(self, storage: str, path: Path, cursor: float, output: SnapshotOutput) -> bool:
+        """
+        内置存储直接写入，旧适配器返回的完整字典在当前根内逐条消化。
+        """
+        snapshot = StorageChain().snapshot_storage(
+            storage=storage, path=path, last_snapshot_time=cursor,
+            previous_snapshot=cast(dict[str, dict[str, Any]], output),
+        )
+        if snapshot is None:
+            return False
+        for name, info in snapshot.items():
+            output.write(name, info)
+        return True
+
+    def _send(self, storage: str, name: str, info: Any) -> None:
+        """
+        保持整理候选过滤与文件身份信息一致。
+        """
+        if self._dispatcher.is_transfer_candidate_path(Path(name)):
+            fields = info if isinstance(info, dict) else {"size": info}
+            self._dispatcher.handle_file(storage=storage, event_path=Path(name), file_size=fields.get("size", 0),
+                                         file_modify_time=fields.get("modify_time"), fileid=fields.get("fileid"))
+
+    def _rebuild(self, storage: str, paths: list[Path], index: SnapshotIndex, force: bool) -> int:
+        """
+        初始基线必须全部成功，强制单根扫描额外派发已有文件。
+        """
+        def collect(output: SnapshotOutput) -> None:
+            """
+            遇到失败根立即停止写清单，不能用不完整结果重建。
+            """
+            for path in paths:
+                index.check()
+                if not self._scan(storage, path, 0, output):
+                    raise OSError(f"快照失败: {path}")
+
+        def dispatch(path: str, info: Any) -> None:
+            """
+            保持强制扫描单文件失败后继续的行为。
+            """
+            try:
+                self._send(storage, path, info)
+            except Exception as error:
+                logger.error(f"处理文件 {path} 失败: {error}")
+
+        return index.rebuild(collect, scope=paths[0].as_posix() if force else None,
+                             dispatch=dispatch if force else None)
+
+    def _indexed_poll(self, storage: str, paths: list[Path]) -> int:
+        """
+        同一事务内合并增量。失败根撤销暂存并保留旧子树，部分失败固定游标。
+        """
+        from app.adapters.system import snapshotindex
+
+        index = self._store.index(storage)
+        old = index.read()
+        if old is None:
+            count = self._rebuild(storage, paths, index, False)
+            self._note_success(storage)
+            return count
+        failed = []
+        with index.increment() as stage:
+            output = SnapshotOutput(stage.write, stage.retain, lambda: dict(snapshotindex.entries(stage.db)))
+            for path in paths:
+                index.check()
+                stage.db.execute("SAVEPOINT root")
+                if not self._scan(storage, path, old["timestamp"], output):
+                    stage.db.execute("ROLLBACK TO root")
+                    stage.retain(path.as_posix())
+                    failed.append(str(path))
+                stage.db.execute("RELEASE root")
+            if failed and len(failed) == len(paths):
+                raise OSError(f"所有监控路径快照失败: {failed}")
+            for name, before, after in stage.changes():
+                index.check()
+                if before is None or SnapshotStore.compare({name: before}, {name: after})["modified"]:
+                    self._send(storage, name, after)
+            index.check()
+            count = stage.publish(SnapshotStore.VERSION, old, bool(failed))
+        if failed:
+            self._note_failure(storage, f"部分路径快照失败: {','.join(failed)}")
+        else:
+            self._note_success(storage)
+        return count
 
     def _handle_changes(
         self,
@@ -246,6 +339,10 @@ class RemotePoller:
         try:
             logger.info(f"开始强制全量扫描: {storage}:{mon_path}")
 
+            if self._store.indexed is True:
+                with self._store.lock(storage):
+                    self._rebuild(storage, [mon_path], self._store.index(storage), True)
+                return True
             # 生成快照
             new_snapshot = StorageChain().snapshot_storage(
                 storage=storage,

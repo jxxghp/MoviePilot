@@ -3,7 +3,9 @@
 """
 
 import re
+from collections.abc import Callable
 from io import BytesIO
+from typing import BinaryIO
 from xml.etree import ElementTree
 
 
@@ -20,8 +22,22 @@ def normalize_artwork(content: bytes) -> tuple[bytes, str]:
     :return: 规范图片字节与小写后缀；JPEG 统一使用 ``.jpg``
     :raises ValueError: 图片无效或格式不是 JPEG、PNG、WebP、SVG
     """
-    svg_probe = content.lstrip(b"\xef\xbb\xbf \t\r\n")
-    if svg_probe.startswith((b"<?xml", b"<!--", b"<svg")):
+    with BytesIO(content) as source, BytesIO() as output:
+        suffix = normalize_artwork_stream(source, output)
+        return output.getvalue() or content, suffix
+
+
+def normalize_artwork_stream(source: BinaryIO, output: BinaryIO,
+                             webp: Callable[[BinaryIO, BinaryIO], bool] | None = None) -> str:
+    """
+    按实际内容验证源流。只有 WebP 向输出流写入 PNG，其余格式保留源文件不变。
+    """
+    header = source.read(64)
+    source.seek(0)
+    svg_probe = header.lstrip(b"\xef\xbb\xbf \t\r\n")
+    if not svg_probe or svg_probe.startswith((b"<?xml", b"<!--", b"<svg")):
+        content = source.read()
+        source.seek(0)
         # SVG 不需要 DTD 或实体声明，拒绝它们以免解析不可信图片时扩展实体。
         if re.search(rb"<!\s*(?:DOCTYPE|ENTITY)\b", content, flags=re.IGNORECASE):
             raise ValueError("不支持包含文档类型或实体声明的 SVG 图片")
@@ -35,20 +51,25 @@ def normalize_artwork(content: bytes) -> tuple[bytes, str]:
                 local_name == "svg"
                 and (not separator or namespace == "{http://www.w3.org/2000/svg")
             ):
-                return content, ".svg"
+                return ".svg"
 
     from PIL import Image
 
     try:
-        with Image.open(BytesIO(content)) as image:
+        if header[:4] == b"RIFF" and header[8:12] == b"WEBP" and webp:
+            if webp(source, output):
+                return ".png"
+            source.seek(0)
+        with Image.open(source) as image:
             image_format = image.format
             if image_format in {"JPEG", "PNG"}:
                 image.verify()
-                return content, ".jpg" if image_format == "JPEG" else ".png"
+                return ".jpg" if image_format == "JPEG" else ".png"
             if image_format != "WEBP":
                 raise ValueError(f"不支持的媒体图片格式：{image_format}")
-            with BytesIO() as output:
-                image.save(output, format="PNG")
-                return output.getvalue(), ".png"
+            if image.width * image.height > 48_000_000:
+                raise ValueError("图片超过像素限制")
+            image.save(output, format="PNG")
+            return ".png"
     except (OSError, SyntaxError) as err:
         raise ValueError("下载内容不是有效的媒体图片") from err

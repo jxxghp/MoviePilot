@@ -69,6 +69,10 @@ def _isolate_startup_failure_cleanup(monkeypatch) -> None:
     """
     隔离启动失败回滚中的非目标进程 owner，避免关闭其他用例共享资源。
     """
+    from app.adapters.system.workers import runner
+    from app.runtime.workers.manager import WorkerManager
+
+    monkeypatch.setattr(runner, "manager", WorkerManager())
     absent_owner = SimpleNamespace(get_existing_instance=lambda: None)
     for name in (
         "ModuleManager",
