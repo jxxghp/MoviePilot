@@ -540,16 +540,6 @@
     },
     {
       "path": "app/api/endpoints/subscribe.py",
-      "owner": "read_subscribes",
-      "codes": [
-        "assignment"
-      ],
-      "fingerprint": "ae7eebc73d36f370d776cc0fee1aa5269cd8931d6a7da3894cc361bfc6777742",
-      "statement": "@router.get('/', summary='查询所有订阅', response_model=List[_SchemaSubscribe], openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True})\nasync def read_subscribes(response: Response=None, query: SubscriptionQueryService=Depends(get_subscription_query_service), status_service: SubscriptionExecutionStatusService=Depends(get_subscription_execution_status_service), current_user: ApiPrincipal=Depends(require_web_operation_async('subscription.list')), page: CompatiblePageParam=None, count: CompatibleCountParam=None) -> Any:",
-      "reason": "fastapi-response-default"
-    },
-    {
-      "path": "app/api/endpoints/subscribe.py",
       "owner": "user_subscribes",
       "codes": [
         "assignment"

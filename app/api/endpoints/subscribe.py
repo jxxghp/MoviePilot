@@ -4,7 +4,7 @@
 
 from datetime import date
 from functools import partial
-from typing import Annotated, Any, List, Optional, TypedDict
+from typing import Annotated, Any, List, Optional, TypedDict, cast
 
 import cn2an
 from fastapi import Depends, Header, HTTPException, Query, Request, Response, Security
@@ -66,6 +66,7 @@ from app.application.configuration import (
 )
 from app.application.mediaserver import media_library_scope
 from app.application.security.authorization import get_channel_authorization
+from app.application.security.userconfig import get_configured_user_configuration
 from app.application.subscription.contract import (
     SubscriptionIdentity,
     SubscriptionIdentityConflictError,
@@ -87,7 +88,11 @@ from app.application.subscription.ownership import (
     SubscriptionOwnerAccount,
     SubscriptionRecordKind,
 )
-from app.application.subscription.query import SubscriptionQueryService
+from app.application.subscription.query import (
+    SubscriptionQueryService,
+    normalize_subscribe_media_type,
+    normalize_subscribe_sort_by,
+)
 from app.application.subscription.status import SubscriptionExecutionStatusService
 from app.chain.subscribe.calendar import SubscribeCalendarChain
 from app.chain.subscribe.facade import SubscribeChain
@@ -104,6 +109,7 @@ from app.schemas.response import Response as _SchemaResponse
 from app.schemas.subscribe import SubscrbieInfo as _SchemaSubscrbieInfo
 from app.schemas.subscribe import Subscribe as _SchemaSubscribe
 from app.schemas.subscribe import SubscribeDeletionResult as _SchemaSubscribeDeletionResult
+from app.schemas.subscribe import SubscribePage as _SchemaSubscribePage
 from app.schemas.subscribe import SubscribeShare as _SchemaSubscribeShare
 from app.schemas.subscribe import SubscribeShareStatistics as _SchemaSubscribeShareStatistics
 from app.schemas.subscribe import SubscriptionExecutionStatus as _SchemaSubscriptionExecutionStatus
@@ -244,6 +250,53 @@ def matches_subscribe_music_type(
     return subscribe_music_type == music_type or (music_type == MUSIC_ENTITY_RECORDING and subscribe_music_type is None)
 
 
+_SUBSCRIBE_ORDER_CONFIG_KEYS: dict[str, str] = {
+    MediaType.MOVIE.value: "SubscribeMovieOrder",
+    MediaType.TV.value: "SubscribeTvOrder",
+    MediaType.MUSIC.value: "SubscribeMusicOrder",
+}
+
+
+async def _load_custom_subscribe_order_ids(
+    username: Optional[str],
+    mtype: Optional[str],
+) -> list[int]:
+    """
+    从当前用户的个性化配置中读取自定义订阅排序 ID 列表。
+
+    :param username: 当前登录用户名
+    :param mtype: 可选媒体类型筛选；为空时合并剧集、电影和音乐三类顺序配置
+    :return: 按配置顺序去重后的订阅 ID 列表
+    """
+    if not username:
+        return []
+    normalized_type = normalize_subscribe_media_type(mtype)
+    if normalized_type and normalized_type in _SUBSCRIBE_ORDER_CONFIG_KEYS:
+        keys = [_SUBSCRIBE_ORDER_CONFIG_KEYS[normalized_type]]
+    else:
+        keys = ["SubscribeTvOrder", "SubscribeMovieOrder", "SubscribeMusicOrder"]
+
+    user_config = get_configured_user_configuration()
+    order_ids: list[int] = []
+    seen: set[int] = set()
+    for key in keys:
+        raw_value = await user_config.async_get(username=username, key=key)
+        if not isinstance(raw_value, list):
+            continue
+        for entry in raw_value:
+            raw_id = entry.get("id") if isinstance(entry, dict) else entry
+            if isinstance(raw_id, bool) or not isinstance(raw_id, (int, str)):
+                continue
+            try:
+                parsed_id = int(raw_id)
+            except ValueError:
+                continue
+            if parsed_id not in seen:
+                seen.add(parsed_id)
+                order_ids.append(parsed_id)
+    return order_ids
+
+
 @router.get(
     "/",
     summary="查询所有订阅",
@@ -251,22 +304,153 @@ def matches_subscribe_music_type(
     openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True},
 )
 async def read_subscribes(
-    response: Response = None,  # type: ignore[assignment]
+    response: Response = cast(Response, None),
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
     status_service: SubscriptionExecutionStatusService = Depends(get_subscription_execution_status_service),
     current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.list")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
+    mtype: Annotated[
+        Optional[str],
+        Query(alias="type", description="可选媒体类型筛选，支持电影、电视剧、音乐"),
+    ] = None,
+    status: Annotated[
+        Optional[str],
+        Query(
+            description=(
+                "可选订阅状态筛选，支持 all、active、paused、pending、best_version、not_started、subscribing"
+            )
+        ),
+    ] = None,
+    keyword: Annotated[
+        Optional[str],
+        Query(description="可选搜索关键词，在服务端匹配订阅名称、搜索词、年份、用户名与简介"),
+    ] = None,
+    sort_by: Annotated[
+        Optional[str],
+        Query(description="可选排序字段，支持 custom、date、last_update、lack_episode、progress、name"),
+    ] = None,
+    sort_order: Annotated[
+        Optional[str],
+        Query(description="可选排序方向，支持 asc、desc"),
+    ] = None,
 ) -> Any:
     """
-    查询所有订阅
+    查询所有订阅，支持可选的服务端筛选、搜索、排序与分页。
     """
     username = None if current_user.is_superuser else current_user.name
     page, count = resolve_compatible_pagination(page, count)
+    has_server_query = any(
+        value is not None and str(value).strip() != ""
+        for value in (mtype, status, keyword, sort_by, sort_order)
+    )
+    if has_server_query:
+        custom_order_ids = (
+            await _load_custom_subscribe_order_ids(current_user.name, mtype)
+            if normalize_subscribe_sort_by(sort_by) == "custom"
+            else []
+        )
+        subscribes, total, _ = await query.query_public_page(
+            username,
+            page=page,
+            count=count,
+            mtype=mtype,
+            status=status,
+            keyword=keyword,
+            sort_by=sort_by,
+            sort_order=sort_order,
+            custom_order_ids=custom_order_ids,
+            **_owner_query(current_user),
+        )
+        if response is not None:
+            response.headers[COLLECTION_TOTAL_HEADER] = str(total)
+        return await _attach_execution_status(subscribes, status_service)
     if response is not None:
         response.headers[COLLECTION_TOTAL_HEADER] = str(await query.count_public(username, **_owner_query(current_user)))
     subscribes = await query.list_public(username, page=page, count=count, **_owner_query(current_user))
     return await _attach_execution_status(subscribes, status_service)
+
+
+@router.get(
+    "/page",
+    summary="分页查询订阅",
+    response_model=_SchemaSubscribePage,
+)
+async def read_subscribe_page(
+    query: SubscriptionQueryService = Depends(get_subscription_query_service),
+    status_service: SubscriptionExecutionStatusService = Depends(get_subscription_execution_status_service),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.list")),
+    page: Annotated[int, Query(ge=1, description="从 1 开始的页码")] = 1,
+    count: Annotated[int, Query(ge=1, le=200, description="每页最多返回的订阅数")] = 24,
+    mtype: Annotated[
+        Optional[str],
+        Query(alias="type", description="可选媒体类型筛选，支持电影、电视剧、音乐"),
+    ] = None,
+    status: Annotated[
+        Optional[str],
+        Query(
+            description=(
+                "可选订阅状态筛选，支持 all、active、paused、pending、best_version、not_started、subscribing"
+            )
+        ),
+    ] = None,
+    keyword: Annotated[
+        Optional[str],
+        Query(description="可选搜索关键词，在服务端匹配订阅名称、搜索词、年份、用户名与简介"),
+    ] = None,
+    sort_by: Annotated[
+        Optional[str],
+        Query(description="可选排序字段，支持 custom、date、last_update、lack_episode、progress、name"),
+    ] = None,
+    sort_order: Annotated[
+        Optional[str],
+        Query(description="可选排序方向，支持 asc、desc"),
+    ] = None,
+) -> _SchemaSubscribePage:
+    """
+    按服务端筛选、搜索与排序条件分页返回订阅列表、精确总数及各媒体类型计数。
+
+    :param query: 注入的订阅查询服务
+    :param status_service: 注入的订阅执行状态查询服务
+    :param current_user: 当前登录用户
+    :param page: 从 1 开始的页码
+    :param count: 每页最多返回的条目数，上限 200
+    :param mtype: 可选媒体类型筛选
+    :param status: 可选订阅状态筛选
+    :param keyword: 可选搜索关键词
+    :param sort_by: 可选排序字段，默认按添加时间倒序
+    :param sort_order: 可选排序方向
+    :return: 包含当前页订阅、筛选总数、翻页标记与各类型计数的分页对象
+    """
+    username = None if current_user.is_superuser else current_user.name
+    effective_sort_by = normalize_subscribe_sort_by(sort_by) or "date"
+    custom_order_ids = (
+        await _load_custom_subscribe_order_ids(current_user.name, mtype)
+        if effective_sort_by == "custom"
+        else []
+    )
+    subscribes, total, type_counts = await query.query_public_page(
+        username,
+        page=page,
+        count=count,
+        mtype=mtype,
+        status=status,
+        keyword=keyword,
+        sort_by=effective_sort_by,
+        sort_order=sort_order,
+        custom_order_ids=custom_order_ids,
+        include_type_counts=True,
+        **_owner_query(current_user),
+    )
+    items = await _attach_execution_status(subscribes, status_service)
+    return _SchemaSubscribePage(
+        items=items,
+        total=total,
+        page=page,
+        count=count,
+        has_more=(page * count) < total,
+        type_counts=type_counts,
+    )
 
 
 @router.get("/calendar", summary="查询日期窗口内的订阅日历", response_model=_SchemaSubscribeCalendarPage)

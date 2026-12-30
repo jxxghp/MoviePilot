@@ -1005,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 12064,
-  "edge_sha256": "c0800357253a5e4ba0dce86ef854185e5ce9a87297b072d8633a0799465bcab5",
+  "edge_count": 12065,
+  "edge_sha256": "6bc60c6152425b1ec22eb419d97e4968ff2ebda076861fecc6e244a22ca3d8c8",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -3709,6 +3709,7 @@
     "app.api.endpoints.subscribe -> app.application.mediaserver",
     "app.api.endpoints.subscribe -> app.application.security",
     "app.api.endpoints.subscribe -> app.application.security.authorization",
+    "app.api.endpoints.subscribe -> app.application.security.userconfig",
     "app.api.endpoints.subscribe -> app.application.subscription",
     "app.api.endpoints.subscribe -> app.application.subscription.contract",
     "app.api.endpoints.subscribe -> app.application.subscription.delete",
