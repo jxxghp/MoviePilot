@@ -138,6 +138,14 @@ analysis cache; startup injects it.
   `search/`, `media/`) keep class identity and event wrappers on `facade.py` and
   isolate queue, planning, execution, settlement and cache adapters in
   single-word owner modules, and retired single-file monoliths must not return.
+- Short-lived jobs share admission, cancellation and shutdown in
+  `runtime/workers/`. `adapters/system/workers/` owns process I/O, protocol
+  and temporary directories. `startup/composition/workers/entry.py` selects
+  only registered handlers and imports them after the handshake. Each job
+  exits before the host validates and publishes its files. Local media
+  retains its refresh and transaction owners. AniList keeps HTTP in the
+  host and uses the managed completion helper for asynchronous file I/O
+  and cancellable index builds under the shared snapshot lock.
 - Automatic subscription refresh policy and restartable time-slot facts belong
   to `application/subscription/refresh.py`; `chain/subscribe/poll.py` owns the
   finite set of in-flight site futures through real completion, and

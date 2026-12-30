@@ -293,6 +293,25 @@ async def run_in_threadpool(
     return result
 
 
+class CancellableCall[T]:
+    """
+    绑定可协作取消的同步调用，避免占用插件可能传递给原函数的关键字参数。
+    """
+
+    def __init__(self, func: Callable[[], T], cancel: threading.Event) -> None:
+        """
+        仅封装本次执行的入口与停止信号，不创建后台线程。
+        """
+        self.func = func
+        self.cancel = cancel
+
+    def __call__(self) -> T:
+        """
+        在线程配额内执行已经绑定参数的函数。
+        """
+        return self.func()
+
+
 async def run_in_threadpool_to_completion(
     func: Callable[..., _Result],
     *args: Any,
@@ -312,6 +331,8 @@ async def run_in_threadpool_to_completion(
         try:
             await asyncio.wait({worker_task})
         except asyncio.CancelledError as error:
+            if cancellation is None and isinstance(func, CancellableCall):
+                func.cancel.set()
             cancellation = cancellation or error
             continue
     try:

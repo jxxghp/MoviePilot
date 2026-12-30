@@ -28,7 +28,6 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 from lxml import etree
-from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, computed_field
 from pydantic_core import from_json, to_json
 
@@ -427,6 +426,8 @@ def _cover_image(encoded: str) -> bytes:
     :param encoded: 不含数据网址前缀的 Base64 图片
     :return: 长边不超过 1600 像素的静态 JPEG
     """
+    from PIL import Image, ImageOps
+
     try:
         raw = base64.b64decode(encoded, validate=True)
         if len(raw) > _COVER_BYTES:
@@ -1803,12 +1804,24 @@ class StorageTree(_SnapshotReader):
         """
         批量核对直接子项及其精确属性。逐层枚举也能发现父目录时间未变时改写的 NFO 或深层文件。
         """
-        children = self.directory.children(folder)
-        entry = _directory_entries(path, _file_stamp(folder), children, remote=True)
-        tags = {item.name: self._read_tags(item, before, dirty) for item in children
-                if item.type == "file" and item.name and not item.name.startswith(".") and item.name.lower().endswith(".nfo")}
+        directories: list[FileItem] = []
+        tags: dict[str, dict[str, str]] = {}
+
+        def children() -> Iterator[FileItem]:
+            """
+            单次消费直接子项，目录保留到递归时，其余文件仅保留快照字段。
+            """
+            for item in self.directory.iter_children(folder):
+                if not item.name or item.name.startswith("."):
+                    continue
+                if item.type == "dir":
+                    directories.append(item)
+                elif item.type == "file" and item.name.lower().endswith(".nfo"):
+                    tags[item.name] = self._read_tags(item, before, dirty)
+                yield item
+
+        entry = _directory_entries(path, _file_stamp(folder), children(), remote=True)
         layer = DirectorySnapshot(entry.stamp, entry.children, entry.videos, entry.sidecars, tags)
-        directories = [item for item in children if item.type == "dir" and not (item.name or "").startswith(".")]
         return (before if before == layer else layer), directories
 
     def _walk(self, root: FileItem, dirty: frozenset[Path],

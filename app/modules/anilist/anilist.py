@@ -2,18 +2,24 @@
 AniList GraphQL 客户端，统一查询计划、中文标题补充及同步异步缓存。
 """
 
-import json
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date
-from math import isfinite
+from functools import partial
+from pathlib import Path
+from threading import Event
 from time import time
 from typing import Any, Callable, Optional, Protocol, TypeVar, cast
 
-from app.adapters.network.http import AsyncRequestUtils, RequestUtils
+from app.adapters.network.http import AsyncHttpRequestError, AsyncRequestUtils, RequestUtils
+from app.adapters.system.anilistindex import Download, TitleIndex, memory_titles
 from app.foundation.url import UrlUtils
-from app.runtime.cache import AsyncFileCache, FileCache, async_cache_mutation, cache_mutation, cached
+from app.runtime.cache import async_cache_mutation, cache_mutation, cached
+from app.runtime.execution import CancellableCall, run_in_threadpool_to_completion
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
+from app.runtime.workers.manager import WorkerCancelled
 
 _Result = TypeVar("_Result")
 _RequestFunction = TypeVar("_RequestFunction", bound=Callable[..., object])
@@ -106,7 +112,6 @@ class AniListApi:
     _translations_ttl = 24 * 60 * 60
     _translations_retry = 5 * 60
     _translations_region = "anilist"
-    _translations_key = "anilist-chinese.json"
     _media_summary_fields = """
         id
         idMal
@@ -254,16 +259,7 @@ class AniListApi:
             proxies=get_runtime_setting('PROXY'),
             headers=headers,
         )
-        self._translations: Optional[dict[object, dict[str, Any]]] = None
-        self._translations_expires_at = 0.0
-        self._file_cache = None
-        self._async_file_cache = None
-        try:
-            cache_path = get_runtime_setting('CACHE_PATH')
-            self._file_cache = FileCache(base=cache_path, local_only=True)
-            self._async_file_cache = AsyncFileCache(base=cache_path, local_only=True)
-        except OSError as err:
-            logger.warning(f"初始化 anilist-chinese 磁盘缓存失败：{err}")
+        self._index = TitleIndex(Path(get_runtime_setting("CACHE_PATH")) / self._translations_region)
 
     @staticmethod
     def _extract_response(response: Optional[_GraphQLResponse]) -> Optional[dict[str, Any]]:
@@ -322,7 +318,7 @@ class AniListApi:
         result = self._extract_response(response)
         if not result:
             return result
-        return self._project_translated(result, self._translation_map())
+        return self._project_translated(result, self._translation_map(self._translation_ids(result)))
 
     async def _async_invoke(self, query: str, variables: dict[str, Any]) -> Optional[dict[str, Any]]:
         """
@@ -338,7 +334,7 @@ class AniListApi:
         result = self._extract_response(response)
         if not result:
             return result
-        translations = await self._async_translation_map()
+        translations = await self._async_translation_map(self._translation_ids(result))
         return self._project_translated(result, translations)
 
     @staticmethod
@@ -349,17 +345,26 @@ class AniListApi:
         :param items: anilist-chinese JSON 数据
         :return: 中文标题数据索引
         """
-        if not isinstance(items, list):
-            return {}
-        return {
-            item.get("id"): item
-            for item in items
-            if isinstance(item, dict)
-            and isinstance(item.get("id"), (int, str)) and item.get("id")
-            and isinstance(item.get("title"), str)
-            and isinstance(item.get("synonyms", []), list)
-            and all(isinstance(alias, str) for alias in item.get("synonyms", []))
-        }
+        return memory_titles(items)
+
+    @classmethod
+    def _translation_ids(cls, result: object) -> set[object]:
+        """
+        收集实际能写入中文标题或别名的嵌套媒体标识，避免查询整份词典。
+        """
+        ids: set[object] = set()
+        if isinstance(result, dict):
+            key = result.get("id")
+            if isinstance(key, (str, int)) and (isinstance(result.get("title"), dict)
+                                               or isinstance(result.get("synonyms"), list)):
+                ids.add(key)
+            for value in result.values():
+                if isinstance(value, (list, dict)):
+                    ids.update(cls._translation_ids(value))
+        elif isinstance(result, list):
+            for item in result:
+                ids.update(cls._translation_ids(item))
+        return ids
 
     def _translation_routes(self) -> list[tuple[str, bool]]:
         """
@@ -373,118 +378,94 @@ class AniListApi:
             routes.insert(0, (f"{UrlUtils.standardize_base_url(mirror)}{self._translations_url}", True))
         return routes
 
-    @classmethod
-    def _decode_translation_cache(cls, content: Optional[bytes]) -> tuple[dict[object, dict[str, Any]], float]:
+    def _translation_fallback(self, stale: dict[object, dict[str, Any]]) -> dict[object, dict[str, Any]]:
         """
-        校验磁盘快照并读取数据和绝对过期时间，损坏快照按未命中处理。
-        """
-        if content:
-            try:
-                payload = json.loads(content)
-                if isinstance(payload, dict):
-                    expires_at = payload.get("expires_at")
-                    if isinstance(expires_at, (int, float)) and isfinite(expires_at):
-                        return cls._build_translation_map(payload.get("items")), float(expires_at)
-            except (ValueError, TypeError) as err:
-                logger.warning(f"解析 anilist-chinese 磁盘缓存失败：{err}")
-        return {}, 0.0
-
-    def _translation_snapshot(self, items: object) -> Optional[bytes]:
-        """
-        接收有效下载并生成磁盘快照；无效载荷不得覆盖内存或旧快照。
-        """
-        translations = self._build_translation_map(items)
-        if not translations:
-            return None
-        self._translations = translations
-        self._translations_expires_at = time() + self._translations_ttl
-        return json.dumps({
-            "expires_at": self._translations_expires_at,
-            "items": list(translations.values()),
-        }, ensure_ascii=False).encode('utf-8')
-
-    def _reuse_translation_cache(self, translations: dict[object, dict[str, Any]], expires_at: float) -> bool:
-        """
-        恢复磁盘缓存；内存仍有效时优先复用，过期数据仅保留为下载失败的回退。
-        """
-        if self._translations is not None and time() < self._translations_expires_at:
-            return True
-        if translations and (not self._translations or expires_at > self._translations_expires_at):
-            self._translations = translations
-            self._translations_expires_at = expires_at
-            return time() < expires_at
-        return False
-
-    def _translation_fallback(self) -> dict[object, dict[str, Any]]:
-        """
-        下载失败时保留旧中文数据，短暂退避后允许重试，不把空结果永久缓存。
+        失败后继续按 ID 读取旧索引，退避五分钟以避免重复下载。
         """
         logger.warning("加载 anilist-chinese 中文数据集失败，暂用已有数据，五分钟后重试")
-        self._translations = self._translations or {}
-        self._translations_expires_at = time() + self._translations_retry
-        return self._translations
+        self._index.retry = time() + self._translations_retry
+        return stale
 
-    def _translation_map(self) -> dict[object, dict[str, Any]]:
+    def _translation_map(self, ids: set[object]) -> dict[object, dict[str, Any]]:
         """
-        同步复用中文数据快照，仅在缺失或过期时下载；并发调用共用缓存写锁。
-
-        :return: 中文标题数据索引
+        优先查询只读索引，缺失或过期时串行下载。镜像故障仍可尝试原地址。
         """
+        if not ids:
+            return {}
         with cache_mutation("anilist-translations"):
-            if self._reuse_translation_cache({}, 0.0):
-                return self._translations or {}
-            content = None
-            try:
-                if self._file_cache is not None:
-                    content = self._file_cache.get(self._translations_key, region=self._translations_region)
-            except OSError as err:
-                logger.warning(f"读取 anilist-chinese 磁盘缓存失败：{err}")
-            if self._reuse_translation_cache(*self._decode_translation_cache(content)):
-                return self._translations or {}
+            cancel = Event()
+            fresh, stale = self._index.current(ids, time(), cancel)
+            if fresh:
+                return stale
             for url, direct in self._translation_routes():
                 request = RequestUtils(ua=get_runtime_setting('NORMAL_USER_AGENT')) if direct else self._request
-                snapshot = self._translation_snapshot(request.get_json(url))
-                if snapshot is None:
-                    continue
                 try:
-                    if self._file_cache is not None:
-                        self._file_cache.set(self._translations_key, snapshot, region=self._translations_region)
-                except OSError as err:
-                    logger.warning(f"写入 anilist-chinese 磁盘缓存失败：{err}")
-                return self._translations or {}
-            return self._translation_fallback()
+                    return self._download_translations_sync(request, url, ids, cancel)
+                except WorkerCancelled:
+                    raise
+                except TimeoutError:
+                    break
+                except (OSError, ValueError, sqlite3.Error, AsyncHttpRequestError):
+                    continue
+            return self._translation_fallback(stale)
 
-    async def _async_translation_map(self) -> dict[object, dict[str, Any]]:
+    def _download_translations_sync(self, request: RequestUtils, url: str, ids: set[object],
+                                    cancel: Event) -> dict[object, dict[str, Any]]:
         """
-        异步复用同一磁盘快照和写锁，文件读写不阻塞事件循环。
+        按块写入并在释放 HTTP 连接后构建索引，异常退出也清理下载目录。
+        """
+        with closing(Download(self._index)) as download:
+            download.open()
+            with request.get_stream(url) as response:
+                if response is None or response.status_code != 200:
+                    raise OSError("中文数据集不可用")
+                for chunk in response.iter_content(chunk_size=65536):
+                    download.write(chunk)
+            return download.finish(ids, time() + self._translations_ttl, cancel)
 
-        :return: 中文标题数据索引
+    async def _async_translation_map(self, ids: set[object]) -> dict[object, dict[str, Any]]:
         """
+        与同步调用共用索引锁，文件与进程操作均在线程完成。取消后先回收子进程再释放锁。
+        """
+        if not ids:
+            return {}
         async with async_cache_mutation("anilist-translations"):
-            if self._reuse_translation_cache({}, 0.0):
-                return self._translations or {}
-            content = None
-            try:
-                if self._async_file_cache is not None:
-                    content = await self._async_file_cache.get(self._translations_key, region=self._translations_region)
-            except OSError as err:
-                logger.warning(f"读取 anilist-chinese 磁盘缓存失败：{err}")
-            if self._reuse_translation_cache(*self._decode_translation_cache(content)):
-                return self._translations or {}
+            cancel = Event()
+            fresh, stale = await run_in_threadpool_to_completion(
+                CancellableCall(partial(self._index.current, ids, time(), cancel), cancel),
+            )
+            if fresh:
+                return stale
             for url, direct in self._translation_routes():
                 request = AsyncRequestUtils(ua=get_runtime_setting('NORMAL_USER_AGENT')) if direct else self._async_request
-                snapshot = self._translation_snapshot(await request.get_json(url))
-                if snapshot is None:
-                    continue
                 try:
-                    if self._async_file_cache is not None:
-                        await self._async_file_cache.set(
-                            self._translations_key, snapshot, region=self._translations_region,
-                        )
-                except OSError as err:
-                    logger.warning(f"写入 anilist-chinese 磁盘缓存失败：{err}")
-                return self._translations or {}
-            return self._translation_fallback()
+                    return await self._download_translations(request, url, ids, cancel)
+                except WorkerCancelled:
+                    raise
+                except TimeoutError:
+                    break
+                except (OSError, ValueError, sqlite3.Error, AsyncHttpRequestError):
+                    continue
+            return self._translation_fallback(stale)
+
+    async def _download_translations(self, request: AsyncRequestUtils, url: str, ids: set[object],
+                                     cancel: Event) -> dict[object, dict[str, Any]]:
+        """
+        分块写入下载流。网络响应在开始排队前释放，避免占用连接池。
+        """
+        download = Download(self._index)
+        try:
+            await run_in_threadpool_to_completion(download.open)
+            async with request.get_stream(url) as response:
+                if response is None or response.status_code != 200:
+                    raise OSError("中文数据集不可用")
+                async for chunk in response.aiter_bytes(chunk_size=65536):
+                    await run_in_threadpool_to_completion(download.write, chunk)
+            return await run_in_threadpool_to_completion(
+                CancellableCall(partial(download.finish, ids, time() + self._translations_ttl, cancel), cancel),
+            )
+        finally:
+            await run_in_threadpool_to_completion(download.close)
 
     @classmethod
     def _inject_chinese(cls, value: _Result, translations: dict[object, dict[str, Any]]) -> _Result:

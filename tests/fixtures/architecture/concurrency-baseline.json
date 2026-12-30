@@ -443,6 +443,13 @@
     },
     "target": "app.runtime.execution.run_in_threadpool"
   },
+  "app/modules/anilist/anilist.py:app.runtime.execution.run_in_threadpool_to_completion": {
+    "owners": {
+      "AniListApi._async_translation_map": 1,
+      "AniListApi._download_translations": 4
+    },
+    "target": "app.runtime.execution.run_in_threadpool_to_completion"
+  },
   "app/modules/discord/discord.py:app.runtime.execution.run_in_threadpool": {
     "owners": {
       "_is_regular_file_async": 1

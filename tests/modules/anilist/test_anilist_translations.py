@@ -4,15 +4,17 @@
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import pytest
 
 from app.modules.anilist import anilist as anilist_client
 from app.modules.anilist.anilist import AniListApi
 from app.runtime import cache as runtime_cache
+from tests.support.metadata.anilist import stream
 
 _TranslationEnvironment = tuple[dict[str, Any], list[float]]
 _Translations = list[dict[str, Any]]
@@ -48,15 +50,15 @@ def _download(client: AniListApi, asynchronous: bool, payload: object) -> Mock:
     替换指定传输的下载边界，不访问真实网络。
     """
     request = client._async_request if asynchronous else client._request
-    request.get_json = AsyncMock(return_value=payload) if asynchronous else Mock(return_value=payload)
-    return request.get_json
+    request.get_stream = stream(payload, asynchronous)
+    return request.get_stream
 
 
 def _load(client: AniListApi, asynchronous: bool) -> dict[object, dict[str, Any]]:
     """
     运行同步或异步加载入口并取得最终标题索引。
     """
-    return asyncio.run(client._async_translation_map()) if asynchronous else client._translation_map()
+    return asyncio.run(client._async_translation_map({12, "12"})) if asynchronous else client._translation_map({12, "12"})
 
 
 def _cache_path(values: dict[str, Any]) -> Path:
@@ -83,7 +85,8 @@ def test_new_client_reuses_disk_snapshot(
     download.assert_called_once_with(first._translations_url)
     assert expected[12]["title"] == "中文标题"
     assert expected["12"]["title"] == "字符串标题"
-    assert json.loads(_cache_path(values).read_bytes())["items"] == translations
+    assert first._index.target.is_file() and not _cache_path(values).exists()
+    assert not first._index.fallback
 
     second = AniListApi()
     download = _download(second, second_async, None)
@@ -187,7 +190,7 @@ def test_corrupt_cache_is_redownloaded(
     download = _download(client, asynchronous, translations)
     assert _load(client, asynchronous)[12]["title"] == "中文标题"
     download.assert_called_once()
-    assert json.loads(path.read_bytes())["items"] == translations
+    assert client._index.target.is_file() and not client._index.fallback
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -199,13 +202,31 @@ def test_disk_errors_preserve_downloaded_titles(
     """
     缓存目录不可写或文件读写失败时，仍能使用成功下载的数据并在内存复用。
     """
-    if operation == "init":
-        monkeypatch.setattr(anilist_client, "FileCache", Mock(side_effect=PermissionError("readonly")))
     client = AniListApi()
-    if operation != "init":
-        cache = client._async_file_cache if asynchronous else client._file_cache
-        error = AsyncMock(side_effect=OSError("disk error")) if asynchronous else Mock(side_effect=OSError("disk error"))
-        monkeypatch.setattr(cache, operation, error)
+    if operation == "init":
+        client._index.base.write_text("不可写目录")
+    elif operation == "set":
+        monkeypatch.setattr(Path, "replace", Mock(side_effect=OSError("disk error")))
+    else:
+        from app.adapters.system import anilistindex
+
+        _download(client, asynchronous, [{"id": 12, "title": "已有标题"}])
+        assert _load(client, asynchronous)[12]["title"] == "已有标题"
+        original = anilistindex.lookup
+        failed = False
+
+        def fail_target(path, ids):
+            """
+            只让正常读取失败，候选校验仍可执行。
+            """
+            nonlocal failed
+            if path == client._index.target and not failed:
+                assert path.exists()
+                failed = True
+                raise OSError("disk error")
+            return original(path, ids)
+
+        monkeypatch.setattr(anilistindex, "lookup", fail_target)
     download = _download(client, asynchronous, translations)
     assert _load(client, asynchronous)[12]["title"] == "中文标题"
     assert _load(client, asynchronous)[12]["title"] == "中文标题"
@@ -228,12 +249,12 @@ def test_github_mirror_precedes_proxied_raw_url(
     raw = _download(client, asynchronous, translations)
     transport = Mock()
     payload = translations if mirror_success else {"error": "unavailable"}
-    transport.get_json = AsyncMock(return_value=payload) if asynchronous else Mock(return_value=payload)
+    transport.get_stream = stream(payload, asynchronous)
     constructor = Mock(return_value=transport)
     monkeypatch.setattr(anilist_client, "AsyncRequestUtils" if asynchronous else "RequestUtils", constructor)
     assert _load(client, asynchronous)[12]["title"] == "中文标题"
     constructor.assert_called_once_with(ua=anilist_client.get_runtime_setting("NORMAL_USER_AGENT"))
-    transport.get_json.assert_called_once_with(f"https://mirror.example/prefix/{client._translations_url}")
+    transport.get_stream.assert_called_once_with(f"https://mirror.example/prefix/{client._translations_url}")
     if mirror_success:
         raw.assert_not_called()
     else:
@@ -254,9 +275,7 @@ def test_failed_write_keeps_newer_memory_on_next_refresh(
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"expires_at": now[0] - 1, "items": [{"id": 12, "title": "旧标题"}]}))
     client = AniListApi()
-    cache = client._async_file_cache if asynchronous else client._file_cache
-    error = AsyncMock(side_effect=OSError("readonly")) if asynchronous else Mock(side_effect=OSError("readonly"))
-    monkeypatch.setattr(cache, "set", error)
+    monkeypatch.setattr(Path, "replace", Mock(side_effect=OSError("readonly")))
     _download(client, asynchronous, [{"id": 12, "title": "新标题"}])
     assert _load(client, asynchronous)[12]["title"] == "新标题"
     now[0] += client._translations_ttl + 1
@@ -280,8 +299,8 @@ def test_mixed_concurrent_clients_download_once(
         同时发起跨线程和协程加载，覆盖两种入口的缓存竞争。
         """
         return await asyncio.wait_for(asyncio.gather(
-            asyncio.to_thread(sync_client._translation_map),
-            *(client._async_translation_map() for client in clients),
+            asyncio.to_thread(sync_client._translation_map, {12, "12"}),
+            *(client._async_translation_map({12, "12"}) for client in clients),
         ), timeout=5)
 
     results = asyncio.run(load_all())
@@ -305,20 +324,122 @@ def test_cancelled_loader_releases_shared_lock(
         """
         entered = asyncio.Event()
 
-        async def blocked_download(_url: str) -> None:
+        @asynccontextmanager
+        async def blocked_download(_url: str):
             """
             挂起数据集下载直到调用方取消，避免依赖真实网络时序。
             """
             entered.set()
             await asyncio.Event().wait()
+            yield None
 
-        client._async_request.get_json = blocked_download
-        task = asyncio.create_task(client._async_translation_map())
+        client._async_request.get_stream = blocked_download
+        task = asyncio.create_task(client._async_translation_map({12, "12"}))
         await asyncio.wait_for(entered.wait(), timeout=2)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        return await asyncio.wait_for(successor._async_translation_map(), timeout=2)
+        return await asyncio.wait_for(successor._async_translation_map({12, "12"}), timeout=2)
 
     assert asyncio.run(cancel_and_reload())[12]["title"] == "中文标题"
-    download.assert_awaited_once()
+    download.assert_called_once()
+
+
+def test_index_streaming_and_selective_read(translation_environment: _TranslationEnvironment) -> None:
+    """
+    大条目跨块解码，重复键以后者为准。按需回读跨多个查询批次，损坏文件可重新构建。
+    """
+    client = AniListApi()
+    rows = [{"id": number, "title": str(number)} for number in range(1000)]
+    rows.extend([{"id": 12, "title": "长标题" * 25000}, {"id": "12", "title": "文本"}])
+    download = _download(client, False, rows)
+    result = client._translation_map(set(range(801)) | {"12"})
+    assert len(result) == 801 and result[12] == rows[-2] and result["12"] == rows[-1]
+    assert client._translation_map({999}) == {999: rows[999]}
+    assert not client._index.fallback
+    download.assert_called_once()
+    client._index.target.write_bytes(b"broken")
+    assert client._translation_map({999}) == {999: rows[999]}
+    assert download.call_count == 2
+
+
+@pytest.mark.parametrize("fault", ["truncated", "oversize", "receipt", "cancel"])
+def test_failed_candidate_never_replaces_snapshot(
+    translation_environment: _TranslationEnvironment, translations: _Translations,
+    fault: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    输入中断、超长条目、错误回执及交接前取消均不能替换可读的上一代。
+    """
+    from threading import Event
+
+    from app.adapters.system.anilistindex import Download, runner
+
+    client = AniListApi()
+    _download(client, False, translations)
+    expected = _load(client, False)
+    index = client._index
+    cancel = Event()
+    run = runner.run
+
+    def inject(*args, **kwargs):
+        """
+        在真实子进程退出后模拟坏回执或取消。
+        """
+        result = run(*args, **kwargs)
+        if fault == "cancel":
+            cancel.set()
+        if fault == "receipt":
+            result.pop("size")
+        return result
+
+    monkeypatch.setattr(runner, "run", inject)
+    download = Download(index)
+    try:
+        download.open()
+        data = json.dumps([{"id": 12, "title": "x" * (1048577 if fault == "oversize" else 5)}]).encode()
+        download.write(data[:-1] if fault == "truncated" else data)
+        with pytest.raises(OSError):
+            download.finish({12}, 123456, cancel)
+    finally:
+        download.close()
+    assert _load(client, False) == expected
+    assert list(index.base.iterdir()) == [index.target]
+
+
+def test_cancel_during_open_cleans_directory(
+    translation_environment: _TranslationEnvironment, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    等待创建下载目录时取消也必须等待真实线程结束并关闭资源。
+    """
+    from threading import Event
+
+    client = AniListApi()
+    opened, release = Event(), Event()
+    original = anilist_client.Download.open
+
+    def blocked(download):
+        """
+        在创建文件与交还控制权之间停留，保证取消时序稳定。
+        """
+        original(download)
+        opened.set()
+        assert release.wait(5)
+
+    async def exercise():
+        """
+        在后台线程尚未返回时取消本次索引任务。
+        """
+        task = asyncio.create_task(client._async_translation_map({12}))
+        try:
+            assert await asyncio.to_thread(opened.wait, 3)
+            task.cancel()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    monkeypatch.setattr(anilist_client.Download, "open", blocked)
+    asyncio.run(exercise())
+    assert not list(client._index.base.iterdir())

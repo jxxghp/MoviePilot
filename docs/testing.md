@@ -135,9 +135,9 @@ Cloudflare、空浏览器页面和通用检测的连通提示；这些检测不�
 `episode_selection` 时继续兼容。这些测试使用离线下载器替身，不代表真实 Docker 实例验收。
 
 AniList 直接访问官方 GraphQL 接口，不再探测 `trace.moe/anilist/`。中文数据集保存在
-`<CONFIG_DIR>/cache/anilist/anilist-chinese.json`，有效期 24 小时，同步、异步查询和重建客户端
+`<CONFIG_DIR>/cache/anilist/anilist-chinese.sqlite`。首次使用可从同目录旧 JSON 流式迁移，按响应 ID 分批查询。有效期 24 小时，同步、异步查询和重建客户端
 共用快照；配置 `GITHUB_PROXY` 时先直连镜像，失败再按 `PROXY` 访问原始 GitHub 地址。
-下载失败保留过期数据并在五分钟后重试，目录或文件读写失败时仍可使用已下载的内存数据。
+下载失败保留过期数据并在五分钟后重试，无法创建目录或替换索引时，最多对 16 MiB 的下载启用内存回退。
 `tests/modules/anilist/test_anilist_translations.py` 使用临时目录和下载替身验证重建客户端后的缓存复用、到期刷新、
 坏缓存、磁盘故障、镜像回退、同步异步并发去重及取消后释放锁；不据此推断真实代理耗时。
 

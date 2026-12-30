@@ -4,11 +4,6 @@
 
 import base64
 import hashlib
-import os
-import selectors
-import subprocess
-import sys
-import time
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import IO, Any
@@ -16,6 +11,7 @@ from typing import IO, Any
 from pydantic_core import from_json, to_json
 
 from app.adapters.system.readonlystorage import StorageDirectory
+from app.adapters.system.workers.protocol import Channel
 from app.schemas.file import FileItem
 
 
@@ -97,92 +93,8 @@ class ScanRows[T]:
             raise OSError("媒体库候选数据不完整")
 
 
-def send_message(output: IO[bytes], data: Any) -> None:
-    """
-    使用独立管道传输一条 JSON 消息，参数和存储配置不写入命令行或持久日志。
-    """
-    output.write(to_json(data) + b"\n")
-    output.flush()
-
-
-def _messages(process: subprocess.Popen[bytes], source: IO[bytes], check: Callable[[], None]) -> Iterator[dict[str, Any]]:
-    """
-    持续排空子进程管道。无进度或远端读取长时间阻塞时也能响应停止信号。
-    """
-    descriptor = source.fileno()
-    os.set_blocking(descriptor, False)
-    with selectors.DefaultSelector() as selector:
-        if os.name != "nt":
-            selector.register(descriptor, selectors.EVENT_READ)
-        yield from _read_messages(descriptor, selector, check)
-    if process.wait(timeout=5):
-        raise OSError("本地索引进程异常退出")
-
-
-def _read_messages(descriptor: int, selector: selectors.BaseSelector,
-                   check: Callable[[], None]) -> Iterator[dict[str, Any]]:
-    """
-    按换行符拆分控制消息，等待期间定期检查停止状态。Windows 的选择器不支持匿名管道。
-    """
-    pending = bytearray()
-    while True:
-        check()
-        try:
-            chunk = os.read(descriptor, 65536)
-        except BlockingIOError:
-            if os.name == "nt":
-                time.sleep(0.01)
-            else:
-                selector.select(0.1)
-            continue
-        if not chunk:
-            break
-        pending.extend(chunk)
-        while (offset := pending.find(b"\n")) >= 0:
-            yield from_json(pending[:offset], cache_strings=False)
-            del pending[:offset + 1]
-    if pending:
-        raise OSError("本地索引管道消息不完整")
-
-
-def run_worker(request: dict[str, Any], check: Callable[[], None], progress: Callable[..., None],
-               read: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
-    """
-    启动全新解释器并等待其真正退出。任何回调异常、停止或管道故障均终止并回收本轮子进程。
-    """
-    command = [sys.executable, "-m", "app.startup.composition.localindex"]
-    if getattr(sys, "frozen", False):
-        command = [sys.executable, "--local-index-worker"]
-    result = None
-    directory = None if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[3]
-    with subprocess.Popen(command, cwd=directory, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
-        try:
-            if process.stdin is None or process.stdout is None:
-                raise OSError("本地索引任务管道不可用")
-            check()
-            send_message(process.stdin, request)
-            for message in _messages(process, process.stdout, check):
-                if result is not None:
-                    raise OSError("本地索引进程重复提交结果")
-                if "progress" in message:
-                    progress(**message["progress"])
-                elif "read" in message:
-                    send_message(process.stdin, read(message["read"]))
-                elif "result" in message:
-                    result = message["result"]
-                else:
-                    raise OSError(f"本地索引任务失败（{message.get('error', 'unknown')}）")
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait()
-    if not isinstance(result, dict):
-        raise OSError("本地索引任务缺少完成回执")
-    return result
-
-
-def read_storage(directories: dict[str, StorageDirectory], request: dict[str, Any]) -> dict[str, Any]:
+def read_storage(directories: dict[str, StorageDirectory], request: dict[str, Any],
+                 workspace: Path | None = None) -> dict[str, Any]:
     """
     只为已授权分库代理根目录确认、直接子项及小型 NFO 读取。网盘凭据续期和插件调用留在宿主。
     """
@@ -192,7 +104,11 @@ def read_storage(directories: dict[str, StorageDirectory], request: dict[str, An
             return {"item": directory.get(directory.root, directory=True)}
         item = FileItem.model_validate(request["item"])
         if request["operation"] == "list":
-            return {"children": directory.children(item)}
+            children = directory.children(item)
+            if workspace is not None and len(children) > 256:
+                # 每个通道仅允许一个在途读取，消费后由扫描端释放中转文件。
+                return {"rows": write_rows(workspace / "children.jsonl", children)}
+            return {"children": children}
         if request["operation"] == "nfo" and (item.name or "").lower().endswith(".nfo"):
             return {"data": base64.b64encode(directory.read_small(item, 1024 * 1024)).decode("ascii")}
     except ValueError:
@@ -207,11 +123,12 @@ class ProxyDirectory(StorageDirectory):
     将依赖宿主登录会话的网盘和插件读取交给父进程，扫描器只接收当前层和所需描述文件。
     """
 
-    def __init__(self, directory: StorageDirectory, library: str, output: IO[bytes]):
+    def __init__(self, directory: StorageDirectory, library: str, output: Channel, workspace: Path | None = None):
         """
         绑定宿主已确认的分库编号和本进程专用的双向管道。
         """
         super().__init__(directory.storage, directory.kind, directory.root)
+        self.workspace = workspace
         self.library = library
         self.output = output
 
@@ -219,8 +136,7 @@ class ProxyDirectory(StorageDirectory):
         """
         每次只允许一个请求在途，宿主断开或未能完整读取时按离线处理。
         """
-        send_message(self.output, {"read": dict(library=self.library, operation=operation, item=item)})
-        response: dict[str, Any] = from_json(sys.stdin.buffer.readline(), cache_strings=False)
+        response = self.output.request(dict(library=self.library, operation=operation, item=item))
         if response.get("offline"):
             raise OSError("存储服务暂不可用")
         if response.get("invalid"):
@@ -239,7 +155,22 @@ class ProxyDirectory(StorageDirectory):
         """
         取得宿主已逐项确认的直接子项。
         """
-        return [FileItem.model_validate(row) for row in self._read("list", parent)["children"]]
+        return list(self.iter_children(parent))
+
+    def iter_children(self, parent: FileItem) -> Iterator[FileItem]:
+        """
+        大目录逐行校验和解码，仅保留当前条目，结束或提前中止均释放临时文件。
+        """
+        response = self._read("list", parent)
+        if "rows" in response and self.workspace is not None:
+            path = self.workspace / "children.jsonl"
+            try:
+                yield from ScanRows(path, response["rows"], FileItem.model_validate, lambda: None)
+            finally:
+                path.unlink(missing_ok=True)
+        else:
+            for row in response["children"]:
+                yield FileItem.model_validate(row)
 
     def read_small(self, item: FileItem, limit: int) -> bytes:
         """
