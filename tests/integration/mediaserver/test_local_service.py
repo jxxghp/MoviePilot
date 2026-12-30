@@ -3681,6 +3681,23 @@ def test_worker_prepares_smb_without_database(stored_library: SimpleNamespace, m
     from app.modules.filemanager.storages import smb
     from app.startup.composition import localindex
 
+    prepare = library.LocalCatalog.prepare_batches
+    metadata = []
+
+    def inspect_batches(*args, **kwargs):
+        """
+        扫描端在进入作品投影前已写完全部关系行，返回批次只携带清单和变更范围。
+        """
+        batches = prepare(*args, **kwargs)
+        for number, batch in enumerate(batches):
+            assert not batch.directories and not batch.entries and not batch.versions
+            for key in ("directories", "versions", "entries"):
+                rows = (tmp_path / f"{number}.{key}").read_bytes().splitlines()
+                assert len(rows) == batch.manifest[key] > 0
+            metadata.append(batch.manifest)
+        return batches
+
+    monkeypatch.setattr(library.LocalCatalog, "prepare_batches", inspect_batches)
     state = stored_library
     account = state.accounts[0]
     previous = StorageHelper.get_storagies()
@@ -3720,6 +3737,11 @@ def test_worker_prepares_smb_without_database(stored_library: SimpleNamespace, m
     assert messages[0]["progress"]["value"] == 0
     candidate = localindex._candidate(tmp_path, messages[-1]["result"])
     assert {item.title for item in candidate.items} == {"nas-a", "Serie"}
+    batch, = candidate.batches
+    assert metadata == [batch.manifest]
+    assert len(list(batch.entries)) == batch.manifest["entries"]
+    assert len(list(batch.versions)) == batch.manifest["versions"]
+    assert len(list(batch.directory_rows)) == batch.manifest["directories"]
     assert state.chain.media_server_repository.local_generations() == {}
     assert StorageHelper.get_storagies() == previous
 

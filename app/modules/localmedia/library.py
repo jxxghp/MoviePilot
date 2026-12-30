@@ -733,6 +733,10 @@ class _CatalogRows:
                 self.music[row.kind, MusicMediaServerHelper.normalize_name(title)].append(row.key)
 
 
+type _DirectoryRows = Iterator[tuple[dict[str, Any], list[LocalVersionRow]]]
+type _StageRows = Callable[[str, _DirectoryRows, Iterator[LocalEntryRow]], None]
+
+
 class _CardPages:
     """
     进程只保留条目到分块的定位表，媒体详情、文件路径和简介由宿主缓存按需提供。
@@ -823,45 +827,53 @@ class _CardPages:
         return (snapshot.items[key], snapshot.updated[key], paths, relative(snapshot.art),
                 relative(snapshot.backdrop_art), relative(snapshot.thumb_art))
 
-    def relations(self, snapshot: _Index, directories: dict[Path, files.DirectorySnapshot],
-                  committed: str | None = None) -> LocalIndexBatch:
+    def relations(self, snapshot: _Index, candidate: files.FolderTree, committed: str | None,
+                  stage: _StageRows | None) -> LocalIndexBatch:
         """
-        从已经核验的目录和成员状态填充前的卡片生成同代数据，所有文件访问都在写事务之外。
+        将目录、版本和条目交给同一个消费者。进程内调用保留可重复读取的批次，扫描进程直接写盘。
 
-        :param snapshot: 当前分库的完整快照
-        :param directories: 同一轮扫描冻结的目录
-        :param committed: 已复核的原分库指纹，缺失或不匹配时生成完整批次
-        :return: 仅包含相对路径的数据库写入批次
+        :param snapshot: 已核验的完整卡片快照
+        :param candidate: 产生该快照的目录工作副本
+        :param committed: 用于确认局部变更的旧库指纹
+        :param stage: 一次消费完两个行迭代器的临时文件写入器
         """
-        library = self._folder.id
         delta = snapshot.directory_delta
-        if delta and delta[0] == committed:
-            base, dirty, works = delta
-            paths = sorted(dirty & directories.keys())
-            removed = frozenset(files.identity(str(path.relative_to(self.root))) for path in dirty - directories.keys())
+        base, dirty, works = delta if delta and delta[0] == committed else (None, frozenset(), frozenset())
+        pending = set(dirty) if base is not None else None
+        rows = self._directory_relations(snapshot, candidate, pending)
+        details = self._entry_relations(snapshot, works if base is not None else None)
+        records: dict[str, dict[str, Any]] = {}
+        versions: list[LocalVersionRow] = []
+        entries: list[LocalEntryRow] = []
+        if stage:
+            stage(self._folder.id, rows, details)
         else:
-            base, paths, works, removed = None, list(directories), frozenset(), frozenset()
-        records, versions = self._directory_relations(snapshot, directories, paths)
-        entries = self._entry_relations(snapshot, works if base is not None else None)
-        manifest = dict(directories=len(directories), entries=len(snapshot.items),
+            for record, files_in_directory in rows:
+                records[record["directory_id"]] = record
+                versions.extend(files_in_directory)
+            entries.extend(details)
+        removed = frozenset(files.identity(str(path.relative_to(self.root))) for path in pending or ())
+        manifest = dict(directories=candidate.directory_count, entries=len(snapshot.items),
                         versions=sum(map(len, snapshot.paths.values())),
                         works=sum(not item.parent_id for item in snapshot.items.values()),
                         ambiguous=sorted(snapshot.ambiguous))
-        return LocalIndexBatch(library, files.IndexCheckpoint(self._folder, music_enabled()).key,
+        return LocalIndexBatch(self._folder.id, files.IndexCheckpoint(self._folder, music_enabled()).key,
                                snapshot.fingerprint, manifest, records, entries, versions, base, removed, works)
 
-    def _directory_relations(self, snapshot: _Index, directories: dict[Path, files.DirectorySnapshot],
-                             paths: list[Path]) -> tuple[dict[str, dict[str, Any]], list[LocalVersionRow]]:
+    def _directory_relations(self, snapshot: _Index, candidate: files.FolderTree,
+                             pending: set[Path] | None) -> _DirectoryRows:
         """
-        只编码待写入目录的清单、原始卡片和物理版本。
+        每次只编码一个目录。遍历完成后，变更集中未遇到的路径才确认为删除。
         """
         library = self._folder.id
-        records = {}
-        versions = []
-        for path in paths:
+        for path, entry in candidate.publication_directories():
             if is_local_scan_stopped():
                 raise LocalScanStopped()
-            entry = directories[path]
+            if pending is not None:
+                if path not in pending:
+                    continue
+                pending.remove(path)
+            versions = []
             relative = str(path.relative_to(self.root))
             key = files.identity(relative)
             parent = files.identity(str(path.parent.relative_to(self.root))) if path != self.root else ""
@@ -881,28 +893,25 @@ class _CardPages:
             listing = files.directory_record(entry)
             digest = hashlib.sha256(listing)
             digest.update(cards)
-            records[key] = dict(library=library, directory_id=key, parent_id=parent, relative_path=relative,
-                                listing=listing, cards=cards, digest=digest.hexdigest())
-        return records, versions
+            yield dict(library=library, directory_id=key, parent_id=parent, relative_path=relative,
+                       listing=listing, cards=cards, digest=digest.hexdigest()), versions
 
-    def _entry_relations(self, snapshot: _Index, works: frozenset[str] | None) -> list[LocalEntryRow]:
+    def _entry_relations(self, snapshot: _Index, works: frozenset[str] | None) -> Iterator[LocalEntryRow]:
         """
-        聚合后的详情仍包含各目录贡献，但只编码本批需要替换的作品和下级条目。
+        逐条生成本轮需要替换的作品和子项，不额外持有全库详情编码。
         """
-        entries = []
         for key, card in snapshot.items.items():
             work = card.series_id or card.parent_id or key
             if works is not None and work not in works:
                 continue
-            entries.append(LocalEntryRow(library=self._folder.id, item_id=key, work_id=work,
+            yield LocalEntryRow(library=self._folder.id, item_id=key, work_id=work,
                                 parent_id=card.parent_id or "", kind=card.item_type,
                                 provider=card.media_source.value if card.media_source else "", provider_id=card.media_id or "",
                                 title=card.title.casefold(), original=(card.original_title or "").casefold(),
                                 initial=media_title_initial(card.title) if not card.parent_id else "",
                                 year=str(card.year or ""), premiere=card.premiere_date or str(card.year or ""),
                                 rating=card.rating or 0.0, modified=snapshot.updated[key],
-                                detail=_CARD_DETAIL.dump_json(self._row(snapshot, key), exclude_defaults=True)))
-        return entries
+                                detail=_CARD_DETAIL.dump_json(self._row(snapshot, key), exclude_defaults=True))
 
     def _partition(self, snapshot: _Index, previous: Optional["_CardPages"]) -> None:
         """
@@ -1394,7 +1403,8 @@ class _LibraryIndex:
                     self._bind_directory_delta(snapshot, candidate, previous)
                 del previous
             finally:
-                if candidate is None:
+                # 远端清单已按块落盘，写关系行时逐块取回，避免发布卡片时继续持有整棵目录树。
+                if candidate is None or isinstance(tree, files.StorageTree):
                     tree.release(directories)
             del directories
             pages = _CardPages(self._folder, snapshot, 1 - self._pages.slot if self._pages else 0)
@@ -2654,10 +2664,14 @@ class LocalCatalog:
     按作用域共享一次季集映射和顶层作品索引，避免同步每部剧时再次遍历所有文件。
     """
 
-    def __init__(self, scope: MediaLibraryScope):
+    def __init__(self, scope: MediaLibraryScope, *, stage: _StageRows | None = None):
         """
         发现服务只读取目录配置。后台配置损坏时保留失败语义，成员配置损坏则不暴露内容。
+
+        :param scope: 当前请求或扫描的授权作用域
+        :param stage: 独立扫描进程使用的逐行写入器
         """
+        self._stage = stage
         self.scope = scope
         self._view: Optional[LocalLibrary] = None
         self._progress: _ScanProgress | None = None
@@ -2868,15 +2882,10 @@ class LocalCatalog:
             if revisions.get(folder.id) != snapshot.fingerprint:
                 continue
             candidate = self._scans[folder.id]
-            directories = candidate.publication_directories()
-            if not directories or (snapshot.items and not snapshot.groups):
-                raise MediaServerQueryError("本地媒体库候选目录或卡片不完整")
-            try:
-                pages = snapshot.pages or _CardPages(folder, snapshot, 0)
-                batches.append(pages.relations(snapshot, directories, bases.get(folder.id)))
-            finally:
-                # 构建卡片和关系批次共用候选目录。编码完成后归还，避免发布后的索引常驻清单。
-                candidate.release(directories)
+            if snapshot.items and not snapshot.groups:
+                raise MediaServerQueryError("本地媒体库候选卡片不完整")
+            pages = snapshot.pages or _CardPages(folder, snapshot, 0)
+            batches.append(pages.relations(snapshot, candidate, bases.get(folder.id), self._stage))
             snapshots[position] = folder, snapshot.publication_receipt()
         return batches
 
