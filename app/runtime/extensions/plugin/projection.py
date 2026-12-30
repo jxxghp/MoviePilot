@@ -230,29 +230,31 @@ class PluginProjection:
         构造联邦远程入口描述，分身额外带出其源插件 ID。
 
         分身与本体共享同一份前端产物，只有源插件名下才有产物目录；前端联邦加载器
-        拿不到源插件 ID 就只能按分身 ID 去取，必然落空。入口 URL 同时带上插件版本，
-        让插件更新后得到新的浏览器与 Service Worker 缓存键。
+        拿不到源插件 ID 就只能按分身 ID 去取，必然落空。入口 URL 同时带上插件版本与
+        入口文件摘要，让插件升级或同版本重构建后都能得到新的浏览器与客户端缓存键。
         """
         if not self._remote_entry_factory:
             raise RuntimeError("插件联邦入口生成器尚未配置")
+        source_plugin_id = getattr(plugin, "plugin_source_id", None)
+        bundle_hash = self._remote_bundle_hash(
+            source_plugin_id or plugin_id,
+            dist_path,
+        )
         remote_url = self._versioned_url(
-            self._remote_entry_factory(plugin_id, dist_path), plugin
+            self._remote_entry_factory(plugin_id, dist_path),
+            plugin,
+            bundle_hash=bundle_hash,
         )
         remote: Dict[str, Any] = {
             "id": plugin_id,
             "url": remote_url,
             "name": plugin.plugin_name,
         }
-        source_plugin_id = getattr(plugin, "plugin_source_id", None)
         if source_plugin_id:
             remote["source_plugin_id"] = source_plugin_id
         plugin_version = getattr(plugin, "plugin_version", None)
         if plugin_version:
             remote["version"] = str(plugin_version)
-        bundle_hash = self._remote_bundle_hash(
-            source_plugin_id or plugin_id,
-            dist_path,
-        )
         if bundle_hash:
             remote["bundle_hash"] = bundle_hash
         return remote
@@ -278,15 +280,30 @@ class PluginProjection:
             return None
 
     @staticmethod
-    def _versioned_url(url: str, plugin: Any) -> str:
+    def _versioned_url(
+        url: str,
+        plugin: Any,
+        *,
+        bundle_hash: Optional[str] = None,
+    ) -> str:
         """
-        为插件静态资源 URL 附加插件版本，插件更新后得到新的缓存键。
+        为插件静态资源 URL 附加插件版本及可选入口摘要，使产物更新后得到新的缓存键。
+
+        :param url: 未附加缓存查询参数的资源地址
+        :param plugin: 运行态插件实例
+        :param bundle_hash: 可选的联邦入口文件短摘要，仅用于 ``remoteEntry.js`` 入口地址
+        :return: 附加查询参数后的资源地址
         """
+        params: Dict[str, str] = {}
         plugin_version = getattr(plugin, "plugin_version", None)
-        if not plugin_version:
+        if plugin_version:
+            params["v"] = str(plugin_version)
+        if bundle_hash:
+            params["b"] = bundle_hash
+        if not params:
             return url
         separator = "&" if "?" in url else "?"
-        return f"{url}{separator}{urlencode({'v': str(plugin_version)})}"
+        return f"{url}{separator}{urlencode(params)}"
 
     def auth_providers(self) -> List[Dict[str, Any]]:
         """

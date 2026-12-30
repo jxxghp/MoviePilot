@@ -2,10 +2,12 @@
 验证插件静态资源的浏览器缓存、条件请求和访问安全边界。
 """
 
+import hashlib
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from anyio import Path as AsyncPath
 from fastapi import FastAPI, HTTPException
 from starlette.testclient import TestClient
 
@@ -99,3 +101,59 @@ def test_missing_and_escaped_files_are_not_cacheable(static_files, tmp_path):
     (root / "escaped.js").symlink_to(outside)
     assert client.get("/plugin/file/Demo/dist/escaped.js").status_code == 403
     assert client.get("/plugin/file/Demo/dist/missing.js?v=1.0.0").status_code == 404
+
+
+def test_remote_entry_bundle_hash_controls_immutable_cache_without_reading_other_assets(
+    static_files,
+    monkeypatch,
+):
+    """
+    携带摘要参数时仅对匹配当前内容的 remoteEntry.js 授予长期缓存，普通静态素材不读取字节算哈希。
+    """
+    client, root, manager, _ = static_files
+    sprite = root / "sprite.webp"
+    sprite.write_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8 ")
+    initial_hash = hashlib.sha256((root / "remoteEntry.js").read_bytes()).hexdigest()[:12]
+
+    matching = client.get(f"/plugin/file/demo/dist/remoteEntry.js?v=1.0.0&b={initial_hash}")
+    assert matching.status_code == 200
+    assert matching.headers["cache-control"] == "private, max-age=31536000, immutable"
+
+    (root / "remoteEntry.js").write_text("export const version = 2", encoding="utf-8")
+    rebuilt_hash = hashlib.sha256((root / "remoteEntry.js").read_bytes()).hexdigest()[:12]
+    assert rebuilt_hash != initial_hash
+
+    stale = client.get(f"/plugin/file/demo/dist/remoteEntry.js?v=1.0.0&b={initial_hash}")
+    assert stale.status_code == 200
+    assert stale.headers["cache-control"] == "private, no-cache"
+    assert client.get("/plugin/file/demo/dist/remoteEntry.js?v=1.0.0&b=").headers["cache-control"] == (
+        "private, no-cache"
+    )
+    assert client.get(f"/plugin/file/demo/dist/remoteEntry.js?v=1.0.0&b={rebuilt_hash}").headers["cache-control"] == (
+        "private, max-age=31536000, immutable"
+    )
+
+    manager.get_plugin_attr.return_value = None
+    assert client.get(f"/plugin/file/demo/dist/remoteEntry.js?b={rebuilt_hash}").headers["cache-control"] == (
+        "private, max-age=31536000, immutable"
+    )
+
+    manager.get_plugin_attr.return_value = "1.0.0"
+    original_read_bytes = AsyncPath.read_bytes
+    read_targets: list[str] = []
+
+    async def _spy_read_bytes(path_self: AsyncPath) -> bytes:
+        """
+        记录静态文件接口计算摘要时实际读取的文件名。
+        """
+        read_targets.append(path_self.name)
+        return await original_read_bytes(path_self)
+
+    monkeypatch.setattr(AsyncPath, "read_bytes", _spy_read_bytes)
+    sprite_resp = client.get("/plugin/file/demo/dist/sprite.webp?v=1.0.0")
+    assert sprite_resp.status_code == 200
+    assert sprite_resp.headers["cache-control"] == "private, max-age=31536000, immutable"
+    assert client.get(f"/plugin/file/demo/dist/sprite.webp?v=1.0.0&b={rebuilt_hash}").headers["cache-control"] == (
+        "private, no-cache"
+    )
+    assert read_targets == []
