@@ -233,9 +233,9 @@ def test_empty_torrent_is_recorded_once_and_not_retried_in_later_phases(batch):
     )
 
 
-def test_uninspectable_magnet_is_not_cooled_down_as_a_download_failure(batch):
+def test_uninspectable_magnet_whole_season_is_submitted_without_failure_cooldown(batch):
     """
-    无法检查文件的磁力链接不被误判为下载失败冷却。
+    无离散集数标注且不要求完整覆盖校验的整季磁力包可直接提交，不按下载失败冷却。
     """
     whole = _context("magnet")
     fallback = _context("fallback", episodes=(1,))
@@ -244,11 +244,29 @@ def test_uninspectable_magnet_is_not_cooled_down_as_a_download_failure(batch):
 
     result, remaining = batch.chain.batch_download([whole, fallback], missing)
 
-    assert result == [fallback]
-    assert remaining["tmdb:1"][1].episodes == [2, 3]
-    assert batch.chain.download_torrent.call_count == 2
+    assert result == [whole]
+    assert remaining == {}
+    assert _submitted(batch.chain) == [whole]
+    assert "torrent_content" not in batch.chain.download_single.call_args.kwargs
+    assert batch.chain.download_torrent.call_count == 1
     batch.chain._record_download_failure.assert_not_called()
     batch.chain._log_download_failure_cooldown.assert_not_called()
+
+
+def test_uninspectable_magnet_is_rejected_when_complete_coverage_required(batch):
+    """
+    要求文件级完整覆盖时，无法预读文件列表的磁力链不能直接按整季包提交。
+    """
+    whole = _context("magnet")
+    missing = {"tmdb:1": {1: _missing(total=3, complete=True)}}
+    batch.chain.download_torrent.return_value = ("magnet:?xt=test", None, [])
+
+    result, remaining = batch.chain.batch_download([whole], missing)
+
+    assert result == []
+    assert remaining == missing
+    batch.chain.download_single.assert_not_called()
+    batch.chain._record_download_failure.assert_not_called()
     batch.helper.get_torrent_episodes.assert_not_called()
 
 

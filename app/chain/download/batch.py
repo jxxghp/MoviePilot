@@ -197,6 +197,8 @@ class _BatchDownloadRun:
         self.confirmed_pending: tuple[ConfirmedPendingDownload, ...] = ()
         self.unconfirmed_seasons: Set[Tuple[str, int]] = set()
         self.unconfirmed_episodes: Set[Tuple[str, int, int]] = set()
+        # 最近一次种子预读是否拿到磁力链；磁力链无法预读文件清单，但不应按普通下载失败冷却。
+        self._last_torrent_probe_was_magnet = False
         words = options["custom_words"]
         self.custom_words = words.splitlines() if words else None
 
@@ -403,6 +405,7 @@ class _BatchDownloadRun:
         torrent = context.torrent_info
         meta = context.meta_info
         assert meta is not None
+        self._last_torrent_probe_was_magnet = False
         logger.info(f"读取种子文件以核对集数：{torrent.title} ...")
         errors: List[str] = []
         content, _, files = self.owner.download_torrent(
@@ -423,6 +426,7 @@ class _BatchDownloadRun:
                 governance.report(context, "failed", "种子内容获取失败，未提交下载")
             return None
         if isinstance(content, str):
+            self._last_torrent_probe_was_magnet = True
             reason = "无法解析" if partial else "无法确定"
             logger.warn(f"{meta.org_string} 下载地址是磁力链，{reason}种子文件集数")
             return None
@@ -540,6 +544,22 @@ class _BatchDownloadRun:
                         f"{episode_rules.format_ranges(sorted(selected))}")
         return content, complete, selected
 
+    def _allow_uninspected_magnet_whole_season(
+            self, context: Context, media_key: str, season: int,
+    ) -> bool:
+        """
+        磁力链无法预读文件列表时，仅放行无离散集数标注且不要求完整覆盖校验的整季包。
+        """
+        if not self._last_torrent_probe_was_magnet:
+            return False
+        meta = context.meta_info
+        if meta is None or meta.episode_list:
+            return False
+        info = _selection.get_no_exist_media(self.no_exists, media_key, season)
+        if _selection.requires_complete_coverage(info):
+            return False
+        return True
+
     def _submit_whole_season(
             self, context: Context, media_key: str, seasons: List[int],
     ) -> bool:
@@ -551,10 +571,19 @@ class _BatchDownloadRun:
         if len(seasons) == 1:
             inspected = self._inspect_whole_season(context, media_key, seasons[0])
             if inspected is None:
-                return False
-            content, complete, selected = inspected
-            logger.info(f"开始下载 {context.torrent_info.title} ...")
-            outcome = self._submit(context, torrent_content=content, episodes=selected)
+                if not self._allow_uninspected_magnet_whole_season(
+                    context, media_key, seasons[0],
+                ):
+                    return False
+                logger.info(
+                    f"{context.torrent_info.title} 为磁力链且无法预读文件列表，"
+                    "按整季资源直接提交下载器 ..."
+                )
+                outcome = self._submit(context, by_keyword=False)
+            else:
+                content, complete, selected = inspected
+                logger.info(f"开始下载 {context.torrent_info.title} ...")
+                outcome = self._submit(context, torrent_content=content, episodes=selected)
         else:
             logger.info(f"开始下载 {context.torrent_info.title} ...")
             outcome = self._submit(context, by_keyword=False)
