@@ -456,3 +456,22 @@ def test_duplicate_preview_references_latest_live_output_after_eviction():
         assert any(identifier in last.content for identifier in output._results), (last.content, list(output._results))
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('metadata', [{'stop_reason': 'max_tokens'}, {'finish_reason': 'length'}])
+def test_output_truncation_retries_then_reports_partial(metadata):
+    """
+    输出因 max_tokens/length 截断且无工具调用时，先有界续写，耗尽后明确标注部分完成而非静默结束。
+    """
+    async def scenario():
+        truncated = AIMessage(content='', response_metadata=metadata)
+        middleware = ToolGuardrailsMiddleware(context(unattended=False))
+        model = GuardModel(responses=[truncated, truncated, truncated])
+        graph = create_agent(model=model, tools=[], middleware=[middleware])
+        result = await graph.ainvoke({'messages': [HumanMessage(content='分析问题')]})
+        final = result['messages'][-1]
+        assert final.additional_kwargs[TURN_STATUS_KEY] == 'partial'
+        assert final.additional_kwargs[GUARDRAIL_KEY] == {'code': 'output_truncated', 'count': 2}
+        assert 'max_tokens' in final.content
+
+    asyncio.run(scenario())

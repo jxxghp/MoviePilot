@@ -47,6 +47,22 @@ _BROWSER_ALIASES = {'goto': 'browser_navigate', 'open_tab': 'browser_navigate', 
                     'get_content': 'browser_snapshot', 'screenshot': 'browser_get_images', 'wait': 'process_manage'}
 
 
+TRUNCATION_NUDGE = '上一条回复因达到最大输出长度（max_tokens）被截断。请直接给出简洁的下一步工具调用或最终答复，不要重复长思考。'
+
+
+def _hit_output_token_limit(message: AIMessage) -> bool:
+    """
+    识别 Anthropic stop_reason='max_tokens' 或 OpenAI finish_reason='length' 输出截断。
+    """
+    metadata = getattr(message, 'response_metadata', None)
+    if not isinstance(metadata, Mapping):
+        return False
+    return (
+        str(metadata.get('stop_reason') or '').strip().lower() == 'max_tokens'
+        or str(metadata.get('finish_reason') or '').strip().lower() == 'length'
+    )
+
+
 @dataclass
 class CallObservation:
     """
@@ -198,7 +214,12 @@ class ToolGuardrailsMiddleware(AgentMiddleware):
         message = messages[-1]
         for call in message.tool_calls:
             self.pending[cast(str, call['id'])] = CallObservation(call['name'], dict(call.get('args') or {}), None, ExecutionOutcome.UNKNOWN)
-        continuation = None if message.tool_calls or not self._run().has_tools else self._continue(messages, message)
+        truncated = _hit_output_token_limit(message)
+        continuation = (
+            None
+            if message.tool_calls or (not self._run().has_tools and not truncated)
+            else self._continue(messages, message, truncated=truncated)
+        )
         if continuation:
             if continuation.get('jump_to') != 'model':
                 self.release(self._scope())
@@ -207,7 +228,7 @@ class ToolGuardrailsMiddleware(AgentMiddleware):
             self.release(self._scope())
         return {'messages': updates} if updates else None
 
-    def _continue(self, messages: list[Any], message: AIMessage) -> dict[str, Any] | None:
+    def _continue(self, messages: list[Any], message: AIMessage, *, truncated: bool = False) -> dict[str, Any] | None:
         """
         合成提示不进入真实用户历史；预算耗尽仍报告部分完成，不伪造工具成果。
         """
@@ -223,16 +244,23 @@ class ToolGuardrailsMiddleware(AgentMiddleware):
         stalled = trailing_continue_intent(text)
         fragment = run.codex_mode and tool_results > 0 and degenerate_final(text, user_text)
         ack = run.codex_mode and intermediate_ack(text, user_text, tool_results=sum(isinstance(item, ToolMessage) for item in messages))
-        if not (stalled or fragment or ack):
+        if not (truncated or stalled or fragment or ack):
             return None
         if run.continuations >= 2:
+            if truncated and not (stalled or fragment or ack):
+                reason = '模型输出达到 max_tokens 上限被截断。\n'
+                code = 'output_truncated'
+            else:
+                reason = '模型仍只描述下一步，未给出完成结果。\n'
+                code = 'continuation_exhausted'
             return {'messages': [message.model_copy(update={
-                'content': GUARDRAIL_REPLY_PREFIX + '模型仍只描述下一步，未给出完成结果。\n' + text,
+                'content': GUARDRAIL_REPLY_PREFIX + reason + text,
                 'additional_kwargs': {**message.additional_kwargs, TURN_STATUS_KEY: 'partial',
-                                      GUARDRAIL_KEY: {'code': 'continuation_exhausted', 'count': 2}},
+                                      GUARDRAIL_KEY: {'code': code, 'count': 2}},
             })]}
         run.continuations += 1
-        nudge = HumanMessage(content=FRAGMENT_NUDGE if fragment and not stalled else CONTINUATION_NUDGE,
+        nudge_text = TRUNCATION_NUDGE if truncated else (FRAGMENT_NUDGE if fragment and not stalled else CONTINUATION_NUDGE)
+        nudge = HumanMessage(content=nudge_text,
                              additional_kwargs={TOOL_OBSERVATION_MARKER: True})
         return {'messages': [nudge], 'jump_to': 'model'}
 
