@@ -659,7 +659,7 @@ def test_get_completed_torrents_includes_finished_stopped_tasks():
     torrents = downloader.get_completed_torrents()
 
     assert [torrent["hash"] for torrent in torrents] == ["hash-stalled-up", "hash-stopped-up"]
-    fake_client.torrents_info.assert_called_once_with(torrent_hashes=None, status_filter="completed")
+    fake_client.torrents_info.assert_called_once_with(torrent_hashes=None, status_filter="completed", limit=500, offset=0)
 
 
 def test_list_torrents_include_all_tags_removes_builtin_tag_filter():

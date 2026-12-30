@@ -234,7 +234,7 @@ class RtorrentModule(_DownloaderModuleBase[Rtorrent]):
         """
         if not expected_hashes:
             return None, False
-        torrents, error = server.get_torrents()
+        torrents, error = server.get_torrents(ids=list(expected_hashes))
         if error:
             return None, True
         try:
@@ -598,7 +598,7 @@ class RtorrentModule(_DownloaderModuleBase[Rtorrent]):
             # 获取已完成且未整理的
             for name, server in servers.items():
                 torrents = (
-                    server.get_completed_torrents(tags=query_tags) or []
+                    server.get_completed_torrents(tags=query_tags, transfer=True) or []
                 )
                 try:
                     for torrent_info in torrents:

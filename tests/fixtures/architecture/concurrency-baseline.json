@@ -70,7 +70,9 @@
   },
   "app/adapters/system/plugin/package.py:app.runtime.execution.run_in_threadpool_to_completion": {
     "owners": {
+      "PluginPackageManager.__async_download_files": 1,
       "PluginPackageManager.__async_install_dependencies_if_required": 1,
+      "PluginPackageManager.__async_install_from_release": 1,
       "PluginPackageManager.__async_swap_staged_plugin_content": 1,
       "PluginPackageManager.async_activate_persistent_backup": 1,
       "PluginPackageManager.async_checkpoint": 1,
@@ -86,12 +88,6 @@
       "PluginPackageManager.async_stage_persistent_backup": 1
     },
     "target": "app.runtime.execution.run_in_threadpool_to_completion"
-  },
-  "app/adapters/system/plugin/package.py:asyncio.to_thread": {
-    "owners": {
-      "PluginPackageManager.__async_install_from_release": 1
-    },
-    "target": "asyncio.to_thread"
   },
   "app/api/endpoints/dashboard.py:app.runtime.execution.run_in_threadpool": {
     "owners": {
@@ -257,6 +253,13 @@
       "AcoustIdModule.async_identify_music_by_fingerprint": 1
     },
     "target": "app.runtime.execution.run_in_threadpool"
+  },
+  "app/modules/anilist/anilist.py:app.runtime.execution.run_in_threadpool_to_completion": {
+    "owners": {
+      "AniListApi._async_translation_map": 1,
+      "AniListApi._download_translations": 4
+    },
+    "target": "app.runtime.execution.run_in_threadpool_to_completion"
   },
   "app/modules/discord/discord.py:app.runtime.execution.run_in_threadpool": {
     "owners": {

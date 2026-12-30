@@ -26,7 +26,7 @@ def test_invalid_official_payload_does_not_download_translations(asynchronous: b
     client = AniListApi()
     transport = Mock()
     transport.post_res = request
-    transport.get_json = AsyncMock() if asynchronous else Mock()
+    transport.get_stream = AsyncMock() if asynchronous else Mock()
     if asynchronous:
         client._async_request = transport
         result = asyncio.run(client._async_invoke("query", {"id": 12}))
@@ -35,7 +35,7 @@ def test_invalid_official_payload_does_not_download_translations(asynchronous: b
         result = client._invoke("query", {"id": 12})
     assert result is None
     request.assert_called_once_with(client._official_url, json={"query": "query", "variables": {"id": 12}})
-    transport.get_json.assert_not_called()
+    transport.get_stream.assert_not_called()
 
 
 @pytest.mark.parametrize("payload", [{}, {"Media": None}, {"Page": {"media": []}}])

@@ -10,6 +10,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import partial, wraps
 from typing import Any, Callable, Iterator, Mapping, Optional, ParamSpec, Sequence, TypeVar, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -657,6 +658,17 @@ def _storage_reference_view(value: Any, aliases: set[str], reference: str, *, st
     return value
 
 
+@dataclass(slots=True)
+class SnapshotOutput:
+    """
+    仅用于监控与内置存储之间的逐条写入。第三方仍收到上次快照字典。
+    """
+
+    write: Callable[[str, Any], None]
+    retain: Callable[[str], None]
+    previous: Callable[[], dict[str, Any] | None]
+
+
 class StorageModuleCallPolicy:
     """
     给旧插件提供首实例的类型视图，后续实例只交给明确支持实例的插件或绑定适配器。
@@ -771,6 +783,9 @@ class StorageModuleCallPolicy:
             key: reference if key == "storage" else _storage_reference_view(value, aliases, reference)
             for key, value in kwargs.items()
         }
+
+        if method == "snapshot_storage" and isinstance(output := kwargs.get("previous_snapshot"), SnapshotOutput):
+            call_kwargs["previous_snapshot"] = output.previous()
 
         def project_result(value: Any) -> Any:
             """

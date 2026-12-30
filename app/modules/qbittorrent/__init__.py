@@ -765,7 +765,7 @@ class QbittorrentModule(_DownloaderModuleBase[Qbittorrent]):
         elif query_status == TorrentQueryStatus.TRANSFER:
             # 获取已完成且未整理的
             for name, server in servers.items():
-                torrents = server.get_completed_torrents(tags=query_tags) or []
+                torrents = server.get_completed_torrents(tags=query_tags, transfer=True) or []
                 try:
                     for torrent_info in torrents:
                         tags = torrent_info.get("tags") or []

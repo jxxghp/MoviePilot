@@ -296,6 +296,19 @@ policy).
   `scripts/architecture/concurrency.py` tracks lexical-owner baselines for
   threads, processes, executors and async task spawns so unmanaged concurrency
   primitives cannot be added silently.
+- Short-lived jobs share admission, cancellation and shutdown in
+  `runtime/workers/`. `adapters/system/workers/` owns process I/O, protocol
+  and temporary directories. `startup/composition/workers/entry.py` selects
+  only registered handlers and imports them after the handshake. Each job
+  exits before the host validates and publishes its files. AniList keeps HTTP in the
+  host and uses the managed completion helper for asynchronous file I/O
+  and cancellable index builds under the shared snapshot lock. Remote
+  monitoring keeps account access, directory enumeration and dispatch in
+  the host. Only local snapshot migration and full rebuilding run in a
+  worker. Incremental updates use one SQLite transaction per storage.
+- Plugin download staging uses the managed completion helper for copying
+  raw files and extracting releases. Cancellation must finish the current
+  file operation before the installation owner can remove its workspace.
 
 ## Permitted Call Directions
 

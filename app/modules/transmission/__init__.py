@@ -618,7 +618,7 @@ class TransmissionModule(_DownloaderModuleBase[Transmission]):
         elif query_status == TorrentQueryStatus.TRANSFER:
             # 获取已完成且未整理的
             for name, server in servers.items():
-                torrents = server.get_completed_torrents(tags=query_tags) or []
+                torrents = server.get_completed_torrents(tags=query_tags, transfer=True) or []
                 try:
                     for torrent_info in torrents:
                         # 含"已整理"tag的不处理
