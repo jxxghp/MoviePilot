@@ -3488,3 +3488,279 @@ def test_local_scan_returns_memory_after_scope(standalone: SimpleNamespace, monk
             with pytest.raises(OSError, match="failed"):
                 standalone.chain.sync_local()
     assert scopes == [None]
+
+
+@pytest.fixture
+def worker_queue(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch):
+    """
+    为隔离数据库装配宿主实际使用的独立索引入口，不启动调度器。
+    """
+    from app.application import localrefresh
+    from app.startup.composition.localindex import execute_local_index
+
+    chain = standalone.chain
+    queue = localrefresh.LocalRefreshQueue(chain.refresh_local_paths, files.settings_present, chain.sync_local,
+                                           execute=execute_local_index, restore=chain.media_server_repository.local_snapshot)
+    monkeypatch.setattr(localrefresh, "_queue", queue)
+    yield queue
+    queue.close()
+
+
+def test_worker_publishes_after_exit(standalone: SimpleNamespace, worker_queue, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    完整、增量和定时刷新使用独立进程。在父进程提交时扫描器已经退出，旧代仍可读。
+    """
+    from app.adapters.system import indexworker
+
+    state = standalone
+    chain = state.chain
+    processes = []
+    start = indexworker.subprocess.Popen
+
+    def spawn(*args, **kwargs):
+        """
+        记录真实进程供写入前检查。
+        """
+        process = start(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(indexworker.subprocess, "Popen", spawn)
+    monkeypatch.setattr(library.LocalCatalog, "prepare_batches", Mock(side_effect=AssertionError("主进程构建了卡片")))
+    assert chain.sync_local(recheck_metadata=True) == (2, 0)
+    folder = files.library_settings({}).folders[0]
+    index = library._folder_index(folder)
+    assert index._pages is None
+    old, status = index.current(None)
+    assert status is None and [row.title for row in old.items.values()] == ["电影甲"]
+    repo = chain.media_server_repository
+    previous = repo.local_generations()
+    publish = repo.replace_local
+
+    def check_commit(*args, **kwargs):
+        """
+        旧读者直至事务发布前仍可使用旧代。
+        """
+        assert processes[-1].returncode == 0
+        assert index.current(None)[0].items == old.items
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "replace_local", check_commit)
+    target = state.root / "Film.nfo"
+    target.write_text("<movie><title>新名字</title><tmdbid>91</tmdbid></movie>")
+    chain.refresh_local_paths({target})
+    assert worker_queue.status.state == "complete"
+    assert [row.title for row in index.current(None)[0].items.values()] == ["新名字"]
+    assert [row.title for row in old.items.values()] == ["电影甲"]
+    assert repo.local_generations()["a"] != previous["a"]
+    assert repo.local_generations()["b"] == previous["b"]
+    assert chain.sync_local(scheduled=True) == (0, 0)
+    assert len({process.pid for process in processes}) == 3
+    assert all(process.returncode == 0 for process in processes)
+    assert not list(state.config.parent.glob("index-*"))
+
+
+@pytest.mark.parametrize("fault", ["stop", "exit", "config", "offline", "commit", "generation", "truncate"])
+def test_worker_discards_incomplete_scan(standalone: SimpleNamespace, worker_queue,
+                                        monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    """
+    中止、异常退出、配置或挂载变化、代号冲突和临时文件缺失均不得发布候选。
+    """
+    from sqlalchemy import event
+
+    from app.adapters.system import indexworker
+    from app.db.models.mediaserver import LocalIndexState, LocalMediaEntry
+
+    state = standalone
+    chain = state.chain
+    assert chain.sync_local() == (2, 0)
+    folder = files.library_settings({}).folders[0]
+    index = library._folder_index(folder)
+    assert index.current(None)[0]
+    previous = chain.media_server_repository.local_generations()
+    (state.root / "Another.mp4").touch()
+    processes = []
+    start = indexworker.subprocess.Popen
+    run = indexworker.run_worker
+
+    def spawn(*args, **kwargs):
+        """
+        通过真实进程模拟启动后立即异常退出或用户停止。
+        """
+        process = start(*args, **kwargs)
+        processes.append(process)
+        if fault == "exit":
+            process.kill()
+        if fault == "stop":
+            worker_queue.stop_scan()
+        return process
+
+    def intervene(request, *args):
+        """
+        仅在子进程完成后注入冲突，避免测试依赖进度上报的精确时机。
+        """
+        result = run(request, *args)
+        if fault == "config":
+            state.config.write_text(state.config.read_text() + " ")
+        elif fault == "offline":
+            state.root.rename(state.root.with_name("removed"))
+        elif fault == "generation":
+            with state.sessions.begin() as db:
+                db.query(LocalIndexState).filter_by(library="a").one().generation = "next"
+            previous["a"] = "next"
+        elif fault == "truncate":
+            (Path(request["root"]) / "0.entries").write_bytes(b"")
+        return result
+
+    def stop_during_commit(_connection, _cursor, statement, _parameters, _context, _many):
+        """
+        已进入投影写入阶段才停止，验证工作单元会整体回滚。
+        """
+        if fault == "commit" and statement.startswith("INSERT INTO mediaserveritem"):
+            worker_queue.stop_scan()
+
+    monkeypatch.setattr(indexworker.subprocess, "Popen", spawn)
+    monkeypatch.setattr(indexworker, "run_worker", intervene)
+    with state.sessions() as db:
+        engine = db.get_bind()
+    event.listen(engine, "before_cursor_execute", stop_during_commit)
+    try:
+        if fault in ("stop", "commit"):
+            assert chain.sync_local("a") is None
+            assert worker_queue.status.state == "stopped"
+        else:
+            with pytest.raises((mediaserver.MediaServerQueryError, OSError, ValueError)):
+                chain.sync_local("a")
+            assert worker_queue.status.state == "failed"
+    finally:
+        event.remove(engine, "before_cursor_execute", stop_during_commit)
+    assert processes and processes[0].returncode is not None
+    assert chain.media_server_repository.local_generations() == previous
+    assert not list(state.config.parent.glob("index-*"))
+    with state.sessions() as db:
+        assert db.query(LocalMediaEntry).filter_by(library="a").count() == 1
+        assert db.query(MediaServerItem).filter_by(library="a").one().title == "电影甲"
+    if fault != "offline":
+        assert [row.title for row in index.current(None)[0].items.values()] == ["电影甲"]
+        if fault not in ("stop", "exit"):
+            assert not index.confirmed_pages(index._pages)
+
+
+def test_worker_cloud_reader_and_offline_group(stored_library: SimpleNamespace, worker_queue) -> None:
+    """
+    网盘复用宿主会话，描述文件由独立进程解析。同组合并库掉线时两库都保留旧数据。
+    """
+    state = stored_library
+    state.config.write_text(json.dumps([dict(id=key, name=key, root=str(state.root), storage=key,
+                                            storage_type=kind, merge_group="group", users=[7])
+                                       for key, kind in (("cloud-b", "u115"), ("cloud-c", "alipan"))]))
+    assert state.chain.sync_local("cloud-b") == (3, 0)
+    with state.sessions() as db:
+        assert {row.title for row in db.query(MediaServerItem)} == {"cloud-b", "cloud-c", "Serie"}
+    previous = state.chain.media_server_repository.local_generations()
+    state.data["cloud-c"][state.root / "Added.mp4"] = b"video"
+    state.offline.add("cloud-b")
+    assert state.chain.sync_local("cloud-c") == (0, 0)
+    assert "跳过 2 个分库" in worker_queue.status.message
+    assert state.chain.media_server_repository.local_generations() == previous
+
+
+def test_worker_prepares_smb_without_database(stored_library: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                             tmp_path: Path) -> None:
+    """
+    独立入口只用传入的 SMB 实例准备候选。即使提供方输出普通日志也不会混入回执或写入数据库。
+    """
+    import runpy
+    import sys
+    from io import BytesIO
+
+    from pydantic_core import to_json
+
+    from app.adapters.system import readonlystorage
+    from app.application.storage import StorageHelper
+    from app.modules.filemanager.storages import smb
+    from app.startup.composition import localindex
+
+    state = stored_library
+    account = state.accounts[0]
+    previous = StorageHelper.get_storagies()
+    share = Mock(get_item_strict=lambda path: state.reader.get_file_item_strict(account.id, path),
+                 list_strict=state.reader.list_files_strict, open_file_stream=state.reader.open_file_stream)
+    monkeypatch.setattr(smb, "SMB", Mock(return_value=share))
+    reader = localindex._ShareReader()
+    assert reader.supports_file_stream(account.id)
+    assert reader.get_file_stream_url(None) is None
+    with pytest.raises(OSError):
+        reader._share(None)
+    # 不替换测试宿主的全局运行时工厂。检查子进程向每个端口提供的绑定。
+    for owner, method in ((localindex, "configure_runtime_setting_provider"), (localindex, "configure_platform_cache"),
+                          (localindex, "configure_storage_reader"), (localindex, "configure_recognition_runtime"),
+                          (localindex.customization, "configure_customization_provider"),
+                          (localindex.variant, "configure_content_variant_provider"),
+                          (localindex.releasegroup, "configure_release_groups_provider"),
+                          (localindex.words, "configure_custom_words_provider")):
+        monkeypatch.setattr(owner, method, Mock())
+
+    monkeypatch.setattr(readonlystorage, "_reader", lambda: reader)
+    request = dict(root=str(tmp_path), settings=localindex._settings(), accounts=[account],
+                   revision=files.library_settings({}).revision, library_id=state.folders[account.id].id,
+                   incremental=False, recheck_metadata=True, paths=[], expected={}, committed={})
+    output = tmp_path / "response"
+    with output.open("wb") as pipe, monkeypatch.context() as streams:
+        streams.setattr(sys, "stdout", pipe)
+        streams.setattr(sys, "stdin", SimpleNamespace(buffer=BytesIO(to_json(request) + b"\n")))
+        streams.setattr(sys, "path", list(sys.path))
+        streams.setattr(sys, "argv", ["MoviePilot", "--local-index-worker"])
+        with pytest.raises(SystemExit) as exit_status:
+            runpy.run_path(str(Path(library.__file__).parents[2] / "main.py"), run_name="__main__")
+        assert exit_status.value.code == 0
+    assert localindex.configure_storage_reader.call_args.args[1]() == [account]
+    assert localindex.configure_runtime_setting_provider.call_args.args[0]("CONFIG_PATH") == str(tmp_path)
+    messages = [json.loads(line) for line in output.read_bytes().splitlines()]
+    assert messages[0]["progress"]["value"] == 0
+    candidate = localindex._candidate(tmp_path, messages[-1]["result"])
+    assert {item.title for item in candidate.items} == {"nas-a", "Serie"}
+    assert state.chain.media_server_repository.local_generations() == {}
+    assert StorageHelper.get_storagies() == previous
+
+
+def test_worker_proxy_checks_read_boundaries(stored_library: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    仅代理当前库的根、直接子目录与长度受限的 NFO。拒绝越界路径和读取影片。
+    """
+    import sys
+    from io import BytesIO
+
+    from app.adapters.system import indexworker
+
+    state = stored_library
+    directory = state.folders["cloud-b"].remote
+    output = BytesIO()
+    proxy = indexworker.ProxyDirectory(directory, "cloud-b", output)
+
+    def respond(_output, message):
+        """
+        通过宿主只读适配器回送序列化的响应。
+        """
+        reply = indexworker.read_storage({"cloud-b": directory}, message["read"])
+        data = BytesIO()
+        send(data, reply)
+        data.seek(0)
+        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=data))
+
+    send = indexworker.send_message
+    monkeypatch.setattr(indexworker, "send_message", respond)
+    with pytest.raises(OSError):
+        proxy.get(state.root.parent, directory=True)
+    root = proxy.get(state.root, directory=True)
+    items = {item.name: item for item in proxy.children(root)}
+    assert proxy.read_small(items["Film.nfo"], 1024) == state.data["cloud-b"][state.root / "Film.nfo"]
+    with pytest.raises(ValueError):
+        proxy.read_small(items["Film.nfo"], 1)
+    with pytest.raises(OSError):
+        proxy.read_small(items["Film.mp4"], 1024)
+    state.offline.add("cloud-b")
+    with pytest.raises(OSError):
+        proxy.children(items["TV"])
+    with pytest.raises(ValueError):
+        proxy.read_small(items["Film.nfo"].model_copy(update={"size": 2000000}), 1024)

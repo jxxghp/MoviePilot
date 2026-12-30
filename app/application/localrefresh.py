@@ -11,7 +11,13 @@ from time import monotonic
 from time import time as timestamp
 from typing import Optional
 
-from app.application.mediaserver import LibraryChangePath, LocalCandidateQuery, LocalIndexBatch
+from app.application.mediaserver import (
+    LibraryChangePath,
+    LocalCandidateQuery,
+    LocalIndexBatch,
+    MediaLibraryScope,
+    MediaServerRepository,
+)
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.runtime.thread import ThreadHelper
@@ -19,6 +25,10 @@ from app.schemas.exception import BusinessRejectedError
 from app.schemas.mediaserver import LocalScanStatus
 
 _MAX_PENDING_PATHS = 4096
+
+type LocalScanExecutor = Callable[
+    [MediaLibraryScope, MediaServerRepository, dict[str, str], Callable[..., None]], tuple[int, int, int]
+]
 
 
 class LocalScanStopped(BusinessRejectedError):
@@ -34,11 +44,13 @@ class LocalRefreshQueue:
 
     def __init__(self, refresh: Callable[[set[LibraryChangePath]], None], enabled: Callable[[], bool],
                  scan: Optional[Callable[[Optional[str]], object]] = None, *,
+                 execute: LocalScanExecutor | None = None,
                  restore: Optional[Callable[[str, str], Optional[LocalIndexBatch]]] = None,
                  candidates: Optional[Callable[[LocalCandidateQuery], Optional[dict[str, list[bytes]]]]] = None):
         """
         绑定当前生命周期的刷新入口及轻量配置探测，队列不保存用户身份或媒体对象。
         """
+        self.execute = execute
         self.restore = restore
         self.candidates = candidates
         self._refresh = refresh
@@ -369,3 +381,10 @@ def record_local_scan(status: LocalScanStatus) -> None:
     queue = _queue
     if queue:
         queue.status = status.model_copy(update={"updated_at": int(timestamp())})
+
+
+def local_scan_executor() -> LocalScanExecutor | None:
+    """
+    索引进程由当前宿主装配，独立嵌入调用可保留自己的模块和事务实现。
+    """
+    return _queue.execute if _queue else None

@@ -227,6 +227,7 @@ def configure_chain_runtime_context(
     from app.application.localrefresh import LocalRefreshQueue, configure_local_refresh
     from app.application.storage import StorageHelper
     from app.chain.storage import StorageChain
+    from app.startup.composition.localindex import execute_local_index
 
     configure_chain_runtime_context_provider(
         lambda: build_chain_runtime_context(
@@ -241,6 +242,7 @@ def configure_chain_runtime_context(
     configure_local_refresh(LocalRefreshQueue(
         lambda paths: MediaServerChain().refresh_local_paths(paths), settings_present,
         lambda library_id: MediaServerChain().sync_local(library_id, recheck_metadata=True),
+        execute=execute_local_index,
         restore=TransactionalMediaServerRepository(SessionFactory).local_snapshot,
         candidates=TransactionalMediaServerRepository(SessionFactory).local_candidates,
     ))

@@ -356,7 +356,7 @@ class LocalVersionRow(NamedTuple):
 @dataclass(slots=True)
 class LocalIndexBatch:
     """
-    仅在后台校准期间传递的单库关系快照。所有文件操作均在传入写事务之前完成。
+    仅在后台校准期间传递的单库关系快照。媒体目录读写均在传入写事务之前完成。
 
     :param library: 当前已复核的分库
     :param scope_key: 存储和配置的联合摘要
@@ -368,6 +368,7 @@ class LocalIndexBatch:
     :param base_fingerprint: 局部批次所用的原分库指纹，完整快照时为空
     :param removed_directories: 仅在局部批次中显式确认已删除的目录编号
     :param works: 局部批次需重新聚合的顶层作品编号
+    :param directory_rows: 子进程提交时按需顺序读取目录原始行，directories 只携带摘要
     """
 
     library: str
@@ -375,11 +376,12 @@ class LocalIndexBatch:
     fingerprint: str
     manifest: dict[str, Any]
     directories: dict[str, dict[str, Any]]
-    entries: list[LocalEntryRow]
-    versions: list[LocalVersionRow]
+    entries: Iterable[LocalEntryRow]
+    versions: Iterable[LocalVersionRow]
     base_fingerprint: str | None = None
     removed_directories: frozenset[str] = frozenset()
     works: frozenset[str] = frozenset()
+    directory_rows: Iterable[dict[str, Any]] | None = None
 
 
 class MediaServerRepository(Protocol):
@@ -460,9 +462,10 @@ class MediaServerRepository(Protocol):
         """
         ...
 
-    def replace_local(self, items: list[MediaServerSyncItem], libraries: Optional[set[str]],
+    def replace_local(self, items: Iterable[MediaServerSyncItem], libraries: Optional[set[str]],
                       revisions: dict[str, str], *, batches: Optional[list[LocalIndexBatch]] = None,
-                      expected: Optional[dict[str, str]] = None, incremental: bool = False) -> tuple[int, int]:
+                      expected: Optional[dict[str, str]] = None, incremental: bool = False,
+                      before_commit: Callable[[], None] | None = None) -> tuple[int, int]:
         """
         原子发布一次完整的本地目录快照，失败回滚且不修改外部缓存。
 
@@ -472,6 +475,7 @@ class MediaServerRepository(Protocol):
         :param batches: 与投影共同发布的分库快照
         :param expected: 启动扫描前的代号，已被其他写者替换时拒绝发布
         :param incremental: 允许使用同代关系计算兼容投影的受影响作品范围
+        :param before_commit: 当前事务提交前最后一次检查任务是否仍可发布
         :return: 有变化及过期删除的条目数
         """
         ...

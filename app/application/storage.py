@@ -472,6 +472,21 @@ class StorageSnapshot:
         return bound
 
 
+_scan_accounts: ContextVar[list[StorageConf] | None] = ContextVar("scan_accounts", default=None)
+
+
+@contextmanager
+def scan_storage_accounts(accounts: list[StorageConf]) -> Iterator[None]:
+    """
+    只在独立扫描进程内提供本批所需的实例快照，避免装配配置数据库或隐式取得其它账号。
+    """
+    token = _scan_accounts.set(accounts)
+    try:
+        yield
+    finally:
+        _scan_accounts.reset(token)
+
+
 class StorageHelper:
     """
     按实例 ID 或旧类型别名管理存储，所有写入只修改事务内的最新配置。
@@ -484,6 +499,8 @@ class StorageHelper:
 
         旧数据的确定性 ID 仅存在于返回视图，读取不会迁移或重写数据库。
         """
+        if (accounts := _scan_accounts.get()) is not None:
+            return accounts
         value = get_configured_system_config().get(SystemConfigKey.Storages)
         return [StorageConf(**item) for item in normalize_storage_configurations(value) or []]
 
