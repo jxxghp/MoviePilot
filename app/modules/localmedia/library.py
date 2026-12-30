@@ -19,7 +19,6 @@ from pydantic_core import from_json
 
 import app.schemas.mediaserver as media
 from app.adapters.cache.localmedia import IndexCache, LiveIndexCache
-from app.adapters.mediastream import _is_audio_path, _is_matching_subtitle
 from app.adapters.system import locallibrary as files
 from app.application.audio import AudioMetadataHelper
 from app.application.localrefresh import (
@@ -51,6 +50,7 @@ from app.application.mediaserver import (
 )
 from app.application.subscription.cards import LibraryCandidate
 from app.domain.context import MediaInfo, MusicInfo
+from app.domain.mediafiles import _is_audio_path, _is_matching_subtitle
 from app.domain.meta.metabase import MetaBase
 from app.domain.metainfo import MetaInfo, MetaInfoPath
 from app.domain.title import media_title_initial

@@ -2,18 +2,18 @@
 组合每次只执行一批的索引进程。扫描端不装配数据库、调度器、插件宿主或成员上下文。
 """
 
-import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from typing import Any, BinaryIO
+from typing import Any
 
 from pydantic import TypeAdapter
-from pydantic_core import from_json
 
 from app.adapters.cache.backends import configure_platform_cache
 from app.adapters.system import indexworker, locallibrary
 from app.adapters.system.readonlystorage import StorageDirectory, configure_storage_reader, storage_account
+from app.adapters.system.workers import runner
+from app.adapters.system.workers.process import workspace
+from app.adapters.system.workers.protocol import Channel
 from app.application.localindex import LocalIndexCandidate, prepare_local_index
 from app.application.localrefresh import LocalScanStopped, is_local_scan_stopped
 from app.application.mediaserver import (
@@ -32,6 +32,7 @@ from app.application.storage import scan_storage_accounts
 from app.domain.meta import customization, releasegroup, variant, words
 from app.domain.meta.runtime import configure_recognition_runtime, get_audio_extensions, get_media_extensions
 from app.runtime.settings import configure_runtime_setting_provider, get_runtime_setting
+from app.runtime.workers.manager import WorkerSpec
 from app.schemas.file import FileItem
 from app.schemas.system import StorageConf
 
@@ -50,10 +51,13 @@ def _write_candidate(root: Path, candidate: LocalIndexCandidate, staged: dict[st
     """
     batches = []
     for batch in candidate.batches:
+        files = staged[batch.library]
+        number = files["number"]
         batches.append(dict(
             library=batch.library, scope_key=batch.scope_key, fingerprint=batch.fingerprint, manifest=batch.manifest,
-            base_fingerprint=batch.base_fingerprint, removed_directories=batch.removed_directories, works=batch.works,
-            **staged[batch.library],
+            base_fingerprint=batch.base_fingerprint,
+            removed_directories=indexworker.write_rows(root / f"{number}.removed", batch.removed_directories),
+            works=indexworker.write_rows(root / f"{number}.works", batch.works), **files,
         ))
     return dict(revisions=candidate.revisions, reused=candidate.reused, selected=candidate.selected,
                 incremental=candidate.incremental, skipped=candidate.skipped, batches=batches,
@@ -81,8 +85,10 @@ def _candidate(root: Path, data: dict[str, Any]) -> LocalIndexCandidate:
         digests = rows(root / f"{number}.digests", batch["digests"], tuple, _check)
         batches.append(LocalIndexBatch(
             library=batch["library"], scope_key=batch["scope_key"], fingerprint=batch["fingerprint"], manifest=batch["manifest"],
-            base_fingerprint=batch["base_fingerprint"], removed_directories=frozenset(batch["removed_directories"]),
-            works=frozenset(batch["works"]), directories={key: {"digest": digest} for key, digest in digests},
+            base_fingerprint=batch["base_fingerprint"],
+            removed_directories=frozenset(rows(root / f"{number}.removed", batch["removed_directories"], str, _check)),
+            works=frozenset(rows(root / f"{number}.works", batch["works"], str, _check)),
+            directories={key: {"digest": digest} for key, digest in digests},
             directory_rows=rows(root / f"{number}.directories", batch["directories"], _directory, _check),
             entries=rows(root / f"{number}.entries", batch["entries"], TypeAdapter(LocalEntryRow).validate_python, _check),
             versions=rows(root / f"{number}.versions", batch["versions"], TypeAdapter(LocalVersionRow).validate_python, _check),
@@ -137,12 +143,13 @@ def execute_local_index(scope: MediaLibraryScope, repository: MediaServerReposit
     catalog.begin_scan()
     committed = repository.local_revisions(expected)
     paths = [("local", str(entry)) if isinstance(entry, Path) else (entry[0], str(entry[1])) for entry in scope.changed_paths]
-    with TemporaryDirectory(prefix="index-", dir=settings["CONFIG_PATH"]) as temporary:
-        request = dict(root=temporary, settings=settings, accounts=list(accounts.values()), revision=catalog.revision,
+    with workspace(Path(settings["CONFIG_PATH"]), "index-") as temporary:
+        request = dict(root=str(temporary), settings=settings, accounts=list(accounts.values()), revision=catalog.revision,
                        library_id=scope.library_id, incremental=scope.incremental, recheck_metadata=scope.recheck_metadata,
                        paths=paths, expected=expected, committed=committed)
         try:
-            data = indexworker.run_worker(request, _check, progress, lambda query: indexworker.read_storage(proxies, query))
+            data = runner.run(WorkerSpec("localmedia.index", heavy=True), request, check=_check, progress=progress,
+                              handler=lambda query: indexworker.read_storage(proxies, query, temporary))
             result = _candidate(Path(temporary), data)
             receipts = data["receipts"]
             if receipts.keys() != result.revisions.keys() | result.reused.keys():
@@ -247,7 +254,7 @@ def _configure(settings: dict[str, Any], accounts: list[StorageConf]) -> None:
     words.configure_custom_words_provider(lambda: settings["words"])
 
 
-def _scan(request: dict[str, Any], output: BinaryIO) -> None:
+def _scan(request: dict[str, Any], output: Channel) -> dict[str, Any]:
     """
     执行一次后台校准，写出候选后只通过管道返回摘要。
     """
@@ -257,7 +264,7 @@ def _scan(request: dict[str, Any], output: BinaryIO) -> None:
         """
         将管理员可见的进度交给宿主队列。
         """
-        indexworker.send_message(output, {"progress": dict(value=value, text=text)})
+        output.send("progress", dict(value=value, text=text))
 
     scope = current_library_scope()
     if not scope or not scope.background:
@@ -284,7 +291,7 @@ def _scan(request: dict[str, Any], output: BinaryIO) -> None:
             try:
                 tree = locallibrary.folder_tree(folder)
                 if isinstance(tree, locallibrary.StorageTree) and tree.directory.kind != "smb":
-                    tree.directory = indexworker.ProxyDirectory(tree.directory, folder.id, output)
+                    tree.directory = indexworker.ProxyDirectory(tree.directory, folder.id, output, root)
                     proxies.append(tree)
             except OSError:
                 continue
@@ -292,32 +299,18 @@ def _scan(request: dict[str, Any], output: BinaryIO) -> None:
                                     lambda: catalog.view.libraries(), lambda key: catalog.items(key, 0, -1))
     data = _write_candidate(root, candidate, staged)
     data["receipts"] = catalog.scan_receipts(candidate.revisions, candidate.reused)
-    indexworker.send_message(output, {"result": data})
+    return data
 
 
-def worker_main() -> int:
+def build(request: dict[str, Any], output: Channel) -> dict[str, Any]:
     """
-    子进程专用入口。隔离标准输出，避免普通日志混入控制管道或泄露存储路径。
+    仅在媒体库子进程绑定本轮配置和授权范围，退出前关闭存储上下文。
     """
-    import os
-
-    with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as output:
-        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-        try:
-            request = from_json(sys.stdin.buffer.readline(), cache_strings=False)
-            accounts = [StorageConf.model_validate(row) for row in request["accounts"]]
-            _configure(request["settings"], accounts)
-            changed = frozenset(library_change_path(storage, Path(path)) for storage, path in request["paths"])
-            with scan_storage_accounts(accounts), media_library_scope(
-                background=True, refresh=True, library_id=request["library_id"], incremental=request["incremental"],
-                recheck_metadata=request["recheck_metadata"], changed_paths=changed,
-            ):
-                _scan(request, output)
-        except Exception as exc:
-            indexworker.send_message(output, {"error": type(exc).__name__})
-            return 1
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(worker_main())
+    accounts = [StorageConf.model_validate(row) for row in request["accounts"]]
+    _configure(request["settings"], accounts)
+    changed = frozenset(library_change_path(storage, Path(path)) for storage, path in request["paths"])
+    with scan_storage_accounts(accounts), media_library_scope(
+        background=True, refresh=True, library_id=request["library_id"], incremental=request["incremental"],
+        recheck_metadata=request["recheck_metadata"], changed_paths=changed,
+    ):
+        return _scan(request, output)

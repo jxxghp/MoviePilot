@@ -5,7 +5,7 @@
 import pytest
 from langchain_core.messages import AIMessage
 
-from app.agent.llm.patches import openai, prompt_cache
+from app.agent.llm.patches import openai, promptcache
 from app.agent.llm.provider import LLMProviderManager
 from app.agent.middleware.usage import UsageMiddleware
 from app.agent.orchestrator import MoviePilotAgent
@@ -224,7 +224,7 @@ def test_prompt_cache_adapter_preserves_control_after_tool_binding() -> None:
             """
             return self.bind(tools=tools, **kwargs)
 
-    cached_model_cls = prompt_cache._with_prompt_cache_control(
+    cached_model_cls = promptcache._with_prompt_cache_control(
         FakeModel,
         {"type": "default"},
     )
@@ -239,7 +239,7 @@ def test_anthropic_cache_control_only_targets_official_endpoint() -> None:
     """
     Anthropic 原生缓存控制不得发送到第三方兼容端点。
     """
-    official = prompt_cache.uses_anthropic_cache(
+    official = promptcache.uses_anthropic_cache(
         provider="anthropic",
         runtime={
             "runtime": "anthropic_compatible",
@@ -247,7 +247,7 @@ def test_anthropic_cache_control_only_targets_official_endpoint() -> None:
         },
         prompt_cache_key="cache-key",
     )
-    compatible = prompt_cache.uses_anthropic_cache(
+    compatible = promptcache.uses_anthropic_cache(
         provider="minimax",
         runtime={
             "runtime": "anthropic_compatible",

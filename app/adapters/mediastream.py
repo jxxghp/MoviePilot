@@ -21,6 +21,9 @@ from fastapi.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from app.adapters.network.http import HttpTlsError, RequestUtils
+from app.domain.mediafiles import _AUDIO_EXTENSIONS as _AUDIO_EXTENSIONS
+from app.domain.mediafiles import _is_audio_path as _is_audio_path
+from app.domain.mediafiles import _is_matching_subtitle as _is_matching_subtitle
 from app.runtime.settings import get_runtime_setting
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.mediaserver import MediaServerSubtitleTrack as _SchemaMediaServerSubtitleTrack
@@ -62,13 +65,6 @@ _VIDEO_MIME_TYPES = {
     ".webm": "video/webm",
     ".wmv": "video/x-ms-wmv",
 }
-_AUDIO_EXTENSIONS = frozenset(
-    {
-        ".aac", ".ac3", ".aif", ".aifc", ".aiff", ".alac", ".amr", ".ape", ".caf", ".dff",
-        ".dsf", ".flac", ".m4a", ".m4b", ".m4p", ".mid", ".midi", ".mka", ".mp3", ".mpc",
-        ".oga", ".ogg", ".opus", ".pcm", ".tak", ".tta", ".wav", ".wma", ".wv",
-    }
-)
 _AUDIO_MIME_TYPES = {
     ".aac": "audio/aac",
     ".ac3": "audio/ac3",
@@ -532,32 +528,6 @@ def _stream_source(path: Path, configured_hosts: set[str]) -> tuple[str, Path | 
     return _resolve_strm_source(path, configured_hosts) if path.suffix.casefold() == ".strm" else ("file", path)
 
 
-def _is_matching_subtitle(video_path: Path, subtitle_path: Path) -> bool:
-    """
-    判断字幕是否与视频使用相同的基础文件名。
-
-    :param video_path: 视频或 STRM 文件路径
-    :param subtitle_path: 候选字幕文件路径
-    :return: 字幕名与视频名完全相同或仅附加语言/标记时返回 True
-    """
-    video_stem = video_path.stem.casefold()
-    subtitle_stem = subtitle_path.stem.casefold()
-    if subtitle_stem == video_stem:
-        return True
-    if not subtitle_stem.startswith(video_stem):
-        return False
-    suffix = subtitle_stem[len(video_stem) :]
-    if not suffix or suffix[0] not in "._-":
-        return False
-    parts = re.split(r"[._-]+", suffix[1:])
-    flags = {"cc", "forced", "hi", "sdh"}
-    return bool(
-        parts
-        and (re.fullmatch(r"[a-z]{2,3}", parts[0]) or parts[0] in flags)
-        and all(re.fullmatch(r"[a-z0-9]{2,8}", part) for part in parts[1:])
-    )
-
-
 def _subtitle_tracks(
     item_id: str,
     video_path: Path,
@@ -663,16 +633,6 @@ def _find_lyrics_path(audio_path: Path) -> Optional[Path]:
         ):
             return candidate
     return None
-
-
-def _is_audio_path(path: Path) -> bool:
-    """
-    根据媒体条目的扩展名判断其是否属于受支持的本地音频格式。
-
-    :param path: 媒体或 STRM 文件路径
-    :return: 扩展名属于音频集合时返回 True
-    """
-    return path.suffix.casefold() in _AUDIO_EXTENSIONS
 
 
 def _parse_range_header(range_header: Optional[str], size: int) -> tuple[int, int, int]:

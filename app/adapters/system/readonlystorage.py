@@ -145,15 +145,21 @@ class StorageDirectory:
             names.add(name)
         return sorted(items, key=lambda row: row.name or "")
 
+    def iter_children(self, parent: FileItem) -> Iterator[FileItem]:
+        """
+        默认复用提供方已校验的本层列表，跨进程目录可覆盖此入口逐行交付。
+        """
+        yield from self.children(parent)
+
     def read_small(self, item: FileItem, limit: int) -> bytes:
         """用公共存储流有界读取小文件，始终释放句柄，不把媒体文件下载到本机。"""
-        from app.adapters.mediastream import _configured_stream_hosts, read_stream_bytes
-
         if self._check(item, Path(item.path or "")).type != "file" or (item.size or 0) > limit:
             raise ValueError("文件类型错误或超出读取上限")
         reader = self.reader()
         direct = reader.get_file_stream_url(item)
         if direct:
+            from app.adapters.mediastream import _configured_stream_hosts, read_stream_bytes
+
             hosts = _configured_stream_hosts([], [storage_account(self.storage, self.kind)])
             data = read_stream_bytes(direct[0], direct[1], hosts, limit)
         else:

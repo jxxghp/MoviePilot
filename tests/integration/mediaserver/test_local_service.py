@@ -3510,12 +3510,12 @@ def test_worker_publishes_after_exit(standalone: SimpleNamespace, worker_queue, 
     """
     完整、增量和定时刷新使用独立进程。在父进程提交时扫描器已经退出，旧代仍可读。
     """
-    from app.adapters.system import indexworker
+    from app.adapters.system.workers import process as worker_process
 
     state = standalone
     chain = state.chain
     processes = []
-    start = indexworker.subprocess.Popen
+    start = worker_process.subprocess.Popen
 
     def spawn(*args, **kwargs):
         """
@@ -3525,7 +3525,7 @@ def test_worker_publishes_after_exit(standalone: SimpleNamespace, worker_queue, 
         processes.append(process)
         return process
 
-    monkeypatch.setattr(indexworker.subprocess, "Popen", spawn)
+    monkeypatch.setattr(worker_process.subprocess, "Popen", spawn)
     monkeypatch.setattr(library.LocalCatalog, "prepare_batches", Mock(side_effect=AssertionError("主进程构建了卡片")))
     assert chain.sync_local(recheck_metadata=True) == (2, 0)
     folder = files.library_settings({}).folders[0]
@@ -3568,7 +3568,7 @@ def test_worker_discards_incomplete_scan(standalone: SimpleNamespace, worker_que
     """
     from sqlalchemy import event
 
-    from app.adapters.system import indexworker
+    from app.adapters.system.workers import process as worker_process
     from app.db.models.mediaserver import LocalIndexState, LocalMediaEntry
 
     state = standalone
@@ -3580,8 +3580,10 @@ def test_worker_discards_incomplete_scan(standalone: SimpleNamespace, worker_que
     previous = chain.media_server_repository.local_generations()
     (state.root / "Another.mp4").touch()
     processes = []
-    start = indexworker.subprocess.Popen
-    run = indexworker.run_worker
+    start = worker_process.subprocess.Popen
+    from app.adapters.system.workers import runner
+
+    run = runner.run
 
     def spawn(*args, **kwargs):
         """
@@ -3595,11 +3597,11 @@ def test_worker_discards_incomplete_scan(standalone: SimpleNamespace, worker_que
             worker_queue.stop_scan()
         return process
 
-    def intervene(request, *args):
+    def intervene(spec, request, **kwargs):
         """
         仅在子进程完成后注入冲突，避免测试依赖进度上报的精确时机。
         """
-        result = run(request, *args)
+        result = run(spec, request, **kwargs)
         if fault == "config":
             state.config.write_text(state.config.read_text() + " ")
         elif fault == "offline":
@@ -3619,8 +3621,8 @@ def test_worker_discards_incomplete_scan(standalone: SimpleNamespace, worker_que
         if fault == "commit" and statement.startswith("INSERT INTO mediaserveritem"):
             worker_queue.stop_scan()
 
-    monkeypatch.setattr(indexworker.subprocess, "Popen", spawn)
-    monkeypatch.setattr(indexworker, "run_worker", intervene)
+    monkeypatch.setattr(worker_process.subprocess, "Popen", spawn)
+    monkeypatch.setattr(runner, "run", intervene)
     with state.sessions() as db:
         engine = db.get_bind()
     event.listen(engine, "before_cursor_execute", stop_during_commit)
@@ -3674,9 +3676,8 @@ def test_worker_prepares_smb_without_database(stored_library: SimpleNamespace, m
     import sys
     from io import BytesIO
 
-    from pydantic_core import to_json
-
     from app.adapters.system import readonlystorage
+    from app.adapters.system.workers.protocol import encode
     from app.application.storage import StorageHelper
     from app.modules.filemanager.storages import smb
     from app.startup.composition import localindex
@@ -3725,17 +3726,19 @@ def test_worker_prepares_smb_without_database(stored_library: SimpleNamespace, m
     output = tmp_path / "response"
     with output.open("wb") as pipe, monkeypatch.context() as streams:
         streams.setattr(sys, "stdout", pipe)
-        streams.setattr(sys, "stdin", SimpleNamespace(buffer=BytesIO(to_json(request) + b"\n")))
+        streams.setattr(sys, "stdin", SimpleNamespace(buffer=BytesIO(
+            encode("test", "start", dict(name="localmedia.index", request=request))
+        )))
         streams.setattr(sys, "path", list(sys.path))
-        streams.setattr(sys, "argv", ["MoviePilot", "--local-index-worker"])
+        streams.setattr(sys, "argv", ["MoviePilot", "--worker"])
         with pytest.raises(SystemExit) as exit_status:
             runpy.run_path(str(Path(library.__file__).parents[2] / "main.py"), run_name="__main__")
         assert exit_status.value.code == 0
     assert localindex.configure_storage_reader.call_args.args[1]() == [account]
     assert localindex.configure_runtime_setting_provider.call_args.args[0]("CONFIG_PATH") == str(tmp_path)
     messages = [json.loads(line) for line in output.read_bytes().splitlines()]
-    assert messages[0]["progress"]["value"] == 0
-    candidate = localindex._candidate(tmp_path, messages[-1]["result"])
+    assert messages[0]["type"] == "hello" and messages[1]["data"]["value"] == 0
+    candidate = localindex._candidate(tmp_path, messages[-1]["data"])
     assert {item.title for item in candidate.items} == {"nas-a", "Serie"}
     batch, = candidate.batches
     assert metadata == [batch.manifest]
@@ -3746,32 +3749,18 @@ def test_worker_prepares_smb_without_database(stored_library: SimpleNamespace, m
     assert StorageHelper.get_storagies() == previous
 
 
-def test_worker_proxy_checks_read_boundaries(stored_library: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_worker_proxy_checks_read_boundaries(stored_library: SimpleNamespace) -> None:
     """
     仅代理当前库的根、直接子目录与长度受限的 NFO。拒绝越界路径和读取影片。
     """
-    import sys
-    from io import BytesIO
-
     from app.adapters.system import indexworker
+    from app.adapters.system.workers.protocol import Channel
 
     state = stored_library
     directory = state.folders["cloud-b"].remote
-    output = BytesIO()
+    output = Mock(spec=Channel)
+    output.request.side_effect = lambda query: indexworker.read_storage({"cloud-b": directory}, query)
     proxy = indexworker.ProxyDirectory(directory, "cloud-b", output)
-
-    def respond(_output, message):
-        """
-        通过宿主只读适配器回送序列化的响应。
-        """
-        reply = indexworker.read_storage({"cloud-b": directory}, message["read"])
-        data = BytesIO()
-        send(data, reply)
-        data.seek(0)
-        monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=data))
-
-    send = indexworker.send_message
-    monkeypatch.setattr(indexworker, "send_message", respond)
     with pytest.raises(OSError):
         proxy.get(state.root.parent, directory=True)
     root = proxy.get(state.root, directory=True)
@@ -3786,3 +3775,43 @@ def test_worker_proxy_checks_read_boundaries(stored_library: SimpleNamespace, mo
         proxy.children(items["TV"])
     with pytest.raises(ValueError):
         proxy.read_small(items["Film.nfo"].model_copy(update={"size": 2000000}), 1024)
+
+
+@pytest.mark.parametrize("truncate", [False, True])
+def test_worker_large_directory_transfer(stored_library: SimpleNamespace, tmp_path: Path,
+                                         truncate: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    大目录按行交接，校验失败也删除中转文件，下一轮可以继续读取。
+    """
+    from app.adapters.system import indexworker
+    from app.adapters.system.workers.protocol import Channel
+    from app.schemas.file import FileItem
+
+    directory = stored_library.folders["cloud-b"].remote
+    children = [FileItem(name=str(number)) for number in range(300)]
+    monkeypatch.setattr(directory, "children", lambda _: children)
+    path = tmp_path / "children.jsonl"
+
+    def respond(query):
+        """
+        仅传递摘要，验证读取前被截短的清单会被拒绝。
+        """
+        result = indexworker.read_storage({"cloud-b": directory}, query, tmp_path)
+        assert set(result) == {"rows"} and path.exists()
+        if truncate:
+            path.write_bytes(b"")
+        return result
+
+    output = Mock(spec=Channel)
+    output.request.side_effect = respond
+    proxy = indexworker.ProxyDirectory(directory, "cloud-b", output, tmp_path)
+    if truncate:
+        with pytest.raises(OSError):
+            proxy.children(FileItem())
+    else:
+        rows = proxy.iter_children(FileItem())
+        assert next(rows) == children[0] and path.exists()
+        rows.close()
+        assert not path.exists()
+        assert proxy.children(FileItem()) == children
+    assert not path.exists()

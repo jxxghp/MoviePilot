@@ -39,8 +39,8 @@ def _prepare_direct_execution_import_path() -> None:
 
 _prepare_direct_execution_import_path()
 
-if __name__ == "__main__" and sys.argv[1:] == ["--local-index-worker"]:
-    from app.startup.composition.localindex import worker_main
+if __name__ == "__main__" and sys.argv[1:] == ["--worker"]:
+    from app.startup.composition.workers.entry import worker_main
 
     raise SystemExit(worker_main())
 

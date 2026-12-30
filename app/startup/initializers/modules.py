@@ -711,6 +711,8 @@ async def stop_modules() -> bool:
     """
     关闭模块服务，并返回全部资源 owner 是否收敛。
     """
+    from app.adapters.system.workers.runner import manager as worker_manager
+
     all_converged = True
 
     async def run_step(
@@ -744,6 +746,7 @@ async def stop_modules() -> bool:
             all_converged = False
         return converged
 
+    await run_step("短命子进程", worker_manager.stop, offload=True)
     await run_step("图片代理安全日志合并器", close_image_proxy_block_log_coalescer)
     await run_step(
         "模块",
@@ -825,6 +828,10 @@ async def _initialize_modules() -> HostRuntime:
     """
     构造模块服务并返回本次 lifespan 唯一的类型化 HostRuntime。
     """
+    from app.adapters.system.workers.runner import manager as worker_manager
+
+    if not worker_manager.reopen():
+        raise RuntimeError("上一应用生命周期的子进程尚未退出")
     if not ThreadHelper().reopen():
         raise RuntimeError("上一应用生命周期的共享线程池尚未收敛")
     configure_application_network_ports()

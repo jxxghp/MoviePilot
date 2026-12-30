@@ -14,6 +14,7 @@ from app.domain.context import MediaInfo
 from app.modules.anilist import AniListModule
 from app.modules.anilist import anilist as anilist_client
 from app.modules.anilist.anilist import AniListApi
+from tests.support.metadata.anilist import stream
 
 
 @pytest.fixture(autouse=True)
@@ -103,13 +104,13 @@ def test_anilist_client_queries_official_and_merges_chinese_dataset() -> None:
     client = AniListApi()
     client._request = Mock()
     client._request.post_res.return_value = official_response
-    client._request.get_json.return_value = [
+    client._request.get_stream = stream([
         {
             "id": 154587,
             "title": "葬送的芙莉莲",
             "synonyms": ["Frieren at the Funeral"],
         }
-    ]
+    ], False)
 
     result = client._invoke("query", {"page": 1})
 
@@ -121,7 +122,7 @@ def test_anilist_client_queries_official_and_merges_chinese_dataset() -> None:
     assert [call.args[0] for call in client._request.post_res.call_args_list] == [
         client._official_url,
     ]
-    client._request.get_json.assert_called_once_with(client._translations_url)
+    client._request.get_stream.assert_called_once_with(client._translations_url)
 
 
 def test_anilist_async_client_queries_official_without_real_network() -> None:
@@ -139,10 +140,10 @@ def test_anilist_async_client_queries_official_without_real_network() -> None:
     client._async_request.post_res = AsyncMock(
         return_value=official_response
     )
-    client._async_request.get_json = AsyncMock(
-        return_value=[
+    client._async_request.get_stream = stream(
+        [
             {"id": 154587, "title": "葬送的芙莉莲", "synonyms": []}
-        ]
+        ], True
     )
 
     result = asyncio.run(client._async_invoke("query", {"page": 1}))
@@ -151,7 +152,7 @@ def test_anilist_async_client_queries_official_without_real_network() -> None:
     assert [call.args[0] for call in client._async_request.post_res.call_args_list] == [
         client._official_url,
     ]
-    client._async_request.get_json.assert_awaited_once_with(client._translations_url)
+    client._async_request.get_stream.assert_called_once_with(client._translations_url)
 
 
 def test_anilist_current_season_maps_calendar_quarters() -> None:
