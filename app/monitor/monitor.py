@@ -110,7 +110,7 @@ class Monitor(ConfigReloadMixin, metaclass=SingletonClass):
             retry_abandoned_callback=self.__dispatcher_retry_abandoned,
         )
         # 快照存储
-        self._store = SnapshotStore()
+        self._store = SnapshotStore(cancel=self._work_stop_event)
         # 远程轮询监控
         self._poller = RemotePoller(store=self._store, dispatcher=self._dispatcher,
                                     alert_cb=self.__poller_alert)
@@ -298,7 +298,7 @@ class Monitor(ConfigReloadMixin, metaclass=SingletonClass):
                 return False
             # 远程目录监控 - 使用智能间隔
             # 先尝试加载已有快照获取文件数量
-            snapshot_data = self._store.load(storage)
+            snapshot_data = self._store.summary(storage)
             snapshot_is_current = bool(
                 snapshot_data and snapshot_data.get('version') == SnapshotStore.VERSION
             )

@@ -906,3 +906,43 @@ def test_danmaku_parsers_and_validation_edge_cases(
     )
     r500 = svc_500.test_config()
     assert r500.ok is False and r500.status_code == 500
+
+
+def test_comments_stream_respects_inflated_limit_and_stable_sort(monkeypatch):
+    """
+    验证实际流式传输、跨块 UTF-8、同时间顺序、嵌套格式优先级和解压后累计上限。
+    """
+    from contextlib import contextmanager
+
+    from app.adapters.external.danmaku import RequestUtilsDanmakuTransport
+
+    content = json.dumps({"data": {"items": [[1, 1, 1, "ignore"]]}, "comments": [
+        [i // 2, 1, 1, f"中文{i}"] for i in reversed(range(4096))
+    ]}, ensure_ascii=False).encode()
+    chunks = [content[i:i + 53] for i in range(0, len(content), 53)]
+    closed = []
+
+    @contextmanager
+    def read(**_):
+        """
+        模拟不提供完整 content 属性的流式响应。
+        """
+        try:
+            yield SimpleNamespace(status_code=200, headers={}, iter_content=lambda **_: iter(chunks))
+        finally:
+            closed.append(True)
+
+    client = SimpleNamespace(get_stream=read)
+    monkeypatch.setattr("app.adapters.external.danmaku.RequestUtils", lambda **_: client)
+    adapter = RequestUtilsDanmakuTransport()
+    url = "https://local.invalid/api/v2/comment/1"
+    result = adapter.request("GET", url, headers={})
+    assert not result.content
+    with result.stream as stream:
+        assert stream.read() == content
+    rows = danmaku_app.parse_upstream_comments(content)
+    assert len(rows) == 4096 and [row[3] for row in rows[:2]] == ["中文1", "中文0"]
+    chunks[:] = [b"x" * 65536] * 513
+    with pytest.raises(ValueError, match="超出"):
+        adapter.request("GET", url, headers={})
+    assert closed == [True, True]

@@ -13,6 +13,10 @@ def dispatch(name: str, request: dict[str, Any], channel: Channel) -> dict[str, 
     """
     严格按宿主内置名称分派，禁止从载荷解析模块或执行路径。
     """
+    if name in ("snapshot.migrate", "snapshot.rebuild"):
+        from app.adapters.system import snapshotindex
+
+        return snapshotindex.build(request, migrate=name == "snapshot.migrate")
     if name == "anilist.index":
         from app.adapters.external import anilist
 

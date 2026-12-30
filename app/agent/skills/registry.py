@@ -2,7 +2,8 @@
 管理内置、本地及市场技能的发现、安装与来源记录。
 """
 
-import io
+from __future__ import annotations
+
 import json
 import re
 import shutil
@@ -10,7 +11,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
 from urllib.parse import urlencode, urljoin, urlparse
 
 from app.adapters.network.http import RequestUtils
@@ -22,6 +23,9 @@ from app.runtime.cache import cached, fresh
 from app.runtime.config import Settings
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
+
+if TYPE_CHECKING:
+    from app.adapters.system import archive
 
 _SOURCE_META_FILENAME = ".moviepilot-skill-source.json"
 _DEFAULT_BRANCHES = ("main", "master")
@@ -549,6 +553,8 @@ class SkillHelper(metaclass=WeakSingleton):
 
         仓库按 zip 方式拉取后直接在压缩包内解析，避免落地整个仓库。
         """
+        from app.adapters.system import archive
+
         repo = self._parse_market_repo(repo_url)
         if not repo:
             return []
@@ -558,7 +564,7 @@ class SkillHelper(metaclass=WeakSingleton):
             return []
 
         try:
-            with zipfile.ZipFile(io.BytesIO(repo_bytes)) as zf:
+            with archive.open_archive(repo_bytes) as zf:
                 names = zf.namelist()
                 if not names:
                     return []
@@ -656,6 +662,10 @@ class SkillHelper(metaclass=WeakSingleton):
         """
         将市场技能安装到用户技能目录，并记录来源元数据。
         """
+        from app.adapters.system import archive
+
+        if not re.fullmatch(r"(?!\.{1,2}$)[^/\\:\x00]+", skill.id or ""):
+            return False, "无效的技能 ID"
         target_root = self._ensure_user_skills_dir()
         target_dir = target_root / skill.id
         if target_dir.exists():
@@ -678,32 +688,18 @@ class SkillHelper(metaclass=WeakSingleton):
             return False, "下载技能仓库失败，请检查网络连接或 GitHub 配置"
 
         try:
-            with zipfile.ZipFile(io.BytesIO(repo_bytes)) as zf:
+            with archive.open_archive(repo_bytes) as zf:
                 names = zf.namelist()
                 if not names:
                     return False, "技能仓库为空"
                 root_prefix = names[0].split("/", 1)[0] + "/"
                 skill_prefix = f"{root_prefix}{skill.skill_path.strip('/')}/"
-                matched = [name for name in names if name.startswith(skill_prefix)]
-                if not matched:
+                if not any(name.startswith(skill_prefix) for name in names):
                     return False, f"未找到技能目录：{skill.skill_path}"
 
                 target_dir.mkdir(parents=True, exist_ok=False)
                 try:
-                    wrote = False
-                    for archive_name in matched:
-                        rel_name = archive_name[len(skill_prefix):]
-                        if not rel_name:
-                            continue
-                        output_path = target_dir / rel_name
-                        if archive_name.endswith("/"):
-                            output_path.mkdir(parents=True, exist_ok=True)
-                            continue
-                        output_path.parent.mkdir(parents=True, exist_ok=True)
-                        with zf.open(archive_name, "r") as src, open(output_path, "wb") as dst:
-                            shutil.copyfileobj(src, dst)
-                        wrote = True
-
+                    wrote = self._extract_prefix(zf, target_dir, skill_prefix)
                     if not wrote or not (target_dir / "SKILL.md").exists():
                         shutil.rmtree(target_dir, ignore_errors=True)
                         return False, "技能目录内容不完整，安装失败"
@@ -733,6 +729,8 @@ class SkillHelper(metaclass=WeakSingleton):
         """
         从注册表下载并安装技能包。
         """
+        from app.adapters.system import archive
+
         if not skill.registry_url or not (skill.registry_slug or skill.id):
             return False, "注册表技能来源信息不完整，无法安装"
 
@@ -741,7 +739,7 @@ class SkillHelper(metaclass=WeakSingleton):
             return False, "下载注册表技能失败，请检查网络连接"
 
         try:
-            with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
+            with archive.open_archive(archive_bytes) as zf:
                 if not zf.namelist():
                     return False, "注册表技能压缩包为空"
 
@@ -967,10 +965,12 @@ class SkillHelper(metaclass=WeakSingleton):
         query = urlencode({"slug": slug})
         return f"{api_base.rstrip('/')}/download?{query}"
 
-    def _download_registry_archive(self, skill: SkillInfo) -> Optional[bytes]:
+    def _download_registry_archive(self, skill: SkillInfo) -> Optional[archive.Download]:
         """
         下载注册表技能包 ZIP。
         """
+        from app.adapters.system import archive
+
         registry_url = skill.registry_url
         if not registry_url:
             return None
@@ -978,11 +978,11 @@ class SkillHelper(metaclass=WeakSingleton):
             f"{registry_url.rstrip('/')}/api/v1",
             skill.registry_slug or skill.id,
         )
-        response = self._request_registry(url=download_url)
+        response = self._request_registry(url=download_url, binary=True)
         if response is None or response.status_code != 200:
             logger.warning("下载注册表技能失败：%s", download_url)
             return None
-        return response.content if isinstance(response.content, bytes) else None
+        return cast(archive.Download, response)
 
     @cached(maxsize=4, ttl=_MARKET_CACHE_TTL, skip_empty=True)
     def _discover_clawhub_runtime_env(self, registry_url: str) -> Optional[dict[str, Any]]:
@@ -1070,8 +1070,18 @@ class SkillHelper(metaclass=WeakSingleton):
 
         skill_md_name = min(skill_md_names, key=lambda name: (name.count("/"), len(name)))
         prefix = skill_md_name[: -len("SKILL.md")]
+        return SkillHelper._extract_prefix(zf, target_dir, prefix)
+
+    @staticmethod
+    def _extract_prefix(zf: zipfile.ZipFile, target_dir: Path, prefix: str) -> bool:
+        """
+        仓库与注册表仅提取目标目录，写入前再次确认路径仍位于技能根下。
+        """
+        from app.adapters.system import archive
+
+        root = target_dir.resolve()
         wrote = False
-        for archive_name in names:
+        for archive_name in zf.namelist():
             if prefix and not archive_name.startswith(prefix):
                 continue
 
@@ -1079,21 +1089,23 @@ class SkillHelper(metaclass=WeakSingleton):
             if not rel_name:
                 continue
 
-            output_path = target_dir / rel_name
+            output_path = (root / rel_name).resolve()
+            if not output_path.is_relative_to(root):
+                raise ValueError("技能目标越界")
             if archive_name.endswith("/"):
                 output_path.mkdir(parents=True, exist_ok=True)
                 continue
 
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(archive_name, "r") as src, open(output_path, "wb") as dst:
-                shutil.copyfileobj(src, dst)
+            archive.extract(zf, zf.getinfo(archive_name), output_path)
             wrote = True
         return wrote
 
-    def _download_repo_archive(self, repo: dict[str, Any]) -> Optional[bytes]:
+    def _download_repo_archive(self, repo: dict[str, Any]) -> Optional[archive.Download]:
         """
         下载市场仓库压缩包，并在缺省分支之间做回退尝试。
         """
+        from app.adapters.system import archive
+
         branches = [repo["branch"]] if repo.get("branch") else list(_DEFAULT_BRANCHES)
         for branch in branches:
             archive_url = (
@@ -1106,7 +1118,7 @@ class SkillHelper(metaclass=WeakSingleton):
             )
             if response is not None and response.status_code == 200:
                 repo["branch"] = branch
-                return response.content if isinstance(response.content, bytes) else None
+                return cast(archive.Download, response)
         logger.warning("下载技能市场仓库失败：%s", repo["repo_url"])
         return None
 
@@ -1157,10 +1169,13 @@ class SkillHelper(metaclass=WeakSingleton):
         url: str,
         params: Optional[dict[str, Any]] = None,
         timeout: int = 30,
+        binary: bool = False,
     ) -> Any:
         """
         请求注册表 API，兼容代理和直连场景。
         """
+        from app.adapters.system import archive
+
         strategies = []
         if get_runtime_setting('PROXY_HOST'):
             strategies.append(({"proxies": get_runtime_setting('PROXY'), "timeout": timeout}, url))
@@ -1168,11 +1183,9 @@ class SkillHelper(metaclass=WeakSingleton):
 
         for kwargs, target_url in strategies:
             try:
-                response = RequestUtils(verify=True, **kwargs).get_res(
-                    url=target_url,
-                    params=params,
-                    raise_exception=True,
-                )
+                client = RequestUtils(verify=True, **kwargs)
+                response = (archive.download(client, target_url) if binary else
+                            client.get_res(url=target_url, params=params, raise_exception=True))
                 if response is not None and response.status_code == 200:
                     return response
             except Exception as e:
@@ -1189,6 +1202,8 @@ class SkillHelper(metaclass=WeakSingleton):
         """
         按代理优先级顺序请求 GitHub 资源，兼容代理和直连场景。
         """
+        from app.adapters.system import archive
+
         strategies = []
         headers = get_runtime_setting('REPO_GITHUB_HEADERS')(repo=repo_name)
         if not is_api and get_runtime_setting('GITHUB_PROXY'):
@@ -1209,10 +1224,7 @@ class SkillHelper(metaclass=WeakSingleton):
 
         for target_url, kwargs in strategies:
             try:
-                response = RequestUtils(verify=True, **kwargs).get_res(
-                    url=target_url,
-                    raise_exception=True,
-                )
+                response = archive.download(RequestUtils(verify=True, **kwargs), target_url)
                 if response is not None and response.status_code == 200:
                     return response
             except Exception as e:

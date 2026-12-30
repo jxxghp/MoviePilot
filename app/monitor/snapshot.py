@@ -2,13 +2,22 @@
 保存、比较存储快照并调整监控间隔。
 """
 
-import json
-import time
-from typing import Any, Mapping, Optional, Set, Tuple
+from __future__ import annotations
 
+import json
+import re
+import time
+from pathlib import Path
+from threading import Event, RLock
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Set, Tuple
+
+from app.application.storage import SnapshotOutput
 from app.runtime.cache import CacheBackend, FileCache
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
+
+if TYPE_CHECKING:
+    from app.monitor.index import SnapshotIndex
 
 
 class SnapshotStore:
@@ -17,18 +26,18 @@ class SnapshotStore:
     """
     VERSION = 2
 
-    def __init__(self, cache: Optional[CacheBackend] = None) -> None:
+    def __init__(self, cache: Optional[CacheBackend] = None, *, cancel: Event | None = None) -> None:
         """
         初始化快照存储。
 
-        快照是整个远程目录树的 JSON，文件数多时可达数十 MB，且丢失会被当作首次快照
-        静默重建基线、漏处理期间新增的文件，因此始终保存在本地文件系统：不进入 Redis，
-        既避免占用 Redis 内存，也避免被 ``allkeys-lru`` 淘汰。
-        Redis 模式下升级前的快照仍在 Redis 中，读取时作为一次性旧数据来源兜底，
-        下一次保存落盘后删除同一精确键的旧副本，避免升级后首轮轮询丢失基线。
-        无 ID 配置的历史类型键由原账号只读兼容保留，后续保存写入实例键。
+        默认按实例建立本地 SQLite 索引。文件及 Redis 旧快照只作迁移来源，
+        注入自定义缓存时沿用原字典契约。
+        :param cancel: 监控关闭信号
         :param cache: 快照文件缓存，默认使用 CACHE_PATH/snapshots
         """
+        self.cancel = cancel
+        self._locks: dict[str, RLock] = {}
+        self.indexed = cache is None
         self._cache: CacheBackend
         self._legacy_cache: Optional[CacheBackend] = None
         # 已完成旧键清理的快照键，避免每次轮询保存都访问 Redis
@@ -38,6 +47,7 @@ class SnapshotStore:
             self._cache = cache
             return
         base = get_runtime_setting('CACHE_PATH') / "snapshots"
+        self._base: Path = base
         self._cache = FileCache(base=base, local_only=True)
         legacy_cache = FileCache(base=base)
         if legacy_cache.is_redis():
@@ -50,6 +60,62 @@ class SnapshotStore:
         :param aliases: 由生命周期入口确认的原实例 ID 到旧类型键映射
         """
         self._storage_aliases = dict(aliases)
+
+    def lock(self, storage: str) -> RLock:
+        """
+        同一实例的监控、外部重置与兼容读写共享可重入锁。
+        """
+        return self._locks.setdefault(storage, RLock())
+
+    def _target(self, storage: str) -> Path:
+        """
+        拒绝路径分隔符和特殊目录，实例名称不参与 SQL 拼接。
+        """
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", storage):
+            raise ValueError("存储实例标识无效")
+        return self._base / f"{storage}.sqlite"
+
+    def index(self, storage: str) -> SnapshotIndex:
+        """
+        在存储锁内按精确实例、本地优先及历史别名顺序迁移。失败保留旧件。
+        """
+        from app.monitor.index import SnapshotIndex
+
+        target = self._target(storage)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        index = SnapshotIndex(target, self.VERSION, self.cancel)
+        if target.exists():
+            return index
+        for reference in dict.fromkeys((storage, self._storage_aliases.get(storage, storage))):
+            self._target(reference)
+            key = f"{reference}_snapshot"
+            local = self._base / "snapshots" / key
+            if local.exists():
+                index.migrate(local)
+            elif self._legacy_cache is not None and (data := self._legacy_cache.get(key, region="snapshots")):
+                index.migrate(data)
+            else:
+                continue
+            if reference == storage:
+                local.unlink(missing_ok=True)
+                self._drop_legacy(key)
+            break
+        return index
+
+    def summary(self, storage: str) -> dict[str, Any] | None:
+        """
+        启动阶段不执行迁移，旧格式在第一次轮询时处理。
+        """
+        from app.monitor.index import SnapshotIndex
+
+        if not self.indexed:
+            return self.load(storage)
+        try:
+            with self.lock(storage):
+                return SnapshotIndex(self._target(storage), self.VERSION, self.cancel).read()
+        except Exception as error:
+            logger.warning(f"读取监控快照摘要失败: {error}")
+            return None
 
     def _read_snapshot_bytes(self, storage: str) -> Any:
         """
@@ -79,6 +145,18 @@ class SnapshotStore:
         :return: 是否保存成功
         """
         try:
+            if self.indexed:
+                def collect(output: SnapshotOutput) -> None:
+                    """
+                    逐条交接兼容入口提供的文件字典。
+                    """
+                    for path, info in snapshot.items():
+                        output.write(path, info)
+
+                with self.lock(storage):
+                    index = self.index(storage)
+                    index.rebuild(collect, cursor=snapshot_time, previous_time=last_snapshot_time or 0)
+                return True
             if snapshot_time is None:
                 # 取「上次游标」与「本轮最大 mtime」的较大者：本轮全是旧文件时
                 # 游标不能回退，否则已处理过的变更会被重新判定为新增
@@ -112,6 +190,9 @@ class SnapshotStore:
         :return: (快照数据或None, 是否读取成功)
         """
         try:
+            if self.indexed:
+                with self.lock(storage):
+                    return self.index(storage).read(full=True), True
             snapshot_data = self._read_snapshot_bytes(storage)
             if not snapshot_data and (alias := self._storage_aliases.get(storage)):
                 snapshot_data = self._read_snapshot_bytes(alias)
@@ -140,12 +221,23 @@ class SnapshotStore:
         :param storage: 存储名称
         :return: 是否成功
         """
+        with self.lock(storage):
+            return self._reset(storage)
+
+    def _reset(self, storage: str) -> bool:
+        """
+        在删除 SQLite 之前先移除可能导致旧数据复活的迁移来源。
+        """
         try:
+            if self.indexed:
+                self._target(storage)
             for reference in {storage, self._storage_aliases.get(storage, storage)}:
                 cache_key = f"{reference}_snapshot"
                 self._drop_legacy(cache_key)
                 if self._cache.exists(cache_key, region="snapshots"):
                     self._cache.delete(cache_key, region="snapshots")
+            if self.indexed:
+                self._target(storage).unlink(missing_ok=True)
             logger.info(f"快照已重置: {storage}")
             return True
         except Exception as e:

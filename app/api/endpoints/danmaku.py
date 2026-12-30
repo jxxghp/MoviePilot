@@ -5,9 +5,12 @@
 from __future__ import annotations
 
 import gzip
+from collections.abc import Iterator
 from typing import List, Optional
 
 from fastapi import Depends, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 
 from app.adapters.external.danmaku import RequestUtilsDanmakuTransport
 from app.adapters.web.security.access import verify_token
@@ -305,19 +308,23 @@ def get_danmaku_comments(
         "Vary": "Accept-Encoding",
     }
     if not force_refresh and _if_none_match_matches(request.headers.get("if-none-match"), result.etag):
+        result.stream.close()
         return Response(status_code=304, headers=common_headers)
 
-    if _client_accepts_gzip(request):
-        return Response(
-            content=result.gz_bytes,
-            media_type="application/json",
-            headers={**common_headers, "Content-Encoding": "gzip"},
-        )
-    return Response(
-        content=gzip.decompress(result.gz_bytes),
-        media_type="application/json",
-        headers=common_headers,
-    )
+    compressed = _client_accepts_gzip(request)
+    if compressed:
+        common_headers["Content-Encoding"] = "gzip"
+
+    def chunks() -> Iterator[bytes]:
+        """
+        客户端不接收 gzip 时分块解压，关闭底层缓存或匿名临时文件。
+        """
+        with result.stream as stream:
+            with stream if compressed else gzip.GzipFile(fileobj=stream) as body:
+                yield from iter(lambda: body.read(65536), b"")
+
+    return StreamingResponse(chunks(), media_type="application/json", headers=common_headers,
+                             background=BackgroundTask(result.stream.close))
 
 
 @router.put(

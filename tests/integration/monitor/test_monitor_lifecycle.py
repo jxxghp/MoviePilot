@@ -56,7 +56,7 @@ def test_remote_monitor_missing_file_count_uses_initial_interval(monkeypatch):
     """
     monitor = _build_monitor()
     monitor._store = MagicMock()
-    monitor._store.load.return_value = {"version": SnapshotStore.VERSION, "file_count": None}
+    monitor._store.summary.return_value = {"version": SnapshotStore.VERSION, "file_count": None}
     directory = TransferDirectoryConf(download_path="/remote/inbox", library_path="/remote/library",
                                       monitor_type="monitor", storage="smb", monitor_mode=None)
     helper = SimpleNamespace(get_download_dirs=MagicMock(return_value=[directory]))
@@ -102,7 +102,7 @@ def test_monitor_startup_freezes_accounts_deduplicates_aliases_and_checks_nested
 
     monitor = _build_monitor()
     monitor._store = MagicMock()
-    monitor._store.load.return_value = None
+    monitor._store.summary.return_value = None
     monkeypatch.setattr("app.monitor.monitor.DirectoryHelper", lambda: SimpleNamespace(get_download_dirs=download_dirs))
     monkeypatch.setattr("app.monitor.monitor.MessageHelper", MagicMock())
     scheduler = MagicMock()

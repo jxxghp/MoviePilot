@@ -10,7 +10,7 @@ from app.adapters.system.fsproxy import fsproxy
 from app.adapters.system.host import SystemUtils
 from app.application.directory import DirectoryHelper
 from app.application.messaging.message import MessageHelper
-from app.application.storage import StorageHelper, StorageModuleCallPolicy, StorageSnapshot
+from app.application.storage import SnapshotOutput, StorageHelper, StorageModuleCallPolicy, StorageSnapshot
 from app.application.transfer.execution import TransferPlanningRejectedError, TransferStepRunner
 from app.application.transfer.storage import transfer_storage_invocation
 from app.application.transfer.workflow import TransferPlanCheckpoint, TransferPlanningInput
@@ -652,6 +652,8 @@ class FileManagerModule(_ModuleBase):
         if not storage_oper:
             logger.error(f"不支持 {storage} 的快照处理")
             return None
+        if isinstance(previous_snapshot, SnapshotOutput) and type(storage_oper).snapshot is not StorageBase.snapshot:
+            previous_snapshot = previous_snapshot.previous()
         return storage_oper.snapshot(
             path,
             last_snapshot_time=last_snapshot_time,

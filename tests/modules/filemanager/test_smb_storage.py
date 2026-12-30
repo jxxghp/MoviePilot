@@ -965,7 +965,8 @@ def test_snapshot_keeps_depth_limit(snapshot_server):
     assert state.client.listdir.call_count == 2
 
 
-def test_poll_retries_failed_smb_scan_without_losing_baseline(snapshot_server, monkeypatch):
+@pytest.mark.parametrize("disk", [False, True])
+def test_poll_retries_failed_smb_scan_without_losing_baseline(snapshot_server, monkeypatch, tmp_path, disk):
     """
     SMB 断线时保留旧基线，恢复后发现保留旧 mtime 的移入文件且只派发一次。
     """
@@ -974,7 +975,12 @@ def test_poll_retries_failed_smb_scan_without_losing_baseline(snapshot_server, m
     cache = Mock()
     cache.get.side_effect = lambda key, **_kwargs: records.get(key)
     cache.set.side_effect = lambda key, value, **_kwargs: records.__setitem__(key, value)
-    store = SnapshotStore(cache=cache)
+    from app.adapters.system.workers import runner
+    from app.runtime.workers.manager import WorkerManager
+
+    monkeypatch.setattr(runner, "manager", WorkerManager())
+    monkeypatch.setattr("app.monitor.snapshot.get_runtime_setting", lambda _: tmp_path)
+    store = SnapshotStore(cache=None if disk else cache)
     baseline = state.storage.snapshot(state.root)
     assert store.save("smb", baseline, file_count=1, last_snapshot_time=100)
     saved_baseline = store.load("smb")

@@ -3,7 +3,7 @@
 """
 
 from dataclasses import dataclass
-from typing import Any, List, Literal, Optional
+from typing import Any, BinaryIO, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -23,6 +23,7 @@ class DanmakuHttpResponse:
     status_code: int
     content: bytes
     content_type: str = ""
+    stream: BinaryIO | None = None
 
     @property
     def text(self) -> str:

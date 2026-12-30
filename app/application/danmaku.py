@@ -13,13 +13,18 @@ import html
 import json
 import os
 import re
+import shutil
+import sqlite3
 import threading
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing
 from dataclasses import dataclass, field
+from io import BytesIO, TextIOWrapper
 from pathlib import Path
-from typing import Any, Optional, Protocol
+from tempfile import TemporaryFile
+from typing import TYPE_CHECKING, Any, BinaryIO, Optional, Protocol, TextIO, cast
 from urllib.parse import urlencode, urlsplit
 
 from app.application.configuration import get_configured_system_config
@@ -48,6 +53,9 @@ from app.schemas.danmaku import (
     DanmakuMatchResponse,
 )
 from app.schemas.types import SystemConfigKey
+
+if TYPE_CHECKING:
+    from app.foundation.jsonstream import JsonStream
 
 # 手动绑定最多保留条数，超出后按最近更新时间淘汰最旧记录
 _MAX_BINDINGS = 5000
@@ -179,7 +187,7 @@ class DanmakuCommentsResult:
     单集弹幕拉取结果，供 API 端点直接输出 304 或零二次压缩 gzip 字节流。
 
     :param episode_id: 弹幕分集标识
-    :param gz_bytes: 已压缩好的完整响应 JSON 字节流（缓存命中时直接来自磁盘文件）
+    :param stream: 已压缩好的响应流，由调用方关闭
     :param etag: 基于压缩内容派生的强 ETag 字符串
     :param cached: 本次请求是否命中后端 L2 磁盘缓存
     :param count: 归一化后的弹幕总条数
@@ -187,11 +195,21 @@ class DanmakuCommentsResult:
     """
 
     episode_id: int
-    gz_bytes: bytes
+    stream: BinaryIO
     etag: str
     cached: bool
     count: int
     updated_at: int
+
+    @property
+    def gz_bytes(self) -> bytes:
+        """
+        保留直接读取完整字节的调用方式，正常 API 只消费流。
+        """
+        self.stream.seek(0)
+        content = self.stream.read()
+        self.stream.seek(0)
+        return content
 
 
 def _danmaku_fernet_keys() -> list[bytes]:
@@ -423,17 +441,13 @@ def parse_upstream_comments(raw_bytes: bytes, content_type: str = "") -> list[li
     :param content_type: 上游响应的 Content-Type
     :return: 按 ``time_ms`` 升序排列的紧凑弹幕列表
     """
-    if not raw_bytes:
-        return []
-    text = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff").strip()
-    if not text:
-        return []
-    looks_xml = text.startswith("<") or "xml" in (content_type or "").lower()
-    items = _parse_xml_comments(text) if looks_xml else _parse_json_comments(text)
-    if not items and not looks_xml and "<d " in text:
-        items = _parse_xml_comments(text)
-    items.sort(key=lambda row: row[0])
-    return items
+    items: list[list[Any]] = []
+    for row in _comment_rows(BytesIO(raw_bytes), content_type):
+        if row is _RESET_ROWS:
+            items.clear()
+        else:
+            items.append(row)
+    return sorted(items, key=lambda row: row[0])
 
 
 def _parse_single_json_comment(entry: Any) -> Optional[list[Any]]:
@@ -472,71 +486,196 @@ def _parse_single_json_comment(entry: Any) -> Optional[list[Any]]:
     return [time_ms, mode, color_rgb, body, source]
 
 
-def _parse_json_comments(text: str) -> list[list[Any]]:
+def _nested_items(reader: JsonStream, ignore: bool) -> Iterator[Any]:
     """
-    解析标准弹弹play JSON 弹幕列表或已紧凑化的 JSON 数组。
+    读取嵌套 data.items；已选择优先级更高的 comments 时只消费输入。
+    """
+    for key in reader.keys():
+        if key == "items" and reader.peek() == "[":
+            for item in reader.items():
+                if not ignore:
+                    yield item
+        else:
+            reader.value()
 
-    :param text: JSON 响应文本
-    :return: 归一化后的紧凑弹幕列表
+
+def _json_rows(stream: TextIO) -> Iterator[Any]:
     """
+    按旧优先级读取顶层数组、comments 或 data.items，后者只在没有 comments 时消费。
+    """
+    from app.foundation.jsonstream import JsonStream
+
+    reader = JsonStream(stream)
+    token = reader.peek()
+    if not token:
+        return
+    if token == "[":
+        yield from reader.items()
+    else:
+        found = False
+        for key in reader.keys():
+            if key == "comments" and reader.peek() == "[":
+                if found:
+                    yield _RESET_ROWS
+                found = True
+                yield from reader.items()
+            elif key == "data" and reader.peek() == "{":
+                yield from _nested_items(reader, found)
+                found = True
+            else:
+                reader.value()
+    reader.finish()
+
+
+def _xml_nodes(stream: TextIO) -> Iterator[tuple[str, str]]:
+    """
+    分块解码并及时移除已完成节点，跨块检查实体声明，遇非严格 XML 交给容错路径。
+    """
+    parser = ET.XMLPullParser(events=("start", "end"))
+    parents: list[ET.Element] = []
+    tail = ""
+    while block := stream.read(65536):
+        text = _INVALID_XML_CHAR_RE.sub("", block)
+        probe = (tail + text).upper()
+        if "<!DOCTYPE" in probe or "<!ENTITY" in probe:
+            raise ET.ParseError("不处理 XML 声明实体")
+        tail = probe[-10:]
+        parser.feed(text)
+        for event, node in cast(Iterator[tuple[str, ET.Element]], parser.read_events()):
+            if event == "start":
+                parents.append(node)
+                continue
+            parents.pop()
+            if node.tag == "d" and node.get("p"):
+                yield node.attrib["p"], node.text or ""
+            if parents:
+                parents[-1].remove(node)
+            node.clear()
+    parser.close()
+
+
+def _loose_nodes(stream: TextIO) -> Iterator[tuple[str, str]]:
+    """
+    对非严格文档仅提取完整弹幕节点，不建立文档树或展开自定义实体。
+    """
+    tail = ""
+    while chunk := stream.read(65536):
+        text = tail + _INVALID_XML_CHAR_RE.sub("", chunk)
+        end = text.lower().rfind("</d>")
+        if end >= 0:
+            for match in _XML_D_NODE_RE.finditer(text, 0, end + 4):
+                yield match[1], html.unescape(match[2])
+            text = text[end + 4:]
+        tail = text[-1024 * 1024:]
+
+
+def _xml_comment(p_attr: str, raw_body: str) -> list[Any] | None:
+    """
+    B 站 XML 的第四项是颜色，第三项是字号。
+    """
+    parts = p_attr.split(",")
+    body = _clean_danmaku_text(raw_body)
+    if not body or len(parts) < 4:
+        return None
     try:
-        payload = json.loads(text)
-    except json.JSONDecodeError:
-        return []
-    comments: Any = None
-    if isinstance(payload, Mapping):
-        if isinstance(payload.get("comments"), list):
-            comments = payload["comments"]
-        elif isinstance(payload.get("data"), Mapping) and isinstance(payload["data"].get("items"), list):
-            comments = payload["data"]["items"]
-    elif isinstance(payload, list):
-        comments = payload
-    if not isinstance(comments, list):
-        return []
-    return [item for entry in comments if (item := _parse_single_json_comment(entry)) is not None]
+        time_ms = round(float(parts[0]) * 1000)
+        mode = _normalize_mode(int(float(parts[1])))
+        color_rgb = _normalize_color(int(float(parts[3])))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return [time_ms, mode, color_rgb, body, "xml"] if time_ms >= 0 else None
 
 
-def _parse_xml_comments(text: str) -> list[list[Any]]:
+_RESET_ROWS = object()
+
+
+def _comment_rows(source: BinaryIO, content_type: str) -> Iterator[Any]:
     """
-    安全解析 B 站标准 XML 弹幕文档（禁止 DOCTYPE/实体展开，兼容轻度非严格 XML）。
-
-    :param text: XML 响应文本
-    :return: 归一化后的紧凑弹幕列表
+    仅在遇到畸形数据需要兼容解析时回卷源，通知消费者丢弃未完成的解析。
     """
-    sanitized = _INVALID_XML_CHAR_RE.sub("", text)
-    if "<!DOCTYPE" in sanitized.upper() or "<!ENTITY" in sanitized.upper():
-        sanitized = re.sub(r"<!(?:DOCTYPE|ENTITY)[^>]*>", "", sanitized, flags=re.IGNORECASE)
+    from app.foundation.jsonstream import JsonStream
 
-    parsed_nodes: list[tuple[str, str]] = []
-    try:
-        root = ET.fromstring(sanitized)
-        for node in root.iter("d"):
-            p_attr = node.attrib.get("p")
-            if p_attr:
-                parsed_nodes.append((p_attr, node.text or ""))
-    except ET.ParseError:
-        for match in _XML_D_NODE_RE.finditer(sanitized):
-            parsed_nodes.append((match.group(1), html.unescape(match.group(2))))
+    with TextIOWrapper(source, encoding="utf-8-sig", errors="replace") as stream:
+        token = JsonStream(stream).peek()
+        stream.seek(0)
+        if token == "<" or "xml" in content_type.lower():
+            try:
+                for attrs, text in _xml_nodes(stream):
+                    if row := _xml_comment(attrs, text):
+                        yield row
+                return
+            except ET.ParseError:
+                yield _RESET_ROWS
+        else:
+            try:
+                for entry in _json_rows(stream):
+                    if entry is _RESET_ROWS:
+                        yield entry
+                    elif row := _parse_single_json_comment(entry):
+                        yield row
+                return
+            except ValueError:
+                yield _RESET_ROWS
+        stream.seek(0)
+        for attrs, text in _loose_nodes(stream):
+            if row := _xml_comment(attrs, text):
+                yield row
 
-    normalized: list[list[Any]] = []
-    for p_attr, raw_body in parsed_nodes:
-        body = _clean_danmaku_text(raw_body)
-        if not body:
-            continue
-        parts = p_attr.split(",")
-        if len(parts) < 4:
-            continue
-        try:
-            time_ms = round(float(parts[0]) * 1000)
-            mode = _normalize_mode(int(float(parts[1])))
-            # B 站 XML 的 p 字段格式：time,mode,fontSize,color,timestamp,pool,uid,dmid
-            color_rgb = _normalize_color(int(float(parts[3])))
-        except (TypeError, ValueError):
-            continue
-        if time_ms < 0:
-            continue
-        normalized.append([time_ms, mode, color_rgb, body, "xml"])
-    return normalized
+
+def _sorted_comments(db: sqlite3.Connection, source: BinaryIO, content_type: str) -> int:
+    """
+    按时间和原始序号建立临时磁盘索引，不保留整集对象或排序副本。
+    """
+    db.executescript("PRAGMA cache_size=-1024; PRAGMA journal_mode=OFF; "
+                     "CREATE TABLE rows(ms INTEGER,seq INTEGER,body BLOB,PRIMARY KEY(ms,seq)) WITHOUT ROWID")
+    count = 0
+    for row in _comment_rows(source, content_type):
+        if row is _RESET_ROWS:
+            db.execute("DELETE FROM rows")
+            count = 0
+        elif row[0] <= 2**63 - 1:
+            data = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()
+            db.execute("INSERT INTO rows VALUES(?,?,?)", (row[0], count, data))
+            count += 1
+    return count
+
+
+def _encode_comments(db: sqlite3.Connection, fresh: BinaryIO, cached: BinaryIO,
+                     episode_id: int, now: int, count: int) -> None:
+    """
+    两个压缩器共享有界正文块，各自保留首次响应和缓存命中的不同头部。
+    """
+    with gzip.GzipFile(fileobj=fresh, mode="wb", compresslevel=6, mtime=0) as first, \
+            gzip.GzipFile(fileobj=cached, mode="wb", compresslevel=6, mtime=0) as hit:
+        for target, flag in ((first, False), (hit, True)):
+            envelope = dict(success=True, data=dict(schema_version=_SCHEMA_VERSION, episode_id=episode_id,
+                                                    count=count, cached=flag, updated_at=now, items=[]))
+            target.write(json.dumps(envelope, separators=(",", ":")).encode()[:-3])
+        block = bytearray()
+        for seq, (body,) in enumerate(db.execute("SELECT body FROM rows ORDER BY ms,seq")):
+            if seq:
+                block.extend(b",")
+            block.extend(body)
+            if len(block) >= 65536:
+                first.write(block)
+                hit.write(block)
+                block.clear()
+        block.extend(b"]}}")
+        first.write(block)
+        hit.write(block)
+    fresh.seek(0)
+    cached.seek(0)
+
+
+def _etag(stream: BinaryIO) -> str:
+    """
+    按压缩后的缓存内容计算与旧版相同长度的 ETag，并复位文件。
+    """
+    digest = hashlib.sha256()
+    while chunk := stream.read(65536):
+        digest.update(chunk)
+    stream.seek(0)
+    return f'"{digest.hexdigest()[:16]}"'
 
 
 def _parse_int_optional(value: Any) -> Optional[int]:
@@ -1567,17 +1706,21 @@ class DanmakuService:
             now = self._clock()
             if now - stat.st_mtime > ttl_seconds:
                 return None
-            gz_bytes = cache_path.read_bytes()
-            if not gz_bytes:
+            if not stat.st_size:
                 return None
+            stream = cache_path.open("rb")
+            try:
+                etag = _etag(stream)
+            except BaseException:
+                stream.close()
+                raise
             try:
                 os.utime(cache_path, (now, stat.st_mtime))
             except OSError:
                 pass
-            etag = f'"{hashlib.sha256(gz_bytes).hexdigest()[:16]}"'
             return DanmakuCommentsResult(
                 episode_id=episode_id,
-                gz_bytes=gz_bytes,
+                stream=stream,
                 etag=etag,
                 cached=True,
                 count=0,
@@ -1616,62 +1759,42 @@ class DanmakuService:
         if resp.status_code != 200:
             raise DanmakuError(f"拉取上游弹幕失败（HTTP {resp.status_code}）", status_code=502)
 
-        items = parse_upstream_comments(resp.content, resp.content_type)
+        source = resp.stream if resp.stream is not None else BytesIO(resp.content)
         now = int(self._clock())
-        cached_envelope = {
-            "success": True,
-            "data": {
-                "schema_version": _SCHEMA_VERSION,
-                "episode_id": episode_id,
-                "count": len(items),
-                "cached": True,
-                "updated_at": now,
-                "items": items,
-            },
-        }
-        cached_json = json.dumps(cached_envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        cached_gz = gzip.compress(cached_json, compresslevel=6)
-        etag = f'"{hashlib.sha256(cached_gz).hexdigest()[:16]}"'
+        try:
+            with source, closing(sqlite3.connect("")) as db, TemporaryFile() as cached:
+                count = _sorted_comments(db, source, resp.content_type)
+                fresh = TemporaryFile()
+                try:
+                    _encode_comments(db, fresh, cached, episode_id, now, count)
+                    etag = _etag(cached)
+                    self._write_l2_cache(cache_path, cached, now, cfg.cache_max_mb)
+                    return DanmakuCommentsResult(episode_id, fresh, etag, False, count, now)
+                except BaseException:
+                    fresh.close()
+                    raise
+        except (sqlite3.Error, OSError, ValueError) as error:
+            raise DanmakuError("生成弹幕缓存失败") from error
 
-        self._write_l2_cache(cache_path, cached_gz, now, cfg.cache_max_mb)
-
-        fresh_envelope = {
-            "success": True,
-            "data": {
-                "schema_version": _SCHEMA_VERSION,
-                "episode_id": episode_id,
-                "count": len(items),
-                "cached": False,
-                "updated_at": now,
-                "items": items,
-            },
-        }
-        fresh_json = json.dumps(fresh_envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        fresh_gz = gzip.compress(fresh_json, compresslevel=6)
-        return DanmakuCommentsResult(
-            episode_id=episode_id,
-            gz_bytes=fresh_gz,
-            etag=etag,
-            cached=False,
-            count=len(items),
-            updated_at=now,
-        )
-
-    def _write_l2_cache(self, cache_path: Path, gz_bytes: bytes, timestamp: int, max_mb: int) -> None:
+    def _write_l2_cache(self, cache_path: Path, compressed: BinaryIO, timestamp: int, max_mb: int) -> None:
         """
         原子写入 ``.json.gz`` 缓存文件并按 LRU 淘汰超出磁盘配额的旧文件。
 
         :param cache_path: 缓存文件目标路径
-        :param gz_bytes: 已压缩字节内容
+        :param compressed: 已压缩响应流
         :param timestamp: 缓存写入的 Unix 秒级时间戳
         :param max_mb: 允许占用的最大磁盘配额（MB）
         """
         try:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = cache_path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
-            tmp_path.write_bytes(gz_bytes)
-            os.utime(tmp_path, (timestamp, timestamp))
-            os.replace(tmp_path, cache_path)
+            try:
+                with tmp_path.open("wb") as output:
+                    shutil.copyfileobj(compressed, output, 65536)
+                os.utime(tmp_path, (timestamp, timestamp))
+                os.replace(tmp_path, cache_path)
+            finally:
+                tmp_path.unlink(missing_ok=True)
         except OSError as err:
             logger.warning(f"写入弹幕磁盘缓存失败：{err}")
             return

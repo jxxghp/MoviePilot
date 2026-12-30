@@ -8,7 +8,8 @@ import asyncio
 import os
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List
 from urllib.parse import urlparse
@@ -187,9 +188,25 @@ class _FileLogAdapter(SystemLogPort):
         except FileNotFoundError:
             return [], None
 
+    @staticmethod
+    def _read_log(path: Path, identity: os.stat_result) -> Iterator[bytes]:
+        """
+        打开后复核授权时的文件身份，轮转后不读替代文件，也不无限追随追加写入。
+        """
+        try:
+            with path.open("rb") as stream:
+                if not os.path.samestat(identity, os.fstat(stream.fileno())):
+                    return
+                remaining = identity.st_size
+                while remaining and (chunk := stream.read(min(65536, remaining))):
+                    remaining -= len(chunk)
+                    yield chunk
+        except FileNotFoundError:
+            return
+
     def _collect_sync(self, name: str) -> list[LogFileData]:
         """
-        同步发现并读取最多十个主程序或指定插件日志。
+        同步发现最多十个已授权日志，只记录文件身份和当前长度。
         """
         normalized = str(name or "").strip().lower()
         subscription = re.fullmatch(r"subscriptions/([1-9][0-9]*)", normalized)
@@ -212,7 +229,11 @@ class _FileLogAdapter(SystemLogPort):
         for path in paths[:_LOG_DOWNLOAD_LIMIT]:
             if (subscription and path.is_symlink()) or not SecurityUtils.is_safe_path(base_path=root, user_path=path):
                 raise LogNotFoundError(name)
-            entries.append(LogFileData(name=path.name, content=path.read_bytes()))
+            try:
+                identity = path.stat()
+            except FileNotFoundError:
+                continue
+            entries.append(LogFileData(name=path.name, chunks=partial(self._read_log, path, identity)))
         if not entries:
             raise LogNotFoundError(name)
         return entries

@@ -227,3 +227,22 @@ def test_hash_checking_is_unknown_when_query_fails(client):
 
     assert client.is_hash_checking("ABC") is None
     assert client.is_hash_checking("") is None
+
+
+def test_selected_rows_preserve_partial_completion_and_fail_closed(client, torrent_row):
+    """
+    稀疏候选仅拉取目标详情，校验错误和不完整批次不能被当成任务不存在。
+    """
+    torrent_row[-1] = 1
+    summary = [["ABC", "keep"], ["OLD", "keep,已整理"]]
+    client._proxy.d.multicall2.return_value = summary
+    client._proxy.system.multicall.return_value = [[v] for v in torrent_row]
+    rows = client.get_completed_torrents(tags="keep", transfer=True)
+    assert len(rows) == 1 and rows[0]["complete"] == 1 and rows[0]["progress"] == 25
+    assert {call["params"][0] for call in client._proxy.system.multicall.call_args.args[0]} == {"ABC"}
+    assert client.get_torrents(ids="other") == ([], False)
+    client._proxy.system.multicall.return_value = []
+    assert client.get_torrents(ids="abc") == ([], True)
+    client._proxy.system.multicall.return_value = [{}] * len(torrent_row)
+    client._proxy.d.multicall2.side_effect = [summary, [torrent_row]]
+    assert client.get_torrents(ids="abc")[0] == rows

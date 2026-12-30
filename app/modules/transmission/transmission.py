@@ -5,6 +5,8 @@ Transmission 客户端连接与下载任务操作封装。
 import base64
 import json
 import time
+from collections.abc import Iterator
+from itertools import batched
 from typing import List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
 
@@ -137,8 +139,43 @@ class Transmission:
         """
         self.trc = self.__login_transmission()
 
+    def _query_torrents(self, ids: Optional[TorrentIds], states: list[str], required: set[str],
+                        transfer: bool) -> Iterator[Torrent]:
+        """
+        Transmission 无原生分页。按轻量清单选取候选，再按哈希分批读取并复核状态与标签。
+        """
+        def matches(item: Torrent) -> bool:
+            """
+            查询期间标签和状态可能改变，二次核对完整记录。
+            """
+            if states and item.status not in states:
+                return False
+            labels = getattr(item, "labels", ()) or ()
+            return not (transfer and "已整理" in labels) and required.issubset(str(t).strip() for t in labels)
+
+        client = self.trc
+        if not client:
+            raise ConnectionError("下载器未连接")
+        if ids is None and (states or required or transfer):
+            rows = client.get_torrents(ids=None, arguments=["id", "hashString", "status", "labels"])
+            keys = [getattr(item, "hash_string", None) for item in rows if matches(item)]
+            if not all(keys):
+                # 部分兼容客户端忽略字段参数并直接返回原始任务。
+                yield from filter(matches, rows)
+                return
+            ids = list(dict.fromkeys(key for key in keys if key is not None))
+            del rows, keys
+            if not ids:
+                return
+        if isinstance(ids, (list, tuple)) and ids:
+            for part in batched(dict.fromkeys(ids), 500):
+                results = client.get_torrents(ids=list(part), arguments=self._trarg)
+                yield from filter(matches, results)
+        else:
+            yield from filter(matches, client.get_torrents(ids=ids, arguments=self._trarg))
+
     def get_torrents(self, ids: Optional[TorrentIds] = None, status: Optional[Union[str, list[str]]] = None,
-                     tags: Optional[Union[str, list[str]]] = None) -> Tuple[List[Torrent], bool]:
+                     tags: Optional[Union[str, list[str]]] = None, *, transfer: bool = False) -> Tuple[List[Torrent], bool]:
         """
         查询种子任务并按标识和标签筛选。
 
@@ -155,36 +192,20 @@ class Transmission:
             if not self.trc:
                 return [], True
             try:
-                torrents = self.trc.get_torrents(ids=ids, arguments=self._trarg)
-                break
+                states = [status] if isinstance(status, str) and status else list(status or [])
+                required = ({t.strip() for t in tags.split(",") if t.strip()}
+                            if isinstance(tags, str) else set(tags or []))
+                return list(self._query_torrents(ids, states, required, transfer)), False
             except Exception as err:
                 logger.error(f"获取种子列表出错：{str(err)}")
                 if attempt == 0:
                     self.reconnect()
                     continue
                 return [], True
-        if status and not isinstance(status, list):
-            status = [status]
-        if tags and not isinstance(tags, list):
-            # 与任务标签的解析一致去掉空白：TORRENT_TAG 配成 "MOVIEPILOT, TV" 时也要匹配到带 TV 标签的任务
-            tags = [tag.strip() for tag in tags.split(',') if tag.strip()]
-        ret_torrents = []
-        try:
-            for torrent in torrents:
-                if status and torrent.status not in status:
-                    continue
-                labels = [str(tag).strip()
-                          for tag in torrent.labels] if hasattr(torrent, "labels") else []
-                if tags and not set(tags).issubset(set(labels)):
-                    continue
-                ret_torrents.append(torrent)
-        finally:
-            torrents.clear()
-            del torrents
-        return ret_torrents, False
+        return [], True
 
     def get_completed_torrents(self, ids: Optional[TorrentIds] = None,
-                               tags: Optional[Union[str, list[str]]] = None) -> Optional[List[Torrent]]:
+                               tags: Optional[Union[str, list[str]]] = None, *, transfer: bool = False) -> Optional[List[Torrent]]:
         """
         获取已完成的种子任务。
 
@@ -195,7 +216,7 @@ class Transmission:
         if not self.trc:
             return None
         try:
-            torrents, error = self.get_torrents(status=["seeding", "seed pending"], ids=ids, tags=tags)
+            torrents, error = self.get_torrents(status=["seeding", "seed pending"], ids=ids, tags=tags, transfer=transfer)
             return None if error else torrents or []
         except Exception as err:
             logger.error(f"获取已完成的种子列表出错：{str(err)}")

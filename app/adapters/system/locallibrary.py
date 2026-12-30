@@ -429,6 +429,8 @@ def _cover_image(encoded: str) -> bytes:
     from PIL import Image, ImageOps
 
     try:
+        if len(encoded) > ((_COVER_BYTES + 2) // 3) * 4:
+            raise ValueError
         raw = base64.b64decode(encoded, validate=True)
         if len(raw) > _COVER_BYTES:
             raise ValueError
@@ -436,7 +438,8 @@ def _cover_image(encoded: str) -> bytes:
             if source.width * source.height > 24_000_000:
                 raise ValueError
             source.thumbnail((1600, 1600))
-            image = ImageOps.exif_transpose(source).convert("RGB")
+            ImageOps.exif_transpose(source, in_place=True)
+            image = source if source.mode == "RGB" else source.convert("RGB")
             image.info.clear()
             output = BytesIO()
             image.save(output, "JPEG", quality=88)

@@ -122,3 +122,22 @@ def test_select_download_files_refuses_start_when_unwanted_priority_never_settle
     assert ok is False
     assert "未确认" in msg
     server.start_torrents.assert_not_called()
+
+
+def test_paged_query_retries_drift_and_discards_incomplete_page():
+    """
+    页间删除造成锚点变化时重新查询，后续页失败不能返回部分成功。
+    """
+    client = Qbittorrent.__new__(Qbittorrent)
+    first = [{"hash": str(i), "tags": "mp", "progress": 1} for i in range(500)]
+    other = {"hash": "new", "tags": "mp,已整理", "progress": 1}
+    client.qbc = Mock()
+    client.qbc.torrents_info.side_effect = [first, [other], first, [first[-1], other]]
+    assert client.get_completed_torrents(tags="mp", transfer=True) == first
+    assert [c.kwargs["offset"] for c in client.qbc.torrents_info.call_args_list] == [0, 499, 0, 499]
+    client.qbc.torrents_info.side_effect = [first, ConnectionError()]
+    assert client.get_torrents() == ([], True)
+    client.qbc.torrents_info.side_effect = [first, [], first, []]
+    assert client.get_torrents() == ([], True)
+    client.qbc.torrents_info.side_effect = [[other], [], []]
+    assert client.get_torrents(ids=[str(i) for i in range(401)])[0] == [other]

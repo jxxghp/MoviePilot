@@ -7,7 +7,8 @@ import io
 import socket
 import traceback
 import xmlrpc.client
-from collections.abc import Buffer, Callable
+from collections.abc import Buffer, Callable, Iterator, Sequence
+from itertools import batched
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TypedDict, Union, cast
 from urllib.parse import urlparse
@@ -72,18 +73,16 @@ class TorrentFileData(TypedDict):
     progress: float
 
 
-def _rpc_rows(value: object) -> list[list[object]]:
+def _rpc_rows(value: object) -> Iterator[Sequence[object]]:
     """
     校验 XML-RPC 多调用的二维数组，异常仍由调用方原有错误分支处理。
     """
     if not isinstance(value, (list, tuple)):
         raise TypeError("rTorrent multicall response must be an array")
-    rows: list[list[object]] = []
     for row in value:
         if not isinstance(row, (list, tuple)):
             raise TypeError("rTorrent multicall row must be an array")
-        rows.append(list(row))
-    return rows
+        yield row
 
 
 def _rpc_text(value: object) -> str:
@@ -159,7 +158,7 @@ class SCGITransport(xmlrpc.client.Transport):
             # netstring格式: "len:headers,"
             netstring = f"{len(headers)}:{headers},".encode()
             sock.sendall(netstring + request_body)
-            response = b""
+            response = bytearray()
             while True:
                 chunk = sock.recv(4096)
                 if not chunk:
@@ -175,7 +174,7 @@ class SCGITransport(xmlrpc.client.Transport):
 
         # 解析XML-RPC响应
         self.verbose = verbose
-        return self.parse_response(self._build_response(response))
+        return self.parse_response(self._build_response(bytes(response)))
 
     @staticmethod
     def _build_response(data: bytes) -> http.client.HTTPResponse:
@@ -290,11 +289,62 @@ class Rtorrent:
         """
         self._proxy = self.__login_rtorrent()
 
+    def _selected_rows(self, fields: list[str], hashes: set[str], tags: set[str],
+                       transfer: bool) -> Iterator[Sequence[object]]:
+        """
+        用哈希和标签筛选大列表，稀疏命中时分批获取详情。旧服务端可回到原多调用。
+        """
+        proxy = self._proxy
+        if not proxy:
+            raise ConnectionError("下载器未连接")
+        if hashes or tags or transfer:
+            summary = proxy.d.multicall2("", "main", "d.hash=", "d.custom1=")
+            selected = []
+            for row in _rpc_rows(summary):
+                if len(row) == len(fields):
+                    yield from _rpc_rows(summary)
+                    return
+                key, labels = _rpc_text(row[0]), _rpc_text(row[1])
+                values = {label.strip() for label in labels.split(",") if label.strip()}
+                if (not hashes or key.upper() in hashes) and tags <= values and not (transfer and "已整理" in values):
+                    selected.append(key)
+            if not selected:
+                return
+            if len(selected) <= 512:
+                try:
+                    yield from self._details(fields, selected)
+                    return
+                except xmlrpc.client.Fault:
+                    # 已产生的结果在消费端按哈希去重。
+                    pass
+            del summary, selected
+        yield from _rpc_rows(proxy.d.multicall2("", "main", *fields))
+
+    def _details(self, fields: list[str], hashes: list[str]) -> Iterator[Sequence[object]]:
+        """
+        每批最多 32 个任务，逐项核对返回数量、哈希和 RPC 错误。
+        """
+        if not self._proxy:
+            raise ConnectionError("下载器未连接")
+        for part in batched(hashes, 32):
+            calls = [{"methodName": field.rstrip("="), "params": [key]} for key in part for field in fields]
+            results = self._proxy.system.multicall(calls)
+            if not isinstance(results, (list, tuple)) or len(results) != len(calls):
+                raise ValueError("不完整的 rTorrent 批量响应")
+            for key, group in zip(part, batched(results, len(fields)), strict=True):
+                if any(not isinstance(value, (list, tuple)) or len(value) != 1 for value in group):
+                    raise xmlrpc.client.Fault(-1, "批量调用不可用")
+                row = [value[0] for value in group]
+                if row[0] != key:
+                    raise ValueError("rTorrent 任务标识不匹配")
+                yield row
+
     def get_torrents(
         self,
         ids: Optional[Union[str, list[str]]] = None,
         status: Optional[str] = None,
         tags: Optional[Union[str, list[str]]] = None,
+        *, transfer: bool = False,
     ) -> Tuple[List[TorrentData], bool]:
         """
         查询种子任务并按标识和标签筛选。
@@ -325,9 +375,18 @@ class Rtorrent:
                 "d.base_path=",
                 "d.is_partially_done=",
             ]
-            results = self._proxy.d.multicall2("", "main", *fields)
+            hashes = {ids.upper()} if isinstance(ids, str) and ids else {key.upper() for key in ids or ()}
+            required = {t.strip() for t in tags.split(",")} if isinstance(tags, str) and tags else set(tags or [])
             torrents: list[TorrentData] = []
-            for r in _rpc_rows(results):
+            seen: set[str] = set()
+            for r in self._selected_rows(fields, hashes, required, transfer):
+                key = _rpc_text(r[0]).upper()
+                if key in seen or (hashes and key not in hashes):
+                    continue
+                labels = {label.strip() for label in _rpc_text(r[9]).split(",") if label.strip()}
+                if not required <= labels or (transfer and "已整理" in labels):
+                    continue
+                seen.add(key)
                 torrent: TorrentData = {
                     "hash": _rpc_text(r[0]),
                     "name": _rpc_text(r[1]),
@@ -361,25 +420,6 @@ class Rtorrent:
                 if torrent["complete"] != 1 and _rpc_number(r[14]) == 1 and torrent["completed"] > 0:
                     torrent["complete"] = 1
 
-                if ids:
-                    if isinstance(ids, str):
-                        ids_list = [ids.upper()]
-                    else:
-                        ids_list = [i.upper() for i in ids]
-                    if torrent["hash"].upper() not in ids_list:
-                        continue
-
-                if tags:
-                    torrent_tags = [
-                        t.strip() for t in torrent["tags"].split(",") if t.strip()
-                    ]
-                    if isinstance(tags, str):
-                        tags_list = [t.strip() for t in tags.split(",")]
-                    else:
-                        tags_list = tags
-                    if not set(tags_list).issubset(set(torrent_tags)):
-                        continue
-
                 torrents.append(torrent)
             return torrents, False
         except Exception as err:
@@ -387,7 +427,8 @@ class Rtorrent:
             return [], True
 
     def get_completed_torrents(
-        self, ids: Optional[Union[str, list[str]]] = None, tags: Optional[Union[str, list[str]]] = None
+        self, ids: Optional[Union[str, list[str]]] = None, tags: Optional[Union[str, list[str]]] = None,
+        *, transfer: bool = False,
     ) -> Optional[List[TorrentData]]:
         """
         获取已完成的种子任务。
@@ -398,7 +439,7 @@ class Rtorrent:
         """
         if not self._proxy:
             return None
-        torrents, error = self.get_torrents(ids=ids, tags=tags)
+        torrents, error = self.get_torrents(ids=ids, tags=tags, transfer=transfer)
         if error:
             return None
         return [t for t in torrents if t.get("complete") == 1]

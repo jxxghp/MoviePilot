@@ -13,7 +13,7 @@ from typing import Any, Callable, ClassVar, Concatenate, Dict, List, Optional, P
 
 from tqdm import tqdm
 
-from app.application.storage import StorageHelper
+from app.application.storage import SnapshotOutput, StorageHelper
 from app.foundation.crypto import HashUtils
 from app.modules.filemanager.storages.session import StorageSession, get_storage_session
 from app.runtime.log import logger
@@ -693,6 +693,32 @@ class StorageBase(metaclass=ABCMeta):
         except Exception as error:
             self._snapshot_read_error(fileitem, error)
 
+    def _stream_snapshot(self, item: _SchemaFileItem, output: SnapshotOutput,
+                         cursor: Optional[float], depth: int, limit: int) -> None:
+        """
+        逐条交付已列举的文件。未访问的子树按路径保留，不能将落盘失败误判成网盘容错。
+        """
+        if not item.path:
+            return
+        if item.type != "dir":
+            output.write(item.path, {"size": item.size or 0, "modify_time": item.modify_time,
+                                     "fileid": item.fileid, "type": item.type})
+            return
+        if depth >= limit or (depth and self.snapshot_check_folder_modtime and cursor
+                              and item.modify_time and item.modify_time <= cursor):
+            output.retain(item.path)
+            return
+        try:
+            children = self._snapshot_list(item)
+        except Exception as error:
+            self._snapshot_read_error(item, error)
+            children = None
+        if children is None:
+            output.retain(item.path)
+            return
+        for child in children:
+            self._stream_snapshot(child, output, cursor, depth + 1, limit)
+
     def snapshot(self, path: Path, last_snapshot_time: Optional[float] = None, max_depth: int = 5,
                  previous_snapshot: Optional[_SnapshotInfo] = None) -> Optional[_SnapshotInfo]:
         """
@@ -708,15 +734,16 @@ class StorageBase(metaclass=ABCMeta):
         :return: 路径到文件大小、修改时间、标识和类型的映射，不含目录；严格查询失败返回 None
         """
         strict_query = self.snapshot_strict_query
-        root_path = PurePosixPath(path.as_posix())
-        files_info, previous_children, previous_files = StorageBase._snapshot_previous_state(
-            root_path, previous_snapshot
-        )
-
         try:
             fileitem = self.get_item_strict(path) if strict_query else self.get_item(path)
             if not fileitem:
                 return {}
+            if isinstance(previous_snapshot, SnapshotOutput):
+                self._stream_snapshot(fileitem, previous_snapshot, last_snapshot_time, 0, max_depth)
+                return {}
+            files_info, previous_children, previous_files = StorageBase._snapshot_previous_state(
+                PurePosixPath(path.as_posix()), previous_snapshot
+            )
             StorageBase._snapshot_file(
                 self,
                 fileitem,
