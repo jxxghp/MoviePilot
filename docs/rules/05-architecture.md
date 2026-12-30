@@ -207,6 +207,10 @@ analysis cache; startup injects it.
   (`app.agent.llm.LLMHelper`, `app.helper.llm`) resolve through exact
   `SYMBOL_ALIASES`. Models created by `LLMHelper.get_llm()` own dedicated HTTP
   clients closed via `LLMHelper.close_llm()`.
+- Model-specific SDK patches and request option tables live under
+  `app/agent/llm/patches/` by provider or protocol. The loader selects
+  patches for the actual client adapter and installs them before construction.
+  Importing the helper or loader leaves provider SDKs unloaded.
 - `app/agent/evidence/` owns per-turn in-memory knowledge and request projection.
   Tools publish a safe receipt before logging; only the main model receives the
   temporary content. Summarization inputs and state commands redact it at their

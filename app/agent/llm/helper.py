@@ -4,16 +4,12 @@ LLM模型相关辅助功能
 
 import asyncio
 import inspect
-import json
 import time
-from functools import wraps
-from typing import TYPE_CHECKING, Any, Callable, List, Optional, cast
-from urllib.parse import urlsplit
-from uuid import uuid4
-
-from langchain_core.messages import AIMessage, AIMessageChunk
+from typing import TYPE_CHECKING, Any, List, Optional, cast
 
 from app.agent.llm.gateway import LLMProviderRuntimePort, resolve_llm_provider_runtime
+from app.agent.llm.patches import loader as model_patches
+from app.agent.llm.patches.common import matches_endpoint_host, positive_token_limit
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.runtime.thread import ThreadHelper
@@ -53,101 +49,6 @@ class LLMTestTimeout(TimeoutError):
         """
         super().__init__(message)
         self.duration_ms = duration_ms
-
-
-def _patch_gemini_thought_signature() -> None:
-    """
-    修复 langchain-google-genai 中 Gemini 2.5 思考模型的 thought_signature 兼容问题。
-
-    问题 1：_is_gemini_3_or_later() 仅检查 "gemini-3"，不包含 Gemini 2.5 模型，
-    导致 _parse_chat_history 的 thought_signature 强制注入逻辑被跳过。
-
-    问题 2：强制注入逻辑使用 first_fc_seen 标志，只给每个 model 消息中
-    第一个缺少 thought_signature 的 function_call 补 dummy，后续并行
-    function_call 仍缺失签名，导致 Gemini API 返回 400。
-
-    此补丁同时修复以上两个问题。
-    """
-    try:
-        import langchain_google_genai.chat_models as _cm
-
-        # 检查版本：需要 >= 4.0 才支持 _is_gemini_3_or_later
-        try:
-            from importlib.metadata import version
-            _version = version("langchain-google-genai") or ""
-        except Exception:
-            _version = ""
-        try:
-            _major = int(_version.split(".")[0]) if _version else 0
-        except (ValueError, TypeError):
-            _major = 0
-        if _major < 4:
-            logger.error(
-                f"langchain-google-genai 版本 {_version or '未知'} 过旧，"
-                f"不支持 Gemini 2.5+ 模型的 thought_signature 处理，"
-                f"请恢复 MoviePilot 锁定依赖或更新主程序"
-            )
-            return
-
-        # 仅在未修补时执行
-        if getattr(_cm, "_thought_signature_patched", False):
-            return
-
-        if not hasattr(_cm, "_is_gemini_3_or_later"):
-            logger.error(
-                "langchain-google-genai 缺少 _is_gemini_3_or_later，"
-                "无法修补 thought_signature 兼容性，请检查包版本"
-            )
-            return
-
-        # 补丁 1：扩展 _is_gemini_3_or_later，使 Gemini 2.5 模型也能触发
-        # _parse_chat_history 中的 thought_signature 强制注入逻辑
-        def _patched_is_gemini_3_or_later(model_name: str) -> bool:
-            """
-            让 Gemini 2.5 与 3 系列共享工具调用签名兼容逻辑。
-            """
-            if not model_name:
-                return False
-            name = model_name.lower().replace("models/", "")
-            return "gemini-3" in name or "gemini-2.5" in name
-
-        _cm._is_gemini_3_or_later = _patched_is_gemini_3_or_later
-
-        # 补丁 2：修复 _parse_chat_history 中 first_fc_seen 只修复第一个
-        # function_call 的问题。用 wrapper 在原函数返回后，确保所有 model
-        # 消息中所有 function_call 都带有 thought_signature。
-        _original_parse_chat_history = _cm._parse_chat_history  # noqa
-
-        def _patched_parse_chat_history(*args: Any, **kwargs: Any) -> Any:
-            """
-            为同一消息中的每个 Gemini 工具调用补齐缺失签名。
-            """
-            result = _original_parse_chat_history(*args, **kwargs)
-            system_instruction, formatted_messages = result
-
-            # 从参数中提取 model 名称
-            model = kwargs.get("model")
-            if model is None and len(args) >= 4:
-                model = args[3]
-
-            if model and _patched_is_gemini_3_or_later(model):
-                dummy = _cm.DUMMY_THOUGHT_SIGNATURE
-                for content_msg in formatted_messages:
-                    if content_msg.role == "model":
-                        for part in content_msg.parts or []:
-                            if part.function_call and not part.thought_signature:
-                                part.thought_signature = dummy
-
-            return result
-
-        _cm._parse_chat_history = _patched_parse_chat_history
-        _cm._thought_signature_patched = True
-        logger.debug(
-            "已修补 langchain-google-genai thought_signature 兼容性"
-            "（覆盖 Gemini 2.5 模型 + 修复并行 function_call 签名缺失）"
-        )
-    except Exception as e:
-        logger.warning(f"修补 langchain-google-genai thought_signature 失败: {e}")
 
 
 def _get_httpx_proxy_key() -> str:
@@ -224,587 +125,38 @@ def _build_httpx_client(
     return client_cls(**kwargs)
 
 
-def _deepseek_thinking_toggle(extra_body: Any) -> bool | None:
-    """
-    解析 DeepSeek extra_body 中显式传入的 thinking 开关。
-    """
-    if not isinstance(extra_body, dict):
-        return None
-
-    thinking = extra_body.get("thinking")
-    if not isinstance(thinking, dict):
-        return None
-
-    thinking_type = str(thinking.get("type") or "").strip().lower()
-    if thinking_type == "enabled":
-        return True
-    if thinking_type == "disabled":
-        return False
-    return None
-
-
-def _is_deepseek_thinking_enabled(model_name: str | None, extra_body: Any) -> bool:
-    """
-    判断本次 DeepSeek 调用是否处于 thinking mode。
-    """
-    explicit_toggle = _deepseek_thinking_toggle(extra_body)
-    if explicit_toggle is not None:
-        return explicit_toggle
-
-    normalized_model_name = str(model_name or "").strip().lower()
-    if normalized_model_name == "deepseek-reasoner":
-        return True
-    if normalized_model_name.startswith("deepseek-v4-"):
-        # DeepSeek V4 默认启用 thinking mode，除非显式关闭。
-        return True
-    return False
-
-
-# Anthropic 分块协议及其兼容别名：这些分块承载供应商思考协议，
-# LangChain 在还原请求时会整体丢弃，需要兼容层原样回传。
-_THINKING_CONTENT_BLOCK_TYPES = frozenset(
-    {"thinking", "redacted_thinking", "reasoning", "reasoning_content"}
-)
-
-
-def _is_thinking_content_block(value: Any) -> bool:
-    """
-    识别承载供应商思考协议的内容分块。
-    """
-    return (
-        isinstance(value, dict)
-        and str(value.get("type") or "").strip().lower()
-        in _THINKING_CONTENT_BLOCK_TYPES
-    )
-
-
-def _extract_thinking_content_blocks(content: Any) -> list[dict[str, Any]]:
-    """
-    提取内容数组中的思考分块。
-
-    部分兼容端点沿用 Anthropic 分块协议，把思考内容放在 assistant
-    `content[].thinking`，并要求后续请求原样回传；分块里的签名字段
-    由端点校验，必须按原样保留，不能在重建时丢弃或合并。
-    """
-    if not isinstance(content, list):
-        return []
-    return [dict(block) for block in content if _is_thinking_content_block(block)]
-
-
-def _restore_thinking_content_blocks(
-        payload_message: dict[str, Any],
-        message: AIMessage,
-) -> None:
-    """
-    把历史响应中的思考分块回填到续轮请求。
-
-    LangChain 在还原请求时会过滤 `thinking`/`reasoning` 分块，这里按
-    分块协议放回 assistant 内容最前，保持端点返回时的顺序；流式聚合
-    产生的裸字符串正文统一转成文本分块，避免混排分块被端点拒绝。
-    """
-    thinking_blocks = _extract_thinking_content_blocks(message.content)
-    if not thinking_blocks:
-        return
-
-    content = payload_message.get("content")
-    if isinstance(content, list):
-        text_blocks = [
-            {"type": "text", "text": block} if isinstance(block, str) else block
-            for block in content
-            if not _is_thinking_content_block(block)
-        ]
-    elif content:
-        text_blocks = [{"type": "text", "text": str(content)}]
-    else:
-        text_blocks = []
-
-    payload_message["content"] = [*thinking_blocks, *text_blocks]
-
-
-def _patch_interleaved_reasoning_request_support(
-        model_cls: Any,
-        *,
-        patch_marker: str,
-        thinking_filter: Any = None,
-        normalize_deepseek_messages: bool = False,
-        inject_missing_as_empty: bool = False,
-) -> None:
-    """
-    为兼容模型统一补回工具调用历史中的 reasoning_content 和思考分块。
-    """
-    if getattr(model_cls, patch_marker, False):
-        return
-
-    original_get_request_payload = getattr(model_cls, "_get_request_payload", None)
-    if not callable(original_get_request_payload):
-        logger.warning(
-            f"{model_cls.__name__} 缺少 _get_request_payload，无法修补 reasoning_content"
-        )
-        return
-
-    @wraps(original_get_request_payload)
-    def _patched_get_request_payload(
-            self: Any, input_: Any, *, stop: Any = None, **kwargs: Any
-    ) -> Any:
-        """
-        按模型思考协议把历史消息中的思考内容补回出站请求。
-        """
-        payload = original_get_request_payload(self, input_, stop=stop, **kwargs)
-        if "messages" not in payload:
-            return payload
-
-        extra_body = getattr(self, "extra_body", None)
-        if extra_body is None:
-            extra_body = (getattr(self, "model_kwargs", None) or {}).get("extra_body")
-        if thinking_filter is not None and not thinking_filter(
-                getattr(self, "model_name", None) or getattr(self, "model", None),
-                extra_body,
-        ):
-            return payload
-
-        messages = self._convert_input(input_).to_messages()
-        for index, payload_message in enumerate(payload["messages"]):
-            if normalize_deepseek_messages:
-                if payload_message.get("role") == "tool" and isinstance(
-                        payload_message.get("content"), list
-                ):
-                    payload_message["content"] = json.dumps(payload_message["content"])
-                elif payload_message.get("role") == "assistant" and isinstance(
-                        payload_message.get("content"), list
-                ):
-                    payload_message["content"] = "".join(
-                        block.get("text", "")
-                        for block in payload_message["content"]
-                        if isinstance(block, dict) and block.get("type") == "text"
-                    )
-
-            if (
-                    payload_message.get("role") != "assistant"
-                    or index >= len(messages)
-                    or not isinstance(messages[index], AIMessage)
-            ):
-                continue
-
-            _restore_thinking_content_blocks(payload_message, messages[index])
-
-            if "reasoning_content" in payload_message:
-                continue
-
-            reasoning_content = messages[index].additional_kwargs.get(
-                "reasoning_content"
-            )
-            if reasoning_content is not None:
-                payload_message["reasoning_content"] = reasoning_content
-            elif inject_missing_as_empty:
-                payload_message["reasoning_content"] = ""
-
-        return payload
-
-    model_cls._get_request_payload = _patched_get_request_payload
-    setattr(model_cls, patch_marker, True)
-
-
-def _patch_openai_interleaved_reasoning_content_support() -> None:
-    """
-    修补 OpenAI-compatible 模型的 interleaved reasoning 内容回传。
-
-    小米 MiMo、部分 Kimi/GLM 等兼容端点会把思考内容放在响应顶层
-    `reasoning_content` 字段；DeepSeek 中转网关等端点则沿用 Anthropic
-    分块协议，把思考内容放在响应 `content[].thinking` 分块中。如果下一轮
-    请求没有把它们随历史 assistant 消息带回，工具调用后续请求会被服务端
-    以 400 拒绝。
-
-    这里不按 provider 白名单判断，而是只在历史 AIMessage 真实保存过
-    `reasoning_content` 或思考分块时回传，避免以后每接入一个同类模型
-    都要单独适配。
-    """
-    try:
-        import langchain_openai.chat_models.base as _openai_base
-        from langchain_openai import ChatOpenAI
-    except Exception as err:
-        logger.debug(f"跳过 langchain-openai reasoning_content 修补：{err}")
-        return
-
-    if not getattr(_openai_base, "_moviepilot_reasoning_response_patched", False):
-        original_convert_dict = getattr(_openai_base, "_convert_dict_to_message", None)
-        original_convert_delta = getattr(
-            _openai_base, "_convert_delta_to_message_chunk", None
-        )
-
-        if callable(original_convert_dict):
-            @wraps(original_convert_dict)
-            def _patched_convert_dict_to_message(message_dict: Any) -> Any:
-                """
-                保留普通响应中的 reasoning_content 以供后续工具轮次复用。
-                """
-                message = original_convert_dict(message_dict)
-                if (
-                        isinstance(message, AIMessage)
-                        and "reasoning_content" in message_dict
-                ):
-                    message.additional_kwargs["reasoning_content"] = (
-                        message_dict.get("reasoning_content") or ""
-                    )
-                return message
-
-            _openai_base._convert_dict_to_message = _patched_convert_dict_to_message
-
-        if callable(original_convert_delta):
-            @wraps(original_convert_delta)
-            def _patched_convert_delta_to_message_chunk(
-                    delta: Any, default_class: Any
-            ) -> Any:
-                """
-                保留流式思考增量，避免聚合后丢失工具轮次所需的思考内容。
-                """
-                chunk = original_convert_delta(delta, default_class)
-                if (
-                        isinstance(chunk, AIMessageChunk)
-                        and "reasoning_content" in delta
-                ):
-                    chunk.additional_kwargs["reasoning_content"] = (
-                        delta.get("reasoning_content") or ""
-                    )
-                return chunk
-
-            _openai_base._convert_delta_to_message_chunk = (
-                _patched_convert_delta_to_message_chunk
-            )
-
-        _openai_base._moviepilot_reasoning_response_patched = True
-
-    _patch_interleaved_reasoning_request_support(
-        ChatOpenAI,
-        patch_marker="_moviepilot_interleaved_reasoning_patched",
-    )
-    logger.debug("已修补 langchain-openai interleaved reasoning_content 回传兼容性")
-
-
-def _patch_openai_responses_instructions_support() -> None:
-    """
-    修补 langchain-openai 在使用 use_responses_api=True 时，
-    提取 system 消息为顶层 instructions 字段。
-    由于 Codex 等模型 (Responses API) 强依赖 instructions 字段，
-    如果没有该字段会报 400 "Instructions are required"。
-    """
-    try:
-        from langchain_openai import ChatOpenAI
-    except Exception as err:
-        logger.debug(f"跳过 langchain-openai instructions 修补：{err}")
-        return
-
-    _patch_openai_interleaved_reasoning_content_support()
-    _patch_openai_responses_empty_output_support()
-
-    if getattr(ChatOpenAI, "_moviepilot_responses_instructions_patched", False):
-        return
-
-    original_get_request_payload = getattr(ChatOpenAI, "_get_request_payload", None)
-    if not callable(original_get_request_payload):
-        logger.warning("langchain-openai 缺少 _get_request_payload，无法修补 instructions")
-        return
-
-    @wraps(original_get_request_payload)
-    def _patched_get_request_payload(
-            self: Any, input_: Any, *, stop: Any = None, **kwargs: Any
-    ) -> Any:
-        """
-        适配 Copilot 与 Codex 端点的参数限制及 Responses 系统指令。
-        """
-        payload = original_get_request_payload(self, input_, stop=stop, **kwargs)
-
-        base_url = str(getattr(self, "openai_api_base", "") or "").lower()
-
-        # 处理 GitHub Copilot 端点兼容性
-        if "githubcopilot.com" in base_url:
-            payload.pop("stream_options", None)
-            payload.pop("metadata", None)
-
-        # 处理 ChatGPT 官方 Responses API (Codex) 端点兼容性
-        is_codex = "chatgpt.com/backend-api/codex" in base_url
-
-        if is_codex and (getattr(self, "use_responses_api", False) or "input" in payload):
-            instructions = payload.get("instructions", "")
-            inputs = payload.get("input", [])
-            new_inputs = []
-
-            for msg in inputs:
-                if isinstance(msg, dict) and msg.get("role") == "system":
-                    content = msg.get("content")
-                    if isinstance(content, str) and content.strip():
-                        if instructions:
-                            instructions += "\n\n" + content
-                        else:
-                            instructions = content
-                else:
-                    new_inputs.append(msg)
-
-            payload["input"] = new_inputs
-            payload["instructions"] = instructions or "You are a helpful assistant."
-            payload["store"] = False
-
-            # Codex 端点不支持的部分常见补全参数，统一清理避免 400 报错
-            unsupported_keys = [
-                "presence_penalty", "frequency_penalty", "top_p", "n", "user",
-                "stop", "metadata", "logit_bias", "logprobs", "top_logprobs",
-                "stream_options", "temperature"
-            ]
-            for key in unsupported_keys:
-                payload.pop(key, None)
-
-        return payload
-
-    ChatOpenAI._get_request_payload = _patched_get_request_payload
-    ChatOpenAI._moviepilot_responses_instructions_patched = True
-    logger.debug("已修补 langchain-openai responses API 的 instructions 兼容性")
-
-
-def _patch_openai_responses_empty_output_support() -> None:
-    """
-    修补 langchain-openai Responses API 流式完成事件 output 为空的兼容性。
-
-    ChatGPT Codex 后端有时会在 `response.completed` chunk 里返回
-    `response.output = None`，但前面的 delta chunk 已经包含实际文本。
-    langchain-openai 在收尾阶段遍历 output 会抛出 TypeError，这里将缺失
-    output 规整为空列表，让收尾 chunk 只承载 usage/metadata。
-    """
-    try:
-        import langchain_openai.chat_models.base as _openai_base
-    except Exception as err:
-        logger.debug(f"跳过 langchain-openai responses output 修补：{err}")
-        return
-
-    if getattr(_openai_base, "_moviepilot_responses_empty_output_patched", False):
-        return
-
-    original_construct = getattr(
-        _openai_base, "_construct_lc_result_from_responses_api", None
-    )
-    if not callable(original_construct):
-        logger.warning("langchain-openai 缺少 Responses API 结果构造函数，无法修补 output")
-        return
-
-    def _clone_response_with_empty_output(response: object) -> object:
-        """
-        复制 Responses 对象，把缺失 output 规整为空列表。
-        """
-        model_copy = getattr(response, "model_copy", None)
-        if callable(model_copy):
-            try:
-                return model_copy(update={"output": []})
-            except Exception as e:
-                logger.debug(f"复制 Responses 对象失败，回退原地修补 output：{e}")
-
-        try:
-            setattr(response, "output", [])
-        except Exception as e:
-            logger.debug(f"原地修补 Responses output 失败：{e}")
-        return response
-
-    @wraps(original_construct)
-    def _patched_construct_lc_result_from_responses_api(
-            response: Any, *args: Any, **kwargs: Any
-    ) -> Any:
-        """
-        在 Responses API 收尾 chunk 缺少 output 时跳过空内容遍历。
-        """
-        if hasattr(response, "output") and getattr(response, "output", None) is None:
-            response = _clone_response_with_empty_output(response)
-        return original_construct(response, *args, **kwargs)
-
-    _openai_base._construct_lc_result_from_responses_api = (
-        _patched_construct_lc_result_from_responses_api
-    )
-    _openai_base._moviepilot_responses_empty_output_patched = True
-    logger.debug("已修补 langchain-openai responses API 空 output 兼容性")
-
-
-_SCHEMA_MAP_KEYWORDS = frozenset({"properties", "$defs", "definitions"})
-_SCHEMA_LIST_KEYWORDS = frozenset({"anyOf", "oneOf", "allOf"})
-_SCHEMA_NODE_KEYWORDS = frozenset({"items", "additionalProperties"})
-_SCHEMA_UNION_KEYWORDS = ("anyOf", "oneOf")
-
-
-def _schema_variant_type(variant: Any) -> str | None:
-    """
-    返回联合分支声明的单一 JSON 类型，无法确定时返回 None。
-    """
-    schema_type = variant.get("type") if isinstance(variant, dict) else None
-    return schema_type if isinstance(schema_type, str) else None
-
-
-def _collapse_schema_union(schema: dict[str, Any], *, gemini_compatible: bool) -> dict[str, Any]:
-    """
-    把不带顶层 type 的 anyOf/oneOf 折叠为单一分支，字段级关键字优先保留。
-    """
-    if "type" in schema:
-        return schema
-    for keyword in _SCHEMA_UNION_KEYWORDS:
-        variants = schema.get(keyword)
-        if not isinstance(variants, list):
-            continue
-        candidates = [variant for variant in variants if _schema_variant_type(variant) != "null"]
-        candidate_types = {_schema_variant_type(variant) for variant in candidates}
-        single_type = len(candidate_types) == 1 and None not in candidate_types
-        if not candidates or not (single_type or gemini_compatible):
-            return schema
-        chosen = next(
-            (variant for variant in candidates if _schema_variant_type(variant)),
-            candidates[0],
-        )
-        field_keywords = {key: value for key, value in schema.items() if key != keyword}
-        return {**(chosen if isinstance(chosen, dict) else {}), **field_keywords}
-    return schema
-
-
-def _infer_gemini_schema_type(schema: dict[str, Any]) -> dict[str, Any]:
-    """
-    为 Gemini 补齐无法从联合推断类型的节点，默认 string 与原生转换一致。
-    """
-    if "type" in schema or any(key in schema for key in ("$ref", *_SCHEMA_LIST_KEYWORDS)):
-        return schema
-    if "properties" in schema:
-        return {**schema, "type": "object"}
-    if "items" in schema:
-        return {**schema, "type": "array"}
-    return {**schema, "type": "string"}
-
-
-def _normalize_tool_schema(schema: Any, *, gemini_compatible: bool) -> Any:
-    """
-    返回规整后的工具参数 JSON Schema 副本，不修改入参。
-
-    非 Gemini 模型保留联合类型及 null 分支；上游可能自动把可选字段转为必填，
-    仅保留 default=None 无法表达可空语义。
-    Gemini 模型：其函数声明要求每个节点都带 type 且不支持 additionalProperties，
-    多类型联合取首个非 null 分支、丢弃 schema 形式的 additionalProperties、无法
-    推断类型的节点按 string 处理，与 langchain-google-genai 的原生转换保持一致。
-
-    :param schema: 工具参数 schema 节点，非字典节点原样返回
-    :param gemini_compatible: 是否输出 Gemini 函数声明可接受的 schema
-    :return: 规整后的新 schema
-    """
-    if not isinstance(schema, dict):
-        return schema
-
-    def _normalize(child: Any) -> Any:
-        """
-        按同一模型兼容策略递归处理子节点。
-        """
-        return _normalize_tool_schema(child, gemini_compatible=gemini_compatible)
-
-    normalized: dict[str, Any] = {}
-    for key, value in schema.items():
-        if key in _SCHEMA_MAP_KEYWORDS and isinstance(value, dict):
-            normalized[key] = {name: _normalize(child) for name, child in value.items()}
-        elif key in _SCHEMA_LIST_KEYWORDS and isinstance(value, list):
-            normalized[key] = [_normalize(child) for child in value]
-        elif key in _SCHEMA_NODE_KEYWORDS and isinstance(value, dict):
-            if gemini_compatible and key == "additionalProperties":
-                continue
-            normalized[key] = _normalize(value)
-        else:
-            normalized[key] = value
-    if gemini_compatible:
-        normalized = _collapse_schema_union(normalized, gemini_compatible=True)
-        return _infer_gemini_schema_type(normalized)
-    return normalized
-
-
-def _normalize_function_tool(tool: Any, *, gemini_compatible: bool) -> Any:
-    """
-    规整 Chat Completions 或 Responses 格式的函数工具；strict 工具保持原样。
-    """
-    if not isinstance(tool, dict) or tool.get("type") != "function":
-        return tool
-    function = tool.get("function")
-    definition = function if isinstance(function, dict) else tool
-    parameters = definition.get("parameters")
-    if definition.get("strict") is True or not isinstance(parameters, dict):
-        return tool
-    normalized = {
-        **definition,
-        "parameters": _normalize_tool_schema(parameters, gemini_compatible=gemini_compatible),
-    }
-    return {**tool, "function": normalized} if definition is function else normalized
-
-
-def _patch_tool_schema_request_support(model_cls: Any, *, patch_marker: str) -> None:
-    """
-    为 OpenAI 兼容模型在请求上线前规整函数工具的参数 schema。
-
-    Pydantic 为 Optional[T] 字段生成不带顶层 type 的 anyOf；把 OpenAI tools 转成
-    Gemini functionDeclaration 的网关不处理 anyOf，整次请求会因字段缺少 type 被
-    400 拒绝。在请求构造出口统一规整，可覆盖主 Agent、子代理与内部模型调用的
-    全部工具，仅对 Gemini 模型折叠联合类型，且不修改已绑定的工具定义。
-
-    :param model_cls: 需要修补的 ChatOpenAI 兼容模型类
-    :param patch_marker: 记录已修补状态的类属性名
-    """
-    if getattr(model_cls, patch_marker, False):
-        return
-    original_get_request_payload = getattr(model_cls, "_get_request_payload", None)
-    if not callable(original_get_request_payload):
-        logger.debug(f"{model_cls.__name__} 缺少 _get_request_payload，跳过工具 schema 规整")
-        return
-
-    @wraps(original_get_request_payload)
-    def _patched_get_request_payload(self: Any, input_: Any, *, stop: Any = None, **kwargs: Any) -> Any:
-        """
-        按模型规整出站工具副本，保留非 Gemini 的原始参数语义。
-        """
-        payload = original_get_request_payload(self, input_, stop=stop, **kwargs)
-        tools = payload.get("tools") if isinstance(payload, dict) else None
-        if not isinstance(tools, list):
-            return payload
-        model_name = getattr(self, "model_name", None) or getattr(self, "model", None)
-        gemini_compatible = "gemini" in str(model_name or "").lower()
-        return {
-            **payload,
-            "tools": [
-                _normalize_function_tool(tool, gemini_compatible=gemini_compatible)
-                for tool in tools
-            ],
-        }
-
-    setattr(model_cls, "_get_request_payload", _patched_get_request_payload)
-    setattr(model_cls, patch_marker, True)
-
-
 class LLMHelper:
     """
     LLM模型相关辅助功能
     """
 
     _DEFAULT_MAX_INPUT_TOKENS = 256_000
-    _OPENAI_REASONING_EFFORT_ORDER = (
-        "none",
-        "minimal",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-    )
 
     @staticmethod
-    def _positive_token_limit(value: Any) -> int | None:
-        """
-        只接受可直接作为模型窗口上限的正整数。
-        """
-        return value if type(value) is int and value > 0 else None
-
-    @classmethod
-    def _source_input_limit(cls, source: dict[str, Any]) -> int | None:
+    def _source_input_limit(source: dict[str, Any]) -> int | None:
         """
         合并同一事实源的 input/context 上限，采用更严格的约束。
         """
         candidates = [
-            cls._positive_token_limit(source.get("input_tokens")),
-            cls._positive_token_limit(source.get("context_tokens")),
+            positive_token_limit(source.get("input_tokens")),
+            positive_token_limit(source.get("context_tokens")),
         ]
         valid = [candidate for candidate in candidates if candidate is not None]
         return min(valid) if valid else None
+
+    @staticmethod
+    def _catalog_output_limit(runtime: dict[str, Any]) -> int | None:
+        """
+        只采用与请求端点匹配的目录输出上限，避免把其他网关的模型能力当成当前事实。
+
+        :param runtime: 已解析的模型运行时及目录数据
+        :return: 目录输出上限（token），没有可信值时为 None
+        """
+        if runtime.get("model_profile_endpoint_matched") is not True:
+            return None
+        record = runtime.get("model_record") or {}
+        limit = (runtime.get("model_metadata") or {}).get("limit") or {}
+        return positive_token_limit(record.get("output_tokens")) or positive_token_limit(limit.get("output"))
 
     @classmethod
     def _normalize_model_profile(
@@ -826,8 +178,8 @@ class LLMHelper:
 
         record_input = cls._source_input_limit(model_record)
         metadata_input = cls._source_input_limit(metadata_source)
-        profile_input = cls._positive_token_limit(profile.get("max_input_tokens"))
-        configured_k = cls._positive_token_limit(get_runtime_setting('LLM_MAX_CONTEXT_TOKENS'))
+        profile_input = positive_token_limit(profile.get("max_input_tokens"))
+        configured_k = positive_token_limit(get_runtime_setting('LLM_MAX_CONTEXT_TOKENS'))
         configured_input = configured_k * 1000 if configured_k else None
 
         endpoint_matched = runtime.get("model_profile_endpoint_matched") is True
@@ -862,18 +214,8 @@ class LLMHelper:
             max_input_tokens = min(constraints)
         profile["max_input_tokens"] = max_input_tokens
 
-        record_output = (
-            cls._positive_token_limit(model_record.get("output_tokens"))
-            if endpoint_matched
-            else None
-        )
-        metadata_output = (
-            cls._positive_token_limit(metadata_limit.get("output"))
-            if endpoint_matched
-            else None
-        )
-        profile_output = cls._positive_token_limit(profile.get("max_output_tokens"))
-        max_output_tokens = record_output or metadata_output or profile_output
+        profile_output = positive_token_limit(profile.get("max_output_tokens"))
+        max_output_tokens = cls._catalog_output_limit(runtime) or profile_output
         if max_output_tokens is not None:
             profile["max_output_tokens"] = max_output_tokens
         else:
@@ -883,277 +225,6 @@ class LLMHelper:
     _SUPPORTED_THINKING_LEVELS = frozenset(
         {"off", "auto", "minimal", "low", "medium", "high", "max", "xhigh"}
     )
-
-    @staticmethod
-    def _normalize_model_name(model_name: str | None) -> str:
-        """
-        统一清理模型名称，便于按模型族做能力映射。
-        """
-        return (model_name or "").strip().lower()
-
-    @classmethod
-    def _normalize_deepseek_reasoning_effort(
-            cls, thinking_level: str | None = None
-    ) -> str | None:
-        """
-        DeepSeek 文档当前建议使用 high/max；兼容常见 effort 别名。
-        """
-        if not thinking_level or thinking_level in {"off", "auto"}:
-            return None
-
-        if thinking_level in {"minimal", "low", "medium", "high"}:
-            return "high"
-        if thinking_level in {"max", "xhigh"}:
-            return "max"
-
-        logger.warning(f"忽略不支持的 DeepSeek reasoning_effort 配置: {thinking_level}")
-        return None
-
-    @classmethod
-    def _normalize_openai_reasoning_effort(
-            cls,
-            thinking_level: str | None = None,
-            supported_efforts: set[str] | None = None,
-    ) -> str | None:
-        """
-        将统一思考级别映射为 OpenAI reasoning_effort。
-
-        max 与 xhigh 是独立级别；保留原值，仅在已知模型不支持时按目录能力降级。
-
-        :param thinking_level: MoviePilot 统一思考级别
-        :param supported_efforts: 模型目录声明的可用 effort，未知时不限制
-        :return: 可发送的 reasoning_effort；不支持时返回 None
-        """
-        if not thinking_level or thinking_level == "auto":
-            return None
-        if thinking_level == "off":
-            normalized_effort = "none"
-        else:
-            normalized_effort = thinking_level
-
-        if supported_efforts is None or normalized_effort in supported_efforts:
-            return normalized_effort
-        if normalized_effort == "none":
-            return None
-
-        effort_order = cls._OPENAI_REASONING_EFFORT_ORDER
-        try:
-            requested_index = effort_order.index(normalized_effort)
-        except ValueError:
-            return None
-
-        supported_indexes = [
-            effort_order.index(effort)
-            for effort in supported_efforts
-            if effort in effort_order and effort != "none"
-        ]
-        if not supported_indexes:
-            return None
-
-        lower_or_equal = [index for index in supported_indexes if index <= requested_index]
-        if lower_or_equal:
-            return effort_order[max(lower_or_equal)]
-        return effort_order[min(supported_indexes)]
-
-    @staticmethod
-    def _resolve_openai_reasoning_efforts(
-            model_metadata: Any,
-    ) -> set[str] | None:
-        """
-        从模型目录元数据提取 OpenAI reasoning_effort 能力。
-
-        返回 None 表示目录没有提供可判断的能力信息，空集合表示已明确
-        声明模型不支持 effort 控制。
-        """
-        if not isinstance(model_metadata, dict):
-            return None
-
-        if "reasoning_options" not in model_metadata:
-            if model_metadata.get("reasoning") is False:
-                return set()
-            return None
-
-        raw_options = model_metadata.get("reasoning_options")
-        if raw_options is None:
-            return set()
-        if not isinstance(raw_options, list):
-            return None
-
-        efforts: set[str] = set()
-        for option in raw_options:
-            if not isinstance(option, dict) or option.get("type") != "effort":
-                continue
-            values = option.get("values") or []
-            if not isinstance(values, list):
-                continue
-            for value in values:
-                normalized_value = str(value or "").strip().lower()
-                if normalized_value:
-                    efforts.add(normalized_value)
-        return efforts
-
-    @classmethod
-    def _build_google_thinking_kwargs(
-            cls, model_name: str, thinking_level: Optional[str]
-    ) -> dict[str, Any]:
-        """
-        Gemini 3 使用 thinking_level；Gemini 2.5 使用 thinking_budget。
-
-        Gemini 3.8 Flash 与 Gemini 3 Pro 不接受 minimal，也不能完全关闭思考，因此将关闭和最小映射到 low。
-
-        :param model_name: 已规范化的模型标识
-        :param thinking_level: 用户选择的统一思考级别
-        :return: 当前模型支持的 Google 原生思考参数
-        """
-        level = thinking_level or "auto"
-        if not model_name or level == "auto":
-            return {}
-
-        if "gemini-2.5" in model_name:
-            if level == "off":
-                if "pro" in model_name:
-                    # Gemini 2.5 Pro 官方不支持完全关闭思考，回退到最小预算。
-                    return {
-                        "thinking_budget": 128,
-                        "include_thoughts": False,
-                    }
-                return {
-                    "thinking_budget": 0,
-                    "include_thoughts": False,
-                }
-
-            budget_map = {
-                "minimal": 512,
-                "low": 1024,
-                "medium": 4096,
-                "high": 8192,
-                "max": 24576,
-                "xhigh": 24576,
-            }
-            budget = budget_map.get(level)
-            return (
-                {
-                    "thinking_budget": budget,
-                    "include_thoughts": False,
-                }
-                if budget is not None
-                else {}
-            )
-
-        if "gemini-3" in model_name:
-            is_pro = "-pro" in model_name
-            minimum_level = (
-                "low" if "gemini-3.8-flash" in model_name or is_pro else "minimal"
-            )
-            level_map = {
-                "off": minimum_level,
-                "minimal": minimum_level,
-                "low": "low",
-                "medium": "medium",
-                "high": "high",
-                "max": "high",
-                "xhigh": "high",
-            }
-            google_level = level_map.get(level)
-            return (
-                {
-                    "thinking_level": google_level,
-                    "include_thoughts": False,
-                }
-                if google_level
-                else {}
-            )
-
-        return {}
-
-    @classmethod
-    def _build_kimi_thinking_kwargs(
-            cls, model_name: str, thinking_level: Optional[str]
-    ) -> dict[str, Any]:
-        """
-        Kimi 当前公开文档仅支持思考开关，不支持显式深度调节。
-        """
-        if model_name.startswith("kimi-k2-thinking"):
-            return {}
-        if thinking_level == "off":
-            return {"extra_body": {"thinking": {"type": "disabled"}}}
-        return {}
-
-    @classmethod
-    def _build_thinking_kwargs(
-            cls,
-            provider: str,
-            model: str | None,
-            thinking_level: str | None = None,
-            model_metadata: Any = None,
-    ) -> dict[str, Any]:
-        """
-        按 provider/model 生成思考模式相关参数。
-
-        优先使用 LangChain/OpenAI SDK 已支持的原生字段；仅在 provider
-        明确要求自定义请求体时，才回退到 extra_body。
-        """
-        provider_name = (provider or "").strip().lower()
-        model_name = cls._normalize_model_name(model)
-
-        if provider_name == "deepseek":
-            if thinking_level == "off":
-                return {"extra_body": {"thinking": {"type": "disabled"}}}
-            if thinking_level == "auto":
-                return {}
-
-            kwargs: dict[str, Any] = {"extra_body": {"thinking": {"type": "enabled"}}}
-            deepseek_effort = cls._normalize_deepseek_reasoning_effort(
-                thinking_level
-            )
-            if deepseek_effort:
-                kwargs["reasoning_effort"] = deepseek_effort
-            return kwargs
-
-        if model_name.startswith(("kimi-k2.5", "kimi-k2.6", "kimi-k2-thinking")):
-            return cls._build_kimi_thinking_kwargs(model_name, thinking_level)
-
-        if not model_name:
-            return {}
-
-        # OpenAI-compatible 端点的模型名可能是用户自定义值，不能用官方模型前缀
-        # 判断能力；已知目录能力优先约束，未知目录则保留兼容端点的透传能力。
-        if provider_name in {"openai", "chatgpt"}:
-            supported_efforts = cls._resolve_openai_reasoning_efforts(model_metadata)
-            if supported_efforts is not None and not supported_efforts:
-                if thinking_level not in {None, "auto", "off"}:
-                    logger.warning(
-                        f"模型 {model_name} 未声明 OpenAI reasoning_effort 能力，"
-                        f"忽略思考级别: {thinking_level}"
-                    )
-                return {}
-
-            requested_effort = cls._normalize_openai_reasoning_effort(thinking_level)
-            openai_effort = cls._normalize_openai_reasoning_effort(
-                thinking_level,
-                supported_efforts=supported_efforts,
-            )
-            if not openai_effort:
-                return {}
-            if supported_efforts is None:
-                logger.debug(
-                    f"模型 {model_name} 未找到 reasoning_options，"
-                    f"按 OpenAI-compatible 约定透传 reasoning_effort: {openai_effort}"
-                )
-            elif requested_effort != openai_effort:
-                logger.warning(
-                    f"模型 {model_name} 不支持思考级别 {thinking_level}，"
-                    f"降级为可用级别: {openai_effort}"
-                )
-            return {"reasoning_effort": openai_effort}
-
-        # Gemini 使用 google-genai / langchain-google-genai 内置思考控制参数。
-        if provider_name == "google":
-            return cls._build_google_thinking_kwargs(
-                model_name, thinking_level
-            )
-
-        return {}
 
     @staticmethod
     def _metadata_supports_image_input(metadata: Any) -> Optional[bool]:
@@ -1324,121 +395,6 @@ class LLMHelper:
             headers["User-Agent"] = normalized_user_agent
         return headers or None
 
-    @staticmethod
-    def _matches_endpoint_host(base_url: str | None, expected_host: str) -> bool:
-        """
-        严格匹配官方 API 主机，避免向兼容端点发送供应商专属参数。
-        """
-        try:
-            return (urlsplit(str(base_url or "")).hostname or "").lower() == expected_host
-        except ValueError:
-            return False
-
-    @classmethod
-    def _build_openai_prompt_cache_options(
-            cls,
-            *,
-            provider: str,
-            base_url: str | None,
-            use_responses_api: bool | None,
-            prompt_cache_key: str | None,
-            default_headers: dict[str, str] | None,
-            model_kwargs: dict[str, Any],
-    ) -> tuple[dict[str, str] | None, dict[str, Any]]:
-        """
-        为官方端点及通用 OpenAI 兼容 Responses 构造稳定缓存路由参数。
-
-        :param provider: 提供商标识；openai 对应用户配置的通用兼容入口
-        :param base_url: 实际 API 地址，用于识别供应商专属协议
-        :param use_responses_api: 本次实际是否使用 Responses；None 表示未强制指定
-        :param prompt_cache_key: 稳定且脱敏的会话键；空值不添加缓存参数
-        :param default_headers: 原始请求头，不原地修改
-        :param model_kwargs: 原始模型参数，不原地修改其 extra_body
-        :return: 合入会话路由参数的请求头与模型参数副本
-        """
-        cache_key = str(prompt_cache_key or "").strip()
-        headers = dict(default_headers or {})
-        kwargs = dict(model_kwargs)
-        provider_name = str(provider or "").strip().lower()
-        if cls._matches_endpoint_host(base_url, "opencode.ai"):
-            # 主对话沿用脱敏缓存键；独立测试、摘要调用的标识在模型实例内复用。
-            headers["x-opencode-session"] = cache_key or f"moviepilot-{uuid4().hex}"
-            if not any(key.lower() == "user-agent" for key in headers):
-                headers["User-Agent"] = "MoviePilot"
-            return headers, kwargs
-        if not cache_key:
-            return headers or None, kwargs
-
-        is_openai = provider_name in {"chatgpt", "openai"} and cls._matches_endpoint_host(
-            base_url,
-            "api.openai.com",
-        )
-        is_xai = provider_name == "xai" and cls._matches_endpoint_host(
-            base_url,
-            "api.x.ai",
-        )
-        # Responses 的标准缓存键也供 Sub2API 等网关维持会话路由；
-        # 通用 Chat Completions 仍保留原有兼容边界，避免向旧服务增加参数。
-        is_compatible_responses = provider_name == "openai" and use_responses_api is True
-        if not is_openai and not is_xai and not is_compatible_responses:
-            return headers or None, kwargs
-
-        if is_xai and use_responses_api is not True:
-            headers["x-grok-conv-id"] = cache_key
-            return headers, kwargs
-
-        extra_body = dict(kwargs.get("extra_body") or {})
-        extra_body["prompt_cache_key"] = cache_key
-        kwargs["extra_body"] = extra_body
-        return headers or None, kwargs
-
-    @staticmethod
-    def _with_prompt_cache_control(
-            model_cls: type,
-            cache_control: dict[str, str],
-    ) -> type:
-        """
-        创建在最终模型绑定阶段保留缓存控制参数的适配类。
-        """
-
-        base_bind = cast(Callable[..., Any], getattr(model_cls, "bind"))
-
-        def bind(self: Any, **kwargs: Any) -> Any:
-            """
-            绑定调用参数，并补入当前 Provider 的默认缓存控制。
-            """
-            kwargs.setdefault("cache_control", dict(cache_control))
-            return base_bind(self, **kwargs)
-
-        model_name = f"PromptCaching{model_cls.__name__}"
-        return type(
-            model_name,
-            (model_cls,),
-            {"__doc__": "保留提示词缓存参数的模型适配器。", "bind": bind},
-        )
-
-    @classmethod
-    def _use_anthropic_prompt_cache(
-            cls,
-            *,
-            provider: str,
-            runtime: dict[str, Any],
-            prompt_cache_key: str | None,
-    ) -> bool:
-        """
-        判断当前运行时是否为可安全启用缓存的 Anthropic 官方端点。
-        """
-        return (
-            bool(str(prompt_cache_key or "").strip())
-            and str(provider or "").strip().lower() == "anthropic"
-            and str(runtime.get("runtime") or "").strip().lower()
-            == "anthropic_compatible"
-            and cls._matches_endpoint_host(
-                runtime.get("base_url"),
-                "api.anthropic.com",
-            )
-        )
-
     @classmethod
     def _should_use_openai_responses_api(
             cls,
@@ -1472,7 +428,7 @@ class LLMHelper:
             return None
 
         base_url = str(runtime.get("base_url") or "").strip().lower()
-        if not cls._matches_endpoint_host(base_url, "api.openai.com"):
+        if not matches_endpoint_host(base_url, "api.openai.com"):
             return None
 
         metadata = runtime.get("model_metadata") or {}
@@ -1717,7 +673,7 @@ class LLMHelper:
             runtime.get("default_headers"),
             user_agent=user_agent_value,
         )
-        thinking_kwargs = cls._build_thinking_kwargs(
+        thinking_kwargs = model_patches.thinking_options(
             provider=provider_name,
             model=model_name,
             thinking_level=normalized_thinking_level,
@@ -1728,7 +684,7 @@ class LLMHelper:
             runtime=runtime,
             api_protocol=effective_api_protocol,
         )
-        default_headers, openai_model_kwargs = cls._build_openai_prompt_cache_options(
+        default_headers, openai_model_kwargs = model_patches.openai_prompt_cache_options(
             provider=provider_name,
             base_url=runtime.get("base_url"),
             use_responses_api=use_responses_api,
@@ -1740,15 +696,13 @@ class LLMHelper:
 
         llm_model: Any
         if runtime["runtime"] == "google":
-            # 修补 Gemini 2.5 思考模型的 thought_signature 兼容性
-            _patch_gemini_thought_signature()
-
             # 统一使用 langchain-google-genai 原生接口
             # 不使用 OpenAI 兼容端点，因其不支持 Gemini 思考模型的 thought_signature，
             # 会导致工具调用时报错 400
             from langchain_google_genai import ChatGoogleGenerativeAI
 
             # Google SDK 不接受 None；留空时保留 SDK 对各模型默认温度的选择。
+            model_patches.install("google", ChatGoogleGenerativeAI)
             llm_model = ChatGoogleGenerativeAI(
                 model=model_name,
                 api_key=runtime["api_key"],
@@ -1766,15 +720,7 @@ class LLMHelper:
         ):
             from langchain_deepseek import ChatDeepSeek
 
-            _patch_interleaved_reasoning_request_support(
-                ChatDeepSeek,
-                patch_marker="_moviepilot_reasoning_content_patched",
-                thinking_filter=lambda model_name, extra_body: (
-                    _is_deepseek_thinking_enabled(model_name, extra_body)
-                ),
-                normalize_deepseek_messages=True,
-                inject_missing_as_empty=True,
-            )
+            model_patches.install("deepseek", ChatDeepSeek)
             llm_model = ChatDeepSeek(
                 model=model_name,
                 api_key=runtime["api_key"],
@@ -1792,14 +738,10 @@ class LLMHelper:
             from langchain_aws import ChatBedrockConverse
 
             bedrock_model_cls = ChatBedrockConverse
-            if (
-                    str(prompt_cache_key or "").strip()
-                    and runtime.get("supports_prompt_cache")
+            if cached_model_cls := model_patches.prompt_cache_model(
+                    ChatBedrockConverse, provider=provider_name, runtime=runtime, prompt_cache_key=prompt_cache_key,
             ):
-                bedrock_model_cls = cls._with_prompt_cache_control(
-                    ChatBedrockConverse,
-                    {"type": "default"},
-                )
+                bedrock_model_cls = cached_model_cls
 
             aws_region = runtime.get("aws_region") or "us-east-1"
             aws_auth = runtime.get("aws_auth") or {}
@@ -1823,15 +765,10 @@ class LLMHelper:
             from langchain_anthropic import ChatAnthropic
 
             anthropic_model_cls = ChatAnthropic
-            if cls._use_anthropic_prompt_cache(
-                    provider=provider_name,
-                    runtime=runtime,
-                    prompt_cache_key=prompt_cache_key,
+            if cached_model_cls := model_patches.prompt_cache_model(
+                    ChatAnthropic, provider=provider_name, runtime=runtime, prompt_cache_key=prompt_cache_key,
             ):
-                anthropic_model_cls = cls._with_prompt_cache_control(
-                    ChatAnthropic,
-                    {"type": "ephemeral"},
-                )
+                anthropic_model_cls = cached_model_cls
 
             llm_model = anthropic_model_cls(
                 model=model_name,
@@ -1844,19 +781,16 @@ class LLMHelper:
                 stream_usage=True,
                 anthropic_proxy=llm_proxy,
                 default_headers=default_headers,
+                **model_patches.messages_options(
+                    runtime, normalized_thinking_level, cls._catalog_output_limit(runtime),
+                ),
                 **thinking_kwargs,
             )
         else:
             from langchain_openai import ChatOpenAI
 
-            _patch_openai_responses_instructions_support()
-            _patch_tool_schema_request_support(
-                ChatOpenAI,
-                patch_marker="_moviepilot_tool_schema_patched",
-            )
-
-            # ChatGPT Codex 端点强制要求 stream: True
-            if runtime.get("use_responses_api") and "chatgpt.com/backend-api/codex" in str(runtime.get("base_url") or ""):
+            model_patches.install("openai", ChatOpenAI)
+            if model_patches.should_force_openai_streaming(runtime):
                 streaming = True
 
             llm_model = ChatOpenAI(

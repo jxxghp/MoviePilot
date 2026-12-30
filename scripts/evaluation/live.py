@@ -28,16 +28,13 @@ def _build_model(settings: ModelSettings, tracker: ModelUsageTracker) -> tuple[A
     if settings.auth_mode == "codex_oauth":
         from langchain_openai import ChatOpenAI
 
-        from app.agent.llm.helper import (
-            LLMHelper,
-            _patch_openai_responses_instructions_support,
-        )
+        from app.agent.llm.patches import loader, openai
 
-        _patch_openai_responses_instructions_support()
+        loader.install("openai", ChatOpenAI)
         headers = {"originator": "moviepilot"}
         if settings.account_id:
             headers["ChatGPT-Account-Id"] = settings.account_id
-        reasoning_effort = LLMHelper._normalize_openai_reasoning_effort(settings.reasoning_effort)
+        reasoning_effort = openai.normalize_reasoning_effort(settings.reasoning_effort)
         options: dict[str, Any] = {
             "model": settings.model,
             "api_key": settings.api_key,
@@ -67,14 +64,11 @@ def _build_model(settings: ModelSettings, tracker: ModelUsageTracker) -> tuple[A
         # 签名合同，评测复用这条原生路径，避免把 provider 缺陷误判为模型能力。
         from langchain_google_genai import ChatGoogleGenerativeAI
 
-        from app.agent.llm.helper import (
-            LLMHelper,
-            _build_google_client_args,
-            _patch_gemini_thought_signature,
-        )
+        from app.agent.llm.helper import _build_google_client_args
+        from app.agent.llm.patches import google, loader
 
-        _patch_gemini_thought_signature()
-        thinking_kwargs = LLMHelper._build_google_thinking_kwargs(
+        loader.install("google", ChatGoogleGenerativeAI)
+        thinking_kwargs = google.thinking_options(
             settings.model,
             settings.reasoning_effort,
         )

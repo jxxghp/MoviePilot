@@ -43,9 +43,9 @@
       "app.application": 0,
       "app.chain": 0
     },
-    "count": 52,
+    "count": 54,
     "counts_by_kind": {
-      "network_sdk": 22,
+      "network_sdk": 24,
       "protocol_operation": 8,
       "raw_transport": 22
     },
@@ -417,30 +417,49 @@
       },
       {
         "bindings": [
-          "from:langchain_google_genai.ChatGoogleGenerativeAI as ChatGoogleGenerativeAI",
-          "import:langchain_google_genai.chat_models as _cm"
+          "from:langchain_google_genai.ChatGoogleGenerativeAI as ChatGoogleGenerativeAI"
         ],
-        "fingerprint": "79ae88c63908da9ea36dcfc23c4ad5345bc5d1977b80cc2e0b89292d063ed8ee",
+        "fingerprint": "b8b1f4209d5382acb7fe964acbc201d46fc11eec1d5c2c9f35bca6d168a37036",
         "kind": "network_sdk",
         "source": "app.agent.llm.helper",
         "target": "langchain_google_genai",
         "uses": [
-          "LLMHelper.get_llm|call:ChatGoogleGenerativeAI",
-          "_patch_gemini_thought_signature._patched_parse_chat_history|call:chat_models._parse_chat_history"
+          "LLMHelper.get_llm|call:ChatGoogleGenerativeAI"
         ]
       },
       {
         "bindings": [
-          "from:langchain_openai.ChatOpenAI as ChatOpenAI",
-          "import:langchain_openai.chat_models.base as _openai_base"
+          "from:langchain_openai.ChatOpenAI as ChatOpenAI"
         ],
-        "fingerprint": "15775bf1694780d5cf516e6cc3d3b5174ebb25e3038433132d3071e6abceba52",
+        "fingerprint": "b6b186904369910ddddcfcd86a9c53943de2d2b53afe8eed26cde6404bbf11ba",
         "kind": "network_sdk",
         "source": "app.agent.llm.helper",
         "target": "langchain_openai",
         "uses": [
           "LLMHelper.get_llm|call:ChatOpenAI"
         ]
+      },
+      {
+        "bindings": [
+          "import:langchain_google_genai.chat_models as _cm"
+        ],
+        "fingerprint": "c0dddaad85d1292e3a0ba6d3310406e3709e5ffb9c1cbdede00e19cee625ddfc",
+        "kind": "network_sdk",
+        "source": "app.agent.llm.patches.google",
+        "target": "langchain_google_genai",
+        "uses": [
+          "install._patched_parse_chat_history|call:chat_models._parse_chat_history"
+        ]
+      },
+      {
+        "bindings": [
+          "import:langchain_openai.chat_models.base as _openai_base"
+        ],
+        "fingerprint": "4c0f444777a0c49919e7f9fde8aef29499f48ca982029fda05f90aab787faf2c",
+        "kind": "network_sdk",
+        "source": "app.agent.llm.patches.openai",
+        "target": "langchain_openai",
+        "uses": []
       },
       {
         "bindings": [
@@ -986,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11951,
-  "edge_sha256": "f182d891a061247c15a4eec2fbb1aa24c8503cdb8394e8211d0a003fe758ae26",
+  "edge_count": 11993,
+  "edge_sha256": "858f99242bebf5f03c66263d025ee0f2e83e9523acad0f60f8c129ced0617ea7",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1592,11 +1611,51 @@
     "app.agent.llm.helper -> app.agent.llm",
     "app.agent.llm.helper -> app.agent.llm.discovery",
     "app.agent.llm.helper -> app.agent.llm.gateway",
+    "app.agent.llm.helper -> app.agent.llm.patches",
+    "app.agent.llm.helper -> app.agent.llm.patches.common",
+    "app.agent.llm.helper -> app.agent.llm.patches.loader",
     "app.agent.llm.helper -> app.agent.llm.tools",
     "app.agent.llm.helper -> app.runtime",
     "app.agent.llm.helper -> app.runtime.log",
     "app.agent.llm.helper -> app.runtime.settings",
     "app.agent.llm.helper -> app.runtime.thread",
+    "app.agent.llm.patches.deepseek -> app.agent",
+    "app.agent.llm.patches.deepseek -> app.agent.llm",
+    "app.agent.llm.patches.deepseek -> app.agent.llm.patches",
+    "app.agent.llm.patches.deepseek -> app.agent.llm.patches.reasoning",
+    "app.agent.llm.patches.deepseek -> app.runtime",
+    "app.agent.llm.patches.deepseek -> app.runtime.log",
+    "app.agent.llm.patches.google -> app.runtime",
+    "app.agent.llm.patches.google -> app.runtime.log",
+    "app.agent.llm.patches.kimi -> app.agent",
+    "app.agent.llm.patches.kimi -> app.agent.llm",
+    "app.agent.llm.patches.kimi -> app.agent.llm.patches",
+    "app.agent.llm.patches.kimi -> app.agent.llm.patches.common",
+    "app.agent.llm.patches.loader -> app.agent",
+    "app.agent.llm.patches.loader -> app.agent.llm",
+    "app.agent.llm.patches.loader -> app.agent.llm.patches",
+    "app.agent.llm.patches.loader -> app.agent.llm.patches.common",
+    "app.agent.llm.patches.loader -> app.agent.llm.patches.deepseek",
+    "app.agent.llm.patches.loader -> app.agent.llm.patches.google",
+    "app.agent.llm.patches.loader -> app.agent.llm.patches.kimi",
+    "app.agent.llm.patches.loader -> app.agent.llm.patches.openai",
+    "app.agent.llm.patches.loader -> app.agent.llm.patches.prompt_cache",
+    "app.agent.llm.patches.openai -> app.agent",
+    "app.agent.llm.patches.openai -> app.agent.llm",
+    "app.agent.llm.patches.openai -> app.agent.llm.patches",
+    "app.agent.llm.patches.openai -> app.agent.llm.patches.common",
+    "app.agent.llm.patches.openai -> app.agent.llm.patches.reasoning",
+    "app.agent.llm.patches.openai -> app.agent.llm.patches.tool_schema",
+    "app.agent.llm.patches.openai -> app.runtime",
+    "app.agent.llm.patches.openai -> app.runtime.log",
+    "app.agent.llm.patches.prompt_cache -> app.agent",
+    "app.agent.llm.patches.prompt_cache -> app.agent.llm",
+    "app.agent.llm.patches.prompt_cache -> app.agent.llm.patches",
+    "app.agent.llm.patches.prompt_cache -> app.agent.llm.patches.common",
+    "app.agent.llm.patches.reasoning -> app.runtime",
+    "app.agent.llm.patches.reasoning -> app.runtime.log",
+    "app.agent.llm.patches.tool_schema -> app.runtime",
+    "app.agent.llm.patches.tool_schema -> app.runtime.log",
     "app.agent.llm.provider -> app.agent",
     "app.agent.llm.provider -> app.agent.llm",
     "app.agent.llm.provider -> app.agent.llm.auth",
@@ -1687,6 +1746,8 @@
     "app.agent.middleware.guardrails -> app.agent.tools.impl",
     "app.agent.middleware.guardrails -> app.agent.tools.impl.api",
     "app.agent.middleware.guardrails -> app.agent.tools.result",
+    "app.agent.middleware.guardrails -> app.runtime",
+    "app.agent.middleware.guardrails -> app.runtime.log",
     "app.agent.middleware.invocation -> app.agent",
     "app.agent.middleware.invocation -> app.agent.policy",
     "app.agent.middleware.invocation -> app.agent.policy.api",
@@ -12941,7 +13002,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1310,
+  "module_count": 1320,
   "modules": [
     "app",
     "app.adapters",
@@ -13070,6 +13131,16 @@
     "app.agent.llm.discovery",
     "app.agent.llm.gateway",
     "app.agent.llm.helper",
+    "app.agent.llm.patches",
+    "app.agent.llm.patches.common",
+    "app.agent.llm.patches.deepseek",
+    "app.agent.llm.patches.google",
+    "app.agent.llm.patches.kimi",
+    "app.agent.llm.patches.loader",
+    "app.agent.llm.patches.openai",
+    "app.agent.llm.patches.prompt_cache",
+    "app.agent.llm.patches.reasoning",
+    "app.agent.llm.patches.tool_schema",
     "app.agent.llm.provider",
     "app.agent.llm.runtime",
     "app.agent.llm.session",

@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from app.agent.llm import discovery as discovery_module
+from app.agent.llm.helper import LLMHelper
 from app.agent.llm.provider import (
     LLMProviderError,
     LLMProviderManager,
@@ -953,6 +954,50 @@ def test_resolve_runtime_prefers_kimi_for_coding_preset_runtime() -> None:
     assert runtime["runtime"] == "anthropic_compatible"
     assert runtime["base_url"] == "https://api.kimi.com/coding"
     assert runtime["model_profile_endpoint_matched"]
+
+
+@pytest.mark.usefixtures("_isolate_provider_manager")
+@pytest.mark.parametrize(("output_limit", "level", "expected_tokens", "effort"), [
+    (None, "auto", 16384, None),
+    (1048576, "max", 16384, "max"),
+    (1048576, "off", 16384, "low"),
+    (8192, "medium", 8192, "high"),
+])
+def test_kimi_coding_serializes_request_with_or_without_catalog(output_limit, level, expected_tokens, effort):
+    """
+    使用真实 Kimi 预设和 SDK 验证冷缓存回退、目录上限与思考协议。
+
+    :param output_limit: 目录声明的输出上限，None 代表冷缓存
+    :param level: MoviePilot 思考级别
+    :param expected_tokens: 预期写入单次请求的 token 上限
+    :param effort: 预期的服务端思考级别，None 表示交给服务决定
+    """
+    manager = LLMProviderManager()
+    manager._models_dev_data = {} if output_limit is None else {
+        "kimi-code-plan-cn": {
+            "models": {"k3.2-flash": {"limit": {"context": 1048576, "output": output_limit}, "reasoning": True}},
+        },
+    }
+
+    async def scenario():
+        """
+        从预设解析模型并序列化真实 SDK 消息，无需连接 Kimi。
+        """
+        model = await LLMHelper.get_llm(
+            provider="moonshot", model="k3.2-flash", api_key="offline-key", use_proxy=False,
+            base_url="https://api.kimi.com/coding/v1", base_url_preset="moonshot-kimi-coding",
+            web_search_mode="disabled", thinking_level=level, provider_runtime=manager,
+        )
+        try:
+            payload = model._get_request_payload("只回复 OK")
+            assert payload["max_tokens"] == expected_tokens
+            assert payload.get("output_config", {}).get("effort") == effort
+            assert "thinking" not in payload
+            assert model.profile.get("max_output_tokens") == output_limit
+        finally:
+            await LLMHelper.close_llm(model)
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.usefixtures("_isolate_provider_manager")

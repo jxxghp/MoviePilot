@@ -46,7 +46,12 @@ from app.agent.mcp import agent_mcp_manager
 from app.agent.memory import MemoryManager, memory_manager
 from app.agent.middleware.code import CodeCaptureMiddleware, CodeExecutionMiddleware
 from app.agent.middleware.config import RuntimeConfigMiddleware
-from app.agent.middleware.guardrails import GUARDRAIL_KEY, ToolGuardrailsMiddleware
+from app.agent.middleware.guardrails import (
+    GUARDRAIL_KEY,
+    OUTPUT_TRUNCATED,
+    OUTPUT_TRUNCATED_NOTICE,
+    ToolGuardrailsMiddleware,
+)
 from app.agent.middleware.invocation import InvocationMiddleware
 from app.agent.middleware.jobs import (
     JobsMiddleware,
@@ -2722,8 +2727,13 @@ class MoviePilotAgent:
             return ''
         messages = get_state(config).values.get('messages', [])
         if isinstance(messages, list) and messages and isinstance(messages[-1], AIMessage):
-            if messages[-1].additional_kwargs.get(GUARDRAIL_KEY):
-                return str(LLMHelper.extract_text_content(messages[-1].content))
+            final = messages[-1]
+            guardrail = final.additional_kwargs.get(GUARDRAIL_KEY)
+            if isinstance(guardrail, dict) and guardrail:
+                if guardrail.get('code') == OUTPUT_TRUNCATED:
+                    # 截断前的正文已经通过模型 token 发出，流式收尾只补宿主提示。
+                    return OUTPUT_TRUNCATED_NOTICE
+                return str(LLMHelper.extract_text_content(final.content))
         return ''
 
     @staticmethod

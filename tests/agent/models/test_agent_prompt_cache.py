@@ -5,7 +5,7 @@
 import pytest
 from langchain_core.messages import AIMessage
 
-from app.agent.llm.helper import LLMHelper
+from app.agent.llm.patches import openai, prompt_cache
 from app.agent.llm.provider import LLMProviderManager
 from app.agent.middleware.usage import UsageMiddleware
 from app.agent.orchestrator import MoviePilotAgent
@@ -128,7 +128,7 @@ def test_openai_prompt_cache_options_only_target_official_endpoints() -> None:
     """
     OpenAI 专属缓存参数不得泄露到第三方兼容端点。
     """
-    headers, kwargs = LLMHelper._build_openai_prompt_cache_options(
+    headers, kwargs = openai.prompt_cache_options(
         provider="openai",
         base_url="https://api.openai.com/v1",
         use_responses_api=False,
@@ -136,7 +136,7 @@ def test_openai_prompt_cache_options_only_target_official_endpoints() -> None:
         default_headers={"User-Agent": "MoviePilot"},
         model_kwargs={"extra_body": {"existing": True}},
     )
-    _, compatible_kwargs = LLMHelper._build_openai_prompt_cache_options(
+    _, compatible_kwargs = openai.prompt_cache_options(
         provider="openai",
         base_url="https://api.openai.com.example/v1",
         use_responses_api=False,
@@ -157,7 +157,7 @@ def test_xai_chat_completions_uses_stable_conversation_header() -> None:
     """
     xAI Chat Completions 应使用官方会话缓存路由请求头。
     """
-    headers, kwargs = LLMHelper._build_openai_prompt_cache_options(
+    headers, kwargs = openai.prompt_cache_options(
         provider="xai",
         base_url="https://api.x.ai/v1",
         use_responses_api=None,
@@ -185,7 +185,7 @@ def test_compatible_responses_cache_options(
     """
     original_headers = {"User-Agent": "MoviePilot"}
     original_kwargs = {"extra_body": {"existing": True}}
-    headers, kwargs = LLMHelper._build_openai_prompt_cache_options(
+    headers, kwargs = openai.prompt_cache_options(
         provider=provider,
         base_url="https://sub2api.example/v1",
         use_responses_api=use_responses_api,
@@ -224,7 +224,7 @@ def test_prompt_cache_adapter_preserves_control_after_tool_binding() -> None:
             """
             return self.bind(tools=tools, **kwargs)
 
-    cached_model_cls = LLMHelper._with_prompt_cache_control(
+    cached_model_cls = prompt_cache._with_prompt_cache_control(
         FakeModel,
         {"type": "default"},
     )
@@ -239,7 +239,7 @@ def test_anthropic_cache_control_only_targets_official_endpoint() -> None:
     """
     Anthropic 原生缓存控制不得发送到第三方兼容端点。
     """
-    official = LLMHelper._use_anthropic_prompt_cache(
+    official = prompt_cache.uses_anthropic_cache(
         provider="anthropic",
         runtime={
             "runtime": "anthropic_compatible",
@@ -247,7 +247,7 @@ def test_anthropic_cache_control_only_targets_official_endpoint() -> None:
         },
         prompt_cache_key="cache-key",
     )
-    compatible = LLMHelper._use_anthropic_prompt_cache(
+    compatible = prompt_cache.uses_anthropic_cache(
         provider="minimax",
         runtime={
             "runtime": "anthropic_compatible",

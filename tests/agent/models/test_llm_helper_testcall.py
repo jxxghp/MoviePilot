@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from app.agent.llm.patches import loader as model_patches
+from app.agent.llm.patches import openai, reasoning
 from app.testing import stub_modules
 
 
@@ -593,7 +595,7 @@ def test_openai_compatible_patch_preserves_stream_reasoning_content() -> None:
 
     fake_modules, openai_base = _build_fake_openai_modules()
     with patch.dict(sys.modules, fake_modules):
-        llm_module._patch_openai_interleaved_reasoning_content_support()
+        openai.patch_interleaved_reasoning(fake_modules["langchain_openai"].ChatOpenAI)
 
         chunk = openai_base._convert_delta_to_message_chunk(
             {"role": "assistant", "content": "", "reasoning_content": "先调用工具"},
@@ -635,7 +637,7 @@ def test_openai_responses_patch_handles_completed_chunk_without_output() -> None
                 _FakeResponse(None)
             )
 
-        llm_module._patch_openai_responses_instructions_support()
+        openai.install(fake_modules["langchain_openai"].ChatOpenAI)
         result = openai_base._construct_lc_result_from_responses_api(
             _FakeResponse(None),
             schema=object,
@@ -651,7 +653,7 @@ def test_openai_compatible_patch_injects_xiaomi_reasoning_content() -> None:
     """
     fake_modules, _ = _build_fake_openai_modules()
     with patch.dict(sys.modules, fake_modules):
-        llm_module._patch_openai_interleaved_reasoning_content_support()
+        openai.patch_interleaved_reasoning(fake_modules["langchain_openai"].ChatOpenAI)
         llm = _FakeChatOpenAIForPatch(
             model="mimo-v2.5-pro",
             api_key="sk-test",
@@ -678,7 +680,7 @@ def test_openai_compatible_patch_injects_any_model_with_reasoning_content() -> N
     """
     fake_modules, _ = _build_fake_openai_modules()
     with patch.dict(sys.modules, fake_modules):
-        llm_module._patch_openai_interleaved_reasoning_content_support()
+        openai.patch_interleaved_reasoning(fake_modules["langchain_openai"].ChatOpenAI)
         llm = _FakeChatOpenAIForPatch(
             model="glm-5",
             api_key="sk-test",
@@ -705,7 +707,7 @@ def test_openai_compatible_patch_skips_when_reasoning_content_missing() -> None:
     """
     fake_modules, _ = _build_fake_openai_modules()
     with patch.dict(sys.modules, fake_modules):
-        llm_module._patch_openai_interleaved_reasoning_content_support()
+        openai.patch_interleaved_reasoning(fake_modules["langchain_openai"].ChatOpenAI)
         llm = _FakeChatOpenAIForPatch(
             model="gpt-4o-mini",
             api_key="sk-test",
@@ -735,7 +737,7 @@ def test_interleaved_reasoning_patch_skips_model_without_payload_method() -> Non
         没有请求负载方法的最小模型替身。
         """
 
-    llm_module._patch_interleaved_reasoning_request_support(
+    reasoning.patch_request(
         _ModelWithoutPayload,
         patch_marker="_interleaved_reasoning_test_patch",
     )
@@ -760,8 +762,8 @@ def test_get_llm_uses_deepseek_thinking_level_controls() -> None:
         sys.modules,
         {"langchain_deepseek": SimpleNamespace(ChatDeepSeek=_FakeChatDeepSeek)},
     ), patch.object(
-        llm_module,
-        "_patch_interleaved_reasoning_request_support",
+        reasoning,
+        "patch_request",
         side_effect=lambda *args, **kwargs: patch_calls.append((args, kwargs)),
     ):
         asyncio.run(
@@ -799,8 +801,8 @@ def test_get_llm_disables_deepseek_thinking_via_thinking_level() -> None:
         sys.modules,
         {"langchain_deepseek": SimpleNamespace(ChatDeepSeek=_FakeChatDeepSeek)},
     ), patch.object(
-        llm_module,
-        "_patch_interleaved_reasoning_request_support",
+        reasoning,
+        "patch_request",
         side_effect=lambda *args, **kwargs: patch_calls.append((args, kwargs)),
     ):
         asyncio.run(
@@ -837,8 +839,8 @@ def test_get_llm_uses_common_responses_adapter_for_deepseek_web_search() -> None
     openai_module.ChatOpenAI = _FakeChatOpenAI
 
     with patch.dict(sys.modules, {"langchain_openai": openai_module}), patch.object(
-        llm_module,
-        "_patch_openai_responses_instructions_support",
+        openai,
+        "_patch_responses_instructions",
     ):
         model = asyncio.run(
             llm_module.LLMHelper.get_llm(
@@ -1509,3 +1511,49 @@ def test_normalize_api_protocol_accepts_known_and_falls_back() -> None:
     assert llm_module.LLMHelper._normalize_api_protocol("auto") == "auto"
     assert llm_module.LLMHelper._normalize_api_protocol(None) == "auto"
     assert llm_module.LLMHelper._normalize_api_protocol("weird") == "auto"
+
+
+@pytest.mark.parametrize(
+    ('base_url', 'expected'),
+    [
+        ('https://chatgpt.com/backend-api/codex', {
+            'instructions': '默认规则\n\n附加规则', 'store': False,
+            'input': [{'role': 'user', 'content': '用户问题'}],
+        }),
+        ('https://api.githubcopilot.com', {
+            'instructions': '默认规则', 'store': True, 'temperature': 0.2,
+            'input': [{'role': 'system', 'content': '附加规则'}, {'role': 'user', 'content': '用户问题'}],
+        }),
+    ],
+)
+def test_loader_preserves_codex_and_copilot_request_rules(base_url, expected) -> None:
+    """
+    统一装载后，Codex 指令与 Copilot 参数清理仍按端点分别生效。
+    """
+    class _EndpointModel:
+        """
+        隔离本例的 SDK 请求包装，避免修改真实模型类。
+        """
+
+        openai_api_base = base_url
+
+        def _get_request_payload(self, input_, *, stop=None, **kwargs):
+            """
+            产生带通用 Responses 参数的原始请求供兼容层处理。
+            """
+            return {
+                'instructions': '默认规则', 'store': True, 'temperature': 0.2,
+                'input': input_, 'stream_options': {'include_usage': True}, 'metadata': {'sdk': 'test'},
+            }
+
+    fake_modules, _ = _build_fake_openai_modules(_EndpointModel)
+    with patch.dict(sys.modules, fake_modules):
+        model_patches.install('openai', _EndpointModel)
+        wrapper = _EndpointModel._get_request_payload
+        model_patches.install('openai', _EndpointModel)
+        assert _EndpointModel._get_request_payload is wrapper
+        payload = _EndpointModel()._get_request_payload([
+            {'role': 'system', 'content': '附加规则'}, {'role': 'user', 'content': '用户问题'},
+        ])
+
+    assert payload == expected

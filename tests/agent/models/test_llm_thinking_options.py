@@ -11,6 +11,7 @@ import pytest
 
 from app.agent.llm import helper
 from app.agent.llm.helper import LLMHelper
+from app.agent.llm.patches import google, loader, openai
 
 
 @pytest.mark.parametrize(
@@ -46,7 +47,7 @@ def test_openai_compatible_models_forward_reasoning_effort(
     未知模型目录时，OpenAI-compatible 端点应透传用户选择的思考级别。
     """
     assert (
-        LLMHelper._build_thinking_kwargs(
+        loader.thinking_options(
             provider=provider,
             model=model,
             thinking_level=thinking_level,
@@ -66,13 +67,13 @@ def test_openai_reasoning_effort_respects_model_catalog():
         ],
     }
 
-    assert LLMHelper._build_thinking_kwargs(
+    assert loader.thinking_options(
         provider="openai",
         model="catalog-model",
         thinking_level="max",
         model_metadata=metadata,
     ) == {"reasoning_effort": "high"}
-    assert LLMHelper._build_thinking_kwargs(
+    assert loader.thinking_options(
         provider="openai",
         model="catalog-model",
         thinking_level="off",
@@ -91,7 +92,7 @@ def test_grok_max_uses_highest_catalog_effort():
         ],
     }
 
-    assert LLMHelper._build_thinking_kwargs(
+    assert loader.thinking_options(
         provider="openai", model="grok-4.6", thinking_level="max", model_metadata=metadata,
     ) == {"reasoning_effort": "xhigh"}
 
@@ -109,8 +110,7 @@ def offline_runtime(monkeypatch):
         "base_url": "https://offline.example/v1",
         "model_metadata": None,
     }))
-    monkeypatch.setattr(helper, "_patch_openai_responses_instructions_support", lambda: None)
-    monkeypatch.setattr(helper, "_patch_tool_schema_request_support", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(openai, "install", lambda _model_cls: None)
     clients = []
 
     def reject_request(_request):
@@ -148,7 +148,7 @@ def test_google_thinking_payload_respects_model_minimum(monkeypatch, offline_run
     offline_runtime.resolve_runtime.return_value.update(
         provider_id="google", runtime="google", model_id=model_name, base_url=None,
     )
-    monkeypatch.setattr(helper, "_patch_gemini_thought_signature", lambda: None)
+    monkeypatch.setattr(google, "install", lambda: None)
     monkeypatch.setattr(chat_models, "Client", Mock(return_value=Mock(aio=None)))
 
     model = asyncio.run(LLMHelper.get_llm(
@@ -184,7 +184,7 @@ def test_google_pro_thinking_payload_uses_supported_levels(
     offline_runtime.resolve_runtime.return_value.update(
         provider_id="google", runtime="google", model_id=model_name, base_url=None,
     )
-    monkeypatch.setattr(helper, "_patch_gemini_thought_signature", lambda: None)
+    monkeypatch.setattr(google, "install", lambda: None)
     monkeypatch.setattr(chat_models, "Client", Mock(return_value=Mock(aio=None)))
 
     model = asyncio.run(LLMHelper.get_llm(
@@ -262,9 +262,9 @@ def test_openai_reasoning_effort_skips_known_unsupported_model(monkeypatch):
     模型目录明确不支持思考时应跳过参数并记录原因。
     """
     logger = Mock()
-    monkeypatch.setattr("app.agent.llm.helper.logger", logger)
+    monkeypatch.setattr("app.agent.llm.patches.openai.logger", logger)
 
-    result = LLMHelper._build_thinking_kwargs(
+    result = loader.thinking_options(
         provider="openai",
         model="chat-model",
         thinking_level="high",
@@ -273,3 +273,47 @@ def test_openai_reasoning_effort_skips_known_unsupported_model(monkeypatch):
 
     assert result == {}
     logger.warning.assert_called_once()
+
+
+@pytest.mark.parametrize(("model_id", "matched", "record", "metadata", "expected"), [
+    ("other-model", True, {"output_tokens": 32768}, {"limit": {"output": 8192}}, 32768),
+    ("other-model", True, {"output_tokens": False}, {"limit": {"output": 8192}}, 8192),
+    ("k3.2-flash", False, {"output_tokens": 32768}, None, 4096),
+    ("claude-sonnet-4-20250514", False, None, None, 64000),
+])
+def test_anthropic_request_uses_matched_catalog_or_sdk(offline_runtime, model_id, matched, record, metadata, expected):
+    """
+    验证目录上限优先级，以及未知兼容网关和 Claude 的 SDK 默认值保持不变。
+
+    :param offline_runtime: 隔离的提供方运行时
+    :param model_id: 请求的 Anthropic 协议模型
+    :param matched: 目录与实际端点是否匹配
+    :param record: 当前模型的归一化目录记录
+    :param metadata: 当前模型的原始目录元数据
+    :param expected: SDK 请求应发送的输出上限
+    """
+    offline_runtime.resolve_runtime.return_value.update(
+        provider_id="moonshot", runtime="anthropic_compatible", model_id=model_id,
+        base_url="https://offline.example/v1", model_profile_endpoint_matched=matched,
+        model_record=record, model_metadata=metadata,
+    )
+    model = asyncio.run(LLMHelper.get_llm(
+        provider="moonshot", model=model_id, api_key="offline-key", use_proxy=False,
+        web_search_mode="disabled", thinking_level="off", provider_runtime=offline_runtime,
+    ))
+    payload = model._get_request_payload("只回复 OK")
+    assert payload["max_tokens"] == expected
+    assert "thinking" not in payload and "output_config" not in payload
+
+
+@pytest.mark.parametrize(
+    ('model', 'level', 'budget'),
+    [('gemini-2.5-pro', 'off', 128), ('gemini-2.5-flash', 'off', 0), ('gemini-2.5-flash', 'high', 8192)],
+)
+def test_gemini_25_thinking_budget_retains_model_limits(model, level, budget) -> None:
+    """
+    Gemini 2.5 继续使用预算参数，Pro 关闭思考仍发送兼容的最小预算。
+    """
+    assert loader.thinking_options('google', model, level) == {
+        'thinking_budget': budget, 'include_thoughts': False,
+    }

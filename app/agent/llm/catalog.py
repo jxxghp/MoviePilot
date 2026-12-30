@@ -390,7 +390,7 @@ class _ProviderCatalog:
                         value="https://api.kimi.com/coding/v1",
                         runtime="anthropic_compatible",
                         model_list_strategy="anthropic_compatible",
-                        models_dev_provider_id="kimi-for-coding",
+                        models_dev_provider_id="kimi-code-plan-cn",
                     ),
                 ),
                 api_key_hint="填写 Moonshot / Kimi API Key，可在中国站、国际站与 Kimi for Coding 端点间切换。",

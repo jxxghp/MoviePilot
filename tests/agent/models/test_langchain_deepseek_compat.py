@@ -5,7 +5,7 @@
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from app.agent.llm import helper as llm_module
+from app.agent.llm.patches import deepseek, reasoning
 
 
 def _build_tool_call(name: str = "search", arguments: str = "{}"):
@@ -77,10 +77,10 @@ def _restore_reasoning_patch(monkeypatch):
     monkeypatch.setattr(_FakeChatDeepSeek, "_moviepilot_reasoning_content_patched", False, raising=False)
     if hasattr(_FakeChatDeepSeek, "_moviepilot_reasoning_content_patched"):
         delattr(_FakeChatDeepSeek, "_moviepilot_reasoning_content_patched")
-    llm_module._patch_interleaved_reasoning_request_support(
+    reasoning.patch_request(
         _FakeChatDeepSeek,
         patch_marker="_moviepilot_reasoning_content_patched",
-        thinking_filter=lambda model_name, extra_body: llm_module._is_deepseek_thinking_enabled(model_name, extra_body),
+        thinking_filter=lambda model_name, extra_body: deepseek.is_thinking_enabled(model_name, extra_body),
         normalize_deepseek_messages=True,
         inject_missing_as_empty=True,
     )
@@ -148,3 +148,19 @@ def test_skips_injection_when_thinking_is_disabled() -> None:
     payload = llm._get_request_payload(messages)
 
     assert "reasoning_content" not in payload["messages"][1]
+
+
+@pytest.mark.parametrize(
+    ('model', 'extra_body', 'expected'),
+    [
+        ('deepseek-reasoner', None, True),
+        ('deepseek-chat', {'thinking': 'unknown'}, False),
+        ('deepseek-v4-flash', {'thinking': {'type': 'unknown'}}, True),
+        ('deepseek-chat', {'thinking': {'type': 'enabled'}}, True),
+    ],
+)
+def test_deepseek_thinking_gate_uses_model_defaults_for_unknown_toggles(model, extra_body, expected):
+    """
+    DeepSeek 兼容层只采用有效的显式开关，否则使用模型族的默认值。
+    """
+    assert deepseek.is_thinking_enabled(model, extra_body) is expected

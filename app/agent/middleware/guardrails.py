@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 from langchain.agents.middleware.types import AgentMiddleware, ModelResponse, ToolCallRequest
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, RemoveMessage, ToolMessage
 from langgraph.config import get_config
 from langgraph.graph.message import add_messages
 from langgraph.types import Command
@@ -20,8 +20,11 @@ from app.agent.contracts import GUARDRAIL_REPLY_PREFIX
 from app.agent.guardrails.completion import (
     CONTINUATION_NUDGE,
     FRAGMENT_NUDGE,
+    TRUNCATION_NOTICE,
+    TRUNCATION_NUDGE,
     degenerate_final,
     intermediate_ack,
+    response_hit_output_limit,
     trailing_continue_intent,
 )
 from app.agent.guardrails.controller import (
@@ -35,9 +38,13 @@ from app.agent.policy.contracts import ActionEffect, AuthSource, ExecutionOutcom
 from app.agent.tools.base import TOOL_RESULT_RECORDER
 from app.agent.tools.impl.api import MoviePilotApiTool
 from app.agent.tools.result import EXECUTION_OUTCOME_KEY, TOOL_OBSERVATION_MARKER, inspect_tool_result
+from app.runtime.log import logger
 
 TURN_STATUS_KEY = 'moviepilot_turn_status'
 GUARDRAIL_KEY = 'moviepilot_guardrail'
+OUTPUT_TRUNCATED = 'output_truncated'
+OUTPUT_TRUNCATED_NOTICE = GUARDRAIL_REPLY_PREFIX + TRUNCATION_NOTICE
+_MAX_CONTINUATIONS = 2
 _TOOL_ALIASES = {'task': 'delegate_task', 'update_plan': 'todo_list', 'get_tool_execution': 'process_manage',
                  'edit_file': 'patch', 'apply_patch': 'patch', 'search_web': 'web_search',
                  'send_local_file': 'send_message', 'send_voice_message': 'send_message'}
@@ -186,7 +193,7 @@ class ToolGuardrailsMiddleware(AgentMiddleware):
 
     async def after_model_update(self, state: Mapping[str, Any], runtime: Any) -> dict[str, Any] | None:
         """
-        登记请求；只有短尾部行动或 Codex 特定碎片才最多追加两次继续提示。
+        登记可执行工具，或对截断及未完成的答复追加有界续行提示。
         """
         del runtime
         messages = state.get('messages', [])
@@ -198,7 +205,7 @@ class ToolGuardrailsMiddleware(AgentMiddleware):
         message = messages[-1]
         for call in message.tool_calls:
             self.pending[cast(str, call['id'])] = CallObservation(call['name'], dict(call.get('args') or {}), None, ExecutionOutcome.UNKNOWN)
-        continuation = None if message.tool_calls or not self._run().has_tools else self._continue(messages, message)
+        continuation = None if message.tool_calls else self._continue(messages, message)
         if continuation:
             if continuation.get('jump_to') != 'model':
                 self.release(self._scope())
@@ -209,10 +216,19 @@ class ToolGuardrailsMiddleware(AgentMiddleware):
 
     def _continue(self, messages: list[Any], message: AIMessage) -> dict[str, Any] | None:
         """
-        合成提示不进入真实用户历史；预算耗尽仍报告部分完成，不伪造工具成果。
+        截断与文本纠偏共用续行预算，且合成提示不进入真实用户历史。
+
+        :param messages: 当前图的聊天记录，包含模型刚返回的最后一条消息
+        :param message: 不含可执行工具调用的模型回复
+        :return: 模型续行或部分完成的图更新；无需纠偏时为 None
         """
         run = self._run()
+        truncated = response_hit_output_limit(message.response_metadata)
+        if not truncated and not run.has_tools:
+            return None
         text = re.sub(r'<think>.*?(?:</think>|$)', '', message.text, flags=re.DOTALL).strip()
+        if truncated:
+            return self._continue_truncated(message, text, run)
         user_text = next((item.text for item in reversed(messages) if isinstance(item, HumanMessage)
                           and not item.additional_kwargs.get(TOOL_OBSERVATION_MARKER)), '')
         tool_results = 0
@@ -225,16 +241,48 @@ class ToolGuardrailsMiddleware(AgentMiddleware):
         ack = run.codex_mode and intermediate_ack(text, user_text, tool_results=sum(isinstance(item, ToolMessage) for item in messages))
         if not (stalled or fragment or ack):
             return None
-        if run.continuations >= 2:
+        if run.continuations >= _MAX_CONTINUATIONS:
             return {'messages': [message.model_copy(update={
                 'content': GUARDRAIL_REPLY_PREFIX + '模型仍只描述下一步，未给出完成结果。\n' + text,
                 'additional_kwargs': {**message.additional_kwargs, TURN_STATUS_KEY: 'partial',
-                                      GUARDRAIL_KEY: {'code': 'continuation_exhausted', 'count': 2}},
+                                      GUARDRAIL_KEY: {'code': 'continuation_exhausted', 'count': run.continuations}},
             })]}
         run.continuations += 1
         nudge = HumanMessage(content=FRAGMENT_NUDGE if fragment and not stalled else CONTINUATION_NUDGE,
                              additional_kwargs={TOOL_OBSERVATION_MARKER: True})
         return {'messages': [nudge], 'jump_to': 'model'}
+
+    @staticmethod
+    def _continue_truncated(message: AIMessage, text: str, run: GuardRun) -> dict[str, Any]:
+        """
+        续行只保留有用的可见正文，避免把未签名思考或不完整工具调用发回 API。
+
+        :param message: 被截断且没有可执行工具调用的回复
+        :param text: 已清理思考内容的可见正文
+        :param run: 本轮工具与续行状态，成功安排重试时递增计数
+        :return: 去除不完整内容的图更新，或带明确说明的部分完成回复
+        """
+        logger.warning(f'Agent 模型输出达到 token 上限，已续行 {run.continuations} 次')
+        metadata = {key: value for key, value in message.additional_kwargs.items()
+                    if key not in {'reasoning_content', 'tool_calls', 'function_call'}}
+        if run.continuations >= _MAX_CONTINUATIONS:
+            reply = message.model_copy(update={
+                'content': f'{OUTPUT_TRUNCATED_NOTICE}\n{text}' if text else OUTPUT_TRUNCATED_NOTICE,
+                'additional_kwargs': {**metadata, TURN_STATUS_KEY: 'partial',
+                                      GUARDRAIL_KEY: {'code': OUTPUT_TRUNCATED, 'count': run.continuations}},
+                'invalid_tool_calls': [],
+            })
+            return {'messages': [reply]}
+        run.continuations += 1
+        sanitized: AIMessage | RemoveMessage
+        if text:
+            sanitized = message.model_copy(update={
+                'content': text, 'additional_kwargs': metadata, 'invalid_tool_calls': [],
+            })
+        else:
+            sanitized = RemoveMessage(id=cast(str, message.id))
+        nudge = HumanMessage(content=TRUNCATION_NUDGE, additional_kwargs={TOOL_OBSERVATION_MARKER: True})
+        return {'messages': [sanitized, nudge], 'jump_to': 'model'}
 
     def _name(self, request: ToolCallRequest) -> str:
         """
