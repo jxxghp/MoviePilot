@@ -236,18 +236,7 @@ class ToolGuardrailsMiddleware(AgentMiddleware):
         text = re.sub(r'<think>.*?(?:</think>|$)', '', message.text, flags=re.DOTALL).strip()
         truncated = response_hit_max_tokens(message.response_metadata)
         stalled = run.has_tools and trailing_continue_intent(text)
-        fragment = False
-        ack = False
-        if run.has_tools and run.codex_mode:
-            user_text = next((item.text for item in reversed(messages) if isinstance(item, HumanMessage)
-                              and not item.additional_kwargs.get(TOOL_OBSERVATION_MARKER)), '')
-            tool_results = 0
-            for previous in reversed(messages[:-1]):
-                if isinstance(previous, HumanMessage):
-                    break
-                tool_results += isinstance(previous, ToolMessage)
-            fragment = tool_results > 0 and degenerate_final(text, user_text)
-            ack = intermediate_ack(text, user_text, tool_results=sum(isinstance(item, ToolMessage) for item in messages))
+        fragment, ack = self._codex_incomplete_flags(run, messages, text)
         if not (truncated or stalled or fragment or ack):
             return None
         if truncated:
@@ -262,6 +251,25 @@ class ToolGuardrailsMiddleware(AgentMiddleware):
         nudge_text = MAX_TOKENS_NUDGE if truncated else (FRAGMENT_NUDGE if fragment and not stalled else CONTINUATION_NUDGE)
         nudge = HumanMessage(content=nudge_text, additional_kwargs={TOOL_OBSERVATION_MARKER: True})
         return {'messages': [nudge], 'jump_to': 'model'}
+
+    @staticmethod
+    def _codex_incomplete_flags(run: GuardRun, messages: list[Any], text: str) -> tuple[bool, bool]:
+        """
+        仅在 Codex 协议下检查碎片化收尾与无工具回执的口头承诺。
+        """
+        if not (run.has_tools and run.codex_mode):
+            return False, False
+        user_text = next((item.text for item in reversed(messages) if isinstance(item, HumanMessage)
+                          and not item.additional_kwargs.get(TOOL_OBSERVATION_MARKER)), '')
+        tool_results = 0
+        for previous in reversed(messages[:-1]):
+            if isinstance(previous, HumanMessage):
+                break
+            tool_results += isinstance(previous, ToolMessage)
+        return (
+            tool_results > 0 and degenerate_final(text, user_text),
+            intermediate_ack(text, user_text, tool_results=sum(isinstance(item, ToolMessage) for item in messages)),
+        )
 
     def _name(self, request: ToolCallRequest) -> str:
         """

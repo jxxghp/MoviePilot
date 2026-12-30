@@ -986,8 +986,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 11904,
-  "edge_sha256": "f3c768857be484fc6ec9c315c693ac6b29484e3ae335cd979c30b5920125dbb8",
+  "edge_count": 11906,
+  "edge_sha256": "945c4f28bce64e3c64f45267c5a916c7c5f78a6e65969d2a638b95f9b62039c0",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1682,6 +1682,8 @@
     "app.agent.middleware.guardrails -> app.agent.tools.impl",
     "app.agent.middleware.guardrails -> app.agent.tools.impl.api",
     "app.agent.middleware.guardrails -> app.agent.tools.result",
+    "app.agent.middleware.guardrails -> app.runtime",
+    "app.agent.middleware.guardrails -> app.runtime.log",
     "app.agent.middleware.invocation -> app.agent",
     "app.agent.middleware.invocation -> app.agent.policy",
     "app.agent.middleware.invocation -> app.agent.policy.api",

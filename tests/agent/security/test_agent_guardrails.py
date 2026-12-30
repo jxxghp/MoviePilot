@@ -569,3 +569,20 @@ def test_max_tokens_truncation_exhausted_reports_partial_and_streams_notice(resp
         assert 'max_tokens' in streamed
 
     asyncio.run(scenario())
+
+
+def test_codex_incomplete_flags_detects_fragment_and_ack():
+    """
+    覆盖 Codex 协议下的碎片收尾和口头承诺分支，保持护栏覆盖率不低于基线。
+    """
+    middleware = ToolGuardrailsMiddleware(context())
+    run = middleware._run()
+    run.has_tools = True
+    run.codex_mode = True
+    user = HumanMessage(content='Check the repo files')
+    tool_msg = ToolMessage(content='ok', tool_call_id='call-1', name='read_file')
+    ai_msg = AIMessage(content='?warming up')
+
+    assert middleware._codex_incomplete_flags(run, [user, tool_msg, ai_msg], '?warming up') == (True, False)
+    assert middleware._codex_incomplete_flags(run, [user, ai_msg], "I'll inspect the repository files.") == (False, True)
+    assert middleware._codex_incomplete_flags(run, [user, tool_msg, ai_msg], 'Done.') == (False, False)
