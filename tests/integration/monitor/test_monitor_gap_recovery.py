@@ -88,6 +88,27 @@ def test_compensation_scan_covers_files_with_old_mtime(tmp_path):
     assert handled_paths == [fresh, stale]
 
 
+def test_compensation_scan_excludes_ignored_paths_before_limit(tmp_path, monkeypatch):
+    """
+    监控忽略的文件即使更新，也不应占用补偿扫描名额。
+    """
+    monkeypatch.setattr(Monitor, "MAX_COMPENSATION_FILES", 1)
+    movie = tmp_path / "movie.mkv"
+    movie.write_bytes(b"x")
+    os.utime(movie, (100, 100))
+    for relative_path in ("__pycache__/episode.mkv", ".git/movie.mkv", "flycheck_movie.mkv"):
+        ignored = tmp_path / relative_path
+        ignored.parent.mkdir(exist_ok=True)
+        ignored.write_bytes(b"y")
+    handled = MagicMock(return_value=True)
+    monitor, _ = _build_monitor(handle_file=handled)
+
+    monitor._Monitor__compensate_scan(mon_path=tmp_path, since=time.time() - 600)
+
+    handled.assert_called_once()
+    assert handled.call_args.kwargs["event_path"] == movie
+
+
 def test_compensation_scan_limits_single_batch(tmp_path, monkeypatch):
     """
     候选文件超过上限时只处理最新的一批，避免大目录把整理链与数据库压垮。

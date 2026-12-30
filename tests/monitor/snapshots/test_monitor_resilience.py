@@ -6,6 +6,8 @@ import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from watchfiles import Change
+
 from app.monitor.monitor import Monitor
 from app.monitor.recovery import RecoveryExecutor
 from app.monitor.watcher import LocalDirectoryWatcher
@@ -109,6 +111,51 @@ def test_is_stalled_detects_silent_failure(tmp_path):
 
     watcher._last_activity -= LocalDirectoryWatcher.STALL_TIMEOUT + 1
     assert watcher.is_stalled() is True
+
+
+def test_filtered_changes_keep_watcher_and_pending_work_active(tmp_path, monkeypatch):
+    """
+    持续收到被忽略的事件时，监控仍应刷新心跳并完成延迟重扫和文件稳定性检查。
+    """
+    watcher = _build_watcher(tmp_path, force_polling=False)
+    watcher._thread = threading.current_thread()
+    monkeypatch.setattr(LocalDirectoryWatcher, "DIRECTORY_RESCAN_DELAYS", (1,))
+    clock = MagicMock()
+    clock.monotonic.return_value = 1.0
+    clock.time.return_value = 1000.0
+    monkeypatch.setattr("app.monitor.watcher.time", clock)
+    season = tmp_path / "season"
+    season.mkdir()
+    late = season / "episode.mkv"
+    ignored = season / "__pycache__" / "ignored.mkv"
+    ignored.parent.mkdir()
+    ignored.write_bytes(b"x")
+
+    def raw_changes():
+        """
+        首次展开目录后文件才可见，随后每半秒只有被忽略的写入，没有超时回调。
+
+        :yields: 底层监控返回的事件批次或停止信号
+        """
+        yield {(Change.added, str(season)), (Change.modified, str(ignored))}
+        late.write_bytes(b"y")
+        for _ in range(2 * (watcher.STALL_TIMEOUT + 5)):
+            clock.monotonic.return_value += 0.5
+            clock.time.return_value += 0.5
+            yield {(Change.modified, str(ignored))}
+        yield "stop"
+
+    notify = MagicMock()
+    notify.return_value.__enter__.return_value.watch.side_effect = raw_changes()
+    monkeypatch.setattr("watchfiles.main.RustNotify", notify)
+
+    watcher._run_watch(force_polling=False)
+
+    assert watcher.is_stalled() is False
+    assert watcher.last_activity_time == clock.time.return_value
+    assert not watcher._pending_stability
+    watcher._callback.event_handler.assert_called_once()
+    assert watcher._callback.event_handler.call_args.kwargs["event_path"] == late.as_posix()
 
 
 def test_is_stalled_ignores_stopped_watcher(tmp_path):

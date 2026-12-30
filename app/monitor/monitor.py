@@ -11,6 +11,7 @@ from threading import Lock, Thread
 from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 from apscheduler.schedulers.background import BackgroundScheduler
+from watchfiles import Change
 
 from app.adapters.system.host import SystemUtils
 from app.application.directory import DirectoryHelper
@@ -853,6 +854,8 @@ class Monitor(ConfigReloadMixin, metaclass=SingletonClass):
             for file_path in mon_path.rglob("*"):
                 # 扩展名判断是纯字符串运算，先过滤能省掉大量 FUSE 挂载上昂贵的 stat
                 if not self._dispatcher.is_transfer_candidate_path(file_path):
+                    continue
+                if not LocalDirectoryWatcher.WATCH_FILTER(Change.added, str(file_path)):
                     continue
                 try:
                     if not file_path.is_file():
