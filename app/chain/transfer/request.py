@@ -165,6 +165,24 @@ class _TransferCandidatePlanner:
             # _build_path_meta 已经应用过手动季集/自定义格式覆盖；
             # 这里避免再次偏移集数，导致手动整理的集数偏移翻倍。
             return built_meta
+
+        if not isinstance(built_meta, MetaMusic) and self._batch_mtype != MediaType.MUSIC:
+            # 多集整包可能只携带包级起始集/范围；每个视频文件仍需按自身文件名拆分集数，
+            # 避免包内所有文件继承同一个起始集而写入相同目标路径。
+            file_meta = MetaInfoPath(
+                source_path,
+                custom_words=custom_word_list,
+                force_video=True,
+            )
+            if len(self._meta.episode_list) > 1 and file_meta.episode_list:
+                package_total_episode = built_meta.total_episode
+                built_meta.set_episode_list(file_meta.episode_list)
+                built_meta.total_episode = package_total_episode
+                if file_meta.part is not None:
+                    built_meta.part = file_meta.part
+                if file_meta.org_string:
+                    built_meta.org_string = file_meta.org_string
+
         if (
                 isinstance(built_meta, MetaMusic)
                 and self._chain._is_audio_file(fileitem)
