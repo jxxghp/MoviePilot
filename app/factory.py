@@ -239,6 +239,12 @@ def create_app() -> FastAPI:
         allow_credentials=allow_credentials,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=[
+            "X-Total-Count",
+            "X-Result-Count",
+            "X-Page",
+            "X-Page-Size",
+        ],
     )
     _app.add_middleware(CorrelationIdMiddleware)
     _app.add_middleware(HttpMetricsMiddleware)

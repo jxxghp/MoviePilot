@@ -807,8 +807,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 10130,
-  "edge_sha256": "da823fdc5628bde774f4032bba664c2675c5a1a1ec0a0e955a640186962e38fe",
+  "edge_count": 10131,
+  "edge_sha256": "5e8db5d06cfd6461096c60f39d2dcc9876f2c67ffb4ddba3035575f9e536166a",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -2147,6 +2147,7 @@
     "app.api.endpoints.subscribe -> app.application.configuration",
     "app.api.endpoints.subscribe -> app.application.security",
     "app.api.endpoints.subscribe -> app.application.security.authorization",
+    "app.api.endpoints.subscribe -> app.application.security.userconfig",
     "app.api.endpoints.subscribe -> app.application.subscription",
     "app.api.endpoints.subscribe -> app.application.subscription.contract",
     "app.api.endpoints.subscribe -> app.application.subscription.delete",
