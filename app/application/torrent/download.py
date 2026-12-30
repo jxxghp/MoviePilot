@@ -127,6 +127,7 @@ class TorrentHttpPort(Protocol):
     def request(self, *, method: str, url: str, cookie: Optional[str],
                 ua: Optional[str], referer: Optional[str], proxies: Optional[dict[str, Any]],
                 allow_redirects: bool = True,
+                api_key: Optional[str] = None,
                 data: Optional[dict[str, Any]] = None) -> Optional[TorrentResponsePort]:
         """
         发送种子下载请求并返回窄响应。
@@ -138,6 +139,7 @@ class TorrentHttpPort(Protocol):
         :param referer: 来源页面地址；None 表示不附加来源头
         :param proxies: 本次请求的代理映射；None 不显式配置代理
         :param allow_redirects: 是否跟随 HTTP 重定向，默认允许
+        :param api_key: 已验证原始端点的取种密钥，仅用于禁止跳转的 GET
         :param data: POST 表单字段；None 表示无表单数据
         :return: 供种子解析使用的响应；请求失败且没有响应时为 None
         :raises TorrentRequestError: 传输失败，错误文本仅包含可向用户展示的网络故障类别
@@ -488,6 +490,45 @@ class TorrentHelper:
             logger.error(f"处理缓存的种子文件 {cache_path} 时出错: {err}，将重新下载")
             return None
 
+    def _download_uncached(
+        self, url: str, site_id: Optional[int], ua: Optional[str], proxy: bool, retry: bool,
+    ) -> Optional[Tuple[None, Union[str, bytes, None], str, list[str], str]]:
+        """
+        磁力链接直接返回。私有接口使用当前站点密钥，禁止跳转和跨账号复用缓存。
+
+        :param url: 未经过跳转的原始资源地址
+        :param site_id: 必须由资源提供的已保存站点 ID
+        :param ua: 站点用户代理
+        :param proxy: 是否沿用系统代理
+        :param retry: 是否按普通 GET 策略重试瞬时故障
+        :return: 磁力链接或私有取种结果，普通链接返回 None 继续原下载流程
+        """
+        if url.startswith("magnet:"):
+            return None, url, "", [], "磁力链接"
+        domain = get_site_protocol_port().torrent_api_key_domain(url)
+        if not domain:
+            return None
+        site = get_configured_site_query_service().get_sync(site_id) if site_id else None
+        if not site or site.domain != domain or site.is_active is False or not site.apikey:
+            return None, None, "", [], "请检查取种站点和 API Key"
+        limits = site.model_dump(include={"id", "domain", "limit_seconds", "limit_interval", "limit_count"})
+        try:
+            response = self._request_torrent_get(
+                _require_torrent_port(), retry, limits, url=url, ua=ua, cookie=None, referer=None,
+                proxies=get_chain_runtime_config_snapshot().proxy if proxy else None,
+                api_key=site.apikey, allow_redirects=False,
+            )
+        except (RateLimitExceededException, TorrentRequestError) as err:
+            return None, None, "", [], str(err)
+        if response is None:
+            return None, None, "", [], "取种接口无响应"
+        if response.status_code != 200:
+            return None, None, "", [], f"取种接口 HTTP {response.status_code}"
+        folder, files = self.get_fileinfo_from_torrent_content(response.content)
+        if not files:
+            return None, None, "", [], "取种接口未返回有效种子"
+        return None, response.content, folder, files, ""
+
     def download_torrent(self, url: str,
                          cookie: Optional[str] = None,
                          ua: Optional[str] = None,
@@ -507,8 +548,9 @@ class TorrentHelper:
         :param site_id: 资源所属站点 ID，使不同下载/API 主机共用站点流控；缺省时按地址匹配
         :return: 种子缓存相对路径【用于索引缓存】, 种子内容、种子主目录、种子文件清单、错误信息
         """
-        if url.startswith("magnet:"):
-            return None, url, "", [], "磁力链接"
+        uncached = self._download_uncached(url, site_id, ua, bool(proxy), cache_invalid)
+        if uncached is not None:
+            return uncached
         cache_path = Path(HashUtils.md5(url)).with_suffix(".torrent")
         original_url = url
         # 种子二进制固定落 TEMP_PATH/torrents 不进 Redis，下载器与提交链须按同一路由读取

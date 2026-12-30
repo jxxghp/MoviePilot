@@ -533,3 +533,19 @@ API Key 为空时使用 **Token**。这枚开放 API 令牌与站点 RSS 的 pas
   认证失败直接结束本次用户解析并保留接口错误。
 - 好学网关会对默认 MoviePilot User-Agent 返回 HTTP 503，适配器使用默认浏览器标识，
   并将相同标识传递给种子下载；站点手工设置的其他 User-Agent 优先。
+
+### DigitalCore
+
+在 DigitalCore 的 Settings → Security → API key 生成密钥，立即妥善保存。回到 MoviePilot，
+添加 `https://digitalcore.club/`，将密钥填入站点 **API Key** 并测试连接。无需填写 Cookie。
+轮换密钥后，需要同步更新所有使用该密钥的应用。
+
+- 站点目录初始化后，若站点资源未收录 `digitalcore.club` 且支持扩展注册，则补充进程内索引。
+  对应的搜索协议名为 `DigitalCore`。保留站点认证要求和已有的官方资源声明。
+- 连接测试、搜索和订阅刷新使用 `GET /api/v1/torrents`。支持英文名称、IMDb ID 和分类筛选，
+  空关键词获取最新列表。每页 100 条，`index` 表示从零开始的行偏移。
+- 仅将 `frileech=1` 标记为免费。未明示的临时优惠、账号减免和大包优惠按普通计费处理。
+  免费不免除 H&R，下载前请核对站点当前规则。
+- 下载时按候选站点 ID 读取当前密钥，仅向官方 HTTPS 取种端点发送 `X-API-KEY`。
+  不跟随跳转，不使用 Cookie，不通过公共 URL 缓存复用含个人信息的种子。
+- 连接测试只确认资源读取权限，不确认取种权限、网页登录或账号统计。普通 API Key 无法读取个人资料。

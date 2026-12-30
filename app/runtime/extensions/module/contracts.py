@@ -763,6 +763,11 @@ _METHOD_CONTRACTS = {
         aggregation=ModuleResultAggregation.FIRST_NON_EMPTY, required_parameters=("torrent",),
         public_to_plugins=False, supports_async=False,
     ),
+    "torrent_api_key_domain": ModuleMethodContract(
+        family="site", input_contract="TorrentDownloadUrlRequest", result_contract="str",
+        result_shape=ModuleResultShape.STRING, aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,
+        required_parameters=("url",), public_to_plugins=False, supports_async=False,
+    ),
     "is_expiring_download_url": ModuleMethodContract(
         family="site", input_contract="TorrentDownloadUrlRequest", result_contract="bool",
         result_shape=ModuleResultShape.BOOLEAN, aggregation=ModuleResultAggregation.FIRST_NON_EMPTY,

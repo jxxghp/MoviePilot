@@ -920,7 +920,9 @@ async def _initialize_modules() -> HostRuntime:
     configure_security_access()
     # 初始化加密 DNS 解析能力。
     configure_doh_composition()
-    # 站点管理
+    # 站点目录只在实际启动时加载，避免导入宿主时提前加载补充资源。
+    from app.application.site.catalog import register_supplemental_indexers
+
     sites_helper = SitesHelper()
     # 启动器已在进程拉起前应用待安装资源；这里仅注册当前版本读取器。
     configure_site_resource_versions(
@@ -928,6 +930,7 @@ async def _initialize_modules() -> HostRuntime:
     )
     # 用户认证
     user_auth()
+    register_supplemental_indexers(sites_helper)
     # 事件错误通知由启动组合层接入消息服务。
     EventManager().set_error_notifier(notify_event_error)
     # WebAgent 事件监听由组合根统一装配，HTTP 请求只管理自己的队列。

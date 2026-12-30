@@ -28,7 +28,7 @@ from app.foundation.reflection import ModuleHelper
 from app.foundation.url import split_netloc
 from app.modules import _ModuleBase
 from app.modules.indexer.parser import SiteParserBase, SiteSchema
-from app.modules.indexer.spider import JsonList, SiteSpider
+from app.modules.indexer.spider import JsonList, SiteSpider, digitalcore
 from app.modules.indexer.spider.colapt import ColaPTSpider
 from app.modules.indexer.spider.fluxtorrent import FluxTorrentSpider
 from app.modules.indexer.spider.haidan import HaiDanSpider
@@ -212,6 +212,7 @@ SPIDER_PARSER_CLASSES: dict[str, type[_PagedSpider]] = {
     "SunnyPT": SunnyPTSpider,
     "Piggo": PiggoSpider,
     "Milkie": MilkieSpider,
+    "DigitalCore": digitalcore.DigitalCoreSpider,
     "FluxTorrent": FluxTorrentSpider,
     "StageAbove": StageAboveSpider,
 }
@@ -219,6 +220,7 @@ SPIDER_PARSER_CLASSES: dict[str, type[_PagedSpider]] = {
 # 旧资源的资料协议与搜索协议命名不同，别名只能在索引模块解释。
 _PROTOCOL_PARSER_ALIASES = {"MTorrent": "mTorrent", "TNode": "TNodeSpider"}
 _DOMAIN_CONNECTION_PARSERS = {
+    digitalcore.DIGITALCORE_DOMAIN: "DigitalCore",
     "zhuque.in": "TNodeSpider", "m-team.io": "mTorrent", "m-team.cc": "mTorrent",
     "yemapt.org": "Yema", "hddolby.com": "HDDolby", "hdarea.club": "HDArea",
     "rousi.pro": "RousiPro", "sunnypt.top": "SunnyPT", "piggo.me": "Piggo", "milkie.cc": "Milkie",
@@ -226,7 +228,8 @@ _DOMAIN_CONNECTION_PARSERS = {
 _DOMAIN_CONNECTION_SETTINGS = {"yemapt.org": {"legacy_cookie_test": True}}
 _CONNECTION_PROTOCOL_NAMES = frozenset(_DOMAIN_CONNECTION_PARSERS.values())
 _SPECIAL_SITE_DOMAINS = ("u2.dmhy.org", "pt.ecust.pp.ua", "pt.gtkpw.xyz", "pt.gtk.pw")
-_TORRENT_PATH_ADAPTERS = (MTorrentSpider, TTGDownloadAdapter, ColaPTSpider, StageAboveSpider)
+_TORRENT_PATH_ADAPTERS = (MTorrentSpider, TTGDownloadAdapter, ColaPTSpider, StageAboveSpider,
+                           digitalcore.DigitalCoreSpider)
 
 # 仅传递各专站搜索入口支持的参数，避免同步与异步调用契约分叉。
 _SPECIALIZED_SEARCH_ARGUMENTS = {
@@ -242,6 +245,7 @@ _SPECIALIZED_SEARCH_ARGUMENTS = {
     "ColaPT": ("keyword", "mtype", "cat", "page"),
     "HDWing": ("keyword", "mtype", "cat", "page"),
     "RousiPro": ("keyword", "mtype", "cat", "page"),
+    "DigitalCore": ("keyword", "mtype", "cat", "page"),
     "Milkie": ("keyword", "mtype", "page"),
     "FluxTorrent": ("keyword", "page"),
     "StageAbove": ("keyword", "mtype", "cat", "page"),
@@ -716,6 +720,16 @@ class IndexerModule(_ModuleBase):
             except ValueError:
                 continue
         return None
+
+    @staticmethod
+    def torrent_api_key_domain(url: str) -> str:
+        """
+        识别允许以 API Key 请求头直接下载种子文件的端点。
+
+        :param url: 原始下载地址
+        :return: 需要匹配的规范站点域名，普通链接返回空串
+        """
+        return digitalcore.download_domain(url)
 
     @staticmethod
     def is_expiring_download_url(url: Optional[str]) -> bool:

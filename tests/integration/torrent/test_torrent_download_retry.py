@@ -1242,3 +1242,42 @@ def test_daily_quota_reaches_notification_and_persisted_cooldown(boundary, monke
     port.request.assert_called_once()
     sleep.assert_not_called()
     cache.set.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [200, 302, 401, 429])
+def test_api_key_direct_download(boundary, cookie_transport, monkeypatch, status):
+    """
+    在传输边界核验私有取种头、无跳转、禁缓存、失败后不污染黑名单。
+    """
+    helper, replies, sent = cookie_transport
+    _, _, cache, _ = boundary
+    site = Mock(domain="digitalcore.club", apikey="sample-key", is_active=True)
+    site.model_dump.return_value = {"domain": site.domain, "id": 91}
+    query = Mock(get_sync=Mock(return_value=site))
+    monkeypatch.setattr(download, "get_configured_site_query_service", lambda: query)
+    replies.append((status, CONTENT, "https://other.invalid/", []))
+    url = "https://digitalcore.club/api/v1/torrents/download/14"
+    result = helper.download_torrent(url, site_id=91, ua="test-agent", cookie="ignored", referer="ignored")
+    assert result[1] == (CONTENT if status == 200 else None)
+    assert bool(result[4]) == (status != 200)
+    query.get_sync.assert_called_once_with(91)
+    request, = sent
+    assert request.headers["X-API-KEY"] == "sample-key" and request.headers["User-Agent"] == "test-agent"
+    assert request.url == url and "Cookie" not in request.headers and "Referer" not in request.headers
+    cache.get.assert_not_called()
+    cache.set.assert_not_called()
+    helper.add_invalid.assert_not_called()
+
+
+@pytest.mark.parametrize("site_id,domain", [(None, "digitalcore.club"), (91, "other.invalid")])
+def test_api_key_requires_matching_site(boundary, monkeypatch, site_id, domain):
+    """
+    缺少站点 ID 或站点不匹配时不得取种或复用缓存。
+    """
+    helper, port, cache, _ = boundary
+    query = Mock(get_sync=Mock(return_value=Mock(domain=domain, apikey="sample-key")))
+    monkeypatch.setattr(download, "get_configured_site_query_service", lambda: query)
+    result = helper.download_torrent("https://digitalcore.club/api/v1/torrents/download/14", site_id=site_id)
+    assert result[1] is None and result[4]
+    port.request.assert_not_called()
+    cache.get.assert_not_called()

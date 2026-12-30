@@ -52,6 +52,15 @@ class SiteProtocolPort(Protocol):
         """
         ...
 
+    def torrent_api_key_domain(self, url: str) -> str:
+        """
+        识别允许以 API Key 请求头直接下载种子文件的端点。
+
+        :param url: 原始下载地址
+        :return: 需要匹配的规范站点域名，普通链接返回空串
+        """
+        ...
+
     def is_expiring_download_url(self, url: Optional[str]) -> bool:
         """
         判断下载地址是否携带适配器声明的短时票据。

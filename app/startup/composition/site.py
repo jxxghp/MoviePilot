@@ -144,6 +144,16 @@ class _SiteModuleAdapter:
         """
         return cast(Optional[tuple[str, str]], self._dispatcher.dispatch_strict("torrent_resource_identity", torrent=torrent))
 
+    def torrent_api_key_domain(self, url: str) -> str:
+        """
+        识别允许以 API Key 请求头直接下载种子文件的端点。
+
+        :param url: 原始下载地址
+        :return: 需要匹配的规范站点域名，普通链接返回空串
+        """
+        result = self._dispatcher.dispatch_strict("torrent_api_key_domain", url=url)
+        return result if isinstance(result, str) else ""
+
     def is_expiring_download_url(self, url: Optional[str]) -> bool:
         """
         分发短时票据识别。
@@ -443,19 +453,26 @@ class _TorrentHttpAdapter:
     def request(self, *, method: str, url: str, cookie: Optional[str],
                 ua: Optional[str], referer: Optional[str], proxies: Optional[dict[str, Any]],
                 allow_redirects: bool = True,
+                api_key: Optional[str] = None,
                 data: Optional[dict[str, Any]] = None) -> Optional[TorrentResponsePort]:
         """
         按 Application 指定方法发起请求，保留 HTTP 状态并把传输异常转换为不含凭据的故障类别。
 
         :raises TorrentRequestError: 请求超时、代理、TLS 或连接失败；不转发可能包含敏感 URL 的原异常文本
         """
-        if self._origin is None:
+        if api_key and (method != "GET" or allow_redirects or cookie or referer):
+            raise TorrentRequestError("取种密钥仅可用于独立的无跳转 GET")
+        if api_key:
+            headers = {"X-API-KEY": api_key, "User-Agent": ua or "", "Accept": "application/x-bittorrent"}
+            request = RequestUtils(headers=headers, proxies=proxies or {}, verify=True)
+        else:
+            request = RequestUtils(ua=ua or "", referer=referer or "", proxies=proxies or {})
+        if not api_key and self._origin is None:
             self._origin = url
             self._cookies = RequestCookieJar(url, cookie)
-        elif not UrlUtils.same_origin(self._origin, url):
+        elif self._origin and not UrlUtils.same_origin(self._origin, url):
             # 一旦跨来源，即使再跳回初始来源也不恢复凭据。
             self._cookies = None
-        request = RequestUtils(ua=ua or "", referer=referer or "", proxies=proxies or {})
         try:
             if method == "POST":
                 response = request.post_res(
@@ -463,7 +480,8 @@ class _TorrentHttpAdapter:
                 )
             else:
                 response = request.get_res(
-                    url=url, cookies=self._cookies, allow_redirects=allow_redirects, raise_exception=True,
+                    url=url, cookies=None if api_key else self._cookies, allow_redirects=allow_redirects,
+                    raise_exception=True,
                 )
         except HttpRequestError as err:
             reason = next((label for kind, label in (
