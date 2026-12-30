@@ -38,6 +38,7 @@ from app.application.subscription.contract import (
     SubscriptionHistoryPatch,
     SubscriptionHistorySnapshot,
     SubscriptionIdentity,
+    SubscriptionPageWindow,
     SubscriptionPatch,
     SubscriptionSnapshot,
     SubscriptionStagingPort,
@@ -335,6 +336,18 @@ class TransactionalSubscriptionRepository(_TransactionalSubscriptionWriter):
     """
     以独立短 Session 实现订阅查询、新增和历史查询端口。
     """
+
+    async def async_sorted_page(
+        self, window: SubscriptionPageWindow,
+    ) -> tuple[builtins.list[SubscriptionSnapshot], int, dict[str | None, int]] | None:
+        """
+        在会话内仅投影当前订阅页。
+
+        :param window: 已归一化的账号范围、筛选条件、排序和分页参数
+        :return: 当前页、匹配总数和筛选前的各类型计数，时间格式需要兼容解析时返回 None
+        """
+        async with self._async_session() as session:
+            return await SessionSubscriptionRepository(session).async_sorted_page(window)
 
     async def async_template_page(
         self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
@@ -736,6 +749,21 @@ class SessionSubscriptionRepository:
     """
     复用调用方 Session，负责订阅查询投影和暂存且不提交。
     """
+
+    async def async_sorted_page(
+        self, window: SubscriptionPageWindow,
+    ) -> tuple[builtins.list[SubscriptionSnapshot], int, dict[str | None, int]] | None:
+        """
+        在会话内仅投影当前订阅页。
+
+        :param window: 已归一化的账号范围、筛选条件、排序和分页参数
+        :return: 当前页、匹配总数和筛选前的各类型计数，时间格式需要兼容解析时返回 None
+        """
+        result = await self._async_repository().async_sorted_page(window)
+        if result is None:
+            return None
+        rows, total, counts = result
+        return [_project_subscription(row) for row in rows], total, counts
 
     async def async_template_page(
         self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,

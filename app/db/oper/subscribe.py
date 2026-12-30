@@ -22,7 +22,11 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql.dml import Insert
 
 from app.application.subscription.cards import SubscriptionCandidate
-from app.application.subscription.contract import SubscribeDeletionCandidate, SubscriptionIdentityConflictError
+from app.application.subscription.contract import (
+    SubscribeDeletionCandidate,
+    SubscriptionIdentityConflictError,
+    SubscriptionPageWindow,
+)
 from app.db.base import DbOper
 from app.db.models.subscribe import Subscribe, subscription_identity_key
 from app.db.oper.query import (
@@ -188,6 +192,70 @@ class SubscribeOper(DbOper):
     """
     订阅管理
     """
+
+    async def async_sorted_page(
+        self, window: SubscriptionPageWindow,
+    ) -> tuple[List[Subscribe], int, dict[str | None, int]] | None:
+        """
+        在同一会话内按归属统计各类数量，只为目标页加载完整订阅记录。
+
+        :param window: 已归一化的账号范围、筛选条件、排序和分页参数
+        :return: 当前页、匹配总数和筛选前的各类型计数，时间格式需要兼容解析时返回 None
+        """
+        scope = []
+        if window.owner_identity is not None:
+            scope.append(Subscribe.owner_identity == window.owner_identity)
+        elif window.username:
+            scope.append(Subscribe.username == window.username)
+        filters = []
+        if window.media_type:
+            filters.append(Subscribe.type == window.media_type)
+        if window.status:
+            filters.append({
+                "active": Subscribe.state != "S",
+                "paused": Subscribe.state == "S",
+                "pending": Subscribe.state == "P",
+                "best_version": Subscribe.best_version != 0,
+            }[window.status])
+
+        # 宿主写入固定宽度的本地时间。含时区或旧格式的记录沿用原来的时间解析和排序逻辑。
+        date = func.coalesce(Subscribe.date, "")
+        unusual = (date != "") & ~date.like("____-__-__ __:__:__")
+        order = [date, Subscribe.id]
+        if window.sort_by == "last_update":
+            updated = func.coalesce(Subscribe.last_update, "")
+            unusual = unusual | ((updated != "") & ~updated.like("____-__-__ __:__:__"))
+            order.insert(0, updated)
+        elif window.sort_by == "lack_episode":
+            order.insert(0, func.coalesce(Subscribe.lack_episode, 0))
+        if not window.ascending:
+            order = [column.desc() for column in order]
+
+        async def read_page(session: AsyncSession) -> tuple[List[Subscribe], int, dict[str | None, int]] | None:
+            """
+            总分类数不受条件影响，匹配数与页面使用同一组条件。
+            """
+            matched = func.count().filter(*filters) if filters else func.count()
+            summary = await session.execute(
+                select(Subscribe.type, func.count(), matched, func.count().filter(*filters, unusual))
+                .where(*scope).group_by(Subscribe.type)
+            )
+            counts: dict[str | None, int] = {}
+            total = 0
+            for media_type, size, hits, legacy in summary:
+                if legacy:
+                    return None
+                counts[media_type] = size
+                total += hits
+            offset = (window.page - 1) * window.count
+            if offset >= total:
+                return [], total, counts
+            statement = (
+                select(Subscribe).where(*scope, *filters).order_by(*order).offset(offset).limit(window.count)
+            )
+            return await _async_subscription_rows(session, statement), total, counts
+
+        return await self._execute_async_query(read_page)
 
     async def async_template_page(
         self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,

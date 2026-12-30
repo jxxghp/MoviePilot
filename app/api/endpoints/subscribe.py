@@ -308,61 +308,12 @@ async def read_subscribes(
     current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.list")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
-    mtype: Annotated[
-        Optional[str],
-        Query(alias="type", description="可选媒体类型筛选，支持电影、电视剧、音乐"),
-    ] = None,
-    status: Annotated[
-        Optional[str],
-        Query(
-            description=(
-                "可选订阅状态筛选，支持 all、active、paused、pending、best_version、not_started、subscribing"
-            )
-        ),
-    ] = None,
-    keyword: Annotated[
-        Optional[str],
-        Query(description="可选搜索关键词，在服务端匹配订阅名称、搜索词、年份、用户名与简介"),
-    ] = None,
-    sort_by: Annotated[
-        Optional[str],
-        Query(description="可选排序字段，支持 custom、date、last_update、lack_episode、progress、name"),
-    ] = None,
-    sort_order: Annotated[
-        Optional[str],
-        Query(description="可选排序方向，支持 asc、desc"),
-    ] = None,
 ) -> Any:
     """
-    查询所有订阅，支持可选的服务端筛选、搜索、排序与分页。
+    保留旧列表的全量和可选分页契约，筛选与排序仅由 /page 接受。
     """
     username = None if current_user.is_superuser else current_user.name
     page, count = resolve_compatible_pagination(page, count)
-    has_server_query = any(
-        value is not None and str(value).strip() != ""
-        for value in (mtype, status, keyword, sort_by, sort_order)
-    )
-    if has_server_query:
-        custom_order_ids = (
-            await _load_custom_subscribe_order_ids(current_user.name, mtype)
-            if normalize_subscribe_sort_by(sort_by) == "custom"
-            else []
-        )
-        subscribes, total, _ = await query.query_public_page(
-            username,
-            page=page,
-            count=count,
-            mtype=mtype,
-            status=status,
-            keyword=keyword,
-            sort_by=sort_by,
-            sort_order=sort_order,
-            custom_order_ids=custom_order_ids,
-            **_owner_query(current_user),
-        )
-        if response is not None:
-            response.headers[COLLECTION_TOTAL_HEADER] = str(total)
-        return await _attach_execution_status(subscribes, status_service)
     if response is not None:
         response.headers[COLLECTION_TOTAL_HEADER] = str(await query.count_public(username, **_owner_query(current_user)))
     subscribes = await query.list_public(username, page=page, count=count, **_owner_query(current_user))
