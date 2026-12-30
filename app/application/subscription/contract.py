@@ -634,10 +634,46 @@ def subscription_added_notification_key(
     return f"{event_key}:notification"
 
 
+@dataclass(frozen=True, slots=True)
+class SubscriptionPageWindow:
+    """
+    可直接在数据库排序和分页的订阅查询条件，账号身份优先于可变用户名。
+
+    :param username: 普通用户的本地用户名，管理员查询全部时为空
+    :param owner_identity: 稳定账号标识，有值时按该标识限定可见范围
+    :param media_type: 归一化后的媒体类型，空值代表全部类型
+    :param status: 可直接按持久化字段判断的状态，空值代表不限状态
+    :param sort_by: 添加时间、最后更新或缺集数对应的排序字段
+    :param ascending: 是否按升序排列，时间相同时主键同向排序
+    :param page: 从 1 开始的页码
+    :param count: 每页最多返回的记录数
+    """
+
+    username: str | None
+    owner_identity: str | None
+    media_type: str | None
+    status: str | None
+    sort_by: str
+    ascending: bool
+    page: int
+    count: int
+
+
 class SubscriptionQueryPort(Protocol):
     """
     Chain、Workflow、Agent 和 Application 共用的订阅查询端口。
     """
+
+    async def async_sorted_page(
+        self, window: SubscriptionPageWindow,
+    ) -> tuple[builtins.list[SubscriptionSnapshot], int, dict[str | None, int]] | None:
+        """
+        在用户可见范围内对订阅排序和分页。
+
+        :param window: 已归一化的账号范围、筛选条件、排序和分页参数
+        :return: 当前页、匹配总数和筛选前的各类型计数，时间格式需要兼容解析时返回 None
+        """
+        ...
 
     async def async_template_page(
         self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,

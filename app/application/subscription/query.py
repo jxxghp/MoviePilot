@@ -12,6 +12,7 @@ from typing import Any, Optional
 from app.application.subscription.contract import (
     SubscriptionHistoryQueryPort,
     SubscriptionIdentity,
+    SubscriptionPageWindow,
     SubscriptionQueryPort,
     SubscriptionSnapshot,
 )
@@ -555,8 +556,8 @@ class SubscriptionQueryService:
         """
         在服务端对当前用户可见订阅执行全量筛选、搜索、排序并返回分页窗口。
 
-        为确保跨页排序、自定义顺序与进度/状态筛选覆盖全部数据，方法先在用户权限范围内
-        读取可见订阅并统一计算筛选与排序，再截取目标页。
+        常用排序由数据库统计并分页。依赖派生进度、用户配置或文本归一化的查询
+        在当前用户可见范围内计算后再切片。
 
         :param username: 普通用户的本地用户名；超级用户传 None
         :param owner_identity: 已认证账号的稳定身份标识
@@ -579,6 +580,24 @@ class SubscriptionQueryService:
         normalized_keyword = str(keyword or "").strip().lower()
         normalized_sort_by = normalize_subscribe_sort_by(sort_by)
         normalized_sort_order = normalize_subscribe_sort_order(sort_order, normalized_sort_by)
+
+        if (
+            page is not None and count is not None and not normalized_keyword
+            and normalized_status in (None, "active", "paused", "pending", "best_version")
+            and normalized_sort_by in ("date", "last_update", "lack_episode")
+        ):
+            result = await self._async_repository.async_sorted_page(SubscriptionPageWindow(
+                username=username, owner_identity=owner_identity, media_type=normalized_type,
+                status=normalized_status, sort_by=normalized_sort_by, ascending=normalized_sort_order == "asc",
+                page=page, count=count,
+            ))
+            if result is not None:
+                rows, total, counts = result
+                type_counts = SubscribeTypeCounts(
+                    all=sum(counts.values()), movie=counts.get(MediaType.MOVIE.value, 0),
+                    tv=counts.get(MediaType.TV.value, 0), music=counts.get(MediaType.MUSIC.value, 0),
+                ) if include_type_counts else SubscribeTypeCounts()
+                return [self._to_public_view(row) for row in rows], total, type_counts
 
         # 需要返回分类计数时必须读取用户全部类型订阅；否则可先按类型缩窄普通用户查询范围。
         if owner_identity is not None:
