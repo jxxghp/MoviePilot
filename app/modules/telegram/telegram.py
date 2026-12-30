@@ -19,6 +19,8 @@ from urllib.parse import urljoin
 from telegramify_markdown import standardize, telegramify
 
 from app.adapters.external.telegram import (
+    telegram_bot_api_html_plain_text,
+    telegram_native_image_caption_html,
     telegram_rich_message_chunks,
     telegram_rich_message_fallback_text,
 )
@@ -64,6 +66,9 @@ from app.schemas.message import Message
 TELEGRAM_PARSE_MODE_MARKDOWN = "MarkdownV2"
 TELEGRAM_PARSE_MODE_HTML = "HTML"
 TELEGRAM_PARSE_MODE_PLAIN = ""
+# Telegram 单条图片说明与文本消息的可见 UTF-16 字符上限
+TELEGRAM_CAPTION_LIMIT = 1024
+TELEGRAM_TEXT_LIMIT = 4096
 _LOCAL_PHOTO_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
 # Telegram 对同一消息的编辑频率有独立限制；流式缓冲会在闸门后合并为最新内容。
 TELEGRAM_EDIT_MIN_INTERVAL_SECONDS = 2.0
@@ -97,21 +102,28 @@ class _HtmlMessageSplitter(HTMLParser):
     :ivar _parts: 当前块的原始标记与文本片段
     :ivar _stack: 仍生效的标签名与原始起始标记，保留链接等属性
     :ivar _size: 当前块解析实体后的UTF-16长度
-    :ivar _limit: 每块允许的最大可见长度
+    :ivar _has_visible_text: 当前块是否已包含非空白可见字符
+    :ivar _limit: 当前块允许的最大可见长度
+    :ivar _continuation_limit: 首块之后各分块允许的最大可见长度
     """
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, continuation_limit: Optional[int] = None) -> None:
         """
         保留实体原文，使分块不会切开实体或丢失换行。
 
-        :param limit: 每块可见文本UTF-16长度上限，必须为正数
+        :param limit: 首块可见文本UTF-16长度上限，必须为正数
+        :param continuation_limit: 后续分块的可见文本UTF-16长度上限；省略时沿用首块上限
         """
         super().__init__(convert_charrefs=False)
         self.chunks: list[str] = []
         self._parts: list[str] = []
         self._stack: list[tuple[str, str]] = []
         self._size = 0
+        self._has_visible_text = False
         self._limit = max(1, limit)
+        self._continuation_limit = (
+            max(1, continuation_limit) if continuation_limit is not None else self._limit
+        )
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
         """
@@ -152,9 +164,10 @@ class _HtmlMessageSplitter(HTMLParser):
         """
         按解码后的可见长度核对实体边界，发送时保留其原始编码。
         """
-        self._append_content(raw, len(html_utils.unescape(raw).encode("utf-16-le")) // 2)
+        decoded = html_utils.unescape(raw)
+        self._append_content(raw, len(decoded.encode("utf-16-le")) // 2, visible=bool(decoded.strip()))
 
-    def _append_content(self, raw: str, size: int) -> None:
+    def _append_content(self, raw: str, size: int, *, visible: Optional[bool] = None) -> None:
         """
         在当前内容超限前结算并重新打开标签，不重复可见正文。
         """
@@ -162,15 +175,25 @@ class _HtmlMessageSplitter(HTMLParser):
             self._flush()
         self._parts.append(raw)
         self._size += size
+        if visible if visible is not None else bool(raw.strip()):
+            self._has_visible_text = True
 
     def _flush(self) -> None:
         """
         结算可独立解析的HTML块，并恢复下一块所需的标签上下文。
         """
-        closing = "".join(f"</{tag}>" for tag, _raw in reversed(self._stack))
-        self.chunks.append("".join(self._parts) + closing)
+        deferred: list[tuple[str, str]] = []
+        while self._stack and self._parts and self._parts[-1] == self._stack[-1][1]:
+            self._parts.pop()
+            deferred.append(self._stack.pop())
+        if self._has_visible_text:
+            closing = "".join(f"</{tag}>" for tag, _raw in reversed(self._stack))
+            self.chunks.append("".join(self._parts) + closing)
+            self._limit = self._continuation_limit
+        self._stack.extend(reversed(deferred))
         self._parts = [raw for _tag, raw in self._stack]
         self._size = 0
+        self._has_visible_text = False
 
     def finish(self) -> List[str]:
         """
@@ -1620,7 +1643,8 @@ class Telegram:
         arguments = dict(payload)
         arguments.pop("_rich_message_format", None)
         fallback = arguments.pop("fallback_text", None)
-        if method == "send_photo":
+        fallback_parse_mode = arguments.pop("fallback_parse_mode", None)
+        if method == "send_photo" and not fallback:
             fallback = arguments.get("caption")
         try:
             request: Callable[..., JsonDict] = getattr(self._api, method)
@@ -1631,9 +1655,14 @@ class Telegram:
         context = {key: arguments[key] for key in ("reply_markup", "reply_to_message_id") if key in arguments}
         if reply_parameters := arguments.get("reply_parameters"):
             context["reply_to_message_id"] = reply_parameters["message_id"]
+        parse_mode = (
+            fallback_parse_mode
+            if fallback_parse_mode is not None
+            else (TELEGRAM_PARSE_MODE_PLAIN if method == "send_rich_message" else arguments["parse_mode"])
+        )
         return self._api.send_message(
             chat_id=arguments["chat_id"], text=fallback,
-            parse_mode=TELEGRAM_PARSE_MODE_PLAIN if method == "send_rich_message" else arguments["parse_mode"],
+            parse_mode=parse_mode,
             message_thread_id=arguments.get("message_thread_id"),
             **context,
         )
@@ -1767,15 +1796,66 @@ class Telegram:
             status, code = part_sender(address, 0, content, True, self._missing_tracked_attachment)
             receipt(address, 0, status, code)
             return status == "confirmed"
-        chunks, mode = self._tracked_text_content(message.model_copy(update={"link": None}))
-        caption = chunks.pop(0) if chunks and len(chunks[0]) <= 1024 else None
-        base: dict[str, Any] = {"chat_id": chat_id, "parse_mode": mode, **topic}
-        payloads = [("send_photo", {
-            **base, "photo": loaded[0], "caption": caption,
-            "reply_markup": self._create_inline_keyboard(message.buttons) if message.buttons else None,
-        })]
-        payloads.extend(("send_message", {**base, "text": chunk}) for chunk in chunks)
+        payloads = self._tracked_image_payloads(message, chat_id, topic, loaded[0])
         return self._dispatch_tracked_payloads(address, payloads, receipt, part_sender, plan)
+
+    def _tracked_image_payloads(
+        self, message: Message, chat_id: str, topic: dict[str, int], photo: bytes,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """
+        构造原图及说明分段；含结构化或富文本内容时使用 Telegram HTML 图注并按 1024 字上限安全分片。
+
+        :param message: 当前原图通知消息
+        :param chat_id: 投递会话标识
+        :param topic: 受支持的话题字段
+        :param photo: 已读取的原图字节
+        :return: 按顺序提交的 Bot API 请求列表
+        """
+        markup = self._create_inline_keyboard(message.buttons) if message.buttons else None
+        caption_html = telegram_native_image_caption_html(message)
+        if caption_html:
+            return self._tracked_rich_image_payloads(chat_id, topic, photo, caption_html, markup)
+        chunks, mode = self._tracked_text_content(message.model_copy(update={"link": None}))
+        caption = chunks.pop(0) if chunks and len(chunks[0]) <= TELEGRAM_CAPTION_LIMIT else None
+        base: dict[str, Any] = {"chat_id": chat_id, "parse_mode": mode, **topic}
+        payloads = [("send_photo", {**base, "photo": photo, "caption": caption, "reply_markup": markup})]
+        payloads.extend(("send_message", {**base, "text": chunk}) for chunk in chunks)
+        return payloads
+
+    @staticmethod
+    def _tracked_rich_image_payloads(
+        chat_id: str, topic: dict[str, int], photo: bytes, caption_html: str, markup: Optional[JsonDict],
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """
+        按 1024 可见字符拆分富文本 HTML 图注，超出部分作为后续 HTML 消息发送，并附带纯文本降级载荷。
+
+        :param chat_id: 投递会话标识
+        :param topic: 受支持的话题字段
+        :param photo: 已读取的原图字节
+        :param caption_html: 已转换为 Bot API 标准子集的完整 HTML 图注
+        :param markup: 附在首条图片消息上的内联键盘
+        :return: 首条 send_photo 及可选后续 send_message 请求列表
+        """
+        splitter = _HtmlMessageSplitter(TELEGRAM_CAPTION_LIMIT, continuation_limit=TELEGRAM_TEXT_LIMIT)
+        splitter.feed(caption_html)
+        chunks = splitter.finish()
+        caption = chunks.pop(0) if chunks else None
+        base: dict[str, Any] = {"chat_id": chat_id, "parse_mode": TELEGRAM_PARSE_MODE_HTML, **topic}
+        photo_payload: dict[str, Any] = {**base, "photo": photo, "caption": caption, "reply_markup": markup}
+        if caption:
+            plain_caption = telegram_bot_api_html_plain_text(caption)
+            if plain_caption and len(plain_caption) <= TELEGRAM_TEXT_LIMIT:
+                photo_payload["fallback_text"] = plain_caption
+                photo_payload["fallback_parse_mode"] = TELEGRAM_PARSE_MODE_PLAIN
+        payloads: list[tuple[str, dict[str, Any]]] = [("send_photo", photo_payload)]
+        for chunk in chunks:
+            part_payload: dict[str, Any] = {**base, "text": chunk}
+            plain_chunk = telegram_bot_api_html_plain_text(chunk)
+            if plain_chunk and len(plain_chunk) <= TELEGRAM_TEXT_LIMIT:
+                part_payload["fallback_text"] = plain_chunk
+                part_payload["fallback_parse_mode"] = TELEGRAM_PARSE_MODE_PLAIN
+            payloads.append(("send_message", part_payload))
+        return payloads
 
     def send_tracked_attachment(
         self, message: Message, userid: str | None, *,
@@ -2086,7 +2166,8 @@ class Telegram:
                    userid: Optional[str] = None, original_chat_id: Optional[str] = None,
                    parse_mode: Optional[str] = None, buttons: Optional[List[List[dict[str, Any]]]] = None,
                    private_delivery: bool = False, thread_id: Optional[str] = None,
-                   wait_for_rate_limit: bool = True) -> Optional[JsonDict]:
+                   wait_for_rate_limit: bool = True,
+                   caption_html: Optional[str] = None) -> Optional[JsonDict]:
         """
         上传统一来源的完整原图，复用长正文拆分并保留会话、话题、按钮和私聊约束。
 
@@ -2100,6 +2181,7 @@ class Telegram:
         :param private_delivery: 有用户标识时是否必须发送私聊
         :param thread_id: 原会话的话题 ID
         :param wait_for_rate_limit: 命中 429 冷却时是否在上限内等待并补发，默认 True
+        :param caption_html: 已转换的 Bot API 标准 HTML 图注；非空时替代 title/text 并以 HTML 模式发送
         :return: 图片发送结果；读取失败时 success 为 False
         """
         if not self._telegram_token:
@@ -2116,8 +2198,12 @@ class Telegram:
         loaded = load_image(image)
         if loaded is None:
             return {"success": False}
-        mode = self._normalize_parse_mode(parse_mode)
-        caption = "\n".join(part for part in (self._format_title(title, mode), text) if part)
+        if caption_html and caption_html.strip():
+            mode = TELEGRAM_PARSE_MODE_HTML
+            caption = caption_html
+        else:
+            mode = self._normalize_parse_mode(parse_mode)
+            caption = "\n".join(part for part in (self._format_title(title, mode), text) if part)
         try:
             sent = self.__send_request(
                 userid=chat_id, image=loaded[0], caption=caption, parse_mode=mode,
@@ -3129,13 +3215,14 @@ class Telegram:
         image_bytes = self.__process_image(image)
 
         # 图片消息的标题长度限制为1024，文本消息为4096
-        caption_limit = 1024 if image_bytes else 4096
+        caption_limit = TELEGRAM_CAPTION_LIMIT if image_bytes else TELEGRAM_TEXT_LIMIT
+        caption_utf16_len = len(caption.encode("utf-16-le")) // 2 if self._is_html_parse_mode(parse_mode) else len(caption)
         sent_idx: set[int] = set()
         retries_left = TELEGRAM_RATE_LIMIT_MAX_RETRIES if wait_for_rate_limit else 0
         budget = rate_limit_budget if wait_for_rate_limit else 0.0
         while True:
             try:
-                if len(caption) < caption_limit:
+                if caption_utf16_len < caption_limit:
                     ret = self.__send_short_message(
                         image_bytes,
                         caption,

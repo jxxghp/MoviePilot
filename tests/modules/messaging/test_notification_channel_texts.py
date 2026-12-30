@@ -986,3 +986,60 @@ def test_collapsed_block_size_counts_escaped_markup():
     content = NotificationContent(blocks=[NotificationBlock(title="诊断", text="<\n" * 6000, collapsed=True)])
     assert len(("<\n" * 6000).encode("utf-8")) < 16384
     assert "<blockquote" not in content.render(NotificationTextFormat.RICH_HTML)
+
+
+def test_telegram_native_image_caption_html_and_other_channels_unchanged(tmp_path):
+    """
+    Telegram 原图结构化图注仅在 Telegram 原图路径生效，其他通知渠道的原图降级与富文本渲染不受影响。
+    """
+    from app.adapters.external.telegram import telegram_native_image_caption_html
+    from app.application.messaging.attachment import notification_parts
+
+    local_img = tmp_path / "cover.jpg"
+    local_img.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF")
+    content = NotificationContent(
+        blocks=[
+            NotificationBlock(title="确认入库", text=""),
+            NotificationBlock(title="星际穿越", text="4K 杜比视界"),
+        ],
+        footer="客厅 Plex",
+    )
+    message = Message(
+        title="入库汇总",
+        text=content.plain_text(),
+        image=str(local_img),
+        native_image=True,
+        rich_content=content,
+    )
+
+    # 1. Telegram 原图图注：缺少 content.title 时回退到 message.title，分节条目使用标准 HTML
+    caption_html = telegram_native_image_caption_html(message)
+    assert caption_html is not None
+    assert caption_html.startswith("<b>入库汇总</b>\n\n<b>确认入库</b>")
+    assert "• <b>星际穿越</b>\n4K 杜比视界" in caption_html
+    assert caption_html.endswith("<i>客厅 Plex</i>")
+    assert "<h3>" not in caption_html and "<ul>" not in caption_html
+    assert telegram_native_image_caption_html(Message(image=str(local_img), native_image=True, rich_content=NotificationContent())) is None
+
+    # 2. 不支持上传原图的渠道仍按原契约降级本地图片并附加提示，不受 Telegram 改动影响
+    for channel, provider in (
+        (NotificationChannel.DingTalk, "dingtalk"),
+        (NotificationChannel.VoceChat, "vocechat"),
+        (NotificationChannel.SynologyChat, "synologychat"),
+        (NotificationChannel.WebPush, "webpush"),
+        (NotificationChannel.AppPush, "apppush"),
+    ):
+        parts = notification_parts(message, channel, provider=provider)
+        assert len(parts) == 1
+        assert parts[0].image is None
+        assert parts[0].native_image is False
+        assert parts[0].rich_content is None
+        assert "[图片未发送：当前渠道不支持上传原图]" in (parts[0].text or "")
+
+    # 3. 支持上传原图的飞书保留卡片富文本 + 独立原图两段，企业微信机器人保留 Markdown 渲染
+    feishu = object.__new__(Feishu)
+    feishu_parts = feishu._tracked_native_image(message, ("chat_id", "oc_1"))
+    assert len(feishu_parts) == 2
+    assert "### 确认入库" in feishu_parts[0][0]
+    assert message.channel_text(NotificationChannel.Wechat, {"WECHAT_MODE": "bot"}) is not None
+    assert "**确认入库**" in (message.channel_text(NotificationChannel.Wechat, {"WECHAT_MODE": "bot"}) or "")

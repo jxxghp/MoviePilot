@@ -6,10 +6,12 @@
 
 
 
+from html.parser import HTMLParser
 from unittest.mock import Mock
 
 import pytest
 
+from app.adapters.external.telegram import telegram_bot_api_html_plain_text
 from app.application.messaging.delivery import (
     NotificationParts,
     claim_notification_part,
@@ -21,9 +23,58 @@ from app.application.messaging.delivery import (
 from app.modules.telegram.botapi import TelegramApiError, TelegramNetworkError
 from app.modules.telegram.module import TelegramModule
 from app.modules.telegram.telegram import Telegram
-from app.schemas.message import Message
+from app.schemas.message import Message, NotificationBlock, NotificationContent, NotificationField, NotificationLink
 from app.schemas.system import NotificationConf
 from app.schemas.types import MessageType, NotificationChannel
+
+
+def _assert_valid_bot_api_html(fragment: str, *, max_utf16_len: int) -> None:
+    """
+    校验分片仅含 Bot API 标准 HTML 标签、标签闭合平衡且可见 UTF-16 长度不超限。
+    """
+    allowed = {
+        "b", "strong", "i", "em", "u", "ins", "s", "strike", "del",
+        "code", "pre", "a", "blockquote", "tg-spoiler",
+    }
+    stack: list[str] = []
+    visible: list[str] = []
+
+    class _Checker(HTMLParser):
+        """
+        检查分片标签合法性与嵌套平衡。
+        """
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            """
+            验证标签在 Bot API 允许集合内，且不出现嵌套 blockquote。
+            """
+            assert tag in allowed, f"Bot API HTML 不支持标签 <{tag}>"
+            if tag == "blockquote":
+                assert "blockquote" not in stack, "Bot API HTML 不支持嵌套 blockquote"
+            stack.append(tag)
+
+        def handle_endtag(self, tag: str) -> None:
+            """
+            验证闭合标签与栈顶严格匹配。
+            """
+            assert stack and stack[-1] == tag, f"HTML 标签闭合不匹配：期望 {stack[-1] if stack else None}，实际 {tag}"
+            stack.pop()
+
+        def handle_data(self, data: str) -> None:
+            """
+            收集解码后的可见文本用于长度统计。
+            """
+            visible.append(data)
+
+    checker = _Checker(convert_charrefs=True)
+    checker.feed(fragment)
+    checker.close()
+    assert not stack, f"存在未闭合 HTML 标签：{stack}"
+    utf16_len = len("".join(visible).encode("utf-16-le")) // 2
+    assert 0 < utf16_len <= max_utf16_len
+    assert "<b></b>" not in fragment
+    assert "<blockquote expandable></blockquote>" not in fragment
+    assert "<blockquote></blockquote>" not in fragment
 
 
 def _observe_recovery(state, *, initial):
@@ -381,3 +432,284 @@ def test_telegram_tracked_voice_preserves_source_after_unknown_result(monkeypatc
     api.send_voice.assert_called_once()
     assert api.send_voice.call_args.kwargs["chat_id"] == "42"
     receipt.assert_called_once_with("chat:42", 0, "unknown", "response_unconfirmed")
+
+
+def test_telegram_tracked_native_image_renders_rich_content_html_caption(monkeypatch, tmp_path):
+    """
+    本地原图携带结构化通知时，Telegram sendPhoto 使用 HTML 图注而非纯文本，且忽略默认详情链接。
+    """
+    api = Mock()
+    api.send_photo.return_value = {"message_id": 201}
+    monkeypatch.setattr("app.modules.telegram.telegram.TelegramBotApi", Mock(return_value=api))
+    client = Telegram(TELEGRAM_TOKEN="fixture", TELEGRAM_CHAT_ID="-100", auto_start_polling=False)
+    monkeypatch.setattr(client, "_is_chat_rate_limited", lambda *_a, **_kw: False)
+    config = NotificationConf(id="telegram", name="telegram", type="telegram", enabled=True, identity_namespace="binding")
+    module = TelegramModule()
+    module._channel = NotificationChannel.Telegram
+    monkeypatch.setattr(module, "get_configs", lambda: {"telegram": config})
+    monkeypatch.setattr(module, "get_config", lambda _: config)
+    monkeypatch.setattr(module, "get_instance", lambda _: client)
+
+    image = tmp_path / "cirvel-notify-1.jpg"
+    raw_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF"
+    image.write_bytes(raw_bytes)
+    rich_content = NotificationContent(
+        title="星际穿越 <2014>",
+        fields=[
+            NotificationField(label="画质", value="4K · 杜比视界 & HEVC", full_width=True),
+            NotificationField(label="音轨", value="国语 · 英语 Atmos", full_width=True),
+        ],
+        links=[NotificationLink(label="TMDB", url="https://www.themoviedb.org/movie/157336")],
+        blocks=[
+            NotificationBlock(title=None, text="新增科幻电影 · 评分 8.5"),
+            NotificationBlock(title="剧情简介", text="穿过虫洞寻找新家园 @all", collapsed=True),
+        ],
+        footer="客厅 Plex",
+    )
+    message = Message(
+        channel=NotificationChannel.Telegram,
+        source="telegram",
+        userid="123",
+        original_chat_id="-789",
+        thread_id="17",
+        title="星际穿越 <2014>",
+        text=rich_content.plain_text(),
+        image=str(image),
+        native_image=True,
+        link="https://moviepilot.example/#/plugins?id=Cirvel",
+        buttons=[[{"text": "打开", "url": "https://example.com"}]],
+        rich_content=rich_content,
+    )
+    progress = {}
+    results = message.collect_delivery_results()
+    with _observe_recovery(progress, initial=True):
+        module.post_message(message)
+
+    assert [(item.part, item.status) for item in results] == [(0, "confirmed")]
+    api.send_photo.assert_called_once()
+    api.send_message.assert_not_called()
+    kwargs = api.send_photo.call_args.kwargs
+    assert kwargs["chat_id"] == "-789"
+    assert kwargs["message_thread_id"] == 17
+    assert kwargs["photo"] == raw_bytes
+    assert kwargs["parse_mode"] == "HTML"
+    assert kwargs["reply_markup"]["inline_keyboard"][0][0]["text"] == "打开"
+    assert "fallback_text" not in kwargs
+    assert "fallback_parse_mode" not in kwargs
+    caption = kwargs["caption"]
+    _assert_valid_bot_api_html(caption, max_utf16_len=1024)
+    assert "<b>星际穿越 &lt;2014&gt;</b>" in caption
+    assert "<b>画质</b>：4K · 杜比视界 &amp; HEVC" in caption
+    assert '<a href="https://www.themoviedb.org/movie/157336">TMDB</a>' in caption
+    assert "<blockquote expandable><b>剧情简介</b>\n穿过虫洞寻找新家园 @\u200ball</blockquote>" in caption
+    assert caption.endswith("<i>客厅 Plex</i>")
+    assert "moviepilot.example" not in caption
+
+
+def test_telegram_tracked_native_image_splits_long_rich_caption_and_recovers(monkeypatch, tmp_path):
+    """
+    富文本图注超过 1024 可见 UTF-16 字符时按标签边界拆分到后续消息，限流重试只补发未确认分段。
+    """
+    api = Mock()
+    api.send_photo.return_value = {"message_id": 301}
+    api.send_message.side_effect = [TelegramApiError("sendMessage", "limited", error_code=429), {"message_id": 302}]
+    monkeypatch.setattr("app.modules.telegram.telegram.TelegramBotApi", Mock(return_value=api))
+    client = Telegram(TELEGRAM_TOKEN="fixture", TELEGRAM_CHAT_ID="-100", auto_start_polling=False)
+    monkeypatch.setattr(client, "_is_chat_rate_limited", lambda *_a, **_kw: False)
+    config = NotificationConf(id="telegram", name="telegram", type="telegram", enabled=True, identity_namespace="binding")
+    module = TelegramModule()
+    module._channel = NotificationChannel.Telegram
+    monkeypatch.setattr(module, "get_configs", lambda: {"telegram": config})
+    monkeypatch.setattr(module, "get_config", lambda _: config)
+    monkeypatch.setattr(module, "get_instance", lambda _: client)
+
+    image = tmp_path / "long-rich.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\nlongrich")
+    long_plot = ("电影简介🎬&测试" * 160) + "结尾标记"
+    rich_content = NotificationContent(
+        title="超长剧集入库",
+        fields=[NotificationField(label="画质", value="4K HDR", full_width=True)],
+        blocks=[NotificationBlock(title="分集详情", text=long_plot, collapsed=True)],
+        footer="书房 Plex",
+    )
+    progress = {}
+
+    def deliver(*, initial: bool) -> list[tuple[int, str]]:
+        """
+        使用同一消息内容执行首投或恢复投递。
+        """
+        message = Message(
+            channel=NotificationChannel.Telegram,
+            source="telegram",
+            userid="123",
+            original_chat_id="-789",
+            thread_id="9",
+            title="超长剧集入库",
+            text=rich_content.plain_text(),
+            image=str(image),
+            native_image=True,
+            buttons=[[{"text": "确认", "callback_data": "ok"}]],
+            rich_content=rich_content,
+        )
+        results = message.collect_delivery_results()
+        with _observe_recovery(progress, initial=initial):
+            module.post_message(message)
+        return [(item.part, item.status) for item in results]
+
+    assert deliver(initial=True) == [(0, "confirmed"), (1, "retryable_failure")]
+    assert deliver(initial=False) == [(0, "confirmed"), (1, "confirmed")]
+
+    api.send_photo.assert_called_once()
+    assert api.send_message.call_count == 2
+    photo_kwargs = api.send_photo.call_args.kwargs
+    follow_kwargs = api.send_message.call_args.kwargs
+    assert photo_kwargs["parse_mode"] == "HTML"
+    assert follow_kwargs["parse_mode"] == "HTML"
+    assert photo_kwargs["reply_markup"] is not None
+    assert "reply_markup" not in follow_kwargs
+    assert photo_kwargs["message_thread_id"] == 9
+    assert follow_kwargs["message_thread_id"] == 9
+    _assert_valid_bot_api_html(photo_kwargs["caption"], max_utf16_len=1024)
+    _assert_valid_bot_api_html(follow_kwargs["text"], max_utf16_len=4096)
+    combined_plain = (
+        telegram_bot_api_html_plain_text(photo_kwargs["caption"])
+        + telegram_bot_api_html_plain_text(follow_kwargs["text"])
+    )
+    assert "超长剧集入库" in combined_plain
+    assert "结尾标记" in combined_plain
+    assert "书房 Plex" in combined_plain
+
+
+def test_telegram_tracked_native_image_rich_fallback_on_platform_rejection(monkeypatch, tmp_path):
+    """
+    原图 HTML 图注被平台明确以 400 拒绝时，降级发送无标签源码的纯文本并保留话题和按钮。
+    """
+    api = Mock()
+    api.send_photo.side_effect = TelegramApiError("sendPhoto", "Bad Request: wrong file", 400)
+    api.send_message.return_value = {"message_id": 401}
+    monkeypatch.setattr("app.modules.telegram.telegram.TelegramBotApi", Mock(return_value=api))
+    client = Telegram(TELEGRAM_TOKEN="fixture", TELEGRAM_CHAT_ID="-100", TELEGRAM_TOPIC_ID="7", auto_start_polling=False)
+    image = tmp_path / "fallback.jpg"
+    image.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF")
+    receipt = Mock()
+    plan = Mock()
+
+    def submit(_target, _part, _content, _should_submit, send):
+        """
+        直接执行单个分段的提交回调。
+        """
+        result = send()
+        return result[0], result[1]
+
+    message = Message(
+        title="入库提醒",
+        text="纯文本回退",
+        image=str(image),
+        native_image=True,
+        buttons=[[{"text": "查看", "url": "https://example.com"}]],
+        rich_content=NotificationContent(
+            title="入库提醒",
+            fields=[NotificationField(label="画质", value="4K")],
+            footer="客厅 Plex",
+        ),
+    )
+    assert client.send_tracked_image(message, None, receipt=receipt, part_sender=submit, plan=plan) is True
+    api.send_photo.assert_called_once()
+    api.send_message.assert_called_once()
+    fallback_kwargs = api.send_message.call_args.kwargs
+    assert fallback_kwargs["chat_id"] == "-100"
+    assert fallback_kwargs["message_thread_id"] == 7
+    assert fallback_kwargs["parse_mode"] == ""
+    assert fallback_kwargs["reply_markup"] is not None
+    assert "<b>" not in fallback_kwargs["text"]
+    assert "入库提醒" in fallback_kwargs["text"]
+    assert "画质：4K" in fallback_kwargs["text"]
+    receipt.assert_called_once_with("chat:-100:topic:7", 0, "confirmed", None)
+
+
+@pytest.mark.parametrize("rich_message,rich_format,expected_mode,expected_snippet", [
+    (
+        "<h3>标题</h3><table bordered><tbody><tr><td>画质</td><td>4K</td></tr></tbody></table>"
+        "<blockquote><blockquote><p>引用 &mdash; 正文</p></blockquote></blockquote><footer>来源</footer>",
+        "html",
+        "HTML",
+        "<b>标题</b>",
+    ),
+    (
+        "# Markdown 标题\n\n**加粗** *斜体* `code` [链接](https://example.com)\n\n> 引用正文",
+        "markdown",
+        "HTML",
+        "<b>Markdown 标题</b>",
+    ),
+    (
+        "<script>alert(1)</script>",
+        "html",
+        "MarkdownV2",
+        "普通回退正文",
+    ),
+])
+def test_telegram_tracked_native_image_supports_rich_message_and_rejects_invalid_html(
+    monkeypatch, tmp_path, rich_message, rich_format, expected_mode, expected_snippet,
+):
+    """
+    原图支持 HTML 与 Markdown 富文本消息转换，非法 HTML 富文本安全退回普通图注路径。
+    """
+    api = Mock()
+    api.send_photo.return_value = {"message_id": 501}
+    monkeypatch.setattr("app.modules.telegram.telegram.TelegramBotApi", Mock(return_value=api))
+    client = Telegram(TELEGRAM_TOKEN="fixture", TELEGRAM_CHAT_ID="-100", auto_start_polling=False)
+    image = tmp_path / "rich-msg.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\nrichmsg")
+    receipt = Mock()
+    plan = Mock()
+
+    def submit(_target, _part, _content, _should_submit, send):
+        """
+        直接执行单个分段的提交回调。
+        """
+        result = send()
+        return result[0], result[1]
+
+    message = Message(
+        title="普通标题",
+        text="普通回退正文",
+        image=str(image),
+        native_image=True,
+        rich_message=rich_message,
+        rich_message_format=rich_format,
+    )
+    assert client.send_tracked_image(message, None, receipt=receipt, part_sender=submit, plan=plan) is True
+    kwargs = api.send_photo.call_args.kwargs
+    assert kwargs["parse_mode"] == expected_mode
+    assert expected_snippet in kwargs["caption"]
+    if expected_mode == "HTML":
+        _assert_valid_bot_api_html(kwargs["caption"], max_utf16_len=1024)
+        assert "&mdash;" not in kwargs["caption"]
+
+
+def test_telegram_tracked_native_image_without_rich_keeps_plain_behavior(monkeypatch, tmp_path):
+    """
+    不带 rich_content 与 rich_message 的普通原图保持既有 MarkdownV2 默认行为与长文分片策略。
+    """
+    api = Mock()
+    api.send_photo.return_value = {"message_id": 601}
+    api.send_message.return_value = {"message_id": 602}
+    monkeypatch.setattr("app.modules.telegram.telegram.TelegramBotApi", Mock(return_value=api))
+    client = Telegram(TELEGRAM_TOKEN="fixture", TELEGRAM_CHAT_ID="-100", auto_start_polling=False)
+    image = tmp_path / "plain.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\nplain")
+    receipt = Mock()
+    plan = Mock()
+
+    def submit(_target, _part, _content, _should_submit, send):
+        """
+        直接执行单个分段的提交回调。
+        """
+        result = send()
+        return result[0], result[1]
+
+    short_message = Message(title="扫码登录", text="请扫码", image=str(image), native_image=True)
+    assert client.send_tracked_image(short_message, None, receipt=receipt, part_sender=submit, plan=plan) is True
+    assert api.send_photo.call_args.kwargs["parse_mode"] == "MarkdownV2"
+    assert "<b>" not in api.send_photo.call_args.kwargs["caption"]
+    api.send_message.assert_not_called()
