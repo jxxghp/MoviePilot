@@ -565,3 +565,34 @@ def test_prepare_folders_logs_warning_on_oserror(catalog: SimpleNamespace,
     logged = message % tuple(args)
     assert folder.id in logged and "OSError" in logged and "u115" in args
     assert "secret" not in logged and str(folder.root) not in logged
+
+
+def test_publication_streams_verified_directory_parts(catalog: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    已落盘的分块逐块交给发布器，首条可用时不能已解码整个分库。缺块或目录总数异常必须拒绝提交。
+    """
+    root = catalog.root
+    tree = files.StorageTree(files.StorageDirectory("nas", "smb", root))
+    state = tree._state
+    paths = tuple(root / f"folder-{number}" for number in range(128))
+    stamp = (0, 1, 2, 3, 4)
+    entries = {path: files.DirectorySnapshot(stamp, (), {}, {}, {}) for path in paths}
+    entries[root] = files.DirectorySnapshot(stamp, paths, {}, {}, {})
+    state.publish(entries)
+    state.release()
+    read = Mock(wraps=state._part)
+    monkeypatch.setattr(state, "_part", read)
+    monkeypatch.setattr(state, "restore", Mock(side_effect=AssertionError("不应恢复整库目录")))
+    rows = tree.publication_directories()
+    first = next(rows)
+    assert read.call_count == 1
+    assert dict([first, *rows]) == entries
+    assert read.call_count == len(state._parts) > 1
+    state.count += 1
+    with pytest.raises(OSError, match="不完整"):
+        list(tree.publication_directories())
+    state.count -= 1
+    prefix, (slot, _) = next(reversed(state._parts.items()))
+    assert state._part(prefix, slot).write(b"{}")
+    with pytest.raises(OSError, match="不可用"):
+        list(tree.publication_directories())

@@ -76,6 +76,7 @@ class LocalDirectoryWatcher:
     基于 watchfiles 的本地目录监控线程。
     """
     _HANDLE_CHANGES = {Change.added, Change.modified}
+    WATCH_FILTER = DefaultFilter()
     # 监控循环异常退出后的重启退避秒数，网络存储/FUSE 挂载抖动通常是暂时的
     RESTART_BACKOFF = (5, 15, 30, 60, 120, 300)
     # 单次监控循环存活超过该秒数视为已恢复，重置退避
@@ -119,7 +120,6 @@ class LocalDirectoryWatcher:
         self._poll_delay_ms = poll_delay_ms or self.POLL_DELAY_LOCAL_MS
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._watch_filter = DefaultFilter()
         # 最近一次监控循环活动时间（monotonic），用于检测静默失效
         self._last_activity: float = 0.0
         # 最近一次活动的墙钟时间，供监控重建后的补偿扫描定位停摆起点
@@ -279,7 +279,8 @@ class LocalDirectoryWatcher:
         """
         for changes in watch(
                 str(self._watch_path),
-                watch_filter=self._watch_filter,
+                # watchfiles 不会产出被全部过滤的批次，须在刷新心跳后自行过滤。
+                watch_filter=None,
                 stop_event=self._stop_event,
                 rust_timeout=1000,
                 yield_on_timeout=True,
@@ -295,10 +296,10 @@ class LocalDirectoryWatcher:
             # 空转周期同时推进文件稳定性检查，避免文件只产生一次 added 事件时
             # 因为没有后续变化而永远留在待整理队列中。
             self._process_pending_stability()
-            if not changes:
-                continue
-            self._handle_changes(changes)
-            self._mark_activity()
+            filtered = {change for change in changes if self.WATCH_FILTER(*change)}
+            if filtered:
+                self._handle_changes(filtered)
+                self._mark_activity()
 
     def _handle_changes(self, changes: set[tuple[Change, str]]) -> None:
         """
@@ -578,7 +579,7 @@ class LocalDirectoryWatcher:
                 nested_path_str = nested_path.as_posix()
                 if nested_path_str in exclude:
                     continue
-                if self._watch_filter(Change.added, nested_path_str):
+                if self.WATCH_FILTER(Change.added, str(nested_path)):
                     collected.add(nested_path_str)
         except OSError as err:
             # 顶层 rglob 中断代表整个目录遍历失败（如 FUSE 瞬时抖动），与「目录

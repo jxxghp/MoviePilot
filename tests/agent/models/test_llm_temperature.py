@@ -12,6 +12,7 @@ from langchain_google_genai import chat_models as _google_models
 
 from app.agent.llm import helper
 from app.agent.llm.helper import LLMHelper
+from app.agent.llm.patches import google, openai
 from app.agent.llm.provider import LLMProviderManager
 
 # 在收集测试时保存原生判断；签名兼容测试会在执行阶段改写 SDK 全局函数。
@@ -31,8 +32,7 @@ def offline_runtime(monkeypatch):
         "base_url": "https://offline.example/v1",
         "model_metadata": None,
     }))
-    monkeypatch.setattr(helper, "_patch_openai_responses_instructions_support", lambda: None)
-    monkeypatch.setattr(helper, "_patch_tool_schema_request_support", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(openai, "install", lambda _model_cls: None)
     clients = []
 
     def reject_request(_request):
@@ -117,7 +117,7 @@ def test_google_empty_temperature_uses_sdk_default(
     offline_runtime.resolve_runtime.return_value.update(
         provider_id="google", runtime="google", model_id=model_name, base_url=None,
     )
-    monkeypatch.setattr(helper, "_patch_gemini_thought_signature", lambda: None)
+    monkeypatch.setattr(google, "install", lambda: None)
     monkeypatch.setattr(chat_models, "Client", Mock(return_value=Mock(aio=None)))
 
     model = asyncio.run(LLMHelper.get_llm(

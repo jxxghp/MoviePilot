@@ -18,7 +18,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from PIL import Image
 from pydantic import SecretStr
 
-from app.agent.llm.helper import _patch_gemini_thought_signature
+from app.agent.llm.patches import google
 from app.agent.middleware.vision import VisionMiddleware
 from app.agent.tools.result import TOOL_OBSERVATION_MARKER
 
@@ -72,7 +72,7 @@ def production_google_signatures(monkeypatch: pytest.MonkeyPatch) -> None:
         google_models, "_thought_signature_patched", getattr(google_models, "_thought_signature_patched", False),
         raising=False,
     )
-    _patch_gemini_thought_signature()
+    google.install()
 
 
 def _messages(image_url: str, *, signed: bool = False) -> list[Any]:

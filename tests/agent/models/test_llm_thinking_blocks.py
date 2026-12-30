@@ -14,7 +14,7 @@ from langchain_openai.chat_models.base import (
     _convert_message_to_dict,
 )
 
-from app.agent.llm import helper as llm_module
+from app.agent.llm.patches import deepseek, reasoning
 
 _PATCH_MARKER = "_moviepilot_test_interleaved_reasoning_patched"
 _THINKING_BLOCK = {"type": "thinking", "thinking": "先查媒体库", "signature": "sig-1"}
@@ -63,7 +63,7 @@ def _build_patched_model_cls(**patch_kwargs):
         承载本次用例补丁配置的独立模型类。
         """
 
-    llm_module._patch_interleaved_reasoning_request_support(
+    reasoning.patch_request(
         _PatchedGatewayChatModel,
         patch_marker=_PATCH_MARKER,
         **patch_kwargs,
@@ -180,7 +180,7 @@ def test_deepseek_normalization_keeps_thinking_blocks_and_reasoning_content():
     DeepSeek 消息扁平化不能覆盖回传的思考分块，两种协议可同时存在。
     """
     llm = _build_patched_model_cls(
-        thinking_filter=llm_module._is_deepseek_thinking_enabled,
+        thinking_filter=deepseek.is_thinking_enabled,
         normalize_deepseek_messages=True,
         inject_missing_as_empty=True,
     )()

@@ -317,6 +317,9 @@ Fireworks AI、Hugging Face、Meta Llama、Amazon Nova、Poe 等平台均作为�
 Gemini 3.8 Flash 不支持完全关闭思考，也不接受 `minimal`。选择“关闭思考”或“最小”时，
 使用该模型支持的最低级别 `low`；自动及其他思考级别按原设置处理。
 
+Kimi for Coding 预设的 K3.2 Flash 必须启用思考。选择“关闭思考”或“最小”时使用 `low`，
+选择“中等”时使用 `high`，“极高”及“最大”使用 `max`，“自动”沿用服务默认值。
+
 如果希望在自动化安装时直接预设超级管理员，也可以在一键安装脚本中透传：
 
 ```shell

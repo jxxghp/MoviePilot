@@ -19,17 +19,53 @@ from app.adapters.system.readonlystorage import StorageDirectory
 from app.schemas.file import FileItem
 
 
+class _RowWriter:
+    """
+    在候选行写入文件的同时累计摘要，不保留已经写出的数据。
+    """
+
+    def __init__(self, output: IO[bytes]):
+        """
+        绑定由调用方管理的单个任务文件。
+        """
+        self.output = output
+        self.digest = hashlib.sha256()
+
+    def write(self, row: Any) -> None:
+        """
+        写入一行 UTF-8 JSON 并计入文件摘要。
+        """
+        data = to_json(row) + b"\n"
+        self.digest.update(data)
+        self.output.write(data)
+
+
 def write_rows(path: Path, rows: Iterable[Any]) -> str:
     """
-    按行保存候选并返回内容摘要。每一行的二进制列均为 UTF-8 编码的 JSON 文档。
+    按行保存候选并返回内容摘要。
     """
-    digest = hashlib.sha256()
     with path.open("xb") as output:
+        writer = _RowWriter(output)
         for row in rows:
-            data = to_json(row) + b"\n"
-            digest.update(data)
-            output.write(data)
-    return digest.hexdigest()
+            writer.write(row)
+    return writer.digest.hexdigest()
+
+
+def write_directories(root: Path, number: int, rows: Iterable[tuple[dict[str, Any], Iterable[Any]]]) -> dict[str, str]:
+    """
+    单次遍历同时写出目录摘要、清单卡片和版本。每消费一个目录即可释放其编码和版本列表。
+    """
+    with ((root / f"{number}.digests").open("xb") as keys,
+          (root / f"{number}.directories").open("xb") as data,
+          (root / f"{number}.versions").open("xb") as paths):
+        digests, directories, versions = _RowWriter(keys), _RowWriter(data), _RowWriter(paths)
+        for record, files in rows:
+            digests.write((record["directory_id"], record["digest"]))
+            directories.write(record)
+            for version in files:
+                versions.write(version)
+    return dict(digests=digests.digest.hexdigest(), directories=directories.digest.hexdigest(),
+                versions=versions.digest.hexdigest())
 
 
 class ScanRows[T]:

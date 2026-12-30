@@ -1181,19 +1181,29 @@ class _DirectoryState:
         """
         校准时逐块还原目录。新分块含同代相对路径，避免反序列化后的原始目录字典和快照同时驻留。
         """
-        entries: dict[Path, DirectorySnapshot] = {}
+        try:
+            return dict(self.iter_parts())
+        except OSError:
+            self._digest = None
+            return {}
+
+    def iter_parts(self) -> Iterator[tuple[Path, DirectorySnapshot]]:
+        """
+        按已验证的分块顺序还原目录。全部读完后核对根目录与数量，禁止把半份清单当成删除。
+        """
+        seen = set()
         for prefix, (slot, digest) in (self._parts or {}).items():
             data = self._part(prefix, slot).verified(digest)
             if not data:
-                self._digest = None
-                return {}
-            for relative, row in from_json(data, cache_strings=False).values():
+                raise OSError("本地媒体目录分块不可用")
+            for key, (relative, row) in from_json(data, cache_strings=False).items():
                 path = self.root / relative
-                entries[path] = self._entry(path, row)
-        if len(entries) != self.count or self.root not in entries:
-            self._digest = None
-            return {}
-        return entries
+                if key != identity(str(path)) or key in seen:
+                    raise OSError("本地媒体目录分块身份不符")
+                seen.add(key)
+                yield path, self._entry(path, row)
+        if len(seen) != self.count or identity(str(self.root)) not in seen:
+            raise OSError("本地媒体目录分块不完整")
 
     def release(self, entries: dict[Path, DirectorySnapshot] | None = None) -> None:
         """
@@ -1412,12 +1422,29 @@ class _SnapshotReader:
             self._generation = self._calibrated = int(time.monotonic() // 60)
             return self._state.version
 
-    def publication_directories(self) -> dict[Path, DirectorySnapshot]:
+    @property
+    def directory_count(self) -> int:
         """
-        仅读取当前候选目录，禁止再次扫描使文件清单与已生成的卡片跨代混用。
+        返回本轮目录总数，局部写入仍保留完整分库规模。
+        """
+        return self._state.count
+
+    def publication_directories(self) -> Iterator[tuple[Path, DirectorySnapshot]]:
+        """
+        同代候选按目录交付。已分块的清单逐块校验，避免在完整卡片之外再次恢复整库目录树。
         """
         with self._lock:
-            return self._state.restore()
+            state = self._state
+            if state._pending is None and state._parts is not None and state._digest:
+                yield from state.iter_parts()
+                return
+            entries = state.restore()
+            if not entries:
+                raise OSError("本地媒体库候选目录不完整")
+            try:
+                yield from entries.items()
+            finally:
+                state.release(entries)
 
     def matches_version(self, version: object) -> bool:
         """

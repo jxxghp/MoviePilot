@@ -9,14 +9,20 @@ from types import SimpleNamespace
 import pytest
 from langchain.agents import create_agent as _create_agent
 from langchain.agents.middleware.types import ToolCallRequest
+from langchain_anthropic import ChatAnthropic
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.memory import MemorySaver
 
-from app.agent.guardrails.completion import degenerate_final, trailing_continue_intent
+from app.agent.guardrails.completion import (
+    TRUNCATION_NOTICE,
+    degenerate_final,
+    response_hit_output_limit,
+    trailing_continue_intent,
+)
 from app.agent.guardrails.controller import ToolCallGuardrailConfig
-from app.agent.middleware.guardrails import GUARDRAIL_KEY, TURN_STATUS_KEY, ToolGuardrailsMiddleware
+from app.agent.middleware.guardrails import GUARDRAIL_KEY, OUTPUT_TRUNCATED, TURN_STATUS_KEY, ToolGuardrailsMiddleware
 from app.agent.middleware.output import ToolOutputMiddleware
 from app.agent.middleware.policy import AgentPolicyMiddleware
 from app.agent.orchestrator import MoviePilotAgent
@@ -428,6 +434,111 @@ def test_stream_delivers_host_generated_guardrail_stop():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(('metadata', 'expected'), [
+    ({'stop_reason': 'max_tokens'}, True),
+    ({'finish_reason': 'length'}, True),
+    ({'finish_reason': 'MAX_TOKENS'}, True),
+    ({'stopReason': 'max_tokens'}, True),
+    ({'status': 'incomplete', 'incomplete_details': {'reason': 'max_output_tokens'}}, True),
+    ({'status': 'incomplete', 'incomplete_details': {'reason': 'content_filter'}}, False),
+    ({'stop_reason': 'end_turn'}, False),
+    ({}, False),
+])
+def test_response_hit_output_limit(metadata, expected):
+    """
+    只处理各模型协议明确标注的输出耗尽，不把正常结束或内容过滤当成可续行。
+    """
+    assert response_hit_output_limit(metadata) is expected
+
+
+@pytest.mark.parametrize('with_tools', [False, True])
+@pytest.mark.parametrize('visible_text', ['', '尚未完成的正文'])
+def test_output_truncation_reports_partial_after_two_retries(with_tools, visible_text):
+    """
+    有无工具时都最多续行两次，保留可见正文，并只向流式渠道补发截断提示。
+
+    :param with_tools: 图是否注册可执行工具
+    :param visible_text: 单次截断前是否已经有可见正文
+    """
+    async def scenario():
+        """
+        使用独立消息 ID 验证真实图中的续行、落库和流式收尾。
+        """
+        async def probe():
+            """
+            声明工具能力，但在无工具调用的截断路径中不执行。
+            """
+            raise AssertionError('无工具调用的截断不能执行工具')
+
+        metadata = {'stop_reason': 'max_tokens'}
+        content = [{'type': 'thinking', 'thinking': 'unsigned partial thought'}]
+        if visible_text:
+            content.append({'type': 'text', 'text': visible_text})
+        responses = [AIMessage(content=content, response_metadata=metadata, id=f'truncated-{index}') for index in range(3)]
+        model = GuardModel(responses=responses)
+        tools = [StructuredTool.from_function(coroutine=probe)] if with_tools else []
+        graph = create_agent(model=model, tools=tools, middleware=[ToolGuardrailsMiddleware(context())],
+                             checkpointer=MemorySaver())
+        config = {'configurable': {'thread_id': 'output-truncation'}}
+        output = []
+        await MoviePilotAgent._stream_agent_tokens(graph, {'messages': [HumanMessage(content='分析日志')]},
+                                                  config, output.append)
+        messages = graph.get_state(config).values['messages']
+        final = messages[-1]
+        assert sum(bool(item.additional_kwargs.get(TOOL_OBSERVATION_MARKER)) for item in messages) == 2
+        assert sum(isinstance(item, HumanMessage) for item in messages_for_persistence(messages)) == 1
+        assert final.additional_kwargs[TURN_STATUS_KEY] == 'partial'
+        assert final.additional_kwargs[GUARDRAIL_KEY] == {'code': OUTPUT_TRUNCATED, 'count': 2}
+        assert TRUNCATION_NOTICE in final.content
+        assert final.content.endswith(visible_text or TRUNCATION_NOTICE)
+        notice = MoviePilotAgent._guardrail_final_text(graph, config)
+        assert notice.endswith(TRUNCATION_NOTICE)
+        assert ''.join(output).count(TRUNCATION_NOTICE) == 1
+        if visible_text:
+            assert visible_text not in notice
+        payload = ChatAnthropic(model='k3.2-flash', api_key='offline-key')._get_request_payload(messages)
+        assert 'unsigned partial thought' not in str(payload['messages'])
+
+    asyncio.run(scenario())
+
+
+def test_output_truncation_can_recover_without_replaying_a_tool():
+    """
+    工具成功后，只含未签名思考的截断可续行并产出答复，保留已有工具回执。
+    """
+    async def scenario():
+        """
+        首次先执行一个工具，截断后续行直接返回最终正文。
+        """
+        attempts = []
+
+        async def probe():
+            """
+            记录工具执行，检验续行不会重放调用。
+            """
+            attempts.append(True)
+            return '已核验'
+
+        graph = create_agent(
+            model=GuardModel(responses=[
+                call(1, 'probe'),
+                AIMessage(content=[{'type': 'thinking', 'thinking': '未完成思考'}],
+                          response_metadata={'stop_reason': 'max_tokens'}),
+                AIMessage(content='已完成。'),
+            ]),
+            tools=[StructuredTool.from_function(coroutine=probe)],
+            middleware=[ToolGuardrailsMiddleware(context())],
+        )
+        result = await graph.ainvoke({'messages': [HumanMessage(content='检查状态')]})
+        messages = result['messages']
+        assert attempts == [True]
+        assert any(isinstance(item, ToolMessage) and item.content == '已核验' for item in messages)
+        assert messages[-1].content == '已完成。'
+        assert GUARDRAIL_KEY not in messages[-1].additional_kwargs
+
+    asyncio.run(scenario())
+
+
 def test_duplicate_preview_references_latest_live_output_after_eviction():
     """
     重复工具仍执行，超过八项输出缓存容量后存根仍引用最新可读正文。
@@ -456,3 +567,13 @@ def test_duplicate_preview_references_latest_live_output_after_eviction():
         assert any(identifier in last.content for identifier in output._results), (last.content, list(output._results))
 
     asyncio.run(scenario())
+
+
+def test_truncation_check_ignores_non_model_updates():
+    """
+    尚未收到模型消息时不启动续行，也不修改用户输入。
+    """
+    guard = ToolGuardrailsMiddleware(context())
+    message = HumanMessage(content='等待模型回复')
+    assert asyncio.run(guard.after_model_update({'messages': [message]}, None)) is None
+    assert message.content == '等待模型回复'

@@ -3,7 +3,7 @@
 """
 
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, BinaryIO
@@ -44,20 +44,16 @@ def _check() -> None:
         raise LocalScanStopped()
 
 
-def _write_candidate(root: Path, candidate: LocalIndexCandidate) -> dict[str, Any]:
+def _write_candidate(root: Path, candidate: LocalIndexCandidate, staged: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """
     将大字段按分库和行类型拆开，主进程比对目录摘要时无需读取清单、卡片和详情。
     """
     batches = []
-    for number, batch in enumerate(candidate.batches):
-        digests = ((key, row["digest"]) for key, row in batch.directories.items())
+    for batch in candidate.batches:
         batches.append(dict(
             library=batch.library, scope_key=batch.scope_key, fingerprint=batch.fingerprint, manifest=batch.manifest,
             base_fingerprint=batch.base_fingerprint, removed_directories=batch.removed_directories, works=batch.works,
-            digests=indexworker.write_rows(root / f"{number}.digests", digests),
-            directories=indexworker.write_rows(root / f"{number}.directories", batch.directories.values()),
-            entries=indexworker.write_rows(root / f"{number}.entries", batch.entries),
-            versions=indexworker.write_rows(root / f"{number}.versions", batch.versions),
+            **staged[batch.library],
         ))
     return dict(revisions=candidate.revisions, reused=candidate.reused, selected=candidate.selected,
                 incremental=candidate.incremental, skipped=candidate.skipped, batches=batches,
@@ -79,7 +75,9 @@ def _candidate(root: Path, data: dict[str, Any]) -> LocalIndexCandidate:
     """
     rows = indexworker.ScanRows
     batches = []
-    for number, batch in enumerate(data["batches"]):
+    for batch in data["batches"]:
+        # 复核时掉线的库不参与提交，剩余库仍按写出时的原编号定位。
+        number = int(batch["number"])
         digests = rows(root / f"{number}.digests", batch["digests"], tuple, _check)
         batches.append(LocalIndexBatch(
             library=batch["library"], scope_key=batch["scope_key"], fingerprint=batch["fingerprint"], manifest=batch["manifest"],
@@ -264,7 +262,19 @@ def _scan(request: dict[str, Any], output: BinaryIO) -> None:
     scope = current_library_scope()
     if not scope or not scope.background:
         raise MediaServerQueryError("扫描缺少后台作用域")
-    scope.catalog = catalog = LocalCatalog(scope)
+    root = Path(request["root"])
+    staged: dict[str, dict[str, Any]] = {}
+
+    def stage(library: str, rows: Iterator[tuple[dict[str, Any], list[LocalVersionRow]]],
+              entries: Iterator[LocalEntryRow]) -> None:
+        """
+        逐库生成文件并只保留编号与摘要，避免全量关系行与源快照同时驻留。
+        """
+        number = len(staged)
+        files = indexworker.write_directories(root, number, rows)
+        staged[library] = dict(number=number, entries=indexworker.write_rows(root / f"{number}.entries", entries), **files)
+
+    scope.catalog = catalog = LocalCatalog(scope, stage=stage)
     if request["revision"] != catalog.revision or not catalog.folders:
         raise MediaServerQueryError("本地媒体库配置已变化")
     # 扫描期间持有代理目录，超过最近使用缓存容量时仍须保持同一账号和只读通道。
@@ -280,7 +290,7 @@ def _scan(request: dict[str, Any], output: BinaryIO) -> None:
                 continue
     candidate = prepare_local_index(scope, request["expected"], request["committed"], progress,
                                     lambda: catalog.view.libraries(), lambda key: catalog.items(key, 0, -1))
-    data = _write_candidate(Path(request["root"]), candidate)
+    data = _write_candidate(root, candidate, staged)
     data["receipts"] = catalog.scan_receipts(candidate.revisions, candidate.reused)
     indexworker.send_message(output, {"result": data})
 

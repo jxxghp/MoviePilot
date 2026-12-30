@@ -86,7 +86,12 @@ import app.agent.llm.helper as CanonicalModule
 from app.agent.llm.helper import LLMHelper as CanonicalHelper
 import app.helper.llm as CompatModule
 from app.helper.llm import LLMHelper as CompatHelper
+sdk_roots = (
+    "langchain_anthropic", "langchain_aws", "langchain_deepseek",
+    "langchain_google_genai", "langchain_openai",
+)
 print(json.dumps({
+    "loaded_sdks": [name for name in sdk_roots if name in sys.modules],
     "cold": cold,
     "package_identity": PackageHelper is CanonicalHelper,
     "compat_module_identity": CompatModule is CanonicalModule,
@@ -98,6 +103,7 @@ print(json.dumps({
     )
 
     assert result == {
+        "loaded_sdks": [],
         "cold": {"helper": False, "provider": False},
         "package_identity": True,
         "compat_module_identity": True,

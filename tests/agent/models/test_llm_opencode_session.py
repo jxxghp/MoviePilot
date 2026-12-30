@@ -10,6 +10,7 @@ import pytest
 
 from app.agent.llm import helper
 from app.agent.llm.helper import LLMHelper
+from app.agent.llm.patches import openai
 
 
 @pytest.mark.parametrize("base_url", [
@@ -85,7 +86,7 @@ def test_opencode_independent_models_have_distinct_sessions(base_url):
     """
     original = {"user-agent": "custom-client/1.0", "X-Test": "value"}
     options = {"extra_body": {"test": True}}
-    headers = [LLMHelper._build_openai_prompt_cache_options(
+    headers = [openai.prompt_cache_options(
         provider="custom", base_url=base_url, use_responses_api=True,
         prompt_cache_key=None, default_headers=original, model_kwargs=options,
     ) for _ in range(2)]
@@ -105,7 +106,7 @@ def test_opencode_headers_do_not_leak_to_other_hosts(base_url):
     """
     供应商名称与路径不能代替官方主机校验，兼容端点保持原有参数。
     """
-    headers, kwargs = LLMHelper._build_openai_prompt_cache_options(
+    headers, kwargs = openai.prompt_cache_options(
         provider="opencode", base_url=base_url, use_responses_api=False,
         prompt_cache_key="private-cache-key", default_headers=None, model_kwargs={},
     )

@@ -70,3 +70,20 @@ def test_oauth_result_html_escapes_external_error_text() -> None:
     assert "<script>alert(2)</script>" not in result
     assert "&lt;img src=x onerror=alert(1)&gt;" in result
     assert "&lt;script&gt;alert(2)&lt;/script&gt;&amp;&quot;" in result
+
+
+def test_helper_delegates_model_patches_to_loader() -> None:
+    """
+    模型辅助入口不得重新定义 SDK 补丁或供应商专用参数表。
+    """
+    path = PROJECT_ROOT / "app" / "agent" / "llm" / "helper.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    assert not any(
+        isinstance(node, ast.FunctionDef)
+        and node.name.startswith(("_patch_", "_build_google_thinking", "_build_kimi_thinking"))
+        for node in ast.walk(tree)
+    )
+    assert not any(
+        isinstance(node, ast.Name) and node.id.startswith(("_KIMI_", "_OPENAI_REASONING_"))
+        for node in ast.walk(tree)
+    )
