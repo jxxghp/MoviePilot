@@ -4,9 +4,9 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-import sys
 from typing import Any, Optional
 
 from app.application.subscription.contract import (
