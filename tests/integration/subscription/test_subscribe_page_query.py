@@ -13,7 +13,19 @@ from fastapi import Response
 
 from app.api.endpoints.subscribe import read_subscribe_page, read_subscribes
 from app.api.response import COLLECTION_TOTAL_HEADER
-from app.application.subscription.query import SubscriptionQueryService
+from app.application.subscription.query import (
+    SubscriptionQueryService,
+    _compute_subscribe_effective_progress,
+    _compute_subscribe_status,
+    _compute_type_counts,
+    _matches_subscribe_status,
+    _parse_subscribe_timestamp,
+    _sort_subscribe_views,
+    normalize_subscribe_media_type,
+    normalize_subscribe_sort_by,
+    normalize_subscribe_sort_order,
+    normalize_subscribe_status,
+)
 from app.schemas.subscribe import Subscribe as SubscribeSchema
 
 
@@ -521,3 +533,110 @@ async def test_read_subscribes_supports_server_query_and_total_header() -> None:
     assert isinstance(items[0], SubscribeSchema)
     assert [item.id for item in items] == [2]
     assert response.headers[COLLECTION_TOTAL_HEADER] == "2"
+
+
+def test_subscribe_query_helpers_and_sorting_branches() -> None:
+    """
+    覆盖订阅类型/状态/时间解析、进度状态推导与全排序方向分支，确保服务端查询口径完整稳定。
+    """
+    assert normalize_subscribe_media_type(None) is None
+    assert normalize_subscribe_media_type("all") is None
+    assert normalize_subscribe_media_type("movie") == "电影"
+    assert normalize_subscribe_media_type("电视剧") == "电视剧"
+    assert normalize_subscribe_media_type("纪录片") == "纪录片"
+
+    assert normalize_subscribe_status("ALL") is None
+    assert normalize_subscribe_status("enabled") == "active"
+    assert normalize_subscribe_status("paused") == "paused"
+
+    assert normalize_subscribe_sort_by("") is None
+    assert normalize_subscribe_sort_by("unknown_field") == "date"
+    assert normalize_subscribe_sort_order("asc", "date") == "asc"
+    assert normalize_subscribe_sort_order("desc", "name") == "desc"
+    assert normalize_subscribe_sort_order(None, "custom") == "asc"
+    assert normalize_subscribe_sort_order(None, "date") == "desc"
+
+    assert _parse_subscribe_timestamp(None) == 0.0
+    assert _parse_subscribe_timestamp("invalid-date") == 0.0
+    ts_z = _parse_subscribe_timestamp("2026-05-01T12:00:00Z")
+    ts_offset = _parse_subscribe_timestamp("2026-05-01T20:00:00+08:00")
+    assert ts_z == ts_offset and ts_z > 0.0
+    assert _parse_subscribe_timestamp("2026/05/01 12:30") > 0.0
+    assert _parse_subscribe_timestamp("2026-05-01") > 0.0
+
+    music_album_done = SubscribeSchema(
+        id=1, name="AlbumDone", type="音乐", music_type="album", total_tracks=10, completed_tracks=10, state="R"
+    )
+    music_album_partial = SubscribeSchema(
+        id=2, name="AlbumPart", type="音乐", music_type="album", total_tracks=10, completed_tracks=4, state="R"
+    )
+    music_album_empty = SubscribeSchema(
+        id=3, name="AlbumEmpty", type="音乐", music_type="album", total_tracks=0, completed_tracks=0, state="R"
+    )
+    music_album_zero = SubscribeSchema(
+        id=4, name="AlbumZero", type="音乐", music_type="album", total_tracks=8, completed_tracks=0, state="R"
+    )
+    music_artist = SubscribeSchema(id=5, name="Artist", type="音乐", music_type="artist", state="R")
+    tv_best = SubscribeSchema(
+        id=6,
+        name="TvBest",
+        type="电视剧",
+        total_episode=12,
+        start_episode=3,
+        lack_episode=4,
+        best_version=1,
+        completed_episode=7,
+        state="R",
+        date="2026-03-01 00:00:00",
+        last_update="2026-04-02 00:00:00",
+    )
+    tv_done = SubscribeSchema(
+        id=7,
+        name="TvDone",
+        type="电视剧",
+        total_episode=10,
+        lack_episode=0,
+        completed_episode=10,
+        state="R",
+        date="2026-03-02 00:00:00",
+        last_update="2026-04-01 00:00:00",
+    )
+    tv_zero = SubscribeSchema(id=8, name="TvZero", type="电视剧", total_episode=0, state="R")
+    pending_sub = SubscribeSchema(id=9, name="Pending", type="电影", state="P")
+    paused_sub = SubscribeSchema(id=10, name="Paused", type="电影", state="S")
+    unknown_type_sub = SubscribeSchema(id=11, name="Other", type="纪录片", state="R")
+
+    assert _compute_subscribe_effective_progress(music_album_partial) == (4, 10)
+    assert _compute_subscribe_effective_progress(music_album_empty) == (0, 0)
+    assert _compute_subscribe_effective_progress(tv_best) == (5, 10)
+    assert _compute_subscribe_effective_progress(tv_zero) == (0, 0)
+    assert _compute_subscribe_effective_progress(pending_sub) == (0, 0)
+
+    assert _compute_subscribe_status(pending_sub) == "pending"
+    assert _compute_subscribe_status(paused_sub) == "paused"
+    assert _compute_subscribe_status(music_artist) == "all"
+    assert _compute_subscribe_status(music_album_empty) == "all"
+    assert _compute_subscribe_status(music_album_done) == "completed"
+    assert _compute_subscribe_status(music_album_partial) == "subscribing"
+    assert _compute_subscribe_status(music_album_zero) == "not_started"
+    assert _compute_subscribe_status(tv_done) == "completed"
+    assert _compute_subscribe_status(tv_zero) == "not_started"
+
+    assert _matches_subscribe_status(pending_sub, "pending") is True
+    assert _matches_subscribe_status(paused_sub, "paused") is True
+    assert _matches_subscribe_status(tv_best, "best_version") is True
+    assert _matches_subscribe_status(tv_done, "completed") is True
+
+    sortable = [tv_best, tv_done]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="last_update", sort_order="asc")] == [7, 6]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="last_update", sort_order="desc")] == [6, 7]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="lack_episode", sort_order="asc")] == [7, 6]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="lack_episode", sort_order="desc")] == [6, 7]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="progress", sort_order="asc")] == [6, 7]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="progress", sort_order="desc")] == [7, 6]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="date", sort_order="asc")] == [6, 7]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="date", sort_order="desc")] == [7, 6]
+    assert [s.id for s in _sort_subscribe_views(sortable, sort_by="name", sort_order="desc")] == [7, 6]
+
+    counts = _compute_type_counts([music_artist, tv_done, paused_sub, unknown_type_sub])
+    assert (counts.all, counts.movie, counts.tv, counts.music) == (4, 1, 1, 1)
