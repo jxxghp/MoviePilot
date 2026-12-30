@@ -273,3 +273,61 @@ def test_openai_reasoning_effort_skips_known_unsupported_model(monkeypatch):
 
     assert result == {}
     logger.warning.assert_called_once()
+
+
+def test_anthropic_compatible_forwards_resolved_max_tokens(monkeypatch, offline_runtime) -> None:
+    """
+    Anthropic 兼容客户端应显式传入已解析的 max_tokens，避免非 Claude 模型回退到 4096。
+    """
+    import langchain_anthropic
+
+    captured: dict[str, object] = {}
+
+    class FakeChatAnthropic:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            self.profile = {}
+
+    monkeypatch.setattr(langchain_anthropic, "ChatAnthropic", FakeChatAnthropic)
+    monkeypatch.setattr(LLMHelper, "_use_anthropic_prompt_cache", staticmethod(lambda **_kwargs: False))
+
+    offline_runtime.resolve_runtime.return_value.update(
+        provider_id="moonshot",
+        runtime="anthropic_compatible",
+        model_id="k3.2-flash",
+        base_url="https://api.kimi.com/coding/v1",
+        model_profile_endpoint_matched=True,
+        model_record={"output_tokens": 32768},
+        model_metadata={"limit": {"output": 16384}},
+    )
+    asyncio.run(LLMHelper.get_llm(
+        provider="moonshot", model="k3.2-flash", api_key="offline-key",
+        base_url="https://api.kimi.com/coding/v1", use_proxy=False,
+        web_search_mode="disabled", provider_runtime=offline_runtime,
+    ))
+    assert captured["max_tokens"] == 32768
+
+    captured.clear()
+    offline_runtime.resolve_runtime.return_value.update(
+        model_record={},
+        model_metadata={"limit": {"output": 16384}},
+    )
+    asyncio.run(LLMHelper.get_llm(
+        provider="moonshot", model="k3.2-flash", api_key="offline-key",
+        base_url="https://api.kimi.com/coding/v1", use_proxy=False,
+        web_search_mode="disabled", provider_runtime=offline_runtime,
+    ))
+    assert captured["max_tokens"] == 16384
+
+    captured.clear()
+    offline_runtime.resolve_runtime.return_value.update(
+        model_profile_endpoint_matched=False,
+        model_record={"output_tokens": 32768},
+        model_metadata={"limit": {"output": 16384}},
+    )
+    asyncio.run(LLMHelper.get_llm(
+        provider="moonshot", model="k3.2-flash", api_key="offline-key",
+        base_url="https://api.kimi.com/coding/v1", use_proxy=False,
+        web_search_mode="disabled", provider_runtime=offline_runtime,
+    ))
+    assert "max_tokens" not in captured

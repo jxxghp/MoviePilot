@@ -807,6 +807,21 @@ class LLMHelper:
         return min(valid) if valid else None
 
     @classmethod
+    def _resolve_anthropic_max_tokens(cls, runtime: dict[str, Any]) -> int | None:
+        """
+        解析 Anthropic 兼容客户端的显式 max_tokens，避免非 Claude 模型回落到 4096。
+        """
+        if runtime.get("model_profile_endpoint_matched") is False:
+            return None
+        model_record = runtime.get("model_record") or {}
+        model_metadata = runtime.get("model_metadata") or {}
+        metadata_limit = model_metadata.get("limit") or {}
+        return (
+            cls._positive_token_limit(model_record.get("output_tokens"))
+            or cls._positive_token_limit(metadata_limit.get("output"))
+        )
+
+    @classmethod
     def _normalize_model_profile(
             cls,
             model_profile: Any,
@@ -1833,6 +1848,7 @@ class LLMHelper:
                     {"type": "ephemeral"},
                 )
 
+            max_tokens = cls._resolve_anthropic_max_tokens(runtime)
             llm_model = anthropic_model_cls(
                 model=model_name,
                 api_key=runtime["api_key"],
@@ -1844,6 +1860,7 @@ class LLMHelper:
                 stream_usage=True,
                 anthropic_proxy=llm_proxy,
                 default_headers=default_headers,
+                **({"max_tokens": max_tokens} if max_tokens is not None else {}),
                 **thinking_kwargs,
             )
         else:
