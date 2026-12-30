@@ -19,6 +19,9 @@ from app.application.plugin.identity import (
     normalize_physical_plugin_id,
 )
 from app.application.plugin.inventory import normalize_github_plugin_source
+from app.application.plugin.market import PartialMarket, PluginMarketPager
+from app.application.plugin.market import PluginMarketUnavailableError as PluginMarketUnavailableError
+from app.application.plugin.rating import PluginRatingService
 from app.domain.plugin import check_plugin_runtime_compatibility
 from app.schemas.plugin import (
     Plugin,
@@ -26,6 +29,7 @@ from app.schemas.plugin import (
     PluginSourceBindingStatus,
     PluginUpdateCandidate,
 )
+from app.schemas.pluginmarket import PluginMarketPage, PluginMarketQuery
 
 MarketLoader = Callable[[str, Optional[str], bool], Optional[dict[str, dict[str, Any]]]]
 AsyncMarketLoader = Callable[
@@ -35,12 +39,6 @@ AsyncMarketLoader = Callable[
 PluginMapper = Callable[[str, dict[str, Any], str, list[str], int, Optional[str]], Any]
 ProgressCallback = Callable[..., Any]
 DEFAULT_MARKET_FETCH_CONCURRENCY = 5
-
-
-class PluginMarketUnavailableError(RuntimeError):
-    """
-    有市场索引读取失败，且未取得可用候选，无法确认市场为空。
-    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -511,6 +509,8 @@ class PluginCatalogService:
             )
             if progress_callback:
                 progress_callback(value=100, text="插件市场缓存刷新完成")
+            if preserve_sources and any(read.error is not None for read in reads):
+                return PartialMarket(result)
             return result
         finally:
             for task in tasks:
@@ -678,11 +678,13 @@ class PluginCatalogQuery:
         identities: Callable[[list[str]], Awaitable[list[PluginIdentity]]],
         free_threaded: Callable[[], bool],
         readme_url: Optional[Callable[[str, str, Optional[str]], Awaitable[Optional[str]]]] = None,
+        pager: PluginMarketPager | None = None,
         source_candidates: Optional[Callable[[str], Awaitable[list[Plugin]]]] = None,
     ) -> None:
         """
         保存运行态目录、来源身份读取和解释器变体判定窄端口。
 
+        :param pager: 仅用于市场展示的分页快照服务
         :param source_candidates: 只读取所选配置仓库的候选；未装配时不回退全市场扫描
         """
         self._installed_plugins = installed_plugins
@@ -694,6 +696,15 @@ class PluginCatalogQuery:
         self._free_threaded = free_threaded
         self._readme_url = readme_url
         self._source_candidates = source_candidates
+        self._pager = pager
+
+    async def market_page(self, query: PluginMarketQuery, metrics: PluginRatingService) -> PluginMarketPage:
+        """
+        缓存市场展示投影，安装及旧清单调用仍从各自的实时数据源读取。
+        """
+        if self._pager is None:
+            raise RuntimeError("插件市场分页服务未配置")
+        return await self._pager.page(query, lambda force: self.query(state="market", force=force), metrics)
 
     async def documentation(self, plugin_id: str, repo_url: str) -> PluginDocumentation:
         """
@@ -749,7 +760,7 @@ class PluginCatalogQuery:
         except PluginMarketUnavailableError:
             if state == "market" and not local_repo_plugins and not not_installed:
                 raise
-            online_plugins = []
+            online_plugins = PartialMarket()
         installed_ids = [plugin.id for plugin in installed_plugins if plugin.id]
         candidates = (
             self._process_plugins(online_plugins + local_repo_plugins, [])
@@ -763,7 +774,7 @@ class PluginCatalogQuery:
         )
         if not candidates:
             if state == "market":
-                return not_installed
+                return PartialMarket(not_installed) if isinstance(online_plugins, PartialMarket) else not_installed
             return await self._with_declared_metadata(installed_plugins) + not_installed
 
         installed_keys = set(installed_ids)
@@ -777,7 +788,7 @@ class PluginCatalogQuery:
             plugin for plugin in not_installed if plugin.id not in market_ids
         )
         if state == "market":
-            return market_plugins
+            return PartialMarket(market_plugins) if isinstance(online_plugins, PartialMarket) else market_plugins
         return await self._with_declared_metadata(installed_plugins) + market_plugins
 
     async def project_update_candidates(

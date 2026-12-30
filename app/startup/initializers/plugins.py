@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import hashlib
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -55,6 +56,7 @@ from app.application.plugin.install import (
 )
 from app.application.plugin.inventory import PluginCandidateInventoryReader
 from app.application.plugin.lifecycle import PluginStartupLease
+from app.application.plugin.market import PluginMarketPager
 from app.application.plugin.migration import (
     PluginIdentityMigrationService,
     configure_plugin_identity_migration,
@@ -92,9 +94,11 @@ from app.application.plugin.transaction import (
 from app.application.scheduling import update_plugin_job
 from app.application.site.sites import SitesHelper  # pylint: disable=import-error,no-name-in-module
 from app.db.adapters.pluginidentity import TransactionalPluginIdentityStore
+from app.db.adapters.pluginmarket import PluginMarketStore
 from app.db.models.plugininstance import PluginInstance as PluginInstanceRecord
 from app.db.oper.plugindata import PluginDataOper
 from app.db.oper.plugininstance import PluginInstanceOper
+from app.db.oper.pluginmarket import PluginMarketOper
 from app.db.plugin.registry import (
     destroy_database,
     ensure_database,
@@ -154,6 +158,7 @@ from app.runtime.log import logger, normalize_log_expiry, set_plugin_instance_lo
 from app.runtime.loop import main_loop_registry
 from app.runtime.resources import acquire_managed_resource
 from app.runtime.settings import get_runtime_setting
+from app.runtime.version import get_app_version
 from app.schemas.exception import PluginMutationRejectedError
 from app.schemas.plugin import PluginInstance, PluginRuntimeStatus
 from app.schemas.types import SystemConfigKey
@@ -610,8 +615,28 @@ def configure_plugin_services() -> None:
             free_threaded=is_free_threaded_runtime,
         )
     )
+
+    async def market_scope() -> str:
+        """
+        仓库、权限、兼容环境或已安装来源变化后，禁止从旧范围恢复目录。
+        """
+        installed = get_configured_system_config().get(SystemConfigKey.UserInstalledPlugins) or []
+        identities = await persistence.list_identities(installed)
+        # 只读一次已安装清单，避免逐项查版本时重复读取配置和分身目录。
+        classes = plugin_manager.plugins
+        scope = (
+            get_runtime_setting("PLUGIN_MARKET"), get_runtime_setting("PLUGIN_LOCAL_REPO_PATHS"),
+            get_runtime_setting("VERSION_FLAG"), get_app_version(), is_free_threaded_runtime(),
+            SitesHelper().auth_level, get_runtime_setting("MP_SERVER_HOST"),
+            bool(get_runtime_setting("PLUGIN_STATISTIC_SHARE")),
+            [(pid, getattr(classes.get(pid), "plugin_version", None)) for pid in installed],
+            sorted((item.normalized_plugin_id, item.revision, item.trusted_source_key) for item in identities),
+        )
+        return hashlib.sha256(repr(scope).encode()).hexdigest()
+
     configure_plugin_catalog_query(
         PluginCatalogQuery(
+            pager=PluginMarketPager(PluginMarketStore(PluginMarketOper()), market_scope),
             installed_plugins=plugin_manager.get_installed_plugins,
             local_plugins=plugin_manager.get_local_plugins,
             local_repo_plugins=plugin_manager.get_local_repo_plugins,

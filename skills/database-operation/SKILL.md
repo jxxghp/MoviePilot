@@ -1,6 +1,6 @@
 ---
 name: database-operation
-version: 27
+version: 28
 description: >-
   Use this skill when you need to inspect, query, maintain, or carefully modify
   the MoviePilot database. This skill uses the bundled scripts/mp-db.py helper,
@@ -347,6 +347,18 @@ and pass the flag only for an explicitly authorized repair.
 - Useful queries: Diagnosing clone naming and ownership, inspecting what a plugin or one of its clones is configured with, or finding which instance currently overrides the global log level and until when.
 - Write boundary: Owned by the plugin instance, plugin configuration, and plugin log-level APIs; never edit rows directly.
 - Columns: `id`, `instance_id`, `source_plugin_id`, `plugin_name`, `plugin_desc`, `plugin_icon`, `is_default_target`, `is_enabled`, `log_level`, `log_expires_at`, `config_data`, `created_at`, `updated_at`
+
+### `pluginmarketitem`
+- Purpose: Stores the filter fields, public ranking metrics and card data of the latest plugin market snapshot.
+- Useful queries: Checking the visible catalog, filter matches or ordering after a refresh.
+- Write boundary: Recreated by market refresh. Never use these cached rows to authorize installation or an update.
+- Columns: `id`, `is_update`, `authors`, `name`, `search_text`, `author`, `labels`, `repo`, `repo_url`, `add_time`, `installs`, `rating`, `payload`
+
+### `pluginmarketsnapshot`
+- Purpose: Records the market configuration fingerprint, revision, publication time and global filter options.
+- Useful queries: Diagnosing stale or missing market results across restarts.
+- Write boundary: Published together with pluginmarketitem. Refresh the market to replace both tables.
+- Columns: `id`, `scope`, `revision`, `refreshed`, `options`
 
 ### `searchsession`
 - Purpose: Stores the page cursor and pending candidates of one unfinished subscription search task, without site credentials; removed when the task ends and purged after 14 days without updates.
