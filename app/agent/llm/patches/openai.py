@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from langchain_core.messages import AIMessage, AIMessageChunk
 
-from app.agent.llm.patches import reasoning, tool_schema
+from app.agent.llm.patches import reasoning, toolschema
 from app.agent.llm.patches.common import matches_endpoint_host
 from app.runtime.log import logger
 
@@ -419,4 +419,4 @@ def install(model_cls: type) -> None:
     patch_interleaved_reasoning(model_cls)
     _patch_responses_empty_output()
     _patch_responses_instructions(model_cls)
-    tool_schema.patch_request(model_cls, patch_marker="_moviepilot_tool_schema_patched")
+    toolschema.patch_request(model_cls, patch_marker="_moviepilot_tool_schema_patched")

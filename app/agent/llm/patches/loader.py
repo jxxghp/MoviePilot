@@ -4,7 +4,7 @@
 
 from typing import Any, Literal
 
-from app.agent.llm.patches import deepseek, google, kimi, openai, prompt_cache
+from app.agent.llm.patches import deepseek, google, kimi, openai, promptcache
 from app.agent.llm.patches.common import normalize_model_name
 
 
@@ -55,6 +55,6 @@ def messages_options(
     return options | kimi.messages_options(runtime, thinking_level, catalog_max_tokens)
 
 
-prompt_cache_model = prompt_cache.cached_model
+prompt_cache_model = promptcache.cached_model
 openai_prompt_cache_options = openai.prompt_cache_options
 should_force_openai_streaming = openai.should_force_streaming

@@ -19,7 +19,7 @@ from langchain_core.tools import StructuredTool
 from langchain_openai import ChatOpenAI
 
 from app.agent.llm import helper as llm_module
-from app.agent.llm.patches import openai, tool_schema
+from app.agent.llm.patches import openai, toolschema
 from app.agent.middleware.skills import SkillToolInput
 from app.agent.middleware.subagents import _SubAgentControlInput
 from app.agent.tools.impl.api import MoviePilotApiInput
@@ -46,7 +46,7 @@ def _build_model(model_name: str, **kwargs: Any) -> ChatOpenAI:
         承载本用例工具 schema 补丁的模型类。
         """
 
-    tool_schema.patch_request(
+    toolschema.patch_request(
         _PatchedChatOpenAI,
         patch_marker=_PATCH_MARKER,
     )
@@ -267,9 +267,9 @@ def test_normalization_is_idempotent_when_patched_twice() -> None:
         验证修补标记的模型类。
         """
 
-    tool_schema.patch_request(_PatchedChatOpenAI, patch_marker=_PATCH_MARKER)
+    toolschema.patch_request(_PatchedChatOpenAI, patch_marker=_PATCH_MARKER)
     patched = _PatchedChatOpenAI._get_request_payload
-    tool_schema.patch_request(_PatchedChatOpenAI, patch_marker=_PATCH_MARKER)
+    toolschema.patch_request(_PatchedChatOpenAI, patch_marker=_PATCH_MARKER)
 
     assert _PatchedChatOpenAI._get_request_payload is patched
 
