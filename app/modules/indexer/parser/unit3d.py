@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-解析 Unit3D 站点的用户资料、流量和做种信息。
+解析 Unit3D 站点的用户资料、流量、做种信息和未读站内信。
 """
 
 import re
@@ -13,7 +13,7 @@ from app.foundation import size as size_tools
 from app.foundation import temporal as time_tools
 from app.foundation import text as text_tools
 from app.foundation.dom import DomUtils
-from app.modules.indexer.parser import SitePage, SiteParserBase, SiteSchema
+from app.modules.indexer.parser import MessageContent, SitePage, SiteParserBase, SiteSchema
 
 
 class Unit3dSiteUserInfo(SiteParserBase):
@@ -155,14 +155,84 @@ class Unit3dSiteUserInfo(SiteParserBase):
         self.ratio = text_tools.parse_float(ratio_match.group(1)) if (
             ratio_match and ratio_match.group(1).strip()) else 0.0
 
+    def _pase_unread_msgs(self) -> None:
+        """
+        莫妮卡首页没有可靠的未读数，登录后从收件箱统计，详情不可用时保留未读数量。
+        """
+        hostname = urlsplit(self._site_url).hostname or ""
+        if hostname.removeprefix("www.") != "monikadesign.uk" or not self._has_valid_userid():
+            return
+
+        self._user_mail_unread_page = "/mail/inbox"
+        self._sys_mail_unread_page = None
+        self.message_read_force = True
+        super()._pase_unread_msgs()
+        self.message_unread_contents = [item for item in self.message_unread_contents if item[2]]
+
     def _parse_message_unread_links(self, html_text: str, msg_links: list[str]) -> Optional[str]:
         """
-        Unit3D 没有兼容的未读消息列表解析。
+        从收件箱状态列识别未读站内信。访问详情会标为已读，仅收集本站的数字消息链接。
+
+        :param html_text: 收件箱页面
+        :param msg_links: 按收件箱顺序追加的未读消息路径，跨页去重
+        :return: 下一页路径，本页没有新增未读消息时停止翻页
         """
+        html = etree.HTML(html_text)
+        if html is None:
+            return None
+
+        unread_links = html.xpath(
+            '//tr[td[4]//span[contains(@class, "label-danger") or normalize-space(.)="未读"'
+            ' or normalize-space(.)="未讀" or normalize-space(.)="Unread"]'
+            ' or td[4]//i[contains(@class, "fa-cross") or contains(@class, "fa-times")]]/td[2]/a/@href'
+        )
+        previous_count = len(msg_links)
+        for href in unread_links:
+            path = href.strip().removeprefix(self._base_url)
+            if re.fullmatch(r"/mail/message/[0-9]+", path) and path not in msg_links:
+                msg_links.append(path)
+
+        if len(msg_links) == previous_count:
+            return None
+        next_href = str(html.xpath('string((//a[@rel="next"]/@href)[last()])')).strip()
+        next_page = next_href.removeprefix(self._base_url)
+        if next_page.startswith("?"):
+            next_page = f"/mail/inbox{next_page}"
+        if re.fullmatch(r"/mail/inbox\?page=[0-9]+", next_page):
+            return next_page
         return None
 
-    def _parse_message_content(self, html_text: str) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    def _parse_message_content(self, html_text: str) -> MessageContent:
         """
-        Unit3D 没有兼容的未读消息正文解析。
+        提取站内信的原始标题、发送时间和正文，排除回复表单及侧栏操作。
+
+        :param html_text: 站内信详情页
+        :return: 标题、时间和正文，缺少正文区域时三项均为 None
         """
-        return None, None, None
+        html = etree.HTML(html_text)
+        if html is None:
+            return None, None, None
+        bodies = html.xpath(
+            '//div[contains(@class, "message-body")]'
+            '|//main[contains(@class, "page__pm--message")]//section[1]/div[contains(@class, "panel__body")]'
+        )
+        if not bodies:
+            return None, None, None
+
+        title = html.xpath('normalize-space(//li[contains(@class, "breadcrumb--active")])')
+        if not title:
+            heading = html.xpath('normalize-space(//div[contains(@class, "block")]/h3 | //section/h2)')
+            title = heading.removeprefix("Re:").strip()
+        date = html.xpath(
+            'normalize-space((//div[contains(@class, "message-headers")]//strong)[last()]'
+            '/following-sibling::text()[1])'
+        )
+        if not date:
+            date = html.xpath('string(//dl//time/@datetime)')
+
+        body = bodies[0]
+        etree.strip_elements(body, "script", "style", with_tail=False)
+        for tag in body.xpath(".//br | .//p"):
+            tag.tail = "\n" + (tag.tail or "")
+        content = "\n".join(line.strip() for line in body.xpath("string(.)").splitlines() if line.strip())
+        return title or None, date or None, content or None
