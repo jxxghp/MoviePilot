@@ -205,8 +205,9 @@ class MediaServerOper(DbOper):
             for keys in batched(sorted(works), 400):
                 session.execute(delete(LocalMediaEntry).where(LocalMediaEntry.library == batch.library,
                                                               LocalMediaEntry.work_id.in_(keys)))
+        directories = batch.directory_rows if batch.directory_rows is not None else batch.directories.values()
         for model, rows in (
-            (LocalDirectory, (row for key, row in batch.directories.items() if key in dirty)),
+            (LocalDirectory, (row for row in directories if row["directory_id"] in dirty)),
             (LocalMediaVersion, (row._asdict() for row in batch.versions if row.directory_id in dirty)),
             (LocalMediaEntry, (row._asdict() for row in batch.entries if row.work_id in works)),
         ):
@@ -313,6 +314,72 @@ class MediaServerOper(DbOper):
         session.execute(insert(MediaServerItem).execution_options(render_nulls=True), additions)
         additions.clear()
 
+    @classmethod
+    def _merge_projection(cls, session: Session, payloads: Iterable[dict[str, Any]],
+                          libraries: set[str] | None, affected: set[str] | None) -> tuple[int, int]:
+        """
+        分批读取待比对的旧作品，只保留已见编号。小范围增量只做一次查询，完整同步最后再清理陈旧行。
+        """
+        limited = affected is not None and len(affected) <= 400
+        previous = cls._previous_projection(session, libraries, affected) if limited else {}
+        seen: set[str] = set()
+        changed = 0
+        for chunk in batched((row for row in payloads if affected is None or row["item_id"] in affected), 400):
+            keys = {row["item_id"] for row in chunk}
+            if not limited:
+                previous = cls._previous_projection(session, libraries, keys)
+            seen.update(keys)
+            changed += cls._merge_projection_chunk(session, chunk, libraries, previous)
+        if limited:
+            for row in previous.values():
+                session.delete(row)
+            return changed, len(previous)
+        return changed, cls._remove_stale_projection(session, libraries, affected, seen)
+
+    @classmethod
+    def _merge_projection_chunk(cls, session: Session, chunk: tuple[dict[str, Any], ...],
+                                libraries: set[str] | None, previous: dict[str | None, MediaServerItem]) -> int:
+        """
+        仅更新实际改变的行，每批刷新会话，避免持有此前批次的 ORM 对象。
+        """
+        additions = []
+        changed = 0
+        for payload in chunk:
+            if payload["server"] != LOCAL_MEDIA_SERVER or (libraries is not None and payload["library"] not in libraries):
+                raise ValueError("本地条目超出本次同步范围")
+            old = previous.pop(payload["item_id"], None)
+            if old is None:
+                additions.append(payload)
+                changed += 1
+                continue
+            normalized = dict(payload, seasoninfo={str(k): v for k, v in payload["seasoninfo"].items()},
+                              year=str(payload["year"]) if payload["year"] is not None else None)
+            if any(getattr(old, k) != v for k, v in normalized.items() if k != "lst_mod_date"):
+                for key, value in normalized.items():
+                    setattr(old, key, value)
+                changed += 1
+        if additions:
+            cls._insert_local_projection(session, additions)
+        session.flush()
+        return changed
+
+    @staticmethod
+    def _remove_stale_projection(session: Session, libraries: set[str] | None,
+                                 affected: set[str] | None, seen: set[str]) -> int:
+        """
+        流式核对未被本次投影覆盖的旧行，只按主键移除本地索引生成的记录。
+        """
+        item = MediaServerItem
+        statement = select(item.id, item.item_id, item.note).where(item.server == LOCAL_MEDIA_SERVER)
+        if libraries is not None:
+            statement = statement.where(item.library.in_(libraries))
+        queries = (statement.where(item.item_id.in_(keys)) for keys in batched(affected - seen, 400)) if affected is not None else (statement,)
+        stale = [pk for query in queries for pk, key, note in session.execute(query.execution_options(yield_per=400))
+                 if key not in seen and isinstance(note, dict) and note.get("local_index") == 1]
+        for ids in batched(stale, 400):
+            session.execute(delete(item).where(item.id.in_(ids)))
+        return len(stale)
+
     def replace_local(self, payloads: Iterable[dict[str, Any]], libraries: Optional[set[str]],
                       revisions: dict[str, str], *, batches: Optional[list[LocalIndexBatch]] = None,
                       expected: Optional[dict[str, str]] = None, incremental: bool = False) -> tuple[int, int]:
@@ -326,31 +393,9 @@ class MediaServerOper(DbOper):
             affected = self._publish_relations(
                 session, batches, expected or {}, libraries, revisions, incremental=incremental and libraries is not None,
             ) if batches is not None else None
-            previous = self._previous_projection(session, libraries, affected)
-            additions: list[dict[str, Any]] = []
-            changed = 0
-            for payload in (row for row in payloads if affected is None or row["item_id"] in affected):
-                if payload["server"] != LOCAL_MEDIA_SERVER or (libraries is not None and payload["library"] not in libraries):
-                    raise ValueError("本地条目超出本次同步范围")
-                old = previous.pop(payload["item_id"], None)
-                if old is None:
-                    additions.append(payload)
-                    changed += 1
-                    if len(additions) == 500:
-                        self._insert_local_projection(session, additions)
-                    continue
-                normalized = dict(payload, seasoninfo={str(k): v for k, v in payload["seasoninfo"].items()},
-                                  year=str(payload["year"]) if payload["year"] is not None else None)
-                if any(getattr(old, k) != v for k, v in normalized.items() if k != "lst_mod_date"):
-                    for key, value in normalized.items():
-                        setattr(old, key, value)
-                    changed += 1
-            if additions:
-                self._insert_local_projection(session, additions)
-            for row in previous.values():
-                session.delete(row)
+            result = self._merge_projection(session, payloads, libraries, affected)
             self._publish_revisions(session, revisions, libraries)
-            return changed, len(previous)
+            return result
 
         return self._execute_sync_write(publish)
 

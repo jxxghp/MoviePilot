@@ -501,6 +501,13 @@ def library_cover(cover_id: str, user_id: int | None, administrator: bool) -> by
         return None
 
 
+def library_config_path() -> Path:
+    """
+    返回本地库的配置根目录，独立扫描与宿主必须使用同一份配置和文件缓存。
+    """
+    return Path(get_runtime_setting("CONFIG_PATH")).resolve()
+
+
 def library_settings(members: dict[int, str], change: LibraryChange | None = None, *,
                      defer_refresh: bool = False) -> LibrarySettings:
     """
@@ -511,7 +518,7 @@ def library_settings(members: dict[int, str], change: LibraryChange | None = Non
     :param defer_refresh: 宿主队列在任务取得执行权后再使缓存失效，管理请求不等待目录锁
     :return: 完整配置及版本
     """
-    config = Path(get_runtime_setting("CONFIG_PATH")).resolve()
+    config = library_config_path()
     path = config / "media-libraries.json"
     with _CONFIG_LOCK:
         revision, document = _read_settings(path)
@@ -859,13 +866,29 @@ class IndexCheckpoint:
         :param slot: 本次发布清单使用的缓存位置
         :param manifest: 分块定位信息与目录回执
         """
+        if receipt := self.prepare(slot, manifest):
+            self.activate(receipt)
+
+    def prepare(self, slot: int, manifest: dict[str, Any]) -> dict[str, Any]:
+        """
+        将定位表预写到备用槽，只返回小回执。数据库提交前不改变读者使用的清单。
+        """
         data = to_json(manifest)
         digest = hashlib.sha256(data).digest()
-        cache = index_cache(self.root, f"{self.key}-{slot}")
         previous = _read_cache(self._path)
-        reuse = previous.get("digest") == digest.hex() and cache.verified(digest) is not None
-        if reuse or cache.write(data):
-            _write_cache(self._path, {"slot": slot, "digest": digest.hex()})
+        if previous.get("slot") == slot:
+            if previous.get("digest") == digest.hex() and index_cache(self.root, f"{self.key}-{slot}").verified(digest):
+                return {"slot": slot, "digest": digest.hex()}
+            slot = 1 - slot
+        if index_cache(self.root, f"{self.key}-{slot}").write(data):
+            return {"slot": slot, "digest": digest.hex()}
+        return {}
+
+    def activate(self, receipt: dict[str, Any]) -> None:
+        """
+        由提交事务的进程切换已校验的清单，保留原子替换语义。
+        """
+        _write_cache(self._path, receipt)
 
     def load(self) -> dict[str, Any]:
         """
@@ -942,7 +965,7 @@ class _DirectoryState:
             return {}
         result = dict(slot=self._slot, digest=self._digest.hex(), stamp=list(self.stamp), count=self.count)
         if self._parts is not None:
-            result["parts"] = [(prefix, slot, digest.hex()) for prefix, (slot, digest) in self._parts.items()]
+            result["parts"] = [[prefix, slot, digest.hex()] for prefix, (slot, digest) in self._parts.items()]
         return result
 
     def resume(self, manifest: dict[str, Any]) -> None:
@@ -1262,6 +1285,13 @@ class _SnapshotReader:
             self._generation = self._calibrated = int(time.monotonic() // 60)
             self._complete = True
             return self._state.version
+
+    def suspend_confirmation(self) -> None:
+        """
+        独立进程校准期间保留浏览清单，禁止拿上一代判断缺失。
+        """
+        with self._lock:
+            self._unconfirmed = True
 
     def stage(self) -> Self:
         """
@@ -1849,6 +1879,18 @@ def folder_tree(folder: LocalFolder) -> FolderTree:
     if directory is None:
         return scan(folder.root)
     return _storage_tree(directory.storage, directory.kind, directory.root)
+
+
+def verified_tree(folder: LocalFolder, directories: dict[str, Any]) -> FolderTree:
+    """
+    主进程用新建的只读目录对象重新核对挂载身份，期间不修改正在为成员服务的目录树。
+    """
+    directory = folder.remote
+    candidate: FolderTree = StorageTree(directory) if directory else _DirectoryTree(folder.root)
+    candidate.resume(directories, pending=False)
+    if not candidate.confirmed() or not candidate.readable():
+        raise OSError("媒体库根目录已变化")
+    return candidate
 
 
 def inventory(root: Path) -> tuple[Path, ...]:

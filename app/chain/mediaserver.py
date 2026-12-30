@@ -6,12 +6,10 @@ import hashlib
 import threading
 from datetime import datetime
 from pathlib import Path
-from time import monotonic
 from typing import Any, Callable, ContextManager, Dict, Generator, Iterable, List, Optional, Tuple, Union, cast
 
 from app.application.mediaserver import (
     LibraryChangePath,
-    LocalIndexBatch,
     MediaLibraryScope,
     MediaServerBrowseIndexUnavailable,
     MediaServerBrowseName,
@@ -121,26 +119,11 @@ class MediaServerChain(ChainBase):
     @staticmethod
     def _normalize_item_type(item_type: Optional[str]) -> str:
         """
-        把不同媒体服务器的原始条目类型归一为电影、电视剧或音乐。
+        在实际查询时复用索引端的类型映射，避免冷启动装配本地扫描队列。
         """
-        normalized = str(item_type or "").strip().casefold()
-        if normalized in {
-            MediaType.MUSIC.value.casefold(),
-            "music",
-            "musicalbum",
-            "artist", "album", "track",
-            "audio",
-            "song",
-        }:
-            return MediaType.MUSIC.value
-        if normalized in {
-            MediaType.TV.value.casefold(),
-            "tv",
-            "series",
-            "show",
-        }:
-            return MediaType.TV.value
-        return MediaType.MOVIE.value
+        from app.application.localindex import normalize_item_type
+
+        return normalize_item_type(item_type)
 
     def _sign_library_images(
         self, libraries: Optional[List[MediaServerLibrary]]
@@ -1493,7 +1476,7 @@ class MediaServerChain(ChainBase):
                 progress_callback(value=value, text=text)
 
         try:
-            result = self._publish_local_snapshot(library_id, progress)
+            result = self._publish_local_snapshot(progress)
         except LocalScanStopped:
             record_local_scan(LocalScanStatus(state="stopped", library_id=library_id,
                                               progress=local_scan_status().progress,
@@ -1516,55 +1499,11 @@ class MediaServerChain(ChainBase):
             progress_callback(value=100, text=message)
         return changed, removed
 
-    def _collect_local_items(
-        self, libraries: list[MediaServerLibrary], progress_callback: Callable[..., None], *,
-        partial_items: Callable[[str], Iterable[MediaServerItem]] | None = None,
-    ) -> dict[str, MediaServerSyncItem]:
+    def _publish_local_snapshot(self, progress_callback: Callable[..., None]) -> Optional[tuple[int, int, int]]:
         """
-        逐库收集兼容投影，按稳定作品编号合并重复版本，并在迭代期间响应停止信号。
-
-        :param libraries: 本次扫描确认的候选分库
-        :param progress_callback: 管理员进度回调
-        :param partial_items: 原索引已复核时，仅读取局部批次涉及的兼容条目
-        :return: 尚未提交的顶层作品
+        仅在后台作用域内运行索引任务。独立嵌入调用仍可使用其显式装配的模块和仓储。
         """
-        from app.application.localrefresh import LocalScanStopped, is_local_scan_stopped
-
-        rows: dict[str, MediaServerSyncItem] = {}
-        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
-        for number, library in enumerate(libraries, start=1):
-            if is_local_scan_stopped():
-                raise LocalScanStopped()
-            progress_callback(
-                value=80 + 12 * (number - 1) / len(libraries),
-                text=f"正在扫描 {library.name}（{number}/{len(libraries)}）",
-            )
-            items = partial_items(str(library.id)) if partial_items is not None else self.run_module_strict(
-                "mediaserver_items", server=LOCAL_MEDIA_SERVER, library_id=library.id,
-                start_index=0, limit=-1, query=_SYNC_QUERY,
-            )
-            if items is None:
-                raise MediaServerQueryError("无法读取本地媒体库条目")
-            for item in items:
-                if is_local_scan_stopped():
-                    raise LocalScanStopped()
-                key = str(item.item_id or "")
-                if key not in rows:
-                    rows[key] = MediaServerSyncItem.from_item(
-                        item, item_type=self._normalize_item_type(item.item_type),
-                        seasoninfo=item.seasoninfo or {}, sync_time=stamp, server=LOCAL_MEDIA_SERVER,
-                    )
-            progress_callback(value=80 + 12 * number / len(libraries), text=f"已扫描 {library.name}，共 {len(rows)} 部")
-        return rows
-
-    def _publish_local_snapshot(self, library_id: Optional[str],
-                                progress_callback: Callable[..., None]) -> Optional[tuple[int, int, int]]:
-        """
-        只替换本次完整核对的分库，所有存储访问在数据库事务前完成。
-
-        :return: 更新作品、移除作品和跳过分库的数量，未启动或已中止时返回空值
-        """
-        from app.application.localrefresh import LocalScanStopped, is_local_scan_stopped
+        from app.application.localrefresh import LocalScanStopped, is_local_scan_stopped, local_scan_executor
 
         scope = current_library_scope()
         if not scope or not scope.background:
@@ -1572,108 +1511,40 @@ class MediaServerChain(ChainBase):
         conf = get_builtin_media_config()
         if not conf:
             return None
-        expected = self.media_server_repository.local_generations()
+        repository = self.media_server_repository
+        expected = repository.local_generations()
+        if is_local_scan_stopped():
+            raise LocalScanStopped()
         if not conf.enabled:
-            return (*self.media_server_repository.replace_local([], None, {}, batches=[], expected=expected), 0)
-        if is_local_scan_stopped():
-            raise LocalScanStopped()
-        scope.progress = progress_callback
-        started = monotonic()
-        progress_callback(value=0, text="正在检查本地媒体目录")
-        if self._confirm_unchanged_local_snapshot(scope, library_id, expected, progress_callback):
-            logger.debug("本地媒体库目录未变化，校准 %.3f 秒，继续使用已提交索引", monotonic() - started)
-            return 0, 0, 0
-        libraries = self.run_module_strict(
-            "mediaserver_librarys", server=LOCAL_MEDIA_SERVER, username=None, hidden=True,
-            query=_LIBRARY_SYNC_QUERY,
+            return (*repository.replace_local([], None, {}, batches=[], expected=expected), 0)
+        if execute := local_scan_executor():
+            return execute(scope, repository, expected, progress_callback)
+        return self._publish_embedded_local(scope, expected, progress_callback)
+
+    def _publish_embedded_local(self, scope: MediaLibraryScope, expected: dict[str, str],
+                                progress: Callable[..., None]) -> tuple[int, int, int]:
+        """
+        为独立嵌入方复用扫描准备流程，在调用方事务成功后更新本进程的阅读视图。
+        """
+        from app.application.localindex import prepare_local_index
+
+        repository = self.media_server_repository
+        result = prepare_local_index(
+            scope, expected, repository.local_revisions(expected), progress,
+            lambda: self.run_module_strict("mediaserver_librarys", server=LOCAL_MEDIA_SERVER, username=None,
+                                           hidden=True, query=_LIBRARY_SYNC_QUERY),
+            lambda key: self.run_module_strict("mediaserver_items", server=LOCAL_MEDIA_SERVER, library_id=key,
+                                              start_index=0, limit=-1, query=_SYNC_QUERY),
+            publish_unchanged=True,
         )
-        if libraries is None or not scope.catalog:
-            raise MediaServerQueryError("未能确认本地媒体库目录")
-        revisions = scope.catalog.confirmed_revisions()
-        if is_local_scan_stopped():
-            raise LocalScanStopped()
-        pending = len(scope.catalog.folders) - scope.catalog.reused
-        skipped = pending - len(revisions)
-        if not revisions:
-            return 0, 0, skipped
-        if not set(revisions).issubset(str(row.id) for row in libraries):
-            raise MediaServerQueryError("未能确认本地媒体库目录")
-        # 全量扫描中途掉盘也必须缩小替换范围，否则空结果会清理离线库的条目和指纹。
-        selected = set(revisions) if library_id or skipped or scope.catalog.reused else None
-        incremental = selected is not None and scope.catalog.can_update_projection()
-        bases = self.media_server_repository.local_revisions(expected) if incremental else None
-        batches = scope.catalog.prepare_batches(revisions, bases)
-        items = self._prepare_local_projection(scope, libraries, batches, revisions, progress_callback)
-        progress_callback(value=95, text=f"正在复核本地媒体库索引（本次处理 {len(items)} 部）")
-        if is_local_scan_stopped():
-            raise LocalScanStopped()
-        confirmed = scope.catalog.confirmed_revisions()
-        if not confirmed.items() <= revisions.items():
-            raise MediaServerQueryError("本地媒体库在准备入库期间发生变化")
-        if not confirmed:
-            return 0, 0, pending
-        if confirmed != revisions:
-            # 准备投影时掉盘，保留掉盘分库及其合并组的旧记录。其余已确认的批次仍可发布。
-            items, batches = self._retain_confirmed_local_projection(items, batches, confirmed)
-            selected = set(confirmed)
-            skipped = pending - len(confirmed)
-        prepared = monotonic()
-        changed, removed = self.media_server_repository.replace_local(
-            items, selected, confirmed, batches=batches, expected=expected,
-            incremental=incremental,
+        if not result.revisions:
+            return 0, 0, result.skipped
+        changed, removed = repository.replace_local(
+            result.items, result.selected, result.revisions, batches=result.batches, expected=expected,
+            incremental=result.incremental,
         )
-        committed = monotonic()
-        scope.catalog.publish(confirmed)
-        logger.debug("本地媒体库索引，分库 %d，作品 %d，变更 %d，移除 %d，跳过 %d，准备 %.3f 秒，写库 %.3f 秒，发布 %.3f 秒",
-                     len(confirmed), len(items), changed, removed, skipped, prepared - started,
-                     committed - prepared, monotonic() - committed)
-        return changed, removed, skipped
-
-    @staticmethod
-    def _retain_confirmed_local_projection(items: list[MediaServerSyncItem], batches: list[LocalIndexBatch],
-                                           confirmed: dict[str, str]
-                                           ) -> tuple[list[MediaServerSyncItem], list[LocalIndexBatch]]:
-        """
-        所有合并分库已由调用方共同确认，兼容投影和目录批次只保留该确认范围。
-        """
-        return ([item for item in items if item.library in confirmed], [batch for batch in batches if batch.library in confirmed])
-
-    def _prepare_local_projection(self, scope: MediaLibraryScope, libraries: list[MediaServerLibrary],
-                                  batches: list[LocalIndexBatch], revisions: dict[str, str],
-                                  progress: Callable[..., None]) -> list[MediaServerSyncItem]:
-        """
-        单库局部提交只生成受影响作品。完整快照仍按原分库顺序去重，再过滤未确认的分库。
-        """
-        if len(batches) == 1 and batches[0].base_fingerprint is not None:
-            batch = batches[0]
-            return list(self._collect_local_items(
-                [row for row in libraries if row.id == batch.library], progress,
-                partial_items=lambda key: scope.catalog.projection_items(key, batch.works),
-            ).values())
-        return [row for row in self._collect_local_items(libraries, progress).values() if row.library in revisions]
-
-    def _confirm_unchanged_local_snapshot(self, scope: MediaLibraryScope, library_id: Optional[str],
-                                          expected: dict[str, str], progress: Callable[..., None]) -> bool:
-        """
-        定时或文件事件校准没有改动时，只确认回执。手动刷新仍检查卡片缓存和兼容投影。
-        """
-        if not expected or not (scope.incremental or scope.changed_paths) or scope.recheck_metadata:
-            return False
-        catalog = scope.catalog
-        unchanged = catalog.unchanged_revisions()
-        if not unchanged or (not library_id and {folder.id for folder in catalog.folders} != expected.keys()):
-            return False
-        current = self.media_server_repository.local_revisions(expected)
-        if any(current.get(key) != revision for key, revision in unchanged.items()):
-            return False
-        complete = len(unchanged) == len(catalog.folders)
-        if complete:
-            progress(value=95, text="正在确认未变化的本地媒体库索引")
-        elif any(folder.merge_group for folder in catalog.folders):
-            # 跨库合并的作品需要所有分库一起生成，不能拆开确认。
-            return False
-        catalog.confirm_unchanged(unchanged)
-        return complete
+        scope.catalog.publish(result.revisions)
+        return changed, removed, result.skipped
 
     def sync(
             self,

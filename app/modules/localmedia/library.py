@@ -1231,6 +1231,20 @@ class _LibraryIndex:
             if self._pages and (directories := candidate.checkpoint()):
                 self._checkpoint.save(self._pages.slot, self._pages.manifest(directories))
 
+    def adopt(self, candidate: files.FolderTree, receipt: dict[str, Any] | None) -> None:
+        """
+        主进程只切换目录摘要。变更库的卡片定位表由下次实际阅读惰性恢复，旧请求保留自己的快照。
+        """
+        with self._lock:
+            version = files.folder_tree(self._folder).commit(candidate)
+            if receipt is None:
+                self._checkpoint.confirm()
+                if self._pages:
+                    self._version = version
+                return
+            self._checkpoint.activate(receipt)
+            self._active = self._fallback = self._pages = self._version = None
+
     def unchanged_revision(self, candidate: files.FolderTree) -> str | None:
         """
         仅在目录代号仍与缓存回执一致时复用上次的内容指纹。
@@ -2765,20 +2779,21 @@ class LocalCatalog:
         """
         先确认所有已配置目录的同代回执，再决定是否需要装载作品。未完成的分库要求沿用正常发布。
         """
-        self._require_current_configuration()
+        self.require_current_configuration()
         if len(self._prepare_refresh()) != len(self.folders):
             return {}
-        self._require_current_configuration()
+        self.require_current_configuration()
         return {key: revision for key, scan in self._scans.items() if scan.confirmed()
                 and (revision := self._published[key][0].unchanged_revision(scan))}
 
-    def confirm_unchanged(self, unchanged: dict[str, str]) -> None:
+    def confirm_unchanged(self, unchanged: dict[str, str], *, publish: bool = True) -> None:
         """
         数据库已确认相同指纹后结束校准，禁止将中途失效的目录重新标记为有效。
 
         :param unchanged: 目录代号、关系索引和兼容投影均相符的分库及指纹
+        :param publish: 独立扫描进程只准备候选，回执由主进程复核后发布
         """
-        self._require_current_configuration()
+        self.require_current_configuration()
         if not all(scan.confirmed() for scan in self._scans.values()):
             raise MediaServerQueryError("本地媒体库在结束校准前发生变化")
         for key in unchanged:
@@ -2786,7 +2801,8 @@ class LocalCatalog:
             if is_local_scan_stopped():
                 raise LocalScanStopped()
             index, tree = self._published[key]
-            index.confirm_unchanged(tree, scan)
+            if publish:
+                index.confirm_unchanged(tree, scan)
         # 仅缩小本轮候选视图。保留原分库列表供提交前复核和计算离线库数。
         self.reused = len(unchanged)
         self._ready = [folder for folder in self.folders if folder.id not in unchanged]
@@ -2823,13 +2839,13 @@ class LocalCatalog:
         :return: 可以一起发布的分库及其目录指纹
         :raises MediaServerQueryError: 同步期间配置或授权作用域已变化
         """
-        self._require_current_configuration()
+        self.require_current_configuration()
         revisions = self.view.revisions
         ready = self._confirmed_folders()
         incomplete = {f.merge_group for f in self.folders if f.merge_group and f.id not in ready}
         return {f.id: revisions[f.id] for f in self.folders if f.id in ready and f.merge_group not in incomplete}
 
-    def _require_current_configuration(self) -> None:
+    def require_current_configuration(self) -> None:
         """
         发布索引或标记校准完成前核对当前后台作用域与配置版本。
         """
@@ -2863,6 +2879,57 @@ class LocalCatalog:
                 candidate.release(directories)
             snapshots[position] = folder, snapshot.publication_receipt()
         return batches
+
+    def scan_receipts(self, revisions: dict[str, str], reused: dict[str, str]) -> dict[str, Any]:
+        """
+        扫描进程冻结备用槽回执。只让目录摘要和槽号跨进程，不传卡片、作品定位表或扫描对象。
+        """
+        snapshots = {folder.id: row for folder, row in self._view._snapshots} if self._view else {}
+        result = {}
+        for key in revisions.keys() | reused.keys():
+            directories = self._scans[key].checkpoint()
+            if not directories:
+                raise OSError("本地媒体库目录清单未能落盘")
+            receipt = None
+            if key in revisions:
+                pages = snapshots[key].pages
+                index = self._published[key][0]
+                if not pages or not (receipt := index._checkpoint.prepare(pages.slot, pages.manifest(directories))):
+                    raise OSError("本地媒体库卡片清单未能落盘")
+            result[key] = dict(directories=directories, receipt=receipt)
+        return result
+
+    def begin_scan(self) -> None:
+        """
+        持有本轮可用库的发布对象，暂停严格查重。离线实例由扫描端按原有规则跳过。
+        """
+        for folder in self.folders:
+            try:
+                tree = files.folder_tree(folder)
+            except OSError:
+                continue
+            tree.suspend_confirmation()
+            self._published[folder.id] = _folder_index(folder), tree
+
+    def verify_scan(self, receipts: dict[str, Any]) -> None:
+        """
+        提交前由主进程独立检查配置及各分库根目录。复核异常时整批候选作废。
+        """
+        self.require_current_configuration()
+        for folder in self.folders:
+            if folder.id in receipts:
+                if folder.id not in self._published:
+                    raise MediaServerQueryError("本地媒体库存储实例已变化")
+                self._scans[folder.id] = files.verified_tree(folder, receipts[folder.id]["directories"])
+        if self._scans.keys() != receipts.keys():
+            raise MediaServerQueryError("扫描结果超出本地媒体库范围")
+
+    def publish_scan(self, receipts: dict[str, Any]) -> None:
+        """
+        事务已完成，逐库切换已确认的清单，未列入本次回执的分库继续使用旧快照。
+        """
+        for key, data in receipts.items():
+            self._published[key][0].adopt(self._scans[key], data["receipt"])
 
     def publish(self, revisions: dict[str, str]) -> None:
         """
@@ -2940,7 +3007,7 @@ class LocalCatalog:
         :param works: 由变化目录和旧版本定位的受影响作品
         :return: 可写入兼容投影的当前条目
         """
-        self._require_current_configuration()
+        self.require_current_configuration()
         if not self.can_update_projection():
             raise MediaServerQueryError("此本地分库不能局部写入兼容投影")
         view = self.view
