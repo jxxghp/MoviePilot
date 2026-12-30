@@ -148,7 +148,7 @@ Purpose: 列出当前订阅。
 Identity scope: `bound_user`; required role: `user`.
 - `response`: `data` remains a list; omitting both `page` and `count` keeps the complete legacy result. `collection.result_count` reports the returned items and `collection.total_count` reports the exact pre-pagination total. For counts or summaries, send `page=1,count=1`, read `collection.total_count`, and do not fall back to a database query because the item preview was truncated.
 - `path_params`: none
-- `query`: `count` (integer|null): 旧版完整列表接口的可选每页条数；提供 page 或 count 即启用分页，此时省略 count 使用 50 条。; `page` (integer|null): 旧版完整列表接口的可选页码，从 1 开始；同时省略 page 和 count 时保留原有完整结果。
+- `query`: `count` (integer|null): 旧版完整列表接口的可选每页条数；提供 page 或 count 即启用分页，此时省略 count 使用 50 条。; `keyword` (string|null): 可选搜索关键词，在服务端匹配订阅名称、搜索词、年份、用户名与简介; `page` (integer|null): 旧版完整列表接口的可选页码，从 1 开始；同时省略 page 和 count 时保留原有完整结果。; `sort_by` (string|null): 可选排序字段，支持 custom、date、last_update、lack_episode、progress、name; `sort_order` (string|null): 可选排序方向，支持 asc、desc; `status` (string|null): 可选订阅状态筛选，支持 all、active、paused、pending、best_version、not_started、subscribing; `type` (string|null): 可选媒体类型筛选，支持电影、电视剧、音乐
 - `body`: none
 
 ### `subscription.metadata.refresh`
