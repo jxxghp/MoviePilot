@@ -14,7 +14,11 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.memory import MemorySaver
 
-from app.agent.guardrails.completion import degenerate_final, trailing_continue_intent
+from app.agent.guardrails.completion import (
+    degenerate_final,
+    response_hit_max_tokens,
+    trailing_continue_intent,
+)
 from app.agent.guardrails.controller import ToolCallGuardrailConfig
 from app.agent.middleware.guardrails import GUARDRAIL_KEY, TURN_STATUS_KEY, ToolGuardrailsMiddleware
 from app.agent.middleware.output import ToolOutputMiddleware
@@ -454,5 +458,114 @@ def test_duplicate_preview_references_latest_live_output_after_eviction():
         assert len(calls) == 12
         assert 'byte-identical' in last.content
         assert any(identifier in last.content for identifier in output._results), (last.content, list(output._results))
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ('metadata', 'expected'),
+    [
+        ({'stop_reason': 'max_tokens'}, True),
+        ({'finish_reason': 'length'}, True),
+        ({'finish_reason': 'MAX_TOKENS'}, True),
+        ({'stopReason': 'max_tokens'}, True),
+        ({'status': 'incomplete', 'incomplete_details': {'reason': 'max_output_tokens'}}, True),
+        ({'stop_reason': 'end_turn'}, False),
+        ({'finish_reason': 'stop'}, False),
+        ({}, False),
+        (None, False),
+    ],
+)
+def test_response_hit_max_tokens_detects_truncation_metadata(metadata, expected):
+    """
+    覆盖 Anthropic、OpenAI、Gemini、Bedrock 与 Responses API 的截断停止标记。
+    """
+    assert response_hit_max_tokens(metadata) is expected
+
+
+def test_max_tokens_truncation_recovers_via_bounded_continuation():
+    """
+    思考耗尽 max_tokens 导致可见文本为空且无工具调用时，自动续行并可恢复完成。
+    """
+    async def scenario():
+        """
+        首轮只返回思考块并命中 max_tokens，续行后正常执行工具并给出完整回答。
+        """
+        attempts = []
+
+        async def probe():
+            """
+            记录续行后实际执行的工具调用。
+            """
+            attempts.append(True)
+            return 'ok'
+
+        truncated = AIMessage(
+            content=[{'type': 'thinking', 'thinking': '深度思考耗尽了 4096 tokens'}],
+            response_metadata={'stop_reason': 'max_tokens'},
+        )
+        graph = create_agent(
+            model=GuardModel(responses=[truncated, call(1, 'probe'), AIMessage(content='已完成任务。')]),
+            tools=[StructuredTool.from_function(coroutine=probe)],
+            middleware=[ToolGuardrailsMiddleware(context())],
+        )
+        result = await graph.ainvoke({'messages': [HumanMessage(content='检查状态')]})
+        messages = result['messages']
+        assert attempts == [True]
+        assert messages[-1].content == '已完成任务。'
+        assert GUARDRAIL_KEY not in messages[-1].additional_kwargs
+        assert sum(bool(message.additional_kwargs.get(TOOL_OBSERVATION_MARKER)) for message in messages) == 1
+        assert sum(isinstance(message, HumanMessage) for message in messages_for_persistence(messages)) == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    'response_metadata',
+    [{'stop_reason': 'max_tokens'}, {'finish_reason': 'length'}],
+)
+def test_max_tokens_truncation_exhausted_reports_partial_and_streams_notice(response_metadata):
+    """
+    连续命中 max_tokens 耗尽续行预算后，显式标记 partial 并通过流式入口送达截断说明。
+    """
+    async def scenario():
+        """
+        三次均返回无工具调用的 max_tokens 截断响应，验证不会静默结束。
+        """
+        async def probe():
+            """
+            可用但不会被调用的工具。
+            """
+            raise AssertionError('unexpected execution')
+
+        responses = [
+            AIMessage(
+                content=[{'type': 'thinking', 'thinking': f'thought-{index}'}],
+                response_metadata=response_metadata,
+                id=f'trunc-{index}',
+            )
+            for index in range(3)
+        ]
+        graph = create_agent(
+            model=GuardModel(responses=responses),
+            tools=[StructuredTool.from_function(coroutine=probe)],
+            middleware=[ToolGuardrailsMiddleware(context())],
+            checkpointer=MemorySaver(),
+        )
+        config = {'configurable': {'thread_id': f"trunc-{response_metadata}"}}
+        tokens = []
+        await MoviePilotAgent._stream_agent_tokens(
+            graph,
+            {'messages': [HumanMessage(content='分析全部日志')]},
+            config,
+            tokens.append,
+        )
+        messages = graph.get_state(config).values['messages']
+        assert sum(bool(message.additional_kwargs.get(TOOL_OBSERVATION_MARKER)) for message in messages) == 2
+        assert messages[-1].additional_kwargs[TURN_STATUS_KEY] == 'partial'
+        assert messages[-1].additional_kwargs[GUARDRAIL_KEY] == {'code': 'max_tokens_exhausted', 'count': 2}
+        streamed = ''.join(tokens)
+        assert '本轮未完成：' in streamed
+        assert 'max_tokens' in streamed
 
     asyncio.run(scenario())

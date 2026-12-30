@@ -273,3 +273,143 @@ def test_openai_reasoning_effort_skips_known_unsupported_model(monkeypatch):
 
     assert result == {}
     logger.warning.assert_called_once()
+
+
+def test_anthropic_compatible_uses_catalog_output_limit_for_max_tokens(offline_runtime) -> None:
+    """
+    Anthropic 兼容端点已匹配目录时，ChatAnthropic 应显式传入目录声明的输出上限。
+    """
+    offline_runtime.resolve_runtime.return_value.update(
+        provider_id="moonshot",
+        runtime="anthropic_compatible",
+        model_id="k3.2-flash",
+        base_url="https://api.kimi.com/coding/v1",
+        model_profile_endpoint_matched=True,
+        model_record={"output_tokens": 32768},
+        model_metadata={"limit": {"output": 16384}},
+    )
+
+    model = asyncio.run(LLMHelper.get_llm(
+        provider="moonshot",
+        model="k3.2-flash",
+        api_key="offline-key",
+        base_url="https://api.kimi.com/coding/v1",
+        use_proxy=False,
+        web_search_mode="disabled",
+        thinking_level="auto",
+        provider_runtime=offline_runtime,
+    ))
+
+    assert model.max_tokens == 32768
+    assert model._get_request_payload("只回复 OK")["max_tokens"] == 32768
+
+
+def test_anthropic_compatible_uses_metadata_limit_and_safe_fallback_without_overriding_claude(
+    offline_runtime,
+) -> None:
+    """
+    目录仅提供 limit.output 时复用该值；未知非 Claude 模型回退到高于 4096 的上限，
+    官方 Claude 模型继续沿用 SDK 内置档案上限。
+    """
+    offline_runtime.resolve_runtime.return_value.update(
+        provider_id="moonshot",
+        runtime="anthropic_compatible",
+        model_id="k3.2-flash",
+        base_url="https://api.kimi.com/coding/v1",
+        model_profile_endpoint_matched=True,
+        model_record=None,
+        model_metadata={"limit": {"output": 24576}},
+    )
+    from_metadata = asyncio.run(LLMHelper.get_llm(
+        provider="moonshot",
+        model="k3.2-flash",
+        api_key="offline-key",
+        base_url="https://api.kimi.com/coding/v1",
+        use_proxy=False,
+        web_search_mode="disabled",
+        thinking_level="auto",
+        provider_runtime=offline_runtime,
+    ))
+    assert from_metadata.max_tokens == 24576
+
+    offline_runtime.resolve_runtime.return_value.update(
+        model_profile_endpoint_matched=False,
+        model_record=None,
+        model_metadata=None,
+    )
+    unknown_fallback = asyncio.run(LLMHelper.get_llm(
+        provider="moonshot",
+        model="k3.2-flash",
+        api_key="offline-key",
+        base_url="https://api.kimi.com/coding/v1",
+        use_proxy=False,
+        web_search_mode="disabled",
+        thinking_level="auto",
+        provider_runtime=offline_runtime,
+    ))
+    assert unknown_fallback.max_tokens == LLMHelper._DEFAULT_ANTHROPIC_COMPATIBLE_MAX_OUTPUT_TOKENS
+    assert unknown_fallback.max_tokens > 4096
+    assert unknown_fallback._get_request_payload("只回复 OK")["max_tokens"] == unknown_fallback.max_tokens
+
+    offline_runtime.resolve_runtime.return_value.update(
+        provider_id="anthropic",
+        runtime="anthropic_compatible",
+        model_id="claude-sonnet-4-20250514",
+        base_url="https://api.anthropic.com",
+        model_profile_endpoint_matched=False,
+        model_record=None,
+        model_metadata=None,
+    )
+    claude_model = asyncio.run(LLMHelper.get_llm(
+        provider="anthropic",
+        model="claude-sonnet-4-20250514",
+        api_key="offline-key",
+        base_url="https://api.anthropic.com",
+        use_proxy=False,
+        web_search_mode="disabled",
+        thinking_level="auto",
+        provider_runtime=offline_runtime,
+    ))
+    assert claude_model.max_tokens == 64000
+
+
+def test_kimi_k32_and_anthropic_compatible_thinking_off_payload(offline_runtime) -> None:
+    """
+    Kimi k3.2 与支持思考的 Anthropic 兼容端点关闭思考时应使用原生 thinking 字段。
+    """
+    offline_runtime.resolve_runtime.return_value.update(
+        provider_id="moonshot",
+        runtime="anthropic_compatible",
+        model_id="k3.2-flash",
+        base_url="https://api.kimi.com/coding/v1",
+        model_profile_endpoint_matched=True,
+        model_record={"output_tokens": 32768},
+        model_metadata=None,
+    )
+    model = asyncio.run(LLMHelper.get_llm(
+        provider="moonshot",
+        model="k3.2-flash",
+        api_key="offline-key",
+        base_url="https://api.kimi.com/coding/v1",
+        use_proxy=False,
+        web_search_mode="disabled",
+        thinking_level="off",
+        provider_runtime=offline_runtime,
+    ))
+    payload = model._get_request_payload("只回复 OK")
+    assert payload["thinking"] == {"type": "disabled"}
+    assert "extra_body" not in payload
+
+    assert LLMHelper._build_thinking_kwargs(
+        provider="moonshot",
+        model="k3.2-flash",
+        thinking_level="off",
+        runtime_type="openai_compatible",
+    ) == {"extra_body": {"thinking": {"type": "disabled"}}}
+    assert LLMHelper._build_thinking_kwargs(
+        provider="anthropic",
+        model="custom-reasoning-model",
+        thinking_level="off",
+        model_metadata={"reasoning": True},
+        runtime_type="anthropic_compatible",
+    ) == {"thinking": {"type": "disabled"}}

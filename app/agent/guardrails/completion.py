@@ -5,6 +5,8 @@
 """
 
 import re
+from collections.abc import Mapping
+from typing import Any
 
 _TRAILING_ACTION = re.compile(
     r"(?:\blet me now\b|\bi(?:['\u2019])?ll now\b|\bi will now\b"
@@ -26,6 +28,31 @@ FRAGMENT_NUDGE = (
     'If the task is unfinished, continue it and then give the complete answer. If that fragment '
     'WAS your complete answer, send it again exactly as before.]'
 )
+MAX_TOKENS_NUDGE = (
+    '[System: Your previous response stopped because it reached the output token limit (max_tokens) '
+    'before finishing. Continue directly from where you left off: execute any required tool calls '
+    'or provide a concise final answer without repeating finished reasoning.]'
+)
+_TRUNCATION_STOP_REASONS = frozenset({'max_tokens', 'length'})
+_INCOMPLETE_TRUNCATION_REASONS = frozenset({'max_output_tokens', 'max_tokens', 'length'})
+
+
+def response_hit_max_tokens(response_metadata: Mapping[str, Any] | None) -> bool:
+    """
+    识别各模型协议因达到单次输出上限而被截断的结束原因。
+    """
+    if not isinstance(response_metadata, Mapping):
+        return False
+    for key in ('stop_reason', 'finish_reason', 'stopReason'):
+        value = response_metadata.get(key)
+        if isinstance(value, str) and value.strip().lower() in _TRUNCATION_STOP_REASONS:
+            return True
+    if str(response_metadata.get('status') or '').strip().lower() != 'incomplete':
+        return False
+    details = response_metadata.get('incomplete_details')
+    if not isinstance(details, Mapping):
+        return False
+    return str(details.get('reason') or '').strip().lower() in _INCOMPLETE_TRUNCATION_REASONS
 
 
 def trailing_continue_intent(text: str) -> bool:

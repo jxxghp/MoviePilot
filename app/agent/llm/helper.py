@@ -777,6 +777,16 @@ class LLMHelper:
     """
 
     _DEFAULT_MAX_INPUT_TOKENS = 256_000
+    _DEFAULT_ANTHROPIC_COMPATIBLE_MAX_OUTPUT_TOKENS = 16_384
+    _ANTHROPIC_PROTOCOLS = frozenset({"anthropic_compatible", "copilot_anthropic"})
+    _KIMI_THINKING_PREFIXES = (
+        "kimi-k2.5",
+        "kimi-k2.6",
+        "kimi-k2-thinking",
+        "kimi-for-coding",
+        "k2p5",
+        "k3.2-",
+    )
     _OPENAI_REASONING_EFFORT_ORDER = (
         "none",
         "minimal",
@@ -1067,8 +1077,50 @@ class LLMHelper:
         return {}
 
     @classmethod
+    def _resolve_anthropic_catalog_max_tokens(
+            cls,
+            runtime: dict[str, Any],
+    ) -> int | None:
+        """
+        从已匹配端点的运行时元数据解析 Anthropic 兼容客户端的输出 token 上限。
+        """
+        if runtime.get("model_profile_endpoint_matched") is not True:
+            return None
+        model_record = runtime.get("model_record") or {}
+        model_metadata = runtime.get("model_metadata") or {}
+        metadata_limit = model_metadata.get("limit") or {}
+        return (
+            cls._positive_token_limit(model_record.get("output_tokens"))
+            or cls._positive_token_limit(metadata_limit.get("output"))
+        )
+
+    @classmethod
+    def _apply_anthropic_max_tokens_fallback(
+            cls,
+            llm_model: Any,
+            configured_max_tokens: int | None,
+    ) -> None:
+        """
+        目录缺失且 SDK 未提供模型档案上限时，避免非 Claude 兼容模型被锁死在 4096。
+        """
+        if configured_max_tokens is not None:
+            return
+        sdk_profile = getattr(llm_model, "profile", None)
+        sdk_output = (
+            cls._positive_token_limit(sdk_profile.get("max_output_tokens"))
+            if isinstance(sdk_profile, dict)
+            else None
+        )
+        if sdk_output is None:
+            llm_model.max_tokens = cls._DEFAULT_ANTHROPIC_COMPATIBLE_MAX_OUTPUT_TOKENS
+
+    @classmethod
     def _build_kimi_thinking_kwargs(
-            cls, model_name: str, thinking_level: Optional[str]
+            cls,
+            model_name: str,
+            thinking_level: Optional[str],
+            *,
+            anthropic_protocol: bool = False,
     ) -> dict[str, Any]:
         """
         Kimi 当前公开文档仅支持思考开关，不支持显式深度调节。
@@ -1076,6 +1128,8 @@ class LLMHelper:
         if model_name.startswith("kimi-k2-thinking"):
             return {}
         if thinking_level == "off":
+            if anthropic_protocol:
+                return {"thinking": {"type": "disabled"}}
             return {"extra_body": {"thinking": {"type": "disabled"}}}
         return {}
 
@@ -1086,6 +1140,7 @@ class LLMHelper:
             model: str | None,
             thinking_level: str | None = None,
             model_metadata: Any = None,
+            runtime_type: str | None = None,
     ) -> dict[str, Any]:
         """
         按 provider/model 生成思考模式相关参数。
@@ -1095,6 +1150,7 @@ class LLMHelper:
         """
         provider_name = (provider or "").strip().lower()
         model_name = cls._normalize_model_name(model)
+        anthropic_protocol = runtime_type in cls._ANTHROPIC_PROTOCOLS
 
         if provider_name == "deepseek":
             if thinking_level == "off":
@@ -1110,8 +1166,20 @@ class LLMHelper:
                 kwargs["reasoning_effort"] = deepseek_effort
             return kwargs
 
-        if model_name.startswith(("kimi-k2.5", "kimi-k2.6", "kimi-k2-thinking")):
-            return cls._build_kimi_thinking_kwargs(model_name, thinking_level)
+        if model_name == "k3.2" or model_name.startswith(cls._KIMI_THINKING_PREFIXES):
+            return cls._build_kimi_thinking_kwargs(
+                model_name,
+                thinking_level,
+                anthropic_protocol=anthropic_protocol,
+            )
+
+        if (
+                anthropic_protocol
+                and thinking_level == "off"
+                and isinstance(model_metadata, dict)
+                and model_metadata.get("reasoning") is True
+        ):
+            return {"thinking": {"type": "disabled"}}
 
         if not model_name:
             return {}
@@ -1722,6 +1790,7 @@ class LLMHelper:
             model=model_name,
             thinking_level=normalized_thinking_level,
             model_metadata=runtime.get("model_metadata"),
+            runtime_type=runtime.get("runtime"),
         )
         use_responses_api = cls._should_use_openai_responses_api(
             provider=provider_name,
@@ -1833,6 +1902,7 @@ class LLMHelper:
                     {"type": "ephemeral"},
                 )
 
+            anthropic_max_tokens = cls._resolve_anthropic_catalog_max_tokens(runtime)
             llm_model = anthropic_model_cls(
                 model=model_name,
                 api_key=runtime["api_key"],
@@ -1844,8 +1914,10 @@ class LLMHelper:
                 stream_usage=True,
                 anthropic_proxy=llm_proxy,
                 default_headers=default_headers,
+                **({"max_tokens": anthropic_max_tokens} if anthropic_max_tokens is not None else {}),
                 **thinking_kwargs,
             )
+            cls._apply_anthropic_max_tokens_fallback(llm_model, anthropic_max_tokens)
         else:
             from langchain_openai import ChatOpenAI
 

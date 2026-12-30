@@ -20,8 +20,10 @@ from app.agent.contracts import GUARDRAIL_REPLY_PREFIX
 from app.agent.guardrails.completion import (
     CONTINUATION_NUDGE,
     FRAGMENT_NUDGE,
+    MAX_TOKENS_NUDGE,
     degenerate_final,
     intermediate_ack,
+    response_hit_max_tokens,
     trailing_continue_intent,
 )
 from app.agent.guardrails.controller import (
@@ -35,6 +37,7 @@ from app.agent.policy.contracts import ActionEffect, AuthSource, ExecutionOutcom
 from app.agent.tools.base import TOOL_RESULT_RECORDER
 from app.agent.tools.impl.api import MoviePilotApiTool
 from app.agent.tools.result import EXECUTION_OUTCOME_KEY, TOOL_OBSERVATION_MARKER, inspect_tool_result
+from app.runtime.log import logger
 
 TURN_STATUS_KEY = 'moviepilot_turn_status'
 GUARDRAIL_KEY = 'moviepilot_guardrail'
@@ -198,7 +201,7 @@ class ToolGuardrailsMiddleware(AgentMiddleware):
         message = messages[-1]
         for call in message.tool_calls:
             self.pending[cast(str, call['id'])] = CallObservation(call['name'], dict(call.get('args') or {}), None, ExecutionOutcome.UNKNOWN)
-        continuation = None if message.tool_calls or not self._run().has_tools else self._continue(messages, message)
+        continuation = None if message.tool_calls else self._continue(messages, message)
         if continuation:
             if continuation.get('jump_to') != 'model':
                 self.release(self._scope())
@@ -207,33 +210,57 @@ class ToolGuardrailsMiddleware(AgentMiddleware):
             self.release(self._scope())
         return {'messages': updates} if updates else None
 
+    @staticmethod
+    def _exhausted_continuation_reply(message: AIMessage, text: str, *, truncated: bool) -> dict[str, Any]:
+        """
+        续行预算耗尽时返回明确的部分完成说明，避免截断或空回复静默结束。
+        """
+        if truncated:
+            notice = GUARDRAIL_REPLY_PREFIX + '模型输出达到单次最大 token 上限（max_tokens）而被截断，未能完成本轮回复。'
+            content = f'{notice}\n{text}' if text else notice
+            code = 'max_tokens_exhausted'
+        else:
+            content = GUARDRAIL_REPLY_PREFIX + '模型仍只描述下一步，未给出完成结果。\n' + text
+            code = 'continuation_exhausted'
+        return {'messages': [message.model_copy(update={
+            'content': content,
+            'additional_kwargs': {**message.additional_kwargs, TURN_STATUS_KEY: 'partial',
+                                  GUARDRAIL_KEY: {'code': code, 'count': 2}},
+        })]}
+
     def _continue(self, messages: list[Any], message: AIMessage) -> dict[str, Any] | None:
         """
         合成提示不进入真实用户历史；预算耗尽仍报告部分完成，不伪造工具成果。
         """
         run = self._run()
         text = re.sub(r'<think>.*?(?:</think>|$)', '', message.text, flags=re.DOTALL).strip()
-        user_text = next((item.text for item in reversed(messages) if isinstance(item, HumanMessage)
-                          and not item.additional_kwargs.get(TOOL_OBSERVATION_MARKER)), '')
-        tool_results = 0
-        for previous in reversed(messages[:-1]):
-            if isinstance(previous, HumanMessage):
-                break
-            tool_results += isinstance(previous, ToolMessage)
-        stalled = trailing_continue_intent(text)
-        fragment = run.codex_mode and tool_results > 0 and degenerate_final(text, user_text)
-        ack = run.codex_mode and intermediate_ack(text, user_text, tool_results=sum(isinstance(item, ToolMessage) for item in messages))
-        if not (stalled or fragment or ack):
+        truncated = response_hit_max_tokens(message.response_metadata)
+        stalled = run.has_tools and trailing_continue_intent(text)
+        fragment = False
+        ack = False
+        if run.has_tools and run.codex_mode:
+            user_text = next((item.text for item in reversed(messages) if isinstance(item, HumanMessage)
+                              and not item.additional_kwargs.get(TOOL_OBSERVATION_MARKER)), '')
+            tool_results = 0
+            for previous in reversed(messages[:-1]):
+                if isinstance(previous, HumanMessage):
+                    break
+                tool_results += isinstance(previous, ToolMessage)
+            fragment = tool_results > 0 and degenerate_final(text, user_text)
+            ack = intermediate_ack(text, user_text, tool_results=sum(isinstance(item, ToolMessage) for item in messages))
+        if not (truncated or stalled or fragment or ack):
             return None
+        if truncated:
+            logger.warning(
+                'Agent 模型响应命中输出上限（max_tokens）且无工具调用，已触发续行保护: continuations=%s, text_chars=%s',
+                run.continuations,
+                len(text),
+            )
         if run.continuations >= 2:
-            return {'messages': [message.model_copy(update={
-                'content': GUARDRAIL_REPLY_PREFIX + '模型仍只描述下一步，未给出完成结果。\n' + text,
-                'additional_kwargs': {**message.additional_kwargs, TURN_STATUS_KEY: 'partial',
-                                      GUARDRAIL_KEY: {'code': 'continuation_exhausted', 'count': 2}},
-            })]}
+            return self._exhausted_continuation_reply(message, text, truncated=truncated)
         run.continuations += 1
-        nudge = HumanMessage(content=FRAGMENT_NUDGE if fragment and not stalled else CONTINUATION_NUDGE,
-                             additional_kwargs={TOOL_OBSERVATION_MARKER: True})
+        nudge_text = MAX_TOKENS_NUDGE if truncated else (FRAGMENT_NUDGE if fragment and not stalled else CONTINUATION_NUDGE)
+        nudge = HumanMessage(content=nudge_text, additional_kwargs={TOOL_OBSERVATION_MARKER: True})
         return {'messages': [nudge], 'jump_to': 'model'}
 
     def _name(self, request: ToolCallRequest) -> str:
