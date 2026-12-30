@@ -318,7 +318,7 @@ def test_failed_history_new_size_passes_and_resets_retry_budget(monkeypatch):
 )
 def test_failed_history_same_size_new_fingerprint_passes(current_fields, expected_change, monkeypatch):
     """
-    大小相同但修改时间或文件 ID 改变时，也应视为失败文件的新版本。
+    中途缺少指纹的失败应保留原指纹，修改时间或文件 ID 改变后重新计数。
     """
     monkeypatch.setattr(settings, "TRANSFER_MAX_FAILED_RETRIES", 1)
     src_path = "/downloads/gate-test-failed-new-fingerprint.mkv"
@@ -339,6 +339,7 @@ def test_failed_history_same_size_new_fingerprint_passes(current_fields, expecte
             file_modify_time=100.0,
             fileid="same-id",
         )
+        assert record_transfer_failure(src_path, "local") == 2
         assert evaluate_history_gate(history, file_size=1024) == HistoryGateAction.SKIP_RETRY_EXHAUSTED
 
         assert (
@@ -348,6 +349,9 @@ def test_failed_history_same_size_new_fingerprint_passes(current_fields, expecte
         description = describe_history_gate(history, file_size=1024, **current_fields)
         assert "重试预算将重置" in description
         assert expected_change in description
+        assert failed_retry_count(src_path, "local", file_size=1024, **current_fields) == 0
+        assert failed_retry_count(src_path, "local") == 2
+        assert record_transfer_failure(src_path, "local", file_size=1024, **current_fields) == 1
     finally:
         _reset_failed_retries(src_path, "local")
 
@@ -638,6 +642,7 @@ def test_describe_history_gate_includes_status_and_sizes():
     [
         ({"file_size": 1024, "file_modify_time": 101.01}, "modify_time 100.0 -> 101.01"),
         ({"file_size": 1024, "fileid": "new"}, "fileid old -> new"),
+        ({"file_modify_time": "unknown", "fileid": "new"}, "fileid old -> new"),
         ({"file_size": 2048, "file_modify_time": 101.0}, "大小 1024 -> 2048"),
         ({"fileid": "new", "file_modify_time": 200.0}, "fileid old -> new，modify_time 100.0 -> 200.0"),
     ],
