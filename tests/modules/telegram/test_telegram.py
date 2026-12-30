@@ -1731,3 +1731,93 @@ def test_register_commands_uses_bot_command_dicts(telegram):
     telegram.bot.set_my_commands.assert_called_once_with(
         commands=[{"command": "search", "description": "搜索"}]
     )
+
+
+def test_send_image_with_caption_html_splits_utf16_surrogates_without_empty_tags(telegram, tmp_path):
+    """
+    直接发送原图携带超长 HTML 图注（含代理对 emoji 边界）时，按 1024/4096 上限安全分片且不产生空标签。
+    """
+    image = tmp_path / "poster.png"
+    raw = b"\x89PNG\r\n\x1a\ndirect"
+    image.write_bytes(raw)
+    telegram.bot.send_photo.return_value = {"message_id": 701, "chat": {"id": "fake_chat_id"}}
+    telegram.bot.send_message.return_value = {"message_id": 702, "chat": {"id": "fake_chat_id"}}
+    # 600 个 emoji 的 Python 长度为 600，但 UTF-16 长度为 1200，超过 1024 图注上限。
+    caption_html = f"<b>标题</b>\n<blockquote expandable>{'🎬' * 600}</blockquote>"
+
+    result = telegram.send_image(
+        image=str(image),
+        title="应被忽略的标题",
+        text="应被忽略的正文",
+        caption_html=caption_html,
+    )
+
+    assert result and result.get("success")
+    telegram.bot.send_photo.assert_called_once()
+    telegram.bot.send_message.assert_called_once()
+    photo_kwargs = telegram.bot.send_photo.call_args.kwargs
+    follow_kwargs = telegram.bot.send_message.call_args.kwargs
+    assert photo_kwargs["photo"] == raw
+    assert photo_kwargs["parse_mode"] == "HTML"
+    assert follow_kwargs["parse_mode"] == "HTML"
+    assert photo_kwargs["caption"].endswith("</blockquote>")
+    assert follow_kwargs["text"].startswith("<blockquote expandable>")
+    assert "<blockquote expandable></blockquote>" not in photo_kwargs["caption"]
+    assert "应被忽略" not in photo_kwargs["caption"]
+
+
+def test_telegram_module_direct_native_image_passes_caption_html(tmp_path):
+    """
+    TelegramModule.send_direct_message 发送带结构化内容的本地原图时传递 HTML 图注，无富文本时传 None。
+    """
+    from app.schemas.message import NotificationBlock, NotificationContent, NotificationField
+
+    module = TelegramModule()
+    client = Mock()
+    client.send_image.return_value = {"success": True, "message_id": 801, "chat_id": "100"}
+    image = tmp_path / "direct.jpg"
+    image.write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF")
+    rich = NotificationContent(
+        title="直发影片",
+        fields=[NotificationField(label="画质", value="4K")],
+        blocks=[NotificationBlock(text="简介")],
+        footer="客厅 Plex",
+    )
+
+    with patch.object(
+        module, "get_configs", return_value={"tg": SimpleNamespace(name="tg", type="telegram")}
+    ), patch.object(
+        module, "check_message", return_value=True
+    ), patch.object(
+        module, "get_instance", return_value=client
+    ):
+        resp_rich = module.send_direct_message(
+            Message(
+                channel=NotificationChannel.Telegram,
+                source="tg",
+                title="直发影片",
+                text=rich.plain_text(),
+                image=str(image),
+                native_image=True,
+                rich_content=rich,
+            )
+        )
+        resp_plain = module.send_direct_message(
+            Message(
+                channel=NotificationChannel.Telegram,
+                source="tg",
+                title="普通图",
+                text="说明",
+                image=str(image),
+                native_image=True,
+            )
+        )
+
+    assert resp_rich and resp_rich.success
+    assert resp_plain and resp_plain.success
+    assert client.send_image.call_count == 2
+    first_kwargs = client.send_image.call_args_list[0].kwargs
+    second_kwargs = client.send_image.call_args_list[1].kwargs
+    assert "<b>直发影片</b>" in first_kwargs["caption_html"]
+    assert "<b>画质</b>：4K" in first_kwargs["caption_html"]
+    assert second_kwargs["caption_html"] is None

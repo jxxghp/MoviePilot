@@ -9,6 +9,7 @@ from typing import Any, List, Optional, Tuple, Union
 
 from app.adapters.external.telegram import (
     prepare_telegram_notification,
+    telegram_native_image_caption_html,
     telegram_notification_rich_source,
 )
 from app.application.messaging.channel.admin import (
@@ -511,11 +512,13 @@ class TelegramModule(_MessageChannelModuleBase[Telegram]):
             result = None
             if client:
                 if message.native_image and message.image:
+                    caption_html = telegram_native_image_caption_html(message)
                     result = self.record_delivery(message, conf, client.send_image(
                         image=message.image, title=message.title, text=message.text,
                         userid=str(userid) if userid is not None else None,
                         original_chat_id=message.original_chat_id, thread_id=message.thread_id,
                         buttons=message.buttons, parse_mode=message.parse_mode, private_delivery=message.private_delivery,
+                        caption_html=caption_html,
                     ))
                 elif message.file_path:
                     result = self.record_delivery(message, conf, client.send_file(
@@ -826,11 +829,13 @@ class TelegramModule(_MessageChannelModuleBase[Telegram]):
             client = self.get_message_client(conf.name, message)
             if client:
                 if message.native_image and message.image:
+                    caption_html = telegram_native_image_caption_html(message)
                     result = self.record_delivery(message, conf, client.send_image(
                         image=message.image, title=message.title, text=message.text,
                         userid=str(userid) if userid is not None else None,
                         original_chat_id=message.original_chat_id, thread_id=message.thread_id,
                         buttons=message.buttons, parse_mode=message.parse_mode, private_delivery=message.private_delivery,
+                        caption_html=caption_html,
                     ))
                 elif message.file_path:
                     result = self.record_delivery(message, conf, client.send_file(
