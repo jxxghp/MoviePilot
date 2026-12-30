@@ -30,6 +30,7 @@ from app.application.security.url import SecurityUtils
 from app.chain.base import ChainBase
 from app.runtime.events import Event, eventmanager
 from app.runtime.features import media_enabled, music_enabled
+from app.runtime.gc import release_task_memory
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.schemas.event import AuthCredentials
@@ -1466,6 +1467,8 @@ class MediaServerChain(ChainBase):
                 return self._sync_local_scope(library_id, progress_callback)
         finally:
             _local_scan_lock.release()
+            # 先退出作用域，断开候选目录、卡片和批次的引用，再归还工作线程的空闲页。
+            release_task_memory()
 
     def _sync_local_scope(self, library_id: Optional[str],
                           progress_callback: Optional[Callable[..., None]]) -> Optional[tuple[int, int]]:
@@ -1589,13 +1592,14 @@ class MediaServerChain(ChainBase):
         revisions = scope.catalog.confirmed_revisions()
         if is_local_scan_stopped():
             raise LocalScanStopped()
-        skipped = len(scope.catalog.folders) - len(revisions)
+        pending = len(scope.catalog.folders) - scope.catalog.reused
+        skipped = pending - len(revisions)
         if not revisions:
             return 0, 0, skipped
         if not set(revisions).issubset(str(row.id) for row in libraries):
             raise MediaServerQueryError("未能确认本地媒体库目录")
         # 全量扫描中途掉盘也必须缩小替换范围，否则空结果会清理离线库的条目和指纹。
-        selected = set(revisions) if library_id or skipped else None
+        selected = set(revisions) if library_id or skipped or scope.catalog.reused else None
         incremental = selected is not None and scope.catalog.can_update_projection()
         bases = self.media_server_repository.local_revisions(expected) if incremental else None
         batches = scope.catalog.prepare_batches(revisions, bases)
@@ -1607,12 +1611,12 @@ class MediaServerChain(ChainBase):
         if not confirmed.items() <= revisions.items():
             raise MediaServerQueryError("本地媒体库在准备入库期间发生变化")
         if not confirmed:
-            return 0, 0, len(scope.catalog.folders)
+            return 0, 0, pending
         if confirmed != revisions:
             # 准备投影时掉盘，保留掉盘分库及其合并组的旧记录。其余已确认的批次仍可发布。
             items, batches = self._retain_confirmed_local_projection(items, batches, confirmed)
             selected = set(confirmed)
-            skipped = len(scope.catalog.folders) - len(confirmed)
+            skipped = pending - len(confirmed)
         prepared = monotonic()
         changed, removed = self.media_server_repository.replace_local(
             items, selected, confirmed, batches=batches, expected=expected,
@@ -1657,14 +1661,19 @@ class MediaServerChain(ChainBase):
             return False
         catalog = scope.catalog
         unchanged = catalog.unchanged_revisions()
-        if len(unchanged) != len(catalog.folders) or (not library_id and unchanged.keys() != expected.keys()):
+        if not unchanged or (not library_id and {folder.id for folder in catalog.folders} != expected.keys()):
             return False
         current = self.media_server_repository.local_revisions(expected)
         if any(current.get(key) != revision for key, revision in unchanged.items()):
             return False
-        progress(value=95, text="正在确认未变化的本地媒体库索引")
-        catalog.confirm_unchanged()
-        return True
+        complete = len(unchanged) == len(catalog.folders)
+        if complete:
+            progress(value=95, text="正在确认未变化的本地媒体库索引")
+        elif any(folder.merge_group for folder in catalog.folders):
+            # 跨库合并的作品需要所有分库一起生成，不能拆开确认。
+            return False
+        catalog.confirm_unchanged(unchanged)
+        return complete
 
     def sync(
             self,

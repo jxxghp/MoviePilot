@@ -14,7 +14,7 @@ from typing import Any, Literal, NamedTuple, Optional
 from urllib.parse import urlencode
 from weakref import ReferenceType, ref
 
-from pydantic import TypeAdapter
+from pydantic import ConfigDict, TypeAdapter
 from pydantic_core import from_json
 
 import app.schemas.mediaserver as media
@@ -616,7 +616,8 @@ class _Index:
 # 分块只保存成员进度填充前的展示字段及根目录内相对路径。不要把整个用户视图序列化。
 _CardRow = tuple[MediaServerItemDetail, int, dict[str, str], str, str, str]
 _GroupRow = tuple[str, str, dict[str, list[str]], dict[str, str], list[_CardRow]]
-_CARD_ROWS = TypeAdapter(list[_GroupRow])
+# 分块中短路径、标题和编号多数只使用一次。只缓存字段名，避免全局字符串缓存长期占用扫描临时对象所在的内存页。
+_CARD_ROWS = TypeAdapter(list[_GroupRow], config=ConfigDict(cache_strings="keys"))
 _CARD_DETAIL: TypeAdapter[_CardRow] = TypeAdapter(_CardRow)
 _CARD_BLOCK = 128
 
@@ -925,6 +926,21 @@ class _CardPages:
                 if item.series_id:
                     self._children[item.series_id].add(self._lookup[key])
 
+    def _reuse_tables(self, previous: "_CardPages") -> None:
+        """
+        沿用内容相同的只读定位表，避免新一代长期引用散落在扫描临时对象中的字符串。
+
+        :param previous: 已发布的上一代，不能在原表上更新或跨代共享查询结果
+        """
+        if self._children == previous._children:
+            self._children = previous._children
+        if self.aliases == previous.aliases:
+            self.aliases = previous.aliases
+        if self.overview == previous.overview:
+            self.overview = previous.overview
+        if self._lookup == previous._lookup:
+            self._lookup = previous._lookup
+
     def _fragments(self, groups: dict[Path, _Cards]) -> dict[int, dict[Path, list[str]]]:
         """
         按原目录保存所有同编号的版本。每个目录的冲突记录和别名只保存一次。
@@ -946,6 +962,8 @@ class _CardPages:
         """
         self.overview = _Overview.collect([row for row in snapshot.items.values() if not row.parent_id])
         self._partition(snapshot, previous)
+        if previous:
+            self._reuse_tables(previous)
         seen: set[Path] = set()
         for number, fragments in self._fragments(snapshot.groups).items():
             rows: list[_GroupRow] = []
@@ -2635,6 +2653,7 @@ class LocalCatalog:
         self._published: dict[str, tuple[_LibraryIndex, files.FolderTree]] = {}
         self._scans: dict[str, files.FolderTree] = {}
         self._ready: list[files.LocalFolder] | None = None
+        self.reused = 0
         self.episodes: dict[str, dict[int, dict[int, str]]] = defaultdict(dict)
         self.versions: dict[str, list[str]] = defaultdict(list)
         self.titles: dict[str, list[str]] = defaultdict(list)
@@ -2753,18 +2772,24 @@ class LocalCatalog:
         return {key: revision for key, scan in self._scans.items() if scan.confirmed()
                 and (revision := self._published[key][0].unchanged_revision(scan))}
 
-    def confirm_unchanged(self) -> None:
+    def confirm_unchanged(self, unchanged: dict[str, str]) -> None:
         """
         数据库已确认相同指纹后结束校准，禁止将中途失效的目录重新标记为有效。
+
+        :param unchanged: 目录代号、关系索引和兼容投影均相符的分库及指纹
         """
         self._require_current_configuration()
         if not all(scan.confirmed() for scan in self._scans.values()):
             raise MediaServerQueryError("本地媒体库在结束校准前发生变化")
-        for key, scan in self._scans.items():
+        for key in unchanged:
+            scan = self._scans[key]
             if is_local_scan_stopped():
                 raise LocalScanStopped()
             index, tree = self._published[key]
             index.confirm_unchanged(tree, scan)
+        # 仅缩小本轮候选视图。保留原分库列表供提交前复核和计算离线库数。
+        self.reused = len(unchanged)
+        self._ready = [folder for folder in self.folders if folder.id not in unchanged]
 
     def affected_libraries(self, paths: set[LibraryChangePath]) -> list[str]:
         """
@@ -2779,10 +2804,10 @@ class LocalCatalog:
 
     def can_update_projection(self) -> bool:
         """
-        单个普通分库的文件事件可按作品更新兼容投影。合并组与手动校验仍核对完整投影。
+        文件事件或定时校准只剩一个普通分库时，按作品更新兼容投影。合并组与手动校验仍核对完整投影。
         """
-        return (bool(self.scope.changed_paths) and not self.scope.recheck_metadata
-                and len(self.folders) == 1 and not self.folders[0].merge_group)
+        return (bool(self.scope.changed_paths or self.scope.incremental) and not self.scope.recheck_metadata
+                and self._ready is not None and len(self._ready) == 1 and not self._ready[0].merge_group)
 
     def _confirmed_folders(self) -> set[str]:
         """

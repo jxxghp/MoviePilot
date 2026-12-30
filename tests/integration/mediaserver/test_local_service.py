@@ -3426,3 +3426,65 @@ def test_local_repository_rejects_interrupted_generation_and_handles_empty_candi
     connection = Mock(side_effect=AssertionError("空候选不应访问数据库"))
     assert TransactionalMediaServerRepository(connection).local_candidates(LocalCandidateQuery(revisions, set(), set())) == {}
     connection.assert_not_called()
+
+
+def test_scheduled_change_only_loads_changed_library(standalone: SimpleNamespace,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    只改一个独立库时，不加载其他库卡片。重用定位表不能覆盖旧代或跳过新集和移除库。
+    """
+    state = standalone
+    assert state.chain.sync_local() == (2, 0)
+    _restart_library(state, monkeypatch)
+    repo = state.chain.media_server_repository
+    previous = repo.local_generations()
+    publish = Mock(wraps=repo.replace_local)
+    monkeypatch.setattr(repo, "replace_local", publish)
+    read = library._CardPages.groups
+    loaded = []
+
+    def record(pages, *args, **kwargs):
+        """
+        记录为增量比较实际恢复了哪些分库。
+        """
+        loaded.append(pages.root)
+        return read(pages, *args, **kwargs)
+
+    monkeypatch.setattr(library._CardPages, "groups", record)
+    (state.shows / "Series.S01E02.mp4").touch()
+    assert state.chain.sync_local(scheduled=True) == (1, 0)
+    assert loaded == [state.shows]
+    assert repo.local_generations()["a"] == previous["a"]
+    batch, = publish.call_args.kwargs["batches"]
+    assert batch.library == "b" and batch.base_fingerprint
+    assert publish.call_args.args[1] == {"b"}
+    with state.sessions() as db:
+        assert db.query(MediaServerItem).filter_by(media_id="91").one().title == "电影甲"
+        assert db.query(MediaServerItem).filter_by(media_id="92").one().seasoninfo == {"1": [1, 2, 3]}
+    state.config.write_text(json.dumps([dict(id="b", name="收藏", root=str(state.shows), users=[8])]))
+    assert state.chain.sync_local(scheduled=True) == (0, 1)
+    assert set(repo.local_generations()) == {"b"}
+
+
+@pytest.mark.parametrize("outcome", ["success", "stopped", "failed"])
+def test_local_scan_returns_memory_after_scope(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+                                                outcome: str) -> None:
+    """
+    成功、停止和异常都先断开任务的媒体目录引用，再由扫描线程执行一次回收。
+    """
+    from app.application.localrefresh import LocalScanStopped
+
+    scopes = []
+    release = Mock(side_effect=lambda: scopes.append(mediaserver.current_library_scope()))
+    monkeypatch.setattr("app.chain.mediaserver.release_task_memory", release)
+    if outcome == "success":
+        assert standalone.chain.sync_local() == (2, 0)
+    else:
+        error = LocalScanStopped() if outcome == "stopped" else OSError("failed")
+        monkeypatch.setattr(standalone.chain, "_publish_local_snapshot", Mock(side_effect=error))
+        if outcome == "stopped":
+            assert standalone.chain.sync_local() is None
+        else:
+            with pytest.raises(OSError, match="failed"):
+                standalone.chain.sync_local()
+    assert scopes == [None]

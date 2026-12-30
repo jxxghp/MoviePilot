@@ -217,6 +217,18 @@ def release_allocator_memory() -> Optional[str]:
     return None
 
 
+def release_task_memory() -> None:
+    """
+    大批量任务退出作用域后由原工作线程归还空闲页。回收失败不能覆盖任务结果或业务异常。
+    """
+    try:
+        gc.collect()
+        flush_thread_allocator_cache()
+        release_allocator_memory()
+    except Exception as exc:
+        logger.warning("任务结束后归还内存失败：%s", type(exc).__name__)
+
+
 def memory_monitor(
     threshold_mb: Optional[float] = None,
 ) -> Callable[[Callable[_Params, _Return]], Callable[_Params, _Return]]:
