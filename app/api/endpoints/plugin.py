@@ -90,6 +90,8 @@ from app.schemas.plugin import PluginSourceIdentity as _SchemaPluginSourceIdenti
 from app.schemas.plugin import PluginSourceInstallRequest as _SchemaPluginSourceInstallRequest
 from app.schemas.plugin import PluginSourceOptions as _SchemaPluginSourceOptions
 from app.schemas.plugin import PluginWidgetMetaItem as _SchemaPluginWidgetMetaItem
+from app.schemas.pluginmarket import PluginMarketPage as _SchemaPluginMarketPage
+from app.schemas.pluginmarket import PluginMarketQuery as _SchemaPluginMarketQuery
 from app.schemas.response import Response as _SchemaResponse
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.schemas.types import SystemConfigKey
@@ -250,6 +252,25 @@ async def all_plugins(
         assert page is not None and count is not None
         return plugins[(page - 1) * count : page * count]
     return plugins if max_results is None else plugins[:max_results]
+
+
+@router.get("/market/page", summary="分页查询插件市场", response_model=_SchemaPluginMarketPage)
+async def market_page(
+    query: Annotated[_SchemaPluginMarketQuery, Query()],
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+) -> _SchemaPluginMarketPage:
+    """
+    在可安装插件中筛选排序并分页，首屏额外返回全局选项与更新候选。
+
+    :param query: 市场筛选、排序、刷新和分页条件
+    :param _: 已认证的超级管理员
+    :return: 当前页、总数、快照标识和首屏信息
+    :raises HTTPException: 市场读取失败且无可复用快照时返回 HTTP 424
+    """
+    try:
+        return await get_plugin_catalog_query().market_page(query, get_plugin_rating_service())
+    except PluginMarketUnavailableError as error:
+        raise HTTPException(status_code=status.HTTP_424_FAILED_DEPENDENCY, detail=str(error)) from error
 
 
 @router.get("/installed", summary="已安装插件", response_model=List[str])

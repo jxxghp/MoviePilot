@@ -1590,7 +1590,7 @@ class PluginMarketTransport(metaclass=WeakSingleton):
             return None, error
 
     @cached(
-        maxsize=1024, ttl=1800, skip_none=False,
+        maxsize=512, ttl=1800, skip_none=False,
         empty_ttl=PLUGIN_INDEX_FAILURE_TTL, empty_if=lambda value: value is None,
         compress_memory_min_bytes=_PLUGIN_INDEX_CACHE_COMPRESSION_MIN_BYTES,
     )
@@ -2143,7 +2143,7 @@ class PluginMarketTransport(metaclass=WeakSingleton):
             return {}
 
     @cached(
-        maxsize=1024, ttl=1800, skip_none=False,
+        maxsize=512, ttl=1800, skip_none=False,
         empty_ttl=PLUGIN_INDEX_FAILURE_TTL, empty_if=lambda value: value is None,
         compress_memory_min_bytes=_PLUGIN_INDEX_CACHE_COMPRESSION_MIN_BYTES,
     )
