@@ -4,6 +4,7 @@
 
 import asyncio
 import inspect
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -160,6 +161,46 @@ def test_storage_and_transfer_require_source_path(monkeypatch):
     planner._continue_callback = None
     assert planner._is_allowed_transfer_item(item, False) is False
     lookup.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("file_name", "expected_episodes"),
+    [
+        ("[SWSUB][Pokemon Horizons][138][CHS_JP][AVC][1080P].mp4", [138]),
+        ("[SWSUB][Pokemon Horizons][138-139][CHS_JP][AVC][1080P].mp4", [138, 139]),
+    ],
+)
+def test_package_episode_range_uses_individual_file_episodes(file_name, expected_episodes):
+    """
+    多集整包继承包级范围时，单个文件仍应按文件名拆出自己的集数。
+    """
+    package_meta = MetaInfo("宝可梦 地平线")
+    package_meta.begin_episode = 137
+    package_meta.end_episode = 151
+    planner = object.__new__(_TransferCandidatePlanner)
+    planner._meta = package_meta
+    planner._batch_mtype = MediaType.TV
+    planner._season = None
+    planner._formaterHandler = None
+    fileitem = FileItem(
+        storage="local",
+        type="file",
+        path=(
+            "/downloads/[SWSUB][Pokemon Horizons][137-151][CHS_JP][AVC][1080P]/"
+            f"{file_name}"
+        ),
+        name=file_name,
+    )
+
+    meta = planner._build_file_meta(fileitem)
+
+    assert meta.title == "宝可梦 地平线"
+    assert meta.episode_list == expected_episodes
+    assert meta.begin_episode == expected_episodes[0]
+    assert meta.end_episode == (
+        expected_episodes[-1] if len(expected_episodes) > 1 else None
+    )
+    assert meta.org_string == Path(file_name).stem
 
 
 def test_music_subscription_missing_type_defaults_to_recording():
