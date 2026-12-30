@@ -157,32 +157,30 @@ def _retry_state(value: Any) -> tuple[int, Dict[str, Any]]:
     return count, fingerprint
 
 
-def _is_file_version_changed(
+def _file_version_changes(
         recorded_fingerprint: Dict[str, Any],
         current_fingerprint: Dict[str, Any],
-) -> bool:
+) -> dict[str, tuple[Any, Any]]:
     """
-    判断两个可比文件指纹是否指向不同版本，忽略修改时间的毫秒级误差。
+    比对文件指纹，忽略缺失字段和容差内的修改时间差异。
+
+    :param recorded_fingerprint: 整理历史或重试缓存中的文件指纹
+    :param current_fingerprint: 本次整理的文件指纹
+    :return: 发生变化的字段及其历史值、当前值
     """
+    changes = {}
     for field in ("fileid", "modify_time", "size"):
         recorded_value = recorded_fingerprint.get(field)
         current_value = current_fingerprint.get(field)
-        if (
-                recorded_value is not None
-                and current_value is not None
-                and (
-                    not math.isclose(
-                        recorded_value,
-                        current_value,
-                        rel_tol=0.0,
-                        abs_tol=MODIFY_TIME_TOLERANCE,
-                    )
-                    if field == "modify_time"
-                    else recorded_value != current_value
-                )
-        ):
-            return True
-    return False
+        if recorded_value is None or current_value is None:
+            continue
+        if field == "modify_time":
+            if math.isclose(recorded_value, current_value, rel_tol=0.0, abs_tol=MODIFY_TIME_TOLERANCE):
+                continue
+        elif recorded_value == current_value:
+            continue
+        changes[field] = (recorded_value, current_value)
+    return changes
 
 
 def failed_retry_count(src_path: Optional[str], storage: Optional[str] = None,
@@ -203,7 +201,7 @@ def failed_retry_count(src_path: Optional[str], storage: Optional[str] = None,
     if (
             recorded_fingerprint
             and current_fingerprint
-            and _is_file_version_changed(recorded_fingerprint, current_fingerprint)
+            and _file_version_changes(recorded_fingerprint, current_fingerprint)
     ):
         return 0
     return count
@@ -226,7 +224,7 @@ def record_transfer_failure(src_path: Optional[str], storage: Optional[str] = No
     )
     if current_fingerprint and (
             not recorded_fingerprint
-            or _is_file_version_changed(recorded_fingerprint, current_fingerprint)
+            or _file_version_changes(recorded_fingerprint, current_fingerprint)
     ):
         count = 0
     count += 1
@@ -333,9 +331,9 @@ def evaluate_history_gate(history: Optional[TransferHistorySnapshot],
         file_modify_time=file_modify_time,
         fileid=fileid,
     )
+    if _file_version_changes(recorded_fingerprint, current_fingerprint):
+        return HistoryGateAction.PASS_SIZE_CHANGED if history.status else HistoryGateAction.PASS_FAILED_VERSION_CHANGED
     if not history.status:
-        if _is_file_version_changed(recorded_fingerprint, current_fingerprint):
-            return HistoryGateAction.PASS_FAILED_VERSION_CHANGED
         if retry_count is None:
             retry_count = failed_retry_count(
                 getattr(history, "src", None),
@@ -347,8 +345,6 @@ def evaluate_history_gate(history: Optional[TransferHistorySnapshot],
         if retry_count >= max_failed_retries():
             return HistoryGateAction.SKIP_RETRY_EXHAUSTED
         return HistoryGateAction.PASS_FAILED
-    if _is_file_version_changed(recorded_fingerprint, current_fingerprint):
-        return HistoryGateAction.PASS_SIZE_CHANGED
     return HistoryGateAction.SKIP
 
 
@@ -367,6 +363,15 @@ def describe_history_gate(history: Optional[TransferHistorySnapshot],
         file_modify_time=file_modify_time,
         fileid=fileid,
     )
+    changes = _file_version_changes(recorded_fingerprint, current_fingerprint)
+    if changes:
+        details = "，".join(
+            f"{'大小' if field == 'size' else field} {old} -> {new}"
+            for field, (old, new) in changes.items()
+        )
+        if history.status:
+            return f"成功记录 #{history.id}，{details}"
+        return f"失败记录 #{history.id}，{details}，重试预算将重置"
     if not history.status:
         count = getattr(history, "retry_count", None)
         if count is None:
@@ -377,8 +382,6 @@ def describe_history_gate(history: Optional[TransferHistorySnapshot],
                 file_modify_time=file_modify_time,
                 fileid=fileid,
             )
-        if _is_file_version_changed(recorded_fingerprint, current_fingerprint):
-            return f"失败记录 #{history.id}，文件版本已变化，重试预算将重置"
         return f"失败记录 #{history.id}，已重试 {count}/{max_failed_retries()} 次"
     recorded_size = recorded_fingerprint.get("size")
     current_size = current_fingerprint.get("size")
