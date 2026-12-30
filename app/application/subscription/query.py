@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from datetime import datetime, timedelta
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
+import sys
 from typing import Any, Optional
 
 from app.application.subscription.contract import (
@@ -21,8 +22,388 @@ from app.domain.meta.metabase import MetaBase
 from app.schemas.common import JsonData
 from app.schemas.media import resolve_media_identity
 from app.schemas.subscribe import Subscribe as SubscribeView
-from app.schemas.subscribe import compute_subscribe_completed_tracks
+from app.schemas.subscribe import SubscribeTypeCounts, compute_subscribe_completed_tracks
 from app.schemas.types import MediaSource, MediaType
+
+_SUBSCRIBE_MEDIA_TYPE_ALIASES: dict[str, str] = {
+    "movie": MediaType.MOVIE.value,
+    "movies": MediaType.MOVIE.value,
+    "电影": MediaType.MOVIE.value,
+    "tv": MediaType.TV.value,
+    "tvs": MediaType.TV.value,
+    "series": MediaType.TV.value,
+    "电视剧": MediaType.TV.value,
+    "music": MediaType.MUSIC.value,
+    "音乐": MediaType.MUSIC.value,
+}
+
+_SUBSCRIBE_STATUS_ALIASES: dict[str, str] = {
+    "all": "all",
+    "active": "active",
+    "enabled": "active",
+    "paused": "paused",
+    "pending": "pending",
+    "best_version": "best_version",
+    "not_started": "not_started",
+    "subscribing": "subscribing",
+}
+
+_SUBSCRIBE_SORT_ALIASES: dict[str, str] = {
+    "custom": "custom",
+    "date": "date",
+    "date_desc": "date",
+    "datedesc": "date",
+    "last_update": "last_update",
+    "last_update_desc": "last_update",
+    "lastupdatedesc": "last_update",
+    "lack_episode": "lack_episode",
+    "lack_episode_desc": "lack_episode",
+    "lackepisodedesc": "lack_episode",
+    "progress": "progress",
+    "progress_desc": "progress",
+    "progressdesc": "progress",
+    "name": "name",
+    "title": "name",
+    "title_asc": "name",
+    "titleasc": "name",
+}
+
+
+def normalize_subscribe_media_type(value: Optional[str]) -> Optional[str]:
+    """
+    将订阅媒体类型查询参数归一化为标准中文类型值。
+
+    :param value: 客户端传入的媒体类型参数
+    :return: 标准媒体类型值；为空或表示全部时返回 None
+    """
+    raw = str(value or "").strip()
+    if not raw or raw.lower() == "all":
+        return None
+    mapped = _SUBSCRIBE_MEDIA_TYPE_ALIASES.get(raw.lower())
+    if mapped:
+        return mapped
+    return raw
+
+
+def normalize_subscribe_status(value: Optional[str]) -> Optional[str]:
+    """
+    将订阅状态筛选参数归一化为服务端支持的状态标识。
+
+    :param value: 客户端传入的状态筛选参数
+    :return: 规范状态值；为空或 ``all`` 时返回 None
+    """
+    raw = str(value or "").strip().lower()
+    if not raw or raw == "all":
+        return None
+    return _SUBSCRIBE_STATUS_ALIASES.get(raw, raw)
+
+
+def normalize_subscribe_sort_by(value: Optional[str]) -> Optional[str]:
+    """
+    将订阅排序字段归一化为服务端支持的排序标识。
+
+    :param value: 客户端传入的排序字段参数
+    :return: 规范排序字段；未提供时返回 None
+    """
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return None
+    return _SUBSCRIBE_SORT_ALIASES.get(raw, "date")
+
+
+def normalize_subscribe_sort_order(value: Optional[str], sort_by: Optional[str]) -> str:
+    """
+    根据排序字段推导默认排序方向。
+
+    :param value: 客户端显式传入的排序方向
+    :param sort_by: 已归一化的排序字段
+    :return: ``asc`` 或 ``desc``
+    """
+    raw = str(value or "").strip().lower()
+    if raw in ("asc", "desc"):
+        return raw
+    if sort_by in ("name", "custom"):
+        return "asc"
+    return "desc"
+
+
+def _parse_subscribe_timestamp(value: Optional[str]) -> float:
+    """
+    将订阅时间字符串解析为可比较的 UTC 时间戳，解析失败返回 0。
+
+    :param value: 订阅创建或最后更新时间字符串
+    :return: Unix 时间戳秒数
+    """
+    text = str(value or "").strip()
+    if not text:
+        return 0.0
+    normalized = text.replace("/", "-")
+    if normalized.endswith("Z"):
+        normalized = f"{normalized[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                parsed = datetime.strptime(normalized, fmt)
+                break
+            except ValueError:
+                continue
+        else:
+            return 0.0
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _compute_subscribe_effective_progress(item: SubscribeView) -> tuple[int, int]:
+    """
+    计算订阅用于状态筛选和完成度排序的有效已完成数与总数。
+
+    :param item: 公开订阅 DTO
+    :return: ``(已完成数, 有效总数)`` 二元组
+    """
+    if item.type == MediaType.MUSIC.value:
+        total_tracks = max(int(item.total_tracks or 0), 0)
+        completed_tracks = max(int(item.completed_tracks or 0), 0)
+        if total_tracks > 0:
+            return min(completed_tracks, total_tracks), total_tracks
+        return 0, 0
+
+    if item.type == MediaType.TV.value:
+        total_episode = max(int(item.total_episode or 0), 0)
+        if total_episode <= 0:
+            return 0, 0
+        start_episode = int(item.start_episode or 0)
+        skipped = start_episode - 1 if start_episode > 1 else 0
+        effective_total = max(0, total_episode - skipped)
+        if item.best_version and item.completed_episode is not None:
+            completed = max(0, int(item.completed_episode) - skipped)
+            return min(completed, effective_total), effective_total
+        lack = int(item.lack_episode) if item.lack_episode is not None else total_episode
+        completed = max(0, effective_total - max(lack, 0))
+        return min(completed, effective_total), effective_total
+
+    return 0, 0
+
+
+def _compute_subscribe_status(item: SubscribeView) -> str:
+    """
+    按与前端一致的口径计算订阅展示状态。
+
+    :param item: 公开订阅 DTO
+    :return: ``pending``、``paused``、``completed``、``subscribing``、``not_started`` 或 ``all``
+    """
+    if item.state == "P":
+        return "pending"
+    if item.state == "S":
+        return "paused"
+    if item.type == MediaType.MOVIE.value or (item.type == MediaType.MUSIC.value and item.music_type != "album"):
+        return "all"
+    if item.type == MediaType.MUSIC.value and item.music_type == "album":
+        total_tracks = int(item.total_tracks or 0)
+        if total_tracks <= 0:
+            return "all"
+        completed_tracks = min(max(int(item.completed_tracks or 0), 0), total_tracks)
+        if completed_tracks >= total_tracks:
+            return "completed"
+        return "subscribing" if completed_tracks > 0 else "not_started"
+    if item.type == MediaType.TV.value and item.total_episode and item.total_episode > 0:
+        lack_episode = int(item.lack_episode or 0)
+        start_episode = max(int(item.start_episode or 1), 1)
+        skipped_episodes = min(start_episode - 1, int(item.total_episode))
+        completed_in_scope = max(int(item.completed_episode or 0) - skipped_episodes, 0)
+        if lack_episode == 0:
+            return "completed"
+        return "subscribing" if completed_in_scope > 0 else "not_started"
+    return "not_started"
+
+
+def _matches_subscribe_status(item: SubscribeView, status: Optional[str]) -> bool:
+    """
+    判断订阅是否命中服务端状态筛选条件。
+
+    :param item: 公开订阅 DTO
+    :param status: 已归一化的状态筛选值
+    :return: 命中条件返回 True
+    """
+    if not status or status == "all":
+        return True
+    if status == "active":
+        return item.state != "S"
+    if status == "paused":
+        return item.state == "S"
+    if status == "pending":
+        return item.state == "P"
+    if status == "best_version":
+        return bool(item.best_version)
+    return _compute_subscribe_status(item) == status
+
+
+def _matches_subscribe_keyword(item: SubscribeView, keyword: str) -> bool:
+    """
+    在服务端按大小写不敏感子串匹配订阅名称、搜索词、年份、用户名与简介。
+
+    :param item: 公开订阅 DTO
+    :param keyword: 已去首尾空白并转小写的搜索词
+    :return: 任意候选字段包含关键词时返回 True
+    """
+    fields = (
+        item.name,
+        item.keyword,
+        item.year,
+        item.username,
+        item.description,
+    )
+    return any(keyword in str(field).lower() for field in fields if field)
+
+
+def _sort_subscribe_views(
+    items: list[SubscribeView],
+    *,
+    sort_by: str,
+    sort_order: str,
+    custom_order_ids: Sequence[int] = (),
+) -> list[SubscribeView]:
+    """
+    在全量用户可见订阅上执行稳定排序，确保分页切片前后顺序一致。
+
+    :param items: 已完成筛选的公开订阅列表
+    :param sort_by: 规范排序字段
+    :param sort_order: 排序方向（``asc`` 或 ``desc``）
+    :param custom_order_ids: 用户自定义排序的订阅 ID 序列
+    :return: 排序后的新列表
+    """
+    ascending = sort_order == "asc"
+
+    if sort_by == "custom":
+        order_map = {sub_id: index for index, sub_id in enumerate(custom_order_ids)}
+        return sorted(
+            items,
+            key=lambda item: (
+                order_map.get(item.id or -1, sys.maxsize),
+                -_parse_subscribe_timestamp(item.date),
+                -(item.id or 0),
+            ),
+        )
+
+    if sort_by == "name":
+        sorted_items = sorted(
+            items,
+            key=lambda item: (
+                str(item.name or "").strip().casefold(),
+                int(item.season or 0),
+                int(item.id or 0),
+            ),
+        )
+        return sorted_items if ascending else list(reversed(sorted_items))
+
+    if sort_by == "last_update":
+        if ascending:
+            return sorted(
+                items,
+                key=lambda item: (
+                    _parse_subscribe_timestamp(item.last_update),
+                    _parse_subscribe_timestamp(item.date),
+                    int(item.id or 0),
+                ),
+            )
+        return sorted(
+            items,
+            key=lambda item: (
+                -_parse_subscribe_timestamp(item.last_update),
+                -_parse_subscribe_timestamp(item.date),
+                -int(item.id or 0),
+            ),
+        )
+
+    if sort_by == "lack_episode":
+        if ascending:
+            return sorted(
+                items,
+                key=lambda item: (
+                    int(item.lack_episode or 0),
+                    _parse_subscribe_timestamp(item.date),
+                    int(item.id or 0),
+                ),
+            )
+        return sorted(
+            items,
+            key=lambda item: (
+                -int(item.lack_episode or 0),
+                -_parse_subscribe_timestamp(item.date),
+                -int(item.id or 0),
+            ),
+        )
+
+    if sort_by == "progress":
+        def progress_tuple(item: SubscribeView) -> tuple[float, int]:
+            """
+            计算进度排序键所需的完成比例和已完成数。
+            """
+            completed, total = _compute_subscribe_effective_progress(item)
+            ratio = (completed / total) if total > 0 else 0.0
+            return ratio, completed
+
+        if ascending:
+            return sorted(
+                items,
+                key=lambda item: (
+                    *progress_tuple(item),
+                    _parse_subscribe_timestamp(item.date),
+                    int(item.id or 0),
+                ),
+            )
+        return sorted(
+            items,
+            key=lambda item: (
+                -progress_tuple(item)[0],
+                -progress_tuple(item)[1],
+                -_parse_subscribe_timestamp(item.date),
+                -int(item.id or 0),
+            ),
+        )
+
+    if ascending:
+        return sorted(
+            items,
+            key=lambda item: (
+                _parse_subscribe_timestamp(item.date),
+                int(item.id or 0),
+            ),
+        )
+    return sorted(
+        items,
+        key=lambda item: (
+            -_parse_subscribe_timestamp(item.date),
+            -int(item.id or 0),
+        ),
+    )
+
+
+def _compute_type_counts(items: Sequence[SubscribeView]) -> SubscribeTypeCounts:
+    """
+    统计当前用户可见订阅在各媒体类型下的数量分布。
+
+    :param items: 当前用户权限范围内的全部订阅
+    :return: 按类型汇总的订阅计数
+    """
+    movie = 0
+    tv = 0
+    music = 0
+    for item in items:
+        if item.type == MediaType.MOVIE.value:
+            movie += 1
+        elif item.type == MediaType.TV.value:
+            tv += 1
+        elif item.type == MediaType.MUSIC.value:
+            music += 1
+    return SubscribeTypeCounts(
+        all=len(items),
+        movie=movie,
+        tv=tv,
+        music=music,
+    )
 
 
 class SubscriptionQueryService:
@@ -155,6 +536,91 @@ class SubscriptionQueryService:
         if owner_identity is not None:
             return await self._async_repository.async_count(owner_identity=owner_identity)
         return await self._async_repository.async_count(username=username)
+
+    async def query_public_page(
+        self,
+        username: Optional[str] = None,
+        *,
+        owner_identity: str | None = None,
+        page: Optional[int] = None,
+        count: Optional[int] = None,
+        mtype: Optional[str] = None,
+        status: Optional[str] = None,
+        keyword: Optional[str] = None,
+        sort_by: Optional[str] = None,
+        sort_order: Optional[str] = None,
+        custom_order_ids: Sequence[int] = (),
+        include_type_counts: bool = False,
+    ) -> tuple[list[SubscribeView], int, SubscribeTypeCounts]:
+        """
+        在服务端对当前用户可见订阅执行全量筛选、搜索、排序并返回分页窗口。
+
+        为确保跨页排序、自定义顺序与进度/状态筛选覆盖全部数据，方法先在用户权限范围内
+        读取可见订阅并统一计算筛选与排序，再截取目标页。
+
+        :param username: 普通用户的本地用户名；超级用户传 None
+        :param owner_identity: 已认证账号的稳定身份标识
+        :param page: 从 1 开始的页码；与 count 同时为空时返回全部匹配结果
+        :param count: 每页最多返回的条目数
+        :param mtype: 可选媒体类型筛选（电影、电视剧、音乐）
+        :param status: 可选订阅状态筛选
+        :param keyword: 可选搜索关键词
+        :param sort_by: 可选排序字段（custom、date、last_update、lack_episode、progress、name）
+        :param sort_order: 可选排序方向（asc、desc）
+        :param custom_order_ids: ``sort_by == "custom"`` 时使用的订阅 ID 顺序
+        :param include_type_counts: 是否返回当前用户权限范围内各媒体类型计数
+        :return: ``(当前页订阅列表, 筛选后总数, 类型计数)``
+        """
+        if self._async_repository is None:
+            raise RuntimeError("异步订阅查询端口未注册")
+
+        normalized_type = normalize_subscribe_media_type(mtype)
+        normalized_status = normalize_subscribe_status(status)
+        normalized_keyword = str(keyword or "").strip().lower()
+        normalized_sort_by = normalize_subscribe_sort_by(sort_by)
+        normalized_sort_order = normalize_subscribe_sort_order(sort_order, normalized_sort_by)
+
+        # 需要返回分类计数时必须读取用户全部类型订阅；否则可先按类型缩窄普通用户查询范围。
+        if owner_identity is not None:
+            records = await self._async_repository.async_list_by_username(
+                username or "",
+                mtype=None if include_type_counts else normalized_type,
+                owner_identity=owner_identity,
+            )
+        elif username:
+            records = await self._async_repository.async_list_by_username(
+                username=username,
+                mtype=None if include_type_counts else normalized_type,
+            )
+        else:
+            records = await self._async_repository.async_list()
+
+        views = [self._to_public_view(record) for record in records]
+        type_counts = _compute_type_counts(views) if include_type_counts else SubscribeTypeCounts()
+
+        filtered = [
+            item
+            for item in views
+            if (not normalized_type or item.type == normalized_type)
+            and _matches_subscribe_status(item, normalized_status)
+            and (not normalized_keyword or _matches_subscribe_keyword(item, normalized_keyword))
+        ]
+
+        if normalized_sort_by is not None:
+            filtered = _sort_subscribe_views(
+                filtered,
+                sort_by=normalized_sort_by,
+                sort_order=normalized_sort_order,
+                custom_order_ids=custom_order_ids,
+            )
+
+        total = len(filtered)
+        if page is not None and count is not None:
+            start = (page - 1) * count
+            page_items = filtered[start : start + count]
+        else:
+            page_items = filtered
+        return page_items, total, type_counts
 
     async def get_public(self, subscribe_id: int) -> Optional[SubscribeView]:
         """

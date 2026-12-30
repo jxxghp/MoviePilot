@@ -14834,6 +14834,18 @@
               "description": "旧版完整列表接口的可选每页条数；提供 page 或 count 即启用分页，此时省略 count 使用 50 条。",
               "title": "Count"
             },
+            "keyword": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选搜索关键词，在服务端匹配订阅名称、搜索词、年份、用户名与简介",
+              "title": "Keyword"
+            },
             "page": {
               "anyOf": [
                 {
@@ -14846,6 +14858,54 @@
               ],
               "description": "旧版完整列表接口的可选页码，从 1 开始；同时省略 page 和 count 时保留原有完整结果。",
               "title": "Page"
+            },
+            "sort_by": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选排序字段，支持 custom、date、last_update、lack_episode、progress、name",
+              "title": "Sort By"
+            },
+            "sort_order": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选排序方向，支持 asc、desc",
+              "title": "Sort Order"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选订阅状态筛选，支持 all、active、paused、pending、best_version、not_started、subscribing",
+              "title": "Status"
+            },
+            "type": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选媒体类型筛选，支持电影、电视剧、音乐",
+              "title": "Type"
             }
           },
           "type": "object"

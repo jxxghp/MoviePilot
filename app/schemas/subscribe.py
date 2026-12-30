@@ -462,3 +462,30 @@ class SubscriptionOwnershipConfirmation(BaseModel):
     revision: str = Field(pattern=r"^[0-9a-f]{64}$")
     account_id: int = Field(gt=0)
     account_revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class SubscribeTypeCounts(BaseModel):
+    """
+    当前用户权限范围内的各媒体类型订阅计数。
+    """
+
+    all: int = Field(default=0, ge=0, description="全部订阅总数")
+    movie: int = Field(default=0, ge=0, description="电影订阅总数")
+    tv: int = Field(default=0, ge=0, description="电视剧订阅总数")
+    music: int = Field(default=0, ge=0, description="音乐订阅总数")
+
+
+class SubscribePage(BaseModel):
+    """
+    支持服务端筛选、搜索与排序的订阅分页响应。
+    """
+
+    items: List[Subscribe] = Field(default_factory=list, description="当前页订阅列表")
+    total: int = Field(default=0, ge=0, description="当前筛选条件下的订阅总数")
+    page: int = Field(default=1, ge=1, description="当前页码，从 1 开始")
+    count: int = Field(default=24, ge=1, description="每页最多返回的订阅数")
+    has_more: bool = Field(default=False, description="是否还有下一页订阅")
+    type_counts: SubscribeTypeCounts = Field(
+        default_factory=SubscribeTypeCounts,
+        description="当前用户权限范围内的各媒体类型订阅计数",
+    )

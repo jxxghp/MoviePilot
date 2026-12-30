@@ -1,0 +1,523 @@
+"""
+测试订阅列表与分页接口的服务端筛选、搜索、排序、自定义顺序与权限隔离。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any, Optional, cast
+
+import pytest
+from fastapi import Response
+
+from app.api.endpoints.subscribe import read_subscribe_page, read_subscribes
+from app.api.response import COLLECTION_TOTAL_HEADER
+from app.application.subscription.query import SubscriptionQueryService
+from app.schemas.subscribe import Subscribe as SubscribeSchema
+
+
+@dataclass
+class _StubSubscribeRecord:
+    """
+    用于模拟订阅仓储返回的轻量记录对象。
+
+    :ivar id: 订阅主键
+    :ivar name: 订阅名称
+    :ivar type: 媒体类型
+    :ivar state: 订阅状态码
+    :ivar date: 创建时间
+    :ivar last_update: 最后更新时间
+    :ivar year: 年份
+    :ivar keyword: 自定义搜索词
+    :ivar description: 简介
+    :ivar username: 归属用户名
+    :ivar owner_identity: 归属身份标识
+    :ivar total_episode: 总集数
+    :ivar start_episode: 开始集数
+    :ivar lack_episode: 缺失集数
+    :ivar best_version: 洗版标记
+    :ivar total_tracks: 专辑总曲目数
+    :ivar downloaded_tracks: 已下载音轨列表
+    :ivar music_type: 音乐实体类型
+    :ivar season: 季号
+    :ivar activity_key: 活动键
+    :ivar media_source: 媒体来源
+    :ivar media_id: 媒体原生标识
+    :ivar episode_group: 剧集组
+    """
+
+    id: int
+    name: str
+    type: str = "电视剧"
+    state: str = "R"
+    date: str = "2026-01-01 00:00:00"
+    last_update: Optional[str] = None
+    year: Optional[str] = "2026"
+    keyword: Optional[str] = None
+    description: Optional[str] = None
+    username: Optional[str] = "admin"
+    owner_identity: Optional[str] = None
+    total_episode: int = 0
+    start_episode: int = 0
+    lack_episode: int = 0
+    best_version: int = 0
+    total_tracks: Optional[int] = None
+    downloaded_tracks: Optional[list[str]] = None
+    music_type: Optional[str] = None
+    season: Optional[int] = None
+    activity_key: Optional[str] = None
+    media_source: Optional[str] = None
+    media_id: Optional[str] = None
+    episode_group: Optional[str] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """
+        将模拟订阅记录转换为与 ORM 一致的字典表示。
+
+        :return: 订阅字段字典
+        """
+        return {
+            "id": self.id,
+            "name": self.name,
+            "type": self.type,
+            "state": self.state,
+            "date": self.date,
+            "last_update": self.last_update,
+            "year": self.year,
+            "keyword": self.keyword,
+            "description": self.description,
+            "username": self.username,
+            "owner_identity": self.owner_identity,
+            "total_episode": self.total_episode,
+            "start_episode": self.start_episode,
+            "lack_episode": self.lack_episode,
+            "best_version": self.best_version,
+            "total_tracks": self.total_tracks,
+            "downloaded_tracks": self.downloaded_tracks,
+            "music_type": self.music_type,
+            "season": self.season,
+        }
+
+
+class _StubSubscriptionRepo:
+    """
+    用于验证服务端分页查询的内存订阅仓储桩。
+    """
+
+    def __init__(self, records: list[_StubSubscribeRecord]) -> None:
+        """
+        保存预置的模拟订阅记录。
+
+        :param records: 订阅记录列表
+        """
+        self._records = list(records)
+
+    async def async_list(
+        self,
+        state: Optional[str] = None,
+        page: Optional[int] = None,
+        count: Optional[int] = None,
+    ) -> list[_StubSubscribeRecord]:
+        """
+        返回全部或按状态窗口切分的模拟记录。
+
+        :param state: 可选状态过滤
+        :param page: 可选页码
+        :param count: 可选每页条数
+        :return: 匹配的订阅记录列表
+        """
+        rows = self._records
+        if state:
+            states = set(state.split(","))
+            rows = [item for item in rows if item.state in states]
+        if page is not None and count is not None:
+            start = (page - 1) * count
+            return rows[start : start + count]
+        return list(rows)
+
+    async def async_list_by_username(
+        self,
+        username: str,
+        state: Optional[str] = None,
+        mtype: Optional[str] = None,
+        page: Optional[int] = None,
+        count: Optional[int] = None,
+        *,
+        owner_identity: str | None = None,
+    ) -> list[_StubSubscribeRecord]:
+        """
+        按用户名或归属身份过滤模拟订阅记录。
+
+        :param username: 用户名
+        :param state: 可选状态
+        :param mtype: 可选媒体类型
+        :param page: 可选页码
+        :param count: 可选每页条数
+        :param owner_identity: 可选归属身份
+        :return: 过滤后的订阅记录列表
+        """
+        rows = [
+            item
+            for item in self._records
+            if (item.owner_identity == owner_identity if owner_identity is not None else item.username == username)
+        ]
+        if state:
+            rows = [item for item in rows if item.state == state]
+        if mtype:
+            rows = [item for item in rows if item.type == mtype]
+        if page is not None and count is not None:
+            start = (page - 1) * count
+            return rows[start : start + count]
+        return rows
+
+    async def async_count(
+        self,
+        state: Optional[str] = None,
+        username: Optional[str] = None,
+        mtype: Optional[str] = None,
+        *,
+        owner_identity: str | None = None,
+    ) -> int:
+        """
+        返回模拟仓储中的记录总数。
+
+        :param state: 可选状态
+        :param username: 可选用户名
+        :param mtype: 可选媒体类型
+        :param owner_identity: 可选归属身份
+        :return: 匹配记录数
+        """
+        if owner_identity is not None or username:
+            rows = await self.async_list_by_username(
+                username or "",
+                state=state,
+                mtype=mtype,
+                owner_identity=owner_identity,
+            )
+            return len(rows)
+        rows = await self.async_list(state=state)
+        if mtype:
+            rows = [item for item in rows if item.type == mtype]
+        return len(rows)
+
+
+class _StubUserConfig:
+    """
+    用于模拟用户自定义订阅排序配置的配置服务桩。
+    """
+
+    def __init__(self, values: dict[tuple[str, str], Any]) -> None:
+        """
+        保存按 ``(username, key)`` 索引的配置值。
+
+        :param values: 配置映射表
+        """
+        self._values = values
+
+    async def async_get(self, username: str, key: str) -> Any:
+        """
+        异步读取指定用户的配置值。
+
+        :param username: 用户名
+        :param key: 配置键名
+        :return: 配置值，不存在时返回 None
+        """
+        return self._values.get((username, key))
+
+
+def _make_query(records: list[_StubSubscribeRecord]) -> SubscriptionQueryService:
+    """
+    构造绑定内存仓储桩的订阅查询服务。
+
+    :param records: 预置订阅记录列表
+    :return: 订阅查询服务实例
+    """
+    repo: Any = _StubSubscriptionRepo(records)
+    return SubscriptionQueryService(repo, async_repository=repo)
+
+
+def _make_user(name: str = "admin", *, is_superuser: bool = True, identity: Optional[str] = None) -> Any:
+    """
+    构造用于端点测试的轻量用户主体。
+
+    :param name: 用户名
+    :param is_superuser: 是否为超级用户
+    :param identity: 可选稳定归属身份
+    :return: 轻量用户对象
+    """
+    return SimpleNamespace(name=name, is_superuser=is_superuser, notification_identity=identity)
+
+
+@pytest.mark.asyncio
+async def test_read_subscribe_page_filters_searches_sorts_and_paginates() -> None:
+    """
+    订阅分页接口应在服务端完成全量筛选、搜索、排序后再切片，并返回精确总数与各类型计数。
+    """
+    records = [
+        _StubSubscribeRecord(
+            id=1,
+            name="沙丘",
+            type="电影",
+            state="R",
+            date="2026-01-01 10:00:00",
+            last_update="2026-01-05 10:00:00",
+            year="2021",
+            best_version=1,
+        ),
+        _StubSubscribeRecord(
+            id=2,
+            name="三体",
+            type="电视剧",
+            state="R",
+            date="2026-01-03 10:00:00",
+            last_update="2026-01-02 10:00:00",
+            total_episode=10,
+            lack_episode=2,
+        ),
+        _StubSubscribeRecord(
+            id=3,
+            name="辐射",
+            type="电视剧",
+            state="S",
+            date="2026-01-04 10:00:00",
+            last_update="2026-01-08 10:00:00",
+            total_episode=8,
+            lack_episode=8,
+            keyword="Fallout",
+        ),
+        _StubSubscribeRecord(
+            id=4,
+            name="黑镜",
+            type="电视剧",
+            state="R",
+            date="2026-01-02 10:00:00",
+            last_update="2026-01-09 10:00:00",
+            total_episode=6,
+            lack_episode=6,
+        ),
+        _StubSubscribeRecord(
+            id=5,
+            name="夜曲专辑",
+            type="音乐",
+            state="P",
+            date="2026-01-05 10:00:00",
+            music_type="album",
+            total_tracks=10,
+            downloaded_tracks=["t1", "t2", "t3"],
+        ),
+    ]
+    query = _make_query(records)
+    admin = _make_user("admin", is_superuser=True)
+    status_service: Any = SimpleNamespace()
+
+    # 按剧集缺集倒序分页，每页 2 条
+    page1 = await read_subscribe_page(
+        query=query,
+        status_service=status_service,
+        current_user=admin,
+        page=1,
+        count=2,
+        mtype="电视剧",
+        sort_by="lack_episode",
+    )
+    assert [item.id for item in page1.items] == [3, 4]
+    assert page1.total == 3
+    assert page1.has_more is True
+    assert page1.type_counts.all == 5
+    assert page1.type_counts.movie == 1
+    assert page1.type_counts.tv == 3
+    assert page1.type_counts.music == 1
+
+    page2 = await read_subscribe_page(
+        query=query,
+        status_service=status_service,
+        current_user=admin,
+        page=2,
+        count=2,
+        mtype="电视剧",
+        sort_by="lack_episode",
+    )
+    assert [item.id for item in page2.items] == [2]
+    assert page2.has_more is False
+
+    # 服务端关键词搜索可命中自定义搜索词（忽略大小写）
+    searched = await read_subscribe_page(
+        query=query,
+        status_service=status_service,
+        current_user=admin,
+        page=1,
+        count=24,
+        keyword="fallout",
+    )
+    assert [item.id for item in searched.items] == [3]
+    assert searched.total == 1
+
+    # 状态筛选支持 subscribing、not_started、paused、pending、best_version、active
+    subscribing = await read_subscribe_page(
+        query=query,
+        status_service=status_service,
+        current_user=admin,
+        mtype="电视剧",
+        status="subscribing",
+    )
+    assert [item.id for item in subscribing.items] == [2]
+
+    not_started = await read_subscribe_page(
+        query=query,
+        status_service=status_service,
+        current_user=admin,
+        mtype="电视剧",
+        status="not_started",
+    )
+    assert [item.id for item in not_started.items] == [4]
+
+    best_version = await read_subscribe_page(
+        query=query,
+        status_service=status_service,
+        current_user=admin,
+        status="best_version",
+    )
+    assert [item.id for item in best_version.items] == [1]
+
+    paused = await read_subscribe_page(
+        query=query,
+        status_service=status_service,
+        current_user=admin,
+        status="paused",
+    )
+    assert [item.id for item in paused.items] == [3]
+
+    pending = await read_subscribe_page(
+        query=query,
+        status_service=status_service,
+        current_user=admin,
+        status="pending",
+    )
+    assert [item.id for item in pending.items] == [5]
+
+    active = await read_subscribe_page(
+        query=query,
+        status_service=status_service,
+        current_user=admin,
+        status="active",
+    )
+    assert {item.id for item in active.items} == {1, 2, 4, 5}
+
+
+@pytest.mark.asyncio
+async def test_read_subscribe_page_supports_custom_order_and_progress_sort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    自定义排序应读取用户排序配置并把未配置项按添加时间倒序排在后面，进度排序按完成比例降序。
+    """
+    records = [
+        _StubSubscribeRecord(
+            id=10,
+            name="B剧",
+            type="电视剧",
+            date="2026-01-01 00:00:00",
+            total_episode=10,
+            lack_episode=5,
+        ),
+        _StubSubscribeRecord(
+            id=11,
+            name="A剧",
+            type="电视剧",
+            date="2026-01-03 00:00:00",
+            total_episode=10,
+            lack_episode=1,
+        ),
+        _StubSubscribeRecord(
+            id=12,
+            name="C剧",
+            type="电视剧",
+            date="2026-01-02 00:00:00",
+            total_episode=10,
+            lack_episode=10,
+        ),
+    ]
+    user_config = _StubUserConfig({("admin", "SubscribeTvOrder"): [{"id": 12}, {"id": 10}]})
+    monkeypatch.setattr(
+        "app.api.endpoints.subscribe.get_configured_user_configuration",
+        lambda: user_config,
+    )
+    query = _make_query(records)
+    admin = _make_user("admin", is_superuser=True)
+    status_service: Any = SimpleNamespace()
+
+    custom_page = await read_subscribe_page(
+        query=query,
+        status_service=status_service,
+        current_user=admin,
+        page=1,
+        count=2,
+        mtype="电视剧",
+        sort_by="custom",
+    )
+    assert [item.id for item in custom_page.items] == [12, 10]
+    assert custom_page.has_more is True
+
+    custom_page2 = await read_subscribe_page(
+        query=query,
+        status_service=status_service,
+        current_user=admin,
+        page=2,
+        count=2,
+        mtype="电视剧",
+        sort_by="custom",
+    )
+    assert [item.id for item in custom_page2.items] == [11]
+
+    progress_page = await read_subscribe_page(
+        query=query,
+        status_service=status_service,
+        current_user=admin,
+        page=1,
+        count=10,
+        mtype="电视剧",
+        sort_by="progress",
+    )
+    assert [item.id for item in progress_page.items] == [11, 10, 12]
+
+    name_page = await read_subscribe_page(
+        query=query,
+        status_service=status_service,
+        current_user=admin,
+        page=1,
+        count=10,
+        mtype="电视剧",
+        sort_by="name",
+    )
+    assert [item.id for item in name_page.items] == [11, 10, 12]
+
+
+@pytest.mark.asyncio
+async def test_read_subscribes_supports_server_query_and_total_header() -> None:
+    """
+    原有 ``GET /subscribe/`` 传入服务端搜索/排序参数时应返回匹配页并在响应头写入精确总数。
+    """
+    records = [
+        _StubSubscribeRecord(id=1, name="星际穿越", type="电影", username="alice", date="2026-01-01 00:00:00"),
+        _StubSubscribeRecord(id=2, name="星际迷航", type="电影", username="alice", date="2026-01-03 00:00:00"),
+        _StubSubscribeRecord(id=3, name="星际牛仔", type="电视剧", username="bob", date="2026-01-05 00:00:00"),
+    ]
+    query = _make_query(records)
+    alice = _make_user("alice", is_superuser=False)
+    response = Response()
+
+    items = await read_subscribes(
+        response=response,
+        query=query,
+        status_service=cast(Any, SimpleNamespace()),
+        current_user=alice,
+        page=1,
+        count=1,
+        mtype="电影",
+        keyword="星际",
+        sort_by="date",
+    )
+    assert isinstance(items[0], SubscribeSchema)
+    assert [item.id for item in items] == [2]
+    assert response.headers[COLLECTION_TOTAL_HEADER] == "2"
