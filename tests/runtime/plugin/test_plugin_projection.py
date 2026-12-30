@@ -307,12 +307,29 @@ def test_projection_exposes_remote_bundle_hash_for_source_and_virtual_instances(
     remotes = {item["id"]: item for item in projection.remotes()}
     first_hash = remotes["Demo"]["bundle_hash"]
     assert len(first_hash) == 12
+    assert remotes["Demo"]["url"] == f"/api/v1/plugin/file/demo/dist/assets/remoteEntry.js?v=2.0.0&b={first_hash}"
     assert remotes["DemoClone"]["bundle_hash"] == first_hash
+    assert (
+        remotes["DemoClone"]["url"]
+        == f"/api/v1/plugin/file/democlone/dist/assets/remoteEntry.js?v=2.0.0&b={first_hash}"
+    )
 
     entry_file.write_text("export const version = 2;\n", encoding="utf-8")
-    updated_hash = projection.remotes("Demo")[0]["bundle_hash"]
+    updated_remote = projection.remotes("Demo")[0]
+    updated_hash = updated_remote["bundle_hash"]
     assert len(updated_hash) == 12
     assert updated_hash != first_hash
+    assert updated_remote["url"] == f"/api/v1/plugin/file/demo/dist/assets/remoteEntry.js?v=2.0.0&b={updated_hash}"
+
+    unversioned_projection = PluginProjection(
+        {"Demo": _Plugin(get_render_mode=lambda: ("vue", "dist/assets"))},
+        remote_entry_factory=lambda plugin_id, path: f"/api/v1/plugin/file/{plugin_id.lower()}/{path}/remoteEntry.js",
+        plugins_root=tmp_path,
+    )
+    assert (
+        unversioned_projection.remotes("Demo")[0]["url"]
+        == f"/api/v1/plugin/file/demo/dist/assets/remoteEntry.js?b={updated_hash}"
+    )
 
 
 @pytest.mark.parametrize(

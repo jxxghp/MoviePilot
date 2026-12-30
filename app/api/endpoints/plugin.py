@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import hashlib
 import mimetypes
 from typing import Annotated, Any, Dict, List, Mapping, Optional, cast
 from urllib.parse import urlsplit
@@ -840,6 +841,47 @@ def reset_plugin(
     return _SchemaResponse(success=result.success, message=result.message)
 
 
+# 联邦入口摘要校验的最大文件字节数上限，避免非预期大文件被整块读入内存计算哈希
+_MAX_REMOTE_ENTRY_HASH_BYTES = 1024 * 1024
+
+
+async def _is_immutable_plugin_static_file(
+    plugin_file_path: AsyncPath,
+    stat_size: int,
+    current_version: Any,
+    requested_version: Optional[str],
+    requested_bundle_hash: Optional[str],
+) -> bool:
+    """
+    判断插件静态文件请求是否满足长期不可变私有缓存条件。
+
+    普通静态资源按当前插件版本匹配放行长期缓存，不读取文件内容；``remoteEntry.js`` 携带
+    ``b`` 摘要参数时，额外核对入口文件的短 SHA-256 摘要，防止同版本重构建或文件同步中途写入过期强缓存。
+
+    :param plugin_file_path: 已解析到源插件目录下的目标文件路径
+    :param stat_size: 目标文件的字节大小
+    :param current_version: 运行态插件当前版本号，未声明时为 None
+    :param requested_version: 请求查询参数 ``v``，未携带时为 None
+    :param requested_bundle_hash: 请求查询参数 ``b``，未携带时为 None
+    :return: 可下发 ``immutable`` 缓存头时返回 True，否则返回 False
+    """
+    version_matches = bool(
+        requested_version and current_version and requested_version == str(current_version)
+    )
+    if requested_bundle_hash is None:
+        return version_matches
+    if current_version and not version_matches:
+        return False
+    if (
+        not requested_bundle_hash
+        or plugin_file_path.name != "remoteEntry.js"
+        or stat_size > _MAX_REMOTE_ENTRY_HASH_BYTES
+    ):
+        return False
+    digest = hashlib.sha256(await plugin_file_path.read_bytes()).hexdigest()[:12]
+    return digest == requested_bundle_hash
+
+
 @router.get(
     "/file/{plugin_id}/{filepath:path}",
     summary="获取插件静态文件",
@@ -909,13 +951,18 @@ async def plugin_static_file(
     elif suffix == ".css" and not guessed_response_type:
         response_type = "text/css"
 
-    version = request.query_params.get("v")
-    current_version = manager.get_plugin_attr(runtime_id, "plugin_version")
-    versioned = bool(version and current_version and version == str(current_version))
-    cache_control = "private, max-age=31536000, immutable" if versioned else "private, no-cache"
+    stat_result = await plugin_file_path.stat()
+    is_immutable = await _is_immutable_plugin_static_file(
+        plugin_file_path=plugin_file_path,
+        stat_size=stat_result.st_size,
+        current_version=manager.get_plugin_attr(runtime_id, "plugin_version"),
+        requested_version=request.query_params.get("v"),
+        requested_bundle_hash=request.query_params.get("b"),
+    )
+    cache_control = "private, max-age=31536000, immutable" if is_immutable else "private, no-cache"
     response = FileResponse(
         str(plugin_file_path),
-        stat_result=await plugin_file_path.stat(),
+        stat_result=stat_result,
         media_type=response_type,
         headers={"Cache-Control": cache_control},
         filename=plugin_file_path.name,
