@@ -65,6 +65,41 @@ def test_unaligned_offset_and_keyword_pagination(server: TrimeMedia) -> None:
     assert not result.items and result.has_more and result.next_start_index == 3
 
 
+def test_series_and_season_parent_browse(server: TrimeMedia) -> None:
+    """
+    剧集父节点返回分季卡片，季父节点返回分集卡片。
+
+    :param server: 模拟飞牛客户端
+    """
+    season = fnapi.Item(guid="season-1", type=fnapi.Type.SEASON, title="第 1 季", season_number=1)
+    server._api.season_list.return_value = [season]
+    page = server.browse_items(parent_id="show")
+    assert [card.item_id for card in page.items] == ["season-1"]
+    assert page.items[0].item_type == "Season"
+
+    server._api.season_list.return_value = []
+    episode = fnapi.Item(
+        guid="episode-1", type=fnapi.Type.EPISODE, title="第 1 集", season_number=1, episode_number=1
+    )
+    server._api.episode_list.return_value = [episode]
+    page = server.browse_items(parent_id="season-1")
+    assert [card.item_id for card in page.items] == ["episode-1"]
+    assert page.items[0].item_type == "Episode"
+
+
+def test_browse_without_library_lists_all_media(server: TrimeMedia) -> None:
+    """
+    未指定媒体库与父节点时省略祖先条件，返回全部媒体库下的电影与剧集。
+
+    :param server: 模拟飞牛客户端
+    """
+    movie = fnapi.Item(guid="movie-1", type=fnapi.Type.MOVIE, title="电影")
+    server._api.item_list.return_value = [movie]
+    page = server.browse_items()
+    assert [card.item_id for card in page.items] == ["movie-1"]
+    server._api.item_list.assert_called_with(types=[fnapi.Type.MOVIE, fnapi.Type.TV], page=1, page_size=30)
+
+
 def test_stream_session_uses_only_internal_origin(server: TrimeMedia) -> None:
     """
     文件清单中的播放网址不能接收凭据，原始流地址也不能带访问令牌。
