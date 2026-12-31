@@ -1005,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 12109,
-  "edge_sha256": "3ebac606be7462ef0d1956abf15cd4a3cf5b96baf8b9d243a7d89d55e8ec7ba1",
+  "edge_count": 12120,
+  "edge_sha256": "8ba967cc52c2e424a6f85e8ed5d7798196880ed460f56363d6ed50d64bf6fbd0",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -9328,6 +9328,7 @@
     "app.modules.indexer -> app.modules.indexer.rss",
     "app.modules.indexer -> app.modules.indexer.spider",
     "app.modules.indexer -> app.modules.indexer.spider.colapt",
+    "app.modules.indexer -> app.modules.indexer.spider.digitalcore",
     "app.modules.indexer -> app.modules.indexer.spider.fluxtorrent",
     "app.modules.indexer -> app.modules.indexer.spider.haidan",
     "app.modules.indexer -> app.modules.indexer.spider.hdarea",
@@ -9669,6 +9670,16 @@
     "app.modules.indexer.spider.colapt -> app.schemas",
     "app.modules.indexer.spider.colapt -> app.schemas.exception",
     "app.modules.indexer.spider.colapt -> app.schemas.types",
+    "app.modules.indexer.spider.digitalcore -> app.adapters",
+    "app.modules.indexer.spider.digitalcore -> app.adapters.network",
+    "app.modules.indexer.spider.digitalcore -> app.adapters.network.http",
+    "app.modules.indexer.spider.digitalcore -> app.domain",
+    "app.modules.indexer.spider.digitalcore -> app.domain.site",
+    "app.modules.indexer.spider.digitalcore -> app.runtime",
+    "app.modules.indexer.spider.digitalcore -> app.runtime.settings",
+    "app.modules.indexer.spider.digitalcore -> app.schemas",
+    "app.modules.indexer.spider.digitalcore -> app.schemas.exception",
+    "app.modules.indexer.spider.digitalcore -> app.schemas.types",
     "app.modules.indexer.spider.fluxtorrent -> app.adapters",
     "app.modules.indexer.spider.fluxtorrent -> app.adapters.network",
     "app.modules.indexer.spider.fluxtorrent -> app.adapters.network.http",
@@ -13118,7 +13129,7 @@
     "app.workflow.storage -> app.schemas.file",
     "app.workflow.storage -> app.schemas.workflow"
   ],
-  "module_count": 1341,
+  "module_count": 1342,
   "modules": [
     "app",
     "app.adapters",
@@ -14065,6 +14076,7 @@
     "app.modules.indexer.rss",
     "app.modules.indexer.spider",
     "app.modules.indexer.spider.colapt",
+    "app.modules.indexer.spider.digitalcore",
     "app.modules.indexer.spider.fluxtorrent",
     "app.modules.indexer.spider.haidan",
     "app.modules.indexer.spider.hdarea",

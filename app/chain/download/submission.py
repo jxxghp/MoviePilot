@@ -30,7 +30,7 @@ from app.application.download.admission import (
     verify_download_authorization,
 )
 from app.application.history import get_download_owner, scoped_download_owner
-from app.application.site.protocol import is_expiring_download_url, torrent_resource_identity
+from app.application.site.protocol import is_expiring_download_url, site_domain, torrent_resource_identity
 
 # 站点资源包在启动时加载，静态检查环境可能无法解析其实现。
 from app.application.site.sites import SitesHelper  # pylint: disable=import-error,no-name-in-module
@@ -572,21 +572,48 @@ class _DownloadResourceOwner(_DownloadOwnerBase):
             enriched.site_ua = site.ua
         return enriched
 
+    @classmethod
+    def _site_api_key_request(cls, url: str, site_id: Optional[int]) -> dict[str, Any]:
+        """
+        只按已启用站点的资源模板构造认证取种请求，不接受候选自带的请求头、参数或跳转选项。
+
+        :param url: 仅含公开数字种子 ID 的原始地址
+        :param site_id: 搜索候选所属的已保存站点 ID
+        :return: 仅在本次请求中使用的认证 GET 参数
+        :raises ValueError: 当前站点、凭据或资源声明与地址不匹配
+        """
+        origin = cls._credential_origin(url)
+        if not site_id or not origin or origin[0] != "https":
+            raise ValueError("缺少有效的取种站点或 HTTPS 地址")
+        indexer = SitesHelper().get_indexer(site_domain(url)) or {}
+        key = str(indexer.get("apikey") or "").strip()
+        if (indexer.get("id") != site_id or not indexer.get("is_active") or not key
+                or cls._credential_origin(indexer.get("domain")) != origin):
+            raise ValueError("请检查取种站点和 API Key")
+        template = str(indexer.get("api_key_download_url") or "")
+        prefix, marker, suffix = template.partition("{id}")
+        if not marker or not re.fullmatch(re.escape(prefix) + r"[1-9][0-9]*" + re.escape(suffix), url):
+            raise ValueError("取种地址与站点资源声明不匹配")
+        return {
+            "method": "get", "auth": "site_api_key", "allow_redirects": False, "proxy": indexer.get("proxy"),
+            "header": {"X-API-KEY": key, "Accept": "application/x-bittorrent"},
+        }
+
     def _resolve_indirect_download_url(
             self,
             url: str,
             ua: Optional[str] = None,
             cookie: Optional[str] = None,
             site_id: Optional[int] = None,
-    ) -> str:
+    ) -> Union[str, bytes]:
         """
-        解析索引器编码的换票请求，并返回可信来源的临时下载地址。
+        执行索引器下载配方，区分直接返回的种子和需要再次请求的下载地址。
 
         :param url: 索引器编码的换票地址与请求参数
         :param ua: 本次换票使用的用户代理
         :param cookie: 换票协议允许时附带的站点 Cookie
         :param site_id: 原始资源的站点 ID，用于共享流控额度
-        :return: 临时下载地址；失败原因通过异常交回种子准备流程
+        :return: 待校验的原始种子字节、临时下载地址或磁力链接
         :raises RateLimitExceededException: 站点限流，保留原始提示供通知和冷却记录使用
         :raises ValueError: 配方、换票响应或下载地址无效，错误使用“换票失败”分类
         """
@@ -604,6 +631,8 @@ class _DownloadResourceOwner(_DownloadOwnerBase):
             raise ValueError("换票失败：无法解析请求编码") from err
         if not isinstance(request_params, dict):
             raise ValueError("换票失败：请求参数格式无效")
+        if request_params.get("auth") == "site_api_key":
+            request_params = self._site_api_key_request(request_url, site_id)
         original_cookie = cookie
         if not request_params.get("cookie"):
             cookie = None
@@ -637,6 +666,7 @@ class _DownloadResourceOwner(_DownloadOwnerBase):
                 headers=headers,
                 proxies=proxies,
                 params=params,
+                allow_redirects=request_params.get("allow_redirects", True),
             )
         else:
             post_options = {key: request_params[name] for name, key in
@@ -657,18 +687,28 @@ class _DownloadResourceOwner(_DownloadOwnerBase):
                 _close_download_response(response)
 
     def _indirect_download_response(self, response: Optional[DownloadResponsePort], request_params: Dict[str, Any],
-                                    site: dict[str, object], cookie: Optional[str] = None) -> str:
+                                    site: dict[str, object], cookie: Optional[str] = None) -> Union[str, bytes]:
         """
-        在响应关闭前统一交给 Module 解释新旧配方；限流由共享冷却负责。
+        在响应关闭前保留二进制种子，其他响应继续交给索引模块解释换票结果。
 
         :param response: 尚未关闭的原始换票响应，None 表示连接失败
         :param request_params: 索引器编码的换票协议及结果字段
         :param site: 原始站点的不含凭据流控配置
         :param cookie: 换票协议筛选前的 Cookie，仅用于错误脱敏和是否发送的诊断
-        :return: 适配器解释并通过格式校验的下载地址
+        :return: 待校验的原始种子字节，或适配器解释并通过格式校验的下载地址
         :raises ValueError: 适配器拒绝响应、能力不可用或没有有效地址，保留脱敏后的响应摘要
         :raises RateLimitExceededException: 任一协议返回明确限流
         """
+        # 站点可能把种子标成通用附件。先看 bencode 字典前缀，完整文件清单由种子解析器校验。
+        if response is not None and response.status_code == 200 and response.content.startswith(b"d"):
+            return response.content
+        if request_params.get("auth") == "site_api_key":
+            if error := torrent_rate_limit_error(response):
+                error = self._redact_indirect_download_error(error, request_params, cookie)
+                defer_site_request(site, error)
+                raise RateLimitExceededException(error)
+            status = f"HTTP {response.status_code}" if response is not None else "未收到响应"
+            raise ValueError(f"取种接口未返回种子文件（{status}）")
         try:
             payload = response.json() if response is not None else None
         except ValueError:
@@ -855,7 +895,7 @@ class _DownloadResourceOwner(_DownloadOwnerBase):
         indirect_download = torrent.enclosure.startswith("[")
         if indirect_download:
             try:
-                torrent_url = self._resolve_indirect_download_url(
+                resolved = self._resolve_indirect_download_url(
                     url=torrent.enclosure,
                     ua=torrent.site_ua,
                     cookie=site_cookie,
@@ -866,6 +906,13 @@ class _DownloadResourceOwner(_DownloadOwnerBase):
             except ValueError as err:
                 reason = str(err)
                 return None, "", [], reason if reason.startswith("换票失败：") else f"换票失败：{reason}"
+            if isinstance(resolved, bytes):
+                # 直接返回的文件可能绑定当前账号，公开配方不能充当其缓存凭据。
+                folder, entries = TorrentHelper().get_fileinfo_from_torrent_content(resolved)
+                if not entries:
+                    return None, "", [], "换票失败：接口未返回有效种子文件"
+                return resolved, folder, entries, ""
+            torrent_url = resolved
             # 涉及解析地址的不使用Cookie下载种子，否则MT会出错
             site_cookie = None
         else:
