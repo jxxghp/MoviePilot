@@ -2580,10 +2580,16 @@ def test_storage_forced_metadata_refresh_updates_relations(stored_library: Simpl
 def test_u115_uses_signing_agent_for_local_index_and_playback(stored_library: SimpleNamespace,
                                                             monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    模拟拒收错误 UA 的 115 CDN，验证 NFO 入库、浏览器 Range 播放和失败时保留已提交索引。
+    模拟拒收错误 UA 的 115 CDN，验证只读 NFO 建库、按需取图、Range 播放和失败保留。
+
+    :param stored_library: 同路径的隔离网盘
+    :param monkeypatch: 记录签链和上游请求
     """
+    from io import BytesIO
+
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
+    from PIL import Image
 
     from app.adapters import mediastream
     from app.adapters.network.http import RequestUtils
@@ -2593,6 +2599,9 @@ def test_u115_uses_signing_agent_for_local_index_and_playback(stored_library: Si
 
     state = stored_library
     folder = state.folders["cloud-b"]
+    image = BytesIO()
+    Image.effect_noise((1400, 2100), 40).convert("RGB").save(image, format="JPEG", quality=95)
+    state.data[folder.storage][state.root / "poster.jpg"] = image.getvalue()
     agent = "W115Storage/2.0"
     provider = object.__new__(U115Pan)
     provider._request_utils = RequestUtils()
@@ -2644,6 +2653,38 @@ def test_u115_uses_signing_agent_for_local_index_and_playback(stored_library: Si
         app.dependency_overrides[dependency] = lambda: user
     with TestClient(app, base_url="http://testserver/api/v1/mediaserver/") as client:
         manifest = client.get("stream-info", params={"server": library.SERVER, "itemid": film.item_id}).json()["data"]
+        assert {req[0] for req in upstream_requests} == {"Film.nfo", "tvshow.nfo"}
+        assert "secret" not in str(manifest) and "private-pickcode" not in str(manifest)
+        poster = "http://testserver" + film.poster
+        card = poster + "&poster_width=512"
+        result = client.get(card)
+        assert result.status_code == 200 and result.headers["cache-control"] == "private, no-store"
+        assert Image.open(BytesIO(result.content)).width == 512
+        assert len(result.content) < len(image.getvalue())
+        assert upstream_requests[-1] == ("poster.jpg", None, {"User-Agent": agent})
+        count = len(upstream_requests)
+        monkeypatch.setattr(files, "_artwork_cache", files._RenderedMedia())
+        assert client.get(card).content == result.content and len(upstream_requests) == count
+        user.sub = 100
+        assert client.get(card).status_code == 404 and len(upstream_requests) == count
+        user.sub = 8
+        assert client.get(poster).content == image.getvalue()
+        partial = client.get(card, headers={"Range": "bytes=1-7"})
+        assert partial.status_code == 206 and partial.content == image.getvalue()[1:8]
+        # 模拟同路径被同尺寸的另一对象替换，不能继续命中旧文件的缩略图。
+        get_item = state.reader.get_file_item_strict
+
+        def changed(storage, path):
+            """保留时间和长度，只替换网盘的对象编号。"""
+            item = get_item(storage, path)
+            if item and item.name == "poster.jpg":
+                item.fileid = "replaced-object"
+            return item
+
+        monkeypatch.setattr(state.reader, "get_file_item_strict", changed)
+        count = len(upstream_requests)
+        assert client.get(card).status_code == 200 and len(upstream_requests) == count + 1
+        assert client.get(card).status_code == 200 and len(upstream_requests) == count + 1
         response = client.get(manifest["content_url"], headers={"Range": "bytes=1-7", "User-Agent": "Browser fixture"})
         assert response.status_code == 206
         assert response.content == state.data[folder.storage][state.root / "Film.mp4"][1:8]
@@ -3707,10 +3748,17 @@ def test_worker_cloud_reader_and_offline_group(stored_library: SimpleNamespace, 
     网盘复用宿主会话，描述文件由独立进程解析。同组合并库掉线时两库都保留旧数据。
     """
     state = stored_library
+    state.reader.get_file_stream_url = Mock(wraps=state.reader.get_file_stream_url)
+    state.reader.open_file_stream = Mock(wraps=state.reader.open_file_stream)
+    for storage in ("cloud-b", "cloud-c"):
+        state.data[storage][state.root / "poster.jpg"] = bytes(200000)
+        state.data[storage][state.root / "Film.strm"] = b"https://example.invalid/never-read"
     state.config.write_text(json.dumps([dict(id=key, name=key, root=str(state.root), storage=key,
                                             storage_type=kind, merge_group="group", users=[7])
                                        for key, kind in (("cloud-b", "u115"), ("cloud-c", "alipan"))]))
     assert state.chain.sync_local("cloud-b") == (3, 0)
+    for fetch in (state.reader.get_file_stream_url, state.reader.open_file_stream):
+        assert {call.args[0].name for call in fetch.call_args_list} == {"Film.nfo", "tvshow.nfo"}
     with state.sessions() as db:
         assert {row.title for row in db.query(MediaServerItem)} == {"cloud-b", "cloud-c", "Serie"}
     previous = state.chain.media_server_repository.local_generations()

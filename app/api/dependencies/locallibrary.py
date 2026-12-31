@@ -122,13 +122,35 @@ async def member_candidates(user: TokenPayload, ids: set[str], titles: set[str])
     return await ThreadHelper().run(read)
 
 
-def _storage_resource(request: Request, folder: files.LocalFolder, path: Path) -> StreamingResponse:
-    """从当前授权目录精确解析文件并代理原始内容，任何存储异常均不回退宿主机同名路径。"""
+def _poster_response(data: bytes) -> StreamingResponse:
+    """
+    仅为本次已授权的请求返回缩略图，避免浏览器绕过后续权限检查。
+
+    :param data: 已验证的 JPEG 数据
+    :return: 禁止共享缓存的图片响应
+    """
+    return StreamingResponse(iter((data,)), media_type="image/jpeg",
+                             headers={"Content-Length": str(len(data)), "Cache-Control": "private, no-store"})
+
+
+def _storage_resource(request: Request, folder: files.LocalFolder, path: Path, *,
+                      poster_width: int | None = None) -> StreamingResponse:
+    """
+    仅在请求图片时尝试按档取图，媒体和附件沿用授权代理，不回退宿主机同名路径。
+
+    :param request: 当前已授权的资源请求
+    :param folder: 已选定的分库
+    :param path: 索引内的资源路径
+    :param poster_width: 海报、剧照或背景图的可选缩略图宽度
+    :return: 缩略图或原始内容
+    """
     try:
         directory = folder.remote
         if directory is None:
             raise OSError
         item = directory.get(path)
+        if poster_width and (data := files.poster_image(folder, path, poster_width, remote_item=item)):
+            return _poster_response(data)
         return storage_stream_response(
             directory.reader(), item, request.headers.get("range"), head_only=request.method == "HEAD",
             hosts=lambda: _configured_stream_hosts([], [storage_account(directory.storage, directory.kind)]),
@@ -395,15 +417,17 @@ class LocalStream:
                 asset, roots = self.view.backdrop_art.get(item_id), self.view.backdrop_folders
             else:
                 asset, roots = self.view.thumb_art.get(item_id), self.view.thumb_folders
+            if not asset:
+                raise HTTPException(404, "无海报")
+            folder = roots[item_id]
             width = request.query_params.get("poster_width")
-            if (asset and width in ("512", "768", "1280") and request.method == "GET"
-                    and "range" not in request.headers):
-                if data := files.poster_image(roots[item_id], asset, int(width)):
-                    return StreamingResponse(iter((data,)), media_type="image/jpeg",
-                                             headers={"Content-Length": str(len(data)), "Cache-Control": "private, no-store"})
-            if asset and roots[item_id].storage != "local":
-                return _storage_resource(request, roots[item_id], asset)
-            if not asset or not files.contained(roots[item_id].root, asset):
+            size = int(width) if (width in ("512", "768", "1280") and request.method == "GET"
+                                  and "range" not in request.headers) else None
+            if folder.storage != "local":
+                return _storage_resource(request, folder, asset, poster_width=size)
+            if size and (data := files.poster_image(folder, asset, size)):
+                return _poster_response(data)
+            if not files.contained(folder.root, asset):
                 raise HTTPException(404, "无海报")
             return _file_stream_response(asset, request.headers.get("range"))
         path, source = self.view.select(item_id, request.query_params.get("media_source_id"))

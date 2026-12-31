@@ -844,20 +844,40 @@ def _poster_key(folder: LocalFolder, path: Path, revision: tuple[object, ...]) -
     return identity(folder.root_key(), str(path.relative_to(folder.root)), revision)
 
 
-def _poster_source(folder: LocalFolder, path: Path) -> tuple[tuple[object, ...], Callable[[], bytes]] | None:
+def _poster_revision(directory: StorageDirectory, item: FileItem) -> tuple[object, ...] | None:
+    """
+    网盘缩略图按实例、文件编号、修改版本及大小隔离，临时下载地址不参与索引或缓存。
+
+    :param directory: 当前分库授权的存储目录
+    :param item: 已由存储驱动严格查询的文件
+    :return: 可安全复用的图片版本，缺少文件标识或修改时间时直接沿用原图
+    """
+    if directory.kind == "smb":
+        return _share_revision(directory, item)
+    if not item.fileid or not item.size or not (item.modify_time_ns or item.modify_time):
+        return None
+    account = storage_account(directory.storage, directory.kind)
+    return directory.storage, str(directory.root), identity(account.model_dump_json()), _file_stamp(item)
+
+
+def _poster_source(
+    folder: LocalFolder, path: Path, remote_item: FileItem | None = None,
+) -> tuple[tuple[object, ...], Callable[[], bytes]] | None:
     """
     每次取图先复核源文件身份。只有缓存未命中时才打开文件，并检查读取期间的变化。
 
     :param folder: 已授权分库
     :param path: 图片路径
+    :param remote_item: 当前取流请求已经严格核验的远端文件，避免回退原图时重复查询
     :return: 文件身份和受限读取函数，无法确认身份时返回 None
     """
     remote = folder.remote
     if remote:
-        if remote.kind != "smb":
+        item = remote_item or remote.get(path)
+        if (item.storage != remote.storage or item.type != "file" or Path(item.path or "") != path
+                or not path.is_relative_to(remote.root) or not validate_storage_path(path)):
             return None
-        item = remote.get(path)
-        shared = _share_revision(remote, item)
+        shared = _poster_revision(remote, item)
         if not shared or not 128 * 1024 <= (item.size or 0) <= _COVER_BYTES:
             return None
 
@@ -866,7 +886,7 @@ def _poster_source(folder: LocalFolder, path: Path) -> tuple[tuple[object, ...],
             一次读取所有档位共用的共享源文件。
             """
             data = remote.read_small(item, item.size or 0)
-            return data if _share_revision(remote, remote.get(path)) == shared else b""
+            return data if _poster_revision(remote, remote.get(path)) == shared else b""
 
         return shared, read_shared
     if not contained(folder.root, path):
@@ -887,19 +907,20 @@ def _poster_source(folder: LocalFolder, path: Path) -> tuple[tuple[object, ...],
     return stamp, read_local
 
 
-def poster_image(folder: LocalFolder, path: Path, width: int) -> bytes | None:
+def poster_image(folder: LocalFolder, path: Path, width: int, *, remote_item: FileItem | None = None) -> bytes | None:
     """
     先查当前源版本的本机缩略图，未就绪时按需补齐；无收益时由调用方直接流式返回原图。
 
     :param folder: 当前成员已授权的图片分库
     :param path: 从卡片索引解析的图片路径
     :param width: 固定的像素档位
+    :param remote_item: 本次请求已确认的远端文件，仅在网盘或 SMB 浏览时传入
     :return: 可直接返回的图片内容，无法处理时回退原有取流逻辑
     """
     if width not in (512, 768, 1280) or path.suffix.lower() not in (".jpg", ".jpeg"):
         return None
     try:
-        source = _poster_source(folder, path)
+        source = _poster_source(folder, path, remote_item)
         if not source:
             return None
         revision, read = source
