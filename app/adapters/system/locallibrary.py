@@ -2832,6 +2832,25 @@ def _chapter_record(source_id: str, path: Path) -> dict[str, Any]:
     return {}
 
 
+# 片尾识别与离线章节去重共用标题，避免把「片尾结束」或片头字幕当成正片结束。
+_CREDITS_TITLES = frozenset({
+    "credits", "end credits", "ending", "ending credits", "closing credits", "ed", "outro", "片尾", "片尾曲", "片尾字幕",
+})
+
+
+def credits_start_ms(source: MediaServerMediaSource) -> int:
+    """
+    只取所选版本后半段明确命名的片尾，保留片尾后的彩蛋。
+
+    :param source: 已合并内封章节和离线检测结果的播放版本
+    :return: 最早的有效片尾起点，单位为毫秒，零表示未识别
+    """
+    duration = source.duration_ms or 0
+    return min((chapter.start_ms for chapter in source.chapters
+                if not chapter.preview_only and duration // 2 <= chapter.start_ms < duration
+                and chapter.title.strip().casefold() in _CREDITS_TITLES), default=0)
+
+
 def apply_detected_chapters(path: Path, original: MediaServerMediaSource) -> None:
     """
     将重复片段检测结果转换为各端已支持的命名章节，优先保留片源已有边界和片尾彩蛋。
@@ -2848,7 +2867,7 @@ def apply_detected_chapters(path: Path, original: MediaServerMediaSource) -> Non
     names = {chapter.title.strip().casefold() for chapter in original.chapters}
     kinds = (
         ("intro", "片头", {"opening", "intro", "op", "opening credits", "片头", "片头曲", "片頭"}),
-        ("credits", "片尾", {"credits", "end credits", "ending", "ending credits", "ed", "outro", "片尾", "片尾曲", "片尾字幕"}),
+        ("credits", "片尾", _CREDITS_TITLES),
     )
     for key, title, aliases in kinds:
         window = _window(raw.get(key), original.duration_ms, key == "intro")

@@ -178,6 +178,97 @@ def test_progress_separates_family_and_rejects_stale_events(home):
     assert library.LocalLibrary(home.user).require(item.item_id).played
 
 
+@pytest.mark.parametrize(("state", "credits", "boundary"), [
+    ("playing", 85_000, 85_000),
+    ("paused", 96_000, 96_000),
+    ("stopped", 0, 90_000),
+])
+def test_video_completion_updates_episode_counts_and_resume(
+    home: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, state: str, credits: int, boundary: int,
+) -> None:
+    """
+    在片尾起点前后经真实接口核对续播、分季、整剧与首页卡片。彩蛋和退出回调不能重新建立断点。
+
+    :param home: 两季各有一集的成员媒体库
+    :param monkeypatch: 隔离当前版本的探测结果
+    :param state: 首次抵达片尾的上报类型
+    :param credits: 内封片尾章节的毫秒起点，零表示没有有效标记
+    :param boundary: 本次预计标记已看的毫秒位置
+    """
+    chapters = [{"start_time": "1", "tags": {"title": "Credits"}},
+                {"start_time": "80", "tags": {"title": "片尾结束"}}]
+    if credits:
+        chapters.append({"start_time": str(credits / 1000), "tags": {"title": " End Credits "}})
+    monkeypatch.setattr(files, "_probe", lambda *_: {"format": {"duration": "100"}, "chapters": chapters})
+    episode = next(row for row in library.LocalLibrary(home.user).items.values() if row.item_type == "Episode")
+    client = home.client
+    server = {"server": library.SERVER}
+    query = dict(server, itemid=episode.item_id)
+    stream = client.get("stream-info", params=query).json()["data"]
+    assert stream["completion_position_ms"] == boundary
+    event = dict(server, item_id=episode.item_id, media_source_id=stream["media_source_id"],
+                 play_session_id=stream["play_session_id"])
+    before = dict(event, seq=1, position_ms=boundary - 1, state="playing")
+    assert client.post("progress", json=before).json()["data"]["reported"]
+    assert [row["item_id"] for row in client.get("playing", params=server).json()["data"]] == [episode.item_id]
+    assert client.get("detail", params=dict(server, itemid=episode.series_id)).json()["data"]["unplayed_count"] == 2
+
+    reached = dict(event, seq=2, position_ms=boundary, state=state)
+    assert client.post("progress", json=reached).json()["data"]["reported"]
+    assert client.get("playing", params=server).json()["data"] == []
+    assert client.get("detail", params=query).json()["data"]["played"]
+    for key, remaining in ((episode.season_id, 0), (episode.series_id, 1)):
+        parent = client.get("detail", params=dict(server, itemid=key)).json()["data"]
+        assert (parent["unplayed_count"], parent["played"]) == (remaining, remaining == 0)
+    latest = mediaserver.latest(library.SERVER, userinfo=home.user, favorite_service=None)
+    assert next(row for row in latest if row.item_id == episode.series_id).unplayed_count == 1
+    page = client.get("browse", params=server).json()["data"]
+    assert next(row for row in page["items"] if row["item_id"] == episode.series_id)["unplayed_count"] == 1
+    assert not client.post("progress", json=before).json()["data"]["reported"]
+    if state != "stopped":
+        for seq, action, position in ((3, "playing", 98_000), (4, "paused", 20_000), (5, "stopped", 0)):
+            report = dict(event, seq=seq, state=action, position_ms=position)
+            assert client.post("progress", json=report).json()["data"]["reported"]
+    assert client.get("playing", params=server).json()["data"] == []
+    assert client.get("stream-info", params=query).json()["data"]["resume_position_ms"] == 0
+    assert client.get("detail", params=query).json()["data"]["played"]
+    home.user.sub, home.user.username = 2, "second"
+    assert client.get("detail", params=dict(server, itemid=episode.series_id)).json()["data"]["unplayed_count"] == 2
+
+
+def test_completion_follows_selected_version_and_new_playback(home: SimpleNamespace,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    不同剪辑不共用片尾。新会话可从头重看，时长未知时等播放器补报后再判断。
+
+    :param home: 含两个视频版本的成员媒体库
+    :param monkeypatch: 单独指定各版时长和章节
+    """
+    view = library.LocalLibrary(home.user)
+    movie = view.home(1, item_type="Movie")[0]
+    original, other, *_ = view.detail(movie.item_id).media_sources
+    original.duration_ms = 100_000
+    original.chapters = [library.media.MediaServerChapter(start_ms=80_000, title="片尾曲")]
+    other.duration_ms = None
+    monkeypatch.setattr(files, "source", lambda _path, key: original if key == original.id else other)
+    query = dict(itemid=movie.item_id, server=library.SERVER)
+    stream = home.client.get("stream-info", params=dict(query, media_source_id=original.id + "_720")).json()["data"]
+    assert stream["completion_position_ms"] == 80_000
+    event = dict(server=library.SERVER, item_id=movie.item_id, position_ms=80_000, seq=1,
+                 play_session_id=stream["play_session_id"])
+    assert home.client.post("progress", json=event).json()["data"]["reported"]
+    assert view.history.read(movie.item_id)["played"]
+    stream = home.client.get("stream-info", params=dict(query, media_source_id=other.id)).json()["data"]
+    assert "completion_position_ms" not in stream and not stream["resume_position_ms"]
+    event.update(play_session_id=stream["play_session_id"], position_ms=95_000)
+    assert home.client.post("progress", json=event).json()["data"]["reported"]
+    assert library.LocalLibrary(home.user).home(1, resume=True)[0].item_id == movie.item_id
+    event.update(seq=2, duration_ms=100_000)
+    assert home.client.post("progress", json=event).json()["data"]["reported"]
+    assert not localwatch.watch_order(view.history.read(movie.item_id))[1]
+    assert not library.LocalLibrary(home.user).home(1, resume=True)
+
+
 def test_compatibility_stream_is_private_and_time_bounded(home):
     """
     转换播放列表不回显查询凭据，每个片段重新检查当前成员。
@@ -729,6 +820,13 @@ def test_authorized_audio_stream_and_lyrics(home, monkeypatch) -> None:
     params = {"server": library.SERVER, "itemid": item.item_id}
     info = home.client.get("stream-info", params=params).json()["data"]
     assert info["media_type"] == "audio" and not info["danmaku_enabled"] and not info["subtitles"]
+    assert "completion_position_ms" not in info
+    event = dict(server=library.SERVER, item_id=item.item_id, play_session_id=info["play_session_id"],
+                 position_ms=17_900, duration_ms=18_100)
+    assert home.client.post("progress", json=event).json()["data"]["reported"]
+    assert not view.history.read(item.item_id)["played"]
+    assert home.client.post("progress", json=dict(event, state="stopped")).json()["data"]["reported"]
+    assert view.history.read(item.item_id)["played"]
     assert home.client.get(info["content_url"], headers={"Range": "bytes=0-2"}).content == b"sam"
     assert home.client.get(info["lyrics_url"]).text == "[00:01.00]test"
     monkeypatch.setattr(settings, "MUSIC_ENABLE", False)

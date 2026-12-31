@@ -34,6 +34,7 @@ from app.adapters.system.readonlystorage import StorageDirectory, storage_accoun
 from app.api.principal import ApiPrincipal
 from app.application.danmaku import is_danmaku_enabled
 from app.application.localrefresh import local_scan_status, managed_local_scan, request_local_scan, stop_local_scan
+from app.application.localwatch import video_completion_ms
 from app.application.mediaserver import MediaServerItemUnavailable, get_builtin_media_config, media_library_scope
 from app.application.mediaserverfavorite import MediaServerFavoriteRecord
 from app.application.playbackcontrol import (
@@ -266,12 +267,16 @@ class LocalStream:
             chapter.image_url = str(request.url_for("mediaserver_chapter_image").include_query_params(**query, index=index))
         parsed_year = int(str(item.year)) if item.year is not None and str(item.year).isdigit() else None
         parsed_tmdb_id = str(item.tmdb_id) if item.tmdb_id is not None and str(item.tmdb_id).isdigit() else None
+        credits_ms = 0 if audio else files.credits_start_ms(source)
         return media.MediaServerStreamInfo(
             item_id=item_id, server=SERVER, server_type=_TYPE, title=item.title, file_name="stream.m3u8" if source.container == "hls" else path.name,
             file_size=source.size, media_source_id=source.id, duration_ms=source.duration_ms,
             resume_position_ms=item.resume_position_ms,
-            play_session_id=self.view.history.begin(item_id, source.id, lease.context.session_id) if lease
-            else self.view.history.begin(item_id, source.id),
+            completion_position_ms=None if audio else video_completion_ms(source.duration_ms, credits_ms),
+            play_session_id=self.view.history.begin(
+                item_id, source.id, lease.context.session_id if lease else None,
+                duration_ms=source.duration_ms, credits_ms=credits_ms, audio=audio,
+            ),
             playback_lease=media.MediaServerPlaybackLease(state=lease.state, remaining_ms=lease.remaining_ms,
                                                            reason=lease.reason) if lease else None,
             playback_routes=[media.MediaServerPlaybackRoute(kind="mp_proxy", url=url, requires_same_origin_auth=True)],

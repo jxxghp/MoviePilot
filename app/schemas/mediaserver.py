@@ -460,6 +460,10 @@ class MediaServerStreamInfo(BaseModel):
         description="当前媒体服务器对该用户的有效进度同步模式：session、userdata、scrobble 或 none",
     )
     resume_position_ms: Optional[int] = Field(default=None, description="服务端记录的断点续播位置（毫秒）")
+    completion_position_ms: Optional[int] = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="本地视频首次达到此位置时应及时上报进度，单位为毫秒，未知时省略",
+    )
     duration_ms: Optional[int] = Field(default=None, description="媒体总时长（毫秒）")
     danmaku_enabled: bool = Field(default=False, description="当前实例是否已启用弹幕代理服务")
     series_name: Optional[str] = Field(default=None, description="所属剧集标题（电视剧/动漫单集）")

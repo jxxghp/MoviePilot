@@ -6,7 +6,7 @@ import time
 import uuid
 from collections.abc import Iterable
 from threading import RLock
-from typing import Any, Protocol
+from typing import Any, Optional, Protocol
 
 from app.application.security.userconfig import (
     LOCAL_WATCH_KEY_PREFIX as WATCH_PREFIX,
@@ -16,6 +16,21 @@ from app.schemas.common import JsonData
 from app.schemas.mediaserver import MediaServerProgressReportRequest
 
 _LOCK = RLock()
+
+
+def video_completion_ms(duration_ms: Optional[int], credits_ms: int) -> Optional[int]:
+    """
+    按当前版本的片尾章节判定已看。没有片尾时取总时长的 90%，向上取整到毫秒。
+
+    :param duration_ms: 版本或播放器提供的时长，单位为毫秒
+    :param credits_ms: 已核实的片尾起点，零表示没有标记
+    :return: 首个视为已看的位置，时长未知时不推测
+    """
+    if not duration_ms or duration_ms <= 0:
+        return None
+    if type(credits_ms) is int and 0 < credits_ms < duration_ms:
+        return credits_ms
+    return (duration_ms * 9 + 9) // 10
 
 
 def watch_order(value: JsonData) -> tuple[int, bool]:
@@ -150,19 +165,26 @@ class WatchHistory:
             return None
         return _repository.recent(self.username, after, limit) if self.username else []
 
-    def begin(self, item_id: str, source_id: str, session_id: str | None = None) -> str:
+    def begin(self, item_id: str, source_id: str, session_id: str | None = None, *,
+              duration_ms: Optional[int] = None, credits_ms: int = 0, audio: bool = False) -> str:
         """
         新设备取得播放权时继承已有位置，并使此前的会话不能覆盖新断点。
 
         :param item_id: 媒体条目标识
         :param source_id: 本次的媒体版本
         :param session_id: 已获宿主批准的受控会话标识
+        :param duration_ms: 当前版本的探测时长，供未携带时长的进度上报使用
+        :param credits_ms: 当前版本的片尾起点，单位为毫秒，零表示无标记
+        :param audio: 音频沿用停止播放时的完成规则
         :return: 播放会话标识
         """
         session = session_id or uuid.uuid4().hex
         with _LOCK:
             previous = self.read(item_id)
-            previous.update(session=session, source=source_id, seq=-1, stopped=False)
+            if duration_ms or previous.get("source") not in (None, source_id):
+                previous["duration"] = duration_ms or 0
+            previous.update(session=session, source=source_id, seq=-1, stopped=False,
+                            credits_ms=credits_ms, audio=audio, session_completed=False)
             self._store(item_id, previous)
         return session
 
@@ -201,6 +223,7 @@ class WatchHistory:
     def report(self, report: MediaServerProgressReportRequest) -> bool:
         """
         拒绝跨版本、旧设备、乱序和结束后的心跳。首次零位置回调保留服务端断点。
+        视频进入片尾时同时标记已看并清除续播位置，停止事件才结束会话。
 
         :param report: 当前用户的定位或播放事件
         :return: 是否接受本次写入
@@ -219,7 +242,13 @@ class WatchHistory:
                 self._store(report.item_id, record)
                 return True
             stopped = report.state == "stopped"
-            played = bool(stopped and duration and position >= duration * 0.95)
+            if record.get("audio") is True:
+                played = bool(stopped and duration and position >= duration * 0.95)
+            else:
+                boundary = video_completion_ms(duration, record.get("credits_ms", 0))
+                # 同一会话仍可播放彩蛋。回退、暂停或退出时的归零不能让已看条目重新进入续播。
+                played = record.get("session_completed") is True or (boundary is not None and position >= boundary)
+                record["session_completed"] = played
             record.update(position=0 if played else position, duration=duration, played=played,
                           stopped=stopped, updated=time.time_ns())
             if report.seq is not None:

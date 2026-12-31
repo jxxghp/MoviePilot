@@ -313,6 +313,11 @@ counts afterward. This REST route does not add a gateway or provider action.
 
 ## Web playback
 
+For local video, `stream-info` may include `completion_position_ms`. Report the
+actual position on reaching that point, keeping the playback session open for
+the credits. After the server accepts the update, refresh continue watching and
+the season and series counts for the current account.
+
 For external video, the Web player can request `stream-info` with `web_playback=1`.
 Use the optional same-origin `compatible_url` for adaptive HLS when the browser
 cannot play the original. Keep the original server, source and session for progress
