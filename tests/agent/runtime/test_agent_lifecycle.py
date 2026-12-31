@@ -20,6 +20,7 @@ from app.agent.orchestrator import (  # pylint: disable=no-name-in-module
     AgentManagerUnavailableError,
 )
 from app.agent.tools.base import reopen_blocking_executors
+from app.application import localrefresh
 from app.application import query as query_application
 from app.application.messaging.agent import (
     create_web_agent_background_task,
@@ -233,6 +234,8 @@ async def test_agent_initialization_failure_does_not_stop_module_startup(
     monkeypatch.setattr(modules_initializer, "start_frontend", start_frontend)
     monkeypatch.setattr(modules_initializer, "check_auth", check_auth)
     monkeypatch.setattr(query_application, "_configured_data_query_service", None)
+    # 隔离启动时注册的本地刷新队列，避免关闭已有队列或让后续离线命令误用后台扫描。
+    monkeypatch.setattr(localrefresh, "_queue", None)
 
     try:
         runtime = await modules_initializer.init_modules()
@@ -250,6 +253,7 @@ async def test_agent_initialization_failure_does_not_stop_module_startup(
             == []
         )
     finally:
+        localrefresh.configure_local_refresh(None)
         await modules_initializer.stop_database_runtime()
 
     manager.initialize.assert_awaited_once_with()
