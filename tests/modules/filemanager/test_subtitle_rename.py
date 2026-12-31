@@ -55,3 +55,23 @@ def test_traditional_chinese_subtitle_can_be_marked_as_default() -> None:
     """
     renamed = _rename_subtitle("24.Hours.S02E01.繁体中文", default_sub="zh-tw")
     assert renamed.name == "24 Hours.2001.S02E01.[tmdbid=14064].default.zh-tw.srt"
+
+
+@pytest.mark.usefixtures("_restore_subtitle_setting")
+@pytest.mark.parametrize(
+    ("sub_name", "default_sub", "expected_tag"),
+    [
+        ("Example.Show.S01E03.eng.srt", "zh-cn", ".eng"),
+        ("Example.Show.S01E03.en.srt", "zh-cn", ".eng"),
+        ("Example.Show.S01E03.en.srt", "eng", ".default.eng"),
+        ("Example.Show.S01E03.English.srt", "zh-cn", ".eng"),
+        ("Mieux.en.France.S01E03.srt", "eng", ""),
+        ("Example.Show.S01E03.zh.en.srt", "zh-cn", ".default.chi.zh-cn"),
+    ],
+)
+def test_english_subtitle_tag_before_extension(sub_name: str, default_sub: str, expected_tag: str) -> None:
+    """
+    扩展名前的 en/english 标记应与 eng 等价；片名中的 en 不视为语言标记，中文标记仍优先。
+    """
+    renamed = _rename_subtitle(sub_name, default_sub=default_sub)
+    assert renamed.name == f"24 Hours.2001.S02E01.[tmdbid=14064]{expected_tag}.srt"
