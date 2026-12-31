@@ -331,15 +331,111 @@ def test_detected_chapter_bounds_and_precedence(video, monkeypatch):
     assert not files._chapter_record("bad", path)
 
 
-def test_smb_input_seeks_and_closes(video, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_smb_input_wakes_idle_reader(video, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    没有后续定位请求时，由结束信号唤醒回环读者并释放句柄，不依赖短超时轮询。
+
+    :param video: 测试文件路径与隔离命令桩
+    :param monkeypatch: 绑定测试共享并观察真实等待结果
+    """
+    from io import BytesIO
+    from select import select
+    from threading import Event
+    from types import SimpleNamespace
+
+    from app.adapters.system import mediainput, readonlystorage
+    from app.schemas.file import FileItem
+    from app.schemas.system import StorageConf
+
+    path, _ = video
+    handle = BytesIO(b"test")
+    item = FileItem(storage="nas", path=str(path), name=path.name, size=4, type="file")
+    reader = SimpleNamespace(get_file_item_strict=lambda *_: item, open_file_stream=lambda _: (handle, 4))
+    monkeypatch.setattr(readonlystorage, "_accounts", lambda: [StorageConf(id="nas", type="smb")])
+    monkeypatch.setattr(readonlystorage, "_reader", lambda: reader)
+    waiting = Event()
+    signals = []
+
+    def observe(inputs, outputs, errors):
+        """
+        不额外连接监听端口，仅为测试失败设置截止时间。
+        """
+        waiting.set()
+        ready = select(inputs, outputs, errors, 3)
+        signals.extend(ready[0])
+        return ready
+
+    monkeypatch.setattr(mediainput, "select", SimpleNamespace(select=observe))
+    directory = readonlystorage.StorageDirectory("nas", "smb", path.parent)
+    with mediainput.smb_input(directory, path):
+        assert waiting.wait(3)
+    assert handle.closed and len(signals) == 1 and signals[0].fileno() == -1
+
+
+def test_smb_input_seek_interrupts_slow_receiver(video, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    旧请求只消费一个字节后停止读取，新的片尾定位仍须完成且不能预读整份文件。
+
+    :param video: 测试文件路径与隔离命令桩
+    :param monkeypatch: 注入只读共享流
+    """
+    from contextlib import closing
+    from http.client import HTTPConnection
+    from io import BytesIO
+    from socket import SO_RCVBUF, SOL_SOCKET
+    from types import SimpleNamespace
+    from urllib.parse import urlsplit
+
+    from app.adapters.system import readonlystorage
+    from app.adapters.system.mediainput import smb_input
+    from app.schemas.file import FileItem
+    from app.schemas.system import StorageConf
+
+    path, _ = video
+    size = 8 * 1024 * 1024
+    handle = BytesIO(b"A" * (size - 3) + b"end")
+    positions = []
+
+    def seek(offset):
+        """
+        记录新请求定位前的读取位置，不用固定休眠推测背压。
+        """
+        positions.append(handle.tell())
+        return handle.seek(offset)
+
+    stream = SimpleNamespace(read=handle.read, seek=seek, close=handle.close)
+    item = FileItem(storage="nas", path=str(path), name=path.name, size=size, type="file")
+    reader = SimpleNamespace(get_file_item_strict=lambda *_: item, open_file_stream=lambda _: (stream, size))
+    monkeypatch.setattr(readonlystorage, "_accounts", lambda: [StorageConf(id="nas", type="smb")])
+    monkeypatch.setattr(readonlystorage, "_reader", lambda: reader)
+    directory = readonlystorage.StorageDirectory("nas", "smb", path.parent)
+    with smb_input(directory, path) as url:
+        target = urlsplit(url)
+        with closing(HTTPConnection(target.hostname, target.port, timeout=3)) as slow:
+            slow.connect()
+            slow.sock.setsockopt(SOL_SOCKET, SO_RCVBUF, 16 * 1024)
+            slow.request("GET", target.path)
+            with slow.getresponse() as first:
+                assert first.status == 200 and first.read(1) == b"A"
+                with closing(HTTPConnection(target.hostname, target.port, timeout=3)) as jump:
+                    jump.request("GET", target.path, headers={"Range": f"bytes={size-3}-"})
+                    with jump.getresponse() as last:
+                        assert last.status == 206 and last.read() == b"end"
+    assert positions[0] == 0 and 0 < positions[1] < size and handle.closed
+
+
+@pytest.mark.parametrize("can_tune", [True, False])
+def test_smb_input_seeks_and_closes(video, monkeypatch: pytest.MonkeyPatch, can_tune: bool) -> None:
     """
     只通过临时回环地址访问已确认的共享文件，验证跳转、片尾、错误路径及异常退出清理。
 
     :param video: 与共享文件同名的宿主文件和命令桩
     :param monkeypatch: 隔离存储实例与共享句柄
+    :param can_tune: 操作系统是否允许调整回环发送缓冲
     """
     from http.client import HTTPConnection
     from io import BytesIO
+    from socket import SO_SNDBUF, SOL_SOCKET, socket
     from types import SimpleNamespace
     from urllib.parse import urlsplit
 
@@ -349,6 +445,20 @@ def test_smb_input_seeks_and_closes(video, monkeypatch: pytest.MonkeyPatch) -> N
     from app.schemas.system import StorageConf
 
     path, runner = video
+    options = []
+    original = socket.setsockopt
+
+    def configure(connection, level, option, value, *args):
+        """
+        模拟系统不支持调整发送缓冲，同时保留真实回环连接和其他套接字选项。
+        """
+        if level == SOL_SOCKET and option == SO_SNDBUF:
+            options.append(value)
+            if not can_tune:
+                raise OSError("系统保留默认发送缓冲")
+        return original(connection, level, option, value, *args)
+
+    monkeypatch.setattr(socket, "setsockopt", configure)
     handle = BytesIO(b"0123456789")
     directory = readonlystorage.StorageDirectory("nas", "smb", path.parent)
     item = FileItem(storage="nas", path=str(path), name=path.name, size=10, type="file")
@@ -369,6 +479,7 @@ def test_smb_input_seeks_and_closes(video, monkeypatch: pytest.MonkeyPatch) -> N
                 assert response.read() == expected
         client.close()
         raise ValueError("退出")
+    assert options == [16 * 1024, 16 * 1024]
     assert handle.closed
     runner.side_effect = subprocess.TimeoutExpired("ffmpeg", 45)
     with pytest.raises(subprocess.TimeoutExpired):
