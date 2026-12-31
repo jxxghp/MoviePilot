@@ -145,12 +145,15 @@ async def _accessible_subscription_ids(
     current_user: ApiPrincipal,
 ) -> Optional[set[int]]:
     """
-    返回普通用户可访问订阅 ID；超级用户以 None 表示不限制。
+    只读取当前账号的订阅编号，保留管理员不限制范围的语义。
+
+    :param query: 请求内的订阅查询服务
+    :param current_user: 当前已认证账号
+    :return: 成员授权编号集合，管理员返回 None
     """
     if current_user.is_superuser:
         return None
-    subscribes = await query.list_public(current_user.name, **_owner_scope(current_user))
-    return {item.id for item in subscribes if item.id is not None}
+    return await query.owned_ids(current_user.name, **_owner_scope(current_user))
 
 
 @router.get(
