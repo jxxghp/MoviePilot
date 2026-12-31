@@ -374,3 +374,35 @@ def test_smb_input_seeks_and_closes(video, monkeypatch: pytest.MonkeyPatch) -> N
         files.render(path, 60, "720", remote=directory)
     command = runner.call_args.args[0]
     assert str(path) not in command and command[command.index("-protocol_whitelist") + 1] == "http,tcp"
+
+
+def test_card_poster_dimensions_and_revision(tmp_path, monkeypatch):
+    """
+    大海报请求仅在版本不变时复用，文件改写、旧客户端、软链接和小图片保持原取流逻辑。
+
+    :param tmp_path: 隔离的本地分库
+    :param monkeypatch: 统计解码次数
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    root = tmp_path.resolve()
+    folder = files.LocalFolder(id="test", name="海报", root=root)
+    source = root / "poster.jpg"
+    image = Image.effect_noise((1400, 2100), 45).convert("RGB")
+    image.save(source, quality=90)
+    resize = Mock(wraps=files._resize_poster)
+    monkeypatch.setattr(files, "_resize_poster", resize)
+    result = files.poster_image(folder, source, 768)
+    assert result and len(result) < source.stat().st_size
+    assert Image.open(BytesIO(result)).size == (768, 1152)
+    assert files.poster_image(folder, source, 768) == result and resize.call_count == 1
+    image.save(source, quality=87)
+    assert files.poster_image(folder, source, 768) != result and resize.call_count == 2
+    link = root / "link.jpg"
+    link.symlink_to(source)
+    assert files.poster_image(folder, link, 768) is None
+    assert files.poster_image(folder, source, 22) is None
+    source.write_bytes(b"small")
+    assert files.poster_image(folder, source, 768) is None

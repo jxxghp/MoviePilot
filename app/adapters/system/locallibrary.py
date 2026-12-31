@@ -95,10 +95,13 @@ class _RenderedMedia:
     复用已鉴权的同一文件版本及分片。只持有正在运行的少量任务和短期有界输出。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, byte_limit: int | None = None) -> None:
         """
         初始化状态锁、在途任务和按访问顺序回收的数据缓存。
+
+        :param byte_limit: 独立用途的字节上限，未指定时使用转码限制
         """
+        self._byte_limit = byte_limit
         self._lock = Lock()
         self._running: dict[tuple[object, ...], Future[bytes]] = {}
         self._cache: OrderedDict[tuple[object, ...], tuple[float, bytes]] = OrderedDict()
@@ -150,9 +153,10 @@ class _RenderedMedia:
         """
         同时限制缓存条目数与字节数，单部影片的长序列不能挤占无限内存。
         """
-        if len(data) > _RENDER_BYTES:
+        limit = self._byte_limit or _RENDER_BYTES
+        if len(data) > limit:
             return
-        while self._cache and (len(self._cache) >= 24 or self._bytes + len(data) > _RENDER_BYTES):
+        while self._cache and (len(self._cache) >= 24 or self._bytes + len(data) > limit):
             self._bytes -= len(self._cache.popitem(last=False)[1][1])
         self._cache[key] = time.monotonic() + 20, data
         self._bytes += len(data)
@@ -702,6 +706,103 @@ def _file_stamp(item: FileItem) -> _Stamp:
     modified = item.modify_time_ns or int((item.modify_time or 0) * 1_000_000_000)
     return (int(identity(item.storage, item.drive_id)[:15], 16), int(identity(item.fileid or item.path)[:15], 16),
             modified, item.change_time_ns or 0, item.size or 0)
+
+
+# 缩略图与转码分开计费。最多同时处理两张，繁忙时沿用原图路径。
+_artwork_slots = BoundedSemaphore(2)
+_artwork_cache = _RenderedMedia(byte_limit=6 * 1024 * 1024)
+
+
+def _share_revision(directory: StorageDirectory, item: FileItem) -> tuple[object, ...] | None:
+    """
+    将已鉴权的 SMB 实例配置、分库根和精确文件版本绑定，不在缓存中持有连接信息。
+
+    :param directory: 已授权的根目录
+    :param item: 本次严格查询返回的文件
+    :return: 可供短期复用的身份，时间精度不足则禁用
+    """
+    if directory.kind != "smb" or not item.modify_time_ns or not item.change_time_ns or not item.size:
+        return None
+    account = storage_account(directory.storage, directory.kind)
+    return directory.storage, directory.root, identity(account.model_dump_json()), _file_stamp(item)
+
+
+def _resize_poster(data: bytes, width: int) -> bytes:
+    """
+    仅缩小普通 JPEG，保留色彩配置和显示方向。无收益、格式不符或解码失败均返回原始字节。
+
+    :param data: 已限制大小的源图
+    :param width: 卡片需要的像素宽度
+    :return: JPEG 缩略图或原图
+    """
+    from PIL import Image
+
+    try:
+        with Image.open(BytesIO(data), formats=("JPEG",)) as image:
+            if (image.mode != "RGB" or image.width <= width or image.width * image.height > 16_000_000
+                    or image.height > image.width * 3 or image.getexif().get(274, 1) != 1):
+                return data
+            profile = image.info.get("icc_profile")
+            image.thumbnail((width, width * 3), Image.Resampling.LANCZOS)
+            output = BytesIO()
+            image.save(output, format="JPEG", quality=94, subsampling=0, icc_profile=profile)
+            return output.getvalue() if output.tell() < len(data) else data
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return data
+
+
+def poster_image(folder: LocalFolder, path: Path, width: int) -> bytes | None:
+    """
+    卡片显式请求缩略图时核对当前文件。原画和不支持的存储仍由调用方走流式响应。
+
+    :param folder: 当前成员已授权的图片分库
+    :param path: 从卡片索引解析的图片路径
+    :param width: 固定的像素档位
+    :return: 可直接返回的图片内容，无法处理时回退原有取流逻辑
+    """
+    if width not in (512, 768, 1280) or path.suffix.lower() not in (".jpg", ".jpeg"):
+        return None
+    remote = folder.remote
+    if remote and remote.kind != "smb":
+        return None
+    if not _artwork_slots.acquire(blocking=False):
+        return None
+    try:
+        if remote:
+            item = remote.get(path)
+            size = item.size or 0
+            revision = _share_revision(remote, item)
+        else:
+            if not contained(folder.root, path):
+                return None
+            info = path.stat()
+            size = info.st_size
+            revision = _stamp(info)
+        if not revision or not 128 * 1024 <= size <= _COVER_BYTES:
+            return None
+
+        def load() -> bytes:
+            """
+            限长读取并再次确认文件版本，避免将更新中的数据缓存到旧版本。
+            """
+            if remote:
+                data = remote.read_small(item, size)
+                if _share_revision(remote, remote.get(path)) != revision:
+                    return b""
+            else:
+                with path.open("rb") as handle:
+                    data = handle.read(size + 1)
+                    if len(data) != size or _stamp(os.fstat(handle.fileno())) != revision:
+                        return b""
+            if not data.startswith(bytes.fromhex("ffd8ff")):
+                return b""
+            return _resize_poster(data, width)
+
+        return _artwork_cache.run((folder.root_key(), path, revision, width), load) or None
+    except (OSError, ValueError):
+        return None
+    finally:
+        _artwork_slots.release()
 
 
 def _directory_entries(directory: Path, stamp: _Stamp, items: Iterable[FileItem], *,

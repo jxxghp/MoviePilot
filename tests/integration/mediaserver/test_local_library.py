@@ -892,3 +892,27 @@ def test_library_cover_lifecycle(home: SimpleNamespace, tmp_path: Path, monkeypa
     save(cover_data=encoded)
     save(action="remove")
     assert not list(config.glob("library-cover-*.jpg"))
+
+
+def test_local_poster_authorization_and_original_range(home):
+    """
+    缩略图命中也必须通过当前成员校验，原图和范围请求保持原文件字节。
+
+    :param home: 含本地媒体库和分库权限的客户端
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    poster = home.root / "A.2023.2160p-poster.jpg"
+    Image.effect_noise((980, 1440), 40).convert("RGB").save(poster, quality=90)
+    rows = home.client.get("browse", params={"server": library.SERVER}).json()["data"]["items"]
+    url = "http://testserver" + next(row["poster"] for row in rows if row["item_type"] == "Movie")
+    card = url + "&poster_width=512"
+    result = home.client.get(card)
+    assert result.status_code == 200 and Image.open(BytesIO(result.content)).width == 512
+    assert home.client.get(url).content == poster.read_bytes()
+    partial = home.client.get(card, headers={"Range": "bytes=0-511"})
+    assert partial.status_code == 206 and partial.content == poster.read_bytes()[:512]
+    home.user.sub = 3
+    assert home.client.get(card).status_code == 404

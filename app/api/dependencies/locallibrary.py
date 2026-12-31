@@ -312,6 +312,12 @@ class LocalStream:
                 asset, roots = self.view.backdrop_art.get(item_id), self.view.backdrop_folders
             else:
                 asset, roots = self.view.thumb_art.get(item_id), self.view.thumb_folders
+            width = request.query_params.get("poster_width")
+            if (asset and width in ("512", "768", "1280") and request.method == "GET"
+                    and "range" not in request.headers):
+                if data := files.poster_image(roots[item_id], asset, int(width)):
+                    return StreamingResponse(iter((data,)), media_type="image/jpeg",
+                                             headers={"Content-Length": str(len(data)), "Cache-Control": "private, no-store"})
             if asset and roots[item_id].storage != "local":
                 return _storage_resource(request, roots[item_id], asset)
             if not asset or not files.contained(roots[item_id].root, asset):
