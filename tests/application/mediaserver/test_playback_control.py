@@ -151,12 +151,12 @@ def test_admin_sdk_preserves_published_dependency_identity():
 @pytest.mark.parametrize(("superuser", "authorization_id"), [(False, None), (True, "delegated")])
 async def test_admin_sdk_denies_member_and_delegate_before_listing(superuser, authorization_id):
     """普通用户和代理凭据无法枚举家庭成员，即便代理的授权方是管理员。"""
-    from app.sdk.playback_admin import require_playback_admin
+    from app.sdk import playback_admin
 
     actor = SimpleNamespace(id=1, is_superuser=superuser, authorization_id=authorization_id)
     service = SimpleNamespace(list=AsyncMock())
     with pytest.raises(HTTPException) as denied:
-        await require_playback_admin(Response(), actor, service)
+        await playback_admin.require_playback_admin(Response(), actor, service)
     assert denied.value.status_code == 403
     service.list.assert_not_awaited()
 
@@ -164,7 +164,7 @@ async def test_admin_sdk_denies_member_and_delegate_before_listing(superuser, au
 @pytest.mark.asyncio
 async def test_admin_sdk_exposes_only_active_local_members_without_caching():
     """管理员仅获得有效的本地普通成员标识和名称，响应禁止缓存。"""
-    from app.sdk.playback_admin import PlaybackAdmin, require_playback_admin
+    from app.sdk import playback_admin
 
     actor = SimpleNamespace(id=1, name="管理员", account_type="local", is_active=True, is_superuser=True)
     users = [
@@ -175,7 +175,8 @@ async def test_admin_sdk_exposes_only_active_local_members_without_caching():
     ]
     service = SimpleNamespace(list=AsyncMock(return_value=users))
     response = Response()
-    assert await require_playback_admin(response, actor, service) == PlaybackAdmin(1, {2: "家庭成员"})
+    result = await playback_admin.require_playback_admin(response, actor, service)
+    assert result == playback_admin.PlaybackAdmin(1, {2: "家庭成员"})
     assert response.headers["Cache-Control"] == "private, no-store"
 
 
