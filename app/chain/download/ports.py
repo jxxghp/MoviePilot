@@ -58,6 +58,7 @@ class DownloadHttpPort(Protocol):
         timeout: Optional[int] = None,
         params: Optional[dict[str, Any]] = None,
         raise_exception: bool = False,
+        allow_redirects: bool = True,
     ) -> Optional[DownloadResponsePort]:
         """
         发送 GET 请求并保留无响应、失败响应与成功响应三态。
@@ -70,6 +71,7 @@ class DownloadHttpPort(Protocol):
         :param timeout: 请求超时秒数，None 时沿用客户端默认值
         :param params: 附加到 URL 的查询参数，None 表示不附加
         :param raise_exception: 是否将请求异常向调用方传播，默认转换为无响应结果
+        :param allow_redirects: 认证取种可关闭跳转，仅返回首次响应
         :return: 原始 HTTP 响应，包括非成功状态；未取得响应且不传播异常时为 None，调用方负责关闭
         """
         ...

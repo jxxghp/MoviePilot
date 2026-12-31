@@ -374,6 +374,7 @@ class _DownloadHttpAdapter:
         headers: Optional[dict[str, str]],
         proxies: Optional[dict[str, str]],
         timeout: Optional[int],
+        verify: bool = False,
     ) -> RequestUtils:
         """
         按下载链传入的代理、认证与超时参数构造一次请求。
@@ -390,7 +391,7 @@ class _DownloadHttpAdapter:
             "proxies": proxies,
             "timeout": timeout,
         }
-        return RequestUtils(**options)
+        return RequestUtils(verify=verify, **options)
 
     def get(
         self,
@@ -403,11 +404,18 @@ class _DownloadHttpAdapter:
         timeout: Optional[int] = None,
         params: Optional[dict[str, Any]] = None,
         raise_exception: bool = False,
+        allow_redirects: bool = True,
     ) -> Optional[DownloadResponsePort]:
         """
-        发送下载链 GET 请求并原样保留响应三态。
+        发送下载链 GET 请求。禁止跳转的认证请求校验 TLS 并原样交回首次响应。
         """
         try:
+            if not allow_redirects:
+                request = self._request(cookies=cookies, ua=ua, headers=headers, proxies=proxies, timeout=timeout,
+                                        verify=True)
+                return cast(Optional[DownloadResponsePort], request.get_res(
+                    url, params=params, allow_redirects=False, raise_exception=raise_exception,
+                ))
             return self._get_redirects(url, cookies=cookies, ua=ua, headers=headers, proxies=proxies,
                                        timeout=timeout, params=params, raise_exception=raise_exception)
         except ValueError:

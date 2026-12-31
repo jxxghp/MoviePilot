@@ -23,8 +23,10 @@ from app.chain.download.failure import DownloadFailureOwner
 from app.domain.context import Context, MediaInfo, TorrentInfo
 from app.domain.metainfo import MetaInfo
 from app.modules.indexer import IndexerModule
+from app.modules.indexer.spider.digitalcore import DigitalCoreSpider
 from app.runtime.rate import RequestRateLimiter
 from app.schemas.types import MediaType
+from app.startup.composition import network
 
 # 合成的换票接口、短效下载地址和单文件种子，不使用真实站点或账号。
 TICKET_URL = "https://api.tracker.example/token"
@@ -317,3 +319,117 @@ def test_direct_corrupt_torrent_keeps_resource_blacklist(boundary: SimpleNamespa
     assert boundary.helper.is_invalid(url)
     assert boundary.port.request.call_count == 3
     boundary.ticket.post.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["get", "post"])
+@pytest.mark.parametrize("mime", ["application/x-bittorrent", "application/octet-stream", "text/plain"])
+def test_recipe_accepts_direct_torrent_bytes(boundary: SimpleNamespace, method: str, mime: str) -> None:
+    """
+    GET、POST 直接返回种子时只请求一次，不依赖响应类型，也不解码二进制正文。
+    """
+    response = _response(CONTENT)
+    response.headers["Content-Type"] = mime
+    response.json = Mock(side_effect=AssertionError("种子不能当作 JSON"))
+    request = getattr(boundary.ticket, method)
+    request.return_value = response
+    boundary.torrent.enclosure = _ticket(method=method, allow_redirects=False)
+    assert boundary.chain.download_torrent(boundary.torrent) == (CONTENT, "", ["Series.mkv"])
+    request.assert_called_once()
+    assert request.call_args.kwargs["allow_redirects"] is False
+    boundary.chain.run_module.assert_not_called()
+    boundary.port.request.assert_not_called()
+    response.close.assert_called_once()
+
+
+@pytest.mark.parametrize("status,body", [(200, b"d4:info"), (403, CONTENT), (500, CONTENT), (200, b"<html>login")])
+def test_recipe_rejects_invalid_torrent_response(boundary: SimpleNamespace, status: int, body: bytes) -> None:
+    """
+    即使声称是种子，失败状态、登录页和截断内容也不能写入缓存或加入黑名单。
+    """
+    response = _response(body, status)
+    response.headers["Content-Type"] = "application/x-bittorrent"
+    boundary.ticket.post.return_value = response
+    errors = []
+    assert boundary.chain.download_torrent(boundary.torrent, on_failure=errors.append) == (None, "", [])
+    assert errors and errors[0].startswith("换票失败：")
+    boundary.port.request.assert_not_called()
+    boundary.helper.add_invalid.assert_not_called()
+    response.close.assert_called_once()
+    assert boundary.cache.get(boundary.chain._indirect_torrent_cache_key(boundary.torrent), region="torrents") is None
+
+
+@pytest.fixture
+def api_site(boundary: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """
+    用合成站点配置生成公开配方，并在取种时提供已轮换的认证信息。
+    """
+    site = {
+        "id": boundary.torrent.site, "domain": "https://digitalcore.club/", "is_active": True,
+        "api_key_download_url": "https://digitalcore.club/api/v1/torrents/download/{id}", "apikey": "old-key",
+    }
+    boundary.torrent.page_url = "https://digitalcore.club/torrent/39/"
+    boundary.torrent.enclosure = DigitalCoreSpider(site).get_download_url(39)
+    site["apikey"] = "current-key"
+    monkeypatch.setattr(submission, "SitesHelper", Mock(return_value=Mock(get_indexer=Mock(return_value=site))))
+    return site
+
+
+def test_direct_api_download_uses_current_key(boundary: SimpleNamespace, api_site: dict[str, Any]) -> None:
+    """
+    复用同一候选时按当前账号取种，不跟随跳转，不带 Cookie，不复用其他账号的文件。
+    """
+    for key in ("current-key", "rotated-key"):
+        api_site["apikey"] = key
+        response = _response(CONTENT)
+        boundary.ticket.get.return_value = response
+        assert boundary.chain.download_torrent(boundary.torrent) == (CONTENT, "", ["Series.mkv"])
+        request = boundary.ticket.get.call_args
+        assert request.args == ("https://digitalcore.club/api/v1/torrents/download/39",)
+        assert request.kwargs["headers"]["X-API-KEY"] == key
+        assert request.kwargs["allow_redirects"] is False and request.kwargs["cookies"] is None
+        response.close.assert_called_once()
+    assert boundary.ticket.get.call_count == 2
+    boundary.port.request.assert_not_called()
+
+
+@pytest.mark.parametrize("change", [
+    {"id": 99}, {"apikey": ""}, {"is_active": False}, {"domain": "https://other.example/"},
+    {"api_key_download_url": ""}, {"api_key_download_url": "https://digitalcore.club/other/{id}"},
+])
+def test_direct_api_download_requires_site_binding(boundary: SimpleNamespace, api_site: dict[str, Any], change: dict) -> None:
+    """
+    账号、来源或授权路径不匹配时，禁止发出请求。
+    """
+    api_site.update(change)
+    assert boundary.chain.download_torrent(boundary.torrent) == (None, "", [])
+    boundary.ticket.get.assert_not_called()
+    boundary.port.request.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [200, 302, 401, 429])
+def test_direct_api_download_never_follows_redirect_or_error_body(
+        boundary: SimpleNamespace, api_site: dict[str, Any], monkeypatch: pytest.MonkeyPatch, status: int,
+) -> None:
+    """
+    经真实传输适配器验证 TLS、禁跳转、错误脱敏和限流冷却，接口返回的文本不作为新地址。
+    """
+    response = _response(DOWNLOAD_URL.encode() if status == 200 else {"message": api_site["apikey"]}, status)
+    response.headers["Location"] = DOWNLOAD_URL
+    client = Mock(get_res=Mock(return_value=response))
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(network, "RequestUtils", factory)
+    monkeypatch.setattr(submission, "_download_ports_snapshot", lambda: (network._DownloadHttpAdapter(), Mock()))
+    errors = []
+    assert boundary.chain.download_torrent(boundary.torrent, on_failure=errors.append) == (None, "", [])
+    assert api_site["apikey"] not in errors[0]
+    if status == 429:
+        assert "流控" in errors[0]
+        assert boundary.chain.download_torrent(boundary.torrent) == (None, "", [])
+    else:
+        assert f"HTTP {status}" in errors[0]
+    factory.assert_called_once()
+    assert factory.call_args.kwargs["verify"] is True
+    client.get_res.assert_called_once()
+    assert client.get_res.call_args.kwargs["allow_redirects"] is False
+    response.close.assert_called_once()
+    boundary.port.request.assert_not_called()
