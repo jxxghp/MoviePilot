@@ -1005,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 12150,
-  "edge_sha256": "0cef0d9cbc9100ee7038baaffb69918603dd63de3531a336a31a99f59b20129b",
+  "edge_count": 12151,
+  "edge_sha256": "9d0a89e97683c2f620d2ce038ef9ede302f5ed4f085768208ce5dc107c898438",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -2613,6 +2613,7 @@
     "app.api.dependencies.locallibrary -> app.application",
     "app.api.dependencies.locallibrary -> app.application.danmaku",
     "app.api.dependencies.locallibrary -> app.application.localrefresh",
+    "app.api.dependencies.locallibrary -> app.application.localwatch",
     "app.api.dependencies.locallibrary -> app.application.mediaserver",
     "app.api.dependencies.locallibrary -> app.application.mediaserverfavorite",
     "app.api.dependencies.locallibrary -> app.application.playbackcontrol",
