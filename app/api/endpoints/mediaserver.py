@@ -2,6 +2,7 @@
 提供媒体服务器配置对应的媒体库、条目与播放信息查询接口。
 """
 
+from asyncio import sleep
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -55,6 +56,7 @@ from app.api.dependencies.locallibrary import (
     available,
     manage_libraries,
     member_candidates,
+    playback_denied,
 )
 from app.api.endpoints.storage import _ensure_manage_storage_item
 from app.api.principal import ApiPrincipal
@@ -70,6 +72,7 @@ from app.application.image import WallpaperHelper
 from app.application.mediaserver import (
     MEDIA_SERVER_EXISTENCE_QUERY,
     MediaServerBrowseIndexUnavailable,
+    MediaServerItemUnavailable,
     MediaServerQueryError,
     MediaServerQueryService,
     get_builtin_media_config,
@@ -94,6 +97,7 @@ from app.application.playback import (
     resolve_server_sync_mode,
     save_user_mediaserver_credential,
 )
+from app.application.playbackcontrol import PlaybackDenied, PlaybackSnapshot, local_playback
 from app.application.security.user import UserService
 from app.application.storage import StorageHelper, StorageModuleCallPolicy, StorageSnapshot, storage_module_invocation
 from app.application.subscription.cards import match_library_candidate
@@ -110,6 +114,7 @@ from app.schemas.common import ServiceClientInfo as _SchemaServiceClientInfo
 from app.schemas.context import MediaInfo as _SchemaMediaInfo
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.media import MediaStatusQuery, build_media_key, resolve_media_identity
+from app.schemas.mediaserver import LOCAL_MEDIA_SERVER, MediaServerPlaybackCommand, MediaServerPlaybackLease
 from app.schemas.mediaserver import MediaServerAccountBinding as _SchemaMediaServerAccountBinding
 from app.schemas.mediaserver import MediaServerAccountBindRequest as _SchemaMediaServerAccountBindRequest
 from app.schemas.mediaserver import MediaServerBrowseIndex as _SchemaMediaServerBrowseIndex
@@ -2613,6 +2618,63 @@ def _dispatch_progress_report(
         "needs_account_bind": False,
         "detail": None,
     }
+
+
+def _playback_receipt(snapshot: PlaybackSnapshot) -> _SchemaResponse[MediaServerPlaybackLease]:
+    """返回当前会话的有限控制信息，不回显成员或媒体数据。"""
+    return _SchemaResponse(success=True, data=MediaServerPlaybackLease(
+        state=snapshot.state, remaining_ms=snapshot.remaining_ms, reason=snapshot.reason,
+    ))
+
+
+def _playback_member(user: _SchemaTokenPayload) -> int:
+    """只允许直接登录的真实成员操作自己的播放会话。"""
+    if user.sub is None or user.agent_authorization_id or user.agent_channel or user.agent_channel_user:
+        raise playback_denied("请使用本地成员账号")
+    return user.sub
+
+
+@router.get("/playback/{session_id}", response_model=_SchemaResponse[MediaServerPlaybackLease],
+            summary="等待当前播放会话的停播指令")
+async def watch_playback(session_id: str, request: Request, response: Response,
+                         userinfo: _SchemaTokenPayload = Depends(verify_token)) -> _SchemaResponse[MediaServerPlaybackLease]:
+    """等待该会话终止，短时间内无变更则返回当前状态供客户端重新连接。"""
+    member_id = _playback_member(userinfo)
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        for _ in range(40):
+            snapshot = local_playback.status(session_id, member_id)
+            if snapshot.state == "stopped" or await request.is_disconnected():
+                return _playback_receipt(snapshot)
+            await sleep(0.25)
+        return _playback_receipt(local_playback.status(session_id, member_id))
+    except PlaybackDenied as exc:
+        raise playback_denied(str(exc)) from exc
+
+
+@router.post("/playback/{session_id}", response_model=_SchemaResponse[MediaServerPlaybackLease],
+             summary="提交在线播放控制")
+def update_playback(session_id: str, command: MediaServerPlaybackCommand, response: Response,
+                    userinfo: _SchemaTokenPayload = Depends(verify_token)) -> _SchemaResponse[MediaServerPlaybackLease]:
+    """续期、暂停、恢复或结束本次会话，观看断点补报不能调用此入口。"""
+    member_id = _playback_member(userinfo)
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        snapshot = local_playback.status(session_id, member_id)
+        if snapshot.state != "stopped" and command.sequence > snapshot.sequence and command.action in {"renew", "resume"}:
+            try:
+                access = LocalMediaAccess.resolve(userinfo, LOCAL_MEDIA_SERVER)
+                if access is None:
+                    raise MediaServerItemUnavailable("本地媒体库已关闭")
+                view = access.stream(snapshot.context.item_id).view
+                view.select(snapshot.context.item_id, snapshot.context.media_source_id)
+            except (HTTPException, MediaServerItemUnavailable):
+                local_playback.terminate(session_id, "此媒体的分库授权已失效")
+        return _playback_receipt(local_playback.update(
+            session_id, member_id, command.sequence, command.position_ms, command.action,
+        ))
+    except PlaybackDenied as exc:
+        raise playback_denied(str(exc)) from exc
 
 
 @router.post(

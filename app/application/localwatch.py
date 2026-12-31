@@ -150,15 +150,16 @@ class WatchHistory:
             return None
         return _repository.recent(self.username, after, limit) if self.username else []
 
-    def begin(self, item_id: str, source_id: str) -> str:
+    def begin(self, item_id: str, source_id: str, session_id: str | None = None) -> str:
         """
         新设备取得播放权时继承已有位置，并使此前的会话不能覆盖新断点。
 
         :param item_id: 媒体条目标识
         :param source_id: 本次的媒体版本
+        :param session_id: 已获宿主批准的受控会话标识
         :return: 播放会话标识
         """
-        session = uuid.uuid4().hex
+        session = session_id or uuid.uuid4().hex
         with _LOCK:
             previous = self.read(item_id)
             previous.update(session=session, source=source_id, seq=-1, stopped=False)

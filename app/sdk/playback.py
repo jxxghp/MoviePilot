@@ -10,7 +10,7 @@ __all__ = ["PlaybackContext", "PlaybackDecision", "PlaybackRequest", "PlaybackSn
 
 def configure_policy(owner: str, member_ids: Iterable[int],
                      authorize: Callable[[PlaybackRequest], PlaybackDecision]) -> None:
-    """替换插件的受控成员及策略。空成员列表表示显式移除该策略。"""
+    """以宿主管理的插件实例 ID 为 owner，替换受控成员及策略。空列表移除策略。"""
     local_playback.configure(owner, frozenset(member_ids), authorize)
 
 

@@ -341,6 +341,8 @@ SCHEMA_EXPORTS = {
     'MediaServerPerson': ('app.schemas.mediaserver', 'MediaServerPerson'),
     'MediaServerPlayData': ('app.schemas.mediaserver', 'MediaServerPlayData'),
     'MediaServerPlayItem': ('app.schemas.mediaserver', 'MediaServerPlayItem'),
+    'MediaServerPlaybackCommand': ('app.schemas.mediaserver', 'MediaServerPlaybackCommand'),
+    'MediaServerPlaybackLease': ('app.schemas.mediaserver', 'MediaServerPlaybackLease'),
     'MediaServerPlaybackRoute': ('app.schemas.mediaserver', 'MediaServerPlaybackRoute'),
     'MediaServerPlaybackRouteKind': ('app.schemas.mediaserver', 'MediaServerPlaybackRouteKind'),
     'MediaServerPlayedRequest': ('app.schemas.mediaserver', 'MediaServerPlayedRequest'),

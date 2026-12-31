@@ -322,6 +322,7 @@ async def uninstall_plugin_runtime(plugin_id: str) -> dict[str, Any]:
     """
     按现有卸载逻辑移除插件，并清理运行态注册与分组信息。
     """
+    from app.application.playbackcontrol import local_playback
     from app.application.plugin.folders import remove_plugin_from_folders
     from app.application.plugin.routes import remove_plugin_api
     from app.application.scheduling import remove_plugin_job
@@ -375,6 +376,7 @@ async def uninstall_plugin_runtime(plugin_id: str) -> dict[str, Any]:
 
         remove_plugin_from_folders(plugin_id)
         plugin_manager.remove_plugin(plugin_id)
+        local_playback.configure(plugin_id, frozenset(), None)
 
         return {
             "was_clone": was_clone,

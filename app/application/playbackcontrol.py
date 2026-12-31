@@ -178,6 +178,11 @@ class LocalPlaybackControl:
             self.terminate(context.session_id, "未获得播放授权")
             raise
 
+    def contains(self, session_id: str | None) -> bool:
+        """识别签发过的受控会话，同时保留旧播放器添加普通会话号的行为。"""
+        with self._lock:
+            return session_id is not None and session_id in self._sessions
+
     def status(self, session_id: str, member_id: int | None) -> PlaybackSnapshot:
         """只返回当前成员的会话状态，并在读到过期状态时封存。"""
         with self._lock:
@@ -223,7 +228,7 @@ class LocalPlaybackControl:
         with self._lock:
             self._prune()
             return tuple(snapshot for session in self._sessions.values()
-                         if (snapshot := self._status(session)).state in {"playing", "paused"}
+                         if (snapshot := self._status(session)).state in {"ready", "playing", "paused"}
                          and (member_id is None or snapshot.context.member_id == member_id))
 
     def terminate(self, session_id: str, reason: str) -> bool:

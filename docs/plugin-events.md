@@ -78,3 +78,13 @@ def record_authorization_change(event):
 ```
 
 链式处理器应快速、幂等，保留已有的取消标志及其他处理器已收窄的范围。事件总线隔离处理器异常，否决操作须显式设置 `cancel=True`。插件应避免记录消息正文、链接和完整用户标识。
+
+## 本地媒体库播放控制
+
+已安装的可信插件可通过 app.sdk.playback 注册播放策略。它只约束显式登记的成员，且只能收紧现有本地分库权限。其他媒体服务器和文件管理权限不变。成员由宿主验明身份，客户端设备信息仅供展示。SDK 不接收媒体路径或登录凭据。
+
+- configure_policy(owner, member_ids, authorize) 以插件实例 ID 为 owner，原子替换策略。插件暂时停止时调用 suspend_policy(owner, authorize) 保留成员保护。管理员明确删除规则时传空成员列表。卸载插件也会移除对应策略。设置更改会撤销受影响的受控会话。
+- authorize(PlaybackRequest) 在起播、续租或恢复时运行，返回 PlaybackDecision。任何拒绝都生效，多策略只能缩短授权。返回零表示拒绝。回调应快速，在插件自己的短事务内完成原子额度预留及幂等校验。
+- list_active_sessions(member_id=None) 返回不可变快照。terminate_session(session_id, reason) 撤销会话并保留终态，重复调用不更改原因。插件自建的管理接口须校验管理员。
+
+客户端在本地媒体清单请求加入 playback_control=1。有 playback_lease 时必须在租约到期或收到终态后停止实际解码器，且只使用清单提供的同源流。POST /api/v1/mediaserver/playback/{session_id} 接受序号及 renew、pause、resume 和 stop 操作。GET 同一路径长轮询等待终态。两者都要求当前成员认证。客户端以发出请求时的单调时钟为锚，再加回执中的 remaining_ms。观看进度上报及离线补报不能延续租约。续期重新校验分库授权及所选版本。新配置生效前已签发的无租约播放不再取得后续媒体字节，客户端已经缓冲的内容无法通过控制会话撤销，规则完整生效需要重新打开这类播放。

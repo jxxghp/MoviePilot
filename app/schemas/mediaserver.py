@@ -403,6 +403,22 @@ class MediaServerChapter(BaseModel):
         return [chapters[start] for start in sorted(chapters)]
 
 
+class MediaServerPlaybackLease(BaseModel):
+    """播放器控制回执，剩余时间应以发起请求时的单调时钟为锚。"""
+
+    state: Literal["ready", "playing", "paused", "stopped"] = Field(description="会话状态")
+    remaining_ms: int = Field(ge=0, description="服务端租约剩余毫秒")
+    reason: Optional[str] = Field(default=None, description="可向当前成员展示的停止原因")
+
+
+class MediaServerPlaybackCommand(BaseModel):
+    """在线控制操作，与可离线补报的观看进度分开。"""
+
+    sequence: int = Field(ge=1, description="单调递增控制序号")
+    position_ms: int = Field(default=0, ge=0, description="当前播放位置")
+    action: Literal["renew", "pause", "resume", "stop"] = Field(description="本次控制操作")
+
+
 class MediaServerStreamInfo(BaseModel):
     """
     声明原生播放器使用的当前实例媒体流地址和外挂字幕。
@@ -429,6 +445,7 @@ class MediaServerStreamInfo(BaseModel):
     lyrics_url: Optional[str] = Field(default=None, description="当前实例的同名 LRC 歌词流地址")
     media_source_id: Optional[str] = Field(default=None, description="本次播放绑定的媒体源标识")
     play_session_id: Optional[str] = Field(default=None, description="本次播放会话唯一标识，用于关联流请求与心跳上报")
+    playback_lease: Optional[MediaServerPlaybackLease] = Field(default=None, description="受控播放租约")
     progress_sync_mode: Optional[MediaServerSyncMode] = Field(
         default=None,
         description="当前媒体服务器对该用户的有效进度同步模式：session、userdata、scrobble 或 none",

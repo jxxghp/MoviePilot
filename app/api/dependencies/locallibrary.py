@@ -4,7 +4,7 @@
 
 import re
 import subprocess
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Self, cast
@@ -36,6 +36,7 @@ from app.application.danmaku import is_danmaku_enabled
 from app.application.localrefresh import local_scan_status, managed_local_scan, request_local_scan, stop_local_scan
 from app.application.mediaserver import MediaServerItemUnavailable, get_builtin_media_config, media_library_scope
 from app.application.mediaserverfavorite import MediaServerFavoriteRecord
+from app.application.playbackcontrol import PlaybackContext, PlaybackDenied, PlaybackSnapshot, local_playback, new_playback_id
 from app.application.scheduling import update_local_library_job
 from app.application.subscription.cards import LibraryCandidate
 from app.chain.mediaserver import MediaServerChain
@@ -152,16 +153,52 @@ def _media_item_response() -> Iterator[None]:
         raise HTTPException(404, str(exc)) from exc
 
 
+def playback_denied(message: str, code: str = "playback_denied") -> HTTPException:
+    """保留普通 API 客户端可展示的拒绝文案及机器可读错误码。"""
+    return HTTPException(403, detail=message, headers={"X-MP-Playback-Error": code, "Cache-Control": "private, no-store"})
+
+
+def _guard_media_response(response: StreamingResponse, member_id: int | None, session_id: str | None,
+                          item_id: str, source_id: str) -> StreamingResponse:
+    """停止发出撤销后的内容块，同时保留原响应的资源回收。"""
+    body = response.body_iterator
+
+    def allowed() -> bool:
+        """没有会话的旧流在策略启用后失去播放权。"""
+        if not session_id:
+            return not local_playback.controlled(member_id)
+        try:
+            local_playback.check_stream(session_id, member_id, item_id, source_id)
+        except PlaybackDenied:
+            return False
+        return True
+
+    async def guarded() -> AsyncIterator[bytes | str | memoryview]:
+        """读下一块前后均检查，避免发送撤销期间读出的字节。"""
+        while allowed():
+            try:
+                chunk = await anext(body)
+            except StopAsyncIteration:
+                break
+            if not allowed():
+                break
+            yield chunk
+
+    response.body_iterator = guarded()
+    return response
+
+
 class LocalStream:
     """
     将已授权的本地媒体源转换为 HTTP 播放响应。
     """
 
-    def __init__(self, view: Any):
+    def __init__(self, view: Any, member_id: int | None = None):
         """
         仅持有本次请求的成员视图。
         """
         self.view = view
+        self.member_id = member_id
 
     @_media_item_response()
     def manifest(self, request: Request, item_id: str, version: str | None) -> media.MediaServerStreamInfo:
@@ -177,8 +214,10 @@ class LocalStream:
         item = self.view.require(item_id)
         item_id = item.item_id
         query = {"itemid": item_id, "server": SERVER, "media_source_id": source.id}
-        url = str(request.url_for("stream_item_content").include_query_params(**query))
         audio = item.item_type == "Audio"
+        lease = self._open_playback(request, item, source.id, audio)
+        stream_query = {**query, "play_session_id": lease.context.session_id} if lease else query
+        url = str(request.url_for("stream_item_content").include_query_params(**stream_query))
         folder = self.view.source_folder(source.id)
         lyrics = (str(request.url_for("stream_item_lyrics").include_query_params(**query))
                   if audio and _lyrics_file(folder, path) else None)
@@ -202,7 +241,11 @@ class LocalStream:
         return media.MediaServerStreamInfo(
             item_id=item_id, server=SERVER, server_type=_TYPE, title=item.title, file_name="stream.m3u8" if source.container == "hls" else path.name,
             file_size=source.size, media_source_id=source.id, duration_ms=source.duration_ms,
-            resume_position_ms=item.resume_position_ms, play_session_id=self.view.history.begin(item_id, source.id),
+            resume_position_ms=item.resume_position_ms,
+            play_session_id=self.view.history.begin(item_id, source.id, lease.context.session_id) if lease
+            else self.view.history.begin(item_id, source.id),
+            playback_lease=media.MediaServerPlaybackLease(state=lease.state, remaining_ms=lease.remaining_ms,
+                                                           reason=lease.reason) if lease else None,
             playback_routes=[media.MediaServerPlaybackRoute(kind="mp_proxy", url=url, requires_same_origin_auth=True)],
             subtitles=subtitles, content_url=url, chapters=chapters, progress_sync_mode="userdata",
             media_type="audio" if audio else "video", artist=item.artist, album=item.album, lyrics_url=lyrics,
@@ -210,6 +253,24 @@ class LocalStream:
             series_name=item.series_name, season_number=item.season_number, episode_number=item.episode_number,
             year=parsed_year, tmdb_id=parsed_tmdb_id,
         )
+
+    def _open_playback(self, request: Request, item: media.MediaServerItemDetail,
+                       source_id: str, audio: bool) -> PlaybackSnapshot | None:
+        """已授权的成员与版本在签发媒体 URL 前通过插件准入。"""
+        member_id = self.member_id
+        if member_id is None or not local_playback.controlled(member_id):
+            return None
+        if request.query_params.get("playback_control") != "1":
+            raise playback_denied("此成员需要支持播放控制的客户端，请更新后重试", "playback_upgrade_required")
+        try:
+            return local_playback.open(PlaybackContext(
+                new_playback_id(), member_id, item.item_id, source_id, item.title or "",
+                "audio" if audio else "video", item.season_number, item.episode_number,
+                (request.headers.get("x-mp-client-id") or "")[:128] or None,
+                (request.headers.get("x-mp-platform") or "")[:32] or None,
+            ))
+        except PlaybackDenied as exc:
+            raise playback_denied(str(exc)) from exc
 
     def music(self, request: Request, item_id: str, _music: media.MediaServerMusicStreamRequest,
               _item: media.MediaServerItem, _path: Path | None) -> media.MediaServerStreamInfo:
@@ -219,21 +280,37 @@ class LocalStream:
         return self.manifest(request, item_id, None)
 
     @_media_item_response()
-    def content(self, request: Request, item_id: str, version: str | None, _session: str | None) -> StreamingResponse:
+    def content(self, request: Request, item_id: str, version: str | None, session_id: str | None) -> StreamingResponse:
         """
         只代理当前成员可用的版本。相对 STRM 目标也必须是本库已收录文件。
 
         :param request: 当前资源请求
         :param item_id: 条目标识
         :param version: 可选版本
-        :param _session: 本地播放不使用上游会话授权
+        :param session_id: 受控成员必须携带已批准的会话号
         :return: 已授权的原始流或兼容流
         """
         library = self.view
         path, source = library.select(item_id, version)
+        controlled = local_playback.controlled(self.member_id)
+        if not controlled and not local_playback.contains(session_id):
+            session_id = None
+        item_id = library.require(item_id).item_id if session_id or controlled else item_id
+        if session_id or controlled:
+            try:
+                local_playback.check_stream(session_id or "", self.member_id, item_id, source.id)
+            except PlaybackDenied as exc:
+                raise playback_denied(str(exc)) from exc
+        response = self._content_response(request, item_id, path, source, session_id)
+        return _guard_media_response(response, self.member_id, session_id, item_id, source.id)
+
+    def _content_response(self, request: Request, item_id: str, path: Path,
+                          source: media.MediaServerMediaSource, session_id: str | None) -> StreamingResponse:
+        """从已选定的版本构造原画或兼容流响应。"""
+        library = self.view
         folder = library.source_folder(source.id)
         if source.container == "hls":
-            return self.convert(request, item_id, path, source)
+            return self.convert(request, item_id, path, source, session_id)
         if folder.storage != "local":
             if path.suffix.lower() == ".strm":
                 try:
@@ -330,7 +407,7 @@ class LocalStream:
             raise HTTPException(404, "无预览")
         return _render(path, position / 1000, "preview")
 
-    def convert(self, request: Request, item_id: str, path: Path, source: media.MediaServerMediaSource) -> StreamingResponse:
+    def convert(self, request: Request, item_id: str, path: Path, source: media.MediaServerMediaSource, session_id: str | None = None) -> StreamingResponse:
         """
         对已启用转换的库按需生成兼容清单或单个受限分片。
 
@@ -338,12 +415,16 @@ class LocalStream:
         :param item_id: 当前媒体标识
         :param path: 已核验路径
         :param source: 已核验的转换档位
+        :param session_id: 需要传给所有后续 HLS 请求的受控会话号
         :return: 清单或分片
         """
         segment = request.query_params.get("segment")
         duration = source.duration_ms or 0
         mode = source.id.split("_", 1)[1]
-        query = urlencode({"itemid": item_id, "server": SERVER, "media_source_id": source.id})
+        params = {"itemid": item_id, "server": SERVER, "media_source_id": source.id}
+        if session_id:
+            params["play_session_id"] = session_id
+        query = urlencode(params)
         url = "stream?" + query
         quality = request.query_params.get("quality")
         if mode == "auto" and quality is None and segment is None:
@@ -499,7 +580,7 @@ class LocalMediaAccess:
         """
         播放清单读取断点，资源请求只复核条目和版本授权。
         """
-        return LocalStream(self._read(item_id, history=history))
+        return LocalStream(self._read(item_id, history=history), self.user.sub)
 
     def play(self, item_id: str) -> Response[dict[str, Any]]:
         """

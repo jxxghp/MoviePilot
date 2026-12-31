@@ -892,3 +892,60 @@ def test_library_cover_lifecycle(home: SimpleNamespace, tmp_path: Path, monkeypa
     save(cover_data=encoded)
     save(action="remove")
     assert not list(config.glob("library-cover-*.jpg"))
+
+
+def test_controlled_local_playback(home, monkeypatch):
+    """受控清单、Range、HLS、成员归属与撤销使用相同授权。"""
+    from app.api.dependencies import locallibrary
+    from app.application.playbackcontrol import LocalPlaybackControl, PlaybackDecision
+
+    now = [10.0]
+    control = LocalPlaybackControl(lambda: now[0])
+    monkeypatch.setattr(locallibrary, "local_playback", control)
+    monkeypatch.setattr(mediaserver, "local_playback", control)
+    control.configure("family", frozenset({1}), lambda _: PlaybackDecision(3000, "今日已到上限"))
+    client = home.client
+    server = {"server": library.SERVER}
+    items = client.get("browse", params=server).json()["data"]["items"]
+    movie = next(item for item in items if item["item_type"] == "Movie")
+    params = {**server, "itemid": movie["item_id"]}
+    assert client.get("stream-info", params=params).headers["X-MP-Playback-Error"] == "playback_upgrade_required"
+    assert client.get("stream", params=params).status_code == 403
+    info = client.get("stream-info", params={**params, "playback_control": 1}).json()["data"]
+    assert info["playback_lease"]["remaining_ms"] == 3000
+    url = info["content_url"]
+    assert client.head(url).status_code == 200
+    assert client.get(url, headers={"Range": "bytes=1-3"}).status_code == 206
+    session = info["play_session_id"]
+    home.user.sub = 2
+    command = {"sequence": 1, "action": "renew"}
+    assert client.post(f"playback/{session}", json=command).status_code == 403
+    assert client.get(url).status_code == 403
+    assert client.get("stream", params=params).status_code == 200
+    home.user.sub = 1
+    assert client.post(f"playback/{session}", json=command).json()["data"]["state"] == "playing"
+    assert control.terminate(session, "管理员已停播")
+    assert client.get(f"playback/{session}").json()["data"]["reason"] == "管理员已停播"
+    assert client.get(url).status_code == 403
+    detail = client.get("detail", params=params).json()["data"]
+    source = next(source for source in detail["media_sources"] if source["id"].endswith("_auto"))
+    info = client.get("stream-info", params={**params, "playback_control": 1, "media_source_id": source["id"]}).json()["data"]
+    playlist = client.get(info["content_url"])
+    resource = next(line for line in playlist.text.splitlines() if line and not line.startswith("#"))
+    assert f'play_session_id={info["play_session_id"]}' in resource
+    variant = urljoin(info["content_url"], resource)
+    variant_playlist = client.get(variant)
+    assert variant_playlist.is_success
+    segment = next(line for line in variant_playlist.text.splitlines() if line.startswith("stream?"))
+    assert f'play_session_id={info["play_session_id"]}' in segment
+    segment_url = urljoin(variant, segment)
+    assert client.get(segment_url).is_success
+    now[0] = 14.0
+    assert client.get(segment_url).status_code == 403
+    assert client.get(variant).status_code == 403
+
+    info = client.get("stream-info", params={**params, "playback_control": 1}).json()["data"]
+    home.config.write_text("[]")
+    result = client.post(f'playback/{info["play_session_id"]}', json=command).json()["data"]
+    assert result["state"] == "stopped"
+    assert result["reason"] == "此媒体的分库授权已失效"
