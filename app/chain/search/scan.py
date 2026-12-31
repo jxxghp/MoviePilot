@@ -819,15 +819,19 @@ class SearchScan:
     def _prepared_batch(self, contexts: list[Context], ready: set[str]) -> tuple[list[Context], set[str]]:
         """
         整包优先时集中恢复覆盖全部目标的候选，其余场景沿用可用前缀分批。
+
+        :param contexts: 已按订阅规则筛选并排序的候选
+        :param ready: 本批允许下载的目标
+        :return: 通过复核的最新候选及其实际覆盖的目标
         """
-        ordered_keys = [cast(str, item.torrent_info.search_resource_id)
-                        for item in contexts if item.torrent_info is not None]
+        ordered = {cast(str, item.torrent_info.search_resource_id): item
+                   for item in contexts if item.torrent_info is not None}
         if self.prefer_complete:
             # 只调整整包与分集的先后，两类内部仍保留规则排序；不能在更早的
             # 缺票据分集处切批，导致后面的整包根本没有机会参与下载选择。
             contexts = sorted(contexts, key=lambda item: item.torrent_info is None or self._coverage(
                 cast(str, item.torrent_info.search_resource_id)) != ready)
-        batch: dict[str, Context] = {}
+        batch: set[str] = set()
         for context in contexts:
             if context.torrent_info is None:
                 continue
@@ -848,19 +852,38 @@ class SearchScan:
                 restored = self._recover_candidate(key)
                 if (restored is None or restored.torrent_info is None
                         or not restored.torrent_info.enclosure or not self._filter([restored])):
-                    # 恢复后的促销、标签等信息可能已变化，须重新通过过滤，不能沿用旧对象的筛选结论。
+                    # 被拒绝的候选不能占用批次，否则会阻止继续恢复后面的备用资源。
                     self.attempted.add(key)
                     continue
-                context = restored
+                ordered[key] = restored
                 coverage = self._coverage(key)
             if not coverage or not coverage <= ready:
                 continue
-            batch[key] = context
+            batch.add(key)
         # 恢复顺序只用于保证整包能参与选择，下载层回退时仍须沿用原有规则排序。
-        prepared = [self.live.get(key, batch[key]) for key in ordered_keys if key in batch and key in self.candidates]
-        goals = {target for item in prepared if item.torrent_info is not None
-                 for target in self._coverage(cast(str, item.torrent_info.search_resource_id))}
-        return prepared, goals
+        prepared = self._recheck_refreshed_candidates(ordered, batch)
+        goals = {target for key in prepared for target in self._coverage(key)}
+        return list(prepared.values()), goals
+
+    def _recheck_refreshed_candidates(self, ordered: dict[str, Context], batch: set[str]) -> dict[str, Context]:
+        """
+        重取票据会同时更新同页其他资源，包括已选入批次的资源。提交前只复核尚未筛选过的新对象。
+
+        :param ordered: 各资源最近一次通过筛选的上下文，保留原有规则排序
+        :param batch: 本批已准备的资源键
+        :return: 仍在站点且符合订阅条件的最新上下文，按原顺序排列
+        """
+        current = {key: self.live.get(key, item) for key, item in ordered.items()
+                   if key in batch and key in self.candidates}
+        refreshed = {key: item for key, item in current.items() if item is not ordered[key]}
+        if refreshed:
+            accepted = self._filter([item for item in refreshed.values()
+                                     if item.torrent_info is not None and item.torrent_info.enclosure])
+            accepted_keys = {item.torrent_info.search_resource_id for item in accepted if item.torrent_info is not None}
+            for key in refreshed.keys() - accepted_keys:
+                self.attempted.add(key)
+                del current[key]
+        return current
 
     def choose(self, ready: set[str], submit: Callable[[list[Context], set[str]], set[str]]) -> None:
         """
