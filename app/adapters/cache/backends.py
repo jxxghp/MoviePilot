@@ -11,7 +11,6 @@ import aiofiles
 import aioshutil
 from anyio import Path as AsyncPath
 
-from app.adapters.cache.images import record_write
 from app.runtime.cache import (
     DEFAULT_CACHE_REGION,
     AsyncCacheBackend,
@@ -20,6 +19,22 @@ from app.runtime.cache import (
     configure_cache_factories,
 )
 from app.runtime.settings import get_runtime_setting
+
+
+def _record_image_write(base: Path, region: str, key: str, value: Any) -> None:
+    """
+    首次写入代理图片时才加载容量统计，宿主启动和其他分区写入无需初始化图片回收逻辑。
+
+    :param base: 文件缓存根目录
+    :param region: 解析兼容参数后的缓存区域
+    :param key: 区域内的文件名，完整格式由图片缓存模块校验
+    :param value: 已原子写入的二进制内容
+    """
+    if region != "images" or not key.startswith("proxy_"):
+        return
+    from app.adapters.cache.images import record_write
+
+    record_write(base, region, key, len(value))
 
 
 class FileBackend(CacheBackend):
@@ -66,7 +81,7 @@ class FileBackend(CacheBackend):
             tmp_file.write(value)
             temp_path = Path(tmp_file.name)
         temp_path.replace(cache_path)
-        record_write(self.base, cache_region, key, len(value))
+        _record_image_write(self.base, cache_region, key, value)
 
     def exists(
         self,
@@ -204,7 +219,7 @@ class AsyncFileBackend(AsyncCacheBackend):
             await tmp_file.write(value)
             temp_path = AsyncPath(tmp_file.name)
         await temp_path.replace(cache_path)
-        record_write(self.base, cache_region, key, len(value))
+        _record_image_write(self.base, cache_region, key, value)
 
     async def exists(  # type: ignore[override]
         self,

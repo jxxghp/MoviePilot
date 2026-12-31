@@ -5,9 +5,32 @@
 import asyncio
 import os
 from concurrent.futures import Future
+from unittest.mock import Mock
 
 from app.adapters.cache import images
 from app.adapters.cache.backends import AsyncFileBackend, FileBackend
+
+
+def test_only_proxy_images_enter_accounting(tmp_path, monkeypatch):
+    """
+    普通分区和自定义图片不触发容量统计，代理图片在原子写入后按字节登记。
+
+    :param tmp_path: 隔离的缓存根目录
+    :param monkeypatch: 观察同步和异步文件写入共用的统计入口
+    """
+    record = Mock()
+    monkeypatch.setattr(images, "record_write", record)
+    sync = FileBackend(tmp_path)
+    asynchronous = AsyncFileBackend(tmp_path)
+    name = "proxy_1234567890abcdef.jpg"
+    sync.set(name, b"metadata", region="local-media")
+    asyncio.run(asynchronous.set("custom.jpg", b"custom", region="images"))
+    record.assert_not_called()
+    sync.set(name, b"one", region="images")
+    record.assert_called_once_with(tmp_path, "images", name, 3)
+    record.reset_mock()
+    asyncio.run(asynchronous.set(name, b"second", region="images"))
+    record.assert_called_once_with(tmp_path, "images", name, 6)
 
 
 def test_reclaim_only_cold_proxy_files(tmp_path, monkeypatch):
