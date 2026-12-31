@@ -215,3 +215,69 @@ def test_batch_reads_persisted_activity_counts_and_safe_items(tmp_path):
         finally:
             await engine.dispose()
     asyncio.run(verify())
+
+
+@pytest.mark.asyncio
+async def test_subscription_status_queries_preserve_batch_scope_and_latest_order(tmp_path):
+    """
+    真实数据库核对最近任务同时间决胜、跨读取分段的批次授权与排序，以及批量查询次数。
+
+    :param tmp_path: 隔离的订阅数据库目录
+    """
+    from sqlalchemy import event
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'status.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+            for batch_id, size in (("z", 1), ("a", 130), ("b", 1)):
+                session.add(SubscriptionSearchBatch(batch_id=batch_id, source="manual", total_count=size,
+                                                    created_at="now", updated_at="now"))
+            for index in range(130):
+                task_id = f"a-{index}"
+                session.add(SubscriptionSearchTask(
+                    task_id=task_id, batch_id="a", source="manual", subscription_id=index + 1,
+                    position=index // 2, created_at="now", updated_at="now",
+                ))
+                session.add(SubscribeActivity(
+                    activity_key="activity", event_id=task_id, kind="search", source="manual", status="completed",
+                    started_at="now", counts={"submitted": 1}, details={"resources": [{"decision": "submitted"}]},
+                ))
+            session.add(SubscriptionSearchTask(task_id="z-new", batch_id="z", subscription_id=1, position=0,
+                                               source="manual", created_at="now", updated_at="now"))
+            session.add(SubscriptionSearchTask(task_id="z-old", batch_id="z", subscription_id=2, position=1,
+                                               source="manual", created_at="earlier", updated_at="earlier"))
+            await session.commit()
+            statements = []
+
+            @event.listens_for(engine.sync_engine, "before_cursor_execute")
+            def capture(_conn, _cursor, statement, _params, _context, _many):
+                """
+                仅记录测试查询，避免把建表和写入计入读取成本。
+                """
+                statements.append(statement)
+
+            repository = SessionSubscriptionExecutionStatusRepository(session)
+            service = SubscriptionExecutionStatusService(repository)
+            latest = await repository.latest_search_tasks((1, 2, 999))
+            assert len(statements) == 1 and "subscribeactivity.details" not in statements[0].lower()
+            assert latest[1].task_id == "z-new" and not latest[1].download_counts
+            assert latest[2].task_id == "a-1" and latest[2].download_counts["submitted"] == 1
+            assert 999 not in latest
+            statements.clear()
+            listing = await service.list_batches(accessible_subscription_ids=None)
+            assert len(statements) == 2
+            assert [row.batch_id for row in listing] == ["b", "a", "z"]
+            assert listing[1].current_subscription_id == 1
+            assert [resource["subscription_id"] for resource in listing[1].downloads] == list(range(1, 101))
+            assert listing[1].downloads_omitted == 30
+            assert listing[1] == await service.get_batch("a", accessible_subscription_ids=None)
+            member_ids = set(range(1, 130))
+            assert [row.batch_id for row in await service.list_batches(accessible_subscription_ids=member_ids)] == ["z"]
+            assert await service.list_batches(accessible_subscription_ids=member_ids, limit=2) == []
+            statements.clear()
+            assert await service.list_batches(accessible_subscription_ids=set()) == []
+            assert not statements
+    finally:
+        await engine.dispose()

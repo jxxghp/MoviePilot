@@ -3,8 +3,9 @@
 """
 
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Optional, Protocol
 
 from app.application.subscription.execution import SearchBatchSnapshot, SearchTaskSnapshot
@@ -141,6 +142,15 @@ class SubscriptionExecutionReadRepository(Protocol):
         """
         ...
 
+    def iter_batch_tasks(self, batch_ids: tuple[str, ...]) -> AsyncIterator[tuple[str, list[SearchTaskSnapshot]]]:
+        """
+        逐批交付完整任务，不拆分同一批次的权限判断。
+
+        :param batch_ids: 本次查询返回的批次编号
+        :return: 每个非空批次的编号及其按位置排列的任务
+        """
+        ...
+
 
 class SubscriptionExecutionStatusService:
     """
@@ -205,15 +215,25 @@ class SubscriptionExecutionStatusService:
     ) -> list[SubscriptionBatchStatus]:
         """
         列出访问范围完整覆盖的最近批次。
+
+        :param accessible_subscription_ids: 当前成员可访问的订阅，管理员传 None
+        :param limit: 权限过滤前查询的最近批次数量
+        :return: 按更新时间倒序的可见批次
         """
+        if accessible_subscription_ids is not None and not accessible_subscription_ids:
+            return []
         batches = await self._repository.list_batches(limit=max(1, min(limit, 50)))
-        result = []
-        for batch in batches:
-            tasks = await self._repository.list_batch_tasks(batch.batch_id)
-            if not self._can_access_tasks(tasks, accessible_subscription_ids):
-                continue
-            result.append(self._from_batch(batch, tasks))
-        return result
+        by_id = {batch.batch_id: batch for batch in batches}
+        visible = {}
+        async for key, tasks in self._repository.iter_batch_tasks(tuple(by_id)):
+            if self._can_access_tasks(tasks, accessible_subscription_ids):
+                visible[key] = self._from_batch(by_id[key], tasks)
+        # 批次按更新时间展示，任务按批次编号读取。管理员仍能看到尚无任务的批次。
+        if accessible_subscription_ids is None:
+            for key, batch in by_id.items():
+                if key not in visible:
+                    visible[key] = self._from_batch(batch, [])
+        return [visible[key] for key in by_id if key in visible]
 
     async def get_batch(
         self,
@@ -280,7 +300,7 @@ class SubscriptionExecutionStatusService:
         phase = current.phase if current else batch.state
         download_counts = {key: sum(task.download_counts.get(key, 0) for task in tasks)
                            for key in ("submitted", "initial_submitted", "upgrade_submitted", "full_upgrade_submitted")}
-        downloads = tuple(resource for task in tasks for resource in task.downloads)[:100]
+        downloads = tuple(islice((resource for task in tasks for resource in task.downloads), 100))
         reason_counter: Counter[str] = Counter()
         for task in tasks:
             for reason, count in task.rejection_reasons.items():

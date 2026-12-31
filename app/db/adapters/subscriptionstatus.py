@@ -3,11 +3,13 @@
 """
 
 from collections import Counter
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 
 from app.application.subscription.execution import SearchBatchSnapshot, SearchTaskSnapshot
 from app.db.models.subscribeactivity import SubscribeActivity
@@ -128,29 +130,26 @@ class SessionSubscriptionExecutionStatusRepository:
         subscription_ids: tuple[int, ...],
     ) -> dict[int, SearchTaskSnapshot]:
         """
-        按更新时间倒序读取并在内存中保留每条订阅首项。
+        在库内选取每条订阅最新的任务，同一时间按主键倒序决胜。只关联活动计数。
+
+        :param subscription_ids: 本次已授权的订阅编号
+        :return: 每个有搜索记录的订阅对应的最近任务
         """
+        if not subscription_ids:
+            return {}
+        task = SubscriptionSearchTask
+        order = (task.updated_at.desc(), task.id.desc())
+        ranked = select(
+            task.id, func.row_number().over(partition_by=task.subscription_id, order_by=order).label("rank_in_sub")
+        ).where(task.subscription_id.in_(subscription_ids)).subquery()
         result = await self._session.execute(
-            select(SubscriptionSearchTask)
-            .where(SubscriptionSearchTask.subscription_id.in_(subscription_ids))
-            .order_by(
-                SubscriptionSearchTask.updated_at.desc(),
-                SubscriptionSearchTask.id.desc(),
-            )
+            select(task, SubscribeActivity.counts)
+            .outerjoin(SubscribeActivity, SubscribeActivity.event_id == task.task_id)
+            .where(task.id.in_(select(ranked.c.id).where(ranked.c.rank_in_sub == 1)))
+            .order_by(*order)
         )
-        snapshots: dict[int, SearchTaskSnapshot] = {}
-        for record in result.scalars().all():
-            snapshots.setdefault(record.subscription_id, _task(record))
-        if not snapshots:
-            return snapshots
-        # 列表只需要提交计数，单独读取最新任务的 counts，避免带出活动明细大字段。
-        counts = await self._session.execute(
-            select(SubscribeActivity.event_id, SubscribeActivity.counts)
-            .where(SubscribeActivity.event_id.in_([task.task_id for task in snapshots.values()]))
-        )
-        by_task = {event_id: value for event_id, value in counts.all()}
-        return {subscription_id: replace(task, download_counts=_download_counts(by_task.get(task.task_id) or {}))
-                for subscription_id, task in snapshots.items()}
+        return {record.subscription_id: replace(_task(record), download_counts=_download_counts(counts or {}))
+                for record, counts in result}
 
     async def list_batches(self, *, limit: int) -> list[SearchBatchSnapshot]:
         """
@@ -182,11 +181,39 @@ class SessionSubscriptionExecutionStatusRepository:
     async def list_batch_tasks(self, batch_id: str) -> list[SearchTaskSnapshot]:
         """
         按持久位置返回批次任务，供访问校验和当前阶段投影。
+
+        :param batch_id: 持久搜索批次编号
+        :return: 批次内的有序任务
         """
-        result = await self._session.execute(
+        return [task async for _, tasks in self.iter_batch_tasks((batch_id,)) for task in tasks]
+
+    async def iter_batch_tasks(self, batch_ids: tuple[str, ...]) -> AsyncIterator[tuple[str, list[SearchTaskSnapshot]]]:
+        """
+        一次查询有序任务和投影所需的活动字段。分段消费结果，不同时持有所有批次的活动明细。
+
+        :param batch_ids: 当前页选中的批次编号
+        :yield: 批次编号和该批次的全部任务，无任务的批次不产生结果
+        """
+        if not batch_ids:
+            return
+        task = SubscriptionSearchTask
+        stream = await self._session.stream(
             select(SubscriptionSearchTask, SubscribeActivity)
-            .outerjoin(SubscribeActivity, SubscribeActivity.event_id == SubscriptionSearchTask.task_id)
-            .where(SubscriptionSearchTask.batch_id == batch_id)
-            .order_by(SubscriptionSearchTask.position, SubscriptionSearchTask.id)
+            .options(load_only(SubscribeActivity.counts, SubscribeActivity.details))
+            .outerjoin(SubscribeActivity, SubscribeActivity.event_id == task.task_id)
+            .where(task.batch_id.in_(batch_ids))
+            .order_by(task.batch_id, task.position, task.id)
+            .execution_options(yield_per=128)
         )
-        return [_task(record, activity) for record, activity in result.all()]
+        tasks: list[SearchTaskSnapshot] = []
+        try:
+            async for rows in stream.partitions():
+                for record, activity in rows:
+                    if tasks and record.batch_id != tasks[0].batch_id:
+                        yield tasks[0].batch_id, tasks
+                        tasks = []
+                    tasks.append(_task(record, activity))
+            if tasks:
+                yield tasks[0].batch_id, tasks
+        finally:
+            await stream.close()

@@ -580,6 +580,18 @@ class TransactionalSubscriptionRepository(_TransactionalSubscriptionWriter):
 
         return await self._async_read(operation)
 
+    async def async_owned_ids(self, username: str, *, owner_identity: str | None = None) -> set[int]:
+        """
+        仅查询当前成员可见的订阅主键，稳定账号标识优先于用户名。
+
+        :param username: 本地用户名
+        :param owner_identity: 已认证的稳定账号标识
+        :return: 授权范围内的活动订阅编号集合
+        """
+        return await self._async_read(
+            lambda repository: repository.async_owned_ids(username, owner_identity=owner_identity)
+        )
+
     async def async_count(
         self,
         state: Optional[str] = None,
@@ -977,6 +989,16 @@ class SessionSubscriptionRepository:
             count=count, owner_identity=owner_identity,
         )
         return [_project_subscription(record) for record in records]
+
+    async def async_owned_ids(self, username: str, *, owner_identity: str | None = None) -> set[int]:
+        """
+        仅查询当前成员可见的订阅主键，稳定账号标识优先于用户名。
+
+        :param username: 本地用户名
+        :param owner_identity: 已认证的稳定账号标识
+        :return: 授权范围内的活动订阅编号集合
+        """
+        return await self._async_repository().async_owned_ids(username, owner_identity=owner_identity)
 
     async def async_count(
         self,

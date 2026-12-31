@@ -528,6 +528,18 @@ class SubscriptionQueryService:
                 )
         return [self._to_public_view(record) for record in records]
 
+    async def owned_ids(self, username: str, *, owner_identity: str | None = None) -> set[int]:
+        """
+        仅查询当前成员可见的订阅主键，稳定账号标识优先于用户名。
+
+        :param username: 本地用户名
+        :param owner_identity: 已认证的稳定账号标识
+        :return: 授权范围内的活动订阅编号集合
+        """
+        if self._async_repository is None:
+            raise RuntimeError("异步订阅查询端口未注册")
+        return await self._async_repository.async_owned_ids(username, owner_identity=owner_identity)
+
     async def count_public(self, username: Optional[str] = None, *, owner_identity: str | None = None) -> int:
         """
         按 owner 范围返回公开订阅精确总数。
