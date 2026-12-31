@@ -3449,6 +3449,101 @@ def test_mixed_page_reads_only_selected_series(standalone: SimpleNamespace, monk
     blocks.assert_not_called()
 
 
+def test_browse_cards_uses_episode_ids_for_member_history(standalone: SimpleNamespace,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    统一浏览接口只取分集编号。混合页电影断点、整剧跨季统计和成员隔离与完整视图一致。
+
+    :param standalone: 独立授权分库和数据库
+    :param monkeypatch: 检查查询返回的列值以及实际读取历史的范围
+    """
+    from app.application import localwatch
+
+    state = standalone
+    (state.shows / "Series.S02E01.mp4").touch()
+    assert state.chain.sync_local() == (2, 0)
+    _restart_library(state, monkeypatch)
+    user = TokenPayload(sub=8, username="viewer", super_user=True)
+    initial = state.chain.user_library(user)
+    episodes = [item.item_id for item in initial.items.values() if item.item_type == "Episode"]
+    film = next(item.item_id for item in initial.items.values() if item.item_type == "Movie")
+    config = localwatch.get_configured_user_configuration()
+    config.set("viewer", "LibraryWatch." + initial.history.previous[film][0],
+               {"position": 200, "duration": 800, "updated": 1})
+    initial.mark_played(episodes[0], True)
+    expected = state.chain.user_library(user).browse(offset=0, limit=2, sort_by="name")
+    fetch = TransactionalMediaServerRepository._entry_details
+    selected = []
+
+    def observe(*args):
+        """
+        在结果离开数据库驱动时检查分集大字段是否已被排除。
+
+        :param args: 本次真实分页查询的参数
+        :return: 未改动的数据库查询结果
+        """
+        rows = fetch(*args)
+        selected.append({row.item_id: row.detail for row in rows if row.kind == "Episode"})
+        return rows
+
+    monkeypatch.setattr(TransactionalMediaServerRepository, "_entry_details", staticmethod(observe))
+    monkeypatch.setattr(library._CardPages, "_cache", Mock(side_effect=AssertionError("不应恢复分块")))
+    with state.chain.member_scope(user, paged=True):
+        actual = state.chain.browse_items(library.SERVER, start_index=0, limit=2, sort_by="name")
+        assert actual.model_dump() == expected.model_dump()
+        assert selected == [dict.fromkeys(episodes)]
+        assert next(row for row in actual.items if row.item_id == film).resume_position_ms == 200
+        show = next(row for row in actual.items if row.item_type == "Series")
+        assert (show.season_count, show.episode_count, show.unplayed_count, show.played) == (2, 3, 2, False)
+        initial.mark_played(show.item_id, True)
+        watched, = state.chain.browse_items(library.SERVER, library_id="b").items
+        assert watched.played and watched.unplayed_count == 0
+    with state.chain.member_scope(TokenPayload(sub=8, username="other"), paged=True):
+        other, = state.chain.browse_items(library.SERVER).items
+        assert not other.played and other.unplayed_count == 3
+        assert not state.chain.browse_items(library.SERVER, library_id="a").items
+
+
+@pytest.mark.parametrize("fault", ["missing", "season", "work", "parent", "foreign"])
+def test_browse_cards_falls_back_on_invalid_episode_links(standalone: SimpleNamespace,
+                                                          monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    """
+    当季详情损坏、分集缺失或归属不符时丢弃本页汇总，重新读取同代分块和观看记录。
+
+    :param standalone: 两个独立授权分库
+    :param monkeypatch: 观察同代分块回退
+    :param fault: 仅修改关系表中指定的条目
+    """
+    from app.db.models.mediaserver import LocalMediaEntry
+
+    state = standalone
+    assert state.chain.sync_local() == (2, 0)
+    _restart_library(state, monkeypatch)
+    user = TokenPayload(sub=8, username="viewer")
+    view = state.chain.user_library(user)
+    view.mark_played(next(iter(view.paths)), True)
+    expected = state.chain.user_library(user).browse(offset=0, limit=2)
+    with state.sessions.begin() as db:
+        row = db.query(LocalMediaEntry).filter_by(kind="Episode").first()
+        if fault == "missing":
+            db.delete(row)
+        elif fault == "season":
+            db.query(LocalMediaEntry).filter_by(kind="Season").one().detail = b"invalid"
+        elif fault == "work":
+            row.work_id = "unknown"
+        elif fault == "foreign":
+            row.item_id = db.query(LocalMediaEntry).filter_by(library="a").one().item_id
+        else:
+            row.parent_id = "unknown"
+    restore = Mock(wraps=library.LocalLibrary._resolve_pages)
+    monkeypatch.setattr(library.LocalLibrary, "_resolve_pages", staticmethod(restore))
+    with state.chain.member_scope(user, paged=True):
+        page = state.chain.browse_items(library.SERVER, limit=2)
+    assert page.model_dump() == expected.model_dump()
+    assert page.items[0].unplayed_count == 1
+    restore.assert_called_once()
+
+
 @pytest.mark.parametrize("fault", ["missing", "corrupt", "generation"])
 def test_series_page_rejects_incomplete_details(standalone: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
                                                fault: str) -> None:

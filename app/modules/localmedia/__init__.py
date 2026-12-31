@@ -157,7 +157,8 @@ class LocalMediaModule(_ModuleBase):
         :return: 当前成员的可见条目页
         """
         view = self._member_view(server, options, paged=True)
-        return view.browse_items(start_index=start_index, limit=limit, **options) if view else None
+        # 本次视图在返回分页响应后即释放，不再用于定位分集的播放版本。
+        return view.browse_items(start_index=start_index, limit=limit, _cards_only=True, **options) if view else None
 
     def mediaserver_browse_names(self, server: str, query: MediaServerBrowseIndexQuery,
                                  **options: Any) -> list[list[MediaServerBrowseName]] | None:

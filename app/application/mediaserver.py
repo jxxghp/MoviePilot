@@ -255,6 +255,10 @@ class MediaServerItemRef:
     item_id: str
 
 
+# 顶层列表只需按（分库、整剧、季）汇总有权访问的分集编号，播放视图仍读取完整详情。
+type LocalPageEpisodes = dict[tuple[str, str, str], list[str]]
+
+
 @dataclass(frozen=True, slots=True)
 class LocalPageQuery:
     """
@@ -274,6 +278,7 @@ class LocalPageQuery:
     :param receive_names: 请求每个首字母的首个名称及原始位置，缺少同代索引时回退
     :param include_music: 名称索引是否显示音乐作品，隐藏时仍保留原分页位置
     :param include_series: 接收当页整剧和关联季集，未启用时非电影页仍走分块恢复
+    :param receive_episodes: 仅返回作品卡片时分开接收同代分集编号，省去单集详情和路径
     """
 
     revisions: dict[str, str]
@@ -290,6 +295,7 @@ class LocalPageQuery:
     receive_names: Optional[Callable[[list[MediaServerBrowseName]], None]] = None
     include_music: bool = False
     include_series: bool = False
+    receive_episodes: Optional[Callable[[LocalPageEpisodes], None]] = None
 
 
 @dataclass(frozen=True, slots=True)

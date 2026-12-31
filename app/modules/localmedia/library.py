@@ -36,6 +36,7 @@ from app.application.mediaserver import (
     LocalCandidateQuery,
     LocalEntryRow,
     LocalIndexBatch,
+    LocalPageEpisodes,
     LocalPageQuery,
     LocalVersionRow,
     MediaLibraryScope,
@@ -2362,13 +2363,14 @@ class LocalLibrary:
         return result
 
     @staticmethod
-    def _detail_page(selected: list[tuple[files.LocalFolder, _Index]],
-                     details: list[tuple[str, bytes]]) -> list[tuple[files.LocalFolder, _Index]]:
+    def _detail_page(selected: list[tuple[files.LocalFolder, _Index]], details: list[tuple[str, bytes]],
+                     episodes: LocalPageEpisodes) -> list[tuple[files.LocalFolder, _Index]]:
         """
         只还原本页作品和对应的季集、旧编号，不解码其他作品所在的卡片块。
 
         :param selected: 已授权且未按分级过滤的普通分库
         :param details: 同代的顶层卡片和本页关联子项
+        :param episodes: 仅展示作品列表时按季提供的分集编号
         :return: 按授权分库顺序还原的页内快照
         :raises ValueError: 季集不完整或卡片内容无效，需回到分块恢复
         """
@@ -2376,6 +2378,7 @@ class LocalLibrary:
         for library, data in details:
             grouped[library].append(_CARD_DETAIL.validate_json(data))
         resolved = []
+        remaining = set(episodes)
         for folder, previous in selected:
             group = _Cards(folder, {})
             pages = previous.pages or _CardPages(folder, previous, 0)
@@ -2386,19 +2389,43 @@ class LocalLibrary:
             for key in counts:
                 group.items[key].child_count = None
             snapshot = _Index({folder.root: group}, pages=pages)
+            if episodes:
+                known = pages._lookup if previous.pages else previous.items
+                for season in snapshot.items.values():
+                    if season.item_type != "Season":
+                        continue
+                    series = season.parent_id or ""
+                    link = (folder.id, series, season.item_id)
+                    if snapshot.items[series].item_type != "Series" or season.series_id != series:
+                        raise ValueError("媒体页季所属作品不匹配")
+                    if any(key not in known for key in episodes[link]):
+                        raise ValueError("分集不属于当前授权分库")
+                    remaining.remove(link)
+                    season.child_count = len(episodes[link])
             if any(not count or snapshot.items[key].child_count != count for key, count in counts.items()):
                 raise ValueError("媒体页季集不完整")
             snapshot.fingerprint = previous.fingerprint
             resolved.append((folder, snapshot))
+        if remaining:
+            raise ValueError("媒体页含未匹配的分集")
         return resolved
 
-    def _indexed_page(self, offset: int, limit: int, query: dict[str, Any]) -> media.MediaServerBrowsePage | None:
+    def _indexed_page(self, offset: int, limit: int, query: dict[str, Any], *,
+                      cards_only: bool) -> media.MediaServerBrowsePage | None:
         """
         目录指纹或成员分级不允许复用数据库时交给普通视图。电影和整剧可直接还原同代卡片，
         观看记录仍使用本次授权快照。
+
+        :param offset: 顶层作品起始位置
+        :param limit: 单页最多展示的作品数
+        :param query: 当前请求的筛选及排序条件
+        :param cards_only: 返回列表后不再使用当前视图定位播放资源
+        :return: 同代目录的分页结果，无法复用时返回空值
         """
         details: list[tuple[str, bytes]] = []
-        indexed, selected = self._indexed_query(offset, limit, query, receive=details.extend)
+        episodes: LocalPageEpisodes = {}
+        indexed, selected = self._indexed_query(offset, limit, query, receive=details.extend,
+                                                receive_episodes=episodes.update if cards_only else None)
         if indexed is None or self._page_reader is None:
             return None
         page = self._page_reader(indexed)
@@ -2408,15 +2435,24 @@ class LocalLibrary:
         if indexed.merged:
             loaded = self._hydrate_rows(tuple(keys), history=self._browse_history)
         else:
-            loaded = self._load_indexed_page(keys, selected, details)
+            loaded = self._load_indexed_page(keys, selected, details, episodes)
         return self._ordered_page(keys, total, offset, limit) if loaded else None
 
     def _indexed_query(self, offset: int, limit: int, query: dict[str, Any], *,
                        receive: Callable[[list[tuple[str, bytes]]], None] | None = None,
+                       receive_episodes: Callable[[LocalPageEpisodes], None] | None = None,
                        receive_names: Callable[[list[MediaServerBrowseName]], None] | None = None,
                        ) -> tuple[LocalPageQuery | None, list[tuple[files.LocalFolder, _Index]]]:
         """
         名称索引与卡片使用相同的分库、回执和筛选。需要实时复核的分级库仍使用成员视图。
+
+        :param offset: 首项位置
+        :param limit: 本次最多获取的作品数
+        :param query: 成员指定的筛选和排序条件
+        :param receive: 按需接收同代详情
+        :param receive_episodes: 一次性列表可单独接收分集编号
+        :param receive_names: 名称跳转查询的结果接收函数
+        :return: 可用的分页请求及对应的授权分库快照
         """
         sort = str(query.get("sort_by") or "date_created").strip().casefold()
         if (query.get("parent_id") or query.get("genre") or sort == "random"
@@ -2439,19 +2475,26 @@ class LocalLibrary:
             sort, order == "desc", offset, limit, receive,
             merged=merged, member_library=library_id if merged else None,
             receive_names=receive_names, include_music=bool(receive_names) and music_enabled(),
-            include_series=True,
+            include_series=True, receive_episodes=receive_episodes,
         ), selected
 
     def _load_indexed_page(self, keys: list[str], selected: list[tuple[files.LocalFolder, _Index]],
-                           details: list[tuple[str, bytes]]) -> bool:
+                           details: list[tuple[str, bytes]], episodes: LocalPageEpisodes) -> bool:
         """
         还原普通分库的同代卡片。电影和整剧优先使用数据库内的详情，其他页只读取对应的分块。
+
+        :param keys: 按数据库排序的本页作品编号
+        :param selected: 参与本次查询的授权快照
+        :param details: 作品及所需的季集详情
+        :param episodes: 可选的分集编号，回退到分块后丢弃
+        :return: 是否取得与请求代号一致的完整一页
         """
         if details:
             try:
-                resolved = self._detail_page(selected, details)
+                resolved = self._detail_page(selected, details, episodes)
             except (ValueError, KeyError, TypeError):
                 # 单条详情无法解码时仍可用已核验的同代分块，保留原有成员和分级约束。
+                episodes = {}
                 resolved = self._resolve_pages(selected, tuple(keys))
         else:
             resolved = self._resolve_pages(selected, tuple(keys))
@@ -2465,9 +2508,35 @@ class LocalLibrary:
             self._include(folder, index, key)
             for child in index.children(key):
                 self._include(folder, index, child)
-        if self._browse_history:
+        if self._browse_history and episodes:
+            self._populate_cards(episodes, owners)
+        elif self._browse_history:
             self._populate()
         return True
+
+    def _populate_cards(self, episodes: LocalPageEpisodes, owners: dict[str, tuple[files.LocalFolder, _Index]]) -> None:
+        """
+        在一次成员历史读取中同时计算电影进度和整剧未看数，不还原分集路径或保存跨请求状态。
+
+        :param episodes: 与当页分库、整剧和季核对过的分集编号
+        :param owners: 本次授权的顶层作品及同代索引
+        """
+        keys = [item.item_id for item in self.items.values() if item.can_play]
+        for (_, series, _), ids in episodes.items():
+            keys.extend(ids)
+            pages = owners[series][1].pages
+            if pages and pages.aliases:
+                for key in ids:
+                    if previous := pages.previous(key):
+                        self.history.previous[key] = previous.copy()
+        records = self.history.read_many(keys)
+        self._populate(records)
+        for (_, series, _), ids in episodes.items():
+            item = self.items[series]
+            unseen = sum(records.get(key, {}).get("played") is not True for key in ids)
+            item.episode_count = (item.episode_count or 0) + len(ids)
+            item.unplayed_count = (item.unplayed_count or 0) + unseen
+            item.played = item.unplayed_count == 0
 
     def _ordered_page(self, keys: list[str], total: int, offset: int, limit: int) -> media.MediaServerBrowsePage:
         """
@@ -2611,12 +2680,19 @@ class LocalLibrary:
         return media.MediaServerBrowsePage(items=[self.items[key] for key in keys], total_count=len(rows),
                                            start_index=offset, limit=limit, has_more=end < len(rows), next_start_index=end)
 
-    def browse_items(self, *, start_index: int, limit: int, **query: Any) -> media.MediaServerBrowsePage:
+    def browse_items(self, *, start_index: int, limit: int, _cards_only: bool = False,
+                     **query: Any) -> media.MediaServerBrowsePage:
         """
         使用媒体服务器统一的分页参数。
+
+        :param start_index: 首个结果位置
+        :param limit: 单页作品数上限
+        :param _cards_only: 一次性列表响应可跳过分集详情，默认保留完整的播放视图
+        :param query: 筛选和排序条件
+        :return: 当前成员可见的作品页
         """
         if self._deferred:
-            page = self._indexed_page(start_index, limit, query)
+            page = self._indexed_page(start_index, limit, query, cards_only=_cards_only)
             if page is None:
                 page = self._compact_page(start_index, limit, query)
             if page is not None:
