@@ -8,6 +8,8 @@ from app.api.dependencies.auth import get_current_active_superuser_async, get_us
 from app.api.principal import ApiPrincipal
 from app.application.security.user import UserService
 
+__all__ = ["PlaybackAdmin", "require_playback_admin"]
+
 
 @dataclass(frozen=True, slots=True)
 class PlaybackAdmin:

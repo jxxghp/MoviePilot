@@ -12190,6 +12190,70 @@
         "target": "app.schemas.message.PluginNotificationType"
       }
     ],
+    "app.sdk.playback": [
+      {
+        "kind": "import",
+        "name": "PlaybackContext",
+        "target": "app.application.playbackcontrol.PlaybackContext"
+      },
+      {
+        "kind": "import",
+        "name": "PlaybackDecision",
+        "target": "app.application.playbackcontrol.PlaybackDecision"
+      },
+      {
+        "kind": "import",
+        "name": "PlaybackEvent",
+        "target": "app.application.playbackcontrol.PlaybackEvent"
+      },
+      {
+        "kind": "import",
+        "name": "PlaybackRequest",
+        "target": "app.application.playbackcontrol.PlaybackRequest"
+      },
+      {
+        "kind": "import",
+        "name": "PlaybackSnapshot",
+        "target": "app.application.playbackcontrol.PlaybackSnapshot"
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "configure_policy",
+        "target": ""
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "list_active_sessions",
+        "target": ""
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "playback_events",
+        "target": ""
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "suspend_policy",
+        "target": ""
+      },
+      {
+        "kind": "FunctionDef",
+        "name": "terminate_session",
+        "target": ""
+      }
+    ],
+    "app.sdk.playback_admin": [
+      {
+        "kind": "ClassDef",
+        "name": "PlaybackAdmin",
+        "target": ""
+      },
+      {
+        "kind": "AsyncFunctionDef",
+        "name": "require_playback_admin",
+        "target": ""
+      }
+    ],
     "app.sdk.queries": [
       {
         "kind": "import",
