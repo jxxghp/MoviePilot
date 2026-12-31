@@ -4,6 +4,7 @@
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 import pytest
 
@@ -1498,30 +1499,37 @@ def test_candidate_whose_page_keeps_failing_is_dropped_after_limited_retries(own
     assert not scan.collection.remaining
 
 
-def _restored_ticket_scan(owner, monkeypatch, first_page, refetched, *, prefer_complete=False):
+def _restored_ticket_scan(
+    owner: SearchChain, monkeypatch: pytest.MonkeyPatch, first_page: list[TorrentInfo], refetched: list[TorrentInfo],
+    *, prefer_complete: bool = False, filter_params: Optional[dict[str, str]] = None,
+) -> tuple[SearchScan, list[int]]:
     """
     第 0 页的候选带临时票据（不入检查点），恢复后由 refetched 模拟重取原页的结果。
-    """
-    from app.application.search.session import SearchSessionSnapshot, encode_search_state
-    from app.application.site.observation import SiteSearchObservation
-    from app.chain.search.scan import ScanPage
 
+    :param filter_params: 初次搜索及恢复时使用的同一组订阅筛选条件
+    """
     for item in first_page:
         item.enclosure = "https://site.example/download?ticket=do-not-store"
     pages(owner, monkeypatch, {0: first_page})
-    initial = SearchScan(owner=owner, plan=plan([1, 2]), full=True, prefer_complete=prefer_complete)
+    search_plan = replace(plan([1, 2]), filter_params=filter_params)
+    initial = SearchScan(owner=owner, plan=search_plan, full=True, prefer_complete=prefer_complete)
     source = next(key for key in initial.queries if not key.startswith("plugin:"))
     initial.step(source)
     initial.step(source)
     initial.step("plugin:Show")
     monkeypatch.setattr(owner, "run_module", lambda _method, **params: TorrentInfo(**params["record"]))
-    fetched = []
-    def fetch(_sources, _key, page, **_params):
+    fetched: list[int] = []
+
+    def fetch(_sources: SearchSources, _key: str, page: int, **_params: object) -> ScanPage:
+        """
+        记录重取次数并返回站点刷新的整页候选。
+        """
         fetched.append(page)
         return ScanPage(refetched, SiteSearchObservation(True, "success", raw_count=len(refetched)))
+
     monkeypatch.setattr(SearchSources, "fetch", fetch)
     snapshot = SearchSessionSnapshot("round", 0, encode_search_state(initial.state()))
-    return SearchScan(owner=owner, plan=plan([1, 2]), full=True, prefer_complete=prefer_complete,
+    return SearchScan(owner=owner, plan=search_plan, full=True, prefer_complete=prefer_complete,
                       snapshot=snapshot), fetched
 
 
@@ -1625,6 +1633,55 @@ def test_recovered_candidate_is_filtered_again_before_submission(owner, monkeypa
     submitted = []
     scan.choose({"1:1"}, lambda items, ready: submitted.extend(items) or set())
     assert submitted == []
+
+
+@pytest.mark.parametrize(("hdr_episode", "allowed_episode"), [(1, 2), (2, 1)])
+def test_refetched_page_rechecks_exclusion_for_every_candidate(
+    owner: SearchChain, monkeypatch: pytest.MonkeyPatch, hdr_episode: int, allowed_episode: int,
+) -> None:
+    """
+    重取第一集票据时站点补上 HDR 标签，触发恢复的资源和同页其他资源都须重新匹配排除正则。
+    """
+    original = [torrent(1), torrent(2)]
+    refreshed = [torrent(1), torrent(2)]
+    for item in original + refreshed:
+        item.title = item.title.replace("1080p", "2160p")
+    refreshed[hdr_episode - 1].labels = ["HDR10+"]
+    scan, fetched = _restored_ticket_scan(
+        owner, monkeypatch, original, refreshed, filter_params={"resolution": "4K", "exclude": "(?=.*HDR)"},
+    )
+    submitted = []
+    scan.choose({"1:1", "1:2"}, lambda items, goals: submitted.extend(items) or goals)
+
+    assert fetched == [0]
+    assert [item.torrent_info for item in submitted] == [refreshed[allowed_episode - 1]]
+    assert scan.collection.remaining == {f"1:{hdr_episode}"}
+    assert not scan._has_cached_ready()
+
+
+def test_later_pack_recovery_rechecks_already_prepared_pack(
+    owner: SearchChain, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    第二个整包触发重取时，已选入批次的第一个整包也须按最新标签复核，保留合规的备选整包。
+    """
+    title = "Show S01 Complete 2026 2160p"
+    original = [TorrentInfo(site=1, title=title, description=name) for name in ("first", "backup")]
+    refreshed = [
+        TorrentInfo(site=1, title=title, description="first", labels=["HDR"], enclosure="https://site.example/download?id=1"),
+        TorrentInfo(site=1, title=title, description="backup", enclosure="https://site.example/download?id=2"),
+    ]
+    scan, fetched = _restored_ticket_scan(
+        owner, monkeypatch, original, refreshed, prefer_complete=True, filter_params={"exclude": "(?=.*HDR)"},
+    )
+    first = next(item["torrent"] for item in scan.candidates.values() if item["torrent"]["description"] == "first")
+    first["enclosure"] = refreshed[0].enclosure
+    submitted = []
+    scan.choose({"1:1", "1:2"}, lambda items, goals: submitted.extend(items) or goals)
+
+    assert fetched == [0]
+    assert [item.torrent_info for item in submitted] == [refreshed[1]]
+    assert not scan.collection.remaining
 
 
 class _StubSiteBudget(SubscriptionSiteBudget):
