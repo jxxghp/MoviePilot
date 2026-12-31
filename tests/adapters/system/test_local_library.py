@@ -111,6 +111,38 @@ def test_keyframe_boundaries_and_partial_tail(video):
         files.boundaries(path, 2, 60000, True)
 
 
+@pytest.mark.parametrize(
+    ("duration", "points"),
+    [
+        (12, (0, 0.012)),
+        (6000, (0, 6)),
+        (6001, (0, 6.001)),
+        (12040, (0, 6, 12.04)),
+        (12041, (0, 6, 12, 12.041)),
+        (18000, (0, 6, 12, 18)),
+    ],
+)
+def test_transcode_preserves_short_tail(duration: int, points: tuple[float, ...]) -> None:
+    """
+    兼容转码保留完整时长，避免将极短尾音单独交给转码器，同时保留短视频的起点。
+
+    :param duration: 媒体毫秒数
+    :param points: 预期的分片秒数边界
+    """
+    assert files.segment_times(duration) == points
+
+
+def test_transcode_playlist_merges_audio_padding() -> None:
+    """
+    二十分钟视频末尾多出的十二毫秒仍在最后一片，清单不再要求额外解码一个无画面的分片。
+    """
+    points = files.segment_times(1200012)
+    assert points[-2:] == (1194, 1200.012)
+    text = files.playlist("stream?itemid=test", points).decode()
+    assert text.count("#EXTINF:") == 200
+    assert text.endswith("#EXTINF:6.012000,\nstream?itemid=test&segment=199.ts\n#EXT-X-ENDLIST\n")
+
+
 @pytest.mark.parametrize("mode", ["preview", "remux", "aac", "720"])
 def test_render_limits_and_timeline(video, mode):
     """

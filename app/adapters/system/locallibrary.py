@@ -76,6 +76,8 @@ _INPUT = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm
 # 仅供内部生成的临时回环地址使用，禁用代理和本机文件协议。
 _LOOPBACK_INPUT = ["-protocol_whitelist", "http,tcp", "-http_proxy", "", *_INPUT[2:]]
 SEGMENT_SECONDS = 6
+# 只合并不超过 25 fps 一帧时长的转码尾片，避免为音轨填充或时长舍入单独转码。
+_MERGE_TAIL_MS = 40
 _COVER_BYTES = 5 * 1024 * 1024
 # 本地图片负索引中，前三项留给作品海报、背景和剧照。
 COVER_INDEX = -4
@@ -3024,12 +3026,15 @@ def compatible(original: MediaServerMediaSource) -> list[MediaServerMediaSource]
 @lru_cache(maxsize=48)
 def segment_times(duration: int) -> tuple[float, ...]:
     """
-    为重编码的各档生成对齐的固定时间轴，末片按实际剩余时长结束。
+    为重编码的各档生成对齐的时间轴。过短的尾片并入前一片，保留完整播放时长。
 
     :param duration: 已核验的视频时长，单位为毫秒
     :return: 从零开始的分片秒数边界
     """
-    return (*range(0, math.ceil(duration / 1000), SEGMENT_SECONDS), duration / 1000)
+    starts = range(0, math.ceil(duration / 1000), SEGMENT_SECONDS)
+    if len(starts) > 1 and duration - starts[-1] * 1000 <= _MERGE_TAIL_MS:
+        starts = starts[:-1]
+    return (*starts, duration / 1000)
 
 
 @lru_cache(maxsize=48)
