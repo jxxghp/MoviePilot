@@ -14,6 +14,9 @@ class _FakeResponse:
     """
 
     def __init__(self, payload: dict, status_code: int = 200):
+        """
+        保存列表或详情接口的响应内容和状态码。
+        """
         self._payload = payload
         self.status_code = status_code
 
@@ -87,6 +90,40 @@ def test_get_items_fetches_all_recursive_pages() -> None:
     assert calls[0].kwargs["params"]["Limit"] == 2
     assert calls[1].kwargs["params"]["StartIndex"] == 2
     assert calls[1].kwargs["params"]["Limit"] == 2
+
+
+def test_get_items_keeps_items_with_zero_provider_ids() -> None:
+    """
+    列表和详情中的零值不能丢掉条目或遮挡其他有效身份，同批后续条目仍应正常同步。
+    """
+    client = _build_client()
+    movie = {"Type": "Movie", "ProductionYear": 2025, "Path": "/media/movie.mkv"}
+    series = {"Id": "series", "Type": "Series", "ProviderIds": {"Tmdb": 0, "Imdb": " tt1234567 "}}
+    page = [
+        {**movie, "Id": "unknown", "ProviderIds": {"Tmdb": " 0 ", "Imdb": " "}},
+        series,
+        {**movie, "Id": "alias", "ProviderIds": {"Tmdb": "0", "tmdb_id": 123, "Imdb": "tt7654321"}},
+        {**movie, "Id": "known", "ProviderIds": {"Tmdb": "456"}},
+    ]
+
+    with patch("app.modules.zspace.zspace.RequestUtils") as request_utils_cls, patch(
+        "app.application.mediaserver.logger.error"
+    ) as log_error:
+        request_utils_cls.return_value.get_res.side_effect = [
+            _FakeResponse({"Items": page, "TotalRecordCount": len(page)}),
+            _FakeResponse({**series, "ProductionYear": 2024, "Path": "/media/series"}),
+        ]
+        items = list(client.get_items(parent="library-id"))
+
+    log_error.assert_not_called()
+    assert [(item.item_id, item.media_source, item.media_id) for item in items] == [
+        ("unknown", None, None),
+        ("series", MediaSource.IMDb, "tt1234567"),
+        ("alias", MediaSource.TMDB, "123"),
+        ("known", MediaSource.TMDB, "456"),
+    ]
+    assert items[0].path == movie["Path"]
+    assert items[1].path == "/media/series"
 
 
 def test_get_items_expands_boxset_movies() -> None:
