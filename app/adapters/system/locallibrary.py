@@ -712,8 +712,6 @@ def _file_stamp(item: FileItem) -> _Stamp:
 # 缩略图与转码分开计费。最多同时处理两张，繁忙时沿用原图路径。
 _artwork_slots = BoundedSemaphore(2)
 _artwork_cache = _RenderedMedia(byte_limit=6 * 1024 * 1024)
-# 小图启动进程的开销更高。大图将像素解码、缩放和编码交给同一个短时 FFmpeg 进程。
-_POSTER_COMMAND_PIXELS = 8_000_000
 _POSTER_MAX_PIXELS = 16_000_000
 
 
@@ -731,65 +729,60 @@ def _share_revision(directory: StorageDirectory, item: FileItem) -> tuple[object
     return directory.storage, str(directory.root), identity(account.model_dump_json()), _file_stamp(item)
 
 
-def _command_posters(data: bytes, source_width: int, sizes: dict[int, int],
-                     stopped: Callable[[], bool]) -> dict[int, bytes] | None:
+def _vips_posters(data: bytes, source: tuple[int, int], sizes: dict[int, int],
+                  profile: bytes | None, stopped: Callable[[], bool]) -> dict[int, bytes] | None:
     """
-    仅通过管道接收已经鉴权、限长和校验过的 JPEG，一次启动输出全部缺失尺寸。
+    用独立的 libvips 进程逐档顺序缩放，标准输入和输出只传 JPEG，不传路径和账号。
 
-    :param data: 原图压缩字节，不向命令传递媒体路径、共享地址或账号
-    :param source_width: 源图的像素宽度
-    :param sizes: 服务端确定的目标宽度和等比高度
+    :param data: 已鉴权、限制字节数和像素数的 JPEG
+    :param source: 原图宽高
+    :param sizes: 服务端核定的目标宽高
+    :param profile: 必须保留的原图色彩配置
     :param stopped: 宿主关闭或扫描代已过期
-    :return: 通过校验且小于源文件的结果。命令不可用或输出不完整时返回 None
+    :return: 小于原图的有效缩略图，命令不可用或结果异常时返回 None
     """
     from PIL import Image
 
-    binary = shutil.which("ffmpeg")
+    binary = shutil.which("vips")
     if not binary:
         return None
-    command = [
-        binary, "-nostdin", "-v", "error", "-xerror", "-filter_threads", "1", "-threads", "1",
-        "-max_pixels", str(_POSTER_MAX_PIXELS), "-probesize", "32", "-analyzeduration", "0",
-        "-f", "image2pipe", "-c:v", "mjpeg", "-protocol_whitelist", "pipe", "-i", "pipe:0",
-    ]
+    # 保持普通图原有的 JPEG 质量，大幅海报保留高密度屏的文字细节。
+    quality = 97 if source[0] * source[1] >= 8_000_000 else 94
+    metadata = "keep=icc" if profile else "strip"
+    output = f".jpg[Q={quality},{metadata},optimize-coding,subsample-mode=off]"
+    results = {}
+    deadline = time.monotonic() + 4
     try:
-        with TemporaryDirectory(prefix="poster-", dir=library_config_path()) as directory:
-            for width, height in sizes.items():
-                scale = f"scale={width}:{height}:flags=lanczos:in_range=full:out_range=full"
-                # 4:2:0 图片缩至一半时，直接缩放会跳过色度插值，彩色文字边缘易变粗。
-                if width == (source_width + 1) // 2:
-                    scale = "scale=iw:ih:flags=bilinear:in_range=full:out_range=full,format=yuvj444p," + scale
-                command.extend([
-                    "-map", "0:v:0", "-vf", scale,
-                    "-frames:v", "1", "-c:v", "mjpeg", "-qmin", "1", "-q:v", "1", "-threads", "1",
-                    "-pix_fmt", "yuvj444p", "-f", "image2", "-update", "1", f"{width}.jpg",
-                ])
+        for width, height in sizes.items():
             if stopped():
                 return {}
-            subprocess.run(command, cwd=directory, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           timeout=4, check=True)
-            results = {}
-            for width, height in sizes.items():
-                if stopped():
-                    return {}
-                path = Path(directory) / f"{width}.jpg"
-                if path.stat().st_size >= len(data):
-                    continue
-                content = path.read_bytes()
-                if not content.endswith(b"\xff\xd9"):
+            command = [
+                binary, "resize", "stdin[access=sequential,fail-on=error]", output,
+                str(width / source[0]), "--vscale", str(height / source[1]), "--gap", "2",
+                "--vips-concurrency=1",
+            ]
+            content = subprocess.run(
+                command, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env={**os.environ, "VIPS_BLOCK_UNTRUSTED": "1"}, check=True, timeout=deadline - time.monotonic(),
+            ).stdout
+            if stopped():
+                return {}
+            if not content.endswith(b"\xff\xd9"):
+                return None
+            if len(content) >= len(data):
+                continue
+            with Image.open(BytesIO(content), formats=("JPEG",)) as image:
+                if image.size != (width, height) or image.mode != "RGB" or image.info.get("icc_profile") != profile:
                     return None
-                with Image.open(BytesIO(content), formats=("JPEG",)) as output:
-                    if output.size != (width, height) or output.mode != "RGB":
-                        return None
-                results[width] = content
-            return results
+            results[width] = content
+        return results
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
 
 def _poster_variants(data: bytes, widths: Iterable[int], stopped: Callable[[], bool]) -> dict[int, bytes]:
     """
-    各尺寸从同一张解码后的原图独立缩小，避免反复解码和多次缩放的画质损失。
+    一次读取压缩原图，各尺寸独立缩小。正常路径只在宿主检查文件头，命令失效时兼容旧环境。
 
     :param data: 已限制大小的 JPEG 内容
     :param widths: 缓存缺失的像素宽度
@@ -810,11 +803,9 @@ def _poster_variants(data: bytes, widths: Iterable[int], stopped: Callable[[], b
                      for width in sorted(widths, reverse=True) if width in (512, 768, 1280) and width < image.width}
             if not sizes or stopped():
                 return {}
-            # 带 ICC 的图片沿用原有色彩管理。普通大图只在宿主读取文件头，不展开源像素。
-            if pixels >= _POSTER_COMMAND_PIXELS and not profile:
-                encoded = _command_posters(data, image.width, sizes, stopped)
-                if encoded is not None:
-                    return encoded
+            encoded = _vips_posters(data, image.size, sizes, profile, stopped)
+            if encoded is not None:
+                return encoded
             # 先做最大档，以便后续较小档复用大块分配。写入顺序仍由调用方决定。
             for width, height in sizes.items():
                 if stopped():
@@ -2229,7 +2220,7 @@ def _missing_artwork(key: str, widths: tuple[int, ...], full: set[Path]) -> dict
 
 def _warm_variants(data: bytes, missing: dict[int, Path], full: set[Path], stopped: Callable[[], bool]) -> int:
     """
-    单次解码并写入缺失的尺寸，预热不会驱逐已经生成的图片。
+    共用同一份压缩原图生成缺失的尺寸，预热不会驱逐已经生成的图片。
 
     :param data: 已核对版本的源图
     :param missing: 待写入的宽度及缓存路径

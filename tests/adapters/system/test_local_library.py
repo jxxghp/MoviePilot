@@ -480,6 +480,7 @@ def test_warm_artwork_after_directory_commit(tmp_path, monkeypatch):
     assert files.warm_artwork(folder, manifest, revision, lambda: True) == 0
     assert files.warm_artwork(folder, manifest, "outdated", lambda: False) == 0
     with monkeypatch.context() as patch:
+        patch.setattr(files.shutil, "which", lambda _: None)
         opened = Mock(wraps=Image.open)
         patch.setattr(Image, "open", opened)
         assert files.warm_artwork(folder, manifest, revision, lambda: False) == 3
@@ -592,6 +593,7 @@ def test_poster_variants_release_each_bitmap(monkeypatch):
     source = BytesIO()
     Image.effect_noise((1400, 2100), 40).convert("RGB").save(source, format="JPEG", quality=95)
     data = source.getvalue()
+    monkeypatch.setattr(files.shutil, "which", lambda _: None)
     original = Image.Image.resize
     sizes = []
     buffers = []
@@ -620,66 +622,63 @@ def test_poster_variants_release_each_bitmap(monkeypatch):
         buffers[-1].getpixel((0, 0))
 
 
-def test_large_poster_command_single_input_and_cleanup(tmp_path, monkeypatch):
+@pytest.mark.parametrize("size,quality", [((1536, 2305), 94), ((2401, 3599), 97)])
+def test_poster_vips_uses_only_pipes(monkeypatch, size, quality):
     """
-    冷图只通过一次标准输入交给独立进程。命令输出核验和清理后仍复用原有缓存协议。
+    普通和大幅 JPEG 都由 libvips 逐档处理，同一份压缩数据走管道，宿主不解码像素。
 
-    :param tmp_path: 私有配置目录
-    :param monkeypatch: 隔离命令路径和压缩结果
+    :param monkeypatch: 注入输出并禁止宿主展开位图
+    :param size: 用于验证奇数边长舍入的原图宽高
+    :param quality: 对应的 JPEG 质量
     """
     from io import BytesIO
-    from pathlib import Path
 
     from PIL import Image, JpegImagePlugin
 
     source = BytesIO()
-    Image.effect_noise((1536, 2304), 40).convert("RGB").save(source, format="JPEG", quality=95)
+    Image.effect_noise(size, 40).convert("RGB").save(source, format="JPEG", quality=90)
     data = source.getvalue()
-    original = files._poster_variants(data, (768, 512, 1280), lambda: False)
-    monkeypatch.setattr(files, "_POSTER_COMMAND_PIXELS", 1536 * 2304)
-    monkeypatch.setattr(files, "library_config_path", lambda: tmp_path)
-    monkeypatch.setattr(files.shutil, "which", lambda _: "/tools/ffmpeg")
-    monkeypatch.setattr(JpegImagePlugin.JpegImageFile, "load", Mock(side_effect=AssertionError("主进程只读文件头")))
-    monkeypatch.setattr(Image.Image, "resize", Mock(side_effect=AssertionError("主进程不应缩放大图")))
+    outputs = {}
+    for width in (1280, 768, 512):
+        image = BytesIO()
+        Image.new("RGB", (width, round(width * size[1] / size[0]))).save(image, format="JPEG")
+        outputs[width] = image.getvalue()
+    monkeypatch.setattr(files.shutil, "which", lambda binary: "/tools/vips" if binary == "vips" else None)
+    monkeypatch.setattr(JpegImagePlugin.JpegImageFile, "load", Mock(side_effect=AssertionError("宿主只读文件头")))
+    monkeypatch.setattr(Image.Image, "resize", Mock(side_effect=AssertionError("宿主不缩放")))
 
     def command(argv, **kwargs):
         """
-        模拟多路编码输出，检查无网络输入、线程上限及大小档位约束。
+        校验每档从原图直接缩放，按原始宽高计算两个轴的比例。
         """
-        assert argv[0] == "/tools/ffmpeg"
-        filters = [argv[i + 1] for i, arg in enumerate(argv) if arg == "-vf"]
-        assert len(filters) == 3
-        assert ["format=yuvj444p," in row for row in filters] == [False, True, False]
-        assert argv.count("-i") == 1 and argv[argv.index("-i") + 1] == "pipe:0"
-        assert argv[argv.index("-protocol_whitelist") + 1] == "pipe"
-        assert argv[argv.index("-max_pixels") + 1] == str(files._POSTER_MAX_PIXELS)
-        assert all(argv[i + 1] == "1" for i, option in enumerate(argv) if option in ("-threads", "-frames:v"))
-        assert kwargs["input"] == data and kwargs["check"] and kwargs["timeout"] > 0
-        directory = Path(kwargs["cwd"])
-        assert directory.parent == tmp_path
-        assert [arg for arg in argv if arg.endswith(".jpg")] == ["1280.jpg", "768.jpg", "512.jpg"]
-        for width, content in original.items():
-            (directory / f"{width}.jpg").write_bytes(content)
+        assert argv[:3] == ["/tools/vips", "resize", "stdin[access=sequential,fail-on=error]"]
+        assert argv[3] == f".jpg[Q={quality},strip,optimize-coding,subsample-mode=off]"
+        width = round(float(argv[4]) * size[0])
+        assert float(argv[argv.index("--vscale") + 1]) == round(width * size[1] / size[0]) / size[1]
+        assert "--vips-concurrency=1" in argv and kwargs["env"]["VIPS_BLOCK_UNTRUSTED"] == "1"
+        assert kwargs["input"] is data and kwargs["stdout"] == subprocess.PIPE
+        assert kwargs["check"] and 0 < kwargs["timeout"] <= 4
+        return subprocess.CompletedProcess(argv, 0, stdout=outputs[width])
 
     process = Mock(side_effect=command)
     monkeypatch.setattr(files.subprocess, "run", process)
-    assert files._poster_variants(data, (768, 999, 512, 1280), lambda: False) == original
+    assert files._poster_variants(data, (768, 999, 512, 1280, 512), lambda: False) == outputs
+    assert process.call_count == 3
     assert files._poster_variants(data, (512,), lambda: True) == {}
-    process.assert_called_once()
-    assert not list(tmp_path.iterdir())
+    assert process.call_count == 3
+    assert files._poster_variants(data, (768, 512), lambda: process.call_count > 3) == {}
+    assert process.call_count == 4
 
 
-@pytest.mark.parametrize("failure", ["missing", "timeout", "invalid", "wrong-size", "icc"])
-def test_poster_command_failure_preserves_image(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize("failure", ["missing", "timeout", "invalid", "wrong-size", "icc", "error"])
+def test_poster_command_failure_preserves_image(monkeypatch, failure):
     """
-    命令不可用、超时、异常产物及带有色彩配置的图片均保留原有高质量缩放行为。
+    缺少命令、超时、输出损坏或丢失色彩配置时保留兼容缩放行为。
 
-    :param tmp_path: 私有工作区
     :param monkeypatch: 模拟命令及输出
     :param failure: 不能接纳命令结果的原因
     """
     from io import BytesIO
-    from pathlib import Path
 
     from PIL import Image
 
@@ -688,25 +687,28 @@ def test_poster_command_failure_preserves_image(tmp_path, monkeypatch, failure):
         source, format="JPEG", quality=92, icc_profile=b"test-profile" if failure == "icc" else None,
     )
     data = source.getvalue()
+    monkeypatch.setattr(files.shutil, "which", lambda _: None)
     expected = files._resize_poster(data, 512)
     assert expected != data
-    monkeypatch.setattr(files, "_POSTER_COMMAND_PIXELS", 1)
-    monkeypatch.setattr(files, "library_config_path", lambda: tmp_path)
-    monkeypatch.setattr(files.shutil, "which", lambda _: None if failure == "missing" else "/tools/ffmpeg")
+    if failure != "missing":
+        monkeypatch.setattr(files.shutil, "which", lambda _: "/tools/vips")
 
     def failed_command(argv, **kwargs):
         """
-        用错误尺寸、截断字节和超时验证失败路径。
+        验证非零退出码、尺寸不符、色彩配置丢失、截断和超时。
         """
-        path = Path(kwargs["cwd"]) / "512.jpg"
-        path.write_bytes(b"incomplete")
-        if failure == "wrong-size":
-            Image.new("RGB", (1, 1)).save(path)
         if failure == "timeout":
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if failure == "error":
+            raise subprocess.CalledProcessError(1, argv)
+        if failure == "icc":
+            assert "keep=icc" in argv[3]
+        output = BytesIO()
+        Image.new("RGB", (512, 768) if failure == "icc" else (1, 1)).save(output, format="JPEG")
+        content = output.getvalue()
+        return subprocess.CompletedProcess(argv, 0, stdout=content[:-2] if failure == "invalid" else content)
 
     process = Mock(side_effect=failed_command)
     monkeypatch.setattr(files.subprocess, "run", process)
     assert files._resize_poster(data, 512) == expected
-    assert process.call_count == (0 if failure in ("missing", "icc") else 1)
-    assert not list(tmp_path.iterdir())
+    assert process.call_count == (0 if failure == "missing" else 1)

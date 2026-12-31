@@ -74,13 +74,15 @@ def test_build_context_excludes_runtime_state_and_keeps_release_inputs() -> None
     assert "frontend-dist" not in dockerignore
 
 
-def test_runtime_keeps_cron_and_both_git_paths() -> None:
+def test_runtime_keeps_cron_vips_and_both_git_paths() -> None:
     """
-    证书续期继续使用 cron，Git 命令仅在内容和属性匹配时才允许合并。
+    保留证书续期和缩略图命令，Git 命令仅在内容和属性匹配时才允许合并。
     """
     packages = _read(DOCKERFILE).split("FROM base AS prepare_package", 1)[1].split("\nFROM ", 1)[0]
     assert "systemd-standalone-sysusers" in packages
     assert "cron" in shlex.split(packages.replace("\\\n", " "))
+    assert "libvips-tools" in shlex.split(packages.replace("\\\n", " "))
+    assert "&& vips --version" in packages
     assert 'dst="/usr/lib/git-core/$tool"' in packages
     link = packages.index('ln -f "$src" "$dst"')
     assert packages.index('cmp -s "$src" "$dst"') < link
