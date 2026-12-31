@@ -36,7 +36,13 @@ from app.application.danmaku import is_danmaku_enabled
 from app.application.localrefresh import local_scan_status, managed_local_scan, request_local_scan, stop_local_scan
 from app.application.mediaserver import MediaServerItemUnavailable, get_builtin_media_config, media_library_scope
 from app.application.mediaserverfavorite import MediaServerFavoriteRecord
-from app.application.playbackcontrol import PlaybackContext, PlaybackDenied, PlaybackSnapshot, local_playback, new_playback_id
+from app.application.playbackcontrol import (
+    PlaybackContext,
+    PlaybackDenied,
+    PlaybackSnapshot,
+    local_playback,
+    new_playback_id,
+)
 from app.application.scheduling import update_local_library_job
 from app.application.subscription.cards import LibraryCandidate
 from app.chain.mediaserver import MediaServerChain
