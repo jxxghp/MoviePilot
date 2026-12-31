@@ -12242,18 +12242,6 @@
         "target": ""
       }
     ],
-    "app.sdk.playback_admin": [
-      {
-        "kind": "ClassDef",
-        "name": "PlaybackAdmin",
-        "target": ""
-      },
-      {
-        "kind": "AsyncFunctionDef",
-        "name": "require_playback_admin",
-        "target": ""
-      }
-    ],
     "app.sdk.queries": [
       {
         "kind": "import",

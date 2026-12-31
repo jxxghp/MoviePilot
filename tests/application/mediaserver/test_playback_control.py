@@ -129,3 +129,16 @@ def test_sdk_lifecycle_cursor_and_member_isolation(monkeypatch):
     now[0] += 2
     assert [event.action for event in playback.playback_events(events[-1].cursor, 2)] == ["stopped"]
     assert playback.list_active_sessions() == ()
+
+
+def test_admin_sdk_preserves_published_dependency_identity():
+    """
+    已发布的插件导入路径与 FastAPI 实际依赖对象保持一致。
+    """
+    from app.sdk import playback_admin
+    from app.sdk.playback_admin import access
+
+    assert playback_admin.PlaybackAdmin is access.PlaybackAdmin
+    assert playback_admin.require_playback_admin is access.require_playback_admin
+    with pytest.raises(AttributeError):
+        getattr(playback_admin, "unknown_policy")
