@@ -1789,6 +1789,30 @@ class Ugreen:
             return None, None
         return cached_id, season_episodes
 
+    def get_season_episode_ids(self, item_id: str, season: int) -> Optional[Dict[int, str]]:
+        """
+        查询指定季的集号到媒体服务器条目标识映射。
+
+        绿联媒体库服务不支持按季 ParentId 查询子条目（/Users/{uid}/Items 返回 400），
+        改用 Shows/{id}/Episodes 接口读取季内分集。
+
+        :param item_id: 剧集条目标识
+        :param season: 季号
+        :return: 集号到条目 ID 映射；无法构造浏览配置或查询失败时返回 None
+        """
+        cfg = self._media_service_browse_config()
+        if not cfg:
+            return None
+        episodes = emby_season_episodes(cfg, str(item_id), season=season)
+        if episodes is None:
+            return None
+        episode_ids: Dict[int, str] = {}
+        for episode in episodes:
+            if episode.episode_number is None or not episode.item_id:
+                continue
+            episode_ids[int(episode.episode_number)] = episode.item_id
+        return episode_ids
+
     def refresh_root_library(self, scan_mode: Optional[Union[str, int]] = None) -> Optional[bool]:
         """
         请求刷新缓存中的全部媒体库；媒体库服务模式暂不支持。
@@ -1954,6 +1978,55 @@ class Ugreen:
             local_sort=True,
         )
 
+    def __browse_media_service_season(
+        self,
+        cfg: EmbyBrowseConfig,
+        *,
+        parent_id: str,
+        item_type: Optional[str],
+        start_index: int,
+        limit: int,
+    ) -> Optional[_SchemaMediaServerBrowsePage]:
+        """
+        浏览媒体库服务中某一季的分集。
+
+        绿联不支持 Users/{uid}/Items 的季 ParentId 查询（返回 400），
+        改为读取 Shows/{series_id}/Episodes 接口后本地分页。
+
+        :param cfg: 媒体库服务浏览配置
+        :param parent_id: 季条目标识，格式为 `<剧集ID>-season-<季号>`
+        :param item_type: 可选条目类型过滤
+        :param start_index: 零基分页偏移
+        :param limit: 单页数量上限
+        :return: 分页浏览结果；标识格式不符或查询失败时返回 None
+        """
+        series_id, separator, season_text = str(parent_id).rpartition("-season-")
+        if not separator or not series_id or not season_text.isdigit():
+            return None
+        episodes = emby_season_episodes(
+            cfg, series_id, season_id=str(parent_id), season=int(season_text)
+        )
+        if episodes is None:
+            return None
+        if item_type:
+            wanted = str(item_type).strip().casefold()
+            episodes = [
+                episode for episode in episodes
+                if (episode.item_type or "").casefold() == wanted
+            ]
+        safe_start = max(0, int(start_index))
+        safe_limit = max(1, min(int(limit), 100))
+        page = episodes[safe_start:safe_start + safe_limit]
+        total = len(episodes)
+        return _SchemaMediaServerBrowsePage(
+            items=page,
+            total_count=total,
+            start_index=safe_start,
+            limit=safe_limit,
+            has_more=safe_start + len(page) < total,
+            next_start_index=safe_start + len(page),
+        )
+
     def browse_items(
         self,
         *,
@@ -1974,6 +2047,16 @@ class Ugreen:
         _ = username
         cfg = self._media_service_browse_config()
         if cfg:
+            if parent_id:
+                season_page = self.__browse_media_service_season(
+                    cfg,
+                    parent_id=str(parent_id),
+                    item_type=item_type,
+                    start_index=start_index,
+                    limit=limit,
+                )
+                if season_page is not None:
+                    return season_page
             return emby_browse_items(
                 cfg,
                 library_id=library_id,
