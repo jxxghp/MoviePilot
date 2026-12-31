@@ -616,10 +616,15 @@ class _Index:
 # 分块只保存成员进度填充前的展示字段及根目录内相对路径。不要把整个用户视图序列化。
 _CardRow = tuple[MediaServerItemDetail, int, dict[str, str], str, str, str]
 _GroupRow = tuple[str, str, dict[str, list[str]], dict[str, str], list[_CardRow]]
+# 仅本次扫描保留已验块中的目录顺序、元数据位置和卡片顺序，不改变磁盘格式。
+type _BlockLayout = dict[int, list[tuple[Path, bool, list[str]]]]
 # 分块中短路径、标题和编号多数只使用一次。只缓存字段名，避免全局字符串缓存长期占用扫描临时对象所在的内存页。
 _CARD_ROWS = TypeAdapter(list[_GroupRow], config=ConfigDict(cache_strings="keys"))
 _CARD_DETAIL: TypeAdapter[_CardRow] = TypeAdapter(_CardRow)
 _CARD_BLOCK = 128
+# 仅复用同一块内重复出现的字符串，不缓存标题、简介、账号或路径。
+_SHARED_FIELDS = frozenset(("server", "server_type", "item_type", "media_type", "year", "series_id",
+                            "series_name", "season_id", "parent_id", "season_name"))
 
 
 class _Overview(NamedTuple):
@@ -976,21 +981,32 @@ class _CardPages:
                 fragments[self._lookup[key]].setdefault(path, []).append(key)
         return fragments
 
-    def publish(self, snapshot: _Index, previous: Optional["_CardPages"], *, verified: bool) -> bool:
+    def publish(self, snapshot: _Index, previous: Optional["_CardPages"], *, verified: bool,
+                layout: _BlockLayout | None = None) -> bool:
         """
         逐块核对摘要，写入中断时不能覆盖当前在用的块。目录版本在读取时再归并。
 
         :param snapshot: 已验证的完整快照
         :param previous: 已发布的分块及位置，首次建库时为空
         :param verified: 本轮已读回并校验过上次提交的全部分块
+        :param layout: 当前扫描核验过的原始分块布局，不跨发布代使用
         :return: 所有新块均已确认写入或可复用
         """
         self.overview = _Overview.collect([row for row in snapshot.items.values() if not row.parent_id])
         self._partition(snapshot, previous)
         if previous:
             self._reuse_tables(previous)
+        delta = snapshot.directory_delta
+        dirty = delta[1] if verified and previous and delta and delta[0] == previous.fingerprint else None
         seen: set[Path] = set()
         for number, fragments in self._fragments(snapshot.groups).items():
+            old = previous._blocks.get(number) if previous else None
+            # 目录可能跨块，分块迭代顺序变化时首片承担的来源摘要、别名和冲突信息也会迁移。
+            if (old and layout and dirty is not None and dirty.isdisjoint(fragments)
+                    and layout.get(number) == [(path, path not in seen, keys) for path, keys in fragments.items()]):
+                self._blocks[number] = old
+                seen.update(fragments)
+                continue
             rows: list[_GroupRow] = []
             for path, keys in fragments.items():
                 group = snapshot.groups[path]
@@ -1000,7 +1016,6 @@ class _CardPages:
                 seen.add(path)
             data = _CARD_ROWS.dump_json(rows, exclude_defaults=True)
             digest = hashlib.sha256(data).digest()
-            old = previous._blocks.get(number) if previous else None
             if old and old[1] == digest and verified:
                 self._blocks[number] = old
                 continue
@@ -1074,21 +1089,27 @@ class _CardPages:
                 selected.update(self._children.get(target, ()))
         return sorted(selected)
 
-    def groups(self, keys: tuple[str, ...] | None = None) -> dict[Path, _Cards] | None:
+    def groups(self, keys: tuple[str, ...] | None = None, *,
+               layout: _BlockLayout | None = None) -> dict[Path, _Cards] | None:
         """
         按发布时的摘要校验并还原原始目录卡片。任一必需块缺失时，整次读取按未命中处理。
 
         :param keys: 本次需要的条目标识，省略时用于全库合并或增量比较
+        :param layout: 后台发布时记录经核验的分块布局，浏览时省略
         :return: 未合并的目录卡片
         """
         groups: dict[Path, _Cards] = {}
         for number in self._select(keys):
+            shared: dict[str, str] | None = {} if layout is not None else None
             slot, digest = self._blocks[number]
             data = self._cache(number, slot).verified(digest)
             if not data:
                 return None
             for relative, signature, shows, aliases, rows in _CARD_ROWS.validate_json(data):
                 path = self.root / relative
+                if layout is not None:
+                    layout.setdefault(number, []).append((path, bool(signature or shows or aliases),
+                                                          [row[0].item_id for row in rows]))
                 if path not in groups:
                     groups[path] = _Cards(self._folder, {})
                 group = groups[path]
@@ -1096,18 +1117,27 @@ class _CardPages:
                     group.signature = signature
                 group.shows.update({key: set(ids) for key, ids in shows.items()})
                 group.aliases.update(aliases)
-                self._restore_rows(group, rows)
+                self._restore_rows(group, rows, shared)
         return groups
 
-    def _restore_rows(self, group: _Cards, rows: list[_CardRow]) -> None:
+    def _restore_rows(self, group: _Cards, rows: list[_CardRow], shared: dict[str, str] | None = None) -> None:
         """
         把同一目录的跨块版本和图片还原到当前授权根目录下，保留目录合并前的原始值。
+
+        :param group: 当前目录的卡片组
+        :param rows: 已验证的原始行
+        :param shared: 仅供本次扫描使用的单块字符串表，成员读取无需构造
         """
         for item, updated, paths, art, backdrop, thumb in rows:
             key = item.item_id
             if any(Path(name).is_absolute() or ".." in Path(name).parts
                    for name in (*paths.values(), art, backdrop, thumb) if name):
                 raise ValueError("媒体索引含非相对路径")
+            if shared is not None:
+                # 只替换原本显式设置的字段，保留未设置与显式空值的区别。浅拷贝同时收紧字段集合。
+                values = {name: shared.setdefault(value, value) for name in item.model_fields_set & _SHARED_FIELDS
+                          if isinstance(value := getattr(item, name), str)}
+                item = item.model_copy(update=values)
             group.items[key] = item
             group.updated[key] = updated
             if paths:
@@ -1316,11 +1346,14 @@ class _LibraryIndex:
                               entry.sidecars, entry.metadata, owner.sidecars if owner else None,
                               owner.metadata if owner else None)
 
-    def _previous_groups(self) -> tuple[dict[Path, _Cards], bool]:
+    def _previous_groups(self, layout: _BlockLayout | None) -> tuple[dict[Path, _Cards], bool]:
         """
         校验已提交分块供增量构建与发布共同使用。未命中时仍可复用在途请求持有的原始卡片。
+
+        :param layout: 本次扫描的旧分块布局，只有完整命中时才允许复用
+        :return: 可参与比较的目录组和完整校验结果
         """
-        if self._pages and (groups := self._pages.groups()) is not None:
+        if self._pages and (groups := self._pages.groups(layout=layout)) is not None:
             return groups, True
         previous = self._active() if self._active else None
         return (previous.groups if previous else {}), False
@@ -1426,7 +1459,8 @@ class _LibraryIndex:
             try:
                 if not directories or not tree.readable():
                     raise OSError("未能读取完整目录")
-                previous, verified = self._previous_groups()
+                layout: _BlockLayout | None = {} if candidate is not None else None
+                previous, verified = self._previous_groups(layout)
                 changed = candidate.directory_changes(self._version) if verified and candidate is not None else None
                 snapshot = self._build(directories, progress, previous, changed)
                 if verified and candidate is not None:
@@ -1438,7 +1472,7 @@ class _LibraryIndex:
                     tree.release(directories)
             del directories
             pages = _CardPages(self._folder, snapshot, 1 - self._pages.slot if self._pages else 0)
-            snapshot.pages = pages if pages.publish(snapshot, self._pages, verified=verified) else None
+            snapshot.pages = pages if pages.publish(snapshot, self._pages, verified=verified, layout=layout) else None
             if candidate is None:
                 self._pages = snapshot.pages
                 self._active = ref(snapshot)

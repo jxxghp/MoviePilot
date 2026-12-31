@@ -2206,6 +2206,57 @@ def test_unchanged_scan_repairs_missing_legacy_revision(standalone: SimpleNamesp
     assert not repo.local_revisions({**generations, "a": "expired"})
 
 
+def test_verified_card_blocks_follow_metadata_owner(standalone: SimpleNamespace,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    删除相同版本的来源后，跨块目录的首片会迁移。旧片保留给并发读者，新片只写一次元数据。
+
+    :param standalone: 隔离的缓存和分库
+    :param monkeypatch: 每块只容纳一个编号，记录实际编码
+    """
+    monkeypatch.setattr(library, "_CARD_BLOCK", 1)
+    folder = files.LocalFolder(id="test", name="测试", root=standalone.shows)
+    first, second, shared = (folder.root / name for name in ("a", "b", "z"))
+    groups = {}
+    for path, ids in ((first, "a"), (second, "b"), (shared, "ab")):
+        group = library._Cards(folder, {})
+        group.signature = path.name
+        for key in ids:
+            group.items[key] = library.MediaServerItemDetail(item_id=key, title=key, server="测试服务器")
+            group.updated[key] = 1
+        groups[path] = group
+    groups[shared].aliases = {"legacy": "b"}
+    old = library._Index(groups)
+    old.groups = groups
+    old.fingerprint = "first"
+    previous = library._CardPages(folder, old, 0)
+    assert previous.publish(old, None, verified=False)
+    layout = {}
+    restored = previous.groups(layout=layout)
+    assert restored is not None
+    assert restored[shared].items["a"].model_fields_set == groups[shared].items["a"].model_fields_set
+    frozen = library._Index(restored)
+    frozen.groups = restored
+    frozen.directory_delta = old.fingerprint, frozenset(), frozenset()
+    stable = library._CardPages(folder, frozen, 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(stable, "_row", Mock(side_effect=AssertionError("不变的已验证块不应重编码")))
+        assert stable.publish(frozen, previous, verified=True, layout=layout)
+        assert stable._blocks == previous._blocks
+
+    del restored[first]
+    changed = library._Index(restored)
+    changed.groups = restored
+    changed.directory_delta = old.fingerprint, frozenset({first}), frozenset({"a"})
+    current = library._CardPages(folder, changed, 1)
+    assert current.publish(changed, previous, verified=True, layout=layout)
+    decoded = current.groups(("b",))
+    assert decoded[shared].signature == "z" and decoded[shared].aliases == {"legacy": "b"}
+    assert current.groups(("a",))[shared].signature == ""
+    assert previous.groups(("a",))[shared].signature == "z"
+    assert first in previous.groups() and first not in current.groups()
+
+
 def test_incremental_episode_reuses_committed_cards(standalone: SimpleNamespace,
                                                     monkeypatch: pytest.MonkeyPatch) -> None:
     """
