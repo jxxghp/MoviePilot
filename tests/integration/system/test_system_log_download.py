@@ -263,3 +263,33 @@ def test_log_zip_cancellation_closes_partial_archive(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         system_endpoint._build_log_zip_data("test", [entry], check_cancelled)
     assert data.closed and seen == [0, 1]
+
+
+def test_compressed_rotation_exports_original_text(isolated_log_path, system_runtime, monkeypatch):
+    """
+    新旧轮转混排保持文件名、正文和份数，磁盘写失败时保留明文。
+    """
+    from unittest.mock import Mock
+
+    from app.runtime import log
+
+    path = isolated_log_path / "moviepilot.log"
+    path.with_suffix(".log.1").write_bytes(b"previous")
+    text = "媒体索引完成\n".encode() * 5000
+    path.write_bytes(text)
+    handler = log._ArchiveHandler(path, maxBytes=len(text), backupCount=2, encoding="utf-8")
+    try:
+        handler.doRollover()
+        assert (isolated_log_path / "moviepilot.log.1.gz").stat().st_size < len(text)
+        response = asyncio.run(system_endpoint.download_logging(name="moviepilot", _=SimpleNamespace(), runtime=system_runtime))
+        with zipfile.ZipFile(io.BytesIO(asyncio.run(_read_streaming_body(response)))) as archive:
+            contents = {Path(name).name: archive.read(name) for name in archive.namelist()}
+            assert contents == {"moviepilot.log": b"", "moviepilot.log.1": text, "moviepilot.log.2": b"previous"}
+        handler.stream.write(text.decode())
+        monkeypatch.setattr(log.tempfile, "NamedTemporaryFile", Mock(side_effect=OSError("full")))
+        handler.doRollover()
+        assert (isolated_log_path / "moviepilot.log.1").read_bytes() == text
+        assert (isolated_log_path / "moviepilot.log.2.gz").exists()
+        assert not (isolated_log_path / "moviepilot.log.2").exists()
+    finally:
+        handler.close()

@@ -3,6 +3,8 @@
 """
 
 import errno
+import os
+import shutil
 from dataclasses import replace
 from pathlib import Path
 
@@ -73,6 +75,9 @@ def _patch_package_paths(
 
 
 def _write_plugin(root: Path, plugin_id: str, filename: str, content: str) -> Path:
+    """
+    在隔离插件目录中写入一个可恢复文件并返回其路径。
+    """
     plugin_dir = root / plugin_id
     plugin_dir.mkdir(parents=True, exist_ok=True)
     target = plugin_dir / filename
@@ -377,3 +382,54 @@ def test_market_refresh_failure_preserves_previous_snapshot(monkeypatch, tmp_pat
 
     assert package.refresh_persistent_backup("demo") is False
     assert (backup_dir / "plugin.py").read_text(encoding="utf-8") == "old"
+
+
+def test_backup_reuses_only_identical_files_inside_one_snapshot(monkeypatch, tmp_path):
+    """
+    同一插件内复用相同资源，跨插件、运行目录、恢复后的文件保持独立。
+    """
+    runtime = _patch_docker_paths(monkeypatch, tmp_path, reset=True)
+    source = _write_plugin(runtime, "demo", "a.js", "x" * 25000)
+    other = _write_plugin(runtime, "other", "a.js", "")
+    shutil.copy2(source, other)
+    shutil.copy2(source, source.with_name("b.js"))
+    changed = _write_plugin(runtime, "demo", "c.js", "x" * 24999 + "z")
+    shutil.copystat(source, changed)
+    executable = Path(shutil.copy2(source, source.with_name("d.js")))
+    executable.chmod(0o755)
+    backup = tmp_path / "config" / "plugins_backup"
+    SystemChain.backup_plugins()
+    saved = backup / "demo" / "a.js"
+    assert saved.samefile(saved.with_name("b.js"))
+    assert not saved.samefile(saved.with_name("c.js"))
+    assert saved.with_name("c.js").read_bytes() == changed.read_bytes()
+    assert not saved.samefile(saved.with_name("d.js"))
+    assert not saved.samefile(backup / "other" / "a.js")
+    assert not saved.samefile(source)
+    source.write_bytes(b"changed")
+    assert saved.read_bytes() == b"x" * 25000
+    SystemChain.restore_plugins()
+    assert not backup.exists()
+    assert source.read_bytes() == b"x" * 25000
+    assert not source.samefile(source.with_name("b.js"))
+
+
+def test_refresh_backup_without_hardlinks(monkeypatch, tmp_path):
+    """
+    不支持硬链接的共享挂载仍生成完整、可独立读取的备份。
+    """
+    manager, runtime, backup = _patch_package_paths(monkeypatch, tmp_path)
+    source = _write_plugin(runtime, "demo", "a.js", "x" * 25000)
+    shutil.copy2(source, source.with_name("b.js"))
+
+    def reject_link(*_args, **_kwargs):
+        """
+        模拟共享卷不支持硬链接。
+        """
+        raise OSError(errno.EPERM, "link unavailable")
+
+    monkeypatch.setattr(os, "link", reject_link)
+    assert manager.refresh_persistent_backup("demo")
+    saved = backup / "demo" / "a.js"
+    assert not saved.samefile(saved.with_name("b.js"))
+    assert saved.read_bytes() == saved.with_name("b.js").read_bytes() == source.read_bytes()

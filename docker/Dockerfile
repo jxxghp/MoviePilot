@@ -106,7 +106,9 @@ RUN apt-get update \
     postgresql-client-16 \
     postgresql-client-18 \
     libchromaprint-tools \
+    libvips-tools \
     libjemalloc2 \
+    && vips --version \
     && dpkg-reconfigure --frontend noninteractive tzdata \
     && ln -s /usr/lib/*-linux-gnu/libjemalloc.so.2 /usr/local/lib/libjemalloc.so \
     && apt-get autoremove -y \

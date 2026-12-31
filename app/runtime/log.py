@@ -6,16 +6,19 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import gzip
 import inspect
 import logging
 import os
 import queue
 import re
+import shutil
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -551,6 +554,63 @@ def wrap_for_plugin_instance(
     return _sync_wrapped
 
 
+class _ArchiveHandler(RotatingFileHandler):
+    """
+    主程序和插件保留原轮转份数。兼容升级前明文归档，压缩失败时保留完整明文。
+    """
+
+    def doRollover(self) -> None:
+        """
+        按相同序号移动两种历史格式，仅压缩刚关闭的文件，避免重写已有归档。
+        """
+        if self.backupCount > 0:
+            # 标准处理器只在存在上一个明文序号时才覆盖末档，压缩归档会留下明文空档。
+            Path(f"{self.baseFilename}.{self.backupCount}").unlink(missing_ok=True)
+        for number in range(self.backupCount, 0, -1):
+            source = Path(f"{self.baseFilename}.{number}.gz")
+            if number == self.backupCount:
+                source.unlink(missing_ok=True)
+            elif source.is_file() and not source.is_symlink():
+                source.replace(f"{self.baseFilename}.{number + 1}.gz")
+        # 由标准处理器完成流的关闭、明文轮转和延迟重新打开。
+        super().doRollover()
+        if self.backupCount > 0:
+            self._compress(Path(self.baseFilename + ".1"))
+
+    @staticmethod
+    def _compress(archive: Path) -> None:
+        """
+        低压缩级别流式写入同目录临时文件，保持修改时间与下载顺序。
+
+        :param archive: 已关闭的明文轮转文件
+        """
+        temporary = None
+        try:
+            if archive.is_symlink():
+                return
+            info = archive.stat()
+            if not 4096 <= info.st_size <= 64 * 1024 * 1024:
+                return
+            with archive.open("rb") as reader, tempfile.NamedTemporaryFile(dir=archive.parent, delete=False) as target:
+                temporary = Path(target.name)
+                with gzip.GzipFile(filename="", fileobj=target, mode="wb", compresslevel=1) as writer:
+                    shutil.copyfileobj(reader, writer, length=65536)
+            current = archive.stat()
+            if (temporary.stat().st_size >= info.st_size or not os.path.samestat(info, current)
+                    or current.st_size != info.st_size or current.st_mtime_ns != info.st_mtime_ns):
+                return
+            os.utime(temporary, ns=(info.st_atime_ns, info.st_mtime_ns))
+            temporary.replace(str(archive) + ".gz")
+            archive.unlink()
+        except OSError:
+            # 保留明文供本次诊断，压缩失败不阻止下一条日志写入。
+            return
+        finally:
+            if temporary is not None:
+                with suppress(OSError):
+                    temporary.unlink(missing_ok=True)
+
+
 class NonBlockingFileHandler:
     """
     使用后台队列和滚动文件处理器写入业务日志。
@@ -614,7 +674,8 @@ class NonBlockingFileHandler:
             if handler:
                 return handler
             file_path.parent.mkdir(parents=True, exist_ok=True)
-            handler = RotatingFileHandler(
+            handler_type = RotatingFileHandler if file_path.parent.name == "subscriptions" else _ArchiveHandler
+            handler = handler_type(
                 filename=str(file_path),
                 maxBytes=_SCOPED_LOG_MAX_BYTES if file_path.parent.name == "subscriptions" else log_settings.LOG_MAX_FILE_SIZE_BYTES,
                 backupCount=_SCOPED_LOG_BACKUPS if file_path.parent.name == "subscriptions" else log_settings.LOG_BACKUP_COUNT,

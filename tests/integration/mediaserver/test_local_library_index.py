@@ -596,3 +596,99 @@ def test_publication_streams_verified_directory_parts(catalog: SimpleNamespace, 
     assert state._part(prefix, slot).write(b"{}")
     with pytest.raises(OSError, match="不可用"):
         list(tree.publication_directories())
+
+
+def test_incremental_directory_parts_match_full_publication(catalog: SimpleNamespace,
+                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    增量发布仅编码变更所在分块，删除、同块冲突和未变化块损坏时仍与全量一致。
+
+    :param catalog: 隔离的媒体根目录
+    :param monkeypatch: 统计实际编码行数
+    """
+    root = catalog.root
+    stamp = (0, 1, 2, 3, 4)
+    paths = tuple(root / str(i) for i in range(600))
+    rows = {p: files.DirectorySnapshot(stamp, (), {p / "a.mp4": 1}, {}, {}) for p in paths}
+    rows[root] = files.DirectorySnapshot(stamp, paths, {}, {}, {})
+    state = files._DirectoryState(root, "parts", partitioned=True)
+    state.publish(rows)
+    state.release()
+    encode = Mock(wraps=files._DirectoryState._row)
+    monkeypatch.setattr(files._DirectoryState, "_row", staticmethod(encode))
+    candidate = state.stage()
+    candidate.publish(rows, changed=frozenset())
+    assert candidate.version is state.version and not encode.called
+    removed, updated = paths[:2]
+    new = rows.copy()
+    del new[removed]
+    new[updated] = replace(new[updated], videos={updated / "b.mp4": 2})
+    new[root] = replace(new[root], children=paths[1:])
+    changed = frozenset({root, removed, updated})
+    prefixes = {files.identity(str(path))[:2] for path in changed}
+    candidate = state.stage()
+    candidate.publish(new, changed=changed)
+    assert encode.call_count == sum(files.identity(str(path))[:2] in prefixes for path in new)
+    candidate.release()
+    assert state.restore() == rows and candidate.restore() == new
+    full = files._DirectoryState(root, "full", partitioned=True)
+    full.publish(new)
+    assert full.checkpoint()["digest"] == candidate.checkpoint()["digest"]
+    prefix, slot, _ = next(part for part in candidate.checkpoint()["parts"] if part[0] not in prefixes)
+    assert candidate._part(prefix, slot).write(b"{}")
+    repaired = candidate.stage()
+    repaired.publish(new, changed=frozenset())
+    repaired.release()
+    assert repaired.restore() == new
+
+
+def test_catalog_summary_shares_only_equal_values(catalog: SimpleNamespace) -> None:
+    """
+    同代查询行复用定位表和季、剧编号，标题、顺序和卡片取值与直接读取保持一致。
+
+    :param catalog: 隔离的分库和成员
+    """
+    for episode in (1, 2):
+        (catalog.root / f"Example.S01E0{episode}.mkv").touch()
+    view = library.LocalLibrary(catalog.first, history=False)
+    _, snapshot = view._snapshots[0]
+    pages = snapshot.pages
+    assert pages is not None
+    summary = pages.summary()
+    assert summary is not None and pages.summary() is summary
+    first, second = [row for row in summary.rows.values() if row.kind == "Episode"]
+    assert first.parent is second.parent and first.series is second.series
+    assert first.key is next(key for key in pages._lookup if key == first.key)
+    assert {first.episode, second.episode} == {1, 2}
+    for row in (first, second):
+        card = snapshot.items[row.key].model_dump(mode="json", exclude_defaults=True)
+        assert library._CatalogRow.from_card(card, row.updated) == row
+
+
+def test_artwork_queue_releases_only_after_writing(monkeypatch, tmp_path) -> None:
+    """
+    新一代覆盖旧预热任务。多个分库共享一次回收，命中缓存时不触发全局回收。
+    """
+    from app.startup.composition import localindex
+
+    release = Mock()
+    generate = Mock(side_effect=[2, 3, 0])
+    submit = Mock()
+    monkeypatch.setattr(localindex, "release_task_memory", release)
+    monkeypatch.setattr(localindex.locallibrary, "warm_artwork", generate)
+    monkeypatch.setattr(localindex, "_artwork_pending", {})
+    monkeypatch.setattr(localindex, "_artwork_active", False)
+    monkeypatch.setattr(localindex, "is_local_scan_stopped", lambda: False)
+    monkeypatch.setattr(localindex, "ThreadHelper", lambda: SimpleNamespace(submit=submit))
+    folders = [files.LocalFolder(id=key, name=key, root=tmp_path / key) for key in ("a", "b")]
+    receipts = {row.id: {"directories": {}} for row in folders}
+    localindex._queue_artwork(folders, receipts, "old")
+    localindex._queue_artwork(folders, receipts, "latest")
+    submit.assert_called_once()
+    submit.call_args.args[0]()
+    assert [call.args[2] for call in generate.call_args_list] == ["latest", "latest"]
+    release.assert_called_once()
+    localindex._queue_artwork(folders[:1], receipts, "unchanged")
+    submit.call_args.args[0]()
+    assert generate.call_count == 3
+    release.assert_called_once()

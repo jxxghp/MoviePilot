@@ -2,11 +2,15 @@
 本地媒体探测和兼容分片的进程边界。使用固定探测结果，不依赖宿主安装 FFmpeg。
 """
 
+import asyncio
 import json
 import os
 import subprocess
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import ContextVar
 from threading import BoundedSemaphore, Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -182,6 +186,90 @@ def test_concurrent_render_shares_output_without_blocking_probe(video, monkeypat
     assert runner.call_count == 3
 
 
+def test_render_cache_releases_idle_entries_in_expiry_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    先命中的旧条目仍按生成时间过期，回看不续期，最后一项释放后停止唤醒。
+
+    :param monkeypatch: 控制单调时间并捕获主循环投递
+    """
+    clock = Mock(return_value=1.0)
+    loop = Mock()
+    monkeypatch.setattr(files, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(files, "main_loop_registry", SimpleNamespace(current=loop))
+    cache = files._RenderedMedia()
+    build = Mock(side_effect=[b"first", b"next", b"new"])
+    member: ContextVar[str | None] = ContextVar("member", default=None)
+    token = member.set("viewer")
+    try:
+        assert cache.run((1,), build) == b"first"
+    finally:
+        member.reset(token)
+    queued = loop.call_soon_threadsafe.call_args
+    assert queued.kwargs["context"].run(member.get) is None
+    queued.args[0](*queued.args[1:])
+    assert loop.call_later.call_args.args[0] == 20
+    clock.return_value = 5.0
+    assert cache.run((2,), build) == b"next"
+    assert cache.run((1,), build) == b"first"
+    assert cache._bytes == 9 and loop.call_soon_threadsafe.call_count == 1
+    clock.return_value = 21.0
+    _, tick, owner = loop.call_later.call_args.args
+    tick(owner)
+    assert list(cache._cache) == [(2,)] and cache._bytes == 4
+    assert loop.call_later.call_args.args[0] == 4
+    clock.return_value = 25.0
+    tick(owner)
+    assert not cache._cache and cache._bytes == 0 and loop.call_later.call_count == 2
+    assert cache.run((1,), build) == b"new" and loop.call_soon_threadsafe.call_count == 2
+
+
+def test_render_cache_loop_replacement_and_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    未启动、投递瞬间关闭和重启均不影响取流，过时的回调不干扰新循环。
+
+    :param monkeypatch: 模拟宿主主循环的变更
+    """
+    clock = Mock(return_value=1.0)
+    registry = SimpleNamespace(current=None)
+    monkeypatch.setattr(files, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(files, "main_loop_registry", registry)
+    cache = files._RenderedMedia(byte_limit=4)
+    assert cache.run((0,), lambda: b"init") == b"init"
+    clock.return_value = 22.0
+    first = registry.current = Mock()
+    first.call_soon_threadsafe.side_effect = RuntimeError("loop closed")
+    assert cache.run((0,), lambda: b"a") == b"a" and cache._bytes == 1
+    first.call_soon_threadsafe.side_effect = None
+    assert cache.run((1,), lambda: b"b") == b"b"
+    assert first.call_soon_threadsafe.call_count == 2
+    second = registry.current = Mock()
+    assert cache.run((2,), lambda: b"c") == b"c"
+    clock.return_value = 43.0
+    for loop, expected in ((first, 3), (second, 0)):
+        callback, owner = loop.call_soon_threadsafe.call_args.args
+        callback(owner)
+        assert cache._bytes == expected
+        loop.call_later.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_render_cache_expires_without_new_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    通过真实工作线程投递到事件循环，无需下一次请求即可收回媒体数据。
+
+    :param monkeypatch: 隔离宿主登记并缩短测试中的存活时间
+    """
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(files, "main_loop_registry", SimpleNamespace(current=loop))
+    monkeypatch.setattr(files, "_RENDER_TTL", 0.025)
+    cache = files._RenderedMedia()
+    result = await asyncio.to_thread(cache.run, (1,), lambda: b"media")
+    async with asyncio.timeout(3):
+        while cache._bytes:
+            await asyncio.sleep(0.01)
+    assert not cache._cache and not cache._running and result == b"media"
+
+
 def test_render_queue_timeout_and_byte_limit(video, monkeypatch):
     """
     饱和时不创建进程，替换失效数据时保持累计字节数限制。
@@ -330,16 +418,109 @@ def test_detected_chapter_bounds_and_precedence(video, monkeypatch):
     assert not files._chapter_record("bad", path)
 
 
-def test_smb_input_seeks_and_closes(video, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_smb_input_wakes_idle_reader(video, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    没有后续定位请求时，由结束信号唤醒回环读者并释放句柄，不依赖短超时轮询。
+
+    :param video: 测试文件路径与隔离命令桩
+    :param monkeypatch: 绑定测试共享并观察真实等待结果
+    """
+    from io import BytesIO
+    from select import select
+    from threading import Event
+
+    from app.adapters.system import mediainput, readonlystorage
+    from app.schemas.file import FileItem
+    from app.schemas.system import StorageConf
+
+    path, _ = video
+    handle = BytesIO(b"test")
+    item = FileItem(storage="nas", path=str(path), name=path.name, size=4, type="file")
+    reader = SimpleNamespace(get_file_item_strict=lambda *_: item, open_file_stream=lambda _: (handle, 4))
+    monkeypatch.setattr(readonlystorage, "_accounts", lambda: [StorageConf(id="nas", type="smb")])
+    monkeypatch.setattr(readonlystorage, "_reader", lambda: reader)
+    waiting = Event()
+    signals = []
+
+    def observe(inputs, outputs, errors):
+        """
+        不额外连接监听端口，仅为测试失败设置截止时间。
+        """
+        waiting.set()
+        ready = select(inputs, outputs, errors, 3)
+        signals.extend(ready[0])
+        return ready
+
+    monkeypatch.setattr(mediainput, "select", SimpleNamespace(select=observe))
+    directory = readonlystorage.StorageDirectory("nas", "smb", path.parent)
+    with mediainput.smb_input(directory, path):
+        assert waiting.wait(3)
+    assert handle.closed and len(signals) == 1 and signals[0].fileno() == -1
+
+
+def test_smb_input_seek_interrupts_slow_receiver(video, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    旧请求只消费一个字节后停止读取，新的片尾定位仍须完成且不能预读整份文件。
+
+    :param video: 测试文件路径与隔离命令桩
+    :param monkeypatch: 注入只读共享流
+    """
+    from contextlib import closing
+    from http.client import HTTPConnection
+    from io import BytesIO
+    from socket import SO_RCVBUF, SOL_SOCKET
+    from urllib.parse import urlsplit
+
+    from app.adapters.system import readonlystorage
+    from app.adapters.system.mediainput import smb_input
+    from app.schemas.file import FileItem
+    from app.schemas.system import StorageConf
+
+    path, _ = video
+    size = 8 * 1024 * 1024
+    handle = BytesIO(b"A" * (size - 3) + b"end")
+    positions = []
+
+    def seek(offset):
+        """
+        记录新请求定位前的读取位置，不用固定休眠推测背压。
+        """
+        positions.append(handle.tell())
+        return handle.seek(offset)
+
+    stream = SimpleNamespace(read=handle.read, seek=seek, close=handle.close)
+    item = FileItem(storage="nas", path=str(path), name=path.name, size=size, type="file")
+    reader = SimpleNamespace(get_file_item_strict=lambda *_: item, open_file_stream=lambda _: (stream, size))
+    monkeypatch.setattr(readonlystorage, "_accounts", lambda: [StorageConf(id="nas", type="smb")])
+    monkeypatch.setattr(readonlystorage, "_reader", lambda: reader)
+    directory = readonlystorage.StorageDirectory("nas", "smb", path.parent)
+    with smb_input(directory, path) as url:
+        target = urlsplit(url)
+        with closing(HTTPConnection(target.hostname, target.port, timeout=3)) as slow:
+            slow.connect()
+            slow.sock.setsockopt(SOL_SOCKET, SO_RCVBUF, 16 * 1024)
+            slow.request("GET", target.path)
+            with slow.getresponse() as first:
+                assert first.status == 200 and first.read(1) == b"A"
+                with closing(HTTPConnection(target.hostname, target.port, timeout=3)) as jump:
+                    jump.request("GET", target.path, headers={"Range": f"bytes={size-3}-"})
+                    with jump.getresponse() as last:
+                        assert last.status == 206 and last.read() == b"end"
+    assert positions[0] == 0 and 0 < positions[1] < size and handle.closed
+
+
+@pytest.mark.parametrize("can_tune", [True, False])
+def test_smb_input_seeks_and_closes(video, monkeypatch: pytest.MonkeyPatch, can_tune: bool) -> None:
     """
     只通过临时回环地址访问已确认的共享文件，验证跳转、片尾、错误路径及异常退出清理。
 
     :param video: 与共享文件同名的宿主文件和命令桩
     :param monkeypatch: 隔离存储实例与共享句柄
+    :param can_tune: 操作系统是否允许调整回环发送缓冲
     """
     from http.client import HTTPConnection
     from io import BytesIO
-    from types import SimpleNamespace
+    from socket import SO_SNDBUF, SOL_SOCKET, socket
     from urllib.parse import urlsplit
 
     from app.adapters.system import readonlystorage
@@ -348,6 +529,20 @@ def test_smb_input_seeks_and_closes(video, monkeypatch: pytest.MonkeyPatch) -> N
     from app.schemas.system import StorageConf
 
     path, runner = video
+    options = []
+    original = socket.setsockopt
+
+    def configure(connection, level, option, value, *args):
+        """
+        模拟系统不支持调整发送缓冲，同时保留真实回环连接和其他套接字选项。
+        """
+        if level == SOL_SOCKET and option == SO_SNDBUF:
+            options.append(value)
+            if not can_tune:
+                raise OSError("系统保留默认发送缓冲")
+        return original(connection, level, option, value, *args)
+
+    monkeypatch.setattr(socket, "setsockopt", configure)
     handle = BytesIO(b"0123456789")
     directory = readonlystorage.StorageDirectory("nas", "smb", path.parent)
     item = FileItem(storage="nas", path=str(path), name=path.name, size=10, type="file")
@@ -368,9 +563,347 @@ def test_smb_input_seeks_and_closes(video, monkeypatch: pytest.MonkeyPatch) -> N
                 assert response.read() == expected
         client.close()
         raise ValueError("退出")
+    assert options == [16 * 1024, 16 * 1024]
     assert handle.closed
     runner.side_effect = subprocess.TimeoutExpired("ffmpeg", 45)
     with pytest.raises(subprocess.TimeoutExpired):
         files.render(path, 60, "720", remote=directory)
     command = runner.call_args.args[0]
     assert str(path) not in command and command[command.index("-protocol_whitelist") + 1] == "http,tcp"
+
+
+def test_card_poster_dimensions_and_revision(tmp_path, monkeypatch):
+    """
+    大海报请求仅在版本不变时复用，文件改写、旧客户端、软链接和小图片保持原取流逻辑。
+
+    :param tmp_path: 隔离的本地分库
+    :param monkeypatch: 统计解码次数
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    root = tmp_path.resolve()
+    monkeypatch.setattr(files.artwork_cache, "get_runtime_setting", lambda _: root)
+    folder = files.LocalFolder(id="test", name="海报", root=root)
+    source = root / "poster.jpg"
+    image = Image.effect_noise((1400, 2100), 45).convert("RGB")
+    image.save(source, quality=90)
+    resize = Mock(wraps=files._resize_poster)
+    monkeypatch.setattr(files, "_resize_poster", resize)
+    result = files.poster_image(folder, source, 768)
+    assert result and len(result) < source.stat().st_size
+    assert Image.open(BytesIO(result)).size == (768, 1152)
+    assert files.poster_image(folder, source, 768) == result and resize.call_count == 1
+    image.save(source, quality=87)
+    assert files.poster_image(folder, source, 768) != result and resize.call_count == 2
+    link = root / "link.jpg"
+    link.symlink_to(source)
+    assert files.poster_image(folder, link, 768) is None
+    assert files.poster_image(folder, source, 22) is None
+    source.write_bytes(b"small")
+    assert files.poster_image(folder, source, 768) is None
+
+
+def test_smb_render_rechecks_identity_and_revision(video, monkeypatch):
+    """
+    相同共享分片可共享，并重新核对实例、版本、范围和可读性，转码过程中变更不得写入缓存。
+
+    :param video: 视频路径和隔离命令桩
+    :param monkeypatch: 模拟按次查询的存储和转换器
+    """
+    from app.adapters.system import readonlystorage
+    from app.schemas.file import FileItem
+    from app.schemas.system import StorageConf
+
+    path, _ = video
+    account = StorageConf(id="nas", type="smb", config={"share": "A"})
+    directory = readonlystorage.StorageDirectory("nas", "smb", path.parent)
+    item = FileItem(storage="nas", type="file", name=path.name, path=str(path), size=900,
+                    modify_time_ns=50, change_time_ns=10)
+    reader = Mock()
+    reader.get_file_item_strict.return_value = item
+    monkeypatch.setattr(readonlystorage, "_accounts", lambda: [account])
+    monkeypatch.setattr(readonlystorage, "_reader", lambda: reader)
+    monkeypatch.setattr(files, "_rendered_media", files._RenderedMedia())
+    process = Mock(return_value=b"content")
+    monkeypatch.setattr(files, "_render_process", process)
+    for _ in range(2):
+        assert files.render(path, 0, "720", remote=directory) == b"content"
+    assert process.call_count == 1
+    files.render(path, 0, "480", remote=directory)
+    files.render(path, 6, "720", remote=directory)
+    item.change_time_ns = 11
+    files.render(path, 0, "720", remote=directory)
+    account.config = {"share": "B"}
+    files.render(path, 0, "720", remote=directory)
+    assert process.call_count == 5
+    reader.get_file_item_strict.return_value = None
+    with pytest.raises(OSError):
+        files.render(path, 0, "720", remote=directory)
+    reader.get_file_item_strict.side_effect = [item, item.model_copy(update={"size": 1000}), item, item]
+    with pytest.raises(OSError, match="共享文件已变化"):
+        files.render(path, 12, "720", remote=directory)
+    files.render(path, 12, "720", remote=directory)
+    assert process.call_count == 7
+
+
+def test_warm_artwork_after_directory_commit(tmp_path, monkeypatch):
+    """
+    在已落盘的清单上预热，重启后只读磁盘缩略图，损坏、配置变化和停止都可安全处理。
+
+    :param tmp_path: 隔离的配置及图片目录
+    :param monkeypatch: 注入缓存根路径和解码计数器
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    root = tmp_path.resolve() / "media"
+    root.mkdir()
+    monkeypatch.setattr(files, "get_runtime_setting", lambda _: tmp_path)
+    monkeypatch.setattr(files.artwork_cache, "get_runtime_setting", lambda _: tmp_path)
+    folder = files.LocalFolder(id="warm", name="电影", root=root)
+    config = tmp_path / "media-libraries.json"
+    config.write_text(json.dumps([dict(id="warm", name="电影", root=str(root))]))
+    revision, _ = files._read_settings(config)
+    path = root / "Film-poster.jpg"
+    Image.effect_noise((1400, 2100), 45).convert("RGB").save(path, quality=95)
+    tree = files._DirectoryTree(root)
+    tree.refresh(calibrate=True)
+    manifest = tree.checkpoint()
+    assert files.warm_artwork(folder, manifest, revision, lambda: True) == 0
+    assert files.warm_artwork(folder, manifest, "outdated", lambda: False) == 0
+    with monkeypatch.context() as patch:
+        patch.setattr(files.shutil, "which", lambda _: None)
+        opened = Mock(wraps=Image.open)
+        patch.setattr(Image, "open", opened)
+        assert files.warm_artwork(folder, manifest, revision, lambda: False) == 3
+        assert files.warm_artwork(folder, manifest, revision, lambda: False) == 0
+        opened.assert_called_once()
+    resize = Mock(wraps=files._resize_poster)
+    monkeypatch.setattr(files, "_resize_poster", resize)
+    for width in (512, 768, 1280):
+        result = files.poster_image(folder, path, width)
+        assert Image.open(BytesIO(result)).width == width
+    resize.assert_not_called()
+    monkeypatch.setattr(files, "_artwork_cache", files._RenderedMedia())
+    for cached in (tmp_path / "cache/local-artwork").rglob("*.thumb"):
+        cached.write_bytes(b"broken")
+    assert files.poster_image(folder, path, 768)
+    resize.assert_called_once()
+
+
+def test_artwork_cache_budget(tmp_path, monkeypatch):
+    """
+    预热不驱逐现有图片，前台新图在分区预算内置换旧图。
+
+    :param tmp_path: 独立缓存分区
+    :param monkeypatch: 缩小分区限额并隔离预热状态
+    """
+    cache = files.artwork_cache
+    monkeypatch.setattr(cache, "_DEFERRED", OrderedDict())
+    monkeypatch.setattr(cache, "_BUCKET_BYTES", 100)
+    old, new = tmp_path / "old.thumb", tmp_path / "new.thumb"
+    assert cache.save(old, b"a" * 40, warm=True)
+    assert not cache.save(new, b"b" * 40, warm=True)
+    assert cache.deferred(new)
+    assert cache.read(old) == b"a" * 40
+    assert cache.save(new, b"b" * 40, warm=False)
+    assert not old.exists() and cache.read(new) == b"b" * 40
+    assert not cache.deferred(new)
+
+
+def test_large_artwork_only_uses_available_space(tmp_path, monkeypatch):
+    """
+    大档缩略图有空间时才落盘。空间不足时即使前台访问也不驱逐其他卡片。
+
+    :param tmp_path: 独立缓存分区
+    :param monkeypatch: 限制可用空间
+    """
+    cache = files.artwork_cache
+    data = b"a" * (2 * 1024 * 1024 + 1)
+    monkeypatch.setattr(cache, "_BUCKET_BYTES", len(data) + 32)
+    old, new = tmp_path / "old.thumb", tmp_path / "new.thumb"
+    assert cache.save(old, b"b", warm=True)
+    assert not cache.save(new, data, warm=False)
+    assert cache.read(old) == b"b"
+    old.unlink()
+    assert cache.save(new, data, warm=True)
+    assert cache.read(new) == data
+    with new.open("ab") as handle:
+        handle.truncate(5 * 1024 * 1024 + 33)
+    assert cache.read(new) is None
+
+
+def test_full_bucket_skips_repeated_source_reads(tmp_path, monkeypatch):
+    """
+    同一图片版本放不下时下一轮不读原图。源版本更新或分区清空后会重新预热。
+
+    :param tmp_path: 本地媒体和缓存根目录
+    :param monkeypatch: 隔离容量提示并记录原图打开次数
+    """
+    cache = files.artwork_cache
+    monkeypatch.setattr(cache, "_DEFERRED", OrderedDict())
+    monkeypatch.setattr(cache, "_BUCKET_BYTES", 100)
+    monkeypatch.setattr(files, "get_runtime_setting", lambda _: tmp_path)
+    monkeypatch.setattr(cache, "get_runtime_setting", lambda _: tmp_path)
+    root = tmp_path.resolve() / "media"
+    root.mkdir()
+    folder = files.LocalFolder(id="warm", name="电影", root=root)
+    config = tmp_path / "media-libraries.json"
+    config.write_text(json.dumps([dict(id="warm", name="电影", root=str(root))]))
+    revision, _ = files._read_settings(config)
+    path = root / "Film-poster.jpg"
+    path.write_bytes(b"\xff\xd8\xff" + bytes(150000))
+    tree = files._DirectoryTree(root)
+    tree.refresh(calibrate=True)
+    manifest = tree.checkpoint()
+    for width in (512, 768, 1280):
+        target = cache.location(files._poster_key(folder, path, files._stamp(path.stat())), width)
+        assert cache.save(target.with_name("old.thumb"), b"a" * 60, warm=True)
+    source = Mock(wraps=files._poster_source)
+    monkeypatch.setattr(files, "_poster_source", source)
+    monkeypatch.setattr(files, "_poster_variants", Mock(return_value={768: b"small"}))
+    assert files.warm_artwork(folder, manifest, revision, lambda: False) == 0
+    assert files.warm_artwork(folder, manifest, revision, lambda: False) == 0
+    source.assert_called_once()
+    assert set(files._missing_artwork("changed", (512, 768, 1280), set())) == {512, 768, 1280}
+    for old in (tmp_path / "cache/local-artwork").rglob("old.thumb"):
+        old.unlink()
+    assert files.warm_artwork(folder, manifest, revision, lambda: False) == 1
+    assert source.call_count == 2
+
+
+def test_poster_variants_release_each_bitmap(monkeypatch):
+    """
+    各档位由同一张原图直接生成。确认生成下一档前释放上一个位图，并在编码失败时同样释放。
+
+    :param monkeypatch: 记录 Pillow 真实缩放及释放顺序
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    source = BytesIO()
+    Image.effect_noise((1400, 2100), 40).convert("RGB").save(source, format="JPEG", quality=95)
+    data = source.getvalue()
+    monkeypatch.setattr(files.shutil, "which", lambda _: None)
+    original = Image.Image.resize
+    sizes = []
+    buffers = []
+
+    def resize(image, size, *args, **kwargs):
+        """
+        包装真实缩放并保留对象引用，验证像素已在下一次分配前显式释放。
+        """
+        if buffers:
+            with pytest.raises(ValueError, match="closed"):
+                buffers[-1].getpixel((0, 0))
+        frame = original(image, size, *args, **kwargs)
+        sizes.append((image.size, size))
+        buffers.append(frame)
+        return frame
+
+    monkeypatch.setattr(Image.Image, "resize", resize)
+    variants = files._poster_variants(data, (768, 512, 1280), lambda: False)
+    assert sizes == [((1400, 2100), (width, width * 3 // 2)) for width in (1280, 768, 512)]
+    assert set(variants) == {512, 768, 1280}
+    with pytest.raises(ValueError, match="closed"):
+        buffers[-1].getpixel((0, 0))
+    monkeypatch.setattr(Image.Image, "save", Mock(side_effect=OSError("encode")))
+    assert files._poster_variants(data, (768,), lambda: False) == {}
+    with pytest.raises(ValueError, match="closed"):
+        buffers[-1].getpixel((0, 0))
+
+
+@pytest.mark.parametrize("size,quality", [((1536, 2305), 94), ((2401, 3599), 97)])
+def test_poster_vips_uses_only_pipes(monkeypatch, size, quality):
+    """
+    普通和大幅 JPEG 都由 libvips 逐档处理，同一份压缩数据走管道，宿主不解码像素。
+
+    :param monkeypatch: 注入输出并禁止宿主展开位图
+    :param size: 用于验证奇数边长舍入的原图宽高
+    :param quality: 对应的 JPEG 质量
+    """
+    from io import BytesIO
+
+    from PIL import Image, JpegImagePlugin
+
+    source = BytesIO()
+    Image.effect_noise(size, 40).convert("RGB").save(source, format="JPEG", quality=90)
+    data = source.getvalue()
+    outputs = {}
+    for width in (1280, 768, 512):
+        image = BytesIO()
+        Image.new("RGB", (width, round(width * size[1] / size[0]))).save(image, format="JPEG")
+        outputs[width] = image.getvalue()
+    monkeypatch.setattr(files.shutil, "which", lambda binary: "/tools/vips" if binary == "vips" else None)
+    monkeypatch.setattr(JpegImagePlugin.JpegImageFile, "load", Mock(side_effect=AssertionError("宿主只读文件头")))
+    monkeypatch.setattr(Image.Image, "resize", Mock(side_effect=AssertionError("宿主不缩放")))
+
+    def command(argv, **kwargs):
+        """
+        校验每档从原图直接缩放，按原始宽高计算两个轴的比例。
+        """
+        assert argv[:3] == ["/tools/vips", "resize", "stdin[access=sequential,fail-on=error]"]
+        assert argv[3] == f".jpg[Q={quality},strip,optimize-coding,subsample-mode=off]"
+        width = round(float(argv[4]) * size[0])
+        assert float(argv[argv.index("--vscale") + 1]) == round(width * size[1] / size[0]) / size[1]
+        assert "--vips-concurrency=1" in argv and kwargs["env"]["VIPS_BLOCK_UNTRUSTED"] == "1"
+        assert kwargs["input"] is data and kwargs["stdout"] == subprocess.PIPE
+        assert kwargs["check"] and 0 < kwargs["timeout"] <= 4
+        return subprocess.CompletedProcess(argv, 0, stdout=outputs[width])
+
+    process = Mock(side_effect=command)
+    monkeypatch.setattr(files.subprocess, "run", process)
+    assert files._poster_variants(data, (768, 999, 512, 1280, 512), lambda: False) == outputs
+    assert process.call_count == 3
+    assert files._poster_variants(data, (512,), lambda: True) == {}
+    assert process.call_count == 3
+    assert files._poster_variants(data, (768, 512), lambda: process.call_count > 3) == {}
+    assert process.call_count == 4
+
+
+@pytest.mark.parametrize("failure", ["missing", "timeout", "invalid", "wrong-size", "icc", "error"])
+def test_poster_command_failure_preserves_image(monkeypatch, failure):
+    """
+    缺少命令、超时、输出损坏或丢失色彩配置时保留兼容缩放行为。
+
+    :param monkeypatch: 模拟命令及输出
+    :param failure: 不能接纳命令结果的原因
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    source = BytesIO()
+    Image.effect_noise((800, 1200), 40).convert("RGB").save(
+        source, format="JPEG", quality=92, icc_profile=b"test-profile" if failure == "icc" else None,
+    )
+    data = source.getvalue()
+    monkeypatch.setattr(files.shutil, "which", lambda _: None)
+    expected = files._resize_poster(data, 512)
+    assert expected != data
+    if failure != "missing":
+        monkeypatch.setattr(files.shutil, "which", lambda _: "/tools/vips")
+
+    def failed_command(argv, **kwargs):
+        """
+        验证非零退出码、尺寸不符、色彩配置丢失、截断和超时。
+        """
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        if failure == "error":
+            raise subprocess.CalledProcessError(1, argv)
+        if failure == "icc":
+            assert "keep=icc" in argv[3]
+        output = BytesIO()
+        Image.new("RGB", (512, 768) if failure == "icc" else (1, 1)).save(output, format="JPEG")
+        content = output.getvalue()
+        return subprocess.CompletedProcess(argv, 0, stdout=content[:-2] if failure == "invalid" else content)
+
+    process = Mock(side_effect=failed_command)
+    monkeypatch.setattr(files.subprocess, "run", process)
+    assert files._resize_poster(data, 512) == expected
+    assert process.call_count == (0 if failure == "missing" else 1)

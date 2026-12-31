@@ -268,11 +268,12 @@ class LocalPageQuery:
     :param descending: 是否倒序
     :param offset: 起始位置
     :param limit: 单次请求的最大条目数
-    :param receive: 本次请求接收已验证的电影页原始卡片，旧库或父项页沿用分块恢复
+    :param receive: 本次请求接收同代的电影页卡片，支持季集还原的调用方也可接收混合页
     :param merged: 允许按当前分库顺序合并同编号作品
     :param member_library: 合并时要求作品属于选中的分库，展示字段仍按全部已授权来源归并
     :param receive_names: 请求每个首字母的首个名称及原始位置，缺少同代索引时回退
     :param include_music: 名称索引是否显示音乐作品，隐藏时仍保留原分页位置
+    :param include_series: 接收当页整剧和关联季集，未启用时非电影页仍走分块恢复
     """
 
     revisions: dict[str, str]
@@ -288,6 +289,7 @@ class LocalPageQuery:
     member_library: Optional[str] = None
     receive_names: Optional[Callable[[list[MediaServerBrowseName]], None]] = None
     include_music: bool = False
+    include_series: bool = False
 
 
 @dataclass(frozen=True, slots=True)

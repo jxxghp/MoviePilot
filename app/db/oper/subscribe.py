@@ -893,6 +893,28 @@ class SubscribeOper(DbOper):
             ),
         )
 
+    async def async_owned_ids(self, username: str, *, owner_identity: str | None = None) -> set[int]:
+        """
+        仅查询当前成员可见的订阅主键，稳定账号标识优先于用户名。
+
+        :param username: 本地用户名
+        :param owner_identity: 已认证的稳定账号标识
+        :return: 授权范围内的活动订阅编号集合
+        """
+        criterion = (Subscribe.owner_identity == owner_identity if owner_identity is not None
+                     else Subscribe.username == username)
+
+        async def read_ids(session: AsyncSession) -> set[int]:
+            """
+            只取主键列，避免活动轮询装载完整订阅配置。
+
+            :param session: 当前读会话
+            :return: 去重后的主键
+            """
+            return set(await session.scalars(select(Subscribe.id).where(criterion)))
+
+        return await self._execute_async_query(read_ids)
+
     async def async_count(
         self,
         state: Optional[str] = None,

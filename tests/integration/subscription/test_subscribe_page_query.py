@@ -12,6 +12,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.api.endpoints.subexecution import _accessible_subscription_ids
 from app.api.endpoints.subscribe import read_subscribe_page, router
 from app.api.response import COLLECTION_TOTAL_HEADER
 from app.application.subscription.contract import SubscriptionPageWindow
@@ -351,6 +352,16 @@ async def test_read_subscribe_page_filters_searches_sorts_and_paginates() -> Non
     assert page1.type_counts.movie == 1
     assert page1.type_counts.tv == 3
     assert page1.type_counts.music == 1
+    assert "block_versions" not in page1.model_dump()
+    options = dict(query=query, status_service=status_service, current_user=admin,
+                   page=1, count=2, mtype="电视剧", sort_by="lack_episode")
+    initial = await read_subscribe_page(**options, blocks="v1")
+    assert initial.items == page1.items and len(initial.block_versions) == 1
+    previous = "v1." + initial.block_versions[0]
+    unchanged = await read_subscribe_page(**options, blocks=previous)
+    assert unchanged.items == [] and unchanged.total == 3 and unchanged.has_more
+    moved = await read_subscribe_page(**{**options, "page": 2}, blocks=previous)
+    assert moved.items and moved.block_versions != initial.block_versions
 
     page2 = await read_subscribe_page(
         query=query,
@@ -572,6 +583,12 @@ async def test_subscription_database_page_respects_owner_and_sort(db: Any, monke
             pytest.fail("unexpected full subscription read")
 
         monkeypatch.setattr(repository, "async_list_by_username", reject_full_read)
+        member = SimpleNamespace(name="renamed", is_superuser=False, notification_identity=owner)
+        owned = await _accessible_subscription_ids(query, member)
+        assert len(owned) == 4 and owned == await query.owned_ids("previous")
+        assert not owned.intersection(await query.owned_ids("renamed"))
+        assert await query.owned_ids("previous", owner_identity="unknown") == set()
+        assert await _accessible_subscription_ids(query, SimpleNamespace(is_superuser=True)) is None
         for status, sort, direction, expected in (
             (None, "date", "desc", [3, 2, 0]), ("active", "date", "asc", [0, 2, 3]),
             ("pending", "date", "desc", [2]), ("paused", "date", "desc", []),
@@ -589,6 +606,7 @@ async def test_subscription_database_page_respects_owner_and_sort(db: Any, monke
 
     repository_tx = TransactionalSubscriptionRepository(SessionFactory, async_session_scope)
     service = SubscriptionQueryService(repository_tx, async_repository=repository_tx)
+    assert await service.owned_ids("renamed", owner_identity=owner) == owned
     rows, total, _ = await service.query_public_page("previous", sort_by="date", page=1, count=1)
     assert total == 4 and rows[0].name == "订阅3"
     db.add(Subscribe(name="旧格式", type="电影", username="previous", date="2026-01-01T04:00:00+08:00"))

@@ -207,6 +207,9 @@ def test_non_blocking_file_handler_creates_one_handler_for_concurrent_first_writ
         记录处理器创建和关闭状态，通过事件扩大并发创建窗口。
         """
         def __init__(self, **kwargs):
+            """
+            暂停首个处理器初始化以覆盖并发访问。
+            """
             self.closed = False
             created_handlers.append(self)
             if len(created_handlers) == 1:
@@ -233,10 +236,13 @@ def test_non_blocking_file_handler_creates_one_handler_for_concurrent_first_writ
             """
             self.closed = True
 
-    monkeypatch.setattr("app.runtime.log.RotatingFileHandler", ProbeHandler)
+    monkeypatch.setattr("app.runtime.log._ArchiveHandler", ProbeHandler)
     file_path = tmp_path / "concurrent.log"
 
     def get_handler(started=None):
+        """
+        记录实际取得的共享处理器。
+        """
         if started:
             started.set()
         results.append(handler._get_rotating_handler(file_path))

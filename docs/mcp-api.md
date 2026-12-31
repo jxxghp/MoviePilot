@@ -224,6 +224,8 @@ RSS 检查也会在订阅资源日志和活动中说明关联专辑或待确认�
 
 ### iOS 媒体流与电视剧选集
 
+本地媒体库作品图片沿用服务端返回的 `GET /api/v1/mediaserver/chapter-image` 地址。只在 `index=-1`（海报）、`-2`（背景）或 `-3`（剧照）时可附加 `poster_width=512`、`768` 或 `1280`。实际尺寸以返回图片为准。省略该参数、传入其他宽度或请求 Range 时沿用原图响应。缩略图不提供独立公开地址，每次按原资源权限校验。
+
 管理员通过 `GET /api/v1/mediaserver/local-libraries` 读取目录、成员、版本以及可选存储实例的名称和类型映射（`storages`、`storage_types`），使用同路径 POST 提交 revision 和 save、remove 或 refresh 操作。已有库使用原 id，新增时不传 id。save 传入 storage 实例编号和该存储内的绝对路径 root，省略 storage 时编辑保留原实例，新增默认使用 local。保存时可用 `cover_data` 提交纯 Base64 图片，省略或 null 保留原图，空字符串移除。配置返回 `cover_url`，媒体库列表优先使用 `image`，未设置时沿用 `image_list`。封面地址需要同源资源授权。刷新时携带 id 只扫描指定库及其合并组，省略或传空值则刷新全部。响应的 `scan` 包含当前进程最近任务的状态、进度、更新时间及变更和移除数量。收到排队回执后使用 GET 查询结果。接口不开放给渠道令牌。详见[本地媒体库](local-media-library.md)。
 
 `library.latest`（`GET /api/v1/mediaserver/latest`）为当前查询账号返回最新入库条目，新增可空
@@ -959,6 +961,8 @@ FUSE 重挂载仅设备号变化时，同路径文件的 inode、大小、类型
 - `tools/list` 与 `/mcp/tools` 为每个工具附带 MCP 行为提示注解 `annotations`（`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`）；只读个人密钥或关闭 `MCP_API_TOKEN_WRITE_ENABLE` 时的 `moviepilot_api` 声明为 `readOnlyHint: true`。
 - 每个请求都需要认证，包括初始化、发现工具和终止会话。
 - 写操作的用户授权由调用方负责取得；不要假设 MCP 会弹出 MoviePilot 内置 Agent 的确认界面。使用全局 `API_TOKEN` 时，隐藏工具只收敛暴露面，不构成权限隔离。
+
+浏览器的 `GET /api/v1/subscribe/page` 默认返回完整分页。可选 `blocks=v1` 获取每 24 条记录一组的有序 `block_versions`。同一账号、相同分页和筛选排序条件下刷新时，可传 `blocks=v1.<版本1>.<版本2>`。版本在权限过滤和运行状态补齐后生成。`items` 依次返回有变化的整组，未变化的组沿用对应位置原数据，按最新版本数量及 `total` 丢弃尾部多余记录。缺少本地数据时重新请求完整分页。旧服务没有 `block_versions` 时按完整响应处理。
 
 REST 兼容集成接口 `GET /api/v1/subscribe/list` 使用 `X-API-KEY: <API_TOKEN>`，
 也接受 `?token=<API_TOKEN>`；缺失、错误凭据或绑定的管理员身份失效时返回 HTTP `401`。

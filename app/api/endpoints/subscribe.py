@@ -2,12 +2,14 @@
 提供订阅查询、创建、修改和控制接口。
 """
 
+import hashlib
 from datetime import date
 from functools import partial
 from typing import Annotated, Any, List, Optional, TypedDict, cast
 
 import cn2an
 from fastapi import Depends, Header, HTTPException, Query, Request, Response, Security
+from pydantic import TypeAdapter
 
 from app.adapters.external.server import MoviePilotServerHelper
 from app.adapters.web.security.access import (
@@ -322,6 +324,30 @@ async def read_subscribes(
     return await _attach_execution_status(subscribes, status_service)
 
 
+_SUBSCRIBE_BLOCK = TypeAdapter(list[_SchemaSubscribe])
+
+
+def _subscription_changes(items: list[_SchemaSubscribe], user: ApiPrincipal, previous: str) -> tuple[list[_SchemaSubscribe], list[str]]:
+    """
+    只比较本次鉴权、排序及附加执行状态后的公开结果。每块 24 条，页尾不足一块时独立比较。
+
+    :param items: 当前账号可见的分页结果
+    :param user: 已认证的请求账号
+    :param previous: 客户端按块保存的版本，初次读取为 v1
+    :return: 发生变化的整块内容和所有当前块版本
+    """
+    known = previous.split(".")[1:]
+    prefix = f"{getattr(user, 'id', None)}:{user.is_superuser}:{user.name}:".encode()
+    versions, changes = [], []
+    for index, start in enumerate(range(0, len(items), 24)):
+        block = items[start:start + 24]
+        version = hashlib.blake2b(prefix + _SUBSCRIBE_BLOCK.dump_json(block), digest_size=16).hexdigest()
+        versions.append(version)
+        if index >= len(known) or known[index] != version:
+            changes.extend(block)
+    return changes, versions
+
+
 @router.get(
     "/page",
     summary="分页查询订阅",
@@ -357,10 +383,12 @@ async def read_subscribe_page(
         Optional[str],
         Query(description="可选排序方向，支持 asc、desc"),
     ] = None,
+    blocks: Annotated[Optional[str], Query(max_length=300, description="按 24 条分块增量刷新，v1 后跟点分隔版本")] = None,
 ) -> _SchemaSubscribePage:
     """
     按服务端筛选、搜索与排序条件分页返回订阅列表、精确总数及各媒体类型计数。
 
+    :param blocks: 可选的分块版本，省略时沿用完整响应
     :param query: 注入的订阅查询服务
     :param status_service: 注入的订阅执行状态查询服务
     :param current_user: 当前登录用户
@@ -394,7 +422,11 @@ async def read_subscribe_page(
         **_owner_query(current_user),
     )
     items = await _attach_execution_status(subscribes, status_service)
+    versions = None
+    if blocks == "v1" or (blocks and blocks.startswith("v1.")):
+        items, versions = _subscription_changes(items, current_user, blocks)
     return _SchemaSubscribePage(
+        block_versions=versions,
         items=items,
         total=total,
         page=page,

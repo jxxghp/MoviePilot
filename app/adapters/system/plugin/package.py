@@ -755,6 +755,7 @@ class PluginPackageManager:
         shutil.copytree(
             checkpoint.plugin_dir,
             staging,
+            copy_function=SystemUtils.snapshot_copier(),
             ignore=shutil.ignore_patterns(*cls._COPY_IGNORE),
         )
 
@@ -1854,6 +1855,7 @@ class PluginPackageManager:
             shutil.copytree(
                 plugin_dir,
                 staging_dir,
+                copy_function=SystemUtils.snapshot_copier(),
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
             )
             if backup_dir.exists():

@@ -5,16 +5,19 @@
 import re
 import select
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from secrets import token_urlsafe
-from socket import socket
+from socket import SO_SNDBUF, SOL_SOCKET, socket, socketpair
 from threading import Event
 from typing import Any, Optional
 
 from app.adapters.system.readonlystorage import StorageDirectory
 from app.runtime.thread import ThreadHelper
+
+# 限制回环写队列，让 SMB 读取跟随解码进度。共享端仍按大块读取，避免增加网络往返。
+_INPUT_SEND_BUFFER = 16 * 1024
 
 
 def _input_range(header: Optional[str], size: int) -> Optional[tuple[int, int]]:
@@ -58,6 +61,30 @@ def _write_block(connection: socket, server: HTTPServer, stopped: Event, block: 
 
 
 @contextmanager
+def _shutdown_signal() -> Iterator[tuple[socket, socket]]:
+    """
+    为单次媒体任务创建可与监听端口一起等待的本机通道，异常退出时一并回收。
+
+    :yields: 读端供输入线程等待，主线程关闭写端即可唤醒空闲读者
+    """
+    reader, writer = socketpair()
+    with reader, writer:
+        yield reader, writer
+
+
+def _serve_input(server: HTTPServer, signal: socket) -> None:
+    """
+    等待新定位或任务结束，收到退出信号时优先停止，不定时轮询。
+
+    :param server: 一次探测或渲染使用的本机输入服务
+    :param signal: 任务终止时可读的通知端
+    """
+    server.timeout = 0
+    while signal not in select.select([server, signal], [], [])[0]:
+        server.handle_request()
+
+
+@contextmanager
 def smb_input(directory: StorageDirectory, path: Path) -> Iterator[str]:
     """
     仅在本次探测或转码期间绑定回环随机端口。子进程拿不到共享地址、账号或宿主路径。
@@ -88,7 +115,22 @@ def smb_input(directory: StorageDirectory, path: Path) -> Iterator[str]:
             raise ValueError("无效的共享文件范围")
         start, end = bounds
         stream.seek(start)
-        yield start, end, size, iter(lambda: stream.read(256 * 1024), b"")
+
+        def blocks() -> Iterator[bytes]:
+            """
+            限制共享端每次读取不超过当前字节范围，避免定位片尾时多读一整块。
+
+            :yields: 从共享句柄依次得到的字节块
+            """
+            remaining = end - start + 1
+            while remaining > 0:
+                block = stream.read(min(remaining, 256 * 1024))
+                if not block:
+                    return
+                remaining -= len(block)
+                yield block
+
+        yield start, end, size, blocks()
 
     with closing(stream), media_input(open_range) as location:
         yield location
@@ -139,6 +181,9 @@ def media_input(
                     if _input_range(byte_range, size) != (start, end):
                         self.send_error(416)
                         return
+                    # 只调整子进程的回环连接，系统拒绝时保留默认缓冲。
+                    with suppress(OSError):
+                        self.connection.setsockopt(SOL_SOCKET, SO_SNDBUF, _INPUT_SEND_BUFFER)
                     self.send_response(206 if header else 200)
                     self.send_header("Accept-Ranges", "bytes")
                     if header:
@@ -161,20 +206,12 @@ def media_input(
                 # 跳转会主动断开上一次读取，由子进程判断是否需要重新请求。
                 return
 
-    with HTTPServer(("127.0.0.1", 0), InputHandler) as server:
-        server.timeout = 0.05
-
-        def serve() -> None:
-            """
-            由当前转换任务负责停止和回收，避免后台保留存储句柄。
-            """
-            while not stopped.is_set():
-                server.handle_request()
-
-        worker = ThreadHelper().submit(serve)
+    with HTTPServer(("127.0.0.1", 0), InputHandler) as server, _shutdown_signal() as (signal, notify):
+        worker = ThreadHelper().submit(_serve_input, server, signal)
         try:
             yield f"http://127.0.0.1:{server.server_port}{route}"
         finally:
             stopped.set()
+            notify.close()
             if not worker.cancel():
                 worker.result()
