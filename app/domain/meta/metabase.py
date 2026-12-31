@@ -814,19 +814,15 @@ class MetaBase(object):
         :param episode: 单集或集列表
         :return: 全部指定集均在识别范围内时为 True
         """
-        begin_episode = self.begin_episode
-        if begin_episode is None:
-            return isinstance(episode, list) and not episode
         if isinstance(episode, list):
-            if self.end_episode is not None:
-                meta_episode = list(range(begin_episode, self.end_episode + 1))
-            else:
-                meta_episode = [begin_episode]
-            return set(meta_episode).issuperset(set(episode))
-        else:
-            if self.end_episode is not None:
-                return begin_episode <= int(episode) <= self.end_episode
-            return int(episode) == begin_episode
+            return set(self.episode_list).issuperset(episode)
+        if self._explicit_episodes is not None:
+            return int(episode) in self._explicit_episodes
+        if self.begin_episode is None:
+            return False
+        if self.end_episode is not None:
+            return self.begin_episode <= int(episode) <= self.end_episode
+        return int(episode) == self.begin_episode
 
     def set_season(self, sea: Union[list[Union[int, str]], int, str]) -> None:
         """

@@ -143,6 +143,22 @@ def test_set_episode_updates_total_when_replacing_range_with_single(
     assert meta.total_episode == 1
 
 
+@pytest.mark.parametrize("missing", [2, [1, 2]])
+def test_is_in_episode_respects_gaps_in_explicit_list(missing: Union[list[Union[int, str]], int]) -> None:
+    """
+    离散集号缺失的集不能命中，改回连续范围后应重新命中。
+    """
+    meta = MetaBase("Show")
+    meta.set_episode_list([1, 3])
+
+    assert meta.is_in_episode("3")
+    assert meta.is_in_episode([1, 3])
+    assert not meta.is_in_episode(missing)
+
+    meta.set_episode([1, 3])
+    assert meta.is_in_episode(missing)
+
+
 def test_metainfo_snapshot_exposes_complete_immutable_contract():
     """
     稳定快照应包含路径合并字段，且不受原 MetaBase 后续修改影响。
