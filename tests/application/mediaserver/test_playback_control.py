@@ -2,8 +2,11 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import HTTPException, Response
 
 from app.application.playbackcontrol import (
     LocalPlaybackControl,
@@ -142,3 +145,61 @@ def test_admin_sdk_preserves_published_dependency_identity():
     assert playback_admin.require_playback_admin is access.require_playback_admin
     with pytest.raises(AttributeError):
         getattr(playback_admin, "unknown_policy")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("superuser", "authorization_id"), [(False, None), (True, "delegated")])
+async def test_admin_sdk_denies_member_and_delegate_before_listing(superuser, authorization_id):
+    """普通用户和代理凭据无法枚举家庭成员，即便代理的授权方是管理员。"""
+    from app.sdk.playback_admin import require_playback_admin
+
+    actor = SimpleNamespace(id=1, is_superuser=superuser, authorization_id=authorization_id)
+    service = SimpleNamespace(list=AsyncMock())
+    with pytest.raises(HTTPException) as denied:
+        await require_playback_admin(Response(), actor, service)
+    assert denied.value.status_code == 403
+    service.list.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_admin_sdk_exposes_only_active_local_members_without_caching():
+    """管理员仅获得有效的本地普通成员标识和名称，响应禁止缓存。"""
+    from app.sdk.playback_admin import PlaybackAdmin, require_playback_admin
+
+    actor = SimpleNamespace(id=1, name="管理员", account_type="local", is_active=True, is_superuser=True)
+    users = [
+        actor,
+        SimpleNamespace(id=2, name="家庭成员", account_type="local", is_active=True, is_superuser=False),
+        SimpleNamespace(id=3, name="停用成员", account_type="local", is_active=False, is_superuser=False),
+        SimpleNamespace(id=4, name="外部成员", account_type="external", is_active=True, is_superuser=False),
+    ]
+    service = SimpleNamespace(list=AsyncMock(return_value=users))
+    response = Response()
+    assert await require_playback_admin(response, actor, service) == PlaybackAdmin(1, {2: "家庭成员"})
+    assert response.headers["Cache-Control"] == "private, no-store"
+
+
+def test_sdk_revocation_and_policy_suspension(monkeypatch):
+    """单次停止只影响指定会话，旧实例的卸载不能暂停新实例接手的策略。"""
+    from app.sdk import playback
+
+    control = LocalPlaybackControl(lambda: 10.0)
+    monkeypatch.setattr(playback, "local_playback", control)
+
+    def authorize(request: PlaybackRequest) -> PlaybackDecision:
+        """对受控成员发放短期授权。"""
+        return PlaybackDecision(min(request.limit_ms, 1000))
+
+    playback.configure_policy("family", [2, 3], authorize)
+    control.open(PlaybackContext("a", 2, "item", "v", "电影", "video"))
+    control.open(PlaybackContext("b", 3, "item", "v", "电影", "video"))
+    playback.configure_policy("family", [2, 3], authorize, changed=[2])
+    assert playback.list_active_sessions(2) == ()
+    playback.suspend_policy("family", lambda _: PlaybackDecision(0))
+    assert len(playback.list_active_sessions(3)) == 1
+    assert playback.terminate_session("b", "管理员停止")
+    assert not playback.terminate_session("b", "重复停止")
+    assert control.status("b", 3).reason == "管理员停止"
+    playback.suspend_policy("family", authorize)
+    with pytest.raises(PlaybackDenied, match="暂不可用"):
+        control.open(PlaybackContext("c", 2, "item", "v", "电影", "video"))
