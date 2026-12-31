@@ -5,6 +5,7 @@
 import json
 import os
 import subprocess
+from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import BoundedSemaphore, Event
 from unittest.mock import Mock
@@ -500,15 +501,82 @@ def test_warm_artwork_after_directory_commit(tmp_path, monkeypatch):
 def test_artwork_cache_budget(tmp_path, monkeypatch):
     """
     预热不驱逐现有图片，前台新图在分区预算内置换旧图。
+
+    :param tmp_path: 独立缓存分区
+    :param monkeypatch: 缩小分区限额并隔离预热状态
     """
     cache = files.artwork_cache
+    monkeypatch.setattr(cache, "_DEFERRED", OrderedDict())
     monkeypatch.setattr(cache, "_BUCKET_BYTES", 100)
     old, new = tmp_path / "old.thumb", tmp_path / "new.thumb"
     assert cache.save(old, b"a" * 40, warm=True)
     assert not cache.save(new, b"b" * 40, warm=True)
+    assert cache.deferred(new)
     assert cache.read(old) == b"a" * 40
     assert cache.save(new, b"b" * 40, warm=False)
     assert not old.exists() and cache.read(new) == b"b" * 40
+    assert not cache.deferred(new)
+
+
+def test_large_artwork_only_uses_available_space(tmp_path, monkeypatch):
+    """
+    大档缩略图有空间时才落盘。空间不足时即使前台访问也不驱逐其他卡片。
+
+    :param tmp_path: 独立缓存分区
+    :param monkeypatch: 限制可用空间
+    """
+    cache = files.artwork_cache
+    data = b"a" * (2 * 1024 * 1024 + 1)
+    monkeypatch.setattr(cache, "_BUCKET_BYTES", len(data) + 32)
+    old, new = tmp_path / "old.thumb", tmp_path / "new.thumb"
+    assert cache.save(old, b"b", warm=True)
+    assert not cache.save(new, data, warm=False)
+    assert cache.read(old) == b"b"
+    old.unlink()
+    assert cache.save(new, data, warm=True)
+    assert cache.read(new) == data
+    with new.open("ab") as handle:
+        handle.truncate(5 * 1024 * 1024 + 33)
+    assert cache.read(new) is None
+
+
+def test_full_bucket_skips_repeated_source_reads(tmp_path, monkeypatch):
+    """
+    同一图片版本放不下时下一轮不读原图。源版本更新或分区清空后会重新预热。
+
+    :param tmp_path: 本地媒体和缓存根目录
+    :param monkeypatch: 隔离容量提示并记录原图打开次数
+    """
+    cache = files.artwork_cache
+    monkeypatch.setattr(cache, "_DEFERRED", OrderedDict())
+    monkeypatch.setattr(cache, "_BUCKET_BYTES", 100)
+    monkeypatch.setattr(files, "get_runtime_setting", lambda _: tmp_path)
+    monkeypatch.setattr(cache, "get_runtime_setting", lambda _: tmp_path)
+    root = tmp_path.resolve() / "media"
+    root.mkdir()
+    folder = files.LocalFolder(id="warm", name="电影", root=root)
+    config = tmp_path / "media-libraries.json"
+    config.write_text(json.dumps([dict(id="warm", name="电影", root=str(root))]))
+    revision, _ = files._read_settings(config)
+    path = root / "Film-poster.jpg"
+    path.write_bytes(b"\xff\xd8\xff" + bytes(150000))
+    tree = files._DirectoryTree(root)
+    tree.refresh(calibrate=True)
+    manifest = tree.checkpoint()
+    for width in (512, 768, 1280):
+        target = cache.location(files._poster_key(folder, path, files._stamp(path.stat())), width)
+        assert cache.save(target.with_name("old.thumb"), b"a" * 60, warm=True)
+    source = Mock(wraps=files._poster_source)
+    monkeypatch.setattr(files, "_poster_source", source)
+    monkeypatch.setattr(files, "_poster_variants", Mock(return_value={768: b"small"}))
+    assert files.warm_artwork(folder, manifest, revision, lambda: False) == 0
+    assert files.warm_artwork(folder, manifest, revision, lambda: False) == 0
+    source.assert_called_once()
+    assert set(files._missing_artwork("changed", (512, 768, 1280), set())) == {512, 768, 1280}
+    for old in (tmp_path / "cache/local-artwork").rglob("old.thumb"):
+        old.unlink()
+    assert files.warm_artwork(folder, manifest, revision, lambda: False) == 1
+    assert source.call_count == 2
 
 
 def test_poster_variants_release_each_bitmap(monkeypatch):

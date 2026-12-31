@@ -2206,6 +2206,27 @@ def _artwork_widths(root: Path, path: Path, name: str, stamp: _Stamp) -> tuple[i
     return ()
 
 
+def _missing_artwork(key: str, widths: tuple[int, ...], full: set[Path]) -> dict[int, Path]:
+    """
+    打开共享原图之前排除已有缩略图和本批次放不下的分区。
+
+    :param key: 已提交的源文件版本摘要
+    :param widths: 本次需要的图片宽度
+    :param full: 当前批次已满的分区
+    :return: 仍需生成的尺寸及其缓存路径
+    """
+    missing = {}
+    for width in widths:
+        target = artwork_cache.location(key, width)
+        if target.parent in full or target.is_file():
+            continue
+        if artwork_cache.deferred(target):
+            full.add(target.parent)
+        else:
+            missing[width] = target
+    return missing
+
+
 def _warm_variants(data: bytes, missing: dict[int, Path], full: set[Path], stopped: Callable[[], bool]) -> int:
     """
     单次解码并写入缺失的尺寸，预热不会驱逐已经生成的图片。
@@ -2260,9 +2281,8 @@ def warm_artwork(folder: LocalFolder, manifest: dict[str, Any], revision: str, s
                 continue
             expected = (remote.storage, str(remote.root), account, stamp) if remote else stamp
             key = _poster_key(folder, path, expected)
-            targets = {width: artwork_cache.location(key, width) for width in widths}
-            missing = {w: p for w, p in targets.items() if p.parent not in full and not p.is_file()}
-            if len(full) == 64 or failures >= 3:
+            missing = _missing_artwork(key, widths, full)
+            if failures >= 3 or (len(full) == 64 and not missing):
                 return generated
             if not missing:
                 continue
