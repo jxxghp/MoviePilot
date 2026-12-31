@@ -361,6 +361,16 @@ async def test_read_subscribe_page_filters_searches_sorts_and_paginates() -> Non
     assert page1.type_counts.movie == 1
     assert page1.type_counts.tv == 3
     assert page1.type_counts.music == 1
+    assert "block_versions" not in page1.model_dump()
+    options = dict(query=query, status_service=status_service, current_user=admin,
+                   page=1, count=2, mtype="电视剧", sort_by="lack_episode")
+    initial = await read_subscribe_page(**options, blocks="v1")
+    assert initial.items == page1.items and len(initial.block_versions) == 1
+    previous = "v1." + initial.block_versions[0]
+    unchanged = await read_subscribe_page(**options, blocks=previous)
+    assert unchanged.items == [] and unchanged.total == 3 and unchanged.has_more
+    moved = await read_subscribe_page(**{**options, "page": 2}, blocks=previous)
+    assert moved.items and moved.block_versions != initial.block_versions
 
     page2 = await read_subscribe_page(
         query=query,
