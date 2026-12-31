@@ -687,13 +687,29 @@ class _CatalogRow(NamedTuple):
     playable: bool
 
     @classmethod
-    def from_card(cls, card: dict[str, Any], updated: int) -> "_CatalogRow":
+    def from_card(cls, card: dict[str, Any], updated: int, *,
+                  shared: dict[Any, Any] | None = None) -> "_CatalogRow":
         """
-        从当前卡片或经核验的历史分块提取查询字段，沿用卡片模型字段的默认值。
+        从卡片提取查询字段。仅构建常驻查询表时复用同代不可变值，不改变原始卡片。
+
+        :param card: 当前或历史卡片
+        :param updated: 最后更新时间
+        :param shared: 本轮构建的编号、类型与分类值，建表结束即释放映射
+        :return: 供检索和排序的轻量行
         """
-        return cls(card["item_id"], card.get("item_type", "Movie"), card.get("parent_id"), card.get("series_id"),
+        key, kind = card["item_id"], card.get("item_type", "Movie")
+        parent, series = card.get("parent_id"), card.get("series_id")
+        genres, source = tuple(card.get("genres", ())), card.get("media_source")
+        if shared is not None:
+            key = shared.get(key, key)
+            kind = shared.setdefault(kind, kind)
+            parent = shared.setdefault(parent, parent)
+            series = shared.setdefault(series, series)
+            genres = shared.setdefault(genres, genres)
+            source = shared.setdefault(source, source)
+        return cls(key, kind, parent, series,
                    card["title"], card.get("original_title"), card.get("year"), card.get("premiere_date"),
-                   card.get("rating"), tuple(card.get("genres", ())), updated, card.get("media_source"),
+                   card.get("rating"), genres, updated, source,
                    card.get("media_id"), card.get("season_number"), card.get("episode_number"), card.get("artist"),
                    card.get("album"), card.get("track_number"), card.get("disc_number"),
                    bool(card.get("poster") or card.get("backdrop")), bool(card.get("can_play")))
@@ -1003,6 +1019,7 @@ class _CardPages:
             if self._summary is not None:
                 return self._summary
             rows: dict[str, tuple[tuple[str, ...], _CatalogRow]] = {}
+            shared: dict[Any, Any] = {key: key for key in self._lookup}
             for number in sorted(self._blocks):
                 slot, digest = self._blocks[number]
                 if not (data := self._cache(number, slot).verified(digest)):
@@ -1010,7 +1027,7 @@ class _CardPages:
                 for directory, _, _, _, cards in from_json(data, cache_strings=False):
                     order = Path(directory).parts
                     for card, updated, *_ in cards:
-                        row = _CatalogRow.from_card(card, updated)
+                        row = _CatalogRow.from_card(card, updated, shared=shared)
                         if previous := rows.get(row.key):
                             earlier = previous[0] <= order
                             primary = previous[1] if earlier else row
@@ -1020,6 +1037,7 @@ class _CardPages:
                         else:
                             directory_key = order
                         rows[row.key] = directory_key, row
+            del shared
             self._summary = _CatalogRows(row for _, row in sorted(rows.values(), key=lambda pair: pair[0]))
             return self._summary
 

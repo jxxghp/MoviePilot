@@ -640,3 +640,26 @@ def test_incremental_directory_parts_match_full_publication(catalog: SimpleNames
     repaired.publish(new, changed=frozenset())
     repaired.release()
     assert repaired.restore() == new
+
+
+def test_catalog_summary_shares_only_equal_values(catalog: SimpleNamespace) -> None:
+    """
+    同代查询行复用定位表和季、剧编号，标题、顺序和卡片取值与直接读取保持一致。
+
+    :param catalog: 隔离的分库和成员
+    """
+    for episode in (1, 2):
+        (catalog.root / f"Example.S01E0{episode}.mkv").touch()
+    view = library.LocalLibrary(catalog.first, history=False)
+    _, snapshot = view._snapshots[0]
+    pages = snapshot.pages
+    assert pages is not None
+    summary = pages.summary()
+    assert summary is not None and pages.summary() is summary
+    first, second = [row for row in summary.rows.values() if row.kind == "Episode"]
+    assert first.parent is second.parent and first.series is second.series
+    assert first.key is next(key for key in pages._lookup if key == first.key)
+    assert {first.episode, second.episode} == {1, 2}
+    for row in (first, second):
+        card = snapshot.items[row.key].model_dump(mode="json", exclude_defaults=True)
+        assert library._CatalogRow.from_card(card, row.updated) == row
