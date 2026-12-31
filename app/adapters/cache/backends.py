@@ -11,6 +11,7 @@ import aiofiles
 import aioshutil
 from anyio import Path as AsyncPath
 
+from app.adapters.cache.images import record_write
 from app.runtime.cache import (
     DEFAULT_CACHE_REGION,
     AsyncCacheBackend,
@@ -65,6 +66,7 @@ class FileBackend(CacheBackend):
             tmp_file.write(value)
             temp_path = Path(tmp_file.name)
         temp_path.replace(cache_path)
+        record_write(self.base, cache_region, key, len(value))
 
     def exists(
         self,
@@ -95,10 +97,11 @@ class FileBackend(CacheBackend):
         """
         cache_region = region or DEFAULT_CACHE_REGION
         cache_path = self.base / cache_region / key
-        if not cache_path.exists():
+        try:
+            with cache_path.open("rb") as file_handle:
+                return file_handle.read()
+        except FileNotFoundError:
             return None
-        with cache_path.open("rb") as file_handle:
-            return file_handle.read()
 
     def delete(
         self,
@@ -201,6 +204,7 @@ class AsyncFileBackend(AsyncCacheBackend):
             await tmp_file.write(value)
             temp_path = AsyncPath(tmp_file.name)
         await temp_path.replace(cache_path)
+        record_write(self.base, cache_region, key, len(value))
 
     async def exists(  # type: ignore[override]
         self,
@@ -231,10 +235,11 @@ class AsyncFileBackend(AsyncCacheBackend):
         """
         cache_region = region or DEFAULT_CACHE_REGION
         cache_path = AsyncPath(self.base) / cache_region / key
-        if not await cache_path.exists():
+        try:
+            async with aiofiles.open(cache_path, "rb") as file_handle:
+                return await file_handle.read()
+        except FileNotFoundError:
             return None
-        async with aiofiles.open(cache_path, "rb") as file_handle:
-            return await file_handle.read()
 
     async def delete(  # type: ignore[override]
         self,

@@ -663,3 +663,32 @@ def test_catalog_summary_shares_only_equal_values(catalog: SimpleNamespace) -> N
     for row in (first, second):
         card = snapshot.items[row.key].model_dump(mode="json", exclude_defaults=True)
         assert library._CatalogRow.from_card(card, row.updated) == row
+
+
+def test_artwork_queue_releases_only_after_writing(monkeypatch, tmp_path) -> None:
+    """
+    新一代覆盖旧预热任务。多个分库共享一次回收，命中缓存时不触发全局回收。
+    """
+    from app.startup.composition import localindex
+
+    release = Mock()
+    generate = Mock(side_effect=[2, 3, 0])
+    submit = Mock()
+    monkeypatch.setattr(localindex, "release_task_memory", release)
+    monkeypatch.setattr(localindex.locallibrary, "warm_artwork", generate)
+    monkeypatch.setattr(localindex, "_artwork_pending", {})
+    monkeypatch.setattr(localindex, "_artwork_active", False)
+    monkeypatch.setattr(localindex, "is_local_scan_stopped", lambda: False)
+    monkeypatch.setattr(localindex, "ThreadHelper", lambda: SimpleNamespace(submit=submit))
+    folders = [files.LocalFolder(id=key, name=key, root=tmp_path / key) for key in ("a", "b")]
+    receipts = {row.id: {"directories": {}} for row in folders}
+    localindex._queue_artwork(folders, receipts, "old")
+    localindex._queue_artwork(folders, receipts, "latest")
+    submit.assert_called_once()
+    submit.call_args.args[0]()
+    assert [call.args[2] for call in generate.call_args_list] == ["latest", "latest"]
+    release.assert_called_once()
+    localindex._queue_artwork(folders[:1], receipts, "unchanged")
+    submit.call_args.args[0]()
+    assert generate.call_count == 3
+    release.assert_called_once()

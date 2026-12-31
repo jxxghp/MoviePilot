@@ -559,6 +559,10 @@ operation catalog. Do not invent gateway calls for them. Card status uses only l
 library records, visible subscriptions and locally cached mappings. A missing card match
 does not rule out a cross-source match in an explicit subscription lookup.
 
+The browser's optional `blocks` query on `/subscribe/page` and `poster_width` on
+local `/mediaserver/chapter-image` URLs do not add Agent operations or change their
+authorization. Use the declared fields of the selected operation.
+
 Select the operation for the task first, then send only fields declared by that operation. Common verification contracts are:
 
 | operation_id | `path_params` | `query` |

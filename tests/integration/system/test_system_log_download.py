@@ -266,8 +266,11 @@ def test_log_zip_cancellation_closes_partial_archive(monkeypatch):
 
 
 def test_compressed_rotation_exports_original_text(isolated_log_path, system_runtime, monkeypatch):
-    """新旧轮转混排保持文件名、正文和份数，磁盘写失败时保留明文。"""
+    """
+    新旧轮转混排保持文件名、正文和份数，磁盘写失败时保留明文。
+    """
     from unittest.mock import Mock
+
     from app.runtime import log
 
     path = isolated_log_path / "moviepilot.log"

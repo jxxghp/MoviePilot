@@ -348,11 +348,15 @@ def test_init_modules_does_not_clear_package_tool_cache(monkeypatch):
     """
     包安装缓存清理由通用临时清理入口触发，模块启动路径不直接执行清理。
     """
+    from app.application import localrefresh, localwatch
     from app.startup.initializers import modules as modules_initializer
 
     called = False
 
     def fail_if_called():
+        """
+        将启动期间的错误清理记录为失败。
+        """
         nonlocal called
         called = True
         raise AssertionError("init_modules must not clear package tool cache directly")
@@ -373,11 +377,18 @@ def test_init_modules_does_not_clear_package_tool_cache(monkeypatch):
     monkeypatch.setattr(modules_initializer, "init_agent", init_agent)
     monkeypatch.setattr(modules_initializer, "start_frontend", lambda: None)
     monkeypatch.setattr(modules_initializer, "check_auth", lambda: None)
+    # 保留之前的端口，避免新建的后台扫描队列和观看仓储污染独立媒体库、离线迁移。
+    monkeypatch.setattr(localrefresh, "_queue", None)
+    monkeypatch.setattr(localwatch, "_repository", None)
 
     async def initialize_modules() -> None:
+        """
+        仅关闭本用例创建的扫描队列，在数据库停止之前收敛任务。
+        """
         try:
             await modules_initializer.init_modules()
         finally:
+            localrefresh.configure_local_refresh(None)
             await modules_initializer.stop_database_runtime()
 
     asyncio.run(initialize_modules())

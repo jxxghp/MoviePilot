@@ -1,4 +1,6 @@
-"""本地媒体卡片的可再生图片缓存。文件名不保留媒体路径或账号，按分区限制磁盘容量。"""
+"""
+本地媒体卡片的可再生图片缓存。文件名不保留媒体路径或账号，按分区限制磁盘容量。
+"""
 
 import hashlib
 import os
@@ -17,14 +19,25 @@ _LOCK = Lock()
 
 
 def location(key: str, width: int) -> Path:
-    """按已验证源文件的内部摘要和尺寸选择缓存位置，分区目录不接受客户端输入。"""
+    """
+    按已验证源文件的内部摘要和尺寸选择缓存位置，分区目录不接受客户端输入。
+
+    :param key: 授权图片与源文件版本的摘要
+    :param width: 缓存像素宽度
+    :return: 本地缓存文件路径
+    """
     digest = hashlib.sha256(f"poster-v1:{key}:{width}".encode()).hexdigest()
     root = Path(get_runtime_setting("CONFIG_PATH")) / "cache" / "local-artwork"
     return root / f"{int(digest[:2], 16) % 64:02x}" / f"{digest}.thumb"
 
 
 def read(path: Path) -> bytes | None:
-    """校验单份缓存并按小时更新热度。空内容表示原图更合适。损坏视作未命中。"""
+    """
+    校验单份缓存并按小时更新热度。空内容表示原图更合适。损坏视作未命中。
+
+    :param path: 按源版本定位的缓存文件
+    :return: 缩略图字节，空字节沿用原图，缺失或损坏返回 None
+    """
     try:
         if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink():
             return None
@@ -42,7 +55,14 @@ def read(path: Path) -> bytes | None:
 
 
 def save(path: Path, content: bytes, *, warm: bool) -> bool:
-    """串行核算一个小分区的文件并原子替换，容量不足或只读时不影响浏览和索引。"""
+    """
+    串行核算一个小分区的文件并原子替换，容量不足或只读时不影响浏览和索引。
+
+    :param path: 缓存目标路径
+    :param content: 缩略图或空字节标记
+    :param warm: 预热写入不驱逐已缓存图片
+    :return: 是否完成原子写入
+    """
     if len(content) > _MAX_IMAGE or len(content) + 32 > _BUCKET_BYTES:
         return False
     try:

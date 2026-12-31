@@ -8,8 +8,8 @@ from functools import partial
 from typing import Annotated, Any, List, Optional, TypedDict, cast
 
 import cn2an
-from pydantic import TypeAdapter
 from fastapi import Depends, Header, HTTPException, Query, Request, Response, Security
+from pydantic import TypeAdapter
 
 from app.adapters.external.server import MoviePilotServerHelper
 from app.adapters.web.security.access import (

@@ -20,7 +20,7 @@ from app.agent.orchestrator import (  # pylint: disable=no-name-in-module
     AgentManagerUnavailableError,
 )
 from app.agent.tools.base import reopen_blocking_executors
-from app.application import localrefresh
+from app.application import localrefresh, localwatch
 from app.application import query as query_application
 from app.application.messaging.agent import (
     create_web_agent_background_task,
@@ -236,6 +236,8 @@ async def test_agent_initialization_failure_does_not_stop_module_startup(
     monkeypatch.setattr(query_application, "_configured_data_query_service", None)
     # 隔离启动时注册的本地刷新队列，避免关闭已有队列或让后续离线命令误用后台扫描。
     monkeypatch.setattr(localrefresh, "_queue", None)
+    # 启动会发布真实的观看记录仓储，结束后必须还原，避免后续独立分库写入已关闭的宿主库。
+    monkeypatch.setattr(localwatch, "_repository", None)
 
     try:
         runtime = await modules_initializer.init_modules()

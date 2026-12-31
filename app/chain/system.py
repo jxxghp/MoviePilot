@@ -75,6 +75,14 @@ class SystemEnvironmentPort(Protocol):
     系统链备份插件时所需的最小运行环境端口。
     """
 
+    def snapshot_copier(self) -> Callable[[str, str], str]:
+        """
+        为即将备份的单个插件提供独立的文件复制策略。
+
+        :return: 仅用于持久化备份的复制函数
+        """
+        ...
+
     def is_docker(self) -> bool:
         """
         返回当前进程是否运行在 Docker 容器中。
@@ -358,6 +366,7 @@ class SystemChain(_SystemUpdateChain):
                     SystemChain.__replace_snapshot(
                         item,
                         target_path,
+                        copy_file=environment.snapshot_copier(),
                         ignore=shutil.ignore_patterns(
                             "__pycache__", "*.pyc", ".DS_Store"
                         ) if item.is_dir() else None,
@@ -503,9 +512,15 @@ class SystemChain(_SystemUpdateChain):
     def __replace_snapshot(
         source: Path, target: Path, *,
         ignore: Callable[[str, list[str]], Iterable[str]] | None = None,
+        copy_file: Callable[[str, str], str] = shutil.copy2,
     ) -> None:
         """
         复制到同级临时路径后替换目标，避免失败时丢失旧快照。
+
+        :param source: 来源文件或目录
+        :param target: 完成后发布的路径
+        :param ignore: 备份目录的排除规则
+        :param copy_file: 备份使用独立策略，恢复时始终复制为独立文件
         """
         target.parent.mkdir(parents=True, exist_ok=True)
         suffix = uuid.uuid4().hex
@@ -515,7 +530,7 @@ class SystemChain(_SystemUpdateChain):
         published = False
         try:
             if source.is_dir():
-                shutil.copytree(source, staging, ignore=ignore)
+                shutil.copytree(source, staging, ignore=ignore, copy_function=copy_file)
             else:
                 shutil.copy2(source, staging)
             if target.exists():

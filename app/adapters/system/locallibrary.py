@@ -728,37 +728,71 @@ def _share_revision(directory: StorageDirectory, item: FileItem) -> tuple[object
     return directory.storage, str(directory.root), identity(account.model_dump_json()), _file_stamp(item)
 
 
+def _poster_variants(data: bytes, widths: Iterable[int], stopped: Callable[[], bool]) -> dict[int, bytes]:
+    """
+    各尺寸从同一张解码后的原图独立缩小，避免反复解码和多次缩放的画质损失。
+
+    :param data: 已限制大小的 JPEG 内容
+    :param widths: 缓存缺失的像素宽度
+    :param stopped: 生成下一档之前的停止检查
+    :return: 有收益的缩略图，缺少的档位沿用原图
+    """
+    from PIL import Image
+
+    results = {}
+    try:
+        with Image.open(BytesIO(data), formats=("JPEG",)) as image:
+            if (image.mode != "RGB" or image.width * image.height > 16_000_000
+                    or image.height > image.width * 3 or image.getexif().get(274, 1) != 1):
+                return {}
+            profile = image.info.get("icc_profile")
+            for width in widths:
+                if stopped():
+                    break
+                if image.width <= width:
+                    continue
+                height = max(1, round(image.height * width / image.width))
+                output = BytesIO()
+                with image.resize((width, height), Image.Resampling.LANCZOS, reducing_gap=2.0) as resized:
+                    resized.save(output, format="JPEG", quality=94, subsampling=0, icc_profile=profile)
+                if output.tell() < len(data):
+                    results[width] = output.getvalue()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return {}
+    return results
+
+
 def _resize_poster(data: bytes, width: int) -> bytes:
     """
-    仅缩小普通 JPEG，保留色彩配置和显示方向。无收益、格式不符或解码失败均返回原始字节。
+    按需生成单档缩略图，无收益、格式不符或解码失败时返回原始字节。
 
     :param data: 已限制大小的源图
     :param width: 卡片需要的像素宽度
     :return: JPEG 缩略图或原图
     """
-    from PIL import Image
-
-    try:
-        with Image.open(BytesIO(data), formats=("JPEG",)) as image:
-            if (image.mode != "RGB" or image.width <= width or image.width * image.height > 16_000_000
-                    or image.height > image.width * 3 or image.getexif().get(274, 1) != 1):
-                return data
-            profile = image.info.get("icc_profile")
-            image.thumbnail((width, width * 3), Image.Resampling.LANCZOS)
-            output = BytesIO()
-            image.save(output, format="JPEG", quality=94, subsampling=0, icc_profile=profile)
-            return output.getvalue() if output.tell() < len(data) else data
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
-        return data
+    return _poster_variants(data, (width,), lambda: False).get(width, data)
 
 
 def _poster_key(folder: LocalFolder, path: Path, revision: tuple[object, ...]) -> str:
-    """使用分库根、相对路径及文件版本生成本机缓存键，避免同名媒体串图。"""
+    """
+    使用分库根、相对路径及文件版本生成本机缓存键，避免同名媒体串图。
+
+    :param folder: 已授权分库
+    :param path: 图片路径
+    :param revision: 源文件版本
+    :return: 分库范围的缓存标识
+    """
     return identity(folder.root_key(), str(path.relative_to(folder.root)), revision)
 
 
 def _poster_source(folder: LocalFolder, path: Path) -> tuple[tuple[object, ...], Callable[[], bytes]] | None:
-    """每次取图先复核源文件身份。只有缓存未命中时才打开文件，并检查读取期间的变化。"""
+    """
+    每次取图先复核源文件身份。只有缓存未命中时才打开文件，并检查读取期间的变化。
+
+    :param folder: 已授权分库
+    :param path: 图片路径
+    :return: 文件身份和受限读取函数，无法确认身份时返回 None
+    """
     remote = folder.remote
     if remote:
         if remote.kind != "smb":
@@ -769,7 +803,9 @@ def _poster_source(folder: LocalFolder, path: Path) -> tuple[tuple[object, ...],
             return None
 
         def read_shared() -> bytes:
-            """一次读取所有档位共用的共享源文件。"""
+            """
+            一次读取所有档位共用的共享源文件。
+            """
             data = remote.read_small(item, item.size or 0)
             return data if _share_revision(remote, remote.get(path)) == shared else b""
 
@@ -782,7 +818,9 @@ def _poster_source(folder: LocalFolder, path: Path) -> tuple[tuple[object, ...],
     stamp = _stamp(info)
 
     def read_local() -> bytes:
-        """读取本地普通文件并比对实际句柄版本。"""
+        """
+        读取本地普通文件并比对实际句柄版本。
+        """
         with path.open("rb") as handle:
             data = handle.read(info.st_size + 1)
             return data if len(data) == info.st_size and _stamp(os.fstat(handle.fileno())) == stamp else b""
@@ -810,7 +848,9 @@ def poster_image(folder: LocalFolder, path: Path, width: int) -> bytes | None:
         target = artwork_cache.location(key, width)
 
         def load() -> bytes:
-            """磁盘命中不占用解码名额，繁忙时不阻塞原图。"""
+            """
+            磁盘命中不占用解码名额，繁忙时不阻塞原图。
+            """
             cached = artwork_cache.read(target)
             if cached is not None:
                 return cached
@@ -2077,6 +2117,52 @@ def verified_tree(folder: LocalFolder, directories: dict[str, Any]) -> FolderTre
     return candidate
 
 
+def _artwork_widths(root: Path, path: Path, name: str, stamp: _Stamp) -> tuple[int, ...]:
+    """
+    从已提交目录条目识别常见海报与横版图，排除越界路径和无需缩小的文件。
+
+    :param root: 分库授权根
+    :param path: 清单内的图片路径
+    :param name: 清单内的单个文件名
+    :param stamp: 索引时记录的文件版本
+    :return: 该类型的预热宽度，空元组表示按需读取
+    """
+    if (path.suffix.lower() not in (".jpg", ".jpeg") or not 128 * 1024 <= stamp[-1] <= _COVER_BYTES
+            or not path.is_relative_to(root) or path.name != name or ".." in path.parts):
+        return ()
+    stem = path.stem.lower()
+    if stem.endswith(("-thumb", "-fanart", "-backdrop")) or stem in ("backdrop", "fanart", "thumb"):
+        return 1280, 768
+    if stem.endswith("-poster") or stem in ("poster", "cover", "folder"):
+        return 768, 512, 1280
+    return ()
+
+
+def _warm_variants(data: bytes, missing: dict[int, Path], full: set[Path], stopped: Callable[[], bool]) -> int:
+    """
+    单次解码并写入缺失的尺寸，预热不会驱逐已经生成的图片。
+
+    :param data: 已核对版本的源图
+    :param missing: 待写入的宽度及缓存路径
+    :param full: 当前批次已满的分区
+    :param stopped: 宿主停止或批次过期信号
+    :return: 本次实际写入的缩略图数量
+    """
+    if not data.startswith(bytes.fromhex("ffd8ff")):
+        return 0
+    with _artwork_slots:
+        variants = _poster_variants(data, missing, stopped)
+    written = 0
+    for width, target in missing.items():
+        if stopped():
+            break
+        if not artwork_cache.save(target, variants.get(width, b""), warm=True):
+            full.add(target.parent)
+        elif width in variants:
+            written += 1
+    return written
+
+
 def warm_artwork(folder: LocalFolder, manifest: dict[str, Any], revision: str, stopped: Callable[[], bool]) -> int:
     """
     从已提交清单预热海报和剧照。单独的读者不占用在线目录锁，也不再列举共享目录。
@@ -2102,15 +2188,7 @@ def warm_artwork(folder: LocalFolder, manifest: dict[str, Any], revision: str, s
             break
         for name, stamp in entry.sidecars.items():
             path = directory / name
-            if (path.suffix.lower() not in (".jpg", ".jpeg") or not 128 * 1024 <= stamp[-1] <= _COVER_BYTES
-                    or not path.is_relative_to(folder.root) or path.name != name or ".." in path.parts):
-                continue
-            stem = path.stem.lower()
-            if stem.endswith(("-thumb", "-fanart", "-backdrop")) or stem in ("backdrop", "fanart", "thumb"):
-                widths = (1280, 768)
-            elif stem.endswith("-poster") or stem in ("poster", "cover", "folder"):
-                widths = (768, 512, 1280)
-            else:
+            if not (widths := _artwork_widths(folder.root, path, name, stamp)):
                 continue
             expected = (remote.storage, str(remote.root), account, stamp) if remote else stamp
             key = _poster_key(folder, path, expected)
@@ -2126,18 +2204,7 @@ def warm_artwork(folder: LocalFolder, manifest: dict[str, Any], revision: str, s
                 source = _poster_source(folder, path)
                 if not source or source[0] != expected:
                     continue
-                data = source[1]()
-                if not data.startswith(bytes.fromhex("ffd8ff")):
-                    continue
-                for width, target in missing.items():
-                    if stopped():
-                        return generated
-                    with _artwork_slots:
-                        resized = _resize_poster(data, width)
-                    if not artwork_cache.save(target, resized if resized is not data else b"", warm=True):
-                        full.add(target.parent)
-                    elif resized is not data:
-                        generated += 1
+                generated += _warm_variants(source[1](), missing, full, stopped)
                 # 单个后台任务让出处理时间，前台始终有独立的解码名额。
                 time.sleep(0.05)
                 failures = 0
@@ -2975,7 +3042,9 @@ def render(path: Path, start: float, mode: str, hdr: bool = False, length: float
             return _render_process(path, start, mode, hdr, length, burn, remote)
 
         def render_shared() -> bytes:
-            """复核转码期间的文件变化，失败不写入缓存，所有等待方均可重新请求。"""
+            """
+            复核转码期间的文件变化，失败不写入缓存，所有等待方均可重新请求。
+            """
             data = _render_process(path, start, mode, hdr, length, burn, remote)
             if _share_revision(remote, remote.get(path)) != revision:
                 raise OSError("共享文件已变化")

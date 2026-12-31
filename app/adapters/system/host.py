@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -19,6 +20,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 from typing import List, Optional, Sequence, Tuple, Union
@@ -160,6 +162,58 @@ class SystemUtils:
     """
 
     _URL_WITH_USERINFO_PATTERN = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s]+)")
+
+    @staticmethod
+    def snapshot_copier() -> Callable[[str, str], str]:
+        """
+        为单次备份创建复制函数。只复用新快照内的文件，恢复到工作目录时仍逐份复制。
+
+        :return: 仅供一次 shutil.copytree 使用的复制函数
+        """
+        copies: dict[tuple[int, ...], list[str]] = {}
+
+        def identical(first: str, second: str) -> bool:
+            """
+            按块比较候选文件，不按文件大小分配内存。
+
+            :param first: 已经独立复制到暂存目录的候选
+            :param second: 待备份的源文件
+            :return: 两份内容是否逐字节相同
+            """
+            with open(first, "rb") as saved, open(second, "rb") as current:
+                while (chunk := saved.read(128 * 1024)) == current.read(128 * 1024):
+                    if not chunk:
+                        return True
+            return False
+
+        def copy(source: str, destination: str) -> str:
+            """
+            先以元数据筛选，再分块比较内容。扩展属性或链接能力不确定时保留常规复制。
+
+            :param source: 运行目录内的文件
+            :param destination: 新快照中的全新路径
+            :return: 已写入的快照文件路径
+            """
+            info = os.lstat(source)
+            if not stat.S_ISREG(info.st_mode) or info.st_size < 16 * 1024:
+                return shutil.copy2(source, destination)
+            key = (info.st_size, info.st_mode, info.st_mtime_ns, info.st_uid, info.st_gid)
+            try:
+                attributes = hasattr(os, "listxattr") and bool(os.listxattr(source))
+                if not attributes:
+                    for previous in copies.get(key, []):
+                        if identical(previous, source):
+                            os.link(previous, destination)
+                            return destination
+            except OSError:
+                return shutil.copy2(source, destination)
+            result = shutil.copy2(source, destination)
+            # 限制大量同大小、同时间、不同内容文件的最坏比较次数。
+            if not attributes and len(copies.setdefault(key, [])) < 4:
+                copies[key].append(result)
+            return result
+
+        return copy
 
     @staticmethod
     def execute(cmd: str) -> str:

@@ -478,8 +478,12 @@ def test_warm_artwork_after_directory_commit(tmp_path, monkeypatch):
     manifest = tree.checkpoint()
     assert files.warm_artwork(folder, manifest, revision, lambda: True) == 0
     assert files.warm_artwork(folder, manifest, "outdated", lambda: False) == 0
-    assert files.warm_artwork(folder, manifest, revision, lambda: False) == 3
-    assert files.warm_artwork(folder, manifest, revision, lambda: False) == 0
+    with monkeypatch.context() as patch:
+        opened = Mock(wraps=Image.open)
+        patch.setattr(Image, "open", opened)
+        assert files.warm_artwork(folder, manifest, revision, lambda: False) == 3
+        assert files.warm_artwork(folder, manifest, revision, lambda: False) == 0
+        opened.assert_called_once()
     resize = Mock(wraps=files._resize_poster)
     monkeypatch.setattr(files, "_resize_poster", resize)
     for width in (512, 768, 1280):
@@ -494,7 +498,9 @@ def test_warm_artwork_after_directory_commit(tmp_path, monkeypatch):
 
 
 def test_artwork_cache_budget(tmp_path, monkeypatch):
-    """预热不驱逐现有图片，前台新图在分区预算内置换旧图。"""
+    """
+    预热不驱逐现有图片，前台新图在分区预算内置换旧图。
+    """
     cache = files.artwork_cache
     monkeypatch.setattr(cache, "_BUCKET_BYTES", 100)
     old, new = tmp_path / "old.thumb", tmp_path / "new.thumb"
