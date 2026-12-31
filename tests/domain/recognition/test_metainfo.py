@@ -3,6 +3,7 @@
 """
 
 # -*- coding: utf-8 -*-
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional, Union
@@ -541,6 +542,9 @@ def test_metainfo_and_python_fallback_keep_single_zero_sequel_title(title, expec
     `01` 序号与 `2.0` 音轨分数仍按干扰词丢弃。
     """
     def _identity(meta):
+        """
+        提取对比两种解析结果所需的片名、年份和季集。
+        """
         return (
             meta.en_name,
             str(meta.year) if meta.year else None,
@@ -1265,3 +1269,122 @@ def test_subtitle_period_does_not_override_explicit_title_episode(use_rust: bool
     assert meta.begin_episode == 2
     assert meta.end_episode is None
     assert meta.total_episode == 1
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+@pytest.mark.parametrize(
+    ("disc_name", "parent_name", "expected_season", "expected_name"),
+    [
+        (
+            "DISC01",
+            "Some.Show.S01.2016.1080p.BluRay.AVC.DTS-HD.MA.2.0-GROUP",
+            "S01",
+            "Some Show",
+        ),
+        (
+            "Disc 1",
+            "Some.Show.S01.2016.1080p.BluRay.AVC.DTS-HD.MA.2.0-GROUP",
+            "S01",
+            "Some Show",
+        ),
+        ("DISC08", "Some.Show.S02.2017.BluRay", "S02", "Some Show"),
+        ("Disc 3", "Some Show (2016)/Season 2", "S02", "Some Show"),
+        (
+            "S01D01",
+            "Some.Show.S01.2016.1080p.BluRay.AVC.DTS-HD.MA.2.0-GROUP",
+            "S01",
+            "Some Show",
+        ),
+        (
+            "BREAKING_BAD_S01D01",
+            "Breaking.Bad.S01.2008.1080p.BluRay.AVC.DTS-HD.MA.5.1-GKD@Audies",
+            "S01",
+            "Breaking Bad",
+        ),
+        (
+            "Breaking Bad Season 2 - Disk 1",
+            "Breaking.Bad.S02.2009.1080p.BluRay.AVC.DTS-HD.MA.5.1-GKD@Audies",
+            "S02",
+            "Breaking Bad",
+        ),
+    ],
+)
+def test_metainfopath_bluray_disc_folder_inherits_season(
+    use_rust: bool,
+    disc_name: str,
+    parent_name: str,
+    expected_season: str,
+    expected_name: str,
+) -> None:
+    """
+    多盘蓝光原盘的盘片目录应沿用父目录季号，且不把盘名误当成剧名。
+
+    :param use_rust: 是否装配加速器，盘片目录应始终走参考解析
+    :param disc_name: 盘片目录名
+    :param parent_name: 上级剧集目录或剧名和季目录组成的路径
+    :param expected_season: 应从目录继承的季号
+    :param expected_name: 应保留的剧名
+    """
+    path = Path("/downloads/tv") / parent_name / disc_name
+    context = (
+        nullcontext()
+        if use_rust
+        else patch.object(metainfo_module, "get_metainfo_accelerator", return_value=None)
+    )
+    with context:
+        meta = MetaInfoPath(path, force_video=True)
+
+    assert meta.type == MediaType.TV
+    assert meta.begin_season == int(expected_season[1:])
+    assert meta.season == expected_season
+    assert meta.name == expected_name
+    assert meta.begin_episode is None
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+@pytest.mark.parametrize("filename", ["Some.Show.S01E07.mkv", "Some.Show.S01E07.Disc01.mkv"])
+def test_metainfopath_episode_under_bluray_parent_unchanged(use_rust: bool, filename: str) -> None:
+    """
+    带盘号的单集文件也应使用自身的片名和季集。
+
+    :param use_rust: 是否使用默认的加速解析入口
+    :param filename: 父目录下的单集文件名
+    """
+    path = Path("/downloads/tv/Other.Show.S02.2016.1080p.BluRay") / filename
+    context = (
+        nullcontext()
+        if use_rust
+        else patch("app.adapters.system.rust.parse_metainfo_path", return_value=None)
+    )
+    with context:
+        meta = MetaInfoPath(path, force_video=True)
+
+    assert meta.type == MediaType.TV
+    assert meta.season == "S01"
+    assert meta.episode == "E07"
+    assert meta.name == "Some Show"
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_name", "expected_season"),
+    [
+        ("/movies/Example.Movie.2023.Disc.1", "Example Movie", None),
+        ("/movies/Example.Movie.2023.DVD9", "Example Movie", None),
+        ("/tv/Other.Show.S02/Some.Show.S01E07.CD1", "Some Show", 1),
+        ("/tv/Other.Show.S02/Feature.DVD1080p", "Feature", None),
+    ],
+)
+def test_metainfopath_keeps_independent_title_with_disc_marker(
+    path: str, expected_name: str, expected_season: Optional[int],
+) -> None:
+    """
+    电影分盘、已识别的剧集和相似编码标记不应被上级目录改名或补入无关季号。
+
+    :param path: 包含盘号或类似文本的路径
+    :param expected_name: 目录自带的标题
+    :param expected_season: 自身的季号，未声明时为空
+    """
+    meta = MetaInfoPath(Path(path), force_video=True)
+
+    assert meta.name == expected_name
+    assert meta.begin_season == expected_season
