@@ -474,15 +474,21 @@ class MediaServerIdentityHelper:
         provider_ids: Optional[Mapping[str, Any]],
     ) -> tuple[Optional[MediaSource], Optional[str]]:
         """
-        按固定优先级从外部 ProviderIds 选择一个规范媒体身份。
+        按来源和别名的优先级选择首个有效身份，跳过媒体服务器用作占位符的零值和空值。
+
+        :param provider_ids: 媒体服务器返回的来源标识映射
+        :return: 规范来源与原生 ID，没有有效标识时两者均为 None
         """
         if not isinstance(provider_ids, Mapping):
             return None, None
         for media_source, keys in cls._provider_keys:
             for key in keys:
                 value = provider_ids.get(key)
-                if value is not None and str(value).strip():
-                    return media_source, str(value).strip()
+                if value is None:
+                    continue
+                source, media_id = resolve_media_identity(media_source=media_source, media_id=value)
+                if media_id is not None:
+                    return source, media_id
         return None, None
 
     @staticmethod
