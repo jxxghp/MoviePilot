@@ -2,6 +2,8 @@
 从文件路径逐级提取媒体名称、季集和资源信息。
 """
 
+from typing import Optional
+
 import regex as re
 
 from app.domain.meta.metabase import MetaBase
@@ -14,6 +16,28 @@ AUXILIARY_CN_STEM_FULLMATCH_RE = re.compile(
 )
 PARENT_LATIN_TITLE_RE = re.compile(r"[A-Za-z]{2,}")
 SEASON_EPISODE_CN_RE = re.compile(r"[第共]\s*[0-9一二三四五六七八九十百零]+\s*[季集话話]")
+# 多盘原盘的盘片目录标记，与整理阶段的盘片目录识别共用同一套规则。
+DISC_FOLDER_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])(?:disc|disk|dvd|cd)[\s._-]*0*(\d{1,3})(?:[^A-Za-z0-9]|$)",
+    re.IGNORECASE,
+)
+SEASON_DISC_FOLDER_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])S\d{1,3}D0*(\d{1,3})(?:[^A-Za-z0-9]|$)",
+    re.IGNORECASE,
+)
+
+
+def normalize_disc_folder_name(value: Optional[str]) -> Optional[str]:
+    """
+    从盘片目录名或分段标记中提取盘号并规范名称。
+
+    :param value: 待识别的盘片目录名或分段标记；可为空
+    :return: Disc N 格式的盘片名；无匹配时返回 None
+    """
+    if not value:
+        return None
+    match = DISC_FOLDER_RE.search(value) or SEASON_DISC_FOLDER_RE.search(value)
+    return f"Disc {int(match.group(1))}" if match else None
 
 
 def should_use_parent_title_for_file_stem(

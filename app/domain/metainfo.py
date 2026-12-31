@@ -14,6 +14,7 @@ import regex as re
 from app.domain.meta.customization import CustomizationMatcher, get_customization
 from app.domain.meta.infopath import (
     clear_parsed_title_for_parent_merge,
+    normalize_disc_folder_name,
     should_use_parent_title_for_file_stem,
 )
 from app.domain.meta.metaanime import MetaAnime
@@ -651,24 +652,25 @@ def MetaInfoPath(path: Path, custom_words: Optional[List[str]] = None, force_vid
     :param path: 路径
     :param custom_words: 自定义识别词列表
     :param force_video: 音频后缀的影视附加轨（如评论音轨）强制按视频解析，用于影视整理场景
+    :return: 合并路径上下文后的媒体元数据
     """
     # 音频文件直接构造音乐元数据，不参与父目录季集合并，影视附加音轨强制走视频解析
-    audio_suffix = path.suffix.lower()
-    if not force_video and audio_suffix in get_audio_extensions():
+    suffix = path.suffix.lower()
+    if not force_video and suffix in get_audio_extensions():
         return MetaMusic(
             org_string=path.name,
             title=path.stem,
-            audio_format=audio_suffix.lstrip(".").upper() or None,
+            audio_format=suffix.lstrip(".").upper() or None,
         ).apply_path_context(path)
-    path_context = " ".join(
-        [path.name, path.parent.name, path.parent.parent.name]
-    )
+    # Rust 尚未处理盘片目录的季号继承，带媒体后缀的分盘文件仍走常规解析。
+    is_disc_folder = normalize_disc_folder_name(path.name) is not None and suffix not in get_media_extensions()
+    path_parts = (path.name, path.parent.name, path.parent.parent.name)
     rust_meta = None
     accelerator = get_metainfo_accelerator()
-    if accelerator and not _requires_python_metainfo(
-        path_context,
+    if accelerator and not is_disc_folder and not _requires_python_metainfo(
+        " ".join(path_parts),
         custom_words,
-        path_parts=(path.name, path.parent.name, path.parent.parent.name),
+        path_parts=path_parts,
     ):
         rust_meta = _meta_from_rust(
             accelerator.parse_metainfo_path(
@@ -679,16 +681,19 @@ def MetaInfoPath(path: Path, custom_words: Optional[List[str]] = None, force_vid
         )
     if rust_meta:
         return rust_meta
-    # 文件元数据，不包含后缀
     file_meta = _build_python_meta_info(title=path.name, custom_words=custom_words)
-    if should_use_parent_title_for_file_stem(path.stem, path.parent.name, file_meta):
+    parents = [_build_python_meta_info(title=name, custom_words=custom_words) for name in path_parts[1:]]
+    # 只有上级能提供剧集信息时才舍弃盘名，保留电影分盘和已识别剧集自身的标题。
+    inherit_disc_metadata = (
+        is_disc_folder
+        and file_meta.type == MediaType.UNKNOWN
+        and any(parent.type == MediaType.TV for parent in parents)
+    )
+    if inherit_disc_metadata or should_use_parent_title_for_file_stem(path.stem, path.parent.name, file_meta):
         clear_parsed_title_for_parent_merge(file_meta)
-    dir_meta = _build_python_meta_info(title=path.parent.name, custom_words=custom_words)
-    if file_meta.type == MediaType.TV or dir_meta.type != MediaType.TV:
-        file_meta.merge(dir_meta)
-    root_meta = _build_python_meta_info(title=path.parent.parent.name, custom_words=custom_words)
-    if file_meta.type == MediaType.TV or root_meta.type != MediaType.TV:
-        file_meta.merge(root_meta)
+    for parent in parents:
+        if inherit_disc_metadata or file_meta.type == MediaType.TV or parent.type != MediaType.TV:
+            file_meta.merge(parent)
     return file_meta
 
 

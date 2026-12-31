@@ -7,7 +7,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -17,11 +17,41 @@ from app.chain.storage import StorageChain
 from app.chain.transfer.facade import TransferChain
 from app.domain.context import MediaInfo
 from app.domain.metainfo import MetaInfoPath
+from app.modules.filemanager.module import FileManagerModule
 from app.runtime.events import Event
 from app.runtime.log import logger
 from app.schemas.file import FileItem
-from app.schemas.types import EventType
+from app.schemas.system import TransferDirectoryConf
+from app.schemas.types import EventType, MediaType
 from tests.fixtures.recognition.bluray import bluray_files
+
+
+@pytest.mark.parametrize(
+    "disc", ["DISC07", "Disc 7", "S02D07", "BREAKING_BAD_S02D07", "Breaking Bad Season 2 - Disk 7"],
+)
+def test_tv_disc_transfer_derives_season_from_source_path(tmp_path: Path, disc: str) -> None:
+    """
+    从原盘路径识别季号并使用默认模板预览，避免手工注入季号掩盖空季目录。
+
+    :param tmp_path: 隔离的下载目录和媒体库
+    :param disc: 同一盘号的不同目录写法
+    """
+    source = tmp_path / "Breaking.Bad.S02.2009.1080p.BluRay.AVC.DTS-HD.MA.5.1-GROUP" / disc
+    (source / "BDMV").mkdir(parents=True)
+    library = tmp_path / "library"
+    checkpoint = FileManagerModule().plan_transfer(
+        fileitem=FileItem(storage="local", path=source.as_posix(), name=disc, type="dir"),
+        meta=MetaInfoPath(source, force_video=True),
+        mediainfo=MediaInfo(type=MediaType.TV, title="Breaking Bad", year="2008", tmdb_id=1396),
+        target_directory=TransferDirectoryConf(
+            name="library", library_storage="local", library_path=library.as_posix(), transfer_type="copy", renaming=True,
+        ),
+        source_oper=Mock(),
+        preview=True,
+    )
+
+    assert Path(checkpoint.final_target_path) == library / "Breaking Bad (2008)/Season 2/Disc 7"
+    assert not library.exists()
 
 
 @pytest.fixture
@@ -67,6 +97,9 @@ def _test_do_transfer(bluray_context):
     """
 
     def __test_do_transfer(path: str):
+        """
+        清空上次记录，从指定入口整理并返回本次涉及的源路径。
+        """
         bluray_context.history.clear()
         TransferChain().do_transfer(
             force=False,

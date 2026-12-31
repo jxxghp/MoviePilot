@@ -35,6 +35,7 @@ from app.application.transfer.workflow import (
     TransferPlanningInput,
 )
 from app.domain.context import MediaInfo, MusicInfo
+from app.domain.meta.infopath import normalize_disc_folder_name
 from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.meta.variant import normalize_content_variant_key
@@ -80,27 +81,7 @@ class TransHandler:
         pass
 
     @staticmethod
-    def __normalize_disc_folder_name(value: Optional[str]) -> Optional[str]:
-        """
-        从 Disc、Disk、DVD 或 CD 标识中提取盘号并规范名称。
-
-        :param value: 待识别的分片或目录名；可为空
-        :return: Disc N 格式的盘片名；无匹配时返回 None
-        """
-        if not value:
-            return None
-        match = re.search(
-            r"(?:disc|disk|dvd|cd)[\s._-]*0*(\d{1,3})",
-            value,
-            re.IGNORECASE,
-        )
-        if not match:
-            return None
-        return f"Disc {int(match.group(1))}"
-
-    @classmethod
     def __get_tv_bluray_dir_path(
-            cls,
             rendered_path: Path,
             source_item: FileItem,
             meta: MetaBase,
@@ -113,20 +94,10 @@ class TransHandler:
         :param meta: 源元数据，优先使用 part 中的盘号
         :return: 季目录下的盘片目录；无法提取盘号时沿用源目录名或使用 Disc
         """
-        disc_folder = cls.__normalize_disc_folder_name(getattr(meta, "part", None))
+        disc_folder = normalize_disc_folder_name(getattr(meta, "part", None))
         if not disc_folder and source_item:
             source_name = source_item.name or (Path(source_item.path).name if source_item.path else "")
-            disc_folder = cls.__normalize_disc_folder_name(source_name)
-            if not disc_folder:
-                match = re.search(
-                    r"(?:^|[^A-Za-z0-9])S\d{1,3}D0*(\d{1,3})(?:[^A-Za-z0-9]|$)",
-                    source_name,
-                    re.IGNORECASE,
-                )
-                if match:
-                    disc_folder = f"Disc {int(match.group(1))}"
-            if not disc_folder:
-                disc_folder = source_name
+            disc_folder = normalize_disc_folder_name(source_name) or source_name
 
         return rendered_path.parent / (disc_folder or "Disc")
 
