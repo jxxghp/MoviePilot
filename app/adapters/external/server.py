@@ -2284,6 +2284,41 @@ class MoviePilotServerHelper:
         year_text = str(year).strip()
         return year_text or None
 
+    @staticmethod
+    def _report_year_is_compatible(
+            *,
+            meta: MetaBase,
+            mediainfo: Union[MediaInfo, MusicInfo],
+    ) -> bool:
+        """
+        校验共享识别上报结果与查询年份是否一致。
+
+        名称软年份回退可能返回同名但不同年的作品；这类结果可以留在本地识别链中，
+        但不能写入按关键字和年份索引的共享识别池。电视剧优先使用目标季的首播年份，
+        避免整剧首播年份与目标季年份不同而误拒合法结果。
+        """
+        expected_year = str(getattr(meta, "year", "") or "").strip()[:4]
+        if not expected_year:
+            return True
+
+        actual_year = str(getattr(mediainfo, "year", "") or "").strip()[:4]
+        if actual_year and actual_year == expected_year:
+            return True
+
+        if getattr(mediainfo, "type", None) == MediaType.TV:
+            season = getattr(meta, "begin_season", None)
+            if season is None:
+                season = getattr(mediainfo, "season", None)
+            season_years = getattr(mediainfo, "season_years", None) or {}
+            if season is not None:
+                season_year = season_years.get(season)
+                if season_year is None:
+                    season_year = season_years.get(str(season))
+                if season_year:
+                    return str(season_year).strip()[:4] == expected_year
+
+        return not actual_year or actual_year == expected_year
+
     @classmethod
     def _build_recognize_query_params(
             cls,
@@ -2337,6 +2372,14 @@ class MoviePilotServerHelper:
             return None
         media_source, media_id = resolve_media_identity(media=mediainfo)
         if not media_id:
+            return None
+        if not cls._report_year_is_compatible(meta=meta, mediainfo=mediainfo):
+            logger.warning(
+                f"共享识别结果年份与查询元数据不符，跳过上报："
+                f"keyword={keyword} query_year={getattr(meta, 'year', None)} "
+                f"result_year={getattr(mediainfo, 'year', None)} "
+                f"media_id={media_id}"
+            )
             return None
 
         return {

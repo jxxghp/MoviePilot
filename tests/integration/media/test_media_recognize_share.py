@@ -297,6 +297,73 @@ def test_query_and_report_can_use_distinct_keyword_meta():
     assert report_payload["season"] == 2
 
 
+def test_report_payload_skips_year_mismatched_fallback_result():
+    """
+    软年份回退返回同名不同年作品时，不能写入按年份索引的共享识别池。
+    """
+    meta = _build_meta("Blue Planet", MediaType.TV)
+    meta.year = "2026"
+    meta.begin_season = 3
+    mediainfo = _tmdb_media(
+        "蓝色星球",
+        13579,
+        MediaType.TV,
+        year="2001",
+        season=1,
+        season_years={1: "2001"},
+    )
+
+    payload = MoviePilotServerHelper._build_recognize_report_payload(
+        meta=meta,
+        mediainfo=mediainfo,
+    )
+
+    assert payload is None
+
+
+def test_report_payload_allows_matching_target_season_year():
+    """
+    整剧首播年份与目标季年份不同，但目标季年份一致时仍应允许上报。
+    """
+    meta = _build_meta("Blue Planet", MediaType.TV)
+    meta.year = "2026"
+    meta.begin_season = 3
+    mediainfo = _tmdb_media(
+        "蓝色星球",
+        208929,
+        MediaType.TV,
+        year="2001",
+        season=3,
+        season_years={3: "2026"},
+    )
+
+    payload = MoviePilotServerHelper._build_recognize_report_payload(
+        meta=meta,
+        mediainfo=mediainfo,
+    )
+
+    assert payload is not None
+    assert payload["media_id"] == "208929"
+    assert payload["year"] == "2026"
+    assert payload["season"] == 3
+
+
+def test_report_payload_skips_movie_year_mismatch():
+    """
+    电影识别结果年份与查询年份不一致时不上报共享识别。
+    """
+    meta = _build_meta("Movie", MediaType.MOVIE)
+    meta.year = "2026"
+    mediainfo = _tmdb_media("Movie", 123, MediaType.MOVIE, year="2001")
+
+    payload = MoviePilotServerHelper._build_recognize_report_payload(
+        meta=meta,
+        mediainfo=mediainfo,
+    )
+
+    assert payload is None
+
+
 def test_query_and_report_preserve_special_season_zero():
     """
     共享识别查询和上报都必须保留显式特别季。
