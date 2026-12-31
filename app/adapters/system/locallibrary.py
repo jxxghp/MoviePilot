@@ -2096,6 +2096,7 @@ def warm_artwork(folder: LocalFolder, manifest: dict[str, Any], revision: str, s
     config = library_config_path() / "media-libraries.json"
     generated = 0
     full: set[Path] = set()
+    failures = 0
     for directory, entry in tree.publication_directories():
         if stopped():
             break
@@ -2115,6 +2116,8 @@ def warm_artwork(folder: LocalFolder, manifest: dict[str, Any], revision: str, s
             key = _poster_key(folder, path, expected)
             targets = {width: artwork_cache.location(key, width) for width in widths}
             missing = {w: p for w, p in targets.items() if p.parent not in full and not p.is_file()}
+            if len(full) == 64 or failures >= 3:
+                return generated
             if not missing:
                 continue
             if stopped() or _read_settings(config)[0] != revision:
@@ -2137,7 +2140,9 @@ def warm_artwork(folder: LocalFolder, manifest: dict[str, Any], revision: str, s
                         generated += 1
                 # 单个后台任务让出处理时间，前台始终有独立的解码名额。
                 time.sleep(0.05)
+                failures = 0
             except (OSError, ValueError):
+                failures += 1
                 continue
     return generated
 

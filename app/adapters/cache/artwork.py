@@ -43,7 +43,7 @@ def read(path: Path) -> bytes | None:
 
 def save(path: Path, content: bytes, *, warm: bool) -> bool:
     """串行核算一个小分区的文件并原子替换，容量不足或只读时不影响浏览和索引。"""
-    if len(content) > _MAX_IMAGE:
+    if len(content) > _MAX_IMAGE or len(content) + 32 > _BUCKET_BYTES:
         return False
     try:
         with _LOCK:
@@ -60,15 +60,16 @@ def save(path: Path, content: bytes, *, warm: bool) -> bool:
                     total -= info.st_size
                     if total <= _BUCKET_BYTES and len(rows) - count < 256:
                         break
-            with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
-                temporary = Path(handle.name)
+            temporary = None
             try:
-                with temporary.open("wb") as handle:
+                with NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+                    temporary = Path(handle.name)
                     handle.write(hashlib.sha256(content).digest())
                     handle.write(content)
                 os.replace(temporary, path)
             finally:
-                temporary.unlink(missing_ok=True)
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
             return True
     except OSError:
         return False
