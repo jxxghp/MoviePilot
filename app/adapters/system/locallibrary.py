@@ -746,17 +746,22 @@ def _poster_variants(data: bytes, widths: Iterable[int], stopped: Callable[[], b
                     or image.height > image.width * 3 or image.getexif().get(274, 1) != 1):
                 return {}
             profile = image.info.get("icc_profile")
-            for width in widths:
+            # 先做最大档，以便后续较小档复用大块分配。写入顺序仍由调用方决定。
+            for width in sorted(widths, reverse=True):
                 if stopped():
                     break
                 if image.width <= width:
                     continue
                 height = max(1, round(image.height * width / image.width))
-                output = BytesIO()
-                with image.resize((width, height), Image.Resampling.LANCZOS, reducing_gap=2.0) as resized:
-                    resized.save(output, format="JPEG", quality=94, subsampling=0, icc_profile=profile)
-                if output.tell() < len(data):
-                    results[width] = output.getvalue()
+                resized = image.resize((width, height), Image.Resampling.LANCZOS, reducing_gap=2.0)
+                try:
+                    with BytesIO() as output:
+                        resized.save(output, format="JPEG", quality=94, subsampling=0, icc_profile=profile)
+                        if output.tell() < len(data):
+                            results[width] = output.getvalue()
+                finally:
+                    # Pillow 的上下文管理器只处理文件句柄。下一档缩放前显式释放像素缓冲。
+                    resized.close()
     except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         return {}
     return results

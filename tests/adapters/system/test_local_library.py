@@ -509,3 +509,44 @@ def test_artwork_cache_budget(tmp_path, monkeypatch):
     assert cache.read(old) == b"a" * 40
     assert cache.save(new, b"b" * 40, warm=False)
     assert not old.exists() and cache.read(new) == b"b" * 40
+
+
+def test_poster_variants_release_each_bitmap(monkeypatch):
+    """
+    各档位由同一张原图直接生成。确认生成下一档前释放上一个位图，并在编码失败时同样释放。
+
+    :param monkeypatch: 记录 Pillow 真实缩放及释放顺序
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    source = BytesIO()
+    Image.effect_noise((1400, 2100), 40).convert("RGB").save(source, format="JPEG", quality=95)
+    data = source.getvalue()
+    original = Image.Image.resize
+    sizes = []
+    buffers = []
+
+    def resize(image, size, *args, **kwargs):
+        """
+        包装真实缩放并保留对象引用，验证像素已在下一次分配前显式释放。
+        """
+        if buffers:
+            with pytest.raises(ValueError, match="closed"):
+                buffers[-1].getpixel((0, 0))
+        frame = original(image, size, *args, **kwargs)
+        sizes.append((image.size, size))
+        buffers.append(frame)
+        return frame
+
+    monkeypatch.setattr(Image.Image, "resize", resize)
+    variants = files._poster_variants(data, (768, 512, 1280), lambda: False)
+    assert sizes == [((1400, 2100), (width, width * 3 // 2)) for width in (1280, 768, 512)]
+    assert set(variants) == {512, 768, 1280}
+    with pytest.raises(ValueError, match="closed"):
+        buffers[-1].getpixel((0, 0))
+    monkeypatch.setattr(Image.Image, "save", Mock(side_effect=OSError("encode")))
+    assert files._poster_variants(data, (768,), lambda: False) == {}
+    with pytest.raises(ValueError, match="closed"):
+        buffers[-1].getpixel((0, 0))
