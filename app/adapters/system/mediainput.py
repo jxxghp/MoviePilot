@@ -1,11 +1,11 @@
 """
-将单个已授权的 SMB 句柄临时提供给需要随机定位的媒体处理进程。
+将单个已授权的共享文件或媒体服务器字节流临时提供给需要随机定位的媒体处理进程。
 """
 
 import re
 import select
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, closing, contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from secrets import token_urlsafe
@@ -74,6 +74,36 @@ def smb_input(directory: StorageDirectory, path: Path) -> Iterator[str]:
     if not opened:
         raise OSError("无法打开共享文件")
     stream, size = opened
+
+    @contextmanager
+    def open_range(header: str) -> Iterator[tuple[int, int, int, Iterable[bytes]]]:
+        """
+        按本次定位移动同一个共享文件句柄，由回环服务限制实际输出长度。
+
+        :param header: 单段字节范围
+        :yields: 起止位置、文件长度与分块读取器
+        """
+        bounds = _input_range(header, size)
+        if bounds is None:
+            raise ValueError("无效的共享文件范围")
+        start, end = bounds
+        stream.seek(start)
+        yield start, end, size, iter(lambda: stream.read(256 * 1024), b"")
+
+    with closing(stream), media_input(open_range) as location:
+        yield location
+
+
+@contextmanager
+def media_input(
+    open_range: Callable[[str], AbstractContextManager[tuple[int, int, int, Iterable[bytes]]]],
+) -> Iterator[str]:
+    """
+    每次仅向子进程提供一个短期回环地址。定位、关闭或异常均释放上次读取。
+
+    :param open_range: 绑定单个已授权媒体的读取操作，不能由子进程指定上游
+    :yields: 不含真实路径、上游地址或身份凭据的地址
+    """
     route = "/" + token_urlsafe(32)
     stopped = Event()
 
@@ -100,34 +130,38 @@ def smb_input(directory: StorageDirectory, path: Path) -> Iterator[str]:
                 self.send_error(404)
                 return
             header = self.headers.get("Range")
-            bounds = _input_range(header, size)
-            if bounds is None:
+            byte_range = header or "bytes=0-"
+            if not re.fullmatch(r"bytes=[0-9]{1,19}-[0-9]{0,19}", byte_range):
                 self.send_error(416)
                 return
-            start, end = bounds
             try:
-                stream.seek(start)
-                self.send_response(206 if header else 200)
-                self.send_header("Accept-Ranges", "bytes")
-                if header:
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-                remaining = end - start + 1
-                self.send_header("Content-Length", str(remaining))
-                self.end_headers()
-                # FFmpeg 在新定位成功后才关闭旧连接，旧写入不能阻塞下一次定位。
-                self.connection.settimeout(0.05)
-                while remaining and not stopped.is_set():
-                    block = stream.read(min(remaining, 256 * 1024))
-                    if not block:
-                        break
-                    if not _write_block(self.connection, server, stopped, block):
+                with open_range(byte_range) as (start, end, size, blocks):
+                    if _input_range(byte_range, size) != (start, end):
+                        self.send_error(416)
                         return
-                    remaining -= len(block)
+                    self.send_response(206 if header else 200)
+                    self.send_header("Accept-Ranges", "bytes")
+                    if header:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                    remaining = end - start + 1
+                    self.send_header("Content-Length", str(remaining))
+                    self.end_headers()
+                    # FFmpeg 在新定位成功后才关闭旧连接，旧写入不能阻塞下一次定位。
+                    self.connection.settimeout(0.05)
+                    for block in blocks:
+                        data = block[:remaining]
+                        if not _write_block(self.connection, server, stopped, data):
+                            return
+                        remaining -= len(data)
+                        if not remaining:
+                            return
+            except ValueError:
+                self.send_error(416)
             except OSError:
                 # 跳转会主动断开上一次读取，由子进程判断是否需要重新请求。
                 return
 
-    with closing(stream), HTTPServer(("127.0.0.1", 0), InputHandler) as server:
+    with HTTPServer(("127.0.0.1", 0), InputHandler) as server:
         server.timeout = 0.05
 
         def serve() -> None:

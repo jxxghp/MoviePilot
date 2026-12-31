@@ -311,6 +311,14 @@ Emby/Jellyfin/Plex binding and never falls back to an administrator. A successfu
 unmark returns `success=true,data=false`; refresh authoritative item and parent
 counts afterward. This REST route does not add a gateway or provider action.
 
+## Web playback
+
+For external video, the Web player can request `stream-info` with `web_playback=1`.
+Use the optional same-origin `compatible_url` for adaptive HLS when the browser
+cannot play the original. Keep the original server, source and session for progress
+and report `play_method=Transcode`. Leave the returned URLs intact. Local libraries
+offer compatible versions according to their own conversion settings.
+
 ## Multipart REST Details
 
 Emby/Jellyfin responses from `GET /api/v1/mediaserver/detail?server=...&itemid=...`

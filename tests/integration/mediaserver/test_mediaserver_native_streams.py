@@ -3,11 +3,12 @@
 """
 
 from contextlib import nullcontext
+from http.client import HTTPConnection
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import pytest
 from fastapi import FastAPI
@@ -15,8 +16,10 @@ from fastapi.testclient import TestClient
 from plexapi.video import Movie
 
 from app.adapters import mediastream
+from app.adapters.system import locallibrary as files
 from app.api.dependencies.auth import get_current_active_user
 from app.api.endpoints import mediaserver
+from app.application.playback import PlaybackSessionRegistry
 from app.application.storage import StorageHelper
 from app.chain.storage import StorageChain
 from app.modules.emby.emby import Emby
@@ -25,7 +28,7 @@ from app.modules.navidrome import NavidromeModule
 from app.modules.plex.plex import Plex
 from app.runtime.extensions.module.dispatcher import ModuleInvocationDispatcher
 from app.schemas.file import FileItem
-from app.schemas.mediaserver import MediaServerItem
+from app.schemas.mediaserver import MediaServerItem, MediaServerItemDetail, MediaServerMediaSource
 from app.schemas.system import StorageConf
 from app.schemas.token import TokenPayload
 
@@ -296,6 +299,107 @@ def test_library_stream_uses_server_before_local_file(
     assert chain.find_item.call_args.kwargs["server"] == "Emby-客厅"
     chain.get_stream_url.assert_called_with("Emby-客厅", "episode-1", "Episode")
     assert request.get_stream.call_args.kwargs["headers"]["Range"] == "bytes=2-5"
+
+
+def test_web_hls_binds_original_and_proxies_only_requested_segment(playback_client, monkeypatch):
+    """
+    保留原画版本与会话，按实际版本时长切片。通过真实回环验证上游范围与会话头，不读取同名文件。
+    """
+    client, chain, path = playback_client
+    registry = PlaybackSessionRegistry()
+    monkeypatch.setattr(mediaserver, "get_playback_session_registry", lambda: registry)
+    monkeypatch.setattr(files, "conversion_capabilities", lambda: {"libx264", "aac", "scale", "format"})
+    chain.item_detail.return_value = MediaServerItemDetail(
+        item_id="episode-1", title="剧集", duration_ms=40000, resume_position_ms=6000,
+        media_sources=[MediaServerMediaSource(id="first"),
+                       MediaServerMediaSource(id="cut", container="mkv", duration_ms=8200)],
+    )
+    chain.prepare_playback_session.return_value = {
+        "play_session_id": "viewer-session", "media_source_id": "cut",
+        "stream_headers": {"X-Playback": "secret-header"},
+    }
+    upstream = upstream_response(monkeypatch, 206)
+    params = {"server": "Emby-客厅", "itemid": "episode-1", "media_source_id": "cut"}
+    endpoint = "/api/v1/mediaserver/stream-info"
+    assert "compatible_url" not in client.get(endpoint, params=params).json()["data"]
+    info = client.get(endpoint, params={**params, "web_playback": 1}).json()["data"]
+    assert info["resume_position_ms"] == 6000 and info["media_source_id"] == "cut"
+    assert "transcode" not in info["content_url"]
+    master = info["compatible_url"]
+    assert client.head(master).content == b""
+    response = client.get(master)
+    assert response.headers["content-type"] == "application/vnd.apple.mpegurl"
+    assert response.headers["cache-control"] == "private, no-store"
+    assert "secret-header" not in response.text and "server_key" not in response.text
+    assert "720.m3u8" in response.text and "480.m3u8" in response.text
+    playlist = urljoin(master, response.text.splitlines()[-1])
+    body = client.get(playlist).text
+    assert "#EXTINF:2.200000," in body
+    segment = urljoin(playlist, body.splitlines()[-2])
+    assert "segment=1.ts" in segment
+    assert client.head(segment).status_code == 200
+    assert client.get(segment.replace("1.ts", "2.ts")).status_code == 404
+    assert client.get(segment.replace("480.m3u8", "999.m3u8")).status_code == 404
+    state, skip, _ = registry.begin_progress_event(
+        play_session_id="viewer-session", user_id=17, username=None, server="Emby-客厅", server_type="emby",
+        item_id="episode-1", media_source_id="first", state="playing", seq=2, client_id=None,
+        platform="Web", app_version=None, device_name=None, play_method="Transcode",
+    )
+    assert skip and state.media_source_id == "cut"
+    assert client.get(segment.replace("cut", "first")).status_code == 403
+    assert client.get(segment.replace("viewer-session", "expired")).status_code == 403
+    client.app.dependency_overrides[mediaserver.verify_media_stream_token] = lambda: TokenPayload(sub=99)
+    assert client.get(segment).status_code == 403
+    client.app.dependency_overrides[mediaserver.verify_media_stream_token] = lambda: TokenPayload(sub=17)
+    upstream.get_stream.assert_not_called()
+
+    def convert(command, **options):
+        """
+        代替 FFmpeg 从回环输入定位，验证不向子进程传递密钥、上游地址或文件名。
+        """
+        assert command[command.index("-ss") + 1] == "6"
+        assert float(command[command.index("-t") + 1]) == pytest.approx(2.2)
+        assert "1150k" in command and "libx264" in command and "aac" in command
+        assert options["timeout"] == 45 and str(path) not in str(command)
+        assert "secret-header" not in str(command) and "server_key" not in str(command)
+        target = urlsplit(command[command.index("-i") + 1])
+        assert target.hostname == "127.0.0.1"
+        connection = HTTPConnection(target.hostname, target.port, timeout=3)
+        try:
+            connection.request("GET", target.path, headers={"Range": "bytes=2-5"})
+            result = connection.getresponse()
+            assert result.status == 206 and result.read() == b"mote"
+        finally:
+            connection.close()
+        return SimpleNamespace(stdout=b"video-segment")
+
+    monkeypatch.setattr(files.subprocess, "run", convert)
+    rendered = client.get(segment)
+    assert rendered.content == b"video-segment" and rendered.headers["content-type"] == "video/mp2t"
+    assert chain.get_stream_url.call_args.kwargs["media_source_id"] == "cut"
+    assert chain.get_stream_url.call_args.kwargs["play_session_id"] == "viewer-session"
+    headers = upstream.get_stream.call_args.kwargs["headers"]
+    assert headers["Range"] == "bytes=2-5" and headers["X-Playback"] == "secret-header"
+    upstream.close.assert_called_once()
+    state.stopped_reported = True
+    assert client.get(segment).status_code == 403
+
+
+@pytest.mark.parametrize("duration,enabled", [(None, True), (43200001, True), (60000, False)])
+def test_web_transcode_requires_bounded_duration_and_ffmpeg(playback_client, monkeypatch, duration, enabled):
+    """
+    无可靠时间轴或缺少编码器时仍能播放原画，拼接参数不能启用未授权的转码。
+    """
+    client, chain, _ = playback_client
+    registry = PlaybackSessionRegistry()
+    monkeypatch.setattr(mediaserver, "get_playback_session_registry", lambda: registry)
+    features = {"libx264", "aac", "scale", "format"} if enabled else set()
+    monkeypatch.setattr(files, "conversion_capabilities", lambda: features)
+    chain.item_detail.return_value = MediaServerItemDetail(item_id="episode-1", title="剧集", duration_ms=duration)
+    params = {"server": "Emby-客厅", "itemid": "episode-1", "web_playback": 1}
+    info = client.get("/api/v1/mediaserver/stream-info", params=params).json()["data"]
+    assert "compatible_url" not in info
+    assert client.get(info["content_url"] + "&transcode=auto").status_code == 403
 
 
 def test_server_without_raw_stream_falls_back_to_local_file(playback_client) -> None:

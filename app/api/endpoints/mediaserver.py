@@ -31,12 +31,15 @@ from app.adapters.mediastream import (
     _subtitle_tracks,
     _validate_stream_url,
     storage_stream_response,
+    upstream_media_ranges,
 )
 from app.adapters.mediastream import _configured_stream_hosts as _configured_media_stream_hosts
 from app.adapters.mediastream import _create_file_stream_ticket as _create_media_file_stream_ticket
 from app.adapters.mediastream import (
     _create_storage_file_stream_ticket as _create_media_storage_file_stream_ticket,
 )
+from app.adapters.system import locallibrary as media_files
+from app.adapters.system.mediainput import media_input
 from app.adapters.web.security.access import verify_media_stream_token, verify_resource_token, verify_token
 from app.api.dependencies.auth import (
     get_current_active_superuser_async,
@@ -53,7 +56,9 @@ from app.api.dependencies.locallibrary import (
     LibraryChange,
     LibrarySettings,
     LocalMediaAccess,
+    _render,
     available,
+    hls_response,
     manage_libraries,
     member_candidates,
     playback_denied,
@@ -364,7 +369,10 @@ def _prepare_manifest_playback_session(
         app_version=client_ctx["app_version"],
     )
     if not isinstance(session_info, dict):
-        return None, server_type, sync_mode
+        if request.query_params.get("web_playback") != "1" or server_type == "trimemedia":
+            return None, server_type, sync_mode
+        # 部分原始流没有上游会话，Web 仍需一个绑定成员和媒体版本的本机会话。
+        session_info = {}
     upstream_session_id = str(session_info.get("play_session_id") or "").strip() or None
     reported_sync_mode = session_info.get("sync_mode")
     if reported_sync_mode in {"session", "userdata", "scrobble", "none"}:
@@ -671,6 +679,56 @@ def _storage_stream_response(
         )
 
 
+def _web_compatible_url(
+    request: Request, user: _SchemaTokenPayload, server: Optional[str], item_id: str,
+    detail: Optional[_SchemaMediaServerItemDetail], source_id: Optional[str], session_id: Optional[str],
+) -> Optional[str]:
+    """
+    仅在 Web 请求兼容播放时为当前原画登记可信时长。客户端不能指定转码时长或输入地址。
+
+    :param request: 当前播放清单请求
+    :param user: 已认证成员
+    :param server: 已解析的外部媒体服务器
+    :param item_id: 播放条目编号
+    :param detail: 服务端读取的当前条目及各版轨道信息
+    :param source_id: 清单选定的原画版本
+    :param session_id: 本机播放会话编号
+    :return: 同源 HLS 主清单地址，缺少必要信息或转换能力时仅保留原画
+    """
+    if request.query_params.get("web_playback") != "1" or not (detail and server and session_id and user.sub):
+        return None
+    session = get_playback_session_registry().get_for_stream(
+        session_id, user_id=user.sub, server=server, item_id=item_id,
+    )
+    if not session or session.media_source_id != source_id:
+        return None
+    source = next((row for row in detail.media_sources if row.id == source_id), None)
+    if detail.media_sources and not source:
+        return None
+    duration = (source.duration_ms if source else None) or detail.duration_ms or 0
+    hdr = any(track.type == "video" and (track.video_range or "").upper() in {"PQ", "HLG", "HDR", "HDR10", "HDR10+"}
+              for track in (source.streams if source else []))
+    if not media_files.supports_adaptive(duration, hdr):
+        return None
+    session.web_transcode = duration, hdr
+    params = _web_stream_params(session)
+    return str(request.url_for("stream_item_content").include_query_params(**params))
+
+
+def _web_stream_params(session: PlaybackSessionState) -> dict[str, str]:
+    """
+    所有清单仅携带已登记的身份关联参数，不复制请求中的其他查询字段。
+
+    :param session: 已核验的原始播放会话
+    :return: 主清单、档位与分片共用的查询参数
+    """
+    params = {"itemid": session.item_id, "server": session.server,
+              "play_session_id": session.play_session_id, "transcode": "auto"}
+    if session.media_source_id:
+        params["media_source_id"] = session.media_source_id
+    return params
+
+
 class _ConfiguredStream:
     """
     处理外部媒体服务器和独立的文件票据。绑定当前请求身份，保留远端会话及代理策略。
@@ -756,6 +814,9 @@ class _ConfiguredStream:
             server_type=server_type,
             title=item.title or (path.stem if path else itemid),
             content_url=content_url,
+            compatible_url=None if is_audio else _web_compatible_url(
+                request, userinfo, server_name, item.item_id or itemid, detail, resolved_source_id, play_session_id,
+            ),
             strm_url=strm_url,
             playback_routes=playback_routes,
             media_type="audio" if is_audio else "video",
@@ -845,26 +906,20 @@ class _ConfiguredStream:
             if play_session_id and server_name
             else None
         )
+        if "transcode" in request.query_params:
+            return self._web_content(request, itemid, item, path, media_source_id, session_state)
         if server_name and session_state and session_state.server_type == "trimemedia":
-            return _trime_session_response(request, server_name, media_source_id, session_state)
+            target, hosts = _trime_session_source(server_name, media_source_id, session_state)
+            headers = _merge_stream_user_agent(session_state.upstream_headers, request.headers.get("user-agent"))
+            return _remote_stream_response(target, request.headers.get("range"), hosts, extra_headers=headers,
+                                           head_only=request.method == "HEAD")
         if server_name and getattr(_find_mediaserver_config(server_name), "type", None) == "trimemedia":
             if play_session_id or media_source_id or not path:
                 raise HTTPException(403, "飞牛播放会话不可用")
             # 未获上游会话时，只允许清单已确认可读的本地文件或 STRM 回退路径。
             server_name = None
-        user_cred = (
-            get_user_mediaserver_credential(userinfo.username, server_name)
-            if session_state and server_name and userinfo.username
-            else None
-        )
-        source_type, source, configured_hosts = _playback_source(
-            server_name,
-            itemid,
-            item,
-            path,
-            media_source_id=media_source_id,
-            play_session_id=session_state.upstream_play_session_id if session_state else None,
-            user_token=user_cred.token if user_cred else None,
+        source_type, source, configured_hosts = self._original(
+            server_name, itemid, item, path, media_source_id, session_state,
         )
         range_header = request.headers.get("range")
         client_user_agent = request.headers.get("user-agent")
@@ -898,6 +953,69 @@ class _ConfiguredStream:
         return _remote_stream_response(
             str(source), range_header, configured_hosts, extra_headers=remote_headers, head_only=head_only
         )
+
+    def _original(
+        self, server: Optional[str], itemid: str, item: _SchemaMediaServerItem, path: Optional[Path],
+        source_id: Optional[str], session: Optional[PlaybackSessionState],
+    ) -> tuple[str, Path | str, set[str]]:
+        """
+        原画和兼容播放均使用当前成员的有效绑定及同一上游版本。
+
+        :param server: 当前服务器配置名
+        :param itemid: 条目或票据编号
+        :param item: 已授权的条目
+        :param path: 本机可读的原始路径
+        :param source_id: 选定版本
+        :param session: 已验证的播放会话
+        :return: 来源类型、已核验的原画地址及允许的主机
+        """
+        credential = (get_user_mediaserver_credential(self.user.username, server)
+                      if session and server and self.user.username else None)
+        return _playback_source(
+            server, itemid, item, path, media_source_id=source_id,
+            play_session_id=session.upstream_play_session_id if session else None,
+            user_token=credential.token if credential else None,
+        )
+
+    def _web_content(
+        self, request: Request, itemid: str, item: _SchemaMediaServerItem, path: Optional[Path],
+        source_id: Optional[str], session: Optional[PlaybackSessionState],
+    ) -> StreamingResponse:
+        """
+        每次取流都复核会话与版本，主清单、档位和 HEAD 请求无需读取视频内容。
+
+        :param request: 已认证的资源请求
+        :param itemid: 请求指向的条目
+        :param item: 已重新查询的条目
+        :param path: 本机可读的原始路径
+        :param source_id: 当前请求指定的原始版本
+        :param session: 已核验的播放会话
+        :return: 自适应兼容清单或分片
+        """
+        if (not session or not session.web_transcode or session.stopped_reported
+                or session.user_id != self.user.sub or session.server != self.server or session.item_id != itemid
+                or session.media_source_id != source_id or request.query_params.get("transcode") != "auto"):
+            raise HTTPException(403, "兼容播放会话不可用")
+        duration, hdr = session.web_transcode
+
+        def render_segment(position: float, quality: str, length: float) -> StreamingResponse:
+            """
+            按本次分片的有效时间段打开原片，流地址和上游认证信息仅留在媒体代理内。
+            """
+            if session.server_type == "trimemedia":
+                source, hosts = _trime_session_source(session.server, source_id, session)
+                kind = "server"
+            else:
+                kind, original, hosts = self._original(session.server, itemid, item, path, source_id, session)
+                if kind == "file":
+                    return _render(Path(original), position, quality, hdr, length)
+                source = str(original)
+            headers = _merge_stream_user_agent(session.upstream_headers if kind == "server" else None,
+                                               request.headers.get("user-agent"))
+            return _render(media_input(upstream_media_ranges(source, hosts, headers)), position, quality, hdr, length)
+
+        return hls_response(request, _web_stream_params(session), "auto",
+                            media_files.segment_times(duration), render_segment)
 
     def preview(self, request: Request, itemid: str, index: int) -> StreamingResponse:
         """
@@ -1501,17 +1619,16 @@ def music_stream_info(
     return _SchemaResponse(success=True, data=stream.music(request, itemid, music, item, path))
 
 
-def _trime_session_response(
-    request: Request, server: str, source_id: Optional[str], session: PlaybackSessionState,
-) -> StreamingResponse:
+def _trime_session_source(
+    server: str, source_id: Optional[str], session: PlaybackSessionState,
+) -> tuple[str, set[str]]:
     """
     只向当前配置的飞牛源站转发服务端会话，避免每个 Range 请求重新选版或暴露凭据。
 
-    :param request: 经过播放器身份验证的请求
     :param server: 媒体服务器名称
     :param source_id: 可选的显式版本
     :param session: 已核验成员及条目归属的服务端会话
-    :return: 代理原始媒体流
+    :return: 经过同源验证的原始流地址和允许的主机
     :raises HTTPException: 版本或源站改变，或上游未返回可用会话
     """
     if source_id and source_id != session.media_source_id:
@@ -1528,9 +1645,7 @@ def _trime_session_response(
         raise HTTPException(502, "飞牛服务地址异常") from exc
     hosts = _configured_stream_hosts(None, include_media_servers=True)
     target = _validate_stream_url(url, configured_hosts=hosts)
-    headers = _merge_stream_user_agent(session.upstream_headers, request.headers.get("user-agent"))
-    return _remote_stream_response(target, request.headers.get("range"), hosts, extra_headers=headers,
-                                   head_only=request.method == "HEAD")
+    return target, hosts
 
 
 @router.api_route(

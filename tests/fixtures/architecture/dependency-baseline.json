@@ -1005,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 12135,
-  "edge_sha256": "d79e71aa49f5a9d59873116bce898bc18eb8c8c6b3cdebc734feee3203ec11ff",
+  "edge_count": 12138,
+  "edge_sha256": "f3651b899b8dcfc552371492f232c09817909df3e213db87f6c238cf9a16cbfb",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -3212,6 +3212,9 @@
     "app.api.endpoints.media -> app.schemas.types",
     "app.api.endpoints.mediaserver -> app.adapters",
     "app.api.endpoints.mediaserver -> app.adapters.mediastream",
+    "app.api.endpoints.mediaserver -> app.adapters.system",
+    "app.api.endpoints.mediaserver -> app.adapters.system.locallibrary",
+    "app.api.endpoints.mediaserver -> app.adapters.system.mediainput",
     "app.api.endpoints.mediaserver -> app.adapters.web",
     "app.api.endpoints.mediaserver -> app.adapters.web.security",
     "app.api.endpoints.mediaserver -> app.adapters.web.security.access",

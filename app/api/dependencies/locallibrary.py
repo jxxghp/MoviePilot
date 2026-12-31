@@ -4,8 +4,8 @@
 
 import re
 import subprocess
-from collections.abc import AsyncIterator, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any, Self, cast
 from urllib.parse import urlencode
@@ -424,48 +424,67 @@ class LocalStream:
         :param session_id: 需要传给所有后续 HLS 请求的受控会话号
         :return: 清单或分片
         """
-        segment = request.query_params.get("segment")
         duration = source.duration_ms or 0
         mode = source.id.split("_", 1)[1]
         params = {"itemid": item_id, "server": SERVER, "media_source_id": source.id}
         if session_id:
             params["play_session_id"] = session_id
-        query = urlencode(params)
-        url = "stream?" + query
-        quality = request.query_params.get("quality")
-        if mode == "auto" and quality is None and segment is None:
-            return _playlist_response(request, files.master_playlist(url))
-        if mode == "auto":
-            if quality not in ("480.m3u8", "720.m3u8"):
-                raise HTTPException(404, "未知清晰度")
-            mode = str(quality).split(".", 1)[0]
-            url += "&quality=" + str(quality)
-        elif quality is not None:
-            raise HTTPException(404, "当前版本不支持自适应码率")
         folder = self.view.source_folder(source.id)
         burn = self.view.burns.get(source.id)
         if burn and not files.contained(folder.root, burn.path):
             raise HTTPException(404, "字幕不可用")
         try:
             remote = folder.remote
-            if remote and (remote.kind != "smb" or mode not in ("480", "720") or burn):
+            if remote and (remote.kind != "smb" or mode not in ("auto", "720") or burn):
                 raise HTTPException(404, "媒体版本不可用")
             stamp = 0 if remote else path.stat().st_mtime_ns
             points = files.boundaries(path, stamp, duration, mode in ("aac", "remux"))
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             raise HTTPException(503, "无法生成分片索引，请改用原画或兼容 720p") from exc
-        if segment is None:
-            return _playlist_response(request, files.playlist(url, points))
-        if not re.fullmatch(r"[0-9]{1,7}[.]ts", segment) or int(segment[:-3]) >= len(points) - 1:
-            raise HTTPException(404, "无此媒体分片")
-        if request.method == "HEAD":
-            return StreamingResponse(iter([]), media_type="video/mp2t")
-        index = int(segment[:-3])
-        # select 已对所选版本做过探测，共享路径不能交给本机文件接口。
-        original = self.view.require(item_id).media_sources[0]
-        return _render(path, points[index], "720" if burn else mode,
-                       any(track.video_range in {"PQ", "HLG"} for track in original.streams),
-                       points[index + 1] - points[index], burn, remote)
+        def render_segment(position: float, quality: str, length: float) -> StreamingResponse:
+            """
+            按选定原画的动态范围生成单个分片，共享文件不交给本机文件接口。
+            """
+            original = self.view.require(item_id).media_sources[0]
+            return _render(path, position, "720" if burn else quality,
+                           any(track.video_range in {"PQ", "HLG"} for track in original.streams),
+                           length, burn, remote)
+
+        return hls_response(request, params, mode, points, render_segment)
+
+
+def hls_response(request: Request, params: dict[str, str], mode: str, points: tuple[float, ...],
+                 render_segment: Callable[[float, str, float], StreamingResponse]) -> StreamingResponse:
+    """
+    各来源共用同源清单、档位及分片边界校验，只有合法分片的 GET 请求才启动转码。
+
+    :param request: 播放器的清单或分片请求
+    :param params: 已授权的条目、版本、服务器和会话参数
+    :param mode: 服务端选择的转换档位
+    :param points: 当前原画的分片边界
+    :param render_segment: 按起点、档位和长度生成一个已授权的分片
+    :return: 主清单、媒体清单或分片响应
+    """
+    url = "stream?" + urlencode(params)
+    quality = request.query_params.get("quality")
+    segment = request.query_params.get("segment")
+    if mode == "auto":
+        if quality is None and segment is None:
+            return _playlist_response(request, files.master_playlist(url))
+        if quality not in ("480.m3u8", "720.m3u8"):
+            raise HTTPException(404, "未知清晰度")
+        mode = quality.split(".", 1)[0]
+        url += "&quality=" + quality
+    elif quality is not None:
+        raise HTTPException(404, "当前版本不支持自适应码率")
+    if segment is None:
+        return _playlist_response(request, files.playlist(url, points))
+    if not re.fullmatch(r"[0-9]{1,7}[.]ts", segment) or int(segment[:-3]) >= len(points) - 1:
+        raise HTTPException(404, "无此媒体分片")
+    if request.method == "HEAD":
+        return StreamingResponse(iter([]), media_type="video/mp2t", headers={"Cache-Control": "private, no-store"})
+    index = int(segment[:-3])
+    return render_segment(points[index], mode, points[index + 1] - points[index])
 
 
 def _playlist_response(request: Request, body: bytes) -> StreamingResponse:
@@ -481,13 +500,13 @@ def _playlist_response(request: Request, body: bytes) -> StreamingResponse:
                              media_type="application/vnd.apple.mpegurl")
 
 
-def _render(path: Path, position: float, mode: str, hdr: bool = False,
+def _render(path: Path | AbstractContextManager[str], position: float, mode: str, hdr: bool = False,
             length: float = files.SEGMENT_SECONDS, burn: files.BurnTrack | None = None,
             remote: StorageDirectory | None = None) -> StreamingResponse:
     """
     不向客户端回显命令行、源文件或进程错误内容。
 
-    :param path: 已授权媒体
+    :param path: 已授权媒体路径或受控回环输入
     :param position: 时间轴位置
     :param mode: 转换档位
     :param length: 分片的准确时长
@@ -505,7 +524,8 @@ def _render(path: Path, position: float, mode: str, hdr: bool = False,
         raise HTTPException(503, "当前无法生成兼容媒体") from exc
     if not data:
         raise HTTPException(503, "当前无法生成兼容媒体")
-    return StreamingResponse(iter([data]), media_type="image/jpeg" if mode == "preview" else "video/mp2t")
+    return StreamingResponse(iter([data]), media_type="image/jpeg" if mode == "preview" else "video/mp2t",
+                             headers={"Cache-Control": "private, no-store"})
 
 
 def available(user: TokenPayload) -> bool:

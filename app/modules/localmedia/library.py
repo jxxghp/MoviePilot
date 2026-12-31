@@ -2052,7 +2052,7 @@ class LocalLibrary:
                 owner = self.source_folder(original.id)
                 if item.item_type != "Audio" and owner.convert:
                     for profile in self._profiles(item_id, original):
-                        if owner.storage != "local" and profile.id.endswith("_auto"):
+                        if profile.id.endswith("_auto"):
                             original.compatible_source_id = profile.id
                         profile.name = f"{profile.name} · {original.name}"
                         item.media_sources.append(profile)

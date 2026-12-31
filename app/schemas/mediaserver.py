@@ -433,6 +433,11 @@ class MediaServerStreamInfo(BaseModel):
     server_type: Optional[str] = Field(default=None, description="媒体服务器类型标识，例如 emby、jellyfin、plex")
     title: str = Field(description="媒体标题")
     content_url: str = Field(description="当前 MoviePilot 实例的媒体流地址")
+    compatible_url: Optional[str] = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Web 播放可选的同源自适应 HLS 地址，绑定本次播放会话和原始版本",
+    )
     strm_url: Optional[str] = Field(
         default=None,
         description="STRM 条目解析出的无内嵌凭据 HTTP(S) 客户端直链地址；普通文件或需代理鉴权流时为 None",

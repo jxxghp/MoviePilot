@@ -14,7 +14,7 @@ import time
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from copy import copy
 from dataclasses import dataclass
 from functools import lru_cache
@@ -68,7 +68,7 @@ _RENDER_BYTES = 32 * 1024 * 1024
 # 禁止媒体容器通过外部协议发起二次请求。
 _INPUT = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,mpegts,avi,mpeg,mov,mp4,m4a,3gp,3g2,mj2"]
 # 仅供内部生成的临时回环地址使用，禁用代理和本机文件协议。
-_SMB_INPUT = ["-protocol_whitelist", "http,tcp", "-http_proxy", "", *_INPUT[2:]]
+_LOOPBACK_INPUT = ["-protocol_whitelist", "http,tcp", "-http_proxy", "", *_INPUT[2:]]
 SEGMENT_SECONDS = 6
 _COVER_BYTES = 5 * 1024 * 1024
 # 本地图片负索引中，前三项留给作品海报、背景和剧照。
@@ -2325,7 +2325,7 @@ def _probe(path: Path, stamp: int, size: int, smb: Optional[tuple[str, Path]] = 
             return _probe_input(str(path), _INPUT)
         directory = StorageDirectory(smb[0], "smb", smb[1])
         with smb_input(directory, path) as location:
-            return _probe_input(location, _SMB_INPUT)
+            return _probe_input(location, _LOOPBACK_INPUT)
 
 
 def _probe_input(location: str, options: list[str]) -> dict[str, Any]:
@@ -2540,6 +2540,22 @@ def conversion_capabilities() -> frozenset[str]:
         return frozenset()
 
 
+def supports_adaptive(duration: int, hdr: bool) -> bool:
+    """
+    本地和媒体服务器视频共用点播时长上限、编码器与动态范围转换要求。
+
+    :param duration: 服务端取得的版本时长，单位为毫秒
+    :param hdr: 是否需要映射到标准动态范围
+    :return: 能否生成两档 H.264 和 AAC 兼容分片
+    """
+    if not 0 < duration <= 43200000:
+        return False
+    required = {"libx264", "scale", "format", "aac"}
+    if hdr:
+        required.update({"zscale", "tonemap"})
+    return required <= conversion_capabilities()
+
+
 def compatible(original: MediaServerMediaSource) -> list[MediaServerMediaSource]:
     """
     为可转换视频列出副本，原画始终在前。保留原视频的版本只针对普通 H.264。
@@ -2561,15 +2577,23 @@ def compatible(original: MediaServerMediaSource) -> list[MediaServerMediaSource]
             options.append(("remux", "仅转换封装 · 保留音画"))
         elif "aac" in features:
             options.append(("aac", "保留视频 · AAC 音频"))
-    required = {"libx264", "scale", "format", "aac"}
-    if hdr:
-        required.update({"zscale", "tonemap"})
-    if required <= features:
+    if supports_adaptive(original.duration_ms or 0, hdr):
         options.append(("auto", "自适应 · 480p / 720p"))
         options.append(("720", "兼容 720p · H.264 + AAC"))
     return [MediaServerMediaSource(id=f"{original.id}_{profile}", name=name, container="hls",
                                    duration_ms=original.duration_ms, chapters=original.chapters)
             for profile, name in options]
+
+
+@lru_cache(maxsize=48)
+def segment_times(duration: int) -> tuple[float, ...]:
+    """
+    为重编码的各档生成对齐的固定时间轴，末片按实际剩余时长结束。
+
+    :param duration: 已核验的视频时长，单位为毫秒
+    :return: 从零开始的分片秒数边界
+    """
+    return (*range(0, math.ceil(duration / 1000), SEGMENT_SECONDS), duration / 1000)
 
 
 @lru_cache(maxsize=48)
@@ -2585,7 +2609,7 @@ def boundaries(path: Path, stamp: int, duration: int, copy_video: bool) -> tuple
     """
     del stamp
     if not copy_video:
-        return (*range(0, math.ceil(duration / 1000), SEGMENT_SECONDS), duration / 1000)
+        return segment_times(duration)
     command = ["ffprobe", "-v", "error", *_INPUT, "-threads", "2", "-skip_frame", "nokey",
                "-select_streams", "v:0", "-show_frames", "-show_entries", "frame=best_effort_timestamp_time",
                "-of", "csv=p=0", str(path)]
@@ -2742,12 +2766,12 @@ def _video_options(mode: str, hdr: bool, start: float, burn: BurnTrack | None) -
             "-maxrate", f"{peak}k", "-bufsize", f"{peak * 2}k"]
 
 
-def render(path: Path, start: float, mode: str, hdr: bool = False, length: float = SEGMENT_SECONDS,
+def render(path: Path | AbstractContextManager[str], start: float, mode: str, hdr: bool = False, length: float = SEGMENT_SECONDS,
            burn: BurnTrack | None = None, *, remote: Optional[StorageDirectory] = None) -> bytes:
     """
     限并发、时长和输出大小，按需生成单张预览或独立媒体分片。
 
-    :param path: 已校验的原始视频
+    :param path: 已校验的原始视频或绑定单个授权媒体的回环输入
     :param start: 服务端核对过的起始秒数
     :param mode: 预览或受支持的转换档位
     :param length: 当前分片时长
@@ -2756,22 +2780,25 @@ def render(path: Path, start: float, mode: str, hdr: bool = False, length: float
     :param remote: SMB 来源，仅允许固定时间轴的视频重编码
     :return: 本次请求的数据
     """
-    if remote:
+    if remote and isinstance(path, Path):
+        path = smb_input(remote, path)
+    if not isinstance(path, Path):
         if mode not in ("480", "720") or burn:
-            raise ValueError("共享文件不支持当前转换档位")
-        return _render_process(path, start, mode, hdr, length, burn, remote)
+            raise ValueError("远程输入不支持当前转换档位")
+        return _render_process(path, start, mode, hdr, length, None)
     stamp = _stamp(path.stat())
     caption = (burn.path, burn.index, burn.bitmap, _stamp(burn.path.stat())) if burn else None
     return _rendered_media.run((path, stamp, start, mode, hdr, length, caption),
-                               lambda: _render_process(path, start, mode, hdr, length, burn, None))
+                               lambda: _render_process(path, start, mode, hdr, length, burn))
 
 
-def _render_process(path: Path, start: float, mode: str, hdr: bool, length: float,
-                    burn: BurnTrack | None, remote: StorageDirectory | None) -> bytes:
+def _render_process(path: Path | AbstractContextManager[str], start: float, mode: str, hdr: bool,
+                    length: float, burn: BurnTrack | None) -> bytes:
     """
     对已授权输入执行限并发、限时和限制输出大小的单次渲染。
     """
-    command = ["ffmpeg", "-nostdin", "-v", "error", *(_SMB_INPUT if remote else _INPUT), "-threads", "2",
+    options = _INPUT if isinstance(path, Path) else _LOOPBACK_INPUT
+    command = ["ffmpeg", "-nostdin", "-v", "error", *options, "-threads", "2",
                "-ss", str(start), "-i", str(path)]
     if mode == "preview":
         command.extend(["-frames:v", "1", "-vf", "scale=320:-2", "-f", "image2pipe", "-vcodec", "mjpeg"])
@@ -2782,8 +2809,8 @@ def _render_process(path: Path, start: float, mode: str, hdr: bool, length: floa
     command.extend(["-fs", str(_RENDER_BYTES), "pipe:1"])
     with _process_slot(_RENDER_SLOTS), ExitStack() as stack:
         directory = None
-        if remote:
-            command[command.index("-i") + 1] = stack.enter_context(smb_input(remote, path))
+        if not isinstance(path, Path):
+            command[command.index("-i") + 1] = stack.enter_context(path)
         if burn and not burn.bitmap:
             stat = burn.path.stat()
             captions = _captions(burn.path, burn.index, stat.st_mtime_ns, stat.st_size)

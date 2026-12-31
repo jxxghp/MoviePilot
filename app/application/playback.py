@@ -687,6 +687,7 @@ class PlaybackSessionState:
     :param platform: 客户端平台标识
     :param app_version: 客户端版本号
     :param play_method: 播放方式
+    :param web_transcode: 本次 Web 会话允许的转码时长（毫秒）和动态范围映射标记
     :param upstream_stream_url: 仅存于服务端的会话专属直放地址
     :param upstream_headers: 仅限发往源媒体服务器同源主机的拉流会话头
     :param started_reported: 是否已成功向上游发送起播事件
@@ -713,6 +714,7 @@ class PlaybackSessionState:
     play_method: str = "DirectPlay"
     upstream_headers: dict[str, str] = field(default_factory=dict, repr=False)
     upstream_stream_url: Optional[str] = field(default=None, repr=False)
+    web_transcode: Optional[tuple[int, bool]] = None
     started_reported: bool = False
     stopped_reported: bool = False
     scrobbled: bool = False
@@ -864,7 +866,7 @@ class PlaybackSessionRegistry:
             self._evict_locked(now)
             sess = self._sessions.get(session_id)
             # 已登记的原始流与文件、条目和账号绑定。迟到的心跳不能更改其版本或挤掉有效会话。
-            if sess and sess.upstream_stream_url and (
+            if sess and (sess.upstream_stream_url or sess.web_transcode) and (
                 sess.user_id != user_id or sess.server != server or sess.item_id != str(item_id)
                 or (media_source_id and media_source_id != sess.media_source_id)
             ):

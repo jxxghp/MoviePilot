@@ -8,8 +8,8 @@ import mimetypes
 import re
 import socket
 import threading
-from collections.abc import Mapping
-from contextlib import AbstractContextManager
+from collections.abc import Iterable, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
@@ -960,6 +960,7 @@ def _enter_upstream_hop(
     configured_hosts: set[str],
     client: RequestUtils,
     insecure_client: Optional[RequestUtils],
+    read_timeout: int,
 ) -> tuple[Any, AbstractContextManager[Any], RequestUtils, Optional[RequestUtils]]:
     """
     打开单跳上游流；若目标属于管理员显式配置的主机且发生 TLS 证书错误，允许单跳回退至非严格证书校验。
@@ -968,7 +969,7 @@ def _enter_upstream_hop(
         current_url,
         headers=headers,
         allow_redirects=False,
-        timeout=(10, 90),
+        timeout=(10, read_timeout),
         raise_exception=True,
     )
     try:
@@ -984,7 +985,7 @@ def _enter_upstream_hop(
         current_url,
         headers=headers,
         allow_redirects=False,
-        timeout=(10, 90),
+        timeout=(10, read_timeout),
         raise_exception=True,
     )
     try:
@@ -1014,6 +1015,8 @@ def _open_upstream_stream(
     range_header: Optional[str],
     configured_hosts: set[str],
     extra_headers: Optional[dict[str, str]] = None,
+    *,
+    read_timeout: int = 90,
 ) -> tuple[Any, AbstractContextManager[Any], RequestUtils]:
     """
     打开媒体服务器或 STRM 上游流，并逐跳验证重定向地址。
@@ -1025,6 +1028,7 @@ def _open_upstream_stream(
     :param range_header: 客户端 Range 请求头
     :param configured_hosts: 管理员明确配置的媒体服务器与存储主机名
     :param extra_headers: 可选上游请求头（同源保留全部，跨源仅保留白名单非敏感头）
+    :param read_timeout: 单次上游读取超时秒数，短时转码任务使用较短等待
     :return: 上游响应、负责关闭响应的上下文和 HTTP 客户端
     :raises HTTPException: 上游不可用、目标不安全或重定向次数超限时
     """
@@ -1046,6 +1050,7 @@ def _open_upstream_stream(
                 configured_hosts,
                 client,
                 insecure_client,
+                read_timeout,
             )
             if response is None:
                 context.__exit__(None, None, None)
@@ -1065,6 +1070,46 @@ def _open_upstream_stream(
         if insecure_client is not None:
             insecure_client.close()
         raise
+
+
+def upstream_media_ranges(
+    url: str, configured_hosts: set[str], headers: Optional[dict[str, str]],
+) -> Callable[[str], AbstractContextManager[tuple[int, int, int, Iterable[bytes]]]]:
+    """
+    通过已有媒体代理逐跳校验地址并隔离凭据，FFmpeg 只能对这一条流做单段定位。
+
+    :param url: 当前版本经校验的原始流地址
+    :param configured_hosts: 配置允许的媒体服务器及存储主机
+    :param headers: 仅可随同源请求发送的上游会话头
+    :return: 仅绑定当前已授权原画的按范围读取操作
+    """
+
+    @contextmanager
+    def open_range(header: str) -> Iterator[tuple[int, int, int, Iterable[bytes]]]:
+        """
+        拒绝整片响应、未知长度或未按范围返回的内容，定位中断也关闭上游连接。
+
+        :param header: 已验证语法的定位范围
+        :yields: 上游返回的范围、文件大小与按需读取的数据块
+        """
+        try:
+            upstream, context, client = _open_upstream_stream(url, header, configured_hosts, headers, read_timeout=10)
+        except HTTPException as exc:
+            raise OSError("媒体源不可用") from exc
+        try:
+            bounds = re.fullmatch(r"bytes ([0-9]{1,19})-([0-9]{1,19})/([0-9]{1,19})",
+                                  upstream.headers.get("Content-Range", ""))
+            if upstream.status_code != 206 or not bounds:
+                raise OSError("媒体源不支持按范围读取")
+            start, end, size = map(int, bounds.groups())
+            yield start, end, size, upstream.iter_content(chunk_size=_STREAM_CHUNK_SIZE)
+        finally:
+            try:
+                context.__exit__(None, None, None)
+            finally:
+                client.close()
+
+    return open_range
 
 
 def storage_stream_response(

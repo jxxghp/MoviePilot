@@ -123,6 +123,8 @@ def test_browse_versions_range_and_revoke(home):
     detail = client.get("detail", params=query).json()["data"]
     assert detail["overview"] == "简介"
     assert [s["container"] for s in detail["media_sources"]] == ["mp4", "mkv"] + ["hls"] * 6
+    for source in detail["media_sources"][:2]:
+        assert source["compatible_source_id"] == source["id"] + "_auto"
     assert client.get("http://testserver" + movie["poster"]).content == b"image"
     query["media_source_id"] = detail["media_sources"][1]["id"]
     info = client.get("stream-info", params=query).json()["data"]
