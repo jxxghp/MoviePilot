@@ -1005,8 +1005,8 @@
       "runtime_only": true
     }
   },
-  "edge_count": 12145,
-  "edge_sha256": "55cfb57a7d3567ca2a3f9139476029187c8390066652d2dd2c241452e74e468a",
+  "edge_count": 12146,
+  "edge_sha256": "a3621687942e8e4486d05590373f8be9042e4a016e50e20f449989e44bcfc8bb",
   "edges": [
     "app -> app.foundation",
     "app -> app.foundation.environment",
@@ -1265,6 +1265,7 @@
     "app.adapters.system.locallibrary -> app.adapters.system.readonlystorage",
     "app.adapters.system.locallibrary -> app.runtime",
     "app.adapters.system.locallibrary -> app.runtime.execution",
+    "app.adapters.system.locallibrary -> app.runtime.loop",
     "app.adapters.system.locallibrary -> app.runtime.settings",
     "app.adapters.system.locallibrary -> app.runtime.stop",
     "app.adapters.system.locallibrary -> app.schemas",

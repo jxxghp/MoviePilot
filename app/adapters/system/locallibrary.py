@@ -11,10 +11,12 @@ import re
 import shutil
 import subprocess
 import time
+from asyncio import AbstractEventLoop
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future
 from contextlib import ExitStack, closing, contextmanager, suppress
+from contextvars import Context
 from copy import copy
 from dataclasses import dataclass
 from functools import lru_cache
@@ -26,6 +28,7 @@ from threading import BoundedSemaphore, Lock, RLock
 from typing import Any, Iterator, Literal, Optional, Self, cast
 from urllib.parse import urlencode
 from uuid import uuid4
+from weakref import ref
 
 from lxml import etree
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, computed_field
@@ -41,6 +44,7 @@ from app.adapters.system.readonlystorage import (
     validate_storage_path,
 )
 from app.runtime.execution import OwnedThreadPoolExecutor, submit_with_context
+from app.runtime.loop import main_loop_registry
 from app.runtime.settings import get_runtime_setting
 from app.runtime.stop import runtime_stop_state
 from app.schemas.file import FileItem
@@ -66,6 +70,7 @@ _RENDER_SLOTS = BoundedSemaphore(2)
 _PROCESS_WAIT = 3.0
 _RENDER_TIMEOUT = 45
 _RENDER_BYTES = 32 * 1024 * 1024
+_RENDER_TTL = 20.0
 # 禁止媒体容器通过外部协议发起二次请求。
 _INPUT = ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,mpegts,avi,mpeg,mov,mp4,m4a,3gp,3g2,mj2"]
 # 仅供内部生成的临时回环地址使用，禁用代理和本机文件协议。
@@ -107,6 +112,7 @@ class _RenderedMedia:
         self._running: dict[tuple[object, ...], Future[bytes]] = {}
         self._cache: OrderedDict[tuple[object, ...], tuple[float, bytes]] = OrderedDict()
         self._bytes = 0
+        self._expiry_loop: ref[AbstractEventLoop] | None = None
 
     def run(self, key: tuple[object, ...], build: Callable[[], bytes]) -> bytes:
         """
@@ -150,6 +156,38 @@ class _RenderedMedia:
         for key in [key for key, (expiry, _) in self._cache.items() if expiry <= now]:
             self._bytes -= len(self._cache.pop(key)[1])
 
+    def _schedule_expiry(self) -> None:
+        """
+        持锁时为整批缓存登记一次唤醒。清空投递上下文，避免计时器保留请求和成员数据。
+
+        仅弱引用宿主循环，重启后新循环可接管。未启动或正在关闭时仍按读取时间淘汰。
+        """
+        loop = main_loop_registry.current
+        if loop is None or (self._expiry_loop and self._expiry_loop() is loop) or not loop.is_running():
+            return
+        self._expiry_loop = ref(loop)
+        try:
+            loop.call_soon_threadsafe(self._expire_idle, loop, context=Context())
+        except RuntimeError:
+            # 检查后到投递前宿主可能已关闭，不能因此丢弃成功生成的响应。
+            self._expiry_loop = None
+
+    def _expire_idle(self, loop: AbstractEventLoop) -> None:
+        """
+        回收已到期的内容，按剩余项最早到期时间再次唤醒。缓存清空后不再轮询。
+
+        :param loop: 登记时的主循环，旧循环的迟到回调不得接管新一轮计时
+        """
+        with self._lock:
+            if self._expiry_loop is None or self._expiry_loop() is not loop:
+                return
+            self._expire()
+            if not self._cache:
+                self._expiry_loop = None
+                return
+            deadline = min(expiry for expiry, _ in self._cache.values())
+        loop.call_later(max(0.001, deadline - time.monotonic()), self._expire_idle, loop)
+
     def _store(self, key: tuple[object, ...], data: bytes) -> None:
         """
         同时限制缓存条目数与字节数，单部影片的长序列不能挤占无限内存。
@@ -159,8 +197,9 @@ class _RenderedMedia:
             return
         while self._cache and (len(self._cache) >= 24 or self._bytes + len(data) > limit):
             self._bytes -= len(self._cache.popitem(last=False)[1][1])
-        self._cache[key] = time.monotonic() + 20, data
+        self._cache[key] = time.monotonic() + _RENDER_TTL, data
         self._bytes += len(data)
+        self._schedule_expiry()
 
 
 _rendered_media = _RenderedMedia()

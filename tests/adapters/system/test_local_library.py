@@ -2,12 +2,15 @@
 本地媒体探测和兼容分片的进程边界。使用固定探测结果，不依赖宿主安装 FFmpeg。
 """
 
+import asyncio
 import json
 import os
 import subprocess
 from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import ContextVar
 from threading import BoundedSemaphore, Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -183,6 +186,90 @@ def test_concurrent_render_shares_output_without_blocking_probe(video, monkeypat
     assert runner.call_count == 3
 
 
+def test_render_cache_releases_idle_entries_in_expiry_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    先命中的旧条目仍按生成时间过期，回看不续期，最后一项释放后停止唤醒。
+
+    :param monkeypatch: 控制单调时间并捕获主循环投递
+    """
+    clock = Mock(return_value=1.0)
+    loop = Mock()
+    monkeypatch.setattr(files, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(files, "main_loop_registry", SimpleNamespace(current=loop))
+    cache = files._RenderedMedia()
+    build = Mock(side_effect=[b"first", b"next", b"new"])
+    member: ContextVar[str | None] = ContextVar("member", default=None)
+    token = member.set("viewer")
+    try:
+        assert cache.run((1,), build) == b"first"
+    finally:
+        member.reset(token)
+    queued = loop.call_soon_threadsafe.call_args
+    assert queued.kwargs["context"].run(member.get) is None
+    queued.args[0](*queued.args[1:])
+    assert loop.call_later.call_args.args[0] == 20
+    clock.return_value = 5.0
+    assert cache.run((2,), build) == b"next"
+    assert cache.run((1,), build) == b"first"
+    assert cache._bytes == 9 and loop.call_soon_threadsafe.call_count == 1
+    clock.return_value = 21.0
+    _, tick, owner = loop.call_later.call_args.args
+    tick(owner)
+    assert list(cache._cache) == [(2,)] and cache._bytes == 4
+    assert loop.call_later.call_args.args[0] == 4
+    clock.return_value = 25.0
+    tick(owner)
+    assert not cache._cache and cache._bytes == 0 and loop.call_later.call_count == 2
+    assert cache.run((1,), build) == b"new" and loop.call_soon_threadsafe.call_count == 2
+
+
+def test_render_cache_loop_replacement_and_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    未启动、投递瞬间关闭和重启均不影响取流，过时的回调不干扰新循环。
+
+    :param monkeypatch: 模拟宿主主循环的变更
+    """
+    clock = Mock(return_value=1.0)
+    registry = SimpleNamespace(current=None)
+    monkeypatch.setattr(files, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(files, "main_loop_registry", registry)
+    cache = files._RenderedMedia(byte_limit=4)
+    assert cache.run((0,), lambda: b"init") == b"init"
+    clock.return_value = 22.0
+    first = registry.current = Mock()
+    first.call_soon_threadsafe.side_effect = RuntimeError("loop closed")
+    assert cache.run((0,), lambda: b"a") == b"a" and cache._bytes == 1
+    first.call_soon_threadsafe.side_effect = None
+    assert cache.run((1,), lambda: b"b") == b"b"
+    assert first.call_soon_threadsafe.call_count == 2
+    second = registry.current = Mock()
+    assert cache.run((2,), lambda: b"c") == b"c"
+    clock.return_value = 43.0
+    for loop, expected in ((first, 3), (second, 0)):
+        callback, owner = loop.call_soon_threadsafe.call_args.args
+        callback(owner)
+        assert cache._bytes == expected
+        loop.call_later.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_render_cache_expires_without_new_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    通过真实工作线程投递到事件循环，无需下一次请求即可收回媒体数据。
+
+    :param monkeypatch: 隔离宿主登记并缩短测试中的存活时间
+    """
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(files, "main_loop_registry", SimpleNamespace(current=loop))
+    monkeypatch.setattr(files, "_RENDER_TTL", 0.025)
+    cache = files._RenderedMedia()
+    result = await asyncio.to_thread(cache.run, (1,), lambda: b"media")
+    async with asyncio.timeout(3):
+        while cache._bytes:
+            await asyncio.sleep(0.01)
+    assert not cache._cache and not cache._running and result == b"media"
+
+
 def test_render_queue_timeout_and_byte_limit(video, monkeypatch):
     """
     饱和时不创建进程，替换失效数据时保持累计字节数限制。
@@ -341,7 +428,6 @@ def test_smb_input_wakes_idle_reader(video, monkeypatch: pytest.MonkeyPatch) -> 
     from io import BytesIO
     from select import select
     from threading import Event
-    from types import SimpleNamespace
 
     from app.adapters.system import mediainput, readonlystorage
     from app.schemas.file import FileItem
@@ -383,7 +469,6 @@ def test_smb_input_seek_interrupts_slow_receiver(video, monkeypatch: pytest.Monk
     from http.client import HTTPConnection
     from io import BytesIO
     from socket import SO_RCVBUF, SOL_SOCKET
-    from types import SimpleNamespace
     from urllib.parse import urlsplit
 
     from app.adapters.system import readonlystorage
@@ -436,7 +521,6 @@ def test_smb_input_seeks_and_closes(video, monkeypatch: pytest.MonkeyPatch, can_
     from http.client import HTTPConnection
     from io import BytesIO
     from socket import SO_SNDBUF, SOL_SOCKET, socket
-    from types import SimpleNamespace
     from urllib.parse import urlsplit
 
     from app.adapters.system import readonlystorage
