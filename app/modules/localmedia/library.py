@@ -2362,10 +2362,15 @@ class LocalLibrary:
         return result
 
     @staticmethod
-    def _movie_page(selected: list[tuple[files.LocalFolder, _Index]],
-                    details: list[tuple[str, bytes]]) -> list[tuple[files.LocalFolder, _Index]]:
+    def _detail_page(selected: list[tuple[files.LocalFolder, _Index]],
+                     details: list[tuple[str, bytes]]) -> list[tuple[files.LocalFolder, _Index]]:
         """
-        只还原本页电影和对应的旧编号，不为定位单部电影解码无关的卡片块。
+        只还原本页作品和对应的季集、旧编号，不解码其他作品所在的卡片块。
+
+        :param selected: 已授权且未按分级过滤的普通分库
+        :param details: 同代的顶层卡片和本页关联子项
+        :return: 按授权分库顺序还原的页内快照
+        :raises ValueError: 季集不完整或卡片内容无效，需回到分块恢复
         """
         grouped: dict[str, list[_CardRow]] = defaultdict(list)
         for library, data in details:
@@ -2375,17 +2380,22 @@ class LocalLibrary:
             group = _Cards(folder, {})
             pages = previous.pages or _CardPages(folder, previous, 0)
             pages._restore_rows(group, grouped[folder.id])
-            snapshot = _Index({folder.root: group})
-            for key in group.items:
-                snapshot.previous[key] = pages.previous(key)
+            # 关系表保存合并后的父项统计。先清空再由实际子项重算，以识别读到半页或缺失季集。
+            counts = {key: item.child_count for key, item in group.items.items()
+                      if item.item_type in ("Series", "Season")}
+            for key in counts:
+                group.items[key].child_count = None
+            snapshot = _Index({folder.root: group}, pages=pages)
+            if any(not count or snapshot.items[key].child_count != count for key, count in counts.items()):
+                raise ValueError("媒体页季集不完整")
             snapshot.fingerprint = previous.fingerprint
             resolved.append((folder, snapshot))
         return resolved
 
     def _indexed_page(self, offset: int, limit: int, query: dict[str, Any]) -> media.MediaServerBrowsePage | None:
         """
-        目录指纹或成员分级不允许复用数据库时交给普通视图。电影页可直接还原同代卡片，
-        季集和观看记录仍使用本次授权快照。
+        目录指纹或成员分级不允许复用数据库时交给普通视图。电影和整剧可直接还原同代卡片，
+        观看记录仍使用本次授权快照。
         """
         details: list[tuple[str, bytes]] = []
         indexed, selected = self._indexed_query(offset, limit, query, receive=details.extend)
@@ -2429,16 +2439,17 @@ class LocalLibrary:
             sort, order == "desc", offset, limit, receive,
             merged=merged, member_library=library_id if merged else None,
             receive_names=receive_names, include_music=bool(receive_names) and music_enabled(),
+            include_series=True,
         ), selected
 
     def _load_indexed_page(self, keys: list[str], selected: list[tuple[files.LocalFolder, _Index]],
                            details: list[tuple[str, bytes]]) -> bool:
         """
-        还原普通分库的同代卡片。纯电影页优先使用数据库内的详情，其他页只读取对应的分块。
+        还原普通分库的同代卡片。电影和整剧优先使用数据库内的详情，其他页只读取对应的分块。
         """
         if details:
             try:
-                resolved = self._movie_page(selected, details)
+                resolved = self._detail_page(selected, details)
             except (ValueError, KeyError, TypeError):
                 # 单条详情无法解码时仍可用已核验的同代分块，保留原有成员和分级约束。
                 resolved = self._resolve_pages(selected, tuple(keys))
